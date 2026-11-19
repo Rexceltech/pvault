@@ -30,6 +30,7 @@ pub(crate) struct AssemblyInterfaceMaskInput<'a> {
     pub(crate) shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
     pub(crate) resolved_assembly_chains: &'a BTreeMap<(String, String), ResolvedAssemblyChain>,
     pub(crate) partition: &'a SubunitEquivalencePartition,
+    pub(crate) per_chain_hits: &'a pvault_query::service::colabfold::ChainStructuralHitCsr,
 }
 
 /// Borrowed coordinates, construct projection, and mutable interface mask for one chain in a 3D contact pair.
@@ -127,6 +128,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         core: rep.core.clone(),
                         quaternary_interface_mask: vec![false; chain.residues.len()],
                         interchain_3d_mask: Vec::new(),
+                        cofactor_pocket_mask: rep.cofactor_pocket_mask.clone(),
+                        verified_3d_cofactors: rep.verified_3d_cofactors.clone(),
                     });
                     continue;
                 }
@@ -139,7 +142,27 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .resolve_chain_precomputed_3d(&chain.header, &chain.residues, target_cid)
                 .map(std::sync::Arc::new);
             let chain_slice = chain.as_polypeptide_slice();
-            let core = PrecomputedChainSpineCore::build(chain_slice, pre_resolved_3d.as_deref());
+            let mut core =
+                PrecomputedChainSpineCore::build(chain_slice, pre_resolved_3d.as_deref());
+            let holo = self.resolve_validated_chain_holo_cofactors(
+                &chain.residues,
+                pre_resolved_3d.as_deref(),
+                asm_input.per_chain_hits.hits_for_chain(idx),
+            );
+            // If `pdb100` holo propagation verified a structural transition metal or Fe-S cluster
+            // on an apo primary model (e.g., AFDB C4 Zn-finger), mark its coordinated `Cys` atoms
+            // in `core.motif_metal_ligand_mask` for binary non-titratable Cys masking.
+            if !holo.propagated_metal_cys_construct_indices.is_empty()
+                && let Some(ref proj) = core.projection
+            {
+                for &q_idx in &holo.propagated_metal_cys_construct_indices {
+                    if let Some(a_idx) = proj.construct_to_atom.get(q_idx).copied().flatten()
+                        && let Some(slot) = core.motif_metal_ligand_mask.get_mut(a_idx)
+                    {
+                        *slot = true;
+                    }
+                }
+            }
             let matched_motifs = scan_sequence_motifs_with_projected_3di(
                 chain_slice,
                 pre_resolved_3d.as_deref(),
@@ -151,6 +174,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 core,
                 quaternary_interface_mask: vec![false; chain.residues.len()],
                 interchain_3d_mask: Vec::new(),
+                cofactor_pocket_mask: holo.cofactor_pocket_mask,
+                verified_3d_cofactors: holo.verified_cofactors,
             });
             if let Some(rep_idx) = record_unpinned_for_rep {
                 reuse_cache.record_unpinned_donor(rep_idx, idx);

@@ -7,16 +7,24 @@
 //!   (`EpistasisGatingMode::ApcBackgroundCorrected`).
 //! - `INV-MUTATED-SITES-RANKED-512`: Evaluates up to `512` mutated positions per construct, ranking by
 //!   descending $|\Delta E_{\text{indep}}|$ when $> 512$.
-//! - `INV-WIRE-PVEP-SPARSE-1`: Naturally aligned descending-alignment binary wire format (`PVEP`, version `1`).
+//! - `INV-WIRE-PVEP-SPARSE-1`: Naturally aligned descending-alignment binary wire format (`PVEP`, version `2`, `48 B` header).
 
 /// Binary wire magic for [`HoistedClusterEpistasisTable`] (`"PVEP"`, `INV-WIRE-PVEP-SPARSE-1`).
 pub const WIRE_MAGIC_EPISTASIS: [u8; 4] = *b"PVEP";
 
-/// Binary wire format version (`1`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
-pub const WIRE_VERSION_EPISTASIS: u8 = 1;
+/// Binary wire format version (`2`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
+pub const WIRE_VERSION_EPISTASIS: u8 = 2;
 
-/// Fixed byte length of the `PVEP` binary wire header (`40 bytes`, naturally 8-byte aligned).
-pub const PVEP_HEADER_BYTES: usize = 40;
+/// Fixed byte length of the `PVEP` v2 binary wire header (`48 bytes`, naturally 8-byte aligned).
+pub const PVEP_HEADER_BYTES: usize = 48;
+
+/// Minimum effective MSA depth (`effective_neff >= 64.0`, Hopf et al. 2017 *Nature Biotechnology* 35:128-135)
+/// required before pairwise epistatic couplings $J_{ij}$ are active (`INV-EPISTASIS-NEFF64-GATE-1`).
+pub const MIN_EPISTASIS_PAIRWISE_NEFF: f32 = 64.0;
+
+/// Minimum positive APC-corrected Mutual Information (`mi_apc_bits >= 0.05`) required for a column pair
+/// to enter `apc_coupled_pairs` under [`EpistasisGatingMode::ApcBackgroundCorrected`] (Dunn et al. 2008).
+pub const MIN_APC_COUPLED_PAIR_BITS: f32 = 0.05;
 
 /// Maximum number of cluster member rows sampled into a [`HoistedClusterEpistasisTable`] (`INV-EPISTASIS-1024-CONTACT-APC-1`).
 pub const MAX_EPISTASIS_SAMPLED_ROWS: usize = 1024;

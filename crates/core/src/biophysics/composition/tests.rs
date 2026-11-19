@@ -321,10 +321,8 @@ fn test_eval_idr_component_profile_matches_soluble_crop_spans_and_scores() {
     let prof = super::eval_idr_component_profile(slice);
     assert_eq!(prof.seg20_score.len(), res.len());
     assert_eq!(prof.top_idp25_score.len(), res.len());
-    assert_eq!(prof.polar_sticker_score.len(), res.len());
     assert!(prof.seg20_score.iter().all(|v| v.is_finite()));
     assert!(prof.top_idp25_score.iter().all(|v| v.is_finite()));
-    assert!(prof.polar_sticker_score.iter().all(|v| v.is_finite()));
     assert!(
         !prof.seg20_spans.is_empty(),
         "Poly-Gly tract must trigger SEG-20 span"

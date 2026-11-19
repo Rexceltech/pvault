@@ -106,6 +106,103 @@ impl HoistedColumn3dContacts {
         }
     }
 
+    /// Builds a symmetric, sorted, deduplicated CSR adjacency table from undirected `(col_i, col_j)`
+    /// pairs satisfying `|i - j| >= MIN_EPISTASIS_SEQ_SEP` and `i, j < c_len`.
+    #[must_use]
+    pub fn from_symmetric_pairs(c_len: usize, pairs: &[(u16, u16)], cutoff_angstroms: f32) -> Self {
+        let clamped_len = c_len.min(usize::from(u16::MAX));
+        let mut canon_edges: Vec<(u16, u16)> = pairs
+            .iter()
+            .filter_map(|&(a, b)| {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                let lo_u = usize::from(lo);
+                let hi_u = usize::from(hi);
+                (hi_u < clamped_len && hi_u.saturating_sub(lo_u) >= MIN_EPISTASIS_SEQ_SEP)
+                    .then_some((lo, hi))
+            })
+            .collect();
+        canon_edges.sort_unstable();
+        canon_edges.dedup();
+
+        let mut degrees = vec![0u32; clamped_len];
+        for &(i, j) in &canon_edges {
+            degrees[usize::from(i)] += 1;
+            degrees[usize::from(j)] += 1;
+        }
+        let mut offsets = Vec::with_capacity(clamped_len + 1);
+        let mut running = 0u32;
+        offsets.push(0);
+        for deg in &mut degrees {
+            let start = running;
+            running += *deg;
+            *deg = start;
+            offsets.push(running);
+        }
+        let mut neighbors = vec![0u16; running as usize];
+        for &(i, j) in &canon_edges {
+            let pos_i = degrees[usize::from(i)] as usize;
+            degrees[usize::from(i)] += 1;
+            neighbors[pos_i] = j;
+
+            let pos_j = degrees[usize::from(j)] as usize;
+            degrees[usize::from(j)] += 1;
+            neighbors[pos_j] = i;
+        }
+        Self {
+            offsets,
+            neighbors,
+            cutoff_angstroms,
+        }
+    }
+
+    /// Fail-closed validation of CSR invariants: `offsets.len() == c_len + 1`, `offsets[0] == 0`,
+    /// monotonic `offsets`, `offsets[c_len] == neighbors.len()`, every `neighbor < c_len`, and
+    /// strictly ascending per-row neighbors.
+    pub fn validate(&self, c_len: usize) -> anyhow::Result<()> {
+        if self.offsets.len() != c_len + 1 {
+            anyhow::bail!(
+                "PVEP CSR offsets length mismatch: got {}, expected {}",
+                self.offsets.len(),
+                c_len + 1
+            );
+        }
+        if self.offsets[0] != 0 {
+            anyhow::bail!("PVEP CSR offsets[0] must be 0, got {}", self.offsets[0]);
+        }
+        let expected_edges = u32::try_from(self.neighbors.len())
+            .map_err(|_| anyhow::anyhow!("PVEP CSR neighbor count exceeds u32::MAX"))?;
+        if self.offsets[c_len] != expected_edges {
+            anyhow::bail!(
+                "PVEP CSR offsets[c_len] ({}) != n_contacts ({expected_edges})",
+                self.offsets[c_len]
+            );
+        }
+        for row in 0..c_len {
+            let start = self.offsets[row] as usize;
+            let end = self.offsets[row + 1] as usize;
+            if end < start || end > self.neighbors.len() {
+                anyhow::bail!(
+                    "PVEP CSR row {row} has non-monotonic or out-of-bounds slice [{start}..{end})"
+                );
+            }
+            let mut prev: Option<u16> = None;
+            for &nbr in &self.neighbors[start..end] {
+                if usize::from(nbr) >= c_len {
+                    anyhow::bail!(
+                        "PVEP CSR neighbor {nbr} out of bounds for c_len={c_len} in row {row}"
+                    );
+                }
+                if prev.is_some_and(|p| nbr <= p) {
+                    anyhow::bail!(
+                        "PVEP CSR row {row} neighbors must be strictly ascending (saw {nbr} after {prev:?})"
+                    );
+                }
+                prev = Some(nbr);
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     #[must_use]
     pub fn are_contacting(&self, col_a: usize, col_b: usize) -> bool {

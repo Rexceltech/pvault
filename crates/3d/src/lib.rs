@@ -29,17 +29,16 @@ pub use crate::constellation::{
 };
 
 pub use crate::hse::{
-    CysRedoxState, DisulfideCysPairDto, ELECTROSTATIC_PATCH_PHI_THRESHOLD, ElectrostaticPatchDto,
-    ElectrostaticPatchPolarity, ExposedFreeCysDto, HoloCofactorMetalMaskInput,
-    HoloCofactorMetalMasks, HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto,
-    HseCoordinateMode, HseSapInput, MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA,
+    CysRedoxState, DisulfideCysPairDto, ELECTROSTATIC_PATCH_PHI_THRESHOLD, ExposedFreeCysDto,
+    HoloCofactorMetalMaskInput, HoloCofactorMetalMasks, HotspotQuadrant, HotspotQuadrantCounts,
+    HotspotResidueDto, HseCoordinateMode, HseSapInput, MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA,
     MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS, MAX_REPORTED_PROSS_MUTATIONS,
-    MAX_REPORTED_SERP_PATCHES, PerResidue3dQuality, PropkaDomainSpec, ProssRescueMutationDto,
+    MAX_REPORTED_SERP_PATCHES, PerResidue3dQuality, ProssRescueMutationDto,
     ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
     SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto, SpatialConservationSummaryDto,
-    SpatialConservationTier, SurfaceAggregationPatchDto, SurfaceSapPhiProfile,
-    WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,
-    bjellqvist_model_pka, build_holo_cofactor_metal_masks, compute_experimental_bfactor_z_scores,
+    SpatialConservationTier, SurfaceSapPhiProfile, WorkbenchHotspotItemDto,
+    WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport, bjellqvist_model_pka,
+    build_holo_cofactor_metal_masks, compute_experimental_bfactor_z_scores,
     compute_long_range_ca_contact_mask, compute_outward_sidechain_unit_vector,
     compute_propka_lite_per_residue_pkas, compute_spatial_conservation_and_hse,
     compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_in,
@@ -53,7 +52,8 @@ pub use crate::hse::{
     is_alpha_helical_i_i4_segment_with_gaps, is_helical_or_sheet_core,
     is_helical_or_sheet_core_with_gaps, is_residue_in_alpha_helix_3d,
     is_residue_in_alpha_helix_3d_with_gaps, mark_interchain_3d_interface_pair,
-    partition_metal_positions_into_knuckle_spans, propose_pross_surface_rescue,
+    partition_cofactor_contact_clusters, partition_metal_positions_into_knuckle_spans,
+    propose_pross_surface_rescue,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,

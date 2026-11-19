@@ -1035,21 +1035,14 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
 }
 
 #[test]
-fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
+fn idr_total_interval_subtraction_against_coiled_coil_and_tm_spans() {
     use crate::prosite::scan_sequence_motifs;
 
-    // 1. FLZ1_ARATH (177 aa) & FLZ13_ARATH (222 aa): polar/polyampholytic/sticker IDRs flank C2-C2 ZnF
+    // 1. FLZ1 & FLZ13 C4 ZnF motif recognition remains intact after polar_sticker retirement
     let flz1 = parse_seq(
         "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS\
          LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD\
          TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA",
-    );
-    let flz1_crop = compute_soluble_core_crop(full(&flz1));
-    assert!(
-        flz1_crop.max_idr_span_len() >= 45,
-        "expected FLZ1 polar/sticker IDR >= 45 aa, got {} ({:?})",
-        flz1_crop.max_idr_span_len(),
-        flz1_crop.topology_spans
     );
     let flz1_motifs = scan_sequence_motifs(full(&flz1), None, false);
     assert!(
@@ -1063,13 +1056,6 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
          NDYRRVHKPMVTVDEPPVIERQSVRGPTEFLSSCCLCKKKLQGKDIYMYKGEMGFCSAEC\
          RSVQIMNDERQEQCKTQVSRNADVLSSPYAAGQRLSAGVFVF",
     );
-    let flz13_crop = compute_soluble_core_crop(full(&flz13));
-    assert!(
-        flz13_crop.max_idr_span_len() >= 45,
-        "expected FLZ13 polar/sticker IDR >= 45 aa, got {} ({:?})",
-        flz13_crop.max_idr_span_len(),
-        flz13_crop.topology_spans
-    );
     let flz13_motifs = scan_sequence_motifs(full(&flz13), None, false);
     assert!(
         flz13_motifs.iter().any(|m| m.id == "gata_zinc_finger"),
@@ -1077,7 +1063,7 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
     );
 
     // 2. GCN4 low-entropy heptad coiled-coil & human alpha-tropomyosin (TPM1_HUMAN, 284 aa):
-    // total interval subtraction against CoiledCoil + Eisenberg 1984 amphipathic helix veto => longest_idr == 0
+    // total interval subtraction against CoiledCoil => longest_idr == 0
     let gcn4 = parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKE");
     let gcn4_crop = compute_soluble_core_crop(full(&gcn4));
     assert_eq!(
@@ -1107,9 +1093,9 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
     let poly_tm_crop = compute_soluble_core_crop(full(&poly_tm));
     assert_eq!(poly_tm_crop.max_idr_span_len(), 0);
 
-    // 4. Straddling exclusion split: 36-aa polar IDR + 35-aa coiled-coil + 36-aa polar IDR
+    // 4. Straddling exclusion split: 36-aa TOP-IDP25 IDR + 35-aa coiled-coil + 36-aa TOP-IDP25 IDR
     let straddle = parse_seq(
-        "NNSNNHGNPQNGVVSSSRFSYGRLNSQSYYPPGPGGIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEPPGPGGNNSNNHGNPQNGVVSSSRFSYGRLNSQSYY",
+        "PPGPGGSSQQEEPPGPGGSSQQEEPPGPGGSSQQEEIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEPPGPGGSSQQEEPPGPGGSSQQEEPPGPGGSSQQEE",
     );
     let straddle_crop = compute_soluble_core_crop(full(&straddle));
     let idrs: Vec<(u16, u16)> = straddle_crop
@@ -1128,7 +1114,7 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
     assert_eq!(
         idrs.len(),
         2,
-        "expected straddling polar IDR to split into 2 non-overlapping fragments around CoiledCoil, got {idrs:?} vs {ccs:?}"
+        "expected straddling TOP-IDP25 IDR to split into 2 non-overlapping fragments around CoiledCoil, got {idrs:?} vs {ccs:?}"
     );
     for &(is, ie) in &idrs {
         for &(cs, ce) in &ccs {
@@ -1141,48 +1127,23 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
 }
 
 #[test]
-fn test_wave3_polar_sticker_rs_ry_idr_retained_while_amphipathic_helix_vetoed() {
+fn test_amphipathic_helix_and_strand_remain_zero_idr_without_polar_sticker() {
     let parse_seq = |s: &str| -> Vec<Residue> {
         s.bytes()
             .filter(|b| !b.is_ascii_whitespace())
             .filter_map(Residue::from_ascii)
             .collect()
     };
-
-    // Eukaryotic RS/RY splicing-factor / phase-separation sticker IDR with period-2 charge/aromatic alternation:
-    // must NOT be vetoed by period-2 alternation (longest_idr >= 25).
-    let rs_ry_idr = parse_seq("RYSKRTHNRYSKRTHNRYSKRTHNRYSKRT");
-    let rs_ry_crop =
-        compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&rs_ry_idr));
-    assert!(
-        rs_ry_crop.max_idr_span_len() >= 25,
-        "expected RS/RY polar-sticker IDR >= 25 aa, got {} ({:?})",
-        rs_ry_crop.max_idr_span_len(),
-        rs_ry_crop.topology_spans
-    );
-
-    // Single unbroken 25-aa amphipathic alpha-helix (mu_H,100 >= 0.30, {P, G} == 0) and
-    // West & Hecht (1995) binary-patterned amphipathic beta-strand (`KLKLTLKL`): both vetoed to 0.
     let amphipathic_helix = parse_seq("DNQRATNLHSNVQRATNHIDRLHQN");
     let helix_crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(
         &amphipathic_helix,
     ));
-    assert_eq!(
-        helix_crop.max_idr_span_len(),
-        0,
-        "expected unbroken amphipathic alpha-helix longest_idr == 0, got {:?}",
-        helix_crop.topology_spans
-    );
+    assert_eq!(helix_crop.max_idr_span_len(), 0);
     let amphipathic_strand = parse_seq("PSDTFYDHEDTTTDKLKLTLKLREQ");
     let strand_crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(
         &amphipathic_strand,
     ));
-    assert_eq!(
-        strand_crop.max_idr_span_len(),
-        0,
-        "expected binary-patterned amphipathic beta-strand longest_idr == 0, got {:?}",
-        strand_crop.topology_spans
-    );
+    assert_eq!(strand_crop.max_idr_span_len(), 0);
 }
 
 #[test]
@@ -1217,7 +1178,6 @@ fn test_wave4_core_anchor_union_crop_and_knuckle_extraction() {
         (crate::types::ConstructSpan1::from_raw_1based(1, 177), false),
         "expected 1D IDR abstention on FLZ1 without 3D coordinates, got {flz1_crop:?}"
     );
-    assert!(flz1_crop.max_idr_span_len() >= 45);
 
     // 2. FLZ13_ARATH (222 aa): spacer-adjacent C155 inside SSCCLC (candidates {154, 155, 157}, canonical 1D non-vicinal {154, 157}) + GFCSAEC (176, 180)
     let flz13 = parse_seq(

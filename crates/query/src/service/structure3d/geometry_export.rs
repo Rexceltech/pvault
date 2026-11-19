@@ -165,6 +165,11 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> anyhow::Result<Geometry3dReportDto> {
         let resolved = self.resolve_and_load_p3d_chain_canonical(selector, false)?;
         let origin_0based = resolved.span.start().get();
+        let (bound_cofactors, cofactor_contact_positions) =
+            super::resolve::filter_biological_cofactors(
+                resolved.bound_cofactors,
+                resolved.cofactor_contact_positions,
+            );
         let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: resolved.chain_id.get(),
             accession: resolved.accession,
@@ -174,8 +179,8 @@ impl<S: VaultStorage> VaultService<S> {
             precomputed_3di: Some(&resolved.states_3di),
             contact_pairs,
             col_entropies: None,
-            bound_cofactors: &resolved.bound_cofactors,
-            raw_cofactor_contacts_0based: &resolved.cofactor_contact_positions,
+            bound_cofactors: &bound_cofactors,
+            raw_cofactor_contacts_0based: &cofactor_contact_positions,
         })?;
         if let Some(spec) = constellation {
             let ranked = if spec.matches_stage1_residues_with_gaps(

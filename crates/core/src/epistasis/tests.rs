@@ -537,3 +537,107 @@ fn test_hoisted_wt_epistasis_context_matches_evaluate_construct_residues_exact()
         );
     }
 }
+
+#[test]
+fn test_pvep_v2_apc_csr_roundtrip_depth_gate_and_fail_closed_validation() {
+    let cid = ClusterId::new(99).expect("nonzero");
+    let centroid = vec![Residue::A; 12];
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; 12];
+    for r in 0..100 {
+        for (c, &aa) in centroid.iter().enumerate() {
+            let chosen = if r < 50 && (c == 0 || c == 6) {
+                Residue::C
+            } else if c == 2 && r % 2 == 0 {
+                Residue::D
+            } else if c == 9 && r % 3 == 0 {
+                Residue::E
+            } else {
+                aa
+            };
+            masks[c][chosen.as_usize()].set(r);
+            masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    let dms = vec![[-0.5f32; 20]; 12];
+    let uc = vec![false; 12];
+    let dom = centroid.clone();
+    let report = ColumnEpistasisReport {
+        cluster_id: cid,
+        evaluated_seqs: 100,
+        active_columns: 2,
+        top_couplings: Vec::new(),
+    };
+
+    // 1. ApcBackgroundCorrected round-trip preserves effective_neff and apc_coupled_pairs CSR
+    let table_deep = HoistedClusterEpistasisTable::new(
+        centroid.clone(),
+        100,
+        masks.clone(),
+        dms.clone(),
+        uc.clone(),
+        dom.clone(),
+        report.clone(),
+    )
+    .with_effective_neff(80.0);
+    assert_eq!(
+        table_deep.gating_mode,
+        EpistasisGatingMode::ApcBackgroundCorrected
+    );
+    assert!(table_deep.apc_coupled_pairs.is_some());
+    assert!(table_deep.are_columns_coupled_3d(0, 6));
+    assert!(!table_deep.are_columns_coupled_3d(0, 5));
+    assert!(
+        table_deep
+            .pairwise_site_epistasis(0, Residue::A, Residue::C, 6, Residue::A, Residue::C)
+            .abs()
+            > 0.01
+    );
+    let wire = table_deep.encode_wire_bytes();
+    assert_eq!(wire[4], WIRE_VERSION_EPISTASIS);
+    let decoded = HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("valid PVEP v2");
+    assert_eq!(decoded, table_deep);
+
+    // 2. Depth gate: effective_neff < 64.0 forces pairwise_site_epistasis == 0.0 identically
+    let table_shallow = table_deep.clone().with_effective_neff(63.9);
+    assert_eq!(
+        table_shallow.pairwise_site_epistasis(0, Residue::A, Residue::C, 6, Residue::A, Residue::C),
+        0.0
+    );
+
+    // 3. Fail-closed validation: version 1, negative effective_neff, NaN effective_neff, non-zero reserved
+    let mut bad_ver = wire.clone();
+    bad_ver[4] = 1;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_ver).is_err());
+
+    let mut bad_neff_neg = wire.clone();
+    bad_neff_neg[40..44].copy_from_slice(&(-1.0f32).to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_neff_neg).is_err());
+
+    let mut bad_neff_nan = wire.clone();
+    bad_neff_nan[40..44].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_neff_nan).is_err());
+
+    let mut bad_reserved = wire.clone();
+    bad_reserved[44..48].copy_from_slice(&1u32.to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_reserved).is_err());
+
+    // 4. Fail-closed CSR validation directly
+    let bad_csr_oob = HoistedColumn3dContacts {
+        offsets: vec![0, 1, 1],
+        neighbors: vec![5],
+        cutoff_angstroms: 12.0,
+    };
+    assert!(bad_csr_oob.validate(2).is_err());
+    let bad_csr_unsorted = HoistedColumn3dContacts {
+        offsets: vec![0, 2, 2, 2, 2],
+        neighbors: vec![3, 1],
+        cutoff_angstroms: 12.0,
+    };
+    assert!(bad_csr_unsorted.validate(4).is_err());
+    let bad_csr_nonmono = HoistedColumn3dContacts {
+        offsets: vec![0, 2, 1],
+        neighbors: vec![1],
+        cutoff_angstroms: 12.0,
+    };
+    assert!(bad_csr_nonmono.validate(2).is_err());
+}

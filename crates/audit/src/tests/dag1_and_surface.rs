@@ -81,16 +81,13 @@ fn build_test_dag1_chain_dto_with_motifs(
         liability_motifs: motif_strings,
         compartment_hints: Vec::new(),
         cofactor_hints: Vec::new(),
+        cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: evaluate_cleavage_and_mature_profile(
             poly,
             ConstructCompartmentIntent::Cytosolic,
         ),
-        buffer_audit: {
-            let mut b = evaluate_isoelectric_buffer_audit(dag1);
-            b.attach_3d_pi(Some(7.61));
-            b
-        },
+        buffer_audit: evaluate_isoelectric_buffer_audit(dag1),
         cropped_buffer_audit: None,
         chemical_liabilities: Vec::new(),
         boundary_cap_audit: evaluate_terminal_boundary_caps(poly, 1, 895),
@@ -118,7 +115,6 @@ pub(super) fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
 fn build_test_dag1_surface_audit() -> ChainSurfaceAuditDto {
     ChainSurfaceAuditDto {
         max_sap_8a: 0.92,
-        surface_aggregation_patches: Vec::new(),
         disulfide_pairs: vec![
             pvault_3d::DisulfideCysPairDto {
                 res_i_1based: cpos(182),
@@ -137,11 +133,6 @@ fn build_test_dag1_surface_audit() -> ChainSurfaceAuditDto {
         buried_free_cysteines_count: 1,
         metal_coordinated_cysteines_count: 0,
         metal_coordinated_residues: Vec::new(),
-        electrostatic_patches: Vec::new(),
-        dipole_moment_debye: 280.0,
-        dipole_per_100aa: 56.0,
-        high_viscosity_dipole_risk: false,
-        isoelectric_point_3d: Some(7.61),
         protected_interface_residues_count: 52,
         ..ChainSurfaceAuditDto::default()
     }
@@ -201,17 +192,13 @@ fn wave1_dag1_human_diagnostics_and_cropped_variant() {
             .iter()
             .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED")
     );
-    let buf_diag = diags
-        .iter()
-        .find(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH")
-        .expect("ISOELECTRIC_3D_SHIFT_CRASH present when pi_3d=7.61");
-    assert!(
-        buf_diag.message.contains("folded pI_3D to 7.61 (1D pI = "),
-        "unexpected buf_diag message: {}",
-        buf_diag.message
-    );
+    assert!(!diags.iter().any(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH"));
     assert!(dag1_dto.buffer_audit.active_pi > 8.0);
-    assert_eq!(dag1_dto.buffer_audit.isoelectric_point_3d, Some(7.61));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "BUFFER_SOLUBILITY_PH74_PASS")
+    );
 }
 
 fn synthesize_dag1_two_domain_bundle_atoms(
@@ -300,21 +287,6 @@ fn wave2_dag1_human_3d_compartment_isolation_and_mucin_dipole() {
     let surf = surf_ctx.surface_audit.as_ref().expect("3D surface audit");
     assert_eq!(surf.protected_interface_residues_count, 0);
     assert!(
-        surf.dipole_per_100aa < 200.0 && !surf.high_viscosity_dipole_risk,
-        "Per-domain dipole must split across mucin stalk 314..485: got {} D/100aa",
-        surf.dipole_per_100aa
-    );
-    assert!(
-        surf.surface_aggregation_patches
-            .iter()
-            .all(|p| p.residue_1based.get() >= 30 && p.residue_1based.get() <= 718)
-    );
-    assert!(
-        surf.electrostatic_patches
-            .iter()
-            .all(|p| p.residue_1based.get() >= 30 && p.residue_1based.get() <= 718)
-    );
-    assert!(
         surf.exposed_free_cysteines
             .iter()
             .all(|c| c.residue_1based.get() >= 30 && c.residue_1based.get() <= 718)
@@ -331,6 +303,7 @@ fn wave2_dag1_human_3d_compartment_isolation_and_mucin_dipole() {
         Some(&p3d_ctx),
         &surf_ctx,
         &iface_mask,
+        &[],
     );
     assert!(
         rescue
@@ -350,11 +323,8 @@ fn wave2_dag1_human_3d_compartment_isolation_and_mucin_dipole() {
 fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
     let dag1 = dag1_human_residues();
     let iface_mask = vec![false; dag1.len()];
-    let (cleavage, buffer, cap, crop) = evaluate_mature_buffer_and_boundary_caps(
-        &dag1,
-        ConstructCompartmentIntent::Cytosolic,
-        Some(7.61),
-    );
+    let (cleavage, buffer, cap, crop) =
+        evaluate_mature_buffer_and_boundary_caps(&dag1, ConstructCompartmentIntent::Cytosolic, 0);
     let mut dag1_dto = build_test_dag1_chain_dto(&dag1);
     dag1_dto.cleavage_profile = cleavage;
     dag1_dto.buffer_audit = buffer;
@@ -501,96 +471,39 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
     )
     .surface_audit
     .expect("partial 3D surface");
-    assert_eq!(partial_surf.isoelectric_point_3d, None);
+    assert_eq!(partial_surf.protected_interface_residues_count, 0);
 }
 
 #[test]
-fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
-    let make_spaced = |n: usize| -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
-        (0..n)
-            .map(|idx| {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "test index <= 128 fits exactly in f32"
-                )]
-                let x = (idx as f32) * 20.0;
-                pvault_3d::nerf::BackboneResidueAtoms {
-                    n: [x - 1.0, 0.0, 0.0],
-                    ca: [x, 0.0, 0.0],
-                    c: [x + 1.0, 0.0, 0.0],
-                    o: [x + 1.5, 1.0, 0.0],
-                    cb: [x, 1.5, 0.0],
-                }
-            })
-            .collect()
-    };
-    let core_str = "GSHWPKAVAGKGAHGAYGKGHAYGVAGKGAHGAYGKA";
-    // 1. Cytosolic + His6-TEV tag
-    let his_tev: Vec<Residue> = format!("MHHHHHHSSGVDLGTENLYFQS{core_str}")
+fn pr3_binary_cys_masking_shifts_1d_pi_and_titration_curve_across_intents() {
+    // C4 Zn-finger-like sequence with 4 metal-coordinated cysteines and basic/acidic balance near pH 8-9.5:
+    // Masking the 4 non-titratable cysteines must shift BOTH 1D pI AND the pH 8.0-9.5 titration curve upward
+    // (removing artificial Cys thiolate negative charge) across intents.
+    let c4_seq: Vec<Residue> = "MKAVCGKCGAHGAYGKGHAYGVAGCGKCGAHGAYGKA"
         .bytes()
         .filter_map(Residue::from_ascii)
         .collect();
-    let p3d_his = build_synthetic_precomputed_3d(&his_tev, make_spaced(his_tev.len()), None);
-    let pi3d_his = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
-        Some(&p3d_his),
-        pvault_core::types::PolypeptideSlice::full_length(&his_tev),
-        ConstructCompartmentIntent::Cytosolic,
-        &[],
-    )
-    .surface_audit
-    .and_then(|s| s.isoelectric_point_3d);
-    let (_, buf_his, _, _) = evaluate_mature_buffer_and_boundary_caps(
-        &his_tev,
-        ConstructCompartmentIntent::Cytosolic,
-        pi3d_his,
+    let (_, unmasked, _, _) =
+        evaluate_mature_buffer_and_boundary_caps(&c4_seq, ConstructCompartmentIntent::Cytosolic, 0);
+    let (_, masked, _, _) =
+        evaluate_mature_buffer_and_boundary_caps(&c4_seq, ConstructCompartmentIntent::Cytosolic, 4);
+    assert_eq!(unmasked.non_titratable_cys_masked, 0);
+    assert_eq!(masked.non_titratable_cys_masked, 4);
+    assert!(
+        masked.active_pi > unmasked.active_pi + 0.25,
+        "Masking 4 metal-coordinated Cys must raise 1D pI: unmasked={} vs masked={}",
+        unmasked.active_pi,
+        masked.active_pi
     );
-    assert_eq!(buf_his.isoelectric_point_3d, Some(buf_his.active_pi));
-
-    // 2 & 3. Secreted and Membrane with cleavable 29-aa SP
-    let sp_seq: Vec<Residue> = format!("MRMSVGLSLLLPLSGRTFLLLLSVVMAQS{core_str}")
-        .bytes()
-        .filter_map(Residue::from_ascii)
-        .collect();
-    let p3d_sp = build_synthetic_precomputed_3d(&sp_seq, make_spaced(sp_seq.len()), None);
-    for intent in [
-        ConstructCompartmentIntent::Secreted,
-        ConstructCompartmentIntent::Membrane,
-    ] {
-        let pi3d = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
-            Some(&p3d_sp),
-            pvault_core::types::PolypeptideSlice::full_length(&sp_seq),
-            intent,
-            &[],
-        )
-        .surface_audit
-        .and_then(|s| s.isoelectric_point_3d);
-        let (_, buf, _, _) = evaluate_mature_buffer_and_boundary_caps(&sp_seq, intent, pi3d);
-        assert_eq!(buf.isoelectric_point_3d, Some(buf.active_pi));
-    }
-
-    // 4. 90% modeled .p3d template (36/40 mature residues modeled + 4 charged unmodeled tail residues)
-    let full_40: Vec<Residue> = format!("{core_str}DED")
-        .bytes()
-        .filter_map(Residue::from_ascii)
-        .collect();
-    assert_eq!(full_40.len(), 40);
-    let modeled_36 = full_40[..36].to_vec();
-    let span_36 = CanonicalSpan0::from_raw(0, 36);
-    let p3d_90 = build_synthetic_precomputed_3d(&modeled_36, make_spaced(36), span_36);
-    let pi3d_90 = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
-        Some(&p3d_90),
-        pvault_core::types::PolypeptideSlice::full_length(&full_40),
-        ConstructCompartmentIntent::Cytosolic,
-        &[],
-    )
-    .surface_audit
-    .and_then(|s| s.isoelectric_point_3d);
-    let (_, buf_90, _, _) = evaluate_mature_buffer_and_boundary_caps(
-        &full_40,
-        ConstructCompartmentIntent::Cytosolic,
-        pi3d_90,
+    // At pH 9.50 (index 16 of 17-knot pH 5.50..=9.50 step 0.25), removing 4 Cys thiolates adds ~+3.0 net charge units
+    assert!(
+        masked.charge_curve_ph55_95[16] > unmasked.charge_curve_ph55_95[16] + 2.0,
+        "Masking 4 Cys must prevent artificial Cys thiolate deprotonation at pH 9.5: unmasked={} vs masked={}",
+        unmasked.charge_curve_ph55_95[16],
+        masked.charge_curve_ph55_95[16]
     );
-    assert_eq!(buf_90.isoelectric_point_3d, Some(buf_90.active_pi));
+    // At pH 8.50 (index 12), masked charge must also be strictly higher than unmasked (~+0.96)
+    assert!(masked.charge_curve_ph55_95[12] > unmasked.charge_curve_ph55_95[12] + 0.8);
 }
 
 #[test]
@@ -678,6 +591,7 @@ fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
         resolved_3d: &fx.partial_p3d.resolved_3d,
         projection: surf_full.projection.as_ref(),
         quaternary_interface_mask: None,
+        cofactor_pocket_mask: None,
         construct_topology_exclude_mask: Some(&surf_full.construct_topo_mask),
         atom_topology_exclude_mask: Some(&surf_full.atom_topo_mask),
         metal_coordinated_construct_positions: surf_full
@@ -710,6 +624,7 @@ fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
         ConstructCompartmentIntent::Cytosolic,
         Some(&fx.partial_p3d),
         &surf_full,
+        &[],
         &[],
     );
     for p in &rescue_orphan.serp_patches {
@@ -745,6 +660,7 @@ fn wave2_partial_p3d_chain_local_span_cropped_construct_rescue_parity() {
         resolved_3d: &fx.partial_p3d.resolved_3d,
         projection: surf_crop.projection.as_ref(),
         quaternary_interface_mask: None,
+        cofactor_pocket_mask: None,
         construct_topology_exclude_mask: Some(&surf_crop.construct_topo_mask),
         atom_topology_exclude_mask: Some(&surf_crop.atom_topo_mask),
         metal_coordinated_construct_positions: surf_crop
@@ -829,6 +745,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
         Some(&fx.partial_p3d),
         &surf_cached,
         &[],
+        &[],
     );
     assert!(!orphan_audit.serp_patches.is_empty());
 
@@ -841,6 +758,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
             cached_active_hse: surf_cached.cached_active_hse.as_deref(),
             projection: surf_cached.projection.as_ref(),
             quaternary_interface_mask: None,
+            cofactor_pocket_mask: None,
             construct_topology_exclude_mask: Some(&surf_cached.construct_topo_mask),
             atom_topology_exclude_mask: Some(&surf_cached.atom_topo_mask),
             metal_coordinated_construct_positions: None,
@@ -857,6 +775,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
             cached_active_hse: None,
             projection: None,
             quaternary_interface_mask: None,
+            cofactor_pocket_mask: None,
             construct_topology_exclude_mask: None,
             atom_topology_exclude_mask: None,
             metal_coordinated_construct_positions: None,
@@ -1390,7 +1309,11 @@ fn rca1a_raw_numeric_header_101_and_homology_guard() {
             .surface_audit
             .as_ref()
             .unwrap_or_else(|| panic!("{label} must resolve homologous cluster 3D template"));
-        assert_eq!(surf.isoelectric_point_3d, ctrl_surf.isoelectric_point_3d);
+        assert_eq!(
+            surf.folded_surface_residues_count,
+            ctrl_surf.folded_surface_residues_count
+        );
+        assert!((surf.max_sap_8a - ctrl_surf.max_sap_8a).abs() < 1e-4);
         assert_eq!(rep.chains[0].longest_idr, 0);
         assert!(
             !rep.diagnostics
@@ -1444,6 +1367,7 @@ fn rca1a_surface_3d_coverage_floor_and_rescue_abstention() {
         ConstructCompartmentIntent::Cytosolic,
         Some(&partial_p3d),
         &low_cov_ctx,
+        &[],
         &[],
     );
     assert!(low_cov_rescue.serp_patches.is_empty());

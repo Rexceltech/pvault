@@ -12,7 +12,6 @@ use pvault_core::biophysics::{
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 use pvault_query::reader::ViolationSeverityTier;
-use pvault_query::service::ConstructRescueReportDto;
 
 pub(super) fn append_chain_surface_and_cys_diagnostics(
     chain: &ChainViabilityDto,
@@ -30,7 +29,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         ConstructDiagnosticCategory::SurfaceAndDisulfide,
         None,
         "SURFACE_3D_SKIPPED",
-        "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa) resolved for this chain; 3D SAP-8Å hydrophobic patch, PROPKA-lite 3D pI, Debye dipole, and 3D disulfide geometry checks skipped.".to_owned(),
+        "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa) resolved for this chain; 3D cysteine redox and disulfide geometry checks skipped.".to_owned(),
     ));
     if chain.cys_count >= 8 && intent == ConstructCompartmentIntent::Cytosolic {
         let (message, remediation) = if chain.cofactor_hints.is_empty() {
@@ -218,38 +217,6 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
     cys_diag || disulfide_cytosolic_warn
 }
 
-fn format_sap_patch_message(surf: &ChainSurfaceAuditDto) -> String {
-    let shown = surf.surface_aggregation_patches.len().min(4);
-    let total_sap_u16 = surf
-        .surface_aggregation_patch_total_count
-        .max(u16::try_from(surf.surface_aggregation_patches.len()).unwrap_or(u16::MAX));
-    let total_sap = usize::from(total_sap_u16);
-    let pct_clause = if surf.folded_surface_residues_count > 0 {
-        let pct = f32::from(total_sap_u16) * 100.0 / f32::from(surf.folded_surface_residues_count);
-        format!(" ({pct:.1}% of folded surface)")
-    } else {
-        String::new()
-    };
-    let preview = surf
-        .surface_aggregation_patches
-        .iter()
-        .take(shown)
-        .map(|p| format!("{}{}", p.residue, p.residue_1based))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let preview_clause = if total_sap > shown {
-        format!(" [{preview} (+{} more)]", total_sap - shown)
-    } else if !preview.is_empty() {
-        format!(" [{preview}]")
-    } else {
-        String::new()
-    };
-    format!(
-        "{total_sap} solvent-exposed hydrophobic patch residue(s){pct_clause} with SAP-8Å >= 0.85 (max SAP-8Å = {:.2}){preview_clause}.",
-        surf.max_sap_8a
-    )
-}
-
 fn append_chain_3d_surface_diagnostics(
     chain: &ChainViabilityDto,
     surf: &ChainSurfaceAuditDto,
@@ -258,35 +225,7 @@ fn append_chain_3d_surface_diagnostics(
 ) {
     let any_cys_or_ss_diag =
         append_chain_3d_cys_and_disulfide_diagnostics(chain, surf, intent, out);
-    let sap_diag = !surf.surface_aggregation_patches.is_empty();
-    if sap_diag {
-        let first_patch = surf.surface_aggregation_patches[0].residue_1based;
-        let pross_payload = format_pross_rescue_payload(chain.construct_rescue.as_ref());
-        let remediation = if let Some(ref muts) = pross_payload {
-            format!(
-                "Optional formulation / PROSS surface solubilizing mutation(s) if high-concentration aggregation occurs: {muts}."
-            )
-        } else {
-            "Include mild non-ionic detergent/glycerol if high-concentration self-association occurs, or opt in to PROSS rescue (--include-rescue).".to_owned()
-        };
-        let action_kind = pross_payload
-            .as_ref()
-            .map(|_| DiagnosticActionKind::ApplyPross.into());
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
-                ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                ConstructSpan1::try_new(first_patch, first_patch),
-                "SURFACE_HYDROPHOBIC_PATCH_SAP",
-                format_sap_patch_message(surf),
-            )
-            .with_remediation(remediation)
-            .with_opt_action(action_kind, pross_payload),
-        );
-    }
-    let any_elec_diag = append_chain_3d_electrostatic_diagnostics(chain, surf, out);
-    if !any_cys_or_ss_diag && !sap_diag && !any_elec_diag {
+    if !any_cys_or_ss_diag {
         let metal_note = if surf.metal_coordinated_cysteines_count > 0 {
             format!(
                 ", {} metal-coordinated Cys",
@@ -303,101 +242,11 @@ fn append_chain_3d_surface_diagnostics(
             None,
             "SURFACE_3D_AND_CYS_PASS",
             format!(
-                "3D surface, dipole ({:.1} D), and cysteine redox check passed (max SAP-8Å = {:.2} < 0.85, 0 exposed free Cys, {total_ss} disulfide pair(s){metal_note}).",
-                surf.dipole_moment_debye,
-                surf.max_sap_8a,
+                "3D cysteine redox and disulfide geometry check passed (0 exposed free Cys, {total_ss} disulfide pair(s){metal_note}, {} buried free Cys).",
+                surf.buried_free_cysteines_count,
             ),
         ));
     }
-}
-
-fn format_electrostatic_preview(surf: &ChainSurfaceAuditDto, total_ep: usize) -> String {
-    let shown = surf.electrostatic_patches.len().min(4);
-    let preview = surf
-        .electrostatic_patches
-        .iter()
-        .take(shown)
-        .map(|p| format!("{}{}", p.residue, p.residue_1based))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if total_ep > shown {
-        format!(" [{preview} (+{} more)]", total_ep - shown)
-    } else if !preview.is_empty() {
-        format!(" [{preview}]")
-    } else {
-        String::new()
-    }
-}
-
-fn append_chain_3d_electrostatic_diagnostics(
-    chain: &ChainViabilityDto,
-    surf: &ChainSurfaceAuditDto,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
-) -> bool {
-    let total_ep =
-        usize::from(surf.electrostatic_patch_total_count).max(surf.electrostatic_patches.len());
-    if surf.high_viscosity_dipole_risk {
-        let first_ep = surf
-            .electrostatic_patches
-            .first()
-            .and_then(|p| ConstructSpan1::try_new(p.residue_1based, p.residue_1based));
-        let preview_clause = format_electrostatic_preview(surf, total_ep);
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
-                ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                first_ep,
-                "ELECTROSTATIC_DIPOLE_VISCOSITY_RISK",
-                format!(
-                    "Elevated 3D electrostatic dipole moment ({:.1} D, {:.1} D/100 aa) with opposite-polarity surface patches ({total_ep} patch residue(s){preview_clause}) may increase viscosity at high protein concentration.",
-                    surf.dipole_moment_debye,
-                    surf.dipole_per_100aa,
-                ),
-            )
-            .with_remediation(
-                "Maintain >= 150-300 mM NaCl ionic strength during purification and concentration to screen electrostatic self-association.",
-            ),
-        );
-        return true;
-    }
-    if let Some(first_ep) = surf.electrostatic_patches.first() {
-        let preview_clause = format_electrostatic_preview(surf, total_ep);
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
-                ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                ConstructSpan1::try_new(first_ep.residue_1based, first_ep.residue_1based),
-                "ELECTROSTATIC_SURFACE_PATCH",
-                format!(
-                    "{total_ep} concentrated solvent-exposed electrostatic patch residue(s) detected{preview_clause} (|Phi| >= {:.2}; top: {}{} Phi = {:+.2}, dipole = {:.1} D).",
-                    pvault_3d::ELECTROSTATIC_PATCH_PHI_THRESHOLD,
-                    first_ep.residue,
-                    first_ep.residue_1based,
-                    first_ep.potential_phi,
-                    surf.dipole_moment_debye
-                ),
-            )
-            .with_remediation(
-                "Include >= 150 mM NaCl in purification/storage buffers to screen concentrated surface charge patches.",
-            ),
-        );
-        return true;
-    }
-    false
-}
-
-fn format_pross_rescue_payload(rescue: Option<&ConstructRescueReportDto>) -> Option<String> {
-    rescue
-        .filter(|r| !r.pross_rescue_mutations.is_empty())
-        .map(|r| {
-            r.pross_rescue_mutations
-                .iter()
-                .map(|m| format!("{}{}{}", m.wt_aa, m.position_1based, m.target_aa))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
 }
 
 fn format_top_violation_detail(top_v: &ConstructColumnViolationDto, total_count: usize) -> String {
@@ -441,6 +290,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
     include_rescue: bool,
     fitness_abstained_pct_id: Option<f32>,
     fitness_abstained_centroid: Option<&str>,
+    fitness_abstained_shallow_neff: Option<f32>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
@@ -512,7 +362,18 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             "No homologous cluster matched in the active vault (Neff = 1.0); clade column conservation and co-evolutionary epistasis checks skipped.".to_owned(),
         ));
     }
-    if let Some(pct_id) = fitness_abstained_pct_id {
+    if let Some(shallow_neff) = fitness_abstained_shallow_neff {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            cat,
+            None,
+            "EPISTASIS_FITNESS_SKIPPED",
+            format!(
+                "Mutational ΔE fitness scoring abstained: effective MSA depth Neff = {shallow_neff:.1} (<= 1.5 singleton clade threshold; evolutionary epistasis requires homologous sequence depth)."
+            ),
+        ));
+    } else if let Some(pct_id) = fitness_abstained_pct_id {
         let centroid_label = fitness_abstained_centroid
             .filter(|s| !s.is_empty())
             .map_or_else(

@@ -139,6 +139,7 @@ fn wave3_metal_serde_crop_recount_and_c2h2_pross_serp_protection() {
         Some(&p3d),
         &surf_full,
         &[],
+        &[],
     );
     for m in &rescue_orphan.pross_rescue_mutations {
         assert!(
@@ -868,21 +869,20 @@ fn test_wave6_construct_fitness_abstains_below_90pct_centroid_identity() {
 }
 
 #[test]
-fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
-    let fasta =
-        ">sub_3d_zeff\nMDDDKAAGGSSAAGGSSAAGGSSAA\n>sub_acidic\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n";
+fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
+    // Chain 0: 4 K + 3 D + neutral fillers -> 1D Bjellqvist pI right inside 7.40 ± 0.50 (in_precipitation_zone = true).
+    let fasta = ">sub_1d_crash\nMDDDKKKKAAGGSSAAGGSSAAGGSSAA\n>sub_acidic\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n";
     let parsed = parse_audit_chains_tolerant(fasta);
-    let seq0 = &parsed.chains[0].residues;
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
-    let mut rep = svc
+    let rep = svc
         .audit_construct(&ConstructAuditQuery::new(fasta))
         .expect("audit 2-chain fixture");
     assert_eq!(rep.chains.len(), 2);
-    // Attach pI_3D = 6.80 (|6.80 - 7.40| = 0.60 > 0.50, but |Z_eff(7.40)| < 1.50) to chain 0
-    rep.chains[0]
-        .buffer_audit
-        .attach_3d_pi_for_residues(seq0, Some(6.80));
-    assert!(rep.chains[0].buffer_audit.in_precipitation_zone);
+    assert!(
+        rep.chains[0].buffer_audit.in_precipitation_zone,
+        "Expected 1D Bjellqvist pI in pH 7.4 crash zone, got pI={}",
+        rep.chains[0].buffer_audit.active_pi
+    );
 
     let mono_diags = build_test_chain_diagnostics(
         &rep.chains[0],
@@ -892,18 +892,21 @@ fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
         &[],
     );
     assert!(
-        mono_diags
+        mono_diags.iter().any(|d| d.code == "ISOELECTRIC_CRASH_PH74"
+            && d.severity == ConstructDiagnosticSeverity::Warning),
+        "Monomer with 1D pI near 7.4 must emit ISOELECTRIC_CRASH_PH74 Warning: {mono_diags:?}"
+    );
+    assert!(
+        !mono_diags
             .iter()
-            .any(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH"
-                && d.severity == ConstructDiagnosticSeverity::Warning
-                && d.message.contains("effective folded Z_3D(pH 7.4) =")),
-        "Monomer with pI_3D=6.70 and |Z_eff(7.4)| < 2.0 must emit ISOELECTRIC_3D_SHIFT_CRASH: {mono_diags:?}"
+            .any(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH"),
+        "Retired ISOELECTRIC_3D_SHIFT_CRASH must never be emitted: {mono_diags:?}"
     );
     assert!(
         !mono_diags
             .iter()
             .any(|d| d.code == "BUFFER_SOLUBILITY_PH74_PASS"),
-        "Must never emit BUFFER_SOLUBILITY_PH74_PASS when |Z_eff(7.4)| < 2.0: {mono_diags:?}"
+        "Must never emit BUFFER_SOLUBILITY_PH74_PASS when in_precipitation_zone is true: {mono_diags:?}"
     );
 
     let mut multi_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
@@ -917,8 +920,10 @@ fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
         post_sp_cys_count: rep.chains[0].cys_count,
         fitness_abstained_pct_id: None,
         fitness_abstained_centroid: None,
+        fitness_abstained_shallow_neff: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        confirmed_3d_idr_spans: &[],
     });
     multi_diags.extend(build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &rep.chains[1],
@@ -931,8 +936,10 @@ fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
         post_sp_cys_count: rep.chains[1].cys_count,
         fitness_abstained_pct_id: None,
         fitness_abstained_centroid: None,
+        fitness_abstained_shallow_neff: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        confirmed_3d_idr_spans: &[],
     }));
     crate::AuditSvc::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
         &parsed.chains,
@@ -949,9 +956,14 @@ fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
     assert!(
         multi_diags
             .iter()
-            .any(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH"
+            .any(|d| d.code == "ISOELECTRIC_CRASH_PH74"
                 && d.severity == ConstructDiagnosticSeverity::Info),
-        "Multimer must demote ISOELECTRIC_3D_SHIFT_CRASH to Info: {multi_diags:?}"
+        "Multimer must demote ISOELECTRIC_CRASH_PH74 to Info: {multi_diags:?}"
+    );
+    assert!(
+        !multi_diags
+            .iter()
+            .any(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH")
     );
 }
 
@@ -1175,6 +1187,7 @@ fn batch5b_membrane_intent_suppresses_soluble_3di_surface_priors() {
         resolved_3d: &p3d.resolved_3d,
         projection: None,
         quaternary_interface_mask: None,
+        cofactor_pocket_mask: None,
         construct_topology_exclude_mask: None,
         atom_topology_exclude_mask: None,
         metal_coordinated_construct_positions: None,
@@ -1195,6 +1208,7 @@ fn batch5b_membrane_intent_suppresses_soluble_3di_surface_priors() {
         resolved_3d: &p3d.resolved_3d,
         projection: None,
         quaternary_interface_mask: None,
+        cofactor_pocket_mask: None,
         construct_topology_exclude_mask: None,
         atom_topology_exclude_mask: None,
         metal_coordinated_construct_positions: None,
@@ -1219,6 +1233,7 @@ fn batch5b_membrane_intent_suppresses_soluble_3di_surface_priors() {
         ConstructCompartmentIntent::Membrane,
         Some(&p3d),
         &surf_mem,
+        &[],
         &[],
     );
     assert!(
@@ -1360,8 +1375,13 @@ fn rca4_cluster_id_clade_scope_respects_90pct_fitness_gate_and_preserves_dms_bat
     let alt_aas = *b"AVILSTNQ";
     for idx in 1..=15usize {
         let mut s = centroid.as_bytes().to_vec();
-        s[idx % 20] = alt_aas[idx % alt_aas.len()];
-        s[(idx * 3) % 55] = alt_aas[(idx + 3) % alt_aas.len()];
+        // ~75% pairwise identity across members so effective clade depth Neff > 1.5 (non-singleton clade)
+        for k in 0..14usize {
+            let pos = (idx * 5 + k * 4) % 58;
+            if pos != 11 {
+                s[pos] = alt_aas[(idx + k) % alt_aas.len()];
+            }
+        }
         let seq_s = String::from_utf8(s).expect("utf8");
         let _ = writeln!(sto, "MEM_{idx:02} {seq_s}");
     }

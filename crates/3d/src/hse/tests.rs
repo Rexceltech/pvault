@@ -85,7 +85,6 @@ fn test_disulfide_vs_exposed_free_cys_and_sap8a_patches() {
         Some(CysRedoxState::ExposedFreeThiol)
     );
     assert!(summary.max_sap_8a > SAP_8A_PATCH_THRESHOLD);
-    assert!(!summary.surface_aggregation_patches.is_empty());
 }
 
 #[test]
@@ -313,13 +312,7 @@ fn test_e18_serp_crystallization_patches_guards() {
 }
 
 #[test]
-fn test_rm116_electrostatic_patches_dipole_propka_3d_and_interface_masking() {
-    assert_eq!(std::mem::size_of::<ElectrostaticPatchPolarity>(), 1);
-    assert_eq!(std::mem::size_of::<Option<ElectrostaticPatchPolarity>>(), 1);
-
-    // Build a 34-residue alpha-helix with 5-aa flanking caps so the N-side basic cluster (KKKKK,
-    // indices 5..10), central hydrophobic core (I*14, indices 10..24), and C-side acidic cluster
-    // (EEEEE, indices 24..29) all sit in folded globular coordination (`coord_10a >= 10`).
+fn test_rm116_quaternary_interface_masking_and_sap_suppression() {
     let mut seq = vec![Residue::A; 34];
     for r in &mut seq[5..10] {
         *r = Residue::K;
@@ -337,31 +330,9 @@ fn test_rm116_electrostatic_patches_dipole_propka_3d_and_interface_masking() {
         residues: Some(&seq),
         ..HseSapInput::new(&atoms)
     });
-    assert!(
-        !summary.electrostatic_patches.is_empty(),
-        "Clustered K/E ends should produce electrostatic surface patches"
-    );
-    assert!(
-        summary
-            .electrostatic_patches
-            .iter()
-            .any(|p| p.polarity == ElectrostaticPatchPolarity::Positive)
-    );
-    assert!(
-        summary
-            .electrostatic_patches
-            .iter()
-            .any(|p| p.polarity == ElectrostaticPatchPolarity::Negative)
-    );
-    assert!(
-        summary.dipole_moment_debye > 100.0,
-        "Opposite charge clusters at helix termini must produce a large 3D dipole: {}",
-        summary.dipole_moment_debye
-    );
-    assert!(summary.high_viscosity_dipole_risk);
-    assert!(summary.isoelectric_point_3d.is_some());
+    assert!(summary.max_sap_8a > SAP_8A_PATCH_THRESHOLD);
 
-    // Verify quaternary interface mask suppresses SAP-8A patches on masked residues
+    // Verify quaternary interface mask suppresses SAP-8A on masked residues
     let mut mask = vec![false; seq.len()];
     for m in &mut mask[10..24] {
         *m = true;
@@ -373,8 +344,8 @@ fn test_rm116_electrostatic_patches_dipole_propka_3d_and_interface_masking() {
     });
     assert_eq!(masked_summary.protected_interface_residues_count, 14);
     assert!(
-        masked_summary.surface_aggregation_patches.is_empty(),
-        "All hydrophobic Ile residues were masked as quaternary interface, so 0 SAP patches should be emitted"
+        masked_summary.max_sap_8a < SAP_8A_PATCH_THRESHOLD,
+        "All hydrophobic Ile residues were masked as quaternary interface, so max_sap_8a must drop"
     );
 
     // Verify mark_interchain_3d_interface_pair marks close inter-chain contacts
@@ -494,135 +465,25 @@ fn test_nerf_orientation_gated_disulfide_vs_diverging_strands_cxxc_and_tm_mask()
 }
 
 #[test]
-fn test_per_domain_dipole_linker_partition_sparse_guard_and_propka_domain_identity() {
-    let mut seq = vec![Residue::A; 85];
-    seq[10] = Residue::K;
-    seq[11] = Residue::K;
-    seq[12] = Residue::K;
-    seq[70] = Residue::E;
-    seq[71] = Residue::E;
-    seq[72] = Residue::E;
-
-    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
-    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
-    for atom in &mut atoms[60..85] {
-        atom.n[0] += 200.0;
-        atom.ca[0] += 200.0;
-        atom.c[0] += 200.0;
-        atom.cb[0] += 200.0;
-    }
-
-    let (_, unsplit_summary) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
-    assert!(
-        unsplit_summary.dipole_per_100aa > 1000.0,
-        "Without linker mask, cross-domain lever arm inflates dipole_per_100aa: {}",
-        unsplit_summary.dipole_per_100aa
-    );
-
-    let mut linker_mask = vec![false; seq.len()];
-    for m in &mut linker_mask[25..60] {
-        *m = true;
-    }
-    let (_, split_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&seq),
-        dipole_exclude_mask: Some(&linker_mask),
-        ..HseSapInput::new(&atoms)
-    });
-    assert!(
-        split_summary.dipole_per_100aa < 150.0,
-        "35-aa dipole_exclude_mask linker must split rigid-body domains independently: {}",
-        split_summary.dipole_per_100aa
-    );
-    assert!(!split_summary.high_viscosity_dipole_risk);
-
-    // Sparse < 20-aa domain guard -> (0.0, 0.0, false)
-    let short_seq = vec![Residue::K; 19];
-    let short_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 19];
-    let short_atoms = synthesize_ideal_backbone(&short_seq, &short_angles);
-    let (_, short_summary) =
-        compute_spatial_conservation_hse_and_sap(&short_atoms, Some(&short_seq), None);
-    assert_eq!(short_summary.dipole_moment_debye, 0.0);
-    assert_eq!(short_summary.dipole_per_100aa, 0.0);
-    assert!(!short_summary.high_viscosity_dipole_risk);
-}
-
-#[test]
-fn test_propka_domain_spec_insufficient_coverage_and_zero_perturbation_identity() {
-    let short_seq = vec![Residue::K; 19];
-    let short_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 19];
-    let short_atoms = synthesize_ideal_backbone(&short_seq, &short_angles);
-    // PropkaDomainSpec InsufficientCoverage -> None
-    let (_, insuff_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&short_seq),
-        propka_domain: PropkaDomainSpec::InsufficientCoverage,
-        ..HseSapInput::new(&short_atoms)
-    });
-    assert_eq!(insuff_summary.isoelectric_point_3d, None);
-
-    // Zero-perturbation PropkaDomainSpec::MatureConstructSlice bit-exact identity vs AaComposition::isoelectric_point
-    let sp_and_core = [
-        Residue::M,
-        Residue::K,
-        Residue::R, // 0..3 cleaved SP (excluded from mature_slice)
-        Residue::A,
-        Residue::G,
-        Residue::K,
-        Residue::G,
-        Residue::A,
-        Residue::H,
-        Residue::G,
-        Residue::A,
-        Residue::Y,
-        Residue::G,
+fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
+    let mk_atom = |x: f32| BackboneResidueAtoms {
+        n: [x - 1.0, 0.0, 0.0],
+        ca: [x, 0.0, 0.0],
+        c: [x + 1.0, 0.0, 0.0],
+        o: [x + 1.5, 1.0, 0.0],
+        cb: [x, 1.5, 0.0],
+    };
+    let atoms = vec![
+        mk_atom(0.0),
+        mk_atom(4.0),
+        mk_atom(8.0),
+        mk_atom(30.0),
+        mk_atom(35.0),
     ];
-    let unmodeled_tail = [Residue::D, Residue::E, Residue::K];
-    let mut full_mature = sp_and_core[3..].to_vec();
-    full_mature.extend_from_slice(&unmodeled_tail);
-    let expected_pi_1d = (pvault_core::biophysics::AaComposition::from_residues(&full_mature)
-        .isoelectric_point()
-        * 100.0)
-        .round()
-        / 100.0;
-
-    // Space CA/CB 20 A apart so HSE_up = 0 (zero burial shift) and zero salt bridges
-    let mut spaced_atoms = Vec::with_capacity(sp_and_core.len());
-    for idx in 0..sp_and_core.len() {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "test index <= 13 fits exactly in f32"
-        )]
-        let x = (idx as f32) * 20.0;
-        spaced_atoms.push(BackboneResidueAtoms {
-            n: [x - 1.0, 0.0, 0.0],
-            ca: [x, 0.0, 0.0],
-            c: [x + 1.0, 0.0, 0.0],
-            o: [x + 1.5, 1.0, 0.0],
-            cb: [x, 1.5, 0.0],
-        });
-    }
-    let mut atom_in_mature = vec![true; sp_and_core.len()];
-    atom_in_mature[0] = false;
-    atom_in_mature[1] = false;
-    atom_in_mature[2] = false;
-    let mut topo_sp = vec![false; sp_and_core.len()];
-    topo_sp[0] = true;
-    topo_sp[1] = true;
-    topo_sp[2] = true;
-
-    let (_, mature_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&sp_and_core),
-        topology_exclude_mask: Some(&topo_sp),
-        propka_domain: PropkaDomainSpec::MatureConstructSlice {
-            atom_in_mature_mask: &atom_in_mature,
-            unmodeled_mature_residues: &unmodeled_tail,
-        },
-        ..HseSapInput::new(&spaced_atoms)
-    });
-    assert_eq!(
-        mature_summary.isoelectric_point_3d,
-        Some(expected_pi_1d),
-        "Zero-perturbation PropkaDomainSpec::MatureConstructSlice must match 1D active_pi bit-for-bit"
-    );
+    let clusters = partition_cofactor_contact_clusters(&atoms, &[4, 0, 2, 3, 1, 0, 99]);
+    assert_eq!(clusters.len(), 2);
+    assert_eq!(clusters[0], vec![0, 1, 2]);
+    assert_eq!(clusters[1], vec![3, 4]);
 }
 
 #[test]
@@ -674,7 +535,7 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
         SpatialConservationTier::InsufficientData
     );
     assert_eq!(empty_sum.morans_i_8a, None);
-    assert_eq!(empty_sum.isoelectric_point_3d, None);
+    assert_eq!(empty_sum.max_sap_8a, 0.0);
     assert_eq!(
         compute_outward_sidechain_unit_vector(&[], 0),
         [0.0, 1.0, 0.0]
@@ -1043,34 +904,6 @@ fn test_wave6_long_range_ca_contact_mask_and_dual_cropped_propka_domain() {
     );
     assert!(mask_short[2] && mask_short[40]);
     assert!(!mask_short[28] && !mask_short[32]);
-
-    // Single-pass dual PROPKA-lite pI_3D: full 0..80 (acidic tail + basic core) vs cropped 20..80 (basic core only).
-    let full_mask = vec![true; n];
-    let mut cropped_mask = vec![false; n];
-    cropped_mask[20..n].fill(true);
-    let (_, dual_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&seq),
-        quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
-        propka_domain: PropkaDomainSpec::MatureConstructSlice {
-            atom_in_mature_mask: &full_mask,
-            unmodeled_mature_residues: &[],
-        },
-        cropped_propka_domain: PropkaDomainSpec::MatureConstructSlice {
-            atom_in_mature_mask: &cropped_mask,
-            unmodeled_mature_residues: &[],
-        },
-        ..HseSapInput::new(&atoms)
-    });
-    let raw_pi_3d = dual_summary
-        .isoelectric_point_3d
-        .expect("MatureRaw pI_3D present");
-    let crop_pi_3d = dual_summary
-        .cropped_isoelectric_point_3d
-        .expect("CroppedCore pI_3D present");
-    assert!(
-        raw_pi_3d < 5.5 && crop_pi_3d > 9.5,
-        "Removing 20 Glu N-tail must shift cropped_isoelectric_point_3d BASIC ({raw_pi_3d} -> {crop_pi_3d})"
-    );
 }
 
 #[test]
@@ -1214,11 +1047,9 @@ fn test_hse_coordinate_mode_polymer_rebased_shifts_all_six_1based_lists_and_keep
     });
 
     assert!(!dense_sum.top_surface_hotspots.is_empty());
-    assert!(!dense_sum.surface_aggregation_patches.is_empty());
     assert!(!dense_sum.disulfide_pairs.is_empty());
     assert!(!dense_sum.exposed_free_cysteines.is_empty());
     assert!(!dense_sum.metal_coordinated_residues.is_empty());
-    assert!(!dense_sum.electrostatic_patches.is_empty());
 
     for (d, r) in dense_sum
         .top_surface_hotspots
@@ -1226,13 +1057,6 @@ fn test_hse_coordinate_mode_polymer_rebased_shifts_all_six_1based_lists_and_keep
         .zip(&reb_sum.top_surface_hotspots)
     {
         assert_eq!(r.residue_num, map_expected(d.residue_num));
-    }
-    for (d, r) in dense_sum
-        .surface_aggregation_patches
-        .iter()
-        .zip(&reb_sum.surface_aggregation_patches)
-    {
-        assert_eq!(r.residue_1based, map_expected(d.residue_1based));
     }
     for (d, r) in dense_sum
         .disulfide_pairs
@@ -1255,13 +1079,6 @@ fn test_hse_coordinate_mode_polymer_rebased_shifts_all_six_1based_lists_and_keep
         .map(|&m| map_expected(m))
         .collect();
     assert_eq!(reb_sum.metal_coordinated_residues, expected_metals);
-    for (d, r) in dense_sum
-        .electrostatic_patches
-        .iter()
-        .zip(&reb_sum.electrostatic_patches)
-    {
-        assert_eq!(r.residue_1based, map_expected(d.residue_1based));
-    }
 }
 
 #[test]
@@ -1412,10 +1229,6 @@ fn test_max_sap_8a_matches_eligible_surface_aggregation_patch_predicate() {
         hotspots[2].sap_8a
     );
     assert!(
-        summary.surface_aggregation_patches.is_empty(),
-        "Pro[0] is not a hydrophobic patch center; patches must be empty"
-    );
-    assert!(
         summary.max_sap_8a < SAP_8A_PATCH_THRESHOLD,
         "INV-SAP-MAX-PATCH-PARITY-1: max_sap_8a ({}) must exclude non-patch-center Pro[0] ({}) and stay < 0.85",
         summary.max_sap_8a,
@@ -1423,204 +1236,6 @@ fn test_max_sap_8a_matches_eligible_surface_aggregation_patch_predicate() {
     );
     let expected_eligible_max = hotspots[1].sap_8a.max(hotspots[2].sap_8a);
     assert_eq!(summary.max_sap_8a, expected_eligible_max);
-}
-
-fn test_hse_frame(up: u8, down: u8, c8: u8) -> ResidueHseFrame {
-    ResidueHseFrame {
-        ca: [0.0, 0.0, 0.0],
-        unit_dir: [0.0, 0.0, 1.0],
-        up,
-        down,
-        c8,
-    }
-}
-
-#[test]
-fn test_propka_3d_exact_titration_curve_reference_oracle_and_root_consistency() {
-    use super::propka_pi::compute_propka_lite_3d_titration;
-
-    let seq = [
-        Residue::D,
-        Residue::E,
-        Residue::H,
-        Residue::K,
-        Residue::R,
-        Residue::C,
-        Residue::Y,
-        Residue::A,
-        Residue::D,
-        Residue::K,
-    ];
-    let atoms =
-        synthesize_ideal_backbone(&seq, &[(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 10]);
-    let frames = vec![
-        test_hse_frame(18, 10, 6), // D: burial_excess=6, salt=1
-        test_hse_frame(15, 10, 5), // E: burial_excess=3, salt=0
-        test_hse_frame(16, 8, 5),  // H: burial_excess=4, salt=0
-        test_hse_frame(17, 9, 6),  // K: burial_excess=5, salt=2
-        test_hse_frame(10, 6, 4),  // R: unshifted
-        test_hse_frame(14, 8, 4),  // C: burial_excess=2, salt=0
-        test_hse_frame(10, 6, 4),  // Y: unshifted
-        test_hse_frame(10, 6, 4),  // A
-        test_hse_frame(10, 6, 4),  // D: unshifted
-        test_hse_frame(10, 6, 4),  // K: unshifted
-    ];
-    let input = HseSapInput {
-        residues: Some(&seq),
-        ..HseSapInput::new(&atoms)
-    };
-    let titr = compute_propka_lite_3d_titration(
-        &input,
-        PropkaDomainSpec::FullAtomChain,
-        &frames,
-        &[true; 10],
-        &[1, 0, 0, 2, 0, 0, 0, 0, 0, 0],
-        &[None; 10],
-    )
-    .expect("propka titration");
-
-    let oracle_pkas_acid = [
-        4.05_f64 + 0.08 * 6.0 - 0.40 * 1.0,
-        4.45_f64 + 0.08 * 3.0,
-        9.00_f64 + 0.08 * 2.0,
-        10.00_f64,
-        4.05_f64,
-        3.55_f64,
-    ];
-    let oracle_pkas_base = [
-        5.98_f64 - 0.08 * 4.0,
-        10.00_f64 - 0.08 * 5.0 + 0.40 * 2.0,
-        12.00_f64,
-        10.00_f64,
-        7.50_f64,
-    ];
-    for (k, &got) in titr.charge_curve_ph55_95.iter().enumerate() {
-        #[expect(clippy::cast_precision_loss, reason = "k in 0..17")]
-        let ph = 5.50_f64 + 0.25 * (k as f64);
-        let pos: f64 = oracle_pkas_base
-            .iter()
-            .map(|&pka| 1.0 / (1.0 + 10.0_f64.powf(ph - pka)))
-            .sum();
-        let neg: f64 = oracle_pkas_acid
-            .iter()
-            .map(|&pka| 1.0 / (1.0 + 10.0_f64.powf(pka - ph)))
-            .sum();
-        assert!(
-            (f64::from(got) - (pos - neg)).abs() < 1e-5,
-            "Knot k={k} (pH {ph}): got {got}, expected {}",
-            pos - neg
-        );
-        if k > 0 {
-            assert!(
-                got <= titr.charge_curve_ph55_95[k - 1],
-                "3D titration curve must be monotonically non-increasing"
-            );
-        }
-    }
-    assert!(titr.pi_3d >= 5.50 && titr.pi_3d <= 9.50);
-    let idx_below = (0usize..16)
-        .rfind(|&k| {
-            #[expect(clippy::cast_precision_loss, reason = "k in 0..16")]
-            let ph_k = 5.50_f32 + 0.25_f32 * (k as f32);
-            ph_k <= titr.pi_3d
-        })
-        .unwrap_or(0);
-    assert!(titr.charge_curve_ph55_95[idx_below] >= -0.05);
-    assert!(titr.charge_curve_ph55_95[idx_below + 1] <= 0.05);
-}
-
-#[test]
-fn test_propka_3d_exact_titration_curve_zn_finger_zero_perturbation_and_all_shifted() {
-    use super::propka_pi::compute_propka_lite_3d_titration;
-    use pvault_core::biophysics::AaComposition;
-
-    let zn_seq = [
-        Residue::C,
-        Residue::C,
-        Residue::C,
-        Residue::C,
-        Residue::K,
-        Residue::K,
-        Residue::K,
-        Residue::K,
-        Residue::D,
-        Residue::D,
-        Residue::D,
-    ];
-    let zn_atoms =
-        synthesize_ideal_backbone(&zn_seq, &[(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 11]);
-    let surface_frames = vec![test_hse_frame(8, 6, 3); zn_seq.len()];
-    let mut zn_cys_states = [None; 11];
-    zn_cys_states[0..4].fill(Some(CysRedoxState::MetalCoordinated));
-    let zn_input = HseSapInput {
-        residues: Some(&zn_seq),
-        ..HseSapInput::new(&zn_atoms)
-    };
-    let zn_titr = compute_propka_lite_3d_titration(
-        &zn_input,
-        PropkaDomainSpec::FullAtomChain,
-        &surface_frames,
-        &[true; 11],
-        &[0u8; 11],
-        &zn_cys_states,
-    )
-    .expect("zn titration");
-    let zn_comp = AaComposition::from_residues(&zn_seq);
-    let zn_pi_1d = zn_comp.isoelectric_point();
-    let zn_shifted_1d = zn_comp.compute_shifted_charge_curve_ph55_95(zn_pi_1d, zn_titr.pi_3d);
-    assert!(zn_titr.pi_3d > zn_pi_1d);
-    assert!(
-        zn_titr.charge_curve_ph55_95[16] > zn_shifted_1d[16] + 1.0,
-        "At pH 9.50, exact 3D curve ({}) must stay strictly above rigid-shifted 1D curve ({})",
-        zn_titr.charge_curve_ph55_95[16],
-        zn_shifted_1d[16]
-    );
-
-    // Zero-perturbation parity: all surface/unshifted residues, 0 disulfide/metal Cys -> bit-exact
-    let plain_titr = compute_propka_lite_3d_titration(
-        &zn_input,
-        PropkaDomainSpec::FullAtomChain,
-        &surface_frames,
-        &[false; 11],
-        &[0u8; 11],
-        &[None; 11],
-    )
-    .expect("plain titration");
-    assert_eq!(
-        plain_titr.charge_curve_ph55_95,
-        zn_comp.compute_charge_curve_ph55_95(),
-        "Zero-perturbation 3D titration curve must be bit-exact with 1D curve"
-    );
-
-    // All-shifted-residues edge case (`unshifted_comp.total_len() == 0`): free N/C-termini preserved
-    let all_shifted_seq = [Residue::D, Residue::K];
-    let all_shifted_atoms = synthesize_ideal_backbone(
-        &all_shifted_seq,
-        &[(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 2],
-    );
-    let buried_frames = [test_hse_frame(16, 10, 6); 2];
-    let all_shifted_input = HseSapInput {
-        residues: Some(&all_shifted_seq),
-        ..HseSapInput::new(&all_shifted_atoms)
-    };
-    let all_shifted_titr = compute_propka_lite_3d_titration(
-        &all_shifted_input,
-        PropkaDomainSpec::FullAtomChain,
-        &buried_frames,
-        &[true, true],
-        &[0, 0],
-        &[None, None],
-    )
-    .expect("all-shifted titration");
-    let ph55_expected = 1.0 / (1.0 + 10.0_f64.powf(5.50 - 7.50))
-        + 1.0 / (1.0 + 10.0_f64.powf(5.50 - (10.00 - 0.32)))
-        - 1.0 / (1.0 + 10.0_f64.powf(3.55 - 5.50))
-        - 1.0 / (1.0 + 10.0_f64.powf((4.05 + 0.32) - 5.50));
-    assert!(
-        (f64::from(all_shifted_titr.charge_curve_ph55_95[0]) - ph55_expected).abs() < 1e-5,
-        "Free N/C-termini must be preserved when unshifted_comp is empty: got {}, expected {ph55_expected}",
-        all_shifted_titr.charge_curve_ph55_95[0]
-    );
 }
 
 fn build_convex_protrusion_and_idr_fixture() -> (Vec<Residue>, Vec<BackboneResidueAtoms>) {
@@ -1670,70 +1285,23 @@ fn build_convex_protrusion_and_idr_fixture() -> (Vec<Residue>, Vec<BackboneResid
 }
 
 #[test]
-fn test_electrostatic_patches_retains_convex_folded_protrusion_and_excludes_idr_tail() {
+fn test_oracle_surface_sap_and_phi_profile_retains_convex_folded_protrusion_and_excludes_idr_tail()
+{
     let (seq, atoms) = build_convex_protrusion_and_idr_fixture();
     let mut plddt = vec![96u8; seq.len()];
     for q in &mut plddt[18..26] {
         *q = 60;
     }
 
-    let (hotspots, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+    let prof = compute_surface_sap_and_phi_profile(&HseSapInput {
         residues: Some(&seq),
         quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
         ..HseSapInput::new(&atoms)
     });
-
-    assert_eq!(
-        hotspots[0].hse_up, 0,
-        "Convex protrusion E1 must have hse_up == 0"
-    );
-    assert!(
-        hotspots[0].hse_down >= 13,
-        "Convex protrusion E1 must have hse_down >= 13, got {}",
-        hotspots[0].hse_down
-    );
-    assert!(
-        summary
-            .electrostatic_patches
-            .iter()
-            .any(|p| p.residue_1based.get() == 1 && p.hse_up == 0),
-        "Maximally exposed convex folded residue E1 (hse_up=0, coord_10a>=13, pLDDT=96) must be retained: {:?}",
-        summary.electrostatic_patches
-    );
-    assert!(
-        hotspots[21].hse_up + hotspots[21].hse_down < 10,
-        "Extended IDR tail K22 must have coord_10a < 10"
-    );
-    assert!(
-        !summary
-            .electrostatic_patches
-            .iter()
-            .any(|p| p.residue_1based.get() >= 19),
-        "Extended moderate-pLDDT IDR tail must be excluded: {:?}",
-        summary.electrostatic_patches
-    );
-
-    let high_plddt = vec![95u8; seq.len()];
-    let (_, high_q_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&seq),
-        quality_track: PerResidue3dQuality::PredictedPlddt(&high_plddt),
-        ..HseSapInput::new(&atoms)
-    });
-    assert!(
-        !high_q_summary
-            .electrostatic_patches
-            .iter()
-            .any(|p| p.residue_1based.get() >= 19),
-        "Extended tail with coord_10a < 10 must be excluded even at pLDDT=95: {:?}",
-        high_q_summary.electrostatic_patches
-    );
-    assert!(
-        high_q_summary
-            .electrostatic_patches
-            .iter()
-            .any(|p| p.residue_1based.get() == 1 && p.hse_up == 0),
-        "Convex folded residue E1 must remain included at pLDDT=95"
-    );
+    assert_eq!(prof.hse_up[0], 0);
+    assert!(prof.sap_globular_flags[0]);
+    assert!(prof.phi_15a[0].abs() >= ELECTROSTATIC_PATCH_PHI_THRESHOLD);
+    assert!(!prof.sap_globular_flags[21]);
 }
 
 #[test]

@@ -170,17 +170,27 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
         &json!({ "cluster_id": 0, "construct_seq": gcn4 }),
     )?;
     assert_eq!(gcn4_val["chains"][0]["longest_idr"].as_u64(), Some(0));
+    let idr_1d = format!("PEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEP{flz1}");
     let flz1_val = server.call_tool(
         "pvault_evaluate_construct",
-        &json!({ "cluster_id": 0, "construct_seq": flz1 }),
+        &json!({ "cluster_id": 0, "construct_seq": idr_1d }),
     )?;
     assert!(flz1_val["chains"][0]["longest_idr"].as_u64().unwrap_or(0) >= 45);
+    assert!(
+        flz1_val["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"].as_str() == Some("LONG_DISORDERED_SEGMENT")
+                && d["severity"].as_str() == Some("info"))
+    );
     Ok(())
 }
 
 #[test]
 fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> anyhow::Result<()> {
     let flz1 = concat!(
+        "PEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEP",
         "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
         "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
         "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
@@ -273,7 +283,7 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
     );
     assert_eq!(
         flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["end"].as_u64(),
-        Some(177)
+        Some(232)
     );
     assert!(
         flz1_mcp["diagnostics"]

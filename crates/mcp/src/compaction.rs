@@ -240,10 +240,8 @@ fn progressively_trim_tool_payload(
 
 const NESTED_TRIMMABLE_PREVIEW_ARRAYS: &[(&str, &str)] = &[
     ("spatial_conservation", "top_surface_hotspots"),
-    ("spatial_conservation", "surface_aggregation_patches"),
     ("spatial_conservation", "disulfide_pairs"),
     ("spatial_conservation", "exposed_free_cysteines"),
-    ("spatial_conservation", "electrostatic_patches"),
     ("epistasis", "top_couplings"),
     ("dms_window", "top_double_mutants"),
     ("dms_window", "top_single_mutants"),

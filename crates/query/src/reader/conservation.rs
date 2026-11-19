@@ -3,7 +3,7 @@
 
 use crate::reader::VaultReader;
 use pvault_codec::delta_codec::{DeltaDecodeContext, accumulate_record_column_counts_with_lut};
-use pvault_core::blosum::BLOSUM62_BG_PROBS;
+use pvault_core::blosum::{BLOSUM62_BG_PROBS, blosum62_dirichlet_column_delta_e};
 use pvault_core::types::{
     CentroidCol0, ClusterId, ClusterMemberRole, IdentityBucket, LogoResidueCount, Residue, SeqId,
 };
@@ -228,20 +228,11 @@ impl ColumnConservationStats {
             }
         }
 
-        // Compute Dirichlet-regularized zero-shot DMS landscape across the 20 canonical amino acids.
-        // Because both p_mut and p_wt share the same Dirichlet denominator (non_gap_total + 1.0),
-        // the denominator cancels identically in p_mut / p_wt = mut_num / wt_num.
-        let wt_idx = fallback_aa.as_usize().min(19);
-        let inv_wt_num = 1.0 / ((counts[wt_idx] as f32) + BLOSUM62_BG_PROBS[wt_idx].max(1e-4));
-        let mut dms_delta_e = [0.0f32; 20];
-        for (aa_idx, slot) in dms_delta_e.iter_mut().enumerate() {
-            if aa_idx == wt_idx {
-                *slot = 0.0;
-            } else {
-                let mut_num = (counts[aa_idx] as f32) + BLOSUM62_BG_PROBS[aa_idx].max(1e-4);
-                *slot = (mut_num * inv_wt_num).log2();
-            }
-        }
+        // Unified PSI-BLAST BLOSUM62 conditional Dirichlet posterior (Henikoff & Henikoff 1996;
+        // Altschul et al. 1997, beta = 10.0). `compute_filtered_column_profile` overwrites this
+        // with effective column depth `M_eff_i = neff * occupancy_i` once clade `neff` is known.
+        let dms_delta_e =
+            blosum62_dirichlet_column_delta_e(&aa_frequencies, canon_total as f32, fallback_aa);
 
         let smoothed_entropy_bits = compute_dirichlet_smoothed_entropy_bits(counts, canon_total);
         let info_content_bits = if canon_total > 0 {
@@ -373,7 +364,7 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             &matched_ids,
         )?;
 
-        let (columns, entropy_sum) = finalize_column_stats_from_counts(
+        let (mut columns, entropy_sum) = finalize_column_stats_from_counts(
             &profile.residues,
             &match_diff,
             &mut col_counts,
@@ -384,6 +375,14 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
         let (neff, neff_per_sqrt_len) =
             compute_weighted_neff(&bucket_counts, mean_h, matched_seq_count, c_len);
         let foldability_tier = FoldabilityTier::from_neff(neff);
+
+        // Finalize per-column DMS landscape with effective column depth `M_eff_i = neff * occupancy_i`
+        // under the unified PSI-BLAST BLOSUM62 conditional Dirichlet posterior (beta = 10.0).
+        for (col, &centroid_aa) in columns.iter_mut().zip(profile.residues.iter()) {
+            let m_eff_i = (neff * col.occupancy).max(0.0);
+            col.dms_delta_e =
+                blosum62_dirichlet_column_delta_e(&col.aa_frequencies, m_eff_i, centroid_aa);
+        }
 
         Ok(CladeConservationProfile {
             cluster_id,

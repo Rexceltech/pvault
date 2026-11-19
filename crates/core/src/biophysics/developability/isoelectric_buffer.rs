@@ -68,44 +68,25 @@ fn is_zero_charge_curve(curve: &[f32; 17]) -> bool {
     curve.iter().all(|&z| z.to_bits().trailing_zeros() >= 31)
 }
 
-fn shift_17_point_curve_linear(base: &[f32; 17], delta_pi: f64) -> [f32; 17] {
-    if is_zero_charge_curve(base) {
-        return [0.0; 17];
-    }
-    core::array::from_fn(|k| {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "k in 0..17 fits in u8; clamped pos in 0.0..=16.0 maps into 0..=16 and bounded net charge fits f32"
-        )]
-        {
-            let target_ph = 5.50_f64 + 0.25_f64 * f64::from(k as u8) - delta_pi;
-            let pos = ((target_ph - 5.50_f64) / 0.25_f64).clamp(0.0_f64, 16.0_f64);
-            let idx = (pos.floor() as usize).min(16);
-            let frac = pos - (idx as f64);
-            let val = if idx >= 16 || frac == 0.0 {
-                f64::from(base[idx])
-            } else {
-                let z0 = f64::from(base[idx]);
-                let z1 = f64::from(base[idx + 1]);
-                z0 + frac * (z1 - z0)
-            };
-            val as f32
-        }
-    })
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool signature"
+)]
+const fn is_zero_u16(val: &u16) -> bool {
+    *val == 0
 }
 
 /// Isoelectric precipitation dead-zone check at standard pH 7.4 with crash-checked Good's alkanesulfonate
-/// escape buffer recommendations (`MES`/`MOPS`/`HEPES`/`EPPS`), 17-knot titration curves (`pH 5.50..=9.50`),
-/// 1D N-to-C charge dipole asymmetry, and optional 3D `PROPKA-lite` $\text{pI}_{\text{3D}}$ (`RM-116`).
+/// escape buffer recommendations (`MES`/`MOPS`/`HEPES`/`EPPS`), 17-knot Bjellqvist titration curves
+/// (`pH 5.50..=9.50`, excluding verified non-titratable disulfide/metal-coordinated cysteines),
+/// and 1D N-to-C charge dipole asymmetry (`INV-WAVE5-COMPLEX-PH-WINDOW-1`, `INV-PI-BINARY-CYS-MASK-1`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize)]
 pub struct IsoelectricBufferAuditDto {
     pub in_precipitation_zone: bool,
     pub active_pi: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub isoelectric_point_3d: Option<f32>,
-    #[serde(skip)]
-    pub effective_charge_3d_ph74: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub non_titratable_cys_masked: u16,
     pub net_charge_ph74: f32,
     pub charge_mes_ph60: f32,
     pub charge_epps_ph85: f32,
@@ -119,8 +100,6 @@ pub struct IsoelectricBufferAuditDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_basic_charge: Option<f32>,
     pub charge_curve_ph55_95: [f32; 17],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub charge_curve_3d_ph55_95: Option<[f32; 17]>,
 }
 
 impl IsoelectricBufferAuditDto {
@@ -131,7 +110,8 @@ impl IsoelectricBufferAuditDto {
         is_zero_charge_curve(&self.charge_curve_ph55_95)
     }
 
-    /// Evaluates the 1D precipitation predicate at grid index `m` (`pH 6.00..=8.50`, `step = 0.05 pH`).
+    /// Evaluates the 1D Bjellqvist (binary Cys-masked) precipitation predicate at grid index `m`
+    /// (`pH 6.00..=8.50`, `step = 0.05 pH`).
     #[inline]
     #[must_use]
     pub fn crashes_1d_at_grid(&self, m: usize) -> bool {
@@ -144,61 +124,26 @@ impl IsoelectricBufferAuditDto {
             || z_hat.abs() < ISOELECTRIC_CRASH_ABS_Z_FLOOR
     }
 
-    /// Evaluates the 3D `PROPKA-lite` precipitation predicate at grid index `m` (`pH 6.00..=8.50`).
-    #[inline]
-    #[must_use]
-    pub fn crashes_3d_at_grid(&self, m: usize) -> bool {
-        if self.is_empty_slice() {
-            return false;
-        }
-        let Some(p3) = self.isoelectric_point_3d else {
-            return false;
-        };
-        let ph = ph_at_grid_index(m);
-        let low_z = self.charge_curve_3d_ph55_95.as_ref().is_some_and(|c3| {
-            interpolate_charge_curve_at_grid(c3, m).abs() < ISOELECTRIC_CRASH_ABS_Z_FLOOR
-        });
-        (ph - f64::from(p3)).abs() <= ISOELECTRIC_CRASH_PI_MARGIN || low_z
-    }
-
     /// Unified single-chain and complex precipitation predicate at grid index `m` (`m = 28` is `pH 7.40`).
     #[inline]
     #[must_use]
     pub fn crashes_at_grid(&self, m: usize) -> bool {
-        self.crashes_1d_at_grid(m) || self.crashes_3d_at_grid(m)
+        self.crashes_1d_at_grid(m)
     }
 
-    /// Returns the active (3D-shifted if available, otherwise 1D) interpolated net charge at grid index `m`.
+    /// Returns the interpolated net charge at grid index `m`.
     #[inline]
     #[must_use]
     pub fn active_charge_at_grid_f64(&self, m: usize) -> f64 {
-        if let Some(c3) = &self.charge_curve_3d_ph55_95 {
-            interpolate_charge_curve_at_grid(c3, m)
-        } else {
-            interpolate_charge_curve_at_grid(&self.charge_curve_ph55_95, m)
-        }
+        interpolate_charge_curve_at_grid(&self.charge_curve_ph55_95, m)
     }
 
-    /// Returns `true` when the 1D sequence baseline falls inside the pH 7.40 precipitation zone
-    /// ($|\text{pI}_{1\text{D}} - 7.40| \le 0.50$ or $|\hat{Z}_{1\text{D}}(7.40)| < 1.50$).
+    /// Returns `true` when the polypeptide falls inside the pH 7.40 precipitation zone
+    /// ($|\text{pI} - 7.40| \le 0.50$ or $|\hat{Z}(7.40)| < 1.50$).
     #[inline]
     #[must_use]
     pub fn crashes_1d_at_ph74(&self) -> bool {
         self.crashes_1d_at_grid(PH_GRID_IDX_HEPES_74)
-    }
-
-    /// Returns `Some((pi_3d, effective_charge_3d_ph74))` when a 3D `PROPKA-lite` shifted isoelectric point
-    /// puts the folded state inside the pH 7.40 precipitation zone
-    /// ($|\text{pI}_{3\text{D}} - 7.40| \le 0.50$ or $|\hat{Z}_{3\text{D}}(7.40)| < 1.50$).
-    #[inline]
-    #[must_use]
-    pub fn crashes_3d_at_ph74(&self) -> Option<(f32, Option<f32>)> {
-        let p3 = self.isoelectric_point_3d?;
-        if self.crashes_3d_at_grid(PH_GRID_IDX_HEPES_74) {
-            Some((p3, self.effective_charge_3d_ph74))
-        } else {
-            None
-        }
     }
 
     /// Recomputes `in_precipitation_zone` (`m = 28`) and crash-checks single-chain Good's alkanesulfonate
@@ -249,98 +194,33 @@ impl IsoelectricBufferAuditDto {
             }
         }
     }
-
-    /// Attaches an optional 3D `PROPKA-lite` isoelectric point (`pi_3d`) and exact per-residue
-    /// 17-knot 3D Henderson-Hasselbalch titration curve (`curve_3d`, `pH 5.50..=9.50`), refreshing
-    /// `effective_charge_3d_ph74`, `in_precipitation_zone`, and crash-checked escape buffers
-    /// (`INV-PROPKA-EXACT-3D-CURVE-1`, `INV-WAVE5-COMPLEX-PH-WINDOW-1`).
-    ///
-    /// When `pi_3d` is `Some` and `curve_3d` is `None` (standalone scalar callers without 3D
-    /// coordinates), falls back to shifting `self.charge_curve_ph55_95` by `pi_3d - active_pi`.
-    #[inline]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
-    )]
-    pub fn attach_3d_titration(&mut self, pi_3d: Option<f32>, curve_3d: Option<[f32; 17]>) {
-        if self.is_empty_slice() {
-            self.isoelectric_point_3d = None;
-            self.effective_charge_3d_ph74 = None;
-            self.charge_curve_3d_ph55_95 = None;
-            self.refresh_precipitation_and_escape_buffers();
-            return;
-        }
-        self.isoelectric_point_3d = pi_3d.map(round_2dp);
-        if let Some(p3) = self.isoelectric_point_3d {
-            let resolved_curve = curve_3d.unwrap_or_else(|| {
-                let delta_pi = f64::from(p3) - f64::from(self.active_pi);
-                shift_17_point_curve_linear(&self.charge_curve_ph55_95, delta_pi)
-            });
-            let z74_3d =
-                interpolate_charge_curve_at_grid(&resolved_curve, PH_GRID_IDX_HEPES_74) as f32;
-            self.effective_charge_3d_ph74 = Some(round_2dp(z74_3d));
-            self.charge_curve_3d_ph55_95 = Some(resolved_curve);
-        } else {
-            self.effective_charge_3d_ph74 = None;
-            self.charge_curve_3d_ph55_95 = None;
-        }
-        self.refresh_precipitation_and_escape_buffers();
-    }
-
-    /// Attaches an optional 3D structure-shifted `PROPKA-lite` isoelectric point (`pi_3d`)
-    /// without a precomputed 3D titration curve, synthesizing a shifted 17-knot 3D curve and
-    /// refreshing `in_precipitation_zone` and crash-checked escape buffers.
-    #[inline]
-    pub fn attach_3d_pi(&mut self, pi_3d: Option<f32>) {
-        self.attach_3d_titration(pi_3d, None);
-    }
-
-    /// Attaches an optional 3D `PROPKA-lite` isoelectric point (`pi_3d`) alongside `mature_residues`,
-    /// evaluating exact `f64 -> f32` `charge_curve_3d_ph55_95` and refreshing crash-checked escape buffers
-    /// so monomer diagnostics and multimer co-lysis sweeps share bit-exact parity (`INV-WAVE5-COMPLEX-PH-WINDOW-1`).
-    #[inline]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
-    )]
-    pub fn attach_3d_pi_for_residues(&mut self, mature_residues: &[Residue], pi_3d: Option<f32>) {
-        if mature_residues.is_empty() || self.is_empty_slice() {
-            self.isoelectric_point_3d = None;
-            self.effective_charge_3d_ph74 = None;
-            self.charge_curve_3d_ph55_95 = None;
-            self.refresh_precipitation_and_escape_buffers();
-            return;
-        }
-        self.isoelectric_point_3d = pi_3d.map(round_2dp);
-        if let Some(p3) = self.isoelectric_point_3d {
-            let comp = AaComposition::from_residues(mature_residues);
-            let curve_3d = comp.compute_shifted_charge_curve_ph55_95(self.active_pi, p3);
-            let z74_3d = interpolate_charge_curve_at_grid(&curve_3d, PH_GRID_IDX_HEPES_74) as f32;
-            self.effective_charge_3d_ph74 = Some(round_2dp(z74_3d));
-            self.charge_curve_3d_ph55_95 = Some(curve_3d);
-        } else {
-            self.effective_charge_3d_ph74 = None;
-            self.charge_curve_3d_ph55_95 = None;
-        }
-        self.refresh_precipitation_and_escape_buffers();
-    }
 }
 
 /// Evaluates pH 7.40 isoelectric precipitation risk ($|\text{pI} - 7.40| \le 0.50$ or $|\hat{Z}(7.40)| < 1.50$),
 /// 17-knot unrounded `f64 -> f32` titration curves (`pH 5.50..=9.50`), N-to-C 1D charge dipole asymmetry,
 /// and crash-checked non-chelating Good's alkanesulfonate escape buffers (`MES pH 6.0`/`MOPS pH 6.8` and `EPPS pH 8.5`/`EPPS pH 8.0`).
 #[must_use]
+pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> IsoelectricBufferAuditDto {
+    evaluate_isoelectric_buffer_audit_with_masked_cys(mature_residues, 0)
+}
+
+/// Evaluates the Bjellqvist isoelectric point, 17-knot titration curve (`pH 5.50..=9.50`), and
+/// crash-checked Good's escape buffers after excluding `non_titratable_cys_masked` verified
+/// disulfide-bonded or metal-coordinated cysteines (`INV-PI-BINARY-CYS-MASK-1`).
+#[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
 )]
-pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> IsoelectricBufferAuditDto {
+pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
+    mature_residues: &[Residue],
+    non_titratable_cys_masked: u16,
+) -> IsoelectricBufferAuditDto {
     if mature_residues.is_empty() {
         return IsoelectricBufferAuditDto {
             in_precipitation_zone: false,
             active_pi: 7.0,
-            isoelectric_point_3d: None,
-            effective_charge_3d_ph74: None,
+            non_titratable_cys_masked: 0,
             net_charge_ph74: 0.0,
             charge_mes_ph60: 0.0,
             charge_epps_ph85: 0.0,
@@ -350,10 +230,10 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
             recommended_basic_buffer: None,
             recommended_basic_charge: None,
             charge_curve_ph55_95: [0.0; 17],
-            charge_curve_3d_ph55_95: None,
         };
     }
-    let comp = AaComposition::from_residues(mature_residues);
+    let (comp, clamped_masked) = AaComposition::from_residues(mature_residues)
+        .without_titratable_cys(non_titratable_cys_masked);
     let pi = round_2dp(comp.isoelectric_point());
     let charge_curve_ph55_95 = comp.compute_charge_curve_ph55_95();
     let z74 = round_2dp(comp.net_charge_at_ph_f64(7.40) as f32);
@@ -374,8 +254,7 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
     let mut dto = IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
         active_pi: pi,
-        isoelectric_point_3d: None,
-        effective_charge_3d_ph74: None,
+        non_titratable_cys_masked: clamped_masked,
         net_charge_ph74: z74,
         charge_mes_ph60: z60,
         charge_epps_ph85: z85,
@@ -385,7 +264,6 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
         recommended_basic_buffer: None,
         recommended_basic_charge: None,
         charge_curve_ph55_95,
-        charge_curve_3d_ph55_95: None,
     };
     dto.refresh_precipitation_and_escape_buffers();
     dto
@@ -414,17 +292,17 @@ impl ComplexSubunitTitrationInput {
         }
     }
 
-    /// Builds a titration input from mature subunit `residues` and optional 3D shifted `pi_3d`.
+    /// Builds a titration input from mature subunit `residues` and `non_titratable_cys_masked` count.
     #[must_use]
     pub fn from_mature_residues(
         chain_index: usize,
         mature_residues: &[Residue],
-        pi_3d: Option<f32>,
+        non_titratable_cys_masked: u16,
     ) -> Self {
-        let mut buffer_audit = evaluate_isoelectric_buffer_audit(mature_residues);
-        if pi_3d.is_some() {
-            buffer_audit.attach_3d_pi_for_residues(mature_residues, pi_3d);
-        }
+        let buffer_audit = evaluate_isoelectric_buffer_audit_with_masked_cys(
+            mature_residues,
+            non_titratable_cys_masked,
+        );
         Self {
             chain_index,
             buffer_audit,
@@ -434,21 +312,13 @@ impl ComplexSubunitTitrationInput {
     #[inline]
     #[must_use]
     pub fn active_pi(&self) -> f32 {
-        self.buffer_audit
-            .isoelectric_point_3d
-            .unwrap_or(self.buffer_audit.active_pi)
+        self.buffer_audit.active_pi
     }
 
     #[inline]
     #[must_use]
     pub fn crashes_1d_at_ph74(&self) -> bool {
         self.buffer_audit.crashes_1d_at_ph74()
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn crashes_3d_at_ph74(&self) -> bool {
-        self.buffer_audit.crashes_3d_at_ph74().is_some()
     }
 
     #[inline]
@@ -516,20 +386,8 @@ fn evaluate_ph_grid_point(
             continue;
         }
         any_non_empty = true;
-        let margin_1d = (ph - f64::from(audit.active_pi)).abs();
-        let abs_z_1d = interpolate_charge_curve_at_grid(&audit.charge_curve_ph55_95, m).abs();
-        let (margin, abs_z) = if let Some(p3) = audit.isoelectric_point_3d {
-            let abs_z_3d = audit
-                .charge_curve_3d_ph55_95
-                .as_ref()
-                .map_or(abs_z_1d, |c3| interpolate_charge_curve_at_grid(c3, m).abs());
-            (
-                margin_1d.min((ph - f64::from(p3)).abs()),
-                abs_z_1d.min(abs_z_3d),
-            )
-        } else {
-            (margin_1d, abs_z_1d)
-        };
+        let margin = (ph - f64::from(audit.active_pi)).abs();
+        let abs_z = interpolate_charge_curve_at_grid(&audit.charge_curve_ph55_95, m).abs();
         if audit.crashes_at_grid(m) {
             crashed += 1;
         }

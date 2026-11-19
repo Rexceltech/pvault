@@ -27,8 +27,8 @@ mod proptest_metamorphic;
 mod tests;
 
 pub use dto::{
-    ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
-    ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
+    ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, ComplexViabilityReportDto,
+    ConstructAuditQuery, ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
     ConstructDiagnosticItemDto, ConstructDiagnosticState, ConstructDomainSource,
     ConstructDomainSpanDto, ConstructNoveltyStatus, ConstructTemplateMutationDto,
     DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto, PdbSubunitMappingDto,
@@ -37,6 +37,7 @@ pub use dto::{
 pub use fasta_input::{
     MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, TolerantParsedChains, parse_audit_chains_tolerant,
 };
+pub use pvault_core::types::CofactorClass;
 pub use surface_and_rescue::{
     Cluster3dConstructEvalRequest, ClusterRescueEvalSpec, PreparedCluster3dConstructAudit,
 };
@@ -973,6 +974,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 shared_pdb_assemblies: &novelty_eval.shared_pdb_assemblies,
                 resolved_assembly_chains: &novelty_eval.resolved_assembly_chains,
                 partition: &partition,
+                per_chain_hits: input.per_chain_hits,
             },
             input.primary_clusters,
             input.explicit_cid,
@@ -1009,7 +1011,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut diagnostics,
         );
         let any_verified_3d_cofactor = has_any_verified_3d_cofactor(&chain_spines, &chains);
-        let cofactor_summary =
+        let (cofactor_summary, cofactors) =
             Self::collect_complex_cofactors(&chains, any_verified_3d_cofactor, &mut diagnostics);
         diagnostics.extend(novelty_eval.paralog_competition_diagnostics);
         diagnostics.extend(novelty_eval.monomer_assembly_diagnostics);
@@ -1045,6 +1047,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             compartment_conflict: pairing_eval.compartment_conflict,
             compartment_summary: pairing_eval.compartment_summary,
             cofactor_summary,
+            cofactors,
             shared_pdb_assemblies: novelty_eval.shared_pdb_assemblies,
             diagnostics,
             chains,
@@ -1287,13 +1290,12 @@ fn has_any_verified_3d_cofactor(
     chain_spines: &[chain_eval::PrecomputedChainSpine],
     chains: &[ChainViabilityDto],
 ) -> bool {
-    chain_spines.iter().any(|sp| {
-        sp.pre_resolved_3d
-            .as_ref()
-            .is_some_and(|c| !c.resolved_3d.bound_cofactors.is_empty())
-    }) || chains.iter().any(|c| {
-        c.surface_audit
-            .as_ref()
-            .is_some_and(|s| s.metal_coordinated_cysteines_count > 0)
-    })
+    chain_spines
+        .iter()
+        .any(|sp| !sp.verified_3d_cofactors.is_empty())
+        || chains.iter().any(|c| {
+            c.surface_audit
+                .as_ref()
+                .is_some_and(|s| s.metal_coordinated_cysteines_count > 0)
+        })
 }

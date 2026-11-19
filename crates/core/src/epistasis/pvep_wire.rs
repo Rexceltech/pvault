@@ -28,7 +28,11 @@ impl HoistedClusterEpistasisTable {
             self.collect_sparse_bitmask_entries(c_len, words_per_mask);
 
         let nnz_masks = sparse_cols.len() as u32;
-        let (contact_offsets, contact_neighbors, cutoff_angstroms) = match &self.contacts_3d {
+        let active_csr = match self.gating_mode {
+            EpistasisGatingMode::Contact3dGated => self.contacts_3d.as_ref(),
+            EpistasisGatingMode::ApcBackgroundCorrected => self.apc_coupled_pairs.as_ref(),
+        };
+        let (contact_offsets, contact_neighbors, cutoff_angstroms) = match active_csr {
             Some(csr) if csr.offsets.len() == c_len + 1 => (
                 csr.offsets.as_slice(),
                 csr.neighbors.as_slice(),
@@ -128,6 +132,13 @@ impl HoistedClusterEpistasisTable {
         out.extend_from_slice(&self.epistasis_report.evaluated_seqs.to_le_bytes());
         out.extend_from_slice(&self.mean_apc_mi.to_le_bytes());
         out.extend_from_slice(&cutoff_angstroms.to_le_bytes());
+        let neff_clean = if self.effective_neff.is_finite() && self.effective_neff >= 0.0 {
+            self.effective_neff
+        } else {
+            0.0
+        };
+        out.extend_from_slice(&neff_clean.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
         debug_assert_eq!(out.len(), PVEP_HEADER_BYTES);
     }
 
@@ -265,21 +276,24 @@ impl HoistedClusterEpistasisTable {
             couplings_f32_start,
             couplings_cols_start,
         )?;
-        let contacts_3d =
-            if hdr.gating_mode == EpistasisGatingMode::Contact3dGated || hdr.n_contacts > 0 {
-                Some(HoistedColumn3dContacts {
-                    offsets: contact_offsets,
-                    neighbors: contact_neighbors,
-                    cutoff_angstroms: hdr.cutoff_angstroms,
-                })
-            } else {
-                None
-            };
+        let csr_table = HoistedColumn3dContacts {
+            offsets: contact_offsets,
+            neighbors: contact_neighbors,
+            cutoff_angstroms: hdr.cutoff_angstroms,
+        };
+        csr_table.validate(hdr.c_len)?;
+        let (contacts_3d, apc_coupled_pairs) = match hdr.gating_mode {
+            EpistasisGatingMode::Contact3dGated => (Some(csr_table), None),
+            EpistasisGatingMode::ApcBackgroundCorrected => {
+                (None, (hdr.n_contacts > 0).then_some(csr_table))
+            }
+        };
 
         Ok(Self {
             cluster_id: hdr.cluster_id,
             centroid_residues,
             sampled_rows: hdr.sampled_rows,
+            effective_neff: hdr.effective_neff,
             col_residue_masks,
             dms_delta_e,
             ultraconserved_flags,
@@ -292,6 +306,7 @@ impl HoistedClusterEpistasisTable {
             },
             gating_mode: hdr.gating_mode,
             contacts_3d,
+            apc_coupled_pairs,
             col_apc_marginal,
             mean_apc_mi: hdr.mean_apc_mi,
         })
@@ -311,6 +326,7 @@ struct ParsedPvepHeader {
     evaluated_seqs: u32,
     mean_apc_mi: f32,
     cutoff_angstroms: f32,
+    effective_neff: f32,
 }
 
 fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
@@ -350,19 +366,48 @@ fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
     let active_columns = read_u16_le(bytes, 26);
     let evaluated_seqs = read_u32_le(bytes, 28);
     let mean_apc_mi = read_f32_le(bytes, 32);
+    if !mean_apc_mi.is_finite() {
+        anyhow::bail!("PVEP mean_apc_mi must be finite");
+    }
     let cutoff_angstroms = read_f32_le(bytes, 36);
+    if !cutoff_angstroms.is_finite() || cutoff_angstroms < 0.0 {
+        anyhow::bail!("PVEP cutoff_angstroms must be finite and non-negative");
+    }
+    let effective_neff = read_f32_le(bytes, 40);
+    if !effective_neff.is_finite() || effective_neff < 0.0 {
+        anyhow::bail!("PVEP effective_neff must be finite and non-negative");
+    }
+    let reserved = read_u32_le(bytes, 44);
+    if reserved != 0 {
+        anyhow::bail!("PVEP reserved header pad must be 0, got {reserved}");
+    }
 
     let expected_bytes = PVEP_HEADER_BYTES
-        .checked_add(nnz_masks.saturating_mul(words_per_mask).saturating_mul(8))
-        .and_then(|v| v.checked_add(c_len.saturating_mul(20).saturating_mul(4)))
-        .and_then(|v| v.checked_add(c_len.saturating_mul(4)))
-        .and_then(|v| v.checked_add((c_len + 1).saturating_mul(4)))
-        .and_then(|v| v.checked_add(n_couplings.saturating_mul(12)))
-        .and_then(|v| v.checked_add(nnz_masks.saturating_mul(2)))
-        .and_then(|v| v.checked_add(n_contacts.saturating_mul(2)))
-        .and_then(|v| v.checked_add(n_couplings.saturating_mul(4)))
+        .checked_add(
+            nnz_masks
+                .checked_mul(words_per_mask)
+                .and_then(|v| v.checked_mul(8))
+                .ok_or_else(|| anyhow::anyhow!("PVEP sparse_words byte size overflow"))?,
+        )
+        .and_then(|v| {
+            c_len
+                .checked_mul(20)
+                .and_then(|c| c.checked_mul(4))
+                .and_then(|c| v.checked_add(c))
+        })
+        .and_then(|v| c_len.checked_mul(4).and_then(|c| v.checked_add(c)))
+        .and_then(|v| {
+            c_len
+                .checked_add(1)
+                .and_then(|c| c.checked_mul(4))
+                .and_then(|c| v.checked_add(c))
+        })
+        .and_then(|v| n_couplings.checked_mul(12).and_then(|c| v.checked_add(c)))
+        .and_then(|v| nnz_masks.checked_mul(2).and_then(|c| v.checked_add(c)))
+        .and_then(|v| n_contacts.checked_mul(2).and_then(|c| v.checked_add(c)))
+        .and_then(|v| n_couplings.checked_mul(4).and_then(|c| v.checked_add(c)))
         .and_then(|v| v.checked_add(nnz_masks))
-        .and_then(|v| v.checked_add(c_len.saturating_mul(3)))
+        .and_then(|v| c_len.checked_mul(3).and_then(|c| v.checked_add(c)))
         .ok_or_else(|| anyhow::anyhow!("PVEP payload section sizes overflow usize"))?;
     if bytes.len() != expected_bytes {
         anyhow::bail!(
@@ -383,6 +428,7 @@ fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
         evaluated_seqs,
         mean_apc_mi,
         cutoff_angstroms,
+        effective_neff,
     })
 }
 
@@ -467,14 +513,14 @@ fn read_f32_le(bytes: &[u8], offset: usize) -> f32 {
     f32::from_le_bytes(b)
 }
 
-/// Encodes a [`HoistedClusterEpistasisTable`] into a `PVEP` v1 binary wire frame (`INV-WIRE-PVEP-SPARSE-1`).
+/// Encodes a [`HoistedClusterEpistasisTable`] into a `PVEP` v2 binary wire frame (`INV-WIRE-PVEP-SPARSE-1`).
 #[inline]
 #[must_use]
 pub fn encode_epistasis_table_binary(table: &HoistedClusterEpistasisTable) -> Vec<u8> {
     table.encode_wire_bytes()
 }
 
-/// Decodes a [`HoistedClusterEpistasisTable`] from a `PVEP` v1 binary wire frame (`INV-WIRE-PVEP-SPARSE-1`).
+/// Decodes a [`HoistedClusterEpistasisTable`] from a `PVEP` v2 binary wire frame (`INV-WIRE-PVEP-SPARSE-1`).
 #[inline]
 pub fn decode_epistasis_table_binary(bytes: &[u8]) -> anyhow::Result<HoistedClusterEpistasisTable> {
     HoistedClusterEpistasisTable::decode_wire_bytes(bytes)

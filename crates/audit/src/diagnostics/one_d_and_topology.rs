@@ -873,10 +873,114 @@ fn format_long_idr_remediation_and_action(
     }
 }
 
+fn resolve_long_idr_span_and_provenance(
+    crop: &pvault_core::biophysics::SolubleCoreCropDto,
+    confirmed_3d_idr_spans: &[ConstructSpan1],
+) -> Option<(ConstructSpan1, crate::crop_3d::DisorderSpanProvenance)> {
+    let mut best_confirmed: Option<ConstructSpan1> = None;
+    let mut best_fallback: Option<ConstructSpan1> = None;
+    for sp in &crop.topology_spans {
+        if sp.kind != TopologySpanKind::LowComplexityIdr || sp.span.len_u16() < 50 {
+            continue;
+        }
+        let is_confirmed = confirmed_3d_idr_spans
+            .iter()
+            .any(|c| c.overlaps(sp.span) && c.len_u16() >= 20);
+        if is_confirmed {
+            if best_confirmed.is_none_or(|b| sp.span.len_u16() > b.len_u16()) {
+                best_confirmed = Some(sp.span);
+            }
+        } else if best_fallback.is_none_or(|b| sp.span.len_u16() > b.len_u16()) {
+            best_fallback = Some(sp.span);
+        }
+    }
+    if let Some(span) = best_confirmed {
+        Some((span, crate::crop_3d::DisorderSpanProvenance::Confirmed3d))
+    } else {
+        best_fallback.map(|span| {
+            (
+                span,
+                crate::crop_3d::DisorderSpanProvenance::Fallback1dUnobserved,
+            )
+        })
+    }
+}
+
+fn build_long_disordered_segment_diagnostic(
+    chain: &ChainViabilityDto,
+    crop_abstention_reason: Option<&str>,
+    confirmed_3d_idr_spans: &[ConstructSpan1],
+    is_cropped_slice: bool,
+) -> ConstructDiagnosticItemDto {
+    let crop = &chain.soluble_core_crop;
+    let (idr_span, provenance) = resolve_long_idr_span_and_provenance(crop, confirmed_3d_idr_spans)
+        .map_or(
+            (
+                crop.longest_idr_span(),
+                crate::crop_3d::DisorderSpanProvenance::Fallback1dUnobserved,
+            ),
+            |(sp, prov)| (Some(sp), prov),
+        );
+    let (severity, message, remediation, action_kind, action_payload) = match provenance {
+        crate::crop_3d::DisorderSpanProvenance::Confirmed3d => {
+            let (rem, ak, ap) = format_long_idr_remediation_and_action(
+                chain,
+                idr_span,
+                crop_abstention_reason,
+                is_cropped_slice,
+            );
+            let span_len = idr_span.map_or(u16::from(chain.longest_idr), |s| s.len_u16());
+            (
+                ConstructDiagnosticSeverity::Warning,
+                format!(
+                    "3D-confirmed long disordered segment detected (longest 3D-confirmed IDR = {span_len} aa >= 50 aa); elevated proteolysis and crystallization risk."
+                ),
+                rem,
+                ak,
+                ap,
+            )
+        }
+        crate::crop_3d::DisorderSpanProvenance::Fallback1dUnobserved => {
+            let span_lbl = idr_span.map_or_else(
+                || format!("{} aa", chain.longest_idr),
+                |s| {
+                    format!(
+                        "aa {}..={} ({} aa)",
+                        s.start_1based(),
+                        s.end_1based(),
+                        s.len_u16()
+                    )
+                },
+            );
+            (
+                ConstructDiagnosticSeverity::Info,
+                format!(
+                    "1D fallback disorder prediction (TOP-IDP25 / SEG-20 over 3D-unobserved region {span_lbl} >= 50 aa); verify against AlphaFold/PDB 3D structure before truncating."
+                ),
+                "1D disorder predictors are INFO-only without 3D structural confirmation; run AlphaFold/ColabFold or inspect a full-length 3D template before manually cropping this region."
+                    .to_owned(),
+                None,
+                None,
+            )
+        }
+    };
+    ConstructDiagnosticItemDto::for_chain(
+        chain,
+        severity,
+        ConstructDiagnosticCategory::TopologyAndIntent,
+        idr_span,
+        "LONG_DISORDERED_SEGMENT",
+        message,
+    )
+    .with_remediation(remediation)
+    .with_opt_action(action_kind, action_payload)
+}
+
 pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
     crop_abstention_reason: Option<&str>,
+    confirmed_3d_idr_spans: &[ConstructSpan1],
     is_cropped_slice: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
@@ -895,28 +999,12 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
         );
     }
     if chain.longest_idr >= 50 {
-        let idr_span = crop.longest_idr_span();
-        let (remediation, action_kind, action_payload) = format_long_idr_remediation_and_action(
+        out.push(build_long_disordered_segment_diagnostic(
             chain,
-            idr_span,
             crop_abstention_reason,
+            confirmed_3d_idr_spans,
             is_cropped_slice,
-        );
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                idr_span,
-                "LONG_DISORDERED_SEGMENT",
-                format!(
-                    "Long low-complexity/disordered region detected (longest IDR = {} aa >= 50 aa); elevated proteolysis and crystallization risk.",
-                    chain.longest_idr
-                ),
-            )
-            .with_remediation(remediation)
-            .with_opt_action(action_kind, action_payload),
-        );
+        ));
     }
 
     if chain.gravy >= 0.10 && intent != ConstructCompartmentIntent::Membrane {
@@ -952,7 +1040,6 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
 
 fn format_buffer_escape_remediation(
     buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
-    folded_3d: bool,
 ) -> String {
     let ac = buf
         .recommended_acidic_buffer
@@ -962,26 +1049,14 @@ fn format_buffer_escape_remediation(
         .zip(buf.recommended_basic_charge);
     match (ac, ba) {
         (Some((ac_buf, ac_z)), Some((ba_buf, ba_z))) => {
-            if folded_3d {
-                format!(
-                    "Use {ac_buf} (Z = {ac_z:+.1}) or {ba_buf} (Z = {ba_z:+.1}) with >= 150 mM NaCl to maintain electrostatic repulsion in the folded state."
-                )
-            } else {
-                format!(
-                    "Shift buffer pH away from pI: {ac_buf} (Z = {ac_z:+.1}) or {ba_buf} (Z = {ba_z:+.1}) with >= 150 mM NaCl."
-                )
-            }
+            format!(
+                "Shift buffer pH away from pI: {ac_buf} (Z = {ac_z:+.1}) or {ba_buf} (Z = {ba_z:+.1}) with >= 150 mM NaCl."
+            )
         }
         (Some((esc_buf, esc_z)), None) | (None, Some((esc_buf, esc_z))) => {
-            if folded_3d {
-                format!(
-                    "Use {esc_buf} (Z = {esc_z:+.1}) with >= 150 mM NaCl to maintain electrostatic repulsion in the folded state."
-                )
-            } else {
-                format!(
-                    "Shift buffer pH away from pI using {esc_buf} (Z = {esc_z:+.1}) with >= 150 mM NaCl."
-                )
-            }
+            format!(
+                "Shift buffer pH away from pI using {esc_buf} (Z = {esc_z:+.1}) with >= 150 mM NaCl."
+            )
         }
         (None, None) => {
             "No standard non-chelating sulfonate buffer in pH 6.0..=8.5 achieves |pH - pI| > 0.50 and |Z| >= 1.50; use high ionic strength (300-500 mM NaCl + 5-10% glycerol) to screen aggregation."
@@ -992,10 +1067,9 @@ fn format_buffer_escape_remediation(
 
 fn resolve_isoelectric_crash_severity_and_remediation(
     buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
-    folded_3d: bool,
     is_multimer: bool,
 ) -> (ConstructDiagnosticSeverity, String) {
-    let esc = format_buffer_escape_remediation(buf, folded_3d);
+    let esc = format_buffer_escape_remediation(buf);
     if is_multimer {
         (
             ConstructDiagnosticSeverity::Info,
@@ -1008,27 +1082,18 @@ fn resolve_isoelectric_crash_severity_and_remediation(
     }
 }
 
-fn format_ph74_crash_reason(pi: f32, z_ph74: Option<f32>, label_3d: bool) -> &'static str {
+fn format_ph74_crash_reason(pi: f32, z_ph74: f32) -> &'static str {
     let near_pi = (7.40_f64 - f64::from(pi)).abs() <= 0.50;
-    let low_z = z_ph74.is_some_and(|z| f64::from(z).abs() < 1.50);
-    match (near_pi, low_z, label_3d) {
-        (true, true, false) => {
-            "|7.40 - pI| <= 0.50 and |Z| < 1.50 risk aggregation during IMAC/lysis"
-        }
-        (true, false, false) => {
+    let low_z = f64::from(z_ph74).abs() < 1.50;
+    match (near_pi, low_z) {
+        (true, true) => "|7.40 - pI| <= 0.50 and |Z| < 1.50 risk aggregation during IMAC/lysis",
+        (true, false) => {
             "|7.40 - pI| <= 0.50 proximity to isoelectric point risks aggregation during IMAC/lysis"
         }
-        (false, true, false) => {
+        (false, true) => {
             "|Z| < 1.50 low net electrostatic repulsion risks aggregation during IMAC/lysis"
         }
-        (true, true, true) => {
-            "|7.40 - pI_3D| <= 0.50 and |Z_3D| < 1.50 risk folded-state aggregation"
-        }
-        (true, false, true) => {
-            "|7.40 - pI_3D| <= 0.50 proximity to folded isoelectric point risks aggregation"
-        }
-        (false, true, true) => "|Z_3D| < 1.50 low folded electrostatic repulsion risks aggregation",
-        (false, false, _) => "precipitation-zone proximity risks aggregation during IMAC/lysis",
+        (false, false) => "precipitation-zone proximity risks aggregation during IMAC/lysis",
     }
 }
 
@@ -1040,10 +1105,17 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let buf = &chain.buffer_audit;
+    let cys_note = if buf.non_titratable_cys_masked > 0 {
+        format!(
+            ", {} non-titratable disulfide/metal Cys masked",
+            buf.non_titratable_cys_masked
+        )
+    } else {
+        String::new()
+    };
     if buf.crashes_1d_at_ph74() {
-        let reason = format_ph74_crash_reason(buf.active_pi, Some(buf.net_charge_ph74), false);
-        let (sev, rem) =
-            resolve_isoelectric_crash_severity_and_remediation(buf, false, is_multimer);
+        let reason = format_ph74_crash_reason(buf.active_pi, buf.net_charge_ph74);
+        let (sev, rem) = resolve_isoelectric_crash_severity_and_remediation(buf, is_multimer);
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,
@@ -1052,44 +1124,20 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
                 None,
                 "ISOELECTRIC_CRASH_PH74",
                 format!(
-                    "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}, net charge Z(pH 7.40) = {:+.2} ({reason}).",
+                    "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.2} ({reason}).",
                     buf.active_pi, buf.net_charge_ph74
                 ),
             )
             .with_remediation(rem),
         );
-    } else if let Some((pi_3d, z_eff_opt)) = buf.crashes_3d_at_ph74() {
-        let z_eff_detail = z_eff_opt
-            .map(|z| format!(", effective folded Z_3D(pH 7.4) = {z:+.2}"))
-            .unwrap_or_default();
-        let reason = format_ph74_crash_reason(pi_3d, z_eff_opt, true);
-        let (sev, rem) = resolve_isoelectric_crash_severity_and_remediation(buf, true, is_multimer);
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                sev,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
-                None,
-                "ISOELECTRIC_3D_SHIFT_CRASH",
-                format!(
-                    "PROPKA-lite 3D burial desolvation / salt-bridge network shifts folded pI_3D to {pi_3d:.2} (1D pI = {:.2}{z_eff_detail}), entering the pH 7.40 precipitation zone ({reason}).",
-                    buf.active_pi
-                ),
-            )
-            .with_remediation(rem),
-        );
     } else {
-        let pi3d_note = buf
-            .isoelectric_point_3d
-            .map(|p| format!(", folded pI_3D = {p:.2}"))
-            .unwrap_or_default();
         out.push(make_chain_pass_diagnostic(
             chain,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
             None,
             "BUFFER_SOLUBILITY_PH74_PASS",
             format!(
-                "Safe pH 7.40 solubility buffer window: 1D sequence pI = {:.2}{pi3d_note}, net charge Z(pH 7.40) = {:+.1} (|pH - pI| > 0.50, |Z| >= 1.5).",
+                "Safe pH 7.40 solubility buffer window: Bjellqvist sequence pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.1} (|pH - pI| > 0.50, |Z| >= 1.5).",
                 buf.active_pi, buf.net_charge_ph74
             ),
         ));

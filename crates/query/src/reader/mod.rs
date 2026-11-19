@@ -2,6 +2,7 @@
 
 pub mod conservation;
 pub mod epistasis;
+pub mod epistasis_pool;
 pub mod export;
 pub mod lookup;
 pub mod motif_and_facet_search;
@@ -24,6 +25,12 @@ pub use epistasis::{
     SampledRowBitmask, VaultEpistasisExt, WIRE_MAGIC_EPISTASIS, decode_epistasis_table_binary,
     encode_epistasis_table_binary, parse_batch_fasta_constructs, parse_dms_window_spec,
     parse_labeled_construct_sequence,
+};
+pub use epistasis_pool::{
+    POOLED_EPISTASIS_MAX_CLUSTERS, POOLED_EPISTASIS_MAX_QUERY_LEN,
+    POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER, POOLED_EPISTASIS_MIN_CENTROID_PCT_ID,
+    POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PooledEpistasisResult,
+    build_pooled_epistasis_table, compute_ekeberg_sequence_weights,
 };
 pub use export::{
     A3mChunkSlab, ClusterBlockContext, ExportedA3mRow, ExportedA3mRowSpan, ExportedA3mSlab,

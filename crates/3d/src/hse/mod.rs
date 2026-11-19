@@ -29,14 +29,13 @@ pub use self::cys_metal::{
 pub use self::dto::{
     CysRedoxState, DISULFIDE_CA_CUTOFF_A, DISULFIDE_CB_CUTOFF_A, DISULFIDE_CB_NERF_MAX_A,
     DISULFIDE_CB_SHORT_SEP_MAX_A, DisulfideCysPairDto, ELECTROSTATIC_PATCH_PHI_THRESHOLD,
-    ElectrostaticPatchDto, ElectrostaticPatchPolarity, ExposedFreeCysDto,
-    HOTSPOT_ENTROPY_THRESHOLD_BITS, HOTSPOT_HSE_UP_THRESHOLD, HotspotQuadrant,
+    ExposedFreeCysDto, HOTSPOT_ENTROPY_THRESHOLD_BITS, HOTSPOT_HSE_UP_THRESHOLD, HotspotQuadrant,
     HotspotQuadrantCounts, HotspotResidueDto, HseCoordinateMode, HseSapInput,
     MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS, MAX_REPORTED_PROSS_MUTATIONS,
-    MAX_REPORTED_SERP_PATCHES, PerResidue3dQuality, PropkaDomainSpec, ProssRescueMutationDto,
+    MAX_REPORTED_SERP_PATCHES, PerResidue3dQuality, ProssRescueMutationDto,
     ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
     SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto, SpatialConservationSummaryDto,
-    SpatialConservationTier, SurfaceAggregationPatchDto, compute_experimental_bfactor_z_scores,
+    SpatialConservationTier, compute_experimental_bfactor_z_scores,
 };
 pub use self::exposure::{
     compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,
@@ -50,7 +49,8 @@ pub use self::exposure::{
 };
 pub use self::holo_metal::{
     HoloCofactorMetalMaskInput, HoloCofactorMetalMasks, MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA,
-    build_holo_cofactor_metal_masks, partition_metal_positions_into_knuckle_spans,
+    build_holo_cofactor_metal_masks, partition_cofactor_contact_clusters,
+    partition_metal_positions_into_knuckle_spans,
 };
 pub use self::propka_pi::{
     SurfaceSapPhiProfile, bjellqvist_model_pka, compute_propka_lite_per_residue_pkas,

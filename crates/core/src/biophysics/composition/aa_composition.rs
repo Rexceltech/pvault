@@ -479,26 +479,23 @@ impl AaComposition {
         })
     }
 
-    /// Evaluates the 17-knot unrounded `f64 -> f32` 3D-shifted titration curve
-    /// $Z_{3\text{D}}(\text{pH}_k) = Z_{1\text{D}}(\text{pH}_k - (\text{pI}_{3\text{D}} - \text{pI}_{1\text{D}}))$
-    /// across `pH 5.50..=9.50` (`step = 0.25 pH`, `[0.0; 17]` when `self.total_len() == 0`).
+    /// Returns `(adjusted, clamped_masked)` with `clamped_masked = masked_cys.min(cys_count)`
+    /// removed from the titratable Cysteine count while preserving `total_len()` (via neutral
+    /// `non_canonical` accounting) so disulfide-bonded and metal-coordinated cysteines do not
+    /// artificially deprotonate at alkaline pH (`INV-PI-BINARY-CYS-MASK-1`).
+    #[inline]
     #[must_use]
-    pub fn compute_shifted_charge_curve_ph55_95(&self, pi_1d: f32, pi_3d: f32) -> [f32; 17] {
-        if self.total_len() == 0 {
-            return [0.0; 17];
-        }
-        let delta_pi = f64::from(pi_3d) - f64::from(pi_1d);
-        core::array::from_fn(|k| {
-            #[expect(
-                clippy::cast_precision_loss,
-                clippy::cast_possible_truncation,
-                reason = "k in 0..17 is exact in f64; bounded net charge (|Z| <= 65,536) fits finite IEEE-754 f32 with 0.5 ULP rounding"
-            )]
-            {
-                let ph_k = 5.50_f64 + 0.25_f64 * (k as f64);
-                self.net_charge_at_ph_f64(ph_k - delta_pi) as f32
-            }
-        })
+    pub const fn without_titratable_cys(mut self, masked_cys: u16) -> (Self, u16) {
+        let cys_idx = Residue::C.as_usize();
+        let avail = self.counts[cys_idx];
+        let clamped = if masked_cys < avail {
+            masked_cys
+        } else {
+            avail
+        };
+        self.counts[cys_idx] = avail - clamped;
+        self.non_canonical = self.non_canonical.saturating_add(clamped);
+        (self, clamped)
     }
 
     /// Computes net electrostatic charge at physiological $\text{pH } 7.4$ in $O(1)$ without transcendental `powf`.

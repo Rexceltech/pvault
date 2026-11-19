@@ -80,6 +80,7 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
         cofactor_hints: Vec::new(),
+        cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: evaluate_cleavage_and_mature_profile(
             poly,
@@ -111,10 +112,6 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
                 coord_8a: 2,
             }],
             exposed_free_cysteines_total_count: 1,
-            dipole_moment_debye: 520.0,
-            dipole_per_100aa: 180.0,
-            high_viscosity_dipole_risk: true,
-            isoelectric_point_3d: Some(7.35),
             protected_interface_residues_count: 2,
             ..ChainSurfaceAuditDto::default()
         }),
@@ -156,12 +153,14 @@ fn skipped_diagnostics_and_rm116_variant_panel_synthesized_correctly() {
         diags.iter().any(|d| d.code == "PROSS_RESCUE_SKIPPED"
             && d.severity == ConstructDiagnosticSeverity::Skipped)
     );
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.code == "ELECTROSTATIC_DIPOLE_VISCOSITY_RISK"
-                && d.severity == ConstructDiagnosticSeverity::Info)
-    );
+    assert!(!diags.iter().any(|d| matches!(
+        d.code.as_str(),
+        "ELECTROSTATIC_DIPOLE_VISCOSITY_RISK"
+            | "ELECTROSTATIC_SURFACE_PATCH"
+            | "ISOELECTRIC_3D_SHIFT_CRASH"
+            | "SURFACE_HYDROPHOBIC_PATCH_SAP"
+            | "APO_NO_COFACTOR_PASS"
+    )));
 }
 
 #[test]

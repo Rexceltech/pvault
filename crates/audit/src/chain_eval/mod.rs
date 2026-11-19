@@ -3,6 +3,7 @@
 
 mod diagnostics_view;
 mod domain_cover;
+pub(crate) mod holo_propagate;
 mod motifs;
 mod spine;
 
@@ -27,12 +28,12 @@ use self::diagnostics_view::{
 use self::domain_cover::select_non_overlapping_domain_cover;
 use self::motifs::partition_and_merge_chain_motifs;
 use super::dto::{
-    ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructColumnViolationDto,
-    ConstructDiagnosticItemDto, ConstructDomainSpanDto, ConstructTemplateMutationDto,
-    OrthologBackupDto,
+    ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, ConstructAuditQuery,
+    ConstructColumnViolationDto, ConstructDiagnosticItemDto, ConstructDomainSpanDto,
+    ConstructTemplateMutationDto, OrthologBackupDto,
 };
 use super::linkers_orthologs::{ChainVaultAnnotations, DomainEvalChainContext};
-use super::surface_and_rescue::{ChainPropka3dSlice, PrecomputedChainSpineCore};
+use super::surface_and_rescue::PrecomputedChainSpineCore;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
     InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, SolubleCoreCropDto,
@@ -41,7 +42,7 @@ use pvault_core::biophysics::{
 use pvault_core::epistasis::{
     ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, EpistasisGatingMode,
 };
-use pvault_core::types::{CentroidCol0, ClusterId, Residue, SeqId};
+use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, ConstructSpan1, Residue, SeqId};
 use pvault_query::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::reader::{
@@ -59,9 +60,10 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) construct_fitness: Option<ConstructFitnessSummary>,
     pub(super) fitness_abstained_pct_id: Option<f32>,
     pub(super) fitness_abstained_centroid: Option<String>,
+    pub(super) fitness_abstained_shallow_neff: Option<f32>,
     pub(super) surface_audit: Option<ChainSurfaceAuditDto>,
-    pub(super) raw_propka_3d: ChainPropka3dSlice,
-    pub(super) cropped_propka_3d: ChainPropka3dSlice,
+    pub(super) raw_non_titratable_cys_masked: u16,
+    pub(super) cropped_non_titratable_cys_masked: u16,
     pub(super) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub(super) raw_tail_buried_free_cysteines_count: u16,
     pub(super) construct_rescue: Option<ConstructRescueReportDto>,
@@ -79,6 +81,8 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) core: PrecomputedChainSpineCore,
     pub(super) quaternary_interface_mask: Vec<bool>,
     pub(super) interchain_3d_mask: Vec<bool>,
+    pub(super) cofactor_pocket_mask: Vec<bool>,
+    pub(super) verified_3d_cofactors: Vec<CofactorCode>,
 }
 
 pub(crate) struct SingleChainAuditInput<'a> {
@@ -101,6 +105,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) homolog_count: usize,
     pub(super) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(super) cofactor_hints: Vec<String>,
+    pub(super) cofactors: Vec<CofactorAnnotationDto>,
     pub(super) backup_orthologs: Vec<OrthologBackupDto>,
     pub(super) cleavage_profile: CleavageMatureProfileDto,
     pub(super) buffer_audit: IsoelectricBufferAuditDto,
@@ -108,6 +113,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) boundary_cap_audit: TerminalBoundaryCapAuditDto,
     pub(super) soluble_core_crop: SolubleCoreCropDto,
     pub(super) crop_abstention_reason: Option<Cow<'static, str>>,
+    pub(super) confirmed_3d_idr_spans: Vec<ConstructSpan1>,
     pub(super) centroid_residues: Option<&'a [Residue]>,
     pub(super) chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
     pub(super) domains: Vec<ConstructDomainSpanDto>,
@@ -129,6 +135,7 @@ pub(super) struct EvaluatedChainEvoCrop3d {
     pub(super) hoisted_tuple: Option<HoistedEpistasisTuple>,
     pub(super) soluble_core_crop: SolubleCoreCropDto,
     pub(super) crop_abstention_reason: Option<Cow<'static, str>>,
+    pub(super) confirmed_3d_idr_spans: Vec<ConstructSpan1>,
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -158,6 +165,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             hoisted_tuple,
             soluble_core_crop,
             crop_abstention_reason,
+            confirmed_3d_idr_spans,
         } = self.evaluate_chain_evolutionary_crop_and_3d(
             input,
             &domain_cover,
@@ -216,6 +224,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 homolog_count,
                 liability_motifs: std::mem::take(&mut motifs.liability_motifs),
                 cofactor_hints: std::mem::take(&mut motifs.cofactor_hints),
+                cofactors: std::mem::take(&mut motifs.cofactors),
                 backup_orthologs,
                 cleavage_profile,
                 buffer_audit,
@@ -223,6 +232,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 boundary_cap_audit,
                 soluble_core_crop,
                 crop_abstention_reason,
+                confirmed_3d_idr_spans,
                 centroid_residues,
                 chemical_liabilities,
                 domains: domains_and_linkers.domains,
@@ -306,17 +316,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 )
             };
         let chain_slice = chain.as_polypeptide_slice();
-        let (soluble_core_crop, crop_abstention_reason) =
-            super::crop_3d::resolve_4layer_3d_soluble_core_crop(
-                &super::crop_3d::FourLayerCropInput {
-                    construct_slice: chain_slice,
-                    intent: query.intent,
-                    base_crop,
-                    spine,
-                    clade_profile: evo_3d.clade_profile.as_ref(),
-                    aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
-                },
-            );
+        let super::crop_3d::FourLayerCropOutcome {
+            crop: soluble_core_crop,
+            abstention_reason: crop_abstention_reason,
+            confirmed_3d_idr_spans,
+        } = super::crop_3d::resolve_4layer_3d_soluble_core_crop(
+            &super::crop_3d::FourLayerCropInput {
+                construct_slice: chain_slice,
+                intent: query.intent,
+                base_crop,
+                spine,
+                clade_profile: evo_3d.clade_profile.as_ref(),
+                aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
+            },
+        );
         let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
             pre_resolved_3d,
             chain_slice,
@@ -338,6 +351,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             hoisted_tuple,
             soluble_core_crop,
             crop_abstention_reason,
+            confirmed_3d_idr_spans,
         }
     }
 

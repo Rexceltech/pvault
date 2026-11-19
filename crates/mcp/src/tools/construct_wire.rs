@@ -122,16 +122,25 @@ impl From<CleavageMatureProfileDto> for McpCleavageProfileWire {
     }
 }
 
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool signature"
+)]
+const fn is_zero_u16(val: &u16) -> bool {
+    *val == 0
+}
+
 /// Typed wire mirror of [`IsoelectricBufferAuditDto`] whose Stage 0–1 serialization is 100%
 /// identical to [`IsoelectricBufferAuditDto`], while allowing Stage 2 to strip only the 17-point
-/// titration arrays (`charge_curve_ph55_95`, `charge_curve_3d_ph55_95`) and preserve all scalar
-/// Good's alkanesulfonate buffer fields (`charge_epps_ph85`, crash-checked escape buffers).
+/// titration array (`charge_curve_ph55_95`) and preserve all scalar Good's alkanesulfonate buffer
+/// fields (`charge_epps_ph85`, `non_titratable_cys_masked`, crash-checked escape buffers).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize)]
 pub(super) struct McpBufferAuditWire {
     pub(super) in_precipitation_zone: bool,
     pub(super) active_pi: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) isoelectric_point_3d: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub(super) non_titratable_cys_masked: u16,
     pub(super) net_charge_ph74: f32,
     pub(super) charge_mes_ph60: f32,
     pub(super) charge_epps_ph85: f32,
@@ -146,15 +155,12 @@ pub(super) struct McpBufferAuditWire {
     pub(super) recommended_basic_charge: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) charge_curve_ph55_95: Option<[f32; 17]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) charge_curve_3d_ph55_95: Option<[f32; 17]>,
 }
 
 impl McpBufferAuditWire {
     #[inline]
     pub(super) fn strip_titration_curves(&mut self) {
         self.charge_curve_ph55_95 = None;
-        self.charge_curve_3d_ph55_95 = None;
     }
 }
 
@@ -163,7 +169,7 @@ impl From<IsoelectricBufferAuditDto> for McpBufferAuditWire {
         Self {
             in_precipitation_zone: b.in_precipitation_zone,
             active_pi: b.active_pi,
-            isoelectric_point_3d: b.isoelectric_point_3d,
+            non_titratable_cys_masked: b.non_titratable_cys_masked,
             net_charge_ph74: b.net_charge_ph74,
             charge_mes_ph60: b.charge_mes_ph60,
             charge_epps_ph85: b.charge_epps_ph85,
@@ -173,7 +179,6 @@ impl From<IsoelectricBufferAuditDto> for McpBufferAuditWire {
             recommended_basic_buffer: b.recommended_basic_buffer,
             recommended_basic_charge: b.recommended_basic_charge,
             charge_curve_ph55_95: Some(b.charge_curve_ph55_95),
-            charge_curve_3d_ph55_95: b.charge_curve_3d_ph55_95,
         }
     }
 }
@@ -208,6 +213,8 @@ pub(super) struct McpChainViabilityWire {
     pub(super) liability_motifs: Vec<String>,
     pub(super) compartment_hints: Vec<String>,
     pub(super) cofactor_hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) cofactors: Vec<pvault_audit::CofactorAnnotationDto>,
     pub(super) backup_orthologs: Vec<OrthologBackupDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cleavage_profile: Option<McpCleavageProfileWire>,
@@ -271,6 +278,7 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             liability_motifs: c.liability_motifs,
             compartment_hints: c.compartment_hints,
             cofactor_hints: c.cofactor_hints,
+            cofactors: c.cofactors,
             backup_orthologs: c.backup_orthologs,
             cleavage_profile: Some(McpCleavageProfileWire::from(c.cleavage_profile)),
             buffer_audit: Some(McpBufferAuditWire::from(c.buffer_audit)),
@@ -309,6 +317,8 @@ pub(super) struct McpAuditReportWire {
     pub(super) compartment_conflict: bool,
     pub(super) compartment_summary: String,
     pub(super) cofactor_summary: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) cofactors: Vec<pvault_audit::CofactorAnnotationDto>,
     pub(super) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     pub(super) diagnostics: Vec<ConstructDiagnosticItemDto>,
     pub(super) chains: Vec<McpChainViabilityWire>,
@@ -334,6 +344,7 @@ impl From<ConstructAuditReportDto> for McpAuditReportWire {
             compartment_conflict: r.compartment_conflict,
             compartment_summary: r.compartment_summary,
             cofactor_summary: r.cofactor_summary,
+            cofactors: r.cofactors,
             shared_pdb_assemblies: r.shared_pdb_assemblies,
             diagnostics: r.diagnostics,
             chains: r
@@ -490,6 +501,7 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
             .truncate(if is_single_chain { 4 } else { 2 });
         ch.compartment_hints.truncate(2);
         ch.cofactor_hints.truncate(2);
+        ch.cofactors.truncate(2);
         if let Some(ref mut crop) = ch.soluble_core_crop {
             crop.topology_spans.clear();
             crop.rationale.clear();
@@ -511,10 +523,8 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
                 .disulfide_pairs_total_count
                 .max(u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX));
             let cap = if is_single_chain { 2 } else { 1 };
-            surf.surface_aggregation_patches.truncate(cap);
             surf.exposed_free_cysteines.truncate(cap);
             surf.disulfide_pairs.truncate(cap);
-            surf.electrostatic_patches.truncate(cap);
         }
         if let Some(ref mut rescue) = ch.construct_rescue {
             rescue.n_degron_audit.recommendation.clear();
@@ -541,6 +551,7 @@ fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
     ch.liability_motifs.clear();
     ch.compartment_hints.clear();
     ch.cofactor_hints.clear();
+    ch.cofactors.clear();
     ch.cleavage_profile = None;
     ch.buffer_audit = None;
     ch.cropped_buffer_audit = None;
@@ -551,10 +562,8 @@ fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
         surf.disulfide_pairs_total_count = surf
             .disulfide_pairs_total_count
             .max(u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX));
-        surf.surface_aggregation_patches.truncate(1);
         surf.exposed_free_cysteines.truncate(1);
         surf.disulfide_pairs.truncate(1);
-        surf.electrostatic_patches.truncate(1);
     }
 }
 
@@ -572,6 +581,7 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
     report.diagnostics.truncate(8);
     truncate_utf8_chars(&mut report.compartment_summary, 64);
     report.cofactor_summary.truncate(2);
+    report.cofactors.truncate(2);
     report.shared_pdb_assemblies.truncate(2);
     if let Some(ref mut lb) = report.batch_leaderboard {
         lb.truncate(4);
@@ -596,6 +606,7 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
         ch.liability_motifs.clear();
         ch.compartment_hints.truncate(1);
         ch.cofactor_hints.truncate(1);
+        ch.cofactors.truncate(1);
         if !is_single_chain {
             ch.cleavage_profile = None;
         }
@@ -610,10 +621,8 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
             surf.disulfide_pairs_total_count = surf
                 .disulfide_pairs_total_count
                 .max(u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX));
-            surf.surface_aggregation_patches.clear();
             surf.exposed_free_cysteines.clear();
             surf.disulfide_pairs.clear();
-            surf.electrostatic_patches.clear();
         }
         if let Some(ref mut rescue) = ch.construct_rescue {
             rescue.pross_rescue_mutations.clear();
@@ -630,6 +639,7 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
         truncate_utf8_chars(&mut d.message, 80);
     }
     report.cofactor_summary.clear();
+    report.cofactors.clear();
     report.shared_pdb_assemblies.clear();
     truncate_utf8_chars(&mut report.compartment_summary, 48);
     if let Some(ref mut lb) = report.batch_leaderboard {
@@ -655,6 +665,7 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
         ch.putative_nglyc_positions.clear();
         ch.compartment_hints.clear();
         ch.cofactor_hints.clear();
+        ch.cofactors.clear();
         if let Some(ref mut crop) = ch.soluble_core_crop {
             crop.removed_functional_motifs.clear();
         }
@@ -761,6 +772,7 @@ mod tests {
             liability_motifs: Vec::new(),
             compartment_hints: Vec::new(),
             cofactor_hints: Vec::new(),
+            cofactors: Vec::new(),
             backup_orthologs: Vec::new(),
             cleavage_profile: evaluate_cleavage_and_mature_profile(
                 poly,
@@ -803,6 +815,7 @@ mod tests {
             compartment_conflict: false,
             compartment_summary: "Cytosolic".to_owned(),
             cofactor_summary: Vec::new(),
+            cofactors: Vec::new(),
             shared_pdb_assemblies: Vec::new(),
             diagnostics: Vec::new(),
             chains: vec![chain],

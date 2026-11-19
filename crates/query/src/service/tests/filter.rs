@@ -1829,3 +1829,128 @@ fn test_or_broadest_first_and_p3d_bidirectional_schedule() -> anyhow::Result<()>
 
     Ok(())
 }
+
+fn build_biolip2_purity_fixture(
+    dir: &std::path::Path,
+) -> anyhow::Result<VaultService<LocalMmapStorage>> {
+    use pvault_core::types::{CanonicalSpan0, CofactorCode, StructureSource};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::f32::consts::PI;
+    use std::fmt::Write as _;
+
+    let seqs = [
+        ("P_ZN/1-20", "ACDEFGHIKLMNPQRSTVWY"),
+        ("P_GOL/1-20", "CDEFGHIKLMNPQRSTVWYA"),
+        ("P_NAG/1-20", "DEFGHIKLMNPQRSTVWYAC"),
+        ("P_MIX/1-20", "EFGHIKLMNPQRSTVWYACD"),
+    ];
+    let mut sto = String::new();
+    for (idx, (acc, seq)) in seqs.iter().enumerate() {
+        let _ = write!(
+            sto,
+            "# STOCKHOLM 1.0\n#=GF ID CofPure{idx}\n#=GF AC PF95{idx:03}.1\n{acc} {seq}\n//\n"
+        );
+    }
+    let pv_path = dir.join("biolip2_pure.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+    vw.finish(&pv_path)?;
+    let pv_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+
+    let p3d_path = dir.join("biolip2_pure.p3d");
+    let mut pw = StructureVaultWriter::new();
+    let chain_cofs: [&[&str]; 4] = [&["ZN"], &["GOL"], &["NAG"], &["ZN", "GOL"]];
+    for ((acc, seq_str), cofs) in seqs.iter().zip(chain_cofs.iter()) {
+        let residues: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+        let angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); residues.len()];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+        let frame = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+        let span = CanonicalSpan0::from_raw(0, 20).expect("span20");
+        pw.add_chain(P3dChainInput {
+            accession: acc.split('/').next().unwrap().to_owned(),
+            secondary_accession: None,
+            description: "BioLiP2 purity chain".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues,
+            span,
+            resolution: None,
+            source: StructureSource::WwPdb,
+            col0_quality_q: 40,
+            col1_worst_quality_q: 50,
+            states_3di: pvault_3d::state3di::extract_3di_sequence(&atoms),
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: cofs
+                .iter()
+                .filter_map(|c| CofactorCode::from_ascii_trimmed(c))
+                .collect(),
+            cofactor_contact_positions: vec![2, 5, 9],
+        })?;
+    }
+    pw.finish(&p3d_path)?;
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    Ok(VaultService::new(pv_reader).with_structure_vault(p3d_reader))
+}
+
+#[test]
+fn test_biolip2_artifact_purity_across_where_cofactor_dsl_and_3d_geometry() -> anyhow::Result<()> {
+    use crate::dsl::{FieldPredicate, PredicatePolarity};
+    use pvault_core::types::CofactorCode;
+
+    let tmp = tempfile::tempdir()?;
+    let svc = build_biolip2_purity_fixture(tmp.path())?;
+
+    // 1. Parser rejects BioLiP2 artifacts (`GOL`, `NAG`) AND direct AST evaluation upholds
+    //    `eval(cofactor = <artifact>) == empty` and `eval(cofactor != <artifact>) == U` (`INV-5`).
+    assert!(FilterExpr::parse("cofactor = 'GOL'").is_err());
+    assert!(FilterExpr::parse("cofactor = 'NAG'").is_err());
+    let make_cof = |code: &str, polarity: PredicatePolarity| {
+        FilterExpr::Pred(FieldPredicate::StructureCofactor {
+            cofactors: vec![CofactorCode::from_ascii_trimmed(code).expect("ccd")],
+            wildcard_any: false,
+            polarity,
+        })
+    };
+    assert!(
+        svc.evaluate_filter_expr(&make_cof("GOL", PredicatePolarity::Positive))?
+            .is_empty()
+    );
+    assert!(
+        svc.evaluate_filter_expr(&make_cof("NAG", PredicatePolarity::Positive))?
+            .is_empty()
+    );
+    assert_eq!(
+        svc.evaluate_filter_expr(&make_cof("GOL", PredicatePolarity::Negated))?
+            .len(),
+        4
+    );
+
+    // 2. Wildcard excludes artifact-only chains (`P_GOL`, `P_NAG`) and retains `P_ZN` & `P_MIX`
+    let any_bio = svc.evaluate_filter_expr(&FilterExpr::parse("cofactor = '*'")?)?;
+    let zn_bm = svc.evaluate_filter_expr(&FilterExpr::parse("cofactor = 'ZN'")?)?;
+    assert_eq!(any_bio.len(), 2);
+    assert_eq!(zn_bm, any_bio);
+    assert!(zn_bm.is_subset(&any_bio));
+
+    // 3. Direct accession `measure_3d_by_accession` emits zero BioLiP2 artifacts and clears artifact-only contacts
+    let gol_geom = svc.measure_3d_by_accession("P_GOL", Vec::new())?;
+    assert!(gol_geom.bound_cofactors.is_empty());
+    let mix_geom = svc.measure_3d_by_accession("P_MIX", Vec::new())?;
+    assert_eq!(mix_geom.bound_cofactors, vec!["ZN".to_owned()]);
+
+    // 4. `resolve_sequence_ensemble_3d` clears artifact-only contact positions
+    let gol_sid = svc
+        .reader()
+        .metadata()
+        .lookup_accession("P_GOL/1-20")
+        .expect("P_GOL sid");
+    let gol_seq = svc.reader().decode_sequence(gol_sid)?;
+    let gol_ens = svc.resolve_sequence_ensemble_3d(gol_sid, &gol_seq)?;
+    assert!(gol_ens.bound_cofactors.is_empty());
+    assert!(gol_ens.cofactor_contact_positions.is_empty());
+    Ok(())
+}

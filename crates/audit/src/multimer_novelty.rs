@@ -2,7 +2,7 @@
 //! (`pvault_query::service::audit::multimer_novelty`).
 
 use super::dto::{
-    ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState,
+    ChainViabilityDto, CofactorAnnotationDto, ConstructDiagnosticItemDto, ConstructDiagnosticState,
     ConstructNoveltyStatus, PdbSubunitMappingDto, SharedPdbAssemblyDto,
 };
 use super::sibling_assembly::{
@@ -375,68 +375,162 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         (p.slab.len(), operon_cnt)
     }
 
-    pub(super) fn collect_complex_cofactors(
-        chains: &[ChainViabilityDto],
+    fn emit_classified_cofactor_diagnostics(
+        all_annotations: &[CofactorAnnotationDto],
         has_verified_3d_cofactor: bool,
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
-    ) -> Vec<String> {
-        let mut all_cofactors = Vec::new();
-        for c in chains {
-            for cf in &c.cofactor_hints {
-                if !all_cofactors.contains(cf) {
-                    all_cofactors.push(cf.clone());
+    ) {
+        use pvault_core::types::CofactorClass;
+
+        let mut fes_labels: Vec<&str> = Vec::new();
+        let mut prosthetic_labels: Vec<&str> = Vec::new();
+        let mut folding_labels: Vec<&str> = Vec::new();
+        let mut substrate_labels: Vec<&str> = Vec::new();
+        let mut prosthetic_verified_3d = false;
+        let mut folding_verified_3d = false;
+        let mut substrate_verified_3d = false;
+
+        for ann in all_annotations {
+            match ann.cofactor_class {
+                CofactorClass::ProstheticMetalOrRedox => {
+                    if is_o2_labile_fes_hint(&ann.label) {
+                        fes_labels.push(&ann.label);
+                    } else {
+                        prosthetic_labels.push(&ann.label);
+                        prosthetic_verified_3d |= ann.verified_3d;
+                    }
+                }
+                CofactorClass::FoldingEssentialLigand => {
+                    folding_labels.push(&ann.label);
+                    folding_verified_3d |= ann.verified_3d;
+                }
+                CofactorClass::ReversibleCatalyticSubstrate => {
+                    substrate_labels.push(&ann.label);
+                    substrate_verified_3d |= ann.verified_3d;
                 }
             }
         }
-        if all_cofactors.is_empty() {
-            diagnostics.push(ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Pass,
-                ConstructDiagnosticCategory::ChemicalLiability,
-                "APO_NO_COFACTOR_PASS",
-                "0 prosthetic metal or organic cofactor motifs detected across construct chain(s) (apo-compatible).".to_owned(),
-            ));
-            return all_cofactors;
-        }
-        if all_cofactors.iter().any(|cf| is_o2_labile_fes_hint(cf)) {
+
+        if !fes_labels.is_empty() {
             diagnostics.push(
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Warning,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "FE_S_CLUSTER_O2_LABILE_WARN",
                     format!(
-                        "O2-labile iron-sulfur / Radical SAM cofactor motif(s) detected: {}.",
-                        all_cofactors.join(", ")
+                        "O2-labile iron-sulfur / Radical SAM prosthetic cofactor(s) detected: {}.",
+                        fes_labels.join(", ")
                     ),
                 )
                 .with_remediation(
                     "Supplement expression media with Fe2+/S2- (ferric ammonium citrate + L-cysteine), co-express isc/suf Fe-S assembly operons, and purify under reducing/anaerobic conditions (never use oxidizing SHuffle/Origami strains).",
                 ),
             );
-            return all_cofactors;
         }
-        let message = if has_verified_3d_cofactor {
-            format!(
-                "Structurally coordinated cofactor(s) verified: {}.",
-                all_cofactors.join(", ")
-            )
-        } else {
-            format!(
-                "Cofactor / metal-binding motif candidate(s) detected: {}.",
-                all_cofactors.join(", ")
-            )
-        };
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Info,
+        if !prosthetic_labels.is_empty() {
+            let prefix = if prosthetic_verified_3d || has_verified_3d_cofactor {
+                "Structurally coordinated prosthetic metal / redox cofactor(s) verified"
+            } else {
+                "Prosthetic metal / redox cofactor candidate(s) detected"
+            };
+            diagnostics.push(
+                ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Info,
+                    ConstructDiagnosticCategory::ChemicalLiability,
+                    "COFACTOR_SUPPLEMENTATION_HINT",
+                    format!("{prefix}: {}.", prosthetic_labels.join(", ")),
+                )
+                .with_remediation(
+                    "Supplement expression media and lysis/purification buffers with the required prosthetic metal ions or tight redox cofactors (omit EDTA for metalloproteins).",
+                ),
+            );
+        }
+        if !folding_labels.is_empty() {
+            let prefix = if folding_verified_3d {
+                "3D-verified folding-essential ligand(s)"
+            } else {
+                "Folding-essential ligand candidate(s)"
+            };
+            diagnostics.push(
+                ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Info,
+                    ConstructDiagnosticCategory::ChemicalLiability,
+                    "COFACTOR_BUFFER_STABILITY_HINT",
+                    format!("{prefix} detected: {}.", folding_labels.join(", ")),
+                )
+                .with_remediation(
+                    "Include required fold-stabilizing divalent cations (e.g., 1-5 mM Mg2+/Mn2+/Ca2+, omitting EDTA) or tight nucleotide stabilizers (e.g., GDP/GTP) in lysis and purification buffers.",
+                ),
+            );
+        }
+        if !substrate_labels.is_empty() {
+            let prefix = if substrate_verified_3d {
+                "3D-observed reversible catalytic substrate / co-substrate(s)"
+            } else {
+                "Reversible catalytic substrate / co-substrate motif(s)"
+            };
+            diagnostics.push(
+                ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Info,
+                    ConstructDiagnosticCategory::ChemicalLiability,
+                    "COFACTOR_SUBSTRATE_NOTE",
+                    format!("{prefix}: {}.", substrate_labels.join(", ")),
+                )
+                .with_remediation(
+                    "Assay and co-crystallization reference only; reversible catalytic substrates do NOT require expression-media supplementation.",
+                ),
+            );
+        }
+    }
+
+    pub(super) fn collect_complex_cofactors(
+        chains: &[ChainViabilityDto],
+        has_verified_3d_cofactor: bool,
+        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    ) -> (Vec<String>, Vec<CofactorAnnotationDto>) {
+        let mut all_cofactors = Vec::new();
+        let mut all_annotations: Vec<CofactorAnnotationDto> = Vec::new();
+        for c in chains {
+            for cf in &c.cofactor_hints {
+                if !all_cofactors.contains(cf) {
+                    all_cofactors.push(cf.clone());
+                }
+            }
+            for ann in &c.cofactors {
+                if let Some(existing) = all_annotations
+                    .iter_mut()
+                    .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
+                {
+                    existing.verified_3d |= ann.verified_3d;
+                } else {
+                    all_annotations.push(ann.clone());
+                }
+            }
+        }
+        for hint in &all_cofactors {
+            if !all_annotations.iter().any(|e| e.label == *hint) {
+                all_annotations.push(CofactorAnnotationDto {
+                    label: hint.clone(),
+                    cofactor_class: pvault_core::types::classify_cofactor_hint(hint),
+                    verified_3d: has_verified_3d_cofactor,
+                });
+            }
+        }
+        if all_annotations.is_empty() {
+            diagnostics.push(ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Skipped,
                 ConstructDiagnosticCategory::ChemicalLiability,
-                "COFACTOR_SUPPLEMENTATION_HINT",
-                message,
-            )
-            .with_remediation(
-                "Supplement expression media and lysis/purification buffers with required metal ions or prosthetic cofactors (omit EDTA for metalloproteins).",
-            ),
+                "COFACTOR_CHECK_SKIPPED",
+                "No BioLiP2-filtered 3D holo ligand or sequence/UniProt metal/cofactor motif detected; cofactor supplementation check skipped (apo-compatible unless an unmodeled ligand is required).".to_owned(),
+            ));
+            return (all_cofactors, all_annotations);
+        }
+        Self::emit_classified_cofactor_diagnostics(
+            &all_annotations,
+            has_verified_3d_cofactor,
+            diagnostics,
         );
-        all_cofactors
+        (all_cofactors, all_annotations)
     }
 
     fn build_complex_colysis_ph_diagnostic(

@@ -457,8 +457,6 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
     crop.recommended_span = Some(cspan(11, 40));
     let surf = ChainSurfaceAuditDto {
         max_sap_8a: 1.8,
-        surface_aggregation_patches: Vec::new(),
-        surface_aggregation_patch_total_count: 0,
         folded_surface_residues_count: 30,
         disulfide_pairs: Vec::new(),
         disulfide_pairs_total_count: 0,
@@ -478,12 +476,6 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
         buried_free_cysteines_count: 0,
         metal_coordinated_cysteines_count: 0,
         metal_coordinated_residues: Vec::new(),
-        electrostatic_patches: Vec::new(),
-        electrostatic_patch_total_count: 0,
-        dipole_moment_debye: 0.0,
-        dipole_per_100aa: 0.0,
-        high_viscosity_dipole_risk: false,
-        isoelectric_point_3d: Some(7.1),
         protected_interface_residues_count: 0,
     };
     let mk_mut = |pos: u16, wt: char, tgt: char, dsap: f32| pvault_3d::ProssRescueMutationDto {
@@ -1124,6 +1116,7 @@ fn make_idr_test_chain(
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
         cofactor_hints: Vec::new(),
+        cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: CleavageMatureProfileDto::default(),
         buffer_audit: IsoelectricBufferAuditDto::default(),
@@ -1170,6 +1163,13 @@ fn run_idr_diags(
     is_cropped: bool,
 ) -> Vec<ConstructDiagnosticItemDto> {
     use super::super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
+    let confirmed_spans: Vec<ConstructSpan1> = ch
+        .soluble_core_crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == pvault_core::biophysics::TopologySpanKind::LowComplexityIdr)
+        .map(|s| s.span)
+        .collect();
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: ch,
         intent,
@@ -1181,8 +1181,10 @@ fn run_idr_diags(
         post_sp_cys_count: 0,
         fitness_abstained_pct_id: None,
         fitness_abstained_centroid: None,
+        fitness_abstained_shallow_neff: None,
         crop_abstention_reason: abstention,
         is_cropped_slice: is_cropped,
+        confirmed_3d_idr_spans: &confirmed_spans,
     })
 }
 
@@ -1360,6 +1362,8 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
             core,
             quaternary_interface_mask: vec![false; full_seq.len()],
             interchain_3d_mask: vec![false; full_seq.len()],
+            cofactor_pocket_mask: vec![false; full_seq.len()],
+            verified_3d_cofactors: Vec::new(),
         }
     };
 
@@ -1376,7 +1380,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     let aligned: Vec<Option<CentroidCol0>> = (0..120)
         .map(|i| CentroidCol0::new(u16::try_from(i).expect("u16")))
         .collect();
-    let (crop_msa, reason_msa) = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
+    let out_msa = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Cytosolic,
         base_crop: base_crop.clone(),
@@ -1384,8 +1388,8 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned),
     });
-    assert!(!crop_msa.crop_applied);
-    let msa_msg = reason_msa.expect("MSA abstention reason");
+    assert!(!out_msa.crop.crop_applied);
+    let msa_msg = out_msa.abstention_reason.expect("MSA abstention reason");
     assert!(
         msa_msg.contains("aa 6..=10") && msa_msg.contains("conserved MSA anchor"),
         "Expected MSA motif span aa 6..=10, got: {msa_msg}"
@@ -1396,7 +1400,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     let mut q_mod = vec![58u8; 120];
     q_mod[40..120].fill(88);
     let spine_mod = make_spine(q_mod);
-    let (crop_mod, reason_mod) = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
+    let out_mod = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Cytosolic,
         base_crop: base_crop.clone(),
@@ -1404,8 +1408,10 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
         clade_profile: None,
         aligned_query_cols: None,
     });
-    assert!(!crop_mod.crop_applied);
-    let mod_msg = reason_mod.expect("moderate confidence abstention reason");
+    assert!(!out_mod.crop.crop_applied);
+    let mod_msg = out_mod
+        .abstention_reason
+        .expect("moderate confidence abstention reason");
     assert!(
         mod_msg.contains("moderate 3D structural confidence") && !mod_msg.contains("< 15 aa"),
         "Single-tailed moderate-pLDDT overhang must not be masked by folded C-term: {mod_msg}"
@@ -1417,7 +1423,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     q_short[40..120].fill(88);
     let mut spine_short = make_spine(q_short);
     spine_short.quaternary_interface_mask[10] = true;
-    let (crop_short, reason_short) = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
+    let out_short = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Cytosolic,
         base_crop,
@@ -1425,8 +1431,10 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
         clade_profile: None,
         aligned_query_cols: None,
     });
-    assert!(!crop_short.crop_applied);
-    let short_msg = reason_short.expect("min trim abstention reason");
+    assert!(!out_short.crop.crop_applied);
+    let short_msg = out_short
+        .abstention_reason
+        .expect("min trim abstention reason");
     assert!(
         short_msg.contains("< 15 aa"),
         "Expected < 15 aa core anchor abstention reason, got: {short_msg}"

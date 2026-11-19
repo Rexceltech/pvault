@@ -56,8 +56,10 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         post_sp_cys_count: chain.cys_count,
         fitness_abstained_pct_id: None,
         fitness_abstained_centroid: None,
+        fitness_abstained_shallow_neff: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        confirmed_3d_idr_spans: &[],
     })
 }
 
@@ -368,7 +370,7 @@ pub(super) fn scan_and_partition_chain_motifs(
 pub(super) fn evaluate_mature_buffer_and_boundary_caps(
     residues: &[Residue],
     intent: ConstructCompartmentIntent,
-    pi_3d: Option<f32>,
+    non_titratable_cys_masked: u16,
 ) -> (
     pvault_core::biophysics::CleavageMatureProfileDto,
     pvault_core::biophysics::IsoelectricBufferAuditDto,
@@ -381,10 +383,7 @@ pub(super) fn evaluate_mature_buffer_and_boundary_caps(
         super::super::chain_eval::evaluate_mature_buffer_and_boundary_caps_with_crop(
             full_slice,
             intent,
-            super::super::surface_and_rescue::ChainPropka3dSlice {
-                pi_3d,
-                curve_3d: None,
-            },
+            non_titratable_cys_masked,
             &soluble_core_crop,
             None,
         );

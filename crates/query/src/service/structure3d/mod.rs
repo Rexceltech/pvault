@@ -13,6 +13,6 @@ pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
 };
 pub(super) use resolve::slice_chain_gap_runs;
-pub(crate) use resolve::{CanonicalChainWindow, RawChainWindowInput};
+pub(crate) use resolve::{CanonicalChainWindow, RawChainWindowInput, filter_biological_cofactors};
 pub use resolve::{order_service_refs_for_accession, order_services_for_accession};
 pub use search_3di::{Structural3DiQueryServices, execute_3di_search_with_services};

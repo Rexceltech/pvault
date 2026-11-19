@@ -9,15 +9,15 @@ use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
 };
 use crate::surface_and_rescue::{
-    Chain3dSurfaceAndContacts, ChainPropka3dSlice, RescueEval3dContext,
-    evaluate_standalone_3d_rescue_without_cluster,
+    Chain3dSurfaceAndContacts, RescueEval3dContext, evaluate_standalone_3d_rescue_without_cluster,
 };
 use crate::variants::{VariantSynthesisContext, synthesize_variant_panel_with_context};
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
     ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
     IsoelectricBufferAuditDto, SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanDto,
-    TopologySpanKind, evaluate_cleavage_and_mature_profile, evaluate_isoelectric_buffer_audit,
+    TopologySpanKind, evaluate_cleavage_and_mature_profile,
+    evaluate_isoelectric_buffer_audit_with_masked_cys,
     evaluate_target_core_boundary_caps_with_reference,
     scan_coil_gated_chemical_liabilities_with_3d,
 };
@@ -29,11 +29,13 @@ use pvault_storage::backend::VaultStorage;
 struct ChainEvoFinalizeMeta<'a> {
     is_multimer: bool,
     crop_abstention_reason: Option<&'a str>,
+    confirmed_3d_idr_spans: &'a [ConstructSpan1],
     centroid_residues: Option<&'a [Residue]>,
     clade_profile: Option<&'a CladeConservationProfile>,
     aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
     fitness_abstained_pct_id: Option<f32>,
     fitness_abstained_centroid: Option<&'a str>,
+    fitness_abstained_shallow_neff: Option<f32>,
     exposed_3d_mask: Option<&'a [bool]>,
     structured_3d_core_mask: Option<&'a [bool]>,
     hse_up_per_residue: Option<&'a [u8]>,
@@ -81,6 +83,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         liability_motifs: liability_motif_strings,
         compartment_hints: annotations.compartment_hints,
         cofactor_hints: parts.cofactor_hints,
+        cofactors: parts.cofactors,
         backup_orthologs: parts.backup_orthologs,
         cleavage_profile: parts.cleavage_profile,
         buffer_audit: parts.buffer_audit,
@@ -107,11 +110,13 @@ pub(super) fn assemble_and_finalize_chain_viability(
         &ChainEvoFinalizeMeta {
             is_multimer: input.is_multimer,
             crop_abstention_reason: parts.crop_abstention_reason.as_deref(),
+            confirmed_3d_idr_spans: &parts.confirmed_3d_idr_spans,
             centroid_residues: parts.centroid_residues,
             clade_profile: evo_3d.clade_profile.as_ref(),
             aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
             fitness_abstained_pct_id: evo_3d.fitness_abstained_pct_id,
             fitness_abstained_centroid: evo_3d.fitness_abstained_centroid.as_deref(),
+            fitness_abstained_shallow_neff: evo_3d.fitness_abstained_shallow_neff,
             exposed_3d_mask: evo_3d.exposed_3d_mask.as_deref(),
             structured_3d_core_mask: evo_3d.structured_3d_core_mask.as_deref(),
             hse_up_per_residue: evo_3d.hse_up_per_residue.as_deref(),
@@ -127,7 +132,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
 pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
-    propka_3d: ChainPropka3dSlice,
+    non_titratable_cys_masked: u16,
     _soluble_core_crop: &SolubleCoreCropDto,
     reference_residues: Option<&[Residue]>,
 ) -> (
@@ -135,8 +140,11 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop(
     IsoelectricBufferAuditDto,
     TerminalBoundaryCapAuditDto,
 ) {
-    let (cleavage_profile, buffer_audit) =
-        evaluate_slice_post_cleavage_buffer_audit(construct_slice, intent, propka_3d);
+    let (cleavage_profile, buffer_audit) = evaluate_slice_post_cleavage_buffer_audit(
+        construct_slice,
+        intent,
+        non_titratable_cys_masked,
+    );
     let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference(
         construct_slice,
         &cleavage_profile,
@@ -148,7 +156,7 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop(
 fn evaluate_slice_post_cleavage_buffer_audit(
     slice_poly: pvault_core::types::PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
-    propka_3d: ChainPropka3dSlice,
+    non_titratable_cys_masked: u16,
 ) -> (CleavageMatureProfileDto, IsoelectricBufferAuditDto) {
     let slice_residues = slice_poly.residues();
     let cleavage_profile = evaluate_cleavage_and_mature_profile(slice_poly, intent);
@@ -166,8 +174,8 @@ fn evaluate_slice_post_cleavage_buffer_audit(
                 .unwrap_or(slice_residues)
         }
     };
-    let mut buffer_audit = evaluate_isoelectric_buffer_audit(mature_slice);
-    buffer_audit.attach_3d_titration(propka_3d.pi_3d, propka_3d.curve_3d);
+    let buffer_audit =
+        evaluate_isoelectric_buffer_audit_with_masked_cys(mature_slice, non_titratable_cys_masked);
     (cleavage_profile, buffer_audit)
 }
 
@@ -187,7 +195,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
         evaluate_mature_buffer_and_boundary_caps_with_crop(
             construct_slice,
             intent,
-            evo_3d.raw_propka_3d,
+            evo_3d.raw_non_titratable_cys_masked,
             soluble_core_crop,
             centroid_residues,
         );
@@ -195,7 +203,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
         construct_slice,
         intent,
         soluble_core_crop,
-        evo_3d.cropped_propka_3d,
+        evo_3d.cropped_non_titratable_cys_masked,
     );
     (
         cleavage_profile,
@@ -209,7 +217,7 @@ fn evaluate_cropped_core_buffer_audit(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     soluble_core_crop: &SolubleCoreCropDto,
-    cropped_propka_3d: ChainPropka3dSlice,
+    cropped_non_titratable_cys_masked: u16,
 ) -> Option<IsoelectricBufferAuditDto> {
     if !soluble_core_crop.crop_applied {
         return None;
@@ -223,7 +231,7 @@ fn evaluate_cropped_core_buffer_audit(
     let (_, buf) = evaluate_slice_post_cleavage_buffer_audit(
         construct_slice.subslice(s0..e0)?,
         intent,
-        cropped_propka_3d,
+        cropped_non_titratable_cys_masked,
     );
     Some(buf)
 }
@@ -243,6 +251,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
         .then_some(spine.pre_resolved_3d.as_deref())
         .flatten();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
+    let cofactor_pocket_mask = &spine.cofactor_pocket_mask;
     evo_3d.construct_rescue = query.include_rescue.then(|| {
         if let (Some(clade_profile), Some(hoisted)) = (evo_3d.clade_profile.as_ref(), hoisted_opt) {
             crate::AuditSvc::<S>::evaluate_construct_rescue_report_with_3d(
@@ -254,6 +263,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                     cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
                     projection: surf_ctx.projection.as_ref(),
                     quaternary_interface_mask: Some(quaternary_interface_mask),
+                    cofactor_pocket_mask: Some(cofactor_pocket_mask),
                     construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
                     atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
                     metal_coordinated_construct_positions: surf_ctx
@@ -271,12 +281,13 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                 effective_3d,
                 &surf_ctx,
                 quaternary_interface_mask,
+                cofactor_pocket_mask,
             )
         }
     });
     evo_3d.surface_audit = surf_ctx.surface_audit;
-    evo_3d.raw_propka_3d = surf_ctx.raw_propka_3d;
-    evo_3d.cropped_propka_3d = surf_ctx.cropped_propka_3d;
+    evo_3d.raw_non_titratable_cys_masked = surf_ctx.raw_non_titratable_cys_masked;
+    evo_3d.cropped_non_titratable_cys_masked = surf_ctx.cropped_non_titratable_cys_masked;
     evo_3d.raw_tail_exposed_free_cysteines = surf_ctx.raw_tail_exposed_free_cysteines;
     evo_3d.raw_tail_buried_free_cysteines_count = surf_ctx.raw_tail_buried_free_cysteines_count;
     evo_3d.exposed_3d_mask = surf_ctx.exposed_3d_mask;
@@ -409,7 +420,9 @@ fn build_mature_raw_chain_diagnostics(
         post_sp_cys_count,
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
         fitness_abstained_centroid: evo_meta.fitness_abstained_centroid,
+        fitness_abstained_shallow_neff: evo_meta.fitness_abstained_shallow_neff,
         crop_abstention_reason: evo_meta.crop_abstention_reason,
+        confirmed_3d_idr_spans: evo_meta.confirmed_3d_idr_spans,
         is_cropped_slice: false,
     })
 }
@@ -497,7 +510,9 @@ fn build_cropped_core_chain_diagnostics(
         post_sp_cys_count: post_sp_cys,
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
         fitness_abstained_centroid: evo_meta.fitness_abstained_centroid,
+        fitness_abstained_shallow_neff: evo_meta.fitness_abstained_shallow_neff,
         crop_abstention_reason: None,
+        confirmed_3d_idr_spans: evo_meta.confirmed_3d_idr_spans,
         is_cropped_slice: true,
     }))
 }

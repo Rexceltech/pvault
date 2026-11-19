@@ -936,26 +936,16 @@ fn test_3d_13_15a_debye_huckel_electrostatics_long_range_contribution() {
     ];
     seq_three_k.extend(std::iter::repeat_n(Residue::A, 10));
 
-    let (_, sum_2k) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+    let prof_2k = pvault_3d::compute_surface_sap_and_phi_profile(&HseSapInput {
         residues: Some(&seq_two_k),
         ..HseSapInput::new(&atoms_two_k)
     });
-    let (_, sum_3k) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+    let prof_3k = pvault_3d::compute_surface_sap_and_phi_profile(&HseSapInput {
         residues: Some(&seq_three_k),
         ..HseSapInput::new(&atoms_two_k)
     });
-    let phi_res1_2k = sum_2k
-        .electrostatic_patches
-        .iter()
-        .find(|p| p.residue_1based.get() == 1)
-        .unwrap()
-        .potential_phi;
-    let phi_res1_3k = sum_3k
-        .electrostatic_patches
-        .iter()
-        .find(|p| p.residue_1based.get() == 1)
-        .unwrap()
-        .potential_phi;
+    let phi_res1_2k = prof_2k.phi_15a[0];
+    let phi_res1_3k = prof_3k.phi_15a[0];
     assert!(
         phi_res1_3k > phi_res1_2k,
         "Lys at d_CB = {d_cb_0_3:.2} Å (in 8..15 Å range) must increase Debye-Hückel potential_phi: {phi_res1_3k} vs {phi_res1_2k}"
@@ -1264,59 +1254,10 @@ fn test_wave3_metal_coordination_1rmd_nd1_1aay_ne2_and_1epg_disulfide_control() 
     assert_eq!(egf_sum.disulfide_pairs.len(), 3);
 }
 
-/// Wave 3 (`INV-WAVE3-MUTABILITY-GATE-2` & `INV-WAVE3-METAL-COORD-3D-1`): Neutral `Phe` flanked by
-/// basic `Arg/Lys` (`Phi >= +2.0`) is excluded from `electrostatic_patches`, and bare helical `H-x(3)-H`
-/// requires a 3rd `{C, H, D, E}` ligand within `8.50 Å`.
+/// Wave 3 (`INV-WAVE3-METAL-COORD-3D-1`): Bare helical `H-x(3)-H` requires a 3rd `{C, H, D, E}` ligand within `8.50 Å`.
 #[test]
-fn test_wave3_ionizable_only_electrostatic_patches_and_hx3h_third_ligand_gate() {
-    // 1. Neutral Phe flanked by Arg, Arg, Lys, Arg (`R-F-R-K-R-G`, matching KINB3 `SHRFRTK` cluster)
-    // embedded in a folded helix (`AAAAA-RFRKRG-AAAAA`) so residues have globular `coord_10a >= 10`
-    // and C_beta sidechains clustered within 3.5..5.5 Å so Phe experiences Phi >= +2.0 alongside Arg/Lys.
-    let seq_patch = vec![
-        Residue::A,
-        Residue::A,
-        Residue::A,
-        Residue::A,
-        Residue::A,
-        Residue::R,
-        Residue::F,
-        Residue::R,
-        Residue::K,
-        Residue::R,
-        Residue::G,
-        Residue::A,
-        Residue::A,
-        Residue::A,
-        Residue::A,
-        Residue::A,
-    ];
-    let angles_patch = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq_patch.len()];
-    let mut atoms_patch = synthesize_ideal_backbone(&seq_patch, &angles_patch);
-    let phe_cb = atoms_patch[6].cb;
-    atoms_patch[5].cb = [phe_cb[0] - 3.2, phe_cb[1], phe_cb[2]];
-    atoms_patch[7].cb = [phe_cb[0] + 3.2, phe_cb[1], phe_cb[2]];
-    atoms_patch[8].cb = [phe_cb[0], phe_cb[1] + 3.4, phe_cb[2]];
-    atoms_patch[9].cb = [phe_cb[0], phe_cb[1] - 3.4, phe_cb[2]];
-    let (_, patch_sum) =
-        compute_spatial_conservation_hse_and_sap(&atoms_patch, Some(&seq_patch), None);
-    assert!(
-        !patch_sum
-            .electrostatic_patches
-            .iter()
-            .any(|p| p.residue == 'F'),
-        "Neutral Phe must never be emitted as an ELECTROSTATIC_SURFACE_PATCH centre: {:?}",
-        patch_sum.electrostatic_patches
-    );
-    assert!(
-        patch_sum
-            .electrostatic_patches
-            .iter()
-            .any(|p| matches!(p.residue, 'R' | 'K')),
-        "Flanking ionizable Arg/Lys residues must still be emitted: {:?}",
-        patch_sum.electrostatic_patches
-    );
-
-    // 2. Bare alpha-helical `H-x(3)-H` (`TPS11`-like `A-A-H-Q-K-A-H-A-A-A`) without 3rd `{C, H, D, E}` ligand
+fn test_wave3_hx3h_third_ligand_gate() {
+    // Bare alpha-helical `H-x(3)-H` (`TPS11`-like `A-A-H-Q-K-A-H-A-A-A`) without 3rd `{C, H, D, E}` ligand
     let mut hx3h_seq = vec![
         Residue::A,
         Residue::A,
@@ -1411,8 +1352,7 @@ fn test_wave5_idr_sap_zeroing_and_pre_truncation_patch_counts() {
             "IDR or pLDDT < 50 residue idx {k} must have sap_8a == 0.0"
         );
     }
-    assert_eq!(idr_sum.surface_aggregation_patches.len(), 8);
-    assert_eq!(idr_sum.surface_aggregation_patch_total_count, 10);
+    assert!(idr_sum.max_sap_8a >= pvault_3d::SAP_8A_PATCH_THRESHOLD);
     assert_eq!(idr_sum.folded_surface_residues_count, 10);
 }
 
@@ -1658,13 +1598,6 @@ fn assert_apo_flz1_metal_cys_zero_sap() {
             "Metal-coordinated Cys{pos_1based} must have sap_8a == 0.0"
         );
     }
-    assert!(
-        !flz1_sum
-            .surface_aggregation_patches
-            .iter()
-            .any(|p| p.residue_1based.get() == 104),
-        "Cys104 must never be flagged as a surface SAP patch"
-    );
 }
 
 /// Wave 4 (`INV-WAVE4-APO-METAL-CYS-MASK-2`): Apo-relaxed `FLZ1` (`4/4` Cys) and `FLZ13` (`5` Zn-knuckle
@@ -1724,130 +1657,6 @@ fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
         .map(|e| e.residue_1based.get())
         .collect();
     assert_eq!(exposed_pos, vec![87, 155, 194]);
-}
-
-/// Wave 4 (`INV-WAVE4-DOMAK-DIPOLE-MERGE-4`): DOMAK 3D contact-density dipole & patch-polarity merging
-/// merges packed intra-compartment sub-segments (`>= 5` $C_\alpha$ contacts $\le 10.0\text{ \AA}$ across
-/// `>= 3` distinct residues per segment) while keeping mucin-separated and TM-separated domains isolated.
-#[test]
-fn test_wave4_domak_3d_contact_density_dipole_and_patch_polarity_merging() {
-    // 1. Packed opposite-polarity lobes (`0..25` positive Lys patch + `60..85` negative Glu patch)
-    // separated in sequence by a 35-aa unstructured loop (`25..60`), folded back to pack within ~8.5 Å:
-    let mut seq = vec![Residue::A; 85];
-    for r in &mut seq[0..6] {
-        *r = Residue::K;
-    }
-    for r in &mut seq[79..85] {
-        *r = Residue::E;
-    }
-    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
-    let mut packed_atoms = synthesize_ideal_backbone(&seq, &angles);
-    // Place lobe B (`60..85`) parallel to lobe A (`0..25`) shifted by +8.2 Å in Y so residues 15..25
-    // and 60..70 form >= 8 C_alpha contacts <= 10.0 Å across >= 5 distinct residues per lobe!
-    for j in 60..85 {
-        let ref_atom = packed_atoms[j - 60];
-        packed_atoms[j] = BackboneResidueAtoms {
-            n: [ref_atom.n[0] + 18.0, ref_atom.n[1] + 8.2, ref_atom.n[2]],
-            ca: [ref_atom.ca[0] + 18.0, ref_atom.ca[1] + 8.2, ref_atom.ca[2]],
-            c: [ref_atom.c[0] + 18.0, ref_atom.c[1] + 8.2, ref_atom.c[2]],
-            o: [ref_atom.o[0] + 18.0, ref_atom.o[1] + 8.2, ref_atom.o[2]],
-            cb: [ref_atom.cb[0] + 18.0, ref_atom.cb[1] + 8.2, ref_atom.cb[2]],
-        };
-    }
-    // Guarantee >= 6 exact inter-segment C_alpha contacts at 7.5 Å between 19..25 and 60..66
-    for k in 0..6 {
-        let ca_a = packed_atoms[19 + k].ca;
-        packed_atoms[60 + k].ca = [ca_a[0], ca_a[1] + 7.5, ca_a[2]];
-        packed_atoms[60 + k].cb = [ca_a[0], ca_a[1] + 8.5, ca_a[2]];
-    }
-
-    let mut linker_mask = vec![false; seq.len()];
-    for m in &mut linker_mask[25..60] {
-        *m = true;
-    }
-    let (_, merged_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&seq),
-        dipole_exclude_mask: Some(&linker_mask),
-        ..HseSapInput::new(&packed_atoms)
-    });
-    assert!(
-        merged_sum.high_viscosity_dipole_risk,
-        "Packed intra-compartment lobes with + patch on A and - patch on B must merge dipole & patch polarity: {merged_sum:?}"
-    );
-
-    // 2. Cross-membrane isolation: if a 20-aa transmembrane helix (`topology_exclude_mask` on `30..50`)
-    // separates the two segments into different compartments (`compartment_id` 0 vs 1), they MUST NOT merge
-    // even with identical 3D coordinates (`>= 6` contacts <= 10.0 Å)!
-    let mut tm_mask = vec![false; seq.len()];
-    for m in &mut tm_mask[30..50] {
-        *m = true;
-    }
-    let (_, tm_isolated_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&seq),
-        dipole_exclude_mask: Some(&linker_mask),
-        topology_exclude_mask: Some(&tm_mask),
-        ..HseSapInput::new(&packed_atoms)
-    });
-    assert!(
-        !tm_isolated_sum.high_viscosity_dipole_risk,
-        "Cross-membrane segments in distinct compartments must never merge dipole/patch polarity: {tm_isolated_sum:?}"
-    );
-}
-
-#[test]
-fn test_wave4_domak_tps11_packed_subsegment_eliminates_denominator_inflation() {
-    // 300-aa neutral globular scaffold (`0..300`) + 32-aa unstructured loop (`300..332`) + 28-aa
-    // locally bipolar C-terminal helix (`332..360`, K4 at `337..341` vs E4 at `351..355` flanked by
-    // 5-aa helical caps so both charge patches sit in folded coordination `coord_10a >= 10`:
-    // ~360 D < 450 D -> ~1285 D/100aa if unmerged over 28 aa, vs ~110 D/100aa < 150 D/100aa once
-    // DOMAK-merged into the 328-aa folded core!).
-    let mut seq = vec![Residue::A; 360];
-    for r in &mut seq[337..341] {
-        *r = Residue::K;
-    }
-    for r in &mut seq[351..355] {
-        *r = Residue::E;
-    }
-    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
-    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
-    let mut linker_mask = vec![false; seq.len()];
-    for m in &mut linker_mask[300..332] {
-        *m = true;
-    }
-
-    let mut detached_atoms = atoms.clone();
-    for atom in &mut detached_atoms[332..360] {
-        atom.n[0] += 200.0;
-        atom.ca[0] += 200.0;
-        atom.c[0] += 200.0;
-        atom.cb[0] += 200.0;
-    }
-    let (_, detached_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&seq),
-        dipole_exclude_mask: Some(&linker_mask),
-        ..HseSapInput::new(&detached_atoms)
-    });
-    assert!(detached_sum.high_viscosity_dipole_risk);
-
-    for k in 0..28 {
-        let ref_atom = atoms[240 + k];
-        atoms[332 + k] = BackboneResidueAtoms {
-            n: [ref_atom.n[0], ref_atom.n[1] + 7.5, ref_atom.n[2]],
-            ca: [ref_atom.ca[0], ref_atom.ca[1] + 7.5, ref_atom.ca[2]],
-            c: [ref_atom.c[0], ref_atom.c[1] + 7.5, ref_atom.c[2]],
-            o: [ref_atom.o[0], ref_atom.o[1] + 7.5, ref_atom.o[2]],
-            cb: [ref_atom.cb[0], ref_atom.cb[1] + 8.5, ref_atom.cb[2]],
-        };
-    }
-    let (_, packed_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&seq),
-        dipole_exclude_mask: Some(&linker_mask),
-        ..HseSapInput::new(&atoms)
-    });
-    assert!(
-        packed_sum.dipole_per_100aa < 150.0 && !packed_sum.high_viscosity_dipole_risk,
-        "Packed 28-aa sub-segment must merge into the 328-aa core and eliminate D/100aa inflation: {packed_sum:?}"
-    );
 }
 
 /// Wave 4 (`INV-WAVE4-CORE-ANCHOR-UNION-1`): `detect_3d_metal_and_disulfide_anchor_spans` preserves
@@ -1929,7 +1738,7 @@ fn test_wave6_black_mould_workbench_sap_parity() {
             cb: [r.cb[0], r.cb[1] + 2.9, r.cb[2] + 5.0],
         };
     }
-    let (spots, sum) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+    let (spots, _sum) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
     let wb = compute_workbench_spatial_profile(&WorkbenchSpatialProfileInput::new(&atoms, &seq));
     for (i, spot) in spots.iter().enumerate().take(seq.len()) {
         assert!(
@@ -1944,18 +1753,10 @@ fn test_wave6_black_mould_workbench_sap_parity() {
             "Residue {i} must match signed Black & Mould SAP-8A bit-for-bit after 1e-3 DTO rounding"
         );
     }
-    for patch in &sum.surface_aggregation_patches {
-        assert!(
-            matches!(patch.residue, 'F' | 'I' | 'W' | 'Y' | 'L' | 'V' | 'M' | 'C'),
-            "Pro/Ala/polar/charged center must never be flagged as a SAP patch: {patch:?}"
-        );
-    }
 }
 
 #[test]
-fn test_wave6_binuclear_mask_and_propka_conservation() {
-    use pvault_3d::hse::PropkaDomainSpec;
-
+fn test_wave6_binuclear_mask_conservation() {
     let mut cys_seq = vec![Residue::G; 12];
     for &idx in &[0usize, 2, 4, 6, 8, 10] {
         cys_seq[idx] = Residue::C;
@@ -1988,40 +1789,6 @@ fn test_wave6_binuclear_mask_and_propka_conservation() {
     assert_eq!(
         binuc_sum.metal_coordinated_cysteines_count, 6,
         "Binuclear RING/PHD mask must preserve cross-braced Site II cysteines within d_Cb <= 8.0 A"
-    );
-
-    let pi_seq = vec![
-        Residue::M,
-        Residue::K,
-        Residue::E,
-        Residue::D,
-        Residue::R,
-        Residue::H,
-        Residue::A,
-        Residue::S,
-    ];
-    let pi_atoms = spaced_coil_scaffold(&pi_seq);
-    let plddt_mix = [90u8, 35, 90, 35, 90, 90, 35, 90];
-    let in_mature = [true; 8];
-    let unmodeled = [Residue::K, Residue::E];
-    let mut full_comp = pvault_core::biophysics::AaComposition::from_residues(&pi_seq);
-    for &r in &unmodeled {
-        full_comp.add_residue(r);
-    }
-    let pi_1d = (full_comp.isoelectric_point() * 100.0).round() / 100.0;
-    let (_, pi_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&pi_seq),
-        quality_track: PerResidue3dQuality::PredictedPlddt(&plddt_mix),
-        propka_domain: PropkaDomainSpec::MatureConstructSlice {
-            atom_in_mature_mask: &in_mature,
-            unmodeled_mature_residues: &unmodeled,
-        },
-        ..HseSapInput::new(&pi_atoms)
-    });
-    assert!(
-        (pi_sum.isoelectric_point_3d.expect("pi_3d") - pi_1d).abs() <= 0.02,
-        "Zero-shift PROPKA-lite on partially unstructured slice must conserve 1D pI ({pi_1d}): {:?}",
-        pi_sum.isoelectric_point_3d
     );
 }
 

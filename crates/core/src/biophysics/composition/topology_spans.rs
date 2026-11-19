@@ -1,5 +1,5 @@
 //! 1-based construct topology span ADTs, Harbury coiled-coil oligomerization / stutter trackers,
-//! Eisenberg amphipathic moments, and `SEG20` / `TOP-IDP25` / polar-sticker IDR span scanners.
+//! and peer-reviewed `SEG20` (Wootton & Federhen 1993) / `TOP-IDP25` (Campen et al. 2008) IDR span scanners.
 
 use super::super::{KYTE_DOOLITTLE_TENTHS_32, KYTE_DOOLITTLE_TM_WINDOW, Residue};
 use super::topology::{
@@ -108,7 +108,7 @@ impl ResidueSpan1Based {
     }
 }
 
-/// Shared scan context for mature-chain intrinsic disorder (`SEG20`, `TOP-IDP25`, and polar-sticker)
+/// Shared scan context for mature-chain intrinsic disorder (`SEG20` and `TOP-IDP25`)
 /// sliding-window evaluators (`seq_len_u16` bounded at the type level to `<= u16::MAX`).
 pub(super) struct MatureChainIdrScanCtx<'a> {
     pub(super) residues: &'a [Residue],
@@ -527,105 +527,22 @@ const TOP_IDP_PROPENSITY_WEIGHTS_32: [i8; 32] = [
 const ORDER_PROMOTING_AA_MASK: u32 =
     (1 << 1) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 18) | (1 << 19);
 
-/// Bitmask of polar/coil/charged residues (`D, E, G, K, N, P, Q, R, S, T`) for Uversky polar/sticker IDRs.
-const POLAR_COIL_CHARGED_AA_MASK: u32 = (1 << 2)
-    | (1 << 3)
-    | (1 << 5)
-    | (1 << 8)
-    | (1 << 11)
-    | (1 << 12)
-    | (1 << 13)
-    | (1 << 14)
-    | (1 << 15)
-    | (1 << 16);
-
-/// Bitmask of strong aliphatic/buried-core residues (`C, I, L, M, V, W`).
-const STRONG_ALIPHATIC_CORE_AA_MASK: u32 =
-    (1 << 1) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 18);
-
-/// Bitmask of helix/strand-breaking residues (`G, P`).
-const HELIX_BREAKER_PG_AA_MASK: u32 = (1 << 5) | (1 << 12);
-
-/// Eisenberg et al. (*J. Mol. Biol.* 1984, Table 1) normalized consensus hydrophobicity scale
-/// indexed by `Residue::as_u8() & 0x1F` (`INV-WAVE3-POLAR-IDR-HELIX-VETO-4`).
-const EISENBERG_1984_CONSENSUS_32: [f32; 32] = [
-    0.62,  // 0: A
-    0.29,  // 1: C
-    -0.90, // 2: D
-    -0.74, // 3: E
-    1.19,  // 4: F
-    0.48,  // 5: G
-    -0.40, // 6: H
-    1.38,  // 7: I
-    -1.50, // 8: K
-    1.06,  // 9: L
-    0.64,  // 10: M
-    -0.78, // 11: N
-    0.12,  // 12: P
-    -0.85, // 13: Q
-    -2.53, // 14: R
-    -0.18, // 15: S
-    -0.05, // 16: T
-    1.08,  // 17: V
-    0.81,  // 18: W
-    0.26,  // 19: Y
-    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-];
-
 const IDR_PROPENSITY_WINDOW: usize = 25;
 const IDR_PROPENSITY_THRESHOLD: i32 = 28;
 const IDR_MAX_ORDER_RESIDUES: i32 = 5;
 const IDR_GAP_BRIDGE_RESIDUES: u16 = 5;
-/// Maximum 25-residue Kyte-Doolittle sum in tenths (`<= -0.85` mean KD, Uversky 2000 `h <= 0.405`)
-/// for polar/polyampholytic/aromatic-sticker IDRs (`INV-WAVE3-POLAR-IDR-HELIX-VETO-4`).
-const POLAR_IDR_MAX_KD_SUM_TENTHS: i32 = -212;
-const POLAR_IDR_MIN_POLAR_RESIDUES: i32 = 16;
-const POLAR_IDR_MAX_STRONG_ALIPHATIC: i32 = 4;
-const POLAR_IDR_MAX_ORDER_RESIDUES: i32 = 7;
-const POLAR_IDR_HELIX_VETO_MAX_PG: i32 = 2;
-const POLAR_IDR_BETA_VETO_MIN_STRONG_CORE: i32 = 3;
-const POLAR_IDR_HELIX_MOMENT_VETO: f32 = 0.30;
 /// Maximum 20-residue Kyte-Doolittle sum (in tenths, `< +1.00` mean KD) permitted for a `SEG20`
 /// low-complexity window to qualify as a polar/non-hydrophobic IDR rather than a hydrophobic
 /// homopolymer (`LLLLLLLL...`).
 const SEG20_MAX_HYDROPHOBIC_KD_TENTHS: i32 = 200;
 
 #[inline]
-const fn mask_indicator_code(mask: u32, code: usize) -> i32 {
-    if code < 20 && ((mask >> code) & 1) != 0 {
+const fn is_order_promoting_code(code: usize) -> i32 {
+    if code < 20 && ((ORDER_PROMOTING_AA_MASK >> code) & 1) != 0 {
         1
     } else {
         0
     }
-}
-
-#[inline]
-const fn is_order_promoting_code(code: usize) -> i32 {
-    mask_indicator_code(ORDER_PROMOTING_AA_MASK, code)
-}
-
-#[inline]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "k is bounded to 0..25 and IDR_PROPENSITY_WINDOW == 25 fits exactly in IEEE-754 f32"
-)]
-fn eisenberg_moments_25(window: &[Residue]) -> (f32, f32) {
-    let step_rad = 100.0_f32.to_radians();
-    let mut sum_cos = 0.0_f32;
-    let mut sum_sin = 0.0_f32;
-    let mut sum_alt_180 = 0.0_f32;
-    for (k, &res) in window.iter().take(IDR_PROPENSITY_WINDOW).enumerate() {
-        let h = EISENBERG_1984_CONSENSUS_32[usize::from(res.as_u8() & 0x1F)];
-        let (sin_k, cos_k) = (step_rad * (k as f32)).sin_cos();
-        sum_cos += h * cos_k;
-        sum_sin += h * sin_k;
-        sum_alt_180 += if (k & 1) == 0 { h } else { -h };
-    }
-    let inv_len = 1.0_f32 / (IDR_PROPENSITY_WINDOW as f32);
-    (
-        sum_cos.hypot(sum_sin) * inv_len,
-        sum_alt_180.abs() * inv_len,
-    )
 }
 
 #[expect(
@@ -752,113 +669,6 @@ pub(super) fn append_idr_propensity_topology_spans(
                 TopologySpanKind::LowComplexityIdr,
                 ResidueSpan1Based::new((i + 2 - IDR_PROPENSITY_WINDOW) as u16, (i + 1) as u16),
                 ((prop_sum as f32) / (IDR_PROPENSITY_WINDOW as f32) * 100.0).round() / 100.0,
-                IDR_GAP_BRIDGE_RESIDUES,
-            );
-        }
-    }
-    for span in raw_idr {
-        push_clipped_idr_span(
-            spans,
-            ctx.metal_exclusions,
-            ResidueSpan1Based::from_span1(span.span),
-            span.peak_score,
-        );
-    }
-}
-
-#[derive(Copy, Clone, Default)]
-struct PolarStickerWindowState {
-    kd_sum: i32,
-    polar_cnt: i32,
-    strong_core_cnt: i32,
-    order_cnt: i32,
-    pg_cnt: i32,
-}
-
-impl PolarStickerWindowState {
-    #[inline]
-    fn add(&mut self, code: usize, sign: i32) {
-        self.kd_sum += sign * i32::from(KYTE_DOOLITTLE_TENTHS_32[code]);
-        self.polar_cnt += sign * mask_indicator_code(POLAR_COIL_CHARGED_AA_MASK, code);
-        self.strong_core_cnt += sign * mask_indicator_code(STRONG_ALIPHATIC_CORE_AA_MASK, code);
-        self.order_cnt += sign * is_order_promoting_code(code);
-        self.pg_cnt += sign * mask_indicator_code(HELIX_BREAKER_PG_AA_MASK, code);
-    }
-
-    #[inline]
-    fn qualifies(self, window: &[Residue]) -> bool {
-        if self.kd_sum > POLAR_IDR_MAX_KD_SUM_TENTHS
-            || self.polar_cnt < POLAR_IDR_MIN_POLAR_RESIDUES
-            || self.strong_core_cnt > POLAR_IDR_MAX_STRONG_ALIPHATIC
-            || self.order_cnt > POLAR_IDR_MAX_ORDER_RESIDUES
-        {
-            return false;
-        }
-        if self.pg_cnt <= POLAR_IDR_HELIX_VETO_MAX_PG {
-            let (mu_helix_100, mu_sheet_180) = eisenberg_moments_25(window);
-            if mu_helix_100 >= POLAR_IDR_HELIX_MOMENT_VETO
-                || (self.strong_core_cnt >= POLAR_IDR_BETA_VETO_MIN_STRONG_CORE
-                    && mu_sheet_180 >= POLAR_IDR_HELIX_MOMENT_VETO)
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[inline]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "polar_cnt is in 0..=25 and IDR_PROPENSITY_WINDOW == 25 fits exactly in IEEE-754 f32"
-    )]
-    fn score(self) -> f32 {
-        ((self.polar_cnt as f32) / (IDR_PROPENSITY_WINDOW as f32) * 100.0).round() / 100.0
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "ctx.seq_len_u16: u16 bounds 1-based positions i + 1 <= u16::MAX"
-)]
-pub(super) fn append_polar_sticker_idr_topology_spans(
-    ctx: &MatureChainIdrScanCtx<'_>,
-    spans: &mut Vec<TopologySpanDto>,
-) {
-    let seq_len = usize::from(ctx.seq_len_u16).min(ctx.residues.len());
-    let mature_start = ctx.mature_start;
-    if seq_len.saturating_sub(mature_start) < IDR_PROPENSITY_WINDOW {
-        return;
-    }
-    let mut state = PolarStickerWindowState::default();
-    for &r in &ctx.residues[mature_start..mature_start + IDR_PROPENSITY_WINDOW] {
-        state.add(usize::from(r.as_u8() & 0x1F), 1);
-    }
-    let mut raw_idr = Vec::new();
-    if state.qualifies(&ctx.residues[mature_start..mature_start + IDR_PROPENSITY_WINDOW]) {
-        push_or_merge_topology_span_with_gap(
-            &mut raw_idr,
-            TopologySpanKind::LowComplexityIdr,
-            ResidueSpan1Based::new(
-                (mature_start + 1) as u16,
-                (mature_start + IDR_PROPENSITY_WINDOW) as u16,
-            ),
-            state.score(),
-            IDR_GAP_BRIDGE_RESIDUES,
-        );
-    }
-    for i in (mature_start + IDR_PROPENSITY_WINDOW)..seq_len {
-        let win_start = i + 1 - IDR_PROPENSITY_WINDOW;
-        state.add(
-            usize::from(ctx.residues[i - IDR_PROPENSITY_WINDOW].as_u8() & 0x1F),
-            -1,
-        );
-        state.add(usize::from(ctx.residues[i].as_u8() & 0x1F), 1);
-        if state.qualifies(&ctx.residues[win_start..=i]) {
-            push_or_merge_topology_span_with_gap(
-                &mut raw_idr,
-                TopologySpanKind::LowComplexityIdr,
-                ResidueSpan1Based::new((win_start + 1) as u16, (i + 1) as u16),
-                state.score(),
                 IDR_GAP_BRIDGE_RESIDUES,
             );
         }
@@ -1022,22 +832,18 @@ fn insert_or_bridge_idr_fragment(
 }
 
 /// Decomposed 1D intrinsic-disorder component spans and per-residue continuous window scores
-/// produced directly from the canonical `SEG-20`, `TOP-IDP25`, and Uversky `polar_sticker`
-/// sliding-window evaluators (`INV-IDR-PROPENSITY-SEPARATION-1`, `INV-WAVE3-POLAR-IDR-HELIX-VETO-4`).
+/// produced directly from the peer-reviewed `SEG-20` (Wootton & Federhen 1993) and `TOP-IDP25`
+/// (Campen et al. 2008) sliding-window evaluators (`INV-IDR-PROPENSITY-SEPARATION-1`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct IdrComponentProfile {
     /// Merged `SEG-20` non-hydrophobic low-complexity spans (`1`-based closed).
     pub seg20_spans: Vec<TopologySpanDto>,
     /// Merged `TOP-IDP25` disorder-propensity spans (`1`-based closed).
     pub top_idp25_spans: Vec<TopologySpanDto>,
-    /// Merged Uversky polar/sticker IDR spans (`1`-based closed, after Eisenberg amphipathic vetoes).
-    pub polar_sticker_spans: Vec<TopologySpanDto>,
     /// Per-residue maximum `SEG-20` entropy deficit (`(4.321928 - H_20).max(0.0)` over non-hydrophobic windows, `0.0` outside mature chain).
     pub seg20_score: Vec<f32>,
     /// Per-residue maximum `TOP-IDP25` mean window propensity (`prop_sum / 25.0`, clamped to `[-6.0, 4.0]`, `0.0` outside mature chain).
     pub top_idp25_score: Vec<f32>,
-    /// Per-residue maximum `polar_sticker` normalized score (`polar_cnt / 25.0` gated by exact composition/amphipathic checks, else hydropathy-deficit continuous proxy in `[0.0, 1.0]`).
-    pub polar_sticker_score: Vec<f32>,
 }
 
 #[expect(
@@ -1136,57 +942,8 @@ fn fill_top_idp25_continuous_scores(residues: &[Residue], mature_start: usize, o
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "polar_cnt in 0..=25 and kd_sum in [-1125, +1125] are exact in IEEE-754 f32"
-)]
-fn fill_polar_sticker_continuous_scores(
-    residues: &[Residue],
-    mature_start: usize,
-    out: &mut [f32],
-) {
-    let seq_len = residues.len().min(out.len());
-    if seq_len.saturating_sub(mature_start) < IDR_PROPENSITY_WINDOW {
-        return;
-    }
-    let mut state = PolarStickerWindowState::default();
-    for &r in &residues[mature_start..mature_start + IDR_PROPENSITY_WINDOW] {
-        state.add(usize::from(r.as_u8() & 0x1F), 1);
-    }
-    let eval_window = |st: PolarStickerWindowState, win: &[Residue]| -> f32 {
-        let base_polar = (st.polar_cnt as f32) / (IDR_PROPENSITY_WINDOW as f32);
-        let hydro_factor = ((-st.kd_sum as f32) / 1125.0).clamp(0.0, 1.0);
-        if st.qualifies(win) {
-            0.5 + 0.5 * base_polar
-        } else {
-            0.5 * base_polar * hydro_factor
-        }
-    };
-    let s0 = eval_window(
-        state,
-        &residues[mature_start..mature_start + IDR_PROPENSITY_WINDOW],
-    );
-    for slot in &mut out[mature_start..mature_start + IDR_PROPENSITY_WINDOW] {
-        *slot = slot.max(s0);
-    }
-    for i in (mature_start + IDR_PROPENSITY_WINDOW)..seq_len {
-        let win_start = i + 1 - IDR_PROPENSITY_WINDOW;
-        state.add(
-            usize::from(residues[i - IDR_PROPENSITY_WINDOW].as_u8() & 0x1F),
-            -1,
-        );
-        state.add(usize::from(residues[i].as_u8() & 0x1F), 1);
-        let sc = eval_window(state, &residues[win_start..=i]);
-        for slot in &mut out[win_start..=i] {
-            if sc > *slot {
-                *slot = sc;
-            }
-        }
-    }
-}
-
-/// Evaluates the decomposed 1D intrinsic-disorder component spans (`SEG-20`, `TOP-IDP25`, and
-/// `polar_sticker`) alongside per-residue continuous window scores using the exact production
+/// Evaluates the decomposed 1D intrinsic-disorder component spans (`SEG-20` and `TOP-IDP25`)
+/// alongside per-residue continuous window scores using the exact production
 /// `MatureChainIdrScanCtx` rules (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 #[must_use]
 pub fn eval_idr_component_profile(
@@ -1206,14 +963,11 @@ pub fn eval_idr_component_profile(
 
     let mut seg20_spans = Vec::new();
     let mut top_idp25_spans = Vec::new();
-    let mut polar_sticker_spans = Vec::new();
     append_seg_idr_topology_spans(&ctx, &mut seg20_spans);
     append_idr_propensity_topology_spans(&ctx, &mut top_idp25_spans);
-    append_polar_sticker_idr_topology_spans(&ctx, &mut polar_sticker_spans);
 
     let mut seg20_score = vec![0.0f32; seq_len];
     let mut top_idp25_score = vec![f32::NEG_INFINITY; seq_len];
-    let mut polar_sticker_score = vec![0.0f32; seq_len];
     fill_seg20_continuous_scores(&residues[..seq_len], mature_start, &mut seg20_score);
     fill_top_idp25_continuous_scores(&residues[..seq_len], mature_start, &mut top_idp25_score);
     for v in &mut top_idp25_score {
@@ -1221,18 +975,11 @@ pub fn eval_idr_component_profile(
             *v = 0.0;
         }
     }
-    fill_polar_sticker_continuous_scores(
-        &residues[..seq_len],
-        mature_start,
-        &mut polar_sticker_score,
-    );
 
     IdrComponentProfile {
         seg20_spans,
         top_idp25_spans,
-        polar_sticker_spans,
         seg20_score,
         top_idp25_score,
-        polar_sticker_score,
     }
 }

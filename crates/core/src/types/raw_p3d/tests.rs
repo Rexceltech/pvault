@@ -575,3 +575,66 @@ fn test_soa_view_rejects_stale_pv3dasm1_even_at_column_stats_tail_size() {
         );
     }
 }
+
+#[test]
+fn test_biolip2_463_artifact_table_invariants() {
+    assert_eq!(BIOLIP2_ARTIFACT_CODES.len(), 463);
+    assert!(
+        BIOLIP2_ARTIFACT_CODES.windows(2).all(|w| w[0] < w[1]),
+        "BIOLIP2_ARTIFACT_CODES must be strictly sorted ascending with zero duplicates"
+    );
+    assert!(
+        WATER_AND_UNKNOWN_CCD_CODES.windows(2).all(|w| w[0] < w[1]),
+        "WATER_AND_UNKNOWN_CCD_CODES must be strictly sorted ascending"
+    );
+    for code in BIOLIP2_ARTIFACT_CODES {
+        assert!(code.is_crystallographic_solvent_or_buffer());
+        assert_eq!(code.classify_cofactor(), None);
+        assert!(!code.is_non_porphyrin_metal_or_cluster());
+        assert!(!code.is_porphyrin_heme());
+    }
+    for bio in [
+        "2ME", "AZI", "ZN", "MG", "GDP", "ATP", "HEM", "SF4", "FAD", "NAD", "UPG",
+    ] {
+        let code = CofactorCode::from_ascii_trimmed(bio).expect("valid code");
+        assert!(!code.is_crystallographic_solvent_or_buffer());
+        assert!(code.classify_cofactor().is_some());
+    }
+    for art in [
+        "NAG", "CDL", "3PE", "NI", "W", "GCP", "GOL", "SO4", "HOH", "WAT", "UNK",
+    ] {
+        let code = CofactorCode::from_ascii_trimmed(art).expect("valid code");
+        assert!(code.is_crystallographic_solvent_or_buffer());
+        assert_eq!(code.classify_cofactor(), None);
+    }
+}
+
+#[test]
+fn test_cofactor_class_three_way_totality_and_hints() {
+    let cases = [
+        ("ZN", CofactorClass::ProstheticMetalOrRedox),
+        ("SF4", CofactorClass::ProstheticMetalOrRedox),
+        ("HEM", CofactorClass::ProstheticMetalOrRedox),
+        ("FAD", CofactorClass::ProstheticMetalOrRedox),
+        ("MG", CofactorClass::FoldingEssentialLigand),
+        ("GDP", CofactorClass::FoldingEssentialLigand),
+        ("ATP", CofactorClass::ReversibleCatalyticSubstrate),
+        ("UPG", CofactorClass::ReversibleCatalyticSubstrate),
+    ];
+    for (ccd, expected) in cases {
+        let code = CofactorCode::from_ascii_trimmed(ccd).expect("valid code");
+        assert_eq!(code.classify_cofactor(), Some(expected));
+    }
+    assert_eq!(
+        classify_cofactor_hint("4Fe-4S cluster"),
+        CofactorClass::ProstheticMetalOrRedox
+    );
+    assert_eq!(
+        classify_cofactor_hint("Mg2+"),
+        CofactorClass::FoldingEssentialLigand
+    );
+    assert_eq!(
+        classify_cofactor_hint("UDP-glucose"),
+        CofactorClass::ReversibleCatalyticSubstrate
+    );
+}

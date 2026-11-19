@@ -6,11 +6,11 @@
 use super::cys_metal::{CysAuditOutcome, audit_3d_cysteines};
 use super::dto::{
     HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto, HseSapInput, MAX_REPORTED_HOTSPOTS,
-    ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX,
-    SpatialConservationSummaryDto, SpatialConservationTier, SurfaceAggregationPatchDto,
+    ResidueSpatialHotspot, SURFACE_LIABILITY_HSE_UP_MAX, SpatialConservationSummaryDto,
+    SpatialConservationTier,
 };
 use super::is_mask_set;
-use super::sap_electrostatics::{SapAndElectrostaticsOutcome, compute_sap_and_electrostatics};
+use super::sap_electrostatics::{SapSurfaceOutcome, compute_sap_surface_only};
 use crate::math::{dist_sq, dot, normalize, orthogonal_unit_axis_checked, sub};
 use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
 use crate::state3di::{
@@ -377,10 +377,7 @@ fn record_hotspot_quadrant_and_candidate(
     }
 }
 
-fn finalize_sorted_hotspots_and_sap_patches(
-    surface_hotspot_candidates: &mut Vec<HotspotResidueDto<ModelAtom>>,
-    sap_patch_candidates: &mut Vec<SurfaceAggregationPatchDto<ModelAtom>>,
-) -> u16 {
+fn finalize_sorted_hotspots(surface_hotspot_candidates: &mut Vec<HotspotResidueDto<ModelAtom>>) {
     surface_hotspot_candidates.sort_by(|a, b| {
         a.contact_entropy_8a
             .total_cmp(&b.contact_entropy_8a)
@@ -388,42 +385,26 @@ fn finalize_sorted_hotspots_and_sap_patches(
             .then_with(|| a.residue_num.cmp(&b.residue_num))
     });
     surface_hotspot_candidates.truncate(MAX_REPORTED_HOTSPOTS);
-
-    sap_patch_candidates.sort_by(|a, b| {
-        b.sap_8a
-            .total_cmp(&a.sap_8a)
-            .then_with(|| a.residue_1based.cmp(&b.residue_1based))
-    });
-    let total_count = u16::try_from(sap_patch_candidates.len()).unwrap_or(u16::MAX);
-    sap_patch_candidates.truncate(MAX_REPORTED_HOTSPOTS);
-    total_count
 }
 
-fn record_sap_center_and_patch(
+fn update_max_sap_center(
     input: &HseSapInput<'_>,
-    (idx, pos1, up, sap_val): (usize, ModelAtomPos1, u8, f32),
-    (max_sap_8a, patches): (&mut f32, &mut Vec<SurfaceAggregationPatchDto<ModelAtom>>),
+    idx: usize,
+    up: u8,
+    sap_val: f32,
+    max_sap_8a: &mut f32,
 ) {
     let excluded = is_mask_set(input.quaternary_interface_mask, idx)
         || is_mask_set(input.topology_exclude_mask, idx);
     if excluded || up > SURFACE_LIABILITY_HSE_UP_MAX {
         return;
     }
-    let Some(aa) = input
+    if input
         .residues
         .and_then(|s| s.get(idx).copied())
-        .filter(|&r| pvault_core::is_sap_hydrophobic_patch_center(r))
-    else {
-        return;
-    };
-    *max_sap_8a = max_sap_8a.max(sap_val);
-    if sap_val >= SAP_8A_PATCH_THRESHOLD {
-        patches.push(SurfaceAggregationPatchDto {
-            residue_1based: pos1,
-            residue: aa.to_char(),
-            sap_8a: sap_val,
-            hse_up: up,
-        });
+        .is_some_and(pvault_core::is_sap_hydrophobic_patch_center)
+    {
+        *max_sap_8a = max_sap_8a.max(sap_val);
     }
 }
 
@@ -436,7 +417,7 @@ fn build_spatial_summary_and_hotspots(
     map_buf: &EntropyMappingBuffer,
     morans_i_8a: Option<f32>,
     input: &HseSapInput<'_>,
-    sap_elec: SapAndElectrostaticsOutcome,
+    sap_out: &SapSurfaceOutcome,
     cys_audit: CysAuditOutcome,
 ) -> (
     Vec<ResidueSpatialHotspot>,
@@ -447,7 +428,6 @@ fn build_spatial_summary_and_hotspots(
     let mut residues = Vec::with_capacity(n);
     let mut quadrant_counts = HotspotQuadrantCounts::default();
     let mut surface_hotspot_candidates = Vec::new();
-    let mut sap_patch_candidates = Vec::new();
     let mut max_sap_8a = 0.0f32;
     let mut sum_coord_8a = 0u32;
     let mut sum_hse_up = 0u32;
@@ -472,13 +452,8 @@ fn build_spatial_summary_and_hotspots(
             &mut surface_hotspot_candidates,
         );
 
-        let sap_val =
-            (sap_elec.sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
-        record_sap_center_and_patch(
-            input,
-            (i, residue_pos1, up, sap_val),
-            (&mut max_sap_8a, &mut sap_patch_candidates),
-        );
+        let sap_val = (sap_out.sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
+        update_max_sap_center(input, i, up, sap_val, &mut max_sap_8a);
 
         sum_coord_8a += u32::from(c8);
         sum_hse_up += u32::from(up);
@@ -497,10 +472,7 @@ fn build_spatial_summary_and_hotspots(
         });
     }
 
-    let surface_aggregation_patch_total_count = finalize_sorted_hotspots_and_sap_patches(
-        &mut surface_hotspot_candidates,
-        &mut sap_patch_candidates,
-    );
+    finalize_sorted_hotspots(&mut surface_hotspot_candidates);
 
     let inv_n = 1.0 / (n as f32);
     let summary = SpatialConservationSummaryDto {
@@ -511,9 +483,7 @@ fn build_spatial_summary_and_hotspots(
         quadrant_counts,
         top_surface_hotspots: surface_hotspot_candidates,
         max_sap_8a,
-        surface_aggregation_patches: sap_patch_candidates,
-        surface_aggregation_patch_total_count,
-        folded_surface_residues_count: sap_elec.folded_surface_residues_count,
+        folded_surface_residues_count: sap_out.folded_surface_residues_count,
         disulfide_pairs: cys_audit.disulfide_pairs,
         disulfide_pairs_total_count: cys_audit.disulfide_pairs_total_count,
         exposed_free_cysteines: cys_audit.exposed_free_cysteines,
@@ -521,16 +491,7 @@ fn build_spatial_summary_and_hotspots(
         buried_free_cysteines_count: cys_audit.buried_free_cysteines_count,
         metal_coordinated_cysteines_count: cys_audit.metal_coordinated_cysteines_count,
         metal_coordinated_residues: cys_audit.metal_coordinated_residues,
-        electrostatic_patches: sap_elec.electrostatic_patches,
-        electrostatic_patch_total_count: sap_elec.electrostatic_patch_total_count,
-        dipole_moment_debye: sap_elec.dipole_moment_debye,
-        dipole_per_100aa: sap_elec.dipole_per_100aa,
-        high_viscosity_dipole_risk: sap_elec.high_viscosity_dipole_risk,
-        isoelectric_point_3d: sap_elec.propka_3d.map(|t| t.pi_3d),
-        charge_curve_3d_ph55_95: sap_elec.propka_3d.map(|t| t.charge_curve_ph55_95),
-        cropped_isoelectric_point_3d: sap_elec.cropped_propka_3d.map(|t| t.pi_3d),
-        cropped_charge_curve_3d_ph55_95: sap_elec.cropped_propka_3d.map(|t| t.charge_curve_ph55_95),
-        protected_interface_residues_count: sap_elec.protected_interface_residues_count,
+        protected_interface_residues_count: sap_out.protected_interface_residues_count,
     };
 
     (residues, summary)
@@ -622,7 +583,7 @@ pub fn compute_spatial_conservation_hse_sap_in<S>(
     };
 
     let cys_audit = audit_3d_cysteines(input, &frames);
-    let sap_elec = compute_sap_and_electrostatics(
+    let sap_out = compute_sap_surface_only(
         input,
         &frames,
         &cys_audit.per_residue_state,
@@ -633,7 +594,7 @@ pub fn compute_spatial_conservation_hse_sap_in<S>(
         &map_buf,
         morans_i_8a,
         input,
-        sap_elec,
+        &sap_out,
         cys_audit,
     );
     (hotspots, summary.reinterpret_coord_mode())

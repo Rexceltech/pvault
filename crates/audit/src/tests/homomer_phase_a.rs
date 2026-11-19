@@ -127,8 +127,15 @@ fn phase_a_disordered_homodimer_sibling_expansion_and_interface_sap_masking() {
         .expect("monomer surface_audit");
     assert_eq!(mono_surf.protected_interface_residues_count, 0);
     assert!(
-        !mono_surf.surface_aggregation_patches.is_empty(),
-        "Unmasked monomer must expose hydrophobic SAP patch"
+        mono_surf.max_sap_8a >= 0.85,
+        "Unmasked monomer must expose hydrophobic SAP peak, got max_sap_8a={}",
+        mono_surf.max_sap_8a
+    );
+    assert!(
+        !mono_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SURFACE_HYDROPHOBIC_PATCH_SAP")
     );
 
     let dimer_fasta = format!(">H1\n{seq_full}\n>H2\n{seq_full}\n");
@@ -160,9 +167,10 @@ fn phase_a_disordered_homodimer_sibling_expansion_and_interface_sap_masking() {
         dimer_surf.protected_interface_residues_count
     );
     assert!(
-        dimer_surf.surface_aggregation_patches.is_empty(),
-        "Buried homodimer hydrophobic interface must be masked out of SAP patches: {:?}",
-        dimer_surf.surface_aggregation_patches
+        dimer_surf.max_sap_8a < mono_surf.max_sap_8a,
+        "Buried homodimer hydrophobic interface must reduce max_sap_8a: dimer={} vs mono={}",
+        dimer_surf.max_sap_8a,
+        mono_surf.max_sap_8a
     );
     assert!(
         !dimer_rep
@@ -377,12 +385,12 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
             idx + 1,
             surf.protected_interface_residues_count
         );
-        assert!(
-            surf.surface_aggregation_patches.is_empty(),
-            "Chain #{} must not report unmasked dimer interface SAP patches",
-            idx + 1
-        );
     }
+    assert!(
+        !rep.diagnostics
+            .iter()
+            .any(|d| d.code == "SURFACE_HYDROPHOBIC_PATCH_SAP")
+    );
 
     // Requirement 2: pure homomer skips pairing completely and emits HOMOMER_COEVOLUTION_SKIPPED
     assert_eq!(rep.paired_species_count, 0);
@@ -536,12 +544,14 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
         .expect("clusters");
     let partition =
         crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&parsed.chains);
+    let empty_hits = pvault_query::service::colabfold::ChainStructuralHitCsr::default();
     let mut spines = crate::AuditSvc(&svc).precompute_chain_spines(
         &crate::chain_eval::AssemblyInterfaceMaskInput {
             parsed_chains: &parsed.chains,
             shared_pdb_assemblies: &[],
             resolved_assembly_chains: &std::collections::BTreeMap::new(),
             partition: &partition,
+            per_chain_hits: &empty_hits,
         },
         &primary_clusters,
         None,
@@ -742,12 +752,14 @@ fn eval_test_spines(
         .expect("clusters");
     let partition =
         crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&parsed.chains);
+    let empty_hits = pvault_query::service::colabfold::ChainStructuralHitCsr::default();
     let spines = crate::AuditSvc(svc).precompute_chain_spines(
         &crate::chain_eval::AssemblyInterfaceMaskInput {
             parsed_chains: &parsed.chains,
             shared_pdb_assemblies: &[],
             resolved_assembly_chains: &std::collections::BTreeMap::new(),
             partition: &partition,
+            per_chain_hits: &empty_hits,
         },
         &primary_clusters,
         None,
@@ -1544,16 +1556,17 @@ fn p3d_v4_multiconformer_biomt_homodimer_uses_single_anchor_frame_not_crystal_co
         .map(|m| m.pdb_chain.as_str())
         .collect();
     assert_eq!(mapped2, vec!["A", "B#2"]);
+    let mono_sap = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">Q1\n{seq}\n")))
+        .expect("1-mer audit")
+        .chains[0]
+        .surface_audit
+        .as_ref()
+        .expect("mono surface")
+        .max_sap_8a;
     let surf2 = rep2.chains[0].surface_audit.as_ref().expect("surface2");
     assert!(surf2.protected_interface_residues_count >= 10);
-    assert!(
-        !surf2
-            .surface_aggregation_patches
-            .iter()
-            .any(|p| (50..=55).contains(&p.residue_1based.get())),
-        "Biological T_2(B) contact must mask C-terminal WFIVWF patch (50..=55): {:?}",
-        surf2.surface_aggregation_patches
-    );
+    assert!(surf2.max_sap_8a < mono_sap);
     assert!(usize::from(surf2.protected_interface_residues_count) < 45);
 }
 
@@ -1631,14 +1644,20 @@ fn p3d_v4_symmetry_mate_heterodimer_projects_biological_t2_not_asu_crystal_conta
         .map(|m| m.pdb_chain.as_str())
         .collect();
     assert_eq!(mapped, vec!["A", "B#2"]);
+    let mono_a = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">ChainA\n{seq_a}\n")))
+        .expect("mono A audit");
+    let mono_a_sap = mono_a.chains[0]
+        .surface_audit
+        .as_ref()
+        .expect("mono A surf")
+        .max_sap_8a;
     let surf_a = rep.chains[0].surface_audit.as_ref().expect("surf A");
     assert!(
-        !surf_a
-            .surface_aggregation_patches
-            .iter()
-            .any(|p| (50..=55).contains(&p.residue_1based.get())),
-        "Biological T_2(B) contact must mask A's C-terminal WFIVWF patch: {:?}",
-        surf_a.surface_aggregation_patches
+        surf_a.max_sap_8a < mono_a_sap,
+        "Biological T_2(B) contact must mask A's C-terminal WFIVWF patch: hetero max_sap_8a={} vs mono={}",
+        surf_a.max_sap_8a,
+        mono_a_sap
     );
     assert!(
         usize::from(surf_a.protected_interface_residues_count) < 45,

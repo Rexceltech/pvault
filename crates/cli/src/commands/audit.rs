@@ -311,6 +311,17 @@ pub(super) fn format_audit_construct_text(
             }
         }
     }
+    if !report.cofactors.is_empty() {
+        let formatted: Vec<String> = report
+            .cofactors
+            .iter()
+            .map(|c| {
+                let src = if c.verified_3d { "3D" } else { "motif/hdr" };
+                format!("{} [{}, {src}]", c.label, c.cofactor_class.as_str())
+            })
+            .collect();
+        let _ = writeln!(out, "  Biological Cofactors: {}", formatted.join(", "));
+    }
     if !report.shared_pdb_assemblies.is_empty() {
         let _ = writeln!(
             out,
@@ -492,9 +503,17 @@ fn append_chain_buffer_audit_text(
         (Some(name), Some(z)) => format!("{name} (Z={z:+.2})"),
         _ => "abstained".to_owned(),
     };
+    let cys_note = if buf.non_titratable_cys_masked > 0 {
+        format!(
+            " ({} non-titratable Cys masked)",
+            buf.non_titratable_cys_masked
+        )
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "  {label}: pI={:.2} Z(pH 7.4)={:+.2} Z(MES pH 6.0)={:+.2} Z(EPPS pH 8.5)={:+.2} crash_ph74={} [acidic={acidic_esc}, basic={basic_esc}]",
+        "  {label}: pI={:.2}{cys_note} Z(pH 7.4)={:+.2} Z(MES pH 6.0)={:+.2} Z(EPPS pH 8.5)={:+.2} crash_ph74={} [acidic={acidic_esc}, basic={basic_esc}]",
         buf.active_pi,
         buf.net_charge_ph74,
         buf.charge_mes_ph60,

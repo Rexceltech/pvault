@@ -232,6 +232,37 @@ fn build_arath_6chain_reader(dir: &Path) -> Arc<VaultReader<LocalMmapStorage>> {
     Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("r"))
 }
 
+fn build_arath_6chain_seq_tuples() -> [(u16, &'static str, Vec<Residue>); 6] {
+    [
+        (
+            101,
+            "sp|Q9ZV48|TPS11_ARATH TPS11 OX=3702",
+            parse_aa(TPS11_SEQ),
+        ),
+        (
+            102,
+            "sp|Q9SCY5|KINB2_ARATH SnRK1 beta-2 OX=3702",
+            parse_aa(KINB2_SEQ),
+        ),
+        (
+            103,
+            "sp|Q9ZUU8|KINB3_ARATH SNF1-related beta-3 OX=3702",
+            parse_aa(KINB3_SEQ),
+        ),
+        (
+            104,
+            "sp|Q38997|KIN10_ARATH SnRK1 alpha OX=3702",
+            parse_aa(KIN10_SEQ),
+        ),
+        (105, "sp|Q9FGQ9|FLZ1_ARATH FLZ1 OX=3702", parse_aa(FLZ1_SEQ)),
+        (
+            106,
+            "sp|Q8GRN0|FLZ13_ARATH FLZ13 OX=3702",
+            parse_aa(FLZ13_SEQ),
+        ),
+    ]
+}
+
 #[test]
 fn wave3_arath_6chain_multimer_lca_pairing_parity_and_permutation_invariance() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -263,37 +294,15 @@ fn wave3_arath_6chain_multimer_lca_pairing_parity_and_permutation_invariance() {
             .iter()
             .any(|d| d.code == "MULTIMER_SPECIES_PAIRING")
     );
-    assert!(rep_std.chains[4].longest_idr >= 45);
-    assert!(rep_std.chains[5].longest_idr >= 45);
+    assert!(
+        !rep_std
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "LONG_DISORDERED_SEGMENT"
+                && d.severity == pvault_core::biophysics::ConstructDiagnosticSeverity::Warning)
+    );
 
-    let seqs = [
-        (
-            101u16,
-            "sp|Q9ZV48|TPS11_ARATH TPS11 OX=3702",
-            parse_aa(TPS11_SEQ),
-        ),
-        (
-            102,
-            "sp|Q9SCY5|KINB2_ARATH SnRK1 beta-2 OX=3702",
-            parse_aa(KINB2_SEQ),
-        ),
-        (
-            103,
-            "sp|Q9ZUU8|KINB3_ARATH SNF1-related beta-3 OX=3702",
-            parse_aa(KINB3_SEQ),
-        ),
-        (
-            104,
-            "sp|Q38997|KIN10_ARATH SnRK1 alpha OX=3702",
-            parse_aa(KIN10_SEQ),
-        ),
-        (105, "sp|Q9FGQ9|FLZ1_ARATH FLZ1 OX=3702", parse_aa(FLZ1_SEQ)),
-        (
-            106,
-            "sp|Q8GRN0|FLZ13_ARATH FLZ13 OX=3702",
-            parse_aa(FLZ13_SEQ),
-        ),
-    ];
+    let seqs = build_arath_6chain_seq_tuples();
     let cf_chains: Vec<ChainQuery<'_>> = seqs
         .iter()
         .map(|(chain_id, header, residues)| ChainQuery {

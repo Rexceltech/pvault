@@ -527,7 +527,15 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     })?;
     assert!(violations_str.len() < MAX_MCP_RESPONSE_BYTES);
     let violations_payload = unwrap_rpc_tool_payload(&violations_str)?;
-    assert!(violations_payload["chains"][0]["construct_fitness"].is_object());
+    // Tiny 3-row identical-family fixture has Neff <= 1.5 -> singleton epistasis abstains cleanly!
+    assert!(
+        violations_payload["chains"][0]["construct_fitness"].is_null()
+            && violations_payload["diagnostics"]
+                .as_array()
+                .is_some_and(|ds| ds
+                    .iter()
+                    .any(|d| d["code"].as_str() == Some("EPISTASIS_FITNESS_SKIPPED")))
+    );
     assert!(
         violations_payload["chains"][0]["violations"]
             .as_array()
@@ -550,7 +558,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     assert!(epistasis_str.len() < MAX_MCP_RESPONSE_BYTES);
     let epistasis_payload = unwrap_rpc_tool_payload(&epistasis_str)?;
     assert!(epistasis_payload["chains"][0]["epistasis"]["top_couplings"].is_array());
-    assert!(epistasis_payload["chains"][0]["construct_fitness"].is_object());
+    assert!(epistasis_payload["chains"][0]["construct_fitness"].is_null());
 
     let subclade_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),

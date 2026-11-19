@@ -1,7 +1,8 @@
 //! Sequence Motif Scanning, 3D Structural Refutation, and Contextual Liability Partitioning.
 
+use super::holo_propagate::{annotation_from_cofactor_hint, annotation_from_verified_3d_code};
 use super::{ChainEvolutionaryAnd3dExtras, PrecomputedChainSpine, SingleChainAuditInput};
-use crate::dto::ChainSurfaceAuditDto;
+use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto};
 use crate::projection::AtomConstructProjection;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent, SolubleCoreCropDto,
@@ -42,6 +43,7 @@ impl StructuredLiabilityMotif {
 pub(crate) struct PartitionedChainMotifs {
     pub(crate) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(crate) cofactor_hints: Vec<String>,
+    pub(crate) cofactors: Vec<CofactorAnnotationDto>,
     pub(crate) nglyc_spans: Vec<ConstructSpan1>,
 }
 
@@ -187,12 +189,18 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         verified_3d_hx3h_spans: &spec.spine.core.verified_3d_hx3h_spans,
     };
     let mut out = partition_chain_motifs(&spec.spine.matched_motifs, &ctx);
-    if let Some(p3d) = pre_resolved_3d {
-        for cf in &p3d.resolved_3d.bound_cofactors {
-            let cf_str = cf.as_str().to_owned();
-            if !out.cofactor_hints.contains(&cf_str) {
-                out.cofactor_hints.push(cf_str);
-            }
+    for &cf in &spec.spine.verified_3d_cofactors {
+        let cf_str = cf.as_str().to_owned();
+        if !out.cofactor_hints.contains(&cf_str) {
+            out.cofactor_hints.push(cf_str);
+        }
+        if let Some(ann) = annotation_from_verified_3d_code(cf)
+            && !out
+                .cofactors
+                .iter()
+                .any(|existing| existing.label == ann.label)
+        {
+            out.cofactors.push(ann);
         }
     }
     out
@@ -222,6 +230,18 @@ pub(super) fn partition_and_merge_chain_motifs(
         raw_cofactor_hints,
         evo_3d.surface_audit.as_ref(),
     );
+    let has_3d_metal = evo_3d
+        .surface_audit
+        .as_ref()
+        .is_some_and(|s| s.metal_coordinated_cysteines_count > 0);
+    for hint in &motifs.cofactor_hints {
+        if !motifs.cofactors.iter().any(|c| c.label == *hint) {
+            let is_3d_verified = has_3d_metal && hint == "Zn2+ / structural metal";
+            motifs
+                .cofactors
+                .push(annotation_from_cofactor_hint(hint, is_3d_verified));
+        }
+    }
     motifs
 }
 
@@ -423,6 +443,7 @@ pub(crate) fn partition_chain_motifs(
     PartitionedChainMotifs {
         liability_motifs,
         cofactor_hints,
+        cofactors: Vec::new(),
         nglyc_spans,
     }
 }

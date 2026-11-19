@@ -319,23 +319,30 @@ impl<'a> P3dPredicateSplit<'a> {
             return 500;
         }
         let pos_est = if wildcard_any {
-            CardinalityEstimate::exact(view.num_contact_chains().min(num_chains))
-        } else if cofactors.is_empty() {
-            CardinalityEstimate::exact(0)
-        } else if cofactors.len() == 1 {
-            match view.cofactor_chain_cardinality(cofactors[0]) {
-                Some(cnt) => CardinalityEstimate::exact(cnt.min(num_chains)),
-                None => CardinalityEstimate::heuristic((num_chains / 20).max(1)),
-            }
+            CardinalityEstimate::exact(view.count_biological_contact_chains().min(num_chains))
         } else {
-            let mut sum = 0u64;
-            for &code in cofactors {
-                sum = sum.saturating_add(view.cofactor_chain_cardinality(code).unwrap_or(0));
-            }
-            if sum == 0 {
+            let bio_codes: Vec<CofactorCode> = cofactors
+                .iter()
+                .copied()
+                .filter(|c| !c.is_crystallographic_solvent_or_buffer())
+                .collect();
+            if bio_codes.is_empty() {
                 CardinalityEstimate::exact(0)
+            } else if bio_codes.len() == 1 {
+                match view.cofactor_chain_cardinality(bio_codes[0]) {
+                    Some(cnt) => CardinalityEstimate::exact(cnt.min(num_chains)),
+                    None => CardinalityEstimate::heuristic((num_chains / 20).max(1)),
+                }
             } else {
-                CardinalityEstimate::heuristic(sum.min(num_chains))
+                let mut sum = 0u64;
+                for code in bio_codes {
+                    sum = sum.saturating_add(view.cofactor_chain_cardinality(code).unwrap_or(0));
+                }
+                if sum == 0 {
+                    CardinalityEstimate::exact(0)
+                } else {
+                    CardinalityEstimate::heuristic(sum.min(num_chains))
+                }
             }
         };
         let eff = match polarity {
@@ -699,17 +706,46 @@ impl ChainPassBitset {
         }
         let mut mask = vec![u64::MAX; word_len];
         for &(cofs, wildcard_any, pol) in &split.cofactor_preds {
-            let union_bm = if wildcard_any {
-                p3d.any_cofactor_bitmap()
-            } else {
-                let mut bm = roaring::RoaringBitmap::new();
-                for &want in cofs {
-                    if let Some(sub_bm) = p3d.cofactor_bitmap(want) {
-                        bm |= sub_bm;
+            if wildcard_any {
+                let cof_view = p3d.index_view().soa_3d().cofactor_sub_arena();
+                match pol {
+                    PredicatePolarity::Positive => {
+                        let mut pos_words = vec![0u64; word_len];
+                        let mut any_bio = false;
+                        cof_view.for_each_biological_contact_chain_id(|cid| {
+                            let idx = cid as usize;
+                            if idx < num_chains {
+                                pos_words[idx >> 6] |= 1u64 << (idx & 63);
+                                any_bio = true;
+                            }
+                        });
+                        if !any_bio {
+                            return CofactorWordMask::Empty;
+                        }
+                        for (m, &p) in mask.iter_mut().zip(pos_words.iter()) {
+                            *m &= p;
+                        }
+                    }
+                    PredicatePolarity::Negated => {
+                        cof_view.for_each_biological_contact_chain_id(|cid| {
+                            let idx = cid as usize;
+                            if idx < num_chains {
+                                mask[idx >> 6] &= !(1u64 << (idx & 63));
+                            }
+                        });
                     }
                 }
-                bm
-            };
+                continue;
+            }
+            let mut union_bm = roaring::RoaringBitmap::new();
+            for &want in cofs {
+                if want.is_crystallographic_solvent_or_buffer() {
+                    continue;
+                }
+                if let Some(sub_bm) = p3d.cofactor_bitmap(want) {
+                    union_bm |= sub_bm;
+                }
+            }
             match pol {
                 PredicatePolarity::Positive => {
                     if union_bm.is_empty() {
@@ -1058,9 +1094,13 @@ fn matches_chain_cofactors(
 ) -> bool {
     let chain_cofs = soa.chain_cofactors(c_idx);
     let matched = if wildcard_any {
-        !chain_cofs.is_empty()
+        chain_cofs
+            .iter()
+            .any(|c| !c.is_crystallographic_solvent_or_buffer())
     } else {
-        cofactors.iter().any(|want| chain_cofs.contains(want))
+        cofactors
+            .iter()
+            .any(|want| !want.is_crystallographic_solvent_or_buffer() && chain_cofs.contains(want))
     };
     polarity.apply(matched)
 }

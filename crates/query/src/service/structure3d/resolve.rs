@@ -124,12 +124,32 @@ pub fn order_services_for_accession<'a, S: VaultStorage>(
     order_service_refs_for_accession(&refs, acc)
 }
 
+/// Filters crystallographic solvents, buffers, and `BioLiP2` 463-code artifact ligands out of
+/// `bound_cofactors` and clears `cofactor_contact_positions` when no biological ligands remain
+/// (`INV-5`).
+#[inline]
+#[must_use]
+pub(crate) fn filter_biological_cofactors(
+    mut bound_cofactors: Vec<pvault_core::types::CofactorCode>,
+    mut contact_positions: Vec<u16>,
+) -> (Vec<pvault_core::types::CofactorCode>, Vec<u16>) {
+    bound_cofactors.retain(|c| !c.is_crystallographic_solvent_or_buffer());
+    if bound_cofactors.is_empty() {
+        contact_positions.clear();
+    }
+    (bound_cofactors, contact_positions)
+}
+
 impl<S: VaultStorage> VaultService<S> {
     #[inline]
     fn into_resolved_sequence_ensemble_3d(
         resolved: pvault_storage::p3d::ResolvedP3dChain,
     ) -> ResolvedSequenceEnsemble3D {
         let resolution_angstroms = resolved.resolution.map(ExperimentalResolution::angstroms);
+        let (bound_cofactors, cofactor_contact_positions) = filter_biological_cofactors(
+            resolved.bound_cofactors,
+            resolved.cofactor_contact_positions,
+        );
         ResolvedSequenceEnsemble3D {
             source: EnsembleResolutionSource::LinkedStructureVault {
                 chain_id: resolved.chain_id,
@@ -146,8 +166,8 @@ impl<S: VaultStorage> VaultService<S> {
             secondary_accession: resolved.secondary_accession,
             structure_source: Some(resolved.source),
             license: Some(resolved.license),
-            bound_cofactors: resolved.bound_cofactors,
-            cofactor_contact_positions: resolved.cofactor_contact_positions,
+            bound_cofactors,
+            cofactor_contact_positions,
         }
     }
 

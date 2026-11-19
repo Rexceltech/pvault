@@ -747,6 +747,58 @@ impl<'a> CofactorSubArenaView<'a> {
             )
         })
     }
+
+    /// Builds a compact bitset over `cofactor_codes` where bit `i` is `1` iff
+    /// `!self.cofactor_codes[i].is_crystallographic_solvent_or_buffer()`.
+    fn biological_code_bitmask(&self) -> Vec<u64> {
+        let n = self.cofactor_codes.len();
+        if !self.present || n == 0 {
+            return Vec::new();
+        }
+        let mut words = vec![0u64; n.div_ceil(64)];
+        for (i, &code) in self.cofactor_codes.iter().enumerate() {
+            if !code.is_crystallographic_solvent_or_buffer() {
+                words[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        words
+    }
+
+    /// Invokes `f(chain_id)` for every sorted `P3dChainId` (`u32`) in `PV3DCOF1` that binds
+    /// at least one non-artifact biological cofactor (`!c.is_crystallographic_solvent_or_buffer()`).
+    pub fn for_each_biological_contact_chain_id(&self, mut f: impl FnMut(u32)) {
+        if !self.present || self.contact_chain_ids.is_empty() {
+            return;
+        }
+        let bio_mask = self.biological_code_bitmask();
+        if bio_mask.iter().all(|&w| w == 0) {
+            return;
+        }
+        for (pos, &cid) in self.contact_chain_ids.iter().enumerate() {
+            let start = self.chain_cofactor_offsets[pos] as usize;
+            let end = self.chain_cofactor_offsets[pos + 1] as usize;
+            let has_bio = self.chain_cofactor_ids[start..end].iter().any(|&code_idx| {
+                let idx = usize::from(code_idx);
+                bio_mask
+                    .get(idx >> 6)
+                    .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+            });
+            if has_bio {
+                f(cid);
+            }
+        }
+    }
+
+    /// Returns the exact count of chains in `PV3DCOF1` binding at least one non-artifact
+    /// biological cofactor (`!c.is_crystallographic_solvent_or_buffer()`).
+    #[must_use]
+    pub fn count_biological_contact_chains(&self) -> u64 {
+        let mut count = 0u64;
+        self.for_each_biological_contact_chain_id(|_| {
+            count += 1;
+        });
+        count
+    }
 }
 
 /// Zero-copy view over the Section 4 Polymer Gap Sub-Arena (`PV3DGAP1`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).

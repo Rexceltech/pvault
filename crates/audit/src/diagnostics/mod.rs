@@ -35,7 +35,9 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) post_sp_cys_count: u16,
     pub(super) fitness_abstained_pct_id: Option<f32>,
     pub(super) fitness_abstained_centroid: Option<&'a str>,
+    pub(super) fitness_abstained_shallow_neff: Option<f32>,
     pub(super) crop_abstention_reason: Option<&'a str>,
+    pub(super) confirmed_3d_idr_spans: &'a [ConstructSpan1],
     pub(super) is_cropped_slice: bool,
 }
 
@@ -61,6 +63,7 @@ pub(super) fn build_single_chain_diagnostics(
         input.chain,
         input.intent,
         input.crop_abstention_reason,
+        input.confirmed_3d_idr_spans,
         input.is_cropped_slice,
         &mut out,
     );
@@ -82,6 +85,7 @@ pub(super) fn build_single_chain_diagnostics(
         input.include_rescue,
         input.fitness_abstained_pct_id,
         input.fitness_abstained_centroid,
+        input.fitness_abstained_shallow_neff,
         &mut out,
     );
     out

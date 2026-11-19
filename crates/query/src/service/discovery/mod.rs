@@ -22,9 +22,10 @@ use crate::reader::{
     AncestralNodeReconstruction, AsrSubstitutionModel, CentroidProfile, ClusterSelector,
     ColumnConstraint, ColumnEpistasisReport, DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
     EpistasisGatingMode, HoistedColumn3dContacts, HomologSearchParams, LookupQuery,
-    PrositeScanMode, ProteinDomainArchitecture, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit,
-    TreeNodeId, VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultSearchExt,
-    VaultTreeExt,
+    POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PrositeScanMode,
+    ProteinDomainArchitecture, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit, TreeNodeId,
+    VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
+    build_pooled_epistasis_table,
 };
 use crate::service::{
     HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec, PrositeSampleHitDto,
@@ -39,6 +40,87 @@ use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{AccessionDomainQuery, CrossTableJoinKey};
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
+
+/// Projects reconstructed backbone $C_\alpha$ coordinates (`atoms0`, aligned 1:1 with
+/// `chain_residues`) onto `anchor_residues` via certified [`pvault_core::types::FrameProjection`].
+#[must_use]
+pub fn project_chain_ca_coords_onto_anchor(
+    chain_residues: &[Residue],
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    anchor_residues: &[Residue],
+) -> Option<Vec<Option<[f32; 3]>>> {
+    if atoms0.len() != chain_residues.len() || anchor_residues.is_empty() {
+        return None;
+    }
+    let proj = pvault_core::types::FrameProjection::<
+        pvault_core::types::ModelAtom,
+        pvault_core::types::CentroidCol,
+    >::build(chain_residues, anchor_residues);
+    if proj.aligned_pair_count() < 12.min(anchor_residues.len()) {
+        return None;
+    }
+    let col_ca = (0..anchor_residues.len())
+        .map(|c| {
+            pvault_core::types::CentroidCol0::try_from_usize(c)
+                .and_then(|col0| proj.project_back_0based(col0))
+                .and_then(|atom0| atoms0.get(atom0.as_usize()))
+                .map(|a| a.ca)
+        })
+        .collect();
+    Some(col_ca)
+}
+
+/// Resolves the highest-priority `.p3d` structure matching `anchor_residues` — first by exact
+/// `SeqHash64`, then by Syncmer + Smith-Waterman homolog alignment against `.p3d`'s companion
+/// `.p1d` index (`>= 40%` identity, `>= 40%` query coverage or `>= 30` aligned columns) — and
+/// projects its $C_\alpha$ coordinates onto `anchor_residues` via `FrameProjection`.
+#[must_use]
+pub fn resolve_aligned_ca_coords_from_p3d(
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    anchor_residues: &[Residue],
+) -> Option<Vec<Option<[f32; 3]>>> {
+    if anchor_residues.is_empty() {
+        return None;
+    }
+    let target_len = u16::try_from(anchor_residues.len()).ok();
+    let mut hash_cids = p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+        anchor_residues,
+    )));
+    if !hash_cids.is_empty() {
+        hash_cids.sort_by_key(|&cid| p3d.chain_priority_key(cid, target_len));
+        for cid in hash_cids.into_iter().take(4) {
+            if let Ok(chain) = p3d.load_chain(cid)
+                && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
+                && let Some(coords) =
+                    project_chain_ca_coords_onto_anchor(&chain.residues, &atoms0, anchor_residues)
+            {
+                return Some(coords);
+            }
+        }
+    }
+
+    let mut hits = p3d
+        .companion_p1d()
+        .search_homologous_clusters(anchor_residues, 40, None);
+    hits.retain(|h| h.cov_query >= 40 || h.aln_len >= 30);
+    hits.sort_by(|a, b| {
+        b.pct_id_to_query
+            .cmp(&a.pct_id_to_query)
+            .then_with(|| b.cov_query.cmp(&a.cov_query))
+            .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+    });
+    for hit in hits.into_iter().take(4) {
+        if let Some(cid) = pvault_core::types::P3dChainId::new(hit.cluster_id.get())
+            && let Ok(chain) = p3d.load_chain(cid)
+            && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
+            && let Some(coords) =
+                project_chain_ca_coords_onto_anchor(&chain.residues, &atoms0, anchor_residues)
+        {
+            return Some(coords);
+        }
+    }
+    None
+}
 
 pub struct PrecomputedCluster3d {
     pub rep_residues: Vec<Residue>,
@@ -665,10 +747,10 @@ impl<S: VaultStorage> VaultService<S> {
         crate::reader::CladeConservationProfile,
         crate::reader::HoistedClusterEpistasisTable,
     )> {
-        let clade = self
+        let mut clade = self
             .reader
             .compute_filtered_column_profile(cluster_id, filtered_seqs)?;
-        let candidate_top_k = if precomputed_3d.is_some() {
+        let candidate_top_k = if precomputed_3d.is_some() || self.structure_vault.is_some() {
             top_k.saturating_mul(8).max(64)
         } else {
             top_k
@@ -680,15 +762,96 @@ impl<S: VaultStorage> VaultService<S> {
             max_active_cols,
             candidate_top_k,
         )?;
-        if let Some(p3d_ctx) = precomputed_3d
-            && let Some(ca_coords) =
+
+        // Shallow-cluster gate: pool homologous match columns directly when `primary_neff < 30.0`
+        // (never pooling deep clusters `>= 30.0`), strictly scoped to `filtered_seqs ∩ universe_mask`.
+        if clade.neff < POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
+            let scoped_filter: Option<RoaringBitmap> = match (filtered_seqs, self.universe_mask()) {
+                (Some(f), Some(u)) => Some(f & u),
+                (Some(f), None) => Some(f.clone()),
+                (None, Some(u)) => Some(u.clone()),
+                (None, None) => None,
+            };
+            let pool_params = PooledEpistasisParams {
+                primary_cluster_id: Some(cluster_id),
+                filtered_seqs: scoped_filter.as_ref(),
+                max_active_cols,
+                top_k: candidate_top_k,
+                ..PooledEpistasisParams::default()
+            };
+            if let Ok(Some(pooled)) =
+                build_pooled_epistasis_table(&self.reader, &clade.centroid_residues, &pool_params)
+                && pooled.pooled_cluster_count > 1
+                && pooled.clade_profile.neff > clade.neff
+            {
+                clade = pooled.clade_profile;
+                hoisted = pooled.hoisted;
+            }
+        }
+
+        let ca_coords = precomputed_3d
+            .and_then(|p3d_ctx| {
                 Self::extract_centroid_ca_coords_from_3d(p3d_ctx, &hoisted.centroid_residues)
-        {
+            })
+            .or_else(|| {
+                self.structure_vault.as_deref().and_then(|p3d| {
+                    resolve_aligned_ca_coords_from_p3d(p3d, &hoisted.centroid_residues)
+                })
+            });
+        if let Some(ca_coords) = ca_coords {
             Self::annotate_coupling_3d_distances(&mut hoisted.epistasis_report, &ca_coords);
             Self::apply_3d_contact_gating_or_fallback(&mut hoisted, &ca_coords);
         }
         hoisted.epistasis_report.top_couplings.truncate(top_k);
         Ok((clade, hoisted))
+    }
+
+    /// Builds a direct zero-`.a3m` pooled epistasis table anchored on an arbitrary query/wild-type
+    /// sequence (`anchor_residues`), gated by `universe_mask` / `filtered_seqs` and annotated with
+    /// sequence-aligned `.p3d` $C_\alpha$ 3D contacts when available.
+    pub fn build_pooled_epistasis_for_anchor_with_3d(
+        &self,
+        anchor_residues: &[Residue],
+        primary_cluster_id: Option<ClusterId>,
+        filtered_seqs: Option<&RoaringBitmap>,
+        max_active_cols: usize,
+        top_k: usize,
+    ) -> anyhow::Result<Option<crate::reader::PooledEpistasisResult>> {
+        let scoped_filter: Option<RoaringBitmap> = match (filtered_seqs, self.universe_mask()) {
+            (Some(f), Some(u)) => Some(f & u),
+            (Some(f), None) => Some(f.clone()),
+            (None, Some(u)) => Some(u.clone()),
+            (None, None) => None,
+        };
+        let candidate_top_k = if self.structure_vault.is_some() {
+            top_k.saturating_mul(8).max(64)
+        } else {
+            top_k
+        };
+        let pool_params = PooledEpistasisParams {
+            primary_cluster_id,
+            filtered_seqs: scoped_filter.as_ref(),
+            max_active_cols,
+            top_k: candidate_top_k,
+            ..PooledEpistasisParams::default()
+        };
+        let Some(mut pooled) =
+            build_pooled_epistasis_table(&self.reader, anchor_residues, &pool_params)?
+        else {
+            return Ok(None);
+        };
+        if let Some(p3d) = self.structure_vault.as_deref()
+            && let Some(ca_coords) = resolve_aligned_ca_coords_from_p3d(p3d, anchor_residues)
+        {
+            Self::annotate_coupling_3d_distances(&mut pooled.hoisted.epistasis_report, &ca_coords);
+            Self::apply_3d_contact_gating_or_fallback(&mut pooled.hoisted, &ca_coords);
+        }
+        pooled
+            .hoisted
+            .epistasis_report
+            .top_couplings
+            .truncate(top_k);
+        Ok(Some(pooled))
     }
 
     pub fn apply_3d_contact_gating_or_fallback(
@@ -722,6 +885,11 @@ impl<S: VaultStorage> VaultService<S> {
             .state0
             .reconstruct_full(&chain.residues)
             .ok()?;
+        let (bound_cofactors, cofactor_contact_positions) =
+            crate::service::structure3d::filter_biological_cofactors(
+                chain.bound_cofactors,
+                chain.cofactor_contact_positions,
+            );
         let resolved_3d = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
             source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
                 chain_id: chain.chain_id,
@@ -740,8 +908,8 @@ impl<S: VaultStorage> VaultService<S> {
                 .map(pvault_core::types::ExperimentalResolution::angstroms),
             primary_accession: Some(chain.accession),
             secondary_accession: chain.secondary_accession,
-            bound_cofactors: chain.bound_cofactors,
-            cofactor_contact_positions: chain.cofactor_contact_positions,
+            bound_cofactors,
+            cofactor_contact_positions,
         };
         Some(PrecomputedCluster3d {
             rep_residues: chain.residues,
@@ -880,24 +1048,7 @@ impl<S: VaultStorage> VaultService<S> {
         centroid_residues: &[Residue],
     ) -> Option<Vec<Option<[f32; 3]>>> {
         let residues = p3d_ctx.active_3d_residues();
-        let atoms0 = &p3d_ctx.atoms0;
-        if atoms0.len() != residues.len() {
-            return None;
-        }
-        let c_len = centroid_residues.len();
-        let proj = pvault_core::types::FrameProjection::<
-            pvault_core::types::ModelAtom,
-            pvault_core::types::CentroidCol,
-        >::build(residues, centroid_residues);
-        let col_ca = (0..c_len)
-            .map(|c| {
-                pvault_core::types::CentroidCol0::try_from_usize(c)
-                    .and_then(|col0| proj.project_back_0based(col0))
-                    .and_then(|atom0| atoms0.get(atom0.as_usize()))
-                    .map(|a| a.ca)
-            })
-            .collect();
-        Some(col_ca)
+        project_chain_ca_coords_onto_anchor(residues, &p3d_ctx.atoms0, centroid_residues)
     }
 
     fn annotate_coupling_3d_distances(

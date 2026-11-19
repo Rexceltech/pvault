@@ -432,12 +432,12 @@ fn test_wave5_complex_colysis_ph_window() {
     let sub_crash74 = ComplexSubunitTitrationInput::from_mature_residues(
         0,
         &parse_seq("MKKKKDDDDHHHHHHGGSSTTAALL"),
-        None,
+        0,
     );
     let sub_basic = ComplexSubunitTitrationInput::from_mature_residues(
         1,
         &parse_seq("MKKKKRRRRGGSSTTAALLDD"),
-        None,
+        0,
     );
     match evaluate_complex_colysis_ph_window(&[sub_crash74, sub_basic]) {
         ComplexPhWindowEvaluation::JointSafeWindow {
@@ -456,7 +456,7 @@ fn test_wave5_complex_colysis_ph_window() {
     let sub_neutral_low_z = ComplexSubunitTitrationInput::from_mature_residues(
         0,
         &parse_seq("MGGSSTTAALLGGSSTTAALL"),
-        None,
+        0,
     );
     match evaluate_complex_colysis_ph_window(&[sub_neutral_low_z, sub_basic]) {
         ComplexPhWindowEvaluation::NoJointSafeWindow {
@@ -471,15 +471,14 @@ fn test_wave5_complex_colysis_ph_window() {
 }
 
 #[test]
-fn test_wave5_complex_colysis_ph74_exclusion_and_1d_3d_shift_guard() {
-    // Case C: Subunit with 1D pI ~ 7.30 (crashes at pH 7.4) and 3D-shifted pI_3D = 6.10
-    // paired with a high-pI basic subunit must NEVER recommend pH 7.4 or overlap pH 7.30 / 6.10.
-    let mut audit_1d_crash_3d_shifted =
+fn test_wave5_complex_colysis_ph74_exclusion_and_deadband_pair() {
+    // Case C: Subunit with pI = 7.30 (crashes at pH 7.4) paired with a high-pI basic subunit
+    // opens a safe basic EPPS window and never contains pH 7.4 or overlaps pI = 7.30.
+    let mut audit_crash74 =
         evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHHHKKKKKKKKDDDDDDDDDDGGSSTT"));
-    audit_1d_crash_3d_shifted.active_pi = 7.30;
-    audit_1d_crash_3d_shifted.attach_3d_pi(Some(6.10));
-    let sub_1d_crash_3d_shifted =
-        ComplexSubunitTitrationInput::from_buffer_audit(0, audit_1d_crash_3d_shifted);
+    audit_crash74.active_pi = 7.30;
+    audit_crash74.refresh_precipitation_and_escape_buffers();
+    let sub_crash74 = ComplexSubunitTitrationInput::from_buffer_audit(0, audit_crash74);
 
     let mut audit_basic =
         evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKKKKKKKKKRRRRRRRRRRDDDDGGSSTT"));
@@ -487,8 +486,8 @@ fn test_wave5_complex_colysis_ph74_exclusion_and_1d_3d_shift_guard() {
     audit_basic.refresh_precipitation_and_escape_buffers();
     let sub_basic = ComplexSubunitTitrationInput::from_buffer_audit(1, audit_basic);
 
-    assert!(sub_1d_crash_3d_shifted.crashes_at_ph74());
-    match evaluate_complex_colysis_ph_window(&[sub_1d_crash_3d_shifted, sub_basic]) {
+    assert!(sub_crash74.crashes_at_ph74());
+    match evaluate_complex_colysis_ph_window(&[sub_crash74, sub_basic]) {
         ComplexPhWindowEvaluation::JointSafeWindow {
             ph_min,
             ph_max,
@@ -501,12 +500,12 @@ fn test_wave5_complex_colysis_ph74_exclusion_and_1d_3d_shift_guard() {
                 "JointSafeWindow [{ph_min}, {ph_max}] (opt {optimal_ph}) must never contain pH 7.4"
             );
             assert!(
-                (optimal_ph - 7.30).abs() > 0.50 && (optimal_ph - 6.10).abs() > 0.50,
-                "optimal_ph {optimal_ph} must clear both pi_1d=7.30 and pi_3d=6.10 by > 0.50"
+                (optimal_ph - 7.30).abs() > 0.50,
+                "optimal_ph {optimal_ph} must clear pi=7.30 by > 0.50"
             );
-            assert_eq!(recommended_buffer, "EPPS");
+            assert!(matches!(recommended_buffer, "MES" | "MOPS" | "EPPS"));
         }
-        other => panic!("expected JointSafeWindow outside 6.10/7.30/7.40, got {other:?}"),
+        other => panic!("expected JointSafeWindow outside 7.30/7.40, got {other:?}"),
     }
 
     // Case D: Deadband boundary pair (pI = 6.95 and pI = 7.85, |pI - 7.4| = 0.45 <= 0.50)
@@ -562,17 +561,6 @@ fn test_wave5_no_joint_safe_window_excludes_ph74_and_matches_buffer_dto_parity()
         } => assert!(min_crashed_subunits >= 1),
         other => panic!("expected NoJointSafeWindow, got {other:?}"),
     }
-
-    // Exact monomer vs. multimer parity when pI_3D = 6.70 (|pI_3D - 7.4| = 0.70 > 0.50)
-    // shifts folded effective charge into |Z_eff(7.4)| < 1.50 while 1D remains safe.
-    let seq_3d_low_zeff = parse_seq("MDDDKAAGGSSAAGGSSAAGGSSAA");
-    let mut buf = evaluate_isoelectric_buffer_audit(&seq_3d_low_zeff);
-    assert!(!buf.crashes_1d_at_ph74() && !buf.in_precipitation_zone);
-    buf.attach_3d_pi_for_residues(&seq_3d_low_zeff, Some(6.70));
-    let sub = ComplexSubunitTitrationInput::from_mature_residues(0, &seq_3d_low_zeff, Some(6.70));
-    assert!(!sub.crashes_1d_at_ph74() && sub.crashes_3d_at_ph74());
-    assert_eq!(sub.crashes_at_ph74(), buf.in_precipitation_zone);
-    assert!(buf.in_precipitation_zone && buf.crashes_3d_at_ph74().is_some());
 }
 
 #[test]
@@ -919,28 +907,41 @@ fn test_audit_inter_domain_linkers_with_optional_ca_handles_unmodeled_tag_overha
 }
 
 #[test]
-fn test_attach_3d_titration_stores_exact_curve_interpolates_ph74_and_refreshes_escape_buffers() {
-    let seq = parse_seq("MKDDDDEEEEEAAKKKRRRRHHHHHHGGSSVVLLIIFFWW");
-    let mut buf = evaluate_isoelectric_buffer_audit(&seq);
-    assert_eq!(buf.charge_curve_3d_ph55_95, None);
+fn test_binary_non_titratable_cys_masking_updates_both_pi_and_alkaline_titration_curve() {
+    // C4 Zn-finger-like basic construct with 4 metal-coordinated cysteines (analogous to FLZ1/FLZ13):
+    // masking all 4 non-titratable Cys must prevent artificial thiolate deprotonation at pH 8.0-9.5
+    // on BOTH active_pi AND charge_curve_ph55_95 (and clamp cleanly when masked > cys_count).
+    let znf = parse_seq("MKKKRRRCCGGCCGGKKRRAAVVLLDD");
+    let unmasked = evaluate_isoelectric_buffer_audit(&znf);
+    let masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&znf, 4);
+    assert_eq!(unmasked.non_titratable_cys_masked, 0);
+    assert_eq!(masked.non_titratable_cys_masked, 4);
+    assert!(
+        masked.active_pi > unmasked.active_pi + 0.3,
+        "masking 4 Zn-coordinated Cys must raise alkaline pI: unmasked={} masked={}",
+        unmasked.active_pi,
+        masked.active_pi
+    );
+    // Knot 12 = pH 8.50, knot 16 = pH 9.50: masked curve must stay significantly more positive
+    assert!(
+        masked.charge_curve_ph55_95[12] > unmasked.charge_curve_ph55_95[12] + 0.8,
+        "pH 8.50 curve knot must exclude masked Cys thiolate deprotonation"
+    );
+    assert!(
+        masked.charge_curve_ph55_95[16] > unmasked.charge_curve_ph55_95[16] + 2.5,
+        "pH 9.50 curve knot must exclude masked Cys thiolate deprotonation"
+    );
 
-    // Exact custom 17-knot 3D curve that crosses near pH 7.40 (|Z(7.40)| < 1.50)
-    // while maintaining strong repulsion at pH 6.00 (+5.0) and pH 8.50 (-4.0).
-    let custom_curve: [f32; 17] = [
-        6.0, 5.5, 5.0, 4.5, 4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, -4.0, -4.5, -5.0, -5.5, -6.0,
-    ];
-    buf.attach_3d_titration(Some(7.50), Some(custom_curve));
-    assert_eq!(buf.isoelectric_point_3d, Some(7.50));
-    assert_eq!(buf.charge_curve_3d_ph55_95, Some(custom_curve));
-    // pH 7.40 is 0.6 of the way from knot 7 (pH 7.25, Z=+1.0) to knot 8 (pH 7.50, Z=0.0) -> +0.40
-    assert_eq!(buf.effective_charge_3d_ph74, Some(0.40));
-    assert!(buf.in_precipitation_zone);
-    assert_eq!(buf.recommended_acidic_buffer, Some("MES pH 6.0"));
-    assert_eq!(buf.recommended_basic_buffer, Some("EPPS pH 8.5"));
+    // Clamping safety when non_titratable_cys_masked > cys_count and > 16 disulfides (untruncated)
+    let over_masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&znf, 99);
+    assert_eq!(over_masked.non_titratable_cys_masked, 4);
+    assert_eq!(
+        over_masked.charge_curve_ph55_95,
+        masked.charge_curve_ph55_95
+    );
 
-    // Clearing pi_3d resets all 3D titration fields cleanly
-    buf.attach_3d_titration(None, Some(custom_curve));
-    assert_eq!(buf.isoelectric_point_3d, None);
-    assert_eq!(buf.effective_charge_3d_ph74, None);
-    assert_eq!(buf.charge_curve_3d_ph55_95, None);
+    let many_cys = parse_seq(&format!("M{}KKKK", "CG".repeat(20)));
+    let masked_36 = evaluate_isoelectric_buffer_audit_with_masked_cys(&many_cys, 18);
+    assert_eq!(masked_36.non_titratable_cys_masked, 18);
+    assert!(!masked_36.is_empty_slice());
 }

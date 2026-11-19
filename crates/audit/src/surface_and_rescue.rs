@@ -53,6 +53,7 @@ pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) cached_active_hse: Option<&'a [pvault_3d::ResidueSpatialHotspot]>,
     pub(crate) projection: Option<&'a AtomConstructProjection>,
     pub(crate) quaternary_interface_mask: Option<&'a [bool]>,
+    pub(crate) cofactor_pocket_mask: Option<&'a [bool]>,
     pub(crate) construct_topology_exclude_mask: Option<&'a [bool]>,
     pub(crate) atom_topology_exclude_mask: Option<&'a [bool]>,
     pub(crate) metal_coordinated_construct_positions:
@@ -60,18 +61,12 @@ pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub(crate) struct ChainPropka3dSlice {
-    pub(crate) pi_3d: Option<f32>,
-    pub(crate) curve_3d: Option<[f32; 17]>,
-}
-
 #[derive(Default)]
 pub(crate) struct Chain3dSurfaceAndContacts {
     pub(crate) contact_positions: Vec<u16>,
     pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
-    pub(crate) raw_propka_3d: ChainPropka3dSlice,
-    pub(crate) cropped_propka_3d: ChainPropka3dSlice,
+    pub(crate) raw_non_titratable_cys_masked: u16,
+    pub(crate) cropped_non_titratable_cys_masked: u16,
     pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub(crate) raw_tail_buried_free_cysteines_count: u16,
     pub(crate) exposed_3d_mask: Option<Vec<bool>>,
@@ -1030,6 +1025,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                             cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
                             projection: surf_ctx.projection.as_ref(),
                             quaternary_interface_mask: Some(&cc_mask),
+                            cofactor_pocket_mask: None,
                             construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
                             atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
                             metal_coordinated_construct_positions: surf_ctx
@@ -1137,6 +1133,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             resolved_3d: &p3d_ctx.resolved_3d,
             projection: proj_opt,
             quaternary_interface_mask: ctx_3d.quaternary_interface_mask,
+            cofactor_pocket_mask: ctx_3d.cofactor_pocket_mask,
             construct_topology_exclude_mask: construct_topo_opt,
             atom_topology_exclude_mask: atom_topo_opt,
             metal_coordinated_construct_positions: metal_pos_opt,
@@ -1231,38 +1228,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .as_deref()
             .unwrap_or(construct_residues);
 
-        let (mature_cov_ok, atom_in_mature_mask, unmodeled_mature_residues) =
-            build_propka_slice_mature_domain_buffers(
-                construct_slice,
-                0,
-                intent,
-                atoms0.len(),
-                &proj,
-            );
-        let propka_domain = if mature_cov_ok {
-            pvault_3d::PropkaDomainSpec::MatureConstructSlice {
-                atom_in_mature_mask: &atom_in_mature_mask,
-                unmodeled_mature_residues: &unmodeled_mature_residues,
-            }
-        } else {
-            pvault_3d::PropkaDomainSpec::InsufficientCoverage
-        };
-        let (cropped_cov_ok, atom_in_cropped_mask, unmodeled_cropped_residues) =
-            build_cropped_propka_domain_buffers(
-                construct_slice,
-                active_crop,
-                intent,
-                atoms0.len(),
-                &proj,
-            );
-        let cropped_propka_domain = if cropped_cov_ok {
-            pvault_3d::PropkaDomainSpec::MatureConstructSlice {
-                atom_in_mature_mask: &atom_in_cropped_mask,
-                unmodeled_mature_residues: &unmodeled_cropped_residues,
-            }
-        } else {
-            pvault_3d::PropkaDomainSpec::InsufficientCoverage
-        };
         let motif_metal_mask = (!spine_core.motif_metal_ligand_mask.is_empty())
             .then_some(spine_core.motif_metal_ligand_mask.as_slice());
         let motif_binuclear_mask = (!spine_core.motif_binuclear_ligand_mask.is_empty())
@@ -1281,11 +1246,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dipole_exclude_mask: Some(&atom_dipole_mask),
             motif_metal_ligand_mask: motif_metal_mask,
             motif_binuclear_ligand_mask: motif_binuclear_mask,
-            propka_domain,
-            cropped_propka_domain,
             polymer_gap_runs: gap_runs,
             coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
         });
+        let raw_non_titratable_cys_masked =
+            count_non_titratable_cys_in_mature_slice(construct_slice, 0, intent, &proj, &per_res);
+        let cropped_non_titratable_cys_masked = count_non_titratable_cys_in_cropped_slice(
+            construct_slice,
+            active_crop,
+            intent,
+            &proj,
+            &per_res,
+        );
         let (raw_tail_exposed_free_cysteines, raw_tail_buried_free_cysteines_count) =
             collect_raw_tail_free_cysteines(
                 construct_slice,
@@ -1295,41 +1267,52 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &proj,
                 &per_res,
             );
-        assemble_chain_3d_surface_and_contacts(
+        assemble_chain_3d_surface_and_contacts(SurfaceAssemblyInputs {
             p3d_ctx,
             construct_residues,
             proj,
             per_res,
-            s,
-            (
-                raw_tail_exposed_free_cysteines,
-                raw_tail_buried_free_cysteines_count,
-            ),
-            (construct_topo_mask, atom_topo_mask),
-        )
+            summary: s,
+            raw_non_titratable_cys_masked,
+            cropped_non_titratable_cys_masked,
+            raw_tail_exposed_free_cysteines,
+            raw_tail_buried_free_cysteines_count,
+            construct_topo_mask,
+            atom_topo_mask,
+        })
     }
 }
 
-fn assemble_chain_3d_surface_and_contacts(
-    p3d_ctx: &PrecomputedCluster3d,
-    construct_residues: &[Residue],
+struct SurfaceAssemblyInputs<'a> {
+    p3d_ctx: &'a PrecomputedCluster3d,
+    construct_residues: &'a [Residue],
     proj: AtomConstructProjection,
     per_res: Vec<pvault_3d::ResidueSpatialHotspot>,
-    s: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
-    (raw_tail_exposed_free_cysteines, raw_tail_buried_free_cysteines_count): (
-        Vec<pvault_3d::ExposedFreeCysDto>,
-        u16,
-    ),
-    (construct_topo_mask, atom_topo_mask): (Vec<bool>, Vec<bool>),
+    summary: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
+    raw_non_titratable_cys_masked: u16,
+    cropped_non_titratable_cys_masked: u16,
+    raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
+    raw_tail_buried_free_cysteines_count: u16,
+    construct_topo_mask: Vec<bool>,
+    atom_topo_mask: Vec<bool>,
+}
+
+fn assemble_chain_3d_surface_and_contacts(
+    inputs: SurfaceAssemblyInputs<'_>,
 ) -> Chain3dSurfaceAndContacts {
-    let raw_propka_3d = ChainPropka3dSlice {
-        pi_3d: s.isoelectric_point_3d,
-        curve_3d: s.charge_curve_3d_ph55_95,
-    };
-    let cropped_propka_3d = ChainPropka3dSlice {
-        pi_3d: s.cropped_isoelectric_point_3d,
-        curve_3d: s.cropped_charge_curve_3d_ph55_95,
-    };
+    let SurfaceAssemblyInputs {
+        p3d_ctx,
+        construct_residues,
+        proj,
+        per_res,
+        summary: s,
+        raw_non_titratable_cys_masked,
+        cropped_non_titratable_cys_masked,
+        raw_tail_exposed_free_cysteines,
+        raw_tail_buried_free_cysteines_count,
+        construct_topo_mask,
+        atom_topo_mask,
+    } = inputs;
     let atoms0 = &p3d_ctx.atoms0;
     let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
     let has_mapped_construct =
@@ -1374,8 +1357,8 @@ fn assemble_chain_3d_surface_and_contacts(
     Chain3dSurfaceAndContacts {
         contact_positions: p3d_ctx.resolved_3d.cofactor_contact_positions.clone(),
         surface_audit: Some(surf),
-        raw_propka_3d,
-        cropped_propka_3d,
+        raw_non_titratable_cys_masked,
+        cropped_non_titratable_cys_masked,
         raw_tail_exposed_free_cysteines,
         raw_tail_buried_free_cysteines_count,
         exposed_3d_mask: exposed_mask,
@@ -1388,43 +1371,19 @@ fn assemble_chain_3d_surface_and_contacts(
     }
 }
 
-fn build_cropped_propka_domain_buffers(
-    construct_slice: PolypeptideSlice<'_>,
-    active_crop: &SolubleCoreCropDto,
-    intent: ConstructCompartmentIntent,
-    atoms_len: usize,
-    proj: &AtomConstructProjection,
-) -> (bool, Vec<bool>, Vec<Residue>) {
-    let construct_residues = construct_slice.residues();
-    let Some(rec_span) = active_crop.recommended_span else {
-        return (false, Vec::new(), Vec::new());
-    };
-    if !active_crop.crop_applied || construct_residues.is_empty() || atoms_len == 0 {
-        return (false, Vec::new(), Vec::new());
-    }
-    let s0 = usize::from(rec_span.start_1based() - 1).min(construct_residues.len());
-    let e0 = usize::from(rec_span.end_1based())
-        .min(construct_residues.len())
-        .max(s0);
-    if e0 <= s0 {
-        return (false, Vec::new(), Vec::new());
-    }
-    let Some(sub_poly) = construct_slice.subslice(s0..e0) else {
-        return (false, Vec::new(), Vec::new());
-    };
-    build_propka_slice_mature_domain_buffers(sub_poly, s0, intent, atoms_len, proj)
-}
-
-fn build_propka_slice_mature_domain_buffers(
+/// Counts untruncated non-titratable `Cys` residues (`DisulfideBridged | MetalCoordinated`)
+/// directly from `per_res` within the active post-cleavage mature slice (`MatureRaw` or `CroppedCore`),
+/// avoiding any truncation from the 16-entry `disulfide_pairs` DTO (`INV-1.3`).
+fn count_non_titratable_cys_in_mature_slice(
     slice_poly: PolypeptideSlice<'_>,
     slice_offset0: usize,
     intent: ConstructCompartmentIntent,
-    atoms_len: usize,
     proj: &AtomConstructProjection,
-) -> (bool, Vec<bool>, Vec<Residue>) {
+    per_res: &[pvault_3d::ResidueSpatialHotspot],
+) -> u16 {
     let slice_residues = slice_poly.residues();
-    if slice_residues.is_empty() || atoms_len == 0 {
-        return (false, Vec::new(), Vec::new());
+    if slice_residues.is_empty() || per_res.is_empty() {
+        return 0;
     }
     let cleavage = evaluate_cleavage_and_mature_profile(slice_poly, intent);
     let m_start = cleavage
@@ -1441,42 +1400,53 @@ fn build_propka_slice_mature_domain_buffers(
     } else {
         (0, slice_residues.len())
     };
-    let mature_len = m_hi.saturating_sub(m_lo);
-    if mature_len == 0 {
-        return (false, Vec::new(), Vec::new());
-    }
-    let c_start = cleavage
-        .target_core_span
-        .map_or(0, |s| usize::from(s.start_1based() - 1))
-        .clamp(m_lo, m_hi);
-    let c_end = cleavage
-        .target_core_span
-        .map_or(0, |s| usize::from(s.end_1based()))
-        .clamp(c_start, m_hi);
-    let (c_lo, c_hi) = if c_end > c_start {
-        (c_start, c_end)
-    } else {
-        (m_lo, m_hi)
-    };
-    let core_len = c_hi.saturating_sub(c_lo).max(1);
-    let mut atom_in_mature_mask = vec![false; atoms_len];
-    let mut unmodeled_mature_residues = Vec::new();
-    let mut core_mapped_count = 0usize;
-    for rel_q in m_lo..m_hi {
+    let mut masked = 0u16;
+    for (rel_q, &res) in slice_residues.iter().enumerate().take(m_hi).skip(m_lo) {
+        if res != Residue::C {
+            continue;
+        }
         let full_q = slice_offset0 + rel_q;
         if let Some(Some(a_idx)) = proj.construct_to_atom.get(full_q)
-            && let Some(slot) = atom_in_mature_mask.get_mut(*a_idx)
+            && let Some(spot) = per_res.get(*a_idx)
+            && matches!(
+                spot.cys_redox_state,
+                Some(
+                    pvault_3d::CysRedoxState::DisulfideBridged
+                        | pvault_3d::CysRedoxState::MetalCoordinated
+                )
+            )
         {
-            *slot = true;
-            if (c_lo..c_hi).contains(&rel_q) {
-                core_mapped_count += 1;
-            }
-        } else if let Some(&res) = slice_residues.get(rel_q) {
-            unmodeled_mature_residues.push(res);
+            masked = masked.saturating_add(1);
         }
     }
-    let cov_ok = core_mapped_count * 5 >= core_len * 4;
-    (cov_ok, atom_in_mature_mask, unmodeled_mature_residues)
+    masked
+}
+
+fn count_non_titratable_cys_in_cropped_slice(
+    construct_slice: PolypeptideSlice<'_>,
+    active_crop: &SolubleCoreCropDto,
+    intent: ConstructCompartmentIntent,
+    proj: &AtomConstructProjection,
+    per_res: &[pvault_3d::ResidueSpatialHotspot],
+) -> u16 {
+    let construct_residues = construct_slice.residues();
+    let Some(rec_span) = active_crop.recommended_span else {
+        return 0;
+    };
+    if !active_crop.crop_applied || construct_residues.is_empty() || per_res.is_empty() {
+        return 0;
+    }
+    let s0 = usize::from(rec_span.start_1based() - 1).min(construct_residues.len());
+    let e0 = usize::from(rec_span.end_1based())
+        .min(construct_residues.len())
+        .max(s0);
+    if e0 <= s0 {
+        return 0;
+    }
+    let Some(sub_poly) = construct_slice.subslice(s0..e0) else {
+        return 0;
+    };
+    count_non_titratable_cys_in_mature_slice(sub_poly, s0, intent, proj, per_res)
 }
 
 fn collect_raw_tail_free_cysteines(
@@ -1616,6 +1586,7 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
     precomputed_3d: Option<&PrecomputedCluster3d>,
     surf_ctx: &Chain3dSurfaceAndContacts,
     quaternary_interface_mask: &[bool],
+    cofactor_pocket_mask: &[bool],
 ) -> ConstructRescueReportDto {
     let n_degron_audit = evaluate_n_degron_audit(construct_residues);
     let (Some(p3d_ctx), Some(hse_sap_slice)) =
@@ -1643,6 +1614,7 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
         resolved_3d: &p3d_ctx.resolved_3d,
         projection: surf_ctx.projection.as_ref(),
         quaternary_interface_mask: Some(quaternary_interface_mask),
+        cofactor_pocket_mask: Some(cofactor_pocket_mask),
         construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
         atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
         metal_coordinated_construct_positions: surf_ctx

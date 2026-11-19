@@ -196,73 +196,9 @@ pub struct ExposedFreeCysDto<S = Construct> {
     pub coord_8a: u8,
 }
 
-/// Solvent-exposed hydrophobic patch residue with elevated $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å >= 0.85`).
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "", deserialize = ""))]
-pub struct SurfaceAggregationPatchDto<S = Construct> {
-    pub residue_1based: Pos1<S>,
-    pub residue: char,
-    pub sap_8a: f32,
-    pub hse_up: u8,
-}
-
 /// Minimum magnitude of the $8.0\text{ \AA}$ Debye-Hückel screened electrostatic potential (`|\Phi_i| >= 1.50`)
-/// required to flag a solvent-exposed (`HSE-up <= 12`) acidic or basic surface patch (`RM-116`).
+/// retained strictly for read-only `jain2017` scientific oracle evaluation.
 pub const ELECTROSTATIC_PATCH_PHI_THRESHOLD: f32 = 1.50;
-
-/// Closed 2-variant domain ADT representing the polarity of a 3D electrostatic surface patch
-/// (`1 byte`, non-zero niche, `INV-NICHE-1B`, `RM-116`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ElectrostaticPatchPolarity {
-    /// Clustered basic patch (`Lys`/`Arg`/`His`, `Phi_i >= +1.50`): risk of non-specific polyanion/heparin/DNA binding.
-    Positive = 1,
-    /// Clustered acidic patch (`Asp`/`Glu`, `Phi_i <= -1.50`): localized negative surface potential.
-    Negative = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<ElectrostaticPatchPolarity>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<ElectrostaticPatchPolarity>>() == 1);
-
-impl ElectrostaticPatchPolarity {
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Positive => "positive",
-            Self::Negative => "negative",
-        }
-    }
-}
-
-/// Solvent-exposed 3D electrostatic surface patch residue (`|\Phi_i| >= 1.50`, `HSE-up <= 12`, `RM-116`).
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "", deserialize = ""))]
-pub struct ElectrostaticPatchDto<S = Construct> {
-    pub residue_1based: Pos1<S>,
-    pub residue: char,
-    pub potential_phi: f32,
-    pub polarity: ElectrostaticPatchPolarity,
-    pub hse_up: u8,
-}
-
-/// Closed sum type specifying the `PROPKA-lite` titratable reference domain (`INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`).
-#[derive(Copy, Clone, Debug, Default)]
-pub enum PropkaDomainSpec<'a> {
-    /// Titrates all residues across `0..atoms.len()` (default for standalone 3D callers).
-    #[default]
-    FullAtomChain,
-    /// Suppresses `isoelectric_point_3d` (`None`) when modeled atoms cover $< 80\%$ of the
-    /// construct's post-cleavage `mature_slice`.
-    InsufficientCoverage,
-    /// Titrates mapped `atom_in_mature_mask` positions (`0..atoms.len()`) together with any
-    /// unmodeled `mature_slice` residues (`unmodeled_mature_residues`) at unshifted 1D baseline $\text{p}K_{a,0}$.
-    MatureConstructSlice {
-        atom_in_mature_mask: &'a [bool],
-        unmodeled_mature_residues: &'a [Residue],
-    },
-}
 
 /// Modality-pure per-residue 3D coordinate quality track (`RM-120`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -444,8 +380,6 @@ pub struct HseSapInput<'a> {
     pub dipole_exclude_mask: Option<&'a [bool]>,
     pub motif_metal_ligand_mask: Option<&'a [bool]>,
     pub motif_binuclear_ligand_mask: Option<&'a [bool]>,
-    pub propka_domain: PropkaDomainSpec<'a>,
-    pub cropped_propka_domain: PropkaDomainSpec<'a>,
     pub polymer_gap_runs: &'a [PolymerGapRun],
     pub coord_mode: HseCoordinateMode,
 }
@@ -464,8 +398,6 @@ impl<'a> HseSapInput<'a> {
             dipole_exclude_mask: None,
             motif_metal_ligand_mask: None,
             motif_binuclear_ligand_mask: None,
-            propka_domain: PropkaDomainSpec::FullAtomChain,
-            cropped_propka_domain: PropkaDomainSpec::InsufficientCoverage,
             polymer_gap_runs: &[],
             coord_mode: HseCoordinateMode::DenseModelAtom1Based,
         }
@@ -665,26 +597,8 @@ const fn is_zero_u16(val: &u16) -> bool {
     *val == 0
 }
 
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires fn(&T) -> bool signature"
-)]
-fn is_zero_f32(val: &f32) -> bool {
-    *val == 0.0
-}
-
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires fn(&T) -> bool signature"
-)]
-const fn is_false(val: &bool) -> bool {
-    !*val
-}
-
-/// Whole-structure 3D spatial conservation, `HSE × H` hotspot, `SAP-8Å` aggregation,
-/// 3D electrostatics/dipole/`PROPKA-lite` $\text{pI}_{\text{3D}}$ (`RM-116`), and Cysteine disulfide/free-thiol summary DTO.
+/// Whole-structure 3D spatial conservation, `HSE × H` hotspot, continuous `SAP-8Å` peak
+/// (for 3D ribbon coloring & PROSS rescue), and Cysteine disulfide/free-thiol/metal summary DTO.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(serialize = "", deserialize = ""))]
 pub struct SpatialConservationSummaryDto<S = Construct> {
@@ -695,10 +609,6 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     pub quadrant_counts: HotspotQuadrantCounts,
     pub top_surface_hotspots: Vec<HotspotResidueDto<S>>,
     pub max_sap_8a: f32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub surface_aggregation_patches: Vec<SurfaceAggregationPatchDto<S>>,
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
-    pub surface_aggregation_patch_total_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub folded_surface_residues_count: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -715,24 +625,6 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     pub metal_coordinated_cysteines_count: u16,
     #[serde(skip)]
     pub metal_coordinated_residues: Vec<Pos1<S>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub electrostatic_patches: Vec<ElectrostaticPatchDto<S>>,
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
-    pub electrostatic_patch_total_count: u16,
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
-    pub dipole_moment_debye: f32,
-    #[serde(default, skip_serializing_if = "is_zero_f32")]
-    pub dipole_per_100aa: f32,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub high_viscosity_dipole_risk: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub isoelectric_point_3d: Option<f32>,
-    #[serde(skip)]
-    pub charge_curve_3d_ph55_95: Option<[f32; 17]>,
-    #[serde(skip)]
-    pub cropped_isoelectric_point_3d: Option<f32>,
-    #[serde(skip)]
-    pub cropped_charge_curve_3d_ph55_95: Option<[f32; 17]>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub protected_interface_residues_count: u16,
 }
@@ -753,8 +645,6 @@ impl<S> SpatialConservationSummaryDto<S> {
             },
             top_surface_hotspots: Vec::new(),
             max_sap_8a: 0.0,
-            surface_aggregation_patches: Vec::new(),
-            surface_aggregation_patch_total_count: 0,
             folded_surface_residues_count: 0,
             disulfide_pairs: Vec::new(),
             disulfide_pairs_total_count: 0,
@@ -763,15 +653,6 @@ impl<S> SpatialConservationSummaryDto<S> {
             buried_free_cysteines_count: 0,
             metal_coordinated_cysteines_count: 0,
             metal_coordinated_residues: Vec::new(),
-            electrostatic_patches: Vec::new(),
-            electrostatic_patch_total_count: 0,
-            dipole_moment_debye: 0.0,
-            dipole_per_100aa: 0.0,
-            high_viscosity_dipole_risk: false,
-            isoelectric_point_3d: None,
-            charge_curve_3d_ph55_95: None,
-            cropped_isoelectric_point_3d: None,
-            cropped_charge_curve_3d_ph55_95: None,
             protected_interface_residues_count: 0,
         }
     }
@@ -791,18 +672,6 @@ impl<S> SpatialConservationSummaryDto<S> {
                     coord_8a: h.coord_8a,
                     shannon_entropy_bits: h.shannon_entropy_bits,
                     contact_entropy_8a: h.contact_entropy_8a,
-                })
-            })
-            .collect();
-        let surface_aggregation_patches = self
-            .surface_aggregation_patches
-            .into_iter()
-            .filter_map(|p| {
-                Some(SurfaceAggregationPatchDto {
-                    residue_1based: map_pos(p.residue_1based)?,
-                    residue: p.residue,
-                    sap_8a: p.sap_8a,
-                    hse_up: p.hse_up,
                 })
             })
             .collect();
@@ -837,19 +706,6 @@ impl<S> SpatialConservationSummaryDto<S> {
             .into_iter()
             .filter_map(&mut map_pos)
             .collect();
-        let electrostatic_patches = self
-            .electrostatic_patches
-            .into_iter()
-            .filter_map(|e| {
-                Some(ElectrostaticPatchDto {
-                    residue_1based: map_pos(e.residue_1based)?,
-                    residue: e.residue,
-                    potential_phi: e.potential_phi,
-                    polarity: e.polarity,
-                    hse_up: e.hse_up,
-                })
-            })
-            .collect();
         SpatialConservationSummaryDto {
             morans_i_8a: self.morans_i_8a,
             spatial_tier: self.spatial_tier,
@@ -858,8 +714,6 @@ impl<S> SpatialConservationSummaryDto<S> {
             quadrant_counts: self.quadrant_counts,
             top_surface_hotspots,
             max_sap_8a: self.max_sap_8a,
-            surface_aggregation_patches,
-            surface_aggregation_patch_total_count: self.surface_aggregation_patch_total_count,
             folded_surface_residues_count: self.folded_surface_residues_count,
             disulfide_pairs,
             disulfide_pairs_total_count: self.disulfide_pairs_total_count,
@@ -868,15 +722,6 @@ impl<S> SpatialConservationSummaryDto<S> {
             buried_free_cysteines_count: self.buried_free_cysteines_count,
             metal_coordinated_cysteines_count: self.metal_coordinated_cysteines_count,
             metal_coordinated_residues,
-            electrostatic_patches,
-            electrostatic_patch_total_count: self.electrostatic_patch_total_count,
-            dipole_moment_debye: self.dipole_moment_debye,
-            dipole_per_100aa: self.dipole_per_100aa,
-            high_viscosity_dipole_risk: self.high_viscosity_dipole_risk,
-            isoelectric_point_3d: self.isoelectric_point_3d,
-            charge_curve_3d_ph55_95: self.charge_curve_3d_ph55_95,
-            cropped_isoelectric_point_3d: self.cropped_isoelectric_point_3d,
-            cropped_charge_curve_3d_ph55_95: self.cropped_charge_curve_3d_ph55_95,
             protected_interface_residues_count: self.protected_interface_residues_count,
         }
     }

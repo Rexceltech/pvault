@@ -11,6 +11,11 @@ use core::ops::Range;
 use nonmax::NonMaxU32;
 use serde::{Deserialize, Serialize};
 
+mod biolip2;
+pub use self::biolip2::{
+    BIOLIP2_ARTIFACT_CODES, CofactorClass, WATER_AND_UNKNOWN_CCD_CODES, classify_cofactor_hint,
+};
+
 // Orthogonal 3D Structural Vault (`.p3d`) & Cross-Table Biological Identity Join Types
 // ============================================================================
 
@@ -537,6 +542,19 @@ pub const MAX_COFACTORS_PER_CHAIN: usize = 64;
 pub struct CofactorCode(pub [u8; 8]);
 
 impl CofactorCode {
+    /// Const-time constructor from a `1..=8`-byte uppercase ASCII chemical component literal.
+    #[inline]
+    #[must_use]
+    pub const fn from_ascii_const(raw: &[u8]) -> Self {
+        let mut bytes = [0u8; 8];
+        let mut i = 0usize;
+        while i < raw.len() && i < 8 {
+            bytes[i] = raw[i];
+            i += 1;
+        }
+        Self(bytes)
+    }
+
     /// Parses a trimmed uppercase ASCII chemical component code (`1..=8` alphanumeric/hyphen/underscore bytes).
     #[inline]
     #[must_use]
@@ -556,7 +574,7 @@ impl CofactorCode {
     }
 
     /// Parses a PDB/mmCIF `HETATM` `resName` / `label_comp_id` into a [`CofactorCode`],
-    /// filtering out ubiquitous crystallographic water, salts, buffers, and cryoprotectants.
+    /// filtering out canonical `BioLiP2` crystallographic water, salts, buffers, detergents, and artifacts.
     #[inline]
     #[must_use]
     pub fn from_hetatm_comp_id(raw: &str) -> Option<Self> {
@@ -568,55 +586,14 @@ impl CofactorCode {
         }
     }
 
-    /// Returns `true` if this component code is a ubiquitous crystallographic solvent, buffer,
-    /// cryoprotectant, or counter-ion rather than a biological cofactor or ligand.
+    /// Returns `true` if this component code is a canonical `BioLiP2` crystallographic solvent,
+    /// buffer, cryoprotectant, detergent, counter-ion, or unknown placeholder (`463`-code table +
+    /// water/unknown placeholders, `INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
     #[inline]
     #[must_use]
     pub fn is_crystallographic_solvent_or_buffer(&self) -> bool {
-        matches!(
-            self.as_str(),
-            "HOH"
-                | "WAT"
-                | "DOD"
-                | "D2O"
-                | "SO4"
-                | "PO4"
-                | "GOL"
-                | "EDO"
-                | "PEG"
-                | "PGE"
-                | "PG4"
-                | "1PE"
-                | "P6G"
-                | "ACT"
-                | "ACE"
-                | "DMS"
-                | "MPD"
-                | "TRS"
-                | "EPE"
-                | "MES"
-                | "CIT"
-                | "FMT"
-                | "BME"
-                | "DTT"
-                | "CL"
-                | "BR"
-                | "IOD"
-                | "NA"
-                | "K"
-                | "LI"
-                | "RB"
-                | "CS"
-                | "NH4"
-                | "NO3"
-                | "SCN"
-                | "AZI"
-                | "URE"
-                | "2ME"
-                | "UNX"
-                | "UNL"
-                | "UNK"
-        )
+        BIOLIP2_ARTIFACT_CODES.binary_search(self).is_ok()
+            || WATER_AND_UNKNOWN_CCD_CODES.binary_search(self).is_ok()
     }
 
     /// Returns the trimmed UTF-8 string view of the cofactor code.
@@ -627,100 +604,137 @@ impl CofactorCode {
         core::str::from_utf8(&self.0[..len]).unwrap_or("")
     }
 
-    /// Returns `true` if this component code is a heme/porphyrin/siroheme tetrapyrrole macrocycle
+    /// Classifies a non-artifact [`CofactorCode`] into its 3-way [`CofactorClass`], returning `None`
+    /// for every `BioLiP2` crystallographic artifact / solvent / placeholder (`INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
+    #[inline]
+    #[must_use]
+    pub fn classify_cofactor(&self) -> Option<CofactorClass> {
+        if self.is_crystallographic_solvent_or_buffer() {
+            return None;
+        }
+        if self.is_polynuclear_fe_s_cluster()
+            || self.is_porphyrin_heme()
+            || self.is_structural_transition_metal()
+            || matches!(
+                self.as_str(),
+                "BCL"
+                    | "CLA"
+                    | "B12"
+                    | "CNC"
+                    | "COB"
+                    | "FAD"
+                    | "FMN"
+                    | "PLP"
+                    | "PMP"
+                    | "BTN"
+                    | "TPP"
+                    | "TDP"
+                    | "PQQ"
+                    | "MGD"
+                    | "MCD"
+                    | "MCN"
+                    | "F42"
+                    | "H4B"
+                    | "THB"
+                    | "PNS"
+            )
+        {
+            Some(CofactorClass::ProstheticMetalOrRedox)
+        } else if self.is_catalytic_alkaline_earth_cation()
+            || matches!(self.as_str(), "GDP" | "GTP" | "GNP" | "GSP")
+        {
+            Some(CofactorClass::FoldingEssentialLigand)
+        } else {
+            Some(CofactorClass::ReversibleCatalyticSubstrate)
+        }
+    }
+
+    /// Returns `true` if this component code is a non-artifact polynuclear Fe-S / `FeMo` metallocluster.
+    #[inline]
+    #[must_use]
+    pub fn is_polynuclear_fe_s_cluster(&self) -> bool {
+        !self.is_crystallographic_solvent_or_buffer()
+            && matches!(
+                self.as_str(),
+                "SF4"
+                    | "F4S"
+                    | "FES"
+                    | "F3S"
+                    | "FS2"
+                    | "FS3"
+                    | "FS4"
+                    | "CFM"
+                    | "CFN"
+                    | "CLF"
+                    | "FEO"
+            )
+    }
+
+    /// Returns `true` if this component code is a non-artifact structural/catalytic transition metal.
+    #[inline]
+    #[must_use]
+    pub fn is_structural_transition_metal(&self) -> bool {
+        !self.is_crystallographic_solvent_or_buffer()
+            && matches!(
+                self.as_str(),
+                "ZN" | "FE" | "FE2" | "CU" | "CU1" | "CU3" | "CO" | "CO3" | "MO" | "MOO" | "V"
+            )
+    }
+
+    /// Returns `true` if this component code is a non-artifact catalytic/alkaline-earth cation
+    /// (`MG`, `MN`, `MN3`, `CA`).
+    #[inline]
+    #[must_use]
+    pub fn is_catalytic_alkaline_earth_cation(&self) -> bool {
+        !self.is_crystallographic_solvent_or_buffer()
+            && matches!(self.as_str(), "MG" | "MN" | "MN3" | "CA")
+    }
+
+    /// Returns `true` if this component code is a non-artifact heme/porphyrin/siroheme tetrapyrrole macrocycle
     /// capable of axial (`k == 1`) or bis-axial (`k >= 2`) `{Cys, His}` ligation (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
     #[inline]
     #[must_use]
     pub fn is_porphyrin_heme(&self) -> bool {
-        matches!(
-            self.as_str(),
-            "HEM" | "HEC" | "HEA" | "HEB" | "HEO" | "HDD" | "DHE" | "SRM"
-        )
+        !self.is_crystallographic_solvent_or_buffer()
+            && matches!(
+                self.as_str(),
+                "HEM" | "HEC" | "HEA" | "HEB" | "HEO" | "HDD" | "DHE" | "SRM"
+            )
     }
 
-    /// Returns `true` if this component code is a non-porphyrin transition/divalent metal ion or
-    /// polynuclear metallocluster (`Zn2+`, `Fe-S`, `FeMo-co`, `Cu`, `Ni`, `Mn`, `Mg`, `Co`, `Hg`, etc.,
-    /// `INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
+    /// Returns `true` if this component code is a non-artifact, non-porphyrin transition/divalent metal ion
+    /// or polynuclear metallocluster (`Zn2+`, `Fe-S`, `FeMo-co`, `Cu`, `Mn`, `Mg`, `Ca`, `Co`, `Mo`, `V`,
+    /// `INV-3D-HOLO-COFACTOR-METAL-MASK-5`, `INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
     #[inline]
     #[must_use]
     pub fn is_non_porphyrin_metal_or_cluster(&self) -> bool {
-        matches!(
-            self.as_str(),
-            "ZN" | "FE"
-                | "FE2"
-                | "CU"
-                | "CU1"
-                | "CU3"
-                | "MN"
-                | "MN3"
-                | "MG"
-                | "CA"
-                | "CO"
-                | "CO3"
-                | "NI"
-                | "NI3"
-                | "MO"
-                | "W"
-                | "V"
-                | "CD"
-                | "HG"
-                | "PB"
-                | "PT"
-                | "AU"
-                | "AG"
-                | "RU"
-                | "OS"
-                | "IR"
-                | "RH"
-                | "PD"
-                | "CR"
-                | "GA"
-                | "IN"
-                | "SN"
-                | "SB"
-                | "BI"
-                | "LA"
-                | "CE"
-                | "EU"
-                | "GD"
-                | "TB"
-                | "YB"
-                | "LU"
-                | "SR"
-                | "BA"
-                | "AL"
-                | "SF4"
-                | "FES"
-                | "F3S"
-                | "FS2"
-                | "FS3"
-                | "FS4"
-                | "F4S"
-                | "CLF"
-                | "CFM"
-                | "CFN"
-                | "ICS"
-                | "HC0"
-                | "HC1"
-                | "PCD"
-                | "MGD"
-                | "MOS"
-                | "MO1"
-                | "MO2"
-                | "MO3"
-                | "CUA"
-                | "CUO"
-                | "C2O"
-                | "NFU"
-                | "NFE"
-                | "FEC"
-                | "OEC"
-                | "OEX"
-        )
+        !self.is_crystallographic_solvent_or_buffer()
+            && (self.is_structural_transition_metal()
+                || self.is_catalytic_alkaline_earth_cation()
+                || self.is_polynuclear_fe_s_cluster()
+                || matches!(
+                    self.as_str(),
+                    "NI3"
+                        | "RH"
+                        | "SN"
+                        | "BI"
+                        | "ICS"
+                        | "HC0"
+                        | "HC1"
+                        | "PCD"
+                        | "MGD"
+                        | "CUA"
+                        | "CUO"
+                        | "NFU"
+                        | "NFE"
+                        | "FEC"
+                        | "OEC"
+                        | "OEX"
+                ))
     }
 
-    /// Returns `true` if this component code is a coordinating metal ion, metallocluster, or
-    /// metalloporphyrin rather than a non-coordinating organic substrate/nucleotide/sugar cofactor
+    /// Returns `true` if this component code is a non-artifact coordinating metal ion, metallocluster,
+    /// or metalloporphyrin rather than a non-coordinating organic substrate/nucleotide/sugar cofactor
     /// (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
     #[inline]
     #[must_use]

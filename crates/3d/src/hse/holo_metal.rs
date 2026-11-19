@@ -154,6 +154,32 @@ fn partition_holo_contact_components(
     components
 }
 
+/// Partitions arbitrary 0-based `PV3DCOF1` cofactor contact atom indices into 3D spatially
+/// coherent connected components ($d(\mathbf{C}_\beta, \mathbf{C}_\beta) \le 10.50\text{ \AA}$)
+/// so multi-ligand chains can be evaluated per binding pocket without distant pockets cross-rescuing
+/// crystal-packing metals or pseudoenzyme sites (`INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
+#[must_use]
+pub fn partition_cofactor_contact_clusters(
+    atoms: &[BackboneResidueAtoms],
+    raw_contacts_0based: &[u16],
+) -> Vec<Vec<usize>> {
+    let len = atoms.len();
+    if len == 0 || raw_contacts_0based.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates: Vec<usize> = raw_contacts_0based
+        .iter()
+        .map(|&p| usize::from(p))
+        .filter(|&idx| idx < len)
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    partition_holo_contact_components(atoms, &candidates)
+}
+
 /// Partitions sorted 1-based metal-coordinating residue positions into sequence-local `<= 25 aa`
 /// knuckle sub-spans (`[start_1based, end_1based]` with `end - start <= 25`,
 /// `INV-3D-HOLO-COFACTOR-METAL-MASK-5`).

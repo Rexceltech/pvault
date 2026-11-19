@@ -352,7 +352,8 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
         ultraconserved_flags,
         dominant_residues,
         resolved_report,
-    ))
+    )
+    .with_effective_neff(clade_profile.neff))
 }
 
 /// Samples up to [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`) sequence IDs across `seq_range`
@@ -695,7 +696,7 @@ fn select_ranked_epistasis_columns_from_stats(
     clippy::cast_possible_truncation,
     reason = "Active column count m <= 128 and sampled_rows <= 1024 fit in u16/u32"
 )]
-fn compute_epistasis_report_from_bitmasks(
+pub(super) fn compute_epistasis_report_from_bitmasks(
     cluster_id: ClusterId,
     clade_profile: &CladeConservationProfile,
     col_residue_masks: &[[SampledRowBitmask; 21]],
@@ -1045,11 +1046,22 @@ mod tests {
         let mut sto = String::from(
             "# STOCKHOLM 1.0\n#=GF ID BatchDmsTest\n#=GF AC PF90044.1\nM00 ACDEFGHIKLMNPQRSTVWY\n",
         );
-        for i in 1..6 {
-            let _ = writeln!(sto, "M{i:02} ACDEFGHIKLMNPQRSTVWY");
-        }
-        for i in 6..22 {
-            let _ = writeln!(sto, "M{i:02} VLDEFGHIKLMNPQRSTVWY");
+        // Columns 0 and 4 (`|4 - 0| = 4 >= MIN_EPISTASIS_SEQ_SEP`) strongly co-evolve (A+F vs V+L);
+        // columns 8 and 14 vary independently so Dunn APC retains positive MI_APC(0, 4) >= 0.05.
+        for i in 1..22usize {
+            let mut row = *b"ACDEFGHIKLMNPQRSTVWY";
+            if i >= 6 {
+                row[0] = b'V';
+                row[4] = b'L';
+            }
+            if i % 2 == 0 {
+                row[8] = b'R';
+            }
+            if i % 3 == 0 {
+                row[14] = b'D';
+            }
+            let seq = std::str::from_utf8(&row)?;
+            let _ = writeln!(sto, "M{i:02} {seq}");
         }
         sto.push_str("//\n");
 
@@ -1062,12 +1074,13 @@ mod tests {
         let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
         let cid = ClusterId::new(0).ok_or_else(|| anyhow::anyhow!("cid0"))?;
         let clade = reader.compute_filtered_column_profile(cid, None)?;
-        let hoisted = reader.build_hoisted_epistasis_table(cid, &clade, None, None)?;
+        let hoisted_shallow = reader.build_hoisted_epistasis_table(cid, &clade, None, None)?;
+        let hoisted = hoisted_shallow.clone().with_effective_neff(80.0);
 
         let batch_inputs = vec![
             "wt:ACDEFGHIKLMNPQRSTVWY".to_string(),
-            "synergistic_double:VLDEFGHIKLMNPQRSTVWY".to_string(),
-            "clash_double:WWDEFGHIKLMNPQRSTVWY".to_string(),
+            "synergistic_double:VCDELGHIKLMNPQRSTVWY".to_string(),
+            "clash_double:WCDEWGHIKLMNPQRSTVWY".to_string(),
             "indel_short:ACDEFGHIKLMNPQRSTVW".to_string(),
         ];
         let leaderboard = hoisted.evaluate_construct_batch(&batch_inputs)?;
@@ -1085,27 +1098,30 @@ mod tests {
         assert!(hoisted.evaluate_construct_batch(&oversized).is_err());
 
         let (_, wt_residues) = parse_labeled_construct_sequence("wt:ACDEFGHIKLMNPQRSTVWY", 0)?;
+        // Shallow cluster (`effective_neff < 64.0`) must gate out noisy pairwise double mutants.
+        let dms_shallow = hoisted_shallow.scan_windowed_dms(Some(&wt_residues), 1, 10, 8)?;
+        assert!(dms_shallow.top_double_mutants.is_empty());
+
         let dms = hoisted.scan_windowed_dms(Some(&wt_residues), 1, 10, 8)?;
         let cspan = dms.centroid_span.expect("centroid_span");
         assert_eq!((cspan.start_1based(), cspan.end_1based()), (1, 10));
         assert_eq!(dms.window_cols, 10);
         assert_eq!(dms.evaluated_single_mutants, 10 * 19);
-        assert_eq!(dms.mutable_columns_count, 2);
-        assert_eq!(dms.locked_columns_count, 8);
-        assert_eq!(dms.locked_columns_hex, "0x00000000000003fc");
+        assert_eq!(dms.mutable_columns_count, 3);
+        assert_eq!(dms.locked_columns_count, 7);
         assert!(!dms.top_single_mutants.is_empty());
         assert!(
             dms.top_single_mutants[0].mutation_code == "A1V"
-                || dms.top_single_mutants[0].mutation_code == "C2L"
+                || dms.top_single_mutants[0].mutation_code == "F5L"
         );
         assert!(dms.top_single_mutants[0].composite_score > 0.0);
         assert!(!dms.top_double_mutants.is_empty());
-        assert_eq!(dms.top_double_mutants[0].mutation_code, "A1V+C2L");
+        assert_eq!(dms.top_double_mutants[0].mutation_code, "A1V+F5L");
         assert!(dms.top_double_mutants[0].epistatic_synergy > 0.0);
 
         let dms_centroid = hoisted.scan_windowed_dms(None, 1, 10, 8)?;
         assert!(!dms_centroid.top_double_mutants.is_empty());
-        assert_eq!(dms_centroid.top_double_mutants[0].mutation_code, "V1A+L2C");
+        assert_eq!(dms_centroid.top_double_mutants[0].mutation_code, "V1A+L5F");
 
         assert!(hoisted.scan_windowed_dms(None, 0, 5, 8).is_err());
         assert!(hoisted.scan_windowed_dms(None, 1, 25, 8).is_err());

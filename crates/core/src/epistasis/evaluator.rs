@@ -2,12 +2,13 @@
 
 use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
 use super::msa_mi::{
-    SampledRowBitmask, compute_apc_marginals_from_bitmasks, pairwise_epistatic_log2_bits,
+    SampledRowBitmask, compute_apc_marginals_and_coupled_pairs_from_bitmasks,
+    pairwise_epistatic_log2_bits,
 };
 use super::parsers::{format_top_defect, parse_labeled_construct_sequence};
 use super::{
     DEFAULT_DMS_TOP_K, MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_MUTATED_SITES, MAX_DMS_WINDOW_COLS,
-    NON_GAP_BITMASK_SLOT,
+    MIN_EPISTASIS_PAIRWISE_NEFF, NON_GAP_BITMASK_SLOT,
 };
 use crate::types::{
     CentroidCol, CentroidCol0, CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1,
@@ -309,6 +310,9 @@ pub struct HoistedClusterEpistasisTable {
     pub cluster_id: ClusterId,
     pub centroid_residues: Vec<Residue>,
     pub sampled_rows: u16,
+    /// Effective MSA depth ($M_{\text{eff}}$ / cluster `neff`) gating pairwise couplings
+    /// (`effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF` = `64.0`, Hopf et al. 2017).
+    pub effective_neff: f32,
     pub(super) col_residue_masks: Vec<[SampledRowBitmask; 21]>,
     pub dms_delta_e: Vec<[f32; 20]>,
     pub ultraconserved_flags: Vec<bool>,
@@ -316,6 +320,9 @@ pub struct HoistedClusterEpistasisTable {
     pub epistasis_report: ColumnEpistasisReport,
     pub gating_mode: EpistasisGatingMode,
     pub contacts_3d: Option<HoistedColumn3dContacts>,
+    /// Positive-`MI_APC` (`>= 0.05` bits, `|i - j| >= MIN_EPISTASIS_SEQ_SEP`) coupled-pair CSR
+    /// gating sequence-only [`EpistasisGatingMode::ApcBackgroundCorrected`] epistasis.
+    pub apc_coupled_pairs: Option<HoistedColumn3dContacts>,
     pub col_apc_marginal: Vec<f32>,
     pub mean_apc_mi: f32,
 }
@@ -372,12 +379,13 @@ impl HoistedClusterEpistasisTable {
         epistasis_report: ColumnEpistasisReport,
     ) -> Self {
         let cluster_id = epistasis_report.cluster_id;
-        let (col_apc_marginal, mean_apc_mi) =
-            compute_apc_marginals_from_bitmasks(&col_residue_masks);
+        let (col_apc_marginal, mean_apc_mi, apc_coupled_pairs) =
+            compute_apc_marginals_and_coupled_pairs_from_bitmasks(&col_residue_masks);
         Self {
             cluster_id,
             centroid_residues,
             sampled_rows,
+            effective_neff: f32::from(sampled_rows),
             col_residue_masks,
             dms_delta_e,
             ultraconserved_flags,
@@ -385,19 +393,33 @@ impl HoistedClusterEpistasisTable {
             epistasis_report,
             gating_mode: EpistasisGatingMode::ApcBackgroundCorrected,
             contacts_3d: None,
+            apc_coupled_pairs,
             col_apc_marginal,
             mean_apc_mi,
         }
+    }
+
+    /// Sets the effective MSA depth (`effective_neff`, clamped to `>= 0.0` when finite, else `0.0`)
+    /// governing the `EVmutation` pairwise depth gate (`effective_neff >= 64.0`).
+    #[must_use]
+    pub fn with_effective_neff(mut self, effective_neff: f32) -> Self {
+        self.effective_neff = if effective_neff.is_finite() && effective_neff >= 0.0 {
+            effective_neff
+        } else {
+            0.0
+        };
+        self
     }
 
     /// Attaches an optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, upgrading
     /// `gating_mode` to [`EpistasisGatingMode::Contact3dGated`] when contact edges are present.
     #[must_use]
     pub fn with_contacts_3d(mut self, contacts_3d: Option<HoistedColumn3dContacts>) -> Self {
-        self.gating_mode = if contacts_3d
+        let has_3d = contacts_3d
             .as_ref()
-            .is_some_and(|c| !c.neighbors.is_empty())
-        {
+            .is_some_and(|c| !c.neighbors.is_empty());
+        self.gating_mode = if has_3d {
+            self.apc_coupled_pairs = None;
             EpistasisGatingMode::Contact3dGated
         } else {
             EpistasisGatingMode::ApcBackgroundCorrected
@@ -431,17 +453,24 @@ impl HoistedClusterEpistasisTable {
         self.col_residue_masks.len() * core::mem::size_of::<[SampledRowBitmask; 21]>()
     }
 
-    /// Returns `true` if `col_a` and `col_b` are spatially coupled under [`EpistasisGatingMode::Contact3dGated`],
-    /// or `true` for all distinct pairs when [`EpistasisGatingMode::ApcBackgroundCorrected`] is active.
+    /// Returns `true` if `col_a` and `col_b` are spatially coupled under [`EpistasisGatingMode::Contact3dGated`]
+    /// or positively APC-coupled (`mi_apc_bits >= 0.05`, `|i - j| >= 3`) under
+    /// [`EpistasisGatingMode::ApcBackgroundCorrected`].
     #[inline]
     #[must_use]
     pub fn are_columns_coupled_3d(&self, col_a: usize, col_b: usize) -> bool {
         if col_a == col_b {
             return false;
         }
-        match (&self.gating_mode, &self.contacts_3d) {
-            (EpistasisGatingMode::Contact3dGated, Some(csr)) => csr.are_contacting(col_a, col_b),
-            _ => true,
+        match self.gating_mode {
+            EpistasisGatingMode::Contact3dGated => self
+                .contacts_3d
+                .as_ref()
+                .is_some_and(|csr| csr.are_contacting(col_a, col_b)),
+            EpistasisGatingMode::ApcBackgroundCorrected => self
+                .apc_coupled_pairs
+                .as_ref()
+                .is_some_and(|csr| csr.are_contacting(col_a, col_b)),
         }
     }
 
@@ -1091,7 +1120,10 @@ impl HoistedClusterEpistasisTable {
     }
 
     /// Computes the gated/APC-corrected pairwise epistatic coupling $J_{ab}$ between `(col_a, wt_a -> mut_a)`
-    /// and `(col_b, wt_b -> mut_b)` (`INV-EPISTASIS-1024-CONTACT-APC-1`).
+    /// and `(col_b, wt_b -> mut_b)` (`INV-EPISTASIS-1024-CONTACT-APC-1`, `INV-EPISTASIS-NEFF64-GATE-1`).
+    ///
+    /// Returns `0.0` identically whenever `effective_neff < 64.0` (Hopf et al. 2017 depth gate),
+    /// any residue is non-canonical, or `(col_a, col_b)` is not coupled under the active gating CSR.
     #[inline]
     #[must_use]
     pub fn pairwise_site_epistasis(
@@ -1104,6 +1136,12 @@ impl HoistedClusterEpistasisTable {
         mut_b: Residue,
     ) -> f32 {
         if self.sampled_rows == 0
+            || !self.effective_neff.is_finite()
+            || self.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF
+            || wt_a.as_usize() >= 20
+            || mut_a.as_usize() >= 20
+            || wt_b.as_usize() >= 20
+            || mut_b.as_usize() >= 20
             || col_a >= self.col_residue_masks.len()
             || col_b >= self.col_residue_masks.len()
             || !self.are_columns_coupled_3d(col_a, col_b)
@@ -1119,10 +1157,10 @@ impl HoistedClusterEpistasisTable {
             return 0.0;
         }
 
-        let mut_mask_a = masks_a[mut_a.as_usize().min(19)];
-        let mut_mask_b = masks_b[mut_b.as_usize().min(19)];
-        let wt_mask_a = masks_a[wt_a.as_usize().min(19)];
-        let wt_mask_b = masks_b[wt_b.as_usize().min(19)];
+        let mut_mask_a = masks_a[mut_a.as_usize()];
+        let mut_mask_b = masks_b[mut_b.as_usize()];
+        let wt_mask_a = masks_a[wt_a.as_usize()];
+        let wt_mask_b = masks_b[wt_b.as_usize()];
 
         let c_mut_a = mut_mask_a.and_popcnt(non_gap_b);
         let c_mut_b = mut_mask_b.and_popcnt(non_gap_a);

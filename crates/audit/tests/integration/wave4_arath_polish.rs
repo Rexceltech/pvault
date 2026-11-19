@@ -338,12 +338,7 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         "All 4 ZnF cysteines in FLZ1 must be masked, got {:?}",
         flz1_surf.exposed_free_cysteines
     );
-    assert!(
-        !flz1_surf
-            .surface_aggregation_patches
-            .iter()
-            .any(|p| p.residue_1based.get() == 104)
-    );
+    assert_eq!(flz1.buffer_audit.non_titratable_cys_masked, 4);
     assert!(
         !flz1
             .recommended_variants
@@ -356,10 +351,10 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
             .any(|d| d.chain_id == Some(5) && d.code == "EXPOSED_FREE_CYSTEINE_3D")
     );
     assert!(
-        rep.diagnostics
-            .iter()
-            .any(|d| d.chain_id == Some(5) && d.code == "LONG_DISORDERED_SEGMENT"),
-        "FLZ1 LONG_DISORDERED_SEGMENT must still be reported"
+        !rep.diagnostics.iter().any(|d| d.chain_id == Some(5)
+            && d.code == "LONG_DISORDERED_SEGMENT"
+            && d.severity == ConstructDiagnosticSeverity::Warning),
+        "Uniform/unannotated FLZ1 fixture without low-pLDDT 3D confirmation must not emit Warning LONG_DISORDERED_SEGMENT"
     );
 
     let flz13 = &rep.chains[5];
@@ -756,13 +751,32 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
         cb: [c669.cb[0], c669.cb[1] + 3.85, c669.cb[2]],
     };
     let mut p3d_writer = StructureVaultWriter::new();
-    push_p3d_chain(
-        &mut p3d_writer,
-        "Q14118/1-895",
-        Some("Q14118"),
-        dag1_res,
-        &dag1_atoms,
-    );
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(dag1_res.len()).unwrap()).unwrap();
+    let mut frame0 = AnchoredTorsionFrame::from_cartesian(&dag1_res, &dag1_atoms, None).unwrap();
+    let mut q = vec![92u8; dag1_res.len()];
+    q[313..485].fill(35); // AFDB low-pLDDT mucin stalk (3D-confirmed internal IDR)
+    q[778..].fill(35); // AFDB low-pLDDT cytosolic tail
+    frame0.quality_q = q;
+    let states_3di = extract_3di_sequence(&dag1_atoms);
+    p3d_writer
+        .add_chain(P3dChainInput {
+            accession: "Q14118/1-895".to_owned(),
+            secondary_accession: Some("Q14118".to_owned()),
+            description: "Q14118/1-895".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: dag1_res,
+            span,
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 82,
+            col1_worst_quality_q: 35,
+            states_3di,
+            state0_frame: frame0,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add DAG1 p3d chain");
     p3d_writer.finish(&p3d_path).unwrap();
 
     let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());

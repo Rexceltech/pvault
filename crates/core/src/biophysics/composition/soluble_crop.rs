@@ -11,8 +11,8 @@ use super::topology::{signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_r
 use super::topology_spans::{
     CoiledCoilOligomerState, MatureChainIdrScanCtx, ResidueSpan1Based, TopologySpanDto,
     TopologySpanKind, append_coiled_coil_topology_spans, append_idr_propensity_topology_spans,
-    append_polar_sticker_idr_topology_spans, append_seg_idr_topology_spans,
-    append_tm_topology_spans, trim_coiled_coil_terminal_pg_overhangs,
+    append_seg_idr_topology_spans, append_tm_topology_spans,
+    trim_coiled_coil_terminal_pg_overhangs,
 };
 use crate::types::{ConstructPos1, ConstructSpan1};
 use serde::{Deserialize, Serialize};
@@ -450,7 +450,6 @@ fn collect_construct_topology_spans_and_anchors(
     };
     append_seg_idr_topology_spans(&idr_ctx, &mut spans);
     append_idr_propensity_topology_spans(&idr_ctx, &mut spans);
-    append_polar_sticker_idr_topology_spans(&idr_ctx, &mut spans);
     spans.sort_by_key(|s| (s.span, s.kind as u8));
     (spans, soluble_anchors)
 }
@@ -913,7 +912,6 @@ fn evaluate_cassette_core_topology(
     let mut idr_spans: Vec<TopologySpanDto> = Vec::new();
     append_seg_idr_topology_spans(&idr_ctx, &mut idr_spans);
     append_idr_propensity_topology_spans(&idr_ctx, &mut idr_spans);
-    append_polar_sticker_idr_topology_spans(&idr_ctx, &mut idr_spans);
     for mut s in idr_spans {
         if let Some(shifted) = s.span.checked_shift(core_offset_u16) {
             s.span = shifted;
