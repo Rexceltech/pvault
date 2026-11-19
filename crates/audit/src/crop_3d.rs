@@ -1193,7 +1193,7 @@ fn mark_experimental_pdb_verified_gap_runs(
 /// Disorder Authority (AFDB `pLDDT < 50` + zero LR contacts; experimental PDB proportional
 /// `PV3DGAP1` internal gaps or `z > 3.5 && B >= 80.0 Å²` zero-LR-contact modeled loops) and
 /// merges them into `crop.topology_spans` (`INV-4`).
-pub(super) fn synthesize_confirmed_3d_idr_spans(
+pub(crate) fn synthesize_confirmed_3d_idr_spans(
     crop: &mut SolubleCoreCropDto,
     seq_len: usize,
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
@@ -1272,8 +1272,17 @@ pub(super) fn synthesize_confirmed_3d_idr_spans(
         return confirmed_spans;
     }
 
-    // Remove 1D IDR sub-spans already subsumed by `Confirmed3d` spans, then insert `Confirmed3d`.
-    retain_unrefuted_idr_subspans(&mut crop.topology_spans, &confirmed_mask, seq_len);
+    // Remove only 1D IDR sub-spans actually subsumed by emitted (`>= 20 aa`) `Confirmed3d` spans
+    // so unemitted `< 20 aa` low-pLDDT runs never fragment overlapping `Fallback1dUnobserved` spans.
+    let mut emitted_mask = vec![false; seq_len];
+    for &span in &confirmed_spans {
+        let s0 = usize::from(span.start_1based().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(span.end_1based()).min(seq_len);
+        if s0 < e0 {
+            emitted_mask[s0..e0].fill(true);
+        }
+    }
+    retain_unrefuted_idr_subspans(&mut crop.topology_spans, &emitted_mask, seq_len);
     for &span in &confirmed_spans {
         crop.topology_spans.push(TopologySpanDto {
             kind: TopologySpanKind::LowComplexityIdr,

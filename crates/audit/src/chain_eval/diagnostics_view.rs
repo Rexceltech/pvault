@@ -353,6 +353,7 @@ fn attach_variants_and_finalize_diagnostics(
             clade_profile: evo_meta.clade_profile,
             aligned_query_cols: evo_meta.aligned_query_cols,
             quaternary_interface_mask,
+            cofactor_pocket_mask: &spine.cofactor_pocket_mask,
             include_mutagenic_rescue: query.include_rescue,
         });
 

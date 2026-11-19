@@ -598,3 +598,106 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
             && d.severity == ConstructDiagnosticSeverity::Info)
     );
 }
+
+#[test]
+fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_1d_span() {
+    // 1. Non-metal catalytic Cys inside validated organic `cofactor_pocket_mask` must NOT be
+    //    scrubbed by `cys_scrubbed`, while `protected_interface_residues_count` stays 0 on monomers.
+    let seq = parse_res("AAAAACAAAAACAAAAACAAAAACAAAAAA");
+    let crop = pvault_core::biophysics::compute_soluble_core_crop(
+        pvault_core::types::PolypeptideSlice::full_length(&seq),
+    );
+    let surf = ChainSurfaceAuditDto {
+        exposed_free_cysteines: vec![
+            pvault_3d::ExposedFreeCysDto {
+                residue_1based: pvault_core::types::ConstructPos1::new(6).expect("6"),
+                hse_up: 1,
+                coord_8a: 5,
+            },
+            pvault_3d::ExposedFreeCysDto {
+                residue_1based: pvault_core::types::ConstructPos1::new(12).expect("12"),
+                hse_up: 1,
+                coord_8a: 5,
+            },
+        ],
+        exposed_free_cysteines_total_count: 2,
+        protected_interface_residues_count: 0,
+        ..ChainSurfaceAuditDto::default()
+    };
+    let (clade, aligned_cols) = super::fixtures::make_unconserved_cys_clade(&seq);
+    let mut pocket_mask = vec![false; seq.len()];
+    pocket_mask[5] = true; // protects Cys6 (index 5) without adding to quaternary_interface_mask
+    let panel = crate::variants::synthesize_variant_panel_with_context(
+        &crate::variants::VariantSynthesisContext {
+            header: "NAD_ACTIVE_CYS",
+            raw_residues: &seq,
+            raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+            soluble_core_crop: &crop,
+            surface_audit: Some(&surf),
+            construct_rescue: None,
+            clade_profile: Some(&clade),
+            aligned_query_cols: Some(&aligned_cols),
+            quaternary_interface_mask: &[],
+            cofactor_pocket_mask: &pocket_mask,
+            include_mutagenic_rescue: true,
+        },
+    );
+    let cys_var = panel
+        .iter()
+        .find(|v| v.variant_id == "cys_scrubbed")
+        .expect("unprotected C12 must still produce cys_scrubbed");
+    assert_eq!(cys_var.mutations_applied, vec!["C12S".to_owned()]);
+    assert_eq!(surf.protected_interface_residues_count, 0);
+
+    // 2. Unemitted `< 20 aa` low-pLDDT run inside an overlapping `>= 50 aa` 1D fallback span
+    //    must NOT fragment the 1D span even when a separate `>= 20 aa` Confirmed3d span exists.
+    let seq100 = parse_res(&"A".repeat(100));
+    let atoms100: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..100)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "i < 100")]
+            place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0])
+        })
+        .collect();
+    let mut plddt = vec![90u8; 100];
+    // Short 10-aa low-pLDDT run (pos 21..=30, < 20 aa -> NOT emitted as Confirmed3d)
+    for p in &mut plddt[20..30] {
+        *p = 35;
+    }
+    // Separate 25-aa low-pLDDT tail (pos 76..=100, >= 20 aa -> emitted as Confirmed3d)
+    for p in &mut plddt[75..100] {
+        *p = 35;
+    }
+    let mut p3d_ctx = build_synthetic_precomputed_3d(&seq100, atoms100, None);
+    p3d_ctx.resolved_3d.ensemble.state0.quality_q = plddt;
+    let proj = crate::projection::AtomConstructProjection::build(&p3d_ctx, &seq100);
+    let mut crop100 = pvault_core::biophysics::compute_soluble_core_crop(
+        pvault_core::types::PolypeptideSlice::full_length(&seq100),
+    );
+    crop100.topology_spans = vec![pvault_core::biophysics::TopologySpanDto {
+        kind: pvault_core::biophysics::TopologySpanKind::LowComplexityIdr,
+        span: ConstructSpan1::from_raw_1based(1, 55).expect("1..=55"),
+        peak_score: 0.7,
+        heptad_stutters: None,
+        oligomer_state: None,
+    }];
+    let confirmed =
+        crate::crop_3d::synthesize_confirmed_3d_idr_spans(&mut crop100, 100, &p3d_ctx, &proj, &[]);
+    assert_eq!(
+        confirmed,
+        vec![ConstructSpan1::from_raw_1based(76, 100).expect("76..=100")]
+    );
+    let idr_spans: Vec<ConstructSpan1> = crop100
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == pvault_core::biophysics::TopologySpanKind::LowComplexityIdr)
+        .map(|s| s.span)
+        .collect();
+    assert_eq!(
+        idr_spans,
+        vec![
+            ConstructSpan1::from_raw_1based(1, 55).expect("1..=55"),
+            ConstructSpan1::from_raw_1based(76, 100).expect("76..=100"),
+        ],
+        "Unemitted < 20 aa low-pLDDT run must never fragment the overlapping 1..=55 1D fallback span"
+    );
+}

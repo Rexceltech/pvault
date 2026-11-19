@@ -449,6 +449,7 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned_cols),
         quaternary_interface_mask: &[],
+        cofactor_pocket_mask: &[],
         include_mutagenic_rescue: true,
     });
     let cys_var = variants

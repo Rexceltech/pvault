@@ -416,6 +416,7 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned_cols),
         quaternary_interface_mask: &iface_mask,
+        cofactor_pocket_mask: &[],
         include_mutagenic_rescue: true,
     });
     let cys_var = panel
@@ -1280,6 +1281,7 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         clade_profile: Some(&singleton_clade),
         aligned_query_cols: Some(&aligned_all),
         quaternary_interface_mask: &[],
+        cofactor_pocket_mask: &[],
         include_mutagenic_rescue: true,
     });
     assert!(
@@ -1302,6 +1304,7 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&partial_cols),
         quaternary_interface_mask: &[],
+        cofactor_pocket_mask: &[],
         include_mutagenic_rescue: true,
     });
     let cys_var = partial_panel

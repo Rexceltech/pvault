@@ -35,6 +35,10 @@ pub struct VariantSynthesisContext<'a> {
     pub clade_profile: Option<&'a CladeConservationProfile>,
     pub aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
     pub quaternary_interface_mask: &'a [bool],
+    /// Non-metal biological cofactor pocket residues (`PV3DCOF1` / `pdb100`-propagated) protected
+    /// from mutagenic rescue (`PROSS`/`cys_scrubbed`) without inflating monomeric
+    /// `protected_interface_residues_count`.
+    pub cofactor_pocket_mask: &'a [bool],
     /// When `false` (`ConstructAuditQuery.include_rescue == false`), only the non-mutating
     /// `wt_cropped_core` variant is emitted (`INV-WAVE5-OPTION-A-RESCUE-OPTIN-6`).
     pub include_mutagenic_rescue: bool,
@@ -58,6 +62,7 @@ fn collect_gated_cys_scrub_candidates(
             .get(idx0)
             .copied()
             .unwrap_or(false)
+            || ctx.cofactor_pocket_mask.get(idx0).copied().unwrap_or(false)
             || surf
                 .metal_coordinated_residues
                 .binary_search(&cys.residue_1based)
@@ -114,6 +119,7 @@ pub fn synthesize_variant_panel_from_components(
         clade_profile: None,
         aligned_query_cols: None,
         quaternary_interface_mask: &[],
+        cofactor_pocket_mask: &[],
         include_mutagenic_rescue: true,
     })
 }

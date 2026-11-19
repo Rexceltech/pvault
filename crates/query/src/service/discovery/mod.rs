@@ -874,6 +874,7 @@ impl<S: VaultStorage> VaultService<S> {
             hoisted.epistasis_report.top_couplings = gated_couplings;
             hoisted.gating_mode = EpistasisGatingMode::Contact3dGated;
             hoisted.contacts_3d = Some(contacts);
+            hoisted.apc_coupled_pairs = None;
         }
     }
 
