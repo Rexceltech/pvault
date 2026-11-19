@@ -1129,40 +1129,128 @@ fn select_top_homomer_expansion_stems(
 }
 
 #[inline]
-fn is_near_identity_se3(op: &RawAssemblyOp) -> bool {
-    let r = &op.rot_3x3;
-    let t = &op.trans;
-    let trans_sq = f64::from(t[0]) * f64::from(t[0])
-        + f64::from(t[1]) * f64::from(t[1])
-        + f64::from(t[2]) * f64::from(t[2]);
-    if !trans_sq.is_finite() || trans_sq >= 0.5 * 0.5 {
-        return false;
-    }
-    let identity = [1.0_f64, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-    let mut frob_sq = 0.0_f64;
-    for k in 0..9 {
-        let d = f64::from(r[k]) - identity[k];
-        frob_sq += d * d;
-    }
-    frob_sq.is_finite() && frob_sq < 1e-2 * 1e-2
+fn is_exact_identity_se3(op: &RawAssemblyOp) -> bool {
+    const IDENTITY_ROT: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    op.rot_3x3
+        .iter()
+        .zip(IDENTITY_ROT)
+        .all(|(&a, b)| (a - b).abs() <= f32::EPSILON)
+        && op.trans.iter().all(|&v| v.abs() <= f32::EPSILON)
 }
 
-#[inline]
-fn is_near_duplicate_se3(a: &RawAssemblyOp, b: &RawAssemblyOp) -> bool {
-    let mut trans_sq = 0.0_f64;
-    for k in 0..3 {
-        let d = f64::from(a.trans[k]) - f64::from(b.trans[k]);
-        trans_sq += d * d;
+#[derive(Copy, Clone)]
+struct AdmittedAssemblyOp {
+    op_idx: usize,
+    source_cid: P3dChainId,
+    op: RawAssemblyOp,
+}
+
+fn allocate_unique_mate_label(
+    base_chain: &str,
+    raw_label: &str,
+    existing: &BTreeMap<String, StemChainRecord>,
+    next_suffix: &mut u32,
+) -> String {
+    if !raw_label.is_empty() && !existing.contains_key(raw_label) {
+        return raw_label.to_owned();
     }
-    if !trans_sq.is_finite() || trans_sq >= 0.5 * 0.5 {
-        return false;
+    loop {
+        let cand = format!("{base_chain}#{}", *next_suffix);
+        *next_suffix = next_suffix.saturating_add(1);
+        if !existing.contains_key(&cand) {
+            return cand;
+        }
     }
-    let mut frob_sq = 0.0_f64;
-    for k in 0..9 {
-        let d = f64::from(a.rot_3x3[k]) - f64::from(b.rot_3x3[k]);
-        frob_sq += d * d;
+}
+
+fn collect_same_entity_biomt_ops(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    anchor_cid: P3dChainId,
+    stored_cids: &BTreeSet<P3dChainId>,
+    match_ctx: &mut SiblingMatchContext,
+) -> Vec<AdmittedAssemblyOp> {
+    let mut admitted = Vec::new();
+    for (op_idx, op) in p3d.assembly_ops_for_chain(anchor_cid).iter().enumerate() {
+        if (op.flags & ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3() {
+            continue;
+        }
+        let op_src_cid = P3dChainId::new(op.source_chain_id).unwrap_or(anchor_cid);
+        if op_src_cid == anchor_cid && is_exact_identity_se3(op) {
+            continue;
+        }
+        let same_entity = op_src_cid == anchor_cid
+            || stored_cids.contains(&op_src_cid)
+            || chains_belong_to_same_polymer_entity(p3d, anchor_cid, op_src_cid, match_ctx);
+        if same_entity {
+            admitted.push(AdmittedAssemblyOp {
+                op_idx,
+                source_cid: op_src_cid,
+                op: *op,
+            });
+        }
     }
-    frob_sq.is_finite() && frob_sq < 1e-2 * 1e-2
+    admitted
+}
+
+fn rebuild_entity_from_assembly1_anchor(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    pdb_id: &str,
+    stored_seeds: &[(String, P3dChainId, StemChainRecord)],
+    ent: &mut StemPolymerEntity,
+    match_ctx: &mut SiblingMatchContext,
+) {
+    let stored_cids: BTreeSet<P3dChainId> = stored_seeds.iter().map(|&(_, cid, _)| cid).collect();
+    // Select one deterministic canonical anchor for this entity: prefer the first stored seed
+    // carrying admitted same-entity Assembly 1 ops so all mates share one rigid-body frame.
+    let mut chosen: Option<(usize, Vec<AdmittedAssemblyOp>)> = None;
+    for (idx, (_, cid, _)) in stored_seeds.iter().enumerate() {
+        let ops = collect_same_entity_biomt_ops(p3d, *cid, &stored_cids, match_ctx);
+        if !ops.is_empty() {
+            chosen = Some((idx, ops));
+            break;
+        }
+    }
+    let (anchor_idx, anchor_ops) = chosen.unwrap_or_else(|| (0, Vec::new()));
+    let (anchor_chain, anchor_cid, anchor_rec) = &stored_seeds[anchor_idx];
+    let anchor_copies = p3d
+        .chain_assembly_meta(*anchor_cid)
+        .map_or(0, |m| m.assembly1_homomer_copies);
+    // Defensive fallback for fixtures / vaults carrying Assembly 1 homomer stoichiometry metadata
+    // without materialized cross-chain ops: retain stored in-Assembly-1 seeds untouched.
+    if anchor_ops.is_empty() && anchor_copies >= 2 {
+        return;
+    }
+
+    let mut rebuilt: BTreeMap<String, StemChainRecord> = BTreeMap::new();
+    rebuilt.insert(anchor_chain.clone(), anchor_rec.clone());
+    let mut next_suffix = 2u32;
+    for admitted in anchor_ops {
+        let mate_label = allocate_unique_mate_label(
+            anchor_chain,
+            admitted.op.mate_chain_label_str(),
+            &rebuilt,
+            &mut next_suffix,
+        );
+        let (resolved, proximity_rank) =
+            if admitted.source_cid != *anchor_cid && is_exact_identity_se3(&admitted.op) {
+                (ResolvedAssemblyChain::stored(admitted.source_cid), 0u16)
+            } else {
+                let rank = u16::try_from(admitted.op_idx.saturating_add(1)).unwrap_or(u16::MAX);
+                (
+                    ResolvedAssemblyChain::virtual_mate(admitted.source_cid, admitted.op),
+                    rank,
+                )
+            };
+        rebuilt.insert(
+            mate_label.clone(),
+            StemChainRecord {
+                resolved: Some(resolved),
+                accession: format!("{pdb_id}_{mate_label}"),
+                proximity_rank,
+            },
+        );
+    }
+    ent.pdb_chains = rebuilt;
 }
 
 fn expand_entity_assembly_ops(
@@ -1172,74 +1260,46 @@ fn expand_entity_assembly_ops(
     ent: &mut StemPolymerEntity,
     match_ctx: &mut SiblingMatchContext,
 ) {
-    let stored_seeds: Vec<(String, P3dChainId)> = ent
+    let stored_seeds: Vec<(String, P3dChainId, StemChainRecord)> = ent
         .pdb_chains
         .iter()
         .filter_map(|(ch, rec)| {
             rec.resolved
                 .filter(|rc| rc.se3_op.is_none())
-                .map(|rc| (ch.clone(), rc.source_cid))
+                .map(|rc| (ch.clone(), rc.source_cid, rec.clone()))
         })
         .collect();
-    let mut stored_cids: BTreeSet<P3dChainId> = stored_seeds.iter().map(|&(_, cid)| cid).collect();
-    for (base_chain, base_cid) in stored_seeds {
+    if stored_seeds.is_empty() {
+        return;
+    }
+    if stem_has_assembly1_meta {
+        rebuild_entity_from_assembly1_anchor(p3d, pdb_id, &stored_seeds, ent, match_ctx);
+        return;
+    }
+
+    // Legacy / unannotated `.pdb` path: each stored chain owns only its own Kabsch-deduplicated ASU mates.
+    for (base_chain, base_cid, _) in stored_seeds {
         let ops = p3d.assembly_ops_for_chain(base_cid);
         let mut next_suffix = 2u32;
         for (op_idx, op) in ops.iter().enumerate() {
-            let admitted = if stem_has_assembly1_meta {
-                (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0
-            } else {
-                (op.flags & ASM_OP_ASU_IDENTICAL) != 0
-            };
-            if !admitted || !op.is_valid_proper_se3() {
+            if (op.flags & ASM_OP_ASU_IDENTICAL) == 0 || !op.is_valid_proper_se3() {
                 continue;
             }
             let op_src_cid = P3dChainId::new(op.source_chain_id).unwrap_or(base_cid);
-            let same_entity = op_src_cid == base_cid
-                || stored_cids.contains(&op_src_cid)
-                || chains_belong_to_same_polymer_entity(p3d, base_cid, op_src_cid, match_ctx);
-            if !same_entity {
+            if op_src_cid != base_cid || is_exact_identity_se3(op) {
                 continue;
             }
-            let near_identity = is_near_identity_se3(op);
-            if near_identity && stored_cids.contains(&op_src_cid) {
-                continue;
-            }
-            if !near_identity
-                && ent.pdb_chains.values().any(|rec| {
-                    rec.resolved.is_some_and(|rc| {
-                        rc.source_cid == op_src_cid
-                            && rc
-                                .se3_op
-                                .is_some_and(|prev| is_near_duplicate_se3(&prev, op))
-                    })
-                })
-            {
-                continue;
-            }
-            let raw_label = op.mate_chain_label_str();
-            let mate_label = if !raw_label.is_empty() && !ent.pdb_chains.contains_key(raw_label) {
-                raw_label.to_owned()
-            } else {
-                loop {
-                    let cand = format!("{base_chain}#{next_suffix}");
-                    next_suffix = next_suffix.saturating_add(1);
-                    if !ent.pdb_chains.contains_key(&cand) {
-                        break cand;
-                    }
-                }
-            };
-            let (resolved, proximity_rank) = if near_identity {
-                stored_cids.insert(op_src_cid);
-                (ResolvedAssemblyChain::stored(op_src_cid), 0u16)
-            } else {
-                let rank = u16::try_from(op_idx.saturating_add(1)).unwrap_or(u16::MAX);
-                (ResolvedAssemblyChain::virtual_mate(op_src_cid, *op), rank)
-            };
+            let mate_label = allocate_unique_mate_label(
+                &base_chain,
+                op.mate_chain_label_str(),
+                &ent.pdb_chains,
+                &mut next_suffix,
+            );
+            let proximity_rank = u16::try_from(op_idx.saturating_add(1)).unwrap_or(u16::MAX);
             ent.pdb_chains.insert(
                 mate_label.clone(),
                 StemChainRecord {
-                    resolved: Some(resolved),
+                    resolved: Some(ResolvedAssemblyChain::virtual_mate(op_src_cid, *op)),
                     accession: format!("{pdb_id}_{mate_label}"),
                     proximity_rank,
                 },
@@ -1252,6 +1312,7 @@ fn canonicalize_and_optionally_expand_stem_entities(
     pdb_id: &str,
     stem_entities: BTreeMap<PolymerEntityKey, StemPolymerEntity>,
     expand_siblings: bool,
+    has_homomer_class: bool,
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     match_ctx: &mut SiblingMatchContext,
 ) -> Vec<StemPolymerEntity> {
@@ -1346,8 +1407,13 @@ fn canonicalize_and_optionally_expand_stem_entities(
         merged.retain(|ent| !ent.pdb_chains.is_empty());
     }
 
-    for ent in &mut merged {
-        expand_entity_assembly_ops(p3d, pdb_id, stem_has_assembly1_meta, ent, match_ctx);
+    let should_expand_ops = has_homomer_class
+        || merged.len() >= 2
+        || merged.first().is_some_and(|e| e.class_best.len() >= 2);
+    if should_expand_ops {
+        for ent in &mut merged {
+            expand_entity_assembly_ops(p3d, pdb_id, stem_has_assembly1_meta, ent, match_ctx);
+        }
     }
 
     merged
@@ -1411,6 +1477,21 @@ fn filter_homomer_crystal_packing_chains(
     assignment: &[(usize, usize)],
     atoms_cache: &mut BTreeMap<P3dChainId, Option<Vec<BackboneResidueAtoms>>>,
 ) -> Option<BTreeMap<usize, BTreeSet<String>>> {
+    let total_mappable: usize = assignment
+        .iter()
+        .filter_map(|&(u, e)| {
+            Some(
+                classes
+                    .get(u)?
+                    .chain_indices
+                    .len()
+                    .min(entities.get(e)?.pdb_chains.len()),
+            )
+        })
+        .sum();
+    if total_mappable < 2 {
+        return None;
+    }
     let needs_guard = assignment.iter().any(|&(u, e)| {
         let ent = entities.get(e);
         let is_homomer_slot = classes.get(u).is_some_and(|c| c.chain_indices.len() >= 2)
@@ -1484,6 +1565,7 @@ fn collect_bipartite_shared_pdb_assemblies(
             &pdb_id,
             stem_entities,
             do_expand,
+            has_homomer_class,
             p3d_opt,
             &mut match_ctx,
         );

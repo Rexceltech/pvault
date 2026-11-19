@@ -1461,3 +1461,120 @@ fn p3d_v4_domain_swapped_multiconformer_homodimer_no_phantom_duplicates() {
         seq.len()
     );
 }
+
+#[test]
+fn p3d_v4_multiconformer_biomt_homodimer_uses_single_anchor_frame_not_crystal_contact() {
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Hydrophobic patch near the C-terminus (residues 50..56) so biological contact T_2(B)
+    // near the C-terminus masks the patch, whereas ASU crystal contact B near the N-terminus does NOT.
+    let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSWFIVWFKVKALPDAQFEVVHS";
+    let seq_b = &seq[..seq.len() - 1];
+    let res_a: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+    let pi = std::f32::consts::PI;
+    let atoms_a = synthesize_ideal_backbone(
+        &res_a,
+        &vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); res_a.len()],
+    );
+    // ASU crystal contact places raw B near A's N-terminus (only ~18 N-terminal residues touch);
+    // Biological Assembly 1 symmetry op T_2 translates B onto A's C-terminal half (+[dx, dy, dz]).
+    let asu_crystal_shift = [
+        atoms_a[0].ca[0] - atoms_a[52].ca[0],
+        atoms_a[0].ca[1] - atoms_a[52].ca[1],
+        atoms_a[0].ca[2] - atoms_a[52].ca[2] + 5.0,
+    ];
+    let bio_target_shift = [
+        atoms_a[42].ca[0] - atoms_a[0].ca[0],
+        atoms_a[42].ca[1] - atoms_a[0].ca[1],
+        atoms_a[42].ca[2] - atoms_a[0].ca[2] + 5.0,
+    ];
+    let t2_delta = [
+        bio_target_shift[0] - asu_crystal_shift[0],
+        bio_target_shift[1] - asu_crystal_shift[1],
+        bio_target_shift[2] - asu_crystal_shift[2],
+    ];
+    let inv_t2_delta = [-t2_delta[0], -t2_delta[1], -t2_delta[2]];
+
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID SymBioFam\nSYM_1 {seq}\n//\n");
+    let meta = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 2,
+        assembly1_total_chains: 2,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    // Exact p3d_ingest layout: 1SYM_A (ord 0, at I) carries (ord 1, T_2, "B#2");
+    // 1SYM_B (ord 1, pulled back by T_2^{-1}) carries (ord 0, T_2^{-1}, "A").
+    let svc = build_vault_and_p3d_service_with_assemblies(
+        tmp.path(),
+        &sto,
+        vec![
+            (
+                build_wwpdb_chain_with_offset("1SYM_A", None, seq, 0, [0.0, 0.0, 0.0]),
+                meta,
+                vec![make_sourced_biomt_op(1, "B#2", t2_delta)],
+            ),
+            (
+                build_wwpdb_chain_with_offset("1SYM_B", None, seq_b, 0, asu_crystal_shift),
+                meta,
+                vec![make_sourced_biomt_op(0, "A", inv_t2_delta)],
+            ),
+        ],
+    );
+
+    // 4-mer query must NOT mix A's frame and B's frame into 4 chains -> strictly 2/4 HomologComplexKnown!
+    let rep4 = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">Q1\n{seq}\n>Q2\n{seq}\n>Q3\n{seq}\n>Q4\n{seq}\n"
+        )))
+        .expect("4-mer audit");
+    assert_eq!(
+        rep4.novelty_status,
+        ConstructNoveltyStatus::HomologComplexKnown,
+        "2-chain multi-conformer BIOMT dimer must not mix anchor frames into 4 chains"
+    );
+    let top4 = rep4.shared_pdb_assemblies.first().expect("1SYM");
+    let mapped4: Vec<&str> = top4
+        .subunit_mappings
+        .iter()
+        .map(|m| m.pdb_chain.as_str())
+        .collect();
+    assert_eq!(mapped4, vec!["A", "B#2"]);
+
+    // 2-mer query must map ["A", "B#2"] (biological T_2 interface) and mask the C-terminal WFIVWF patch
+    // rather than selecting crystal-packing ASU pair ["A", "B"]!
+    let rep2 = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">Q1\n{seq}\n>Q2\n{seq}\n"
+        )))
+        .expect("2-mer audit");
+    assert_eq!(rep2.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    let top2 = rep2.shared_pdb_assemblies.first().expect("1SYM 2-mer");
+    let mapped2: Vec<&str> = top2
+        .subunit_mappings
+        .iter()
+        .map(|m| m.pdb_chain.as_str())
+        .collect();
+    assert_eq!(mapped2, vec!["A", "B#2"]);
+    let surf2 = rep2.chains[0].surface_audit.as_ref().expect("surface2");
+    assert!(
+        surf2.protected_interface_residues_count >= 10,
+        "Biological T_2(B) interface must mask >= 10 residues"
+    );
+    assert!(
+        !surf2
+            .surface_aggregation_patches
+            .iter()
+            .any(|p| (50..=55).contains(&p.residue_1based.get())),
+        "Biological T_2(B) contact must mask C-terminal WFIVWF patch (50..=55): {:?}",
+        surf2.surface_aggregation_patches
+    );
+    // And verify the unmasked N-terminal half (e.g. V32) is NOT falsely masked by ASU crystal contact!
+    assert!(
+        usize::from(surf2.protected_interface_residues_count) < 45,
+        "Only biological C-terminal T_2(B) half should be masked (not ASU N-terminal crystal contact); got {}",
+        surf2.protected_interface_residues_count
+    );
+}
