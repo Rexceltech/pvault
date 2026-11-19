@@ -18,9 +18,9 @@ use pvault_core::sha256::Sha256Hasher;
 use pvault_core::types::{
     ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK,
     CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, CHAIN_ASM_FLAG_OPS_TRUNCATED,
-    CanonicalSpan0, DatasetProvenance, LicenseKind, MAX_ASSEMBLY1_OPS_PER_CHAIN,
-    OwnedInputArtifact, OwnedInputLineageTopology, ProvenancePreset, RawAssemblyOp,
-    RawChainAssemblyMeta, SeqHash64, StructureSource,
+    CanonicalSpan0, DatasetProvenance, LicenseKind, MAX_ASSEMBLY1_OPS_PER_ENTRY,
+    OwnedInputArtifact, OwnedInputLineageTopology, P3D_NO_ASSEMBLY_ENTRY, ProvenancePreset,
+    RawAssemblyOp, RawChainAssemblyMeta, SeqHash64, StructureSource,
 };
 use pvault_storage::config::PvaultResourceConfig;
 use pvault_storage::format::p3d_pack_companion_path;
@@ -100,6 +100,7 @@ pub struct P3dIngestReport {
 
 pub(super) struct DecodedBatchItem {
     pub(super) chains: Vec<(PreparedP3dChain, SiftsChainProvenance)>,
+    pub(super) entry_assemblies: Vec<Vec<RawAssemblyOp>>,
     sampled_rmsd_sum: f64,
     sampled_rmsd_max: f32,
     sampled_rmsd_count: u64,
@@ -183,13 +184,26 @@ struct GlobalAssemblyInstance {
 }
 
 struct RankedMateCandidate {
-    src_retained_idx: usize,
+    is_anchor: bool,
     d_lb: f64,
     centroid_dist: f64,
     mate_label: [u8; 4],
     oper_id: String,
+    raw_op: RawAssemblyOp,
+}
+
+struct DeduplicatedInstance {
+    src_retained_idx: usize,
+    mate_label: [u8; 4],
+    oper_id: String,
     transform: Se3Transform,
     raw_op: RawAssemblyOp,
+}
+
+struct EntryAssemblyPlan {
+    chain_metas: Vec<RawChainAssemblyMeta>,
+    chain_entry_ids: Vec<u32>,
+    entry_ops: Vec<Vec<RawAssemblyOp>>,
 }
 
 fn format_mate_label(chain_label: &str, oper_id: &str, is_identity_biomt: bool) -> [u8; 4] {
@@ -305,20 +319,19 @@ fn collect_global_assembly1_instances(
     instances
 }
 
-fn finalize_owner_candidates(
-    owner_idx: usize,
+fn deduplicate_assembly_instances(
     spheres: &[ChainBoundingSphere],
     raw_candidates: impl Iterator<Item = GlobalAssemblyInstance>,
-) -> (Vec<RawAssemblyOp>, bool) {
-    let owner_sphere = spheres[owner_idx];
-    let mut deduped: Vec<RankedMateCandidate> = Vec::new();
+    suppress_self_owner: Option<usize>,
+) -> Vec<DeduplicatedInstance> {
+    let mut deduped: Vec<DeduplicatedInstance> = Vec::new();
     for inst in raw_candidates {
         let src_sphere = spheres[inst.src_retained_idx];
-        // Translation-origin-invariant self-identity suppression (`INV-ASM-5`): seed with `(owner, I, 0)`.
-        if inst.src_retained_idx == owner_idx
+        if let Some(owner_idx) = suppress_self_owner
+            && inst.src_retained_idx == owner_idx
             && inst
                 .transform
-                .is_near_identity_for_centroid(owner_sphere.centroid, 1e-2, 0.5)
+                .is_near_identity_for_centroid(spheres[owner_idx].centroid, 1e-2, 0.5)
         {
             continue;
         }
@@ -336,12 +349,6 @@ fn finalize_owner_candidates(
         let Ok(src_u32) = u32::try_from(inst.src_retained_idx) else {
             continue;
         };
-        let mapped_c = inst.transform.apply_point(src_sphere.centroid);
-        let dx = mapped_c[0] - owner_sphere.centroid[0];
-        let dy = mapped_c[1] - owner_sphere.centroid[1];
-        let dz = mapped_c[2] - owner_sphere.centroid[2];
-        let centroid_dist = (dx * dx + dy * dy + dz * dz).sqrt();
-        let d_lb = (centroid_dist - owner_sphere.radius - src_sphere.radius).max(0.0);
         let raw_op = RawAssemblyOp {
             rot_3x3,
             trans,
@@ -351,91 +358,158 @@ fn finalize_owner_candidates(
             assembly_id: inst.assembly_id,
             reserved: [0; 6],
         };
-        deduped.push(RankedMateCandidate {
+        deduped.push(DeduplicatedInstance {
             src_retained_idx: inst.src_retained_idx,
-            d_lb,
-            centroid_dist,
             mate_label: inst.mate_label,
             oper_id: inst.oper_id,
             transform: inst.transform,
             raw_op,
         });
     }
+    deduped
+}
 
-    // Proximity-prioritized permutation-invariant deterministic sort (`INV-ASM-5`).
-    deduped.sort_by(|a, b| {
+fn rank_and_cap_assembly_instances(
+    deduped: Vec<DeduplicatedInstance>,
+    spheres: &[ChainBoundingSphere],
+    anchor_sphere_world: ChainBoundingSphere,
+    anchor_inst_idx: Option<usize>,
+) -> (Vec<RawAssemblyOp>, bool) {
+    let mut ranked: Vec<RankedMateCandidate> = deduped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, inst)| {
+            let src_sphere = spheres[inst.src_retained_idx];
+            let mapped_c = inst.transform.apply_point(src_sphere.centroid);
+            let dx = mapped_c[0] - anchor_sphere_world.centroid[0];
+            let dy = mapped_c[1] - anchor_sphere_world.centroid[1];
+            let dz = mapped_c[2] - anchor_sphere_world.centroid[2];
+            let centroid_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let d_lb = (centroid_dist - anchor_sphere_world.radius - src_sphere.radius).max(0.0);
+            RankedMateCandidate {
+                is_anchor: anchor_inst_idx == Some(idx),
+                d_lb,
+                centroid_dist,
+                mate_label: inst.mate_label,
+                oper_id: inst.oper_id,
+                raw_op: inst.raw_op,
+            }
+        })
+        .collect();
+
+    // Proximity-prioritized permutation-invariant deterministic sort in Assembly 1 world frame (`INV-ASM-ENTRY-4`).
+    ranked.sort_by(|a, b| {
         a.d_lb
             .total_cmp(&b.d_lb)
             .then_with(|| a.centroid_dist.total_cmp(&b.centroid_dist))
+            .then_with(|| (!a.is_anchor).cmp(&!b.is_anchor))
             .then_with(|| a.mate_label.cmp(&b.mate_label))
             .then_with(|| a.oper_id.cmp(&b.oper_id))
     });
-    let truncated_by_cap = deduped.len() > MAX_ASSEMBLY1_OPS_PER_CHAIN;
-    deduped.truncate(MAX_ASSEMBLY1_OPS_PER_CHAIN);
-    let ops = deduped.into_iter().map(|c| c.raw_op).collect();
+    let truncated_by_cap = ranked.len() > MAX_ASSEMBLY1_OPS_PER_ENTRY;
+    ranked.truncate(MAX_ASSEMBLY1_OPS_PER_ENTRY);
+    let ops = ranked.into_iter().map(|c| c.raw_op).collect();
     (ops, truncated_by_cap)
 }
 
-fn build_retained_assemblies(
+fn select_world_frame_anchor(
+    deduped: &[DeduplicatedInstance],
     retained: &[RetainedEntryChain],
-) -> Vec<(RawChainAssemblyMeta, Vec<RawAssemblyOp>)> {
+    spheres: &[ChainBoundingSphere],
+) -> Option<(usize, ChainBoundingSphere)> {
+    if deduped.is_empty() {
+        return None;
+    }
+    let first_in_asm1 = retained
+        .iter()
+        .position(|r| r.parsed.assembly1.in_assembly1);
+    let anchor_idx = first_in_asm1
+        .and_then(|chain_idx| {
+            deduped
+                .iter()
+                .position(|inst| {
+                    inst.src_retained_idx == chain_idx
+                        && inst.transform.is_near_identity_for_centroid(
+                            spheres[chain_idx].centroid,
+                            1e-2,
+                            0.5,
+                        )
+                })
+                .or_else(|| {
+                    deduped
+                        .iter()
+                        .position(|inst| inst.src_retained_idx == chain_idx)
+                })
+        })
+        .unwrap_or(0);
+    let inst0 = &deduped[anchor_idx];
+    let src_sphere = spheres[inst0.src_retained_idx];
+    let world_sphere = ChainBoundingSphere {
+        centroid: inst0.transform.apply_point(src_sphere.centroid),
+        radius: src_sphere.radius,
+    };
+    Some((anchor_idx, world_sphere))
+}
+
+fn build_retained_assemblies(retained: &[RetainedEntryChain]) -> EntryAssemblyPlan {
     let spheres: Vec<ChainBoundingSphere> = retained.iter().map(|r| r.sphere).collect();
-    let global_asm1 = collect_global_assembly1_instances(retained);
+    let any_has_asm1_meta = retained
+        .iter()
+        .any(|r| r.parsed.assembly1.has_assembly1_meta);
     let any_expr_truncated = retained
         .iter()
         .any(|r| r.parsed.assembly1.ops_truncated || r.dedup_mates.iter().any(|m| m.ops_truncated));
 
-    let mut out = Vec::with_capacity(retained.len());
+    let mut entry_ops: Vec<Vec<RawAssemblyOp>> = Vec::new();
+    let (shared_asm1_entry_id, shared_cap_trunc) = if any_has_asm1_meta {
+        let global_asm1 = collect_global_assembly1_instances(retained);
+        let deduped = deduplicate_assembly_instances(&spheres, global_asm1.into_iter(), None);
+        if deduped.len() >= 2
+            && let Some((anchor_idx, anchor_world)) =
+                select_world_frame_anchor(&deduped, retained, &spheres)
+        {
+            let (ops, cap_trunc) =
+                rank_and_cap_assembly_instances(deduped, &spheres, anchor_world, Some(anchor_idx));
+            let eid = u32::try_from(entry_ops.len()).unwrap_or(P3D_NO_ASSEMBLY_ENTRY);
+            if eid != P3D_NO_ASSEMBLY_ENTRY {
+                entry_ops.push(ops);
+            }
+            (eid, cap_trunc)
+        } else {
+            (P3D_NO_ASSEMBLY_ENTRY, false)
+        }
+    } else {
+        (P3D_NO_ASSEMBLY_ENTRY, false)
+    };
+
+    let mut chain_metas = Vec::with_capacity(retained.len());
+    let mut chain_entry_ids = Vec::with_capacity(retained.len());
     for (owner_idx, owner) in retained.iter().enumerate() {
         let asm = &owner.parsed.assembly1;
         if asm.has_assembly1_meta {
             if !asm.in_assembly1 {
-                out.push((
-                    RawChainAssemblyMeta {
-                        assembly1_homomer_copies: 0,
-                        assembly1_total_chains: asm.assembly1_total_chains,
-                        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
-                        reserved: [0; 3],
-                    },
-                    Vec::new(),
-                ));
+                chain_metas.push(RawChainAssemblyMeta {
+                    assembly1_homomer_copies: 0,
+                    assembly1_total_chains: asm.assembly1_total_chains,
+                    flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
+                    reserved: [0; 3],
+                });
+                chain_entry_ids.push(P3D_NO_ASSEMBLY_ENTRY);
                 continue;
             }
-            let has_identity_self = asm
-                .assembly1_biomt_ops
-                .iter()
-                .any(|(_, tf)| tf.is_near_identity_for_centroid(owner.sphere.centroid, 1e-3, 1e-2));
-            let inv_anchor = if has_identity_self {
-                Se3Transform::IDENTITY
-            } else {
-                asm.assembly1_biomt_ops
-                    .first()
-                    .map_or(Se3Transform::IDENTITY, |(_, tf)| tf.inverse())
-            };
-            let pulled_back = global_asm1.iter().map(|inst| GlobalAssemblyInstance {
-                src_retained_idx: inst.src_retained_idx,
-                mate_label: inst.mate_label,
-                oper_id: inst.oper_id.clone(),
-                transform: Se3Transform::compose(inv_anchor, inst.transform),
-                flags: inst.flags,
-                assembly_id: inst.assembly_id,
-            });
-            let (ops, cap_trunc) = finalize_owner_candidates(owner_idx, &spheres, pulled_back);
             let mut flags = CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1;
-            if any_expr_truncated || cap_trunc {
+            if any_expr_truncated || shared_cap_trunc {
                 flags |= CHAIN_ASM_FLAG_OPS_TRUNCATED;
             }
-            out.push((
-                RawChainAssemblyMeta {
-                    assembly1_homomer_copies: asm.assembly1_homomer_copies,
-                    assembly1_total_chains: asm.assembly1_total_chains,
-                    flags,
-                    reserved: [0; 3],
-                },
-                ops,
-            ));
+            chain_metas.push(RawChainAssemblyMeta {
+                assembly1_homomer_copies: asm.assembly1_homomer_copies,
+                assembly1_total_chains: asm.assembly1_total_chains,
+                flags,
+                reserved: [0; 3],
+            });
+            chain_entry_ids.push(shared_asm1_entry_id);
         } else {
-            // Unannotated `.cif` / legacy `.pdb`: apply uniform proximity-sorted dedup & 64-op cap (`INV-ASM-5`).
+            // Unannotated `.cif` / legacy `.pdb`: per-chain Kabsch ASU mates (`1..=128`), proximity-sorted.
             let asu_iter = owner.dedup_mates.iter().map(|mate| GlobalAssemblyInstance {
                 src_retained_idx: owner_idx,
                 mate_label: RawAssemblyOp::encode_mate_chain_label(&mate.chain_label),
@@ -444,7 +518,9 @@ fn build_retained_assemblies(
                 flags: ASM_OP_ASU_IDENTICAL | ASM_OP_CONFORMER_RMSD_OK,
                 assembly_id: 0,
             });
-            let (ops, cap_trunc) = finalize_owner_candidates(owner_idx, &spheres, asu_iter);
+            let deduped = deduplicate_assembly_instances(&spheres, asu_iter, Some(owner_idx));
+            let (ops, cap_trunc) =
+                rank_and_cap_assembly_instances(deduped, &spheres, spheres[owner_idx], None);
             let meta = if cap_trunc {
                 RawChainAssemblyMeta {
                     assembly1_homomer_copies: 0,
@@ -455,10 +531,64 @@ fn build_retained_assemblies(
             } else {
                 RawChainAssemblyMeta::EMPTY
             };
-            out.push((meta, ops));
+            chain_metas.push(meta);
+            if ops.is_empty() {
+                chain_entry_ids.push(P3D_NO_ASSEMBLY_ENTRY);
+            } else {
+                let eid = u32::try_from(entry_ops.len()).unwrap_or(P3D_NO_ASSEMBLY_ENTRY);
+                if eid != P3D_NO_ASSEMBLY_ENTRY {
+                    entry_ops.push(ops);
+                }
+                chain_entry_ids.push(eid);
+            }
         }
     }
-    out
+    EntryAssemblyPlan {
+        chain_metas,
+        chain_entry_ids,
+        entry_ops,
+    }
+}
+
+fn compact_entry_assemblies_after_drops(
+    entry_ops: Vec<Vec<RawAssemblyOp>>,
+    retained_to_emitted: &[Option<u32>],
+    out_chains: &mut [(PreparedP3dChain, SiftsChainProvenance)],
+) -> Vec<Vec<RawAssemblyOp>> {
+    let mut old_to_new = vec![P3D_NO_ASSEMBLY_ENTRY; entry_ops.len()];
+    let mut kept_entries: Vec<Vec<RawAssemblyOp>> = Vec::with_capacity(entry_ops.len());
+    for (old_eid, mut ops) in entry_ops.into_iter().enumerate() {
+        let is_biomt = ops
+            .iter()
+            .any(|op| (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0);
+        ops.retain_mut(|op| {
+            if let Some(Some(emitted_src)) = retained_to_emitted.get(op.source_chain_id as usize) {
+                op.source_chain_id = *emitted_src;
+                true
+            } else {
+                false
+            }
+        });
+        if ops.is_empty() || (is_biomt && ops.len() <= 1) {
+            continue;
+        }
+        if let Ok(new_eid) = u32::try_from(kept_entries.len())
+            && new_eid != P3D_NO_ASSEMBLY_ENTRY
+        {
+            old_to_new[old_eid] = new_eid;
+            kept_entries.push(ops);
+        }
+    }
+    for (prepared, _) in out_chains {
+        let old_eid = prepared.common.assembly_entry_id;
+        if old_eid != P3D_NO_ASSEMBLY_ENTRY {
+            prepared.common.assembly_entry_id = old_to_new
+                .get(old_eid as usize)
+                .copied()
+                .unwrap_or(P3D_NO_ASSEMBLY_ENTRY);
+        }
+    }
+    kept_entries
 }
 
 pub(super) fn decode_structure_entry(
@@ -476,7 +606,7 @@ pub(super) fn decode_structure_entry(
     }
 
     let retained = deduplicate_entry_chains(parsed_chains, chain_filter);
-    let assemblies = build_retained_assemblies(&retained);
+    let plan = build_retained_assemblies(&retained);
 
     let mut out_chains: Vec<(PreparedP3dChain, SiftsChainProvenance)> =
         Vec::with_capacity(retained.len());
@@ -485,7 +615,11 @@ pub(super) fn decode_structure_entry(
     let mut sampled_rmsd_max = 0.0f32;
     let mut sampled_rmsd_count = 0u64;
 
-    for (r_idx, (mut item, (asm_meta, asm_ops))) in retained.into_iter().zip(assemblies).enumerate()
+    for (r_idx, ((mut item, asm_meta), asm_eid)) in retained
+        .into_iter()
+        .zip(plan.chain_metas)
+        .zip(plan.chain_entry_ids)
+        .enumerate()
     {
         if let Some(src) = source_override {
             item.parsed.source = src;
@@ -505,22 +639,14 @@ pub(super) fn decode_structure_entry(
                 license_override,
             )?
             .with_full_chain_len(full_chain_len)
-            .with_assembly(asm_meta, asm_ops);
+            .with_assembly_entry(asm_meta, asm_eid);
             out_chains.push((prepared, sifts_prov));
         }
     }
 
     // Compact entry-local `source_chain_id`s after filtering dropped partners (`INV-ASM-7`).
-    for (prepared, _) in &mut out_chains {
-        prepared.common.assembly_ops.retain_mut(|op| {
-            if let Some(Some(emitted_src)) = retained_to_emitted.get(op.source_chain_id as usize) {
-                op.source_chain_id = *emitted_src;
-                true
-            } else {
-                false
-            }
-        });
-    }
+    let entry_assemblies =
+        compact_entry_assemblies_after_drops(plan.entry_ops, &retained_to_emitted, &mut out_chains);
 
     if out_chains.is_empty() {
         anyhow::bail!(
@@ -531,6 +657,7 @@ pub(super) fn decode_structure_entry(
 
     Ok(DecodedBatchItem {
         chains: out_chains,
+        entry_assemblies,
         sampled_rmsd_sum,
         sampled_rmsd_max,
         sampled_rmsd_count,
@@ -654,13 +781,25 @@ fn process_entry_batch(
                 acc.sampled_rmsd_count += item.sampled_rmsd_count;
                 let ref_table = pvault_storage::metadata::global_uniprot_reference();
                 let base_ordinal = u32::try_from(writer.num_chains())?;
-                for (mut chain, sifts_prov) in item.chains {
-                    for op in &mut chain.common.assembly_ops {
+                let mut local_to_global_entry: Vec<u32> =
+                    Vec::with_capacity(item.entry_assemblies.len());
+                for mut ops in item.entry_assemblies {
+                    for op in &mut ops {
                         op.source_chain_id = base_ordinal
                             .checked_add(op.source_chain_id)
                             .ok_or_else(|| {
                                 anyhow::anyhow!("Assembly source_chain_id ordinal overflow")
                             })?;
+                    }
+                    local_to_global_entry.push(writer.register_assembly_entry(&ops)?);
+                }
+                for (mut chain, sifts_prov) in item.chains {
+                    let local_eid = chain.common.assembly_entry_id;
+                    if local_eid != P3D_NO_ASSEMBLY_ENTRY {
+                        chain.common.assembly_entry_id = local_to_global_entry
+                            .get(local_eid as usize)
+                            .copied()
+                            .unwrap_or(P3D_NO_ASSEMBLY_ENTRY);
                     }
                     acc.sifts
                         .enrich_prepared_chain(&mut chain, Some(sifts_prov));

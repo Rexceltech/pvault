@@ -1,9 +1,9 @@
 //! Zero-Copy `.p3d` Section 4 `SoA` Views & Compiled 3D Predicates (`pvault_core::types::raw_p3d::soa_view`).
 
 use super::{
-    CofactorCode, ExperimentalResolution, MAX_ASSEMBLY1_OPS_PER_CHAIN, PV3D_ASSEMBLY_MAGIC,
-    PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun, RawAssemblyOp,
-    RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
+    CofactorCode, ExperimentalResolution, MAX_ASSEMBLY1_OPS_PER_ENTRY, P3D_NO_ASSEMBLY_ENTRY,
+    PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun,
+    RawAssemblyOp, RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
     RawP3dColumnStats, RawPolymerGapSubArenaHeader, RawSoaStructure3dHeader, Structure3dColumnId,
     aligned_p3d_u8_col_byte_len, decode_predicted_plddt_q, dequantize_experimental_bfactor_half,
     expected_assembly_sub_arena_layout, expected_legacy_soa_structure3d_byte_len,
@@ -856,12 +856,14 @@ impl<'a> PolymerGapSubArenaView<'a> {
     }
 }
 
-/// Zero-copy view over the Section 4 Biological Assembly 1 `SE(3)` Sub-Arena (`PV3DASM1`, `INV-ASM-1`, `INV-ASM-2`).
+/// Zero-copy view over the Section 4 Entry-Level Biological Assembly 1 `SE(3)` Sub-Arena
+/// (`PV3DASM2`, `INV-ASM-ENTRY-1`, `INV-ASM-ENTRY-2`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct AssemblySubArenaView<'a> {
     pub(super) present: bool,
-    pub(super) offsets: &'a [u32],
     pub(super) chain_meta: &'a [RawChainAssemblyMeta],
+    pub(super) chain_to_entry: &'a [u32],
+    pub(super) entry_op_offsets: &'a [u32],
     pub(super) ops: &'a [RawAssemblyOp],
 }
 
@@ -871,8 +873,9 @@ impl<'a> AssemblySubArenaView<'a> {
     pub const fn empty() -> Self {
         Self {
             present: false,
-            offsets: &[],
             chain_meta: &[],
+            chain_to_entry: &[],
+            entry_op_offsets: &[],
             ops: &[],
         }
     }
@@ -888,19 +891,16 @@ impl<'a> AssemblySubArenaView<'a> {
         let hdr_size = core::mem::size_of::<RawAssemblyOpSubArenaHeader>();
         let hdr: &RawAssemblyOpSubArenaHeader =
             bytemuck::try_from_bytes(sub_bytes.get(..hdr_size)?).ok()?;
-        if hdr.magic != PV3D_ASSEMBLY_MAGIC
-            || hdr.flags != 0
-            || hdr.reserved_u32 != 0
-            || hdr.reserved != [0; 4]
-        {
+        if hdr.magic != PV3D_ASSEMBLY_MAGIC || hdr.flags != 0 || hdr.reserved != [0; 4] {
             return None;
         }
         let num_chains = hdr.num_chains as usize;
-        if num_chains != expected_num_chains {
+        let num_entries = hdr.num_entries as usize;
+        if num_chains != expected_num_chains || num_entries > num_chains {
             return None;
         }
         let total_ops = hdr.total_ops as usize;
-        let layout = expected_assembly_sub_arena_layout(num_chains, total_ops)?;
+        let layout = expected_assembly_sub_arena_layout(num_chains, num_entries, total_ops)?;
         let padded_len = usize::try_from(hdr.padded_byte_len).ok()?;
         if padded_len != layout.padded_byte_len
             || !padded_len.is_multiple_of(64)
@@ -908,15 +908,21 @@ impl<'a> AssemblySubArenaView<'a> {
         {
             return None;
         }
-        let offsets: &[u32] =
-            bytemuck::try_cast_slice(sub_bytes.get(layout.offsets_start..layout.offsets_end)?)
-                .ok()?;
         let meta_slice = sub_bytes.get(layout.meta_start..layout.meta_end)?;
         let chain_meta: &[RawChainAssemblyMeta] = if meta_slice.is_empty() {
             &[]
         } else {
             bytemuck::try_cast_slice(meta_slice).ok()?
         };
+        let c2e_slice = sub_bytes.get(layout.chain_to_entry_start..layout.chain_to_entry_end)?;
+        let chain_to_entry: &[u32] = if c2e_slice.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(c2e_slice).ok()?
+        };
+        let entry_op_offsets: &[u32] =
+            bytemuck::try_cast_slice(sub_bytes.get(layout.offsets_start..layout.offsets_end)?)
+                .ok()?;
         let ops_slice = sub_bytes.get(layout.ops_start..layout.ops_end)?;
         let ops: &[RawAssemblyOp] = if ops_slice.is_empty() {
             &[]
@@ -926,8 +932,9 @@ impl<'a> AssemblySubArenaView<'a> {
         Some((
             Self {
                 present: true,
-                offsets,
                 chain_meta,
+                chain_to_entry,
+                entry_op_offsets,
                 ops,
             },
             hdr,
@@ -935,7 +942,7 @@ impl<'a> AssemblySubArenaView<'a> {
         ))
     }
 
-    /// Zero-copy $O(1)$ slice constructor over a pre-validated `PV3DASM1` sub-arena (`INV-P3D-VALIDATED-VIEW-O1`).
+    /// Zero-copy $O(1)$ slice constructor over a pre-validated `PV3DASM2` sub-arena (`INV-P3D-VALIDATED-VIEW-O1`).
     #[inline]
     #[must_use]
     pub fn from_validated_sub_slice(
@@ -946,25 +953,34 @@ impl<'a> AssemblySubArenaView<'a> {
         Some(view)
     }
 
-    /// Full fail-closed validator invoked at vault open time (`INV-ASM-1`, `INV-ASM-5`, `INV-ASM-7`).
+    /// Full fail-closed validator invoked at vault open time (`INV-ASM-ENTRY-1`, `INV-ASM-ENTRY-2`).
     #[must_use]
     pub fn from_sub_slice(sub_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
         let (view, hdr, layout) = Self::slice_sub_arena(sub_bytes, expected_num_chains)?;
-        if !sub_bytes[layout.offsets_end..layout.meta_start]
+        if !sub_bytes[layout.meta_end..layout.chain_to_entry_start]
             .iter()
             .all(|&b| b == 0)
-            || !sub_bytes[layout.meta_end..layout.ops_start]
+            || !sub_bytes[layout.chain_to_entry_end..layout.offsets_start]
                 .iter()
                 .all(|&b| b == 0)
-            || !CofactorSubArenaView::is_monotonic_offsets(view.offsets, hdr.total_ops)
+            || !sub_bytes[layout.offsets_end..layout.ops_start]
+                .iter()
+                .all(|&b| b == 0)
+            || !CofactorSubArenaView::is_monotonic_offsets(view.entry_op_offsets, hdr.total_ops)
         {
             return None;
         }
-        let max_per_chain = u32::try_from(MAX_ASSEMBLY1_OPS_PER_CHAIN).ok()?;
+        let max_per_entry = u32::try_from(MAX_ASSEMBLY1_OPS_PER_ENTRY).ok()?;
+        if view.entry_op_offsets.windows(2).any(|w| {
+            let len = w[1].saturating_sub(w[0]);
+            len == 0 || len > max_per_entry
+        }) {
+            return None;
+        }
         if view
-            .offsets
-            .windows(2)
-            .any(|w| w[1].saturating_sub(w[0]) > max_per_chain)
+            .chain_to_entry
+            .iter()
+            .any(|&eid| eid != P3D_NO_ASSEMBLY_ENTRY && eid >= hdr.num_entries)
         {
             return None;
         }
@@ -989,22 +1005,49 @@ impl<'a> AssemblySubArenaView<'a> {
 
     #[inline]
     #[must_use]
+    pub const fn entry_count(&self) -> usize {
+        self.entry_op_offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    #[must_use]
     pub fn chain_meta(&self, chain_idx: usize) -> Option<RawChainAssemblyMeta> {
         self.chain_meta.get(chain_idx).copied()
     }
 
     #[inline]
     #[must_use]
-    pub fn ops_for_chain(&self, chain_idx: usize) -> &'a [RawAssemblyOp] {
+    pub fn entry_id_for_chain(&self, chain_idx: usize) -> Option<u32> {
         if !self.present {
+            return None;
+        }
+        let eid = *self.chain_to_entry.get(chain_idx)?;
+        (eid != P3D_NO_ASSEMBLY_ENTRY && (eid as usize) < self.entry_count()).then_some(eid)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn ops_for_entry(&self, entry_id: u32) -> &'a [RawAssemblyOp] {
+        if !self.present || entry_id == P3D_NO_ASSEMBLY_ENTRY {
             return &[];
         }
-        let (Some(&start), Some(&end)) =
-            (self.offsets.get(chain_idx), self.offsets.get(chain_idx + 1))
-        else {
+        let e = entry_id as usize;
+        let (Some(&start), Some(&end)) = (
+            self.entry_op_offsets.get(e),
+            self.entry_op_offsets.get(e + 1),
+        ) else {
             return &[];
         };
         self.ops.get(start as usize..end as usize).unwrap_or(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn ops_for_chain(&self, chain_idx: usize) -> &'a [RawAssemblyOp] {
+        let Some(eid) = self.entry_id_for_chain(chain_idx) else {
+            return &[];
+        };
+        self.ops_for_entry(eid)
     }
 }
 
@@ -1176,6 +1219,11 @@ impl<'a> SoaStructure3dView<'a> {
             return Some((AssemblySubArenaView::empty(), after_gap));
         };
         if magic_probe != PV3D_ASSEMBLY_MAGIC {
+            // Fail closed on stale/unknown `PV3DASM*` versions (e.g. legacy `PV3DASM1`) before
+            // falling through to the magic-less `RawP3dColumnStats` tail (`INV-ASM-ENTRY-2`).
+            if magic_probe.starts_with(b"PV3DASM") {
+                return None;
+            }
             return Some((AssemblySubArenaView::empty(), after_gap));
         }
         if !after_gap.is_multiple_of(64) {
@@ -1281,26 +1329,47 @@ impl<'a> SoaStructure3dView<'a> {
         self.column_stats
     }
 
-    /// Returns `true` when Section 4 contains a `PV3DASM1` Biological Assembly 1 Sub-Arena.
+    /// Returns `true` when Section 4 contains a `PV3DASM2` Entry-Level Biological Assembly 1 Sub-Arena.
     #[inline]
     #[must_use]
     pub const fn has_assembly_sub_arena(&self) -> bool {
         self.assembly.present
     }
 
-    /// Returns the zero-copy [`AssemblySubArenaView`] for Section 4 (`PV3DASM1`).
+    /// Returns the zero-copy [`AssemblySubArenaView`] for Section 4 (`PV3DASM2`).
     #[inline]
     #[must_use]
     pub const fn assembly_sub_arena(&self) -> AssemblySubArenaView<'a> {
         self.assembly
     }
 
+    /// Returns the number of shared assembly entries stored in Section 4 `PV3DASM2` (`0` when absent).
+    #[inline]
+    #[must_use]
+    pub const fn assembly_entry_count(&self) -> usize {
+        self.assembly.entry_count()
+    }
+
     /// Returns the $O(1)$ per-chain [`RawChainAssemblyMeta`] for `chain_idx` (`None` when
-    /// `PV3DASM1` is absent or `chain_idx` is out of bounds).
+    /// `PV3DASM2` is absent or `chain_idx` is out of bounds).
     #[inline]
     #[must_use]
     pub fn chain_assembly_meta(&self, chain_idx: usize) -> Option<RawChainAssemblyMeta> {
         self.assembly.chain_meta(chain_idx)
+    }
+
+    /// Returns the shared `PV3DASM2` entry ordinal for `chain_idx`, or `None` if absent/monomer.
+    #[inline]
+    #[must_use]
+    pub fn assembly_entry_id(&self, chain_idx: usize) -> Option<u32> {
+        self.assembly.entry_id_for_chain(chain_idx)
+    }
+
+    /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for shared `entry_id` (`&[]` when invalid).
+    #[inline]
+    #[must_use]
+    pub fn assembly_ops_for_entry(&self, entry_id: u32) -> &'a [RawAssemblyOp] {
+        self.assembly.ops_for_entry(entry_id)
     }
 
     /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for `chain_idx` (`&[]` when absent).

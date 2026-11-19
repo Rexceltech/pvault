@@ -200,7 +200,7 @@ pub struct Geometry3dReportDto {
 /// 8-byte magic signature identifying a `.p3d` v2.0 (`PVAULT32`) Columnar 3D Structural Sidecar (`INV-P3-SOA-3D`).
 pub const P3D_MAGIC: [u8; 8] = *b"PVAULT32";
 
-/// Current `.p3d` binary format version (`4`: multi-anchor `AnchoredTorsionFrame` v3 + `PV3DGAP1` + `PV3DASM1` Biological Assembly 1 sub-arena).
+/// Current `.p3d` binary format version (`4`: multi-anchor `AnchoredTorsionFrame` v3 + `PV3DGAP1` + `PV3DASM2` Entry-Level Biological Assembly 1 sub-arena).
 pub const P3D_VERSION: u8 = 4;
 
 /// Byte offset inside Section 0 (`32 KiB`) where `RawP3dHeader` starts immediately after the 64-byte `SidecarHeader`.

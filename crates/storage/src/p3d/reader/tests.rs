@@ -458,7 +458,7 @@ fn test_p3d_v4_plain_omits_assembly_sub_arena_and_rejects_v3() {
     use crate::p3d::format::{P3D_HEADER_OFFSET, P3D_VERSION, P3dPinnedIndexView};
 
     let dir = tempfile::tempdir().expect("tempdir");
-    // Vault with no assembly metadata omits PV3DASM1 (0 B overhead)
+    // Vault with no assembly metadata omits PV3DASM2 (0 B overhead)
     let plain_path = dir.path().join("plain_v4.p3d");
     let seq_a: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[i % 20]).collect();
     let mut plain_writer = StructureVaultWriter::new();
@@ -487,14 +487,15 @@ fn test_p3d_v4_plain_omits_assembly_sub_arena_and_rejects_v3() {
 fn test_p3d_v4_assembly_sub_arena_roundtrip_and_sort_remap() {
     use pvault_core::types::{
         ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
-        CHAIN_ASM_FLAG_IN_ASSEMBLY1, P3D_SELF_SOURCE_CHAIN_ID, RawAssemblyOp, RawChainAssemblyMeta,
+        CHAIN_ASM_FLAG_IN_ASSEMBLY1, P3D_NO_ASSEMBLY_ENTRY, RawAssemblyOp, RawChainAssemblyMeta,
     };
 
     let dir = tempfile::tempdir().expect("tempdir");
     let seq_a: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[i % 20]).collect();
     let seq_b: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[(i + 7) % 20]).collect();
+    let seq_m: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[(i + 13) % 20]).collect();
 
-    // Two-chain heterodimer where input order (0, 1) may be swapped by SeqHash64 sort
+    // Two-chain heterodimer sharing 1 PV3DASM2 entry + 1 monomer (P3D_NO_ASSEMBLY_ENTRY) + 1 unreferenced entry compacted away
     let asm_path = dir.path().join("hetero_v4.p3d");
     let meta_hetero = RawChainAssemblyMeta {
         assembly1_homomer_copies: 1,
@@ -502,58 +503,65 @@ fn test_p3d_v4_assembly_sub_arena_roundtrip_and_sort_remap() {
         flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
         reserved: [0; 3],
     };
+    let meta_mono = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 1,
+        assembly1_total_chains: 1,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
     let id_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
     let z180_rot = [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0];
     let flags = ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK;
-    let op_self_and_partner_0 = vec![
+    let shared_ops = [
         RawAssemblyOp {
-            rot_3x3: z180_rot,
-            trans: [12.0, 0.0, 0.0],
-            source_chain_id: P3D_SELF_SOURCE_CHAIN_ID,
-            mate_chain_label: RawAssemblyOp::encode_mate_chain_label("A#2"),
+            rot_3x3: id_rot,
+            trans: [0.0; 3],
+            source_chain_id: 0,
+            mate_chain_label: RawAssemblyOp::encode_mate_chain_label("A"),
             flags,
             assembly_id: 1,
             reserved: [0; 6],
         },
         RawAssemblyOp {
-            rot_3x3: id_rot,
-            trans: [0.0; 3],
+            rot_3x3: z180_rot,
+            trans: [12.0, 0.0, 0.0],
             source_chain_id: 1,
-            mate_chain_label: RawAssemblyOp::encode_mate_chain_label("B"),
+            mate_chain_label: RawAssemblyOp::encode_mate_chain_label("B#2"),
             flags,
             assembly_id: 1,
             reserved: [0; 6],
         },
     ];
-    let op_partner_1 = vec![RawAssemblyOp {
-        rot_3x3: id_rot,
-        trans: [0.0; 3],
-        source_chain_id: 0,
-        mate_chain_label: RawAssemblyOp::encode_mate_chain_label("A"),
-        flags,
-        assembly_id: 1,
-        reserved: [0; 6],
-    }];
 
     let mut writer = StructureVaultWriter::new();
-    writer
-        .add_chain_with_assembly(
-            make_ideal_test_chain("1HET_A", None, 0, seq_a, 1.9),
-            meta_hetero,
-            op_self_and_partner_0,
-        )
-        .expect("add 1HET_A");
-    writer
-        .add_chain_with_assembly(
-            make_ideal_test_chain("1HET_B", None, 0, seq_b, 1.9),
-            meta_hetero,
-            op_partner_1,
-        )
-        .expect("add 1HET_B");
+    // Register an unreferenced dead entry first to verify compaction drops it cleanly
+    let _dead_eid = writer
+        .register_assembly_entry(&shared_ops[..1])
+        .expect("register dead entry");
+    let shared_eid = writer
+        .register_assembly_entry(&shared_ops)
+        .expect("register shared entry");
+    for (acc, seq, meta, eid) in [
+        ("1HET_A", seq_a, meta_hetero, shared_eid),
+        ("1HET_B", seq_b, meta_hetero, shared_eid),
+        ("1MON_A", seq_m, meta_mono, P3D_NO_ASSEMBLY_ENTRY),
+    ] {
+        let prep = StructureVaultWriter::prepare_chain_input(make_ideal_test_chain(
+            acc, None, 0, seq, 1.9,
+        ))
+        .expect("prep")
+        .with_assembly_entry(meta, eid);
+        writer.add_prepared_chain(prep).expect("add chain");
+    }
     writer.finish(&asm_path).expect("finish hetero_v4");
 
     let reader = StructureVaultReader::open_path(&asm_path).expect("open hetero_v4");
     assert!(reader.index_view().soa_3d().has_assembly_sub_arena());
+    assert_eq!(
+        reader.assembly_entry_count(),
+        1,
+        "unreferenced entry must be compacted and 1HET_A/1HET_B must share 1 entry"
+    );
     let cid_a = reader
         .resolve_and_load_chain_by_selector("1HET_A")
         .expect("find 1HET_A")
@@ -562,22 +570,30 @@ fn test_p3d_v4_assembly_sub_arena_roundtrip_and_sort_remap() {
         .resolve_and_load_chain_by_selector("1HET_B")
         .expect("find 1HET_B")
         .chain_id;
+    let cid_m = reader
+        .resolve_and_load_chain_by_selector("1MON_A")
+        .expect("find 1MON_A")
+        .chain_id;
     assert_eq!(reader.chain_assembly_meta(cid_a), Some(meta_hetero));
     assert_eq!(reader.chain_assembly_meta(cid_b), Some(meta_hetero));
-    let ops_a = reader.assembly_ops_for_chain(cid_a);
-    assert_eq!(ops_a.len(), 2);
-    assert_eq!(ops_a[0].source_chain_id, cid_a.get());
-    assert_eq!(ops_a[1].source_chain_id, cid_b.get());
-    let ops_b = reader.assembly_ops_for_chain(cid_b);
-    assert_eq!(ops_b.len(), 1);
-    assert_eq!(ops_b[0].source_chain_id, cid_a.get());
+    assert_eq!(reader.chain_assembly_meta(cid_m), Some(meta_mono));
+    assert_eq!(reader.assembly_entry_id(cid_a), Some(0));
+    assert_eq!(reader.assembly_entry_id(cid_b), Some(0));
+    assert_eq!(reader.assembly_entry_id(cid_m), None);
+    let ops_shared = reader.assembly_ops_for_entry(0);
+    assert_eq!(ops_shared.len(), 2);
+    assert_eq!(reader.assembly_ops_for_chain(cid_a), ops_shared);
+    assert_eq!(reader.assembly_ops_for_chain(cid_b), ops_shared);
+    assert!(reader.assembly_ops_for_chain(cid_m).is_empty());
+    assert_eq!(ops_shared[0].source_chain_id, cid_a.get());
+    assert_eq!(ops_shared[1].source_chain_id, cid_b.get());
 }
 
 #[test]
 fn test_p3d_v4_assembly_writer_fail_closed_parity() {
     use pvault_core::types::{
         ASM_OP_BIOMT_ASSEMBLY1, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1,
-        MAX_ASSEMBLY1_OPS_PER_CHAIN, P3D_SELF_SOURCE_CHAIN_ID, RawAssemblyOp, RawChainAssemblyMeta,
+        MAX_ASSEMBLY1_OPS_PER_ENTRY, P3D_SELF_SOURCE_CHAIN_ID, RawAssemblyOp, RawChainAssemblyMeta,
     };
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -637,13 +653,14 @@ fn test_p3d_v4_assembly_writer_fail_closed_parity() {
         reserved: [0; 6],
     };
     let mut bad_cap_w = StructureVaultWriter::new();
-    bad_cap_w
-        .add_chain_with_assembly(
-            make_ideal_test_chain("1CAP_A", None, 0, seq_a, 2.0),
-            meta_hetero,
-            vec![valid_self_op; MAX_ASSEMBLY1_OPS_PER_CHAIN + 1],
-        )
-        .expect("stage");
-    assert!(bad_cap_w.finish(&bad_path).is_err());
+    assert!(
+        bad_cap_w
+            .add_chain_with_assembly(
+                make_ideal_test_chain("1CAP_A", None, 0, seq_a, 2.0),
+                meta_hetero,
+                vec![valid_self_op; MAX_ASSEMBLY1_OPS_PER_ENTRY + 1],
+            )
+            .is_err()
+    );
     assert!(!bad_path.exists());
 }

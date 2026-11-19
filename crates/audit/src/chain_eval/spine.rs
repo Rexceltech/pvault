@@ -526,6 +526,95 @@ fn resolve_precomputed_p3d_cid_and_meta(
     Some((cid, meta))
 }
 
+/// Canonical permutation-invariant pairwise expansion limits (`<= 64` pairs total, `INV-ASM-ENTRY-4`).
+///
+/// Orders `(len_i, cid_i)` vs. `(len_j, cid_j)` canonically so `[A, B]` and `[B, A]` FASTA
+/// submissions evaluate the exact same `(op_i, op_j)` Cartesian subset.
+#[inline]
+fn canonical_pairwise_op_caps(
+    len_i: usize,
+    cid_i: P3dChainId,
+    len_j: usize,
+    cid_j: P3dChainId,
+) -> (usize, usize) {
+    const MAX_OUTER: usize = 8;
+    const MAX_PAIR_BUDGET: usize = 64;
+    if (len_i, cid_i) <= (len_j, cid_j) {
+        let max_i = len_i.min(MAX_OUTER);
+        let max_j = MAX_PAIR_BUDGET
+            .checked_div(max_i)
+            .map_or(0, |cap| len_j.min(cap));
+        (max_i, max_j)
+    } else {
+        let max_j = len_j.min(MAX_OUTER);
+        let max_i = MAX_PAIR_BUDGET
+            .checked_div(max_j)
+            .map_or(0, |cap| len_i.min(cap));
+        (max_i, max_j)
+    }
+}
+
+fn transform_ops_to_world_atoms<'a>(
+    base_atoms: &'a [BackboneResidueAtoms],
+    ops: &[RawAssemblyOp],
+) -> Vec<Cow<'a, [BackboneResidueAtoms]>> {
+    ops.iter()
+        .map(|op| {
+            if is_exact_identity_op(op) {
+                Cow::Borrowed(base_atoms)
+            } else {
+                Cow::Owned(transform_backbone_atoms(base_atoms, op))
+            }
+        })
+        .collect()
+}
+
+fn project_shared_entry_pairwise_interfaces(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    entry_id: u32,
+    cid_i: P3dChainId,
+    cid_j: P3dChainId,
+    chain_i: &mut InterfaceChainProjection<'_>,
+    chain_j: &mut InterfaceChainProjection<'_>,
+) -> bool {
+    let entry_ops = p3d.assembly_ops_for_entry(entry_id);
+    let mut ops_i: Vec<RawAssemblyOp> = Vec::new();
+    let mut ops_j: Vec<RawAssemblyOp> = Vec::new();
+    for &op in entry_ops {
+        if (op.flags & ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3() {
+            continue;
+        }
+        if op.source_chain_id == cid_i.get() {
+            ops_i.push(op);
+        } else if op.source_chain_id == cid_j.get() {
+            ops_j.push(op);
+        }
+    }
+    if ops_i.is_empty() || ops_j.is_empty() {
+        return false;
+    }
+    let (max_i, max_j) = canonical_pairwise_op_caps(ops_i.len(), cid_i, ops_j.len(), cid_j);
+    let world_i = transform_ops_to_world_atoms(chain_i.atoms, &ops_i[..max_i]);
+    let world_j = transform_ops_to_world_atoms(chain_j.atoms, &ops_j[..max_j]);
+    for atoms_i in &world_i {
+        for atoms_j in &world_j {
+            let _ = project_interchain_3d_contact_pair(
+                &mut InterfaceChainProjection {
+                    atoms: atoms_i.as_ref(),
+                    projection: chain_i.projection,
+                    mask: chain_i.mask,
+                },
+                &mut InterfaceChainProjection {
+                    atoms: atoms_j.as_ref(),
+                    projection: chain_j.projection,
+                    mask: chain_j.mask,
+                },
+            );
+        }
+    }
+    true
+}
+
 fn mark_pairwise_interchain_3d_interfaces(
     spines: &mut [PrecomputedChainSpine],
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
@@ -552,6 +641,16 @@ fn mark_pairwise_interchain_3d_interfaces(
             if stem_i != stem_j || chain_i == chain_j {
                 continue;
             }
+            let mut iface_i = InterfaceChainProjection {
+                atoms: &p3d_i.atoms0,
+                projection: proj_i,
+                mask: &mut sp_i.quaternary_interface_mask,
+            };
+            let mut iface_j = InterfaceChainProjection {
+                atoms: &p3d_j.atoms0,
+                projection: proj_j,
+                mask: &mut sp_j.quaternary_interface_mask,
+            };
             if let Some(p3d) = p3d_opt
                 && let (Some((cid_i, meta_i)), Some((cid_j, meta_j))) = (
                     resolve_precomputed_p3d_cid_and_meta(p3d, p3d_i),
@@ -562,55 +661,32 @@ fn mark_pairwise_interchain_3d_interfaces(
                 if !meta_i.in_assembly1() || !meta_j.in_assembly1() {
                     continue;
                 }
-                let ops_i = p3d.assembly_ops_for_chain(cid_i);
-                let matching_ops: Vec<RawAssemblyOp> = ops_i
-                    .iter()
-                    .copied()
-                    .filter(|op| {
-                        (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0
-                            && op.is_valid_proper_se3()
-                            && op.source_chain_id == cid_j.get()
-                    })
-                    .collect();
-                if !matching_ops.is_empty() {
-                    for op in matching_ops {
-                        let atoms_j: Cow<'_, [BackboneResidueAtoms]> = if is_exact_identity_op(&op)
-                        {
-                            Cow::Borrowed(p3d_j.atoms0.as_slice())
-                        } else {
-                            Cow::Owned(transform_backbone_atoms(&p3d_j.atoms0, &op))
-                        };
-                        let _ = project_interchain_3d_contact_pair(
-                            &mut InterfaceChainProjection {
-                                atoms: &p3d_i.atoms0,
-                                projection: proj_i,
-                                mask: &mut sp_i.quaternary_interface_mask,
-                            },
-                            &mut InterfaceChainProjection {
-                                atoms: atoms_j.as_ref(),
-                                projection: proj_j,
-                                mask: &mut sp_j.quaternary_interface_mask,
-                            },
-                        );
-                    }
+                let eid_i = p3d.assembly_entry_id(cid_i);
+                let eid_j = p3d.assembly_entry_id(cid_j);
+                if let (Some(ei), Some(ej)) = (eid_i, eid_j)
+                    && ei == ej
+                    && project_shared_entry_pairwise_interfaces(
+                        p3d,
+                        ei,
+                        cid_i,
+                        cid_j,
+                        &mut iface_i,
+                        &mut iface_j,
+                    )
+                {
                     continue;
                 }
-                if !meta_i.ops_truncated() && !ops_i.is_empty() {
+                if !meta_i.ops_truncated()
+                    && !meta_j.ops_truncated()
+                    && (eid_i.is_some()
+                        || eid_j.is_some()
+                        || meta_i.assembly1_total_chains <= 1
+                        || meta_j.assembly1_total_chains <= 1)
+                {
                     continue;
                 }
             }
-            let _ = project_interchain_3d_contact_pair(
-                &mut InterfaceChainProjection {
-                    atoms: &p3d_i.atoms0,
-                    projection: proj_i,
-                    mask: &mut sp_i.quaternary_interface_mask,
-                },
-                &mut InterfaceChainProjection {
-                    atoms: &p3d_j.atoms0,
-                    projection: proj_j,
-                    mask: &mut sp_j.quaternary_interface_mask,
-                },
-            );
+            let _ = project_interchain_3d_contact_pair(&mut iface_i, &mut iface_j);
         }
     }
 }

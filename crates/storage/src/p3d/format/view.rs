@@ -634,14 +634,35 @@ impl<'a> P3dPinnedIndexView<'a> {
         self.chains.get(chain_id.get() as usize)
     }
 
-    /// Returns the $O(1)$ per-chain [`RawChainAssemblyMeta`] from `PV3DASM1` (`None` when absent).
+    /// Returns the number of shared assembly entries stored in Section 4 `PV3DASM2` (`0` when absent).
+    #[inline]
+    #[must_use]
+    pub const fn assembly_entry_count(&self) -> usize {
+        self.soa_3d.assembly_entry_count()
+    }
+
+    /// Returns the $O(1)$ per-chain [`RawChainAssemblyMeta`] from `PV3DASM2` (`None` when absent).
     #[inline]
     #[must_use]
     pub fn chain_assembly_meta(&self, chain_id: P3dChainId) -> Option<RawChainAssemblyMeta> {
         self.soa_3d.chain_assembly_meta(chain_id.get() as usize)
     }
 
-    /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for `chain_id` from `PV3DASM1` (`&[]` when absent).
+    /// Returns the $O(1)$ shared `PV3DASM2` entry ordinal for `chain_id` (`None` when absent/monomer).
+    #[inline]
+    #[must_use]
+    pub fn assembly_entry_id(&self, chain_id: P3dChainId) -> Option<u32> {
+        self.soa_3d.assembly_entry_id(chain_id.get() as usize)
+    }
+
+    /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for shared `entry_id` (`&[]` when invalid).
+    #[inline]
+    #[must_use]
+    pub fn assembly_ops_for_entry(&self, entry_id: u32) -> &'a [RawAssemblyOp] {
+        self.soa_3d.assembly_ops_for_entry(entry_id)
+    }
+
+    /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for `chain_id` from `PV3DASM2` (`&[]` when absent).
     #[inline]
     #[must_use]
     pub fn assembly_ops_for_chain(&self, chain_id: P3dChainId) -> &'a [RawAssemblyOp] {

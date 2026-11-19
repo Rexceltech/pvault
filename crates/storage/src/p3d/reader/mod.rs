@@ -446,14 +446,36 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .chain_cofactor_contact_positions(chain_id.get() as usize)
     }
 
-    /// Returns the $O(1)$ per-chain [`RawChainAssemblyMeta`] from Section 4 `PV3DASM1` (`None` when absent).
+    /// Returns the number of shared assembly entries stored in Section 4 `PV3DASM2` (`0` when absent).
+    #[inline]
+    #[must_use]
+    pub fn assembly_entry_count(&self) -> usize {
+        self.index_view().assembly_entry_count()
+    }
+
+    /// Returns the $O(1)$ per-chain [`RawChainAssemblyMeta`] from Section 4 `PV3DASM2` (`None` when absent).
     #[inline]
     #[must_use]
     pub fn chain_assembly_meta(&self, chain_id: P3dChainId) -> Option<RawChainAssemblyMeta> {
         self.index_view().chain_assembly_meta(chain_id)
     }
 
-    /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for `chain_id` from Section 4 `PV3DASM1` (`&[]` when absent).
+    /// Returns the $O(1)$ shared `PV3DASM2` entry ordinal for `chain_id` (`None` when absent/monomer).
+    #[inline]
+    #[must_use]
+    pub fn assembly_entry_id(&self, chain_id: P3dChainId) -> Option<u32> {
+        self.index_view().assembly_entry_id(chain_id)
+    }
+
+    /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for shared `entry_id` (`&[]` when invalid).
+    #[inline]
+    #[must_use]
+    pub fn assembly_ops_for_entry(&self, entry_id: u32) -> &[RawAssemblyOp] {
+        P3dPinnedIndexView::from_validated(self.storage.index_bytes())
+            .assembly_ops_for_entry(entry_id)
+    }
+
+    /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for `chain_id` from Section 4 `PV3DASM2` (`&[]` when absent).
     #[inline]
     #[must_use]
     pub fn assembly_ops_for_chain(&self, chain_id: P3dChainId) -> &[RawAssemblyOp] {

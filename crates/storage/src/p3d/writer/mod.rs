@@ -31,16 +31,17 @@ use pvault_core::packed::pack_3di_5bit;
 use pvault_core::search::extract_open_syncmers_packed_3di_5bit;
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, CanonicalSpan0, CofactorCode,
-    DatasetProvenance, ExperimentalResolution, LicenseKind, MAX_ASSEMBLY1_OPS_PER_CHAIN,
-    P3D_SELF_SOURCE_CHAIN_ID, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_ASSEMBLY_MAGIC,
-    PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun,
-    RawAssemblyOp, RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
-    RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats, RawPolymerGapSubArenaHeader,
-    RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys, RawSoaStructure3dHeader, Residue,
-    STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, SequenceTermini, ShardId, SidecarHeader,
-    SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
-    VaultEntityKind, aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len,
-    expected_assembly_sub_arena_layout, expected_soa_structure3d_byte_len,
+    DatasetProvenance, ExperimentalResolution, LicenseKind, MAX_ASSEMBLY1_OPS_PER_ENTRY,
+    P3D_NO_ASSEMBLY_ENTRY, P3D_SELF_SOURCE_CHAIN_ID, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
+    PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC,
+    PolymerGapRun, RawAssemblyOp, RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta,
+    RawCofactorSubArenaHeader, RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats,
+    RawPolymerGapSubArenaHeader, RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys,
+    RawSoaStructure3dHeader, Residue, STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64,
+    SequenceTermini, ShardId, SidecarHeader, SidecarKind, State3Di, Structure3dColumnId,
+    StructureSource, TaxId, TopologyMode, VaultEntityKind, aligned_p3d_u8_col_byte_len,
+    aligned_p3d_u16_col_byte_len, expected_assembly_sub_arena_layout,
+    expected_soa_structure3d_byte_len,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -197,7 +198,7 @@ pub struct P3dChainCommon {
     pub cofactor_contact_positions: Vec<u16>,
     pub gap_runs: Vec<PolymerGapRun>,
     pub assembly_meta: RawChainAssemblyMeta,
-    pub assembly_ops: Vec<RawAssemblyOp>,
+    pub assembly_entry_id: u32,
 }
 
 impl P3dChainCommon {
@@ -278,12 +279,13 @@ impl PreparedP3dChain {
         self
     }
 
-    /// Attaches Biological Assembly 1 stoichiometry metadata and `SE(3)` mate operators (`PV3DASM1`).
+    /// Attaches Biological Assembly 1 stoichiometry metadata and a writer-registered `PV3DASM2`
+    /// shared entry ID (`P3D_NO_ASSEMBLY_ENTRY` when absent/monomer).
     #[inline]
     #[must_use]
-    pub fn with_assembly(mut self, meta: RawChainAssemblyMeta, ops: Vec<RawAssemblyOp>) -> Self {
+    pub const fn with_assembly_entry(mut self, meta: RawChainAssemblyMeta, entry_id: u32) -> Self {
         self.common.assembly_meta = meta;
-        self.common.assembly_ops = ops;
+        self.common.assembly_entry_id = entry_id;
         self
     }
 }
@@ -304,10 +306,55 @@ impl core::ops::DerefMut for PreparedP3dChain {
     }
 }
 
+/// Flat 1D staging arena for shared entry-level `PV3DASM2` `RawAssemblyOp` slices (`INV-ASM-ENTRY-3`).
+#[derive(Default)]
+struct FlatAssemblyEntryArena {
+    entry_offsets: Vec<u32>,
+    ops: Vec<RawAssemblyOp>,
+}
+
+impl FlatAssemblyEntryArena {
+    #[inline]
+    fn entry_count(&self) -> usize {
+        self.entry_offsets.len().saturating_sub(1)
+    }
+
+    fn push_entry(&mut self, ops: &[RawAssemblyOp]) -> anyhow::Result<u32> {
+        if ops.is_empty() {
+            return Ok(P3D_NO_ASSEMBLY_ENTRY);
+        }
+        anyhow::ensure!(
+            ops.len() <= MAX_ASSEMBLY1_OPS_PER_ENTRY,
+            "Assembly entry ops len ({}) exceeds MAX_ASSEMBLY1_OPS_PER_ENTRY ({MAX_ASSEMBLY1_OPS_PER_ENTRY})",
+            ops.len()
+        );
+        if self.entry_offsets.is_empty() {
+            self.entry_offsets.push(0);
+        }
+        let entry_id = u32::try_from(self.entry_offsets.len() - 1)?;
+        anyhow::ensure!(
+            entry_id != P3D_NO_ASSEMBLY_ENTRY,
+            "Assembly entry_id overflow (reached P3D_NO_ASSEMBLY_ENTRY sentinel)"
+        );
+        self.ops.extend_from_slice(ops);
+        self.entry_offsets.push(u32::try_from(self.ops.len())?);
+        Ok(entry_id)
+    }
+
+    #[inline]
+    fn ops_for_entry(&self, entry_id: u32) -> Option<&[RawAssemblyOp]> {
+        let e = entry_id as usize;
+        let &start = self.entry_offsets.get(e)?;
+        let &end = self.entry_offsets.get(e + 1)?;
+        self.ops.get(start as usize..end as usize)
+    }
+}
+
 /// Atomic builder/writer for `.p3d` Orthogonal 3D Structural Vault containers.
 #[derive(Default)]
 pub struct StructureVaultWriter {
     chains: Vec<StagedP3dChain>,
+    assembly_arena: FlatAssemblyEntryArena,
     pre_sort_spool: PreSortState0Spool,
     cold_pack: ColdPackSink,
     spool_dir: Option<PathBuf>,
@@ -580,6 +627,7 @@ impl StructureVaultWriter {
     pub fn new() -> Self {
         Self {
             chains: Vec::new(),
+            assembly_arena: FlatAssemblyEntryArena::default(),
             pre_sort_spool: PreSortState0Spool::Empty,
             cold_pack: ColdPackSink::new(),
             spool_dir: None,
@@ -807,11 +855,18 @@ impl StructureVaultWriter {
                 cofactor_contact_positions: chain.cofactor_contact_positions,
                 gap_runs,
                 assembly_meta: RawChainAssemblyMeta::EMPTY,
-                assembly_ops: Vec::new(),
+                assembly_entry_id: P3D_NO_ASSEMBLY_ENTRY,
             },
             state0,
             num_conformations,
         })
+    }
+
+    /// Registers a shared entry-level slice of [`RawAssemblyOp`]s in the flat writer arena
+    /// (`PV3DASM2`, `INV-ASM-ENTRY-3`), returning the assigned `entry_id` (or
+    /// [`P3D_NO_ASSEMBLY_ENTRY`] when `ops` is empty).
+    pub fn register_assembly_entry(&mut self, ops: &[RawAssemblyOp]) -> anyhow::Result<u32> {
+        self.assembly_arena.push_entry(ops)
     }
 
     /// Re-resolves `termini` across all currently staged chains against `ref_table`
@@ -823,13 +878,8 @@ impl StructureVaultWriter {
         }
     }
 
-    pub fn add_prepared_chain(&mut self, mut prepared: PreparedP3dChain) -> anyhow::Result<()> {
+    pub fn add_prepared_chain(&mut self, prepared: PreparedP3dChain) -> anyhow::Result<()> {
         let input_ordinal = u32::try_from(self.chains.len())?;
-        for op in &mut prepared.common.assembly_ops {
-            if op.source_chain_id == P3D_SELF_SOURCE_CHAIN_ID {
-                op.source_chain_id = input_ordinal;
-            }
-        }
         let state0 = match prepared.state0 {
             PreparedState0Payload::PreEncodedConfs(pre_confs) => {
                 anyhow::ensure!(
@@ -874,9 +924,16 @@ impl StructureVaultWriter {
         &mut self,
         chain: P3dChainInput,
         meta: RawChainAssemblyMeta,
-        ops: Vec<RawAssemblyOp>,
+        mut ops: Vec<RawAssemblyOp>,
     ) -> anyhow::Result<()> {
-        let prepared = Self::prepare_chain_input(chain)?.with_assembly(meta, ops);
+        let input_ordinal = u32::try_from(self.chains.len())?;
+        for op in &mut ops {
+            if op.source_chain_id == P3D_SELF_SOURCE_CHAIN_ID {
+                op.source_chain_id = input_ordinal;
+            }
+        }
+        let entry_id = self.register_assembly_entry(&ops)?;
+        let prepared = Self::prepare_chain_input(chain)?.with_assembly_entry(meta, entry_id);
         self.add_prepared_chain(prepared)
     }
 
@@ -1030,10 +1087,51 @@ impl StructureVaultWriter {
         Ok(Some(buf))
     }
 
-    fn build_assembly_sub_arena(chains: &[StagedP3dChain]) -> anyhow::Result<Option<Vec<u8>>> {
-        let has_any = chains
-            .iter()
-            .any(|c| c.assembly_meta != RawChainAssemblyMeta::EMPTY || !c.assembly_ops.is_empty());
+    fn remap_and_validate_entry_ops(
+        old_eid: u32,
+        chain_accession: &str,
+        final_idx: usize,
+        src_ops: &[RawAssemblyOp],
+        input_to_final: &[u32],
+        out_ops: &mut Vec<RawAssemblyOp>,
+    ) -> anyhow::Result<()> {
+        let num_chains = input_to_final.len();
+        let num_chains_u32 = u32::try_from(num_chains)?;
+        anyhow::ensure!(
+            !src_ops.is_empty() && src_ops.len() <= MAX_ASSEMBLY1_OPS_PER_ENTRY,
+            "Assembly entry {old_eid} ops len ({}) outside 1..={MAX_ASSEMBLY1_OPS_PER_ENTRY}",
+            src_ops.len()
+        );
+        for &raw_op in src_ops {
+            let remapped_src = input_to_final
+                .get(raw_op.source_chain_id as usize)
+                .copied()
+                .filter(|&id| id < num_chains_u32)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Assembly entry {old_eid} (chain {final_idx} '{chain_accession}') RawAssemblyOp source_chain_id ({}) out of bounds for {num_chains} chains",
+                        raw_op.source_chain_id
+                    )
+                })?;
+            let mut op = raw_op;
+            op.source_chain_id = remapped_src;
+            anyhow::ensure!(
+                op.is_valid_for_chain_count(num_chains_u32),
+                "Assembly entry {old_eid} (chain {final_idx} '{chain_accession}') has invalid RawAssemblyOp (non-proper SE(3), non-finite, or bad flags/reserved)"
+            );
+            out_ops.push(op);
+        }
+        Ok(())
+    }
+
+    fn build_assembly_sub_arena(
+        chains: &[StagedP3dChain],
+        assembly_arena: &FlatAssemblyEntryArena,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let has_any = chains.iter().any(|c| {
+            c.assembly_meta != RawChainAssemblyMeta::EMPTY
+                || c.assembly_entry_id != P3D_NO_ASSEMBLY_ENTRY
+        });
         if !has_any {
             return Ok(None);
         }
@@ -1050,10 +1148,11 @@ impl StructureVaultWriter {
             input_to_final[orig] = u32::try_from(final_idx)?;
         }
 
-        let mut offsets: Vec<u32> = Vec::with_capacity(num_chains + 1);
+        let mut old_to_new_entry = vec![P3D_NO_ASSEMBLY_ENTRY; assembly_arena.entry_count()];
         let mut chain_meta: Vec<RawChainAssemblyMeta> = Vec::with_capacity(num_chains);
+        let mut chain_to_entry: Vec<u32> = Vec::with_capacity(num_chains);
+        let mut entry_op_offsets: Vec<u32> = vec![0];
         let mut ops: Vec<RawAssemblyOp> = Vec::new();
-        offsets.push(0);
 
         for (final_idx, chain) in chains.iter().enumerate() {
             anyhow::ensure!(
@@ -1061,54 +1160,61 @@ impl StructureVaultWriter {
                 "Chain {final_idx} ('{}') has invalid RawChainAssemblyMeta flags/reserved bytes",
                 chain.accession
             );
-            anyhow::ensure!(
-                chain.assembly_ops.len() <= MAX_ASSEMBLY1_OPS_PER_CHAIN,
-                "Chain {final_idx} ('{}') assembly_ops len ({}) exceeds MAX_ASSEMBLY1_OPS_PER_CHAIN ({MAX_ASSEMBLY1_OPS_PER_CHAIN})",
-                chain.accession,
-                chain.assembly_ops.len()
-            );
             chain_meta.push(chain.assembly_meta);
-            for &raw_op in &chain.assembly_ops {
-                let remapped_src = input_to_final
-                    .get(raw_op.source_chain_id as usize)
-                    .copied()
-                    .filter(|&id| id < num_chains_u32)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Chain {final_idx} ('{}') RawAssemblyOp source_chain_id ({}) out of bounds for {num_chains} chains",
-                            chain.accession,
-                            raw_op.source_chain_id
-                        )
-                    })?;
-                let mut op = raw_op;
-                op.source_chain_id = remapped_src;
-                anyhow::ensure!(
-                    op.is_valid_for_chain_count(num_chains_u32),
-                    "Chain {final_idx} ('{}') has invalid RawAssemblyOp (non-proper SE(3), non-finite, or bad flags/reserved)",
-                    chain.accession
-                );
-                ops.push(op);
+            let old_eid = chain.assembly_entry_id;
+            if old_eid == P3D_NO_ASSEMBLY_ENTRY {
+                chain_to_entry.push(P3D_NO_ASSEMBLY_ENTRY);
+                continue;
             }
-            offsets.push(u32::try_from(ops.len())?);
+            let Some(&mapped_eid) = old_to_new_entry.get(old_eid as usize) else {
+                anyhow::bail!(
+                    "Chain {final_idx} ('{}') assembly_entry_id ({old_eid}) out of bounds for {} registered entries",
+                    chain.accession,
+                    old_to_new_entry.len()
+                );
+            };
+            let new_eid = if mapped_eid == P3D_NO_ASSEMBLY_ENTRY {
+                let src_ops = assembly_arena.ops_for_entry(old_eid).ok_or_else(|| {
+                    anyhow::anyhow!("Missing ops slice for assembly entry {old_eid}")
+                })?;
+                Self::remap_and_validate_entry_ops(
+                    old_eid,
+                    &chain.accession,
+                    final_idx,
+                    src_ops,
+                    &input_to_final,
+                    &mut ops,
+                )?;
+                let assigned = u32::try_from(entry_op_offsets.len() - 1)?;
+                entry_op_offsets.push(u32::try_from(ops.len())?);
+                old_to_new_entry[old_eid as usize] = assigned;
+                assigned
+            } else {
+                mapped_eid
+            };
+            chain_to_entry.push(new_eid);
         }
 
-        let layout = expected_assembly_sub_arena_layout(num_chains, ops.len())
-            .ok_or_else(|| anyhow::anyhow!("PV3DASM1 sub-arena layout overflow"))?;
+        let num_entries = entry_op_offsets.len() - 1;
+        let layout = expected_assembly_sub_arena_layout(num_chains, num_entries, ops.len())
+            .ok_or_else(|| anyhow::anyhow!("PV3DASM2 sub-arena layout overflow"))?;
         let hdr = RawAssemblyOpSubArenaHeader {
             magic: PV3D_ASSEMBLY_MAGIC,
             num_chains: num_chains_u32,
+            num_entries: u32::try_from(num_entries)?,
             total_ops: u32::try_from(ops.len())?,
             flags: 0,
-            reserved_u32: 0,
             padded_byte_len: layout.padded_byte_len as u64,
             reserved: [0; 4],
         };
         let mut buf = vec![0u8; layout.padded_byte_len];
         buf[..core::mem::size_of::<RawAssemblyOpSubArenaHeader>()]
             .copy_from_slice(bytemuck::bytes_of(&hdr));
-        buf[layout.offsets_start..layout.offsets_end]
-            .copy_from_slice(bytemuck::cast_slice(&offsets));
         buf[layout.meta_start..layout.meta_end].copy_from_slice(bytemuck::cast_slice(&chain_meta));
+        buf[layout.chain_to_entry_start..layout.chain_to_entry_end]
+            .copy_from_slice(bytemuck::cast_slice(&chain_to_entry));
+        buf[layout.offsets_start..layout.offsets_end]
+            .copy_from_slice(bytemuck::cast_slice(&entry_op_offsets));
         buf[layout.ops_start..layout.ops_end].copy_from_slice(bytemuck::cast_slice(&ops));
         Ok(Some(buf))
     }
@@ -1225,7 +1331,8 @@ impl StructureVaultWriter {
 
         let cofactor_sub_arena = Self::build_cofactor_sub_arena(&self.chains)?;
         let gap_sub_arena = Self::build_gap_sub_arena(&self.chains)?;
-        let assembly_sub_arena = Self::build_assembly_sub_arena(&self.chains)?;
+        let assembly_sub_arena =
+            Self::build_assembly_sub_arena(&self.chains, &self.assembly_arena)?;
         let mut soa_builder = Self::init_soa_3d_arena(
             num_chains,
             cofactor_sub_arena.as_deref(),

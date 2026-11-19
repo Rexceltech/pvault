@@ -214,19 +214,24 @@ pub const PV3D_COFACTOR_MAGIC: [u8; 8] = *b"PV3DCOF1";
 /// 8-byte magic identifier for the Section 4 Polymer Gap Sub-Arena (`"PV3DGAP1"`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
 pub const PV3D_GAP_MAGIC: [u8; 8] = *b"PV3DGAP1";
 
-/// 8-byte magic identifier for the Section 4 Biological Assembly 1 `SE(3)` Sub-Arena (`"PV3DASM1"`).
-pub const PV3D_ASSEMBLY_MAGIC: [u8; 8] = *b"PV3DASM1";
+/// 8-byte magic identifier for the Section 4 Entry-Level Biological Assembly 1 `SE(3)` Sub-Arena (`"PV3DASM2"`).
+pub const PV3D_ASSEMBLY_MAGIC: [u8; 8] = *b"PV3DASM2";
 
-/// Persisted per-chain ceiling on `RawAssemblyOp` operators stored inside `PV3DASM1`, enforced
-/// strictly after deduplication and proximity-prioritized sorting (`INV-ASM-5`).
-pub const MAX_ASSEMBLY1_OPS_PER_CHAIN: usize = 64;
+/// Persisted per-entry ceiling on `RawAssemblyOp` operators stored inside `PV3DASM2`, enforced
+/// strictly after deduplication and proximity-prioritized sorting (`INV-ASM-ENTRY-2`, `INV-ASM-5`).
+pub const MAX_ASSEMBLY1_OPS_PER_ENTRY: usize = 128;
+
+/// Sentinel stored in `PV3DASM2::chain_to_entry` when a chain has no associated assembly entry
+/// (AFDB/predicted chains, monomers with `<= 1` instance, excluded `!in_assembly1` ASU decoys, or
+/// unannotated chains with `0` deduplicated ASU mates).
+pub const P3D_NO_ASSEMBLY_ENTRY: u32 = u32::MAX;
 
 /// Bounded DoS-guard ceiling on single-expression `_pdbx_struct_assembly_gen.oper_expression`
 /// Cartesian expansion prior to proximity sorting (`INV-ASM-5`).
 pub const MAX_ASSEMBLY1_EXPANDED_OPS_PER_EXPR: usize = 2_048;
 
 /// In-memory staging sentinel for `RawAssemblyOp::source_chain_id` indicating the owning chain
-/// itself, resolved to the chain's `input_ordinal` in `StructureVaultWriter::add_prepared_chain`
+/// itself, resolved to the chain's `input_ordinal` in `StructureVaultWriter::add_chain_with_assembly`
 /// and never persisted to disk (`INV-ASM-7`).
 pub const P3D_SELF_SOURCE_CHAIN_ID: u32 = u32::MAX;
 
@@ -234,7 +239,7 @@ pub const P3D_SELF_SOURCE_CHAIN_ID: u32 = u32::MAX;
 pub const CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META: u8 = 1 << 0;
 /// `RawChainAssemblyMeta::flags` bit 1: this chain participates in Biological Assembly 1.
 pub const CHAIN_ASM_FLAG_IN_ASSEMBLY1: u8 = 1 << 1;
-/// `RawChainAssemblyMeta::flags` bit 2: assembly operator list was capped (`> 64` mates or `> 2048` expr ops).
+/// `RawChainAssemblyMeta::flags` bit 2: assembly operator list was capped (`> 128` entry instances or `> 2048` expr ops).
 pub const CHAIN_ASM_FLAG_OPS_TRUNCATED: u8 = 1 << 2;
 /// Union of all valid `RawChainAssemblyMeta::flags` bits.
 pub const CHAIN_ASM_FLAG_ALL_KNOWN: u8 =
@@ -799,21 +804,22 @@ pub struct RawPolymerGapSubArenaHeader {
 const _: () = assert!(core::mem::size_of::<RawPolymerGapSubArenaHeader>() == 32);
 const _: () = assert!(core::mem::align_of::<RawPolymerGapSubArenaHeader>() == 32);
 
-/// 64-byte cache-line-aligned header at the start of the Section 4 `PV3DASM1` Biological Assembly 1
-/// `SE(3)` Sub-Arena (`P3D_VERSION = 4`, `INV-ASM-1`).
+/// 64-byte cache-line-aligned header at the start of the Section 4 `PV3DASM2` Entry-Level
+/// Biological Assembly 1 `SE(3)` Sub-Arena (`P3D_VERSION = 4`, `INV-ASM-ENTRY-1`).
 ///
-/// Followed immediately by three 64-byte-aligned flat arrays with zero-filled inter-array padding:
-/// 1. `offsets: [u32; num_chains + 1]` at offset `64`
-/// 2. `chain_assembly_meta: [RawChainAssemblyMeta; num_chains]` at `align_up(64 + (num_chains + 1) * 4, 64)`
-/// 3. `ops: [RawAssemblyOp; total_ops]` at `align_up(meta_offset + num_chains * 8, 64)`
+/// Followed immediately by four 64-byte-aligned flat arrays with zero-filled inter-array padding:
+/// 1. `chain_assembly_meta: [RawChainAssemblyMeta; num_chains]` at offset `64`
+/// 2. `chain_to_entry: [u32; num_chains]` at `align_up(meta_end, 64)` (`P3D_NO_ASSEMBLY_ENTRY` when absent)
+/// 3. `entry_op_offsets: [u32; num_entries + 1]` at `align_up(chain_to_entry_end, 64)`
+/// 4. `ops: [RawAssemblyOp; total_ops]` at `align_up(offsets_end, 64)`
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawAssemblyOpSubArenaHeader {
     pub magic: [u8; 8],
     pub num_chains: u32,
+    pub num_entries: u32,
     pub total_ops: u32,
     pub flags: u32,
-    pub reserved_u32: u32,
     pub padded_byte_len: u64,
     pub reserved: [u64; 4],
 }
@@ -821,13 +827,13 @@ pub struct RawAssemblyOpSubArenaHeader {
 const _: () = assert!(core::mem::size_of::<RawAssemblyOpSubArenaHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<RawAssemblyOpSubArenaHeader>() == 64);
 const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, num_chains) == 8);
-const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, total_ops) == 12);
-const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, flags) == 16);
-const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, reserved_u32) == 20);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, num_entries) == 12);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, total_ops) == 16);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, flags) == 20);
 const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, padded_byte_len) == 24);
 const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, reserved) == 32);
 
-/// Per-chain 8-byte Biological Assembly 1 stoichiometry & status record inside `PV3DASM1`.
+/// Per-chain 8-byte Biological Assembly 1 stoichiometry & status record inside `PV3DASM2`.
 #[repr(C, align(4))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawChainAssemblyMeta {
@@ -884,7 +890,7 @@ impl RawChainAssemblyMeta {
     }
 }
 
-/// 64-byte cache-line-aligned proper $SE(3)$ symmetry/mate operator stored in `PV3DASM1` (`INV-ASM-1`, `INV-ASM-5`).
+/// 64-byte cache-line-aligned proper $SE(3)$ symmetry/mate operator stored in `PV3DASM2` (`INV-ASM-ENTRY-1`, `INV-ASM-5`).
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawAssemblyOp {
@@ -1012,27 +1018,51 @@ pub fn apply_se3_transform_coords(
     }
 }
 
-/// Exact 64-byte-aligned byte offsets for the three contiguous arrays inside `PV3DASM1` (`INV-ASM-1`).
+/// Exact 64-byte-aligned byte offsets for the four contiguous arrays inside `PV3DASM2` (`INV-ASM-ENTRY-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AssemblySubArenaLayout {
-    pub offsets_start: usize,
-    pub offsets_end: usize,
     pub meta_start: usize,
     pub meta_end: usize,
+    pub chain_to_entry_start: usize,
+    pub chain_to_entry_end: usize,
+    pub offsets_start: usize,
+    pub offsets_end: usize,
     pub ops_start: usize,
     pub ops_end: usize,
     pub padded_byte_len: usize,
 }
 
-/// Computes exact 64-byte-aligned array offsets for a `PV3DASM1` sub-arena (`None` on overflow).
+/// Computes exact 64-byte-aligned array offsets for a `PV3DASM2` sub-arena (`None` on overflow).
 #[inline]
 #[must_use]
 pub const fn expected_assembly_sub_arena_layout(
     num_chains: usize,
+    num_entries: usize,
     total_ops: usize,
 ) -> Option<AssemblySubArenaLayout> {
-    let offsets_start = core::mem::size_of::<RawAssemblyOpSubArenaHeader>();
-    let Some(offsets_count) = num_chains.checked_add(1) else {
+    let meta_start = core::mem::size_of::<RawAssemblyOpSubArenaHeader>();
+    let Some(meta_bytes) = num_chains.checked_mul(core::mem::size_of::<RawChainAssemblyMeta>())
+    else {
+        return None;
+    };
+    let Some(meta_end) = meta_start.checked_add(meta_bytes) else {
+        return None;
+    };
+    let Some(meta_padded_plus) = meta_end.checked_add(63) else {
+        return None;
+    };
+    let chain_to_entry_start = meta_padded_plus & !63;
+    let Some(c2e_bytes) = num_chains.checked_mul(core::mem::size_of::<u32>()) else {
+        return None;
+    };
+    let Some(chain_to_entry_end) = chain_to_entry_start.checked_add(c2e_bytes) else {
+        return None;
+    };
+    let Some(c2e_padded_plus) = chain_to_entry_end.checked_add(63) else {
+        return None;
+    };
+    let offsets_start = c2e_padded_plus & !63;
+    let Some(offsets_count) = num_entries.checked_add(1) else {
         return None;
     };
     let Some(offsets_bytes) = offsets_count.checked_mul(core::mem::size_of::<u32>()) else {
@@ -1044,18 +1074,7 @@ pub const fn expected_assembly_sub_arena_layout(
     let Some(offsets_padded_plus) = offsets_end.checked_add(63) else {
         return None;
     };
-    let meta_start = offsets_padded_plus & !63;
-    let Some(meta_bytes) = num_chains.checked_mul(core::mem::size_of::<RawChainAssemblyMeta>())
-    else {
-        return None;
-    };
-    let Some(meta_end) = meta_start.checked_add(meta_bytes) else {
-        return None;
-    };
-    let Some(meta_padded_plus) = meta_end.checked_add(63) else {
-        return None;
-    };
-    let ops_start = meta_padded_plus & !63;
+    let ops_start = offsets_padded_plus & !63;
     let Some(ops_bytes) = total_ops.checked_mul(core::mem::size_of::<RawAssemblyOp>()) else {
         return None;
     };
@@ -1063,10 +1082,12 @@ pub const fn expected_assembly_sub_arena_layout(
         return None;
     };
     Some(AssemblySubArenaLayout {
-        offsets_start,
-        offsets_end,
         meta_start,
         meta_end,
+        chain_to_entry_start,
+        chain_to_entry_end,
+        offsets_start,
+        offsets_end,
         ops_start,
         ops_end,
         padded_byte_len: ops_end,

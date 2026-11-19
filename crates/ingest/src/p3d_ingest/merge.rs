@@ -6,8 +6,8 @@ use super::chain_assembly::{
 };
 use super::sifts::SiftsCrossRefTable;
 use pvault_core::types::{
-    CanonicalSpan0, DatasetProvenance, LicenseKind, P3dChainId, P3dSectionKind, RawAssemblyOp,
-    RawChainAssemblyMeta, SeqId, StructureSource,
+    ASM_OP_BIOMT_ASSEMBLY1, CanonicalSpan0, DatasetProvenance, LicenseKind, P3D_NO_ASSEMBLY_ENTRY,
+    P3dChainId, P3dSectionKind, RawAssemblyOp, RawChainAssemblyMeta, SeqId, StructureSource,
 };
 use pvault_storage::backend::{AccessPatternHint, VaultStorage};
 use pvault_storage::format::{p3d_companion_quartet_paths, p3d_pack_companion_path};
@@ -246,7 +246,7 @@ fn build_zero_redecode_merged_chain(
             cofactor_contact_positions: soa.chain_cofactor_contact_positions(ctx.c_idx).to_vec(),
             gap_runs: soa.chain_gap_runs(ctx.c_idx).to_vec(),
             assembly_meta: RawChainAssemblyMeta::EMPTY,
-            assembly_ops: Vec::new(),
+            assembly_entry_id: P3D_NO_ASSEMBLY_ENTRY,
         },
         state0: pvault_storage::p3d::PreparedState0Payload::PreEncodedConfs(pre_encoded_confs),
         num_conformations: u64::from(conf_count),
@@ -309,11 +309,40 @@ fn build_shard_old_to_input_ordinal_map(
     Ok(old_to_input)
 }
 
+fn remap_shard_assembly_entries(
+    soa: &pvault_core::types::SoaStructure3dView<'_>,
+    old_to_input: &[Option<u32>],
+    writer: &mut StructureVaultWriter,
+) -> anyhow::Result<Vec<u32>> {
+    let entry_count = soa.assembly_entry_count();
+    let mut old_entry_to_new = vec![P3D_NO_ASSEMBLY_ENTRY; entry_count];
+    let mut remapped_ops: Vec<RawAssemblyOp> = Vec::new();
+    for (old_eid, slot) in old_entry_to_new.iter_mut().enumerate() {
+        let src_ops = soa.assembly_ops_for_entry(u32::try_from(old_eid)?);
+        let is_biomt = src_ops
+            .iter()
+            .any(|op| (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0);
+        remapped_ops.clear();
+        for &op in src_ops {
+            if let Some(Some(new_src)) = old_to_input.get(op.source_chain_id as usize) {
+                let mut copy = op;
+                copy.source_chain_id = *new_src;
+                remapped_ops.push(copy);
+            }
+        }
+        if remapped_ops.is_empty() || (is_biomt && remapped_ops.len() <= 1) {
+            continue;
+        }
+        *slot = writer.register_assembly_entry(&remapped_ops)?;
+    }
+    Ok(old_entry_to_new)
+}
+
 fn attach_remapped_shard_assembly(
     prepared: &mut PreparedP3dChain,
     soa: &pvault_core::types::SoaStructure3dView<'_>,
     c_idx: usize,
-    old_to_input: &[Option<u32>],
+    old_entry_to_new: &[u32],
 ) {
     if !soa.has_assembly_sub_arena() {
         return;
@@ -321,16 +350,10 @@ fn attach_remapped_shard_assembly(
     prepared.common.assembly_meta = soa
         .chain_assembly_meta(c_idx)
         .unwrap_or(RawChainAssemblyMeta::EMPTY);
-    let src_ops = soa.assembly_ops_for_chain(c_idx);
-    let mut remapped: Vec<RawAssemblyOp> = Vec::with_capacity(src_ops.len());
-    for &op in src_ops {
-        if let Some(Some(new_src)) = old_to_input.get(op.source_chain_id as usize) {
-            let mut copy = op;
-            copy.source_chain_id = *new_src;
-            remapped.push(copy);
-        }
-    }
-    prepared.common.assembly_ops = remapped;
+    prepared.common.assembly_entry_id = soa
+        .assembly_entry_id(c_idx)
+        .and_then(|old_eid| old_entry_to_new.get(old_eid as usize).copied())
+        .unwrap_or(P3D_NO_ASSEMBLY_ENTRY);
 }
 
 fn append_vault_chains_to_writer(
@@ -345,8 +368,15 @@ fn append_vault_chains_to_writer(
     let soa = view.soa_3d();
     let ref_table = pvault_storage::metadata::global_uniprot_reference();
     let base_ordinal = u32::try_from(sink.writer.num_chains())?;
-    let old_to_input = if soa.has_assembly_sub_arena() {
-        build_shard_old_to_input_ordinal_map(chains, &soa, path_source_hint, options, base_ordinal)?
+    let old_entry_to_new = if soa.has_assembly_sub_arena() {
+        let old_to_input = build_shard_old_to_input_ordinal_map(
+            chains,
+            &soa,
+            path_source_hint,
+            options,
+            base_ordinal,
+        )?;
+        remap_shard_assembly_entries(&soa, &old_to_input, sink.writer)?
     } else {
         Vec::new()
     };
@@ -394,7 +424,7 @@ fn append_vault_chains_to_writer(
         } else {
             prepare_multi_conf_merged_chain(reader, cid, entry, conf_count, confs, source, license)?
         };
-        attach_remapped_shard_assembly(&mut prepared, &soa, c_idx, &old_to_input);
+        attach_remapped_shard_assembly(&mut prepared, &soa, c_idx, &old_entry_to_new);
         let pre_sifts_span = prepared.span;
         let pre_sifts_sec = prepared.secondary_accession.clone();
         let pre_sifts_desc = prepared.description.clone();

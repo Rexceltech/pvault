@@ -937,15 +937,16 @@ fn verify_merged_homomer_and_swapped_entries(
     assert_eq!(meta_asu.assembly1_homomer_copies, 2);
     assert_eq!(meta_asu.assembly1_total_chains, 2);
     let ops_asu = reader.assembly_ops_for_chain(cid_asu);
-    assert_eq!(ops_asu.len(), 1);
+    assert_eq!(ops_asu.len(), 2);
     assert_eq!(ops_asu[0].source_chain_id, cid_asu.get());
+    assert_eq!(ops_asu[1].source_chain_id, cid_asu.get());
     assert_ne!(
-        ops_asu[0].flags & (ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_ASU_IDENTICAL),
+        ops_asu[1].flags & (ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_ASU_IDENTICAL),
         0
     );
     let ca_asu = load_ca_coords(reader, cid_asu);
     let mut mate_asu = Vec::new();
-    apply_se3_transform_coords(&ca_asu, &ops_asu[0], &mut mate_asu);
+    apply_se3_transform_coords(&ca_asu, &ops_asu[1], &mut mate_asu);
     let expected_asu_b: Vec<[f32; 3]> =
         ca_asu.iter().map(|p| [-p[0] + 20.0, -p[1], p[2]]).collect();
     assert!(max_ca_diff(&mate_asu, &expected_asu_b) < 0.05);
@@ -955,10 +956,10 @@ fn verify_merged_homomer_and_swapped_entries(
     assert_eq!(meta_bio.assembly1_homomer_copies, 2);
     assert_eq!(meta_bio.assembly1_total_chains, 2);
     let ops_bio = reader.assembly_ops_for_chain(cid_bio);
-    assert_eq!(ops_bio.len(), 1);
+    assert_eq!(ops_bio.len(), 2);
     let ca_bio = load_ca_coords(reader, cid_bio);
     let mut mate_bio = Vec::new();
-    apply_se3_transform_coords(&ca_bio, &ops_bio[0], &mut mate_bio);
+    apply_se3_transform_coords(&ca_bio, &ops_bio[1], &mut mate_bio);
     let expected_bio2: Vec<[f32; 3]> = ca_bio.iter().map(|p| [-p[0] + 30.0, -p[1], p[2]]).collect();
     assert!(max_ca_diff(&mate_bio, &expected_bio2) < 0.05);
 
@@ -967,20 +968,28 @@ fn verify_merged_homomer_and_swapped_entries(
     assert!(meta_mon.has_assembly1_meta() && meta_mon.in_assembly1());
     assert_eq!(meta_mon.assembly1_homomer_copies, 1);
     assert_eq!(meta_mon.assembly1_total_chains, 1);
+    assert_eq!(reader.assembly_entry_id(cid_mon), None);
     assert!(reader.assembly_ops_for_chain(cid_mon).is_empty());
 
     let cid_swp_a = resolve_cid(reader, "1SWP_A");
     let cid_swp_b = resolve_cid(reader, "1SWP_B");
     assert_ne!(cid_swp_a, cid_swp_b);
-    let ops_swp_a = reader.assembly_ops_for_chain(cid_swp_a);
-    let ops_swp_b = reader.assembly_ops_for_chain(cid_swp_b);
-    assert_eq!(ops_swp_a.len(), 1);
-    assert_eq!(ops_swp_b.len(), 1);
-    assert_eq!(ops_swp_a[0].source_chain_id, cid_swp_b.get());
-    assert_eq!(ops_swp_b[0].source_chain_id, cid_swp_a.get());
+    let eid_swp_a = reader.assembly_entry_id(cid_swp_a).expect("1SWP_A entry");
+    let eid_swp_b = reader.assembly_entry_id(cid_swp_b).expect("1SWP_B entry");
+    assert_eq!(
+        eid_swp_a, eid_swp_b,
+        "1SWP_A and 1SWP_B must share a single PV3DASM2 entry"
+    );
+    let ops_swp = reader.assembly_ops_for_entry(eid_swp_a);
+    assert_eq!(ops_swp.len(), 2);
+    assert_eq!(reader.assembly_ops_for_chain(cid_swp_a), ops_swp);
+    assert_eq!(reader.assembly_ops_for_chain(cid_swp_b), ops_swp);
+    let src_ids: Vec<u32> = ops_swp.iter().map(|o| o.source_chain_id).collect();
+    assert!(src_ids.contains(&cid_swp_a.get()));
+    assert!(src_ids.contains(&cid_swp_b.get()));
 }
 
-fn verify_merged_tetramer_and_pullback_entries(
+fn verify_merged_tetramer_and_world_frame_entries(
     reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
 ) {
     use pvault_core::types::apply_se3_transform_coords;
@@ -990,7 +999,7 @@ fn verify_merged_tetramer_and_pullback_entries(
     assert_eq!(meta_tet.assembly1_homomer_copies, 4);
     assert_eq!(meta_tet.assembly1_total_chains, 4);
     let ops_tet = reader.assembly_ops_for_chain(cid_tet);
-    assert_eq!(ops_tet.len(), 3);
+    assert_eq!(ops_tet.len(), 4);
     let ca_tet = load_ca_coords(reader, cid_tet);
     let mut mate_tet = Vec::new();
     let expected_2x4: Vec<[f32; 3]> = ca_tet.iter().map(|p| [-p[0], -p[1], p[2] + 40.0]).collect();
@@ -1007,7 +1016,7 @@ fn verify_merged_tetramer_and_pullback_entries(
     assert_eq!(meta_cmp.assembly1_homomer_copies, 3);
     assert_eq!(meta_cmp.assembly1_total_chains, 3);
     let ops_cmp = reader.assembly_ops_for_chain(cid_cmp);
-    assert_eq!(ops_cmp.len(), 2);
+    assert_eq!(ops_cmp.len(), 3);
     let ca_cmp = load_ca_coords(reader, cid_cmp);
     let mut mate_cmp = Vec::new();
     let expected_b2: Vec<[f32; 3]> = ca_cmp
@@ -1022,14 +1031,26 @@ fn verify_merged_tetramer_and_pullback_entries(
         "Expected composed T_bio ∘ T_kabsch mate on 1CMP_A"
     );
 
+    // All-non-identity BIOMT entry (P = +500 A on X): both instances stored in canonical Assembly 1
+    // world frame with inst_0 (P ∘ 1) anchored at index 0 (`d_lb = 0, centroid_dist = 0`).
     let cid_pfr = resolve_cid(reader, "1PFR_A");
     let ops_pfr = reader.assembly_ops_for_chain(cid_pfr);
-    assert_eq!(ops_pfr.len(), 1);
+    assert_eq!(ops_pfr.len(), 2);
     let ca_pfr = load_ca_coords(reader, cid_pfr);
-    let mut mate_pfr = Vec::new();
-    apply_se3_transform_coords(&ca_pfr, &ops_pfr[0], &mut mate_pfr);
-    let expected_pfr2: Vec<[f32; 3]> = ca_pfr.iter().map(|p| [-p[0] + 20.0, -p[1], p[2]]).collect();
-    assert!(max_ca_diff(&mate_pfr, &expected_pfr2) < 0.05);
+    let mut world_pfr0 = Vec::new();
+    let mut world_pfr1 = Vec::new();
+    apply_se3_transform_coords(&ca_pfr, &ops_pfr[0], &mut world_pfr0);
+    apply_se3_transform_coords(&ca_pfr, &ops_pfr[1], &mut world_pfr1);
+    let expected_pfr0: Vec<[f32; 3]> = ca_pfr.iter().map(|p| [p[0] + 500.0, p[1], p[2]]).collect();
+    let expected_pfr1: Vec<[f32; 3]> = ca_pfr
+        .iter()
+        .map(|p| [-p[0] + 520.0, -p[1], p[2]])
+        .collect();
+    assert!(
+        max_ca_diff(&world_pfr0, &expected_pfr0) < 0.05,
+        "All-non-identity BIOMT anchor inst_0 must sort at index 0 in world space"
+    );
+    assert!(max_ca_diff(&world_pfr1, &expected_pfr1) < 0.05);
 }
 
 #[test]
@@ -1056,8 +1077,11 @@ fn test_p3d_v4_e2e_assemblies_and_merge3d_roundtrip() {
 
     let reader = StructureVaultReader::open_path(&merged_p3d).unwrap();
     assert!(reader.index_view().soa_3d().has_assembly_sub_arena());
+    // Exactly 6 multimeric entries (1ASU, 1BIO, 1SWP shared across A+B, 1TET, 1CMP, 1PFR);
+    // 1MON (monomer) and 2SHD (unannotated monomer) emit 0 entries (`INV-ASM-ENTRY-5`).
+    assert_eq!(reader.assembly_entry_count(), 6);
     verify_merged_homomer_and_swapped_entries(&reader);
-    verify_merged_tetramer_and_pullback_entries(&reader);
+    verify_merged_tetramer_and_world_frame_entries(&reader);
 }
 
 #[test]
@@ -1102,11 +1126,13 @@ fn test_p3d_v4_shift_invariance_and_chain_filter_stoichiometry() {
         None,
     )
     .unwrap();
-    assert_eq!(dec_ori.chains[0].0.common.assembly_ops.len(), 1);
-    assert_eq!(dec_shf.chains[0].0.common.assembly_ops.len(), 1);
+    assert_eq!(dec_ori.entry_assemblies.len(), 1);
+    assert_eq!(dec_ori.entry_assemblies[0].len(), 2);
+    assert_eq!(dec_shf.entry_assemblies.len(), 1);
+    assert_eq!(dec_shf.entry_assemblies[0].len(), 2);
     assert!(
-        (dec_shf.chains[0].0.common.assembly_ops[0].trans[0] - 18.0).abs() < 0.05,
-        "Shifted +1000 A homodimer must recover exact 18 A translation without self-duplicate"
+        (dec_shf.entry_assemblies[0][1].trans[0] - 18.0).abs() < 0.05,
+        "Shifted +1000 A homodimer must recover exact 18 A translation alongside anchor identity"
     );
 
     let dec_filt = decode_structure_entry(
@@ -1141,15 +1167,14 @@ fn test_p3d_v4_shift_invariance_and_chain_filter_stoichiometry() {
 
 #[test]
 fn test_p3d_v4_proximity_truncation_and_unannotated_cap() {
-    use pvault_core::types::MAX_ASSEMBLY1_OPS_PER_CHAIN;
+    use pvault_core::types::MAX_ASSEMBLY1_OPS_PER_ENTRY;
     use std::fmt::Write as _;
 
-    let dir = tempfile::tempdir().unwrap();
     let seq = ["ALA", "GLY", "SER", "VAL"];
     let mut s = 0usize;
     let a0 = synthetic_backbone_cif_atoms(&seq, "A", "A", "1", &mut s, |p| p);
 
-    // Single-expression >64-op assembly `(1-80)`: op 80 is closest (5 A away), ops 2..79 are far
+    // 80-chain complex fits untruncated under MAX_ASSEMBLY1_OPS_PER_ENTRY = 128
     let mut opers_80 = String::from(MMCIF_OPER_LIST_HDR);
     let _ = writeln!(opers_80, "1 1 0 0 0 0 1 0 0 0 0 1 0");
     for k in 2..=79u32 {
@@ -1173,13 +1198,55 @@ fn test_p3d_v4_proximity_truncation_and_unannotated_cap() {
     let c80 = &dec_80.chains[0].0.common;
     assert_eq!(c80.assembly_meta.assembly1_homomer_copies, 80);
     assert_eq!(c80.assembly_meta.assembly1_total_chains, 80);
-    assert!(c80.assembly_meta.ops_truncated());
-    assert_eq!(c80.assembly_ops.len(), MAX_ASSEMBLY1_OPS_PER_CHAIN);
-    assert!((c80.assembly_ops[0].trans[0] - 5.0).abs() < 1e-3);
+    assert!(!c80.assembly_meta.ops_truncated());
+    assert_eq!(dec_80.entry_assemblies.len(), 1);
+    assert_eq!(dec_80.entry_assemblies[0].len(), 80);
+    assert!(dec_80.entry_assemblies[0][0].trans[0].abs() < 1e-3);
+    assert!((dec_80.entry_assemblies[0][1].trans[0] - 5.0).abs() < 1e-3);
 
-    // Unannotated entry with 70 identical ASU chains (last chain closest at +6 A) -> capped at 64 + finish() succeeds
+    // 140-chain capsid exceeds 128 -> truncates proximity-first with op 140 (+5 A) at index 1
+    let mut opers_140 = String::from(MMCIF_OPER_LIST_HDR);
+    let _ = writeln!(opers_140, "1 1 0 0 0 0 1 0 0 0 0 1 0");
+    for k in 2..=139u32 {
+        let _ = writeln!(opers_140, "{k} 1 0 0 {} 0 1 0 0 0 0 1 0", k * 20);
+    }
+    let _ = writeln!(opers_140, "140 1 0 0 5 0 1 0 0 0 0 1 0");
+    let cif_140 = format!(
+        "data_1CAP\n_entry.id 1CAP\n{opers_140}{MMCIF_ASM_GEN_HDR}1 (1-140) A\n{MMCIF_ATOM_SITE_HDR}{a0}"
+    );
+    let dec_140 = decode_structure_entry(
+        &RawArchiveEntry {
+            name: "1cap.cif".to_owned(),
+            payload: cif_140.as_bytes().to_vec(),
+        },
+        false,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let c140 = &dec_140.chains[0].0.common;
+    assert_eq!(c140.assembly_meta.assembly1_homomer_copies, 140);
+    assert_eq!(c140.assembly_meta.assembly1_total_chains, 140);
+    assert!(c140.assembly_meta.ops_truncated());
+    assert_eq!(dec_140.entry_assemblies.len(), 1);
+    assert_eq!(
+        dec_140.entry_assemblies[0].len(),
+        MAX_ASSEMBLY1_OPS_PER_ENTRY
+    );
+    assert!(dec_140.entry_assemblies[0][0].trans[0].abs() < 1e-3);
+    assert!((dec_140.entry_assemblies[0][1].trans[0] - 5.0).abs() < 1e-3);
+}
+
+#[test]
+fn test_p3d_v4_unannotated_asu_proximity_cap() {
+    use pvault_core::types::MAX_ASSEMBLY1_OPS_PER_ENTRY;
+
+    let dir = tempfile::tempdir().unwrap();
+    let seq = ["ALA", "GLY", "SER", "VAL"];
+    let mut s = 0usize;
+    // Unannotated entry with 135 identical ASU chains (last chain closest at +6 A) -> capped at 128
     let mut unann_atoms = String::new();
-    s = 0;
     unann_atoms.push_str(&synthetic_backbone_cif_atoms(
         &seq,
         "C0",
@@ -1188,7 +1255,7 @@ fn test_p3d_v4_proximity_truncation_and_unannotated_cap() {
         &mut s,
         |p| p,
     ));
-    for k in 1..69usize {
+    for k in 1..134usize {
         let lbl = format!("C{k}");
         let shift = (k as f64) * 30.0 + 100.0;
         unann_atoms.push_str(&synthetic_backbone_cif_atoms(
@@ -1202,8 +1269,8 @@ fn test_p3d_v4_proximity_truncation_and_unannotated_cap() {
     }
     unann_atoms.push_str(&synthetic_backbone_cif_atoms(
         &seq,
-        "C69",
-        "C69",
+        "C134",
+        "C134",
         "1",
         &mut s,
         |p| [p[0] + 6.0, p[1], p[2]],
@@ -1225,7 +1292,7 @@ fn test_p3d_v4_proximity_truncation_and_unannotated_cap() {
             .ops_truncated()
     );
     let una_ops = unann_reader.assembly_ops_for_chain(cid_una);
-    assert_eq!(una_ops.len(), MAX_ASSEMBLY1_OPS_PER_CHAIN);
+    assert_eq!(una_ops.len(), MAX_ASSEMBLY1_OPS_PER_ENTRY);
     assert!((una_ops[0].trans[0] - 6.0).abs() < 0.05);
 }
 
@@ -1262,11 +1329,11 @@ fn test_p3d_v4_zero_pack_and_p1d_growth_for_dedup_homodimer() {
     assert_eq!(
         fs::metadata(&mono_q[1]).unwrap().len(),
         fs::metadata(&dimer_q[1]).unwrap().len(),
-        "PV3DASM1 must add 0 B to .p3d.pack"
+        "PV3DASM2 must add 0 B to .p3d.pack"
     );
     assert_eq!(
         fs::metadata(&mono_q[2]).unwrap().len(),
         fs::metadata(&dimer_q[2]).unwrap().len(),
-        "PV3DASM1 must add 0 B to .p3d.p1d"
+        "PV3DASM2 must add 0 B to .p3d.p1d"
     );
 }
