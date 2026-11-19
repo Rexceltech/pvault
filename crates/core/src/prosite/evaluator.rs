@@ -3,13 +3,14 @@
 use super::{
     BranchElectrostaticBounds, MASK_60BIT_12LANES, MAX_MOTIF_BRANCHES, MAX_TERMINAL_WINDOW_LEN,
     MIN_TERMINAL_WINDOW_LEN, MemberPos0, ModelAtomIdx0, MotifCompositionBounds,
-    MotifElectrostaticBounds, MotifSpan, MotifSyntaxDialect, MultiBranchShiftOr, NonZeroU16,
-    ParsedMotifToken, RESIDUE_BG_FREQ_PP10K, Residue, ShiftOrAutomaton, SmallClassCodes, State3Di,
-    SyncmerBucketId, TeddyAnchorMasks, TeddyAnchorPair, TerminalAnchorSpec, TerminalMetricKind,
-    TerminusKind, branch_terminal_lower_bounds, compute_branch_composition_bounds,
+    MotifElectrostaticBounds, MotifSpan, MotifSyntaxDialect, MultiBranchShiftOr, MurphyGroup,
+    NonZeroU16, ParsedMotifToken, RESIDUE_BG_FREQ_PP10K, Residue, ShiftOrAutomaton,
+    SmallClassCodes, State3Di, Structural3DiGroup, SyncmerBucketId, TeddyAnchorMasks,
+    TeddyAnchorPair, TerminalAnchorSpec, TerminalMetricKind, TerminusKind,
+    branch_terminal_lower_bounds, compute_branch_composition_bounds,
     compute_branch_electrostatic_bounds, decode_8_residues_swar, decode_8_state3di_swar,
-    detect_motif_dialect, expand_motif_alternations, extract_strict_open_syncmers_3di,
-    extract_strict_open_syncmers_residues, find_teddy_pair_in_residues, packed_5bit_byte_len,
+    detect_motif_dialect, expand_motif_alternations, extract_strict_open_syncmers_3di_groups,
+    extract_strict_open_syncmers_murphy_groups, find_teddy_pair_in_residues, packed_5bit_byte_len,
     packed_8x_5bit_all_below_26, packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq,
     packed_8x_5bit_lane_eq_mask, packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq,
     packed_12x_5bit_has_pair_eq, packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask,
@@ -60,65 +61,107 @@ impl PrositeBranch {
         &self.strict_syncmer_anchors
     }
 
-    pub(super) fn extract_branch_strict_syncmers(
+    fn unique_murphy_group(allowed: &[bool; Residue::COUNT]) -> Option<MurphyGroup> {
+        let mut found: Option<MurphyGroup> = None;
+        for (code, &ok) in allowed.iter().enumerate() {
+            if !ok {
+                continue;
+            }
+            let r = Residue::from_u8(u8::try_from(code).ok()?)?;
+            let g = MurphyGroup::from_residue(r);
+            match found {
+                None => found = Some(g),
+                Some(prev) if prev != g => return None,
+                Some(_) => {}
+            }
+        }
+        found
+    }
+
+    fn unique_3di_group(allowed: &[bool; Residue::COUNT]) -> Option<Structural3DiGroup> {
+        let mut found: Option<Structural3DiGroup> = None;
+        for (code, &ok) in allowed.iter().enumerate() {
+            if !ok {
+                continue;
+            }
+            let st = State3Di::from_u8(u8::try_from(code).ok()?)?;
+            // `Rolling3Di2MerWindow::push` resets on `State3Di::Unknown`, so any token admitting
+            // `Unknown` cannot belong to a guaranteed contiguous 3Di syncmer run.
+            if st == State3Di::Unknown {
+                return None;
+            }
+            let g = Structural3DiGroup::from_state3di(st);
+            match found {
+                None => found = Some(g),
+                Some(prev) if prev != g => return None,
+                Some(_) => {}
+            }
+        }
+        found
+    }
+
+    fn collect_strict_syncmers_from_group_runs<G: Copy>(
         tokens: &[ParsedMotifToken],
-        is_3di: bool,
+        map_group: fn(&[bool; Residue::COUNT]) -> Option<G>,
+        extract_run: fn(&[G], &mut Vec<SyncmerBucketId>),
     ) -> Vec<SyncmerBucketId> {
+        // Loop invariant (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`): before processing `tokens[i]`,
+        // `cur_run` is a guaranteed contiguous suffix of every valid match of `tokens[0..i]`.
         let mut strict_syncmer_anchors: Vec<SyncmerBucketId> = Vec::new();
         let mut run_syncmers: Vec<SyncmerBucketId> = Vec::new();
-        if is_3di {
-            let mut cur_literal_run: Vec<State3Di> = Vec::new();
-            for token in tokens {
-                let tok_min = token.quantifier.min_usize();
-                let tok_max = token.quantifier.max_usize();
-                let (allowed_count, single_code) = count_allowed(&token.allowed);
-                if allowed_count == 1
-                    && tok_min == tok_max
-                    && let Some(code) = single_code
-                    && let Some(fixed_s) = State3Di::from_u8(code)
-                    && fixed_s != State3Di::Unknown
-                {
-                    cur_literal_run.extend(core::iter::repeat_n(fixed_s, tok_max));
+        let mut cur_run: Vec<G> = Vec::new();
+
+        for token in tokens {
+            let tok_min = token.quantifier.min_usize();
+            let tok_max = token.quantifier.max_usize();
+            if let Some(g) = map_group(&token.allowed) {
+                if tok_min == tok_max {
+                    cur_run.extend(core::iter::repeat_n(g, tok_max));
                 } else {
-                    if cur_literal_run.len() >= 7 {
-                        extract_strict_open_syncmers_3di(&cur_literal_run, &mut run_syncmers);
+                    // Variable-length single-group token: every match has >= `tok_min` copies of
+                    // `g` immediately following `cur_run`, and ends with >= `tok_min` copies of `g`.
+                    cur_run.extend(core::iter::repeat_n(g, tok_min));
+                    if cur_run.len() >= 7 {
+                        extract_run(&cur_run, &mut run_syncmers);
                         strict_syncmer_anchors.extend_from_slice(&run_syncmers);
                     }
-                    cur_literal_run.clear();
+                    cur_run.clear();
+                    cur_run.extend(core::iter::repeat_n(g, tok_min));
                 }
-            }
-            if cur_literal_run.len() >= 7 {
-                extract_strict_open_syncmers_3di(&cur_literal_run, &mut run_syncmers);
-                strict_syncmer_anchors.extend_from_slice(&run_syncmers);
-            }
-        } else {
-            let mut cur_literal_run: Vec<Residue> = Vec::new();
-            for token in tokens {
-                let tok_min = token.quantifier.min_usize();
-                let tok_max = token.quantifier.max_usize();
-                let (allowed_count, single_code) = count_allowed(&token.allowed);
-                if allowed_count == 1
-                    && tok_min == tok_max
-                    && let Some(code) = single_code
-                    && let Some(fixed_r) = Residue::from_u8(code)
-                {
-                    cur_literal_run.extend(core::iter::repeat_n(fixed_r, tok_max));
-                } else {
-                    if cur_literal_run.len() >= 7 {
-                        extract_strict_open_syncmers_residues(&cur_literal_run, &mut run_syncmers);
-                        strict_syncmer_anchors.extend_from_slice(&run_syncmers);
-                    }
-                    cur_literal_run.clear();
+            } else {
+                if cur_run.len() >= 7 {
+                    extract_run(&cur_run, &mut run_syncmers);
+                    strict_syncmer_anchors.extend_from_slice(&run_syncmers);
                 }
+                cur_run.clear();
             }
-            if cur_literal_run.len() >= 7 {
-                extract_strict_open_syncmers_residues(&cur_literal_run, &mut run_syncmers);
-                strict_syncmer_anchors.extend_from_slice(&run_syncmers);
-            }
+        }
+        if cur_run.len() >= 7 {
+            extract_run(&cur_run, &mut run_syncmers);
+            strict_syncmer_anchors.extend_from_slice(&run_syncmers);
         }
         strict_syncmer_anchors.sort_unstable();
         strict_syncmer_anchors.dedup();
         strict_syncmer_anchors
+    }
+
+    pub(super) fn extract_branch_strict_syncmers(
+        tokens: &[ParsedMotifToken],
+        is_3di: bool,
+    ) -> Vec<SyncmerBucketId> {
+        if is_3di {
+            Self::collect_strict_syncmers_from_group_runs(
+                tokens,
+                Self::unique_3di_group,
+                extract_strict_open_syncmers_3di_groups,
+            )
+        } else {
+            Self::collect_strict_syncmers_from_group_runs(
+                tokens,
+                Self::unique_murphy_group,
+                extract_strict_open_syncmers_murphy_groups,
+            )
+        }
     }
 
     pub(super) fn from_tokens(

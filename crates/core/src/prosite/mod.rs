@@ -7,8 +7,10 @@ use crate::biophysics::{
     quantize_pi_q_with_total, quantize_u8_sign_preserving, residue_charge_ph74,
 };
 use crate::packed::{packed_5bit_byte_len, unpack_3di_at, unpack_residue_at};
+use crate::search::kmer_prefilter::{MurphyGroup, Structural3DiGroup};
 use crate::search::syncmer::{
-    SyncmerBucketId, extract_strict_open_syncmers_3di, extract_strict_open_syncmers_residues,
+    SyncmerBucketId, extract_strict_open_syncmers_3di_groups,
+    extract_strict_open_syncmers_murphy_groups,
 };
 use crate::simd::{
     MASK_60BIT_12LANES, SmallClassCodes, TeddyAnchorMasks, decode_8_residues_swar,

@@ -330,10 +330,11 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         seq_len_bounds: Option<SeqLenInterval>,
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
-        let total_clusters = reader.index_view().num_clusters() as u64;
+        let index_view = reader.index_view();
+        let total_clusters = index_view.num_clusters() as u64;
         let mut current: Option<RoaringBitmap> = None;
         for &(pat, pol) in motif_preds {
-            if pat.strict_syncmer_anchors().is_empty() {
+            if !crate::prosite::pattern_uses_syncmer_shortlist_o1(&index_view, pat) {
                 let cands = current.as_ref().map_or(total_clusters, RoaringBitmap::len);
                 enforce_exact_motif_candidate_budget(cands, 0)?;
             }
@@ -430,19 +431,20 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         }
         if initial_delta_cands > 0 {
             let initial_singleton_cands = active_base.range_cardinality(multi_end_u32..=u32::MAX);
+            let reader = self.reader();
+            let index_view = reader.index_view();
             if initial_singleton_cands > 0
                 && spec.motif_preds.iter().any(|&(pat, pol)| {
                     matches!(pol, PredicatePolarity::Positive)
-                        && !pat.strict_syncmer_anchors().is_empty()
+                        && crate::prosite::pattern_uses_syncmer_shortlist_o1(&index_view, pat)
                 })
             {
-                let reader = self.reader();
                 let mut singletons =
                     RoaringBitmap::from_sorted_iter(active_base.range(multi_end_u32..=u32::MAX))
                         .unwrap_or_default();
                 for &(pat, pol) in spec.motif_preds {
                     if matches!(pol, PredicatePolarity::Positive)
-                        && !pat.strict_syncmer_anchors().is_empty()
+                        && crate::prosite::pattern_uses_syncmer_shortlist_o1(&index_view, pat)
                     {
                         singletons = reader.scan_centroid_seq_ids_prosite(pat, Some(&singletons));
                         if singletons.is_empty() {
@@ -465,13 +467,13 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         }
 
         let reader = self.reader();
-        let dense_threshold = (reader.index_view().num_clusters() / 4).max(4096) as u64;
+        let index_view = reader.index_view();
+        let dense_threshold = (index_view.num_clusters() / 4).max(4096) as u64;
         if (!spec.terminal_preds.is_empty()
             || spec.has_topology_sentinel_preds()
-            || spec
-                .motif_preds
-                .iter()
-                .any(|(pat, _)| pat.strict_syncmer_anchors().is_empty()))
+            || spec.motif_preds.iter().any(|(pat, _)| {
+                !crate::prosite::pattern_uses_syncmer_shortlist_o1(&index_view, pat)
+            }))
             && active_base.len() <= dense_threshold
         {
             return Ok(Stage1MotifOutcome::ContinueToMemberScan {
@@ -482,7 +484,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let mut pruned_bm: Option<RoaringBitmap> = None;
         for &(pat, pol) in spec.motif_preds {
             let cur_bm = pruned_bm.as_ref().unwrap_or(active_base.as_ref());
-            if pat.strict_syncmer_anchors().is_empty() {
+            if !crate::prosite::pattern_uses_syncmer_shortlist_o1(&index_view, pat) {
                 enforce_exact_motif_candidate_budget(cur_bm.len(), 0)?;
             }
             let hits = reader.scan_centroid_seq_ids_prosite(pat, Some(cur_bm));

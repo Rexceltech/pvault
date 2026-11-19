@@ -25,6 +25,9 @@ use crate::biophysics::{
     eval_terminal_biophysics_packed,
 };
 use crate::packed::{pack_3di_5bit, pack_residues_5bit};
+use crate::search::syncmer::{
+    SyncmerBucketId, extract_open_syncmers_3di, extract_open_syncmers_residues,
+};
 use crate::types::{
     ClusterBiophysZone, PolypeptideSlice, RawSeqBiophys, RawSeqEntry, Residue, SequenceTermini,
     State3Di, ZoneMatch, unpack_topology_tm,
@@ -600,6 +603,166 @@ proptest! {
     }
 
     #[test]
+    fn proptest_tier1a_murphy_and_3di_syncmer_anchor_soundness(
+        toks_1d in prop::collection::vec(
+            (
+                prop_oneof![
+                    Just("[LIVM]"),
+                    Just("[AG]"),
+                    Just("[ST]"),
+                    Just("[FYW]"),
+                    Just("[DENQ]"),
+                    Just("[DE]"),
+                    Just("[KRH]"),
+                    Just("[KR]"),
+                    Just("C"),
+                    Just("P"),
+                    Just("G"),
+                    Just("K"),
+                    Just("M"),
+                    Just("[LIVMF]"),
+                    Just("x"),
+                ],
+                prop_oneof![
+                    6 => Just((1u8, 1u8)),
+                    2 => Just((2u8, 2u8)),
+                    2 => Just((1u8, 3u8)),
+                    1 => Just((2u8, 4u8)),
+                    1 => Just((0u8, 2u8)),
+                ],
+            ),
+            7..=14,
+        ),
+        toks_3di in prop::collection::vec(
+            (
+                prop_oneof![
+                    Just("[ABC]"),
+                    Just("[DE]"),
+                    Just("[FG]"),
+                    Just("[HIJ]"),
+                    Just("[KLM]"),
+                    Just("[NO]"),
+                    Just("[PQ]"),
+                    Just("[RST]"),
+                    Just("[CD]"),
+                    Just("A"),
+                    Just("K"),
+                    Just("R"),
+                    Just("x"),
+                    Just("{DEFGHIJKLMNOPQRST}"),
+                ],
+                prop_oneof![
+                    6 => Just((1u8, 1u8)),
+                    2 => Just((2u8, 2u8)),
+                    2 => Just((1u8, 3u8)),
+                    1 => Just((2u8, 4u8)),
+                ],
+            ),
+            7..=12,
+        ),
+        rep_choices in prop::collection::vec(any::<u8>(), 1..=16),
+        res_choices in prop::collection::vec(any::<u8>(), 1..=32),
+        prefix_1d in arb_seq_1d(12),
+        suffix_1d in arb_seq_1d(12),
+        prefix_3di in prop::collection::vec(0u8..21, 0..=10),
+        suffix_3di in prop::collection::vec(0u8..21, 0..=10),
+    ) {
+        // 1D MurphyGroup single-group collapse + tok_min edge salvaging soundness
+        let pat_1d_str = toks_1d
+            .iter()
+            .map(|&(atom, (lo, hi))| {
+                if lo == 1 && hi == 1 {
+                    atom.to_owned()
+                } else if lo == hi {
+                    format!("{atom}({lo})")
+                } else {
+                    format!("{atom}({lo},{hi})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("-");
+        if let Ok(pat) = PrositePattern::compile(&pat_1d_str) {
+            let seq = synthesize_matching_seq(&pat, 0, &rep_choices, &res_choices, &prefix_1d, &suffix_1d);
+            let slice = PolypeptideSlice::full_length(&seq);
+            if pat.is_match(slice) {
+                let mut seq_syncmers: Vec<SyncmerBucketId> = Vec::new();
+                extract_open_syncmers_residues(&seq, &mut seq_syncmers);
+                for &anchor in pat.strict_syncmer_anchors() {
+                    prop_assert!(
+                        seq_syncmers.binary_search(&anchor).is_ok(),
+                        "1D syncmer anchor {:?} missing for '{}' on len={}",
+                        anchor,
+                        pat_1d_str,
+                        seq.len()
+                    );
+                }
+            }
+        }
+
+        // 3Di Structural3DiGroup single-group collapse (excluding Unknown) + tok_min soundness
+        let pat_3di_str = toks_3di
+            .iter()
+            .map(|&(atom, (lo, hi))| {
+                if lo == 1 && hi == 1 {
+                    atom.to_owned()
+                } else if lo == hi {
+                    format!("{atom}({lo})")
+                } else {
+                    format!("{atom}({lo},{hi})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("-");
+        let pat3 = PrositePattern::compile_3di(&pat_3di_str).expect("valid 3Di proptest pattern");
+        {
+            let b = &pat3.branches()[0];
+            let mut states: Vec<State3Di> = prefix_3di
+                .iter()
+                .filter_map(|&c| State3Di::from_u8(c))
+                .collect();
+            let mut r_cursor = 0usize;
+            for (t_idx, tok) in b.tokens.iter().enumerate() {
+                let lo = tok.quantifier.min_usize();
+                let hi = tok.quantifier.max_usize();
+                let span = hi - lo + 1;
+                let reps = lo + usize::from(rep_choices[t_idx % rep_choices.len()]) % span;
+                let allowed_codes: Vec<u8> = tok
+                    .allowed
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &ok)| ok && i < 21)
+                    .map(|(i, _)| u8::try_from(i).expect("code < 21"))
+                    .collect();
+                if allowed_codes.is_empty() {
+                    break;
+                }
+                for _ in 0..reps {
+                    let pick = allowed_codes
+                        [usize::from(res_choices[r_cursor % res_choices.len()]) % allowed_codes.len()];
+                    r_cursor += 1;
+                    if let Some(st) = State3Di::from_u8(pick) {
+                        states.push(st);
+                    }
+                }
+            }
+            states.extend(suffix_3di.iter().filter_map(|&c| State3Di::from_u8(c)));
+            if pat3.is_match_3di(&states) {
+                let mut seq_3di_syncmers: Vec<SyncmerBucketId> = Vec::new();
+                extract_open_syncmers_3di(&states, &mut seq_3di_syncmers);
+                for &anchor in pat3.strict_syncmer_anchors() {
+                    prop_assert!(
+                        seq_3di_syncmers.binary_search(&anchor).is_ok(),
+                        "3Di syncmer anchor {:?} missing for '{}' on len={}",
+                        anchor,
+                        pat_3di_str,
+                        states.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn proptest_biophysical_bounds_and_zone_envelope_soundness(
         branches in prop::collection::vec(arb_branch_1d(6, 5), 1..=4),
         branch_pick in 0usize..4,
@@ -860,4 +1023,65 @@ fn test_plan_review_adversarial_counterexamples_soundness() {
     // Sanity check unused import / helper coverage
     let _ = MotifQuantifier::EXACT_ONE;
     let _ = (TerminusKind::NTerm, TerminalMetricKind::Gravy);
+}
+
+#[test]
+fn test_tier1a_murphy_and_3di_syncmer_collapse_determinism() {
+    // Tier 1A: Single-MurphyGroup collapse, 3Di Structural3DiGroup collapse (excluding Unknown),
+    // and `tok_min` edge salvaging on variable quantifiers (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`).
+    let p53 = PrositePattern::compile("M-C-N-S-S-C-[MV]-G-G-M-N-R-R").expect("compile PS00348 p53");
+    assert!(
+        !p53.strict_syncmer_anchors().is_empty(),
+        "PS00348 p53 single-Murphy [MV] signature must yield strict syncmer anchors"
+    );
+    // Both 6-aa flanks are < 7 (0 anchors alone), while salvaging `tok_min = 1` from `[ST](1,3)`
+    // onto both flanks creates 7-mers with `[LIVM]-[LIVM]` (`hash = 0`) at `t = 2`, yielding 2 anchors.
+    let left_only = PrositePattern::compile("C-P-[LIVM]-[LIVM]-G-K").expect("compile left");
+    let right_only = PrositePattern::compile("P-[LIVM]-[LIVM]-G-K-C").expect("compile right");
+    assert!(left_only.strict_syncmer_anchors().is_empty());
+    assert!(right_only.strict_syncmer_anchors().is_empty());
+    let murphy_var =
+        PrositePattern::compile("C-P-[LIVM]-[LIVM]-G-K-[ST](1,3)-P-[LIVM]-[LIVM]-G-K-C")
+            .expect("compile variable");
+    assert_eq!(
+        murphy_var.strict_syncmer_anchors().len(),
+        2,
+        "tok_min edge salvaging on [ST](1,3) must salvage both left and right 7-mer open syncmers"
+    );
+    let murphy_mixed = PrositePattern::compile("[LIVMF]-G-K-S-T-C-P").expect("compile mixed");
+    assert!(
+        murphy_mixed.strict_syncmer_anchors().is_empty(),
+        "multi-Murphy [LIVMF] must NOT falsely collapse into a single Murphy group"
+    );
+    // 3Di single-group classes (`A..=T` -> S0..=S19): `[ABC]`=ExtBackward(0), `[DE]`=ExtMidBack(1),
+    // `[FG]`=ExtMidFwd(2), `[HIJ]`=ExtForward(3), `[KLM]`=HelixBackward(4), `[NO]`=HelixMidBack(5),
+    // `[PQ]`=HelixMidFwd(6), `[RST]`=HelixForward(7). Placing `[ABC]-[ABC]` (`hash = 0`) at `t = 2`
+    // guarantees an open syncmer; `x` (admits Unknown) and `[CD]` (multi-group) must break runs.
+    let three_di_ok =
+        PrositePattern::compile_3di("[DE]-[FG]-[ABC]-[ABC]-[HIJ]-[KLM]-[NO]").expect("3di ok");
+    assert_eq!(
+        three_di_ok.strict_syncmer_anchors().len(),
+        1,
+        "single-Structural3DiGroup 3Di classes must yield strict 3Di syncmer anchor"
+    );
+    let three_di_neg =
+        PrositePattern::compile_3di("[DE]-[FG]-{DEFGHIJKLMNOPQRST}-[ABC]-[HIJ]-[KLM]-[NO]")
+            .expect("3di negation");
+    assert_eq!(
+        three_di_neg.strict_syncmer_anchors(),
+        three_di_ok.strict_syncmer_anchors(),
+        "3Di negation leaving a single Structural3DiGroup must collapse identically"
+    );
+    let three_di_unk =
+        PrositePattern::compile_3di("[DE]-[FG]-[ABC]-x-[HIJ]-[KLM]-[NO]").expect("3di unk");
+    assert!(
+        three_di_unk.strict_syncmer_anchors().is_empty(),
+        "3Di wildcard 'x' (admitting Unknown) must break strict syncmer run"
+    );
+    let three_di_multi =
+        PrositePattern::compile_3di("[DE]-[FG]-[ABC]-[CD]-[HIJ]-[KLM]-[NO]").expect("3di multi");
+    assert!(
+        three_di_multi.strict_syncmer_anchors().is_empty(),
+        "3Di multi-group class [CD] must break strict syncmer run"
+    );
 }

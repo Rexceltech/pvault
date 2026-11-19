@@ -1,5 +1,5 @@
 use super::*;
-use pvault_core::search::extract_open_syncmers_residues;
+use pvault_core::search::{SyncmerBucketId, extract_open_syncmers_residues};
 use pvault_core::types::RawClusterMeta;
 
 #[test]
@@ -516,4 +516,63 @@ fn accumulate_multi_hit_runs_branchless_clamping_and_gen_wrap() {
     scratch.accumulate_multi_hit_runs(&heavy_runs);
     assert_eq!(scratch.score_at(7).ranking_key() & 0x7F, 127);
     assert!(scratch.score_at(7).meets_min_hits(2));
+}
+
+#[test]
+fn test_prosite_strict_anchors_selectivity_gate_envdb_thresholds() {
+    let mut sink = SyncmerIndexSink::new();
+    let b_heavy = SyncmerBucketId::new(100).expect("valid bucket");
+    let b_light = SyncmerBucketId::new(200).expect("valid bucket");
+    let b_empty = SyncmerBucketId::new(300).expect("valid bucket");
+
+    // Insert 4,000 clusters into b_heavy (words > 4,000) and 50 clusters into b_light.
+    for cid in 0..4_000u32 {
+        let mut buckets = vec![b_heavy];
+        if cid < 50 {
+            buckets.push(b_light);
+        }
+        sink.append_cluster(cid, 40, &buckets, None)
+            .expect("append cluster");
+    }
+    let bytes = sink
+        .build_single_shard_in_memory()
+        .expect("build single shard");
+    let view = SyncmerIndexView::from_validated(&bytes).expect("valid view");
+
+    // 1. Small vaults (< 65,536 clusters) never bail out.
+    assert!(prosite_strict_anchors_within_selectivity_gate(
+        view,
+        &[b_heavy],
+        10_000
+    ));
+    // 2. Large vault (70,000 clusters): 5% threshold = 3,500 words -> b_heavy (>4,000) bails out!
+    assert!(!prosite_strict_anchors_within_selectivity_gate(
+        view,
+        &[b_heavy],
+        70_000
+    ));
+    // 3. Large vault (70,000 clusters): b_light (~52 words <= 3,500) passes!
+    assert!(prosite_strict_anchors_within_selectivity_gate(
+        view,
+        &[b_light],
+        70_000
+    ));
+    // 4. Multi-anchor with 1 light + 1 heavy passes because min_words is ~52 <= 25%.
+    assert!(prosite_strict_anchors_within_selectivity_gate(
+        view,
+        &[b_heavy, b_light],
+        70_000
+    ));
+    // 5. Empty bucket always passes (instant 0-hit short-circuit regardless of vault size).
+    assert!(prosite_strict_anchors_within_selectivity_gate(
+        view,
+        &[b_empty],
+        200_000_000
+    ));
+    // 6. Empty anchor slice always returns false.
+    assert!(!prosite_strict_anchors_within_selectivity_gate(
+        view,
+        &[],
+        10_000
+    ));
 }

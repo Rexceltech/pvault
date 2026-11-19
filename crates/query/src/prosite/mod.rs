@@ -113,11 +113,35 @@ impl PrositeQueryExt for PrositePattern {
     }
 }
 
+/// $O(1)$ pre-scan check estimating whether every branch of `pattern` passes the syncmer
+/// postings-cardinality selectivity gate on `index` (`INV-MOTIF-SYNCMER-SELECTIVITY-BAILOUT-7`).
+#[inline]
+#[must_use]
+pub(crate) fn pattern_uses_syncmer_shortlist_o1(
+    index: &pvault_storage::format::PinnedIndexView<'_>,
+    pattern: &PrositePattern,
+) -> bool {
+    let Some(view) = index.syncmer_index() else {
+        return false;
+    };
+    let branches = pattern.branches();
+    let num_clusters = index.num_clusters();
+    !branches.is_empty()
+        && branches.iter().all(|b| {
+            pvault_storage::syncmer_index::prosite_strict_anchors_within_selectivity_gate(
+                view,
+                b.strict_syncmer_anchors(),
+                num_clusters,
+            )
+        })
+}
+
 /// Exact context-free `SyncmerIndex` prefilter for [`PrositePattern`]
 /// (supporting single-branch and multi-branch `(A|B)` PROSITE and ELM patterns).
 ///
 /// Returns `Some(sorted_cluster_indices)` when **every** branch of `pattern` has `>= 1`
-/// strict 7-mer Open Syncmer anchors (`strict_syncmer_anchors`). Returns `None` when any branch requires a full scan.
+/// strict 7-mer Open Syncmer anchors (`strict_syncmer_anchors`) passing the selectivity gate
+/// (`INV-MOTIF-SYNCMER-SELECTIVITY-BAILOUT-7`). Returns `None` when any branch requires a full scan.
 #[must_use]
 pub fn query_prosite_candidate_clusters(
     view: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
@@ -126,10 +150,15 @@ pub fn query_prosite_candidate_clusters(
     candidate_seqs: Option<&roaring::RoaringBitmap>,
 ) -> Option<Vec<usize>> {
     let branches = pattern.branches();
+    let num_clusters = index.num_clusters();
     if branches.is_empty()
-        || !branches
-            .iter()
-            .all(|b| !b.strict_syncmer_anchors().is_empty())
+        || !branches.iter().all(|b| {
+            pvault_storage::syncmer_index::prosite_strict_anchors_within_selectivity_gate(
+                view,
+                b.strict_syncmer_anchors(),
+                num_clusters,
+            )
+        })
     {
         return None;
     }
@@ -149,6 +178,13 @@ pub fn query_prosite_candidate_clusters(
     if branches.len() > 1 {
         all_candidates.sort_unstable();
         all_candidates.dedup();
+        if num_clusters >= pvault_storage::syncmer_index::PROSITE_SYNCMER_BAILOUT_MIN_CLUSTERS
+            && all_candidates.len()
+                > num_clusters
+                    / pvault_storage::syncmer_index::PROSITE_SYNCMER_POST_INTERSECT_MAX_DIVISOR
+        {
+            return None;
+        }
     }
     Some(all_candidates)
 }

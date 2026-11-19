@@ -619,6 +619,17 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             black_box(hits.len())
         });
     });
+    u30_scans.bench_function("uniref30_motif_scan_murphy_class_p53", |b| {
+        common::ensure_rayon_pool();
+        let reader = common::uniref30_reader();
+        let p53_pattern = PrositePattern::compile("M-C-N-S-S-C-[MV]-G-G-M-N-R-R")
+            .expect("compile ExPASy PS00348 p53 pattern");
+        let _ = reader.scan_centroids_prosite(black_box(&p53_pattern), None);
+        b.iter(|| {
+            let hits = reader.scan_centroids_prosite(black_box(&p53_pattern), None);
+            black_box(hits.len())
+        });
+    });
     u30_scans.bench_function("uniref30_motif_scan_terminal_kdel", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();

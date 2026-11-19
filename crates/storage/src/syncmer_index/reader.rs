@@ -1524,12 +1524,68 @@ fn evaluate_prosite_strict_anchor_shard(
     }
 }
 
+/// Minimum cluster count (`65,536` = 1 full syncmer shard) before applying the random-access
+/// postings-cardinality bailout in [`query_prosite_strict_anchor_clusters`]. Smaller vaults
+/// (such as Pfam-A seed and unit tests) stay page-cache-resident and always run exact intersection.
+pub const PROSITE_SYNCMER_BAILOUT_MIN_CLUSTERS: usize = 65_536;
+
+/// Single-anchor $O(1)$ pre-scan bailout divisor (`5%` = `1/20` of `num_clusters`): when a
+/// PROSITE branch has only `1` strict syncmer anchor and its bucket word slice exceeds `5%`
+/// of `num_clusters` on a large vault (`>= 65,536` clusters), random-accessing `CentroidArena`
+/// touches `> 71%` of 4 KiB pages and loses to a sequential scan (`INV-MOTIF-SYNCMER-SELECTIVITY-BAILOUT-7`).
+pub const PROSITE_SYNCMER_SINGLE_ANCHOR_MAX_DIVISOR: usize = 20;
+
+/// Multi-anchor (`>= 2` anchors) $O(1)$ pre-scan bailout divisor (`25%` = `1/4` of `num_clusters`):
+/// if even the smallest anchor bucket exceeds `25%` of `num_clusters`, skip shard intersection.
+pub const PROSITE_SYNCMER_MULTI_ANCHOR_MIN_BUCKET_DIVISOR: usize = 4;
+
+/// Post-intersection / post-union candidate bailout divisor (`6.25%` = `1/16` of `num_clusters`):
+/// if the surviving candidate cluster count still exceeds `6.25%` of `num_clusters` on a large
+/// vault (`>= 65,536` clusters), bail out to sequential scanning to avoid random 4 KiB page faults
+/// on multi-tens-of-GB `CentroidArena` corpora (`UniRef30` / `ColabFold` `EnvDB`).
+pub const PROSITE_SYNCMER_POST_INTERSECT_MAX_DIVISOR: usize = 16;
+
+/// $O(1)$ pre-scan check estimating whether `strict_anchors` passes the postings-cardinality
+/// selectivity gate on `view` (`num_clusters` clusters) (`INV-MOTIF-SYNCMER-SELECTIVITY-BAILOUT-7`).
+#[inline]
+#[must_use]
+pub fn prosite_strict_anchors_within_selectivity_gate(
+    view: SyncmerIndexView<'_>,
+    strict_anchors: &[SyncmerBucketId],
+    num_clusters: usize,
+) -> bool {
+    if strict_anchors.is_empty() || view.shards().is_empty() {
+        return false;
+    }
+    let min_words = strict_anchors
+        .iter()
+        .map(|&b| view.bucket_words(b).len())
+        .min()
+        .unwrap_or(0);
+    if min_words == 0 {
+        return true;
+    }
+    if num_clusters >= PROSITE_SYNCMER_BAILOUT_MIN_CLUSTERS {
+        let max_words = if strict_anchors.len() == 1 {
+            num_clusters / PROSITE_SYNCMER_SINGLE_ANCHOR_MAX_DIVISOR
+        } else {
+            num_clusters / PROSITE_SYNCMER_MULTI_ANCHOR_MIN_BUCKET_DIVISOR
+        };
+        if min_words > max_words {
+            return false;
+        }
+    }
+    true
+}
+
 /// Exact context-free `SyncmerIndex` intersection prefilter for PROSITE patterns that contain
 /// `>= 1` strictly context-free (`t = 2`) Open Syncmer anchors.
 ///
 /// Scans only shards with `max_centroid_len >= pattern_min_len` that contain **all** `strict_anchors`
 /// (with zero upper centroid length bound and zero `SYNCMER_SHORTLIST_GATE` truncation), returning
-/// candidate cluster indices in strictly ascending order.
+/// candidate cluster indices in strictly ascending order — or `None` when the postings-cardinality
+/// selectivity gate (`INV-MOTIF-SYNCMER-SELECTIVITY-BAILOUT-7`) advises falling back to a
+/// sequential scan on large vaults (`>= 65,536` clusters).
 #[must_use]
 pub fn query_prosite_strict_anchor_clusters(
     view: SyncmerIndexView<'_>,
@@ -1539,7 +1595,8 @@ pub fn query_prosite_strict_anchor_clusters(
     candidate_seqs: Option<&roaring::RoaringBitmap>,
 ) -> Option<Vec<usize>> {
     let num_shards = view.shards().len();
-    if strict_anchors.is_empty() || num_shards == 0 {
+    let num_clusters = index.num_clusters();
+    if !prosite_strict_anchors_within_selectivity_gate(view, strict_anchors, num_clusters) {
         return None;
     }
     for &b in strict_anchors {
@@ -1547,8 +1604,7 @@ pub fn query_prosite_strict_anchor_clusters(
             return Some(Vec::new());
         }
     }
-    let presliced =
-        preslice_bucket_runs_by_shard(view, strict_anchors, num_shards, index.num_clusters());
+    let presliced = preslice_bucket_runs_by_shard(view, strict_anchors, num_shards, num_clusters);
     if presliced.is_empty() {
         return Some(Vec::new());
     }
@@ -1584,6 +1640,12 @@ pub fn query_prosite_strict_anchor_clusters(
             a.append(&mut b);
             a
         });
+
+    if num_clusters >= PROSITE_SYNCMER_BAILOUT_MIN_CLUSTERS
+        && candidates.len() > num_clusters / PROSITE_SYNCMER_POST_INTERSECT_MAX_DIVISOR
+    {
+        return None;
+    }
 
     Some(candidates)
 }

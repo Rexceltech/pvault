@@ -197,8 +197,14 @@ impl Rolling2MerWindow {
 
     #[inline]
     pub fn push(&mut self, res: Residue) -> Option<SyncmerWindowOutcome> {
-        let grp = u32::from(MurphyGroup::from_residue(res).as_u16());
-        let bits = ((self.bits << 3) | grp) & Self::MASK;
+        self.push_group(MurphyGroup::from_residue(res))
+    }
+
+    /// Advances the rolling 7-group window by one 3-bit [`MurphyGroup`] (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`).
+    #[inline]
+    pub fn push_group(&mut self, grp: MurphyGroup) -> Option<SyncmerWindowOutcome> {
+        let grp_bits = u32::from(grp.as_u16());
+        let bits = ((self.bits << 3) | grp_bits) & Self::MASK;
         self.bits = bits;
         let h_new = LUT_2MER_HASH[(bits & 0x3F) as usize];
         self.hashes = [
@@ -338,6 +344,29 @@ pub fn extract_strict_open_syncmers_residues(residues: &[Residue], out: &mut Vec
     out.dedup();
 }
 
+/// Extracts strictly context-free (`t = 2`) Open Syncmer buckets directly from a contiguous
+/// `&[MurphyGroup]` sequence, **omitting** the whole-sequence `best_fallback`
+/// (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`).
+pub fn extract_strict_open_syncmers_murphy_groups(
+    groups: &[MurphyGroup],
+    out: &mut Vec<SyncmerBucketId>,
+) {
+    out.clear();
+    if groups.len() < Rolling2MerWindow::WINDOW {
+        return;
+    }
+    let mut roller = Rolling2MerWindow::new();
+    for &grp in groups {
+        if let Some(outcome) = roller.push_group(grp)
+            && let Some(b) = outcome.selected_bucket()
+        {
+            out.push(b);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
 // ============================================================================
 // State3Di Structural Open Syncmer Extraction (`P3dSectionKind::Syncmer3DiIndex`)
 // ============================================================================
@@ -372,8 +401,15 @@ impl Rolling3Di2MerWindow {
             self.primed = 0;
             return None;
         }
-        let grp = u32::from(Structural3DiGroup::code_u16(state));
-        let bits = ((self.bits << 3) | grp) & Self::MASK;
+        self.push_group(Structural3DiGroup::from_state3di(state))
+    }
+
+    /// Advances the rolling 7-group 3Di window by one non-`Unknown` [`Structural3DiGroup`]
+    /// (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`).
+    #[inline]
+    pub fn push_group(&mut self, grp: Structural3DiGroup) -> Option<SyncmerWindowOutcome> {
+        let grp_bits = u32::from(grp as u16);
+        let bits = ((self.bits << 3) | grp_bits) & Self::MASK;
         self.bits = bits;
         let h_new = LUT_2MER_HASH[(bits & 0x3F) as usize];
         self.hashes = [
@@ -474,6 +510,29 @@ pub fn extract_strict_open_syncmers_3di(states_3di: &[State3Di], out: &mut Vec<S
     let mut roller = Rolling3Di2MerWindow::new();
     for &st in states_3di {
         if let Some(outcome) = roller.push(st)
+            && let Some(b) = outcome.selected_bucket()
+        {
+            out.push(b);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// Extracts strictly context-free (`t = 2`) Open Syncmer buckets directly from a contiguous
+/// `&[Structural3DiGroup]` sequence (non-`Unknown`), **omitting** `best_fallback`
+/// (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`).
+pub fn extract_strict_open_syncmers_3di_groups(
+    groups: &[Structural3DiGroup],
+    out: &mut Vec<SyncmerBucketId>,
+) {
+    out.clear();
+    if groups.len() < Rolling3Di2MerWindow::WINDOW {
+        return;
+    }
+    let mut roller = Rolling3Di2MerWindow::new();
+    for &grp in groups {
+        if let Some(outcome) = roller.push_group(grp)
             && let Some(b) = outcome.selected_bucket()
         {
             out.push(b);

@@ -440,7 +440,22 @@ fn test_prosite_strict_syncmer_anchor_prefilter_and_parallel_scan() -> anyhow::R
     let anchored_ids: Vec<u32> = anchored_bm.iter().collect();
     assert_eq!(anchored_ids, vec![0, 1, 3]);
 
-    // Degenerate motif without >=7-residue literal run falls back to parallel 64K-cluster chunked SWAR scan
+    // Single-Murphy-collapsed 16-residue motif (no literal 7-mer run) triggers Stage 0 strict syncmer prefilter
+    let murphy_pat = PrositePattern::compile(
+        "[AG]-C-[DENQ]-[DENQ]-[FYW]-[AG]-[KRH]-[LIVM]-[KRH]-[LIVM]-[LIVM]-[DENQ]-P-[DENQ]-[KRH]-[ST]",
+    )?;
+    assert_eq!(
+        murphy_pat.strict_syncmer_anchors(),
+        anchored_pat.strict_syncmer_anchors(),
+        "single-Murphy class motif must produce the exact same strict syncmer anchors as its literal member"
+    );
+    let murphy_ids: Vec<u32> = reader
+        .scan_centroids_prosite(&murphy_pat, None)
+        .iter()
+        .collect();
+    assert_eq!(murphy_ids, vec![0, 1, 3]);
+
+    // Degenerate motif without >=7-residue single-Murphy run falls back to parallel 64K-cluster chunked SWAR scan
     let degen_pat = PrositePattern::compile("[AC]-x(2)-E-F-G-[HI]")?;
     assert!(degen_pat.strict_syncmer_anchors().is_empty());
     let degen_bm = reader.scan_centroids_prosite(&degen_pat, None);

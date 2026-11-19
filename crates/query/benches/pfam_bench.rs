@@ -463,6 +463,17 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             });
         });
 
+        c.bench_function("pfam_seed_motif_scan_murphy_class_p53", |b| {
+            common::ensure_rayon_pool();
+            let seed_reader = common::pfam_seed_reader();
+            let pattern = PrositePattern::compile("M-C-N-S-S-C-[MV]-G-G-M-N-R-R")
+                .expect("compile ExPASy PS00348 p53 pattern");
+            b.iter(|| {
+                let hits = seed_reader.scan_centroids_prosite(black_box(&pattern), None);
+                black_box(hits.len())
+            });
+        });
+
         c.bench_function("pfam_seed_4tier_where_motif_hydrophobic_tm_page50", |b| {
             common::ensure_rayon_pool();
             let seed_svc = common::pfam_seed_service_plain();
