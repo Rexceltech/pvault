@@ -378,7 +378,10 @@ pub(super) fn evaluate_mature_buffer_and_boundary_caps(
         super::super::chain_eval::evaluate_mature_buffer_and_boundary_caps_with_crop(
             full_slice,
             intent,
-            pi_3d,
+            super::super::surface_and_rescue::ChainPropka3dSlice {
+                pi_3d,
+                curve_3d: None,
+            },
             &soluble_core_crop,
             None,
         );

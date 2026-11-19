@@ -20,11 +20,14 @@ use pvault_3d::{
     PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_long_range_ca_contact_mask,
 };
 use pvault_core::biophysics::{
-    AaComposition, ConstructCompartmentIntent, IsoelectricRiskTier, ProtectedCoreAnchor,
-    SolubleCoreCropDto, TopologySpanDto, TopologySpanKind, evaluate_cleavage_and_mature_profile,
+    AaComposition, ConstructCompartmentIntent, IsoelectricRiskTier, NDegronStabilityTier,
+    ProtectedCoreAnchor, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
+    classify_ecoli_exposed_n_terminus, classify_eukaryotic_exposed_n_terminus,
+    evaluate_cleavage_and_mature_profile,
 };
-use pvault_core::types::{CentroidCol0, PolypeptideSlice, Residue};
+use pvault_core::types::{CentroidCol0, ConstructSpan1, PolypeptideSlice, Residue};
 use pvault_query::reader::CladeConservationProfile;
+use std::borrow::Cow;
 
 const MIN_TRIM_PER_TERMINUS_AA: u16 = 15;
 const MIN_FOLDED_CORE_AA: usize = 30;
@@ -48,11 +51,58 @@ pub(super) struct FourLayerCropInput<'a> {
 }
 
 struct BioTargetWindow {
-    bio_s: u16,
-    bio_e: u16,
+    bio_span: ConstructSpan1,
     bio_s0: usize,
     bio_e0: usize,
-    has_1d_terminal_idr: bool,
+    has_1d_nterm_idr: bool,
+    has_1d_cterm_idr: bool,
+}
+
+impl BioTargetWindow {
+    #[inline]
+    const fn has_1d_terminal_idr(&self) -> bool {
+        self.has_1d_nterm_idr || self.has_1d_cterm_idr
+    }
+}
+
+struct AnchorMasks {
+    combined: Vec<bool>,
+    three_d_only: Vec<bool>,
+    msa_only: Option<Vec<bool>>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TerminusCropRejection {
+    MsaConservedMotifAnchor { span: ConstructSpan1 },
+    Moderate3dConfidenceOverhang,
+    CoreAnchorWithinMinTrim,
+}
+
+impl TerminusCropRejection {
+    #[inline]
+    const fn precedence(self) -> u8 {
+        match self {
+            Self::MsaConservedMotifAnchor { .. } => 3,
+            Self::Moderate3dConfidenceOverhang => 2,
+            Self::CoreAnchorWithinMinTrim => 1,
+        }
+    }
+
+    fn into_abstention_reason(self) -> Cow<'static, str> {
+        match self {
+            Self::MsaConservedMotifAnchor { span } => Cow::Owned(format!(
+                "Candidate 1D terminal IDR contains an evolutionarily conserved MSA anchor (aa {}..={}); auto-cropping abstained to preserve putative functional motif.",
+                span.start_1based(),
+                span.end_1based(),
+            )),
+            Self::Moderate3dConfidenceOverhang => Cow::Borrowed(
+                "Candidate 1D terminal IDR retains moderate 3D structural confidence (< 70% mobile overhang residues); auto-cropping abstained.",
+            ),
+            Self::CoreAnchorWithinMinTrim => Cow::Borrowed(
+                "3D structural core anchors extend within < 15 aa of the construct terminus (after loop cushion); auto-cropping abstained.",
+            ),
+        }
+    }
 }
 
 fn subtract_spine_3d_structured_idrs(
@@ -82,7 +132,7 @@ fn subtract_spine_3d_structured_idrs(
 
 pub(super) fn resolve_4layer_3d_soluble_core_crop(
     input: &FourLayerCropInput<'_>,
-) -> (SolubleCoreCropDto, Option<&'static str>) {
+) -> (SolubleCoreCropDto, Option<Cow<'static, str>>) {
     let mut crop = input.base_crop.clone();
     let full_poly = input.construct_slice;
     let residues = full_poly.residues();
@@ -98,16 +148,16 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         return (crop, None);
     };
     let Some(p3d_ctx) = input.spine.pre_resolved_3d.as_ref() else {
-        let reason = (!crop.crop_applied && win.has_1d_terminal_idr).then_some(
+        let reason = (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
             "No linked .p3d 3D structure resolved; terminal IDR auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
-        );
+        ));
         return (crop, reason);
     };
     let quality = p3d_ctx.quality_track();
     if matches!(quality, PerResidue3dQuality::Unannotated) {
-        let reason = (!crop.crop_applied && win.has_1d_terminal_idr).then_some(
+        let reason = (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
             "Linked .p3d structure lacks per-residue pLDDT/B-factor mobility annotations; terminal IDR auto-cropping abstained.",
-        );
+        ));
         return (crop, reason);
     }
 
@@ -125,7 +175,7 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
     };
 
-    let is_anchored = build_4layer_anchor_mask(
+    let masks = build_4layer_anchor_masks(
         input,
         &crop,
         (p3d_ctx, proj),
@@ -133,18 +183,18 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         &win,
     );
     let Some((first_anchor0, last_anchor0)) =
-        find_anchored_core_bounds(&is_anchored, win.bio_s0, win.bio_e0)
+        find_anchored_core_bounds(&masks.combined, win.bio_s0, win.bio_e0)
     else {
-        let reason = (!crop.crop_applied && win.has_1d_terminal_idr).then_some(
+        let reason = (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
             "3D model lacks a >= 30 aa structured folded core; terminal IDR auto-cropping abstained.",
-        );
+        ));
         return (crop, reason);
     };
 
     if has_unmodeled_candidate_overhang(proj, &win, first_anchor0, last_anchor0) {
-        let reason = (!crop.crop_applied).then_some(
+        let reason = (!crop.crop_applied).then_some(Cow::Borrowed(
             "Candidate terminal overhang contains >= 10 unmodeled residues in the 3D template; auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
-        );
+        ));
         return (crop, reason);
     }
 
@@ -166,9 +216,16 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     );
 
     if n_trim.is_none() && c_trim.is_none() {
-        let reason = (!crop.crop_applied && win.has_1d_terminal_idr).then_some(
-            "Candidate 1D terminal IDR segment retains structured 3D confidence or < 15 aa net trim; auto-cropping abstained.",
-        );
+        let reason = if !crop.crop_applied && win.has_1d_terminal_idr() {
+            Some(resolve_no_trim_abstention_reason(
+                &win,
+                &masks,
+                first_anchor0,
+                last_anchor0,
+            ))
+        } else {
+            None
+        };
         return (crop, reason);
     }
 
@@ -207,39 +264,51 @@ fn resolve_bio_target_window(
     } else {
         rec_end.min(seq_len_u16)
     };
-    if bio_e < bio_s {
-        return None;
-    }
-    let bio_s0 = usize::from(bio_s - 1).min(residues.len());
-    let bio_e0 = usize::from(bio_e).min(residues.len());
+    let bio_span = ConstructSpan1::from_raw_1based(bio_s, bio_e)?;
+    let bio_s0 = usize::from(bio_span.start_1based() - 1).min(residues.len());
+    let bio_e0 = usize::from(bio_span.end_1based()).min(residues.len());
     if bio_e0.saturating_sub(bio_s0) < MIN_FOLDED_CORE_AA + usize::from(MIN_TRIM_PER_TERMINUS_AA) {
         return None;
     }
-    let has_1d_terminal_idr = has_terminal_1d_idr_candidate(&crop.topology_spans, bio_s, bio_e);
+    let (has_1d_nterm_idr, has_1d_cterm_idr) =
+        detect_terminal_1d_idr_candidates(&crop.topology_spans, bio_span);
     Some(BioTargetWindow {
-        bio_s,
-        bio_e,
+        bio_span,
         bio_s0,
         bio_e0,
-        has_1d_terminal_idr,
+        has_1d_nterm_idr,
+        has_1d_cterm_idr,
     })
 }
 
-fn has_terminal_1d_idr_candidate(spans: &[TopologySpanDto], bio_s: u16, bio_e: u16) -> bool {
-    spans.iter().any(|sp| {
+fn detect_terminal_1d_idr_candidates(
+    spans: &[TopologySpanDto],
+    bio_span: ConstructSpan1,
+) -> (bool, bool) {
+    let bio_s = bio_span.start_1based();
+    let bio_e = bio_span.end_1based();
+    let mut has_n = false;
+    let mut has_c = false;
+    for sp in spans {
         if sp.kind != TopologySpanKind::LowComplexityIdr {
-            return false;
+            continue;
         }
         let s = sp.span.start_1based().max(bio_s);
         let e = sp.span.end_1based().min(bio_e);
         if e < s || e - s + 1 < MIN_TRIM_PER_TERMINUS_AA {
-            return false;
+            continue;
         }
-        s <= bio_s.saturating_add(8) || e.saturating_add(8) >= bio_e
-    })
+        if s <= bio_s.saturating_add(8) {
+            has_n = true;
+        }
+        if e.saturating_add(8) >= bio_e {
+            has_c = true;
+        }
+    }
+    (has_n, has_c)
 }
 
-fn build_4layer_anchor_mask(
+fn build_4layer_anchor_masks(
     input: &FourLayerCropInput<'_>,
     crop: &SolubleCoreCropDto,
     (p3d_ctx, proj): (
@@ -248,23 +317,186 @@ fn build_4layer_anchor_mask(
     ),
     (quality, exp_z): (PerResidue3dQuality<'_>, Option<&[f32]>),
     win: &BioTargetWindow,
-) -> Vec<bool> {
+) -> AnchorMasks {
     let seq_len = input.construct_slice.len();
-    let mut is_anchored = vec![false; seq_len];
+    let mut three_d_only = vec![false; seq_len];
     let atoms0 = &p3d_ctx.atoms0;
     let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
 
-    mark_globular_structured_atom_runs(atoms0.len(), quality, exp_z, proj, &mut is_anchored);
+    mark_globular_structured_atom_runs(atoms0.len(), quality, exp_z, proj, &mut three_d_only);
     let lr_atom_mask = compute_long_range_ca_contact_mask(atoms0, gap_runs, quality, 12, 8.0);
-    proj.project_atom_mask_to_construct(&lr_atom_mask, &mut is_anchored);
+    proj.project_atom_mask_to_construct(&lr_atom_mask, &mut three_d_only);
 
-    mark_cofactor_topology_and_interface_anchors(input, crop, p3d_ctx, proj, &mut is_anchored);
+    mark_cofactor_topology_and_interface_anchors(input, crop, p3d_ctx, proj, &mut three_d_only);
     if let (Some(clade), Some(cols)) = (input.clade_profile, input.aligned_query_cols)
         && clade.neff >= MIN_MSA_ANCHOR_NEFF
     {
-        mark_msa_conserved_islands(clade, cols, win, &mut is_anchored);
+        let mut msa_only = vec![false; seq_len];
+        mark_msa_conserved_islands(clade, cols, win, &mut msa_only);
+        let combined = three_d_only
+            .iter()
+            .zip(msa_only.iter())
+            .map(|(&a, &b)| a || b)
+            .collect();
+        AnchorMasks {
+            combined,
+            three_d_only,
+            msa_only: Some(msa_only),
+        }
+    } else {
+        AnchorMasks {
+            combined: three_d_only.clone(),
+            three_d_only,
+            msa_only: None,
+        }
     }
-    is_anchored
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Construct residue indices are validated <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
+)]
+fn find_outermost_msa_island_span(
+    msa_only: &[bool],
+    range_s0: usize,
+    range_e0: usize,
+    from_c_terminus: bool,
+) -> Option<ConstructSpan1> {
+    let hi = range_e0.min(msa_only.len());
+    if range_s0 >= hi {
+        return None;
+    }
+    let slice = &msa_only[range_s0..hi];
+    let (island_s0, island_e0) = if from_c_terminus {
+        let last_rel = slice.iter().rposition(|&b| b)?;
+        let mut first_rel = last_rel;
+        while first_rel > 0 && slice[first_rel - 1] {
+            first_rel -= 1;
+        }
+        (range_s0 + first_rel, range_s0 + last_rel + 1)
+    } else {
+        let first_rel = slice.iter().position(|&b| b)?;
+        let mut last_rel = first_rel;
+        while last_rel + 1 < slice.len() && slice[last_rel + 1] {
+            last_rel += 1;
+        }
+        (range_s0 + first_rel, range_s0 + last_rel + 1)
+    };
+    ConstructSpan1::from_raw_1based((island_s0 + 1) as u16, island_e0 as u16)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "first_anchor0 < construct length <= u16::MAX"
+)]
+fn classify_nterm_rejection(
+    win: &BioTargetWindow,
+    masks: &AnchorMasks,
+    bounds_3d: Option<(usize, usize)>,
+    first_anchor0: usize,
+) -> TerminusCropRejection {
+    if let Some(ref msa_only) = masks.msa_only {
+        let min_needed = usize::from(MIN_LOOP_CUSHION_AA) + usize::from(MIN_TRIM_PER_TERMINUS_AA);
+        let msa_span = match bounds_3d {
+            Some((first_3d, _))
+                if first_anchor0 < first_3d
+                    && first_3d.saturating_sub(win.bio_s0) >= min_needed =>
+            {
+                find_outermost_msa_island_span(msa_only, win.bio_s0, first_3d, false)
+            }
+            None => find_outermost_msa_island_span(msa_only, win.bio_s0, win.bio_e0, false),
+            _ => None,
+        };
+        if let Some(span) = msa_span {
+            return TerminusCropRejection::MsaConservedMotifAnchor { span };
+        }
+    }
+    let first_anchor_1b = (first_anchor0 + 1) as u16;
+    let min_cand = win
+        .bio_span
+        .start_1based()
+        .saturating_add(MIN_TRIM_PER_TERMINUS_AA);
+    let max_cand_by_cushion = first_anchor_1b.saturating_sub(MIN_LOOP_CUSHION_AA);
+    if min_cand <= max_cand_by_cushion {
+        TerminusCropRejection::Moderate3dConfidenceOverhang
+    } else {
+        TerminusCropRejection::CoreAnchorWithinMinTrim
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "last_anchor0 < construct length <= u16::MAX"
+)]
+fn classify_cterm_rejection(
+    win: &BioTargetWindow,
+    masks: &AnchorMasks,
+    bounds_3d: Option<(usize, usize)>,
+    last_anchor0: usize,
+) -> TerminusCropRejection {
+    if let Some(ref msa_only) = masks.msa_only {
+        let min_needed = usize::from(MIN_LOOP_CUSHION_AA) + usize::from(MIN_TRIM_PER_TERMINUS_AA);
+        let msa_span = match bounds_3d {
+            Some((_, last_3d))
+                if last_anchor0 > last_3d
+                    && win.bio_e0.saturating_sub(last_3d + 1) >= min_needed =>
+            {
+                find_outermost_msa_island_span(msa_only, last_3d + 1, win.bio_e0, true)
+            }
+            None => find_outermost_msa_island_span(msa_only, win.bio_s0, win.bio_e0, true),
+            _ => None,
+        };
+        if let Some(span) = msa_span {
+            return TerminusCropRejection::MsaConservedMotifAnchor { span };
+        }
+    }
+    let last_anchor_1b = (last_anchor0 + 1) as u16;
+    let max_cand = win
+        .bio_span
+        .end_1based()
+        .checked_sub(MIN_TRIM_PER_TERMINUS_AA);
+    let min_cand_by_cushion = last_anchor_1b.saturating_add(MIN_LOOP_CUSHION_AA);
+    if max_cand.is_some_and(|mc| min_cand_by_cushion <= mc) {
+        TerminusCropRejection::Moderate3dConfidenceOverhang
+    } else {
+        TerminusCropRejection::CoreAnchorWithinMinTrim
+    }
+}
+
+fn resolve_no_trim_abstention_reason(
+    win: &BioTargetWindow,
+    masks: &AnchorMasks,
+    first_anchor0: usize,
+    last_anchor0: usize,
+) -> Cow<'static, str> {
+    let bounds_3d = find_anchored_core_bounds(&masks.three_d_only, win.bio_s0, win.bio_e0);
+    let n_rej = win
+        .has_1d_nterm_idr
+        .then(|| classify_nterm_rejection(win, masks, bounds_3d, first_anchor0));
+    let c_rej = win
+        .has_1d_cterm_idr
+        .then(|| classify_cterm_rejection(win, masks, bounds_3d, last_anchor0));
+    let chosen = match (n_rej, c_rej) {
+        (Some(n), Some(c)) => {
+            if c.precedence() > n.precedence() {
+                c
+            } else {
+                n
+            }
+        }
+        (Some(n), None) => n,
+        (None, Some(c)) => c,
+        (None, None) => {
+            let n = classify_nterm_rejection(win, masks, bounds_3d, first_anchor0);
+            let c = classify_cterm_rejection(win, masks, bounds_3d, last_anchor0);
+            if c.precedence() > n.precedence() {
+                c
+            } else {
+                n
+            }
+        }
+    };
+    chosen.into_abstention_reason()
 }
 
 fn mark_globular_structured_atom_runs(
@@ -455,7 +687,10 @@ fn select_nterm_3d_crop_pos(
     first_anchor0: usize,
 ) -> Option<u16> {
     let first_anchor_1b = (first_anchor0 + 1) as u16;
-    let min_cand = win.bio_s.saturating_add(MIN_TRIM_PER_TERMINUS_AA);
+    let min_cand = win
+        .bio_span
+        .start_1based()
+        .saturating_add(MIN_TRIM_PER_TERMINUS_AA);
     let max_cand_by_cushion = first_anchor_1b.saturating_sub(MIN_LOOP_CUSHION_AA);
     if min_cand > max_cand_by_cushion {
         return None;
@@ -492,7 +727,10 @@ fn select_cterm_3d_crop_pos(
     last_anchor0: usize,
 ) -> Option<u16> {
     let last_anchor_1b = (last_anchor0 + 1) as u16;
-    let max_cand = win.bio_e.checked_sub(MIN_TRIM_PER_TERMINUS_AA)?;
+    let max_cand = win
+        .bio_span
+        .end_1based()
+        .checked_sub(MIN_TRIM_PER_TERMINUS_AA)?;
     let min_cand_by_cushion = last_anchor_1b.saturating_add(MIN_LOOP_CUSHION_AA);
     if min_cand_by_cushion > max_cand {
         return None;
@@ -516,27 +754,52 @@ fn select_cterm_3d_crop_pos(
     })
 }
 
-fn score_nterm_cut_candidate(residues: &[Residue], cand_1b: u16, nominal_1b: u16) -> u32 {
+/// Derives the N-terminal micro-snap `P1'` destabilization penalty directly from
+/// `pvault_core::biophysics::n_degron` (`INV-CROP-NDEGRON-SSOT-1`), penalizing
+/// prokaryotic/eukaryotic primary N-degrons (including eukaryotic `UBR1/2` Type-1 `His`)
+/// and reactive free N-terminal `Cys` identically at `100`.
+#[inline]
+const fn nterm_p1_prime_penalty(r1: Residue) -> u32 {
+    if matches!(r1, Residue::C) {
+        return 100;
+    }
+    if !r1.is_canonical() {
+        return 40;
+    }
+    let ecoli = classify_ecoli_exposed_n_terminus(r1).tier;
+    let euk = classify_eukaryotic_exposed_n_terminus(r1).tier;
+    if matches!(ecoli, NDegronStabilityTier::DestabilizingPrimary)
+        || matches!(euk, NDegronStabilityTier::DestabilizingPrimary)
+    {
+        100
+    } else if matches!(euk, NDegronStabilityTier::Gid4ProlineDegron) {
+        90
+    } else if matches!(
+        ecoli,
+        NDegronStabilityTier::DestabilizingSecondary | NDegronStabilityTier::DestabilizingTertiary
+    ) || matches!(
+        euk,
+        NDegronStabilityTier::DestabilizingSecondary | NDegronStabilityTier::DestabilizingTertiary
+    ) {
+        60
+    } else if matches!(r1, Residue::V | Residue::M) {
+        15
+    } else {
+        0
+    }
+}
+
+pub(crate) fn score_nterm_cut_candidate(
+    residues: &[Residue],
+    cand_1b: u16,
+    nominal_1b: u16,
+) -> u32 {
     let s0 = usize::from(cand_1b.saturating_sub(1));
     let Some(&r1) = residues.get(s0) else {
         return u32::MAX / 2;
     };
     let r2 = residues.get(s0 + 1).copied();
-    let mut penalty = match r1 {
-        Residue::Y
-        | Residue::F
-        | Residue::W
-        | Residue::I
-        | Residue::L
-        | Residue::K
-        | Residue::R
-        | Residue::C => 100u32,
-        Residue::P => 90,
-        Residue::N | Residue::Q | Residue::D | Residue::E => 60,
-        Residue::B | Residue::Z | Residue::J | Residue::U | Residue::O | Residue::X => 40,
-        Residue::V | Residue::M => 15,
-        Residue::A | Residue::G | Residue::H | Residue::S | Residue::T => 0,
-    };
+    let mut penalty = nterm_p1_prime_penalty(r1);
     if r2 == Some(Residue::P) {
         penalty += 80;
     }
@@ -618,7 +881,7 @@ fn apply_validated_3d_trims(
     if let Some(ns) = n_trim {
         crop.rationale.push(format!(
             "Trimmed 3D-disordered N-terminal overhang (aa {}..{}) with loop-cushioned micro-snap at {}{}",
-            win.bio_s,
+            win.bio_span.start_1based(),
             ns.saturating_sub(1),
             residues[usize::from(ns - 1)].to_char(),
             ns,
@@ -628,7 +891,7 @@ fn apply_validated_3d_trims(
         crop.rationale.push(format!(
             "Trimmed 3D-disordered C-terminal overhang (aa {}..{}) with loop-cushioned micro-snap at {}{}",
             ce.saturating_add(1),
-            win.bio_e,
+            win.bio_span.end_1based(),
             residues[usize::from(ce - 1)].to_char(),
             ce,
         ));

@@ -365,36 +365,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         all_cofactors
     }
 
-    pub(super) fn evaluate_complex_colysis_ph_diagnostics(
-        parsed_chains: &[ParsedFastaChain],
-        chains: &[ChainViabilityDto],
-        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
-    ) {
-        let _ = parsed_chains;
-        if chains.len() < 2 {
-            return;
-        }
-        let subunits: Vec<ComplexSubunitTitrationInput> = chains
-            .iter()
-            .map(|dto| {
-                ComplexSubunitTitrationInput::from_buffer_audit(
-                    usize::try_from(dto.chain_id).unwrap_or(0),
-                    dto.buffer_audit,
-                )
-            })
-            .collect();
-        let (message, remediation) = match evaluate_complex_colysis_ph_window(&subunits) {
+    fn build_complex_colysis_ph_diagnostic(
+        chains_len: usize,
+        subunits: &[ComplexSubunitTitrationInput],
+    ) -> ConstructDiagnosticItemDto {
+        let (message, remediation) = match evaluate_complex_colysis_ph_window(subunits) {
             ComplexPhWindowEvaluation::AllSafeAtPh74 => {
-                diagnostics.push(ConstructDiagnosticItemDto::for_complex(
+                return ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Pass,
                     ConstructDiagnosticCategory::BufferAndIsoelectric,
                     "COMPLEX_BUFFER_PH_PASS",
                     format!(
-                        "All {} complex subunits remain outside the pH 7.40 isoelectric precipitation zone (|7.40 - pI| > 0.50 and |Z| >= 1.50; compatible with HEPES pH 7.4 co-lysis).",
-                        chains.len()
+                        "All {chains_len} complex subunits remain outside the pH 7.40 isoelectric precipitation zone (|7.40 - pI| > 0.50 and |Z| >= 1.50; compatible with HEPES pH 7.4 co-lysis)."
                     ),
-                ));
-                return;
+                );
             }
             ComplexPhWindowEvaluation::JointSafeWindow {
                 ph_min,
@@ -406,9 +390,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 crashed_ph74_chains,
             } => (
                 format!(
-                    "{}/{} complex subunit(s) fall inside the pH 7.40 isoelectric precipitation zone (|pH - pI| <= 0.50 or |Z| < 1.50); joint complex-safe co-lysis window identified at pH {ph_min:.2}..{ph_max:.2} (optimal pH {optimal_ph:.2}, {recommended_buffer}, min subunit |Z| = {min_abs_charge:.2}).",
+                    "{}/{chains_len} complex subunit(s) fall inside the pH 7.40 isoelectric precipitation zone (|pH - pI| <= 0.50 or |Z| < 1.50); joint complex-safe co-lysis window identified at pH {ph_min:.2}..{ph_max:.2} (optimal pH {optimal_ph:.2}, {recommended_buffer}, min subunit |Z| = {min_abs_charge:.2}).",
                     crashed_ph74_chains.len(),
-                    chains.len(),
                 ),
                 format!(
                     "Co-lyse and purify complex at pH {optimal_ph:.2} using {recommended_buffer} (safe window pH {ph_min:.2}..{ph_max:.2}) with >= 150-300 mM NaCl."
@@ -419,24 +402,70 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 min_crashed_subunits,
             } => (
                 format!(
-                    "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {} subunits outside their isoelectric precipitation zones ({}/{} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
-                    chains.len(),
+                    "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} subunits outside their isoelectric precipitation zones ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
                     crashed_ph74_chains.len(),
-                    chains.len(),
                 ),
                 "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
                     .to_owned(),
             ),
         };
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Warning,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
-                "COMPLEX_BUFFER_PH_CONFLICT",
-                message,
-            )
-            .with_remediation(remediation),
-        );
+        ConstructDiagnosticItemDto::for_complex(
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            "COMPLEX_BUFFER_PH_CONFLICT",
+            message,
+        )
+        .with_remediation(remediation)
+    }
+
+    pub(super) fn evaluate_complex_colysis_ph_diagnostics(
+        parsed_chains: &[ParsedFastaChain],
+        chains: &[ChainViabilityDto],
+        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    ) {
+        let _ = parsed_chains;
+        if chains.len() < 2 {
+            return;
+        }
+        let raw_subunits: Vec<ComplexSubunitTitrationInput> = chains
+            .iter()
+            .map(|dto| {
+                ComplexSubunitTitrationInput::from_buffer_audit(
+                    usize::try_from(dto.chain_id).unwrap_or(0),
+                    dto.buffer_audit,
+                )
+            })
+            .collect();
+        let raw_diag = Self::build_complex_colysis_ph_diagnostic(chains.len(), &raw_subunits);
+
+        let any_cropped = chains.iter().any(|c| c.cropped_buffer_audit.is_some());
+        if !any_cropped {
+            diagnostics.push(raw_diag);
+            return;
+        }
+
+        let cropped_subunits: Vec<ComplexSubunitTitrationInput> = chains
+            .iter()
+            .map(|dto| {
+                ComplexSubunitTitrationInput::from_buffer_audit(
+                    usize::try_from(dto.chain_id).unwrap_or(0),
+                    dto.cropped_buffer_audit.unwrap_or(dto.buffer_audit),
+                )
+            })
+            .collect();
+        let cropped_diag =
+            Self::build_complex_colysis_ph_diagnostic(chains.len(), &cropped_subunits);
+
+        if raw_diag.code == cropped_diag.code
+            && raw_diag.severity == cropped_diag.severity
+            && raw_diag.message == cropped_diag.message
+            && raw_diag.remediation == cropped_diag.remediation
+        {
+            diagnostics.push(raw_diag.with_state(ConstructDiagnosticState::Both));
+        } else {
+            diagnostics.push(raw_diag.with_state(ConstructDiagnosticState::RawOnly));
+            diagnostics.push(cropped_diag.with_state(ConstructDiagnosticState::CroppedOnly));
+        }
     }
 
     pub(super) fn evaluate_stage5_pdb_novelty(

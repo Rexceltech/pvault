@@ -917,3 +917,30 @@ fn test_audit_inter_domain_linkers_with_optional_ca_handles_unmodeled_tag_overha
     assert_eq!(linkers[0].end_to_end_distance_a, Some(25.0));
     assert!(linkers[0].is_geometrically_strained);
 }
+
+#[test]
+fn test_attach_3d_titration_stores_exact_curve_interpolates_ph74_and_refreshes_escape_buffers() {
+    let seq = parse_seq("MKDDDDEEEEEAAKKKRRRRHHHHHHGGSSVVLLIIFFWW");
+    let mut buf = evaluate_isoelectric_buffer_audit(&seq);
+    assert_eq!(buf.charge_curve_3d_ph55_95, None);
+
+    // Exact custom 17-knot 3D curve that crosses near pH 7.40 (|Z(7.40)| < 1.50)
+    // while maintaining strong repulsion at pH 6.00 (+5.0) and pH 8.50 (-4.0).
+    let custom_curve: [f32; 17] = [
+        6.0, 5.5, 5.0, 4.5, 4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, -4.0, -4.5, -5.0, -5.5, -6.0,
+    ];
+    buf.attach_3d_titration(Some(7.50), Some(custom_curve));
+    assert_eq!(buf.isoelectric_point_3d, Some(7.50));
+    assert_eq!(buf.charge_curve_3d_ph55_95, Some(custom_curve));
+    // pH 7.40 is 0.6 of the way from knot 7 (pH 7.25, Z=+1.0) to knot 8 (pH 7.50, Z=0.0) -> +0.40
+    assert_eq!(buf.effective_charge_3d_ph74, Some(0.40));
+    assert!(buf.in_precipitation_zone);
+    assert_eq!(buf.recommended_acidic_buffer, Some("MES pH 6.0"));
+    assert_eq!(buf.recommended_basic_buffer, Some("EPPS pH 8.5"));
+
+    // Clearing pi_3d resets all 3D titration fields cleanly
+    buf.attach_3d_titration(None, Some(custom_curve));
+    assert_eq!(buf.isoelectric_point_3d, None);
+    assert_eq!(buf.effective_charge_3d_ph74, None);
+    assert_eq!(buf.charge_curve_3d_ph55_95, None);
+}

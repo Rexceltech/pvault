@@ -5,9 +5,12 @@ use super::{ChainEvolutionaryAnd3dExtras, ChainViabilityBuildParts, PrecomputedC
 use crate::diagnostics::{
     ChainDiagnosticsInput, build_single_chain_diagnostics, reconcile_two_slice_chain_diagnostics,
 };
-use crate::dto::{ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto};
+use crate::dto::{
+    ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
+};
 use crate::surface_and_rescue::{
-    Chain3dSurfaceAndContacts, RescueEval3dContext, evaluate_standalone_3d_rescue_without_cluster,
+    Chain3dSurfaceAndContacts, ChainPropka3dSlice, RescueEval3dContext,
+    evaluate_standalone_3d_rescue_without_cluster,
 };
 use crate::variants::{VariantSynthesisContext, synthesize_variant_panel_with_context};
 use pvault_core::biophysics::{
@@ -101,7 +104,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         input.query,
         &ChainEvoFinalizeMeta {
             is_multimer: input.is_multimer,
-            crop_abstention_reason: parts.crop_abstention_reason,
+            crop_abstention_reason: parts.crop_abstention_reason.as_deref(),
             centroid_residues: parts.centroid_residues,
             clade_profile: evo_3d.clade_profile.as_ref(),
             aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
@@ -121,7 +124,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
 pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
-    pi_3d: Option<f32>,
+    propka_3d: ChainPropka3dSlice,
     _soluble_core_crop: &SolubleCoreCropDto,
     reference_residues: Option<&[Residue]>,
 ) -> (
@@ -130,7 +133,7 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop(
     TerminalBoundaryCapAuditDto,
 ) {
     let (cleavage_profile, buffer_audit) =
-        evaluate_slice_post_cleavage_buffer_audit(construct_slice, intent, pi_3d);
+        evaluate_slice_post_cleavage_buffer_audit(construct_slice, intent, propka_3d);
     let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference(
         construct_slice,
         &cleavage_profile,
@@ -142,7 +145,7 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop(
 fn evaluate_slice_post_cleavage_buffer_audit(
     slice_poly: pvault_core::types::PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
-    pi_3d: Option<f32>,
+    propka_3d: ChainPropka3dSlice,
 ) -> (CleavageMatureProfileDto, IsoelectricBufferAuditDto) {
     let slice_residues = slice_poly.residues();
     let cleavage_profile = evaluate_cleavage_and_mature_profile(slice_poly, intent);
@@ -161,7 +164,7 @@ fn evaluate_slice_post_cleavage_buffer_audit(
         }
     };
     let mut buffer_audit = evaluate_isoelectric_buffer_audit(mature_slice);
-    buffer_audit.attach_3d_pi_for_residues(mature_slice, pi_3d);
+    buffer_audit.attach_3d_titration(propka_3d.pi_3d, propka_3d.curve_3d);
     (cleavage_profile, buffer_audit)
 }
 
@@ -181,10 +184,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
         evaluate_mature_buffer_and_boundary_caps_with_crop(
             construct_slice,
             intent,
-            evo_3d
-                .surface_audit
-                .as_ref()
-                .and_then(|s| s.isoelectric_point_3d),
+            evo_3d.raw_propka_3d,
             soluble_core_crop,
             centroid_residues,
         );
@@ -192,7 +192,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
         construct_slice,
         intent,
         soluble_core_crop,
-        evo_3d.cropped_pi_3d,
+        evo_3d.cropped_propka_3d,
     );
     (
         cleavage_profile,
@@ -206,7 +206,7 @@ fn evaluate_cropped_core_buffer_audit(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     soluble_core_crop: &SolubleCoreCropDto,
-    cropped_pi_3d: Option<f32>,
+    cropped_propka_3d: ChainPropka3dSlice,
 ) -> Option<IsoelectricBufferAuditDto> {
     if !soluble_core_crop.crop_applied {
         return None;
@@ -220,7 +220,7 @@ fn evaluate_cropped_core_buffer_audit(
     let (_, buf) = evaluate_slice_post_cleavage_buffer_audit(
         construct_slice.subslice(s0..e0)?,
         intent,
-        cropped_pi_3d,
+        cropped_propka_3d,
     );
     Some(buf)
 }
@@ -268,12 +268,46 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
         }
     });
     evo_3d.surface_audit = surf_ctx.surface_audit;
-    evo_3d.cropped_pi_3d = surf_ctx.cropped_pi_3d;
+    evo_3d.raw_propka_3d = surf_ctx.raw_propka_3d;
+    evo_3d.cropped_propka_3d = surf_ctx.cropped_propka_3d;
     evo_3d.raw_tail_exposed_free_cysteines = surf_ctx.raw_tail_exposed_free_cysteines;
     evo_3d.raw_tail_buried_free_cysteines_count = surf_ctx.raw_tail_buried_free_cysteines_count;
     evo_3d.exposed_3d_mask = surf_ctx.exposed_3d_mask;
     evo_3d.structured_3d_core_mask = surf_ctx.structured_3d_core_mask;
     evo_3d.hse_up_per_residue = surf_ctx.hse_up_per_residue;
+}
+
+/// Permanently merges raw-tail free cysteines onto `surface_audit` so `ChainViabilityDto::surface_audit`
+/// aligns with `MatureRaw` (`INV-SURFACE-RAW-SLICE-PARITY-1`), returning the unmerged cropped-core
+/// snapshot for cropped-slice diagnostic evaluation when tail cysteines were merged.
+fn merge_raw_tail_cysteines_and_snapshot_core(
+    surface_audit: &mut Option<ChainSurfaceAuditDto>,
+    raw_tail_exposed_free_cysteines: &[pvault_3d::ExposedFreeCysDto],
+    raw_tail_buried_free_cysteines_count: u16,
+) -> Option<ChainSurfaceAuditDto> {
+    if raw_tail_exposed_free_cysteines.is_empty() && raw_tail_buried_free_cysteines_count == 0 {
+        return None;
+    }
+    let core_surf = surface_audit.as_ref()?;
+    let cropped_core_snapshot = core_surf.clone();
+    let mut merged_surf = core_surf.clone();
+    merged_surf
+        .exposed_free_cysteines
+        .extend_from_slice(raw_tail_exposed_free_cysteines);
+    merged_surf
+        .exposed_free_cysteines
+        .sort_unstable_by_key(|c| c.residue_1based);
+    let tail_exp_u16 = u16::try_from(raw_tail_exposed_free_cysteines.len()).unwrap_or(u16::MAX);
+    merged_surf.exposed_free_cysteines_total_count = merged_surf
+        .exposed_free_cysteines_total_count
+        .max(u16::try_from(core_surf.exposed_free_cysteines.len()).unwrap_or(u16::MAX))
+        .saturating_add(tail_exp_u16);
+    merged_surf.exposed_free_cysteines.truncate(16);
+    merged_surf.buried_free_cysteines_count = merged_surf
+        .buried_free_cysteines_count
+        .saturating_add(raw_tail_buried_free_cysteines_count);
+    *surface_audit = Some(merged_surf);
+    Some(cropped_core_snapshot)
 }
 
 fn attach_variants_and_finalize_diagnostics(
@@ -285,6 +319,11 @@ fn attach_variants_and_finalize_diagnostics(
 ) -> Vec<ConstructDiagnosticItemDto> {
     let raw_residues = raw_slice.residues();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
+    let cropped_core_surface = merge_raw_tail_cysteines_and_snapshot_core(
+        &mut chain_dto.surface_audit,
+        evo_meta.raw_tail_exposed_free_cysteines,
+        evo_meta.raw_tail_buried_free_cysteines_count,
+    );
     chain_dto.recommended_variants =
         synthesize_variant_panel_with_context(&VariantSynthesisContext {
             header: &chain_dto.header,
@@ -307,8 +346,14 @@ fn attach_variants_and_finalize_diagnostics(
         nglyc_spans,
         quaternary_interface_mask,
     );
-    let cropped_diags_opt =
-        build_cropped_core_chain_diagnostics(chain_dto, raw_slice, query, evo_meta, nglyc_spans);
+    let cropped_diags_opt = build_cropped_core_chain_diagnostics(
+        chain_dto,
+        cropped_core_surface.as_ref(),
+        raw_slice,
+        query,
+        evo_meta,
+        nglyc_spans,
+    );
     let chain_diags = reconcile_two_slice_chain_diagnostics(raw_diags, cropped_diags_opt);
 
     let c_err = chain_diags
@@ -326,7 +371,7 @@ fn attach_variants_and_finalize_diagnostics(
 }
 
 fn build_mature_raw_chain_diagnostics(
-    chain_dto: &mut ChainViabilityDto,
+    chain_dto: &ChainViabilityDto,
     raw_residues: &[Residue],
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
@@ -346,33 +391,7 @@ fn build_mature_raw_chain_diagnostics(
     )
     .unwrap_or(u16::MAX);
 
-    let saved_surface = if (!evo_meta.raw_tail_exposed_free_cysteines.is_empty()
-        || evo_meta.raw_tail_buried_free_cysteines_count > 0)
-        && let Some(ref core_surf) = chain_dto.surface_audit
-    {
-        let mut merged_surf = core_surf.clone();
-        merged_surf
-            .exposed_free_cysteines
-            .extend_from_slice(evo_meta.raw_tail_exposed_free_cysteines);
-        merged_surf
-            .exposed_free_cysteines
-            .sort_unstable_by_key(|c| c.residue_1based);
-        let tail_exp_u16 =
-            u16::try_from(evo_meta.raw_tail_exposed_free_cysteines.len()).unwrap_or(u16::MAX);
-        merged_surf.exposed_free_cysteines_total_count = merged_surf
-            .exposed_free_cysteines_total_count
-            .max(u16::try_from(core_surf.exposed_free_cysteines.len()).unwrap_or(u16::MAX))
-            .saturating_add(tail_exp_u16);
-        merged_surf.exposed_free_cysteines.truncate(16);
-        merged_surf.buried_free_cysteines_count = merged_surf
-            .buried_free_cysteines_count
-            .saturating_add(evo_meta.raw_tail_buried_free_cysteines_count);
-        chain_dto.surface_audit.replace(merged_surf)
-    } else {
-        None
-    };
-
-    let raw_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: chain_dto,
         intent: query.intent,
         is_multimer: evo_meta.is_multimer,
@@ -384,12 +403,7 @@ fn build_mature_raw_chain_diagnostics(
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
         crop_abstention_reason: evo_meta.crop_abstention_reason,
         is_cropped_slice: false,
-    });
-
-    if let Some(restored) = saved_surface {
-        chain_dto.surface_audit = Some(restored);
-    }
-    raw_diags
+    })
 }
 
 #[expect(
@@ -398,6 +412,7 @@ fn build_mature_raw_chain_diagnostics(
 )]
 fn build_cropped_core_chain_diagnostics(
     chain_dto: &ChainViabilityDto,
+    cropped_core_surface: Option<&ChainSurfaceAuditDto>,
     raw_slice: PolypeptideSlice<'_>,
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
@@ -458,6 +473,7 @@ fn build_cropped_core_chain_diagnostics(
             boundary_cap: cropped_cap,
             chem: cropped_chem,
             motifs: &cropped_motifs,
+            surface_audit: cropped_core_surface,
         },
     );
     let post_sp_cys = count_cropped_post_sp_cysteines(raw_residues, &cropped_view);
@@ -530,6 +546,7 @@ struct CroppedChainViewArgs<'a> {
     boundary_cap: TerminalBoundaryCapAuditDto,
     chem: Vec<ChemicalDegradationSiteDto>,
     motifs: &'a [StructuredLiabilityMotif],
+    surface_audit: Option<&'a ChainSurfaceAuditDto>,
 }
 
 fn build_cropped_chain_viability_view(
@@ -544,6 +561,7 @@ fn build_cropped_chain_viability_view(
         boundary_cap: cropped_cap,
         chem: cropped_chem,
         motifs: cropped_motifs,
+        surface_audit: cropped_surface_audit,
     } = args;
     let crop = &base.soluble_core_crop;
     let rec_span = crop.recommended_span;
@@ -601,6 +619,9 @@ fn build_cropped_chain_viability_view(
     view.chemical_liabilities = cropped_chem;
     view.boundary_cap_audit = cropped_cap;
     view.soluble_core_crop = cropped_crop_dto;
+    if let Some(surf) = cropped_surface_audit {
+        view.surface_audit = Some(surf.clone());
+    }
     view.domains
         .retain(|dom| dom.span.start_1based() >= cs && dom.span.end_1based() <= ce);
     view.template_mutations

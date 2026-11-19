@@ -399,6 +399,34 @@ fn finalize_sorted_hotspots_and_sap_patches(
     total_count
 }
 
+fn record_sap_center_and_patch(
+    input: &HseSapInput<'_>,
+    (idx, pos1, up, sap_val): (usize, ModelAtomPos1, u8, f32),
+    (max_sap_8a, patches): (&mut f32, &mut Vec<SurfaceAggregationPatchDto<ModelAtom>>),
+) {
+    let excluded = is_mask_set(input.quaternary_interface_mask, idx)
+        || is_mask_set(input.topology_exclude_mask, idx);
+    if excluded || up > SURFACE_LIABILITY_HSE_UP_MAX {
+        return;
+    }
+    let Some(aa) = input
+        .residues
+        .and_then(|s| s.get(idx).copied())
+        .filter(|&r| pvault_core::is_sap_hydrophobic_patch_center(r))
+    else {
+        return;
+    };
+    *max_sap_8a = max_sap_8a.max(sap_val);
+    if sap_val >= SAP_8A_PATCH_THRESHOLD {
+        patches.push(SurfaceAggregationPatchDto {
+            residue_1based: pos1,
+            residue: aa.to_char(),
+            sap_8a: sap_val,
+            hse_up: up,
+        });
+    }
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Chain length n <= 65535 and sums <= 65535 * 255 = 16,711,425 < 2^24 are exact in IEEE-754 f32 mantissa"
@@ -444,28 +472,13 @@ fn build_spatial_summary_and_hotspots(
             &mut surface_hotspot_candidates,
         );
 
-        let is_excluded_from_sap = is_mask_set(input.quaternary_interface_mask, i)
-            || is_mask_set(input.topology_exclude_mask, i);
         let sap_val =
             (sap_elec.sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
-        if !is_excluded_from_sap && sap_val > max_sap_8a {
-            max_sap_8a = sap_val;
-        }
-        if !is_excluded_from_sap
-            && sap_val >= SAP_8A_PATCH_THRESHOLD
-            && up <= SURFACE_LIABILITY_HSE_UP_MAX
-            && let Some(aa) = input
-                .residues
-                .and_then(|s| s.get(i).copied())
-                .filter(|&r| pvault_core::is_sap_hydrophobic_patch_center(r))
-        {
-            sap_patch_candidates.push(SurfaceAggregationPatchDto {
-                residue_1based: residue_pos1,
-                residue: aa.to_char(),
-                sap_8a: sap_val,
-                hse_up: up,
-            });
-        }
+        record_sap_center_and_patch(
+            input,
+            (i, residue_pos1, up, sap_val),
+            (&mut max_sap_8a, &mut sap_patch_candidates),
+        );
 
         sum_coord_8a += u32::from(c8);
         sum_hse_up += u32::from(up);
@@ -512,8 +525,10 @@ fn build_spatial_summary_and_hotspots(
         dipole_moment_debye: sap_elec.dipole_moment_debye,
         dipole_per_100aa: sap_elec.dipole_per_100aa,
         high_viscosity_dipole_risk: sap_elec.high_viscosity_dipole_risk,
-        isoelectric_point_3d: sap_elec.isoelectric_point_3d,
-        cropped_isoelectric_point_3d: sap_elec.cropped_isoelectric_point_3d,
+        isoelectric_point_3d: sap_elec.propka_3d.map(|t| t.pi_3d),
+        charge_curve_3d_ph55_95: sap_elec.propka_3d.map(|t| t.charge_curve_ph55_95),
+        cropped_isoelectric_point_3d: sap_elec.cropped_propka_3d.map(|t| t.pi_3d),
+        cropped_charge_curve_3d_ph55_95: sap_elec.cropped_propka_3d.map(|t| t.charge_curve_ph55_95),
         protected_interface_residues_count: sap_elec.protected_interface_residues_count,
     };
 

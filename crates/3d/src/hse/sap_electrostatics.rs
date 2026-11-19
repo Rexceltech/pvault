@@ -9,7 +9,7 @@ use super::dto::{
 };
 use super::exposure::ResidueHseFrame;
 use super::is_mask_set;
-use super::propka_pi::compute_propka_lite_3d_pi;
+use super::propka_pi::{Propka3dTitration, compute_propka_lite_3d_titration};
 use crate::nerf::{BackboneResidueAtoms, PolymerGapRun, dot, sub};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, resolve_residue_cb};
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
@@ -23,8 +23,8 @@ pub(super) struct SapAndElectrostaticsOutcome {
     pub(super) dipole_moment_debye: f32,
     pub(super) dipole_per_100aa: f32,
     pub(super) high_viscosity_dipole_risk: bool,
-    pub(super) isoelectric_point_3d: Option<f32>,
-    pub(super) cropped_isoelectric_point_3d: Option<f32>,
+    pub(super) propka_3d: Option<Propka3dTitration>,
+    pub(super) cropped_propka_3d: Option<Propka3dTitration>,
     pub(super) protected_interface_residues_count: u16,
 }
 
@@ -219,8 +219,8 @@ pub(super) fn compute_sap_and_electrostatics(
             dipole_moment_debye: 0.0,
             dipole_per_100aa: 0.0,
             high_viscosity_dipole_risk: false,
-            isoelectric_point_3d: None,
-            cropped_isoelectric_point_3d: None,
+            propka_3d: None,
+            cropped_propka_3d: None,
             protected_interface_residues_count,
         };
     };
@@ -239,7 +239,7 @@ pub(super) fn compute_sap_and_electrostatics(
         polymer_gap_runs: input.polymer_gap_runs,
         coord_mode: input.coord_mode,
     });
-    let isoelectric_point_3d = compute_propka_lite_3d_pi(
+    let propka_3d = compute_propka_lite_3d_titration(
         input,
         input.propka_domain,
         &frames[..len],
@@ -247,7 +247,7 @@ pub(super) fn compute_sap_and_electrostatics(
         &sap_phi.salt_bridges,
         cys_states,
     );
-    let cropped_isoelectric_point_3d = compute_propka_lite_3d_pi(
+    let cropped_propka_3d = compute_propka_lite_3d_titration(
         input,
         input.cropped_propka_domain,
         &frames[..len],
@@ -264,8 +264,8 @@ pub(super) fn compute_sap_and_electrostatics(
         dipole_moment_debye: dipole_outcome.dipole_moment_debye,
         dipole_per_100aa: dipole_outcome.dipole_per_100aa,
         high_viscosity_dipole_risk: dipole_outcome.high_viscosity_dipole_risk,
-        isoelectric_point_3d,
-        cropped_isoelectric_point_3d,
+        propka_3d,
+        cropped_propka_3d,
         protected_interface_residues_count,
     }
 }

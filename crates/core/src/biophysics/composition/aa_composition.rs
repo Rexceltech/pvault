@@ -352,14 +352,40 @@ impl AaComposition {
         pos - neg
     }
 
-    /// Computes exact IEEE-754 `f64` Bjellqvist Henderson-Hasselbalch net electrostatic charge at `ph`
-    /// (`0.0` when `self.total_len() == 0`), guaranteeing strict `f64` monotonicity across dense pH grids.
+    /// Computes exact IEEE-754 `f64` Bjellqvist Henderson-Hasselbalch net electrostatic charge at `ph`,
+    /// always including free N-terminus (`pKa = 7.50`) and C-terminus (`pKa = 3.55`)
+    /// backbone ionization even when `self.total_len() == 0` (e.g., when all ionizable sidechains
+    /// were partitioned into 3D-shifted lists in `PROPKA-lite`).
+    ///
+    /// Uses the exact identities `10^(pH - pKa) = 10^pH * 10^(-pKa)` and
+    /// `10^(pKa - pH) = 10^pKa * 10^(-pH)` to replace 9 transcendental `powf` evaluations
+    /// with 1 `powf` + 1 reciprocal.
     #[inline]
     #[must_use]
-    pub fn net_charge_at_ph_f64(&self, ph: f64) -> f64 {
-        if self.total_len() == 0 {
-            return 0.0;
-        }
+    pub fn net_charge_at_ph_f64_including_termini(&self, ph: f64) -> f64 {
+        let ten_ph = 10.0_f64.powf(ph);
+        self.net_charge_from_ten_ph_f64_including_termini(ten_ph, 1.0 / ten_ph)
+    }
+
+    /// Evaluates [`Self::net_charge_at_ph_f64_including_termini`] from precomputed
+    /// `(ten_ph, inv_ten_ph) = (10^pH, 10^-pH)` with zero transcendental calls.
+    #[inline]
+    #[must_use]
+    pub fn net_charge_from_ten_ph_f64_including_termini(
+        &self,
+        ten_ph: f64,
+        inv_ten_ph: f64,
+    ) -> f64 {
+        const INV_TEN_N_TERM: f64 = 3.162_277_660_168_379e-8; // 10^-7.50
+        const INV_TEN_LYS: f64 = 1.0e-10; // 10^-10.00
+        const INV_TEN_ARG: f64 = 1.0e-12; // 10^-12.00
+        const INV_TEN_HIS: f64 = 1.047_128_548_050_899_6e-6; // 10^-5.98
+        const TEN_C_TERM: f64 = 3.548_133_892_335_755e3; // 10^3.55
+        const TEN_ASP: f64 = 1.122_018_454_301_963_3e4; // 10^4.05
+        const TEN_GLU: f64 = 2.818_382_931_264_455e4; // 10^4.45
+        const TEN_CYS: f64 = 1.0e9; // 10^9.00
+        const TEN_TYR: f64 = 1.0e10; // 10^10.00
+
         let n_k = f64::from(self.counts[Residue::K.as_usize()]);
         let n_r = f64::from(self.counts[Residue::R.as_usize()]);
         let n_h = f64::from(self.counts[Residue::H.as_usize()]);
@@ -368,16 +394,70 @@ impl AaComposition {
         let n_c = f64::from(self.counts[Residue::C.as_usize()]);
         let n_y = f64::from(self.counts[Residue::Y.as_usize()]);
 
-        let pos = (1.0 / (1.0 + 10.0_f64.powf(ph - 7.50)))
-            + n_k / (1.0 + 10.0_f64.powf(ph - 10.00))
-            + n_r / (1.0 + 10.0_f64.powf(ph - 12.00))
-            + n_h / (1.0 + 10.0_f64.powf(ph - 5.98));
-        let neg = (1.0 / (1.0 + 10.0_f64.powf(3.55 - ph)))
-            + n_d / (1.0 + 10.0_f64.powf(4.05 - ph))
-            + n_e / (1.0 + 10.0_f64.powf(4.45 - ph))
-            + n_c / (1.0 + 10.0_f64.powf(9.00 - ph))
-            + n_y / (1.0 + 10.0_f64.powf(10.00 - ph));
+        let pos = (1.0 / (1.0 + ten_ph * INV_TEN_N_TERM))
+            + n_k / (1.0 + ten_ph * INV_TEN_LYS)
+            + n_r / (1.0 + ten_ph * INV_TEN_ARG)
+            + n_h / (1.0 + ten_ph * INV_TEN_HIS);
+        let neg = (1.0 / (1.0 + inv_ten_ph * TEN_C_TERM))
+            + n_d / (1.0 + inv_ten_ph * TEN_ASP)
+            + n_e / (1.0 + inv_ten_ph * TEN_GLU)
+            + n_c / (1.0 + inv_ten_ph * TEN_CYS)
+            + n_y / (1.0 + inv_ten_ph * TEN_TYR);
         pos - neg
+    }
+
+    /// Computes exact IEEE-754 `f64` Bjellqvist Henderson-Hasselbalch net electrostatic charge at `ph`
+    /// (`0.0` when `self.total_len() == 0`), guaranteeing strict `f64` monotonicity across dense pH grids.
+    #[inline]
+    #[must_use]
+    pub fn net_charge_at_ph_f64(&self, ph: f64) -> f64 {
+        if self.total_len() == 0 {
+            return 0.0;
+        }
+        self.net_charge_at_ph_f64_including_termini(ph)
+    }
+
+    /// Evaluates the 17-knot exact `f64` Bjellqvist Henderson-Hasselbalch net charge across
+    /// `pH 5.50..=9.50` (`step = 0.25 pH`, `k in 0..17`), always including free N/C-termini
+    /// (`7.50` / `3.55`) via a precomputed `[[f64; 9]; 17]` knot-weight table (zero `powf` calls).
+    #[must_use]
+    pub fn compute_charge_curve_ph55_95_f64_including_termini(&self) -> [f64; 17] {
+        static KNOT_WEIGHTS: std::sync::LazyLock<[[f64; 9]; 17]> = std::sync::LazyLock::new(|| {
+            core::array::from_fn(|k| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "k in 0..17 is exact in IEEE-754 f64"
+                )]
+                let ph_k = 5.50_f64 + 0.25_f64 * (k as f64);
+                [
+                    1.0 / (1.0 + 10.0_f64.powf(ph_k - 7.50)),
+                    1.0 / (1.0 + 10.0_f64.powf(ph_k - 10.00)),
+                    1.0 / (1.0 + 10.0_f64.powf(ph_k - 12.00)),
+                    1.0 / (1.0 + 10.0_f64.powf(ph_k - 5.98)),
+                    1.0 / (1.0 + 10.0_f64.powf(3.55 - ph_k)),
+                    1.0 / (1.0 + 10.0_f64.powf(4.05 - ph_k)),
+                    1.0 / (1.0 + 10.0_f64.powf(4.45 - ph_k)),
+                    1.0 / (1.0 + 10.0_f64.powf(9.00 - ph_k)),
+                    1.0 / (1.0 + 10.0_f64.powf(10.00 - ph_k)),
+                ]
+            })
+        });
+
+        let n_k = f64::from(self.counts[Residue::K.as_usize()]);
+        let n_r = f64::from(self.counts[Residue::R.as_usize()]);
+        let n_h = f64::from(self.counts[Residue::H.as_usize()]);
+        let n_d = f64::from(self.counts[Residue::D.as_usize()]);
+        let n_e = f64::from(self.counts[Residue::E.as_usize()]);
+        let n_c = f64::from(self.counts[Residue::C.as_usize()]);
+        let n_y = f64::from(self.counts[Residue::Y.as_usize()]);
+        let weights = &*KNOT_WEIGHTS;
+
+        core::array::from_fn(|k| {
+            let w = &weights[k];
+            let pos = w[0] + n_k * w[1] + n_r * w[2] + n_h * w[3];
+            let neg = w[4] + n_d * w[5] + n_e * w[6] + n_c * w[7] + n_y * w[8];
+            pos - neg
+        })
     }
 
     /// Evaluates the 17-knot unrounded `f64 -> f32` 1D Bjellqvist titration curve across
@@ -387,15 +467,14 @@ impl AaComposition {
         if self.total_len() == 0 {
             return [0.0; 17];
         }
+        let curve_f64 = self.compute_charge_curve_ph55_95_f64_including_termini();
         core::array::from_fn(|k| {
             #[expect(
-                clippy::cast_precision_loss,
                 clippy::cast_possible_truncation,
-                reason = "k in 0..17 is exact in f64; bounded net charge (|Z| <= 65,536) fits finite IEEE-754 f32 with 0.5 ULP rounding"
+                reason = "Bounded net charge (|Z| <= 65,536) fits finite IEEE-754 f32 with 0.5 ULP rounding"
             )]
             {
-                let ph_k = 5.50_f64 + 0.25_f64 * (k as f64);
-                self.net_charge_at_ph_f64(ph_k) as f32
+                curve_f64[k] as f32
             }
         })
     }

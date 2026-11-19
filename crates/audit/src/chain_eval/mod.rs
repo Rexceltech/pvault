@@ -31,7 +31,7 @@ use super::dto::{
     OrthologBackupDto,
 };
 use super::linkers_orthologs::{ChainVaultAnnotations, DomainEvalChainContext};
-use super::surface_and_rescue::PrecomputedChainSpineCore;
+use super::surface_and_rescue::{ChainPropka3dSlice, PrecomputedChainSpineCore};
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
     InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, SolubleCoreCropDto,
@@ -50,6 +50,7 @@ use pvault_query::reader::{
 use pvault_query::service::ConstructRescueReportDto;
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct ChainEvolutionaryAnd3dExtras {
@@ -57,7 +58,8 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) construct_fitness: Option<ConstructFitnessSummary>,
     pub(super) fitness_abstained_pct_id: Option<f32>,
     pub(super) surface_audit: Option<ChainSurfaceAuditDto>,
-    pub(super) cropped_pi_3d: Option<f32>,
+    pub(super) raw_propka_3d: ChainPropka3dSlice,
+    pub(super) cropped_propka_3d: ChainPropka3dSlice,
     pub(super) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub(super) raw_tail_buried_free_cysteines_count: u16,
     pub(super) construct_rescue: Option<ConstructRescueReportDto>,
@@ -103,7 +105,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
     pub(super) boundary_cap_audit: TerminalBoundaryCapAuditDto,
     pub(super) soluble_core_crop: SolubleCoreCropDto,
-    pub(super) crop_abstention_reason: Option<&'static str>,
+    pub(super) crop_abstention_reason: Option<Cow<'static, str>>,
     pub(super) centroid_residues: Option<&'a [Residue]>,
     pub(super) chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
     pub(super) domains: Vec<ConstructDomainSpanDto>,
@@ -124,7 +126,7 @@ pub(super) struct EvaluatedChainEvoCrop3d {
     pub(super) evo_3d: ChainEvolutionaryAnd3dExtras,
     pub(super) hoisted_tuple: Option<HoistedEpistasisTuple>,
     pub(super) soluble_core_crop: SolubleCoreCropDto,
-    pub(super) crop_abstention_reason: Option<&'static str>,
+    pub(super) crop_abstention_reason: Option<Cow<'static, str>>,
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {

@@ -60,11 +60,18 @@ pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct ChainPropka3dSlice {
+    pub(crate) pi_3d: Option<f32>,
+    pub(crate) curve_3d: Option<[f32; 17]>,
+}
+
 #[derive(Default)]
 pub(crate) struct Chain3dSurfaceAndContacts {
     pub(crate) contact_positions: Vec<u16>,
     pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
-    pub(crate) cropped_pi_3d: Option<f32>,
+    pub(crate) raw_propka_3d: ChainPropka3dSlice,
+    pub(crate) cropped_propka_3d: ChainPropka3dSlice,
     pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub(crate) raw_tail_buried_free_cysteines_count: u16,
     pub(crate) exposed_3d_mask: Option<Vec<bool>>,
@@ -1292,7 +1299,14 @@ fn assemble_chain_3d_surface_and_contacts(
     ),
     (construct_topo_mask, atom_topo_mask): (Vec<bool>, Vec<bool>),
 ) -> Chain3dSurfaceAndContacts {
-    let cropped_pi_3d = s.cropped_isoelectric_point_3d;
+    let raw_propka_3d = ChainPropka3dSlice {
+        pi_3d: s.isoelectric_point_3d,
+        curve_3d: s.charge_curve_3d_ph55_95,
+    };
+    let cropped_propka_3d = ChainPropka3dSlice {
+        pi_3d: s.cropped_isoelectric_point_3d,
+        curve_3d: s.cropped_charge_curve_3d_ph55_95,
+    };
     let atoms0 = &p3d_ctx.atoms0;
     let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
     let has_mapped_construct =
@@ -1337,7 +1351,8 @@ fn assemble_chain_3d_surface_and_contacts(
     Chain3dSurfaceAndContacts {
         contact_positions: p3d_ctx.resolved_3d.cofactor_contact_positions.clone(),
         surface_audit: Some(surf),
-        cropped_pi_3d,
+        raw_propka_3d,
+        cropped_propka_3d,
         raw_tail_exposed_free_cysteines,
         raw_tail_buried_free_cysteines_count,
         exposed_3d_mask: exposed_mask,

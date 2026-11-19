@@ -60,6 +60,7 @@ pub(super) fn build_single_chain_diagnostics(
         input.chain,
         input.intent,
         input.crop_abstention_reason,
+        input.is_cropped_slice,
         &mut out,
     );
     append_chain_buffer_and_chemical_diagnostics(

@@ -726,7 +726,11 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isoelectric_point_3d: Option<f32>,
     #[serde(skip)]
+    pub charge_curve_3d_ph55_95: Option<[f32; 17]>,
+    #[serde(skip)]
     pub cropped_isoelectric_point_3d: Option<f32>,
+    #[serde(skip)]
+    pub cropped_charge_curve_3d_ph55_95: Option<[f32; 17]>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub protected_interface_residues_count: u16,
 }
@@ -762,7 +766,9 @@ impl<S> SpatialConservationSummaryDto<S> {
             dipole_per_100aa: 0.0,
             high_viscosity_dipole_risk: false,
             isoelectric_point_3d: None,
+            charge_curve_3d_ph55_95: None,
             cropped_isoelectric_point_3d: None,
+            cropped_charge_curve_3d_ph55_95: None,
             protected_interface_residues_count: 0,
         }
     }
@@ -864,7 +870,9 @@ impl<S> SpatialConservationSummaryDto<S> {
             dipole_per_100aa: self.dipole_per_100aa,
             high_viscosity_dipole_risk: self.high_viscosity_dipole_risk,
             isoelectric_point_3d: self.isoelectric_point_3d,
+            charge_curve_3d_ph55_95: self.charge_curve_3d_ph55_95,
             cropped_isoelectric_point_3d: self.cropped_isoelectric_point_3d,
+            cropped_charge_curve_3d_ph55_95: self.cropped_charge_curve_3d_ph55_95,
             protected_interface_residues_count: self.protected_interface_residues_count,
         }
     }

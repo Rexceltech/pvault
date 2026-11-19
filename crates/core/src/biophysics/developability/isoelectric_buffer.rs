@@ -250,15 +250,19 @@ impl IsoelectricBufferAuditDto {
         }
     }
 
-    /// Attaches an optional 3D structure-shifted `PROPKA-lite` isoelectric point (`pi_3d`)
-    /// without mature residue titration context, synthesizing a shifted 17-knot 3D curve and
-    /// refreshing `in_precipitation_zone` and crash-checked escape buffers.
+    /// Attaches an optional 3D `PROPKA-lite` isoelectric point (`pi_3d`) and exact per-residue
+    /// 17-knot 3D Henderson-Hasselbalch titration curve (`curve_3d`, `pH 5.50..=9.50`), refreshing
+    /// `effective_charge_3d_ph74`, `in_precipitation_zone`, and crash-checked escape buffers
+    /// (`INV-PROPKA-EXACT-3D-CURVE-1`, `INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+    ///
+    /// When `pi_3d` is `Some` and `curve_3d` is `None` (standalone scalar callers without 3D
+    /// coordinates), falls back to shifting `self.charge_curve_ph55_95` by `pi_3d - active_pi`.
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
     )]
-    pub fn attach_3d_pi(&mut self, pi_3d: Option<f32>) {
+    pub fn attach_3d_titration(&mut self, pi_3d: Option<f32>, curve_3d: Option<[f32; 17]>) {
         if self.is_empty_slice() {
             self.isoelectric_point_3d = None;
             self.effective_charge_3d_ph74 = None;
@@ -268,16 +272,27 @@ impl IsoelectricBufferAuditDto {
         }
         self.isoelectric_point_3d = pi_3d.map(round_2dp);
         if let Some(p3) = self.isoelectric_point_3d {
-            let delta_pi = f64::from(p3) - f64::from(self.active_pi);
-            let curve_3d = shift_17_point_curve_linear(&self.charge_curve_ph55_95, delta_pi);
-            let z74_3d = interpolate_charge_curve_at_grid(&curve_3d, PH_GRID_IDX_HEPES_74) as f32;
+            let resolved_curve = curve_3d.unwrap_or_else(|| {
+                let delta_pi = f64::from(p3) - f64::from(self.active_pi);
+                shift_17_point_curve_linear(&self.charge_curve_ph55_95, delta_pi)
+            });
+            let z74_3d =
+                interpolate_charge_curve_at_grid(&resolved_curve, PH_GRID_IDX_HEPES_74) as f32;
             self.effective_charge_3d_ph74 = Some(round_2dp(z74_3d));
-            self.charge_curve_3d_ph55_95 = Some(curve_3d);
+            self.charge_curve_3d_ph55_95 = Some(resolved_curve);
         } else {
             self.effective_charge_3d_ph74 = None;
             self.charge_curve_3d_ph55_95 = None;
         }
         self.refresh_precipitation_and_escape_buffers();
+    }
+
+    /// Attaches an optional 3D structure-shifted `PROPKA-lite` isoelectric point (`pi_3d`)
+    /// without a precomputed 3D titration curve, synthesizing a shifted 17-knot 3D curve and
+    /// refreshing `in_precipitation_zone` and crash-checked escape buffers.
+    #[inline]
+    pub fn attach_3d_pi(&mut self, pi_3d: Option<f32>) {
+        self.attach_3d_titration(pi_3d, None);
     }
 
     /// Attaches an optional 3D `PROPKA-lite` isoelectric point (`pi_3d`) alongside `mature_residues`,

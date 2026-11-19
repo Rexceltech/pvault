@@ -8,7 +8,7 @@ use crate::dto::{
 };
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    SolubleCoreCropDto, TopologySpanKind,
+    TopologySpanKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 
@@ -730,29 +730,99 @@ enum IdrLocusKind {
     ExcisedTerminal = 1,
     RetainedInternalWithinCrop = 2,
     RetainedFullLength = 3,
+    RetainedTerminalAbstained = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<IdrLocusKind>>() == 1);
 
-fn classify_idr_locus(crop: &SolubleCoreCropDto, idr_span: Option<ConstructSpan1>) -> IdrLocusKind {
-    if !crop.crop_applied {
-        return IdrLocusKind::RetainedFullLength;
+const TERMINAL_IDR_BOUNDARY_MARGIN_AA: u16 = 10;
+
+/// Resolves the active biological window in full-length 1-based construct coordinates
+/// (`ConstructSpan1`), aligned with `crop_3d::resolve_bio_target_window` and invariant across
+/// raw (`crop.crop_applied == true`) and cropped (`is_cropped_slice == true`) views
+/// (`INV-IDR-TERMINAL-TRUTHFULNESS-1`).
+fn resolve_active_idr_window(
+    chain: &ChainViabilityDto,
+    is_cropped_slice: bool,
+) -> Option<ConstructSpan1> {
+    let crop = &chain.soluble_core_crop;
+    let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+    let base = if crop.crop_applied || is_cropped_slice {
+        crop.recommended_span?
+    } else {
+        ConstructSpan1::from_raw_1based(1, seq_len_u16)?
+    };
+    let mut win_s = base.start_1based();
+    let mut win_e = base.end_1based();
+    if let Some(tc) = chain.cleavage_profile.target_core_span {
+        let inter_s = win_s.max(tc.start_1based());
+        let inter_e = win_e.min(tc.end_1based());
+        if inter_s <= inter_e {
+            win_s = inter_s;
+            win_e = inter_e;
+        }
     }
-    if let (Some(idr), Some(rec)) = (idr_span, crop.recommended_span)
-        && idr.start_1based() >= rec.start_1based()
-        && idr.end_1based() <= rec.end_1based()
+    if let Some(sp) = chain.signal_peptide_cleavage_pos {
+        let post_sp = sp.get().saturating_add(1);
+        if post_sp > win_s && post_sp <= win_e {
+            win_s = post_sp;
+        }
+    }
+    ConstructSpan1::from_raw_1based(win_s, win_e)
+}
+
+#[inline]
+fn is_idr_adjacent_to_window_terminus(idr: ConstructSpan1, active_win: ConstructSpan1) -> bool {
+    idr.start_1based()
+        <= active_win
+            .start_1based()
+            .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
+        || idr
+            .end_1based()
+            .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
+            >= active_win.end_1based()
+}
+
+fn classify_idr_locus(
+    chain: &ChainViabilityDto,
+    idr_span: Option<ConstructSpan1>,
+    is_cropped_slice: bool,
+) -> IdrLocusKind {
+    let crop = &chain.soluble_core_crop;
+    let active_win = resolve_active_idr_window(chain, is_cropped_slice);
+    if crop.crop_applied || is_cropped_slice {
+        if let (Some(idr), Some(rec)) = (idr_span, crop.recommended_span)
+            && idr.start_1based() >= rec.start_1based()
+            && idr.end_1based() <= rec.end_1based()
+        {
+            if active_win.is_some_and(|win| is_idr_adjacent_to_window_terminus(idr, win)) {
+                return IdrLocusKind::RetainedTerminalAbstained;
+            }
+            return IdrLocusKind::RetainedInternalWithinCrop;
+        }
+        return if is_cropped_slice {
+            IdrLocusKind::RetainedTerminalAbstained
+        } else {
+            IdrLocusKind::ExcisedTerminal
+        };
+    }
+    if let (Some(idr), Some(win)) = (idr_span, active_win)
+        && is_idr_adjacent_to_window_terminus(idr, win)
     {
-        return IdrLocusKind::RetainedInternalWithinCrop;
+        return IdrLocusKind::RetainedTerminalAbstained;
     }
-    IdrLocusKind::ExcisedTerminal
+    IdrLocusKind::RetainedFullLength
 }
 
 fn format_long_idr_remediation_and_action(
-    crop: &pvault_core::SolubleCoreCropDto,
+    chain: &ChainViabilityDto,
     idr_span: Option<ConstructSpan1>,
+    crop_abstention_reason: Option<&str>,
+    is_cropped_slice: bool,
 ) -> (String, Option<String>, Option<String>) {
+    let crop = &chain.soluble_core_crop;
     let (cs, ce) = span_bounds_or_zero(crop.recommended_span);
-    match classify_idr_locus(crop, idr_span) {
+    match classify_idr_locus(chain, idr_span, is_cropped_slice) {
         IdrLocusKind::ExcisedTerminal => (
             format!("Crop disordered terminal tail(s) to structured core ({cs}..={ce})."),
             Some(DiagnosticActionKind::CropCore.into()),
@@ -784,6 +854,22 @@ fn format_long_idr_remediation_and_action(
                 None,
             )
         }
+        IdrLocusKind::RetainedTerminalAbstained => {
+            let span_lbl = idr_span.map_or_else(
+                || "terminal tail".to_owned(),
+                |s| format!("aa {}..={}", s.start_1based(), s.end_1based()),
+            );
+            let msg = if crop_abstention_reason.is_some() {
+                format!(
+                    "Terminal low-complexity/disordered tail ({span_lbl}) was retained because automated soluble-core cropping abstained (see SOLUBLE_CORE_CROP_SKIPPED); inspect 3D confidence and conserved motifs before manual terminal truncation."
+                )
+            } else {
+                format!(
+                    "Terminal low-complexity/disordered tail ({span_lbl}) was not auto-cropped; inspect 3D confidence, compartment boundaries, and conserved motifs before manual terminal truncation."
+                )
+            };
+            (msg, None, None)
+        }
     }
 }
 
@@ -791,6 +877,7 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
     crop_abstention_reason: Option<&str>,
+    is_cropped_slice: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let crop = &chain.soluble_core_crop;
@@ -809,8 +896,12 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     }
     if chain.longest_idr >= 50 {
         let idr_span = crop.longest_idr_span();
-        let (remediation, action_kind, action_payload) =
-            format_long_idr_remediation_and_action(crop, idr_span);
+        let (remediation, action_kind, action_payload) = format_long_idr_remediation_and_action(
+            chain,
+            idr_span,
+            crop_abstention_reason,
+            is_cropped_slice,
+        );
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,

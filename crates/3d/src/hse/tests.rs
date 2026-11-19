@@ -1346,3 +1346,274 @@ fn test_workbench_profile_canonical_cb_debye_sidechain_charge_non_globular_sap_a
         "Closer Cb-Cb distance must increase phi_15a even with identical CA coordinates"
     );
 }
+
+#[test]
+fn test_max_sap_8a_matches_eligible_surface_aggregation_patch_predicate() {
+    // Construct a 15-residue globular slab (all coord_10a >= 10, outward sidechains along +Z):
+    // Pro[0] sits at (0, 0, 0) flanked by exposed Ile[1] at (-6.0, 0, 0) and Trp[2] at (+6.0, 0, 0)
+    // (d(Ile[1], Trp[2]) = 12.0 A > 8.0 A), with 12 buried Asp neighbors below (z = -4.0..-6.0 A)
+    // providing globular coord_10a >= 10 while keeping hse_up <= 4 for all three surface residues.
+    // Pro[0] accumulates SAP from both Ile[1] and Trp[2] (raw sap_8a > 0.90), while neither
+    // Ile[1] nor Trp[2] sees the other (> 8.0 A) so both stay < 0.85.
+    let mut seq = vec![Residue::G; 15];
+    seq[0] = Residue::P;
+    seq[1] = Residue::I;
+    seq[2] = Residue::W;
+    let mk_atom = |ca: [f32; 3], cb_dz: f32| BackboneResidueAtoms {
+        n: [ca[0] - 1.2, ca[1], ca[2] - 0.8],
+        ca,
+        c: [ca[0] + 1.2, ca[1], ca[2] - 0.8],
+        o: [ca[0] + 1.5, ca[1] + 0.5, ca[2] - 1.2],
+        cb: [ca[0], ca[1], ca[2] + cb_dz],
+    };
+    let mut atoms = vec![
+        mk_atom([0.0, 0.0, 0.0], 1.5),
+        mk_atom([-4.8, 0.0, 0.0], 1.5),
+        mk_atom([4.8, 0.0, 0.0], 1.5),
+    ];
+    // 12 globular-core Gly residues tightly beneath the surface plane (`z = -3.8 A`) so
+    // Pro[0], Ile[1], and Trp[2] all achieve coord_10a >= 12 (`sap_globular == true`)
+    // while keeping their hse_up <= 4.
+    let base_xy = [
+        [-3.5_f32, -2.0],
+        [-3.5, 2.0],
+        [-2.0, -2.0],
+        [-2.0, 2.0],
+        [-0.8, -1.5],
+        [-0.8, 1.5],
+        [0.8, -1.5],
+        [0.8, 1.5],
+        [2.0, -2.0],
+        [2.0, 2.0],
+        [3.5, -2.0],
+        [3.5, 2.0],
+    ];
+    for [x, y] in base_xy {
+        atoms.push(mk_atom([x, y, -3.8], -1.5));
+    }
+
+    let (hotspots, summary) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+    assert!(
+        hotspots[0].sap_8a >= SAP_8A_PATCH_THRESHOLD,
+        "Test precondition: exposed Pro[0] must achieve raw sap_8a >= 0.85, got {} (up={}, down={})",
+        hotspots[0].sap_8a,
+        hotspots[0].hse_up,
+        hotspots[0].hse_down
+    );
+    assert!(
+        hotspots[1].sap_8a < SAP_8A_PATCH_THRESHOLD && hotspots[2].sap_8a < SAP_8A_PATCH_THRESHOLD,
+        "Test precondition: flanking Ile[1] ({}) and Trp[2] ({}) must stay < 0.85",
+        hotspots[1].sap_8a,
+        hotspots[2].sap_8a
+    );
+    assert!(
+        summary.surface_aggregation_patches.is_empty(),
+        "Pro[0] is not a hydrophobic patch center; patches must be empty"
+    );
+    assert!(
+        summary.max_sap_8a < SAP_8A_PATCH_THRESHOLD,
+        "INV-SAP-MAX-PATCH-PARITY-1: max_sap_8a ({}) must exclude non-patch-center Pro[0] ({}) and stay < 0.85",
+        summary.max_sap_8a,
+        hotspots[0].sap_8a
+    );
+    let expected_eligible_max = hotspots[1].sap_8a.max(hotspots[2].sap_8a);
+    assert_eq!(summary.max_sap_8a, expected_eligible_max);
+}
+
+fn test_hse_frame(up: u8, down: u8, c8: u8) -> ResidueHseFrame {
+    ResidueHseFrame {
+        ca: [0.0, 0.0, 0.0],
+        unit_dir: [0.0, 0.0, 1.0],
+        up,
+        down,
+        c8,
+    }
+}
+
+#[test]
+fn test_propka_3d_exact_titration_curve_reference_oracle_and_root_consistency() {
+    use super::propka_pi::compute_propka_lite_3d_titration;
+
+    let seq = [
+        Residue::D,
+        Residue::E,
+        Residue::H,
+        Residue::K,
+        Residue::R,
+        Residue::C,
+        Residue::Y,
+        Residue::A,
+        Residue::D,
+        Residue::K,
+    ];
+    let atoms =
+        synthesize_ideal_backbone(&seq, &[(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 10]);
+    let frames = vec![
+        test_hse_frame(18, 10, 6), // D: burial_excess=6, salt=1
+        test_hse_frame(15, 10, 5), // E: burial_excess=3, salt=0
+        test_hse_frame(16, 8, 5),  // H: burial_excess=4, salt=0
+        test_hse_frame(17, 9, 6),  // K: burial_excess=5, salt=2
+        test_hse_frame(10, 6, 4),  // R: unshifted
+        test_hse_frame(14, 8, 4),  // C: burial_excess=2, salt=0
+        test_hse_frame(10, 6, 4),  // Y: unshifted
+        test_hse_frame(10, 6, 4),  // A
+        test_hse_frame(10, 6, 4),  // D: unshifted
+        test_hse_frame(10, 6, 4),  // K: unshifted
+    ];
+    let input = HseSapInput {
+        residues: Some(&seq),
+        ..HseSapInput::new(&atoms)
+    };
+    let titr = compute_propka_lite_3d_titration(
+        &input,
+        PropkaDomainSpec::FullAtomChain,
+        &frames,
+        &[true; 10],
+        &[1, 0, 0, 2, 0, 0, 0, 0, 0, 0],
+        &[None; 10],
+    )
+    .expect("propka titration");
+
+    let oracle_pkas_acid = [
+        4.05_f64 + 0.08 * 6.0 - 0.40 * 1.0,
+        4.45_f64 + 0.08 * 3.0,
+        9.00_f64 + 0.08 * 2.0,
+        10.00_f64,
+        4.05_f64,
+        3.55_f64,
+    ];
+    let oracle_pkas_base = [
+        5.98_f64 - 0.08 * 4.0,
+        10.00_f64 - 0.08 * 5.0 + 0.40 * 2.0,
+        12.00_f64,
+        10.00_f64,
+        7.50_f64,
+    ];
+    for (k, &got) in titr.charge_curve_ph55_95.iter().enumerate() {
+        #[expect(clippy::cast_precision_loss, reason = "k in 0..17")]
+        let ph = 5.50_f64 + 0.25 * (k as f64);
+        let pos: f64 = oracle_pkas_base
+            .iter()
+            .map(|&pka| 1.0 / (1.0 + 10.0_f64.powf(ph - pka)))
+            .sum();
+        let neg: f64 = oracle_pkas_acid
+            .iter()
+            .map(|&pka| 1.0 / (1.0 + 10.0_f64.powf(pka - ph)))
+            .sum();
+        assert!(
+            (f64::from(got) - (pos - neg)).abs() < 1e-5,
+            "Knot k={k} (pH {ph}): got {got}, expected {}",
+            pos - neg
+        );
+        if k > 0 {
+            assert!(
+                got <= titr.charge_curve_ph55_95[k - 1],
+                "3D titration curve must be monotonically non-increasing"
+            );
+        }
+    }
+    assert!(titr.pi_3d >= 5.50 && titr.pi_3d <= 9.50);
+    let idx_below = (0usize..16)
+        .rfind(|&k| {
+            #[expect(clippy::cast_precision_loss, reason = "k in 0..16")]
+            let ph_k = 5.50_f32 + 0.25_f32 * (k as f32);
+            ph_k <= titr.pi_3d
+        })
+        .unwrap_or(0);
+    assert!(titr.charge_curve_ph55_95[idx_below] >= -0.05);
+    assert!(titr.charge_curve_ph55_95[idx_below + 1] <= 0.05);
+}
+
+#[test]
+fn test_propka_3d_exact_titration_curve_zn_finger_zero_perturbation_and_all_shifted() {
+    use super::propka_pi::compute_propka_lite_3d_titration;
+    use pvault_core::biophysics::AaComposition;
+
+    let zn_seq = [
+        Residue::C,
+        Residue::C,
+        Residue::C,
+        Residue::C,
+        Residue::K,
+        Residue::K,
+        Residue::K,
+        Residue::K,
+        Residue::D,
+        Residue::D,
+        Residue::D,
+    ];
+    let zn_atoms =
+        synthesize_ideal_backbone(&zn_seq, &[(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 11]);
+    let surface_frames = vec![test_hse_frame(8, 6, 3); zn_seq.len()];
+    let mut zn_cys_states = [None; 11];
+    zn_cys_states[0..4].fill(Some(CysRedoxState::MetalCoordinated));
+    let zn_input = HseSapInput {
+        residues: Some(&zn_seq),
+        ..HseSapInput::new(&zn_atoms)
+    };
+    let zn_titr = compute_propka_lite_3d_titration(
+        &zn_input,
+        PropkaDomainSpec::FullAtomChain,
+        &surface_frames,
+        &[true; 11],
+        &[0u8; 11],
+        &zn_cys_states,
+    )
+    .expect("zn titration");
+    let zn_comp = AaComposition::from_residues(&zn_seq);
+    let zn_pi_1d = zn_comp.isoelectric_point();
+    let zn_shifted_1d = zn_comp.compute_shifted_charge_curve_ph55_95(zn_pi_1d, zn_titr.pi_3d);
+    assert!(zn_titr.pi_3d > zn_pi_1d);
+    assert!(
+        zn_titr.charge_curve_ph55_95[16] > zn_shifted_1d[16] + 1.0,
+        "At pH 9.50, exact 3D curve ({}) must stay strictly above rigid-shifted 1D curve ({})",
+        zn_titr.charge_curve_ph55_95[16],
+        zn_shifted_1d[16]
+    );
+
+    // Zero-perturbation parity: all surface/unshifted residues, 0 disulfide/metal Cys -> bit-exact
+    let plain_titr = compute_propka_lite_3d_titration(
+        &zn_input,
+        PropkaDomainSpec::FullAtomChain,
+        &surface_frames,
+        &[false; 11],
+        &[0u8; 11],
+        &[None; 11],
+    )
+    .expect("plain titration");
+    assert_eq!(
+        plain_titr.charge_curve_ph55_95,
+        zn_comp.compute_charge_curve_ph55_95(),
+        "Zero-perturbation 3D titration curve must be bit-exact with 1D curve"
+    );
+
+    // All-shifted-residues edge case (`unshifted_comp.total_len() == 0`): free N/C-termini preserved
+    let all_shifted_seq = [Residue::D, Residue::K];
+    let all_shifted_atoms = synthesize_ideal_backbone(
+        &all_shifted_seq,
+        &[(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 2],
+    );
+    let buried_frames = [test_hse_frame(16, 10, 6); 2];
+    let all_shifted_input = HseSapInput {
+        residues: Some(&all_shifted_seq),
+        ..HseSapInput::new(&all_shifted_atoms)
+    };
+    let all_shifted_titr = compute_propka_lite_3d_titration(
+        &all_shifted_input,
+        PropkaDomainSpec::FullAtomChain,
+        &buried_frames,
+        &[true, true],
+        &[0, 0],
+        &[None, None],
+    )
+    .expect("all-shifted titration");
+    let ph55_expected = 1.0 / (1.0 + 10.0_f64.powf(5.50 - 7.50))
+        + 1.0 / (1.0 + 10.0_f64.powf(5.50 - (10.00 - 0.32)))
+        - 1.0 / (1.0 + 10.0_f64.powf(3.55 - 5.50))
+        - 1.0 / (1.0 + 10.0_f64.powf((4.05 + 0.32) - 5.50));
+    assert!(
+        (f64::from(all_shifted_titr.charge_curve_ph55_95[0]) - ph55_expected).abs() < 1e-5,
+        "Free N/C-termini must be preserved when unshifted_comp is empty: got {}, expected {ph55_expected}",
+        all_shifted_titr.charge_curve_ph55_95[0]
+    );
+}
