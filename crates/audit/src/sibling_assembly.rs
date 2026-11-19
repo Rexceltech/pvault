@@ -339,7 +339,11 @@ fn collect_giant_diagonal_blocks(
     blocks
 }
 
-fn best_monotone_block_chain(blocks: &mut Vec<GiantAlignBlock>) -> (usize, usize) {
+fn best_monotone_block_chain(
+    canon_a: &[Residue],
+    canon_b: &[Residue],
+    blocks: &mut Vec<GiantAlignBlock>,
+) -> (usize, usize) {
     if blocks.is_empty() {
         return (0, 0);
     }
@@ -378,13 +382,35 @@ fn best_monotone_block_chain(blocks: &mut Vec<GiantAlignBlock>) -> (usize, usize
         let mut cur_a = bi.len();
         for j in 0..i {
             let bj = blocks[j];
-            if bj.a_end <= bi.a_start && bj.b_end <= bi.b_start {
-                let cand_m = dp_matches[j].saturating_add(bi.matches);
-                let cand_a = dp_aligned[j].saturating_add(bi.len());
-                if cand_m > cur_m || (cand_m == cur_m && cand_a > cur_a) {
-                    cur_m = cand_m;
-                    cur_a = cand_a;
-                }
+            if !(bj.a_start < bi.a_start
+                && bj.b_start < bi.b_start
+                && bj.a_end < bi.a_end
+                && bj.b_end < bi.b_end)
+            {
+                continue;
+            }
+            let ov = bj
+                .a_end
+                .saturating_sub(bi.a_start)
+                .max(bj.b_end.saturating_sub(bi.b_start));
+            if ov >= bi.len() {
+                continue;
+            }
+            let (add_m, add_a) = if ov == 0 {
+                (bi.matches, bi.len())
+            } else {
+                let prefix_matches = canon_a[bi.a_start..bi.a_start + ov]
+                    .iter()
+                    .zip(&canon_b[bi.b_start..bi.b_start + ov])
+                    .filter(|(ra, rb)| ra == rb)
+                    .count();
+                (bi.matches.saturating_sub(prefix_matches), bi.len() - ov)
+            };
+            let cand_m = dp_matches[j].saturating_add(add_m);
+            let cand_a = dp_aligned[j].saturating_add(add_a);
+            if cand_m > cur_m || (cand_m == cur_m && cand_a > cur_a) {
+                cur_m = cand_m;
+                cur_a = cand_a;
             }
         }
         dp_matches[i] = cur_m;
@@ -443,7 +469,8 @@ fn passes_giant_chain_7mer_identity(canon_a: &[Residue], canon_b: &[Residue]) ->
     for (_, diag, hits) in ranked_diags {
         blocks.extend(collect_giant_diagonal_blocks(canon_a, canon_b, diag, hits));
     }
-    let (total_matches, total_aligned_cols) = best_monotone_block_chain(&mut blocks);
+    let (total_matches, total_aligned_cols) =
+        best_monotone_block_chain(canon_a, canon_b, &mut blocks);
     total_aligned_cols.saturating_mul(100) >= min_len.saturating_mul(75)
         && total_matches.saturating_mul(100) >= total_aligned_cols.saturating_mul(90)
 }

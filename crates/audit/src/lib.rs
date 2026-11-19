@@ -630,6 +630,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         .unwrap_or_default()
     }
 
+    /// Metadata-only $O(\log B)$ check for whether `header`'s first token matches any `.pvault`
+    /// or `.p3d` accession, ensuring cross-header reuse never drops explicit header-pinned templates (`INV-5`).
+    pub(crate) fn header_resolves_any_vault_or_p3d_accession(self, header: &str) -> bool {
+        let Some(tok) = header.split_ascii_whitespace().next() else {
+            return false;
+        };
+        if tok.is_empty() {
+            return false;
+        }
+        if lookup_header_accession_seq_id(self.reader().metadata(), header).is_some() {
+            return true;
+        }
+        self.structure_vault().is_some_and(|p3d| {
+            p3d.resolve_primary_chain_id_for_selector(tok).is_some()
+                || p3d.contains_join(pvault_storage::p3d::CrossTableJoinKey::ByAccession(tok))
+        })
+    }
+
     fn collect_audit_p3d_novelty_hits(
         self,
         chains: &[ParsedFastaChain],
@@ -651,11 +669,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .hits_for_chain(rep_idx)
                     .first()
                     .map(|h| h.cluster_id);
-            if rep_idx < idx
+            let same_header = chains[rep_idx].header == chain.header;
+            let can_reuse_rep = rep_idx < idx
                 && same_top_cluster
-                && (!per_chain_hits.hits_for_chain(rep_idx).is_empty()
-                    || chains[rep_idx].header == chain.header)
-            {
+                && (same_header || !self.header_resolves_any_vault_or_p3d_accession(&chain.header));
+            if can_reuse_rep {
                 per_chain_hits.push_chain_hits(per_chain_hits.hits_for_chain(rep_idx).to_vec());
                 continue;
             }

@@ -669,6 +669,26 @@ fn phase_a_giant_chain_monotone_7mer_identity_handles_missing_loop_and_rejects_7
         "Giant homomer admission must be permutation-invariant"
     );
 
+    // 1b. Boundary micro-overlap regression: 100%-identical 2500-aa homomer with a 50-aa missing
+    //     disordered loop whose flanks share identical residues (`seq[1200] == seq[1250]` and
+    //     `seq[1199] == seq[1249]`) so greedy exact-match extension overlaps by >= 2 aa at the indel.
+    let mut seq_overlap_full = seq_a.clone();
+    seq_overlap_full[1199] = Residue::G;
+    seq_overlap_full[1200] = Residue::S;
+    seq_overlap_full[1249] = Residue::G;
+    seq_overlap_full[1250] = Residue::S;
+    let mut seq_overlap_del = Vec::with_capacity(2450);
+    seq_overlap_del.extend_from_slice(&seq_overlap_full[..1200]);
+    seq_overlap_del.extend_from_slice(&seq_overlap_full[1250..]);
+    assert!(
+        sequences_share_homologous_entity(&seq_overlap_full, &seq_overlap_del, &mut scratch),
+        "Giant 100%-identical homomer with identical indel-flank residues must clip micro-overlap and admit"
+    );
+    assert!(
+        sequences_share_homologous_entity(&seq_overlap_del, &seq_overlap_full, &mut scratch),
+        "Indel-flank micro-overlap clipping must be permutation-invariant"
+    );
+
     // 2. Negative case: 77.8% identity paralog (7 identical + 2 substituted repeating) MUST be rejected!
     let mut seq_paralog_78 = seq_a.clone();
     for idx in 0..seq_paralog_78.len() {
@@ -699,5 +719,67 @@ fn phase_a_giant_chain_monotone_7mer_identity_handles_missing_loop_and_rejects_7
     assert!(
         !sequences_share_homologous_entity(&repeat_a, &repeat_b, &mut scratch),
         "Repeat-rich 2500-aa paralog with 75% identity must be rejected without diagonal OR inflation"
+    );
+}
+
+#[test]
+fn phase_a_identical_mutated_chains_with_explicit_p3d_headers_resolve_distinct_chains() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wt_seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    // Point-mutated construct (`BySeqHash` misses `1ABC_A`/`1ABC_B`, forcing header-pinned resolution)
+    let mut_seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRAGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID HeaderPinFam\nH_PIN {wt_seq}\n//\n");
+    let svc = build_vault_and_p3d_service(
+        tmp.path(),
+        &sto,
+        vec![
+            build_wwpdb_chain_with_offset("1ABC_A", None, wt_seq, 0, [0.0, 0.0, 0.0]),
+            build_wwpdb_chain_with_offset("1ABC_B", None, wt_seq, 0, [0.0, 5.5, 0.0]),
+        ],
+    );
+
+    let fasta = format!(">1ABC_A\n{mut_seq}\n>1ABC_B\n{mut_seq}\n");
+    let parsed = parse_audit_chains_tolerant(&fasta);
+    let primary_clusters = crate::AuditSvc(&svc)
+        .search_audit_chain_clusters(
+            &parsed.chains,
+            None,
+            None,
+            pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
+            None,
+        )
+        .expect("clusters");
+    let partition =
+        crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&parsed.chains);
+    let spines = crate::AuditSvc(&svc).precompute_chain_spines(
+        &crate::chain_eval::AssemblyInterfaceMaskInput {
+            parsed_chains: &parsed.chains,
+            shared_pdb_assemblies: &[],
+            resolved_assembly_cids: &std::collections::BTreeMap::new(),
+            partition: &partition,
+        },
+        &primary_clusters,
+        None,
+    );
+    assert_eq!(
+        spines[0]
+            .pre_resolved_3d
+            .as_ref()
+            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
+        Some("1ABC_A"),
+        "Chain #1 must resolve its explicit header-pinned 1ABC_A template"
+    );
+    assert_eq!(
+        spines[1]
+            .pre_resolved_3d
+            .as_ref()
+            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
+        Some("1ABC_B"),
+        "Chain #2 with explicit header >1ABC_B must resolve 1ABC_B rather than cloning 1ABC_A"
+    );
+    assert!(
+        spines[0].quaternary_interface_mask.iter().any(|&b| b)
+            && spines[1].quaternary_interface_mask.iter().any(|&b| b),
+        "Distinct resolved 1ABC_A and 1ABC_B spines must trigger pairwise inter-chain interface masking"
     );
 }

@@ -106,8 +106,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .unwrap_or(idx);
             let can_reuse_rep = rep_idx < idx
                 && target_cids[rep_idx] == target_cid
-                && (spines[rep_idx].pre_resolved_3d.is_some()
-                    || chain.header == parsed_chains[rep_idx].header);
+                && (chain.header == parsed_chains[rep_idx].header
+                    || self.structure_vault().is_some_and(|p3d| {
+                        p3d.contains_join(pvault_storage::p3d::CrossTableJoinKey::BySeqHash(
+                            pvault_core::types::SeqHash64::compute(&chain.residues),
+                        ))
+                    })
+                    || !self.header_resolves_any_vault_or_p3d_accession(&chain.header));
             if can_reuse_rep {
                 let rep = &spines[rep_idx];
                 spines.push(PrecomputedChainSpine {
