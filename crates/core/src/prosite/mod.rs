@@ -14,10 +14,11 @@ use crate::search::syncmer::{
 };
 use crate::simd::{
     MASK_60BIT_12LANES, SmallClassCodes, TeddyAnchorMasks, decode_8_residues_swar,
-    decode_8_state3di_swar, find_teddy_pair_in_residues, packed_8x_5bit_all_below_26,
-    packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask,
-    packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq,
-    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask, unpack_packed_window_fixed64,
+    decode_8_state3di_swar, find_teddy_pair_candidates, find_teddy_pair_in_residues,
+    packed_8x_5bit_all_below_26, packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq,
+    packed_8x_5bit_lane_eq_mask, packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq,
+    packed_12x_5bit_has_pair_eq, packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask,
+    unpack_5bit_to_u8, unpack_packed_window_fixed64,
 };
 use crate::types::{MemberPos0, ModelAtomIdx0, Residue, State3Di};
 use core::num::NonZeroU16;

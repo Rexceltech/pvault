@@ -455,6 +455,17 @@ fn test_prosite_strict_syncmer_anchor_prefilter_and_parallel_scan() -> anyhow::R
         .collect();
     assert_eq!(murphy_ids, vec![0, 1, 3]);
 
+    // Tier 1B disjunctive hitting-set motif (2-group ambiguity at 2 positions -> Disjunctive plan <= 16 probes)
+    let disj_pat = PrositePattern::compile(
+        "[AG]-C-[DENQ]-[DENQ]-[FYW]-[AG]-[KRH]-[LIVMG]-[KRH]-[LIVM]-[LIVM]-[DENQ]-P-[DENQ]-[KRH]-[ST]",
+    )?;
+    assert!(disj_pat.has_all_branches_syncmer_plan());
+    let disj_ids: Vec<u32> = reader
+        .scan_centroids_prosite(&disj_pat, None)
+        .iter()
+        .collect();
+    assert_eq!(disj_ids, vec![0, 1, 3]);
+
     // Degenerate motif without >=7-residue single-Murphy run falls back to parallel 64K-cluster chunked SWAR scan
     let degen_pat = PrositePattern::compile("[AC]-x(2)-E-F-G-[HI]")?;
     assert!(degen_pat.strict_syncmer_anchors().is_empty());

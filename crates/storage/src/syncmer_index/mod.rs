@@ -26,10 +26,11 @@ pub use reader::{
     PROSITE_SYNCMER_BAILOUT_MIN_CLUSTERS, PROSITE_SYNCMER_MULTI_ANCHOR_MIN_BUCKET_DIVISOR,
     PROSITE_SYNCMER_POST_INTERSECT_MAX_DIVISOR, PROSITE_SYNCMER_SINGLE_ANCHOR_MAX_DIVISOR,
     PreslicedShardRuns, ShardRunSlice, SyncmerBatchQuerySpec, SyncmerClusterIndex,
-    prosite_strict_anchors_within_selectivity_gate, query_prosite_strict_anchor_clusters,
-    query_syncmer_shortlist, query_syncmer_shortlist_batch, query_syncmer_shortlist_for_spec,
-    query_syncmer_shortlist_from_buckets, query_syncmer_shortlist_with_bounds,
-    query_syncmer_shortlist_with_gate,
+    prosite_disjunctive_anchors_within_selectivity_gate,
+    prosite_strict_anchors_within_selectivity_gate, query_prosite_disjunctive_anchor_clusters,
+    query_prosite_strict_anchor_clusters, query_syncmer_shortlist, query_syncmer_shortlist_batch,
+    query_syncmer_shortlist_for_spec, query_syncmer_shortlist_from_buckets,
+    query_syncmer_shortlist_with_bounds, query_syncmer_shortlist_with_gate,
 };
 #[cfg(test)]
 use reader::{

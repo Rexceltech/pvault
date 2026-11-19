@@ -630,6 +630,39 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             black_box(hits.len())
         });
     });
+    u30_scans.bench_function("uniref30_motif_scan_tier1b_disjunctive", |b| {
+        common::ensure_rayon_pool();
+        let reader = common::uniref30_reader();
+        let pattern = PrositePattern::compile("[FY]-E-[LIVM]-G-S-[LIVMG]-[SA]-K")
+            .expect("compile Tier 1B disjunctive PROSITE pattern");
+        let _ = reader.scan_centroids_prosite(black_box(&pattern), None);
+        b.iter(|| {
+            let hits = reader.scan_centroids_prosite(black_box(&pattern), None);
+            black_box(hits.len())
+        });
+    });
+    u30_scans.bench_function("uniref30_motif_scan_tier2_general_class_teddy", |b| {
+        common::ensure_rayon_pool();
+        let reader = common::uniref30_reader();
+        let pattern = PrositePattern::compile("[FWYHC]-[FWYHC]-x(2)-[DENQK]")
+            .expect("compile Tier 2 general-class Teddy pattern");
+        let _ = reader.scan_centroids_prosite(black_box(&pattern), None);
+        b.iter(|| {
+            let hits = reader.scan_centroids_prosite(black_box(&pattern), None);
+            black_box(hits.len())
+        });
+    });
+    u30_scans.bench_function("uniref30_motif_scan_tier2_small_class_teddy", |b| {
+        common::ensure_rayon_pool();
+        let reader = common::uniref30_reader();
+        let pattern = PrositePattern::compile("[FYW]-x(2)-[DENQ]-x(3)-[KRH]")
+            .expect("compile Tier 2 small-class Teddy pattern");
+        let _ = reader.scan_centroids_prosite(black_box(&pattern), None);
+        b.iter(|| {
+            let hits = reader.scan_centroids_prosite(black_box(&pattern), None);
+            black_box(hits.len())
+        });
+    });
     u30_scans.bench_function("uniref30_motif_scan_terminal_kdel", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();

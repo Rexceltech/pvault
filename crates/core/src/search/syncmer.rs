@@ -68,6 +68,7 @@ pub const fn homolog_centroid_len_bounds(query_len: usize) -> (u16, u16) {
 pub struct SyncmerBucketId(u32);
 
 impl SyncmerBucketId {
+    pub const ZERO: Self = Self(0);
     pub const BITS: u32 = 18;
     pub const SPACE: usize = 1 << Self::BITS; // 262,144
     pub const MASK: u32 = (1 << Self::BITS) - 1;

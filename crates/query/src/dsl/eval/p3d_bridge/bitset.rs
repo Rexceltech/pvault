@@ -761,6 +761,43 @@ impl ChainPassBitset {
         )
     }
 
+    fn or_syncmer_bucket_into_words(words: &[u16], num_chains: usize, dst: &mut [u64]) {
+        let mut pos = 0usize;
+        while let Some((shard_u16, count, payload_pos)) =
+            pvault_storage::syncmer_index::decode_syncmer_run_header(words, pos)
+        {
+            let shard_id = shard_u16 as usize;
+            let next_pos = payload_pos.saturating_add(count);
+            if next_pos > words.len() {
+                break;
+            }
+            let shard_base = shard_id.saturating_mul(pvault_core::types::SYNCMER_SHARD_CLUSTERS);
+            for &local_id in &words[payload_pos..next_pos] {
+                let chain_idx = shard_base + (local_id as usize);
+                if chain_idx < num_chains {
+                    dst[chain_idx >> 6] |= 1u64 << (chain_idx & 63);
+                }
+            }
+            pos = next_pos;
+        }
+    }
+
+    fn intersect_bitset_words(active: &mut Option<Vec<u64>>, words_buf: &mut Vec<u64>) -> bool {
+        if let Some(mask) = active {
+            let mut any_non_zero = false;
+            for (m, &a) in mask.iter_mut().zip(words_buf.iter()) {
+                *m &= a;
+                any_non_zero |= *m != 0;
+            }
+            any_non_zero
+        } else if words_buf.iter().any(|&w| w != 0) {
+            *active = Some(core::mem::take(words_buf));
+            true
+        } else {
+            false
+        }
+    }
+
     fn intersect_3di_syncmer_index_word_mask(
         syncmer_idx: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
         split: &P3dPredicateSplit<'_>,
@@ -781,53 +818,51 @@ impl ChainPassBitset {
                 ..
             } = pred
             {
-                let anchors = pattern.strict_syncmer_anchors();
-                if anchors.is_empty() {
+                let Some(branch) = pattern.branches().first() else {
                     continue;
-                }
-                for &anchor in anchors {
-                    let words = syncmer_idx.bucket_words(anchor);
-                    if words.is_empty() {
-                        return CofactorWordMask::Empty;
-                    }
-                    if anchor_words.is_empty() {
-                        anchor_words.resize(word_len, 0u64);
-                    } else {
-                        anchor_words.fill(0u64);
-                    }
-                    let mut pos = 0usize;
-                    while let Some((shard_u16, count, payload_pos)) =
-                        pvault_storage::syncmer_index::decode_syncmer_run_header(words, pos)
-                    {
-                        let shard_id = shard_u16 as usize;
-                        let next_pos = payload_pos.saturating_add(count);
-                        if next_pos > words.len() {
-                            break;
-                        }
-                        let shard_base =
-                            shard_id.saturating_mul(pvault_core::types::SYNCMER_SHARD_CLUSTERS);
-                        for &local_id in &words[payload_pos..next_pos] {
-                            let chain_idx = shard_base + (local_id as usize);
-                            if chain_idx < num_chains {
-                                anchor_words[chain_idx >> 6] |= 1u64 << (chain_idx & 63);
+                };
+                match branch.syncmer_plan() {
+                    pvault_core::prosite::BranchSyncmerPlan::None => {}
+                    pvault_core::prosite::BranchSyncmerPlan::Conjunctive(anchors) => {
+                        for &anchor in anchors {
+                            let words = syncmer_idx.bucket_words(anchor);
+                            if words.is_empty() {
+                                return CofactorWordMask::Empty;
+                            }
+                            if anchor_words.is_empty() {
+                                anchor_words.resize(word_len, 0u64);
+                            } else {
+                                anchor_words.fill(0u64);
+                            }
+                            Self::or_syncmer_bucket_into_words(
+                                words,
+                                num_chains,
+                                &mut anchor_words,
+                            );
+                            if !Self::intersect_bitset_words(&mut active_mask, &mut anchor_words) {
+                                return CofactorWordMask::Empty;
                             }
                         }
-                        pos = next_pos;
                     }
-                    if let Some(mask) = &mut active_mask {
-                        let mut any_non_zero = false;
-                        for (m, &a) in mask.iter_mut().zip(anchor_words.iter()) {
-                            *m &= a;
-                            any_non_zero |= *m != 0;
+                    pvault_core::prosite::BranchSyncmerPlan::Disjunctive(anchors) => {
+                        if anchor_words.is_empty() {
+                            anchor_words.resize(word_len, 0u64);
+                        } else {
+                            anchor_words.fill(0u64);
                         }
-                        if !any_non_zero {
+                        for &anchor in anchors {
+                            let words = syncmer_idx.bucket_words(anchor);
+                            if !words.is_empty() {
+                                Self::or_syncmer_bucket_into_words(
+                                    words,
+                                    num_chains,
+                                    &mut anchor_words,
+                                );
+                            }
+                        }
+                        if !Self::intersect_bitset_words(&mut active_mask, &mut anchor_words) {
                             return CofactorWordMask::Empty;
                         }
-                    } else {
-                        if anchor_words.iter().all(|&w| w == 0) {
-                            return CofactorWordMask::Empty;
-                        }
-                        active_mask = Some(core::mem::take(&mut anchor_words));
                     }
                 }
             }

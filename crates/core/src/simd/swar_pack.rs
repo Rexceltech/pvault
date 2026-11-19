@@ -616,3 +616,237 @@ where
 
     ControlFlow::Continue(len)
 }
+
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+const SHUF_5BIT_TO_U16_16B: [u8; 16] = [
+    0, 1, // k=0: bits  0..5  (shift 0)
+    0, 1, // k=1: bits  5..10 (shift 5)
+    1, 2, // k=2: bits 10..15 (shift 2)
+    1, 2, // k=3: bits 15..20 (shift 7)
+    2, 3, // k=4: bits 20..25 (shift 4)
+    3, 4, // k=5: bits 25..30 (shift 1)
+    3, 4, // k=6: bits 30..35 (shift 6)
+    4, 0x80, // k=7: bits 35..40 (byte 4 bits 3..8, high byte zeroed)
+];
+
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+const MUL_5BIT_SHIFT_U16: [u16; 8] = [
+    1 << 11, // s=0
+    1 << 6,  // s=5
+    1 << 9,  // s=2
+    1 << 4,  // s=7
+    1 << 7,  // s=4
+    1 << 10, // s=1
+    1 << 5,  // s=6
+    1 << 8,  // s=3
+];
+
+/// Scalar reference unpacker for 5-bit packed residue/3Di streams (`0..=31` per output byte).
+///
+/// Returns `false` without reading out of bounds if `packed.len() < (out.len() * 5).div_ceil(8)`.
+#[inline]
+pub fn unpack_5bit_to_u8_scalar(packed: &[u8], out: &mut [u8]) -> bool {
+    let req_bytes = (out.len().saturating_mul(5)).div_ceil(8);
+    if packed.len() < req_bytes {
+        return false;
+    }
+    let mut res_idx = 0usize;
+    let mut byte_idx = 0usize;
+    while res_idx + 8 <= out.len() && byte_idx + 5 <= packed.len() {
+        let b = &packed[byte_idx..byte_idx + 5];
+        let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+        let unpacked = unpack_5bit_8x_swar(w).to_le_bytes();
+        out[res_idx..res_idx + 8].copy_from_slice(&unpacked);
+        res_idx += 8;
+        byte_idx += 5;
+    }
+    let rem = out.len() - res_idx;
+    if rem > 0 {
+        let rem_bytes = (rem * 5).div_ceil(8);
+        let mut tail = [0u8; 8];
+        tail[..rem_bytes].copy_from_slice(&packed[byte_idx..byte_idx + rem_bytes]);
+        let unpacked = unpack_5bit_8x_swar(u64::from_le_bytes(tail)).to_le_bytes();
+        out[res_idx..].copy_from_slice(&unpacked[..rem]);
+    }
+    true
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "Unaligned AVX2 intrinsics (_mm_loadl_epi64, _mm_loadu_si128, _mm256_storeu_si256) support arbitrary byte alignment"
+)]
+fn unpack_5bit_to_u8_avx2(packed: &[u8], out: &mut [u8]) -> (usize, usize) {
+    use core::arch::x86_64::{
+        __m128i, __m256i, _mm_loadl_epi64, _mm_loadu_si128, _mm256_broadcastsi128_si256,
+        _mm256_mullo_epi16, _mm256_packus_epi16, _mm256_set_m128i, _mm256_shuffle_epi8,
+        _mm256_srli_epi16, _mm256_storeu_si256,
+    };
+    let mut res_idx = 0usize;
+    let mut byte_idx = 0usize;
+    let out_len = out.len();
+    let in_ptr = packed.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    // SAFETY: `avx2` is enabled on this target. Both constant tables are 16 bytes wide.
+    let (v_shuf, v_mul) = unsafe {
+        (
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                SHUF_5BIT_TO_U16_16B.as_ptr().cast::<__m128i>(),
+            )),
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                MUL_5BIT_SHIFT_U16.as_ptr().cast::<__m128i>(),
+            )),
+        )
+    };
+    while res_idx + 32 <= out_len && byte_idx + 23 <= packed.len() {
+        // SAFETY: `byte_idx + 23 <= packed.len()` guarantees 8 readable bytes at offsets
+        // `+0`, `+5`, `+10`, `+15`, and `res_idx + 32 <= out_len` guarantees 32 writable bytes.
+        unsafe {
+            let lo0 = _mm_loadl_epi64(in_ptr.add(byte_idx).cast::<__m128i>());
+            let lo1 = _mm_loadl_epi64(in_ptr.add(byte_idx + 5).cast::<__m128i>());
+            let hi0 = _mm_loadl_epi64(in_ptr.add(byte_idx + 10).cast::<__m128i>());
+            let hi1 = _mm_loadl_epi64(in_ptr.add(byte_idx + 15).cast::<__m128i>());
+            let a_raw = _mm256_set_m128i(hi0, lo0);
+            let b_raw = _mm256_set_m128i(hi1, lo1);
+            let a_u16 = _mm256_srli_epi16(
+                _mm256_mullo_epi16(_mm256_shuffle_epi8(a_raw, v_shuf), v_mul),
+                11,
+            );
+            let b_u16 = _mm256_srli_epi16(
+                _mm256_mullo_epi16(_mm256_shuffle_epi8(b_raw, v_shuf), v_mul),
+                11,
+            );
+            let res32 = _mm256_packus_epi16(a_u16, b_u16);
+            _mm256_storeu_si256(out_ptr.add(res_idx).cast::<__m256i>(), res32);
+        }
+        res_idx += 32;
+        byte_idx += 20;
+    }
+    (res_idx, byte_idx)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+fn unpack_5bit_to_u8_neon(packed: &[u8], out: &mut [u8]) -> (usize, usize) {
+    use core::arch::aarch64::{
+        vcombine_u8, vdup_n_u8, vld1_u8, vld1q_u8, vld1q_u16, vmovn_u16, vmulq_u16, vqtbl1q_u8,
+        vreinterpretq_u16_u8, vshrq_n_u16, vst1q_u8,
+    };
+    let mut res_idx = 0usize;
+    let mut byte_idx = 0usize;
+    let out_len = out.len();
+    let in_ptr = packed.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    // SAFETY: `neon` is enabled on `aarch64`. Both constant tables are 16 bytes wide.
+    let (v_shuf, v_mul, v_zero8) = unsafe {
+        (
+            vld1q_u8(SHUF_5BIT_TO_U16_16B.as_ptr()),
+            vld1q_u16(MUL_5BIT_SHIFT_U16.as_ptr()),
+            vdup_n_u8(0),
+        )
+    };
+    while res_idx + 16 <= out_len && byte_idx + 13 <= packed.len() {
+        // SAFETY: `byte_idx + 13 <= packed.len()` guarantees 8 readable bytes at `+0` and `+5`,
+        // and `res_idx + 16 <= out_len` guarantees 16 writable bytes.
+        unsafe {
+            let raw0 = vcombine_u8(vld1_u8(in_ptr.add(byte_idx)), v_zero8);
+            let raw1 = vcombine_u8(vld1_u8(in_ptr.add(byte_idx + 5)), v_zero8);
+            let u16_0 = vshrq_n_u16::<11>(vmulq_u16(
+                vreinterpretq_u16_u8(vqtbl1q_u8(raw0, v_shuf)),
+                v_mul,
+            ));
+            let u16_1 = vshrq_n_u16::<11>(vmulq_u16(
+                vreinterpretq_u16_u8(vqtbl1q_u8(raw1, v_shuf)),
+                v_mul,
+            ));
+            let res16 = vcombine_u8(vmovn_u16(u16_0), vmovn_u16(u16_1));
+            vst1q_u8(out_ptr.add(res_idx), res16);
+        }
+        res_idx += 16;
+        byte_idx += 10;
+    }
+    (res_idx, byte_idx)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "Unaligned wasm32 SIMD128 load/store intrinsics (v128_load, v128_load64_zero, v128_store) support arbitrary byte alignment"
+)]
+fn unpack_5bit_to_u8_wasm_simd128(packed: &[u8], out: &mut [u8]) -> (usize, usize) {
+    use core::arch::wasm32::{
+        i8x16_swizzle, i16x8_mul, u8x16_narrow_i16x8, u16x8_shr, v128, v128_load, v128_load64_zero,
+        v128_store,
+    };
+    let mut res_idx = 0usize;
+    let mut byte_idx = 0usize;
+    let out_len = out.len();
+    let in_ptr = packed.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    // SAFETY: Both constant tables are 16 bytes wide.
+    let (v_shuf, v_mul) = unsafe {
+        (
+            v128_load(SHUF_5BIT_TO_U16_16B.as_ptr().cast::<v128>()),
+            v128_load(MUL_5BIT_SHIFT_U16.as_ptr().cast::<v128>()),
+        )
+    };
+    while res_idx + 16 <= out_len && byte_idx + 13 <= packed.len() {
+        // SAFETY: `byte_idx + 13 <= packed.len()` guarantees 8 readable bytes at `+0` and `+5`,
+        // and `res_idx + 16 <= out_len` guarantees 16 writable bytes.
+        unsafe {
+            let raw0 = v128_load64_zero(in_ptr.add(byte_idx).cast::<u64>());
+            let raw1 = v128_load64_zero(in_ptr.add(byte_idx + 5).cast::<u64>());
+            let u16_0 = u16x8_shr(i16x8_mul(i8x16_swizzle(raw0, v_shuf), v_mul), 11);
+            let u16_1 = u16x8_shr(i16x8_mul(i8x16_swizzle(raw1, v_shuf), v_mul), 11);
+            let res16 = u8x16_narrow_i16x8(u16_0, u16_1);
+            v128_store(out_ptr.add(res_idx).cast::<v128>(), res16);
+        }
+        res_idx += 16;
+        byte_idx += 10;
+    }
+    (res_idx, byte_idx)
+}
+
+/// Unpacks `out.len()` consecutive 5-bit codes (`0..=31`) from `packed` into `out` using
+/// cross-ISA SIMD shuffles (`x86_64` AVX2 32-lane, `aarch64` NEON 16-lane, `wasm32` SIMD128
+/// 16-lane) with 8-lane SWAR and scalar tail fallbacks (`INV-MOTIF-SIMD-PACKED-5BIT-TEDDY-9`).
+///
+/// Returns `false` without reading out of bounds if `packed.len() < (out.len() * 5).div_ceil(8)`.
+#[inline]
+pub fn unpack_5bit_to_u8(packed: &[u8], out: &mut [u8]) -> bool {
+    let req_bytes = (out.len().saturating_mul(5)).div_ceil(8);
+    if packed.len() < req_bytes {
+        return false;
+    }
+    if out.is_empty() {
+        return true;
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let (res_idx, byte_idx) = unpack_5bit_to_u8_avx2(packed, out);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let (res_idx, byte_idx) = unpack_5bit_to_u8_neon(packed, out);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let (res_idx, byte_idx) = unpack_5bit_to_u8_wasm_simd128(packed, out);
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    let (res_idx, byte_idx) = (0usize, 0usize);
+
+    if res_idx < out.len() {
+        return unpack_5bit_to_u8_scalar(&packed[byte_idx..], &mut out[res_idx..]);
+    }
+    true
+}

@@ -1441,6 +1441,51 @@ struct PrositeStrictAnchorShardCtx<'a> {
     min_len_u16: u16,
 }
 
+fn emit_prosite_shard_hits(
+    ctx: &PrositeStrictAnchorShardCtx<'_>,
+    shard_id: usize,
+    shard_info: RawSyncmerShardMeta,
+    active_local_ids: &[u16],
+    out_hits: &mut Vec<usize>,
+) {
+    if active_local_ids.is_empty() {
+        return;
+    }
+    let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
+    if active_local_ids.len() > 4
+        && matches!(
+            evaluate_shard_candidate_gate(
+                ctx.index,
+                shard_base,
+                shard_info.cluster_count() as usize,
+                ctx.candidate_seqs,
+            ),
+            ShardCandidateGate::Empty
+        )
+    {
+        return;
+    }
+
+    for &local_cid in active_local_ids {
+        let c_idx = shard_base + (local_cid as usize);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "cluster count is bounded by u32::MAX"
+        )]
+        let Some(cid) = ClusterId::new(c_idx as u32) else {
+            continue;
+        };
+        if let Some(c_len) = ctx.index.cluster_centroid_len(cid)
+            && c_len >= ctx.min_len_u16
+            && ctx
+                .candidate_seqs
+                .is_none_or(|bm| bm.range_cardinality(ctx.index.cluster_seq_id_range(cid)) > 0)
+        {
+            out_hits.push(c_idx);
+        }
+    }
+}
+
 fn evaluate_prosite_strict_anchor_shard(
     ctx: &PrositeStrictAnchorShardCtx<'_>,
     shard_id: usize,
@@ -1485,43 +1530,33 @@ fn evaluate_prosite_strict_anchor_shard(
         }
         scratch_ids.as_slice()
     };
-    if active_local_ids.is_empty() {
+    emit_prosite_shard_hits(ctx, shard_id, shard_info, active_local_ids, out_hits);
+}
+
+fn evaluate_prosite_disjunctive_anchor_shard(
+    ctx: &PrositeStrictAnchorShardCtx<'_>,
+    shard_id: usize,
+    shard_info: RawSyncmerShardMeta,
+    shard_runs: &[ShardRunSlice<'_>],
+    scratch_ids: &mut Vec<u16>,
+    out_hits: &mut Vec<usize>,
+) {
+    if shard_info.max_centroid_len < ctx.min_len_u16 || shard_runs.is_empty() {
         return;
     }
 
-    let shard_base = shard_id * SYNCMER_SHARD_CLUSTERS;
-    if active_local_ids.len() > 4
-        && matches!(
-            evaluate_shard_candidate_gate(
-                ctx.index,
-                shard_base,
-                shard_info.cluster_count() as usize,
-                ctx.candidate_seqs,
-            ),
-            ShardCandidateGate::Empty
-        )
-    {
-        return;
-    }
-
-    for &local_cid in active_local_ids {
-        let c_idx = shard_base + (local_cid as usize);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "cluster count is bounded by u32::MAX"
-        )]
-        let Some(cid) = ClusterId::new(c_idx as u32) else {
-            continue;
-        };
-        if let Some(c_len) = ctx.index.cluster_centroid_len(cid)
-            && c_len >= ctx.min_len_u16
-            && ctx
-                .candidate_seqs
-                .is_none_or(|bm| bm.range_cardinality(ctx.index.cluster_seq_id_range(cid)) > 0)
-        {
-            out_hits.push(c_idx);
+    let active_local_ids: &[u16] = if shard_runs.len() == 1 {
+        shard_runs[0].local_ids
+    } else {
+        scratch_ids.clear();
+        for r in shard_runs {
+            scratch_ids.extend_from_slice(r.local_ids);
         }
-    }
+        scratch_ids.sort_unstable();
+        scratch_ids.dedup();
+        scratch_ids.as_slice()
+    };
+    emit_prosite_shard_hits(ctx, shard_id, shard_info, active_local_ids, out_hits);
 }
 
 /// Minimum cluster count (`65,536` = 1 full syncmer shard) before applying the random-access
@@ -1625,6 +1660,116 @@ pub fn query_prosite_strict_anchor_clusters(
             |mut out_hits, shard_id| {
                 with_tls_syncmer_scratch(|state| {
                     evaluate_prosite_strict_anchor_shard(
+                        &shard_ctx,
+                        shard_id,
+                        shards_meta[shard_id],
+                        presliced.shard_runs(shard_id),
+                        &mut state.prosite_scratch,
+                        &mut out_hits,
+                    );
+                });
+                out_hits
+            },
+        )
+        .reduce(Vec::new, |mut a, mut b| {
+            a.append(&mut b);
+            a
+        });
+
+    if num_clusters >= PROSITE_SYNCMER_BAILOUT_MIN_CLUSTERS
+        && candidates.len() > num_clusters / PROSITE_SYNCMER_POST_INTERSECT_MAX_DIVISOR
+    {
+        return None;
+    }
+
+    Some(candidates)
+}
+
+/// $O(1)$-per-anchor pre-scan check estimating whether a Tier 1B disjunctive (`OR`) hitting set
+/// passes the postings-cardinality selectivity gate (`INV-MOTIF-DISJUNCTIVE-SYNCMER-HITTING-SET-8`,
+/// `INV-MOTIF-SYNCMER-SELECTIVITY-BAILOUT-7`).
+///
+/// Reads only `SyncmerIndexView::bucket_offsets` (zero `postings_words` page faults) and requires
+/// the **sum** of bucket word lengths to stay within `5%` (`num_clusters / 20`) on large vaults
+/// (`>= 65,536` clusters). An all-empty union (`total_words == 0`) returns `true` for instant 0-hit
+/// short-circuiting.
+#[inline]
+#[must_use]
+pub fn prosite_disjunctive_anchors_within_selectivity_gate(
+    view: SyncmerIndexView<'_>,
+    disjunctive_anchors: &[SyncmerBucketId],
+    num_clusters: usize,
+) -> bool {
+    if disjunctive_anchors.is_empty() || view.shards().is_empty() {
+        return false;
+    }
+    let total_words: usize = disjunctive_anchors
+        .iter()
+        .map(|&b| view.bucket_words(b).len())
+        .fold(0usize, usize::saturating_add);
+    if total_words == 0 {
+        return true;
+    }
+    if num_clusters >= PROSITE_SYNCMER_BAILOUT_MIN_CLUSTERS {
+        let max_words = num_clusters / PROSITE_SYNCMER_SINGLE_ANCHOR_MAX_DIVISOR;
+        if total_words > max_words {
+            return false;
+        }
+    }
+    true
+}
+
+/// Exact context-free `SyncmerIndex` disjunctive (`OR`) union prefilter for Tier 1B PROSITE
+/// branches whose bounded hitting set guarantees every match emits `>= 1` bucket in
+/// `disjunctive_anchors` (`INV-MOTIF-DISJUNCTIVE-SYNCMER-HITTING-SET-8`).
+///
+/// Returns candidate cluster indices in strictly ascending order — or `None` when the
+/// postings-cardinality selectivity gate (`INV-MOTIF-SYNCMER-SELECTIVITY-BAILOUT-7`) advises
+/// falling back to a sequential scan on large vaults (`>= 65,536` clusters).
+#[must_use]
+pub fn query_prosite_disjunctive_anchor_clusters(
+    view: SyncmerIndexView<'_>,
+    disjunctive_anchors: &[SyncmerBucketId],
+    pattern_min_len: usize,
+    index: &PinnedIndexView<'_>,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> Option<Vec<usize>> {
+    let num_shards = view.shards().len();
+    let num_clusters = index.num_clusters();
+    if !prosite_disjunctive_anchors_within_selectivity_gate(view, disjunctive_anchors, num_clusters)
+    {
+        return None;
+    }
+    let non_empty: Vec<SyncmerBucketId> = disjunctive_anchors
+        .iter()
+        .copied()
+        .filter(|&b| !view.bucket_words(b).is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let presliced = preslice_bucket_runs_by_shard(view, &non_empty, num_shards, num_clusters);
+    if presliced.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let shard_ctx = PrositeStrictAnchorShardCtx {
+        index,
+        candidate_seqs,
+        req_runs: 1,
+        min_len_u16: u16::try_from(pattern_min_len).unwrap_or(u16::MAX),
+    };
+    let shards_meta = view.shards();
+
+    let candidates: Vec<usize> = (0..num_shards)
+        .into_par_iter()
+        .with_min_len(16)
+        .fold(
+            || Vec::with_capacity(256),
+            |mut out_hits, shard_id| {
+                with_tls_syncmer_scratch(|state| {
+                    evaluate_prosite_disjunctive_anchor_shard(
                         &shard_ctx,
                         shard_id,
                         shards_meta[shard_id],

@@ -247,11 +247,7 @@ impl<'a> FusedAndPlan<'a> {
         self.exact_motif_preds.sort_by_key(|(pat, pol)| {
             (
                 matches!(pol, PredicatePolarity::Negated),
-                pat.branches().is_empty()
-                    || pat
-                        .branches()
-                        .iter()
-                        .any(|b| b.strict_syncmer_anchors().is_empty()),
+                !pat.has_all_branches_syncmer_plan(),
                 !pat.anchors().is_anchored(),
             )
         });

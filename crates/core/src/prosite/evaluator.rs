@@ -10,13 +10,84 @@ use super::{
     branch_terminal_lower_bounds, compute_branch_composition_bounds,
     compute_branch_electrostatic_bounds, decode_8_residues_swar, decode_8_state3di_swar,
     detect_motif_dialect, expand_motif_alternations, extract_strict_open_syncmers_3di_groups,
-    extract_strict_open_syncmers_murphy_groups, find_teddy_pair_in_residues, packed_5bit_byte_len,
-    packed_8x_5bit_all_below_26, packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq,
-    packed_8x_5bit_lane_eq_mask, packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq,
-    packed_12x_5bit_has_pair_eq, packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask,
-    parse_3di_class, parse_sequence_branch_tokens, parse_token_repetition, unpack_3di_at,
+    extract_strict_open_syncmers_murphy_groups, find_teddy_pair_candidates,
+    find_teddy_pair_in_residues, packed_5bit_byte_len, packed_8x_5bit_all_below_26,
+    packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask,
+    packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq,
+    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask, parse_3di_class,
+    parse_sequence_branch_tokens, parse_token_repetition, unpack_3di_at, unpack_5bit_to_u8,
     unpack_packed_window_fixed64, unpack_residue_at,
 };
+
+/// Maximum disjunctive Open Syncmer bucket probes permitted per motif branch
+/// (`INV-MOTIF-DISJUNCTIVE-SYNCMER-HITTING-SET-8`).
+pub const MAX_DISJUNCTIVE_SYNCMER_PROBES: usize = 16;
+
+const MAX_DISJUNCTIVE_WINDOW_LEN: usize = 14;
+const MAX_DISJUNCTIVE_CARTESIAN: usize = 256;
+
+const ALL_MURPHY_GROUPS: [MurphyGroup; 8] = [
+    MurphyGroup::Aliphatic,
+    MurphyGroup::Small,
+    MurphyGroup::Polar,
+    MurphyGroup::Aromatic,
+    MurphyGroup::AcidicAmide,
+    MurphyGroup::Basic,
+    MurphyGroup::Cysteine,
+    MurphyGroup::Proline,
+];
+
+const ALL_3DI_GROUPS: [Structural3DiGroup; 8] = [
+    Structural3DiGroup::ExtBackward,
+    Structural3DiGroup::ExtMidBack,
+    Structural3DiGroup::ExtMidFwd,
+    Structural3DiGroup::ExtForward,
+    Structural3DiGroup::HelixBackward,
+    Structural3DiGroup::HelixMidBack,
+    Structural3DiGroup::HelixMidFwd,
+    Structural3DiGroup::HelixForward,
+];
+
+/// Compile-time Section 5 Open Syncmer anchor strategy for a single [`PrositeBranch`]
+/// (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`, `INV-MOTIF-DISJUNCTIVE-SYNCMER-HITTING-SET-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BranchSyncmerPlan {
+    /// No sound context-free Open Syncmer plan exists; fall back to streaming centroid scan.
+    None,
+    /// Tier 1A conjunctive anchors (`AND`): every matching sequence must emit **all** buckets.
+    /// Invariant: non-empty, sorted, deduplicated.
+    Conjunctive(Vec<SyncmerBucketId>),
+    /// Tier 1B disjunctive hitting-set (`OR`): every matching sequence must emit **at least one**
+    /// bucket (`1 <= len <= MAX_DISJUNCTIVE_SYNCMER_PROBES`).
+    /// Invariant: non-empty, sorted, deduplicated.
+    Disjunctive(Vec<SyncmerBucketId>),
+}
+
+impl BranchSyncmerPlan {
+    #[inline]
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn conjunctive_anchors(&self) -> &[SyncmerBucketId] {
+        match self {
+            Self::Conjunctive(v) => v.as_slice(),
+            Self::None | Self::Disjunctive(_) => &[],
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn disjunctive_anchors(&self) -> &[SyncmerBucketId] {
+        match self {
+            Self::Disjunctive(v) => v.as_slice(),
+            Self::None | Self::Conjunctive(_) => &[],
+        }
+    }
+}
 
 /// Single compiled branch of a [`PrositePattern`] with forward/reverse Shift-Or automata,
 /// terminal anchor specification, electrostatic bounds, and optional 2-position SIMD Teddy prefilter.
@@ -33,7 +104,7 @@ pub struct PrositeBranch {
     pub(super) rev_first_entry_mask32: u32,
     pub(super) composition_bounds: MotifCompositionBounds,
     pub(super) electrostatic_bounds: BranchElectrostaticBounds,
-    pub(super) strict_syncmer_anchors: Vec<SyncmerBucketId>,
+    pub(super) syncmer_plan: BranchSyncmerPlan,
 }
 
 impl PrositeBranch {
@@ -57,8 +128,14 @@ impl PrositeBranch {
 
     #[inline]
     #[must_use]
+    pub const fn syncmer_plan(&self) -> &BranchSyncmerPlan {
+        &self.syncmer_plan
+    }
+
+    #[inline]
+    #[must_use]
     pub fn strict_syncmer_anchors(&self) -> &[SyncmerBucketId] {
-        &self.strict_syncmer_anchors
+        self.syncmer_plan.conjunctive_anchors()
     }
 
     fn unique_murphy_group(allowed: &[bool; Residue::COUNT]) -> Option<MurphyGroup> {
@@ -98,6 +175,248 @@ impl PrositeBranch {
             }
         }
         found
+    }
+
+    fn group_mask_1d(allowed: &[bool; Residue::COUNT]) -> u8 {
+        let mut mask = 0u8;
+        for (code, &ok) in allowed.iter().enumerate() {
+            if !ok {
+                continue;
+            }
+            let Some(r) = u8::try_from(code).ok().and_then(Residue::from_u8) else {
+                return 0;
+            };
+            mask |= 1u8 << (MurphyGroup::from_residue(r) as u8);
+        }
+        mask
+    }
+
+    fn group_mask_3di(allowed: &[bool; Residue::COUNT]) -> u8 {
+        let mut mask = 0u8;
+        for (code, &ok) in allowed.iter().enumerate() {
+            if !ok {
+                continue;
+            }
+            let Some(st) = u8::try_from(code).ok().and_then(State3Di::from_u8) else {
+                return 0;
+            };
+            if st == State3Di::Unknown {
+                return 0;
+            }
+            mask |= 1u8 << (Structural3DiGroup::from_state3di(st) as u8);
+        }
+        mask
+    }
+
+    fn collect_group_mask_runs(
+        tokens: &[ParsedMotifToken],
+        mask_fn: fn(&[bool; Residue::COUNT]) -> u8,
+    ) -> Vec<Vec<u8>> {
+        // Same guaranteed-suffix loop invariant as `collect_strict_syncmers_from_group_runs`.
+        let mut runs: Vec<Vec<u8>> = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        for token in tokens {
+            let tok_min = token.quantifier.min_usize();
+            let tok_max = token.quantifier.max_usize();
+            let m = mask_fn(&token.allowed);
+            if m != 0 {
+                if tok_min == tok_max {
+                    cur.extend(core::iter::repeat_n(m, tok_max));
+                } else {
+                    cur.extend(core::iter::repeat_n(m, tok_min));
+                    if cur.len() >= 7 {
+                        runs.push(cur.clone());
+                    }
+                    cur.clear();
+                    cur.extend(core::iter::repeat_n(m, tok_min));
+                }
+            } else {
+                if cur.len() >= 7 {
+                    runs.push(core::mem::take(&mut cur));
+                }
+                cur.clear();
+            }
+        }
+        if cur.len() >= 7 {
+            runs.push(cur);
+        }
+        runs
+    }
+
+    fn enumerate_window_syncmers<G: Copy>(
+        sub: &[u8],
+        all_groups: [G; 8],
+        extract_run: fn(&[G], &mut Vec<SyncmerBucketId>),
+        exp_rows: &mut Vec<([SyncmerBucketId; 8], u8)>,
+        all_buckets: &mut Vec<SyncmerBucketId>,
+        scratch_syncs: &mut Vec<SyncmerBucketId>,
+    ) -> bool {
+        let w_len = sub.len();
+        let mut choices = [[0u8; 8]; MAX_DISJUNCTIVE_WINDOW_LEN];
+        let mut counts = [0u8; MAX_DISJUNCTIVE_WINDOW_LEN];
+        for (pos, &mask) in sub.iter().enumerate() {
+            let mut m = mask;
+            let mut c = 0usize;
+            while m != 0 {
+                let bit = u8::try_from(m.trailing_zeros()).unwrap_or(0);
+                choices[pos][c] = bit;
+                c += 1;
+                m &= m - 1;
+            }
+            if c == 0 {
+                return false;
+            }
+            counts[pos] = u8::try_from(c).unwrap_or(8);
+        }
+
+        exp_rows.clear();
+        all_buckets.clear();
+        let mut odom = [0u8; MAX_DISJUNCTIVE_WINDOW_LEN];
+        let mut seq_buf = [all_groups[0]; MAX_DISJUNCTIVE_WINDOW_LEN];
+        loop {
+            for pos in 0..w_len {
+                let g_idx = usize::from(choices[pos][usize::from(odom[pos])]);
+                seq_buf[pos] = all_groups[g_idx];
+            }
+            extract_run(&seq_buf[..w_len], scratch_syncs);
+            if scratch_syncs.is_empty() {
+                return false;
+            }
+            let mut row = [SyncmerBucketId::ZERO; 8];
+            let r_len = scratch_syncs.len().min(8);
+            row[..r_len].copy_from_slice(&scratch_syncs[..r_len]);
+            exp_rows.push((row, u8::try_from(r_len).unwrap_or(8)));
+            all_buckets.extend_from_slice(&scratch_syncs[..r_len]);
+
+            let mut carry = w_len;
+            while carry > 0 {
+                carry -= 1;
+                odom[carry] += 1;
+                if odom[carry] < counts[carry] {
+                    break;
+                }
+                odom[carry] = 0;
+                if carry == 0 {
+                    all_buckets.sort_unstable();
+                    all_buckets.dedup();
+                    return true;
+                }
+            }
+        }
+    }
+
+    fn greedy_hitting_set(
+        exp_rows: &[([SyncmerBucketId; 8], u8)],
+        all_buckets: &[SyncmerBucketId],
+        max_probes: usize,
+    ) -> Option<Vec<SyncmerBucketId>> {
+        let n_exp = exp_rows.len();
+        if n_exp == 0 || n_exp > MAX_DISJUNCTIVE_CARTESIAN || max_probes == 0 {
+            return None;
+        }
+        let mut covered = [false; MAX_DISJUNCTIVE_CARTESIAN];
+        let mut uncovered = n_exp;
+        let mut picked = Vec::with_capacity(max_probes.min(8));
+
+        while uncovered > 0 {
+            if picked.len() >= max_probes {
+                return None;
+            }
+            let mut best_bucket = SyncmerBucketId::ZERO;
+            let mut best_gain = 0usize;
+            for &cand in all_buckets {
+                let mut gain = 0usize;
+                for (e_idx, (row, r_len)) in exp_rows.iter().enumerate() {
+                    if !covered[e_idx] && row[..usize::from(*r_len)].contains(&cand) {
+                        gain += 1;
+                    }
+                }
+                if gain > best_gain {
+                    best_gain = gain;
+                    best_bucket = cand;
+                    if gain == uncovered {
+                        break;
+                    }
+                }
+            }
+            if best_gain == 0 {
+                return None;
+            }
+            picked.push(best_bucket);
+            for (e_idx, (row, r_len)) in exp_rows.iter().enumerate() {
+                if !covered[e_idx] && row[..usize::from(*r_len)].contains(&best_bucket) {
+                    covered[e_idx] = true;
+                    uncovered -= 1;
+                }
+            }
+        }
+        picked.sort_unstable();
+        picked.dedup();
+        Some(picked)
+    }
+
+    fn collect_disjunctive_syncmer_hitting_set<G: Copy>(
+        tokens: &[ParsedMotifToken],
+        mask_fn: fn(&[bool; Residue::COUNT]) -> u8,
+        all_groups: [G; 8],
+        extract_run: fn(&[G], &mut Vec<SyncmerBucketId>),
+    ) -> BranchSyncmerPlan {
+        let runs = Self::collect_group_mask_runs(tokens, mask_fn);
+        if runs.is_empty() {
+            return BranchSyncmerPlan::None;
+        }
+        let mut exp_rows: Vec<([SyncmerBucketId; 8], u8)> = Vec::new();
+        let mut all_buckets: Vec<SyncmerBucketId> = Vec::new();
+        let mut scratch_syncs: Vec<SyncmerBucketId> = Vec::new();
+        let mut best_plan: Option<Vec<SyncmerBucketId>> = None;
+
+        for run in &runs {
+            let n = run.len();
+            for i in 0..=n.saturating_sub(7) {
+                let mut prod = 1usize;
+                let max_j = n.min(i + MAX_DISJUNCTIVE_WINDOW_LEN);
+                for j in i..max_j {
+                    prod = prod.saturating_mul(run[j].count_ones() as usize);
+                    if prod > MAX_DISJUNCTIVE_CARTESIAN {
+                        break;
+                    }
+                    let w_len = j - i + 1;
+                    if w_len < 7 || prod <= 1 {
+                        continue;
+                    }
+                    let probe_limit = best_plan
+                        .as_ref()
+                        .map_or(MAX_DISJUNCTIVE_SYNCMER_PROBES, |bp| {
+                            bp.len().saturating_sub(1)
+                        });
+                    if probe_limit == 0 {
+                        break;
+                    }
+                    if Self::enumerate_window_syncmers(
+                        &run[i..=j],
+                        all_groups,
+                        extract_run,
+                        &mut exp_rows,
+                        &mut all_buckets,
+                        &mut scratch_syncs,
+                    ) && let Some(picked) =
+                        Self::greedy_hitting_set(&exp_rows, &all_buckets, probe_limit)
+                    {
+                        let len = picked.len();
+                        best_plan = Some(picked);
+                        if len == 1 {
+                            return BranchSyncmerPlan::Conjunctive(best_plan.unwrap_or_default());
+                        }
+                    }
+                }
+            }
+        }
+
+        match best_plan {
+            None => BranchSyncmerPlan::None,
+            Some(v) if v.len() == 1 => BranchSyncmerPlan::Conjunctive(v),
+            Some(v) => BranchSyncmerPlan::Disjunctive(v),
+        }
     }
 
     fn collect_strict_syncmers_from_group_runs<G: Copy>(
@@ -145,11 +464,11 @@ impl PrositeBranch {
         strict_syncmer_anchors
     }
 
-    pub(super) fn extract_branch_strict_syncmers(
+    pub(super) fn extract_branch_syncmer_plan(
         tokens: &[ParsedMotifToken],
         is_3di: bool,
-    ) -> Vec<SyncmerBucketId> {
-        if is_3di {
+    ) -> BranchSyncmerPlan {
+        let conjunctive = if is_3di {
             Self::collect_strict_syncmers_from_group_runs(
                 tokens,
                 Self::unique_3di_group,
@@ -159,6 +478,24 @@ impl PrositeBranch {
             Self::collect_strict_syncmers_from_group_runs(
                 tokens,
                 Self::unique_murphy_group,
+                extract_strict_open_syncmers_murphy_groups,
+            )
+        };
+        if !conjunctive.is_empty() {
+            return BranchSyncmerPlan::Conjunctive(conjunctive);
+        }
+        if is_3di {
+            Self::collect_disjunctive_syncmer_hitting_set(
+                tokens,
+                Self::group_mask_3di,
+                ALL_3DI_GROUPS,
+                extract_strict_open_syncmers_3di_groups,
+            )
+        } else {
+            Self::collect_disjunctive_syncmer_hitting_set(
+                tokens,
+                Self::group_mask_1d,
+                ALL_MURPHY_GROUPS,
                 extract_strict_open_syncmers_murphy_groups,
             )
         }
@@ -185,7 +522,7 @@ impl PrositeBranch {
                 first_small_class = SmallClassCodes::from_allowed(&token.allowed);
             }
         }
-        let strict_syncmer_anchors = Self::extract_branch_strict_syncmers(tokens, is_3di);
+        let syncmer_plan = Self::extract_branch_syncmer_plan(tokens, is_3di);
 
         let (composition_bounds, electrostatic_bounds) = if is_3di {
             (
@@ -231,7 +568,7 @@ impl PrositeBranch {
             rev_first_entry_mask32,
             composition_bounds,
             electrostatic_bounds,
-            strict_syncmer_anchors,
+            syncmer_plan,
         })
     }
 
@@ -547,24 +884,13 @@ impl PrositeBranch {
                     {
                         return self.is_match_packed_dual_anchor(target, l_code, t_code);
                     }
-                    if anchor.masks.lead_single_code.is_some()
-                        || anchor.masks.trail_single_code.is_some()
+                    if anchor.masks.delta == 0
+                        && (anchor.masks.lead_single_code.is_some()
+                            || anchor.masks.trail_single_code.is_some())
                     {
                         return self.is_match_packed_single_anchor(target);
                     }
-                    if anchor.masks.delta > 0
-                        && let (Some(l_class), Some(t_class)) = (
-                            anchor.masks.lead_small_class,
-                            anchor.masks.trail_small_class,
-                        )
-                    {
-                        return self.is_match_packed_dual_class_anchor(target, l_class, t_class);
-                    }
-                    if anchor.masks.lead_small_class.is_some()
-                        || anchor.masks.trail_small_class.is_some()
-                    {
-                        return self.is_match_packed_small_class_anchor(target);
-                    }
+                    return self.is_match_packed_teddy_simd(target);
                 }
                 self.is_match_packed_swar(packed, start_off, len_usize)
             }
@@ -631,168 +957,33 @@ impl PrositeBranch {
     }
 
     #[inline]
-    pub(super) fn is_match_packed_small_class_anchor(
-        &self,
-        target: PackedAnchorTarget<'_>,
-    ) -> bool {
-        let PackedAnchorTarget {
-            packed,
-            start_off,
-            len_usize,
-            anchor,
-        } = target;
-        let (scan_lead, scan_class, partner_mask32) = match (
-            anchor.masks.lead_small_class,
-            anchor.masks.trail_small_class,
-        ) {
-            (Some(l_c), Some(t_c)) if t_c.len < l_c.len => (false, t_c, anchor.masks.lead_mask32),
-            (Some(l_c), _) => (true, l_c, anchor.masks.trail_mask32),
-            (None, Some(t_c)) => (false, t_c, anchor.masks.lead_mask32),
-            (None, None) => return self.is_match_packed_swar(packed, start_off, len_usize),
-        };
-
-        let mut idx = 0usize;
-        let mut byte_idx = 0usize;
-        while idx + 24 <= len_usize && byte_idx + 15 <= packed.len() {
-            let w0 = read_u64_le_at(packed, byte_idx) & MASK_60BIT_12LANES;
-            let w1 = (read_u64_le_at(packed, byte_idx + 7) >> 4) & MASK_60BIT_12LANES;
-            let m0 = scan_class.lane12_eq_mask(w0);
-            if m0 != 0
-                && self.verify_single_anchor_lane_mask(target, m0, idx, scan_lead, partner_mask32)
-            {
-                return true;
-            }
-            let m1 = scan_class.lane12_eq_mask(w1);
-            if m1 != 0
-                && self.verify_single_anchor_lane_mask(
-                    target,
-                    m1,
-                    idx + 12,
-                    scan_lead,
-                    partner_mask32,
-                )
-            {
-                return true;
-            }
-            idx += 24;
-            byte_idx += 15;
+    fn verify_unpacked_u8_window(&self, win: &[u8], exact_pair_only: bool) -> bool {
+        if win.iter().any(|&c| usize::from(c) >= Residue::COUNT) {
+            return false;
         }
-
-        while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
-            let b = &packed[byte_idx..byte_idx + 5];
-            let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
-            let m = scan_class.lane8_eq_mask(w);
-            if m != 0
-                && self.verify_single_anchor_lane_mask(target, m, idx, scan_lead, partner_mask32)
-            {
-                return true;
-            }
-            idx += 8;
-            byte_idx += 5;
+        if exact_pair_only {
+            return true;
         }
-
-        if idx < len_usize {
-            let w_tail = load_partial_5bit_word(&packed[byte_idx..], len_usize - idx);
-            let m_tail = scan_class.lane8_eq_mask(w_tail);
-            if m_tail != 0
-                && self.verify_single_anchor_lane_mask(
-                    target,
-                    m_tail,
-                    idx,
-                    scan_lead,
-                    partner_mask32,
-                )
-            {
+        let mut state = !0u64;
+        for &c in win {
+            let Some(res) = Residue::from_u8(c) else {
+                return false;
+            };
+            state = self.fwd.step(state, res);
+            if (state & self.fwd.accept_bit) == 0 {
                 return true;
             }
         }
         false
     }
 
-    #[inline]
-    pub(super) fn is_match_packed_dual_class_anchor(
-        &self,
-        target: PackedAnchorTarget<'_>,
-        l_class: SmallClassCodes,
-        t_class: SmallClassCodes,
-    ) -> bool {
-        let PackedAnchorTarget {
-            packed,
-            len_usize,
-            anchor,
-            ..
-        } = target;
-        let delta = usize::from(anchor.masks.delta);
-        let delta_byte = (delta * 5) >> 3;
-        let delta_bit = (delta * 5) & 7;
-        let min_suf = usize::from(anchor.trail_min_suffix);
-        let tail_limit = len_usize.saturating_sub(delta + min_suf);
-
-        let mut idx = 0usize;
-        let mut byte_idx = 0usize;
-
-        while idx + 24 + delta <= len_usize && byte_idx + delta_byte + 16 <= packed.len() {
-            let lead128 = read_u128_le_at(packed, byte_idx);
-            let trail128 = read_u128_le_at(packed, byte_idx + delta_byte) >> delta_bit;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "Explicitly extracting low 60 bits of u128 into u64 via MASK_60BIT_12LANES"
-            )]
-            let (w_lead0, w_lead1, w_trail0, w_trail1) = (
-                (lead128 as u64) & MASK_60BIT_12LANES,
-                ((lead128 >> 60) as u64) & MASK_60BIT_12LANES,
-                (trail128 as u64) & MASK_60BIT_12LANES,
-                ((trail128 >> 60) as u64) & MASK_60BIT_12LANES,
-            );
-            let pair_mask0 = l_class.lane12_eq_mask(w_lead0) & t_class.lane12_eq_mask(w_trail0);
-            if pair_mask0 != 0
-                && self.verify_dual_anchor_swar_word(target, pair_mask0, idx, tail_limit)
-            {
-                return true;
-            }
-            let pair_mask1 = l_class.lane12_eq_mask(w_lead1) & t_class.lane12_eq_mask(w_trail1);
-            if pair_mask1 != 0
-                && self.verify_dual_anchor_swar_word(target, pair_mask1, idx + 12, tail_limit)
-            {
-                return true;
-            }
-            idx += 24;
-            byte_idx += 15;
-        }
-
-        while idx + 8 <= len_usize
-            && idx + delta + 8 <= len_usize
-            && byte_idx + delta_byte + 6 <= packed.len()
-        {
-            let lb = &packed[byte_idx..byte_idx + 5];
-            let w_lead = u64::from_le_bytes([lb[0], lb[1], lb[2], lb[3], lb[4], 0, 0, 0]);
-            let tb = &packed[byte_idx + delta_byte..byte_idx + delta_byte + 6];
-            let w_trail = (u64::from_le_bytes([tb[0], tb[1], tb[2], tb[3], tb[4], tb[5], 0, 0])
-                >> delta_bit)
-                & 0x0000_00FF_FFFF_FFFF;
-
-            let pair_mask = l_class.lane8_eq_mask(w_lead) & t_class.lane8_eq_mask(w_trail);
-            if pair_mask != 0
-                && self.verify_dual_anchor_swar_word(target, pair_mask, idx, tail_limit)
-            {
-                return true;
-            }
-            idx += 8;
-            byte_idx += 5;
-        }
-
-        self.is_match_packed_dual_class_anchor_tail(target, l_class, idx, byte_idx, tail_limit)
-    }
-
-    #[inline]
-    pub(super) fn is_match_packed_dual_class_anchor_tail(
-        &self,
-        target: PackedAnchorTarget<'_>,
-        l_class: SmallClassCodes,
-        mut idx: usize,
-        mut byte_idx: usize,
-        tail_limit: usize,
-    ) -> bool {
+    /// Cross-ISA SIMD 5-bit packed unpack + Teddy pair-prefilter (`INV-MOTIF-SIMD-PACKED-5BIT-TEDDY-9`).
+    ///
+    /// Unpacks 256-residue (`160`-byte) chunks onto a warm L1 stack buffer via [`unpack_5bit_to_u8`],
+    /// scans with [`find_teddy_pair_candidates`] (AVX2 / SSSE3 / ARM64 NEON / WASM `simd128`), and
+    /// verifies candidate windows directly in-place without re-unpacking.
+    pub(super) fn is_match_packed_teddy_simd(&self, target: PackedAnchorTarget<'_>) -> bool {
+        const CHUNK_RES: usize = 256;
         let PackedAnchorTarget {
             packed,
             start_off,
@@ -800,37 +991,62 @@ impl PrositeBranch {
             anchor,
         } = target;
         let delta = usize::from(anchor.masks.delta);
-        let min_lead = start_off + usize::from(anchor.lead_min_prefix);
-        let trail_mask32 = anchor.masks.trail_mask32;
-        while idx < tail_limit && byte_idx < packed.len() {
-            let w = if idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
-                let lb = &packed[byte_idx..byte_idx + 5];
-                u64::from_le_bytes([lb[0], lb[1], lb[2], lb[3], lb[4], 0, 0, 0])
-            } else {
-                load_partial_5bit_word(&packed[byte_idx..], tail_limit - idx)
-            };
-            if l_class.has_lane8_eq(w) {
-                let mut m = l_class.lane8_eq_mask(w);
-                while m != 0 {
-                    let lane = (m.trailing_zeros() as usize) / 5;
-                    m &= m - 1;
-                    let lead_pos = idx + lane;
-                    if lead_pos >= min_lead && lead_pos < tail_limit {
-                        let Some(r_trail) = MemberPos0::try_from_usize(lead_pos + delta)
-                            .and_then(|p| unpack_residue_at(packed, p))
-                        else {
-                            return false;
-                        };
-                        if (trail_mask32 & (1u32 << r_trail.as_u8())) != 0
-                            && self.verify_packed_candidate_window(target, lead_pos)
-                        {
-                            return true;
-                        }
-                    }
-                }
+        let min_pre = usize::from(anchor.lead_min_prefix);
+        let min_suf = usize::from(anchor.trail_min_suffix);
+        let max_pre = usize::from(anchor.lead_max_prefix);
+        let max_suf = usize::from(anchor.trail_max_suffix);
+
+        let p_start = start_off + min_pre;
+        let p_end = len_usize.saturating_sub(delta + min_suf);
+        if p_start >= p_end {
+            return false;
+        }
+        let unpack_end = p_end + delta;
+        let mut chunk_base = p_start & !7;
+        let overlap = (delta + 7) & !7;
+        let step = CHUNK_RES.saturating_sub(overlap).max(8);
+        let mut cur_p = p_start;
+        let mut chunk = [0u8; CHUNK_RES];
+
+        while chunk_base < unpack_end && cur_p < p_end {
+            let chunk_len = (unpack_end - chunk_base).min(CHUNK_RES);
+            let byte_off = (chunk_base >> 3) * 5;
+            if !unpack_5bit_to_u8(&packed[byte_off..], &mut chunk[..chunk_len]) {
+                return false;
             }
-            idx += 8;
-            byte_idx += 5;
+            let chunk_end_p = (chunk_base + chunk_len).saturating_sub(delta).min(p_end);
+            while cur_p < chunk_end_p {
+                let rel_start = cur_p - chunk_base;
+                let scan_end = (chunk_end_p - chunk_base) + delta;
+                let Some(rel_hit) =
+                    find_teddy_pair_candidates(&chunk[rel_start..scan_end], &anchor.masks)
+                else {
+                    cur_p = chunk_end_p;
+                    break;
+                };
+                let lead_pos = cur_p + rel_hit;
+                let win_start = lead_pos.saturating_sub(max_pre).max(start_off);
+                let win_end = (lead_pos + delta + 1 + max_suf).min(len_usize);
+                let matched = if win_start >= chunk_base && win_end <= chunk_base + chunk_len {
+                    self.verify_unpacked_u8_window(
+                        &chunk[win_start - chunk_base..win_end - chunk_base],
+                        anchor.exact_pair_only,
+                    )
+                } else {
+                    self.verify_packed_candidate_window(target, lead_pos)
+                };
+                if matched {
+                    return true;
+                }
+                cur_p = lead_pos + 1;
+            }
+            if chunk_base + chunk_len >= unpack_end {
+                break;
+            }
+            chunk_base += step;
+            if cur_p < chunk_base {
+                cur_p = chunk_base;
+            }
         }
         false
     }
@@ -1484,7 +1700,7 @@ impl PrositePattern {
         let mut max_len = 0usize;
         let mut anchors = branches[0].anchors;
         let mut composition_bounds = branches[0].composition_bounds;
-        let mut strict_syncmer_anchors = branches[0].strict_syncmer_anchors.clone();
+        let mut strict_syncmer_anchors = branches[0].strict_syncmer_anchors().to_vec();
 
         for b in &branches {
             min_len = min_len.min(b.fwd.min_len);
@@ -1493,7 +1709,8 @@ impl PrositePattern {
                 anchors = anchors.merge(b.anchors);
             }
             composition_bounds = composition_bounds.min_with(b.composition_bounds);
-            strict_syncmer_anchors.retain(|id| b.strict_syncmer_anchors.binary_search(id).is_ok());
+            let b_strict = b.strict_syncmer_anchors();
+            strict_syncmer_anchors.retain(|id| b_strict.binary_search(id).is_ok());
         }
 
         let multi_branch = if branches.len() >= 2 && anchors == TerminalAnchorSpec::Unanchored {
@@ -1563,7 +1780,7 @@ impl PrositePattern {
         let min_len = branch.fwd.min_len;
         let max_len = branch.fwd.len;
         let composition_bounds = branch.composition_bounds;
-        let strict_syncmer_anchors = branch.strict_syncmer_anchors.clone();
+        let strict_syncmer_anchors = branch.strict_syncmer_anchors().to_vec();
 
         Ok(Self {
             branches: vec![branch],
@@ -1575,6 +1792,14 @@ impl PrositePattern {
             composition_bounds,
             strict_syncmer_anchors,
         })
+    }
+
+    /// Returns `true` iff every branch has either a Tier 1A conjunctive or Tier 1B disjunctive
+    /// Section 5 Open Syncmer anchor plan.
+    #[inline]
+    #[must_use]
+    pub fn has_all_branches_syncmer_plan(&self) -> bool {
+        !self.branches.is_empty() && self.branches.iter().all(|b| !b.syncmer_plan.is_none())
     }
 
     #[inline]

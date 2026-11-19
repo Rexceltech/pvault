@@ -575,4 +575,34 @@ fn test_prosite_strict_anchors_selectivity_gate_envdb_thresholds() {
         &[],
         10_000
     ));
+
+    // 7. Tier 1B disjunctive sum-of-words selectivity gate (`INV-MOTIF-DISJUNCTIVE-SYNCMER-HITTING-SET-8`):
+    //    - Small vault (< 65,536) passes even with heavy bucket.
+    assert!(prosite_disjunctive_anchors_within_selectivity_gate(
+        view,
+        &[b_heavy, b_light],
+        10_000
+    ));
+    //    - Large vault (70,000, 5% = 3,500): heavy + light (> 4,050) bails out; light + empty (~52) passes!
+    assert!(!prosite_disjunctive_anchors_within_selectivity_gate(
+        view,
+        &[b_heavy, b_light],
+        70_000
+    ));
+    assert!(prosite_disjunctive_anchors_within_selectivity_gate(
+        view,
+        &[b_light, b_empty],
+        70_000
+    ));
+    //    - All-empty disjunctive set passes (0-hit short-circuit regardless of vault size).
+    assert!(prosite_disjunctive_anchors_within_selectivity_gate(
+        view,
+        &[b_empty],
+        200_000_000
+    ));
+    assert!(!prosite_disjunctive_anchors_within_selectivity_gate(
+        view,
+        &[],
+        10_000
+    ));
 }

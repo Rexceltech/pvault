@@ -8,6 +8,7 @@ use super::striped_dp::{
     NEG_INF_I16, PrecomputedSimdRowI16, StripedPssmProfileI16, score_striped_pssm_i16_scalar,
     score_striped_pssm_i16_simd, score_uniform_i16_matrix_scalar, score_uniform_i16_matrix_simd,
 };
+use super::swar_pack::{unpack_5bit_to_u8, unpack_5bit_to_u8_scalar};
 use crate::types::Residue;
 use proptest::prelude::*;
 
@@ -162,5 +163,21 @@ proptest! {
         let pssm_simd = score_striped_pssm_i16_simd(&profile, &centroid);
         let pssm_scalar = score_striped_pssm_i16_scalar(&profile, &centroid);
         prop_assert_eq!(pssm_simd, pssm_scalar);
+    }
+
+    #[test]
+    fn proptest_unpack_5bit_simd_vs_scalar_parity(
+        raw_bytes in prop::collection::vec(any::<u8>(), 0..=340),
+        out_len in 0usize..=520,
+    ) {
+        let mut out_simd = vec![0xFFu8; out_len];
+        let mut out_scalar = vec![0xFFu8; out_len];
+        let ok_simd = unpack_5bit_to_u8(&raw_bytes, &mut out_simd);
+        let ok_scalar = unpack_5bit_to_u8_scalar(&raw_bytes, &mut out_scalar);
+        prop_assert_eq!(ok_simd, ok_scalar);
+        if ok_simd {
+            prop_assert_eq!(&out_simd, &out_scalar);
+            prop_assert!(out_simd.iter().all(|&b| b < 32));
+        }
     }
 }

@@ -17,8 +17,8 @@ use super::catalog::{
     scan_sequence_motifs, scan_sequence_motifs_unindexed_oracle,
 };
 use super::{
-    MAX_MOTIF_BRANCHES, MotifQuantifier, MotifSpan, ParsedMotifToken, PrositePattern,
-    TerminalAnchorSpec,
+    BranchSyncmerPlan, MAX_DISJUNCTIVE_SYNCMER_PROBES, MAX_MOTIF_BRANCHES, MotifQuantifier,
+    MotifSpan, ParsedMotifToken, PrositePattern, TerminalAnchorSpec,
 };
 use crate::biophysics::{
     AaComposition, TerminalMetricKind, TerminusKind, TopologyComponentMask,
@@ -621,6 +621,8 @@ proptest! {
                     Just("K"),
                     Just("M"),
                     Just("[LIVMF]"),
+                    Just("[LIVMG]"),
+                    Just("[SA]"),
                     Just("x"),
                 ],
                 prop_oneof![
@@ -645,6 +647,7 @@ proptest! {
                     Just("[PQ]"),
                     Just("[RST]"),
                     Just("[CD]"),
+                    Just("[EF]"),
                     Just("A"),
                     Just("K"),
                     Just("R"),
@@ -687,14 +690,29 @@ proptest! {
             if pat.is_match(slice) {
                 let mut seq_syncmers: Vec<SyncmerBucketId> = Vec::new();
                 extract_open_syncmers_residues(&seq, &mut seq_syncmers);
-                for &anchor in pat.strict_syncmer_anchors() {
-                    prop_assert!(
-                        seq_syncmers.binary_search(&anchor).is_ok(),
-                        "1D syncmer anchor {:?} missing for '{}' on len={}",
-                        anchor,
-                        pat_1d_str,
-                        seq.len()
-                    );
+                match pat.branches()[0].syncmer_plan() {
+                    BranchSyncmerPlan::None => {}
+                    BranchSyncmerPlan::Conjunctive(anchors) => {
+                        for &anchor in anchors {
+                            prop_assert!(
+                                seq_syncmers.binary_search(&anchor).is_ok(),
+                                "1D conjunctive anchor {:?} missing for '{}' on len={}",
+                                anchor,
+                                pat_1d_str,
+                                seq.len()
+                            );
+                        }
+                    }
+                    BranchSyncmerPlan::Disjunctive(anchors) => {
+                        prop_assert!(!anchors.is_empty() && anchors.len() <= MAX_DISJUNCTIVE_SYNCMER_PROBES);
+                        prop_assert!(
+                            anchors.iter().any(|a| seq_syncmers.binary_search(a).is_ok()),
+                            "1D disjunctive hitting set {:?} missed '{}' on len={}",
+                            anchors,
+                            pat_1d_str,
+                            seq.len()
+                        );
+                    }
                 }
             }
         }
@@ -749,14 +767,29 @@ proptest! {
             if pat3.is_match_3di(&states) {
                 let mut seq_3di_syncmers: Vec<SyncmerBucketId> = Vec::new();
                 extract_open_syncmers_3di(&states, &mut seq_3di_syncmers);
-                for &anchor in pat3.strict_syncmer_anchors() {
-                    prop_assert!(
-                        seq_3di_syncmers.binary_search(&anchor).is_ok(),
-                        "3Di syncmer anchor {:?} missing for '{}' on len={}",
-                        anchor,
-                        pat_3di_str,
-                        states.len()
-                    );
+                match pat3.branches()[0].syncmer_plan() {
+                    BranchSyncmerPlan::None => {}
+                    BranchSyncmerPlan::Conjunctive(anchors) => {
+                        for &anchor in anchors {
+                            prop_assert!(
+                                seq_3di_syncmers.binary_search(&anchor).is_ok(),
+                                "3Di conjunctive anchor {:?} missing for '{}' on len={}",
+                                anchor,
+                                pat_3di_str,
+                                states.len()
+                            );
+                        }
+                    }
+                    BranchSyncmerPlan::Disjunctive(anchors) => {
+                        prop_assert!(!anchors.is_empty() && anchors.len() <= MAX_DISJUNCTIVE_SYNCMER_PROBES);
+                        prop_assert!(
+                            anchors.iter().any(|a| seq_3di_syncmers.binary_search(a).is_ok()),
+                            "3Di disjunctive hitting set {:?} missed '{}' on len={}",
+                            anchors,
+                            pat_3di_str,
+                            states.len()
+                        );
+                    }
                 }
             }
         }
@@ -1084,4 +1117,90 @@ fn test_tier1a_murphy_and_3di_syncmer_collapse_determinism() {
         three_di_multi.strict_syncmer_anchors().is_empty(),
         "3Di multi-group class [CD] must break strict syncmer run"
     );
+}
+
+#[test]
+fn test_tier1b_disjunctive_and_tier2_packed_teddy_determinism() {
+    // 1. Tier 1B disjunctive hitting-set (`INV-MOTIF-DISJUNCTIVE-SYNCMER-HITTING-SET-8`):
+    //    `[FY]-E-[LIVM]-G-S-[LIVMG]-[SA]-K` has 2-group positions `[LIVMG]` and `[SA]`,
+    //    no Tier 1A conjunctive anchors, and a sound Tier 1B disjunctive plan (`<= 16` probes).
+    let disj = PrositePattern::compile("[FY]-E-[LIVM]-G-S-[LIVMG]-[SA]-K").expect("compile disj");
+    assert!(disj.strict_syncmer_anchors().is_empty());
+    let plan = disj.branches()[0].syncmer_plan();
+    let probes = plan.disjunctive_anchors();
+    assert!(
+        !probes.is_empty() && probes.len() <= MAX_DISJUNCTIVE_SYNCMER_PROBES,
+        "expected sound disjunctive hitting set <= 16 probes, got {plan:?}"
+    );
+    for seq_str in [
+        "AAAAFELGSLSKAAAA",
+        "AAAAYEMGSGAKAAAA",
+        "AAAAFEIGSLAKAAAA",
+        "AAAAYEVGSGSKAAAA",
+    ] {
+        let seq = parse_aa(seq_str);
+        assert!(disj.is_match(PolypeptideSlice::full_length(&seq)));
+        let mut syncs = Vec::new();
+        extract_open_syncmers_residues(&seq, &mut syncs);
+        assert!(
+            probes.iter().any(|b| syncs.binary_search(b).is_ok()),
+            "disjunctive hitting set missed matching sequence {seq_str}"
+        );
+    }
+
+    // 2. Tier 2 SIMD 5-bit packed unpack + chunked Teddy (`INV-MOTIF-SIMD-PACKED-5BIT-TEDDY-9`):
+    //    Verify general-class (`> 4` aa both sides) and small-class Teddy across > 600 aa
+    //    straddling 256-residue chunk boundaries and nonzero subwindow offsets.
+    let gen_pat = PrositePattern::compile("[FWYHC]-[FWYHC]-x(2)-[DENQK]").expect("compile gen");
+    let small_pat = PrositePattern::compile("[FYW]-x(2)-[DENQ]-x(3)-[KRH]").expect("compile small");
+    assert!(gen_pat.branches()[0].has_teddy_anchor());
+    assert!(small_pat.branches()[0].has_teddy_anchor());
+
+    for hit_pos in [0usize, 7, 250, 254, 255, 256, 257, 510, 580] {
+        let mut seq = vec![Residue::A; 600];
+        // Inject general-class match `F-Y-A-A-D` at `hit_pos`
+        let motif = parse_aa("FYAAD");
+        seq[hit_pos..hit_pos + motif.len()].copy_from_slice(&motif);
+        let packed = pack_residues_5bit(&seq);
+        assert!(
+            gen_pat.is_match_packed(&packed, 600),
+            "Tier 2 general-class packed Teddy missed hit at pos={hit_pos}"
+        );
+        // Subwindow starting right at `hit_pos` (arbitrary non-8-aligned start_off)
+        assert!(
+            gen_pat.is_match_packed_subwindow(
+                &packed,
+                u16::try_from(hit_pos).expect("u16"),
+                u16::try_from(600 - hit_pos).expect("u16")
+            ),
+            "Tier 2 subwindow missed hit at start_off={hit_pos}"
+        );
+        // Subwindow starting strictly after `hit_pos` must NOT match
+        if hit_pos + 1 < 600 {
+            assert!(
+                !gen_pat.is_match_packed_subwindow(
+                    &packed,
+                    u16::try_from(hit_pos + 1).expect("u16"),
+                    u16::try_from(600 - (hit_pos + 1)).expect("u16")
+                ),
+                "Tier 2 subwindow false-positive after start_off={hit_pos}"
+            );
+        }
+
+        // Inject small-class match `W-A-A-E-A-A-A-R` at `hit_pos`
+        let mut seq2 = vec![Residue::G; 600];
+        let m2 = parse_aa("WAAEAAAR");
+        seq2[hit_pos..hit_pos + m2.len()].copy_from_slice(&m2);
+        let packed2 = pack_residues_5bit(&seq2);
+        assert!(
+            small_pat.is_match_packed(&packed2, 600),
+            "Tier 2 small-class packed Teddy missed hit at pos={hit_pos}"
+        );
+    }
+
+    // All-Ala negative control across > 512 aa
+    let neg_seq = vec![Residue::A; 600];
+    let neg_packed = pack_residues_5bit(&neg_seq);
+    assert!(!gen_pat.is_match_packed(&neg_packed, 600));
+    assert!(!small_pat.is_match_packed(&neg_packed, 600));
 }

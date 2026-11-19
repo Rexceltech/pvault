@@ -117,6 +117,30 @@ impl PrositeQueryExt for PrositePattern {
 /// postings-cardinality selectivity gate on `index` (`INV-MOTIF-SYNCMER-SELECTIVITY-BAILOUT-7`).
 #[inline]
 #[must_use]
+fn branch_syncmer_plan_within_gate(
+    view: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
+    plan: &pvault_core::prosite::BranchSyncmerPlan,
+    num_clusters: usize,
+) -> bool {
+    match plan {
+        pvault_core::prosite::BranchSyncmerPlan::None => false,
+        pvault_core::prosite::BranchSyncmerPlan::Conjunctive(anchors) => {
+            pvault_storage::syncmer_index::prosite_strict_anchors_within_selectivity_gate(
+                view,
+                anchors,
+                num_clusters,
+            )
+        }
+        pvault_core::prosite::BranchSyncmerPlan::Disjunctive(anchors) => {
+            pvault_storage::syncmer_index::prosite_disjunctive_anchors_within_selectivity_gate(
+                view,
+                anchors,
+                num_clusters,
+            )
+        }
+    }
+}
+
 pub(crate) fn pattern_uses_syncmer_shortlist_o1(
     index: &pvault_storage::format::PinnedIndexView<'_>,
     pattern: &PrositePattern,
@@ -127,21 +151,19 @@ pub(crate) fn pattern_uses_syncmer_shortlist_o1(
     let branches = pattern.branches();
     let num_clusters = index.num_clusters();
     !branches.is_empty()
-        && branches.iter().all(|b| {
-            pvault_storage::syncmer_index::prosite_strict_anchors_within_selectivity_gate(
-                view,
-                b.strict_syncmer_anchors(),
-                num_clusters,
-            )
-        })
+        && branches
+            .iter()
+            .all(|b| branch_syncmer_plan_within_gate(view, b.syncmer_plan(), num_clusters))
 }
 
 /// Exact context-free `SyncmerIndex` prefilter for [`PrositePattern`]
 /// (supporting single-branch and multi-branch `(A|B)` PROSITE and ELM patterns).
 ///
-/// Returns `Some(sorted_cluster_indices)` when **every** branch of `pattern` has `>= 1`
-/// strict 7-mer Open Syncmer anchors (`strict_syncmer_anchors`) passing the selectivity gate
-/// (`INV-MOTIF-SYNCMER-SELECTIVITY-BAILOUT-7`). Returns `None` when any branch requires a full scan.
+/// Returns `Some(sorted_cluster_indices)` when **every** branch of `pattern` has a sound
+/// Tier 1A conjunctive or Tier 1B disjunctive Open Syncmer anchor plan (`BranchSyncmerPlan`)
+/// passing the selectivity gate (`INV-MOTIF-SYNCMER-SELECTIVITY-BAILOUT-7`,
+/// `INV-MOTIF-DISJUNCTIVE-SYNCMER-HITTING-SET-8`). Returns `None` when any branch requires a
+/// sequential scan.
 #[must_use]
 pub fn query_prosite_candidate_clusters(
     view: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
@@ -152,26 +174,36 @@ pub fn query_prosite_candidate_clusters(
     let branches = pattern.branches();
     let num_clusters = index.num_clusters();
     if branches.is_empty()
-        || !branches.iter().all(|b| {
-            pvault_storage::syncmer_index::prosite_strict_anchors_within_selectivity_gate(
-                view,
-                b.strict_syncmer_anchors(),
-                num_clusters,
-            )
-        })
+        || !branches
+            .iter()
+            .all(|b| branch_syncmer_plan_within_gate(view, b.syncmer_plan(), num_clusters))
     {
         return None;
     }
 
     let mut all_candidates = Vec::new();
     for branch in branches {
-        let sync_cids = pvault_storage::syncmer_index::query_prosite_strict_anchor_clusters(
-            view,
-            branch.strict_syncmer_anchors(),
-            branch.min_len(),
-            index,
-            candidate_seqs,
-        )?;
+        let sync_cids = match branch.syncmer_plan() {
+            pvault_core::prosite::BranchSyncmerPlan::None => return None,
+            pvault_core::prosite::BranchSyncmerPlan::Conjunctive(anchors) => {
+                pvault_storage::syncmer_index::query_prosite_strict_anchor_clusters(
+                    view,
+                    anchors,
+                    branch.min_len(),
+                    index,
+                    candidate_seqs,
+                )?
+            }
+            pvault_core::prosite::BranchSyncmerPlan::Disjunctive(anchors) => {
+                pvault_storage::syncmer_index::query_prosite_disjunctive_anchor_clusters(
+                    view,
+                    anchors,
+                    branch.min_len(),
+                    index,
+                    candidate_seqs,
+                )?
+            }
+        };
         all_candidates.extend(sync_cids);
     }
 
