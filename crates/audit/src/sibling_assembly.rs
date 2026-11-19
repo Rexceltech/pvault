@@ -237,11 +237,172 @@ fn pack_7mer(window: &[Residue]) -> u64 {
     key
 }
 
-/// Strictly $O(L)$-memory exact 7-mer anchor-diagonal consensus identity check for giant
-/// cryo-EM chains (`max_len > 2048`), avoiding quadratic `AlignerScratch::trace` allocations (`INV-1`).
+const MIN_GIANT_DIAGONAL_7MER_VOTES: usize = 4;
+const MAX_GIANT_DIAGONALS: usize = 8;
+const GIANT_SAME_DIAG_MERGE_GAP: usize = 32;
+const MIN_GIANT_BLOCK_LEN: usize = 32;
+const MAX_GIANT_CHAIN_BLOCKS: usize = 64;
+
+#[derive(Copy, Clone, Debug)]
+struct GiantAlignBlock {
+    a_start: usize,
+    a_end: usize,
+    b_start: usize,
+    b_end: usize,
+    matches: usize,
+}
+
+impl GiantAlignBlock {
+    #[inline]
+    const fn len(self) -> usize {
+        self.a_end - self.a_start
+    }
+}
+
+fn collect_giant_diagonal_blocks(
+    canon_a: &[Residue],
+    canon_b: &[Residue],
+    diag: isize,
+    mut hit_positions_a: Vec<usize>,
+) -> Vec<GiantAlignBlock> {
+    hit_positions_a.sort_unstable();
+    hit_positions_a.dedup();
+    if hit_positions_a.is_empty() {
+        return Vec::new();
+    }
+
+    // Coalesce 7-mer seeds and merge same-diagonal runs separated by <= GIANT_SAME_DIAG_MERGE_GAP
+    // so multi-residue substitution runs on the same diagonal are always counted in block_len.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for pos_a in hit_positions_a {
+        let s = pos_a;
+        let e = (pos_a + 7).min(canon_a.len());
+        if let Some(last) = spans.last_mut()
+            && s <= last.1.saturating_add(GIANT_SAME_DIAG_MERGE_GAP)
+        {
+            last.1 = last.1.max(e);
+        } else {
+            spans.push((s, e));
+        }
+    }
+
+    let mut blocks = Vec::new();
+    for (mut a_s, mut a_e) in spans {
+        let b_s_raw = isize::try_from(a_s).unwrap_or(0).saturating_add(diag);
+        let b_e_raw = isize::try_from(a_e).unwrap_or(0).saturating_add(diag);
+        if b_s_raw < 0 || b_e_raw <= b_s_raw {
+            continue;
+        }
+        let mut b_s = usize::try_from(b_s_raw).unwrap_or(0);
+        let mut b_e = usize::try_from(b_e_raw).unwrap_or(0).min(canon_b.len());
+        let clamped_len = (a_e - a_s).min(b_e.saturating_sub(b_s));
+        a_e = a_s + clamped_len;
+        b_e = b_s + clamped_len;
+
+        // Extend outward strictly on exact residue matches.
+        while a_s > 0 && b_s > 0 && canon_a[a_s - 1] == canon_b[b_s - 1] {
+            a_s -= 1;
+            b_s -= 1;
+        }
+        while a_e < canon_a.len() && b_e < canon_b.len() && canon_a[a_e] == canon_b[b_e] {
+            a_e += 1;
+            b_e += 1;
+        }
+        // Trim any mismatching boundaries.
+        while a_s < a_e && canon_a[a_s] != canon_b[b_s] {
+            a_s += 1;
+            b_s += 1;
+        }
+        while a_e > a_s && canon_a[a_e - 1] != canon_b[b_e - 1] {
+            a_e -= 1;
+            b_e -= 1;
+        }
+        let block_len = a_e.saturating_sub(a_s);
+        if block_len < MIN_GIANT_BLOCK_LEN {
+            continue;
+        }
+        let matches = canon_a[a_s..a_e]
+            .iter()
+            .zip(&canon_b[b_s..b_e])
+            .filter(|(ra, rb)| ra == rb)
+            .count();
+        if matches.saturating_mul(100) >= block_len.saturating_mul(90) {
+            blocks.push(GiantAlignBlock {
+                a_start: a_s,
+                a_end: a_e,
+                b_start: b_s,
+                b_end: b_e,
+                matches,
+            });
+        }
+    }
+    blocks
+}
+
+fn best_monotone_block_chain(blocks: &mut Vec<GiantAlignBlock>) -> (usize, usize) {
+    if blocks.is_empty() {
+        return (0, 0);
+    }
+    blocks.sort_unstable_by(|x, y| {
+        x.a_start
+            .cmp(&y.a_start)
+            .then_with(|| x.b_start.cmp(&y.b_start))
+            .then_with(|| y.matches.cmp(&x.matches))
+            .then_with(|| x.a_end.cmp(&y.a_end))
+    });
+    if blocks.len() > MAX_GIANT_CHAIN_BLOCKS {
+        blocks.sort_unstable_by(|x, y| {
+            y.matches
+                .cmp(&x.matches)
+                .then_with(|| x.a_start.cmp(&y.a_start))
+                .then_with(|| x.b_start.cmp(&y.b_start))
+        });
+        blocks.truncate(MAX_GIANT_CHAIN_BLOCKS);
+        blocks.sort_unstable_by(|x, y| {
+            x.a_start
+                .cmp(&y.a_start)
+                .then_with(|| x.b_start.cmp(&y.b_start))
+                .then_with(|| y.matches.cmp(&x.matches))
+        });
+    }
+
+    let m = blocks.len();
+    let mut dp_matches = vec![0usize; m];
+    let mut dp_aligned = vec![0usize; m];
+    let mut best_matches = 0usize;
+    let mut best_aligned = 0usize;
+
+    for i in 0..m {
+        let bi = blocks[i];
+        let mut cur_m = bi.matches;
+        let mut cur_a = bi.len();
+        for j in 0..i {
+            let bj = blocks[j];
+            if bj.a_end <= bi.a_start && bj.b_end <= bi.b_start {
+                let cand_m = dp_matches[j].saturating_add(bi.matches);
+                let cand_a = dp_aligned[j].saturating_add(bi.len());
+                if cand_m > cur_m || (cand_m == cur_m && cand_a > cur_a) {
+                    cur_m = cand_m;
+                    cur_a = cand_a;
+                }
+            }
+        }
+        dp_matches[i] = cur_m;
+        dp_aligned[i] = cur_a;
+        if cur_m > best_matches || (cur_m == best_matches && cur_a > best_aligned) {
+            best_matches = cur_m;
+            best_aligned = cur_a;
+        }
+    }
+    (best_matches, best_aligned)
+}
+
+/// Strictly $O(L)$-memory non-overlapping monotone block chaining over exact 7-mer seeds for giant
+/// cryo-EM chains (`max_len > 2048`), avoiding quadratic `AlignerScratch::trace` allocations while
+/// counting every residue (including multi-residue mismatch runs) in `aligned_cols` (`INV-1`).
 fn passes_giant_chain_7mer_identity(canon_a: &[Residue], canon_b: &[Residue]) -> bool {
     let min_len = canon_a.len().min(canon_b.len());
-    if min_len < 7 {
+    if min_len < MIN_GIANT_BLOCK_LEN {
         return false;
     }
     let mut index_a: Vec<(u64, u32)> = Vec::with_capacity(canon_a.len().saturating_sub(6));
@@ -252,7 +413,7 @@ fn passes_giant_chain_7mer_identity(canon_a: &[Residue], canon_b: &[Residue]) ->
     }
     index_a.sort_unstable();
 
-    let mut diag_votes: BTreeMap<isize, usize> = BTreeMap::new();
+    let mut diag_hits: BTreeMap<isize, Vec<usize>> = BTreeMap::new();
     for (pos_b, win) in canon_b.windows(7).enumerate() {
         let key = pack_7mer(win);
         let lo = index_a.partition_point(|&(k, _)| k < key);
@@ -260,49 +421,31 @@ fn passes_giant_chain_7mer_identity(canon_a: &[Residue], canon_b: &[Residue]) ->
             if k != key {
                 break;
             }
-            let pos_a_i = isize::try_from(pos_a).unwrap_or(0);
+            let pos_a_usize = pos_a as usize;
+            let pos_a_i = isize::try_from(pos_a_usize).unwrap_or(0);
             let pos_b_i = isize::try_from(pos_b).unwrap_or(0);
-            *diag_votes.entry(pos_b_i - pos_a_i).or_insert(0) += 1;
+            diag_hits
+                .entry(pos_b_i - pos_a_i)
+                .or_default()
+                .push(pos_a_usize);
         }
     }
-    let mut top_diags: Vec<(usize, isize)> = diag_votes
-        .into_iter()
-        .map(|(diag, votes)| (votes, diag))
-        .collect();
-    top_diags.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    top_diags.truncate(4);
 
-    let mut covered_a = vec![false; canon_a.len()];
-    let mut matched_a = vec![false; canon_a.len()];
-    for &(_, diag) in &top_diags {
-        let (a_start, b_start) = if diag >= 0 {
-            (0usize, usize::try_from(diag).unwrap_or(0))
-        } else {
-            (usize::try_from(-diag).unwrap_or(0), 0usize)
-        };
-        if a_start >= canon_a.len() || b_start >= canon_b.len() {
-            continue;
-        }
-        let overlap = (canon_a.len() - a_start).min(canon_b.len() - b_start);
-        for offset in 0..overlap {
-            let ia = a_start + offset;
-            let ib = b_start + offset;
-            if canon_a[ia] == canon_b[ib] {
-                covered_a[ia] = true;
-                matched_a[ia] = true;
-            } else if !covered_a[ia] {
-                let left_ok = offset >= 1 && canon_a[ia - 1] == canon_b[ib - 1];
-                let right_ok = offset + 1 < overlap && canon_a[ia + 1] == canon_b[ib + 1];
-                if left_ok && right_ok {
-                    covered_a[ia] = true;
-                }
-            }
-        }
+    let mut ranked_diags: Vec<(usize, isize, Vec<usize>)> = diag_hits
+        .into_iter()
+        .filter(|(_, hits)| hits.len() >= MIN_GIANT_DIAGONAL_7MER_VOTES)
+        .map(|(diag, hits)| (hits.len(), diag, hits))
+        .collect();
+    ranked_diags.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked_diags.truncate(MAX_GIANT_DIAGONALS);
+
+    let mut blocks: Vec<GiantAlignBlock> = Vec::new();
+    for (_, diag, hits) in ranked_diags {
+        blocks.extend(collect_giant_diagonal_blocks(canon_a, canon_b, diag, hits));
     }
-    let aligned_cols = covered_a.iter().filter(|&&b| b).count();
-    let matches = matched_a.iter().filter(|&&b| b).count();
-    aligned_cols.saturating_mul(100) >= min_len.saturating_mul(75)
-        && matches.saturating_mul(100) >= aligned_cols.saturating_mul(90)
+    let (total_matches, total_aligned_cols) = best_monotone_block_chain(&mut blocks);
+    total_aligned_cols.saturating_mul(100) >= min_len.saturating_mul(75)
+        && total_matches.saturating_mul(100) >= total_aligned_cols.saturating_mul(90)
 }
 
 /// Permutation-invariant, bounded same-entity sequence identity predicate (`>= 90%` aligned identity

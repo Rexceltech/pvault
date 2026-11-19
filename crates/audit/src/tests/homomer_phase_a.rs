@@ -609,3 +609,95 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
         );
     }
 }
+
+#[test]
+fn phase_a_giant_chain_monotone_7mer_identity_handles_missing_loop_and_rejects_78pct_paralog() {
+    use crate::sibling_assembly::sequences_share_homologous_entity;
+    use pvault_core::search::align_dp::AlignerScratch;
+
+    const ALPHABET: [Residue; 20] = [
+        Residue::A,
+        Residue::C,
+        Residue::D,
+        Residue::E,
+        Residue::F,
+        Residue::G,
+        Residue::H,
+        Residue::I,
+        Residue::K,
+        Residue::L,
+        Residue::M,
+        Residue::N,
+        Residue::P,
+        Residue::Q,
+        Residue::R,
+        Residue::S,
+        Residue::T,
+        Residue::V,
+        Residue::W,
+        Residue::Y,
+    ];
+
+    // Deterministic high-complexity 2500-aa sequence (> MAX_SIBLING_DP_LEN = 2048)
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut seq_a = Vec::with_capacity(2500);
+    for _ in 0..2500 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let idx = usize::try_from((state >> 32) % 20).expect("mod 20");
+        seq_a.push(ALPHABET[idx]);
+    }
+
+    // 1. Positive case: internal 150-aa missing disordered loop splitting two monotone blocks on
+    //    different diagonals (0 and -150), plus ~2% point substitutions.
+    let mut seq_missing_loop = Vec::with_capacity(2350);
+    seq_missing_loop.extend_from_slice(&seq_a[..1150]);
+    seq_missing_loop.extend_from_slice(&seq_a[1300..]);
+    for pos in (20..seq_missing_loop.len()).step_by(50) {
+        let alt = ALPHABET[(seq_missing_loop[pos].as_usize() + 1) % 20];
+        seq_missing_loop[pos] = alt;
+    }
+
+    let mut scratch = AlignerScratch::default();
+    assert!(
+        sequences_share_homologous_entity(&seq_a, &seq_missing_loop, &mut scratch),
+        "Giant 2500-aa homomer with 150-aa missing internal loop must be admitted"
+    );
+    assert!(
+        sequences_share_homologous_entity(&seq_missing_loop, &seq_a, &mut scratch),
+        "Giant homomer admission must be permutation-invariant"
+    );
+
+    // 2. Negative case: 77.8% identity paralog (7 identical + 2 substituted repeating) MUST be rejected!
+    let mut seq_paralog_78 = seq_a.clone();
+    for idx in 0..seq_paralog_78.len() {
+        if idx % 9 == 7 || idx % 9 == 8 {
+            seq_paralog_78[idx] = ALPHABET[(seq_paralog_78[idx].as_usize() + 3) % 20];
+        }
+    }
+    assert!(
+        !sequences_share_homologous_entity(&seq_a, &seq_paralog_78, &mut scratch),
+        "Giant 2500-aa paralog with 77.8% true identity (7M/2X repeating) must be rejected"
+    );
+    assert!(
+        !sequences_share_homologous_entity(&seq_paralog_78, &seq_a, &mut scratch),
+        "Giant 77.8% paralog rejection must be permutation-invariant"
+    );
+
+    // 3. Negative case: repeat-rich 2500-aa sequence with 75% identity (6M/2X on tandem 16-aa repeats)
+    let mut repeat_a = Vec::with_capacity(2500);
+    for i in 0..2500 {
+        repeat_a.push(ALPHABET[(i * 7 + (i / 16)) % 20]);
+    }
+    let mut repeat_b = repeat_a.clone();
+    for i in 0..repeat_b.len() {
+        if i % 8 >= 6 {
+            repeat_b[i] = ALPHABET[(repeat_b[i].as_usize() + 5) % 20];
+        }
+    }
+    assert!(
+        !sequences_share_homologous_entity(&repeat_a, &repeat_b, &mut scratch),
+        "Repeat-rich 2500-aa paralog with 75% identity must be rejected without diagonal OR inflation"
+    );
+}
