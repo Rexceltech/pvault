@@ -30,7 +30,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         ConstructDiagnosticCategory::SurfaceAndDisulfide,
         None,
         "SURFACE_3D_SKIPPED",
-        "No linked .p3d 3D structure resolved for this chain; 3D SAP-8Å hydrophobic patch, PROPKA-lite 3D pI, Debye dipole, and 3D disulfide geometry checks skipped.".to_owned(),
+        "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa) resolved for this chain; 3D SAP-8Å hydrophobic patch, PROPKA-lite 3D pI, Debye dipole, and 3D disulfide geometry checks skipped.".to_owned(),
     ));
     if chain.cys_count >= 8 && intent == ConstructCompartmentIntent::Cytosolic {
         let (message, remediation) = if chain.cofactor_hints.is_empty() {
@@ -152,6 +152,8 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
                 "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene during purification and storage.",
             )
         };
+        let total_ss =
+            usize::from(surf.disulfide_pairs_total_count).max(surf.disulfide_pairs.len());
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,
@@ -160,8 +162,7 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
                 ConstructSpan1::try_new(first_cys, first_cys),
                 "EXPOSED_FREE_CYSTEINE_3D",
                 format!(
-                    "{total_free} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
-                    surf.disulfide_pairs.len(),
+                    "{total_free} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {total_ss} disulfide pair(s){metal_clause}, {} buried free Cys).",
                     surf.buried_free_cysteines_count
                 ),
             )
@@ -172,13 +173,15 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
         .cofactor_hints
         .iter()
         .any(|cf| is_o2_labile_fes_hint(cf));
-    let disulfide_cytosolic_warn = !surf.disulfide_pairs.is_empty()
-        && intent == ConstructCompartmentIntent::Cytosolic
-        && !has_fes;
+    let total_ss = usize::from(surf.disulfide_pairs_total_count).max(surf.disulfide_pairs.len());
+    let disulfide_cytosolic_warn =
+        total_ss > 0 && intent == ConstructCompartmentIntent::Cytosolic && !has_fes;
     if disulfide_cytosolic_warn {
-        let first_pair = &surf.disulfide_pairs[0];
-        let pair_lo = first_pair.res_i_1based.min(first_pair.res_j_1based);
-        let pair_hi = first_pair.res_i_1based.max(first_pair.res_j_1based);
+        let span = surf.disulfide_pairs.first().and_then(|first_pair| {
+            let pair_lo = first_pair.res_i_1based.min(first_pair.res_j_1based);
+            let pair_hi = first_pair.res_i_1based.max(first_pair.res_j_1based);
+            ConstructSpan1::try_new(pair_lo, pair_hi)
+        });
         let pairs_str = surf
             .disulfide_pairs
             .iter()
@@ -190,16 +193,20 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let extra_clause = if total_ss > surf.disulfide_pairs.len() {
+            format!(" (+{} more)", total_ss - surf.disulfide_pairs.len())
+        } else {
+            String::new()
+        };
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                ConstructSpan1::try_new(pair_lo, pair_hi),
+                span,
                 "DISULFIDE_IN_CYTOSOLIC",
                 format!(
-                    "{} structural disulfide bridge(s) detected in 3D ({pairs_str}) under reducing Cytosolic intent; native disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+).",
-                    surf.disulfide_pairs.len()
+                    "{total_ss} structural disulfide bridge(s) detected in 3D ({pairs_str}{extra_clause}) under reducing Cytosolic intent; native disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+)."
                 ),
             )
             .with_remediation(
@@ -288,16 +295,17 @@ fn append_chain_3d_surface_diagnostics(
         } else {
             String::new()
         };
+        let total_ss =
+            usize::from(surf.disulfide_pairs_total_count).max(surf.disulfide_pairs.len());
         out.push(make_chain_pass_diagnostic(
             chain,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
             None,
             "SURFACE_3D_AND_CYS_PASS",
             format!(
-                "3D surface, dipole ({:.1} D), and cysteine redox check passed (max SAP-8Å = {:.2} < 0.85, 0 exposed free Cys, {} disulfide pair(s){metal_note}).",
+                "3D surface, dipole ({:.1} D), and cysteine redox check passed (max SAP-8Å = {:.2} < 0.85, 0 exposed free Cys, {total_ss} disulfide pair(s){metal_note}).",
                 surf.dipole_moment_debye,
                 surf.max_sap_8a,
-                surf.disulfide_pairs.len()
             ),
         ));
     }
@@ -432,6 +440,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
     chain: &ChainViabilityDto,
     include_rescue: bool,
     fitness_abstained_pct_id: Option<f32>,
+    fitness_abstained_centroid: Option<&str>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
@@ -504,6 +513,12 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         ));
     }
     if let Some(pct_id) = fitness_abstained_pct_id {
+        let centroid_label = fitness_abstained_centroid
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || "cluster centroid".to_owned(),
+                |acc| format!("cluster centroid '{acc}'"),
+            );
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
@@ -511,7 +526,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             None,
             "EPISTASIS_FITNESS_SKIPPED",
             format!(
-                "Mutational ΔE fitness scoring abstained: aligned identity to cluster centroid is {pct_id:.1}% (< 90.0% parent-reference threshold; natural ortholog divergence is not scored as engineered point mutations)."
+                "Mutational ΔE fitness scoring abstained: aligned identity to {centroid_label} is {pct_id:.1}% (< 90.0% parent-reference threshold; natural ortholog divergence is not scored as engineered point mutations)."
             ),
         ));
     }

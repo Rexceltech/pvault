@@ -609,6 +609,102 @@ impl ConstellationSpec {
         )))
     }
 
+    /// **Single-Target Ranked Stage 2 Evaluator (`INV-3D-CONSTELLATION-RANKED-SINGLE-1`)**:
+    /// Enumerates distinct feasible assignments into an $O(1)$ stack-allocated top-`K` (`1..=3`)
+    /// accumulator ranked by (1) lowest mean Shannon entropy when `col_entropies` is provided,
+    /// (2) lowest dimensionless normalized interval-midpoint L2 residual, and (3) sorted canonical
+    /// residue positions (strictly invariant to clause/node interning order).
+    #[must_use]
+    pub fn evaluate_stage2_match_ranked_with_gaps(
+        &self,
+        residues: &[Residue],
+        atoms: &[BackboneResidueAtoms],
+        span_start_0based: u16,
+        gap_runs: &[PolymerGapRun],
+        col_entropies: Option<&[f32]>,
+        top_k: usize,
+    ) -> Vec<Vec<ConstellationConstraintMatchDto>> {
+        let len = residues.len().min(atoms.len()).min(usize::from(u16::MAX));
+        let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, len);
+        let gap_runs = canon_gaps.as_ref();
+        let mut cands = CandidateTable::default();
+        if !self.collect_candidates(&residues[..len], span_start_0based, gap_runs, &mut cands) {
+            return Vec::new();
+        }
+        if let Some(ent) = col_entropies {
+            cands.sort_nodes_by_entropy(self.nodes().len(), ent);
+        }
+        let mut coords = CandidateCoordBuf::default();
+        coords.populate_from_atoms(cands.slice(), atoms);
+        let ranked = self.solve_ranked_with_coords(&cands, coords.slice(), col_entropies, top_k);
+        ranked
+            .as_slice()
+            .iter()
+            .map(|entry| {
+                self.build_match_dtos(
+                    &entry.assigned_pos,
+                    &entry.assigned_cand_idx,
+                    coords.slice(),
+                    span_start_0based,
+                    gap_runs,
+                )
+            })
+            .collect()
+    }
+
+    /// **Single-Target Ranked Stage 2 Active-Block `NeRF` Evaluator (`INV-3D-CONSTELLATION-RANKED-SINGLE-1`)**:
+    /// Sparse active-anchor variant of [`Self::evaluate_stage2_match_ranked_with_gaps`] operating
+    /// directly on an [`AnchoredTorsionFrame`].
+    pub fn evaluate_stage2_frame_ranked(
+        &self,
+        residues: &[Residue],
+        frame: &AnchoredTorsionFrame,
+        frame_offset: usize,
+        span_start_0based: u16,
+        col_entropies: Option<&[f32]>,
+        top_k: usize,
+    ) -> anyhow::Result<Vec<Vec<ConstellationConstraintMatchDto>>> {
+        let sub_end = frame_offset.saturating_add(residues.len());
+        if sub_end > frame.len() {
+            anyhow::bail!(
+                "Residue slice {frame_offset}..{sub_end} exceeds frame len {}",
+                frame.len()
+            );
+        }
+        let len = residues.len().min(usize::from(u16::MAX));
+        let canon_frame_gaps = canonicalize_polymer_gap_runs(&frame.gap_runs, frame.len());
+        let rebased_gaps;
+        let active_gaps: &[PolymerGapRun] = if frame_offset == 0 && sub_end == frame.len() {
+            canon_frame_gaps.as_ref()
+        } else {
+            rebased_gaps = rebase_subslice_gaps(canon_frame_gaps.as_ref(), frame_offset, sub_end);
+            &rebased_gaps
+        };
+        let mut cands = CandidateTable::default();
+        if !self.collect_candidates(&residues[..len], span_start_0based, active_gaps, &mut cands) {
+            return Ok(Vec::new());
+        }
+        if let Some(ent) = col_entropies {
+            cands.sort_nodes_by_entropy(self.nodes().len(), ent);
+        }
+        let mut coords = CandidateCoordBuf::default();
+        coords.populate_from_frame(&residues[..len], frame, frame_offset, cands.slice())?;
+        let ranked = self.solve_ranked_with_coords(&cands, coords.slice(), col_entropies, top_k);
+        Ok(ranked
+            .as_slice()
+            .iter()
+            .map(|entry| {
+                self.build_match_dtos(
+                    &entry.assigned_pos,
+                    &entry.assigned_cand_idx,
+                    coords.slice(),
+                    span_start_0based,
+                    active_gaps,
+                )
+            })
+            .collect())
+    }
+
     fn build_match_dtos(
         &self,
         assigned_pos: &[u16; MAX_CONSTELLATION_NODES],
@@ -798,6 +894,251 @@ impl ConstellationSpec {
             None
         }
     }
+
+    fn build_backtrack_plan(&self, cands: &CandidateTable) -> BacktrackPlan {
+        let n_nodes = self.nodes().len();
+        let mut node_order = [0u8; MAX_CONSTELLATION_NODES];
+        for (i, slot) in node_order[..n_nodes].iter_mut().enumerate() {
+            #[expect(clippy::cast_possible_truncation, reason = "n_nodes <= 12")]
+            {
+                *slot = i as u8;
+            }
+        }
+        node_order[..n_nodes].sort_unstable_by_key(|&v| {
+            let vi = usize::from(v);
+            cands.offsets[vi + 1] - cands.offsets[vi]
+        });
+
+        let mut inv_order = [0u8; MAX_CONSTELLATION_NODES];
+        for (d, &v) in node_order[..n_nodes].iter().enumerate() {
+            #[expect(clippy::cast_possible_truncation, reason = "n_nodes <= 12")]
+            {
+                inv_order[usize::from(v)] = d as u8;
+            }
+        }
+
+        let mut depth_edge_offsets = [0u8; MAX_CONSTELLATION_NODES + 1];
+        let mut depth_edges = [DepthIncidentEdge::default(); MAX_CONSTELLATION_CONSTRAINTS];
+        let mut edge_count = 0usize;
+        for d in 0..n_nodes {
+            #[expect(clippy::cast_possible_truncation, reason = "edge_count <= 6")]
+            {
+                depth_edge_offsets[d] = edge_count as u8;
+            }
+            let v = node_order[d];
+            for c in self.constraints() {
+                let prev_opt = if c.node_a == v && usize::from(inv_order[usize::from(c.node_b)]) < d
+                {
+                    Some(c.node_b)
+                } else if c.node_b == v && usize::from(inv_order[usize::from(c.node_a)]) < d {
+                    Some(c.node_a)
+                } else {
+                    None
+                };
+                if let Some(prev_node) = prev_opt {
+                    depth_edges[edge_count] = DepthIncidentEdge {
+                        prev_node,
+                        anchor_slot: u8::from(c.atom_anchor == ResidueAtomAnchor::Cb),
+                        min_dist_sq: c.min_dist_sq,
+                        max_dist_sq: c.max_dist_sq,
+                    };
+                    edge_count += 1;
+                }
+            }
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "edge_count <= 6")]
+        {
+            depth_edge_offsets[n_nodes] = edge_count as u8;
+        }
+        BacktrackPlan {
+            node_order,
+            n_nodes,
+            depth_edge_offsets,
+            depth_edges,
+            edge_count,
+        }
+    }
+
+    fn solve_ranked_with_coords(
+        &self,
+        cands: &CandidateTable,
+        cand_ca_cb: &[[[f32; 3]; 2]],
+        col_entropies: Option<&[f32]>,
+        top_k: usize,
+    ) -> RankedTopKAssignments {
+        let plan = self.build_backtrack_plan(cands);
+        let ctx = BacktrackCtx {
+            node_order: &plan.node_order[..plan.n_nodes],
+            cand_offsets: &cands.offsets,
+            cand_flat: cands.slice(),
+            cand_ca_cb,
+            depth_edge_offsets: &plan.depth_edge_offsets,
+            depth_edges: &plan.depth_edges[..plan.edge_count],
+        };
+        let mut state = RankedSearchState {
+            spec: self,
+            col_entropies,
+            assigned_pos: [u16::MAX; MAX_CONSTELLATION_NODES],
+            assigned_cand_idx: [usize::MAX; MAX_CONSTELLATION_NODES],
+            remaining_visits: MAX_RANKED_SOLVER_VISITS,
+            top_k: RankedTopKAssignments::new(top_k),
+        };
+        ctx.search_ranked(0, &mut state);
+        state.top_k
+    }
+
+    fn score_ranked_assignment(
+        &self,
+        assigned_pos: &[u16; MAX_CONSTELLATION_NODES],
+        assigned_cand_idx: &[usize; MAX_CONSTELLATION_NODES],
+        cand_ca_cb: &[[[f32; 3]; 2]],
+        col_entropies: Option<&[f32]>,
+    ) -> RankedAssignment {
+        let n_nodes = self.nodes().len();
+        let mean_entropy = col_entropies.map_or(0.0f32, |ent| {
+            if n_nodes == 0 {
+                return MAX_SHANNON_ENTROPY_BITS;
+            }
+            let sum: f32 = assigned_pos[..n_nodes]
+                .iter()
+                .map(|&pos| finite_node_entropy(ent, pos))
+                .sum();
+            #[expect(clippy::cast_precision_loss, reason = "n_nodes <= 12 fits in f32")]
+            let denom = n_nodes as f32;
+            sum / denom
+        });
+
+        let mut geom_residual = 0.0f32;
+        for c in self.constraints() {
+            let slot = usize::from(c.atom_anchor == ResidueAtomAnchor::Cb);
+            let ca = cand_ca_cb[assigned_cand_idx[usize::from(c.node_a)]][slot];
+            let cb = cand_ca_cb[assigned_cand_idx[usize::from(c.node_b)]][slot];
+            let dist = dist_sq(ca, cb).sqrt();
+            let mid = f32::midpoint(c.min_dist_angstrom, c.max_dist_angstrom);
+            let half_width = (0.5 * (c.max_dist_angstrom - c.min_dist_angstrom))
+                .max(RANKED_GEOM_HALF_WIDTH_FLOOR_A);
+            let norm = (dist - mid) / half_width;
+            geom_residual += norm * norm;
+        }
+
+        let mut sorted_pos_key = [u16::MAX; MAX_CONSTELLATION_NODES];
+        sorted_pos_key[..n_nodes].copy_from_slice(&assigned_pos[..n_nodes]);
+        sorted_pos_key[..n_nodes].sort_unstable();
+
+        RankedAssignment {
+            mean_entropy,
+            geom_residual,
+            sorted_pos_key,
+            assigned_pos: *assigned_pos,
+            assigned_cand_idx: *assigned_cand_idx,
+        }
+    }
+}
+
+/// Maximum number of ranked distinct constellation assignments returned by single-target evaluation (`INV-3D-CONSTELLATION-RANKED-SINGLE-1`).
+pub const MAX_RANKED_CONSTELLATION_TOP_K: usize = 3;
+const MAX_RANKED_SOLVER_VISITS: usize = 8_192;
+const RANKED_GEOM_HALF_WIDTH_FLOOR_A: f32 = 1e-3;
+const MAX_SHANNON_ENTROPY_BITS: f32 = 4.321_928;
+
+#[inline]
+fn finite_node_entropy(col_entropies: &[f32], pos: u16) -> f32 {
+    col_entropies
+        .get(usize::from(pos))
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(MAX_SHANNON_ENTROPY_BITS)
+}
+
+struct BacktrackPlan {
+    node_order: [u8; MAX_CONSTELLATION_NODES],
+    n_nodes: usize,
+    depth_edge_offsets: [u8; MAX_CONSTELLATION_NODES + 1],
+    depth_edges: [DepthIncidentEdge; MAX_CONSTELLATION_CONSTRAINTS],
+    edge_count: usize,
+}
+
+#[derive(Copy, Clone)]
+struct RankedAssignment {
+    mean_entropy: f32,
+    geom_residual: f32,
+    sorted_pos_key: [u16; MAX_CONSTELLATION_NODES],
+    assigned_pos: [u16; MAX_CONSTELLATION_NODES],
+    assigned_cand_idx: [usize; MAX_CONSTELLATION_NODES],
+}
+
+impl Default for RankedAssignment {
+    fn default() -> Self {
+        Self {
+            mean_entropy: f32::INFINITY,
+            geom_residual: f32::INFINITY,
+            sorted_pos_key: [u16::MAX; MAX_CONSTELLATION_NODES],
+            assigned_pos: [u16::MAX; MAX_CONSTELLATION_NODES],
+            assigned_cand_idx: [usize::MAX; MAX_CONSTELLATION_NODES],
+        }
+    }
+}
+
+impl RankedAssignment {
+    #[inline]
+    fn cmp_rank(&self, other: &Self) -> core::cmp::Ordering {
+        self.mean_entropy
+            .total_cmp(&other.mean_entropy)
+            .then_with(|| self.geom_residual.total_cmp(&other.geom_residual))
+            .then_with(|| self.sorted_pos_key.cmp(&other.sorted_pos_key))
+    }
+}
+
+struct RankedTopKAssignments {
+    entries: [RankedAssignment; MAX_RANKED_CONSTELLATION_TOP_K],
+    len: usize,
+    cap: usize,
+}
+
+impl RankedTopKAssignments {
+    #[inline]
+    fn new(top_k: usize) -> Self {
+        Self {
+            entries: [RankedAssignment::default(); MAX_RANKED_CONSTELLATION_TOP_K],
+            len: 0,
+            cap: top_k.clamp(1, MAX_RANKED_CONSTELLATION_TOP_K),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[RankedAssignment] {
+        &self.entries[..self.len]
+    }
+
+    fn insert(&mut self, cand: RankedAssignment) {
+        if let Some(existing) = self.entries[..self.len]
+            .iter_mut()
+            .find(|e| e.sorted_pos_key == cand.sorted_pos_key)
+        {
+            if cand.cmp_rank(existing).is_lt() {
+                *existing = cand;
+                self.entries[..self.len].sort_by(RankedAssignment::cmp_rank);
+            }
+            return;
+        }
+        if self.len < self.cap {
+            self.entries[self.len] = cand;
+            self.len += 1;
+            self.entries[..self.len].sort_by(RankedAssignment::cmp_rank);
+        } else if cand.cmp_rank(&self.entries[self.cap - 1]).is_lt() {
+            self.entries[self.cap - 1] = cand;
+            self.entries[..self.cap].sort_by(RankedAssignment::cmp_rank);
+        }
+    }
+}
+
+struct RankedSearchState<'a> {
+    spec: &'a ConstellationSpec,
+    col_entropies: Option<&'a [f32]>,
+    assigned_pos: [u16; MAX_CONSTELLATION_NODES],
+    assigned_cand_idx: [usize; MAX_CONSTELLATION_NODES],
+    remaining_visits: usize,
+    top_k: RankedTopKAssignments,
 }
 
 const STACK_CAND_CAP: usize = 128;
@@ -888,6 +1229,24 @@ impl CandidateTable {
             &self.stack[..self.len]
         } else {
             &self.heap
+        }
+    }
+
+    fn sort_nodes_by_entropy(&mut self, n_nodes: usize, col_entropies: &[f32]) {
+        let offsets = self.offsets;
+        let data = if self.heap.is_empty() {
+            &mut self.stack[..self.len]
+        } else {
+            &mut self.heap[..]
+        };
+        for v in 0..n_nodes {
+            let start = offsets[v];
+            let end = offsets[v + 1];
+            data[start..end].sort_unstable_by(|&a, &b| {
+                finite_node_entropy(col_entropies, a)
+                    .total_cmp(&finite_node_entropy(col_entropies, b))
+                    .then_with(|| a.cmp(&b))
+            });
         }
     }
 }
@@ -1024,6 +1383,70 @@ impl BacktrackCtx<'_> {
             assigned_pos[v] = u16::MAX;
         }
         false
+    }
+
+    fn search_ranked(&self, depth: usize, state: &mut RankedSearchState<'_>) {
+        if state.remaining_visits == 0 {
+            return;
+        }
+        state.remaining_visits -= 1;
+
+        if depth == self.node_order.len() {
+            let scored = state.spec.score_ranked_assignment(
+                &state.assigned_pos,
+                &state.assigned_cand_idx,
+                self.cand_ca_cb,
+                state.col_entropies,
+            );
+            state.top_k.insert(scored);
+            return;
+        }
+
+        let v = usize::from(self.node_order[depth]);
+        let cand_start = self.cand_offsets[v];
+        let cand_end = self.cand_offsets[v + 1];
+        let edge_start = usize::from(self.depth_edge_offsets[depth]);
+        let edge_end = usize::from(self.depth_edge_offsets[depth + 1]);
+        let edges = &self.depth_edges[edge_start..edge_end];
+
+        let mut resolved_edges =
+            [([0.0f32; 3], 0usize, 0.0f32, 0.0f32); MAX_CONSTELLATION_CONSTRAINTS];
+        for (slot_out, e) in resolved_edges[..edges.len()].iter_mut().zip(edges) {
+            let prev_cand = state.assigned_cand_idx[usize::from(e.prev_node)];
+            let anchor_slot = usize::from(e.anchor_slot);
+            *slot_out = (
+                self.cand_ca_cb[prev_cand][anchor_slot],
+                anchor_slot,
+                e.min_dist_sq,
+                e.max_dist_sq,
+            );
+        }
+        let active_edges = &resolved_edges[..edges.len()];
+
+        'cand_loop: for cand_idx in cand_start..cand_end {
+            if state.remaining_visits == 0 {
+                break;
+            }
+            let coords_v = &self.cand_ca_cb[cand_idx];
+            for &(coord_u, anchor_slot, min_d2, max_d2) in active_edges {
+                let d2 = dist_sq(coords_v[anchor_slot], coord_u);
+                if d2 < min_d2 || d2 > max_d2 {
+                    continue 'cand_loop;
+                }
+            }
+
+            let cand_pos = self.cand_flat[cand_idx];
+            for &prev_v in &self.node_order[..depth] {
+                if state.assigned_pos[usize::from(prev_v)] == cand_pos {
+                    continue 'cand_loop;
+                }
+            }
+
+            state.assigned_pos[v] = cand_pos;
+            state.assigned_cand_idx[v] = cand_idx;
+            self.search_ranked(depth + 1, state);
+            state.assigned_pos[v] = u16::MAX;
+        }
     }
 }
 
@@ -1378,5 +1801,123 @@ mod tests {
             ConstellationSpec::parse("H1-H2:5.0..7.5, H1-H3:5.0..8.5, H2-E:2.5..5.5").unwrap();
         assert_eq!(zn_site.nodes().len(), 4);
         assert_eq!(zn_site.constraints().len(), 3);
+    }
+
+    fn make_constellation_test_atom(cb: [f32; 3]) -> BackboneResidueAtoms {
+        BackboneResidueAtoms {
+            n: [cb[0] - 1.0, cb[1] - 1.5, cb[2]],
+            ca: [cb[0], cb[1] - 1.5, cb[2]],
+            c: [cb[0] + 1.0, cb[1] - 1.5, cb[2]],
+            o: [cb[0] + 1.5, cb[1] - 1.0, cb[2]],
+            cb,
+        }
+    }
+
+    #[test]
+    fn rca7_ranked_constellation_entropy_priority_and_no_128_cap() {
+        // Conserved C-terminal triad outranks 140 earlier N-terminal decoys (> 128 leaf cap).
+        let mut seq = Vec::new();
+        let mut atoms = Vec::new();
+        let mut entropies = Vec::new();
+        for decoy in 0..140usize {
+            #[expect(clippy::cast_precision_loss, reason = "decoy < 140 fits in f32")]
+            let x = (decoy as f32) * 40.0;
+            seq.extend_from_slice(&[Residue::S, Residue::H, Residue::D]);
+            atoms.push(make_constellation_test_atom([x, 0.0, 0.0]));
+            atoms.push(make_constellation_test_atom([x + 6.0, 0.0, 0.0]));
+            atoms.push(make_constellation_test_atom([x + 6.0, 5.75, 0.0]));
+            entropies.extend_from_slice(&[3.2f32, 3.2f32, 3.2f32]);
+        }
+        let conserved_start = seq.len();
+        let cx = 140.0 * 40.0;
+        seq.extend_from_slice(&[Residue::S, Residue::H, Residue::D]);
+        atoms.push(make_constellation_test_atom([cx, 0.0, 0.0]));
+        atoms.push(make_constellation_test_atom([cx + 6.0, 0.0, 0.0]));
+        atoms.push(make_constellation_test_atom([cx + 6.0, 5.75, 0.0]));
+        entropies.extend_from_slice(&[0.05f32, 0.05f32, 0.05f32]);
+
+        let spec = ConstellationSpec::parse("S-H:4.5..7.5, H-D:4.5..7.0").unwrap();
+        let ranked = spec.evaluate_stage2_match_ranked_with_gaps(
+            &seq,
+            &atoms,
+            0,
+            &[],
+            Some(&entropies),
+            MAX_RANKED_CONSTELLATION_TOP_K,
+        );
+        assert_eq!(ranked.len(), MAX_RANKED_CONSTELLATION_TOP_K);
+        assert_eq!(
+            usize::from(ranked[0][0].pos_a_1based.get()),
+            conserved_start + 1,
+            "Conserved C-terminal triad must rank #1 ahead of 140 N-terminal decoys"
+        );
+    }
+
+    #[test]
+    fn rca7_ranked_constellation_midpoint_permutation_invariance_and_degenerate() {
+        let spec = ConstellationSpec::parse("S-H:4.5..7.5, H-D:4.5..7.0").unwrap();
+        let seq2 = vec![
+            Residue::S,
+            Residue::H,
+            Residue::D,
+            Residue::S,
+            Residue::H,
+            Residue::D,
+        ];
+        // Without entropies, tighter normalized midpoint L2 residual outranks boundary decoy.
+        let atoms2 = vec![
+            make_constellation_test_atom([0.0, 0.0, 0.0]),
+            make_constellation_test_atom([7.45, 0.0, 0.0]),
+            make_constellation_test_atom([7.45, 6.95, 0.0]),
+            make_constellation_test_atom([50.0, 0.0, 0.0]),
+            make_constellation_test_atom([56.0, 0.0, 0.0]),
+            make_constellation_test_atom([56.0, 5.75, 0.0]),
+        ];
+        let ranked_no_ent = spec.evaluate_stage2_match_ranked_with_gaps(
+            &seq2,
+            &atoms2,
+            0,
+            &[],
+            None,
+            MAX_RANKED_CONSTELLATION_TOP_K,
+        );
+        assert_eq!(ranked_no_ent.len(), 2);
+        assert_eq!(ranked_no_ent[0][0].pos_a_1based.get(), 4);
+        assert_eq!(ranked_no_ent[1][0].pos_a_1based.get(), 1);
+
+        // Clause-reordering permutation invariance on exact ties + degenerate min == max interval.
+        let atoms_tie = vec![
+            make_constellation_test_atom([0.0, 0.0, 0.0]),
+            make_constellation_test_atom([6.0, 0.0, 0.0]),
+            make_constellation_test_atom([6.0, 5.75, 0.0]),
+            make_constellation_test_atom([50.0, 0.0, 0.0]),
+            make_constellation_test_atom([56.0, 0.0, 0.0]),
+            make_constellation_test_atom([56.0, 5.75, 0.0]),
+        ];
+        let spec_rev = ConstellationSpec::parse("H-D:4.5..7.0, S-H:4.5..7.5").unwrap();
+        let fwd = spec.evaluate_stage2_match_ranked_with_gaps(&seq2, &atoms_tie, 0, &[], None, 3);
+        let rev =
+            spec_rev.evaluate_stage2_match_ranked_with_gaps(&seq2, &atoms_tie, 0, &[], None, 3);
+        let pos_sets = |m: &[Vec<ConstellationConstraintMatchDto>]| -> Vec<Vec<u16>> {
+            m.iter()
+                .map(|assign| {
+                    let mut p = Vec::new();
+                    for edge in assign {
+                        p.push(edge.pos_a_1based.get());
+                        p.push(edge.pos_b_1based.get());
+                    }
+                    p.sort_unstable();
+                    p.dedup();
+                    p
+                })
+                .collect()
+        };
+        assert_eq!(pos_sets(&fwd), pos_sets(&rev));
+
+        let deg_spec = ConstellationSpec::parse("S-H:6.0..6.0").unwrap();
+        let deg_ranked =
+            deg_spec.evaluate_stage2_match_ranked_with_gaps(&seq2, &atoms_tie, 0, &[], None, 3);
+        assert_eq!(deg_ranked.len(), 2);
+        assert!(deg_ranked[0][0].distance_angstroms.is_finite());
     }
 }

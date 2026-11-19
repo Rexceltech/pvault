@@ -703,6 +703,8 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     pub folded_surface_residues_count: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disulfide_pairs: Vec<DisulfideCysPairDto<S>>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub disulfide_pairs_total_count: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exposed_free_cysteines: Vec<ExposedFreeCysDto<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
@@ -755,6 +757,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             surface_aggregation_patch_total_count: 0,
             folded_surface_residues_count: 0,
             disulfide_pairs: Vec::new(),
+            disulfide_pairs_total_count: 0,
             exposed_free_cysteines: Vec::new(),
             exposed_free_cysteines_total_count: 0,
             buried_free_cysteines_count: 0,
@@ -859,6 +862,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             surface_aggregation_patch_total_count: self.surface_aggregation_patch_total_count,
             folded_surface_residues_count: self.folded_surface_residues_count,
             disulfide_pairs,
+            disulfide_pairs_total_count: self.disulfide_pairs_total_count,
             exposed_free_cysteines,
             exposed_free_cysteines_total_count: self.exposed_free_cysteines_total_count,
             buried_free_cysteines_count: self.buried_free_cysteines_count,

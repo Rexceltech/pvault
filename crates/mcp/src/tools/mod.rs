@@ -143,27 +143,70 @@ impl<S: VaultStorage> McpServer<S> {
         }
     }
 
+    #[inline]
+    pub(super) const fn is_remote_http_transport(&self) -> bool {
+        matches!(
+            self.artifact_transport,
+            crate::ArtifactTransport::RemoteHttpSink { .. }
+        )
+    }
+
+    /// Truncates a UTF-8 text artifact to `<= max_bytes` on a clean line or char boundary.
+    #[must_use]
+    pub(super) fn truncate_utf8_preview(bytes: &[u8], max_bytes: usize) -> (String, bool) {
+        let text = String::from_utf8_lossy(bytes);
+        if text.len() <= max_bytes {
+            return (text.into_owned(), false);
+        }
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let prefix = &text[..end];
+        let cut = prefix
+            .rfind('\n')
+            .filter(|&nl| nl >= end / 2)
+            .map_or(end, |nl| nl + 1);
+        (text[..cut].to_owned(), true)
+    }
+
     pub(super) fn write_or_sink_artifact(
         &self,
         output_path: Option<&str>,
         bytes: Vec<u8>,
     ) -> anyhow::Result<(Option<String>, Option<String>)> {
-        if let Some(path_str) = output_path.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(parent) = Path::new(path_str).parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
+        let trimmed_path = output_path.map(str::trim).filter(|s| !s.is_empty());
+        match &self.artifact_transport {
+            crate::ArtifactTransport::RemoteHttpSink { sink, base_origin } => {
+                if let Some(path_str) = trimmed_path {
+                    anyhow::bail!(
+                        "Client-supplied output_path ('{path_str}') is not supported over remote HTTP MCP because the server cannot write to your local filesystem. Omit output_path to receive a downloadable download_url (and bounded inline preview where supported)."
+                    );
+                }
+                let raw_url = sink(bytes);
+                let resolved_url = match base_origin {
+                    Some(origin) if raw_url.starts_with('/') => format!("{origin}{raw_url}"),
+                    _ => raw_url,
+                };
+                Ok((None, Some(resolved_url)))
             }
-            let file = std::fs::File::create(path_str)?;
-            let mut out_writer = BufWriter::with_capacity(256 * 1024, file);
-            out_writer.write_all(&bytes)?;
-            out_writer.flush()?;
-            Ok((Some(path_str.to_string()), None))
-        } else if let Some(ref sink) = self.artifact_sink {
-            let url = sink(bytes);
-            Ok((None, Some(url)))
-        } else {
-            anyhow::bail!("output_path is required when no remote HTTP artifact sink is attached")
+            crate::ArtifactTransport::LocalFilesystem => {
+                let Some(path_str) = trimmed_path else {
+                    anyhow::bail!(
+                        "output_path is required when no remote HTTP artifact sink is attached"
+                    );
+                };
+                if let Some(parent) = Path::new(path_str).parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let file = std::fs::File::create(path_str)?;
+                let mut out_writer = BufWriter::with_capacity(256 * 1024, file);
+                out_writer.write_all(&bytes)?;
+                out_writer.flush()?;
+                Ok((Some(path_str.to_string()), None))
+            }
         }
     }
 }

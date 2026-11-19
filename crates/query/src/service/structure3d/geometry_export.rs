@@ -82,21 +82,24 @@ impl<S: VaultStorage> VaultService<S> {
             bound_cofactors: &resolved_3d.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved_3d.cofactor_contact_positions,
         })?;
-        if let Some(ref spec) = query.constellation
-            && spec.matches_stage1_residues_with_gaps(
+        if let Some(ref spec) = query.constellation {
+            let ranked = if spec.matches_stage1_residues_with_gaps(
                 active_residues,
                 origin_0based,
                 &report.polymer_gap_runs,
-            )
-        {
-            report.constellation_matches = spec
-                .evaluate_stage2_frame(
+            ) {
+                spec.evaluate_stage2_frame_ranked(
                     active_residues,
                     &resolved_3d.ensemble.state0,
                     0,
                     origin_0based,
+                    col_entropies.as_deref(),
+                    pvault_3d::MAX_RANKED_CONSTELLATION_TOP_K,
                 )?
-                .unwrap_or_default();
+            } else {
+                Vec::new()
+            };
+            report.set_constellation_evaluation(ranked);
         }
         Ok(report)
     }
@@ -174,25 +177,28 @@ impl<S: VaultStorage> VaultService<S> {
             bound_cofactors: &resolved.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved.cofactor_contact_positions,
         })?;
-        if let Some(spec) = constellation
-            && spec.matches_stage1_residues_with_gaps(
+        if let Some(spec) = constellation {
+            let ranked = if spec.matches_stage1_residues_with_gaps(
                 &resolved.residues,
                 origin_0based,
                 &report.polymer_gap_runs,
-            )
-        {
-            let atoms = resolved
-                .ensemble
-                .state0
-                .reconstruct_full(&resolved.residues)?;
-            report.constellation_matches = spec
-                .evaluate_stage2_match_with_gaps(
+            ) {
+                let atoms = resolved
+                    .ensemble
+                    .state0
+                    .reconstruct_full(&resolved.residues)?;
+                spec.evaluate_stage2_match_ranked_with_gaps(
                     &resolved.residues,
                     &atoms,
                     origin_0based,
                     &report.polymer_gap_runs,
+                    None,
+                    pvault_3d::MAX_RANKED_CONSTELLATION_TOP_K,
                 )
-                .unwrap_or_default();
+            } else {
+                Vec::new()
+            };
+            report.set_constellation_evaluation(ranked);
         }
         Ok(report)
     }

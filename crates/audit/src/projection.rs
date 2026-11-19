@@ -174,6 +174,9 @@ impl AtomConstructProjection {
             let sap_total = s_construct.surface_aggregation_patch_total_count.max(
                 u16::try_from(s_construct.surface_aggregation_patches.len()).unwrap_or(u16::MAX),
             );
+            let ss_total = s_construct
+                .disulfide_pairs_total_count
+                .max(u16::try_from(s_construct.disulfide_pairs.len()).unwrap_or(u16::MAX));
             let cys_total = s_construct
                 .exposed_free_cysteines_total_count
                 .max(u16::try_from(s_construct.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
@@ -186,6 +189,7 @@ impl AtomConstructProjection {
                 surface_aggregation_patch_total_count: sap_total,
                 folded_surface_residues_count: s_construct.folded_surface_residues_count,
                 disulfide_pairs: s_construct.disulfide_pairs,
+                disulfide_pairs_total_count: ss_total,
                 exposed_free_cysteines: s_construct.exposed_free_cysteines,
                 exposed_free_cysteines_total_count: cys_total,
                 buried_free_cysteines_count: s_construct.buried_free_cysteines_count,
@@ -268,6 +272,7 @@ impl AtomConstructProjection {
     ) -> ChainSurfaceAuditDto {
         let c_len = construct_residues.len();
         let raw_sap_len = s.surface_aggregation_patches.len();
+        let raw_ss_len = s.disulfide_pairs.len();
         let raw_cys_len = s.exposed_free_cysteines.len();
         let raw_ep_len = s.electrostatic_patches.len();
         let surface_aggregation_patches: Vec<_> = s
@@ -315,6 +320,12 @@ impl AtomConstructProjection {
             surface_aggregation_patches.len(),
             s.surface_aggregation_patch_total_count,
         );
+        let ss_total = reconcile_projected_total_count(
+            raw_ss_len,
+            pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES,
+            disulfide_pairs.len(),
+            s.disulfide_pairs_total_count,
+        );
         let cys_total = reconcile_projected_total_count(
             raw_cys_len,
             16,
@@ -333,6 +344,7 @@ impl AtomConstructProjection {
             surface_aggregation_patch_total_count: sap_total,
             folded_surface_residues_count: s.folded_surface_residues_count,
             disulfide_pairs,
+            disulfide_pairs_total_count: ss_total,
             exposed_free_cysteines,
             exposed_free_cysteines_total_count: cys_total,
             buried_free_cysteines_count: s.buried_free_cysteines_count,

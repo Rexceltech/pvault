@@ -712,9 +712,9 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
 #[test]
 fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
     let mut wide_sto = String::from("# STOCKHOLM 1.0\n#=GF ID WideCompaction\n#=GF AC PF90999.1\n");
-    let wide_seq = "ACDEFGHIKLMNPQRSTVWY".repeat(12);
+    let wide_seq = "ACDEFGHIKLMNPQRSTVWY".repeat(16);
     for seq_idx in 0..64 {
-        let name = format!("WIDE_{seq_idx:03}/1-240");
+        let name = format!("WIDE_{seq_idx:03}/1-320");
         let _ = writeln!(
             wide_sto,
             "#=GS {name} DE TaxID=9606 Wide multidomain cytosolic test protein record {seq_idx} with rich metadata"

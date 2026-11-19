@@ -916,6 +916,7 @@ fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
         quaternary_interface_mask: &[],
         post_sp_cys_count: rep.chains[0].cys_count,
         fitness_abstained_pct_id: None,
+        fitness_abstained_centroid: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
     });
@@ -929,6 +930,7 @@ fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
         quaternary_interface_mask: &[],
         post_sp_cys_count: rep.chains[1].cys_count,
         fitness_abstained_pct_id: None,
+        fitness_abstained_centroid: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
     }));
@@ -1060,7 +1062,7 @@ fn assert_short_metal_3d_corroborated_vs_rod(
 
     let mut compact: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..seq.len())
         .map(|i| {
-            #[expect(clippy::cast_precision_loss, reason = "test idx < 32")]
+            #[expect(clippy::cast_precision_loss, reason = "test idx < 64")]
             let x = (i as f32) * 3.8;
             place_atom_with_cb([x, 0.0, 25.0])
         })
@@ -1111,9 +1113,9 @@ fn assert_short_metal_3d_corroborated_vs_rod(
 fn batch5b_short_metal_spans_enforce_3d_geometry_and_reject_unfolded_rods() {
     let parse =
         |s: &[u8]| -> Vec<Residue> { s.iter().filter_map(|&b| Residue::from_ascii(b)).collect() };
-    // 1. fe4s4_ferredoxin (`C-x(2)-C-x(2)-C-x(3)-C`, span_len = 11 < 14)
+    // 1. fe4s4_ferredoxin (`C-x(2)-C-x(2)-C-x(3)-C`, span_len = 11 < 14; padded to >= 30 aa)
     assert_short_metal_3d_corroborated_vs_rod(
-        &parse(b"AAKLCSECISCSKVCAAKL"),
+        &parse(b"AAKLCSECISCSKVCAAKLAAKLAAGGAAGK"),
         &[
             (4, [0.0, 0.0, 0.0]),
             (7, [7.0, 0.0, 0.0]),
@@ -1123,9 +1125,9 @@ fn batch5b_short_metal_spans_enforce_3d_geometry_and_reject_unfolded_rods() {
         "fe4s4_ferredoxin",
         4,
     );
-    // 2. radical_sam_cxxxcyyc (`C-x(3)-C-x(2)-C`, span_len = 8 < 14)
+    // 2. radical_sam_cxxxcyyc (`C-x(3)-C-x(2)-C`, span_len = 8 < 14; padded to >= 30 aa)
     assert_short_metal_3d_corroborated_vs_rod(
-        &parse(b"AAKLCNIQCNYCAAKL"),
+        &parse(b"AAKLCNIQCNYCAAKLAAKLAAGGAAGKAAKL"),
         &[
             (4, [0.0, 0.0, 0.0]),
             (8, [6.5, 0.0, 0.0]),
@@ -1134,9 +1136,9 @@ fn batch5b_short_metal_spans_enforce_3d_geometry_and_reject_unfolded_rods() {
         "radical_sam_cxxxcyyc",
         3,
     );
-    // 3. ring_finger_c3hc4 (`C-x-H-x-[LIVMFY]-C-x(2)-C-[LIVMYA]`, span_len = 10 < 14)
+    // 3. ring_finger_c3hc4 (`C-x-H-x-[LIVMFY]-C-x(2)-C-[LIVMYA]`, span_len = 10 < 14; padded to >= 30 aa)
     assert_short_metal_3d_corroborated_vs_rod(
-        &parse(b"AAKLCKHVLCKACAAKL"),
+        &parse(b"AAKLCKHVLCKACAAKLAAKLAAGGAAGKAAK"),
         &[
             (4, [0.0, 0.0, 0.0]),
             (6, [5.5, 0.0, 0.0]),
@@ -1337,5 +1339,111 @@ fn batch5b_structured_liability_motif_crop_and_protease_span() {
             .iter()
             .all(|m| m.span.is_none_or(|sp| sp.end_1based() <= 10)),
         "Cropped bounds 1..=10 must exclude SEA motif at 11..=15: {filtered:?}"
+    );
+}
+
+#[test]
+fn rca4_cluster_id_clade_scope_respects_90pct_fitness_gate_and_preserves_dms_batch() {
+    use crate::ConstructAuditQuery;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    // 60-aa centroid + 15 mildly varied cluster members so APC epistasis runs cleanly.
+    let centroid = "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAG";
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID RasClade\n#=GF AC PF00071.1\n");
+    let _ = writeln!(sto, "sp|P01119|RAS1_PHYPO {centroid}");
+    let alt_aas = *b"AVILSTNQ";
+    for idx in 1..=15usize {
+        let mut s = centroid.as_bytes().to_vec();
+        s[idx % 20] = alt_aas[idx % alt_aas.len()];
+        s[(idx * 3) % 55] = alt_aas[(idx + 3) % alt_aas.len()];
+        let seq_s = String::from_utf8(s).expect("utf8");
+        let _ = writeln!(sto, "MEM_{idx:02} {seq_s}");
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pv_path = tmp.path().join("rca4_clade.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("parse");
+    vw.finish(&pv_path).expect("finish");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap")).expect("reader"),
+    );
+    let svc = VaultService::new(reader);
+
+    // 1. Divergent ortholog (~70% identity -> 18 mutations out of 60) with explicit cluster_id:
+    //    MUST abstain from construct_fitness (< 90%), emit EPISTASIS_FITNESS_SKIPPED citing
+    //    RAS1_PHYPO, while STILL computing dms_window and batch_leaderboard!
+    let mut ortho_bytes = centroid.as_bytes().to_vec();
+    for pos in (0..60).step_by(3) {
+        if pos < 54 {
+            ortho_bytes[pos] = if ortho_bytes[pos] == b'A' { b'W' } else { b'A' };
+        }
+    }
+    let ortho_seq = String::from_utf8(ortho_bytes).expect("utf8");
+    let mut batch_mut = ortho_seq.as_bytes().to_vec();
+    batch_mut[11] = b'D';
+    let batch_seqs = vec![String::from_utf8(batch_mut).expect("utf8")];
+    let mut q_div = ConstructAuditQuery::new(&ortho_seq);
+    q_div.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(ClusterId::ZERO));
+    q_div.include_epistasis = true;
+    q_div.dms_span = Some(cspan(10, 14));
+    q_div.batch_construct_seqs = Some(&batch_seqs);
+
+    let rep_div = svc.audit_construct(&q_div).expect("divergent audit");
+    assert!(
+        rep_div.chains[0].construct_fitness.is_none(),
+        "Explicit cluster_id with < 90% ortholog must abstain from construct_fitness: {:?}",
+        rep_div.chains[0].construct_fitness
+    );
+    let skip_diag = rep_div
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "EPISTASIS_FITNESS_SKIPPED")
+        .expect("must emit EPISTASIS_FITNESS_SKIPPED");
+    assert!(
+        skip_diag.message.contains("RAS1_PHYPO") && skip_diag.message.contains("90.0%"),
+        "EPISTASIS_FITNESS_SKIPPED must name centroid accession and 90.0% floor: {}",
+        skip_diag.message
+    );
+    assert!(
+        rep_div.dms_window.is_some(),
+        "dms_window must still succeed when construct_fitness abstains"
+    );
+    assert!(
+        rep_div
+            .batch_leaderboard
+            .as_ref()
+            .is_some_and(|b| !b.is_empty()),
+        "batch_leaderboard must still succeed when construct_fitness abstains"
+    );
+
+    // 2. Point mutant (>= 90% identity -> 1 mutation out of 60) with explicit cluster_id:
+    //    MUST populate construct_fitness with explicit reference_accession and reference_pct_id.
+    let mut near_bytes = centroid.as_bytes().to_vec();
+    near_bytes[11] = b'D';
+    let near_seq = String::from_utf8(near_bytes).expect("utf8");
+    let mut q_near = ConstructAuditQuery::new(&near_seq);
+    q_near.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(ClusterId::ZERO));
+    q_near.include_epistasis = true;
+    let rep_near = svc.audit_construct(&q_near).expect("near mutant audit");
+    let fit = rep_near.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect(">= 90% mutant must compute construct_fitness");
+    assert_eq!(
+        fit.reference_accession.as_deref(),
+        Some("sp|P01119|RAS1_PHYPO")
+    );
+    assert!(
+        fit.reference_pct_id >= 95.0,
+        "expected >= 95% reference_pct_id, got {}",
+        fit.reference_pct_id
     );
 }

@@ -55,6 +55,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         quaternary_interface_mask,
         post_sp_cys_count: chain.cys_count,
         fitness_abstained_pct_id: None,
+        fitness_abstained_centroid: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
     })
@@ -165,14 +166,16 @@ pub(super) struct PartialDomainRescueFixture {
 
 pub(super) fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixture {
     let dag1 = dag1_human_residues();
-    let partial_seq = dag1[29..422].to_vec();
+    // 500 / 895 = 55.9% coverage: strictly partial (< 90% pI_3D threshold, non-zero offset 29)
+    // while exceeding the 50% surface 3D coverage floor (`INV-AUDIT-3D-SURFACE-COVERAGE-FLOOR-1`).
+    let partial_seq = dag1[29..529].to_vec();
     let pi = std::f32::consts::PI;
     let helix_angles = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); partial_seq.len()];
     let partial_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&partial_seq, &helix_angles);
     let mut partial_p3d = build_synthetic_precomputed_3d(
         &partial_seq,
         partial_atoms,
-        CanonicalSpan0::from_raw(0, 393),
+        CanonicalSpan0::from_raw(0, 500),
     );
     partial_p3d.rep_residues.clone_from(&dag1);
     let (_, full_hoisted) = build_single_sequence_clade_and_hoisted(&dag1);

@@ -542,6 +542,8 @@ pub struct InspectClusterParams {
     pub sdp_rules: Option<String>,
     #[serde(default)]
     pub max_leaves: Option<u16>,
+    #[serde(default)]
+    pub output_path: Option<String>,
 }
 
 impl InspectClusterParams {

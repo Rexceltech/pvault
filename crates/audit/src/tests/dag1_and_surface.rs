@@ -488,9 +488,10 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
     assert_eq!(cys_var.sequence.len(), 689);
     assert_eq!(cys_var.sequence.as_bytes()[9], b'S');
 
-    let partial_seq = dag1_with_cys[29..422].to_vec();
-    let partial_atoms = spaced_atoms[29..422].to_vec();
-    let partial_span = CanonicalSpan0::from_raw(29, 393);
+    // 500 / 895 = 55.9% coverage: passes >= 50% surface floor while staying below 90% pI_3D floor.
+    let partial_seq = dag1_with_cys[29..529].to_vec();
+    let partial_atoms = spaced_atoms[29..529].to_vec();
+    let partial_span = CanonicalSpan0::from_raw(29, 500);
     let partial_p3d = build_synthetic_precomputed_3d(&partial_seq, partial_atoms, partial_span);
     let partial_surf = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&partial_p3d),
@@ -698,7 +699,7 @@ fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
     );
     assert!(!pross_full.is_empty());
     for m in &pross_full {
-        assert!((30..=422).contains(&m.position_1based.get()));
+        assert!((30..=529).contains(&m.position_1based.get()));
         assert_eq!(
             m.wt_aa,
             fx.dag1[usize::from(m.position_1based.get()) - 1].to_char()
@@ -713,12 +714,12 @@ fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
     );
     for p in &rescue_orphan.serp_patches {
         assert!(
-            (30..=422).contains(&p.span.start_1based())
-                && (30..=422).contains(&p.span.end_1based())
+            (30..=529).contains(&p.span.start_1based())
+                && (30..=529).contains(&p.span.end_1based())
         );
     }
     for m in &rescue_orphan.pross_rescue_mutations {
-        assert!((30..=422).contains(&m.position_1based.get()));
+        assert!((30..=529).contains(&m.position_1based.get()));
         assert_eq!(
             m.wt_aa,
             fx.dag1[usize::from(m.position_1based.get()) - 1].to_char()
@@ -765,7 +766,7 @@ fn wave2_partial_p3d_chain_local_span_cropped_construct_rescue_parity() {
     );
     assert!(!pross_crop.is_empty());
     for m in &pross_crop {
-        assert!((1..=393).contains(&m.position_1based.get()));
+        assert!((1..=500).contains(&m.position_1based.get()));
         assert_eq!(
             m.wt_aa,
             cropped_689[usize::from(m.position_1based.get()) - 1].to_char()
@@ -793,7 +794,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
     fx.partial_p3d = build_synthetic_precomputed_3d(
         &fx.partial_seq,
         loop_atoms,
-        CanonicalSpan0::from_raw(0, 393),
+        CanonicalSpan0::from_raw(0, 500),
     );
     fx.partial_p3d.rep_residues.clone_from(&fx.dag1);
     fx.partial_p3d.resolved_3d.structure_source = Some(pvault_core::types::StructureSource::WwPdb);
@@ -1228,5 +1229,264 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
             .liability_motifs
             .iter()
             .any(|m| m.starts_with("@c_term_lys_clipping"))
+    );
+}
+
+fn build_rca1a_102_chain_p3d(
+    p3d_path: &std::path::Path,
+    wt_res: &[Residue],
+) -> std::sync::Arc<
+    pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::f32::consts::PI;
+    use std::sync::Arc;
+
+    let mut pw = StructureVaultWriter::new();
+    let wt_angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); wt_res.len()];
+    let wt_atoms = synthesize_ideal_backbone(wt_res, &wt_angles);
+    let mut wt_frame =
+        AnchoredTorsionFrame::from_cartesian(wt_res, &wt_atoms, None).expect("wt frame");
+    wt_frame.quality_q = vec![95u8; wt_res.len()];
+    pw.add_chain(P3dChainInput {
+        accession: "AF-P01116-F1".to_owned(),
+        secondary_accession: Some("RASK_HUMAN".to_owned()),
+        description: "KRAS WT".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: wt_res.to_vec(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(wt_res.len()).unwrap()).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 95,
+        col1_worst_quality_q: 92,
+        states_3di: extract_3di_sequence(&wt_atoms),
+        state0_frame: wt_frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+    .expect("add chain 0");
+
+    let filler_res: Vec<Residue> = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMN"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let filler_angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); filler_res.len()];
+    let filler_atoms = synthesize_ideal_backbone(&filler_res, &filler_angles);
+    let filler_frame =
+        AnchoredTorsionFrame::from_cartesian(&filler_res, &filler_atoms, None).expect("filler");
+    let filler_3di = extract_3di_sequence(&filler_atoms);
+    for idx in 1..=100u32 {
+        pw.add_chain(P3dChainInput {
+            accession: format!("FILLER_{idx:03}"),
+            secondary_accession: None,
+            description: "Filler".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: filler_res.clone(),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(filler_res.len()).unwrap()).unwrap(),
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 80,
+            col1_worst_quality_q: 75,
+            states_3di: filler_3di.clone(),
+            state0_frame: filler_frame.clone(),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add filler");
+    }
+
+    let bad101_res: Vec<Residue> = "GGGGSSSSGGGGSSSSGGGGSSSSGGGGSSSSGGGGSSSSGGGGSSSSGGGGSSSSGGGG"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let bad101_angles = vec![(-135.0 * PI / 180.0, 135.0 * PI / 180.0, PI); bad101_res.len()];
+    let bad101_atoms = synthesize_ideal_backbone(&bad101_res, &bad101_angles);
+    let mut bad101_frame =
+        AnchoredTorsionFrame::from_cartesian(&bad101_res, &bad101_atoms, None).expect("bad101");
+    bad101_frame.quality_q = vec![30u8; bad101_res.len()];
+    pw.add_chain(P3dChainInput {
+        accession: "UNRELATED_101".to_owned(),
+        secondary_accession: None,
+        description: "Unrelated chain at ChainId(101)".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: bad101_res.clone(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(bad101_res.len()).unwrap()).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 30,
+        col1_worst_quality_q: 25,
+        states_3di: extract_3di_sequence(&bad101_atoms),
+        state0_frame: bad101_frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+    .expect("add chain 101");
+    pw.finish(p3d_path).expect("finish p3d");
+    Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(p3d_path).expect("mmap p3d"))
+            .expect("open p3d"),
+    )
+}
+
+#[test]
+fn rca1a_raw_numeric_header_101_and_homology_guard() {
+    use crate::ConstructAuditQuery;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let wt_str = concat!(
+        "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAG",
+        "QEEYSAMRDQYMRTGEGFLCVFAINNTKSFEDIHQYREQIKRVKDSDDVPMVLVGNKCDL"
+    );
+    let mut mut_bytes = wt_str.as_bytes().to_vec();
+    mut_bytes[11] = b'D';
+    let mut_str = String::from_utf8(mut_bytes).expect("utf8");
+    let wt_res: Vec<Residue> = wt_str.bytes().filter_map(Residue::from_ascii).collect();
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID RasFamily\n#=GF AC PF00071.1\nsp|P01116|RASK_HUMAN {wt_str}\n//\n"
+    );
+    let pv_path = tmp.path().join("ras_rca1a.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("parse");
+    vw.finish(&pv_path).expect("finish pvault");
+    let pv_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap")).expect("open"));
+    let p3d_reader = build_rca1a_102_chain_p3d(&tmp.path().join("ras_rca1a.p3d"), &wt_res);
+
+    let svc = VaultService::new(pv_reader).with_structure_vault(p3d_reader);
+    let ctrl_fasta = format!(">RASK_HUMAN\n{mut_str}");
+    let mut q_ctrl = ConstructAuditQuery::new(&ctrl_fasta);
+    q_ctrl.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(ClusterId::ZERO));
+    let rep_ctrl = svc.audit_construct(&q_ctrl).expect("control audit");
+    let ctrl_surf = rep_ctrl.chains[0]
+        .surface_audit
+        .as_ref()
+        .expect("control must have 3D surface");
+
+    for (label, fasta) in [
+        ("raw_header_101", mut_str.clone()),
+        ("chain_101_header", format!(">chain_101\n{mut_str}")),
+        ("unrelated_acc_header", format!(">UNRELATED_101\n{mut_str}")),
+    ] {
+        let mut q = ConstructAuditQuery::new(&fasta);
+        q.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(ClusterId::ZERO));
+        let rep = svc.audit_construct(&q).expect("audit");
+        let surf = rep.chains[0]
+            .surface_audit
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label} must resolve homologous cluster 3D template"));
+        assert_eq!(surf.isoelectric_point_3d, ctrl_surf.isoelectric_point_3d);
+        assert_eq!(rep.chains[0].longest_idr, 0);
+        assert!(
+            !rep.diagnostics
+                .iter()
+                .any(|d| d.code == "SURFACE_3D_SKIPPED")
+        );
+    }
+}
+
+#[test]
+fn rca1a_surface_3d_coverage_floor_and_rescue_abstention() {
+    use crate::ConstructAuditQuery;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_core::types::CanonicalSpan0;
+    use pvault_storage::backend::LocalMmapStorage;
+    use std::f32::consts::PI;
+
+    let dag1 = dag1_human_residues();
+    let short_partial = dag1[29..422].to_vec();
+    let short_angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); short_partial.len()];
+    let short_atoms = synthesize_ideal_backbone(&short_partial, &short_angles);
+    let partial_p3d = build_synthetic_precomputed_3d(
+        &short_partial,
+        short_atoms,
+        CanonicalSpan0::from_raw(29, 393),
+    );
+    let low_cov_ctx = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&partial_p3d),
+        pvault_core::types::PolypeptideSlice::full_length(&dag1),
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    assert!(low_cov_ctx.surface_audit.is_none());
+    let mut low_cov_dto = build_test_dag1_chain_dto(&dag1);
+    low_cov_dto.surface_audit = None;
+    let low_cov_diags = build_test_chain_diagnostics(
+        &low_cov_dto,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    assert!(low_cov_diags.iter().any(|d| d.code == "SURFACE_3D_SKIPPED"));
+    assert!(
+        !low_cov_diags
+            .iter()
+            .any(|d| d.code == "SURFACE_3D_AND_CYS_PASS")
+    );
+    let low_cov_rescue = evaluate_standalone_3d_rescue_without_cluster(
+        &dag1,
+        ConstructCompartmentIntent::Cytosolic,
+        Some(&partial_p3d),
+        &low_cov_ctx,
+        &[],
+    );
+    assert!(low_cov_rescue.serp_patches.is_empty());
+    assert!(low_cov_rescue.pross_rescue_mutations.is_empty());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tiny_str = "ACDEFGHIKLMNPQRSTVWYACDEF";
+    let tiny_res: Vec<Residue> = tiny_str.bytes().filter_map(Residue::from_ascii).collect();
+    let tiny_angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); tiny_res.len()];
+    let tiny_atoms = synthesize_ideal_backbone(&tiny_res, &tiny_angles);
+    let tiny_frame =
+        AnchoredTorsionFrame::from_cartesian(&tiny_res, &tiny_atoms, None).expect("tiny frame");
+    let tiny_p3d = build_single_cah2_p3d(
+        &tmp.path().join("tiny.p3d"),
+        &tiny_res,
+        &tiny_atoms,
+        tiny_frame,
+        95,
+        95,
+    );
+    let tiny_pv = build_idr_refutation_pvault(&tmp, tiny_str);
+    let tiny_svc = VaultService::new(tiny_pv).with_structure_vault(tiny_p3d);
+    let mut q_tiny = ConstructAuditQuery::new(tiny_str);
+    q_tiny.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(ClusterId::ZERO));
+    q_tiny.include_rescue = true;
+    let rep_tiny = tiny_svc.audit_construct(&q_tiny).expect("tiny audit");
+    assert!(rep_tiny.chains[0].surface_audit.is_none());
+    assert!(
+        rep_tiny
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SURFACE_3D_SKIPPED")
+    );
+    assert!(
+        !rep_tiny
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SURFACE_3D_AND_CYS_PASS")
+    );
+    assert!(
+        rep_tiny
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PROSS_RESCUE_SKIPPED")
     );
 }

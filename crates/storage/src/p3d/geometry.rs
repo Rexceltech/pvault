@@ -332,7 +332,9 @@ pub fn evaluate_3d_geometry_report_rebased(
         spatial_conservation: Some(spatial_summary),
         bound_cofactors,
         cofactor_contact_positions,
+        constellation_matched: None,
         constellation_matches: Vec::new(),
+        constellation_alternatives: Vec::new(),
         polymer_gap_runs: canon_gap_runs.into_owned(),
     })
 }
@@ -386,25 +388,28 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             bound_cofactors: &resolved.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved.cofactor_contact_positions,
         })?;
-        if let Some(spec) = constellation
-            && spec.matches_stage1_residues_with_gaps(
+        if let Some(spec) = constellation {
+            let ranked = if spec.matches_stage1_residues_with_gaps(
                 &resolved.residues,
                 origin_0based,
                 &report.polymer_gap_runs,
-            )
-        {
-            let atoms = resolved
-                .ensemble
-                .state0
-                .reconstruct_full(&resolved.residues)?;
-            report.constellation_matches = spec
-                .evaluate_stage2_match_with_gaps(
+            ) {
+                let atoms = resolved
+                    .ensemble
+                    .state0
+                    .reconstruct_full(&resolved.residues)?;
+                spec.evaluate_stage2_match_ranked_with_gaps(
                     &resolved.residues,
                     &atoms,
                     origin_0based,
                     &report.polymer_gap_runs,
+                    None,
+                    pvault_3d::MAX_RANKED_CONSTELLATION_TOP_K,
                 )
-                .unwrap_or_default();
+            } else {
+                Vec::new()
+            };
+            report.set_constellation_evaluation(ranked);
         }
         Ok(report)
     }

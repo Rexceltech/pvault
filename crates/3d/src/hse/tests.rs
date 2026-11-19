@@ -1735,3 +1735,62 @@ fn test_electrostatic_patches_retains_convex_folded_protrusion_and_excludes_idr_
         "Convex folded residue E1 must remain included at pLDDT=95"
     );
 }
+
+#[test]
+fn rca2_disulfide_pairs_total_count_exceeds_inline_cap_of_16() {
+    // 18 well-separated disulfide pairs (C-C at 4.0 A CB-CB; pairs separated by 30 A in X,
+    // sequence separation >= 5 via 4 inert Alanines between paired Cysteines).
+    let mut seq = Vec::new();
+    let mut atoms = Vec::new();
+    for pair_idx in 0..18usize {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "pair_idx < 18 fits exactly in f32"
+        )]
+        let base_x = (pair_idx as f32) * 30.0;
+        // First Cys of pair
+        seq.push(Residue::C);
+        atoms.push(BackboneResidueAtoms {
+            n: [base_x - 1.0, 0.0, 0.0],
+            ca: [base_x, 0.0, 0.0],
+            c: [base_x + 1.0, 0.0, 0.0],
+            o: [base_x + 1.5, 0.5, 0.0],
+            cb: [base_x, 1.5, 0.0],
+        });
+        // 4 spacer Alanines far away in Y so |i - j| == 5 >= MIN_DISULFIDE_SEQ_SEP
+        for sp in 0..4usize {
+            #[expect(clippy::cast_precision_loss, reason = "sp < 4 fits exactly in f32")]
+            let y = 50.0 + (sp as f32) * 5.0;
+            seq.push(Residue::A);
+            atoms.push(BackboneResidueAtoms {
+                n: [base_x - 1.0, y, 0.0],
+                ca: [base_x, y, 0.0],
+                c: [base_x + 1.0, y, 0.0],
+                o: [base_x + 1.5, y + 0.5, 0.0],
+                cb: [base_x, y + 1.5, 0.0],
+            });
+        }
+        // Second Cys of pair: CB at [base_x, 5.5, 0.0] -> 4.0 A CB-CB, CA at [base_x, 5.2, 0.0] -> 5.2 A CA-CA
+        seq.push(Residue::C);
+        atoms.push(BackboneResidueAtoms {
+            n: [base_x - 1.0, 5.2, 0.0],
+            ca: [base_x, 5.2, 0.0],
+            c: [base_x + 1.0, 5.2, 0.0],
+            o: [base_x + 1.5, 5.7, 0.0],
+            cb: [base_x, 5.5, 0.0],
+        });
+    }
+    let (_, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(
+        summary.disulfide_pairs.len(),
+        16,
+        "Inline disulfide_pairs must cap at MAX_REPORTED_CYS_AUDIT_ENTRIES (16)"
+    );
+    assert_eq!(
+        summary.disulfide_pairs_total_count, 18,
+        "disulfide_pairs_total_count must report the full 18 detected disulfide pairs"
+    );
+}

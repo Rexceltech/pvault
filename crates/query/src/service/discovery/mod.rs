@@ -781,6 +781,41 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
+    /// Verifies that a header-resolved `.p3d` template shares genuine sequence homology with
+    /// `construct_residues` (`>= 50%` construct coverage and `>= 40%` aligned identity,
+    /// `INV-AUDIT-HEADER-3D-HOMOLOGY-1`).
+    fn precomputed_3d_matches_construct_homology(
+        loaded: &PrecomputedCluster3d,
+        construct_residues: &[Residue],
+    ) -> bool {
+        if construct_residues.is_empty() || loaded.atoms0.is_empty() {
+            return false;
+        }
+        let active_full = loaded.active_3d_residues();
+        let active_seq = &active_full[..loaded.atoms0.len().min(active_full.len())];
+        if active_seq.is_empty() {
+            return false;
+        }
+        let proj = pvault_core::types::FrameProjection::<
+            pvault_core::types::ModelAtom,
+            pvault_core::types::Construct,
+        >::build(active_seq, construct_residues);
+        let aligned_pairs = proj.aligned_pair_count();
+        if aligned_pairs == 0 || aligned_pairs.saturating_mul(2) < construct_residues.len() {
+            return false;
+        }
+        let mut exact_matches = 0usize;
+        for (a_idx, &a_res) in active_seq.iter().enumerate() {
+            if let Some(a0) = pvault_core::types::ModelAtomIdx0::try_from_usize(a_idx)
+                && let Some(q0) = proj.project_0based(a0)
+                && construct_residues.get(q0.as_usize()).copied() == Some(a_res)
+            {
+                exact_matches += 1;
+            }
+        }
+        exact_matches.saturating_mul(5) >= aligned_pairs.saturating_mul(2)
+    }
+
     #[must_use]
     pub fn resolve_chain_precomputed_3d(
         &self,
@@ -799,16 +834,21 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
             if let Some(tok) = header.split_whitespace().next()
-                && !tok.is_empty()
+                && matches!(
+                    pvault_storage::p3d::P3dChainSelector::parse(tok),
+                    Some(pvault_storage::p3d::P3dChainSelector::ByAccession(_))
+                )
             {
                 if pvault_storage::p3d::AfdbModelSelector::parse(tok).is_none()
                     && let Some(sid) = self.lookup_first_masked_pvault_seq(tok, false)
                     && let Some(loaded) = self.resolve_precomputed_seq_3d(sid)
+                    && Self::precomputed_3d_matches_construct_homology(&loaded, residues)
                 {
                     return Some(loaded);
                 }
                 if let Ok(chain) = self.resolve_and_load_p3d_chain_canonical(tok, false)
                     && let Some(loaded) = Self::loaded_chain_into_precomputed(chain)
+                    && Self::precomputed_3d_matches_construct_homology(&loaded, residues)
                 {
                     return Some(loaded);
                 }

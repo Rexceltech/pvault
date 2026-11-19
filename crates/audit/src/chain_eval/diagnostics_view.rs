@@ -33,6 +33,7 @@ struct ChainEvoFinalizeMeta<'a> {
     clade_profile: Option<&'a CladeConservationProfile>,
     aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
     fitness_abstained_pct_id: Option<f32>,
+    fitness_abstained_centroid: Option<&'a str>,
     exposed_3d_mask: Option<&'a [bool]>,
     structured_3d_core_mask: Option<&'a [bool]>,
     hse_up_per_residue: Option<&'a [u8]>,
@@ -110,6 +111,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             clade_profile: evo_3d.clade_profile.as_ref(),
             aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
             fitness_abstained_pct_id: evo_3d.fitness_abstained_pct_id,
+            fitness_abstained_centroid: evo_3d.fitness_abstained_centroid.as_deref(),
             exposed_3d_mask: evo_3d.exposed_3d_mask.as_deref(),
             structured_3d_core_mask: evo_3d.structured_3d_core_mask.as_deref(),
             hse_up_per_residue: evo_3d.hse_up_per_residue.as_deref(),
@@ -235,7 +237,11 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
     spine: &PrecomputedChainSpine,
 ) {
     let residues = construct_slice.residues();
-    let pre_resolved_3d = spine.pre_resolved_3d.as_deref();
+    let effective_3d = surf_ctx
+        .surface_audit
+        .is_some()
+        .then_some(spine.pre_resolved_3d.as_deref())
+        .flatten();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
     evo_3d.construct_rescue = query.include_rescue.then(|| {
         if let (Some(clade_profile), Some(hoisted)) = (evo_3d.clade_profile.as_ref(), hoisted_opt) {
@@ -244,7 +250,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                 clade_profile,
                 hoisted,
                 &RescueEval3dContext {
-                    precomputed_3d: pre_resolved_3d,
+                    precomputed_3d: effective_3d,
                     cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
                     projection: surf_ctx.projection.as_ref(),
                     quaternary_interface_mask: Some(quaternary_interface_mask),
@@ -262,7 +268,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
             evaluate_standalone_3d_rescue_without_cluster(
                 residues,
                 query.intent,
-                pre_resolved_3d,
+                effective_3d,
                 &surf_ctx,
                 quaternary_interface_mask,
             )
@@ -402,6 +408,7 @@ fn build_mature_raw_chain_diagnostics(
         quaternary_interface_mask,
         post_sp_cys_count,
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
+        fitness_abstained_centroid: evo_meta.fitness_abstained_centroid,
         crop_abstention_reason: evo_meta.crop_abstention_reason,
         is_cropped_slice: false,
     })
@@ -489,6 +496,7 @@ fn build_cropped_core_chain_diagnostics(
         quaternary_interface_mask: &[],
         post_sp_cys_count: post_sp_cys,
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
+        fitness_abstained_centroid: evo_meta.fitness_abstained_centroid,
         crop_abstention_reason: None,
         is_cropped_slice: true,
     }))

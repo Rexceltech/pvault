@@ -461,6 +461,7 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
         surface_aggregation_patch_total_count: 0,
         folded_surface_residues_count: 30,
         disulfide_pairs: Vec::new(),
+        disulfide_pairs_total_count: 0,
         exposed_free_cysteines: vec![
             pvault_3d::ExposedFreeCysDto {
                 residue_1based: cpos(5),
@@ -705,7 +706,7 @@ fn wave4a_tandem_repeat_interval_isolation_detects_second_repeat_without_double_
         "Interval-anchored repeat evaluation must detect Repeat 2 mutation at construct pos 110: {:?}",
         ch.violations
     );
-    let fit = ch.construct_fitness.expect("construct_fitness");
+    let fit = ch.construct_fitness.as_ref().expect("construct_fitness");
     assert_eq!(
         fit.mutated_positions, 1,
         "Repeat 1 (WT, 0 muts) + Repeat 2 (1 mut) must report mutated_positions == 1 without double-counting"
@@ -774,6 +775,7 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
         delta_e_epistatic: 0.0,
         delta_e_total: -1.3,
         effect_class: MutationalEffectClass::Destabilizing,
+        ..ConstructFitnessSummary::default()
     };
     let benef = ConstructFitnessSummary {
         mutated_positions: 1,
@@ -781,15 +783,16 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
         delta_e_epistatic: 0.0,
         delta_e_total: 0.6,
         effect_class: MutationalEffectClass::Beneficial,
+        ..ConstructFitnessSummary::default()
     };
     let wt = ConstructFitnessSummary::default();
 
     let mut ab = MultiDomainFitnessAccumulator::default();
-    ab.push(destab);
-    ab.push(benef);
+    ab.push(&destab);
+    ab.push(&benef);
     let mut ba = MultiDomainFitnessAccumulator::default();
-    ba.push(benef);
-    ba.push(destab);
+    ba.push(&benef);
+    ba.push(&destab);
     assert_eq!(
         ab.summary.effect_class,
         MutationalEffectClass::Destabilizing
@@ -797,11 +800,11 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
     assert_eq!(ab.summary.effect_class, ba.summary.effect_class);
 
     let mut wt_b = MultiDomainFitnessAccumulator::default();
-    wt_b.push(wt);
-    wt_b.push(benef);
+    wt_b.push(&wt);
+    wt_b.push(&benef);
     let mut b_wt = MultiDomainFitnessAccumulator::default();
-    b_wt.push(benef);
-    b_wt.push(wt);
+    b_wt.push(&benef);
+    b_wt.push(&wt);
     assert_eq!(wt_b.summary.effect_class, MutationalEffectClass::Beneficial);
     assert_eq!(wt_b.summary.effect_class, b_wt.summary.effect_class);
 
@@ -1177,6 +1180,7 @@ fn run_idr_diags(
         quaternary_interface_mask: &[],
         post_sp_cys_count: 0,
         fitness_abstained_pct_id: None,
+        fitness_abstained_centroid: None,
         crop_abstention_reason: abstention,
         is_cropped_slice: is_cropped,
     })

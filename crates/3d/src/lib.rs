@@ -24,7 +24,8 @@ pub mod surface;
 pub use crate::constellation::{
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
     DistanceConstraintSpec, MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS,
-    MAX_CONSTELLATION_DIST_ANGSTROM, MAX_CONSTELLATION_NODES, ResidueAtomAnchor,
+    MAX_CONSTELLATION_DIST_ANGSTROM, MAX_CONSTELLATION_NODES, MAX_RANKED_CONSTELLATION_TOP_K,
+    ResidueAtomAnchor,
 };
 
 pub use crate::hse::{

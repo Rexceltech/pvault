@@ -34,6 +34,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) quaternary_interface_mask: &'a [bool],
     pub(super) post_sp_cys_count: u16,
     pub(super) fitness_abstained_pct_id: Option<f32>,
+    pub(super) fitness_abstained_centroid: Option<&'a str>,
     pub(super) crop_abstention_reason: Option<&'a str>,
     pub(super) is_cropped_slice: bool,
 }
@@ -80,6 +81,7 @@ pub(super) fn build_single_chain_diagnostics(
         input.chain,
         input.include_rescue,
         input.fitness_abstained_pct_id,
+        input.fitness_abstained_centroid,
         &mut out,
     );
     out

@@ -113,14 +113,14 @@ fn merge_window_violations(
     }
 }
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct MultiDomainFitnessAccumulator {
     pub(crate) summary: ConstructFitnessSummary,
     worst_mutated_tier: Option<MutationalEffectClass>,
 }
 
 impl MultiDomainFitnessAccumulator {
-    pub(crate) fn push(&mut self, win_fit: ConstructFitnessSummary) {
+    pub(crate) fn push(&mut self, win_fit: &ConstructFitnessSummary) {
         self.summary.mutated_positions = self
             .summary
             .mutated_positions
@@ -216,10 +216,16 @@ fn aligned_identity_pct_from_counts(exact: usize, denom: usize) -> f32 {
     }
 }
 
+struct FitnessEvalOutcome {
+    construct_fitness: Option<ConstructFitnessSummary>,
+    fitness_abstained_pct_id: Option<f32>,
+    fitness_abstained_centroid: Option<String>,
+}
+
 fn finalize_multidomain_evo_extras(
     any_evaluated: bool,
     mut merged_violations: Vec<ConstructColumnViolationDto>,
-    (construct_fitness, fitness_abstained_pct_id): (Option<ConstructFitnessSummary>, Option<f32>),
+    fitness: FitnessEvalOutcome,
     primary_bundle: Option<PrimaryDomainEvoBundle>,
 ) -> (
     ChainEvolutionaryAnd3dExtras,
@@ -246,8 +252,9 @@ fn finalize_multidomain_evo_extras(
         (
             ChainEvolutionaryAnd3dExtras {
                 violations: merged_violations,
-                construct_fitness,
-                fitness_abstained_pct_id,
+                construct_fitness: fitness.construct_fitness,
+                fitness_abstained_pct_id: fitness.fitness_abstained_pct_id,
+                fitness_abstained_centroid: fitness.fitness_abstained_centroid,
                 clade_neff,
                 clade_profile: Some(primary.clade_profile),
                 aligned_query_cols: primary.aligned_query_cols,
@@ -263,8 +270,9 @@ fn finalize_multidomain_evo_extras(
         (
             ChainEvolutionaryAnd3dExtras {
                 violations: merged_violations,
-                construct_fitness,
-                fitness_abstained_pct_id,
+                construct_fitness: fitness.construct_fitness,
+                fitness_abstained_pct_id: fitness.fitness_abstained_pct_id,
+                fitness_abstained_centroid: fitness.fitness_abstained_centroid,
                 ..ChainEvolutionaryAnd3dExtras::default()
             },
             None,
@@ -317,7 +325,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             };
             let (_, ref clade_profile, ref hoisted) = table_cache[idx_in_cache];
-            acc_fitness.push(hoisted.evaluate_construct_residues(win_slice));
+            acc_fitness.push(&hoisted.evaluate_construct_residues(win_slice));
             any_evaluated = true;
 
             let is_exact_member = self.reader().is_exact_cluster_member(
@@ -367,18 +375,37 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
 
         let aligned_pct_id = aligned_identity_pct_from_counts(total_exact, total_denom);
-        let fitness_pair =
-            if has_explicit_reference_parent || aligned_pct_id >= MIN_PARENT_FITNESS_IDENTITY_PCT {
-                (Some(acc_fitness.summary), None)
-            } else {
-                (None, any_evaluated.then_some(aligned_pct_id))
-            };
+        let primary_centroid_acc = domain_cover
+            .first()
+            .and_then(|hit| self.lookup_cluster_centroid_accession(hit.cluster_id));
+        let fitness_outcome = if aligned_pct_id >= MIN_PARENT_FITNESS_IDENTITY_PCT {
+            let mut summary = acc_fitness.summary;
+            summary.reference_accession = primary_centroid_acc;
+            summary.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
+            FitnessEvalOutcome {
+                construct_fitness: Some(summary),
+                fitness_abstained_pct_id: None,
+                fitness_abstained_centroid: None,
+            }
+        } else {
+            FitnessEvalOutcome {
+                construct_fitness: None,
+                fitness_abstained_pct_id: any_evaluated.then_some(aligned_pct_id),
+                fitness_abstained_centroid: any_evaluated.then_some(primary_centroid_acc).flatten(),
+            }
+        };
         finalize_multidomain_evo_extras(
             any_evaluated,
             merged_violations,
-            fitness_pair,
+            fitness_outcome,
             primary_bundle,
         )
+    }
+
+    fn lookup_cluster_centroid_accession(self, cluster_id: ClusterId) -> Option<String> {
+        let meta = self.reader().cluster_meta(cluster_id)?;
+        let centroid_sid = pvault_core::types::SeqId::new(meta.first_seq_id)?;
+        self.reader().metadata().get_accession(centroid_sid).ok()
     }
 
     fn ensure_domain_table_cached(
@@ -470,14 +497,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             aligned_query_cols.as_deref(),
         );
         let aligned_pct_id = aligned_identity_pct_from_counts(exact_cnt, denom_cnt);
-        let (construct_fitness, fitness_abstained_pct_id) =
-            if has_explicit_reference_parent || aligned_pct_id >= MIN_PARENT_FITNESS_IDENTITY_PCT {
-                (
-                    Some(hoisted.evaluate_construct_residues(&chain.residues)),
-                    None,
-                )
+        let centroid_acc = self.lookup_cluster_centroid_accession(cid);
+        // `INV-AUDIT-CLADE-VS-PARENT-FITNESS-1`: explicit `cluster_id` / `family_name` selects
+        // evolutionary clade scope without waiving `MIN_PARENT_FITNESS_IDENTITY_PCT` (90.0%).
+        let (construct_fitness, fitness_abstained_pct_id, fitness_abstained_centroid) =
+            if aligned_pct_id >= MIN_PARENT_FITNESS_IDENTITY_PCT {
+                let mut fit = hoisted.evaluate_construct_residues(&chain.residues);
+                fit.reference_accession = centroid_acc;
+                fit.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
+                (Some(fit), None, None)
             } else {
-                (None, Some(aligned_pct_id))
+                (None, Some(aligned_pct_id), centroid_acc)
             };
         let gating = hoisted.gating_mode;
         let ep_rep = hoisted.epistasis_report.clone();
@@ -487,6 +517,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 violations,
                 construct_fitness,
                 fitness_abstained_pct_id,
+                fitness_abstained_centroid,
                 clade_neff,
                 clade_profile: Some(clade_profile),
                 aligned_query_cols,

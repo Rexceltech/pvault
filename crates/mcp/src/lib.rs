@@ -43,9 +43,23 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::Arc;
 
-/// Callback invoked when `pvault_materialize_msa` or `pvault_synthesize_multimer_msa` omits `output_path`
-/// over remote Streamable HTTP MCP, returning a downloadable relative URL (`/result/download/{ticket_id}`).
+/// Callback invoked when an MCP tool sinks a downloadable artifact over remote Streamable HTTP MCP,
+/// returning a relative download path (`/result/download/{ticket_id}`).
 pub type ArtifactUrlSink = Arc<dyn Fn(Vec<u8>) -> String + Send + Sync>;
+
+/// Closed domain ADT separating local `stdio` filesystem exports from remote Streamable HTTP MCP
+/// artifact downloads (`INV-MCP-REMOTE-ARTIFACT-ISOLATION-1`).
+pub enum ArtifactTransport {
+    /// Local `stdio` transport: client-supplied `output_path` writes directly to the local host.
+    LocalFilesystem,
+    /// Remote HTTP transport: client-supplied `output_path` is fail-closed rejected (`0` server-host
+    /// writes), while omitted `output_path` sinks bytes via `sink` and upgrades relative `/...` URLs
+    /// with validated `base_origin` when available.
+    RemoteHttpSink {
+        sink: ArtifactUrlSink,
+        base_origin: Option<String>,
+    },
+}
 
 /// Stateful MCP Server wrapping an `Arc<VaultReader<S>>` (`VaultService<S>`), shared [`pvault_query::service::VaultCatalog`],
 /// and bounded `ResultSetStore`.
@@ -55,7 +69,7 @@ pub struct McpServer<S: VaultStorage> {
     pub(crate) p3d_join_cache: Arc<std::sync::OnceLock<pvault_query::service::P3dJoinIndex>>,
     pub(crate) domain_vaults: Vec<Arc<VaultReader<S>>>,
     pub(crate) catalog: pvault_query::service::VaultCatalog<S>,
-    pub(crate) artifact_sink: Option<ArtifactUrlSink>,
+    pub(crate) artifact_transport: ArtifactTransport,
     pub(crate) handles: ResultSetStore,
 }
 
@@ -87,7 +101,7 @@ impl<S: VaultStorage> McpServer<S> {
             p3d_join_cache,
             domain_vaults,
             catalog,
-            artifact_sink: None,
+            artifact_transport: ArtifactTransport::LocalFilesystem,
             handles: ResultSetStore::new(),
         }
     }
@@ -176,11 +190,27 @@ impl<S: VaultStorage> McpServer<S> {
         self
     }
 
-    /// Attaches an artifact download sink for remote HTTP MCP clients that omit `output_path`.
+    /// Attaches a remote HTTP artifact download sink, switching this server to
+    /// [`ArtifactTransport::RemoteHttpSink`] (`INV-MCP-REMOTE-ARTIFACT-ISOLATION-1`).
     #[must_use]
     pub fn with_artifact_sink(mut self, sink: ArtifactUrlSink) -> Self {
-        self.artifact_sink = Some(sink);
+        self.artifact_transport = ArtifactTransport::RemoteHttpSink {
+            sink,
+            base_origin: None,
+        };
         self
+    }
+
+    /// Updates the validated public HTTP origin (e.g. `"https://pvault.example.com"`) prepended to
+    /// relative `/result/download/{ticket_id}` URLs on [`ArtifactTransport::RemoteHttpSink`].
+    pub fn set_artifact_base_origin(&mut self, origin: Option<String>) {
+        if let ArtifactTransport::RemoteHttpSink {
+            ref mut base_origin,
+            ..
+        } = self.artifact_transport
+        {
+            *base_origin = origin;
+        }
     }
 
     /// Overrides the per-session `ResultSetStore` handle count and byte ceilings (`INV-MCP-DAU-MEM-BOUND`).
@@ -593,7 +623,7 @@ impl<S: VaultStorage> McpServer<S> {
         args: &Value,
         req_id: &Value,
     ) -> anyhow::Result<Value> {
-        match name {
+        let mut val = match name {
             "pvault_vault_overview" => self.tool_vault_overview(args),
             "pvault_lookup_accession" => self.tool_lookup_accession(args),
             "pvault_filter_metadata" => self.tool_filter_metadata(args),
@@ -603,7 +633,9 @@ impl<S: VaultStorage> McpServer<S> {
             "pvault_materialize_msa" => self.tool_materialize_msa(args),
             "pvault_evaluate_construct" => self.tool_evaluate_construct_for_id(args, req_id),
             _ => anyhow::bail!("Unknown tool: {name}"),
-        }
+        }?;
+        compaction::normalize_mcp_json_floats(&mut val);
+        Ok(val)
     }
 
     /// Runs the JSON-RPC 2.0 MCP server loop over `BufRead` (stdin) and `Write` (stdout).

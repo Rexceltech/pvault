@@ -58,6 +58,7 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) violations: Vec<ConstructColumnViolationDto>,
     pub(super) construct_fitness: Option<ConstructFitnessSummary>,
     pub(super) fitness_abstained_pct_id: Option<f32>,
+    pub(super) fitness_abstained_centroid: Option<String>,
     pub(super) surface_audit: Option<ChainSurfaceAuditDto>,
     pub(super) raw_propka_3d: ChainPropka3dSlice,
     pub(super) cropped_propka_3d: ChainPropka3dSlice,

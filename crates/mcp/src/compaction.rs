@@ -21,6 +21,7 @@ const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
     "top_hits",
     "hits",
     "matches",
+    "constellation_alternatives",
     "constellation_matches",
     "domains",
     "most_conserved_columns",
@@ -77,10 +78,110 @@ impl ToolEnvelopeMode {
     }
 }
 
+/// Fixed-capacity stack UTF-8 scratch buffer for allocation-free `LowerExp` (`{:e}`) float formatting.
+struct StackFloatBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackFloatBuf {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; 32],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for StackFloatBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let next = self.len.saturating_add(bytes.len());
+        if next > self.buf.len() {
+            return Err(core::fmt::Error);
+        }
+        self.buf[self.len..next].copy_from_slice(bytes);
+        self.len = next;
+        Ok(())
+    }
+}
+
+/// Eliminates IEEE-754 `f32 -> f64` widening tails (e.g. `6.380000114440918 -> 6.38`) in-place
+/// across an MCP JSON payload using stack-buffered `LowerExp` (`{:e}`, strictly `<= 16 B` for all
+/// finite `f32`) with `0 ULP` `f32` precision loss, while preserving genuine `f64` scientific
+/// E-values and rounding `elapsed_ms` telemetry to 2 decimal places (`INV-MCP-F32-ROUNDTRIP-JSON-1`).
+pub fn normalize_mcp_json_floats(val: &mut Value) {
+    normalize_json_value_inner(val, None);
+}
+
+fn normalize_json_value_inner(val: &mut Value, key_name: Option<&str>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                normalize_json_value_inner(v, Some(k.as_str()));
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                normalize_json_value_inner(item, None);
+            }
+        }
+        Value::Number(num) => {
+            if num.is_i64() || num.is_u64() {
+                return;
+            }
+            let Some(x) = num.as_f64() else {
+                return;
+            };
+            if !x.is_finite() {
+                return;
+            }
+            if x == 0.0 {
+                if let Some(clean) = serde_json::Number::from_f64(0.0) {
+                    *num = clean;
+                }
+                return;
+            }
+            if key_name == Some("elapsed_ms") {
+                let rounded = (x * 100.0).round() / 100.0;
+                if let Some(clean) =
+                    serde_json::Number::from_f64(if rounded == 0.0 { 0.0 } else { rounded })
+                {
+                    *num = clean;
+                }
+                return;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "exact round-trip check tests whether f64 came from widening an f32"
+            )]
+            let x32 = x as f32;
+            if f64::from(x32).to_bits() == x.to_bits() {
+                use core::fmt::Write as _;
+                let mut buf = StackFloatBuf::new();
+                if write!(&mut buf, "{x32:e}").is_ok()
+                    && let Ok(clean_f64) = buf.as_str().parse::<f64>()
+                    && let Some(clean_num) = serde_json::Number::from_f64(clean_f64)
+                {
+                    *num = clean_num;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Packages a successful `tools/call` payload using the deterministic three-stage budget-fitting
 /// pipeline (`Stage A -> Stage B -> Stage C`), guaranteeing the returned JSON-RPC string is
 /// strictly `< MAX_MCP_RESPONSE_BYTES`.
 pub fn fit_tool_call_response(id: Value, mut tool_payload: Value) -> anyhow::Result<String> {
+    normalize_mcp_json_floats(&mut tool_payload);
     // Stage A: Dual-Envelope Fast Path (`content[0].text` + `structuredContent`).
     let dual_resp =
         ToolEnvelopeMode::DualContentAndStructured.wrap_tool_payload(id.clone(), &tool_payload)?;
@@ -412,5 +513,59 @@ mod tests {
         assert!(lk_ret > 0 && lk_ret < 12);
         assert!(inner_lk.get("has_more").is_none());
         assert!(inner_lk.get("next_offset").is_none());
+    }
+
+    #[test]
+    fn rca10a_float_normalization_eliminates_f32_tails_preserves_f64_and_rounds_elapsed_ms() {
+        let mut payload = json!({
+            "pi": f64::from(6.38_f32),
+            "subnormal_neg": f64::from(-f32::from_bits(1)),
+            "min_f32": f64::from(-f32::MAX),
+            "max_f32": f64::from(f32::MAX),
+            "evalue_f64": 1.2e-45_f64,
+            "elapsed_ms": 12.345_678_9_f64,
+            "nested": {
+                "elapsed_ms": -0.000_1_f64,
+                "scores": [f64::from(0.85_f32), f64::from(-1.23_f32)]
+            }
+        });
+        normalize_mcp_json_floats(&mut payload);
+
+        let serialized = serde_json::to_string(&payload).expect("serialize normalized JSON");
+        assert!(
+            serialized.contains(r#""pi":6.38,"#) || serialized.contains(r#""pi":6.38}"#),
+            "6.38_f32 must serialize cleanly without widening tail: {serialized}"
+        );
+        assert!(
+            !serialized.contains("6.380000"),
+            "IEEE-754 widening tail must be eliminated: {serialized}"
+        );
+        assert_eq!(payload["elapsed_ms"].as_f64(), Some(12.35));
+        assert_eq!(payload["nested"]["elapsed_ms"].as_f64(), Some(0.0));
+        assert_eq!(
+            payload["evalue_f64"].as_f64(),
+            Some(1.2e-45_f64),
+            "True f64 E-values must not be truncated to f32"
+        );
+
+        // Verify 0-ULP bit-exact f32 round-trip for extreme finite f32 values.
+        for (key, orig) in [
+            ("pi", 6.38_f32),
+            ("subnormal_neg", -f32::from_bits(1)),
+            ("min_f32", -f32::MAX),
+            ("max_f32", f32::MAX),
+        ] {
+            let v = payload[key].as_f64().expect("normalized f64");
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "test checks exact round-trip back to f32"
+            )]
+            let rt = v as f32;
+            assert_eq!(
+                rt.to_bits(),
+                orig.to_bits(),
+                "0-ULP f32 round-trip violated for {key}"
+            );
+        }
     }
 }

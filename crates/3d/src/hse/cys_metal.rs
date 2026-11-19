@@ -20,6 +20,7 @@ use pvault_core::types::{
 pub(super) struct CysAuditOutcome {
     pub(super) per_residue_state: Vec<Option<CysRedoxState>>,
     pub(super) disulfide_pairs: Vec<DisulfideCysPairDto<ModelAtom>>,
+    pub(super) disulfide_pairs_total_count: u16,
     pub(super) exposed_free_cysteines: Vec<ExposedFreeCysDto<ModelAtom>>,
     pub(super) exposed_free_cysteines_total_count: u16,
     pub(super) buried_free_cysteines_count: u16,
@@ -32,6 +33,7 @@ impl CysAuditOutcome {
         Self {
             per_residue_state,
             disulfide_pairs: Vec::new(),
+            disulfide_pairs_total_count: 0,
             exposed_free_cysteines: Vec::new(),
             exposed_free_cysteines_total_count: 0,
             buried_free_cysteines_count: 0,
@@ -657,17 +659,18 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
             }
         }
     }
-    let disulfide_spans = pair_remaining_disulfide_cysteines(
+    let (disulfide_pairs, _) = pair_remaining_disulfide_cysteines(
         atoms,
         gap_runs,
         &cys_positions,
         &mut per_residue_state,
         usize::MAX,
         super::dto::HseCoordinateMode::DenseModelAtom1Based,
-    )
-    .into_iter()
-    .map(|p| [p.res_i_1based.get(), p.res_j_1based.get()])
-    .collect();
+    );
+    let disulfide_spans = disulfide_pairs
+        .into_iter()
+        .map(|p| [p.res_i_1based.get(), p.res_j_1based.get()])
+        .collect();
     (holo_metal_spans, disulfide_spans)
 }
 
@@ -738,7 +741,7 @@ fn pair_remaining_disulfide_cysteines(
     per_residue_state: &mut [Option<CysRedoxState>],
     max_reported: usize,
     coord_mode: super::dto::HseCoordinateMode,
-) -> Vec<DisulfideCysPairDto<ModelAtom>> {
+) -> (Vec<DisulfideCysPairDto<ModelAtom>>, u16) {
     let mut candidates: Vec<(f32, f32, usize, usize)> = Vec::new();
     for (idx_a, &i) in cys_positions.iter().enumerate() {
         if per_residue_state[i].is_some() {
@@ -761,10 +764,12 @@ fn pair_remaining_disulfide_cysteines(
     });
 
     let mut disulfide_pairs = Vec::new();
+    let mut disulfide_pairs_total_count = 0u16;
     for (cb_dist, ca_dist, i, j) in candidates {
         if per_residue_state[i].is_none() && per_residue_state[j].is_none() {
             per_residue_state[i] = Some(CysRedoxState::DisulfideBridged);
             per_residue_state[j] = Some(CysRedoxState::DisulfideBridged);
+            disulfide_pairs_total_count = disulfide_pairs_total_count.saturating_add(1);
             if disulfide_pairs.len() < max_reported {
                 disulfide_pairs.push(DisulfideCysPairDto {
                     res_i_1based: coord_mode.atom_to_pos1(gap_runs, i),
@@ -775,7 +780,7 @@ fn pair_remaining_disulfide_cysteines(
             }
         }
     }
-    disulfide_pairs
+    (disulfide_pairs, disulfide_pairs_total_count)
 }
 
 pub(super) fn audit_3d_cysteines(
@@ -823,7 +828,7 @@ pub(super) fn audit_3d_cysteines(
         };
     }
 
-    let disulfide_pairs = pair_remaining_disulfide_cysteines(
+    let (disulfide_pairs, disulfide_pairs_total_count) = pair_remaining_disulfide_cysteines(
         input.atoms,
         input.polymer_gap_runs,
         &cys_positions,
@@ -858,6 +863,7 @@ pub(super) fn audit_3d_cysteines(
     CysAuditOutcome {
         per_residue_state,
         disulfide_pairs,
+        disulfide_pairs_total_count,
         exposed_free_cysteines,
         exposed_free_cysteines_total_count,
         buried_free_cysteines_count,

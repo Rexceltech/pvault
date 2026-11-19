@@ -726,6 +726,18 @@ pub struct VaultCatalog<S: VaultStorage> {
 }
 
 impl<S: VaultStorage> VaultCatalog<S> {
+    /// Returns the canonical bare vault stem by trimming whitespace and stripping a trailing
+    /// `.pvault` suffix when a non-empty stem remains (`INV-MCP-CATALOG-CANONICAL-STEM-1`).
+    #[inline]
+    #[must_use]
+    pub fn canonical_vault_stem(name: &str) -> &str {
+        let trimmed = name.trim();
+        match trimmed.strip_suffix(".pvault") {
+            Some(stem) if !stem.is_empty() => stem,
+            _ => trimmed,
+        }
+    }
+
     /// Creates a new [`VaultCatalog`] anchored on `default_service`.
     #[must_use]
     pub fn new(default_vault_name: impl Into<String>, default_service: VaultService<S>) -> Self {
@@ -740,8 +752,10 @@ impl<S: VaultStorage> VaultCatalog<S> {
                 domain_vaults.push(Arc::clone(dom));
             }
         }
+        let raw_default = default_vault_name.into();
+        let canonical_default = Self::canonical_vault_stem(&raw_default).to_owned();
         Self {
-            default_vault_name: default_vault_name.into(),
+            default_vault_name: canonical_default,
             default_service,
             named_vaults: HashMap::new(),
             vault_groups: HashMap::new(),
@@ -778,10 +792,14 @@ impl<S: VaultStorage> VaultCatalog<S> {
         &self.domain_vaults
     }
 
-    /// Sets the default vault name.
+    /// Sets the default vault name (canonicalized to bare stem, `INV-MCP-CATALOG-CANONICAL-STEM-1`).
     #[inline]
     pub fn set_default_vault_name(&mut self, name: impl Into<String>) {
-        self.default_vault_name = name.into();
+        let raw = name.into();
+        let canonical = Self::canonical_vault_stem(&raw);
+        if !canonical.is_empty() {
+            canonical.clone_into(&mut self.default_vault_name);
+        }
     }
 
     /// Updates the default [`VaultService`], cross-attaching companion `domain_vaults` order-independently.
@@ -795,8 +813,9 @@ impl<S: VaultStorage> VaultCatalog<S> {
         self.default_service = service.with_domain_vaults(self.domain_vaults.clone());
     }
 
-    /// Registers an additional named [`VaultService`], cross-attaching companion `domain_vaults`
-    /// order-independently across all previously and newly registered services (`INV-AUDIT-CROSS-VAULT-PDOM-6`).
+    /// Registers an additional named [`VaultService`] under its canonical bare stem, cross-attaching
+    /// companion `domain_vaults` order-independently across all previously and newly registered
+    /// services (`INV-AUDIT-CROSS-VAULT-PDOM-6`, `INV-MCP-CATALOG-CANONICAL-STEM-1`).
     pub fn insert_named_vault(&mut self, name: impl Into<String>, service: VaultService<S>) {
         if service.reader().domain_sidecar().is_some() {
             self.register_domain_vault(Arc::clone(service.reader()));
@@ -805,14 +824,24 @@ impl<S: VaultStorage> VaultCatalog<S> {
             self.register_domain_vault(Arc::clone(dom));
         }
         let enriched = service.with_domain_vaults(self.domain_vaults.clone());
-        self.named_vaults.insert(name.into(), enriched);
+        let raw = name.into();
+        let canonical = Self::canonical_vault_stem(&raw).to_owned();
+        self.named_vaults.insert(canonical, enriched);
     }
 
-    /// Registers a named vault group (`group_name -> Vec<member_vault_name>`).
+    /// Registers a named vault group (`group_name -> Vec<canonical_member_stem>`).
     #[inline]
     pub fn insert_vault_group(&mut self, group_name: impl Into<String>, members: Vec<String>) {
-        if !members.is_empty() {
-            self.vault_groups.insert(group_name.into(), members);
+        let mut canonical_members = Vec::with_capacity(members.len());
+        for m in members {
+            let stem = Self::canonical_vault_stem(&m);
+            if !stem.is_empty() && !canonical_members.iter().any(|ex: &String| ex == stem) {
+                canonical_members.push(stem.to_owned());
+            }
+        }
+        if !canonical_members.is_empty() {
+            self.vault_groups
+                .insert(group_name.into(), canonical_members);
         }
     }
 
@@ -837,30 +866,22 @@ impl<S: VaultStorage> VaultCatalog<S> {
         &self.named_vaults
     }
 
-    /// Returns a sorted, deduplicated list of registered canonical vault names (preferring bare stems
-    /// over `.pvault` suffixed duplicates when both are registered).
+    /// Returns a sorted, deduplicated list of registered canonical bare vault stems
+    /// (`INV-MCP-CATALOG-CANONICAL-STEM-1`).
     #[must_use]
     pub fn registered_vault_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .named_vaults
             .keys()
-            .filter(|k| {
-                if let Some(stem) = k.strip_suffix(".pvault") {
-                    !self.named_vaults.contains_key(stem)
-                } else {
-                    true
-                }
-            })
-            .cloned()
+            .map(|k| Self::canonical_vault_stem(k).to_owned())
             .collect();
+        let default_stem = Self::canonical_vault_stem(&self.default_vault_name);
         if names.is_empty()
-            || (self.default_vault_name != "default"
-                && !names.iter().any(|n| {
-                    n == &self.default_vault_name
-                        || n.strip_suffix(".pvault") == Some(self.default_vault_name.as_str())
-                }))
+            || (default_stem != "default"
+                && !self.vault_groups.contains_key(default_stem)
+                && !names.iter().any(|n| n == default_stem))
         {
-            names.push(self.default_vault_name.clone());
+            names.push(default_stem.to_owned());
         }
         names.sort();
         names.dedup();
@@ -878,33 +899,40 @@ impl<S: VaultStorage> VaultCatalog<S> {
             .collect()
     }
 
-    /// Resolves a single concrete named vault or virtual Pfam tier alias (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`).
+    /// Resolves a single concrete named vault (accepting both bare stems and `.pvault`-suffixed
+    /// aliases) or virtual Pfam tier alias (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`).
     #[must_use]
     pub fn resolve_single_named_vault(&self, raw_name: &str) -> Option<(String, VaultService<S>)> {
         let name = raw_name.trim();
-        if let Some(svc) = self.named_vaults.get(name) {
-            return Some((name.to_owned(), svc.clone()));
+        let stem = Self::canonical_vault_stem(name);
+        if let Some(svc) = self.named_vaults.get(stem) {
+            return Some((stem.to_owned(), svc.clone()));
         }
-        if !name.ends_with(".pvault") {
-            let with_ext = format!("{name}.pvault");
-            if let Some(svc) = self.named_vaults.get(&with_ext) {
-                return Some((with_ext, svc.clone()));
-            }
+        if name != stem
+            && let Some(svc) = self.named_vaults.get(name)
+        {
+            return Some((stem.to_owned(), svc.clone()));
         }
-        if let Some((parent_vault, tier)) = VaultService::<S>::parse_pfam_tier_vault_alias(name) {
+        let with_ext = format!("{stem}.pvault");
+        if let Some(svc) = self.named_vaults.get(&with_ext) {
+            return Some((stem.to_owned(), svc.clone()));
+        }
+        if let Some((parent_vault, tier)) = VaultService::<S>::parse_pfam_tier_vault_alias(stem) {
+            let parent_stem = Self::canonical_vault_stem(parent_vault);
             let base_svc = self
                 .named_vaults
-                .get(parent_vault)
+                .get(parent_stem)
+                .or_else(|| self.named_vaults.get(parent_vault))
                 .or_else(|| self.named_vaults.get("pfam_a"))
                 .cloned()
                 .or_else(|| {
-                    (self.default_vault_name == parent_vault
+                    (self.default_vault_name == parent_stem
                         || self.default_vault_name == "pfam_a"
                         || self.default_service.reader().domain_sidecar().is_some())
                     .then(|| self.default_service.clone())
                 })?;
             if let Ok(tiered) = base_svc.with_pfam_tier(tier) {
-                return Some((name.to_owned(), tiered));
+                return Some((stem.to_owned(), tiered));
             }
         }
         None

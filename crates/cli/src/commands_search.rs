@@ -458,11 +458,32 @@ pub(crate) fn cmd_measure_3d(
             p.r1, p.r2, p.ca_ca_angstroms, p.cb_cb_angstroms, p.contact_8a, p.anchor_blocks_decoded
         );
     }
+    if let Some(matched) = report.constellation_matched {
+        println!(
+            "  Constellation Match: matched={matched} primary_edges={} alternatives={}",
+            report.constellation_matches.len(),
+            report.constellation_alternatives.len()
+        );
+    }
     for m in &report.constellation_matches {
         println!(
             "  Constellation {}({})-{}({}) [{}]: {:.3} A",
             m.res_a, m.pos_a_1based, m.res_b, m.pos_b_1based, m.atom_anchor, m.distance_angstroms
         );
+    }
+    for (alt_idx, alt) in report.constellation_alternatives.iter().enumerate() {
+        println!("  Constellation Alternative #{}:", alt_idx + 2);
+        for m in alt {
+            println!(
+                "    {}({})-{}({}) [{}]: {:.3} A",
+                m.res_a,
+                m.pos_a_1based,
+                m.res_b,
+                m.pos_b_1based,
+                m.atom_anchor,
+                m.distance_angstroms
+            );
+        }
     }
     Ok(())
 }

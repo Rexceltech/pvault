@@ -562,7 +562,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "helix_pct / sheet_pct / coil_pct", "scale": "0.0..100.0", "desc": "DSSP secondary structure percentages", "example": "helix_pct >= 50.0 AND coil_pct <= 25.0" },
                 { "name": "conformations / hinge_residues / hinge_rmsd", "scale": "u32 / u32 / Angstroms", "desc": "Multi-conformer ensemble count and conformational hinge metrics", "example": "conformations >= 2 AND hinge_rmsd >= 1.8" },
                 { "name": "motif_3di", "scale": "3Di pattern or @3di_<id>", "desc": "Foldseek 20-state (A..=T) structural motif", "example": "motif_3di = '@3di_rossmann_bab'" },
-                { "name": "triad", "scale": "3D constellation", "desc": "Pairwise C_beta distance constraints in Angstroms", "example": "triad = 'S-H:2.5..5.5, H-D:2.5..5.0'" }
+                { "name": "triad", "scale": "3D constellation (Cβ–Cβ Å)", "desc": "Pairwise Cβ–Cβ distance constraints in Angstroms (default Cβ; suffix ':ca' for Cα)", "example": "triad = 'S-H:4.5..7.5, H-D:4.5..7.0'" }
             ]
         }),
     };
@@ -647,6 +647,10 @@ fn read_sort_and_projections_schema() -> Value {
                 "len_asc / len_desc"
             ]
         },
+        "sort_notes": {
+            "pvault_filter_metadata.pct_id": "Sorts by stored pct_id_to_centroid (identity to cluster centroid, NOT search-query identity when refining @h_xxxx handles).",
+            "pvault_filter_metadata.explain": "explain=true returns only the query execution plan and selectivity estimates (no handle_id or rows)."
+        },
         "include_projections": {
             "pvault_filter_metadata": {
                 "default_omitted": "Returns narrow core row (seq_id, accession, cluster_id, length, tax_id) at ~100 B/row with zero .pvpack decompression.",
@@ -661,9 +665,13 @@ fn read_sort_and_projections_schema() -> Value {
             }
         },
         "wide_file_exports": {
-            "parameter": "output_path (*.tsv, *.jsonl, *.fasta)",
-            "supported_tools": ["pvault_lookup_accession", "pvault_filter_metadata", "pvault_search_homologs"],
-            "behavior": "Exports up to 5,000 complete records directly to disk (stdio) or returns a /result/download/{ticket_id} URL (HTTP) without consuming LLM context tokens."
+            "parameter": "output_path (*.tsv, *.jsonl, *.fasta, *.json, *.nwk)",
+            "supported_tools": ["pvault_lookup_accession", "pvault_filter_metadata", "pvault_search_homologs", "pvault_inspect_cluster", "pvault_materialize_msa"],
+            "behavior": "In stdio mode writes full records/trees directly to local output_path; over remote HTTP MCP omit output_path to receive a downloadable download_url (client-supplied output_path is rejected on remote HTTP)."
+        },
+        "explain_behavior": {
+            "parameter": "explain: true (pvault_filter_metadata)",
+            "behavior": "Returns the cost-based query execution plan only (omits data rows and does not mint a ResultSetHandleId)."
         }
     })
 }

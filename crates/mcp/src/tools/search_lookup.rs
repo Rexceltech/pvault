@@ -630,7 +630,7 @@ impl<S: VaultStorage> McpServer<S> {
             }));
         }
 
-        Ok(format_lookup_matches_payload(
+        let mut out = format_lookup_matches_payload(
             LookupMatchesPayloadSpec {
                 handle_id: None,
                 vault_label: target_label,
@@ -640,7 +640,16 @@ impl<S: VaultStorage> McpServer<S> {
                 include_vault_key: true,
             },
             records,
-        ))
+        );
+        if matched_count == 0
+            && is_pfam_family_token(&params.query)
+            && let Some((domain_vault, _)) = targets.iter().find(|(_, s)| {
+                s.reader().entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice
+            })
+        {
+            out["hint"] = json!(format_pfam_family_lookup_hint(&params.query, domain_vault));
+        }
+        Ok(out)
     }
 
     fn lookup_domain_architecture_single_vault(
@@ -758,7 +767,7 @@ impl<S: VaultStorage> McpServer<S> {
             }));
         }
 
-        Ok(format_lookup_matches_payload(
+        let mut out = format_lookup_matches_payload(
             LookupMatchesPayloadSpec {
                 handle_id: Some(handle.handle_id),
                 vault_label: &handle.vault_name,
@@ -768,8 +777,41 @@ impl<S: VaultStorage> McpServer<S> {
                 include_vault_key: false,
             },
             records,
-        ))
+        );
+        if matched_count == 0
+            && svc.reader().entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice
+            && is_pfam_family_token(&params.query)
+        {
+            out["hint"] = json!(format_pfam_family_lookup_hint(
+                &params.query,
+                &handle.vault_name
+            ));
+        }
+        Ok(out)
     }
+}
+
+/// Pure-ASCII stack check matching Pfam family accessions (`PF00071`, `pf00071.25`).
+fn is_pfam_family_token(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 6 || !trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"PF") {
+        return false;
+    }
+    let rest = &trimmed[2..];
+    let (digits, version) = match rest.split_once('.') {
+        Some((d, v)) => (d, Some(v)),
+        None => (rest, None),
+    };
+    digits.len() >= 4
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && version.is_none_or(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn format_pfam_family_lookup_hint(query: &str, vault_name: &str) -> String {
+    let q = query.trim();
+    format!(
+        "Query '{q}' looks like a Pfam family accession on domain_slice vault '{vault_name}'; pvault_lookup_accession searches member sequence accessions. Use pvault_inspect_cluster(family_name='{q}', vault='{vault_name}') or pvault_filter_metadata(where=\"family = '{q}'\", vault='{vault_name}') instead."
+    )
 }
 
 #[derive(Copy, Clone)]

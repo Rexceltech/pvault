@@ -60,6 +60,7 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "asr_model",
             "sdp_rules",
             "max_leaves",
+            "output_path",
         ],
     ),
     (
@@ -748,5 +749,287 @@ fn test_evaluate_construct_de_novo_and_where_handle_parity() -> anyhow::Result<(
         MAX_MCP_RESPONSE_BYTES
     );
 
+    Ok(())
+}
+
+type TrypFixture = (
+    tempfile::TempDir,
+    std::sync::Arc<pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>>,
+    std::sync::Arc<
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    >,
+    String,
+);
+
+fn build_rca_trypsin_fixture() -> anyhow::Result<TrypFixture> {
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let mut seq = Vec::new();
+    let mut atoms = Vec::new();
+    let make_atom = |cb: [f32; 3]| pvault_3d::nerf::BackboneResidueAtoms {
+        n: [cb[0] - 1.0, cb[1] - 1.5, cb[2]],
+        ca: [cb[0], cb[1] - 1.5, cb[2]],
+        c: [cb[0] + 1.0, cb[1] - 1.5, cb[2]],
+        o: [cb[0] + 1.5, cb[1] - 1.0, cb[2]],
+        cb,
+    };
+    let spacers = [Residue::D, Residue::K, Residue::E, Residue::Q];
+    for pair_idx in 0..6usize {
+        #[expect(clippy::cast_precision_loss, reason = "pair_idx < 6 fits in f32")]
+        let bx = (pair_idx as f32) * 30.0;
+        seq.push(Residue::C);
+        atoms.push(make_atom([bx, 1.5, 0.0]));
+        for (sp, &sp_res) in spacers.iter().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "sp < 4 fits in f32")]
+            let y = 50.0 + (sp as f32) * 5.0;
+            seq.push(sp_res);
+            atoms.push(make_atom([bx, y, 0.0]));
+        }
+        seq.push(Residue::C);
+        atoms.push(make_atom([bx, 5.5, 0.0]));
+    }
+    seq.extend_from_slice(&[Residue::S, Residue::H, Residue::D]);
+    atoms.push(make_atom([300.0, 0.0, 0.0]));
+    atoms.push(make_atom([307.4, 0.0, 0.0]));
+    atoms.push(make_atom([307.4, 6.9, 0.0]));
+    seq.extend_from_slice(&[Residue::S, Residue::H, Residue::D]);
+    atoms.push(make_atom([360.0, 0.0, 0.0]));
+    atoms.push(make_atom([366.0, 0.0, 0.0]));
+    atoms.push(make_atom([366.0, 5.75, 0.0]));
+
+    let seq_str: String = seq.iter().map(|r| r.to_char()).collect();
+    let mut seq_b = seq_str.clone().into_bytes();
+    seq_b[1] = b'V';
+    let mut seq_c = seq_str.clone().into_bytes();
+    seq_c[2] = b'L';
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID TrypFam\n#=GF AC PF00089.1\n\
+         TRYP_BOVIN {seq_str}\nTRYP_MOUSE {}\nTRYP_HUMAN {}\n//\n",
+        String::from_utf8(seq_b)?,
+        String::from_utf8(seq_c)?,
+    );
+    let tmp = tempfile::tempdir()?;
+    let pv_path = tmp.path().join("tryp.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+    vw.finish(&pv_path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+
+    let p3d_path = tmp.path().join("tryp.p3d");
+    let mut pw = StructureVaultWriter::new();
+    let frame = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None)?;
+    pw.add_chain(P3dChainInput {
+        accession: "TRYP_BOVIN".to_owned(),
+        secondary_accession: Some("P00760".to_owned()),
+        description: "Trypsin 6-disulfide synthetic".to_owned(),
+        tax_id: TaxId::new(9913),
+        residues: seq.clone(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).unwrap()).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 95,
+        col1_worst_quality_q: 95,
+        states_3di: pvault_3d::state3di::extract_3di_sequence(&atoms),
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    Ok((tmp, reader, p3d, seq_str))
+}
+
+#[test]
+fn rca2_and_rca7_mcp_full_disulfides_homomer_and_constellation_visibility() -> anyhow::Result<()> {
+    use crate::McpServer;
+    use serde_json::json;
+
+    let (_tmp, reader, p3d, seq_str) = build_rca_trypsin_fixture()?;
+    let mut stdio_mcp = McpServer::with_shared(reader).with_structure_vault(p3d);
+
+    let geom_match = stdio_mcp.call_tool(
+        "pvault_measure_3d_geometry",
+        &json!({
+            "accession": "TRYP_BOVIN",
+            "constellation": "S-H:4.5..7.5, H-D:4.5..7.0"
+        }),
+    )?;
+    let sc = &geom_match["spatial_conservation"];
+    assert_eq!(sc["disulfide_pairs"].as_array().map(Vec::len), Some(6));
+    assert_eq!(sc["disulfide_pairs_total_count"].as_u64(), Some(6));
+    assert_eq!(geom_match["constellation_matched"].as_bool(), Some(true));
+    assert_eq!(
+        geom_match["constellation_matches"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        geom_match["constellation_alternatives"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let homodimer_val = stdio_mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "construct_seq": format!(">A\n{seq_str}\n>B\n{seq_str}") }),
+    )?;
+    assert_eq!(
+        homodimer_val["chains"][0]["surface_audit"]["disulfide_pairs_total_count"].as_u64(),
+        Some(6)
+    );
+    assert_eq!(
+        homodimer_val["chains"][1]["surface_audit"]["disulfide_pairs_total_count"].as_u64(),
+        Some(6)
+    );
+
+    let geom_miss = stdio_mcp.call_tool(
+        "pvault_measure_3d_geometry",
+        &json!({ "accession": "TRYP_BOVIN", "constellation": "W-Y:2.0..3.0" }),
+    )?;
+    assert_eq!(geom_miss["constellation_matched"].as_bool(), Some(false));
+    assert_eq!(
+        geom_miss["constellation_matches"].as_array().map(Vec::len),
+        Some(0)
+    );
+    Ok(())
+}
+
+#[test]
+fn rca3_and_rca10a_mcp_remote_artifact_and_subclade_export() -> anyhow::Result<()> {
+    use crate::McpServer;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let (tmp, reader, p3d, seq_str) = build_rca_trypsin_fixture()?;
+    let mut stdio_mcp =
+        McpServer::with_shared(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+    for (ext, check) in [
+        ("json", "\"newick\""),
+        ("nwk", "("),
+        ("fasta", ">cluster_0_node_"),
+    ] {
+        let out_file = tmp.path().join(format!("subclade.{ext}"));
+        let sub_val = stdio_mcp.call_tool(
+            "pvault_inspect_cluster",
+            &json!({
+                "cluster_id": 0,
+                "slice_subclade": true,
+                "output_path": out_file.to_string_lossy()
+            }),
+        )?;
+        assert_eq!(
+            sub_val["output_path"].as_str(),
+            Some(out_file.to_string_lossy().as_ref())
+        );
+        assert!(std::fs::read_to_string(&out_file)?.contains(check));
+    }
+
+    let mut remote_mcp = McpServer::with_shared(reader)
+        .with_structure_vault(p3d)
+        .with_artifact_sink(Arc::new(|_bytes: Vec<u8>| {
+            "/result/download/tok_test_123".to_owned()
+        }));
+    remote_mcp.set_artifact_base_origin(Some("https://pvault.example.org".to_owned()));
+    let forbidden_path = tmp.path().join("must_not_exist.a3m");
+    let reject_err = remote_mcp
+        .call_tool(
+            "pvault_materialize_msa",
+            &json!({
+                "handle_id_or_cluster_id": "0",
+                "output_path": forbidden_path.to_string_lossy()
+            }),
+        )
+        .expect_err("remote HTTP MCP must fail-closed reject client output_path");
+    assert!(reject_err.to_string().contains("output_path"));
+    assert!(!forbidden_path.exists());
+
+    let msa_remote = remote_mcp.call_tool(
+        "pvault_materialize_msa",
+        &json!({ "handle_id_or_cluster_id": "0" }),
+    )?;
+    assert_eq!(
+        msa_remote["download_url"].as_str(),
+        Some("https://pvault.example.org/result/download/tok_test_123")
+    );
+    assert!(
+        msa_remote["a3m_preview"]
+            .as_str()
+            .is_some_and(|s| s.starts_with('>') && s.contains(&seq_str[..16]))
+    );
+    assert!(msa_remote["preview_truncated"].is_boolean());
+    assert!(msa_remote["total_bytes"].as_u64().is_some_and(|n| n > 0));
+    assert!(
+        crate::compaction::fit_tool_call_response(json!(201), msa_remote)?.len()
+            < MAX_MCP_RESPONSE_BYTES
+    );
+
+    let sub_remote = remote_mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "cluster_id": 0, "slice_subclade": true }),
+    )?;
+    assert_eq!(
+        sub_remote["download_url"].as_str(),
+        Some("https://pvault.example.org/result/download/tok_test_123")
+    );
+    assert!(
+        crate::compaction::fit_tool_call_response(json!(202), sub_remote)?.len()
+            < MAX_MCP_RESPONSE_BYTES
+    );
+    Ok(())
+}
+
+#[test]
+fn rca9_mcp_domain_slice_pfam_hint_and_schema_docs() -> anyhow::Result<()> {
+    use crate::{JsonRpcRequest, McpServer};
+    use pvault_core::types::{TopologyMode, VaultEntityKind};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::{Value, json};
+    use std::io::Cursor;
+
+    let tmp = tempfile::tempdir()?;
+    let pf_sto = "# STOCKHOLM 1.0\n#=GF ID PfamTest\n#=GF AC PF00001.1\nP12345.1/10-29 ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let pf_path = tmp.path().join("pfam_dom.pvault");
+    let mut pf_w =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
+    parse_stockholm_stream(Cursor::new(pf_sto.as_bytes()), |c| pf_w.add_cluster(c))?;
+    pf_w.finish(&pf_path)?;
+    let mut pf_mcp = McpServer::new(VaultReader::open(LocalMmapStorage::open(&pf_path)?)?);
+    let pf_lk = pf_mcp.call_tool("pvault_lookup_accession", &json!({ "query": "PF00071" }))?;
+    assert_eq!(pf_lk["matched_count"].as_u64(), Some(0));
+    assert!(
+        pf_lk["hint"].as_str().is_some_and(
+            |h| h.contains("family = 'PF00071'") && h.contains("family_name='PF00071'")
+        )
+    );
+    let tools_json = serde_json::to_string(&list_tools_payload())?;
+    assert!(tools_json.contains("Cβ–Cβ") || tools_json.contains("C\\u03b2"));
+    assert!(tools_json.contains("to cluster centroid"));
+    assert!(tools_json.contains("omits rows and handle_id"));
+    let res_resp = pf_mcp.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(203),
+        method: "resources/read".to_owned(),
+        params: json!({ "uri": "pvault://schema/sort-and-projections" }),
+    })?;
+    let res_val: Value = serde_json::from_str(&res_resp)?;
+    let res_text = res_val["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("resource text");
+    assert!(res_text.contains("pct_id_to_centroid") && res_text.contains("explain=true"));
     Ok(())
 }

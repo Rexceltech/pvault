@@ -170,31 +170,115 @@ impl core::fmt::Display for GeometryCoordError {
 impl std::error::Error for GeometryCoordError {}
 
 /// Complete 3D geometry & conformational flexibility report returned by `VaultService::measure_3d_geometry`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Geometry3dReportDto {
     pub seq_id: u32,
     pub accession: String,
     pub seq_len: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub canonical_span: Option<CanonicalSpan1>,
     pub anchor_stride: usize,
     pub pair_distances: Vec<ResidueContactMeasurementDto>,
     pub state3di_prefix_32: String,
     pub conformation_comparison: Option<ConformationComparisonDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub spatial_conservation: Option<SpatialConservationSummaryDto<Canonical>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub bound_cofactors: Vec<String>,
     /// `1-based` canonical residue positions (`origin_0based + polymer_offset_0based(canon_gap_runs, atom_idx0) + 1`)
     /// on the resolved 3D chain within `<= 4.5 Å` of any bound cofactor (`INV-GEOM-COORD-PROJECTION-1`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub cofactor_contact_positions: Vec<CanonicalPos1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Explicit constellation query outcome (`None` when not queried; `Some(true)` on `>= 1` ranked match;
+    /// `Some(false)` on `0` matches, guaranteeing `constellation_matches: []` is never silently elided).
+    #[serde(default)]
+    pub constellation_matched: Option<bool>,
+    #[serde(default)]
     pub constellation_matches: Vec<pvault_3d::ConstellationConstraintMatchDto<Canonical>>,
+    /// Up to 2 runner-up distinct ranked constellation assignments (`INV-3D-CONSTELLATION-RANKED-SINGLE-1`).
+    #[serde(default)]
+    pub constellation_alternatives: Vec<Vec<pvault_3d::ConstellationConstraintMatchDto<Canonical>>>,
     /// Canonicalized polymer chain-break & missing-density runs (`1 <= atom_idx < seq_len`,
     /// omitted when empty) mapping `ModelAtomIdx0` indices onto polymer offsets (`INV-3D-4SURFACE-PARITY-7`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub polymer_gap_runs: Vec<PolymerGapRun>,
+}
+
+impl Geometry3dReportDto {
+    /// Applies ranked single-target constellation evaluation results (`INV-3D-CONSTELLATION-RANKED-SINGLE-1`).
+    pub fn set_constellation_evaluation(
+        &mut self,
+        ranked: Vec<Vec<pvault_3d::ConstellationConstraintMatchDto<Canonical>>>,
+    ) {
+        let mut iter = ranked.into_iter();
+        if let Some(primary) = iter.next() {
+            self.constellation_matched = Some(true);
+            self.constellation_matches = primary;
+            self.constellation_alternatives = iter.collect();
+        } else {
+            self.constellation_matched = Some(false);
+            self.constellation_matches.clear();
+            self.constellation_alternatives.clear();
+        }
+    }
+}
+
+impl Serialize for Geometry3dReportDto {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Geometry3dReportWire<'a> {
+            seq_id: u32,
+            accession: &'a str,
+            seq_len: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            canonical_span: Option<CanonicalSpan1>,
+            anchor_stride: usize,
+            pair_distances: &'a [ResidueContactMeasurementDto],
+            state3di_prefix_32: &'a str,
+            conformation_comparison: &'a Option<ConformationComparisonDto>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            spatial_conservation: &'a Option<SpatialConservationSummaryDto<Canonical>>,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            bound_cofactors: &'a [String],
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            cofactor_contact_positions: &'a [CanonicalPos1],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            constellation_matched: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            constellation_matches:
+                Option<&'a [pvault_3d::ConstellationConstraintMatchDto<Canonical>]>,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            constellation_alternatives:
+                &'a [Vec<pvault_3d::ConstellationConstraintMatchDto<Canonical>>],
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            polymer_gap_runs: &'a [PolymerGapRun],
+        }
+
+        const fn slice_is_empty<T>(s: &&[T]) -> bool {
+            s.is_empty()
+        }
+
+        let show_matches =
+            self.constellation_matched.is_some() || !self.constellation_matches.is_empty();
+        Geometry3dReportWire {
+            seq_id: self.seq_id,
+            accession: &self.accession,
+            seq_len: self.seq_len,
+            canonical_span: self.canonical_span,
+            anchor_stride: self.anchor_stride,
+            pair_distances: &self.pair_distances,
+            state3di_prefix_32: &self.state3di_prefix_32,
+            conformation_comparison: &self.conformation_comparison,
+            spatial_conservation: &self.spatial_conservation,
+            bound_cofactors: &self.bound_cofactors,
+            cofactor_contact_positions: &self.cofactor_contact_positions,
+            constellation_matched: self.constellation_matched,
+            constellation_matches: show_matches.then_some(self.constellation_matches.as_slice()),
+            constellation_alternatives: &self.constellation_alternatives,
+            polymer_gap_runs: &self.polymer_gap_runs,
+        }
+        .serialize(serializer)
+    }
 }
 
 /// 8-byte magic signature identifying a `.p3d` v2.0 (`PVAULT32`) Columnar 3D Structural Sidecar (`INV-P3-SOA-3D`).

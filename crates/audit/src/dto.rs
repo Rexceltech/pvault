@@ -100,6 +100,8 @@ pub struct ChainSurfaceAuditDto {
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub folded_surface_residues_count: u16,
     pub disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub disulfide_pairs_total_count: u16,
     pub exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub exposed_free_cysteines_total_count: u16,

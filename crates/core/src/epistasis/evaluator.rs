@@ -44,14 +44,18 @@ impl MutationalEffectClass {
     }
 }
 
-/// Cohesive zero-shot epistatic construct fitness summary (`16 bytes`).
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Cohesive zero-shot epistatic construct fitness summary with explicit parent-reference provenance (`INV-AUDIT-CLADE-VS-PARENT-FITNESS-1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConstructFitnessSummary {
     pub mutated_positions: u16,
     pub delta_e_indep: f32,
     pub delta_e_epistatic: f32,
     pub delta_e_total: f32,
     pub effect_class: MutationalEffectClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_accession: Option<String>,
+    #[serde(default)]
+    pub reference_pct_id: f32,
 }
 
 impl Default for ConstructFitnessSummary {
@@ -62,6 +66,8 @@ impl Default for ConstructFitnessSummary {
             delta_e_epistatic: 0.0,
             delta_e_total: 0.0,
             effect_class: MutationalEffectClass::NearlyNeutral,
+            reference_accession: None,
+            reference_pct_id: 0.0,
         }
     }
 }
@@ -326,6 +332,8 @@ pub(super) struct ProjectedMutatedSite {
 pub(super) struct MutatedSitesScan {
     pub(super) sites: Vec<ProjectedMutatedSite>,
     pub(super) total_mutated_positions: u16,
+    pub(super) aligned_positions: u16,
+    pub(super) exact_matches: u16,
     pub(super) delta_e_indep: f32,
     pub(super) ultraconserved_violations: u16,
     pub(super) worst_single: Option<ProjectedMutatedSite>,
@@ -478,8 +486,18 @@ impl HoistedClusterEpistasisTable {
             return ConstructFitnessSummary::default();
         }
         let scan = self.scan_construct_mutations(construct_residues);
+        let reference_pct_id = if scan.aligned_positions == 0 {
+            0.0
+        } else {
+            ((f32::from(scan.exact_matches) * 100.0 / f32::from(scan.aligned_positions)) * 10.0)
+                .round()
+                / 10.0
+        };
         if scan.total_mutated_positions == 0 {
-            return ConstructFitnessSummary::default();
+            return ConstructFitnessSummary {
+                reference_pct_id,
+                ..ConstructFitnessSummary::default()
+            };
         }
         let (delta_e_epistatic, _) = self.compute_epistatic_sum_and_worst_defect(&scan.sites);
         let delta_e_total = scan.delta_e_indep + delta_e_epistatic;
@@ -489,6 +507,8 @@ impl HoistedClusterEpistasisTable {
             delta_e_epistatic,
             delta_e_total,
             effect_class: MutationalEffectClass::from_delta_e(delta_e_total),
+            reference_accession: None,
+            reference_pct_id,
         }
     }
 
@@ -745,9 +765,12 @@ impl HoistedClusterEpistasisTable {
             &self.centroid_residues,
         );
         if proj.is_exact_sequence_identity() {
+            let exact_len = u16::try_from(self.centroid_residues.len()).unwrap_or(u16::MAX);
             return MutatedSitesScan {
                 sites: Vec::new(),
                 total_mutated_positions: 0,
+                aligned_positions: exact_len,
+                exact_matches: exact_len,
                 delta_e_indep: 0.0,
                 ultraconserved_violations: 0,
                 worst_single: None,
@@ -756,6 +779,10 @@ impl HoistedClusterEpistasisTable {
         if proj.is_one_to_one() {
             let mut sites = Vec::new();
             let mut total_mutated_positions = 0u16;
+            let aligned_positions =
+                u16::try_from(self.centroid_residues.len().min(construct_residues.len()))
+                    .unwrap_or(u16::MAX);
+            let mut exact_matches = 0u16;
             let mut delta_e_indep = 0.0f32;
             let mut ultraconserved_violations = 0u16;
             let mut worst_single: Option<ProjectedMutatedSite> = None;
@@ -766,7 +793,9 @@ impl HoistedClusterEpistasisTable {
                 .zip(construct_residues.iter())
                 .enumerate()
             {
-                if mut_aa != wt_aa {
+                if mut_aa == wt_aa {
+                    exact_matches = exact_matches.saturating_add(1);
+                } else {
                     total_mutated_positions = total_mutated_positions.saturating_add(1);
                     let mut_idx = mut_aa.as_usize().min(19);
                     let site_delta = self.dms_delta_e[col_idx][mut_idx];
@@ -804,6 +833,8 @@ impl HoistedClusterEpistasisTable {
             MutatedSitesScan {
                 sites,
                 total_mutated_positions,
+                aligned_positions,
+                exact_matches,
                 delta_e_indep,
                 ultraconserved_violations,
                 worst_single,
@@ -827,6 +858,8 @@ impl HoistedClusterEpistasisTable {
     fn collect_mutated_sites(&self, construct_at_col: &[Option<Residue>]) -> MutatedSitesScan {
         let mut sites = Vec::new();
         let mut total_mutated_positions = 0u16;
+        let mut aligned_positions = 0u16;
+        let mut exact_matches = 0u16;
         let mut delta_e_indep = 0.0f32;
         let mut ultraconserved_violations = 0u16;
         let mut worst_single: Option<ProjectedMutatedSite> = None;
@@ -840,7 +873,10 @@ impl HoistedClusterEpistasisTable {
             .enumerate()
         {
             if let Some(mut_aa) = *maybe_mut {
-                if mut_aa != wt_aa {
+                aligned_positions = aligned_positions.saturating_add(1);
+                if mut_aa == wt_aa {
+                    exact_matches = exact_matches.saturating_add(1);
+                } else {
                     total_mutated_positions = total_mutated_positions.saturating_add(1);
                     let mut_idx = mut_aa.as_usize().min(19);
                     let site_delta = self.dms_delta_e[col_idx][mut_idx];
@@ -903,6 +939,8 @@ impl HoistedClusterEpistasisTable {
         MutatedSitesScan {
             sites,
             total_mutated_positions,
+            aligned_positions,
+            exact_matches,
             delta_e_indep,
             ultraconserved_violations,
             worst_single,

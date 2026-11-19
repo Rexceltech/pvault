@@ -58,7 +58,40 @@ struct ResolvedEvaluateTarget<S: VaultStorage> {
     where_bm: Option<RoaringBitmap>,
 }
 
+const MAX_INLINE_A3M_PREVIEW_BYTES: usize = 4_096;
+
 impl<S: VaultStorage> McpServer<S> {
+    fn finalize_monomer_a3m_payload(
+        &self,
+        output_path: Option<&str>,
+        a3m_bytes: Vec<u8>,
+        mut payload: serde_json::Map<String, Value>,
+    ) -> anyhow::Result<Value> {
+        let total_bytes = a3m_bytes.len();
+        let has_output_path = output_path.map(str::trim).is_some_and(|s| !s.is_empty());
+        if has_output_path {
+            let (out_path, download_url) = self.write_or_sink_artifact(output_path, a3m_bytes)?;
+            payload.insert("output_path".to_owned(), json!(out_path));
+            payload.insert("download_url".to_owned(), json!(download_url));
+            payload.insert("total_bytes".to_owned(), json!(total_bytes));
+            return Ok(Value::Object(payload));
+        }
+
+        let (a3m_preview, preview_truncated) =
+            Self::truncate_utf8_preview(&a3m_bytes, MAX_INLINE_A3M_PREVIEW_BYTES);
+        let (out_path, download_url) = if self.is_remote_http_transport() {
+            self.write_or_sink_artifact(None, a3m_bytes)?
+        } else {
+            (None, None)
+        };
+        payload.insert("output_path".to_owned(), json!(out_path));
+        payload.insert("download_url".to_owned(), json!(download_url));
+        payload.insert("a3m_preview".to_owned(), json!(a3m_preview));
+        payload.insert("preview_truncated".to_owned(), json!(preview_truncated));
+        payload.insert("total_bytes".to_owned(), json!(total_bytes));
+        Ok(Value::Object(payload))
+    }
+
     fn materialize_multi_cluster_msa(
         &self,
         ctx: &MsaMaterializeContext<'_, S>,
@@ -90,16 +123,21 @@ impl<S: VaultStorage> McpServer<S> {
         let a3m_bytes = bundle.to_wire_bytes(
             pvault_query::colabfold::ColabFoldA3mWireFormat::StandaloneCardinalityA3m,
         );
-        let (out_path, download_url) =
-            self.write_or_sink_artifact(ctx.params.output_path.as_deref(), a3m_bytes)?;
-        Ok(json!({
-            "output_path": out_path,
-            "download_url": download_url,
-            "cluster_count": bundle.matched_clusters.len(),
-            "sequences_written": sequences_written,
-            "centroid_columns": ctx.query_residues.len(),
-            "elapsed_ms": ctx.start.elapsed().as_secs_f64() * 1000.0,
-        }))
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "cluster_count".to_owned(),
+            json!(bundle.matched_clusters.len()),
+        );
+        payload.insert("sequences_written".to_owned(), json!(sequences_written));
+        payload.insert(
+            "centroid_columns".to_owned(),
+            json!(ctx.query_residues.len()),
+        );
+        payload.insert(
+            "elapsed_ms".to_owned(),
+            json!(ctx.start.elapsed().as_secs_f64() * 1000.0),
+        );
+        self.finalize_monomer_a3m_payload(ctx.params.output_path.as_deref(), a3m_bytes, payload)
     }
 
     fn materialize_colabfold_multimer(
@@ -319,17 +357,15 @@ impl<S: VaultStorage> McpServer<S> {
         let slab = reader.export_cluster_a3m_subsampled_slab(&export_query, ctx.subsampling)?;
         let buf = pvault_query::reader::format_exported_a3m_slab_bytes(&slab, None);
 
-        let (out_path, download_url) =
-            self.write_or_sink_artifact(ctx.params.output_path.as_deref(), buf)?;
-
-        Ok(json!({
-            "output_path": out_path,
-            "download_url": download_url,
-            "cluster_id": cluster_id.get(),
-            "sequences_written": slab.len(),
-            "centroid_columns": meta.centroid_len,
-            "elapsed_ms": ctx.start.elapsed().as_secs_f64() * 1000.0,
-        }))
+        let mut payload = serde_json::Map::new();
+        payload.insert("cluster_id".to_owned(), json!(cluster_id.get()));
+        payload.insert("sequences_written".to_owned(), json!(slab.len()));
+        payload.insert("centroid_columns".to_owned(), json!(meta.centroid_len));
+        payload.insert(
+            "elapsed_ms".to_owned(),
+            json!(ctx.start.elapsed().as_secs_f64() * 1000.0),
+        );
+        self.finalize_monomer_a3m_payload(ctx.params.output_path.as_deref(), buf, payload)
     }
 
     /// Tool 7: `pvault_evaluate_construct` (defaulting `req_id` to `1` for direct Rust callers).

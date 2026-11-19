@@ -441,9 +441,13 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     }
     if let Some(ref fit) = ch.construct_fitness {
         let effect = mutational_effect_label(fit.effect_class);
+        let ref_clause = fit.reference_accession.as_deref().map_or_else(
+            || format!(", ref_id={:.1}%", fit.reference_pct_id),
+            |acc| format!(", ref={acc} ({:.1}% id)", fit.reference_pct_id),
+        );
         let _ = writeln!(
             out,
-            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}, muts = {}, effect = {effect})",
+            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}, muts = {}, effect = {effect}{ref_clause})",
             fit.delta_e_total, fit.delta_e_indep, fit.delta_e_epistatic, fit.mutated_positions,
         );
     }

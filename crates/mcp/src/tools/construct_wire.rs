@@ -362,22 +362,21 @@ fn truncate_utf8_chars(s: &mut String, max_chars: usize) {
     }
 }
 
-fn fits_mcp_frame_budget(
-    resp: &McpEvaluateConstructResponse,
-    req_id: &Value,
-) -> anyhow::Result<bool> {
-    fits_mcp_frame_budget_with_limit(resp, req_id, MAX_MCP_RESPONSE_BYTES)
+fn to_normalized_construct_value(resp: &McpEvaluateConstructResponse) -> anyhow::Result<Value> {
+    let mut val = serde_json::to_value(resp)?;
+    crate::compaction::normalize_mcp_json_floats(&mut val);
+    Ok(val)
 }
 
-fn fits_mcp_frame_budget_with_limit(
+fn try_fit_normalized_construct_value(
     resp: &McpEvaluateConstructResponse,
     req_id: &Value,
     max_bytes: usize,
-) -> anyhow::Result<bool> {
-    let val = serde_json::to_value(resp)?;
+) -> anyhow::Result<Option<Value>> {
+    let val = to_normalized_construct_value(resp)?;
     let single = ToolEnvelopeMode::TextContentOnly.wrap_tool_payload(req_id.clone(), &val)?;
     let single_len = serde_json::to_string(&single)?.len();
-    Ok(single_len < max_bytes)
+    Ok((single_len < max_bytes).then_some(val))
 }
 
 pub(super) fn compact_evaluate_construct_for_id(
@@ -410,24 +409,24 @@ fn compact_evaluate_construct_with_limit(
             truncate_utf8_chars(hdr, 80);
         }
     }
-    if fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)? {
-        return Ok(serde_json::to_value(&*resp)?);
+    if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
+        return Ok(val);
     }
 
     resp.preview_truncated = true;
     apply_stage1_construct_compaction(&mut resp.report);
-    if fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)? {
-        return Ok(serde_json::to_value(&*resp)?);
+    if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
+        return Ok(val);
     }
 
     apply_stage2_construct_compaction(resp);
-    if fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)? {
-        return Ok(serde_json::to_value(&*resp)?);
+    if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
+        return Ok(val);
     }
 
     apply_stage3_construct_compaction(&mut resp.report);
-    if fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)? {
-        return Ok(serde_json::to_value(&*resp)?);
+    if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
+        return Ok(val);
     }
 
     apply_stage4_multimer_compaction(resp, req_id, max_bytes)
@@ -508,6 +507,9 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
             ch.boundary_cap_audit = None;
         }
         if let Some(ref mut surf) = ch.surface_audit {
+            surf.disulfide_pairs_total_count = surf
+                .disulfide_pairs_total_count
+                .max(u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX));
             let cap = if is_single_chain { 2 } else { 1 };
             surf.surface_aggregation_patches.truncate(cap);
             surf.exposed_free_cysteines.truncate(cap);
@@ -546,6 +548,9 @@ fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
     ch.soluble_core_crop = None;
     ch.construct_rescue = None;
     if let Some(ref mut surf) = ch.surface_audit {
+        surf.disulfide_pairs_total_count = surf
+            .disulfide_pairs_total_count
+            .max(u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX));
         surf.surface_aggregation_patches.truncate(1);
         surf.exposed_free_cysteines.truncate(1);
         surf.disulfide_pairs.truncate(1);
@@ -602,6 +607,9 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
         }
         ch.boundary_cap_audit = None;
         if let Some(ref mut surf) = ch.surface_audit {
+            surf.disulfide_pairs_total_count = surf
+                .disulfide_pairs_total_count
+                .max(u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX));
             surf.surface_aggregation_patches.clear();
             surf.exposed_free_cysteines.clear();
             surf.disulfide_pairs.clear();
@@ -668,10 +676,10 @@ fn apply_stage4_multimer_compaction(
         ch.construct_rescue = None;
         ch.soluble_core_crop = None;
     }
-    if fits_mcp_frame_budget(resp, req_id)?
-        && fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)?
+    if let Some(val) =
+        try_fit_normalized_construct_value(resp, req_id, max_bytes.min(MAX_MCP_RESPONSE_BYTES))?
     {
-        return Ok(serde_json::to_value(&*resp)?);
+        return Ok(val);
     }
     resp.chain_count = Some(resp.report.chains.len());
     let preserve_chain_1_epistasis = resp
@@ -696,11 +704,11 @@ fn apply_stage4_multimer_compaction(
         if max_chains == 0 {
             resp.report.diagnostics.clear();
         }
-        if fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)? {
-            return Ok(serde_json::to_value(&*resp)?);
+        if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
+            return Ok(val);
         }
     }
-    Ok(serde_json::to_value(&*resp)?)
+    to_normalized_construct_value(resp)
 }
 
 #[cfg(test)]

@@ -50,7 +50,7 @@ fn schema_filter_metadata() -> Value {
                 "where": { "type": "string", "description": "WHERE filter or @h_xxxx handle." },
                 "offset": { "type": "integer", "description": "0-based page offset." },
                 "limit": { "type": "integer", "description": "Preview rows (0..=16)." },
-                "sort": { "type": "string", "description": "Sort: seq_id_asc, len_desc, pct_id_desc, members_desc, gravy_asc, pi_asc, mw_desc." },
+                "sort": { "type": "string", "description": "Sort: seq_id_asc, len_desc, pct_id_desc (to cluster centroid, not search query), members_desc, gravy_asc, pi_asc, mw_desc." },
                 "prosite_scan_mode": {
                     "type": "string",
                     "enum": ["centroid_fast", "deep"],
@@ -58,7 +58,7 @@ fn schema_filter_metadata() -> Value {
                 },
                 "include": { "type": "array", "description": "Extra: sequence/biophysics/description/histograms." },
                 "output_path": { "type": "string", "description": "Export path (.tsv, .jsonl, .fasta)." },
-                "explain": { "type": "boolean", "description": "Explain plan." }
+                "explain": { "type": "boolean", "description": "Return query plan only (omits rows and handle_id)." }
             }
         }
     })
@@ -131,7 +131,8 @@ fn schema_inspect_cluster() -> Value {
                     "description": "ASR model."
                 },
                 "sdp_rules": { "type": "string", "description": "SDP rules (e.g. '42=C,88=H')." },
-                "max_leaves": { "type": "integer", "description": "Max leaves (default 64)." }
+                "max_leaves": { "type": "integer", "description": "Max leaves (default 64)." },
+                "output_path": { "type": "string", "description": "Local export path (.json, .nwk, .fasta) for full subclade Newick/ASR (stdio only; HTTP returns download_url)." }
             }
         }
     })
@@ -148,7 +149,7 @@ fn schema_measure_3d_geometry() -> Value {
                 "seq_id": { "type": "integer", "description": "Numeric seq_id." },
                 "accession": { "type": "string", "description": "Accession if seq_id omitted." },
                 "residue_pairs": { "type": "array", "description": "Up to 16 1-based [res_i, res_j] pairs." },
-                "constellation": { "type": "string", "description": "3D triad spec (e.g. 'S-H:2.5..5.5, H-D:2.5..5.0')." },
+                "constellation": { "type": "string", "description": "3D constellation (Cβ–Cβ Å, e.g. 'S-H:4.5..7.5, H-D:4.5..7.0'; ':ca' for Cα)." },
                 "where": { "type": "string", "description": "WHERE filter or @h_xxxx handle for batch constellation." },
                 "export_pdb": { "type": "boolean", "description": "Export backbone PDB." },
                 "output_pdb_path": { "type": "string", "description": "Local PDB path." },
