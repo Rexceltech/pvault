@@ -437,3 +437,103 @@ fn test_flat_csr_3d_contacts_bit_exact_and_strictly_sorted() {
         }
     }
 }
+
+#[test]
+fn test_hoisted_wt_epistasis_context_matches_evaluate_construct_residues_exact() {
+    let cid = ClusterId::new(11).expect("nonzero");
+    let centroid = vec![
+        Residue::M,
+        Residue::A,
+        Residue::L,
+        Residue::V,
+        Residue::K,
+        Residue::E,
+        Residue::G,
+        Residue::S,
+        Residue::D,
+        Residue::R,
+    ];
+    let n_cols = centroid.len();
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; n_cols];
+    for r in 0..120 {
+        for (c, &aa) in centroid.iter().enumerate() {
+            let chosen = if r < 40 && (c == 1 || c == 5) {
+                Residue::C
+            } else if r < 60 && (c == 2 || c == 8) {
+                Residue::F
+            } else if r % 5 == 0 && c == 4 {
+                Residue::R
+            } else {
+                aa
+            };
+            masks[c][chosen.as_usize()].set(r);
+            masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    let mut dms = vec![[-1.2f32; 20]; n_cols];
+    for (c, &aa) in centroid.iter().enumerate() {
+        dms[c][aa.as_usize()] = 0.0;
+        dms[c][Residue::C.as_usize()] = -0.35;
+        dms[c][Residue::F.as_usize()] = -0.50;
+        dms[c][Residue::R.as_usize()] = -0.25;
+    }
+    let uc = vec![false; n_cols];
+    let dom = centroid.clone();
+    let report = ColumnEpistasisReport {
+        cluster_id: cid,
+        evaluated_seqs: 120,
+        active_columns: 6,
+        top_couplings: Vec::new(),
+    };
+    let table = HoistedClusterEpistasisTable::new(centroid, 120, masks, dms, uc, dom, report);
+
+    // WT already differs from centroid at columns 1 (A->C) and 4 (K->R)
+    let wt = vec![
+        Residue::M,
+        Residue::C,
+        Residue::L,
+        Residue::V,
+        Residue::R,
+        Residue::E,
+        Residue::G,
+        Residue::S,
+        Residue::D,
+        Residue::R,
+    ];
+    let ctx = table.prepare_wt_epistasis_context(&wt);
+    let wt_direct = table.evaluate_construct_residues(&wt);
+    assert!((ctx.wt_summary().delta_e_total - wt_direct.delta_e_total).abs() < 1e-5);
+
+    let test_cases: &[&[(usize, Residue)]] = &[
+        &[(5, Residue::C)],
+        &[(1, Residue::A)], // reversion back to centroid AA
+        &[(2, Residue::F), (8, Residue::F)],
+        &[(1, Residue::A), (5, Residue::C), (8, Residue::F)],
+    ];
+    for &muts in test_cases {
+        let mut var = wt.clone();
+        for &(pos, aa) in muts {
+            var[pos] = aa;
+        }
+        let direct = table.evaluate_construct_residues(&var);
+        let hoisted = ctx.evaluate_wt_delta_construct_mutations(&table, muts);
+        let exp_indep = direct.delta_e_indep - wt_direct.delta_e_indep;
+        let exp_epi = direct.delta_e_epistatic - wt_direct.delta_e_epistatic;
+        let exp_tot = direct.delta_e_total - wt_direct.delta_e_total;
+        assert!(
+            (hoisted.delta_e_indep - exp_indep).abs() < 1e-4,
+            "indep mismatch for {muts:?}: got {} vs {exp_indep}",
+            hoisted.delta_e_indep
+        );
+        assert!(
+            (hoisted.delta_e_epistatic - exp_epi).abs() < 1e-4,
+            "epistatic mismatch for {muts:?}: got {} vs {exp_epi}",
+            hoisted.delta_e_epistatic
+        );
+        assert!(
+            (hoisted.delta_e_total - exp_tot).abs() < 1e-4,
+            "total mismatch for {muts:?}: got {} vs {exp_tot}",
+            hoisted.delta_e_total
+        );
+    }
+}

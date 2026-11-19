@@ -52,6 +52,10 @@ pub use self::holo_metal::{
     HoloCofactorMetalMaskInput, HoloCofactorMetalMasks, MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA,
     build_holo_cofactor_metal_masks, partition_metal_positions_into_knuckle_spans,
 };
+pub use self::propka_pi::{
+    SurfaceSapPhiProfile, bjellqvist_model_pka, compute_propka_lite_per_residue_pkas,
+    compute_surface_sap_and_phi_profile,
+};
 pub use self::rescue::{
     detect_serp_crystallization_patches, detect_serp_crystallization_patches_with_gaps,
     propose_pross_surface_rescue,

@@ -1794,3 +1794,54 @@ fn rca2_disulfide_pairs_total_count_exceeds_inline_cap_of_16() {
         "disulfide_pairs_total_count must report the full 18 detected disulfide pairs"
     );
 }
+
+#[test]
+fn test_surface_sap_phi_and_propka_lite_per_residue_pkas_parity() {
+    // 10 strong negative patches (Asp) + 2 positive patches (Arg) so MAX_REPORTED_HOTSPOTS=8
+    // truncates positive patches in summary.electrostatic_patches while SurfaceSapPhiProfile retains them.
+    let mut atoms = Vec::new();
+    let mut seq = Vec::new();
+    for i in 0..24usize {
+        let base_x = (i as f32) * 1.4;
+        let base_y = if i < 12 { 0.0 } else { 18.0 };
+        let res = if i < 10 {
+            Residue::D
+        } else if i == 10 || i == 11 {
+            Residue::A
+        } else if i < 16 {
+            Residue::R
+        } else {
+            Residue::V
+        };
+        seq.push(res);
+        atoms.push(BackboneResidueAtoms {
+            n: [base_x - 0.5, base_y, 0.0],
+            ca: [base_x, base_y, 0.0],
+            c: [base_x + 0.5, base_y, 0.0],
+            o: [base_x + 0.5, base_y + 0.8, 0.0],
+            cb: [base_x, base_y + 1.5, 0.0],
+        });
+    }
+    let input = HseSapInput {
+        residues: Some(&seq),
+        ..HseSapInput::new(&atoms)
+    };
+    let (hotspots, _summary) = compute_spatial_conservation_hse_sap_with_input(&input);
+    let prof = compute_surface_sap_and_phi_profile(&input);
+    assert_eq!(prof.sap_scores.len(), seq.len());
+    assert_eq!(prof.phi_15a.len(), seq.len());
+    assert_eq!(prof.propka_lite_pkas.len(), seq.len());
+    for (i, h) in hotspots.iter().enumerate() {
+        assert_eq!(prof.hse_up[i], h.hse_up);
+        let rounded_sap = (prof.sap_scores[i] * 1000.0).round() / 1000.0;
+        assert!((rounded_sap - h.sap_8a).abs() < 1e-4);
+    }
+    assert!(
+        prof.phi_15a[12..16].iter().any(|&p| p > 0.5),
+        "Untruncated phi_15a must preserve positive Arg patch signal"
+    );
+    assert!(prof.propka_lite_pkas[0].is_some());
+    assert!(prof.propka_lite_pkas[10].is_none()); // Ala non-ionizable
+    assert_eq!(bjellqvist_model_pka(Residue::D), Some((4.05, true)));
+    assert_eq!(bjellqvist_model_pka(Residue::A), None);
+}

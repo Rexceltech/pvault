@@ -486,6 +486,29 @@ impl HoistedClusterEpistasisTable {
             return ConstructFitnessSummary::default();
         }
         let scan = self.scan_construct_mutations(construct_residues);
+        self.finalize_construct_fitness_summary(&scan)
+    }
+
+    /// Evaluates a construct already projected onto centroid columns (`construct_at_col.len() == centroid_len`)
+    /// using the exact same mutation-scanning and pairwise-epistasis kernel as [`Self::evaluate_construct_residues`]
+    /// without repeating `FrameProjection` alignment.
+    #[must_use]
+    pub fn evaluate_preprojected_construct(
+        &self,
+        construct_at_col: &[Option<Residue>],
+    ) -> ConstructFitnessSummary {
+        let c_len = self.centroid_residues.len();
+        if c_len == 0 || construct_at_col.len() != c_len || self.dms_delta_e.len() != c_len {
+            return ConstructFitnessSummary::default();
+        }
+        let scan = self.collect_mutated_sites(construct_at_col);
+        self.finalize_construct_fitness_summary(&scan)
+    }
+
+    fn finalize_construct_fitness_summary(
+        &self,
+        scan: &MutatedSitesScan,
+    ) -> ConstructFitnessSummary {
         let reference_pct_id = if scan.aligned_positions == 0 {
             0.0
         } else {
@@ -509,6 +532,89 @@ impl HoistedClusterEpistasisTable {
             effect_class: MutationalEffectClass::from_delta_e(delta_e_total),
             reference_accession: None,
             reference_pct_id,
+        }
+    }
+
+    /// Hoists a wild-type construct's `FrameProjection` and background pairwise epistatic sums once
+    /// so thousands of DMS single/multi-mutant variants can be scored relative to WT in $O(d^2)$
+    /// (`O(1)` for single mutants) instead of $O(M \cdot (L^2 + K^2))$.
+    #[must_use]
+    pub fn prepare_wt_epistasis_context(
+        &self,
+        wt_residues: &[Residue],
+    ) -> HoistedWtEpistasisContext {
+        let c_len = self.centroid_residues.len();
+        let wt_len = wt_residues.len();
+        if c_len == 0 || wt_len == 0 || self.dms_delta_e.len() != c_len {
+            return HoistedWtEpistasisContext::empty(wt_len, c_len);
+        }
+        let proj =
+            FrameProjection::<Construct, CentroidCol>::build(wt_residues, &self.centroid_residues);
+        let mut wt_at_col = vec![None; c_len];
+        let mut construct_to_col = vec![None; wt_len];
+        if proj.is_one_to_one() {
+            let n = wt_len.min(c_len);
+            for (idx, &res) in wt_residues.iter().enumerate().take(n) {
+                wt_at_col[idx] = Some(res);
+                construct_to_col[idx] = Some(idx);
+            }
+        } else {
+            for (c_idx, slot) in wt_at_col.iter_mut().enumerate() {
+                if let Some(q_pos) = proj.project_back_raw_0based(c_idx) {
+                    let q_idx = q_pos.as_usize();
+                    if let Some(&res) = wt_residues.get(q_idx) {
+                        *slot = Some(res);
+                        if let Some(m) = construct_to_col.get_mut(q_idx) {
+                            *m = Some(c_idx);
+                        }
+                    }
+                }
+            }
+        }
+        let wt_scan = self.collect_mutated_sites(&wt_at_col);
+        let wt_summary = self.finalize_construct_fitness_summary(&wt_scan);
+        let wt_differing_count = usize::from(wt_scan.total_mutated_positions);
+        let bg_epistasis = if wt_differing_count < MAX_CONSTRUCT_MUTATED_SITES {
+            let mut bg = vec![[0.0f32; 20]; c_len];
+            if !wt_scan.sites.is_empty() && self.sampled_rows > 0 {
+                for (col_idx, (&centroid_aa, col_bg)) in
+                    self.centroid_residues.iter().zip(bg.iter_mut()).enumerate()
+                {
+                    if wt_at_col[col_idx].is_none() {
+                        continue;
+                    }
+                    for (aa_idx, slot) in col_bg.iter_mut().enumerate() {
+                        let cand_aa = Residue::ALL[aa_idx];
+                        if cand_aa == centroid_aa {
+                            continue;
+                        }
+                        let mut sum = 0.0f32;
+                        for other in &wt_scan.sites {
+                            if other.col_idx != col_idx {
+                                sum += self.pairwise_site_epistasis(
+                                    col_idx,
+                                    centroid_aa,
+                                    cand_aa,
+                                    other.col_idx,
+                                    other.wt_aa,
+                                    other.mut_aa,
+                                );
+                            }
+                        }
+                        *slot = sum;
+                    }
+                }
+            }
+            Some(bg)
+        } else {
+            None
+        };
+        HoistedWtEpistasisContext {
+            wt_at_col,
+            construct_to_col,
+            wt_summary,
+            wt_differing_count,
+            bg_epistasis,
         }
     }
 
@@ -1450,6 +1556,165 @@ impl HoistedClusterEpistasisTable {
             }
         }
         pairs
+    }
+}
+
+/// WT-relative independent and epistatic fitness delta returned by
+/// [`HoistedWtEpistasisContext::evaluate_wt_delta_construct_mutations`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct WtDeltaFitness {
+    /// $\Delta E_{\text{indep}}(\text{variant}) - \Delta E_{\text{indep}}(\text{WT})$.
+    pub delta_e_indep: f32,
+    /// $\Delta E_{\text{epistatic}}(\text{variant}) - \Delta E_{\text{epistatic}}(\text{WT})$.
+    pub delta_e_epistatic: f32,
+    /// $\Delta E_{\text{total}}(\text{variant}) - \Delta E_{\text{total}}(\text{WT})$.
+    pub delta_e_total: f32,
+    /// Number of requested construct substitutions that mapped onto a centroid column.
+    pub mapped_mutations: u16,
+}
+
+/// Hoisted per-assay WT alignment and background pairwise-epistasis lookup table enabling
+/// $O(d^2)$ ($O(1)$ for single mutants) scoring of DMS variants relative to WT with exact
+/// algebraic equivalence to `evaluate_construct_residues(variant) - evaluate_construct_residues(wt)`.
+#[derive(Clone, Debug)]
+pub struct HoistedWtEpistasisContext {
+    wt_at_col: Vec<Option<Residue>>,
+    construct_to_col: Vec<Option<usize>>,
+    wt_summary: ConstructFitnessSummary,
+    wt_differing_count: usize,
+    bg_epistasis: Option<Vec<[f32; 20]>>,
+}
+
+impl HoistedWtEpistasisContext {
+    fn empty(wt_len: usize, c_len: usize) -> Self {
+        Self {
+            wt_at_col: vec![None; c_len],
+            construct_to_col: vec![None; wt_len],
+            wt_summary: ConstructFitnessSummary::default(),
+            wt_differing_count: 0,
+            bg_epistasis: None,
+        }
+    }
+
+    /// Returns the hoisted wild-type construct fitness summary against the cluster centroid.
+    #[inline]
+    #[must_use]
+    pub const fn wt_summary(&self) -> &ConstructFitnessSummary {
+        &self.wt_summary
+    }
+
+    /// Returns the 0-based centroid column corresponding to 0-based WT construct position `pos_0based`.
+    #[inline]
+    #[must_use]
+    pub fn construct_pos_to_col(&self, pos_0based: usize) -> Option<usize> {
+        self.construct_to_col.get(pos_0based).copied().flatten()
+    }
+
+    /// Evaluates `muts` (`(wt_pos_0based, mut_aa)`) relative to the hoisted WT construct in $O(d^2)$
+    /// (`O(1)` for single mutants) whenever total differing sites remain within `MAX_CONSTRUCT_MUTATED_SITES`,
+    /// falling back transparently to `evaluate_preprojected_construct` when the 512-site cap is active.
+    #[must_use]
+    pub fn evaluate_wt_delta_construct_mutations(
+        &self,
+        table: &HoistedClusterEpistasisTable,
+        muts: &[(usize, Residue)],
+    ) -> WtDeltaFitness {
+        let mut mapped: Vec<(usize, Residue, Residue)> = Vec::with_capacity(muts.len());
+        for &(pos_0based, mut_aa) in muts {
+            let Some(col_idx) = self.construct_pos_to_col(pos_0based) else {
+                continue;
+            };
+            let Some(wt_aa) = self.wt_at_col.get(col_idx).copied().flatten() else {
+                continue;
+            };
+            if let Some(existing) = mapped.iter_mut().find(|(c, _, _)| *c == col_idx) {
+                existing.2 = mut_aa;
+            } else {
+                mapped.push((col_idx, wt_aa, mut_aa));
+            }
+        }
+        mapped.retain(|&(_, wt_aa, mut_aa)| wt_aa != mut_aa);
+        let mapped_mutations = u16::try_from(mapped.len()).unwrap_or(u16::MAX);
+        if mapped.is_empty() {
+            return WtDeltaFitness::default();
+        }
+        let can_use_hoisted = self.bg_epistasis.is_some()
+            && self.wt_differing_count.saturating_add(mapped.len()) <= MAX_CONSTRUCT_MUTATED_SITES;
+        if let Some(bg) = self.bg_epistasis.as_deref().filter(|_| can_use_hoisted) {
+            let (delta_e_indep, delta_e_epistatic) =
+                Self::evaluate_hoisted_delta_pairs(table, bg, &mapped);
+            return WtDeltaFitness {
+                delta_e_indep,
+                delta_e_epistatic,
+                delta_e_total: delta_e_indep + delta_e_epistatic,
+                mapped_mutations,
+            };
+        }
+
+        let mut variant_cols = self.wt_at_col.clone();
+        for &(col_idx, _, mut_aa) in &mapped {
+            if let Some(slot) = variant_cols.get_mut(col_idx) {
+                *slot = Some(mut_aa);
+            }
+        }
+        let var_summary = table.evaluate_preprojected_construct(&variant_cols);
+        let delta_e_indep = var_summary.delta_e_indep - self.wt_summary.delta_e_indep;
+        let delta_e_epistatic = var_summary.delta_e_epistatic - self.wt_summary.delta_e_epistatic;
+        WtDeltaFitness {
+            delta_e_indep,
+            delta_e_epistatic,
+            delta_e_total: delta_e_indep + delta_e_epistatic,
+            mapped_mutations,
+        }
+    }
+
+    fn evaluate_hoisted_delta_pairs(
+        table: &HoistedClusterEpistasisTable,
+        bg: &[[f32; 20]],
+        mapped: &[(usize, Residue, Residue)],
+    ) -> (f32, f32) {
+        let mut delta_e_indep = 0.0f32;
+        let mut delta_e_epistatic = 0.0f32;
+
+        let site_indep = |col: usize, aa: Residue| -> f32 {
+            let centroid_aa = table.centroid_residues[col];
+            if aa == centroid_aa {
+                0.0
+            } else {
+                table.dms_delta_e[col][aa.as_usize().min(19)]
+            }
+        };
+        let site_bg = |col: usize, aa: Residue| -> f32 {
+            let centroid_aa = table.centroid_residues[col];
+            if aa == centroid_aa {
+                0.0
+            } else {
+                bg[col][aa.as_usize().min(19)]
+            }
+        };
+        let site_pair = |col_a: usize, aa_a: Residue, col_b: usize, aa_b: Residue| -> f32 {
+            let cent_a = table.centroid_residues[col_a];
+            let cent_b = table.centroid_residues[col_b];
+            if aa_a == cent_a || aa_b == cent_b {
+                0.0
+            } else {
+                table.pairwise_site_epistasis(col_a, cent_a, aa_a, col_b, cent_b, aa_b)
+            }
+        };
+
+        for &(col_u, wt_u, mut_u) in mapped {
+            delta_e_indep += site_indep(col_u, mut_u) - site_indep(col_u, wt_u);
+            delta_e_epistatic += site_bg(col_u, mut_u) - site_bg(col_u, wt_u);
+        }
+        for (idx_a, &(col_u, wt_u, mut_u)) in mapped.iter().enumerate() {
+            for &(col_v, wt_v, mut_v) in mapped.iter().skip(idx_a + 1) {
+                delta_e_epistatic += site_pair(col_u, mut_u, col_v, mut_v)
+                    - site_pair(col_u, mut_u, col_v, wt_v)
+                    - site_pair(col_u, wt_u, col_v, mut_v)
+                    + site_pair(col_u, wt_u, col_v, wt_v);
+            }
+        }
+        (delta_e_indep, delta_e_epistatic)
     }
 }
 

@@ -309,3 +309,32 @@ fn test_soluble_crop_ignoring_refuted_tm_preserves_cterm_metal_anchor_and_trims_
         "Refuted TM crop rationale must not retain stale TM partition text: {rationale:?}"
     );
 }
+
+#[test]
+fn test_eval_idr_component_profile_matches_soluble_crop_spans_and_scores() {
+    let seq_str = "MGGGGGGGGGGGGGGGGGGGGGGGGGEEEPPPSSSQQQNNNDDDKKKRRRTTTSSSQQQMKKVLLIAAGVFLAAI";
+    let res: Vec<Residue> = seq_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid AA"))
+        .collect();
+    let slice = PolypeptideSlice::full_length(&res);
+    let prof = super::eval_idr_component_profile(slice);
+    assert_eq!(prof.seg20_score.len(), res.len());
+    assert_eq!(prof.top_idp25_score.len(), res.len());
+    assert_eq!(prof.polar_sticker_score.len(), res.len());
+    assert!(prof.seg20_score.iter().all(|v| v.is_finite()));
+    assert!(prof.top_idp25_score.iter().all(|v| v.is_finite()));
+    assert!(prof.polar_sticker_score.iter().all(|v| v.is_finite()));
+    assert!(
+        !prof.seg20_spans.is_empty(),
+        "Poly-Gly tract must trigger SEG-20 span"
+    );
+    assert!(
+        !prof.top_idp25_spans.is_empty(),
+        "Charged/proline-rich tract must trigger TOP-IDP25 span"
+    );
+    assert!(
+        prof.seg20_score[5] > prof.seg20_score[res.len() - 5],
+        "SEG-20 score must be higher inside poly-Gly low-complexity tract"
+    );
+}
