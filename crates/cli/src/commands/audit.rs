@@ -385,11 +385,19 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     use std::fmt::Write as _;
 
     if multi_chain {
-        let _ = writeln!(
-            out,
-            "  Chain #{} '{}' (len={}, cluster_id={:?}):",
-            ch.chain_id, ch.header, ch.seq_len, ch.cluster_id,
-        );
+        if let Some(rep_id) = ch.identical_to_chain_id {
+            let _ = writeln!(
+                out,
+                "  Chain #{} '{}' (len={}, identical_to=#{}, cluster_id={:?}):",
+                ch.chain_id, ch.header, ch.seq_len, rep_id, ch.cluster_id,
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  Chain #{} '{}' (len={}, cluster_id={:?}):",
+                ch.chain_id, ch.header, ch.seq_len, ch.cluster_id,
+            );
+        }
     }
     append_chain_buffer_audit_text(out, "Buffer & Isoelectric", &ch.buffer_audit);
     if let Some(ref cropped_buf) = ch.cropped_buffer_audit {

@@ -58,6 +58,7 @@ fn build_test_dag1_chain_dto_with_motifs(
         .collect();
     let mut dto = ChainViabilityDto {
         chain_id: 1,
+        identical_to_chain_id: None,
         header: "DAG1_HUMAN".to_owned(),
         seq_len: dag1.len(),
         matched_accession: Some("Q14118".to_owned()),

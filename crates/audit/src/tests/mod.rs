@@ -3,6 +3,7 @@
 mod dag1_and_surface;
 mod domak_novelty_and_batch;
 mod fixtures;
+mod homomer_phase_a;
 mod motifs_metals_and_rescue;
 mod multidomain_and_cropping;
 mod preflight_and_dto;

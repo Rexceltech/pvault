@@ -317,12 +317,17 @@ fn test_rm116_electrostatic_patches_dipole_propka_3d_and_interface_masking() {
     assert_eq!(std::mem::size_of::<ElectrostaticPatchPolarity>(), 1);
     assert_eq!(std::mem::size_of::<Option<ElectrostaticPatchPolarity>>(), 1);
 
-    // Build a 24-residue alpha-helix with an N-terminal basic cluster (KKKK) and a C-terminal acidic cluster (EEEE)
-    let mut seq = vec![Residue::I; 24];
-    for r in &mut seq[0..5] {
+    // Build a 34-residue alpha-helix with 5-aa flanking caps so the N-side basic cluster (KKKKK,
+    // indices 5..10), central hydrophobic core (I*14, indices 10..24), and C-side acidic cluster
+    // (EEEEE, indices 24..29) all sit in folded globular coordination (`coord_10a >= 10`).
+    let mut seq = vec![Residue::A; 34];
+    for r in &mut seq[5..10] {
         *r = Residue::K;
     }
-    for r in &mut seq[19..24] {
+    for r in &mut seq[10..24] {
+        *r = Residue::I;
+    }
+    for r in &mut seq[24..29] {
         *r = Residue::E;
     }
     let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
@@ -358,7 +363,7 @@ fn test_rm116_electrostatic_patches_dipole_propka_3d_and_interface_masking() {
 
     // Verify quaternary interface mask suppresses SAP-8A patches on masked residues
     let mut mask = vec![false; seq.len()];
-    for m in &mut mask[5..19] {
+    for m in &mut mask[10..24] {
         *m = true;
     }
     let (_, masked_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
@@ -1615,5 +1620,118 @@ fn test_propka_3d_exact_titration_curve_zn_finger_zero_perturbation_and_all_shif
         (f64::from(all_shifted_titr.charge_curve_ph55_95[0]) - ph55_expected).abs() < 1e-5,
         "Free N/C-termini must be preserved when unshifted_comp is empty: got {}, expected {ph55_expected}",
         all_shifted_titr.charge_curve_ph55_95[0]
+    );
+}
+
+fn build_convex_protrusion_and_idr_fixture() -> (Vec<Residue>, Vec<BackboneResidueAtoms>) {
+    let mut seq = vec![Residue::A; 26];
+    for r in &mut seq[0..6] {
+        *r = Residue::E;
+    }
+    for r in &mut seq[18..26] {
+        *r = Residue::K;
+    }
+    let make_atom = |ca: [f32; 3], cb: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.0, ca[1], ca[2]],
+        ca,
+        c: [ca[0] + 1.0, ca[1], ca[2]],
+        o: [ca[0] + 1.0, ca[1] + 1.0, ca[2]],
+        cb,
+    };
+    let mut atoms = Vec::with_capacity(seq.len());
+    atoms.push(make_atom([0.0, 0.0, 0.0], [0.0, 1.5, 0.0]));
+    let lower_pts: [[f32; 3]; 17] = [
+        [2.5, -3.5, 0.0],
+        [-2.5, -3.5, 0.0],
+        [0.0, -3.5, 2.5],
+        [0.0, -3.5, -2.5],
+        [3.0, -4.5, 3.0],
+        [-3.0, -4.5, 3.0],
+        [3.0, -4.5, -3.0],
+        [-3.0, -4.5, -3.0],
+        [4.5, -5.0, 0.0],
+        [-4.5, -5.0, 0.0],
+        [0.0, -5.0, 4.5],
+        [0.0, -5.0, -4.5],
+        [2.0, -6.5, 2.0],
+        [-2.0, -6.5, 2.0],
+        [2.0, -6.5, -2.0],
+        [-2.0, -6.5, -2.0],
+        [0.0, -7.5, 0.0],
+    ];
+    for pt in lower_pts {
+        atoms.push(make_atom(pt, [pt[0], pt[1] - 1.5, pt[2]]));
+    }
+    for k in 0u8..8 {
+        let x = 40.0 + f32::from(k) * 3.8;
+        atoms.push(make_atom([x, 0.0, 0.0], [x, 1.5, 0.0]));
+    }
+    (seq, atoms)
+}
+
+#[test]
+fn test_electrostatic_patches_retains_convex_folded_protrusion_and_excludes_idr_tail() {
+    let (seq, atoms) = build_convex_protrusion_and_idr_fixture();
+    let mut plddt = vec![96u8; seq.len()];
+    for q in &mut plddt[18..26] {
+        *q = 60;
+    }
+
+    let (hotspots, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
+        ..HseSapInput::new(&atoms)
+    });
+
+    assert_eq!(
+        hotspots[0].hse_up, 0,
+        "Convex protrusion E1 must have hse_up == 0"
+    );
+    assert!(
+        hotspots[0].hse_down >= 13,
+        "Convex protrusion E1 must have hse_down >= 13, got {}",
+        hotspots[0].hse_down
+    );
+    assert!(
+        summary
+            .electrostatic_patches
+            .iter()
+            .any(|p| p.residue_1based.get() == 1 && p.hse_up == 0),
+        "Maximally exposed convex folded residue E1 (hse_up=0, coord_10a>=13, pLDDT=96) must be retained: {:?}",
+        summary.electrostatic_patches
+    );
+    assert!(
+        hotspots[21].hse_up + hotspots[21].hse_down < 10,
+        "Extended IDR tail K22 must have coord_10a < 10"
+    );
+    assert!(
+        !summary
+            .electrostatic_patches
+            .iter()
+            .any(|p| p.residue_1based.get() >= 19),
+        "Extended moderate-pLDDT IDR tail must be excluded: {:?}",
+        summary.electrostatic_patches
+    );
+
+    let high_plddt = vec![95u8; seq.len()];
+    let (_, high_q_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        quality_track: PerResidue3dQuality::PredictedPlddt(&high_plddt),
+        ..HseSapInput::new(&atoms)
+    });
+    assert!(
+        !high_q_summary
+            .electrostatic_patches
+            .iter()
+            .any(|p| p.residue_1based.get() >= 19),
+        "Extended tail with coord_10a < 10 must be excluded even at pLDDT=95: {:?}",
+        high_q_summary.electrostatic_patches
+    );
+    assert!(
+        high_q_summary
+            .electrostatic_patches
+            .iter()
+            .any(|p| p.residue_1based.get() == 1 && p.hse_up == 0),
+        "Convex folded residue E1 must remain included at pLDDT=95"
     );
 }

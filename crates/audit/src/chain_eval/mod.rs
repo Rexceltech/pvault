@@ -18,6 +18,7 @@ pub(super) use self::motifs::{
     ContextualMotifContext, PartitionedChainMotifs, partition_chain_motifs,
     scan_sequence_motifs_with_projected_3di,
 };
+pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 
 use self::diagnostics_view::{
     assemble_and_finalize_chain_viability, evaluate_chain_mature_and_cropped_buffers,
@@ -73,7 +74,7 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
 
 pub(crate) struct PrecomputedChainSpine {
     pub(super) matched_motifs: Vec<pvault_query::prosite::MatchedCatalogMotifDto>,
-    pub(super) pre_resolved_3d: Option<PrecomputedCluster3d>,
+    pub(super) pre_resolved_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
     pub(super) core: PrecomputedChainSpineCore,
     pub(super) quaternary_interface_mask: Vec<bool>,
     pub(super) interchain_3d_mask: Vec<bool>,
@@ -279,7 +280,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let query = input.query;
         let spine = input.spine;
         let is_seeded_unique_member = input.seeded_unique_member_sid.is_some();
-        let pre_resolved_3d = spine.pre_resolved_3d.as_ref();
+        let pre_resolved_3d = spine.pre_resolved_3d.as_deref();
         let raw_contacts = pre_resolved_3d.map_or(&[][..], |p| {
             p.resolved_3d.cofactor_contact_positions.as_slice()
         });

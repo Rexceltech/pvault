@@ -134,6 +134,7 @@ fn append_truncation_and_duplicate_diagnostics(
             .find(|(_, prev)| prev.residues == cj.residues)
         {
             let cj_id = u32::try_from(j + 1).unwrap_or(1);
+            let rep_id = i + 1;
             diagnostics.push(ConstructDiagnosticItemDto::for_chain_header(
                 Some(cj_id),
                 &cj.header,
@@ -142,9 +143,8 @@ fn append_truncation_and_duplicate_diagnostics(
                 None,
                 "DUPLICATE_CHAIN_SEQUENCE",
                 format!(
-                    "Chain #{cj_id} ('{}') is sequence-identical to Chain #{} ('{}'); auditing as homo-oligomeric subunit stoichiometry.",
+                    "Chain #{cj_id} ('{}') is sequence-identical to Chain #{rep_id} ('{}'); auditing as homo-oligomeric subunit stoichiometry (monomer diagnostics inherited from Chain #{rep_id}).",
                     cj.header,
-                    i + 1,
                     ci.header
                 ),
             ));
@@ -325,6 +325,78 @@ pub(super) fn finalize_empty_audit_report(
     rep
 }
 
+#[inline]
+const fn status_severity_rank(status: ConstructPreFlightStatus) -> u8 {
+    match status {
+        ConstructPreFlightStatus::Pass => 0,
+        ConstructPreFlightStatus::Warning => 1,
+        ConstructPreFlightStatus::Error => 2,
+    }
+}
+
+#[inline]
+const fn max_preflight_status(
+    a: ConstructPreFlightStatus,
+    b: ConstructPreFlightStatus,
+) -> ConstructPreFlightStatus {
+    if status_severity_rank(a) >= status_severity_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn chain_own_raw_status(
+    diagnostics: &[ConstructDiagnosticItemDto],
+    chain_id: u32,
+) -> ConstructPreFlightStatus {
+    let mut c_err = 0usize;
+    let mut c_warn = 0usize;
+    for d in diagnostics {
+        if d.is_active_in_raw_rollup() && d.chain_id == Some(chain_id) {
+            match d.severity {
+                ConstructDiagnosticSeverity::Error => c_err += 1,
+                ConstructDiagnosticSeverity::Warning => c_warn += 1,
+                _ => {}
+            }
+        }
+    }
+    ConstructPreFlightStatus::from_counts(c_err, c_warn)
+}
+
+fn chain_inherited_raw_status(
+    diagnostics: &[ConstructDiagnosticItemDto],
+    chain_id: u32,
+    rep_id: u32,
+) -> ConstructPreFlightStatus {
+    // Non-InputValidation categories where this duplicate chain emitted its own audit diagnostics
+    // supersede the representative's diagnostics in those same categories (INV-5).
+    let mut superseded_mask = 0u16;
+    for d in diagnostics {
+        if d.chain_id == Some(chain_id)
+            && d.category != ConstructDiagnosticCategory::InputValidation
+        {
+            superseded_mask |= 1u16 << (d.category as u8);
+        }
+    }
+    let mut rep_err = 0usize;
+    let mut rep_warn = 0usize;
+    for d in diagnostics {
+        if d.is_active_in_raw_rollup()
+            && d.chain_id == Some(rep_id)
+            && d.category != ConstructDiagnosticCategory::InputValidation
+            && (superseded_mask & (1u16 << (d.category as u8))) == 0
+        {
+            match d.severity {
+                ConstructDiagnosticSeverity::Error => rep_err += 1,
+                ConstructDiagnosticSeverity::Warning => rep_warn += 1,
+                _ => {}
+            }
+        }
+    }
+    ConstructPreFlightStatus::from_counts(rep_err, rep_warn)
+}
+
 pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
     report.diagnostics.sort_by(|a, b| {
         b.severity
@@ -363,25 +435,15 @@ pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReport
         .filter(|d| d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Pass)
         .count();
     for chain in &mut report.chains {
-        let c_err = report
-            .diagnostics
-            .iter()
-            .filter(|d| {
-                d.is_active_in_raw_rollup()
-                    && d.chain_id == Some(chain.chain_id)
-                    && d.severity == ConstructDiagnosticSeverity::Error
-            })
-            .count();
-        let c_warn = report
-            .diagnostics
-            .iter()
-            .filter(|d| {
-                d.is_active_in_raw_rollup()
-                    && d.chain_id == Some(chain.chain_id)
-                    && d.severity == ConstructDiagnosticSeverity::Warning
-            })
-            .count();
-        chain.status = ConstructPreFlightStatus::from_counts(c_err, c_warn);
+        let own_status = chain_own_raw_status(&report.diagnostics, chain.chain_id);
+        chain.status = match chain.identical_to_chain_id {
+            Some(rep_id) => {
+                let inherited =
+                    chain_inherited_raw_status(&report.diagnostics, chain.chain_id, rep_id);
+                max_preflight_status(inherited, own_status)
+            }
+            None => own_status,
+        };
     }
     report.status = ConstructPreFlightStatus::from_counts(report.error_count, report.warning_count);
 }

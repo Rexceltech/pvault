@@ -57,6 +57,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         .collect();
     let mut dto = ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
+        identical_to_chain_id: None,
         header: chain.header.clone(),
         seq_len: chain.residues.len(),
         matched_accession: annotations.matched_accession,
@@ -234,7 +235,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
     spine: &PrecomputedChainSpine,
 ) {
     let residues = construct_slice.residues();
-    let pre_resolved_3d = spine.pre_resolved_3d.as_ref();
+    let pre_resolved_3d = spine.pre_resolved_3d.as_deref();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
     evo_3d.construct_rescue = query.include_rescue.then(|| {
         if let (Some(clade_profile), Some(hoisted)) = (evo_3d.clade_profile.as_ref(), hoisted_opt) {

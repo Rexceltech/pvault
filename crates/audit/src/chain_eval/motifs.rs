@@ -163,7 +163,7 @@ struct SpineMotifPartitionSpec<'a> {
 }
 
 fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> PartitionedChainMotifs {
-    let pre_resolved_3d = spec.spine.pre_resolved_3d.as_ref();
+    let pre_resolved_3d = spec.spine.pre_resolved_3d.as_deref();
     let atoms0_slice = pre_resolved_3d.map(|p3d| p3d.atoms0.as_slice());
     let states_3di_slice = pre_resolved_3d
         .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())

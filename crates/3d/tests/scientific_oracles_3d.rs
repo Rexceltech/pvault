@@ -885,7 +885,37 @@ fn test_3d_13_15a_debye_huckel_electrostatics_long_range_contribution() {
         atoms_two_k[0].cb[1],
         atoms_two_k[0].cb[2],
     ];
-    let seq_two_k = vec![
+    // Pack 10 neutral Ala folded-core neighbors behind residue 0 (within 6.5 Å, opposite side of C_beta)
+    // so residue 0 sits on a folded globular surface (`coord_10a >= 10`, `hse_up <= 12`).
+    let ca0 = atoms_two_k[0].ca;
+    let cb_dir = [
+        atoms_two_k[0].cb[0] - ca0[0],
+        atoms_two_k[0].cb[1] - ca0[1],
+        atoms_two_k[0].cb[2] - ca0[2],
+    ];
+    let cb_len = (cb_dir[0] * cb_dir[0] + cb_dir[1] * cb_dir[1] + cb_dir[2] * cb_dir[2]).sqrt();
+    let down = [
+        -cb_dir[0] / cb_len,
+        -cb_dir[1] / cb_len,
+        -cb_dir[2] / cb_len,
+    ];
+    for k in 0u8..10 {
+        let ang = f32::from(k) * 0.628;
+        let off = [
+            down[0] * 4.5 + ang.cos() * 2.0,
+            down[1] * 4.5 + ang.sin() * 2.0,
+            down[2] * 4.5 + (ang * 0.5).cos() * 2.0,
+        ];
+        let ca = [ca0[0] + off[0], ca0[1] + off[1], ca0[2] + off[2]];
+        atoms_two_k.push(BackboneResidueAtoms {
+            n: [ca[0] - 1.0, ca[1], ca[2]],
+            ca,
+            c: [ca[0] + 1.0, ca[1], ca[2]],
+            o: [ca[0] + 1.0, ca[1] + 1.0, ca[2]],
+            cb: [ca[0] + down[0], ca[1] + down[1], ca[2] + down[2]],
+        });
+    }
+    let mut seq_two_k = vec![
         Residue::K,
         Residue::K,
         Residue::A,
@@ -894,7 +924,8 @@ fn test_3d_13_15a_debye_huckel_electrostatics_long_range_contribution() {
         Residue::A,
         Residue::A,
     ];
-    let seq_three_k = vec![
+    seq_two_k.extend(std::iter::repeat_n(Residue::A, 10));
+    let mut seq_three_k = vec![
         Residue::K,
         Residue::K,
         Residue::A,
@@ -903,6 +934,7 @@ fn test_3d_13_15a_debye_huckel_electrostatics_long_range_contribution() {
         Residue::A,
         Residue::A,
     ];
+    seq_three_k.extend(std::iter::repeat_n(Residue::A, 10));
 
     let (_, sum_2k) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
         residues: Some(&seq_two_k),
@@ -1238,22 +1270,33 @@ fn test_wave3_metal_coordination_1rmd_nd1_1aay_ne2_and_1epg_disulfide_control() 
 #[test]
 fn test_wave3_ionizable_only_electrostatic_patches_and_hx3h_third_ligand_gate() {
     // 1. Neutral Phe flanked by Arg, Arg, Lys, Arg (`R-F-R-K-R-G`, matching KINB3 `SHRFRTK` cluster)
-    // with C_beta sidechains clustered within 3.5..5.5 Å so Phe experiences Phi >= +2.0 alongside Arg/Lys.
+    // embedded in a folded helix (`AAAAA-RFRKRG-AAAAA`) so residues have globular `coord_10a >= 10`
+    // and C_beta sidechains clustered within 3.5..5.5 Å so Phe experiences Phi >= +2.0 alongside Arg/Lys.
     let seq_patch = vec![
+        Residue::A,
+        Residue::A,
+        Residue::A,
+        Residue::A,
+        Residue::A,
         Residue::R,
         Residue::F,
         Residue::R,
         Residue::K,
         Residue::R,
         Residue::G,
+        Residue::A,
+        Residue::A,
+        Residue::A,
+        Residue::A,
+        Residue::A,
     ];
     let angles_patch = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq_patch.len()];
     let mut atoms_patch = synthesize_ideal_backbone(&seq_patch, &angles_patch);
-    let phe_cb = atoms_patch[1].cb;
-    atoms_patch[0].cb = [phe_cb[0] - 3.2, phe_cb[1], phe_cb[2]];
-    atoms_patch[2].cb = [phe_cb[0] + 3.2, phe_cb[1], phe_cb[2]];
-    atoms_patch[3].cb = [phe_cb[0], phe_cb[1] + 3.4, phe_cb[2]];
-    atoms_patch[4].cb = [phe_cb[0], phe_cb[1] - 3.4, phe_cb[2]];
+    let phe_cb = atoms_patch[6].cb;
+    atoms_patch[5].cb = [phe_cb[0] - 3.2, phe_cb[1], phe_cb[2]];
+    atoms_patch[7].cb = [phe_cb[0] + 3.2, phe_cb[1], phe_cb[2]];
+    atoms_patch[8].cb = [phe_cb[0], phe_cb[1] + 3.4, phe_cb[2]];
+    atoms_patch[9].cb = [phe_cb[0], phe_cb[1] - 3.4, phe_cb[2]];
     let (_, patch_sum) =
         compute_spatial_conservation_hse_and_sap(&atoms_patch, Some(&seq_patch), None);
     assert!(
@@ -1754,13 +1797,15 @@ fn test_wave4_domak_3d_contact_density_dipole_and_patch_polarity_merging() {
 #[test]
 fn test_wave4_domak_tps11_packed_subsegment_eliminates_denominator_inflation() {
     // 300-aa neutral globular scaffold (`0..300`) + 32-aa unstructured loop (`300..332`) + 28-aa
-    // locally bipolar C-terminal helix (`332..360`, K4 vs E4 => ~360 D < 450 D: ~1285 D/100aa if unmerged
-    // over 28 aa, vs ~110 D/100aa < 150 D/100aa once DOMAK-merged into the 328-aa folded core!).
+    // locally bipolar C-terminal helix (`332..360`, K4 at `337..341` vs E4 at `351..355` flanked by
+    // 5-aa helical caps so both charge patches sit in folded coordination `coord_10a >= 10`:
+    // ~360 D < 450 D -> ~1285 D/100aa if unmerged over 28 aa, vs ~110 D/100aa < 150 D/100aa once
+    // DOMAK-merged into the 328-aa folded core!).
     let mut seq = vec![Residue::A; 360];
-    for r in &mut seq[332..336] {
+    for r in &mut seq[337..341] {
         *r = Residue::K;
     }
-    for r in &mut seq[346..350] {
+    for r in &mut seq[351..355] {
         *r = Residue::E;
     }
     let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];

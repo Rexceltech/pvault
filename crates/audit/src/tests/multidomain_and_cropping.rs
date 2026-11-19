@@ -1098,6 +1098,7 @@ fn make_idr_test_chain(
     let len_u16 = idr_span.1 - idr_span.0 + 1;
     ChainViabilityDto {
         chain_id: 1,
+        identical_to_chain_id: None,
         header: "test_idr".to_owned(),
         seq_len,
         matched_accession: None,
@@ -1351,7 +1352,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
         let core = PrecomputedChainSpineCore::build(poly, Some(&p3d));
         PrecomputedChainSpine {
             matched_motifs: Vec::new(),
-            pre_resolved_3d: Some(p3d),
+            pre_resolved_3d: Some(std::sync::Arc::new(p3d)),
             core,
             quaternary_interface_mask: vec![false; full_seq.len()],
             interchain_3d_mask: vec![false; full_seq.len()],

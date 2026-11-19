@@ -339,6 +339,8 @@ pub struct ConstructTemplateMutationDto {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ChainViabilityDto {
     pub chain_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identical_to_chain_id: Option<u32>,
     pub header: String,
     pub seq_len: usize,
     pub matched_accession: Option<String>,

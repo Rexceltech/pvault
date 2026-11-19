@@ -184,6 +184,8 @@ impl From<IsoelectricBufferAuditDto> for McpBufferAuditWire {
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct McpChainViabilityWire {
     pub(super) chain_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) identical_to_chain_id: Option<u32>,
     pub(super) header: String,
     pub(super) seq_len: usize,
     pub(super) matched_accession: Option<String>,
@@ -246,6 +248,7 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
     fn from(c: ChainViabilityDto) -> Self {
         Self {
             chain_id: c.chain_id,
+            identical_to_chain_id: c.identical_to_chain_id,
             header: c.header,
             seq_len: c.seq_len,
             matched_accession: c.matched_accession,
@@ -457,11 +460,15 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
         dms.top_double_mutants.truncate(4);
     }
     for ch in &mut report.chains {
-        if let Some(ref mut ep) = ch.epistasis {
-            ep.top_couplings.truncate(8);
-        }
         if !is_single_chain {
             truncate_utf8_chars(&mut ch.header, 48);
+        }
+        if ch.identical_to_chain_id.is_some() {
+            compact_duplicate_chain_stage1(ch);
+            continue;
+        }
+        if let Some(ref mut ep) = ch.epistasis {
+            ep.top_couplings.truncate(8);
         }
         ch.recommended_variants
             .truncate(if is_single_chain { 2 } else { 1 });
@@ -515,6 +522,34 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
             rescue.serp_patches.truncate(1);
             rescue.rescue_note = None;
         }
+    }
+}
+
+fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
+    ch.epistasis = None;
+    ch.construct_fitness = None;
+    ch.recommended_variants.clear();
+    ch.backup_orthologs.clear();
+    ch.violations.clear();
+    ch.inter_domain_linkers.clear();
+    ch.domains.clear();
+    ch.template_mutations.clear();
+    ch.putative_nglyc_positions.clear();
+    ch.chemical_liabilities.clear();
+    ch.liability_motifs.clear();
+    ch.compartment_hints.clear();
+    ch.cofactor_hints.clear();
+    ch.cleavage_profile = None;
+    ch.buffer_audit = None;
+    ch.cropped_buffer_audit = None;
+    ch.boundary_cap_audit = None;
+    ch.soluble_core_crop = None;
+    ch.construct_rescue = None;
+    if let Some(ref mut surf) = ch.surface_audit {
+        surf.surface_aggregation_patches.truncate(1);
+        surf.exposed_free_cysteines.truncate(1);
+        surf.disulfide_pairs.truncate(1);
+        surf.electrostatic_patches.truncate(1);
     }
 }
 
@@ -646,12 +681,13 @@ fn apply_stage4_multimer_compaction(
         .is_some_and(|c| c.epistasis.is_some());
     resp.report.chains.sort_by_key(|ch| {
         let pin_first = u8::from(!(preserve_chain_1_epistasis && ch.chain_id == 1));
+        let is_duplicate = u8::from(ch.identical_to_chain_id.is_some());
         let rank = match ch.status {
             ConstructPreFlightStatus::Error => 0u8,
             ConstructPreFlightStatus::Warning => 1u8,
             ConstructPreFlightStatus::Pass => 2u8,
         };
-        (pin_first, rank, ch.chain_id)
+        (pin_first, is_duplicate, rank, ch.chain_id)
     });
     for max_chains in [4usize, 2, 1, 0] {
         if resp.report.chains.len() > max_chains {
@@ -694,6 +730,7 @@ mod tests {
             });
         let chain = ChainViabilityDto {
             chain_id: 1,
+            identical_to_chain_id: None,
             header: "Q9SCY5".to_owned(),
             seq_len: seq.len(),
             matched_accession: Some("Q9SCY5".to_owned()),
@@ -824,5 +861,48 @@ mod tests {
             stage3_val["chains"][0]["epistasis"].is_object(),
             "Stage 3 compaction must retain scalar chains[0].epistasis summary"
         );
+    }
+
+    #[test]
+    fn homomer_alpha6_compaction_preserves_identical_to_chain_id_and_fits_16kib_budget() {
+        let mut report = make_stage2_test_report();
+        let rep = report.chains[0].clone();
+        for copy_id in 2..=6u32 {
+            let mut dup = rep.clone();
+            dup.chain_id = copy_id;
+            dup.header = format!("Q9SCY5_copy{copy_id}");
+            dup.identical_to_chain_id = Some(1);
+            report.chains.push(dup);
+        }
+        let mut resp =
+            McpEvaluateConstructResponse::from_report("test".to_owned(), Some(0), report);
+        let payload = compact_evaluate_construct_for_id(&mut resp, &json!(42))
+            .expect("alpha_6 MCP compaction succeeds");
+        let wrapped = ToolEnvelopeMode::TextContentOnly
+            .wrap_tool_payload(json!(42), &payload)
+            .expect("wrap payload");
+        let wire_bytes = serde_json::to_string(&wrapped)
+            .expect("serialize MCP frame")
+            .len();
+        assert!(
+            wire_bytes < MAX_MCP_RESPONSE_BYTES,
+            "alpha_6 MCP frame must stay strictly below INV-5.1 ceiling (16384 B), got {wire_bytes}"
+        );
+        let chains = payload["chains"].as_array().expect("chains array");
+        assert_eq!(
+            chains.len(),
+            6,
+            "Stage 1 duplicate compaction must keep all 6 homomer chains"
+        );
+        assert!(chains[0].get("identical_to_chain_id").is_none());
+        for (idx, ch) in chains.iter().enumerate().skip(1) {
+            assert_eq!(
+                ch["identical_to_chain_id"].as_u64(),
+                Some(1),
+                "Chain #{} must serialize identical_to_chain_id == 1",
+                idx + 1
+            );
+            assert_eq!(ch["status"].as_str(), Some("warning"));
+        }
     }
 }

@@ -1,0 +1,611 @@
+use super::super::*;
+use super::fixtures::build_wave6_p3d_vault_chain;
+use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
+use pvault_3d::state3di::extract_3di_sequence;
+use pvault_core::biophysics::{
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
+    ConstructPreFlightStatus,
+};
+use pvault_core::types::{
+    CanonicalSpan0, ExperimentalResolution, Residue, StructureSource, TaxId, TopologyMode,
+};
+use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
+use pvault_query::reader::VaultReader;
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::{
+    LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+};
+use pvault_storage::writer::VaultWriter;
+use pvault_test_utils::parse_stockholm_stream;
+use std::io::Cursor;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+fn shift_atoms(atoms: &[BackboneResidueAtoms], delta: [f32; 3]) -> Vec<BackboneResidueAtoms> {
+    let shift = |p: [f32; 3]| [p[0] + delta[0], p[1] + delta[1], p[2] + delta[2]];
+    atoms
+        .iter()
+        .map(|a| BackboneResidueAtoms {
+            n: shift(a.n),
+            ca: shift(a.ca),
+            c: shift(a.c),
+            o: shift(a.o),
+            cb: shift(a.cb),
+        })
+        .collect()
+}
+
+fn build_wwpdb_chain_with_offset(
+    accession: &str,
+    secondary_accession: Option<&str>,
+    seq: &str,
+    span_start: u16,
+    offset: [f32; 3],
+) -> P3dChainInput {
+    let residues: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+    let pi = std::f32::consts::PI;
+    let angles = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); residues.len()];
+    let atoms0 = shift_atoms(&synthesize_ideal_backbone(&residues, &angles), offset);
+    let mut frame0 =
+        AnchoredTorsionFrame::from_cartesian(&residues, &atoms0, None).expect("frame0");
+    frame0.quality_q = vec![36u8; residues.len()];
+    let states_3di = extract_3di_sequence(&atoms0);
+    let span_len = u16::try_from(residues.len()).expect("span_len");
+    P3dChainInput {
+        accession: accession.to_owned(),
+        secondary_accession: secondary_accession.map(str::to_owned),
+        description: accession.to_owned(),
+        tax_id: TaxId::new(562),
+        residues,
+        span: CanonicalSpan0::from_raw(span_start, span_len).expect("span"),
+        resolution: ExperimentalResolution::from_angstroms(1.9),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 36,
+        col1_worst_quality_q: 36,
+        states_3di,
+        state0_frame: frame0,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    }
+}
+
+fn build_vault_and_p3d_service(
+    dir: &std::path::Path,
+    sto: &str,
+    p3d_chains: Vec<P3dChainInput>,
+) -> VaultService<LocalMmapStorage> {
+    let vault_path = dir.join("phase_a.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("sto");
+    writer.finish(&vault_path).expect("finish vault");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    if p3d_chains.is_empty() {
+        return VaultService::new(reader);
+    }
+    let p3d_path = dir.join("structures.p3d");
+    let mut p3d_writer = StructureVaultWriter::new();
+    for ch in p3d_chains {
+        p3d_writer.add_chain(ch).expect("add p3d chain");
+    }
+    p3d_writer.finish(&p3d_path).expect("finish p3d");
+    let p3d_reader = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+            .expect("p3d reader"),
+    );
+    VaultService::new(reader).with_structure_vault(p3d_reader)
+}
+
+#[test]
+fn phase_a_disordered_homodimer_sibling_expansion_and_interface_sap_masking() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Amphipathic hydrophobic surface patch (WFIVWF) — 0 TM helices (so not topology-excluded),
+    // yet strong SAP-8Å >= 0.85 on the unmasked monomer and buried by the 1GZ5_A/B interface (offset 5.5 Å).
+    // 1GZ5_A has 72 aa, 1GZ5_B has 71 aa (1-aa N-terminal crystallographic disorder trim -> different SeqHash64!).
+    let seq_full = "MKTAYIAKQRQISFVKSHFSRQLEERLGLWFIVWFKLSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq_trimmed = &seq_full[1..];
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID HomDimerFam\n#=GS P10001 DE TaxID=562\nP10001 {seq_full}\n//\n"
+    );
+    let svc = build_vault_and_p3d_service(
+        tmp.path(),
+        &sto,
+        vec![
+            build_wwpdb_chain_with_offset("1GZ5_A", None, seq_full, 0, [0.0, 0.0, 0.0]),
+            build_wwpdb_chain_with_offset("1GZ5_B", None, seq_trimmed, 1, [0.0, 5.5, 0.0]),
+        ],
+    );
+
+    let mono_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">H1\n{seq_full}\n")))
+        .expect("monomer audit");
+    let mono_surf = mono_rep.chains[0]
+        .surface_audit
+        .as_ref()
+        .expect("monomer surface_audit");
+    assert_eq!(mono_surf.protected_interface_residues_count, 0);
+    assert!(
+        !mono_surf.surface_aggregation_patches.is_empty(),
+        "Unmasked monomer must expose hydrophobic SAP patch"
+    );
+
+    let dimer_fasta = format!(">H1\n{seq_full}\n>H2\n{seq_full}\n");
+    let dimer_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&dimer_fasta))
+        .expect("homodimer audit");
+    assert_eq!(
+        dimer_rep.novelty_status,
+        ConstructNoveltyStatus::AlreadySolved,
+        "Disordered 1-aa trimmed homodimer 1GZ5_A/B must resolve as AlreadySolved"
+    );
+    let asm = dimer_rep
+        .shared_pdb_assemblies
+        .iter()
+        .find(|a| a.pdb_id == "1GZ5")
+        .expect("1GZ5 shared assembly");
+    assert_eq!(asm.subunit_mappings.len(), 2);
+    assert_ne!(
+        asm.subunit_mappings[0].pdb_chain,
+        asm.subunit_mappings[1].pdb_chain
+    );
+    let dimer_surf = dimer_rep.chains[0]
+        .surface_audit
+        .as_ref()
+        .expect("dimer surface_audit");
+    assert!(
+        dimer_surf.protected_interface_residues_count >= 10,
+        "Solved homodimer must mask >= 10 interface residues, got {}",
+        dimer_surf.protected_interface_residues_count
+    );
+    assert!(
+        dimer_surf.surface_aggregation_patches.is_empty(),
+        "Buried homodimer hydrophobic interface must be masked out of SAP patches: {:?}",
+        dimer_surf.surface_aggregation_patches
+    );
+    assert!(
+        !dimer_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SURFACE_HYDROPHOBIC_PATCH_SAP")
+    );
+}
+
+#[test]
+fn phase_a_crystal_packing_kiss_and_strict_monomer_rejected() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIIIIIIIIIIVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID CryFam\nP20001 {seq}\n//\n");
+
+    // 1. Crystal-packing kiss: chain B shifted far away (200 Å) except 2 residues touching? Even simpler:
+    //    shift along the helix axis by 102 Å so only ~3 C_alpha pairs at the tips are <= 8.0 Å (< 10 pairs).
+    let chain_a = build_wwpdb_chain_with_offset("1CRY_A", None, seq, 0, [0.0, 0.0, 0.0]);
+    let chain_b = build_wwpdb_chain_with_offset("1CRY_B", None, seq, 0, [104.0, 0.0, 0.0]);
+    let svc_cry = build_vault_and_p3d_service(tmp.path(), &sto, vec![chain_a, chain_b]);
+    let fasta = format!(">H1\n{seq}\n>H2\n{seq}\n");
+    let rep_cry = svc_cry
+        .audit_construct(&ConstructAuditQuery::new(&fasta))
+        .expect("crystal kiss audit");
+    assert_eq!(
+        rep_cry.novelty_status,
+        ConstructNoveltyStatus::NovelComplex,
+        "Crystal-packing kiss (< 10 C_alpha pairs within 8.0 Å) must be rejected as NovelComplex"
+    );
+    assert!(rep_cry.shared_pdb_assemblies.is_empty());
+    assert_eq!(
+        rep_cry.chains[0]
+            .surface_audit
+            .as_ref()
+            .map_or(0, |s| s.protected_interface_residues_count),
+        0,
+        "Rejected crystal-packing stem must produce 0 masked interface residues"
+    );
+
+    // 2. Strict monomer PDB (1MON_A only) on alpha_2 -> NovelComplex
+    let tmp_mon = tempfile::tempdir().expect("tempdir");
+    let svc_mon = build_vault_and_p3d_service(
+        tmp_mon.path(),
+        &sto,
+        vec![build_wwpdb_chain_with_offset(
+            "1MON_A",
+            None,
+            seq,
+            0,
+            [0.0, 0.0, 0.0],
+        )],
+    );
+    let rep_mon = svc_mon
+        .audit_construct(&ConstructAuditQuery::new(&fasta))
+        .expect("strict monomer audit");
+    assert_eq!(rep_mon.novelty_status, ConstructNoveltyStatus::NovelComplex);
+    assert!(rep_mon.shared_pdb_assemblies.is_empty());
+}
+
+#[test]
+fn phase_a_alpha2_beta2_bridged_tetramer_pairing_and_cleaved_polyprotein_separation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let alpha = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let beta = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEKVRREIKILRLFM";
+    // Single-copy bacterial species S1 (TaxID=562) has 1 alpha + 1 beta (NOT 2 of each!).
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID AlphaFam\n#=GS WP_000100001.1 DE TaxID=562\nWP_000100001.1 {alpha}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID BetaFam\n#=GS WP_000100002.1 DE TaxID=562\nWP_000100002.1 {beta}\n//\n"
+    );
+    // Bridged A-C-D-B topology: A at y=0, C at y=5.5, D at y=11.0, B at y=16.5 (A and B do NOT touch directly,
+    // yet A-C, C-D, D-B all have >= 10 contacts <= 8.0 Å -> single connected tetramer!).
+    let svc = build_vault_and_p3d_service(
+        tmp.path(),
+        &sto,
+        vec![
+            build_wwpdb_chain_with_offset("1TET_A", Some("P00001"), alpha, 0, [0.0, 0.0, 0.0]),
+            build_wwpdb_chain_with_offset(
+                "1TET_B",
+                Some("P00001"),
+                &alpha[1..],
+                1,
+                [0.0, 16.5, 0.0],
+            ),
+            build_wwpdb_chain_with_offset("1TET_C", Some("P00002"), beta, 0, [0.0, 5.5, 0.0]),
+            build_wwpdb_chain_with_offset(
+                "1TET_D",
+                Some("P00002"),
+                &beta[..beta.len() - 1],
+                0,
+                [0.0, 11.0, 0.0],
+            ),
+            // Cleaved polyprotein negative control: two completely unrelated chains sharing UniProt P0DTD1!
+            build_wwpdb_chain_with_offset("1COV_A", Some("P0DTD1"), alpha, 10, [0.0, 0.0, 0.0]),
+            build_wwpdb_chain_with_offset("1COV_B", Some("P0DTD1"), beta, 500, [0.0, 5.5, 0.0]),
+        ],
+    );
+
+    let fasta = format!(">A1\n{alpha}\n>A2\n{alpha}\n>B1\n{beta}\n>B2\n{beta}\n");
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta))
+        .expect("alpha_2 beta_2 audit");
+    assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    let tet = rep
+        .shared_pdb_assemblies
+        .iter()
+        .find(|a| a.pdb_id == "1TET")
+        .expect("1TET assembly");
+    assert_eq!(tet.subunit_mappings.len(), 4);
+    let mapped_chains: std::collections::BTreeSet<&str> = tet
+        .subunit_mappings
+        .iter()
+        .map(|m| m.pdb_chain.as_str())
+        .collect();
+    assert_eq!(mapped_chains.len(), 4);
+
+    // Cleaved polyprotein 1COV_A/B must map at most 1 alpha + 1 beta (2 chains), never false-merging into 1 entity!
+    if let Some(cov) = rep
+        .shared_pdb_assemblies
+        .iter()
+        .find(|a| a.pdb_id == "1COV")
+    {
+        assert_eq!(cov.subunit_mappings.len(), 2);
+    }
+
+    // Requirement 2: single-copy species S1 (1 alpha + 1 beta) MUST be counted!
+    assert_eq!(rep.paired_species_count, 1);
+    assert_eq!(rep.operon_pair_count, 1);
+    let pair_diag = rep
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "MULTIMER_SPECIES_PAIRING")
+        .expect("MULTIMER_SPECIES_PAIRING");
+    assert!(
+        pair_diag
+            .message
+            .contains("2 unique subunit families (4 total chains"),
+        "Expected mixed-stoichiometry family/chain counts in prose, got: {}",
+        pair_diag.message
+    );
+
+    // Producer parity across UnpairedAndPaired AND PairedOnly modes (INV-4)
+    for mode in [
+        ColabFoldSearchMode::UnpairedAndPaired,
+        ColabFoldSearchMode::PairedOnly,
+    ] {
+        let cf = svc
+            .synthesize_colabfold_with_viability(
+                &fasta,
+                mode,
+                NonZeroU32::new(64).expect("64"),
+                ParalogPairingStrategy::BestIdentity,
+            )
+            .expect("colabfold alpha_2 beta_2");
+        assert_eq!(
+            cf.viability.paired_species_count, 1,
+            "mode {mode:?} must report deduplicated paired_species_count == 1"
+        );
+        assert_eq!(
+            cf.viability.operon_pair_count, 1,
+            "mode {mode:?} must report deduplicated operon_pair_count == 1"
+        );
+    }
+
+    // Requirement 3: identical_to_chain_id pointers on alpha_2 beta_2 (#1: None, #2: Some(1), #3: None, #4: Some(3))
+    assert_eq!(rep.chains[0].identical_to_chain_id, None);
+    assert_eq!(rep.chains[1].identical_to_chain_id, Some(1));
+    assert_eq!(rep.chains[2].identical_to_chain_id, None);
+    assert_eq!(rep.chains[3].identical_to_chain_id, Some(3));
+}
+
+#[test]
+fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and_status_rollup() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Acidic/basic pI ~7.4-ish or Cys-containing sequence under Secreted intent -> Warning on Chain #1
+    let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIIIIIIIIIIVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    // Include 2 paralogs in the same species TaxID=562 to verify pure homomer NEVER pairs paralogs!
+    let paralog = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIIIIIIAAAAVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID Hom6Fam\n\
+         #=GS WP_000200001.1 DE TaxID=562\nWP_000200001.1 {seq}\n\
+         #=GS WP_000200002.1 DE TaxID=562\nWP_000200002.1 {paralog}\n//\n"
+    );
+    let svc = build_vault_and_p3d_service(
+        tmp.path(),
+        &sto,
+        vec![
+            build_wwpdb_chain_with_offset("1DIM_A", None, seq, 0, [0.0, 0.0, 0.0]),
+            build_wwpdb_chain_with_offset("1DIM_B", None, &seq[1..], 1, [0.0, 5.5, 0.0]),
+        ],
+    );
+
+    let mut fasta_6 = String::new();
+    for k in 1..=6 {
+        use std::fmt::Write as _;
+        let _ = writeln!(fasta_6, ">H{k}\n{seq}");
+    }
+    let mut q = ConstructAuditQuery::new(&fasta_6);
+    q.intent = ConstructCompartmentIntent::Secreted; // triggers Warning (no signal peptide under Secreted intent)
+    let rep = svc.audit_construct(&q).expect("alpha_6 audit");
+
+    // 1A: 2-chain dimer template on alpha_6 -> HomologComplexKnown (2/6 mapped) + mask propagated to #3..#6
+    assert_eq!(
+        rep.novelty_status,
+        ConstructNoveltyStatus::HomologComplexKnown
+    );
+    assert_eq!(rep.shared_pdb_assemblies[0].subunit_mappings.len(), 2);
+    for (idx, ch) in rep.chains.iter().enumerate() {
+        let surf = ch.surface_audit.as_ref().expect("surface_audit");
+        assert!(
+            surf.protected_interface_residues_count >= 10,
+            "Chain #{} must inherit propagated dimer interface mask, got {}",
+            idx + 1,
+            surf.protected_interface_residues_count
+        );
+        assert!(
+            surf.surface_aggregation_patches.is_empty(),
+            "Chain #{} must not report unmasked dimer interface SAP patches",
+            idx + 1
+        );
+    }
+
+    // Requirement 2: pure homomer skips pairing completely and emits HOMOMER_COEVOLUTION_SKIPPED
+    assert_eq!(rep.paired_species_count, 0);
+    assert_eq!(rep.operon_pair_count, 0);
+    assert!(!rep.compartment_conflict);
+    let skip_diag = rep
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "HOMOMER_COEVOLUTION_SKIPPED")
+        .expect("HOMOMER_COEVOLUTION_SKIPPED");
+    assert_eq!(skip_diag.severity, ConstructDiagnosticSeverity::Skipped);
+    assert_eq!(
+        skip_diag.category,
+        ConstructDiagnosticCategory::MultimerCoEvolution
+    );
+    assert_eq!(skip_diag.chain_id, None);
+
+    // Requirement 3: O(U) diagnostic deduplication + identical_to_chain_id + Warning status preserved on #2..#6
+    assert_eq!(rep.chains[0].identical_to_chain_id, None);
+    assert_eq!(rep.chains[0].status, ConstructPreFlightStatus::Warning);
+    for ch in &rep.chains[1..] {
+        assert_eq!(ch.identical_to_chain_id, Some(1));
+        assert_eq!(
+            ch.status,
+            ConstructPreFlightStatus::Warning,
+            "Duplicate Chain #{} must inherit Warning status from Chain #1",
+            ch.chain_id
+        );
+        let non_dup_diags: Vec<_> = rep
+            .diagnostics
+            .iter()
+            .filter(|d| d.chain_id == Some(ch.chain_id) && d.code != "DUPLICATE_CHAIN_SEQUENCE")
+            .collect();
+        assert!(
+            non_dup_diags.is_empty(),
+            "Symmetric duplicate Chain #{} must emit zero cloned monomer diagnostics, got: {non_dup_diags:?}",
+            ch.chain_id
+        );
+    }
+    let dup_diags: Vec<_> = rep
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "DUPLICATE_CHAIN_SEQUENCE")
+        .collect();
+    assert_eq!(dup_diags.len(), 5);
+    assert!(
+        dup_diags[0].message.contains("inherited from Chain #1"),
+        "DUPLICATE_CHAIN_SEQUENCE must note monomer diagnostic inheritance: {}",
+        dup_diags[0].message
+    );
+}
+
+#[test]
+fn phase_a_distinct_paralogs_same_cluster_remain_uncollapsed_and_emit_competition() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let beta1 = "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSPLMFAPQVPVLPLQRPDEI";
+    let beta2 = "MGNVNAREEANSNNASAVEDEDAEISAREAMSAASDGNHVAPPELMGQSPPHSPRATQSPLMFAPQAAVLPLQRPDEL";
+    let alpha = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEKVRREIKILRLFMHPHIIR";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID BetaFam\n\
+         #=GS WP_000300001.1 DE TaxID=3702\nWP_000300001.1 {beta1}\n\
+         #=GS WP_000300002.1 DE TaxID=3702\nWP_000300002.1 {beta2}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID AlphaFam\n\
+         #=GS WP_000300003.1 DE TaxID=3702\nWP_000300003.1 {alpha}\n//\n"
+    );
+    // 8BIK has disordered copies 8BIK_E (full) and 8BIK_F (1-aa trimmed) of the same beta entity,
+    // plus 8BIK_A (alpha). Distinct paralogs beta1 + beta2 MUST still collide on the merged beta entity!
+    let svc = build_vault_and_p3d_service(
+        tmp.path(),
+        &sto,
+        vec![
+            build_wwpdb_chain_with_offset("8BIK_E", Some("Q9SYG4"), beta1, 0, [0.0, 0.0, 0.0]),
+            build_wwpdb_chain_with_offset(
+                "8BIK_F",
+                Some("Q9SYG4"),
+                &beta1[1..],
+                1,
+                [0.0, 5.5, 0.0],
+            ),
+            build_wwpdb_chain_with_offset("8BIK_A", Some("Q38997"), alpha, 0, [0.0, 11.0, 0.0]),
+        ],
+    );
+
+    let fasta_pair = format!(">KINB2\n{beta1}\n>KINB3\n{beta2}\n");
+    let rep_pair = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta_pair))
+        .expect("paralog pair audit");
+    // Distinct sequences sharing one cluster must NOT be collapsed into a pure homomer
+    assert!(
+        !rep_pair
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "HOMOMER_COEVOLUTION_SKIPPED")
+    );
+    assert_eq!(rep_pair.chains[0].identical_to_chain_id, None);
+    assert_eq!(rep_pair.chains[1].identical_to_chain_id, None);
+    assert_eq!(
+        rep_pair.paired_species_count, 1,
+        "Distinct paralogs sharing a cluster must still pair across TaxID=3702"
+    );
+
+    let fasta_tri = format!(">KINB2\n{beta1}\n>KINB3\n{beta2}\n>KIN10\n{alpha}\n");
+    let rep_tri = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta_tri))
+        .expect("paralog tri audit");
+    assert!(
+        rep_tri
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PARALOGOUS_SUBUNIT_COMPETITION"),
+        "Disordered same-entity copies must still trigger PARALOGOUS_SUBUNIT_COMPETITION for distinct paralogs"
+    );
+}
+
+#[test]
+fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isolation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Exposed free Cys at pos 15 (1-based) on a clean helix; Chain #1 unmasked,
+    // Chain #2 and Chain #3 have Cys15 masked in asymmetric interface,
+    // AND Chain #1 has a dirty InputValidation character ('7') triggering NON_IUPAC_CHARACTERS_STRIPPED.
+    let seq_clean = "MKTAYIAKQRQISFCKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq_dirty = "MKTAYIAKQRQISFCKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS7";
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID AsymFam\nASYM1 {seq_clean}\n//\n");
+    let len = u16::try_from(seq_clean.len()).expect("len");
+    let p3d_chain =
+        build_wave6_p3d_vault_chain("ASYM1", seq_clean, 1..=seq_clean.len(), (0, len)).1;
+    let svc = build_vault_and_p3d_service(tmp.path(), &sto, vec![p3d_chain]);
+
+    let fasta = format!(">C1\n{seq_dirty}\n>C2\n{seq_clean}\n>C3\n{seq_clean}\n");
+    let parsed = parse_audit_chains_tolerant(&fasta);
+    assert_eq!(parsed.chains.len(), 3);
+    assert!(
+        parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.chain_id == Some(1) && d.code == "NON_IUPAC_CHARACTERS_STRIPPED")
+    );
+
+    let mut query = ConstructAuditQuery::new(&fasta);
+    // Cytosolic intent avoids signal-peptide Warning so Chain #1's only Warning is InputValidation
+    // and Chain #1 vs #2 differ cleanly in SurfaceAndDisulfide (Cys15 exposed Info vs masked Pass).
+    query.intent = ConstructCompartmentIntent::Cytosolic;
+    let primary_clusters = crate::AuditSvc(&svc)
+        .search_audit_chain_clusters(
+            &parsed.chains,
+            None,
+            None,
+            query.pass_mode,
+            query.candidate_seqs,
+        )
+        .expect("clusters");
+    let partition =
+        crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&parsed.chains);
+    let mut spines = crate::AuditSvc(&svc).precompute_chain_spines(
+        &crate::chain_eval::AssemblyInterfaceMaskInput {
+            parsed_chains: &parsed.chains,
+            shared_pdb_assemblies: &[],
+            resolved_assembly_cids: &std::collections::BTreeMap::new(),
+            partition: &partition,
+        },
+        &primary_clusters,
+        None,
+    );
+    // Inject an asymmetric quaternary interface mask covering Cys15 (index 14) on Chains #2 and #3 ONLY!
+    spines[1].quaternary_interface_mask[14] = true;
+    spines[2].quaternary_interface_mask[14] = true;
+
+    let mut chains = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut primary_hoisted = None;
+    let core_in = crate::AuditCoreInput {
+        parsed_chains: &parsed.chains,
+        primary_clusters: &primary_clusters,
+        primary_bundles: &[],
+        per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr::default(),
+        paired_msa: None,
+        precomputed_paired_counts: None,
+        query: &query,
+        explicit_cid: None,
+        seeded_unique_member_sid: None,
+    };
+    crate::AuditSvc(&svc).evaluate_all_audit_chains(
+        &core_in,
+        &partition,
+        &spines,
+        &mut chains,
+        &mut diagnostics,
+        &mut primary_hoisted,
+    );
+    diagnostics.extend(parsed.diagnostics);
+    let mut report = ConstructAuditReportDto {
+        diagnostics,
+        chains,
+        ..ConstructAuditReportDto::default()
+    };
+    crate::fasta_input::recompute_report_counts_and_sort(&mut report);
+
+    assert_eq!(report.chains[0].identical_to_chain_id, None);
+    assert_eq!(report.chains[1].identical_to_chain_id, Some(1));
+    assert_eq!(report.chains[2].identical_to_chain_id, Some(1));
+    // Chain #1 has InputValidation Warning (NON_IUPAC_CHARACTERS_STRIPPED), which MUST NOT contaminate #2 or #3!
+    assert_eq!(report.chains[0].status, ConstructPreFlightStatus::Warning);
+    assert_eq!(report.chains[1].status, ConstructPreFlightStatus::Pass);
+    assert_eq!(report.chains[2].status, ConstructPreFlightStatus::Pass);
+    // Chain #2 and memoized Chain #3 emit ONLY SurfaceAndDisulfide (differing category), zero 1D/buffer/epistasis dupes!
+    for cid in [2u32, 3u32] {
+        let non_input: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.chain_id == Some(cid)
+                    && d.category != ConstructDiagnosticCategory::InputValidation
+            })
+            .collect();
+        assert!(
+            !non_input.is_empty(),
+            "Asymmetric Chain #{cid} must emit its differing SurfaceAndDisulfide diagnostic"
+        );
+        assert!(
+            non_input
+                .iter()
+                .all(|d| d.category == ConstructDiagnosticCategory::SurfaceAndDisulfide),
+            "Asymmetric Chain #{cid} must suppress invariant 1D/buffer/motif categories, got: {non_input:?}"
+        );
+    }
+}

@@ -158,6 +158,7 @@ pub(super) struct SapPhiProfileOutcome {
     pub(super) charges: Vec<f32>,
     pub(super) salt_bridges: Vec<u8>,
     pub(super) structured_flags: Vec<bool>,
+    pub(super) sap_globular_flags: Vec<bool>,
     pub(super) resolved_cbs: Vec<[f32; 3]>,
     pub(super) folded_surface_residues_count: u16,
 }
@@ -195,6 +196,7 @@ pub(super) fn compute_sap_and_phi_profile(
         charges: st.charges,
         salt_bridges: st.salt_bridges,
         structured_flags: st.structured_flags,
+        sap_globular_flags: st.sap_globular_flags,
         resolved_cbs: st.resolved_cbs,
         folded_surface_residues_count: st.folded_surface_residues_count,
     }
@@ -234,6 +236,7 @@ pub(super) fn compute_sap_and_electrostatics(
         charges: &sap_phi.charges,
         phi: &sap_phi.phi_15a,
         structured_flags: &sap_phi.structured_flags,
+        globular_flags: &sap_phi.sap_globular_flags,
         quaternary_interface_mask: input.quaternary_interface_mask,
         topology_exclude_mask: input.topology_exclude_mask,
         polymer_gap_runs: input.polymer_gap_runs,
@@ -277,6 +280,7 @@ struct ElectrostaticPatchDipoleInput<'a> {
     charges: &'a [f32],
     phi: &'a [f32],
     structured_flags: &'a [bool],
+    globular_flags: &'a [bool],
     quaternary_interface_mask: Option<&'a [bool]>,
     topology_exclude_mask: Option<&'a [bool]>,
     polymer_gap_runs: &'a [PolymerGapRun],
@@ -654,7 +658,8 @@ fn partition_structured_dipole_segments(
         );
         let up = input.frames[i].up;
         let phi_val = (input.phi[i] * 100.0).round() / 100.0;
-        if input.charges[i] != 0.0
+        if input.globular_flags[i]
+            && input.charges[i] != 0.0
             && up <= SURFACE_LIABILITY_HSE_UP_MAX
             && phi_val.abs() >= ELECTROSTATIC_PATCH_PHI_THRESHOLD
         {

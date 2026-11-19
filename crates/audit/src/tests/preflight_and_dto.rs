@@ -57,6 +57,7 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
     let bio = BiophysicsSummaryDto::from_polypeptide(poly);
     let mut chain_dto = ChainViabilityDto {
         chain_id: 1,
+        identical_to_chain_id: None,
         header: "test_chain".to_owned(),
         seq_len: residues.len(),
         matched_accession: None,

@@ -95,6 +95,7 @@ const APO_METAL_TETRAD_MAX_CB_VARIANCE: f32 = 0.75;
 /// Radical-SAM `[4Fe-4S]` cubane ligands (`radical_sam_cxxxcyyc`).
 const APO_METAL_MONONUCLEAR3_MAX_CB_SQ: f32 = 13.50 * 13.50;
 
+#[derive(Clone)]
 pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) projection: Option<AtomConstructProjection>,
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,

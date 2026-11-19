@@ -632,7 +632,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         if raw_labeled.len() < 2
             && let (Some(p3d), Some(proj)) = (
-                spine.pre_resolved_3d.as_ref(),
+                spine.pre_resolved_3d.as_deref(),
                 spine.core.projection.as_ref(),
             )
         {
