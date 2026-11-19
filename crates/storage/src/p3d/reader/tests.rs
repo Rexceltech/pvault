@@ -451,3 +451,199 @@ fn test_resolve_and_load_matching_chain_strips_expression_tags_and_rejects_colli
         .expect("lookup O15514");
     assert!(collided.is_none());
 }
+
+#[test]
+fn test_p3d_v4_plain_omits_assembly_sub_arena_and_rejects_v3() {
+    use crate::format::IntegrityPolicy;
+    use crate::p3d::format::{P3D_HEADER_OFFSET, P3D_VERSION, P3dPinnedIndexView};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Vault with no assembly metadata omits PV3DASM1 (0 B overhead)
+    let plain_path = dir.path().join("plain_v4.p3d");
+    let seq_a: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[i % 20]).collect();
+    let mut plain_writer = StructureVaultWriter::new();
+    plain_writer
+        .add_chain(make_ideal_test_chain("1PLN_A", None, 0, seq_a, 1.8))
+        .expect("add plain");
+    plain_writer.finish(&plain_path).expect("finish plain");
+    let plain_reader = StructureVaultReader::open_path(&plain_path).expect("open plain");
+    assert_eq!(plain_reader.index_view().header().version, P3D_VERSION);
+    assert_eq!(P3D_VERSION, 4);
+    assert!(!plain_reader.index_view().soa_3d().has_assembly_sub_arena());
+    let cid0 = P3dChainId::new(0).expect("cid0");
+    assert!(plain_reader.chain_assembly_meta(cid0).is_none());
+    assert!(plain_reader.assembly_ops_for_chain(cid0).is_empty());
+
+    // Reject legacy version == 3 cleanly
+    let mut v3_bytes = std::fs::read(&plain_path).expect("read plain bytes");
+    v3_bytes[P3D_HEADER_OFFSET + 8] = 3;
+    assert!(
+        P3dPinnedIndexView::parse_and_validate(&v3_bytes, IntegrityPolicy::HeaderOnlyFastOpen)
+            .is_err()
+    );
+}
+
+#[test]
+fn test_p3d_v4_assembly_sub_arena_roundtrip_and_sort_remap() {
+    use pvault_core::types::{
+        ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
+        CHAIN_ASM_FLAG_IN_ASSEMBLY1, P3D_SELF_SOURCE_CHAIN_ID, RawAssemblyOp, RawChainAssemblyMeta,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seq_a: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[i % 20]).collect();
+    let seq_b: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[(i + 7) % 20]).collect();
+
+    // Two-chain heterodimer where input order (0, 1) may be swapped by SeqHash64 sort
+    let asm_path = dir.path().join("hetero_v4.p3d");
+    let meta_hetero = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 1,
+        assembly1_total_chains: 2,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    let id_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let z180_rot = [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0];
+    let flags = ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK;
+    let op_self_and_partner_0 = vec![
+        RawAssemblyOp {
+            rot_3x3: z180_rot,
+            trans: [12.0, 0.0, 0.0],
+            source_chain_id: P3D_SELF_SOURCE_CHAIN_ID,
+            mate_chain_label: RawAssemblyOp::encode_mate_chain_label("A#2"),
+            flags,
+            assembly_id: 1,
+            reserved: [0; 6],
+        },
+        RawAssemblyOp {
+            rot_3x3: id_rot,
+            trans: [0.0; 3],
+            source_chain_id: 1,
+            mate_chain_label: RawAssemblyOp::encode_mate_chain_label("B"),
+            flags,
+            assembly_id: 1,
+            reserved: [0; 6],
+        },
+    ];
+    let op_partner_1 = vec![RawAssemblyOp {
+        rot_3x3: id_rot,
+        trans: [0.0; 3],
+        source_chain_id: 0,
+        mate_chain_label: RawAssemblyOp::encode_mate_chain_label("A"),
+        flags,
+        assembly_id: 1,
+        reserved: [0; 6],
+    }];
+
+    let mut writer = StructureVaultWriter::new();
+    writer
+        .add_chain_with_assembly(
+            make_ideal_test_chain("1HET_A", None, 0, seq_a, 1.9),
+            meta_hetero,
+            op_self_and_partner_0,
+        )
+        .expect("add 1HET_A");
+    writer
+        .add_chain_with_assembly(
+            make_ideal_test_chain("1HET_B", None, 0, seq_b, 1.9),
+            meta_hetero,
+            op_partner_1,
+        )
+        .expect("add 1HET_B");
+    writer.finish(&asm_path).expect("finish hetero_v4");
+
+    let reader = StructureVaultReader::open_path(&asm_path).expect("open hetero_v4");
+    assert!(reader.index_view().soa_3d().has_assembly_sub_arena());
+    let cid_a = reader
+        .resolve_and_load_chain_by_selector("1HET_A")
+        .expect("find 1HET_A")
+        .chain_id;
+    let cid_b = reader
+        .resolve_and_load_chain_by_selector("1HET_B")
+        .expect("find 1HET_B")
+        .chain_id;
+    assert_eq!(reader.chain_assembly_meta(cid_a), Some(meta_hetero));
+    assert_eq!(reader.chain_assembly_meta(cid_b), Some(meta_hetero));
+    let ops_a = reader.assembly_ops_for_chain(cid_a);
+    assert_eq!(ops_a.len(), 2);
+    assert_eq!(ops_a[0].source_chain_id, cid_a.get());
+    assert_eq!(ops_a[1].source_chain_id, cid_b.get());
+    let ops_b = reader.assembly_ops_for_chain(cid_b);
+    assert_eq!(ops_b.len(), 1);
+    assert_eq!(ops_b[0].source_chain_id, cid_a.get());
+}
+
+#[test]
+fn test_p3d_v4_assembly_writer_fail_closed_parity() {
+    use pvault_core::types::{
+        ASM_OP_BIOMT_ASSEMBLY1, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        MAX_ASSEMBLY1_OPS_PER_CHAIN, P3D_SELF_SOURCE_CHAIN_ID, RawAssemblyOp, RawChainAssemblyMeta,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seq_a: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[i % 20]).collect();
+    let meta_hetero = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 1,
+        assembly1_total_chains: 2,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    let bad_path = dir.path().join("bad_v4.p3d");
+    let refl_op = RawAssemblyOp {
+        rot_3x3: [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        trans: [0.0; 3],
+        source_chain_id: P3D_SELF_SOURCE_CHAIN_ID,
+        mate_chain_label: RawAssemblyOp::encode_mate_chain_label("A#2"),
+        flags: ASM_OP_BIOMT_ASSEMBLY1,
+        assembly_id: 1,
+        reserved: [0; 6],
+    };
+    let mut bad_refl_w = StructureVaultWriter::new();
+    bad_refl_w
+        .add_chain_with_assembly(
+            make_ideal_test_chain("1BAD_A", None, 0, seq_a.clone(), 2.0),
+            meta_hetero,
+            vec![refl_op],
+        )
+        .expect("stage");
+    assert!(bad_refl_w.finish(&bad_path).is_err());
+
+    let oob_op = RawAssemblyOp {
+        rot_3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        trans: [0.0; 3],
+        source_chain_id: 99,
+        mate_chain_label: RawAssemblyOp::encode_mate_chain_label("Z"),
+        flags: ASM_OP_BIOMT_ASSEMBLY1,
+        assembly_id: 1,
+        reserved: [0; 6],
+    };
+    let mut bad_oob_w = StructureVaultWriter::new();
+    bad_oob_w
+        .add_chain_with_assembly(
+            make_ideal_test_chain("1OOB_A", None, 0, seq_a.clone(), 2.0),
+            meta_hetero,
+            vec![oob_op],
+        )
+        .expect("stage");
+    assert!(bad_oob_w.finish(&bad_path).is_err());
+
+    let valid_self_op = RawAssemblyOp {
+        rot_3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        trans: [5.0, 0.0, 0.0],
+        source_chain_id: P3D_SELF_SOURCE_CHAIN_ID,
+        mate_chain_label: RawAssemblyOp::encode_mate_chain_label("A#2"),
+        flags: ASM_OP_BIOMT_ASSEMBLY1,
+        assembly_id: 1,
+        reserved: [0; 6],
+    };
+    let mut bad_cap_w = StructureVaultWriter::new();
+    bad_cap_w
+        .add_chain_with_assembly(
+            make_ideal_test_chain("1CAP_A", None, 0, seq_a, 2.0),
+            meta_hetero,
+            vec![valid_self_op; MAX_ASSEMBLY1_OPS_PER_CHAIN + 1],
+        )
+        .expect("stage");
+    assert!(bad_cap_w.finish(&bad_path).is_err());
+    assert!(!bad_path.exists());
+}

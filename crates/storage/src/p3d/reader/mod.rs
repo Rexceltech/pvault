@@ -28,8 +28,9 @@ use pvault_core::packed::{
 };
 use pvault_core::types::{
     ByteExtent, ClusterId, CofactorCode, ConformationStateRole, DatasetProvenance, P3dChainId,
-    ProvenanceView, RawConformationEntry, RawP3dChainEntry, Residue, SectionKind, SeqId, State3Di,
-    StructureSource, StructureSourceSummaryDto, decode_modality_scalar_quality,
+    ProvenanceView, RawAssemblyOp, RawChainAssemblyMeta, RawConformationEntry, RawP3dChainEntry,
+    Residue, SectionKind, SeqId, State3Di, StructureSource, StructureSourceSummaryDto,
+    decode_modality_scalar_quality,
 };
 use roaring::RoaringBitmap;
 use std::num::NonZeroU16;
@@ -443,6 +444,21 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         self.index_view()
             .soa_3d()
             .chain_cofactor_contact_positions(chain_id.get() as usize)
+    }
+
+    /// Returns the $O(1)$ per-chain [`RawChainAssemblyMeta`] from Section 4 `PV3DASM1` (`None` when absent).
+    #[inline]
+    #[must_use]
+    pub fn chain_assembly_meta(&self, chain_id: P3dChainId) -> Option<RawChainAssemblyMeta> {
+        self.index_view().chain_assembly_meta(chain_id)
+    }
+
+    /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for `chain_id` from Section 4 `PV3DASM1` (`&[]` when absent).
+    #[inline]
+    #[must_use]
+    pub fn assembly_ops_for_chain(&self, chain_id: P3dChainId) -> &[RawAssemblyOp] {
+        P3dPinnedIndexView::from_validated(self.storage.index_bytes())
+            .assembly_ops_for_chain(chain_id)
     }
 
     /// Computes the $O(1)$ zero-copy [`ChainPriorityRankKey`] for `cid` using Section 1 (`ChainJoinDir`)

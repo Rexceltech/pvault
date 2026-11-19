@@ -214,6 +214,42 @@ pub const PV3D_COFACTOR_MAGIC: [u8; 8] = *b"PV3DCOF1";
 /// 8-byte magic identifier for the Section 4 Polymer Gap Sub-Arena (`"PV3DGAP1"`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
 pub const PV3D_GAP_MAGIC: [u8; 8] = *b"PV3DGAP1";
 
+/// 8-byte magic identifier for the Section 4 Biological Assembly 1 `SE(3)` Sub-Arena (`"PV3DASM1"`).
+pub const PV3D_ASSEMBLY_MAGIC: [u8; 8] = *b"PV3DASM1";
+
+/// Persisted per-chain ceiling on `RawAssemblyOp` operators stored inside `PV3DASM1`, enforced
+/// strictly after deduplication and proximity-prioritized sorting (`INV-ASM-5`).
+pub const MAX_ASSEMBLY1_OPS_PER_CHAIN: usize = 64;
+
+/// Bounded DoS-guard ceiling on single-expression `_pdbx_struct_assembly_gen.oper_expression`
+/// Cartesian expansion prior to proximity sorting (`INV-ASM-5`).
+pub const MAX_ASSEMBLY1_EXPANDED_OPS_PER_EXPR: usize = 2_048;
+
+/// In-memory staging sentinel for `RawAssemblyOp::source_chain_id` indicating the owning chain
+/// itself, resolved to the chain's `input_ordinal` in `StructureVaultWriter::add_prepared_chain`
+/// and never persisted to disk (`INV-ASM-7`).
+pub const P3D_SELF_SOURCE_CHAIN_ID: u32 = u32::MAX;
+
+/// `RawChainAssemblyMeta::flags` bit 0: authoritative mmCIF Assembly 1 metadata was present.
+pub const CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META: u8 = 1 << 0;
+/// `RawChainAssemblyMeta::flags` bit 1: this chain participates in Biological Assembly 1.
+pub const CHAIN_ASM_FLAG_IN_ASSEMBLY1: u8 = 1 << 1;
+/// `RawChainAssemblyMeta::flags` bit 2: assembly operator list was capped (`> 64` mates or `> 2048` expr ops).
+pub const CHAIN_ASM_FLAG_OPS_TRUNCATED: u8 = 1 << 2;
+/// Union of all valid `RawChainAssemblyMeta::flags` bits.
+pub const CHAIN_ASM_FLAG_ALL_KNOWN: u8 =
+    CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1 | CHAIN_ASM_FLAG_OPS_TRUNCATED;
+
+/// `RawAssemblyOp::flags` bit 0: operator belongs to authoritative mmCIF Biological Assembly 1.
+pub const ASM_OP_BIOMT_ASSEMBLY1: u8 = 1 << 0;
+/// `RawAssemblyOp::flags` bit 1: operator includes a Kabsch superposition from a deduplicated ASU copy.
+pub const ASM_OP_ASU_IDENTICAL: u8 = 1 << 1;
+/// `RawAssemblyOp::flags` bit 2: Kabsch fit RMSD `<= 1.5 Å` (or exact `BIOMT` / identity transform).
+pub const ASM_OP_CONFORMER_RMSD_OK: u8 = 1 << 2;
+/// Union of all valid `RawAssemblyOp::flags` bits.
+pub const ASM_OP_ALL_KNOWN: u8 =
+    ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_ASU_IDENTICAL | ASM_OP_CONFORMER_RMSD_OK;
+
 /// Compact 4-byte polymer gap / chain-break descriptor (`INV-NERF-MULTI-ANCHOR-GAPS-1`).
 ///
 /// Records a polymer or physical peptide break immediately preceding 0-based `ModelAtomIdx0`
@@ -762,6 +798,280 @@ pub struct RawPolymerGapSubArenaHeader {
 
 const _: () = assert!(core::mem::size_of::<RawPolymerGapSubArenaHeader>() == 32);
 const _: () = assert!(core::mem::align_of::<RawPolymerGapSubArenaHeader>() == 32);
+
+/// 64-byte cache-line-aligned header at the start of the Section 4 `PV3DASM1` Biological Assembly 1
+/// `SE(3)` Sub-Arena (`P3D_VERSION = 4`, `INV-ASM-1`).
+///
+/// Followed immediately by three 64-byte-aligned flat arrays with zero-filled inter-array padding:
+/// 1. `offsets: [u32; num_chains + 1]` at offset `64`
+/// 2. `chain_assembly_meta: [RawChainAssemblyMeta; num_chains]` at `align_up(64 + (num_chains + 1) * 4, 64)`
+/// 3. `ops: [RawAssemblyOp; total_ops]` at `align_up(meta_offset + num_chains * 8, 64)`
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawAssemblyOpSubArenaHeader {
+    pub magic: [u8; 8],
+    pub num_chains: u32,
+    pub total_ops: u32,
+    pub flags: u32,
+    pub reserved_u32: u32,
+    pub padded_byte_len: u64,
+    pub reserved: [u64; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<RawAssemblyOpSubArenaHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<RawAssemblyOpSubArenaHeader>() == 64);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, num_chains) == 8);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, total_ops) == 12);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, flags) == 16);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, reserved_u32) == 20);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, padded_byte_len) == 24);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOpSubArenaHeader, reserved) == 32);
+
+/// Per-chain 8-byte Biological Assembly 1 stoichiometry & status record inside `PV3DASM1`.
+#[repr(C, align(4))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawChainAssemblyMeta {
+    /// Exact pre-truncation copies of this chain's polymer entity in Biological Assembly 1
+    /// (`0` if `!in_assembly1`, `1` for monomer/single-copy heteromer, `>= 2` for homomer).
+    pub assembly1_homomer_copies: u16,
+    /// Exact pre-truncation total parsed polypeptide chains in Biological Assembly 1 (`0` if absent).
+    pub assembly1_total_chains: u16,
+    /// Bitmask (`CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1 | CHAIN_ASM_FLAG_OPS_TRUNCATED`).
+    pub flags: u8,
+    /// Reserved zero padding (`[0; 3]`).
+    pub reserved: [u8; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<RawChainAssemblyMeta>() == 8);
+const _: () = assert!(core::mem::align_of::<RawChainAssemblyMeta>() == 4);
+const _: () = assert!(core::mem::offset_of!(RawChainAssemblyMeta, assembly1_total_chains) == 2);
+const _: () = assert!(core::mem::offset_of!(RawChainAssemblyMeta, flags) == 4);
+const _: () = assert!(core::mem::offset_of!(RawChainAssemblyMeta, reserved) == 5);
+
+impl RawChainAssemblyMeta {
+    pub const EMPTY: Self = Self {
+        assembly1_homomer_copies: 0,
+        assembly1_total_chains: 0,
+        flags: 0,
+        reserved: [0; 3],
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn has_assembly1_meta(self) -> bool {
+        (self.flags & CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn in_assembly1(self) -> bool {
+        (self.flags & CHAIN_ASM_FLAG_IN_ASSEMBLY1) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn ops_truncated(self) -> bool {
+        (self.flags & CHAIN_ASM_FLAG_OPS_TRUNCATED) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.reserved[0] == 0
+            && self.reserved[1] == 0
+            && self.reserved[2] == 0
+            && (self.flags & !CHAIN_ASM_FLAG_ALL_KNOWN) == 0
+    }
+}
+
+/// 64-byte cache-line-aligned proper $SE(3)$ symmetry/mate operator stored in `PV3DASM1` (`INV-ASM-1`, `INV-ASM-5`).
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawAssemblyOp {
+    /// Row-major $3 \times 3$ proper orthogonal rotation matrix $R \in SO(3)$ (`det(R) ~ +1`, finite).
+    pub rot_3x3: [f32; 9],
+    /// Translation vector $t$ in Angstroms ($x' = R x + t$, finite).
+    pub trans: [f32; 3],
+    /// Resolved post-sort `P3dChainId` of the stored canonical chain whose coordinates are transformed.
+    pub source_chain_id: u32,
+    /// ASCII right-zero-padded mate chain label (e.g. `b"B\0\0\0"` or `b"A#2\0"`).
+    pub mate_chain_label: [u8; 4],
+    /// Bitmask (`ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_ASU_IDENTICAL | ASM_OP_CONFORMER_RMSD_OK`).
+    pub flags: u8,
+    /// 1-based biological assembly ID (`1` for Biological Assembly 1, `0` for unverified ASU mate).
+    pub assembly_id: u8,
+    /// Reserved zero padding (`[0; 6]`).
+    pub reserved: [u8; 6],
+}
+
+const _: () = assert!(core::mem::size_of::<RawAssemblyOp>() == 64);
+const _: () = assert!(core::mem::align_of::<RawAssemblyOp>() == 64);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOp, trans) == 36);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOp, source_chain_id) == 48);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOp, mate_chain_label) == 52);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOp, flags) == 56);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOp, assembly_id) == 57);
+const _: () = assert!(core::mem::offset_of!(RawAssemblyOp, reserved) == 58);
+
+impl RawAssemblyOp {
+    /// Encodes up to 4 ASCII bytes of `label` right-zero-padded into `[u8; 4]`.
+    #[inline]
+    #[must_use]
+    pub fn encode_mate_chain_label(label: &str) -> [u8; 4] {
+        let mut out = [0u8; 4];
+        for (dst, src) in out.iter_mut().zip(label.bytes().take(4)) {
+            *dst = if src.is_ascii_graphic() { src } else { b'_' };
+        }
+        out
+    }
+
+    /// Returns the trimmed ASCII mate chain label string.
+    #[inline]
+    #[must_use]
+    pub fn mate_chain_label_str(&self) -> &str {
+        let len = self
+            .mate_chain_label
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(4);
+        core::str::from_utf8(&self.mate_chain_label[..len]).unwrap_or("")
+    }
+
+    /// Validates that `rot_3x3` and `trans` are finite and `rot_3x3` is a proper $SO(3)$ rotation
+    /// ($\det(R) \in [0.95, 1.05]$ and $\|R^T R - I\|_F \le 0.05$, `INV-ASM-5`).
+    #[inline]
+    #[must_use]
+    pub fn is_valid_proper_se3(&self) -> bool {
+        if !self.rot_3x3.iter().all(|v| v.is_finite()) || !self.trans.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        let r = &self.rot_3x3;
+        let det = f64::from(r[0])
+            * (f64::from(r[4]) * f64::from(r[8]) - f64::from(r[5]) * f64::from(r[7]))
+            - f64::from(r[1])
+                * (f64::from(r[3]) * f64::from(r[8]) - f64::from(r[5]) * f64::from(r[6]))
+            + f64::from(r[2])
+                * (f64::from(r[3]) * f64::from(r[7]) - f64::from(r[4]) * f64::from(r[6]));
+        if !det.is_finite() || !(0.95..=1.05).contains(&det) {
+            return false;
+        }
+        let mut frob_sq = 0.0f64;
+        for c0 in 0..3 {
+            for c1 in 0..3 {
+                let dot = f64::from(r[c0]) * f64::from(r[c1])
+                    + f64::from(r[3 + c0]) * f64::from(r[3 + c1])
+                    + f64::from(r[6 + c0]) * f64::from(r[6 + c1]);
+                let target = if c0 == c1 { 1.0 } else { 0.0 };
+                let diff = dot - target;
+                frob_sq += diff * diff;
+            }
+        }
+        frob_sq.is_finite() && frob_sq <= 0.05 * 0.05
+    }
+
+    /// Validates all persisted on-disk invariants of a `RawAssemblyOp` for a vault of `num_chains`.
+    #[inline]
+    #[must_use]
+    pub fn is_valid_for_chain_count(&self, num_chains: u32) -> bool {
+        self.source_chain_id < num_chains
+            && self.reserved == [0; 6]
+            && (self.flags & !ASM_OP_ALL_KNOWN) == 0
+            && self.is_valid_proper_se3()
+    }
+
+    /// Applies this rigid $SE(3)$ transform ($x' = R x + t$) to a single 3D Cartesian coordinate.
+    #[inline]
+    #[must_use]
+    pub fn transform_point(&self, xyz: [f32; 3]) -> [f32; 3] {
+        let rot = &self.rot_3x3;
+        let trans = &self.trans;
+        let x = xyz[0];
+        let y = xyz[1];
+        let z = xyz[2];
+        [
+            rot[0] * x + rot[1] * y + rot[2] * z + trans[0],
+            rot[3] * x + rot[4] * y + rot[5] * z + trans[1],
+            rot[6] * x + rot[7] * y + rot[8] * z + trans[2],
+        ]
+    }
+}
+
+/// Applies `op` ($x' = R x + t$) across `src_xyz`, writing transformed coordinates into `out`
+/// (reusing `out`'s existing allocation).
+#[inline]
+pub fn apply_se3_transform_coords(
+    src_xyz: &[[f32; 3]],
+    op: &RawAssemblyOp,
+    out: &mut Vec<[f32; 3]>,
+) {
+    out.clear();
+    out.reserve(src_xyz.len());
+    for &pt in src_xyz {
+        out.push(op.transform_point(pt));
+    }
+}
+
+/// Exact 64-byte-aligned byte offsets for the three contiguous arrays inside `PV3DASM1` (`INV-ASM-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AssemblySubArenaLayout {
+    pub offsets_start: usize,
+    pub offsets_end: usize,
+    pub meta_start: usize,
+    pub meta_end: usize,
+    pub ops_start: usize,
+    pub ops_end: usize,
+    pub padded_byte_len: usize,
+}
+
+/// Computes exact 64-byte-aligned array offsets for a `PV3DASM1` sub-arena (`None` on overflow).
+#[inline]
+#[must_use]
+pub const fn expected_assembly_sub_arena_layout(
+    num_chains: usize,
+    total_ops: usize,
+) -> Option<AssemblySubArenaLayout> {
+    let offsets_start = core::mem::size_of::<RawAssemblyOpSubArenaHeader>();
+    let Some(offsets_count) = num_chains.checked_add(1) else {
+        return None;
+    };
+    let Some(offsets_bytes) = offsets_count.checked_mul(core::mem::size_of::<u32>()) else {
+        return None;
+    };
+    let Some(offsets_end) = offsets_start.checked_add(offsets_bytes) else {
+        return None;
+    };
+    let Some(offsets_padded_plus) = offsets_end.checked_add(63) else {
+        return None;
+    };
+    let meta_start = offsets_padded_plus & !63;
+    let Some(meta_bytes) = num_chains.checked_mul(core::mem::size_of::<RawChainAssemblyMeta>())
+    else {
+        return None;
+    };
+    let Some(meta_end) = meta_start.checked_add(meta_bytes) else {
+        return None;
+    };
+    let Some(meta_padded_plus) = meta_end.checked_add(63) else {
+        return None;
+    };
+    let ops_start = meta_padded_plus & !63;
+    let Some(ops_bytes) = total_ops.checked_mul(core::mem::size_of::<RawAssemblyOp>()) else {
+        return None;
+    };
+    let Some(ops_end) = ops_start.checked_add(ops_bytes) else {
+        return None;
+    };
+    Some(AssemblySubArenaLayout {
+        offsets_start,
+        offsets_end,
+        meta_start,
+        meta_end,
+        ops_start,
+        ops_end,
+        padded_byte_len: ops_end,
+    })
+}
 
 /// Canonical stride (`64` chains) for `state3di_checkpoints: [u64; num_chains.div_ceil(64)]`
 /// inside `State3DiArena` (`INV-P3-3DI-ARENA`).

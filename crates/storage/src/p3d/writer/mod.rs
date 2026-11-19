@@ -31,15 +31,16 @@ use pvault_core::packed::pack_3di_5bit;
 use pvault_core::search::extract_open_syncmers_packed_3di_5bit;
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, CanonicalSpan0, CofactorCode,
-    DatasetProvenance, ExperimentalResolution, LicenseKind, P3dSectionKind,
-    PROVENANCE_BLOCK_OFFSET, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SIDECAR_MAGIC,
-    PV3D_SOA_MAGIC, PolymerGapRun, RawCofactorSubArenaHeader, RawConformationEntry,
-    RawP3dChainEntry, RawP3dColumnStats, RawPolymerGapSubArenaHeader, RawProvenanceBlock,
-    RawSectionDescriptor, RawSeqBiophys, RawSoaStructure3dHeader, Residue,
+    DatasetProvenance, ExperimentalResolution, LicenseKind, MAX_ASSEMBLY1_OPS_PER_CHAIN,
+    P3D_SELF_SOURCE_CHAIN_ID, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_ASSEMBLY_MAGIC,
+    PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun,
+    RawAssemblyOp, RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
+    RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats, RawPolymerGapSubArenaHeader,
+    RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys, RawSoaStructure3dHeader, Residue,
     STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, SequenceTermini, ShardId, SidecarHeader,
     SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
     VaultEntityKind, aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len,
-    expected_soa_structure3d_byte_len,
+    expected_assembly_sub_arena_layout, expected_soa_structure3d_byte_len,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -195,6 +196,8 @@ pub struct P3dChainCommon {
     pub bound_cofactors: Vec<CofactorCode>,
     pub cofactor_contact_positions: Vec<u16>,
     pub gap_runs: Vec<PolymerGapRun>,
+    pub assembly_meta: RawChainAssemblyMeta,
+    pub assembly_ops: Vec<RawAssemblyOp>,
 }
 
 impl P3dChainCommon {
@@ -272,6 +275,15 @@ impl PreparedP3dChain {
     #[must_use]
     pub const fn with_termini(mut self, termini: SequenceTermini) -> Self {
         self.common.termini = termini;
+        self
+    }
+
+    /// Attaches Biological Assembly 1 stoichiometry metadata and `SE(3)` mate operators (`PV3DASM1`).
+    #[inline]
+    #[must_use]
+    pub fn with_assembly(mut self, meta: RawChainAssemblyMeta, ops: Vec<RawAssemblyOp>) -> Self {
+        self.common.assembly_meta = meta;
+        self.common.assembly_ops = ops;
         self
     }
 }
@@ -794,6 +806,8 @@ impl StructureVaultWriter {
                 bound_cofactors: chain.bound_cofactors,
                 cofactor_contact_positions: chain.cofactor_contact_positions,
                 gap_runs,
+                assembly_meta: RawChainAssemblyMeta::EMPTY,
+                assembly_ops: Vec::new(),
             },
             state0,
             num_conformations,
@@ -809,8 +823,13 @@ impl StructureVaultWriter {
         }
     }
 
-    pub fn add_prepared_chain(&mut self, prepared: PreparedP3dChain) -> anyhow::Result<()> {
+    pub fn add_prepared_chain(&mut self, mut prepared: PreparedP3dChain) -> anyhow::Result<()> {
         let input_ordinal = u32::try_from(self.chains.len())?;
+        for op in &mut prepared.common.assembly_ops {
+            if op.source_chain_id == P3D_SELF_SOURCE_CHAIN_ID {
+                op.source_chain_id = input_ordinal;
+            }
+        }
         let state0 = match prepared.state0 {
             PreparedState0Payload::PreEncodedConfs(pre_confs) => {
                 anyhow::ensure!(
@@ -848,6 +867,16 @@ impl StructureVaultWriter {
 
     pub fn add_chain(&mut self, chain: P3dChainInput) -> anyhow::Result<()> {
         let prepared = Self::prepare_chain_input(chain)?;
+        self.add_prepared_chain(prepared)
+    }
+
+    pub fn add_chain_with_assembly(
+        &mut self,
+        chain: P3dChainInput,
+        meta: RawChainAssemblyMeta,
+        ops: Vec<RawAssemblyOp>,
+    ) -> anyhow::Result<()> {
+        let prepared = Self::prepare_chain_input(chain)?.with_assembly(meta, ops);
         self.add_prepared_chain(prepared)
     }
 
@@ -1001,14 +1030,99 @@ impl StructureVaultWriter {
         Ok(Some(buf))
     }
 
+    fn build_assembly_sub_arena(chains: &[StagedP3dChain]) -> anyhow::Result<Option<Vec<u8>>> {
+        let has_any = chains
+            .iter()
+            .any(|c| c.assembly_meta != RawChainAssemblyMeta::EMPTY || !c.assembly_ops.is_empty());
+        if !has_any {
+            return Ok(None);
+        }
+
+        let num_chains = chains.len();
+        let num_chains_u32 = u32::try_from(num_chains)?;
+        let mut input_to_final = vec![u32::MAX; num_chains];
+        for (final_idx, chain) in chains.iter().enumerate() {
+            let orig = chain.input_ordinal as usize;
+            anyhow::ensure!(
+                orig < num_chains && input_to_final[orig] == u32::MAX,
+                "Invalid duplicate/out-of-range input_ordinal {orig} in StructureVaultWriter"
+            );
+            input_to_final[orig] = u32::try_from(final_idx)?;
+        }
+
+        let mut offsets: Vec<u32> = Vec::with_capacity(num_chains + 1);
+        let mut chain_meta: Vec<RawChainAssemblyMeta> = Vec::with_capacity(num_chains);
+        let mut ops: Vec<RawAssemblyOp> = Vec::new();
+        offsets.push(0);
+
+        for (final_idx, chain) in chains.iter().enumerate() {
+            anyhow::ensure!(
+                chain.assembly_meta.is_valid(),
+                "Chain {final_idx} ('{}') has invalid RawChainAssemblyMeta flags/reserved bytes",
+                chain.accession
+            );
+            anyhow::ensure!(
+                chain.assembly_ops.len() <= MAX_ASSEMBLY1_OPS_PER_CHAIN,
+                "Chain {final_idx} ('{}') assembly_ops len ({}) exceeds MAX_ASSEMBLY1_OPS_PER_CHAIN ({MAX_ASSEMBLY1_OPS_PER_CHAIN})",
+                chain.accession,
+                chain.assembly_ops.len()
+            );
+            chain_meta.push(chain.assembly_meta);
+            for &raw_op in &chain.assembly_ops {
+                let remapped_src = input_to_final
+                    .get(raw_op.source_chain_id as usize)
+                    .copied()
+                    .filter(|&id| id < num_chains_u32)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Chain {final_idx} ('{}') RawAssemblyOp source_chain_id ({}) out of bounds for {num_chains} chains",
+                            chain.accession,
+                            raw_op.source_chain_id
+                        )
+                    })?;
+                let mut op = raw_op;
+                op.source_chain_id = remapped_src;
+                anyhow::ensure!(
+                    op.is_valid_for_chain_count(num_chains_u32),
+                    "Chain {final_idx} ('{}') has invalid RawAssemblyOp (non-proper SE(3), non-finite, or bad flags/reserved)",
+                    chain.accession
+                );
+                ops.push(op);
+            }
+            offsets.push(u32::try_from(ops.len())?);
+        }
+
+        let layout = expected_assembly_sub_arena_layout(num_chains, ops.len())
+            .ok_or_else(|| anyhow::anyhow!("PV3DASM1 sub-arena layout overflow"))?;
+        let hdr = RawAssemblyOpSubArenaHeader {
+            magic: PV3D_ASSEMBLY_MAGIC,
+            num_chains: num_chains_u32,
+            total_ops: u32::try_from(ops.len())?,
+            flags: 0,
+            reserved_u32: 0,
+            padded_byte_len: layout.padded_byte_len as u64,
+            reserved: [0; 4],
+        };
+        let mut buf = vec![0u8; layout.padded_byte_len];
+        buf[..core::mem::size_of::<RawAssemblyOpSubArenaHeader>()]
+            .copy_from_slice(bytemuck::bytes_of(&hdr));
+        buf[layout.offsets_start..layout.offsets_end]
+            .copy_from_slice(bytemuck::cast_slice(&offsets));
+        buf[layout.meta_start..layout.meta_end].copy_from_slice(bytemuck::cast_slice(&chain_meta));
+        buf[layout.ops_start..layout.ops_end].copy_from_slice(bytemuck::cast_slice(&ops));
+        Ok(Some(buf))
+    }
+
     fn init_soa_3d_arena(
         num_chains: usize,
         cofactor_sub_arena: Option<&[u8]>,
         gap_sub_arena: Option<&[u8]>,
+        assembly_sub_arena: Option<&[u8]>,
     ) -> anyhow::Result<Soa3dArenaBuilder> {
         let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
         let cof_len = cofactor_sub_arena.map_or(0, <[u8]>::len);
         let gap_len = gap_sub_arena.map_or(0, <[u8]>::len);
+        let asm_len = assembly_sub_arena.map_or(0, <[u8]>::len);
         let (cofactor_arena_offset, cofactor_index_byte_len) = match cofactor_sub_arena {
             Some(cof_bytes) => (
                 u32::try_from(expected_soa_len)?,
@@ -1036,7 +1150,7 @@ impl StructureVaultWriter {
         let license_col_offset = u32::try_from(
             base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 2 * u16_col_bytes,
         )?;
-        let total_soa_len = expected_soa_len + cof_len + gap_len;
+        let total_soa_len = expected_soa_len + cof_len + gap_len + asm_len;
         let mut buf = vec![0u8; total_soa_len];
         let soa_hdr = RawSoaStructure3dHeader {
             magic: PV3D_SOA_MAGIC,
@@ -1056,6 +1170,10 @@ impl StructureVaultWriter {
         if let Some(gap_bytes) = gap_sub_arena {
             let gap_start = expected_soa_len + cof_len;
             buf[gap_start..gap_start + gap_len].copy_from_slice(gap_bytes);
+        }
+        if let Some(asm_bytes) = assembly_sub_arena {
+            let asm_start = expected_soa_len + cof_len + gap_len;
+            buf[asm_start..asm_start + asm_len].copy_from_slice(asm_bytes);
         }
         Ok(Soa3dArenaBuilder {
             buf,
@@ -1107,10 +1225,12 @@ impl StructureVaultWriter {
 
         let cofactor_sub_arena = Self::build_cofactor_sub_arena(&self.chains)?;
         let gap_sub_arena = Self::build_gap_sub_arena(&self.chains)?;
+        let assembly_sub_arena = Self::build_assembly_sub_arena(&self.chains)?;
         let mut soa_builder = Self::init_soa_3d_arena(
             num_chains,
             cofactor_sub_arena.as_deref(),
             gap_sub_arena.as_deref(),
+            assembly_sub_arena.as_deref(),
         )?;
 
         self.pre_sort_spool.flush_for_random_read()?;

@@ -60,11 +60,15 @@ pub use crate::metrics::{
 use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
 pub use crate::nerf::PolymerGapRun;
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist};
+pub use crate::pdb_ingest::assembly::{
+    ParsedChainAssembly1Info, Se3Transform, compute_ca_bounding_sphere, fit_rigid_se3_kabsch,
+};
 pub use crate::projection::{
     SceneAtomMsaMap, SceneDomainBrick, SceneMsaProjectionSpec, project_3d_scene_to_msa,
 };
 use crate::ribbon::{RibbonMesh, build_cartoon_ribbon_mesh};
 pub use crate::state3di::{extract_3di_descriptors_with_gaps, extract_3di_sequence_with_gaps};
+pub use pvault_core::types::apply_se3_transform_coords;
 use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure};
 use pvault_core::wire::WireColumnStat;
 

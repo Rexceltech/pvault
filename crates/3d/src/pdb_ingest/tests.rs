@@ -825,3 +825,203 @@ ATOM   29 O O  . ALA B 3 ? 96.050 91.620 90.000 20.00 3 ALA B 2
     assert!((chain_b.models[0].atoms[0].ca[0] - 31.458).abs() < 1e-3);
     assert!((chain_b.models[1].atoms[0].ca[0] - 91.458).abs() < 1e-3);
 }
+
+#[test]
+fn test_mmcif_assembly1_nonloop_star_wrap_label_asym_and_crystal_monomer() {
+    // Non-loop KV _pdbx_struct_oper_list + next-line wrapped quoted/unquoted _pdbx_struct_assembly_gen,
+    // label_asym_id ("LA") != auth_asym_id ("X"), plus non-polymer "Z","W" in asym_id_list and
+    // crystal-packing ASU chain "LB"/"Y" excluded from Assembly 1.
+    let cif = br"data_1MON
+_entry.id 1MON
+_pdbx_struct_oper_list.id 1
+_pdbx_struct_oper_list.matrix[1][1] 1.0
+_pdbx_struct_oper_list.matrix[1][2] 0.0
+_pdbx_struct_oper_list.matrix[1][3] 0.0
+_pdbx_struct_oper_list.matrix[2][1] 0.0
+_pdbx_struct_oper_list.matrix[2][2] 1.0
+_pdbx_struct_oper_list.matrix[2][3] 0.0
+_pdbx_struct_oper_list.matrix[3][1] 0.0
+_pdbx_struct_oper_list.matrix[3][2] 0.0
+_pdbx_struct_oper_list.matrix[3][3] 1.0
+_pdbx_struct_oper_list.vector[1] 0.0
+_pdbx_struct_oper_list.vector[2] 0.0
+_pdbx_struct_oper_list.vector[3] 0.0
+_pdbx_struct_assembly_gen.assembly_id 1
+_pdbx_struct_assembly_gen.oper_expression
+1
+_pdbx_struct_assembly_gen.asym_id_list
+'LA,Z,W'
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ALA LA 1 1 ? 0.0 0.0 0.0 15.0 X 1
+ATOM 2 C CA . ALA LA 1 1 ? 1.45 0.0 0.0 15.0 X 1
+ATOM 3 C C . ALA LA 1 1 ? 2.0 1.4 0.0 15.0 X 1
+ATOM 4 N N . GLY LA 1 2 ? 3.3 1.5 0.0 15.0 X 1
+ATOM 5 C CA . GLY LA 1 2 ? 4.0 2.8 0.0 15.0 X 1
+ATOM 6 C C . GLY LA 1 2 ? 5.5 2.7 0.0 15.0 X 1
+ATOM 7 N N . ALA LB 1 1 ? 20.0 0.0 0.0 15.0 Y 1
+ATOM 8 C CA . ALA LB 1 1 ? 21.45 0.0 0.0 15.0 Y 1
+ATOM 9 C C . ALA LB 1 1 ? 22.0 1.4 0.0 15.0 Y 1
+ATOM 10 N N . GLY LB 1 2 ? 23.3 1.5 0.0 15.0 Y 1
+ATOM 11 C CA . GLY LB 1 2 ? 24.0 2.8 0.0 15.0 Y 1
+ATOM 12 C C . GLY LB 1 2 ? 25.5 2.7 0.0 15.0 Y 1
+";
+    let chains = parse_mmcif_bytes(cif, Some("1mon.cif")).unwrap();
+    assert_eq!(chains.len(), 2);
+    let cx = &chains[0];
+    let cy = &chains[1];
+    assert_eq!(cx.chain_label, "X");
+    assert_eq!(cx.assembly1.label_asym_ids, vec!["LA".to_owned()]);
+    assert!(cx.assembly1.has_assembly1_meta);
+    assert!(cx.assembly1.in_assembly1);
+    assert_eq!(cx.assembly1.assembly1_homomer_copies, 1);
+    assert_eq!(cx.assembly1.assembly1_total_chains, 1);
+    assert_eq!(cx.assembly1.assembly1_biomt_ops.len(), 1);
+
+    assert_eq!(cy.chain_label, "Y");
+    assert!(cy.assembly1.has_assembly1_meta);
+    assert!(!cy.assembly1.in_assembly1);
+    assert_eq!(cy.assembly1.assembly1_homomer_copies, 0);
+    assert_eq!(cy.assembly1.assembly1_total_chains, 1);
+}
+
+#[test]
+fn test_mmcif_assembly1_entity_homodimer_with_missing_density_and_zero_poly_guard() {
+    // Same polymer entity_id=1 across A (3 res) and B (2 res, missing C-term residue),
+    // multi-row assembly_id=1, plus a reflection operator "99" that must be rejected at parse time.
+    let cif = br"data_1DIM
+_entry.id 1DIM
+loop_
+_pdbx_struct_oper_list.id
+_pdbx_struct_oper_list.matrix[1][1]
+_pdbx_struct_oper_list.matrix[1][2]
+_pdbx_struct_oper_list.matrix[1][3]
+_pdbx_struct_oper_list.vector[1]
+_pdbx_struct_oper_list.matrix[2][1]
+_pdbx_struct_oper_list.matrix[2][2]
+_pdbx_struct_oper_list.matrix[2][3]
+_pdbx_struct_oper_list.vector[2]
+_pdbx_struct_oper_list.matrix[3][1]
+_pdbx_struct_oper_list.matrix[3][2]
+_pdbx_struct_oper_list.matrix[3][3]
+_pdbx_struct_oper_list.vector[3]
+1 1 0 0 0 0 1 0 0 0 0 1 0
+99 -1 0 0 0 0 1 0 0 0 0 1 0
+loop_
+_pdbx_struct_assembly_gen.assembly_id
+_pdbx_struct_assembly_gen.oper_expression
+_pdbx_struct_assembly_gen.asym_id_list
+1 1 A
+1 1 B
+1 99 A
+2 1 A
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ALA A 1 1 ? 0.0 0.0 0.0 15.0 A 1
+ATOM 2 C CA . ALA A 1 1 ? 1.45 0.0 0.0 15.0 A 1
+ATOM 3 C C . ALA A 1 1 ? 2.0 1.4 0.0 15.0 A 1
+ATOM 4 N N . GLY A 1 2 ? 3.3 1.5 0.0 15.0 A 1
+ATOM 5 C CA . GLY A 1 2 ? 4.0 2.8 0.0 15.0 A 1
+ATOM 6 C C . GLY A 1 2 ? 5.5 2.7 0.0 15.0 A 1
+ATOM 7 N N . SER A 1 3 ? 6.5 3.7 0.0 15.0 A 1
+ATOM 8 C CA . SER A 1 3 ? 7.9 3.9 0.0 15.0 A 1
+ATOM 9 C C . SER A 1 3 ? 8.5 5.2 0.0 15.0 A 1
+ATOM 10 N N . ALA B 1 1 ? 20.0 0.0 0.0 15.0 B 1
+ATOM 11 C CA . ALA B 1 1 ? 21.45 0.0 0.0 15.0 B 1
+ATOM 12 C C . ALA B 1 1 ? 22.0 1.4 0.0 15.0 B 1
+ATOM 13 N N . GLY B 1 2 ? 23.3 1.5 0.0 15.0 B 1
+ATOM 14 C CA . GLY B 1 2 ? 24.0 2.8 0.0 15.0 B 1
+ATOM 15 C C . GLY B 1 2 ? 25.5 2.7 0.0 15.0 B 1
+";
+    let chains = parse_mmcif_bytes(cif, Some("1dim.cif")).unwrap();
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0].models[0].residues.len(), 3);
+    assert_eq!(chains[1].models[0].residues.len(), 2);
+    assert!(chains[0].assembly1.has_assembly1_meta);
+    assert!(chains[0].assembly1.in_assembly1);
+    assert_eq!(chains[0].assembly1.assembly1_homomer_copies, 2);
+    assert_eq!(chains[0].assembly1.assembly1_total_chains, 2);
+    assert_eq!(chains[0].assembly1.assembly1_biomt_ops.len(), 1);
+    assert_eq!(chains[1].assembly1.assembly1_homomer_copies, 2);
+    assert_eq!(chains[1].assembly1.assembly1_total_chains, 2);
+}
+
+#[test]
+fn test_mmcif_assembly1_zero_polypeptide_degrades_to_absent() {
+    // Zero-polypeptide Assembly 1 (only references non-existent/nucleic-acid asym "Z") -> degrades to has_assembly1_meta = false
+    let zero_poly_cif = br"data_1NUC
+_entry.id 1NUC
+_pdbx_struct_oper_list.id 1
+_pdbx_struct_oper_list.matrix[1][1] 1
+_pdbx_struct_oper_list.matrix[1][2] 0
+_pdbx_struct_oper_list.matrix[1][3] 0
+_pdbx_struct_oper_list.matrix[2][1] 0
+_pdbx_struct_oper_list.matrix[2][2] 1
+_pdbx_struct_oper_list.matrix[2][3] 0
+_pdbx_struct_oper_list.matrix[3][1] 0
+_pdbx_struct_oper_list.matrix[3][2] 0
+_pdbx_struct_oper_list.matrix[3][3] 1
+_pdbx_struct_oper_list.vector[1] 0
+_pdbx_struct_oper_list.vector[2] 0
+_pdbx_struct_oper_list.vector[3] 0
+_pdbx_struct_assembly_gen.assembly_id 1
+_pdbx_struct_assembly_gen.oper_expression 1
+_pdbx_struct_assembly_gen.asym_id_list Z
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ALA A 1 ? 0.0 0.0 0.0 15.0 A 1
+ATOM 2 C CA . ALA A 1 ? 1.45 0.0 0.0 15.0 A 1
+ATOM 3 C C . ALA A 1 ? 2.0 1.4 0.0 15.0 A 1
+ATOM 4 N N . GLY A 2 ? 3.3 1.5 0.0 15.0 A 1
+ATOM 5 C CA . GLY A 2 ? 4.0 2.8 0.0 15.0 A 1
+ATOM 6 C C . GLY A 2 ? 5.5 2.7 0.0 15.0 A 1
+";
+    let nuc_chains = parse_mmcif_bytes(zero_poly_cif, Some("1nuc.cif")).unwrap();
+    assert_eq!(nuc_chains.len(), 1);
+    assert!(!nuc_chains[0].assembly1.has_assembly1_meta);
+    assert_eq!(nuc_chains[0].assembly1.assembly1_total_chains, 0);
+}

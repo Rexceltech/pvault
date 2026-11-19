@@ -6,8 +6,8 @@ use super::chain_assembly::{
 };
 use super::sifts::SiftsCrossRefTable;
 use pvault_core::types::{
-    CanonicalSpan0, DatasetProvenance, LicenseKind, P3dChainId, P3dSectionKind, SeqId,
-    StructureSource,
+    CanonicalSpan0, DatasetProvenance, LicenseKind, P3dChainId, P3dSectionKind, RawAssemblyOp,
+    RawChainAssemblyMeta, SeqId, StructureSource,
 };
 use pvault_storage::backend::{AccessPatternHint, VaultStorage};
 use pvault_storage::format::{p3d_companion_quartet_paths, p3d_pack_companion_path};
@@ -245,6 +245,8 @@ fn build_zero_redecode_merged_chain(
             bound_cofactors: soa.chain_cofactors(ctx.c_idx),
             cofactor_contact_positions: soa.chain_cofactor_contact_positions(ctx.c_idx).to_vec(),
             gap_runs: soa.chain_gap_runs(ctx.c_idx).to_vec(),
+            assembly_meta: RawChainAssemblyMeta::EMPTY,
+            assembly_ops: Vec::new(),
         },
         state0: pvault_storage::p3d::PreparedState0Payload::PreEncodedConfs(pre_encoded_confs),
         num_conformations: u64::from(conf_count),
@@ -259,6 +261,78 @@ struct MergeVaultChainSink<'a> {
     preserve_multi_conf_bytes: bool,
 }
 
+fn resolve_merge_chain_source(
+    soa: &pvault_core::types::SoaStructure3dView<'_>,
+    c_idx: usize,
+    path_source_hint: Option<StructureSource>,
+    options: &P3dIngestOptions,
+) -> (StructureSource, StructureSource) {
+    let raw_source = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
+    let source = if let Some(over) = options.source_override {
+        over
+    } else if !soa.has_explicit_license_column()
+        && let Some(hint) = path_source_hint
+    {
+        hint
+    } else {
+        raw_source
+    };
+    (raw_source, source)
+}
+
+fn build_shard_old_to_input_ordinal_map(
+    chains: &[pvault_core::types::RawP3dChainEntry],
+    soa: &pvault_core::types::SoaStructure3dView<'_>,
+    path_source_hint: Option<StructureSource>,
+    options: &P3dIngestOptions,
+    base_ordinal: u32,
+) -> anyhow::Result<Vec<Option<u32>>> {
+    let mut old_to_input: Vec<Option<u32>> = vec![None; chains.len()];
+    let mut next_ord = base_ordinal;
+    for (c_idx, entry) in chains.iter().enumerate() {
+        let cid_u32 = u32::try_from(c_idx)?;
+        if P3dChainId::new(cid_u32).is_none()
+            || entry.seq_hash().is_none()
+            || entry.residue_span().is_none()
+        {
+            continue;
+        }
+        let (_, source) = resolve_merge_chain_source(soa, c_idx, path_source_hint, options);
+        if options.exclude_source == Some(source) {
+            continue;
+        }
+        old_to_input[c_idx] = Some(next_ord);
+        next_ord = next_ord
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Merged .p3d chain ordinal overflow"))?;
+    }
+    Ok(old_to_input)
+}
+
+fn attach_remapped_shard_assembly(
+    prepared: &mut PreparedP3dChain,
+    soa: &pvault_core::types::SoaStructure3dView<'_>,
+    c_idx: usize,
+    old_to_input: &[Option<u32>],
+) {
+    if !soa.has_assembly_sub_arena() {
+        return;
+    }
+    prepared.common.assembly_meta = soa
+        .chain_assembly_meta(c_idx)
+        .unwrap_or(RawChainAssemblyMeta::EMPTY);
+    let src_ops = soa.assembly_ops_for_chain(c_idx);
+    let mut remapped: Vec<RawAssemblyOp> = Vec::with_capacity(src_ops.len());
+    for &op in src_ops {
+        if let Some(Some(new_src)) = old_to_input.get(op.source_chain_id as usize) {
+            let mut copy = op;
+            copy.source_chain_id = *new_src;
+            remapped.push(copy);
+        }
+    }
+    prepared.common.assembly_ops = remapped;
+}
+
 fn append_vault_chains_to_writer(
     reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
     path_source_hint: Option<StructureSource>,
@@ -270,6 +344,12 @@ fn append_vault_chains_to_writer(
     let confs = view.confs();
     let soa = view.soa_3d();
     let ref_table = pvault_storage::metadata::global_uniprot_reference();
+    let base_ordinal = u32::try_from(sink.writer.num_chains())?;
+    let old_to_input = if soa.has_assembly_sub_arena() {
+        build_shard_old_to_input_ordinal_map(chains, &soa, path_source_hint, options, base_ordinal)?
+    } else {
+        Vec::new()
+    };
 
     for (c_idx, entry) in chains.iter().enumerate() {
         let cid_u32 = u32::try_from(c_idx)?;
@@ -281,16 +361,8 @@ fn append_vault_chains_to_writer(
             continue;
         };
 
-        let raw_source = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
-        let source = if let Some(over) = options.source_override {
-            over
-        } else if !soa.has_explicit_license_column()
-            && let Some(hint) = path_source_hint
-        {
-            hint
-        } else {
-            raw_source
-        };
+        let (raw_source, source) =
+            resolve_merge_chain_source(&soa, c_idx, path_source_hint, options);
         if options.exclude_source == Some(source) {
             continue;
         }
@@ -322,6 +394,7 @@ fn append_vault_chains_to_writer(
         } else {
             prepare_multi_conf_merged_chain(reader, cid, entry, conf_count, confs, source, license)?
         };
+        attach_remapped_shard_assembly(&mut prepared, &soa, c_idx, &old_to_input);
         let pre_sifts_span = prepared.span;
         let pre_sifts_sec = prepared.secondary_accession.clone();
         let pre_sifts_desc = prepared.description.clone();

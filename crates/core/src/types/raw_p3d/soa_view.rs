@@ -1,12 +1,13 @@
 //! Zero-Copy `.p3d` Section 4 `SoA` Views & Compiled 3D Predicates (`pvault_core::types::raw_p3d::soa_view`).
 
 use super::{
-    CofactorCode, ExperimentalResolution, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SOA_MAGIC,
-    PolymerGapRun, RawCofactorSubArenaHeader, RawP3dColumnStats, RawPolymerGapSubArenaHeader,
-    RawSoaStructure3dHeader, Structure3dColumnId, aligned_p3d_u8_col_byte_len,
-    decode_predicted_plddt_q, dequantize_experimental_bfactor_half,
-    expected_legacy_soa_structure3d_byte_len, expected_soa_structure3d_byte_len,
-    is_valid_soa_section4_tail_len,
+    CofactorCode, ExperimentalResolution, MAX_ASSEMBLY1_OPS_PER_CHAIN, PV3D_ASSEMBLY_MAGIC,
+    PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun, RawAssemblyOp,
+    RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
+    RawP3dColumnStats, RawPolymerGapSubArenaHeader, RawSoaStructure3dHeader, Structure3dColumnId,
+    aligned_p3d_u8_col_byte_len, decode_predicted_plddt_q, dequantize_experimental_bfactor_half,
+    expected_assembly_sub_arena_layout, expected_legacy_soa_structure3d_byte_len,
+    expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len,
 };
 use crate::types::ids::StructureSource;
 use crate::types::provenance::LicenseKind;
@@ -855,6 +856,165 @@ impl<'a> PolymerGapSubArenaView<'a> {
     }
 }
 
+/// Zero-copy view over the Section 4 Biological Assembly 1 `SE(3)` Sub-Arena (`PV3DASM1`, `INV-ASM-1`, `INV-ASM-2`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct AssemblySubArenaView<'a> {
+    pub(super) present: bool,
+    pub(super) offsets: &'a [u32],
+    pub(super) chain_meta: &'a [RawChainAssemblyMeta],
+    pub(super) ops: &'a [RawAssemblyOp],
+}
+
+impl<'a> AssemblySubArenaView<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            present: false,
+            offsets: &[],
+            chain_meta: &[],
+            ops: &[],
+        }
+    }
+
+    fn slice_sub_arena(
+        sub_bytes: &'a [u8],
+        expected_num_chains: usize,
+    ) -> Option<(
+        Self,
+        &'a RawAssemblyOpSubArenaHeader,
+        super::AssemblySubArenaLayout,
+    )> {
+        let hdr_size = core::mem::size_of::<RawAssemblyOpSubArenaHeader>();
+        let hdr: &RawAssemblyOpSubArenaHeader =
+            bytemuck::try_from_bytes(sub_bytes.get(..hdr_size)?).ok()?;
+        if hdr.magic != PV3D_ASSEMBLY_MAGIC
+            || hdr.flags != 0
+            || hdr.reserved_u32 != 0
+            || hdr.reserved != [0; 4]
+        {
+            return None;
+        }
+        let num_chains = hdr.num_chains as usize;
+        if num_chains != expected_num_chains {
+            return None;
+        }
+        let total_ops = hdr.total_ops as usize;
+        let layout = expected_assembly_sub_arena_layout(num_chains, total_ops)?;
+        let padded_len = usize::try_from(hdr.padded_byte_len).ok()?;
+        if padded_len != layout.padded_byte_len
+            || !padded_len.is_multiple_of(64)
+            || sub_bytes.len() != padded_len
+        {
+            return None;
+        }
+        let offsets: &[u32] =
+            bytemuck::try_cast_slice(sub_bytes.get(layout.offsets_start..layout.offsets_end)?)
+                .ok()?;
+        let meta_slice = sub_bytes.get(layout.meta_start..layout.meta_end)?;
+        let chain_meta: &[RawChainAssemblyMeta] = if meta_slice.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(meta_slice).ok()?
+        };
+        let ops_slice = sub_bytes.get(layout.ops_start..layout.ops_end)?;
+        let ops: &[RawAssemblyOp] = if ops_slice.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(ops_slice).ok()?
+        };
+        Some((
+            Self {
+                present: true,
+                offsets,
+                chain_meta,
+                ops,
+            },
+            hdr,
+            layout,
+        ))
+    }
+
+    /// Zero-copy $O(1)$ slice constructor over a pre-validated `PV3DASM1` sub-arena (`INV-P3D-VALIDATED-VIEW-O1`).
+    #[inline]
+    #[must_use]
+    pub fn from_validated_sub_slice(
+        sub_bytes: &'a [u8],
+        expected_num_chains: usize,
+    ) -> Option<Self> {
+        let (view, _, _) = Self::slice_sub_arena(sub_bytes, expected_num_chains)?;
+        Some(view)
+    }
+
+    /// Full fail-closed validator invoked at vault open time (`INV-ASM-1`, `INV-ASM-5`, `INV-ASM-7`).
+    #[must_use]
+    pub fn from_sub_slice(sub_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
+        let (view, hdr, layout) = Self::slice_sub_arena(sub_bytes, expected_num_chains)?;
+        if !sub_bytes[layout.offsets_end..layout.meta_start]
+            .iter()
+            .all(|&b| b == 0)
+            || !sub_bytes[layout.meta_end..layout.ops_start]
+                .iter()
+                .all(|&b| b == 0)
+            || !CofactorSubArenaView::is_monotonic_offsets(view.offsets, hdr.total_ops)
+        {
+            return None;
+        }
+        let max_per_chain = u32::try_from(MAX_ASSEMBLY1_OPS_PER_CHAIN).ok()?;
+        if view
+            .offsets
+            .windows(2)
+            .any(|w| w[1].saturating_sub(w[0]) > max_per_chain)
+        {
+            return None;
+        }
+        if !view.chain_meta.iter().all(|m| m.is_valid()) {
+            return None;
+        }
+        if !view
+            .ops
+            .iter()
+            .all(|op| op.is_valid_for_chain_count(hdr.num_chains))
+        {
+            return None;
+        }
+        Some(view)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_present(&self) -> bool {
+        self.present
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn chain_meta(&self, chain_idx: usize) -> Option<RawChainAssemblyMeta> {
+        self.chain_meta.get(chain_idx).copied()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn ops_for_chain(&self, chain_idx: usize) -> &'a [RawAssemblyOp] {
+        if !self.present {
+            return &[];
+        }
+        let (Some(&start), Some(&end)) =
+            (self.offsets.get(chain_idx), self.offsets.get(chain_idx + 1))
+        else {
+            return &[];
+        };
+        self.ops.get(start as usize..end as usize).unwrap_or(&[])
+    }
+}
+
+struct ParsedOptionalSubArenas<'a> {
+    cofactors: CofactorSubArenaView<'a>,
+    polymer_gaps: PolymerGapSubArenaView<'a>,
+    assembly: AssemblySubArenaView<'a>,
+    tail_offset: usize,
+}
+
 /// Zero-copy Structure-of-Arrays (`SoA`) view over the structural metadata columns in `.p3d` Section 4 (`INV-P3-SOA-3D`).
 #[derive(Copy, Clone, Debug)]
 pub struct SoaStructure3dView<'a> {
@@ -866,6 +1026,7 @@ pub struct SoaStructure3dView<'a> {
     conf_counts: &'a [u16],
     pub(super) cofactors: CofactorSubArenaView<'a>,
     polymer_gaps: PolymerGapSubArenaView<'a>,
+    assembly: AssemblySubArenaView<'a>,
     column_stats: Option<&'a crate::column_stats::P3dColumnStats>,
 }
 
@@ -883,6 +1044,7 @@ impl<'a> SoaStructure3dView<'a> {
             conf_counts: &[],
             cofactors: CofactorSubArenaView::empty(),
             polymer_gaps: PolymerGapSubArenaView::empty(),
+            assembly: AssemblySubArenaView::empty(),
             column_stats: None,
         }
     }
@@ -971,19 +1133,19 @@ impl<'a> SoaStructure3dView<'a> {
         };
 
         let stats_size = core::mem::size_of::<RawP3dColumnStats>();
-        let (cofactors, polymer_gaps, tail_offset) = Self::parse_optional_sub_arenas(
+        let sub_arenas = Self::parse_optional_sub_arenas(
             section_bytes,
             hdr,
             expected_num_chains,
             has_explicit_license_col,
             full_cofactor_validation,
         )?;
-        let tail_len = section_bytes.len().checked_sub(tail_offset)?;
+        let tail_len = section_bytes.len().checked_sub(sub_arenas.tail_offset)?;
         if !is_valid_soa_section4_tail_len(tail_len) {
             return None;
         }
         let column_stats = if tail_len == stats_size {
-            let stats_bytes = section_bytes.get(tail_offset..section_bytes.len())?;
+            let stats_bytes = section_bytes.get(sub_arenas.tail_offset..section_bytes.len())?;
             let raw_stats: &'a RawP3dColumnStats = bytemuck::try_from_bytes(stats_bytes).ok()?;
             Some(&raw_stats.stats)
         } else {
@@ -997,10 +1159,44 @@ impl<'a> SoaStructure3dView<'a> {
             has_explicit_license_col,
             resolution_hundredths,
             conf_counts,
-            cofactors,
-            polymer_gaps,
+            cofactors: sub_arenas.cofactors,
+            polymer_gaps: sub_arenas.polymer_gaps,
+            assembly: sub_arenas.assembly,
             column_stats,
         })
+    }
+
+    fn parse_assembly_sub_arena(
+        section_bytes: &'a [u8],
+        after_gap: usize,
+        expected_num_chains: usize,
+        full_sub_arena_validation: bool,
+    ) -> Option<(AssemblySubArenaView<'a>, usize)> {
+        let Some(magic_probe) = section_bytes.get(after_gap..after_gap.checked_add(8)?) else {
+            return Some((AssemblySubArenaView::empty(), after_gap));
+        };
+        if magic_probe != PV3D_ASSEMBLY_MAGIC {
+            return Some((AssemblySubArenaView::empty(), after_gap));
+        }
+        if !after_gap.is_multiple_of(64) {
+            return None;
+        }
+        let hdr_size = core::mem::size_of::<RawAssemblyOpSubArenaHeader>();
+        let hdr_end = after_gap.checked_add(hdr_size)?;
+        let asm_hdr: &RawAssemblyOpSubArenaHeader =
+            bytemuck::try_from_bytes(section_bytes.get(after_gap..hdr_end)?).ok()?;
+        let asm_len = usize::try_from(asm_hdr.padded_byte_len).ok()?;
+        if asm_len < hdr_size || !asm_len.is_multiple_of(64) {
+            return None;
+        }
+        let asm_end = after_gap.checked_add(asm_len)?;
+        let sub_slice = section_bytes.get(after_gap..asm_end)?;
+        let view = if full_sub_arena_validation {
+            AssemblySubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+        } else {
+            AssemblySubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+        };
+        Some((view, asm_end))
     }
 
     fn parse_optional_sub_arenas(
@@ -1009,7 +1205,7 @@ impl<'a> SoaStructure3dView<'a> {
         expected_num_chains: usize,
         has_explicit_license_col: bool,
         full_sub_arena_validation: bool,
-    ) -> Option<(CofactorSubArenaView<'a>, PolymerGapSubArenaView<'a>, usize)> {
+    ) -> Option<ParsedOptionalSubArenas<'a>> {
         let (cofactors, after_cofactor) = if hdr.cofactor_arena_offset != 0 {
             let cof_start = hdr.cofactor_arena_offset as usize;
             let cof_len = hdr.cofactor_index_byte_len as usize;
@@ -1037,7 +1233,7 @@ impl<'a> SoaStructure3dView<'a> {
             (CofactorSubArenaView::default(), base_end)
         };
 
-        let (polymer_gaps, tail_offset) = if hdr.gap_arena_offset != 0 {
+        let (polymer_gaps, after_gap) = if hdr.gap_arena_offset != 0 {
             let gap_start = hdr.gap_arena_offset as usize;
             if gap_start != after_cofactor || !gap_start.is_multiple_of(64) {
                 return None;
@@ -1062,7 +1258,19 @@ impl<'a> SoaStructure3dView<'a> {
             (PolymerGapSubArenaView::default(), after_cofactor)
         };
 
-        Some((cofactors, polymer_gaps, tail_offset))
+        let (assembly, tail_offset) = Self::parse_assembly_sub_arena(
+            section_bytes,
+            after_gap,
+            expected_num_chains,
+            full_sub_arena_validation,
+        )?;
+
+        Some(ParsedOptionalSubArenas {
+            cofactors,
+            polymer_gaps,
+            assembly,
+            tail_offset,
+        })
     }
 
     /// Returns the zero-copy persisted [`crate::column_stats::P3dColumnStats`] if present in
@@ -1071,6 +1279,35 @@ impl<'a> SoaStructure3dView<'a> {
     #[must_use]
     pub const fn column_stats(&self) -> Option<&'a crate::column_stats::P3dColumnStats> {
         self.column_stats
+    }
+
+    /// Returns `true` when Section 4 contains a `PV3DASM1` Biological Assembly 1 Sub-Arena.
+    #[inline]
+    #[must_use]
+    pub const fn has_assembly_sub_arena(&self) -> bool {
+        self.assembly.present
+    }
+
+    /// Returns the zero-copy [`AssemblySubArenaView`] for Section 4 (`PV3DASM1`).
+    #[inline]
+    #[must_use]
+    pub const fn assembly_sub_arena(&self) -> AssemblySubArenaView<'a> {
+        self.assembly
+    }
+
+    /// Returns the $O(1)$ per-chain [`RawChainAssemblyMeta`] for `chain_idx` (`None` when
+    /// `PV3DASM1` is absent or `chain_idx` is out of bounds).
+    #[inline]
+    #[must_use]
+    pub fn chain_assembly_meta(&self, chain_idx: usize) -> Option<RawChainAssemblyMeta> {
+        self.assembly.chain_meta(chain_idx)
+    }
+
+    /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for `chain_idx` (`&[]` when absent).
+    #[inline]
+    #[must_use]
+    pub fn assembly_ops_for_chain(&self, chain_idx: usize) -> &'a [RawAssemblyOp] {
+        self.assembly.ops_for_chain(chain_idx)
     }
 
     /// Returns `true` when Section 4 contains a `PV3DGAP1` Polymer Gap Sub-Arena.

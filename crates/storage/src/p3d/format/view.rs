@@ -11,9 +11,10 @@ use crate::format::{
 use crate::syncmer_index::SyncmerIndexView;
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::types::{
-    P3dChainId, P3dSectionKind, PV3D_SIDECAR_MAGIC, ProvenanceView, RawConformationEntry,
-    RawP3dChainEntry, STATE3DI_CHECKPOINT_STRIDE, SidecarHeader, SidecarKind, SoaStructure3dView,
-    StructureSource, expected_legacy_soa_structure3d_byte_len, expected_soa_structure3d_byte_len,
+    P3dChainId, P3dSectionKind, PV3D_SIDECAR_MAGIC, ProvenanceView, RawAssemblyOp,
+    RawChainAssemblyMeta, RawConformationEntry, RawP3dChainEntry, STATE3DI_CHECKPOINT_STRIDE,
+    SidecarHeader, SidecarKind, SoaStructure3dView, StructureSource,
+    expected_legacy_soa_structure3d_byte_len, expected_soa_structure3d_byte_len,
     is_valid_soa_section4_tail_len,
 };
 
@@ -79,7 +80,10 @@ impl<'a> P3dPinnedIndexView<'a> {
                     "Invalid P3D Section 4 (SoaStructure3dView) header, column offsets, or trailing stats length"
                 )
             })?;
-        if !soa_3d.has_cofactor_sub_arena() && !soa_3d.has_polymer_gap_sub_arena() {
+        if !soa_3d.has_cofactor_sub_arena()
+            && !soa_3d.has_polymer_gap_sub_arena()
+            && !soa_3d.has_assembly_sub_arena()
+        {
             let base_soa_len = if soa_3d.has_explicit_license_column() {
                 expected_soa_len
             } else {
@@ -628,6 +632,20 @@ impl<'a> P3dPinnedIndexView<'a> {
     #[must_use]
     pub fn chain_entry(&self, chain_id: P3dChainId) -> Option<&'a RawP3dChainEntry> {
         self.chains.get(chain_id.get() as usize)
+    }
+
+    /// Returns the $O(1)$ per-chain [`RawChainAssemblyMeta`] from `PV3DASM1` (`None` when absent).
+    #[inline]
+    #[must_use]
+    pub fn chain_assembly_meta(&self, chain_id: P3dChainId) -> Option<RawChainAssemblyMeta> {
+        self.soa_3d.chain_assembly_meta(chain_id.get() as usize)
+    }
+
+    /// Returns the $O(1)$ zero-copy slice of [`RawAssemblyOp`]s for `chain_id` from `PV3DASM1` (`&[]` when absent).
+    #[inline]
+    #[must_use]
+    pub fn assembly_ops_for_chain(&self, chain_id: P3dChainId) -> &'a [RawAssemblyOp] {
+        self.soa_3d.assembly_ops_for_chain(chain_id.get() as usize)
     }
 
     /// Resolves `chain_idx`'s 5-bit packed `State3Di` byte offset in `state3di_data` in $O(1)$ time

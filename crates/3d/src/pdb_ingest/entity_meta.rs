@@ -2,6 +2,9 @@
 //! (`pvault_3d::pdb_ingest::entity_meta`).
 
 use super::accumulator::SeqIdOrigin;
+use super::assembly::{
+    ParsedAssemblyGenRule, ParsedAssemblyOper, PendingKvAssemblyGen, PendingKvOperList,
+};
 use core::num::NonZeroU16;
 use pvault_core::types::{ExperimentalResolution, StructureSource, TaxId};
 use std::fmt::Write as _;
@@ -194,6 +197,10 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) entities: Vec<PerEntityExtractedMeta>,
     pub(super) struct_refs: Vec<StructRefExtractedMeta>,
     pub(super) chains: Vec<PerChainExtractedMeta>,
+    pub(super) assembly_opers: Vec<ParsedAssemblyOper>,
+    pub(super) assembly1_gen_rules: Vec<ParsedAssemblyGenRule>,
+    pub(super) pending_kv_oper: PendingKvOperList,
+    pub(super) pending_kv_assembly_gen: PendingKvAssemblyGen,
 }
 
 #[inline]
@@ -453,7 +460,39 @@ impl ExtractedStructureMeta {
             entities: Vec::new(),
             struct_refs: Vec::new(),
             chains: Vec::new(),
+            assembly_opers: Vec::new(),
+            assembly1_gen_rules: Vec::new(),
+            pending_kv_oper: PendingKvOperList::default(),
+            pending_kv_assembly_gen: PendingKvAssemblyGen::default(),
         })
+    }
+
+    pub(super) fn entity_id_for_strand(&self, chain_label: &str) -> Option<String> {
+        self.entities
+            .iter()
+            .find(|e| {
+                !e.entity_id.is_empty()
+                    && e.strand_ids
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(chain_label))
+            })
+            .map(|e| e.entity_id.clone())
+    }
+
+    pub(super) fn finalize_assembly_tables(
+        &self,
+    ) -> (Vec<ParsedAssemblyOper>, Vec<ParsedAssemblyGenRule>) {
+        let mut opers = self.assembly_opers.clone();
+        if let Some(kv_op) = self.pending_kv_oper.clone().into_oper()
+            && !opers.iter().any(|o| o.id == kv_op.id)
+        {
+            opers.push(kv_op);
+        }
+        let mut rules = self.assembly1_gen_rules.clone();
+        if let Some(kv_rule) = self.pending_kv_assembly_gen.clone().into_assembly1_rule() {
+            rules.push(kv_rule);
+        }
+        (opers, rules)
     }
 
     pub(super) fn resolve_identifiers(
