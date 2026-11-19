@@ -5,6 +5,7 @@ use super::accumulator::{
     BackboneAtomSlot, ChiAtomSlot, HetatmHeavyAtom, ResidueAccumulatorKey, ResidueAtomAccumulator,
     ResidueAtomHeader, SeqIdOrigin,
 };
+use super::assembly::{ChainAssemblyInputSnapshot, resolve_entry_assembly1_info};
 use super::entity_meta::{ChainRefAlignment, ExtractedStructureMeta};
 use super::{ParsedConformationModel, ParsedStructureChain};
 use crate::math::dist_sq;
@@ -19,6 +20,8 @@ pub(super) struct ChainModelBuilder {
     pub(super) chain_label: String,
     pub(super) model_num: u16,
     pub(super) sifts_accession: String,
+    pub(super) label_asym_ids: Vec<String>,
+    pub(super) entity_id: String,
     pub(super) accumulators: Vec<ResidueAtomAccumulator>,
     pub(super) index_by_key: HashMap<ResidueAccumulatorKey, usize>,
 }
@@ -26,6 +29,8 @@ pub(super) struct ChainModelBuilder {
 pub(super) struct FinalizedChainModel {
     pub(super) chain_label: String,
     pub(super) sifts_accession: String,
+    pub(super) label_asym_ids: Vec<String>,
+    pub(super) entity_id: String,
     pub(super) model: ParsedConformationModel,
     pub(super) bound_cofactors: Vec<CofactorCode>,
     pub(super) cofactor_contact_positions: Vec<u16>,
@@ -296,6 +301,8 @@ impl ChainModelBuilder {
         Some(FinalizedChainModel {
             chain_label: self.chain_label,
             sifts_accession: self.sifts_accession,
+            label_asym_ids: self.label_asym_ids,
+            entity_id: self.entity_id,
             model: ParsedConformationModel {
                 model_num: self.model_num,
                 residues,
@@ -339,6 +346,8 @@ pub(super) fn resolve_or_create_builder_idx(
         chain_label,
         model_num,
         sifts_accession: String::new(),
+        label_asym_ids: Vec::new(),
+        entity_id: String::new(),
         accumulators: Vec::with_capacity(256),
         index_by_key: HashMap::with_capacity(256),
     });
@@ -354,6 +363,8 @@ pub(super) fn group_builders_into_chains(
     struct ChainModelsAccum {
         chain_label: String,
         sifts_accession: String,
+        label_asym_ids: Vec<String>,
+        entity_id: String,
         models: Vec<ParsedConformationModel>,
         bound_cofactors: Vec<CofactorCode>,
         cofactor_contact_positions: Vec<u16>,
@@ -373,6 +384,14 @@ pub(super) fn group_builders_into_chains(
             if entry.sifts_accession.is_empty() && !fin.sifts_accession.is_empty() {
                 entry.sifts_accession = fin.sifts_accession;
             }
+            if entry.entity_id.is_empty() && !fin.entity_id.is_empty() {
+                entry.entity_id = fin.entity_id;
+            }
+            for la in fin.label_asym_ids {
+                if !entry.label_asym_ids.iter().any(|existing| existing == &la) {
+                    entry.label_asym_ids.push(la);
+                }
+            }
             // Only attach MODEL 2..M if residue count and sequence match MODEL 1
             if entry.models[0].residues == fin.model.residues {
                 entry.models.push(fin.model);
@@ -381,6 +400,8 @@ pub(super) fn group_builders_into_chains(
             models_by_chain.push(ChainModelsAccum {
                 chain_label: fin.chain_label,
                 sifts_accession: fin.sifts_accession,
+                label_asym_ids: fin.label_asym_ids,
+                entity_id: fin.entity_id,
                 models: vec![fin.model],
                 bound_cofactors: fin.bound_cofactors,
                 cofactor_contact_positions: fin.cofactor_contact_positions,
@@ -388,9 +409,28 @@ pub(super) fn group_builders_into_chains(
         }
     }
 
+    let (oper_list, gen_rules) = meta.finalize_assembly_tables();
+    let snapshots: Vec<ChainAssemblyInputSnapshot<'_>> = models_by_chain
+        .iter()
+        .map(|entry| {
+            let entity_id = if entry.entity_id.is_empty() {
+                meta.entity_id_for_strand(&entry.chain_label)
+            } else {
+                Some(entry.entity_id.clone())
+            };
+            ChainAssemblyInputSnapshot {
+                chain_label: &entry.chain_label,
+                entity_id,
+                label_asym_ids: entry.label_asym_ids.clone(),
+                residues: &entry.models[0].residues,
+            }
+        })
+        .collect();
+    let assembly_infos = resolve_entry_assembly1_info(&snapshots, &oper_list, &gen_rules);
+
     let num_chains = models_by_chain.len();
     let mut out = Vec::with_capacity(num_chains);
-    for entry in models_by_chain {
+    for (entry, assembly1) in models_by_chain.into_iter().zip(assembly_infos) {
         let chain_meta_owned = meta.resolve_for_chain(&entry.chain_label, &entry.sifts_accession);
         let chain_meta = chain_meta_owned.as_ref().unwrap_or(meta);
         let description = chain_meta.format_description();
@@ -414,6 +454,7 @@ pub(super) fn group_builders_into_chains(
             bound_cofactors: entry.bound_cofactors,
             cofactor_contact_positions: entry.cofactor_contact_positions,
             full_chain_len: chain_meta.full_chain_len,
+            assembly1,
         });
     }
     out

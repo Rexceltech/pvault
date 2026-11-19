@@ -10,6 +10,7 @@
 
 mod accumulator;
 mod ascii;
+pub mod assembly;
 mod chain_builder;
 mod entity_meta;
 pub mod mmcif;
@@ -29,6 +30,10 @@ pub use crate::pdb_residues::{
 pub use accumulator::{
     BackboneAtomSlot, ChiAtomSlot, HetatmHeavyAtom, ResidueAtomAccumulator, SeqIdOrigin,
     is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes,
+};
+pub use assembly::{
+    ExpandedOperExpression, ParsedAssemblyGenRule, ParsedAssemblyOper, ParsedChainAssembly1Info,
+    Se3Transform, compute_ca_bounding_sphere, expand_oper_expression, fit_rigid_se3_kabsch,
 };
 pub use entity_meta::{AlphaFoldFragmentId, parse_alphafold_identifier};
 pub use mmcif::*;
@@ -233,6 +238,8 @@ pub struct ParsedStructureChain {
     pub cofactor_contact_positions: Vec<u16>,
     /// Canonical full polymer residue count from `_entity_poly.pdbx_seq_one_letter_code_can` / `SEQRES` (`0` when absent).
     pub full_chain_len: u32,
+    /// Biological Assembly 1 symmetry operators, entity stoichiometry, and `label_asym_id` metadata (`PV3DASM1`).
+    pub assembly1: ParsedChainAssembly1Info,
 }
 
 /// Auto-detects [`StructureInputFormat`] (`mmCIF` vs `LegacyPdb`) and parses all polypeptide chains

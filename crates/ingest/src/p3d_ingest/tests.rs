@@ -674,3 +674,599 @@ fn test_rm120_end_to_end_ingest_chi_slab_nmr_elision_filtering_slice_and_export(
             < reader.chain_priority_key(afdb.chain_id, Some(3))
     );
 }
+
+fn synthetic_backbone_cif_atoms(
+    residues: &[&str],
+    label_asym: &str,
+    auth_asym: &str,
+    entity_id: &str,
+    serial_start: &mut usize,
+    xform: impl Fn([f64; 3]) -> [f64; 3],
+) -> String {
+    use std::fmt::Write as _;
+    let base: [([f64; 3], [f64; 3], [f64; 3]); 4] = [
+        ([0.0, 0.0, 0.0], [1.458, 0.0, 0.0], [2.009, 1.420, 0.0]),
+        (
+            [3.330, 1.540, 0.0],
+            [3.980, 2.840, 0.0],
+            [5.490, 2.710, 0.0],
+        ),
+        (
+            [6.120, 3.850, 0.2],
+            [7.570, 3.890, 0.3],
+            [8.150, 5.280, 0.5],
+        ),
+        (
+            [9.450, 5.420, 0.7],
+            [10.120, 6.700, 0.9],
+            [11.610, 6.550, 1.1],
+        ),
+    ];
+    let mut out = String::new();
+    for (r_idx, &comp) in residues.iter().enumerate() {
+        let (n0, ca0, c0) = base[r_idx % base.len()];
+        let shift = (r_idx / base.len()) as f64 * 12.0;
+        let pts = [
+            ("N", "N", [n0[0] + shift, n0[1], n0[2]]),
+            ("C", "CA", [ca0[0] + shift, ca0[1], ca0[2]]),
+            ("C", "C", [c0[0] + shift, c0[1], c0[2]]),
+        ];
+        for (elem, atom, p0) in pts {
+            let p = xform(p0);
+            *serial_start += 1;
+            let _ = writeln!(
+                out,
+                "ATOM {} {elem} {atom} . {comp} {label_asym} {entity_id} {} ? {:.4} {:.4} {:.4} 20.0 {auth_asym} 1",
+                *serial_start,
+                r_idx + 1,
+                p[0],
+                p[1],
+                p[2]
+            );
+        }
+    }
+    out
+}
+
+const MMCIF_ATOM_SITE_HDR: &str = "loop_\n\
+_atom_site.group_PDB\n\
+_atom_site.id\n\
+_atom_site.type_symbol\n\
+_atom_site.label_atom_id\n\
+_atom_site.label_alt_id\n\
+_atom_site.label_comp_id\n\
+_atom_site.label_asym_id\n\
+_atom_site.label_entity_id\n\
+_atom_site.label_seq_id\n\
+_atom_site.pdbx_PDB_ins_code\n\
+_atom_site.Cartn_x\n\
+_atom_site.Cartn_y\n\
+_atom_site.Cartn_z\n\
+_atom_site.B_iso_or_equiv\n\
+_atom_site.auth_asym_id\n\
+_atom_site.pdbx_PDB_model_num\n";
+
+const MMCIF_OPER_LIST_HDR: &str = "loop_\n\
+_pdbx_struct_oper_list.id\n\
+_pdbx_struct_oper_list.matrix[1][1]\n\
+_pdbx_struct_oper_list.matrix[1][2]\n\
+_pdbx_struct_oper_list.matrix[1][3]\n\
+_pdbx_struct_oper_list.vector[1]\n\
+_pdbx_struct_oper_list.matrix[2][1]\n\
+_pdbx_struct_oper_list.matrix[2][2]\n\
+_pdbx_struct_oper_list.matrix[2][3]\n\
+_pdbx_struct_oper_list.vector[2]\n\
+_pdbx_struct_oper_list.matrix[3][1]\n\
+_pdbx_struct_oper_list.matrix[3][2]\n\
+_pdbx_struct_oper_list.matrix[3][3]\n\
+_pdbx_struct_oper_list.vector[3]\n";
+
+const MMCIF_ASM_GEN_HDR: &str = "loop_\n\
+_pdbx_struct_assembly_gen.assembly_id\n\
+_pdbx_struct_assembly_gen.oper_expression\n\
+_pdbx_struct_assembly_gen.asym_id_list\n";
+
+fn max_ca_diff(a: &[[f32; 3]], b: &[[f32; 3]]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(p, q)| {
+            let dx = p[0] - q[0];
+            let dy = p[1] - q[1];
+            let dz = p[2] - q[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .fold(0.0f32, f32::max)
+}
+
+fn load_ca_coords(
+    reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    cid: P3dChainId,
+) -> Vec<[f32; 3]> {
+    let loaded = reader.load_chain(cid).expect("load_chain");
+    loaded
+        .ensemble
+        .state0
+        .reconstruct_full(&loaded.residues)
+        .expect("reconstruct")
+        .into_iter()
+        .map(|bb| bb.ca)
+        .collect()
+}
+
+fn resolve_cid(
+    reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    selector: &str,
+) -> P3dChainId {
+    reader
+        .resolve_and_load_chain_by_selector(selector)
+        .expect("resolve selector")
+        .chain_id
+}
+
+fn write_synthetic_assembly_shards_part1(shard1_dir: &Path) {
+    let seq_asu = ["ALA", "GLY", "SER", "VAL"];
+    let seq_bio = ["LEU", "ILE", "PRO", "THR"];
+    let seq_mon = ["ASP", "GLU", "LYS", "ARG"];
+    let seq_swp = ["PHE", "TYR", "TRP", "HIS"];
+
+    let mut s = 0usize;
+    let asu_a = synthetic_backbone_cif_atoms(&seq_asu, "A", "A", "1", &mut s, |p| p);
+    let asu_b = synthetic_backbone_cif_atoms(&seq_asu, "B", "B", "1", &mut s, |p| {
+        [-p[0] + 20.0, -p[1], p[2]]
+    });
+    fs::write(
+        shard1_dir.join("1asu.cif"),
+        format!(
+            "data_1ASU\n_entry.id 1ASU\n{MMCIF_OPER_LIST_HDR}1 1 0 0 0 0 1 0 0 0 0 1 0\n{MMCIF_ASM_GEN_HDR}1 1 A,B\n{MMCIF_ATOM_SITE_HDR}{asu_a}{asu_b}"
+        ),
+    )
+    .unwrap();
+
+    s = 0;
+    let bio_a = synthetic_backbone_cif_atoms(&seq_bio, "A", "A", "1", &mut s, |p| p);
+    fs::write(
+        shard1_dir.join("1bio.cif"),
+        format!(
+            "data_1BIO\n_entry.id 1BIO\n{MMCIF_OPER_LIST_HDR}1 1 0 0 0 0 1 0 0 0 0 1 0\n2 -1 0 0 30 0 -1 0 0 0 0 1 0\n{MMCIF_ASM_GEN_HDR}1 (1,2) A\n{MMCIF_ATOM_SITE_HDR}{bio_a}"
+        ),
+    )
+    .unwrap();
+
+    s = 0;
+    let mon_a = synthetic_backbone_cif_atoms(&seq_mon, "A", "A", "1", &mut s, |p| p);
+    let mon_b = synthetic_backbone_cif_atoms(&seq_mon, "B", "B", "1", &mut s, |p| {
+        [p[0] + 25.0, p[1], p[2]]
+    });
+    fs::write(
+        shard1_dir.join("1mon.cif"),
+        format!(
+            "data_1MON\n_entry.id 1MON\n{MMCIF_OPER_LIST_HDR}1 1 0 0 0 0 1 0 0 0 0 1 0\n{MMCIF_ASM_GEN_HDR}1 1 A\n{MMCIF_ATOM_SITE_HDR}{mon_a}{mon_b}"
+        ),
+    )
+    .unwrap();
+
+    s = 0;
+    let swp_a = synthetic_backbone_cif_atoms(&seq_swp, "A", "A", "1", &mut s, |p| p);
+    let swp_b = synthetic_backbone_cif_atoms(&seq_swp, "B", "B", "1", &mut s, |p| {
+        if p[0] > 7.0 {
+            [p[0] + 20.0, p[1] + 15.0, p[2] - 12.0]
+        } else {
+            [p[0] + 20.0, p[1], p[2]]
+        }
+    });
+    fs::write(
+        shard1_dir.join("1swp.cif"),
+        format!(
+            "data_1SWP\n_entry.id 1SWP\n{MMCIF_OPER_LIST_HDR}1 1 0 0 0 0 1 0 0 0 0 1 0\n{MMCIF_ASM_GEN_HDR}1 1 A,B\n{MMCIF_ATOM_SITE_HDR}{swp_a}{swp_b}"
+        ),
+    )
+    .unwrap();
+}
+
+fn write_synthetic_assembly_shards_part2(shard1_dir: &Path, shard2_dir: &Path) {
+    let seq_tet = ["ASN", "GLN", "CYS", "MET"];
+    let seq_cmp = ["ALA", "LEU", "ASP", "PHE"];
+    let seq_pf = ["GLY", "ILE", "GLU", "TYR"];
+    let seq_s2 = ["SER", "PRO", "LYS", "TRP"];
+
+    let mut s = 0usize;
+    let tet_a = synthetic_backbone_cif_atoms(&seq_tet, "A", "A", "1", &mut s, |p| p);
+    fs::write(
+        shard1_dir.join("1tet.cif"),
+        format!(
+            "data_1TET\n_entry.id 1TET\n{MMCIF_OPER_LIST_HDR}\
+1 1 0 0 0 0 1 0 0 0 0 1 0\n\
+2 -1 0 0 0 0 -1 0 0 0 0 1 0\n\
+3 1 0 0 0 0 1 0 0 0 0 1 0\n\
+4 1 0 0 0 0 1 0 0 0 0 1 40\n\
+{MMCIF_ASM_GEN_HDR}1 (1,2)(3,4) A\n{MMCIF_ATOM_SITE_HDR}{tet_a}"
+        ),
+    )
+    .unwrap();
+
+    s = 0;
+    let cmp_a = synthetic_backbone_cif_atoms(&seq_cmp, "A", "A", "1", &mut s, |p| p);
+    let cmp_b = synthetic_backbone_cif_atoms(&seq_cmp, "B", "B", "1", &mut s, |p| {
+        [p[0] + 15.0, p[1], p[2]]
+    });
+    fs::write(
+        shard1_dir.join("1cmp.cif"),
+        format!(
+            "data_1CMP\n_entry.id 1CMP\n{MMCIF_OPER_LIST_HDR}\
+1 1 0 0 0 0 1 0 0 0 0 1 0\n\
+2 1 0 0 0 0 1 0 25 0 0 1 0\n\
+{MMCIF_ASM_GEN_HDR}1 1 A\n1 (1,2) B\n{MMCIF_ATOM_SITE_HDR}{cmp_a}{cmp_b}"
+        ),
+    )
+    .unwrap();
+
+    s = 0;
+    let pf_a = synthetic_backbone_cif_atoms(&seq_pf, "A", "A", "1", &mut s, |p| p);
+    fs::write(
+        shard1_dir.join("1pfr.cif"),
+        format!(
+            "data_1PFR\n_entry.id 1PFR\n{MMCIF_OPER_LIST_HDR}\
+P 1 0 0 500 0 1 0 0 0 0 1 0\n\
+1 1 0 0 0 0 1 0 0 0 0 1 0\n\
+2 -1 0 0 20 0 -1 0 0 0 0 1 0\n\
+{MMCIF_ASM_GEN_HDR}1 (P)(1,2) A\n{MMCIF_ATOM_SITE_HDR}{pf_a}"
+        ),
+    )
+    .unwrap();
+
+    s = 0;
+    let s2_a = synthetic_backbone_cif_atoms(&seq_s2, "A", "A", "1", &mut s, |p| p);
+    fs::write(
+        shard2_dir.join("2shd.cif"),
+        format!("data_2SHD\n_entry.id 2SHD\n{MMCIF_ATOM_SITE_HDR}{s2_a}"),
+    )
+    .unwrap();
+}
+
+fn verify_merged_homomer_and_swapped_entries(
+    reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+) {
+    use pvault_core::types::{
+        ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, apply_se3_transform_coords,
+    };
+
+    let cid_asu = resolve_cid(reader, "1ASU_A");
+    assert!(reader.resolve_and_load_chain_by_selector("1ASU_B").is_err());
+    let meta_asu = reader.chain_assembly_meta(cid_asu).unwrap();
+    assert!(meta_asu.has_assembly1_meta() && meta_asu.in_assembly1());
+    assert_eq!(meta_asu.assembly1_homomer_copies, 2);
+    assert_eq!(meta_asu.assembly1_total_chains, 2);
+    let ops_asu = reader.assembly_ops_for_chain(cid_asu);
+    assert_eq!(ops_asu.len(), 1);
+    assert_eq!(ops_asu[0].source_chain_id, cid_asu.get());
+    assert_ne!(
+        ops_asu[0].flags & (ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_ASU_IDENTICAL),
+        0
+    );
+    let ca_asu = load_ca_coords(reader, cid_asu);
+    let mut mate_asu = Vec::new();
+    apply_se3_transform_coords(&ca_asu, &ops_asu[0], &mut mate_asu);
+    let expected_asu_b: Vec<[f32; 3]> =
+        ca_asu.iter().map(|p| [-p[0] + 20.0, -p[1], p[2]]).collect();
+    assert!(max_ca_diff(&mate_asu, &expected_asu_b) < 0.05);
+
+    let cid_bio = resolve_cid(reader, "1BIO_A");
+    let meta_bio = reader.chain_assembly_meta(cid_bio).unwrap();
+    assert_eq!(meta_bio.assembly1_homomer_copies, 2);
+    assert_eq!(meta_bio.assembly1_total_chains, 2);
+    let ops_bio = reader.assembly_ops_for_chain(cid_bio);
+    assert_eq!(ops_bio.len(), 1);
+    let ca_bio = load_ca_coords(reader, cid_bio);
+    let mut mate_bio = Vec::new();
+    apply_se3_transform_coords(&ca_bio, &ops_bio[0], &mut mate_bio);
+    let expected_bio2: Vec<[f32; 3]> = ca_bio.iter().map(|p| [-p[0] + 30.0, -p[1], p[2]]).collect();
+    assert!(max_ca_diff(&mate_bio, &expected_bio2) < 0.05);
+
+    let cid_mon = resolve_cid(reader, "1MON_A");
+    let meta_mon = reader.chain_assembly_meta(cid_mon).unwrap();
+    assert!(meta_mon.has_assembly1_meta() && meta_mon.in_assembly1());
+    assert_eq!(meta_mon.assembly1_homomer_copies, 1);
+    assert_eq!(meta_mon.assembly1_total_chains, 1);
+    assert!(reader.assembly_ops_for_chain(cid_mon).is_empty());
+
+    let cid_swp_a = resolve_cid(reader, "1SWP_A");
+    let cid_swp_b = resolve_cid(reader, "1SWP_B");
+    assert_ne!(cid_swp_a, cid_swp_b);
+    let ops_swp_a = reader.assembly_ops_for_chain(cid_swp_a);
+    let ops_swp_b = reader.assembly_ops_for_chain(cid_swp_b);
+    assert_eq!(ops_swp_a.len(), 1);
+    assert_eq!(ops_swp_b.len(), 1);
+    assert_eq!(ops_swp_a[0].source_chain_id, cid_swp_b.get());
+    assert_eq!(ops_swp_b[0].source_chain_id, cid_swp_a.get());
+}
+
+fn verify_merged_tetramer_and_pullback_entries(
+    reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+) {
+    use pvault_core::types::apply_se3_transform_coords;
+
+    let cid_tet = resolve_cid(reader, "1TET_A");
+    let meta_tet = reader.chain_assembly_meta(cid_tet).unwrap();
+    assert_eq!(meta_tet.assembly1_homomer_copies, 4);
+    assert_eq!(meta_tet.assembly1_total_chains, 4);
+    let ops_tet = reader.assembly_ops_for_chain(cid_tet);
+    assert_eq!(ops_tet.len(), 3);
+    let ca_tet = load_ca_coords(reader, cid_tet);
+    let mut mate_tet = Vec::new();
+    let expected_2x4: Vec<[f32; 3]> = ca_tet.iter().map(|p| [-p[0], -p[1], p[2] + 40.0]).collect();
+    assert!(
+        ops_tet.iter().any(|op| {
+            apply_se3_transform_coords(&ca_tet, op, &mut mate_tet);
+            max_ca_diff(&mate_tet, &expected_2x4) < 0.05
+        }),
+        "Expected composed T_2 ∘ T_4 mate in 1TET"
+    );
+
+    let cid_cmp = resolve_cid(reader, "1CMP_A");
+    let meta_cmp = reader.chain_assembly_meta(cid_cmp).unwrap();
+    assert_eq!(meta_cmp.assembly1_homomer_copies, 3);
+    assert_eq!(meta_cmp.assembly1_total_chains, 3);
+    let ops_cmp = reader.assembly_ops_for_chain(cid_cmp);
+    assert_eq!(ops_cmp.len(), 2);
+    let ca_cmp = load_ca_coords(reader, cid_cmp);
+    let mut mate_cmp = Vec::new();
+    let expected_b2: Vec<[f32; 3]> = ca_cmp
+        .iter()
+        .map(|p| [p[0] + 15.0, p[1] + 25.0, p[2]])
+        .collect();
+    assert!(
+        ops_cmp.iter().any(|op| {
+            apply_se3_transform_coords(&ca_cmp, op, &mut mate_cmp);
+            max_ca_diff(&mate_cmp, &expected_b2) < 0.05
+        }),
+        "Expected composed T_bio ∘ T_kabsch mate on 1CMP_A"
+    );
+
+    let cid_pfr = resolve_cid(reader, "1PFR_A");
+    let ops_pfr = reader.assembly_ops_for_chain(cid_pfr);
+    assert_eq!(ops_pfr.len(), 1);
+    let ca_pfr = load_ca_coords(reader, cid_pfr);
+    let mut mate_pfr = Vec::new();
+    apply_se3_transform_coords(&ca_pfr, &ops_pfr[0], &mut mate_pfr);
+    let expected_pfr2: Vec<[f32; 3]> = ca_pfr.iter().map(|p| [-p[0] + 20.0, -p[1], p[2]]).collect();
+    assert!(max_ca_diff(&mate_pfr, &expected_pfr2) < 0.05);
+}
+
+#[test]
+fn test_p3d_v4_e2e_assemblies_and_merge3d_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let shard1_dir = dir.path().join("shard1");
+    let shard2_dir = dir.path().join("shard2");
+    fs::create_dir_all(&shard1_dir).unwrap();
+    fs::create_dir_all(&shard2_dir).unwrap();
+    write_synthetic_assembly_shards_part1(&shard1_dir);
+    write_synthetic_assembly_shards_part2(&shard1_dir, &shard2_dir);
+
+    let shard1_p3d = dir.path().join("shard1.p3d");
+    let shard2_p3d = dir.path().join("shard2.p3d");
+    let merged_p3d = dir.path().join("merged.p3d");
+    ingest_3d_path(&shard1_dir, &shard1_p3d, &P3dIngestOptions::default()).unwrap();
+    ingest_3d_path(&shard2_dir, &shard2_p3d, &P3dIngestOptions::default()).unwrap();
+    merge_p3d_vaults(
+        &[shard1_p3d, shard2_p3d],
+        &merged_p3d,
+        &P3dIngestOptions::default(),
+    )
+    .unwrap();
+
+    let reader = StructureVaultReader::open_path(&merged_p3d).unwrap();
+    assert!(reader.index_view().soa_3d().has_assembly_sub_arena());
+    verify_merged_homomer_and_swapped_entries(&reader);
+    verify_merged_tetramer_and_pullback_entries(&reader);
+}
+
+#[test]
+fn test_p3d_v4_shift_invariance_and_chain_filter_stoichiometry() {
+    let seq = ["ALA", "GLY", "SER", "VAL"];
+    let mut s = 0usize;
+    let a0 = synthetic_backbone_cif_atoms(&seq, "A", "A", "1", &mut s, |p| p);
+    let b0 =
+        synthetic_backbone_cif_atoms(&seq, "B", "B", "1", &mut s, |p| [p[0] + 18.0, p[1], p[2]]);
+    let cif_origin = format!(
+        "data_1ORI\n_entry.id 1ORI\n{MMCIF_OPER_LIST_HDR}1 1 0 0 0 0 1 0 0 0 0 1 0\n{MMCIF_ASM_GEN_HDR}1 1 A,B\n{MMCIF_ATOM_SITE_HDR}{a0}{b0}"
+    );
+    s = 0;
+    let a1 = synthetic_backbone_cif_atoms(&seq, "A", "A", "1", &mut s, |p| {
+        [p[0] + 1000.0, p[1] + 1000.0, p[2] + 1000.0]
+    });
+    let b1 = synthetic_backbone_cif_atoms(&seq, "B", "B", "1", &mut s, |p| {
+        [p[0] + 1018.0, p[1] + 1000.0, p[2] + 1000.0]
+    });
+    let cif_shifted = format!(
+        "data_1SHF\n_entry.id 1SHF\n{MMCIF_OPER_LIST_HDR}1 1 0 0 0 0 1 0 0 0 0 1 0\n{MMCIF_ASM_GEN_HDR}1 1 A,B\n{MMCIF_ATOM_SITE_HDR}{a1}{b1}"
+    );
+    let dec_ori = decode_structure_entry(
+        &RawArchiveEntry {
+            name: "1ori.cif".to_owned(),
+            payload: cif_origin.as_bytes().to_vec(),
+        },
+        false,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let dec_shf = decode_structure_entry(
+        &RawArchiveEntry {
+            name: "1shf.cif".to_owned(),
+            payload: cif_shifted.as_bytes().to_vec(),
+        },
+        false,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(dec_ori.chains[0].0.common.assembly_ops.len(), 1);
+    assert_eq!(dec_shf.chains[0].0.common.assembly_ops.len(), 1);
+    assert!(
+        (dec_shf.chains[0].0.common.assembly_ops[0].trans[0] - 18.0).abs() < 0.05,
+        "Shifted +1000 A homodimer must recover exact 18 A translation without self-duplicate"
+    );
+
+    let dec_filt = decode_structure_entry(
+        &RawArchiveEntry {
+            name: "1ori.cif".to_owned(),
+            payload: cif_origin.as_bytes().to_vec(),
+        },
+        false,
+        None,
+        None,
+        Some('A'),
+    )
+    .unwrap();
+    assert_eq!(dec_filt.chains.len(), 1);
+    assert_eq!(
+        dec_filt.chains[0]
+            .0
+            .common
+            .assembly_meta
+            .assembly1_homomer_copies,
+        2
+    );
+    assert_eq!(
+        dec_filt.chains[0]
+            .0
+            .common
+            .assembly_meta
+            .assembly1_total_chains,
+        2
+    );
+}
+
+#[test]
+fn test_p3d_v4_proximity_truncation_and_unannotated_cap() {
+    use pvault_core::types::MAX_ASSEMBLY1_OPS_PER_CHAIN;
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let seq = ["ALA", "GLY", "SER", "VAL"];
+    let mut s = 0usize;
+    let a0 = synthetic_backbone_cif_atoms(&seq, "A", "A", "1", &mut s, |p| p);
+
+    // Single-expression >64-op assembly `(1-80)`: op 80 is closest (5 A away), ops 2..79 are far
+    let mut opers_80 = String::from(MMCIF_OPER_LIST_HDR);
+    let _ = writeln!(opers_80, "1 1 0 0 0 0 1 0 0 0 0 1 0");
+    for k in 2..=79u32 {
+        let _ = writeln!(opers_80, "{k} 1 0 0 {} 0 1 0 0 0 0 1 0", k * 20);
+    }
+    let _ = writeln!(opers_80, "80 1 0 0 5 0 1 0 0 0 0 1 0");
+    let cif_80 = format!(
+        "data_1BIG\n_entry.id 1BIG\n{opers_80}{MMCIF_ASM_GEN_HDR}1 (1-80) A\n{MMCIF_ATOM_SITE_HDR}{a0}"
+    );
+    let dec_80 = decode_structure_entry(
+        &RawArchiveEntry {
+            name: "1big.cif".to_owned(),
+            payload: cif_80.as_bytes().to_vec(),
+        },
+        false,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let c80 = &dec_80.chains[0].0.common;
+    assert_eq!(c80.assembly_meta.assembly1_homomer_copies, 80);
+    assert_eq!(c80.assembly_meta.assembly1_total_chains, 80);
+    assert!(c80.assembly_meta.ops_truncated());
+    assert_eq!(c80.assembly_ops.len(), MAX_ASSEMBLY1_OPS_PER_CHAIN);
+    assert!((c80.assembly_ops[0].trans[0] - 5.0).abs() < 1e-3);
+
+    // Unannotated entry with 70 identical ASU chains (last chain closest at +6 A) -> capped at 64 + finish() succeeds
+    let mut unann_atoms = String::new();
+    s = 0;
+    unann_atoms.push_str(&synthetic_backbone_cif_atoms(
+        &seq,
+        "C0",
+        "C0",
+        "1",
+        &mut s,
+        |p| p,
+    ));
+    for k in 1..69usize {
+        let lbl = format!("C{k}");
+        let shift = (k as f64) * 30.0 + 100.0;
+        unann_atoms.push_str(&synthetic_backbone_cif_atoms(
+            &seq,
+            &lbl,
+            &lbl,
+            "1",
+            &mut s,
+            |p| [p[0] + shift, p[1], p[2]],
+        ));
+    }
+    unann_atoms.push_str(&synthetic_backbone_cif_atoms(
+        &seq,
+        "C69",
+        "C69",
+        "1",
+        &mut s,
+        |p| [p[0] + 6.0, p[1], p[2]],
+    ));
+    let unann_path = dir.path().join("1una.cif");
+    fs::write(
+        &unann_path,
+        format!("data_1UNA\n_entry.id 1UNA\n{MMCIF_ATOM_SITE_HDR}{unann_atoms}"),
+    )
+    .unwrap();
+    let unann_p3d = dir.path().join("unann.p3d");
+    ingest_3d_path(&unann_path, &unann_p3d, &P3dIngestOptions::default()).unwrap();
+    let unann_reader = StructureVaultReader::open_path(&unann_p3d).unwrap();
+    let cid_una = P3dChainId::new(0).unwrap();
+    assert!(
+        unann_reader
+            .chain_assembly_meta(cid_una)
+            .unwrap()
+            .ops_truncated()
+    );
+    let una_ops = unann_reader.assembly_ops_for_chain(cid_una);
+    assert_eq!(una_ops.len(), MAX_ASSEMBLY1_OPS_PER_CHAIN);
+    assert!((una_ops[0].trans[0] - 6.0).abs() < 0.05);
+}
+
+#[test]
+fn test_p3d_v4_zero_pack_and_p1d_growth_for_dedup_homodimer() {
+    let dir = tempfile::tempdir().unwrap();
+    let seq = ["ALA", "GLY", "SER", "VAL"];
+    let mut s = 0usize;
+    let a0 = synthetic_backbone_cif_atoms(&seq, "A", "A", "1", &mut s, |p| p);
+    let b0 =
+        synthetic_backbone_cif_atoms(&seq, "B", "B", "1", &mut s, |p| [p[0] + 18.0, p[1], p[2]]);
+
+    // Zero byte growth in .p3d.pack and .p3d.p1d for identical-ASU homodimer vs monomer
+    let mono_cif = dir.path().join("mono_only.cif");
+    let dimer_cif = dir.path().join("dimer_dedup.cif");
+    fs::write(
+        &mono_cif,
+        format!("data_1TST\n_entry.id 1TST\n{MMCIF_ATOM_SITE_HDR}{a0}"),
+    )
+    .unwrap();
+    fs::write(
+        &dimer_cif,
+        format!(
+            "data_1TST\n_entry.id 1TST\n{MMCIF_OPER_LIST_HDR}1 1 0 0 0 0 1 0 0 0 0 1 0\n{MMCIF_ASM_GEN_HDR}1 1 A,B\n{MMCIF_ATOM_SITE_HDR}{a0}{b0}"
+        ),
+    )
+    .unwrap();
+    let mono_p3d = dir.path().join("mono.p3d");
+    let dimer_p3d = dir.path().join("dimer.p3d");
+    ingest_3d_path(&mono_cif, &mono_p3d, &P3dIngestOptions::default()).unwrap();
+    ingest_3d_path(&dimer_cif, &dimer_p3d, &P3dIngestOptions::default()).unwrap();
+    let mono_q = p3d_companion_quartet_paths(&mono_p3d);
+    let dimer_q = p3d_companion_quartet_paths(&dimer_p3d);
+    assert_eq!(
+        fs::metadata(&mono_q[1]).unwrap().len(),
+        fs::metadata(&dimer_q[1]).unwrap().len(),
+        "PV3DASM1 must add 0 B to .p3d.pack"
+    );
+    assert_eq!(
+        fs::metadata(&mono_q[2]).unwrap().len(),
+        fs::metadata(&dimer_q[2]).unwrap().len(),
+        "PV3DASM1 must add 0 B to .p3d.p1d"
+    );
+}

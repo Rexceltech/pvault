@@ -8,6 +8,7 @@ use super::accumulator::{
     normalize_alt_loc_byte,
 };
 use super::ascii::{parse_f32_fast_bytes, parse_i32_fast_bytes, parse_u16_fast_bytes};
+use super::assembly::{ParsedAssemblyGenRule, ParsedAssemblyOper, Se3Transform};
 use super::chain_builder::{
     ChainModelBuilder, group_builders_into_chains, resolve_or_create_builder_idx,
 };
@@ -40,6 +41,8 @@ struct MmcifAtomSiteColumns {
     alt_id: Option<u8>,
     comp_id: Option<u8>,
     asym_id: Option<u8>,
+    label_asym_id: Option<u8>,
+    label_entity_id: Option<u8>,
     label_seq_id: Option<u8>,
     auth_seq_id: Option<u8>,
     ins_code: Option<u8>,
@@ -88,6 +91,8 @@ impl MmcifAtomSiteColumns {
             alt_id: None,
             comp_id: None,
             asym_id: None,
+            label_asym_id: None,
+            label_entity_id: None,
             label_seq_id: None,
             auth_seq_id: None,
             ins_code: None,
@@ -121,9 +126,13 @@ impl MmcifAtomSiteColumns {
                     cols.comp_id = Some(idx);
                 }
                 "_atom_site.auth_asym_id" => cols.asym_id = Some(idx),
-                "_atom_site.label_asym_id" if cols.asym_id.is_none() => {
-                    cols.asym_id = Some(idx);
+                "_atom_site.label_asym_id" => {
+                    cols.label_asym_id = Some(idx);
+                    if cols.asym_id.is_none() {
+                        cols.asym_id = Some(idx);
+                    }
                 }
+                "_atom_site.label_entity_id" => cols.label_entity_id = Some(idx),
                 "_atom_site.label_seq_id" => cols.label_seq_id = Some(idx),
                 "_atom_site.auth_seq_id" => cols.auth_seq_id = Some(idx),
                 "_atom_site.pdbx_PDB_ins_code" => cols.ins_code = Some(idx),
@@ -157,7 +166,11 @@ impl MmcifAtomSiteColumns {
             .max_col_xyz_b
             .max(cols.asym_id.unwrap_or(0))
             .max(cols.model_num.unwrap_or(0));
-        cols.max_col_with_sifts = cols.max_col_base.max(cols.sifts_acc.unwrap_or(0));
+        cols.max_col_with_sifts = cols
+            .max_col_base
+            .max(cols.sifts_acc.unwrap_or(0))
+            .max(cols.label_asym_id.unwrap_or(0))
+            .max(cols.label_entity_id.unwrap_or(0));
         cols.is_valid().then_some(cols)
     }
 }
@@ -631,6 +644,45 @@ fn resolve_mmcif_row_residue<'a>(
 }
 
 #[inline]
+fn capture_chain_atom_metadata(
+    cols: &MmcifAtomSiteColumns,
+    tokens: &[&[u8]],
+    need_sifts: bool,
+    builder: &mut ChainModelBuilder,
+    meta: &mut ExtractedStructureMeta,
+) {
+    if need_sifts
+        && let Some(s_val) = MmcifAtomSiteColumns::tok(cols.sifts_acc, tokens)
+        && let Some(cleaned) = clean_mmcif_val_bytes(s_val)
+        && let Ok(s_str) = std::str::from_utf8(cleaned)
+    {
+        if builder.sifts_accession.is_empty() {
+            s_str.clone_into(&mut builder.sifts_accession);
+        }
+        if meta.db_accession.is_empty() {
+            s_str.clone_into(&mut meta.db_accession);
+        }
+    }
+    if let Some(la_tok) = MmcifAtomSiteColumns::tok(cols.label_asym_id, tokens)
+        && let Some(cleaned) = clean_mmcif_val_bytes(la_tok)
+        && !builder
+            .label_asym_ids
+            .iter()
+            .any(|existing| existing.as_bytes() == cleaned)
+        && let Ok(la_str) = std::str::from_utf8(cleaned)
+    {
+        builder.label_asym_ids.push(la_str.to_owned());
+    }
+    if builder.entity_id.is_empty()
+        && let Some(ent_tok) = MmcifAtomSiteColumns::tok(cols.label_entity_id, tokens)
+        && let Some(cleaned) = clean_mmcif_val_bytes(ent_tok)
+        && let Ok(ent_str) = std::str::from_utf8(cleaned)
+    {
+        ent_str.clone_into(&mut builder.entity_id);
+    }
+}
+
+#[inline]
 fn push_mmcif_atom_row<'a>(
     cols: &MmcifAtomSiteColumns,
     line_bytes: &'a [u8],
@@ -640,14 +692,21 @@ fn push_mmcif_atom_row<'a>(
     builders: &mut Vec<ChainModelBuilder>,
     hetatm_atoms: &mut Vec<HetatmHeavyAtom>,
 ) {
-    let need_sifts = cols.sifts_acc.is_some()
-        && (!cursor.valid
-            || builders
-                .get(cursor.builder_idx)
-                .is_none_or(|b| b.sifts_accession.is_empty()));
-    let Some((num_tokens, atom_kind, same_res_continuation)) =
-        scan_mmcif_atom_tokens(line_bytes, cols, need_sifts, cursor, row_tokens)
-    else {
+    let cur_b = cursor
+        .valid
+        .then(|| builders.get(cursor.builder_idx))
+        .flatten();
+    let need_sifts = cols.sifts_acc.is_some() && cur_b.is_none_or(|b| b.sifts_accession.is_empty());
+    let need_label_meta = (cols.label_asym_id.is_some()
+        && cur_b.is_none_or(|b| b.label_asym_ids.is_empty()))
+        || (cols.label_entity_id.is_some() && cur_b.is_none_or(|b| b.entity_id.is_empty()));
+    let Some((num_tokens, atom_kind, same_res_continuation)) = scan_mmcif_atom_tokens(
+        line_bytes,
+        cols,
+        need_sifts || need_label_meta,
+        cursor,
+        row_tokens,
+    ) else {
         return;
     };
     let tokens = &row_tokens[..num_tokens];
@@ -699,17 +758,8 @@ fn push_mmcif_atom_row<'a>(
     };
 
     let builder = &mut builders[builder_idx];
-    if need_sifts
-        && let Some(s_val) = MmcifAtomSiteColumns::tok(cols.sifts_acc, tokens)
-        && let Some(cleaned) = clean_mmcif_val_bytes(s_val)
-        && let Ok(s_str) = std::str::from_utf8(cleaned)
-    {
-        if builder.sifts_accession.is_empty() {
-            s_str.clone_into(&mut builder.sifts_accession);
-        }
-        if meta.db_accession.is_empty() {
-            s_str.clone_into(&mut meta.db_accession);
-        }
+    if !same_res_continuation || need_sifts || need_label_meta {
+        capture_chain_atom_metadata(cols, tokens, need_sifts, builder, meta);
     }
 
     match atom_kind {
@@ -826,7 +876,47 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
                 meta.full_chain_len = n;
             }
         }
-        _ => {}
+        _ => apply_mmcif_assembly_kv(key, val, meta),
+    }
+}
+
+fn oper_matrix_slot(tag: &str) -> Option<usize> {
+    match tag {
+        "_pdbx_struct_oper_list.matrix[1][1]" => Some(0),
+        "_pdbx_struct_oper_list.matrix[1][2]" => Some(1),
+        "_pdbx_struct_oper_list.matrix[1][3]" => Some(2),
+        "_pdbx_struct_oper_list.matrix[2][1]" => Some(3),
+        "_pdbx_struct_oper_list.matrix[2][2]" => Some(4),
+        "_pdbx_struct_oper_list.matrix[2][3]" => Some(5),
+        "_pdbx_struct_oper_list.matrix[3][1]" => Some(6),
+        "_pdbx_struct_oper_list.matrix[3][2]" => Some(7),
+        "_pdbx_struct_oper_list.matrix[3][3]" => Some(8),
+        _ => None,
+    }
+}
+
+fn oper_vector_slot(tag: &str) -> Option<usize> {
+    match tag {
+        "_pdbx_struct_oper_list.vector[1]" => Some(0),
+        "_pdbx_struct_oper_list.vector[2]" => Some(1),
+        "_pdbx_struct_oper_list.vector[3]" => Some(2),
+        _ => None,
+    }
+}
+
+fn apply_mmcif_assembly_kv(key: &str, val: &str, meta: &mut ExtractedStructureMeta) {
+    if key == "_pdbx_struct_oper_list.id" {
+        val.clone_into(&mut meta.pending_kv_oper.id);
+    } else if let Some(slot) = oper_matrix_slot(key) {
+        meta.pending_kv_oper.rot[slot] = val.parse::<f64>().ok();
+    } else if let Some(slot) = oper_vector_slot(key) {
+        meta.pending_kv_oper.trans[slot] = val.parse::<f64>().ok();
+    } else if key == "_pdbx_struct_assembly_gen.assembly_id" {
+        val.clone_into(&mut meta.pending_kv_assembly_gen.assembly_id);
+    } else if key == "_pdbx_struct_assembly_gen.oper_expression" {
+        val.clone_into(&mut meta.pending_kv_assembly_gen.oper_expression);
+    } else if key == "_pdbx_struct_assembly_gen.asym_id_list" {
+        val.clone_into(&mut meta.pending_kv_assembly_gen.asym_id_list);
     }
 }
 
@@ -840,6 +930,8 @@ enum MmcifMetadataTableKind {
     EntitySrcGen = 3,
     StructRef = 4,
     StructRefSeq = 5,
+    StructOperList = 6,
+    StructAssemblyGen = 7,
 }
 
 impl MmcifMetadataTableKind {
@@ -857,15 +949,19 @@ impl MmcifMetadataTableKind {
             Some(Self::StructRef)
         } else if col_tag.starts_with("_struct_ref_seq.") {
             Some(Self::StructRefSeq)
+        } else if col_tag.starts_with("_pdbx_struct_oper_list.") {
+            Some(Self::StructOperList)
+        } else if col_tag.starts_with("_pdbx_struct_assembly_gen.") {
+            Some(Self::StructAssemblyGen)
         } else {
             None
         }
     }
 }
 
-/// Column offsets for one of the 6 `mmCIF` metadata `loop_` tables.
+/// Column offsets for the 6 standard entity/xref `mmCIF` metadata `loop_` tables.
 #[derive(Copy, Clone, Debug)]
-struct MmcifMetaLoopTable {
+struct MmcifStandardMetaTable {
     kind: MmcifMetadataTableKind,
     num_cols: u8,
     col_a: Option<u8>,
@@ -877,7 +973,172 @@ struct MmcifMetaLoopTable {
     col_g: Option<u8>,
 }
 
+/// Column offsets for `_pdbx_struct_oper_list` (`13` matrix/vector/id columns).
+#[derive(Copy, Clone, Debug)]
+struct MmcifOperListTable {
+    num_cols: u8,
+    id: Option<u8>,
+    matrix: [Option<u8>; 9],
+    vector: [Option<u8>; 3],
+}
+
+impl MmcifOperListTable {
+    fn from_headers(headers: &[&str]) -> Option<Self> {
+        let num_cols = u8::try_from(headers.len()).ok()?;
+        if num_cols == 0 {
+            return None;
+        }
+        let mut table = Self {
+            num_cols,
+            id: None,
+            matrix: [None; 9],
+            vector: [None; 3],
+        };
+        for (i, &h) in headers.iter().enumerate() {
+            let idx = u8::try_from(i).ok()?;
+            if h == "_pdbx_struct_oper_list.id" {
+                table.id = Some(idx);
+            } else if let Some(slot) = oper_matrix_slot(h) {
+                table.matrix[slot] = Some(idx);
+            } else if let Some(slot) = oper_vector_slot(h) {
+                table.vector[slot] = Some(idx);
+            }
+        }
+        Some(table)
+    }
+
+    fn apply_row(&self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        let Some(id) = MmcifStandardMetaTable::cell(self.id, row) else {
+            return;
+        };
+        let mut rot = [0.0f64; 9];
+        for (dst, col) in rot.iter_mut().zip(self.matrix) {
+            let Some(val) = MmcifStandardMetaTable::cell(col, row).and_then(|s| s.parse().ok())
+            else {
+                return;
+            };
+            *dst = val;
+        }
+        let mut trans = [0.0f64; 3];
+        for (dst, col) in trans.iter_mut().zip(self.vector) {
+            let Some(val) = MmcifStandardMetaTable::cell(col, row).and_then(|s| s.parse().ok())
+            else {
+                return;
+            };
+            *dst = val;
+        }
+        if let Some(transform) = Se3Transform::from_row_major_f64(rot, trans)
+            && !meta.assembly_opers.iter().any(|o| o.id == id)
+        {
+            meta.assembly_opers.push(ParsedAssemblyOper {
+                id: id.to_owned(),
+                transform,
+            });
+        }
+    }
+}
+
+/// Column offsets for `_pdbx_struct_assembly_gen`.
+#[derive(Copy, Clone, Debug)]
+struct MmcifAssemblyGenTable {
+    num_cols: u8,
+    assembly_id: Option<u8>,
+    oper_expression: Option<u8>,
+    asym_id_list: Option<u8>,
+}
+
+impl MmcifAssemblyGenTable {
+    fn from_headers(headers: &[&str]) -> Option<Self> {
+        let num_cols = u8::try_from(headers.len()).ok()?;
+        if num_cols == 0 {
+            return None;
+        }
+        let mut table = Self {
+            num_cols,
+            assembly_id: None,
+            oper_expression: None,
+            asym_id_list: None,
+        };
+        for (i, &h) in headers.iter().enumerate() {
+            let idx = u8::try_from(i).ok()?;
+            match h {
+                "_pdbx_struct_assembly_gen.assembly_id" => table.assembly_id = Some(idx),
+                "_pdbx_struct_assembly_gen.oper_expression" => table.oper_expression = Some(idx),
+                "_pdbx_struct_assembly_gen.asym_id_list" => table.asym_id_list = Some(idx),
+                _ => {}
+            }
+        }
+        Some(table)
+    }
+
+    fn apply_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        let Some(asm_id) = MmcifStandardMetaTable::cell(self.assembly_id, row) else {
+            return;
+        };
+        if asm_id != "1" {
+            return;
+        }
+        let (Some(expr), Some(asym_raw)) = (
+            MmcifStandardMetaTable::cell(self.oper_expression, row),
+            MmcifStandardMetaTable::cell(self.asym_id_list, row),
+        ) else {
+            return;
+        };
+        let asym_ids: Vec<String> = asym_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !asym_ids.is_empty() {
+            meta.assembly1_gen_rules.push(ParsedAssemblyGenRule {
+                oper_expression: expr.to_owned(),
+                asym_ids,
+            });
+        }
+    }
+}
+
+/// Closed ADT dispatching `mmCIF` metadata `loop_` tables (`INV-P3D-MMCIF-LOOP-XREF-1`).
+#[derive(Copy, Clone, Debug)]
+enum MmcifMetaLoopTable {
+    Standard(MmcifStandardMetaTable),
+    StructOperList(MmcifOperListTable),
+    StructAssemblyGen(MmcifAssemblyGenTable),
+}
+
 impl MmcifMetaLoopTable {
+    #[inline]
+    const fn num_cols(&self) -> u8 {
+        match self {
+            Self::Standard(t) => t.num_cols,
+            Self::StructOperList(t) => t.num_cols,
+            Self::StructAssemblyGen(t) => t.num_cols,
+        }
+    }
+
+    fn from_headers(kind: MmcifMetadataTableKind, headers: &[&str]) -> Option<Self> {
+        match kind {
+            MmcifMetadataTableKind::StructOperList => {
+                MmcifOperListTable::from_headers(headers).map(Self::StructOperList)
+            }
+            MmcifMetadataTableKind::StructAssemblyGen => {
+                MmcifAssemblyGenTable::from_headers(headers).map(Self::StructAssemblyGen)
+            }
+            _ => MmcifStandardMetaTable::from_headers(kind, headers).map(Self::Standard),
+        }
+    }
+
+    fn apply_row(&self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        match self {
+            Self::Standard(t) => t.apply_row(row, meta),
+            Self::StructOperList(t) => t.apply_row(row, meta),
+            Self::StructAssemblyGen(t) => t.apply_row(row, meta),
+        }
+    }
+}
+
+impl MmcifStandardMetaTable {
     fn from_headers(kind: MmcifMetadataTableKind, headers: &[&str]) -> Option<Self> {
         let num_cols = u8::try_from(headers.len()).ok()?;
         if num_cols == 0 {
@@ -981,6 +1242,7 @@ impl MmcifMetaLoopTable {
             }
             MmcifMetadataTableKind::StructRef => self.apply_struct_ref_row(row, meta),
             MmcifMetadataTableKind::StructRefSeq => self.apply_struct_ref_seq_row(row, meta),
+            MmcifMetadataTableKind::StructOperList | MmcifMetadataTableKind::StructAssemblyGen => {}
         }
     }
 
@@ -1166,7 +1428,7 @@ impl MmcifMetaRowAccumulator {
         table: &MmcifMetaLoopTable,
         meta: &mut ExtractedStructureMeta,
     ) {
-        let ncols = usize::from(table.num_cols);
+        let ncols = usize::from(table.num_cols());
         if ncols == 0 {
             return;
         }
@@ -1368,10 +1630,11 @@ impl OutsideSemicolonKv {
         self.buf.clear();
     }
 
-    fn try_consume_line(
+    fn try_consume_line<'a>(
         &mut self,
-        raw_line: &[u8],
-        trimmed_bytes: &[u8],
+        raw_line: &'a [u8],
+        trimmed_bytes: &'a [u8],
+        kv_tokens: &mut Vec<&'a str>,
         meta: &mut ExtractedStructureMeta,
     ) -> bool {
         let starts_at_col0_semicolon = raw_line.first() == Some(&b';');
@@ -1393,16 +1656,34 @@ impl OutsideSemicolonKv {
             }
             return true;
         }
-        if !self.pending_key.is_empty() && starts_at_col0_semicolon {
-            self.in_semicolon = true;
-            self.buf.clear();
-            let after_semi = trim_ascii_fast(&raw_line[1..]);
-            if let Ok(s) = std::str::from_utf8(after_semi)
-                && !s.is_empty()
-            {
-                self.buf.push_str(s);
+        if !self.pending_key.is_empty() {
+            if starts_at_col0_semicolon {
+                self.in_semicolon = true;
+                self.buf.clear();
+                let after_semi = trim_ascii_fast(&raw_line[1..]);
+                if let Ok(s) = std::str::from_utf8(after_semi)
+                    && !s.is_empty()
+                {
+                    self.buf.push_str(s);
+                }
+                return true;
             }
-            return true;
+            let b0 = trimmed_bytes.first().copied().unwrap_or(0);
+            let is_star_value_line = b0 != b'_'
+                && b0 != b'#'
+                && trimmed_bytes != b"loop_"
+                && !trimmed_bytes.starts_with(b"data_");
+            if is_star_value_line {
+                if let Ok(line) = std::str::from_utf8(trimmed_bytes) {
+                    tokenize_mmcif_line(line, kv_tokens);
+                    if let Some(&val) = kv_tokens.first() {
+                        apply_mmcif_metadata_kv(&self.pending_key, val, meta);
+                    }
+                }
+                self.clear();
+                return true;
+            }
+            self.clear();
         }
         false
     }
@@ -1469,7 +1750,7 @@ pub fn parse_mmcif_bytes(
         }
 
         if matches!(loop_state, MmcifLoopState::Outside)
-            && outside_semi.try_consume_line(raw_line, bytes, &mut meta)
+            && outside_semi.try_consume_line(raw_line, bytes, &mut kv_tokens, &mut meta)
         {
             continue;
         }

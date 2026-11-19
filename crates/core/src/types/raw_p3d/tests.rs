@@ -303,3 +303,140 @@ fn test_polymer_gap_sub_arena_and_canonical_domain_translation() {
     assert_eq!(gv.gap_runs, &gaps);
     assert!(PolymerGapSubArenaView::from_sub_slice(sub_bytes, 2).is_none());
 }
+
+fn build_test_assembly_sub_arena_bytes(
+    offsets: &[u32],
+    metas: &[RawChainAssemblyMeta],
+    ops: &[RawAssemblyOp],
+) -> Vec<RawSoaStructure3dHeader> {
+    let num_chains = metas.len();
+    let total_ops = ops.len();
+    let layout = expected_assembly_sub_arena_layout(num_chains, total_ops).expect("layout");
+    let hdr = RawAssemblyOpSubArenaHeader {
+        magic: PV3D_ASSEMBLY_MAGIC,
+        num_chains: u32::try_from(num_chains).expect("fits"),
+        total_ops: u32::try_from(total_ops).expect("fits"),
+        flags: 0,
+        reserved_u32: 0,
+        padded_byte_len: layout.padded_byte_len as u64,
+        reserved: [0; 4],
+    };
+    let mut blocks: Vec<RawSoaStructure3dHeader> =
+        vec![bytemuck::Zeroable::zeroed(); layout.padded_byte_len / 64];
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut blocks);
+    bytes[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+    bytes[layout.offsets_start..layout.offsets_end].copy_from_slice(bytemuck::cast_slice(offsets));
+    bytes[layout.meta_start..layout.meta_end].copy_from_slice(bytemuck::cast_slice(metas));
+    bytes[layout.ops_start..layout.ops_end].copy_from_slice(bytemuck::cast_slice(ops));
+    blocks
+}
+
+#[test]
+fn test_assembly_sub_arena_pod_layout_validation_and_se3_transform() {
+    assert_eq!(core::mem::size_of::<RawAssemblyOpSubArenaHeader>(), 64);
+    assert_eq!(core::mem::align_of::<RawAssemblyOpSubArenaHeader>(), 64);
+    assert_eq!(core::mem::size_of::<RawChainAssemblyMeta>(), 8);
+    assert_eq!(core::mem::align_of::<RawChainAssemblyMeta>(), 4);
+    assert_eq!(core::mem::size_of::<RawAssemblyOp>(), 64);
+    assert_eq!(core::mem::align_of::<RawAssemblyOp>(), 64);
+
+    // 90-degree rotation around Z + translation (10, -5, 2)
+    let op = RawAssemblyOp {
+        rot_3x3: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        trans: [10.0, -5.0, 2.0],
+        source_chain_id: 0,
+        mate_chain_label: RawAssemblyOp::encode_mate_chain_label("A#2"),
+        flags: ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
+        assembly_id: 1,
+        reserved: [0; 6],
+    };
+    assert!(op.is_valid_proper_se3());
+    assert!(op.is_valid_for_chain_count(2));
+    assert!(!op.is_valid_for_chain_count(0));
+    assert_eq!(op.mate_chain_label_str(), "A#2");
+
+    let mut out = Vec::new();
+    apply_se3_transform_coords(&[[1.0, 2.0, 3.0], [0.0, 0.0, 0.0]], &op, &mut out);
+    assert!((out[0][0] - 8.0).abs() < 1e-5);
+    assert!((out[0][1] - -4.0).abs() < 1e-5);
+    assert!((out[0][2] - 5.0).abs() < 1e-5);
+    assert_eq!(out[1], [10.0, -5.0, 2.0]);
+
+    let metas = [
+        RawChainAssemblyMeta {
+            assembly1_homomer_copies: 2,
+            assembly1_total_chains: 2,
+            flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+            reserved: [0; 3],
+        },
+        RawChainAssemblyMeta {
+            assembly1_homomer_copies: 0,
+            assembly1_total_chains: 2,
+            flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
+            reserved: [0; 3],
+        },
+    ];
+    let offsets = [0u32, 1, 1];
+    let ops = [op];
+    let blocks = build_test_assembly_sub_arena_bytes(&offsets, &metas, &ops);
+    let sub_bytes: &[u8] = bytemuck::cast_slice(&blocks);
+
+    let view = AssemblySubArenaView::from_sub_slice(sub_bytes, 2).expect("valid PV3DASM1");
+    assert!(view.is_present());
+    assert_eq!(view.chain_meta(0), Some(metas[0]));
+    assert_eq!(view.chain_meta(1), Some(metas[1]));
+    assert_eq!(view.chain_meta(2), None);
+    assert_eq!(view.ops_for_chain(0), &[op]);
+    assert!(view.ops_for_chain(1).is_empty());
+
+    let fast_view =
+        AssemblySubArenaView::from_validated_sub_slice(sub_bytes, 2).expect("validated view");
+    assert_eq!(fast_view.ops_for_chain(0), &[op]);
+
+    // Wrong chain count rejected
+    assert!(AssemblySubArenaView::from_sub_slice(sub_bytes, 3).is_none());
+
+    // Truncated buffer rejected
+    assert!(AssemblySubArenaView::from_sub_slice(&sub_bytes[..sub_bytes.len() - 64], 2).is_none());
+
+    // Bad magic rejected
+    let mut bad_magic = blocks.clone();
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad_magic)[0] = b'X';
+    assert!(AssemblySubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_magic), 2).is_none());
+
+    // Non-zero padding between offsets and meta rejected
+    let layout = expected_assembly_sub_arena_layout(2, 1).expect("layout");
+    let mut bad_pad = blocks.clone();
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad_pad)[layout.offsets_end] = 1;
+    assert!(AssemblySubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_pad), 2).is_none());
+
+    // Reflection matrix (det = -1) rejected
+    let mut refl_op = op;
+    refl_op.rot_3x3 = [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    assert!(!refl_op.is_valid_proper_se3());
+    let bad_refl = build_test_assembly_sub_arena_bytes(&offsets, &metas, &[refl_op]);
+    assert!(AssemblySubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_refl), 2).is_none());
+
+    // NaN float rejected
+    let mut nan_op = op;
+    nan_op.trans[0] = f32::NAN;
+    assert!(!nan_op.is_valid_proper_se3());
+    let bad_nan = build_test_assembly_sub_arena_bytes(&offsets, &metas, &[nan_op]);
+    assert!(AssemblySubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_nan), 2).is_none());
+
+    // Out-of-bounds source_chain_id rejected
+    let mut oob_op = op;
+    oob_op.source_chain_id = 2;
+    let bad_oob = build_test_assembly_sub_arena_bytes(&offsets, &metas, &[oob_op]);
+    assert!(AssemblySubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_oob), 2).is_none());
+
+    // > MAX_ASSEMBLY1_OPS_PER_CHAIN ops on one chain rejected
+    let many_ops = vec![op; MAX_ASSEMBLY1_OPS_PER_CHAIN + 1];
+    let many_offsets = [
+        0u32,
+        u32::try_from(many_ops.len()).expect("fits"),
+        u32::try_from(many_ops.len()).expect("fits"),
+    ];
+    let bad_cap = build_test_assembly_sub_arena_bytes(&many_offsets, &metas, &many_ops);
+    assert!(AssemblySubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_cap), 2).is_none());
+}
