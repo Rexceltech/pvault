@@ -1249,6 +1249,34 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
 }
 
 #[test]
+fn req3_small_molecule_motif1d_never_claims_3d_pocket_protection() {
+    use crate::dto::CofactorProvenance;
+
+    let seq = parse_res(&"A".repeat(60));
+    let mut ch_ec = super::fixtures::make_minimal_chain_dto(&seq);
+    ch_ec.cofactors = vec![CofactorAnnotationDto {
+        label: "EC 2.7.11.1".to_owned(),
+        cofactor_class: CofactorClass::SmallMoleculeLigandOrInhibitor,
+        provenance: CofactorProvenance::Motif1d,
+        verified_3d: false,
+    }];
+    let mut ec_diags = Vec::new();
+    let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_ec], &mut ec_diags);
+    let ec_note = ec_diags
+        .iter()
+        .find(|d| d.code == "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE")
+        .expect("1D-only SmallMoleculeLigandOrInhibitor must emit neutral Info note");
+    assert_eq!(ec_note.severity, ConstructDiagnosticSeverity::Info);
+    assert!(
+        !ec_note.message.contains("3D-observed")
+            && !ec_note.message.contains("Pocket residues are protected"),
+        "Motif1d SmallMoleculeLigandOrInhibitor must NEVER claim 3D observation or pocket protection: {}",
+        ec_note.message
+    );
+    assert!(ec_note.message.contains("without 3D holo verification"));
+}
+
+#[test]
 fn req3_inhibitor_still_populates_pocket_mask_and_rescues_cobound_mg() {
     // Active site with Asp at idx 5,6 (2 organic pocket residues + >=1 Mg donor) bound to VDO + MG.
     let mut seq = parse_res(&"A".repeat(40));

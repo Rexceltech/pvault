@@ -397,8 +397,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ),
             );
         }
-        if !buckets.prosthetic_labels.is_empty() {
-            let prefix = if buckets.prosthetic_verified_3d {
+        if !buckets.prosthetic.labels.is_empty() {
+            let prefix = if buckets.prosthetic.verified_3d {
                 "Structurally coordinated prosthetic metal / redox cofactor(s) verified"
             } else {
                 "Prosthetic metal / redox cofactor candidate(s) detected"
@@ -408,15 +408,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "COFACTOR_SUPPLEMENTATION_HINT",
-                    format!("{prefix}: {}.", buckets.prosthetic_labels.join(", ")),
+                    format!("{prefix}: {}.", buckets.prosthetic.labels.join(", ")),
                 )
                 .with_remediation(
                     "Supplement expression media and lysis/purification buffers with the required prosthetic metal ions or tight redox cofactors (omit EDTA for metalloproteins).",
                 ),
             );
         }
-        if !buckets.folding_labels.is_empty() {
-            let prefix = if buckets.folding_verified_3d {
+        if !buckets.folding.labels.is_empty() {
+            let prefix = if buckets.folding.verified_3d {
                 "3D-verified folding-essential ligand(s)"
             } else {
                 "Folding-essential ligand candidate(s)"
@@ -426,15 +426,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "COFACTOR_BUFFER_STABILITY_HINT",
-                    format!("{prefix} detected: {}.", buckets.folding_labels.join(", ")),
+                    format!("{prefix} detected: {}.", buckets.folding.labels.join(", ")),
                 )
                 .with_remediation(
                     "Include required fold-stabilizing divalent cations (e.g., 1-5 mM Mg2+/Mn2+/Ca2+, omitting EDTA) or tight nucleotide stabilizers (e.g., GDP/GTP) in lysis and purification buffers.",
                 ),
             );
         }
-        if !buckets.substrate_labels.is_empty() {
-            let prefix = if buckets.substrate_verified_3d {
+        if !buckets.substrate.labels.is_empty() {
+            let prefix = if buckets.substrate.verified_3d {
                 "3D-observed reversible catalytic substrate / co-substrate(s)"
             } else {
                 "Reversible catalytic substrate / co-substrate motif(s)"
@@ -444,7 +444,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "COFACTOR_SUBSTRATE_NOTE",
-                    format!("{prefix}: {}.", buckets.substrate_labels.join(", ")),
+                    format!("{prefix}: {}.", buckets.substrate.labels.join(", ")),
                 )
                 .with_remediation(
                     "Assay and co-crystallization reference only; reversible catalytic substrates do NOT require expression-media supplementation.",
@@ -452,18 +452,25 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         }
         if buckets.has_only_small_molecule_ligands() {
+            let joined = buckets.small_molecule.labels.join(", ");
+            let message = if buckets.small_molecule.verified_3d {
+                format!(
+                    "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {joined}. Pocket residues are protected from surface mutagenesis."
+                )
+            } else {
+                format!(
+                    "Sequence/annotation small-molecule ligand or enzyme hint(s) without 3D holo verification: {joined}."
+                )
+            };
             diagnostics.push(
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE",
-                    format!(
-                        "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {}. Pocket residues are protected from surface mutagenesis.",
-                        buckets.small_molecule_labels.join(", ")
-                    ),
+                    message,
                 )
                 .with_remediation(
-                    "Reference only; bound non-cofactor small-molecule ligands or synthetic inhibitors do NOT require expression-media supplementation.",
+                    "Reference only; non-cofactor small-molecule ligands, synthetic inhibitors, or sequence enzyme annotations do NOT require expression-media supplementation.",
                 ),
             );
         }
@@ -788,25 +795,36 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 }
 
 #[derive(Default)]
+struct CofactorClassBucket<'a> {
+    labels: Vec<&'a str>,
+    verified_3d: bool,
+}
+
+impl<'a> CofactorClassBucket<'a> {
+    #[inline]
+    fn push(&mut self, label: &'a str, verified_3d: bool) {
+        self.labels.push(label);
+        self.verified_3d |= verified_3d;
+    }
+}
+
+#[derive(Default)]
 struct ClassifiedCofactorBuckets<'a> {
     fes_labels: Vec<&'a str>,
-    prosthetic_labels: Vec<&'a str>,
-    folding_labels: Vec<&'a str>,
-    substrate_labels: Vec<&'a str>,
-    small_molecule_labels: Vec<&'a str>,
-    prosthetic_verified_3d: bool,
-    folding_verified_3d: bool,
-    substrate_verified_3d: bool,
+    prosthetic: CofactorClassBucket<'a>,
+    folding: CofactorClassBucket<'a>,
+    substrate: CofactorClassBucket<'a>,
+    small_molecule: CofactorClassBucket<'a>,
 }
 
 impl ClassifiedCofactorBuckets<'_> {
     #[inline]
     fn has_only_small_molecule_ligands(&self) -> bool {
         self.fes_labels.is_empty()
-            && self.prosthetic_labels.is_empty()
-            && self.folding_labels.is_empty()
-            && self.substrate_labels.is_empty()
-            && !self.small_molecule_labels.is_empty()
+            && self.prosthetic.labels.is_empty()
+            && self.folding.labels.is_empty()
+            && self.substrate.labels.is_empty()
+            && !self.small_molecule.labels.is_empty()
     }
 }
 
@@ -822,20 +840,17 @@ fn partition_cofactor_buckets(
                 if is_o2_labile_fes_hint(&ann.label) {
                     b.fes_labels.push(&ann.label);
                 } else {
-                    b.prosthetic_labels.push(&ann.label);
-                    b.prosthetic_verified_3d |= ann.verified_3d;
+                    b.prosthetic.push(&ann.label, ann.verified_3d);
                 }
             }
             CofactorClass::FoldingEssentialLigand => {
-                b.folding_labels.push(&ann.label);
-                b.folding_verified_3d |= ann.verified_3d;
+                b.folding.push(&ann.label, ann.verified_3d);
             }
             CofactorClass::ReversibleCatalyticSubstrate => {
-                b.substrate_labels.push(&ann.label);
-                b.substrate_verified_3d |= ann.verified_3d;
+                b.substrate.push(&ann.label, ann.verified_3d);
             }
             CofactorClass::SmallMoleculeLigandOrInhibitor => {
-                b.small_molecule_labels.push(&ann.label);
+                b.small_molecule.push(&ann.label, ann.verified_3d);
             }
         }
     }
