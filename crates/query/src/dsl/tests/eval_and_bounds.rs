@@ -1497,6 +1497,9 @@ fn test_wave2_lane2a_pvovf1_all_capped_columns_and_hybrid_float_precision() {
         .collect();
     assert!(expected_idr_ge_260.contains(&1));
     assert_eq!(eval_q("longest_idr >= 260"), expected_idr_ge_260);
+    // Unoptimized contradictory LongestIdr conjunction must NOT strip `longest_idr_mask == [0; 4]`
+    // after PVOVF1 SentinelOnly prefiltering (`DslEval::evaluate_filter_expr` bypasses optimizer).
+    assert_eq!(eval_q("longest_idr < 255 AND longest_idr >= 300"), vec![]);
     assert_lane2a_hybrid_float_edge_cases(&dtos, &eval_q);
 }
 

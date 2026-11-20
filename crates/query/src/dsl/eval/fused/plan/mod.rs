@@ -960,6 +960,9 @@ impl<'a> FusedAndPlan<'a> {
             return false;
         }
         if metric == BiophysicsMetric::LongestIdr {
+            if self.longest_idr_mask != Some([0, 0, 0, 1u64 << 63]) {
+                return false;
+            }
             let mut any_idr = false;
             for entry in &self.overflow_entries {
                 if matches!(entry.kind, OverflowPredKind::LongestIdr(_)) {
