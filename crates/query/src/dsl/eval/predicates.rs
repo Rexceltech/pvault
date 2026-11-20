@@ -210,9 +210,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             FieldPredicate::Has3d(conf_filter) => {
                 Ok(self.eval_has_3d_filter(candidates, *conf_filter))
             }
-            FieldPredicate::ChainCount(_) => anyhow::bail!(
-                "Field 'chain_count' requires Wave 2 .p3djoin chain-count execution (not yet enabled)"
-            ),
+            FieldPredicate::ChainCount(np) => Ok(self.eval_chain_count_predicate(np, candidates)),
             FieldPredicate::Tier { tiers, polarity } => {
                 Ok(self.eval_pfam_tier_predicate(tiers, *polarity, candidates))
             }

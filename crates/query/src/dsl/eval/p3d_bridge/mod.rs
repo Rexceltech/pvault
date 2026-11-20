@@ -1,6 +1,7 @@
 //! Cross-Vault `.p3d` Structure Predicate & Cached Join Evaluators (`pvault_query::dsl::eval::p3d_bridge`).
 
 mod bitset;
+mod chain_scope;
 mod join_eval;
 
 pub(crate) use bitset::P3dPredicateSplit;

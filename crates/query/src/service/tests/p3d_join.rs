@@ -122,9 +122,19 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     assert_eq!(cof_zn_bm.iter().collect::<Vec<_>>(), vec![0]);
     let cof_any_bm = service.evaluate_filter_expr(&FilterExpr::parse("cofactor = '*'")?)?;
     assert_eq!(cof_any_bm.iter().collect::<Vec<_>>(), vec![0]);
+    // Under Option A (`INV-DSL-CHAIN-SCOPE-1`), bare `cofactor != '*'` == `NOT (cofactor = '*')`
+    // over the full 300-sequence protein universe (299 = 300 - 1, including the 31 `has_3d = false` sequences).
     let cof_none_bm = service.evaluate_filter_expr(&FilterExpr::parse("cofactor != '*'")?)?;
-    assert_eq!(cof_none_bm.len(), 268);
+    assert_eq!(cof_none_bm.len(), 299);
     assert!(!cof_none_bm.contains(0));
+    assert_eq!(
+        cof_none_bm,
+        service.evaluate_filter_expr(&FilterExpr::parse("NOT (cofactor = '*')")?)?
+    );
+    let cof_none_with_3d =
+        service.evaluate_filter_expr(&FilterExpr::parse("chain(cofactor != '*')")?)?;
+    assert_eq!(cof_none_with_3d.len(), 268);
+    assert!(!cof_none_with_3d.contains(0));
 
     // 2. Verify J3 unconstrained bulk path (`has_3d = true AND plddt >= 85`) matches unfused evaluation
     let fused_plddt =
@@ -133,29 +143,44 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     assert_eq!(fused_plddt, &has_3d_bm & &unfused_plddt);
 
     // 3. Verify selective path (1 candidate: `seq_id = 1 AND ...`) and bulk path (`has_3d = true AND ...`)
-    // both uphold `INV-P3D-JOIN-COUPLED` on multi-chain sequence 1 (which has plddt=95, res=3.00A on chain 1
-    // and plddt=70, res=1.50A on chain 269):
-    // - Split across chains (`plddt >= 85 AND resolution <= 2.0`) must NOT match sequence 1 in either path.
-    // - Satisfied on the same chain (`plddt >= 70 AND resolution <= 2.0 AND source = 'experimental'`) MUST match sequence 1 in both paths.
+    // uphold `INV-DSL-CHAIN-SCOPE-1` on multi-chain sequence 1 (chain 1: AfdbSwissProt plddt=95, res=3.00A;
+    // chain 269: WwPdb b_factor=20.0, res=1.50A):
+    // - Bare per-protein `plddt >= 85 AND resolution <= 2.0 AND helix_pct >= 0.0` MUST match sequence 1
+    //   in both bulk and selective paths (protein has a plddt>=85 chain AND a resolution<=2.0 chain).
+    // - Explicit `chain(plddt >= 85 AND resolution <= 2.0 AND helix_pct >= 0.0)` MUST NOT match sequence 1
+    //   (no single chain satisfies both).
+    // - Explicit `chain(b_factor <= 25.0 AND max_b_factor <= 30.0 AND resolution <= 2.0 AND source = 'experimental')`
+    //   MUST match sequence 1 via chain 269.
     let multi_pred_query =
         "has_3d = true AND plddt >= 85 AND resolution <= 2.0 AND helix_pct >= 0.0";
     let bulk_multi_bm = service.evaluate_filter_expr(&FilterExpr::parse(multi_pred_query)?)?;
     assert!(
-        !bulk_multi_bm.contains(1),
-        "Multi-chain sequence 1 must NOT match split-chain predicates under INV-P3D-JOIN-COUPLED"
+        bulk_multi_bm.contains(1),
+        "Multi-chain sequence 1 must match bare per-protein split-chain predicates under INV-DSL-CHAIN-SCOPE-1"
     );
-
     let selective_multi_bm = service.evaluate_filter_expr(&FilterExpr::parse(&format!(
         "seq_id = 1 AND {multi_pred_query}"
     ))?)?;
-    assert!(selective_multi_bm.is_empty());
+    assert_eq!(selective_multi_bm.iter().collect::<Vec<_>>(), vec![1]);
 
-    let coupled_chain269_query = "has_3d = true AND b_factor <= 25.0 AND max_b_factor <= 30.0 AND resolution <= 2.0 AND source = 'experimental'";
+    let chain_split_query = "chain(plddt >= 85 AND resolution <= 2.0 AND helix_pct >= 0.0)";
+    let bulk_chain_split_bm =
+        service.evaluate_filter_expr(&FilterExpr::parse(chain_split_query)?)?;
+    assert!(
+        !bulk_chain_split_bm.contains(1),
+        "Multi-chain sequence 1 must NOT match split-chain predicates inside chain(...)"
+    );
+    let selective_chain_split_bm = service.evaluate_filter_expr(&FilterExpr::parse(&format!(
+        "seq_id = 1 AND {chain_split_query}"
+    ))?)?;
+    assert!(selective_chain_split_bm.is_empty());
+
+    let coupled_chain269_query = "chain(b_factor <= 25.0 AND max_b_factor <= 30.0 AND resolution <= 2.0 AND source = 'experimental')";
     let bulk_coupled_bm =
         service.evaluate_filter_expr(&FilterExpr::parse(coupled_chain269_query)?)?;
     assert!(
         bulk_coupled_bm.contains(1),
-        "Multi-chain sequence 1 must match when chain 269 satisfies all predicates under INV-P3D-JOIN-COUPLED"
+        "Multi-chain sequence 1 must match when chain 269 satisfies all predicates inside chain(...)"
     );
     let selective_coupled_bm = service.evaluate_filter_expr(&FilterExpr::parse(&format!(
         "seq_id = 1 AND {coupled_chain269_query}"
@@ -177,12 +202,12 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
         "Non-3D seq 299 must survive NOT (plddt >= 85)"
     );
 
-    // Compare fused vs pairwise unfused intersection across all single-chain sequences (excluding multi-chain seq 1)
+    // Compare fused vs pairwise unfused intersection across all sequences (now 100% bit-identical
+    // including multi-chain seq 1 under `INV-DSL-CHAIN-SCOPE-1`).
     let p1 = service.evaluate_filter_expr(&FilterExpr::parse("plddt >= 85")?)?;
     let p2 = service.evaluate_filter_expr(&FilterExpr::parse("resolution <= 2.0")?)?;
     let p3 = service.evaluate_filter_expr(&FilterExpr::parse("helix_pct >= 0.0")?)?;
-    let mut uncoupled_intersection = &(&(&has_3d_bm & &p1) & &p2) & &p3;
-    uncoupled_intersection.remove(1);
+    let uncoupled_intersection = &(&(&has_3d_bm & &p1) & &p2) & &p3;
     assert_eq!(bulk_multi_bm, uncoupled_intersection);
 
     // 4. Verify `INV-OPT-SEMANTIC-EQUIVALENCE` between unoptimized (`eval_expr_with_candidates`) and

@@ -44,28 +44,93 @@ struct PreparedJoinEntry<'a> {
 }
 
 impl<S: VaultStorage> VaultService<S> {
-    /// Evaluates one or more Tier 3B 3D [`pvault_3d::ConstellationSpec`] predicates (`RM-46`,
-    /// `INV-P3D-CONSTELLATION-TRIAD`, `INV-SCOPED-3D-CONSTELLATION`) over `candidates`:
-    /// - Enforces `candidates.len() <= MAX_3D_CONSTELLATION_CANDIDATES` (`4,096`).
-    /// - Executes coupled Stage 1 5-bit residue multiplicity/position filtering (`~50 ns`/chain)
-    ///   across all `preds` before decoding `AnchoredTorsionFrame` or reconstructing `NeRF` coordinates.
+    /// Evaluates one or more bare Tier 3B 3D [`pvault_3d::ConstellationSpec`] predicates (`RM-46`,
+    /// `INV-P3D-CONSTELLATION-TRIAD`, `INV-DSL-CHAIN-SCOPE-1`) at the **protein** level:
+    /// - Positive bare predicates evaluate independently ($\exists c \in \text{chains}(s): \text{spec}(c)$)
+    ///   and intersect in `SeqId` space (same-chain coupling lives inside `chain(...)`).
+    /// - Negated bare predicates (`triad != '...'`) evaluate as exact protein-universe complements
+    ///   (`base - eval(spec, base)` == `NOT (triad = '...')`, including `has_3d = false` sequences)
+    ///   while charging the `MAX_3D_CONSTELLATION_CANDIDATES` (`4,096`) budget strictly against the
+    ///   `has_3d = true` candidate subset.
     pub(crate) fn eval_p3d_constellation_predicates(
         &self,
         candidates: Option<&RoaringBitmap>,
         preds: &[(&pvault_3d::ConstellationSpec, crate::dsl::PredicatePolarity)],
     ) -> anyhow::Result<RoaringBitmap> {
-        let owned_cands;
-        let base: &RoaringBitmap = if let Some(c) = candidates {
-            c
-        } else {
-            owned_cands =
-                self.eval_has_3d_filter(None, crate::service::ConformationFilter::With3dEnsemble);
-            &owned_cands
-        };
-        if base.is_empty() || preds.is_empty() {
-            return Ok(base.clone());
+        if candidates.is_some_and(RoaringBitmap::is_empty) {
+            return Ok(RoaringBitmap::new());
         }
-        let cand_count = base.len();
+        if preds.is_empty() {
+            return Ok(candidates
+                .cloned()
+                .unwrap_or_else(|| self.full_universe_bitmap()));
+        }
+
+        let mut pos_specs: Vec<&pvault_3d::ConstellationSpec> = Vec::new();
+        let mut neg_specs: Vec<&pvault_3d::ConstellationSpec> = Vec::new();
+        for &(spec, polarity) in preds {
+            match polarity {
+                crate::dsl::PredicatePolarity::Positive => pos_specs.push(spec),
+                crate::dsl::PredicatePolarity::Negated => neg_specs.push(spec),
+            }
+        }
+
+        let Some(p3d) = self.structure_vault.as_ref() else {
+            return if pos_specs.is_empty() {
+                Ok(candidates
+                    .cloned()
+                    .unwrap_or_else(|| self.full_universe_bitmap()))
+            } else {
+                Ok(RoaringBitmap::new())
+            };
+        };
+
+        let mut running: Option<RoaringBitmap> = None;
+        for spec in pos_specs {
+            let cand = running.as_ref().or(candidates);
+            let cands_3d =
+                self.eval_has_3d_filter(cand, crate::service::ConformationFilter::With3dEnsemble);
+            if cands_3d.is_empty() {
+                return Ok(RoaringBitmap::new());
+            }
+            let next = self.eval_positive_single_constellation_on_3d(p3d, &cands_3d, spec)?;
+            if next.is_empty() {
+                return Ok(RoaringBitmap::new());
+            }
+            running = Some(next);
+        }
+
+        if neg_specs.is_empty() {
+            return Ok(running.unwrap_or_default());
+        }
+
+        let mut out = running
+            .or_else(|| candidates.cloned())
+            .unwrap_or_else(|| self.full_universe_bitmap());
+        for spec in neg_specs {
+            if out.is_empty() {
+                break;
+            }
+            let cands_3d = self.eval_has_3d_filter(
+                Some(&out),
+                crate::service::ConformationFilter::With3dEnsemble,
+            );
+            if cands_3d.is_empty() {
+                continue;
+            }
+            let pos_hits = self.eval_positive_single_constellation_on_3d(p3d, &cands_3d, spec)?;
+            out -= &pos_hits;
+        }
+        Ok(out)
+    }
+
+    fn eval_positive_single_constellation_on_3d(
+        &self,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        cands_3d: &RoaringBitmap,
+        spec: &pvault_3d::ConstellationSpec,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let cand_count = cands_3d.len();
         if cand_count > pvault_3d::MAX_3D_CONSTELLATION_CANDIDATES as u64 {
             anyhow::bail!(
                 "3D constellation filter requires at most {} candidate sequences (got {}); narrow the search first with a family, taxonomy, motif, or @handle pre-filter",
@@ -73,10 +138,7 @@ impl<S: VaultStorage> VaultService<S> {
                 cand_count
             );
         }
-        let Some(p3d) = self.structure_vault.as_ref() else {
-            return Ok(RoaringBitmap::new());
-        };
-        let raw_ids: Vec<u32> = base.iter().collect();
+        let raw_ids: Vec<u32> = cands_3d.iter().collect();
         let matched_ids = eval_raw_ids_chunked(&raw_ids, &|chunk| {
             let mut run_entries = Vec::new();
             let mut scratch_res = Vec::new();
@@ -85,10 +147,10 @@ impl<S: VaultStorage> VaultService<S> {
                 let Some(seq_id) = SeqId::new(raw_id) else {
                     continue;
                 };
-                if self.seq_matches_constellation_preds(
+                if self.seq_matches_positive_constellation(
                     p3d,
                     seq_id,
-                    preds,
+                    spec,
                     &mut run_entries,
                     &mut scratch_res,
                 )? {
@@ -437,11 +499,11 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(None)
     }
 
-    fn seq_matches_constellation_preds(
+    fn seq_matches_positive_constellation(
         &self,
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         seq_id: SeqId,
-        preds: &[(&pvault_3d::ConstellationSpec, crate::dsl::PredicatePolarity)],
+        spec: &pvault_3d::ConstellationSpec,
         run_entries: &mut Vec<P3dJoinEntry>,
         scratch_res: &mut Vec<Residue>,
     ) -> anyhow::Result<bool> {
@@ -451,62 +513,20 @@ impl<S: VaultStorage> VaultService<S> {
             run_entries,
             scratch_res,
             |residues, prep| {
-                // Coupled Stage 1 (~50 ns/chain): evaluate all predicates on unpacked 5-bit residues first.
-                let mut chain_rejected_stage1 = false;
-                let mut needs_stage2 = false;
-                for &(spec, polarity) in preds {
-                    let s1 = spec.matches_stage1_residues_with_gaps(
-                        residues,
-                        prep.span_start_0based,
-                        prep.eff_gaps,
-                    );
-                    match (s1, polarity) {
-                        (false, crate::dsl::PredicatePolarity::Positive) => {
-                            chain_rejected_stage1 = true;
-                            break;
-                        }
-                        (false, crate::dsl::PredicatePolarity::Negated) => {
-                            // Already satisfied (`!false == true`) without needing NeRF reconstruction.
-                        }
-                        (true, _) => {
-                            needs_stage2 = true;
-                        }
-                    }
-                }
-                if chain_rejected_stage1 {
+                if !spec.matches_stage1_residues_with_gaps(
+                    residues,
+                    prep.span_start_0based,
+                    prep.eff_gaps,
+                ) {
                     return Ok(None);
                 }
-                if !needs_stage2 {
-                    return Ok(Some(()));
-                }
-
-                // Stage 2: decode State 0 frame and reconstruct only active 25-residue NeRF anchor blocks.
                 let Ok((state0, _, _)) = p3d.load_state0_frame(prep.entry.chain_id) else {
                     return Ok(None);
                 };
                 let s0 = usize::from(prep.start_0based);
-                let mut all_pass = true;
-                for &(spec, polarity) in preds {
-                    let s1 = spec.matches_stage1_residues_with_gaps(
-                        residues,
-                        prep.span_start_0based,
-                        prep.eff_gaps,
-                    );
-                    if !s1 {
-                        if !polarity.apply(false) {
-                            all_pass = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    let s2 =
-                        spec.matches_stage2_frame(residues, &state0, s0, prep.span_start_0based)?;
-                    if !polarity.apply(s2) {
-                        all_pass = false;
-                        break;
-                    }
-                }
-                Ok(all_pass.then_some(()))
+                Ok(spec
+                    .matches_stage2_frame(residues, &state0, s0, prep.span_start_0based)?
+                    .then_some(()))
             },
         )?;
         Ok(hit.is_some())

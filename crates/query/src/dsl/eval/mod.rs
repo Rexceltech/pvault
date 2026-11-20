@@ -651,13 +651,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                 }
             }
             FilterExpr::ClustersOf(inner) => self.eval_clusters_of_expr(inner, candidates),
-            // Wave 2: scoped chain/protein subqueries require multi-chain join evaluation.
-            FilterExpr::Chain(_) => anyhow::bail!(
-                "`chain(...)` scoped filter execution requires Wave 2 multi-chain evaluation (not yet enabled)"
-            ),
-            FilterExpr::Protein(_) => anyhow::bail!(
-                "`protein(...)` scoped filter execution requires Wave 2 protein-scope evaluation (not yet enabled)"
-            ),
+            FilterExpr::Chain(inner) => self.eval_chain_scope_expr(inner, candidates),
+            FilterExpr::Protein(inner) => self.eval_expr_with_candidates(inner, candidates),
             FilterExpr::Not(inner) => {
                 if let FilterExpr::Bitmap(ex_bm) = inner.as_ref() {
                     let mut out = match candidates {

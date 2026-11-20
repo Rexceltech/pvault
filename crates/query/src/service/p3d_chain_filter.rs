@@ -275,6 +275,243 @@ fn expr_contains_constellation(expr: &FilterExpr) -> bool {
     }
 }
 
+fn expr_contains_clade(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
+            false
+        }
+        FilterExpr::Pred(p) => matches!(p, FieldPredicate::Clade { .. }),
+        FilterExpr::ClustersOf(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::Not(inner) => expr_contains_clade(inner),
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            children.iter().any(expr_contains_clade)
+        }
+    }
+}
+
+fn project_chain_scope_to_service_seqs<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    svc: &VaultService<S>,
+    scope: &RoaringBitmap,
+) -> RoaringBitmap {
+    if scope.is_empty() {
+        return RoaringBitmap::new();
+    }
+    if scope.len() == ctx.u_p3d.len() {
+        return svc.eval_has_3d_filter(None, ConformationFilter::With3dEnsemble);
+    }
+    collect_service_seq_ids_for_chains(svc, ctx.p3d, scope, None)
+}
+
+fn eval_clusters_of_in_chain_space<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    inner: &FilterExpr,
+    scope: &RoaringBitmap,
+) -> anyhow::Result<RoaringBitmap> {
+    if scope.is_empty() {
+        return Ok(RoaringBitmap::new());
+    }
+    if ctx.relational_services.is_empty() {
+        return eval_chain_expr(ctx, inner, scope);
+    }
+
+    // Build 1-hop cluster closure of `scope` per service so both domains stay scope-invariant
+    // (`eval(ClustersOf(P), S) == eval(ClustersOf(P), U_p3d) & S`).
+    let mut svc_closures: Vec<(&VaultService<S>, RoaringBitmap)> =
+        Vec::with_capacity(ctx.relational_services.len());
+    let mut cluster_closure_chains = scope.clone();
+    for &svc in &ctx.relational_services {
+        let scope_seqs = project_chain_scope_to_service_seqs(ctx, svc, scope);
+        if scope_seqs.is_empty() {
+            continue;
+        }
+        let mut closure_seqs = svc.expand_bitmap_to_clusters(&scope_seqs);
+        if let Some(umask) = svc.universe_mask() {
+            closure_seqs &= umask;
+        }
+        if !closure_seqs.is_empty() {
+            cluster_closure_chains |=
+                project_service_seq_bitmap_to_chains(svc, ctx.p3d, &closure_seqs);
+            svc_closures.push((svc, closure_seqs));
+        }
+    }
+
+    // Domain 1: Linked & orphan `.p3d` chain seeds evaluated under unified chain-space semantics.
+    let seed_chains = eval_chain_expr(ctx, inner, &cluster_closure_chains)?;
+    let mut expanded = seed_chains.clone();
+    if !seed_chains.is_empty() {
+        for &svc in &ctx.relational_services {
+            let seqs = collect_service_seq_ids_for_chains(svc, ctx.p3d, &seed_chains, None);
+            if !seqs.is_empty() {
+                let cluster_seqs = svc.expand_bitmap_to_clusters(&seqs);
+                expanded |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &cluster_seqs);
+            }
+        }
+    }
+
+    // Domain 2: Strictly 1D-only (unlinked) `.pvault` cluster members (`has_3d = false` only),
+    // preventing both multi-service negation split-brain and protein-space `.p3d` leakage while
+    // ensuring 1D-only seeds are never dropped before cluster expansion.
+    let has_clade = expr_contains_clade(inner);
+    let has_any_tax = ctx.p3d.metadata().taxonomy().is_some() || ctx.fallback_pvtax.is_some();
+    for (svc, closure_seqs) in svc_closures {
+        let acc_svc = svc.eval_has_3d_filter(None, ConformationFilter::With3dEnsemble);
+        let unlinked_seqs = &closure_seqs - &acc_svc;
+        if unlinked_seqs.is_empty() {
+            continue;
+        }
+        if has_clade && svc.reader().metadata().taxonomy().is_none() && has_any_tax {
+            continue;
+        }
+        let unlinked_seeds = svc.eval_expr_with_candidates(inner, Some(&unlinked_seqs))?;
+        if !unlinked_seeds.is_empty() {
+            let cluster_seqs = svc.expand_bitmap_to_clusters(&unlinked_seeds);
+            expanded |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &cluster_seqs);
+        }
+    }
+
+    Ok(&expanded & scope)
+}
+
+fn eval_protein_scope_in_chain_space<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    inner: &FilterExpr,
+    scope: &RoaringBitmap,
+) -> anyhow::Result<RoaringBitmap> {
+    if scope.is_empty() || ctx.relational_services.is_empty() {
+        return Ok(RoaringBitmap::new());
+    }
+    let has_clade = expr_contains_clade(inner);
+    let has_any_tax = ctx.p3d.metadata().taxonomy().is_some() || ctx.fallback_pvtax.is_some();
+    let mut out = RoaringBitmap::new();
+    for &svc in &ctx.relational_services {
+        let svc_cands = project_chain_scope_to_service_seqs(ctx, svc, scope);
+        if svc_cands.is_empty() {
+            continue;
+        }
+        if has_clade && svc.reader().metadata().taxonomy().is_none() && has_any_tax {
+            continue;
+        }
+        let seq_bm = svc.eval_expr_with_candidates(inner, Some(&svc_cands))?;
+        out |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &seq_bm);
+    }
+    Ok(&out & scope)
+}
+
+enum ChainCountSource<'a, S: VaultStorage> {
+    Join(&'a VaultService<S>, &'a crate::p3d_join::P3dJoinIndex),
+    Exempt(std::collections::HashMap<u32, u32>),
+}
+
+fn eval_chain_count_in_chain_space<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    np: &NumericPredicate<u32>,
+    scope: &RoaringBitmap,
+) -> RoaringBitmap {
+    use pvault_core::predicates::DiscreteBounds;
+
+    let ge1_bounds = np.exact_discrete_bounds(1, u32::MAX);
+    match ge1_bounds {
+        DiscreteBounds::Empty => return RoaringBitmap::new(),
+        DiscreteBounds::Interval {
+            min: 1,
+            max: u32::MAX,
+        } => return scope.clone(),
+        _ => {}
+    }
+    if ctx.relational_services.is_empty() {
+        return if np.matches_ord(1) {
+            scope.clone()
+        } else {
+            RoaringBitmap::new()
+        };
+    }
+
+    // Prioritize `FullLengthProtein` services ahead of `DomainSlice` services to assign every
+    // chain a unique, deterministic `effective_chain_count >= 1` (`1` for orphan chains).
+    let mut ordered_sources: Vec<ChainCountSource<'_, S>> =
+        Vec::with_capacity(ctx.relational_services.len());
+    for want_full in [true, false] {
+        for &svc in &ctx.relational_services {
+            let is_full = svc.reader().entity_kind() == VaultEntityKind::FullLengthProtein;
+            if is_full != want_full {
+                continue;
+            }
+            if let Some(join_idx) = svc.p3d_join_bitmaps() {
+                ordered_sources.push(ChainCountSource::Join(svc, join_idx));
+            } else if !svc.is_coindexed_p3d() {
+                ordered_sources.push(ChainCountSource::Exempt(build_exempt_chain_count_map(
+                    svc, ctx.p3d, scope,
+                )));
+            }
+        }
+    }
+
+    let mut out = MonotonicRunBitmap::new();
+    for raw_cid in scope {
+        let Some(cid) = P3dChainId::new(raw_cid) else {
+            continue;
+        };
+        let mut eff_cnt = 1u32;
+        for src in &ordered_sources {
+            match src {
+                ChainCountSource::Join(svc, join_idx) => {
+                    if let Some(sid) = join_idx.seq_id_for_chain(cid)
+                        && svc.universe_mask().is_none_or(|u| u.contains(sid.get()))
+                    {
+                        eff_cnt = join_idx.chain_count(sid).max(1);
+                        break;
+                    }
+                }
+                ChainCountSource::Exempt(map) => {
+                    if let Some(&cnt) = map.get(&raw_cid) {
+                        eff_cnt = cnt.max(1);
+                        break;
+                    }
+                }
+            }
+        }
+        if np.matches_ord(eff_cnt) {
+            out.push_monotonic(raw_cid);
+        }
+    }
+    out.into_bitmap()
+}
+
+fn build_exempt_chain_count_map<S: VaultStorage>(
+    svc: &VaultService<S>,
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    scope: &RoaringBitmap,
+) -> std::collections::HashMap<u32, u32> {
+    let mut map = std::collections::HashMap::new();
+    let base = svc.full_universe_bitmap();
+    let mut run_entries = Vec::new();
+    let mut scratch_seq = Vec::new();
+    let mut scratch_chain = Vec::new();
+    for raw_sid in &base {
+        let Some(sid) = SeqId::new(raw_sid) else {
+            continue;
+        };
+        svc.certify_exempt_p3d_entries_for_seq(
+            p3d,
+            sid,
+            &mut run_entries,
+            &mut scratch_seq,
+            &mut scratch_chain,
+        );
+        let cnt = u32::try_from(run_entries.len()).unwrap_or(u32::MAX);
+        for e in &run_entries {
+            let raw_cid = e.chain_id.get();
+            if scope.contains(raw_cid) {
+                map.entry(raw_cid).or_insert(cnt);
+            }
+        }
+    }
+    map
+}
+
 fn eval_chain_expr<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
     expr: &FilterExpr,
@@ -299,31 +536,9 @@ fn eval_chain_expr<S: VaultStorage>(
             }
             Ok(&projected & scope)
         }
-        FilterExpr::ClustersOf(inner) => {
-            if scope.is_empty() {
-                return Ok(RoaringBitmap::new());
-            }
-            let seed_chains = eval_chain_expr(ctx, inner, &ctx.u_p3d)?;
-            if seed_chains.is_empty() || ctx.relational_services.is_empty() {
-                return Ok(&seed_chains & scope);
-            }
-            let mut expanded = seed_chains.clone();
-            for &svc in &ctx.relational_services {
-                let seqs = collect_service_seq_ids_for_chains(svc, ctx.p3d, &seed_chains, None);
-                if !seqs.is_empty() {
-                    let cluster_seqs = svc.expand_bitmap_to_clusters(&seqs);
-                    expanded |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &cluster_seqs);
-                }
-            }
-            Ok(&expanded & scope)
-        }
-        // Wave 2: chain/protein scope execution on `.p3d` chains is implemented in Wave 2.
-        FilterExpr::Chain(_) => anyhow::bail!(
-            "`chain(...)` scoped filter execution on `.p3d` chains requires Wave 2 (not yet enabled)"
-        ),
-        FilterExpr::Protein(_) => anyhow::bail!(
-            "`protein(...)` scoped filter execution on `.p3d` chains requires Wave 2 (not yet enabled)"
-        ),
+        FilterExpr::ClustersOf(inner) => eval_clusters_of_in_chain_space(ctx, inner, scope),
+        FilterExpr::Chain(inner) => eval_chain_expr(ctx, inner, scope),
+        FilterExpr::Protein(inner) => eval_protein_scope_in_chain_space(ctx, inner, scope),
         FilterExpr::Not(inner) => {
             if scope.is_empty() {
                 return Ok(RoaringBitmap::new());
@@ -420,7 +635,11 @@ fn eval_relational_only_pred<S: VaultStorage>(
     let pos_expr = FilterExpr::Pred(pos_pred);
     let mut pos_chains = RoaringBitmap::new();
     for &svc in &ctx.relational_services {
-        let seq_bm = svc.eval_expr_with_candidates(&pos_expr, svc.universe_mask())?;
+        let svc_cands = project_chain_scope_to_service_seqs(ctx, svc, scope);
+        if svc_cands.is_empty() {
+            continue;
+        }
+        let seq_bm = svc.eval_expr_with_candidates(&pos_expr, Some(&svc_cands))?;
         pos_chains |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &seq_bm);
     }
     Ok(apply_chain_polarity(scope, pos_chains, is_negated))
@@ -432,11 +651,10 @@ fn eval_dual_source_pred<S: VaultStorage>(
     is_negated: bool,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    let p1d_scope = (!is_negated).then_some(scope);
-    let is_tax_bound = matches!(
-        pos_pred,
-        FieldPredicate::TaxId(_) | FieldPredicate::Species(_)
-    );
+    // Passing `Some(scope)` for both positive and negated predicates is mathematically exact
+    // because `scope - (pos & scope) == scope - pos`.
+    let p1d_scope = Some(scope);
+    let is_tax_bound = matches!(pos_pred, FieldPredicate::TaxId(_));
     let pos_expr = FilterExpr::Pred(pos_pred);
     let mut pos_chains = ctx
         .coindexed_svc
@@ -452,7 +670,11 @@ fn eval_dual_source_pred<S: VaultStorage>(
     }
     let p1d_meta = ctx.p3d.metadata();
     for &svc in &ctx.relational_services {
-        let seq_bm = svc.eval_expr_with_candidates(&pos_expr, svc.universe_mask())?;
+        let svc_cands = project_chain_scope_to_service_seqs(ctx, svc, scope);
+        if svc_cands.is_empty() {
+            continue;
+        }
+        let seq_bm = svc.eval_expr_with_candidates(&pos_expr, Some(&svc_cands))?;
         let mut proj = project_service_seq_bitmap_to_chains(svc, ctx.p3d, &seq_bm);
         if is_tax_bound {
             proj.retain(|raw_cid| {
@@ -524,7 +746,11 @@ fn eval_clade_dual_source<S: VaultStorage>(
     });
     for &svc in &ctx.relational_services {
         if svc.reader().metadata().taxonomy().is_some() {
-            let seq_bm = svc.eval_expr_with_candidates(&pos_expr, svc.universe_mask())?;
+            let svc_cands = project_chain_scope_to_service_seqs(ctx, svc, scope);
+            if svc_cands.is_empty() {
+                continue;
+            }
+            let seq_bm = svc.eval_expr_with_candidates(&pos_expr, Some(&svc_cands))?;
             let mut proj = project_service_seq_bitmap_to_chains(svc, ctx.p3d, &seq_bm);
             proj.retain(|raw_cid| {
                 SeqId::new(raw_cid)
@@ -572,7 +798,7 @@ fn chain_matches_constellation<S: VaultStorage>(
 ) -> anyhow::Result<bool> {
     let view = ctx.p3d.index_view();
     let Some(chain_entry) = view.chain_entry(cid) else {
-        return Ok(false);
+        return Ok(polarity.apply(false));
     };
     if chain_entry.span_len == 0 {
         return Ok(polarity.apply(false));
@@ -602,7 +828,7 @@ fn chain_matches_constellation<S: VaultStorage>(
         .p3d
         .unpack_chain_residues_window(cid, start_0based, eff_len, scratch_res)?
     {
-        return Ok(false);
+        return Ok(polarity.apply(false));
     }
     let eff_gaps = super::structure3d::slice_chain_gap_runs(
         chain_gaps,
@@ -616,7 +842,7 @@ fn chain_matches_constellation<S: VaultStorage>(
         return Ok(polarity.apply(false));
     }
     let Ok((state0, _, _)) = ctx.p3d.load_state0_frame(cid) else {
-        return Ok(false);
+        return Ok(polarity.apply(false));
     };
     let s2 = spec.matches_stage2_frame(
         scratch_res,
@@ -746,7 +972,7 @@ fn eval_seq_id_chain_pred<S: VaultStorage>(
     if ctx.relational_services.is_empty() {
         let pos_bm = ctx.coindexed_svc.eval_expr_with_candidates(
             &FilterExpr::Pred(FieldPredicate::SeqId(pos_np)),
-            (!neg).then_some(scope),
+            Some(scope),
         )?;
         Ok(apply_chain_polarity(scope, pos_bm, neg))
     } else {
@@ -829,10 +1055,7 @@ fn eval_chain_pred<S: VaultStorage>(
     match pred {
         FieldPredicate::Has3d(ConformationFilter::With3dEnsemble) => Ok(scope.clone()),
         FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble) => Ok(RoaringBitmap::new()),
-        // Wave 2: `chain_count` requires `P3dJoinIndex` multi-chain count sidecar.
-        FieldPredicate::ChainCount(_) => anyhow::bail!(
-            "`chain_count` predicate evaluation on `.p3d` chains requires Wave 2 multi-chain indexing (not yet enabled)"
-        ),
+        FieldPredicate::ChainCount(np) => Ok(eval_chain_count_in_chain_space(ctx, np, scope)),
         FieldPredicate::StructureSource { .. }
         | FieldPredicate::StructureLicense { .. }
         | FieldPredicate::StructureCofactor { .. }
@@ -1133,7 +1356,7 @@ mod tests {
         })
     }
 
-    const ALL_66_CANONICAL_CLAUSE_PAIRS: &[(&str, Option<&str>)] = &[
+    const ALL_67_CANONICAL_CLAUSE_PAIRS: &[(&str, Option<&str>)] = &[
         ("tax_id = 9606", Some("tax_id != 9606")),
         ("clade = 'Mammalia'", Some("clade != 'Mammalia'")),
         ("species = 'HUMAN'", Some("species != 'HUMAN'")),
@@ -1147,6 +1370,7 @@ mod tests {
         ("pe = 1", Some("pe != 1")),
         ("reviewed = true", Some("reviewed = false")),
         ("has_3d = true", Some("has_3d = false")),
+        ("chain_count = 1", Some("chain_count != 1")),
         ("tier = 'seed'", Some("tier != 'seed'")),
         (
             "arch = 'PF00069~PF07714'",
@@ -1217,10 +1441,34 @@ mod tests {
         ("triad = 'C-H:2.0..15.0'", Some("triad != 'C-H:2.0..15.0'")),
     ];
 
-    fn arb_chain_expr() -> impl Strategy<Value = FilterExpr> {
-        let leaf = (0..ALL_66_CANONICAL_CLAUSE_PAIRS.len(), any::<bool>()).prop_map(
+    fn arb_chain_scope_inner() -> impl Strategy<Value = FilterExpr> {
+        let allowed_clauses: Vec<&'static str> = ALL_67_CANONICAL_CLAUSE_PAIRS
+            .iter()
+            .flat_map(|&(pos, neg_opt)| {
+                let is_allowed = FilterExpr::parse(&format!("chain({pos})")).is_ok();
+                if is_allowed {
+                    neg_opt.into_iter().chain(std::iter::once(pos)).collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let leaf = (0..allowed_clauses.len()).prop_map(move |idx| {
+            FilterExpr::parse(allowed_clauses[idx]).expect("valid chain-scope leaf")
+        });
+        leaf.prop_recursive(2, 8, 2, |inner| {
+            prop_oneof![
+                inner.clone().prop_map(|e| FilterExpr::Not(Box::new(e))),
+                prop::collection::vec(inner.clone(), 1..=2).prop_map(FilterExpr::And),
+                prop::collection::vec(inner, 1..=2).prop_map(FilterExpr::Or),
+            ]
+        })
+    }
+
+    fn arb_protein_scope_inner() -> impl Strategy<Value = FilterExpr> {
+        let leaf = (0..ALL_67_CANONICAL_CLAUSE_PAIRS.len(), any::<bool>()).prop_map(
             |(idx, use_inline_neg)| {
-                let (pos_s, neg_opt) = ALL_66_CANONICAL_CLAUSE_PAIRS[idx];
+                let (pos_s, neg_opt) = ALL_67_CANONICAL_CLAUSE_PAIRS[idx];
                 let raw = if use_inline_neg {
                     neg_opt.unwrap_or(pos_s)
                 } else {
@@ -1229,44 +1477,62 @@ mod tests {
                 FilterExpr::parse(raw).expect("valid canonical leaf")
             },
         );
-        leaf.prop_recursive(3, 16, 3, |inner| {
+        let chain_leaf = arb_chain_scope_inner().prop_map(|e| FilterExpr::Chain(Box::new(e)));
+        prop_oneof![4 => leaf, 1 => chain_leaf].prop_recursive(2, 10, 2, |inner| {
             prop_oneof![
                 inner.clone().prop_map(|e| FilterExpr::Not(Box::new(e))),
                 inner
                     .clone()
                     .prop_map(|e| FilterExpr::ClustersOf(Box::new(e))),
-                prop::collection::vec(inner.clone(), 1..=3).prop_map(FilterExpr::And),
-                prop::collection::vec(inner, 1..=3).prop_map(FilterExpr::Or),
+                prop::collection::vec(inner.clone(), 1..=2).prop_map(FilterExpr::And),
+                prop::collection::vec(inner, 1..=2).prop_map(FilterExpr::Or),
             ]
         })
     }
 
+    fn arb_chain_expr() -> impl Strategy<Value = FilterExpr> {
+        let leaf = (0..ALL_67_CANONICAL_CLAUSE_PAIRS.len(), any::<bool>()).prop_map(
+            |(idx, use_inline_neg)| {
+                let (pos_s, neg_opt) = ALL_67_CANONICAL_CLAUSE_PAIRS[idx];
+                let raw = if use_inline_neg {
+                    neg_opt.unwrap_or(pos_s)
+                } else {
+                    pos_s
+                };
+                FilterExpr::parse(raw).expect("valid canonical leaf")
+            },
+        );
+        let chain_leaf = arb_chain_scope_inner().prop_map(|e| FilterExpr::Chain(Box::new(e)));
+        let protein_leaf = arb_protein_scope_inner().prop_map(|e| FilterExpr::Protein(Box::new(e)));
+        prop_oneof![4 => leaf, 1 => chain_leaf, 1 => protein_leaf].prop_recursive(
+            3,
+            16,
+            3,
+            |inner| {
+                prop_oneof![
+                    inner.clone().prop_map(|e| FilterExpr::Not(Box::new(e))),
+                    inner
+                        .clone()
+                        .prop_map(|e| FilterExpr::ClustersOf(Box::new(e))),
+                    prop::collection::vec(inner.clone(), 1..=3).prop_map(FilterExpr::And),
+                    prop::collection::vec(inner, 1..=3).prop_map(FilterExpr::Or),
+                ]
+            },
+        )
+    }
+
     #[test]
-    fn test_all_66_canonical_fields_partition_u_p3d_and_inline_negation_matches_not()
+    fn test_all_67_canonical_fields_partition_u_p3d_and_inline_negation_matches_not()
     -> anyhow::Result<()> {
         assert_eq!(
-            ALL_66_CANONICAL_CLAUSE_PAIRS.len() + 1,
+            ALL_67_CANONICAL_CLAUSE_PAIRS.len(),
             CanonicalFilterField::ALL.len(),
-            "Clause table covers all 66 Wave-1 executable CanonicalFilterField variants (+ 1 Wave-2 pending ChainCount == 67)"
+            "Clause table covers all 67 CanonicalFilterField variants"
         );
         let fx = build_demorgan_fixture()?;
         let services = [&fx.sprot_svc, &fx.pfam_svc];
 
-        for pending in [
-            "chain_count >= 1",
-            "chain(plddt >= 80)",
-            "protein(reviewed = true)",
-        ] {
-            let pending_expr = FilterExpr::parse(pending)?;
-            let err = eval_p3d_chain_filter_expr(&fx.p3d, &services, &pending_expr)
-                .expect_err("Wave-2 pending clause must fail closed on .p3d chain filter");
-            assert!(
-                !err.to_string().is_empty(),
-                "expected descriptive Wave-2 fail-closed error for {pending}"
-            );
-        }
-
-        for &(pos_raw, neg_opt) in ALL_66_CANONICAL_CLAUSE_PAIRS {
+        for &(pos_raw, neg_opt) in ALL_67_CANONICAL_CLAUSE_PAIRS {
             let pos_expr = FilterExpr::parse(pos_raw)?;
             let not_pos_expr = FilterExpr::Not(Box::new(pos_expr.clone()));
             let pos_bm = eval_p3d_chain_filter_expr(&fx.p3d, &services, &pos_expr)?;
@@ -1280,9 +1546,7 @@ mod tests {
                 fx.u_p3d,
                 "Non-exhaustive partition on {pos_raw}: pos={pos_bm:?}, not={not_bm:?}"
             );
-            if let Some(neg_raw) = neg_opt
-                && !pos_raw.starts_with("motif_3di")
-            {
+            if let Some(neg_raw) = neg_opt {
                 let neg_expr = FilterExpr::parse(neg_raw)?;
                 let inline_neg_bm = eval_p3d_chain_filter_expr(&fx.p3d, &services, &neg_expr)?;
                 assert_eq!(
@@ -1316,7 +1580,154 @@ mod tests {
     }
 
     #[test]
-    fn proptest_66_field_u_p3d_boolean_algebra_and_de_morgan_laws() -> anyhow::Result<()> {
+    fn test_chain_count_protein_chain_and_species_pdb_parity() -> anyhow::Result<()> {
+        let fx = build_demorgan_fixture()?;
+        let services = [&fx.sprot_svc, &fx.pfam_svc];
+        let eval = |q: &str| {
+            eval_p3d_chain_filter_expr(&fx.p3d, &services, &FilterExpr::parse(q).unwrap()).unwrap()
+        };
+
+        let mut expected_egfr = RoaringBitmap::new();
+        for tok in ["1M17_A", "AF-P00533-F1"] {
+            for sid in fx.p3d.companion_p1d().metadata().lookup_all_accessions(tok) {
+                expected_egfr.insert(sid.get());
+            }
+        }
+        let expected_non_egfr = &fx.u_p3d - &expected_egfr;
+
+        // Fix `species` `is_tax_bound` PDB retain bug: PDB chain `1M17_A` MUST match `species = 'HUMAN'`!
+        assert_eq!(eval("species = 'HUMAN'"), expected_egfr);
+
+        // `chain_count` orphan-chain totality & NNF total-inversion laws:
+        assert!(eval("chain_count = 0").is_empty());
+        assert_eq!(eval("chain_count >= 1"), fx.u_p3d);
+        assert_eq!(eval("chain_count != 0"), fx.u_p3d);
+        assert_eq!(eval("chain_count >= 2"), expected_egfr);
+        assert_eq!(eval("chain_count < 2"), expected_non_egfr);
+        assert_eq!(eval("chain_count = 1"), expected_non_egfr);
+        assert_eq!(eval("NOT (chain_count >= 2)"), eval("chain_count < 2"));
+
+        // `FilterExpr::Protein` and `FilterExpr::Chain` on `.p3d`-rooted queries:
+        let orphan_id = fx
+            .p3d
+            .companion_p1d()
+            .metadata()
+            .lookup_accession("7ORP_A")
+            .expect("7ORP_A")
+            .get();
+        let prot_all = eval("protein(all)");
+        assert!(!prot_all.contains(orphan_id));
+        assert_eq!(prot_all.len(), 3);
+        assert_eq!(
+            eval("NOT protein(all)").iter().collect::<Vec<_>>(),
+            vec![orphan_id]
+        );
+        assert_eq!(
+            eval("protein(reviewed = true AND chain(source = 'pdb'))"),
+            expected_egfr
+        );
+
+        let pdb_id = fx
+            .p3d
+            .companion_p1d()
+            .metadata()
+            .lookup_accession("1M17_A")
+            .expect("1M17_A")
+            .get();
+        assert_eq!(
+            eval("chain(source = 'pdb' AND cofactor = 'ZN')")
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![pdb_id]
+        );
+
+        // `clusters_of` prevents multi-service negation split-brain & protein-space leakage:
+        assert_eq!(eval("clusters_of(family != 'PF00069')"), expected_non_egfr);
+        assert!(eval("clusters_of(source = 'pdb' AND plddt >= 90)").is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_clusters_of_retains_1d_only_seeds_and_guards_untaxed_clade() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let pvtax = build_synthetic_pvtax(tmp.path())?;
+        let seq_1d_human = "MACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVW";
+        let seq_3d_mouse = "MACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVA";
+
+        // Build `.p3d` containing ONLY `seq_3d_mouse` (`P99999_MOUSE`); `seq_1d_human` has NO 3D chain!
+        let p3d_path = tmp.path().join("structures.p3d");
+        let mut pw = StructureVaultWriter::new();
+        push_fixture_chain(
+            &mut pw,
+            FixtureChainSpec {
+                acc: "AF-P99999-F1",
+                sec: Some("KIN_MOUSE"),
+                seq_str: seq_3d_mouse,
+                tax: Some(562),
+                src: StructureSource::AfdbSwissProt,
+                qual_q: 90,
+                cof: None,
+            },
+        )?;
+        pw.finish(&p3d_path)?;
+        let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+            &p3d_path,
+        )?)?);
+
+        // Build `.pvault` cluster with BOTH 1D-only `P88888_HUMAN` and 3D-modeled `P99999_MOUSE` in cluster 0.
+        let sto = format!(
+            concat!(
+                "# STOCKHOLM 1.0\n#=GF ID MixedCluster\n#=GF AC PF90010.1\n",
+                "#=GS sp|P88888|KIN_HUMAN DE Human 1D-only kinase OS=Homo sapiens OX=9606 GN=KINH PE=1 SV=1\n",
+                "#=GS sp|P99999|KIN_MOUSE DE Mouse 3D kinase OS=Escherichia coli OX=562 GN=KINM PE=1 SV=1\n",
+                "sp|P88888|KIN_HUMAN {seq_1d_human}\n",
+                "sp|P99999|KIN_MOUSE {seq_3d_mouse}\n",
+                "//\n",
+            ),
+            seq_1d_human = seq_1d_human,
+            seq_3d_mouse = seq_3d_mouse
+        );
+        let pv_path = tmp.path().join("mixed.pvault");
+        let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+        vw.set_taxonomy_fallback(Arc::clone(&pvtax));
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+        vw.finish(&pv_path)?;
+
+        let taxed_reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&pv_path)?)?.with_taxonomy(Arc::clone(&pvtax)),
+        );
+        let untaxed_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+        let taxed_svc = VaultService::new(taxed_reader).with_structure_vault(Arc::clone(&p3d));
+        let untaxed_svc = VaultService::new(untaxed_reader).with_structure_vault(Arc::clone(&p3d));
+
+        // 1D-only human seed expands to cluster 0 and projects to mouse 3D chain 0!
+        let bm_species = eval_p3d_chain_filter_expr(
+            &p3d,
+            &[&taxed_svc],
+            &FilterExpr::parse("clusters_of(species = 'HUMAN')")?,
+        )?;
+        assert_eq!(bm_species.iter().collect::<Vec<_>>(), vec![0]);
+
+        // Scope invariance: narrowed `scope` matches full-universe result intersected with `scope`.
+        let bm_narrow = eval_p3d_chain_filter_expr(
+            &p3d,
+            &[&taxed_svc],
+            &FilterExpr::parse("source = 'afdb' AND clusters_of(species = 'HUMAN')")?,
+        )?;
+        assert_eq!(bm_narrow, bm_species);
+
+        // Untaxed companion service must NOT trigger a missing-pvtax error when another service provides taxonomy.
+        let bm_clade = eval_p3d_chain_filter_expr(
+            &p3d,
+            &[&taxed_svc, &untaxed_svc],
+            &FilterExpr::parse("clusters_of(clade = 'Mammalia')")?,
+        )?;
+        assert_eq!(bm_clade.iter().collect::<Vec<_>>(), vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn proptest_67_field_u_p3d_boolean_algebra_and_de_morgan_laws() -> anyhow::Result<()> {
         let fx = build_demorgan_fixture()?;
         let services = [&fx.sprot_svc, &fx.pfam_svc];
         let mut runner =
@@ -1354,7 +1765,7 @@ mod tests {
                 let _ = bm_b;
                 Ok(())
             })
-            .expect("66-field U_p3d De Morgan proptest");
+            .expect("67-field U_p3d De Morgan proptest");
         Ok(())
     }
 }
