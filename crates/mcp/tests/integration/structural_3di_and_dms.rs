@@ -742,9 +742,19 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
             .any(|v| v.as_str() == Some("Mitochondrion")),
         "expected Mitochondrion compartment hint from MEM1, got {compartments:?}"
     );
-    let cofactors = chain0["cofactor_hints"].as_array().unwrap();
-    assert!(cofactors.iter().any(|v| v.as_str() == Some("EC 2.7.11.1")));
-    assert!(cofactors.iter().any(|v| v.as_str() == Some("Mg2+")));
+    assert!(chain0.get("cofactor_hints").is_none());
+    assert!(sc.get("cofactor_summary").is_none());
+    let cofactors = chain0["cofactors"].as_array().unwrap();
+    assert!(
+        cofactors
+            .iter()
+            .any(|v| v["label"].as_str() == Some("EC 2.7.11.1"))
+    );
+    assert!(
+        cofactors
+            .iter()
+            .any(|v| v["label"].as_str() == Some("Mg2+"))
+    );
 
     // 2. Unanchored parity (`< 90%` centroid identity abstains `construct_fitness` & keeps `apc_background_corrected` gating)
     assert!(

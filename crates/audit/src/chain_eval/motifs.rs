@@ -2,7 +2,7 @@
 
 use super::holo_propagate::{annotation_from_cofactor_hint, annotation_from_verified_3d_code};
 use super::{ChainEvolutionaryAnd3dExtras, PrecomputedChainSpine, SingleChainAuditInput};
-use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto};
+use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorProvenance};
 use crate::projection::AtomConstructProjection;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent, SolubleCoreCropDto,
@@ -42,7 +42,6 @@ impl StructuredLiabilityMotif {
 
 pub(crate) struct PartitionedChainMotifs {
     pub(crate) liability_motifs: Vec<StructuredLiabilityMotif>,
-    pub(crate) cofactor_hints: Vec<String>,
     pub(crate) cofactors: Vec<CofactorAnnotationDto>,
     pub(crate) nglyc_spans: Vec<ConstructSpan1>,
 }
@@ -62,6 +61,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) states_3di: Option<&'a [pvault_core::types::State3Di]>,
     pub(crate) refuted_3d_metal_spans: &'a [(&'static str, [u16; 2])],
     pub(crate) verified_3d_hx3h_spans: &'a [[u16; 2]],
+    pub(crate) metal_coordinated_residues: &'a [ConstructPos1],
 }
 
 pub(crate) fn scan_sequence_motifs_with_projected_3di(
@@ -128,27 +128,43 @@ pub(crate) fn scan_sequence_motifs_with_projected_3di(
     hits
 }
 
-fn merge_extra_cofactor_hints(
-    cofactor_hints: &mut Vec<String>,
+fn upsert_cofactor_annotation(
+    cofactors: &mut Vec<CofactorAnnotationDto>,
+    ann: CofactorAnnotationDto,
+) {
+    if let Some(existing) = cofactors.iter_mut().find(|e| e.label == ann.label) {
+        existing.provenance = existing.provenance.max(ann.provenance);
+        existing.verified_3d = existing.provenance.is_verified_3d();
+    } else {
+        cofactors.push(ann);
+    }
+}
+
+fn merge_extra_cofactors(
+    cofactors: &mut Vec<CofactorAnnotationDto>,
     raw_cofactor_hints: Vec<String>,
     surface_audit: Option<&ChainSurfaceAuditDto>,
 ) {
     for hint in raw_cofactor_hints {
-        if !cofactor_hints.contains(&hint) {
-            cofactor_hints.push(hint);
-        }
+        upsert_cofactor_annotation(
+            cofactors,
+            annotation_from_cofactor_hint(&hint, CofactorProvenance::Motif1d),
+        );
     }
-    let has_specific_metal_or_fes = cofactor_hints.iter().any(|h| {
-        let l = h.to_ascii_lowercase();
+    let has_specific_metal_or_fes = cofactors.iter().any(|c| {
+        let l = c.label.to_ascii_lowercase();
         l.contains("fe") || l.contains("zn") || l.contains("zinc") || l.contains("iron")
     });
     if surface_audit.is_some_and(|s| s.metal_coordinated_cysteines_count > 0)
         && !has_specific_metal_or_fes
     {
-        let zn_hint = "Zn2+ / structural metal".to_owned();
-        if !cofactor_hints.contains(&zn_hint) {
-            cofactor_hints.push(zn_hint);
-        }
+        upsert_cofactor_annotation(
+            cofactors,
+            annotation_from_cofactor_hint(
+                "Zn2+ / structural metal",
+                CofactorProvenance::Geometry3d,
+            ),
+        );
     }
 }
 
@@ -162,6 +178,7 @@ struct SpineMotifPartitionSpec<'a> {
     target_core_bounds: Option<ConstructSpan1>,
     mature_span: Option<ConstructSpan1>,
     topology_spans: &'a [TopologySpanDto],
+    metal_coordinated_residues: &'a [ConstructPos1],
 }
 
 fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> PartitionedChainMotifs {
@@ -187,20 +204,12 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         states_3di: states_3di_slice,
         refuted_3d_metal_spans: &spec.spine.core.refuted_3d_metal_spans,
         verified_3d_hx3h_spans: &spec.spine.core.verified_3d_hx3h_spans,
+        metal_coordinated_residues: spec.metal_coordinated_residues,
     };
     let mut out = partition_chain_motifs(&spec.spine.matched_motifs, &ctx);
     for &cf in &spec.spine.verified_3d_cofactors {
-        let cf_str = cf.as_str().to_owned();
-        if !out.cofactor_hints.contains(&cf_str) {
-            out.cofactor_hints.push(cf_str);
-        }
-        if let Some(ann) = annotation_from_verified_3d_code(cf)
-            && !out
-                .cofactors
-                .iter()
-                .any(|existing| existing.label == ann.label)
-        {
-            out.cofactors.push(ann);
+        if let Some(ann) = annotation_from_verified_3d_code(cf) {
+            upsert_cofactor_annotation(&mut out.cofactors, ann);
         }
     }
     out
@@ -214,6 +223,10 @@ pub(super) fn partition_and_merge_chain_motifs(
     evo_3d: &ChainEvolutionaryAnd3dExtras,
 ) -> PartitionedChainMotifs {
     let sp_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
+    let metal_coordinated_residues = evo_3d
+        .surface_audit
+        .as_ref()
+        .map_or(&[][..], |s| s.metal_coordinated_residues.as_slice());
     let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
         spine: input.spine,
         construct_slice: input.chain.as_polypeptide_slice(),
@@ -224,24 +237,13 @@ pub(super) fn partition_and_merge_chain_motifs(
         target_core_bounds: cleavage_profile.target_core_span,
         mature_span: cleavage_profile.mature_span,
         topology_spans: &soluble_core_crop.topology_spans,
+        metal_coordinated_residues,
     });
-    merge_extra_cofactor_hints(
-        &mut motifs.cofactor_hints,
+    merge_extra_cofactors(
+        &mut motifs.cofactors,
         raw_cofactor_hints,
         evo_3d.surface_audit.as_ref(),
     );
-    let has_3d_metal = evo_3d
-        .surface_audit
-        .as_ref()
-        .is_some_and(|s| s.metal_coordinated_cysteines_count > 0);
-    for hint in &motifs.cofactor_hints {
-        if !motifs.cofactors.iter().any(|c| c.label == *hint) {
-            let is_3d_verified = has_3d_metal && hint == "Zn2+ / structural metal";
-            motifs
-                .cofactors
-                .push(annotation_from_cofactor_hint(hint, is_3d_verified));
-        }
-    }
     motifs
 }
 
@@ -397,7 +399,7 @@ pub(crate) fn partition_chain_motifs(
 ) -> PartitionedChainMotifs {
     let _ = ctx.states_3di;
     let mut liability_motifs = Vec::new();
-    let mut cofactor_hints = Vec::new();
+    let mut cofactors = Vec::new();
     let residues = ctx.construct_slice.residues();
     let nglyc_spans = scan_unconditional_nglyc_spans(
         residues,
@@ -413,7 +415,7 @@ pub(crate) fn partition_chain_motifs(
             ctx,
             &mut ploop_spans,
             &mut liability_motifs,
-            &mut cofactor_hints,
+            &mut cofactors,
         );
     }
 
@@ -431,10 +433,19 @@ pub(crate) fn partition_chain_motifs(
             .collect();
     for span in &active_metal_spans {
         if span.motif_id == "nifq_mofes" {
-            let nifq_label = "NifQ [Mo-3Fe-4S] Cofactor Cluster".to_owned();
-            if !cofactor_hints.contains(&nifq_label) {
-                cofactor_hints.push(nifq_label);
-            }
+            let overlaps_metal_geom = ctx
+                .metal_coordinated_residues
+                .iter()
+                .any(|p| p.get() >= span.start_pos && p.get() <= span.end_pos);
+            let provenance = if overlaps_metal_geom {
+                CofactorProvenance::Geometry3d
+            } else {
+                CofactorProvenance::Motif1d
+            };
+            upsert_cofactor_annotation(
+                &mut cofactors,
+                annotation_from_cofactor_hint("NifQ [Mo-3Fe-4S] Cofactor Cluster", provenance),
+            );
         }
     }
 
@@ -442,8 +453,7 @@ pub(crate) fn partition_chain_motifs(
     append_sea_autoproteolysis_if_eligible(ctx, &ploop_spans, &mut liability_motifs);
     PartitionedChainMotifs {
         liability_motifs,
-        cofactor_hints,
-        cofactors: Vec::new(),
+        cofactors,
         nglyc_spans,
     }
 }
@@ -453,7 +463,7 @@ fn collect_matched_catalog_motif(
     ctx: &ContextualMotifContext<'_>,
     ploop_spans: &mut Vec<[u16; 2]>,
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
-    cofactor_hints: &mut Vec<String>,
+    cofactors: &mut Vec<CofactorAnnotationDto>,
 ) {
     if is_nucleotide_ploop_motif(m) {
         for sp in &m.spans {
@@ -497,29 +507,44 @@ fn collect_matched_catalog_motif(
         m.category,
         pvault_query::prosite::MotifCategory::CofactorMetal
     ) {
-        if m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h" {
+        let provenance = if m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h" {
             if !m.spans.iter().any(|sp| {
                 ctx.verified_3d_hx3h_spans
                     .contains(&[sp.start_1based(), sp.end_1based()])
             }) {
                 return;
             }
-        } else if is_multi_knuckle_structural_metal_motif_id(&m.id)
-            && !m.spans.is_empty()
-            && m.spans.iter().all(|sp| {
-                is_span_refuted_in_3d(
-                    ctx.refuted_3d_metal_spans,
-                    m.id.as_str(),
-                    sp.start_1based(),
-                    sp.end_1based(),
-                )
-            })
-        {
-            return;
-        }
-        if !cofactor_hints.contains(&m.name) {
-            cofactor_hints.push(m.name.clone());
-        }
+            CofactorProvenance::Geometry3d
+        } else if is_multi_knuckle_structural_metal_motif_id(&m.id) {
+            if !m.spans.is_empty()
+                && m.spans.iter().all(|sp| {
+                    is_span_refuted_in_3d(
+                        ctx.refuted_3d_metal_spans,
+                        m.id.as_str(),
+                        sp.start_1based(),
+                        sp.end_1based(),
+                    )
+                })
+            {
+                return;
+            }
+            let overlaps_metal_geom = m.spans.iter().any(|sp| {
+                ctx.metal_coordinated_residues
+                    .iter()
+                    .any(|p| p.get() >= sp.start_1based() && p.get() <= sp.end_1based())
+            });
+            if overlaps_metal_geom {
+                CofactorProvenance::Geometry3d
+            } else {
+                CofactorProvenance::Motif1d
+            }
+        } else {
+            CofactorProvenance::Motif1d
+        };
+        upsert_cofactor_annotation(
+            cofactors,
+            annotation_from_cofactor_hint(&m.name, provenance),
+        );
     }
 }
 

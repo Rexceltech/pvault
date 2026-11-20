@@ -4,8 +4,8 @@
 use crate::compaction::{MAX_MCP_RESPONSE_BYTES, ToolEnvelopeMode};
 use pvault_audit::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditReportDto, ConstructColumnViolationDto,
-    ConstructDiagnosticItemDto, ConstructDomainSpanDto, ConstructNoveltyStatus,
-    ConstructTemplateMutationDto, OrthologBackupDto, SharedPdbAssemblyDto,
+    ConstructDiagnosticItemDto, ConstructDiagnosticState, ConstructDomainSpanDto,
+    ConstructNoveltyStatus, ConstructTemplateMutationDto, OrthologBackupDto, SharedPdbAssemblyDto,
     SynthesizedConstructVariantDto,
 };
 use pvault_core::biophysics::{
@@ -20,6 +20,7 @@ use pvault_query::reader::{
 use pvault_query::service::ConstructRescueReportDto;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Canonical typed MCP response envelope flattening [`ConstructAuditReportDto`] (`INV-AUDIT-PARITY-3`, `INV-5.1`).
 #[derive(Clone, Debug, Serialize)]
@@ -212,11 +213,12 @@ pub(super) struct McpChainViabilityWire {
     pub(super) aliphatic_index: f32,
     pub(super) net_charge_ph74: f32,
     pub(super) status: ConstructPreFlightStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) liability_motifs: Vec<String>,
     pub(super) compartment_hints: Vec<String>,
-    pub(super) cofactor_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) cofactors: Vec<pvault_audit::CofactorAnnotationDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) backup_orthologs: Vec<OrthologBackupDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cleavage_profile: Option<McpCleavageProfileWire>,
@@ -280,7 +282,6 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             status: c.status,
             liability_motifs: c.liability_motifs,
             compartment_hints: c.compartment_hints,
-            cofactor_hints: c.cofactor_hints,
             cofactors: c.cofactors,
             backup_orthologs: c.backup_orthologs,
             cleavage_profile: Some(McpCleavageProfileWire::from(c.cleavage_profile)),
@@ -319,11 +320,12 @@ pub(super) struct McpAuditReportWire {
     pub(super) operon_pair_count: usize,
     pub(super) compartment_conflict: bool,
     pub(super) compartment_summary: String,
-    pub(super) cofactor_summary: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) cofactors: Vec<pvault_audit::CofactorAnnotationDto>,
     pub(super) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     pub(super) diagnostics: Vec<ConstructDiagnosticItemDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) diagnostics_truncated_count: Option<u16>,
     pub(super) chains: Vec<McpChainViabilityWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
@@ -346,10 +348,10 @@ impl From<ConstructAuditReportDto> for McpAuditReportWire {
             operon_pair_count: r.operon_pair_count,
             compartment_conflict: r.compartment_conflict,
             compartment_summary: r.compartment_summary,
-            cofactor_summary: r.cofactor_summary,
             cofactors: r.cofactors,
             shared_pdb_assemblies: r.shared_pdb_assemblies,
             diagnostics: r.diagnostics,
+            diagnostics_truncated_count: None,
             chains: r
                 .chains
                 .into_iter()
@@ -400,11 +402,269 @@ pub(super) fn compact_evaluate_construct_for_id(
     compact_evaluate_construct_with_limit(resp, req_id, MAX_MCP_RESPONSE_BYTES)
 }
 
+fn update_diagnostics_truncated_count(report: &mut McpAuditReportWire, stage0_orig_count: usize) {
+    let omitted = stage0_orig_count.saturating_sub(report.diagnostics.len());
+    report.diagnostics_truncated_count =
+        (omitted > 0).then(|| u16::try_from(omitted).unwrap_or(u16::MAX));
+}
+
+#[inline]
+fn is_pinned_diagnostic(d: &ConstructDiagnosticItemDto) -> bool {
+    d.chain_id.is_none()
+        || matches!(
+            d.severity,
+            ConstructDiagnosticSeverity::Error | ConstructDiagnosticSeverity::Warning
+        )
+}
+
+fn push_round_robin_chain_tier(
+    diags: &[ConstructDiagnosticItemDto],
+    indices: &[usize],
+    selected: &mut Vec<usize>,
+    limit: usize,
+) {
+    let mut by_chain: BTreeMap<u32, VecDeque<usize>> = BTreeMap::new();
+    for &idx in indices {
+        if let Some(cid) = diags[idx].chain_id {
+            by_chain.entry(cid).or_default().push_back(idx);
+        }
+    }
+    while selected.len() < limit {
+        let mut progressed = false;
+        for q in by_chain.values_mut() {
+            if selected.len() >= limit {
+                break;
+            }
+            if let Some(idx) = q.pop_front() {
+                selected.push(idx);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+}
+
+fn select_pinned_indices(
+    diags: &[ConstructDiagnosticItemDto],
+    pinned: &[usize],
+    limit: usize,
+) -> Vec<usize> {
+    if pinned.len() <= limit {
+        return pinned.to_vec();
+    }
+    let mut selected = Vec::with_capacity(limit);
+    let mut chain_errors = Vec::new();
+    let mut complex_warnings = Vec::new();
+    let mut chain_warnings = Vec::new();
+    let mut complex_other = Vec::new();
+    for &idx in pinned {
+        let d = &diags[idx];
+        match (d.chain_id.is_none(), d.severity) {
+            (true, ConstructDiagnosticSeverity::Error) => {
+                if selected.len() < limit {
+                    selected.push(idx);
+                }
+            }
+            (false, ConstructDiagnosticSeverity::Error) => chain_errors.push(idx),
+            (true, ConstructDiagnosticSeverity::Warning) => complex_warnings.push(idx),
+            (false, ConstructDiagnosticSeverity::Warning) => chain_warnings.push(idx),
+            (true, _) => complex_other.push(idx),
+            (false, _) => {}
+        }
+    }
+    push_round_robin_chain_tier(diags, &chain_errors, &mut selected, limit);
+    for idx in complex_warnings {
+        if selected.len() >= limit {
+            break;
+        }
+        selected.push(idx);
+    }
+    push_round_robin_chain_tier(diags, &chain_warnings, &mut selected, limit);
+    for idx in complex_other {
+        if selected.len() >= limit {
+            break;
+        }
+        selected.push(idx);
+    }
+    selected
+}
+
+fn build_chain_nonpinned_units(
+    diags: &[ConstructDiagnosticItemDto],
+    nonpinned: &[usize],
+    pinned_pair_keys: &BTreeSet<(u32, u8)>,
+) -> BTreeMap<u32, VecDeque<Vec<usize>>> {
+    let mut by_chain_cat: BTreeMap<(u32, u8), Vec<usize>> = BTreeMap::new();
+    for &idx in nonpinned {
+        if let Some(cid) = diags[idx].chain_id {
+            by_chain_cat
+                .entry((cid, diags[idx].category as u8))
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut per_chain_units: BTreeMap<u32, Vec<(bool, usize, Vec<usize>)>> = BTreeMap::new();
+    for ((cid, cat), indices) in by_chain_cat {
+        let mut raw_rows = Vec::new();
+        let mut crop_rows = Vec::new();
+        let mut other_rows = Vec::new();
+        for idx in indices {
+            match diags[idx].construct_state {
+                Some(ConstructDiagnosticState::RawOnly) => raw_rows.push(idx),
+                Some(ConstructDiagnosticState::CroppedOnly) => crop_rows.push(idx),
+                Some(ConstructDiagnosticState::Both) | None => other_rows.push(idx),
+            }
+        }
+        let mut used_crop = vec![false; crop_rows.len()];
+        let is_pinned_companion_cat = pinned_pair_keys.contains(&(cid, cat));
+        let chain_vec = per_chain_units.entry(cid).or_default();
+        for raw_idx in raw_rows {
+            let match_pos = crop_rows
+                .iter()
+                .enumerate()
+                .position(|(pos, &c_idx)| {
+                    !used_crop[pos] && diags[c_idx].code == diags[raw_idx].code
+                })
+                .or_else(|| used_crop.iter().position(|&used| !used));
+            if let Some(pos) = match_pos {
+                used_crop[pos] = true;
+                let c_idx = crop_rows[pos];
+                chain_vec.push((false, raw_idx.min(c_idx), vec![raw_idx, c_idx]));
+            } else {
+                chain_vec.push((is_pinned_companion_cat, raw_idx, vec![raw_idx]));
+            }
+        }
+        for (pos, c_idx) in crop_rows.into_iter().enumerate() {
+            if !used_crop[pos] {
+                chain_vec.push((is_pinned_companion_cat, c_idx, vec![c_idx]));
+            }
+        }
+        for idx in other_rows {
+            chain_vec.push((false, idx, vec![idx]));
+        }
+    }
+    let mut queues: BTreeMap<u32, VecDeque<Vec<usize>>> = BTreeMap::new();
+    for (cid, mut units) in per_chain_units {
+        units.sort_by_key(|(is_comp, min_idx, _)| (u8::from(!*is_comp), *min_idx));
+        queues.insert(cid, units.into_iter().map(|(_, _, rows)| rows).collect());
+    }
+    queues
+}
+
+fn take_one_single_row_unit(queues: &mut BTreeMap<u32, VecDeque<Vec<usize>>>) -> Option<usize> {
+    for q in queues.values_mut() {
+        if q.front().is_some_and(|u| u.len() == 1) {
+            return q.pop_front().and_then(|u| u.into_iter().next());
+        }
+    }
+    for q in queues.values_mut() {
+        if let Some(pos) = q.iter().position(|u| u.len() == 1) {
+            return q.remove(pos).and_then(|u| u.into_iter().next());
+        }
+    }
+    for q in queues.values_mut() {
+        if let Some(u) = q.pop_front() {
+            return u.into_iter().next();
+        }
+    }
+    None
+}
+
+fn fill_round_robin_units(
+    queues: &mut BTreeMap<u32, VecDeque<Vec<usize>>>,
+    mut remaining: usize,
+    selected: &mut Vec<usize>,
+) {
+    while remaining > 0 {
+        let mut progressed = false;
+        for q in queues.values_mut() {
+            if remaining == 0 {
+                break;
+            }
+            if let Some(front) = q.front()
+                && front.len() <= remaining
+                && let Some(unit) = q.pop_front()
+            {
+                remaining = remaining.saturating_sub(unit.len());
+                selected.extend(unit);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            if remaining == 1
+                && let Some(idx) = take_one_single_row_unit(queues)
+            {
+                selected.push(idx);
+            }
+            break;
+        }
+    }
+}
+
+/// Deterministically compacts `diagnostics` to at most `limit` rows (`INV-6`):
+/// 1. Pins all complex-level (`chain_id.is_none()`) and `Error`/`Warning` diagnostics first.
+/// 2. Partitions non-pinned chain diagnostics into deterministic 1- or 2-row `(RawOnly, CroppedOnly)`
+///    pair units by `(chain_id, category)`.
+/// 3. Fills remaining budget via ascending-`chain_id` round-robin so Chain #1 never starves
+///    Chains #2..#N, preserving canonical order on emitted rows.
+fn compact_diagnostics_pinned_round_robin(
+    diags: &mut Vec<ConstructDiagnosticItemDto>,
+    limit: usize,
+) {
+    if diags.len() <= limit {
+        return;
+    }
+    if limit == 0 {
+        diags.clear();
+        return;
+    }
+    let mut pinned = Vec::new();
+    let mut nonpinned = Vec::new();
+    let mut pinned_pair_keys: BTreeSet<(u32, u8)> = BTreeSet::new();
+    for (idx, d) in diags.iter().enumerate() {
+        if is_pinned_diagnostic(d) {
+            pinned.push(idx);
+            if let Some(cid) = d.chain_id
+                && matches!(
+                    d.construct_state,
+                    Some(ConstructDiagnosticState::RawOnly | ConstructDiagnosticState::CroppedOnly)
+                )
+            {
+                pinned_pair_keys.insert((cid, d.category as u8));
+            }
+        } else {
+            nonpinned.push(idx);
+        }
+    }
+    let mut selected = select_pinned_indices(diags, &pinned, limit);
+    let remaining = limit.saturating_sub(selected.len());
+    if remaining > 0 && !nonpinned.is_empty() {
+        let mut queues = build_chain_nonpinned_units(diags, &nonpinned, &pinned_pair_keys);
+        fill_round_robin_units(&mut queues, remaining, &mut selected);
+    }
+    selected.sort_unstable();
+    let mut keep = vec![false; diags.len()];
+    for idx in selected {
+        if let Some(slot) = keep.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    let mut i = 0usize;
+    diags.retain(|_| {
+        let kept = keep[i];
+        i += 1;
+        kept
+    });
+}
+
 fn compact_evaluate_construct_with_limit(
     resp: &mut McpEvaluateConstructResponse,
     req_id: &Value,
     max_bytes: usize,
 ) -> anyhow::Result<Value> {
+    let stage0_orig_diag_count = resp.report.diagnostics.len();
     // Stage 0: Strip multi-hundred-byte inline variant/ortholog sequences and cap pathological headers;
     // retain full untruncated chains, buffer_audit + cropped_buffer_audit ([f32; 17] curves), surface_audit,
     // removed_functional_motifs, and epistasis (`preview_truncated = false`).
@@ -428,32 +688,37 @@ fn compact_evaluate_construct_with_limit(
     }
 
     resp.preview_truncated = true;
-    apply_stage1_construct_compaction(&mut resp.report);
+    apply_stage1_construct_compaction(&mut resp.report, stage0_orig_diag_count);
     if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
         return Ok(val);
     }
 
-    apply_stage2_construct_compaction(resp);
+    apply_stage2_construct_compaction(resp, stage0_orig_diag_count);
     if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
         return Ok(val);
     }
 
-    apply_stage3_construct_compaction(&mut resp.report);
+    apply_stage3_construct_compaction(&mut resp.report, stage0_orig_diag_count);
     if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
         return Ok(val);
     }
 
-    apply_stage4_multimer_compaction(resp, req_id, max_bytes)
+    apply_stage4_multimer_compaction(resp, req_id, max_bytes, stage0_orig_diag_count)
 }
 
-fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
+fn apply_stage1_construct_compaction(
+    report: &mut McpAuditReportWire,
+    stage0_orig_diag_count: usize,
+) {
     let is_single_chain = report.chains.len() <= 1;
     report
         .diagnostics
         .retain(|d| d.severity != ConstructDiagnosticSeverity::Pass);
-    report
-        .diagnostics
-        .truncate(if is_single_chain { 16 } else { 12 });
+    compact_diagnostics_pinned_round_robin(
+        &mut report.diagnostics,
+        if is_single_chain { 16 } else { 12 },
+    );
+    update_diagnostics_truncated_count(report, stage0_orig_diag_count);
     for d in &mut report.diagnostics {
         d.remediation = None;
         if is_single_chain {
@@ -503,7 +768,6 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
         ch.liability_motifs
             .truncate(if is_single_chain { 4 } else { 2 });
         ch.compartment_hints.truncate(2);
-        ch.cofactor_hints.truncate(2);
         ch.cofactors.truncate(2);
         if let Some(ref mut crop) = ch.soluble_core_crop {
             crop.topology_spans.clear();
@@ -553,7 +817,6 @@ fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
     ch.chemical_liabilities.clear();
     ch.liability_motifs.clear();
     ch.compartment_hints.clear();
-    ch.cofactor_hints.clear();
     ch.cofactors.clear();
     ch.cleavage_profile = None;
     ch.buffer_audit = None;
@@ -570,20 +833,25 @@ fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
     }
 }
 
-fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
+fn apply_stage2_construct_compaction(
+    resp: &mut McpEvaluateConstructResponse,
+    stage0_orig_diag_count: usize,
+) {
     if resp.exported_path.is_some() {
         resp.output_path = None;
     }
     let report = &mut resp.report;
     report.diagnostics.retain(|d| {
-        matches!(
-            d.severity,
-            ConstructDiagnosticSeverity::Error | ConstructDiagnosticSeverity::Warning
-        ) || d.code == "CLADE_CONSERVATION_SKIPPED"
+        d.chain_id.is_none()
+            || matches!(
+                d.severity,
+                ConstructDiagnosticSeverity::Error | ConstructDiagnosticSeverity::Warning
+            )
+            || d.code == "CLADE_CONSERVATION_SKIPPED"
     });
-    report.diagnostics.truncate(8);
+    compact_diagnostics_pinned_round_robin(&mut report.diagnostics, 8);
+    update_diagnostics_truncated_count(report, stage0_orig_diag_count);
     truncate_utf8_chars(&mut report.compartment_summary, 64);
-    report.cofactor_summary.truncate(2);
     report.cofactors.truncate(2);
     report.shared_pdb_assemblies.truncate(2);
     if let Some(ref mut lb) = report.batch_leaderboard {
@@ -608,7 +876,6 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
         ch.chemical_liabilities.clear();
         ch.liability_motifs.clear();
         ch.compartment_hints.truncate(1);
-        ch.cofactor_hints.truncate(1);
         ch.cofactors.truncate(1);
         if !is_single_chain {
             ch.cleavage_profile = None;
@@ -635,13 +902,16 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
     }
 }
 
-fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
+fn apply_stage3_construct_compaction(
+    report: &mut McpAuditReportWire,
+    stage0_orig_diag_count: usize,
+) {
     let has_suite = report.batch_leaderboard.is_some() || report.dms_window.is_some();
-    report.diagnostics.truncate(if has_suite { 2 } else { 4 });
+    compact_diagnostics_pinned_round_robin(&mut report.diagnostics, if has_suite { 2 } else { 4 });
+    update_diagnostics_truncated_count(report, stage0_orig_diag_count);
     for d in &mut report.diagnostics {
         truncate_utf8_chars(&mut d.message, 80);
     }
-    report.cofactor_summary.clear();
     report.cofactors.clear();
     report.shared_pdb_assemblies.clear();
     truncate_utf8_chars(&mut report.compartment_summary, 48);
@@ -667,7 +937,6 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
         ch.template_mutations.clear();
         ch.putative_nglyc_positions.clear();
         ch.compartment_hints.clear();
-        ch.cofactor_hints.clear();
         ch.cofactors.clear();
         if let Some(ref mut crop) = ch.soluble_core_crop {
             crop.removed_functional_motifs.clear();
@@ -683,8 +952,10 @@ fn apply_stage4_multimer_compaction(
     resp: &mut McpEvaluateConstructResponse,
     req_id: &Value,
     max_bytes: usize,
+    stage0_orig_diag_count: usize,
 ) -> anyhow::Result<Value> {
-    resp.report.diagnostics.truncate(2);
+    compact_diagnostics_pinned_round_robin(&mut resp.report.diagnostics, 2);
+    update_diagnostics_truncated_count(&mut resp.report, stage0_orig_diag_count);
     for ch in &mut resp.report.chains {
         ch.buffer_audit = None;
         ch.construct_rescue = None;
@@ -717,6 +988,7 @@ fn apply_stage4_multimer_compaction(
         }
         if max_chains == 0 {
             resp.report.diagnostics.clear();
+            update_diagnostics_truncated_count(&mut resp.report, stage0_orig_diag_count);
         }
         if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
             return Ok(val);
@@ -777,7 +1049,6 @@ mod tests {
             status: ConstructPreFlightStatus::Warning,
             liability_motifs: Vec::new(),
             compartment_hints: Vec::new(),
-            cofactor_hints: Vec::new(),
             cofactors: Vec::new(),
             backup_orthologs: Vec::new(),
             cleavage_profile: evaluate_cleavage_and_mature_profile(
@@ -820,7 +1091,6 @@ mod tests {
             operon_pair_count: 0,
             compartment_conflict: false,
             compartment_summary: "Cytosolic".to_owned(),
-            cofactor_summary: Vec::new(),
             cofactors: Vec::new(),
             shared_pdb_assemblies: Vec::new(),
             diagnostics: Vec::new(),
@@ -851,8 +1121,9 @@ mod tests {
         );
         assert!(stage0_val["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
 
-        apply_stage1_construct_compaction(&mut resp.report);
-        apply_stage2_construct_compaction(&mut resp);
+        let orig_cnt = resp.report.diagnostics.len();
+        apply_stage1_construct_compaction(&mut resp.report, orig_cnt);
+        apply_stage2_construct_compaction(&mut resp, orig_cnt);
         let stage2_val = serde_json::to_value(&resp).unwrap();
         assert!(
             stage2_val["chains"][0]["buffer_audit"]
@@ -872,7 +1143,7 @@ mod tests {
             Some(1)
         );
 
-        apply_stage3_construct_compaction(&mut resp.report);
+        apply_stage3_construct_compaction(&mut resp.report, orig_cnt);
         let stage3_val = serde_json::to_value(&resp).unwrap();
         assert!(
             stage3_val["chains"][0]
@@ -931,5 +1202,284 @@ mod tests {
             );
             assert_eq!(ch["status"].as_str(), Some("warning"));
         }
+    }
+
+    fn mk_compaction_diag(
+        chain_id: Option<u32>,
+        sev: ConstructDiagnosticSeverity,
+        cat: pvault_core::biophysics::ConstructDiagnosticCategory,
+        state: Option<ConstructDiagnosticState>,
+        code: &str,
+    ) -> ConstructDiagnosticItemDto {
+        ConstructDiagnosticItemDto {
+            severity: sev,
+            category: cat,
+            chain_id,
+            chain_header: chain_id.map(|id| format!("CHAIN_{id}")),
+            construct_state: state,
+            span: None,
+            code: code.to_owned(),
+            message: format!("Diagnostic {code} for chain {chain_id:?}"),
+            remediation: Some("Remediation text".to_owned()),
+            action_kind: None,
+            action_payload: None,
+        }
+    }
+
+    #[test]
+    fn pinned_pair_preserving_round_robin_compaction_prevents_chain_starvation() {
+        use ConstructDiagnosticSeverity as Sev;
+        use pvault_core::biophysics::ConstructDiagnosticCategory as Cat;
+
+        let mut diags = vec![
+            mk_compaction_diag(
+                None,
+                Sev::Info,
+                Cat::StructuralNovelty,
+                None,
+                "PDB_ALREADY_SOLVED",
+            ),
+            mk_compaction_diag(
+                Some(6),
+                Sev::Warning,
+                Cat::TopologyAndIntent,
+                Some(ConstructDiagnosticState::Both),
+                "CHAIN6_WARN",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Info,
+                Cat::SurfaceAndDisulfide,
+                Some(ConstructDiagnosticState::RawOnly),
+                "EXPOSED_FREE_CYSTEINE_3D",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Info,
+                Cat::SurfaceAndDisulfide,
+                Some(ConstructDiagnosticState::CroppedOnly),
+                "EXPOSED_FREE_CYSTEINE_3D",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Info,
+                Cat::ChemicalLiability,
+                Some(ConstructDiagnosticState::Both),
+                "C1_CHEM_A",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Info,
+                Cat::BufferAndIsoelectric,
+                Some(ConstructDiagnosticState::Both),
+                "C1_BUF_B",
+            ),
+            mk_compaction_diag(
+                Some(2),
+                Sev::Info,
+                Cat::ChemicalLiability,
+                Some(ConstructDiagnosticState::Both),
+                "C2_INFO",
+            ),
+            mk_compaction_diag(
+                Some(3),
+                Sev::Info,
+                Cat::ChemicalLiability,
+                Some(ConstructDiagnosticState::Both),
+                "C3_INFO",
+            ),
+            mk_compaction_diag(
+                Some(4),
+                Sev::Info,
+                Cat::ChemicalLiability,
+                Some(ConstructDiagnosticState::Both),
+                "C4_INFO",
+            ),
+            mk_compaction_diag(
+                Some(5),
+                Sev::Info,
+                Cat::ChemicalLiability,
+                Some(ConstructDiagnosticState::Both),
+                "C5_INFO",
+            ),
+        ];
+
+        compact_diagnostics_pinned_round_robin(&mut diags, 8);
+        assert_eq!(diags.len(), 8);
+        assert!(diags.iter().any(|d| d.code == "PDB_ALREADY_SOLVED"));
+        assert!(diags.iter().any(|d| d.code == "CHAIN6_WARN"));
+        let c1_cys: Vec<Option<ConstructDiagnosticState>> = diags
+            .iter()
+            .filter(|d| d.chain_id == Some(1) && d.code == "EXPOSED_FREE_CYSTEINE_3D")
+            .map(|d| d.construct_state)
+            .collect();
+        assert_eq!(
+            c1_cys,
+            vec![
+                Some(ConstructDiagnosticState::RawOnly),
+                Some(ConstructDiagnosticState::CroppedOnly),
+            ]
+        );
+        for cid in 2..=5u32 {
+            assert!(
+                diags.iter().any(|d| d.chain_id == Some(cid)),
+                "Chain #{cid} must not be starved by Chain #1: {diags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cumulative_diagnostics_truncated_count_conserved_across_stages_under_16kib() {
+        use ConstructDiagnosticSeverity as Sev;
+        use pvault_core::biophysics::ConstructDiagnosticCategory as Cat;
+
+        let mut report = make_stage2_test_report();
+        report.diagnostics = vec![
+            mk_compaction_diag(
+                None,
+                Sev::Info,
+                Cat::StructuralNovelty,
+                None,
+                "PDB_ALREADY_SOLVED",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Warning,
+                Cat::TopologyAndIntent,
+                Some(ConstructDiagnosticState::Both),
+                "LONG_DISORDERED_SEGMENT",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Pass,
+                Cat::BufferAndIsoelectric,
+                Some(ConstructDiagnosticState::Both),
+                "BUFFER_SOLUBILITY_PH74_PASS",
+            ),
+        ];
+        for i in 0..18u32 {
+            report.diagnostics.push(mk_compaction_diag(
+                Some(1),
+                Sev::Info,
+                Cat::ChemicalLiability,
+                Some(ConstructDiagnosticState::Both),
+                &format!("INFO_{i}"),
+            ));
+        }
+        let orig_total = report.diagnostics.len();
+
+        let mut fit_resp =
+            McpEvaluateConstructResponse::from_report("test".to_owned(), Some(0), report.clone());
+        let fit_val = compact_evaluate_construct_for_id(&mut fit_resp, &json!(1)).unwrap();
+        assert!(fit_val.get("diagnostics_truncated_count").is_none());
+        assert!(fit_val.get("cofactor_summary").is_none());
+        assert!(fit_val["chains"][0].get("cofactor_hints").is_none());
+        assert!(fit_val["chains"][0].get("liability_motifs").is_none());
+        assert!(fit_val["chains"][0].get("backup_orthologs").is_none());
+        let raw_report_json = serde_json::to_value(&report).unwrap();
+        assert!(raw_report_json.get("cofactor_summary").is_none());
+        assert!(raw_report_json["chains"][0].get("cofactor_hints").is_none());
+        assert!(
+            raw_report_json["chains"][0]
+                .get("liability_motifs")
+                .is_none()
+        );
+        assert!(
+            raw_report_json["chains"][0]
+                .get("backup_orthologs")
+                .is_none()
+        );
+
+        let assert_conserved = |r: &McpAuditReportWire| {
+            assert_eq!(
+                r.diagnostics.len() + usize::from(r.diagnostics_truncated_count.unwrap_or(0)),
+                orig_total
+            );
+        };
+        let mut resp =
+            McpEvaluateConstructResponse::from_report("test".to_owned(), Some(0), report.clone());
+        apply_stage1_construct_compaction(&mut resp.report, orig_total);
+        assert_conserved(&resp.report);
+        apply_stage2_construct_compaction(&mut resp, orig_total);
+        assert!(
+            resp.report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "PDB_ALREADY_SOLVED"),
+            "Stage 2 must retain complex-level non-Pass diagnostics: {:?}",
+            resp.report.diagnostics
+        );
+        assert_conserved(&resp.report);
+        apply_stage3_construct_compaction(&mut resp.report, orig_total);
+        assert_conserved(&resp.report);
+
+        let mut s4_resp =
+            McpEvaluateConstructResponse::from_report("test".to_owned(), Some(0), report);
+        let compact_val =
+            compact_evaluate_construct_with_limit(&mut s4_resp, &json!(99), 2_048).unwrap();
+        let wrapped = ToolEnvelopeMode::TextContentOnly
+            .wrap_tool_payload(json!(99), &compact_val)
+            .unwrap();
+        assert!(serde_json::to_string(&wrapped).unwrap().len() < MAX_MCP_RESPONSE_BYTES);
+        let kept = compact_val["diagnostics"].as_array().map_or(0, Vec::len);
+        let trunc = usize::try_from(
+            compact_val["diagnostics_truncated_count"]
+                .as_u64()
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+        assert_eq!(kept + trunc, orig_total);
+    }
+
+    #[test]
+    fn provenance_enum_serde_wire_strings_match_ts_contracts_and_as_str() {
+        use pvault_audit::CofactorProvenance;
+        use pvault_core::biophysics::DisorderSpanProvenance;
+        use pvault_core::types::CofactorClass;
+
+        for prov in [
+            DisorderSpanProvenance::Confirmed3d,
+            DisorderSpanProvenance::Fallback1d,
+        ] {
+            let val = serde_json::to_value(prov).unwrap();
+            assert_eq!(val.as_str(), Some(prov.as_str()));
+            let rt: DisorderSpanProvenance = serde_json::from_value(val).unwrap();
+            assert_eq!(rt, prov);
+        }
+        assert_eq!(
+            serde_json::to_value(DisorderSpanProvenance::Confirmed3d).unwrap(),
+            json!("confirmed_3d")
+        );
+        assert_eq!(
+            serde_json::to_value(DisorderSpanProvenance::Fallback1d).unwrap(),
+            json!("fallback_1d")
+        );
+
+        for prov in [
+            CofactorProvenance::Motif1d,
+            CofactorProvenance::Geometry3d,
+            CofactorProvenance::PdbHolo,
+        ] {
+            let val = serde_json::to_value(prov).unwrap();
+            assert_eq!(val.as_str(), Some(prov.as_str()));
+            let rt: CofactorProvenance = serde_json::from_value(val).unwrap();
+            assert_eq!(rt, prov);
+        }
+        assert_eq!(
+            serde_json::to_value(CofactorProvenance::Motif1d).unwrap(),
+            json!("motif_1d")
+        );
+        assert_eq!(
+            serde_json::to_value(CofactorProvenance::Geometry3d).unwrap(),
+            json!("geometry_3d")
+        );
+        assert_eq!(
+            serde_json::to_value(CofactorProvenance::PdbHolo).unwrap(),
+            json!("pdb_holo")
+        );
+        assert_eq!(
+            serde_json::to_value(CofactorClass::SmallMoleculeLigandOrInhibitor).unwrap(),
+            json!("small_molecule_ligand_or_inhibitor")
+        );
     }
 }

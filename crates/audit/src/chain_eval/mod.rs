@@ -42,7 +42,7 @@ use pvault_core::biophysics::{
 use pvault_core::epistasis::{
     ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, EpistasisGatingMode,
 };
-use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, ConstructSpan1, Residue, SeqId};
+use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, Residue, SeqId};
 use pvault_query::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::reader::{
@@ -104,7 +104,6 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) neff: f32,
     pub(super) homolog_count: usize,
     pub(super) liability_motifs: Vec<StructuredLiabilityMotif>,
-    pub(super) cofactor_hints: Vec<String>,
     pub(super) cofactors: Vec<CofactorAnnotationDto>,
     pub(super) backup_orthologs: Vec<OrthologBackupDto>,
     pub(super) cleavage_profile: CleavageMatureProfileDto,
@@ -113,7 +112,6 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) boundary_cap_audit: TerminalBoundaryCapAuditDto,
     pub(super) soluble_core_crop: SolubleCoreCropDto,
     pub(super) crop_abstention_reason: Option<Cow<'static, str>>,
-    pub(super) confirmed_3d_idr_spans: Vec<ConstructSpan1>,
     pub(super) centroid_residues: Option<&'a [Residue]>,
     pub(super) chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
     pub(super) domains: Vec<ConstructDomainSpanDto>,
@@ -135,7 +133,6 @@ pub(super) struct EvaluatedChainEvoCrop3d {
     pub(super) hoisted_tuple: Option<HoistedEpistasisTuple>,
     pub(super) soluble_core_crop: SolubleCoreCropDto,
     pub(super) crop_abstention_reason: Option<Cow<'static, str>>,
-    pub(super) confirmed_3d_idr_spans: Vec<ConstructSpan1>,
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -168,7 +165,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             hoisted_tuple,
             soluble_core_crop,
             crop_abstention_reason,
-            confirmed_3d_idr_spans,
         } = self.evaluate_chain_evolutionary_crop_and_3d(
             input,
             &domain_cover,
@@ -226,7 +222,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 neff,
                 homolog_count,
                 liability_motifs: std::mem::take(&mut motifs.liability_motifs),
-                cofactor_hints: std::mem::take(&mut motifs.cofactor_hints),
                 cofactors: std::mem::take(&mut motifs.cofactors),
                 backup_orthologs,
                 cleavage_profile,
@@ -235,7 +230,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 boundary_cap_audit,
                 soluble_core_crop,
                 crop_abstention_reason,
-                confirmed_3d_idr_spans,
                 centroid_residues,
                 chemical_liabilities,
                 domains: domains_and_linkers.domains,
@@ -322,7 +316,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let super::crop_3d::FourLayerCropOutcome {
             crop: soluble_core_crop,
             abstention_reason: crop_abstention_reason,
-            confirmed_3d_idr_spans,
         } = super::crop_3d::resolve_4layer_3d_soluble_core_crop(
             &super::crop_3d::FourLayerCropInput {
                 construct_slice: chain_slice,
@@ -354,7 +347,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             hoisted_tuple,
             soluble_core_crop,
             crop_abstention_reason,
-            confirmed_3d_idr_spans,
         }
     }
 

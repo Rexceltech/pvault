@@ -316,10 +316,7 @@ pub(super) fn format_audit_construct_text(
         let formatted: Vec<String> = report
             .cofactors
             .iter()
-            .map(|c| {
-                let src = if c.verified_3d { "3D" } else { "motif/hdr" };
-                format!("{} [{}, {src}]", c.label, c.cofactor_class.as_str())
-            })
+            .map(format_cofactor_annotation_text)
             .collect();
         let _ = writeln!(out, "  Biological Cofactors: {}", formatted.join(", "));
     }
@@ -358,6 +355,15 @@ pub(super) fn format_audit_construct_text(
     }
     append_batch_and_dms_audit_text(&mut out, args.top_k.max(1), report);
     out
+}
+
+fn format_cofactor_annotation_text(c: &pvault_audit::CofactorAnnotationDto) -> String {
+    let src = match c.provenance {
+        pvault_audit::CofactorProvenance::PdbHolo => "3D holo",
+        pvault_audit::CofactorProvenance::Geometry3d => "3D geom",
+        pvault_audit::CofactorProvenance::Motif1d => "1D motif",
+    };
+    format!("{} [{}, {src}]", c.label, c.cofactor_class.as_str())
 }
 
 fn append_batch_and_dms_audit_text(

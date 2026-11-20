@@ -51,13 +51,48 @@ impl CoiledCoilOligomerState {
     }
 }
 
+/// Maximum un-excluded, non-structured residue micro-gap bridged when coalescing contiguous
+/// intrinsic-disorder regions (`Kabsch & Sander 1983` DSSP `>= 4 aa` minimum secondary-structure
+/// element floor; shared single source of truth across Rust and TypeScript).
+pub const IDR_UNION_GAP_BRIDGE_RESIDUES: u16 = 3;
+
+/// Closed 2-variant provenance classification for `TopologySpanKind::LowComplexityIdr` spans
+/// (`size_of::<Option<DisorderSpanProvenance>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DisorderSpanProvenance {
+    /// Verified disordered by 3D evidence (AFDB `pLDDT < 50` + zero LR contacts, or experimental
+    /// PDB proportional `PV3DGAP1` internal missing density / `SEQRES` terminal overhang / extreme B-factor loop).
+    #[serde(rename = "confirmed_3d")]
+    Confirmed3d = 1,
+    /// Derived solely from 1D `TOP-IDP25` / `SEG-20` sequence predictors (`INFO`-only fallback).
+    #[serde(rename = "fallback_1d")]
+    Fallback1d = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<DisorderSpanProvenance>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DisorderSpanProvenance>>() == 1);
+
+impl DisorderSpanProvenance {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed3d => "confirmed_3d",
+            Self::Fallback1d => "fallback_1d",
+        }
+    }
+}
+
 /// 1-based closed residue interval `span` (`ConstructSpan1`) merged across adjacent or overlapping
-/// windows of the same [`TopologySpanKind`].
+/// windows of the same [`TopologySpanKind`] (and same [`DisorderSpanProvenance`] for IDRs).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TopologySpanDto {
     pub kind: TopologySpanKind,
     pub span: ConstructSpan1,
     pub peak_score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<DisorderSpanProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oligomer_state: Option<CoiledCoilOligomerState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,6 +182,8 @@ fn push_or_merge_topology_span_with_gap(
             kind,
             span,
             peak_score: score,
+            provenance: (kind == TopologySpanKind::LowComplexityIdr)
+                .then_some(DisorderSpanProvenance::Fallback1d),
             oligomer_state: None,
             heptad_stutters: None,
         });
@@ -243,6 +280,7 @@ pub(super) fn append_tm_topology_spans(
                 kind: TopologySpanKind::TransmembraneHelix,
                 span,
                 peak_score: stability_kcal,
+                provenance: None,
                 oligomer_state: None,
                 heptad_stutters: None,
             });
@@ -378,6 +416,7 @@ impl CoiledCoilSpanTracker {
                 kind: TopologySpanKind::CoiledCoil,
                 span,
                 peak_score: score,
+                provenance: None,
                 oligomer_state: Some(self.core_counts.classify()),
                 heptad_stutters: Some(0),
             });
@@ -709,10 +748,10 @@ fn insert_or_bridge_idr_fragment(
     frag: ResidueSpan1Based,
     score: f32,
 ) {
-    for existing in spans
-        .iter_mut()
-        .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
-    {
+    for existing in spans.iter_mut().filter(|s| {
+        s.kind == TopologySpanKind::LowComplexityIdr
+            && s.provenance == Some(DisorderSpanProvenance::Fallback1d)
+    }) {
         if frag.start_pos
             <= existing
                 .span
@@ -741,6 +780,7 @@ fn insert_or_bridge_idr_fragment(
             kind: TopologySpanKind::LowComplexityIdr,
             span,
             peak_score: score,
+            provenance: Some(DisorderSpanProvenance::Fallback1d),
             oligomer_state: None,
             heptad_stutters: None,
         });

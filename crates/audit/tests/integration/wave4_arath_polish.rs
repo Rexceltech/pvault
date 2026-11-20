@@ -339,6 +339,30 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         flz1_surf.exposed_free_cysteines
     );
     assert_eq!(flz1.buffer_audit.non_titratable_cys_masked, 4);
+    assert_eq!(
+        flz1.cleavage_profile.mature_pi.to_bits(),
+        flz1.buffer_audit.active_pi.to_bits(),
+        "FLZ1 cleavage_profile.mature_pi must equal masked buffer_audit.active_pi"
+    );
+    assert_eq!(
+        flz1.cleavage_profile.mature_charge_ph74.to_bits(),
+        flz1.buffer_audit.net_charge_ph74.to_bits(),
+        "FLZ1 cleavage_profile.mature_charge_ph74 must equal masked buffer_audit.net_charge_ph74"
+    );
+    assert_eq!(
+        flz1.net_charge_ph74.to_bits(),
+        flz1.cleavage_profile.expressed_charge_ph74.to_bits(),
+        "FLZ1 ChainViabilityDto.net_charge_ph74 must equal cleavage_profile.expressed_charge_ph74"
+    );
+    assert!(
+        flz1.cofactors.iter().any(|c| {
+            c.label.contains("GATA")
+                && c.provenance == pvault_audit::CofactorProvenance::Geometry3d
+                && c.verified_3d
+        }),
+        "FLZ1 3D-corroborated C4 ZnF must carry Geometry3d provenance (verified_3d: true), got {:?}",
+        flz1.cofactors
+    );
     assert!(
         !flz1
             .recommended_variants
@@ -481,9 +505,9 @@ fn wave4_distant_unfolded_cxxc_3d_negative_control_rejects_apo_metal_mask() {
     );
     assert_eq!(surf.exposed_free_cysteines.len(), 4);
     assert!(
-        rep.chains[0].cofactor_hints.is_empty(),
+        rep.chains[0].cofactors.is_empty(),
         "3D-refuted unfolded CxxC..CxxC coincidence must suppress GATA cofactor hint, got {:?}",
-        rep.chains[0].cofactor_hints
+        rep.chains[0].cofactors
     );
 
     // Tagged construct (`StrepII-TEV` N-terminal leader -> `atoms0.len() == 50 != residues.len() == 68`):
@@ -493,9 +517,9 @@ fn wave4_distant_unfolded_cxxc_3d_negative_control_rejects_apo_metal_mask() {
     tagged_q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
     let tagged_rep = svc.audit_construct(&tagged_q).unwrap();
     assert!(
-        tagged_rep.chains[0].cofactor_hints.is_empty(),
+        tagged_rep.chains[0].cofactors.is_empty(),
         "Tagged construct (`atoms0.len() != residues.len()`) must STILL suppress 3D-refuted GATA cofactor hint, got {:?}",
-        tagged_rep.chains[0].cofactor_hints
+        tagged_rep.chains[0].cofactors
     );
 }
 
@@ -546,11 +570,11 @@ fn wave4_unmodeled_partial_p3d_template_preserves_unrefuted_znf_anchor_and_cofac
         "Partial .p3d template leaving 61..=177 unmodeled must abstain from IDR cropping at 1..=177"
     );
     assert!(
-        ch.cofactor_hints
+        ch.cofactors
             .iter()
-            .any(|h| h.contains("GATA") || h.contains("Zinc")),
+            .any(|h| h.label.contains("GATA") || h.label.contains("Zinc")),
         "Unmodeled ZnF outside partial .p3d template must NOT have its cofactor hint falsely suppressed, got {:?}",
-        ch.cofactor_hints
+        ch.cofactors
     );
 }
 
@@ -830,5 +854,135 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
             .unwrap_or("")
             .contains("sits inside soluble core (28..=753)"),
         "Expected RetainedInternalWithinCrop guidance, got: {idr_diag:?}"
+    );
+}
+
+fn push_afdb_low_plddt_chain(
+    p3d_writer: &mut StructureVaultWriter,
+    acc: &str,
+    sec: &str,
+    seq_str: &str,
+    low_ranges: &[(usize, usize)],
+) {
+    let res = parse_aa(seq_str);
+    let angles = vec![(-135.0 * PI / 180.0, 135.0 * PI / 180.0, PI); res.len()];
+    let atoms = synthesize_ideal_backbone(&res, &angles);
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(res.len()).unwrap()).unwrap();
+    let mut frame0 = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).unwrap();
+    let mut q = vec![90u8; res.len()];
+    for &(lo, hi) in low_ranges {
+        q[lo..hi].fill(35);
+    }
+    frame0.quality_q = q;
+    let states_3di = extract_3di_sequence(&atoms);
+    p3d_writer
+        .add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: Some(sec.to_owned()),
+            description: acc.to_owned(),
+            tax_id: TaxId::new(3702),
+            residues: res,
+            span,
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 84,
+            col1_worst_quality_q: 35,
+            states_3di,
+            state0_frame: frame0,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add p3d chain");
+}
+
+#[test]
+fn req6_arath_cropped_only_companion_diagnostics_for_tps11_and_kinb2_core_liabilities() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_path = dir.path().join("arath_cropped_companions.pvault");
+    let p3d_path = dir.path().join("structures.p3d");
+
+    let sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID TPS11_Fam\n#=GF AC PF00982.1\n",
+            "#=GS Q9ZV48/1-862 DE TPS11 TaxID=3702\n",
+            "Q9ZV48/1-862 {tps11}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID KINB2_Fam\n#=GF AC PF04739.1\n",
+            "#=GS Q9SCY5/1-289 DE KINB2 TaxID=3702\n",
+            "Q9SCY5/1-289 {kinb2}\n//\n"
+        ),
+        tps11 = TPS11_SEQ,
+        kinb2 = KINB2_SEQ,
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+    writer.finish(&vault_path).unwrap();
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    push_afdb_low_plddt_chain(
+        &mut p3d_writer,
+        "Q9ZV48/1-862",
+        "Q9ZV48",
+        TPS11_SEQ,
+        &[(0, 52), (838, 862)],
+    );
+    push_afdb_low_plddt_chain(
+        &mut p3d_writer,
+        "Q9SCY5/1-289",
+        "Q9SCY5",
+        KINB2_SEQ,
+        &[(0, 98)],
+    );
+    p3d_writer.finish(&p3d_path).unwrap();
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
+    let p3d_reader = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).unwrap()).unwrap(),
+    );
+    let svc = VaultService::new(reader).with_structure_vault(p3d_reader);
+
+    let fasta = format!(">TPS11\n{TPS11_SEQ}\n>KINB2\n{KINB2_SEQ}\n");
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta))
+        .expect("audit TPS11 + KINB2");
+
+    assert!(
+        rep.chains[0].soluble_core_crop.crop_applied,
+        "TPS11 must crop"
+    );
+    assert!(
+        rep.chains[1].soluble_core_crop.crop_applied,
+        "KINB2 must crop"
+    );
+    assert!(
+        rep.diagnostics.iter().any(|d| {
+            d.chain_id == Some(1)
+                && d.code == "EXPOSED_FREE_CYSTEINE_3D"
+                && d.construct_state == Some(ConstructDiagnosticState::CroppedOnly)
+        }),
+        "TPS11 surviving core Cys must emit CroppedOnly EXPOSED_FREE_CYSTEINE_3D: {:?}",
+        rep.diagnostics
+    );
+    assert!(
+        rep.diagnostics.iter().any(|d| {
+            d.chain_id == Some(1)
+                && matches!(
+                    d.code.as_str(),
+                    "COIL_CHEMICAL_DEGRADATION" | "DEAMIDATION_HOTSPOT_INFO"
+                )
+                && d.construct_state == Some(ConstructDiagnosticState::CroppedOnly)
+        }),
+        "TPS11 surviving core DP618/DP632 must emit CroppedOnly chemical diagnostic: {:?}",
+        rep.diagnostics
+    );
+    assert!(
+        rep.diagnostics.iter().any(|d| {
+            d.chain_id == Some(2)
+                && d.code == "EXPOSED_FREE_CYSTEINE_3D"
+                && d.construct_state == Some(ConstructDiagnosticState::CroppedOnly)
+                && d.message.contains("Cys109")
+        }),
+        "KINB2 surviving core Cys109 must emit CroppedOnly EXPOSED_FREE_CYSTEINE_3D: {:?}",
+        rep.diagnostics
     );
 }

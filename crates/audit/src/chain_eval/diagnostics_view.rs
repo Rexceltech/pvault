@@ -17,7 +17,7 @@ use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
     IsoelectricBufferAuditDto, SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto,
     TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
-    evaluate_cleavage_and_mature_profile_with_sp,
+    evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys,
     evaluate_isoelectric_buffer_audit_with_masked_cys,
     evaluate_target_core_boundary_caps_with_reference_and_sp,
     scan_coil_gated_chemical_liabilities_with_3d,
@@ -31,7 +31,6 @@ struct ChainEvoFinalizeMeta<'a> {
     sp_override: SignalPeptideOverride,
     is_multimer: bool,
     crop_abstention_reason: Option<&'a str>,
-    confirmed_3d_idr_spans: &'a [ConstructSpan1],
     centroid_residues: Option<&'a [Residue]>,
     clade_profile: Option<&'a CladeConservationProfile>,
     aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
@@ -41,6 +40,8 @@ struct ChainEvoFinalizeMeta<'a> {
     exposed_3d_mask: Option<&'a [bool]>,
     structured_3d_core_mask: Option<&'a [bool]>,
     hse_up_per_residue: Option<&'a [u8]>,
+    raw_non_titratable_cys_masked: u16,
+    cropped_non_titratable_cys_masked: u16,
     raw_tail_exposed_free_cysteines: &'a [pvault_3d::ExposedFreeCysDto],
     raw_tail_buried_free_cysteines_count: u16,
     liability_motifs: &'a [StructuredLiabilityMotif],
@@ -81,11 +82,10 @@ pub(super) fn assemble_and_finalize_chain_viability(
         gravy: bio.gravy,
         cys_count: bio.cys_count,
         aliphatic_index: bio.aliphatic_index,
-        net_charge_ph74: bio.net_charge_ph74,
+        net_charge_ph74: parts.cleavage_profile.expressed_charge_ph74,
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: liability_motif_strings,
         compartment_hints: annotations.compartment_hints,
-        cofactor_hints: parts.cofactor_hints,
         cofactors: parts.cofactors,
         backup_orthologs: parts.backup_orthologs,
         cleavage_profile: parts.cleavage_profile,
@@ -114,7 +114,6 @@ pub(super) fn assemble_and_finalize_chain_viability(
             sp_override: input.spine.core.sp_override,
             is_multimer: input.is_multimer,
             crop_abstention_reason: parts.crop_abstention_reason.as_deref(),
-            confirmed_3d_idr_spans: &parts.confirmed_3d_idr_spans,
             centroid_residues: parts.centroid_residues,
             clade_profile: evo_3d.clade_profile.as_ref(),
             aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
@@ -124,6 +123,8 @@ pub(super) fn assemble_and_finalize_chain_viability(
             exposed_3d_mask: evo_3d.exposed_3d_mask.as_deref(),
             structured_3d_core_mask: evo_3d.structured_3d_core_mask.as_deref(),
             hse_up_per_residue: evo_3d.hse_up_per_residue.as_deref(),
+            raw_non_titratable_cys_masked: evo_3d.raw_non_titratable_cys_masked,
+            cropped_non_titratable_cys_masked: evo_3d.cropped_non_titratable_cys_masked,
             raw_tail_exposed_free_cysteines: &evo_3d.raw_tail_exposed_free_cysteines,
             raw_tail_buried_free_cysteines_count: evo_3d.raw_tail_buried_free_cysteines_count,
             liability_motifs: &liability_motifs_structured,
@@ -185,8 +186,12 @@ fn evaluate_slice_post_cleavage_buffer_audit(
     non_titratable_cys_masked: u16,
 ) -> (CleavageMatureProfileDto, IsoelectricBufferAuditDto) {
     let slice_residues = slice_poly.residues();
-    let cleavage_profile =
-        evaluate_cleavage_and_mature_profile_with_sp(slice_poly, intent, sp_override);
+    let cleavage_profile = evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
+        slice_poly,
+        intent,
+        sp_override,
+        non_titratable_cys_masked,
+    );
     let mature_slice = match cleavage_profile.mature_span {
         None => &[][..],
         Some(_) if cleavage_profile.mature_len == 0 => &[][..],
@@ -382,6 +387,8 @@ fn attach_variants_and_finalize_diagnostics(
             quaternary_interface_mask,
             cofactor_pocket_mask: &spine.cofactor_pocket_mask,
             include_mutagenic_rescue: query.include_rescue,
+            raw_non_titratable_cys_masked: evo_meta.raw_non_titratable_cys_masked,
+            cropped_non_titratable_cys_masked: evo_meta.cropped_non_titratable_cys_masked,
         });
 
     let raw_diags = build_mature_raw_chain_diagnostics(
@@ -450,7 +457,6 @@ fn build_mature_raw_chain_diagnostics(
         fitness_abstained_centroid: evo_meta.fitness_abstained_centroid,
         fitness_abstained_shallow_neff: evo_meta.fitness_abstained_shallow_neff,
         crop_abstention_reason: evo_meta.crop_abstention_reason,
-        confirmed_3d_idr_spans: evo_meta.confirmed_3d_idr_spans,
         is_cropped_slice: false,
     })
 }
@@ -486,10 +492,11 @@ fn build_cropped_core_chain_diagnostics(
     let crop_offset = crop_s0 as u16;
     let cropped_bio =
         BiophysicsSummaryDto::from_polypeptide_with_sp_override(cropped_poly, evo_meta.sp_override);
-    let mut cropped_cp = evaluate_cleavage_and_mature_profile_with_sp(
+    let mut cropped_cp = evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
         cropped_poly,
         query.intent,
         evo_meta.sp_override,
+        cropped_buf.non_titratable_cys_masked,
     );
     let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference_and_sp(
         cropped_poly,
@@ -546,7 +553,6 @@ fn build_cropped_core_chain_diagnostics(
         fitness_abstained_centroid: evo_meta.fitness_abstained_centroid,
         fitness_abstained_shallow_neff: evo_meta.fitness_abstained_shallow_neff,
         crop_abstention_reason: None,
-        confirmed_3d_idr_spans: evo_meta.confirmed_3d_idr_spans,
         is_cropped_slice: true,
     }))
 }
@@ -637,6 +643,7 @@ fn build_cropped_chain_viability_view(
                 peak_score: sp.peak_score,
                 heptad_stutters: sp.heptad_stutters,
                 oligomer_state: sp.oligomer_state,
+                provenance: sp.provenance,
             })
         })
         .collect();
@@ -673,7 +680,7 @@ fn build_cropped_chain_viability_view(
     view.gravy = cropped_bio.gravy;
     view.cys_count = cropped_bio.cys_count;
     view.aliphatic_index = cropped_bio.aliphatic_index;
-    view.net_charge_ph74 = cropped_bio.net_charge_ph74;
+    view.net_charge_ph74 = cropped_cp.expressed_charge_ph74;
     view.liability_motifs = cropped_motifs.iter().map(|m| m.display.clone()).collect();
     view.cleavage_profile = cropped_cp;
     view.buffer_audit = cropped_buf;
@@ -683,8 +690,16 @@ fn build_cropped_chain_viability_view(
     if let Some(surf) = cropped_surface_audit {
         view.surface_audit = Some(surf.clone());
     }
-    view.domains
-        .retain(|dom| dom.span.start_1based() >= cs && dom.span.end_1based() <= ce);
+    view.domains = view
+        .domains
+        .into_iter()
+        .filter_map(|mut dom| {
+            let s = dom.span.start_1based().max(cs);
+            let e = dom.span.end_1based().min(ce);
+            dom.span = ConstructSpan1::from_raw_1based(s, e)?;
+            Some(dom)
+        })
+        .collect();
     view.template_mutations
         .retain(|m| m.pos_1based.get() >= cs && m.pos_1based.get() <= ce);
     view.putative_nglyc_positions

@@ -254,16 +254,30 @@ pub fn evaluate_cleavage_and_mature_profile(
 }
 
 /// Evaluates [`CleavageMatureProfileDto`] honoring an explicit [`super::SignalPeptideOverride`]
-/// (`INV-SP-CURATED-HYDRATION-PARITY`).
+/// (`INV-SP-CURATED-HYDRATION-PARITY`) with zero non-titratable cysteines masked.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
-)]
 pub fn evaluate_cleavage_and_mature_profile_with_sp(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     sp_override: super::SignalPeptideOverride,
+) -> CleavageMatureProfileDto {
+    evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(polypeptide, intent, sp_override, 0)
+}
+
+/// Evaluates [`CleavageMatureProfileDto`] honoring an explicit [`super::SignalPeptideOverride`]
+/// and excluding `non_titratable_cys_masked` verified disulfide-bonded or metal-coordinated
+/// cysteines strictly from Bjellqvist pI and pH 7.40 charge calculations while preserving full
+/// molecular weight and $A_{280}$ extinction (`INV-PI-BINARY-CYS-MASK-1`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices/lengths are clamped to <= u16::MAX and bounded polypeptide net charge fits finite IEEE-754 f32"
+)]
+pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    sp_override: super::SignalPeptideOverride,
+    non_titratable_cys_masked: u16,
 ) -> CleavageMatureProfileDto {
     let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
@@ -332,8 +346,11 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp(
     }
 
     let expressed_comp = AaComposition::from_residues(slice);
+    let (expressed_titratable, _) =
+        expressed_comp.without_titratable_cys(non_titratable_cys_masked);
     let mature_slice = &slice[mature_start..mature_end];
     let mature_comp = AaComposition::from_residues(mature_slice);
+    let (mature_titratable, _) = mature_comp.without_titratable_cys(non_titratable_cys_masked);
     let neo_n = mature_slice.first().map_or('-', |r| r.to_char());
     let was_n_cleaved = cleavage_pos_1based.is_some();
     let nt_pyroglutamate_risk = was_n_cleaved && matches!(neo_n, 'Q' | 'E');
@@ -347,13 +364,13 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp(
         target_core_span: ConstructSpan1::from_raw_1based((core_s0 + 1) as u16, core_e0 as u16),
         expressed_len: seq_len as u16,
         expressed_mw_da: round_2dp(expressed_comp.molecular_weight_da()),
-        expressed_pi: round_2dp(expressed_comp.isoelectric_point()),
-        expressed_charge_ph74: round_2dp(expressed_comp.net_charge_ph74()),
+        expressed_pi: round_2dp(expressed_titratable.isoelectric_point()),
+        expressed_charge_ph74: round_2dp(expressed_titratable.net_charge_at_ph_f64(7.40) as f32),
         expressed_a280_molar: compute_molar_extinction_280(&expressed_comp, intent),
         mature_len: mature_slice.len() as u16,
         mature_mw_da: round_2dp(mature_comp.molecular_weight_da()),
-        mature_pi: round_2dp(mature_comp.isoelectric_point()),
-        mature_charge_ph74: round_2dp(mature_comp.net_charge_ph74()),
+        mature_pi: round_2dp(mature_titratable.isoelectric_point()),
+        mature_charge_ph74: round_2dp(mature_titratable.net_charge_at_ph_f64(7.40) as f32),
         mature_a280_molar: compute_molar_extinction_280(&mature_comp, intent),
         neo_n_terminus: neo_n,
         nt_pyroglutamate_risk,

@@ -2123,3 +2123,155 @@ fn test_compile_biophys_hybrid_asymmetric_preimages_and_sentinels() {
     assert_eq!(cys_hi.sentinel_overlap, SentinelOverlap::SentinelOnly);
     assert!(!cys_hi.possible.is_always_false());
 }
+
+#[test]
+fn test_bjellqvist_masked_cys_analytical_differential_and_cleavage_parity() {
+    // 4-Cys zinc-finger-like sequence (inspired by FLZ1/FLZ13) with neutral-alkaline pI.
+    let seq = parse_seq("MKELQACGRCGAVWSTHLDPCKKCGYVQNAERLKTGDFIY");
+    let full_comp = AaComposition::from_residues(&seq);
+    assert_eq!(full_comp.cys_count(), 4);
+    let (masked_comp, applied) = full_comp.without_titratable_cys(4);
+    assert_eq!(applied, 4);
+
+    // Analytical Bjellqvist (1993) identity: removing m=4 titratable Cys (pKa = 9.00)
+    // eliminates negative charge -m / (1 + 10^(9.00 - pH)), so Z_masked(pH) - Z_full(pH) == +4 / (1 + 10^(9.00 - pH)).
+    for &ph in &[5.5_f64, 6.5, 7.0, 7.4, 8.0, 8.5, 9.0, 9.5, 10.0] {
+        let delta_z = masked_comp.net_charge_at_ph_f64(ph) - full_comp.net_charge_at_ph_f64(ph);
+        let expected_delta = 4.0_f64 / (1.0 + 10.0_f64.powf(9.00 - ph));
+        assert!(
+            (delta_z - expected_delta).abs() < 1e-12,
+            "pH={ph}: delta_z={delta_z} != expected={expected_delta}"
+        );
+    }
+
+    // Cleavage/mature profile with masked Cys must match IsoelectricBufferAuditDto bit-for-bit
+    // while keeping MW and A280 invariant against the unmasked profile.
+    let sp_none = SignalPeptideOverride::Curated {
+        has_signal_peptide: false,
+        cleavage_end: None,
+    };
+    let unmasked_prof = evaluate_cleavage_and_mature_profile_with_sp(
+        full(&seq),
+        ConstructCompartmentIntent::Cytosolic,
+        sp_none,
+    );
+    let masked_prof = evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
+        full(&seq),
+        ConstructCompartmentIntent::Cytosolic,
+        sp_none,
+        4,
+    );
+    let buf_audit = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 4);
+
+    assert_eq!(
+        masked_prof.expressed_mw_da.to_bits(),
+        unmasked_prof.expressed_mw_da.to_bits()
+    );
+    assert_eq!(
+        masked_prof.mature_mw_da.to_bits(),
+        unmasked_prof.mature_mw_da.to_bits()
+    );
+    assert_eq!(
+        masked_prof.expressed_a280_molar,
+        unmasked_prof.expressed_a280_molar
+    );
+    assert_eq!(
+        masked_prof.mature_a280_molar,
+        unmasked_prof.mature_a280_molar
+    );
+    assert!(
+        masked_prof.mature_pi > unmasked_prof.mature_pi,
+        "masking 4 Cys must raise alkaline pI: masked={} vs unmasked={}",
+        masked_prof.mature_pi,
+        unmasked_prof.mature_pi
+    );
+    assert_eq!(
+        masked_prof.mature_pi.to_bits(),
+        buf_audit.active_pi.to_bits()
+    );
+    assert_eq!(
+        masked_prof.mature_charge_ph74.to_bits(),
+        buf_audit.net_charge_ph74.to_bits()
+    );
+    assert_eq!(
+        masked_prof.expressed_charge_ph74.to_bits(),
+        buf_audit.net_charge_ph74.to_bits()
+    );
+}
+
+#[test]
+fn test_soluble_core_crop_contiguous_idr_union_is_permutation_invariant() {
+    use crate::types::ConstructSpan1;
+
+    let s1 =
+        |start: u16, end: u16| ConstructSpan1::from_raw_1based(start, end).expect("valid span");
+    let make_span = |start: u16, end: u16, prov: DisorderSpanProvenance| TopologySpanDto {
+        kind: TopologySpanKind::LowComplexityIdr,
+        span: s1(start, end),
+        peak_score: 1.0,
+        oligomer_state: None,
+        heptad_stutters: None,
+        provenance: Some(prov),
+    };
+    let make_crop = |topology_spans: Vec<TopologySpanDto>| SolubleCoreCropDto {
+        recommended_span: None,
+        crop_applied: false,
+        trimmed_n_term_residues: 0,
+        trimmed_c_term_residues: 0,
+        signal_peptide_cleavage_pos: None,
+        isoelectric_risk: IsoelectricRiskTier::Safe,
+        topology_spans,
+        rationale: Vec::new(),
+        removed_functional_motifs: Vec::new(),
+    };
+
+    // Mixed provenances separated by <= 3 aa gaps (gap=1 between 10..=39 & 41..=69, gap=3 between 41..=69 & 73..=99)
+    // plus a disjoint span separated by 4 aa (104..=120 -> MUST NOT bridge).
+    let canonical = vec![
+        make_span(10, 39, DisorderSpanProvenance::Confirmed3d),
+        make_span(41, 69, DisorderSpanProvenance::Fallback1d),
+        make_span(73, 99, DisorderSpanProvenance::Confirmed3d),
+        make_span(104, 120, DisorderSpanProvenance::Fallback1d),
+        TopologySpanDto {
+            kind: TopologySpanKind::CoiledCoil,
+            span: s1(130, 190),
+            peak_score: 0.9,
+            oligomer_state: None,
+            heptad_stutters: None,
+            provenance: None,
+        },
+    ];
+    let permuted = vec![
+        canonical[3],
+        canonical[4],
+        canonical[1],
+        canonical[2],
+        canonical[0],
+    ];
+
+    let crop_a = make_crop(canonical);
+    let crop_b = make_crop(permuted);
+
+    assert_eq!(
+        crop_a.contiguous_idr_union_spans(),
+        vec![s1(10, 99), s1(104, 120)]
+    );
+    assert_eq!(
+        crop_b.contiguous_idr_union_spans(),
+        vec![s1(10, 99), s1(104, 120)]
+    );
+    assert_eq!(crop_a.max_idr_span_len(), 90);
+    assert_eq!(crop_b.max_idr_span_len(), 90);
+    assert_eq!(crop_a.max_idr_span_len_q(), 90);
+    assert_eq!(crop_a.longest_idr_span(), Some(s1(10, 99)));
+    assert_eq!(crop_b.longest_idr_span(), Some(s1(10, 99)));
+
+    // Empty and >= 255 saturation edge cases.
+    let empty = make_crop(Vec::new());
+    assert_eq!(empty.max_idr_span_len(), 0);
+    assert_eq!(empty.longest_idr_span(), None);
+
+    let huge = make_crop(vec![make_span(1, 320, DisorderSpanProvenance::Confirmed3d)]);
+    assert_eq!(huge.max_idr_span_len(), 320);
+    assert_eq!(huge.max_idr_span_len_q(), 255);
+}

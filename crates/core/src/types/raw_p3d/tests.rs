@@ -587,21 +587,43 @@ fn test_biolip2_463_artifact_table_invariants() {
         WATER_AND_UNKNOWN_CCD_CODES.windows(2).all(|w| w[0] < w[1]),
         "WATER_AND_UNKNOWN_CCD_CODES must be strictly sorted ascending"
     );
+    assert!(
+        ENDOGENOUS_SUBSTRATE_CCD_CODES
+            .windows(2)
+            .all(|w| w[0] < w[1]),
+        "ENDOGENOUS_SUBSTRATE_CCD_CODES must be strictly sorted ascending with zero duplicates"
+    );
     for code in BIOLIP2_ARTIFACT_CODES {
+        if BIOLIP2_BIOLOGICAL_RESCUE_CODES.binary_search(&code).is_ok() {
+            assert!(!code.is_crystallographic_solvent_or_buffer());
+            assert_eq!(
+                code.classify_cofactor(),
+                Some(CofactorClass::FoldingEssentialLigand)
+            );
+            continue;
+        }
         assert!(code.is_crystallographic_solvent_or_buffer());
         assert_eq!(code.classify_cofactor(), None);
         assert!(!code.is_non_porphyrin_metal_or_cluster());
         assert!(!code.is_porphyrin_heme());
     }
+    for code in ENDOGENOUS_SUBSTRATE_CCD_CODES {
+        assert!(!code.is_crystallographic_solvent_or_buffer());
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::ReversibleCatalyticSubstrate),
+            "Every ENDOGENOUS_SUBSTRATE_CCD_CODES entry ({code}) must be disjoint from artifacts/prosthetic/folding"
+        );
+    }
     for bio in [
-        "2ME", "AZI", "ZN", "MG", "GDP", "ATP", "HEM", "SF4", "FAD", "NAD", "UPG",
+        "2ME", "AZI", "ZN", "MG", "GDP", "GCP", "ATP", "HEM", "SF4", "FAD", "NAD", "UPG", "VDO",
     ] {
         let code = CofactorCode::from_ascii_trimmed(bio).expect("valid code");
         assert!(!code.is_crystallographic_solvent_or_buffer());
         assert!(code.classify_cofactor().is_some());
     }
     for art in [
-        "NAG", "CDL", "3PE", "NI", "W", "GCP", "GOL", "SO4", "HOH", "WAT", "UNK",
+        "NAG", "CDL", "3PE", "NI", "W", "GOL", "SO4", "HOH", "WAT", "UNK", "CIT", "SUC",
     ] {
         let code = CofactorCode::from_ascii_trimmed(art).expect("valid code");
         assert!(code.is_crystallographic_solvent_or_buffer());
@@ -610,7 +632,7 @@ fn test_biolip2_463_artifact_table_invariants() {
 }
 
 #[test]
-fn test_cofactor_class_three_way_totality_and_hints() {
+fn test_cofactor_class_four_way_totality_and_hints() {
     let cases = [
         ("ZN", CofactorClass::ProstheticMetalOrRedox),
         ("SF4", CofactorClass::ProstheticMetalOrRedox),
@@ -618,12 +640,30 @@ fn test_cofactor_class_three_way_totality_and_hints() {
         ("FAD", CofactorClass::ProstheticMetalOrRedox),
         ("MG", CofactorClass::FoldingEssentialLigand),
         ("GDP", CofactorClass::FoldingEssentialLigand),
-        ("ATP", CofactorClass::ReversibleCatalyticSubstrate),
+        ("GTP", CofactorClass::FoldingEssentialLigand),
+        ("GNP", CofactorClass::FoldingEssentialLigand),
+        ("GSP", CofactorClass::FoldingEssentialLigand),
+        ("GCP", CofactorClass::FoldingEssentialLigand),
+        ("UDP", CofactorClass::ReversibleCatalyticSubstrate),
         ("UPG", CofactorClass::ReversibleCatalyticSubstrate),
+        ("ATP", CofactorClass::ReversibleCatalyticSubstrate),
+        ("NAD", CofactorClass::ReversibleCatalyticSubstrate),
+        ("SAM", CofactorClass::ReversibleCatalyticSubstrate),
+        ("COA", CofactorClass::ReversibleCatalyticSubstrate),
+        ("G6P", CofactorClass::ReversibleCatalyticSubstrate),
+        ("GDS", CofactorClass::ReversibleCatalyticSubstrate),
+        ("VDO", CofactorClass::SmallMoleculeLigandOrInhibitor),
+        ("STI", CofactorClass::SmallMoleculeLigandOrInhibitor),
+        ("VEM", CofactorClass::SmallMoleculeLigandOrInhibitor),
+        ("PG3", CofactorClass::SmallMoleculeLigandOrInhibitor),
     ];
     for (ccd, expected) in cases {
         let code = CofactorCode::from_ascii_trimmed(ccd).expect("valid code");
-        assert_eq!(code.classify_cofactor(), Some(expected));
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(expected),
+            "Unexpected CofactorClass for CCD {ccd}"
+        );
     }
     assert_eq!(
         classify_cofactor_hint("4Fe-4S cluster"),
@@ -634,7 +674,19 @@ fn test_cofactor_class_three_way_totality_and_hints() {
         CofactorClass::FoldingEssentialLigand
     );
     assert_eq!(
+        classify_cofactor_hint("GCP"),
+        CofactorClass::FoldingEssentialLigand
+    );
+    assert_eq!(
         classify_cofactor_hint("UDP-glucose"),
         CofactorClass::ReversibleCatalyticSubstrate
+    );
+    assert_eq!(
+        classify_cofactor_hint("VDO"),
+        CofactorClass::SmallMoleculeLigandOrInhibitor
+    );
+    assert_eq!(
+        classify_cofactor_hint("synthetic kinase inhibitor"),
+        CofactorClass::SmallMoleculeLigandOrInhibitor
     );
 }

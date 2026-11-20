@@ -573,18 +573,19 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
         CofactorAnnotationDto {
             label: "SF4".to_owned(),
             cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+            provenance: crate::dto::CofactorProvenance::PdbHolo,
             verified_3d: true,
         },
         CofactorAnnotationDto {
             label: "UPG".to_owned(),
             cofactor_class: CofactorClass::ReversibleCatalyticSubstrate,
+            provenance: crate::dto::CofactorProvenance::PdbHolo,
             verified_3d: true,
         },
     ];
     let mut out_diags = Vec::new();
     let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
         &[fes_chain],
-        true,
         &mut out_diags,
     );
     assert!(
@@ -640,6 +641,8 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
             quaternary_interface_mask: &[],
             cofactor_pocket_mask: &pocket_mask,
             include_mutagenic_rescue: true,
+            raw_non_titratable_cys_masked: 0,
+            cropped_non_titratable_cys_masked: 0,
         },
     );
     let cys_var = panel
@@ -679,6 +682,7 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
         peak_score: 0.7,
         heptad_stutters: None,
         oligomer_state: None,
+        provenance: Some(pvault_core::biophysics::DisorderSpanProvenance::Fallback1d),
     }];
     let confirmed =
         crate::crop_3d::synthesize_confirmed_3d_idr_spans(&mut crop100, 100, &p3d_ctx, &proj, &[]);
@@ -946,5 +950,403 @@ fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consis
             .diagnostics
             .iter()
             .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
+    );
+}
+
+#[test]
+fn req1_confirmed_3d_precedence_over_higher_peak_fallback_and_micro_gap_bridging() {
+    use pvault_core::biophysics::{DisorderSpanProvenance, TopologySpanDto, TopologySpanKind};
+
+    let seq = parse_res(&"A".repeat(100));
+    let atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..100)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "i < 100")]
+            place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0])
+        })
+        .collect();
+    // 1..=28 (28 aa) pLDDT=35, 29..=31 (3 aa micro-gap) pLDDT=55 (un-excluded, non-structured),
+    // 32..=60 (29 aa) pLDDT=35, 61..=100 pLDDT=92.
+    let mut plddt = vec![92u8; 100];
+    plddt[0..28].fill(35);
+    plddt[28..31].fill(55);
+    plddt[31..60].fill(35);
+    let mut p3d_ctx = build_synthetic_precomputed_3d(&seq, atoms, None);
+    p3d_ctx.resolved_3d.ensemble.state0.quality_q = plddt;
+    let proj = crate::projection::AtomConstructProjection::build(&p3d_ctx, &seq);
+
+    let mut crop = pvault_core::biophysics::compute_soluble_core_crop(
+        pvault_core::types::PolypeptideSlice::full_length(&seq),
+    );
+    // Higher peak_score (1.52 > 1.0) Fallback1d overlapping the 3D-confirmed region MUST NOT carve a hole.
+    crop.topology_spans = vec![TopologySpanDto {
+        kind: TopologySpanKind::LowComplexityIdr,
+        span: ConstructSpan1::from_raw_1based(1, 65).expect("1..=65"),
+        peak_score: 1.52,
+        heptad_stutters: None,
+        oligomer_state: None,
+        provenance: Some(DisorderSpanProvenance::Fallback1d),
+    }];
+    let confirmed =
+        crate::crop_3d::synthesize_confirmed_3d_idr_spans(&mut crop, 100, &p3d_ctx, &proj, &[]);
+    assert_eq!(
+        confirmed,
+        vec![ConstructSpan1::from_raw_1based(1, 60).expect("1..=60")]
+    );
+    assert_eq!(crop.max_idr_span_len(), 60);
+    assert!(
+        crop.topology_spans.iter().any(|s| {
+            s.kind == TopologySpanKind::LowComplexityIdr
+                && s.span == ConstructSpan1::from_raw_1based(1, 60).expect("1..=60")
+                && s.provenance == Some(DisorderSpanProvenance::Confirmed3d)
+        }),
+        "Expected bridged 1..=60 Confirmed3d span without Fallback1d hole, got {:?}",
+        crop.topology_spans
+    );
+    assert!(!crop.topology_spans.iter().any(|s| {
+        s.provenance == Some(DisorderSpanProvenance::Fallback1d)
+            && s.span
+                .overlaps(ConstructSpan1::from_raw_1based(1, 60).expect("1..=60"))
+    }));
+}
+
+#[test]
+fn req1_mixed_union_ge50_with_lt50_confirmed_3d_emits_info_never_pass_or_warning() {
+    use pvault_core::biophysics::{DisorderSpanProvenance, TopologySpanDto, TopologySpanKind};
+
+    let seq = parse_res(&"A".repeat(120));
+    let poly = pvault_core::types::PolypeptideSlice::full_length(&seq);
+    let make_chain = |spans: Vec<TopologySpanDto>| {
+        let mut crop = pvault_core::biophysics::compute_soluble_core_crop(poly);
+        crop.topology_spans = spans;
+        let longest_idr = crop.max_idr_span_len_q();
+        let mut ch = super::fixtures::make_minimal_chain_dto(&seq);
+        ch.longest_idr = longest_idr;
+        ch.soluble_core_crop = crop;
+        ch
+    };
+    let mk_idr = |s: u16, e: u16, prov: DisorderSpanProvenance| TopologySpanDto {
+        kind: TopologySpanKind::LowComplexityIdr,
+        span: ConstructSpan1::from_raw_1based(s, e).expect("span"),
+        peak_score: 1.0,
+        heptad_stutters: None,
+        oligomer_state: None,
+        provenance: Some(prov),
+    };
+
+    // Case A: 35 aa Confirmed3d + 25 aa Fallback1d -> 60 aa union
+    let ch_a = make_chain(vec![
+        mk_idr(10, 44, DisorderSpanProvenance::Confirmed3d),
+        mk_idr(45, 69, DisorderSpanProvenance::Fallback1d),
+    ]);
+    assert_eq!(ch_a.longest_idr, 60);
+    // Case B: Split-bridge 30 aa Confirmed3d + 20 aa Fallback1d + 30 aa Confirmed3d -> 80 aa union
+    let ch_b = make_chain(vec![
+        mk_idr(10, 39, DisorderSpanProvenance::Confirmed3d),
+        mk_idr(40, 59, DisorderSpanProvenance::Fallback1d),
+        mk_idr(60, 89, DisorderSpanProvenance::Confirmed3d),
+    ]);
+    assert_eq!(ch_b.longest_idr, 80);
+
+    for ch in [&ch_a, &ch_b] {
+        let diags = super::fixtures::build_test_chain_diagnostics(
+            ch,
+            ConstructCompartmentIntent::Cytosolic,
+            false,
+            &[],
+            &[],
+        );
+        let idr = diags
+            .iter()
+            .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+            .expect("must emit LONG_DISORDERED_SEGMENT Info");
+        assert_eq!(idr.severity, ConstructDiagnosticSeverity::Info);
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.code == "GLOBULAR_ORDER_AND_HYDROPATHY_PASS"),
+            "must never fall through to PASS when longest_idr >= 50: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn req2_terminal_15aa_ssot_afdb_and_pdb_seqres_and_soluble_core_crop_available() {
+    use pvault_core::biophysics::DisorderSpanProvenance;
+
+    // 1. AFDB 18-aa terminal low-pLDDT tail (like TPS11 845..=862) emitted as Confirmed3d
+    let seq = parse_res(&"ACDEFGHIKLMNPQRSTVWY".repeat(5));
+    let atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..100)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "i < 100")]
+            place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0])
+        })
+        .collect();
+    let mut plddt = vec![92u8; 100];
+    plddt[82..100].fill(35); // 18-aa C-terminal tail
+    plddt[30..48].fill(35); // 18-aa internal loop -> must NOT be emitted (< 20 aa internal floor)
+    let mut afdb_ctx = build_synthetic_precomputed_3d(&seq, atoms.clone(), None);
+    afdb_ctx.resolved_3d.ensemble.state0.quality_q = plddt;
+    let afdb_proj = crate::projection::AtomConstructProjection::build(&afdb_ctx, &seq);
+    let mut afdb_crop = pvault_core::biophysics::compute_soluble_core_crop(
+        pvault_core::types::PolypeptideSlice::full_length(&seq),
+    );
+    let afdb_spans = crate::crop_3d::synthesize_confirmed_3d_idr_spans(
+        &mut afdb_crop,
+        100,
+        &afdb_ctx,
+        &afdb_proj,
+        &[],
+    );
+    assert_eq!(
+        afdb_spans,
+        vec![ConstructSpan1::from_raw_1based(83, 100).expect("83..=100")]
+    );
+    assert!(afdb_crop.topology_spans.iter().any(|s| {
+        s.span == ConstructSpan1::from_raw_1based(83, 100).expect("83..=100")
+            && s.provenance == Some(DisorderSpanProvenance::Confirmed3d)
+    }));
+
+    // 2. Experimental PDB 18-aa SEQRES C-terminal tail promoted identically (15 aa SSOT)
+    let mut pdb_ctx = build_synthetic_precomputed_3d(&seq[..82], atoms[..82].to_vec(), None);
+    pdb_ctx.resolved_3d.structure_source = Some(StructureSource::WwPdb);
+    pdb_ctx.resolved_3d.mean_plddt = None;
+    pdb_ctx.resolved_3d.mean_b_factor = Some(20.0);
+    pdb_ctx.resolved_3d.ensemble.state0.quality_q = vec![40u8; 82]; // uniform B = 20 Å²
+    pdb_ctx.resolved_3d.seqres_c_tail = 18;
+    let pdb_proj = crate::projection::AtomConstructProjection::build(&pdb_ctx, &seq);
+    let mut pdb_crop = pvault_core::biophysics::compute_soluble_core_crop(
+        pvault_core::types::PolypeptideSlice::full_length(&seq),
+    );
+    let pdb_spans = crate::crop_3d::synthesize_confirmed_3d_idr_spans(
+        &mut pdb_crop,
+        100,
+        &pdb_ctx,
+        &pdb_proj,
+        &[],
+    );
+    assert_eq!(
+        pdb_spans,
+        vec![ConstructSpan1::from_raw_1based(83, 100).expect("83..=100")]
+    );
+
+    // 3. SOLUBLE_CORE_CROP_AVAILABLE emitted as Info + RawOnly when crop_applied without prior crop_core
+    let mut ch = super::fixtures::make_minimal_chain_dto(&seq);
+    ch.soluble_core_crop.crop_applied = true;
+    ch.soluble_core_crop.recommended_span = ConstructSpan1::from_raw_1based(1, 82);
+    ch.soluble_core_crop.trimmed_c_term_residues = 18;
+    let raw_diags = super::fixtures::build_test_chain_diagnostics(
+        &ch,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    let avail = raw_diags
+        .iter()
+        .find(|d| d.code == "SOLUBLE_CORE_CROP_AVAILABLE")
+        .expect("must emit SOLUBLE_CORE_CROP_AVAILABLE");
+    assert_eq!(avail.severity, ConstructDiagnosticSeverity::Info);
+    assert_eq!(avail.action_kind.as_deref(), Some("crop_core"));
+    assert_eq!(avail.action_payload.as_deref(), Some("1:82"));
+}
+
+#[test]
+fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance() {
+    use crate::dto::CofactorProvenance;
+
+    let seq = parse_res(&"A".repeat(60));
+    let mut ch_otsa = super::fixtures::make_minimal_chain_dto(&seq);
+    ch_otsa.cofactors = vec![
+        CofactorAnnotationDto {
+            label: "UDP".to_owned(),
+            cofactor_class: CofactorClass::ReversibleCatalyticSubstrate,
+            provenance: CofactorProvenance::PdbHolo,
+            verified_3d: true,
+        },
+        CofactorAnnotationDto {
+            label: "VDO".to_owned(),
+            cofactor_class: CofactorClass::SmallMoleculeLigandOrInhibitor,
+            provenance: CofactorProvenance::PdbHolo,
+            verified_3d: true,
+        },
+    ];
+    let mut otsa_diags = Vec::new();
+    let otsa_cofs =
+        crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_otsa], &mut otsa_diags);
+    assert!(
+        otsa_cofs.iter().any(|c| c.label == "VDO"
+            && c.cofactor_class == CofactorClass::SmallMoleculeLigandOrInhibitor)
+    );
+    let sub_note = otsa_diags
+        .iter()
+        .find(|d| d.code == "COFACTOR_SUBSTRATE_NOTE")
+        .expect("UDP must emit COFACTOR_SUBSTRATE_NOTE");
+    assert!(sub_note.message.contains("UDP"));
+    assert!(
+        !sub_note.message.contains("VDO"),
+        "VDO must be excluded from COFACTOR_SUBSTRATE_NOTE: {}",
+        sub_note.message
+    );
+    assert!(
+        !otsa_diags
+            .iter()
+            .any(|d| d.code == "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE")
+    );
+
+    // Inhibitor-only emits neutral COFACTOR_SMALL_MOLECULE_LIGAND_NOTE
+    let mut ch_inh = super::fixtures::make_minimal_chain_dto(&seq);
+    ch_inh.cofactors = vec![CofactorAnnotationDto {
+        label: "STI".to_owned(),
+        cofactor_class: CofactorClass::SmallMoleculeLigandOrInhibitor,
+        provenance: CofactorProvenance::PdbHolo,
+        verified_3d: true,
+    }];
+    let mut inh_diags = Vec::new();
+    let _ =
+        crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_inh], &mut inh_diags);
+    assert!(
+        inh_diags
+            .iter()
+            .any(|d| d.code == "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE"
+                && d.severity == ConstructDiagnosticSeverity::Info)
+    );
+    assert!(
+        !inh_diags
+            .iter()
+            .any(|d| d.code == "COFACTOR_SUBSTRATE_NOTE"
+                || d.code == "COFACTOR_SUPPLEMENTATION_HINT")
+    );
+
+    // Non-leaky wording: 1D prosthetic motif on Chain 1 + 3D holo substrate on Chain 2 MUST NOT call Chain 1 verified
+    let mut ch_motif = super::fixtures::make_minimal_chain_dto(&seq);
+    ch_motif.cofactors = vec![CofactorAnnotationDto {
+        label: "GATA / FCS-Like C4 Zinc Finger".to_owned(),
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        provenance: CofactorProvenance::Motif1d,
+        verified_3d: false,
+    }];
+    let mut ch_holo_sub = super::fixtures::make_minimal_chain_dto(&seq);
+    ch_holo_sub.cofactors = vec![CofactorAnnotationDto {
+        label: "ATP".to_owned(),
+        cofactor_class: CofactorClass::ReversibleCatalyticSubstrate,
+        provenance: CofactorProvenance::PdbHolo,
+        verified_3d: true,
+    }];
+    let mut leak_diags = Vec::new();
+    let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
+        &[ch_motif, ch_holo_sub],
+        &mut leak_diags,
+    );
+    let hint = leak_diags
+        .iter()
+        .find(|d| d.code == "COFACTOR_SUPPLEMENTATION_HINT")
+        .expect("COFACTOR_SUPPLEMENTATION_HINT");
+    assert!(
+        hint.message.contains("candidate(s) detected"),
+        "Must not leak 3D verified wording from substrate onto 1D motif: {}",
+        hint.message
+    );
+}
+
+#[test]
+fn req3_inhibitor_still_populates_pocket_mask_and_rescues_cobound_mg() {
+    // Active site with Asp at idx 5,6 (2 organic pocket residues + >=1 Mg donor) bound to VDO + MG.
+    let mut seq = parse_res(&"A".repeat(40));
+    seq[5] = Residue::D;
+    seq[6] = Residue::E;
+    let mut atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..40)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "i < 40")]
+            place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0])
+        })
+        .collect();
+    atoms[6].cb = [atoms[5].cb[0] + 4.0, 0.0, 0.0];
+    let mut p3d_ctx = build_synthetic_precomputed_3d(&seq, atoms, None);
+    p3d_ctx.resolved_3d.bound_cofactors = vec![
+        pvault_core::types::CofactorCode::from_ascii_trimmed("VDO").expect("VDO"),
+        pvault_core::types::CofactorCode::from_ascii_trimmed("MG").expect("MG"),
+    ];
+    p3d_ctx.resolved_3d.cofactor_contact_positions = vec![5, 6];
+    let res =
+        crate::chain_eval::holo_propagate::validate_holo_chain_cofactors(&p3d_ctx, &seq, false);
+    assert!(res.verified_cofactors.iter().any(|c| c.as_str() == "VDO"));
+    assert!(res.verified_cofactors.iter().any(|c| c.as_str() == "MG"));
+    assert!(res.cofactor_pocket_mask[5] && res.cofactor_pocket_mask[6]);
+}
+
+#[test]
+fn edge_case_4_trimmed_terminal_disulfide_masks_only_cropped_cys_in_wt_cropped_core() {
+    // 20-aa N-terminal tail carrying 2 disulfide Cys + 40-aa core carrying 4 Zn-coordinated Cys
+    // (raw_masked = 6, cropped_masked = 4).
+    let raw_seq = parse_res("MCAAACAAGGGGGGGGGGGGMKELQACGRCGAVWSTHLDPCKKCGYVQNAERLKTGDFIY");
+    assert_eq!(raw_seq.len(), 60);
+    let mut crop = pvault_core::biophysics::compute_soluble_core_crop(
+        pvault_core::types::PolypeptideSlice::full_length(&raw_seq),
+    );
+    crop.crop_applied = true;
+    crop.recommended_span = ConstructSpan1::from_raw_1based(21, 60);
+    crop.trimmed_n_term_residues = 20;
+
+    let cropped_buf = pvault_core::biophysics::evaluate_isoelectric_buffer_audit_with_masked_cys(
+        &raw_seq[20..60],
+        4,
+    );
+    let wrong_buf = pvault_core::biophysics::evaluate_isoelectric_buffer_audit_with_masked_cys(
+        &raw_seq[20..60],
+        6,
+    );
+    assert_eq!(cropped_buf.non_titratable_cys_masked, 4);
+    assert_eq!(
+        wrong_buf.non_titratable_cys_masked, 4,
+        "core only has 4 Cys so 6 clamps to 4"
+    );
+
+    // Now add 2 extra FREE Cys inside core so raw_masked=6 vs cropped_masked=4 diverges cleanly!
+    let mut raw_seq2 = raw_seq.clone();
+    raw_seq2[21] = Residue::C;
+    raw_seq2[22] = Residue::C;
+    let cropped_buf2 = pvault_core::biophysics::evaluate_isoelectric_buffer_audit_with_masked_cys(
+        &raw_seq2[20..60],
+        4,
+    );
+    let overmasked_buf2 =
+        pvault_core::biophysics::evaluate_isoelectric_buffer_audit_with_masked_cys(
+            &raw_seq2[20..60],
+            6,
+        );
+    assert_ne!(
+        cropped_buf2.active_pi.to_bits(),
+        overmasked_buf2.active_pi.to_bits(),
+        "4 vs 6 masked Cys on 6-Cys core must produce distinct pI"
+    );
+
+    let panel = crate::variants::synthesize_variant_panel_with_context(
+        &crate::variants::VariantSynthesisContext {
+            header: "TRIM_SS_TEST",
+            raw_residues: &raw_seq2,
+            raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+            soluble_core_crop: &crop,
+            surface_audit: None,
+            construct_rescue: None,
+            clade_profile: None,
+            aligned_query_cols: None,
+            quaternary_interface_mask: &[],
+            cofactor_pocket_mask: &[],
+            include_mutagenic_rescue: false,
+            raw_non_titratable_cys_masked: 6,
+            cropped_non_titratable_cys_masked: 4,
+        },
+    );
+    let wt_crop = panel
+        .iter()
+        .find(|v| v.variant_id == "wt_cropped_core")
+        .expect("wt_cropped_core variant");
+    assert_eq!(
+        wt_crop.isoelectric_point.to_bits(),
+        cropped_buf2.active_pi.to_bits()
+    );
+    assert_eq!(
+        wt_crop.net_charge_ph74.to_bits(),
+        cropped_buf2.net_charge_ph74.to_bits()
     );
 }

@@ -1,15 +1,15 @@
 //! Canonical `BioLiP2` 463-code crystallographic artifact CCD table (`Zhang et al. 2024`, *NAR* 52:D404-D412)
-//! and 3-way [`CofactorClass`] taxonomy (`INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
+//! and 4-way [`CofactorClass`] taxonomy (`INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
 
 use super::CofactorCode;
 use serde::{Deserialize, Serialize};
 
-/// Closed 3-variant biological cofactor taxonomy (`size_of::<Option<CofactorClass>>() == 1`,
+/// Closed 4-variant biological cofactor and ligand taxonomy (`size_of::<Option<CofactorClass>>() == 1`,
 /// `INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
 ///
-/// Separates mandatory expression-media prosthetic metals/redox cofactors from buffer-stabilizing
-/// folding-essential ligands and reversible catalytic substrates so construct audits emit
-/// biochemically accurate wet-lab guidance.
+/// Separates mandatory expression-media prosthetic metals/redox cofactors, buffer-stabilizing
+/// folding-essential ligands, canonical endogenous reversible catalytic substrates, and non-cofactor
+/// small-molecule ligands/inhibitors so construct audits emit biochemically accurate wet-lab guidance.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,12 +19,15 @@ pub enum CofactorClass {
     /// and omit EDTA for metalloproteins.
     ProstheticMetalOrRedox = 1,
     /// Folding-essential divalent cations and tight nucleotide fold-stabilizers (`Mg2+`, `Mn2+`,
-    /// `Ca2+`, `GDP`/`GTP`) — supplement lysis and purification buffers to maintain fold stability.
+    /// `Ca2+`, `GDP`/`GTP`/`GNP`/`GSP`/`GCP`) — supplement lysis and purification buffers to maintain fold stability.
     FoldingEssentialLigand = 2,
-    /// Reversible catalytic substrates, co-substrates, nucleotides, and transient small-molecule
-    /// ligands (`ATP`, `ADP`, `NAD(P)`, `SAM`, `CoA`, `UDP-glucose`, inhibitors) — assay and
+    /// Endogenous reversible catalytic substrates, co-substrates, nucleotides, and primary metabolites
+    /// (`ATP`, `ADP`, `NAD(P)`, `SAM`, `CoA`, `UDP`/`UPG`, `G6P`, etc.) — assay and
     /// co-crystallization note only; never advise expression-media supplementation.
     ReversibleCatalyticSubstrate = 3,
+    /// Non-cofactor small-molecule ligands, synthetic inhibitors, and drug leads (`VDO`, `STI`, `VEM`,
+    /// etc.) — pocket protected from surface mutagenesis; no expression-media supplementation required.
+    SmallMoleculeLigandOrInhibitor = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<CofactorClass>() == 1);
@@ -38,9 +41,78 @@ impl CofactorClass {
             Self::ProstheticMetalOrRedox => "prosthetic_metal_or_redox",
             Self::FoldingEssentialLigand => "folding_essential_ligand",
             Self::ReversibleCatalyticSubstrate => "reversible_catalytic_substrate",
+            Self::SmallMoleculeLigandOrInhibitor => "small_molecule_ligand_or_inhibitor",
         }
     }
 }
+
+/// Curated biological non-hydrolyzable nucleotide analog rescue codes exempted from
+/// [`BIOLIP2_ARTIFACT_CODES`] (`GCP` = GMPPCP, counterpart to `GNP` GMPPNP and `GSP` `GTPγS`).
+pub const BIOLIP2_BIOLOGICAL_RESCUE_CODES: [CofactorCode; 1] =
+    [CofactorCode::from_ascii_const(b"GCP")];
+
+/// Sorted `.rodata` whitelist of verified wwPDB CCD canonical primary biochemical co-substrates
+/// and endogenous metabolites mapped to [`CofactorClass::ReversibleCatalyticSubstrate`].
+///
+/// Strictly ascending and disjoint from [`BIOLIP2_ARTIFACT_CODES`], [`WATER_AND_UNKNOWN_CCD_CODES`],
+/// [`CofactorClass::ProstheticMetalOrRedox`], and [`CofactorClass::FoldingEssentialLigand`].
+pub const ENDOGENOUS_SUBSTRATE_CCD_CODES: [CofactorCode; 55] = [
+    CofactorCode::from_ascii_const(b"5GP"),
+    CofactorCode::from_ascii_const(b"ACO"),
+    CofactorCode::from_ascii_const(b"ACP"),
+    CofactorCode::from_ascii_const(b"ADP"),
+    CofactorCode::from_ascii_const(b"AGS"),
+    CofactorCode::from_ascii_const(b"AKG"),
+    CofactorCode::from_ascii_const(b"AMP"),
+    CofactorCode::from_ascii_const(b"ANP"),
+    CofactorCode::from_ascii_const(b"APC"),
+    CofactorCode::from_ascii_const(b"ATP"),
+    CofactorCode::from_ascii_const(b"BG6"),
+    CofactorCode::from_ascii_const(b"BGC"),
+    CofactorCode::from_ascii_const(b"BMA"),
+    CofactorCode::from_ascii_const(b"C5P"),
+    CofactorCode::from_ascii_const(b"CDP"),
+    CofactorCode::from_ascii_const(b"CMP"),
+    CofactorCode::from_ascii_const(b"COA"),
+    CofactorCode::from_ascii_const(b"CTP"),
+    CofactorCode::from_ascii_const(b"F6P"),
+    CofactorCode::from_ascii_const(b"FBP"),
+    CofactorCode::from_ascii_const(b"FRU"),
+    CofactorCode::from_ascii_const(b"FUC"),
+    CofactorCode::from_ascii_const(b"FUM"),
+    CofactorCode::from_ascii_const(b"G1P"),
+    CofactorCode::from_ascii_const(b"G3P"),
+    CofactorCode::from_ascii_const(b"G6P"),
+    CofactorCode::from_ascii_const(b"GAL"),
+    CofactorCode::from_ascii_const(b"GDS"),
+    CofactorCode::from_ascii_const(b"GLA"),
+    CofactorCode::from_ascii_const(b"GLC"),
+    CofactorCode::from_ascii_const(b"GSH"),
+    CofactorCode::from_ascii_const(b"IMP"),
+    CofactorCode::from_ascii_const(b"MAL"),
+    CofactorCode::from_ascii_const(b"MAN"),
+    CofactorCode::from_ascii_const(b"NAD"),
+    CofactorCode::from_ascii_const(b"NAI"),
+    CofactorCode::from_ascii_const(b"NAP"),
+    CofactorCode::from_ascii_const(b"NDP"),
+    CofactorCode::from_ascii_const(b"OAA"),
+    CofactorCode::from_ascii_const(b"PEP"),
+    CofactorCode::from_ascii_const(b"PYR"),
+    CofactorCode::from_ascii_const(b"R5P"),
+    CofactorCode::from_ascii_const(b"RIB"),
+    CofactorCode::from_ascii_const(b"SAH"),
+    CofactorCode::from_ascii_const(b"SAM"),
+    CofactorCode::from_ascii_const(b"SIA"),
+    CofactorCode::from_ascii_const(b"TMP"),
+    CofactorCode::from_ascii_const(b"TRE"),
+    CofactorCode::from_ascii_const(b"TTP"),
+    CofactorCode::from_ascii_const(b"U5P"),
+    CofactorCode::from_ascii_const(b"UD1"),
+    CofactorCode::from_ascii_const(b"UDP"),
+    CofactorCode::from_ascii_const(b"UMP"),
+    CofactorCode::from_ascii_const(b"UPG"),
+    CofactorCode::from_ascii_const(b"UTP"),
+];
 
 /// Sorted water and unknown-ligand placeholder CCD codes excluded alongside [`BIOLIP2_ARTIFACT_CODES`].
 pub const WATER_AND_UNKNOWN_CCD_CODES: [CofactorCode; 7] = [
@@ -526,9 +598,10 @@ pub const BIOLIP2_ARTIFACT_CODES: [CofactorCode; 463] = [
 ];
 
 /// Classifies a free-text sequence/UniProt cofactor hint string (e.g. `"4Fe-4S cluster"`, `"Zn2+"`,
-/// `"Mg2+"`, `"GTP/GDP"`, `"ATP"`, `"NAD(P)"`) into a 3-way [`CofactorClass`].
+/// `"Mg2+"`, `"GTP/GDP"`, `"ATP"`, `"NAD(P)"`, `"VDO"`) into a 4-way [`CofactorClass`].
 ///
-/// Unknown strings default conservatively to [`CofactorClass::ReversibleCatalyticSubstrate`].
+/// Unknown free-text small-molecule strings default conservatively to
+/// [`CofactorClass::SmallMoleculeLigandOrInhibitor`].
 #[must_use]
 pub fn classify_cofactor_hint(hint: &str) -> CofactorClass {
     let trimmed = hint.trim();
@@ -538,7 +611,20 @@ pub fn classify_cofactor_hint(hint: &str) -> CofactorClass {
         return class;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("fe-s")
+    if is_prosthetic_hint(&lower) {
+        return CofactorClass::ProstheticMetalOrRedox;
+    }
+    if is_folding_essential_hint(&lower) {
+        return CofactorClass::FoldingEssentialLigand;
+    }
+    if is_endogenous_substrate_hint(&lower) {
+        return CofactorClass::ReversibleCatalyticSubstrate;
+    }
+    CofactorClass::SmallMoleculeLigandOrInhibitor
+}
+
+fn is_prosthetic_hint(lower: &str) -> bool {
+    lower.contains("fe-s")
         || lower.contains("4fe")
         || lower.contains("2fe")
         || lower.contains("3fe")
@@ -572,10 +658,10 @@ pub fn classify_cofactor_hint(hint: &str) -> CofactorClass {
         || lower.contains("pqq")
         || lower.contains("tetrahydrobiopterin")
         || lower.contains("phosphopantetheine")
-    {
-        return CofactorClass::ProstheticMetalOrRedox;
-    }
-    if lower.contains("mg2")
+}
+
+fn is_folding_essential_hint(lower: &str) -> bool {
+    lower.contains("mg2")
         || lower.contains("magnesium")
         || lower.contains("mn2")
         || lower.contains("manganese")
@@ -584,9 +670,32 @@ pub fn classify_cofactor_hint(hint: &str) -> CofactorClass {
         || lower.contains("ef-hand")
         || lower.contains("gdp")
         || lower.contains("gtp")
+        || lower.contains("gmppcp")
+        || lower.contains("gmppnp")
         || lower.contains("guanosine")
-    {
-        return CofactorClass::FoldingEssentialLigand;
-    }
-    CofactorClass::ReversibleCatalyticSubstrate
+}
+
+fn is_endogenous_substrate_hint(lower: &str) -> bool {
+    lower.contains("atp")
+        || lower.contains("adp")
+        || lower.contains("amp")
+        || lower.contains("udp")
+        || lower.contains("utp")
+        || lower.contains("cdp")
+        || lower.contains("ctp")
+        || lower.contains("nad")
+        || lower.contains("sam")
+        || lower.contains("s-adenosyl")
+        || lower.contains("coenzyme a")
+        || lower.contains("coa")
+        || lower.contains("glucose")
+        || lower.contains("trehalose")
+        || lower.contains("fructose")
+        || lower.contains("glutathione")
+        || lower.contains("pyruvate")
+        || lower.contains("oxaloacetate")
+        || lower.contains("ketoglutarate")
+        || lower.contains("fumarate")
+        || lower.contains("substrate")
+        || lower.contains("nucleotide")
 }

@@ -178,19 +178,19 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     );
     assert!(
         rep_nif.chains[1]
-            .cofactor_hints
+            .cofactors
             .iter()
-            .any(|h| h.contains("Radical SAM")),
-        "NifB cofactor_hints must never be Apo: {:?}",
-        rep_nif.chains[1].cofactor_hints
+            .any(|h| h.label.contains("Radical SAM")),
+        "NifB cofactors must never be Apo: {:?}",
+        rep_nif.chains[1].cofactors
     );
     assert!(
         rep_nif.chains[5]
-            .cofactor_hints
+            .cofactors
             .iter()
-            .any(|h| h.contains("NifQ")),
-        "NifQ cofactor_hints must never be Apo: {:?}",
-        rep_nif.chains[5].cofactor_hints
+            .any(|h| h.label.contains("NifQ")),
+        "NifQ cofactors must never be Apo: {:?}",
+        rep_nif.chains[5].cofactors
     );
     // NifQ C-terminal Mo-Fe-S Cys motif must never be excised by soluble_core_crop
     assert!(

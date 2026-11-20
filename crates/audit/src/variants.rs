@@ -4,7 +4,7 @@
 #[cfg(test)]
 use super::dto::ChainViabilityDto;
 use super::dto::{ChainSurfaceAuditDto, SynthesizedConstructVariantDto};
-use pvault_core::biophysics::{BiophysicsSummaryDto, SolubleCoreCropDto};
+use pvault_core::biophysics::{AaComposition, BiophysicsSummaryDto, SolubleCoreCropDto};
 use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, Residue};
 use pvault_query::reader::CladeConservationProfile;
 use pvault_query::service::ConstructRescueReportDto;
@@ -42,6 +42,12 @@ pub struct VariantSynthesisContext<'a> {
     /// When `false` (`ConstructAuditQuery.include_rescue == false`), only the non-mutating
     /// `wt_cropped_core` variant is emitted (`INV-WAVE5-OPTION-A-RESCUE-OPTIN-6`).
     pub include_mutagenic_rescue: bool,
+    /// Number of non-titratable disulfide/metal-coordinated cysteines masked in the full-length
+    /// construct (`INV-4`).
+    pub raw_non_titratable_cys_masked: u16,
+    /// Number of non-titratable disulfide/metal-coordinated cysteines masked strictly inside
+    /// `soluble_core_crop.recommended_span` (`INV-4`).
+    pub cropped_non_titratable_cys_masked: u16,
 }
 
 fn collect_gated_cys_scrub_candidates(
@@ -121,6 +127,8 @@ pub fn synthesize_variant_panel_from_components(
         quaternary_interface_mask: &[],
         cofactor_pocket_mask: &[],
         include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
     })
 }
 
@@ -164,6 +172,8 @@ pub fn synthesize_variant_panel_with_context(
                 surface_audit: ctx.surface_audit,
                 full_span,
                 wt_exposed_cys,
+                raw_non_titratable_cys_masked: ctx.raw_non_titratable_cys_masked,
+                cropped_non_titratable_cys_masked: ctx.cropped_non_titratable_cys_masked,
             },
             rescue,
             &mut panel,
@@ -223,6 +233,7 @@ fn append_cropped_core_variant(
         mutations_applied: Vec::new(),
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_cys,
+        non_titratable_cys_masked: ctx.cropped_non_titratable_cys_masked,
         variant_slice,
     }));
 }
@@ -272,6 +283,7 @@ fn append_cys_scrubbed_variant(
         mutations_applied: mut_labels,
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_exposed,
+        non_titratable_cys_masked: ctx.raw_non_titratable_cys_masked,
         variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
             &mutated,
             ctx.raw_termini,
@@ -288,6 +300,8 @@ struct ProssSerpVariantCtx<'a> {
     surface_audit: Option<&'a ChainSurfaceAuditDto>,
     full_span: ConstructSpan1,
     wt_exposed_cys: usize,
+    raw_non_titratable_cys_masked: u16,
+    cropped_non_titratable_cys_masked: u16,
 }
 
 fn count_remaining_exposed_cys_in_span(
@@ -347,6 +361,7 @@ fn append_pross_variants(
                 ctx.full_span,
                 &cons_seq,
             ),
+            non_titratable_cys_masked: ctx.raw_non_titratable_cys_masked,
             variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
                 &cons_seq,
                 ctx.raw_termini,
@@ -358,6 +373,7 @@ fn append_pross_variants(
         let agg_slice = &pross_mutations[..pross_mutations.len().min(8)];
         let mut span = ctx.full_span;
         let mut agg_termini = ctx.raw_termini;
+        let mut used_crop_span = false;
         let crop = ctx.soluble_core_crop;
         if crop.crop_applied
             && let Some(rec_span) = crop.recommended_span
@@ -368,6 +384,7 @@ fn append_pross_variants(
                 .max(s0);
             if e0 > s0 {
                 span = rec_span;
+                used_crop_span = true;
                 agg_termini = pvault_core::types::PolypeptideSlice::with_termini(
                     ctx.raw_residues,
                     ctx.raw_termini,
@@ -392,6 +409,11 @@ fn append_pross_variants(
                 mutations_applied: agg_muts,
                 predicted_delta_sap_8a: agg_dsap,
                 remaining_exposed_free_cys: rem_cys,
+                non_titratable_cys_masked: if used_crop_span {
+                    ctx.cropped_non_titratable_cys_masked
+                } else {
+                    ctx.raw_non_titratable_cys_masked
+                },
                 variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
                     &agg_seq,
                     agg_termini,
@@ -444,6 +466,7 @@ fn append_serp_variant(
             } else {
                 ctx.wt_exposed_cys
             },
+            non_titratable_cys_masked: ctx.raw_non_titratable_cys_masked,
             variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
                 &serp_seq,
                 ctx.raw_termini,
@@ -504,11 +527,20 @@ struct VariantEntrySpec<'a> {
     mutations_applied: Vec<String>,
     predicted_delta_sap_8a: f32,
     remaining_exposed_free_cys: usize,
+    non_titratable_cys_masked: u16,
     variant_slice: pvault_core::types::PolypeptideSlice<'a>,
 }
 
 fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedConstructVariantDto {
     let bio = BiophysicsSummaryDto::from_polypeptide(spec.variant_slice);
+    let (masked_comp, _) = AaComposition::from_residues(spec.variant_slice.residues())
+        .without_titratable_cys(spec.non_titratable_cys_masked);
+    let isoelectric_point = (masked_comp.isoelectric_point() * 100.0).round() / 100.0;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "net charge at pH 7.40 bounded by |Z| <= MAX_AUDIT_RESIDUES fits in f32 with exact 2dp display rounding"
+    )]
+    let net_charge_ph74 = ((masked_comp.net_charge_at_ph_f64(7.40) as f32) * 100.0).round() / 100.0;
     let sequence: String = spec
         .variant_slice
         .residues()
@@ -539,8 +571,8 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         mutation_count,
         predicted_delta_sap_8a: spec.predicted_delta_sap_8a,
         mw_da: bio.mw_da,
-        isoelectric_point: bio.pi,
-        net_charge_ph74: bio.net_charge_ph74,
+        isoelectric_point,
+        net_charge_ph74,
         gravy: bio.gravy,
         delta_gravy,
         remaining_exposed_free_cys: u8::try_from(spec.remaining_exposed_free_cys)

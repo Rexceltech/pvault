@@ -113,11 +113,53 @@ pub struct ChainSurfaceAuditDto {
     pub protected_interface_residues_count: u16,
 }
 
+/// Strength-ordered evidence provenance for a [`CofactorAnnotationDto`] (`INV-3`).
+///
+/// Niche-optimized (`size_of::<Option<CofactorProvenance>>() == 1`):
+/// - `Motif1d`: sequence motif or `UniProt` text hint lacking 3D corroboration (`verified_3d == false`).
+/// - `Geometry3d`: 3D-geometry-corroborated metal coordination (e.g., Cys/His metal-shell geometry or `H-X3-H` 3D verification; `verified_3d == true`).
+/// - `PdbHolo`: validated `PV3DCOF1` holo ligand bound in an experimental 3D structure (`verified_3d == true`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CofactorProvenance {
+    #[serde(rename = "motif_1d")]
+    Motif1d = 1,
+    #[serde(rename = "geometry_3d")]
+    Geometry3d = 2,
+    #[serde(rename = "pdb_holo")]
+    PdbHolo = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<CofactorProvenance>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CofactorProvenance>>() == 1);
+
+impl CofactorProvenance {
+    /// Returns `true` when this cofactor annotation has 3D structural corroboration
+    /// (`Geometry3d` or `PdbHolo`).
+    #[inline]
+    #[must_use]
+    pub const fn is_verified_3d(self) -> bool {
+        !matches!(self, Self::Motif1d)
+    }
+
+    /// Returns the canonical lowercase `snake_case` wire string for this provenance tier.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Motif1d => "motif_1d",
+            Self::Geometry3d => "geometry_3d",
+            Self::PdbHolo => "pdb_holo",
+        }
+    }
+}
+
 /// Structured biological cofactor annotation synced across all 4 surfaces (CLI, MCP, Python SDK, REST/Web).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CofactorAnnotationDto {
     pub label: String,
     pub cofactor_class: CofactorClass,
+    pub provenance: CofactorProvenance,
     pub verified_3d: bool,
 }
 
@@ -359,11 +401,12 @@ pub struct ChainViabilityDto {
     pub aliphatic_index: f32,
     pub net_charge_ph74: f32,
     pub status: ConstructPreFlightStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub liability_motifs: Vec<String>,
     pub compartment_hints: Vec<String>,
-    pub cofactor_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactors: Vec<CofactorAnnotationDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backup_orthologs: Vec<OrthologBackupDto>,
     pub cleavage_profile: CleavageMatureProfileDto,
     pub buffer_audit: IsoelectricBufferAuditDto,
@@ -594,7 +637,6 @@ pub struct ConstructAuditReportDto {
     pub operon_pair_count: usize,
     pub compartment_conflict: bool,
     pub compartment_summary: String,
-    pub cofactor_summary: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactors: Vec<CofactorAnnotationDto>,
     pub shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,

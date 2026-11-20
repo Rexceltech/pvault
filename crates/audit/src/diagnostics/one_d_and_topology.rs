@@ -8,7 +8,7 @@ use crate::dto::{
 };
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    TopologySpanKind,
+    DisorderSpanProvenance, TopologySpanKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 
@@ -137,13 +137,26 @@ pub(super) fn append_chain_linker_diagnostics(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     if chain.inter_domain_linkers.is_empty() {
+        let message = match chain.domains.as_slice() {
+            [] => "Domain boundaries unannotated — abstaining from inter-domain linker strain and protease audit (fewer than 2 annotated .pdom domains, segmented 3D globules, or synthetic fusion linkers resolved).".to_owned(),
+            [d] => format!(
+                "Single-domain architecture ({} [{}..={}]) — no inter-domain linker present.",
+                d.label,
+                d.span.start_1based(),
+                d.span.end_1based(),
+            ),
+            domains => format!(
+                "{} domains resolved with no inter-domain linker gap >= 4 aa (adjacent/overlapping domains).",
+                domains.len(),
+            ),
+        };
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
             ConstructDiagnosticCategory::CleavageAndTermini,
             None,
             "INTER_DOMAIN_LINKER_SKIPPED",
-            "Domain boundaries unannotated — abstaining from inter-domain linker strain and protease audit (fewer than 2 annotated .pdom domains, segmented 3D globules, or synthetic fusion linkers resolved).".to_owned(),
+            message,
         ));
         return;
     }
@@ -875,54 +888,41 @@ fn format_long_idr_remediation_and_action(
 
 fn resolve_long_idr_span_and_provenance(
     crop: &pvault_core::biophysics::SolubleCoreCropDto,
-    confirmed_3d_idr_spans: &[ConstructSpan1],
-) -> Option<(ConstructSpan1, crate::crop_3d::DisorderSpanProvenance)> {
-    let mut best_confirmed: Option<ConstructSpan1> = None;
-    let mut best_fallback: Option<ConstructSpan1> = None;
-    for sp in &crop.topology_spans {
-        if sp.kind != TopologySpanKind::LowComplexityIdr || sp.span.len_u16() < 50 {
-            continue;
-        }
-        let is_confirmed = confirmed_3d_idr_spans
-            .iter()
-            .any(|c| c.overlaps(sp.span) && c.len_u16() >= 20);
-        if is_confirmed {
-            if best_confirmed.is_none_or(|b| sp.span.len_u16() > b.len_u16()) {
-                best_confirmed = Some(sp.span);
-            }
-        } else if best_fallback.is_none_or(|b| sp.span.len_u16() > b.len_u16()) {
-            best_fallback = Some(sp.span);
-        }
-    }
-    if let Some(span) = best_confirmed {
-        Some((span, crate::crop_3d::DisorderSpanProvenance::Confirmed3d))
-    } else {
-        best_fallback.map(|span| {
-            (
-                span,
-                crate::crop_3d::DisorderSpanProvenance::Fallback1dUnobserved,
-            )
+) -> Option<(ConstructSpan1, DisorderSpanProvenance)> {
+    // Emit `Confirmed3d` (`Warning`) strictly when active `crop.topology_spans` contains a pure
+    // `Confirmed3d` span of length `>= 50 aa`, never absorbing adjacent `Fallback1d` residues
+    // (`INV-1`). Otherwise fall back to the longest contiguous mixed-provenance union span `>= 50 aa`
+    // as `Fallback1d` (`Info`).
+    let best_confirmed = crop
+        .topology_spans
+        .iter()
+        .filter(|sp| {
+            sp.kind == TopologySpanKind::LowComplexityIdr
+                && sp.provenance == Some(DisorderSpanProvenance::Confirmed3d)
+                && sp.span.len_u16() >= 50
         })
+        .map(|sp| sp.span)
+        .max_by_key(|s| (s.len_u16(), core::cmp::Reverse(s.start_1based())));
+    if let Some(span) = best_confirmed {
+        return Some((span, DisorderSpanProvenance::Confirmed3d));
     }
+    crop.longest_idr_span()
+        .filter(|s| s.len_u16() >= 50)
+        .map(|span| (span, DisorderSpanProvenance::Fallback1d))
 }
 
 fn build_long_disordered_segment_diagnostic(
     chain: &ChainViabilityDto,
     crop_abstention_reason: Option<&str>,
-    confirmed_3d_idr_spans: &[ConstructSpan1],
     is_cropped_slice: bool,
 ) -> ConstructDiagnosticItemDto {
     let crop = &chain.soluble_core_crop;
-    let (idr_span, provenance) = resolve_long_idr_span_and_provenance(crop, confirmed_3d_idr_spans)
-        .map_or(
-            (
-                crop.longest_idr_span(),
-                crate::crop_3d::DisorderSpanProvenance::Fallback1dUnobserved,
-            ),
-            |(sp, prov)| (Some(sp), prov),
-        );
+    let (idr_span, provenance) = resolve_long_idr_span_and_provenance(crop).map_or(
+        (crop.longest_idr_span(), DisorderSpanProvenance::Fallback1d),
+        |(sp, prov)| (Some(sp), prov),
+    );
     let (severity, message, remediation, action_kind, action_payload) = match provenance {
-        crate::crop_3d::DisorderSpanProvenance::Confirmed3d => {
+        DisorderSpanProvenance::Confirmed3d => {
             let (rem, ak, ap) = format_long_idr_remediation_and_action(
                 chain,
                 idr_span,
@@ -940,7 +940,7 @@ fn build_long_disordered_segment_diagnostic(
                 ap,
             )
         }
-        crate::crop_3d::DisorderSpanProvenance::Fallback1dUnobserved => {
+        DisorderSpanProvenance::Fallback1d => {
             let span_lbl = idr_span.map_or_else(
                 || format!("{} aa", chain.longest_idr),
                 |s| {
@@ -980,7 +980,6 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
     crop_abstention_reason: Option<&str>,
-    confirmed_3d_idr_spans: &[ConstructSpan1],
     is_cropped_slice: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
@@ -1002,7 +1001,6 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
         out.push(build_long_disordered_segment_diagnostic(
             chain,
             crop_abstention_reason,
-            confirmed_3d_idr_spans,
             is_cropped_slice,
         ));
     }
@@ -1035,6 +1033,31 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
                 chain.longest_idr, chain.gravy, chain.aliphatic_index
             ),
         ));
+    }
+
+    if !is_cropped_slice
+        && crop.crop_applied
+        && let Some(rec_span) = crop.recommended_span
+        && !out
+            .iter()
+            .any(|d| d.action_kind.as_deref() == Some(DiagnosticActionKind::CropCore.as_str()))
+    {
+        let (cs, ce) = (rec_span.start_1based(), rec_span.end_1based());
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                Some(rec_span),
+                "SOLUBLE_CORE_CROP_AVAILABLE",
+                format!(
+                    "Recommended soluble core crop ({cs}..={ce}) trims {} N-term and {} C-term disordered/terminal overhang residue(s).",
+                    crop.trimmed_n_term_residues, crop.trimmed_c_term_residues
+                ),
+            )
+            .with_remediation(format!("Crop construct to soluble core ({cs}..={ce})."))
+            .with_action(DiagnosticActionKind::CropCore, format!("{cs}:{ce}")),
+        );
     }
 }
 

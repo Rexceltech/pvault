@@ -20,6 +20,65 @@ pub(super) fn cspan(s: u16, e: u16) -> ConstructSpan1 {
     ConstructSpan1::from_raw_1based(s, e).expect("valid 1-based construct span")
 }
 
+pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto {
+    let poly = pvault_core::types::PolypeptideSlice::full_length(residues);
+    let bio = pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(poly);
+    let cleavage_profile = pvault_core::biophysics::evaluate_cleavage_and_mature_profile(
+        poly,
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    let buffer_audit = pvault_core::biophysics::evaluate_isoelectric_buffer_audit(residues);
+    let soluble_core_crop = pvault_core::biophysics::compute_soluble_core_crop(poly);
+    let len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX).max(1);
+    ChainViabilityDto {
+        chain_id: 1,
+        identical_to_chain_id: None,
+        header: "TEST_CHAIN".to_owned(),
+        seq_len: residues.len(),
+        matched_accession: None,
+        matched_seq_id: None,
+        cluster_id: None,
+        family_name: None,
+        neff: 0.0,
+        homolog_count: 0,
+        has_signal_peptide: bio.has_signal_peptide,
+        signal_peptide_provenance: bio.signal_peptide_provenance,
+        signal_peptide_cleavage_pos: soluble_core_crop.signal_peptide_cleavage_pos,
+        tm_helices: bio.tm_helices,
+        coiled_coils: bio.coiled_coils,
+        longest_idr: soluble_core_crop.max_idr_span_len_q(),
+        max_hydro_19: bio.max_hydro_19,
+        gravy: bio.gravy,
+        cys_count: bio.cys_count,
+        aliphatic_index: bio.aliphatic_index,
+        net_charge_ph74: cleavage_profile.expressed_charge_ph74,
+        status: ConstructPreFlightStatus::Pass,
+        liability_motifs: Vec::new(),
+        compartment_hints: Vec::new(),
+        cofactors: Vec::new(),
+        backup_orthologs: Vec::new(),
+        cleavage_profile,
+        buffer_audit,
+        cropped_buffer_audit: None,
+        chemical_liabilities: Vec::new(),
+        boundary_cap_audit: pvault_core::biophysics::evaluate_terminal_boundary_caps(
+            poly, 1, len_u16,
+        ),
+        soluble_core_crop,
+        domains: Vec::new(),
+        template_mutations: Vec::new(),
+        putative_nglyc_positions: Vec::new(),
+        inter_domain_linkers: Vec::new(),
+        recommended_variants: Vec::new(),
+        violations: Vec::new(),
+        construct_fitness: None,
+        surface_audit: None,
+        construct_rescue: None,
+        epistasis_gating_mode: None,
+        epistasis: None,
+    }
+}
+
 pub(super) fn build_test_chain_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
@@ -59,7 +118,6 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         fitness_abstained_shallow_neff: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
-        confirmed_3d_idr_spans: &[],
     })
 }
 
@@ -356,13 +414,16 @@ pub(super) fn scan_and_partition_chain_motifs(
         states_3di: states_3di_slice,
         refuted_3d_metal_spans: &spine_core.refuted_3d_metal_spans,
         verified_3d_hx3h_spans: &spine_core.verified_3d_hx3h_spans,
+        metal_coordinated_residues: &[],
     };
     let mut out = super::super::chain_eval::partition_chain_motifs(&matched_motifs, &ctx);
     if let Some(p3d) = pre_resolved_3d {
-        for cf in &p3d.resolved_3d.bound_cofactors {
-            let cf_str = cf.as_str().to_owned();
-            if !out.cofactor_hints.contains(&cf_str) {
-                out.cofactor_hints.push(cf_str);
+        for &cf in &p3d.resolved_3d.bound_cofactors {
+            if let Some(ann) =
+                super::super::chain_eval::holo_propagate::annotation_from_verified_3d_code(cf)
+                && !out.cofactors.iter().any(|c| c.label == ann.label)
+            {
+                out.cofactors.push(ann);
             }
         }
     }

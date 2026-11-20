@@ -11,9 +11,9 @@ use super::topology::{
     SignalPeptideOverride, resolve_signal_peptide_residues, signal_peptide_cleavage_pos_raw,
 };
 use super::topology_spans::{
-    CoiledCoilOligomerState, MatureChainIdrScanCtx, ResidueSpan1Based, TopologySpanDto,
-    TopologySpanKind, append_coiled_coil_topology_spans, append_idr_propensity_topology_spans,
-    append_seg_idr_topology_spans, append_tm_topology_spans,
+    CoiledCoilOligomerState, IDR_UNION_GAP_BRIDGE_RESIDUES, MatureChainIdrScanCtx,
+    ResidueSpan1Based, TopologySpanDto, TopologySpanKind, append_coiled_coil_topology_spans,
+    append_idr_propensity_topology_spans, append_seg_idr_topology_spans, append_tm_topology_spans,
     trim_coiled_coil_terminal_pg_overhangs,
 };
 use crate::types::{ConstructPos1, ConstructSpan1};
@@ -103,16 +103,46 @@ impl SolubleCoreCropDto {
                 })
                 .collect();
     }
-    /// Returns the maximum length (in residues) among all `LowComplexityIdr` topology spans
-    /// (`SEG20` non-hydrophobic low-complexity $\cup$ `TOP-IDP25` intrinsic disorder propensity,
-    /// `INV-IDR-PROPENSITY-SEPARATION-1`).
+    /// Returns the sorted, permutation-invariant contiguous union of all `LowComplexityIdr`
+    /// topology spans across both provenances (`Confirmed3d` and `Fallback1d`), bridging
+    /// adjacent/overlapping intervals separated by `<= IDR_UNION_GAP_BRIDGE_RESIDUES` (`3 aa`).
+    #[must_use]
+    pub fn contiguous_idr_union_spans(&self) -> Vec<ConstructSpan1> {
+        let mut raw: Vec<ConstructSpan1> = self
+            .topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+            .map(|s| s.span)
+            .collect();
+        if raw.len() <= 1 {
+            return raw;
+        }
+        raw.sort_unstable_by_key(|s| (s.start_1based(), s.end_1based()));
+        let mut merged: Vec<ConstructSpan1> = Vec::with_capacity(raw.len());
+        let max_step = IDR_UNION_GAP_BRIDGE_RESIDUES.saturating_add(1);
+        for span in raw {
+            if let Some(last) = merged.last_mut()
+                && span.start_1based() <= last.end_1based().saturating_add(max_step)
+            {
+                let new_end = last.end_1based().max(span.end_1based());
+                if let Some(u) = ConstructSpan1::from_raw_1based(last.start_1based(), new_end) {
+                    *last = u;
+                }
+            } else {
+                merged.push(span);
+            }
+        }
+        merged
+    }
+
+    /// Returns the maximum length (in residues) over the contiguous union of all `LowComplexityIdr`
+    /// topology spans across both provenances bridging `<= 3 aa` gaps (`INV-IDR-PROPENSITY-SEPARATION-1`).
     #[inline]
     #[must_use]
     pub fn max_idr_span_len(&self) -> u16 {
-        self.topology_spans
-            .iter()
-            .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
-            .map(|s| s.span.len_u16())
+        self.contiguous_idr_union_spans()
+            .into_iter()
+            .map(|s| s.len_u16())
             .max()
             .unwrap_or(0)
     }
@@ -181,16 +211,14 @@ impl SolubleCoreCropDto {
             .map(|s| s.peak_score)
     }
 
-    /// Returns the 1-based closed [`ConstructSpan1`] of the longest `LowComplexityIdr`
-    /// span (earliest-start tie-broken) when present (`INV-DIAG-OFFENDING-SPAN-1`).
+    /// Returns the 1-based closed [`ConstructSpan1`] of the longest contiguous-union
+    /// `LowComplexityIdr` span (earliest-start tie-broken) when present (`INV-DIAG-OFFENDING-SPAN-1`).
     #[inline]
     #[must_use]
     pub fn longest_idr_span(&self) -> Option<ConstructSpan1> {
-        self.topology_spans
-            .iter()
-            .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
-            .max_by_key(|s| (s.span.len(), core::cmp::Reverse(s.span.start())))
-            .map(|s| s.span)
+        self.contiguous_idr_union_spans()
+            .into_iter()
+            .max_by_key(|s| (s.len(), core::cmp::Reverse(s.start())))
     }
 
     /// Builds 0-based per-residue boolean exclusion masks (`len == seq_len`) for 3D surface
@@ -437,6 +465,7 @@ fn collect_construct_topology_spans_and_anchors(
             kind: TopologySpanKind::SignalPeptide,
             span: sp_span,
             peak_score: f32::from(sp_end),
+            provenance: None,
             oligomer_state: None,
             heptad_stutters: None,
         });
@@ -900,6 +929,7 @@ fn evaluate_cassette_core_topology(
             peak_score: f32::from(sp.len()),
             oligomer_state: None,
             heptad_stutters: None,
+            provenance: None,
         });
     }
 

@@ -80,7 +80,6 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
-        cofactor_hints: Vec::new(),
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: evaluate_cleavage_and_mature_profile(
@@ -349,10 +348,11 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             states_3di: None,
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
+            metal_coordinated_residues: &[],
         },
     );
     assert!(
-        partitioned.cofactor_hints.is_empty(),
+        partitioned.cofactors.is_empty(),
         "Non-helical beta-strand H-x(3)-H must be filtered out when 3D coordinates are present"
     );
     assert!(
@@ -508,4 +508,183 @@ fn audit_construct_fails_closed_on_missing_or_empty_clade_and_discovers_batch_se
         .batch_leaderboard
         .expect("batch leaderboard present");
     assert_eq!(lb.len(), 2);
+}
+
+#[test]
+fn req5_inter_domain_linker_3_branches_and_json_wire_cleanup() {
+    use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
+
+    let seq: Vec<Residue> = "A"
+        .repeat(80)
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let mut ch = super::fixtures::make_minimal_chain_dto(&seq);
+
+    // Branch 1: 0 domains -> unannotated abstention
+    let d0 = super::fixtures::build_test_chain_diagnostics(
+        &ch,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    let m0 = &d0
+        .iter()
+        .find(|d| d.code == "INTER_DOMAIN_LINKER_SKIPPED")
+        .expect("branch 0")
+        .message;
+    assert!(
+        m0.contains("Domain boundaries unannotated — abstaining"),
+        "got: {m0}"
+    );
+
+    // Branch 2: 1 domain -> single-domain architecture
+    ch.domains = vec![ConstructDomainSpanDto {
+        span: cspan(5, 75),
+        source: ConstructDomainSource::PfamPdom,
+        label: "PF00069 (Pkinase)".to_owned(),
+    }];
+    let d1 = super::fixtures::build_test_chain_diagnostics(
+        &ch,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    let m1 = &d1
+        .iter()
+        .find(|d| d.code == "INTER_DOMAIN_LINKER_SKIPPED")
+        .expect("branch 1")
+        .message;
+    assert!(
+        m1.contains("Single-domain architecture (PF00069 (Pkinase) [5..=75])"),
+        "got: {m1}"
+    );
+
+    // Branch 3: >= 2 adjacent domains with no >= 4 aa gap
+    ch.domains.push(ConstructDomainSpanDto {
+        span: cspan(76, 80),
+        source: ConstructDomainSource::Domak3d,
+        label: "3D-Dom2".to_owned(),
+    });
+    let d2 = super::fixtures::build_test_chain_diagnostics(
+        &ch,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    let m2 = &d2
+        .iter()
+        .find(|d| d.code == "INTER_DOMAIN_LINKER_SKIPPED")
+        .expect("branch 2")
+        .message;
+    assert!(
+        m2.contains("2 domains resolved with no inter-domain linker gap >= 4 aa"),
+        "got: {m2}"
+    );
+}
+
+#[test]
+fn req5_pdb_already_solved_omits_ge_at_100_pct_and_keeps_ge_below_100() {
+    use pvault_core::types::ModelAtomSpan1;
+    use pvault_query::colabfold::ParsedFastaChain;
+    use pvault_query::service::colabfold::ChainStructuralHitCsr;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::P3dStructuralSearchHitDto;
+
+    let seq_a: Vec<Residue> = "MKELQAVWSTHLDPCKKCGYVQNAERLKTGDFIYMKELQA"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let seq_b: Vec<Residue> = "MTRSTUVWXYACDEFGHIKLMNPQRSTVWYACDEFGHIKL"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let parsed = vec![
+        ParsedFastaChain {
+            chain_id: 0,
+            header: "C1".to_owned(),
+            raw_header: "C1".to_owned(),
+            residues: seq_a,
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        },
+        ParsedFastaChain {
+            chain_id: 1,
+            header: "C2".to_owned(),
+            raw_header: "C2".to_owned(),
+            residues: seq_b,
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        },
+    ];
+    let mk_hit = |cid: u32, acc: &str, pct_id: u8, cov: u8| P3dStructuralSearchHitDto {
+        chain_id: cid,
+        accession: acc.to_owned(),
+        secondary_accession: Some(acc.to_owned()),
+        description: "desc".to_owned(),
+        tax_id: None,
+        span_len: 40,
+        mean_plddt: None,
+        mean_b_factor: Some(18.0),
+        resolution_angstroms: Some(1.8),
+        source: "wwpdb".to_owned(),
+        license: String::new(),
+        alignment_score: 400,
+        bit_score: 200.0,
+        e_value: 1e-40,
+        pct_id_1d: pct_id,
+        pct_id_3di: 95,
+        cov_query: cov,
+        cov_target: cov,
+        query_span: cspan(1, 40),
+        target_span: ModelAtomSpan1::from_raw_1based(1, 40).expect("1..=40"),
+        aln_len: 40,
+        matches_1d: u16::from(pct_id) * 40 / 100,
+        mismatches_1d: 40 - u16::from(pct_id) * 40 / 100,
+        gap_opens: 0,
+        cigar: "40M".to_owned(),
+        tm_score: 0.98,
+        superposed_rmsd_angstroms: Some(0.5),
+        lddt: Some(0.95),
+        fold_similarity_class: "same_fold".to_owned(),
+    };
+
+    let mut hits_100 = ChainStructuralHitCsr::with_chain_capacity(2);
+    hits_100.push_chain_hits(vec![
+        mk_hit(1, "1UQU_A", 100, 100),
+        mk_hit(2, "1UQU_B", 100, 100),
+    ]);
+    hits_100.push_chain_hits(vec![
+        mk_hit(1, "1UQU_A", 100, 100),
+        mk_hit(2, "1UQU_B", 100, 100),
+    ]);
+    let ev_100 =
+        crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&parsed, &hits_100, None);
+    assert!(
+        ev_100
+            .novelty_note
+            .contains("at 100% sequence identity (100% query coverage)"),
+        "100% must omit '>= ': {}",
+        ev_100.novelty_note
+    );
+
+    let mut hits_95 = ChainStructuralHitCsr::with_chain_capacity(2);
+    hits_95.push_chain_hits(vec![
+        mk_hit(1, "1UQU_A", 95, 92),
+        mk_hit(2, "1UQU_B", 98, 96),
+    ]);
+    hits_95.push_chain_hits(vec![
+        mk_hit(1, "1UQU_A", 95, 92),
+        mk_hit(2, "1UQU_B", 98, 96),
+    ]);
+    let ev_95 =
+        crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&parsed, &hits_95, None);
+    assert!(
+        ev_95
+            .novelty_note
+            .contains("at >= 95% sequence identity (>= 92% query coverage)"),
+        "<100% must retain '>= ': {}",
+        ev_95.novelty_note
+    );
 }

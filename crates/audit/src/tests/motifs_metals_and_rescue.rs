@@ -281,9 +281,9 @@ fn wave3_hx3h_bare_helix_vs_third_ligand_3d_gate() {
         Some(&bare_p3d),
     );
     assert!(
-        !bare_m.cofactor_hints.iter().any(|h| h.contains("metal")),
+        !bare_m.cofactors.iter().any(|h| h.label.contains("metal")),
         "Bare helical H-x(3)-H without 3rd ligand must be suppressed: {:?}",
-        bare_m.cofactor_hints
+        bare_m.cofactors
     );
     let mut site_hx3h = bare_hx3h;
     site_hx3h[14] = Residue::E;
@@ -328,11 +328,13 @@ fn wave3_hx3h_bare_helix_vs_third_ligand_3d_gate() {
     );
     assert!(
         site_m
-            .cofactor_hints
+            .cofactors
             .iter()
-            .any(|h| h.to_ascii_lowercase().contains("metal")),
-        "3-ligand H-x(3)-H + sequence-distant Glu15 within 4.5 A must emit cofactor hint: {:?}",
-        site_m.cofactor_hints
+            .any(|h| h.label.to_ascii_lowercase().contains("metal")
+                && h.provenance == crate::dto::CofactorProvenance::Geometry3d
+                && h.verified_3d),
+        "3-ligand H-x(3)-H + sequence-distant Glu15 within 4.5 A must emit Geometry3d cofactor: {:?}",
+        site_m.cofactors
     );
 }
 
@@ -418,6 +420,8 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         quaternary_interface_mask: &iface_mask,
         cofactor_pocket_mask: &[],
         include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
     });
     let cys_var = panel
         .iter()
@@ -515,19 +519,19 @@ fn wave5_compartment_proteases_1d_hx3h_pruning_and_radical_sam_fes() {
     );
     assert!(
         !m_cyto
-            .cofactor_hints
+            .cofactors
             .iter()
-            .any(|h| h.contains("His") || h.contains("H-x(3)-H")),
+            .any(|h| h.label.contains("His") || h.label.contains("H-x(3)-H")),
         "1D sequence-only HxxxH must be pruned without 3D 3-ligand corroboration: {:?}",
-        m_cyto.cofactor_hints
+        m_cyto.cofactors
     );
     assert!(
         m_cyto
-            .cofactor_hints
+            .cofactors
             .iter()
-            .any(|h| h.to_ascii_lowercase().contains("radical sam")),
+            .any(|h| h.label.to_ascii_lowercase().contains("radical sam")),
         "Radical SAM CxxxCxxC must be detected in 1D: {:?}",
-        m_cyto.cofactor_hints
+        m_cyto.cofactors
     );
 }
 
@@ -658,11 +662,11 @@ fn wave5_nifq_mofes_hint_and_conserved_cys_local_knuckle_promotion() {
     );
     assert!(
         nifq_motifs
-            .cofactor_hints
+            .cofactors
             .iter()
-            .any(|h| h.contains("NifQ [Mo-3Fe-4S]")),
+            .any(|h| h.label.contains("NifQ [Mo-3Fe-4S]")),
         "NifQ sequence must emit O2-labile [Mo-3Fe-4S] cofactor hint: {:?}",
-        nifq_motifs.cofactor_hints
+        nifq_motifs.cofactors
     );
 }
 
@@ -924,7 +928,6 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
         fitness_abstained_shallow_neff: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
-        confirmed_3d_idr_spans: &[],
     });
     multi_diags.extend(build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &rep.chains[1],
@@ -940,7 +943,6 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
         fitness_abstained_shallow_neff: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
-        confirmed_3d_idr_spans: &[],
     }));
     crate::AuditSvc::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
         &parsed.chains,
@@ -1283,6 +1285,8 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         quaternary_interface_mask: &[],
         cofactor_pocket_mask: &[],
         include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
     });
     assert!(
         !singleton_panel
@@ -1306,6 +1310,8 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         quaternary_interface_mask: &[],
         cofactor_pocket_mask: &[],
         include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
     });
     let cys_var = partial_panel
         .iter()
@@ -1338,6 +1344,7 @@ fn batch5b_structured_liability_motif_crop_and_protease_span() {
             states_3di: None,
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
+            metal_coordinated_residues: &[],
         },
     );
     assert!(

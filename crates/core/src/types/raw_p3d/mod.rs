@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 mod biolip2;
 pub use self::biolip2::{
-    BIOLIP2_ARTIFACT_CODES, CofactorClass, WATER_AND_UNKNOWN_CCD_CODES, classify_cofactor_hint,
+    BIOLIP2_ARTIFACT_CODES, BIOLIP2_BIOLOGICAL_RESCUE_CODES, CofactorClass,
+    ENDOGENOUS_SUBSTRATE_CCD_CODES, WATER_AND_UNKNOWN_CCD_CODES, classify_cofactor_hint,
 };
 
 // Orthogonal 3D Structural Vault (`.p3d`) & Cross-Table Biological Identity Join Types
@@ -587,11 +588,15 @@ impl CofactorCode {
     }
 
     /// Returns `true` if this component code is a canonical `BioLiP2` crystallographic solvent,
-    /// buffer, cryoprotectant, detergent, counter-ion, or unknown placeholder (`463`-code table +
-    /// water/unknown placeholders, `INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
+    /// buffer, cryoprotectant, detergent, counter-ion, or unknown placeholder (`463`-code table minus
+    /// curated [`BIOLIP2_BIOLOGICAL_RESCUE_CODES`] + water/unknown placeholders,
+    /// `INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
     #[inline]
     #[must_use]
     pub fn is_crystallographic_solvent_or_buffer(&self) -> bool {
+        if BIOLIP2_BIOLOGICAL_RESCUE_CODES.binary_search(self).is_ok() {
+            return false;
+        }
         BIOLIP2_ARTIFACT_CODES.binary_search(self).is_ok()
             || WATER_AND_UNKNOWN_CCD_CODES.binary_search(self).is_ok()
     }
@@ -604,7 +609,7 @@ impl CofactorCode {
         core::str::from_utf8(&self.0[..len]).unwrap_or("")
     }
 
-    /// Classifies a non-artifact [`CofactorCode`] into its 3-way [`CofactorClass`], returning `None`
+    /// Classifies a non-artifact [`CofactorCode`] into its 4-way [`CofactorClass`], returning `None`
     /// for every `BioLiP2` crystallographic artifact / solvent / placeholder (`INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
     #[inline]
     #[must_use]
@@ -641,11 +646,13 @@ impl CofactorCode {
         {
             Some(CofactorClass::ProstheticMetalOrRedox)
         } else if self.is_catalytic_alkaline_earth_cation()
-            || matches!(self.as_str(), "GDP" | "GTP" | "GNP" | "GSP")
+            || matches!(self.as_str(), "GDP" | "GTP" | "GNP" | "GSP" | "GCP")
         {
             Some(CofactorClass::FoldingEssentialLigand)
-        } else {
+        } else if ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(self).is_ok() {
             Some(CofactorClass::ReversibleCatalyticSubstrate)
+        } else {
+            Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
         }
     }
 

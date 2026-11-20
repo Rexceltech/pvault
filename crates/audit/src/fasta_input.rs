@@ -314,7 +314,6 @@ pub(super) fn finalize_empty_audit_report(
         operon_pair_count: 0,
         compartment_conflict: false,
         compartment_summary: String::new(),
-        cofactor_summary: Vec::new(),
         cofactors: Vec::new(),
         shared_pdb_assemblies: Vec::new(),
         diagnostics,

@@ -20,9 +20,10 @@ use pvault_3d::{
     PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_long_range_ca_contact_mask,
 };
 use pvault_core::biophysics::{
-    AaComposition, ConstructCompartmentIntent, IsoelectricRiskTier, NDegronStabilityTier,
-    ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto, TopologySpanDto,
-    TopologySpanKind, classify_ecoli_exposed_n_terminus, classify_eukaryotic_exposed_n_terminus,
+    AaComposition, ConstructCompartmentIntent, DisorderSpanProvenance,
+    IDR_UNION_GAP_BRIDGE_RESIDUES, IsoelectricRiskTier, NDegronStabilityTier, ProtectedCoreAnchor,
+    SignalPeptideOverride, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
+    classify_ecoli_exposed_n_terminus, classify_eukaryotic_exposed_n_terminus,
     evaluate_cleavage_and_mature_profile_with_sp,
 };
 use pvault_core::types::{CentroidCol0, ConstructSpan1, PolypeptideSlice, Residue};
@@ -41,26 +42,10 @@ const MSA_ISLAND_WINDOW: usize = 5;
 const MIN_MSA_ISLAND_OCCUPANCY: f32 = 0.70;
 const MAX_MSA_ISLAND_ENTROPY_BITS: f32 = 1.20;
 
-/// Provenance of a reported `LowComplexityIdr` disorder span (`INV-4`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DisorderSpanProvenance {
-    /// Verified disordered by 3D evidence (AFDB `pLDDT < 50` + zero LR contacts, or experimental
-    /// PDB proportional `PV3DGAP1` internal missing density / extreme B-factor loop).
-    Confirmed3d = 1,
-    /// Derived solely from 1D `TOP-IDP25` / `SEG-20` over residues lacking 3D observation
-    /// (`INFO`-only fallback, never `Warning`, never auto-cropped).
-    Fallback1dUnobserved = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<DisorderSpanProvenance>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<DisorderSpanProvenance>>() == 1);
-
 /// Output of 4-layer 3D/MSA soluble-core cropping and Two-Branch 3D disorder authority.
 pub(super) struct FourLayerCropOutcome {
     pub(super) crop: SolubleCoreCropDto,
     pub(super) abstention_reason: Option<Cow<'static, str>>,
-    pub(super) confirmed_3d_idr_spans: Vec<ConstructSpan1>,
 }
 
 pub(super) struct FourLayerCropInput<'a> {
@@ -127,14 +112,13 @@ impl TerminusCropRejection {
     }
 }
 
-fn subtract_and_synthesize_3d_idrs(
+fn prepare_3d_refutation_and_confirmed_mask(
     input: &FourLayerCropInput<'_>,
     crop: &mut SolubleCoreCropDto,
-) -> Vec<ConstructSpan1> {
-    let Some(p3d_ctx) = input.spine.pre_resolved_3d.as_ref() else {
-        return Vec::new();
-    };
+) -> Option<Vec<bool>> {
+    let p3d_ctx = input.spine.pre_resolved_3d.as_ref()?;
     let residues = input.construct_slice.residues();
+    let seq_len = residues.len();
     let fallback_proj;
     let proj = if let Some(ref p) = input.spine.core.projection {
         p
@@ -142,21 +126,29 @@ fn subtract_and_synthesize_3d_idrs(
         fallback_proj = AtomConstructProjection::build(p3d_ctx, residues);
         &fallback_proj
     };
-    subtract_3d_modeled_structured_from_idr_spans(
-        crop,
-        residues.len(),
+    let is_3d_structured = build_3d_structured_mask(
+        seq_len,
         p3d_ctx,
         proj,
         &input.spine.core.anchors,
         Some(&input.spine.interchain_3d_mask),
     );
-    synthesize_confirmed_3d_idr_spans(
+    if is_3d_structured.iter().any(|&b| b)
+        && crop
+            .topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+    {
+        retain_unrefuted_idr_subspans(&mut crop.topology_spans, &is_3d_structured, seq_len);
+    }
+    Some(build_confirmed_3d_disorder_mask(
         crop,
-        residues.len(),
+        seq_len,
         p3d_ctx,
         proj,
         &input.spine.core.anchors,
-    )
+        &is_3d_structured,
+    ))
 }
 
 pub(super) fn resolve_4layer_3d_soluble_core_crop(
@@ -165,36 +157,39 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     let mut crop = input.base_crop.clone();
     let full_poly = input.construct_slice;
     let residues = full_poly.residues();
-    let confirmed_3d_idr_spans = subtract_and_synthesize_3d_idrs(input, &mut crop);
+    let confirmed_mask = prepare_3d_refutation_and_confirmed_mask(input, &mut crop);
     crop.populate_removed_functional_motifs(full_poly);
-    let early_return =
-        |crop: SolubleCoreCropDto, reason: Option<Cow<'static, str>>| FourLayerCropOutcome {
-            crop,
-            abstention_reason: reason,
-            confirmed_3d_idr_spans: confirmed_3d_idr_spans.clone(),
-        };
-    if input.intent == ConstructCompartmentIntent::Membrane
+
+    let abstention_reason = if input.intent == ConstructCompartmentIntent::Membrane
         || crop.contains_transmembrane_helix()
         || residues.len() < 45
     {
-        return early_return(crop, None);
+        None
+    } else if let Some(win) = resolve_bio_target_window(
+        full_poly,
+        input.intent,
+        input.spine.core.sp_override,
+        &crop,
+        confirmed_mask.as_deref(),
+    ) {
+        if let Some(p3d_ctx) = input.spine.pre_resolved_3d.as_ref() {
+            evaluate_4layer_3d_crop_with_template(input, &mut crop, p3d_ctx, &win)
+        } else {
+            (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
+                "No linked .p3d 3D structure resolved; terminal IDR auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
+            ))
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref cm) = confirmed_mask {
+        let _ = apply_confirmed_3d_idr_spans(&mut crop, cm);
     }
-    let Some(win) =
-        resolve_bio_target_window(full_poly, input.intent, input.spine.core.sp_override, &crop)
-    else {
-        return early_return(crop, None);
-    };
-    let Some(p3d_ctx) = input.spine.pre_resolved_3d.as_ref() else {
-        let reason = (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
-            "No linked .p3d 3D structure resolved; terminal IDR auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
-        ));
-        return early_return(crop, reason);
-    };
-    let abstention_reason = evaluate_4layer_3d_crop_with_template(input, &mut crop, p3d_ctx, &win);
+
     FourLayerCropOutcome {
         crop,
         abstention_reason,
-        confirmed_3d_idr_spans,
     }
 }
 
@@ -276,6 +271,7 @@ fn resolve_bio_target_window(
     intent: ConstructCompartmentIntent,
     sp_override: SignalPeptideOverride,
     crop: &SolubleCoreCropDto,
+    confirmed_mask: Option<&[bool]>,
 ) -> Option<BioTargetWindow> {
     let residues = construct_slice.residues();
     let seq_len_u16 = residues.len() as u16;
@@ -307,7 +303,7 @@ fn resolve_bio_target_window(
         return None;
     }
     let (has_1d_nterm_idr, has_1d_cterm_idr) =
-        detect_terminal_1d_idr_candidates(&crop.topology_spans, bio_span);
+        detect_terminal_idr_candidates(&crop.topology_spans, confirmed_mask, bio_span);
     Some(BioTargetWindow {
         bio_span,
         bio_s0,
@@ -317,8 +313,9 @@ fn resolve_bio_target_window(
     })
 }
 
-fn detect_terminal_1d_idr_candidates(
+fn detect_terminal_idr_candidates(
     spans: &[TopologySpanDto],
+    confirmed_mask: Option<&[bool]>,
     bio_span: ConstructSpan1,
 ) -> (bool, bool) {
     let bio_s = bio_span.start_1based();
@@ -339,6 +336,32 @@ fn detect_terminal_1d_idr_candidates(
         }
         if e.saturating_add(8) >= bio_e {
             has_c = true;
+        }
+    }
+    if let Some(mask) = confirmed_mask {
+        let s0 = usize::from(bio_s - 1).min(mask.len());
+        let e0 = usize::from(bio_e).min(mask.len());
+        let min_term = usize::from(MIN_TRIM_PER_TERMINUS_AA);
+        let mut q = s0;
+        while q < e0 {
+            if !mask[q] {
+                q += 1;
+                continue;
+            }
+            let run_s0 = q;
+            while q < e0 && mask[q] {
+                q += 1;
+            }
+            if q - run_s0 >= min_term {
+                let run_s_1b = u16::try_from(run_s0 + 1).unwrap_or(u16::MAX);
+                let run_e_1b = u16::try_from(q).unwrap_or(u16::MAX);
+                if run_s_1b <= bio_s.saturating_add(8) {
+                    has_n = true;
+                }
+                if run_e_1b.saturating_add(8) >= bio_e {
+                    has_c = true;
+                }
+            }
         }
     }
     (has_n, has_c)
@@ -962,38 +985,20 @@ fn apply_validated_3d_trims(
     crop.populate_removed_functional_motifs(construct_slice);
 }
 
-/// Subtracts purely 3D-modeled structured positions from 1D `SEG-20` `LowComplexityIdr` spans
-/// (`INV-SCI-IDR-3D-REFUTE-1` & `INV-AUDIT-PARITY-3`).
-///
-/// Marks `is_3d_structured[q] = true` strictly where `proj.construct_to_atom[q].is_some()` AND `q`
-/// belongs to a `>= 4`-residue globular structured run (when per-residue pLDDT / $B'$-factor quality
-/// is annotated), a long-range $C_\alpha$ tertiary contact ($d_{C_\alpha} < 8.0\text{ \AA}$,
-/// $|i - j| \ge 12$), or a 3D-corroborated metal/disulfide/cofactor/interchain atom contact —
-/// **excluding** 1D MSA conserved islands and unmodeled 1D coiled-coils so `pLDDT < 50` disordered
-/// `SLiMs` remain reported as `LowComplexityIdr`. Retains only contiguous unrefuted sub-spans `>= 20 aa`.
-pub(super) fn subtract_3d_modeled_structured_from_idr_spans(
-    crop: &mut SolubleCoreCropDto,
+fn build_3d_structured_mask(
     seq_len: usize,
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     corroborated_3d_anchors: &[ProtectedCoreAnchor],
     interchain_3d_mask: Option<&[bool]>,
-) {
-    if seq_len == 0
-        || !crop
-            .topology_spans
-            .iter()
-            .any(|s| s.kind == TopologySpanKind::LowComplexityIdr)
-    {
-        return;
-    }
+) -> Vec<bool> {
+    let mut is_3d_structured = vec![false; seq_len];
     let atoms0 = &p3d_ctx.atoms0;
-    if atoms0.is_empty() {
-        return;
+    if seq_len == 0 || atoms0.is_empty() {
+        return is_3d_structured;
     }
     let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
     let quality = p3d_ctx.quality_track();
-    let mut is_3d_structured = vec![false; seq_len];
 
     if !matches!(quality, PerResidue3dQuality::Unannotated) {
         let exp_z = match quality {
@@ -1055,7 +1060,41 @@ pub(super) fn subtract_3d_modeled_structured_from_idr_spans(
             }
         }
     }
+    is_3d_structured
+}
 
+/// Subtracts purely 3D-modeled structured positions from 1D `SEG-20` `LowComplexityIdr` spans
+/// (`INV-SCI-IDR-3D-REFUTE-1` & `INV-AUDIT-PARITY-3`).
+///
+/// Marks `is_3d_structured[q] = true` strictly where `proj.construct_to_atom[q].is_some()` AND `q`
+/// belongs to a `>= 4`-residue globular structured run (when per-residue pLDDT / $B'$-factor quality
+/// is annotated), a long-range $C_\alpha$ tertiary contact ($d_{C_\alpha} < 8.0\text{ \AA}$,
+/// $|i - j| \ge 12$), or a 3D-corroborated metal/disulfide/cofactor/interchain atom contact —
+/// **excluding** 1D MSA conserved islands and unmodeled 1D coiled-coils so `pLDDT < 50` disordered
+/// `SLiMs` remain reported as `LowComplexityIdr`. Retains only contiguous unrefuted sub-spans `>= 20 aa`.
+pub(super) fn subtract_3d_modeled_structured_from_idr_spans(
+    crop: &mut SolubleCoreCropDto,
+    seq_len: usize,
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    corroborated_3d_anchors: &[ProtectedCoreAnchor],
+    interchain_3d_mask: Option<&[bool]>,
+) {
+    if seq_len == 0
+        || !crop
+            .topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+    {
+        return;
+    }
+    let is_3d_structured = build_3d_structured_mask(
+        seq_len,
+        p3d_ctx,
+        proj,
+        corroborated_3d_anchors,
+        interchain_3d_mask,
+    );
     if !is_3d_structured.iter().any(|&b| b) {
         return;
     }
@@ -1064,12 +1103,14 @@ pub(super) fn subtract_3d_modeled_structured_from_idr_spans(
 
 fn retain_unrefuted_idr_subspans(
     spans: &mut Vec<TopologySpanDto>,
-    is_3d_structured: &[bool],
+    refuted_mask: &[bool],
     seq_len: usize,
 ) {
     let mut updated = Vec::with_capacity(spans.len());
     for span in spans.iter() {
-        if span.kind != TopologySpanKind::LowComplexityIdr {
+        if span.kind != TopologySpanKind::LowComplexityIdr
+            || span.provenance == Some(DisorderSpanProvenance::Confirmed3d)
+        {
             updated.push(*span);
             continue;
         }
@@ -1077,12 +1118,12 @@ fn retain_unrefuted_idr_subspans(
         let e0 = usize::from(span.span.end_1based()).min(seq_len);
         let mut run_s0 = s0;
         while run_s0 < e0 {
-            if is_3d_structured[run_s0] {
+            if refuted_mask[run_s0] {
                 run_s0 += 1;
                 continue;
             }
             let mut run_e0 = run_s0 + 1;
-            while run_e0 < e0 && !is_3d_structured[run_e0] {
+            while run_e0 < e0 && !refuted_mask[run_e0] {
                 run_e0 += 1;
             }
             if run_e0 - run_s0 >= 20
@@ -1194,11 +1235,11 @@ fn mark_experimental_pdb_verified_gap_runs(
 }
 
 /// Marks terminal unmapped construct overhangs adjacent to the modeled PDB chain termini as
-/// `Confirmed3d` strictly when crystallized construct `SEQRES` proves `>= 20 aa` of unmodeled
-/// missing density at that terminus (`seqres_n_lead >= 20` / `seqres_c_tail >= 20`), bounded to
-/// the `SEQRES`-verified adjacent span so upstream/downstream engineered tags beyond `SEQRES`
-/// and truncated PDB constructs (`seqres_n_lead == 0` / `seqres_c_tail == 0`) remain
-/// `Fallback1dUnobserved` (`INV-4`).
+/// `Confirmed3d` strictly when crystallized construct `SEQRES` proves `>= 15 aa`
+/// (`MIN_TRIM_PER_TERMINUS_AA`) of unmodeled missing density at that terminus, bounded to the
+/// `SEQRES`-verified adjacent span so upstream/downstream engineered tags beyond `SEQRES` and
+/// truncated PDB constructs (`seqres_n_lead == 0` / `seqres_c_tail == 0`) remain `Fallback1d`
+/// (`INV-2`, `INV-4`).
 fn mark_experimental_pdb_verified_terminal_seqres_overhangs(
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
     proj: &AtomConstructProjection,
@@ -1207,11 +1248,12 @@ fn mark_experimental_pdb_verified_terminal_seqres_overhangs(
 ) {
     let seq_len = confirmed_mask.len();
     let atoms_len = p3d_ctx.atoms0.len();
-    if seq_len < 20 || atoms_len == 0 {
+    let min_term = usize::from(MIN_TRIM_PER_TERMINUS_AA);
+    if seq_len < min_term || atoms_len == 0 {
         return;
     }
     let seqres_n_lead = usize::from(p3d_ctx.resolved_3d.seqres_n_lead);
-    if seqres_n_lead >= 20
+    if seqres_n_lead >= min_term
         && let Some(q_first) = proj
             .construct_to_atom
             .iter()
@@ -1220,7 +1262,7 @@ fn mark_experimental_pdb_verified_terminal_seqres_overhangs(
         && proj.construct_to_atom[q_first] == Some(0)
     {
         let verified_n = q_first.min(seqres_n_lead);
-        if verified_n >= 20 {
+        if verified_n >= min_term {
             for pos in (q_first - verified_n)..q_first {
                 if !excluded[pos] {
                     confirmed_mask[pos] = true;
@@ -1229,7 +1271,7 @@ fn mark_experimental_pdb_verified_terminal_seqres_overhangs(
         }
     }
     let seqres_c_tail = usize::from(p3d_ctx.resolved_3d.seqres_c_tail);
-    if seqres_c_tail >= 20
+    if seqres_c_tail >= min_term
         && let Some(q_last) = proj
             .construct_to_atom
             .iter()
@@ -1239,7 +1281,7 @@ fn mark_experimental_pdb_verified_terminal_seqres_overhangs(
     {
         let rem_c = seq_len.saturating_sub(q_last + 1);
         let verified_c = rem_c.min(seqres_c_tail);
-        if verified_c >= 20 {
+        if verified_c >= min_term {
             for pos in (q_last + 1)..(q_last + 1 + verified_c) {
                 if !excluded[pos] {
                     confirmed_mask[pos] = true;
@@ -1249,29 +1291,60 @@ fn mark_experimental_pdb_verified_terminal_seqres_overhangs(
     }
 }
 
-/// Synthesizes `Confirmed3d` `LowComplexityIdr` spans (`>= 20 aa`) under the Two-Branch 3D
-/// Disorder Authority (AFDB `pLDDT < 50` + zero LR contacts; experimental PDB proportional
-/// `PV3DGAP1` internal gaps, bounded `SEQRES` terminal missing density, or `z > 3.5 && B >= 80.0 Å²`
-/// zero-LR-contact modeled loops) and merges them into `crop.topology_spans` (`INV-4`).
-pub(crate) fn synthesize_confirmed_3d_idr_spans(
-    crop: &mut SolubleCoreCropDto,
+/// Bridges internal `<= 3 aa` (`IDR_UNION_GAP_BRIDGE_RESIDUES`, Kabsch & Sander 1983 DSSP
+/// `>= 4 aa` secondary-structure floor) un-excluded, non-structured micro-gaps inside
+/// `confirmed_mask` (`INV-1`).
+fn bridge_confirmed_3d_micro_gaps(
+    confirmed_mask: &mut [bool],
+    excluded: &[bool],
+    is_3d_structured: &[bool],
+) {
+    let seq_len = confirmed_mask.len();
+    let max_gap = usize::from(IDR_UNION_GAP_BRIDGE_RESIDUES);
+    let mut q = 0usize;
+    while q < seq_len {
+        if confirmed_mask[q] {
+            q += 1;
+            continue;
+        }
+        let gap_s = q;
+        while q < seq_len && !confirmed_mask[q] {
+            q += 1;
+        }
+        let gap_e = q;
+        let gap_len = gap_e - gap_s;
+        if gap_s > 0
+            && gap_e < seq_len
+            && gap_len <= max_gap
+            && confirmed_mask[gap_s - 1]
+            && confirmed_mask[gap_e]
+            && (gap_s..gap_e).all(|p| !excluded[p] && !is_3d_structured[p])
+        {
+            confirmed_mask[gap_s..gap_e].fill(true);
+        }
+    }
+}
+
+fn build_confirmed_3d_disorder_mask(
+    crop: &SolubleCoreCropDto,
     seq_len: usize,
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     corroborated_3d_anchors: &[ProtectedCoreAnchor],
-) -> Vec<ConstructSpan1> {
+    is_3d_structured: &[bool],
+) -> Vec<bool> {
+    let mut confirmed_mask = vec![false; seq_len];
     let atoms0 = &p3d_ctx.atoms0;
-    if seq_len < 20 || atoms0.is_empty() {
-        return Vec::new();
+    if seq_len < usize::from(MIN_TRIM_PER_TERMINUS_AA) || atoms0.is_empty() {
+        return confirmed_mask;
     }
     let quality = p3d_ctx.quality_track();
     if matches!(quality, PerResidue3dQuality::Unannotated) {
-        return Vec::new();
+        return confirmed_mask;
     }
     let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
     let lr_atom_mask = compute_long_range_ca_contact_mask(atoms0, gap_runs, quality, 12, 8.0);
     let excluded = build_3d_disorder_anchor_exclude_mask(crop, corroborated_3d_anchors, seq_len);
-    let mut confirmed_mask = vec![false; seq_len];
 
     match quality {
         PerResidue3dQuality::PredictedPlddt(plddts) => {
@@ -1311,9 +1384,29 @@ pub(crate) fn synthesize_confirmed_3d_idr_spans(
                 &mut confirmed_mask,
             );
         }
-        PerResidue3dQuality::Unannotated => return Vec::new(),
+        PerResidue3dQuality::Unannotated => return confirmed_mask,
     }
 
+    bridge_confirmed_3d_micro_gaps(&mut confirmed_mask, &excluded, is_3d_structured);
+    confirmed_mask
+}
+
+fn apply_confirmed_3d_idr_spans(
+    crop: &mut SolubleCoreCropDto,
+    confirmed_mask: &[bool],
+) -> Vec<ConstructSpan1> {
+    let seq_len = confirmed_mask.len();
+    let min_term = usize::from(MIN_TRIM_PER_TERMINUS_AA);
+    let rec_bounds = crop
+        .crop_applied
+        .then_some(crop.recommended_span)
+        .flatten()
+        .map(|s| {
+            (
+                usize::from(s.start_1based() - 1),
+                usize::from(s.end_1based()),
+            )
+        });
     let mut confirmed_spans = Vec::new();
     let mut q = 0usize;
     while q < seq_len {
@@ -1325,7 +1418,13 @@ pub(crate) fn synthesize_confirmed_3d_idr_spans(
         while q < seq_len && confirmed_mask[q] {
             q += 1;
         }
-        if q - s0 >= 20
+        let touches_excised_overhang = rec_bounds.is_some_and(|(rs0, re0)| s0 < rs0 || q > re0);
+        let min_len = if s0 == 0 || q == seq_len || touches_excised_overhang {
+            min_term
+        } else {
+            20
+        };
+        if q - s0 >= min_len
             && let Some(span) = ConstructSpan1::from_raw_1based(
                 u16::try_from(s0 + 1).unwrap_or(u16::MAX),
                 u16::try_from(q).unwrap_or(u16::MAX),
@@ -1338,8 +1437,8 @@ pub(crate) fn synthesize_confirmed_3d_idr_spans(
         return confirmed_spans;
     }
 
-    // Remove only 1D IDR sub-spans actually subsumed by emitted (`>= 20 aa`) `Confirmed3d` spans
-    // so unemitted `< 20 aa` low-pLDDT runs never fragment overlapping `Fallback1dUnobserved` spans.
+    // Strict `Confirmed3d` per-residue precedence over `Fallback1d` regardless of `peak_score`
+    // (`INV-1`): subtract all residues covered by emitted `Confirmed3d` spans before inserting them.
     let mut emitted_mask = vec![false; seq_len];
     for &span in &confirmed_spans {
         let s0 = usize::from(span.start_1based().saturating_sub(1)).min(seq_len);
@@ -1356,9 +1455,35 @@ pub(crate) fn synthesize_confirmed_3d_idr_spans(
             peak_score: 1.0,
             heptad_stutters: None,
             oligomer_state: None,
+            provenance: Some(DisorderSpanProvenance::Confirmed3d),
         });
     }
     crop.topology_spans
         .sort_by_key(|s| (s.span.start_1based(), s.span.end_1based(), s.kind as u8));
     confirmed_spans
+}
+
+/// Synthesizes `Confirmed3d` `LowComplexityIdr` spans (`>= 15 aa` terminal overhang, `>= 20 aa`
+/// internal loop, bridging `<= 3 aa` un-excluded non-structured micro-gaps) under the Two-Branch
+/// 3D Disorder Authority and merges them into `crop.topology_spans` with strict per-residue
+/// precedence over `Fallback1d` (`INV-1`, `INV-2`, `INV-4`).
+#[cfg(test)]
+pub(crate) fn synthesize_confirmed_3d_idr_spans(
+    crop: &mut SolubleCoreCropDto,
+    seq_len: usize,
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    corroborated_3d_anchors: &[ProtectedCoreAnchor],
+) -> Vec<ConstructSpan1> {
+    let is_3d_structured =
+        build_3d_structured_mask(seq_len, p3d_ctx, proj, corroborated_3d_anchors, None);
+    let confirmed_mask = build_confirmed_3d_disorder_mask(
+        crop,
+        seq_len,
+        p3d_ctx,
+        proj,
+        corroborated_3d_anchors,
+        &is_3d_structured,
+    );
+    apply_confirmed_3d_idr_spans(crop, &confirmed_mask)
 }

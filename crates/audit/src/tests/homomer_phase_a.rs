@@ -413,6 +413,11 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
     assert_eq!(rep.chains[0].status, ConstructPreFlightStatus::Warning);
     for ch in &rep.chains[1..] {
         assert_eq!(ch.identical_to_chain_id, Some(1));
+        assert!(
+            ch.backup_orthologs.is_empty(),
+            "Duplicate Chain #{} must omit redundant backup_orthologs (UI falls back to canonical rep)",
+            ch.chain_id
+        );
         assert_eq!(
             ch.status,
             ConstructPreFlightStatus::Warning,
@@ -593,31 +598,36 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
     assert_eq!(report.chains[0].identical_to_chain_id, None);
     assert_eq!(report.chains[1].identical_to_chain_id, Some(1));
     assert_eq!(report.chains[2].identical_to_chain_id, Some(1));
+    assert!(report.chains[1].backup_orthologs.is_empty());
+    assert!(report.chains[2].backup_orthologs.is_empty());
     // Chain #1 has InputValidation Warning (NON_IUPAC_CHARACTERS_STRIPPED), which MUST NOT contaminate #2 or #3!
     assert_eq!(report.chains[0].status, ConstructPreFlightStatus::Warning);
     assert_eq!(report.chains[1].status, ConstructPreFlightStatus::Pass);
     assert_eq!(report.chains[2].status, ConstructPreFlightStatus::Pass);
     // Chain #2 and memoized Chain #3 emit ONLY SurfaceAndDisulfide (differing category), zero 1D/buffer/epistasis dupes!
     for cid in [2u32, 3u32] {
-        let non_input: Vec<_> = report
-            .diagnostics
-            .iter()
-            .filter(|d| {
-                d.chain_id == Some(cid)
-                    && d.category != ConstructDiagnosticCategory::InputValidation
-            })
-            .collect();
-        assert!(
-            !non_input.is_empty(),
-            "Asymmetric Chain #{cid} must emit its differing SurfaceAndDisulfide diagnostic"
-        );
-        assert!(
-            non_input
-                .iter()
-                .all(|d| d.category == ConstructDiagnosticCategory::SurfaceAndDisulfide),
-            "Asymmetric Chain #{cid} must suppress invariant 1D/buffer/motif categories, got: {non_input:?}"
-        );
+        assert_asymmetric_surface_only(&report, cid);
     }
+}
+
+fn assert_asymmetric_surface_only(report: &ConstructAuditReportDto, cid: u32) {
+    let non_input: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.chain_id == Some(cid) && d.category != ConstructDiagnosticCategory::InputValidation
+        })
+        .collect();
+    assert!(
+        !non_input.is_empty(),
+        "Asymmetric Chain #{cid} must emit SurfaceAndDisulfide"
+    );
+    assert!(
+        non_input
+            .iter()
+            .all(|d| d.category == ConstructDiagnosticCategory::SurfaceAndDisulfide),
+        "Asymmetric Chain #{cid} must suppress invariant categories, got: {non_input:?}"
+    );
 }
 
 #[test]

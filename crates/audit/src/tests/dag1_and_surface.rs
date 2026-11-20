@@ -49,6 +49,7 @@ fn build_test_dag1_chain_dto_with_motifs(
             states_3di: None,
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
+            metal_coordinated_residues: &[],
         },
     );
     let motif_strings: Vec<String> = dag1_motifs
@@ -81,7 +82,6 @@ fn build_test_dag1_chain_dto_with_motifs(
         status: ConstructPreFlightStatus::Error,
         liability_motifs: motif_strings,
         compartment_hints: Vec::new(),
-        cofactor_hints: Vec::new(),
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: evaluate_cleavage_and_mature_profile(
@@ -452,6 +452,8 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
         quaternary_interface_mask: &[],
         cofactor_pocket_mask: &[],
         include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
     });
     let cys_var = variants
         .iter()

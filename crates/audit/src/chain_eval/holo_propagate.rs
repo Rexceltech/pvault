@@ -374,31 +374,36 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
-/// Maps a validated [`CofactorCode`] into a [`crate::dto::CofactorAnnotationDto`] (`verified_3d = true`).
+/// Maps a validated [`CofactorCode`] into a [`crate::dto::CofactorAnnotationDto`]
+/// (`provenance = PdbHolo`, `verified_3d = true`).
 #[inline]
 #[must_use]
 pub(crate) fn annotation_from_verified_3d_code(
     code: CofactorCode,
 ) -> Option<crate::dto::CofactorAnnotationDto> {
     let cofactor_class = code.classify_cofactor()?;
+    let provenance = crate::dto::CofactorProvenance::PdbHolo;
     Some(crate::dto::CofactorAnnotationDto {
         label: code.as_str().to_owned(),
         cofactor_class,
-        verified_3d: true,
+        provenance,
+        verified_3d: provenance.is_verified_3d(),
     })
 }
 
-/// Classifies a sequence/UniProt cofactor hint string into a [`crate::dto::CofactorAnnotationDto`].
+/// Classifies a sequence/UniProt cofactor hint string into a [`crate::dto::CofactorAnnotationDto`]
+/// with explicit [`crate::dto::CofactorProvenance`] (`verified_3d` strictly derived from `provenance`).
 #[inline]
 #[must_use]
 pub(crate) fn annotation_from_cofactor_hint(
     hint: &str,
-    verified_3d: bool,
+    provenance: crate::dto::CofactorProvenance,
 ) -> crate::dto::CofactorAnnotationDto {
     let cofactor_class: CofactorClass = pvault_core::types::classify_cofactor_hint(hint);
     crate::dto::CofactorAnnotationDto {
         label: hint.to_owned(),
         cofactor_class,
-        verified_3d,
+        provenance,
+        verified_3d: provenance.is_verified_3d(),
     }
 }

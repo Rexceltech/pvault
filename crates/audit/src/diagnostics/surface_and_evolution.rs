@@ -32,7 +32,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa) resolved for this chain; 3D cysteine redox and disulfide geometry checks skipped.".to_owned(),
     ));
     if chain.cys_count >= 8 && intent == ConstructCompartmentIntent::Cytosolic {
-        let (message, remediation) = if chain.cofactor_hints.is_empty() {
+        let (message, remediation) = if chain.cofactors.is_empty() {
             (
                 format!(
                     "High cysteine count ({} Cys) under reducing Cytosolic intent; maintain reducing thiol buffer hygiene.",
@@ -42,11 +42,12 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
                     .to_owned(),
             )
         } else {
+            let labels: Vec<&str> = chain.cofactors.iter().map(|c| c.label.as_str()).collect();
             (
                 format!(
                     "High cysteine count ({} Cys) with cofactor/metal-coordination motif(s) ({}) under reducing Cytosolic intent.",
                     chain.cys_count,
-                    chain.cofactor_hints.join(", ")
+                    labels.join(", ")
                 ),
                 "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene with appropriate metal/cofactor supplementation; do NOT express in oxidizing SHuffle/Origami strains or Secreted pathway."
                     .to_owned(),
@@ -169,9 +170,9 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
         );
     }
     let has_fes = chain
-        .cofactor_hints
+        .cofactors
         .iter()
-        .any(|cf| is_o2_labile_fes_hint(cf));
+        .any(|cf| is_o2_labile_fes_hint(&cf.label));
     let total_ss = usize::from(surf.disulfide_pairs_total_count).max(surf.disulfide_pairs.len());
     let disulfide_cytosolic_warn =
         total_ss > 0 && intent == ConstructCompartmentIntent::Cytosolic && !has_fes;

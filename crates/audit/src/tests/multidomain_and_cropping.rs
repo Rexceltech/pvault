@@ -1118,7 +1118,6 @@ fn make_idr_test_chain(
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
-        cofactor_hints: Vec::new(),
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: CleavageMatureProfileDto::default(),
@@ -1141,6 +1140,7 @@ fn make_idr_test_chain(
                 peak_score: 0.9,
                 heptad_stutters: None,
                 oligomer_state: None,
+                provenance: Some(pvault_core::biophysics::DisorderSpanProvenance::Confirmed3d),
             }],
             rationale: Vec::new(),
             removed_functional_motifs: Vec::new(),
@@ -1166,13 +1166,6 @@ fn run_idr_diags(
     is_cropped: bool,
 ) -> Vec<ConstructDiagnosticItemDto> {
     use super::super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
-    let confirmed_spans: Vec<ConstructSpan1> = ch
-        .soluble_core_crop
-        .topology_spans
-        .iter()
-        .filter(|s| s.kind == pvault_core::biophysics::TopologySpanKind::LowComplexityIdr)
-        .map(|s| s.span)
-        .collect();
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: ch,
         intent,
@@ -1187,7 +1180,6 @@ fn run_idr_diags(
         fitness_abstained_shallow_neff: None,
         crop_abstention_reason: abstention,
         is_cropped_slice: is_cropped,
-        confirmed_3d_idr_spans: &confirmed_spans,
     })
 }
 
