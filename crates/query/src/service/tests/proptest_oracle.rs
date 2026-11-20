@@ -277,25 +277,60 @@ fn cmp_rows_quantized(a: &OracleRow, b: &OracleRow, sort: FilterSortOrder) -> Or
         FilterSortOrder::GravyDesc => b.gravy_q.cmp(&a.gravy_q),
         FilterSortOrder::PiAsc => a.pi_q.cmp(&b.pi_q),
         FilterSortOrder::PiDesc => b.pi_q.cmp(&a.pi_q),
-        FilterSortOrder::ChargeAsc => a.charge_q.cmp(&b.charge_q),
-        FilterSortOrder::ChargeDesc => b.charge_q.cmp(&a.charge_q),
+        FilterSortOrder::ChargeAsc => {
+            oracle_unified_charge_x10(a).cmp(&oracle_unified_charge_x10(b))
+        }
+        FilterSortOrder::ChargeDesc => {
+            oracle_unified_charge_x10(b).cmp(&oracle_unified_charge_x10(a))
+        }
         FilterSortOrder::AliphaticIndexAsc => a.ai_q.cmp(&b.ai_q),
         FilterSortOrder::AliphaticIndexDesc => b.ai_q.cmp(&a.ai_q),
         FilterSortOrder::SeqEntropyAsc => a.entropy_q.cmp(&b.entropy_q),
         FilterSortOrder::SeqEntropyDesc => b.entropy_q.cmp(&a.entropy_q),
-        FilterSortOrder::CysCountAsc => a.cys_q.cmp(&b.cys_q),
-        FilterSortOrder::CysCountDesc => b.cys_q.cmp(&a.cys_q),
-        FilterSortOrder::LongestIdrAsc => a.longest_idr_q.cmp(&b.longest_idr_q),
-        FilterSortOrder::LongestIdrDesc => b.longest_idr_q.cmp(&a.longest_idr_q),
-        FilterSortOrder::TmHelicesAsc => a.tm_q.cmp(&b.tm_q),
-        FilterSortOrder::TmHelicesDesc => b.tm_q.cmp(&a.tm_q),
-        FilterSortOrder::CoiledCoilsAsc => a.cc_q.cmp(&b.cc_q),
-        FilterSortOrder::CoiledCoilsDesc => b.cc_q.cmp(&a.cc_q),
+        FilterSortOrder::CysCountAsc => oracle_unified_cys(a).cmp(&oracle_unified_cys(b)),
+        FilterSortOrder::CysCountDesc => oracle_unified_cys(b).cmp(&oracle_unified_cys(a)),
+        FilterSortOrder::LongestIdrAsc => a.exact_longest_idr.cmp(&b.exact_longest_idr),
+        FilterSortOrder::LongestIdrDesc => b.exact_longest_idr.cmp(&a.exact_longest_idr),
+        FilterSortOrder::TmHelicesAsc => ad.biophysics.tm_helices.cmp(&bd.biophysics.tm_helices),
+        FilterSortOrder::TmHelicesDesc => bd.biophysics.tm_helices.cmp(&ad.biophysics.tm_helices),
+        FilterSortOrder::CoiledCoilsAsc => oracle_unified_cc(a).cmp(&oracle_unified_cc(b)),
+        FilterSortOrder::CoiledCoilsDesc => oracle_unified_cc(b).cmp(&oracle_unified_cc(a)),
         FilterSortOrder::MwAsc => a.mw_deca_da.cmp(&b.mw_deca_da),
         FilterSortOrder::MwDesc => b.mw_deca_da.cmp(&a.mw_deca_da),
         other => unreachable!("unsupported sort order in Wave 1 oracle: {other:?}"),
     };
     primary.then_with(|| ad.seq_id.cmp(&bd.seq_id))
+}
+
+fn oracle_unified_cys(row: &OracleRow) -> u16 {
+    if row.cys_q == u8::MAX {
+        row.dto.biophysics.cys_count
+    } else {
+        u16::from(row.cys_q)
+    }
+}
+
+fn oracle_unified_cc(row: &OracleRow) -> u8 {
+    if row.cc_q >= 7 {
+        row.dto.biophysics.coiled_coils
+    } else {
+        row.cc_q
+    }
+}
+
+fn oracle_unified_charge_x10(row: &OracleRow) -> i32 {
+    if row.charge_q <= 1 || row.charge_q == u8::MAX {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped net charge * 10 fits in i32"
+        )]
+        let q = (row.dto.biophysics.net_charge_ph74 * 10.0)
+            .round()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i32;
+        q
+    } else {
+        (i32::from(row.charge_q) - 128) * 5
+    }
 }
 
 fn cmp_rows_exact(a: &OracleRow, b: &OracleRow, sort: FilterSortOrder) -> Ordering {
@@ -325,8 +360,8 @@ fn cmp_rows_exact(a: &OracleRow, b: &OracleRow, sort: FilterSortOrder) -> Orderi
         FilterSortOrder::SeqEntropyDesc => bb.seq_entropy.total_cmp(&ab.seq_entropy),
         FilterSortOrder::CysCountAsc => ab.cys_count.cmp(&bb.cys_count),
         FilterSortOrder::CysCountDesc => bb.cys_count.cmp(&ab.cys_count),
-        FilterSortOrder::LongestIdrAsc => ab.longest_idr.cmp(&bb.longest_idr),
-        FilterSortOrder::LongestIdrDesc => bb.longest_idr.cmp(&ab.longest_idr),
+        FilterSortOrder::LongestIdrAsc => a.exact_longest_idr.cmp(&b.exact_longest_idr),
+        FilterSortOrder::LongestIdrDesc => b.exact_longest_idr.cmp(&a.exact_longest_idr),
         FilterSortOrder::TmHelicesAsc => ab.tm_helices.cmp(&bb.tm_helices),
         FilterSortOrder::TmHelicesDesc => bb.tm_helices.cmp(&ab.tm_helices),
         FilterSortOrder::CoiledCoilsAsc => ab.coiled_coils.cmp(&bb.coiled_coils),

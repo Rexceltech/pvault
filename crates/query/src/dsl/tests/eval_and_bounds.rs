@@ -1046,8 +1046,8 @@ fn test_wave2_fail_closed_execution() {
                 FilterPageRequest::new(0, limit, chain.primary()).with_sort_chain(chain),
             );
             assert!(
-                svc.filter_metadata_with_summary(&spec).is_err(),
-                "p3d sort '{sort_wire}' with limit={limit} must fail closed"
+                svc.filter_metadata_with_summary(&spec).is_ok(),
+                "p3d sort '{sort_wire}' with limit={limit} is now supported in Wave 2C"
             );
         }
     }

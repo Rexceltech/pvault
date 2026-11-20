@@ -1,6 +1,10 @@
-//! `SeqLen` and `Mw` (`member_mw_deca_da`) 16-bit SIMD and `LengthBucket`-stratum top-$K$ kernels.
+//! `SeqLen` and `Mw` (`PVOVF1::MwDa` + unclamped Dalton `u32`) 16-bit SIMD and
+//! `LengthBucket`-stratum top-$K$ kernels (`INV-DSL-OVERFLOW-EXACT-2`).
 
-use pvault_core::biophysics::{SoaBiophysView, member_mw_deca_da};
+use pvault_core::biophysics::{
+    BiophysOverflowView, MW_OVERFLOW_THRESHOLD_DA, SoaBiophysView, member_mw_deca_da,
+    mw_seq_len_may_overflow,
+};
 use pvault_core::simd::{eval_u16_range_mask16_exact, eval_u16_range_mask64_exact};
 use pvault_core::sort::TopKU64Selector;
 use pvault_core::types::LengthBucket;
@@ -9,10 +13,83 @@ use pvault_storage::metadata::MetadataIndex;
 use roaring::RoaringBitmap;
 
 use super::cluster_rank::resolve_multi_cluster_from;
+use super::planar_u8::for_each_matched_ovf_entry;
 use super::{
     BitmapScanStrategy, SortDirection, clamp_inclusive_run, classify_bitmap_scan,
     should_use_length_strata,
 };
+
+/// Minimum possible Dalton molecular weight of any sequence with `mw_seq_len_may_overflow(seq_len)`
+/// (`seq_len >= 3_491`, pure Glycine `>= 57 Da/aa` => `3_491 * 57 = 198_987 Da`).
+const MW_MIN_OVERFLOW_SEQ_LEN_DA: u32 = 198_987;
+
+/// Computes unclamped molecular weight in Daltons (`u32`) from `(seq_len, mean_res_mass_q)`.
+///
+/// Uses `u32::from(member_mw_deca_da(seq_len, mass_q)) * 10` (`0..=655_340`) whenever
+/// `member_mw_deca_da < u16::MAX`, and switches to the unclamped linear LUT formula
+/// `18.01528 + seq_len * (57.0 + mass_q / 1.95)` when saturated (`>= 655_350 Da`) so legacy
+/// pre-`PVOVF1` vaults rank giant proteins (e.g., Titin) monotonically without `.pvpack` decode.
+#[inline]
+#[must_use]
+pub(super) fn unclamped_mw_da_legacy(seq_len: u16, mass_q: u8) -> u32 {
+    if seq_len == 0 {
+        return 0;
+    }
+    let mw_deca = member_mw_deca_da(seq_len, mass_q);
+    if mw_deca < u16::MAX {
+        return u32::from(mw_deca) * 10;
+    }
+    let mean_mass = 57.0_f64 + (f64::from(mass_q) / 1.95);
+    let est = (18.015_28 + f64::from(seq_len) * mean_mass + 0.5)
+        .clamp(f64::from(MW_OVERFLOW_THRESHOLD_DA), f64::from(u32::MAX));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to finite [655_350.0, u32::MAX] before casting to u32"
+    )]
+    let out = est as u32;
+    out
+}
+
+/// Evaluates the base-scan MW in Daltons for `(seq_len, mass_q, raw_id)`, returning `None`
+/// iff `ovf_opt` is `Some` and the row is owned by `PVOVF1::MwDa` (`INV-DSL-OVERFLOW-EXACT-2`).
+#[inline]
+fn base_mw_da_for_scan(
+    seq_len: u16,
+    mass_q: u8,
+    raw_id: u32,
+    ovf_opt: Option<&BiophysOverflowView<'_>>,
+) -> Option<u32> {
+    if let Some(ovf) = ovf_opt {
+        let mw_deca = member_mw_deca_da(seq_len, mass_q);
+        if mw_seq_len_may_overflow(seq_len)
+            && (mw_deca == u16::MAX || ovf.lookup_mw_da(raw_id).is_some())
+        {
+            return None;
+        }
+        Some(u32::from(mw_deca) * 10)
+    } else {
+        Some(unclamped_mw_da_legacy(seq_len, mass_q))
+    }
+}
+
+/// Evaluates the exact unified `u32` Dalton MW for a single `raw_id` (used by `multi_key.rs`).
+#[inline]
+#[must_use]
+pub(super) fn eval_unified_mw_da(
+    seq_len: u16,
+    mass_q: u8,
+    raw_id: u32,
+    ovf_opt: Option<&BiophysOverflowView<'_>>,
+) -> u32 {
+    if let Some(ovf) = ovf_opt
+        && mw_seq_len_may_overflow(seq_len)
+        && let Some(exact_da) = ovf.lookup_mw_da(raw_id)
+    {
+        return exact_da;
+    }
+    unclamped_mw_da_legacy(seq_len, mass_q)
+}
 
 #[inline]
 pub(super) fn push_seq_len_scalar(
@@ -170,8 +247,7 @@ fn push_seq_len_bitmap(
     }
 }
 
-/// Section 4 `LengthBucket` stratum narrowing + planar `2 B/seq` `seq_lens` scan
-/// (`INV-SORT-STRATA-4`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-U16-SIMD16-TAIL-14`).
+/// Section 4 `LengthBucket` stratum narrowing + planar `2 B/seq` `seq_lens` scan.
 pub(super) fn collect_seq_len_selector(
     view: &PinnedIndexView<'_>,
     meta_idx: &MetadataIndex,
@@ -214,7 +290,6 @@ pub(super) fn collect_seq_len_selector(
             }
         }
 
-        // Use stratum-narrowed evaluation whenever Section 4 LengthBucket bitmaps are populated.
         if accumulated > 0 {
             return sel;
         }
@@ -224,59 +299,48 @@ pub(super) fn collect_seq_len_selector(
     sel
 }
 
-/// Conservative integer pre-gate for `MwAsc` / `MwDesc` (`INV-SORT-MW-STRATA-8`).
+/// Conservative integer pre-gate for `MwAsc` / `MwDesc` in unified `u32` Daltons (`INV-SORT-MW-STRATA-8`).
 ///
-/// Because `mean_res_mass_q in 0..=255` maps to `mean_mass in [57.0, 187.76923] Da`,
-/// `member_mw_deca_da(seq_len, q)` always satisfies:
-/// - `u32::from(member_mw_deca_da(seq_len, q)) <= u32::from(seq_len) * 19 + 3`
-/// - `u32::from(member_mw_deca_da(seq_len, q)) >= u32::from(seq_len) * 5` (before clamping to `u16::MAX`).
+/// Because `mean_res_mass_q in 0..=255` maps to `mean_mass in [57.0, 187.76923] Da`
+/// (`TERMINAL_WATER_MASS_DA = 18.015 Da`, deca-Da rounding `<= +5 Da`):
+/// - `unclamped_mw_da_legacy(seq_len, q) <= (u64::from(seq_len) * 1878 + 250) / 10`
+/// - `unclamped_mw_da_legacy(seq_len, q) >= u32::from(seq_len) * 57`.
 #[inline]
 pub(super) fn mw_can_beat_threshold(
     seq_len: u16,
     dir: SortDirection,
     threshold_primary: u32,
 ) -> bool {
-    if threshold_primary >= u32::from(u16::MAX) {
+    if threshold_primary == u32::MAX {
         return true;
     }
     if dir.is_desc() {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "threshold_primary < u32::from(u16::MAX) fits in u16"
-        )]
-        let req_mw = u32::from(!(threshold_primary as u16));
-        u32::from(seq_len) * 19 + 3 >= req_mw
+        let req_mw_da = !threshold_primary;
+        u64::from(seq_len) * 1878 + 250 >= u64::from(req_mw_da) * 10
     } else {
-        u32::from(seq_len) * 5 <= threshold_primary
+        u32::from(seq_len) * 57 <= threshold_primary
     }
 }
 
 #[inline]
-fn mw_seq_len_bounds_for_threshold(dir: SortDirection, threshold_primary: u32) -> (u16, u16) {
-    if threshold_primary >= u32::from(u16::MAX) {
+fn mw_seq_len_bounds_for_threshold(dir: SortDirection, threshold: u64) -> (u16, u16) {
+    if threshold == u64::MAX {
         return (0, u16::MAX);
     }
+    let threshold_primary = (threshold >> 32) as u32;
     if dir.is_desc() {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "threshold_primary < u32::from(u16::MAX) fits in u16"
-        )]
-        let req_mw = u32::from(!(threshold_primary as u16));
+        let req_mw_da = !threshold_primary;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "clamped to u16::MAX before converting to u16"
         )]
-        let lo = req_mw
-            .saturating_sub(3)
-            .div_ceil(19)
-            .min(u32::from(u16::MAX)) as u16;
+        let lo = (u64::from(req_mw_da) * 10)
+            .saturating_sub(250)
+            .div_ceil(1878)
+            .min(u64::from(u16::MAX)) as u16;
         (lo, u16::MAX)
     } else {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "clamped to u16::MAX before converting to u16"
-        )]
-        let hi = (threshold_primary / 5).min(u32::from(u16::MAX)) as u16;
+        let hi = (threshold_primary / 57).min(u32::from(u16::MAX)) as u16;
         (0, hi)
     }
 }
@@ -318,24 +382,35 @@ impl MwMassSource for ConstantClusterMass {
     }
 }
 
+#[derive(Copy, Clone)]
+struct MwSliceScanParams<'a> {
+    start_id: u32,
+    dir: SortDirection,
+    ovf_opt: Option<&'a BiophysOverflowView<'a>>,
+}
+
 #[inline]
 fn push_mw_source_scalar<M: MwMassSource>(
     sel: &mut TopKU64Selector,
     seq_lens_slice: &[u16],
     masses: M,
-    start_id: u32,
-    dir: SortDirection,
+    params: MwSliceScanParams<'_>,
 ) {
     let n = masses.bound_len(seq_lens_slice.len());
     let lens = &seq_lens_slice[..n];
     for (i, &seq_len) in lens.iter().enumerate() {
-        if !mw_can_beat_threshold(seq_len, dir, sel.threshold_primary_u32()) {
+        if sel.threshold() != u64::MAX
+            && !mw_can_beat_threshold(seq_len, params.dir, sel.threshold_primary_u32())
+        {
             continue;
         }
-        let mw = member_mw_deca_da(seq_len, masses.mass_at(i));
-        let primary = dir.to_u16_primary(mw);
-        let raw_id = start_id.saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
-        sel.push(primary, raw_id);
+        let raw_id = params
+            .start_id
+            .saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
+        if let Some(mw_da) = base_mw_da_for_scan(seq_len, masses.mass_at(i), raw_id, params.ovf_opt)
+        {
+            sel.push(params.dir.to_u32_primary(mw_da), raw_id);
+        }
     }
 }
 
@@ -344,93 +419,110 @@ fn push_mw_source_slice<M: MwMassSource>(
     sel: &mut TopKU64Selector,
     seq_lens_slice: &[u16],
     masses: M,
-    start_id: u32,
-    dir: SortDirection,
+    params: MwSliceScanParams<'_>,
 ) {
     let n = masses.bound_len(seq_lens_slice.len());
     let lens = &seq_lens_slice[..n];
     if n < 16 {
-        push_mw_source_scalar(sel, lens, masses, start_id, dir);
+        push_mw_source_scalar(sel, lens, masses, params);
         return;
     }
 
-    let desc = dir.is_desc();
     let mut pos = 0usize;
-    while pos < n && sel.threshold_primary_u32() >= u32::from(u16::MAX) {
-        let mw = member_mw_deca_da(lens[pos], masses.mass_at(pos));
-        let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
-        let raw_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
-        sel.push(primary, raw_id);
-        if sel.threshold() == u64::MAX {
-            sel.tighten_threshold();
+    while pos < n && sel.threshold() == u64::MAX {
+        let raw_id = params
+            .start_id
+            .saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+        if let Some(mw_da) =
+            base_mw_da_for_scan(lens[pos], masses.mass_at(pos), raw_id, params.ovf_opt)
+        {
+            sel.push(params.dir.to_u32_primary(mw_da), raw_id);
+            if sel.threshold() == u64::MAX {
+                sel.tighten_threshold();
+            }
         }
         pos += 1;
     }
 
     while let Some(chunk) = lens.get(pos..).and_then(|s| s.first_chunk::<64>()) {
-        let (req_lo, req_hi) = mw_seq_len_bounds_for_threshold(dir, sel.threshold_primary_u32());
+        let (req_lo, req_hi) = mw_seq_len_bounds_for_threshold(params.dir, sel.threshold());
         let mut mask = eval_u16_range_mask64_exact(chunk, req_lo, req_hi);
         if mask != 0 {
-            let chunk_start_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+            let chunk_start_id = params
+                .start_id
+                .saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
             while mask != 0 {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let seq_len = chunk[bit];
-                if !mw_can_beat_threshold(seq_len, dir, sel.threshold_primary_u32()) {
+                if !mw_can_beat_threshold(seq_len, params.dir, sel.threshold_primary_u32()) {
                     continue;
                 }
-                let mw = member_mw_deca_da(seq_len, masses.mass_at(pos + bit));
-                let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "bit is in 0..64 from u64::trailing_zeros"
                 )]
                 let raw_id = chunk_start_id.saturating_add(bit as u32);
-                sel.push(primary, raw_id);
+                if let Some(mw_da) =
+                    base_mw_da_for_scan(seq_len, masses.mass_at(pos + bit), raw_id, params.ovf_opt)
+                {
+                    sel.push(params.dir.to_u32_primary(mw_da), raw_id);
+                }
             }
         }
         pos += 64;
     }
 
     while let Some(chunk) = lens.get(pos..).and_then(|s| s.first_chunk::<16>()) {
-        let (req_lo, req_hi) = mw_seq_len_bounds_for_threshold(dir, sel.threshold_primary_u32());
+        let (req_lo, req_hi) = mw_seq_len_bounds_for_threshold(params.dir, sel.threshold());
         let mut mask = eval_u16_range_mask16_exact(chunk, req_lo, req_hi);
         if mask != 0 {
-            let chunk_start_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+            let chunk_start_id = params
+                .start_id
+                .saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
             while mask != 0 {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let seq_len = chunk[bit];
-                if !mw_can_beat_threshold(seq_len, dir, sel.threshold_primary_u32()) {
+                if !mw_can_beat_threshold(seq_len, params.dir, sel.threshold_primary_u32()) {
                     continue;
                 }
-                let mw = member_mw_deca_da(seq_len, masses.mass_at(pos + bit));
-                let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "bit is in 0..16 from u16::trailing_zeros"
                 )]
                 let raw_id = chunk_start_id.saturating_add(bit as u32);
-                sel.push(primary, raw_id);
+                if let Some(mw_da) =
+                    base_mw_da_for_scan(seq_len, masses.mass_at(pos + bit), raw_id, params.ovf_opt)
+                {
+                    sel.push(params.dir.to_u32_primary(mw_da), raw_id);
+                }
             }
         }
         pos += 16;
     }
 
     if pos < n {
-        let tail_start = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+        let tail_start = params
+            .start_id
+            .saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
         for (i, &seq_len) in lens[pos..].iter().enumerate() {
-            if !mw_can_beat_threshold(seq_len, dir, sel.threshold_primary_u32()) {
+            if sel.threshold() != u64::MAX
+                && !mw_can_beat_threshold(seq_len, params.dir, sel.threshold_primary_u32())
+            {
                 continue;
             }
-            let mw = member_mw_deca_da(seq_len, masses.mass_at(pos + i));
-            let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
             let raw_id = tail_start.saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
-            sel.push(primary, raw_id);
+            if let Some(mw_da) =
+                base_mw_da_for_scan(seq_len, masses.mass_at(pos + i), raw_id, params.ovf_opt)
+            {
+                sel.push(params.dir.to_u32_primary(mw_da), raw_id);
+            }
         }
     }
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn push_mw_slice(
     sel: &mut TopKU64Selector,
@@ -443,8 +535,11 @@ pub(super) fn push_mw_slice(
         sel,
         seq_lens_slice,
         PerResidueMassSlice(mass_slice),
-        start_id,
-        dir,
+        MwSliceScanParams {
+            start_id,
+            dir,
+            ovf_opt: None,
+        },
     );
 }
 
@@ -456,24 +551,40 @@ pub(super) fn push_mw_constant_mass_slice(
     start_id: u32,
     dir: SortDirection,
 ) {
-    push_mw_source_slice(sel, lens, ConstantClusterMass(mass_q), start_id, dir);
+    push_mw_source_slice(
+        sel,
+        lens,
+        ConstantClusterMass(mass_q),
+        MwSliceScanParams {
+            start_id,
+            dir,
+            ovf_opt: None,
+        },
+    );
+}
+
+#[derive(Copy, Clone)]
+struct MwBitmapScanCtx<'a> {
+    view: &'a PinnedIndexView<'a>,
+    stride_first_seq: &'a [u32],
+    seq_lens: &'a [u16],
+    soa_opt: Option<&'a SoaBiophysView<'a>>,
+    ovf_opt: Option<&'a BiophysOverflowView<'a>>,
+    dir: SortDirection,
 }
 
 #[inline]
 fn push_mw_contiguous_run(
     sel: &mut TopKU64Selector,
-    view: &PinnedIndexView<'_>,
-    stride_first_seq: &[u32],
+    ctx: MwBitmapScanCtx<'_>,
     soa: &SoaBiophysView<'_>,
     range: std::ops::Range<usize>,
-    dir: SortDirection,
     cluster_cursor: &mut usize,
 ) {
-    let seq_lens = view.seq_lens();
-    let multi_end = view.header().multi_member_seq_end;
+    let multi_end = ctx.view.header().multi_member_seq_end;
     let multi_end_usize = usize::try_from(multi_end)
         .unwrap_or(usize::MAX)
-        .min(seq_lens.len());
+        .min(ctx.seq_lens.len());
     let cluster_masses = soa.cluster_mean_res_mass_q();
     let singleton_masses = soa.singleton_mean_res_mass_col();
 
@@ -485,7 +596,7 @@ fn push_mw_contiguous_run(
                 break;
             };
             let Some((cid, cmeta)) =
-                resolve_multi_cluster_from(view, stride_first_seq, cur_id, cluster_cursor)
+                resolve_multi_cluster_from(ctx.view, ctx.stride_first_seq, cur_id, cluster_cursor)
             else {
                 cur_idx += 1;
                 continue;
@@ -497,12 +608,15 @@ fn push_mw_contiguous_run(
                 .copied()
                 .unwrap_or(110);
             if cur_idx < cluster_end {
-                push_mw_constant_mass_slice(
+                push_mw_source_slice(
                     sel,
-                    &seq_lens[cur_idx..cluster_end],
-                    mass_q,
-                    cur_id,
-                    dir,
+                    &ctx.seq_lens[cur_idx..cluster_end],
+                    ConstantClusterMass(mass_q),
+                    MwSliceScanParams {
+                        start_id: cur_id,
+                        dir: ctx.dir,
+                        ovf_opt: ctx.ovf_opt,
+                    },
                 );
                 cur_idx = cluster_end;
             } else {
@@ -513,17 +627,32 @@ fn push_mw_contiguous_run(
 
     if range.end > multi_end_usize {
         let b_start = range.start.max(multi_end_usize);
-        let b_end = range.end.min(seq_lens.len());
+        let b_end = range.end.min(ctx.seq_lens.len());
         if b_start < b_end {
             let s_start = b_start - multi_end_usize;
             let s_end = b_end - multi_end_usize;
             let Ok(b_start_id) = u32::try_from(b_start) else {
                 return;
             };
+            let params = MwSliceScanParams {
+                start_id: b_start_id,
+                dir: ctx.dir,
+                ovf_opt: ctx.ovf_opt,
+            };
             if let Some(m_slice) = singleton_masses.get(s_start..s_end) {
-                push_mw_slice(sel, &seq_lens[b_start..b_end], m_slice, b_start_id, dir);
+                push_mw_source_slice(
+                    sel,
+                    &ctx.seq_lens[b_start..b_end],
+                    PerResidueMassSlice(m_slice),
+                    params,
+                );
             } else {
-                push_mw_constant_mass_slice(sel, &seq_lens[b_start..b_end], 110, b_start_id, dir);
+                push_mw_source_slice(
+                    sel,
+                    &ctx.seq_lens[b_start..b_end],
+                    ConstantClusterMass(110),
+                    params,
+                );
             }
         }
     }
@@ -554,47 +683,33 @@ fn push_mw_bitmap_constant_mass(
                 let Some(&seq_len) = seq_lens.get(raw_id as usize) else {
                     break;
                 };
-                if !mw_can_beat_threshold(seq_len, dir, sel.threshold_primary_u32()) {
+                if sel.threshold() != u64::MAX
+                    && !mw_can_beat_threshold(seq_len, dir, sel.threshold_primary_u32())
+                {
                     continue;
                 }
-                let mw = member_mw_deca_da(seq_len, 110);
-                sel.push(dir.to_u16_primary(mw), raw_id);
+                let mw_da = unclamped_mw_da_legacy(seq_len, 110);
+                sel.push(dir.to_u32_primary(mw_da), raw_id);
             }
         }
     }
 }
 
 #[inline]
-fn push_mw_bitmap(
-    sel: &mut TopKU64Selector,
-    view: &PinnedIndexView<'_>,
-    stride_first_seq: &[u32],
-    seq_lens: &[u16],
-    soa_opt: Option<&SoaBiophysView<'_>>,
-    bitmap: &RoaringBitmap,
-    dir: SortDirection,
-) {
-    let Some(soa) = soa_opt else {
-        push_mw_bitmap_constant_mass(sel, seq_lens, bitmap, dir);
+fn push_mw_bitmap(sel: &mut TopKU64Selector, ctx: MwBitmapScanCtx<'_>, bitmap: &RoaringBitmap) {
+    let Some(soa) = ctx.soa_opt else {
+        push_mw_bitmap_constant_mass(sel, ctx.seq_lens, bitmap, ctx.dir);
         return;
     };
-    let limit = seq_lens.len();
-    let multi_end = view.header().multi_member_seq_end;
+    let limit = ctx.seq_lens.len();
+    let multi_end = ctx.view.header().multi_member_seq_end;
     let multi_end_usize = usize::try_from(multi_end).unwrap_or(usize::MAX);
     let cluster_masses = soa.cluster_mean_res_mass_q();
     let singleton_masses = soa.singleton_mean_res_mass_col();
     let mut cluster_cursor = 0usize;
     match classify_bitmap_scan(bitmap, limit) {
         BitmapScanStrategy::SingleContiguousRange { range, .. } => {
-            push_mw_contiguous_run(
-                sel,
-                view,
-                stride_first_seq,
-                soa,
-                range,
-                dir,
-                &mut cluster_cursor,
-            );
+            push_mw_contiguous_run(sel, ctx, soa, range, &mut cluster_cursor);
         }
         BitmapScanStrategy::ContiguousRuns => {
             let mut it = bitmap.iter();
@@ -602,15 +717,7 @@ fn push_mw_bitmap(
                 let Some((_, range)) = clamp_inclusive_run(range_inc, limit) else {
                     break;
                 };
-                push_mw_contiguous_run(
-                    sel,
-                    view,
-                    stride_first_seq,
-                    soa,
-                    range,
-                    dir,
-                    &mut cluster_cursor,
-                );
+                push_mw_contiguous_run(sel, ctx, soa, range, &mut cluster_cursor);
             }
         }
         BitmapScanStrategy::SparseElements => {
@@ -619,29 +726,37 @@ fn push_mw_bitmap(
                 if idx >= limit {
                     break;
                 }
-                let seq_len = seq_lens[idx];
-                if !mw_can_beat_threshold(seq_len, dir, sel.threshold_primary_u32()) {
+                let seq_len = ctx.seq_lens[idx];
+                if sel.threshold() != u64::MAX
+                    && !mw_can_beat_threshold(seq_len, ctx.dir, sel.threshold_primary_u32())
+                {
                     continue;
                 }
                 let mass_q = if idx < multi_end_usize {
-                    resolve_multi_cluster_from(view, stride_first_seq, raw_id, &mut cluster_cursor)
-                        .and_then(|(cid, _)| cluster_masses.get(cid.get() as usize).copied())
-                        .unwrap_or(110)
+                    resolve_multi_cluster_from(
+                        ctx.view,
+                        ctx.stride_first_seq,
+                        raw_id,
+                        &mut cluster_cursor,
+                    )
+                    .and_then(|(cid, _)| cluster_masses.get(cid.get() as usize).copied())
+                    .unwrap_or(110)
                 } else {
                     singleton_masses
                         .get(idx - multi_end_usize)
                         .copied()
                         .unwrap_or(110)
                 };
-                let mw = member_mw_deca_da(seq_len, mass_q);
-                sel.push(dir.to_u16_primary(mw), raw_id);
+                if let Some(mw_da) = base_mw_da_for_scan(seq_len, mass_q, raw_id, ctx.ovf_opt) {
+                    sel.push(ctx.dir.to_u32_primary(mw_da), raw_id);
+                }
             }
         }
     }
 }
 
-/// `MwAsc` / `MwDesc` using `seq_lens` (`2 B/seq`) + Range A `cluster_mean_res_mass_q` / Range B `singleton_mean_res_mass_col`
-/// (`INV-SORT-PLANAR-2`, `INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-MW-STRATA-8`, `INV-SORT-ADAPTIVE-ITER-9`, `INV-SORT-U16-SIMD16-TAIL-14`, `INV-SOA-COL13-SINGLETON`).
+/// `MwAsc` / `MwDesc` using `PVOVF1::MwDa` overflow-first exact ranking + unified Dalton `u32`
+/// base scan (`INV-DSL-OVERFLOW-EXACT-2`, `INV-DSL-OVERFLOW-LEGACY-CONTINUITY-3`).
 pub(super) fn collect_mw_selector(
     view: &PinnedIndexView<'_>,
     meta_idx: &MetadataIndex,
@@ -652,13 +767,43 @@ pub(super) fn collect_mw_selector(
 ) -> TopKU64Selector {
     let seq_lens = view.seq_lens();
     let soa: Option<SoaBiophysView<'_>> = view.soa_biophys();
-
+    let ovf_opt = soa.as_ref().and_then(SoaBiophysView::overflow);
     let mut sel = TopKU64Selector::with_capacity(k);
+    if k == 0 || bitmap.is_empty() {
+        return sel;
+    }
+
+    if dir.is_desc()
+        && let Some(ref ovf) = ovf_opt
+    {
+        let (ovf_ids, ovf_vals) = ovf.mw_da_entries();
+        let mut ge_thresh_count = 0usize;
+        for_each_matched_ovf_entry(ovf_ids, ovf_vals, bitmap, |raw_id, mw_da| {
+            if mw_da >= MW_OVERFLOW_THRESHOLD_DA {
+                ge_thresh_count += 1;
+            }
+            sel.push(!mw_da, raw_id);
+        });
+        if ge_thresh_count >= k {
+            return sel;
+        }
+        sel.tighten_threshold();
+    }
+
+    let ctx = MwBitmapScanCtx {
+        view,
+        stride_first_seq,
+        seq_lens,
+        soa_opt: soa.as_ref(),
+        ovf_opt: ovf_opt.as_ref(),
+        dir,
+    };
 
     let is_contiguous = matches!(
         classify_bitmap_scan(bitmap, seq_lens.len()),
         BitmapScanStrategy::SingleContiguousRange { .. }
     );
+    let mut evaluated_strata = false;
     if should_use_length_strata(bitmap, seq_lens.len(), is_contiguous) {
         let buckets_iter: [LengthBucket; LengthBucket::COUNT] = if dir.is_desc() {
             let mut rev = LengthBucket::ALL;
@@ -667,15 +812,16 @@ pub(super) fn collect_mw_selector(
         } else {
             LengthBucket::ALL
         };
-        let mut evaluated_strata = false;
         for bucket in buckets_iter {
-            let best_bucket_primary = if dir.is_desc() {
-                dir.to_u16_primary(member_mw_deca_da(bucket.max_len(), 255))
-            } else {
-                dir.to_u16_primary(member_mw_deca_da(bucket.min_len(), 0))
-            };
-            if best_bucket_primary > sel.threshold_primary_u32() {
-                break;
+            if sel.threshold() != u64::MAX {
+                let best_bucket_primary = if dir.is_desc() {
+                    dir.to_u32_primary(unclamped_mw_da_legacy(bucket.max_len(), 255))
+                } else {
+                    dir.to_u32_primary(unclamped_mw_da_legacy(bucket.min_len(), 0))
+                };
+                if best_bucket_primary > sel.threshold_primary_u32() {
+                    break;
+                }
             }
             let bucket_bm = meta_idx.bitmap_for_length_bucket(bucket);
             if bucket_bm.is_empty() {
@@ -684,31 +830,25 @@ pub(super) fn collect_mw_selector(
             evaluated_strata = true;
             let stratum = bitmap & bucket_bm;
             if !stratum.is_empty() {
-                push_mw_bitmap(
-                    &mut sel,
-                    view,
-                    stride_first_seq,
-                    seq_lens,
-                    soa.as_ref(),
-                    &stratum,
-                    dir,
-                );
+                push_mw_bitmap(&mut sel, ctx, &stratum);
                 sel.tighten_threshold();
             }
         }
-        if evaluated_strata {
-            return sel;
-        }
     }
 
-    push_mw_bitmap(
-        &mut sel,
-        view,
-        stride_first_seq,
-        seq_lens,
-        soa.as_ref(),
-        bitmap,
-        dir,
-    );
+    if !evaluated_strata {
+        push_mw_bitmap(&mut sel, ctx, bitmap);
+        sel.tighten_threshold();
+    }
+
+    if !dir.is_desc()
+        && let Some(ref ovf) = ovf_opt
+        && (sel.len() < k || sel.threshold_primary_u32() >= MW_MIN_OVERFLOW_SEQ_LEN_DA)
+    {
+        let (ovf_ids, ovf_vals) = ovf.mw_da_entries();
+        for_each_matched_ovf_entry(ovf_ids, ovf_vals, bitmap, |raw_id, mw_da| {
+            sel.push(mw_da, raw_id);
+        });
+    }
     sel
 }
