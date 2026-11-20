@@ -498,6 +498,32 @@ pub struct BiophysicsSummaryDto {
 }
 
 impl BiophysicsSummaryDto {
+    /// Returns the canonical display-rounded `f32` value for any scalar [`BiophysicsMetric`] column
+    /// (returns `None` for the packed bitfield [`BiophysicsMetric::Topology`]).
+    #[inline]
+    #[must_use]
+    pub fn metric_value(&self, metric: BiophysicsMetric) -> Option<f32> {
+        match metric {
+            BiophysicsMetric::IsoelectricPoint => Some(self.pi),
+            BiophysicsMetric::NetChargePh74 => Some(self.net_charge_ph74),
+            BiophysicsMetric::Gravy => Some(self.gravy),
+            BiophysicsMetric::CysCount => Some(f32::from(self.cys_count)),
+            BiophysicsMetric::CysPct => Some(self.cys_pct),
+            BiophysicsMetric::AromaticPct => Some(self.aromatic_pct),
+            BiophysicsMetric::TrpTyrCount => Some(f32::from(self.trp_tyr_count)),
+            BiophysicsMetric::ShannonEntropyBits => Some(self.seq_entropy),
+            BiophysicsMetric::MolecularWeightDa => Some(self.mw_da),
+            BiophysicsMetric::AliphaticIndex => Some(self.aliphatic_index),
+            BiophysicsMetric::ProCount => Some(f32::from(self.pro_count)),
+            BiophysicsMetric::ProPct => Some(self.pro_pct),
+            BiophysicsMetric::Uv280Extinction => Some(self.a280),
+            BiophysicsMetric::FractionChargedResidues => Some(self.fcr),
+            BiophysicsMetric::MaxHydropathyWindow19 => Some(self.max_hydro_19),
+            BiophysicsMetric::LongestIdr => Some(f32::from(self.longest_idr)),
+            BiophysicsMetric::Topology => None,
+        }
+    }
+
     /// Returns a copy with explicit [`SignalPeptideProvenance`].
     #[inline]
     #[must_use]

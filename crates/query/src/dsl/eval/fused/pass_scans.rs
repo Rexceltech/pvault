@@ -1,5 +1,6 @@
 //! Pass 0 (Index Bitmaps), Pass 1 (`ClusterDir`), and Pass 2 (`SeqDir` + `SeqBiophys`) scan evaluators (`pvault_query::dsl::eval::fused::pass_scans`).
 
+use pvault_core::biophysics::CompiledBiophysPredicate;
 use pvault_core::types::{LengthBucket, SeqId, SeqLenInterval};
 use roaring::RoaringBitmap;
 
@@ -55,11 +56,13 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         }
 
         let seed_3d_in_pass0 = match p3d_schedule {
-            P3dPassSchedule::SeedAccInPass0ThenDefer => true,
-            P3dPassSchedule::HoistBeforePass12 => false,
+            P3dPassSchedule::SeedAccInPass0ThenDefer => plan.implies_has_3d(),
+            P3dPassSchedule::HoistBeforePass12 => {
+                plan.has_3d_with_ensemble && !plan.has_positive_p3d_pred()
+            }
             P3dPassSchedule::StandardPass3B => {
                 plan.has_3d_with_ensemble
-                    && (plan.p3d_preds.is_empty() || plan.has_pass1_or_pass2())
+                    && (!plan.has_positive_p3d_pred() || plan.has_pass1_or_pass2())
             }
         };
         if seed_3d_in_pass0 {
@@ -160,9 +163,46 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         true
     }
 
+    fn build_soa_biophys_scan_config<'a>(
+        plan: &'a FusedAndPlan<'a>,
+        compiled_biophys: &'a [CompiledBiophysPredicate],
+    ) -> SoaBiophysScanConfig<'a> {
+        let seq_len_bounds = plan.fused_soa_seq_len_bounds();
+        let fuse_seq_len = seq_len_bounds.is_some();
+        let has_seq_pred = plan.has_residual_seq_dir_pass2(fuse_seq_len);
+        let flags = SoaScanFlags::empty()
+            .with_flag_if(
+                SoaScanFlags::HAS_CLUSTER_PRED,
+                plan.has_residual_cluster_pass1(),
+            )
+            .with_flag_if(SoaScanFlags::HAS_SEQ_PRED, has_seq_pred)
+            .with_flag_if(
+                SoaScanFlags::NEEDS_MEMBER_DELTAS,
+                plan.needs_member_deltas(),
+            )
+            .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, plan.only_centroids())
+            .with_flag_if(
+                SoaScanFlags::INCLUDE_SINGLETONS,
+                plan.can_match_any_singleton(),
+            )
+            .with_flag_if(
+                SoaScanFlags::SINGLETON_NEEDS_PRED,
+                plan.singleton_needs_residual_pred(fuse_seq_len),
+            );
+        SoaBiophysScanConfig {
+            compiled_biophys,
+            cluster_bounds: plan.cluster_bounds,
+            seq_len_bounds,
+            member_bounds: plan.member_bounds,
+            termini: plan.termini_filter,
+            flags,
+        }
+    }
+
     pub(super) fn run_fused_pass1_and_pass2_pipelined(
         &self,
         plan: &FusedAndPlan<'_>,
+        compiled_biophys: &[CompiledBiophysPredicate],
         running: &mut Option<RoaringBitmap>,
         initial_candidates: Option<&RoaringBitmap>,
         fuse_exact_biophys: bool,
@@ -189,42 +229,25 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let _ent_guard = (base_cands.is_none() && !plan.conserved_pct_preds.is_empty())
             .then(|| reader.scoped_sequential_centroid_entropy());
 
+        let active_biophys = if fuse_exact_biophys {
+            compiled_biophys
+        } else {
+            &[]
+        };
+
         let mut outcome = if deferred_pass0.is_none()
             && let Some(cands) = base_cands
             && cands.len() <= TINY_CANDIDATE_PROBE_CAP
         {
-            Self::probe_tiny_candidates_pipelined(plan, &view, cands, fuse_exact_biophys)
+            Self::probe_tiny_candidates_pipelined(
+                plan,
+                active_biophys,
+                &view,
+                cands,
+                fuse_exact_biophys,
+            )
         } else if fuse_exact_biophys || view.soa_biophys().is_some() {
-            let seq_len_bounds = plan.fused_soa_seq_len_bounds();
-            let fuse_seq_len = seq_len_bounds.is_some();
-            let has_seq_pred = plan.has_residual_seq_dir_pass2(fuse_seq_len);
-            let flags = SoaScanFlags::empty()
-                .with_flag_if(
-                    SoaScanFlags::HAS_CLUSTER_PRED,
-                    plan.has_residual_cluster_pass1(),
-                )
-                .with_flag_if(SoaScanFlags::HAS_SEQ_PRED, has_seq_pred)
-                .with_flag_if(
-                    SoaScanFlags::NEEDS_MEMBER_DELTAS,
-                    plan.needs_member_deltas(),
-                )
-                .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, plan.only_centroids())
-                .with_flag_if(
-                    SoaScanFlags::INCLUDE_SINGLETONS,
-                    plan.can_match_any_singleton(),
-                )
-                .with_flag_if(
-                    SoaScanFlags::SINGLETON_NEEDS_PRED,
-                    plan.singleton_needs_residual_pred(fuse_seq_len),
-                );
-            let cfg = SoaBiophysScanConfig {
-                compiled_biophys: &plan.compiled_exact_biophys,
-                cluster_bounds: plan.cluster_bounds,
-                seq_len_bounds,
-                member_bounds: plan.member_bounds,
-                termini: plan.termini_filter,
-                flags,
-            };
+            let cfg = Self::build_soa_biophys_scan_config(plan, active_biophys);
             reader.filter_by_cluster_zone_and_seq_predicate_opt(
                 base_cands,
                 cfg,
@@ -409,6 +432,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     /// parallel superblock/shard scan dispatch (`INV-TINY-CANDIDATE-PROBE`).
     fn probe_tiny_candidates_pipelined(
         plan: &FusedAndPlan<'_>,
+        compiled_biophys: &[CompiledBiophysPredicate],
         view: &pvault_storage::format::PinnedIndexView<'_>,
         cands: &RoaringBitmap,
         fuse_exact_biophys: bool,
@@ -450,7 +474,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 }
                 if fuse_exact_biophys
                     && !soa_view.evaluate_member_for_cluster(
-                        &plan.compiled_exact_biophys,
+                        compiled_biophys,
                         raw_id as usize,
                         entry.seq_len,
                         usize::try_from(cid.get()).unwrap_or(usize::MAX),

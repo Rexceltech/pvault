@@ -4,17 +4,21 @@ use crate::prosite::PrositeQueryExt;
 use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, TerminalMetricKind, inferred_len_bounds_for_mw,
 };
+use pvault_core::predicates::{CompiledBiophysHybrid, SentinelOverlap};
 use pvault_core::types::{ClusterId, Percentage, SeqId, SeqLenInterval, TaxId};
 
 use super::domains::{
-    DiscreteInterval, DomainVerdict, check_f32_domain_bounds, interval_to_u16_pred,
-    interval_to_u32_pred, is_positive_interval_pred, map_numeric_to_u32, tighten_interval,
-    trim_interval_exclusions, update_residue_count_bound,
+    DiscreteInterval, DomainVerdict, ExactF32Interval, U8Bitset256, check_f32_domain_bounds,
+    interval_to_u16_pred, interval_to_u32_pred, is_positive_interval_pred, map_numeric_to_u32,
+    tighten_interval, trim_interval_exclusions, update_residue_count_bound,
 };
 use super::{bump_rewrite, optimize_node};
 use crate::dsl::ast::{
     self, CompOp, ConformationFilter, FieldPredicate, FilterExpr, FusedDescriptionPredicate,
     NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+};
+use crate::dsl::eval::fused::plan::bands_and_bounds::{
+    is_negated_numeric_pred, p3d_pred_implies_has_3d,
 };
 
 /// Whether the optimizer should emit a synthetic `SeqLen` or `CentroidLen` predicate into the AST.
@@ -103,8 +107,9 @@ struct AndConjunctionState {
     max_charge_q: i8,
     min_hydro_19_q: i8,
     max_hydro_19_q: i8,
-    tm_helices_mask: u128,
-    coiled_coils_mask: u128,
+    float_bounds: [Option<ExactF32Interval>; 15],
+    tm_helices_mask: U8Bitset256,
+    coiled_coils_mask: U8Bitset256,
     has_signal_peptide_val: Option<bool>,
     intact_n_term_val: Option<bool>,
     intact_c_term_val: Option<bool>,
@@ -118,9 +123,6 @@ struct AndConjunctionState {
     kept_exprs: Vec<FilterExpr>,
 }
 
-const ALL_TM_HELICES_MASK: u128 = (1u128 << 65) - 1;
-const ALL_COILED_COILS_MASK: u128 = (1u128 << 65) - 1;
-
 impl AndConjunctionState {
     fn new(cap: usize, curated_sp: bool) -> Self {
         Self {
@@ -132,7 +134,9 @@ impl AndConjunctionState {
             cluster_size_pred_count: 0,
             cluster_id_iv: DiscreteInterval::full(0u32, u32::MAX - 1),
             seq_id_iv: DiscreteInterval::full(0u32, u32::MAX - 1),
-            tax_id_iv: DiscreteInterval::full(1u32, u32::MAX),
+            // `0` represents NULL/unassigned taxonomy so negated predicates (`tax_id NOT BETWEEN 1 AND u32::MAX`)
+            // remain satisfiable by NULL-taxonomy records while positive predicates tighten `lo >= 1`.
+            tax_id_iv: DiscreteInterval::full(0u32, u32::MAX),
             family_id_iv: DiscreteInterval::full(0u32, u32::MAX - 1),
             is_centroid_val: None,
             reviewed_val: None,
@@ -160,8 +164,9 @@ impl AndConjunctionState {
             max_charge_q: i8::MAX,
             min_hydro_19_q: i8::MIN,
             max_hydro_19_q: i8::MAX,
-            tm_helices_mask: ALL_TM_HELICES_MASK,
-            coiled_coils_mask: ALL_COILED_COILS_MASK,
+            float_bounds: [None; 15],
+            tm_helices_mask: U8Bitset256::ALL,
+            coiled_coils_mask: U8Bitset256::ALL,
             has_signal_peptide_val: None,
             intact_n_term_val: None,
             intact_c_term_val: None,
@@ -234,6 +239,9 @@ impl AndConjunctionState {
             }
             FieldPredicate::TaxId(np) => {
                 let u32_np = map_numeric_to_u32(np, TaxId::get);
+                if !is_negated_numeric_pred(&u32_np) {
+                    self.tax_id_iv.tighten_lo(1);
+                }
                 tighten_interval(&mut self.tax_id_iv, &u32_np);
                 if self.tax_id_iv.is_contradictory() {
                     bump_rewrite(rewrites);
@@ -290,9 +298,12 @@ impl AndConjunctionState {
                 }
             },
             FieldPredicate::Biophysics1d { metric, pred: np } => {
-                let compiled = np.compile_biophys_predicate(*metric);
-                let verdict = self.absorb_biophysics_1d(*metric, np, &compiled);
-                if verdict == DomainVerdict::AlwaysFalse || compiled.is_always_false() {
+                let hybrid = np.compile_biophys_hybrid(*metric);
+                let verdict = self.absorb_biophysics_1d(*metric, np, &hybrid);
+                if verdict == DomainVerdict::AlwaysFalse
+                    || (hybrid.possible.is_always_false()
+                        && hybrid.sentinel_overlap == SentinelOverlap::None)
+                {
                     bump_rewrite(rewrites);
                     return false;
                 }
@@ -324,22 +335,16 @@ impl AndConjunctionState {
     fn absorb_u8_count_mask_pred(
         &mut self,
         np: &NumericPredicate<u8>,
-        all_mask: u128,
         is_tm: bool,
         unit_len: u32,
         rewrites: &mut u16,
     ) -> Option<bool> {
-        let mut mask = 0u128;
-        for k in 0..=64u8 {
-            if np.matches_ord(k) {
-                mask |= 1u128 << k;
-            }
-        }
-        if mask == 0 {
+        let mask = U8Bitset256::from_predicate(np);
+        if mask.is_empty() {
             bump_rewrite(rewrites);
             return Some(false);
         }
-        if mask == all_mask {
+        if mask.is_all() {
             bump_rewrite(rewrites);
             return Some(true);
         }
@@ -348,14 +353,16 @@ impl AndConjunctionState {
         } else {
             &mut self.coiled_coils_mask
         };
-        *dst &= mask;
-        if *dst == 0 {
+        dst.intersect(mask);
+        if dst.is_empty() {
             bump_rewrite(rewrites);
             return Some(false);
         }
-        let min_k = dst.trailing_zeros();
-        if min_k >= 1 {
-            let req_len = u16::try_from(min_k.saturating_mul(unit_len)).unwrap_or(u16::MAX);
+        if let Some(min_k) = dst.min_value()
+            && min_k >= 1
+        {
+            let req_len =
+                u16::try_from(u32::from(min_k).saturating_mul(unit_len)).unwrap_or(u16::MAX);
             self.max_motif_min_len = self.max_motif_min_len.max(req_len);
         }
         None
@@ -368,9 +375,7 @@ impl AndConjunctionState {
     ) -> bool {
         match &pred {
             FieldPredicate::TmHelices(np) => {
-                if let Some(early) =
-                    self.absorb_u8_count_mask_pred(np, ALL_TM_HELICES_MASK, true, 19, rewrites)
-                {
+                if let Some(early) = self.absorb_u8_count_mask_pred(np, true, 19, rewrites) {
                     return early;
                 }
                 self.push_unique_pred(pred, rewrites);
@@ -382,6 +387,8 @@ impl AndConjunctionState {
                 }
                 self.has_signal_peptide_val = Some(*want);
                 if *want {
+                    // `resolve_signal_peptide_from_codes` unconditionally requires
+                    // `has_intact_n_term && seq_len >= 35` for both curated and predicted SP.
                     self.max_motif_min_len = self.max_motif_min_len.max(35);
                     self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
                         true,
@@ -419,9 +426,7 @@ impl AndConjunctionState {
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::CoiledCoils(np) => {
-                if let Some(early) =
-                    self.absorb_u8_count_mask_pred(np, ALL_COILED_COILS_MASK, false, 28, rewrites)
-                {
+                if let Some(early) = self.absorb_u8_count_mask_pred(np, false, 28, rewrites) {
                     return early;
                 }
                 self.push_unique_pred(pred, rewrites);
@@ -511,6 +516,9 @@ impl AndConjunctionState {
     }
 
     fn absorb_p3d_or_motif_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) -> bool {
+        if p3d_pred_implies_has_3d(&pred) {
+            self.has_p3d_pred = true;
+        }
         match &pred {
             FieldPredicate::Structure3d { metric, pred: np } => {
                 if self.absorb_structure_3d(*metric, np) == DomainVerdict::AlwaysFalse {
@@ -520,7 +528,6 @@ impl AndConjunctionState {
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::StructureSource { sources, polarity } => {
-                self.has_p3d_pred = true;
                 if sources.is_empty() && *polarity == PredicatePolarity::Positive {
                     bump_rewrite(rewrites);
                     return false;
@@ -549,7 +556,6 @@ impl AndConjunctionState {
                 wildcard_any,
                 polarity,
             } => {
-                self.has_p3d_pred = true;
                 if !wildcard_any && cofactors.is_empty() && *polarity == PredicatePolarity::Positive
                 {
                     bump_rewrite(rewrites);
@@ -559,7 +565,6 @@ impl AndConjunctionState {
             }
             FieldPredicate::Structure3diMotif { .. }
             | FieldPredicate::StructureConstellation { .. } => {
-                self.has_p3d_pred = true;
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::PrositeMotif {
@@ -599,7 +604,7 @@ impl AndConjunctionState {
         metric: Structure3dMetric,
         np: &NumericPredicate<f32>,
     ) -> DomainVerdict {
-        self.has_p3d_pred = true;
+        let is_positive = !is_negated_numeric_pred(np);
         match metric {
             Structure3dMetric::Plddt
             | Structure3dMetric::MinPlddt
@@ -609,43 +614,73 @@ impl AndConjunctionState {
             Structure3dMetric::BFactor | Structure3dMetric::MaxBFactor => {
                 check_f32_domain_bounds(np, 0.5, 127.5)
             }
-            Structure3dMetric::Conformations => {
-                if let Some((lo, hi)) = np.positive_bounds_f32(1.0, 65535.0) {
-                    let lo_int = lo.ceil();
-                    let hi_int = if matches!(
-                        np,
-                        NumericPredicate::Compare {
-                            op: CompOp::Lt,
-                            val
-                        } if (*val - val.round()).abs() <= 1e-4
-                    ) {
-                        (hi - 1.0).floor()
-                    } else {
-                        hi.floor()
-                    };
-                    if lo_int > hi_int || hi_int < 1.0 {
-                        DomainVerdict::AlwaysFalse
-                    } else {
-                        self.max_conformations_allowed = self.max_conformations_allowed.min(hi_int);
-                        check_f32_domain_bounds(np, 1.0, 65535.0)
-                    }
-                } else {
-                    check_f32_domain_bounds(np, 1.0, 65535.0)
-                }
-            }
+            Structure3dMetric::Conformations => self.absorb_conformations(np),
             Structure3dMetric::Resolution => check_f32_domain_bounds(np, 0.01, 655.35),
             Structure3dMetric::HingeResidues => {
-                if !np.matches_f32(0.0) {
+                if is_positive && !np.matches_f32(0.0) {
                     self.implies_multi_conformation = true;
                 }
                 check_f32_domain_bounds(np, 0.0, 65535.0)
             }
             Structure3dMetric::HingeRmsd => {
-                if !np.matches_f32(0.0) {
+                if is_positive && !np.matches_f32(0.0) {
                     self.implies_multi_conformation = true;
                 }
                 check_f32_domain_bounds(np, 0.0, 1000.0)
             }
+        }
+    }
+
+    fn absorb_conformations(&mut self, np: &NumericPredicate<f32>) -> DomainVerdict {
+        if let Some((lo, hi)) = np.positive_bounds_f32(1.0, 65535.0) {
+            let lo_int = match np {
+                NumericPredicate::Compare {
+                    op: CompOp::Gt,
+                    val,
+                } if val.is_finite() => (val.floor() + 1.0).max(1.0),
+                NumericPredicate::Compare {
+                    op: CompOp::Ge,
+                    val,
+                } if val.is_finite() => (*val - 1e-5).ceil().max(1.0),
+                NumericPredicate::Compare {
+                    op: CompOp::Eq,
+                    val,
+                } if val.is_finite() => (*val - 1e-4).ceil().max(1.0),
+                NumericPredicate::Between {
+                    min,
+                    polarity: PredicatePolarity::Positive,
+                    ..
+                } if min.is_finite() => (*min - 1e-5).ceil().max(1.0),
+                _ => lo.ceil().max(1.0),
+            };
+            let hi_int = match np {
+                NumericPredicate::Compare {
+                    op: CompOp::Lt,
+                    val,
+                } if val.is_finite() => val.ceil() - 1.0,
+                NumericPredicate::Compare {
+                    op: CompOp::Le,
+                    val,
+                } if val.is_finite() => (*val + 1e-5).floor(),
+                NumericPredicate::Compare {
+                    op: CompOp::Eq,
+                    val,
+                } if val.is_finite() => (*val + 1e-4).floor(),
+                NumericPredicate::Between {
+                    max,
+                    polarity: PredicatePolarity::Positive,
+                    ..
+                } if max.is_finite() => (*max + 1e-5).floor(),
+                _ => hi.floor(),
+            };
+            if lo_int > hi_int || hi_int < 1.0 {
+                DomainVerdict::AlwaysFalse
+            } else {
+                self.max_conformations_allowed = self.max_conformations_allowed.min(hi_int);
+                check_f32_domain_bounds(np, 1.0, 65535.0)
+            }
+        } else {
+            check_f32_domain_bounds(np, 1.0, 65535.0)
         }
     }
 
@@ -679,106 +714,119 @@ impl AndConjunctionState {
         *min_slot <= *max_slot
     }
 
+    fn tighten_exact_float_domain(
+        &mut self,
+        metric: BiophysicsMetric,
+        np: &NumericPredicate<f32>,
+        domain_min: f32,
+        domain_max: f32,
+    ) -> DomainVerdict {
+        let idx = metric as usize;
+        if let Some(slot) = self.float_bounds.get_mut(idx) {
+            let iv = slot.get_or_insert_with(|| ExactF32Interval::full(domain_min, domain_max));
+            iv.tighten(np);
+            if iv.is_empty() {
+                return DomainVerdict::AlwaysFalse;
+            }
+        }
+        check_f32_domain_bounds(np, domain_min, domain_max)
+    }
+
     fn absorb_biophysics_1d(
         &mut self,
         metric: BiophysicsMetric,
         np: &NumericPredicate<f32>,
-        compiled: &CompiledBiophysPredicate,
+        hybrid: &CompiledBiophysHybrid,
     ) -> DomainVerdict {
+        let possible = &hybrid.possible;
         match metric {
             BiophysicsMetric::IsoelectricPoint => {
-                if !Self::tighten_u8_bin_bounds(compiled, &mut self.min_pi_q, &mut self.max_pi_q) {
+                if !Self::tighten_u8_bin_bounds(possible, &mut self.min_pi_q, &mut self.max_pi_q) {
                     return DomainVerdict::AlwaysFalse;
                 }
-                check_f32_domain_bounds(np, 2.0, 14.0)
+                self.tighten_exact_float_domain(metric, np, 0.0, 14.0)
             }
             BiophysicsMetric::Gravy => {
                 if !Self::tighten_i8_bin_bounds(
-                    compiled,
+                    possible,
                     &mut self.min_gravy_q,
                     &mut self.max_gravy_q,
                 ) {
                     return DomainVerdict::AlwaysFalse;
                 }
-                check_f32_domain_bounds(np, -4.5, 4.5)
+                self.tighten_exact_float_domain(metric, np, -4.5, 4.5)
             }
             BiophysicsMetric::MaxHydropathyWindow19 => {
                 if !Self::tighten_i8_bin_bounds(
-                    compiled,
+                    possible,
                     &mut self.min_hydro_19_q,
                     &mut self.max_hydro_19_q,
                 ) {
                     return DomainVerdict::AlwaysFalse;
                 }
-                check_f32_domain_bounds(np, -4.5, 4.5)
+                self.tighten_exact_float_domain(metric, np, -4.5, 4.5)
             }
             BiophysicsMetric::AliphaticIndex => {
-                if !Self::tighten_u8_bin_bounds(compiled, &mut self.min_ai_q, &mut self.max_ai_q) {
+                if !Self::tighten_u8_bin_bounds(possible, &mut self.min_ai_q, &mut self.max_ai_q) {
                     return DomainVerdict::AlwaysFalse;
                 }
-                check_f32_domain_bounds(np, 0.0, 390.0)
+                self.tighten_exact_float_domain(metric, np, 0.0, 390.0)
             }
             BiophysicsMetric::NetChargePh74 => {
                 if !Self::tighten_i8_bin_bounds(
-                    compiled,
+                    possible,
                     &mut self.min_charge_q,
                     &mut self.max_charge_q,
                 ) {
                     return DomainVerdict::AlwaysFalse;
                 }
-                DomainVerdict::Keep
+                // Full unclamped physiological net charge domain across `seq_len <= 65,535`.
+                self.tighten_exact_float_domain(metric, np, -66_000.0, 66_000.0)
             }
             BiophysicsMetric::CysPct => {
-                if let Some(max_q) = compiled.max_active_u8_bin() {
+                if let Some(max_q) = possible.max_active_u8_bin() {
                     self.max_cys_pct_q = self.max_cys_pct_q.min(max_q);
                 }
-                check_f32_domain_bounds(np, 0.0, 100.0)
+                self.tighten_exact_float_domain(metric, np, 0.0, 100.0)
             }
             BiophysicsMetric::AromaticPct => {
-                if let Some(max_q) = compiled.max_active_u8_bin() {
+                if let Some(max_q) = possible.max_active_u8_bin() {
                     self.max_aromatic_pct_q = self.max_aromatic_pct_q.min(max_q);
                 }
-                check_f32_domain_bounds(np, 0.0, 100.0)
+                self.tighten_exact_float_domain(metric, np, 0.0, 100.0)
             }
             BiophysicsMetric::ShannonEntropyBits => {
-                if let Some(max_q) = compiled.max_active_u8_bin() {
+                if let Some(max_q) = possible.max_active_u8_bin() {
                     self.max_entropy_q = self.max_entropy_q.min(max_q);
                 }
-                check_f32_domain_bounds(np, 0.0, 4.322)
+                self.tighten_exact_float_domain(metric, np, 0.0, 4.322)
             }
             BiophysicsMetric::CysCount => {
-                if let Some(min_q) = compiled.min_active_u8_bin() {
-                    self.min_cys_count = self.min_cys_count.max(u16::from(min_q));
-                }
-                update_residue_count_bound(np, &mut self.max_cys_count)
+                update_residue_count_bound(np, &mut self.min_cys_count, &mut self.max_cys_count)
             }
-            BiophysicsMetric::TrpTyrCount => {
-                if let Some(min_q) = compiled.min_active_u8_bin() {
-                    self.min_trp_tyr_count = self.min_trp_tyr_count.max(u16::from(min_q));
-                }
-                update_residue_count_bound(np, &mut self.max_trp_tyr_count)
-            }
+            BiophysicsMetric::TrpTyrCount => update_residue_count_bound(
+                np,
+                &mut self.min_trp_tyr_count,
+                &mut self.max_trp_tyr_count,
+            ),
             BiophysicsMetric::ProCount => {
-                if let Some(min_q) = compiled.min_active_u8_bin() {
-                    self.min_pro_count = self.min_pro_count.max(u16::from(min_q));
-                }
-                update_residue_count_bound(np, &mut self.max_pro_count)
+                update_residue_count_bound(np, &mut self.min_pro_count, &mut self.max_pro_count)
             }
             BiophysicsMetric::MolecularWeightDa => self.absorb_molecular_weight_da(np),
             BiophysicsMetric::Topology | BiophysicsMetric::LongestIdr => DomainVerdict::Keep,
             BiophysicsMetric::Uv280Extinction => {
-                if let Some(max_q) = compiled.max_active_u8_bin() {
+                if let Some(max_q) = possible.max_active_u8_bin() {
                     self.max_a280_q = self.max_a280_q.min(max_q);
                 }
-                check_f32_domain_bounds(np, 0.0, 30.0)
+                self.tighten_exact_float_domain(metric, np, 0.0, 30.0)
             }
             BiophysicsMetric::FractionChargedResidues => {
-                if let Some(max_q) = compiled.max_active_u8_bin() {
+                if let Some(max_q) = possible.max_active_u8_bin() {
                     self.max_fcr_q = self.max_fcr_q.min(max_q);
                 }
-                check_f32_domain_bounds(np, 0.0, 1.0)
+                self.tighten_exact_float_domain(metric, np, 0.0, 1.0)
             }
-            BiophysicsMetric::ProPct => check_f32_domain_bounds(np, 0.0, 100.0),
+            BiophysicsMetric::ProPct => self.tighten_exact_float_domain(metric, np, 0.0, 100.0),
         }
     }
 
@@ -965,7 +1013,7 @@ impl AndConjunctionState {
             || elec.max_charge_q.is_some_and(|hi| hi < self.min_charge_q)
             || elec.min_pi_q.is_some_and(|lo| lo > self.max_pi_q)
             || elec.max_pi_q.is_some_and(|hi| hi < self.min_pi_q);
-        let tm_forced_zero = self.tm_helices_mask == 1;
+        let tm_forced_zero = self.tm_helices_mask.is_only_zero();
         let sp_forced_false = self.has_signal_peptide_val == Some(false)
             || self.intact_n_term_val == Some(false)
             || self.seq_len_iv.hi < 35;
@@ -1131,11 +1179,10 @@ impl AndConjunctionState {
                 )));
         }
 
+        // Never leak `centroid_len_iv` into `out_len_bounds` (`seq_len`) unless `is_centroid == Some(true)`
+        // (in which case `propagate_centroid_equivalence` already unified `centroid_len_iv` into `seq_len_iv`).
         if self.seq_len_iv.lo > 0 || self.seq_len_iv.hi < u16::MAX {
             *out_len_bounds = SeqLenInterval::try_new(self.seq_len_iv.lo, self.seq_len_iv.hi);
-        } else if self.centroid_len_iv.lo > 0 || self.centroid_len_iv.hi < u16::MAX {
-            *out_len_bounds =
-                SeqLenInterval::try_new(self.centroid_len_iv.lo, self.centroid_len_iv.hi);
         }
 
         self.fuse_description_conjuncts(rewrites);

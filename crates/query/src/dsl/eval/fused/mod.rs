@@ -4,7 +4,13 @@ pub(crate) mod motif_eval;
 mod pass_scans;
 pub(crate) mod plan;
 
-use pvault_core::biophysics::CompiledBiophysPredicate;
+use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate, SoaBiophysView};
+use pvault_core::predicates::{ChargeSentinelSide, SentinelOverlap};
+use pvault_core::types::{
+    BiophysicsColumnId, TOPOLOGY_CC_SENTINEL, TOPOLOGY_IDR_SENTINEL, TOPOLOGY_TM_SENTINEL,
+    unpack_topology_cc, unpack_topology_tm,
+};
+use pvault_storage::MonotonicRunBitmap;
 use roaring::RoaringBitmap;
 
 use crate::dsl::ast::FilterExpr;
@@ -12,8 +18,11 @@ use crate::dsl::eval::context::{DslEval, DslVaultEnv};
 use crate::p3d_join::P3dJoinIndex;
 use pvault_storage::backend::VaultStorage;
 
-use self::motif_eval::{ExactMemberPass3ASpec, ExactMotifScanScope};
-use self::plan::{FusedAndPlan, collect_and_conjuncts, estimate_tier0_expr_cardinality};
+use self::motif_eval::{ExactMemberPass3ASpec, ExactMotifScanScope, Pass3ARefinementSpec};
+use self::plan::{
+    FusedAndPlan, HYBRID_FLOAT_BOUNDARY_REFINE_CAP, HYBRID_FLOAT_WIDEN_EST_CAP, OverflowPredEntry,
+    OverflowPredKind, collect_and_conjuncts, estimate_tier0_expr_cardinality,
+};
 use super::p3d_bridge::{P3dBaseGuarantee, P3dPredicateSplit};
 
 /// Execution schedule for cross-vault `.p3d` predicates within `eval_fused_and` (`INV-P3D-1D-PREFILTER-1`).
@@ -34,7 +43,9 @@ struct Pass3ExecContext<'a> {
     candidates: Option<&'a RoaringBitmap>,
     or_exclude: Option<&'a RoaringBitmap>,
     p3d_schedule: P3dPassSchedule,
-    fuse_exact_biophys: bool,
+    biophys_evaluated_in_pass12: bool,
+    widen_floats: bool,
+    active_compiled_biophys: &'a [CompiledBiophysPredicate],
 }
 
 impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
@@ -109,57 +120,57 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
 
         let (p3d_schedule, has_large_p3d) = self.choose_p3d_pass_schedule(&plan, candidates);
 
-        // Pass 0: Tier-0 Bitmaps & Hoisted Coarse LengthBucket Unions
-        if !self.run_fused_pass0(&plan, &mut running, candidates, p3d_schedule)? {
-            *precomputed_cluster_count = Some(0);
-            return Ok(RoaringBitmap::new());
-        }
-
-        if matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12)
-            && !self.run_hoisted_p3d_pass(
-                &plan,
-                &mut running,
-                candidates,
-                or_exclude,
-                precomputed_cluster_count,
-            )
+        // Pass 0: Tier-0 Bitmaps, Hoisted Coarse LengthBucket Unions, & Hoisted `.p3d` Pass
+        if !self.run_fused_pass0(&plan, &mut running, candidates, p3d_schedule)?
+            || (matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12)
+                && !self.run_hoisted_p3d_pass(
+                    &plan,
+                    &mut running,
+                    candidates,
+                    or_exclude,
+                    precomputed_cluster_count,
+                ))
         {
             *precomputed_cluster_count = Some(0);
             return Ok(RoaringBitmap::new());
         }
 
+        let Some(ran_pvovf1_sentinel_only) = self.try_run_pvovf1_sentinel_only_prefilter(
+            &plan,
+            &view,
+            &mut running,
+            candidates,
+            precomputed_cluster_count,
+        ) else {
+            *precomputed_cluster_count = Some(0);
+            return Ok(RoaringBitmap::new());
+        };
+
+        let widen_floats = self.should_widen_continuous_floats(
+            &plan,
+            running.as_ref().or(candidates),
+            view.header().num_seqs,
+            advisor.priors,
+        );
+        let active_compiled = plan.active_compiled_biophys(widen_floats, ran_pvovf1_sentinel_only);
+
         let skip_pass12_for_centroid_motif =
             running.is_none() && candidates.is_none() && plan.is_pure_centroid_motif_scan();
-        let fuse_exact_biophys = skip_pass12_for_centroid_motif
-            || plan.can_fuse_exact_biophys_with_pass1_or_pass2(has_large_p3d);
+        let biophys_evaluated_in_pass12 = !skip_pass12_for_centroid_motif
+            && plan.can_fuse_exact_biophys_with_pass1_or_pass2(has_large_p3d);
 
-        if !skip_pass12_for_centroid_motif {
-            if fuse_exact_biophys || plan.can_fuse_cluster_and_seq_dir() {
-                if !self.run_fused_pass1_and_pass2_pipelined(
-                    &plan,
-                    &mut running,
-                    candidates,
-                    fuse_exact_biophys,
-                    precomputed_cluster_count,
-                )? {
-                    *precomputed_cluster_count = Some(0);
-                    return Ok(RoaringBitmap::new());
-                }
-            } else {
-                if !self.run_fused_pass1_clusters(
-                    &plan,
-                    &mut running,
-                    candidates,
-                    precomputed_cluster_count,
-                )? {
-                    *precomputed_cluster_count = Some(0);
-                    return Ok(RoaringBitmap::new());
-                }
-                if !self.run_fused_pass2_seq_dir(&plan, &mut running, candidates)? {
-                    *precomputed_cluster_count = Some(0);
-                    return Ok(RoaringBitmap::new());
-                }
-            }
+        if !skip_pass12_for_centroid_motif
+            && !self.run_fused_pass12_stage(
+                &plan,
+                &active_compiled,
+                &mut running,
+                candidates,
+                biophys_evaluated_in_pass12,
+                precomputed_cluster_count,
+            )?
+        {
+            *precomputed_cluster_count = Some(0);
+            return Ok(RoaringBitmap::new());
         }
 
         if !self.run_fused_pass3_remaining(
@@ -169,7 +180,9 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 candidates,
                 or_exclude,
                 p3d_schedule,
-                fuse_exact_biophys,
+                biophys_evaluated_in_pass12,
+                widen_floats,
+                active_compiled_biophys: &active_compiled,
             },
             precomputed_cluster_count,
         )? {
@@ -180,6 +193,133 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         Ok(running
             .or_else(|| candidates.cloned())
             .unwrap_or_else(|| self.full_universe_bitmap()))
+    }
+
+    fn run_fused_pass12_stage(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        active_compiled: &[CompiledBiophysPredicate],
+        running: &mut Option<RoaringBitmap>,
+        candidates: Option<&RoaringBitmap>,
+        biophys_evaluated_in_pass12: bool,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> anyhow::Result<bool> {
+        if biophys_evaluated_in_pass12 || plan.can_fuse_cluster_and_seq_dir() {
+            if !self.run_fused_pass1_and_pass2_pipelined(
+                plan,
+                active_compiled,
+                running,
+                candidates,
+                biophys_evaluated_in_pass12,
+                precomputed_cluster_count,
+            )? {
+                return Ok(false);
+            }
+        } else {
+            if !self.run_fused_pass1_clusters(
+                plan,
+                running,
+                candidates,
+                precomputed_cluster_count,
+            )? {
+                return Ok(false);
+            }
+            if !self.run_fused_pass2_seq_dir(plan, running, candidates)? {
+                return Ok(false);
+            }
+        }
+        if biophys_evaluated_in_pass12
+            && plan.has_pvovf1_mixed_post_scan()
+            && let Some(soa) = self.reader().index_view().soa_biophys()
+        {
+            let bm = running.get_or_insert_with(|| {
+                candidates
+                    .cloned()
+                    .unwrap_or_else(|| self.full_universe_bitmap())
+            });
+            if !refine_mixed_pvovf1_bitmap(
+                bm,
+                &soa,
+                &plan.overflow_entries,
+                precomputed_cluster_count,
+            ) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn should_widen_continuous_floats(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        current_cands: Option<&RoaringBitmap>,
+        raw_num_seqs: u64,
+        priors: pvault_core::column_stats::VaultShapePriors,
+    ) -> bool {
+        if plan.float_boundary_specs.is_empty() {
+            return false;
+        }
+        if plan.has_narrow_float_boundary() {
+            return true;
+        }
+        let universe_seqs = self.effective_universe_seqs(raw_num_seqs);
+        let cand_est = current_cands.map_or(universe_seqs, RoaringBitmap::len);
+        if cand_est <= HYBRID_FLOAT_BOUNDARY_REFINE_CAP {
+            return true;
+        }
+        let est_pm = plan
+            .est_fused_1d_survival_permille_with_priors(self.reader().column_stats(), priors)
+            .unwrap_or(1000);
+        let est_post_1d = cand_est.saturating_mul(u64::from(est_pm)) / 1000;
+        est_post_1d <= HYBRID_FLOAT_WIDEN_EST_CAP
+    }
+
+    fn try_run_pvovf1_sentinel_only_prefilter(
+        &self,
+        plan: &FusedAndPlan<'_>,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        running: &mut Option<RoaringBitmap>,
+        initial_candidates: Option<&RoaringBitmap>,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> Option<bool> {
+        if !plan.has_pvovf1_sentinel_only() {
+            return Some(false);
+        }
+        let Some(ovf) = view.soa_biophys().and_then(|s| s.overflow()) else {
+            return Some(false);
+        };
+        self.apply_pvovf1_sentinel_only_scans(
+            &plan.overflow_entries,
+            &ovf,
+            running,
+            initial_candidates,
+            precomputed_cluster_count,
+        )
+        .then_some(true)
+    }
+
+    fn apply_pvovf1_sentinel_only_scans(
+        &self,
+        entries: &[OverflowPredEntry<'_>],
+        ovf: &pvault_core::biophysics::BiophysOverflowView<'_>,
+        running: &mut Option<RoaringBitmap>,
+        initial_candidates: Option<&RoaringBitmap>,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> bool {
+        let umask = self.universe_mask();
+        for entry in entries {
+            if entry.overlap != SentinelOverlap::SentinelOnly {
+                continue;
+            }
+            let cand = running.as_ref().or(initial_candidates);
+            let matched = eval_pvovf1_sentinel_only_entry(entry, ovf, cand, umask);
+            if matched.is_empty() {
+                return false;
+            }
+            *precomputed_cluster_count = None;
+            *running = Some(matched);
+        }
+        true
     }
 
     fn run_hoisted_p3d_pass(
@@ -471,7 +611,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             return true;
         };
         let hoisted_p3d = matches!(ctx.p3d_schedule, P3dPassSchedule::HoistBeforePass12);
-        if !plan.has_pass3_remaining_work(hoisted_p3d, ctx.fuse_exact_biophys) {
+        if !plan.has_pass3_remaining_work(hoisted_p3d, ctx.biophys_evaluated_in_pass12) {
             return true;
         }
         if let Some(cur) = running.as_mut() {
@@ -520,7 +660,6 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         }
         let candidates = ctx.candidates;
         let p3d_schedule = ctx.p3d_schedule;
-        let fuse_exact_biophys = ctx.fuse_exact_biophys;
 
         if !self.eval_expr_list_into_running(
             &plan.deferred_post_1d_exprs,
@@ -541,7 +680,8 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 return Ok(false);
             }
             let guarantee = if running.is_some()
-                && (matches!(p3d_schedule, P3dPassSchedule::SeedAccInPass0ThenDefer)
+                && ((matches!(p3d_schedule, P3dPassSchedule::SeedAccInPass0ThenDefer)
+                    && plan.implies_has_3d())
                     || plan.has_3d_with_ensemble)
             {
                 P3dBaseGuarantee::KnownAccMatchesSubset
@@ -581,8 +721,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         self.run_fused_pass3a_exact_and_constellations(
             plan,
             running,
-            candidates,
-            fuse_exact_biophys,
+            ctx,
             precomputed_cluster_count,
         )
     }
@@ -591,32 +730,56 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         &self,
         plan: &FusedAndPlan<'_>,
         running: &mut Option<RoaringBitmap>,
-        candidates: Option<&RoaringBitmap>,
-        fuse_exact_biophys: bool,
+        ctx: Pass3ExecContext<'_>,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<bool> {
+        let candidates = ctx.candidates;
         let (rem_compiled_biophys, rem_termini_filter): (
             &[CompiledBiophysPredicate],
             crate::reader::TerminiScanFilter,
-        ) = if fuse_exact_biophys {
+        ) = if ctx.biophys_evaluated_in_pass12 {
             (&[], crate::reader::TerminiScanFilter::FULL)
         } else {
-            (&plan.compiled_exact_biophys, plan.termini_filter)
+            (ctx.active_compiled_biophys, plan.termini_filter)
         };
-        if !rem_compiled_biophys.is_empty()
+        let mixed_pvovf1_entries: &[OverflowPredEntry<'_>] =
+            if !ctx.biophys_evaluated_in_pass12 && plan.has_pvovf1_mixed_post_scan() {
+                &plan.overflow_entries
+            } else {
+                &[]
+            };
+        let float_boundary_specs = if ctx.widen_floats {
+            plan.float_boundary_specs.as_slice()
+        } else {
+            &[]
+        };
+        let legacy_biophys_sentinels: &[OverflowPredEntry<'_>] =
+            if plan.has_legacy_biophys_sentinels() {
+                &plan.overflow_entries
+            } else {
+                &[]
+            };
+        let refinement = Pass3ARefinementSpec {
+            mixed_pvovf1_entries,
+            float_boundary_specs,
+            legacy_biophys_sentinels,
+        };
+        let has_core_pass3a_work = !rem_compiled_biophys.is_empty()
             || rem_termini_filter.is_active()
             || !plan.exact_motif_preds.is_empty()
             || !plan.terminal_biophys_preds.is_empty()
             || !plan.tm_helices_preds.is_empty()
             || !plan.coiled_coils_preds.is_empty()
-            || !plan.longest_idr_preds.is_empty()
-        {
-            *precomputed_cluster_count = None;
+            || !plan.longest_idr_preds.is_empty();
+        if has_core_pass3a_work || !refinement.is_empty() {
+            if has_core_pass3a_work {
+                *precomputed_cluster_count = None;
+            }
             let cand = running.as_ref().or(candidates);
             if cand.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
             }
-            let known_p3d_subset = (plan.has_3d_with_ensemble || !plan.p3d_preds.is_empty())
+            let known_p3d_subset = plan.implies_has_3d()
                 && !self.is_coindexed_p3d()
                 && self.requires_p3d_join_sidecar()
                 && self
@@ -627,7 +790,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 only_centroids: plan.only_centroids(),
                 known_p3d_subset,
             };
-            let next = self.eval_exact_member_biophysics_and_motifs(
+            let next = self.eval_exact_member_biophysics_and_motifs_with_refinement(
                 cand,
                 ExactMemberPass3ASpec {
                     compiled_biophys: rem_compiled_biophys,
@@ -639,6 +802,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     longest_idr_preds: &plan.longest_idr_preds,
                     scope,
                 },
+                refinement,
                 precomputed_cluster_count,
             )?;
             if next.is_empty() {
@@ -670,4 +834,290 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         }
         Ok(true)
     }
+}
+
+fn scan_ovf_pairs<V: Copy>(
+    ids: &[u32],
+    vals: &[V],
+    cand: Option<&RoaringBitmap>,
+    umask: Option<&RoaringBitmap>,
+    mut matches: impl FnMut(V) -> bool,
+) -> RoaringBitmap {
+    let mut out = MonotonicRunBitmap::new();
+    for (&raw_id, &val) in ids.iter().zip(vals.iter()) {
+        if cand.is_some_and(|c| !c.contains(raw_id)) || umask.is_some_and(|u| !u.contains(raw_id)) {
+            continue;
+        }
+        if matches(val) {
+            out.push_monotonic(raw_id);
+        }
+    }
+    out.into_bitmap()
+}
+
+fn eval_pvovf1_sentinel_only_entry(
+    entry: &OverflowPredEntry<'_>,
+    ovf: &pvault_core::biophysics::BiophysOverflowView<'_>,
+    cand: Option<&RoaringBitmap>,
+    umask: Option<&RoaringBitmap>,
+) -> RoaringBitmap {
+    match &entry.kind {
+        OverflowPredKind::Biophys { metric, pred, .. } => match metric {
+            BiophysicsMetric::CysCount => {
+                let (ids, vals) = ovf.cys_entries();
+                scan_ovf_pairs(ids, vals, cand, umask, |v| pred.matches_f32(f32::from(v)))
+            }
+            BiophysicsMetric::ProCount => {
+                let (ids, vals) = ovf.pro_entries();
+                scan_ovf_pairs(ids, vals, cand, umask, |v| pred.matches_f32(f32::from(v)))
+            }
+            BiophysicsMetric::TrpTyrCount => {
+                let (ids, vals) = ovf.trp_tyr_entries();
+                scan_ovf_pairs(ids, vals, cand, umask, |v| pred.matches_f32(f32::from(v)))
+            }
+            BiophysicsMetric::Uv280Extinction => {
+                let (ids, vals) = ovf.a280_x100_entries();
+                scan_ovf_pairs(ids, vals, cand, umask, |v| {
+                    pred.matches_f32(f32::from(v) / 100.0)
+                })
+            }
+            BiophysicsMetric::NetChargePh74 => {
+                let (ids, vals) = ovf.charge_x10_entries();
+                scan_ovf_pairs(ids, vals, cand, umask, |v| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "|charge_x10| <= 660_000 < 2^24 is exactly representable in f32"
+                    )]
+                    let val_f = (v as f32) / 10.0;
+                    pred.matches_f32(val_f)
+                })
+            }
+            BiophysicsMetric::MolecularWeightDa => {
+                let (ids, vals) = ovf.mw_da_entries();
+                scan_ovf_pairs(ids, vals, cand, umask, |v| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "exact_mw_da <= 12.2M < 2^24 is exactly representable in f32"
+                    )]
+                    let val_f = v as f32;
+                    pred.matches_f32(val_f)
+                })
+            }
+            _ => RoaringBitmap::new(),
+        },
+        OverflowPredKind::TmHelices(np) => {
+            let (ids, vals) = ovf.tm_helices_entries();
+            scan_ovf_pairs(ids, vals, cand, umask, |v| np.matches_ord(v))
+        }
+        OverflowPredKind::CoiledCoils(np) => {
+            let (ids, vals) = ovf.coiled_coils_entries();
+            scan_ovf_pairs(ids, vals, cand, umask, |v| np.matches_ord(v))
+        }
+        OverflowPredKind::LongestIdr(np) => {
+            let (ids, vals) = ovf.longest_idr_entries();
+            scan_ovf_pairs(ids, vals, cand, umask, |v| np.matches_ord(v))
+        }
+    }
+}
+
+#[inline]
+fn charge_hits_sentinel(charge_q_biased: u8, side: ChargeSentinelSide) -> bool {
+    // `SoaBiophysView` stores signed `NetChargePh74` bytes XOR'd with `0x80` (`-127 => 1`, `+127 => 255`).
+    match side {
+        ChargeSentinelSide::Neither => false,
+        ChargeSentinelSide::NegOnly => charge_q_biased <= 1,
+        ChargeSentinelSide::PosOnly => charge_q_biased == u8::MAX,
+        ChargeSentinelSide::Both => charge_q_biased <= 1 || charge_q_biased == u8::MAX,
+    }
+}
+
+fn refine_ovf_column_adaptive<V: Copy>(
+    running: &mut RoaringBitmap,
+    ids: &[u32],
+    vals: &[V],
+    mut is_sentinel: impl FnMut(u32) -> bool,
+    mut matches: impl FnMut(V) -> bool,
+) -> bool {
+    let mut removed_any = false;
+    if (ids.len() as u64) <= running.len() {
+        for (&raw_id, &val) in ids.iter().zip(vals.iter()) {
+            if running.contains(raw_id) && !matches(val) {
+                running.remove(raw_id);
+                removed_any = true;
+            }
+        }
+    } else {
+        let mut to_remove = Vec::new();
+        for raw_id in running.iter() {
+            if !is_sentinel(raw_id) {
+                continue;
+            }
+            if let Ok(pos) = ids.binary_search(&raw_id)
+                && !matches(vals[pos])
+            {
+                to_remove.push(raw_id);
+            }
+        }
+        if !to_remove.is_empty() {
+            for raw_id in to_remove {
+                running.remove(raw_id);
+            }
+            removed_any = true;
+        }
+    }
+    removed_any
+}
+
+fn refine_single_mixed_pvovf1_biophys(
+    running: &mut RoaringBitmap,
+    soa: &SoaBiophysView<'_>,
+    ovf: &pvault_core::biophysics::BiophysOverflowView<'_>,
+    metric: BiophysicsMetric,
+    pred: &crate::dsl::ast::NumericPredicate<f32>,
+    charge_side: ChargeSentinelSide,
+) -> bool {
+    match metric {
+        BiophysicsMetric::CysCount => {
+            let col = soa.column(BiophysicsColumnId::CysCount);
+            let (ids, vals) = ovf.cys_entries();
+            refine_ovf_column_adaptive(
+                running,
+                ids,
+                vals,
+                |id| col.get(id as usize).copied() == Some(u8::MAX),
+                |v| pred.matches_f32(f32::from(v)),
+            )
+        }
+        BiophysicsMetric::ProCount => {
+            let col = soa.column(BiophysicsColumnId::ProCount);
+            let (ids, vals) = ovf.pro_entries();
+            refine_ovf_column_adaptive(
+                running,
+                ids,
+                vals,
+                |id| col.get(id as usize).copied() == Some(u8::MAX),
+                |v| pred.matches_f32(f32::from(v)),
+            )
+        }
+        BiophysicsMetric::TrpTyrCount => {
+            let col = soa.column(BiophysicsColumnId::TrpTyrCount);
+            let (ids, vals) = ovf.trp_tyr_entries();
+            refine_ovf_column_adaptive(
+                running,
+                ids,
+                vals,
+                |id| col.get(id as usize).copied() == Some(u8::MAX),
+                |v| pred.matches_f32(f32::from(v)),
+            )
+        }
+        BiophysicsMetric::Uv280Extinction => {
+            let col = soa.column(BiophysicsColumnId::Uv280Extinction);
+            let (ids, vals) = ovf.a280_x100_entries();
+            refine_ovf_column_adaptive(
+                running,
+                ids,
+                vals,
+                |id| col.get(id as usize).copied() == Some(u8::MAX),
+                |v| pred.matches_f32(f32::from(v) / 100.0),
+            )
+        }
+        BiophysicsMetric::NetChargePh74 => {
+            let col = soa.column(BiophysicsColumnId::NetChargePh74);
+            let (ids, vals) = ovf.charge_x10_entries();
+            refine_ovf_column_adaptive(
+                running,
+                ids,
+                vals,
+                |id| {
+                    col.get(id as usize)
+                        .is_some_and(|&b| charge_hits_sentinel(b, charge_side))
+                },
+                |v| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "|charge_x10| <= 660_000 < 2^24 is exactly representable in f32"
+                    )]
+                    let val_f = (v as f32) / 10.0;
+                    pred.matches_f32(val_f)
+                },
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Adaptive `min(|R|, |O|)` RAM refinement for `PVOVF1` `Mixed` sentinel entries (`0` `.pvpack` I/O).
+/// Unconditionally clears `*precomputed_cluster_count` whenever any sequence is removed.
+pub(super) fn refine_mixed_pvovf1_bitmap(
+    running: &mut RoaringBitmap,
+    soa: &SoaBiophysView<'_>,
+    entries: &[OverflowPredEntry<'_>],
+    precomputed_cluster_count: &mut Option<u64>,
+) -> bool {
+    let Some(ovf) = soa.overflow() else {
+        return !running.is_empty();
+    };
+    let mut removed_any = false;
+    for entry in entries {
+        if entry.overlap != SentinelOverlap::Mixed || entry.resolved_inline_in_soa_with_pvovf1 {
+            continue;
+        }
+        let col_removed = match &entry.kind {
+            OverflowPredKind::Biophys {
+                metric,
+                pred,
+                charge_side,
+            } => {
+                refine_single_mixed_pvovf1_biophys(running, soa, &ovf, *metric, pred, *charge_side)
+            }
+            OverflowPredKind::TmHelices(np) => {
+                let col = soa.column(BiophysicsColumnId::Topology);
+                let (ids, vals) = ovf.tm_helices_entries();
+                refine_ovf_column_adaptive(
+                    running,
+                    ids,
+                    vals,
+                    |id| {
+                        col.get(id as usize)
+                            .is_some_and(|&b| unpack_topology_tm(b) == TOPOLOGY_TM_SENTINEL)
+                    },
+                    |v| np.matches_ord(v),
+                )
+            }
+            OverflowPredKind::CoiledCoils(np) => {
+                let col = soa.column(BiophysicsColumnId::Topology);
+                let (ids, vals) = ovf.coiled_coils_entries();
+                refine_ovf_column_adaptive(
+                    running,
+                    ids,
+                    vals,
+                    |id| {
+                        col.get(id as usize)
+                            .is_some_and(|&b| unpack_topology_cc(b) == TOPOLOGY_CC_SENTINEL)
+                    },
+                    |v| np.matches_ord(v),
+                )
+            }
+            OverflowPredKind::LongestIdr(np) => {
+                let col = soa.column(BiophysicsColumnId::LongestIdr);
+                let (ids, vals) = ovf.longest_idr_entries();
+                refine_ovf_column_adaptive(
+                    running,
+                    ids,
+                    vals,
+                    |id| col.get(id as usize).copied() == Some(TOPOLOGY_IDR_SENTINEL),
+                    |v| np.matches_ord(v),
+                )
+            }
+        };
+        removed_any |= col_removed;
+        if running.is_empty() {
+            *precomputed_cluster_count = None;
+            return false;
+        }
+    }
+    if removed_any {
+        *precomputed_cluster_count = None;
+    }
+    !running.is_empty()
 }

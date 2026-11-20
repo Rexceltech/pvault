@@ -1680,8 +1680,11 @@ impl MetadataIndex {
         tax_id
     }
 
+    /// Returns the canonical organism name at dictionary `rank_idx` in $O(1)$ zero-copy time
+    /// directly from Section 4's `tax_organism_names` CSR dictionary (`INV-DSL-SPECIES-LINEAR-9`).
     #[inline]
-    pub(in crate::metadata) fn tax_organism_name_by_rank(&self, rank_idx: usize) -> Option<&str> {
+    #[must_use]
+    pub fn tax_organism_name_by_rank(&self, rank_idx: usize) -> Option<&str> {
         let org = self
             .data
             .tax

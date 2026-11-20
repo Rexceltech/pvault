@@ -372,3 +372,150 @@ fn test_or_to_in_and_interval_coalescing() {
     let bio_excl_plan = optimize_filter_expr(&bio_excl);
     assert!(matches!(bio_excl_plan.expr, FilterExpr::Or(ref b) if b.len() == 2));
 }
+
+#[test]
+fn test_wave2_lane2a_optimizer_correctness_regressions() {
+    // 1. P0-4: `NOT (centroid_len < 200) AND len < 190` must NOT leak centroid_len into seq_len!
+    let p0_4 = FilterExpr::parse("NOT (centroid_len < 200) AND len < 190").expect("parse P0-4");
+    let p0_4_plan = optimize_filter_expr(&p0_4);
+    assert!(!p0_4_plan.short_circuited_empty);
+    assert_eq!(
+        p0_4_plan.inferred_len_bounds,
+        SeqLenInterval::try_new(0, 189)
+    );
+
+    let p0_4_between =
+        FilterExpr::parse("NOT (centroid_len < 200) AND len BETWEEN 100 AND 400").expect("parse");
+    let p0_4_between_plan = optimize_filter_expr(&p0_4_between);
+    assert!(!p0_4_between_plan.short_circuited_empty);
+    assert_eq!(
+        p0_4_between_plan.inferred_len_bounds,
+        SeqLenInterval::try_new(100, 400)
+    );
+
+    // 2. P1-7: Full u8 (`0..=255`) domain for `tm_helices` and `coiled_coils`.
+    for q in [
+        "tm_helices >= 65",
+        "coiled_coils >= 65",
+        "tm_helices = 200",
+        "coiled_coils = 100",
+    ] {
+        let plan = optimize_filter_expr(&FilterExpr::parse(q).expect(q));
+        assert!(
+            !plan.short_circuited_empty,
+            "'{q}' must not statically fold to Empty"
+        );
+    }
+    for q in ["tm_helices <= 64", "coiled_coils <= 64"] {
+        let plan = optimize_filter_expr(&FilterExpr::parse(q).expect(q));
+        assert_ne!(
+            plan.expr,
+            FilterExpr::All,
+            "'{q}' must not elide to All under 0..=255 domain"
+        );
+    }
+    assert_eq!(
+        optimize_filter_expr(&FilterExpr::parse("tm_helices >= 0").expect("parse")).expr,
+        FilterExpr::All
+    );
+    assert_eq!(
+        optimize_filter_expr(
+            &FilterExpr::parse("tm_helices >= 200 AND tm_helices <= 150").expect("parse")
+        )
+        .expr,
+        FilterExpr::Empty
+    );
+
+    // 3. P1-8: `conformations < 1.00005` matches `1` (must NOT fold to Empty), whereas `< 1` folds to Empty.
+    let conf_lt_frac = FilterExpr::Pred(FieldPredicate::Structure3d {
+        metric: crate::dsl::ast::Structure3dMetric::Conformations,
+        pred: NumericPredicate::Compare {
+            op: CompOp::Lt,
+            val: 1.00005,
+        },
+    });
+    let conf_ok = optimize_filter_expr(&conf_lt_frac);
+    assert!(!conf_ok.short_circuited_empty);
+    let conf_empty = optimize_filter_expr(&FilterExpr::parse("conformations < 1").expect("p"));
+    assert!(conf_empty.short_circuited_empty);
+    let conf_hinge_contra = optimize_filter_expr(&FilterExpr::And(vec![
+        conf_lt_frac,
+        FilterExpr::parse("hinge_residues > 0").expect("p"),
+    ]));
+    assert!(conf_hinge_contra.short_circuited_empty);
+}
+
+#[test]
+fn test_wave2_lane2a_optimizer_overflow_float_null_scope_and_option_a() {
+    // 4. P0-6 & P1-2: Unclamped overflow ranges and off-grid / sub-bin continuous floats stay satisfiable.
+    for q in [
+        "mw > 655350",
+        "mw >= 700000",
+        "cys > 255",
+        "pro > 255",
+        "trp_tyr > 255",
+        "charge > 63.5",
+        "charge < -63.5",
+        "a280 > 5.10",
+        "pi = 5.02",
+        "pi = 1.5",
+        "gravy > 0.0 AND gravy < 0.02",
+    ] {
+        let plan = optimize_filter_expr(&FilterExpr::parse(q).expect(q));
+        assert!(
+            !plan.short_circuited_empty,
+            "'{q}' must remain satisfiable, got {:?}",
+            plan.expr
+        );
+    }
+    for contra in [
+        "gravy > 1.0 AND gravy < 0.5",
+        "pi = 5.0 AND pi = 6.0",
+        "cys >= 300 AND cys <= 280",
+    ] {
+        let plan = optimize_filter_expr(&FilterExpr::parse(contra).expect(contra));
+        assert!(
+            plan.short_circuited_empty,
+            "'{contra}' should fold to Empty"
+        );
+    }
+
+    // 5. P1-3: Null-aware `tax_id_iv` keeps `tax_id NOT BETWEEN 1 AND 4294967294` satisfiable.
+    assert!(
+        !optimize_filter_expr(
+            &FilterExpr::parse("tax_id NOT BETWEEN 1 AND 4294967294").expect("p")
+        )
+        .short_circuited_empty
+    );
+
+    // 6. P2-6: `NOT (arch = 'A~B')` must stay `FilterExpr::Not`, not rewrite to `arch != 'A~B'`.
+    let not_arch = optimize_filter_expr(&FilterExpr::parse("NOT (arch = 'A~B')").expect("p"));
+    assert!(matches!(not_arch.expr, FilterExpr::Not(_)));
+
+    // 7. P2-6 OR-factoring opacity for scope-changing operators (`Chain`).
+    let scope_or = FilterExpr::parse(
+        "(tax_id = 9606 AND chain(plddt >= 90)) OR (tax_id = 9606 AND chain(plddt <= 50))",
+    )
+    .expect("parse scope or");
+    let scope_opt = optimize_filter_expr(&scope_or);
+    assert!(matches!(scope_opt.expr, FilterExpr::Or(_)));
+
+    // 8. Lane 2B Option A alignment: bare negated `.p3d`/`triad` predicates do NOT contradict `has_3d = false`.
+    for q in [
+        "has_3d = false AND cofactor != 'ZN'",
+        "has_3d = false AND source != 'pdb'",
+        "has_3d = false AND plddt != 90",
+        "has_3d = false AND triad != 'S-H:2.5..5.5'",
+        "has_3d = false AND hinge_residues != 0",
+    ] {
+        let plan = optimize_filter_expr(&FilterExpr::parse(q).expect(q));
+        assert!(
+            !plan.short_circuited_empty,
+            "Option A negated .p3d query '{q}' must not contradict has_3d = false"
+        );
+    }
+    assert!(
+        optimize_filter_expr(&FilterExpr::parse("has_3d = false AND cofactor = 'ZN'").expect("p"))
+            .short_circuited_empty
+    );
+}

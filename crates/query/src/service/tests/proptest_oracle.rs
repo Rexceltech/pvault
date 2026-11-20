@@ -163,13 +163,21 @@ impl OracleFixture {
     }
 }
 
-fn eval_field_predicate_row(pred: &FieldPredicate, row: &OracleRow) -> bool {
+fn eval_field_predicate_row(
+    pred: &FieldPredicate,
+    row: &OracleRow,
+    use_exact_continuous_floats: bool,
+) -> bool {
     let d = &row.dto;
     match pred {
-        FieldPredicate::TaxId(p) => d
-            .tax_id
-            .and_then(TaxId::new)
-            .is_some_and(|t| p.matches_ord(t)),
+        FieldPredicate::TaxId(p) => {
+            let (pos_p, is_neg) = p.split_negation();
+            let pos = d
+                .tax_id
+                .and_then(TaxId::new)
+                .is_some_and(|t| pos_p.matches_ord(t));
+            if is_neg { !pos } else { pos }
+        }
         FieldPredicate::ClusterId(p) => {
             ClusterId::new(d.cluster_id).is_some_and(|c| p.matches_ord(c))
         }
@@ -184,15 +192,28 @@ fn eval_field_predicate_row(pred: &FieldPredicate, row: &OracleRow) -> bool {
         FieldPredicate::LongestIdr(p) => p.matches_ord(row.exact_longest_idr),
         FieldPredicate::TmHelices(p) => p.matches_ord(d.biophysics.tm_helices),
         FieldPredicate::CoiledCoils(p) => p.matches_ord(d.biophysics.coiled_coils),
-        FieldPredicate::Biophysics1d { metric, pred } => pred
-            .compile_biophys_predicate(*metric)
-            .evaluate_member(&row.raw_biophys, d.seq_len, row.mean_mass_q),
+        FieldPredicate::Biophysics1d { metric, pred } => {
+            if use_exact_continuous_floats
+                && pvault_core::predicates::is_continuous_float_metric(*metric)
+            {
+                d.biophysics
+                    .metric_value(*metric)
+                    .is_some_and(|v| pred.matches_f32(v))
+            } else {
+                pred.compile_biophys_predicate(*metric).evaluate_member(
+                    &row.raw_biophys,
+                    d.seq_len,
+                    row.mean_mass_q,
+                )
+            }
+        }
         other => unreachable!("unsupported predicate in Wave 1 oracle: {other:?}"),
     }
 }
 
 /// Brute-force row-by-row reference evaluator for `FilterExpr` with zero optimizer rewrites.
 fn eval_expr_row_oracle(expr: &FilterExpr, rows: &[OracleRow]) -> RoaringBitmap {
+    let use_exact_continuous_floats = rows.len() <= 16_384;
     let mut out = RoaringBitmap::new();
     match expr {
         FilterExpr::All => {
@@ -208,7 +229,7 @@ fn eval_expr_row_oracle(expr: &FilterExpr, rows: &[OracleRow]) -> RoaringBitmap 
         }
         FilterExpr::Pred(p) => {
             for r in rows {
-                if eval_field_predicate_row(p, r) {
+                if eval_field_predicate_row(p, r, use_exact_continuous_floats) {
                     out.insert(r.dto.seq_id);
                 }
             }
@@ -1437,10 +1458,14 @@ impl TerminiOracleFixture {
 
 fn eval_termini_pred_row(pred: &FieldPredicate, row: &TerminiOracleRow) -> bool {
     match pred {
-        FieldPredicate::TaxId(p) => row
-            .tax_id
-            .and_then(TaxId::new)
-            .is_some_and(|t| p.matches_ord(t)),
+        FieldPredicate::TaxId(p) => {
+            let (pos_p, is_neg) = p.split_negation();
+            let pos = row
+                .tax_id
+                .and_then(TaxId::new)
+                .is_some_and(|t| pos_p.matches_ord(t));
+            if is_neg { !pos } else { pos }
+        }
         FieldPredicate::ClusterId(p) => {
             ClusterId::new(row.cluster_id).is_some_and(|c| p.matches_ord(c))
         }
@@ -1456,9 +1481,19 @@ fn eval_termini_pred_row(pred: &FieldPredicate, row: &TerminiOracleRow) -> bool 
         FieldPredicate::TmHelices(np) => np.matches_ord(row.exact_biophys.tm_helices),
         FieldPredicate::CoiledCoils(np) => np.matches_ord(row.exact_biophys.coiled_coils),
         FieldPredicate::LongestIdr(np) => np.matches_ord(u16::from(row.exact_biophys.longest_idr)),
-        FieldPredicate::Biophysics1d { metric, pred } => pred
-            .compile_biophys_predicate(*metric)
-            .evaluate_member(&row.raw_biophys, row.seq_len, row.mean_mass_q),
+        FieldPredicate::Biophysics1d { metric, pred } => {
+            if pvault_core::predicates::is_continuous_float_metric(*metric) {
+                row.exact_biophys
+                    .metric_value(*metric)
+                    .is_some_and(|v| pred.matches_f32(v))
+            } else {
+                pred.compile_biophys_predicate(*metric).evaluate_member(
+                    &row.raw_biophys,
+                    row.seq_len,
+                    row.mean_mass_q,
+                )
+            }
+        }
         FieldPredicate::TerminalBiophysics(tp) => {
             tp.matches_residues_with_termini(&row.residues, row.termini)
         }

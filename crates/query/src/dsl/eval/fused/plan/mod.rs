@@ -1,7 +1,7 @@
 //! Cost-based conjunction planner and predicate classification (`pvault_query::dsl::eval::fused::plan`).
 
 mod advisor;
-mod bands_and_bounds;
+pub(crate) mod bands_and_bounds;
 
 #[cfg(test)]
 mod tests;
@@ -13,7 +13,7 @@ pub(crate) use advisor::{
 pub(crate) use bands_and_bounds::SYNTHETIC_MOTIF_SOA_MAX_SURVIVAL_PERMILLE;
 pub(crate) use bands_and_bounds::{
     TopologyBoundContext, compile_biophys_and_motif_bounds_with_len, is_complement_tier0_expr,
-    numeric_pred_matches_u16_interval, numeric_pred_matches_u32_interval,
+    numeric_pred_matches_u16_interval, numeric_pred_matches_u32_interval, p3d_pred_implies_has_3d,
 };
 
 use crate::prosite::PrositePattern;
@@ -21,6 +21,7 @@ use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, TerminusKind, TopologyComponentMask,
 };
 use pvault_core::column_stats::{VaultColumnStats, VaultShapePriors};
+use pvault_core::predicates::{ChargeSentinelSide, SentinelOverlap, is_continuous_float_metric};
 use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry, SeqLenInterval};
 use pvault_storage::format::PinnedIndexView;
 
@@ -29,10 +30,76 @@ use self::bands_and_bounds::{
     longest_idr_sentinel_status,
 };
 use crate::dsl::ast::{
-    CompOp, ConformationFilter, DiscreteBounds, EvalCostTier, FieldPredicate, FilterExpr,
-    NumericPredicate, PredicatePolarity, StringMatchPredicate, TerminalWindowPredicate,
+    ConformationFilter, DiscreteBounds, EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate,
+    PredicatePolarity, StringMatchPredicate, TerminalWindowPredicate,
 };
 use crate::reader::{ClusterMetaBounds, MemberSimilarityBounds, TerminiScanFilter};
+
+/// Candidate cap below which broad continuous-float boundary bins trigger exact Pass 3A refinement
+/// (above this cap, broad ranges fall back to the zero-I/O `quantized` LUT; narrow sub-bin / exact
+/// `=` predicates always refine via Pass 3A subject to `enforce_exact_motif_candidate_budget`).
+pub(crate) const HYBRID_FLOAT_BOUNDARY_REFINE_CAP: u64 = 16_384;
+
+/// Estimated post-1D survivor ceiling below which Pass 1/2 widens broad continuous-float `SoA`
+/// scans from `quantized` to `possible` so Pass 3A can verify exact boundary bins.
+pub(crate) const HYBRID_FLOAT_WIDEN_EST_CAP: u64 = 65_536;
+
+/// Kind of saturation-sentinel predicate tracked for `PVOVF1` RAM evaluation or pre-`PVOVF1`
+/// `.pvpack` fallback (`INV-OVF-MW-SENTINEL-COMPLETENESS-3`).
+#[derive(Clone, Debug)]
+pub(crate) enum OverflowPredKind<'a> {
+    Biophys {
+        metric: BiophysicsMetric,
+        pred: &'a NumericPredicate<f32>,
+        charge_side: ChargeSentinelSide,
+    },
+    TmHelices(&'a NumericPredicate<u8>),
+    CoiledCoils(&'a NumericPredicate<u8>),
+    LongestIdr(&'a NumericPredicate<u16>),
+}
+
+/// Sentinel-overlapping predicate entry scheduled either via `PVOVF1` (0 `.pvpack` I/O) or
+/// pre-`PVOVF1` Pass 3A `.pvpack` fallback.
+#[derive(Clone, Debug)]
+pub(crate) struct OverflowPredEntry<'a> {
+    pub(crate) kind: OverflowPredKind<'a>,
+    pub(crate) overlap: SentinelOverlap,
+    /// `true` iff `SoaBiophysView` evaluates this predicate inline against `PVOVF1` during
+    /// Pass 1/2 (`MolecularWeightDa`, `ProPct`, `CysPct`), so no post-Pass-1/2 `PVOVF1` RAM
+    /// refinement pass is needed.
+    pub(crate) resolved_inline_in_soa_with_pvovf1: bool,
+}
+
+/// Combined per-metric boundary-refinement specification for continuous quantized float columns
+/// (`P1-2` hybrid float precision policy).
+#[derive(Clone, Debug)]
+pub(crate) struct FloatBoundarySpec<'a> {
+    pub(crate) metric: BiophysicsMetric,
+    pub(crate) preds: Vec<&'a NumericPredicate<f32>>,
+    pub(crate) possible_lut: [u64; 4],
+    pub(crate) definite_lut: [u64; 4],
+    pub(crate) quantized_lut: [u64; 4],
+    pub(crate) boundary_lut: [u64; 4],
+    pub(crate) is_narrow_sub_bin: bool,
+    pub(crate) charge_sentinel_side: ChargeSentinelSide,
+}
+
+impl FloatBoundarySpec<'_> {
+    #[inline]
+    pub(crate) const fn lut_contains(lut: &[u64; 4], idx: u8) -> bool {
+        (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0
+    }
+}
+
+#[inline]
+fn merge_charge_sentinel_side(a: ChargeSentinelSide, b: ChargeSentinelSide) -> ChargeSentinelSide {
+    match (a, b) {
+        (ChargeSentinelSide::Neither, x) | (x, ChargeSentinelSide::Neither) => x,
+        (ChargeSentinelSide::NegOnly, ChargeSentinelSide::NegOnly) => ChargeSentinelSide::NegOnly,
+        (ChargeSentinelSide::PosOnly, ChargeSentinelSide::PosOnly) => ChargeSentinelSide::PosOnly,
+        _ => ChargeSentinelSide::Both,
+    }
+}
 
 /// Cluster member role constraint inside a [`FusedAndPlan`] (`Option<CentroidRoleFilter>` is 1 byte).
 #[repr(u8)]
@@ -90,6 +157,13 @@ pub(crate) enum ClusterBoundsStatus {
     Contradictory = 2,
 }
 
+/// Immutable vault-level capability flags captured once during [`FusedAndPlan`] construction.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VaultPlanCapabilities {
+    pub(crate) has_pvovf1: bool,
+    pub(crate) curated_signal_peptide: bool,
+}
+
 /// Partitioned 5-pass execution plan for a flattened `FilterExpr::And` conjunction.
 pub(crate) struct FusedAndPlan<'a> {
     pub(crate) tier0_exprs: Vec<&'a FilterExpr>,
@@ -119,6 +193,11 @@ pub(crate) struct FusedAndPlan<'a> {
 
     pub(crate) exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
     pub(crate) compiled_exact_biophys: Vec<CompiledBiophysPredicate>,
+    pub(crate) compiled_possible_biophys: Vec<CompiledBiophysPredicate>,
+    pub(crate) overflow_entries: Vec<OverflowPredEntry<'a>>,
+    pub(crate) float_boundary_specs: Vec<FloatBoundarySpec<'a>>,
+    pub(crate) vault_caps: VaultPlanCapabilities,
+    pub(crate) min_tm_implied_seq_len: u16,
     pub(crate) termini_filter: TerminiScanFilter,
     pub(crate) terminal_biophys_preds: Vec<&'a TerminalWindowPredicate>,
     pub(crate) tm_helices_preds: Vec<&'a NumericPredicate<u8>>,
@@ -130,25 +209,6 @@ pub(crate) struct FusedAndPlan<'a> {
     pub(crate) tier3a_other_exprs: Vec<&'a FilterExpr>,
 }
 
-macro_rules! ge19_table {
-    ($($k:expr),* $(,)?) => {
-        [
-            $(
-                NumericPredicate::Compare {
-                    op: CompOp::Ge,
-                    val: $k * 19,
-                }
-            ),*
-        ]
-    };
-}
-
-static STATIC_SEQ_LEN_GE_19_BY_K: [NumericPredicate<u16>; 65] = ge19_table![
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
-    50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
-];
-
 impl<'a> FusedAndPlan<'a> {
     /// Partitions `flat` into the 5-pass plan using both `VaultColumnStats` and `Tier0IndexAdvisor`
     /// (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-HIST-PRED-ORDER-2`, `INV-TERMINUS-PREDICATE-GUARD-1`).
@@ -157,6 +217,18 @@ impl<'a> FusedAndPlan<'a> {
         stats: Option<&VaultColumnStats>,
         tier0_advisor: Option<Tier0IndexAdvisor<'_>>,
     ) -> Self {
+        let vault_caps = VaultPlanCapabilities {
+            has_pvovf1: tier0_advisor.is_some_and(|adv| {
+                adv.index_view
+                    .soa_biophys()
+                    .is_some_and(|soa| soa.overflow().is_some())
+            }),
+            curated_signal_peptide: tier0_advisor.is_none_or(|adv| {
+                (adv.index_view.header().flags
+                    & pvault_storage::format::VAULT_FLAG_CURATED_SIGNAL_PEPTIDE)
+                    != 0
+            }),
+        };
         let mut plan = Self {
             tier0_exprs: Vec::new(),
             deferred_post_1d_exprs: Vec::new(),
@@ -181,6 +253,11 @@ impl<'a> FusedAndPlan<'a> {
             tier3b_other_exprs: Vec::new(),
             exact_biophys_preds: Vec::new(),
             compiled_exact_biophys: Vec::new(),
+            compiled_possible_biophys: Vec::new(),
+            overflow_entries: Vec::new(),
+            float_boundary_specs: Vec::new(),
+            vault_caps,
+            min_tm_implied_seq_len: 0,
             termini_filter: TerminiScanFilter::FULL,
             terminal_biophys_preds: Vec::new(),
             tm_helices_preds: Vec::new(),
@@ -255,18 +332,13 @@ impl<'a> FusedAndPlan<'a> {
             .map(|iv| iv.max())
             .min()
             .filter(|&hi| hi < u16::MAX);
-        let curated_signal_peptide = tier0_advisor.is_some_and(|adv| {
-            (adv.index_view.header().flags
-                & pvault_storage::format::VAULT_FLAG_CURATED_SIGNAL_PEPTIDE)
-                != 0
-        });
         let topo_ctx = TopologyBoundContext {
             user_topology_mask: self.topology_mask,
             n_term_non_intact: self.termini_filter.n_term.as_req_opt() == Some(false),
-            curated_signal_peptide,
+            curated_signal_peptide: self.vault_caps.curated_signal_peptide,
         };
-        let mut compiled = compile_biophys_and_motif_bounds_with_len(
-            &self.exact_biophys_preds,
+        let mut synthetic_compiled = compile_biophys_and_motif_bounds_with_len(
+            &[],
             &self.exact_motif_preds,
             &self.terminal_biophys_preds,
             max_len_opt,
@@ -274,17 +346,23 @@ impl<'a> FusedAndPlan<'a> {
             stats,
         );
         if let Some(mask) = self.longest_idr_mask {
-            compiled.push(CompiledBiophysPredicate::from_longest_idr_mask(mask));
-            compiled.sort_by_cached_key(|cp| {
-                (
-                    cp.needs_seq_len(),
-                    cp.est_survival_permille(stats),
-                    cp.active_quantized_bins(),
-                    cp.metric().eval_priority(),
-                )
-            });
+            synthetic_compiled.push(CompiledBiophysPredicate::from_longest_idr_mask(mask));
         }
-        self.compiled_exact_biophys = compiled;
+
+        let mut compiled_broad =
+            Vec::with_capacity(self.exact_biophys_preds.len() + synthetic_compiled.len());
+        let mut compiled_possible_user = Vec::with_capacity(self.exact_biophys_preds.len());
+        self.compile_user_biophys_hybrid_specs(&mut compiled_broad, &mut compiled_possible_user);
+
+        compiled_broad.extend(synthetic_compiled.iter().cloned());
+        Self::sort_compiled_biophys(&mut compiled_broad, stats);
+        self.compiled_exact_biophys = compiled_broad;
+
+        if !self.float_boundary_specs.is_empty() {
+            compiled_possible_user.extend(synthetic_compiled);
+            Self::sort_compiled_biophys(&mut compiled_possible_user, stats);
+            self.compiled_possible_biophys = compiled_possible_user;
+        }
         // When `tier0_exprs` contains only complement/negated expressions (`FilterExpr::Not(_)`
         // or negated leaf predicates like `reviewed = false`, `tax_id != ...`) and the plan has
         // positive Pass 1 / Pass 2 / `SoaBiophysView` predicates, defer those complement
@@ -303,6 +381,113 @@ impl<'a> FusedAndPlan<'a> {
             self.deferred_post_1d_exprs = moved;
         }
         self.p3d_preds.sort_by_key(|p| p.p3d_eval_priority());
+    }
+
+    fn sort_compiled_biophys(
+        compiled: &mut [CompiledBiophysPredicate],
+        stats: Option<&VaultColumnStats>,
+    ) {
+        compiled.sort_by_cached_key(|cp| {
+            (
+                cp.needs_seq_len(),
+                cp.est_survival_permille(stats),
+                cp.active_quantized_bins(),
+                cp.metric().eval_priority(),
+            )
+        });
+    }
+
+    fn compile_user_biophys_hybrid_specs(
+        &mut self,
+        compiled_broad: &mut Vec<CompiledBiophysPredicate>,
+        compiled_possible_user: &mut Vec<CompiledBiophysPredicate>,
+    ) {
+        for &(metric, np) in &self.exact_biophys_preds {
+            let hybrid = np.compile_biophys_hybrid(metric);
+            compiled_broad.push(hybrid.quantized_with_sentinels.clone());
+            compiled_possible_user.push(hybrid.possible.clone());
+
+            if hybrid.sentinel_overlap != SentinelOverlap::None {
+                self.overflow_entries.push(OverflowPredEntry {
+                    kind: OverflowPredKind::Biophys {
+                        metric,
+                        pred: np,
+                        charge_side: hybrid.charge_sentinel_side,
+                    },
+                    overlap: hybrid.sentinel_overlap,
+                    resolved_inline_in_soa_with_pvovf1: matches!(
+                        metric,
+                        BiophysicsMetric::MolecularWeightDa
+                    ),
+                });
+            } else if !self.vault_caps.has_pvovf1
+                && matches!(metric, BiophysicsMetric::ProPct | BiophysicsMetric::CysPct)
+            {
+                // Pre-`PVOVF1` fallback: rows with `pro == 255` or `cys == 255` carry clamped
+                // percentages and require `.pvpack` exact verification in Pass 3A.
+                self.overflow_entries.push(OverflowPredEntry {
+                    kind: OverflowPredKind::Biophys {
+                        metric,
+                        pred: np,
+                        charge_side: ChargeSentinelSide::Neither,
+                    },
+                    overlap: SentinelOverlap::Mixed,
+                    resolved_inline_in_soa_with_pvovf1: true,
+                });
+            }
+
+            if is_continuous_float_metric(metric)
+                && let (Some(p_lut), Some(q_lut)) =
+                    (hybrid.possible.lut256(), hybrid.quantized.lut256())
+            {
+                let d_lut = hybrid.definite_lut;
+                if let Some(existing) = self
+                    .float_boundary_specs
+                    .iter_mut()
+                    .find(|s| s.metric == metric)
+                {
+                    existing.preds.push(np);
+                    for w in 0..4 {
+                        existing.possible_lut[w] &= p_lut[w];
+                        existing.definite_lut[w] &= d_lut[w];
+                        existing.quantized_lut[w] &= q_lut[w];
+                    }
+                    existing.is_narrow_sub_bin |= hybrid.is_narrow_sub_bin;
+                    existing.charge_sentinel_side = merge_charge_sentinel_side(
+                        existing.charge_sentinel_side,
+                        hybrid.charge_sentinel_side,
+                    );
+                } else {
+                    self.float_boundary_specs.push(FloatBoundarySpec {
+                        metric,
+                        preds: vec![np],
+                        possible_lut: p_lut,
+                        definite_lut: d_lut,
+                        quantized_lut: q_lut,
+                        boundary_lut: [0; 4],
+                        is_narrow_sub_bin: hybrid.is_narrow_sub_bin,
+                        charge_sentinel_side: hybrid.charge_sentinel_side,
+                    });
+                }
+            }
+        }
+
+        self.float_boundary_specs.retain_mut(|spec| {
+            let mut has_boundary = false;
+            let mut any_possible = false;
+            let mut any_definite = false;
+            for w in 0..4 {
+                let b = spec.possible_lut[w] & !spec.definite_lut[w];
+                spec.boundary_lut[w] = b;
+                has_boundary |= b != 0;
+                any_possible |= spec.possible_lut[w] != 0;
+                any_definite |= spec.definite_lut[w] != 0;
+            }
+            if !any_definite && any_possible {
+                spec.is_narrow_sub_bin = true;
+            }
+            has_boundary
+        });
     }
 
     fn finalize_cluster_and_len_bounds(
@@ -355,6 +540,9 @@ impl<'a> FusedAndPlan<'a> {
                 DiscreteBounds::Empty => contradictory = true,
                 DiscreteBounds::NonContiguous => {}
             }
+        }
+        if self.only_centroids() && self.min_tm_implied_seq_len > 0 {
+            bounds.min_centroid_len = bounds.min_centroid_len.max(self.min_tm_implied_seq_len);
         }
         if self.only_centroids()
             && (bounds.min_centroid_len > 0 || bounds.max_centroid_len < u16::MAX)
@@ -437,7 +625,9 @@ impl<'a> FusedAndPlan<'a> {
                 self.p3d_preds.push(p);
             }
             FieldPredicate::StructureConstellation { spec, polarity, .. } => {
-                self.has_3d_with_ensemble = true;
+                if *polarity == PredicatePolarity::Positive {
+                    self.has_3d_with_ensemble = true;
+                }
                 self.constellation_preds.push((spec.as_ref(), *polarity));
             }
             FieldPredicate::Biophysics1d { metric, pred } => {
@@ -540,8 +730,9 @@ impl<'a> FusedAndPlan<'a> {
                 tm_mask |= 1u16 << k;
             }
         }
-        let any_ge_15 = (15..=64u8).any(|k| np.matches_ord(k));
-        let all_ge_15 = (15..=64u8).all(|k| np.matches_ord(k));
+        let any_below_15 = tm_mask != 0;
+        let any_ge_15 = (15..=u8::MAX).any(|k| np.matches_ord(k));
+        let all_ge_15 = (15..=u8::MAX).all(|k| np.matches_ord(k));
         if any_ge_15 {
             tm_mask |= 1u16 << 15;
         }
@@ -550,16 +741,26 @@ impl<'a> FusedAndPlan<'a> {
             .tm_mask16 &= tm_mask;
 
         let matches_zero = np.matches_ord(0);
-        if !matches_zero && let Some(min_k) = (1..=64u8).find(|&k| np.matches_ord(k)) {
+        if !matches_zero && let Some(min_k) = (1..=u8::MAX).find(|&k| np.matches_ord(k)) {
             let req_len = u16::from(min_k).saturating_mul(19);
             if let Some(iv) = SeqLenInterval::try_new(req_len, u16::MAX) {
                 self.hoisted_len_bounds.push(iv);
             }
-            self.seq_len_preds
-                .push(&STATIC_SEQ_LEN_GE_19_BY_K[usize::from(min_k)]);
+            self.min_tm_implied_seq_len = self.min_tm_implied_seq_len.max(req_len);
         }
         if any_ge_15 != all_ge_15 {
-            self.tm_helices_preds.push(np);
+            self.overflow_entries.push(OverflowPredEntry {
+                kind: OverflowPredKind::TmHelices(np),
+                overlap: if any_below_15 {
+                    SentinelOverlap::Mixed
+                } else {
+                    SentinelOverlap::SentinelOnly
+                },
+                resolved_inline_in_soa_with_pvovf1: false,
+            });
+            if !self.vault_caps.has_pvovf1 {
+                self.tm_helices_preds.push(np);
+            }
         }
     }
 
@@ -570,8 +771,9 @@ impl<'a> FusedAndPlan<'a> {
                 cc_mask |= 1u8 << k;
             }
         }
-        let any_ge_7 = (7..=64u8).any(|k| np.matches_ord(k));
-        let all_ge_7 = (7..=64u8).all(|k| np.matches_ord(k));
+        let any_below_7 = cc_mask != 0;
+        let any_ge_7 = (7..=u8::MAX).any(|k| np.matches_ord(k));
+        let all_ge_7 = (7..=u8::MAX).all(|k| np.matches_ord(k));
         if any_ge_7 {
             cc_mask |= 1u8 << 7;
         }
@@ -580,13 +782,24 @@ impl<'a> FusedAndPlan<'a> {
             .cc_mask8 &= cc_mask;
 
         if !np.matches_ord(0)
-            && let Some(min_k) = (1..=64u8).find(|&k| np.matches_ord(k))
+            && let Some(min_k) = (1..=u8::MAX).find(|&k| np.matches_ord(k))
             && let Some(iv) = SeqLenInterval::try_new(u16::from(min_k).saturating_mul(28), u16::MAX)
         {
             self.hoisted_len_bounds.push(iv);
         }
         if any_ge_7 != all_ge_7 {
-            self.coiled_coils_preds.push(np);
+            self.overflow_entries.push(OverflowPredEntry {
+                kind: OverflowPredKind::CoiledCoils(np),
+                overlap: if any_below_7 {
+                    SentinelOverlap::Mixed
+                } else {
+                    SentinelOverlap::SentinelOnly
+                },
+                resolved_inline_in_soa_with_pvovf1: false,
+            });
+            if !self.vault_caps.has_pvovf1 {
+                self.coiled_coils_preds.push(np);
+            }
         }
     }
 
@@ -597,6 +810,7 @@ impl<'a> FusedAndPlan<'a> {
                 mask[(k >> 6) as usize] |= 1u64 << (k & 63);
             }
         }
+        let any_below_255 = (mask[0] | mask[1] | mask[2] | mask[3]) != 0;
         let (any_ge_255, all_ge_255) = longest_idr_sentinel_status(np);
         if any_ge_255 {
             mask[3] |= 1u64 << 63;
@@ -616,7 +830,18 @@ impl<'a> FusedAndPlan<'a> {
             }
         }
         if any_ge_255 != all_ge_255 {
-            self.longest_idr_preds.push(np);
+            self.overflow_entries.push(OverflowPredEntry {
+                kind: OverflowPredKind::LongestIdr(np),
+                overlap: if any_below_255 {
+                    SentinelOverlap::Mixed
+                } else {
+                    SentinelOverlap::SentinelOnly
+                },
+                resolved_inline_in_soa_with_pvovf1: false,
+            });
+            if !self.vault_caps.has_pvovf1 {
+                self.longest_idr_preds.push(np);
+            }
         }
     }
 
@@ -661,9 +886,124 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
+    pub(crate) fn has_positive_p3d_pred(&self) -> bool {
+        self.p3d_preds.iter().any(|p| p3d_pred_implies_has_3d(p))
+    }
+
+    #[inline]
+    pub(crate) fn implies_has_3d(&self) -> bool {
+        self.has_3d_with_ensemble || self.has_positive_p3d_pred()
+    }
+
+    #[inline]
+    pub(crate) fn has_narrow_float_boundary(&self) -> bool {
+        self.float_boundary_specs
+            .iter()
+            .any(|s| s.is_narrow_sub_bin)
+    }
+
+    #[inline]
+    pub(crate) fn has_pvovf1_sentinel_only(&self) -> bool {
+        self.vault_caps.has_pvovf1
+            && self
+                .overflow_entries
+                .iter()
+                .any(|e| e.overlap == SentinelOverlap::SentinelOnly)
+    }
+
+    #[inline]
+    pub(crate) fn has_pvovf1_mixed_post_scan(&self) -> bool {
+        self.vault_caps.has_pvovf1
+            && self.overflow_entries.iter().any(|e| {
+                e.overlap == SentinelOverlap::Mixed && !e.resolved_inline_in_soa_with_pvovf1
+            })
+    }
+
+    #[inline]
+    pub(crate) fn has_legacy_biophys_sentinels(&self) -> bool {
+        !self.vault_caps.has_pvovf1
+            && self
+                .overflow_entries
+                .iter()
+                .any(|e| matches!(e.kind, OverflowPredKind::Biophys { .. }))
+    }
+
+    /// Returns the active [`CompiledBiophysPredicate`] slice for Pass 1/2 (or Pass 3A pre-gate):
+    /// - When `!widen_floats && !strip_pvovf1_sentinel_only`, borrows `&self.compiled_exact_biophys`
+    ///   with zero allocation.
+    /// - When `widen_floats`, borrows `&self.compiled_possible_biophys` (when non-empty).
+    /// - When `strip_pvovf1_sentinel_only`, drops compiled predicates whose column was already
+    ///   completely resolved by the pre-Pass-1/2 `PVOVF1` `SentinelOnly` direct slice scan.
+    #[must_use]
+    pub(crate) fn active_compiled_biophys(
+        &self,
+        widen_floats: bool,
+        strip_pvovf1_sentinel_only: bool,
+    ) -> std::borrow::Cow<'_, [CompiledBiophysPredicate]> {
+        let base: &[CompiledBiophysPredicate] =
+            if widen_floats && !self.compiled_possible_biophys.is_empty() {
+                &self.compiled_possible_biophys
+            } else {
+                &self.compiled_exact_biophys
+            };
+        if !strip_pvovf1_sentinel_only {
+            return std::borrow::Cow::Borrowed(base);
+        }
+        let filtered: Vec<CompiledBiophysPredicate> = base
+            .iter()
+            .filter(|cp| !self.is_metric_fully_resolved_by_pvovf1_sentinel_only(cp.metric()))
+            .cloned()
+            .collect();
+        std::borrow::Cow::Owned(filtered)
+    }
+
+    fn is_metric_fully_resolved_by_pvovf1_sentinel_only(&self, metric: BiophysicsMetric) -> bool {
+        if metric == BiophysicsMetric::Topology {
+            return false;
+        }
+        if metric == BiophysicsMetric::LongestIdr {
+            let mut any_idr = false;
+            for entry in &self.overflow_entries {
+                if matches!(entry.kind, OverflowPredKind::LongestIdr(_)) {
+                    any_idr = true;
+                    if entry.overlap != SentinelOverlap::SentinelOnly {
+                        return false;
+                    }
+                }
+            }
+            return any_idr;
+        }
+        let mut any_pred = false;
+        for &(m, _) in &self.exact_biophys_preds {
+            if m == metric {
+                any_pred = true;
+            }
+        }
+        if !any_pred {
+            return false;
+        }
+        let mut resolved_count = 0usize;
+        let total_for_metric = self
+            .exact_biophys_preds
+            .iter()
+            .filter(|&&(m, _)| m == metric)
+            .count();
+        for entry in &self.overflow_entries {
+            if let OverflowPredKind::Biophys { metric: em, .. } = entry.kind
+                && em == metric
+                && entry.overlap == SentinelOverlap::SentinelOnly
+            {
+                resolved_count += 1;
+            }
+        }
+        resolved_count == total_for_metric
+    }
+
+    #[inline]
     pub(super) const fn has_seq_dir_pass2(&self) -> bool {
         self.role_filter.is_some()
             || !self.seq_len_preds.is_empty()
+            || self.min_tm_implied_seq_len > 0
             || !self.pct_id_preds.is_empty()
             || !self.cov_preds.is_empty()
     }
@@ -684,7 +1024,11 @@ impl<'a> FusedAndPlan<'a> {
             };
             merged = merged.intersect(SeqLenInterval::try_new(min, max)?)?;
         }
-        if self.seq_len_preds.is_empty() && self.only_centroids() && !merged.has_upper_bound() {
+        if self.seq_len_preds.is_empty()
+            && self.min_tm_implied_seq_len == 0
+            && self.only_centroids()
+            && !merged.has_upper_bound()
+        {
             return None;
         }
         Some(merged)
@@ -700,6 +1044,8 @@ impl<'a> FusedAndPlan<'a> {
             && self.tm_helices_preds.is_empty()
             && self.coiled_coils_preds.is_empty()
             && self.longest_idr_preds.is_empty()
+            && self.overflow_entries.is_empty()
+            && self.float_boundary_specs.is_empty()
             && self.exact_biophys_preds.is_empty()
             && !self.termini_filter.is_active()
             && self.topology_mask.is_none()
@@ -707,6 +1053,7 @@ impl<'a> FusedAndPlan<'a> {
             && !self.has_cluster_pass1()
             && self.tier1_other_exprs.is_empty()
             && self.seq_len_preds.is_empty()
+            && self.min_tm_implied_seq_len == 0
             && self.pct_id_preds.is_empty()
             && self.cov_preds.is_empty()
             && self.tier2_other_exprs.is_empty()
@@ -718,14 +1065,16 @@ impl<'a> FusedAndPlan<'a> {
     #[inline]
     pub(super) const fn has_residual_seq_dir_pass2(&self, fuse_seq_len_into_soa: bool) -> bool {
         matches!(self.role_filter, Some(CentroidRoleFilter::Contradictory))
-            || (!fuse_seq_len_into_soa && !self.seq_len_preds.is_empty())
+            || (!fuse_seq_len_into_soa
+                && (!self.seq_len_preds.is_empty() || self.min_tm_implied_seq_len > 0))
             || self.has_residual_member_preds
     }
 
     #[inline]
     pub(super) const fn singleton_needs_residual_pred(&self, fuse_seq_len_into_soa: bool) -> bool {
         self.has_residual_cluster_pass1()
-            || (!fuse_seq_len_into_soa && !self.seq_len_preds.is_empty())
+            || (!fuse_seq_len_into_soa
+                && (!self.seq_len_preds.is_empty() || self.min_tm_implied_seq_len > 0))
     }
 
     #[inline]
@@ -749,7 +1098,7 @@ impl<'a> FusedAndPlan<'a> {
     /// Returns `true` iff `run_fused_pass3_remaining` will execute any post-Pass-2 operators
     /// (`deferred_post_1d_exprs`, deferred `.p3d`, `deferred_cold_desc_exprs`, or Pass 3A exact/constellation scans).
     #[inline]
-    pub(crate) const fn has_pass3_remaining_work(
+    pub(crate) fn has_pass3_remaining_work(
         &self,
         hoisted_p3d: bool,
         fuse_exact_biophys: bool,
@@ -765,6 +1114,8 @@ impl<'a> FusedAndPlan<'a> {
             || !self.tm_helices_preds.is_empty()
             || !self.coiled_coils_preds.is_empty()
             || !self.longest_idr_preds.is_empty()
+            || !self.float_boundary_specs.is_empty()
+            || self.has_legacy_biophys_sentinels()
             || !self.tier3a_other_exprs.is_empty()
             || !self.constellation_preds.is_empty()
     }

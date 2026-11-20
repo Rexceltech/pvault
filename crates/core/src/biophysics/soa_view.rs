@@ -1,10 +1,11 @@
 //! Zero-copy Structure-of-Arrays (`SoaBiophysView`) and 64B planar zone-map evaluation.
 
 use super::{
-    BiophysicsColumnId, CompiledBiophysPredicate, CompiledBiophysRepr, PVSOA_BIOPHYS_MAGIC,
-    RawSeqBiophys, RawSoaBiophysHeader, SoaChunk64EvalCtx, ZoneMatch, eval_u8_range_mask64,
+    BiophysicsColumnId, CompiledBiophysPredicate, CompiledBiophysRepr, MW_OVERFLOW_MIN_ZONE_DECA,
+    MwEvalSpec, PVSOA_BIOPHYS_MAGIC, RawSeqBiophys, RawSoaBiophysHeader, SoaChunk64EvalCtx,
+    ZoneMatch, cluster_seq_len_bounds_from_mw, eval_pct_sentinel_member, eval_u8_range_mask64,
     eval_u8_range_mask64_exact, eval_u16_range_mask64, i8_to_u8_biased, member_cys_pct_q,
-    member_mw_deca_da, member_pro_pct_q,
+    member_mw_deca_da, member_pro_pct_q, mw_seq_len_may_overflow, pct_lut_contains,
 };
 use crate::types::{
     CLUSTER_TERMINI_ZONE_ANY_C_FALSE, CLUSTER_TERMINI_ZONE_ANY_C_TRUE,
@@ -48,6 +49,14 @@ type ParsedPlanarZones<'a> = (
 );
 
 type ParsedTerminiPlanes<'a> = (&'a [u64], &'a [u64], &'a [u8], usize);
+
+#[derive(Copy, Clone)]
+struct ZoneChunk64Ctx {
+    base_cluster: usize,
+    n: usize,
+    alive_mask: u64,
+    need_all_match: bool,
+}
 
 impl<'a> SoaBiophysView<'a> {
     #[inline]
@@ -982,6 +991,26 @@ impl<'a> SoaBiophysView<'a> {
     /// Evaluates a single [`CompiledBiophysPredicate`] against multi-member cluster `c_idx`
     /// directly from the planar zone columns in $O(1)$.
     #[inline]
+    fn mw_zone_needs_member_check(&self, c_idx: usize, z_min: u16, z_max: u16) -> bool {
+        match self.overflow {
+            Some(ovf) if !ovf.mw_da_entries().0.is_empty() => {
+                z_max == u16::MAX
+                    || (z_max >= MW_OVERFLOW_MIN_ZONE_DECA
+                        && mw_seq_len_may_overflow(
+                            cluster_seq_len_bounds_from_mw(
+                                z_min,
+                                z_max,
+                                self.cluster_mean_res_mass_q[c_idx],
+                            )
+                            .1,
+                        ))
+            }
+            None => z_max == u16::MAX,
+            Some(_) => false,
+        }
+    }
+
+    #[inline]
     #[must_use]
     pub fn evaluate_single_pred_zone_at(
         &self,
@@ -997,7 +1026,13 @@ impl<'a> SoaBiophysView<'a> {
             } => {
                 let col = col_id.as_usize();
                 let lo = self.zone_min_cols[col][c_idx];
-                let hi = self.zone_max_cols[col][c_idx];
+                let hi = if *col_id == BiophysicsColumnId::CysPct
+                    && self.zone_max_cols[BiophysicsColumnId::CysCount.as_usize()][c_idx] == u8::MAX
+                {
+                    200
+                } else {
+                    self.zone_max_cols[col][c_idx]
+                };
                 if let Some((p_lo, p_hi)) = *single_interval {
                     let lo_i = i32::from(lo);
                     let hi_i = i32::from(hi);
@@ -1017,12 +1052,19 @@ impl<'a> SoaBiophysView<'a> {
                 }
                 CompiledBiophysPredicate::evaluate_zone_byte_lut_multirange(lut, lo, hi)
             }
-            CompiledBiophysRepr::MwDecaIntervals(ivs) => {
-                CompiledBiophysPredicate::evaluate_zone_mw_intervals(
-                    ivs,
-                    self.zone_min_mw[c_idx],
-                    self.zone_max_mw[c_idx],
-                )
+            CompiledBiophysRepr::MwDecaIntervals {
+                deca_ivs,
+                overflow_const_verdict,
+                ..
+            } => {
+                let z_min = self.zone_min_mw[c_idx];
+                let z_max = self.zone_max_mw[c_idx];
+                if overflow_const_verdict.is_none()
+                    && self.mw_zone_needs_member_check(c_idx, z_min, z_max)
+                {
+                    return ZoneMatch::SomeMayMatch;
+                }
+                CompiledBiophysPredicate::evaluate_zone_mw_intervals(deca_ivs, z_min, z_max)
             }
             CompiledBiophysRepr::CoupledHydro19TrpTyr {
                 req_biased_by_wy, ..
@@ -1081,7 +1123,14 @@ impl<'a> SoaBiophysView<'a> {
             {
                 let col = col_id.as_usize();
                 let lo_i = i32::from(self.zone_min_cols[col][c_idx]);
-                let hi_i = i32::from(self.zone_max_cols[col][c_idx]);
+                let hi_u8 = if *col_id == BiophysicsColumnId::CysPct
+                    && self.zone_max_cols[BiophysicsColumnId::CysCount.as_usize()][c_idx] == u8::MAX
+                {
+                    200
+                } else {
+                    self.zone_max_cols[col][c_idx]
+                };
+                let hi_i = i32::from(hi_u8);
                 let p_lo_i = i32::from(*p_lo);
                 let p_hi_i = i32::from(*p_hi);
                 if ((hi_i - lo_i) | (hi_i - p_lo_i) | (p_hi_i - lo_i)) < 0 {
@@ -1189,6 +1238,121 @@ impl<'a> SoaBiophysView<'a> {
     }
 
     #[inline]
+    fn patch_zone_chunk64_from_scalar(
+        &self,
+        cp: &CompiledBiophysPredicate,
+        base_cluster: usize,
+        mut cand_mask: u64,
+        pred_alive: &mut u64,
+        pred_all: &mut u64,
+    ) {
+        while cand_mask != 0 {
+            let bit = cand_mask.trailing_zeros() as usize;
+            cand_mask &= cand_mask - 1;
+            let bit_mask = 1u64 << bit;
+            match self.evaluate_single_pred_zone_at(cp, base_cluster + bit) {
+                ZoneMatch::NoneMatch => {
+                    *pred_alive &= !bit_mask;
+                    *pred_all &= !bit_mask;
+                }
+                ZoneMatch::SomeMayMatch => {
+                    *pred_alive |= bit_mask;
+                    *pred_all &= !bit_mask;
+                }
+                ZoneMatch::AllMatch => {
+                    *pred_alive |= bit_mask;
+                    *pred_all |= bit_mask;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn evaluate_byte_lut_interval_zone_chunk64(
+        &self,
+        cp: &CompiledBiophysPredicate,
+        col_id: BiophysicsColumnId,
+        interval: (u8, u8),
+        chunk: ZoneChunk64Ctx,
+    ) -> (u64, u64) {
+        let (lo, hi) = interval;
+        let ZoneChunk64Ctx {
+            base_cluster,
+            n,
+            alive_mask,
+            need_all_match,
+        } = chunk;
+        let col = col_id.as_usize();
+        let z_min_col = self.zone_min_cols[col];
+        let z_max_col = self.zone_max_cols[col];
+        let (mut pred_alive, mut pred_all) = if let (Some(min_chunk), Some(max_chunk)) = (
+            z_min_col
+                .get(base_cluster..)
+                .and_then(|s| s.first_chunk::<64>()),
+            z_max_col
+                .get(base_cluster..)
+                .and_then(|s| s.first_chunk::<64>()),
+        ) {
+            let max_ge_lo = if lo == 0 {
+                u64::MAX
+            } else {
+                eval_u8_range_mask64_exact(max_chunk, lo, u8::MAX)
+            };
+            let min_le_hi = if hi == u8::MAX {
+                u64::MAX
+            } else {
+                eval_u8_range_mask64_exact(min_chunk, 0, hi)
+            };
+            let pred_alive = max_ge_lo & min_le_hi;
+            let pred_all = if need_all_match && (pred_alive & alive_mask) != 0 {
+                let min_ge_lo = if lo == 0 {
+                    u64::MAX
+                } else {
+                    eval_u8_range_mask64_exact(min_chunk, lo, u8::MAX)
+                };
+                let max_le_hi = if hi == u8::MAX {
+                    u64::MAX
+                } else {
+                    eval_u8_range_mask64_exact(max_chunk, 0, hi)
+                };
+                min_ge_lo & max_le_hi
+            } else {
+                0
+            };
+            (pred_alive, pred_all)
+        } else {
+            let min_slice = &z_min_col[base_cluster..base_cluster + n];
+            let max_slice = &z_max_col[base_cluster..base_cluster + n];
+            let pred_alive = eval_u8_range_mask64(max_slice, lo, u8::MAX)
+                & eval_u8_range_mask64(min_slice, 0, hi);
+            let pred_all = if need_all_match {
+                eval_u8_range_mask64(min_slice, lo, u8::MAX)
+                    & eval_u8_range_mask64(max_slice, 0, hi)
+            } else {
+                0
+            };
+            (pred_alive, pred_all)
+        };
+        if col_id == BiophysicsColumnId::CysPct
+            && self
+                .overflow
+                .is_none_or(|ovf| !ovf.cys_entries().0.is_empty())
+        {
+            let cys_max_slice = &self.zone_max_cols[BiophysicsColumnId::CysCount.as_usize()]
+                [base_cluster..base_cluster + n];
+            let sat = eval_u8_range_mask64(cys_max_slice, u8::MAX, u8::MAX) & alive_mask;
+            self.patch_zone_chunk64_from_scalar(
+                cp,
+                base_cluster,
+                sat,
+                &mut pred_alive,
+                &mut pred_all,
+            );
+        }
+        (pred_alive, pred_all)
+    }
+
+    #[inline]
     pub(super) fn evaluate_single_pred_zone_chunk64(
         &self,
         cp: &CompiledBiophysPredicate,
@@ -1202,73 +1366,52 @@ impl<'a> SoaBiophysView<'a> {
                 single_interval: Some((p_lo, p_hi)),
                 col_id,
                 ..
-            } => {
-                let col = col_id.as_usize();
-                let z_min_col = self.zone_min_cols[col];
-                let z_max_col = self.zone_max_cols[col];
-                let lo = *p_lo;
-                let hi = *p_hi;
-                if let (Some(min_chunk), Some(max_chunk)) = (
-                    z_min_col
-                        .get(base_cluster..)
-                        .and_then(|s| s.first_chunk::<64>()),
-                    z_max_col
-                        .get(base_cluster..)
-                        .and_then(|s| s.first_chunk::<64>()),
-                ) {
-                    let max_ge_lo = if lo == 0 {
-                        u64::MAX
-                    } else {
-                        eval_u8_range_mask64_exact(max_chunk, lo, u8::MAX)
-                    };
-                    let min_le_hi = if hi == u8::MAX {
-                        u64::MAX
-                    } else {
-                        eval_u8_range_mask64_exact(min_chunk, 0, hi)
-                    };
-                    let pred_alive = max_ge_lo & min_le_hi;
-                    let pred_all = if need_all_match && (pred_alive & alive_mask) != 0 {
-                        let min_ge_lo = if lo == 0 {
-                            u64::MAX
-                        } else {
-                            eval_u8_range_mask64_exact(min_chunk, lo, u8::MAX)
-                        };
-                        let max_le_hi = if hi == u8::MAX {
-                            u64::MAX
-                        } else {
-                            eval_u8_range_mask64_exact(max_chunk, 0, hi)
-                        };
-                        min_ge_lo & max_le_hi
-                    } else {
-                        0
-                    };
-                    (pred_alive, pred_all)
-                } else {
-                    let min_slice = &z_min_col[base_cluster..base_cluster + n];
-                    let max_slice = &z_max_col[base_cluster..base_cluster + n];
-                    let pred_alive = eval_u8_range_mask64(max_slice, lo, u8::MAX)
-                        & eval_u8_range_mask64(min_slice, 0, hi);
-                    let pred_all = if need_all_match {
-                        eval_u8_range_mask64(min_slice, lo, u8::MAX)
-                            & eval_u8_range_mask64(max_slice, 0, hi)
-                    } else {
-                        0
-                    };
-                    (pred_alive, pred_all)
-                }
-            }
-            CompiledBiophysRepr::MwDecaIntervals(ivs) if ivs.len() == 1 => {
-                let (lo, hi) = ivs[0];
+            } => self.evaluate_byte_lut_interval_zone_chunk64(
+                cp,
+                *col_id,
+                (*p_lo, *p_hi),
+                ZoneChunk64Ctx {
+                    base_cluster,
+                    n,
+                    alive_mask,
+                    need_all_match,
+                },
+            ),
+            CompiledBiophysRepr::MwDecaIntervals {
+                deca_ivs,
+                overflow_const_verdict,
+                ..
+            } if deca_ivs.len() == 1 => {
+                let (lo, hi) = deca_ivs[0];
                 let min_mw = &self.zone_min_mw[base_cluster..base_cluster + n];
                 let max_mw = &self.zone_max_mw[base_cluster..base_cluster + n];
-                let pred_alive = eval_u16_range_mask64(max_mw, lo, u16::MAX)
+                let mut pred_alive = eval_u16_range_mask64(max_mw, lo, u16::MAX)
                     & eval_u16_range_mask64(min_mw, 0, hi);
-                let pred_all = if need_all_match && (pred_alive & alive_mask) != 0 {
+                let mut pred_all = if need_all_match && (pred_alive & alive_mask) != 0 {
                     eval_u16_range_mask64(min_mw, lo, u16::MAX)
                         & eval_u16_range_mask64(max_mw, 0, hi)
                 } else {
                     0
                 };
+                if overflow_const_verdict.is_none() {
+                    let min_ovf_deca = match self.overflow {
+                        Some(ovf) if !ovf.mw_da_entries().0.is_empty() => {
+                            Some(MW_OVERFLOW_MIN_ZONE_DECA)
+                        }
+                        None => Some(u16::MAX),
+                        Some(_) => None,
+                    };
+                    if let Some(thresh) = min_ovf_deca {
+                        let cand = eval_u16_range_mask64(max_mw, thresh, u16::MAX) & alive_mask;
+                        self.patch_zone_chunk64_from_scalar(
+                            cp,
+                            base_cluster,
+                            cand,
+                            &mut pred_alive,
+                            &mut pred_all,
+                        );
+                    }
+                }
                 (pred_alive, pred_all)
             }
             _ => {
@@ -1543,7 +1686,19 @@ impl<'a> SoaBiophysView<'a> {
                     ..
                 } => {
                     let val = self.columns[col_id.as_usize()][seq_idx];
-                    if let Some((lo, hi)) = *single_interval {
+                    if *col_id == BiophysicsColumnId::CysPct
+                        && self.columns[BiophysicsColumnId::CysCount.as_usize()][seq_idx] == u8::MAX
+                    {
+                        eval_pct_sentinel_member(
+                            self,
+                            true,
+                            seq_idx,
+                            seq_len,
+                            val,
+                            lut,
+                            *single_interval,
+                        )
+                    } else if let Some((lo, hi)) = *single_interval {
                         val.wrapping_sub(lo) <= hi.wrapping_sub(lo)
                     } else {
                         (lut[(val >> 6) as usize] & (1u64 << (val & 63))) != 0
@@ -1553,7 +1708,7 @@ impl<'a> SoaBiophysView<'a> {
                     let val = self.columns[BiophysicsColumnId::Topology.as_usize()][seq_idx];
                     (lut[(val >> 6) as usize] & (1u64 << (val & 63))) != 0
                 }
-                CompiledBiophysRepr::MwDecaIntervals(_)
+                CompiledBiophysRepr::MwDecaIntervals { .. }
                 | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. }
                 | CompiledBiophysRepr::CoupledProPct { .. } => {
                     self.evaluate_member_complex(cp, seq_idx, seq_len, mean_res_mass_q)
@@ -1575,10 +1730,16 @@ impl<'a> SoaBiophysView<'a> {
         mean_res_mass_q: u8,
     ) -> bool {
         match &cp.repr {
-            CompiledBiophysRepr::MwDecaIntervals(ivs) => {
-                let mw_deca = member_mw_deca_da(seq_len, mean_res_mass_q);
-                ivs.iter().any(|&(lo, hi)| mw_deca >= lo && mw_deca <= hi)
+            CompiledBiophysRepr::MwDecaIntervals {
+                deca_ivs,
+                exact_da_ivs,
+                overflow_const_verdict,
+            } => MwEvalSpec {
+                deca_ivs,
+                exact_da_ivs,
+                overflow_const_verdict: *overflow_const_verdict,
             }
+            .matches_member(self, seq_idx, seq_len, mean_res_mass_q),
             CompiledBiophysRepr::CoupledHydro19TrpTyr {
                 req_biased_by_wy, ..
             } => {
@@ -1600,10 +1761,44 @@ impl<'a> SoaBiophysView<'a> {
                     return false;
                 };
                 let q = member_pro_pct_q(pro, seq_len);
-                if let Some((p_lo, p_hi)) = *single_interval {
-                    q >= p_lo && q <= p_hi
+                if pro == u8::MAX {
+                    eval_pct_sentinel_member(
+                        self,
+                        false,
+                        seq_idx,
+                        seq_len,
+                        q,
+                        lut,
+                        *single_interval,
+                    )
                 } else {
-                    (lut[(q >> 6) as usize] & (1u64 << (q & 63))) != 0
+                    pct_lut_contains(lut, *single_interval, q)
+                }
+            }
+            CompiledBiophysRepr::ByteLut {
+                lut,
+                single_interval,
+                col_id,
+                ..
+            } if *col_id == BiophysicsColumnId::CysPct => {
+                let (Some(&val), Some(&cys)) = (
+                    self.columns[BiophysicsColumnId::CysPct.as_usize()].get(seq_idx),
+                    self.columns[BiophysicsColumnId::CysCount.as_usize()].get(seq_idx),
+                ) else {
+                    return false;
+                };
+                if cys == u8::MAX {
+                    eval_pct_sentinel_member(
+                        self,
+                        true,
+                        seq_idx,
+                        seq_len,
+                        val,
+                        lut,
+                        *single_interval,
+                    )
+                } else {
+                    pct_lut_contains(lut, *single_interval, val)
                 }
             }
             CompiledBiophysRepr::ByteLut { .. } | CompiledBiophysRepr::Topology { .. } => false,

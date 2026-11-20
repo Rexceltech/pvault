@@ -1188,3 +1188,413 @@ fn test_multibranch_3di_syncmer_p3d_bridge_zero_false_negatives() {
         "Mixed anchored/unanchored multi-branch 3Di motif must not prune unanchored branch"
     );
 }
+
+fn build_lane2a_ops_fixture_vault(vpath: &std::path::Path) {
+    use pvault_core::types::{EntropyBin, Residue, TaxId, TopologyMode};
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    let cent_seq: Vec<Residue> = std::iter::repeat_n(Residue::A, 250).collect();
+    let mem_cent = IngestMember::centroid(
+        "P00001_HUMAN".to_owned(),
+        "Human enzyme EC=1.1.1.1 OS=Homo sapiens OX=9606 PE=1".to_owned(),
+        TaxId::new(9606),
+        250,
+    );
+    let delta = pvault_core::types::SequenceDelta {
+        start_pos: 0,
+        ops: vec![pvault_core::types::DeltaOp::Match {
+            len: std::num::NonZeroU16::new(150).unwrap(),
+        }],
+    };
+    let mem_delta = IngestMember::aligned_member(
+        "P00002_MOUSE".to_owned(),
+        "Mouse enzyme OS=Mus musculus OX=10090 PE=2".to_owned(),
+        TaxId::new(10090),
+        150,
+        90,
+        60,
+        delta,
+    );
+    writer
+        .add_cluster(IngestCluster {
+            family_accession: "FAM0".to_owned(),
+            family_id_name: "Enzyme".to_owned(),
+            col_entropy_bins: vec![EntropyBin::Conserved; 250],
+            centroid: cent_seq,
+            members: vec![mem_cent, mem_delta],
+        })
+        .unwrap();
+    let short_seq = vec![Residue::A, Residue::C, Residue::D, Residue::E, Residue::F];
+    let mem_null = IngestMember::centroid(
+        "P00003_NULL".to_owned(),
+        "Unannotated peptide".to_owned(),
+        None,
+        5,
+    );
+    writer
+        .add_cluster(IngestCluster {
+            family_accession: "FAM1".to_owned(),
+            family_id_name: "Short".to_owned(),
+            col_entropy_bins: vec![EntropyBin::Conserved; 5],
+            centroid: short_seq,
+            members: vec![mem_null],
+        })
+        .unwrap();
+    writer.finish(vpath).unwrap();
+}
+
+#[test]
+fn test_wave2_lane2a_ec_utf8_centroid_len_tax_pe_null_and_species_ops() {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vpath = tmp.path().join("lane2a_ops.pvault");
+    build_lane2a_ops_fixture_vault(&vpath);
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vpath).unwrap()).unwrap());
+    let env = ReaderOnlyDslEnv(Arc::clone(&reader));
+    let eval_q = |q: &str| -> Vec<u32> {
+        let expr = FilterExpr::parse(q).expect(q);
+        DslEval::new(&env)
+            .evaluate_filter_expr(&expr)
+            .expect(q)
+            .iter()
+            .collect()
+    };
+
+    // P0-1: Multi-byte UTF-8 EC queries never panic and return empty.
+    for q in ["ec = '€'", "ec ^= 'aα'", "ec ~= '€'"] {
+        assert_eq!(eval_q(q), Vec::<u32>::new(), "UTF-8 EC query failed: {q}");
+    }
+    assert_eq!(eval_q("ec = 'EC:1.1.1.1'"), vec![0]);
+
+    // P0-4: `NOT (centroid_len < 200) AND len < 190` matches delta member (seq_id=1, len=150).
+    let p04_not = eval_q("NOT (centroid_len < 200) AND len < 190");
+    let p04_pos = eval_q("centroid_len >= 200 AND len < 190");
+    assert_eq!(p04_not, vec![1]);
+    assert_eq!(p04_not, p04_pos);
+
+    // P1-3: `tax_id NOT BETWEEN` and `pe !=`/`NOT IN`/`NOT BETWEEN` include NULL (`seq_id=2`) == `NOT (...)`.
+    assert_eq!(
+        eval_q("tax_id NOT BETWEEN 1 AND 20000"),
+        eval_q("NOT (tax_id BETWEEN 1 AND 20000)")
+    );
+    assert_eq!(eval_q("tax_id NOT BETWEEN 1 AND 20000"), vec![2]);
+    assert_eq!(eval_q("pe != 1"), eval_q("NOT (pe = 1)"));
+    assert_eq!(eval_q("pe != 1"), vec![1, 2]);
+    assert_eq!(eval_q("pe NOT IN (1, 2)"), eval_q("NOT (pe IN (1, 2))"));
+    assert_eq!(eval_q("pe NOT IN (1, 2)"), vec![2]);
+    assert_eq!(
+        eval_q("pe NOT BETWEEN 1 AND 2"),
+        eval_q("NOT (pe BETWEEN 1 AND 2)")
+    );
+    assert_eq!(eval_q("pe NOT BETWEEN 1 AND 2"), vec![2]);
+
+    // P1-6: True `species` operator fidelity (`LIKE` exact, `=`, `^=`, `~=`, `LIKE '%...'`, `IN`).
+    for (q, expected) in [
+        ("species LIKE 'Homo'", vec![]),
+        ("species LIKE 'Homo sapiens'", vec![0]),
+        ("species LIKE 'HUMAN'", vec![0]),
+        ("species = 'Homo'", vec![0]),
+        ("species = 'Homo sapiens'", vec![0]),
+        ("species = 'HUMAN'", vec![0]),
+        ("species ^= 'Homo'", vec![0]),
+        ("species ^= 'sapiens'", vec![]),
+        ("species LIKE '%sapiens'", vec![0]),
+        ("species LIKE '%Homo'", vec![]),
+        ("species ~= 'sapiens'", vec![0]),
+        ("species IN ('Homo', 'Mus')", vec![]),
+        ("species IN ('HUMAN', 'Mus musculus')", vec![0, 1]),
+    ] {
+        assert_eq!(eval_q(q), expected, "species operator mismatch for {q}");
+    }
+    let exact_ast = FilterExpr::Pred(crate::dsl::ast::FieldPredicate::Species(
+        crate::dsl::ast::StringMatchPredicate::Exact {
+            pattern: "Homo".to_owned(),
+            polarity: crate::dsl::ast::PredicatePolarity::Positive,
+        },
+    ));
+    assert_eq!(
+        DslEval::new(&env)
+            .evaluate_filter_expr(&exact_ast)
+            .expect("exact ast")
+            .iter()
+            .collect::<Vec<_>>(),
+        Vec::<u32>::new()
+    );
+
+    // P2-5: Negated long motif does NOT prune shorter sequences via `collect_conjunctive_len_preds`.
+    assert_eq!(eval_q("motif != 'A-C-D-E-F-G-H-I-K-L'"), vec![0, 1, 2]);
+}
+
+fn build_lane2a_pvovf1_fixture_vault(
+    vpath: &std::path::Path,
+) -> (Vec<pvault_core::biophysics::BiophysicsSummaryDto>, Vec<u16>) {
+    use pvault_core::biophysics::BiophysicsSummaryDto;
+    use pvault_core::types::{EntropyBin, PolypeptideSlice, Residue, TopologyMode};
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+
+    let mut giant_pos = Vec::with_capacity(7200);
+    for _ in 0..400 {
+        giant_pos.extend_from_slice(&[
+            Residue::C,
+            Residue::P,
+            Residue::W,
+            Residue::K,
+            Residue::T,
+            Residue::N,
+            Residue::Q,
+            Residue::A,
+        ]);
+    }
+    for _ in 0..1000 {
+        giant_pos.extend_from_slice(&[Residue::V, Residue::T, Residue::Q, Residue::N]);
+    }
+
+    let mut neg_idr = Vec::with_capacity(400);
+    neg_idr.extend(std::iter::repeat_n(Residue::D, 100));
+    neg_idr.extend(std::iter::repeat_n(Residue::S, 300));
+
+    let mut multi_tm = Vec::with_capacity(17 * 32);
+    for _ in 0..17 {
+        multi_tm.extend(std::iter::repeat_n(Residue::L, 22));
+        multi_tm.extend(std::iter::repeat_n(Residue::D, 5));
+        multi_tm.extend(std::iter::repeat_n(Residue::K, 5));
+    }
+
+    let mut off_grid = Vec::new();
+    off_grid.extend(std::iter::repeat_n(Residue::A, 11));
+    off_grid.extend(std::iter::repeat_n(Residue::V, 2));
+    off_grid.extend(std::iter::repeat_n(Residue::D, 8));
+
+    let mut high_a280 = Vec::with_capacity(50);
+    high_a280.extend(std::iter::repeat_n(Residue::W, 40));
+    high_a280.extend(std::iter::repeat_n(Residue::A, 10));
+
+    let seqs = [
+        ("GIANT_POS", giant_pos),
+        ("NEG_IDR", neg_idr),
+        ("MULTI_TM", multi_tm),
+        ("OFF_GRID", off_grid),
+        ("HIGH_A280", high_a280),
+    ];
+    let dtos: Vec<BiophysicsSummaryDto> = seqs
+        .iter()
+        .map(|(_, s)| BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::full_length(s)))
+        .collect();
+    let exact_idrs: Vec<u16> = seqs
+        .iter()
+        .map(|(_, s)| pvault_core::biophysics::longest_idr_seg20(PolypeptideSlice::full_length(s)))
+        .collect();
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    for (idx, (acc, seq)) in seqs.iter().enumerate() {
+        let slen = u16::try_from(seq.len()).unwrap();
+        let mem = IngestMember::centroid((*acc).to_owned(), format!("desc {idx}"), None, slen);
+        writer
+            .add_cluster(IngestCluster {
+                family_accession: format!("F{idx}"),
+                family_id_name: format!("Fam{idx}"),
+                col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+                centroid: seq.clone(),
+                members: vec![mem],
+            })
+            .unwrap();
+    }
+    writer.finish(vpath).unwrap();
+    (dtos, exact_idrs)
+}
+
+#[test]
+fn test_wave2_lane2a_pvovf1_all_capped_columns_and_hybrid_float_precision() {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vpath = tmp.path().join("lane2a_pvovf1_float.pvault");
+    let (dtos, exact_idrs) = build_lane2a_pvovf1_fixture_vault(&vpath);
+
+    assert!(dtos[0].mw_da > 700_000.0);
+    assert!(dtos[0].cys_count >= 400 && dtos[0].pro_count >= 400 && dtos[0].trp_tyr_count >= 400);
+    assert_eq!(dtos[0].tm_helices, 0);
+    assert!(dtos[0].net_charge_ph74 > 70.0 && dtos[1].net_charge_ph74 < -70.0);
+    assert!(dtos[2].tm_helices >= 16);
+    assert!(dtos[3].gravy > 0.0 && dtos[3].gravy < 0.04);
+    assert!(
+        dtos[4]
+            .metric_value(pvault_core::biophysics::BiophysicsMetric::Uv280Extinction)
+            .unwrap()
+            > 10.0
+    );
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vpath).unwrap()).unwrap());
+    assert!(
+        reader
+            .index_view()
+            .soa_biophys()
+            .and_then(|s| s.overflow())
+            .is_some(),
+        "expected PVOVF1 overflow table to be written for saturated proteins"
+    );
+    let env = ReaderOnlyDslEnv(Arc::clone(&reader));
+    let eval_q = |q: &str| -> Vec<u32> {
+        let expr = FilterExpr::parse(q).expect(q);
+        DslEval::new(&env)
+            .evaluate_filter_expr(&expr)
+            .expect(q)
+            .iter()
+            .collect()
+    };
+
+    // P0-6 & P1-1: Excluded middle & exact PVOVF1 queries across saturated columns.
+    for (q, expected) in [
+        ("mw <= 655350 OR mw > 655350", vec![0, 1, 2, 3, 4]),
+        ("mw >= 700000", vec![0]),
+        ("cys > 255", vec![0]),
+        ("cys <= 280 OR cys > 280", vec![0, 1, 2, 3, 4]),
+        ("pro > 255", vec![0]),
+        ("trp_tyr > 255", vec![0]),
+        ("charge > 70.0", vec![0]),
+        ("charge < -70.0", vec![1]),
+        ("charge <= 70.0 OR charge > 70.0", vec![0, 1, 2, 3, 4]),
+        ("tm_helices >= 16", vec![2]),
+        ("tm_helices <= 15 OR tm_helices > 15", vec![0, 1, 2, 3, 4]),
+        (
+            "longest_idr <= 255 OR longest_idr > 255",
+            vec![0, 1, 2, 3, 4],
+        ),
+        ("a280 > 10.0", vec![4]),
+        ("a280 <= 5.10 OR a280 > 5.10", vec![0, 1, 2, 3, 4]),
+        // Exact CysPct & ProPct on `255`-saturated sequence 0 (400/7200 = 5.56% vs clamped 3.54%).
+        ("cys_pct > 4.5", vec![0]),
+        ("pro_pct > 4.5", vec![0]),
+        // P1-2: Off-grid & sub-bin continuous float precision.
+        ("gravy > 0.0 AND gravy < 0.04", vec![3]),
+    ] {
+        assert_eq!(eval_q(q), expected, "PVOVF1/float mismatch for {q}");
+    }
+    let expected_idr_ge_260: Vec<u32> = exact_idrs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &idr)| (idr >= 260).then_some(u32::try_from(i).unwrap()))
+        .collect();
+    assert!(expected_idr_ge_260.contains(&1));
+    assert_eq!(eval_q("longest_idr >= 260"), expected_idr_ge_260);
+    let exact_gravy_q = format!("gravy = {:.3}", dtos[3].gravy);
+    assert_eq!(eval_q(&exact_gravy_q), vec![3]);
+    let exact_pi_q = format!("pi = {:.2}", dtos[3].pi);
+    assert!(eval_q(&exact_pi_q).contains(&3));
+}
+
+#[test]
+fn test_wave2_lane2a_domain_arch_gap_negation_and_fallback_intervening() {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+    use pvault_core::types::{EntropyBin, Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vpath = tmp.path().join("lane2a_arch.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+
+    // Protein P1: A (1-50), B (56-105) [gap = 6], C (120-160).
+    // Protein P2: A (1-50), C (60-90), B (100-150) [intervening C between A and B!].
+    // Protein P3: A (1-50), B (101-150) [gap = 51].
+    let seq: Vec<Residue> = std::iter::repeat_n(Residue::A, 30).collect();
+    for (fam, members) in [
+        ("DOM_A", vec!["P1/1-50", "P2/1-50", "P3/1-50"]),
+        ("DOM_B", vec!["P1/56-105", "P2/100-150", "P3/101-150"]),
+        ("DOM_C", vec!["P1/120-160", "P2/60-90"]),
+    ] {
+        let mut ing_members = Vec::new();
+        for (i, acc) in members.into_iter().enumerate() {
+            if i == 0 {
+                ing_members.push(IngestMember::centroid(
+                    acc.to_owned(),
+                    "dom".to_owned(),
+                    None,
+                    30,
+                ));
+            } else {
+                let delta = pvault_core::types::SequenceDelta {
+                    start_pos: 0,
+                    ops: vec![pvault_core::types::DeltaOp::Match {
+                        len: std::num::NonZeroU16::new(30).unwrap(),
+                    }],
+                };
+                ing_members.push(IngestMember::aligned_member(
+                    acc.to_owned(),
+                    "dom".to_owned(),
+                    None,
+                    30,
+                    100,
+                    100,
+                    delta,
+                ));
+            }
+        }
+        writer
+            .add_cluster(IngestCluster {
+                family_accession: fam.to_owned(),
+                family_id_name: fam.to_owned(),
+                col_entropy_bins: vec![EntropyBin::Conserved; 30],
+                centroid: seq.clone(),
+                members: ing_members,
+            })
+            .unwrap();
+    }
+    writer.finish(&vpath).unwrap();
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vpath).unwrap()).unwrap());
+    let env = ReaderOnlyDslEnv(Arc::clone(&reader));
+    let eval_accs = |q: &str| -> Vec<String> {
+        let expr = FilterExpr::parse(q).expect(q);
+        let bm = DslEval::new(&env).evaluate_filter_expr(&expr).expect(q);
+        let mut out: Vec<String> = bm
+            .iter()
+            .map(|id| {
+                reader
+                    .metadata()
+                    .get_accession(pvault_core::types::SeqId::new(id).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        out.sort();
+        out
+    };
+
+    // Fallback without `.pdom` sidecar MUST load intervening C on P2 (`A~C~B` must NOT match `DOM_A~DOM_B`).
+    assert_eq!(
+        eval_accs("arch = 'DOM_A~DOM_B'"),
+        vec!["P1/1-50", "P1/56-105", "P3/1-50", "P3/101-150"]
+    );
+
+    // 0-rep wildcard linker gap propagation:
+    // - `DOM_A-[0..8]->*{0,1}~DOM_B` matches P1 (0-rep gap 6 <= 8), rejects P2 (1-rep gap A->C = 10 > 8) and P3 (0-rep gap 51 > 8)!
+    // - `DOM_A-[0..10]->*{0,1}~DOM_B` matches P1 (0-rep gap 6 <= 10) and P2 (1-rep gap A->C = 10 <= 10), still rejects P3 (0-rep gap 51 > 10)!
+    assert_eq!(
+        eval_accs("arch = 'DOM_A-[0..8]->*{0,1}~DOM_B'"),
+        vec!["P1/1-50", "P1/56-105"]
+    );
+    assert_eq!(
+        eval_accs("arch = 'DOM_A-[0..10]->*{0,1}~DOM_B'"),
+        vec!["P1/1-50", "P1/56-105", "P2/1-50", "P2/100-150", "P2/60-90"]
+    );
+
+    // Negated `arch != 'DOM_A~DOM_B'` excludes ALL domains of matching proteins P1 and P3 (including P1/120-160!), leaving ONLY P2!
+    assert_eq!(
+        eval_accs("arch != 'DOM_A~DOM_B'"),
+        vec!["P2/1-50", "P2/100-150", "P2/60-90"]
+    );
+}

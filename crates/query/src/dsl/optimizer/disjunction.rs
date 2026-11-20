@@ -30,7 +30,22 @@ fn extract_flat_branch_conjuncts(branch: &FilterExpr, out: &mut Vec<FilterExpr>)
                 extract_flat_branch_conjuncts(item, out);
             }
         }
+        // Scope-changing existential operators (`Chain`, `Protein`, `ClustersOf`) are strictly
+        // opaque leaf atoms during OR common-conjunct extraction: never inspect or hoist inner
+        // conjuncts across chain/protein/cluster scope boundaries (`INV-DSL-EXISTENTIAL-OPT-1`).
+        FilterExpr::Chain(_) | FilterExpr::Protein(_) | FilterExpr::ClustersOf(_) => {
+            out.push(branch.clone());
+        }
         other => out.push(other.clone()),
+    }
+}
+
+fn contains_scope_operator(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Chain(_) | FilterExpr::Protein(_) | FilterExpr::ClustersOf(_) => true,
+        FilterExpr::Not(inner) => contains_scope_operator(inner),
+        FilterExpr::And(items) | FilterExpr::Or(items) => items.iter().any(contains_scope_operator),
+        _ => false,
     }
 }
 
@@ -40,7 +55,7 @@ fn try_factor_common_or_conjuncts(
     rewrites: &mut u16,
     out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> Option<FilterExpr> {
-    if branches.len() < 2 {
+    if branches.len() < 2 || branches.iter().any(contains_scope_operator) {
         return None;
     }
     let branch_conjuncts: Vec<Vec<FilterExpr>> = branches

@@ -508,16 +508,24 @@ pub const fn member_mw_deca_da(seq_len: u16, mean_res_mass_q: u8) -> u16 {
     }
 }
 
+/// Computes a member's quantized residue percentage (`0.5%` steps, `0..=200`) from an exact
+/// unclamped `u16` residue `count` (e.g., hydrated from `PVOVF1`) and `seq_len`.
+#[inline]
+#[must_use]
+pub fn member_pct_q_exact(count: u16, seq_len: u16) -> u8 {
+    if count == 0 || seq_len == 0 {
+        return 0;
+    }
+    let pct = (f32::from(count) * 100.0) / f32::from(seq_len);
+    quantize_u8_sign_preserving(pct, 2.0, 200)
+}
+
 /// Computes a member's quantized Cysteine percentage (`0.5%` steps, `0..=200`) from its
 /// `RawSeqBiophys.cys` count and `seq_len`.
 #[inline]
 #[must_use]
 pub fn member_cys_pct_q(cys: u8, seq_len: u16) -> u8 {
-    if cys == 0 || seq_len == 0 {
-        return 0;
-    }
-    let pct = (f32::from(cys) * 100.0) / f32::from(seq_len);
-    quantize_u8_sign_preserving(pct, 2.0, 200)
+    member_pct_q_exact(u16::from(cys), seq_len)
 }
 
 /// Computes a member's quantized Proline percentage (`0.5%` steps, `0..=200`) from its

@@ -1282,7 +1282,6 @@ impl FieldPredicate {
                 tiers: tiers.clone(),
                 polarity: polarity.invert(),
             }),
-            Self::DomainArch(pat) => Some(Self::DomainArch(pat.invert())),
             Self::Ec(sp) => Some(Self::Ec(sp.invert())),
             Self::Location {
                 locations,
@@ -1306,6 +1305,8 @@ impl FieldPredicate {
             Self::LongestIdr(np) => Some(Self::LongestIdr(np.invert_ord())),
             Self::HasIntactNTerm(want) => Some(Self::HasIntactNTerm(!want)),
             Self::HasIntactCTerm(want) => Some(Self::HasIntactCTerm(!want)),
+            // Non-total / nullable / domain-sharded (`DomainArch`: positive emits matched domains
+            // only while negated excludes all protein domains) / existential `.p3d` predicates:
             _ => None,
         }
     }

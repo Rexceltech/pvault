@@ -373,7 +373,11 @@ fn collect_conjunctive_len_preds(
                 *hi = (*hi).min(mw_hi);
             }
         }
-        FilterExpr::Pred(FieldPredicate::PrositeMotif { pattern, .. }) => {
+        FilterExpr::Pred(FieldPredicate::PrositeMotif {
+            pattern,
+            polarity: PredicatePolarity::Positive,
+            ..
+        }) => {
             if let Ok(m_min) = u16::try_from(pattern.min_len()) {
                 *lo = (*lo).max(m_min);
             }
@@ -1969,6 +1973,21 @@ pub(crate) fn or_branch_sort_key_with_ctx(
     )
 }
 
+#[inline]
+fn est_biophys_1d_permille(
+    metric: BiophysicsMetric,
+    np: &NumericPredicate<f32>,
+    stats: &pvault_core::column_stats::VaultColumnStats,
+) -> u16 {
+    let hybrid = np.compile_biophys_hybrid(metric);
+    let cp = if hybrid.quantized.is_always_false() {
+        &hybrid.possible
+    } else {
+        &hybrid.quantized
+    };
+    cp.est_survival_permille(Some(stats))
+}
+
 fn est_leaf_predicate_permille(
     expr: &FilterExpr,
     pred: &FieldPredicate,
@@ -2022,9 +2041,9 @@ fn est_leaf_predicate_permille(
         FieldPredicate::HasIntactCTerm(want) => ctx
             .vault_stats
             .estimate_intact_c_term_survival_permille(*want),
-        FieldPredicate::Biophysics1d { metric, pred: np } => np
-            .compile_biophys_predicate(*metric)
-            .est_survival_permille(Some(ctx.vault_stats)),
+        FieldPredicate::Biophysics1d { metric, pred: np } => {
+            est_biophys_1d_permille(*metric, np, ctx.vault_stats)
+        }
         FieldPredicate::TmHelices(_)
         | FieldPredicate::CoiledCoils(_)
         | FieldPredicate::HasSignalPeptide(_)

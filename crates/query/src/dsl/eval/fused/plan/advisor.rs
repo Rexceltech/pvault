@@ -606,12 +606,14 @@ impl Tier0IndexAdvisor<'_> {
                 self.scale_parent_est(if *want { pos } else { pos.complement(n) })
             }
             FieldPredicate::Pe(np) => {
-                let sum: u64 = (0u8..=5)
-                    .filter(|&lvl| np.matches_ord(lvl))
-                    .filter_map(ProteinExistence::from_u8)
+                let (pos_np, is_negated) = np.split_negation();
+                let sum: u64 = ProteinExistence::ALL
+                    .into_iter()
+                    .filter(|pe| pos_np.matches_ord(pe.as_u8()))
                     .map(|pe| self.meta_idx.pe_cardinality(pe))
                     .sum();
-                self.scale_parent_est(CardinalityEstimate::exact(sum.min(n)))
+                let pos = CardinalityEstimate::exact(sum.min(n));
+                self.scale_parent_est(if is_negated { pos.complement(n) } else { pos })
             }
             FieldPredicate::Location {
                 locations,

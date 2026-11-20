@@ -51,7 +51,7 @@ pub(super) fn expr_contains_cold_description(expr: &FilterExpr) -> bool {
     }
 }
 
-fn is_negated_numeric_pred<T>(np: &NumericPredicate<T>) -> bool {
+pub(crate) fn is_negated_numeric_pred<T>(np: &NumericPredicate<T>) -> bool {
     matches!(
         np,
         NumericPredicate::Compare { op: CompOp::Ne, .. }
@@ -64,6 +64,26 @@ fn is_negated_numeric_pred<T>(np: &NumericPredicate<T>) -> bool {
                 ..
             }
     )
+}
+
+/// Returns `true` iff `pred` is a positive `.p3d` / `triad` predicate that implies `has_3d = true`.
+///
+/// Bare negated `.p3d` predicates (`!=`, `NOT IN`, `NOT BETWEEN`, `PredicatePolarity::Negated`)
+/// and `StructureLicense` (which can match 1D-only vaults) return `false` so Option A protein-level
+/// complement negation never falsely contradicts `has_3d = false` or restricts candidates to `acc_matches`.
+#[inline]
+#[must_use]
+pub(crate) fn p3d_pred_implies_has_3d(pred: &FieldPredicate) -> bool {
+    match pred {
+        FieldPredicate::StructureSource { polarity, .. }
+        | FieldPredicate::StructureCofactor { polarity, .. }
+        | FieldPredicate::Structure3diMotif { polarity, .. }
+        | FieldPredicate::StructureConstellation { polarity, .. } => {
+            *polarity == PredicatePolarity::Positive
+        }
+        FieldPredicate::Structure3d { pred, .. } => !is_negated_numeric_pred(pred),
+        _ => false,
+    }
 }
 
 const fn is_negated_string_pred(sp: &StringMatchPredicate) -> bool {

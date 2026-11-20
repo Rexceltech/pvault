@@ -60,8 +60,9 @@ fn compile_biophys_predicate_mw_matches_exhaustive_65536_scan() {
                 np.matches_f32(v)
             });
         assert_eq!(
-            fast, reference,
-            "Mismatch between binary-searched and exhaustive MolecularWeightDa compilation for {np:?}"
+            fast.mw_deca_intervals(),
+            reference.mw_deca_intervals(),
+            "Mismatch between binary-searched and exhaustive MolecularWeightDa deca-Da compilation for {np:?}"
         );
     }
 }
