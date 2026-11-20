@@ -439,14 +439,24 @@ fn eval_chain_count_in_chain_space<S: VaultStorage>(
             if is_full != want_full {
                 continue;
             }
-            if let Some(join_idx) = svc.p3d_join_bitmaps() {
-                ordered_sources.push(ChainCountSource::Join(svc, join_idx));
+            if svc.requires_p3d_join_sidecar() {
+                if let Some(join_idx) = svc.p3d_join_bitmaps() {
+                    ordered_sources.push(ChainCountSource::Join(svc, join_idx));
+                }
             } else if !svc.is_coindexed_p3d() {
                 ordered_sources.push(ChainCountSource::Exempt(build_exempt_chain_count_map(
                     svc, ctx.p3d, scope,
                 )));
             }
         }
+    }
+
+    if ordered_sources.is_empty() {
+        return if np.matches_ord(1) {
+            scope.clone()
+        } else {
+            RoaringBitmap::new()
+        };
     }
 
     let mut out = MonotonicRunBitmap::new();
@@ -1723,6 +1733,75 @@ mod tests {
             &FilterExpr::parse("clusters_of(clade = 'Mammalia')")?,
         )?;
         assert_eq!(bm_clade.iter().collect::<Vec<_>>(), vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_chain_count_prebuilt_sidecar_only_missing_skips_exempt_fallback() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let p3d_path = tmp.path().join("non_exempt_260.p3d");
+        let seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        let mut pw = StructureVaultWriter::new();
+        // Add 260 chains (> 256 exempt threshold) with two chains mapping to P00001.
+        for i in 0..260u32 {
+            let acc = if i < 2 {
+                format!("1TST_{i}")
+            } else {
+                format!("AF-P{i:05}-F1")
+            };
+            let sec = if i < 2 {
+                Some("P00001".to_owned())
+            } else {
+                Some(format!("P{i:05}"))
+            };
+            let src = if i == 0 {
+                StructureSource::WwPdb
+            } else {
+                StructureSource::AfdbSwissProt
+            };
+            push_fixture_chain(
+                &mut pw,
+                FixtureChainSpec {
+                    acc: &acc,
+                    sec: sec.as_deref(),
+                    seq_str: seq,
+                    tax: Some(9606),
+                    src,
+                    qual_q: if src.is_experimental() { 36 } else { 90 },
+                    cof: None,
+                },
+            )?;
+        }
+        pw.finish(&p3d_path)?;
+        let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+            &p3d_path,
+        )?)?);
+
+        let sto = format!("# STOCKHOLM 1.0\nsp|P00001|T1_HUMAN {seq}\n//\n");
+        let pv_path = tmp.path().join("non_exempt.pvault");
+        let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+        vw.finish(&pv_path)?;
+
+        let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+        let svc = VaultService::new(reader)
+            .with_p3d_join_policy(crate::service::P3dJoinLoadPolicy::PrebuiltSidecarOnly)
+            .with_structure_vault(Arc::clone(&p3d));
+        assert!(svc.requires_p3d_join_sidecar());
+        assert!(svc.p3d_join_bitmaps().is_none());
+
+        let mut u_p3d = RoaringBitmap::new();
+        u_p3d.insert_range(0..260);
+        assert!(
+            eval_p3d_chain_filter_expr(&p3d, &[&svc], &FilterExpr::parse("chain_count >= 2")?)?
+                .is_empty(),
+            "Missing .p3djoin under PrebuiltSidecarOnly must NOT run exempt certification fallback"
+        );
+        assert_eq!(
+            eval_p3d_chain_filter_expr(&p3d, &[&svc], &FilterExpr::parse("chain_count = 1")?)?,
+            u_p3d
+        );
         Ok(())
     }
 

@@ -238,7 +238,8 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let mut run_entries = Vec::new();
         let mut scratch_seq = Vec::new();
         let mut scratch_chain = Vec::new();
-        let mut seq_chains: Vec<(u32, Vec<P3dChainId>)> = Vec::new();
+        let mut seq_spans: Vec<(u32, usize, usize)> = Vec::new();
+        let mut flat_cids: Vec<P3dChainId> = Vec::new();
         let mut chain_scope = RoaringBitmap::new();
         for raw_id in base {
             let Some(sid) = SeqId::new(raw_id) else {
@@ -252,15 +253,16 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 &mut scratch_chain,
             );
             if !run_entries.is_empty() {
-                let mut cids = Vec::with_capacity(run_entries.len());
+                let start = flat_cids.len();
                 for e in &run_entries {
                     if e.chain_id.get() < num_chains {
                         chain_scope.insert(e.chain_id.get());
-                        cids.push(e.chain_id);
+                        flat_cids.push(e.chain_id);
                     }
                 }
-                if !cids.is_empty() {
-                    seq_chains.push((raw_id, cids));
+                let end = flat_cids.len();
+                if end > start {
+                    seq_spans.push((raw_id, start, end));
                 }
             }
         }
@@ -281,8 +283,11 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             return Ok(RoaringBitmap::new());
         }
         let mut out = MonotonicRunBitmap::new();
-        for (raw_id, cids) in seq_chains {
-            if cids.iter().any(|cid| matched_chains.contains(cid.get())) {
+        for (raw_id, start, end) in seq_spans {
+            if flat_cids[start..end]
+                .iter()
+                .any(|cid| matched_chains.contains(cid.get()))
+            {
                 out.push_monotonic(raw_id);
             }
         }
