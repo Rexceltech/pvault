@@ -253,7 +253,9 @@ fn eval_expr_row_oracle(expr: &FilterExpr, rows: &[OracleRow]) -> RoaringBitmap 
                 }
             }
         }
-        FilterExpr::Handle(_) => unreachable!("Handle not generated in Wave 1 oracle"),
+        FilterExpr::Handle(_) | FilterExpr::Chain(_) | FilterExpr::Protein(_) => {
+            unreachable!("Handle/Chain/Protein not generated in Wave 1 oracle")
+        }
     }
     out
 }

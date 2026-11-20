@@ -100,6 +100,38 @@ pub(super) fn optimize_node(
                 other => FilterExpr::ClustersOf(Box::new(other)),
             }
         }
+        FilterExpr::Chain(inner) => {
+            // Existential over joined .p3d chains (`INV-DSL-EXISTENTIAL-OPT-1`):
+            // never leak inner length/biophys bounds across scope, and `Chain(All)` == `has_3d = true` (NOT `All`).
+            let mut inner_bounds = None;
+            let opt_inner = optimize_node(inner, curated_sp, rewrites, &mut inner_bounds);
+            match opt_inner {
+                FilterExpr::Empty => {
+                    bump_rewrite(rewrites);
+                    FilterExpr::Empty
+                }
+                FilterExpr::All => {
+                    bump_rewrite(rewrites);
+                    FilterExpr::Pred(FieldPredicate::Has3d(
+                        super::ast::ConformationFilter::With3dEnsemble,
+                    ))
+                }
+                other => FilterExpr::Chain(Box::new(other)),
+            }
+        }
+        FilterExpr::Protein(inner) => {
+            // Existential over joined protein records (`INV-DSL-EXISTENTIAL-OPT-1`):
+            // `Protein(All)` is false on unjoined orphan .p3d chains so it must NOT rewrite to `All`.
+            let mut inner_bounds = None;
+            let opt_inner = optimize_node(inner, curated_sp, rewrites, &mut inner_bounds);
+            match opt_inner {
+                FilterExpr::Empty => {
+                    bump_rewrite(rewrites);
+                    FilterExpr::Empty
+                }
+                other => FilterExpr::Protein(Box::new(other)),
+            }
+        }
         FilterExpr::Not(inner) => optimize_not(inner, curated_sp, rewrites, out_len_bounds),
         FilterExpr::And(children) => optimize_and(children, curated_sp, rewrites, out_len_bounds),
         FilterExpr::Or(children) => optimize_or(children, curated_sp, rewrites, out_len_bounds),

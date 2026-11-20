@@ -144,6 +144,19 @@ impl DslSortedPageTarget for sort::RankedSeqIds {
 }
 
 #[inline]
+pub(crate) fn ensure_sort_chain_supported(
+    sort_chain: super::ast::FilterSortChain,
+) -> anyhow::Result<()> {
+    if let Some(p3d_sort) = sort_chain.first_p3d_sort() {
+        anyhow::bail!(
+            "Sort key '{}' requires cross-vault `.p3d` structure sorting (not yet enabled on sequence vault queries; Wave 3)",
+            p3d_sort.as_str()
+        );
+    }
+    Ok(())
+}
+
+#[inline]
 fn validate_sort_window(page: FilterPageRequest, sort_label: &str) -> anyhow::Result<u64> {
     let window = page.offset.saturating_add(u64::from(page.limit));
     if window > MAX_SORT_WINDOW {
@@ -209,7 +222,10 @@ impl FilterExpr {
                     | FieldPredicate::ClusterId(_)
                     | FieldPredicate::SeqId(_)
             ),
-            Self::ClustersOf(inner) | Self::Not(inner) => inner.has_vault_local_ordinals(),
+            Self::ClustersOf(inner)
+            | Self::Chain(inner)
+            | Self::Protein(inner)
+            | Self::Not(inner) => inner.has_vault_local_ordinals(),
             Self::And(children) | Self::Or(children) => {
                 children.iter().any(Self::has_vault_local_ordinals)
             }
@@ -227,7 +243,10 @@ impl FilterExpr {
                 p,
                 FieldPredicate::PrositeMotif { .. } | FieldPredicate::TerminalBiophysics(_)
             ),
-            Self::ClustersOf(inner) | Self::Not(inner) => inner.contains_prosite_motif(),
+            Self::ClustersOf(inner)
+            | Self::Chain(inner)
+            | Self::Protein(inner)
+            | Self::Not(inner) => inner.contains_prosite_motif(),
             Self::And(children) | Self::Or(children) => {
                 children.iter().any(Self::contains_prosite_motif)
             }
@@ -241,9 +260,13 @@ impl FilterExpr {
     pub fn is_centroid_subset(&self) -> bool {
         match self {
             Self::Empty => true,
-            Self::All | Self::Handle(_) | Self::Bitmap(_) | Self::ClustersOf(_) | Self::Not(_) => {
-                false
-            }
+            Self::All
+            | Self::Handle(_)
+            | Self::Bitmap(_)
+            | Self::ClustersOf(_)
+            | Self::Chain(_)
+            | Self::Protein(_)
+            | Self::Not(_) => false,
             Self::Pred(p) => matches!(p, FieldPredicate::IsCentroid(true)),
             Self::And(children) => children.iter().any(Self::is_centroid_subset),
             Self::Or(children) => {
@@ -257,7 +280,10 @@ fn expr_needs_ast_optimizer(expr: &FilterExpr) -> bool {
     match expr {
         FilterExpr::Pred(_) | FilterExpr::Empty | FilterExpr::All => true,
         FilterExpr::Bitmap(_) | FilterExpr::Handle(_) => false,
-        FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => expr_needs_ast_optimizer(inner),
+        FilterExpr::ClustersOf(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::Not(inner) => expr_needs_ast_optimizer(inner),
         FilterExpr::And(children) | FilterExpr::Or(children) => {
             children.iter().any(expr_needs_ast_optimizer)
         }
@@ -430,7 +456,7 @@ pub(crate) fn expr_benefits_from_early_or_complement(expr: &FilterExpr) -> bool 
                 | FieldPredicate::CoiledCoils(_)
                 | FieldPredicate::HasSignalPeptide(_)
         ),
-        FilterExpr::ClustersOf(_) => true,
+        FilterExpr::ClustersOf(_) | FilterExpr::Chain(_) | FilterExpr::Protein(_) => true,
         FilterExpr::Not(inner) => expr_benefits_from_early_or_complement(inner),
         FilterExpr::And(children) | FilterExpr::Or(children) => {
             children.iter().any(expr_benefits_from_early_or_complement)
@@ -625,6 +651,13 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                 }
             }
             FilterExpr::ClustersOf(inner) => self.eval_clusters_of_expr(inner, candidates),
+            // Wave 2: scoped chain/protein subqueries require multi-chain join evaluation.
+            FilterExpr::Chain(_) => anyhow::bail!(
+                "`chain(...)` scoped filter execution requires Wave 2 multi-chain evaluation (not yet enabled)"
+            ),
+            FilterExpr::Protein(_) => anyhow::bail!(
+                "`protein(...)` scoped filter execution requires Wave 2 protein-scope evaluation (not yet enabled)"
+            ),
             FilterExpr::Not(inner) => {
                 if let FilterExpr::Bitmap(ex_bm) = inner.as_ref() {
                     let mut out = match candidates {
@@ -675,12 +708,19 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             FilterExpr::Pred(
                 FieldPredicate::Description(_)
                 | FieldPredicate::DescriptionFused(_)
-                | FieldPredicate::Accession(super::ast::StringMatchPredicate::Contains { .. })
-                | FieldPredicate::FamilyName(super::ast::StringMatchPredicate::Contains { .. }),
+                | FieldPredicate::Accession(
+                    super::ast::StringMatchPredicate::Contains { .. }
+                    | super::ast::StringMatchPredicate::Suffix { .. },
+                )
+                | FieldPredicate::FamilyName(
+                    super::ast::StringMatchPredicate::Contains { .. }
+                    | super::ast::StringMatchPredicate::Suffix { .. },
+                ),
             ) => true,
-            FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
-                Self::expr_has_cold_substr_scan(inner)
-            }
+            FilterExpr::ClustersOf(inner)
+            | FilterExpr::Chain(inner)
+            | FilterExpr::Protein(inner)
+            | FilterExpr::Not(inner) => Self::expr_has_cold_substr_scan(inner),
             FilterExpr::And(children) | FilterExpr::Or(children) => {
                 children.iter().any(Self::expr_has_cold_substr_scan)
             }
@@ -918,6 +958,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
     ) -> anyhow::Result<O::Output> {
+        ensure_sort_chain_supported(page.effective_sort_chain())?;
         let opt =
             optimize_filter_expr_with_curated_sp(expr, self.reader().has_curated_signal_peptide())
                 .expr;
@@ -965,10 +1006,11 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         expr: &FilterExpr,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        let sort_chain = page.effective_sort_chain();
+        ensure_sort_chain_supported(sort_chain)?;
         if page.limit == 0 {
             return Ok(Vec::new());
         }
-        let sort_chain = page.effective_sort_chain();
         if sort_chain.len() > 1 && sort_chain.requires_post_selection_refinement() {
             let opt = optimize_filter_expr_with_curated_sp(
                 expr,
@@ -1154,6 +1196,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<O::Output> {
+        let sort_chain = page.effective_sort_chain();
+        ensure_sort_chain_supported(sort_chain)?;
         let total = bitmap.len();
         if page.limit == 0 || page.offset >= total {
             return Ok(O::Output::default());
@@ -1164,7 +1208,6 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             return Ok(O::Output::default());
         }
 
-        let sort_chain = page.effective_sort_chain();
         if sort_chain.len() > 1 {
             return O::select_multi_key(self, bitmap, page, take_count, filter_expr);
         }
@@ -1342,6 +1385,9 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             | FilterSortOrder::PctIdDesc
             | FilterSortOrder::PctIdAsc
             | FilterSortOrder::CovDesc
+            | FilterSortOrder::CovAsc
+            | FilterSortOrder::CentroidLenAsc
+            | FilterSortOrder::CentroidLenDesc
             | FilterSortOrder::MwAsc
             | FilterSortOrder::MwDesc => {
                 let range_a_len = u32::try_from(view.header().multi_member_seq_end)
@@ -1378,6 +1424,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
         let sort_chain = page.effective_sort_chain();
+        ensure_sort_chain_supported(sort_chain)?;
         if sort_chain.len() > 1 && sort_chain.requires_post_selection_refinement() {
             let total = bitmap.len();
             if page.limit == 0 || page.offset >= total {
@@ -1475,6 +1522,23 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         }
     }
 
+    fn fetch_page_record_header(
+        meta: &pvault_storage::metadata::MetadataIndex,
+        seq_id: SeqId,
+        raw_id: u32,
+        include_description: bool,
+    ) -> (String, String) {
+        if include_description {
+            meta.get_header(seq_id)
+                .unwrap_or_else(|_| (format!("seq_{raw_id}"), String::new()))
+        } else {
+            let acc = meta
+                .get_accession(seq_id)
+                .unwrap_or_else(|_| format!("seq_{raw_id}"));
+            (acc, String::new())
+        }
+    }
+
     fn materialize_filter_page_chunk(
         &self,
         raw_ids: &[u32],
@@ -1513,20 +1577,14 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                 let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
                     continue;
                 };
-                let (accession, description) = if mode.include_description {
-                    meta.get_header(seq_id)
-                        .unwrap_or_else(|_| (format!("seq_{raw_id}"), String::new()))
-                } else {
-                    let acc = meta
-                        .get_accession(seq_id)
-                        .unwrap_or_else(|_| format!("seq_{raw_id}"));
-                    (acc, String::new())
-                };
+                let (accession, description) =
+                    Self::fetch_page_record_header(meta, seq_id, raw_id, mode.include_description);
                 let tax_id = meta.seq_tax_id(seq_id).map(TaxId::get);
-                let (family_id, family_name) = match reader.family_for_cluster(cluster_id) {
-                    Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
-                    None => (None, None),
-                };
+                let (family_id, family_name) = reader
+                    .family_for_cluster(cluster_id)
+                    .map_or((None, None), |(fid, fname)| {
+                        (Some(fid.get()), Some(fname.into_owned()))
+                    });
                 let biophysics = if !mode.need_exact_biophysics
                     && let Some(ref soa) = soa_opt
                     && let Some(dto) = BiophysicsSummaryDto::from_soa_quantized_with_clusters(
@@ -1556,7 +1614,9 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                         soa.seq_termini(raw_id as usize)
                     });
                 let has_3d = self.has_3d_for_seq(seq_id);
-                let cluster_size = view.cluster_meta(cluster_id).map_or(1, |m| m.member_count);
+                let (cluster_size, centroid_len) = view
+                    .cluster_meta(cluster_id)
+                    .map_or((1, entry.seq_len), |m| (m.member_count, m.centroid_len));
                 let canonical_span =
                     crate::reader::lookup::resolve_seq_canonical_span1(reader, seq_id, &accession);
 
@@ -1565,6 +1625,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                     seq_id: raw_id,
                     cluster_id: cluster_id.get(),
                     cluster_size,
+                    centroid_len,
                     is_centroid: entry.local_delta_len == 0,
                     accession,
                     description,
@@ -1730,6 +1791,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<MetadataFilterReport> {
+        ensure_sort_chain_supported(page.effective_sort_chain())?;
         let reader = self.reader();
         let meta_index = reader.metadata();
         let matched_seq_count = bitmap.len();
@@ -2131,6 +2193,9 @@ pub(crate) fn est_branch_selectivity_permille_with_ctx(
                     .max(1)
             };
             u16::try_from(u64::from(inner_pm).saturating_mul(mult).clamp(1, 1000)).unwrap_or(1000)
+        }
+        FilterExpr::Chain(inner) | FilterExpr::Protein(inner) => {
+            est_branch_selectivity_permille_with_ctx(inner, ctx).clamp(1, 1000)
         }
         FilterExpr::Or(children) => {
             if children.is_empty() {

@@ -265,9 +265,10 @@ fn expr_contains_constellation(expr: &FilterExpr) -> bool {
             false
         }
         FilterExpr::Pred(p) => matches!(p, FieldPredicate::StructureConstellation { .. }),
-        FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
-            expr_contains_constellation(inner)
-        }
+        FilterExpr::ClustersOf(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::Not(inner) => expr_contains_constellation(inner),
         FilterExpr::And(children) | FilterExpr::Or(children) => {
             children.iter().any(expr_contains_constellation)
         }
@@ -316,6 +317,13 @@ fn eval_chain_expr<S: VaultStorage>(
             }
             Ok(&expanded & scope)
         }
+        // Wave 2: chain/protein scope execution on `.p3d` chains is implemented in Wave 2.
+        FilterExpr::Chain(_) => anyhow::bail!(
+            "`chain(...)` scoped filter execution on `.p3d` chains requires Wave 2 (not yet enabled)"
+        ),
+        FilterExpr::Protein(_) => anyhow::bail!(
+            "`protein(...)` scoped filter execution on `.p3d` chains requires Wave 2 (not yet enabled)"
+        ),
         FilterExpr::Not(inner) => {
             if scope.is_empty() {
                 return Ok(RoaringBitmap::new());
@@ -323,42 +331,7 @@ fn eval_chain_expr<S: VaultStorage>(
             let inner_bm = eval_chain_expr(ctx, inner, scope)?;
             Ok(scope - &inner_bm)
         }
-        FilterExpr::And(children) => {
-            if scope.is_empty() {
-                return Ok(RoaringBitmap::new());
-            }
-            let mut order: Vec<usize> = (0..children.len()).collect();
-            order.sort_by_key(|&idx| child_eval_order_key(&children[idx]));
-            let mut running = scope.clone();
-            let mut p3d_batch: Vec<&FieldPredicate> = Vec::new();
-            let flush_p3d_batch =
-                |running: &mut RoaringBitmap, p3d_batch: &mut Vec<&FieldPredicate>| {
-                    if !p3d_batch.is_empty() && !running.is_empty() {
-                        *running = ctx
-                            .coindexed_svc
-                            .eval_fused_p3d_predicates(Some(running), p3d_batch);
-                        p3d_batch.clear();
-                    }
-                };
-            for idx in order {
-                if running.is_empty() {
-                    break;
-                }
-                if let FilterExpr::Pred(pred) = &children[idx]
-                    && P3dPredicateSplit::is_p3d_field_predicate(pred)
-                {
-                    p3d_batch.push(pred);
-                    continue;
-                }
-                flush_p3d_batch(&mut running, &mut p3d_batch);
-                if running.is_empty() {
-                    break;
-                }
-                running = eval_chain_expr(ctx, &children[idx], &running)?;
-            }
-            flush_p3d_batch(&mut running, &mut p3d_batch);
-            Ok(running)
-        }
+        FilterExpr::And(children) => eval_chain_and_expr(ctx, children, scope),
         FilterExpr::Or(children) => {
             if scope.is_empty() || children.is_empty() {
                 return Ok(RoaringBitmap::new());
@@ -377,6 +350,46 @@ fn eval_chain_expr<S: VaultStorage>(
         }
         FilterExpr::Pred(pred) => eval_chain_pred(ctx, pred, scope),
     }
+}
+
+fn eval_chain_and_expr<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    children: &[FilterExpr],
+    scope: &RoaringBitmap,
+) -> anyhow::Result<RoaringBitmap> {
+    if scope.is_empty() {
+        return Ok(RoaringBitmap::new());
+    }
+    let mut order: Vec<usize> = (0..children.len()).collect();
+    order.sort_by_key(|&idx| child_eval_order_key(&children[idx]));
+    let mut running = scope.clone();
+    let mut p3d_batch: Vec<&FieldPredicate> = Vec::new();
+    let flush_p3d_batch = |running: &mut RoaringBitmap, p3d_batch: &mut Vec<&FieldPredicate>| {
+        if !p3d_batch.is_empty() && !running.is_empty() {
+            *running = ctx
+                .coindexed_svc
+                .eval_fused_p3d_predicates(Some(running), p3d_batch);
+            p3d_batch.clear();
+        }
+    };
+    for idx in order {
+        if running.is_empty() {
+            break;
+        }
+        if let FilterExpr::Pred(pred) = &children[idx]
+            && P3dPredicateSplit::is_p3d_field_predicate(pred)
+        {
+            p3d_batch.push(pred);
+            continue;
+        }
+        flush_p3d_batch(&mut running, &mut p3d_batch);
+        if running.is_empty() {
+            break;
+        }
+        running = eval_chain_expr(ctx, &children[idx], &running)?;
+    }
+    flush_p3d_batch(&mut running, &mut p3d_batch);
+    Ok(running)
 }
 
 fn apply_chain_polarity(
@@ -816,6 +829,10 @@ fn eval_chain_pred<S: VaultStorage>(
     match pred {
         FieldPredicate::Has3d(ConformationFilter::With3dEnsemble) => Ok(scope.clone()),
         FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble) => Ok(RoaringBitmap::new()),
+        // Wave 2: `chain_count` requires `P3dJoinIndex` multi-chain count sidecar.
+        FieldPredicate::ChainCount(_) => anyhow::bail!(
+            "`chain_count` predicate evaluation on `.p3d` chains requires Wave 2 multi-chain indexing (not yet enabled)"
+        ),
         FieldPredicate::StructureSource { .. }
         | FieldPredicate::StructureLicense { .. }
         | FieldPredicate::StructureCofactor { .. }
@@ -1228,12 +1245,26 @@ mod tests {
     fn test_all_66_canonical_fields_partition_u_p3d_and_inline_negation_matches_not()
     -> anyhow::Result<()> {
         assert_eq!(
-            ALL_66_CANONICAL_CLAUSE_PAIRS.len(),
+            ALL_66_CANONICAL_CLAUSE_PAIRS.len() + 1,
             CanonicalFilterField::ALL.len(),
-            "Clause table must cover all 66 CanonicalFilterField variants"
+            "Clause table covers all 66 Wave-1 executable CanonicalFilterField variants (+ 1 Wave-2 pending ChainCount == 67)"
         );
         let fx = build_demorgan_fixture()?;
         let services = [&fx.sprot_svc, &fx.pfam_svc];
+
+        for pending in [
+            "chain_count >= 1",
+            "chain(plddt >= 80)",
+            "protein(reviewed = true)",
+        ] {
+            let pending_expr = FilterExpr::parse(pending)?;
+            let err = eval_p3d_chain_filter_expr(&fx.p3d, &services, &pending_expr)
+                .expect_err("Wave-2 pending clause must fail closed on .p3d chain filter");
+            assert!(
+                !err.to_string().is_empty(),
+                "expected descriptive Wave-2 fail-closed error for {pending}"
+            );
+        }
 
         for &(pos_raw, neg_opt) in ALL_66_CANONICAL_CLAUSE_PAIRS {
             let pos_expr = FilterExpr::parse(pos_raw)?;

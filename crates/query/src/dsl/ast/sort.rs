@@ -5,7 +5,7 @@ use std::fmt;
 
 use super::dto::{FilteredClusterRecordDto, FilteredSeqRecordDto};
 
-/// Closed 38-variant sort order for sequence filter and motif search results
+/// Closed 47-variant sort order for sequence filter and motif search results
 /// (`Option<FilterSortOrder>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -105,6 +105,25 @@ pub enum FilterSortOrder {
     FcrAsc = 37,
     /// Highest Das-Pappu fraction of charged residues (`FCR`) first (`BiophysicsColumnId::FractionChargedResidues` Desc, refined by exact `fcr` Desc).
     FcrDesc = 38,
+    /// Highest `.p3d` State 0 mean `pLDDT` confidence score first (`Wave 2C`).
+    PlddtDesc = 39,
+    /// Best (lowest) `.p3d` experimental resolution in Ångströms first (`Wave 2C`).
+    ResolutionAsc = 40,
+    /// Largest `.p3d` conformational hinge backbone RMSD in Ångströms first (`Wave 2C`).
+    HingeRmsdDesc = 41,
+    /// Highest `.p3d` State 0 $\alpha$-helix percentage first (`Wave 2C`).
+    HelixPctDesc = 42,
+    /// Highest `.p3d` State 0 $\beta$-sheet percentage first (`Wave 2C`).
+    SheetPctDesc = 43,
+    /// Lowest alignment coverage to cluster centroid first (`RawSeqEntry.cov_to_centroid` Asc).
+    CovAsc = 44,
+    /// Lowest specific UV280 absorbance ($A_{280}^{0.1\%}$) first (`RawSeqBiophys.a280_q` Asc, refined by exact `a280` Asc).
+    #[serde(alias = "uv280_asc")]
+    A280Asc = 45,
+    /// Shortest cluster centroid sequence length first (`RawClusterMeta.centroid_len` Asc).
+    CentroidLenAsc = 46,
+    /// Longest cluster centroid sequence length first (`RawClusterMeta.centroid_len` Desc).
+    CentroidLenDesc = 47,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<FilterSortOrder>>() == 1);
@@ -138,13 +157,14 @@ impl FilterSortOrder {
                 Some(Self::SeqIdAsc)
             }
             "seq_id_desc" | "id_desc" | "cluster_id_desc" => Some(Self::SeqIdDesc),
-            "seq_len_asc" | "len_asc" | "length_asc" | "centroid_len_asc" => Some(Self::SeqLenAsc),
-            "seq_len_desc" | "len_desc" | "length_desc" | "centroid_len_desc" => {
-                Some(Self::SeqLenDesc)
-            }
+            "seq_len_asc" | "len_asc" | "length_asc" => Some(Self::SeqLenAsc),
+            "seq_len_desc" | "len_desc" | "length_desc" => Some(Self::SeqLenDesc),
+            "centroid_len_asc" => Some(Self::CentroidLenAsc),
+            "centroid_len_desc" => Some(Self::CentroidLenDesc),
             "pct_id_desc" | "pct_id" | "id_pct_desc" => Some(Self::PctIdDesc),
             "pct_id_asc" | "id_pct_asc" => Some(Self::PctIdAsc),
             "cov_desc" | "cov" | "coverage_desc" => Some(Self::CovDesc),
+            "cov_asc" | "coverage_asc" => Some(Self::CovAsc),
             "cluster_size_desc" | "members_desc" | "member_count_desc" | "matched_members_desc" => {
                 Some(Self::ClusterSizeDesc)
             }
@@ -166,6 +186,7 @@ impl FilterSortOrder {
             "mw_asc" | "mw_da_asc" => Some(Self::MwAsc),
             "mw_desc" | "mw_da_desc" => Some(Self::MwDesc),
             "a280_desc" | "uv280_desc" => Some(Self::A280Desc),
+            "a280_asc" | "uv280_asc" => Some(Self::A280Asc),
             "longest_idr_asc" | "idr_asc" => Some(Self::LongestIdrAsc),
             "longest_idr_desc" | "idr_desc" => Some(Self::LongestIdrDesc),
             "tm_helices_asc" | "tm_asc" => Some(Self::TmHelicesAsc),
@@ -180,11 +201,30 @@ impl FilterSortOrder {
             "pro_pct_desc" => Some(Self::ProPctDesc),
             "fcr_asc" => Some(Self::FcrAsc),
             "fcr_desc" => Some(Self::FcrDesc),
+            "plddt_desc" => Some(Self::PlddtDesc),
+            "resolution_asc" => Some(Self::ResolutionAsc),
+            "hinge_rmsd_desc" => Some(Self::HingeRmsdDesc),
+            "helix_pct_desc" => Some(Self::HelixPctDesc),
+            "sheet_pct_desc" => Some(Self::SheetPctDesc),
             _ => None,
         }
     }
 
-    /// Returns a canonical metric family ID (`1..=20`) used to detect duplicate sort columns in [`FilterSortChain`].
+    /// Returns `true` iff this sort key targets a `.p3d` structural metric (`Wave 2C`).
+    #[inline]
+    #[must_use]
+    pub const fn is_p3d_sort(self) -> bool {
+        matches!(
+            self,
+            Self::PlddtDesc
+                | Self::ResolutionAsc
+                | Self::HingeRmsdDesc
+                | Self::HelixPctDesc
+                | Self::SheetPctDesc
+        )
+    }
+
+    /// Returns a canonical metric family ID (`1..=26`) used to detect duplicate sort columns in [`FilterSortChain`].
     #[inline]
     #[must_use]
     pub const fn metric_family_id(self) -> u8 {
@@ -192,7 +232,7 @@ impl FilterSortOrder {
             Self::SeqIdAsc | Self::SeqIdDesc => 1,
             Self::SeqLenAsc | Self::SeqLenDesc => 2,
             Self::PctIdDesc | Self::PctIdAsc => 3,
-            Self::CovDesc => 4,
+            Self::CovDesc | Self::CovAsc => 4,
             Self::ClusterSizeDesc | Self::ClusterSizeAsc => 5,
             Self::GravyAsc | Self::GravyDesc => 6,
             Self::PiAsc | Self::PiDesc => 7,
@@ -201,7 +241,7 @@ impl FilterSortOrder {
             Self::SeqEntropyDesc | Self::SeqEntropyAsc => 10,
             Self::CysCountAsc | Self::CysCountDesc => 11,
             Self::MwAsc | Self::MwDesc => 12,
-            Self::A280Desc => 13,
+            Self::A280Desc | Self::A280Asc => 13,
             Self::LongestIdrAsc | Self::LongestIdrDesc => 14,
             Self::TmHelicesAsc | Self::TmHelicesDesc => 15,
             Self::CoiledCoilsAsc | Self::CoiledCoilsDesc => 16,
@@ -209,6 +249,12 @@ impl FilterSortOrder {
             Self::AromaticPctAsc | Self::AromaticPctDesc => 18,
             Self::ProPctAsc | Self::ProPctDesc => 19,
             Self::FcrAsc | Self::FcrDesc => 20,
+            Self::PlddtDesc => 21,
+            Self::ResolutionAsc => 22,
+            Self::HingeRmsdDesc => 23,
+            Self::HelixPctDesc => 24,
+            Self::SheetPctDesc => 25,
+            Self::CentroidLenAsc | Self::CentroidLenDesc => 26,
         }
     }
 
@@ -255,6 +301,15 @@ impl FilterSortOrder {
             Self::ProPctDesc => "pro_pct_desc",
             Self::FcrAsc => "fcr_asc",
             Self::FcrDesc => "fcr_desc",
+            Self::PlddtDesc => "plddt_desc",
+            Self::ResolutionAsc => "resolution_asc",
+            Self::HingeRmsdDesc => "hinge_rmsd_desc",
+            Self::HelixPctDesc => "helix_pct_desc",
+            Self::SheetPctDesc => "sheet_pct_desc",
+            Self::CovAsc => "cov_asc",
+            Self::A280Asc => "a280_asc",
+            Self::CentroidLenAsc => "centroid_len_asc",
+            Self::CentroidLenDesc => "centroid_len_desc",
         }
     }
 
@@ -269,9 +324,12 @@ impl FilterSortOrder {
                 | Self::SeqIdDesc
                 | Self::SeqLenAsc
                 | Self::SeqLenDesc
+                | Self::CentroidLenAsc
+                | Self::CentroidLenDesc
                 | Self::PctIdDesc
                 | Self::PctIdAsc
                 | Self::CovDesc
+                | Self::CovAsc
                 | Self::ClusterSizeDesc
                 | Self::ClusterSizeAsc
                 | Self::LongestIdrAsc
@@ -280,6 +338,11 @@ impl FilterSortOrder {
                 | Self::TmHelicesDesc
                 | Self::CoiledCoilsAsc
                 | Self::CoiledCoilsDesc
+                | Self::PlddtDesc
+                | Self::ResolutionAsc
+                | Self::HingeRmsdDesc
+                | Self::HelixPctDesc
+                | Self::SheetPctDesc
         )
     }
 
@@ -373,6 +436,16 @@ impl FilterSortOrder {
             Self::ProPctDesc => b.biophysics.pro_pct.total_cmp(&a.biophysics.pro_pct),
             Self::FcrAsc => a.biophysics.fcr.total_cmp(&b.biophysics.fcr),
             Self::FcrDesc => b.biophysics.fcr.total_cmp(&a.biophysics.fcr),
+            Self::CovAsc => a.cov_to_centroid.cmp(&b.cov_to_centroid),
+            Self::A280Asc => a.biophysics.a280.total_cmp(&b.biophysics.a280),
+            Self::CentroidLenAsc => a.centroid_len.cmp(&b.centroid_len),
+            Self::CentroidLenDesc => b.centroid_len.cmp(&a.centroid_len),
+            // Wave 2C: `.p3d` structural sorts fail closed before record materialization.
+            Self::PlddtDesc
+            | Self::ResolutionAsc
+            | Self::HingeRmsdDesc
+            | Self::HelixPctDesc
+            | Self::SheetPctDesc => core::cmp::Ordering::Equal,
         }
     }
 
@@ -489,6 +562,20 @@ impl FilterSortChain {
     pub fn as_slice(&self) -> &[FilterSortOrder] {
         let n = (self.len as usize).clamp(1, MAX_SORT_CHAIN_KEYS);
         &self.keys[..n]
+    }
+
+    /// Returns the first `.p3d` structural sort key in this chain, if any (`Wave 2C` fail-closed guard).
+    #[inline]
+    #[must_use]
+    pub fn first_p3d_sort(&self) -> Option<FilterSortOrder> {
+        self.as_slice().iter().copied().find(|k| k.is_p3d_sort())
+    }
+
+    /// Returns `true` if any key in this chain targets a `.p3d` structural metric (`Wave 2C`).
+    #[inline]
+    #[must_use]
+    pub fn has_p3d_sort(&self) -> bool {
+        self.first_p3d_sort().is_some()
     }
 
     /// Returns `true` if any key in the chain requires exact `f32` biophysical refinement.

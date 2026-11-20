@@ -42,7 +42,9 @@ impl Tier0SubCost {
             FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
                 Self::PrecomputedBitmapOrId
             }
-            FilterExpr::ClustersOf(inner) => Self::of_expr(inner).max(Self::BoundedRangeUnion),
+            FilterExpr::ClustersOf(inner)
+            | FilterExpr::Chain(inner)
+            | FilterExpr::Protein(inner) => Self::of_expr(inner).max(Self::BoundedRangeUnion),
             FilterExpr::Not(inner) => Self::of_expr(inner),
             FilterExpr::And(children) | FilterExpr::Or(children) => children
                 .iter()
@@ -116,12 +118,19 @@ impl Tier0SubCost {
                 polarity: PredicatePolarity::Positive,
                 ..
             }) => Self::SingleKeyDictLookup,
-            FieldPredicate::FamilyName(StringMatchPredicate::Contains { .. })
-            | FieldPredicate::Gene(StringMatchPredicate::Contains { .. })
+            FieldPredicate::FamilyName(
+                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+            )
+            | FieldPredicate::Gene(
+                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+            )
+            | FieldPredicate::Ec(
+                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+            )
             | FieldPredicate::Species(_) => Self::DictionaryLinearScan,
-            FieldPredicate::Accession(StringMatchPredicate::Contains { .. }) => {
-                Self::AccessionArenaScan
-            }
+            FieldPredicate::Accession(
+                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+            ) => Self::AccessionArenaScan,
             FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_) => {
                 Self::HeaderPageColdScan
             }
@@ -375,6 +384,7 @@ impl Tier0IndexAdvisor<'_> {
                     (values.len() as u64, *polarity)
                 }
                 StringMatchPredicate::Prefix { polarity, .. }
+                | StringMatchPredicate::Suffix { polarity, .. }
                 | StringMatchPredicate::Contains { polarity, .. } => (16u64, *polarity),
             };
             let pos = CardinalityEstimate::heuristic(
@@ -436,6 +446,7 @@ impl Tier0IndexAdvisor<'_> {
                 }
             }
             StringMatchPredicate::Prefix { polarity, .. }
+            | StringMatchPredicate::Suffix { polarity, .. }
             | StringMatchPredicate::Contains { polarity, .. } => {
                 let pos = CardinalityEstimate::heuristic(
                     self.mean_cluster_size().saturating_mul(16).min(n.max(1)),
@@ -520,6 +531,7 @@ impl Tier0IndexAdvisor<'_> {
                 }
             }
             StringMatchPredicate::Prefix { polarity, .. }
+            | StringMatchPredicate::Suffix { polarity, .. }
             | StringMatchPredicate::Contains { polarity, .. } => {
                 let pos = CardinalityEstimate::heuristic(prefix_fallback.min(n.max(1)));
                 match polarity {

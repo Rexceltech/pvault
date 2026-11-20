@@ -653,6 +653,8 @@ pub fn format_filter_expr(expr: &FilterExpr) -> String {
         FilterExpr::Bitmap(bm) => format!("BITMAP(len={})", bm.len()),
         FilterExpr::Pred(p) => format_field_pred(p),
         FilterExpr::ClustersOf(inner) => format!("clusters_of({})", format_filter_expr(inner)),
+        FilterExpr::Chain(inner) => format!("chain({})", format_filter_expr(inner)),
+        FilterExpr::Protein(inner) => format!("protein({})", format_filter_expr(inner)),
         FilterExpr::Not(inner) => format!("NOT ({})", format_filter_expr(inner)),
         FilterExpr::And(children) => {
             let parts: Vec<String> = children
@@ -737,6 +739,14 @@ fn format_string_pred(field: &str, sp: &StringMatchPredicate) -> String {
                 "^="
             };
             format!("{field} {op} '{prefix}'")
+        }
+        StringMatchPredicate::Suffix { suffix, polarity } => {
+            let op = if matches!(polarity, PredicatePolarity::Negated) {
+                "NOT LIKE"
+            } else {
+                "LIKE"
+            };
+            format!("{field} {op} '%{suffix}'")
         }
         StringMatchPredicate::Contains { needle, polarity } => {
             let op = if matches!(polarity, PredicatePolarity::Negated) {
@@ -872,6 +882,7 @@ fn format_tier0_field_pred(pred: &FieldPredicate) -> Option<String> {
         FieldPredicate::Pe(np) => format_numeric_pred("pe", np),
         FieldPredicate::Reviewed(b) => format!("reviewed = {b}"),
         FieldPredicate::Has3d(cf) => format!("has_3d({cf:?})"),
+        FieldPredicate::ChainCount(np) => format_numeric_pred("chain_count", np),
         FieldPredicate::Tier { tiers, polarity } => {
             let op = if matches!(polarity, PredicatePolarity::Negated) {
                 "NOT IN"

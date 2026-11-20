@@ -257,7 +257,7 @@ pub const SCIENTIFIC_QUERY_PLAYBOOK: [QueryPresetEntry; 30] = [
         id: "zinc_3d_tetrahedral_site",
         category: QueryPresetCategory::CofactorAndMetal3D,
         title: "3D Tetrahedral Cys/His Zinc-Binding Constellation",
-        where_expr: "has_3d = true AND plddt >= 80.0 AND triad = 'C1-C2:3.0..6.8, C1-H1:3.0..6.8'",
+        where_expr: "has_3d = true AND plddt >= 80.0 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8'",
         description: "3D geometric constellation filter identifying pre-organized Cys-Cys-His metal-chelation pockets within 3.0-6.8 A in high-confidence structures",
         recommended_sort: Some("plddt_desc"),
     },

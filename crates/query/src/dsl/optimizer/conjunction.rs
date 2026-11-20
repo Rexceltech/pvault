@@ -1155,7 +1155,9 @@ impl AndConjunctionState {
         let mut desc_node_count = 0usize;
         for expr in &self.kept_exprs {
             match expr {
-                FilterExpr::Pred(FieldPredicate::Description(sp)) => {
+                FilterExpr::Pred(FieldPredicate::Description(sp))
+                    if !matches!(sp, StringMatchPredicate::Suffix { .. }) =>
+                {
                     desc_node_count += 1;
                     combined_bloom.union_with(sp.positive_trigram_bloom_256());
                     if !desc_preds.contains(sp) {
@@ -1179,10 +1181,9 @@ impl AndConjunctionState {
             self.kept_exprs.retain(|e| {
                 !matches!(
                     e,
-                    FilterExpr::Pred(
-                        FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_)
-                    )
-                )
+                    FilterExpr::Pred(FieldPredicate::Description(sp))
+                        if !matches!(sp, StringMatchPredicate::Suffix { .. })
+                ) && !matches!(e, FilterExpr::Pred(FieldPredicate::DescriptionFused(_)))
             });
             self.kept_exprs
                 .push(FilterExpr::Pred(FieldPredicate::DescriptionFused(

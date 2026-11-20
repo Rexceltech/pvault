@@ -886,3 +886,305 @@ fn test_curated_swissprot_sp_5path_hydration_and_motif_soundness() {
         .unwrap();
     assert!(neg_motif.summary.records.iter().all(|r| r.seq_id != 0));
 }
+
+#[test]
+fn test_suffix_eval_cold_deferral_and_ec_wildcard_end_to_end() {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+    use crate::dsl::eval::fused::plan::FusedAndPlan;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vault_path = tmp.path().join("suffix_ec.pvault");
+    write_joint_uniprot_fixture_vault(&vault_path);
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
+    let env = ReaderOnlyDslEnv(Arc::clone(&reader));
+    let eval = DslEval::new(&env);
+
+    // 1. `ec = '2.*.*'` matches the same sequence(s) as `ec ^= '2.'` and `ec = '2.4.1.15'`.
+    let bm_ec_star = eval
+        .evaluate_filter_expr(&FilterExpr::parse("ec = '2.*.*'").unwrap())
+        .unwrap();
+    let bm_ec_prefix = eval
+        .evaluate_filter_expr(&FilterExpr::parse("ec ^= '2.'").unwrap())
+        .unwrap();
+    assert_eq!(bm_ec_star, bm_ec_prefix);
+    assert!(bm_ec_star.contains(0));
+    assert!(!bm_ec_star.contains(1));
+
+    // 2. Storage-frozen `Suffix` evaluation across `gene`, `ec`, `species`, `accession`, `description`.
+    let bm_gene_suf = eval
+        .evaluate_filter_expr(&FilterExpr::parse("gene LIKE '%11'").unwrap())
+        .unwrap();
+    assert_eq!(bm_gene_suf.iter().collect::<Vec<_>>(), vec![0]);
+
+    let bm_ec_suf = eval
+        .evaluate_filter_expr(&FilterExpr::parse("ec LIKE '%.15'").unwrap())
+        .unwrap();
+    assert_eq!(bm_ec_suf.iter().collect::<Vec<_>>(), vec![0]);
+
+    let bm_species_suf = eval
+        .evaluate_filter_expr(&FilterExpr::parse("species LIKE '%sapiens'").unwrap())
+        .unwrap();
+    assert_eq!(bm_species_suf.iter().collect::<Vec<_>>(), vec![1]);
+
+    let bm_acc_suf = eval
+        .evaluate_filter_expr(&FilterExpr::parse("accession LIKE '%_ARATH'").unwrap())
+        .unwrap();
+    assert_eq!(bm_acc_suf.iter().collect::<Vec<_>>(), vec![0]);
+
+    let bm_desc_suf = eval
+        .evaluate_filter_expr(&FilterExpr::parse("description LIKE '%esc'").unwrap())
+        .unwrap();
+    assert_eq!(bm_desc_suf.len(), 2);
+
+    // 3. Cold deferral: `Suffix` on `description` / `accession` / `family` routes to `deferred_cold_desc_exprs`
+    //    when paired with a selective 1D/Tier-0 predicate.
+    let cold_expr =
+        FilterExpr::parse("len >= 10 AND accession LIKE '%ARATH' AND description LIKE '%esc'")
+            .unwrap();
+    let FilterExpr::And(children) = &cold_expr else {
+        panic!("expected And");
+    };
+    let flat: Vec<&FilterExpr> = children.iter().collect();
+    let plan = FusedAndPlan::from_flat_conjuncts_with_context(flat, None, None);
+    assert_eq!(
+        plan.deferred_cold_desc_exprs.len(),
+        2,
+        "expected both accession and description Suffix predicates to defer after Pass 1/2"
+    );
+}
+
+fn build_sort_and_wave2_test_service(
+    vault_path: &std::path::Path,
+) -> crate::service::VaultService<pvault_storage::backend::LocalMmapStorage> {
+    use crate::service::VaultService;
+    use pvault_core::types::{EntropyBin, Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+    use std::sync::Arc;
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    let c0_cent: Vec<Residue> = b"WWWWWWWWWWWWWWWWWWWW"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let c0_mem_delta = pvault_core::types::SequenceDelta {
+        start_pos: 0,
+        ops: vec![pvault_core::types::DeltaOp::Match {
+            len: std::num::NonZeroU16::new(12).unwrap(),
+        }],
+    };
+    writer
+        .add_cluster(IngestCluster {
+            family_accession: "PF00001".to_owned(),
+            family_id_name: "FAM1".to_owned(),
+            col_entropy_bins: vec![EntropyBin::Conserved; c0_cent.len()],
+            centroid: c0_cent,
+            members: vec![
+                IngestMember::centroid("C0_CENT".to_owned(), "d0".to_owned(), None, 20),
+                IngestMember::aligned_member(
+                    "C0_MEM".to_owned(),
+                    "d1".to_owned(),
+                    None,
+                    12,
+                    90,
+                    60,
+                    c0_mem_delta,
+                ),
+            ],
+        })
+        .unwrap();
+
+    let c1_cent: Vec<Residue> = b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    writer
+        .add_cluster(IngestCluster {
+            family_accession: "PF00002".to_owned(),
+            family_id_name: "FAM2".to_owned(),
+            col_entropy_bins: vec![EntropyBin::Conserved; c1_cent.len()],
+            centroid: c1_cent,
+            members: vec![IngestMember::centroid(
+                "C1_CENT".to_owned(),
+                "d2".to_owned(),
+                None,
+                35,
+            )],
+        })
+        .unwrap();
+    writer.finish(vault_path).unwrap();
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(vault_path).unwrap()).unwrap());
+    VaultService::new(reader)
+}
+
+#[test]
+fn test_wave2_fail_closed_execution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = build_sort_and_wave2_test_service(&tmp.path().join("wave2_fail.pvault"));
+
+    for where_clause in [
+        "chain(plddt >= 80)",
+        "protein(reviewed = true)",
+        "chain_count >= 1",
+    ] {
+        let spec = MetadataFilterSpec::parse_where(Some(where_clause)).unwrap();
+        assert!(
+            svc.filter_metadata(&spec).is_err(),
+            "Wave-2 clause '{where_clause}' must fail closed"
+        );
+    }
+    for sort_wire in ["plddt_desc", "resolution_asc", "gravy_asc,plddt_desc"] {
+        let chain = FilterSortChain::parse_str(sort_wire).unwrap();
+        for limit in [0u16, 10u16] {
+            let spec = MetadataFilterSpec::new(FilterExpr::All).with_page(
+                FilterPageRequest::new(0, limit, chain.primary()).with_sort_chain(chain),
+            );
+            assert!(
+                svc.filter_metadata_with_summary(&spec).is_err(),
+                "p3d sort '{sort_wire}' with limit={limit} must fail closed"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_centroid_len_cov_a280_live_sorting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = build_sort_and_wave2_test_service(&tmp.path().join("sort_live.pvault"));
+
+    let clen_desc = svc
+        .filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(
+            FilterPageRequest::new(0, 10, FilterSortOrder::CentroidLenDesc),
+        ))
+        .unwrap();
+    assert_eq!(clen_desc.summary.records[0].accession, "C1_CENT");
+    assert_eq!(clen_desc.summary.records[0].centroid_len, 35);
+
+    let clen_asc = svc
+        .filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(
+            FilterPageRequest::new(0, 10, FilterSortOrder::CentroidLenAsc),
+        ))
+        .unwrap();
+    assert_eq!(clen_asc.summary.records[0].centroid_len, 20);
+    assert_eq!(clen_asc.summary.records[1].centroid_len, 20);
+    assert_eq!(clen_asc.summary.records[2].centroid_len, 35);
+
+    let multi_chain = FilterSortChain::parse_str("centroid_len_desc,gravy_asc").unwrap();
+    let multi_res = svc
+        .filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(
+            FilterPageRequest::new(0, 10, multi_chain.primary()).with_sort_chain(multi_chain),
+        ))
+        .unwrap();
+    assert_eq!(multi_res.summary.records[0].accession, "C1_CENT");
+
+    let cov_asc = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
+                0,
+                10,
+                FilterSortOrder::CovAsc,
+            )),
+        )
+        .unwrap();
+    assert_eq!(cov_asc.summary.records[0].accession, "C0_MEM");
+    assert_eq!(cov_asc.summary.records[0].cov_to_centroid, 60);
+
+    let a280_asc = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
+                0,
+                10,
+                FilterSortOrder::A280Asc,
+            )),
+        )
+        .unwrap();
+    assert_eq!(a280_asc.summary.records[0].accession, "C1_CENT");
+}
+
+#[test]
+fn test_multibranch_3di_syncmer_p3d_bridge_zero_false_negatives() {
+    use crate::service::eval_p3d_chain_filter_expr;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_core::types::{CanonicalSpan0, Residue, State3Di, StructureSource};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::f32::consts::PI;
+    use std::sync::Arc;
+
+    let parse_3di = |s: &str| -> Vec<State3Di> {
+        s.bytes()
+            .map(|b| State3Di::from_u8(b - b'A').unwrap())
+            .collect()
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let p3d_path = tmp.path().join("multi_3di.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(tmp.path());
+
+    // Chain 0 carries branch-0 3Di states; Chain 1 carries branch-1 3Di states; Chain 2 carries neither.
+    for (acc, s3di) in [
+        ("CH0_A", "TTTTDFAAHKNTTTT"),
+        ("CH1_A", "TTTTPRAAFHKTTTT"),
+        ("CH2_A", "TTTTTTTTTTTTTTT"),
+    ] {
+        let residues: Vec<Residue> = std::iter::repeat_n(Residue::A, s3di.len()).collect();
+        let angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap();
+        let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).unwrap()).unwrap();
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: format!("Chain {acc}"),
+            tax_id: None,
+            residues,
+            span,
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 90,
+            col1_worst_quality_q: 85,
+            states_3di: parse_3di(s3di),
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .unwrap();
+    }
+    pw.finish(&p3d_path).unwrap();
+
+    let p3d = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).unwrap()).unwrap(),
+    );
+    // Both branches yield strict syncmer anchors (`[ABC][ABC]` at offset 2 -> hash 0 open syncmer).
+    let expr_both_anchored = FilterExpr::parse(
+        "motif_3di = '[DE][FG][ABC][ABC][HIJ][KLM][NO]|[PQ][RST][ABC][ABC][FG][HIJ][KLM]'",
+    )
+    .unwrap();
+    let hits_both =
+        eval_p3d_chain_filter_expr::<LocalMmapStorage>(&p3d, &[], &expr_both_anchored).unwrap();
+    assert_eq!(
+        hits_both.iter().collect::<Vec<_>>(),
+        vec![0, 1],
+        "Multi-branch 3Di syncmer pruning MUST union all branches (zero false negatives on branch 1+)"
+    );
+
+    // Mixed: branch 0 has syncmer anchor, branch 1 (`PRF` short) has NO syncmer plan -> must skip syncmer pruning!
+    let expr_mixed =
+        FilterExpr::parse("motif_3di = '[DE][FG][ABC][ABC][HIJ][KLM][NO]|PRAA'").unwrap();
+    let hits_mixed =
+        eval_p3d_chain_filter_expr::<LocalMmapStorage>(&p3d, &[], &expr_mixed).unwrap();
+    assert_eq!(
+        hits_mixed.iter().collect::<Vec<_>>(),
+        vec![0, 1],
+        "Mixed anchored/unanchored multi-branch 3Di motif must not prune unanchored branch"
+    );
+}

@@ -2,7 +2,7 @@
 
 use super::{
     BranchElectrostaticBounds, MASK_60BIT_12LANES, MAX_MOTIF_BRANCHES, MAX_TERMINAL_WINDOW_LEN,
-    MIN_TERMINAL_WINDOW_LEN, MemberPos0, ModelAtomIdx0, MotifCompositionBounds,
+    MIN_TERMINAL_WINDOW_LEN, MemberPos0, ModelAtomIdx0, MotifAlphabetMode, MotifCompositionBounds,
     MotifElectrostaticBounds, MotifSpan, MotifSyntaxDialect, MultiBranchShiftOr, MurphyGroup,
     NonZeroU16, ParsedMotifToken, RESIDUE_BG_FREQ_PP10K, Residue, ShiftOrAutomaton,
     SmallClassCodes, State3Di, Structural3DiGroup, SyncmerBucketId, TeddyAnchorMasks,
@@ -14,9 +14,9 @@ use super::{
     find_teddy_pair_in_residues, packed_5bit_byte_len, packed_8x_5bit_all_below_26,
     packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask,
     packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq,
-    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask, parse_3di_class,
-    parse_sequence_branch_tokens, parse_token_repetition, unpack_3di_at, unpack_5bit_to_u8,
-    unpack_packed_window_fixed64, unpack_residue_at,
+    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask, parse_3di_branch_tokens,
+    parse_sequence_branch_tokens, unpack_3di_at, unpack_5bit_to_u8, unpack_packed_window_fixed64,
+    unpack_residue_at,
 };
 
 /// Maximum disjunctive Open Syncmer bucket probes permitted per motif branch
@@ -1679,7 +1679,7 @@ impl PrositePattern {
             raw_trimmed
         };
         let dialect = detect_motif_dialect(trimmed);
-        let branch_strings = expand_motif_alternations(trimmed)?;
+        let branch_strings = expand_motif_alternations(trimmed, MotifAlphabetMode::AminoAcid1D)?;
         if branch_strings.is_empty() {
             anyhow::bail!("Motif pattern compiled to 0 branches");
         }
@@ -1732,11 +1732,16 @@ impl PrositePattern {
         })
     }
 
-    /// Compiles a 3Di structural motif pattern over the 20-state `State3Di` alphabet (`A..=T` plus `x`/`X` wildcard,
-    /// `[...]` inclusion brackets, `{...}` exclusion braces, `(n)` / `(n,m)` bounded quantifiers, or `@3di_*` named motif)
-    /// into a bit-parallel Shift-Or `PrositePattern`.
+    /// Compiles a 3Di structural motif pattern over the concrete 20-state `State3Di` alphabet
+    /// (`A..=T` strictly, zero 1D IUPAC expansion, plus `x`/`X`/`.` wildcards, `[...]` / `[^...]`
+    /// / `{...}` classes, `(n)` / `(n,m)` / `{n}` / `{n,m}` / `?` bounded quantifiers, `|`
+    /// alternations, quantified parenthesized groups, or `@3di_*` named motifs) into a
+    /// bit-parallel Shift-Or `PrositePattern` (`INV-3DI-MOTIF-ALPHABET-AND-BRANCH-PARITY-1`).
     pub fn compile_3di(pattern: &str) -> anyhow::Result<Self> {
         let raw_trimmed = pattern.trim();
+        if raw_trimmed.is_empty() {
+            anyhow::bail!("Empty 3Di motif pattern");
+        }
         let resolved_str = if raw_trimmed.starts_with('@') {
             let resolved = super::catalog::resolve_named_motif(raw_trimmed)?;
             if !resolved.category.is_3di() {
@@ -1750,40 +1755,42 @@ impl PrositePattern {
         } else {
             raw_trimmed
         };
-        let trimmed = resolved_str.trim().trim_matches('-');
-        if trimmed.is_empty() {
-            anyhow::bail!("Empty 3Di motif pattern");
+        let branch_strings =
+            expand_motif_alternations(resolved_str, MotifAlphabetMode::Structural3Di)?;
+        if branch_strings.is_empty() {
+            anyhow::bail!("3Di motif pattern compiled to 0 branches");
+        }
+        if branch_strings.len() > MAX_MOTIF_BRANCHES {
+            anyhow::bail!(
+                "3Di motif pattern expands to {} branches (maximum supported is {MAX_MOTIF_BRANCHES})",
+                branch_strings.len()
+            );
         }
 
-        let mut tokens = Vec::new();
-        for token in trimmed.split('-') {
-            if token.is_empty() {
-                continue;
-            }
-            let (base, quantifier) = parse_token_repetition(token)?;
-            if quantifier.min_rep == 0 {
-                anyhow::bail!(
-                    "Invalid repetition range ({}, {}) in 3Di token '{token}'",
-                    quantifier.min_rep,
-                    quantifier.max_rep
-                );
-            }
-            let allowed_3di = parse_3di_class(base)?;
-            let mut allowed = [false; Residue::COUNT];
-            allowed[..State3Di::COUNT].copy_from_slice(&allowed_3di);
-            tokens.push(ParsedMotifToken {
-                allowed,
-                quantifier,
-            });
+        let mut branches = Vec::with_capacity(branch_strings.len());
+        for b_str in &branch_strings {
+            let tokens = parse_3di_branch_tokens(b_str)?;
+            branches.push(PrositeBranch::from_tokens(
+                &tokens,
+                TerminalAnchorSpec::Unanchored,
+                true,
+            )?);
         }
-        let branch = PrositeBranch::from_tokens(&tokens, TerminalAnchorSpec::Unanchored, true)?;
-        let min_len = branch.fwd.min_len;
-        let max_len = branch.fwd.len;
-        let composition_bounds = branch.composition_bounds;
-        let strict_syncmer_anchors = branch.strict_syncmer_anchors().to_vec();
+
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+        let mut composition_bounds = branches[0].composition_bounds;
+        let mut strict_syncmer_anchors = branches[0].strict_syncmer_anchors().to_vec();
+        for b in &branches {
+            min_len = min_len.min(b.fwd.min_len);
+            max_len = max_len.max(b.fwd.len);
+            composition_bounds = composition_bounds.min_with(b.composition_bounds);
+            let b_strict = b.strict_syncmer_anchors();
+            strict_syncmer_anchors.retain(|id| b_strict.binary_search(id).is_ok());
+        }
 
         Ok(Self {
-            branches: vec![branch],
+            branches,
             multi_branch: None,
             dialect: MotifSyntaxDialect::Structural3Di,
             anchors: TerminalAnchorSpec::Unanchored,
@@ -2228,139 +2235,60 @@ impl PrositePattern {
         if states.len() < self.min_len {
             return false;
         }
-        let Some(branch) = self.branches.first() else {
-            return false;
-        };
-        let mut state = !0u64;
-        for (i, &st) in states.iter().enumerate() {
-            state = branch.fwd.step_with_entry(state, st.as_usize(), true);
-            if (state & branch.fwd.accept_bit) == 0 {
-                let _ = i;
-                return true;
+        for branch in &self.branches {
+            if states.len() < branch.fwd.min_len {
+                continue;
+            }
+            let mut state = !0u64;
+            for &st in states {
+                state = branch.fwd.step_with_entry(state, st.as_usize(), true);
+                if (state & branch.fwd.accept_bit) == 0 {
+                    return true;
+                }
             }
         }
         false
     }
 
     /// Scans an unpacked `&[State3Di]` slice and returns all 1-based inclusive [`MotifSpan`]
-    /// intervals matching the compiled 3Di structural motif.
+    /// intervals matching the compiled 3Di structural motif across all branches.
     #[must_use]
     pub fn find_all_spans_3di(&self, states: &[State3Di]) -> Vec<MotifSpan> {
         let mut spans = Vec::new();
         if states.len() < self.min_len {
             return spans;
         }
-        let Some(branch) = self.branches.first() else {
-            return spans;
-        };
-        let mut state = !0u64;
-        for (end_idx, &st) in states.iter().enumerate() {
-            state = branch.fwd.step_with_entry(state, st.as_usize(), true);
-            if (state & branch.fwd.accept_bit) == 0 {
-                let start_idx = branch.rev.resolve_longest_start_3di(states, end_idx);
-                push_span_1based(&mut spans, start_idx, end_idx);
+        for branch in &self.branches {
+            if states.len() < branch.fwd.min_len {
+                continue;
             }
+            let mut state = !0u64;
+            for (end_idx, &st) in states.iter().enumerate() {
+                state = branch.fwd.step_with_entry(state, st.as_usize(), true);
+                if (state & branch.fwd.accept_bit) == 0 {
+                    let start_idx = branch.rev.resolve_longest_start_3di(states, end_idx);
+                    push_span_1based(&mut spans, start_idx, end_idx);
+                }
+            }
+        }
+        if self.branches.len() > 1 {
+            spans.sort_unstable_by_key(|sp| (sp.start_pos, sp.end_pos));
+            spans.dedup();
         }
         spans
     }
 
-    /// Scans a 5-bit packed `State3Di` buffer directly without allocating a `Vec<State3Di>`.
+    /// Scans a 5-bit packed `State3Di` buffer directly without allocating a `Vec<State3Di>`
+    /// across all compiled 3Di alternation branches (`INV-3DI-MOTIF-ALPHABET-AND-BRANCH-PARITY-1`).
     #[inline]
     #[must_use]
     pub fn is_match_packed_3di(&self, packed: &[u8], len: usize) -> bool {
         if len < self.min_len {
             return false;
         }
-        let Some(branch) = self.branches.first() else {
-            return false;
-        };
-        let mut state = !0u64;
-        let accept = branch.fwd.accept_bit;
-        let mut idx = 0usize;
-        let mut byte_idx = 0usize;
-
-        if branch.fwd.opt_mask_0 == 0 {
-            while idx + 8 <= len && byte_idx + 5 <= packed.len() {
-                let b = &packed[byte_idx..byte_idx + 5];
-                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
-                if state == !0u64
-                    && let Some(first_code) = branch.first_fixed_code
-                    && !packed_8x_5bit_has_lane_eq(w, first_code)
-                    && decode_8_state3di_swar(w).is_some()
-                {
-                    idx += 8;
-                    byte_idx += 5;
-                    continue;
-                }
-                if let Some(block) = decode_8_state3di_swar(w) {
-                    let mut hit_acc = !0u64;
-                    for st in block {
-                        state = (state << 1) | branch.fwd.char_masks[st.as_usize()];
-                        hit_acc &= state;
-                    }
-                    if (hit_acc & accept) == 0 {
-                        return true;
-                    }
-                    idx += 8;
-                    byte_idx += 5;
-                } else {
-                    break;
-                }
-            }
-            while idx < len {
-                let Some(st) =
-                    ModelAtomIdx0::try_from_usize(idx).and_then(|p| unpack_3di_at(packed, p))
-                else {
-                    return false;
-                };
-                state = (state << 1) | branch.fwd.char_masks[st.as_usize()];
-                if (state & accept) == 0 {
-                    return true;
-                }
-                idx += 1;
-            }
-        } else {
-            while idx + 8 <= len && byte_idx + 5 <= packed.len() {
-                let b = &packed[byte_idx..byte_idx + 5];
-                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
-                if state == !0u64
-                    && let Some(first_code) = branch.first_fixed_code
-                    && !packed_8x_5bit_has_lane_eq(w, first_code)
-                    && decode_8_state3di_swar(w).is_some()
-                {
-                    idx += 8;
-                    byte_idx += 5;
-                    continue;
-                }
-                if let Some(block) = decode_8_state3di_swar(w) {
-                    let mut hit_acc = !0u64;
-                    for st in block {
-                        state = branch.fwd.step_with_entry(state, st.as_usize(), true);
-                        hit_acc &= state;
-                    }
-                    if (hit_acc & accept) == 0 {
-                        return true;
-                    }
-                    idx += 8;
-                    byte_idx += 5;
-                } else {
-                    break;
-                }
-            }
-            while idx < len {
-                let Some(st) =
-                    ModelAtomIdx0::try_from_usize(idx).and_then(|p| unpack_3di_at(packed, p))
-                else {
-                    return false;
-                };
-                state = branch.fwd.step_with_entry(state, st.as_usize(), true);
-                if (state & accept) == 0 {
-                    return true;
-                }
-                idx += 1;
-            }
-        }
-        false
+        self.branches.iter().any(|branch| {
+            len >= branch.fwd.min_len && branch_is_match_packed_3di(branch, packed, len)
+        })
     }
 
     /// Marks 0-based positions in `mask` (`len >= residues.len()`) within a matched 1-based inclusive
@@ -2795,11 +2723,112 @@ pub(super) fn select_teddy_anchor_pair(
     })
 }
 
+#[inline]
+fn branch_is_match_packed_3di(branch: &PrositeBranch, packed: &[u8], len: usize) -> bool {
+    if branch.fwd.opt_mask_0 == 0 && branch.fwd.start_entry_mask == 1 {
+        branch_is_match_packed_3di_fixed(branch, packed, len)
+    } else {
+        branch_is_match_packed_3di_opt(branch, packed, len)
+    }
+}
+
+#[inline]
+fn branch_is_match_packed_3di_fixed(branch: &PrositeBranch, packed: &[u8], len: usize) -> bool {
+    let mut state = !0u64;
+    let accept = branch.fwd.accept_bit;
+    let mut idx = 0usize;
+    let mut byte_idx = 0usize;
+    while idx + 8 <= len && byte_idx + 5 <= packed.len() {
+        let b = &packed[byte_idx..byte_idx + 5];
+        let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+        if state == !0u64
+            && let Some(first_code) = branch.first_fixed_code
+            && !packed_8x_5bit_has_lane_eq(w, first_code)
+            && decode_8_state3di_swar(w).is_some()
+        {
+            idx += 8;
+            byte_idx += 5;
+            continue;
+        }
+        let Some(block) = decode_8_state3di_swar(w) else {
+            break;
+        };
+        let mut hit_acc = !0u64;
+        for st in block {
+            state = (state << 1) | branch.fwd.char_masks[st.as_usize()];
+            hit_acc &= state;
+        }
+        if (hit_acc & accept) == 0 {
+            return true;
+        }
+        idx += 8;
+        byte_idx += 5;
+    }
+    while idx < len {
+        let Some(st) = ModelAtomIdx0::try_from_usize(idx).and_then(|p| unpack_3di_at(packed, p))
+        else {
+            return false;
+        };
+        state = (state << 1) | branch.fwd.char_masks[st.as_usize()];
+        if (state & accept) == 0 {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+#[inline]
+fn branch_is_match_packed_3di_opt(branch: &PrositeBranch, packed: &[u8], len: usize) -> bool {
+    let mut state = !0u64;
+    let accept = branch.fwd.accept_bit;
+    let mut idx = 0usize;
+    let mut byte_idx = 0usize;
+    while idx + 8 <= len && byte_idx + 5 <= packed.len() {
+        let b = &packed[byte_idx..byte_idx + 5];
+        let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+        if state == !0u64
+            && let Some(first_code) = branch.first_fixed_code
+            && !packed_8x_5bit_has_lane_eq(w, first_code)
+            && decode_8_state3di_swar(w).is_some()
+        {
+            idx += 8;
+            byte_idx += 5;
+            continue;
+        }
+        let Some(block) = decode_8_state3di_swar(w) else {
+            break;
+        };
+        let mut hit_acc = !0u64;
+        for st in block {
+            state = branch.fwd.step_with_entry(state, st.as_usize(), true);
+            hit_acc &= state;
+        }
+        if (hit_acc & accept) == 0 {
+            return true;
+        }
+        idx += 8;
+        byte_idx += 5;
+    }
+    while idx < len {
+        let Some(st) = ModelAtomIdx0::try_from_usize(idx).and_then(|p| unpack_3di_at(packed, p))
+        else {
+            return false;
+        };
+        state = branch.fwd.step_with_entry(state, st.as_usize(), true);
+        if (state & accept) == 0 {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::PrositePattern;
-    use crate::packed::pack_residues_5bit;
-    use crate::types::Residue;
+    use crate::packed::{pack_3di_5bit, pack_residues_5bit};
+    use crate::types::{PolypeptideSlice, Residue, State3Di};
 
     #[test]
     fn swar_single_pass_head_matches_scalar_oracle_across_offsets_and_boundaries() {
@@ -2855,5 +2884,187 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn parse_aa(s: &str) -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    }
+
+    fn parse_3di(s: &str) -> Vec<State3Di> {
+        s.bytes()
+            .map(|b| {
+                assert!(
+                    (b'A'..=b'T').contains(&b),
+                    "expected 3Di state A..=T, got {b}"
+                );
+                State3Di::from_u8(b - b'A').expect("valid 3di")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn quantified_groups_trailing_dot_and_utf8_diagnostics() {
+        let ck2 = PrositePattern::compile("(CK){2}").expect("(CK){2}");
+        assert!(ck2.is_match(PolypeptideSlice::full_length(&parse_aa("ACKCKA"))));
+        assert!(!ck2.is_match(PolypeptideSlice::full_length(&parse_aa("ACKA"))));
+
+        let alt2 = PrositePattern::compile("(DE|KR){2}").expect("(DE|KR){2}");
+        assert_eq!(alt2.branches().len(), 4);
+        for ok in ["DEDE", "DEKR", "KRDE", "KRKR"] {
+            assert!(
+                alt2.is_match(PolypeptideSlice::full_length(&parse_aa(ok))),
+                "expected match for {ok}"
+            );
+        }
+        assert!(!alt2.is_match(PolypeptideSlice::full_length(&parse_aa("DEDK"))));
+
+        let opt = PrositePattern::compile("A(DE)?F").expect("A(DE)?F");
+        assert!(opt.is_match(PolypeptideSlice::full_length(&parse_aa("AF"))));
+        assert!(opt.is_match(PolypeptideSlice::full_length(&parse_aa("ADEF"))));
+        assert!(!opt.is_match(PolypeptideSlice::full_length(&parse_aa("ADF"))));
+
+        // Standalone optional group matching 0 residues must fail.
+        assert!(PrositePattern::compile("(DE)?").is_err());
+        // Combinatorial explosion must fail cleanly against MAX_MOTIF_BRANCHES.
+        assert!(PrositePattern::compile("(DE|KR|ST|NQ){5}").is_err());
+        // Unbounded quantifiers on groups must fail.
+        assert!(PrositePattern::compile("(CK)*").is_err());
+        assert!(PrositePattern::compile("(CK)+").is_err());
+
+        // Single-residue class alternation collapses to 1 branch even with quantifier.
+        let st = PrositePattern::compile("(S|T){2,3}").expect("(S|T){2,3}");
+        assert_eq!(st.branches().len(), 1);
+        assert!(st.is_match(PolypeptideSlice::full_length(&parse_aa("ST"))));
+        assert!(!st.is_match(PolypeptideSlice::full_length(&parse_aa("AS"))));
+
+        // Trailing `.` wildcard vs prosite.dat terminator.
+        let dot_wild = PrositePattern::compile("C-x-.").expect("C-x-.");
+        assert_eq!(dot_wild.min_len(), 3);
+        assert_eq!(dot_wild.len(), 3);
+        assert!(!dot_wild.is_match(PolypeptideSlice::full_length(&parse_aa("CA"))));
+        assert!(dot_wild.is_match(PolypeptideSlice::full_length(&parse_aa("CAG"))));
+
+        let spaced_dot = PrositePattern::compile("C-x - .").expect("C-x - .");
+        assert_eq!(spaced_dot.min_len(), 3);
+
+        let prosite_dat_term = PrositePattern::compile("N-{P}-[ST]-{P}.").expect("prosite.dat");
+        assert_eq!(prosite_dat_term.min_len(), 4);
+        assert_eq!(prosite_dat_term.len(), 4);
+
+        // Multi-byte UTF-8 invalid char reports Unicode scalar cleanly without panicking.
+        let err = PrositePattern::compile("C-é-C").unwrap_err().to_string();
+        assert!(err.contains('é'), "expected Unicode char in error: {err}");
+    }
+
+    #[test]
+    fn motif_3di_alphabet_isolation_multi_branch_and_syntax() {
+        // Concrete B/J/O states in State3Di must NOT expand via 1D IUPAC (B->D|N, J->I|L).
+        let b_pat = PrositePattern::compile_3di("[B]").expect("[B]");
+        assert!(b_pat.is_match_3di(&parse_3di("B")));
+        assert!(!b_pat.is_match_3di(&parse_3di("D")));
+        assert!(!b_pat.is_match_3di(&parse_3di("N")));
+
+        let not_d = PrositePattern::compile_3di("[^D]").expect("[^D]");
+        assert!(not_d.is_match_3di(&parse_3di("B")));
+        assert!(!not_d.is_match_3di(&parse_3di("D")));
+
+        // Unhyphenated, spaced, {n,m}, ., |, quantified groups all compile & match across all branches.
+        let multi = PrositePattern::compile_3di("DDD|(PQ){2}|A - . - [^DE]{2}").expect("multi 3di");
+        assert!(multi.branches().len() >= 3);
+        for hit in ["ADDDT", "APQPQT", "ATBJJT"] {
+            let states = parse_3di(hit);
+            let packed = pack_3di_5bit(&states);
+            assert!(multi.is_match_3di(&states), "unpacked miss for {hit}");
+            assert!(
+                multi.is_match_packed_3di(&packed, states.len()),
+                "packed miss for {hit}"
+            );
+            assert!(
+                !multi.find_all_spans_3di(&states).is_empty(),
+                "spans miss for {hit}"
+            );
+        }
+        let miss = parse_3di("CCCCCCCCCC");
+        assert!(!multi.is_match_3di(&miss));
+        assert!(!multi.is_match_packed_3di(&pack_3di_5bit(&miss), miss.len()));
+        assert!(multi.find_all_spans_3di(&miss).is_empty());
+
+        // Reject double-hyphen, invalid 3Di letters (U..Z), and terminal anchors.
+        assert!(PrositePattern::compile_3di("D--P").is_err());
+        assert!(PrositePattern::compile_3di("U-V-W").is_err());
+        assert!(PrositePattern::compile_3di("^DDD").is_err());
+        assert!(PrositePattern::compile_3di("DDD$").is_err());
+        assert!(PrositePattern::compile_3di("<D-P").is_err());
+    }
+
+    #[test]
+    fn prosite_and_3di_adjacent_nested_groups_leading_opt_and_comp_bounds() {
+        // 1. Adjacent parenthesized groups (1D & 3Di)
+        let adj1 = PrositePattern::compile("(S|T)(D|E)").expect("(S|T)(D|E)");
+        for ok in ["SD", "SE", "TD", "TE"] {
+            assert!(adj1.is_match(PolypeptideSlice::full_length(&parse_aa(ok))));
+        }
+        assert!(!adj1.is_match(PolypeptideSlice::full_length(&parse_aa("AD"))));
+        let adj_multi = PrositePattern::compile("(SA|TB)(DC|ED)").expect("(SA|TB)(DC|ED)");
+        assert_eq!(adj_multi.branches().len(), 4);
+        for ok in ["SADC", "SAED", "TBDC", "TBED"] {
+            assert!(adj_multi.is_match(PolypeptideSlice::full_length(&parse_aa(ok))));
+        }
+        let adj2 = PrositePattern::compile("(CK)(DE)").expect("(CK)(DE)");
+        assert!(adj2.is_match(PolypeptideSlice::full_length(&parse_aa("ACKDEA"))));
+
+        let adj3 = PrositePattern::compile_3di("(D|L)(P|T)").expect("3Di (D|L)(P|T)");
+        for ok in ["DP", "DT", "LP", "LT"] {
+            let st = parse_3di(ok);
+            assert!(adj3.is_match_3di(&st));
+            assert!(adj3.is_match_packed_3di(&pack_3di_5bit(&st), st.len()));
+        }
+        let miss_adj3 = parse_3di("AA");
+        assert!(!adj3.is_match_3di(&miss_adj3));
+        assert!(!adj3.is_match_packed_3di(&pack_3di_5bit(&miss_adj3), miss_adj3.len()));
+
+        // 2. Quantified outer group enclosing inner PROSITE (n) quantifier
+        let nested_1d = PrositePattern::compile("(C-x(2)-C){2}").expect("(C-x(2)-C){2}");
+        assert!(nested_1d.is_match(PolypeptideSlice::full_length(&parse_aa("CAACCAAC"))));
+        assert!(!nested_1d.is_match(PolypeptideSlice::full_length(&parse_aa("CAACAAA"))));
+
+        let nested_3di = PrositePattern::compile_3di("(D-x(2)-P){2}").expect("(D-x(2)-P){2}");
+        let hit_n3 = parse_3di("DAAPDAAP");
+        assert!(nested_3di.is_match_3di(&hit_n3));
+        assert!(nested_3di.is_match_packed_3di(&pack_3di_5bit(&hit_n3), hit_n3.len()));
+
+        // 3. Hyphenated optional 3Di groups must not synthesize illegal '--'
+        for raw in ["A-(DP)?-F", "A - (DP)? - F", "(DP)?-F", "A-(DP)?"] {
+            let pat = PrositePattern::compile_3di(raw).expect(raw);
+            let s_short = parse_3di("AF");
+            let s_long = parse_3di("ADPF");
+            assert!(pat.is_match_3di(&s_short), "short miss on {raw}");
+            assert!(pat.is_match_3di(&s_long), "long miss on {raw}");
+            assert!(pat.is_match_packed_3di(&pack_3di_5bit(&s_short), s_short.len()));
+            assert!(pat.is_match_packed_3di(&pack_3di_5bit(&s_long), s_long.len()));
+        }
+
+        // 4. Leading-optional 3Di motifs packed-vs-unpacked parity
+        for raw in ["D?PP", "D{0,2}PP", "[DL]?PP"] {
+            let pat = PrositePattern::compile_3di(raw).expect(raw);
+            for sample in ["PP", "DPP", "DDPP", "LPP", "CC", "DP"] {
+                let st = parse_3di(sample);
+                let unpacked = pat.is_match_3di(&st);
+                let packed = pat.is_match_packed_3di(&pack_3di_5bit(&st), st.len());
+                assert_eq!(
+                    unpacked, packed,
+                    "packed vs unpacked mismatch for '{raw}' on '{sample}'"
+                );
+            }
+            let pp = parse_3di("PP");
+            assert!(pat.is_match_packed_3di(&pack_3di_5bit(&pp), pp.len()));
+        }
+
+        // 5. Multi-branch 3Di composition_bounds.min_len folded across all branches
+        let multi_len = PrositePattern::compile_3di("DDDDDD|PP").expect("DDDDDD|PP");
+        assert_eq!(multi_len.min_len(), 2);
+        assert_eq!(multi_len.composition_bounds().min_len, 2);
     }
 }

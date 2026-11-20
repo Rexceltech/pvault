@@ -174,8 +174,11 @@ fn eval_single_sort_rank(
         FilterSortOrder::PctIdAsc
         | FilterSortOrder::PctIdDesc
         | FilterSortOrder::CovDesc
+        | FilterSortOrder::CovAsc
         | FilterSortOrder::ClusterSizeAsc
         | FilterSortOrder::ClusterSizeDesc
+        | FilterSortOrder::CentroidLenAsc
+        | FilterSortOrder::CentroidLenDesc
         | FilterSortOrder::MwAsc
         | FilterSortOrder::MwDesc => {
             eval_cluster_or_mw_sort_rank(view, stride_first_seq, soa, key, raw_id, cluster_cursor)
@@ -197,13 +200,16 @@ fn eval_cluster_or_mw_sort_rank(
     let seq_lens = view.seq_lens();
     let multi_end = view.header().multi_member_seq_end;
     match key {
-        FilterSortOrder::PctIdAsc | FilterSortOrder::PctIdDesc | FilterSortOrder::CovDesc => {
-            let field = if key == FilterSortOrder::CovDesc {
+        FilterSortOrder::PctIdAsc
+        | FilterSortOrder::PctIdDesc
+        | FilterSortOrder::CovDesc
+        | FilterSortOrder::CovAsc => {
+            let field = if matches!(key, FilterSortOrder::CovDesc | FilterSortOrder::CovAsc) {
                 MemberSimilarityField::Coverage
             } else {
                 MemberSimilarityField::PctId
             };
-            let dir = if key == FilterSortOrder::PctIdAsc {
+            let dir = if matches!(key, FilterSortOrder::PctIdAsc | FilterSortOrder::CovAsc) {
                 SortDirection::Asc
             } else {
                 SortDirection::Desc
@@ -234,6 +240,21 @@ fn eval_cluster_or_mw_sort_rank(
                 1
             };
             dir.to_u32_primary(mc)
+        }
+        FilterSortOrder::CentroidLenAsc | FilterSortOrder::CentroidLenDesc => {
+            let dir = if key == FilterSortOrder::CentroidLenDesc {
+                SortDirection::Desc
+            } else {
+                SortDirection::Asc
+            };
+            let fallback_len = seq_lens.get(idx).copied().unwrap_or(0);
+            let clen = if u64::from(raw_id) < multi_end {
+                resolve_multi_cluster_from(view, stride_first_seq, raw_id, cluster_cursor)
+                    .map_or(fallback_len, |(_, m)| m.centroid_len)
+            } else {
+                fallback_len
+            };
+            dir.to_u32_primary(u32::from(clen))
         }
         FilterSortOrder::MwAsc | FilterSortOrder::MwDesc => {
             let dir = if key == FilterSortOrder::MwDesc {

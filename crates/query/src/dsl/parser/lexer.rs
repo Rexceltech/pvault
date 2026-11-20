@@ -1,16 +1,20 @@
 //! Bounded Single-Pass Lexer (`pvault_query::dsl::parser::lexer`).
 
+use std::borrow::Cow;
+
 use crate::dsl::ast::{CompOp, MAX_WHERE_LEN};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Token<'a> {
     Ident(&'a str),
-    Quoted(&'a str),
+    Quoted(Cow<'a, str>),
     Handle(&'a str),
     Number(&'a str),
     LParen,
     RParen,
     Comma,
+    Semicolon,
+    Bang,
     DotDot,
     DotDotEq,
     Minus,
@@ -22,7 +26,7 @@ pub(super) enum Token<'a> {
     NotCaretEq,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct SpannedToken<'a> {
     pub(super) tok: Token<'a>,
     pub(super) offset: usize,
@@ -61,10 +65,10 @@ pub(super) fn tokenize(input: &str) -> anyhow::Result<Vec<SpannedToken<'_>>> {
             _ if b.is_ascii_alphabetic() || b == b'_' || b == b'*' => {
                 lex_ident(input, bytes, start, &mut pos)
             }
-            _ => anyhow::bail!(
-                "Unexpected character '{}' at byte offset {start}",
-                char::from(b)
-            ),
+            _ => {
+                let ch = input[start..].chars().next().unwrap_or('\u{FFFD}');
+                anyhow::bail!("Unexpected character '{ch}' at byte offset {start}");
+            }
         };
         out.push(SpannedToken { tok, offset: start });
     }
@@ -78,6 +82,7 @@ fn lex_operator_or_punct(rem: &[u8]) -> Option<(Token<'static>, usize)> {
         [b'(', ..] => Some((Token::LParen, 1)),
         [b')', ..] => Some((Token::RParen, 1)),
         [b',', ..] => Some((Token::Comma, 1)),
+        [b';', ..] => Some((Token::Semicolon, 1)),
         [b'.', b'.', b'=', ..] => Some((Token::DotDotEq, 3)),
         [b'.', b'.', ..] => Some((Token::DotDot, 2)),
         [b'=', b'=', ..] => Some((Token::Op(CompOp::Eq), 2)),
@@ -85,6 +90,7 @@ fn lex_operator_or_punct(rem: &[u8]) -> Option<(Token<'static>, usize)> {
         [b'!', b'~', b'=', ..] => Some((Token::NotTildeEq, 3)),
         [b'!', b'^', b'=', ..] => Some((Token::NotCaretEq, 3)),
         [b'!', b'=', ..] | [b'<', b'>', ..] => Some((Token::Op(CompOp::Ne), 2)),
+        [b'!', ..] => Some((Token::Bang, 1)),
         [b'<', b'=', ..] => Some((Token::Op(CompOp::Le), 2)),
         [b'<', ..] => Some((Token::Op(CompOp::Lt), 1)),
         [b'>', b'=', ..] => Some((Token::Op(CompOp::Ge), 2)),
@@ -129,15 +135,46 @@ fn lex_quoted<'a>(
     let quote = bytes[start];
     *pos += 1;
     let str_start = *pos;
-    while *pos < len && bytes[*pos] != quote {
+    let mut owned: Option<String> = None;
+    let mut seg_start = str_start;
+
+    while *pos < len {
+        let b = bytes[*pos];
+        if b == b'\\' && *pos + 1 < len {
+            let next_b = bytes[*pos + 1];
+            if matches!(next_b, b'\\' | b'\'' | b'"') {
+                let buf = owned.get_or_insert_with(|| String::with_capacity(len - str_start));
+                buf.push_str(&input[seg_start..*pos]);
+                buf.push(next_b as char);
+                *pos += 2;
+                seg_start = *pos;
+                continue;
+            }
+        }
+        if b == quote {
+            // SQL-style doubled quote escape (`''` inside `'...'` or `""` inside `"..."`)
+            if *pos + 1 < len && bytes[*pos + 1] == quote {
+                let buf = owned.get_or_insert_with(|| String::with_capacity(len - str_start));
+                buf.push_str(&input[seg_start..*pos]);
+                buf.push(quote as char);
+                *pos += 2;
+                seg_start = *pos;
+                continue;
+            }
+            let content = match owned {
+                Some(mut buf) => {
+                    buf.push_str(&input[seg_start..*pos]);
+                    Cow::Owned(buf)
+                }
+                None => Cow::Borrowed(&input[str_start..*pos]),
+            };
+            *pos += 1;
+            return Ok(Token::Quoted(content));
+        }
         *pos += 1;
     }
-    if *pos >= len {
-        anyhow::bail!("Unterminated string literal starting at byte offset {start}");
-    }
-    let content = &input[str_start..*pos];
-    *pos += 1;
-    Ok(Token::Quoted(content))
+
+    anyhow::bail!("Unterminated string literal starting at byte offset {start}");
 }
 
 #[inline]
@@ -170,7 +207,19 @@ fn lex_number_or_ident<'a>(
             *pos += 1;
         }
     }
-    // If immediately followed by alphabetic/underscore (e.g. `9606_HUMAN` or `3di` or `PF00001`),
+
+    // Check for scientific notation exponent (`1e5`, `1e-2`, `-1.5E+3`, `+1e-2`) when NOT
+    // followed by an identifier letter/underscore (so PDB IDs like `1e23_A` stay `Token::Ident`).
+    if let Some(exp_end) = try_scan_scientific_exponent(bytes, *pos) {
+        let followed_by_ident = exp_end < len
+            && (bytes[exp_end].is_ascii_alphabetic() || matches!(bytes[exp_end], b'_' | b'/'));
+        if !followed_by_ident || b == b'-' || b == b'+' {
+            *pos = exp_end;
+            return Token::Number(&input[start..*pos]);
+        }
+    }
+
+    // If immediately followed by alphabetic/underscore (e.g. `9606_HUMAN` or `3di` or `1e23_A`),
     // or a second single '.' / '*' / '-' in an EC number (e.g. `2.4.1.15`, `2.4.1.-`, `2.4.*`),
     // treat as identifier if it didn't start with a sign.
     let is_ec_or_ident_tail = *pos < len
@@ -196,6 +245,23 @@ fn lex_number_or_ident<'a>(
 }
 
 #[inline]
+fn try_scan_scientific_exponent(bytes: &[u8], pos: usize) -> Option<usize> {
+    let len = bytes.len();
+    if pos >= len || !matches!(bytes[pos], b'e' | b'E') {
+        return None;
+    }
+    let mut cur = pos + 1;
+    if cur < len && matches!(bytes[cur], b'+' | b'-') {
+        cur += 1;
+    }
+    let digits_start = cur;
+    while cur < len && bytes[cur].is_ascii_digit() {
+        cur += 1;
+    }
+    (cur > digits_start).then_some(cur)
+}
+
+#[inline]
 fn lex_ident<'a>(input: &'a str, bytes: &[u8], start: usize, pos: &mut usize) -> Token<'a> {
     let len = bytes.len();
     let b = bytes[start];
@@ -203,7 +269,10 @@ fn lex_ident<'a>(input: &'a str, bytes: &[u8], start: usize, pos: &mut usize) ->
     if b != b'*' {
         while *pos < len
             && (bytes[*pos].is_ascii_alphanumeric()
-                || matches!(bytes[*pos], b'_' | b'-' | b'/' | b'%' | b'~' | b'{' | b'}'))
+                || matches!(
+                    bytes[*pos],
+                    b'_' | b'-' | b'.' | b'/' | b'%' | b'~' | b'{' | b'}'
+                ))
         {
             if bytes[*pos] == b'.' && *pos + 1 < len && bytes[*pos + 1] == b'.' {
                 break;
@@ -213,7 +282,9 @@ fn lex_ident<'a>(input: &'a str, bytes: &[u8], start: usize, pos: &mut usize) ->
             }
             if bytes[*pos] == b'-'
                 && *pos + 1 < len
-                && bytes[*pos + 1].is_ascii_digit()
+                && (bytes[*pos + 1].is_ascii_digit()
+                    || bytes[*pos + 1].is_ascii_whitespace()
+                    || matches!(bytes[*pos + 1], b'-' | b'+'))
                 && crate::dsl::ast::CanonicalFilterField::parse_str(&input[start..*pos]).is_some()
             {
                 break;

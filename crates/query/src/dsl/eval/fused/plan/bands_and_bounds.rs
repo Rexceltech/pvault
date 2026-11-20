@@ -33,12 +33,17 @@ pub(super) fn expr_contains_cold_description(expr: &FilterExpr) -> bool {
         FilterExpr::Pred(
             FieldPredicate::Description(_)
             | FieldPredicate::DescriptionFused(_)
-            | FieldPredicate::Accession(StringMatchPredicate::Contains { .. })
-            | FieldPredicate::FamilyName(StringMatchPredicate::Contains { .. }),
+            | FieldPredicate::Accession(
+                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+            )
+            | FieldPredicate::FamilyName(
+                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+            ),
         ) => true,
-        FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
-            expr_contains_cold_description(inner)
-        }
+        FilterExpr::ClustersOf(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::Not(inner) => expr_contains_cold_description(inner),
         FilterExpr::And(children) | FilterExpr::Or(children) => {
             children.iter().any(expr_contains_cold_description)
         }
@@ -68,6 +73,9 @@ const fn is_negated_string_pred(sp: &StringMatchPredicate) -> bool {
             polarity: PredicatePolarity::Negated,
             ..
         } | StringMatchPredicate::Prefix {
+            polarity: PredicatePolarity::Negated,
+            ..
+        } | StringMatchPredicate::Suffix {
             polarity: PredicatePolarity::Negated,
             ..
         } | StringMatchPredicate::Contains {

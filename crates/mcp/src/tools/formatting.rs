@@ -72,6 +72,8 @@ pub(super) fn extract_positive_prosite_patterns<'a>(
         | FilterExpr::Handle(_)
         | FilterExpr::Bitmap(_)
         | FilterExpr::ClustersOf(_)
+        | FilterExpr::Chain(_)
+        | FilterExpr::Protein(_)
         | FilterExpr::Not(_)
         | FilterExpr::Pred(_) => {}
         FilterExpr::And(children) | FilterExpr::Or(children) => {
@@ -196,7 +198,7 @@ fn insert_sorted_biophysics_metric(
         FilterSortOrder::MwAsc | FilterSortOrder::MwDesc => {
             obj.insert("mw_da".to_owned(), json!(rec.biophysics.mw_da));
         }
-        FilterSortOrder::A280Desc => {
+        FilterSortOrder::A280Desc | FilterSortOrder::A280Asc => {
             obj.insert("a280".to_owned(), json!(rec.biophysics.a280));
         }
         FilterSortOrder::LongestIdrAsc | FilterSortOrder::LongestIdrDesc => {
@@ -217,8 +219,11 @@ fn insert_sorted_biophysics_metric(
                 json!(rec.pct_id_to_centroid),
             );
         }
-        FilterSortOrder::CovDesc => {
+        FilterSortOrder::CovDesc | FilterSortOrder::CovAsc => {
             obj.insert("cov_to_centroid".to_owned(), json!(rec.cov_to_centroid));
+        }
+        FilterSortOrder::CentroidLenAsc | FilterSortOrder::CentroidLenDesc => {
+            obj.insert("centroid_len".to_owned(), json!(rec.centroid_len));
         }
         _ => {}
     }

@@ -438,9 +438,10 @@ impl<S: VaultStorage> McpServer<S> {
                 .handles
                 .get_by_str(raw)
                 .map(|entry| entry.vault_name.clone()),
-            FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
-                self.find_handle_vault_in_expr(inner)
-            }
+            FilterExpr::ClustersOf(inner)
+            | FilterExpr::Chain(inner)
+            | FilterExpr::Protein(inner)
+            | FilterExpr::Not(inner) => self.find_handle_vault_in_expr(inner),
             FilterExpr::And(children) | FilterExpr::Or(children) => children
                 .iter()
                 .find_map(|c| self.find_handle_vault_in_expr(c)),
@@ -453,9 +454,10 @@ impl<S: VaultStorage> McpServer<S> {
     fn expr_has_tier_pred(expr: &FilterExpr) -> bool {
         match expr {
             FilterExpr::Pred(FieldPredicate::Tier { .. } | FieldPredicate::DomainArch(_)) => true,
-            FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
-                Self::expr_has_tier_pred(inner)
-            }
+            FilterExpr::ClustersOf(inner)
+            | FilterExpr::Chain(inner)
+            | FilterExpr::Protein(inner)
+            | FilterExpr::Not(inner) => Self::expr_has_tier_pred(inner),
             FilterExpr::And(children) | FilterExpr::Or(children) => {
                 children.iter().any(Self::expr_has_tier_pred)
             }
@@ -468,9 +470,10 @@ impl<S: VaultStorage> McpServer<S> {
             FilterExpr::Pred(p @ (FieldPredicate::FamilyName(_) | FieldPredicate::FamilyId(_))) => {
                 Some(FilterExpr::Pred(p.clone()))
             }
-            FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
-                Self::first_family_pred(inner)
-            }
+            FilterExpr::ClustersOf(inner)
+            | FilterExpr::Chain(inner)
+            | FilterExpr::Protein(inner)
+            | FilterExpr::Not(inner) => Self::first_family_pred(inner),
             FilterExpr::And(children) | FilterExpr::Or(children) => {
                 children.iter().find_map(Self::first_family_pred)
             }
