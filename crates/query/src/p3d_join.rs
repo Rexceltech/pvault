@@ -26,8 +26,177 @@ use std::sync::{Arc, OnceLock};
 /// Magic bytes for the persistent bidirectional `.p3djoin` sidecar header (`"P3DJOIN2"`, `INV-P3DJOIN-BIDIRECTIONAL`).
 pub const P3D_JOIN_MAGIC: [u8; 8] = *b"P3DJOIN2";
 
-/// Format version for bidirectional 16-byte `.p3djoin` sidecars (`8`, `INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
-pub const P3D_JOIN_VERSION: u32 = 8;
+/// Format version for bidirectional 16-byte `.p3djoin` sidecars (`9`, `INV-P3DJOIN-V9-SLICE-SUMMARY-1`).
+pub const P3D_JOIN_VERSION: u32 = 9;
+
+/// Legacy `.p3djoin` format version (`8`) accepted read-only for Wave 1–3 pre-reingest benchmark continuity.
+pub const P3D_JOIN_LEGACY_V8_VERSION: u32 = 8;
+
+/// Maximum `.pvault` sequence count for persisting the dense `[u32; pvault_num_seqs + 1]`
+/// `seq_to_chain_offsets` slab (`4 MiB` ceiling, `INV-P3DJOIN-V9-FAST-OPEN-AND-BOUNDED-2`).
+pub const MAX_DENSE_SEQ_OFFSET_SEQS: usize = 1_048_576;
+
+/// `RawSlice3dSummary::flags` bit indicating valid slice-local DSSP secondary-structure percentages (`0..=200`).
+pub const SLICE_FLAG_HAS_DSSP: u8 = 1 << 0;
+
+/// `RawSlice3dSummary::flags` bit indicating valid modality-pure slice-local quality statistics
+/// (predicted `pLDDT` `0..=100` OR experimental `B-factor` `1..=255` half-steps).
+pub const SLICE_FLAG_HAS_QUALITY: u8 = 1 << 1;
+
+/// Bitmask of all defined `RawSlice3dSummary::flags` bits (`bits 2..=7` reserved, must be `0`).
+pub const SLICE_FLAG_VALID_MASK: u8 = SLICE_FLAG_HAS_DSSP | SLICE_FLAG_HAS_QUALITY;
+
+/// Sentinel value for unavailable secondary-structure percentage in `RawSlice3dSummary` (`0..=200` valid).
+pub const SLICE_SS_UNAVAILABLE: u8 = 255;
+
+/// Sentinel value for unavailable predicted `pLDDT` in `RawSlice3dSummary` (`0..=100` valid).
+pub const SLICE_PLDDT_UNAVAILABLE: u8 = 255;
+
+/// 8-byte compact slice-local 3D summary persisted per `P3dJoinEntry` for `VaultEntityKind::DomainSlice`
+/// vaults in `.p3djoin` v9 (`INV-P3DJOIN-V9-SLICE-SUMMARY-1`, `INV-P3DJOIN-V9-MODALITY-PURITY-3`).
+///
+/// Secondary-structure fields (`helix_pct_q`, `sheet_pct_q`, `coil_pct_q`) use the canonical `0..=200`
+/// (`0.5%` step) scale matching `SoaStructure3dView` and `CompiledStructure3dPredicate` (`255` = unavailable).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawSlice3dSummary {
+    /// Slice-local $\alpha$-helix percentage quantized in `0.5%` steps (`0..=200`, `255` = unavailable).
+    pub helix_pct_q: u8,
+    /// Slice-local $\beta$-sheet percentage quantized in `0.5%` steps (`0..=200`, `255` = unavailable).
+    pub sheet_pct_q: u8,
+    /// Slice-local coil/loop/turn percentage quantized in `0.5%` steps (`0..=200`, `255` = unavailable).
+    pub coil_pct_q: u8,
+    /// Slice-local mean predicted `pLDDT` (`0..=100`, `255` = non-predicted/unannotated).
+    pub mean_plddt_u8: u8,
+    /// Slice-local minimum predicted `pLDDT` (`0..=100`, `255` = non-predicted/unannotated).
+    pub min_plddt_u8: u8,
+    /// Slice-local mean experimental Debye-Waller $B$-factor in `0.5 Å²` steps (`1..=255`, `0` = non-experimental/unannotated).
+    pub mean_bfactor_half_u8: u8,
+    /// Slice-local maximum experimental Debye-Waller $B$-factor in `0.5 Å²` steps (`1..=255`, `0` = non-experimental/unannotated).
+    pub max_bfactor_half_u8: u8,
+    /// Validity bitflags (`SLICE_FLAG_HAS_DSSP`, `SLICE_FLAG_HAS_QUALITY`; bits `2..=7` reserved `0`).
+    pub flags: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<RawSlice3dSummary>() == 8);
+const _: () = assert!(core::mem::align_of::<RawSlice3dSummary>() == 1);
+
+impl RawSlice3dSummary {
+    /// Sentinel summary when neither slice-local DSSP nor quality annotations are available.
+    pub const UNAVAILABLE: Self = Self {
+        helix_pct_q: SLICE_SS_UNAVAILABLE,
+        sheet_pct_q: SLICE_SS_UNAVAILABLE,
+        coil_pct_q: SLICE_SS_UNAVAILABLE,
+        mean_plddt_u8: SLICE_PLDDT_UNAVAILABLE,
+        min_plddt_u8: SLICE_PLDDT_UNAVAILABLE,
+        mean_bfactor_half_u8: 0,
+        max_bfactor_half_u8: 0,
+        flags: 0,
+    };
+
+    /// Returns `true` iff this record satisfies all range, flag, and modality-purity invariants
+    /// (`INV-P3DJOIN-V9-MODALITY-PURITY-3`).
+    #[inline]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        if (self.flags & !SLICE_FLAG_VALID_MASK) != 0 {
+            return false;
+        }
+        let dssp_ok = if (self.flags & SLICE_FLAG_HAS_DSSP) != 0 {
+            self.helix_pct_q <= 200 && self.sheet_pct_q <= 200 && self.coil_pct_q <= 200
+        } else {
+            self.helix_pct_q == SLICE_SS_UNAVAILABLE
+                && self.sheet_pct_q == SLICE_SS_UNAVAILABLE
+                && self.coil_pct_q == SLICE_SS_UNAVAILABLE
+        };
+        if !dssp_ok {
+            return false;
+        }
+        let has_pred = self.mean_plddt_u8 <= 100 && self.min_plddt_u8 <= 100;
+        let pred_absent = self.mean_plddt_u8 == SLICE_PLDDT_UNAVAILABLE
+            && self.min_plddt_u8 == SLICE_PLDDT_UNAVAILABLE;
+        let has_exp = self.mean_bfactor_half_u8 > 0 && self.max_bfactor_half_u8 > 0;
+        let exp_absent = self.mean_bfactor_half_u8 == 0 && self.max_bfactor_half_u8 == 0;
+        if (self.flags & SLICE_FLAG_HAS_QUALITY) != 0 {
+            (has_pred && exp_absent) || (has_exp && pred_absent)
+        } else {
+            pred_absent && exp_absent
+        }
+    }
+
+    /// Returns `true` when slice-local DSSP secondary-structure percentages are populated.
+    #[inline]
+    #[must_use]
+    pub const fn has_dssp(self) -> bool {
+        (self.flags & SLICE_FLAG_HAS_DSSP) != 0
+    }
+
+    /// Returns `true` when slice-local quality statistics (`pLDDT` or `B-factor`) are populated.
+    #[inline]
+    #[must_use]
+    pub const fn has_quality(self) -> bool {
+        (self.flags & SLICE_FLAG_HAS_QUALITY) != 0
+    }
+
+    /// Dequantized slice-local $\alpha$-helix percentage in `[0.0, 100.0]`.
+    #[inline]
+    #[must_use]
+    pub fn helix_pct(self) -> Option<f32> {
+        (self.has_dssp() && self.helix_pct_q <= 200).then(|| f32::from(self.helix_pct_q) * 0.5)
+    }
+
+    /// Dequantized slice-local $\beta$-sheet percentage in `[0.0, 100.0]`.
+    #[inline]
+    #[must_use]
+    pub fn sheet_pct(self) -> Option<f32> {
+        (self.has_dssp() && self.sheet_pct_q <= 200).then(|| f32::from(self.sheet_pct_q) * 0.5)
+    }
+
+    /// Dequantized slice-local coil/loop/turn percentage in `[0.0, 100.0]`.
+    #[inline]
+    #[must_use]
+    pub fn coil_pct(self) -> Option<f32> {
+        (self.has_dssp() && self.coil_pct_q <= 200).then(|| f32::from(self.coil_pct_q) * 0.5)
+    }
+
+    /// Slice-local mean predicted `pLDDT` (`0..=100`), or `None` on experimental/unannotated slices.
+    #[inline]
+    #[must_use]
+    pub const fn mean_plddt(self) -> Option<u8> {
+        if self.has_quality() && self.mean_plddt_u8 <= 100 {
+            Some(self.mean_plddt_u8)
+        } else {
+            None
+        }
+    }
+
+    /// Slice-local minimum predicted `pLDDT` (`0..=100`), or `None` on experimental/unannotated slices.
+    #[inline]
+    #[must_use]
+    pub const fn min_plddt(self) -> Option<u8> {
+        if self.has_quality() && self.min_plddt_u8 <= 100 {
+            Some(self.min_plddt_u8)
+        } else {
+            None
+        }
+    }
+
+    /// Slice-local mean experimental $B$-factor in `Å²` (`0.5..=127.5`), or `None` on predicted/NMR slices.
+    #[inline]
+    #[must_use]
+    pub fn mean_bfactor(self) -> Option<f32> {
+        (self.has_quality() && self.mean_bfactor_half_u8 > 0)
+            .then(|| f32::from(self.mean_bfactor_half_u8) * 0.5)
+    }
+
+    /// Slice-local maximum experimental $B$-factor in `Å²` (`0.5..=127.5`), or `None` on predicted/NMR slices.
+    #[inline]
+    #[must_use]
+    pub fn max_bfactor(self) -> Option<f32> {
+        (self.has_quality() && self.max_bfactor_half_u8 > 0)
+            .then(|| f32::from(self.max_bfactor_half_u8) * 0.5)
+    }
+}
 
 /// Controls how [`crate::service::VaultService`] initializes its `.p3djoin` cross-vault join index (`INV-P3DJOIN-SERVER-FAILFAST-3`).
 #[repr(u8)]
@@ -210,6 +379,7 @@ enum P3dJoinEntriesRepr {
     Owned(Box<[P3dJoinEntry]>),
     Mmap {
         mmap: Arc<Mmap>,
+        entries_offset: usize,
         entries_count: usize,
         decoded: OnceLock<Box<[P3dJoinEntry]>>,
     },
@@ -225,14 +395,16 @@ impl P3dJoinEntries {
         }
     }
 
-    /// Wraps a validated `.p3djoin` `Arc<Mmap>` containing `entries_count` 12-byte entries at offset `64`
-    /// without allocating or decoding the entry array on open (`INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`).
+    /// Wraps a validated `.p3djoin` `Arc<Mmap>` containing `entries_count` 16-byte entries at
+    /// `entries_offset` (`64` for v8, `128` for v9) without allocating or decoding the entry array
+    /// on open (`INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`).
     #[inline]
     #[must_use]
-    pub const fn from_mmap(mmap: Arc<Mmap>, entries_count: usize) -> Self {
+    pub const fn from_mmap(mmap: Arc<Mmap>, entries_offset: usize, entries_count: usize) -> Self {
         Self {
             inner: P3dJoinEntriesRepr::Mmap {
                 mmap,
+                entries_offset,
                 entries_count,
                 decoded: OnceLock::new(),
             },
@@ -257,7 +429,7 @@ impl P3dJoinEntries {
     }
 
     /// Returns a zero-allocation borrowed [`P3dJoinEntriesView`] over either the decoded slice
-    /// or the raw 12-byte little-endian chunks in the `.p3djoin` `Mmap`.
+    /// or the raw 16-byte little-endian chunks in the `.p3djoin` `Mmap`.
     #[inline]
     #[must_use]
     pub fn view(&self) -> P3dJoinEntriesView<'_> {
@@ -265,14 +437,15 @@ impl P3dJoinEntries {
             P3dJoinEntriesRepr::Owned(b) => P3dJoinEntriesView::Decoded(b),
             P3dJoinEntriesRepr::Mmap {
                 mmap,
+                entries_offset,
                 entries_count,
                 decoded,
             } => {
                 if let Some(b) = decoded.get() {
                     return P3dJoinEntriesView::Decoded(b);
                 }
-                let end = 64 + entries_count * 16;
-                let chunks = mmap[64..end].as_chunks::<16>().0;
+                let end = entries_offset + entries_count * 16;
+                let chunks = mmap[*entries_offset..end].as_chunks::<16>().0;
                 P3dJoinEntriesView::RawChunks(chunks)
             }
         }
@@ -346,11 +519,12 @@ impl P3dJoinEntries {
             P3dJoinEntriesRepr::Owned(b) => b,
             P3dJoinEntriesRepr::Mmap {
                 mmap,
+                entries_offset,
                 entries_count,
                 decoded,
             } => decoded.get_or_init(|| {
-                let end = 64 + entries_count * 16;
-                let chunks = mmap[64..end].as_chunks::<16>().0;
+                let end = entries_offset + entries_count * 16;
+                let chunks = mmap[*entries_offset..end].as_chunks::<16>().0;
                 chunks
                     .iter()
                     .copied()
@@ -508,6 +682,307 @@ impl From<Vec<u32>> for P3dChainToSeqMap {
     }
 }
 
+/// Zero-copy / owned CSR prefix-sum array `seq_to_chain_offsets: [u32; pvault_num_seqs + 1]`
+/// (`4 B/seq`, persisted when `pvault_num_seqs <= MAX_DENSE_SEQ_OFFSET_SEQS`) enabling `~1 ns`
+/// $O(1)$ `chain_count(seq_id)` lookup (`INV-P3DJOIN-V9-FAST-OPEN-AND-BOUNDED-2`).
+pub struct P3dSeqToChainOffsets {
+    inner: P3dChainToSeqRepr,
+}
+
+impl P3dSeqToChainOffsets {
+    #[inline]
+    #[must_use]
+    pub const fn from_boxed(slice: Box<[u32]>) -> Self {
+        Self {
+            inner: P3dChainToSeqRepr::Owned(slice),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_mmap(mmap: Arc<Mmap>, offset: usize, len: usize) -> Self {
+        Self {
+            inner: P3dChainToSeqRepr::Mmap { mmap, offset, len },
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match &self.inner {
+            P3dChainToSeqRepr::Owned(b) => b.len(),
+            P3dChainToSeqRepr::Mmap { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u32] {
+        match &self.inner {
+            P3dChainToSeqRepr::Owned(b) => b,
+            P3dChainToSeqRepr::Mmap { mmap, offset, len } => {
+                let end = offset.saturating_add(len.saturating_mul(4));
+                bytemuck::cast_slice(&mmap[*offset..end])
+            }
+        }
+    }
+}
+
+impl Deref for P3dSeqToChainOffsets {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+/// Zero-copy / owned compact sparse multi-chain table (`seq_ids: [u32; M]`, `counts: [u32; M]`)
+/// storing strictly ascending `seq_id`s with `chain_count >= 2` (`INV-P3DJOIN-V9-FAST-OPEN-AND-BOUNDED-2`).
+pub struct P3dMultiChainCounts {
+    inner: P3dMultiChainRepr,
+}
+
+enum P3dMultiChainRepr {
+    Owned {
+        seq_ids: Box<[u32]>,
+        counts: Box<[u32]>,
+    },
+    Mmap {
+        mmap: Arc<Mmap>,
+        seq_ids_offset: usize,
+        counts_offset: usize,
+        len: usize,
+    },
+}
+
+impl P3dMultiChainCounts {
+    #[inline]
+    #[must_use]
+    pub fn from_boxed(seq_ids: Box<[u32]>, counts: Box<[u32]>) -> Option<Self> {
+        if seq_ids.len() != counts.len() || seq_ids.is_empty() {
+            return None;
+        }
+        Some(Self {
+            inner: P3dMultiChainRepr::Owned { seq_ids, counts },
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_mmap(
+        mmap: Arc<Mmap>,
+        seq_ids_offset: usize,
+        counts_offset: usize,
+        len: usize,
+    ) -> Self {
+        Self {
+            inner: P3dMultiChainRepr::Mmap {
+                mmap,
+                seq_ids_offset,
+                counts_offset,
+                len,
+            },
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match &self.inner {
+            P3dMultiChainRepr::Owned { seq_ids, .. } => seq_ids.len(),
+            P3dMultiChainRepr::Mmap { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn entries(&self) -> (&[u32], &[u32]) {
+        match &self.inner {
+            P3dMultiChainRepr::Owned { seq_ids, counts } => (seq_ids, counts),
+            P3dMultiChainRepr::Mmap {
+                mmap,
+                seq_ids_offset,
+                counts_offset,
+                len,
+            } => {
+                let bytes = len.saturating_mul(4);
+                let seq_ids = bytemuck::cast_slice(&mmap[*seq_ids_offset..*seq_ids_offset + bytes]);
+                let counts = bytemuck::cast_slice(&mmap[*counts_offset..*counts_offset + bytes]);
+                (seq_ids, counts)
+            }
+        }
+    }
+
+    /// Binary-searches the L2-resident `seq_ids` slab for `raw_seq_id`, returning `Some(chain_count >= 2)`.
+    #[inline]
+    #[must_use]
+    pub fn lookup_count(&self, raw_seq_id: u32) -> Option<u32> {
+        let (seq_ids, counts) = self.entries();
+        seq_ids
+            .binary_search(&raw_seq_id)
+            .ok()
+            .map(|idx| counts[idx])
+    }
+}
+
+/// Zero-copy / owned slice-local 3D summary slab `[RawSlice3dSummary; entries_count]` (`8 B/entry`)
+/// persisted for `VaultEntityKind::DomainSlice` vaults (`INV-P3DJOIN-V9-SLICE-SUMMARY-1`).
+pub struct P3dSliceSummaries {
+    inner: P3dSliceSummariesRepr,
+}
+
+enum P3dSliceSummariesRepr {
+    Owned(Box<[RawSlice3dSummary]>),
+    Mmap {
+        mmap: Arc<Mmap>,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl P3dSliceSummaries {
+    #[inline]
+    #[must_use]
+    pub const fn from_boxed(slice: Box<[RawSlice3dSummary]>) -> Self {
+        Self {
+            inner: P3dSliceSummariesRepr::Owned(slice),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_mmap(mmap: Arc<Mmap>, offset: usize, len: usize) -> Self {
+        Self {
+            inner: P3dSliceSummariesRepr::Mmap { mmap, offset, len },
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match &self.inner {
+            P3dSliceSummariesRepr::Owned(b) => b.len(),
+            P3dSliceSummariesRepr::Mmap { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[RawSlice3dSummary] {
+        match &self.inner {
+            P3dSliceSummariesRepr::Owned(b) => b,
+            P3dSliceSummariesRepr::Mmap { mmap, offset, len } => {
+                let end = offset.saturating_add(len.saturating_mul(8));
+                bytemuck::cast_slice(&mmap[*offset..end])
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<RawSlice3dSummary> {
+        self.as_slice().get(index).copied()
+    }
+}
+
+impl Deref for P3dSliceSummaries {
+    type Target = [RawSlice3dSummary];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+/// Builds the dense CSR offset slab `[u32; num_seqs + 1]` for sorted `entries` when
+/// `num_seqs <= MAX_DENSE_SEQ_OFFSET_SEQS && entries.len() <= u32::MAX as usize`.
+#[must_use]
+pub fn build_seq_to_chain_offsets(
+    num_seqs: usize,
+    entries: &[P3dJoinEntry],
+) -> Option<P3dSeqToChainOffsets> {
+    if num_seqs > MAX_DENSE_SEQ_OFFSET_SEQS || entries.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut offsets = vec![0u32; num_seqs + 1];
+    for e in entries {
+        let idx = e.pvault_seq_id as usize;
+        if let Some(slot) = offsets.get_mut(idx + 1) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let mut acc = 0u32;
+    for slot in &mut offsets {
+        acc = acc.saturating_add(*slot);
+        *slot = acc;
+    }
+    Some(P3dSeqToChainOffsets::from_boxed(offsets.into_boxed_slice()))
+}
+
+/// Builds the compact sparse multi-chain table (`seq_ids`, `counts` for all `seq_id`s with `chain_count >= 2`)
+/// from sorted `entries` (returns `None` when every matched `seq_id` maps to at most one chain).
+#[must_use]
+pub fn build_multi_chain_counts(entries: &P3dJoinEntries) -> Option<P3dMultiChainCounts> {
+    let mut seq_ids = Vec::new();
+    let mut counts = Vec::new();
+    let mut run_sid: Option<u32> = None;
+    let mut run_len = 0u32;
+    let mut flush = |sid: Option<u32>, len: u32| {
+        if let Some(s) = sid
+            && len >= 2
+        {
+            seq_ids.push(s);
+            counts.push(len);
+        }
+    };
+    match entries.view() {
+        P3dJoinEntriesView::Decoded(slice) => {
+            for e in slice {
+                if run_sid == Some(e.pvault_seq_id) {
+                    run_len = run_len.saturating_add(1);
+                } else {
+                    flush(run_sid, run_len);
+                    run_sid = Some(e.pvault_seq_id);
+                    run_len = 1;
+                }
+            }
+        }
+        P3dJoinEntriesView::RawChunks(chunks) => {
+            for &ch in chunks {
+                let sid = P3dJoinEntry::seq_id_from_le_chunk(ch);
+                if run_sid == Some(sid) {
+                    run_len = run_len.saturating_add(1);
+                } else {
+                    flush(run_sid, run_len);
+                    run_sid = Some(sid);
+                    run_len = 1;
+                }
+            }
+        }
+    }
+    flush(run_sid, run_len);
+    P3dMultiChainCounts::from_boxed(seq_ids.into_boxed_slice(), counts.into_boxed_slice())
+}
+
 /// 64-byte parent-binding envelope header for `<vault>.p3djoin` sidecars (`INV-P1-SIDECAR-BIND`).
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -528,6 +1003,36 @@ pub struct RawP3dJoinHeader {
 
 const _: () = assert!(core::mem::size_of::<RawP3dJoinHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<RawP3dJoinHeader>() == 64);
+
+/// 64-byte `.p3djoin` v9 extension header immediately following [`RawP3dJoinHeader`] at byte range `[64..128)`
+/// (`INV-P3DJOIN-V9-SLICE-SUMMARY-1`, `INV-P3DJOIN-V9-FAST-OPEN-AND-BOUNDED-2`).
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawP3dJoinV9ExtHeader {
+    /// 64B-aligned byte offset to `[RawSlice3dSummary; entries_count]`, or `0` when absent.
+    pub slice_summary_offset: u64,
+    /// CRC32C of `[RawSlice3dSummary; entries_count]` payload (`0` when `slice_summary_offset == 0`).
+    pub slice_summary_crc32c: u32,
+    /// Count `M` of distinct `seq_id`s mapping to `>= 2` `.p3d` chains.
+    pub multi_chain_count: u32,
+    /// 64B-aligned byte offset to `multi_chain_seq_ids` + `multi_chain_counts`, or `0` when `M == 0`.
+    pub multi_chain_offset: u64,
+    /// CRC32C of the padded multi-chain slab (`0` when `M == 0`).
+    pub multi_chain_crc32c: u32,
+    /// Exact byte length of the trailing dual `RoaringBitmap` payload (`EOF == bitmaps_offset + bitmaps_byte_len`).
+    pub bitmaps_byte_len: u32,
+    /// 64B-aligned byte offset to dense `[u32; pvault_num_seqs + 1]` CSR offsets, or `0` when elided.
+    pub seq_offsets_offset: u64,
+    /// CRC32C of dense `seq_to_chain_offsets` payload (`0` when `seq_offsets_offset == 0`).
+    pub seq_offsets_crc32c: u32,
+    /// Reserved zero bytes (must be all `0`).
+    pub reserved: [u8; 16],
+    /// CRC32C of `RawP3dJoinV9ExtHeader` bytes `0..60`.
+    pub ext_header_crc32c: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RawP3dJoinV9ExtHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<RawP3dJoinV9ExtHeader>() == 64);
 
 /// Cryptographic / CRC32C parent-binding stamp extracted from a `.pvault` and `.p3d` pair.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -654,6 +1159,192 @@ fn validate_chain_to_seq_slice(slice: &[u32], pvault_num_seqs: u64) -> bool {
     }
 }
 
+#[inline]
+fn is_all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+fn parse_v9_seq_offsets(
+    buf: &[u8],
+    ext: &RawP3dJoinV9ExtHeader,
+    cur: usize,
+    pvault_num_seqs: usize,
+    entries_count: u64,
+) -> Option<(Option<(usize, usize)>, usize)> {
+    if ext.seq_offsets_offset == 0 {
+        return (ext.seq_offsets_crc32c == 0).then_some((None, cur));
+    }
+    let expected_end_u32 = u32::try_from(entries_count).ok()?;
+    if usize::try_from(ext.seq_offsets_offset).ok()? != cur {
+        return None;
+    }
+    let len = pvault_num_seqs.checked_add(1)?;
+    let byte_len = len.checked_mul(4)?;
+    let end = cur.checked_add(byte_len)?;
+    let next_cur = align_up_64(end)?;
+    let payload = buf.get(cur..end)?;
+    let pad = buf.get(end..next_cur)?;
+    if !is_all_zero(pad) {
+        return None;
+    }
+    let slice: &[u32] = bytemuck::try_cast_slice(payload).ok()?;
+    if slice.first().copied() != Some(0) || slice.last().copied() != Some(expected_end_u32) {
+        return None;
+    }
+    if pvault_num_seqs <= MAX_FULL_VALIDATE_P3DJOIN_ENTRIES
+        && (crc32c::crc32c(payload) != ext.seq_offsets_crc32c
+            || !slice.windows(2).all(|w| w[0] <= w[1]))
+    {
+        return None;
+    }
+    Some((Some((cur, len)), next_cur))
+}
+
+#[derive(Copy, Clone)]
+struct MultiChainSlabSpan {
+    seq_ids_offset: usize,
+    counts_offset: usize,
+    len: usize,
+}
+
+fn parse_v9_multi_chain(
+    buf: &[u8],
+    ext: &RawP3dJoinV9ExtHeader,
+    cur: usize,
+    pvault_num_seqs: u64,
+    entries_count: u64,
+) -> Option<(Option<MultiChainSlabSpan>, usize)> {
+    let mc_count = ext.multi_chain_count as usize;
+    if (ext.multi_chain_offset != 0) != (mc_count > 0) {
+        return None;
+    }
+    if mc_count == 0 {
+        return (ext.multi_chain_crc32c == 0).then_some((None, cur));
+    }
+    if u64::from(ext.multi_chain_count) > entries_count / 2
+        || usize::try_from(ext.multi_chain_offset).ok()? != cur
+    {
+        return None;
+    }
+    let arr_bytes = mc_count.checked_mul(4)?;
+    let arr_aligned = align_up_64(arr_bytes)?;
+    let seq_ids_start = cur;
+    let seq_ids_end = seq_ids_start.checked_add(arr_bytes)?;
+    let counts_start = seq_ids_start.checked_add(arr_aligned)?;
+    let counts_end = counts_start.checked_add(arr_bytes)?;
+    let next_cur = counts_start.checked_add(arr_aligned)?;
+    let full_slab = buf.get(seq_ids_start..next_cur)?;
+    if !is_all_zero(buf.get(seq_ids_end..counts_start)?)
+        || !is_all_zero(buf.get(counts_end..next_cur)?)
+    {
+        return None;
+    }
+    let seq_ids: &[u32] = bytemuck::try_cast_slice(buf.get(seq_ids_start..seq_ids_end)?).ok()?;
+    let counts: &[u32] = bytemuck::try_cast_slice(buf.get(counts_start..counts_end)?).ok()?;
+    if mc_count <= MAX_FULL_VALIDATE_P3DJOIN_ENTRIES {
+        if crc32c::crc32c(full_slab) != ext.multi_chain_crc32c {
+            return None;
+        }
+        let mut prev_sid: Option<u32> = None;
+        let mut sum_counts = 0u64;
+        for (&sid, &cnt) in seq_ids.iter().zip(counts.iter()) {
+            if u64::from(sid) >= pvault_num_seqs || cnt < 2 {
+                return None;
+            }
+            if let Some(prev) = prev_sid
+                && sid <= prev
+            {
+                return None;
+            }
+            prev_sid = Some(sid);
+            sum_counts = sum_counts.checked_add(u64::from(cnt))?;
+        }
+        if sum_counts > entries_count {
+            return None;
+        }
+    } else {
+        let last = mc_count - 1;
+        if seq_ids[0] >= seq_ids[last]
+            || u64::from(seq_ids[last]) >= pvault_num_seqs
+            || counts[0] < 2
+            || counts[last] < 2
+            || u64::from(counts[0]) > entries_count
+            || u64::from(counts[last]) > entries_count
+        {
+            return None;
+        }
+    }
+    Some((
+        Some(MultiChainSlabSpan {
+            seq_ids_offset: seq_ids_start,
+            counts_offset: counts_start,
+            len: mc_count,
+        }),
+        next_cur,
+    ))
+}
+
+fn parse_v9_slice_summaries(
+    buf: &[u8],
+    ext: &RawP3dJoinV9ExtHeader,
+    cur: usize,
+    entries_count: usize,
+) -> Option<(Option<(usize, usize)>, usize)> {
+    if ext.slice_summary_offset == 0 {
+        return (ext.slice_summary_crc32c == 0).then_some((None, cur));
+    }
+    if entries_count == 0 || usize::try_from(ext.slice_summary_offset).ok()? != cur {
+        return None;
+    }
+    let byte_len = entries_count.checked_mul(core::mem::size_of::<RawSlice3dSummary>())?;
+    let end = cur.checked_add(byte_len)?;
+    let next_cur = align_up_64(end)?;
+    let payload = buf.get(cur..end)?;
+    let pad = buf.get(end..next_cur)?;
+    if !is_all_zero(pad) {
+        return None;
+    }
+    let summaries: &[RawSlice3dSummary] = bytemuck::try_cast_slice(payload).ok()?;
+    if summaries.len() <= MAX_FULL_VALIDATE_P3DJOIN_ENTRIES {
+        if crc32c::crc32c(payload) != ext.slice_summary_crc32c
+            || !summaries.iter().all(|s| s.is_valid())
+        {
+            return None;
+        }
+    } else if !summaries[0].is_valid() || !summaries[summaries.len() - 1].is_valid() {
+        return None;
+    }
+    Some((Some((cur, entries_count)), next_cur))
+}
+
+fn write_padded_64(writer: &mut impl Write, bytes: &[u8]) -> std::io::Result<usize> {
+    writer.write_all(bytes)?;
+    let aligned = align_up_64(bytes.len()).unwrap_or(bytes.len());
+    let pad = aligned.saturating_sub(bytes.len());
+    if pad > 0 {
+        let zeros = [0u8; 64];
+        writer.write_all(&zeros[..pad])?;
+    }
+    Ok(aligned)
+}
+
+fn multi_chain_slab_crc32c(seq_ids: &[u32], counts: &[u32]) -> u32 {
+    let seq_bytes: &[u8] = bytemuck::cast_slice(seq_ids);
+    let cnt_bytes: &[u8] = bytemuck::cast_slice(counts);
+    let aligned = align_up_64(seq_bytes.len()).unwrap_or(seq_bytes.len());
+    let pad = aligned.saturating_sub(seq_bytes.len());
+    let zeros = [0u8; 64];
+    let mut crc = crc32c::crc32c(seq_bytes);
+    if pad > 0 {
+        crc = crc32c::crc32c_append(crc, &zeros[..pad]);
+    }
+    crc = crc32c::crc32c_append(crc, cnt_bytes);
+    if pad > 0 {
+        crc = crc32c::crc32c_append(crc, &zeros[..pad]);
+    }
+    crc
+}
+
 fn deserialize_dual_p3djoin_bitmaps(bitmap_bytes: &[u8]) -> Option<(RoaringBitmap, RoaringBitmap)> {
     let len_bytes: [u8; 8] = bitmap_bytes.get(..8)?.try_into().ok()?;
     let acc_byte_len = usize::try_from(u64::from_le_bytes(len_bytes)).ok()?;
@@ -694,9 +1385,97 @@ pub struct P3dJoinIndex {
     pub chain_to_seq_id: P3dChainToSeqMap,
     /// True if any `pvault_seq_id` in `seq_to_chain` maps to two or more `.p3d` chains (`run_len > 1`).
     pub has_multi_chain_seqs: bool,
+    /// Optional dense CSR offset table `[u32; pvault_num_seqs + 1]` (persisted in v9 when
+    /// `pvault_num_seqs <= MAX_DENSE_SEQ_OFFSET_SEQS`) for `~1 ns` $O(1)$ `chain_count(seq_id)`.
+    pub seq_to_chain_offsets: Option<P3dSeqToChainOffsets>,
+    /// Optional compact sparse multi-chain table (`seq_ids`, `counts` for all `seq_id`s with `chain_count >= 2`).
+    pub multi_chain_counts: Option<P3dMultiChainCounts>,
+    /// Optional slice-local 3D summaries `[RawSlice3dSummary; entries_count]` (populated exclusively on
+    /// `VaultEntityKind::DomainSlice` vaults in `.p3djoin` v9; `None` on `FullLengthProtein` and legacy `v8`).
+    pub slice_summaries: Option<P3dSliceSummaries>,
 }
 
 impl P3dJoinIndex {
+    /// Returns the number of certified `.p3d` chains joined to `seq_id` in $O(1)$ (dense CSR offsets
+    /// or single-chain fast path) or $O(\log M)$ L2-resident binary search on `multi_chain_counts`
+    /// (`INV-P3DJOIN-V9-FAST-OPEN-AND-BOUNDED-2`). Returns `0` if unmapped or out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn chain_count(&self, seq_id: SeqId) -> u32 {
+        let raw_id = seq_id.get();
+        if let Some(offsets) = self.seq_to_chain_offsets.as_deref() {
+            let idx = raw_id as usize;
+            return match (offsets.get(idx), offsets.get(idx.wrapping_add(1))) {
+                (Some(&start), Some(&end)) => end.saturating_sub(start),
+                _ => 0,
+            };
+        }
+        if !self.acc_matches.contains(raw_id) {
+            return 0;
+        }
+        if !self.has_multi_chain_seqs {
+            return 1;
+        }
+        if let Some(ref mc) = self.multi_chain_counts {
+            return mc.lookup_count(raw_id).unwrap_or(1);
+        }
+        let start = self.seq_to_chain.partition_point_seq_id(raw_id);
+        let mut count = 0u32;
+        match self.seq_to_chain.view() {
+            P3dJoinEntriesView::Decoded(entries) => {
+                for entry in &entries[start..] {
+                    if entry.pvault_seq_id != raw_id {
+                        break;
+                    }
+                    count = count.saturating_add(1);
+                }
+            }
+            P3dJoinEntriesView::RawChunks(chunks) => {
+                for &chunk in &chunks[start..] {
+                    if P3dJoinEntry::seq_id_from_le_chunk(chunk) != raw_id {
+                        break;
+                    }
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
+    }
+
+    /// Returns the zero-copy dense `seq_to_chain_offsets` slice (`[u32; pvault_num_seqs + 1]`), if present.
+    #[inline]
+    #[must_use]
+    pub fn seq_to_chain_offsets(&self) -> Option<&[u32]> {
+        self.seq_to_chain_offsets
+            .as_ref()
+            .map(P3dSeqToChainOffsets::as_slice)
+    }
+
+    /// Returns the zero-copy sparse multi-chain `(seq_ids, counts)` slices (`chain_count >= 2`), if present.
+    #[inline]
+    #[must_use]
+    pub fn multi_chain_entries(&self) -> Option<(&[u32], &[u32])> {
+        self.multi_chain_counts
+            .as_ref()
+            .map(P3dMultiChainCounts::entries)
+    }
+
+    /// Returns the zero-copy `[RawSlice3dSummary; entries_count]` slice (`DomainSlice` v9 sidecars only).
+    #[inline]
+    #[must_use]
+    pub fn slice_summaries(&self) -> Option<&[RawSlice3dSummary]> {
+        self.slice_summaries
+            .as_ref()
+            .map(P3dSliceSummaries::as_slice)
+    }
+
+    /// Returns the slice-local [`RawSlice3dSummary`] for entry `entry_idx` in $O(1)$ (`DomainSlice` v9 sidecars only).
+    #[inline]
+    #[must_use]
+    pub fn slice_summary_at(&self, entry_idx: usize) -> Option<RawSlice3dSummary> {
+        self.slice_summaries.as_ref().and_then(|s| s.get(entry_idx))
+    }
+
     /// Resolves `chain_id` to its primary `.pvault` [`SeqId`] in $O(1)$ (`~2 ns`) via direct L1/mmap array read.
     #[inline]
     #[must_use]
@@ -913,47 +1692,11 @@ impl P3dJoinIndex {
     }
 }
 
-/// Attempts to load and validate a cached [`P3dJoinIndex`] from `<vault>.p3djoin`
-/// (`INV-P3DJOIN-MMAP-AND-UNCHECKED-ROARING`, `INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`, `INV-P3DJOIN-BIDIRECTIONAL`).
-/// Returns `None` if the sidecar does not exist, fails CRC32C validation, or does not match `stamp`.
-#[must_use]
-pub fn try_load_p3djoin_sidecar(
-    sidecar_path: &Path,
+fn try_load_p3djoin_v8(
+    buf: Mmap,
+    hdr: &RawP3dJoinHeader,
     stamp: &P3dJoinParentStamp,
 ) -> Option<P3dJoinIndex> {
-    let file = File::open(sidecar_path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    if !(64..=MAX_SIDECAR_FILE_BYTES).contains(&file_len) {
-        return None;
-    }
-    #[expect(
-        unsafe_code,
-        reason = "Mmap::map over immutable .p3djoin sidecar written atomically via .tmp.<pid>.<nonce> rename"
-    )]
-    // SAFETY: `.p3djoin` sidecars are immutable snapshots persisted atomically via `.tmp.<pid>.<nonce>`
-    // + `std::fs::rename` (`try_save_p3djoin_sidecar`), never modified or truncated in-place.
-    let buf = unsafe { Mmap::map(&file).ok()? };
-    if buf.len() < 64 {
-        return None;
-    }
-
-    let hdr: RawP3dJoinHeader = bytemuck::pod_read_unaligned(&buf[..64]);
-    if hdr.magic != P3D_JOIN_MAGIC || hdr.version != P3D_JOIN_VERSION {
-        return None;
-    }
-    if hdr.header_crc32c != crc32c::crc32c(&buf[..60]) {
-        return None;
-    }
-    if hdr.pvault_header_crc32c != stamp.pvault_header_crc32c
-        || hdr.pvault_metadata_crc32c != stamp.pvault_metadata_crc32c
-        || hdr.p3d_header_crc32c != stamp.p3d_header_crc32c
-        || hdr.p3d_metadata_crc32c != stamp.p3d_metadata_crc32c
-        || hdr.pvault_num_seqs != stamp.pvault_num_seqs
-        || hdr.p3d_num_chains != stamp.p3d_num_chains
-    {
-        return None;
-    }
-
     let entries_count = usize::try_from(hdr.entries_count).ok()?;
     let p3d_num_chains = usize::try_from(hdr.p3d_num_chains).ok()?;
     let entries_end = 64usize.checked_add(entries_count.checked_mul(16)?)?;
@@ -982,7 +1725,7 @@ pub fn try_load_p3djoin_sidecar(
     let seq_to_chain = match validated {
         ValidatedP3dJoinEntries::SmallDecoded(boxed) => P3dJoinEntries::from_boxed(boxed),
         ValidatedP3dJoinEntries::LargeMmapBoundsVerified => {
-            P3dJoinEntries::from_mmap(Arc::clone(&mmap), entries_count)
+            P3dJoinEntries::from_mmap(Arc::clone(&mmap), 64, entries_count)
         }
     };
     let chain_to_seq_id = P3dChainToSeqMap::from_mmap(mmap, chain_to_seq_offset, p3d_num_chains);
@@ -993,12 +1736,341 @@ pub fn try_load_p3djoin_sidecar(
         seq_to_chain,
         chain_to_seq_id,
         has_multi_chain_seqs,
+        seq_to_chain_offsets: None,
+        multi_chain_counts: None,
+        slice_summaries: None,
     })
 }
 
-/// Atomically persists a [`P3dJoinIndex`] to `<vault>.p3djoin` via `<vault>.p3djoin.tmp.<pid>.<nonce>`,
-/// `BufWriter::flush()`, `File::sync_all()`, `std::fs::rename`, and `sync_parent_dir`
-/// (`INV-PVAULT-DEPLOY-3`, `INV-P3DJOIN-SERVER-FAILFAST-3`).
+fn try_load_p3djoin_v9(
+    buf: Mmap,
+    hdr: &RawP3dJoinHeader,
+    stamp: &P3dJoinParentStamp,
+) -> Option<P3dJoinIndex> {
+    if buf.len() < 128 {
+        return None;
+    }
+    let ext: RawP3dJoinV9ExtHeader = bytemuck::pod_read_unaligned(&buf[64..128]);
+    if ext.reserved != [0u8; 16] || ext.ext_header_crc32c != crc32c::crc32c(&buf[64..124]) {
+        return None;
+    }
+
+    let entries_count = usize::try_from(hdr.entries_count).ok()?;
+    let p3d_num_chains = usize::try_from(hdr.p3d_num_chains).ok()?;
+    let pvault_num_seqs = usize::try_from(hdr.pvault_num_seqs).ok()?;
+    let entries_end = 128usize.checked_add(entries_count.checked_mul(16)?)?;
+    let chain_to_seq_offset = align_up_64(entries_end)?;
+    if !is_all_zero(buf.get(entries_end..chain_to_seq_offset)?) {
+        return None;
+    }
+    let chain_to_seq_end = chain_to_seq_offset.checked_add(p3d_num_chains.checked_mul(4)?)?;
+    let cur_after_c2s = align_up_64(chain_to_seq_end)?;
+    if !is_all_zero(buf.get(chain_to_seq_end..cur_after_c2s)?) {
+        return None;
+    }
+    let chain_to_seq_slice: &[u32] =
+        bytemuck::try_cast_slice(buf.get(chain_to_seq_offset..chain_to_seq_end)?).ok()?;
+    if !validate_chain_to_seq_slice(chain_to_seq_slice, stamp.pvault_num_seqs) {
+        return None;
+    }
+
+    let (seq_off_span, cur) = parse_v9_seq_offsets(
+        &buf,
+        &ext,
+        cur_after_c2s,
+        pvault_num_seqs,
+        hdr.entries_count,
+    )?;
+    let (mc_span, cur) =
+        parse_v9_multi_chain(&buf, &ext, cur, stamp.pvault_num_seqs, hdr.entries_count)?;
+    let (slice_span, bitmaps_offset) = parse_v9_slice_summaries(&buf, &ext, cur, entries_count)?;
+
+    let bitmaps_byte_len = ext.bitmaps_byte_len as usize;
+    if bitmaps_offset.checked_add(bitmaps_byte_len)? != buf.len() {
+        return None;
+    }
+    let bitmap_bytes = &buf[bitmaps_offset..];
+    if crc32c::crc32c(bitmap_bytes) != hdr.bitmap_crc32c {
+        return None;
+    }
+    let (acc_matches, clusters_with_3d) = deserialize_dual_p3djoin_bitmaps(bitmap_bytes)?;
+    let has_multi_chain_seqs = hdr.entries_count > acc_matches.len();
+    if (ext.multi_chain_count > 0) != has_multi_chain_seqs {
+        return None;
+    }
+    let validated = validate_p3djoin_entries(&buf[128..entries_end], hdr.entries_crc32c, stamp)?;
+
+    let mmap = Arc::new(buf);
+    pvault_storage::backend::advise_hugepage_mmap_span(&mmap, 0, bitmaps_offset);
+    let seq_to_chain = match validated {
+        ValidatedP3dJoinEntries::SmallDecoded(boxed) => P3dJoinEntries::from_boxed(boxed),
+        ValidatedP3dJoinEntries::LargeMmapBoundsVerified => {
+            P3dJoinEntries::from_mmap(Arc::clone(&mmap), 128, entries_count)
+        }
+    };
+    let chain_to_seq_id =
+        P3dChainToSeqMap::from_mmap(Arc::clone(&mmap), chain_to_seq_offset, p3d_num_chains);
+    let seq_to_chain_offsets =
+        seq_off_span.map(|(off, len)| P3dSeqToChainOffsets::from_mmap(Arc::clone(&mmap), off, len));
+    let multi_chain_counts = mc_span.map(|mc| {
+        P3dMultiChainCounts::from_mmap(
+            Arc::clone(&mmap),
+            mc.seq_ids_offset,
+            mc.counts_offset,
+            mc.len,
+        )
+    });
+    let slice_summaries =
+        slice_span.map(|(off, len)| P3dSliceSummaries::from_mmap(Arc::clone(&mmap), off, len));
+    Some(P3dJoinIndex {
+        acc_matches,
+        clusters_with_3d,
+        seq_to_chain,
+        chain_to_seq_id,
+        has_multi_chain_seqs,
+        seq_to_chain_offsets,
+        multi_chain_counts,
+        slice_summaries,
+    })
+}
+
+/// Attempts to load and validate a cached [`P3dJoinIndex`] from `<vault>.p3djoin`
+/// (`INV-P3DJOIN-MMAP-AND-UNCHECKED-ROARING`, `INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`, `INV-P3DJOIN-BIDIRECTIONAL`).
+/// Accepts both `v9` (`P3D_JOIN_VERSION`) and legacy `v8` (`P3D_JOIN_LEGACY_V8_VERSION`, read-only
+/// with `slice_summaries() == None`). Returns `None` if the sidecar does not exist, fails CRC32C
+/// validation, or does not match `stamp`.
+#[must_use]
+pub fn try_load_p3djoin_sidecar(
+    sidecar_path: &Path,
+    stamp: &P3dJoinParentStamp,
+) -> Option<P3dJoinIndex> {
+    let file = File::open(sidecar_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if !(64..=MAX_SIDECAR_FILE_BYTES).contains(&file_len) {
+        return None;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "Mmap::map over immutable .p3djoin sidecar written atomically via .tmp.<pid>.<nonce> rename"
+    )]
+    // SAFETY: `.p3djoin` sidecars are immutable snapshots persisted atomically via `.tmp.<pid>.<nonce>`
+    // + `std::fs::rename` (`try_save_p3djoin_sidecar`), never modified or truncated in-place.
+    let buf = unsafe { Mmap::map(&file).ok()? };
+    if buf.len() < 64 {
+        return None;
+    }
+
+    let hdr: RawP3dJoinHeader = bytemuck::pod_read_unaligned(&buf[..64]);
+    if hdr.magic != P3D_JOIN_MAGIC
+        || (hdr.version != P3D_JOIN_VERSION && hdr.version != P3D_JOIN_LEGACY_V8_VERSION)
+    {
+        return None;
+    }
+    if hdr.header_crc32c != crc32c::crc32c(&buf[..60]) {
+        return None;
+    }
+    if hdr.pvault_header_crc32c != stamp.pvault_header_crc32c
+        || hdr.pvault_metadata_crc32c != stamp.pvault_metadata_crc32c
+        || hdr.p3d_header_crc32c != stamp.p3d_header_crc32c
+        || hdr.p3d_metadata_crc32c != stamp.p3d_metadata_crc32c
+        || hdr.pvault_num_seqs != stamp.pvault_num_seqs
+        || hdr.p3d_num_chains != stamp.p3d_num_chains
+    {
+        return None;
+    }
+
+    if hdr.version == P3D_JOIN_LEGACY_V8_VERSION {
+        try_load_p3djoin_v8(buf, &hdr, stamp)
+    } else {
+        try_load_p3djoin_v9(buf, &hdr, stamp)
+    }
+}
+
+fn serialize_join_entries_bytes(seq_to_chain: &P3dJoinEntries) -> Vec<u8> {
+    let mut entries_bytes = Vec::with_capacity(seq_to_chain.len().saturating_mul(16));
+    match seq_to_chain.view() {
+        P3dJoinEntriesView::Decoded(entries) => {
+            for entry in entries {
+                entries_bytes.extend_from_slice(&entry.to_le_bytes());
+            }
+        }
+        P3dJoinEntriesView::RawChunks(chunks) => {
+            for chunk in chunks {
+                entries_bytes.extend_from_slice(chunk);
+            }
+        }
+    }
+    entries_bytes
+}
+
+struct V9PreparedSlices<'a> {
+    entries_bytes: &'a [u8],
+    chain_to_seq_bytes: &'a [u8],
+    seq_offsets: Option<&'a [u32]>,
+    multi_chain: Option<(&'a [u32], &'a [u32])>,
+    slice_summaries: Option<&'a [RawSlice3dSummary]>,
+    bitmap_bytes: &'a [u8],
+    entries_count: usize,
+}
+
+fn build_v9_headers(
+    stamp: &P3dJoinParentStamp,
+    slices: &V9PreparedSlices<'_>,
+) -> std::io::Result<(RawP3dJoinHeader, RawP3dJoinV9ExtHeader, u64)> {
+    let bitmaps_byte_len = u32::try_from(slices.bitmap_bytes.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Dual RoaringBitmap payload exceeds u32::MAX bytes",
+        )
+    })?;
+    let mut cur = 128usize;
+    cur = cur.saturating_add(
+        align_up_64(slices.entries_bytes.len()).unwrap_or(slices.entries_bytes.len()),
+    );
+    cur = cur.saturating_add(
+        align_up_64(slices.chain_to_seq_bytes.len()).unwrap_or(slices.chain_to_seq_bytes.len()),
+    );
+
+    let (seq_offsets_offset, seq_offsets_crc32c) = if let Some(s) = slices.seq_offsets {
+        let off = cur as u64;
+        let bytes: &[u8] = bytemuck::cast_slice(s);
+        let crc = crc32c::crc32c(bytes);
+        cur = cur.saturating_add(align_up_64(bytes.len()).unwrap_or(bytes.len()));
+        (off, crc)
+    } else {
+        (0, 0)
+    };
+
+    let (multi_chain_offset, multi_chain_count, multi_chain_crc32c) =
+        if let Some((sids, cnts)) = slices.multi_chain {
+            let count_u32 = u32::try_from(sids.len()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "multi_chain_count exceeds u32::MAX",
+                )
+            })?;
+            let off = cur as u64;
+            let crc = multi_chain_slab_crc32c(sids, cnts);
+            let arr_aligned = align_up_64(sids.len() * 4).unwrap_or(sids.len() * 4);
+            cur = cur.saturating_add(arr_aligned.saturating_mul(2));
+            (off, count_u32, crc)
+        } else {
+            (0, 0, 0)
+        };
+
+    let (slice_summary_offset, slice_summary_crc32c) = if let Some(s) = slices.slice_summaries {
+        let off = cur as u64;
+        let bytes: &[u8] = bytemuck::cast_slice(s);
+        let crc = crc32c::crc32c(bytes);
+        cur = cur.saturating_add(align_up_64(bytes.len()).unwrap_or(bytes.len()));
+        (off, crc)
+    } else {
+        (0, 0)
+    };
+    let total_bytes = (cur.saturating_add(slices.bitmap_bytes.len())) as u64;
+
+    let mut hdr = RawP3dJoinHeader {
+        magic: P3D_JOIN_MAGIC,
+        version: P3D_JOIN_VERSION,
+        pvault_header_crc32c: stamp.pvault_header_crc32c,
+        pvault_metadata_crc32c: stamp.pvault_metadata_crc32c,
+        p3d_header_crc32c: stamp.p3d_header_crc32c,
+        p3d_metadata_crc32c: stamp.p3d_metadata_crc32c,
+        entries_crc32c: crc32c::crc32c(slices.entries_bytes),
+        pvault_num_seqs: stamp.pvault_num_seqs,
+        p3d_num_chains: stamp.p3d_num_chains,
+        entries_count: slices.entries_count as u64,
+        bitmap_crc32c: crc32c::crc32c(slices.bitmap_bytes),
+        header_crc32c: 0,
+    };
+    hdr.header_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&hdr)[..60]);
+
+    let mut ext = RawP3dJoinV9ExtHeader {
+        slice_summary_offset,
+        slice_summary_crc32c,
+        multi_chain_count,
+        multi_chain_offset,
+        multi_chain_crc32c,
+        bitmaps_byte_len,
+        seq_offsets_offset,
+        seq_offsets_crc32c,
+        reserved: [0u8; 16],
+        ext_header_crc32c: 0,
+    };
+    ext.ext_header_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&ext)[..60]);
+    Ok((hdr, ext, total_bytes))
+}
+
+fn write_v9_sidecar_payload(
+    tmp_path: &Path,
+    stamp: &P3dJoinParentStamp,
+    join_idx: &P3dJoinIndex,
+) -> std::io::Result<u64> {
+    let bitmap_bytes =
+        serialize_dual_p3djoin_bitmaps(&join_idx.acc_matches, &join_idx.clusters_with_3d)?;
+    let entries_bytes = serialize_join_entries_bytes(&join_idx.seq_to_chain);
+    let entries_count = join_idx.seq_to_chain.len();
+    let chain_to_seq_bytes: &[u8] = bytemuck::cast_slice(join_idx.chain_to_seq_id.as_slice());
+
+    let computed_mc = if join_idx.multi_chain_counts.is_none()
+        && (entries_count as u64) > join_idx.acc_matches.len()
+    {
+        build_multi_chain_counts(&join_idx.seq_to_chain)
+    } else {
+        None
+    };
+    let effective_mc = join_idx
+        .multi_chain_counts
+        .as_ref()
+        .or(computed_mc.as_ref());
+
+    let slices = V9PreparedSlices {
+        entries_bytes: &entries_bytes,
+        chain_to_seq_bytes,
+        seq_offsets: join_idx.seq_to_chain_offsets().filter(|s| {
+            usize::try_from(stamp.pvault_num_seqs)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                == Some(s.len())
+                && u32::try_from(entries_count).is_ok()
+        }),
+        multi_chain: effective_mc.map(P3dMultiChainCounts::entries),
+        slice_summaries: join_idx
+            .slice_summaries()
+            .filter(|s| !s.is_empty() && s.len() == entries_count),
+        bitmap_bytes: &bitmap_bytes,
+        entries_count,
+    };
+    let (hdr, ext, total_bytes) = build_v9_headers(stamp, &slices)?;
+
+    let tmp_file = File::create(tmp_path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, tmp_file);
+    writer.write_all(bytemuck::bytes_of(&hdr))?;
+    writer.write_all(bytemuck::bytes_of(&ext))?;
+    write_padded_64(&mut writer, slices.entries_bytes)?;
+    write_padded_64(&mut writer, slices.chain_to_seq_bytes)?;
+    if let Some(s) = slices.seq_offsets {
+        write_padded_64(&mut writer, bytemuck::cast_slice(s))?;
+    }
+    if let Some((sids, cnts)) = slices.multi_chain {
+        write_padded_64(&mut writer, bytemuck::cast_slice(sids))?;
+        write_padded_64(&mut writer, bytemuck::cast_slice(cnts))?;
+    }
+    if let Some(s) = slices.slice_summaries {
+        write_padded_64(&mut writer, bytemuck::cast_slice(s))?;
+    }
+    writer.write_all(slices.bitmap_bytes)?;
+    writer.flush()?;
+    let flushed_file = writer
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?;
+    flushed_file.sync_all()?;
+    Ok(total_bytes)
+}
+
+/// Atomically persists a [`P3dJoinIndex`] (`P3D_JOIN_VERSION == 9`) to `<vault>.p3djoin` via
+/// `<vault>.p3djoin.tmp.<pid>.<nonce>`, `BufWriter::flush()`, `File::sync_all()`,
+/// `std::fs::rename`, and `sync_parent_dir` (`INV-PVAULT-DEPLOY-3`, `INV-P3DJOIN-SERVER-FAILFAST-3`).
 pub fn save_p3djoin_sidecar(
     sidecar_path: &Path,
     stamp: &P3dJoinParentStamp,
@@ -1018,69 +2090,11 @@ pub fn save_p3djoin_sidecar(
     let nonce = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{pid}.{nonce}"));
 
-    let write_res = (|| -> std::io::Result<u64> {
-        let bitmap_bytes =
-            serialize_dual_p3djoin_bitmaps(&join_idx.acc_matches, &join_idx.clusters_with_3d)?;
-        let bitmap_crc32c = crc32c::crc32c(&bitmap_bytes);
-
-        let mut entries_bytes = Vec::with_capacity(join_idx.seq_to_chain.len().saturating_mul(16));
-        match join_idx.seq_to_chain.view() {
-            P3dJoinEntriesView::Decoded(entries) => {
-                for entry in entries {
-                    entries_bytes.extend_from_slice(&entry.to_le_bytes());
-                }
-            }
-            P3dJoinEntriesView::RawChunks(chunks) => {
-                for chunk in chunks {
-                    entries_bytes.extend_from_slice(chunk);
-                }
-            }
-        }
-        let entries_crc32c = crc32c::crc32c(&entries_bytes);
-        let entries_end = 64usize.saturating_add(entries_bytes.len());
-        let chain_to_seq_offset = align_up_64(entries_end).unwrap_or(entries_end);
-        let pad_len = chain_to_seq_offset.saturating_sub(entries_end);
-        let chain_to_seq_bytes: &[u8] = bytemuck::cast_slice(join_idx.chain_to_seq_id.as_slice());
-
-        let mut hdr = RawP3dJoinHeader {
-            magic: P3D_JOIN_MAGIC,
-            version: P3D_JOIN_VERSION,
-            pvault_header_crc32c: stamp.pvault_header_crc32c,
-            pvault_metadata_crc32c: stamp.pvault_metadata_crc32c,
-            p3d_header_crc32c: stamp.p3d_header_crc32c,
-            p3d_metadata_crc32c: stamp.p3d_metadata_crc32c,
-            entries_crc32c,
-            pvault_num_seqs: stamp.pvault_num_seqs,
-            p3d_num_chains: stamp.p3d_num_chains,
-            entries_count: join_idx.seq_to_chain.len() as u64,
-            bitmap_crc32c,
-            header_crc32c: 0,
-        };
-        let hdr_bytes_pre = bytemuck::bytes_of(&hdr);
-        hdr.header_crc32c = crc32c::crc32c(&hdr_bytes_pre[..60]);
-
-        let tmp_file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, tmp_file);
-        writer.write_all(bytemuck::bytes_of(&hdr))?;
-        writer.write_all(&entries_bytes)?;
-        if pad_len > 0 {
-            let zeros = [0u8; 64];
-            writer.write_all(&zeros[..pad_len])?;
-        }
-        writer.write_all(chain_to_seq_bytes)?;
-        writer.write_all(&bitmap_bytes)?;
-        writer.flush()?;
-        let flushed_file = writer
-            .into_inner()
-            .map_err(std::io::IntoInnerError::into_error)?;
-        flushed_file.sync_all()?;
-        drop(flushed_file);
-        let total_bytes =
-            (chain_to_seq_offset + chain_to_seq_bytes.len() + bitmap_bytes.len()) as u64;
+    let write_res = write_v9_sidecar_payload(&tmp_path, stamp, join_idx).and_then(|total_bytes| {
         std::fs::rename(&tmp_path, sidecar_path)?;
         pvault_storage::spool::sync_parent_dir(sidecar_path);
         Ok(total_bytes)
-    })();
+    });
 
     match write_res {
         Ok(bytes) => Ok(bytes),
@@ -1119,6 +2133,33 @@ mod tests {
         }
     }
 
+    fn make_test_join_index(
+        acc_matches: RoaringBitmap,
+        clusters_with_3d: RoaringBitmap,
+        seq_to_chain_vec: Vec<P3dJoinEntry>,
+        chain_to_seq_vec: Vec<u32>,
+        pvault_num_seqs: usize,
+        has_multi_chain_seqs: bool,
+    ) -> P3dJoinIndex {
+        let seq_to_chain_offsets = build_seq_to_chain_offsets(pvault_num_seqs, &seq_to_chain_vec);
+        let seq_to_chain = P3dJoinEntries::from_boxed(seq_to_chain_vec.into_boxed_slice());
+        let multi_chain_counts = if has_multi_chain_seqs {
+            build_multi_chain_counts(&seq_to_chain)
+        } else {
+            None
+        };
+        P3dJoinIndex {
+            acc_matches,
+            clusters_with_3d,
+            seq_to_chain,
+            chain_to_seq_id: P3dChainToSeqMap::from_boxed(chain_to_seq_vec.into_boxed_slice()),
+            has_multi_chain_seqs,
+            seq_to_chain_offsets,
+            multi_chain_counts,
+            slice_summaries: None,
+        }
+    }
+
     #[test]
     fn test_p3djoin_sidecar_fast_open_large_roundtrip_and_multi_chain_flag() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1144,13 +2185,14 @@ mod tests {
             chain_to_seq[i as usize] = i;
         }
 
-        let idx_1to1 = P3dJoinIndex {
-            acc_matches: acc_matches.clone(),
-            clusters_with_3d: clusters_with_3d.clone(),
-            seq_to_chain: P3dJoinEntries::from_boxed(seq_to_chain.clone().into_boxed_slice()),
-            chain_to_seq_id: P3dChainToSeqMap::from_boxed(chain_to_seq.clone().into_boxed_slice()),
-            has_multi_chain_seqs: false,
-        };
+        let idx_1to1 = make_test_join_index(
+            acc_matches.clone(),
+            clusters_with_3d.clone(),
+            seq_to_chain.clone(),
+            chain_to_seq.clone(),
+            usize::try_from(stamp.pvault_num_seqs).expect("fits"),
+            false,
+        );
         try_save_p3djoin_sidecar(&sidecar, &stamp, &idx_1to1);
 
         let loaded_1to1 = try_load_p3djoin_sidecar(&sidecar, &stamp).expect("load 1:1");
@@ -1199,13 +2241,14 @@ mod tests {
             120,
         ));
         chain_to_seq[num_entries as usize] = num_entries - 1;
-        let idx_multi = P3dJoinIndex {
+        let idx_multi = make_test_join_index(
             acc_matches,
             clusters_with_3d,
-            seq_to_chain: P3dJoinEntries::from_boxed(seq_to_chain.into_boxed_slice()),
-            chain_to_seq_id: P3dChainToSeqMap::from_boxed(chain_to_seq.into_boxed_slice()),
-            has_multi_chain_seqs: true,
-        };
+            seq_to_chain,
+            chain_to_seq,
+            usize::try_from(stamp.pvault_num_seqs).expect("fits"),
+            true,
+        );
         try_save_p3djoin_sidecar(&sidecar, &stamp, &idx_multi);
 
         let loaded_multi = try_load_p3djoin_sidecar(&sidecar, &stamp).expect("load 1:N");
@@ -1261,5 +2304,283 @@ mod tests {
             P3dJoinEntry::anchored(0, P3dChainId::new(0).expect("valid"), 0, 50).to_le_bytes();
         bad_reserved[14] = 0x80; // reserved bit 7
         assert!(P3dJoinEntry::from_le_bytes(bad_reserved).is_none());
+    }
+
+    fn write_synthetic_legacy_v8(
+        path: &Path,
+        stamp: &P3dJoinParentStamp,
+        entries: &[P3dJoinEntry],
+        chain_to_seq: &[u32],
+        acc_matches: &RoaringBitmap,
+        clusters_with_3d: &RoaringBitmap,
+    ) {
+        let bitmap_bytes = serialize_dual_p3djoin_bitmaps(acc_matches, clusters_with_3d).unwrap();
+        let mut entries_bytes = Vec::with_capacity(entries.len() * 16);
+        for e in entries {
+            entries_bytes.extend_from_slice(&e.to_le_bytes());
+        }
+        let entries_end = 64 + entries_bytes.len();
+        let c2s_off = align_up_64(entries_end).unwrap();
+        let pad_len = c2s_off - entries_end;
+        let mut hdr = RawP3dJoinHeader {
+            magic: P3D_JOIN_MAGIC,
+            version: P3D_JOIN_LEGACY_V8_VERSION,
+            pvault_header_crc32c: stamp.pvault_header_crc32c,
+            pvault_metadata_crc32c: stamp.pvault_metadata_crc32c,
+            p3d_header_crc32c: stamp.p3d_header_crc32c,
+            p3d_metadata_crc32c: stamp.p3d_metadata_crc32c,
+            entries_crc32c: crc32c::crc32c(&entries_bytes),
+            pvault_num_seqs: stamp.pvault_num_seqs,
+            p3d_num_chains: stamp.p3d_num_chains,
+            entries_count: entries.len() as u64,
+            bitmap_crc32c: crc32c::crc32c(&bitmap_bytes),
+            header_crc32c: 0,
+        };
+        hdr.header_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&hdr)[..60]);
+        let mut out = Vec::new();
+        out.extend_from_slice(bytemuck::bytes_of(&hdr));
+        out.extend_from_slice(&entries_bytes);
+        out.resize(out.len() + pad_len, 0);
+        out.extend_from_slice(bytemuck::cast_slice(chain_to_seq));
+        out.extend_from_slice(&bitmap_bytes);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn test_p3djoin_v9_chain_count_dense_sparse_and_v8_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dummy_stamp(6, 10);
+        // seq 0 -> 0 chains, seq 1 -> 1 chain, seq 2 -> 3 chains, seq 3 -> 0, seq 4 -> 2 chains, seq 5 -> 0
+        let entries = vec![
+            P3dJoinEntry::anchored(1, P3dChainId::new(0).unwrap(), 0, 50),
+            P3dJoinEntry::anchored(2, P3dChainId::new(1).unwrap(), 0, 50),
+            P3dJoinEntry::anchored(2, P3dChainId::new(2).unwrap(), 0, 50),
+            P3dJoinEntry::anchored(2, P3dChainId::new(3).unwrap(), 0, 50),
+            P3dJoinEntry::anchored(4, P3dChainId::new(4).unwrap(), 0, 50),
+            P3dJoinEntry::anchored(4, P3dChainId::new(5).unwrap(), 0, 50),
+        ];
+        let mut acc_matches = RoaringBitmap::new();
+        for s in [1u32, 2, 4] {
+            acc_matches.insert(s);
+        }
+        let mut clusters_with_3d = RoaringBitmap::new();
+        clusters_with_3d.insert(0);
+        let mut chain_to_seq = vec![u32::MAX; 10];
+        chain_to_seq[0] = 1;
+        chain_to_seq[1] = 2;
+        chain_to_seq[2] = 2;
+        chain_to_seq[3] = 2;
+        chain_to_seq[4] = 4;
+        chain_to_seq[5] = 4;
+
+        let check_counts = |idx: &P3dJoinIndex| {
+            let expected = [
+                (0u32, 0u32),
+                (1, 1),
+                (2, 3),
+                (3, 0),
+                (4, 2),
+                (5, 0),
+                (999, 0),
+            ];
+            for (sid, exp) in expected {
+                assert_eq!(idx.chain_count(SeqId::new(sid).unwrap()), exp, "sid={sid}");
+            }
+        };
+
+        // 1. v9 with dense seq_to_chain_offsets + sparse multi_chain_counts
+        let idx_dense = make_test_join_index(
+            acc_matches.clone(),
+            clusters_with_3d.clone(),
+            entries.clone(),
+            chain_to_seq.clone(),
+            6,
+            true,
+        );
+        let p_dense = dir.path().join("dense.p3djoin");
+        save_p3djoin_sidecar(&p_dense, &stamp, &idx_dense).unwrap();
+        let loaded_dense = try_load_p3djoin_sidecar(&p_dense, &stamp).expect("load dense v9");
+        assert_eq!(
+            loaded_dense.seq_to_chain_offsets(),
+            Some(&[0, 0, 1, 4, 4, 6, 6][..])
+        );
+        assert_eq!(
+            loaded_dense.multi_chain_entries(),
+            Some((&[2u32, 4][..], &[3u32, 2][..]))
+        );
+        assert!(loaded_dense.slice_summaries().is_none());
+        check_counts(&loaded_dense);
+
+        // 2. v9 with elided dense seq_to_chain_offsets (models uniref30/pfam_a) -> sparse multi_chain path
+        let mut idx_sparse = make_test_join_index(
+            acc_matches.clone(),
+            clusters_with_3d.clone(),
+            entries.clone(),
+            chain_to_seq.clone(),
+            6,
+            true,
+        );
+        idx_sparse.seq_to_chain_offsets = None;
+        let p_sparse = dir.path().join("sparse.p3djoin");
+        save_p3djoin_sidecar(&p_sparse, &stamp, &idx_sparse).unwrap();
+        let loaded_sparse = try_load_p3djoin_sidecar(&p_sparse, &stamp).expect("load sparse v9");
+        assert!(loaded_sparse.seq_to_chain_offsets().is_none());
+        assert_eq!(
+            loaded_sparse.multi_chain_entries(),
+            Some((&[2u32, 4][..], &[3u32, 2][..]))
+        );
+        check_counts(&loaded_sparse);
+
+        // 3. Synthetic legacy v8 file -> read-only compat with slice_summaries() == None and accurate chain_count
+        let p_v8 = dir.path().join("legacy_v8.p3djoin");
+        write_synthetic_legacy_v8(
+            &p_v8,
+            &stamp,
+            &entries,
+            &chain_to_seq,
+            &acc_matches,
+            &clusters_with_3d,
+        );
+        let loaded_v8 = try_load_p3djoin_sidecar(&p_v8, &stamp).expect("load legacy v8");
+        assert!(loaded_v8.slice_summaries().is_none());
+        assert!(loaded_v8.seq_to_chain_offsets().is_none());
+        assert!(loaded_v8.multi_chain_entries().is_none());
+        check_counts(&loaded_v8);
+    }
+
+    #[test]
+    fn test_raw_slice_3d_summary_validity_and_dequantizers() {
+        let pred = RawSlice3dSummary {
+            helix_pct_q: 20,
+            sheet_pct_q: 150,
+            coil_pct_q: 30,
+            mean_plddt_u8: 88,
+            min_plddt_u8: 64,
+            mean_bfactor_half_u8: 0,
+            max_bfactor_half_u8: 0,
+            flags: SLICE_FLAG_HAS_DSSP | SLICE_FLAG_HAS_QUALITY,
+        };
+        assert!(pred.is_valid());
+        assert_eq!(pred.helix_pct(), Some(10.0));
+        assert_eq!(pred.sheet_pct(), Some(75.0));
+        assert_eq!(pred.coil_pct(), Some(15.0));
+        assert_eq!(pred.mean_plddt(), Some(88));
+        assert_eq!(pred.min_plddt(), Some(64));
+        assert_eq!(pred.mean_bfactor(), None);
+        assert_eq!(pred.max_bfactor(), None);
+
+        let exp = RawSlice3dSummary {
+            helix_pct_q: 0,
+            sheet_pct_q: 180,
+            coil_pct_q: 20,
+            mean_plddt_u8: SLICE_PLDDT_UNAVAILABLE,
+            min_plddt_u8: SLICE_PLDDT_UNAVAILABLE,
+            mean_bfactor_half_u8: 96,
+            max_bfactor_half_u8: 140,
+            flags: SLICE_FLAG_HAS_DSSP | SLICE_FLAG_HAS_QUALITY,
+        };
+        assert!(exp.is_valid());
+        assert_eq!(exp.mean_bfactor(), Some(48.0));
+        assert_eq!(exp.max_bfactor(), Some(70.0));
+        assert_eq!(exp.mean_plddt(), None);
+        assert!(RawSlice3dSummary::UNAVAILABLE.is_valid());
+
+        // Invalid summaries: mixed modality, out-of-range SS, out-of-range pLDDT, reserved flag bit
+        let mut mixed = pred;
+        mixed.mean_bfactor_half_u8 = 40;
+        mixed.max_bfactor_half_u8 = 60;
+        assert!(!mixed.is_valid());
+        let mut bad_ss = pred;
+        bad_ss.helix_pct_q = 201;
+        assert!(!bad_ss.is_valid());
+        let mut bad_plddt = pred;
+        bad_plddt.mean_plddt_u8 = 101;
+        assert!(!bad_plddt.is_valid());
+        let mut bad_flag = pred;
+        bad_flag.flags |= 0x04;
+        assert!(!bad_flag.is_valid());
+    }
+
+    #[test]
+    fn test_p3djoin_v9_slice_summary_roundtrip_and_corrupt_rejection() {
+        let pred = RawSlice3dSummary {
+            helix_pct_q: 20,
+            sheet_pct_q: 150,
+            coil_pct_q: 30,
+            mean_plddt_u8: 88,
+            min_plddt_u8: 64,
+            mean_bfactor_half_u8: 0,
+            max_bfactor_half_u8: 0,
+            flags: SLICE_FLAG_HAS_DSSP | SLICE_FLAG_HAS_QUALITY,
+        };
+        let exp = RawSlice3dSummary {
+            helix_pct_q: 0,
+            sheet_pct_q: 180,
+            coil_pct_q: 20,
+            mean_plddt_u8: SLICE_PLDDT_UNAVAILABLE,
+            min_plddt_u8: SLICE_PLDDT_UNAVAILABLE,
+            mean_bfactor_half_u8: 96,
+            max_bfactor_half_u8: 140,
+            flags: SLICE_FLAG_HAS_DSSP | SLICE_FLAG_HAS_QUALITY,
+        };
+        let mut mixed = pred;
+        mixed.mean_bfactor_half_u8 = 40;
+        mixed.max_bfactor_half_u8 = 60;
+
+        // Save valid v9 with slice summaries, then verify corruption rejections fail closed
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dummy_stamp(2, 2);
+        let entries = vec![
+            P3dJoinEntry::anchored(0, P3dChainId::new(0).unwrap(), 0, 46),
+            P3dJoinEntry::anchored(1, P3dChainId::new(1).unwrap(), 0, 46),
+        ];
+        let mut acc_matches = RoaringBitmap::new();
+        acc_matches.insert(0);
+        acc_matches.insert(1);
+        let mut clusters = RoaringBitmap::new();
+        clusters.insert(0);
+        let mut idx = make_test_join_index(acc_matches, clusters, entries, vec![0, 1], 2, false);
+        idx.slice_summaries = Some(P3dSliceSummaries::from_boxed(
+            vec![pred, exp].into_boxed_slice(),
+        ));
+        let p = dir.path().join("slices.p3djoin");
+        save_p3djoin_sidecar(&p, &stamp, &idx).unwrap();
+        let loaded = try_load_p3djoin_sidecar(&p, &stamp).expect("valid v9 with slice summaries");
+        assert_eq!(loaded.slice_summary_at(0), Some(pred));
+        assert_eq!(loaded.slice_summary_at(1), Some(exp));
+        assert_eq!(loaded.slice_summary_at(2), None);
+
+        let orig = std::fs::read(&p).unwrap();
+        // (a) Bad ext_header_crc32c
+        let mut bad_ext_crc = orig.clone();
+        bad_ext_crc[124] ^= 0xFF;
+        let p_bad = dir.path().join("bad.p3djoin");
+        std::fs::write(&p_bad, &bad_ext_crc).unwrap();
+        assert!(try_load_p3djoin_sidecar(&p_bad, &stamp).is_none());
+
+        // (b) Non-zero reserved byte in ext header (re-CRC'd)
+        let mut bad_res = orig.clone();
+        bad_res[64 + 44] = 1;
+        let crc = crc32c::crc32c(&bad_res[64..124]);
+        bad_res[124..128].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&p_bad, &bad_res).unwrap();
+        assert!(try_load_p3djoin_sidecar(&p_bad, &stamp).is_none());
+
+        // (c) Trailing extra byte past bitmaps_offset + bitmaps_byte_len
+        let mut trailing = orig.clone();
+        trailing.push(0);
+        std::fs::write(&p_bad, &trailing).unwrap();
+        assert!(try_load_p3djoin_sidecar(&p_bad, &stamp).is_none());
+
+        // (d) Invalid RawSlice3dSummary (mixed modality, valid CRCs)
+        let mut bad_slice = orig;
+        let mut ext: RawP3dJoinV9ExtHeader = bytemuck::pod_read_unaligned(&bad_slice[64..128]);
+        let s_off = usize::try_from(ext.slice_summary_offset).unwrap();
+        bad_slice[s_off..s_off + 8].copy_from_slice(bytemuck::bytes_of(&mixed));
+        ext.slice_summary_crc32c = crc32c::crc32c(&bad_slice[s_off..s_off + 16]);
+        ext.ext_header_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&ext)[..60]);
+        bad_slice[64..128].copy_from_slice(bytemuck::bytes_of(&ext));
+        std::fs::write(&p_bad, &bad_slice).unwrap();
+        assert!(try_load_p3djoin_sidecar(&p_bad, &stamp).is_none());
     }
 }

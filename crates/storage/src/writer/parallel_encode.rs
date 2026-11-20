@@ -6,7 +6,7 @@ use pvault_codec::delta_codec::{
     DeltaEncodeContext, DeltaEncodeScratch, try_encode_member_frame_with_scratch,
 };
 use pvault_codec::tables::FrozenStaticCdfTables;
-use pvault_core::biophysics::SignalPeptideOverride;
+use pvault_core::biophysics::{SeqBiophysOverflow, SignalPeptideOverride};
 use pvault_core::delta::decode_sequence_into;
 use pvault_core::packed::{pack_entropy_2bit, pack_residues_5bit};
 use pvault_core::search::{SyncmerBucketId, extract_open_syncmers_residues};
@@ -54,6 +54,8 @@ pub struct EncodedCluster {
     pub local_delta_offsets: Vec<ClusterDeltaOffset>,
     pub member_biophys: Vec<RawSeqBiophys>,
     pub member_termini: Vec<SequenceTermini>,
+    /// Sparse `(intra_cluster_member_idx, SeqBiophysOverflow)` sorted ascending (`empty` when 0 members overflow).
+    pub member_overflows: Vec<(u32, SeqBiophysOverflow)>,
     pub cluster_biophys_zone: ClusterBiophysZone,
     pub header_arena: String,
     pub member_meta: Vec<EncodedMemberMetaRecord>,
@@ -377,7 +379,12 @@ fn encode_non_centroid_member_delta_and_biophys(
     rans_scratch: &mut DeltaEncodeScratch,
     member_seq_scratch: &mut Vec<Residue>,
     cluster_delta_buf: &mut Vec<u8>,
-) -> anyhow::Result<(ClusterDeltaOffset, u32, RawSeqBiophys)> {
+) -> anyhow::Result<(
+    ClusterDeltaOffset,
+    u32,
+    RawSeqBiophys,
+    Option<SeqBiophysOverflow>,
+)> {
     let delta = member
         .delta_from_centroid
         .as_ref()
@@ -406,8 +413,8 @@ fn encode_non_centroid_member_delta_and_biophys(
         )
     })?;
     let exact_len = u32::try_from(cluster_delta_buf.len() - rec_start)?;
-    let bio = if let Some(pre_bio) = member.pre_biophys {
-        pre_bio
+    let (bio, ovf) = if let Some(pre_bio) = member.pre_biophys {
+        (pre_bio, member.pre_biophys_overflow)
     } else {
         decode_sequence_into(&cluster.centroid, delta, member_seq_scratch)?;
         if !member.n_prefix.is_empty() {
@@ -418,12 +425,12 @@ fn encode_non_centroid_member_delta_and_biophys(
         }
         let sp_override =
             resolve_member_sp_override(curated_sp_mode, &member.accession, &member.description);
-        RawSeqBiophys::from_polypeptide_with_sp_override(
+        RawSeqBiophys::from_polypeptide_with_sp_override_and_overflow(
             pvault_core::types::PolypeptideSlice::with_termini(member_seq_scratch, member.termini),
             sp_override,
         )
     };
-    Ok((ClusterDeltaOffset(rec_start_u32), exact_len, bio))
+    Ok((ClusterDeltaOffset(rec_start_u32), exact_len, bio, ovf))
 }
 
 #[inline]
@@ -449,15 +456,16 @@ fn encode_centroid_biophys(
     cluster: &IngestCluster,
     member: &IngestMember,
     curated_sp_mode: CuratedSignalPeptideMode,
-) -> RawSeqBiophys {
-    member.pre_biophys.unwrap_or_else(|| {
-        let sp_override =
-            resolve_member_sp_override(curated_sp_mode, &member.accession, &member.description);
-        RawSeqBiophys::from_polypeptide_with_sp_override(
-            pvault_core::types::PolypeptideSlice::with_termini(&cluster.centroid, member.termini),
-            sp_override,
-        )
-    })
+) -> (RawSeqBiophys, Option<SeqBiophysOverflow>) {
+    if let Some(pre_bio) = member.pre_biophys {
+        return (pre_bio, member.pre_biophys_overflow);
+    }
+    let sp_override =
+        resolve_member_sp_override(curated_sp_mode, &member.accession, &member.description);
+    RawSeqBiophys::from_polypeptide_with_sp_override_and_overflow(
+        pvault_core::types::PolypeptideSlice::with_termini(&cluster.centroid, member.termini),
+        sp_override,
+    )
 }
 
 fn encode_single_cluster(
@@ -491,6 +499,7 @@ fn encode_single_cluster(
     let mut local_delta_offsets = Vec::with_capacity(member_cap);
     let mut member_biophys = Vec::with_capacity(member_cap);
     let mut member_termini = Vec::with_capacity(member_cap);
+    let mut member_overflows = Vec::new();
     let mut header_arena = String::with_capacity(cluster.family_accession.len() + member_cap * 48);
     let (family_acc_str, family_acc_len) =
         clamp_str_to_u16_char_boundary(&cluster.family_accession);
@@ -511,9 +520,9 @@ fn encode_single_cluster(
         inherit_centroid_meta_defaults(m_idx, &member_meta, &mut meta_rec);
         member_meta.push(meta_rec);
 
-        let (local_delta_offset, exact_delta_len, bio_rec) = if m_idx == 0 {
-            let bio = encode_centroid_biophys(cluster, member, curated_sp_mode);
-            (ClusterDeltaOffset::ZERO, 0u32, bio)
+        let (local_delta_offset, exact_delta_len, bio_rec, ovf_opt) = if m_idx == 0 {
+            let (bio, ovf) = encode_centroid_biophys(cluster, member, curated_sp_mode);
+            (ClusterDeltaOffset::ZERO, 0u32, bio, ovf)
         } else {
             encode_non_centroid_member_delta_and_biophys(
                 cluster,
@@ -525,6 +534,11 @@ fn encode_single_cluster(
                 &mut cluster_delta_buf,
             )?
         };
+        if let Some(ovf) = ovf_opt
+            && let Ok(m_u32) = u32::try_from(m_idx)
+        {
+            member_overflows.push((m_u32, ovf));
+        }
         let local_delta_len =
             u16::try_from(exact_delta_len).unwrap_or(LARGE_MEMBER_DELTA_ESCAPE_SENTINEL);
         seq_entries.push(RawSeqEntry {
@@ -553,6 +567,7 @@ fn encode_single_cluster(
         local_delta_offsets,
         member_biophys,
         member_termini,
+        member_overflows,
         cluster_biophys_zone,
         header_arena,
         member_meta,

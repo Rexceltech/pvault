@@ -16,6 +16,7 @@ use super::quartet_types::{
 };
 use super::{BorrowedHeaderView, has_ext_ci, parse_fasta_header_view};
 use core::num::NonZeroU16;
+use pvault_core::biophysics::{SeqBiophysOverflow, mw_seq_len_may_overflow};
 use pvault_core::types::{RawSeqBiophys, Residue, SequenceTermini, TaxId, VaultEntityKind};
 use pvault_storage::writer::{
     CuratedSignalPeptideMode, clamp_str_to_u16_char_boundary, resolve_member_sp_override,
@@ -397,15 +398,18 @@ fn select_full_chain_biophys(
     accession: &str,
     description: &str,
     spool_both_intact_biophys: Option<RawSeqBiophys>,
-) -> RawSeqBiophys {
+) -> (RawSeqBiophys, Option<SeqBiophysOverflow>) {
+    let seq_len_u16 = u16::try_from(full_seq.len()).unwrap_or(u16::MAX);
     if !curated_sp_mode.is_curated()
         && let Some(pre) = spool_both_intact_biophys
         && termini == SequenceTermini::BOTH_INTACT
+        && !pre.has_any_overflow_sentinel()
+        && !mw_seq_len_may_overflow(seq_len_u16)
     {
-        return pre;
+        return (pre, None);
     }
     let sp_override = resolve_member_sp_override(curated_sp_mode, accession, description);
-    RawSeqBiophys::from_polypeptide_with_sp_override(
+    RawSeqBiophys::from_polypeptide_with_sp_override_and_overflow(
         pvault_core::types::PolypeptideSlice::with_termini(full_seq, termini),
         sp_override,
     )
@@ -437,6 +441,7 @@ pub(crate) struct ResolvedCentroidRecord<'s, 'hr> {
     pub(crate) view: BorrowedHeaderView<'hr>,
     pub(crate) termini: SequenceTermini,
     pub(crate) biophys: RawSeqBiophys,
+    pub(crate) biophys_overflow: Option<SeqBiophysOverflow>,
 }
 
 pub(crate) struct ResolvedMemberRecord<'s, 'hr, 'c> {
@@ -447,6 +452,7 @@ pub(crate) struct ResolvedMemberRecord<'s, 'hr, 'c> {
     pub(crate) view: BorrowedHeaderView<'hr>,
     pub(crate) termini: SequenceTermini,
     pub(crate) biophys: RawSeqBiophys,
+    pub(crate) biophys_overflow: Option<SeqBiophysOverflow>,
 }
 
 impl BatchRecordSource<'_> {
@@ -708,7 +714,7 @@ impl BatchRecordSource<'_> {
             )?;
             let seq = seq_out.as_slice();
             let termini = resolve_quartet_termini(view.accession, view.description);
-            let biophys = select_full_chain_biophys(
+            let (biophys, biophys_overflow) = select_full_chain_biophys(
                 seq,
                 termini,
                 curated_sp_mode,
@@ -721,6 +727,7 @@ impl BatchRecordSource<'_> {
                 view,
                 termini,
                 biophys,
+                biophys_overflow,
             }));
         }
         Ok(self
@@ -732,7 +739,7 @@ impl BatchRecordSource<'_> {
             )?
             .map(|(seq, view)| {
                 let termini = resolve_quartet_termini(view.accession, view.description);
-                let biophys = select_full_chain_biophys(
+                let (biophys, biophys_overflow) = select_full_chain_biophys(
                     seq,
                     termini,
                     curated_sp_mode,
@@ -745,6 +752,7 @@ impl BatchRecordSource<'_> {
                     view,
                     termini,
                     biophys,
+                    biophys_overflow,
                 }
             }))
     }
@@ -838,7 +846,7 @@ impl BatchRecordSource<'_> {
                 &mut hdr.fallback_acc,
             )?;
             let termini = resolve_quartet_termini(view.accession, view.description);
-            let biophys = select_full_chain_biophys(
+            let (biophys, biophys_overflow) = select_full_chain_biophys(
                 full_seq,
                 termini,
                 curated_sp_mode,
@@ -854,6 +862,7 @@ impl BatchRecordSource<'_> {
                 view,
                 termini,
                 biophys,
+                biophys_overflow,
             }));
         }
         let Some((m_seq, m_view)) = self.resolve_seq_and_header_borrowed(
@@ -869,7 +878,7 @@ impl BatchRecordSource<'_> {
             return Ok(None);
         }
         let termini = resolve_quartet_termini(m_view.accession, m_view.description);
-        let biophys = select_full_chain_biophys(
+        let (biophys, biophys_overflow) = select_full_chain_biophys(
             m_seq,
             termini,
             curated_sp_mode,
@@ -885,6 +894,7 @@ impl BatchRecordSource<'_> {
             view: m_view,
             termini,
             biophys,
+            biophys_overflow,
         }))
     }
 

@@ -949,6 +949,152 @@ impl BiophysColumnMask {
 /// 8-byte magic identifier for the `PVAULT31` `SoA` Biophysics & Terminus Directory (`"PVSOA21\0"`).
 pub const PVSOA_BIOPHYS_MAGIC: [u8; 8] = *b"PVSOA21\0";
 
+/// 8-byte magic identifier for the `PVOVF1` Sparse Biophysics Overflow Sub-Arena trailing
+/// `RawVaultColumnStats` inside `SectionKind::BiophysIndex` (`"PVOVF1\0\0"`, `INV-OVF-64B-MONOTONIC-1`).
+pub const PVOVF_BIOPHYS_MAGIC: [u8; 8] = *b"PVOVF1\0\0";
+
+/// Number of planar overflow sub-tables inside `PVOVF1` (`9`).
+pub const BIOPHYS_OVERFLOW_TABLE_COUNT: usize = 9;
+
+/// Closed 9-variant domain enum identifying each sparse planar overflow sub-table in `PVOVF1`
+/// (`size_of::<Option<BiophysOverflowTableId>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BiophysOverflowTableId {
+    /// Exact Cysteine count (`u16`, emitted when `raw.cys == 255`).
+    Cys = 0,
+    /// Exact Proline count (`u16`, emitted when `raw.pro == 255`).
+    Pro = 1,
+    /// Exact Tryptophan + Tyrosine count (`u16`, emitted when `raw.trp_tyr == 255`).
+    TrpTyr = 2,
+    /// Exact longest `SEG20` IDR run length (`u16`, emitted when `raw.longest_idr == 255`).
+    LongestIdr = 3,
+    /// Exact specific UV280 extinction `round(a280 * 100)` (`u16`, emitted when `raw.a280_q == 255`).
+    A280X100 = 4,
+    /// Exact Hessa et al. (2007) $\Delta G_{\text{app}}$ TM helix count (`u8`, emitted when `tm_q == 15`).
+    TmHelices = 5,
+    /// Exact Lupas `COILS` coiled-coil count (`u8`, emitted when `cc_q == 7`).
+    CoiledCoils = 6,
+    /// Exact molecular weight in Daltons (`u32`, emitted when `member_mw_deca_da == u16::MAX` or `exact_mw_da >= 655_350`).
+    MwDa = 7,
+    /// Exact pH 7.4 net electrostatic charge `round(charge * 10)` (`i32`, emitted when `|charge_q| >= 127`).
+    ChargeX10 = 8,
+}
+
+const _: () = assert!(core::mem::size_of::<BiophysOverflowTableId>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BiophysOverflowTableId>>() == 1);
+
+impl BiophysOverflowTableId {
+    pub const COUNT: usize = BIOPHYS_OVERFLOW_TABLE_COUNT;
+    pub const ALL: [Self; BIOPHYS_OVERFLOW_TABLE_COUNT] = [
+        Self::Cys,
+        Self::Pro,
+        Self::TrpTyr,
+        Self::LongestIdr,
+        Self::A280X100,
+        Self::TmHelices,
+        Self::CoiledCoils,
+        Self::MwDa,
+        Self::ChargeX10,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    /// Size in bytes of a single value element in this overflow sub-table.
+    #[inline]
+    #[must_use]
+    pub const fn val_byte_size(self) -> usize {
+        match self {
+            Self::Cys | Self::Pro | Self::TrpTyr | Self::LongestIdr | Self::A280X100 => {
+                core::mem::size_of::<u16>()
+            }
+            Self::TmHelices | Self::CoiledCoils => core::mem::size_of::<u8>(),
+            Self::MwDa => core::mem::size_of::<u32>(),
+            Self::ChargeX10 => core::mem::size_of::<i32>(),
+        }
+    }
+}
+
+/// 64-byte (`1 CPU cache line`) header at the start of the trailing `PVOVF1` sparse biophysics
+/// overflow sub-arena inside `SectionKind::BiophysIndex` (`INV-OVF-64B-MONOTONIC-1`).
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawBiophysOverflowHeader {
+    /// Magic bytes (`PVOVF_BIOPHYS_MAGIC = *b"PVOVF1\0\0"`).
+    pub magic: [u8; 8],
+    /// Exact entry counts for each of the 9 planar sub-tables in [`BiophysOverflowTableId`] order.
+    pub counts: [u32; BIOPHYS_OVERFLOW_TABLE_COUNT],
+    /// Reserved alignment padding (must be `0`).
+    pub reserved_u32: u32,
+    /// Exact 64-byte-aligned total byte length of the `PVOVF1` sub-arena (header + all 9 tables).
+    pub total_byte_len: u64,
+    /// Reserved trailing padding (must be `0`).
+    pub reserved_u64: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<RawBiophysOverflowHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<RawBiophysOverflowHeader>() == 64);
+
+/// Computes the 64-byte aligned byte length of a `PVOVF1` planar array (`0` when `count == 0`).
+#[inline]
+#[must_use]
+pub const fn aligned_overflow_array_byte_len(count: usize, elem_size: usize) -> Option<usize> {
+    if count == 0 {
+        return Some(0);
+    }
+    let Some(raw) = count.checked_mul(elem_size) else {
+        return None;
+    };
+    let Some(padded) = raw.checked_add(BIOPHYS_ZONES_ALIGN - 1) else {
+        return None;
+    };
+    Some(padded & !(BIOPHYS_ZONES_ALIGN - 1))
+}
+
+/// Computes the exact 64-byte-aligned total byte length of a `PVOVF1` sub-arena (header + all 9
+/// planar `(seq_ids, vals)` sub-tables) from `counts`, returning `None` on arithmetic overflow.
+#[inline]
+#[must_use]
+pub const fn expected_biophys_overflow_byte_len(
+    counts: &[u32; BIOPHYS_OVERFLOW_TABLE_COUNT],
+) -> Option<usize> {
+    let mut total = core::mem::size_of::<RawBiophysOverflowHeader>();
+    let mut i = 0usize;
+    while i < BIOPHYS_OVERFLOW_TABLE_COUNT {
+        let n = counts[i] as usize;
+        if n > 0 {
+            let Some(ids_bytes) = aligned_overflow_array_byte_len(n, core::mem::size_of::<u32>())
+            else {
+                return None;
+            };
+            let Some(vals_bytes) =
+                aligned_overflow_array_byte_len(n, BiophysOverflowTableId::ALL[i].val_byte_size())
+            else {
+                return None;
+            };
+            let Some(next) = total.checked_add(ids_bytes) else {
+                return None;
+            };
+            let Some(next2) = next.checked_add(vals_bytes) else {
+                return None;
+            };
+            total = next2;
+        }
+        i += 1;
+    }
+    Some(total)
+}
+
 /// Legacy 8-byte magic identifier for `PVAULT30` `SoA` Biophysics Directory (`"PVSOA20\0"`),
 /// retained strictly for fail-closed singleton `.p3d.p1d` inspection under `IgnoreMismatchForMerge`.
 pub const PVSOA20_LEGACY_MAGIC: [u8; 8] = *b"PVSOA20\0";

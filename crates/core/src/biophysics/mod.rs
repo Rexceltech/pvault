@@ -598,9 +598,10 @@ impl BiophysicsSummaryDto {
         Self::from_soa_quantized_with_clusters(soa, seq_idx, seq_len, &[])
     }
 
-    /// Reconstructs all 14 1D biophysical summary metrics in $O(1)$ from [`SoaBiophysView`]
+    /// Reconstructs all 19 1D biophysical summary metrics in $O(1)$ from [`SoaBiophysView`]
     /// at `seq_idx` and `seq_len`, resolving Range A `mean_res_mass_q` via `cluster_seq_offsets`
-    /// (`INV-SOA-COL13-SINGLETON`).
+    /// (`INV-SOA-COL13-SINGLETON`) and hydrating exact unclamped values from `PVOVF1` when present
+    /// (`INV-OVF-MW-SENTINEL-COMPLETENESS-3`).
     #[inline]
     #[must_use]
     pub fn from_soa_quantized_with_clusters(
@@ -615,12 +616,77 @@ impl BiophysicsSummaryDto {
         let raw = soa.raw_seq_biophys(seq_idx);
         let mean_res_mass_q = soa.mean_res_mass_q_at(seq_idx, cluster_seq_offsets);
         let cys_pct_q = soa.cys_pct_q(seq_idx);
-        Some(Self::from_raw_seq_biophys_quantized(
-            raw,
-            mean_res_mass_q,
-            cys_pct_q,
-            seq_len,
-        ))
+        let mut dto =
+            Self::from_raw_seq_biophys_quantized(raw, mean_res_mass_q, cys_pct_q, seq_len);
+        if seq_len > 0
+            && let Some(ovf) = soa.overflow()
+            && let Ok(seq_id) = u32::try_from(seq_idx)
+        {
+            dto.apply_overflow_hydration(raw, seq_id, seq_len, mean_res_mass_q, &ovf);
+        }
+        Some(dto)
+    }
+
+    #[inline]
+    fn apply_overflow_hydration(
+        &mut self,
+        raw: RawSeqBiophys,
+        seq_id: u32,
+        seq_len: u16,
+        mean_res_mass_q: u8,
+        ovf: &BiophysOverflowView<'_>,
+    ) {
+        if raw.cys == u8::MAX
+            && let Some(exact_cys) = ovf.lookup_cys(seq_id)
+        {
+            self.cys_count = exact_cys;
+            self.cys_pct =
+                (((f32::from(exact_cys) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0;
+        }
+        if raw.pro == u8::MAX
+            && let Some(exact_pro) = ovf.lookup_pro(seq_id)
+        {
+            self.pro_count = exact_pro;
+            self.pro_pct =
+                (((f32::from(exact_pro) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0;
+        }
+        if raw.trp_tyr == u8::MAX
+            && let Some(exact_wy) = ovf.lookup_trp_tyr(seq_id)
+        {
+            self.trp_tyr_count = exact_wy;
+        }
+        if raw.a280_q == u8::MAX
+            && let Some(exact_a280) = ovf.lookup_a280(seq_id)
+        {
+            self.a280 = exact_a280;
+        }
+        if crate::types::unpack_topology_tm(raw.topology_q) == crate::types::TOPOLOGY_TM_SENTINEL
+            && let Some(exact_tm) = ovf.lookup_tm_helices(seq_id)
+        {
+            self.tm_helices = exact_tm;
+        }
+        if crate::types::unpack_topology_cc(raw.topology_q) == crate::types::TOPOLOGY_CC_SENTINEL
+            && let Some(exact_cc) = ovf.lookup_coiled_coils(seq_id)
+        {
+            self.coiled_coils = exact_cc;
+        }
+        if (member_mw_deca_da(seq_len, mean_res_mass_q) == u16::MAX
+            || mw_seq_len_may_overflow(seq_len))
+            && let Some(exact_mw) = ovf.lookup_mw_da(seq_id)
+        {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "exact_mw for MAX_SEQ_LEN <= 65,535 is <= 12.2M Da < 2^24 (exact in f32)"
+            )]
+            {
+                self.mw_da = exact_mw as f32;
+            }
+        }
+        if raw.charge_q.unsigned_abs() >= 127
+            && let Some(exact_charge) = ovf.lookup_charge(seq_id)
+        {
+            self.net_charge_ph74 = exact_charge;
+        }
     }
 }
 
@@ -629,6 +695,7 @@ pub mod composition;
 pub mod developability;
 pub mod isoelectric;
 pub mod n_degron;
+pub mod overflow;
 pub mod predicate;
 pub mod soa_view;
 
@@ -637,6 +704,7 @@ pub use self::composition::*;
 pub use self::developability::*;
 pub use self::isoelectric::*;
 pub use self::n_degron::*;
+pub use self::overflow::*;
 pub use self::predicate::*;
 pub use self::soa_view::*;
 

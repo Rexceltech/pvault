@@ -783,7 +783,7 @@ impl<'a> PinnedIndexView<'a> {
             header.multi_member_seq_end as usize,
         );
         let biophys_index =
-            if biophys_bytes.is_empty() || biophys_bytes.len() != expected_biophys_bytes {
+            if biophys_bytes.is_empty() || biophys_bytes.len() < expected_biophys_bytes {
                 BiophysIndexView { soa: None }
             } else {
                 BiophysIndexView {
@@ -1170,16 +1170,16 @@ impl<'a> PinnedIndexView<'a> {
         let num_seqs = header.num_seqs as usize;
         let num_multi_clusters = header.num_multi_clusters as usize;
         let multi_member_seq_end = header.multi_member_seq_end as usize;
-        let expected_bytes =
+        let base_bytes =
             expected_soa_biophys_index_byte_len(num_seqs, num_multi_clusters, multi_member_seq_end);
-        if bytes.len() != expected_bytes {
+        if bytes.len() < base_bytes {
             if matches!(biophys_policy, BiophysSchemaPolicy::IgnoreMismatchForMerge) {
                 return Ok(BiophysIndexView { soa: None });
             }
             anyhow::bail!(
-                "Section 6 (SoaBiophysIndex) byte length {} != expected {} for {num_seqs} sequences and {num_multi_clusters} multi-member clusters",
+                "Section 6 (SoaBiophysIndex) byte length {} < expected base {} for {num_seqs} sequences and {num_multi_clusters} multi-member clusters",
                 bytes.len(),
-                expected_bytes
+                base_bytes
             );
         }
         if bytes.is_empty() {
@@ -1189,7 +1189,9 @@ impl<'a> PinnedIndexView<'a> {
             if matches!(biophys_policy, BiophysSchemaPolicy::IgnoreMismatchForMerge) {
                 return Ok(BiophysIndexView { soa: None });
             }
-            anyhow::bail!("Invalid Section 6 (SoaBiophysView) header or column descriptors");
+            anyhow::bail!(
+                "Invalid Section 6 (SoaBiophysView) header, column descriptors, or PVOVF1 overflow sub-arena"
+            );
         };
         Ok(BiophysIndexView { soa: Some(soa) })
     }

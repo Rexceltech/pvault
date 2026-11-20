@@ -1831,3 +1831,182 @@ fn test_q74_constants_match_bjellqvist_f64_precision() {
         "net_charge_ph74()={z_fast} vs net_charge_at_ph_f64(7.4)={z_exact}"
     );
 }
+
+#[test]
+fn test_pvovf1_single_pass_capture_all_nine_sentinels() {
+    use crate::biophysics::{
+        MW_OVERFLOW_THRESHOLD_DA, SignalPeptideOverride, mw_seq_len_may_overflow,
+    };
+
+    assert!(!mw_seq_len_may_overflow(3_490));
+    assert!(mw_seq_len_may_overflow(3_491));
+
+    // 1. Cys, Pro, Trp/Tyr + A280, LongestIdr
+    let cys_seq = parse_seq(&"C".repeat(300));
+    let (cys_raw, cys_ovf) =
+        RawSeqBiophys::from_polypeptide_with_overflow(PolypeptideSlice::full_length(&cys_seq));
+    assert_eq!(cys_raw.cys, 255);
+    assert_eq!(cys_ovf.expect("cys overflow").cys(), Some(300));
+
+    let pro_seq = parse_seq(&"P".repeat(400));
+    let (pro_raw, pro_ovf) =
+        RawSeqBiophys::from_polypeptide_with_overflow(PolypeptideSlice::full_length(&pro_seq));
+    assert_eq!(pro_raw.pro, 255);
+    assert_eq!(pro_ovf.expect("pro overflow").pro(), Some(400));
+
+    let trp_seq = parse_seq(&"W".repeat(300));
+    let (trp_raw, trp_ovf) =
+        RawSeqBiophys::from_polypeptide_with_overflow(PolypeptideSlice::full_length(&trp_seq));
+    assert_eq!(trp_raw.trp_tyr, 255);
+    assert_eq!(trp_raw.a280_q, 255);
+    let trp_ovf = trp_ovf.expect("trp/a280 overflow");
+    assert_eq!(trp_ovf.trp_tyr(), Some(300));
+    assert!(trp_ovf.a280_x100().expect("a280_x100") > 2_000);
+
+    let idr_seq = parse_seq(&"GGSS".repeat(100));
+    let (idr_raw, idr_ovf) =
+        RawSeqBiophys::from_polypeptide_with_overflow(PolypeptideSlice::full_length(&idr_seq));
+    assert_eq!(idr_raw.longest_idr, 255);
+    assert!(
+        idr_ovf
+            .expect("idr overflow")
+            .longest_idr()
+            .expect("exact idr")
+            >= 300
+    );
+
+    // 2. Hessa dG_app TM helices >= 15 (PR 4 parity + curated SP excision)
+    let tm_block = "LLLLLLLLLLLLLLLLLLLLLKDKDKDKDKDKD";
+    let tm_seq = parse_seq(&tm_block.repeat(16));
+    let (tm_raw, tm_ovf) =
+        RawSeqBiophys::from_polypeptide_with_overflow(PolypeptideSlice::full_length(&tm_seq));
+    assert_eq!(tm_raw.topology_q & 0x0F, 15);
+    assert_eq!(tm_ovf.expect("tm overflow").tm_helices(), Some(16));
+    let (_, tm_curated_ovf) = RawSeqBiophys::from_polypeptide_with_sp_override_and_overflow(
+        PolypeptideSlice::full_length(&tm_seq),
+        SignalPeptideOverride::Curated {
+            has_signal_peptide: true,
+            cleavage_end: core::num::NonZeroU16::new(25),
+        },
+    );
+    assert_eq!(
+        tm_curated_ovf.expect("curated sp tm overflow").tm_helices(),
+        Some(15)
+    );
+
+    // 3. Coiled-coil >= 7
+    let cc_unit = format!("{}{}", "LKELEEK".repeat(5), "PPPPPGGGGGPPPPP");
+    let cc_seq = parse_seq(&cc_unit.repeat(8));
+    let (cc_raw, cc_ovf) =
+        RawSeqBiophys::from_polypeptide_with_overflow(PolypeptideSlice::full_length(&cc_seq));
+    assert_eq!((cc_raw.topology_q >> 4) & 0x07, 7);
+    assert!(
+        cc_ovf
+            .expect("cc overflow")
+            .coiled_coils()
+            .expect("exact cc")
+            >= 8
+    );
+
+    // 4. MW >= 655,350 Da and extreme charge > +3,500.0 (proving i32 zero-truncation beyond i16::MAX)
+    let neg_seq = parse_seq(&"D".repeat(150));
+    let (neg_raw, neg_ovf) =
+        RawSeqBiophys::from_polypeptide_with_overflow(PolypeptideSlice::full_length(&neg_seq));
+    assert_eq!(neg_raw.charge_q, -127);
+    assert!(neg_ovf.expect("neg charge").charge_x10().expect("exact") <= -1_400);
+
+    let giant_lys = parse_seq(&"K".repeat(4_000));
+    let (lys_raw, lys_ovf) =
+        RawSeqBiophys::from_polypeptide_with_overflow(PolypeptideSlice::full_length(&giant_lys));
+    assert_eq!(lys_raw.charge_q, 127);
+    let lys_ovf = lys_ovf.expect("giant lys overflow");
+    assert!(lys_ovf.charge_x10().expect("exact charge_x10") > i32::from(i16::MAX));
+    assert!(lys_ovf.mw_da().expect("captured mw_da") < MW_OVERFLOW_THRESHOLD_DA);
+
+    let giant_trp = parse_seq(&"W".repeat(3_600));
+    let (_, giant_trp_ovf) =
+        RawSeqBiophys::from_polypeptide_with_overflow(PolypeptideSlice::full_length(&giant_trp));
+    let giant_mw = giant_trp_ovf.expect("giant trp").mw_da().expect("mw_da");
+    assert!(giant_mw > MW_OVERFLOW_THRESHOLD_DA);
+}
+
+#[test]
+fn test_pvovf1_wire_and_view_fail_closed_validation() {
+    use crate::biophysics::{BiophysOverflowView, SeqBiophysOverflow};
+    use crate::types::{
+        BIOPHYS_OVERFLOW_TABLE_COUNT, BiophysOverflowTableId, PVOVF_BIOPHYS_MAGIC,
+        RawBiophysOverflowHeader, aligned_overflow_array_byte_len,
+        expected_biophys_overflow_byte_len,
+    };
+
+    #[repr(C, align(64))]
+    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+    struct AlignedLine([u8; 64]);
+
+    let sample = SeqBiophysOverflow {
+        present_mask: 0x01FF,
+        cys: 300,
+        pro: 400,
+        trp_tyr: 300,
+        longest_idr: 400,
+        a280_x100: 2_953,
+        tm_helices: 16,
+        coiled_coils: 8,
+        mw_da: 710_000,
+        charge_x10: 39_900,
+    };
+    assert_eq!(
+        SeqBiophysOverflow::from_wire_bytes(sample.to_wire_bytes()),
+        sample
+    );
+
+    let mut counts = [0u32; BIOPHYS_OVERFLOW_TABLE_COUNT];
+    counts[BiophysOverflowTableId::Cys.as_usize()] = 2;
+    let total_len = expected_biophys_overflow_byte_len(&counts).expect("valid len");
+    let mut aligned = vec![AlignedLine([0u8; 64]); total_len / 64];
+    let ids_off = 64usize;
+    let vals_off = ids_off + aligned_overflow_array_byte_len(2, 4).expect("align");
+    {
+        let raw_mut: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned);
+        let hdr = RawBiophysOverflowHeader {
+            magic: PVOVF_BIOPHYS_MAGIC,
+            reserved_u32: 0,
+            total_byte_len: total_len as u64,
+            counts,
+            reserved_u64: 0,
+        };
+        raw_mut[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+        raw_mut[ids_off..ids_off + 8].copy_from_slice(bytemuck::cast_slice(&[2u32, 7u32]));
+        raw_mut[vals_off..vals_off + 4].copy_from_slice(bytemuck::cast_slice(&[280u16, 512u16]));
+    }
+    let raw: &[u8] = bytemuck::cast_slice(&aligned);
+
+    let view = BiophysOverflowView::parse_from_bytes(raw, 10, true).expect("valid PVOVF1");
+    assert_eq!(view.lookup_cys(2), Some(280));
+    assert_eq!(view.lookup_cys(7), Some(512));
+    assert_eq!(view.lookup_cys(5), None);
+    assert_eq!(
+        view.cys_entries(),
+        (&[2u32, 7u32][..], &[280u16, 512u16][..])
+    );
+
+    // Fail-closed checks: bad magic, non-zero padding, non-monotonic seq_ids, out-of-range seq_id, truncated tail
+    let mut bad = aligned.clone();
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad)[0] = b'X';
+    assert!(BiophysOverflowView::parse_from_bytes(bytemuck::cast_slice(&bad), 10, true).is_none());
+
+    let mut bad_pad = aligned.clone();
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad_pad)[ids_off + 8] = 1;
+    assert!(
+        BiophysOverflowView::parse_from_bytes(bytemuck::cast_slice(&bad_pad), 10, true).is_none()
+    );
+
+    let mut bad_order = aligned.clone();
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad_order)[ids_off..ids_off + 8]
+        .copy_from_slice(bytemuck::cast_slice(&[7u32, 2u32]));
+    assert!(
+        BiophysOverflowView::parse_from_bytes(bytemuck::cast_slice(&bad_order), 10, true).is_none()
+    );
+    assert!(BiophysOverflowView::parse_from_bytes(raw, 7, true).is_none());
+    assert!(BiophysOverflowView::parse_from_bytes(&raw[..total_len - 8], 10, true).is_none());
+}

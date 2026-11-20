@@ -2348,3 +2348,213 @@ fn test_domain_slice_tag_stripping_multi_domain_envelope_and_constellation_parit
     }
     Ok(())
 }
+
+fn build_mixed_helix_beta_chain(
+    acc: &str,
+    sec: &str,
+    seq: &str,
+    source: pvault_core::types::StructureSource,
+    quality_q: Vec<u8>,
+    col0_q: u8,
+    col1_q: u8,
+) -> anyhow::Result<pvault_storage::p3d::P3dChainInput> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, SecondaryStructure};
+    use std::f32::consts::PI;
+
+    let res: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+    let ang = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res.len()];
+    let atoms = synthesize_ideal_backbone(&res, &ang);
+    let mut frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None)?;
+    for (i, t) in frame.torsions.iter_mut().enumerate() {
+        let ss = if (40..86).contains(&i) {
+            SecondaryStructure::Sheet
+        } else {
+            SecondaryStructure::Helix
+        };
+        t.packed_meta = t.packed_meta.with_secondary_structure(ss);
+    }
+    if !quality_q.is_empty() {
+        frame = frame.with_quality_q(quality_q)?;
+    }
+    let s3di = extract_3di_sequence(&atoms);
+    Ok(pvault_storage::p3d::P3dChainInput {
+        accession: acc.to_owned(),
+        secondary_accession: Some(sec.to_owned()),
+        description: format!("Synthetic {acc}"),
+        tax_id: TaxId::new(9606),
+        residues: res.clone(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(res.len())?).unwrap(),
+        resolution: source
+            .is_experimental()
+            .then(|| ExperimentalResolution::from_hundredths(190))
+            .flatten(),
+        source,
+        col0_quality_q: col0_q,
+        col1_worst_quality_q: col1_q,
+        states_3di: s3di,
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+}
+
+fn build_slice_v9_test_p3d(
+    p3d_path: &std::path::Path,
+    parent_seq: &str,
+) -> anyhow::Result<Arc<pvault_storage::p3d::StructureVaultReader<LocalP3dMmapStorage>>> {
+    use pvault_core::types::StructureSource;
+    use pvault_storage::p3d::{StructureVaultReader, StructureVaultWriter};
+
+    let mut pred_q = vec![95u8; 120];
+    for (i, slot) in pred_q[40..86].iter_mut().enumerate() {
+        *slot = if i == 0 { 58 } else { 70 };
+    }
+    let mut exp_q = vec![24u8; 120];
+    for (i, slot) in exp_q[40..86].iter_mut().enumerate() {
+        *slot = if i == 0 { 120 } else { 96 };
+    }
+
+    let mut pw = StructureVaultWriter::new();
+    pw.add_chain(build_mixed_helix_beta_chain(
+        "AF-P10001-F1",
+        "P10001",
+        parent_seq,
+        StructureSource::AfdbSwissProt,
+        pred_q,
+        85,
+        58,
+    )?)?;
+    pw.add_chain(build_mixed_helix_beta_chain(
+        "1EXP_A",
+        "P10002",
+        parent_seq,
+        StructureSource::WwPdb,
+        exp_q,
+        52,
+        120,
+    )?)?;
+    pw.add_chain(build_mixed_helix_beta_chain(
+        "2NMR_A",
+        "P10003",
+        parent_seq,
+        StructureSource::WwPdb,
+        Vec::new(),
+        0,
+        0,
+    )?)?;
+    pw.finish(p3d_path)?;
+    Ok(Arc::new(StructureVaultReader::open_path(p3d_path)?))
+}
+
+#[test]
+fn test_p3djoin_v9_domain_slice_summaries_and_full_length_zero_overhead() -> anyhow::Result<()> {
+    use crate::service::p3d_join_builder::summarize_slice_from_frame;
+    use crate::service::{
+        P3D_JOIN_VERSION, SLICE_FLAG_HAS_DSSP, SLICE_FLAG_HAS_QUALITY, SLICE_PLDDT_UNAVAILABLE,
+        p3djoin_companion_path,
+    };
+    use pvault_core::types::{PfamTier, VaultEntityKind};
+
+    let tmp = tempfile::tempdir()?;
+    let parent_seq = "ACDEFGHIKLMNPQRSTVWY".repeat(6);
+    let p3d = build_slice_v9_test_p3d(&tmp.path().join("slice_v9.p3d"), &parent_seq)?;
+
+    let beta_sub = &parent_seq[40..86];
+    let pfam_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID BetaPred\n#=GF AC PF80001.1\nP10001/41-86 {beta_sub}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID BetaExp\n#=GF AC PF80002.1\nP10002/41-86 {beta_sub}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID BetaNmr\n#=GF AC PF80003.1\nP10003/41-86 {beta_sub}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID FullDom\n#=GF AC PF80004.1\nP10001/1-120 {parent_seq}\n//\n",
+        ),
+        beta_sub = beta_sub,
+        parent_seq = parent_seq,
+    );
+    let pfam_path = tmp.path().join("pfam_slice.pvault");
+    let mut fw =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
+    parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| {
+        let tiers = vec![PfamTier::Seed as u8; c.members.len()];
+        fw.add_cluster_with_tiers(c, &tiers)
+    })?;
+    fw.finish(&pfam_path)?;
+    let pfam_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
+    assert_eq!(pfam_reader.entity_kind(), VaultEntityKind::DomainSlice);
+    let pfam_svc =
+        VaultService::new(Arc::clone(&pfam_reader)).with_structure_vault(Arc::clone(&p3d));
+    let stats = pfam_svc
+        .rebuild_and_save_p3d_join_sidecar()?
+        .expect("sidecar stats");
+    assert_eq!(stats.entries_count, 4);
+
+    let sidecar_bytes = std::fs::read(p3djoin_companion_path(&pfam_path))?;
+    assert_eq!(
+        u32::from_le_bytes(sidecar_bytes[8..12].try_into().unwrap()),
+        P3D_JOIN_VERSION
+    );
+
+    let pfam_reloaded = VaultService::new(pfam_reader).with_structure_vault(Arc::clone(&p3d));
+    pfam_reloaded.load_prebuilt_p3d_join_sidecar()?;
+    let join = pfam_reloaded.p3d_join_bitmaps().expect("loaded v9 join");
+    let summaries = join
+        .slice_summaries()
+        .expect("DomainSlice v9 slice_summaries");
+    assert_eq!(summaries.len(), 4);
+
+    // Entry 0: P10001/41-86 (predicted sub-chain all-beta slice inside 61.7% helical parent!)
+    let s0 = summaries[0];
+    assert_eq!(s0.flags, SLICE_FLAG_HAS_DSSP | SLICE_FLAG_HAS_QUALITY);
+    assert_eq!((s0.helix_pct_q, s0.sheet_pct_q, s0.coil_pct_q), (0, 200, 0));
+    assert_eq!(
+        (s0.min_plddt(), s0.mean_plddt(), s0.mean_bfactor()),
+        (Some(58), Some(70), None)
+    );
+
+    // Entry 1: P10002/41-86 (experimental X-ray sub-chain all-beta slice)
+    let s1 = summaries[1];
+    assert_eq!(s1.flags, SLICE_FLAG_HAS_DSSP | SLICE_FLAG_HAS_QUALITY);
+    assert_eq!((s1.helix_pct_q, s1.sheet_pct_q), (0, 200));
+    assert_eq!(s1.mean_plddt_u8, SLICE_PLDDT_UNAVAILABLE);
+    assert_eq!((s1.mean_bfactor_half_u8, s1.max_bfactor_half_u8), (97, 120));
+
+    // Entry 2: P10003/41-86 (NMR elided quality_q -> DSSP populated, HAS_QUALITY == 0)
+    let s2 = summaries[2];
+    assert_eq!(s2.flags, SLICE_FLAG_HAS_DSSP);
+    assert_eq!(s2.sheet_pct_q, 200);
+    assert_eq!((s2.mean_plddt(), s2.mean_bfactor()), (None, None));
+
+    // Entry 3: P10001/1-120 (full-chain fast-path vs summarize_slice_from_frame 0.0 ULP SS parity!)
+    let s3 = summaries[3];
+    let (frame0, _, src0) =
+        p3d.load_state0_frame(pvault_core::types::P3dChainId::new(0).unwrap())?;
+    let from_frame = summarize_slice_from_frame(&frame0, 0, 120, src0.is_experimental());
+    assert_eq!(
+        (s3.helix_pct_q, s3.sheet_pct_q, s3.coil_pct_q),
+        (
+            from_frame.helix_pct_q,
+            from_frame.sheet_pct_q,
+            from_frame.coil_pct_q
+        )
+    );
+    assert!(s3.helix_pct_q > 120);
+
+    // FullLengthProtein vault -> slice_summaries() == None (0 B overhead) & exact chain_count
+    let fl_sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FullProt\n#=GF AC PF80005.1\nsp|P10001|P1_HUMAN {parent_seq}\n//\n"
+    );
+    let fl_path = tmp.path().join("sprot_fl.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(fl_sto.as_bytes()), |c| sw.add_cluster(c))?;
+    sw.finish(&fl_path)?;
+    let fl_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&fl_path)?)?);
+    assert_eq!(fl_reader.entity_kind(), VaultEntityKind::FullLengthProtein);
+    let fl_svc = VaultService::new(fl_reader).with_structure_vault(p3d);
+    fl_svc.rebuild_and_save_p3d_join_sidecar()?;
+    let fl_join = fl_svc.p3d_join_bitmaps().expect("full-length v9 join");
+    assert!(fl_join.slice_summaries().is_none());
+    assert_eq!(fl_join.chain_count(SeqId::new(0).unwrap()), 1);
+    Ok(())
+}

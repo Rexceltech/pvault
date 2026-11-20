@@ -4,12 +4,14 @@
 //! ([`P3dBucketAccArena`]), maps them to `.pvault` accession/stem buckets, executes a parallel
 //! monotonic bucket probe sweep, and anchors subfragment 1D coordinate windows.
 
-use super::P3dJoinEntry;
-use super::VaultService;
+use super::{
+    P3dJoinEntry, P3dSliceSummaries, RawSlice3dSummary, SLICE_FLAG_HAS_DSSP,
+    SLICE_FLAG_HAS_QUALITY, SLICE_PLDDT_UNAVAILABLE, VaultService,
+};
 use core::num::{NonZeroU16, NonZeroU32};
 use pvault_core::types::{
-    P3dChainId, PolymerGapRun, RawP3dChainEntry, Residue, SeqHash64, SeqId, SoaStructure3dView,
-    StructureSource,
+    P3dChainId, PolymerGapRun, RawP3dChainEntry, Residue, SecondaryStructure, SeqHash64, SeqId,
+    SoaStructure3dView, StructureSource,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -736,6 +738,236 @@ impl<S: VaultStorage> VaultService<S> {
             cand.chain_id,
             certified,
         ))
+    }
+
+    /// Computes slice-local [`RawSlice3dSummary`] records for all `matched_pairs` on
+    /// `VaultEntityKind::DomainSlice` vaults (`INV-P3DJOIN-V9-SLICE-SUMMARY-1`,
+    /// `INV-P3DJOIN-V9-MODALITY-PURITY-3`).
+    ///
+    /// Full-chain entries (`chain_start_0based == 0 && chain_atom_len == chain.span_len`) fast-path
+    /// directly from `soa_3d` with zero `.p3d.pack` reads; sub-chain slices group by ascending
+    /// `chain_id` so each distinct parent chain's `State 0` `AnchoredTorsionFrame` is loaded at most once.
+    pub(super) fn build_domain_slice_summaries(
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        chains: &[RawP3dChainEntry],
+        soa_3d: &SoaStructure3dView<'_>,
+        matched_pairs: &[P3dJoinEntry],
+    ) -> P3dSliceSummaries {
+        let mut summaries = vec![RawSlice3dSummary::UNAVAILABLE; matched_pairs.len()];
+        let mut sub_chain_tasks: Vec<(u32, u32)> = Vec::new();
+        for (entry_idx, entry) in matched_pairs.iter().enumerate() {
+            let c_idx = entry.chain_id.get() as usize;
+            let Some(chain) = chains.get(c_idx) else {
+                continue;
+            };
+            if entry.chain_start_0based == 0 && entry.chain_atom_len == chain.span_len {
+                summaries[entry_idx] = summarize_full_chain_from_soa(soa_3d, c_idx);
+            } else if let Ok(idx_u32) = u32::try_from(entry_idx) {
+                sub_chain_tasks.push((entry.chain_id.get(), idx_u32));
+            }
+        }
+        if !sub_chain_tasks.is_empty() {
+            if sub_chain_tasks.len() > 4_096 {
+                sub_chain_tasks.par_sort_unstable();
+            } else {
+                sub_chain_tasks.sort_unstable();
+            }
+            let mut groups: Vec<(u32, usize, usize)> = Vec::new();
+            let mut pos = 0usize;
+            while pos < sub_chain_tasks.len() {
+                let cid_raw = sub_chain_tasks[pos].0;
+                let mut end = pos + 1;
+                while end < sub_chain_tasks.len() && sub_chain_tasks[end].0 == cid_raw {
+                    end += 1;
+                }
+                groups.push((cid_raw, pos, end));
+                pos = end;
+            }
+            let computed: Vec<(u32, RawSlice3dSummary)> = groups
+                .par_iter()
+                .flat_map_iter(|&(cid_raw, g_start, g_end)| {
+                    let mut local = Vec::with_capacity(g_end - g_start);
+                    let Some(chain_id) = P3dChainId::new(cid_raw) else {
+                        return local;
+                    };
+                    let Ok((frame, _mean_q, src)) = p3d.load_state0_frame(chain_id) else {
+                        return local;
+                    };
+                    let is_experimental = src.is_experimental();
+                    for &(_, entry_idx_u32) in &sub_chain_tasks[g_start..g_end] {
+                        let entry = matched_pairs[entry_idx_u32 as usize];
+                        let s = summarize_slice_from_frame(
+                            &frame,
+                            entry.chain_start_0based,
+                            entry.chain_atom_len,
+                            is_experimental,
+                        );
+                        local.push((entry_idx_u32, s));
+                    }
+                    local
+                })
+                .collect();
+            for (entry_idx_u32, summary) in computed {
+                summaries[entry_idx_u32 as usize] = summary;
+            }
+        }
+        P3dSliceSummaries::from_boxed(summaries.into_boxed_slice())
+    }
+}
+
+#[inline]
+fn summarize_full_chain_from_soa(
+    soa_3d: &SoaStructure3dView<'_>,
+    c_idx: usize,
+) -> RawSlice3dSummary {
+    let mut summary = RawSlice3dSummary::UNAVAILABLE;
+    let h = soa_3d.helix_pct_q(c_idx);
+    let s = soa_3d.sheet_pct_q(c_idx);
+    let c = soa_3d.coil_pct_q(c_idx);
+    if h <= 200 && s <= 200 && c <= 200 {
+        summary.helix_pct_q = h;
+        summary.sheet_pct_q = s;
+        summary.coil_pct_q = c;
+        summary.flags |= SLICE_FLAG_HAS_DSSP;
+    }
+    if let (Some(mean_p), Some(min_p)) = (
+        soa_3d.predicted_mean_plddt_at(c_idx),
+        soa_3d.predicted_min_plddt_at(c_idx),
+    ) {
+        summary.mean_plddt_u8 = mean_p;
+        summary.min_plddt_u8 = min_p;
+        summary.flags |= SLICE_FLAG_HAS_QUALITY;
+    } else if let (Some(mean_b), Some(max_b)) = (
+        soa_3d.experimental_mean_bfactor_half_at(c_idx),
+        soa_3d.experimental_max_bfactor_half_at(c_idx),
+    ) {
+        summary.mean_bfactor_half_u8 = mean_b;
+        summary.max_bfactor_half_u8 = max_b;
+        summary.flags |= SLICE_FLAG_HAS_QUALITY;
+    }
+    summary
+}
+
+pub(super) fn summarize_slice_from_frame(
+    frame: &pvault_3d::nerf::AnchoredTorsionFrame,
+    chain_start_0based: u16,
+    chain_atom_len: u16,
+    is_experimental: bool,
+) -> RawSlice3dSummary {
+    let start = usize::from(chain_start_0based);
+    let len = usize::from(chain_atom_len);
+    let Some(end) = start.checked_add(len) else {
+        return RawSlice3dSummary::UNAVAILABLE;
+    };
+    if len == 0 || end > frame.torsions.len() {
+        return RawSlice3dSummary::UNAVAILABLE;
+    }
+    let mut helix = 0u32;
+    let mut sheet = 0u32;
+    let mut coil = 0u32;
+    for t in &frame.torsions[start..end] {
+        match t.secondary_structure() {
+            SecondaryStructure::Helix => helix += 1,
+            SecondaryStructure::Sheet => sheet += 1,
+            SecondaryStructure::Loop | SecondaryStructure::Turn => coil += 1,
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Slice length and secondary-structure counts <= u16::MAX (65,535) are exact in f32 (24-bit mantissa)"
+    )]
+    let (h_pct, s_pct, c_pct) = {
+        let n = len as f32;
+        (
+            (helix as f32 * 100.0) / n,
+            (sheet as f32 * 100.0) / n,
+            (coil as f32 * 100.0) / n,
+        )
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Secondary-structure percentages scaled by 2.0 are clamped to [0.0, 200.0] before casting to u8"
+    )]
+    let mut summary = RawSlice3dSummary {
+        helix_pct_q: (h_pct * 2.0).round().clamp(0.0, 200.0) as u8,
+        sheet_pct_q: (s_pct * 2.0).round().clamp(0.0, 200.0) as u8,
+        coil_pct_q: (c_pct * 2.0).round().clamp(0.0, 200.0) as u8,
+        mean_plddt_u8: SLICE_PLDDT_UNAVAILABLE,
+        min_plddt_u8: SLICE_PLDDT_UNAVAILABLE,
+        mean_bfactor_half_u8: 0,
+        max_bfactor_half_u8: 0,
+        flags: SLICE_FLAG_HAS_DSSP,
+    };
+    if let Some(q_slice) = frame.quality_q.get(start..end) {
+        apply_slice_quality_stats(q_slice, is_experimental, &mut summary);
+    }
+    summary
+}
+
+fn apply_slice_quality_stats(
+    q_slice: &[u8],
+    is_experimental: bool,
+    summary: &mut RawSlice3dSummary,
+) {
+    if is_experimental {
+        let mut pos_sum = 0u64;
+        let mut pos_count = 0u64;
+        let mut max_q = 0u8;
+        for &q in q_slice {
+            if q > 0 {
+                pos_sum += u64::from(q);
+                pos_count += 1;
+                max_q = max_q.max(q);
+            }
+        }
+        if pos_count > 0 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "pos_sum <= 65,535 * 255 (< 2^24) and pos_count <= 65,535 are exact in f64"
+            )]
+            let mean_half = (pos_sum as f64 / pos_count as f64)
+                .round()
+                .clamp(1.0, 255.0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "mean_half is clamped to [1.0, 255.0] before casting to u8"
+            )]
+            {
+                summary.mean_bfactor_half_u8 = mean_half as u8;
+            }
+            summary.max_bfactor_half_u8 = max_q;
+            summary.flags |= SLICE_FLAG_HAS_QUALITY;
+        }
+        return;
+    }
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    let mut min_q = 100u8;
+    for &q in q_slice {
+        if q <= 100 {
+            sum += u64::from(q);
+            count += 1;
+            min_q = min_q.min(q);
+        }
+    }
+    if count > 0 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sum <= 65,535 * 100 (< 2^23) and count <= 65,535 are exact in f64"
+        )]
+        let mean_p = (sum as f64 / count as f64).round().clamp(0.0, 100.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "mean_p is clamped to [0.0, 100.0] before casting to u8"
+        )]
+        {
+            summary.mean_plddt_u8 = mean_p as u8;
+        }
+        summary.min_plddt_u8 = min_q;
+        summary.flags |= SLICE_FLAG_HAS_QUALITY;
     }
 }
 

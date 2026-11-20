@@ -853,20 +853,33 @@ impl AaComposition {
         eps / mw
     }
 
-    /// Fuses the three 20-element `counts` reductions (`GRAVY`, `shannon_entropy_bits`, and `uv280_extinction`
-    /// molecular weight denominator) into a single pass over `self.counts[0..20]` when `canon_len < 4096`.
+    /// Fuses the four 20-element `counts` reductions (`GRAVY`, `shannon_entropy_bits`, `uv280_extinction`,
+    /// and exact `molecular_weight_da`) into a single pass over `self.counts[0..20]` when `canon_len < 4096`.
     #[inline]
-    pub(in crate::biophysics) fn gravy_entropy_and_a280_with_totals(
+    pub(in crate::biophysics) fn gravy_entropy_a280_and_mw_with_totals(
         &self,
         canon_len: u32,
         total_len: u32,
-    ) -> (f32, f32, f32) {
+    ) -> (f32, f32, f32, f32) {
         let canon_usize = canon_len as usize;
         if canon_usize == 0 || canon_usize >= C_LOG2_C_LUT_LEN {
+            let mw = self.molecular_weight_da_with_total(total_len);
+            let n_w = u32::from(self.counts[Residue::W.as_usize()]);
+            let n_y = u32::from(self.counts[Residue::Y.as_usize()]);
+            let n_c_pairs = u32::from(self.counts[Residue::C.as_usize()]) / 2;
+            let a280 = if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mw <= 0.0 {
+                0.0
+            } else {
+                #[expect(clippy::cast_precision_loss, reason = "counts <= 65_535 < 2^24 exact")]
+                let eps =
+                    5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
+                eps / mw
+            };
             return (
                 self.gravy(),
                 self.shannon_entropy_bits_with_canon(canon_len),
-                self.uv280_extinction_with_total(total_len),
+                a280,
+                mw,
             );
         }
         let lut: &[f32; C_LOG2_C_LUT_LEN] = &C_LOG2_C_LUT;
@@ -899,7 +912,7 @@ impl AaComposition {
             let eps = 5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
             eps / mass
         };
-        (gravy, entropy_bits, a280)
+        (gravy, entropy_bits, a280, mass)
     }
 
     /// Computes Das-Pappu fraction of charged residues (`FCR`, $(n_{\text{Asp}} + n_{\text{Glu}} + n_{\text{Lys}} + n_{\text{Arg}}) / L_{\text{total}} \in [0.0, 1.0]$).

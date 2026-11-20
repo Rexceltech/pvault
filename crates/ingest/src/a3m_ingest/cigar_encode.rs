@@ -228,6 +228,7 @@ fn build_cluster_from_cigar_slice(
     let c_pre_meta = c_resolved.view.pre_meta;
     let c_termini = c_resolved.termini;
     let c_biophys = c_resolved.biophys;
+    let c_biophys_overflow = c_resolved.biophys_overflow;
     let centroid = c_resolved.seq.to_vec();
     let centroid_len = centroid.len();
     let centroid_len_u16 = u16::try_from(centroid_len)?;
@@ -242,6 +243,7 @@ fn build_cluster_from_cigar_slice(
         IngestMember::centroid(c_acc, c_desc, c_tax, centroid_len_u16).with_termini(c_termini);
     centroid_member.pre_meta = c_pre_meta;
     centroid_member.pre_biophys = Some(c_biophys);
+    centroid_member.pre_biophys_overflow = c_biophys_overflow;
     members.push(centroid_member);
 
     for row in rows {
@@ -285,6 +287,7 @@ fn build_cluster_from_cigar_slice(
         .with_overhangs(n_prefix, c_suffix);
         member.pre_meta = resolved.view.pre_meta;
         member.pre_biophys = Some(resolved.biophys);
+        member.pre_biophys_overflow = resolved.biophys_overflow;
         members.push(member);
     }
 
@@ -709,6 +712,7 @@ struct StagedClusterMetadata {
     header_arena: String,
     member_meta: Vec<EncodedMemberMetaRecord>,
     member_biophys: Vec<RawSeqBiophys>,
+    member_overflows: Vec<(u32, pvault_core::biophysics::SeqBiophysOverflow)>,
     member_termini: Vec<SequenceTermini>,
     cluster_bio_digest: BiologicalContentAccumulator,
     cluster_residues: u64,
@@ -719,6 +723,7 @@ struct MemberMetadataInput<'a> {
     view: &'a BorrowedHeaderView<'a>,
     termini: SequenceTermini,
     biophys: RawSeqBiophys,
+    biophys_overflow: Option<pvault_core::biophysics::SeqBiophysOverflow>,
     full_seq_len: u16,
     pct_id: u8,
     cov: u8,
@@ -735,6 +740,7 @@ impl StagedClusterMetadata {
         c_view: &BorrowedHeaderView<'_>,
         c_termini: SequenceTermini,
         c_biophys: RawSeqBiophys,
+        c_overflow: Option<pvault_core::biophysics::SeqBiophysOverflow>,
         cap_members: usize,
     ) -> Self {
         let mut c_tax = c_view.tax_id;
@@ -764,9 +770,13 @@ impl StagedClusterMetadata {
         let mut header_arena = String::with_capacity(cap_members * 48);
         let mut member_meta = Vec::with_capacity(cap_members);
         let mut member_biophys = Vec::with_capacity(cap_members);
+        let mut member_overflows = Vec::new();
         let mut member_termini = Vec::with_capacity(cap_members);
 
         member_biophys.push(c_biophys);
+        if let Some(ovf) = c_overflow {
+            member_overflows.push((0, ovf));
+        }
         member_termini.push(c_termini);
 
         let (c_acc_str, family_acc_len) = clamp_str_to_u16_char_boundary(c_acc_ref);
@@ -797,6 +807,7 @@ impl StagedClusterMetadata {
             header_arena,
             member_meta,
             member_biophys,
+            member_overflows,
             member_termini,
             cluster_bio_digest,
             cluster_residues: u64::from(centroid_len),
@@ -804,7 +815,11 @@ impl StagedClusterMetadata {
     }
 
     fn record_member(&mut self, input: MemberMetadataInput<'_>) -> anyhow::Result<()> {
+        let member_local_idx = u32::try_from(self.member_biophys.len())?;
         self.member_biophys.push(input.biophys);
+        if let Some(ovf) = input.biophys_overflow {
+            self.member_overflows.push((member_local_idx, ovf));
+        }
         self.member_termini.push(input.termini);
         self.cluster_residues += u64::from(input.full_seq_len);
 
@@ -906,6 +921,7 @@ fn finalize_encoded_cluster(
         member_exact_delta_lens: streams.member_exact_delta_lens,
         local_delta_offsets: streams.local_delta_offsets,
         member_biophys: meta.member_biophys,
+        member_overflows: meta.member_overflows,
         member_termini: meta.member_termini,
         cluster_biophys_zone,
         header_arena: meta.header_arena,
@@ -941,6 +957,7 @@ fn encode_cluster_from_cigar_slice_directly(
         &c_resolved.view,
         c_resolved.termini,
         c_resolved.biophys,
+        c_resolved.biophys_overflow,
         rows.len() + 1,
     );
 
@@ -990,6 +1007,7 @@ fn encode_cluster_from_cigar_slice_directly(
             view: &m_resolved.view,
             termini: m_resolved.termini,
             biophys: m_resolved.biophys,
+            biophys_overflow: m_resolved.biophys_overflow,
             full_seq_len,
             pct_id: stats.pct_id,
             cov: stats.cov,

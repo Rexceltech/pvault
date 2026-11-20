@@ -1533,7 +1533,7 @@ impl StructureVaultWriter {
                     residues.len()
                 );
             }
-            let bio = RawSeqBiophys::from_polypeptide(
+            let (bio, ovf) = RawSeqBiophys::from_polypeptide_with_overflow(
                 pvault_core::types::PolypeptideSlice::with_termini(&residues, chain.termini),
             );
             let family_accession = chain.secondary_accession.clone().unwrap_or_default();
@@ -1545,6 +1545,7 @@ impl StructureVaultWriter {
             )
             .with_termini(chain.termini);
             member.pre_biophys = Some(bio);
+            member.pre_biophys_overflow = ovf;
             p1d_writer.add_cluster(IngestCluster {
                 family_accession,
                 family_id_name: String::new(),

@@ -35,6 +35,7 @@ pub struct SoaBiophysView<'a> {
     pub(super) intact_c_term_words: &'a [u64],
     pub(super) cluster_termini_zones: &'a [u8],
     pub(super) column_stats: Option<&'a crate::column_stats::VaultColumnStats>,
+    pub(super) overflow: Option<super::BiophysOverflowView<'a>>,
 }
 
 type ParsedPlanarZones<'a> = (
@@ -353,18 +354,29 @@ impl<'a> SoaBiophysView<'a> {
                 verify_padding,
             )?;
 
-        let column_stats = if section_bytes.len() == termini_zones_end {
-            None
+        let (column_stats, overflow) = if section_bytes.len() == termini_zones_end {
+            (None, None)
         } else {
             let stats_size = core::mem::size_of::<crate::types::RawVaultColumnStats>();
-            if section_bytes.len() != termini_zones_end.checked_add(stats_size)? {
+            let stats_end = termini_zones_end.checked_add(stats_size)?;
+            if section_bytes.len() < stats_end {
                 return None;
             }
-            Some(Self::parse_trailing_column_stats(
+            let stats = Self::parse_trailing_column_stats(
                 section_bytes,
                 termini_zones_end,
                 verify_padding,
-            )?)
+            )?;
+            let ovf = if section_bytes.len() == stats_end {
+                None
+            } else {
+                Some(super::BiophysOverflowView::parse_from_bytes(
+                    &section_bytes[stats_end..],
+                    expected_num_seqs,
+                    verify_padding,
+                )?)
+            };
+            (Some(stats), ovf)
         };
 
         Some(Self {
@@ -382,6 +394,7 @@ impl<'a> SoaBiophysView<'a> {
             intact_c_term_words,
             cluster_termini_zones,
             column_stats,
+            overflow,
         })
     }
 
@@ -408,6 +421,31 @@ impl<'a> SoaBiophysView<'a> {
     #[must_use]
     pub const fn column_stats(&self) -> Option<&'a crate::column_stats::VaultColumnStats> {
         self.column_stats
+    }
+
+    /// Returns the zero-copy trailing `PVOVF1` [`super::BiophysOverflowView`] if present in
+    /// `SectionKind::BiophysIndex` (`None` on legacy pre-`PVOVF1` `PVSOA21` vaults, `INV-OVF-64B-MONOTONIC-1`).
+    #[inline]
+    #[must_use]
+    pub const fn overflow(&self) -> Option<super::BiophysOverflowView<'a>> {
+        self.overflow
+    }
+
+    /// Returns the exact unclamped `longest_idr` (`u16`) for `seq_idx`, consulting `PVOVF1`
+    /// only when the `1 B/seq` column hits the `255` saturation sentinel.
+    #[inline]
+    #[must_use]
+    pub fn exact_longest_idr(&self, seq_idx: usize) -> u16 {
+        let Some(&q) = self.columns[BiophysicsColumnId::LongestIdr.as_usize()].get(seq_idx) else {
+            return 0;
+        };
+        if q < crate::types::TOPOLOGY_IDR_SENTINEL {
+            return u16::from(q);
+        }
+        u32::try_from(seq_idx)
+            .ok()
+            .and_then(|sid| self.overflow?.lookup_longest_idr(sid))
+            .unwrap_or(u16::from(q))
     }
 
     #[inline]

@@ -540,9 +540,17 @@ pub fn simulate_stale_p3d_p1d_section6(p3d_path: &std::path::Path) -> anyhow::Re
         .get(..hdr_len)
         .ok_or_else(|| anyhow::anyhow!(".p1d file smaller than RawHeader"))?;
     let mut hdr: RawHeader = bytemuck::pod_read_unaligned(hdr_slice);
+    let base_len = pvault_core::types::expected_soa_biophys_index_byte_len(
+        usize::try_from(hdr.num_seqs)?,
+        usize::try_from(hdr.num_multi_clusters)?,
+        usize::try_from(hdr.multi_member_seq_end)?,
+    ) as u64;
     let sec6 = hdr.descriptor_mut(SectionKind::BiophysIndex);
-    anyhow::ensure!(sec6.byte_len >= 64, "Section 6 too small to shrink");
-    sec6.byte_len -= 64;
+    anyhow::ensure!(
+        sec6.byte_len >= 64 && base_len >= 64,
+        "Section 6 too small to shrink"
+    );
+    sec6.byte_len = base_len.min(sec6.byte_len) - 64;
     let s6_start = usize::try_from(sec6.offset)?;
     let s6_len = usize::try_from(sec6.byte_len)?;
     let s6_end = s6_start

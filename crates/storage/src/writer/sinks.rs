@@ -9,26 +9,29 @@ use crate::metadata::{
 };
 use crate::spool::{BufTempFile, ColdPackSink, CrcSpool, SectionPayload, write_zero_padding};
 use crate::syncmer_index::SyncmerIndexSink;
-use pvault_core::biophysics::{SoaBiophysView, member_mw_deca_da};
+use pvault_core::biophysics::{
+    MW_OVERFLOW_THRESHOLD_DA, SeqBiophysOverflow, SoaBiophysView, member_mw_deca_da,
+};
 use pvault_core::column_stats::{
     ColumnCdf256, VaultColumnStats, quantize_cluster_size_bin, quantize_mw_deca_bin,
     quantize_seq_len_bin,
 };
 use pvault_core::types::{
-    BIOPHYS_SOA_COLUMN_COUNT, BIOPHYS_ZONE_U8_COLUMN_COUNT, CANONICAL_SEQ_CHECKPOINT_STRIDE,
-    ClusterBiophysZone, ClusterDeltaOffset, DELTA_CHECKPOINT_STRIDE,
-    LARGE_MEMBER_DELTA_ESCAPE_SENTINEL, PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc,
-    RawClusterDecodeMeta, RawClusterMeta, RawSeqBiophys, RawSeqEntry, RawSoaBiophysHeader,
-    RawVaultColumnStats, SEQ_CHECKPOINT_STRIDE, SequenceTermini,
-    aligned_cluster_centroid_lens_byte_len, aligned_cluster_decode_meta_byte_len,
-    aligned_cluster_delta_checkpoints_byte_len, aligned_cluster_seq_offsets_byte_len,
-    aligned_cluster_termini_zones_byte_len, aligned_large_delta_escape_table_byte_len,
-    aligned_member_delta_lens_byte_len, aligned_member_u8_col_byte_len,
+    BIOPHYS_OVERFLOW_TABLE_COUNT, BIOPHYS_SOA_COLUMN_COUNT, BIOPHYS_ZONE_U8_COLUMN_COUNT,
+    CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterBiophysZone, ClusterDeltaOffset,
+    DELTA_CHECKPOINT_STRIDE, LARGE_MEMBER_DELTA_ESCAPE_SENTINEL, PVOVF_BIOPHYS_MAGIC,
+    PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc, RawBiophysOverflowHeader, RawClusterDecodeMeta,
+    RawClusterMeta, RawSeqBiophys, RawSeqEntry, RawSoaBiophysHeader, RawVaultColumnStats,
+    SEQ_CHECKPOINT_STRIDE, SequenceTermini, aligned_cluster_centroid_lens_byte_len,
+    aligned_cluster_decode_meta_byte_len, aligned_cluster_delta_checkpoints_byte_len,
+    aligned_cluster_seq_offsets_byte_len, aligned_cluster_termini_zones_byte_len,
+    aligned_large_delta_escape_table_byte_len, aligned_member_delta_lens_byte_len,
+    aligned_member_u8_col_byte_len, aligned_overflow_array_byte_len,
     aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, aligned_soa_bitplane_byte_len,
-    aligned_soa_column_byte_len, aligned_zone_mw_byte_len, expected_cluster_dir_byte_len,
-    expected_seq_dir_v2_byte_len_with_escapes, expected_soa_biophys_index_byte_len,
-    member_termini_zone_bits, soa_biophys_zones_offset, soa_cluster_termini_zones_offset,
-    soa_intact_c_term_bits_offset, soa_intact_n_term_bits_offset,
+    aligned_soa_column_byte_len, aligned_zone_mw_byte_len, expected_biophys_overflow_byte_len,
+    expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len_with_escapes,
+    expected_soa_biophys_index_byte_len, member_termini_zone_bits, soa_biophys_zones_offset,
+    soa_cluster_termini_zones_offset, soa_intact_c_term_bits_offset, soa_intact_n_term_bits_offset,
 };
 use std::io::Write;
 use std::path::Path;
@@ -1097,6 +1100,223 @@ impl TerminiPlanesSlice<'_> {
     }
 }
 
+/// Accumulates strictly monotonic `seq_id`-ordered planar overflow tables for `PVOVF1`
+/// (`INV-OVF-64B-MONOTONIC-1`, `INV-OVF-MW-SENTINEL-COMPLETENESS-3`).
+#[derive(Default)]
+struct BiophysOverflowAccumulator {
+    cys_ids: Vec<u32>,
+    cys_vals: Vec<u16>,
+    pro_ids: Vec<u32>,
+    pro_vals: Vec<u16>,
+    trp_tyr_ids: Vec<u32>,
+    trp_tyr_vals: Vec<u16>,
+    longest_idr_ids: Vec<u32>,
+    longest_idr_vals: Vec<u16>,
+    a280_x100_ids: Vec<u32>,
+    a280_x100_vals: Vec<u16>,
+    tm_helices_ids: Vec<u32>,
+    tm_helices_vals: Vec<u8>,
+    coiled_coils_ids: Vec<u32>,
+    coiled_coils_vals: Vec<u8>,
+    mw_da_ids: Vec<u32>,
+    mw_da_vals: Vec<u32>,
+    charge_x10_ids: Vec<u32>,
+    charge_x10_vals: Vec<i32>,
+}
+
+impl BiophysOverflowAccumulator {
+    const fn new() -> Self {
+        Self {
+            cys_ids: Vec::new(),
+            cys_vals: Vec::new(),
+            pro_ids: Vec::new(),
+            pro_vals: Vec::new(),
+            trp_tyr_ids: Vec::new(),
+            trp_tyr_vals: Vec::new(),
+            longest_idr_ids: Vec::new(),
+            longest_idr_vals: Vec::new(),
+            a280_x100_ids: Vec::new(),
+            a280_x100_vals: Vec::new(),
+            tm_helices_ids: Vec::new(),
+            tm_helices_vals: Vec::new(),
+            coiled_coils_ids: Vec::new(),
+            coiled_coils_vals: Vec::new(),
+            mw_da_ids: Vec::new(),
+            mw_da_vals: Vec::new(),
+            charge_x10_ids: Vec::new(),
+            charge_x10_vals: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn record_member(
+        &mut self,
+        seq_id: u32,
+        seq_len: u16,
+        cluster_mean_res_mass_q: u8,
+        ovf: &SeqBiophysOverflow,
+    ) {
+        if let Some(v) = ovf.cys() {
+            self.cys_ids.push(seq_id);
+            self.cys_vals.push(v);
+        }
+        if let Some(v) = ovf.pro() {
+            self.pro_ids.push(seq_id);
+            self.pro_vals.push(v);
+        }
+        if let Some(v) = ovf.trp_tyr() {
+            self.trp_tyr_ids.push(seq_id);
+            self.trp_tyr_vals.push(v);
+        }
+        if let Some(v) = ovf.longest_idr() {
+            self.longest_idr_ids.push(seq_id);
+            self.longest_idr_vals.push(v);
+        }
+        if let Some(v) = ovf.a280_x100() {
+            self.a280_x100_ids.push(seq_id);
+            self.a280_x100_vals.push(v);
+        }
+        if let Some(v) = ovf.tm_helices() {
+            self.tm_helices_ids.push(seq_id);
+            self.tm_helices_vals.push(v);
+        }
+        if let Some(v) = ovf.coiled_coils() {
+            self.coiled_coils_ids.push(seq_id);
+            self.coiled_coils_vals.push(v);
+        }
+        if let Some(exact_mw) = ovf.mw_da()
+            && (member_mw_deca_da(seq_len, cluster_mean_res_mass_q) == u16::MAX
+                || exact_mw >= MW_OVERFLOW_THRESHOLD_DA)
+        {
+            self.mw_da_ids.push(seq_id);
+            self.mw_da_vals.push(exact_mw);
+        }
+        if let Some(v) = ovf.charge_x10() {
+            self.charge_x10_ids.push(seq_id);
+            self.charge_x10_vals.push(v);
+        }
+    }
+
+    #[inline]
+    fn counts(&self) -> [u32; BIOPHYS_OVERFLOW_TABLE_COUNT] {
+        let to_u32 = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        [
+            to_u32(self.cys_ids.len()),
+            to_u32(self.pro_ids.len()),
+            to_u32(self.trp_tyr_ids.len()),
+            to_u32(self.longest_idr_ids.len()),
+            to_u32(self.a280_x100_ids.len()),
+            to_u32(self.tm_helices_ids.len()),
+            to_u32(self.coiled_coils_ids.len()),
+            to_u32(self.mw_da_ids.len()),
+            to_u32(self.charge_x10_ids.len()),
+        ]
+    }
+
+    #[inline]
+    fn expected_byte_len(&self) -> usize {
+        expected_biophys_overflow_byte_len(&self.counts())
+            .unwrap_or(core::mem::size_of::<RawBiophysOverflowHeader>())
+    }
+
+    #[inline]
+    fn build_header(&self) -> RawBiophysOverflowHeader {
+        let counts = self.counts();
+        let total = expected_biophys_overflow_byte_len(&counts)
+            .unwrap_or(core::mem::size_of::<RawBiophysOverflowHeader>());
+        RawBiophysOverflowHeader {
+            magic: PVOVF_BIOPHYS_MAGIC,
+            counts,
+            reserved_u32: 0,
+            total_byte_len: total as u64,
+            reserved_u64: 0,
+        }
+    }
+
+    #[inline]
+    fn extend_aligned_table<T: bytemuck::Pod>(out: &mut Vec<u8>, ids: &[u32], vals: &[T]) {
+        if ids.is_empty() {
+            return;
+        }
+        let id_bytes: &[u8] = bytemuck::cast_slice(ids);
+        let id_aligned =
+            aligned_overflow_array_byte_len(ids.len(), core::mem::size_of::<u32>()).unwrap_or(0);
+        out.extend_from_slice(id_bytes);
+        out.resize(out.len() + (id_aligned - id_bytes.len()), 0);
+
+        let val_bytes: &[u8] = bytemuck::cast_slice(vals);
+        let val_aligned =
+            aligned_overflow_array_byte_len(vals.len(), core::mem::size_of::<T>()).unwrap_or(0);
+        out.extend_from_slice(val_bytes);
+        out.resize(out.len() + (val_aligned - val_bytes.len()), 0);
+    }
+
+    #[inline]
+    fn write_aligned_table<W: Write, T: bytemuck::Pod>(
+        writer: &mut W,
+        ids: &[u32],
+        vals: &[T],
+    ) -> std::io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let id_bytes: &[u8] = bytemuck::cast_slice(ids);
+        let id_aligned =
+            aligned_overflow_array_byte_len(ids.len(), core::mem::size_of::<u32>()).unwrap_or(0);
+        writer.write_all(id_bytes)?;
+        write_zero_padding(writer, id_aligned - id_bytes.len())?;
+
+        let val_bytes: &[u8] = bytemuck::cast_slice(vals);
+        let val_aligned =
+            aligned_overflow_array_byte_len(vals.len(), core::mem::size_of::<T>()).unwrap_or(0);
+        writer.write_all(val_bytes)?;
+        write_zero_padding(writer, val_aligned - val_bytes.len())?;
+        Ok(())
+    }
+
+    fn extend_serialized(&self, out: &mut Vec<u8>) {
+        let hdr = self.build_header();
+        out.extend_from_slice(bytemuck::bytes_of(&hdr));
+        Self::extend_aligned_table(out, &self.cys_ids, &self.cys_vals);
+        Self::extend_aligned_table(out, &self.pro_ids, &self.pro_vals);
+        Self::extend_aligned_table(out, &self.trp_tyr_ids, &self.trp_tyr_vals);
+        Self::extend_aligned_table(out, &self.longest_idr_ids, &self.longest_idr_vals);
+        Self::extend_aligned_table(out, &self.a280_x100_ids, &self.a280_x100_vals);
+        Self::extend_aligned_table(out, &self.tm_helices_ids, &self.tm_helices_vals);
+        Self::extend_aligned_table(out, &self.coiled_coils_ids, &self.coiled_coils_vals);
+        Self::extend_aligned_table(out, &self.mw_da_ids, &self.mw_da_vals);
+        Self::extend_aligned_table(out, &self.charge_x10_ids, &self.charge_x10_vals);
+    }
+
+    fn write_to_spool<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        let hdr = self.build_header();
+        writer.write_all(bytemuck::bytes_of(&hdr))?;
+        Self::write_aligned_table(writer, &self.cys_ids, &self.cys_vals)?;
+        Self::write_aligned_table(writer, &self.pro_ids, &self.pro_vals)?;
+        Self::write_aligned_table(writer, &self.trp_tyr_ids, &self.trp_tyr_vals)?;
+        Self::write_aligned_table(writer, &self.longest_idr_ids, &self.longest_idr_vals)?;
+        Self::write_aligned_table(writer, &self.a280_x100_ids, &self.a280_x100_vals)?;
+        Self::write_aligned_table(writer, &self.tm_helices_ids, &self.tm_helices_vals)?;
+        Self::write_aligned_table(writer, &self.coiled_coils_ids, &self.coiled_coils_vals)?;
+        Self::write_aligned_table(writer, &self.mw_da_ids, &self.mw_da_vals)?;
+        Self::write_aligned_table(writer, &self.charge_x10_ids, &self.charge_x10_vals)?;
+        Ok(())
+    }
+}
+
+/// Cohesive parameter struct for [`BiophysIndexSink::append_cluster_biophys_entries`].
+#[derive(Copy, Clone)]
+pub(super) struct ClusterBiophysAppendInput<'a> {
+    pub(super) member_biophys: &'a [RawSeqBiophys],
+    pub(super) member_entries: &'a [RawSeqEntry],
+    pub(super) member_termini: &'a [SequenceTermini],
+    /// Sparse `(intra_cluster_member_idx, SeqBiophysOverflow)` sorted ascending by `member_idx`.
+    pub(super) member_overflows: &'a [(u32, SeqBiophysOverflow)],
+    pub(super) mean_res_mass_q: u8,
+    pub(super) zone: Option<ClusterBiophysZone>,
+    pub(super) spool_dir: Option<&'a Path>,
+}
+
 pub(super) struct BiophysIndexSink {
     seq_count: usize,
     multi_member_seq_end: usize,
@@ -1106,6 +1326,7 @@ pub(super) struct BiophysIndexSink {
     intact_c_words: Vec<u64>,
     cluster_termini_zones: Vec<u8>,
     stats_acc: Box<VaultColumnStatsAccumulator>,
+    overflow: BiophysOverflowAccumulator,
     backing: BiophysIndexBacking,
 }
 
@@ -1120,11 +1341,22 @@ impl BiophysIndexSink {
             intact_c_words: Vec::new(),
             cluster_termini_zones: Vec::new(),
             stats_acc: VaultColumnStatsAccumulator::new_boxed(),
+            overflow: BiophysOverflowAccumulator::new(),
             backing: BiophysIndexBacking::InMemory {
                 columns: Box::new(core::array::from_fn(|_| Vec::new())),
                 serialized: Vec::new(),
             },
         }
+    }
+
+    /// Returns the exact total serialized byte length of Section 6 (`PVSOA21 + RawVaultColumnStats + PVOVF1`).
+    #[inline]
+    pub(super) fn expected_byte_len(&self) -> usize {
+        expected_soa_biophys_index_byte_len(
+            self.seq_count,
+            self.multi_cluster_count,
+            self.multi_member_seq_end,
+        ) + self.overflow.expected_byte_len()
     }
 
     fn spill_to_spool_if_needed(&mut self, spool_dir: Option<&Path>) -> std::io::Result<()> {
@@ -1185,13 +1417,17 @@ impl BiophysIndexSink {
 
     pub(super) fn append_cluster_biophys_entries(
         &mut self,
-        member_biophys: &[RawSeqBiophys],
-        member_entries: &[RawSeqEntry],
-        member_termini: &[SequenceTermini],
-        mean_res_mass_q: u8,
-        zone: Option<ClusterBiophysZone>,
-        spool_dir: Option<&Path>,
+        input: ClusterBiophysAppendInput<'_>,
     ) -> std::io::Result<()> {
+        let ClusterBiophysAppendInput {
+            member_biophys,
+            member_entries,
+            member_termini,
+            member_overflows,
+            mean_res_mass_q,
+            zone,
+            spool_dir,
+        } = input;
         debug_assert_eq!(member_biophys.len(), member_entries.len());
         debug_assert_eq!(member_biophys.len(), member_termini.len());
         if member_biophys.is_empty() {
@@ -1200,6 +1436,15 @@ impl BiophysIndexSink {
         let is_multi = zone.is_some();
         let base_seq_idx = self.seq_count;
         self.record_cluster_termini(base_seq_idx, member_termini, is_multi);
+        for &(m_idx_u32, ref ovf) in member_overflows {
+            let m_idx = m_idx_u32 as usize;
+            if let Some(entry) = member_entries.get(m_idx)
+                && let Ok(seq_id) = u32::try_from(base_seq_idx + m_idx)
+            {
+                self.overflow
+                    .record_member(seq_id, entry.seq_len, mean_res_mass_q, ovf);
+            }
+        }
         self.seq_count += member_biophys.len();
         if let Some(ref z) = zone {
             self.multi_cluster_count += 1;
@@ -1314,11 +1559,7 @@ impl BiophysIndexSink {
     }
 
     pub(super) fn finalize_section(&mut self) -> std::io::Result<()> {
-        let expected = expected_soa_biophys_index_byte_len(
-            self.seq_count,
-            self.multi_cluster_count,
-            self.multi_member_seq_end,
-        );
+        let expected = self.expected_byte_len();
         let num_singletons = self.seq_count.saturating_sub(self.multi_member_seq_end);
         let aligned_col = aligned_soa_column_byte_len(self.seq_count);
         let col_pad = aligned_col.saturating_sub(self.seq_count);
@@ -1359,6 +1600,7 @@ impl BiophysIndexSink {
                             .extend_serialized(self.multi_cluster_count, serialized);
                         termini_planes.extend_serialized(serialized);
                         serialized.extend_from_slice(bytemuck::bytes_of(&raw_stats));
+                        self.overflow.extend_serialized(serialized);
                     }
                 }
                 Ok(())
@@ -1393,6 +1635,8 @@ impl BiophysIndexSink {
                             .final_spool
                             .writer_mut()
                             .write_all(bytemuck::bytes_of(&raw_stats))?;
+                        self.overflow
+                            .write_to_spool(spooled.final_spool.writer_mut())?;
                     }
                     spooled.flushed = true;
                 }

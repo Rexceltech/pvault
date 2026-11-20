@@ -37,7 +37,6 @@ use pvault_core::types::{
     EntropyBin, PROVENANCE_BLOCK_OFFSET, RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys,
     Residue, SectionKind, SequenceDelta, SequenceTermini, ShardId, TaxId, TopologyMode,
     VaultEntityKind, expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len_with_escapes,
-    expected_soa_biophys_index_byte_len,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -65,6 +64,8 @@ pub struct IngestMember {
     pub pre_meta: Option<PreDecomposedMemberMeta>,
     /// Optional pre-computed sequence biophysics (e.g. from Pass 2 unified spool or aligned slice).
     pub pre_biophys: Option<RawSeqBiophys>,
+    /// Optional pre-computed exact biophysics overflow record paired with `pre_biophys` (`PVOVF1`).
+    pub pre_biophys_overflow: Option<pvault_core::biophysics::SeqBiophysOverflow>,
 }
 
 impl IngestMember {
@@ -90,6 +91,7 @@ impl IngestMember {
             delta_from_centroid: None,
             pre_meta: None,
             pre_biophys: None,
+            pre_biophys_overflow: None,
         }
     }
 
@@ -118,6 +120,7 @@ impl IngestMember {
             delta_from_centroid: Some(delta),
             pre_meta: None,
             pre_biophys: None,
+            pre_biophys_overflow: None,
         }
     }
 
@@ -888,8 +891,7 @@ impl VaultWriter {
             assembled.centroid_arena.byte_len(),
             metadata_len as u64,
             assembled.syncmer_index.byte_len(),
-            expected_soa_biophys_index_byte_len(num_seqs, num_multi_clusters, multi_member_seq_end)
-                as u64,
+            assembled.biophys_index.expected_byte_len() as u64,
         ] {
             len = align_up_u64(len, PAGE_ALIGN as u64) + sec_bytes;
         }
@@ -1361,6 +1363,295 @@ mod tests {
     fn test_planar_two_zone_pvpack_deinterleaves_deltas_and_header_pages() -> anyhow::Result<()> {
         verify_two_zone_planar_pvpack_mode(false)?;
         verify_two_zone_planar_pvpack_mode(true)?;
+        Ok(())
+    }
+
+    fn parse_res_vec(s: &str) -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid residue"))
+            .collect()
+    }
+
+    fn make_singleton_ingest_cluster(acc: &str, seq: Vec<Residue>) -> IngestCluster {
+        let len = u16::try_from(seq.len()).expect("len fits u16");
+        IngestCluster {
+            family_accession: acc.to_owned(),
+            family_id_name: acc.to_owned(),
+            col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+            centroid: seq,
+            members: vec![IngestMember::centroid(
+                acc.to_owned(),
+                format!("Synthetic {acc}"),
+                TaxId::new(9606),
+                len,
+            )],
+        }
+    }
+
+    fn make_overflow_multi_member_cluster() -> IngestCluster {
+        // Centroid: 3,600 Gly (light ~205 kDa -> cluster_mean_res_mass_q low, so member_mw_deca_da < u16::MAX)
+        // Member 1: 3,600 Trp (heavy ~670 kDa > 655,350 Da + trp_tyr=3600 + a280>5.10) via n_prefix overhang!
+        // Member 2: 320 Cys + 320 Pro via n_prefix overhang!
+        let centroid = parse_res_vec(&"G".repeat(3_600));
+        let mut m_heavy = IngestMember::aligned_member(
+            "HEAVY_TRP_MEMBER".to_owned(),
+            "Heavy Trp member in light Gly cluster".to_owned(),
+            TaxId::new(9606),
+            3_600,
+            10,
+            10,
+            SequenceDelta {
+                start_pos: 0,
+                ops: vec![pvault_core::types::DeltaOp::Delete {
+                    len: core::num::NonZeroU16::new(3_599).expect("non-zero"),
+                }],
+            },
+        );
+        m_heavy.n_prefix = parse_res_vec(&"W".repeat(3_599));
+
+        let mut m_cys_pro = IngestMember::aligned_member(
+            "CYS_PRO_MEMBER".to_owned(),
+            "High Cys and Pro member".to_owned(),
+            TaxId::new(9606),
+            640,
+            10,
+            10,
+            SequenceDelta {
+                start_pos: 0,
+                ops: vec![pvault_core::types::DeltaOp::Delete {
+                    len: core::num::NonZeroU16::new(3_599).expect("non-zero"),
+                }],
+            },
+        );
+        m_cys_pro.n_prefix = parse_res_vec(&format!("{}{}", "C".repeat(300), "P".repeat(339)));
+
+        IngestCluster {
+            family_accession: "OVF_MULTI".to_owned(),
+            family_id_name: "OVF_MULTI".to_owned(),
+            col_entropy_bins: vec![EntropyBin::Conserved; centroid.len()],
+            centroid,
+            members: vec![
+                IngestMember::centroid(
+                    "LIGHT_GLY_CENTROID".to_owned(),
+                    "Light Gly centroid".to_owned(),
+                    TaxId::new(9606),
+                    3_600,
+                ),
+                m_heavy,
+                m_cys_pro,
+            ],
+        }
+    }
+
+    fn verify_pvovf1_roundtrip_mode(use_spool: bool) -> anyhow::Result<()> {
+        use pvault_core::biophysics::{BiophysicsSummaryDto, MW_OVERFLOW_THRESHOLD_DA};
+
+        let dir = tempfile::tempdir()?;
+        let vault_path = dir.path().join(if use_spool {
+            "ovf_spooled.pvault"
+        } else {
+            "ovf_inmem.pvault"
+        });
+        let mut writer = if use_spool {
+            VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(dir.path())
+        } else {
+            VaultWriter::new(TopologyMode::Monolithic)
+        };
+
+        // Range A multi-member cluster (seq 0 = Gly centroid, seq 1 = heavy Trp, seq 2 = Cys+Pro)
+        writer.add_cluster(make_overflow_multi_member_cluster())?;
+        // Range B singletons (reordered after Range A through SingletonSpool):
+        writer.add_cluster(make_singleton_ingest_cluster(
+            "S_IDR",
+            parse_res_vec(&"GGSS".repeat(100)),
+        ))?;
+        writer.add_cluster(make_singleton_ingest_cluster(
+            "S_TM16",
+            parse_res_vec(&"LLLLLLLLLLLLLLLLLLLLLKDKDKDKDKDKD".repeat(16)),
+        ))?;
+        writer.add_cluster(make_singleton_ingest_cluster(
+            "S_CC8",
+            parse_res_vec(&format!("{}{}", "LKELEEK".repeat(5), "PPPPPGGGGGPPPPP").repeat(8)),
+        ))?;
+        writer.add_cluster(make_singleton_ingest_cluster(
+            "S_NEG_CHARGE",
+            parse_res_vec(&"D".repeat(150)),
+        ))?;
+        writer.add_cluster(make_singleton_ingest_cluster(
+            "S_GIANT_LYS",
+            parse_res_vec(&"K".repeat(4_000)),
+        ))?;
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let view = reader.index_view();
+        let soa = view.soa_biophys().expect("SoaBiophysView present");
+        let ovf = soa.overflow().expect("PVOVF1 overflow sub-arena present");
+        let seq_lens = view.seq_dir().seq_lens();
+        let cluster_offsets = view.clusters().seq_offsets();
+
+        // Heavy Trp member (seq 1) in light Gly cluster: MW completeness + trp_tyr + a280 hydration
+        let mw_heavy = ovf.lookup_mw_da(1).expect("heavy member MW overflow");
+        assert!(mw_heavy > MW_OVERFLOW_THRESHOLD_DA);
+        assert_eq!(ovf.lookup_trp_tyr(1), Some(3_599));
+        assert!(ovf.lookup_a280_x100(1).expect("a280") > 2_000);
+        let dto_heavy = BiophysicsSummaryDto::from_soa_quantized_with_clusters(
+            &soa,
+            1,
+            seq_lens[1],
+            cluster_offsets,
+        )
+        .expect("dto_heavy");
+        assert_eq!(dto_heavy.trp_tyr_count, 3_599);
+        assert!(dto_heavy.a280 > 20.0);
+        assert!((f64::from(dto_heavy.mw_da) - f64::from(mw_heavy)).abs() <= 1.0);
+
+        // Cys+Pro member (seq 2): exact cys/pro + cys_pct/pro_pct hydration
+        assert_eq!(ovf.lookup_cys(2), Some(300));
+        assert_eq!(ovf.lookup_pro(2), Some(339));
+        let dto_cp = BiophysicsSummaryDto::from_soa_quantized_with_clusters(
+            &soa,
+            2,
+            seq_lens[2],
+            cluster_offsets,
+        )
+        .expect("dto_cp");
+        assert_eq!(dto_cp.cys_count, 300);
+        assert_eq!(dto_cp.pro_count, 339);
+        assert!((dto_cp.pro_pct - 52.97).abs() < 0.05);
+
+        // Range B singletons (seq 3..=7)
+        assert!(soa.exact_longest_idr(3) >= 300);
+        assert_eq!(ovf.lookup_tm_helices(4), Some(16));
+        assert!(ovf.lookup_coiled_coils(5).expect("cc") >= 8);
+        assert!(ovf.lookup_charge_x10(6).expect("neg charge") <= -1_400);
+        let giant_charge = ovf.lookup_charge_x10(7).expect("giant pos charge");
+        assert!(giant_charge > i32::from(i16::MAX));
+        let dto_tm = BiophysicsSummaryDto::from_soa_quantized_with_clusters(
+            &soa,
+            4,
+            seq_lens[4],
+            cluster_offsets,
+        )
+        .expect("dto_tm");
+        assert_eq!(dto_tm.tm_helices, 16);
+        let dto_lys = BiophysicsSummaryDto::from_soa_quantized_with_clusters(
+            &soa,
+            7,
+            seq_lens[7],
+            cluster_offsets,
+        )
+        .expect("dto_lys");
+        assert!(dto_lys.net_charge_ph74 > 3_500.0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_pvovf1_vault_writer_inmem_and_spooled_roundtrip() -> anyhow::Result<()> {
+        verify_pvovf1_roundtrip_mode(false)?;
+        verify_pvovf1_roundtrip_mode(true)?;
+        Ok(())
+    }
+
+    fn write_rebound_vault_and_pack(
+        src_pack_path: &Path,
+        dst_vault_path: &Path,
+        mut vault_bytes: Vec<u8>,
+        hdr: &mut RawHeader,
+    ) -> anyhow::Result<()> {
+        use crate::format::{
+            RawPvpackFooter, RawPvpackHeader, compute_pvpack_footer_crc32c,
+            compute_pvpack_header_crc32c,
+        };
+        let hdr_len = core::mem::size_of::<RawHeader>();
+        let new_hdr_crc = compute_header_crc32c(hdr);
+        hdr.descriptor_mut(SectionKind::Header).crc32c = new_hdr_crc;
+        vault_bytes[..hdr_len].copy_from_slice(bytemuck::bytes_of(hdr));
+        let ftr_start = vault_bytes.len() - 64;
+        let mut ftr: RawFooter = bytemuck::pod_read_unaligned(&vault_bytes[ftr_start..]);
+        ftr.header_crc32c = new_hdr_crc;
+        ftr.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&ftr)[..RAW_FOOTER_CRC_BYTES]);
+        vault_bytes[ftr_start..].copy_from_slice(bytemuck::bytes_of(&ftr));
+        fs::write(dst_vault_path, &vault_bytes)?;
+
+        let mut pack_bytes = fs::read(src_pack_path)?;
+        let mut pack_hdr: RawPvpackHeader = bytemuck::pod_read_unaligned(&pack_bytes[..64]);
+        pack_hdr.header_crc32c = new_hdr_crc;
+        pack_hdr.pack_header_crc32c = compute_pvpack_header_crc32c(&pack_hdr);
+        pack_bytes[..64].copy_from_slice(bytemuck::bytes_of(&pack_hdr));
+        let pack_ftr_start = pack_bytes.len() - 64;
+        let mut pack_ftr: RawPvpackFooter =
+            bytemuck::pod_read_unaligned(&pack_bytes[pack_ftr_start..]);
+        pack_ftr.header_crc32c = new_hdr_crc;
+        pack_ftr.footer_crc32c = compute_pvpack_footer_crc32c(&pack_ftr);
+        pack_bytes[pack_ftr_start..].copy_from_slice(bytemuck::bytes_of(&pack_ftr));
+        fs::write(pvpack_companion_path(dst_vault_path), &pack_bytes)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_pvovf1_zero_overflow_legacy_compat_and_corrupt_rejection() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault_path = dir.path().join("zero_ovf.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        writer.add_cluster(make_singleton_ingest_cluster(
+            "SMALL_SEQ",
+            parse_res_vec("ACDEFGHIKLMNPQRSTVWY"),
+        ))?;
+        writer.finish(&vault_path)?;
+
+        // 1. Fresh vault with 0 overflows still writes a 64 B PVOVF1 header with all 0 counts
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let ovf = reader
+            .index_view()
+            .soa_biophys()
+            .expect("soa")
+            .overflow()
+            .expect("0-overflow PVOVF1 header");
+        assert_eq!(ovf.total_entries(), 0);
+        assert!(ovf.cys_entries().0.is_empty());
+
+        let src_pack = pvpack_companion_path(&vault_path);
+        let raw_orig = fs::read(&vault_path)?;
+        let hdr_len = core::mem::size_of::<RawHeader>();
+
+        // 2. Strip the 64 B PVOVF1 tail to simulate a legacy pre-PVOVF1 PVSOA21 vault -> opens cleanly with overflow() == None
+        let mut hdr: RawHeader = bytemuck::pod_read_unaligned(&raw_orig[..hdr_len]);
+        let sec6 = hdr.descriptor_mut(SectionKind::BiophysIndex);
+        sec6.byte_len -= 64;
+        let s6_start = usize::try_from(sec6.offset)?;
+        let s6_end = s6_start + usize::try_from(sec6.byte_len)?;
+        sec6.crc32c = crc32c::crc32c(&raw_orig[s6_start..s6_end]);
+        let legacy_path = dir.path().join("legacy_pvsoa21.pvault");
+        write_rebound_vault_and_pack(&src_pack, &legacy_path, raw_orig.clone(), &mut hdr)?;
+        let legacy_reader = VaultReader::open(LocalMmapStorage::open(&legacy_path)?)?;
+        assert!(
+            legacy_reader
+                .index_view()
+                .soa_biophys()
+                .expect("legacy soa")
+                .overflow()
+                .is_none()
+        );
+
+        // 3. Corrupt PVOVF1 magic while keeping valid Section 6 + header + footer + pack CRCs -> fails closed!
+        let mut corrupt = raw_orig;
+        let mut c_hdr: RawHeader = bytemuck::pod_read_unaligned(&corrupt[..hdr_len]);
+        let c_sec6 = c_hdr.descriptor_mut(SectionKind::BiophysIndex);
+        let c_start = usize::try_from(c_sec6.offset)?;
+        let c_end = c_start + usize::try_from(c_sec6.byte_len)?;
+        corrupt[c_end - 64] = b'Z';
+        c_sec6.crc32c = crc32c::crc32c(&corrupt[c_start..c_end]);
+        let corrupt_path = dir.path().join("corrupt_pvovf1.pvault");
+        write_rebound_vault_and_pack(&src_pack, &corrupt_path, corrupt, &mut c_hdr)?;
+        let err = LocalMmapStorage::open(&corrupt_path)
+            .and_then(VaultReader::open)
+            .err()
+            .expect("corrupted PVOVF1 must fail closed");
+        assert!(
+            err.to_string().contains("PVOVF1"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }

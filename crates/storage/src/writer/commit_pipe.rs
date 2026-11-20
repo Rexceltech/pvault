@@ -1,10 +1,11 @@
 //! Background Commit Pipe & Spooled Section Sink Coordinator (`pvault_storage::writer::commit_pipe`).
 
-use super::sinks::AssembledClusterSections;
+use super::sinks::{AssembledClusterSections, ClusterBiophysAppendInput};
 use super::{BatchTierMasks, EncodedCluster};
 use crate::metadata::PreDecomposedMemberMeta;
 use crate::metadata::page_builder::ResolvedPageSlotInput;
 use crate::spool::BufTempFile;
+use pvault_core::biophysics::SeqBiophysOverflow;
 use pvault_core::search::SyncmerBucketId;
 use pvault_core::types::{
     ClusterDeltaOffset, FamilyId, RawClusterMeta, RawSeqBiophys, RawSeqEntry, SequenceTermini,
@@ -42,6 +43,7 @@ struct DeferredSingletonRecord {
     tax_id: Option<TaxId>,
     family_hash: u64,
     biophys: RawSeqBiophys,
+    overflow: Option<SeqBiophysOverflow>,
     pre: PreDecomposedMemberMeta,
     packed_centroid_aa: Vec<u8>,
     syncmer_buckets: Vec<SyncmerBucketId>,
@@ -65,6 +67,7 @@ impl SingletonSpool {
             .first()
             .copied()
             .unwrap_or(SequenceTermini::BOTH_INTACT);
+        let overflow = encoded.member_overflows.first().map(|&(_, ovf)| ovf);
         let (acc, desc) = encoded.member_acc_desc(m);
         let family_acc = encoded.family_accession();
         let tax_raw = m.tax_id.map_or(u32::MAX, TaxId::get);
@@ -87,6 +90,10 @@ impl SingletonSpool {
         out.extend_from_slice(&acc_len.to_le_bytes());
         out.extend_from_slice(&desc_len.to_le_bytes());
         out.push(termini.bits());
+        out.push(u8::from(overflow.is_some()));
+        if let Some(ovf) = overflow {
+            out.extend_from_slice(&ovf.to_wire_bytes());
+        }
         out.extend_from_slice(&pre_wire);
         out.extend_from_slice(&encoded.packed_centroid_aa[..aa_len as usize]);
         for &b in &encoded.syncmer_buckets[..sync_count as usize] {
@@ -98,7 +105,7 @@ impl SingletonSpool {
     }
 
     fn read_record<R: Read>(reader: &mut R) -> std::io::Result<DeferredSingletonRecord> {
-        let mut hdr = [0u8; 45 + PreDecomposedMemberMeta::WIRE_BYTES];
+        let mut hdr = [0u8; 46];
         reader.read_exact(&mut hdr)?;
         let centroid_len = u16::from_le_bytes([hdr[0], hdr[1]]);
         let tier_mask = hdr[2];
@@ -115,8 +122,15 @@ impl SingletonSpool {
         let acc_len = u16::from_le_bytes([hdr[40], hdr[41]]) as usize;
         let desc_len = u16::from_le_bytes([hdr[42], hdr[43]]) as usize;
         let termini = SequenceTermini::from_bits(hdr[44]).unwrap_or(SequenceTermini::BOTH_INTACT);
+        let overflow = if hdr[45] != 0 {
+            let mut ovf_wire = [0u8; SeqBiophysOverflow::WIRE_BYTES];
+            reader.read_exact(&mut ovf_wire)?;
+            Some(SeqBiophysOverflow::from_wire_bytes(ovf_wire))
+        } else {
+            None
+        };
         let mut pre_wire = [0u8; PreDecomposedMemberMeta::WIRE_BYTES];
-        pre_wire.copy_from_slice(&hdr[45..45 + PreDecomposedMemberMeta::WIRE_BYTES]);
+        reader.read_exact(&mut pre_wire)?;
 
         let mut packed_centroid_aa = vec![0u8; aa_len];
         reader.read_exact(&mut packed_centroid_aa)?;
@@ -145,6 +159,7 @@ impl SingletonSpool {
             tax_id,
             family_hash,
             biophys,
+            overflow,
             pre,
             packed_centroid_aa,
             syncmer_buckets,
@@ -338,14 +353,15 @@ impl CommitSinkState {
 
         self.assembled
             .biophys_index
-            .append_cluster_biophys_entries(
-                &encoded.member_biophys[..1],
-                &[single_entry],
-                &encoded.member_termini[..1],
-                encoded.cluster_biophys_zone.mean_res_mass_q,
-                None,
+            .append_cluster_biophys_entries(ClusterBiophysAppendInput {
+                member_biophys: &encoded.member_biophys[..1],
+                member_entries: &[single_entry],
+                member_termini: &encoded.member_termini[..1],
+                member_overflows: &encoded.member_overflows,
+                mean_res_mass_q: encoded.cluster_biophys_zone.mean_res_mass_q,
+                zone: None,
                 spool_dir,
-            )?;
+            })?;
 
         let mut pre = m.pre;
         if pre.gene_symbol.is_none() && !family_acc.is_empty() {
@@ -432,14 +448,15 @@ impl CommitSinkState {
 
         self.assembled
             .biophys_index
-            .append_cluster_biophys_entries(
-                &encoded.member_biophys,
-                &encoded.seq_entries,
-                &encoded.member_termini,
-                encoded.cluster_biophys_zone.mean_res_mass_q,
-                Some(encoded.cluster_biophys_zone),
+            .append_cluster_biophys_entries(ClusterBiophysAppendInput {
+                member_biophys: &encoded.member_biophys,
+                member_entries: &encoded.seq_entries,
+                member_termini: &encoded.member_termini,
+                member_overflows: &encoded.member_overflows,
+                mean_res_mass_q: encoded.cluster_biophys_zone.mean_res_mass_q,
+                zone: Some(encoded.cluster_biophys_zone),
                 spool_dir,
-            )?;
+            })?;
 
         self.assembled.meta_builder.record_cluster_family_interval(
             fam_id,
@@ -597,16 +614,18 @@ impl CommitSinkState {
             spool_dir,
         )?;
 
+        let ovf_pair = rec.overflow.map(|o| (0u32, o));
         self.assembled
             .biophys_index
-            .append_cluster_biophys_entries(
-                &[rec.biophys],
-                &[single_entry],
-                &[rec.termini],
-                rec.mean_res_mass_q,
-                None,
+            .append_cluster_biophys_entries(ClusterBiophysAppendInput {
+                member_biophys: &[rec.biophys],
+                member_entries: &[single_entry],
+                member_termini: &[rec.termini],
+                member_overflows: ovf_pair.as_slice(),
+                mean_res_mass_q: rec.mean_res_mass_q,
+                zone: None,
                 spool_dir,
-            )?;
+            })?;
 
         if rec.pre.gene_symbol.is_none() && !rec.family_acc.is_empty() {
             rec.pre.gene_symbol =

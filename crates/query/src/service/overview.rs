@@ -2,9 +2,9 @@
 //! (`pvault_query::service::overview`).
 
 use super::{
-    ClusterInspectionDto, ConservedColumnDto, P3D_JOIN_VERSION, P3dJoinIndex, P3dJoinLoadPolicy,
-    P3dJoinParentStamp, P3dJoinSidecarRefreshStats, TaxonCountDto, VaultOverviewDto,
-    VaultSectionDto, VaultService, p3djoin_companion_path, save_p3djoin_sidecar,
+    ClusterInspectionDto, ConservedColumnDto, P3D_JOIN_LEGACY_V8_VERSION, P3D_JOIN_VERSION,
+    P3dJoinIndex, P3dJoinLoadPolicy, P3dJoinParentStamp, P3dJoinSidecarRefreshStats, TaxonCountDto,
+    VaultOverviewDto, VaultSectionDto, VaultService, p3djoin_companion_path, save_p3djoin_sidecar,
     try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
 use crate::reader::{
@@ -145,8 +145,8 @@ impl<S: VaultStorage> VaultService<S> {
         }))
     }
 
-    /// Synchronously validates and `mmap`-loads a prebuilt `<vault>.p3djoin` (`P3D_JOIN_VERSION == 8`)
-    /// sidecar without ever rebuilding at runtime (`INV-P3DJOIN-SERVER-FAILFAST-3`).
+    /// Synchronously validates and `mmap`-loads a prebuilt `<vault>.p3djoin` (`P3D_JOIN_VERSION == 9`,
+    /// or legacy `v8`) sidecar without ever rebuilding at runtime (`INV-P3DJOIN-SERVER-FAILFAST-3`).
     /// No-op (`Ok(())`) when `!self.requires_p3d_join_sidecar()`.
     pub fn load_prebuilt_p3d_join_sidecar(&self) -> anyhow::Result<()> {
         if !self.requires_p3d_join_sidecar() {
@@ -175,7 +175,7 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(cached) = try_load_p3djoin_sidecar(&sidecar_path, &stamp) else {
             let reason = if sidecar_path.exists() {
                 format!(
-                    "stale, corrupt, or schema/parent-stamp mismatched (expected P3D_JOIN_VERSION={P3D_JOIN_VERSION})"
+                    "stale, corrupt, or schema/parent-stamp mismatched (expected P3D_JOIN_VERSION={P3D_JOIN_VERSION} or legacy P3D_JOIN_VERSION={P3D_JOIN_LEGACY_V8_VERSION})"
                 )
             } else {
                 "missing".to_owned()
@@ -194,7 +194,7 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(())
     }
 
-    /// Offline helper that builds a fresh `P3dJoinIndex` (`P3D_JOIN_VERSION == 8`), writes `<vault>.p3djoin`
+    /// Offline helper that builds a fresh `P3dJoinIndex` (`P3D_JOIN_VERSION == 9`), writes `<vault>.p3djoin`
     /// atomically via `.tmp.<pid>.<nonce>` + `File::sync_all()` + `rename` + `sync_parent_dir`,
     /// verifies `mmap` reload, and returns telemetry stats.
     /// Returns `Ok(None)` when `!self.requires_p3d_join_sidecar()` (`ColabFoldEnvDb` or co-indexed `.p3d.p1d`).

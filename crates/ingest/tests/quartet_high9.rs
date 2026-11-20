@@ -1145,3 +1145,75 @@ fn test_large_member_frame_0xffff_escape_roundtrip_open_and_post_open_view() {
     assert_large_escape_reader_totality(&r_writer, &fixture);
     assert_eq!(snapshot_vault(&r_fused), snapshot_vault(&r_writer));
 }
+
+#[test]
+fn test_quartet_fused_and_callback_ingest_emit_pvovf1_overflows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cys_seq = b"C".repeat(310);
+    let trp_seq = b"W".repeat(3_600);
+    let mut mem_seq = b"C".repeat(300);
+    mem_seq.extend_from_slice(&b"K".repeat(200));
+
+    let records = vec![
+        SyntheticSeqRecord::hdr(
+            0,
+            "UniRef100_OVF001 Cys giant Tax=Homo sapiens TaxID=9606",
+            cys_seq,
+        ),
+        SyntheticSeqRecord::hdr(
+            1,
+            "UniRef100_OVF002 Cys+Lys member Tax=Homo sapiens TaxID=9606",
+            mem_seq,
+        ),
+        SyntheticSeqRecord::hdr(
+            2,
+            "UniRef100_OVF003 Giant Trp singleton Tax=Homo sapiens TaxID=9606",
+            trp_seq,
+        ),
+    ];
+    let clusters = vec![
+        (
+            0u32,
+            vec![
+                SyntheticAlnRow::row(0, (0, 309, 310), (0, 309, 310), "310M"),
+                SyntheticAlnRow::row(1, (0, 299, 310), (0, 299, 500), "300M"),
+            ],
+        ),
+        (
+            2u32,
+            vec![SyntheticAlnRow::row(
+                2,
+                (0, 3_599, 3_600),
+                (0, 3_599, 3_600),
+                "3600M",
+            )],
+        ),
+    ];
+    let fixture = SyntheticFixture { records, clusters };
+    let tsv_q = write_tsv_quartet(&tmp.path().join("tsv_ovf"), &fixture);
+    let out_dir = tmp.path().join("out_ovf");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    for (tag, via_callback) in [("fused", false), ("callback", true)] {
+        let (reader, _) = ingest_quartet_mode(
+            &tsv_q,
+            &out_dir,
+            tag,
+            QuartetCorpusLimits::default(),
+            via_callback,
+        );
+        let soa = reader.index_view().soa_biophys().expect("soa");
+        let ovf = soa.overflow().expect("PVOVF1 present in quartet vault");
+        assert_eq!(ovf.lookup_cys(0), Some(310), "{tag} centroid cys");
+        assert_eq!(ovf.lookup_cys(1), Some(300), "{tag} member cys");
+        assert!(
+            ovf.lookup_charge_x10(1).expect("member pos charge") >= 1_800,
+            "{tag} member charge"
+        );
+        assert_eq!(ovf.lookup_trp_tyr(2), Some(3_600), "{tag} singleton trp");
+        assert!(
+            ovf.lookup_mw_da(2).expect("singleton mw") > 655_350,
+            "{tag} singleton mw"
+        );
+    }
+}

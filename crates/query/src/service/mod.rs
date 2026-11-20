@@ -64,9 +64,13 @@ pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto
 
 pub use crate::p3d_join as p3d_join_cache;
 pub use crate::p3d_join::{
-    CertifiedChainJoinWindow, P3D_JOIN_MAGIC, P3D_JOIN_VERSION, P3dChainToSeqMap, P3dJoinEntries,
-    P3dJoinEntriesView, P3dJoinEntry, P3dJoinFlags, P3dJoinIndex, P3dJoinLoadPolicy,
-    P3dJoinParentStamp, P3dJoinSidecarRefreshStats, p3djoin_companion_path, save_p3djoin_sidecar,
+    CertifiedChainJoinWindow, MAX_DENSE_SEQ_OFFSET_SEQS, P3D_JOIN_LEGACY_V8_VERSION,
+    P3D_JOIN_MAGIC, P3D_JOIN_VERSION, P3dChainToSeqMap, P3dJoinEntries, P3dJoinEntriesView,
+    P3dJoinEntry, P3dJoinFlags, P3dJoinIndex, P3dJoinLoadPolicy, P3dJoinParentStamp,
+    P3dJoinSidecarRefreshStats, P3dMultiChainCounts, P3dSeqToChainOffsets, P3dSliceSummaries,
+    RawP3dJoinV9ExtHeader, RawSlice3dSummary, SLICE_FLAG_HAS_DSSP, SLICE_FLAG_HAS_QUALITY,
+    SLICE_FLAG_VALID_MASK, SLICE_PLDDT_UNAVAILABLE, SLICE_SS_UNAVAILABLE, build_multi_chain_counts,
+    build_seq_to_chain_offsets, p3djoin_companion_path, save_p3djoin_sidecar,
     try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
 pub use p3d_chain_filter::{
@@ -384,12 +388,38 @@ impl<S: VaultStorage> VaultService<S> {
         let clusters_with_3d = self.build_clusters_with_3d_bitmap(&matched_pairs);
         let chain_to_seq_id = Self::build_chain_to_seq_map(chains.len(), &matched_pairs);
         let has_multi_chain_seqs = (matched_pairs.len() as u64) > acc_matches.len();
+        let seq_to_chain_offsets = build_seq_to_chain_offsets(
+            usize::try_from(self.reader.index_view().header().num_seqs).unwrap_or(usize::MAX),
+            &matched_pairs,
+        );
+        let slice_summaries = if self.reader.entity_kind()
+            == pvault_core::types::VaultEntityKind::DomainSlice
+            && !matched_pairs.is_empty()
+        {
+            Some(Self::build_domain_slice_summaries(
+                p3d,
+                chains,
+                &soa_3d,
+                &matched_pairs,
+            ))
+        } else {
+            None
+        };
+        let seq_to_chain = P3dJoinEntries::from_boxed(matched_pairs.into_boxed_slice());
+        let multi_chain_counts = if has_multi_chain_seqs {
+            build_multi_chain_counts(&seq_to_chain)
+        } else {
+            None
+        };
         P3dJoinIndex {
             acc_matches,
             clusters_with_3d,
-            seq_to_chain: P3dJoinEntries::from_boxed(matched_pairs.into_boxed_slice()),
+            seq_to_chain,
             chain_to_seq_id,
             has_multi_chain_seqs,
+            seq_to_chain_offsets,
+            multi_chain_counts,
+            slice_summaries,
         }
     }
 

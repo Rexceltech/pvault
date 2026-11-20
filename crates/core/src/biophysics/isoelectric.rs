@@ -621,12 +621,41 @@ impl RawSeqBiophys {
         crate::types::unpack_topology_sp(self.topology_q)
     }
 
+    /// Returns `true` iff any of the 8 per-sequence quantized columns (`cys`, `pro`, `trp_tyr`,
+    /// `longest_idr`, `a280_q`, `tm_helices`, `coiled_coils`, `charge_q`) hit its saturation sentinel.
+    #[inline]
+    #[must_use]
+    pub const fn has_any_overflow_sentinel(self) -> bool {
+        self.cys == u8::MAX
+            || self.pro == u8::MAX
+            || self.trp_tyr == u8::MAX
+            || self.longest_idr == crate::types::TOPOLOGY_IDR_SENTINEL
+            || self.a280_q == u8::MAX
+            || crate::types::unpack_topology_tm(self.topology_q)
+                == crate::types::TOPOLOGY_TM_SENTINEL
+            || crate::types::unpack_topology_cc(self.topology_q)
+                == crate::types::TOPOLOGY_CC_SENTINEL
+            || self.charge_q.unsigned_abs() >= 127
+    }
+
     /// Computes the 14-byte [`RawSeqBiophys`] record from a [`crate::types::PolypeptideSlice`]
     /// carrying explicit [`crate::types::SequenceTermini`] provenance (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`):
     /// runs von Heijne `signal_peptide_cleavage_pos` excision **iff** `slice.termini().has_intact_n_term()`.
     #[must_use]
     pub fn from_polypeptide(slice: crate::types::PolypeptideSlice<'_>) -> Self {
         Self::from_polypeptide_with_sp_override(slice, super::SignalPeptideOverride::Predicted)
+    }
+
+    /// Computes `(RawSeqBiophys, Option<SeqBiophysOverflow>)` in a single pass with default
+    /// predicted signal peptide mode (`INV-OVF-SINGLE-PASS-CAPTURE-2`).
+    #[must_use]
+    pub fn from_polypeptide_with_overflow(
+        slice: crate::types::PolypeptideSlice<'_>,
+    ) -> (Self, Option<super::SeqBiophysOverflow>) {
+        Self::from_polypeptide_with_sp_override_and_overflow(
+            slice,
+            super::SignalPeptideOverride::Predicted,
+        )
     }
 
     /// Computes the 14-byte [`RawSeqBiophys`] record from a [`crate::types::PolypeptideSlice`]
@@ -638,20 +667,39 @@ impl RawSeqBiophys {
         slice: crate::types::PolypeptideSlice<'_>,
         sp_override: super::SignalPeptideOverride,
     ) -> Self {
+        Self::from_polypeptide_with_sp_override_and_overflow(slice, sp_override).0
+    }
+
+    /// Computes both [`RawSeqBiophys`] and sparse [`super::SeqBiophysOverflow`] (returning `None`
+    /// when zero saturation sentinels and zero MW overflow bounds are triggered) in a single pass
+    /// (`INV-OVF-SINGLE-PASS-CAPTURE-2`, `INV-OVF-MW-SENTINEL-COMPLETENESS-3`, `INV-OVF-HESSA-PR4-PARITY-5`).
+    #[must_use]
+    pub fn from_polypeptide_with_sp_override_and_overflow(
+        slice: crate::types::PolypeptideSlice<'_>,
+        sp_override: super::SignalPeptideOverride,
+    ) -> (Self, Option<super::SeqBiophysOverflow>) {
         let residues = slice.residues();
         let (comp, canon_len, max_hydro_19) = scan_composition_and_hydro_w19(residues);
         let total_len = canon_len + u32::from(comp.non_canonical);
-        let cys = u8::try_from(comp.cys_count()).unwrap_or(255);
-        let pro = u8::try_from(comp.pro_count()).unwrap_or(255);
-        let trp_tyr = u8::try_from(comp.trp_tyr_count()).unwrap_or(255);
-        let (gravy, entropy_bits, a280) =
-            comp.gravy_entropy_and_a280_with_totals(canon_len, total_len);
+        let exact_cys = comp.cys_count();
+        let exact_pro = comp.pro_count();
+        let exact_trp_tyr = comp.trp_tyr_count();
+        let cys = u8::try_from(exact_cys).unwrap_or(255);
+        let pro = u8::try_from(exact_pro).unwrap_or(255);
+        let trp_tyr = u8::try_from(exact_trp_tyr).unwrap_or(255);
+        let (gravy, entropy_bits, a280, exact_mw_da_f) =
+            comp.gravy_entropy_a280_and_mw_with_totals(canon_len, total_len);
+        let exact_charge = comp.net_charge_ph74_with_total(total_len);
+        let charge_q = quantize_i8_sign_preserving(exact_charge, 2.0);
+        let a280_q = quantize_u8_sign_preserving(a280, 50.0, 255);
         let topo = super::eval_construct_topology_residues_with_sp(slice, sp_override);
+        let topology_q = topo.pack_topology_q();
+        let longest_idr_q = topo.pack_longest_idr_q();
 
-        Self {
+        let raw = Self {
             pi_q: quantize_pi_q_with_total(&comp, total_len),
             gravy_q: quantize_i8_sign_preserving(gravy, 25.0),
-            charge_q: quantize_i8_sign_preserving(comp.net_charge_ph74_with_total(total_len), 2.0),
+            charge_q,
             entropy_q: quantize_u8_sign_preserving(entropy_bits, 50.0, 216),
             ai_q: quantize_u8_sign_preserving(comp.aliphatic_index_with_canon(canon_len), 0.5, 195),
             cys,
@@ -667,12 +715,88 @@ impl RawSeqBiophys {
                 200.0,
                 200,
             ),
-            a280_q: quantize_u8_sign_preserving(a280, 50.0, 255),
+            a280_q,
             max_hydro_19_q: quantize_i8_sign_preserving(max_hydro_19, 25.0),
-            topology_q: topo.pack_topology_q(),
-            longest_idr: topo.pack_longest_idr_q(),
+            topology_q,
+            longest_idr: longest_idr_q,
+        };
+
+        let seq_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+        let need_mw = super::mw_seq_len_may_overflow(seq_len_u16);
+        if !raw.has_any_overflow_sentinel() && !need_mw {
+            return (raw, None);
         }
+
+        let ovf = Self::build_overflow_capture(OverflowCaptureInput {
+            raw,
+            exact_cys,
+            exact_pro,
+            exact_trp_tyr,
+            topo,
+            a280,
+            exact_mw_da_f,
+            exact_charge,
+            need_mw,
+        });
+        (raw, (!ovf.is_empty()).then_some(ovf))
     }
+
+    #[inline]
+    fn build_overflow_capture(input: OverflowCaptureInput) -> super::SeqBiophysOverflow {
+        use crate::types::BiophysOverflowTableId as Tbl;
+        let raw = input.raw;
+        let mut ovf = super::SeqBiophysOverflow::default();
+        if raw.cys == u8::MAX {
+            ovf.present_mask |= Tbl::Cys.bit();
+            ovf.cys = input.exact_cys;
+        }
+        if raw.pro == u8::MAX {
+            ovf.present_mask |= Tbl::Pro.bit();
+            ovf.pro = input.exact_pro;
+        }
+        if raw.trp_tyr == u8::MAX {
+            ovf.present_mask |= Tbl::TrpTyr.bit();
+            ovf.trp_tyr = input.exact_trp_tyr;
+        }
+        if raw.longest_idr == crate::types::TOPOLOGY_IDR_SENTINEL {
+            ovf.present_mask |= Tbl::LongestIdr.bit();
+            ovf.longest_idr = input.topo.longest_idr;
+        }
+        if raw.a280_q == u8::MAX {
+            ovf.present_mask |= Tbl::A280X100.bit();
+            ovf.a280_x100 = super::quantize_a280_x100(input.a280);
+        }
+        if crate::types::unpack_topology_tm(raw.topology_q) == crate::types::TOPOLOGY_TM_SENTINEL {
+            ovf.present_mask |= Tbl::TmHelices.bit();
+            ovf.tm_helices = input.topo.tm_helices;
+        }
+        if crate::types::unpack_topology_cc(raw.topology_q) == crate::types::TOPOLOGY_CC_SENTINEL {
+            ovf.present_mask |= Tbl::CoiledCoils.bit();
+            ovf.coiled_coils = input.topo.coiled_coils;
+        }
+        if input.need_mw {
+            ovf.present_mask |= Tbl::MwDa.bit();
+            ovf.mw_da = super::quantize_mw_da(input.exact_mw_da_f);
+        }
+        if raw.charge_q.unsigned_abs() >= 127 {
+            ovf.present_mask |= Tbl::ChargeX10.bit();
+            ovf.charge_x10 = super::quantize_charge_x10(input.exact_charge);
+        }
+        ovf
+    }
+}
+
+#[derive(Copy, Clone)]
+struct OverflowCaptureInput {
+    raw: RawSeqBiophys,
+    exact_cys: u16,
+    exact_pro: u16,
+    exact_trp_tyr: u16,
+    topo: super::ConstructTopologyMetrics,
+    a280: f32,
+    exact_mw_da_f: f32,
+    exact_charge: f32,
+    need_mw: bool,
 }
 
 impl ClusterBiophysZone {

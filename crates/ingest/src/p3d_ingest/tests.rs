@@ -1418,3 +1418,47 @@ fn test_merge_3d_preserves_seqres_metrics_across_sifts_rebased_span() {
     assert_eq!(c2.seqres_n_lead, 20);
     assert_eq!(c2.seqres_c_tail, 25);
 }
+
+#[test]
+fn test_p3d_p1d_emits_pvovf1_for_saturated_chain() {
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut atoms = String::new();
+    let mut atom_id = 1usize;
+    for res_seq in 1..=270u16 {
+        let x = f32::from(res_seq) * 3.8;
+        let _ = writeln!(
+            atoms,
+            "ATOM {atom_id} N  N . CYS A 1 {res_seq} ? {x:.3} 0.000 0.000 1.00 90.00 1"
+        );
+        atom_id += 1;
+        let _ = writeln!(
+            atoms,
+            "ATOM {atom_id} C CA . CYS A 1 {res_seq} ? {:.3} 1.000 0.000 1.00 90.00 1",
+            x + 0.5
+        );
+        atom_id += 1;
+        let _ = writeln!(
+            atoms,
+            "ATOM {atom_id} C  C . CYS A 1 {res_seq} ? {:.3} 0.000 1.000 1.00 90.00 1",
+            x + 1.2
+        );
+        atom_id += 1;
+    }
+    let cif = format!("data_1OVF\n_entry.id 1OVF\n{MMCIF_ATOM_SITE_HDR}{atoms}");
+    let cif_path = dir.path().join("1ovf.cif");
+    fs::write(&cif_path, cif).unwrap();
+
+    let p3d_path = dir.path().join("ovf.p3d");
+    ingest_3d_path(&cif_path, &p3d_path, &P3dIngestOptions::default()).unwrap();
+    let reader = StructureVaultReader::open_path(&p3d_path).unwrap();
+    let ovf = reader
+        .companion_p1d()
+        .index_view()
+        .soa_biophys()
+        .expect("p1d soa")
+        .overflow()
+        .expect("p1d PVOVF1");
+    assert_eq!(ovf.lookup_cys(0), Some(270));
+}
