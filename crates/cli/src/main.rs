@@ -332,10 +332,10 @@ struct Cli {
 /// Reusable CLI provenance options shared between `ingest` and `stamp-provenance`.
 #[derive(Args, Debug, Default, Clone)]
 pub(crate) struct ProvenanceCliOpts {
-    /// Upstream dataset preset (`pfam-a`, `uniref30`, `uniprot-swissprot`, `colabfold-envdb`, `wwpdb`, `afdb-v4`, or `custom`)
+    /// Upstream dataset preset (`pfam-a`, `uniref30`, `uniprot-swissprot`, `colabfold-envdb`, `wwpdb`, `afdb-v4`, `afdb-v6`, or `custom`)
     #[arg(long)]
     pub(crate) source_preset: Option<String>,
-    /// Upstream dataset release version (e.g. `37.0`, `2023_02`, `2021_08`, `v4`)
+    /// Upstream dataset release version (e.g. `37.0`, `2023_02`, `2021_08`, `v6`)
     #[arg(long)]
     pub(crate) release: Option<String>,
     /// Upstream dataset source URL override

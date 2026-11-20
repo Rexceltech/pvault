@@ -172,7 +172,18 @@ impl<'a> CentroidSoaPrefilter<'a> {
                 })
             })
             .flatten();
-        let topology_col = match comp.topology_implication {
+        let curated_sp =
+            (view.header().flags & pvault_storage::format::VAULT_FLAG_CURATED_SIGNAL_PEPTIDE) != 0;
+        let effective_topo_imp = if curated_sp
+            && matches!(
+                comp.topology_implication,
+                MotifTopologyImplication::MatureTm
+            ) {
+            MotifTopologyImplication::SignalPeptideOrTm
+        } else {
+            comp.topology_implication
+        };
+        let topology_col = match effective_topo_imp {
             MotifTopologyImplication::None => None,
             MotifTopologyImplication::SignalPeptideOrTm => soa.map(|s| {
                 let mut mask = TopologyComponentMask::REQUIRE_SP_OR_TM;

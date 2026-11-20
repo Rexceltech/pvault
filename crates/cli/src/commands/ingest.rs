@@ -196,10 +196,24 @@ pub(crate) fn cmd_ingest(
     let spool_dir = output_parent_dir(&output_path);
     prov.reference_artifacts = load_validated_reference_table(&preflight.reference_paths)?;
 
+    let entity_kind = if matches!(
+        preflight.source,
+        pvault_ingest::IngestSource::StockholmFile { .. }
+    ) {
+        pvault_core::types::VaultEntityKind::DomainSlice
+    } else {
+        pvault_core::types::VaultEntityKind::FullLengthProtein
+    };
+    let curated_sp_mode = pvault_storage::writer::CuratedSignalPeptideMode::for_ingest(
+        prov.preset,
+        entity_kind,
+        preflight.reference_paths.uniprot_dat.is_some(),
+    );
     let t0 = Instant::now();
     let mut writer = VaultWriter::new(TopologyMode::Monolithic)
         .with_header_codec(args.header_codec.into())
-        .with_spool_dir(spool_dir);
+        .with_spool_dir(spool_dir)
+        .with_curated_signal_peptide_mode(curated_sp_mode);
     let (count, lineage) =
         ingest_from_source_into_writer_with_lineage(&preflight.source, &mut writer)?;
     let total_seqs = writer.total_ingested_seqs();

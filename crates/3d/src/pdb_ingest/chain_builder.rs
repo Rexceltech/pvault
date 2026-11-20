@@ -2,8 +2,8 @@
 //! `MODEL 1..M` Chain Grouping (`pvault_3d::pdb_ingest::chain_builder`).
 
 use super::accumulator::{
-    BackboneAtomSlot, ChiAtomSlot, HetatmHeavyAtom, ResidueAccumulatorKey, ResidueAtomAccumulator,
-    ResidueAtomHeader, SeqIdOrigin,
+    BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ResidueAccumulatorKey,
+    ResidueAtomAccumulator, ResidueAtomHeader, SeqIdOrigin,
 };
 use super::assembly::{ChainAssemblyInputSnapshot, resolve_entry_assembly1_info};
 use super::entity_meta::{ChainRefAlignment, ExtractedStructureMeta};
@@ -13,7 +13,14 @@ use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, PolymerGa
 use pvault_core::types::{
     COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, MAX_COFACTORS_PER_CHAIN, Residue,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Squared heavy-atom coordination sphere cutoff (`2.8 Å * 2.8 Å = 7.84 Å²`, Harding 2004/2006)
+/// for entry-wide Model-1 metal ion valence validation (`INV-COFACTOR-VALENCE-28A`).
+const METAL_COORD_DIST_SQ_ANGSTROM: f32 = 7.84_f32;
+/// Coarse CA-to-metal prefilter radius squared (`10.0 Å * 10.0 Å = 100.0 Å²`) strictly exceeding
+/// `max_sidechain_reach (~6.5 Å) + 2.8 Å = 9.3 Å`.
+const METAL_COORD_CA_COARSE_SQ: f32 = 100.0_f32;
 
 #[derive(Default)]
 pub(super) struct ChainModelBuilder {
@@ -34,6 +41,187 @@ pub(super) struct FinalizedChainModel {
     pub(super) model: ParsedConformationModel,
     pub(super) bound_cofactors: Vec<CofactorCode>,
     pub(super) cofactor_contact_positions: Vec<u16>,
+}
+
+#[inline]
+fn is_valence_gated_metal_ion(code: CofactorCode) -> bool {
+    code.is_structural_transition_metal() || code.is_catalytic_alkaline_earth_cation()
+}
+
+/// Counts `(protein_nos_donors, protein_on_donors)` within `<= 2.8 Å` of `metal_xyz` across ALL
+/// `MODEL 1` polymer chains in the entry (`INV-COFACTOR-VALENCE-28A`).
+///
+/// Uses strictly modeled backbone `N`, **modeled-only** backbone `O` (never analytically
+/// reconstructed `O`), and `altLoc`-compacted coordinating sidechain `N/O/S` heavy atoms.
+fn count_entry_protein_metal_donors(
+    builders: &[ChainModelBuilder],
+    metal_xyz: [f32; 3],
+) -> (u32, u32) {
+    let mut protein_nos = 0u32;
+    let mut protein_on = 0u32;
+    let o_bit = BackboneAtomSlot::O.bit();
+
+    for builder in builders {
+        if builder.model_num != 1 {
+            continue;
+        }
+        for acc in &builder.accumulators {
+            if !acc.has_mandatory_triad() {
+                continue;
+            }
+            let ca = acc.coords[BackboneAtomSlot::Ca as usize];
+            if dist_sq(ca, metal_xyz) > METAL_COORD_CA_COARSE_SQ {
+                continue;
+            }
+            if dist_sq(acc.coords[BackboneAtomSlot::N as usize], metal_xyz)
+                <= METAL_COORD_DIST_SQ_ANGSTROM
+            {
+                protein_nos += 1;
+                protein_on += 1;
+            }
+            if (acc.present_mask & o_bit) != 0
+                && dist_sq(acc.coords[BackboneAtomSlot::O as usize], metal_xyz)
+                    <= METAL_COORD_DIST_SQ_ANGSTROM
+            {
+                protein_nos += 1;
+                protein_on += 1;
+            }
+            for k in 0..usize::from(acc.sidechain_count) {
+                if dist_sq(acc.sidechain_coords[k], metal_xyz) <= METAL_COORD_DIST_SQ_ANGSTROM {
+                    protein_nos += 1;
+                    if (acc.sidechain_is_sulfur_mask & (1u8 << k)) == 0 {
+                        protein_on += 1;
+                    }
+                }
+            }
+        }
+    }
+    (protein_nos, protein_on)
+}
+
+/// Filters `hetatm_atoms` entry-wide on `MODEL 1` by applying full-atom `<= 2.8 Å` ion-class-aware
+/// coordination valence validation to every distinct monoatomic metal ion instance (`ZN/FE/...`
+/// and `MG/MN/MN3/CA`) before per-chain `<= 4.5 Å` pocket attribution (`INV-COFACTOR-VALENCE-28A`).
+fn filter_validated_hetatm_atoms(
+    builders: &[ChainModelBuilder],
+    hetatm_atoms: &[HetatmHeavyAtom],
+) -> Vec<HetatmHeavyAtom> {
+    if hetatm_atoms.is_empty() {
+        return Vec::new();
+    }
+    let has_any_metal = hetatm_atoms
+        .iter()
+        .any(|h| is_valence_gated_metal_ion(h.code));
+    if !has_any_metal {
+        return hetatm_atoms.to_vec();
+    }
+
+    let coligand_donors: Vec<[f32; 3]> = hetatm_atoms
+        .iter()
+        .filter(|h| h.donor_kind != HetatmDonorKind::None)
+        .map(|h| h.xyz)
+        .collect();
+
+    let mut validated_instances: HashSet<(CofactorCode, u64)> = HashSet::new();
+    let mut evaluated_instances: HashSet<(CofactorCode, u64)> = HashSet::new();
+
+    for het in hetatm_atoms {
+        if !is_valence_gated_metal_ion(het.code) {
+            continue;
+        }
+        let key = (het.code, het.instance_key);
+        if !evaluated_instances.insert(key) {
+            continue;
+        }
+        let (protein_nos, protein_on) = count_entry_protein_metal_donors(builders, het.xyz);
+        let coligand_nos = coligand_donors
+            .iter()
+            .filter(|&&pt| dist_sq(pt, het.xyz) <= METAL_COORD_DIST_SQ_ANGSTROM)
+            .count();
+        let coligand_u32 = u32::try_from(coligand_nos).unwrap_or(u32::MAX);
+
+        let passes = if het.code.is_structural_transition_metal() {
+            protein_nos >= 3 || (protein_nos >= 2 && coligand_u32 >= 1)
+        } else {
+            // Catalytic / alkaline-earth cations (MG, MN, MN3, CA): require >= 1 protein O/N donor
+            // and >= 3 combined protein O/N + organic co-ligand N/O/S donors within <= 2.8 Å.
+            protein_on >= 1 && protein_on.saturating_add(coligand_u32) >= 3
+        };
+        if passes {
+            validated_instances.insert(key);
+        }
+    }
+
+    hetatm_atoms
+        .iter()
+        .copied()
+        .filter(|h| {
+            !is_valence_gated_metal_ion(h.code)
+                || validated_instances.contains(&(h.code, h.instance_key))
+        })
+        .collect()
+}
+
+/// Derives exact unmodeled N-terminal `SEQRES` residue count (`seqres_n_lead: u16`) for `model0`,
+/// failing closed to `0` whenever `full_chain_len == 0`, coordinates overflow `full_chain_len`,
+/// or a legacy `.pdb` `AuthorResSeq` chain lacks a unique unambiguous `SEQRES` prefix match.
+fn derive_chain_seqres_n_lead(
+    model0: &ParsedConformationModel,
+    full_chain_len: u32,
+    seqres_residues: &[Residue],
+) -> u16 {
+    let full_len = usize::try_from(full_chain_len).unwrap_or(0);
+    if full_len == 0 || model0.residues.is_empty() {
+        return 0;
+    }
+    let gap_missing: usize = model0
+        .gap_runs
+        .iter()
+        .map(|g| usize::from(g.missing_residues))
+        .sum();
+    let polymer_span_len = model0.residues.len().saturating_add(gap_missing);
+    if polymer_span_len > full_len {
+        return 0;
+    }
+    match model0.seq_origin {
+        SeqIdOrigin::LabelPolySeq => {
+            let lead_i32 = model0
+                .first_modeled_polymer_seq
+                .unwrap_or(1)
+                .saturating_sub(1);
+            let Ok(lead) = usize::try_from(lead_i32) else {
+                return 0;
+            };
+            if lead.saturating_add(polymer_span_len) <= full_len {
+                u16::try_from(lead).unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        SeqIdOrigin::AuthorResSeq => {
+            let probe_len = model0.residues.len().min(6);
+            if probe_len < 3 || seqres_residues.len() < probe_len {
+                return 0;
+            }
+            let probe = &model0.residues[..probe_len];
+            let mut matched_idx: Option<usize> = None;
+            for idx in 0..=(seqres_residues.len() - probe_len) {
+                if &seqres_residues[idx..idx + probe_len] == probe {
+                    if matched_idx.is_some() {
+                        // Ambiguous match -> fail closed to 0
+                        return 0;
+                    }
+                    matched_idx = Some(idx);
+                }
+            }
+            match matched_idx {
+                Some(idx) if idx.saturating_add(polymer_span_len) <= full_len => {
+                    u16::try_from(idx).unwrap_or(0)
+                }
+                _ => 0,
+            }
+        }
+    }
 }
 
 fn compute_chain_cofactor_contacts(
@@ -238,9 +426,14 @@ impl ChainModelBuilder {
     }
 
     #[inline]
-    pub(super) fn push_sidechain_atom(&mut self, hdr: ResidueAtomHeader, xyz: [f32; 3]) {
+    pub(super) fn push_sidechain_atom_with_sulfur(
+        &mut self,
+        hdr: ResidueAtomHeader,
+        xyz: [f32; 3],
+        is_sulfur: bool,
+    ) {
         self.resolve_or_insert_accumulator_mut(hdr.key, hdr.residue)
-            .record_sidechain_atom_with_alt(hdr.alt_loc, xyz);
+            .record_sidechain_atom_with_alt_and_sulfur(hdr.alt_loc, xyz, is_sulfur);
     }
 
     pub(super) fn finalize_model(
@@ -354,26 +547,28 @@ pub(super) fn resolve_or_create_builder_idx(
     builders.len() - 1
 }
 
+struct ChainModelsAccum {
+    chain_label: String,
+    sifts_accession: String,
+    label_asym_ids: Vec<String>,
+    entity_id: String,
+    models: Vec<ParsedConformationModel>,
+    bound_cofactors: Vec<CofactorCode>,
+    cofactor_contact_positions: Vec<u16>,
+}
+
 pub(super) fn group_builders_into_chains(
     builders: Vec<ChainModelBuilder>,
     meta: &ExtractedStructureMeta,
     file_name_hint: Option<&str>,
     hetatm_atoms: &[HetatmHeavyAtom],
 ) -> Vec<ParsedStructureChain> {
-    struct ChainModelsAccum {
-        chain_label: String,
-        sifts_accession: String,
-        label_asym_ids: Vec<String>,
-        entity_id: String,
-        models: Vec<ParsedConformationModel>,
-        bound_cofactors: Vec<CofactorCode>,
-        cofactor_contact_positions: Vec<u16>,
-    }
-
+    let validated_hetatm = filter_validated_hetatm_atoms(&builders, hetatm_atoms);
     let mut models_by_chain: Vec<ChainModelsAccum> = Vec::new();
     for builder in builders {
         let chain_ref_align = meta.resolve_chain_ref_align(&builder.chain_label);
-        let Some(fin) = builder.finalize_model(meta.global_plddt, chain_ref_align, hetatm_atoms)
+        let Some(fin) =
+            builder.finalize_model(meta.global_plddt, chain_ref_align, &validated_hetatm)
         else {
             continue;
         };
@@ -441,6 +636,11 @@ pub(super) fn group_builders_into_chains(
                 num_chains,
                 Some(&chain_meta.db_accession),
             );
+        let seqres_n_lead = derive_chain_seqres_n_lead(
+            &entry.models[0],
+            chain_meta.full_chain_len,
+            meta.seqres_residues_for_chain(&entry.chain_label),
+        );
         out.push(ParsedStructureChain {
             primary_accession,
             secondary_entry_code,
@@ -454,6 +654,7 @@ pub(super) fn group_builders_into_chains(
             bound_cofactors: entry.bound_cofactors,
             cofactor_contact_positions: entry.cofactor_contact_positions,
             full_chain_len: chain_meta.full_chain_len,
+            seqres_n_lead,
             assembly1,
         });
     }

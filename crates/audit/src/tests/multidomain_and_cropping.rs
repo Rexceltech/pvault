@@ -711,7 +711,7 @@ fn wave4a_mature_secreted_nglyc_and_cys_exclude_sp_and_cleaved_tags() {
     // 19-aa signal peptide with internal `NTSA` sequon AND 1 Cys (`MKNTSIALSYIFCLVFAAA`)
     // + mature secreted domain starting at pos 20 containing 2 Cys and 1 active sequon `NVTA` at 55..=58
     // + C-terminal HRV-3C cleavage site (`LEVLFQGP`) followed by cleaved tail containing `1 Cys` + `NSTA`!
-    let sp_19 = "MKNTSIALSYIFCLVFAAA"; // 1..=19 (cleaves after 19; has NTSA at 3..=6 and Cys at 13)
+    let sp_19 = "MKNTSALLLLLCLVFSAQA"; // 1..=19 (cleaves after 19; has NTSA at 3..=6 and Cys at 12)
     let mature_pre = "DDEKTAYIAKQRQICFVKSHFSRQLEERLGLICVQ"; // 20..=54 (35 aa, 2 Cys)
     let mature_nglyc = "NVTA"; // 55..=58 (active lumenal N-glyc sequon!)
     let mature_post = "APILSRVGDGTQDQLSGAEKAVQVKVKALP"; // 59..=88 (30 aa, zero N-X-S/T sequons)
@@ -1103,6 +1103,9 @@ fn make_idr_test_chain(
         neff: 0.0,
         homolog_count: 0,
         has_signal_peptide: sp_pos.is_some(),
+        signal_peptide_provenance: Some(
+            pvault_core::biophysics::SignalPeptideProvenance::Predicted,
+        ),
         signal_peptide_cleavage_pos: sp_pos.map(cpos),
         tm_helices: 0,
         coiled_coils: 0,

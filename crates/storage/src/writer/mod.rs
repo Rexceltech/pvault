@@ -7,6 +7,7 @@ pub mod sinks;
 pub use parallel_encode::{
     BatchTierMasks, EncodedCluster, EncodedMemberMetaRecord, WorkBalancedStripes,
     clamp_str_to_u16_char_boundary, hash_family_accession, partition_work_balanced_stripes,
+    resolve_member_sp_override,
 };
 
 use self::commit_pipe::{
@@ -18,8 +19,9 @@ use self::sinks::{
 };
 use crate::format::{
     HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS, HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC,
-    RAW_FOOTER_CRC_BYTES, RawFooter, RawHeader, build_dom_sidecar_bytes_with_proteins,
-    compute_header_crc32c, dom_sidecar_companion_path, pvpack_companion_path,
+    RAW_FOOTER_CRC_BYTES, RawFooter, RawHeader, VAULT_FLAG_CURATED_SIGNAL_PEPTIDE,
+    build_dom_sidecar_bytes_with_proteins, compute_header_crc32c, dom_sidecar_companion_path,
+    pvpack_companion_path,
 };
 use crate::metadata::{
     CsrStringSpool, HeaderPageCodec, MetadataSectionOutput, PreDecomposedMemberMeta,
@@ -222,10 +224,56 @@ struct PinnedIndexSections<'a> {
     monolithic_delta_desc: MonolithicSectionDescriptor,
 }
 
+/// Explicit vault-level opt-in policy for curated `UniProt` Swiss-Prot `FT SIGNAL` ingestion
+/// (`INV-SP-CURATED-HYDRATION-PARITY`).
+///
+/// Enabled strictly on `ProvenancePreset::UniProtSwissProt` full-length vaults when an
+/// authoritative `UniProtReferenceTable` is loaded (never inferred merely from
+/// `global_uniprot_reference().is_some()` on non-Swiss-Prot vaults like `pfam_a` or `uniref30`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CuratedSignalPeptideMode {
+    #[default]
+    Disabled = 0,
+    SwissProtFtSignal = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<CuratedSignalPeptideMode>() == 1);
+
+impl CuratedSignalPeptideMode {
+    /// Resolves whether curated `FT SIGNAL` ingestion must be enabled for a vault ingest.
+    #[inline]
+    #[must_use]
+    pub const fn for_ingest(
+        preset: pvault_core::types::ProvenancePreset,
+        entity_kind: VaultEntityKind,
+        has_uniprot_ref: bool,
+    ) -> Self {
+        if has_uniprot_ref
+            && matches!(
+                preset,
+                pvault_core::types::ProvenancePreset::UniProtSwissProt
+            )
+            && matches!(entity_kind, VaultEntityKind::FullLengthProtein)
+        {
+            Self::SwissProtFtSignal
+        } else {
+            Self::Disabled
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_curated(self) -> bool {
+        matches!(self, Self::SwissProtFtSignal)
+    }
+}
+
 struct FinalizeWriteContext<'a> {
     tables: &'a FrozenStaticCdfTables,
     prov_block: &'a RawProvenanceBlock,
     entity_kind: VaultEntityKind,
+    curated_signal_peptide: CuratedSignalPeptideMode,
     dataset_uuid: [u8; 16],
     num_seqs: usize,
     metadata_section: &'a MetadataSectionOutput,
@@ -234,6 +282,7 @@ struct FinalizeWriteContext<'a> {
 /// Builder / writer for 7-section `.pvault` v2.0 archives (`core.p1d` + `.pvpack` + optional `.pdom`).
 pub struct VaultWriter {
     entity_kind: VaultEntityKind,
+    curated_signal_peptide: CuratedSignalPeptideMode,
     header_codec: HeaderPageCodec,
     spool_dir: Option<PathBuf>,
     cluster_dir_spool_threshold: usize,
@@ -263,6 +312,7 @@ impl VaultWriter {
         let encode_batch_max_seqs = cfg.writer_encode_batch_max_seqs.get().get();
         Self {
             entity_kind: VaultEntityKind::FullLengthProtein,
+            curated_signal_peptide: CuratedSignalPeptideMode::Disabled,
             header_codec: HeaderPageCodec::Lz4,
             spool_dir: None,
             cluster_dir_spool_threshold: CLUSTER_DIR_SPOOL_THRESHOLD,
@@ -313,6 +363,27 @@ impl VaultWriter {
     #[inline]
     pub const fn set_entity_kind(&mut self, entity_kind: VaultEntityKind) {
         self.entity_kind = entity_kind;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn curated_signal_peptide_mode(&self) -> CuratedSignalPeptideMode {
+        self.curated_signal_peptide
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_curated_signal_peptide_mode(
+        mut self,
+        mode: CuratedSignalPeptideMode,
+    ) -> Self {
+        self.curated_signal_peptide = mode;
+        self
+    }
+
+    #[inline]
+    pub const fn set_curated_signal_peptide_mode(&mut self, mode: CuratedSignalPeptideMode) {
+        self.curated_signal_peptide = mode;
     }
 
     #[must_use]
@@ -648,7 +719,8 @@ impl VaultWriter {
         let tables = self
             .tables
             .get_or_insert_with(|| Box::new(Self::calibrate_tables(&self.pending_clusters)));
-        let encoded_batch = encode_clusters_parallel(&self.pending_clusters, tables)?;
+        let encoded_batch =
+            encode_clusters_parallel(&self.pending_clusters, tables, self.curated_signal_peptide)?;
         let batch_tiers = std::mem::take(&mut self.pending_tiers);
         self.pending_clusters.clear();
         self.pending_seqs = 0;
@@ -766,6 +838,7 @@ impl VaultWriter {
             tables,
             prov_block: &prov_block,
             entity_kind: self.entity_kind,
+            curated_signal_peptide: self.curated_signal_peptide,
             dataset_uuid,
             num_seqs: state.current_seq_id as usize,
             metadata_section: &metadata_section,
@@ -971,6 +1044,22 @@ impl VaultWriter {
         crate::pdom::write_pdom_sidecar_atomic(&pdom_path, &pdom_bytes)
     }
 
+    #[inline]
+    fn resolve_monolithic_header_flags(
+        assembled: &AssembledClusterSections,
+        curated_sp_mode: CuratedSignalPeptideMode,
+    ) -> u64 {
+        let mut flags = if assembled.seq_dir.escape_count() > 0 {
+            HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS
+        } else {
+            0
+        };
+        if curated_sp_mode.is_curated() {
+            flags |= VAULT_FLAG_CURATED_SIGNAL_PEPTIDE;
+        }
+        flags
+    }
+
     fn write_monolithic(
         target_path: &Path,
         ctx: &FinalizeWriteContext<'_>,
@@ -980,11 +1069,7 @@ impl VaultWriter {
         let num_clusters = assembled.total_clusters;
         let multi_member_seq_end = assembled.multi_member_seq_end;
         let raw_aa_bytes = assembled.centroid_arena.raw_aa_byte_len();
-        let flags = if assembled.seq_dir.escape_count() > 0 {
-            HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS
-        } else {
-            0
-        };
+        let flags = Self::resolve_monolithic_header_flags(assembled, ctx.curated_signal_peptide);
 
         let index_total_bytes = Self::compute_pinned_index_len(
             assembled,

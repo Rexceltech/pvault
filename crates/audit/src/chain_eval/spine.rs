@@ -9,14 +9,20 @@ use crate::sibling_assembly::{
     SubunitEquivalencePartition, has_min_interchain_ca_contacts, transform_backbone_atoms,
 };
 use crate::surface_and_rescue::{PrecomputedChainSpineCore, single_non_signal_tm_span};
+use core::num::NonZeroU32;
 use pvault_3d::nerf::BackboneResidueAtoms;
-use pvault_core::biophysics::{BiophysicsSummaryDto, SolubleCoreCropDto, TopologySpanKind};
+use pvault_core::biophysics::{
+    BiophysicsSummaryDto, SignalPeptideOverride, SolubleCoreCropDto, TopologySpanKind,
+    compute_soluble_core_crop_ignoring_tm_with_sp, count_tm_helices_19_with_sp,
+};
 use pvault_core::types::{
     ASM_OP_BIOMT_ASSEMBLY1, ClusterId, P3dChainId, PolypeptideSlice, RawAssemblyOp,
-    RawChainAssemblyMeta, Residue, SeqId,
+    RawChainAssemblyMeta, Residue, SeqId, TOPOLOGY_TM_SENTINEL, unpack_topology_sp,
+    unpack_topology_tm,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::TransitiveClusterHit;
+use pvault_query::reader::{LookupQuery, VaultLookupExt};
 use pvault_query::service::colabfold::ChainClusterHitCsr;
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
@@ -92,6 +98,102 @@ enum SpineReuseDecision {
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn resolve_chain_curated_sp_context(
+        self,
+        chain_residues: &[Residue],
+        top_hit: Option<&TransitiveClusterHit>,
+    ) -> (SignalPeptideOverride, Option<u8>) {
+        if !self.reader().has_curated_signal_peptide() {
+            return (SignalPeptideOverride::Predicted, None);
+        }
+        let exact_sid = top_hit
+            .filter(|h| {
+                h.pct_id_aligned == 100
+                    && h.cov_query == 100
+                    && usize::from(h.centroid_len) == chain_residues.len()
+            })
+            .map(|h| h.centroid_seq_id)
+            .filter(|&sid| {
+                self.reader()
+                    .decode_sequence(sid)
+                    .is_ok_and(|seq| seq == chain_residues)
+            })
+            .or_else(|| {
+                self.reader()
+                    .lookup_sequences(LookupQuery::BySequenceHash {
+                        residues: chain_residues,
+                        limit: NonZeroU32::MIN,
+                    })
+                    .ok()
+                    .and_then(|mut recs| recs.pop().map(|r| r.seq_id))
+            });
+        let Some(sid) = exact_sid else {
+            return (SignalPeptideOverride::Predicted, None);
+        };
+        let view = self.reader().index_view();
+        let Some(soa) = view.soa_biophys() else {
+            return (SignalPeptideOverride::Predicted, None);
+        };
+        let raw = soa.raw_seq_biophys(sid.get() as usize);
+        let sp_flag = unpack_topology_sp(raw.topology_q);
+        let stored_tm = unpack_topology_tm(raw.topology_q);
+        (
+            SignalPeptideOverride::curated_flag(sp_flag),
+            (stored_tm < TOPOLOGY_TM_SENTINEL).then_some(stored_tm),
+        )
+    }
+
+    fn build_fresh_chain_spine(
+        self,
+        chain: &ParsedFastaChain,
+        target_cid: Option<ClusterId>,
+        top_cluster_hit: Option<&TransitiveClusterHit>,
+        structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
+    ) -> PrecomputedChainSpine {
+        let pre_resolved_3d = self
+            .resolve_chain_precomputed_3d(&chain.header, &chain.residues, target_cid)
+            .map(std::sync::Arc::new);
+        let chain_slice = chain.as_polypeptide_slice();
+        let (sp_override, curated_stored_tm) =
+            self.resolve_chain_curated_sp_context(&chain.residues, top_cluster_hit);
+        let mut core = PrecomputedChainSpineCore::build_with_sp(
+            chain_slice,
+            pre_resolved_3d.as_deref(),
+            sp_override,
+            curated_stored_tm,
+        );
+        let holo = self.resolve_validated_chain_holo_cofactors(
+            &chain.residues,
+            pre_resolved_3d.as_deref(),
+            structural_hits,
+        );
+        if !holo.propagated_metal_cys_construct_indices.is_empty()
+            && let Some(ref proj) = core.projection
+        {
+            for &q_idx in &holo.propagated_metal_cys_construct_indices {
+                if let Some(a_idx) = proj.construct_to_atom.get(q_idx).copied().flatten()
+                    && let Some(slot) = core.motif_metal_ligand_mask.get_mut(a_idx)
+                {
+                    *slot = true;
+                }
+            }
+        }
+        let matched_motifs = scan_sequence_motifs_with_projected_3di(
+            chain_slice,
+            pre_resolved_3d.as_deref(),
+            core.projection.as_ref(),
+        );
+        PrecomputedChainSpine {
+            matched_motifs,
+            pre_resolved_3d,
+            core,
+            quaternary_interface_mask: vec![false; chain.residues.len()],
+            interchain_3d_mask: Vec::new(),
+            cofactor_pocket_mask: holo.cofactor_pocket_mask,
+            verified_3d_cofactors: holo.verified_cofactors,
+        }
+    }
+
     pub(crate) fn precompute_chain_spines(
         self,
         asm_input: &AssemblyInterfaceMaskInput<'_>,
@@ -138,45 +240,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 } => record_unpinned_for_rep,
             };
 
-            let pre_resolved_3d = self
-                .resolve_chain_precomputed_3d(&chain.header, &chain.residues, target_cid)
-                .map(std::sync::Arc::new);
-            let chain_slice = chain.as_polypeptide_slice();
-            let mut core =
-                PrecomputedChainSpineCore::build(chain_slice, pre_resolved_3d.as_deref());
-            let holo = self.resolve_validated_chain_holo_cofactors(
-                &chain.residues,
-                pre_resolved_3d.as_deref(),
+            let spine = self.build_fresh_chain_spine(
+                chain,
+                target_cid,
+                primary_clusters.hits_for_chain(idx).first(),
                 asm_input.per_chain_hits.hits_for_chain(idx),
             );
-            // If `pdb100` holo propagation verified a structural transition metal or Fe-S cluster
-            // on an apo primary model (e.g., AFDB C4 Zn-finger), mark its coordinated `Cys` atoms
-            // in `core.motif_metal_ligand_mask` for binary non-titratable Cys masking.
-            if !holo.propagated_metal_cys_construct_indices.is_empty()
-                && let Some(ref proj) = core.projection
-            {
-                for &q_idx in &holo.propagated_metal_cys_construct_indices {
-                    if let Some(a_idx) = proj.construct_to_atom.get(q_idx).copied().flatten()
-                        && let Some(slot) = core.motif_metal_ligand_mask.get_mut(a_idx)
-                    {
-                        *slot = true;
-                    }
-                }
-            }
-            let matched_motifs = scan_sequence_motifs_with_projected_3di(
-                chain_slice,
-                pre_resolved_3d.as_deref(),
-                core.projection.as_ref(),
-            );
-            spines.push(PrecomputedChainSpine {
-                matched_motifs,
-                pre_resolved_3d,
-                core,
-                quaternary_interface_mask: vec![false; chain.residues.len()],
-                interchain_3d_mask: Vec::new(),
-                cofactor_pocket_mask: holo.cofactor_pocket_mask,
-                verified_3d_cofactors: holo.verified_cofactors,
-            });
+            spines.push(spine);
             if let Some(rep_idx) = record_unpinned_for_rep {
                 reuse_cache.record_unpinned_donor(rep_idx, idx);
             }
@@ -398,24 +468,32 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             bio.tm_helices = 0;
             return (crop, true);
         }
-        let tm_count = crop
-            .topology_spans
-            .iter()
-            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-            .count();
-        bio.tm_helices = u8::try_from(tm_count).unwrap_or(u8::MAX);
+        if let Some(stored_tm) = spine.core.curated_stored_tm_helices
+            && bio.has_signal_peptide
+            && crop.signal_peptide_cleavage_pos.is_none()
+        {
+            bio.tm_helices = stored_tm;
+        } else {
+            let tm_count = crop
+                .topology_spans
+                .iter()
+                .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+                .count();
+            bio.tm_helices = u8::try_from(tm_count).unwrap_or(u8::MAX);
+        }
         if let Some(tm_span) = single_non_signal_tm_span(&crop)
             && !bio.has_signal_peptide
-            && bio.max_hydro_19 < 2.20
+            && crop.primary_tm_peak_score().is_some_and(|s| s < 2.50)
             && self.is_single_internal_tm_refuted_by_homologs(
                 construct_slice.residues(),
                 tm_span,
                 top_hit,
             )
         {
-            crop = pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(
+            crop = compute_soluble_core_crop_ignoring_tm_with_sp(
                 construct_slice,
                 &spine.core.anchors,
+                spine.core.sp_override,
             );
             bio.tm_helices = 0;
             return (crop, true);
@@ -436,10 +514,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let Some(hit) = top_hit.filter(|h| h.pct_id_aligned >= 35 && h.cov_query >= 70) else {
             return false;
         };
-        let range = self
-            .reader()
-            .index_view()
-            .cluster_seq_id_range(hit.cluster_id);
+        let curated_sp = self.reader().has_curated_signal_peptide();
+        let view = self.reader().index_view();
+        let soa_opt = view.soa_biophys();
+        let range = view.cluster_seq_id_range(hit.cluster_id);
         let mut cluster_cache = None;
         let mut scratch = Vec::new();
         let mut decoded = 0usize;
@@ -457,13 +535,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             decoded += 1;
-            let termini = self.reader().seq_termini_at(sid);
-            if BiophysicsSummaryDto::from_polypeptide(
-                pvault_core::types::PolypeptideSlice::with_termini(&scratch, termini),
-            )
-            .tm_helices
-                == 0
-            {
+            let tm_helices = if curated_sp && let Some(ref soa) = soa_opt {
+                let raw = soa.raw_seq_biophys(raw_sid as usize);
+                let stored_tm = unpack_topology_tm(raw.topology_q);
+                if stored_tm < TOPOLOGY_TM_SENTINEL {
+                    stored_tm
+                } else {
+                    let termini = self.reader().seq_termini_at(sid);
+                    count_tm_helices_19_with_sp(
+                        PolypeptideSlice::with_termini(&scratch, termini),
+                        SignalPeptideOverride::curated_flag(unpack_topology_sp(raw.topology_q)),
+                    )
+                }
+            } else {
+                let termini = self.reader().seq_termini_at(sid);
+                count_tm_helices_19_with_sp(
+                    PolypeptideSlice::with_termini(&scratch, termini),
+                    SignalPeptideOverride::Predicted,
+                )
+            };
+            if tm_helices == 0 {
                 zero_tm += 1;
             }
             if decoded >= 8 {

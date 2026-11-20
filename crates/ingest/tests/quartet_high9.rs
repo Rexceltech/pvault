@@ -788,24 +788,22 @@ fn test_unified_oversize_skip_policy_and_65535_boundary_bijection() {
 }
 
 fn build_signal_peptide_orphan_header_fixture() -> SyntheticFixture {
-    // Hydrophobic signal peptide (1..=23: MKKLLLLLLLLLLLLLLLLLAQA) + soluble hydrophilic body
-    let sp_prefix = b"MKKLLLLLLLLLLLLLLLLLAQA";
+    // Hydrophobic cleavable signal peptide (1..=22: MKKLLLLLLLLLLLLLLVSAQA) + soluble hydrophilic body
+    let sp_prefix = b"MKKLLLLLLLLLLLLLLVSAQA";
     let make_sp_seq = |body_len: usize| -> Vec<u8> {
         let mut s = sp_prefix.to_vec();
         s.extend(std::iter::repeat_n(b'D', body_len / 2));
         s.extend(std::iter::repeat_n(b'K', body_len - body_len / 2));
         s
     };
-    let c0 = make_sp_seq(87); // 110 aa total
-    let mut m0_ranged = make_sp_seq(107); // 130 aa total, aligned at 10..=119
-    m0_ranged[10..120].copy_from_slice(&c0);
-    let m0_intact = m0_ranged.clone(); // Identical AA sequence, intact N-terminus!
+    let m0_intact = make_sp_seq(108); // 130 aa total, intact N-terminus SP at 1..=22!
+    let m0_ranged = m0_intact.clone(); // Identical AA sequence, ranged header /15-144!
+    let c0 = m0_intact[10..120].to_vec(); // 110 aa internal slice matching aligned 10..=119
 
-    let c1_ranged = make_sp_seq(87); // 110 aa total
-    let mut m1_frag = make_sp_seq(97); // 120 aa total, aligned at 5..=114
-    m1_frag[5..115].copy_from_slice(&c1_ranged);
+    let m1_frag = make_sp_seq(98); // 120 aa total
+    let c1_ranged = m1_frag[5..115].to_vec(); // 110 aa internal slice matching aligned 5..=114
 
-    let c2_intact = make_sp_seq(87);
+    let c2_intact = make_sp_seq(88); // 110 aa total, intact N-terminus SP!
 
     let records = vec![
         SyntheticSeqRecord::hdr(

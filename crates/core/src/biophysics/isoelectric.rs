@@ -626,6 +626,18 @@ impl RawSeqBiophys {
     /// runs von Heijne `signal_peptide_cleavage_pos` excision **iff** `slice.termini().has_intact_n_term()`.
     #[must_use]
     pub fn from_polypeptide(slice: crate::types::PolypeptideSlice<'_>) -> Self {
+        Self::from_polypeptide_with_sp_override(slice, super::SignalPeptideOverride::Predicted)
+    }
+
+    /// Computes the 14-byte [`RawSeqBiophys`] record from a [`crate::types::PolypeptideSlice`]
+    /// honoring an explicit [`super::SignalPeptideOverride`] (used by curated Swiss-Prot `FT SIGNAL`
+    /// ingestion). Evaluates Hessa et al. (2007) $\Delta G_{\text{app}}$ TM helices directly without
+    /// coupling to the Kyte-Doolittle `max_hydro_19 >= 1.60` heuristic.
+    #[must_use]
+    pub fn from_polypeptide_with_sp_override(
+        slice: crate::types::PolypeptideSlice<'_>,
+        sp_override: super::SignalPeptideOverride,
+    ) -> Self {
         let residues = slice.residues();
         let (comp, canon_len, max_hydro_19) = scan_composition_and_hydro_w19(residues);
         let total_len = canon_len + u32::from(comp.non_canonical);
@@ -634,20 +646,7 @@ impl RawSeqBiophys {
         let trp_tyr = u8::try_from(comp.trp_tyr_count()).unwrap_or(255);
         let (gravy, entropy_bits, a280) =
             comp.gravy_entropy_and_a280_with_totals(canon_len, total_len);
-        let sp_end = super::signal_peptide_cleavage_pos(slice).unwrap_or(0);
-        let mature = &residues[usize::from(sp_end)..];
-        let tm_helices = if max_hydro_19 >= 1.60 {
-            super::count_tm_helices_19_from_slice(mature)
-        } else {
-            0
-        };
-        let coiled_coils = super::count_coiled_coils_28(residues);
-        let longest_idr_u16 = super::longest_idr_seg20_from_slice(mature);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "clamped to <= 255 (TOPOLOGY_IDR_SENTINEL) before converting to u8"
-        )]
-        let longest_idr = longest_idr_u16.min(u16::from(crate::types::TOPOLOGY_IDR_SENTINEL)) as u8;
+        let topo = super::eval_construct_topology_residues_with_sp(slice, sp_override);
 
         Self {
             pi_q: quantize_pi_q_with_total(&comp, total_len),
@@ -670,8 +669,8 @@ impl RawSeqBiophys {
             ),
             a280_q: quantize_u8_sign_preserving(a280, 50.0, 255),
             max_hydro_19_q: quantize_i8_sign_preserving(max_hydro_19, 25.0),
-            topology_q: crate::types::pack_topology_q(tm_helices, coiled_coils, sp_end > 0),
-            longest_idr,
+            topology_q: topo.pack_topology_q(),
+            longest_idr: topo.pack_longest_idr_q(),
         }
     }
 }

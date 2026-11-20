@@ -390,10 +390,18 @@ ATOM 13 C CA . SER A 3 ? 18.248 9.584 -4.743 20.00 1
 ATOM 14 C C . SER A 3 ? 17.212 8.818 -3.922 20.00 1
 ATOM 15 C CB . SER A 3 ? 19.255 8.643 -5.420 20.00 1
 ATOM 16 O O . SER A 3 ? 17.549 8.067 -3.012 20.00 1
-HETATM 17 ZN ZN . ZN A 101 ? 20.000 14.000 -9.200 25.00 1
-HETATM 18 O O1G . ATP A 102 ? 19.255 8.643 -8.000 25.00 1
-HETATM 19 O O . HOH A 201 ? 21.336 14.934 -2.298 30.00 1
-HETATM 20 S S . SO4 A 202 ? 19.060 12.506 -0.402 30.00 1
+ATOM 17 N N . CYS A 4 ? 17.800 15.000 -8.500 20.00 1
+ATOM 18 C CA . CYS A 4 ? 17.000 14.500 -9.600 20.00 1
+ATOM 19 C C . CYS A 4 ? 16.000 15.500 -10.200 20.00 1
+ATOM 20 S SG . CYS A 4 ? 18.000 14.000 -9.200 20.00 1
+ATOM 21 N N . HIS A 5 ? 22.000 15.500 -8.500 20.00 1
+ATOM 22 C CA . HIS A 5 ? 23.000 15.000 -9.600 20.00 1
+ATOM 23 C C . HIS A 5 ? 24.000 16.000 -10.200 20.00 1
+ATOM 24 N NE2 . HIS A 5 ? 22.000 14.000 -9.200 20.00 1
+HETATM 25 ZN ZN . ZN A 101 ? 20.000 14.000 -9.200 25.00 1
+HETATM 26 O O1G . ATP A 102 ? 19.255 8.643 -8.000 25.00 1
+HETATM 27 O O . HOH A 201 ? 21.336 14.934 -2.298 30.00 1
+HETATM 28 S S . SO4 A 202 ? 19.060 12.506 -0.402 30.00 1
 ";
     let chains = parse_structure_bytes(sample_cif, Some("1znf.cif")).unwrap();
     assert_eq!(chains.len(), 1);
@@ -407,8 +415,8 @@ HETATM 20 S S . SO4 A 202 ? 19.060 12.506 -0.402 30.00 1
             CofactorCode::from_ascii_trimmed("ZN").unwrap(),
         ]
     );
-    // CYS (pos 0, via SG at -7.0 within 2.2 Å of ZN at -9.2) and SER (pos 2, within 3.0 Å of ATP)
-    assert_eq!(c.cofactor_contact_positions, vec![0, 2]);
+    // CYS 1 / CYS 4 / HIS 5 coordinate ZN within 2.2 Å; SER 3 contacts ATP within 3.0 Å
+    assert_eq!(c.cofactor_contact_positions, vec![0, 2, 3, 4]);
 }
 
 #[test]
@@ -1024,4 +1032,241 @@ ATOM 6 C C . GLY A 2 ? 5.5 2.7 0.0 15.0 A 1
     assert_eq!(nuc_chains.len(), 1);
     assert!(!nuc_chains[0].assembly1.has_assembly1_meta);
     assert_eq!(nuc_chains[0].assembly1.assembly1_total_chains, 0);
+}
+
+#[test]
+fn test_metal_coordination_valence_28a_and_biolip2_filter() {
+    // 1. Tetrahedral ZN (3 Cys SG within 2.3 A) KEPT; surface ZN (1 Asp OD1 within 2.3 A) REJECTED;
+    //    catalytic MG (1 Asp OD1 + 2 ATP O within 2.2 A) KEPT; surface CA (2 Asp OD within 2.3 A, no co-ligand) REJECTED;
+    //    artifact NAG/IMD stripped while 2ME/ATP kept!
+    let cif = br"data_1VAL
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . CYS A 1 ? 0.0 0.0 0.0 10.0 A 1
+ATOM 2 C CA . CYS A 1 ? 1.4 0.0 0.0 10.0 A 1
+ATOM 3 C C . CYS A 1 ? 2.0 1.4 0.0 10.0 A 1
+ATOM 4 S SG . CYS A 1 ? 2.0 0.0 0.0 10.0 A 1
+ATOM 5 N N . CYS A 2 ? 3.3 1.5 0.0 10.0 A 1
+ATOM 6 C CA . CYS A 2 ? 4.0 2.8 0.0 10.0 A 1
+ATOM 7 C C . CYS A 2 ? 5.5 2.7 0.0 10.0 A 1
+ATOM 8 S SG . CYS A 2 ? 0.0 2.0 0.0 10.0 A 1
+ATOM 9 N N . CYS A 3 ? 6.5 2.7 0.0 10.0 A 1
+ATOM 10 C CA . CYS A 3 ? 7.5 3.7 0.0 10.0 A 1
+ATOM 11 C C . CYS A 3 ? 8.9 3.7 0.0 10.0 A 1
+ATOM 12 S SG . CYS A 3 ? 0.0 0.0 2.0 10.0 A 1
+ATOM 13 N N . ASP A 4 ? 20.0 0.0 0.0 10.0 A 1
+ATOM 14 C CA . ASP A 4 ? 21.4 0.0 0.0 10.0 A 1
+ATOM 15 C C . ASP A 4 ? 22.0 1.4 0.0 10.0 A 1
+ATOM 16 O OD1 . ASP A 4 ? 20.0 2.0 0.0 10.0 A 1
+ATOM 17 N N . ASP A 5 ? 40.0 0.0 0.0 10.0 A 1
+ATOM 18 C CA . ASP A 5 ? 41.4 0.0 0.0 10.0 A 1
+ATOM 19 C C . ASP A 5 ? 42.0 1.4 0.0 10.0 A 1
+ATOM 20 O OD1 . ASP A 5 ? 40.0 2.0 0.0 10.0 A 1
+ATOM 21 O OD2 . ASP A 5 ? 42.0 2.0 0.0 10.0 A 1
+ATOM 22 N N . ASP A 6 ? 60.0 0.0 0.0 10.0 A 1
+ATOM 23 C CA . ASP A 6 ? 61.4 0.0 0.0 10.0 A 1
+ATOM 24 C C . ASP A 6 ? 62.0 1.4 0.0 10.0 A 1
+ATOM 25 O OD1 . ASP A 6 ? 60.0 2.0 0.0 10.0 A 1
+HETATM 26 ZN ZN . ZN B 101 ? 0.0 0.0 0.0 10.0 B 1
+HETATM 27 ZN ZN . ZN B 102 ? 60.0 4.0 0.0 10.0 B 1
+HETATM 28 MG MG . MG B 103 ? 20.0 4.0 0.0 10.0 B 1
+HETATM 29 O O1G . ATP B 104 ? 20.0 6.0 0.0 10.0 B 1
+HETATM 30 O O2B . ATP B 104 ? 22.0 4.0 0.0 10.0 B 1
+HETATM 31 CA CA . CA B 105 ? 41.0 3.5 0.0 10.0 B 1
+HETATM 32 C C1 . NAG B 106 ? 2.0 0.5 0.0 10.0 B 1
+HETATM 33 N N1 . IMD B 107 ? 2.0 0.5 0.0 10.0 B 1
+HETATM 34 S S1 . 2ME B 108 ? 2.0 0.5 0.0 10.0 B 1
+";
+    let chains = parse_mmcif_bytes(cif, Some("1val.cif")).expect("parse");
+    assert_eq!(chains.len(), 1);
+    let codes: Vec<&str> = chains[0]
+        .bound_cofactors
+        .iter()
+        .map(pvault_core::types::CofactorCode::as_str)
+        .collect();
+    assert!(
+        codes.contains(&"ZN"),
+        "3-Cys tetrahedral ZN must be kept: {codes:?}"
+    );
+    assert!(
+        codes.contains(&"MG"),
+        "ATP-coordinated catalytic MG must be kept: {codes:?}"
+    );
+    assert!(codes.contains(&"ATP"), "ATP must be kept: {codes:?}");
+    assert!(codes.contains(&"2ME"), "2ME must be preserved: {codes:?}");
+    assert!(
+        !codes.contains(&"CA"),
+        "2-contact surface crystal CA without co-ligand must be rejected: {codes:?}"
+    );
+    assert!(
+        !codes.contains(&"NAG"),
+        "BioLiP2 artifact NAG must be stripped: {codes:?}"
+    );
+    assert!(
+        !codes.contains(&"IMD"),
+        "BioLiP2 artifact IMD must be stripped: {codes:?}"
+    );
+    assert!(
+        !chains[0].cofactor_contact_positions.contains(&5),
+        "Residue 6 (idx 5) touching only 1-contact surface ZN 102 must NOT be marked as cofactor contact: {:?}",
+        chains[0].cofactor_contact_positions
+    );
+    assert!(
+        !chains[0].cofactor_contact_positions.contains(&4),
+        "Residue 5 (idx 4) touching only surface CA 105 must NOT be marked as cofactor contact: {:?}",
+        chains[0].cofactor_contact_positions
+    );
+}
+
+#[test]
+fn test_entry_wide_interchain_zn_interface_and_afdb_v6_isoforms_and_seqres() {
+    // 1. Entry-wide Model-1 inter-chain interface ZN: 2 Cys on chain A + 2 His on chain B within 2.3 A -> KEPT!
+    let inter_cif = br"data_1INT
+_entity_poly.entity_id 1
+_entity_poly.pdbx_strand_id A,B
+_entity_poly.pdbx_seq_one_letter_code_can AAAAAAAAAAAAAAAAAAAACCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . CYS A 21 ? 0.0 0.0 0.0 10.0 A 1
+ATOM 2 C CA . CYS A 21 ? 1.4 0.0 0.0 10.0 A 1
+ATOM 3 C C . CYS A 21 ? 2.0 1.4 0.0 10.0 A 1
+ATOM 4 S SG . CYS A 21 ? 2.0 0.0 0.0 10.0 A 1
+ATOM 5 N N . CYS A 22 ? 3.3 1.5 0.0 10.0 A 1
+ATOM 6 C CA . CYS A 22 ? 4.0 2.8 0.0 10.0 A 1
+ATOM 7 C C . CYS A 22 ? 5.5 2.7 0.0 10.0 A 1
+ATOM 8 S SG . CYS A 22 ? -2.0 0.0 0.0 10.0 A 1
+ATOM 9 N N . HIS B 21 ? 0.0 5.0 0.0 10.0 B 1
+ATOM 10 C CA . HIS B 21 ? 1.4 5.0 0.0 10.0 B 1
+ATOM 11 C C . HIS B 21 ? 2.0 6.4 0.0 10.0 B 1
+ATOM 12 N NE2 . HIS B 21 ? 0.0 2.0 0.0 10.0 B 1
+ATOM 13 N N . HIS B 22 ? 3.3 6.5 0.0 10.0 B 1
+ATOM 14 C CA . HIS B 22 ? 4.0 7.8 0.0 10.0 B 1
+ATOM 15 C C . HIS B 22 ? 5.5 7.7 0.0 10.0 B 1
+ATOM 16 N NE2 . HIS B 22 ? 0.0 -2.0 0.0 10.0 B 1
+HETATM 17 ZN ZN . ZN C 201 ? 0.0 0.0 0.0 10.0 C 1
+";
+    let chains = parse_mmcif_bytes(inter_cif, Some("1int.cif")).expect("parse");
+    assert_eq!(chains.len(), 2);
+    assert!(
+        chains[0].bound_cofactors.iter().any(|c| c.as_str() == "ZN"),
+        "Inter-chain ZN (2 Cys A + 2 His B) must pass entry-wide valence on chain A"
+    );
+    assert!(
+        chains[1].bound_cofactors.iter().any(|c| c.as_str() == "ZN"),
+        "Inter-chain ZN (2 Cys A + 2 His B) must pass entry-wide valence on chain B"
+    );
+    // mmCIF seqres_n_lead = label_seq_id(21) - 1 = 20, full_chain_len = 50
+    assert_eq!(chains[0].full_chain_len, 50);
+    assert_eq!(chains[0].seqres_n_lead, 20);
+}
+
+#[test]
+fn test_afdb_v6_isoforms_and_legacy_pdb_seqres() {
+    // 1. AFDB v6 reviewed isoform parsing & non-collision with bare canonical P08644
+    assert_eq!(
+        parse_alphafold_identifier("AF-P08644-2-F1-model_v6.cif.gz"),
+        Some(("P08644-2", AlphaFoldFragmentId::CANONICAL_F1))
+    );
+    assert_eq!(
+        parse_alphafold_identifier("AF-P08644-2-F2-model_v6.cif.gz"),
+        Some(("P08644-2", AlphaFoldFragmentId::new(2).unwrap()))
+    );
+    for bad in [
+        "AF-P08644--F1-model_v6",
+        "AF-P08644-0-F1-model_v6",
+        "AF-P08644-abc-F1-model_v6",
+        "AF-P08644-2-3-F1-model_v6",
+        "AF--2-F1-model_v6",
+    ] {
+        assert_eq!(
+            parse_alphafold_identifier(bad),
+            None,
+            "malformed AFDB isoform '{bad}' must be rejected"
+        );
+    }
+    let afdb_iso_cif = br"data_AF-P08644-2-F1
+_struct_ref.db_name UNP
+_struct_ref.db_code TEST_HUMAN
+_struct_ref.pdbx_db_accession P08644
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ALA A 1 ? 0.0 0.0 0.0 95.0 A 1
+ATOM 2 C CA . ALA A 1 ? 1.4 0.0 0.0 95.0 A 1
+ATOM 3 C C . ALA A 1 ? 2.0 1.4 0.0 95.0 A 1
+ATOM 4 N N . GLY A 2 ? 3.3 1.5 0.0 95.0 A 1
+ATOM 5 C CA . GLY A 2 ? 4.0 2.8 0.0 95.0 A 1
+ATOM 6 C C . GLY A 2 ? 5.5 2.7 0.0 95.0 A 1
+";
+    let iso_chains = parse_mmcif_bytes(afdb_iso_cif, Some("AF-P08644-2-F1-model_v6.cif.gz"))
+        .expect("parse isoform");
+    assert_eq!(iso_chains[0].primary_accession, "P08644-2");
+    assert_eq!(
+        iso_chains[0].secondary_entry_code, None,
+        "Isoform entry must NOT claim canonical TEST_HUMAN / P08644 secondary code"
+    );
+
+    // 3. Legacy .pdb SEQRES unique prefix match -> seqres_n_lead = 3; absent SEQRES -> fail closed to 0
+    let pdb_with_seqres = concat!(
+        "SEQRES   1 A    8  GLY SER HIS MET ALA CYS ASP GLU\n",
+        "ATOM      1  N   MET A 104       0.000   0.000   0.000  1.00 20.00           N\n",
+        "ATOM      2  CA  MET A 104       1.450   0.000   0.000  1.00 20.00           C\n",
+        "ATOM      3  C   MET A 104       2.000   1.400   0.000  1.00 20.00           C\n",
+        "ATOM      4  N   ALA A 105       3.300   1.500   0.000  1.00 20.00           N\n",
+        "ATOM      5  CA  ALA A 105       4.000   2.800   0.000  1.00 20.00           C\n",
+        "ATOM      6  C   ALA A 105       5.500   2.700   0.000  1.00 20.00           C\n",
+        "ATOM      7  N   CYS A 106       6.500   2.700   0.000  1.00 20.00           N\n",
+        "ATOM      8  CA  CYS A 106       7.500   3.700   0.000  1.00 20.00           C\n",
+        "ATOM      9  C   CYS A 106       8.900   3.700   0.000  1.00 20.00           C\n",
+    );
+    let pdb_chains = parse_pdb_bytes(pdb_with_seqres.as_bytes(), Some("1seq.pdb")).expect("pdb");
+    assert_eq!(pdb_chains[0].full_chain_len, 8);
+    assert_eq!(pdb_chains[0].seqres_n_lead, 3);
+
+    let pdb_no_seqres = pdb_with_seqres.split_once('\n').unwrap().1;
+    let pdb_no_sr_chains =
+        parse_pdb_bytes(pdb_no_seqres.as_bytes(), Some("1nos.pdb")).expect("pdb");
+    assert_eq!(pdb_no_sr_chains[0].full_chain_len, 0);
+    assert_eq!(pdb_no_sr_chains[0].seqres_n_lead, 0);
 }

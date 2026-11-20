@@ -7,7 +7,9 @@ use super::super::developability::{
     ConstructCompartmentIntent, MIN_MATURE_CORE_LEN, mark_coiled_coil_heptad_core_mask,
 };
 use super::aa_composition::AaComposition;
-use super::topology::{signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_raw};
+use super::topology::{
+    SignalPeptideOverride, resolve_signal_peptide_residues, signal_peptide_cleavage_pos_raw,
+};
 use super::topology_spans::{
     CoiledCoilOligomerState, MatureChainIdrScanCtx, ResidueSpan1Based, TopologySpanDto,
     TopologySpanKind, append_coiled_coil_topology_spans, append_idr_propensity_topology_spans,
@@ -161,6 +163,22 @@ impl SolubleCoreCropDto {
                     .then_with(|| b.span.start().cmp(&a.span.start()))
             })
             .map(|s| s.span)
+    }
+
+    /// Returns the insertion stability (`peak_score = -DeltaG_app` in kcal/mol, higher = stronger
+    /// membrane insertion) of the primary `TransmembraneHelix` span when present.
+    #[inline]
+    #[must_use]
+    pub fn primary_tm_peak_score(&self) -> Option<f32> {
+        self.topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+            .max_by(|a, b| {
+                a.peak_score
+                    .total_cmp(&b.peak_score)
+                    .then_with(|| b.span.start().cmp(&a.span.start()))
+            })
+            .map(|s| s.peak_score)
     }
 
     /// Returns the 1-based closed [`ConstructSpan1`] of the longest `LowComplexityIdr`
@@ -815,6 +833,7 @@ fn resolve_cassette_signal_peptide(
     core_start_1based: u16,
     outer_sp: Option<u16>,
     has_intact_n_term: bool,
+    sp_override: SignalPeptideOverride,
 ) -> (Option<u16>, Option<ResidueSpan1Based>, usize) {
     if let Some(sp_outer) = outer_sp {
         let mature_rel = usize::from(sp_outer)
@@ -825,6 +844,15 @@ fn resolve_cassette_signal_peptide(
             Some(ResidueSpan1Based::new(1, sp_outer)),
             mature_rel,
         );
+    }
+    if matches!(
+        sp_override,
+        SignalPeptideOverride::Curated {
+            has_signal_peptide: false,
+            ..
+        }
+    ) {
+        return (None, None, 0);
     }
     if has_intact_n_term
         && core_s0 > 0
@@ -846,12 +874,9 @@ fn resolve_cassette_signal_peptide(
 )]
 fn evaluate_cassette_core_topology(
     core_slice: &[Residue],
-    core_s0: usize,
-    outer_sp: Option<u16>,
-    has_intact_n_term: bool,
-    explicit_anchors: &[ProtectedCoreAnchor],
-    tm_policy: TmSpanPolicy,
+    params: &CassetteCropParams<'_>,
 ) -> CassetteTopologyEvaluation {
+    let core_s0 = params.core_s0;
     let core_offset_u16 = core_s0 as u16;
     let core_len_u16 = core_slice.len() as u16;
     let core_bounds = ResidueSpan1Based::new(core_offset_u16 + 1, core_offset_u16 + core_len_u16);
@@ -859,8 +884,9 @@ fn evaluate_cassette_core_topology(
         core_slice,
         core_s0,
         core_bounds.start_pos,
-        outer_sp,
-        has_intact_n_term,
+        params.outer_sp,
+        params.slice.termini().has_intact_n_term(),
+        params.sp_override,
     );
     let sp_end = sp_cleave.unwrap_or(0);
 
@@ -878,7 +904,7 @@ fn evaluate_cassette_core_topology(
     }
 
     let mut core_spans: Vec<TopologySpanDto> = Vec::new();
-    if tm_policy == TmSpanPolicy::IncludePredictedTm {
+    if params.tm_policy == TmSpanPolicy::IncludePredictedTm {
         append_tm_topology_spans(core_slice, mature_start_rel, core_len_u16, &mut core_spans);
     }
     append_coiled_coil_topology_spans(core_slice, core_len_u16, &mut core_spans);
@@ -891,7 +917,7 @@ fn evaluate_cassette_core_topology(
     }
 
     let soluble_anchors =
-        filter_soluble_core_anchors(explicit_anchors, &spans, sp_end, core_bounds);
+        filter_soluble_core_anchors(params.explicit_anchors, &spans, sp_end, core_bounds);
     let metal_exclusions: Vec<ResidueSpan1Based> = soluble_anchors
         .iter()
         .filter(|a| a.kind == CoreAnchorKind::MetalCluster)
@@ -933,6 +959,7 @@ struct CassetteCropParams<'a> {
     core_s0: usize,
     core_e0: usize,
     outer_sp: Option<u16>,
+    sp_override: SignalPeptideOverride,
     pi: f32,
     isoelectric_risk: IsoelectricRiskTier,
     explicit_anchors: &'a [ProtectedCoreAnchor],
@@ -989,14 +1016,7 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
     let core_offset_u16 = params.core_s0 as u16;
     let core_len_u16 = core_slice.len() as u16;
     let core_bounds = ResidueSpan1Based::new(core_offset_u16 + 1, core_offset_u16 + core_len_u16);
-    let eval = evaluate_cassette_core_topology(
-        core_slice,
-        params.core_s0,
-        params.outer_sp,
-        params.slice.termini().has_intact_n_term(),
-        params.explicit_anchors,
-        params.tm_policy,
-    );
+    let eval = evaluate_cassette_core_topology(core_slice, params);
 
     let mut state =
         CoreCropWindowState::new(&eval.topology_spans, &eval.soluble_anchors, core_bounds);
@@ -1072,7 +1092,27 @@ pub fn compute_soluble_core_crop_with_anchors(
     slice: crate::types::PolypeptideSlice<'_>,
     explicit_anchors: &[ProtectedCoreAnchor],
 ) -> SolubleCoreCropDto {
-    compute_soluble_core_crop_impl(slice, explicit_anchors, TmSpanPolicy::IncludePredictedTm)
+    compute_soluble_core_crop_with_anchors_and_sp(
+        slice,
+        explicit_anchors,
+        SignalPeptideOverride::Predicted,
+    )
+}
+
+/// Computes the deterministic 1-click soluble folded-core crop with explicit structural core
+/// anchors and an explicit [`SignalPeptideOverride`] (`INV-SP-CURATED-HYDRATION-PARITY`).
+#[must_use]
+pub fn compute_soluble_core_crop_with_anchors_and_sp(
+    slice: crate::types::PolypeptideSlice<'_>,
+    explicit_anchors: &[ProtectedCoreAnchor],
+    sp_override: SignalPeptideOverride,
+) -> SolubleCoreCropDto {
+    compute_soluble_core_crop_impl(
+        slice,
+        explicit_anchors,
+        TmSpanPolicy::IncludePredictedTm,
+        sp_override,
+    )
 }
 
 /// Re-evaluates the canonical soluble folded-core crop (`recommended_span`),
@@ -1084,7 +1124,27 @@ pub fn compute_soluble_core_crop_ignoring_tm(
     slice: crate::types::PolypeptideSlice<'_>,
     explicit_anchors: &[ProtectedCoreAnchor],
 ) -> SolubleCoreCropDto {
-    compute_soluble_core_crop_impl(slice, explicit_anchors, TmSpanPolicy::SuppressRefutedTm)
+    compute_soluble_core_crop_ignoring_tm_with_sp(
+        slice,
+        explicit_anchors,
+        SignalPeptideOverride::Predicted,
+    )
+}
+
+/// Re-evaluates the soluble folded-core crop ignoring refuted 1D TM spans while honoring an
+/// explicit [`SignalPeptideOverride`].
+#[must_use]
+pub fn compute_soluble_core_crop_ignoring_tm_with_sp(
+    slice: crate::types::PolypeptideSlice<'_>,
+    explicit_anchors: &[ProtectedCoreAnchor],
+    sp_override: SignalPeptideOverride,
+) -> SolubleCoreCropDto {
+    compute_soluble_core_crop_impl(
+        slice,
+        explicit_anchors,
+        TmSpanPolicy::SuppressRefutedTm,
+        sp_override,
+    )
 }
 
 #[expect(
@@ -1095,6 +1155,7 @@ fn compute_soluble_core_crop_impl(
     input_slice: crate::types::PolypeptideSlice<'_>,
     explicit_anchors: &[ProtectedCoreAnchor],
     tm_policy: TmSpanPolicy,
+    sp_override: SignalPeptideOverride,
 ) -> SolubleCoreCropDto {
     let seq_len_usize = input_slice.len().min(usize::from(u16::MAX));
     let slice = input_slice
@@ -1119,7 +1180,8 @@ fn compute_soluble_core_crop_impl(
     let comp = AaComposition::from_residues(residues);
     let pi = comp.isoelectric_point();
     let isoelectric_risk = IsoelectricRiskTier::from_pi(pi);
-    let sp_cleave = signal_peptide_cleavage_pos(slice);
+    let resolved_sp = resolve_signal_peptide_residues(slice, sp_override);
+    let sp_cleave = (resolved_sp.cleavage_end > 0).then_some(resolved_sp.cleavage_end);
     let cassette = scan_terminal_engineering_cassettes(residues, sp_cleave);
     let core_s0 = cassette.n_synthetic_end.min(seq_len_usize);
     let core_e0 = cassette.c_synthetic_start.min(seq_len_usize).max(core_s0);
@@ -1129,6 +1191,7 @@ fn compute_soluble_core_crop_impl(
             core_s0,
             core_e0,
             outer_sp: sp_cleave,
+            sp_override,
             pi,
             isoelectric_risk,
             explicit_anchors,
@@ -1235,8 +1298,14 @@ mod tests {
         let full: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
         let core_s0 = 250usize;
         let core_slice = &full[core_s0..];
-        let (sp_cleave, sp_span, mature_rel) =
-            resolve_cassette_signal_peptide(core_slice, core_s0, 251, None, true);
+        let (sp_cleave, sp_span, mature_rel) = resolve_cassette_signal_peptide(
+            core_slice,
+            core_s0,
+            251,
+            None,
+            true,
+            SignalPeptideOverride::Predicted,
+        );
         assert_eq!(sp_cleave, Some(266));
         assert_eq!(sp_span, Some(ResidueSpan1Based::new(251, 266)));
         assert_eq!(mature_rel, 16);
@@ -1246,6 +1315,7 @@ mod tests {
             core_s0,
             core_e0: full.len(),
             outer_sp: None,
+            sp_override: SignalPeptideOverride::Predicted,
             pi: 5.5,
             isoelectric_risk: IsoelectricRiskTier::Safe,
             explicit_anchors: &[],

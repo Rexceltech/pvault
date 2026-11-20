@@ -959,13 +959,14 @@ fn test_plan_review_adversarial_counterexamples_soundness() {
     assert!(pat_u.is_match(slice_u));
     assert_eq!(RawSeqBiophys::from_polypeptide(slice_u).topology_q, 0);
 
-    // 2. Post-34 optional slot counterexample: `M-K-A(32)-R(0,1)-I(18)` has rem_min = 18 < 19 -> NOT MatureTm
-    let pat_sp_opt = PrositePattern::compile("M-K-A(32)-R(0,1)-I(18)").expect("compile");
+    // 2. Post-SP_SCAN_WINDOW (48) soundness: under SP_SCAN_WINDOW = 48, `M-K-A(32)-L(19)`
+    // only skips 34 < 48 mandatory positions, so a predicted SP ending at pos 48 can overlap L(19).
+    // Therefore it MUST imply `SignalPeptideOrTm` and MUST NOT imply `MatureTm`.
+    let pat_sp_opt = PrositePattern::compile("M-K-A(32)-R(0,1)-L(18)").expect("compile");
     assert!(!pat_sp_opt.composition_bounds().implies_mature_tm());
-    // Whereas `M-K-A(32)-I(19)` has rem_min = 19 and 19-slot sum = 855 >= 304 -> MatureTm
-    let pat_mature = PrositePattern::compile("M-K-A(32)-I(19)").expect("compile");
-    assert!(pat_mature.composition_bounds().implies_mature_tm());
-    assert!(pat_mature.composition_bounds().implies_sp_or_tm());
+    let pat_pre48 = PrositePattern::compile("M-K-A(32)-L(19)").expect("compile");
+    assert!(!pat_pre48.composition_bounds().implies_mature_tm());
+    assert!(pat_pre48.composition_bounds().implies_sp_or_tm());
 
     // 3. Spacer-bridged hydropathy: `[LIVMF](8)-x(1,2)-[LIVMF](8)` bridges across `x(1,2)` -> positive hydro_19!
     let pat_bridged = PrositePattern::compile("[LIVMF](8)-x(1,2)-[LIVMF](8)").expect("compile");

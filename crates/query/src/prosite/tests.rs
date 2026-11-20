@@ -199,22 +199,22 @@ fn test_optimizer_two_sided_electrostatic_and_topology_motif_pruning() {
     let gravy_contra = FilterExpr::parse("gravy >= 0.0 AND motif = '^[DE](10)$'").expect("parse");
     assert_eq!(optimize_filter_expr(&gravy_contra).expr, FilterExpr::Empty);
 
-    // 4. Spacer-bridged hydrophobic TM/SP motif contradicts tm_helices = 0 AND has_signal_peptide = false.
+    // 4. Fixed-width hydrophobic TM/SP motif contradicts tm_helices = 0 AND has_signal_peptide = false.
     let topo_contra = FilterExpr::parse(
-        "tm_helices = 0 AND has_signal_peptide = false AND motif = 'I(9)-x(0,1)-I(10)'",
+        "tm_helices = 0 AND has_signal_peptide = false AND motif = 'I(9)-[ILF]-I(9)'",
     )
     .expect("parse");
     assert_eq!(optimize_filter_expr(&topo_contra).expr, FilterExpr::Empty);
 
-    // 5. Post-34 mature TM motif contradicts tm_helices = 0 even without has_signal_peptide = false!
-    let mature_tm_contra =
-        FilterExpr::parse("tm_helices = 0 AND motif = 'A(35)-I(19)'").expect("parse");
-    assert_eq!(
-        optimize_filter_expr(&mature_tm_contra).expr,
-        FilterExpr::Empty
-    );
+    // 5. Post-34 motif A(35)-I(19) is within SP_SCAN_WINDOW (48) so it is NOT statically empty
+    // without has_signal_peptide = false, whereas adding has_signal_peptide = false contradicts tm_helices = 0.
+    let post35_no_sp = FilterExpr::parse(
+        "tm_helices = 0 AND has_signal_peptide = false AND motif = 'A(35)-I(19)'",
+    )
+    .expect("parse");
+    assert_eq!(optimize_filter_expr(&post35_no_sp).expr, FilterExpr::Empty);
 
-    // 6. SignalPeptideOrTm motif with len <= 34 promotes to MatureTm and contradicts tm_helices = 0.
+    // 6. SignalPeptideOrTm motif with len <= 34 forbids SP (min SP seq len = 35) and contradicts tm_helices = 0.
     let short_tm_contra =
         FilterExpr::parse("len <= 34 AND tm_helices = 0 AND motif = 'I(19)'").expect("parse");
     assert_eq!(

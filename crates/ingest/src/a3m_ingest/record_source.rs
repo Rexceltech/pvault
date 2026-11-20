@@ -17,7 +17,9 @@ use super::quartet_types::{
 use super::{BorrowedHeaderView, has_ext_ci, parse_fasta_header_view};
 use core::num::NonZeroU16;
 use pvault_core::types::{RawSeqBiophys, Residue, SequenceTermini, TaxId, VaultEntityKind};
-use pvault_storage::writer::clamp_str_to_u16_char_boundary;
+use pvault_storage::writer::{
+    CuratedSignalPeptideMode, clamp_str_to_u16_char_boundary, resolve_member_sp_override,
+};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -391,14 +393,22 @@ fn resolve_quartet_termini(accession: &str, description: &str) -> SequenceTermin
 fn select_full_chain_biophys(
     full_seq: &[Residue],
     termini: SequenceTermini,
+    curated_sp_mode: CuratedSignalPeptideMode,
+    accession: &str,
+    description: &str,
     spool_both_intact_biophys: Option<RawSeqBiophys>,
 ) -> RawSeqBiophys {
-    match spool_both_intact_biophys {
-        Some(pre) if termini == SequenceTermini::BOTH_INTACT => pre,
-        _ => RawSeqBiophys::from_polypeptide(pvault_core::types::PolypeptideSlice::with_termini(
-            full_seq, termini,
-        )),
+    if !curated_sp_mode.is_curated()
+        && let Some(pre) = spool_both_intact_biophys
+        && termini == SequenceTermini::BOTH_INTACT
+    {
+        return pre;
     }
+    let sp_override = resolve_member_sp_override(curated_sp_mode, accession, description);
+    RawSeqBiophys::from_polypeptide_with_sp_override(
+        pvault_core::types::PolypeptideSlice::with_termini(full_seq, termini),
+        sp_override,
+    )
 }
 
 pub(crate) enum BatchRecordSource<'a> {
@@ -409,13 +419,16 @@ pub(crate) enum BatchRecordSource<'a> {
         seq_arena: &'a [Residue],
         seq_spans: &'a [CorpusSeqSpan],
         seq_index: &'a CompactIdIndex,
+        curated_sp_mode: CuratedSignalPeptideMode,
     },
     DirectFfindexMmap {
         corpus: &'a DirectFfindexCorpus,
+        curated_sp_mode: CuratedSignalPeptideMode,
     },
     BucketArena {
         arena: &'a BucketRecordArena,
         orphan_headers: &'a OrphanHeaderStore,
+        curated_sp_mode: CuratedSignalPeptideMode,
     },
 }
 
@@ -438,8 +451,23 @@ pub(crate) struct ResolvedMemberRecord<'s, 'hr, 'c> {
 
 impl BatchRecordSource<'_> {
     #[inline]
+    const fn curated_sp_mode(&self) -> CuratedSignalPeptideMode {
+        match *self {
+            Self::InMemory {
+                curated_sp_mode, ..
+            }
+            | Self::DirectFfindexMmap {
+                curated_sp_mode, ..
+            }
+            | Self::BucketArena {
+                curated_sp_mode, ..
+            } => curated_sp_mode,
+        }
+    }
+
+    #[inline]
     pub(crate) fn note_skipped_cluster_members(&self, rows: &[CompactCigarRow]) {
-        if let Self::DirectFfindexMmap { corpus } = self {
+        if let Self::DirectFfindexMmap { corpus, .. } = self {
             for r in rows {
                 corpus.mark_visited(r.mid);
                 corpus.inspect_and_record_oversize(r.mid);
@@ -459,7 +487,7 @@ impl BatchRecordSource<'_> {
                 let sp = seq_spans.get(seq_slot)?;
                 Some(sp.len.get())
             }
-            Self::DirectFfindexMmap { corpus } => {
+            Self::DirectFfindexMmap { corpus, .. } => {
                 if corpus.is_known_oversize(mid) {
                     return None;
                 }
@@ -503,7 +531,7 @@ impl BatchRecordSource<'_> {
                 let e = s.saturating_add(usize::from(sp.len.get()));
                 Ok(seq_arena.get(s..e))
             }
-            Self::DirectFfindexMmap { corpus } => {
+            Self::DirectFfindexMmap { corpus, .. } => {
                 corpus.mark_visited(mid);
                 if corpus.is_known_oversize(mid) {
                     return Ok(None);
@@ -556,6 +584,7 @@ impl BatchRecordSource<'_> {
                 seq_arena,
                 seq_spans,
                 seq_index,
+                ..
             } => {
                 let Some(seq_slot) = seq_index.get(mid) else {
                     return Ok(None);
@@ -601,15 +630,13 @@ impl BatchRecordSource<'_> {
                     )))
                 }
             }
-            Self::DirectFfindexMmap { corpus } => Ok(Self::resolve_direct_ffindex_seq_and_header(
-                corpus,
-                mid,
-                seq_out,
-                fallback_acc,
-            )),
+            Self::DirectFfindexMmap { corpus, .. } => Ok(
+                Self::resolve_direct_ffindex_seq_and_header(corpus, mid, seq_out, fallback_acc),
+            ),
             Self::BucketArena {
                 arena,
                 orphan_headers,
+                ..
             } => {
                 let Some(raw) = arena.get_raw_record(mid) else {
                     return Ok(None);
@@ -661,9 +688,11 @@ impl BatchRecordSource<'_> {
     where
         'src: 'seq + 'hr,
     {
+        let curated_sp_mode = self.curated_sp_mode();
         if let Self::BucketArena {
             arena,
             orphan_headers,
+            ..
         } = self
         {
             let Some(raw) = arena.get_raw_record(cid) else {
@@ -679,7 +708,14 @@ impl BatchRecordSource<'_> {
             )?;
             let seq = seq_out.as_slice();
             let termini = resolve_quartet_termini(view.accession, view.description);
-            let biophys = select_full_chain_biophys(seq, termini, Some(decoded.full_biophys));
+            let biophys = select_full_chain_biophys(
+                seq,
+                termini,
+                curated_sp_mode,
+                view.accession,
+                view.description,
+                Some(decoded.full_biophys),
+            );
             return Ok(Some(ResolvedCentroidRecord {
                 seq,
                 view,
@@ -696,8 +732,13 @@ impl BatchRecordSource<'_> {
             )?
             .map(|(seq, view)| {
                 let termini = resolve_quartet_termini(view.accession, view.description);
-                let biophys = RawSeqBiophys::from_polypeptide(
-                    pvault_core::types::PolypeptideSlice::with_termini(seq, termini),
+                let biophys = select_full_chain_biophys(
+                    seq,
+                    termini,
+                    curated_sp_mode,
+                    view.accession,
+                    view.description,
+                    None,
                 );
                 ResolvedCentroidRecord {
                     seq,
@@ -762,6 +803,7 @@ impl BatchRecordSource<'_> {
         if row.mid == cid {
             return Ok(None);
         }
+        let curated_sp_mode = self.curated_sp_mode();
         let c_off = row.cigar_offset as usize;
         let c_end = c_off + usize::from(row.cigar_len.get());
         let cigar_bytes = &cigar_arena[c_off..c_end];
@@ -770,6 +812,7 @@ impl BatchRecordSource<'_> {
         if let Self::BucketArena {
             arena,
             orphan_headers,
+            ..
         } = self
         {
             let Some(raw) = arena.get_raw_record(row.mid) else {
@@ -795,7 +838,14 @@ impl BatchRecordSource<'_> {
                 &mut hdr.fallback_acc,
             )?;
             let termini = resolve_quartet_termini(view.accession, view.description);
-            let biophys = select_full_chain_biophys(full_seq, termini, Some(decoded.full_biophys));
+            let biophys = select_full_chain_biophys(
+                full_seq,
+                termini,
+                curated_sp_mode,
+                view.accession,
+                view.description,
+                Some(decoded.full_biophys),
+            );
             return Ok(Some(ResolvedMemberRecord {
                 full_seq,
                 t_start: row.t_start,
@@ -819,8 +869,13 @@ impl BatchRecordSource<'_> {
             return Ok(None);
         }
         let termini = resolve_quartet_termini(m_view.accession, m_view.description);
-        let biophys = RawSeqBiophys::from_polypeptide(
-            pvault_core::types::PolypeptideSlice::with_termini(m_seq, termini),
+        let biophys = select_full_chain_biophys(
+            m_seq,
+            termini,
+            curated_sp_mode,
+            m_view.accession,
+            m_view.description,
+            None,
         );
         Ok(Some(ResolvedMemberRecord {
             full_seq: m_seq,

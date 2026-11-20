@@ -1490,13 +1490,62 @@ impl RawConformationEntry {
         len: u32,
         license: LicenseKind,
     ) -> (u16, [u8; 8]) {
+        Self::encode_frame_byte_len_license_and_seqres(len, license, 0, 0)
+    }
+
+    /// Splits a 32-bit conformation extent byte length, per-chain [`LicenseKind`] (`reserved[2]`),
+    /// and State-0 crystallized construct `SEQRES` metrics (`reserved[3..5] = seqres_full_len`,
+    /// `reserved[5..7] = seqres_n_lead`, both `0` on non-State-0 delta conformations).
+    #[inline]
+    #[must_use]
+    pub const fn encode_frame_byte_len_license_and_seqres(
+        len: u32,
+        license: LicenseKind,
+        seqres_full_len: u16,
+        seqres_n_lead: u16,
+    ) -> (u16, [u8; 8]) {
         let lo = (len & 0xFFFF) as u16;
         let hi = (len >> 16) as u16;
         let hi_bytes = hi.to_le_bytes();
+        let full_bytes = seqres_full_len.to_le_bytes();
+        let lead_bytes = seqres_n_lead.to_le_bytes();
         (
             lo,
-            [hi_bytes[0], hi_bytes[1], license.as_u8(), 0, 0, 0, 0, 0],
+            [
+                hi_bytes[0],
+                hi_bytes[1],
+                license.as_u8(),
+                full_bytes[0],
+                full_bytes[1],
+                lead_bytes[0],
+                lead_bytes[1],
+                0,
+            ],
         )
+    }
+
+    /// Returns the State-0 crystallized construct `SEQRES` / `_entity_poly` length stored in
+    /// `reserved[3..5]` (`0` when unknown or on non-State-0 delta conformations).
+    #[inline]
+    #[must_use]
+    pub const fn seqres_full_len(&self) -> u16 {
+        if self.is_reference_state() {
+            u16::from_le_bytes([self.reserved[3], self.reserved[4]])
+        } else {
+            0
+        }
+    }
+
+    /// Returns the State-0 unmodeled N-terminal `SEQRES` residue lead stored in `reserved[5..7]`
+    /// (`0` when unknown or on non-State-0 delta conformations).
+    #[inline]
+    #[must_use]
+    pub const fn seqres_n_lead(&self) -> u16 {
+        if self.is_reference_state() {
+            u16::from_le_bytes([self.reserved[5], self.reserved[6]])
+        } else {
+            0
+        }
     }
 
     /// Returns the per-conformation [`LicenseKind`] stored in `reserved[2]`, falling back to

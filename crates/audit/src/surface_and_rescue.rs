@@ -6,8 +6,9 @@ use super::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ProtectedCoreAnchor, SolubleCoreCropDto,
-    compute_soluble_core_crop_with_anchors, evaluate_cleavage_and_mature_profile,
+    ConstructCompartmentIntent, ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto,
+    compute_soluble_core_crop_ignoring_tm_with_sp, compute_soluble_core_crop_with_anchors_and_sp,
+    evaluate_cleavage_and_mature_profile_with_sp,
 };
 use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, PolypeptideSlice, Residue};
 use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
@@ -110,6 +111,8 @@ const APO_METAL_MONONUCLEAR3_MAX_CB_SQ: f32 = 13.50 * 13.50;
 
 #[derive(Clone)]
 pub(crate) struct PrecomputedChainSpineCore {
+    pub(crate) sp_override: SignalPeptideOverride,
+    pub(crate) curated_stored_tm_helices: Option<u8>,
     pub(crate) projection: Option<AtomConstructProjection>,
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
@@ -126,28 +129,60 @@ impl PrecomputedChainSpineCore {
         construct_slice: PolypeptideSlice<'_>,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
     ) -> Self {
+        Self::build_with_sp(
+            construct_slice,
+            pre_resolved_3d,
+            SignalPeptideOverride::Predicted,
+            None,
+        )
+    }
+
+    fn build_without_3d(
+        construct_slice: PolypeptideSlice<'_>,
+        metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
+        seq_len_u16: u16,
+        sp_override: SignalPeptideOverride,
+        curated_stored_tm_helices: Option<u8>,
+    ) -> Self {
+        let anchors: Vec<ProtectedCoreAnchor> = metal_spans
+            .iter()
+            .map(|s| ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16))
+            .collect();
+        let soluble_core_crop =
+            compute_soluble_core_crop_with_anchors_and_sp(construct_slice, &anchors, sp_override);
+        Self {
+            sp_override,
+            curated_stored_tm_helices,
+            projection: None,
+            owned_atom_seq: None,
+            motif_metal_ligand_mask: Vec::new(),
+            motif_binuclear_ligand_mask: Vec::new(),
+            refuted_3d_metal_spans: Vec::new(),
+            verified_3d_hx3h_spans: Vec::new(),
+            anchors,
+            soluble_core_crop,
+            tm_refuted: false,
+        }
+    }
+
+    pub(crate) fn build_with_sp(
+        construct_slice: PolypeptideSlice<'_>,
+        pre_resolved_3d: Option<&PrecomputedCluster3d>,
+        sp_override: SignalPeptideOverride,
+        curated_stored_tm_helices: Option<u8>,
+    ) -> Self {
         let construct_residues = construct_slice.residues();
         let seq_len_u16 = u16::try_from(construct_residues.len()).unwrap_or(u16::MAX);
         let metal_spans =
             pvault_core::prosite::extract_curated_structural_metal_clusters(construct_residues);
         let Some(p3d_ctx) = pre_resolved_3d else {
-            let anchors: Vec<ProtectedCoreAnchor> = metal_spans
-                .iter()
-                .map(|s| ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16))
-                .collect();
-            let soluble_core_crop =
-                compute_soluble_core_crop_with_anchors(construct_slice, &anchors);
-            return Self {
-                projection: None,
-                owned_atom_seq: None,
-                motif_metal_ligand_mask: Vec::new(),
-                motif_binuclear_ligand_mask: Vec::new(),
-                refuted_3d_metal_spans: Vec::new(),
-                verified_3d_hx3h_spans: Vec::new(),
-                anchors,
-                soluble_core_crop,
-                tm_refuted: false,
-            };
+            return Self::build_without_3d(
+                construct_slice,
+                &metal_spans,
+                seq_len_u16,
+                sp_override,
+                curated_stored_tm_helices,
+            );
         };
 
         let atoms0 = &p3d_ctx.atoms0;
@@ -207,8 +242,13 @@ impl PrecomputedChainSpineCore {
             &mut anchors,
         );
 
-        let (mut soluble_core_crop, tm_refuted) =
-            build_spine_crop_with_3d_tm_guard(construct_slice, &anchors, (atoms0, gap_runs), &proj);
+        let (mut soluble_core_crop, tm_refuted) = build_spine_crop_with_3d_tm_guard(
+            construct_slice,
+            &anchors,
+            (atoms0, gap_runs),
+            &proj,
+            sp_override,
+        );
         super::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             &mut soluble_core_crop,
             construct_residues.len(),
@@ -218,6 +258,8 @@ impl PrecomputedChainSpineCore {
             None,
         );
         Self {
+            sp_override,
+            curated_stored_tm_helices,
             projection: Some(proj),
             owned_atom_seq,
             motif_metal_ligand_mask,
@@ -326,11 +368,14 @@ fn build_spine_crop_with_3d_tm_guard(
         &[pvault_3d::PolymerGapRun],
     ),
     proj: &AtomConstructProjection,
+    sp_override: SignalPeptideOverride,
 ) -> (SolubleCoreCropDto, bool) {
     let construct_residues = construct_slice.residues();
-    let crop = compute_soluble_core_crop_with_anchors(construct_slice, anchors);
+    let crop = compute_soluble_core_crop_with_anchors_and_sp(construct_slice, anchors, sp_override);
+    // Strong canonical Hessa TM helices (ΔG_app <= -2.50 kcal/mol, peak_score >= 2.50) are never
+    // refuted as buried globular soluble artifacts; only borderline single-TM candidates are checked.
     if let Some(tm_span) = single_non_signal_tm_span(&crop)
-        && pvault_core::biophysics::max_hydropathy_window_19(construct_residues) < 2.20
+        && crop.primary_tm_peak_score().is_some_and(|s| s < 2.50)
         && is_single_internal_tm_buried_in_globular_3d(
             construct_residues.len(),
             tm_span,
@@ -339,10 +384,7 @@ fn build_spine_crop_with_3d_tm_guard(
         )
     {
         return (
-            pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(
-                construct_slice,
-                anchors,
-            ),
+            compute_soluble_core_crop_ignoring_tm_with_sp(construct_slice, anchors, sp_override),
             true,
         );
     }
@@ -1249,19 +1291,25 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             polymer_gap_runs: gap_runs,
             coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
         });
-        let raw_non_titratable_cys_masked =
-            count_non_titratable_cys_in_mature_slice(construct_slice, 0, intent, &proj, &per_res);
+        let sp_override = spine_core.sp_override;
+        let raw_non_titratable_cys_masked = count_non_titratable_cys_in_mature_slice(
+            construct_slice,
+            0,
+            (intent, sp_override),
+            &proj,
+            &per_res,
+        );
         let cropped_non_titratable_cys_masked = count_non_titratable_cys_in_cropped_slice(
             construct_slice,
             active_crop,
-            intent,
+            (intent, sp_override),
             &proj,
             &per_res,
         );
         let (raw_tail_exposed_free_cysteines, raw_tail_buried_free_cysteines_count) =
             collect_raw_tail_free_cysteines(
                 construct_slice,
-                intent,
+                (intent, sp_override),
                 active_crop,
                 quaternary_interface_mask,
                 &proj,
@@ -1377,7 +1425,7 @@ fn assemble_chain_3d_surface_and_contacts(
 fn count_non_titratable_cys_in_mature_slice(
     slice_poly: PolypeptideSlice<'_>,
     slice_offset0: usize,
-    intent: ConstructCompartmentIntent,
+    (intent, sp_override): (ConstructCompartmentIntent, SignalPeptideOverride),
     proj: &AtomConstructProjection,
     per_res: &[pvault_3d::ResidueSpatialHotspot],
 ) -> u16 {
@@ -1385,7 +1433,7 @@ fn count_non_titratable_cys_in_mature_slice(
     if slice_residues.is_empty() || per_res.is_empty() {
         return 0;
     }
-    let cleavage = evaluate_cleavage_and_mature_profile(slice_poly, intent);
+    let cleavage = evaluate_cleavage_and_mature_profile_with_sp(slice_poly, intent, sp_override);
     let m_start = cleavage
         .mature_span
         .map_or(0, |s| usize::from(s.start_1based() - 1))
@@ -1425,7 +1473,7 @@ fn count_non_titratable_cys_in_mature_slice(
 fn count_non_titratable_cys_in_cropped_slice(
     construct_slice: PolypeptideSlice<'_>,
     active_crop: &SolubleCoreCropDto,
-    intent: ConstructCompartmentIntent,
+    (intent, sp_override): (ConstructCompartmentIntent, SignalPeptideOverride),
     proj: &AtomConstructProjection,
     per_res: &[pvault_3d::ResidueSpatialHotspot],
 ) -> u16 {
@@ -1446,12 +1494,12 @@ fn count_non_titratable_cys_in_cropped_slice(
     let Some(sub_poly) = construct_slice.subslice(s0..e0) else {
         return 0;
     };
-    count_non_titratable_cys_in_mature_slice(sub_poly, s0, intent, proj, per_res)
+    count_non_titratable_cys_in_mature_slice(sub_poly, s0, (intent, sp_override), proj, per_res)
 }
 
 fn collect_raw_tail_free_cysteines(
     construct_slice: PolypeptideSlice<'_>,
-    intent: ConstructCompartmentIntent,
+    (intent, sp_override): (ConstructCompartmentIntent, SignalPeptideOverride),
     active_crop: &SolubleCoreCropDto,
     quaternary_interface_mask: &[bool],
     proj: &AtomConstructProjection,
@@ -1468,7 +1516,8 @@ fn collect_raw_tail_free_cysteines(
     {
         return (Vec::new(), 0);
     }
-    let cleavage = evaluate_cleavage_and_mature_profile(construct_slice, intent);
+    let cleavage =
+        evaluate_cleavage_and_mature_profile_with_sp(construct_slice, intent, sp_override);
     let core_s0 = cleavage
         .target_core_span
         .map_or(0, |s| usize::from(s.start_1based() - 1))

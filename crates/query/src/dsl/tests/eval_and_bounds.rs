@@ -1,5 +1,7 @@
 use super::super::*;
 
+static GLOBAL_UNIPROT_REF_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn write_joint_uniprot_fixture_vault(vault_path: &std::path::Path) {
     use pvault_core::types::{
         DatasetProvenance, EntropyBin, OwnedInputArtifact, ProvenancePreset, Residue, Sha256Digest,
@@ -9,6 +11,10 @@ fn write_joint_uniprot_fixture_vault(vault_path: &std::path::Path) {
     use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
     use std::num::NonZeroU64;
     use std::sync::Arc;
+
+    let _ref_guard = GLOBAL_UNIPROT_REF_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let speclist = b"ARATH E  3702: N=Arabidopsis thaliana\nHUMAN E  9606: N=Homo sapiens\n";
     let sprot_dat = b"ID   TPS11_ARATH             Reviewed;         862 AA.\nAC   Q9ZV48; O80732;\nDE            EC=2.4.1.15;\nGN   Name=TPS11;\nOX   NCBI_TaxID=3702;\nCC   -!- SUBCELLULAR LOCATION: Cytoplasm. Nucleus.\nPE   2: Evidence at transcript level;\n//\nID   NOTC1_HUMAN             Reviewed;        2555 AA.\nAC   P46531;\nGN   Name=NOTCH1;\nOX   NCBI_TaxID=9606;\nCC   -!- SUBCELLULAR LOCATION: Cell membrane; Single-pass type I membrane protein.\nCC   -!- SUBCELLULAR LOCATION: [Notch 1 intracellular domain]: Nucleus.\nPE   1: Evidence at protein level;\n//\n";
@@ -359,27 +365,28 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
         vec![0, 1]
     );
 
-    // Under mature-chain TM scanning (`RM-112`), `tm_helices = 0 AND max_hydro_19 >= 2.0` is
-    // satisfiable when a signal peptide (`len >= 35`, `has_signal_peptide = true`) accounts for
-    // the hydrophobic window, but contradictory when `has_signal_peptide = false` or `len < 35`.
+    // Following retirement of `INV-TM-HELICES-HYDRO19-PRUNE` under Hessa et al. (2007) ΔG_app
+    // (`INV-TM-HESSA-DG-APP`), Kyte-Doolittle `max_hydro_19` is an independent biophysical column
+    // that no longer statically contradicts `tm_helices = 0` (e.g., Ala-rich / Trp-Tyr-rich
+    // hydrophobic patches can exceed KD 2.0 while remaining ΔG_app > 0 kcal/mol).
     let opt_secreted_possible = optimize_filter_expr(
         &FilterExpr::parse("len >= 19 AND tm_helices = 0 AND max_hydro_19 >= 2.0").unwrap(),
     );
     assert!(!opt_secreted_possible.short_circuited_empty);
 
-    let opt_contra_no_sp = optimize_filter_expr(
+    let opt_no_sp_independent = optimize_filter_expr(
         &FilterExpr::parse(
             "len >= 19 AND has_signal_peptide = false AND tm_helices = 0 AND max_hydro_19 >= 2.0",
         )
         .unwrap(),
     );
-    assert!(opt_contra_no_sp.short_circuited_empty);
+    assert!(!opt_no_sp_independent.short_circuited_empty);
 
-    let opt_contra_short_len = optimize_filter_expr(
+    let opt_short_len_independent = optimize_filter_expr(
         &FilterExpr::parse("len BETWEEN 19 AND 34 AND tm_helices = 0 AND max_hydro_19 >= 2.0")
             .unwrap(),
     );
-    assert!(opt_contra_short_len.short_circuited_empty);
+    assert!(!opt_short_len_independent.short_circuited_empty);
 
     let opt_contra_multi =
         optimize_filter_expr(&FilterExpr::parse("tm_helices = 1 AND tm_helices = 2").unwrap());
@@ -535,10 +542,10 @@ fn test_rm112_construct_topology_columns_sort_and_sentinel_fallback() {
     use std::io::Cursor;
     use std::sync::Arc;
 
-    // Seq 0: Secreted protein with signal peptide ("MKK" + 14*'L' + "AQA" + 30*"ACDEFGHIKLMNPQRSTVWY") -> has_sp = true, tm = 0
+    // Seq 0: Secreted protein with canonical cleavable signal peptide ("MKK" + 10*'L' + "SSVAQA" + soluble body) -> has_sp = true, tm = 0
     let sp_seq = format!(
-        "MKK{}AQA{}",
-        "L".repeat(14),
+        "MKK{}SSVAQA{}",
+        "L".repeat(10),
         "ACDEFGHIKLMNPQRSTVWY".repeat(2)
     );
     // Seq 1: Coiled-coil GCN4-like 42-aa heptad repeat -> cc >= 1, tm = 0, has_sp = false
@@ -693,4 +700,189 @@ fn assert_raw_ranked_parity<
         svc.select_sorted_page_ranked_ids(&all_bm, over_window, None)
             .is_err()
     );
+}
+
+fn build_curated_sprot_sp_test_vault(vault_path: &std::path::Path) -> (String, String) {
+    use pvault_core::types::{
+        DatasetProvenance, EntropyBin, ProvenancePreset, Residue, SequenceTermini, TopologyMode,
+        VaultEntityKind,
+    };
+    use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
+    use pvault_storage::writer::{
+        CuratedSignalPeptideMode, IngestCluster, IngestMember, VaultWriter,
+    };
+    use std::sync::Arc;
+
+    let _ref_guard = GLOBAL_UNIPROT_REF_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let sprot_dat = b"\
+ID   LONGSP_HUMAN            Reviewed;         120 AA.
+AC   P01308;
+OX   NCBI_TaxID=9606;
+FT   SIGNAL          1..60
+//
+ID   NOSP_HUMAN              Reviewed;          90 AA.
+AC   Q9NOSP;
+OX   NCBI_TaxID=9606;
+FT   TRANSMEM        40..60
+//
+";
+    let mut ref_table = UniProtReferenceTable::new();
+    ref_table
+        .parse_sprot_dat_reader(&mut &sprot_dat[..])
+        .unwrap();
+    set_global_uniprot_reference(Some(Arc::new(ref_table)));
+
+    // 39 soluble + 19 'I' (positions 40..=58, inside FT SIGNAL 1..60) + 62 soluble = 120 aa
+    let seq_long_sp_ascii = format!(
+        "M{}{}{}",
+        "DEK".repeat(12),
+        "I".repeat(19),
+        "DEK".repeat(21)
+    );
+    // Looks like a strong predicted von Heijne SP, but Swiss-Prot has NO FT SIGNAL -> curated false!
+    let seq_false_pos_ascii = format!("MKK{}SSVAQA{}", "L".repeat(10), "DEK".repeat(23));
+
+    let prov = DatasetProvenance::from_preset(ProvenancePreset::UniProtSwissProt, "2025_03");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic)
+        .with_provenance(prov)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein)
+        .with_curated_signal_peptide_mode(CuratedSignalPeptideMode::SwissProtFtSignal);
+
+    for (acc, ascii) in [
+        ("sp|P01308|LONGSP_HUMAN", &seq_long_sp_ascii),
+        ("sp|Q9NOSP|NOSP_HUMAN", &seq_false_pos_ascii),
+    ] {
+        let seq: Vec<Residue> = ascii.bytes().filter_map(Residue::from_ascii).collect();
+        let slen = u16::try_from(seq.len()).unwrap();
+        let member = IngestMember::centroid(acc.to_owned(), "desc".to_owned(), None, slen)
+            .with_termini(SequenceTermini::BOTH_INTACT);
+        writer
+            .add_cluster(IngestCluster {
+                family_accession: acc.to_owned(),
+                family_id_name: String::new(),
+                col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+                centroid: seq,
+                members: vec![member],
+            })
+            .unwrap();
+    }
+    writer.finish(vault_path).unwrap();
+    set_global_uniprot_reference(None);
+    (seq_long_sp_ascii, seq_false_pos_ascii)
+}
+
+#[test]
+fn test_curated_swissprot_sp_5path_hydration_and_motif_soundness() {
+    use crate::dsl::ast::{FilterBiophysicsMode, FilterRecordProjection};
+    use crate::reader::LookupQuery;
+    use crate::service::VaultService;
+    use core::num::NonZeroU32;
+    use pvault_core::biophysics::SignalPeptideProvenance;
+    use pvault_core::types::Residue;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vault_path = tmp.path().join("curated_sprot.pvault");
+    let (_seq_long_sp_ascii, seq_false_pos_ascii) = build_curated_sprot_sp_test_vault(&vault_path);
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap();
+    assert!(reader.has_curated_signal_peptide());
+    let svc = VaultService::new(Arc::new(reader));
+
+    // 1. WHERE has_signal_peptide = true matches ONLY P01308 (seq 0), NOT Q9NOSP (seq 1).
+    let sp_true = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::parse_where(Some("has_signal_peptide = true")).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(sp_true.summary.matched_seq_count, 1);
+    assert_eq!(sp_true.summary.records[0].seq_id, 0);
+    assert!(sp_true.summary.records[0].biophysics.has_signal_peptide);
+    assert_eq!(sp_true.summary.records[0].biophysics.tm_helices, 0);
+    assert_eq!(
+        sp_true.summary.records[0]
+            .biophysics
+            .signal_peptide_provenance,
+        Some(SignalPeptideProvenance::Curated)
+    );
+
+    // 2. ExactResidueDecode hydration must agree 100% with SoaQuantizedFast and WHERE!
+    let exact_page =
+        FilterPageRequest::new_interactive(0, Some(10)).with_projection(FilterRecordProjection {
+            biophysics: FilterBiophysicsMode::ExactResidueDecode,
+            ..FilterRecordProjection::HOT_INDEX_ONLY
+        });
+    let exact_rep = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::parse_where(Some("len >= 1"))
+                .unwrap()
+                .with_page(exact_page),
+        )
+        .unwrap();
+    assert_eq!(exact_rep.summary.records.len(), 2);
+    assert!(exact_rep.summary.records[0].biophysics.has_signal_peptide);
+    assert_eq!(exact_rep.summary.records[0].biophysics.tm_helices, 0);
+    assert_eq!(
+        exact_rep.summary.records[0]
+            .biophysics
+            .signal_peptide_provenance,
+        Some(SignalPeptideProvenance::Curated)
+    );
+    assert!(!exact_rep.summary.records[1].biophysics.has_signal_peptide);
+    assert_eq!(
+        exact_rep.summary.records[1]
+            .biophysics
+            .signal_peptide_provenance,
+        Some(SignalPeptideProvenance::Curated)
+    );
+
+    // 3. lookup (by accession and exact residues) preserves curated SP without ExactBiophysSignature false-negative!
+    let by_acc = svc
+        .lookup(LookupQuery::AccessionStem {
+            stem: "Q9NOSP",
+            limit: NonZeroU32::new(5).unwrap(),
+        })
+        .unwrap();
+    assert_eq!(by_acc.len(), 1);
+    assert!(!by_acc[0].biophysics.has_signal_peptide);
+    assert_eq!(
+        by_acc[0].biophysics.signal_peptide_provenance,
+        Some(SignalPeptideProvenance::Curated)
+    );
+
+    let fp_res: Vec<Residue> = seq_false_pos_ascii
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let by_seq = svc
+        .lookup(LookupQuery::BySequenceHash {
+            residues: &fp_res,
+            limit: NonZeroU32::new(5).unwrap(),
+        })
+        .unwrap();
+    assert_eq!(by_seq.len(), 1);
+    assert_eq!(by_seq[0].seq_id, 1);
+    assert!(!by_seq[0].biophysics.has_signal_peptide);
+
+    // 4. Soundness on curated FT SIGNAL 1..60: `tm_helices = 0 AND motif = 'I(19)'` MUST match P01308,
+    // and `tm_helices = 0 AND motif != 'I(19)'` MUST NOT match P01308!
+    let pos_motif = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::parse_where(Some("tm_helices = 0 AND motif = 'I(19)'")).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(pos_motif.summary.matched_seq_count, 1);
+    assert_eq!(pos_motif.summary.records[0].seq_id, 0);
+
+    let neg_motif = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::parse_where(Some("tm_helices = 0 AND motif != 'I(19)'")).unwrap(),
+        )
+        .unwrap();
+    assert!(neg_motif.summary.records.iter().all(|r| r.seq_id != 0));
 }

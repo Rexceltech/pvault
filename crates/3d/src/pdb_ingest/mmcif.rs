@@ -3,8 +3,9 @@
 
 use super::ParsedStructureChain;
 use super::accumulator::{
-    BackboneAtomSlot, ChiAtomSlot, HetatmHeavyAtom, ResidueAccumulatorKey, ResidueAtomHeader,
-    SeqIdOrigin, is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes,
+    BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ResidueAccumulatorKey,
+    ResidueAtomHeader, SeqIdOrigin, hash_hetatm_instance_key, is_coordinating_sidechain_atom_bytes,
+    is_hydrogen_atom_bytes, is_primary_hetatm_alt_loc, is_sulfur_sidechain_atom_bytes,
     normalize_alt_loc_byte,
 };
 use super::ascii::{parse_f32_fast_bytes, parse_i32_fast_bytes, parse_u16_fast_bytes};
@@ -29,6 +30,7 @@ enum MmcifAtomKind {
     Sidechain {
         chi_slot: Option<ChiAtomSlot>,
         coordinating: bool,
+        is_sulfur: bool,
     },
     HetatmLigand,
 }
@@ -225,6 +227,7 @@ fn classify_mmcif_atom_token(tok: &[u8], is_hetatm_line: bool) -> Option<MmcifAt
             Some(MmcifAtomKind::Sidechain {
                 chi_slot,
                 coordinating,
+                is_sulfur: coordinating && is_sulfur_sidechain_atom_bytes(tok),
             })
         } else if is_hetatm_line {
             Some(MmcifAtomKind::HetatmLigand)
@@ -567,7 +570,12 @@ fn try_push_mmcif_non_polymer_hetatm(
     }
     let model_tok = MmcifAtomSiteColumns::tok(cols.model_num, tokens).unwrap_or(b"1");
     let model_num = parse_u16_fast_bytes(model_tok).unwrap_or(1);
-    if model_num == 1 && hetatm_atoms.len() < MAX_HETATM_ATOMS_PER_ENTRY {
+    let alt_loc =
+        MmcifAtomSiteColumns::tok(cols.alt_id, tokens).map_or(b' ', normalize_alt_loc_byte);
+    if model_num == 1
+        && is_primary_hetatm_alt_loc(alt_loc)
+        && hetatm_atoms.len() < MAX_HETATM_ATOMS_PER_ENTRY
+    {
         let atom_tok = MmcifAtomSiteColumns::tok(cols.atom_id, tokens).unwrap_or(&[]);
         let elem_tok = MmcifAtomSiteColumns::tok(cols.type_symbol, tokens).unwrap_or(&[]);
         if !is_hydrogen_atom_bytes(atom_tok, elem_tok)
@@ -579,9 +587,22 @@ fn try_push_mmcif_non_polymer_hetatm(
                 MmcifAtomSiteColumns::tok(cols.cartn_z, tokens).and_then(parse_f32_fast_bytes),
             )
         {
+            let chain_tok = MmcifAtomSiteColumns::tok(cols.asym_id, tokens).unwrap_or(b"A");
+            let seq_tok = MmcifAtomSiteColumns::tok(cols.auth_seq_id, tokens)
+                .filter(|t| clean_mmcif_val_bytes(t).is_some())
+                .or_else(|| MmcifAtomSiteColumns::tok(cols.label_seq_id, tokens))
+                .unwrap_or(b"0");
+            let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens)
+                .and_then(clean_mmcif_val_bytes)
+                .and_then(|t| t.first().copied())
+                .unwrap_or(b' ');
+            let donor_kind = HetatmDonorKind::from_atom_and_element(code, atom_tok, elem_tok);
+            let instance_key = hash_hetatm_instance_key(chain_tok, seq_tok, ins_code);
             hetatm_atoms.push(HetatmHeavyAtom {
                 code,
                 xyz: [x, y, z],
+                donor_kind,
+                instance_key,
             });
         }
     }
@@ -776,12 +797,13 @@ fn push_mmcif_atom_row<'a>(
         MmcifAtomKind::Sidechain {
             chi_slot,
             coordinating,
+            is_sulfur,
         } => {
             if let Some(c_slot) = chi_slot {
                 builder.push_chi_atom(hdr, c_slot, [x, y, z]);
             }
             if coordinating && builder.model_num == 1 {
-                builder.push_sidechain_atom(hdr, [x, y, z]);
+                builder.push_sidechain_atom_with_sulfur(hdr, [x, y, z], is_sulfur);
             }
         }
         MmcifAtomKind::HetatmLigand => {}

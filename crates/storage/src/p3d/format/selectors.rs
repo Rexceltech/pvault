@@ -98,8 +98,36 @@ fn write_u16_decimal_stack(buf: &mut [u8], mut n: u16) -> Option<usize> {
     Some(len)
 }
 
+/// Validates `<BASE_ACC>[-<ISOFORM_POS_INT>]` where `<ISOFORM_POS_INT>` is `1..=4` ASCII digits
+/// with no leading zero (`1..=9999`) and total length `<= 24`.
+#[inline]
+fn is_valid_afdb_ac_with_optional_isoform(ac: &str, require_canonical_uniprot_base: bool) -> bool {
+    if ac.is_empty() || ac.len() > 24 {
+        return false;
+    }
+    let (base, iso_opt) = match ac.split_once('-') {
+        Some((lhs, rhs)) => (lhs, Some(rhs)),
+        None => (ac, None),
+    };
+    if require_canonical_uniprot_base {
+        if !crate::pdom::is_canonical_uniprot_accession(base) {
+            return false;
+        }
+    } else if base.is_empty() || !base.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if let Some(iso) = iso_opt
+        && (!(1..=4).contains(&iso.len())
+            || iso.starts_with('0')
+            || !iso.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    true
+}
+
 /// Zero-allocation stack-only decomposition of an `AlphaFold` DB model selector
-/// (`AF-<AC>-F<digits>[-model_v<digits>][/s1-e1]`, `INV-3DI-QUERY-NO-SILENT-ID-FALLBACK-2`).
+/// (`AF-<AC>[-<ISOFORM>]-F<digits>[-model_v<digits>][/s1-e1]`, `INV-3DI-QUERY-NO-SILENT-ID-FALLBACK-2`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AfdbModelSelector<'a> {
     pub ac: &'a str,
@@ -153,11 +181,7 @@ impl<'a> AfdbModelSelector<'a> {
             _ => after_af,
         };
         let (ac, frag_part) = without_model.rsplit_once('-')?;
-        if has_af_prefix {
-            if ac.is_empty() || ac.len() > 24 || !ac.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return None;
-            }
-        } else if !crate::pdom::is_canonical_uniprot_accession(ac) {
+        if !is_valid_afdb_ac_with_optional_isoform(ac, !has_af_prefix) {
             return None;
         }
         if frag_part.len() < 2

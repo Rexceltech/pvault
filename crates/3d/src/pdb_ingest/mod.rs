@@ -28,8 +28,9 @@ pub use crate::pdb_residues::{
     parse_three_letter_residue, parse_three_letter_residue_bytes, residue_to_three_letter,
 };
 pub use accumulator::{
-    BackboneAtomSlot, ChiAtomSlot, HetatmHeavyAtom, ResidueAtomAccumulator, SeqIdOrigin,
-    is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes,
+    BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ResidueAtomAccumulator,
+    SeqIdOrigin, hash_hetatm_instance_key, is_coordinating_sidechain_atom_bytes,
+    is_hydrogen_atom_bytes, is_primary_hetatm_alt_loc, is_sulfur_sidechain_atom_bytes,
 };
 pub use assembly::{
     ExpandedOperExpression, ParsedAssemblyGenRule, ParsedAssemblyOper, ParsedChainAssembly1Info,
@@ -238,6 +239,8 @@ pub struct ParsedStructureChain {
     pub cofactor_contact_positions: Vec<u16>,
     /// Canonical full polymer residue count from `_entity_poly.pdbx_seq_one_letter_code_can` / `SEQRES` (`0` when absent).
     pub full_chain_len: u32,
+    /// Exact unmodeled N-terminal `SEQRES` residue count before atom `0` (`0` when absent or ambiguous).
+    pub seqres_n_lead: u16,
     /// Biological Assembly 1 symmetry operators, entity stoichiometry, and `label_asym_id` metadata (`PV3DASM1`).
     pub assembly1: ParsedChainAssembly1Info,
 }

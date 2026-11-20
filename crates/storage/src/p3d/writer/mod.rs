@@ -183,6 +183,10 @@ pub struct P3dChainCommon {
     pub seq_hash: SeqHash64,
     pub span: CanonicalSpan0,
     pub full_chain_len: u32,
+    /// Crystallized construct `SEQRES` full polymer length (`0` when unannotated or predicted).
+    pub seqres_full_len: u16,
+    /// Crystallized construct N-terminal unmodeled `SEQRES` overhang (`0` when unannotated or predicted).
+    pub seqres_n_lead: u16,
     pub termini: SequenceTermini,
     pub resolution: Option<ExperimentalResolution>,
     pub source: StructureSource,
@@ -268,6 +272,16 @@ impl PreparedP3dChain {
     #[must_use]
     pub const fn with_full_chain_len(mut self, full_chain_len: u32) -> Self {
         self.common.full_chain_len = full_chain_len;
+        self
+    }
+
+    /// Sets crystallized construct `SEQRES` metrics (`seqres_full_len`, `seqres_n_lead`) on this
+    /// prepared chain (`0, 0` when unannotated or predicted).
+    #[inline]
+    #[must_use]
+    pub const fn with_seqres_metrics(mut self, seqres_full_len: u16, seqres_n_lead: u16) -> Self {
+        self.common.seqres_full_len = seqres_full_len;
+        self.common.seqres_n_lead = seqres_n_lead;
         self
     }
 
@@ -504,9 +518,11 @@ impl ConformationAppendCtx<'_> {
                     self.cold_pack
                         .append_aligned(self.pre_sort_scratch, 1, self.spool_dir)?;
                 let (state0_len_lo, state0_reserved) =
-                    RawConformationEntry::encode_frame_byte_len_and_license(
+                    RawConformationEntry::encode_frame_byte_len_license_and_seqres(
                         written_len,
                         chain.license,
+                        chain.seqres_full_len,
+                        chain.seqres_n_lead,
                     );
                 self.raw_confs.push(RawConformationEntry {
                     seq_id: chain_ord,
@@ -536,11 +552,19 @@ impl ConformationAppendCtx<'_> {
                                 .append_aligned(&conf.bytes, 1, self.spool_dir)?;
                         off
                     };
-                    let (len_lo, reserved) =
+                    let (len_lo, reserved) = if c_idx == 0 {
+                        RawConformationEntry::encode_frame_byte_len_license_and_seqres(
+                            frame_len_u32,
+                            chain.license,
+                            chain.seqres_full_len,
+                            chain.seqres_n_lead,
+                        )
+                    } else {
                         RawConformationEntry::encode_frame_byte_len_and_license(
                             frame_len_u32,
                             chain.license,
-                        );
+                        )
+                    };
                     self.raw_confs.push(RawConformationEntry {
                         seq_id: chain_ord,
                         parent_conf_id: if c_idx == 0 { u32::MAX } else { first_conf_id },
@@ -587,7 +611,12 @@ impl ConformationAppendCtx<'_> {
             self.cold_pack
                 .append_aligned(&state0_bytes, 1, self.spool_dir)?;
         let (state0_len_lo, state0_reserved) =
-            RawConformationEntry::encode_frame_byte_len_and_license(state0_len_u32, chain.license);
+            RawConformationEntry::encode_frame_byte_len_license_and_seqres(
+                state0_len_u32,
+                chain.license,
+                chain.seqres_full_len,
+                chain.seqres_n_lead,
+            );
         self.raw_confs.push(RawConformationEntry {
             seq_id: chain_ord,
             parent_conf_id: u32::MAX,
@@ -840,6 +869,8 @@ impl StructureVaultWriter {
                 seq_hash,
                 span: chain.span,
                 full_chain_len: 0,
+                seqres_full_len: 0,
+                seqres_n_lead: 0,
                 termini,
                 resolution: chain.resolution,
                 source: chain.source,

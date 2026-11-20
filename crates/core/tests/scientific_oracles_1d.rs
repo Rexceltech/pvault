@@ -203,11 +203,15 @@ fn seg20_unknown_x_mask_and_mature_signal_peptide_exclusion() {
         0
     );
 
-    // N-terminal signal peptide (n-region + hydrophobic h-region + AXA cleavage at ~22)
+    // N-terminal signal peptide (n-region + low-complexity 10-aa h-region + AQA cleavage at 18)
     // followed by a folded globular mature domain: hydrophobic h-region inside SP must
-    // not be counted as a mature chain IDR.
+    // not be counted as a mature chain IDR (whereas non-intact N-term abstains and sees the low-complexity tract).
     let sp_plus_globular = parse_seq(
-        b"MKLLLLLLLLLLLLLLLLLLASAQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQ",
+        b"MKKLLLLLLLLLLSSAQADDDQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQ",
+    );
+    assert!(
+        longest_idr_seg20(PolypeptideSlice::cropped(&sp_plus_globular)) >= 20,
+        "non-intact N-term must abstain on SP excision and observe the low-complexity leader"
     );
     let sp_packed = pack_residues_5bit(&sp_plus_globular);
     assert_eq!(

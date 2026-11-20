@@ -25,6 +25,7 @@ pub(crate) const SYNTHETIC_MOTIF_SOA_MAX_SURVIVAL_PERMILLE: u16 = 850;
 pub(crate) struct TopologyBoundContext {
     pub(crate) user_topology_mask: Option<TopologyComponentMask>,
     pub(crate) n_term_non_intact: bool,
+    pub(crate) curated_signal_peptide: bool,
 }
 
 pub(super) fn expr_contains_cold_description(expr: &FilterExpr) -> bool {
@@ -201,8 +202,15 @@ const fn motif_topology_mask(
     implication: MotifTopologyImplication,
     eff_max_len: Option<u16>,
     n_term_non_intact: bool,
+    curated_signal_peptide: bool,
 ) -> Option<TopologyComponentMask> {
-    let base = match implication {
+    let effective =
+        if curated_signal_peptide && matches!(implication, MotifTopologyImplication::MatureTm) {
+            MotifTopologyImplication::SignalPeptideOrTm
+        } else {
+            implication
+        };
+    let base = match effective {
         MotifTopologyImplication::None => return None,
         MotifTopologyImplication::SignalPeptideOrTm => TopologyComponentMask::REQUIRE_SP_OR_TM,
         MotifTopologyImplication::MatureTm => TopologyComponentMask {
@@ -389,6 +397,7 @@ pub(crate) fn compile_biophys_and_motif_bounds_with_len(
                 bounds.topology_implication,
                 eff_max_len,
                 topo_ctx.n_term_non_intact,
+                topo_ctx.curated_signal_peptide,
             )
         })
         .flatten();

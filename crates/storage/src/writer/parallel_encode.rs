@@ -1,11 +1,12 @@
 //! LPT Work-Balanced Parallel Cluster Encoding (`pvault_storage::writer::parallel_encode`).
 
-use super::{IngestCluster, IngestMember};
+use super::{CuratedSignalPeptideMode, IngestCluster, IngestMember};
 use crate::metadata::PreDecomposedMemberMeta;
 use pvault_codec::delta_codec::{
     DeltaEncodeContext, DeltaEncodeScratch, try_encode_member_frame_with_scratch,
 };
 use pvault_codec::tables::FrozenStaticCdfTables;
+use pvault_core::biophysics::SignalPeptideOverride;
 use pvault_core::delta::decode_sequence_into;
 use pvault_core::packed::{pack_entropy_2bit, pack_residues_5bit};
 use pvault_core::search::{SyncmerBucketId, extract_open_syncmers_residues};
@@ -350,11 +351,29 @@ fn append_member_header_and_digest(
     })
 }
 
+/// Resolves the authoritative [`SignalPeptideOverride`] for a sequence member being ingested.
+#[inline]
+#[must_use]
+pub fn resolve_member_sp_override(
+    curated_sp_mode: CuratedSignalPeptideMode,
+    accession: &str,
+    description: &str,
+) -> SignalPeptideOverride {
+    if !curated_sp_mode.is_curated() {
+        return SignalPeptideOverride::Predicted;
+    }
+    match crate::metadata::global_uniprot_reference().as_deref() {
+        Some(rt) => rt.resolve_curated_signal_peptide_override(accession, description),
+        None => SignalPeptideOverride::curated_flag(false),
+    }
+}
+
 #[inline]
 fn encode_non_centroid_member_delta_and_biophys(
     cluster: &IngestCluster,
     member: &IngestMember,
     tables: &FrozenStaticCdfTables,
+    curated_sp_mode: CuratedSignalPeptideMode,
     rans_scratch: &mut DeltaEncodeScratch,
     member_seq_scratch: &mut Vec<Residue>,
     cluster_delta_buf: &mut Vec<u8>,
@@ -397,10 +416,12 @@ fn encode_non_centroid_member_delta_and_biophys(
         if !member.c_suffix.is_empty() {
             member_seq_scratch.extend_from_slice(&member.c_suffix);
         }
-        RawSeqBiophys::from_polypeptide(pvault_core::types::PolypeptideSlice::with_termini(
-            member_seq_scratch,
-            member.termini,
-        ))
+        let sp_override =
+            resolve_member_sp_override(curated_sp_mode, &member.accession, &member.description);
+        RawSeqBiophys::from_polypeptide_with_sp_override(
+            pvault_core::types::PolypeptideSlice::with_termini(member_seq_scratch, member.termini),
+            sp_override,
+        )
     };
     Ok((ClusterDeltaOffset(rec_start_u32), exact_len, bio))
 }
@@ -423,9 +444,26 @@ fn inherit_centroid_meta_defaults(
     }
 }
 
+#[inline]
+fn encode_centroid_biophys(
+    cluster: &IngestCluster,
+    member: &IngestMember,
+    curated_sp_mode: CuratedSignalPeptideMode,
+) -> RawSeqBiophys {
+    member.pre_biophys.unwrap_or_else(|| {
+        let sp_override =
+            resolve_member_sp_override(curated_sp_mode, &member.accession, &member.description);
+        RawSeqBiophys::from_polypeptide_with_sp_override(
+            pvault_core::types::PolypeptideSlice::with_termini(&cluster.centroid, member.termini),
+            sp_override,
+        )
+    })
+}
+
 fn encode_single_cluster(
     cluster: &IngestCluster,
     tables: &FrozenStaticCdfTables,
+    curated_sp_mode: CuratedSignalPeptideMode,
     rans_scratch: &mut DeltaEncodeScratch,
     member_seq_scratch: &mut Vec<Residue>,
 ) -> anyhow::Result<EncodedCluster> {
@@ -474,18 +512,14 @@ fn encode_single_cluster(
         member_meta.push(meta_rec);
 
         let (local_delta_offset, exact_delta_len, bio_rec) = if m_idx == 0 {
-            let bio = member.pre_biophys.unwrap_or_else(|| {
-                RawSeqBiophys::from_polypeptide(pvault_core::types::PolypeptideSlice::with_termini(
-                    &cluster.centroid,
-                    member.termini,
-                ))
-            });
+            let bio = encode_centroid_biophys(cluster, member, curated_sp_mode);
             (ClusterDeltaOffset::ZERO, 0u32, bio)
         } else {
             encode_non_centroid_member_delta_and_biophys(
                 cluster,
                 member,
                 tables,
+                curated_sp_mode,
                 rans_scratch,
                 member_seq_scratch,
                 &mut cluster_delta_buf,
@@ -533,6 +567,7 @@ fn encode_single_cluster(
 pub(super) fn encode_clusters_parallel(
     clusters: &[IngestCluster],
     tables: &FrozenStaticCdfTables,
+    curated_sp_mode: CuratedSignalPeptideMode,
 ) -> anyhow::Result<Vec<EncodedCluster>> {
     if clusters.is_empty() {
         return Ok(Vec::new());
@@ -545,6 +580,7 @@ pub(super) fn encode_clusters_parallel(
             out.push(encode_single_cluster(
                 cluster,
                 tables,
+                curated_sp_mode,
                 &mut rans_scratch,
                 &mut member_seq_scratch,
             )?);
@@ -585,6 +621,7 @@ pub(super) fn encode_clusters_parallel(
                     let enc = encode_single_cluster(
                         &clusters[orig_idx],
                         tables,
+                        curated_sp_mode,
                         &mut rans_scratch,
                         &mut member_seq_scratch,
                     )?;

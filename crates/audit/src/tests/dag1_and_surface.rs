@@ -68,6 +68,7 @@ fn build_test_dag1_chain_dto_with_motifs(
         neff: 64.0,
         homolog_count: 120,
         has_signal_peptide: bio.has_signal_peptide,
+        signal_peptide_provenance: bio.signal_peptide_provenance,
         signal_peptide_cleavage_pos: soluble_core_crop.signal_peptide_cleavage_pos,
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
@@ -164,8 +165,8 @@ fn wave1_dag1_human_diagnostics_and_cropped_variant() {
         .iter()
         .find(|v| v.variant_id == "wt_cropped_core")
         .expect("wt_cropped_core variant present");
-    assert_eq!(wt_crop_var.crop_span, cspan(30, 746));
-    assert_eq!(wt_crop_var.sequence.len(), 717);
+    assert_eq!(wt_crop_var.crop_span, cspan(28, 753));
+    assert_eq!(wt_crop_var.sequence.len(), 726);
 
     let diags = build_test_chain_diagnostics_with_motifs(
         &dag1_dto,
@@ -179,7 +180,7 @@ fn wave1_dag1_human_diagnostics_and_cropped_variant() {
         .iter()
         .find(|d| d.code == "TM_IN_CYTOSOLIC")
         .expect("TM_IN_CYTOSOLIC present");
-    assert_eq!(tm_diag.action_payload.as_deref(), Some("30:746"));
+    assert_eq!(tm_diag.action_payload.as_deref(), Some("28:753"));
     assert!(
         diags
             .iter()
@@ -351,33 +352,33 @@ fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
         .expect(
             "TERMINAL_BOUNDARY_CAP_SKIPPED present when soluble_core_crop.crop_applied == true",
         );
-    assert_eq!(cap_diag.span, Some(cspan(30, 746)));
+    assert_eq!(cap_diag.span, Some(cspan(28, 753)));
     assert!(
-        cap_diag.message.contains("30..=746") && !cap_diag.message.contains("887"),
-        "superseded boundary note must match soluble ectodomain crop 30..=746: {}",
+        cap_diag.message.contains("28..=753") && !cap_diag.message.contains("887"),
+        "superseded boundary note must match soluble ectodomain crop 28..=753: {}",
         cap_diag.message
     );
     let tm_diag = diags
         .iter()
         .find(|d| d.code == "TM_IN_CYTOSOLIC")
         .expect("TM_IN_CYTOSOLIC present");
-    assert_eq!(tm_diag.span, Some(cspan(747, 777)));
-    assert_eq!(tm_diag.action_payload.as_deref(), Some("30:746"));
+    assert_eq!(tm_diag.span, Some(cspan(754, 776)));
+    assert_eq!(tm_diag.action_payload.as_deref(), Some("28:753"));
     let idr_diag = diags
         .iter()
         .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
         .expect("LONG_DISORDERED_SEGMENT present");
-    assert_ne!(idr_diag.span, Some(cspan(30, 746)));
+    assert_ne!(idr_diag.span, Some(cspan(28, 753)));
     let sp_diag = diags
         .iter()
         .find(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
         .expect("SIGNAL_PEPTIDE_IN_CYTOSOLIC present");
-    assert_eq!(sp_diag.span, Some(cspan(1, 29)));
+    assert_eq!(sp_diag.span, Some(cspan(1, 27)));
     assert!(
         sp_diag
             .remediation
             .as_deref()
-            .is_some_and(|r| r.contains("30..=746"))
+            .is_some_and(|r| r.contains("28..=753"))
     );
 }
 
@@ -795,7 +796,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
 fn wave5_globular_tm_refutation_preserves_full_3d_surface() {
     let seq: Vec<Residue> = concat!(
         "MKWQEYHNRDFTPKLSQACVGIMNPWYFHDERKSTQACVGIMNPWYFHDERK",
-        "GAVAGAAVGAAVGAAVGAA",
+        "ALVALVVALVALVVALVAA",
         "MKWQEYHNRDFTPKLSQACVGIMNP"
     )
     .bytes()

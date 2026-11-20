@@ -527,7 +527,7 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
             let exported: serde_json::Value = serde_json::from_slice(&std::fs::read(&out_path)?)?;
             assert_eq!(
                 exported["chains"][0]["cleavage_profile"]["mature_span"]["start"].as_u64(),
-                Some(30)
+                Some(28)
             );
             let stage_a_frame = fit_tool_call_response(json!(2), stage_a)?;
             assert!(stage_a_frame.len() < MAX_MCP_RESPONSE_BYTES);

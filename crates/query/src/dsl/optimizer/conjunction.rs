@@ -114,6 +114,7 @@ struct AndConjunctionState {
     max_motif_min_len: u16,
     min_motif_max_len: Option<u16>,
     max_conformations_allowed: f32,
+    curated_sp: bool,
     kept_exprs: Vec<FilterExpr>,
 }
 
@@ -121,7 +122,7 @@ const ALL_TM_HELICES_MASK: u128 = (1u128 << 65) - 1;
 const ALL_COILED_COILS_MASK: u128 = (1u128 << 65) - 1;
 
 impl AndConjunctionState {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, curated_sp: bool) -> Self {
         Self {
             seq_len_iv: DiscreteInterval::full(0u16, u16::MAX),
             seq_len_pred_count: 0,
@@ -170,6 +171,7 @@ impl AndConjunctionState {
             max_motif_min_len: 0,
             min_motif_max_len: None,
             max_conformations_allowed: f32::INFINITY,
+            curated_sp,
             kept_exprs: Vec::with_capacity(cap),
         }
     }
@@ -918,17 +920,6 @@ impl AndConjunctionState {
             return CrossTierPropagationOutcome::Contradiction;
         }
 
-        let min_tm_k = self.tm_helices_mask.trailing_zeros();
-        if min_tm_k >= 1 {
-            self.min_hydro_19_q = self.min_hydro_19_q.max(40);
-        } else if self.tm_helices_mask == 1
-            && self.seq_len_iv.lo >= 19
-            && (self.has_signal_peptide_val == Some(false)
-                || self.intact_n_term_val == Some(false)
-                || self.seq_len_iv.hi < 35)
-        {
-            self.max_hydro_19_q = self.max_hydro_19_q.min(39);
-        }
         if self.min_hydro_19_q > self.max_hydro_19_q {
             bump_rewrite(rewrites);
             return CrossTierPropagationOutcome::Contradiction;
@@ -978,8 +969,10 @@ impl AndConjunctionState {
         let sp_forced_false = self.has_signal_peptide_val == Some(false)
             || self.intact_n_term_val == Some(false)
             || self.seq_len_iv.hi < 35;
-        let impossible_by_topo = (b.implies_mature_tm() && tm_forced_zero)
-            || (b.implies_sp_or_tm() && tm_forced_zero && sp_forced_false);
+        let impossible_by_topo = (!self.curated_sp && b.implies_mature_tm() && tm_forced_zero)
+            || ((b.implies_sp_or_tm() || b.implies_mature_tm())
+                && tm_forced_zero
+                && sp_forced_false);
         impossible_by_lower
             || impossible_by_upper
             || impossible_by_len
@@ -1204,6 +1197,7 @@ impl AndConjunctionState {
 
 pub(super) fn optimize_and(
     children: &[FilterExpr],
+    curated_sp: bool,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
@@ -1216,7 +1210,7 @@ pub(super) fn optimize_and(
         let mut sub_bounds = None;
         let opt = match c {
             FilterExpr::Pred(p) => FilterExpr::Pred(p),
-            other => optimize_node(&other, rewrites, &mut sub_bounds),
+            other => optimize_node(&other, curated_sp, rewrites, &mut sub_bounds),
         };
         match opt {
             FilterExpr::All => {
@@ -1243,7 +1237,7 @@ pub(super) fn optimize_and(
         return FilterExpr::All;
     }
 
-    let mut state = AndConjunctionState::new(flat.len() + 2);
+    let mut state = AndConjunctionState::new(flat.len() + 2, curated_sp);
     for iv in child_len_bounds {
         state.seq_len_iv.tighten_lo(iv.min());
         state.seq_len_iv.tighten_hi(iv.max());

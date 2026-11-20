@@ -166,11 +166,115 @@ const fn is_preferred_primary_alt_loc(alt: u8) -> bool {
     matches!(alt, b'A' | b'1')
 }
 
+/// Returns `true` if `bytes` is a sulfur sidechain heavy atom name (`SG` in Cys, `SD` in Met).
+#[inline]
+#[must_use]
+pub const fn is_sulfur_sidechain_atom_bytes(bytes: &[u8]) -> bool {
+    matches!(trim_ascii_fast(bytes), b"SG" | b"SD")
+}
+
+/// Returns `true` if `alt_loc` (normalized via [`normalize_alt_loc_byte`]) is a primary conformer
+/// eligible for `HETATM` metal/cofactor ingestion (`' '`, `'A'`, or `'1'`).
+#[inline]
+#[must_use]
+pub const fn is_primary_hetatm_alt_loc(alt_loc: u8) -> bool {
+    matches!(alt_loc, b' ' | b'A' | b'1')
+}
+
+/// Deterministic 64-bit FNV-1a instance key identifying a single `HETATM` molecule/ion instance
+/// from `(chain_id, res_seq, ins_code)`.
+#[inline]
+#[must_use]
+pub fn hash_hetatm_instance_key(chain: &[u8], res_seq: &[u8], ins_code: u8) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in trim_ascii_fast(chain) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3_u64);
+    }
+    h ^= 0xFF;
+    h = h.wrapping_mul(0x0100_0000_01b3_u64);
+    for &b in trim_ascii_fast(res_seq) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3_u64);
+    }
+    h ^= 0xFE;
+    h = h.wrapping_mul(0x0100_0000_01b3_u64);
+    h ^= u64::from(ins_code);
+    h.wrapping_mul(0x0100_0000_01b3_u64)
+}
+
+/// Closed 4-variant metal-coordinating donor element classification for non-water, non-artifact
+/// organic `HETATM` heavy atoms (`size_of == 1`, `INV-COFACTOR-VALENCE-28A`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HetatmDonorKind {
+    #[default]
+    None = 0,
+    Nitrogen = 1,
+    Oxygen = 2,
+    Sulfur = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<HetatmDonorKind>() == 1);
+
+impl HetatmDonorKind {
+    /// Classifies an organic `HETATM` heavy atom as a `N`/`O`/`S` coordination donor.
+    ///
+    /// Monoatomic metal ions (`is_structural_transition_metal` / `is_catalytic_alkaline_earth_cation`)
+    /// always return `None` so one metal ion never counts as an organic co-ligand donor for another.
+    #[inline]
+    #[must_use]
+    pub fn from_atom_and_element(
+        code: CofactorCode,
+        atom_name_bytes: &[u8],
+        element_bytes: &[u8],
+    ) -> Self {
+        if code.is_structural_transition_metal() || code.is_catalytic_alkaline_earth_cation() {
+            return Self::None;
+        }
+        let elem = trim_ascii_fast(element_bytes);
+        if !elem.is_empty() {
+            return match elem {
+                b"N" | b"n" => Self::Nitrogen,
+                b"O" | b"o" => Self::Oxygen,
+                b"S" | b"s" => Self::Sulfur,
+                _ => Self::None,
+            };
+        }
+        // Legacy `.pdb` fallback when cols 77-78 element symbol is omitted:
+        // reject 2-letter metal/metalloid symbols starting with N/O/S before checking atom prefix.
+        let name = trim_ascii_fast(atom_name_bytes);
+        if name.is_empty() {
+            return Self::None;
+        }
+        let b0 = name[0].to_ascii_uppercase();
+        if name.len() >= 2 {
+            let b1 = name[1].to_ascii_uppercase();
+            if matches!(
+                [b0, b1],
+                [b'N', b'A' | b'I' | b'B' | b'D' | b'E' | b'P']
+                    | [b'O', b'S']
+                    | [b'S', b'C' | b'E' | b'I' | b'M' | b'N' | b'R' | b'B' | b'G']
+            ) {
+                return Self::None;
+            }
+        }
+        match b0 {
+            b'N' => Self::Nitrogen,
+            b'O' => Self::Oxygen,
+            b'S' => Self::Sulfur,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Single `MODEL 1` heavy `HETATM` atom belonging to a non-solvent biological cofactor or ligand.
 #[derive(Copy, Clone, Debug)]
 pub struct HetatmHeavyAtom {
     pub code: CofactorCode,
     pub xyz: [f32; 3],
+    pub donor_kind: HetatmDonorKind,
+    pub instance_key: u64,
 }
 
 /// Stack-allocated per-residue heavy-atom accumulator (`zero heap allocations` per atom row).
@@ -181,6 +285,7 @@ pub struct ResidueAtomAccumulator {
     pub chi_present_mask: u8,
     pub sidechain_coords: [[f32; 3]; 6],
     pub sidechain_count: u8,
+    pub sidechain_is_sulfur_mask: u8,
     pub present_mask: u8,
     pub locked_alt_loc: u8,
     pub backbone_nonblank_mask: u8,
@@ -214,6 +319,7 @@ impl ResidueAtomAccumulator {
             chi_present_mask: 0,
             sidechain_coords: [[0.0; 3]; 6],
             sidechain_count: 0,
+            sidechain_is_sulfur_mask: 0,
             present_mask: 0,
             locked_alt_loc: b' ',
             backbone_nonblank_mask: 0,
@@ -263,9 +369,13 @@ impl ResidueAtomAccumulator {
             self.chi_nonblank_mask = 0;
             if self.sidechain_nonblank_mask != 0 {
                 let mut dst = 0usize;
+                let mut new_sulfur_mask = 0u8;
                 for src in 0..usize::from(self.sidechain_count) {
                     if (self.sidechain_nonblank_mask & (1u8 << src)) == 0 {
                         self.sidechain_coords[dst] = self.sidechain_coords[src];
+                        if (self.sidechain_is_sulfur_mask & (1u8 << src)) != 0 {
+                            new_sulfur_mask |= 1u8 << dst;
+                        }
                         dst += 1;
                     }
                 }
@@ -276,6 +386,7 @@ impl ResidueAtomAccumulator {
                 {
                     self.sidechain_count = dst as u8;
                 }
+                self.sidechain_is_sulfur_mask = new_sulfur_mask;
                 self.sidechain_nonblank_mask = 0;
             }
             self.locked_alt_loc = alt_loc;
@@ -367,11 +478,21 @@ impl ResidueAtomAccumulator {
 
     #[inline]
     pub fn record_sidechain_atom(&mut self, xyz: [f32; 3]) {
-        self.record_sidechain_atom_with_alt(b' ', xyz);
+        self.record_sidechain_atom_with_alt_and_sulfur(b' ', xyz, false);
     }
 
     #[inline]
     pub fn record_sidechain_atom_with_alt(&mut self, alt_loc: u8, xyz: [f32; 3]) {
+        self.record_sidechain_atom_with_alt_and_sulfur(alt_loc, xyz, false);
+    }
+
+    #[inline]
+    pub fn record_sidechain_atom_with_alt_and_sulfur(
+        &mut self,
+        alt_loc: u8,
+        xyz: [f32; 3],
+        is_sulfur: bool,
+    ) {
         if !self.accept_or_upgrade_alt_loc(alt_loc) {
             return;
         }
@@ -380,6 +501,9 @@ impl ResidueAtomAccumulator {
             self.sidechain_coords[idx] = xyz;
             if alt_loc != b' ' {
                 self.sidechain_nonblank_mask |= 1u8 << idx;
+            }
+            if is_sulfur {
+                self.sidechain_is_sulfur_mask |= 1u8 << idx;
             }
             self.sidechain_count += 1;
         }

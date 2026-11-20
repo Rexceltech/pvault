@@ -89,6 +89,8 @@ pub(super) fn build_synthetic_precomputed_3d(
             states_3di,
             span,
             full_chain_len: u16::try_from(chain_residues.len()).ok(),
+            seqres_n_lead: 0,
+            seqres_c_tail: 0,
             mean_plddt: Some(88),
             mean_b_factor: None,
             resolution_angstroms: None,

@@ -67,6 +67,7 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
         neff: 1.0,
         homolog_count: 0,
         has_signal_peptide: bio.has_signal_peptide,
+        signal_peptide_provenance: bio.signal_peptide_provenance,
         signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(poly).and_then(ConstructPos1::new),
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,

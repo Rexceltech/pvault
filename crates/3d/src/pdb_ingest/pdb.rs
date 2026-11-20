@@ -3,8 +3,9 @@
 
 use super::ParsedStructureChain;
 use super::accumulator::{
-    BackboneAtomSlot, ChiAtomSlot, HetatmHeavyAtom, ResidueAccumulatorKey, ResidueAtomHeader,
-    SeqIdOrigin, is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes,
+    BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ResidueAccumulatorKey,
+    ResidueAtomHeader, SeqIdOrigin, hash_hetatm_instance_key, is_coordinating_sidechain_atom_bytes,
+    is_hydrogen_atom_bytes, is_primary_hetatm_alt_loc, is_sulfur_sidechain_atom_bytes,
     normalize_alt_loc_byte,
 };
 use super::ascii::{parse_f32_fast_bytes, parse_i32_fast_bytes, parse_u16_fast_bytes};
@@ -216,8 +217,66 @@ fn apply_pdb_seqres_line(line: &str, meta: &mut ExtractedStructureMeta) {
     if ce.full_chain_len == 0 {
         ce.full_chain_len = n;
     }
+    if bytes.len() > 19 {
+        let end = bytes.len().min(70);
+        for tok in bytes[19..end].split(u8::is_ascii_whitespace) {
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(res) = parse_three_letter_residue_bytes(tok) {
+                ce.seqres_residues.push(res);
+            } else {
+                // Keep exact 1-to-1 SEQRES indexing even for modified/non-standard monomers
+                ce.seqres_residues.push(pvault_core::types::Residue::X);
+            }
+        }
+    }
     if meta.full_chain_len == 0 {
         meta.full_chain_len = n;
+    }
+}
+
+#[inline]
+fn try_push_pdb_non_polymer_hetatm(
+    bytes: &[u8],
+    alt_loc: u8,
+    current_model_num: u16,
+    hetatm_atoms: &mut Vec<HetatmHeavyAtom>,
+) {
+    if current_model_num != 1
+        || !is_primary_hetatm_alt_loc(alt_loc)
+        || hetatm_atoms.len() >= MAX_HETATM_ATOMS_PER_ENTRY
+    {
+        return;
+    }
+    let atom_name_bytes = &bytes[12..16];
+    let comp_bytes = &bytes[17..20];
+    let elem_bytes = bytes.get(76..78).unwrap_or(&[]);
+    if !is_hydrogen_atom_bytes(atom_name_bytes, elem_bytes)
+        && let Ok(comp_str) = std::str::from_utf8(comp_bytes)
+        && let Some(code) = CofactorCode::from_hetatm_comp_id(comp_str)
+        && let (Some(x), Some(y), Some(z)) = (
+            parse_f32_fast_bytes(&bytes[30..38]),
+            parse_f32_fast_bytes(&bytes[38..46]),
+            parse_f32_fast_bytes(&bytes[46..54]),
+        )
+    {
+        let chain_ch = bytes.get(21).copied().unwrap_or(b'A');
+        let chain_buf = [if chain_ch.is_ascii_whitespace() {
+            b'A'
+        } else {
+            chain_ch
+        }];
+        let res_seq_bytes = bytes.get(22..26).unwrap_or(b"0");
+        let ins_code = bytes.get(26).copied().unwrap_or(b' ');
+        let donor_kind = HetatmDonorKind::from_atom_and_element(code, atom_name_bytes, elem_bytes);
+        let instance_key = hash_hetatm_instance_key(&chain_buf, res_seq_bytes, ins_code);
+        hetatm_atoms.push(HetatmHeavyAtom {
+            code,
+            xyz: [x, y, z],
+            donor_kind,
+            instance_key,
+        });
     }
 }
 
@@ -241,22 +300,8 @@ fn push_pdb_atom_line(
     }
 
     let Some(residue) = parse_three_letter_residue_bytes(comp_bytes) else {
-        if is_hetatm && current_model_num == 1 && hetatm_atoms.len() < MAX_HETATM_ATOMS_PER_ENTRY {
-            let elem_bytes = bytes.get(76..78).unwrap_or(&[]);
-            if !is_hydrogen_atom_bytes(atom_name_bytes, elem_bytes)
-                && let Ok(comp_str) = std::str::from_utf8(comp_bytes)
-                && let Some(code) = CofactorCode::from_hetatm_comp_id(comp_str)
-                && let (Some(x), Some(y), Some(z)) = (
-                    parse_f32_fast_bytes(&bytes[30..38]),
-                    parse_f32_fast_bytes(&bytes[38..46]),
-                    parse_f32_fast_bytes(&bytes[46..54]),
-                )
-            {
-                hetatm_atoms.push(HetatmHeavyAtom {
-                    code,
-                    xyz: [x, y, z],
-                });
-            }
+        if is_hetatm {
+            try_push_pdb_non_polymer_hetatm(bytes, alt_loc, current_model_num, hetatm_atoms);
         }
         return;
     };
@@ -321,7 +366,8 @@ fn push_pdb_atom_line(
             builder.push_chi_atom(hdr, chi_slot, [x, y, z]);
         }
         if is_coord_sc {
-            builder.push_sidechain_atom(hdr, [x, y, z]);
+            let is_sulfur = is_sulfur_sidechain_atom_bytes(atom_name_bytes);
+            builder.push_sidechain_atom_with_sulfur(hdr, [x, y, z], is_sulfur);
         }
     }
 }

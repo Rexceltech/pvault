@@ -18,10 +18,14 @@ pub(crate) mod sort;
 pub(crate) use context::{DslEval, DslVaultEnv};
 
 use bytes::Bytes;
-use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto, inferred_len_bounds_for_mw};
+use pvault_core::biophysics::{
+    BiophysicsMetric, BiophysicsSummaryDto, SignalPeptideOverride, SignalPeptideProvenance,
+    SoaBiophysView, inferred_len_bounds_for_mw,
+};
 use pvault_core::types::{
     BiophysicsColumnId, ClusterId, LengthBucket, Residue, SeqId, SeqLenInterval,
-    TOPOLOGY_CC_SENTINEL, TOPOLOGY_IDR_SENTINEL, TOPOLOGY_TM_SENTINEL, TaxId,
+    TOPOLOGY_CC_SENTINEL, TOPOLOGY_IDR_SENTINEL, TOPOLOGY_TM_SENTINEL, TaxId, unpack_topology_sp,
+    unpack_topology_tm,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -32,10 +36,48 @@ use super::ast::{
     MetadataFilterReport, MetadataFilterSummaryDto, NumericPredicate, PredicatePolarity,
     TaxonCountDto,
 };
-use super::optimizer::optimize_filter_expr;
+use super::optimizer::optimize_filter_expr_with_curated_sp;
 use crate::p3d_join::P3dJoinIndex;
 use crate::reader::CentroidProfile;
 use pvault_storage::backend::VaultStorage;
+
+/// Hydrates a [`BiophysicsSummaryDto`] from decoded residues while preserving authoritative
+/// curated Swiss-Prot `FT SIGNAL` status (`VAULT_FLAG_CURATED_SIGNAL_PEPTIDE`) and non-sentinel
+/// Section 6 `tm_helices` / `longest_idr` counts (`INV-SP-CURATED-HYDRATION-PARITY`).
+#[must_use]
+pub(crate) fn hydrate_biophysics_for_vault_seq(
+    poly: pvault_core::types::PolypeptideSlice<'_>,
+    soa_opt: Option<&SoaBiophysView<'_>>,
+    seq_idx: usize,
+    curated_sp: bool,
+) -> BiophysicsSummaryDto {
+    if !curated_sp {
+        return BiophysicsSummaryDto::from_polypeptide_with_sp_override(
+            poly,
+            SignalPeptideOverride::Predicted,
+        );
+    }
+    let Some(soa) = soa_opt else {
+        return BiophysicsSummaryDto::from_polypeptide_with_sp_override(
+            poly,
+            SignalPeptideOverride::curated_flag(false),
+        );
+    };
+    let raw = soa.raw_seq_biophys(seq_idx);
+    let sp_flag = unpack_topology_sp(raw.topology_q);
+    let mut dto = BiophysicsSummaryDto::from_polypeptide_with_sp_override(
+        poly,
+        SignalPeptideOverride::curated_flag(sp_flag),
+    );
+    let stored_tm = unpack_topology_tm(raw.topology_q);
+    if stored_tm < TOPOLOGY_TM_SENTINEL {
+        dto.tm_helices = stored_tm;
+    }
+    if raw.longest_idr < TOPOLOGY_IDR_SENTINEL {
+        dto.longest_idr = raw.longest_idr;
+    }
+    dto
+}
 
 /// Indicates whether `DslEval::build_filter_report_from_bitmap_with_cluster_count`
 /// should compute the matched cluster count from `ClusterDir` or reuse a caller-supplied count.
@@ -466,7 +508,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         if !expr_needs_ast_optimizer(expr) {
             return self.eval_top_expr_with_cluster_count(expr, base_cands);
         }
-        let plan = optimize_filter_expr(expr);
+        let plan =
+            optimize_filter_expr_with_curated_sp(expr, self.reader().has_curated_signal_peptide());
         if plan.short_circuited_empty {
             return Ok((RoaringBitmap::new(), ClusterCountSource::Precomputed(0)));
         }
@@ -875,7 +918,9 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
     ) -> anyhow::Result<O::Output> {
-        let opt = optimize_filter_expr(expr).expr;
+        let opt =
+            optimize_filter_expr_with_curated_sp(expr, self.reader().has_curated_signal_peptide())
+                .expr;
         if page.limit == 0 {
             return Ok(O::Output::default());
         }
@@ -925,7 +970,11 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         }
         let sort_chain = page.effective_sort_chain();
         if sort_chain.len() > 1 && sort_chain.requires_post_selection_refinement() {
-            let opt = optimize_filter_expr(expr).expr;
+            let opt = optimize_filter_expr_with_curated_sp(
+                expr,
+                self.reader().has_curated_signal_peptide(),
+            )
+            .expr;
             let bm = self.eval_expr_with_candidates(&opt, self.universe_mask())?;
             return self.materialize_filter_page_with_expr(&bm, page, Some(&opt));
         }
@@ -1445,6 +1494,11 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             .flatten();
         let is_monotonic = raw_ids.windows(2).all(|w| w[0] <= w[1]);
         let mut cursor_join_idx = 0usize;
+        let sp_prov = if reader.has_curated_signal_peptide() {
+            SignalPeptideProvenance::Curated
+        } else {
+            SignalPeptideProvenance::Predicted
+        };
         let mut records = Vec::with_capacity(raw_ids.len());
         let mut seq_cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
 
@@ -1485,7 +1539,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                     && dto.coiled_coils < TOPOLOGY_CC_SENTINEL
                     && dto.longest_idr < TOPOLOGY_IDR_SENTINEL
                 {
-                    dto
+                    dto.with_sp_provenance(sp_prov)
                 } else {
                     self.decode_exact_page_record_biophysics(
                         seq_id,
@@ -1567,11 +1621,17 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                 .decode_sequence_with_cluster_cache(seq_id, seq_cluster_cache, seq_scratch)
                 .is_ok()
         {
-            BiophysicsSummaryDto::from_polypeptide(
+            let reader = self.reader();
+            let view = reader.index_view();
+            let soa_opt = view.soa_biophys();
+            hydrate_biophysics_for_vault_seq(
                 pvault_core::types::PolypeptideSlice::with_termini(
                     seq_scratch,
-                    self.reader().seq_termini_at(seq_id),
+                    reader.seq_termini_at(seq_id),
                 ),
+                soa_opt.as_ref(),
+                raw_id as usize,
+                reader.has_curated_signal_peptide(),
             )
         } else {
             BiophysicsSummaryDto::default()

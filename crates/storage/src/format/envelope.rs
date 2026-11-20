@@ -18,6 +18,14 @@ pub const PVPACK10_LEGACY_MAGIC: [u8; 8] = *b"PVPACK10";
 /// 64-byte-aligned sparse `u32` escape table for `>= 65,535 B` member frames (`INV-SEQ-DIR-LARGE-RECORD-ESCAPE`).
 pub const HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS: u64 = 1 << 0;
 
+/// `RawHeader.flags` bit (`1 << 1`) indicating Section 6 (`SoaBiophysIndex`) `has_signal_peptide`
+/// bits were populated from curated `UniProt` Swiss-Prot `FT SIGNAL` annotations rather than
+/// de novo von Heijne (1986) PSSM predictions (`INV-SP-CURATED-HYDRATION-PARITY`).
+pub const VAULT_FLAG_CURATED_SIGNAL_PEPTIDE: u64 = 1 << 1;
+
+/// Alias for [`VAULT_FLAG_CURATED_SIGNAL_PEPTIDE`].
+pub const HEADER_FLAG_CURATED_SIGNAL_PEPTIDE: u64 = VAULT_FLAG_CURATED_SIGNAL_PEPTIDE;
+
 /// 64-byte header preceding the sparse `u32` large-delta escape entries at the tail of Section 2
 /// when [`HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS`] is set (`INV-SEQ-DIR-LARGE-RECORD-ESCAPE`).
 #[repr(C)]

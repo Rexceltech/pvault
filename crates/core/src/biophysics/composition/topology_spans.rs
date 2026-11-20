@@ -1,10 +1,10 @@
 //! 1-based construct topology span ADTs, Harbury coiled-coil oligomerization / stutter trackers,
 //! and peer-reviewed `SEG20` (Wootton & Federhen 1993) / `TOP-IDP25` (Campen et al. 2008) IDR span scanners.
 
-use super::super::{KYTE_DOOLITTLE_TENTHS_32, KYTE_DOOLITTLE_TM_WINDOW, Residue};
+use super::super::{KYTE_DOOLITTLE_TENTHS_32, Residue};
 use super::topology::{
-    COILED_COIL_28_THRESHOLD, COILED_COIL_WINDOW, KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS,
-    LUPAS_MTIDK_PHASE_LUT, SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10,
+    COILED_COIL_28_THRESHOLD, COILED_COIL_WINDOW, LUPAS_MTIDK_PHASE_LUT, SEG_IDR_WINDOW,
+    SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10, visit_hessa_tm_spans_residues,
 };
 use crate::types::ConstructSpan1;
 use serde::{Deserialize, Serialize};
@@ -216,78 +216,10 @@ impl CoiledCoilCoreCounts {
     }
 }
 
-fn push_or_merge_tm_topology_span(
-    spans: &mut Vec<TopologySpanDto>,
-    window: ResidueSpan1Based,
-    score: f32,
-) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "2 * KYTE_DOOLITTLE_TM_WINDOW == 38 fits in u16"
-    )]
-    let max_single_tm_len = (2 * KYTE_DOOLITTLE_TM_WINDOW) as u16;
-    if let Some(last) = spans
-        .iter_mut()
-        .rev()
-        .find(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-        && window.start_pos <= last.span.end_1based().saturating_add(1)
-        && window
-            .end_pos
-            .saturating_sub(last.span.start_1based())
-            .saturating_add(1)
-            <= max_single_tm_len
-    {
-        if let Some(merged) = ConstructSpan1::from_raw_1based(
-            last.span.start_1based(),
-            last.span.end_1based().max(window.end_pos),
-        ) {
-            last.span = merged;
-        }
-        if score > last.peak_score {
-            last.peak_score = score;
-        }
-        return;
-    }
-    if let Some(span) = window.to_span1() {
-        spans.push(TopologySpanDto {
-            kind: TopologySpanKind::TransmembraneHelix,
-            span,
-            peak_score: score,
-            oligomer_state: None,
-            heptad_stutters: None,
-        });
-    }
-}
-
-/// Maximum 19-aa Kyte-Doolittle sum in tenths (`2.20 * 190 == 418`) where interior charged-pair
-/// rejection applies (`INV-WAVE5-TM-CHARGED-GUARD-1`). Genuine multi-leucine transmembrane helices
-/// with mean hydropathy `>= 2.20` always pass.
-const KD_TM_CHARGED_GUARD_CEILING_TENTHS: i32 = 418;
-
-#[inline]
-fn is_globular_charged_beta_strand_window(window: &[Residue], kd_sum_tenths: i32) -> bool {
-    if kd_sum_tenths >= KD_TM_CHARGED_GUARD_CEILING_TENTHS
-        || window.len() < KYTE_DOOLITTLE_TM_WINDOW
-    {
-        return false;
-    }
-    let interior = &window[1..KYTE_DOOLITTLE_TM_WINDOW - 1];
-    let mut interior_charged = 0u8;
-    for &r in interior {
-        if matches!(r, Residue::D | Residue::E | Residue::K | Residue::R) {
-            interior_charged += 1;
-            if interior_charged >= 2 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    reason = "seq_len_u16: u16 bounds all 1-based positions i + 1 <= u16::MAX, and 19-aa kd_sum in [-855, 855] is exact in IEEE-754 f32"
+    reason = "seq_len_u16: u16 bounds 1-based TM span coordinates <= u16::MAX, and dg_mcal in [-20_000, +2_000] is exact in IEEE-754 f32"
 )]
 pub(super) fn append_tm_topology_spans(
     residues: &[Residue],
@@ -296,42 +228,26 @@ pub(super) fn append_tm_topology_spans(
     spans: &mut Vec<TopologySpanDto>,
 ) {
     let seq_len = usize::from(seq_len_u16).min(residues.len());
-    if seq_len.saturating_sub(mature_start) < KYTE_DOOLITTLE_TM_WINDOW {
+    if mature_start >= seq_len {
         return;
     }
-    let mut kd_sum = 0i32;
-    let first_win = &residues[mature_start..mature_start + KYTE_DOOLITTLE_TM_WINDOW];
-    for &r in first_win {
-        kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(r.as_u8() & 0x1F)]);
-    }
-    if kd_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS
-        && !is_globular_charged_beta_strand_window(first_win, kd_sum)
-    {
-        push_or_merge_tm_topology_span(
-            spans,
-            ResidueSpan1Based::new(
-                (mature_start + 1) as u16,
-                (mature_start + KYTE_DOOLITTLE_TM_WINDOW) as u16,
-            ),
-            ((kd_sum as f32) / 190.0 * 100.0).round() / 100.0,
-        );
-    }
-    for i in (mature_start + KYTE_DOOLITTLE_TM_WINDOW)..seq_len {
-        let win_start = i + 1 - KYTE_DOOLITTLE_TM_WINDOW;
-        let out_r = residues[i - KYTE_DOOLITTLE_TM_WINDOW];
-        let in_r = residues[i];
-        kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(in_r.as_u8() & 0x1F)])
-            - i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(out_r.as_u8() & 0x1F)]);
-        if kd_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS
-            && !is_globular_charged_beta_strand_window(&residues[win_start..=i], kd_sum)
-        {
-            push_or_merge_tm_topology_span(
-                spans,
-                ResidueSpan1Based::new((win_start + 1) as u16, (i + 1) as u16),
-                ((kd_sum as f32) / 190.0 * 100.0).round() / 100.0,
-            );
+    let mature = &residues[mature_start..seq_len];
+    visit_hessa_tm_spans_residues(mature, |tm| {
+        let start_1 = (mature_start + tm.start_0based + 1) as u16;
+        let end_1 = (mature_start + tm.start_0based + tm.len) as u16;
+        if let Some(span) = ConstructSpan1::from_raw_1based(start_1, end_1) {
+            // Store insertion stability (-DeltaG_app in kcal/mol, rounded to 0.01) so higher
+            // peak_score universally indicates stronger membrane insertion across primary_tm_span.
+            let stability_kcal = (((-tm.dg_mcal) as f32) / 1000.0 * 100.0).round() / 100.0;
+            spans.push(TopologySpanDto {
+                kind: TopologySpanKind::TransmembraneHelix,
+                span,
+                peak_score: stability_kcal,
+                oligomer_state: None,
+                heptad_stutters: None,
+            });
         }
-    }
+    });
 }
 
 /// Sliding 28-residue heptad ring + Harbury oligomer/stutter tracker for `TopologySpanKind::CoiledCoil`.

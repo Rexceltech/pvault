@@ -6,7 +6,7 @@ use super::assembly::{
     ParsedAssemblyGenRule, ParsedAssemblyOper, PendingKvAssemblyGen, PendingKvOperList,
 };
 use core::num::NonZeroU16;
-use pvault_core::types::{ExperimentalResolution, StructureSource, TaxId};
+use pvault_core::types::{ExperimentalResolution, Residue, StructureSource, TaxId};
 use std::fmt::Write as _;
 
 /// Niche-optimized 1-based `AlphaFold` fragment identifier (`AF-<ACC>-F<N>-model_v4`).
@@ -44,8 +44,12 @@ impl AlphaFoldFragmentId {
     }
 }
 
-/// Parses an `AlphaFold` entry or filename stem (e.g. `"AF-P0A6F5-F1-model_v4.cif.gz"` or `"AF-P0A6F5-F2"`)
-/// into `(uniprot_accession, Option<AlphaFoldFragmentId>)`.
+/// Parses an `AlphaFold` entry or filename stem (e.g. `"AF-P0A6F5-F1-model_v6.cif.gz"`,
+/// `"AF-P08644-2-F1-model_v6.cif.gz"`, or `"AF-P08644-2-F2"`) into
+/// `(uniprot_accession_with_optional_isoform, AlphaFoldFragmentId)`.
+///
+/// Supports reviewed AFDB v6 isoforms `<BASE_ACC>-<ISOFORM_POS_INT>` where `<ISOFORM_POS_INT>`
+/// is `1..=4` ASCII digits with no leading zero (`1..=9999`) and total accession length `<= 24`.
 #[must_use]
 pub fn parse_alphafold_identifier(raw_stem_or_entry: &str) -> Option<(&str, AlphaFoldFragmentId)> {
     let base = raw_stem_or_entry
@@ -55,16 +59,42 @@ pub fn parse_alphafold_identifier(raw_stem_or_entry: &str) -> Option<(&str, Alph
     let rest = base
         .strip_prefix("AF-")
         .or_else(|| base.strip_prefix("af-"))?;
-    let mut parts = rest.split('-');
-    let acc = parts.next()?.trim();
-    if acc.is_empty() {
+    let mut split_iter = rest.split('-');
+    let first = split_iter.next()?;
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
-    let frag_part = parts.next()?;
-    let frag_digits = frag_part
+    let second = split_iter.next()?;
+    let (acc, frag_part) = if let Some(frag_digits) = second
         .strip_prefix('F')
-        .or_else(|| frag_part.strip_prefix('f'))?;
-    let frag_num: u16 = frag_digits.parse().ok()?;
+        .or_else(|| second.strip_prefix('f'))
+    {
+        (first, frag_digits)
+    } else {
+        // Optional reviewed isoform suffix: 1..=4 ASCII digits, no leading zero
+        if !(1..=4).contains(&second.len())
+            || second.starts_with('0')
+            || !second.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let third = split_iter.next()?;
+        let frag_digits = third
+            .strip_prefix('F')
+            .or_else(|| third.strip_prefix('f'))?;
+        let acc_len = first.len() + 1 + second.len();
+        (&rest[..acc_len], frag_digits)
+    };
+    if acc.is_empty() || acc.len() > 24 {
+        return None;
+    }
+    if frag_part.is_empty()
+        || frag_part.starts_with('0')
+        || !frag_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frag_num: u16 = frag_part.parse().ok()?;
     let frag_id = AlphaFoldFragmentId::new(frag_num)?;
     Some((acc, frag_id))
 }
@@ -177,6 +207,7 @@ pub(super) struct PerChainExtractedMeta {
     pub(super) db_code: String,
     pub(super) ref_align: ChainRefAlignment,
     pub(super) full_chain_len: u32,
+    pub(super) seqres_residues: Vec<Residue>,
 }
 
 #[derive(Default)]
@@ -467,6 +498,14 @@ impl ExtractedStructureMeta {
         })
     }
 
+    #[must_use]
+    pub(super) fn seqres_residues_for_chain(&self, chain_label: &str) -> &[Residue] {
+        self.chains
+            .iter()
+            .find(|c| c.chain_label.eq_ignore_ascii_case(chain_label))
+            .map_or(&[], |c| c.seqres_residues.as_slice())
+    }
+
     pub(super) fn entity_id_for_strand(&self, chain_label: &str) -> Option<String> {
         self.entities
             .iter()
@@ -523,7 +562,8 @@ impl ExtractedStructureMeta {
             .unwrap_or(self.db_accession.as_str());
 
         if let Some((af_acc, frag_id)) = af_from_entry {
-            let base_acc = if effective_db_acc.is_empty() {
+            let is_explicit_isoform = af_acc.contains('-');
+            let base_acc = if is_explicit_isoform || effective_db_acc.is_empty() {
                 af_acc
             } else {
                 effective_db_acc
@@ -533,7 +573,8 @@ impl ExtractedStructureMeta {
             } else {
                 format!("{base_acc}-F{}", frag_id.get())
             };
-            let secondary = if frag_id.is_canonical_f1()
+            let secondary = if !is_explicit_isoform
+                && frag_id.is_canonical_f1()
                 && !self.db_code.is_empty()
                 && !self.db_code.eq_ignore_ascii_case(&primary_accession)
             {

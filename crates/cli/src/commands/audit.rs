@@ -209,6 +209,7 @@ pub(super) fn attach_cli_hoisted_suite(
                 "construct_topology".to_owned(),
                 serde_json::json!({
                     "has_signal_peptide": biophys.has_signal_peptide,
+                    "signal_peptide_provenance": biophys.signal_peptide_provenance,
                     "signal_peptide_cleavage_pos": sp_cleavage_pos,
                     "tm_helices": biophys.tm_helices,
                     "coiled_coils": biophys.coiled_coils,
@@ -473,10 +474,15 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
         );
     }
     append_cleavage_profile_text(out, &ch.cleavage_profile);
+    let sp_prov = ch.signal_peptide_provenance.map_or(
+        "predicted",
+        pvault_core::biophysics::SignalPeptideProvenance::as_str,
+    );
     let _ = writeln!(
         out,
-        "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
+        "  Construct Topology: has_signal_peptide={} [{}] cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
         ch.has_signal_peptide,
+        sp_prov,
         ch.signal_peptide_cleavage_pos
             .map(pvault_core::types::Pos1::get),
         ch.tm_helices,

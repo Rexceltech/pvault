@@ -3,7 +3,6 @@
 
 use super::{
     AaComposition, NDegronAuditDto, evaluate_n_degron_audit, scan_terminal_engineering_cassettes,
-    signal_peptide_cleavage_pos,
 };
 use crate::types::{ConstructPos1, ConstructSpan1};
 use serde::{Deserialize, Serialize};
@@ -243,13 +242,28 @@ fn format_combined_protease_site(
 /// polypeptide (`mature_span`), and the tag-free biological target
 /// insert (`target_core_span`, `MIN_MATURE_CORE_LEN = 12`).
 #[must_use]
+pub fn evaluate_cleavage_and_mature_profile(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+) -> CleavageMatureProfileDto {
+    evaluate_cleavage_and_mature_profile_with_sp(
+        polypeptide,
+        intent,
+        super::SignalPeptideOverride::Predicted,
+    )
+}
+
+/// Evaluates [`CleavageMatureProfileDto`] honoring an explicit [`super::SignalPeptideOverride`]
+/// (`INV-SP-CURATED-HYDRATION-PARITY`).
+#[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
 )]
-pub fn evaluate_cleavage_and_mature_profile(
+pub fn evaluate_cleavage_and_mature_profile_with_sp(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
+    sp_override: super::SignalPeptideOverride,
 ) -> CleavageMatureProfileDto {
     let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
@@ -262,9 +276,10 @@ pub fn evaluate_cleavage_and_mature_profile(
     }
 
     let slice = &residues[..seq_len];
-    let outer_sp = polypeptide
-        .subslice(0..seq_len)
-        .and_then(signal_peptide_cleavage_pos);
+    let outer_sp = polypeptide.subslice(0..seq_len).and_then(|sub| {
+        let resolved = super::resolve_signal_peptide_residues(sub, sp_override);
+        (resolved.cleavage_end > 0).then_some(resolved.cleavage_end)
+    });
     let cassette = scan_terminal_engineering_cassettes(slice, outer_sp);
     let mut detected_tags = cassette.detected_tags;
 

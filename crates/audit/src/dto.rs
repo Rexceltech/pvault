@@ -347,6 +347,8 @@ pub struct ChainViabilityDto {
     pub neff: f32,
     pub homolog_count: usize,
     pub has_signal_peptide: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_peptide_provenance: Option<pvault_core::biophysics::SignalPeptideProvenance>,
     pub signal_peptide_cleavage_pos: Option<ConstructPos1>,
     pub tm_helices: u8,
     pub coiled_coils: u8,

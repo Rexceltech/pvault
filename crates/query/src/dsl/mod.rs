@@ -30,7 +30,9 @@ pub use explain::{
     ExplainTier0ExprDto, ExplainTier0SubCost, ExplainTopLevelStrategy, QueryExplainPlanDto,
     format_filter_expr,
 };
-pub use optimizer::{OptimizedFilterPlan, optimize_filter_expr};
+pub use optimizer::{
+    OptimizedFilterPlan, optimize_filter_expr, optimize_filter_expr_with_curated_sp,
+};
 pub use presets::{
     QueryPresetCategory, QueryPresetDto, QueryPresetEntry, SCIENTIFIC_QUERY_PLAYBOOK,
     resolve_query_preset, search_query_presets, suggest_query_presets,

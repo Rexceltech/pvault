@@ -1,6 +1,6 @@
 //! Terminal Boundary Secondary-Structure Cap & Reference Truncation Evaluators.
 
-use super::{CleavageMatureProfileDto, MIN_MATURE_CORE_LEN, signal_peptide_cleavage_pos};
+use super::{CleavageMatureProfileDto, MIN_MATURE_CORE_LEN};
 use crate::types::{Canonical, Construct, ConstructSpan1, FrameProjection, Residue};
 use serde::{Deserialize, Serialize};
 
@@ -268,14 +268,31 @@ fn snap_terminal_cap_indices(
 /// structured secondary-structure cap, retain an uncleaved N-terminal signal peptide leader, or leave a
 /// terminal hydrophobic / proline-rich disordered overhang, proposing a 1-click snapped loop range.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Sequence indices are bounded by u16::MAX"
-)]
 pub fn evaluate_terminal_boundary_caps(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     start_1based: u16,
     end_1based: u16,
+) -> TerminalBoundaryCapAuditDto {
+    evaluate_terminal_boundary_caps_with_sp(
+        polypeptide,
+        start_1based,
+        end_1based,
+        super::super::SignalPeptideOverride::Predicted,
+    )
+}
+
+/// Audits terminal boundary caps honoring an explicit [`super::super::SignalPeptideOverride`]
+/// (`INV-SP-CURATED-HYDRATION-PARITY`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices are bounded by u16::MAX"
+)]
+pub fn evaluate_terminal_boundary_caps_with_sp(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    start_1based: u16,
+    end_1based: u16,
+    sp_override: super::super::SignalPeptideOverride,
 ) -> TerminalBoundaryCapAuditDto {
     let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
@@ -289,10 +306,10 @@ pub fn evaluate_terminal_boundary_caps(
     let e_idx = usize::from(end_1based.saturating_sub(1)).min(seq_len - 1);
     let uncleaved_sp_end = (s_idx == 0)
         .then(|| {
-            polypeptide
-                .subslice(0..seq_len)
-                .and_then(signal_peptide_cleavage_pos)
-                .map(usize::from)
+            polypeptide.subslice(0..seq_len).and_then(|sub| {
+                let resolved = super::super::resolve_signal_peptide_residues(sub, sp_override);
+                (resolved.cleavage_end > 0).then_some(usize::from(resolved.cleavage_end))
+            })
         })
         .flatten()
         .filter(|&sp_e| sp_e > 0 && sp_e + MIN_MATURE_CORE_LEN <= e_idx);

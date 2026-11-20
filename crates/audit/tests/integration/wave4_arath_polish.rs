@@ -795,8 +795,8 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
         ch.soluble_core_crop
             .recommended_span
             .map(|s| (s.start_1based(), s.end_1based())),
-        Some((30, 746)),
-        "DAG1_HUMAN must retain 30..=746 soluble ectodomain crop protecting Cys669-Cys713 disulfide, got {:?}",
+        Some((28, 753)),
+        "DAG1_HUMAN must retain 28..=753 soluble ectodomain crop protecting Cys669-Cys713 disulfide, got {:?}",
         ch.soluble_core_crop
     );
     assert!(
@@ -821,14 +821,14 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
     assert_eq!(idr_diag.severity, ConstructDiagnosticSeverity::Warning);
     assert!(
         idr_diag.action_kind.is_none() && idr_diag.action_payload.is_none(),
-        "Internal mucin IDR inside 30..=746 must NOT emit a terminal crop_core button: {idr_diag:?}"
+        "Internal mucin IDR inside 28..=753 must NOT emit a terminal crop_core button: {idr_diag:?}"
     );
     assert!(
         idr_diag
             .remediation
             .as_deref()
             .unwrap_or("")
-            .contains("sits inside soluble core (30..=746)"),
+            .contains("sits inside soluble core (28..=753)"),
         "Expected RetainedInternalWithinCrop guidance, got: {idr_diag:?}"
     );
 }

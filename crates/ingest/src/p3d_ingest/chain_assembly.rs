@@ -625,6 +625,14 @@ pub(super) fn decode_structure_entry(
             item.parsed.source = src;
         }
         let full_chain_len = item.parsed.full_chain_len;
+        let (seqres_full_len, seqres_n_lead) = if item.parsed.source.is_experimental() {
+            (
+                u16::try_from(item.parsed.full_chain_len).unwrap_or(0),
+                item.parsed.seqres_n_lead,
+            )
+        } else {
+            (0, 0)
+        };
         if let Some((chain_input, sifts_prov)) = convert_parsed_chain_to_p3d_input(
             item.parsed,
             measure_rmsd,
@@ -639,6 +647,7 @@ pub(super) fn decode_structure_entry(
                 license_override,
             )?
             .with_full_chain_len(full_chain_len)
+            .with_seqres_metrics(seqres_full_len, seqres_n_lead)
             .with_assembly_entry(asm_meta, asm_eid);
             out_chains.push((prepared, sifts_prov));
         }

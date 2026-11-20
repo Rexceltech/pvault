@@ -150,14 +150,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let chain = input.chain;
         let chain_slice = chain.as_polypeptide_slice();
         let query = input.query;
-        let mut bio = BiophysicsSummaryDto::from_polypeptide(chain_slice);
+        let spine = input.spine;
+        let mut bio = BiophysicsSummaryDto::from_polypeptide_with_sp_override(
+            chain_slice,
+            spine.core.sp_override,
+        );
         let (domain_cover, annotations, raw_cofactor_hints) =
             self.resolve_chain_cover_and_annotations(input);
         let target_cid = input
             .forced_cid
             .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
         let top_hit = input.cluster_hits.first();
-        let spine = input.spine;
         let (base_crop, _tm_refuted) =
             self.resolve_initial_crop_and_tm_refutation(chain_slice, top_hit, spine, &mut bio);
         let EvaluatedChainEvoCrop3d {
@@ -185,7 +188,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let (cleavage_profile, buffer_audit, boundary_cap_audit, cropped_buffer_audit) =
             evaluate_chain_mature_and_cropped_buffers(
                 chain_slice,
-                query.intent,
+                (query.intent, spine.core.sp_override),
                 &evo_3d,
                 &soluble_core_crop,
                 centroid_residues,

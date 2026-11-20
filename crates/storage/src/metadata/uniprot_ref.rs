@@ -113,6 +113,10 @@ pub struct UniProtRefRecord {
     pub pe: ProteinExistence,
     pub seq_len_aa: u32,
     pub is_fragment: bool,
+    /// `true` iff `uniprot_sprot.dat` carries a curated `FT   SIGNAL` feature line (`FT TRANSMEM` ignored).
+    pub has_curated_signal_peptide: bool,
+    /// Exact 1-based cleavage end coordinate from `FT   SIGNAL   1..N` (`0` when absent or uncertain `?`).
+    pub curated_signal_peptide_end: u16,
 }
 
 struct HashingReader<R> {
@@ -473,6 +477,28 @@ impl UniProtReferenceTable {
             })
     }
 
+    /// Resolves the authoritative [`pvault_core::biophysics::SignalPeptideOverride`] for a member
+    /// being ingested into a curated `Swiss-Prot` (`sprot2503`) vault (`INV-SP-CURATED-HYDRATION-PARITY`).
+    ///
+    /// Reviewed entries with `FT   SIGNAL   1..N` receive `Curated { has_signal_peptide: true, cleavage_end: Some(N) }`;
+    /// entries with `FT   SIGNAL   1..?` receive `Curated { has_signal_peptide: true, cleavage_end: None }`;
+    /// entries without `FT   SIGNAL` receive `Curated { has_signal_peptide: false, cleavage_end: None }`.
+    #[inline]
+    #[must_use]
+    pub fn resolve_curated_signal_peptide_override(
+        &self,
+        accession: &str,
+        description: &str,
+    ) -> pvault_core::biophysics::SignalPeptideOverride {
+        match self.lookup_member(accession, description) {
+            Some(rec) => pvault_core::biophysics::SignalPeptideOverride::curated_with_end(
+                rec.has_curated_signal_peptide,
+                rec.curated_signal_peptide_end,
+            ),
+            None => pvault_core::biophysics::SignalPeptideOverride::curated_flag(false),
+        }
+    }
+
     /// Rewrites a bare `Swiss-Prot` entry name (`"TPS11_ARATH"`, `"TPS11_ARATH/1-300"`) or Pfam
     /// `<ACC>_<SPECIES>` header (`"P46531_HUMAN/19-56"`) into canonical
     /// `"sp|<PRIMARY_ACC>|<ENTRY_NAME>[/<START>-<END>]"` (`INV-SPROT-CANONICAL-PIPE-ACC-2`).
@@ -579,6 +605,8 @@ struct SprotEntryBuilder {
     pe: ProteinExistence,
     seq_len_aa: u32,
     is_fragment: bool,
+    has_curated_signal_peptide: bool,
+    curated_signal_peptide_end: u16,
     in_subcellular_location: bool,
 }
 
@@ -600,6 +628,8 @@ impl SprotEntryBuilder {
         self.pe = ProteinExistence::Unknown;
         self.seq_len_aa = 0;
         self.is_fragment = false;
+        self.has_curated_signal_peptide = false;
+        self.curated_signal_peptide_end = 0;
         self.in_subcellular_location = false;
     }
 
@@ -683,24 +713,47 @@ impl SprotEntryBuilder {
                     self.pe = pe;
                 }
             }
-            b"CC   " => {
-                let cc_trimmed = body.trim_start();
-                if let Some(topic_rest) = cc_trimmed.strip_prefix("-!- ") {
-                    if let Some(loc_rest) = topic_rest.strip_prefix("SUBCELLULAR LOCATION:") {
-                        self.in_subcellular_location = !loc_rest.contains("Note=");
-                        self.locations.add_from_uniprot_cc_line(loc_rest);
-                    } else {
-                        self.in_subcellular_location = false;
-                    }
-                } else if self.in_subcellular_location {
-                    self.locations.add_from_uniprot_cc_line(cc_trimmed);
-                    if cc_trimmed.contains("Note=") {
-                        self.in_subcellular_location = false;
-                    }
-                }
+            b"CC   " => self.feed_cc_line(body),
+            b"FT   " => {
+                self.in_subcellular_location = false;
+                self.feed_ft_line(body);
             }
             _ => {
                 self.in_subcellular_location = false;
+            }
+        }
+    }
+
+    fn feed_cc_line(&mut self, body: &str) {
+        let cc_trimmed = body.trim_start();
+        if let Some(topic_rest) = cc_trimmed.strip_prefix("-!- ") {
+            if let Some(loc_rest) = topic_rest.strip_prefix("SUBCELLULAR LOCATION:") {
+                self.in_subcellular_location = !loc_rest.contains("Note=");
+                self.locations.add_from_uniprot_cc_line(loc_rest);
+            } else {
+                self.in_subcellular_location = false;
+            }
+        } else if self.in_subcellular_location {
+            self.locations.add_from_uniprot_cc_line(cc_trimmed);
+            if cc_trimmed.contains("Note=") {
+                self.in_subcellular_location = false;
+            }
+        }
+    }
+
+    fn feed_ft_line(&mut self, body: &str) {
+        // Parse strictly curated `FT   SIGNAL` lines (NEVER `FT   TRANSMEM`).
+        if let Some(after_sig) = body.strip_prefix("SIGNAL")
+            && after_sig
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.has_curated_signal_peptide = true;
+            if self.curated_signal_peptide_end == 0
+                && let Some(end_pos) = parse_ft_signal_end_pos(after_sig)
+            {
+                self.curated_signal_peptide_end = end_pos;
             }
         }
     }
@@ -725,6 +778,8 @@ impl SprotEntryBuilder {
                 pe: self.pe,
                 seq_len_aa: self.seq_len_aa,
                 is_fragment: self.is_fragment,
+                has_curated_signal_peptide: self.has_curated_signal_peptide,
+                curated_signal_peptide_end: self.curated_signal_peptide_end,
             };
             table.records.push(rec);
             table.by_acc.insert(primary_acc, idx);
@@ -735,6 +790,25 @@ impl SprotEntryBuilder {
         }
         self.reset();
     }
+}
+
+/// Extracts the exact 1-based end coordinate from a `UniProt` `FT   SIGNAL` location body:
+/// supports both modern range syntax (`"  1..24"`, `"  <1..20"`, `"  1..?"`) and legacy
+/// fixed-column syntax (`"  1  24"`). Returns `None` when uncertain (`?`, `>N`) or invalid.
+#[inline]
+fn parse_ft_signal_end_pos(after_signal: &str) -> Option<u16> {
+    let mut toks = after_signal.split_ascii_whitespace();
+    let first = toks.next()?;
+    let end_str = if let Some((_, rhs)) = first.split_once("..") {
+        rhs
+    } else {
+        toks.next()?
+    };
+    if end_str.is_empty() || !end_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val: u16 = end_str.parse().ok()?;
+    (val > 0).then_some(val)
 }
 
 #[inline]
@@ -1180,6 +1254,77 @@ PE   1: Evidence at protein level;
                 None,
             ),
             SequenceTermini::INTACT_N
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_uniprot_sprot_dat_ft_signal_parsing_ignores_ft_transmem() -> anyhow::Result<()> {
+        let dat = "\
+ID   INS_HUMAN               Reviewed;         110 AA.
+AC   P01308;
+OX   NCBI_TaxID=9606;
+FT   SIGNAL          1..24
+FT                   /evidence=\"ECO:0000269\"
+FT   CHAIN           25..110
+//
+ID   UNLOC_HUMAN             Reviewed;         200 AA.
+AC   Q9UNL1;
+OX   NCBI_TaxID=9606;
+FT   SIGNAL          1..?
+//
+ID   TMONLY_HUMAN            Reviewed;         300 AA.
+AC   Q9TM01;
+OX   NCBI_TaxID=9606;
+FT   TRANSMEM        15..35
+FT                   /note=\"Helical\"
+//
+";
+        let dir = tempfile::tempdir()?;
+        let dat_path = dir.path().join("sprot_ft_test.dat");
+        std::fs::write(&dat_path, dat)?;
+        let table = UniProtReferenceTable::load_from_paths(None, Some(&dat_path))?;
+
+        let ins = table.lookup_by_token("P01308").expect("P01308");
+        assert!(ins.has_curated_signal_peptide);
+        assert_eq!(ins.curated_signal_peptide_end, 24);
+        assert_eq!(
+            table.resolve_curated_signal_peptide_override("sp|P01308|INS_HUMAN", ""),
+            pvault_core::biophysics::SignalPeptideOverride::Curated {
+                has_signal_peptide: true,
+                cleavage_end: core::num::NonZeroU16::new(24),
+            }
+        );
+
+        let unloc = table.lookup_by_token("Q9UNL1").expect("Q9UNL1");
+        assert!(unloc.has_curated_signal_peptide);
+        assert_eq!(unloc.curated_signal_peptide_end, 0);
+        assert_eq!(
+            table.resolve_curated_signal_peptide_override("Q9UNL1", ""),
+            pvault_core::biophysics::SignalPeptideOverride::Curated {
+                has_signal_peptide: true,
+                cleavage_end: None,
+            }
+        );
+
+        // User-locked invariant: FT TRANSMEM is NEVER ingested or treated as signal peptide.
+        let tm_only = table.lookup_by_token("Q9TM01").expect("Q9TM01");
+        assert!(!tm_only.has_curated_signal_peptide);
+        assert_eq!(tm_only.curated_signal_peptide_end, 0);
+        assert_eq!(
+            table.resolve_curated_signal_peptide_override("Q9TM01", ""),
+            pvault_core::biophysics::SignalPeptideOverride::Curated {
+                has_signal_peptide: false,
+                cleavage_end: None,
+            }
+        );
+        // Missing accession in curated vault fails closed to curated false.
+        assert_eq!(
+            table.resolve_curated_signal_peptide_override("P99999", ""),
+            pvault_core::biophysics::SignalPeptideOverride::Curated {
+                has_signal_peptide: false,
+                cleavage_end: None,
+            }
         );
         Ok(())
     }

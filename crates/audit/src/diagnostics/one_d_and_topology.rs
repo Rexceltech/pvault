@@ -627,7 +627,7 @@ fn append_chain_tm_diagnostics(
                     offending_tm_span,
                     "TM_IN_CYTOSOLIC",
                     format!(
-                        "{tm} transmembrane helix/helices detected (19-aa Kyte-Doolittle >= 1.60) under Cytosolic expression intent."
+                        "{tm} α-helical transmembrane helix/helices detected (Hessa ΔG_app <= 0 kcal/mol) under Cytosolic expression intent."
                     ),
                 )
                 .with_remediation(rem)
@@ -693,9 +693,9 @@ fn append_zero_tm_intent_diagnostics(
                 cat,
                 None,
                 "NO_TM_IN_MEMBRANE_INTENT",
-                "0 transmembrane helices detected under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
+                "0 α-helical transmembrane helices detected (Hessa ΔG_app; outer-membrane β-barrel OMPs are not detected) under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
             )
-            .with_remediation("Switch compartment intent to Cytosolic or Secreted.")
+            .with_remediation("Switch compartment intent to Cytosolic or Secreted (or verify β-barrel OMP topology externally).")
             .with_action(DiagnosticActionKind::SwitchIntent, "cytosolic"),
         ),
         ConstructCompartmentIntent::Cytosolic if !chain.has_signal_peptide => out.push(
@@ -705,7 +705,7 @@ fn append_zero_tm_intent_diagnostics(
                 None,
                 "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS",
                 format!(
-                    "0 transmembrane helices (max 19-aa hydropathy = {:+.2} < 1.60) and no secretory leader under Cytosolic intent.",
+                    "0 α-helical transmembrane helices (Hessa ΔG_app; max 19-aa hydropathy = {:+.2}) and no secretory leader under Cytosolic intent.",
                     chain.max_hydro_19
                 ),
             ),
@@ -716,7 +716,7 @@ fn append_zero_tm_intent_diagnostics(
             None,
             "SECRETED_ECTODOMAIN_TOPOLOGY_PASS",
             format!(
-                "0 mature transmembrane anchors (max 19-aa hydropathy = {:+.2} < 1.60) under Secreted intent.",
+                "0 mature α-helical transmembrane anchors (Hessa ΔG_app; max 19-aa hydropathy = {:+.2}) under Secreted intent.",
                 chain.max_hydro_19
             ),
         )),

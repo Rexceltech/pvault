@@ -194,7 +194,7 @@ pub(crate) fn build_provenance_from_cli(
     let preset = match opts.source_preset.as_deref() {
         Some(raw) => ProvenancePreset::parse_cli(raw).ok_or_else(|| {
             anyhow::anyhow!(
-                "Invalid --source-preset '{raw}' (expected pfam-a, uniref30, uniprot-swissprot, colabfold-envdb, wwpdb, afdb-v4, or custom)"
+                "Invalid --source-preset '{raw}' (expected pfam-a, uniref30, uniprot-swissprot, colabfold-envdb, wwpdb, afdb-v4, afdb-v6, or custom)"
             )
         })?,
         None => inferred_preset,

@@ -701,3 +701,236 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
         "Unemitted < 20 aa low-pLDDT run must never fragment the overlapping 1..=55 1D fallback span"
     );
 }
+
+#[test]
+fn pr4_experimental_pdb_verified_terminal_seqres_overhang_promotes_to_confirmed_3d_while_excluding_tags()
+ {
+    let n_tail = "PEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEP"; // 55 aa
+    let c_tail = "PEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEP"; // 55 aa
+    let core_seq = &KRAS_188[..140]; // 140 aa folded core
+    let modeled_res = parse_res(core_seq);
+    let modeled_atoms = compact_bundle_atoms(&modeled_res);
+
+    let full_construct = format!("MHHHHHH{n_tail}{core_seq}{c_tail}");
+    let pdb_chain = make_experimental_pdb_chain(
+        &modeled_res,
+        &modeled_atoms,
+        Vec::new(),
+        u16::try_from(modeled_res.len()).expect("modeled_len"),
+    );
+
+    let tmp_verified = tempfile::tempdir().expect("tmp verified");
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID TestFam\n4OBE_A {n_tail}{core_seq}{c_tail}\n//\n");
+    let pv_path = tmp_verified.path().join("test.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("sto");
+    vw.finish(&pv_path).expect("finish pv");
+    let reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap")).expect("open"));
+    let p3d_path = tmp_verified.path().join("structures.p3d");
+    let mut pw = StructureVaultWriter::new();
+    let prepared = StructureVaultWriter::prepare_chain_input(pdb_chain)
+        .expect("prepare chain")
+        .with_seqres_metrics(250, 55);
+    pw.add_prepared_chain(prepared).expect("add prepared");
+    pw.finish(&p3d_path).expect("finish p3d");
+    let p3d_reader = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+            .expect("p3d reader"),
+    );
+    let svc_verified = VaultService::new(reader).with_structure_vault(p3d_reader);
+
+    let rep_verified = svc_verified
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">PDB_SEQRES\n{full_construct}"
+        )))
+        .expect("verified seqres audit");
+    let idr_warnings: Vec<_> = rep_verified
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.code == "LONG_DISORDERED_SEGMENT"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+        })
+        .collect();
+    assert!(
+        !idr_warnings.is_empty(),
+        "Verified experimental PDB terminal SEQRES overhangs (>= 20 aa) must promote to Confirmed3d Warning: {:?}",
+        rep_verified.diagnostics
+    );
+    // Upstream engineered MHHHHHH (pos 1..=7) must NOT be included in any confirmed IDR span.
+    for diag in &idr_warnings {
+        if let Some(span) = diag.span {
+            assert!(
+                span.start().get() >= 8,
+                "Engineered N-terminal His-tag (1..=7) must not be absorbed into SEQRES-verified IDR span: {diag:?}"
+            );
+        }
+    }
+
+    // Contrast: same construct against a truncated PDB (seqres_n_lead == 0, seqres_full_len == modeled_len)
+    // must keep terminal overhangs as Info (never promote to Warning).
+    let tmp_trunc = tempfile::tempdir().expect("tmp trunc");
+    let trunc_chain = make_experimental_pdb_chain(
+        &modeled_res,
+        &modeled_atoms,
+        Vec::new(),
+        u16::try_from(modeled_res.len()).expect("modeled len"),
+    );
+    let svc_trunc = build_single_chain_service(
+        tmp_trunc.path(),
+        "4OBE_A",
+        &format!("{n_tail}{core_seq}{c_tail}"),
+        vec![trunc_chain],
+    );
+    let rep_trunc = svc_trunc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">PDB_TRUNC\n{full_construct}"
+        )))
+        .expect("truncated pdb audit");
+    assert!(
+        !rep_trunc.diagnostics.iter().any(|d| {
+            d.code == "LONG_DISORDERED_SEGMENT"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+        }),
+        "Truncated PDB without terminal SEQRES evidence must keep IDR diagnostics at Info: {:?}",
+        rep_trunc.diagnostics
+    );
+}
+
+fn build_curated_sp_test_vault(
+    dir: &std::path::Path,
+    entries: &[(&str, &str, &[Residue], bool)],
+) -> Arc<VaultReader<LocalMmapStorage>> {
+    use pvault_core::biophysics::SignalPeptideOverride;
+    use pvault_core::types::{EntropyBin, PolypeptideSlice, RawSeqBiophys};
+    use pvault_storage::writer::{CuratedSignalPeptideMode, IngestCluster, IngestMember};
+
+    let pv_path = dir.join("sprot_curated.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_curated_signal_peptide_mode(CuratedSignalPeptideMode::SwissProtFtSignal);
+    for (idx, &(acc, desc, residues, has_sp)) in entries.iter().enumerate() {
+        let mut member = IngestMember::centroid(
+            acc.to_owned(),
+            desc.to_owned(),
+            TaxId::new(9606),
+            u16::try_from(residues.len()).expect("len"),
+        );
+        member.pre_biophys = Some(RawSeqBiophys::from_polypeptide_with_sp_override(
+            PolypeptideSlice::full_length(residues),
+            SignalPeptideOverride::Curated {
+                has_signal_peptide: has_sp,
+                cleavage_end: None,
+            },
+        ));
+        let fam = format!("Curated{idx}");
+        vw.add_cluster(IngestCluster {
+            family_accession: fam.clone(),
+            family_id_name: fam,
+            col_entropy_bins: vec![EntropyBin::from_u2(0); residues.len()],
+            centroid: residues.to_vec(),
+            members: vec![member],
+        })
+        .expect("add curated cluster");
+    }
+    vw.finish(&pv_path).expect("finish curated pv");
+    Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap"))
+            .expect("open curated pv"),
+    )
+}
+
+#[test]
+fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consistent() {
+    use pvault_core::biophysics::{
+        SignalPeptideProvenance, TopologySpanKind, compute_soluble_core_crop,
+    };
+    use pvault_core::types::PolypeptideSlice;
+
+    // 1. Sequence A: weak/non-canonical N-terminus where von Heijne predicts NO SP,
+    //    but curated Swiss-Prot `FT   SIGNAL` marks it as having an SP.
+    let seq_curated_pos = format!("MEEDKTSPGQ{}", &KRAS_188[10..150]);
+    let res_pos = parse_res(&seq_curated_pos);
+    assert!(
+        !compute_soluble_core_crop(PolypeptideSlice::full_length(&res_pos))
+            .topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::SignalPeptide),
+        "Fixture A must not trigger predicted SP"
+    );
+
+    // 2. Sequence B: strong cleavable SP-like N-terminus where von Heijne predicts SP,
+    //    but curated Swiss-Prot omits `FT   SIGNAL` (curated negative!).
+    let seq_curated_neg = format!("MKKLLVLALLLLVSAQAEDEQ{}", &KRAS_188[21..150]);
+    let res_neg = parse_res(&seq_curated_neg);
+    assert!(
+        compute_soluble_core_crop(PolypeptideSlice::full_length(&res_neg))
+            .topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::SignalPeptide),
+        "Fixture B must trigger predicted SP"
+    );
+
+    let tmp = tempfile::tempdir().expect("curated audit tmp");
+    let reader = build_curated_sp_test_vault(
+        tmp.path(),
+        &[
+            ("P99901", "Curated SP positive", &res_pos, true),
+            ("P99902", "Curated SP negative", &res_neg, false),
+        ],
+    );
+    assert!(reader.has_curated_signal_peptide());
+    let svc = VaultService::new(reader);
+
+    // Audit A: curated positive overrides predicted negative!
+    let rep_a = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">A\n{seq_curated_pos}")))
+        .expect("audit curated positive");
+    let ch_a = &rep_a.chains[0];
+    assert!(ch_a.has_signal_peptide);
+    assert_eq!(
+        ch_a.signal_peptide_provenance,
+        Some(SignalPeptideProvenance::Curated)
+    );
+    assert!(
+        ch_a.soluble_core_crop
+            .topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::SignalPeptide),
+        "Curated positive SP must remain visible in soluble_core_crop.topology_spans"
+    );
+    assert!(
+        rep_a
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
+        "Curated positive SP in cytosolic intent must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
+    );
+
+    // Audit B: curated negative suppresses predicted positive across DTO, crop, cleavage & diagnostics!
+    let rep_b = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">B\n{seq_curated_neg}")))
+        .expect("audit curated negative");
+    let ch_b = &rep_b.chains[0];
+    assert!(!ch_b.has_signal_peptide);
+    assert_eq!(
+        ch_b.signal_peptide_provenance,
+        Some(SignalPeptideProvenance::Curated)
+    );
+    assert_eq!(ch_b.signal_peptide_cleavage_pos, None);
+    assert!(
+        !ch_b
+            .soluble_core_crop
+            .topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::SignalPeptide),
+        "Curated negative must suppress predicted SignalPeptide span from soluble_core_crop"
+    );
+    assert!(
+        !rep_b
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
+        "Curated negative must suppress SIGNAL_PEPTIDE_IN_CYTOSOLIC"
+    );
+}

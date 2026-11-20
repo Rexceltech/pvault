@@ -304,6 +304,7 @@ impl AaComposition {
             max_hydro_19: (max_hydro_19 * 1000.0).round() / 1000.0,
             tm_helices: topo.tm_helices,
             has_signal_peptide: topo.has_signal_peptide,
+            signal_peptide_provenance: Some(super::topology::SignalPeptideProvenance::Predicted),
             coiled_coils: topo.coiled_coils,
             longest_idr: topo.pack_longest_idr_q(),
         }

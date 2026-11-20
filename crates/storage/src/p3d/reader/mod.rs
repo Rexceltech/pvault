@@ -161,6 +161,28 @@ impl<'a> P3dPackedResidueTable<'a> {
 }
 
 #[inline]
+fn decode_validated_seqres_metrics(
+    state0_conf: &RawConformationEntry,
+    polymer_span_len: usize,
+) -> (u16, u16, u16) {
+    let raw_seqres_full = state0_conf.seqres_full_len();
+    let raw_seqres_n_lead = state0_conf.seqres_n_lead();
+    if raw_seqres_full > 0
+        && usize::from(raw_seqres_n_lead).saturating_add(polymer_span_len)
+            <= usize::from(raw_seqres_full)
+    {
+        let tail = usize::from(raw_seqres_full) - usize::from(raw_seqres_n_lead) - polymer_span_len;
+        (
+            raw_seqres_full,
+            raw_seqres_n_lead,
+            u16::try_from(tail).unwrap_or(u16::MAX),
+        )
+    } else {
+        (0, 0, 0)
+    }
+}
+
+#[inline]
 pub(super) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     crate::metadata::index::contains_ascii_case_insensitive(haystack.as_bytes(), needle.as_bytes())
 }
@@ -773,12 +795,12 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let bound_cofactors = soa.chain_cofactors(c_idx);
         let cofactor_contact_positions = soa.chain_cofactor_contact_positions(c_idx).to_vec();
 
-        let full_chain_len = u16::try_from(
-            span.start()
-                .as_usize()
-                .saturating_add(ensemble.state0.polymer_span_len()),
-        )
-        .unwrap_or(u16::MAX);
+        let polymer_span_len = ensemble.state0.polymer_span_len();
+        let full_chain_len =
+            u16::try_from(span.start().as_usize().saturating_add(polymer_span_len))
+                .unwrap_or(u16::MAX);
+        let (seqres_full_len, seqres_n_lead, seqres_c_tail) =
+            decode_validated_seqres_metrics(state0_conf, polymer_span_len);
         let termini = self.companion_p1d.index_view().soa_biophys().map_or_else(
             || {
                 crate::metadata::resolve_p3d_chain_termini(
@@ -806,6 +828,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             seq_hash,
             span,
             full_chain_len,
+            seqres_full_len,
+            seqres_n_lead,
+            seqres_c_tail,
             termini,
             mean_plddt,
             mean_b_factor,

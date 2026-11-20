@@ -200,6 +200,8 @@ pub(super) struct McpChainViabilityWire {
     pub(super) neff: f32,
     pub(super) homolog_count: usize,
     pub(super) has_signal_peptide: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) signal_peptide_provenance: Option<pvault_core::biophysics::SignalPeptideProvenance>,
     pub(super) signal_peptide_cleavage_pos: Option<pvault_core::types::ConstructPos1>,
     pub(super) tm_helices: u8,
     pub(super) coiled_coils: u8,
@@ -265,6 +267,7 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             neff: c.neff,
             homolog_count: c.homolog_count,
             has_signal_peptide: c.has_signal_peptide,
+            signal_peptide_provenance: c.signal_peptide_provenance,
             signal_peptide_cleavage_pos: c.signal_peptide_cleavage_pos,
             tm_helices: c.tm_helices,
             coiled_coils: c.coiled_coils,
@@ -759,6 +762,9 @@ mod tests {
             neff: 32.0,
             homolog_count: 40,
             has_signal_peptide: false,
+            signal_peptide_provenance: Some(
+                pvault_core::biophysics::SignalPeptideProvenance::Predicted,
+            ),
             signal_peptide_cleavage_pos: None,
             tm_helices: 0,
             coiled_coils: 0,

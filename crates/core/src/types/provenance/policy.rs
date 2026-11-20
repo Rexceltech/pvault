@@ -570,6 +570,7 @@ pub enum ProvenancePreset {
     AlphaFoldDbV4 = 6,
     UnifiedStructures3d = 7,
     NcbiTaxonomy = 8,
+    AlphaFoldDbV6 = 9,
     Custom = 254,
 }
 
@@ -586,6 +587,7 @@ impl ProvenancePreset {
             6 => Some(Self::AlphaFoldDbV4),
             7 => Some(Self::UnifiedStructures3d),
             8 => Some(Self::NcbiTaxonomy),
+            9 => Some(Self::AlphaFoldDbV6),
             254 => Some(Self::Custom),
             _ => None,
         }
@@ -605,7 +607,8 @@ impl ProvenancePreset {
             "pdb" | "wwpdb" | "pdb100" | "pdb70" | "pdb-cc0" | "scope40" | "scope" => {
                 Some(Self::WwPdb)
             }
-            "afdb" | "afdb-v4" | "alphafold" | "afdb-cc-by-4.0" => Some(Self::AlphaFoldDbV4),
+            "afdb-v4" => Some(Self::AlphaFoldDbV4),
+            "afdb" | "afdb-v6" | "alphafold" | "afdb-cc-by-4.0" => Some(Self::AlphaFoldDbV6),
             "structures" | "unified-3d" | "unified_3d" | "structures-3d" => {
                 Some(Self::UnifiedStructures3d)
             }
@@ -648,7 +651,11 @@ impl ProvenancePreset {
             || lower.contains("up000")
             || lower.contains("ecoli")
         {
-            Some((Self::AlphaFoldDbV4, "v4"))
+            if lower.contains("v4") {
+                Some((Self::AlphaFoldDbV4, "v4"))
+            } else {
+                Some((Self::AlphaFoldDbV6, "v6"))
+            }
         } else if lower.contains("scope40") || lower.contains("scope") {
             Some((Self::WwPdb, "2.08"))
         } else if lower.contains("pdb100_230517") {
@@ -673,7 +680,7 @@ impl ProvenancePreset {
             Self::UniProtSwissProt => "UniProtKB/Swiss-Prot",
             Self::ColabFoldEnvDb => "ColabFold EnvDB (BFD / MGnify / SMAG / MetaEuk)",
             Self::WwPdb => "Worldwide Protein Data Bank (wwPDB)",
-            Self::AlphaFoldDbV4 => {
+            Self::AlphaFoldDbV4 | Self::AlphaFoldDbV6 => {
                 "AlphaFold Protein Structure Database (EMBL-EBI / Google DeepMind)"
             }
             Self::UnifiedStructures3d => {
@@ -692,7 +699,9 @@ impl ProvenancePreset {
             Self::UniRef30 | Self::ColabFoldEnvDb => "https://colabfold.mmseqs.com/",
             Self::UniProtSwissProt => "https://www.uniprot.org/",
             Self::WwPdb => "https://www.wwpdb.org/",
-            Self::AlphaFoldDbV4 | Self::UnifiedStructures3d => "https://alphafold.ebi.ac.uk/",
+            Self::AlphaFoldDbV4 | Self::AlphaFoldDbV6 | Self::UnifiedStructures3d => {
+                "https://alphafold.ebi.ac.uk/"
+            }
             Self::NcbiTaxonomy => "https://www.ncbi.nlm.nih.gov/taxonomy",
             Self::Custom => "",
         }
@@ -713,7 +722,7 @@ impl ProvenancePreset {
                 "Mirdita et al. (2022) Nature Methods 19:679-682; Mitchell et al. (2020) NAR"
             }
             Self::WwPdb => "wwPDB Consortium (2019) Nucleic Acids Res. 47(D1):D520-D528",
-            Self::AlphaFoldDbV4 | Self::UnifiedStructures3d => {
+            Self::AlphaFoldDbV4 | Self::AlphaFoldDbV6 | Self::UnifiedStructures3d => {
                 "Jumper et al. (2021) Nature 596:583-589; Varadi et al. (2024) NAR 52:D368-D375; wwPDB Consortium (2019) NAR 47:D520-D528"
             }
             Self::NcbiTaxonomy => {
@@ -756,7 +765,7 @@ impl ProvenancePreset {
                     "Metagenomic clusters indexed and rANS-delta encoded into .pvault format by pvault."
                         .to_owned(),
             },
-            Self::AlphaFoldDbV4 | Self::UnifiedStructures3d => {
+            Self::AlphaFoldDbV4 | Self::AlphaFoldDbV6 | Self::UnifiedStructures3d => {
                 OwnedLicensePolicy::AttributionCcBy4 {
                     license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),
                     citation:
@@ -924,7 +933,13 @@ impl DatasetProvenance {
         let preset = match source {
             crate::types::StructureSource::WwPdb => ProvenancePreset::WwPdb,
             crate::types::StructureSource::AfdbSwissProt
-            | crate::types::StructureSource::AfdbProteome => ProvenancePreset::AlphaFoldDbV4,
+            | crate::types::StructureSource::AfdbProteome => {
+                if container_prov.is_some_and(|p| p.preset == ProvenancePreset::AlphaFoldDbV4) {
+                    ProvenancePreset::AlphaFoldDbV4
+                } else {
+                    ProvenancePreset::AlphaFoldDbV6
+                }
+            }
             _ => ProvenancePreset::Custom,
         };
         let notice = "3D coordinates quantized into .p3d NeRF torsion format (<=0.10 A RMSD) and State3Di alphabet by pvault.";

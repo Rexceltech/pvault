@@ -398,6 +398,15 @@ impl<S: VaultStorage> VaultReader<S> {
         self.index_view().entity_kind()
     }
 
+    /// Returns `true` iff this vault's Section 0 header carries [`crate::format::VAULT_FLAG_CURATED_SIGNAL_PEPTIDE`],
+    /// meaning Section 6 `has_signal_peptide` bits reflect curated `UniProt` Swiss-Prot `FT SIGNAL`
+    /// annotations (`INV-SP-CURATED-HYDRATION-PARITY`).
+    #[inline]
+    #[must_use]
+    pub fn has_curated_signal_peptide(&self) -> bool {
+        (self.header().flags & crate::format::VAULT_FLAG_CURATED_SIGNAL_PEPTIDE) != 0
+    }
+
     /// Returns the zero-copy planar `SoaBiophysView` from Section 6 (`BiophysIndex`).
     #[inline]
     pub fn soa_biophys(&self) -> Option<SoaBiophysView<'_>> {

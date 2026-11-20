@@ -40,6 +40,7 @@ fn test_singleton_and_multimember_cigar_batch_entropy_and_lpt_equivalence() -> a
         seq_arena: &corpus.seq_arena,
         seq_spans: &corpus.seq_spans,
         seq_index: &corpus.seq_index,
+        curated_sp_mode: pvault_storage::writer::CuratedSignalPeptideMode::Disabled,
     };
     assert_eq!(source.peek_seq_len(MemberSeqId(10)), Some(20));
     assert_eq!(source.peek_seq_len(MemberSeqId(20)), Some(20));

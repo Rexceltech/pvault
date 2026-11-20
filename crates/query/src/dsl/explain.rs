@@ -27,7 +27,7 @@ use super::eval::{
     DslEval, DslVaultEnv, SelectivityContext, est_branch_selectivity_permille_with_ctx,
     or_branch_sort_key_with_ctx, or_eval_order_for_branches,
 };
-use super::optimizer::optimize_filter_expr;
+use super::optimizer::optimize_filter_expr_with_curated_sp;
 
 /// Closed top-level execution strategy selected for a `WHERE` expression (`Option<T>` is 1 byte).
 #[repr(u8)]
@@ -247,7 +247,8 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
         .filter(|s| !s.is_empty())
         .map_or_else(|| format_filter_expr(&spec.expr), str::to_owned);
 
-    let opt_plan = optimize_filter_expr(&spec.expr);
+    let opt_plan =
+        optimize_filter_expr_with_curated_sp(&spec.expr, reader.has_curated_signal_peptide());
     let optimized_where = format_filter_expr(&opt_plan.expr);
     let inferred_len_bounds = opt_plan.inferred_len_bounds.map(|iv| [iv.min(), iv.max()]);
 

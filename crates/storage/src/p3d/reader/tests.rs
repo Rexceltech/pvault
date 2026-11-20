@@ -664,3 +664,94 @@ fn test_p3d_v4_assembly_writer_fail_closed_parity() {
     );
     assert!(!bad_path.exists());
 }
+
+#[test]
+fn test_afdb_model_selector_isoform_and_v6_matrix() {
+    use crate::p3d::format::AfdbModelSelector;
+
+    let s1 = AfdbModelSelector::parse("AF-P08644-2-F1-model_v6").expect("isoform F1 v6");
+    assert_eq!(s1.ac, "P08644-2");
+    assert_eq!(s1.fragment_num, 1);
+    assert_eq!(s1.domain_range_1based, None);
+
+    let s2 =
+        AfdbModelSelector::parse("AF-P08644-2-F2-model_v6/10-200").expect("isoform F2 v6 range");
+    assert_eq!(s2.ac, "P08644-2");
+    assert_eq!(s2.fragment_num, 2);
+    assert_eq!(
+        s2.domain_range_1based.map(|(a, b)| (a.get(), b.get())),
+        Some((10, 200))
+    );
+
+    let s3 = AfdbModelSelector::parse("P08644-2-F2").expect("bare isoform F2");
+    assert_eq!(s3.ac, "P08644-2");
+    assert_eq!(s3.fragment_num, 2);
+
+    let s4 = AfdbModelSelector::parse("P08644-2-F1/5-100").expect("bare isoform F1 range");
+    assert_eq!(s4.ac, "P08644-2");
+    assert_eq!(s4.fragment_num, 1);
+    assert_eq!(
+        s4.domain_range_1based.map(|(a, b)| (a.get(), b.get())),
+        Some((5, 100))
+    );
+
+    let canon = AfdbModelSelector::parse("AF-P08644-F1-model_v6").expect("canonical F1 v6");
+    assert_eq!(canon.ac, "P08644");
+    assert_eq!(canon.fragment_num, 1);
+
+    // Invalid zero-prefixed isoform must be rejected.
+    assert!(AfdbModelSelector::parse("AF-P08644-0-F1-model_v6").is_none());
+    assert!(AfdbModelSelector::parse("P08644-02-F1").is_none());
+}
+
+#[test]
+fn test_p3d_state0_seqres_roundtrip_slice_zeroing_and_corrupt_fail_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seq: Vec<Residue> = (0..40usize).map(|i| Residue::ALL[i % 20]).collect();
+
+    // Valid experimental chain with 25-aa N-lead and 30-aa C-tail (40 + 25 + 30 = 95)
+    let mut valid_chain = StructureVaultWriter::prepare_chain_input(make_ideal_test_chain(
+        "1SEQ_A",
+        None,
+        25,
+        seq.clone(),
+        2.0,
+    ))
+    .expect("prepare valid")
+    .with_seqres_metrics(95, 25);
+    valid_chain.common.full_chain_len = 250; // canonical UniProt length differs from construct SEQRES
+
+    // Corrupted/overflowing SEQRES (lead + modeled = 30 + 40 = 70 > seqres_full_len = 50)
+    let bad_chain = StructureVaultWriter::prepare_chain_input(make_ideal_test_chain(
+        "1BAD_A", None, 0, seq, 2.0,
+    ))
+    .expect("prepare bad")
+    .with_seqres_metrics(50, 30);
+
+    let p3d_path = dir.path().join("seqres_test.p3d");
+    let mut writer = StructureVaultWriter::new();
+    writer.add_prepared_chain(valid_chain).expect("add valid");
+    writer.add_prepared_chain(bad_chain).expect("add bad");
+    writer.finish(&p3d_path).expect("finish");
+
+    let reader = StructureVaultReader::open_path(&p3d_path).expect("open");
+    let mut loaded = reader
+        .resolve_and_load_chain_by_selector("1SEQ_A")
+        .expect("load 1SEQ_A");
+    assert_eq!(loaded.seqres_full_len, 95);
+    assert_eq!(loaded.seqres_n_lead, 25);
+    assert_eq!(loaded.seqres_c_tail, 30);
+
+    // Slicing to a sub-domain must zero terminal SEQRES overhangs.
+    assert!(loaded.slice_to_range(5..35));
+    assert_eq!(loaded.seqres_n_lead, 0);
+    assert_eq!(loaded.seqres_c_tail, 0);
+
+    // Corrupted/overflowing State-0 SEQRES fields must fail closed to (0, 0, 0).
+    let loaded_bad = reader
+        .resolve_and_load_chain_by_selector("1BAD_A")
+        .expect("load 1BAD_A");
+    assert_eq!(loaded_bad.seqres_full_len, 0);
+    assert_eq!(loaded_bad.seqres_n_lead, 0);
+    assert_eq!(loaded_bad.seqres_c_tail, 0);
+}

@@ -130,11 +130,6 @@ pub(crate) struct FusedAndPlan<'a> {
     pub(crate) tier3a_other_exprs: Vec<&'a FilterExpr>,
 }
 
-static STATIC_HYDRO19_GE_1_6: NumericPredicate<f32> = NumericPredicate::Compare {
-    op: CompOp::Ge,
-    val: 1.6,
-};
-
 macro_rules! ge19_table {
     ($($k:expr),* $(,)?) => {
         [
@@ -257,9 +252,15 @@ impl<'a> FusedAndPlan<'a> {
             .map(|iv| iv.max())
             .min()
             .filter(|&hi| hi < u16::MAX);
+        let curated_signal_peptide = tier0_advisor.is_some_and(|adv| {
+            (adv.index_view.header().flags
+                & pvault_storage::format::VAULT_FLAG_CURATED_SIGNAL_PEPTIDE)
+                != 0
+        });
         let topo_ctx = TopologyBoundContext {
             user_topology_mask: self.topology_mask,
             n_term_non_intact: self.termini_filter.n_term.as_req_opt() == Some(false),
+            curated_signal_peptide,
         };
         let mut compiled = compile_biophys_and_motif_bounds_with_len(
             &self.exact_biophys_preds,
@@ -549,10 +550,6 @@ impl<'a> FusedAndPlan<'a> {
             }
             self.seq_len_preds
                 .push(&STATIC_SEQ_LEN_GE_19_BY_K[usize::from(min_k)]);
-            self.exact_biophys_preds.push((
-                BiophysicsMetric::MaxHydropathyWindow19,
-                &STATIC_HYDRO19_GE_1_6,
-            ));
         }
         if any_ge_15 != all_ge_15 {
             self.tm_helices_preds.push(np);

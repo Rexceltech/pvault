@@ -146,15 +146,16 @@ fn test_dag1_human_soluble_core_crop_top_idp25_and_3d_protected_deamidation() {
     let raw_soa = crate::types::RawSeqBiophys::from_polypeptide(full(&dag1));
     assert_eq!(raw_soa.longest_idr, 23);
 
-    // SolubleCoreCropDto partitions around the internal TM helix (747..777) while abstaining on 1D IDR trimming (`30..=746`)
+    // SolubleCoreCropDto partitions around the Hessa (2007) internal TM helix (754..776)
+    // while abstaining on 1D IDR trimming (`28..=753`, de novo SP cleavage at VMA|QS pos 27)
     let crop = compute_soluble_core_crop(full(&dag1));
     assert_eq!(
         crop.signal_peptide_cleavage_pos.map(ConstructPos1::get),
-        Some(29)
+        Some(27)
     );
     assert_eq!(
         crop.recommended_span,
-        ConstructSpan1::from_raw_1based(30, 746)
+        ConstructSpan1::from_raw_1based(28, 753)
     );
     assert!(!crop.contains_transmembrane_helix());
     assert!(
@@ -164,8 +165,8 @@ fn test_dag1_human_soluble_core_crop_top_idp25_and_3d_protected_deamidation() {
     );
 
     let (surf_mask, dipole_mask) = crop.build_surface_and_dipole_exclusion_masks(dag1.len());
-    assert!(surf_mask[0] && surf_mask[28], "Signal peptide 1..29 masked");
-    assert!(!surf_mask[29], "Mature ectodomain res 30 unmasked");
+    assert!(surf_mask[0] && surf_mask[26], "Signal peptide 1..27 masked");
+    assert!(!surf_mask[27], "Mature ectodomain res 28 unmasked");
     assert!(
         surf_mask[757] && surf_mask[769],
         "TM helix Ile758 and Cys770 masked"
@@ -175,12 +176,12 @@ fn test_dag1_human_soluble_core_crop_top_idp25_and_3d_protected_deamidation() {
         "Stop-transfer basic anchor Lys777 masked in dipole_exclude_mask"
     );
 
-    // Terminal boundary cap audit flags uncleaved SP (1..29) and C-terminal PPPYVPP proline overhang
+    // Terminal boundary cap audit flags uncleaved SP (1..27) and C-terminal PPPYVPP proline overhang
     let cap = evaluate_terminal_boundary_caps(full(&dag1), 1, 895);
     assert!(cap.hydrophobic_overhang);
     assert!(cap.cuts_structured_element);
     let cap_snapped = cap.snapped_span.expect("snapped_span");
-    assert_eq!(cap_snapped.start_1based(), 30);
+    assert_eq!(cap_snapped.start_1based(), 28);
     assert!(cap_snapped.end_1based() < 895);
 
     // 3D secondary-structure protection suppresses false-positive rapid deamidation on beta-sheet NS509 and NC641
@@ -236,19 +237,19 @@ fn test_wave2_canonical_coiled_coil_mask_and_tm_exempt() {
     assert!(!crop.has_excised_coiled_coil_span(dag1.len()));
     assert_eq!(
         crop.primary_tm_span(),
-        ConstructSpan1::from_raw_1based(747, 777)
+        ConstructSpan1::from_raw_1based(754, 776)
     );
     let idr_span = crop.longest_idr_span().expect("mucin stalk IDR span");
     assert_ne!(idr_span, ConstructSpan1::from_raw_1based(30, 718).unwrap());
     assert!(idr_span.start_1based() >= 300 && idr_span.end_1based() <= 530);
 
-    // Soluble compartment masks exclude 1..=29 and 747..=895 (including Lys793, Ile799, Cys770)
+    // Soluble compartment masks exclude 1..=27 and 754..=895 (including Lys793, Ile799, Cys770)
     let (comp_surf, comp_dip) = crop.build_compartment_surface_and_dipole_masks(
         dag1.len(),
         ConstructCompartmentIntent::Cytosolic,
     );
-    assert!(comp_surf[0] && comp_surf[28] && !comp_surf[29] && !comp_surf[745]);
-    assert!(comp_surf[746] && comp_surf[769] && comp_surf[792] && comp_surf[798] && comp_surf[894]);
+    assert!(comp_surf[0] && comp_surf[26] && !comp_surf[27] && !comp_surf[752]);
+    assert!(comp_surf[753] && comp_surf[769] && comp_surf[792] && comp_surf[798] && comp_surf[894]);
     assert!(
         comp_dip[350],
         "Mucin stalk linker masked in dipole_exclude_mask"
@@ -315,8 +316,8 @@ fn test_wave2_boundary_cap_retarget_unsnappable_and_membrane_sp_cleavage() {
         full(&sp_protein),
         ConstructCompartmentIntent::Cytosolic,
     );
-    assert_eq!(sec_prof.mature_span.map(|s| s.start_1based()), Some(30));
-    assert_eq!(mem_prof.mature_span.map(|s| s.start_1based()), Some(30));
+    assert_eq!(sec_prof.mature_span.map(|s| s.start_1based()), Some(28));
+    assert_eq!(mem_prof.mature_span.map(|s| s.start_1based()), Some(28));
     assert_eq!(cyt_prof.mature_span.map(|s| s.start_1based()), Some(1));
 
     // Cropped fragment lacking intact N-terminus must NOT run signal peptide cleavage!

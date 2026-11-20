@@ -356,7 +356,10 @@ impl<S: VaultStorage> VaultService<S> {
                         &motif_preds,
                         &[],
                         None,
-                        crate::dsl::eval::fused::plan::TopologyBoundContext::default(),
+                        crate::dsl::eval::fused::plan::TopologyBoundContext {
+                            curated_signal_peptide: self.reader.has_curated_signal_peptide(),
+                            ..crate::dsl::eval::fused::plan::TopologyBoundContext::default()
+                        },
                         Some(self.reader.column_stats()),
                     );
                 let mut precomputed_cluster_count = None;
@@ -902,6 +905,8 @@ impl<S: VaultStorage> VaultService<S> {
             states_3di: Some(chain.states_3di),
             span: Some(chain.span),
             full_chain_len: Some(chain.full_chain_len),
+            seqres_n_lead: chain.seqres_n_lead,
+            seqres_c_tail: chain.seqres_c_tail,
             mean_plddt: chain.mean_plddt,
             mean_b_factor: chain.mean_b_factor,
             resolution_angstroms: chain
@@ -1300,6 +1305,12 @@ impl<S: VaultStorage> VaultService<S> {
 
         let view = self.reader.index_view();
         let soa_opt = view.soa_biophys();
+        let curated_sp = self.reader.has_curated_signal_peptide();
+        let sp_prov = if curated_sp {
+            pvault_core::biophysics::SignalPeptideProvenance::Curated
+        } else {
+            pvault_core::biophysics::SignalPeptideProvenance::Predicted
+        };
         let meta_index = self.reader.metadata();
         let owned_vault = vault_name.map(str::to_owned);
         Ok(records
@@ -1322,9 +1333,14 @@ impl<S: VaultStorage> VaultService<S> {
                         view.clusters().seq_offsets(),
                     )
                 {
-                    dto
+                    dto.with_sp_provenance(sp_prov)
                 } else {
-                    pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(poly)
+                    crate::dsl::eval::hydrate_biophysics_for_vault_seq(
+                        poly,
+                        soa_opt.as_ref(),
+                        r.seq_id.get() as usize,
+                        curated_sp,
+                    )
                 };
                 let sequence = r.residues_ascii();
                 let matched_motifs =

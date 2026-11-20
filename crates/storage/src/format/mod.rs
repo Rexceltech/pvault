@@ -17,9 +17,10 @@ pub use crate::pdom::{
 };
 pub use envelope::{
     BiophysSchemaPolicy, CACHE_LINE_ALIGN, ENT_CHECKPOINT_STRIDE,
-    HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS, HEADER_PAGE_BYTES, IntegrityPolicy, LargeDeltaEscapeEntry,
-    PAGE_ALIGN, PVPACK_MAGIC, PVPACK10_LEGACY_MAGIC, RAW_FOOTER_CRC_BYTES, RawFooter, RawHeader,
-    RawLargeDeltaEscapeHeader, RawPvpackFooter, RawPvpackHeader, align_up, compute_header_crc32c,
+    HEADER_FLAG_CURATED_SIGNAL_PEPTIDE, HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS, HEADER_PAGE_BYTES,
+    IntegrityPolicy, LargeDeltaEscapeEntry, PAGE_ALIGN, PVPACK_MAGIC, PVPACK10_LEGACY_MAGIC,
+    RAW_FOOTER_CRC_BYTES, RawFooter, RawHeader, RawLargeDeltaEscapeHeader, RawPvpackFooter,
+    RawPvpackHeader, VAULT_FLAG_CURATED_SIGNAL_PEPTIDE, align_up, compute_header_crc32c,
     compute_pvpack_footer_crc32c, compute_pvpack_header_crc32c, compute_sidecar_header_crc32c,
     dom_sidecar_companion_path, p3d_companion_quartet_paths, p3d_p1d_companion_path,
     p3d_pack_companion_path, pvpack_companion_path, validate_pvpack_envelope,

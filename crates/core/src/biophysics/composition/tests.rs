@@ -3,12 +3,13 @@
 
 use crate::biophysics::composition::{
     AaComposition, COILED_COIL_28_THRESHOLD, COILED_COIL_WINDOW, CoiledCoilOligomerState,
-    ConstructTopologyMetrics, CoreAnchorKind, DEFAULT_TERMINAL_WINDOW_LEN, IsoelectricRiskTier,
-    KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS, LUPAS_MTIDK_LOG_ODDS_32, MAX_TERMINAL_WINDOW_LEN,
+    ConstructTopologyMetrics, CoreAnchorKind, DEFAULT_TERMINAL_WINDOW_LEN,
+    HESSA_TM_COOP_THRESHOLD_MCAL, HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN,
+    IsoelectricRiskTier, LUPAS_MTIDK_LOG_ODDS_32, MAX_TERMINAL_WINDOW_LEN,
     MIN_SIGNAL_PEPTIDE_SEQ_LEN, MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, ProtectedCoreAnchor,
     SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10, SP_SCAN_WINDOW,
-    SolubleCoreCropDto, TerminalBiophysMetrics, TerminalMetricKind, TerminusKind, TopologySpanDto,
-    TopologySpanKind, VON_HEIJNE_MINUS1_WEIGHTS_32, VON_HEIJNE_MINUS3_WEIGHTS_32,
+    SP_UNPACK_WINDOW, SignalPeptideProvenance, SolubleCoreCropDto, TerminalBiophysMetrics,
+    TerminalMetricKind, TerminusKind, TopologySpanDto, TopologySpanKind,
     compute_hydropathy_window_19_profile, compute_soluble_core_crop,
     compute_soluble_core_crop_ignoring_tm, compute_soluble_core_crop_with_anchors,
     count_coiled_coils_28, count_coiled_coils_28_packed, count_tm_helices_19,
@@ -38,9 +39,12 @@ fn test_three_surface_reexport_parity() {
     );
     assert_eq!(MAX_TERMINAL_WINDOW_LEN, crate::MAX_TERMINAL_WINDOW_LEN);
     assert_eq!(
-        KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS,
-        crate::biophysics::KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS
+        HESSA_TM_INIT_THRESHOLD_MCAL,
+        crate::biophysics::HESSA_TM_INIT_THRESHOLD_MCAL
     );
+    assert_eq!(HESSA_TM_COOP_THRESHOLD_MCAL, 2000);
+    assert_eq!(HESSA_TM_MIN_LEN, 19);
+    assert_eq!(HESSA_TM_MAX_LEN, 23);
     assert_eq!(
         MIN_SIGNAL_PEPTIDE_SEQ_LEN,
         crate::MIN_SIGNAL_PEPTIDE_SEQ_LEN
@@ -52,9 +56,9 @@ fn test_three_surface_reexport_parity() {
         SEG20_LOW_COMPLEXITY_SUM_Q10,
         crate::SEG20_LOW_COMPLEXITY_SUM_Q10
     );
-    assert_eq!(SP_SCAN_WINDOW, 35);
-    assert_eq!(VON_HEIJNE_MINUS1_WEIGHTS_32[0], 32);
-    assert_eq!(VON_HEIJNE_MINUS3_WEIGHTS_32[0], 28);
+    assert_eq!(SP_SCAN_WINDOW, 48);
+    assert_eq!(SP_UNPACK_WINDOW, 64);
+    assert_eq!(core::mem::size_of::<Option<SignalPeptideProvenance>>(), 1);
     assert_eq!(LUPAS_MTIDK_LOG_ODDS_32[9][3], 42);
     assert_eq!(SEG20_ENTROPY_DELTA_Q10[1], 2048);
 
@@ -335,4 +339,156 @@ fn test_eval_idr_component_profile_matches_soluble_crop_spans_and_scores() {
         prof.seg20_score[5] > prof.seg20_score[res.len() - 5],
         "SEG-20 score must be higher inside poly-Gly low-complexity tract"
     );
+}
+
+#[test]
+fn test_hessa_2007_reference_oracle_vectors_and_sbo_island_zero_truncation() {
+    use super::hessa_segment_dg_kcal;
+
+    // Exact ElofssonLab/dgpred calc_dG.pl reference vectors (within 0.01 kcal/mol):
+    let cases: &[(&str, f32)] = &[
+        ("LLLLLLLLLLLLLLLLLLL", -7.497),
+        ("LLLLLLLLLLLLLLLLLLLLL", -8.963),
+        ("LLLLLLLLLLLLLLLLLLLLLLL", -10.283),
+        ("AAAAAAAAAAAAAAAAAAA", 1.465),
+        ("WLLLLLLLLLLLLLLLLLW", -7.331),
+        ("LLLLLLLLLWLLLLLLLLL", -6.611),
+        ("YLLLLLLLLLLLLLLLLLY", -7.063),
+        ("LLLLLLLLLYLLLLLLLLL", -6.171),
+        ("LLLLLLLLLRLLLLLLLLL", -4.857),
+        ("LLLLLLLLLDLLLLLLLLL", -4.673),
+        ("WWYLLVVAAFIILLVVAAYWW", -4.844),
+        ("LLEELLKKLLEELLKKLLE", 8.500),
+        ("ITLIIFGVMAGVIGTILLISY", -1.366),
+    ];
+    for &(seq_str, expected_kcal) in cases {
+        let res = parse_seq(seq_str);
+        let got = hessa_segment_dg_kcal(&res).expect("valid 19..=23 window");
+        assert!(
+            (got - expected_kcal).abs() < 0.01,
+            "Hessa dG mismatch on {seq_str}: got {got:.4}, expected {expected_kcal:.4}"
+        );
+    }
+
+    // Interfacial W/Y stabilization vs center penalty (Hessa et al. 2007 Fig. 2)
+    let w_flank = hessa_segment_dg_kcal(&parse_seq("WLLLLLLLLLLLLLLLLLW")).expect("dg");
+    let w_mid = hessa_segment_dg_kcal(&parse_seq("LLLLLLLLLWLLLLLLLLL")).expect("dg");
+    assert!(
+        w_flank < w_mid,
+        "Interfacial W must stabilize helix vs central W"
+    );
+
+    // Interfacial W/Y TM helix with low Kyte-Doolittle mean (< 1.60) still detected by Hessa
+    // even after removing the obsolete RawSeqBiophys max_hydro_19 >= 1.60 gate!
+    let wy_tm = parse_seq("DDDDDDDDDDWWYLLVVAAFIILLVVAAYWWDDDDDDDDDD");
+    let raw_bio =
+        crate::types::RawSeqBiophys::from_polypeptide(PolypeptideSlice::full_length(&wy_tm));
+    assert_eq!(crate::types::unpack_topology_tm(raw_bio.topology_q), 1);
+    assert_eq!(
+        count_tm_helices_19(PolypeptideSlice::full_length(&wy_tm)),
+        1
+    );
+
+    // Zero-truncation SBO island spill test: 180-aa contiguous poly-Leu (> 64 passing starts!)
+    let poly_l_180 = parse_seq(&"L".repeat(180));
+    let slice_180 = PolypeptideSlice::full_length(&poly_l_180);
+    let tm_cnt = count_tm_helices_19(slice_180);
+    let crop_180 = compute_soluble_core_crop(slice_180);
+    let span_cnt = crop_180
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .count();
+    assert_eq!(usize::from(tm_cnt), span_cnt);
+    assert!(
+        tm_cnt >= 7,
+        "180-aa poly-Leu island (>64 starts) must spill without truncation: got {tm_cnt}"
+    );
+}
+
+#[test]
+fn test_sp_boundary_parity_conditional_mle_afdb_v6_and_seqres_header() {
+    use super::{SignalPeptideOverride, resolve_signal_peptide_residues};
+    use crate::types::{LicenseKind, ProvenancePreset, RawConformationEntry};
+
+    // Packed vs unpacked SP parity across every boundary length 35..=64 (zero over-read on SP_UNPACK_WINDOW = 64)
+    let sp_template = "MKKLLLLLLLLLLLLSSAQADDDDDKKKKKEEEEERRRRRQQQQQNNNNNTTTTTSSSSSAAAAAGGGGG";
+    for len in 35..=64 {
+        let res = parse_seq(&sp_template[..len]);
+        let packed = pack_residues_5bit(&res);
+        assert_eq!(
+            signal_peptide_cleavage_pos(PolypeptideSlice::full_length(&res)),
+            signal_peptide_cleavage_pos_packed(&packed, len),
+            "SP packed/unpacked mismatch at boundary length {len}"
+        );
+    }
+
+    // Conditional cleavage-site MLE & unlocalized fallback for Curated SP with cleavage_end == None
+    let non_sp_like = parse_seq("MDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD");
+    let mle = resolve_signal_peptide_residues(
+        PolypeptideSlice::full_length(&non_sp_like),
+        SignalPeptideOverride::curated_flag(true),
+    );
+    assert!(mle.has_signal_peptide);
+    assert_eq!(mle.provenance, SignalPeptideProvenance::Curated);
+    assert!(
+        (15..=48).contains(&usize::from(mle.cleavage_end)),
+        "Conditional MLE must localize valid cleavage site: {mle:?}"
+    );
+
+    // All-proline sequence violates P1' != Pro & P2 != Pro everywhere -> stays unlocalized (cleavage_end == 0)
+    let all_pro = parse_seq(&"P".repeat(40));
+    let unloc = resolve_signal_peptide_residues(
+        PolypeptideSlice::full_length(&all_pro),
+        SignalPeptideOverride::curated_flag(true),
+    );
+    assert!(unloc.has_signal_peptide);
+    assert_eq!(unloc.cleavage_end, 0);
+    assert_eq!(unloc.provenance, SignalPeptideProvenance::Curated);
+
+    // ProvenancePreset::AlphaFoldDbV6 & legacy afdb-v4 + RawConformationEntry seqres helpers
+    assert_eq!(
+        ProvenancePreset::parse_cli("afdb"),
+        Some(ProvenancePreset::AlphaFoldDbV6)
+    );
+    assert_eq!(
+        ProvenancePreset::parse_cli("afdb-v6"),
+        Some(ProvenancePreset::AlphaFoldDbV6)
+    );
+    assert_eq!(
+        ProvenancePreset::parse_cli("afdb-v4"),
+        Some(ProvenancePreset::AlphaFoldDbV4)
+    );
+    assert_eq!(
+        ProvenancePreset::from_raw(9),
+        Some(ProvenancePreset::AlphaFoldDbV6)
+    );
+    assert_eq!(
+        ProvenancePreset::from_raw(6),
+        Some(ProvenancePreset::AlphaFoldDbV4)
+    );
+
+    let (lo, res_bytes) = RawConformationEntry::encode_frame_byte_len_license_and_seqres(
+        1024,
+        LicenseKind::Cc0PublicDomain,
+        350,
+        24,
+    );
+    let state0 = RawConformationEntry {
+        seq_id: 0,
+        parent_conf_id: u32::MAX,
+        condition_dict_id: 0,
+        source_kind: 0,
+        mean_quality_q: 0,
+        frame_shard_id: 0,
+        frame_byte_len: lo,
+        frame_offset: 0,
+        reserved: res_bytes,
+    };
+    assert_eq!(state0.seqres_full_len(), 350);
+    assert_eq!(state0.seqres_n_lead(), 24);
+    let mut delta = state0;
+    delta.parent_conf_id = 0;
+    assert_eq!(delta.seqres_full_len(), 0);
+    assert_eq!(delta.seqres_n_lead(), 0);
 }

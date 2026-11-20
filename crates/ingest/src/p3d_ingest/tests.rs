@@ -1337,3 +1337,84 @@ fn test_p3d_v4_zero_pack_and_p1d_growth_for_dedup_homodimer() {
         "PV3DASM2 must add 0 B to .p3d.p1d"
     );
 }
+
+#[test]
+fn test_merge_3d_preserves_seqres_metrics_across_sifts_rebased_span() {
+    use core::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    // 25-aa modeled helix inside a 70-aa crystallized construct (20 N-lead + 25 modeled + 25 C-tail)
+    let seqres_70 = "A".repeat(70);
+    let seq25 = ["ALA"; 25];
+    let mut s = 0usize;
+    let mut atoms = String::new();
+    for (idx, res) in seq25.iter().enumerate() {
+        // Model residues 21..=45 in label_seq_id (20 N-lead, 25 C-tail)
+        let label_seq = idx + 21;
+        let x = (idx as f32) * 3.8;
+        s += 1;
+        let _ = writeln!(
+            atoms,
+            "ATOM {s} N N . {res} A 1 {label_seq} ? {:.3} 0.000 0.000 20.00 A 1",
+            x - 1.2
+        );
+        s += 1;
+        let _ = writeln!(
+            atoms,
+            "ATOM {s} C CA . {res} A 1 {label_seq} ? {x:.3} 0.500 0.000 20.00 A 1"
+        );
+        s += 1;
+        let _ = writeln!(
+            atoms,
+            "ATOM {s} C C . {res} A 1 {label_seq} ? {:.3} 0.000 0.000 20.00 A 1",
+            x + 1.2
+        );
+    }
+    let cif = format!(
+        "data_1SQR\n_entry.id 1SQR\n_refine.ls_d_res_high 1.9\n\
+         _entity_poly.entity_id 1\n_entity_poly.pdbx_strand_id A\n\
+         _entity_poly.pdbx_seq_one_letter_code_can {seqres_70}\n\
+         {MMCIF_ATOM_SITE_HDR}{atoms}"
+    );
+    let cif_path = dir.path().join("1sqr.cif");
+    fs::write(&cif_path, cif).unwrap();
+
+    // SIFTS maps PDB chain A (1..70) to UniProt P55555 residues 101..170 (span.start rebased!)
+    let sifts_path = dir.path().join("sifts.tsv");
+    fs::write(
+        &sifts_path,
+        "# header\nPDB\tCHAIN\tSP_PRIMARY\tRES_BEG\tRES_END\tPDB_BEG\tPDB_END\tSP_BEG\tSP_END\n1sqr\tA\tP55555\t1\t70\t1\t70\t101\t170\n",
+    )
+    .unwrap();
+
+    let shard_p3d = dir.path().join("shard.p3d");
+    ingest_3d_path(
+        &cif_path,
+        &shard_p3d,
+        &P3dIngestOptions {
+            sifts_uniprot_tsv: Some(sifts_path),
+            ..P3dIngestOptions::default()
+        },
+    )
+    .unwrap();
+
+    let reader1 = StructureVaultReader::open_path(&shard_p3d).unwrap();
+    let c1 = reader1
+        .resolve_and_load_chain_by_selector("1SQR_A")
+        .unwrap();
+    assert_eq!(c1.seqres_full_len, 70);
+    assert_eq!(c1.seqres_n_lead, 20);
+    assert_eq!(c1.seqres_c_tail, 25);
+    assert!(c1.span.start().get() >= 100);
+
+    // Zero-redecode merge-3d must preserve SEQRES metrics verbatim despite SIFTS-rebased span!
+    let merged_p3d = dir.path().join("merged.p3d");
+    merge_p3d_vaults(&[shard_p3d], &merged_p3d, &P3dIngestOptions::default()).unwrap();
+    let reader2 = StructureVaultReader::open_path(&merged_p3d).unwrap();
+    let c2 = reader2
+        .resolve_and_load_chain_by_selector("1SQR_A")
+        .unwrap();
+    assert_eq!(c2.seqres_full_len, 70);
+    assert_eq!(c2.seqres_n_lead, 20);
+    assert_eq!(c2.seqres_c_tail, 25);
+}

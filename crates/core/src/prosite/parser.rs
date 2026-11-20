@@ -540,57 +540,149 @@ fn push_bridged_canonical_kd(
 }
 
 #[inline]
-fn has_19_window_sum_ge_304(slots: &[(i16, i16)]) -> bool {
-    if slots.len() < 19 {
-        return false;
-    }
-    let mut win_sum: i32 = slots[..19].iter().map(|&(kd, _)| i32::from(kd)).sum();
-    if win_sum >= 304 {
-        return true;
-    }
-    for i in 19..slots.len() {
-        win_sum += i32::from(slots[i].0) - i32::from(slots[i - 19].0);
-        if win_sum >= 304 {
-            return true;
+fn token_allowed_mask26(allowed: &[bool; Residue::COUNT]) -> u32 {
+    let mut mask = 0u32;
+    for (idx, &ok) in allowed.iter().enumerate() {
+        if ok {
+            mask |= 1u32 << idx;
         }
     }
-    false
+    mask
+}
+
+/// Exact position-dependent sound upper bound on Hessa et al. (2007) `L = 19` $\Delta G_{\text{app}}$
+/// over a 19-position window of residue-class masks (`None` = variable-quantifier barrier).
+/// Returns `true` strictly when EVERY concrete residue instantiation matching `win` is mathematically
+/// guaranteed to achieve $\Delta G_{\text{app}}(L=19) \le 0.00\text{ kcal/mol}$ (`0` false negatives).
+fn window19_guarantees_hessa_tm(win: &[Option<u32>]) -> bool {
+    use crate::biophysics::composition::{
+        HESSA_C0, HESSA_COS_100, HESSA_DG_MCAL, HESSA_LEN_CORR_MCAL, HESSA_SIN_100,
+        HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MIN_LEN,
+    };
+    let mut sum_dg = 0i32;
+    let mut sum_sin_lo = 0.0f32;
+    let mut sum_sin_hi = 0.0f32;
+    let mut sum_cos_lo = 0.0f32;
+    let mut sum_cos_hi = 0.0f32;
+
+    for (k, &slot) in win.iter().enumerate().take(HESSA_TM_MIN_LEN) {
+        let Some(mask) = slot else {
+            return false;
+        };
+        if mask == 0 {
+            return false;
+        }
+        let lut_k = &HESSA_DG_MCAL[0][k];
+        let mut dg_lo = i32::MAX;
+        let mut dg_hi = i32::MIN;
+        let mut m = mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let v = i32::from(lut_k[idx]);
+            dg_lo = dg_lo.min(v);
+            dg_hi = dg_hi.max(v);
+        }
+        sum_dg += dg_hi;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Hessa per-residue dg in [-500..=1900] is exact in IEEE-754 f32"
+        )]
+        let (f_lo, f_hi) = (dg_lo as f32, dg_hi as f32);
+        let s = HESSA_SIN_100[k];
+        let c = HESSA_COS_100[k];
+        let (s1, s2) = (f_lo * s, f_hi * s);
+        sum_sin_lo += s1.min(s2);
+        sum_sin_hi += s1.max(s2);
+        let (c1, c2) = (f_lo * c, f_hi * c);
+        sum_cos_lo += c1.min(c2);
+        sum_cos_hi += c1.max(c2);
+    }
+
+    let max_sin = sum_sin_lo.abs().max(sum_sin_hi.abs());
+    let max_cos = sum_cos_lo.abs().max(sum_cos_hi.abs());
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Hessa hydrophobic moment upper bound is <= 10_000 mcal and fits in i32"
+    )]
+    let mu_upper = (HESSA_C0 * (max_sin * max_sin + max_cos * max_cos).sqrt()).ceil() as i32;
+    sum_dg + mu_upper + HESSA_LEN_CORR_MCAL[0] <= HESSA_TM_INIT_THRESHOLD_MCAL
+}
+
+#[inline]
+fn has_guaranteed_hessa_tm_window(slots: &[Option<u32>]) -> bool {
+    use crate::biophysics::composition::HESSA_TM_MIN_LEN;
+    if slots.len() < HESSA_TM_MIN_LEN {
+        return false;
+    }
+    slots
+        .windows(HESSA_TM_MIN_LEN)
+        .any(window19_guarantees_hessa_tm)
+}
+
+fn push_hessa_mandatory_run(
+    tok: &ParsedMotifToken,
+    tok_min: usize,
+    tok_max: usize,
+    out: &mut Vec<Option<u32>>,
+) {
+    let mask = Some(token_allowed_mask26(&tok.allowed));
+    if tok_max == tok_min {
+        out.extend(core::iter::repeat_n(mask, tok_min));
+    } else {
+        // Variable quantifier breaks cross-token adjacency unless tok_min itself spans >= 19.
+        out.push(None);
+        out.extend(core::iter::repeat_n(mask, tok_min));
+        out.push(None);
+    }
 }
 
 fn compute_branch_topology_implication(
     tokens: &[ParsedMotifToken],
     min_len: usize,
-    bridged_kd: &[(i16, i16)],
 ) -> MotifTopologyImplication {
-    if min_len < 19 || !has_19_window_sum_ge_304(bridged_kd) {
+    use crate::biophysics::{HESSA_TM_MIN_LEN, SP_SCAN_WINDOW};
+    if min_len < HESSA_TM_MIN_LEN {
         return MotifTopologyImplication::None;
     }
-    if min_len < 53 {
+    let mut full_slots: Vec<Option<u32>> = Vec::with_capacity(min_len);
+    for tok in tokens {
+        push_hessa_mandatory_run(
+            tok,
+            tok.quantifier.min_usize(),
+            tok.quantifier.max_usize(),
+            &mut full_slots,
+        );
+    }
+    if !has_guaranteed_hessa_tm_window(&full_slots) {
+        return MotifTopologyImplication::None;
+    }
+    if min_len < SP_SCAN_WINDOW + HESSA_TM_MIN_LEN {
         return MotifTopologyImplication::SignalPeptideOrTm;
     }
-    // Check whether the suffix strictly after the first 34 mandatory positions (beyond any
-    // cleavable von Heijne signal peptide `sp_end <= 34`) has >= 19 mandatory positions and a
-    // 19-slot bridged canonical window with sum >= 304 tenths (`INV-MOTIF-HYDRO19-SPACER-BRIDGE-2`).
-    let mut post34_bridged: Vec<(i16, i16)> = Vec::with_capacity(bridged_kd.len());
+    // Skip >= SP_SCAN_WINDOW (48) mandatory positions before certifying MatureTm (beyond any
+    // predicted von Heijne SP end <= 48; curated Swiss-Prot vaults further downgrade MatureTm
+    // to SignalPeptideOrTm in conjunction/bands_and_bounds/motif_and_facet_search).
+    let mut post_sp_slots: Vec<Option<u32>> = Vec::with_capacity(min_len);
     let mut skipped_min = 0usize;
-    let mut post34_min_len = 0usize;
+    let mut post_sp_min_len = 0usize;
     for tok in tokens {
         let tok_min = tok.quantifier.min_usize();
         let tok_max = tok.quantifier.max_usize();
-        if skipped_min >= 34 {
-            push_bridged_canonical_kd(tok, tok_min, tok_max, &mut post34_bridged);
-            post34_min_len += tok_min;
-        } else if skipped_min + tok_min <= 34 {
+        if skipped_min >= SP_SCAN_WINDOW {
+            push_hessa_mandatory_run(tok, tok_min, tok_max, &mut post_sp_slots);
+            post_sp_min_len += tok_min;
+        } else if skipped_min + tok_min <= SP_SCAN_WINDOW {
             skipped_min += tok_min;
         } else {
-            let rem_min = (skipped_min + tok_min) - 34;
+            let rem_min = (skipped_min + tok_min) - SP_SCAN_WINDOW;
             let rem_max = rem_min + (tok_max - tok_min);
-            skipped_min = 34;
-            push_bridged_canonical_kd(tok, rem_min, rem_max, &mut post34_bridged);
-            post34_min_len += rem_min;
+            skipped_min = SP_SCAN_WINDOW;
+            push_hessa_mandatory_run(tok, rem_min, rem_max, &mut post_sp_slots);
+            post_sp_min_len += rem_min;
         }
     }
-    if post34_min_len >= 19 && has_19_window_sum_ge_304(&post34_bridged) {
+    if post_sp_min_len >= HESSA_TM_MIN_LEN && has_guaranteed_hessa_tm_window(&post_sp_slots) {
         MotifTopologyImplication::MatureTm
     } else {
         MotifTopologyImplication::SignalPeptideOrTm
@@ -864,7 +956,7 @@ pub(super) fn compute_branch_composition_bounds(
     }
 
     update_hydro19_lower_bound_from_run(&bridged_kd, &mut bounds);
-    bounds.topology_implication = compute_branch_topology_implication(tokens, min_len, &bridged_kd);
+    bounds.topology_implication = compute_branch_topology_implication(tokens, min_len);
     if is_both_termini && bounds.all_tokens_canonical_only {
         bounds.both_termini_max_gravy_q = compute_both_termini_max_gravy_q(tokens);
     }

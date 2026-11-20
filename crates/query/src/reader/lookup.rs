@@ -850,13 +850,22 @@ impl ExactBiophysSignature {
     }
 
     #[inline]
-    fn zone_contains_raw(&self, raw: &RawSeqBiophys, zone: &ClusterBiophysZone) -> bool {
+    fn zone_contains_raw(
+        &self,
+        raw: &RawSeqBiophys,
+        zone: &ClusterBiophysZone,
+        curated_sp: bool,
+    ) -> bool {
         let mw_deca = member_mw_deca_da(self.target_len, zone.mean_res_mass_q);
         let raw_cols = ClusterBiophysZone::extract_u8_cols(raw, self.cys_pct_q);
-        raw_cols
-            .into_iter()
+        // On curated Swiss-Prot SP vaults (`VAULT_FLAG_CURATED_SIGNAL_PEPTIDE`), columns 13
+        // (`topology_q`) and 14 (`longest_idr`) depend on curated `FT SIGNAL` rather than
+        // predicted von Heijne SP, so exact-sequence lookup must skip them (`INV-SP-CURATED-HYDRATION-PARITY`).
+        let col_limit = if curated_sp { 13 } else { raw_cols.len() };
+        raw_cols[..col_limit]
+            .iter()
             .enumerate()
-            .all(|(i, v)| (zone.min_cols[i]..=zone.max_cols[i]).contains(&v))
+            .all(|(i, &v)| (zone.min_cols[i]..=zone.max_cols[i]).contains(&v))
             && (zone.min_mw_deca_da..=zone.max_mw_deca_da).contains(&mw_deca)
     }
 
@@ -868,26 +877,35 @@ impl ExactBiophysSignature {
         &self,
         zone: &ClusterBiophysZone,
         termini_zone: Option<u8>,
+        curated_sp: bool,
     ) -> bool {
         if let Some(tz) = termini_zone {
             let any_n_true = (tz & CLUSTER_TERMINI_ZONE_ANY_N_TRUE) != 0;
             let any_n_false = (tz & CLUSTER_TERMINI_ZONE_ANY_N_FALSE) != 0;
             match (any_n_true, any_n_false) {
-                (true, false) => return self.zone_contains_raw(&self.raw_intact, zone),
-                (false, true) => return self.zone_contains_raw(&self.raw_uncleaved, zone),
+                (true, false) => return self.zone_contains_raw(&self.raw_intact, zone, curated_sp),
+                (false, true) => {
+                    return self.zone_contains_raw(&self.raw_uncleaved, zone, curated_sp);
+                }
                 _ => {}
             }
         }
-        self.zone_contains_raw(&self.raw_intact, zone)
+        self.zone_contains_raw(&self.raw_intact, zone, curated_sp)
             || (self.raw_uncleaved != self.raw_intact
-                && self.zone_contains_raw(&self.raw_uncleaved, zone))
+                && self.zone_contains_raw(&self.raw_uncleaved, zone, curated_sp))
     }
 
     /// Returns `true` iff member `seq_idx` in `soa` has identical quantized biophysical metrics
-    /// for its stored `has_intact_n_term` bit.
+    /// for its stored `has_intact_n_term` bit (relaxing `topology_q` and `longest_idr` on
+    /// curated Swiss-Prot SP vaults).
     #[inline]
     #[must_use]
-    pub(crate) fn matches_soa_member(&self, soa: &SoaBiophysView<'_>, seq_idx: usize) -> bool {
+    pub(crate) fn matches_soa_member(
+        &self,
+        soa: &SoaBiophysView<'_>,
+        seq_idx: usize,
+        curated_sp: bool,
+    ) -> bool {
         if seq_idx >= soa.num_seqs() || soa.cys_pct_q(seq_idx) != self.cys_pct_q {
             return false;
         }
@@ -896,7 +914,23 @@ impl ExactBiophysSignature {
         } else {
             &self.raw_uncleaved
         };
-        soa.raw_seq_biophys(seq_idx) == *expected
+        let actual = soa.raw_seq_biophys(seq_idx);
+        if curated_sp {
+            actual.pi_q == expected.pi_q
+                && actual.gravy_q == expected.gravy_q
+                && actual.charge_q == expected.charge_q
+                && actual.entropy_q == expected.entropy_q
+                && actual.ai_q == expected.ai_q
+                && actual.cys == expected.cys
+                && actual.pro == expected.pro
+                && actual.trp_tyr == expected.trp_tyr
+                && actual.aromatic_pct_q == expected.aromatic_pct_q
+                && actual.fcr_q == expected.fcr_q
+                && actual.a280_q == expected.a280_q
+                && actual.max_hydro_19_q == expected.max_hydro_19_q
+        } else {
+            actual == *expected
+        }
     }
 }
 
@@ -1139,6 +1173,7 @@ fn lookup_by_exact_residues<S: VaultStorage>(
     // Pass 2: check homologous clusters for member matches, pruning via 16-byte ExactBiophysSignature
     // (RawClusterBiophysZone + SoaBiophysView) before touching DeltaArena.
     if matched_ids.len() < max_hits {
+        let curated_sp = reader.has_curated_signal_peptide();
         let sig = ExactBiophysSignature::from_residues(residues, target_len);
         let soa = view.soa_biophys();
         let cand_clusters = reader.search_homologous_clusters(residues, 50, None);
@@ -1147,7 +1182,7 @@ fn lookup_by_exact_residues<S: VaultStorage>(
                 .as_ref()
                 .and_then(|s| s.cluster_termini_zone(hit.cluster_id.get() as usize));
             if let Some(zone) = view.cluster_biophys_zone(hit.cluster_id)
-                && !sig.zone_contains(&zone, termini_zone)
+                && !sig.zone_contains(&zone, termini_zone, curated_sp)
             {
                 continue;
             }
@@ -1166,7 +1201,7 @@ fn lookup_by_exact_residues<S: VaultStorage>(
                     continue;
                 }
                 if let Some(soa_view) = soa
-                    && !sig.matches_soa_member(&soa_view, raw_id as usize)
+                    && !sig.matches_soa_member(&soa_view, raw_id as usize, curated_sp)
                 {
                     continue;
                 }

@@ -763,7 +763,7 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     use crate::types::SequenceTermini;
 
     // 1. Signal peptide followed by soluble mature chain:
-    let sp_soluble = parse_seq("MKKLLLLLLLLLLLLSSAXADDDDDKKKKKEEEEERRRRRQQQQQNNNNN");
+    let sp_soluble = parse_seq("MKKLLLLLLLLLLLLSSAQADDDDDKKKKKEEEEERRRRRQQQQQNNNNN");
     assert!(sp_soluble.len() >= 35);
     let sp_packed = pack_residues_5bit(&sp_soluble);
     let cleav_res = signal_peptide_cleavage_pos(full(&sp_soluble));
@@ -1267,7 +1267,7 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
     let dag1_crop = compute_soluble_core_crop_with_anchors(full(&dag1), &dag1_anchors);
     assert_eq!(
         dag1_crop.recommended_span,
-        crate::types::ConstructSpan1::from_raw_1based(30, 746)
+        crate::types::ConstructSpan1::from_raw_1based(28, 753)
     );
 
     // 2. Generalized @kinase_dfg matches KIN10_ARATH (`V-K-I-A-D-F-G-L-S`) and marks active-site residues

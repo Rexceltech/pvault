@@ -810,7 +810,11 @@ mod tests {
             },
         ];
         let tables = VaultWriter::calibrate_tables(&clusters);
-        let encoded = encode_clusters_parallel(&clusters, &tables)?;
+        let encoded = encode_clusters_parallel(
+            &clusters,
+            &tables,
+            crate::writer::CuratedSignalPeptideMode::Disabled,
+        )?;
         let mut buf = Vec::new();
         SingletonSpool::serialize_record(&encoded[0], 0, &mut buf);
         SingletonSpool::serialize_record(&encoded[1], 1, &mut buf);

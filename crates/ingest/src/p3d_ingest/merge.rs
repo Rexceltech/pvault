@@ -133,7 +133,9 @@ fn prepare_multi_conf_merged_chain(
         })
         .collect();
 
-    StructureVaultWriter::prepare_chain_input_with_license(
+    let seqres_full_len = resolved.seqres_full_len;
+    let seqres_n_lead = resolved.seqres_n_lead;
+    Ok(StructureVaultWriter::prepare_chain_input_with_license(
         P3dChainInput {
             accession: resolved.accession,
             secondary_accession: resolved.secondary_accession,
@@ -152,7 +154,8 @@ fn prepare_multi_conf_merged_chain(
             cofactor_contact_positions: resolved.cofactor_contact_positions,
         },
         Some(license),
-    )
+    )?
+    .with_seqres_metrics(seqres_full_len, seqres_n_lead))
 }
 
 struct PreMergeChainState<'a> {
@@ -220,6 +223,11 @@ fn build_zero_redecode_merged_chain(
         .get_header(sid)
         .unwrap_or_else(|_| (format!("chain_{cid_u32}"), String::new()));
 
+    let (seqres_full_len, seqres_n_lead) = view
+        .confs()
+        .get(entry.first_conf_id as usize)
+        .map_or((0, 0), |c0| (c0.seqres_full_len(), c0.seqres_n_lead()));
+
     Ok(PreparedP3dChain {
         common: pvault_storage::p3d::P3dChainCommon {
             accession,
@@ -229,6 +237,8 @@ fn build_zero_redecode_merged_chain(
             seq_hash: ctx.seq_hash,
             span: ctx.span,
             full_chain_len: 0,
+            seqres_full_len,
+            seqres_n_lead,
             termini: ctx
                 .orig_termini
                 .unwrap_or(pvault_core::types::SequenceTermini::NONE),

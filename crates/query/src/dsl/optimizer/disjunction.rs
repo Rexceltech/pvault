@@ -36,6 +36,7 @@ fn extract_flat_branch_conjuncts(branch: &FilterExpr, out: &mut Vec<FilterExpr>)
 
 fn try_factor_common_or_conjuncts(
     branches: &[FilterExpr],
+    curated_sp: bool,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> Option<FilterExpr> {
@@ -66,7 +67,7 @@ fn try_factor_common_or_conjuncts(
         let rem: Vec<FilterExpr> = b.into_iter().filter(|x| !common.contains(x)).collect();
         if rem.is_empty() {
             // Absorption law: `A OR (A AND B) -> A`
-            return Some(optimize_and(&common, rewrites, out_len_bounds));
+            return Some(optimize_and(&common, curated_sp, rewrites, out_len_bounds));
         }
         let rem_expr = if rem.len() == 1 {
             rem.into_iter().next().unwrap_or(FilterExpr::All)
@@ -84,7 +85,7 @@ fn try_factor_common_or_conjuncts(
     } else {
         common.push(FilterExpr::Or(stripped_branches));
     }
-    Some(optimize_and(&common, rewrites, out_len_bounds))
+    Some(optimize_and(&common, curated_sp, rewrites, out_len_bounds))
 }
 
 fn branch_seq_len_interval(branch: &FilterExpr) -> Option<SeqLenInterval> {
@@ -641,6 +642,7 @@ fn coalesce_or_numeric_intervals(branches: &mut Vec<FilterExpr>, rewrites: &mut 
 
 pub(super) fn optimize_or(
     children: &[FilterExpr],
+    curated_sp: bool,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
@@ -650,14 +652,16 @@ pub(super) fn optimize_or(
     // Pre-optimization common-conjunct OR factoring (`INV-OPT-OR-COMMON-FACTOR`):
     // Extracts identical conjuncts across OR branches before branch-local cross-tier absorption
     // (such as `mw -> len` interval tightening or `is_centroid -> pct_id` elision) mutates them.
-    if let Some(factored) = try_factor_common_or_conjuncts(&flat_raw, rewrites, out_len_bounds) {
+    if let Some(factored) =
+        try_factor_common_or_conjuncts(&flat_raw, curated_sp, rewrites, out_len_bounds)
+    {
         return factored;
     }
 
     let mut branches = Vec::with_capacity(flat_raw.len());
     for c in flat_raw {
         let mut sub_bounds = None;
-        let opt = optimize_node(&c, rewrites, &mut sub_bounds);
+        let opt = optimize_node(&c, curated_sp, rewrites, &mut sub_bounds);
         match opt {
             FilterExpr::All => {
                 bump_rewrite(rewrites);
@@ -696,7 +700,9 @@ pub(super) fn optimize_or(
     // Post-optimization common-conjunct OR factoring: `(A AND B) OR (A AND C) -> A AND (B OR C)`
     // Catches conjuncts that became syntactically identical after branch-local normalization
     // (e.g., `has_3d = true` or merged `len BETWEEN lo AND hi`).
-    if let Some(factored) = try_factor_common_or_conjuncts(&branches, rewrites, out_len_bounds) {
+    if let Some(factored) =
+        try_factor_common_or_conjuncts(&branches, curated_sp, rewrites, out_len_bounds)
+    {
         return factored;
     }
 

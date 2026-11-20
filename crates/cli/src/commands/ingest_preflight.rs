@@ -93,6 +93,7 @@ const fn preset_fetch_hint(
         Some(ProvenancePreset::ColabFoldEnvDb) => Some(("envdb", "envdb")),
         Some(ProvenancePreset::WwPdb) => Some(("wwpdb", "wwpdb")),
         Some(ProvenancePreset::AlphaFoldDbV4) => Some(("afdb-v4", "afdb")),
+        Some(ProvenancePreset::AlphaFoldDbV6) => Some(("afdb-v6", "afdb")),
         Some(ProvenancePreset::UnifiedStructures3d) => Some(("structures-3d", "structures")),
         Some(ProvenancePreset::NcbiTaxonomy) => Some(("taxonomy", "taxonomy")),
         Some(ProvenancePreset::Custom) | None => None,

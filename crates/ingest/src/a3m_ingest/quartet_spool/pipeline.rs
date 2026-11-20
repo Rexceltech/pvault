@@ -20,7 +20,7 @@ use super::disk_spool::{
 };
 use crate::stockholm::IngestCluster;
 use pvault_core::types::Residue;
-use pvault_storage::writer::VaultWriter;
+use pvault_storage::writer::{CuratedSignalPeptideMode, VaultWriter};
 use std::path::Path;
 
 /// Prefetched bucket alignment spool and compressed `LZ4` slab delivered by
@@ -201,6 +201,10 @@ impl Drop for BucketAlnBatchReader {
 /// Sink abstraction unifying callback-based `IngestCluster` consumers with direct fused
 /// [`VaultWriter`] batch encoding.
 pub(crate) trait QuartetClusterSink {
+    fn curated_signal_peptide_mode(&self) -> CuratedSignalPeptideMode {
+        CuratedSignalPeptideMode::Disabled
+    }
+
     fn emit_batch_from_source(
         &mut self,
         source: &BatchRecordSource<'_>,
@@ -228,6 +232,10 @@ where
 }
 
 impl QuartetClusterSink for VaultWriter {
+    fn curated_signal_peptide_mode(&self) -> CuratedSignalPeptideMode {
+        self.curated_signal_peptide_mode()
+    }
+
     fn emit_batch_from_source(
         &mut self,
         source: &BatchRecordSource<'_>,
@@ -372,6 +380,7 @@ fn parse_colabfold_tsv_quartet_bucketed_sequential_into_sink<S: QuartetClusterSi
             let source = BatchRecordSource::BucketArena {
                 arena: &bucket_arena,
                 orphan_headers: &orphan_headers,
+                curated_sp_mode: sink.curated_signal_peptide_mode(),
             };
             if bucket_cluster_count <= single_batch.max_clusters {
                 loop {
@@ -408,7 +417,10 @@ fn run_direct_ffindex_quartet_into_sink<S: QuartetClusterSink + ?Sized>(
 ) -> anyhow::Result<usize> {
     let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
     let mut batch = CigarClusterBatch::new();
-    let source = BatchRecordSource::DirectFfindexMmap { corpus: direct };
+    let source = BatchRecordSource::DirectFfindexMmap {
+        corpus: direct,
+        curated_sp_mode: sink.curated_signal_peptide_mode(),
+    };
     let mut cluster_count = 0usize;
     loop {
         batch.clear();
@@ -465,6 +477,7 @@ fn run_in_memory_quartet_into_sink<S: QuartetClusterSink + ?Sized>(
         seq_arena: &in_mem.seq_arena,
         seq_spans: &in_mem.seq_spans,
         seq_index: &in_mem.seq_index,
+        curated_sp_mode: sink.curated_signal_peptide_mode(),
     };
     let mut cluster_count = 0usize;
     loop {

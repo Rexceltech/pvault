@@ -159,6 +159,8 @@ impl<S: VaultStorage> VaultService<S> {
             states_3di: Some(resolved.states_3di),
             span: Some(resolved.span),
             full_chain_len: Some(resolved.full_chain_len),
+            seqres_n_lead: resolved.seqres_n_lead,
+            seqres_c_tail: resolved.seqres_c_tail,
             mean_plddt: resolved.mean_plddt,
             mean_b_factor: resolved.mean_b_factor,
             resolution_angstroms,

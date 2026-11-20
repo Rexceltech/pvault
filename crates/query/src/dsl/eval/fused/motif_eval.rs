@@ -548,6 +548,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let prefer_p3d_first = p3d_bridge.is_some() && (all_in_p3d || view.num_clusters() > 65_536);
         let range_a_ctx = RangeAMotifEvalCtx {
             soa,
+            curated_sp: reader.has_curated_signal_peptide(),
             p3d_bridge: p3d_bridge.as_ref(),
             all_in_p3d,
             min_positive_len,
@@ -588,6 +589,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                                 arena,
                                 centroid_offset,
                                 seq_len,
+                                seq_id,
                                 range_a_ctx.seq_termini(seq_id),
                                 &range_a_ctx,
                             )
@@ -763,6 +765,7 @@ impl MemberMotifChunkScratch {
                 arena,
                 cluster_meta.centroid_data_offset,
                 cluster_meta.centroid_len,
+                seq_id,
                 termini,
                 ctx,
             ));
@@ -779,6 +782,7 @@ impl MemberMotifChunkScratch {
                 arena,
                 cluster_meta.centroid_data_offset,
                 cluster_meta.centroid_len,
+                seq_id,
                 termini,
                 ctx,
             )),
@@ -796,7 +800,7 @@ impl MemberMotifChunkScratch {
                     has_more_in_cluster: next_raw_id
                         .is_some_and(|n| cluster_meta.seq_id_range().contains(&n)),
                 };
-                self.decode_and_match_delta_member(reader, target, termini, ctx)
+                self.decode_and_match_delta_member(reader, target, seq_id, termini, ctx)
             }
         }
     }
@@ -806,6 +810,7 @@ impl MemberMotifChunkScratch {
         &mut self,
         reader: &pvault_storage::reader::VaultReader<S>,
         target: pvault_storage::reader::ResolvedMemberDecodeTarget<'_>,
+        seq_id: SeqId,
         termini: SequenceTermini,
         ctx: &RangeAMotifEvalCtx<'_>,
     ) -> anyhow::Result<bool> {
@@ -838,10 +843,11 @@ impl MemberMotifChunkScratch {
             &mut self.seq_scratch,
         )?;
         let poly = pvault_core::types::PolypeptideSlice::with_termini(&self.seq_scratch, termini);
+        let sp_override = ctx.sp_override(seq_id);
         let tm_ok = if ctx.tm_helices_preds.is_empty() {
             true
         } else {
-            let tm = pvault_core::biophysics::count_tm_helices_19(poly);
+            let tm = pvault_core::biophysics::count_tm_helices_19_with_sp(poly, sp_override);
             ctx.tm_helices_preds.iter().all(|np| np.matches_ord(tm))
         };
         let cc_ok = if ctx.coiled_coils_preds.is_empty() {
@@ -853,7 +859,7 @@ impl MemberMotifChunkScratch {
         let idr_ok = if ctx.longest_idr_preds.is_empty() {
             true
         } else {
-            let idr = pvault_core::biophysics::longest_idr_seg20(poly);
+            let idr = pvault_core::biophysics::longest_idr_seg20_with_sp(poly, sp_override);
             ctx.longest_idr_preds.iter().all(|np| np.matches_ord(idr))
         };
         Ok(tm_ok
@@ -872,6 +878,7 @@ impl MemberMotifChunkScratch {
 
 struct RangeAMotifEvalCtx<'a> {
     soa: Option<pvault_core::biophysics::SoaBiophysView<'a>>,
+    curated_sp: bool,
     p3d_bridge: Option<&'a (
         pvault_storage::p3d::P3dPackedResidueTable<'a>,
         &'a P3dJoinIndex,
@@ -899,6 +906,17 @@ impl RangeAMotifEvalCtx<'_> {
         self.soa
             .as_ref()
             .is_some_and(|soa| soa.has_signal_peptide(seq_id.get() as usize))
+    }
+
+    #[inline]
+    fn sp_override(&self, seq_id: SeqId) -> pvault_core::biophysics::SignalPeptideOverride {
+        if self.curated_sp {
+            pvault_core::biophysics::SignalPeptideOverride::curated_flag(
+                self.has_signal_peptide(seq_id),
+            )
+        } else {
+            pvault_core::biophysics::SignalPeptideOverride::Predicted
+        }
     }
 }
 
@@ -962,13 +980,23 @@ fn try_eval_p3d_motif_fast_path(
             return None;
         };
         let len_usize = usize::from(len);
-        let may_have_sp = termini.has_intact_n_term() && ctx.has_signal_peptide(seq_id);
+        let sp_override = ctx.sp_override(seq_id);
         if !ctx.tm_helices_preds.is_empty() {
-            let tm = pvault_core::biophysics::count_tm_helices_19_packed_with_sp_hint(
-                packed_5bit,
-                len_usize,
-                may_have_sp,
-            );
+            let tm = if ctx.curated_sp {
+                pvault_core::biophysics::count_tm_helices_19_packed_with_sp_override(
+                    packed_5bit,
+                    len_usize,
+                    termini,
+                    sp_override,
+                )
+            } else {
+                let may_have_sp = termini.has_intact_n_term() && ctx.has_signal_peptide(seq_id);
+                pvault_core::biophysics::count_tm_helices_19_packed_with_sp_hint(
+                    packed_5bit,
+                    len_usize,
+                    may_have_sp,
+                )
+            };
             if !ctx.tm_helices_preds.iter().all(|np| np.matches_ord(tm)) {
                 return Some(false);
             }
@@ -980,11 +1008,21 @@ fn try_eval_p3d_motif_fast_path(
             }
         }
         if !ctx.longest_idr_preds.is_empty() {
-            let idr = pvault_core::biophysics::longest_idr_seg20_packed_with_sp_hint(
-                packed_5bit,
-                len_usize,
-                may_have_sp,
-            );
+            let idr = if ctx.curated_sp {
+                pvault_core::biophysics::longest_idr_seg20_packed_with_sp_override(
+                    packed_5bit,
+                    len_usize,
+                    termini,
+                    sp_override,
+                )
+            } else {
+                let may_have_sp = termini.has_intact_n_term() && ctx.has_signal_peptide(seq_id);
+                pvault_core::biophysics::longest_idr_seg20_packed_with_sp_hint(
+                    packed_5bit,
+                    len_usize,
+                    may_have_sp,
+                )
+            };
             if !ctx.longest_idr_preds.iter().all(|np| np.matches_ord(idr)) {
                 return Some(false);
             }
@@ -1051,6 +1089,7 @@ fn evaluate_centroid_motif_hit(
     arena: &[u8],
     centroid_data_offset: u64,
     centroid_len: u16,
+    seq_id: SeqId,
     termini: SequenceTermini,
     ctx: &RangeAMotifEvalCtx<'_>,
 ) -> bool {
@@ -1061,7 +1100,7 @@ fn evaluate_centroid_motif_hit(
     arena
         .get(off_usize..off_usize + aa_bytes)
         .is_some_and(|aa_slice| {
-            matches_packed_terminal_and_motifs(aa_slice, centroid_len, termini, ctx)
+            matches_packed_terminal_and_motifs(aa_slice, centroid_len, seq_id, termini, ctx)
         })
 }
 
@@ -1069,15 +1108,20 @@ fn evaluate_centroid_motif_hit(
 fn matches_packed_terminal_and_motifs(
     aa_slice: &[u8],
     len: u16,
+    seq_id: SeqId,
     termini: SequenceTermini,
     ctx: &RangeAMotifEvalCtx<'_>,
 ) -> bool {
     let len_usize = usize::from(len);
+    let sp_override = ctx.sp_override(seq_id);
     let tm_ok = if ctx.tm_helices_preds.is_empty() {
         true
     } else {
-        let tm = pvault_core::biophysics::count_tm_helices_19_packed_with_termini(
-            aa_slice, len_usize, termini,
+        let tm = pvault_core::biophysics::count_tm_helices_19_packed_with_sp_override(
+            aa_slice,
+            len_usize,
+            termini,
+            sp_override,
         );
         ctx.tm_helices_preds.iter().all(|np| np.matches_ord(tm))
     };
@@ -1090,8 +1134,11 @@ fn matches_packed_terminal_and_motifs(
     let idr_ok = if ctx.longest_idr_preds.is_empty() {
         true
     } else {
-        let idr = pvault_core::biophysics::longest_idr_seg20_packed_with_termini(
-            aa_slice, len_usize, termini,
+        let idr = pvault_core::biophysics::longest_idr_seg20_packed_with_sp_override(
+            aa_slice,
+            len_usize,
+            termini,
+            sp_override,
         );
         ctx.longest_idr_preds.iter().all(|np| np.matches_ord(idr))
     };

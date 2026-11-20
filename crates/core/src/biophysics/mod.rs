@@ -489,6 +489,8 @@ pub struct BiophysicsSummaryDto {
     pub tm_helices: u8,
     #[serde(default)]
     pub has_signal_peptide: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_peptide_provenance: Option<SignalPeptideProvenance>,
     #[serde(default)]
     pub coiled_coils: u8,
     #[serde(default)]
@@ -496,15 +498,34 @@ pub struct BiophysicsSummaryDto {
 }
 
 impl BiophysicsSummaryDto {
+    /// Returns a copy with explicit [`SignalPeptideProvenance`].
+    #[inline]
+    #[must_use]
+    pub const fn with_sp_provenance(mut self, provenance: SignalPeptideProvenance) -> Self {
+        self.signal_peptide_provenance = Some(provenance);
+        self
+    }
+
     /// Computes all 19 1D biophysical and construct topology metrics from a [`crate::types::PolypeptideSlice`]
     /// carrying explicit biological terminus provenance (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
     #[must_use]
     pub fn from_polypeptide(slice: crate::types::PolypeptideSlice<'_>) -> Self {
+        Self::from_polypeptide_with_sp_override(slice, SignalPeptideOverride::Predicted)
+    }
+
+    /// Computes all 19 1D biophysical and construct topology metrics from a [`crate::types::PolypeptideSlice`]
+    /// honoring an explicit [`SignalPeptideOverride`].
+    #[must_use]
+    pub fn from_polypeptide_with_sp_override(
+        slice: crate::types::PolypeptideSlice<'_>,
+        sp_override: SignalPeptideOverride,
+    ) -> Self {
         let residues = slice.residues();
         let comp = AaComposition::from_residues(residues);
         let max_h19 = max_hydropathy_window_19(residues);
-        let topo = eval_construct_topology_residues(slice);
+        let topo = eval_construct_topology_residues_with_sp(slice, sp_override);
         comp.to_summary_dto_with_topology(max_h19, topo)
+            .with_sp_provenance(sp_override.provenance())
     }
 
     /// Reconstructs all 18 1D biophysical and construct topology summary metrics in $O(1)$ directly
@@ -559,6 +580,7 @@ impl BiophysicsSummaryDto {
             max_hydro_19: (f32::from(raw.max_hydro_19_q) * 40.0).round() / 1000.0,
             tm_helices,
             has_signal_peptide,
+            signal_peptide_provenance: Some(SignalPeptideProvenance::Predicted),
             coiled_coils,
             longest_idr: raw.longest_idr,
         }

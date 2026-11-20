@@ -21,9 +21,9 @@ use pvault_3d::{
 };
 use pvault_core::biophysics::{
     AaComposition, ConstructCompartmentIntent, IsoelectricRiskTier, NDegronStabilityTier,
-    ProtectedCoreAnchor, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
-    classify_ecoli_exposed_n_terminus, classify_eukaryotic_exposed_n_terminus,
-    evaluate_cleavage_and_mature_profile,
+    ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto, TopologySpanDto,
+    TopologySpanKind, classify_ecoli_exposed_n_terminus, classify_eukaryotic_exposed_n_terminus,
+    evaluate_cleavage_and_mature_profile_with_sp,
 };
 use pvault_core::types::{CentroidCol0, ConstructSpan1, PolypeptideSlice, Residue};
 use pvault_query::reader::CladeConservationProfile;
@@ -179,7 +179,9 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     {
         return early_return(crop, None);
     }
-    let Some(win) = resolve_bio_target_window(full_poly, input.intent, &crop) else {
+    let Some(win) =
+        resolve_bio_target_window(full_poly, input.intent, input.spine.core.sp_override, &crop)
+    else {
         return early_return(crop, None);
     };
     let Some(p3d_ctx) = input.spine.pre_resolved_3d.as_ref() else {
@@ -272,6 +274,7 @@ fn evaluate_4layer_3d_crop_with_template(
 fn resolve_bio_target_window(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
+    sp_override: SignalPeptideOverride,
     crop: &SolubleCoreCropDto,
 ) -> Option<BioTargetWindow> {
     let residues = construct_slice.residues();
@@ -279,7 +282,8 @@ fn resolve_bio_target_window(
     if seq_len_u16 == 0 {
         return None;
     }
-    let cleavage = evaluate_cleavage_and_mature_profile(construct_slice, intent);
+    let cleavage =
+        evaluate_cleavage_and_mature_profile_with_sp(construct_slice, intent, sp_override);
     let rec_start = crop.recommended_span.map_or(1, |s| s.start_1based());
     let rec_end = crop
         .recommended_span
@@ -1189,10 +1193,66 @@ fn mark_experimental_pdb_verified_gap_runs(
     }
 }
 
+/// Marks terminal unmapped construct overhangs adjacent to the modeled PDB chain termini as
+/// `Confirmed3d` strictly when crystallized construct `SEQRES` proves `>= 20 aa` of unmodeled
+/// missing density at that terminus (`seqres_n_lead >= 20` / `seqres_c_tail >= 20`), bounded to
+/// the `SEQRES`-verified adjacent span so upstream/downstream engineered tags beyond `SEQRES`
+/// and truncated PDB constructs (`seqres_n_lead == 0` / `seqres_c_tail == 0`) remain
+/// `Fallback1dUnobserved` (`INV-4`).
+fn mark_experimental_pdb_verified_terminal_seqres_overhangs(
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    excluded: &[bool],
+    confirmed_mask: &mut [bool],
+) {
+    let seq_len = confirmed_mask.len();
+    let atoms_len = p3d_ctx.atoms0.len();
+    if seq_len < 20 || atoms_len == 0 {
+        return;
+    }
+    let seqres_n_lead = usize::from(p3d_ctx.resolved_3d.seqres_n_lead);
+    if seqres_n_lead >= 20
+        && let Some(q_first) = proj
+            .construct_to_atom
+            .iter()
+            .take(seq_len)
+            .position(Option::is_some)
+        && proj.construct_to_atom[q_first] == Some(0)
+    {
+        let verified_n = q_first.min(seqres_n_lead);
+        if verified_n >= 20 {
+            for pos in (q_first - verified_n)..q_first {
+                if !excluded[pos] {
+                    confirmed_mask[pos] = true;
+                }
+            }
+        }
+    }
+    let seqres_c_tail = usize::from(p3d_ctx.resolved_3d.seqres_c_tail);
+    if seqres_c_tail >= 20
+        && let Some(q_last) = proj
+            .construct_to_atom
+            .iter()
+            .take(seq_len)
+            .rposition(Option::is_some)
+        && proj.construct_to_atom[q_last] == Some(atoms_len - 1)
+    {
+        let rem_c = seq_len.saturating_sub(q_last + 1);
+        let verified_c = rem_c.min(seqres_c_tail);
+        if verified_c >= 20 {
+            for pos in (q_last + 1)..(q_last + 1 + verified_c) {
+                if !excluded[pos] {
+                    confirmed_mask[pos] = true;
+                }
+            }
+        }
+    }
+}
+
 /// Synthesizes `Confirmed3d` `LowComplexityIdr` spans (`>= 20 aa`) under the Two-Branch 3D
 /// Disorder Authority (AFDB `pLDDT < 50` + zero LR contacts; experimental PDB proportional
-/// `PV3DGAP1` internal gaps or `z > 3.5 && B >= 80.0 Å²` zero-LR-contact modeled loops) and
-/// merges them into `crop.topology_spans` (`INV-4`).
+/// `PV3DGAP1` internal gaps, bounded `SEQRES` terminal missing density, or `z > 3.5 && B >= 80.0 Å²`
+/// zero-LR-contact modeled loops) and merges them into `crop.topology_spans` (`INV-4`).
 pub(crate) fn synthesize_confirmed_3d_idr_spans(
     crop: &mut SolubleCoreCropDto,
     seq_len: usize,
@@ -1244,6 +1304,12 @@ pub(crate) fn synthesize_confirmed_3d_idr_spans(
                 }
             }
             mark_experimental_pdb_verified_gap_runs(proj, gap_runs, &excluded, &mut confirmed_mask);
+            mark_experimental_pdb_verified_terminal_seqres_overhangs(
+                p3d_ctx,
+                proj,
+                &excluded,
+                &mut confirmed_mask,
+            );
         }
         PerResidue3dQuality::Unannotated => return Vec::new(),
     }

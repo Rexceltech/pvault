@@ -479,6 +479,14 @@ pub struct ResolvedP3dChain {
     pub seq_hash: SeqHash64,
     pub span: CanonicalSpan0,
     pub full_chain_len: u16,
+    /// Crystallized construct `SEQRES` full polymer length persisted on `State 0`
+    /// `RawConformationEntry::reserved[3..5]` (`0` when unannotated, legacy `.p3d`, or predicted).
+    pub seqres_full_len: u16,
+    /// Crystallized construct N-terminal unmodeled `SEQRES` overhang (`0` when unannotated or sliced).
+    pub seqres_n_lead: u16,
+    /// Derived crystallized construct C-terminal unmodeled `SEQRES` overhang
+    /// (`seqres_full_len - (seqres_n_lead + polymer_span_len)`, `0` when unannotated or sliced).
+    pub seqres_c_tail: u16,
     /// Biological N/C-terminus intactness resolved from `companion_p1d` (`INV-TERMINUS-PROVENANCE-1`).
     pub termini: SequenceTermini,
     /// Annotated predicted chain `mean_plddt` (`0..=100`); `None` for experimental and coordinate-only (`255`) chains.
@@ -533,6 +541,8 @@ impl ResolvedP3dChain {
         self.termini = self
             .termini
             .slice_subrange(range.start, range.end, full_len);
+        self.seqres_n_lead = 0;
+        self.seqres_c_tail = 0;
         self.span = new_span;
         self.residues = sliced_residues;
         if self.states_3di.len() >= range.end {
@@ -811,6 +821,10 @@ pub struct ResolvedSequenceEnsemble3D {
     pub states_3di: Option<Vec<State3Di>>,
     pub span: Option<CanonicalSpan0>,
     pub full_chain_len: Option<u16>,
+    /// Crystallized construct N-terminal unmodeled `SEQRES` overhang (`0` when unannotated / predicted / sub-sliced).
+    pub seqres_n_lead: u16,
+    /// Crystallized construct C-terminal unmodeled `SEQRES` overhang (`0` when unannotated / predicted / sub-sliced).
+    pub seqres_c_tail: u16,
     pub mean_plddt: Option<u8>,
     pub mean_b_factor: Option<f32>,
     pub resolution_angstroms: Option<f32>,
