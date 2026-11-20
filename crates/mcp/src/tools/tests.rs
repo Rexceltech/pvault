@@ -1202,6 +1202,22 @@ fn test_mcp_bare_handle_tier_mask_isolation_and_search_homologs_handle_routing()
     assert_eq!(seed_res["vault"].as_str(), Some("pfam_a_seed"));
     assert_ne!(seed_res["handle_id"].as_str(), Some(full_hid.as_str()));
 
+    // 1b. Handle minted by lookup_accession on pfam_a_seed carries TierMasked scope
+    let lk_seed = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "pfam_a_seed", "query": "P10001.1/1-20" }),
+    )?;
+    let lk_hid = lk_seed["handle_id"]
+        .as_str()
+        .expect("lookup handle_id")
+        .to_owned();
+    let re_full = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "vault": "pfam_a", "where": format!("@{lk_hid}") }),
+    )?;
+    assert_eq!(re_full["vault"].as_str(), Some("pfam_a"));
+    assert_ne!(re_full["handle_id"].as_str(), Some(lk_hid.as_str()));
+
     // 2. tool_search_homologs with where="@h_xxxx" on multi-vault group routes to handle's concrete vault
     let search_res = mcp.call_tool(
         "pvault_search_homologs",

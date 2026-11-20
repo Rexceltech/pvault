@@ -96,7 +96,7 @@ impl<S: VaultStorage> McpServer<S> {
         } else {
             tree.newick.clone()
         };
-        let entry = self.store_handle_for_vault(reader, Some(concrete_vname), clade_bm.clone());
+        let entry = self.store_handle_for_service(svc, Some(concrete_vname), clade_bm.clone());
 
         let raw_out = output_path.map(str::trim).filter(|s| !s.is_empty());
         let export_artifact = if raw_out.is_some() || self.is_remote_http_transport() {
@@ -284,8 +284,7 @@ impl<S: VaultStorage> McpServer<S> {
             concrete_vault_opt,
         )?;
         let res = svc.measure_3d_constellation_batch_expr(&spec, const_str, &where_spec.expr, 8)?;
-        let entry =
-            self.store_handle_for_vault(svc.reader(), concrete_vault_opt, res.matched_bitmap);
+        let entry = self.store_handle_for_service(&svc, concrete_vault_opt, res.matched_bitmap);
         Ok(json!({
             "handle_id": entry.handle_id,
             "vault": entry.vault_name,

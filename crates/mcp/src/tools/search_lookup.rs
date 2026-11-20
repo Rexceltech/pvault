@@ -671,7 +671,7 @@ impl<S: VaultStorage> McpServer<S> {
         if truncated {
             arch.bricks.truncate(MAX_INLINE_DOMAIN_BRICKS);
         }
-        let handle = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, bm);
+        let handle = self.store_handle_for_service(&svc, concrete_vault_opt, bm);
         let mut out = json!({
             "handle_id": handle.handle_id,
             "vault": handle.vault_name,
@@ -752,7 +752,7 @@ impl<S: VaultStorage> McpServer<S> {
                 bm.insert(rec.seq_id);
             }
         }
-        let handle = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, bm);
+        let handle = self.store_handle_for_service(&svc, concrete_vault_opt, bm);
 
         if let Some(exp) = export_spec {
             let payload_bytes = serialize_wide_lookup_records(&records, exp.format)?;

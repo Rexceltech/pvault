@@ -486,22 +486,6 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(self.resolve_primary_vault(vault_name)?.1)
     }
 
-    /// Allocates and stores a bounded `ResultSetEntry` tagged with `vault_name` (`Unmasked`).
-    pub(crate) fn store_handle_for_vault(
-        &mut self,
-        reader: &VaultReader<S>,
-        vault_name: Option<&str>,
-        seq_bitmap: RoaringBitmap,
-    ) -> ResultSetEntry {
-        let vname = vault_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default")
-            .to_string();
-        self.handles
-            .insert_from_sequences_for_vault(&vname, reader, seq_bitmap)
-    }
-
     /// Allocates and stores a bounded `ResultSetEntry` tagged with `vault_name` and the
     /// [`HandleUniverseScope`] matching `svc.universe_mask()` (`INV-MCP-HANDLE-TIER-ISOLATION-2`).
     pub(crate) fn store_handle_for_service(
