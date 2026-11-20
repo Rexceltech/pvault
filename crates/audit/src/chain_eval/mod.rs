@@ -78,6 +78,26 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) aligned_query_cols: Option<Vec<Option<CentroidCol0>>>,
 }
 
+/// Per-chain audit execution regime (`INV-AUDIT-SHORT-CIRCUIT-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChainAuditExecutionMode {
+    /// Normal protein chain audited across 1D biophysics, homology, 3D, and evolutionary layers.
+    FullProtein,
+    /// Chain `< SYNCMER_BYPASS_QUERY_LEN` (`16 aa`) on a large unfiltered vault: runs fast $O(L)$
+    /// 1D biophysics/cleavage/buffer/N-degron checks and skips homology/3D search cleanly.
+    ShortPeptide1dOnly,
+    /// Chain flagged `NUCLEOTIDE_LIKE_SEQUENCE`: short-circuits homology, 3D, motif/cofactor,
+    /// and downstream biophysical diagnostics while preserving `InputValidation` diagnostics.
+    NucleotideLikeShortCircuit,
+}
+
+impl ChainAuditExecutionMode {
+    #[inline]
+    pub(crate) const fn is_valid_protein(self) -> bool {
+        !matches!(self, Self::NucleotideLikeShortCircuit)
+    }
+}
+
 pub(crate) struct PrecomputedChainSpine {
     pub(super) matched_motifs: Vec<pvault_query::prosite::MatchedCatalogMotifDto>,
     pub(super) pre_resolved_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
@@ -86,6 +106,20 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) interchain_3d_mask: Vec<bool>,
     pub(super) cofactor_pocket_mask: Vec<bool>,
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
+}
+
+impl PrecomputedChainSpine {
+    pub(crate) fn empty_short_circuit(seq_len: usize) -> Self {
+        Self {
+            matched_motifs: Vec::new(),
+            pre_resolved_3d: None,
+            core: PrecomputedChainSpineCore::empty_short_circuit(),
+            quaternary_interface_mask: vec![false; seq_len],
+            interchain_3d_mask: Vec::new(),
+            cofactor_pocket_mask: vec![false; seq_len],
+            verified_3d_cofactors: Vec::new(),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -109,6 +143,7 @@ impl ComplexStoichiometryKind {
 
 pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) idx: usize,
+    pub(super) execution_mode: ChainAuditExecutionMode,
     pub(super) stoichiometry: ComplexStoichiometryKind,
     pub(super) paired_tax_ids: &'a [TaxId],
     pub(super) chain: &'a ParsedFastaChain,

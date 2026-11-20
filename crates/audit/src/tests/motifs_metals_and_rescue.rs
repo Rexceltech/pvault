@@ -916,6 +916,7 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
 
     let mut multi_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &rep.chains[0],
+        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Cytosolic,
         is_multimer: true,
         include_rescue: true,
@@ -932,6 +933,7 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
     });
     multi_diags.extend(build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &rep.chains[1],
+        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Cytosolic,
         is_multimer: true,
         include_rescue: true,

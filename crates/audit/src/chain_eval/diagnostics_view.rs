@@ -1,7 +1,10 @@
 //! Chain Buffer Audits, 3D Surface/Rescue Finalization, and Cropped-Core Diagnostic Views.
 
 use super::motifs::{StructuredLiabilityMotif, resolve_mature_post_sp_slice_bounds};
-use super::{ChainEvolutionaryAnd3dExtras, ChainViabilityBuildParts, PrecomputedChainSpine};
+use super::{
+    ChainAuditExecutionMode, ChainEvolutionaryAnd3dExtras, ChainViabilityBuildParts,
+    PrecomputedChainSpine,
+};
 use crate::diagnostics::{
     ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
     reconcile_two_slice_chain_diagnostics,
@@ -29,6 +32,7 @@ use pvault_query::reader::CladeConservationProfile;
 use pvault_storage::backend::VaultStorage;
 
 struct ChainEvoFinalizeMeta<'a> {
+    execution_mode: ChainAuditExecutionMode,
     sp_override: SignalPeptideOverride,
     is_multimer: bool,
     ortholog_ctx: OrthologComplexContext,
@@ -113,6 +117,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         chain.as_polypeptide_slice(),
         input.query,
         &ChainEvoFinalizeMeta {
+            execution_mode: input.execution_mode,
             sp_override: input.spine.core.sp_override,
             is_multimer: input.stoichiometry.is_multimer(),
             ortholog_ctx: parts.ortholog_ctx,
@@ -449,6 +454,7 @@ fn build_mature_raw_chain_diagnostics(
 
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: chain_dto,
+        execution_mode: evo_meta.execution_mode,
         intent: query.intent,
         is_multimer: evo_meta.is_multimer,
         include_rescue: query.include_rescue,
@@ -546,6 +552,7 @@ fn build_cropped_core_chain_diagnostics(
 
     Some(build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &cropped_view,
+        execution_mode: evo_meta.execution_mode,
         intent: query.intent,
         is_multimer: evo_meta.is_multimer,
         include_rescue: query.include_rescue,

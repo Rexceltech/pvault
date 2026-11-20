@@ -641,3 +641,27 @@ fn test_pvep_v2_apc_csr_roundtrip_depth_gate_and_fail_closed_validation() {
     };
     assert!(bad_csr_nonmono.validate(2).is_err());
 }
+
+#[test]
+fn test_epistasis_parsers_unescape_literal_whitespace_and_bare_cr() -> anyhow::Result<()> {
+    // 1. Escaped whitespace fails closed as empty instead of parsing `T`/`R`.
+    for raw in ["   \\n\\t  ", "\\r\\n\\t\\r", "  \\r  "] {
+        assert!(extract_construct_residues_clean(raw).is_empty());
+        assert!(parse_labeled_construct_sequence(raw, 0).is_err());
+        assert!(parse_batch_fasta_constructs(raw).is_err());
+    }
+
+    // 2. Escaped `\n` and bare `\r` FASTA headers split cleanly in parse_labeled_construct_sequence.
+    let (lbl_n, res_n) = parse_labeled_construct_sequence(">cand1\\nACDEFGHIKLMNPQRSTVWY", 0)?;
+    assert_eq!(lbl_n, "cand1");
+    assert_eq!(res_n.len(), 20);
+
+    let (lbl_r, res_r) = parse_labeled_construct_sequence(">cand_cr\\rACDEFGHIKLMNPQRSTVWY", 1)?;
+    assert_eq!(lbl_r, "cand_cr");
+    assert_eq!(res_r.len(), 20);
+
+    // 3. Batch FASTA stream with literal `\n` and `\r\n` parses cleanly across all surfaces.
+    let batch = parse_batch_fasta_constructs(">v1\\nACDEFGHIKL\\r\\n>v2\\rMNPQRSTVWY\\t")?;
+    assert_eq!(batch, vec!["v1:ACDEFGHIKL", "v2:MNPQRSTVWY"]);
+    Ok(())
+}

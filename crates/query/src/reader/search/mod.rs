@@ -79,6 +79,22 @@ pub fn spans1_overlap<S>(a: Span1<S>, b: Span1<S>, max_slack_aa: usize) -> bool 
     )
 }
 
+/// Returns `true` iff an unindexed/short-query centroid scan is bounded within `gate` clusters
+/// (either `view.num_clusters() <= gate` or `candidate_seqs` narrows matching distinct clusters to
+/// `<= gate`) in $O(\min(K, \text{gate}) \cdot \log N)$ without scanning `CentroidArena`
+/// (`INV-SEARCH-BOUNDED-SCAN-1`).
+#[must_use]
+pub fn is_bounded_cluster_scan_scope(
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    candidate_seqs: Option<&RoaringBitmap>,
+    gate: usize,
+) -> bool {
+    !matches!(
+        dp_refine::classify_cluster_scan_scope(view, candidate_seqs, gate),
+        dp_refine::NarrowedClusterScan::UnboundedLargeVault
+    )
+}
+
 #[inline]
 #[must_use]
 pub(crate) fn select_strided_indices_pub(len: usize, quota: usize) -> Vec<usize> {

@@ -688,3 +688,326 @@ fn req5_pdb_already_solved_omits_ge_at_100_pct_and_keeps_ge_below_100() {
         ev_95.novelty_note
     );
 }
+
+#[test]
+fn test_escaped_whitespace_bare_cr_and_fasta_colon_separator_diagnostics() {
+    // 1. Escaped whitespace (`\n`, `\t`, `\r`) must yield EMPTY_SEQUENCE, never 1-aa `T`/`R`.
+    for raw in ["   \\n\\t  ", "\\r\\n\\t\\r", "  \\r  "] {
+        let rep = parse_audit_chains_tolerant(raw);
+        assert!(rep.chains.is_empty(), "raw={raw:?} must yield 0 chains");
+        assert_eq!(rep.diagnostics.len(), 1);
+        assert_eq!(rep.diagnostics[0].code, "EMPTY_SEQUENCE");
+    }
+
+    // 2. Bare literal `\r` FASTA separator normalizes to `\n` without losing the sequence body.
+    let cr_fasta = parse_audit_chains_tolerant(">hdr_cr\\rACDEFGHIKLMNPQRSTVWY");
+    assert_eq!(cr_fasta.chains.len(), 1);
+    assert_eq!(cr_fasta.chains[0].header, "hdr_cr");
+    assert_eq!(cr_fasta.chains[0].residues.len(), 20);
+    assert!(cr_fasta.diagnostics.is_empty());
+
+    // 3. `:` inside FASTA sequence body emits specific FASTA_COLON_SEPARATOR_IGNORED warning
+    //    without double-counting `:` in NON_IUPAC_CHARACTERS_STRIPPED.
+    let mixed = parse_audit_chains_tolerant(">chainA\nACDEFGHIKLMNPQRSTVWY:MKTAYIAKQRQISFVKSHFS");
+    assert_eq!(mixed.chains.len(), 1);
+    assert_eq!(mixed.chains[0].residues.len(), 40);
+    assert!(
+        mixed.diagnostics.iter().any(|d| {
+            d.code == "FASTA_COLON_SEPARATOR_IGNORED"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+                && d.category == ConstructDiagnosticCategory::InputValidation
+                && d.message.contains("raw non-FASTA mode")
+        }),
+        "expected FASTA_COLON_SEPARATOR_IGNORED warning, got {:?}",
+        mixed.diagnostics
+    );
+    assert!(
+        !mixed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "NON_IUPAC_CHARACTERS_STRIPPED"),
+        "colon must not be double-counted as generic NON_IUPAC_CHARACTERS_STRIPPED"
+    );
+
+    // 4. Raw non-FASTA `:` still splits cleanly into 2 chains with zero warnings.
+    let raw_pair = parse_audit_chains_tolerant("ACDEFGHIKLMNPQRSTVWY:MKTAYIAKQRQISFVKSHFS");
+    assert_eq!(raw_pair.chains.len(), 2);
+    assert!(raw_pair.diagnostics.is_empty());
+}
+
+#[test]
+fn test_nucleotide_like_chain_short_circuits_monomer_and_preserves_multimer_siblings()
+-> anyhow::Result<()> {
+    use pvault_core::types::TopologyMode;
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let prot_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let prot_b = "HPHWFRKCLVNDYTWQSMPCVGHKLMNPQRTWYCFGHIKLMNPQRSTVWY";
+    let dna = "ATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAGCCATTGTAATGGGCCGCTGAA";
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FamA\n#=GF AC PF81001.1\n\
+         #=GS PA_0/1-50 DE TaxID=9606\n\
+         #=GS PA_1/1-50 DE TaxID=10090\n\
+         PA_0/1-50 {prot_a}\n\
+         PA_1/1-50 {prot_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamB\n#=GF AC PF81002.1\n\
+         #=GS PB_0/1-50 DE TaxID=9606\n\
+         #=GS PB_1/1-50 DE TaxID=10090\n\
+         PB_0/1-50 {prot_b}\n\
+         PB_1/1-50 {prot_b}\n//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let v_path = tmp.path().join("nuc_short_circuit.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&v_path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&v_path)?)?);
+    let svc = VaultService::new(reader);
+
+    // 1. Monomer DNA: ONLY InputValidation diagnostics (zero PASS/INFO/SKIPPED, zero cofactors, novelty None).
+    let mono_dna = svc.audit_construct(&ConstructAuditQuery::new(&format!(">cds\n{dna}")))?;
+    assert_eq!(mono_dna.status, ConstructPreFlightStatus::Error);
+    assert_eq!(mono_dna.novelty_status, ConstructNoveltyStatus::None);
+    assert_eq!(mono_dna.pass_count, 0);
+    assert_eq!(mono_dna.info_count, 0);
+    assert_eq!(mono_dna.skipped_count, 0);
+    assert!(mono_dna.cofactors.is_empty());
+    assert!(mono_dna.chains[0].cofactors.is_empty());
+    assert_eq!(mono_dna.chains[0].status, ConstructPreFlightStatus::Error);
+    assert!(
+        mono_dna
+            .diagnostics
+            .iter()
+            .all(|d| d.category == ConstructDiagnosticCategory::InputValidation),
+        "monomer DNA must emit ONLY InputValidation diagnostics: {:?}",
+        mono_dna.diagnostics
+    );
+
+    // 2. [DNA (chain 1), ProteinA (chain 2)]: ProteinA audits cleanly as Monomer while DNA short-circuits.
+    let dna_plus_one = svc.audit_construct(&ConstructAuditQuery::new(&format!(
+        ">cds\n{dna}\n>protA\n{prot_a}"
+    )))?;
+    assert_eq!(dna_plus_one.chains.len(), 2);
+    assert_eq!(
+        dna_plus_one.chains[0].status,
+        ConstructPreFlightStatus::Error
+    );
+    assert_eq!(dna_plus_one.chains[1].cluster_id, Some(0));
+    assert!(
+        dna_plus_one
+            .diagnostics
+            .iter()
+            .filter(|d| d.chain_id == Some(1))
+            .all(|d| d.category == ConstructDiagnosticCategory::InputValidation)
+    );
+    assert!(
+        !dna_plus_one
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MULTIMER_ZERO_PAIRED_SPECIES" || d.code == "COMPLEX_BUFFER_PH_PASS"),
+        "single valid protein + DNA must not emit multimer pairing/colysis diagnostics: {:?}",
+        dna_plus_one.diagnostics
+    );
+
+    // 3. [DNA (chain 1), ProteinA (chain 2), ProteinA (chain 3)]: valid subset is Homomer!
+    let dna_plus_homo = svc.audit_construct(&ConstructAuditQuery::new(&format!(
+        ">cds\n{dna}\n>protA1\n{prot_a}\n>protA2\n{prot_a}"
+    )))?;
+    assert!(
+        dna_plus_homo
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "HOMOMER_COEVOLUTION_SKIPPED"),
+        "DNA + homodimer must classify valid protein subset as Homomer: {:?}",
+        dna_plus_homo.diagnostics
+    );
+
+    // 4. [DNA (chain 1), ProteinA (chain 2), ProteinB (chain 3)]: valid subset pairs ProteinA+ProteinB!
+    let dna_plus_hetero = svc.audit_construct(&ConstructAuditQuery::new(&format!(
+        ">cds\n{dna}\n>protA\n{prot_a}\n>protB\n{prot_b}"
+    )))?;
+    assert_eq!(
+        dna_plus_hetero.paired_species_count, 2,
+        "DNA chain must not collapse paired_species_count of valid heteromer siblings"
+    );
+
+    // 5. Stage-5 PDB novelty preserves original 1-based chain_id (`2`, `3`) when chain 1 is DNA!
+    assert_mixed_dna_stage5_pdb_novelty_preserves_chain_ids(dna, prot_a, prot_b);
+    Ok(())
+}
+
+fn assert_mixed_dna_stage5_pdb_novelty_preserves_chain_ids(dna: &str, prot_a: &str, prot_b: &str) {
+    use pvault_query::service::colabfold::ChainStructuralHitCsr;
+    use pvault_storage::backend::LocalMmapStorage;
+
+    let mk_pdb_hit = |cid: u32, acc: &str| P3dStructuralSearchHitDto {
+        chain_id: cid,
+        accession: acc.to_owned(),
+        secondary_accession: Some(acc.to_owned()),
+        description: "desc".to_owned(),
+        tax_id: None,
+        span_len: 50,
+        mean_plddt: None,
+        mean_b_factor: Some(18.0),
+        resolution_angstroms: Some(2.0),
+        source: "wwpdb".to_owned(),
+        license: String::new(),
+        alignment_score: 500,
+        bit_score: 240.0,
+        e_value: 1e-40,
+        pct_id_1d: 100,
+        pct_id_3di: 95,
+        cov_query: 100,
+        cov_target: 100,
+        query_span: ConstructSpan1::from_raw_1based(1, 50).expect("span"),
+        target_span: ModelAtomSpan1::from_raw_1based(1, 50).expect("span"),
+        aln_len: 50,
+        matches_1d: 50,
+        mismatches_1d: 0,
+        gap_opens: 0,
+        cigar: "50M".to_owned(),
+        tm_score: 0.95,
+        superposed_rmsd_angstroms: Some(0.5),
+        lddt: Some(0.95),
+        fold_similarity_class: "same_fold".to_owned(),
+    };
+    let parsed_mix =
+        parse_audit_chains_tolerant(&format!(">cds\n{dna}\n>protA\n{prot_a}\n>protB\n{prot_b}"));
+    let mut csr = ChainStructuralHitCsr::with_chain_capacity(3);
+    csr.push_chain_hits(Vec::new());
+    csr.push_chain_hits(vec![mk_pdb_hit(1, "9XYZ_A")]);
+    csr.push_chain_hits(vec![mk_pdb_hit(2, "9XYZ_B")]);
+    let modes = [
+        crate::chain_eval::ChainAuditExecutionMode::NucleotideLikeShortCircuit,
+        crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+        crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+    ];
+    let nov = crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty_for_valid_chains(
+        &parsed_mix.chains,
+        &csr,
+        None,
+        &modes,
+    );
+    assert_eq!(nov.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    let mapped_cids: Vec<u32> = nov.shared_pdb_assemblies[0]
+        .subunit_mappings
+        .iter()
+        .map(|m| m.query_chain_id)
+        .collect();
+    assert_eq!(mapped_cids, vec![2, 3]);
+}
+
+#[test]
+fn test_short_peptide_skips_homology_on_large_unfiltered_vault_preserving_1d_and_siblings()
+-> anyhow::Result<()> {
+    use pvault_core::types::TopologyMode;
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::syncmer_index::SYNCMER_SHORTLIST_GATE;
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+    use std::sync::Arc;
+
+    const NUM_CLUSTERS: usize = SYNCMER_SHORTLIST_GATE + 32;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let long_homolog = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let short_pep = "MKTAYIAKQR"; // 10 aa < 16
+
+    let tmp = tempfile::tempdir()?;
+    let v_path = tmp.path().join("large_short_pep.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    for cid in 0..NUM_CLUSTERS {
+        let centroid: Vec<Residue> = if cid == 0 {
+            long_homolog
+                .bytes()
+                .map(|b| Residue::from_ascii(b).expect("aa"))
+                .collect()
+        } else if cid == 1 {
+            short_pep
+                .bytes()
+                .map(|b| Residue::from_ascii(b).expect("aa"))
+                .collect()
+        } else {
+            let mut seq = Vec::with_capacity(24);
+            let mut x = (cid as u64)
+                .wrapping_mul(2_862_933_555_777_941_757)
+                .wrapping_add(3);
+            for _ in 0..24 {
+                x = x.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(3);
+                let idx = usize::try_from((x >> 33) % 20).expect("mod 20");
+                seq.push(Residue::from_ascii(alphabet[idx]).expect("aa"));
+            }
+            seq
+        };
+        let c_len = u16::try_from(centroid.len()).expect("len");
+        writer.add_cluster(IngestCluster {
+            family_accession: format!("PF{cid:05}"),
+            family_id_name: format!("C{cid:05}"),
+            col_entropy_bins: vec![pvault_core::types::EntropyBin::Low; centroid.len()],
+            centroid,
+            members: vec![IngestMember::centroid(
+                format!("SEQ{cid:05}"),
+                String::new(),
+                None,
+                c_len,
+            )],
+        })?;
+    }
+    writer.finish(&v_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&v_path)?)?);
+    let svc = VaultService::new(reader);
+
+    // 1. Multimer [10-aa short peptide, 50-aa vault homolog]: chain 1 skips homology with
+    //    SHORT_PEPTIDE_HOMOLOGY_SKIPPED while preserving 1D biophysics/cleavage/buffer/N-degron,
+    //    and chain 2 resolves its homolog cluster (0) normally!
+    let mix = svc.audit_construct(&ConstructAuditQuery::new(&format!(
+        ">pep10\n{short_pep}\n>long50\n{long_homolog}"
+    )))?;
+    assert_eq!(mix.chains.len(), 2);
+    assert!(mix.chains[0].cluster_id.is_none());
+    assert_eq!(mix.chains[0].cleavage_profile.expressed_len, 10);
+    assert_eq!(
+        mix.chains[0].cleavage_profile.mature_n_degron.first_residue,
+        'M'
+    );
+    assert!(mix.chains[0].buffer_audit.active_pi > 0.0);
+    assert!(
+        mix.diagnostics.iter().any(|d| {
+            d.chain_id == Some(1)
+                && d.code == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped
+                && d.category == ConstructDiagnosticCategory::EvolutionaryEpistasis
+        }),
+        "short peptide on large unfiltered vault must emit SHORT_PEPTIDE_HOMOLOGY_SKIPPED: {:?}",
+        mix.diagnostics
+    );
+    assert_eq!(
+        mix.chains[1].cluster_id,
+        Some(0),
+        "longer sibling chain in multimer must remain unaffected"
+    );
+
+    // 2. Singleton-WHERE seeded 10-aa vault member (`seq_id = 1`, cluster 1) still resolves its
+    //    own cluster in O(1) without being downgraded to ShortPeptide1dOnly!
+    let mut singleton_bm = RoaringBitmap::new();
+    singleton_bm.insert(1);
+    let mut q_singleton = ConstructAuditQuery::new("");
+    q_singleton.candidate_seqs = Some(&singleton_bm);
+    let seeded_rep = svc.audit_construct(&q_singleton)?;
+    assert_eq!(seeded_rep.chains[0].cluster_id, Some(1));
+    assert!(
+        !seeded_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED")
+    );
+    Ok(())
+}

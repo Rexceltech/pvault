@@ -3,12 +3,32 @@
 use super::evaluator::ProjectedMutatedSite;
 use super::{MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS};
 use crate::types::Residue;
+use std::borrow::Cow;
+
+/// Normalizes literal escape sequences (`\r\n`, `\n`, `\r` -> `'\n'`; `\t` -> `'\t'`) before
+/// trimming or splitting FASTA/raw construct inputs (`INV-AUDIT-INPUT-UNESCAPE-4`).
+/// Returns `Cow::Borrowed` with zero allocation when no literal escape sequence is present.
+#[inline]
+#[must_use]
+pub fn unescape_literal_whitespace(raw: &str) -> Cow<'_, str> {
+    if raw.contains("\\n") || raw.contains("\\r") || raw.contains("\\t") {
+        Cow::Owned(
+            raw.replace("\\r\\n", "\n")
+                .replace("\\n", "\n")
+                .replace("\\r", "\n")
+                .replace("\\t", "\t"),
+        )
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
 
 /// Strips optional FASTA `">header\n"` lines or `"label:SEQUENCE"` prefixes and extracts canonical
 /// [`Residue`] values, ignoring whitespace and gap characters (`-`, `.`).
 #[must_use]
 pub fn extract_construct_residues_clean(raw: &str) -> Vec<Residue> {
-    let trimmed = raw.trim();
+    let normalized = unescape_literal_whitespace(raw);
+    let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
@@ -34,7 +54,8 @@ pub fn parse_labeled_construct_sequence(
     raw: &str,
     default_idx: usize,
 ) -> anyhow::Result<(String, Vec<Residue>)> {
-    let trimmed = raw.trim();
+    let normalized = unescape_literal_whitespace(raw);
+    let trimmed = normalized.trim();
     if trimmed.is_empty() {
         anyhow::bail!("Candidate construct sequence at index {default_idx} is empty");
     }
@@ -82,11 +103,12 @@ pub fn parse_labeled_construct_sequence(
 
 /// Parses a multi-record FASTA text stream into `"label:SEQUENCE"` strings bounded by [`MAX_CONSTRUCT_BATCH_SIZE`].
 pub fn parse_batch_fasta_constructs(fasta_text: &str) -> anyhow::Result<Vec<String>> {
+    let normalized = unescape_literal_whitespace(fasta_text);
     let mut out = Vec::new();
     let mut cur_label: Option<String> = None;
     let mut cur_seq = String::new();
 
-    for raw_line in fasta_text.lines() {
+    for raw_line in normalized.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;

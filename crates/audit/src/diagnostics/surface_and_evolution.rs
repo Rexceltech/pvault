@@ -2,6 +2,7 @@
 //! (`pvault_query::service::audit::diagnostics::surface_and_evolution`).
 
 use super::make_chain_pass_diagnostic;
+use crate::chain_eval::ChainAuditExecutionMode;
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructColumnViolationDto, ConstructDefectKind,
     ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind, SharedPdbAssemblyDto,
@@ -293,6 +294,7 @@ pub(crate) enum OrthologComplexContext {
 }
 
 pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
+    pub(super) execution_mode: ChainAuditExecutionMode,
     pub(super) include_rescue: bool,
     pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) fitness_abstained_pct_id: Option<f32>,
@@ -362,6 +364,19 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             format!(
                 "0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {:.1}{delta_str}).",
                 chain.homolog_count, chain.neff
+            ),
+        ));
+    } else if ctx.execution_mode == ChainAuditExecutionMode::ShortPeptide1dOnly {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            cat,
+            None,
+            "SHORT_PEPTIDE_HOMOLOGY_SKIPPED",
+            format!(
+                "Chain is shorter than the {}-aa syncmer seed threshold ({} aa) on a large unfiltered vault; homology, 3D template, and clade epistasis checks skipped (1D biophysics, cleavage, buffer, and N-degron audits preserved).",
+                pvault_core::search::SYNCMER_BYPASS_QUERY_LEN,
+                chain.seq_len
             ),
         ));
     } else {

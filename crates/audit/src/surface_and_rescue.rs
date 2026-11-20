@@ -125,6 +125,24 @@ pub(crate) struct PrecomputedChainSpineCore {
 }
 
 impl PrecomputedChainSpineCore {
+    pub(crate) fn empty_short_circuit() -> Self {
+        Self {
+            sp_override: SignalPeptideOverride::Predicted,
+            curated_stored_tm_helices: None,
+            projection: None,
+            owned_atom_seq: None,
+            motif_metal_ligand_mask: Vec::new(),
+            motif_binuclear_ligand_mask: Vec::new(),
+            refuted_3d_metal_spans: Vec::new(),
+            verified_3d_hx3h_spans: Vec::new(),
+            anchors: Vec::new(),
+            soluble_core_crop: pvault_core::biophysics::compute_soluble_core_crop(
+                PolypeptideSlice::full_length(&[]),
+            ),
+            tm_refuted: false,
+        }
+    }
+
     pub(crate) fn build(
         construct_slice: PolypeptideSlice<'_>,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,

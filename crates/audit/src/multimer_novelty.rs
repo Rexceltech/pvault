@@ -607,6 +607,70 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    /// Evaluates Stage-5 PDB novelty strictly over the non-`NucleotideLikeShortCircuit` valid
+    /// protein chain subset while preserving each valid chain's original 1-based `chain_id`
+    /// across `PdbSubunitMappingDto.query_chain_id` and monomer diagnostics (`INV-AUDIT-SHORT-CIRCUIT-5`).
+    pub(super) fn evaluate_stage5_pdb_novelty_for_valid_chains(
+        parsed_chains: &[ParsedFastaChain],
+        per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
+        p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+        chain_modes: &[super::chain_eval::ChainAuditExecutionMode],
+    ) -> PdbNoveltyEvaluation {
+        let valid_indices: Vec<usize> = (0..parsed_chains.len())
+            .filter(|&idx| {
+                chain_modes
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(super::chain_eval::ChainAuditExecutionMode::FullProtein)
+                    .is_valid_protein()
+            })
+            .collect();
+        if valid_indices.is_empty() {
+            return PdbNoveltyEvaluation {
+                novelty_status: ConstructNoveltyStatus::None,
+                novelty_note: String::new(),
+                shared_pdb_assemblies: Vec::new(),
+                resolved_assembly_chains: BTreeMap::new(),
+                paralog_competition_diagnostics: Vec::new(),
+                monomer_assembly_diagnostics: Vec::new(),
+            };
+        }
+        if valid_indices.len() == parsed_chains.len() {
+            return Self::evaluate_stage5_pdb_novelty(parsed_chains, per_chain_hits, p3d_opt);
+        }
+        let sub_chains: Vec<ParsedFastaChain> = valid_indices
+            .iter()
+            .map(|&idx| parsed_chains[idx].clone())
+            .collect();
+        let mut sub_hits =
+            pvault_query::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(
+                valid_indices.len(),
+            );
+        for &idx in &valid_indices {
+            sub_hits.push_chain_hits(per_chain_hits.hits_for_chain(idx).to_vec());
+        }
+        let mut eval = Self::evaluate_stage5_pdb_novelty(&sub_chains, &sub_hits, p3d_opt);
+        let remap_chain_id = |sub_1based: u32| -> u32 {
+            let sub_idx = usize::try_from(sub_1based.saturating_sub(1)).unwrap_or(0);
+            valid_indices
+                .get(sub_idx)
+                .and_then(|&orig_idx| u32::try_from(orig_idx + 1).ok())
+                .unwrap_or(sub_1based)
+        };
+        for asm in &mut eval.shared_pdb_assemblies {
+            for mapping in &mut asm.subunit_mappings {
+                mapping.query_chain_id = remap_chain_id(mapping.query_chain_id);
+            }
+            asm.subunit_mappings.sort_by_key(|m| m.query_chain_id);
+        }
+        for diag in &mut eval.monomer_assembly_diagnostics {
+            if let Some(sub_cid) = diag.chain_id {
+                diag.chain_id = Some(remap_chain_id(sub_cid));
+            }
+        }
+        eval
+    }
+
     pub(super) fn evaluate_stage5_pdb_novelty(
         parsed_chains: &[ParsedFastaChain],
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,

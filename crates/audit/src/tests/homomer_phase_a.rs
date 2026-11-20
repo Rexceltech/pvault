@@ -546,6 +546,7 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
     let primary_clusters = crate::AuditSvc(&svc)
         .search_audit_chain_clusters(
             &parsed.chains,
+            &[],
             None,
             None,
             query.pass_mode,
@@ -565,6 +566,7 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
         },
         &primary_clusters,
         None,
+        &[],
     );
     // Inject an asymmetric quaternary interface mask covering Cys15 (index 14) on Chains #2 and #3 ONLY!
     spines[1].quaternary_interface_mask[14] = true;
@@ -575,6 +577,7 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
     let mut primary_hoisted = None;
     let core_in = crate::AuditCoreInput {
         parsed_chains: &parsed.chains,
+        chain_modes: &[],
         primary_clusters: &primary_clusters,
         primary_bundles: &[],
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr::default(),
@@ -590,6 +593,7 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
             partition: &partition,
             chain_spines: &spines,
             paired_tax_ids: &[],
+            stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Homomer,
         },
         &mut chains,
         &mut diagnostics,
@@ -762,6 +766,7 @@ fn eval_test_spines(
     let primary_clusters = crate::AuditSvc(svc)
         .search_audit_chain_clusters(
             &parsed.chains,
+            &[],
             None,
             None,
             pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
@@ -781,6 +786,7 @@ fn eval_test_spines(
         },
         &primary_clusters,
         None,
+        &[],
     );
     let accs = spines
         .iter()

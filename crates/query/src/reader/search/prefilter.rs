@@ -1,5 +1,6 @@
 //! Stage-0 / Stage-1 Syncmer & K-mer Prefiltering and Pass-2/3 Shortlist Construction (`pvault_query::reader::search::prefilter`).
 
+use super::dp_refine::{NarrowedClusterScan, classify_cluster_scan_scope};
 use super::{
     HomologSearchContext, MAX_PASS1_PROFILE_POOL, MAX_PASS1_PROFILE_SEEDS,
     MAX_PASS2_COHORT_BUCKETS, MAX_PASS2_COHORT_SIZE, MAX_PASS2_KMER_SCORERS,
@@ -503,7 +504,13 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             return merged_sel.into_id_sorted_usize_vec();
         }
 
-        let merged_sel = (0..total_clusters)
+        let scan_clusters: Vec<usize> =
+            match classify_cluster_scan_scope(&view, candidate_seqs, SYNCMER_SHORTLIST_GATE) {
+                NarrowedClusterScan::SmallVaultFullScan => (0..total_clusters).collect(),
+                NarrowedClusterScan::NarrowedSubset(cids) => cids,
+                NarrowedClusterScan::UnboundedLargeVault => return Vec::new(),
+            };
+        let merged_sel = scan_clusters
             .into_par_iter()
             .fold(
                 || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),

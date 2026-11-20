@@ -10,7 +10,7 @@ mod surface_and_evolution;
 pub(crate) use surface_and_evolution::OrthologComplexContext;
 pub(super) use surface_and_evolution::append_novelty_diagnostics;
 
-use super::chain_eval::StructuredLiabilityMotif;
+use super::chain_eval::{ChainAuditExecutionMode, StructuredLiabilityMotif};
 use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState};
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
@@ -28,6 +28,7 @@ use surface_and_evolution::{
 
 pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) chain: &'a ChainViabilityDto,
+    pub(super) execution_mode: ChainAuditExecutionMode,
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) is_multimer: bool,
     pub(super) include_rescue: bool,
@@ -84,6 +85,7 @@ pub(super) fn build_single_chain_diagnostics(
     append_chain_evolutionary_diagnostics(
         input.chain,
         &EvolutionaryDiagnosticsCtx {
+            execution_mode: input.execution_mode,
             include_rescue: input.include_rescue,
             ortholog_ctx: input.ortholog_ctx,
             fitness_abstained_pct_id: input.fitness_abstained_pct_id,

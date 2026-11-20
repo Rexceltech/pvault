@@ -606,3 +606,84 @@ fn test_prosite_strict_anchors_selectivity_gate_envdb_thresholds() {
         10_000
     ));
 }
+
+#[test]
+fn test_query_syncmer_shortlist_empty_buckets_returns_authoritative_empty_above_gate() {
+    use pvault_core::search::extract_open_syncmers_residues;
+    use pvault_core::types::Residue;
+
+    let parse_seq =
+        |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+    let c0 = parse_seq("MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCP");
+    let c1 = parse_seq("MGDVEKGKKIFIMKCSQCHTVEKGGKHKTGPNLHGLFGRKTGQAPGYSYTAANKNKGII");
+    let c2 = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVW");
+
+    let mut sink = SyncmerIndexSink::new();
+    let mut clusters = Vec::new();
+    let mut buckets_buf = Vec::new();
+    for (i, c) in [&c0[..], &c1[..], &c2[..]].iter().enumerate() {
+        let first_seq_id = u32::try_from(i).expect("fits") * 10;
+        let centroid_len = u16::try_from(c.len()).expect("fits");
+        extract_open_syncmers_residues(c, &mut buckets_buf);
+        sink.append_cluster(first_seq_id, centroid_len, &buckets_buf, None)
+            .expect("append_cluster");
+        clusters.push(RawClusterMeta {
+            first_seq_id,
+            member_count: 10,
+            centroid_len,
+            delta_shard_id: 0,
+            delta_block_len: 0,
+            delta_block_offset: 0,
+            centroid_data_offset: 0,
+        });
+    }
+    let index_bytes = sink
+        .build_single_shard_in_memory()
+        .expect("build in memory");
+    let view = SyncmerIndexView::from_validated(&index_bytes).expect("valid SyncmerIndexView");
+
+    // 1. Above gate (`total_clusters = 3 > shortlist_gate = 2`) with `query_len >= 16` and empty
+    //    buckets (0-syncmer spec / ambiguous `X` run) as well as unindexed homopolymer: BOTH
+    //    single-spec and batch return `Some(vec![])`, NOT `None`.
+    let homopolymer = parse_seq(&"A".repeat(30));
+    let empty_spec_above_gate = SyncmerBatchQuerySpec {
+        buckets: &[],
+        query_len: 30,
+        centroid_len_bounds: None,
+        excluded_clusters: None,
+        shortlist_gate: 2,
+    };
+    assert_eq!(
+        query_syncmer_shortlist_for_spec(view, &empty_spec_above_gate, &clusters, None),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        query_syncmer_shortlist_with_bounds(view, &homopolymer, &clusters, None, (10, 120), 2),
+        Some(Vec::new())
+    );
+
+    // 2. Below gate (`total_clusters <= shortlist_gate`) and short query (`query_len < 16`):
+    //    still return `None` consistently across single-spec and batch.
+    let small_vault_spec = SyncmerBatchQuerySpec {
+        buckets: &[],
+        query_len: 30,
+        centroid_len_bounds: None,
+        excluded_clusters: None,
+        shortlist_gate: 3,
+    };
+    let short_query_spec = SyncmerBatchQuerySpec {
+        buckets: &[],
+        query_len: 10,
+        centroid_len_bounds: None,
+        excluded_clusters: None,
+        shortlist_gate: 2,
+    };
+    let specs = [empty_spec_above_gate, small_vault_spec, short_query_spec];
+    let batch = query_syncmer_shortlist_batch(view, &specs, &clusters, None);
+    let seq: Vec<Option<Vec<usize>>> = specs
+        .iter()
+        .map(|sp| query_syncmer_shortlist_for_spec(view, sp, &clusters, None))
+        .collect();
+    assert_eq!(batch, vec![Some(Vec::new()), None, None]);
+    assert_eq!(batch, seq);
+}

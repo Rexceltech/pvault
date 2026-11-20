@@ -47,7 +47,10 @@ pub use variants::{
     synthesize_variant_panel_with_context,
 };
 
-use chain_eval::{AssemblyInterfaceMaskInput, ComplexStoichiometryKind, SingleChainAuditInput};
+use chain_eval::{
+    AssemblyInterfaceMaskInput, ChainAuditExecutionMode, ComplexStoichiometryKind,
+    SingleChainAuditInput,
+};
 use diagnostics::append_novelty_diagnostics;
 use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort};
 use multimer_novelty::MultimerPairingContext;
@@ -307,6 +310,7 @@ impl<S: VaultStorage> core::ops::Deref for AuditSvc<'_, S> {
 #[derive(Copy, Clone)]
 pub(crate) struct AuditCoreInput<'a> {
     pub(crate) parsed_chains: &'a [ParsedFastaChain],
+    pub(crate) chain_modes: &'a [ChainAuditExecutionMode],
     pub(crate) primary_clusters: &'a ChainClusterHitCsr,
     pub(crate) primary_bundles: &'a [SynthesizedMsaBundle],
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
@@ -315,6 +319,63 @@ pub(crate) struct AuditCoreInput<'a> {
     pub(crate) query: &'a ConstructAuditQuery<'a>,
     pub(crate) explicit_cid: Option<ClusterId>,
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
+}
+
+fn build_nucleotide_short_circuit_chain_dto(
+    idx: usize,
+    chain: &ParsedFastaChain,
+) -> ChainViabilityDto {
+    let empty_poly = pvault_core::types::PolypeptideSlice::full_length(&[]);
+    ChainViabilityDto {
+        chain_id: u32::try_from(idx + 1).unwrap_or(1),
+        identical_to_chain_id: None,
+        header: chain.header.clone(),
+        seq_len: chain.residues.len(),
+        matched_accession: None,
+        matched_seq_id: None,
+        cluster_id: None,
+        family_name: None,
+        neff: 1.0,
+        homolog_count: 0,
+        has_signal_peptide: false,
+        signal_peptide_provenance: None,
+        signal_peptide_cleavage_pos: None,
+        tm_helices: 0,
+        coiled_coils: 0,
+        longest_idr: 0,
+        max_hydro_19: 0.0,
+        gravy: 0.0,
+        cys_count: 0,
+        aliphatic_index: 0.0,
+        net_charge_ph74: 0.0,
+        status: ConstructPreFlightStatus::Error,
+        liability_motifs: Vec::new(),
+        compartment_hints: Vec::new(),
+        cofactors: Vec::new(),
+        backup_orthologs: Vec::new(),
+        cleavage_profile: pvault_core::biophysics::evaluate_cleavage_and_mature_profile(
+            empty_poly,
+            pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+        ),
+        buffer_audit: pvault_core::biophysics::evaluate_isoelectric_buffer_audit(&[]),
+        cropped_buffer_audit: None,
+        chemical_liabilities: Vec::new(),
+        boundary_cap_audit: pvault_core::biophysics::evaluate_terminal_boundary_caps(
+            empty_poly, 0, 0,
+        ),
+        soluble_core_crop: pvault_core::biophysics::compute_soluble_core_crop(empty_poly),
+        domains: Vec::new(),
+        template_mutations: Vec::new(),
+        putative_nglyc_positions: Vec::new(),
+        inter_domain_linkers: Vec::new(),
+        recommended_variants: Vec::new(),
+        violations: Vec::new(),
+        construct_fitness: None,
+        surface_audit: None,
+        construct_rescue: None,
+        epistasis_gating_mode: None,
+        epistasis: None,
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -398,23 +459,33 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if seeded_unique_member_sid.is_some() {
             effective_query.candidate_seqs = self.universe_mask();
         }
+        let chain_modes = self.classify_audit_chain_modes(
+            &parsed,
+            explicit_cid,
+            seeded_unique_member_sid,
+            effective_query.candidate_seqs,
+        );
 
         let primary_clusters = self.search_audit_chain_clusters(
             &parsed.chains,
+            &chain_modes,
             explicit_cid,
             seeded_unique_member_sid,
             effective_query.pass_mode,
             effective_query.candidate_seqs,
         )?;
-        let per_chain_hits = self.collect_audit_p3d_novelty_hits(&parsed.chains, &primary_clusters);
+        let per_chain_hits =
+            self.collect_audit_p3d_novelty_hits(&parsed.chains, &chain_modes, &primary_clusters);
         let paired_with_taxa = self.compute_audit_multimer_pairing(
             &parsed.chains,
+            &chain_modes,
             &primary_clusters,
             effective_query.pairing_strategy,
         );
 
         let mut report = self.build_construct_audit_report_core(AuditCoreInput {
             parsed_chains: &parsed.chains,
+            chain_modes: &chain_modes,
             primary_clusters: &primary_clusters,
             primary_bundles: &[],
             per_chain_hits: &per_chain_hits,
@@ -429,6 +500,43 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             recompute_report_counts_and_sort(&mut report);
         }
         Ok(report)
+    }
+
+    fn classify_audit_chain_modes(
+        self,
+        parsed: &TolerantParsedChains,
+        explicit_cid: Option<ClusterId>,
+        seeded_unique_member_sid: Option<SeqId>,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Vec<ChainAuditExecutionMode> {
+        let mut modes = vec![ChainAuditExecutionMode::FullProtein; parsed.chains.len()];
+        for diag in &parsed.diagnostics {
+            if diag.code == "NUCLEOTIDE_LIKE_SEQUENCE"
+                && let Some(cid_1based) = diag.chain_id
+                && let Some(idx) = usize::try_from(cid_1based.saturating_sub(1)).ok()
+                && let Some(slot) = modes.get_mut(idx)
+            {
+                *slot = ChainAuditExecutionMode::NucleotideLikeShortCircuit;
+            }
+        }
+        let view = self.reader().index_view();
+        let bounded_scan = pvault_query::reader::search::is_bounded_cluster_scan_scope(
+            &view,
+            candidate_seqs,
+            pvault_storage::syncmer_index::SYNCMER_SHORTLIST_GATE,
+        );
+        if !bounded_scan {
+            let anchored_chain0 = explicit_cid.is_some() || seeded_unique_member_sid.is_some();
+            for (idx, chain) in parsed.chains.iter().enumerate() {
+                if modes[idx] == ChainAuditExecutionMode::FullProtein
+                    && chain.residues.len() < pvault_core::search::SYNCMER_BYPASS_QUERY_LEN
+                    && !(idx == 0 && anchored_chain0)
+                {
+                    modes[idx] = ChainAuditExecutionMode::ShortPeptide1dOnly;
+                }
+            }
+        }
+        modes
     }
 
     fn seed_or_bail_on_empty_chains(
@@ -620,6 +728,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         default_q.pass_mode = pass_mode;
         self.build_construct_audit_report_core(AuditCoreInput {
             parsed_chains: &audit_ctx.parsed_chains,
+            chain_modes: &[],
             primary_clusters: &audit_ctx.primary_clusters,
             primary_bundles: &audit_ctx.primary_bundles,
             per_chain_hits: &audit_ctx.per_chain_hits,
@@ -714,16 +823,34 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     fn collect_audit_p3d_novelty_hits(
         self,
         chains: &[ParsedFastaChain],
+        chain_modes: &[ChainAuditExecutionMode],
         primary_clusters: &ChainClusterHitCsr,
     ) -> ChainStructuralHitCsr {
         let Some(p3d) = self.structure_vault() else {
             return ChainStructuralHitCsr::default();
         };
-        let is_multimer = chains.len() >= 2;
+        let valid_protein_count = (0..chains.len())
+            .filter(|&idx| {
+                chain_modes
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(ChainAuditExecutionMode::FullProtein)
+                    .is_valid_protein()
+            })
+            .count();
+        let is_multimer = valid_protein_count >= 2;
         let partition = SubunitEquivalencePartition::from_parsed_chains(chains);
         let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(chains.len());
         let mut reuse_cache = CrossHeaderReuseCache::new(chains.len());
         for (idx, chain) in chains.iter().enumerate() {
+            let mode = chain_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(ChainAuditExecutionMode::FullProtein);
+            if mode != ChainAuditExecutionMode::FullProtein {
+                per_chain_hits.push_chain_hits(Vec::new());
+                continue;
+            }
             let rep_idx = partition.chain_to_rep_idx[idx];
             let top_cid_idx = primary_clusters
                 .hits_for_chain(idx)
@@ -785,15 +912,44 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     fn compute_audit_multimer_pairing(
         self,
         chains: &[ParsedFastaChain],
+        chain_modes: &[ChainAuditExecutionMode],
         primary_clusters: &ChainClusterHitCsr,
         pairing_strategy: pvault_query::colabfold::ParalogPairingStrategy,
     ) -> Option<MultimerPairingWithTaxa> {
-        let partition = SubunitEquivalencePartition::from_parsed_chains(chains);
-        if chains.len() < 2 || partition.is_pure_homomer() {
+        let valid_indices: Vec<usize> = (0..chains.len())
+            .filter(|&idx| {
+                chain_modes
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(ChainAuditExecutionMode::FullProtein)
+                    .is_valid_protein()
+            })
+            .collect();
+        if valid_indices.len() < 2 {
             return None;
         }
-        let tax_inputs: Vec<MultimerChainTaxInput<'_>> = partition
-            .unique_rep_indices
+        let unique_valid_orig_indices: Vec<usize> = if valid_indices.len() == chains.len() {
+            let partition = SubunitEquivalencePartition::from_parsed_chains(chains);
+            if partition.is_pure_homomer() {
+                return None;
+            }
+            partition.unique_rep_indices
+        } else {
+            let valid_chains: Vec<ParsedFastaChain> = valid_indices
+                .iter()
+                .map(|&idx| chains[idx].clone())
+                .collect();
+            let partition = SubunitEquivalencePartition::from_parsed_chains(&valid_chains);
+            if partition.is_pure_homomer() {
+                return None;
+            }
+            partition
+                .unique_rep_indices
+                .into_iter()
+                .map(|sub_idx| valid_indices[sub_idx])
+                .collect()
+        };
+        let tax_inputs: Vec<MultimerChainTaxInput<'_>> = unique_valid_orig_indices
             .iter()
             .map(|&idx| {
                 let c = &chains[idx];
@@ -818,26 +974,46 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     fn resolve_effective_pairing_and_taxa(
         self,
         input: &AuditCoreInput<'_>,
-        partition: &SubunitEquivalencePartition,
+        valid_indices: &[usize],
+        valid_partition: &SubunitEquivalencePartition,
     ) -> (Option<MultimerPairingSummary>, Vec<TaxId>) {
+        if valid_indices.len() < 2 {
+            return (None, Vec::new());
+        }
         if let Some(pre) = input.precomputed_paired {
             return (Some(pre.summary), pre.paired_tax_ids.clone());
         }
-        if partition.is_mixed_stoichiometry() {
+        if valid_partition.is_mixed_stoichiometry() {
             let mixed = if input.primary_clusters.num_chains() >= input.parsed_chains.len() {
                 self.compute_audit_multimer_pairing(
                     input.parsed_chains,
+                    input.chain_modes,
                     input.primary_clusters,
                     input.query.pairing_strategy,
                 )
             } else {
-                let rep_chains: Vec<ParsedFastaChain> = partition
+                let rep_orig_indices: Vec<usize> = valid_partition
                     .unique_rep_indices
                     .iter()
-                    .map(|&idx| input.parsed_chains[idx].clone())
+                    .map(|&sub_idx| valid_indices[sub_idx])
+                    .collect();
+                let rep_chains: Vec<ParsedFastaChain> = rep_orig_indices
+                    .iter()
+                    .map(|&orig_idx| input.parsed_chains[orig_idx].clone())
+                    .collect();
+                let rep_modes: Vec<ChainAuditExecutionMode> = rep_orig_indices
+                    .iter()
+                    .map(|&orig_idx| {
+                        input
+                            .chain_modes
+                            .get(orig_idx)
+                            .copied()
+                            .unwrap_or(ChainAuditExecutionMode::FullProtein)
+                    })
                     .collect();
                 self.search_audit_chain_clusters(
                     &rep_chains,
+                    &rep_modes,
                     None,
                     None,
                     input.query.pass_mode,
@@ -870,7 +1046,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             }
         }
         let mut paired_tax_ids = Vec::new();
-        if partition.unique_count() > 1
+        if valid_partition.unique_count() > 1
             && let Some(p_msa) = input.paired_msa
         {
             paired_tax_ids.reserve(p_msa.slab.rows.len());
@@ -886,6 +1062,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     fn search_audit_chain_clusters(
         self,
         parsed_chains: &[ParsedFastaChain],
+        chain_modes: &[ChainAuditExecutionMode],
         explicit_cid: Option<ClusterId>,
         seeded_unique_member_sid: Option<SeqId>,
         pass_mode: HomologSearchPassMode,
@@ -905,6 +1082,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
                     chain.residues.len()
                 );
+            }
+            let mode = chain_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(ChainAuditExecutionMode::FullProtein);
+            if mode != ChainAuditExecutionMode::FullProtein {
+                chain_search_keys.push((None, None));
+                clusters.push_chain_hits(Vec::new());
+                continue;
             }
             let is_unanchored_unique_seed = idx == 0
                 && is_monomer
@@ -968,6 +1154,147 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         }
         Ok(clusters)
     }
+}
+
+struct ValidProteinSubsetSummary {
+    valid_indices: Vec<usize>,
+    all_chains_valid: bool,
+    valid_partition_owned: Option<SubunitEquivalencePartition>,
+    stoichiometry: ComplexStoichiometryKind,
+}
+
+impl ValidProteinSubsetSummary {
+    fn from_chains_and_modes(
+        parsed_chains: &[ParsedFastaChain],
+        chain_modes: &[ChainAuditExecutionMode],
+        full_partition: &SubunitEquivalencePartition,
+    ) -> Self {
+        let valid_indices: Vec<usize> = (0..parsed_chains.len())
+            .filter(|&idx| {
+                chain_modes
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(ChainAuditExecutionMode::FullProtein)
+                    .is_valid_protein()
+            })
+            .collect();
+        let all_chains_valid = valid_indices.len() == parsed_chains.len();
+        let valid_partition_owned = (!all_chains_valid && !valid_indices.is_empty()).then(|| {
+            let valid_chains: Vec<ParsedFastaChain> = valid_indices
+                .iter()
+                .map(|&idx| parsed_chains[idx].clone())
+                .collect();
+            SubunitEquivalencePartition::from_parsed_chains(&valid_chains)
+        });
+        let valid_protein_count = valid_indices.len();
+        let valid_unique_count = if valid_protein_count == 0 {
+            0
+        } else {
+            valid_partition_owned
+                .as_ref()
+                .unwrap_or(full_partition)
+                .unique_count()
+        };
+        let stoichiometry = if valid_protein_count <= 1 {
+            ComplexStoichiometryKind::Monomer
+        } else if valid_unique_count > 1 {
+            ComplexStoichiometryKind::Heteromer
+        } else {
+            ComplexStoichiometryKind::Homomer
+        };
+        Self {
+            valid_indices,
+            all_chains_valid,
+            valid_partition_owned,
+            stoichiometry,
+        }
+    }
+
+    fn partition<'a>(
+        &'a self,
+        full_partition: &'a SubunitEquivalencePartition,
+    ) -> &'a SubunitEquivalencePartition {
+        self.valid_partition_owned
+            .as_ref()
+            .unwrap_or(full_partition)
+    }
+
+    fn unique_count(&self, full_partition: &SubunitEquivalencePartition) -> usize {
+        if self.valid_indices.is_empty() {
+            0
+        } else {
+            self.partition(full_partition).unique_count()
+        }
+    }
+}
+
+struct ComplexEvalInputs<'a> {
+    audit: &'a AuditCoreInput<'a>,
+    valid_subset: &'a ValidProteinSubsetSummary,
+    full_partition: &'a SubunitEquivalencePartition,
+    effective_paired_counts: Option<MultimerPairingSummary>,
+    chains: &'a [ChainViabilityDto],
+}
+
+impl<S: VaultStorage> AuditSvc<'_, S> {
+    fn finalize_complex_level_evaluation(
+        self,
+        ctx: &ComplexEvalInputs<'_>,
+        novelty_eval: &mut multimer_novelty::PdbNoveltyEvaluation,
+        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    ) -> (
+        multimer_novelty::ComplexPairingEvaluation,
+        Vec<dto::CofactorAnnotationDto>,
+    ) {
+        if ctx.valid_subset.valid_indices.is_empty() {
+            return (
+                multimer_novelty::ComplexPairingEvaluation {
+                    compartment_conflict: false,
+                    compartment_summary: String::new(),
+                    paired_species_count: 0,
+                    operon_pair_count: 0,
+                },
+                Vec::new(),
+            );
+        }
+        let valid_dtos_owned = (!ctx.valid_subset.all_chains_valid).then(|| {
+            ctx.valid_subset
+                .valid_indices
+                .iter()
+                .map(|&idx| ctx.chains[idx].clone())
+                .collect::<Vec<_>>()
+        });
+        let valid_dtos: &[ChainViabilityDto] = valid_dtos_owned.as_deref().unwrap_or(ctx.chains);
+        Self::evaluate_complex_colysis_ph_diagnostics(
+            ctx.audit.parsed_chains,
+            valid_dtos,
+            diagnostics,
+        );
+        let pairing_ctx = MultimerPairingContext {
+            vault_name: ctx.audit.query.vault_name,
+            is_uniref_vault: self.is_uniref_or_metagenomic_vault(ctx.audit.query.vault_name),
+            has_paralog_competition: !novelty_eval.paralog_competition_diagnostics.is_empty(),
+            unique_subunit_count: ctx.valid_subset.unique_count(ctx.full_partition),
+            total_chain_count: ctx.valid_subset.valid_indices.len(),
+        };
+        let pairing_eval = self.evaluate_complex_pairing_and_compartments(
+            valid_dtos,
+            ctx.audit.paired_msa,
+            ctx.effective_paired_counts,
+            pairing_ctx,
+            diagnostics,
+        );
+        let cofactors = Self::collect_complex_cofactors(valid_dtos, diagnostics);
+        diagnostics.append(&mut novelty_eval.paralog_competition_diagnostics);
+        diagnostics.append(&mut novelty_eval.monomer_assembly_diagnostics);
+        append_novelty_diagnostics(
+            novelty_eval.novelty_status,
+            &novelty_eval.novelty_note,
+            &novelty_eval.shared_pdb_assemblies,
+            diagnostics,
+        );
+        (pairing_eval, cofactors)
+    }
 
     pub(crate) fn build_construct_audit_report_core(
         self,
@@ -978,12 +1305,19 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
 
         let partition = SubunitEquivalencePartition::from_parsed_chains(input.parsed_chains);
-        // INV-3: Stage-5 PDB novelty runs BEFORE spine masking so solved homomer/heteromer
-        // assemblies project guarded inter-chain 3D contacts into `quaternary_interface_mask`.
-        let novelty_eval = Self::evaluate_stage5_pdb_novelty(
+        let valid_subset = ValidProteinSubsetSummary::from_chains_and_modes(
+            input.parsed_chains,
+            input.chain_modes,
+            &partition,
+        );
+
+        // INV-3 & INV-AUDIT-SHORT-CIRCUIT-5: Stage-5 PDB novelty runs BEFORE spine masking over
+        // strictly valid protein chains while preserving original 1-based `chain_id` indices.
+        let mut novelty_eval = Self::evaluate_stage5_pdb_novelty_for_valid_chains(
             input.parsed_chains,
             input.per_chain_hits,
             self.structure_vault().map(std::sync::Arc::as_ref),
+            input.chain_modes,
         );
         let chain_spines = self.precompute_chain_spines(
             &AssemblyInterfaceMaskInput {
@@ -995,48 +1329,35 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             },
             input.primary_clusters,
             input.explicit_cid,
+            input.chain_modes,
         );
-        let (effective_paired_counts, paired_tax_ids) =
-            self.resolve_effective_pairing_and_taxa(&input, &partition);
+        let (effective_paired_counts, paired_tax_ids) = self.resolve_effective_pairing_and_taxa(
+            &input,
+            &valid_subset.valid_indices,
+            valid_subset.partition(&partition),
+        );
         self.evaluate_all_audit_chains(
             &input,
             &AuditChainsEvalContext {
                 partition: &partition,
                 chain_spines: &chain_spines,
                 paired_tax_ids: &paired_tax_ids,
+                stoichiometry: valid_subset.stoichiometry,
             },
             &mut chains,
             &mut diagnostics,
             &mut primary_hoisted,
         );
 
-        Self::evaluate_complex_colysis_ph_diagnostics(
-            input.parsed_chains,
-            &chains,
-            &mut diagnostics,
-        );
-        let has_paralog_competition = !novelty_eval.paralog_competition_diagnostics.is_empty();
-        let pairing_ctx = MultimerPairingContext {
-            vault_name: input.query.vault_name,
-            is_uniref_vault: self.is_uniref_or_metagenomic_vault(input.query.vault_name),
-            has_paralog_competition,
-            unique_subunit_count: partition.unique_count(),
-            total_chain_count: input.parsed_chains.len(),
-        };
-        let pairing_eval = self.evaluate_complex_pairing_and_compartments(
-            &chains,
-            input.paired_msa,
-            effective_paired_counts,
-            pairing_ctx,
-            &mut diagnostics,
-        );
-        let cofactors = Self::collect_complex_cofactors(&chains, &mut diagnostics);
-        diagnostics.extend(novelty_eval.paralog_competition_diagnostics);
-        diagnostics.extend(novelty_eval.monomer_assembly_diagnostics);
-        append_novelty_diagnostics(
-            novelty_eval.novelty_status,
-            &novelty_eval.novelty_note,
-            &novelty_eval.shared_pdb_assemblies,
+        let (pairing_eval, cofactors) = self.finalize_complex_level_evaluation(
+            &ComplexEvalInputs {
+                audit: &input,
+                valid_subset: &valid_subset,
+                full_partition: &partition,
+                effective_paired_counts,
+                chains: &chains,
+            },
+            &mut novelty_eval,
             &mut diagnostics,
         );
 
@@ -1083,105 +1404,177 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
         primary_hoisted: &mut Option<HoistedClusterEpistasisTable>,
     ) {
-        let partition = eval_ctx.partition;
-        let chain_spines = eval_ctx.chain_spines;
-        let stoichiometry = if input.parsed_chains.len() <= 1 {
-            ComplexStoichiometryKind::Monomer
-        } else if partition.unique_count() > 1 {
-            ComplexStoichiometryKind::Heteromer
-        } else {
-            ComplexStoichiometryKind::Homomer
-        };
         let n = input.parsed_chains.len();
-        let mut evaluated_diags: Vec<Vec<ConstructDiagnosticItemDto>> = Vec::with_capacity(n);
-        let mut emitted_asym_diags: Vec<Vec<ConstructDiagnosticItemDto>> = Vec::with_capacity(n);
-        let mut equiv_contexts: Vec<ChainEquivContext> = Vec::with_capacity(n);
+        let mut state = ChainEvalLoopState::with_capacity(n);
 
         for ((idx, chain), spine) in input
             .parsed_chains
             .iter()
             .enumerate()
-            .zip(chain_spines.iter())
+            .zip(eval_ctx.chain_spines.iter())
         {
-            let forced_cid = (idx == 0).then_some(input.explicit_cid).flatten();
-            let seeded_sid = (idx == 0)
-                .then_some(input.seeded_unique_member_sid)
-                .flatten();
-            let top_cid = input
-                .primary_clusters
-                .hits_for_chain(idx)
-                .first()
-                .map(|h| h.cluster_id);
-            let ctx = ChainEquivContext {
-                rep_idx: partition.chain_to_rep_idx[idx],
-                forced_cid,
-                seeded_sid,
-                top_cid,
-            };
-            let canonical_rep_idx = (ctx.rep_idx < idx
-                && equiv_contexts[ctx.rep_idx].same_eval_identity(ctx))
-            .then_some(ctx.rep_idx);
-
-            if let Some(rep_idx) = canonical_rep_idx
-                && let Some(prev_idx) = (rep_idx..idx).find(|&prev_idx| {
-                    (prev_idx == rep_idx || equiv_contexts[prev_idx].rep_idx == rep_idx)
-                        && equiv_contexts[prev_idx].same_eval_identity(ctx)
-                        && spines_share_3d_eval_state(&chain_spines[prev_idx], spine)
-                })
-            {
-                let (cloned, restamped) = clone_memoized_duplicate_chain(
-                    &chains[prev_idx],
-                    chains[rep_idx].chain_id,
-                    idx,
-                    &chain.header,
-                    (prev_idx != rep_idx).then_some(emitted_asym_diags[prev_idx].as_slice()),
-                );
-                diagnostics.extend(restamped.iter().cloned());
-                chains.push(cloned);
-                evaluated_diags.push(Vec::new());
-                emitted_asym_diags.push(restamped);
-                equiv_contexts.push(ctx);
+            let ctx = build_chain_equiv_context(input, eval_ctx.partition, idx);
+            if ctx.execution_mode == ChainAuditExecutionMode::NucleotideLikeShortCircuit {
+                state.push_nucleotide_short_circuit(idx, chain, ctx, chains);
                 continue;
             }
-
-            let chain_input = SingleChainAuditInput {
+            if state.try_reuse_memoized_chain(
                 idx,
-                stoichiometry,
-                paired_tax_ids: eval_ctx.paired_tax_ids,
                 chain,
-                cluster_hits: input.primary_clusters.hits_for_chain(idx),
-                bundle_opt: input.primary_bundles.get(idx),
-                query: input.query,
-                forced_cid,
-                seeded_unique_member_sid: seeded_sid,
-                spine,
-            };
-            let (mut chain_dto, chain_diags, hoisted_opt) =
-                self.evaluate_single_chain_audit(&chain_input);
+                ctx,
+                eval_ctx.chain_spines,
+                chains,
+                diagnostics,
+            ) {
+                continue;
+            }
+            let (chain_dto, chain_diags, hoisted_opt) =
+                self.evaluate_single_chain_audit(&SingleChainAuditInput {
+                    idx,
+                    execution_mode: ctx.execution_mode,
+                    stoichiometry: eval_ctx.stoichiometry,
+                    paired_tax_ids: eval_ctx.paired_tax_ids,
+                    chain,
+                    cluster_hits: input.primary_clusters.hits_for_chain(idx),
+                    bundle_opt: input.primary_bundles.get(idx),
+                    query: input.query,
+                    forced_cid: ctx.forced_cid,
+                    seeded_unique_member_sid: ctx.seeded_sid,
+                    spine,
+                });
             if idx == 0
                 && let Some((_, _, h_table)) = hoisted_opt
             {
                 *primary_hoisted = Some(h_table);
             }
-
-            if let Some(rep_idx) = canonical_rep_idx {
-                chain_dto.identical_to_chain_id = Some(chains[rep_idx].chain_id);
-                chain_dto.backup_orthologs.clear();
-                let asym_diags = filter_category_complete_asymmetric_diagnostics(
-                    &evaluated_diags[rep_idx],
-                    chain_diags,
-                );
-                diagnostics.extend(asym_diags.iter().cloned());
-                evaluated_diags.push(Vec::new());
-                emitted_asym_diags.push(asym_diags);
-            } else {
-                diagnostics.extend(chain_diags.iter().cloned());
-                evaluated_diags.push(chain_diags);
-                emitted_asym_diags.push(Vec::new());
-            }
-            chains.push(chain_dto);
-            equiv_contexts.push(ctx);
+            state.record_evaluated_chain(idx, ctx, chain_dto, chain_diags, chains, diagnostics);
         }
+    }
+}
+
+struct ChainEvalLoopState {
+    evaluated_diags: Vec<Vec<ConstructDiagnosticItemDto>>,
+    emitted_asym_diags: Vec<Vec<ConstructDiagnosticItemDto>>,
+    equiv_contexts: Vec<ChainEquivContext>,
+}
+
+impl ChainEvalLoopState {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            evaluated_diags: Vec::with_capacity(n),
+            emitted_asym_diags: Vec::with_capacity(n),
+            equiv_contexts: Vec::with_capacity(n),
+        }
+    }
+
+    fn canonical_rep_idx(&self, idx: usize, ctx: ChainEquivContext) -> Option<usize> {
+        (ctx.rep_idx < idx && self.equiv_contexts[ctx.rep_idx].same_eval_identity(ctx))
+            .then_some(ctx.rep_idx)
+    }
+
+    fn push_nucleotide_short_circuit(
+        &mut self,
+        idx: usize,
+        chain: &ParsedFastaChain,
+        ctx: ChainEquivContext,
+        chains: &mut Vec<ChainViabilityDto>,
+    ) {
+        let mut dto = build_nucleotide_short_circuit_chain_dto(idx, chain);
+        if let Some(rep_idx) = self.canonical_rep_idx(idx, ctx) {
+            dto.identical_to_chain_id = Some(chains[rep_idx].chain_id);
+        }
+        chains.push(dto);
+        self.evaluated_diags.push(Vec::new());
+        self.emitted_asym_diags.push(Vec::new());
+        self.equiv_contexts.push(ctx);
+    }
+
+    fn try_reuse_memoized_chain(
+        &mut self,
+        idx: usize,
+        chain: &ParsedFastaChain,
+        ctx: ChainEquivContext,
+        chain_spines: &[chain_eval::PrecomputedChainSpine],
+        chains: &mut Vec<ChainViabilityDto>,
+        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    ) -> bool {
+        let Some(rep_idx) = self.canonical_rep_idx(idx, ctx) else {
+            return false;
+        };
+        let spine = &chain_spines[idx];
+        let Some(prev_idx) = (rep_idx..idx).find(|&prev_idx| {
+            (prev_idx == rep_idx || self.equiv_contexts[prev_idx].rep_idx == rep_idx)
+                && self.equiv_contexts[prev_idx].same_eval_identity(ctx)
+                && spines_share_3d_eval_state(&chain_spines[prev_idx], spine)
+        }) else {
+            return false;
+        };
+        let (cloned, restamped) = clone_memoized_duplicate_chain(
+            &chains[prev_idx],
+            chains[rep_idx].chain_id,
+            idx,
+            &chain.header,
+            (prev_idx != rep_idx).then_some(self.emitted_asym_diags[prev_idx].as_slice()),
+        );
+        diagnostics.extend(restamped.iter().cloned());
+        chains.push(cloned);
+        self.evaluated_diags.push(Vec::new());
+        self.emitted_asym_diags.push(restamped);
+        self.equiv_contexts.push(ctx);
+        true
+    }
+
+    fn record_evaluated_chain(
+        &mut self,
+        idx: usize,
+        ctx: ChainEquivContext,
+        mut chain_dto: ChainViabilityDto,
+        chain_diags: Vec<ConstructDiagnosticItemDto>,
+        chains: &mut Vec<ChainViabilityDto>,
+        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    ) {
+        if let Some(rep_idx) = self.canonical_rep_idx(idx, ctx) {
+            chain_dto.identical_to_chain_id = Some(chains[rep_idx].chain_id);
+            chain_dto.backup_orthologs.clear();
+            let asym_diags = filter_category_complete_asymmetric_diagnostics(
+                &self.evaluated_diags[rep_idx],
+                chain_diags,
+            );
+            diagnostics.extend(asym_diags.iter().cloned());
+            self.evaluated_diags.push(Vec::new());
+            self.emitted_asym_diags.push(asym_diags);
+        } else {
+            diagnostics.extend(chain_diags.iter().cloned());
+            self.evaluated_diags.push(chain_diags);
+            self.emitted_asym_diags.push(Vec::new());
+        }
+        chains.push(chain_dto);
+        self.equiv_contexts.push(ctx);
+    }
+}
+
+fn build_chain_equiv_context(
+    input: &AuditCoreInput<'_>,
+    partition: &SubunitEquivalencePartition,
+    idx: usize,
+) -> ChainEquivContext {
+    let execution_mode = input
+        .chain_modes
+        .get(idx)
+        .copied()
+        .unwrap_or(ChainAuditExecutionMode::FullProtein);
+    ChainEquivContext {
+        rep_idx: partition.chain_to_rep_idx[idx],
+        execution_mode,
+        forced_cid: (idx == 0).then_some(input.explicit_cid).flatten(),
+        seeded_sid: (idx == 0)
+            .then_some(input.seeded_unique_member_sid)
+            .flatten(),
+        top_cid: input
+            .primary_clusters
+            .hits_for_chain(idx)
+            .first()
+            .map(|h| h.cluster_id),
     }
 }
 
@@ -1189,11 +1582,13 @@ pub(crate) struct AuditChainsEvalContext<'a> {
     pub(crate) partition: &'a SubunitEquivalencePartition,
     pub(crate) chain_spines: &'a [chain_eval::PrecomputedChainSpine],
     pub(crate) paired_tax_ids: &'a [TaxId],
+    pub(crate) stoichiometry: ComplexStoichiometryKind,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 struct ChainEquivContext {
     rep_idx: usize,
+    execution_mode: ChainAuditExecutionMode,
     forced_cid: Option<ClusterId>,
     seeded_sid: Option<SeqId>,
     top_cid: Option<ClusterId>,
@@ -1202,7 +1597,8 @@ struct ChainEquivContext {
 impl ChainEquivContext {
     #[inline]
     fn same_eval_identity(self, other: Self) -> bool {
-        self.forced_cid == other.forced_cid
+        self.execution_mode == other.execution_mode
+            && self.forced_cid == other.forced_cid
             && self.seeded_sid == other.seeded_sid
             && self.top_cid == other.top_cid
     }

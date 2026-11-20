@@ -106,6 +106,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
 ) -> Vec<ConstructDiagnosticItemDto> {
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
+        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent,
         is_multimer: false,
         include_rescue,

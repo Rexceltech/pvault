@@ -378,12 +378,18 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
     let payload = mcp.tool_evaluate_construct_for_id(&args, &uuid_id)?;
     assert_eq!(payload["batch_evaluated_count"].as_u64(), Some(128));
     assert!(payload["batch_leaderboard"].as_array().is_some());
+    assert!(
+        payload["chains"][0]["construct_rescue"]
+            .get("n_degron_audit")
+            .is_none(),
+        "duplicate construct_rescue.n_degron_audit must be omitted on MCP wire"
+    );
     assert_eq!(
-        payload["chains"][0]["construct_rescue"]["n_degron_audit"]["first_residue"].as_str(),
+        payload["chains"][0]["cleavage_profile"]["mature_n_degron"]["first_residue"].as_str(),
         Some("M")
     );
     assert_eq!(
-        payload["chains"][0]["construct_rescue"]["n_degron_audit"]["penultimate_residue"].as_str(),
+        payload["chains"][0]["cleavage_profile"]["mature_n_degron"]["penultimate_residue"].as_str(),
         Some("W")
     );
     assert!(payload["dms_window"]["top_single_mutants"].is_array());
@@ -639,7 +645,9 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
         Some(17)
     );
 
-    // Default 6-chain multimer pre-flight retains all 6 chains + full 17-point titration curves in Stage 0/1!
+    // Default 6-chain homomer pre-flight retains all 6 chains + scalar buffer metrics and
+    // untruncated diagnostics in Stage 1 (stripping bulk `charge_curve_ph55_95` floats first,
+    // `INV-MCP-WIRE-PRIORITY-7`).
     let mut fasta_6 = String::new();
     for idx in 0..6 {
         let _ = writeln!(fasta_6, ">subunit_{idx}\nMKVLWALLVTFLAGACDEFGHIKL");
@@ -649,11 +657,20 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
         &json!({ "fasta_query": fasta_6 }),
     )?;
     assert_eq!(inline_6["chains"].as_array().map(Vec::len), Some(6));
-    assert_eq!(
-        inline_6["chains"][0]["buffer_audit"]["charge_curve_ph55_95"]
+    assert!(inline_6["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
+    assert!(
+        inline_6["chains"][0]["buffer_audit"]
+            .get("charge_curve_ph55_95")
+            .is_none(),
+        "Stage 1 must strip bulk charge_curve_ph55_95 before truncating diagnostics"
+    );
+    assert!(
+        inline_6["diagnostics"]
             .as_array()
-            .map(Vec::len),
-        Some(17)
+            .expect("diagnostics")
+            .iter()
+            .all(|d| !d["message"].as_str().unwrap_or("").ends_with("...")),
+        "Stage 1 must not truncate diagnostic messages after stripping titration curves"
     );
     Ok(())
 }
@@ -1415,5 +1432,102 @@ fn test_mcp_query_statement_vaults_structures_conflicts_and_export() -> anyhow::
     )?;
     assert_eq!(q_file["exported_rows"].as_u64(), Some(1));
     assert!(out_tsv.is_file());
+    Ok(())
+}
+
+#[test]
+fn test_mcp_evaluate_construct_omitted_vault_single_pass_default_routing_and_escaped_whitespace()
+-> anyhow::Result<()> {
+    use crate::McpServer;
+    use pvault_core::types::TopologyMode;
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let pfam_only_seq = "HPHWFRKCLVNDYTWQSMPCVGHKLMNPQRTWYCFGHIKLMNPQRSTVWY";
+    let sprot_only_seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let sto_pfam = format!(
+        "# STOCKHOLM 1.0\n#=GF ID PfamOnly\n#=GF AC PF99001.1\nPF_0/1-50 {pfam_only_seq}\n//\n"
+    );
+    let sto_sprot = format!(
+        "# STOCKHOLM 1.0\n#=GF ID SprotDefault\n#=GF AC SP99001\nSP_0/1-50 {sprot_only_seq}\n//\n"
+    );
+
+    let p_pfam = tmp.path().join("pfam_a.pvault");
+    let p_sprot = tmp.path().join("sprot2503.pvault");
+    let mut w_pf = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_pfam.as_bytes()), |c| w_pf.add_cluster(c))?;
+    w_pf.finish(&p_pfam)?;
+    let mut w_sp = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_sprot.as_bytes()), |c| w_sp.add_cluster(c))?;
+    w_sp.finish(&p_sprot)?;
+
+    let r_pf = Arc::new(VaultReader::open(LocalMmapStorage::open(&p_pfam)?)?);
+    let r_sp = Arc::new(VaultReader::open(LocalMmapStorage::open(&p_sprot)?)?);
+    let mut mcp = McpServer::with_shared(Arc::clone(&r_sp))
+        .with_default_vault_name("sprot2503")
+        .with_named_vault("sprot2503", VaultService::new(Arc::clone(&r_sp)))
+        .with_named_vault("pfam_a", VaultService::new(Arc::clone(&r_pf)))
+        .with_vault_group("both", vec!["sprot2503".to_owned(), "pfam_a".to_owned()]);
+
+    // 1. Omitted vault on sequence-only call routes directly to default_vault (`sprot2503`) in
+    //    one pass without fanning out to `pfam_a` even though the sequence exists only in `pfam_a`!
+    let omitted_res = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "construct_seq": pfam_only_seq }),
+    )?;
+    assert_eq!(omitted_res["vault"].as_str(), Some("sprot2503"));
+    assert!(omitted_res.get("cluster_id").is_none());
+
+    // 2. Explicit `vault: "pfam_a"` resolves in `pfam_a` cleanly.
+    let explicit_res = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "vault": "pfam_a", "construct_seq": pfam_only_seq }),
+    )?;
+    assert_eq!(explicit_res["vault"].as_str(), Some("pfam_a"));
+    assert_eq!(explicit_res["cluster_id"].as_u64(), Some(0));
+
+    // 3. Omitted vault with explicit `family_name: "PF99001"` still smart-routes to `pfam_a`.
+    let fam_res = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "family_name": "PF99001" }),
+    )?;
+    assert_eq!(fam_res["vault"].as_str(), Some("pfam_a"));
+    assert_eq!(fam_res["cluster_id"].as_u64(), Some(0));
+
+    // 4. Omitted vault with `where: "@handle"` still smart-routes to the handle's vault (`pfam_a`).
+    let filt = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "vault": "pfam_a", "where": "len >= 10" }),
+    )?;
+    let hid = filt["handle_id"].as_str().expect("handle_id");
+    let where_res = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "where": format!("@{hid}") }),
+    )?;
+    assert_eq!(where_res["vault"].as_str(), Some("pfam_a"));
+
+    // 5. Explicit multi-vault group `vault: "both"` retains group resolution across members.
+    let group_res = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "vault": "both", "construct_seq": pfam_only_seq }),
+    )?;
+    assert_eq!(group_res["vault"].as_str(), Some("pfam_a"));
+    assert_eq!(group_res["cluster_id"].as_u64(), Some(0));
+
+    // 6. Escaped whitespace (`"   \\n\\t  "`) rejects cleanly as non-AA input (never parses `"T"`).
+    let escaped_err = mcp
+        .call_tool(
+            "pvault_evaluate_construct",
+            &json!({ "construct_seq": "   \\n\\t  " }),
+        )
+        .expect_err("escaped whitespace must fail closed");
+    assert!(escaped_err.to_string().contains("canonical amino acid"));
     Ok(())
 }

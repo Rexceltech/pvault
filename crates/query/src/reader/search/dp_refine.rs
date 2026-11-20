@@ -11,10 +11,10 @@ use super::{
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, HomologSearchPassMode, PssmAlignmentOptions,
-    PssmSeedCentroid, QueryKmerScorer, QueryPssmProfile, SeqAlignmentOptions,
-    align_pssm_to_scratch_target_with_score_floor, align_query_to_scratch_target_with_score_floor,
-    compute_karlin_altschul_stats_with_num_seqs, homolog_centroid_len_bounds,
-    rescale_score_to_blosum62_half_bits, with_tls_aligner_scratch,
+    PssmSeedCentroid, QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN,
+    SeqAlignmentOptions, align_pssm_to_scratch_target_with_score_floor,
+    align_query_to_scratch_target_with_score_floor, compute_karlin_altschul_stats_with_num_seqs,
+    homolog_centroid_len_bounds, rescale_score_to_blosum62_half_bits, with_tls_aligner_scratch,
 };
 use pvault_core::types::{ClusterId, EntropyBin, RawClusterMeta, Residue, SeqId};
 use pvault_storage::backend::VaultStorage;
@@ -384,107 +384,214 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             }
         }
     }
+}
 
+/// Explicit scan-scope classification preventing unbounded full-vault centroid scans on large
+/// vaults (`INV-SEARCH-BOUNDED-SCAN-1`).
+pub(super) enum NarrowedClusterScan {
+    /// Vault has `<= gate` clusters; full scan is bounded and fast.
+    SmallVaultFullScan,
+    /// Large vault narrowed by `candidate_seqs` to `<= gate` distinct clusters (sorted ascending).
+    NarrowedSubset(Vec<usize>),
+    /// Large vault without a sufficiently narrow `candidate_seqs` filter; dense fallback forbidden.
+    UnboundedLargeVault,
+}
+
+/// Classifies whether an unindexed/short-query centroid scan is bounded within `gate` clusters
+/// in $O(\min(K, \text{gate}) \cdot \log N)$ without scanning `(0..total_clusters)` or touching
+/// `CentroidArena` (`INV-SEARCH-BOUNDED-SCAN-1`).
+pub(super) fn classify_cluster_scan_scope(
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    candidate_seqs: Option<&RoaringBitmap>,
+    gate: usize,
+) -> NarrowedClusterScan {
+    if view.num_clusters() <= gate {
+        return NarrowedClusterScan::SmallVaultFullScan;
+    }
+    let Some(filter_bm) = candidate_seqs else {
+        return NarrowedClusterScan::UnboundedLargeVault;
+    };
+    if filter_bm.is_empty() {
+        return NarrowedClusterScan::NarrowedSubset(Vec::new());
+    }
+    let mut narrowed = Vec::new();
+    let mut cursor = 0u32;
+    let mut start_cluster_idx = 0usize;
+    while let Some(raw_sid) = filter_bm.range(cursor..).next() {
+        let Some(sid) = SeqId::new(raw_sid) else {
+            break;
+        };
+        let Some((cid, meta)) = view.cluster_id_for_seq_from(sid, start_cluster_idx) else {
+            break;
+        };
+        if narrowed.len() >= gate {
+            return NarrowedClusterScan::UnboundedLargeVault;
+        }
+        let cid_usize = cid.get() as usize;
+        narrowed.push(cid_usize);
+        start_cluster_idx = cid_usize.saturating_add(1);
+        let next_cursor = meta.seq_id_range().end;
+        if next_cursor <= raw_sid {
+            break;
+        }
+        cursor = next_cursor;
+    }
+    NarrowedClusterScan::NarrowedSubset(narrowed)
+}
+
+impl<S: VaultStorage> HomologSearchContext<'_, S> {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "64-bit centroid_data_offset maps into 64-bit slice"
+        reason = "c_idx is bounded by view.num_clusters() <= u32::MAX"
     )]
-    pub(super) fn run_pass1(&self) -> Vec<TransitiveClusterHit> {
-        let view = self.reader.index_view();
-        let total_clusters = view.num_clusters();
-        let arena = view.centroid_arena();
-        let candidate_seqs = self.params.candidate_seqs;
-        let shortlist_cap = self.shortlist_cap();
-
-        if self.query.len() < 5 || total_clusters <= shortlist_cap {
-            return (0..total_clusters)
-                .into_par_iter()
-                .fold(Vec::new, |mut acc, c_idx| {
-                    if let Some(cid) = ClusterId::new(c_idx as u32)
-                        && let Some(meta) = view.cluster_meta(cid)
-                    {
-                        if let Some(filter_bm) = candidate_seqs
-                            && filter_bm.range_cardinality(meta.seq_id_range()) == 0
-                        {
-                            return acc;
-                        }
-                        with_tls_aligner_scratch(|scratch| {
-                            self.push_pass1_candidate_hits(c_idx, &meta, scratch, &mut acc);
-                        });
-                    }
-                    acc
-                })
-                .reduce(Vec::new, |mut a, b| {
-                    a.extend(b);
-                    a
-                });
-        }
-
-        let scorer = QueryKmerScorer::new(self.query);
-        let stage0_shortlist = view.syncmer_index().and_then(|syncmer_view| {
-            let mut shortlist = query_syncmer_shortlist_with_bounds(
-                syncmer_view,
-                self.query,
-                &view,
-                candidate_seqs,
-                (self.min_centroid_len, self.max_centroid_len),
-                SYNCMER_SHORTLIST_GATE,
-            )?;
-            self.expand_sparse_pass1_syncmer_shortlist(syncmer_view, &view, &mut shortlist);
-            Some(shortlist)
-        });
-
-        let score_candidate = |c_idx: usize, meta: &RawClusterMeta, check_bm: bool| {
-            let len = meta.centroid_len;
-            if len < self.min_centroid_len || len > self.max_centroid_len {
-                return None;
-            }
-            if check_bm
-                && let Some(filter_bm) = candidate_seqs
-                && filter_bm.range_cardinality(meta.seq_id_range()) == 0
-            {
-                return None;
-            }
-            let off = meta.centroid_data_offset as usize;
-            let aa_bytes = packed_5bit_byte_len(len as usize);
-            let slice = arena.get(off..off + aa_bytes)?;
-            let outcome = scorer.evaluate_packed_centroid(slice, len, self.params.min_pct_id);
-            outcome
-                .is_candidate()
-                .then(|| outcome.score().pack_desc_u64(c_idx as u32))
-        };
-
-        let merged_sel = if let Some(shortlist) = stage0_shortlist {
-            shortlist
-                .into_par_iter()
-                .fold(
-                    || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
-                    |mut sel, c_idx| {
-                        if let Some(cid) = ClusterId::new(c_idx as u32)
-                            && let Some(meta) = view.cluster_meta(cid)
-                            && let Some(key) = score_candidate(c_idx, &meta, false)
-                        {
-                            sel.push_raw_u64(key);
-                        }
-                        sel
-                    },
-                )
-                .reduce(
-                    || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
-                    pvault_core::sort::TopKU64Selector::merge,
-                )
-        } else {
-            self.scan_pass1_dense_fallback(&view, &scorer, shortlist_cap)
-        };
-
-        let candidates = merged_sel.into_id_sorted_usize_vec();
-
-        candidates
+    fn run_pass1_exact_cluster_list(
+        &self,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        cluster_ids: Vec<usize>,
+    ) -> Vec<TransitiveClusterHit> {
+        cluster_ids
             .into_par_iter()
             .fold(Vec::new, |mut acc, c_idx| {
                 if let Some(cid) = ClusterId::new(c_idx as u32)
                     && let Some(meta) = view.cluster_meta(cid)
                 {
+                    with_tls_aligner_scratch(|scratch| {
+                        self.push_pass1_candidate_hits(c_idx, &meta, scratch, &mut acc);
+                    });
+                }
+                acc
+            })
+            .reduce(Vec::new, |mut a, b| {
+                a.extend(b);
+                a
+            })
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit centroid_data_offset maps into 64-bit slice and c_idx fits in u32"
+    )]
+    fn score_pass1_shortlist_clusters(
+        &self,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        scorer: &QueryKmerScorer,
+        shortlist: Vec<usize>,
+        shortlist_cap: usize,
+    ) -> pvault_core::sort::TopKU64Selector {
+        let arena = view.centroid_arena();
+        shortlist
+            .into_par_iter()
+            .fold(
+                || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
+                |mut sel, c_idx| {
+                    if let Some(cid) = ClusterId::new(c_idx as u32)
+                        && let Some(meta) = view.cluster_meta(cid)
+                    {
+                        let len = meta.centroid_len;
+                        if len >= self.min_centroid_len && len <= self.max_centroid_len {
+                            let off = meta.centroid_data_offset as usize;
+                            let aa_bytes = packed_5bit_byte_len(len as usize);
+                            if let Some(slice) = arena.get(off..off + aa_bytes) {
+                                let outcome = scorer.evaluate_packed_centroid(
+                                    slice,
+                                    len,
+                                    self.params.min_pct_id,
+                                );
+                                if outcome.is_candidate() {
+                                    sel.push_raw_u64(outcome.score().pack_desc_u64(c_idx as u32));
+                                }
+                            }
+                        }
+                    }
+                    sel
+                },
+            )
+            .reduce(
+                || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
+                pvault_core::sort::TopKU64Selector::merge,
+            )
+    }
+
+    pub(super) fn run_pass1(&self) -> Vec<TransitiveClusterHit> {
+        let view = self.reader.index_view();
+        let total_clusters = view.num_clusters();
+        let candidate_seqs = self.params.candidate_seqs;
+        let shortlist_cap = self.shortlist_cap();
+
+        if self.query.len() < 5 {
+            return match classify_cluster_scan_scope(&view, candidate_seqs, SYNCMER_SHORTLIST_GATE)
+            {
+                NarrowedClusterScan::SmallVaultFullScan => {
+                    self.run_pass1_small_vault_full(&view, total_clusters, candidate_seqs)
+                }
+                NarrowedClusterScan::NarrowedSubset(cids) => {
+                    self.run_pass1_exact_cluster_list(&view, cids)
+                }
+                NarrowedClusterScan::UnboundedLargeVault => Vec::new(),
+            };
+        }
+
+        if total_clusters <= shortlist_cap {
+            return self.run_pass1_small_vault_full(&view, total_clusters, candidate_seqs);
+        }
+
+        let scorer = QueryKmerScorer::new(self.query);
+        let stage0_shortlist = if self.query.len() >= SYNCMER_BYPASS_QUERY_LEN {
+            view.syncmer_index().and_then(|syncmer_view| {
+                let mut shortlist = query_syncmer_shortlist_with_bounds(
+                    syncmer_view,
+                    self.query,
+                    &view,
+                    candidate_seqs,
+                    (self.min_centroid_len, self.max_centroid_len),
+                    SYNCMER_SHORTLIST_GATE,
+                )?;
+                self.expand_sparse_pass1_syncmer_shortlist(syncmer_view, &view, &mut shortlist);
+                Some(shortlist)
+            })
+        } else {
+            None
+        };
+
+        let merged_sel = if let Some(shortlist) = stage0_shortlist {
+            self.score_pass1_shortlist_clusters(&view, &scorer, shortlist, shortlist_cap)
+        } else {
+            match classify_cluster_scan_scope(&view, candidate_seqs, SYNCMER_SHORTLIST_GATE) {
+                NarrowedClusterScan::SmallVaultFullScan => {
+                    self.scan_pass1_dense_fallback(&view, &scorer, shortlist_cap)
+                }
+                NarrowedClusterScan::NarrowedSubset(cids) => {
+                    self.score_pass1_shortlist_clusters(&view, &scorer, cids, shortlist_cap)
+                }
+                NarrowedClusterScan::UnboundedLargeVault => return Vec::new(),
+            }
+        };
+
+        let candidates = merged_sel.into_id_sorted_usize_vec();
+        self.run_pass1_exact_cluster_list(&view, candidates)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_idx is bounded by total_clusters <= SYNCMER_SHORTLIST_GATE <= u32::MAX"
+    )]
+    fn run_pass1_small_vault_full(
+        &self,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        total_clusters: usize,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Vec<TransitiveClusterHit> {
+        (0..total_clusters)
+            .into_par_iter()
+            .fold(Vec::new, |mut acc, c_idx| {
+                if let Some(cid) = ClusterId::new(c_idx as u32)
+                    && let Some(meta) = view.cluster_meta(cid)
+                {
+                    if let Some(filter_bm) = candidate_seqs
+                        && filter_bm.range_cardinality(meta.seq_id_range()) == 0
+                    {
+                        return acc;
+                    }
                     with_tls_aligner_scratch(|scratch| {
                         self.push_pass1_candidate_hits(c_idx, &meta, scratch, &mut acc);
                     });
@@ -980,7 +1087,7 @@ pub(super) fn run_audit_window_search<S: VaultStorage>(
         }
         let mut pass1_hits = ctx.run_pass1();
         sort_homolog_hits(&mut pass1_hits);
-        if !pass1_hits.is_empty() {
+        if !pass1_hits.is_empty() || params.external_seed_centroids.is_empty() {
             return pass1_hits;
         }
     }

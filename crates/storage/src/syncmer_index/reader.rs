@@ -1170,16 +1170,19 @@ pub fn query_syncmer_shortlist_batch<I: SyncmerClusterIndex + ?Sized>(
         return results;
     }
 
-    let active_indices: Vec<usize> = specs
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, spec)| {
-            (spec.query_len >= SYNCMER_BYPASS_QUERY_LEN
-                && total_clusters > spec.shortlist_gate
-                && !spec.buckets.is_empty())
-            .then_some(idx)
-        })
-        .collect();
+    let mut active_indices: Vec<usize> = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        if spec.query_len < SYNCMER_BYPASS_QUERY_LEN || total_clusters <= spec.shortlist_gate {
+            continue;
+        }
+        if spec.buckets.is_empty() {
+            // INV-SYNCMER-EMPTY-BUCKETS-2: 0-syncmer queries (e.g., homopolymers) on large vaults
+            // return an authoritative empty shortlist rather than `None` to prevent dense fallback.
+            results[idx] = Some(Vec::new());
+            continue;
+        }
+        active_indices.push(idx);
+    }
     if active_indices.is_empty() {
         return results;
     }
@@ -1275,8 +1278,13 @@ pub fn query_syncmer_shortlist_for_spec<I: SyncmerClusterIndex + ?Sized>(
         return None;
     }
     let num_shards = view.shards().len();
-    if spec.buckets.is_empty() || num_shards == 0 {
+    if num_shards == 0 {
         return None;
+    }
+    if spec.buckets.is_empty() {
+        // INV-SYNCMER-EMPTY-BUCKETS-2: 0-syncmer queries (e.g., homopolymers) on large vaults
+        // return an authoritative empty shortlist rather than `None` to prevent dense fallback.
+        return Some(Vec::new());
     }
     let presliced = preslice_bucket_runs_by_shard(view, spec.buckets, num_shards, total_clusters);
     if presliced.is_empty() {

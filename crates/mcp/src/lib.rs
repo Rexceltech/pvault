@@ -337,7 +337,7 @@ impl<S: VaultStorage> McpServer<S> {
         let mut group = self.resolve_vault_targets(vault_name)?;
         let is_default_req = Self::is_default_vault_request(vault_name);
         if is_default_req && group.len() <= 1 {
-            if cluster_id.is_some() && family_name.is_none() {
+            if family_name.is_none() {
                 let (vname, svc) =
                     self.resolve_smart_primary_vault(vault_name, family_name, where_clause)?;
                 group = pvault_query::service::ResolvedVaultTargets::single(vname, svc);

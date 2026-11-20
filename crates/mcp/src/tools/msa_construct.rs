@@ -450,10 +450,7 @@ impl<S: VaultStorage> McpServer<S> {
             resp.exported_path = written_path;
             resp.exported_bytes = Some(exported_bytes);
             resp.download_url = download_url;
-            if let Some(ref mut dms) = resp.report.dms_window {
-                dms.top_single_mutants.truncate(inline_top_k);
-                dms.top_double_mutants.truncate(inline_top_k);
-            }
+            resp.truncate_dms_for_inline(inline_top_k);
         }
 
         compact_evaluate_construct_for_id(&mut resp, req_id)
@@ -524,33 +521,42 @@ impl<S: VaultStorage> McpServer<S> {
         }
 
         if let Some(hint) = seq_hint {
-            match self.resolve_construct_vault_and_cluster(
-                params.vault.as_deref(),
-                None,
-                None,
-                Some(hint),
-                None,
-            ) {
-                Ok((vault_name, svc, cid)) => {
-                    return Ok(ResolvedEvaluateTarget {
-                        vault_name,
-                        svc,
-                        explicit_cid: spec.has_suite_req.then_some(cid),
-                        where_bm: None,
-                    });
-                }
-                Err(err) if spec.has_suite_req => return Err(err),
-                Err(_) => {
-                    let (vault_name, svc) =
-                        self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
-                    return Ok(ResolvedEvaluateTarget {
-                        vault_name,
-                        svc,
-                        explicit_cid: None,
-                        where_bm: None,
-                    });
+            let is_explicit_multi_vault_group =
+                !Self::is_default_vault_request(params.vault.as_deref())
+                    && self
+                        .resolve_vault_targets(params.vault.as_deref())
+                        .is_ok_and(|g| g.len() > 1);
+            if is_explicit_multi_vault_group {
+                match self.resolve_construct_vault_and_cluster(
+                    params.vault.as_deref(),
+                    None,
+                    None,
+                    Some(hint),
+                    None,
+                ) {
+                    Ok((vault_name, svc, cid)) => {
+                        return Ok(ResolvedEvaluateTarget {
+                            vault_name,
+                            svc,
+                            explicit_cid: spec.has_suite_req.then_some(cid),
+                            where_bm: None,
+                        });
+                    }
+                    Err(err) if spec.has_suite_req => return Err(err),
+                    Err(_) => {}
                 }
             }
+            // INV-MCP-DEFAULT-VAULT-SINGLE-PASS-6: Omitted/default or single-vault sequence-only
+            // and batch-only calls route directly to the single resolved primary vault in one pass
+            // without multi-vault fan-out or duplicate pre-search.
+            let (vault_name, svc) =
+                self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
+            return Ok(ResolvedEvaluateTarget {
+                vault_name,
+                svc,
+                explicit_cid: None,
+                where_bm: None,
+            });
         }
 
         anyhow::bail!(

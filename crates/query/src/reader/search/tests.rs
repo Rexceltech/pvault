@@ -318,3 +318,137 @@ fn test_two_domain_fusion_homolog_search_recalls_short_secondary_domain() -> any
     );
     Ok(())
 }
+
+fn build_large_gate_test_vault(
+    dir: &std::path::Path,
+    tiny_target: &[pvault_core::types::Residue],
+    short_target: &[pvault_core::types::Residue],
+) -> anyhow::Result<std::path::PathBuf> {
+    use pvault_core::types::{Residue, TopologyMode};
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+
+    const NUM_CLUSTERS: usize = SYNCMER_SHORTLIST_GATE + 64;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let vault_path = dir.join("large_gate_guard.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    for cid in 0..NUM_CLUSTERS {
+        let centroid = if cid == 0 {
+            tiny_target.to_vec()
+        } else if cid == 1 {
+            short_target.to_vec()
+        } else {
+            let mut seq = Vec::with_capacity(24);
+            let mut x = (cid as u64)
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            for _ in 0..24 {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let idx = usize::try_from((x >> 33) % 20).expect("mod 20");
+                seq.push(Residue::from_ascii(alphabet[idx]).expect("aa"));
+            }
+            seq
+        };
+        let c_len = u16::try_from(centroid.len()).expect("len");
+        writer.add_cluster(IngestCluster {
+            family_accession: format!("PF{cid:05}"),
+            family_id_name: format!("C{cid:05}"),
+            col_entropy_bins: vec![pvault_core::types::EntropyBin::Low; centroid.len()],
+            centroid,
+            members: vec![IngestMember::centroid(
+                format!("SEQ{cid:05}"),
+                String::new(),
+                None,
+                c_len,
+            )],
+        })?;
+    }
+    writer.finish(&vault_path)?;
+    Ok(vault_path)
+}
+
+#[test]
+fn test_large_vault_short_and_homopolymer_queries_abstain_while_narrowed_bitmap_recalls()
+-> anyhow::Result<()> {
+    use super::dp_refine::finalize_multidomain_homolog_hits;
+    use super::{HomologSearchParams, VaultSearchExt};
+    use pvault_core::search::HomologSearchPassMode;
+    use pvault_core::types::Residue;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use roaring::RoaringBitmap;
+
+    let short_target: Vec<Residue> = b"MKTAYIAKQRQISFV"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let tiny_target: Vec<Residue> = b"ACDE"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let tmp = tempfile::tempdir()?;
+    let vault_path = build_large_gate_test_vault(tmp.path(), &tiny_target, &short_target)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    assert!(reader.index_view().num_clusters() > SYNCMER_SHORTLIST_GATE);
+
+    // 1. Unfiltered large vault: < 5 aa, 5..15 aa, and 30-aa homopolymer return empty immediately.
+    assert!(
+        reader
+            .search_homologous_clusters(&[Residue::M], 20, None)
+            .is_empty()
+    );
+    assert!(
+        reader
+            .search_homologous_clusters(&tiny_target, 20, None)
+            .is_empty()
+    );
+    assert!(
+        reader
+            .search_homologous_clusters(&short_target, 20, None)
+            .is_empty()
+    );
+    let homopolymer = vec![Residue::A; 30];
+    assert!(
+        reader
+            .search_homologous_clusters(&homopolymer, 20, None)
+            .is_empty()
+    );
+    assert!(
+        reader
+            .search_audit_homologous_clusters(
+                &homopolymer,
+                None,
+                HomologSearchPassMode::TwoPassAdaptive,
+                None,
+            )
+            .is_empty()
+    );
+
+    // 2. Narrowed candidate_seqs (`<= SYNCMER_SHORTLIST_GATE`) still recalls exact matches.
+    let mut narrowed = RoaringBitmap::new();
+    narrowed.insert(0);
+    narrowed.insert(1);
+    let tiny_hits = reader.search_homologous_clusters(&tiny_target, 20, Some(&narrowed));
+    assert!(tiny_hits.iter().any(|h| h.cluster_id.get() == 0));
+    let short_hits = reader.search_homologous_clusters(&short_target, 20, Some(&narrowed));
+    assert!(short_hits.iter().any(|h| h.cluster_id.get() == 1));
+
+    // 3. Widened-bound fallback runs at most once when `default_bounds.0 > 20`, 0 times otherwise.
+    let q_90 = vec![Residue::A; 90];
+    let params = HomologSearchParams::default();
+    let mut hits_empty = Vec::new();
+    let mut calls_wide = 0usize;
+    finalize_multidomain_homolog_hits(&q_90, &params, (30, 270), &mut hits_empty, |_, bounds| {
+        calls_wide += 1;
+        assert_eq!(bounds, (20, 270));
+        Vec::new()
+    });
+    assert_eq!(calls_wide, 1);
+
+    let mut calls_already_min = 0usize;
+    finalize_multidomain_homolog_hits(&q_90, &params, (20, 270), &mut hits_empty, |_, _| {
+        calls_already_min += 1;
+        Vec::new()
+    });
+    assert_eq!(calls_already_min, 0);
+    Ok(())
+}

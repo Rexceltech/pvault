@@ -1,7 +1,7 @@
 //! Precomputed Per-Chain 3D Spines, Guarded Quaternary Interface Masks, and Homolog TM Refutation.
 
-use super::PrecomputedChainSpine;
 use super::motifs::scan_sequence_motifs_with_projected_3di;
+use super::{ChainAuditExecutionMode, PrecomputedChainSpine};
 use crate::dto::SharedPdbAssemblyDto;
 use crate::projection::AtomConstructProjection;
 use crate::sibling_assembly::{
@@ -146,27 +146,46 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn build_fresh_chain_spine(
         self,
         chain: &ParsedFastaChain,
+        execution_mode: ChainAuditExecutionMode,
         target_cid: Option<ClusterId>,
         top_cluster_hit: Option<&TransitiveClusterHit>,
         structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
     ) -> PrecomputedChainSpine {
-        let pre_resolved_3d = self
-            .resolve_chain_precomputed_3d(&chain.header, &chain.residues, target_cid)
-            .map(std::sync::Arc::new);
+        if execution_mode == ChainAuditExecutionMode::NucleotideLikeShortCircuit {
+            return PrecomputedChainSpine::empty_short_circuit(chain.residues.len());
+        }
+        let pre_resolved_3d = if execution_mode == ChainAuditExecutionMode::FullProtein {
+            self.resolve_chain_precomputed_3d(&chain.header, &chain.residues, target_cid)
+                .map(std::sync::Arc::new)
+        } else {
+            None
+        };
         let chain_slice = chain.as_polypeptide_slice();
         let (sp_override, curated_stored_tm) =
-            self.resolve_chain_curated_sp_context(&chain.residues, top_cluster_hit);
+            if execution_mode == ChainAuditExecutionMode::FullProtein {
+                self.resolve_chain_curated_sp_context(&chain.residues, top_cluster_hit)
+            } else {
+                (SignalPeptideOverride::Predicted, None)
+            };
         let mut core = PrecomputedChainSpineCore::build_with_sp(
             chain_slice,
             pre_resolved_3d.as_deref(),
             sp_override,
             curated_stored_tm,
         );
-        let holo = self.resolve_validated_chain_holo_cofactors(
-            &chain.residues,
-            pre_resolved_3d.as_deref(),
-            structural_hits,
-        );
+        let holo = if execution_mode == ChainAuditExecutionMode::FullProtein {
+            self.resolve_validated_chain_holo_cofactors(
+                &chain.residues,
+                pre_resolved_3d.as_deref(),
+                structural_hits,
+            )
+        } else {
+            super::holo_propagate::ValidatedHoloCofactorResult {
+                cofactor_pocket_mask: vec![false; chain.residues.len()],
+                verified_cofactors: Vec::new(),
+                propagated_metal_cys_construct_indices: Vec::new(),
+            }
+        };
         if !holo.propagated_metal_cys_construct_indices.is_empty()
             && let Some(ref proj) = core.projection
         {
@@ -199,6 +218,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         asm_input: &AssemblyInterfaceMaskInput<'_>,
         primary_clusters: &ChainClusterHitCsr,
         explicit_cid: Option<ClusterId>,
+        chain_modes: &[ChainAuditExecutionMode],
     ) -> Vec<PrecomputedChainSpine> {
         let parsed_chains = asm_input.parsed_chains;
         let mut spines: Vec<PrecomputedChainSpine> = Vec::with_capacity(parsed_chains.len());
@@ -206,6 +226,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut reuse_cache = crate::CrossHeaderReuseCache::new(parsed_chains.len());
 
         for (idx, chain) in parsed_chains.iter().enumerate() {
+            let mode = chain_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(ChainAuditExecutionMode::FullProtein);
+            if mode == ChainAuditExecutionMode::NucleotideLikeShortCircuit {
+                target_cids.push(None);
+                spines.push(PrecomputedChainSpine::empty_short_circuit(
+                    chain.residues.len(),
+                ));
+                continue;
+            }
             let forced_cid = (idx == 0).then_some(explicit_cid).flatten();
             let target_cid = forced_cid.or_else(|| {
                 primary_clusters
@@ -222,7 +253,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &target_cids,
                 idx,
             ) {
-                SpineReuseDecision::Reuse(donor) => {
+                SpineReuseDecision::Reuse(donor)
+                    if chain_modes
+                        .get(donor)
+                        .copied()
+                        .unwrap_or(ChainAuditExecutionMode::FullProtein)
+                        == mode =>
+                {
                     let rep = &spines[donor];
                     spines.push(PrecomputedChainSpine {
                         matched_motifs: rep.matched_motifs.clone(),
@@ -235,6 +272,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     });
                     continue;
                 }
+                SpineReuseDecision::Reuse(_) => None,
                 SpineReuseDecision::ComputeFresh {
                     record_unpinned_for_rep,
                 } => record_unpinned_for_rep,
@@ -242,6 +280,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
             let spine = self.build_fresh_chain_spine(
                 chain,
+                mode,
                 target_cid,
                 primary_clusters.hits_for_chain(idx).first(),
                 asm_input.per_chain_hits.hits_for_chain(idx),
@@ -264,7 +303,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &mut spines,
         );
 
-        for (sp, chain) in spines.iter_mut().zip(parsed_chains) {
+        for (idx, (sp, chain)) in spines.iter_mut().zip(parsed_chains).enumerate() {
+            if !chain_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(ChainAuditExecutionMode::FullProtein)
+                .is_valid_protein()
+            {
+                continue;
+            }
             sp.interchain_3d_mask
                 .clone_from(&sp.quaternary_interface_mask);
             sp.core

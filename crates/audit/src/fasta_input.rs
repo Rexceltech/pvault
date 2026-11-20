@@ -21,7 +21,14 @@ pub struct TolerantParsedChains {
     pub diagnostics: Vec<ConstructDiagnosticItemDto>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AuditInputSyntax {
+    Fasta,
+    RawColonDelimited,
+}
+
 struct RawAuditChainRecord {
+    syntax: AuditInputSyntax,
     header: String,
     raw_header: String,
     raw_seq: String,
@@ -32,7 +39,8 @@ struct RawAuditChainRecord {
 /// characters while recording structured validation diagnostics.
 #[must_use]
 pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
-    let trimmed = raw_q.trim();
+    let normalized = pvault_core::epistasis::unescape_literal_whitespace(raw_q);
+    let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return TolerantParsedChains {
             chains: Vec::new(),
@@ -70,13 +78,9 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
             break;
         }
         let next_chain_id = u32::try_from(chains.len() + 1).unwrap_or(1);
-        let Some(mut residues) = parse_single_audit_chain_record(
-            idx,
-            next_chain_id,
-            &record.header,
-            &record.raw_seq,
-            &mut diagnostics,
-        ) else {
+        let Some(mut residues) =
+            parse_single_audit_chain_record(idx, next_chain_id, &record, &mut diagnostics)
+        else {
             continue;
         };
         if residues.len() > rem {
@@ -153,18 +157,11 @@ fn append_truncation_and_duplicate_diagnostics(
 }
 
 fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
-    let normalized: std::borrow::Cow<'_, str> =
-        if trimmed.contains("\\n") || trimmed.contains("\\r") {
-            std::borrow::Cow::Owned(trimmed.replace("\\r\\n", "\n").replace("\\n", "\n"))
-        } else {
-            std::borrow::Cow::Borrowed(trimmed)
-        };
-
     let mut raw_records: Vec<RawAuditChainRecord> = Vec::new();
-    if normalized.trim_start().starts_with('>') {
+    if trimmed.trim_start().starts_with('>') {
         let mut cur_hdr: Option<(String, String)> = None;
         let mut cur_seq = String::new();
-        for line in normalized.lines() {
+        for line in trimmed.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -172,6 +169,7 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
             if let Some(hdr) = line.strip_prefix('>') {
                 if let Some((prev_short, prev_raw)) = cur_hdr.take() {
                     raw_records.push(RawAuditChainRecord {
+                        syntax: AuditInputSyntax::Fasta,
                         header: prev_short,
                         raw_header: prev_raw,
                         raw_seq: std::mem::take(&mut cur_seq),
@@ -196,15 +194,17 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
         }
         if let Some((last_short, last_raw)) = cur_hdr.take() {
             raw_records.push(RawAuditChainRecord {
+                syntax: AuditInputSyntax::Fasta,
                 header: last_short,
                 raw_header: last_raw,
                 raw_seq: cur_seq,
             });
         }
     } else {
-        for (idx, part) in normalized.split(':').enumerate() {
+        for (idx, part) in trimmed.split(':').enumerate() {
             let id = format!("{}", 101 + idx);
             raw_records.push(RawAuditChainRecord {
+                syntax: AuditInputSyntax::RawColonDelimited,
                 header: id.clone(),
                 raw_header: id,
                 raw_seq: part.to_owned(),
@@ -217,15 +217,21 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
 fn parse_single_audit_chain_record(
     raw_record_idx: usize,
     chain_id_1based: u32,
-    hdr: &str,
-    raw_seq: &str,
+    record: &RawAuditChainRecord,
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) -> Option<Vec<Residue>> {
+    let hdr = record.header.as_str();
+    let raw_seq = record.raw_seq.as_str();
     let mut residues = Vec::with_capacity(raw_seq.len());
     let mut invalid_chars = 0usize;
+    let mut fasta_colon_chars = 0usize;
     let mut acgtu_count = 0usize;
     for b in raw_seq.bytes() {
         if b.is_ascii_whitespace() || b == b'-' || b == b'.' || b == b'*' {
+            continue;
+        }
+        if record.syntax == AuditInputSyntax::Fasta && b == b':' {
+            fasta_colon_chars += 1;
             continue;
         }
         if matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'U') {
@@ -254,6 +260,24 @@ fn parse_single_audit_chain_record(
             .with_remediation("Provide at least one valid amino acid residue."),
         );
         return None;
+    }
+    if fasta_colon_chars > 0 {
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                Some(chain_id_1based),
+                hdr,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::InputValidation,
+                None,
+                "FASTA_COLON_SEPARATOR_IGNORED",
+                format!(
+                    "Ignored {fasta_colon_chars} ':' character(s) inside FASTA chain '{hdr}'; ':' only splits chains in raw non-FASTA mode, so flanking residues were concatenated into one chain."
+                ),
+            )
+            .with_remediation(
+                "Use separate '>chain' FASTA headers on new lines to submit multiple chains in FASTA mode, or omit '>' headers to use ':'-delimited raw chains.",
+            ),
+        );
     }
     if invalid_chars > 0 {
         diagnostics.push(
