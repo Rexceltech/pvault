@@ -1,6 +1,8 @@
 //! Shared deterministic corpus generators and test fixtures for `pvault`
 //! single-binary integration suites.
 
+pub mod extremes_fixture;
+pub mod p3d_oracle_fixture;
 pub mod proptest_strategies;
 
 use pvault_core::blosum::decode_sub_rank;
@@ -217,5 +219,28 @@ mod tests {
             !dir_path.exists(),
             "TempVaultDir must remove directory on Drop"
         );
+    }
+
+    #[test]
+    fn biological_extremes_pdom_pair_and_p3d_fixtures_build_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bio = extremes_fixture::build_biological_extremes_corpus(tmp.path())
+            .expect("build biological extremes corpus");
+        assert!(bio.pvovf1_reader.metadata().num_seqs() >= 170);
+        assert_eq!(
+            bio.pvovf1_reader.metadata().num_seqs(),
+            bio.legacy_reader.metadata().num_seqs()
+        );
+        let pair = extremes_fixture::build_federated_pdom_pair(tmp.path())
+            .expect("build federated pdom pair");
+        assert!(pair.pfam_reader.domain_sidecar().is_some());
+        assert!(pair.unannotated_reader.domain_sidecar().is_none());
+        assert_eq!(pair.unannotated_reader.metadata().family_count(), 0);
+
+        let p3d = p3d_oracle_fixture::build_multi_conformer_p3d_corpus(tmp.path())
+            .expect("build multi-conformer p3d corpus");
+        assert_eq!(p3d.p3d_reader.index_view().header().num_chains, 14);
+        assert_eq!(p3d.full_length_reader.metadata().num_seqs(), 9);
+        assert_eq!(p3d.domain_slice_reader.metadata().num_seqs(), 6);
     }
 }

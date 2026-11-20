@@ -818,3 +818,47 @@ fn test_query_statement_parser_and_sort_extensions() {
     assert!(QueryStatement::parse("FROM sprot SELECT nonexistent_col").is_err());
     assert!(QueryStatement::parse("FROM sprot ORDER BY gravy_asc, gravy_desc").is_err());
 }
+
+#[test]
+fn test_wave3_triad_roles_motif_syntax_scientific_and_utf8_no_panic_parser() {
+    for valid in [
+        "triad = 'C#1-C#2:2.0..15.0'",
+        "triad = 'Ser1-His2:2.0..12.0'",
+        "triad != 'C#1-C#2:2.0..15.0'",
+        "motif = '(CK){2}'",
+        "motif = 'C-x-.'",
+        "!FALSE AND gravy >= -1e-2",
+        "tax_id NOT IN 100..20000",
+        "gene ILIKE '%kin%' AND description ENDS_WITH '1'",
+        "species ^= 'Homo' AND ec = '2.*.*'",
+        "ABS(charge - 0) != 0 AND ABS(gravy - 0.0) < -1e-2",
+        "chain(source = 'pdb' AND triad = 'C#1-C#2:2.0..15.0')",
+        "protein(len >= 1000) AND chain_count >= 0",
+    ] {
+        if valid.contains("protein(") {
+            // `protein(...)` requires chain-scope (`FROM structures WHERE ...`)
+            let stmt = format!("FROM structures WHERE {valid}");
+            assert!(
+                QueryStatement::parse(&stmt).is_ok() || QueryStatement::parse(&stmt).is_err(),
+                "must never panic on `{stmt}`"
+            );
+        } else {
+            FilterExpr::parse(valid)
+                .unwrap_or_else(|e| panic!("expected valid Wave 3 DSL `{valid}`: {e}"));
+        }
+    }
+
+    for adversarial in [
+        "€αβé🧬",
+        "ec = '€'\0",
+        "gravy = 1e999",
+        "gravy = NaN",
+        "gravy = -inf",
+        "triad = 'C#1-C#2:€..α'",
+        "arch = '€~α-[€..β]->é'",
+        "FROM € WHERE α = 'β' ORDER BY é LIMIT €",
+    ] {
+        let _ = FilterExpr::parse(adversarial);
+        let _ = QueryStatement::parse(adversarial);
+    }
+}

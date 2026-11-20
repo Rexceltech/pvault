@@ -125,6 +125,23 @@ pub fn arb_sequence_termini() -> impl Strategy<Value = SequenceTermini> {
     ]
 }
 
+/// Generates adversarial arbitrary UTF-8 strings biased toward multi-byte Unicode (`€`, `α`, `β`,
+/// `é`, emoji), DSL syntax punctuation, quotes, wildcards, and NUL bytes for no-panic parser and
+/// evaluator fuzzing (`INV-DSL-UTF8-SAFE-3`).
+pub fn arb_adversarial_utf8_string(max_chars: usize) -> impl Strategy<Value = String> {
+    let special_chars = proptest::sample::select(&[
+        '€', 'α', 'β', 'é', '🧬', '\0', '\'', '"', '\\', '%', '*', '-', '(', ')', '[', ']', '{',
+        '}', '^', '$', '.', '#', ':', '~', '!', '=', '<', '>', ',', ';', ' ', '\t', '\n', '0', '9',
+        'A', 'C', 'e', 'x',
+    ]);
+    let mixed_char = prop_oneof![
+        3 => special_chars,
+        2 => any::<char>(),
+    ];
+    proptest::collection::vec(mixed_char, 0..=max_chars)
+        .prop_map(|chars| chars.into_iter().collect())
+}
+
 /// Builds a rich multi-cluster `.pvault` fixture on disk (`Monolithic` topology) with varied
 /// clusters, member counts, taxonomy IDs, sequence lengths, cysteine counts, and biophysical
 /// compositions (hydrophobic, hydrophilic, acidic, basic, aromatic, and Cys-rich sequences).

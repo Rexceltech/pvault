@@ -15,8 +15,11 @@ bench = false
 
 [dependencies]
 pvault-core.workspace = true
+pvault-3d.workspace = true
 pvault-storage.workspace = true
 pvault-ingest.workspace = true
 anyhow.workspace = true
+bytemuck.workspace = true
+crc32c.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
