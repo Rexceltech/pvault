@@ -494,7 +494,7 @@ pub struct BiophysicsSummaryDto {
     #[serde(default)]
     pub coiled_coils: u8,
     #[serde(default)]
-    pub longest_idr: u8,
+    pub longest_idr: u16,
 }
 
 impl BiophysicsSummaryDto {
@@ -608,7 +608,7 @@ impl BiophysicsSummaryDto {
             has_signal_peptide,
             signal_peptide_provenance: Some(SignalPeptideProvenance::Predicted),
             coiled_coils,
-            longest_idr: raw.longest_idr,
+            longest_idr: u16::from(raw.longest_idr),
         }
     }
 
@@ -712,6 +712,11 @@ impl BiophysicsSummaryDto {
             && let Some(exact_charge) = ovf.lookup_charge(seq_id)
         {
             self.net_charge_ph74 = exact_charge;
+        }
+        if raw.longest_idr == crate::types::TOPOLOGY_IDR_SENTINEL
+            && let Some(exact_idr) = ovf.lookup_longest_idr(seq_id)
+        {
+            self.longest_idr = exact_idr;
         }
     }
 }

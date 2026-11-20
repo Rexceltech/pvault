@@ -11,17 +11,19 @@ pub mod filter;
 pub mod overview;
 pub mod p3d_chain_filter;
 pub mod p3d_join_builder;
+pub mod projection;
 pub mod structure3d;
 
 pub use crate::dsl::{
     ClusterCountSource, CompOp, ConstellationConstraintMatchDto, ConstellationNodeSpec,
     ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, DistanceConstraintSpec, EvalCostTier,
-    FieldPredicate, FilterClusterSortOrder, FilterExpr, FilterHistogramPolicy, FilterPageRequest,
-    FilterSortChain, FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
-    MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS, MAX_EXACT_MOTIF_CANDIDATES,
-    MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
-    MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate,
-    PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric,
+    FieldPredicate, FilterClusterSortOrder, FilterExpr, FilterFloatPrecision,
+    FilterHistogramPolicy, FilterPageRequest, FilterSortChain, FilterSortOrder,
+    FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_3D_CONSTELLATION_CANDIDATES,
+    MAX_CONSTELLATION_CONSTRAINTS, MAX_EXACT_DELTA_CANDIDATES, MAX_EXACT_SCAN_CANDIDATES,
+    MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS,
+    MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate, PredicatePolarity, ResidueAtomAnchor,
+    SelectColumn, StringMatchPredicate, Structure3dMetric,
 };
 pub use crate::prosite::MatchedCatalogMotifDto;
 pub use crate::reader::{
@@ -81,8 +83,13 @@ pub use crate::p3d_join::{
 };
 pub use p3d_chain_filter::{
     collect_primary_and_domain_seq_ids_for_chain, collect_service_seq_ids_for_chains,
-    eval_p3d_chain_filter_expr, project_service_seq_bitmap_to_chains,
-    resolve_joined_accession_for_chain,
+    eval_p3d_chain_filter_expr, eval_p3d_chain_filter_expr_with_precision,
+    project_service_seq_bitmap_to_chains, resolve_joined_accession_for_chain,
+};
+pub use projection::{
+    ProjectedStructureChain, ProjectedVaultRecord, format_projected_structure_tsv_cell,
+    format_projected_vault_tsv_cell, parse_select_columns, project_structure_chains,
+    project_vault_records,
 };
 pub use structure3d::{
     Structural3DiQueryServices, execute_3di_search_with_services, order_service_refs_for_accession,

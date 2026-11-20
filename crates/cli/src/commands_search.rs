@@ -167,11 +167,7 @@ fn run_search_motif(
     pattern: &str,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let scan_mode = if args.deep_members {
-        PrositeScanMode::DeepClusterMembers
-    } else {
-        PrositeScanMode::CentroidFast
-    };
+    let scan_mode: PrositeScanMode = args.prosite_scan_mode.into();
     let dto = group.search_prosite(
         pattern,
         filter,
@@ -695,7 +691,7 @@ mod tests {
                 entropy_weighted: false,
                 two_pass: false,
             },
-            deep_members: false,
+            prosite_scan_mode: crate::CliPrositeScanMode::Deep,
             where_clause: None,
             min_plddt: None,
             max_b_factor: None,
@@ -800,7 +796,7 @@ mod tests {
                 entropy_weighted: false,
                 two_pass: false,
             },
-            deep_members: false,
+            prosite_scan_mode: crate::CliPrositeScanMode::Deep,
             where_clause: None,
             min_plddt: None,
             max_b_factor: None,

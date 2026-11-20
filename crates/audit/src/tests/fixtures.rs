@@ -46,7 +46,7 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
         signal_peptide_cleavage_pos: soluble_core_crop.signal_peptide_cleavage_pos,
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
-        longest_idr: soluble_core_crop.max_idr_span_len_q(),
+        longest_idr: soluble_core_crop.max_idr_span_len(),
         max_hydro_19: bio.max_hydro_19,
         gravy: bio.gravy,
         cys_count: bio.cys_count,

@@ -1018,7 +1018,7 @@ fn req1_mixed_union_ge50_with_lt50_confirmed_3d_emits_info_never_pass_or_warning
     let make_chain = |spans: Vec<TopologySpanDto>| {
         let mut crop = pvault_core::biophysics::compute_soluble_core_crop(poly);
         crop.topology_spans = spans;
-        let longest_idr = crop.max_idr_span_len_q();
+        let longest_idr = crop.max_idr_span_len();
         let mut ch = super::fixtures::make_minimal_chain_dto(&seq);
         ch.longest_idr = longest_idr;
         ch.soluble_core_crop = crop;

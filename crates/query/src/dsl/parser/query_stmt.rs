@@ -1,12 +1,12 @@
-//! Declarative `QueryStatement` Frontend Grammar (`FROM ... [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [SELECT ...]`).
+//! Declarative `QueryStatement` Frontend Grammar (`FROM ... [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [PRECISION ...] [SELECT ...]`).
 
 use crate::dsl::ast::{
-    CanonicalFilterField, FilterBiophysicsMode, FilterDescriptionPolicy, FilterExpr,
+    FilterBiophysicsMode, FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision,
     FilterRecordProjection, FilterSortChain, FilterSortOrder, MAX_SORT_CHAIN_KEYS,
 };
 
 use super::lexer::{SpannedToken, Token, tokenize};
-use super::parse_token_slice;
+use super::parse_expr_from_cursor;
 
 /// Target universe of a [`QueryStatement`] `FROM` clause.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +17,276 @@ pub enum QueryFromTarget {
     Vaults(Vec<String>),
 }
 
+/// Closed 52-variant projectable `SELECT` column ADT (`Option<SelectColumn>` is 1 byte via niche
+/// optimization, `INV-QUERY-STMT-GRAMMAR-2`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SelectColumn {
+    // Shared vault + structure columns
+    Accession = 1,
+    Description = 2,
+    TaxId = 3,
+    Len = 4,
+    CanonicalSpan = 5,
+    Sequence = 6,
+    Biophysics = 7,
+    // 19 1D biophysical scalars (shared across vault & structure records)
+    Pi = 8,
+    Charge = 9,
+    Gravy = 10,
+    Cys = 11,
+    CysPct = 12,
+    AromaticPct = 13,
+    TrpTyr = 14,
+    SeqEntropy = 15,
+    Mw = 16,
+    AliphaticIndex = 17,
+    Pro = 18,
+    ProPct = 19,
+    A280 = 20,
+    Fcr = 21,
+    MaxHydro19 = 22,
+    TmHelices = 23,
+    HasSignalPeptide = 24,
+    CoiledCoils = 25,
+    LongestIdr = 26,
+    // Vault-only identity & cluster columns
+    Vault = 27,
+    SeqId = 28,
+    ClusterId = 29,
+    ClusterSize = 30,
+    IsCentroid = 31,
+    FamilyId = 32,
+    Family = 33,
+    PctId = 34,
+    Cov = 35,
+    Has3d = 36,
+    HasIntactNTerm = 37,
+    HasIntactCTerm = 38,
+    // Structure-chain-only (.p3d) columns
+    ChainId = 39,
+    SecondaryAccession = 40,
+    Conformations = 41,
+    Plddt = 42,
+    MinPlddt = 43,
+    BFactor = 44,
+    MaxBFactor = 45,
+    Resolution = 46,
+    HelixPct = 47,
+    SheetPct = 48,
+    CoilPct = 49,
+    Source = 50,
+    License = 51,
+    Cofactor = 52,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<SelectColumn>>() == 1);
+
+impl SelectColumn {
+    /// Parses a case-insensitive canonical `SELECT` column name or DTO field name.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "accession" => Some(Self::Accession),
+            "description" | "header" => Some(Self::Description),
+            "tax_id" => Some(Self::TaxId),
+            "len" | "seq_len" | "span_len" => Some(Self::Len),
+            "canonical_span" => Some(Self::CanonicalSpan),
+            "sequence" | "seq" => Some(Self::Sequence),
+            "biophysics" => Some(Self::Biophysics),
+            "pi" => Some(Self::Pi),
+            "charge" | "net_charge_ph74" => Some(Self::Charge),
+            "gravy" => Some(Self::Gravy),
+            "cys" | "cys_count" => Some(Self::Cys),
+            "cys_pct" => Some(Self::CysPct),
+            "aromatic_pct" => Some(Self::AromaticPct),
+            "trp_tyr" | "trp_tyr_count" => Some(Self::TrpTyr),
+            "seq_entropy" => Some(Self::SeqEntropy),
+            "mw" | "mw_da" => Some(Self::Mw),
+            "aliphatic_index" => Some(Self::AliphaticIndex),
+            "pro" | "pro_count" => Some(Self::Pro),
+            "pro_pct" => Some(Self::ProPct),
+            "a280" => Some(Self::A280),
+            "fcr" => Some(Self::Fcr),
+            "max_hydro_19" => Some(Self::MaxHydro19),
+            "tm_helices" => Some(Self::TmHelices),
+            "has_signal_peptide" => Some(Self::HasSignalPeptide),
+            "coiled_coils" => Some(Self::CoiledCoils),
+            "longest_idr" => Some(Self::LongestIdr),
+            "vault" => Some(Self::Vault),
+            "seq_id" => Some(Self::SeqId),
+            "cluster_id" => Some(Self::ClusterId),
+            "cluster_size" => Some(Self::ClusterSize),
+            "is_centroid" => Some(Self::IsCentroid),
+            "family_id" => Some(Self::FamilyId),
+            "family" | "family_name" => Some(Self::Family),
+            "pct_id" | "pct_id_to_centroid" => Some(Self::PctId),
+            "cov" | "cov_to_centroid" => Some(Self::Cov),
+            "has_3d" => Some(Self::Has3d),
+            "has_intact_n_term" => Some(Self::HasIntactNTerm),
+            "has_intact_c_term" => Some(Self::HasIntactCTerm),
+            "chain_id" => Some(Self::ChainId),
+            "secondary_accession" => Some(Self::SecondaryAccession),
+            "conformations" | "conf_count" => Some(Self::Conformations),
+            "plddt" | "mean_plddt" => Some(Self::Plddt),
+            "min_plddt" => Some(Self::MinPlddt),
+            "b_factor" | "mean_b_factor" => Some(Self::BFactor),
+            "max_b_factor" => Some(Self::MaxBFactor),
+            "resolution" | "resolution_angstroms" => Some(Self::Resolution),
+            "helix_pct" => Some(Self::HelixPct),
+            "sheet_pct" => Some(Self::SheetPct),
+            "coil_pct" => Some(Self::CoilPct),
+            "source" => Some(Self::Source),
+            "license" => Some(Self::License),
+            "cofactor" | "cofactors" => Some(Self::Cofactor),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical output key string for projected JSON/TSV rows.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accession => "accession",
+            Self::Description => "description",
+            Self::TaxId => "tax_id",
+            Self::Len => "len",
+            Self::CanonicalSpan => "canonical_span",
+            Self::Sequence => "sequence",
+            Self::Biophysics => "biophysics",
+            Self::Pi => "pi",
+            Self::Charge => "charge",
+            Self::Gravy => "gravy",
+            Self::Cys => "cys",
+            Self::CysPct => "cys_pct",
+            Self::AromaticPct => "aromatic_pct",
+            Self::TrpTyr => "trp_tyr",
+            Self::SeqEntropy => "seq_entropy",
+            Self::Mw => "mw",
+            Self::AliphaticIndex => "aliphatic_index",
+            Self::Pro => "pro",
+            Self::ProPct => "pro_pct",
+            Self::A280 => "a280",
+            Self::Fcr => "fcr",
+            Self::MaxHydro19 => "max_hydro_19",
+            Self::TmHelices => "tm_helices",
+            Self::HasSignalPeptide => "has_signal_peptide",
+            Self::CoiledCoils => "coiled_coils",
+            Self::LongestIdr => "longest_idr",
+            Self::Vault => "vault",
+            Self::SeqId => "seq_id",
+            Self::ClusterId => "cluster_id",
+            Self::ClusterSize => "cluster_size",
+            Self::IsCentroid => "is_centroid",
+            Self::FamilyId => "family_id",
+            Self::Family => "family",
+            Self::PctId => "pct_id",
+            Self::Cov => "cov",
+            Self::Has3d => "has_3d",
+            Self::HasIntactNTerm => "has_intact_n_term",
+            Self::HasIntactCTerm => "has_intact_c_term",
+            Self::ChainId => "chain_id",
+            Self::SecondaryAccession => "secondary_accession",
+            Self::Conformations => "conformations",
+            Self::Plddt => "plddt",
+            Self::MinPlddt => "min_plddt",
+            Self::BFactor => "b_factor",
+            Self::MaxBFactor => "max_b_factor",
+            Self::Resolution => "resolution",
+            Self::HelixPct => "helix_pct",
+            Self::SheetPct => "sheet_pct",
+            Self::CoilPct => "coil_pct",
+            Self::Source => "source",
+            Self::License => "license",
+            Self::Cofactor => "cofactor",
+        }
+    }
+
+    /// Returns `true` iff this column is valid for `target`.
+    #[inline]
+    #[must_use]
+    pub const fn is_supported_for(self, target: &QueryFromTarget) -> bool {
+        match target {
+            QueryFromTarget::Vaults(_) => !matches!(
+                self,
+                Self::ChainId
+                    | Self::SecondaryAccession
+                    | Self::Conformations
+                    | Self::Plddt
+                    | Self::MinPlddt
+                    | Self::BFactor
+                    | Self::MaxBFactor
+                    | Self::Resolution
+                    | Self::HelixPct
+                    | Self::SheetPct
+                    | Self::CoilPct
+                    | Self::Source
+                    | Self::License
+                    | Self::Cofactor
+            ),
+            QueryFromTarget::Structures => !matches!(
+                self,
+                Self::Vault
+                    | Self::SeqId
+                    | Self::ClusterId
+                    | Self::ClusterSize
+                    | Self::IsCentroid
+                    | Self::FamilyId
+                    | Self::Family
+                    | Self::PctId
+                    | Self::Cov
+                    | Self::Has3d
+                    | Self::HasIntactNTerm
+                    | Self::HasIntactCTerm
+            ),
+        }
+    }
+
+    /// Returns `true` iff projecting this column requires hydrating `BiophysicsSummaryDto`.
+    #[inline]
+    #[must_use]
+    pub const fn requires_biophysics(self) -> bool {
+        matches!(
+            self,
+            Self::Biophysics
+                | Self::Pi
+                | Self::Charge
+                | Self::Gravy
+                | Self::Cys
+                | Self::CysPct
+                | Self::AromaticPct
+                | Self::TrpTyr
+                | Self::SeqEntropy
+                | Self::Mw
+                | Self::AliphaticIndex
+                | Self::Pro
+                | Self::ProPct
+                | Self::A280
+                | Self::Fcr
+                | Self::MaxHydro19
+                | Self::TmHelices
+                | Self::HasSignalPeptide
+                | Self::CoiledCoils
+                | Self::LongestIdr
+        )
+    }
+
+    /// Returns `true` iff projecting this column requires `.pvpack` / `.p3d` header description hydration.
+    #[inline]
+    #[must_use]
+    pub const fn requires_description(self) -> bool {
+        matches!(self, Self::Description)
+    }
+
+    /// Returns `true` iff projecting this column requires residue sequence hydration.
+    #[inline]
+    #[must_use]
+    pub const fn is_sequence(self) -> bool {
+        matches!(self, Self::Sequence)
+    }
+}
+
 /// Column selection specification of a [`QueryStatement`] `SELECT` clause.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum QuerySelectSpec {
@@ -24,11 +294,49 @@ pub enum QuerySelectSpec {
     #[default]
     All,
     /// Explicit validated column projection list (`SELECT accession, len, gravy`).
-    Columns(Vec<String>),
+    Columns(Vec<SelectColumn>),
+}
+
+impl QuerySelectSpec {
+    /// Returns the canonical wire column names when an explicit `SELECT` column list was specified.
+    #[must_use]
+    pub fn column_names(&self) -> Option<Vec<String>> {
+        match self {
+            Self::All => None,
+            Self::Columns(cols) => Some(cols.iter().map(|c| c.as_str().to_owned()).collect()),
+        }
+    }
+
+    /// Returns `true` iff any selected column requires `BiophysicsSummaryDto` hydration.
+    #[must_use]
+    pub fn needs_biophysics(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Columns(cols) => cols.iter().copied().any(SelectColumn::requires_biophysics),
+        }
+    }
+
+    /// Returns `true` iff any selected column requires `description` hydration.
+    #[must_use]
+    pub fn needs_description(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Columns(cols) => cols.iter().copied().any(SelectColumn::requires_description),
+        }
+    }
+
+    /// Returns `true` iff `sequence` was explicitly selected.
+    #[must_use]
+    pub fn needs_sequence(&self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Columns(cols) => cols.iter().copied().any(SelectColumn::is_sequence),
+        }
+    }
 }
 
 /// Parsed declarative query statement lowered cleanly to [`FilterExpr`], [`FilterSortChain`],
-/// pagination bounds, and [`FilterRecordProjection`].
+/// pagination bounds, [`FilterFloatPrecision`], and [`FilterRecordProjection`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryStatement {
     pub from: QueryFromTarget,
@@ -36,13 +344,14 @@ pub struct QueryStatement {
     pub order_by: Option<FilterSortChain>,
     pub limit: Option<u16>,
     pub offset: Option<u64>,
+    pub float_precision: Option<FilterFloatPrecision>,
     pub select: QuerySelectSpec,
     pub projection: FilterRecordProjection,
 }
 
 impl QueryStatement {
     /// Parses a declarative query statement:
-    /// `FROM <target> [UNION <target> ...] [WHERE <filter_expr>] [ORDER BY <sort_chain>] [LIMIT <u16>] [OFFSET <u64>] [SELECT <field_list>]`
+    /// `FROM <target> [UNION <target> ...] [WHERE <filter_expr>] [ORDER BY <sort_chain>] [LIMIT <u16>] [OFFSET <u64>] [PRECISION <QUANTIZED|EXACT>] [SELECT <field_list>]`
     /// (also accepting leading `SELECT <field_list> FROM ...` and optional trailing `;`).
     pub fn parse(input: &str) -> anyhow::Result<Self> {
         let trimmed = input.trim();
@@ -52,9 +361,9 @@ impl QueryStatement {
         let tokens = tokenize(trimmed)?;
         let mut cursor = StmtCursor::new(&tokens);
 
-        let mut select_opt: Option<QuerySelectSpec> = None;
-        if cursor.consume_kw("SELECT").is_some() {
-            select_opt = Some(cursor.parse_select_clause()?);
+        let mut select_opt: Option<(QuerySelectSpec, usize)> = None;
+        if let Some(sel_off) = cursor.consume_kw("SELECT") {
+            select_opt = Some((cursor.parse_select_clause()?, sel_off));
         }
 
         let Some(from_off) = cursor.consume_kw("FROM") else {
@@ -65,72 +374,38 @@ impl QueryStatement {
         };
         let from = cursor.parse_from_clause(from_off)?;
 
-        let mut where_opt: Option<FilterExpr> = None;
-        let mut order_opt: Option<FilterSortChain> = None;
-        let mut limit_opt: Option<u16> = None;
-        let mut offset_opt: Option<u64> = None;
+        let mut clauses = ParsedClauses {
+            select: select_opt,
+            ..ParsedClauses::default()
+        };
+        cursor.parse_trailing_clauses(&mut clauses)?;
 
-        while let Some(sp) = cursor.peek() {
-            if matches!(sp.tok, Token::Semicolon) {
-                cursor.next();
-                if let Some(rem) = cursor.peek() {
-                    anyhow::bail!(
-                        "Unexpected trailing token {:?} after ';' at byte offset {}",
-                        rem.tok,
-                        rem.offset
-                    );
-                }
-                break;
-            }
-            if cursor.consume_kw("WHERE").is_some() {
-                if where_opt.is_some() {
-                    anyhow::bail!("Duplicate 'WHERE' clause at byte offset {}", sp.offset);
-                }
-                where_opt = Some(cursor.parse_where_clause()?);
-            } else if cursor.consume_kw("ORDER").is_some() {
-                if order_opt.is_some() {
-                    anyhow::bail!("Duplicate 'ORDER BY' clause at byte offset {}", sp.offset);
-                }
-                if cursor.consume_kw("BY").is_none() {
-                    anyhow::bail!("Expected 'BY' after 'ORDER' at byte offset {}", sp.offset);
-                }
-                order_opt = Some(cursor.parse_order_by_clause(sp.offset)?);
-            } else if cursor.consume_kw("LIMIT").is_some() {
-                if limit_opt.is_some() {
-                    anyhow::bail!("Duplicate 'LIMIT' clause at byte offset {}", sp.offset);
-                }
-                limit_opt = Some(cursor.parse_limit_clause(sp.offset)?);
-            } else if cursor.consume_kw("OFFSET").is_some() {
-                if offset_opt.is_some() {
-                    anyhow::bail!("Duplicate 'OFFSET' clause at byte offset {}", sp.offset);
-                }
-                offset_opt = Some(cursor.parse_offset_clause(sp.offset)?);
-            } else if cursor.consume_kw("SELECT").is_some() {
-                if select_opt.is_some() {
-                    anyhow::bail!("Duplicate 'SELECT' clause at byte offset {}", sp.offset);
-                }
-                select_opt = Some(cursor.parse_select_clause()?);
-            } else {
-                anyhow::bail!(
-                    "Unexpected token {:?} at byte offset {} in query statement (expected WHERE, ORDER BY, LIMIT, OFFSET, or SELECT)",
-                    sp.tok,
-                    sp.offset
-                );
-            }
-        }
-
-        let select = select_opt.unwrap_or(QuerySelectSpec::All);
+        let select = clauses
+            .select
+            .map_or(QuerySelectSpec::All, |(spec, _)| spec);
+        validate_select_for_target(&select, &from)?;
         let projection = lower_select_to_projection(&select);
         Ok(Self {
             from,
-            where_expr: where_opt.unwrap_or(FilterExpr::All),
-            order_by: order_opt,
-            limit: limit_opt,
-            offset: offset_opt,
+            where_expr: clauses.where_expr.unwrap_or(FilterExpr::All),
+            order_by: clauses.order_by,
+            limit: clauses.limit,
+            offset: clauses.offset,
+            float_precision: clauses.precision,
             select,
             projection,
         })
     }
+}
+
+#[derive(Default)]
+struct ParsedClauses {
+    where_expr: Option<FilterExpr>,
+    order_by: Option<FilterSortChain>,
+    limit: Option<u16>,
+    offset: Option<u64>,
+    precision: Option<FilterFloatPrecision>,
+    select: Option<(QuerySelectSpec, usize)>,
 }
 
 struct StmtCursor<'a> {
@@ -178,6 +453,7 @@ impl<'a> StmtCursor<'a> {
                     || s.eq_ignore_ascii_case("WHERE")
                     || s.eq_ignore_ascii_case("LIMIT")
                     || s.eq_ignore_ascii_case("OFFSET")
+                    || s.eq_ignore_ascii_case("PRECISION")
                     || s.eq_ignore_ascii_case("SELECT") =>
             {
                 true
@@ -188,6 +464,63 @@ impl<'a> StmtCursor<'a> {
             ),
             _ => false,
         }
+    }
+
+    fn parse_trailing_clauses(&mut self, out: &mut ParsedClauses) -> anyhow::Result<()> {
+        while let Some(sp) = self.peek() {
+            let sp_offset = sp.offset;
+            if matches!(sp.tok, Token::Semicolon) {
+                self.next();
+                if let Some(rem) = self.peek() {
+                    anyhow::bail!(
+                        "Unexpected trailing token {:?} after ';' at byte offset {}",
+                        rem.tok,
+                        rem.offset
+                    );
+                }
+                break;
+            }
+            if self.consume_kw("WHERE").is_some() {
+                if out.where_expr.is_some() {
+                    anyhow::bail!("Duplicate 'WHERE' clause at byte offset {sp_offset}");
+                }
+                out.where_expr = Some(self.parse_where_clause()?);
+            } else if self.consume_kw("ORDER").is_some() {
+                if out.order_by.is_some() {
+                    anyhow::bail!("Duplicate 'ORDER BY' clause at byte offset {sp_offset}");
+                }
+                if self.consume_kw("BY").is_none() {
+                    anyhow::bail!("Expected 'BY' after 'ORDER' at byte offset {sp_offset}");
+                }
+                out.order_by = Some(self.parse_order_by_clause(sp_offset)?);
+            } else if self.consume_kw("LIMIT").is_some() {
+                if out.limit.is_some() {
+                    anyhow::bail!("Duplicate 'LIMIT' clause at byte offset {sp_offset}");
+                }
+                out.limit = Some(self.parse_limit_clause(sp_offset)?);
+            } else if self.consume_kw("OFFSET").is_some() {
+                if out.offset.is_some() {
+                    anyhow::bail!("Duplicate 'OFFSET' clause at byte offset {sp_offset}");
+                }
+                out.offset = Some(self.parse_offset_clause(sp_offset)?);
+            } else if self.consume_kw("PRECISION").is_some() {
+                if out.precision.is_some() {
+                    anyhow::bail!("Duplicate 'PRECISION' clause at byte offset {sp_offset}");
+                }
+                out.precision = Some(self.parse_precision_clause(sp_offset)?);
+            } else if self.consume_kw("SELECT").is_some() {
+                if out.select.is_some() {
+                    anyhow::bail!("Duplicate 'SELECT' clause at byte offset {sp_offset}");
+                }
+                out.select = Some((self.parse_select_clause()?, sp_offset));
+            } else {
+                anyhow::bail!(
+                    "Unexpected token {:?} at byte offset {sp_offset} in query statement (expected WHERE, ORDER BY, LIMIT, OFFSET, PRECISION, or SELECT)",
+                    sp.tok,
+                );
+            }
+        }
+        Ok(())
     }
 
     fn parse_target_name(&mut self, ctx_offset: usize) -> anyhow::Result<String> {
@@ -253,22 +586,32 @@ impl<'a> StmtCursor<'a> {
     }
 
     fn parse_where_clause(&mut self) -> anyhow::Result<FilterExpr> {
-        let start = self.idx;
-        let mut paren_depth = 0usize;
-        while self.idx < self.tokens.len() {
-            match &self.tokens[self.idx].tok {
-                Token::LParen => paren_depth += 1,
-                Token::RParen => paren_depth = paren_depth.saturating_sub(1),
-                _ if paren_depth == 0 && self.is_clause_boundary_at(self.idx) => break,
-                _ => {}
-            }
-            self.idx += 1;
-        }
-        let slice = &self.tokens[start..self.idx];
-        if slice.is_empty() {
+        if self.is_clause_boundary_at(self.idx) {
             anyhow::bail!("Empty 'WHERE' clause in query statement");
         }
-        parse_token_slice(slice)
+        parse_expr_from_cursor(self.tokens, &mut self.idx)
+    }
+
+    fn parse_precision_clause(&mut self, prec_off: usize) -> anyhow::Result<FilterFloatPrecision> {
+        let sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected 'QUANTIZED' or 'EXACT' after 'PRECISION' at byte offset {prec_off}"
+            )
+        })?;
+        let raw = match &sp.tok {
+            Token::Ident(s) => *s,
+            Token::Quoted(s) => s.as_ref(),
+            other => anyhow::bail!(
+                "Expected 'QUANTIZED' or 'EXACT' for PRECISION at byte offset {}, found {other:?}",
+                sp.offset
+            ),
+        };
+        FilterFloatPrecision::parse_str(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid PRECISION value '{raw}' at byte offset {} (expected 'QUANTIZED' or 'EXACT')",
+                sp.offset
+            )
+        })
     }
 
     fn parse_order_by_clause(&mut self, order_off: usize) -> anyhow::Result<FilterSortChain> {
@@ -387,15 +730,14 @@ impl<'a> StmtCursor<'a> {
                     sp.tok
                 );
             };
-            let norm = raw.trim().to_ascii_lowercase();
-            if !is_valid_select_column(&norm) {
+            let Some(col) = SelectColumn::parse_str(raw) else {
                 anyhow::bail!(
-                    "Unknown SELECT projection column '{raw}' at byte offset {} (expected canonical WHERE field name or DTO column such as 'accession', 'description', 'len', 'gravy', 'plddt', 'vault', 'canonical_span', 'sequence')",
+                    "Unknown or non-projectable SELECT column '{raw}' at byte offset {} (expected a record/biophysics/structure column such as 'accession', 'description', 'len', 'gravy', 'plddt', 'vault', 'canonical_span', 'sequence', or 'biophysics')",
                     sp.offset
                 );
-            }
-            if !cols.contains(&norm) {
-                cols.push(norm);
+            };
+            if !cols.contains(&col) {
+                cols.push(col);
             }
             if matches!(self.peek().map(|t| &t.tok), Some(Token::Comma)) {
                 self.next();
@@ -408,6 +750,28 @@ impl<'a> StmtCursor<'a> {
         }
         Ok(QuerySelectSpec::Columns(cols))
     }
+}
+
+fn validate_select_for_target(
+    select: &QuerySelectSpec,
+    target: &QueryFromTarget,
+) -> anyhow::Result<()> {
+    let QuerySelectSpec::Columns(cols) = select else {
+        return Ok(());
+    };
+    let target_label = match target {
+        QueryFromTarget::Structures => "FROM structures",
+        QueryFromTarget::Vaults(_) => "FROM <vault>",
+    };
+    for &col in cols {
+        if !col.is_supported_for(target) {
+            anyhow::bail!(
+                "SELECT column '{}' is not available for {target_label} queries",
+                col.as_str()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -443,39 +807,19 @@ fn resolve_order_by_key(
     anyhow::bail!("Unknown ORDER BY sort key '{field_tok}' at byte offset {offset}")
 }
 
-fn is_valid_select_column(col: &str) -> bool {
-    CanonicalFilterField::parse_str(col).is_some()
-        || matches!(
-            col,
-            "vault"
-                | "canonical_span"
-                | "chain_id"
-                | "protein_id"
-                | "sequence"
-                | "seq"
-                | "header"
-                | "biophysics"
-        )
-}
-
 fn lower_select_to_projection(select: &QuerySelectSpec) -> FilterRecordProjection {
     match select {
         QuerySelectSpec::All => FilterRecordProjection::FULL,
-        QuerySelectSpec::Columns(cols) => {
-            let needs_desc = cols.iter().any(|c| c == "description" || c == "header");
-            let needs_exact_bio = cols.iter().any(|c| c == "sequence" || c == "seq");
-            FilterRecordProjection::new(
-                if needs_desc {
-                    FilterDescriptionPolicy::IncludeDescription
-                } else {
-                    FilterDescriptionPolicy::SkipDescription
-                },
-                if needs_exact_bio {
-                    FilterBiophysicsMode::ExactResidueDecode
-                } else {
-                    FilterBiophysicsMode::SoaQuantizedFast
-                },
-            )
-        }
+        QuerySelectSpec::Columns(_) => FilterRecordProjection::new(
+            if select.needs_description() {
+                FilterDescriptionPolicy::IncludeDescription
+            } else {
+                FilterDescriptionPolicy::SkipDescription
+            },
+            // Decoupled from `SELECT sequence` (`INV-DSL-FLOAT-PRECISION-1`): sequence hydration
+            // runs independently via `QuerySelectSpec::needs_sequence()` so `Quantized` mode
+            // preserves 100% `WHERE`/`ORDER BY`/DTO parity whether or not `sequence` is selected.
+            FilterBiophysicsMode::SoaQuantizedFast,
+        ),
     }
 }

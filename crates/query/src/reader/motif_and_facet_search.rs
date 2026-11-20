@@ -27,10 +27,11 @@ use roaring::RoaringBitmap;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum PrositeScanMode {
-    /// Fast zero-I/O scan over 5-bit packed cluster centroids in Section 3 (`CentroidArena`).
-    #[default]
+    /// Fast zero-I/O scan over 5-bit packed cluster centroids in Section 3 (`CentroidArena`),
+    /// returning strictly matching centroid `SeqId`s without expanding cluster members.
     CentroidFast = 1,
-    /// Deep member-level scan across decoded sequences in a cluster.
+    /// Deep member-level scan across decoded sequences in a cluster (default).
+    #[default]
     DeepClusterMembers = 2,
 }
 
@@ -795,6 +796,9 @@ mod tests {
             ..ClusterFacetFilter::default()
         };
         assert!(!constrained.is_unconstrained());
-        assert_eq!(PrositeScanMode::default(), PrositeScanMode::CentroidFast);
+        assert_eq!(
+            PrositeScanMode::default(),
+            PrositeScanMode::DeepClusterMembers
+        );
     }
 }

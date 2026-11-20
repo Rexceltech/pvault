@@ -4,7 +4,7 @@
 //! - `INV-TIER-ORDER`: Conjunctions (`AND`) sort and evaluate children in strict ascending cost tier
 //!   (`Tier 0 -> Tier 1 -> Tier 2 -> Tier 3B -> Tier 3A`), short-circuiting immediately when the
 //!   running candidate `RoaringBitmap` becomes empty.
-//! - `INV-BIOPHYS-GUARD`: Tier-3A exact-member evaluation checks `candidate.len() <= MAX_EXACT_MOTIF_DELTA_CANDIDATES`
+//! - `INV-BIOPHYS-GUARD`: Tier-3A exact-member evaluation checks `candidate.len() <= MAX_EXACT_DELTA_CANDIDATES`
 //!   (`2,097,152`) before touching `DeltaArena`, and groups candidates by cluster so each cluster's
 //!   centroid and delta block are read at most once.
 //! - `INV-FILTER-PAGINATION`: Materializes `[offset .. offset + limit)` via `RoaringBitmap::select(rank)`.
@@ -36,7 +36,7 @@ use super::ast::{
     MetadataFilterReport, MetadataFilterSummaryDto, NumericPredicate, PredicatePolarity,
     TaxonCountDto,
 };
-use super::optimizer::optimize_filter_expr_with_curated_sp;
+use super::optimizer::{OptimizerConfig, optimize_filter_expr_with_config};
 use crate::p3d_join::P3dJoinIndex;
 use crate::reader::CentroidProfile;
 use pvault_storage::backend::VaultStorage;
@@ -74,7 +74,7 @@ pub(crate) fn hydrate_biophysics_for_vault_seq(
         dto.tm_helices = stored_tm;
     }
     if raw.longest_idr < TOPOLOGY_IDR_SENTINEL {
-        dto.longest_idr = raw.longest_idr;
+        dto.longest_idr = u16::from(raw.longest_idr);
     }
     dto
 }
@@ -141,41 +141,6 @@ impl DslSortedPageTarget for sort::RankedSeqIds {
     ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
         eval.select_multi_key_sorted_page_ranked_ids(bitmap, page, take_count, filter_expr)
     }
-}
-
-/// Controls whether record materialization preserves caller-supplied ID ordering or re-sorts
-/// materialized records via `FilterSortChain::compare_records` (`INV-DSL-P3D-SORT-5`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PageOrderPolicy {
-    PreserveInputOrder = 0,
-    RefineSortChain = 1,
-}
-
-/// Compares two `(RankedMultiKeySeqId, FilteredSeqRecordDto)` pairs across `chain` alone,
-/// using hydrated unified `u32` ranks for every exact-rank-only key (all 5 `.p3d` orders plus
-/// `LongestIdr`, `TmHelices`, `CoiledCoils`) and exact `FilteredSeqRecordDto` fields for all
-/// remaining keys (`INV-DSL-MULTIKEY-OVERFLOW-4`, `INV-DSL-P3D-SORT-5`).
-#[inline]
-#[must_use]
-pub(crate) fn compare_ranked_records_fields_only(
-    chain: super::ast::FilterSortChain,
-    a_ranks: &[u32; super::ast::MAX_SORT_CHAIN_KEYS],
-    a: &FilteredSeqRecordDto,
-    b_ranks: &[u32; super::ast::MAX_SORT_CHAIN_KEYS],
-    b: &FilteredSeqRecordDto,
-) -> core::cmp::Ordering {
-    for (idx, &key) in chain.as_slice().iter().enumerate() {
-        let ord = if sort::is_exact_rank_only_key(key) {
-            a_ranks[idx].cmp(&b_ranks[idx])
-        } else {
-            key.compare_field_only(a, b)
-        };
-        if ord != core::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    core::cmp::Ordering::Equal
 }
 
 #[inline]
@@ -572,8 +537,13 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         if !expr_needs_ast_optimizer(expr) {
             return self.eval_top_expr_with_cluster_count(expr, base_cands);
         }
-        let plan =
-            optimize_filter_expr_with_curated_sp(expr, self.reader().has_curated_signal_peptide());
+        let plan = optimize_filter_expr_with_config(
+            expr,
+            OptimizerConfig::for_vault(
+                self.reader().has_curated_signal_peptide(),
+                self.float_precision,
+            ),
+        );
         if plan.short_circuited_empty {
             return Ok((RoaringBitmap::new(), ClusterCountSource::Precomputed(0)));
         }
@@ -991,22 +961,28 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<sort::RankedMultiKeySeqId>> {
+        let eval = self.with_float_precision(page.float_precision);
         let sort_chain = page.effective_sort_chain();
         if sort_chain.len() <= 1 {
-            let single = self.select_sorted_page_ranked_ids_for_expr(expr, candidates, page)?;
+            let single = eval.select_sorted_page_ranked_ids_for_expr(expr, candidates, page)?;
             return Ok(single
                 .into_iter()
                 .map(sort::RankedMultiKeySeqId::from_single)
                 .collect());
         }
-        let opt =
-            optimize_filter_expr_with_curated_sp(expr, self.reader().has_curated_signal_peptide())
-                .expr;
+        let opt = optimize_filter_expr_with_config(
+            expr,
+            OptimizerConfig::for_vault(
+                eval.reader().has_curated_signal_peptide(),
+                eval.float_precision,
+            ),
+        )
+        .expr;
         if page.limit == 0 {
             return Ok(Vec::new());
         }
-        let bm = self.eval_expr_with_candidates(&opt, candidates)?;
-        self.select_sorted_page_multi_ranked_ids(&bm, page, Some(&opt))
+        let bm = eval.eval_expr_with_candidates(&opt, candidates)?;
+        eval.select_sorted_page_multi_ranked_ids(&bm, page, Some(&opt))
     }
 
     pub(crate) fn select_sorted_page_multi_ranked_ids(
@@ -1015,9 +991,10 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<sort::RankedMultiKeySeqId>> {
+        let eval = self.with_float_precision(page.float_precision);
         let sort_chain = page.effective_sort_chain();
         if sort_chain.len() <= 1 {
-            let single = self.select_sorted_page_ranked_ids(bitmap, page, filter_expr)?;
+            let single = eval.select_sorted_page_ranked_ids(bitmap, page, filter_expr)?;
             return Ok(single
                 .into_iter()
                 .map(sort::RankedMultiKeySeqId::from_single)
@@ -1032,7 +1009,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         if take_count == 0 {
             return Ok(Vec::new());
         }
-        self.select_multi_key_sorted_page_multi_ranked_ids(bitmap, page, take_count, filter_expr)
+        eval.select_multi_key_sorted_page_multi_ranked_ids(bitmap, page, take_count, filter_expr)
     }
 
     fn select_sorted_page_for_expr<O: DslSortedPageTarget>(
@@ -1041,10 +1018,16 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
     ) -> anyhow::Result<O::Output> {
+        let eval = self.with_float_precision(page.float_precision);
         let sort_chain = page.effective_sort_chain();
-        let opt =
-            optimize_filter_expr_with_curated_sp(expr, self.reader().has_curated_signal_peptide())
-                .expr;
+        let opt = optimize_filter_expr_with_config(
+            expr,
+            OptimizerConfig::for_vault(
+                eval.reader().has_curated_signal_peptide(),
+                eval.float_precision,
+            ),
+        )
+        .expr;
         if page.limit == 0 {
             return Ok(O::Output::default());
         }
@@ -1052,20 +1035,21 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         let window = page.offset.saturating_add(u64::from(page.limit));
         let legacy_capped_bypass = sort::OverflowSortSpec::from_filter_sort_order(primary_sort)
             .is_some()
-            && self
+            && eval
                 .reader()
                 .soa_biophys()
                 .is_some_and(|s| s.overflow().is_none());
         if let FilterExpr::Or(branches) = &opt
             && sort_chain.len() <= 1
+            && !sort_chain.requires_exact_float_refinement(page.float_precision)
             && window <= MAX_SORT_WINDOW
             && !legacy_capped_bypass
             && let Some((col_id, dir)) = sort::biophys_column_for_sort(primary_sort)
         {
-            return self.select_sorted_page_for_or::<O>(branches, candidates, page, col_id, dir);
+            return eval.select_sorted_page_for_or::<O>(branches, candidates, page, col_id, dir);
         }
-        let bm = self.eval_expr_with_candidates(&opt, candidates)?;
-        self.select_sorted_page_with_expr_output::<O>(&bm, page, Some(&opt))
+        let bm = eval.eval_expr_with_candidates(&opt, candidates)?;
+        eval.select_sorted_page_with_expr_output::<O>(&bm, page, Some(&opt))
     }
 
     pub(crate) fn select_refined_sorted_page_raw_ids_for_expr(
@@ -1074,50 +1058,23 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<u32>> {
-        let raw_ids = self.select_sorted_page_raw_ids_for_expr(expr, candidates, page)?;
-        let sort_chain = page.effective_sort_chain();
-        if sort_chain.len() == 1
-            && sort_chain.requires_materialized_refinement()
-            && raw_ids.len() > 1
-        {
-            let refined = self.materialize_filter_page_for_raw_ids_with_policy(
-                &raw_ids,
-                page.with_projection(super::ast::FilterRecordProjection::HOT_INDEX_ONLY),
-                PageOrderPolicy::RefineSortChain,
-            );
-            return Ok(refined.into_iter().map(|r| r.seq_id).collect());
-        }
-        Ok(raw_ids)
+        self.select_sorted_page_raw_ids_for_expr(expr, candidates, page)
     }
 
     /// Evaluates `expr` and materializes `[offset .. offset + limit)` [`FilteredSeqRecordDto`]
-    /// records, activating `OR` Top-$K$ pushdown, `SortDomainBounds`, and post-selection tie
-    /// refinement (`INV-OR-TOPK-SURFACE-PARITY`).
+    /// records, activating `OR` Top-$K$ pushdown, `SortDomainBounds`, and `Exact` adjacent-bin
+    /// tie-band streaming sort (`INV-OR-TOPK-SURFACE-PARITY`, `INV-DSL-FLOAT-PRECISION-1`).
     pub(crate) fn materialize_filtered_seq_page_for_expr(
         self,
         expr: &FilterExpr,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
-        let sort_chain = page.effective_sort_chain();
         if page.limit == 0 {
             return Ok(Vec::new());
         }
-        if sort_chain.len() > 1 && sort_chain.requires_materialized_refinement() {
-            let opt = optimize_filter_expr_with_curated_sp(
-                expr,
-                self.reader().has_curated_signal_peptide(),
-            )
-            .expr;
-            let bm = self.eval_expr_with_candidates(&opt, self.universe_mask())?;
-            return self.materialize_filter_page_with_expr(&bm, page, Some(&opt));
-        }
-        let raw_ids = self.select_sorted_page_raw_ids_for_expr(expr, self.universe_mask(), page)?;
-        let order_policy = if sort_chain.requires_materialized_refinement() {
-            PageOrderPolicy::RefineSortChain
-        } else {
-            PageOrderPolicy::PreserveInputOrder
-        };
-        Ok(self.materialize_filter_page_for_raw_ids_with_policy(&raw_ids, page, order_policy))
+        let eval = self.with_float_precision(page.float_precision);
+        let raw_ids = eval.select_sorted_page_raw_ids_for_expr(expr, eval.universe_mask(), page)?;
+        Ok(eval.materialize_filter_page_for_raw_ids(&raw_ids, page))
     }
 
     fn collect_or_topk_biophys_selector(
@@ -1147,7 +1104,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         let mut ordered: Vec<OrTopKBranch<'_>> = branches
             .iter()
             .map(|b| {
-                let bounds = sort::SortDomainBounds::for_expr(Some(b), col_id);
+                let bounds =
+                    sort::SortDomainBounds::for_expr(Some(b), col_id, self.float_precision);
                 OrTopKBranch {
                     min_rank: sort::min_possible_unified_rank(col_id, dir, bounds),
                     sort_key: (b.max_cost_tier(), b.contains_prosite_motif(), 0),
@@ -1286,7 +1244,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         self.select_sorted_page_with_expr_output::<sort::RankedSeqIds>(bitmap, page, filter_expr)
     }
 
-    fn decode_exact_unified_rank_for_spec(
+    pub(in crate::dsl::eval) fn decode_exact_unified_rank_for_spec(
         &self,
         raw_id: u32,
         spec: sort::OverflowSortSpec,
@@ -1339,12 +1297,21 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                 }
             }
             sort::OverflowSortSpec::Cys
+            | sort::OverflowSortSpec::CysPct
+            | sort::OverflowSortSpec::ProPct
             | sort::OverflowSortSpec::A280
             | sort::OverflowSortSpec::Charge => {
                 let dto =
                     BiophysicsSummaryDto::from_polypeptide_with_sp_override(poly, sp_override);
+                let seq_len = u16::try_from(seq_scratch.len()).unwrap_or(u16::MAX);
                 match spec {
                     sort::OverflowSortSpec::Cys => dir.to_u16_primary(dto.cys_count),
+                    sort::OverflowSortSpec::CysPct => {
+                        dir.to_u16_primary(sort::exact_residue_pct_bp(dto.cys_count, seq_len))
+                    }
+                    sort::OverflowSortSpec::ProPct => {
+                        dir.to_u16_primary(sort::exact_residue_pct_bp(dto.pro_count, seq_len))
+                    }
                     sort::OverflowSortSpec::A280 => {
                         dir.to_u16_primary(pvault_core::biophysics::quantize_a280_x100(dto.a280))
                     }
@@ -1447,6 +1414,14 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             return Ok(O::Output::default());
         }
 
+        if !O::IS_RANKED && sort_chain.requires_exact_float_refinement(page.float_precision) {
+            let eval_exact = self.with_float_precision(page.float_precision);
+            let winners =
+                sort::select_exact_tie_band_multi_env(&[(eval_exact, bitmap, filter_expr)], page)?;
+            let raw_ids: Vec<u32> = winners.into_iter().map(|(_, raw_id)| raw_id).collect();
+            return Ok(O::from_seq_id_page(raw_ids, false));
+        }
+
         if sort_chain.len() > 1 {
             return O::select_multi_key(self, bitmap, page, take_count, filter_expr);
         }
@@ -1497,6 +1472,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                         superblocks,
                         filter_expr,
                         p3d: p3d_ctx,
+                        float_precision: page.float_precision,
                     },
                     bitmap,
                     sort,
@@ -1527,8 +1503,11 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         idx: usize,
     ) -> Option<u8> {
         match spec {
-            sort::OverflowSortSpec::Cys => {
+            sort::OverflowSortSpec::Cys | sort::OverflowSortSpec::CysPct => {
                 soa.column(BiophysicsColumnId::CysCount).get(idx).copied()
+            }
+            sort::OverflowSortSpec::ProPct => {
+                soa.column(BiophysicsColumnId::ProCount).get(idx).copied()
             }
             sort::OverflowSortSpec::LongestIdr => {
                 soa.column(BiophysicsColumnId::LongestIdr).get(idx).copied()
@@ -1651,109 +1630,6 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         candidates.sort_unstable();
     }
 
-    /// Hydrates Phase-2 unified `u32` ranks at key indices `start_key_idx..chain.len()` for every
-    /// exact-rank-only key (`.p3d` orders + `LongestIdr`, `TmHelices`, `CoiledCoils`) across a
-    /// bounded candidate band (`INV-DSL-MULTIKEY-OVERFLOW-4`, `INV-DSL-P3D-SORT-5`).
-    pub(crate) fn hydrate_exact_rank_only_tail_for_band(
-        &self,
-        chain: super::ast::FilterSortChain,
-        start_key_idx: usize,
-        candidates: &mut [sort::RankedMultiKeySeqId],
-    ) {
-        let keys = chain.as_slice();
-        if candidates.is_empty() || start_key_idx >= keys.len() {
-            return;
-        }
-        if keys[start_key_idx..].iter().any(|k| k.is_p3d_sort()) {
-            let p3d_opt = self.structure_vault();
-            let p3d_view_opt = p3d_opt.map(|p| p.index_view());
-            let p3d_ctx = p3d_opt.zip(p3d_view_opt.as_ref()).map(|(p3d, p3d_view)| {
-                let is_coindexed = self.is_coindexed_p3d();
-                let join_idx = if is_coindexed {
-                    None
-                } else {
-                    self.p3d_join_bitmaps()
-                };
-                sort::P3dSortContext {
-                    p3d,
-                    p3d_view,
-                    join_idx,
-                    is_coindexed,
-                }
-            });
-            sort::hydrate_p3d_ranks_for_band(p3d_ctx, chain, start_key_idx, candidates);
-        }
-
-        let has_discrete_tail = keys[start_key_idx..]
-            .iter()
-            .any(|&k| !k.is_p3d_sort() && sort::is_exact_rank_only_key(k));
-        if !has_discrete_tail {
-            return;
-        }
-        let reader = self.reader();
-        let view = reader.index_view();
-        let soa_opt = view.soa_biophys();
-        let mut cache = None;
-        let mut scratch = Vec::with_capacity(512);
-        for cand in candidates.iter_mut() {
-            let idx = cand.raw_seq_id as usize;
-            for (j, &key) in keys.iter().enumerate().skip(start_key_idx) {
-                if key.is_p3d_sort() || !sort::is_exact_rank_only_key(key) {
-                    continue;
-                }
-                let Some((spec, dir)) = sort::OverflowSortSpec::from_filter_sort_order(key) else {
-                    continue;
-                };
-                let Some(ref soa) = soa_opt else {
-                    cand.ranks[j] = self.decode_exact_unified_rank_for_spec(
-                        cand.raw_seq_id,
-                        spec,
-                        dir,
-                        &mut cache,
-                        &mut scratch,
-                    );
-                    continue;
-                };
-                let raw_u8 = match spec {
-                    sort::OverflowSortSpec::LongestIdr => {
-                        soa.column(BiophysicsColumnId::LongestIdr).get(idx).copied()
-                    }
-                    sort::OverflowSortSpec::TmHelices => soa
-                        .column(BiophysicsColumnId::Topology)
-                        .get(idx)
-                        .map(|&q| unpack_topology_tm(q)),
-                    sort::OverflowSortSpec::CoiledCoils => soa
-                        .column(BiophysicsColumnId::Topology)
-                        .get(idx)
-                        .map(|&q| pvault_core::types::unpack_topology_cc(q)),
-                    _ => None,
-                };
-                let Some(val) = raw_u8 else {
-                    cand.ranks[j] = u32::MAX;
-                    continue;
-                };
-                if spec.is_raw_u8_sentinel(val) {
-                    if let Some(ovf) = soa.overflow()
-                        && let Some(exact) =
-                            spec.lookup_unified_rank_from_overflow(&ovf, cand.raw_seq_id, dir)
-                    {
-                        cand.ranks[j] = exact;
-                    } else {
-                        cand.ranks[j] = self.decode_exact_unified_rank_for_spec(
-                            cand.raw_seq_id,
-                            spec,
-                            dir,
-                            &mut cache,
-                            &mut scratch,
-                        );
-                    }
-                } else {
-                    cand.ranks[j] = spec.lift_base_u8_to_unified_rank(val, dir);
-                }
-            }
-        }
-    }
-
     fn select_multi_key_sorted_page_raw_ids(
         &self,
         bitmap: &RoaringBitmap,
@@ -1761,35 +1637,9 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         take_count: usize,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<u32>> {
-        let sort_chain = page.effective_sort_chain();
-        let (mut band_cands, rel_start, prefix_len) =
+        let (band_cands, _, _) =
             self.select_multi_key_band_candidates(bitmap, page, take_count, filter_expr)?;
-        if !sort_chain.requires_materialized_refinement() || band_cands.is_empty() {
-            return Ok(band_cands.into_iter().map(|c| c.raw_seq_id).collect());
-        }
-        self.hydrate_exact_rank_only_tail_for_band(sort_chain, prefix_len, &mut band_cands);
-        let raw_ids: Vec<u32> = band_cands.iter().map(|c| c.raw_seq_id).collect();
-        let records = self.materialize_filter_page_for_raw_ids_with_policy(
-            &raw_ids,
-            page.with_projection(super::ast::FilterRecordProjection::HOT_INDEX_ONLY),
-            PageOrderPolicy::PreserveInputOrder,
-        );
-        let mut paired: Vec<([u32; super::ast::MAX_SORT_CHAIN_KEYS], FilteredSeqRecordDto)> =
-            band_cands
-                .into_iter()
-                .zip(records)
-                .map(|(c, r)| (c.ranks, r))
-                .collect();
-        paired.sort_by(|(ra, a), (rb, b)| {
-            compare_ranked_records_fields_only(sort_chain, ra, a, rb, b)
-                .then_with(|| a.seq_id.cmp(&b.seq_id))
-        });
-        Ok(paired
-            .into_iter()
-            .skip(rel_start)
-            .take(take_count)
-            .map(|(_, r)| r.seq_id)
-            .collect())
+        Ok(band_cands.into_iter().map(|c| c.raw_seq_id).collect())
     }
 
     fn select_multi_key_sorted_page_ranked_ids(
@@ -1854,6 +1704,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             superblocks,
             filter_expr,
             p3d: p3d_ctx,
+            float_precision: page.float_precision,
         };
         let mut selection = sort::select_multi_key_sorted_multi_ranked_page(
             ctx,
@@ -1878,15 +1729,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             if offset_usize >= end {
                 return Ok(Vec::new());
             }
-            let band_end = if sort_chain.requires_materialized_refinement() {
-                let max_ranks = selection.candidates[end - 1].ranks;
-                selection
-                    .candidates
-                    .partition_point(|c| c.ranks <= max_ranks)
-            } else {
-                end
-            };
-            return Ok(selection.candidates[offset_usize..band_end].to_vec());
+            return Ok(selection.candidates[offset_usize..end].to_vec());
         }
         Ok(selection.candidates)
     }
@@ -1934,6 +1777,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             superblocks,
             filter_expr,
             p3d: p3d_ctx,
+            float_precision: page.float_precision,
         };
         let mut selection = sort::select_multi_key_candidate_band(
             ctx,
@@ -1958,24 +1802,9 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             if offset_usize >= end {
                 return Ok((Vec::new(), 0, selection.prefix_len));
             }
-            if !sort_chain.requires_materialized_refinement() {
-                return Ok((
-                    selection.candidates[offset_usize..end].to_vec(),
-                    0,
-                    selection.prefix_len,
-                ));
-            }
-            let min_ranks = selection.candidates[offset_usize].ranks;
-            let max_ranks = selection.candidates[end - 1].ranks;
-            let band_start =
-                selection.candidates[..=offset_usize].partition_point(|c| c.ranks < min_ranks);
-            let band_end = selection
-                .candidates
-                .partition_point(|c| c.ranks <= max_ranks);
-            let rel_start = offset_usize - band_start;
             return Ok((
-                selection.candidates[band_start..band_end].to_vec(),
-                rel_start,
+                selection.candidates[offset_usize..end].to_vec(),
+                0,
                 selection.prefix_len,
             ));
         }
@@ -1987,7 +1816,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
     }
 
     #[inline]
-    fn resolve_cluster_sort_chain_aux(
+    pub(super) fn resolve_cluster_sort_chain_aux(
         &self,
         view: &pvault_storage::format::PinnedIndexView<'_>,
         bitmap: &RoaringBitmap,
@@ -2063,105 +1892,34 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
-        let sort_chain = page.effective_sort_chain();
-        if sort_chain.len() > 1 && sort_chain.requires_materialized_refinement() {
-            let total = bitmap.len();
-            if page.limit == 0 || page.offset >= total {
-                return Ok(Vec::new());
-            }
-            let available = total.saturating_sub(page.offset);
-            let take_count = usize::try_from(available.min(u64::from(page.limit))).unwrap_or(0);
-            if take_count == 0 {
-                return Ok(Vec::new());
-            }
-            let (mut band_cands, rel_start, prefix_len) =
-                self.select_multi_key_band_candidates(bitmap, page, take_count, filter_expr)?;
-            if band_cands.is_empty() {
-                return Ok(Vec::new());
-            }
-            self.hydrate_exact_rank_only_tail_for_band(sort_chain, prefix_len, &mut band_cands);
-            let raw_ids: Vec<u32> = band_cands.iter().map(|c| c.raw_seq_id).collect();
-            let records = self.materialize_filter_page_for_raw_ids_with_policy(
-                &raw_ids,
-                page,
-                PageOrderPolicy::PreserveInputOrder,
-            );
-            let mut paired: Vec<([u32; super::ast::MAX_SORT_CHAIN_KEYS], FilteredSeqRecordDto)> =
-                band_cands
-                    .into_iter()
-                    .zip(records)
-                    .map(|(c, r)| (c.ranks, r))
-                    .collect();
-            paired.sort_by(|(ra, a), (rb, b)| {
-                compare_ranked_records_fields_only(sort_chain, ra, a, rb, b)
-                    .then_with(|| a.seq_id.cmp(&b.seq_id))
-            });
-            return Ok(paired
-                .into_iter()
-                .skip(rel_start)
-                .take(take_count)
-                .map(|(_, r)| r)
-                .collect());
-        }
+        let eval = self.with_float_precision(page.float_precision);
         let selected_raw_ids =
-            self.select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)?;
-        let order_policy = if sort_chain.requires_materialized_refinement() {
-            PageOrderPolicy::RefineSortChain
-        } else {
-            PageOrderPolicy::PreserveInputOrder
-        };
-        Ok(self.materialize_filter_page_for_raw_ids_with_policy(
-            &selected_raw_ids,
-            page,
-            order_policy,
-        ))
+            eval.select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)?;
+        Ok(eval.materialize_filter_page_for_raw_ids(&selected_raw_ids, page))
     }
 
-    /// Materializes sequence records for a pre-selected slice of `selected_raw_ids`,
-    /// refining exact `f32` biophysical sort order when required (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+    /// Materializes sequence records for a pre-selected slice of `selected_raw_ids`, strictly
+    /// preserving caller-supplied page ordering without page-local reshuffling
+    /// (`INV-FED-SORT-KEY-THEN-MATERIALIZE`, `INV-DSL-FLOAT-PRECISION-1`).
     #[must_use]
     pub(crate) fn materialize_filter_page_for_raw_ids(
         self,
         selected_raw_ids: &[u32],
         page: FilterPageRequest,
     ) -> Vec<FilteredSeqRecordDto> {
-        let sort_chain = page.effective_sort_chain();
-        let has_exact_rank_only = sort_chain
-            .as_slice()
-            .iter()
-            .copied()
-            .any(sort::is_exact_rank_only_key);
-        let order_policy = if !has_exact_rank_only
-            && (sort_chain.len() > 1 || sort_chain.requires_materialized_refinement())
-        {
-            PageOrderPolicy::RefineSortChain
-        } else {
-            PageOrderPolicy::PreserveInputOrder
-        };
-        self.materialize_filter_page_for_raw_ids_with_policy(selected_raw_ids, page, order_policy)
-    }
-
-    #[must_use]
-    pub(crate) fn materialize_filter_page_for_raw_ids_with_policy(
-        self,
-        selected_raw_ids: &[u32],
-        page: FilterPageRequest,
-        order_policy: PageOrderPolicy,
-    ) -> Vec<FilteredSeqRecordDto> {
         if selected_raw_ids.is_empty() {
             return Vec::new();
         }
-        let sort_chain = page.effective_sort_chain();
         let mode = PageMaterializationMode {
             include_description: page.projection.includes_description(),
-            need_exact_biophysics: sort_chain.requires_materialized_refinement()
+            need_exact_biophysics: page.float_precision.is_exact()
                 || page.projection.requires_exact_biophysics()
                 || self.reader().soa_biophys().is_none(),
         };
         if mode.include_description || mode.need_exact_biophysics {
             self.prefetch_filter_page_pvpack_extents(selected_raw_ids, mode);
         }
-        let mut records = if selected_raw_ids.len() >= 8 {
+        if selected_raw_ids.len() >= 8 {
             let chunk_len = selected_raw_ids
                 .len()
                 .div_ceil(rayon::current_num_threads().max(1))
@@ -2172,11 +1930,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                 .collect()
         } else {
             self.materialize_filter_page_chunk(selected_raw_ids, mode)
-        };
-        if order_policy == PageOrderPolicy::RefineSortChain && records.len() > 1 {
-            records.sort_by(|a, b| sort_chain.compare_records(a, b));
         }
-        records
     }
 
     fn prefetch_filter_page_pvpack_extents(&self, raw_ids: &[u32], mode: PageMaterializationMode) {
@@ -2282,9 +2036,10 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                         entry.seq_len,
                         view.clusters().seq_offsets(),
                     )
-                    && dto.tm_helices < TOPOLOGY_TM_SENTINEL
-                    && dto.coiled_coils < TOPOLOGY_CC_SENTINEL
-                    && dto.longest_idr < TOPOLOGY_IDR_SENTINEL
+                    && (soa.overflow().is_some()
+                        || (dto.tm_helices < TOPOLOGY_TM_SENTINEL
+                            && dto.coiled_coils < TOPOLOGY_CC_SENTINEL
+                            && dto.longest_idr < u16::from(TOPOLOGY_IDR_SENTINEL)))
                 {
                     dto.with_sp_provenance(sp_prov)
                 } else {

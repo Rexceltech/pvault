@@ -307,10 +307,10 @@ pub struct QueryResourceConfig {
     pub query_task_target_residues: SourcedValue<ItemCountCeiling>,
     /// Minimum Rayon grain size for multimer paired row decode (`multimer_decode_min_grain`).
     pub multimer_decode_min_grain: SourcedValue<ItemCountCeiling>,
-    /// Maximum total candidate sequences for interactive Pass 3A exact PROSITE/ELM motif evaluation (`max_exact_motif_candidates`, `PVAULT_MAX_EXACT_MOTIF_CANDIDATES`).
-    pub max_exact_motif_candidates: SourcedValue<ItemCountCeiling>,
-    /// Maximum multi-member delta candidate sequences for interactive Pass 3A exact PROSITE/ELM motif evaluation (`max_exact_motif_delta_candidates`, `PVAULT_MAX_EXACT_MOTIF_DELTA_CANDIDATES`).
-    pub max_exact_motif_delta_candidates: SourcedValue<ItemCountCeiling>,
+    /// Maximum total candidate sequences for interactive Pass 3A exact `.pvpack` motif, continuous-float, or tie-band evaluation (`max_exact_scan_candidates`, `PVAULT_MAX_EXACT_SCAN_CANDIDATES`).
+    pub max_exact_scan_candidates: SourcedValue<ItemCountCeiling>,
+    /// Maximum multi-member delta candidate sequences for interactive Pass 3A exact `.pvpack` motif, continuous-float, or tie-band evaluation (`max_exact_delta_candidates`, `PVAULT_MAX_EXACT_DELTA_CANDIDATES`).
+    pub max_exact_delta_candidates: SourcedValue<ItemCountCeiling>,
     /// Maximum surviving 128-sequence `HeaderPage`s to decompress during interactive description scans (`max_description_scan_pages`, `PVAULT_MAX_DESCRIPTION_SCAN_PAGES`).
     pub max_description_scan_pages: SourcedValue<ItemCountCeiling>,
     /// Maximum surviving 128-entry accession buckets to decompress during interactive `accession ~=` / `family ~=` substring scans (`max_accession_scan_buckets`, `PVAULT_MAX_ACCESSION_SCAN_BUCKETS`).
@@ -342,15 +342,14 @@ impl QueryResourceConfig {
             ItemCountCeiling::new_const(1),
             ItemCountCeiling::new_const(512),
         );
-        self.max_exact_motif_candidates.value = self.max_exact_motif_candidates.value.clamp_items(
+        self.max_exact_scan_candidates.value = self.max_exact_scan_candidates.value.clamp_items(
             ItemCountCeiling::new_const(1_024),
             ItemCountCeiling::new_const(1_073_741_824),
         );
-        self.max_exact_motif_delta_candidates.value =
-            self.max_exact_motif_delta_candidates.value.clamp_items(
-                ItemCountCeiling::new_const(256),
-                ItemCountCeiling::new_const(268_435_456),
-            );
+        self.max_exact_delta_candidates.value = self.max_exact_delta_candidates.value.clamp_items(
+            ItemCountCeiling::new_const(256),
+            ItemCountCeiling::new_const(268_435_456),
+        );
         self.max_description_scan_pages.value = self.max_description_scan_pages.value.clamp_items(
             ItemCountCeiling::new_const(64),
             ItemCountCeiling::new_const(67_108_864),
@@ -558,10 +557,10 @@ impl PvaultResourceConfig {
                 multimer_decode_min_grain: SourcedValue::hardware_default(
                     ItemCountCeiling::new_const(8),
                 ),
-                max_exact_motif_candidates: SourcedValue::hardware_default(
+                max_exact_scan_candidates: SourcedValue::hardware_default(
                     ItemCountCeiling::new_const(67_108_864),
                 ),
-                max_exact_motif_delta_candidates: SourcedValue::hardware_default(
+                max_exact_delta_candidates: SourcedValue::hardware_default(
                     ItemCountCeiling::new_const(2_097_152),
                 ),
                 max_description_scan_pages: SourcedValue::hardware_default(
@@ -651,8 +650,8 @@ struct ThreadQueryBudgetState {
     depth: u32,
     description_pages: u64,
     accession_buckets: u64,
-    motif_candidates: u64,
-    motif_delta_candidates: u64,
+    exact_scan_candidates: u64,
+    exact_delta_candidates: u64,
 }
 
 std::thread_local! {
@@ -661,8 +660,8 @@ std::thread_local! {
             depth: 0,
             description_pages: 0,
             accession_buckets: 0,
-            motif_candidates: 0,
-            motif_delta_candidates: 0,
+            exact_scan_candidates: 0,
+            exact_delta_candidates: 0,
         })
     };
 }
@@ -671,7 +670,7 @@ std::thread_local! {
 ///
 /// Prevents a single query with multiple `OR` / `AND` clauses from multiplying per-call
 /// scan budgets (`max_description_scan_pages`, `max_accession_scan_buckets`,
-/// `max_exact_motif_candidates`, `max_exact_motif_delta_candidates`) across branches.
+/// `max_exact_scan_candidates`, `max_exact_delta_candidates`) across branches.
 #[derive(Debug)]
 pub struct QueryBudgetScope;
 
@@ -751,16 +750,16 @@ impl QueryBudgetScope {
     /// and returns `(effective_total_cands, effective_delta_cands)`.
     #[inline]
     #[must_use]
-    pub fn accumulate_motif_candidates(total_cands: u64, delta_cands: u64) -> (u64, u64) {
+    pub fn accumulate_exact_scan_candidates(total_cands: u64, delta_cands: u64) -> (u64, u64) {
         THREAD_QUERY_BUDGET.with(|cell| {
             let mut st = cell.get();
             if st.depth == 0 {
                 return (total_cands, delta_cands);
             }
-            st.motif_candidates = st.motif_candidates.saturating_add(total_cands);
-            st.motif_delta_candidates = st.motif_delta_candidates.saturating_add(delta_cands);
+            st.exact_scan_candidates = st.exact_scan_candidates.saturating_add(total_cands);
+            st.exact_delta_candidates = st.exact_delta_candidates.saturating_add(delta_cands);
             cell.set(st);
-            (st.motif_candidates, st.motif_delta_candidates)
+            (st.exact_scan_candidates, st.exact_delta_candidates)
         })
     }
 }

@@ -83,38 +83,8 @@ impl ExactF32Interval {
     }
 
     #[inline]
-    pub(crate) const fn for_biophys_metric(
-        metric: pvault_core::biophysics::BiophysicsMetric,
-    ) -> Self {
-        use pvault_core::biophysics::BiophysicsMetric as Bm;
-        let (lo, hi) = match metric {
-            Bm::IsoelectricPoint => (0.0, 14.0),
-            Bm::Gravy | Bm::MaxHydropathyWindow19 => (-4.5, 4.5),
-            Bm::NetChargePh74 => (-65_536.0, 65_536.0),
-            Bm::CysPct | Bm::ProPct | Bm::AromaticPct => (0.0, 100.0),
-            Bm::ShannonEntropyBits => (0.0, 4.322),
-            Bm::AliphaticIndex => (0.0, 390.0),
-            Bm::Uv280Extinction => (0.0, 30.0),
-            Bm::FractionChargedResidues => (0.0, 1.0),
-            Bm::MolecularWeightDa => (0.0, 12_500_000.0),
-            Bm::CysCount | Bm::ProCount | Bm::TrpTyrCount | Bm::LongestIdr => (0.0, 65_535.0),
-            Bm::Topology => (0.0, 255.0),
-        };
-        Self::full(lo, hi)
-    }
-
-    #[inline]
     pub(crate) fn strictly_below(self, min_val: f32) -> bool {
         self.empty || self.hi < min_val || (self.hi <= min_val && !self.hi_incl)
-    }
-
-    #[inline]
-    pub(crate) fn finite_width(self) -> Option<f32> {
-        if self.empty || !self.lo.is_finite() || !self.hi.is_finite() || self.hi < self.lo {
-            None
-        } else {
-            Some(self.hi - self.lo)
-        }
     }
 
     #[inline]

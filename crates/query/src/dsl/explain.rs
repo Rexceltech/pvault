@@ -14,9 +14,9 @@ use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use serde::{Deserialize, Serialize};
 
 use super::ast::{
-    CompOp, ConformationFilter, FieldPredicate, FilterExpr, FilterHistogramPolicy,
-    FilterPageRequest, FilterSortOrder, MAX_SORT_WINDOW, MetadataFilterSpec, NumericPredicate,
-    PredicatePolarity, StringMatchPredicate,
+    CompOp, ConformationFilter, FieldPredicate, FilterExpr, FilterFloatPrecision,
+    FilterHistogramPolicy, FilterPageRequest, FilterSortOrder, MAX_SORT_WINDOW, MetadataFilterSpec,
+    NumericPredicate, PredicatePolarity, StringMatchPredicate,
 };
 use super::eval::fused::P3dPassSchedule;
 use super::eval::fused::plan::{
@@ -29,7 +29,7 @@ use super::eval::{
     DslEval, DslVaultEnv, SelectivityContext, est_branch_selectivity_permille_with_ctx,
     or_branch_sort_key_with_ctx, or_eval_order_for_branches,
 };
-use super::optimizer::{optimize_filter_expr, optimize_filter_expr_with_curated_sp};
+use super::optimizer::{OptimizerConfig, optimize_filter_expr_with_config};
 
 /// Closed top-level execution strategy selected for a `WHERE` expression (`Option<T>` is 1 byte).
 #[repr(u8)]
@@ -205,6 +205,8 @@ pub struct ExplainSortPlanDto {
 pub struct QueryExplainPlanDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
+    #[serde(default)]
+    pub float_precision: FilterFloatPrecision,
     pub num_seqs: u64,
     pub num_clusters: u64,
     pub p3d_num_chains: u64,
@@ -254,8 +256,11 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
         .filter(|s| !s.is_empty())
         .map_or_else(|| format_filter_expr(&spec.expr), str::to_owned);
 
-    let opt_plan =
-        optimize_filter_expr_with_curated_sp(&spec.expr, reader.has_curated_signal_peptide());
+    let float_precision = spec.float_precision();
+    let opt_plan = optimize_filter_expr_with_config(
+        &spec.expr,
+        OptimizerConfig::for_vault(reader.has_curated_signal_peptide(), float_precision),
+    );
     let optimized_where = format_filter_expr(&opt_plan.expr);
     let inferred_len_bounds = opt_plan.inferred_len_bounds.map(|iv| [iv.min(), iv.max()]);
 
@@ -272,6 +277,7 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     if opt_plan.short_circuited_empty || matches!(opt_plan.expr, FilterExpr::Empty) {
         return QueryExplainPlanDto {
             vault: vault_label.map(str::to_owned),
+            float_precision,
             num_seqs,
             num_clusters,
             p3d_num_chains,
@@ -297,6 +303,7 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
 
     QueryExplainPlanDto {
         vault: vault_label.map(str::to_owned),
+        float_precision,
         num_seqs,
         num_clusters,
         p3d_num_chains,
@@ -341,7 +348,11 @@ pub fn build_p3d_chain_explain_plan(
         .filter(|s| !s.is_empty())
         .map_or_else(|| format_filter_expr(&spec.expr), str::to_owned);
 
-    let opt_plan = optimize_filter_expr(&spec.expr);
+    let float_precision = spec.float_precision();
+    let opt_plan = optimize_filter_expr_with_config(
+        &spec.expr,
+        OptimizerConfig::for_p3d_chain(float_precision),
+    );
     let optimized_where = format_filter_expr(&opt_plan.expr);
     let inferred_len_bounds = opt_plan.inferred_len_bounds.map(|iv| [iv.min(), iv.max()]);
     let sort_plan = build_sort_plan(
@@ -360,6 +371,7 @@ pub fn build_p3d_chain_explain_plan(
     {
         return QueryExplainPlanDto {
             vault: Some("structures".to_owned()),
+            float_precision,
             num_seqs: p3d_num_chains,
             num_clusters: 0,
             p3d_num_chains,
@@ -406,6 +418,7 @@ pub fn build_p3d_chain_explain_plan(
 
     QueryExplainPlanDto {
         vault: Some("structures".to_owned()),
+        float_precision,
         num_seqs: p3d_num_chains,
         num_clusters: 0,
         p3d_num_chains,
@@ -935,6 +948,10 @@ const fn is_overflow_capped_sort(sort: FilterSortOrder) -> bool {
         sort,
         FilterSortOrder::CysCountAsc
             | FilterSortOrder::CysCountDesc
+            | FilterSortOrder::CysPctAsc
+            | FilterSortOrder::CysPctDesc
+            | FilterSortOrder::ProPctAsc
+            | FilterSortOrder::ProPctDesc
             | FilterSortOrder::LongestIdrAsc
             | FilterSortOrder::LongestIdrDesc
             | FilterSortOrder::A280Asc
@@ -960,7 +977,7 @@ fn build_sort_plan(
     }
     let col_opt = biophys_column_for_sort(primary);
     let tightened_sort_bounds = col_opt.map(|(col_id, _)| {
-        let bounds = SortDomainBounds::for_expr(Some(opt_expr), col_id);
+        let bounds = SortDomainBounds::for_expr(Some(opt_expr), col_id, page.float_precision);
         format!("raw_u8[{}..={}]", bounds.min_raw_u8, bounds.max_raw_u8)
     });
     let window = page.offset.saturating_add(u64::from(page.limit));
@@ -969,6 +986,7 @@ fn build_sort_plan(
         && page.histograms == FilterHistogramPolicy::SkipHistograms
         && caps.has_soa_biophys
         && !legacy_capped_bypass
+        && !sort_chain.requires_exact_float_refinement(page.float_precision)
         && matches!(opt_expr, FilterExpr::Or(_))
         && sort_chain.len() <= 1
         && col_opt.is_some()
@@ -1108,6 +1126,14 @@ fn format_string_pred(field: &str, sp: &StringMatchPredicate) -> String {
                 String::new()
             };
             format!("{field} {prefix}IN ({}{extra})", preview.join(", "))
+        }
+        StringMatchPredicate::AnyNonEmpty { polarity } => {
+            let op = if matches!(polarity, PredicatePolarity::Negated) {
+                "!="
+            } else {
+                "="
+            };
+            format!("{field} {op} '*'")
         }
     }
 }

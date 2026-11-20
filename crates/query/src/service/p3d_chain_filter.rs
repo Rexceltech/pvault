@@ -8,8 +8,12 @@
 
 use crate::dsl::eval::p3d_bridge::P3dPredicateSplit;
 use crate::dsl::{
-    ArchPattern, ConstellationSpec, FieldPredicate, FilterExpr, MAX_3D_CONSTELLATION_CANDIDATES,
-    NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    ArchPattern, ConstellationSpec, FieldPredicate, FilterExpr, FilterFloatPrecision,
+    MAX_3D_CONSTELLATION_CANDIDATES, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+};
+use crate::service::discovery::federated_filter::{
+    RewritePolarity, expr_contains_domain_arch, rewrite_expr_for_unannotated_domain_arch,
+    vault_supports_domain_arch,
 };
 use crate::service::{ConformationFilter, VaultService};
 use pvault_core::types::{P3dChainId, PolymerGapRun, Residue, SeqId, VaultEntityKind};
@@ -27,6 +31,7 @@ struct P3dChainEvalCtx<'a, S: VaultStorage> {
     relational_services: Vec<&'a VaultService<S>>,
     fallback_pvtax: Option<&'a TaxPvtaxView>,
     u_p3d: RoaringBitmap,
+    float_precision: FilterFloatPrecision,
 }
 
 /// Projects a `.pvault` `SeqId` bitmap from `svc` into `.p3d` `P3dChainId`s across all
@@ -216,11 +221,23 @@ pub fn resolve_joined_accession_for_chain<S: VaultStorage>(
     None
 }
 
-/// Evaluates an un-inverted [`FilterExpr`] over the `.p3d` chain universe $U_{\text{p3d}}$ (`0..num_chains`).
+/// Evaluates an un-inverted [`FilterExpr`] over the `.p3d` chain universe $U_{\text{p3d}}$ (`0..num_chains`)
+/// using [`FilterFloatPrecision::Quantized`].
 pub fn eval_p3d_chain_filter_expr<S: VaultStorage>(
     p3d: &Arc<StructureVaultReader<LocalP3dMmapStorage>>,
     services: &[&VaultService<S>],
     expr: &FilterExpr,
+) -> anyhow::Result<RoaringBitmap> {
+    eval_p3d_chain_filter_expr_with_precision(p3d, services, expr, FilterFloatPrecision::Quantized)
+}
+
+/// Evaluates an un-inverted [`FilterExpr`] over the `.p3d` chain universe $U_{\text{p3d}}$ (`0..num_chains`)
+/// under an explicit [`FilterFloatPrecision`] (`Quantized` or `Exact`, `INV-DSL-FLOAT-PRECISION-1`).
+pub fn eval_p3d_chain_filter_expr_with_precision<S: VaultStorage>(
+    p3d: &Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    services: &[&VaultService<S>],
+    expr: &FilterExpr,
+    float_precision: FilterFloatPrecision,
 ) -> anyhow::Result<RoaringBitmap> {
     let num_chains = u32::try_from(p3d.index_view().header().num_chains).unwrap_or(0);
     let mut u_p3d = RoaringBitmap::new();
@@ -249,6 +266,7 @@ pub fn eval_p3d_chain_filter_expr<S: VaultStorage>(
         relational_services,
         fallback_pvtax,
         u_p3d,
+        float_precision,
     };
     let scope = ctx.u_p3d.clone();
     eval_chain_expr(&ctx, expr, &scope)
@@ -356,6 +374,7 @@ fn eval_clusters_of_in_chain_space<S: VaultStorage>(
     // ensuring 1D-only seeds are never dropped before cluster expansion.
     let has_clade = expr_contains_clade(inner);
     let has_any_tax = ctx.p3d.metadata().taxonomy().is_some() || ctx.fallback_pvtax.is_some();
+    let rewritten_arch = prepare_p3d_relational_arch_rewrite(ctx, inner)?;
     for (svc, closure_seqs) in svc_closures {
         let acc_svc = svc.eval_has_3d_filter(None, ConformationFilter::With3dEnsemble);
         let unlinked_seqs = &closure_seqs - &acc_svc;
@@ -365,7 +384,12 @@ fn eval_clusters_of_in_chain_space<S: VaultStorage>(
         if has_clade && svc.reader().metadata().taxonomy().is_none() && has_any_tax {
             continue;
         }
-        let unlinked_seeds = svc.eval_expr_with_candidates(inner, Some(&unlinked_seqs))?;
+        let eff_expr = select_relational_expr_for_svc(svc, inner, rewritten_arch.as_ref());
+        let unlinked_seeds = svc.eval_expr_with_candidates_and_precision(
+            eff_expr,
+            Some(&unlinked_seqs),
+            ctx.float_precision,
+        )?;
         if !unlinked_seeds.is_empty() {
             let cluster_seqs = svc.expand_bitmap_to_clusters(&unlinked_seeds);
             expanded |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &cluster_seqs);
@@ -373,6 +397,42 @@ fn eval_clusters_of_in_chain_space<S: VaultStorage>(
     }
 
     Ok(&expanded & scope)
+}
+
+fn prepare_p3d_relational_arch_rewrite<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    expr: &FilterExpr,
+) -> anyhow::Result<Option<FilterExpr>> {
+    if !expr_contains_domain_arch(expr) {
+        return Ok(None);
+    }
+    let any_supports = ctx
+        .relational_services
+        .iter()
+        .any(|svc| vault_supports_domain_arch(svc));
+    if !any_supports {
+        anyhow::bail!(
+            "Cannot evaluate domain architecture filter on FROM structures: none of the attached vaults have a companion .pdom domain sidecar or Pfam family index."
+        );
+    }
+    Ok(Some(rewrite_expr_for_unannotated_domain_arch(
+        expr,
+        RewritePolarity::Positive,
+    )))
+}
+
+#[inline]
+fn select_relational_expr_for_svc<'a, S: VaultStorage>(
+    svc: &VaultService<S>,
+    orig: &'a FilterExpr,
+    rewritten_for_unannotated: Option<&'a FilterExpr>,
+) -> &'a FilterExpr {
+    if let Some(rewritten) = rewritten_for_unannotated
+        && !vault_supports_domain_arch(svc)
+    {
+        return rewritten;
+    }
+    orig
 }
 
 fn eval_protein_scope_in_chain_space<S: VaultStorage>(
@@ -385,6 +445,7 @@ fn eval_protein_scope_in_chain_space<S: VaultStorage>(
     }
     let has_clade = expr_contains_clade(inner);
     let has_any_tax = ctx.p3d.metadata().taxonomy().is_some() || ctx.fallback_pvtax.is_some();
+    let rewritten_arch = prepare_p3d_relational_arch_rewrite(ctx, inner)?;
     let mut out = RoaringBitmap::new();
     for &svc in &ctx.relational_services {
         let svc_cands = project_chain_scope_to_service_seqs(ctx, svc, scope);
@@ -394,7 +455,12 @@ fn eval_protein_scope_in_chain_space<S: VaultStorage>(
         if has_clade && svc.reader().metadata().taxonomy().is_none() && has_any_tax {
             continue;
         }
-        let seq_bm = svc.eval_expr_with_candidates(inner, Some(&svc_cands))?;
+        let eff_expr = select_relational_expr_for_svc(svc, inner, rewritten_arch.as_ref());
+        let seq_bm = svc.eval_expr_with_candidates_and_precision(
+            eff_expr,
+            Some(&svc_cands),
+            ctx.float_precision,
+        )?;
         out |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &seq_bm);
     }
     Ok(&out & scope)
@@ -635,21 +701,44 @@ fn eval_relational_only_pred<S: VaultStorage>(
     is_negated: bool,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
+    let is_arch = matches!(pos_pred, FieldPredicate::DomainArch(_));
     if ctx.relational_services.is_empty() {
+        if is_arch {
+            anyhow::bail!(
+                "Cannot evaluate domain architecture filter on FROM structures: none of the attached vaults have a companion .pdom domain sidecar or Pfam family index."
+            );
+        }
         return Ok(if is_negated {
             scope.clone()
         } else {
             RoaringBitmap::new()
         });
     }
+    if is_arch
+        && !ctx
+            .relational_services
+            .iter()
+            .any(|svc| vault_supports_domain_arch(svc))
+    {
+        anyhow::bail!(
+            "Cannot evaluate domain architecture filter on FROM structures: none of the attached vaults have a companion .pdom domain sidecar or Pfam family index."
+        );
+    }
     let pos_expr = FilterExpr::Pred(pos_pred);
     let mut pos_chains = RoaringBitmap::new();
     for &svc in &ctx.relational_services {
+        if is_arch && !vault_supports_domain_arch(svc) {
+            continue;
+        }
         let svc_cands = project_chain_scope_to_service_seqs(ctx, svc, scope);
         if svc_cands.is_empty() {
             continue;
         }
-        let seq_bm = svc.eval_expr_with_candidates(&pos_expr, Some(&svc_cands))?;
+        let seq_bm = svc.eval_expr_with_candidates_and_precision(
+            &pos_expr,
+            Some(&svc_cands),
+            ctx.float_precision,
+        )?;
         pos_chains |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &seq_bm);
     }
     Ok(apply_chain_polarity(scope, pos_chains, is_negated))
@@ -666,14 +755,17 @@ fn eval_dual_source_pred<S: VaultStorage>(
     let p1d_scope = Some(scope);
     let is_tax_bound = matches!(pos_pred, FieldPredicate::TaxId(_));
     let pos_expr = FilterExpr::Pred(pos_pred);
-    let mut pos_chains = ctx
-        .coindexed_svc
-        .eval_expr_with_candidates(&pos_expr, p1d_scope)?;
+    let mut pos_chains = ctx.coindexed_svc.eval_expr_with_candidates_and_precision(
+        &pos_expr,
+        p1d_scope,
+        ctx.float_precision,
+    )?;
     if let FilterExpr::Pred(FieldPredicate::Accession(ref sp)) = pos_expr {
         // Also probe `.p3d` `secondary_accession` (`ExplicitFamilyNames` in `.p3d.p1d`).
-        pos_chains |= ctx.coindexed_svc.eval_expr_with_candidates(
+        pos_chains |= ctx.coindexed_svc.eval_expr_with_candidates_and_precision(
             &FilterExpr::Pred(FieldPredicate::FamilyName(sp.clone())),
             p1d_scope,
+            ctx.float_precision,
         )?;
     } else if let FilterExpr::Pred(FieldPredicate::Species(ref sp)) = pos_expr {
         pos_chains |= eval_secondary_accession_species(ctx.p3d, sp, p1d_scope);
@@ -684,7 +776,11 @@ fn eval_dual_source_pred<S: VaultStorage>(
         if svc_cands.is_empty() {
             continue;
         }
-        let seq_bm = svc.eval_expr_with_candidates(&pos_expr, Some(&svc_cands))?;
+        let seq_bm = svc.eval_expr_with_candidates_and_precision(
+            &pos_expr,
+            Some(&svc_cands),
+            ctx.float_precision,
+        )?;
         let mut proj = project_service_seq_bitmap_to_chains(svc, ctx.p3d, &seq_bm);
         if is_tax_bound {
             proj.retain(|raw_cid| {
@@ -1085,9 +1181,13 @@ fn eval_chain_pred<S: VaultStorage>(
         | FieldPredicate::HasIntactNTerm(_)
         | FieldPredicate::HasIntactCTerm(_)
         | FieldPredicate::TerminalBiophysics(_)
-        | FieldPredicate::PrositeMotif { .. } => ctx
-            .coindexed_svc
-            .eval_expr_with_candidates(&FilterExpr::Pred(pred.clone()), Some(scope)),
+        | FieldPredicate::PrositeMotif { .. } => {
+            ctx.coindexed_svc.eval_expr_with_candidates_and_precision(
+                &FilterExpr::Pred(pred.clone()),
+                Some(scope),
+                ctx.float_precision,
+            )
+        }
         FieldPredicate::Accession(sp) => eval_str_dual(ctx, sp, FieldPredicate::Accession, scope),
         FieldPredicate::Species(sp) => eval_str_dual(ctx, sp, FieldPredicate::Species, scope),
         FieldPredicate::Description(sp) => {

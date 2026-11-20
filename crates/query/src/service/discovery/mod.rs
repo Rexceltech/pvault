@@ -2,7 +2,7 @@
 //! (`pvault_query::service::discovery`).
 
 mod federated;
-mod federated_filter;
+pub(crate) mod federated_filter;
 
 pub use federated::{
     CrossVaultDedupSet, federated_lookup, federated_resolve_domain_architecture,
@@ -347,7 +347,7 @@ impl<S: VaultStorage> VaultService<S> {
         let hits_bm = match mode {
             PrositeScanMode::CentroidFast => self
                 .reader
-                .scan_centroids_prosite(&compiled, candidate_bm.as_ref()),
+                .scan_centroid_seq_ids_prosite(&compiled, candidate_bm.as_ref()),
             PrositeScanMode::DeepClusterMembers => {
                 let motif_preds = [(&compiled, crate::dsl::PredicatePolarity::Positive)];
                 let compiled_biophys =

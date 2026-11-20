@@ -6,9 +6,7 @@ use std::cmp::Ordering;
 use std::sync::{Arc, LazyLock};
 
 use proptest::prelude::*;
-use pvault_core::biophysics::{
-    BiophysicsSummaryDto, longest_idr_seg20, member_mw_deca_da, member_pro_pct_q,
-};
+use pvault_core::biophysics::{BiophysicsSummaryDto, longest_idr_seg20, member_mw_deca_da};
 use pvault_core::types::{
     BiophysicsColumnId, P3dChainId, PolypeptideSlice, SeqId, StructureSource, unpack_topology_cc,
     unpack_topology_tm,
@@ -24,8 +22,8 @@ use roaring::RoaringBitmap;
 use tempfile::TempDir;
 
 use crate::dsl::{
-    FieldPredicate, FilterBiophysicsMode, FilterExpr, FilterPageRequest, FilterRecordProjection,
-    FilterSortChain, FilterSortOrder, MetadataFilterSpec,
+    FieldPredicate, FilterBiophysicsMode, FilterExpr, FilterFloatPrecision, FilterPageRequest,
+    FilterRecordProjection, FilterSortChain, FilterSortOrder, MetadataFilterSpec,
 };
 use crate::service::{
     VaultService, federated_export_filtered_fasta, federated_filter_metadata_with_summary,
@@ -51,9 +49,6 @@ struct SortOracleRow {
     ai_q: u8,
     entropy_q: u8,
     a280_q: u8,
-    cys_q: u8,
-    pro_q: u8,
-    cys_pct_q: u8,
     aromatic_pct_q: u8,
     fcr_q: u8,
     p3d_best_plddt: Option<u8>,
@@ -197,9 +192,6 @@ fn extract_sort_rows(
             ai_q: soa.column(BiophysicsColumnId::AliphaticIndex)[idx],
             entropy_q: soa.column(BiophysicsColumnId::ShannonEntropyBits)[idx],
             a280_q: soa.column(BiophysicsColumnId::Uv280Extinction)[idx],
-            cys_q: soa.column(BiophysicsColumnId::CysCount)[idx],
-            pro_q: soa.column(BiophysicsColumnId::ProCount)[idx],
-            cys_pct_q: soa.column(BiophysicsColumnId::CysPct)[idx],
             aromatic_pct_q: soa.column(BiophysicsColumnId::AromaticPct)[idx],
             fcr_q: soa.column(BiophysicsColumnId::FractionChargedResidues)[idx],
             p3d_best_plddt: p3d_best.plddt,
@@ -262,7 +254,7 @@ impl SortOracleFixture {
 static SORT_ORACLE_FIXTURE: LazyLock<SortOracleFixture> = LazyLock::new(SortOracleFixture::build);
 
 fn is_exact_phase1_order(sort: FilterSortOrder) -> bool {
-    !sort.requires_materialized_refinement()
+    !sort.is_quantized_continuous_float()
         || matches!(
             sort,
             FilterSortOrder::CysCountAsc | FilterSortOrder::CysCountDesc
@@ -324,26 +316,13 @@ fn phase1_unified_a280_x100(r: &SortOracleRow) -> u32 {
     }
 }
 
-fn phase1_unified_pct_q(r: &SortOracleRow, is_pro: bool) -> u8 {
-    let (raw_count_q, exact_count, fallback_q) = if is_pro {
-        (
-            r.pro_q,
-            r.exact_biophys.pro_count,
-            member_pro_pct_q(r.pro_q, r.seq_len),
-        )
+fn phase1_unified_pct_bp(r: &SortOracleRow, is_pro: bool) -> u16 {
+    let exact_count = if is_pro {
+        r.exact_biophys.pro_count
     } else {
-        (r.cys_q, r.exact_biophys.cys_count, r.cys_pct_q)
+        r.exact_biophys.cys_count
     };
-    if r.has_pvovf1 && raw_count_q == u8::MAX && r.seq_len > 0 {
-        let pct = (f64::from(exact_count) * 100.0) / f64::from(r.seq_len);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped percentage * 2 fits in 0..=200 u8"
-        )]
-        return (pct * 2.0).round().clamp(0.0, 200.0) as u8;
-    }
-    fallback_q
+    crate::dsl::eval::sort::exact_residue_pct_bp(exact_count, r.seq_len)
 }
 
 fn cmp_phase1_field(a: &SortOracleRow, b: &SortOracleRow, sort: FilterSortOrder) -> Ordering {
@@ -389,16 +368,16 @@ fn cmp_phase1_field(a: &SortOracleRow, b: &SortOracleRow, sort: FilterSortOrder)
         FilterSortOrder::A280Asc => phase1_unified_a280_x100(a).cmp(&phase1_unified_a280_x100(b)),
         FilterSortOrder::A280Desc => phase1_unified_a280_x100(b).cmp(&phase1_unified_a280_x100(a)),
         FilterSortOrder::ProPctAsc => {
-            phase1_unified_pct_q(a, true).cmp(&phase1_unified_pct_q(b, true))
+            phase1_unified_pct_bp(a, true).cmp(&phase1_unified_pct_bp(b, true))
         }
         FilterSortOrder::ProPctDesc => {
-            phase1_unified_pct_q(b, true).cmp(&phase1_unified_pct_q(a, true))
+            phase1_unified_pct_bp(b, true).cmp(&phase1_unified_pct_bp(a, true))
         }
         FilterSortOrder::CysPctAsc => {
-            phase1_unified_pct_q(a, false).cmp(&phase1_unified_pct_q(b, false))
+            phase1_unified_pct_bp(a, false).cmp(&phase1_unified_pct_bp(b, false))
         }
         FilterSortOrder::CysPctDesc => {
-            phase1_unified_pct_q(b, false).cmp(&phase1_unified_pct_q(a, false))
+            phase1_unified_pct_bp(b, false).cmp(&phase1_unified_pct_bp(a, false))
         }
         FilterSortOrder::GravyAsc => a.gravy_q.cmp(&b.gravy_q),
         FilterSortOrder::GravyDesc => b.gravy_q.cmp(&a.gravy_q),
@@ -463,14 +442,22 @@ fn cmp_exact_f32_field(a: &SortOracleRow, b: &SortOracleRow, sort: FilterSortOrd
         FilterSortOrder::AliphaticIndexDesc => bb.aliphatic_index.total_cmp(&ab.aliphatic_index),
         FilterSortOrder::SeqEntropyAsc => ab.seq_entropy.total_cmp(&bb.seq_entropy),
         FilterSortOrder::SeqEntropyDesc => bb.seq_entropy.total_cmp(&ab.seq_entropy),
-        FilterSortOrder::MwAsc => ab.mw_da.total_cmp(&bb.mw_da),
-        FilterSortOrder::MwDesc => bb.mw_da.total_cmp(&ab.mw_da),
+        FilterSortOrder::MwAsc => phase1_unified_mw_da(a).cmp(&phase1_unified_mw_da(b)),
+        FilterSortOrder::MwDesc => phase1_unified_mw_da(b).cmp(&phase1_unified_mw_da(a)),
         FilterSortOrder::A280Asc => ab.a280.total_cmp(&bb.a280),
         FilterSortOrder::A280Desc => bb.a280.total_cmp(&ab.a280),
-        FilterSortOrder::CysPctAsc => ab.cys_pct.total_cmp(&bb.cys_pct),
-        FilterSortOrder::CysPctDesc => bb.cys_pct.total_cmp(&ab.cys_pct),
-        FilterSortOrder::ProPctAsc => ab.pro_pct.total_cmp(&bb.pro_pct),
-        FilterSortOrder::ProPctDesc => bb.pro_pct.total_cmp(&ab.pro_pct),
+        FilterSortOrder::CysPctAsc => {
+            phase1_unified_pct_bp(a, false).cmp(&phase1_unified_pct_bp(b, false))
+        }
+        FilterSortOrder::CysPctDesc => {
+            phase1_unified_pct_bp(b, false).cmp(&phase1_unified_pct_bp(a, false))
+        }
+        FilterSortOrder::ProPctAsc => {
+            phase1_unified_pct_bp(a, true).cmp(&phase1_unified_pct_bp(b, true))
+        }
+        FilterSortOrder::ProPctDesc => {
+            phase1_unified_pct_bp(b, true).cmp(&phase1_unified_pct_bp(a, true))
+        }
         FilterSortOrder::AromaticPctAsc => ab.aromatic_pct.total_cmp(&bb.aromatic_pct),
         FilterSortOrder::AromaticPctDesc => bb.aromatic_pct.total_cmp(&ab.aromatic_pct),
         FilterSortOrder::FcrAsc => ab.fcr.total_cmp(&bb.fcr),
@@ -485,19 +472,20 @@ fn oracle_single_key_page(
     sort: FilterSortOrder,
     offset: u64,
     limit: u16,
+    float_precision: FilterFloatPrecision,
 ) -> Vec<u32> {
     let mut cands: Vec<&SortOracleRow> = matched.iter().map(|id| &rows[id as usize]).collect();
-    cands.sort_by(|a, b| cmp_phase1_field(a, b, sort).then_with(|| a.seq_id.cmp(&b.seq_id)));
+    if float_precision.is_exact() {
+        cands.sort_by(|a, b| cmp_exact_f32_field(a, b, sort).then_with(|| a.seq_id.cmp(&b.seq_id)));
+    } else {
+        cands.sort_by(|a, b| cmp_phase1_field(a, b, sort).then_with(|| a.seq_id.cmp(&b.seq_id)));
+    }
     let start = usize::try_from(offset).unwrap_or(usize::MAX);
     let end = start.saturating_add(usize::from(limit)).min(cands.len());
     if start >= cands.len() || limit == 0 {
         return Vec::new();
     }
-    let mut page = cands[start..end].to_vec();
-    if !is_exact_phase1_order(sort) {
-        page.sort_by(|a, b| cmp_exact_f32_field(a, b, sort).then_with(|| a.seq_id.cmp(&b.seq_id)));
-    }
-    page.into_iter().map(|r| r.seq_id).collect()
+    cands[start..end].iter().map(|r| r.seq_id).collect()
 }
 
 fn verify_single_key_cross_page(
@@ -509,47 +497,68 @@ fn verify_single_key_cross_page(
     let all_bm = svc
         .evaluate_filter_expr(&FilterExpr::All)
         .expect("eval all");
-    let fetch = |offset: u64, limit: u16| -> Vec<u32> {
-        let req = FilterPageRequest {
-            offset,
-            limit,
-            sort,
-            projection: FilterRecordProjection {
-                biophysics: FilterBiophysicsMode::ExactResidueDecode,
-                ..FilterRecordProjection::FULL
-            },
-            ..FilterPageRequest::default()
+    for fp in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+        let fetch = |offset: u64, limit: u16| -> Vec<u32> {
+            let req = FilterPageRequest {
+                offset,
+                limit,
+                sort,
+                float_precision: fp,
+                projection: FilterRecordProjection {
+                    biophysics: if fp.is_exact() {
+                        FilterBiophysicsMode::ExactResidueDecode
+                    } else {
+                        FilterBiophysicsMode::SoaQuantizedFast
+                    },
+                    ..FilterRecordProjection::FULL
+                },
+                ..FilterPageRequest::default()
+            };
+            let rep = svc
+                .filter_metadata_with_summary(
+                    &MetadataFilterSpec::new(FilterExpr::All).with_page(req),
+                )
+                .expect("filter page");
+            rep.summary.records.iter().map(|r| r.seq_id).collect()
         };
-        let rep = svc
-            .filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(req))
-            .expect("filter page");
-        rep.summary.records.iter().map(|r| r.seq_id).collect()
-    };
 
-    let p = u64::from(page_size);
-    let p0 = fetch(0, page_size);
-    let p1 = fetch(p, page_size);
-    let p2 = fetch(2 * p, page_size);
-    let combined_3p = fetch(0, page_size * 3);
+        let p = u64::from(page_size);
+        let p0 = fetch(0, page_size);
+        let p1 = fetch(p, page_size);
+        let p2 = fetch(2 * p, page_size);
+        let combined_3p = fetch(0, page_size * 3);
 
-    prop_assert_eq!(
-        &p0,
-        &oracle_single_key_page(rows, &all_bm, sort, 0, page_size)
-    );
-    prop_assert_eq!(
-        &p1,
-        &oracle_single_key_page(rows, &all_bm, sort, p, page_size)
-    );
-    prop_assert_eq!(
-        &p2,
-        &oracle_single_key_page(rows, &all_bm, sort, 2 * p, page_size)
-    );
-    prop_assert_eq!(
-        &combined_3p,
-        &oracle_single_key_page(rows, &all_bm, sort, 0, page_size * 3)
-    );
+        prop_assert_eq!(
+            &p0,
+            &oracle_single_key_page(rows, &all_bm, sort, 0, page_size, fp),
+            "p0 mismatch for sort={:?}, fp={:?}",
+            sort,
+            fp
+        );
+        prop_assert_eq!(
+            &p1,
+            &oracle_single_key_page(rows, &all_bm, sort, p, page_size, fp),
+            "p1 mismatch for sort={:?}, fp={:?}",
+            sort,
+            fp
+        );
+        prop_assert_eq!(
+            &p2,
+            &oracle_single_key_page(rows, &all_bm, sort, 2 * p, page_size, fp),
+            "p2 mismatch for sort={:?}, fp={:?}",
+            sort,
+            fp
+        );
+        prop_assert_eq!(
+            &combined_3p,
+            &oracle_single_key_page(rows, &all_bm, sort, 0, page_size * 3, fp),
+            "combined_3p mismatch for sort={:?}, fp={:?}",
+            sort,
+            fp
+        );
 
-    if is_exact_phase1_order(sort) {
+        // Both Quantized and Exact MUST satisfy strict cross-page concatenation & global monotonicity
+        // with ZERO page-local reshuffling (`INV-DSL-FLOAT-PRECISION-1`, `INV-SORT-ZERO-DECOMPRESS`).
         let mut concat = Vec::with_capacity(p0.len() + p1.len() + p2.len());
         concat.extend_from_slice(&p0);
         concat.extend_from_slice(&p1);
@@ -557,85 +566,29 @@ fn verify_single_key_cross_page(
         prop_assert_eq!(
             &concat,
             &combined_3p,
-            "Exact Phase-1 cross-page concat mismatch for sort={:?}, p={}",
+            "Cross-page concat mismatch for sort={:?}, fp={:?}, p={}",
             sort,
+            fp,
             page_size
         );
         for w in concat.windows(2) {
             prop_assert_ne!(w[0], w[1], "duplicate seq_id in cross-page sort={:?}", sort);
-            let ord = cmp_phase1_field(&rows[w[0] as usize], &rows[w[1] as usize], sort)
-                .then_with(|| w[0].cmp(&w[1]));
+            let ord = if fp.is_exact() {
+                cmp_exact_f32_field(&rows[w[0] as usize], &rows[w[1] as usize], sort)
+            } else {
+                cmp_phase1_field(&rows[w[0] as usize], &rows[w[1] as usize], sort)
+            }
+            .then_with(|| w[0].cmp(&w[1]));
             prop_assert!(
                 ord != Ordering::Greater,
-                "non-monotonic cross-page order for sort={:?}: {} before {}",
+                "non-monotonic cross-page order for sort={:?}, fp={:?}: {} before {}",
                 sort,
+                fp,
                 w[0],
                 w[1]
             );
         }
-    } else {
-        // Two-stage continuous-f32: within-page exact-f32 monotonicity + zero-duplicate Phase-1 band
-        for page in [&p0, &p1, &p2, &combined_3p] {
-            for w in page.windows(2) {
-                prop_assert_ne!(w[0], w[1]);
-                let ord = cmp_exact_f32_field(&rows[w[0] as usize], &rows[w[1] as usize], sort)
-                    .then_with(|| w[0].cmp(&w[1]));
-                prop_assert!(
-                    ord != Ordering::Greater,
-                    "non-monotonic within-page exact-f32 order for sort={:?}",
-                    sort
-                );
-            }
-        }
-        verify_two_stage_phase1_concat(svc, sort, page_size)?;
     }
-    Ok(())
-}
-
-fn verify_two_stage_phase1_concat(
-    svc: &VaultService<LocalMmapStorage>,
-    sort: FilterSortOrder,
-    page_size: u16,
-) -> Result<(), TestCaseError> {
-    let p = u64::from(page_size);
-    let raw0 = svc
-        .select_sorted_page_raw_ids_for_expr(
-            &FilterExpr::All,
-            None,
-            FilterPageRequest::new(0, page_size, sort),
-        )
-        .expect("raw0");
-    let raw1 = svc
-        .select_sorted_page_raw_ids_for_expr(
-            &FilterExpr::All,
-            None,
-            FilterPageRequest::new(p, page_size, sort),
-        )
-        .expect("raw1");
-    let raw2 = svc
-        .select_sorted_page_raw_ids_for_expr(
-            &FilterExpr::All,
-            None,
-            FilterPageRequest::new(2 * p, page_size, sort),
-        )
-        .expect("raw2");
-    let raw3p = svc
-        .select_sorted_page_raw_ids_for_expr(
-            &FilterExpr::All,
-            None,
-            FilterPageRequest::new(0, page_size * 3, sort),
-        )
-        .expect("raw3p");
-    let mut raw_concat = Vec::with_capacity(raw0.len() + raw1.len() + raw2.len());
-    raw_concat.extend_from_slice(&raw0);
-    raw_concat.extend_from_slice(&raw1);
-    raw_concat.extend_from_slice(&raw2);
-    prop_assert_eq!(
-        raw_concat,
-        raw3p,
-        "Phase-1 unified-rank cross-page concat mismatch for sort={:?}",
-        sort
-    );
     Ok(())
 }
 
@@ -1356,4 +1309,248 @@ fn test_federated_cross_page_and_asymmetric_pdom_additivity() {
             "asymmetric additivity failed for `{q}`"
         );
     }
+}
+
+fn assert_dsl_hardening_r2_projection_and_exact_dto(fx: &SortOracleFixture) {
+    // 3. Projection independence: `SELECT sequence` does NOT switch Quantized biophysics to Exact
+    let mut catalog = crate::service::VaultCatalog::new("bio", fx.bio_pvovf1_svc.clone());
+    catalog.insert_named_vault("bio", fx.bio_pvovf1_svc.clone());
+    let out_no_seq = catalog
+        .execute_query_statement(
+            "FROM bio WHERE len >= 1 ORDER BY gravy_asc LIMIT 10 SELECT accession, gravy",
+            crate::service::QueryStatementExecOptions::default(),
+        )
+        .expect("exec no seq");
+    let out_with_seq = catalog
+        .execute_query_statement(
+            "FROM bio WHERE len >= 1 ORDER BY gravy_asc LIMIT 10 SELECT accession, gravy, sequence",
+            crate::service::QueryStatementExecOptions::default(),
+        )
+        .expect("exec with seq");
+    match (out_no_seq, out_with_seq) {
+        (
+            crate::service::QueryStatementOutcome::Vaults(a),
+            crate::service::QueryStatementOutcome::Vaults(b),
+        ) => {
+            assert!(a.sequences.is_none());
+            assert_eq!(
+                b.sequences.as_ref().map(Vec::len),
+                Some(b.summary.records.len()),
+                "SELECT sequence must populate sequences"
+            );
+            let ga: Vec<f32> = a
+                .summary
+                .records
+                .iter()
+                .map(|r| r.biophysics.gravy)
+                .collect();
+            let gb: Vec<f32> = b
+                .summary
+                .records
+                .iter()
+                .map(|r| r.biophysics.gravy)
+                .collect();
+            assert_eq!(
+                ga, gb,
+                "SELECT sequence must not alter Quantized gravy values"
+            );
+        }
+        _ => panic!("expected Vaults outcomes"),
+    }
+
+    // 4. Exact mode DTO consistency across continuous floats + cys_pct/pro_pct
+    for (q, check) in [
+        (
+            "gravy > 0.123",
+            Box::new(|b: &BiophysicsSummaryDto| b.gravy > 0.123)
+                as Box<dyn Fn(&BiophysicsSummaryDto) -> bool>,
+        ),
+        ("pi >= 5.05", Box::new(|b| b.pi >= 5.05)),
+        ("fcr <= 0.253", Box::new(|b| b.fcr <= 0.253)),
+        ("a280 >= 0.51", Box::new(|b| b.a280 >= 0.51)),
+        ("charge >= 1.2", Box::new(|b| b.net_charge_ph74 >= 1.2)),
+        ("cys_pct >= 1.5", Box::new(|b| b.cys_pct >= 1.5)),
+        ("pro_pct >= 5.5", Box::new(|b| b.pro_pct >= 5.5)),
+    ] {
+        let expr = FilterExpr::parse(q).expect(q);
+        let res = fx
+            .bio_pvovf1_svc
+            .filter_metadata_with_summary(
+                &MetadataFilterSpec::new(expr).with_page(
+                    FilterPageRequest::new(0, 64, FilterSortOrder::SeqIdAsc)
+                        .with_float_precision(FilterFloatPrecision::Exact),
+                ),
+            )
+            .expect(q);
+        for rec in &res.summary.records {
+            assert!(
+                check(&rec.biophysics),
+                "Exact DTO failed `{q}`: {:?}",
+                rec.biophysics
+            );
+        }
+    }
+}
+
+fn assert_dsl_hardening_r2_mixed_federated_and_exact_budget(fx: &SortOracleFixture) {
+    // 5. Mixed PVOVF1 + legacy pre-PVOVF1 federated sorts in BOTH Quantized and Exact
+    let mixed = [
+        ("pvovf1", fx.bio_pvovf1_svc.clone()),
+        ("legacy", fx.bio_legacy_svc.clone()),
+    ];
+    for sort in [
+        FilterSortOrder::CysPctDesc,
+        FilterSortOrder::ProPctDesc,
+        FilterSortOrder::ChargeDesc,
+        FilterSortOrder::A280Desc,
+        FilterSortOrder::GravyAsc,
+    ] {
+        for fp in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+            let p1 = federated_filter_metadata_with_summary(
+                &mixed,
+                &MetadataFilterSpec::new(FilterExpr::All)
+                    .with_page(FilterPageRequest::new(0, 4, sort).with_float_precision(fp)),
+            )
+            .expect("mixed p1")
+            .records;
+            let p2 = federated_filter_metadata_with_summary(
+                &mixed,
+                &MetadataFilterSpec::new(FilterExpr::All)
+                    .with_page(FilterPageRequest::new(4, 4, sort).with_float_precision(fp)),
+            )
+            .expect("mixed p2")
+            .records;
+            let p12 = federated_filter_metadata_with_summary(
+                &mixed,
+                &MetadataFilterSpec::new(FilterExpr::All)
+                    .with_page(FilterPageRequest::new(0, 8, sort).with_float_precision(fp)),
+            )
+            .expect("mixed p12")
+            .records;
+            let mut concat: Vec<(Option<String>, u32)> =
+                p1.iter().map(|r| (r.vault.clone(), r.seq_id)).collect();
+            concat.extend(p2.iter().map(|r| (r.vault.clone(), r.seq_id)));
+            let full: Vec<(Option<String>, u32)> =
+                p12.iter().map(|r| (r.vault.clone(), r.seq_id)).collect();
+            assert_eq!(
+                concat, full,
+                "mixed PVOVF1+legacy federated concat failed for sort={sort:?} fp={fp:?}"
+            );
+        }
+    }
+
+    // 6. Fail-closed QueryBudgetScope budget-exceeded check in Exact mode (never downgrades to Quantized)
+    {
+        use pvault_storage::config::{PvaultResourceConfig, QueryBudgetScope};
+        let cap = PvaultResourceConfig::global()
+            .query
+            .max_exact_scan_candidates
+            .get()
+            .get() as u64;
+        let _scope = QueryBudgetScope::enter();
+        let _ = QueryBudgetScope::accumulate_exact_scan_candidates(cap, 0);
+        let err = fx
+            .bio_pvovf1_svc
+            .filter_metadata_with_summary(
+                &MetadataFilterSpec::new(FilterExpr::All).with_page(
+                    FilterPageRequest::new(0, 5, FilterSortOrder::GravyAsc)
+                        .with_float_precision(FilterFloatPrecision::Exact),
+                ),
+            )
+            .expect_err("Exact sort must fail closed when QueryBudgetScope exact_scan_candidates is exhausted");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exact") || msg.contains("budget") || msg.contains("candidates"),
+            "unexpected Exact budget error message: {msg}"
+        );
+    }
+}
+
+#[test]
+fn test_dsl_hardening_r2_quantized_pvovf1_saturation_exact_dto_and_projection_independence() {
+    let fx = &*SORT_ORACLE_FIXTURE;
+
+    // 1. Quantized PVOVF1 saturation boundary queries (`SortDomainBounds` preserves sentinel bin)
+    for (where_q, sort) in [
+        ("a280 <= 5.09", FilterSortOrder::A280Desc),
+        ("charge <= 63.4", FilterSortOrder::ChargeDesc),
+        ("charge >= -63.4", FilterSortOrder::ChargeAsc),
+        ("gravy >= 0.059", FilterSortOrder::GravyAsc),
+    ] {
+        let expr = FilterExpr::parse(where_q).expect(where_q);
+        for fp in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+            let req = FilterPageRequest::new(0, 256, sort).with_float_precision(fp);
+            let spec = MetadataFilterSpec::new(expr.clone()).with_page(req);
+            let res = fx
+                .bio_pvovf1_svc
+                .filter_metadata_with_summary(&spec)
+                .expect("filter_metadata_with_summary");
+            let bm = fx
+                .bio_pvovf1_svc
+                .evaluate_filter_expr_with_precision(&expr, fp)
+                .expect("eval");
+            assert_eq!(
+                res.summary.records.len() as u64,
+                bm.len(),
+                "SortDomainBounds dropped matching rows for `{where_q}` sort={sort:?} fp={fp:?}"
+            );
+            let p1 = fx
+                .bio_pvovf1_svc
+                .filter_metadata_with_summary(
+                    &MetadataFilterSpec::new(expr.clone())
+                        .with_page(FilterPageRequest::new(0, 3, sort).with_float_precision(fp)),
+                )
+                .expect("p1")
+                .summary
+                .records;
+            let p2 = fx
+                .bio_pvovf1_svc
+                .filter_metadata_with_summary(
+                    &MetadataFilterSpec::new(expr.clone())
+                        .with_page(FilterPageRequest::new(3, 3, sort).with_float_precision(fp)),
+                )
+                .expect("p2")
+                .summary
+                .records;
+            let p12 = fx
+                .bio_pvovf1_svc
+                .filter_metadata_with_summary(
+                    &MetadataFilterSpec::new(expr.clone())
+                        .with_page(FilterPageRequest::new(0, 6, sort).with_float_precision(fp)),
+                )
+                .expect("p12")
+                .summary
+                .records;
+            let mut concat: Vec<u32> = p1.iter().map(|r| r.seq_id).collect();
+            concat.extend(p2.iter().map(|r| r.seq_id));
+            let full: Vec<u32> = p12.iter().map(|r| r.seq_id).collect();
+            assert_eq!(
+                concat, full,
+                "cross-page mismatch for `{where_q}` sort={sort:?} fp={fp:?}"
+            );
+        }
+    }
+
+    // 2. `longest_idr > 255` exact u16 DTO display without u8 clamping to 255
+    let idr_expr = FilterExpr::parse("longest_idr > 255").expect("longest_idr > 255");
+    let idr_res = fx
+        .bio_pvovf1_svc
+        .filter_metadata_with_summary(&MetadataFilterSpec::new(idr_expr).with_page(
+            FilterPageRequest::new(0, 16, FilterSortOrder::LongestIdrDesc),
+        ))
+        .expect("longest_idr > 255");
+    assert!(
+        !idr_res.summary.records.is_empty(),
+        "biological extremes fixture must contain longest_idr > 255"
+    );
+    for rec in &idr_res.summary.records {
+        assert!(
+            rec.biophysics.longest_idr > 255,
+            "DTO longest_idr must report exact u16 > 255, got {}",
+            rec.biophysics.longest_idr
+        );
+    }
+
+    assert_dsl_hardening_r2_projection_and_exact_dto(fx);
+    assert_dsl_hardening_r2_mixed_federated_and_exact_budget(fx);
 }

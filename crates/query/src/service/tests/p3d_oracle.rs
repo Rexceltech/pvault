@@ -776,3 +776,132 @@ fn test_wave2_cross_lane_option_a_chain_protein_and_3di_integration() {
         );
     }
 }
+
+fn assert_dsl_hardening_r2_p3d_abs_monotonicity(fx: &P3dOracleFixture) {
+    let has_3d = fx
+        .fl_service
+        .evaluate_filter_expr(&FilterExpr::parse("has_3d = true").expect("has_3d"))
+        .expect("has_3d");
+    for (gt_q, ge_q) in [
+        ("ABS(plddt - 80) > 10", "ABS(plddt - 80) >= 10"),
+        ("ABS(min_plddt - 70) > 5", "ABS(min_plddt - 70) >= 5"),
+        ("ABS(b_factor - 25) > 5", "ABS(b_factor - 25) >= 5"),
+        ("ABS(max_b_factor - 40) > 5", "ABS(max_b_factor - 40) >= 5"),
+        (
+            "ABS(resolution - 2.0) > 0.3",
+            "ABS(resolution - 2.0) >= 0.3",
+        ),
+        ("ABS(helix_pct - 50) > 10", "ABS(helix_pct - 50) >= 10"),
+        ("ABS(sheet_pct - 50) > 10", "ABS(sheet_pct - 50) >= 10"),
+        ("ABS(coil_pct - 20) > 5", "ABS(coil_pct - 20) >= 5"),
+        (
+            "ABS(hinge_rmsd - 1.5) > 0.2",
+            "ABS(hinge_rmsd - 1.5) >= 0.2",
+        ),
+    ] {
+        let gt = fx
+            .fl_service
+            .evaluate_filter_expr(&FilterExpr::parse(gt_q).expect(gt_q))
+            .expect(gt_q);
+        let ge = fx
+            .fl_service
+            .evaluate_filter_expr(&FilterExpr::parse(ge_q).expect(ge_q))
+            .expect(ge_q);
+        assert!(
+            gt.is_subset(&ge),
+            "strict ABS 3D monotonicity violated: `{gt_q}` not subset of `{ge_q}`"
+        );
+        assert!(
+            gt.is_subset(&has_3d),
+            "`{gt_q}` must never leak non-3D proteins"
+        );
+    }
+}
+
+#[test]
+fn test_dsl_hardening_r2_p3d_abs_monotonicity_orphan_explain_and_mixed_catalog_arch() {
+    use pvault_test_utils::extremes_fixture::build_federated_pdom_pair;
+
+    let fx = &*P3D_ORACLE_FIXTURE;
+    assert_dsl_hardening_r2_p3d_abs_monotonicity(fx);
+
+    // 2. FROM structures EXPLAIN soundness on orphan chains & 1:N relational fields
+    let catalog = crate::service::VaultCatalog::new("fl", fx.fl_service.clone());
+    for q in [
+        "NOT (cluster_size >= 1)",
+        "NOT (centroid_len <= 65535)",
+        "is_centroid = true AND len > 500 AND centroid_len < 100",
+        "is_centroid = true AND pct_id < 100",
+        "centroid_len > 400 AND centroid_len < 150",
+        "tax_id = 9606 AND tax_id = 10090",
+        "family_id = 0 AND family_id = 1",
+    ] {
+        let raw_stmt = format!("FROM structures WHERE {q}");
+        let stmt = crate::dsl::QueryStatement::parse(&raw_stmt).expect("parse structures stmt");
+        let crate::service::QueryStatementOutcome::Explain { plan, .. } = catalog
+            .execute_query_statement(
+                &raw_stmt,
+                crate::service::QueryStatementExecOptions {
+                    explain: true,
+                    ..Default::default()
+                },
+            )
+            .expect("explain structures")
+        else {
+            panic!("expected Explain outcome");
+        };
+        let actual_bm =
+            eval_p3d_chain_filter_expr(&fx.p3d_reader, &[&fx.fl_service], &stmt.where_expr)
+                .expect("eval structures");
+        if plan.short_circuited_empty {
+            assert!(
+                actual_bm.is_empty(),
+                "FROM structures EXPLAIN falsely short-circuited `{q}` when {} chains matched!",
+                actual_bm.len()
+            );
+        }
+    }
+
+    // 3. Mixed-catalog FROM structures WHERE arch / protein(arch != ...) + federated EXPLAIN
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pair = build_federated_pdom_pair(tmp.path()).expect("pdom pair");
+    let pfam_svc = VaultService::new(pair.pfam_reader);
+    let unann_svc = VaultService::new(pair.unannotated_reader);
+
+    // Mixed catalog [unann_svc, pfam_svc]: arch = '...' skips unann cleanly; zero-pdom fails cleanly
+    for q in [
+        "arch = 'PF00017~PF00069'",
+        "protein(arch = 'PF00017~PF00069')",
+        "protein(arch != 'PF00017~PF00069')",
+    ] {
+        let expr = FilterExpr::parse(q).expect(q);
+        let mixed_bm = eval_p3d_chain_filter_expr(&fx.p3d_reader, &[&unann_svc, &pfam_svc], &expr)
+            .expect("mixed catalog arch must succeed");
+        let pfam_only_bm = eval_p3d_chain_filter_expr(&fx.p3d_reader, &[&pfam_svc], &expr)
+            .expect("pfam-only arch");
+        assert_eq!(
+            mixed_bm, pfam_only_bm,
+            "unannotated sibling vault must not leak rows for `{q}`"
+        );
+        assert!(
+            eval_p3d_chain_filter_expr(&fx.p3d_reader, &[&unann_svc], &expr).is_err(),
+            "zero-.pdom catalog must reject `{q}`"
+        );
+    }
+
+    // Federated EXPLAIN mirrors mixed-catalog Kleene-3VL arch rewriting
+    let roster = [("unann", unann_svc), ("pfam", pfam_svc)];
+    let arch_spec =
+        MetadataFilterSpec::new(FilterExpr::parse("arch = 'PF00017~PF00069'").expect("arch parse"));
+    let fed_plan = crate::service::federated_explain_filter_metadata(
+        &roster,
+        None,
+        &arch_spec,
+        Some("arch = 'PF00017~PF00069'"),
+    )
+    .expect("fed explain");
+    assert!(
+        !fed_plan.short_circuited_empty,
+        "federated EXPLAIN with 1 .pdom vault must not short-circuit empty"
+    );
+}

@@ -19,6 +19,7 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "offset",
             "limit",
             "sort",
+            "float_precision",
             "prosite_scan_mode",
             "include",
             "output_path",
@@ -278,22 +279,22 @@ fn test_compact_vault_overview_with_all_8_structure_sources_respects_inv_5_1() {
 fn test_filter_projection_mask_to_record_projection_invariants() {
     use crate::protocol::{FilterIncludeField, FilterProjectionMask};
     use pvault_query::dsl::{
-        FilterBiophysicsMode, FilterDescriptionPolicy, FilterRecordProjection, FilterSortOrder,
+        FilterBiophysicsMode, FilterDescriptionPolicy, FilterFloatPrecision, FilterRecordProjection,
     };
 
     let acc_only = FilterProjectionMask::from_slice(&[]);
     assert_eq!(
-        acc_only.to_record_projection(FilterSortOrder::SeqIdAsc),
+        acc_only.to_record_projection(FilterFloatPrecision::Quantized),
         FilterRecordProjection::HOT_INDEX_ONLY
     );
 
     let acc_and_biophys = FilterProjectionMask::from_slice(&[FilterIncludeField::Biophysics]);
     assert_eq!(
-        acc_and_biophys.to_record_projection(FilterSortOrder::SeqIdAsc),
+        acc_and_biophys.to_record_projection(FilterFloatPrecision::Quantized),
         FilterRecordProjection::HOT_INDEX_ONLY
     );
     assert_eq!(
-        acc_and_biophys.to_record_projection(FilterSortOrder::GravyDesc),
+        acc_and_biophys.to_record_projection(FilterFloatPrecision::Exact),
         FilterRecordProjection::new(
             FilterDescriptionPolicy::SkipDescription,
             FilterBiophysicsMode::ExactResidueDecode,
@@ -305,7 +306,7 @@ fn test_filter_projection_mask_to_record_projection_invariants() {
         FilterIncludeField::Biophysics,
     ]);
     assert_eq!(
-        with_desc.to_record_projection(FilterSortOrder::SeqLenDesc),
+        with_desc.to_record_projection(FilterFloatPrecision::Quantized),
         FilterRecordProjection::new(
             FilterDescriptionPolicy::IncludeDescription,
             FilterBiophysicsMode::SoaQuantizedFast,
@@ -1036,21 +1037,74 @@ fn rca9_mcp_domain_slice_pfam_hint_and_schema_docs() -> anyhow::Result<()> {
 }
 
 #[test]
-fn test_extract_standalone_prosite_query_flattens_nested_and_and_ignores_non_and() {
-    use super::formatting::extract_standalone_prosite_query;
-    use pvault_query::dsl::FilterExpr;
+fn test_mcp_prosite_scan_mode_strict_centroid_fast_and_select_projection() -> anyhow::Result<()> {
+    use crate::McpServer;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::sync::Arc;
 
-    let nested =
-        FilterExpr::parse("(motif = 'H-R-D-L-K-x-x-N' AND len >= 50) AND tax_id = 9606").unwrap();
-    let (raw, rest) = extract_standalone_prosite_query(&nested).expect("extracted motif");
-    assert_eq!(raw, "H-R-D-L-K-x-x-N");
-    assert!(matches!(rest, FilterExpr::And(ref kids) if kids.len() == 2));
+    let tmp = tempfile::tempdir()?;
+    // Cluster 0: centroid (seq 0) matches motif; member (seq 1) also matches motif.
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID KinaseTest\n",
+        "#=GF AC PF00069.1\n",
+        "CENTROID_A/1-16 AHRDLKPENAAAAAAA\n",
+        "MEMBER_B/1-12   AHRDLKPENAAA----\n",
+        "//\n"
+    );
+    let path = tmp.path().join("motif_mode.pvault");
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+    w.finish(&path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&path)?)?);
+    let mut mcp = McpServer::with_shared(reader);
 
-    let in_or = FilterExpr::parse("motif = 'H-R-D' OR len >= 50").unwrap();
-    assert!(extract_standalone_prosite_query(&in_or).is_none());
+    // Default mode (omitted) is exact DeepClusterMembers -> both centroid and member match.
+    let default_deep = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "where": "motif = 'H-R-D-L-K-x-x-N'", "limit": 5 }),
+    )?;
+    assert_eq!(default_deep["matched_seq_count"].as_u64(), Some(2));
+    assert_eq!(default_deep["float_precision"].as_str(), Some("quantized"));
 
-    let negated = FilterExpr::parse("motif != 'H-R-D' AND len >= 50").unwrap();
-    assert!(extract_standalone_prosite_query(&negated).is_none());
+    // Explicit centroid_fast strictly returns centroid matches only (1, NOT expanded to 2!).
+    let cfast = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "where": "motif = 'H-R-D-L-K-x-x-N'",
+            "prosite_scan_mode": "centroid_fast",
+            "limit": 5
+        }),
+    )?;
+    assert_eq!(cfast["matched_seq_count"].as_u64(), Some(1));
+    assert_eq!(cfast["prosite_scan_mode"].as_str(), Some("centroid_fast"));
+
+    // True SELECT projection + PRECISION EXACT via `query`.
+    let proj = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "query": "FROM default WHERE len >= 10 ORDER BY len_desc LIMIT 2 PRECISION EXACT SELECT accession, len, gravy"
+        }),
+    )?;
+    assert_eq!(proj["float_precision"].as_str(), Some("exact"));
+    let rec0 = proj["records"][0].as_object().expect("projected object");
+    assert_eq!(
+        rec0.len(),
+        3,
+        "SELECT must emit strictly 3 keys, got {rec0:?}"
+    );
+    assert!(rec0.contains_key("accession"));
+    assert!(rec0.contains_key("len"));
+    assert!(rec0.contains_key("gravy"));
+    assert!(!rec0.contains_key("seq_id"));
+    assert!(!rec0.contains_key("description"));
+    Ok(())
 }
 
 #[test]

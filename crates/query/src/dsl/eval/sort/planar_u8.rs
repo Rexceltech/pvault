@@ -3,7 +3,6 @@
 
 use pvault_core::biophysics::{
     BiophysOverflowView, SoaBiophysView, eval_u8_range_mask16_exact, eval_u8_range_mask64_exact,
-    member_pro_pct_q,
 };
 use pvault_core::sort::{RankedSeqId, TopKHist256, TopKU64Selector};
 use pvault_core::types::{
@@ -66,8 +65,8 @@ pub(super) const fn topology_field_for_sort(
     }
 }
 
-/// Closed 6-variant ADT for capped `1 B/seq` and 4-bit topology columns backed by `PVOVF1`
-/// (`INV-DSL-OVERFLOW-EXACT-2`).
+/// Closed 8-variant ADT for capped `1 B/seq`, 4-bit topology, and exact residue-percentage columns
+/// backed by `PVOVF1` (`INV-DSL-OVERFLOW-EXACT-2`, `INV-DSL-FLOAT-PRECISION-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(in crate::dsl::eval) enum OverflowSortSpec {
@@ -77,6 +76,8 @@ pub(in crate::dsl::eval) enum OverflowSortSpec {
     Charge = 3,
     TmHelices = 4,
     CoiledCoils = 5,
+    CysPct = 6,
+    ProPct = 7,
 }
 
 /// Order-preserving `i32 -> u32` bias for `charge_x10` (`i32::MIN => 0`, `0 => 0x8000_0000`).
@@ -86,21 +87,23 @@ pub(in crate::dsl::eval) const fn biased_charge_x10(charge_x10: i32) -> u32 {
     charge_x10.cast_unsigned() ^ 0x8000_0000
 }
 
-/// Computes exact quantized `0..=200` (`0.5%` step) residue percentage from an exact `u16` count.
+/// Computes exact basis-point (`0..=10_000`, `0.01%` step) residue percentage from an exact `u16`
+/// count and `seq_len`, matching `BiophysicsSummaryDto::{cys_pct,pro_pct}` display rounding 1:1
+/// (`INV-DSL-FLOAT-PRECISION-1`).
 #[inline]
 #[must_use]
-pub(super) fn exact_residue_pct_q(count: u16, seq_len: u16) -> u8 {
+pub(crate) fn exact_residue_pct_bp(count: u16, seq_len: u16) -> u16 {
     if count == 0 || seq_len == 0 {
         return 0;
     }
-    let pct = (f32::from(count) * 100.0) / f32::from(seq_len);
+    let bp = ((f32::from(count) * 100.0) / f32::from(seq_len)) * 100.0;
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "clamped to finite [0.0, 200.0] before casting to u8"
+        reason = "clamped to finite [0.0, 10_000.0] before casting to u16"
     )]
-    let q = (pct * 2.0).round().clamp(0.0, 200.0) as u8;
-    q
+    let out = bp.round().clamp(0.0, 10_000.0) as u16;
+    out
 }
 
 impl OverflowSortSpec {
@@ -134,6 +137,10 @@ impl OverflowSortSpec {
             FilterSortOrder::TmHelicesDesc => Some((Self::TmHelices, SortDirection::Desc)),
             FilterSortOrder::CoiledCoilsAsc => Some((Self::CoiledCoils, SortDirection::Asc)),
             FilterSortOrder::CoiledCoilsDesc => Some((Self::CoiledCoils, SortDirection::Desc)),
+            FilterSortOrder::CysPctAsc => Some((Self::CysPct, SortDirection::Asc)),
+            FilterSortOrder::CysPctDesc => Some((Self::CysPct, SortDirection::Desc)),
+            FilterSortOrder::ProPctAsc => Some((Self::ProPct, SortDirection::Asc)),
+            FilterSortOrder::ProPctDesc => Some((Self::ProPct, SortDirection::Desc)),
             _ => None,
         }
     }
@@ -142,12 +149,18 @@ impl OverflowSortSpec {
     #[must_use]
     pub(in crate::dsl::eval) const fn is_raw_u8_sentinel(self, raw_u8: u8) -> bool {
         match self {
-            Self::Cys | Self::A280 => raw_u8 == u8::MAX,
+            Self::Cys | Self::A280 | Self::CysPct | Self::ProPct => raw_u8 == u8::MAX,
             Self::LongestIdr => raw_u8 == TOPOLOGY_IDR_SENTINEL,
             Self::Charge => raw_u8 <= 1 || raw_u8 == u8::MAX,
             Self::TmHelices => raw_u8 == TOPOLOGY_TM_SENTINEL,
             Self::CoiledCoils => raw_u8 == TOPOLOGY_CC_SENTINEL,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_residue_pct(self) -> bool {
+        matches!(self, Self::CysPct | Self::ProPct)
     }
 
     #[inline]
@@ -160,9 +173,15 @@ impl OverflowSortSpec {
     #[must_use]
     const fn tail_sentinel_bucket(self, dir: SortDirection) -> Option<u8> {
         match (self, dir) {
-            (Self::Cys | Self::LongestIdr | Self::A280 | Self::Charge, SortDirection::Asc) => {
-                Some(u8::MAX)
-            }
+            (
+                Self::Cys
+                | Self::LongestIdr
+                | Self::A280
+                | Self::Charge
+                | Self::CysPct
+                | Self::ProPct,
+                SortDirection::Asc,
+            ) => Some(u8::MAX),
             (Self::TmHelices, SortDirection::Asc) => Some(TOPOLOGY_TM_SENTINEL),
             (Self::CoiledCoils, SortDirection::Asc) => Some(TOPOLOGY_CC_SENTINEL),
             (Self::Charge, SortDirection::Desc) => Some(254),
@@ -175,7 +194,10 @@ impl OverflowSortSpec {
     pub(super) const fn is_head_raw_u8_sentinel(self, raw_u8: u8, dir: SortDirection) -> bool {
         match (self, dir) {
             (Self::Charge, SortDirection::Asc) => raw_u8 <= 1,
-            (Self::Charge | Self::Cys | Self::A280, SortDirection::Desc) => raw_u8 == u8::MAX,
+            (
+                Self::Charge | Self::Cys | Self::A280 | Self::CysPct | Self::ProPct,
+                SortDirection::Desc,
+            ) => raw_u8 == u8::MAX,
             (Self::LongestIdr, SortDirection::Desc) => raw_u8 == TOPOLOGY_IDR_SENTINEL,
             (Self::TmHelices, SortDirection::Desc) => raw_u8 >= TOPOLOGY_TM_SENTINEL,
             (Self::CoiledCoils, SortDirection::Desc) => raw_u8 >= TOPOLOGY_CC_SENTINEL,
@@ -188,7 +210,10 @@ impl OverflowSortSpec {
     pub(super) const fn is_tail_raw_u8_sentinel(self, raw_u8: u8, dir: SortDirection) -> bool {
         match (self, dir) {
             (Self::Charge, SortDirection::Desc) => raw_u8 <= 1,
-            (Self::Charge | Self::Cys | Self::A280, SortDirection::Asc) => raw_u8 == u8::MAX,
+            (
+                Self::Charge | Self::Cys | Self::A280 | Self::CysPct | Self::ProPct,
+                SortDirection::Asc,
+            ) => raw_u8 == u8::MAX,
             (Self::LongestIdr, SortDirection::Asc) => raw_u8 == TOPOLOGY_IDR_SENTINEL,
             (Self::TmHelices, SortDirection::Asc) => raw_u8 >= TOPOLOGY_TM_SENTINEL,
             (Self::CoiledCoils, SortDirection::Asc) => raw_u8 >= TOPOLOGY_CC_SENTINEL,
@@ -253,6 +278,10 @@ impl OverflowSortSpec {
                     SortDirection::Desc => !biased,
                 }
             }
+            Self::CysPct | Self::ProPct => match dir {
+                SortDirection::Asc => 0,
+                SortDirection::Desc => (!10_000u16) as u32,
+            },
         }
     }
 
@@ -294,14 +323,16 @@ impl OverflowSortSpec {
                     SortDirection::Desc => !biased,
                 }
             }),
+            Self::CysPct | Self::ProPct => None,
         }
     }
 
     #[inline]
     #[must_use]
-    fn raw_u8_at(self, soa: &SoaBiophysView<'_>, idx: usize) -> Option<u8> {
+    pub(super) fn raw_u8_at(self, soa: &SoaBiophysView<'_>, idx: usize) -> Option<u8> {
         match self {
-            Self::Cys => soa.column(BiophysicsColumnId::CysCount).get(idx).copied(),
+            Self::Cys | Self::CysPct => soa.column(BiophysicsColumnId::CysCount).get(idx).copied(),
+            Self::ProPct => soa.column(BiophysicsColumnId::ProCount).get(idx).copied(),
             Self::LongestIdr => soa.column(BiophysicsColumnId::LongestIdr).get(idx).copied(),
             Self::A280 => soa
                 .column(BiophysicsColumnId::Uv280Extinction)
@@ -334,6 +365,24 @@ pub(in crate::dsl::eval) const fn min_possible_unified_rank(
 ) -> u32 {
     if bounds.min_raw_u8 > bounds.max_raw_u8 {
         return 0;
+    }
+    if matches!(col_id, BiophysicsColumnId::CysPct) {
+        return match dir {
+            SortDirection::Asc => {
+                let min_bp = (bounds.min_raw_u8 as u16)
+                    .saturating_mul(50)
+                    .saturating_sub(25);
+                let clamped = if min_bp > 10_000 { 10_000 } else { min_bp };
+                clamped as u32
+            }
+            SortDirection::Desc => {
+                let max_bp = (bounds.max_raw_u8 as u16)
+                    .saturating_mul(50)
+                    .saturating_add(25);
+                let clamped = if max_bp > 10_000 { 10_000 } else { max_bp };
+                (!clamped) as u32
+            }
+        };
     }
     let Some(spec) = OverflowSortSpec::from_biophys_col(col_id) else {
         return bounds.min_possible_bucket(dir) as u32;
@@ -818,6 +867,7 @@ fn push_ovf_table_into_selector(
                 sel.push(primary, raw_id);
             });
         }
+        OverflowSortSpec::CysPct | OverflowSortSpec::ProPct => {}
     }
     matched_cnt
 }
@@ -872,6 +922,7 @@ fn collect_non_sentinel_hist_for_spec(
             dir,
             k,
         ),
+        OverflowSortSpec::CysPct | OverflowSortSpec::ProPct => TopKHist256::with_capacity(0),
     }
 }
 
@@ -918,7 +969,9 @@ fn collect_base_hist_for_tail_asc(
         OverflowSortSpec::CoiledCoils => {
             collect_topology_component_u8_hist(soa, bitmap, TopologyField::CoiledCoils, dir, k)
         }
-        OverflowSortSpec::Charge => unreachable!("Charge always takes the head-overflow path"),
+        OverflowSortSpec::Charge | OverflowSortSpec::CysPct | OverflowSortSpec::ProPct => {
+            unreachable!("Charge / CysPct / ProPct never enter collect_base_hist_for_tail_asc")
+        }
     }
 }
 
@@ -1012,68 +1065,70 @@ pub(super) fn collect_pvovf1_overflow_selector(
     sel
 }
 
-/// Exact `CysPct{Asc,Desc}` top-$K$ selector using `PVOVF1::Cys` when `!ovf.cys_entries().0.is_empty()`
-/// (`INV-DSL-OVERFLOW-EXACT-2`).
-pub(super) fn collect_cys_pct_with_overflow_selector(
+/// Unified vault-independent basis-point (`0..=10_000` -> `u16` rank in `0..=65_535`) top-$K$
+/// selector for `CysPct` and `ProPct`, returning `(selector, hit_legacy_255_sentinel)`
+/// (`INV-DSL-FLOAT-PRECISION-1`, `INV-DSL-OVERFLOW-EXACT-2`).
+pub(super) fn collect_residue_pct_bp_selector(
     view: &PinnedIndexView<'_>,
     soa: &SoaBiophysView<'_>,
-    ovf: &BiophysOverflowView<'_>,
     bitmap: &RoaringBitmap,
+    spec: OverflowSortSpec,
     dir: SortDirection,
     k: usize,
-) -> TopKU64Selector {
+) -> (TopKU64Selector, bool) {
     let mut sel = TopKU64Selector::with_capacity(k);
     if k == 0 || bitmap.is_empty() {
-        return sel;
+        return (sel, false);
     }
-    let seq_lens = view.seq_lens();
-    let (ovf_ids, ovf_vals) = ovf.cys_entries();
-    for_each_matched_ovf_entry(ovf_ids, ovf_vals, bitmap, |raw_id, exact_cys| {
-        if let Some(&seq_len) = seq_lens.get(raw_id as usize) {
-            let pct_q = exact_residue_pct_q(exact_cys, seq_len);
-            sel.push(u32::from(dir.to_u8_bucket(pct_q)), raw_id);
-        }
+    let is_cys = spec == OverflowSortSpec::CysPct;
+    let cnt_col = soa.column(if is_cys {
+        BiophysicsColumnId::CysCount
+    } else {
+        BiophysicsColumnId::ProCount
     });
-    sel.tighten_threshold();
+    let seq_lens = view.seq_lens();
+    let limit = cnt_col.len().min(seq_lens.len());
+    let ovf_opt = soa.overflow();
+    let mut hit_legacy_sentinel = false;
 
-    let cys_col = soa.column(BiophysicsColumnId::CysCount);
-    let pct_col = soa.column(BiophysicsColumnId::CysPct);
-    let limit = cys_col.len().min(pct_col.len());
-    let mut hist = TopKHist256::with_capacity(k);
-    let min_bucket = dir.to_u8_bucket(if dir.is_desc() { 200 } else { 0 });
-
-    let mut push_one = |raw_id: u32, cys_val: u8, pct_val: u8| -> bool {
-        if cys_val == u8::MAX {
-            return false;
+    let mut visit = |raw_id: u32, raw_cnt: u8, seq_len: u16| {
+        if raw_cnt == u8::MAX {
+            if let Some(ref ovf) = ovf_opt {
+                let exact_cnt = if is_cys {
+                    ovf.lookup_cys(raw_id)
+                } else {
+                    ovf.lookup_pro(raw_id)
+                }
+                .unwrap_or(u16::from(raw_cnt));
+                let bp = exact_residue_pct_bp(exact_cnt, seq_len);
+                sel.push(dir.to_u16_primary(bp), raw_id);
+            } else {
+                hit_legacy_sentinel = true;
+            }
+            return;
         }
-        let bucket = dir.to_u8_bucket(pct_val);
-        if hist.is_full() && bucket > hist.cutoff_bucket() {
-            return false;
-        }
-        hist.push(bucket, raw_id, min_bucket)
+        let bp = exact_residue_pct_bp(u16::from(raw_cnt), seq_len);
+        sel.push(dir.to_u16_primary(bp), raw_id);
     };
+
     match classify_bitmap_scan(bitmap, limit) {
         BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
-            for (raw_id, (&c, &p)) in
-                (start_id..).zip(cys_col[range.clone()].iter().zip(&pct_col[range]))
+            for (raw_id, (&cnt, &len)) in
+                (start_id..).zip(cnt_col[range.clone()].iter().zip(&seq_lens[range]))
             {
-                if push_one(raw_id, c, p) {
-                    break;
-                }
+                visit(raw_id, cnt, len);
             }
         }
         BitmapScanStrategy::ContiguousRuns => {
             let mut it = bitmap.iter();
-            'runs: while let Some(range_inc) = it.next_range() {
+            while let Some(range_inc) = it.next_range() {
                 let Some((start_id, range)) = clamp_inclusive_run(range_inc, limit) else {
                     break;
                 };
-                for (raw_id, (&c, &p)) in
-                    (start_id..).zip(cys_col[range.clone()].iter().zip(&pct_col[range]))
+                for (raw_id, (&cnt, &len)) in
+                    (start_id..).zip(cnt_col[range.clone()].iter().zip(&seq_lens[range]))
                 {
-                    if push_one(raw_id, c, p) {
-                        break 'runs;
-                    }
+                    visit(raw_id, cnt, len);
                 }
             }
         }
@@ -1083,16 +1138,12 @@ pub(super) fn collect_cys_pct_with_overflow_selector(
                 if idx >= limit {
                     break;
                 }
-                if push_one(raw_id, cys_col[idx], pct_col[idx]) {
-                    break;
-                }
+                visit(raw_id, cnt_col[idx], seq_lens[idx]);
             }
         }
     }
-    for r in hist.into_ranked_page(0, k) {
-        sel.push(r.primary_rank, r.raw_seq_id);
-    }
-    sel
+    sel.tighten_threshold();
+    (sel, hit_legacy_sentinel)
 }
 
 /// Closed ADT selecting which saturation end(s) to collect during legacy pre-`PVOVF1`
@@ -1254,11 +1305,9 @@ pub(in crate::dsl::eval) fn push_planar_biophys_bitmap_into_u64_selector(
         bounds,
         k,
     } = spec_in;
-    if col_id == BiophysicsColumnId::CysPct
-        && let Some(ovf) = soa.overflow()
-        && !ovf.cys_entries().0.is_empty()
-    {
-        let branch_sel = collect_cys_pct_with_overflow_selector(view, soa, &ovf, bitmap, dir, k);
+    if col_id == BiophysicsColumnId::CysPct {
+        let (branch_sel, _) =
+            collect_residue_pct_bp_selector(view, soa, bitmap, OverflowSortSpec::CysPct, dir, k);
         for r in branch_sel.into_ranked_page(0, k) {
             selector.push(r.primary_rank, r.raw_seq_id);
         }
@@ -1361,113 +1410,6 @@ pub(super) fn collect_topology_component_u8_hist(
                     break;
                 };
                 let bucket = dir.to_u8_bucket(field.unpack(q));
-                if hist.is_full() && bucket > hist.cutoff_bucket() {
-                    continue;
-                }
-                if hist.push(bucket, raw_id, min_possible_bucket) {
-                    break;
-                }
-            }
-        }
-    }
-    hist
-}
-
-#[inline]
-fn pro_pct_q_with_overflow(
-    pro_u8: u8,
-    seq_len: u16,
-    raw_id: u32,
-    ovf_opt: Option<&BiophysOverflowView<'_>>,
-) -> u8 {
-    if pro_u8 == u8::MAX
-        && let Some(ovf) = ovf_opt
-        && let Some(exact_pro) = ovf.lookup_pro(raw_id)
-    {
-        return exact_residue_pct_q(exact_pro, seq_len);
-    }
-    member_pro_pct_q(pro_u8, seq_len)
-}
-
-#[inline]
-fn push_pro_pct_slice(
-    hist: &mut TopKHist256,
-    pro_slice: &[u8],
-    len_slice: &[u16],
-    ovf_opt: Option<&BiophysOverflowView<'_>>,
-    start_id: u32,
-    dir: SortDirection,
-    min_possible_bucket: u8,
-) -> bool {
-    let n = pro_slice.len().min(len_slice.len());
-    for i in 0..n {
-        let raw_id = start_id.saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
-        let pct_q = pro_pct_q_with_overflow(pro_slice[i], len_slice[i], raw_id, ovf_opt);
-        let bucket = dir.to_u8_bucket(pct_q);
-        if hist.is_full() && bucket > hist.cutoff_bucket() {
-            continue;
-        }
-        if hist.push(bucket, raw_id, min_possible_bucket) {
-            return true;
-        }
-    }
-    false
-}
-
-pub(super) fn collect_pro_pct_hist(
-    view: &PinnedIndexView<'_>,
-    soa: &SoaBiophysView<'_>,
-    bitmap: &RoaringBitmap,
-    dir: SortDirection,
-    k: usize,
-) -> TopKHist256 {
-    let pro_col = soa.column(BiophysicsColumnId::ProCount);
-    let seq_lens = view.seq_lens();
-    let limit = pro_col.len().min(seq_lens.len());
-    let ovf_opt = soa.overflow();
-    let mut hist = TopKHist256::with_capacity(k);
-    let min_possible_bucket = dir.to_u8_bucket(if dir.is_desc() { 200 } else { 0 });
-
-    match classify_bitmap_scan(bitmap, limit) {
-        BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
-            let _ = push_pro_pct_slice(
-                &mut hist,
-                &pro_col[range.clone()],
-                &seq_lens[range],
-                ovf_opt.as_ref(),
-                start_id,
-                dir,
-                min_possible_bucket,
-            );
-        }
-        BitmapScanStrategy::ContiguousRuns => {
-            let mut it = bitmap.iter();
-            while let Some(range_inc) = it.next_range() {
-                let Some((start_id, range)) = clamp_inclusive_run(range_inc, limit) else {
-                    break;
-                };
-                if push_pro_pct_slice(
-                    &mut hist,
-                    &pro_col[range.clone()],
-                    &seq_lens[range],
-                    ovf_opt.as_ref(),
-                    start_id,
-                    dir,
-                    min_possible_bucket,
-                ) {
-                    break;
-                }
-            }
-        }
-        BitmapScanStrategy::SparseElements => {
-            for raw_id in bitmap {
-                let idx = raw_id as usize;
-                if idx >= limit {
-                    break;
-                }
-                let pct_q =
-                    pro_pct_q_with_overflow(pro_col[idx], seq_lens[idx], raw_id, ovf_opt.as_ref());
-                let bucket = dir.to_u8_bucket(pct_q);
                 if hist.is_full() && bucket > hist.cutoff_bucket() {
                     continue;
                 }

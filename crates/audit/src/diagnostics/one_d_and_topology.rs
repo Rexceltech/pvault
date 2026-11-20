@@ -929,7 +929,7 @@ fn build_long_disordered_segment_diagnostic(
                 crop_abstention_reason,
                 is_cropped_slice,
             );
-            let span_len = idr_span.map_or(u16::from(chain.longest_idr), |s| s.len_u16());
+            let span_len = idr_span.map_or(chain.longest_idr, |s| s.len_u16());
             (
                 ConstructDiagnosticSeverity::Warning,
                 format!(

@@ -8,11 +8,11 @@ use pvault_core::predicates::{CompiledBiophysHybrid, SentinelOverlap};
 use pvault_core::types::{ClusterId, Percentage, SeqId, SeqLenInterval, TaxId};
 
 use super::domains::{
-    DiscreteInterval, DomainVerdict, ExactF32Interval, U8Bitset256, check_f32_domain_bounds,
-    interval_to_u16_pred, interval_to_u32_pred, is_positive_interval_pred, map_numeric_to_u32,
-    tighten_interval, trim_interval_exclusions, update_residue_count_bound,
+    DiscreteDomainVal, DiscreteInterval, DomainVerdict, ExactF32Interval, U8Bitset256,
+    check_f32_domain_bounds, interval_to_u16_pred, interval_to_u32_pred, is_positive_interval_pred,
+    map_numeric_to_u32, tighten_interval, trim_interval_exclusions, update_residue_count_bound,
 };
-use super::{bump_rewrite, optimize_node};
+use super::{OptimizerConfig, bump_rewrite, optimize_node};
 use crate::dsl::ast::{
     self, CompOp, ConformationFilter, FieldPredicate, FilterExpr, FusedDescriptionPredicate,
     NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
@@ -119,12 +119,12 @@ struct AndConjunctionState {
     max_motif_min_len: u16,
     min_motif_max_len: Option<u16>,
     max_conformations_allowed: f32,
-    curated_sp: bool,
+    cfg: OptimizerConfig,
     kept_exprs: Vec<FilterExpr>,
 }
 
 impl AndConjunctionState {
-    fn new(cap: usize, curated_sp: bool) -> Self {
+    fn new(cap: usize, cfg: OptimizerConfig) -> Self {
         Self {
             seq_len_iv: DiscreteInterval::full(0u16, u16::MAX),
             seq_len_pred_count: 0,
@@ -176,8 +176,133 @@ impl AndConjunctionState {
             max_motif_min_len: 0,
             min_motif_max_len: None,
             max_conformations_allowed: f32::INFINITY,
-            curated_sp,
+            cfg,
             kept_exprs: Vec::with_capacity(cap),
+        }
+    }
+
+    fn absorb_relational_interval<T: DiscreteDomainVal>(
+        &mut self,
+        full_bounds: (T, T),
+        np: &NumericPredicate<T>,
+        slot: &mut DiscreteInterval<T>,
+        pred: FieldPredicate,
+        rewrites: &mut u16,
+    ) -> bool {
+        if self.cfg.is_p3d_chain() {
+            // `1:N` relational fields on `FROM structures`: check single-predicate emptiness only,
+            // never contracting across distinct conjuncts (`INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
+            let mut local = DiscreteInterval::full(full_bounds.0, full_bounds.1);
+            tighten_interval(&mut local, np);
+            if local.is_contradictory() {
+                bump_rewrite(rewrites);
+                return false;
+            }
+            self.kept_exprs.push(FilterExpr::Pred(pred));
+            return true;
+        }
+        tighten_interval(slot, np);
+        if slot.is_contradictory() {
+            bump_rewrite(rewrites);
+            return false;
+        }
+        self.kept_exprs.push(FilterExpr::Pred(pred));
+        true
+    }
+
+    fn absorb_relational_id_or_len_pred(
+        &mut self,
+        pred: FieldPredicate,
+        rewrites: &mut u16,
+    ) -> bool {
+        match &pred {
+            FieldPredicate::CentroidLen(np) => {
+                let np = np.clone();
+                let mut slot = core::mem::replace(
+                    &mut self.centroid_len_iv,
+                    DiscreteInterval::full(0u16, u16::MAX),
+                );
+                if !self.cfg.is_p3d_chain() {
+                    self.centroid_len_pred_count += 1;
+                }
+                let ok = self.absorb_relational_interval(
+                    (0u16, u16::MAX),
+                    &np,
+                    &mut slot,
+                    pred,
+                    rewrites,
+                );
+                self.centroid_len_iv = slot;
+                ok
+            }
+            FieldPredicate::ClusterSize(np) => {
+                let np = np.clone();
+                let mut slot = core::mem::replace(
+                    &mut self.cluster_size_iv,
+                    DiscreteInterval::full(1u32, u32::MAX),
+                );
+                if !self.cfg.is_p3d_chain() {
+                    self.cluster_size_pred_count += 1;
+                }
+                let ok = self.absorb_relational_interval(
+                    (1u32, u32::MAX),
+                    &np,
+                    &mut slot,
+                    pred,
+                    rewrites,
+                );
+                self.cluster_size_iv = slot;
+                ok
+            }
+            FieldPredicate::ClusterId(np) => {
+                let u32_np = map_numeric_to_u32(np, ClusterId::get);
+                let mut slot = core::mem::replace(
+                    &mut self.cluster_id_iv,
+                    DiscreteInterval::full(0u32, u32::MAX - 1),
+                );
+                let ok = self.absorb_relational_interval(
+                    (0u32, u32::MAX - 1),
+                    &u32_np,
+                    &mut slot,
+                    pred,
+                    rewrites,
+                );
+                self.cluster_id_iv = slot;
+                ok
+            }
+            FieldPredicate::SeqId(np) => {
+                let u32_np = map_numeric_to_u32(np, SeqId::get);
+                let mut slot = core::mem::replace(
+                    &mut self.seq_id_iv,
+                    DiscreteInterval::full(0u32, u32::MAX - 1),
+                );
+                let ok = self.absorb_relational_interval(
+                    (0u32, u32::MAX - 1),
+                    &u32_np,
+                    &mut slot,
+                    pred,
+                    rewrites,
+                );
+                self.seq_id_iv = slot;
+                ok
+            }
+            FieldPredicate::FamilyId(np) => {
+                let np = np.clone();
+                let mut slot = core::mem::replace(
+                    &mut self.family_id_iv,
+                    DiscreteInterval::full(0u32, u32::MAX - 1),
+                );
+                let ok = self.absorb_relational_interval(
+                    (0u32, u32::MAX - 1),
+                    &np,
+                    &mut slot,
+                    pred,
+                    rewrites,
+                );
+                self.family_id_iv = slot;
+                ok
+            }
+            _ => unreachable!("only relational id/len predicates dispatched here"),
         }
     }
 
@@ -201,61 +326,30 @@ impl AndConjunctionState {
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
-            FieldPredicate::CentroidLen(np) => {
-                self.centroid_len_pred_count += 1;
-                tighten_interval(&mut self.centroid_len_iv, np);
-                if self.centroid_len_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return false;
-                }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::ClusterSize(np) => {
-                self.cluster_size_pred_count += 1;
-                tighten_interval(&mut self.cluster_size_iv, np);
-                if self.cluster_size_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return false;
-                }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::ClusterId(np) => {
-                let u32_np = map_numeric_to_u32(np, ClusterId::get);
-                tighten_interval(&mut self.cluster_id_iv, &u32_np);
-                if self.cluster_id_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return false;
-                }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::SeqId(np) => {
-                let u32_np = map_numeric_to_u32(np, SeqId::get);
-                tighten_interval(&mut self.seq_id_iv, &u32_np);
-                if self.seq_id_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return false;
-                }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
+            FieldPredicate::CentroidLen(_)
+            | FieldPredicate::ClusterSize(_)
+            | FieldPredicate::ClusterId(_)
+            | FieldPredicate::SeqId(_)
+            | FieldPredicate::FamilyId(_) => {
+                return self.absorb_relational_id_or_len_pred(pred, rewrites);
             }
             FieldPredicate::TaxId(np) => {
                 let u32_np = map_numeric_to_u32(np, TaxId::get);
-                if !is_negated_numeric_pred(&u32_np) {
+                let lo = u32::from(!is_negated_numeric_pred(&u32_np));
+                if !is_negated_numeric_pred(&u32_np) && !self.cfg.is_p3d_chain() {
                     self.tax_id_iv.tighten_lo(1);
                 }
-                tighten_interval(&mut self.tax_id_iv, &u32_np);
-                if self.tax_id_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return false;
-                }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
-            }
-            FieldPredicate::FamilyId(np) => {
-                tighten_interval(&mut self.family_id_iv, np);
-                if self.family_id_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return false;
-                }
-                self.kept_exprs.push(FilterExpr::Pred(pred));
+                let mut slot =
+                    core::mem::replace(&mut self.tax_id_iv, DiscreteInterval::full(0u32, u32::MAX));
+                let ok = self.absorb_relational_interval(
+                    (lo, u32::MAX),
+                    &u32_np,
+                    &mut slot,
+                    pred,
+                    rewrites,
+                );
+                self.tax_id_iv = slot;
+                return ok;
             }
             _ => return self.absorb_secondary_pred(pred, rewrites),
         }
@@ -265,6 +359,10 @@ impl AndConjunctionState {
     fn absorb_secondary_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) -> bool {
         match &pred {
             FieldPredicate::IsCentroid(want) => {
+                if self.cfg.is_p3d_chain() {
+                    self.push_unique_pred(pred, rewrites);
+                    return true;
+                }
                 if let Some(prev) = self.is_centroid_val {
                     bump_rewrite(rewrites);
                     return prev == *want;
@@ -273,6 +371,10 @@ impl AndConjunctionState {
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::Reviewed(want) => {
+                if self.cfg.is_p3d_chain() {
+                    self.push_unique_pred(pred, rewrites);
+                    return true;
+                }
                 if let Some(prev) = self.reviewed_val {
                     bump_rewrite(rewrites);
                     return prev == *want;
@@ -300,8 +402,15 @@ impl AndConjunctionState {
             FieldPredicate::Biophysics1d { metric, pred: np } => {
                 let hybrid = np.compile_biophys_hybrid(*metric);
                 let verdict = self.absorb_biophysics_1d(*metric, np, &hybrid);
+                let active_bins = if self.cfg.float_precision.is_exact()
+                    || matches!(*metric, BiophysicsMetric::CysPct | BiophysicsMetric::ProPct)
+                {
+                    &hybrid.possible
+                } else {
+                    &hybrid.quantized_with_sentinels
+                };
                 if verdict == DomainVerdict::AlwaysFalse
-                    || (hybrid.possible.is_always_false()
+                    || (active_bins.is_always_false()
                         && hybrid.sentinel_overlap == SentinelOverlap::None)
                 {
                     bump_rewrite(rewrites);
@@ -738,43 +847,52 @@ impl AndConjunctionState {
         np: &NumericPredicate<f32>,
         hybrid: &CompiledBiophysHybrid,
     ) -> DomainVerdict {
-        let possible = &hybrid.possible;
+        let bins = if self.cfg.float_precision.is_exact()
+            || matches!(metric, BiophysicsMetric::CysPct | BiophysicsMetric::ProPct)
+        {
+            &hybrid.possible
+        } else {
+            &hybrid.quantized_with_sentinels
+        };
+        let gravy_limit = if self.cfg.float_precision.is_exact() {
+            4.5
+        } else {
+            // Reachable quantized bin range (`±113 * 0.04 = ±4.52`, `INV-DSL-FLOAT-PRECISION-1`).
+            4.52
+        };
         match metric {
             BiophysicsMetric::IsoelectricPoint => {
-                if !Self::tighten_u8_bin_bounds(possible, &mut self.min_pi_q, &mut self.max_pi_q) {
+                if !Self::tighten_u8_bin_bounds(bins, &mut self.min_pi_q, &mut self.max_pi_q) {
                     return DomainVerdict::AlwaysFalse;
                 }
                 self.tighten_exact_float_domain(metric, np, 0.0, 14.0)
             }
             BiophysicsMetric::Gravy => {
-                if !Self::tighten_i8_bin_bounds(
-                    possible,
-                    &mut self.min_gravy_q,
-                    &mut self.max_gravy_q,
-                ) {
+                if !Self::tighten_i8_bin_bounds(bins, &mut self.min_gravy_q, &mut self.max_gravy_q)
+                {
                     return DomainVerdict::AlwaysFalse;
                 }
-                self.tighten_exact_float_domain(metric, np, -4.5, 4.5)
+                self.tighten_exact_float_domain(metric, np, -gravy_limit, gravy_limit)
             }
             BiophysicsMetric::MaxHydropathyWindow19 => {
                 if !Self::tighten_i8_bin_bounds(
-                    possible,
+                    bins,
                     &mut self.min_hydro_19_q,
                     &mut self.max_hydro_19_q,
                 ) {
                     return DomainVerdict::AlwaysFalse;
                 }
-                self.tighten_exact_float_domain(metric, np, -4.5, 4.5)
+                self.tighten_exact_float_domain(metric, np, -gravy_limit, gravy_limit)
             }
             BiophysicsMetric::AliphaticIndex => {
-                if !Self::tighten_u8_bin_bounds(possible, &mut self.min_ai_q, &mut self.max_ai_q) {
+                if !Self::tighten_u8_bin_bounds(bins, &mut self.min_ai_q, &mut self.max_ai_q) {
                     return DomainVerdict::AlwaysFalse;
                 }
                 self.tighten_exact_float_domain(metric, np, 0.0, 390.0)
             }
             BiophysicsMetric::NetChargePh74 => {
                 if !Self::tighten_i8_bin_bounds(
-                    possible,
+                    bins,
                     &mut self.min_charge_q,
                     &mut self.max_charge_q,
                 ) {
@@ -784,19 +902,19 @@ impl AndConjunctionState {
                 self.tighten_exact_float_domain(metric, np, -66_000.0, 66_000.0)
             }
             BiophysicsMetric::CysPct => {
-                if let Some(max_q) = possible.max_active_u8_bin() {
+                if let Some(max_q) = bins.max_active_u8_bin() {
                     self.max_cys_pct_q = self.max_cys_pct_q.min(max_q);
                 }
                 self.tighten_exact_float_domain(metric, np, 0.0, 100.0)
             }
             BiophysicsMetric::AromaticPct => {
-                if let Some(max_q) = possible.max_active_u8_bin() {
+                if let Some(max_q) = bins.max_active_u8_bin() {
                     self.max_aromatic_pct_q = self.max_aromatic_pct_q.min(max_q);
                 }
                 self.tighten_exact_float_domain(metric, np, 0.0, 100.0)
             }
             BiophysicsMetric::ShannonEntropyBits => {
-                if let Some(max_q) = possible.max_active_u8_bin() {
+                if let Some(max_q) = bins.max_active_u8_bin() {
                     self.max_entropy_q = self.max_entropy_q.min(max_q);
                 }
                 self.tighten_exact_float_domain(metric, np, 0.0, 4.322)
@@ -815,13 +933,13 @@ impl AndConjunctionState {
             BiophysicsMetric::MolecularWeightDa => self.absorb_molecular_weight_da(np),
             BiophysicsMetric::Topology | BiophysicsMetric::LongestIdr => DomainVerdict::Keep,
             BiophysicsMetric::Uv280Extinction => {
-                if let Some(max_q) = possible.max_active_u8_bin() {
+                if let Some(max_q) = bins.max_active_u8_bin() {
                     self.max_a280_q = self.max_a280_q.min(max_q);
                 }
                 self.tighten_exact_float_domain(metric, np, 0.0, 30.0)
             }
             BiophysicsMetric::FractionChargedResidues => {
-                if let Some(max_q) = possible.max_active_u8_bin() {
+                if let Some(max_q) = bins.max_active_u8_bin() {
                     self.max_fcr_q = self.max_fcr_q.min(max_q);
                 }
                 self.tighten_exact_float_domain(metric, np, 0.0, 1.0)
@@ -909,7 +1027,10 @@ impl AndConjunctionState {
             bump_rewrite(rewrites);
             return CrossTierPropagationOutcome::Contradiction;
         }
-        if self.implies_multi_conformation && self.max_conformations_allowed < 2.0 - 1e-4 {
+        if self.cfg.is_p3d_chain()
+            && self.implies_multi_conformation
+            && self.max_conformations_allowed < 2.0 - 1e-4
+        {
             bump_rewrite(rewrites);
             return CrossTierPropagationOutcome::Contradiction;
         }
@@ -932,11 +1053,13 @@ impl AndConjunctionState {
             inject_seq_len_bound |= self.seq_len_iv.tighten_hi(mw_iv.max());
         }
 
-        if !self.propagate_centroid_equivalence(
-            rewrites,
-            &mut inject_seq_len_bound,
-            &mut inject_centroid_len_bound,
-        ) {
+        if !self.cfg.is_p3d_chain()
+            && !self.propagate_centroid_equivalence(
+                rewrites,
+                &mut inject_seq_len_bound,
+                &mut inject_centroid_len_bound,
+            )
+        {
             return CrossTierPropagationOutcome::Contradiction;
         }
 
@@ -945,13 +1068,13 @@ impl AndConjunctionState {
         // synthetic `SeqLen` / `CentroidLen` AST nodes.
         if self.max_motif_min_len > 0 {
             self.seq_len_iv.tighten_lo(self.max_motif_min_len);
-            if self.is_centroid_val == Some(true) {
+            if !self.cfg.is_p3d_chain() && self.is_centroid_val == Some(true) {
                 self.centroid_len_iv.tighten_lo(self.max_motif_min_len);
             }
         }
         if let Some(m_max) = self.min_motif_max_len {
             self.seq_len_iv.tighten_hi(m_max);
-            if self.is_centroid_val == Some(true) {
+            if !self.cfg.is_p3d_chain() && self.is_centroid_val == Some(true) {
                 self.centroid_len_iv.tighten_hi(m_max);
             }
         }
@@ -1059,7 +1182,15 @@ impl AndConjunctionState {
         } else {
             0.0
         };
-        self.float_bound_below_min_dto(BiophysicsMetric::CysPct, pct_floor(b.min_cys))
+        let cys_pct_impossible =
+            self.float_bound_below_min_dto(BiophysicsMetric::CysPct, pct_floor(b.min_cys));
+        if !self.cfg.float_precision.is_exact() {
+            // In `Quantized` mode, continuous-float columns evaluate on their stored 8-bit grid
+            // (where small non-zero values can round to bin `0`), so only RAM-exact `CysPct`
+            // may prune via unquantized display-rounded floors (`INV-DSL-FLOAT-PRECISION-1`).
+            return cys_pct_impossible;
+        }
+        cys_pct_impossible
             || self
                 .float_bound_below_min_dto(BiophysicsMetric::AromaticPct, pct_floor(b.min_aromatic))
             || self.float_bound_below_min_dto(
@@ -1075,15 +1206,16 @@ impl AndConjunctionState {
         const _: () = assert!((BiophysicsMetric::ProPct as usize) < 18);
         let max_wy_u8 = u8::try_from(self.max_trp_tyr_count.min(255)).unwrap_or(255);
         let b = pattern.composition_bounds();
+        let zero_bin_impossible = (b.min_aromatic >= 1 && self.max_aromatic_pct_q == 0)
+            || (b.min_charged_dekr >= 1 && self.max_fcr_q == 0)
+            || (b.min_aliphatic >= 1 && self.max_ai_q == 0)
+            || ((b.min_trp_tyr >= 1 || b.min_cys >= 2) && self.max_a280_q == 0)
+            || (b.min_distinct_canon_classes >= 2 && self.max_entropy_q == 0);
         let impossible_by_lower = b.min_cys > self.max_cys_count
             || b.min_trp_tyr > self.max_trp_tyr_count
             || b.min_pro > self.max_pro_count
             || (b.min_cys >= 1 && self.max_cys_pct_q == 0)
-            || (b.min_aromatic >= 1 && self.max_aromatic_pct_q == 0)
-            || (b.min_charged_dekr >= 1 && self.max_fcr_q == 0)
-            || (b.min_aliphatic >= 1 && self.max_ai_q == 0)
-            || ((b.min_trp_tyr >= 1 || b.min_cys >= 2) && self.max_a280_q == 0)
-            || (b.min_distinct_canon_classes >= 2 && self.max_entropy_q == 0)
+            || zero_bin_impossible
             || self.motif_impossible_by_display_rounded_floor(b)
             || b.required_min_hydro_19_q(max_wy_u8)
                 .is_some_and(|req_q| req_q > self.max_hydro_19_q);
@@ -1107,7 +1239,7 @@ impl AndConjunctionState {
         let sp_forced_false = self.has_signal_peptide_val == Some(false)
             || self.intact_n_term_val == Some(false)
             || self.seq_len_iv.hi < 35;
-        let impossible_by_topo = (!self.curated_sp && b.implies_mature_tm() && tm_forced_zero)
+        let impossible_by_topo = (!self.cfg.curated_sp && b.implies_mature_tm() && tm_forced_zero)
             || ((b.implies_sp_or_tm() || b.implies_mature_tm())
                 && tm_forced_zero
                 && sp_forced_false);
@@ -1335,7 +1467,7 @@ impl AndConjunctionState {
 
 pub(super) fn optimize_and(
     children: &[FilterExpr],
-    curated_sp: bool,
+    cfg: OptimizerConfig,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
@@ -1348,7 +1480,7 @@ pub(super) fn optimize_and(
         let mut sub_bounds = None;
         let opt = match c {
             FilterExpr::Pred(p) => FilterExpr::Pred(p),
-            other => optimize_node(&other, curated_sp, rewrites, &mut sub_bounds),
+            other => optimize_node(&other, cfg, rewrites, &mut sub_bounds),
         };
         match opt {
             FilterExpr::All => {
@@ -1375,7 +1507,7 @@ pub(super) fn optimize_and(
         return FilterExpr::All;
     }
 
-    let mut state = AndConjunctionState::new(flat.len() + 2, curated_sp);
+    let mut state = AndConjunctionState::new(flat.len() + 2, cfg);
     for iv in child_len_bounds {
         state.seq_len_iv.tighten_lo(iv.min());
         state.seq_len_iv.tighten_hi(iv.max());

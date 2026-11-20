@@ -104,6 +104,8 @@ const fn is_negated_string_pred(sp: &StringMatchPredicate) -> bool {
         } | StringMatchPredicate::InSet {
             polarity: PredicatePolarity::Negated,
             ..
+        } | StringMatchPredicate::AnyNonEmpty {
+            polarity: PredicatePolarity::Negated,
         }
     )
 }

@@ -84,88 +84,20 @@ pub(super) fn extract_positive_prosite_patterns<'a>(
     }
 }
 
-fn flatten_top_level_and<'a>(expr: &'a FilterExpr, out: &mut Vec<&'a FilterExpr>) {
-    match expr {
-        FilterExpr::And(children) => {
-            for c in children {
-                flatten_top_level_and(c, out);
-            }
-        }
-        other => out.push(other),
-    }
-}
-
-pub(super) fn extract_standalone_prosite_query(expr: &FilterExpr) -> Option<(&str, FilterExpr)> {
-    match expr {
-        FilterExpr::Pred(FieldPredicate::PrositeMotif {
-            raw,
-            polarity: PredicatePolarity::Positive,
-            ..
-        }) => Some((raw.as_str(), FilterExpr::All)),
-        FilterExpr::And(_) => {
-            let mut flat = Vec::new();
-            flatten_top_level_and(expr, &mut flat);
-            let mut found_raw: Option<&str> = None;
-            let mut rest = Vec::with_capacity(flat.len());
-            for c in flat {
-                if found_raw.is_none()
-                    && let FilterExpr::Pred(FieldPredicate::PrositeMotif {
-                        raw,
-                        polarity: PredicatePolarity::Positive,
-                        ..
-                    }) = c
-                {
-                    found_raw = Some(raw.as_str());
-                } else {
-                    rest.push(c.clone());
-                }
-            }
-            let raw = found_raw?;
-            let rest_expr = match rest.len() {
-                0 => FilterExpr::All,
-                1 => rest.into_iter().next().unwrap_or(FilterExpr::All),
-                _ => FilterExpr::And(rest),
-            };
-            Some((raw, rest_expr))
-        }
-        _ => None,
-    }
-}
-
 const MAX_INLINE_CHAIN_COFACTORS: usize = 8;
 const MAX_INLINE_CHAIN_DESC_BYTES: usize = 160;
 
-fn select_requests_column(select: &pvault_query::dsl::QuerySelectSpec, names: &[&str]) -> bool {
+fn select_requests_column(
+    select: &pvault_query::dsl::QuerySelectSpec,
+    targets: &[pvault_query::dsl::SelectColumn],
+) -> bool {
     match select {
         pvault_query::dsl::QuerySelectSpec::All => false,
         pvault_query::dsl::QuerySelectSpec::Columns(cols) => {
-            cols.iter().any(|c| names.contains(&c.as_str()))
+            cols.iter().any(|c| targets.contains(c))
         }
     }
 }
-
-const BIOPHYS_SELECT_COLUMNS: &[&str] = &[
-    "biophysics",
-    "pi",
-    "charge",
-    "gravy",
-    "cys",
-    "cys_pct",
-    "aromatic_pct",
-    "trp_tyr",
-    "seq_entropy",
-    "mw",
-    "aliphatic_index",
-    "pro",
-    "pro_pct",
-    "a280",
-    "fcr",
-    "max_hydro_19",
-    "tm_helices",
-    "has_signal_peptide",
-    "coiled_coils",
-    "longest_idr",
-];
 
 fn insert_structure_chain_optional_fields(
     map: &mut serde_json::Map<String, Value>,
@@ -174,19 +106,20 @@ fn insert_structure_chain_optional_fields(
     select: &pvault_query::dsl::QuerySelectSpec,
     sort: FilterSortOrder,
 ) {
+    use pvault_query::dsl::SelectColumn as Sc;
     if (matches!(sort, FilterSortOrder::HelixPctDesc)
-        || select_requests_column(select, &["helix_pct"]))
+        || select_requests_column(select, &[Sc::HelixPct]))
         && let Some(h) = chain.helix_pct
     {
         map.insert("helix_pct".to_owned(), json!(h));
     }
     if (matches!(sort, FilterSortOrder::SheetPctDesc)
-        || select_requests_column(select, &["sheet_pct"]))
+        || select_requests_column(select, &[Sc::SheetPct]))
         && let Some(s) = chain.sheet_pct
     {
         map.insert("sheet_pct".to_owned(), json!(s));
     }
-    if select_requests_column(select, &["coil_pct"])
+    if select_requests_column(select, &[Sc::CoilPct])
         && let Some(c) = chain.coil_pct
     {
         map.insert("coil_pct".to_owned(), json!(c));
@@ -204,8 +137,7 @@ fn insert_structure_chain_optional_fields(
             map.insert("cofactors_truncated".to_owned(), json!(true));
         }
     }
-    let want_desc =
-        mask.has_description() || select_requests_column(select, &["description", "header"]);
+    let want_desc = mask.has_description() || select_requests_column(select, &[Sc::Description]);
     if want_desc && !chain.description.is_empty() {
         let mut end = chain.description.len().min(MAX_INLINE_CHAIN_DESC_BYTES);
         while end > 0 && !chain.description.is_char_boundary(end) {
@@ -218,7 +150,7 @@ fn insert_structure_chain_optional_fields(
         };
         map.insert("description".to_owned(), json!(preview));
     }
-    if (mask.has_biophysics() || select_requests_column(select, BIOPHYS_SELECT_COLUMNS))
+    if (mask.has_biophysics() || select.needs_biophysics())
         && let Some(ref bio) = chain.biophysics
     {
         map.insert("biophysics".to_owned(), json!(bio));

@@ -3,8 +3,8 @@
 use pvault_core::types::{Percentage, Residue};
 use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
 use pvault_query::dsl::{
-    FilterBiophysicsMode, FilterDescriptionPolicy, FilterRecordProjection, FilterSortChain,
-    FilterSortOrder,
+    FilterBiophysicsMode, FilterDescriptionPolicy, FilterFloatPrecision, FilterRecordProjection,
+    FilterSortChain, FilterSortOrder,
 };
 use pvault_query::reader::{
     AsrSubstitutionModel, ColumnConstraint, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
@@ -126,19 +126,22 @@ define_projection_mask! {
 }
 
 impl FilterProjectionMask {
-    /// Maps this MCP projection mask and `sort_order` into a [`FilterRecordProjection`],
+    /// Maps this MCP projection mask and `float_precision` into a [`FilterRecordProjection`],
     /// skipping `.pvpack` `HeaderPage` decompression when `description` is omitted and using
-    /// $O(1)$ quantized Section 6 `SoaBiophysView` metrics when `!sort_order.requires_materialized_refinement()`
-    /// (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+    /// $O(1)$ quantized Section 6 `SoaBiophysView` metrics under `Quantized` precision
+    /// (`INV-PHASE2-PREFETCH-AND-PROJECTION`, `INV-DSL-FLOAT-PRECISION-1`).
     #[inline]
     #[must_use]
-    pub const fn to_record_projection(self, sort_order: FilterSortOrder) -> FilterRecordProjection {
+    pub const fn to_record_projection(
+        self,
+        float_precision: FilterFloatPrecision,
+    ) -> FilterRecordProjection {
         let description = if self.has_description() {
             FilterDescriptionPolicy::IncludeDescription
         } else {
             FilterDescriptionPolicy::SkipDescription
         };
-        let biophysics = if sort_order.requires_materialized_refinement() {
+        let biophysics = if float_precision.is_exact() {
             FilterBiophysicsMode::ExactResidueDecode
         } else {
             FilterBiophysicsMode::SoaQuantizedFast
@@ -148,22 +151,12 @@ impl FilterProjectionMask {
 
     #[inline]
     #[must_use]
-    pub fn to_record_projection_chain(self, sort_chain: FilterSortChain) -> FilterRecordProjection {
-        let description = if self.has_description() {
-            FilterDescriptionPolicy::IncludeDescription
-        } else {
-            FilterDescriptionPolicy::SkipDescription
-        };
-        let needs_exact = sort_chain
-            .as_slice()
-            .iter()
-            .any(|s| s.requires_materialized_refinement());
-        let biophysics = if needs_exact {
-            FilterBiophysicsMode::ExactResidueDecode
-        } else {
-            FilterBiophysicsMode::SoaQuantizedFast
-        };
-        FilterRecordProjection::new(description, biophysics)
+    pub const fn to_record_projection_chain(
+        self,
+        _sort_chain: FilterSortChain,
+        float_precision: FilterFloatPrecision,
+    ) -> FilterRecordProjection {
+        self.to_record_projection(float_precision)
     }
 }
 
@@ -191,8 +184,8 @@ define_projection_mask! {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpPrositeScanMode {
-    #[default]
     CentroidFast = 1,
+    #[default]
     #[serde(alias = "member_verified")]
     Deep = 2,
 }
@@ -278,6 +271,8 @@ pub struct FilterMetadataParams {
     #[serde(default)]
     pub prosite_scan_mode: Option<McpPrositeScanMode>,
     #[serde(default)]
+    pub float_precision: Option<FilterFloatPrecision>,
+    #[serde(default)]
     pub include: Vec<FilterIncludeField>,
     #[serde(default)]
     pub output_path: Option<String>,
@@ -286,6 +281,14 @@ pub struct FilterMetadataParams {
 }
 
 impl FilterMetadataParams {
+    #[inline]
+    #[must_use]
+    pub const fn resolved_float_precision(&self) -> FilterFloatPrecision {
+        match self.float_precision {
+            Some(p) => p,
+            None => FilterFloatPrecision::Quantized,
+        }
+    }
     /// Resolves `self.sort` via [`FilterSortChain::parse_str`] (supporting single keys, SQL-style `<field> ASC|DESC`, and up to 4 comma-separated keys).
     pub fn resolved_sort_chain(&self) -> anyhow::Result<FilterSortChain> {
         let Some(ref raw) = self.sort else {

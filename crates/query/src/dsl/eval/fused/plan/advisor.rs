@@ -119,13 +119,19 @@ impl Tier0SubCost {
                 ..
             }) => Self::SingleKeyDictLookup,
             FieldPredicate::FamilyName(
-                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+                StringMatchPredicate::Contains { .. }
+                | StringMatchPredicate::Suffix { .. }
+                | StringMatchPredicate::AnyNonEmpty { .. },
             )
             | FieldPredicate::Gene(
-                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+                StringMatchPredicate::Contains { .. }
+                | StringMatchPredicate::Suffix { .. }
+                | StringMatchPredicate::AnyNonEmpty { .. },
             )
             | FieldPredicate::Ec(
-                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+                StringMatchPredicate::Contains { .. }
+                | StringMatchPredicate::Suffix { .. }
+                | StringMatchPredicate::AnyNonEmpty { .. },
             )
             | FieldPredicate::Species(_) => Self::DictionaryLinearScan,
             FieldPredicate::Accession(
@@ -367,38 +373,53 @@ impl Tier0IndexAdvisor<'_> {
         self.scale_parent_est(raw)
     }
 
-    fn estimate_family_name_sp(&self, sp: &StringMatchPredicate) -> CardinalityEstimate {
+    fn estimate_identity_cluster_family_name_sp(
+        &self,
+        sp: &StringMatchPredicate,
+    ) -> CardinalityEstimate {
         let n = self.priors.num_seqs;
-        if self.meta_idx.family_mapping_mode() == FamilyMappingMode::IdentityClusterCentroid {
-            let (count_keys, polarity) = match sp {
-                StringMatchPredicate::Exact { polarity, .. } => (1u64, *polarity),
-                StringMatchPredicate::InSet { values, polarity } => {
-                    if values.is_empty() {
-                        return match polarity {
-                            PredicatePolarity::Positive => CardinalityEstimate::exact(0),
-                            PredicatePolarity::Negated => {
-                                CardinalityEstimate::exact(self.universe_seqs)
-                            }
-                        };
-                    }
-                    (values.len() as u64, *polarity)
+        let (count_keys, polarity) = match sp {
+            StringMatchPredicate::Exact { polarity, .. } => (1u64, *polarity),
+            StringMatchPredicate::InSet { values, polarity } => {
+                if values.is_empty() {
+                    return match polarity {
+                        PredicatePolarity::Positive => CardinalityEstimate::exact(0),
+                        PredicatePolarity::Negated => {
+                            CardinalityEstimate::exact(self.universe_seqs)
+                        }
+                    };
                 }
-                StringMatchPredicate::Prefix { polarity, .. }
-                | StringMatchPredicate::Suffix { polarity, .. }
-                | StringMatchPredicate::Contains { polarity, .. } => (16u64, *polarity),
-            };
-            let pos = CardinalityEstimate::heuristic(
-                count_keys
-                    .saturating_mul(self.mean_cluster_size())
-                    .max(1)
-                    .min(n.max(1)),
-            );
-            let eff = match polarity {
-                PredicatePolarity::Positive => pos,
-                PredicatePolarity::Negated => pos.complement(n),
-            };
-            return self.scale_parent_est(eff);
+                (values.len() as u64, *polarity)
+            }
+            StringMatchPredicate::Prefix { polarity, .. }
+            | StringMatchPredicate::Suffix { polarity, .. }
+            | StringMatchPredicate::Contains { polarity, .. } => (16u64, *polarity),
+            StringMatchPredicate::AnyNonEmpty { polarity } => {
+                let est = match polarity {
+                    PredicatePolarity::Positive => CardinalityEstimate::heuristic(n),
+                    PredicatePolarity::Negated => CardinalityEstimate::heuristic(0),
+                };
+                return self.scale_parent_est(est);
+            }
+        };
+        let pos = CardinalityEstimate::heuristic(
+            count_keys
+                .saturating_mul(self.mean_cluster_size())
+                .max(1)
+                .min(n.max(1)),
+        );
+        let eff = match polarity {
+            PredicatePolarity::Positive => pos,
+            PredicatePolarity::Negated => pos.complement(n),
+        };
+        self.scale_parent_est(eff)
+    }
+
+    fn estimate_family_name_sp(&self, sp: &StringMatchPredicate) -> CardinalityEstimate {
+        if self.meta_idx.family_mapping_mode() == FamilyMappingMode::IdentityClusterCentroid {
+            return self.estimate_identity_cluster_family_name_sp(sp);
         }
+        let n = self.priors.num_seqs;
 
         let resolve_name = |name: &str| -> CardinalityEstimate {
             let fids = self.meta_idx.resolve_all_family_names(name);
@@ -451,6 +472,13 @@ impl Tier0IndexAdvisor<'_> {
                 let pos = CardinalityEstimate::heuristic(
                     self.mean_cluster_size().saturating_mul(16).min(n.max(1)),
                 );
+                match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                }
+            }
+            StringMatchPredicate::AnyNonEmpty { polarity } => {
+                let pos = CardinalityEstimate::heuristic((n / 2).max(u64::from(n > 0)));
                 match polarity {
                     PredicatePolarity::Positive => pos,
                     PredicatePolarity::Negated => pos.complement(n),
@@ -534,6 +562,13 @@ impl Tier0IndexAdvisor<'_> {
             | StringMatchPredicate::Suffix { polarity, .. }
             | StringMatchPredicate::Contains { polarity, .. } => {
                 let pos = CardinalityEstimate::heuristic(prefix_fallback.min(n.max(1)));
+                match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                }
+            }
+            StringMatchPredicate::AnyNonEmpty { polarity } => {
+                let pos = CardinalityEstimate::heuristic((n / 2).max(u64::from(n > 0)));
                 match polarity {
                     PredicatePolarity::Positive => pos,
                     PredicatePolarity::Negated => pos.complement(n),

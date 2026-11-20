@@ -19,9 +19,79 @@ mod tests;
 
 use pvault_core::types::SeqLenInterval;
 
-use super::ast::{FieldPredicate, FilterExpr};
+use super::ast::{FieldPredicate, FilterExpr, FilterFloatPrecision};
 use conjunction::optimize_and;
 use disjunction::optimize_or;
+
+/// Evaluation universe scope for the algebraic optimizer (`Option<OptimizerUniverseScope>` is 1 byte,
+/// `INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OptimizerUniverseScope {
+    /// Single `.pvault` sequence row universe where all fields are `1:1` per row.
+    #[default]
+    VaultSeq = 1,
+    /// `.p3d` structural chain universe where relational `.pvault` fields join `1:N` across sibling rows.
+    P3dChain = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<OptimizerUniverseScope>>() == 1);
+
+/// Cohesive `Copy` optimizer configuration parameter struct (`INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OptimizerConfig {
+    pub curated_sp: bool,
+    pub float_precision: FilterFloatPrecision,
+    pub scope: OptimizerUniverseScope,
+}
+
+impl OptimizerConfig {
+    /// Conservative vault-agnostic default (`curated_sp = true`, `Quantized`, `VaultSeq`).
+    #[inline]
+    #[must_use]
+    pub const fn vault_default() -> Self {
+        Self {
+            curated_sp: true,
+            float_precision: FilterFloatPrecision::Quantized,
+            scope: OptimizerUniverseScope::VaultSeq,
+        }
+    }
+
+    /// Optimizer configuration for a `.pvault` sequence vault with explicit SP & float-precision flags.
+    #[inline]
+    #[must_use]
+    pub const fn for_vault(curated_sp: bool, float_precision: FilterFloatPrecision) -> Self {
+        Self {
+            curated_sp,
+            float_precision,
+            scope: OptimizerUniverseScope::VaultSeq,
+        }
+    }
+
+    /// Optimizer configuration for `FROM structures` (`.p3d` chain universe with `1:N` relational isolation).
+    #[inline]
+    #[must_use]
+    pub const fn for_p3d_chain(float_precision: FilterFloatPrecision) -> Self {
+        Self {
+            curated_sp: true,
+            float_precision,
+            scope: OptimizerUniverseScope::P3dChain,
+        }
+    }
+
+    /// Returns a copy with `scope` overridden.
+    #[inline]
+    #[must_use]
+    pub const fn with_scope(mut self, scope: OptimizerUniverseScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    #[inline]
+    pub(super) const fn is_p3d_chain(self) -> bool {
+        matches!(self.scope, OptimizerUniverseScope::P3dChain)
+    }
+}
 
 /// Result of running [`optimize_filter_expr`] on a [`FilterExpr`].
 #[derive(Clone, Debug, PartialEq)]
@@ -37,22 +107,21 @@ pub struct OptimizedFilterPlan {
 }
 
 /// Optimizes `expr` into an [`OptimizedFilterPlan`] using conservative vault-agnostic rules
-/// (sound on both predicted and curated Swiss-Prot `FT SIGNAL` vaults).
+/// (sound on both predicted and curated Swiss-Prot `FT SIGNAL` vaults in default `Quantized` mode).
 #[must_use]
 pub fn optimize_filter_expr(expr: &FilterExpr) -> OptimizedFilterPlan {
-    optimize_filter_expr_with_curated_sp(expr, true)
+    optimize_filter_expr_with_config(expr, OptimizerConfig::vault_default())
 }
 
-/// Optimizes `expr` into an [`OptimizedFilterPlan`], parameterized by whether the target vault
-/// carries curated Swiss-Prot `FT SIGNAL` annotations (`VAULT_FLAG_CURATED_SIGNAL_PEPTIDE`).
+/// Optimizes `expr` into an [`OptimizedFilterPlan`] under an explicit [`OptimizerConfig`].
 #[must_use]
-pub fn optimize_filter_expr_with_curated_sp(
+pub fn optimize_filter_expr_with_config(
     expr: &FilterExpr,
-    curated_sp: bool,
+    cfg: OptimizerConfig,
 ) -> OptimizedFilterPlan {
     let mut rewrites = 0u16;
     let mut top_len_bounds: Option<SeqLenInterval> = None;
-    let optimized = optimize_node(expr, curated_sp, &mut rewrites, &mut top_len_bounds);
+    let optimized = optimize_node(expr, cfg, &mut rewrites, &mut top_len_bounds);
     let short_circuited_empty = optimized.is_empty();
     OptimizedFilterPlan {
         expr: optimized,
@@ -62,13 +131,34 @@ pub fn optimize_filter_expr_with_curated_sp(
     }
 }
 
+/// Optimizes `expr` into an [`OptimizedFilterPlan`], parameterized by whether the target vault
+/// carries curated Swiss-Prot `FT SIGNAL` annotations (`VAULT_FLAG_CURATED_SIGNAL_PEPTIDE`).
+#[must_use]
+pub fn optimize_filter_expr_with_curated_sp(
+    expr: &FilterExpr,
+    curated_sp: bool,
+) -> OptimizedFilterPlan {
+    optimize_filter_expr_with_config(
+        expr,
+        OptimizerConfig::for_vault(curated_sp, FilterFloatPrecision::Quantized),
+    )
+}
+
 pub(super) fn bump_rewrite(rewrites: &mut u16) {
     *rewrites = rewrites.saturating_add(1);
 }
 
+#[inline]
+fn try_invert_pred_in_cfg(pred: &FieldPredicate, cfg: OptimizerConfig) -> Option<FieldPredicate> {
+    if cfg.is_p3d_chain() && !pred.is_p3d_chain_native_total() {
+        return None;
+    }
+    pred.try_invert_total()
+}
+
 pub(super) fn optimize_node(
     expr: &FilterExpr,
-    curated_sp: bool,
+    cfg: OptimizerConfig,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
@@ -84,12 +174,12 @@ pub(super) fn optimize_node(
                 FilterExpr::Bitmap(bm.clone())
             }
         }
-        FilterExpr::Pred(pred) => optimize_single_pred(pred, curated_sp, rewrites, out_len_bounds),
+        FilterExpr::Pred(pred) => optimize_single_pred(pred, cfg, rewrites, out_len_bounds),
         FilterExpr::ClustersOf(inner) => {
             let mut inner_bounds = None;
-            let opt_inner = optimize_node(inner, curated_sp, rewrites, &mut inner_bounds);
+            let opt_inner = optimize_node(inner, cfg, rewrites, &mut inner_bounds);
             match opt_inner {
-                FilterExpr::All => {
+                FilterExpr::All if !cfg.is_p3d_chain() => {
                     bump_rewrite(rewrites);
                     FilterExpr::All
                 }
@@ -103,8 +193,14 @@ pub(super) fn optimize_node(
         FilterExpr::Chain(inner) => {
             // Existential over joined .p3d chains (`INV-DSL-EXISTENTIAL-OPT-1`):
             // never leak inner length/biophys bounds across scope, and `Chain(All)` == `has_3d = true` (NOT `All`).
+            // Inside `chain(...)`, every predicate evaluates 1:1 on a single `.p3d` chain (`P3dChain` scope).
             let mut inner_bounds = None;
-            let opt_inner = optimize_node(inner, curated_sp, rewrites, &mut inner_bounds);
+            let opt_inner = optimize_node(
+                inner,
+                cfg.with_scope(OptimizerUniverseScope::P3dChain),
+                rewrites,
+                &mut inner_bounds,
+            );
             match opt_inner {
                 FilterExpr::Empty => {
                     bump_rewrite(rewrites);
@@ -122,8 +218,14 @@ pub(super) fn optimize_node(
         FilterExpr::Protein(inner) => {
             // Existential over joined protein records (`INV-DSL-EXISTENTIAL-OPT-1`):
             // `Protein(All)` is false on unjoined orphan .p3d chains so it must NOT rewrite to `All`.
+            // Inside `protein(...)`, predicates evaluate 1:1 on a single joined `.pvault` row.
             let mut inner_bounds = None;
-            let opt_inner = optimize_node(inner, curated_sp, rewrites, &mut inner_bounds);
+            let opt_inner = optimize_node(
+                inner,
+                cfg.with_scope(OptimizerUniverseScope::VaultSeq),
+                rewrites,
+                &mut inner_bounds,
+            );
             match opt_inner {
                 FilterExpr::Empty => {
                     bump_rewrite(rewrites);
@@ -132,15 +234,15 @@ pub(super) fn optimize_node(
                 other => FilterExpr::Protein(Box::new(other)),
             }
         }
-        FilterExpr::Not(inner) => optimize_not(inner, curated_sp, rewrites, out_len_bounds),
-        FilterExpr::And(children) => optimize_and(children, curated_sp, rewrites, out_len_bounds),
-        FilterExpr::Or(children) => optimize_or(children, curated_sp, rewrites, out_len_bounds),
+        FilterExpr::Not(inner) => optimize_not(inner, cfg, rewrites, out_len_bounds),
+        FilterExpr::And(children) => optimize_and(children, cfg, rewrites, out_len_bounds),
+        FilterExpr::Or(children) => optimize_or(children, cfg, rewrites, out_len_bounds),
     }
 }
 
 fn optimize_not(
     inner: &FilterExpr,
-    curated_sp: bool,
+    cfg: OptimizerConfig,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
@@ -155,7 +257,7 @@ fn optimize_not(
         }
         FilterExpr::Not(double_inner) => {
             bump_rewrite(rewrites);
-            optimize_node(double_inner, curated_sp, rewrites, out_len_bounds)
+            optimize_node(double_inner, cfg, rewrites, out_len_bounds)
         }
         FilterExpr::Or(branches) => {
             // Asymmetric De Morgan: NOT (A OR B) -> (NOT A) AND (NOT B)
@@ -164,12 +266,12 @@ fn optimize_not(
                 .iter()
                 .map(|b| FilterExpr::Not(Box::new(b.clone())))
                 .collect();
-            optimize_and(&negated_branches, curated_sp, rewrites, out_len_bounds)
+            optimize_and(&negated_branches, cfg, rewrites, out_len_bounds)
         }
         FilterExpr::And(conjuncts) => {
             // Preserve multi-conjunct NOT (A AND B) so fused AND passes prune first!
             let mut inner_bounds = None;
-            let opt_and = optimize_and(conjuncts, curated_sp, rewrites, &mut inner_bounds);
+            let opt_and = optimize_and(conjuncts, cfg, rewrites, &mut inner_bounds);
             match opt_and {
                 FilterExpr::All => {
                     bump_rewrite(rewrites);
@@ -180,9 +282,9 @@ fn optimize_not(
                     FilterExpr::All
                 }
                 FilterExpr::Pred(p) => {
-                    if let Some(inv) = p.try_invert_total() {
+                    if let Some(inv) = try_invert_pred_in_cfg(&p, cfg) {
                         bump_rewrite(rewrites);
-                        optimize_single_pred(&inv, curated_sp, rewrites, out_len_bounds)
+                        optimize_single_pred(&inv, cfg, rewrites, out_len_bounds)
                     } else {
                         FilterExpr::Not(Box::new(FilterExpr::Pred(p)))
                     }
@@ -195,12 +297,12 @@ fn optimize_not(
             }
         }
         FilterExpr::Pred(p) => {
-            if let Some(inv) = p.try_invert_total() {
+            if let Some(inv) = try_invert_pred_in_cfg(p, cfg) {
                 bump_rewrite(rewrites);
-                optimize_single_pred(&inv, curated_sp, rewrites, out_len_bounds)
+                optimize_single_pred(&inv, cfg, rewrites, out_len_bounds)
             } else {
                 let mut inner_bounds = None;
-                let opt_p = optimize_single_pred(p, curated_sp, rewrites, &mut inner_bounds);
+                let opt_p = optimize_single_pred(p, cfg, rewrites, &mut inner_bounds);
                 match opt_p {
                     FilterExpr::All => {
                         bump_rewrite(rewrites);
@@ -216,7 +318,7 @@ fn optimize_not(
         }
         other => {
             let mut inner_bounds = None;
-            let opt_inner = optimize_node(other, curated_sp, rewrites, &mut inner_bounds);
+            let opt_inner = optimize_node(other, cfg, rewrites, &mut inner_bounds);
             match opt_inner {
                 FilterExpr::All => {
                     bump_rewrite(rewrites);
@@ -231,9 +333,9 @@ fn optimize_not(
                     *double_inner
                 }
                 FilterExpr::Pred(p) => {
-                    if let Some(inv) = p.try_invert_total() {
+                    if let Some(inv) = try_invert_pred_in_cfg(&p, cfg) {
                         bump_rewrite(rewrites);
-                        optimize_single_pred(&inv, curated_sp, rewrites, out_len_bounds)
+                        optimize_single_pred(&inv, cfg, rewrites, out_len_bounds)
                     } else {
                         FilterExpr::Not(Box::new(FilterExpr::Pred(p)))
                     }
@@ -248,7 +350,7 @@ fn optimize_not(
 /// tautological (`All`), or implies tight domain constraints.
 fn optimize_single_pred(
     pred: &FieldPredicate,
-    curated_sp: bool,
+    cfg: OptimizerConfig,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<SeqLenInterval>,
 ) -> FilterExpr {
@@ -256,7 +358,7 @@ fn optimize_single_pred(
     // domain bounds and tautology/contradiction rules apply uniformly.
     optimize_and(
         std::slice::from_ref(&FilterExpr::Pred(pred.clone())),
-        curated_sp,
+        cfg,
         rewrites,
         out_len_bounds,
     )

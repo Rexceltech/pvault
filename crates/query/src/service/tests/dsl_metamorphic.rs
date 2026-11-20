@@ -270,20 +270,148 @@ fn arb_query_statement_string() -> impl Strategy<Value = String> {
         " ORDER BY centroid_len_asc, cov_asc",
     ]);
     let lim = proptest::sample::select(&["", " LIMIT 10", " LIMIT 50 OFFSET 5"]);
+    let prec = proptest::sample::select(&["", " PRECISION QUANTIZED", " PRECISION EXACT"]);
     let sel = proptest::sample::select(&[
         "",
         " SELECT *",
         " SELECT accession, len",
         " SELECT accession, biophysics, description",
     ]);
-    (from, arb_1d_dsl_leaf(), order, lim, sel).prop_map(|(f, w, o, l, s)| {
+    (from, arb_1d_dsl_leaf(), order, lim, prec, sel).prop_map(|(f, w, o, l, p, s)| {
         let where_clause = if f.contains("structures") || f.contains("p3d") {
             "protein(len >= 50) AND source = 'pdb'".to_owned()
         } else {
             w
         };
-        format!("{f} WHERE {where_clause}{o}{l}{s}")
+        format!("{f} WHERE {where_clause}{o}{l}{p}{s}")
     })
+}
+
+fn assert_dsl_hardening_r2_wildcards_query_stmt_and_prosite_modes(fx: &MetamorphicFixtures) {
+    use crate::reader::PrositeScanMode;
+
+    // 4. All-wildcard '*' / LIKE '%' non-empty semantics + Excluded Middle across string fields
+    for field in [
+        "ec",
+        "gene",
+        "species",
+        "family",
+        "accession",
+        "description",
+    ] {
+        let star = fx
+            .extremes_svc
+            .evaluate_filter_expr(&FilterExpr::parse(&format!("{field} = '*'")).expect("star"))
+            .expect("star");
+        let pct = fx
+            .extremes_svc
+            .evaluate_filter_expr(&FilterExpr::parse(&format!("{field} LIKE '%'")).expect("pct"))
+            .expect("pct");
+        let ne_star = fx
+            .extremes_svc
+            .evaluate_filter_expr(&FilterExpr::parse(&format!("{field} != '*'")).expect("ne"))
+            .expect("ne");
+        assert_eq!(star, pct, "{field} = '*' must equal {field} LIKE '%'");
+        assert!((&star & &ne_star).is_empty());
+        assert_eq!(&star | &ne_star, fx.extremes_u);
+    }
+
+    // 5. Unquoted clause keywords as RHS values in QueryStatement
+    for q in [
+        "FROM sprot2503 WHERE gene = limit LIMIT 5",
+        "FROM sprot2503 WHERE gene = order ORDER BY len_asc LIMIT 5",
+        "FROM sprot2503 WHERE gene = precision PRECISION EXACT LIMIT 5",
+        "FROM sprot2503 WHERE gene = select SELECT accession, len",
+    ] {
+        let stmt = QueryStatement::parse(q).unwrap_or_else(|e| panic!("failed `{q}`: {e}"));
+        assert_eq!(stmt.limit.or(Some(5)), Some(5));
+    }
+
+    // 6. PrositeScanMode::default() == DeepClusterMembers & strict centroid-only CentroidFast
+    assert_eq!(
+        PrositeScanMode::default(),
+        PrositeScanMode::DeepClusterMembers
+    );
+    let centroids = fx
+        .extremes_svc
+        .evaluate_filter_expr(&FilterExpr::parse("is_centroid = true").expect("centroid"))
+        .expect("centroid");
+    let fast_hits = fx
+        .extremes_svc
+        .search_prosite_with_mode(
+            "C-x(2)-C",
+            &MetadataFilterSpec::new(FilterExpr::All),
+            std::num::NonZeroU32::new(64).expect("nz"),
+            PrositeScanMode::CentroidFast,
+        )
+        .expect("centroid_fast");
+    assert!(
+        fast_hits.matched_bitmap.is_subset(&centroids),
+        "CentroidFast must strictly return centroid sequences without member expansion"
+    );
+}
+
+#[test]
+fn test_dsl_hardening_r2_set_algebra_pe_species_wildcards_query_stmt_and_prosite_modes() {
+    use crate::dsl::FilterFloatPrecision;
+
+    let fx = &*METAMORPHIC_FIXTURES;
+
+    // 1. Set-algebra conjunction homomorphism in BOTH Quantized & Exact
+    for fp in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+        let a = fx
+            .extremes_svc
+            .evaluate_filter_expr_with_precision(
+                &FilterExpr::parse("gravy > 0.123").expect("a"),
+                fp,
+            )
+            .expect("eval a");
+        let b = fx
+            .extremes_svc
+            .evaluate_filter_expr_with_precision(
+                &FilterExpr::parse("seq_id IN 0..15").expect("b"),
+                fp,
+            )
+            .expect("eval b");
+        let ab = fx
+            .extremes_svc
+            .evaluate_filter_expr_with_precision(
+                &FilterExpr::parse("gravy > 0.123 AND seq_id IN 0..15").expect("ab"),
+                fp,
+            )
+            .expect("eval ab");
+        assert_eq!(ab, &a & &b, "conjunction homomorphism failed under {fp:?}");
+    }
+
+    // 2. ABS(pe - 0) <= 0 includes pe = 0 sequences
+    let pe0 = fx
+        .extremes_svc
+        .evaluate_filter_expr(&FilterExpr::parse("pe = 0").expect("pe=0"))
+        .expect("pe=0");
+    let abs_pe0 = fx
+        .extremes_svc
+        .evaluate_filter_expr(&FilterExpr::parse("ABS(pe - 0) <= 0").expect("abs pe"))
+        .expect("abs pe");
+    assert_eq!(pe0, abs_pe0);
+
+    // 3. species = 'v' == species IN ('v') exact match (not substring)
+    assert_eq!(
+        fx.extremes_svc
+            .evaluate_filter_expr(&FilterExpr::parse("species = 'sapiens'").expect("sp="))
+            .expect("sp="),
+        fx.extremes_svc
+            .evaluate_filter_expr(&FilterExpr::parse("species IN ('sapiens')").expect("sp in"))
+            .expect("sp in")
+    );
+    assert!(
+        fx.extremes_svc
+            .evaluate_filter_expr(&FilterExpr::parse("species = 'sapiens'").expect("sp="))
+            .expect("sp=")
+            .is_empty(),
+        "species = 'sapiens' must not substring-match Homo sapiens"
+    );
+
+    assert_dsl_hardening_r2_wildcards_query_stmt_and_prosite_modes(fx);
 }
 
 proptest! {

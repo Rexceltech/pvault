@@ -410,7 +410,7 @@ fn test_materialize_filtered_cluster_page_range_a_and_range_b_singletons() -> an
 
 #[test]
 fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Result<()> {
-    use crate::dsl::{FilterExpr, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES};
+    use crate::dsl::{FilterExpr, MAX_EXACT_DELTA_CANDIDATES, MAX_EXACT_SCAN_CANDIDATES};
     use crate::prosite::PrositePattern;
     use pvault_core::biophysics::eval_u16_range_mask64;
 
@@ -442,36 +442,36 @@ fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Resul
     let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
     let service = VaultService::new(reader);
     let pat = PrositePattern::compile("N-x-[ST]")?;
-    crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
-        MAX_EXACT_MOTIF_DELTA_CANDIDATES,
-        MAX_EXACT_MOTIF_DELTA_CANDIDATES,
+    crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget(
+        MAX_EXACT_DELTA_CANDIDATES,
+        MAX_EXACT_DELTA_CANDIDATES,
     )
     .expect("exact delta boundary must be accepted");
-    let err_delta = crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
-        MAX_EXACT_MOTIF_DELTA_CANDIDATES + 1,
-        MAX_EXACT_MOTIF_DELTA_CANDIDATES + 1,
+    let err_delta = crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget(
+        MAX_EXACT_DELTA_CANDIDATES + 1,
+        MAX_EXACT_DELTA_CANDIDATES + 1,
     )
     .expect_err("oversized delta candidate set must fail fast");
     let msg_delta = err_delta.to_string();
     assert!(
-        msg_delta.contains("exceeding the interactive exact-member budget")
+        msg_delta.contains("exceeding the interactive exact-scan budget")
             && msg_delta.contains("is_centroid = true"),
         "unexpected error message: {msg_delta}"
     );
-    crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
-        MAX_EXACT_MOTIF_CANDIDATES,
+    crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget(
+        MAX_EXACT_SCAN_CANDIDATES,
         0,
     )
-    .expect("up to MAX_EXACT_MOTIF_CANDIDATES centroid/singleton candidates must be accepted when delta_cands == 0");
-    let err_total = crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget(
-        MAX_EXACT_MOTIF_CANDIDATES + 1,
+    .expect("up to MAX_EXACT_SCAN_CANDIDATES centroid/singleton candidates must be accepted when delta_cands == 0");
+    let err_total = crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget(
+        MAX_EXACT_SCAN_CANDIDATES + 1,
         0,
     )
     .expect_err("oversized total candidate set must fail fast");
     assert!(
         err_total
             .to_string()
-            .contains("exceeding the interactive exact-member budget")
+            .contains("exceeding the interactive exact-scan budget")
     );
     let _ = &pat;
 
@@ -1334,14 +1334,14 @@ fn test_lane2e_accession_prefix_deferred_description_and_candidate_arch_seeding(
     assert_eq!(centroid_motif_desc.len(), 1);
     assert!(centroid_motif_desc.contains(0));
 
-    crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget_with_limits(
+    crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget_with_limits(
         1024, 256, 1024, 256,
     )?;
     let custom_err =
-        crate::dsl::eval::fused::motif_eval::enforce_exact_motif_candidate_budget_with_limits(
+        crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget_with_limits(
             1025, 256, 1024, 256,
         )
-        .expect_err("custom total motif candidate ceiling must fail fast");
+        .expect_err("custom total exact-scan candidate ceiling must fail fast");
     assert!(custom_err.to_string().contains("1024 total candidates"));
 
     Ok(())
@@ -1466,13 +1466,38 @@ fn test_multi_key_quantized_bucket_boundary_tie_retention_and_pagination() -> an
 
     let chain = FilterSortChain::parse_str("gravy_asc,len_asc").expect("valid chain");
     let all_bm = service.evaluate_filter_expr(&FilterExpr::All)?;
-    let full_page = service.materialize_filter_page(
+    // Exact mode resolves intra-bucket GRAVY differences (0.6391 < 0.6550 < 0.6591 -> [0, 1, 2]).
+    let full_exact = service.materialize_filter_page(
+        &all_bm,
+        FilterPageRequest::new_interactive(0, Some(3))
+            .with_sort_chain(chain)
+            .with_float_precision(crate::dsl::FilterFloatPrecision::Exact),
+    )?;
+    let exact_ids: Vec<u32> = full_exact.iter().map(|r| r.seq_id).collect();
+    assert_eq!(exact_ids, vec![0, 1, 2]);
+    for offset in 0..3u64 {
+        let single = service.materialize_filter_page(
+            &all_bm,
+            FilterPageRequest::new_interactive(offset, Some(1))
+                .with_sort_chain(chain)
+                .with_float_precision(crate::dsl::FilterFloatPrecision::Exact),
+        )?;
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            single[0].seq_id,
+            exact_ids[usize::try_from(offset).unwrap()],
+            "Exact pagination mismatch at offset={offset}"
+        );
+    }
+
+    // Quantized mode treats all 3 as tied on `gravy_q == 146` and breaks ties via `len_asc`
+    // (20 < 22 < 23 -> [1, 2, 0]) with strict monotonic pagination and zero reshuffling.
+    let full_quant = service.materialize_filter_page(
         &all_bm,
         FilterPageRequest::new_interactive(0, Some(3)).with_sort_chain(chain),
     )?;
-    let expected_ids: Vec<u32> = full_page.iter().map(|r| r.seq_id).collect();
-    assert_eq!(expected_ids, vec![0, 1, 2]);
-
+    let quant_ids: Vec<u32> = full_quant.iter().map(|r| r.seq_id).collect();
+    assert_eq!(quant_ids, vec![1, 2, 0]);
     for offset in 0..3u64 {
         let single = service.materialize_filter_page(
             &all_bm,
@@ -1481,8 +1506,8 @@ fn test_multi_key_quantized_bucket_boundary_tie_retention_and_pagination() -> an
         assert_eq!(single.len(), 1);
         assert_eq!(
             single[0].seq_id,
-            expected_ids[usize::try_from(offset).unwrap()],
-            "pagination mismatch at offset={offset}"
+            quant_ids[usize::try_from(offset).unwrap()],
+            "Quantized pagination mismatch at offset={offset}"
         );
     }
 

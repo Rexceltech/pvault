@@ -364,8 +364,11 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
     ) -> anyhow::Result<(MetadataFilterSummaryDto, Vec<FilteredClusterRecordDto>)> {
         if self.omit_single_vault_tag() {
             let svc = &self.targets[0].1;
-            let (bitmap, cluster_count_source) =
-                svc.evaluate_filter_expr_with_cluster_count(&spec.expr)?;
+            let (bitmap, cluster_count_source) = svc
+                .evaluate_filter_expr_with_cluster_count_and_precision(
+                    &spec.expr,
+                    spec.float_precision(),
+                )?;
             let (clusters, exact_cnt_opt) = svc.materialize_filtered_cluster_page_and_count(
                 &bitmap,
                 cluster_page.offset,

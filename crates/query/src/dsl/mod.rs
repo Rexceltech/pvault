@@ -12,15 +12,15 @@ pub use ast::{
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
     DEFAULT_ARCH_MIN_LINKER_GAP, DEFAULT_FILTER_PAGE_LIMIT, DiscreteBounds, DistanceConstraintSpec,
     EvalCostTier, FieldPredicate, FilterBiophysicsMode, FilterClusterSortOrder,
-    FilterDescriptionPolicy, FilterExpr, FilterHistogramPolicy, FilterPageRequest,
-    FilterRecordProjection, FilterSortChain, FilterSortOrder, FilteredClusterRecordDto,
-    FilteredSeqRecordDto, MAX_3D_CONSTELLATION_CANDIDATES, MAX_ARCH_STEPS,
-    MAX_CONSTELLATION_CONSTRAINTS, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES,
-    MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS,
-    MAX_SORT_WINDOW, MAX_WHERE_LEN, MetadataFilterReport, MetadataFilterSpec,
-    MetadataFilterSummaryDto, NumericPredicate, PredEvalRoute, PredicatePolarity,
-    ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric, TaxonCountDto,
-    TerminalWindowPredicate, TerminalWindowPredicateP3dExt, TerminiFlagsDto,
+    FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision, FilterHistogramPolicy,
+    FilterPageRequest, FilterRecordProjection, FilterSortChain, FilterSortOrder,
+    FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_3D_CONSTELLATION_CANDIDATES,
+    MAX_ARCH_STEPS, MAX_CONSTELLATION_CONSTRAINTS, MAX_EXACT_DELTA_CANDIDATES,
+    MAX_EXACT_SCAN_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
+    MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS, MAX_SORT_WINDOW, MAX_WHERE_LEN,
+    MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, NumericPredicate,
+    PredEvalRoute, PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric,
+    TaxonCountDto, TerminalWindowPredicate, TerminalWindowPredicateP3dExt, TerminiFlagsDto,
 };
 pub use eval::ClusterCountSource;
 pub(crate) use explain::build_explain_plan;
@@ -31,9 +31,10 @@ pub use explain::{
     build_p3d_chain_explain_plan, format_filter_expr,
 };
 pub use optimizer::{
-    OptimizedFilterPlan, optimize_filter_expr, optimize_filter_expr_with_curated_sp,
+    OptimizedFilterPlan, OptimizerConfig, OptimizerUniverseScope, optimize_filter_expr,
+    optimize_filter_expr_with_config, optimize_filter_expr_with_curated_sp,
 };
-pub use parser::{QueryFromTarget, QuerySelectSpec, QueryStatement};
+pub use parser::{QueryFromTarget, QuerySelectSpec, QueryStatement, SelectColumn};
 pub use presets::{
     QueryPresetCategory, QueryPresetDto, QueryPresetEntry, SCIENTIFIC_QUERY_PLAYBOOK,
     resolve_query_preset, search_query_presets, suggest_query_presets,

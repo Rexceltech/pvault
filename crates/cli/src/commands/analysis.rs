@@ -8,8 +8,8 @@ use pvault_core::types::{
     CanonicalSpan0, CentroidCol, Percentage, PercentageRange, QueryCol, Residue, SeqId, Span0,
 };
 use pvault_query::dsl::{
-    FilterHistogramPolicy, FilterPageRequest, FilterSortChain, FilterSortOrder, QueryFromTarget,
-    QueryStatement,
+    FilterFloatPrecision, FilterHistogramPolicy, FilterPageRequest, FilterSortChain,
+    FilterSortOrder, QueryFromTarget, QueryStatement,
 };
 use pvault_query::reader::{
     AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, LookupQuery, MsaExportQuery,
@@ -20,7 +20,9 @@ use pvault_query::service::{
     FederatedDedupMode, MetadataFilterSpec, QueryStatementExecOptions, QueryStatementOutcome,
     QueryStructureChainDto, QueryStructuresReportDto, QueryVaultsReportDto,
     SequenceLookupRecordDto, VaultCatalog, VaultGroup, VaultService,
-    execute_structures_query_statement,
+    execute_structures_query_statement, format_projected_structure_tsv_cell,
+    format_projected_vault_tsv_cell, parse_select_columns, project_structure_chains,
+    project_vault_records,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
@@ -219,8 +221,10 @@ fn build_cli_filter_pages(
     args: &FilterArgs,
     sort_chain: Option<pvault_query::dsl::FilterSortChain>,
 ) -> (FilterPageRequest, FilterPageRequest, FilterPageRequest) {
+    let fp: FilterFloatPrecision = args.float_precision.into();
     let page_limit = u16::try_from(args.limit).unwrap_or(u16::MAX);
-    let mut interactive_page = FilterPageRequest::new_interactive(args.offset, Some(page_limit));
+    let mut interactive_page =
+        FilterPageRequest::new_interactive(args.offset, Some(page_limit)).with_float_precision(fp);
     if let Some(chain) = sort_chain {
         interactive_page = interactive_page.with_sort_chain(chain);
     }
@@ -230,7 +234,8 @@ fn build_cli_filter_pages(
         page_limit
     };
     let mut export_page = FilterPageRequest::new(args.offset, export_limit, interactive_page.sort)
-        .with_histograms(FilterHistogramPolicy::SkipHistograms);
+        .with_histograms(FilterHistogramPolicy::SkipHistograms)
+        .with_float_precision(fp);
     if let Some(chain) = sort_chain {
         export_page = export_page.with_sort_chain(chain);
     }
@@ -416,10 +421,11 @@ pub(crate) fn cmd_filter(
         return Ok(());
     }
 
+    let fp: FilterFloatPrecision = args.float_precision.into();
     let page = if matches!(args.format, CliOutputFormat::Json) && !args.all {
         interactive_page
     } else {
-        let mut summary_page = FilterPageRequest::summary_only();
+        let mut summary_page = FilterPageRequest::summary_only().with_float_precision(fp);
         if let Some(chain) = sort_chain {
             summary_page = summary_page.with_sort_chain(chain);
         }
@@ -443,7 +449,8 @@ pub(crate) fn cmd_filter(
                     let mut cur_off = args.offset;
                     while cur_off < report.bitmap.len() {
                         let step_page = FilterPageRequest::new_interactive(cur_off, Some(500))
-                            .with_sort(effective_chain.primary());
+                            .with_sort(effective_chain.primary())
+                            .with_float_precision(fp);
                         let chunk = service.materialize_filter_page(&report.bitmap, step_page)?;
                         if chunk.is_empty() {
                             break;
@@ -710,8 +717,23 @@ fn format_cli_query_structures_output(
     rep: &QueryStructuresReportDto,
 ) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::new();
+    let parsed_cols = rep
+        .selected_columns
+        .as_deref()
+        .map(parse_select_columns)
+        .transpose()?;
     match format {
         CliOutputFormat::Json => {
+            let chains_val = if let Some(ref cols) = parsed_cols {
+                serde_json::to_value(project_structure_chains(
+                    &rep.chains,
+                    cols,
+                    rep.sequences.as_deref(),
+                    None,
+                ))?
+            } else {
+                serde_json::to_value(&rep.chains)?
+            };
             let mut val = serde_json::json!({
                 "kind": "structures",
                 "target": rep.target,
@@ -721,8 +743,9 @@ fn format_cli_query_structures_output(
                 "limit": rep.limit,
                 "returned_count": rep.chains.len(),
                 "sort": rep.sort,
+                "float_precision": rep.float_precision.as_str(),
                 "has_more": rep.has_more,
-                "chains": rep.chains,
+                "chains": chains_val,
             });
             if let Some(ref cols) = rep.selected_columns {
                 val["selected_columns"] = serde_json::json!(cols);
@@ -730,12 +753,29 @@ fn format_cli_query_structures_output(
             writeln!(buf, "{}", serde_json::to_string_pretty(&val)?)?;
         }
         CliOutputFormat::Tsv | CliOutputFormat::BlastM8 => {
-            writeln!(
-                buf,
-                "chain_id\taccession\tsource\tlicense\ttax_id\tspan_len\tconf_count\tmean_plddt\tmean_b_factor\tresolution_angstroms\tdescription"
-            )?;
-            for ch in &rep.chains {
-                write_cli_structure_tsv_row(&mut buf, ch)?;
+            if let Some(ref cols) = parsed_cols {
+                let header: Vec<&str> = cols.iter().map(|c| c.as_str()).collect();
+                writeln!(buf, "{}", header.join("\t"))?;
+                for (i, ch) in rep.chains.iter().enumerate() {
+                    let seq = rep
+                        .sequences
+                        .as_deref()
+                        .and_then(|s| s.get(i))
+                        .map(String::as_str);
+                    let row: Vec<String> = cols
+                        .iter()
+                        .map(|&c| format_projected_structure_tsv_cell(ch, c, seq))
+                        .collect();
+                    writeln!(buf, "{}", row.join("\t"))?;
+                }
+            } else {
+                writeln!(
+                    buf,
+                    "chain_id\taccession\tsource\tlicense\ttax_id\tspan_len\tconf_count\tmean_plddt\tmean_b_factor\tresolution_angstroms\tdescription"
+                )?;
+                for ch in &rep.chains {
+                    write_cli_structure_tsv_row(&mut buf, ch)?;
+                }
             }
         }
         CliOutputFormat::Fasta | CliOutputFormat::A3m => {
@@ -785,6 +825,50 @@ fn write_cli_structure_tsv_row(
     Ok(())
 }
 
+fn write_cli_query_vaults_tsv(
+    buf: &mut Vec<u8>,
+    rep: &QueryVaultsReportDto,
+    parsed_cols: Option<&[pvault_query::dsl::SelectColumn]>,
+) -> anyhow::Result<()> {
+    if let Some(cols) = parsed_cols {
+        let header: Vec<&str> = cols.iter().map(|c| c.as_str()).collect();
+        writeln!(buf, "{}", header.join("\t"))?;
+        for (i, rec) in rep.summary.records.iter().enumerate() {
+            let seq = rep
+                .sequences
+                .as_deref()
+                .and_then(|s| s.get(i))
+                .map(String::as_str);
+            let row: Vec<String> = cols
+                .iter()
+                .map(|&c| format_projected_vault_tsv_cell(rec, c, seq))
+                .collect();
+            writeln!(buf, "{}", row.join("\t"))?;
+        }
+        return Ok(());
+    }
+    writeln!(
+        buf,
+        "vault\tseq_id\tcluster_id\taccession\tseq_len\ttax_id\tgravy\tpi\tdescription"
+    )?;
+    for rec in &rep.summary.records {
+        writeln!(
+            buf,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}",
+            rec.vault.as_deref().unwrap_or(&rep.target),
+            rec.seq_id,
+            rec.cluster_id,
+            rec.accession,
+            rec.seq_len,
+            rec.tax_id.map_or_else(String::new, |v| v.to_string()),
+            rec.biophysics.gravy,
+            rec.biophysics.pi,
+            rec.description.replace(['\t', '\n', '\r'], " "),
+        )?;
+    }
+    Ok(())
+}
+
 fn format_cli_query_vaults_output(
     format: CliOutputFormat,
     raw_stmt: &str,
@@ -792,8 +876,23 @@ fn format_cli_query_vaults_output(
     catalog: &VaultCatalog<LocalMmapStorage>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::new();
+    let parsed_cols = rep
+        .selected_columns
+        .as_deref()
+        .map(parse_select_columns)
+        .transpose()?;
     match format {
         CliOutputFormat::Json => {
+            let records_val = if let Some(ref cols) = parsed_cols {
+                serde_json::to_value(project_vault_records(
+                    &rep.summary.records,
+                    cols,
+                    rep.sequences.as_deref(),
+                    None,
+                ))?
+            } else {
+                serde_json::to_value(&rep.summary.records)?
+            };
             let mut val = serde_json::json!({
                 "kind": "vaults",
                 "target": rep.target,
@@ -804,11 +903,12 @@ fn format_cli_query_vaults_output(
                 "limit": rep.summary.limit,
                 "returned_count": rep.summary.records.len(),
                 "sort": rep.sort_chain,
+                "float_precision": rep.float_precision.as_str(),
                 "has_more": rep.summary.has_more,
                 "length_bucket_histogram": rep.summary.length_bucket_histogram,
                 "top_tax_ids": rep.summary.top_tax_ids,
                 "top_superkingdoms": rep.summary.top_superkingdoms,
-                "records": rep.summary.records,
+                "records": records_val,
             });
             if let Some(ref cols) = rep.selected_columns {
                 val["selected_columns"] = serde_json::json!(cols);
@@ -816,25 +916,7 @@ fn format_cli_query_vaults_output(
             writeln!(buf, "{}", serde_json::to_string_pretty(&val)?)?;
         }
         CliOutputFormat::Tsv | CliOutputFormat::BlastM8 => {
-            writeln!(
-                buf,
-                "vault\tseq_id\tcluster_id\taccession\tseq_len\ttax_id\tgravy\tpi\tdescription"
-            )?;
-            for rec in &rep.summary.records {
-                writeln!(
-                    buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}",
-                    rec.vault.as_deref().unwrap_or(&rep.target),
-                    rec.seq_id,
-                    rec.cluster_id,
-                    rec.accession,
-                    rec.seq_len,
-                    rec.tax_id.map_or_else(String::new, |v| v.to_string()),
-                    rec.biophysics.gravy,
-                    rec.biophysics.pi,
-                    rec.description.replace(['\t', '\n', '\r'], " "),
-                )?;
-            }
+            write_cli_query_vaults_tsv(&mut buf, rep, parsed_cols.as_deref())?;
         }
         CliOutputFormat::Fasta | CliOutputFormat::A3m => {
             for rec in &rep.summary.records {
@@ -877,6 +959,7 @@ pub(crate) fn cmd_query(args: &QueryArgs, explicit_p3d: Option<&Path>) -> anyhow
         default_limit: pvault_query::dsl::DEFAULT_FILTER_PAGE_LIMIT,
         max_limit: pvault_query::dsl::MAX_FILTER_PAGE_LIMIT,
         histograms,
+        float_precision: args.float_precision.map(Into::into),
     };
 
     if matches!(stmt.from, QueryFromTarget::Structures) {

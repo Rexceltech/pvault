@@ -206,7 +206,7 @@ pub(super) struct McpChainViabilityWire {
     pub(super) signal_peptide_cleavage_pos: Option<pvault_core::types::ConstructPos1>,
     pub(super) tm_helices: u8,
     pub(super) coiled_coils: u8,
-    pub(super) longest_idr: u8,
+    pub(super) longest_idr: u16,
     pub(super) max_hydro_19: f32,
     pub(super) gravy: f32,
     pub(super) cys_count: u16,

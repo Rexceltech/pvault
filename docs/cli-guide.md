@@ -69,12 +69,14 @@ pvault lookup --vault pfam_seed.pvault --seq-exact "MKTIIALSYIFCLVFA..."
 ## 3. SQL-Style 4-Tier Metadata, Biophysics & 3D Filtering (`filter`)
 
 ```bash
-# Filter by NCBI Taxonomy, species mnemonic, biological terminus intactness,
+# Filter by NCBI Taxonomy, species, biological terminus intactness,
 # length, sequence biophysics (pI, GRAVY, charge), and companion .p3d quality
+# (--float-precision defaults to quantized; pass --float-precision exact for .pvpack float refinement)
 pvault filter \
   --vault pfam_seed.pvault \
   --p3d structures.p3d \
   --where "tax_id = 9606 AND species ~= 'HUMAN' AND has_intact_n_term = true AND len IN 100..500 AND gravy < 0.0 AND plddt >= 80" \
+  --float-precision quantized \
   --offset 0 \
   --limit 50 \
   --format json
@@ -89,10 +91,11 @@ pvault filter \
   --limit 25 \
   --explain
 
-# Execute full FROM ... [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [SELECT ...] statements
-# targeting named vaults, multi-vault UNIONs, or standalone .p3d chains (`FROM structures`)
+# Execute full FROM ... [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]
+# [PRECISION QUANTIZED|EXACT] [SELECT ...] statements targeting named vaults, multi-vault UNIONs,
+# or standalone .p3d chains (`FROM structures`) with true SELECT column projection in JSON & TSV
 pvault query \
-  "FROM sprot2503 UNION pfam_a WHERE chain(source = 'wwpdb' AND resolution <= 2.0) ORDER BY resolution_asc LIMIT 25 SELECT accession, len, tax_id" \
+  "FROM sprot2503 UNION pfam_a WHERE chain(source = 'wwpdb' AND resolution <= 2.0) ORDER BY resolution_asc LIMIT 25 PRECISION QUANTIZED SELECT accession, len, tax_id" \
   --data-dir ./data \
   --format json
 
@@ -118,11 +121,12 @@ pvault search \
   --two-pass \
   --format m8
 
-# PROSITE or ELM regular expression / NFA motif scan (with optional deep member verification)
+# PROSITE or ELM regular expression / NFA motif scan
+# (--prosite-scan-mode defaults to `deep` for exact all-member verification; pass `centroid_fast` for strict centroids-only scan)
 pvault search \
   --vault pfam_seed.pvault \
   --pattern "[LIVM]-x(2)-G-{P}-[ST]" \
-  --deep-members \
+  --prosite-scan-mode deep \
   --where "tax_id = 9606" \
   --json
 

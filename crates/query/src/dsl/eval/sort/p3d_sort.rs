@@ -7,8 +7,8 @@ use pvault_storage::p3d::{LocalP3dMmapStorage, P3dPinnedIndexView, StructureVaul
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
-use super::{RankedMultiKeySeqId, SortPageSlice};
-use crate::dsl::ast::{FilterSortChain, FilterSortOrder};
+use super::SortPageSlice;
+use crate::dsl::ast::FilterSortOrder;
 use crate::p3d_join::{
     P3dJoinEntries, P3dJoinEntriesView, P3dJoinEntry, P3dJoinIndex, RawSlice3dSummary,
 };
@@ -444,49 +444,6 @@ pub(super) fn eval_p3d_rank_for_seq(
         }
     }
     best_rank
-}
-
-/// Hydrates exact `.p3d` ranks at key indices `start_key_idx..chain.len()` across a bounded
-/// candidate band in Phase 2 (`INV-DSL-MULTIKEY-OVERFLOW-4`, `INV-DSL-P3D-SORT-5`).
-pub(in crate::dsl::eval) fn hydrate_p3d_ranks_for_band(
-    ctx_opt: Option<P3dSortContext<'_>>,
-    chain: FilterSortChain,
-    start_key_idx: usize,
-    candidates: &mut [RankedMultiKeySeqId],
-) {
-    let keys = chain.as_slice();
-    if candidates.is_empty() || start_key_idx >= keys.len() {
-        return;
-    }
-    let has_p3d_tail = keys[start_key_idx..].iter().any(|k| k.is_p3d_sort());
-    if !has_p3d_tail {
-        return;
-    }
-    let Some(ctx) = ctx_opt else {
-        for cand in candidates {
-            for (j, &key) in keys.iter().enumerate().skip(start_key_idx) {
-                if key.is_p3d_sort() {
-                    cand.ranks[j] = u32::MAX;
-                }
-            }
-        }
-        return;
-    };
-    let needs_hinge = keys[start_key_idx..].contains(&FilterSortOrder::HingeRmsdDesc);
-    let hinge_table = if needs_hinge {
-        let seq_ids: Vec<u32> = candidates.iter().map(|c| c.raw_seq_id).collect();
-        PrecomputedHingeRmsdTable::build_for_seq_ids(ctx, &seq_ids)
-    } else {
-        PrecomputedHingeRmsdTable::EMPTY
-    };
-    for cand in candidates {
-        for (j, &key) in keys.iter().enumerate().skip(start_key_idx) {
-            if let Some(p3d_ord) = P3dSortOrder::from_filter_sort_order(key) {
-                cand.ranks[j] =
-                    eval_p3d_rank_for_seq(Some(ctx), p3d_ord, cand.raw_seq_id, &hinge_table, None);
-            }
-        }
-    }
 }
 
 /// Executes single-key top-$K$ `.p3d` structural sorting, placing unqualified / missing-3D

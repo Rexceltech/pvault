@@ -607,7 +607,7 @@ fn test_rm112_construct_topology_columns_sort_and_sentinel_fallback() {
         )
         .unwrap();
     assert_eq!(rep_idr.summary.records[0].seq_id, 2);
-    assert_eq!(rep_idr.summary.records[0].biophysics.longest_idr, 255);
+    assert_eq!(rep_idr.summary.records[0].biophysics.longest_idr, 260);
     assert!(
         rep_idr
             .summary
@@ -1261,6 +1261,7 @@ fn test_wave2_lane2a_ec_utf8_centroid_len_tax_pe_null_and_species_ops() {
     let eval_q = |q: &str| -> Vec<u32> {
         let expr = FilterExpr::parse(q).expect(q);
         DslEval::new(&env)
+            .with_float_precision(crate::dsl::FilterFloatPrecision::Exact)
             .evaluate_filter_expr(&expr)
             .expect(q)
             .iter()
@@ -1300,7 +1301,7 @@ fn test_wave2_lane2a_ec_utf8_centroid_len_tax_pe_null_and_species_ops() {
         ("species LIKE 'Homo'", vec![]),
         ("species LIKE 'Homo sapiens'", vec![0]),
         ("species LIKE 'HUMAN'", vec![0]),
-        ("species = 'Homo'", vec![0]),
+        ("species = 'Homo'", vec![]),
         ("species = 'Homo sapiens'", vec![0]),
         ("species = 'HUMAN'", vec![0]),
         ("species ^= 'Homo'", vec![0]),
@@ -1473,6 +1474,7 @@ fn test_wave2_lane2a_pvovf1_all_capped_columns_and_hybrid_float_precision() {
     let eval_q = |q: &str| -> Vec<u32> {
         let expr = FilterExpr::parse(q).expect(q);
         DslEval::new(&env)
+            .with_float_precision(crate::dsl::FilterFloatPrecision::Exact)
             .evaluate_filter_expr(&expr)
             .expect(q)
             .iter()
@@ -1516,7 +1518,10 @@ fn test_wave2_lane2a_pvovf1_all_capped_columns_and_hybrid_float_precision() {
     assert_eq!(eval_q("longest_idr >= 260"), expected_idr_ge_260);
     // Unoptimized contradictory LongestIdr conjunction must NOT strip `longest_idr_mask == [0; 4]`
     // after PVOVF1 SentinelOnly prefiltering (`DslEval::evaluate_filter_expr` bypasses optimizer).
-    assert_eq!(eval_q("longest_idr < 255 AND longest_idr >= 300"), vec![]);
+    assert_eq!(
+        eval_q("longest_idr < 255 AND longest_idr >= 300"),
+        Vec::<u32>::new()
+    );
     assert_lane2a_hybrid_float_edge_cases(&dtos, &eval_q);
     assert_lane2a_long_motif_zero_display_opt_parity(&env, &dtos);
 }
@@ -1537,6 +1542,10 @@ fn assert_lane2a_long_motif_zero_display_opt_parity(
         dtos[6].metric_value(BiophysicsMetric::Uv280Extinction),
         Some(0.0)
     );
+    let exact_cfg = crate::dsl::optimizer::OptimizerConfig::for_vault(
+        true,
+        crate::dsl::FilterFloatPrecision::Exact,
+    );
     for q in [
         "motif = '[DE]-x(2)-[RK]' AND fcr = 0",
         "motif = '[DE]-x(2)-[RK]' AND fcr <= 0.00009",
@@ -1544,23 +1553,50 @@ fn assert_lane2a_long_motif_zero_display_opt_parity(
         "motif = 'C-x(2)-C' AND a280 = 0",
     ] {
         let raw = FilterExpr::parse(q).expect(q);
-        let opt = optimize_filter_expr(&raw);
+        let opt_exact = crate::dsl::optimizer::optimize_filter_expr_with_config(&raw, exact_cfg);
         assert!(
-            !opt.short_circuited_empty,
-            "optimizer must not fold '{q}' to Empty"
+            !opt_exact.short_circuited_empty,
+            "Exact optimizer must not fold '{q}' to Empty"
         );
-        let raw_ids: Vec<u32> = DslEval::new(env)
+        let raw_exact: Vec<u32> = DslEval::new(env)
+            .with_float_precision(crate::dsl::FilterFloatPrecision::Exact)
             .evaluate_filter_expr(&raw)
             .expect(q)
             .iter()
             .collect();
-        let opt_ids: Vec<u32> = DslEval::new(env)
-            .evaluate_filter_expr(&opt.expr)
+        let opt_exact_ids: Vec<u32> = DslEval::new(env)
+            .with_float_precision(crate::dsl::FilterFloatPrecision::Exact)
+            .evaluate_filter_expr(&opt_exact.expr)
             .expect(q)
             .iter()
             .collect();
-        assert_eq!(raw_ids, vec![6], "expected seq 6 to match '{q}'");
-        assert_eq!(opt_ids, raw_ids, "optimizer-evaluator divergence on '{q}'");
+        assert_eq!(
+            raw_exact,
+            vec![6],
+            "expected seq 6 to match '{q}' in Exact mode"
+        );
+        assert_eq!(
+            opt_exact_ids, raw_exact,
+            "Exact optimizer-evaluator divergence on '{q}'"
+        );
+
+        // In Quantized mode, `quantize_u8_sign_preserving` maps strictly >0 values to q>=1,
+        // so both raw and optimized Quantized evaluations agree identically (`[]`).
+        let opt_q = optimize_filter_expr(&raw);
+        let raw_q: Vec<u32> = DslEval::new(env)
+            .evaluate_filter_expr(&raw)
+            .expect(q)
+            .iter()
+            .collect();
+        let opt_q_ids: Vec<u32> = DslEval::new(env)
+            .evaluate_filter_expr(&opt_q.expr)
+            .expect(q)
+            .iter()
+            .collect();
+        assert_eq!(
+            opt_q_ids, raw_q,
+            "Quantized optimizer-evaluator divergence on '{q}'"
+        );
     }
 }
 
@@ -1597,9 +1633,19 @@ fn assert_lane2a_hybrid_float_edge_cases(
             None,
         );
     assert_eq!(fused_narrow.float_boundary_specs.len(), 1);
-    assert!(
-        fused_narrow.float_boundary_specs[0].is_narrow_sub_bin,
-        "gravy >= 0.0 AND gravy <= 0.02 must set is_narrow_sub_bin = true even when q == 0 is definite"
+    assert_eq!(
+        fused_narrow.float_boundary_specs[0].boundary_lut,
+        [
+            (fused_narrow.float_boundary_specs[0].possible_lut[0]
+                & !fused_narrow.float_boundary_specs[0].definite_lut[0]),
+            (fused_narrow.float_boundary_specs[0].possible_lut[1]
+                & !fused_narrow.float_boundary_specs[0].definite_lut[1]),
+            (fused_narrow.float_boundary_specs[0].possible_lut[2]
+                & !fused_narrow.float_boundary_specs[0].definite_lut[2]),
+            (fused_narrow.float_boundary_specs[0].possible_lut[3]
+                & !fused_narrow.float_boundary_specs[0].definite_lut[3]),
+        ],
+        "gravy >= 0.0 AND gravy <= 0.02 boundary_lut must equal possible_lut & !definite_lut"
     );
     let exact_gravy_q = format!("gravy = {:.3}", dtos[3].gravy);
     assert_eq!(eval_q(&exact_gravy_q), vec![3]);
@@ -1705,15 +1751,21 @@ fn test_wave2_lane2a_domain_arch_gap_negation_and_fallback_intervening() {
         vec!["P1/1-50", "P1/56-105", "P2/1-50", "P2/100-150", "P2/60-90"]
     );
 
-    // Negated `arch != 'DOM_A~DOM_B'` excludes ALL domains of matching proteins P1 and P3 (including P1/120-160!), leaving ONLY P2!
+    // Negated `arch != 'DOM_A~DOM_B'` MUST strictly equal `NOT (arch = 'DOM_A~DOM_B')`
+    // (`INV-DSL-SEMANTIC-TOTALITY-4`), excluding strictly the matched slices while retaining P1/120-160 + P2.
     assert_eq!(
         eval_accs("arch != 'DOM_A~DOM_B'"),
-        vec!["P2/1-50", "P2/100-150", "P2/60-90"]
+        eval_accs("NOT (arch = 'DOM_A~DOM_B')")
+    );
+    assert_eq!(
+        eval_accs("arch != 'DOM_A~DOM_B'"),
+        vec!["P1/120-160", "P2/1-50", "P2/100-150", "P2/60-90"]
     );
 }
 
 #[test]
 fn test_wave3_max_hydro_tenths_vxx_independence_and_fmn2_pro_pct_parity() {
+    use crate::dsl::FilterFloatPrecision;
     use crate::dsl::eval::DslEval;
     use crate::dsl::eval::context::ReaderOnlyDslEnv;
 
@@ -1726,22 +1778,42 @@ fn test_wave3_max_hydro_tenths_vxx_independence_and_fmn2_pro_pct_parity() {
         ("legacy", corpus.legacy_reader),
     ] {
         let env = ReaderOnlyDslEnv(reader);
-        let eval_q = |q: &str| -> roaring::RoaringBitmap {
+        let eval_q = |q: &str, prec: FilterFloatPrecision| -> roaring::RoaringBitmap {
             let expr = FilterExpr::parse(q).unwrap_or_else(|e| panic!("{label} parse `{q}`: {e}"));
             DslEval::new(&env)
+                .with_float_precision(prec)
                 .evaluate_filter_expr(&expr)
                 .unwrap_or_else(|e| panic!("{label} eval `{q}`: {e}"))
         };
-        // FMN2_HUMAN regression: exact pro=310, pro_pct ≈ 18% (never clamped 255/1722 = 14.8%)
-        let fmn2 = eval_q("gene = 'FMN2' AND pro = 310 AND pro_pct >= 17.5 AND pro_pct <= 18.5");
-        assert_eq!(fmn2.len(), 1, "{label}: FMN2_HUMAN pro_pct overflow check");
+        // FMN2_HUMAN regression: exact pro=310, pro_pct ≈ 18% in BOTH Quantized and Exact!
+        for prec in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+            let fmn2 = eval_q(
+                "gene = 'FMN2' AND pro = 310 AND pro_pct >= 17.5 AND pro_pct <= 18.5",
+                prec,
+            );
+            assert_eq!(
+                fmn2.len(),
+                1,
+                "{label} ({prec:?}): FMN2_HUMAN pro_pct overflow check"
+            );
+            let vxx = eval_q("gene = 'VXX1' AND tm_helices = 0", prec);
+            assert_eq!(
+                vxx.len(),
+                1,
+                "{label} ({prec:?}): expected VXX*20 tm_helices == 0"
+            );
+        }
 
-        // Tenths 301..=304 around KD19 = 1.60 boundary + `("VXX")*20` independence
-        let t301_303 = eval_q("gene ^= 'HYD30' AND max_hydro_19 < 1.60");
+        // Sub-bin tenths 301..=304 around KD19 = 1.60 boundary under Exact precision
+        let t301_303 = eval_q(
+            "gene ^= 'HYD30' AND max_hydro_19 < 1.60",
+            FilterFloatPrecision::Exact,
+        );
         assert_eq!(t301_303.len(), 3, "{label}: expected HYD301..HYD303 < 1.60");
-        let t304 = eval_q("gene = 'HYD304' AND max_hydro_19 >= 1.60");
+        let t304 = eval_q(
+            "gene = 'HYD304' AND max_hydro_19 >= 1.60",
+            FilterFloatPrecision::Exact,
+        );
         assert_eq!(t304.len(), 1, "{label}: expected HYD304 >= 1.60");
-        let vxx = eval_q("gene = 'VXX1' AND tm_helices = 0");
-        assert_eq!(vxx.len(), 1, "{label}: expected VXX*20 tm_helices == 0");
     }
 }

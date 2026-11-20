@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use super::dto::{FilteredClusterRecordDto, FilteredSeqRecordDto};
+use super::dto::{FilterFloatPrecision, FilteredClusterRecordDto, FilteredSeqRecordDto};
 
 /// Closed 47-variant sort order for sequence filter and motif search results
 /// (`Option<FilterSortOrder>` is 1 byte via niche optimization).
@@ -313,55 +313,44 @@ impl FilterSortOrder {
         }
     }
 
-    /// Returns `true` if this sort order refines quantized Pod keys with exact `f32` biophysical values
-    /// after record materialization.
+    /// Returns `true` iff this sort key targets one of the quantized continuous-float 1D
+    /// biophysical columns (`gravy`, `pi`, `charge`, `aliphatic_index`, `seq_entropy`, `a280`,
+    /// `aromatic_pct`, `fcr`) that refine via `.pvpack` only under [`FilterFloatPrecision::Exact`]
+    /// (`INV-DSL-FLOAT-PRECISION-1`).
+    ///
+    /// Note: `mw` (`MwAsc`/`MwDesc`) always sorts on the deterministic RAM `eval_unified_mw_da`
+    /// grid in both modes, and `cys_pct`/`pro_pct` sort in RAM-exact basis points (`0..=10_000`)
+    /// with `PVOVF1`.
     #[inline]
     #[must_use]
-    pub const fn requires_materialized_refinement(self) -> bool {
-        !matches!(
+    pub const fn is_quantized_continuous_float(self) -> bool {
+        matches!(
             self,
-            Self::SeqIdAsc
-                | Self::SeqIdDesc
-                | Self::SeqLenAsc
-                | Self::SeqLenDesc
-                | Self::CentroidLenAsc
-                | Self::CentroidLenDesc
-                | Self::PctIdDesc
-                | Self::PctIdAsc
-                | Self::CovDesc
-                | Self::CovAsc
-                | Self::ClusterSizeDesc
-                | Self::ClusterSizeAsc
-                | Self::LongestIdrAsc
-                | Self::LongestIdrDesc
-                | Self::TmHelicesAsc
-                | Self::TmHelicesDesc
-                | Self::CoiledCoilsAsc
-                | Self::CoiledCoilsDesc
-                | Self::PlddtDesc
-                | Self::ResolutionAsc
-                | Self::HingeRmsdDesc
-                | Self::HelixPctDesc
-                | Self::SheetPctDesc
+            Self::GravyAsc
+                | Self::GravyDesc
+                | Self::PiAsc
+                | Self::PiDesc
+                | Self::ChargeAsc
+                | Self::ChargeDesc
+                | Self::AliphaticIndexDesc
+                | Self::AliphaticIndexAsc
+                | Self::SeqEntropyDesc
+                | Self::SeqEntropyAsc
+                | Self::A280Desc
+                | Self::A280Asc
+                | Self::AromaticPctAsc
+                | Self::AromaticPctDesc
+                | Self::FcrAsc
+                | Self::FcrDesc
         )
     }
 
-    /// Returns `true` if this sort order requires post-selection tie refinement after Phase-1
-    /// quantized Pod selection (either exact `f32` biophysical decode or overflow sentinel
-    /// refinement for `LongestIdr >= 255`, `TmHelices >= 15`, and `CoiledCoils >= 7`).
+    /// Returns `true` iff this sort order requires `.pvpack` exact tie-band refinement under
+    /// `precision` (`INV-DSL-FLOAT-PRECISION-1`).
     #[inline]
     #[must_use]
-    pub const fn requires_post_selection_refinement(self) -> bool {
-        self.requires_materialized_refinement()
-            || matches!(
-                self,
-                Self::LongestIdrAsc
-                    | Self::LongestIdrDesc
-                    | Self::TmHelicesAsc
-                    | Self::TmHelicesDesc
-                    | Self::CoiledCoilsAsc
-                    | Self::CoiledCoilsDesc
-            )
+    pub const fn requires_exact_float_refinement(self, precision: FilterFloatPrecision) -> bool {
+        precision.is_exact() && self.is_quantized_continuous_float()
     }
 
     /// Compares two materialized [`FilteredSeqRecordDto`] records on this single sort key alone
@@ -578,25 +567,22 @@ impl FilterSortChain {
         self.first_p3d_sort().is_some()
     }
 
-    /// Returns `true` if any key in the chain requires exact `f32` biophysical refinement.
+    /// Returns `true` if any key in the chain targets a quantized continuous-float column.
     #[inline]
     #[must_use]
-    pub fn requires_materialized_refinement(&self) -> bool {
+    pub fn has_quantized_continuous_float(&self) -> bool {
         self.as_slice()
             .iter()
             .copied()
-            .any(FilterSortOrder::requires_materialized_refinement)
+            .any(FilterSortOrder::is_quantized_continuous_float)
     }
 
-    /// Returns `true` if any key in the chain requires post-selection tie refinement
-    /// (exact `f32` biophysical decode or overflow sentinel refinement).
+    /// Returns `true` if any key in the chain requires `.pvpack` exact tie-band refinement under
+    /// `precision` (`INV-DSL-FLOAT-PRECISION-1`).
     #[inline]
     #[must_use]
-    pub fn requires_post_selection_refinement(&self) -> bool {
-        self.as_slice()
-            .iter()
-            .copied()
-            .any(FilterSortOrder::requires_post_selection_refinement)
+    pub fn requires_exact_float_refinement(&self, precision: FilterFloatPrecision) -> bool {
+        precision.is_exact() && self.has_quantized_continuous_float()
     }
 
     /// Compares two materialized [`FilteredSeqRecordDto`] records across the active metric keys

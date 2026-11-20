@@ -670,7 +670,7 @@ fn build_cropped_chain_viability_view(
         rationale: Vec::new(),
         removed_functional_motifs: Vec::new(),
     };
-    let cropped_longest_idr = cropped_crop_dto.max_idr_span_len_q();
+    let cropped_longest_idr = cropped_crop_dto.max_idr_span_len();
     let mut view = base.clone();
     view.seq_len = cropped_len;
     let keep_unlocalized_curated_sp = cs == 1

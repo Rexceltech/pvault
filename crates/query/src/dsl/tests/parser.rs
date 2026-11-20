@@ -457,11 +457,11 @@ fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
         FilterExpr::parse("ABS(c_term_charge(16) - 0) >= 0").unwrap(),
         FilterExpr::Pred(FieldPredicate::HasIntactCTerm(true))
     );
-    // `pe` is partial (1..=5); tautology preserves `pe BETWEEN 1 AND 5`.
+    // `pe` spans `0..=5` (`0` = unannotated / non-UniProt, `1..=5` = UniProt PE levels).
     assert_eq!(
         FilterExpr::parse("ABS(pe - 3) >= 0").unwrap(),
         FilterExpr::Pred(FieldPredicate::Pe(NumericPredicate::Between {
-            min: 1,
+            min: 0,
             max: 5,
             polarity: PredicatePolarity::Positive,
         }))
@@ -558,11 +558,19 @@ fn test_arch_in_ec_wildcards_and_like_classification() {
     );
     assert_eq!(
         FilterExpr::parse("description LIKE '%'").unwrap(),
-        FilterExpr::All
+        FilterExpr::Pred(FieldPredicate::Description(
+            StringMatchPredicate::AnyNonEmpty {
+                polarity: PredicatePolarity::Positive,
+            }
+        ))
     );
     assert_eq!(
         FilterExpr::parse("description NOT LIKE '*'").unwrap(),
-        FilterExpr::Empty
+        FilterExpr::Pred(FieldPredicate::Description(
+            StringMatchPredicate::AnyNonEmpty {
+                polarity: PredicatePolarity::Negated,
+            }
+        ))
     );
     assert!(FilterExpr::parse("accession LIKE 'P0*33'").is_err());
     assert!(FilterExpr::parse("description LIKE 'tyrosine%kinase'").is_err());

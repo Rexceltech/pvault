@@ -7,6 +7,7 @@
 //!   `INV-DSL-MULTIKEY-OVERFLOW-4`, `INV-DSL-P3D-SORT-5`, and `INV-FED-MULTIKEY-EXACT-6`.
 
 mod cluster_rank;
+pub(crate) mod exact_tie_band;
 mod multi_key;
 mod p3d_sort;
 mod planar_u8;
@@ -15,19 +16,20 @@ mod seq_len_mw;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use multi_key::{is_exact_rank_only_key, multi_key_prefix_len};
+pub(crate) use exact_tie_band::select_exact_tie_band_multi_env;
 pub(in crate::dsl::eval) use multi_key::{
     restore_legacy_masked_secondary_ranks, select_multi_key_candidate_band,
     select_multi_key_sorted_multi_ranked_page,
 };
-pub(in crate::dsl::eval) use p3d_sort::{P3dSortContext, P3dSortOrder, hydrate_p3d_ranks_for_band};
+pub(in crate::dsl::eval) use p3d_sort::{P3dSortContext, P3dSortOrder};
+pub(crate) use planar_u8::exact_residue_pct_bp;
 pub(in crate::dsl::eval) use planar_u8::{
     LEGACY_SENTINEL_REFINE_CAP, LegacySentinelScope, OrPlanarPushdownSpec, OverflowSortSpec,
     biased_charge_x10, collect_legacy_sentinel_ids, min_possible_unified_rank,
     push_planar_biophys_bitmap_into_u64_selector,
 };
 
-use pvault_core::biophysics::{CompiledBiophysPredicate, SoaBiophysView};
+use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate, SoaBiophysView};
 use pvault_core::sort::{RankedSeqId, TopKHist256, TopKU64Selector};
 use pvault_core::types::BiophysicsColumnId;
 use pvault_storage::format::PinnedIndexView;
@@ -41,11 +43,13 @@ use self::cluster_rank::{
 };
 use self::p3d_sort::select_p3d_sorted_ranked_page;
 use self::planar_u8::{
-    collect_cys_pct_with_overflow_selector, collect_planar_biophys_u8_hist, collect_pro_pct_hist,
-    collect_pvovf1_overflow_selector, collect_topology_component_u8_hist, topology_field_for_sort,
+    collect_planar_biophys_u8_hist, collect_pvovf1_overflow_selector,
+    collect_residue_pct_bp_selector, collect_topology_component_u8_hist, topology_field_for_sort,
 };
 use self::seq_len_mw::{collect_mw_selector, collect_seq_len_selector};
-use super::super::ast::{FieldPredicate, FilterExpr, FilterSortOrder, MAX_SORT_CHAIN_KEYS};
+use super::super::ast::{
+    FieldPredicate, FilterExpr, FilterFloatPrecision, FilterSortOrder, MAX_SORT_CHAIN_KEYS,
+};
 
 /// Cohesive 20-byte multi-key ranked sequence candidate pairing up to `MAX_SORT_CHAIN_KEYS`
 /// vault-independent 32-bit sort ranks with `raw_seq_id` (`INV-FED-MULTIKEY-EXACT-6`).
@@ -248,35 +252,55 @@ pub(crate) struct SortDomainBounds {
 impl SortDomainBounds {
     /// Returns the physical column domain `[dom_lo, dom_hi]` tightened by any top-level
     /// conjunctive [`FieldPredicate::Biophysics1d`] predicates on `col_id` in `expr`.
+    ///
+    /// Under [`FilterFloatPrecision::Quantized`], uses `hybrid.quantized_with_sentinels` so
+    /// `PVOVF1` saturation sentinels on `charge`/`a280` are never excluded from saturation bounds
+    /// (`INV-DSL-FLOAT-PRECISION-1`). Under [`FilterFloatPrecision::Exact`] (and always for
+    /// RAM-exact `CysPct`/`ProPct`), uses `hybrid.possible`.
     #[inline]
     #[must_use]
-    pub(crate) fn for_expr(expr: Option<&FilterExpr>, col_id: BiophysicsColumnId) -> Self {
+    pub(crate) fn for_expr(
+        expr: Option<&FilterExpr>,
+        col_id: BiophysicsColumnId,
+        float_precision: FilterFloatPrecision,
+    ) -> Self {
         let (dom_lo, dom_hi) = col_id.physical_raw_u8_domain();
         let mut bounds = Self {
             min_raw_u8: dom_lo,
             max_raw_u8: dom_hi,
         };
         if let Some(e) = expr {
-            bounds.tighten_from_conjunct(e, col_id);
+            bounds.tighten_from_conjunct(e, col_id, float_precision);
         }
         bounds
     }
 
-    fn tighten_from_conjunct(&mut self, expr: &FilterExpr, target_col: BiophysicsColumnId) {
+    fn tighten_from_conjunct(
+        &mut self,
+        expr: &FilterExpr,
+        target_col: BiophysicsColumnId,
+        float_precision: FilterFloatPrecision,
+    ) {
         match expr {
             FilterExpr::And(children) => {
                 for child in children {
-                    self.tighten_from_conjunct(child, target_col);
+                    self.tighten_from_conjunct(child, target_col, float_precision);
                 }
             }
             FilterExpr::Pred(FieldPredicate::Biophysics1d { metric, pred }) => {
-                if CompiledBiophysPredicate::u8_column_id(*metric) == target_col
-                    && let Some((_, lo, hi)) = pred
-                        .compile_biophys_predicate(*metric)
-                        .u8_active_bin_bounds()
-                {
-                    self.min_raw_u8 = self.min_raw_u8.max(lo);
-                    self.max_raw_u8 = self.max_raw_u8.min(hi);
+                if CompiledBiophysPredicate::u8_column_id(*metric) == target_col {
+                    let hybrid = pred.compile_biophys_hybrid(*metric);
+                    let compiled = if float_precision.is_exact()
+                        || matches!(metric, BiophysicsMetric::CysPct | BiophysicsMetric::ProPct)
+                    {
+                        hybrid.possible
+                    } else {
+                        hybrid.quantized_with_sentinels
+                    };
+                    if let Some((_, lo, hi)) = compiled.u8_active_bin_bounds() {
+                        self.min_raw_u8 = self.min_raw_u8.max(lo);
+                        self.max_raw_u8 = self.max_raw_u8.min(hi);
+                    }
                 }
             }
             FilterExpr::Pred(FieldPredicate::LongestIdr(np))
@@ -383,6 +407,7 @@ pub(super) struct SortIndexCtx<'a> {
     pub(super) superblocks: &'a [ClusterSuperblockSummary],
     pub(super) filter_expr: Option<&'a FilterExpr>,
     pub(super) p3d: Option<P3dSortContext<'a>>,
+    pub(super) float_precision: FilterFloatPrecision,
 }
 
 #[inline]
@@ -497,23 +522,41 @@ fn evaluate_legacy_capped_hist<O: TopKPageOutput>(
 }
 
 fn select_overflow_backed_single_key<O: TopKPageOutput>(
-    view: &PinnedIndexView<'_>,
+    ctx: SortIndexCtx<'_>,
     bitmap: &RoaringBitmap,
     sort: FilterSortOrder,
     spec: OverflowSortSpec,
     dir: SortDirection,
-    filter_expr: Option<&FilterExpr>,
     slice: SortPageSlice,
 ) -> SingleKeySortOutcome<O::Output> {
+    let SortIndexCtx {
+        view,
+        filter_expr,
+        float_precision,
+        ..
+    } = ctx;
     let Some(soa) = view.soa_biophys() else {
         return SingleKeySortOutcome::Done(O::finish_missing_soa_fallback(view, bitmap, slice));
     };
+    if spec.is_residue_pct() {
+        let (sel, hit_legacy_sentinel) =
+            collect_residue_pct_bp_selector(view, &soa, bitmap, spec, dir, slice.k);
+        if hit_legacy_sentinel {
+            return SingleKeySortOutcome::NeedsLegacySentinelRefine {
+                non_sentinel_ranked: sel.into_ranked_page(0, slice.k),
+                spec,
+                dir,
+                sentinel_scope: LegacySentinelScope::Both,
+            };
+        }
+        return SingleKeySortOutcome::Done(O::finish_u64_selector(sel, slice));
+    }
     let bounds = biophys_column_for_sort(sort).map_or(
         SortDomainBounds {
             min_raw_u8: 0,
             max_raw_u8: u8::MAX,
         },
-        |(col_id, _)| SortDomainBounds::for_expr(filter_expr, col_id),
+        |(col_id, _)| SortDomainBounds::for_expr(filter_expr, col_id, float_precision),
     );
     if let Some(ovf) = soa.overflow() {
         let sel = collect_pvovf1_overflow_selector(&soa, &ovf, bitmap, spec, dir, bounds, slice.k);
@@ -529,35 +572,7 @@ fn select_overflow_backed_single_key<O: TopKPageOutput>(
     evaluate_legacy_capped_hist::<O>(hist, spec, dir, slice)
 }
 
-fn select_cys_pct_single_key<O: TopKPageOutput>(
-    view: &PinnedIndexView<'_>,
-    bitmap: &RoaringBitmap,
-    dir: SortDirection,
-    filter_expr: Option<&crate::dsl::ast::FilterExpr>,
-    slice: SortPageSlice,
-) -> O::Output {
-    let Some(soa) = view.soa_biophys() else {
-        return O::finish_missing_soa_fallback(view, bitmap, slice);
-    };
-    if let Some(ovf) = soa.overflow()
-        && !ovf.cys_entries().0.is_empty()
-    {
-        let sel = collect_cys_pct_with_overflow_selector(view, &soa, &ovf, bitmap, dir, slice.k);
-        return O::finish_u64_selector(sel, slice);
-    }
-    let bounds = SortDomainBounds::for_expr(filter_expr, BiophysicsColumnId::CysPct);
-    let hist = collect_planar_biophys_u8_hist(
-        &soa,
-        bitmap,
-        BiophysicsColumnId::CysPct,
-        dir,
-        bounds,
-        slice.k,
-    );
-    O::finish_hist256(hist, slice)
-}
-
-fn select_seq_cluster_or_pro_pct_output<O: TopKPageOutput>(
+fn select_seq_cluster_or_mw_output<O: TopKPageOutput>(
     ctx: SortIndexCtx<'_>,
     bitmap: &RoaringBitmap,
     sort: FilterSortOrder,
@@ -635,12 +650,6 @@ fn select_seq_cluster_or_pro_pct_output<O: TopKPageOutput>(
             ),
             slice,
         ),
-        FilterSortOrder::ProPctAsc => select_soa_hist256_output::<O>(view, bitmap, slice, |soa| {
-            collect_pro_pct_hist(view, soa, bitmap, SortDirection::Asc, slice.k)
-        }),
-        FilterSortOrder::ProPctDesc => select_soa_hist256_output::<O>(view, bitmap, slice, |soa| {
-            collect_pro_pct_hist(view, soa, bitmap, SortDirection::Desc, slice.k)
-        }),
         _ => O::Output::default(),
     }
 }
@@ -665,38 +674,14 @@ pub(super) fn select_non_ordinal_sorted_output<O: TopKPageOutput>(
         view,
         stride_first_seq,
         filter_expr,
+        float_precision,
         ..
     } = ctx;
     if let Some((spec, dir)) = OverflowSortSpec::from_filter_sort_order(sort) {
-        return select_overflow_backed_single_key::<O>(
-            view,
-            bitmap,
-            sort,
-            spec,
-            dir,
-            filter_expr,
-            slice,
-        );
-    }
-    if matches!(
-        sort,
-        FilterSortOrder::CysPctAsc | FilterSortOrder::CysPctDesc
-    ) {
-        let dir = if sort == FilterSortOrder::CysPctDesc {
-            SortDirection::Desc
-        } else {
-            SortDirection::Asc
-        };
-        return SingleKeySortOutcome::Done(select_cys_pct_single_key::<O>(
-            view,
-            bitmap,
-            dir,
-            filter_expr,
-            slice,
-        ));
+        return select_overflow_backed_single_key::<O>(ctx, bitmap, sort, spec, dir, slice);
     }
     if let Some((col_id, dir)) = biophys_column_for_sort(sort) {
-        let bounds = SortDomainBounds::for_expr(filter_expr, col_id);
+        let bounds = SortDomainBounds::for_expr(filter_expr, col_id, float_precision);
         return SingleKeySortOutcome::Done(select_soa_hist256_output::<O>(
             view,
             bitmap,
@@ -710,7 +695,7 @@ pub(super) fn select_non_ordinal_sorted_output<O: TopKPageOutput>(
             slice,
         ));
     }
-    SingleKeySortOutcome::Done(select_seq_cluster_or_pro_pct_output::<O>(
+    SingleKeySortOutcome::Done(select_seq_cluster_or_mw_output::<O>(
         ctx, bitmap, sort, slice,
     ))
 }

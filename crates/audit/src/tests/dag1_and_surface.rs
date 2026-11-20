@@ -25,7 +25,7 @@ fn build_test_dag1_chain_dto_with_motifs(
     let poly = pvault_core::types::PolypeptideSlice::full_length(dag1);
     let mut bio = BiophysicsSummaryDto::from_polypeptide(poly);
     let soluble_core_crop = compute_soluble_core_crop(poly);
-    bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
+    bio.longest_idr = soluble_core_crop.max_idr_span_len();
     let dag1_motifs = partition_chain_motifs(
         &pvault_query::prosite::scan_sequence_motifs(poly, None, false),
         &ContextualMotifContext {

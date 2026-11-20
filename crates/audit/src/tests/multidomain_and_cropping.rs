@@ -1109,7 +1109,7 @@ fn make_idr_test_chain(
         signal_peptide_cleavage_pos: sp_pos.map(cpos),
         tm_helices: 0,
         coiled_coils: 0,
-        longest_idr: u8::try_from(len_u16).unwrap_or(u8::MAX),
+        longest_idr: len_u16,
         max_hydro_19: 0.1,
         gravy: -0.4,
         cys_count: 0,

@@ -48,14 +48,19 @@ fn schema_filter_metadata() -> Value {
             "properties": {
                 "vault": { "type": "string", "description": "Vault, 'all', or 'v1,v2'." },
                 "where": { "type": "string", "description": "WHERE filter, @h_xxxx handle, or FROM ... query." },
-                "query": { "type": "string", "description": "Declarative FROM <vault|structures> [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [SELECT ...]." },
+                "query": { "type": "string", "description": "Declarative FROM <vault|structures> [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [PRECISION QUANTIZED|EXACT] [SELECT ...]." },
                 "offset": { "type": "integer", "description": "0-based page offset." },
                 "limit": { "type": "integer", "description": "Preview rows (0..=16)." },
                 "sort": { "type": "string", "description": "Sort: seq_id_asc, len_desc, pct_id_desc (to cluster centroid), members_desc, gravy_asc, pi_asc, mw_desc, plddt_desc, resolution_asc, hinge_rmsd_desc, helix_pct_desc, sheet_pct_desc." },
+                "float_precision": {
+                    "type": "string",
+                    "enum": ["quantized", "exact"],
+                    "description": "Float precision (default 'quantized'; 'exact' decodes exact f32)."
+                },
                 "prosite_scan_mode": {
                     "type": "string",
-                    "enum": ["centroid_fast", "deep"],
-                    "description": "Motif scan depth."
+                    "enum": ["deep", "centroid_fast"],
+                    "description": "Motif scan depth (default 'deep'; 'centroid_fast' scans centroids only)."
                 },
                 "include": { "type": "array", "description": "Extra: sequence/biophysics/description/histograms." },
                 "output_path": { "type": "string", "description": "Export path (.tsv, .jsonl, .fasta)." },

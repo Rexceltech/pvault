@@ -3,17 +3,18 @@
 use super::{
     FilterClusterSortOrder, FilteredClusterRecordDto, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
     MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, VaultGroup, VaultService,
-    eval_p3d_chain_filter_expr,
+    eval_p3d_chain_filter_expr_with_precision,
 };
 use crate::dsl::eval::fused::motif_eval::ExactMemberPass3ASpec;
 use crate::dsl::eval::{ClusterCountSource, DslEval, DslVaultEnv};
 use crate::dsl::{
-    ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, FieldPredicate, FilterExpr,
+    ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, FieldPredicate, FilterExpr, FilterFloatPrecision,
     FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortChain,
     FilteredSeqRecordDto, PredicatePolarity, QueryExplainPlanDto, QueryFromTarget, QuerySelectSpec,
     QueryStatement, build_p3d_chain_explain_plan, format_filter_expr,
 };
 use crate::p3d_join::{P3dJoinEntry, P3dJoinIndex};
+use bytes::Bytes;
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::sort::TopKU64Selector;
 use pvault_core::types::{
@@ -123,17 +124,39 @@ impl<S: VaultStorage> VaultService<S> {
         DslEval::new(self).full_universe_bitmap()
     }
 
-    /// Evaluates a [`FilterExpr`] with exact member semantics, returning the matching
-    /// `RoaringBitmap` of sequence IDs.
+    /// Evaluates a [`FilterExpr`] with exact member semantics under [`FilterFloatPrecision::Quantized`],
+    /// returning the matching `RoaringBitmap` of sequence IDs.
     pub fn evaluate_filter_expr(&self, expr: &FilterExpr) -> anyhow::Result<RoaringBitmap> {
         DslEval::new(self).evaluate_filter_expr(expr)
     }
 
+    /// Evaluates a [`FilterExpr`] under an explicit [`FilterFloatPrecision`] (`Quantized` or `Exact`).
+    pub fn evaluate_filter_expr_with_precision(
+        &self,
+        expr: &FilterExpr,
+        float_precision: FilterFloatPrecision,
+    ) -> anyhow::Result<RoaringBitmap> {
+        DslEval::new(self)
+            .with_float_precision(float_precision)
+            .evaluate_filter_expr(expr)
+    }
+
+    #[cfg(test)]
     pub(crate) fn evaluate_filter_expr_with_cluster_count(
         &self,
         expr: &FilterExpr,
     ) -> anyhow::Result<(RoaringBitmap, ClusterCountSource)> {
         DslEval::new(self).evaluate_filter_expr_with_cluster_count(expr)
+    }
+
+    pub(crate) fn evaluate_filter_expr_with_cluster_count_and_precision(
+        &self,
+        expr: &FilterExpr,
+        float_precision: FilterFloatPrecision,
+    ) -> anyhow::Result<(RoaringBitmap, ClusterCountSource)> {
+        DslEval::new(self)
+            .with_float_precision(float_precision)
+            .evaluate_filter_expr_with_cluster_count(expr)
     }
 
     pub(crate) fn eval_expr_with_candidates(
@@ -142,6 +165,17 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
         DslEval::new(self).eval_expr_with_candidates(expr, candidates)
+    }
+
+    pub(crate) fn eval_expr_with_candidates_and_precision(
+        &self,
+        expr: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+        float_precision: FilterFloatPrecision,
+    ) -> anyhow::Result<RoaringBitmap> {
+        DslEval::new(self)
+            .with_float_precision(float_precision)
+            .eval_expr_with_candidates(expr, candidates)
     }
 
     #[inline]
@@ -182,7 +216,9 @@ impl<S: VaultStorage> VaultService<S> {
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<u32>> {
-        DslEval::new(self).select_sorted_page_raw_ids(bitmap, page)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .select_sorted_page_raw_ids(bitmap, page)
     }
 
     /// Evaluates `expr` and selects `[offset .. offset + limit)` sorted raw `u32` sequence IDs,
@@ -194,7 +230,9 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<u32>> {
-        DslEval::new(self).select_sorted_page_raw_ids_for_expr(expr, candidates, page)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .select_sorted_page_raw_ids_for_expr(expr, candidates, page)
     }
 
     /// Evaluates `expr` and selects `[offset .. offset + limit)` `(primary_rank, raw_seq_id)` pairs
@@ -206,30 +244,33 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
-        DslEval::new(self).select_sorted_page_ranked_ids_for_expr(expr, candidates, page)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .select_sorted_page_ranked_ids_for_expr(expr, candidates, page)
     }
 
-    /// Evaluates `expr`, selects `[offset .. offset + limit)` sorted `raw_ids`, and refines
-    /// single-key post-selection ties (`f32` biophysical metrics + overflow sentinels) using
-    /// `HOT_INDEX_ONLY` projection (`INV-OR-TOPK-SURFACE-PARITY`).
+    /// Evaluates `expr` and selects `[offset .. offset + limit)` sorted `raw_ids` under `page.float_precision`.
     pub fn select_refined_sorted_page_raw_ids_for_expr(
         &self,
         expr: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<u32>> {
-        DslEval::new(self).select_refined_sorted_page_raw_ids_for_expr(expr, candidates, page)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .select_refined_sorted_page_raw_ids_for_expr(expr, candidates, page)
     }
 
     /// Evaluates `expr` and materializes `[offset .. offset + limit)` [`FilteredSeqRecordDto`]
-    /// records, activating `OR` Top-$K$ pushdown, `SortDomainBounds`, and post-selection tie
-    /// refinement (`INV-OR-TOPK-SURFACE-PARITY`).
+    /// records under `page.float_precision` (`INV-OR-TOPK-SURFACE-PARITY`, `INV-DSL-FLOAT-PRECISION-1`).
     pub fn materialize_filtered_seq_page_for_expr(
         &self,
         expr: &FilterExpr,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
-        DslEval::new(self).materialize_filtered_seq_page_for_expr(expr, page)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .materialize_filtered_seq_page_for_expr(expr, page)
     }
 
     pub fn select_sorted_page_raw_ids_with_expr(
@@ -238,7 +279,9 @@ impl<S: VaultStorage> VaultService<S> {
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<u32>> {
-        DslEval::new(self).select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)
     }
 
     pub fn select_sorted_page_ranked_ids(
@@ -247,7 +290,9 @@ impl<S: VaultStorage> VaultService<S> {
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
-        DslEval::new(self).select_sorted_page_ranked_ids(bitmap, page, filter_expr)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .select_sorted_page_ranked_ids(bitmap, page, filter_expr)
     }
 
     /// Materializes a slice `[offset .. offset + limit)` of sequence records from `bitmap`
@@ -257,7 +302,9 @@ impl<S: VaultStorage> VaultService<S> {
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
-        DslEval::new(self).materialize_filter_page(bitmap, page)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .materialize_filter_page(bitmap, page)
     }
 
     /// Materializes a slice `[offset .. offset + limit)` of sequence records from `bitmap`
@@ -269,7 +316,9 @@ impl<S: VaultStorage> VaultService<S> {
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
-        DslEval::new(self).materialize_filter_page_with_expr(bitmap, page, filter_expr)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .materialize_filter_page_with_expr(bitmap, page, filter_expr)
     }
 
     #[must_use]
@@ -278,7 +327,9 @@ impl<S: VaultStorage> VaultService<S> {
         selected_raw_ids: &[u32],
         page: FilterPageRequest,
     ) -> Vec<FilteredSeqRecordDto> {
-        DslEval::new(self).materialize_filter_page_for_raw_ids(selected_raw_ids, page)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .materialize_filter_page_for_raw_ids(selected_raw_ids, page)
     }
 
     /// Computes a [`MetadataFilterReport`] (including `matched_seq_count`, `matched_cluster_count`,
@@ -288,7 +339,9 @@ impl<S: VaultStorage> VaultService<S> {
         bitmap: RoaringBitmap,
         page: FilterPageRequest,
     ) -> anyhow::Result<MetadataFilterReport> {
-        DslEval::new(self).build_filter_report_from_bitmap(bitmap, page)
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .build_filter_report_from_bitmap(bitmap, page)
     }
 
     /// Computes a [`MetadataFilterReport`] from a pre-evaluated `RoaringBitmap`, optionally
@@ -299,11 +352,9 @@ impl<S: VaultStorage> VaultService<S> {
         cluster_count_source: ClusterCountSource,
         page: FilterPageRequest,
     ) -> anyhow::Result<MetadataFilterReport> {
-        DslEval::new(self).build_filter_report_from_bitmap_with_cluster_count(
-            bitmap,
-            cluster_count_source,
-            page,
-        )
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .build_filter_report_from_bitmap_with_cluster_count(bitmap, cluster_count_source, page)
     }
 
     /// Computes a [`MetadataFilterReport`] from a pre-evaluated `RoaringBitmap`, optionally
@@ -316,12 +367,14 @@ impl<S: VaultStorage> VaultService<S> {
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<MetadataFilterReport> {
-        DslEval::new(self).build_filter_report_from_bitmap_with_cluster_count_and_expr(
-            bitmap,
-            cluster_count_source,
-            page,
-            filter_expr,
-        )
+        DslEval::new(self)
+            .with_float_precision(page.float_precision)
+            .build_filter_report_from_bitmap_with_cluster_count_and_expr(
+                bitmap,
+                cluster_count_source,
+                page,
+                filter_expr,
+            )
     }
 
     /// Resolves a [`MetadataFilterSpec`] into an optional candidate `RoaringBitmap` for pre-search pruning.
@@ -334,14 +387,14 @@ impl<S: VaultStorage> VaultService<S> {
         if spec.expr.is_all() {
             return Ok(self.universe_mask.as_deref().cloned());
         }
-        let bm = self.evaluate_filter_expr(&spec.expr)?;
+        let bm = self.evaluate_filter_expr_with_precision(&spec.expr, spec.float_precision())?;
         Ok(Some(bm))
     }
 
     /// Executes 4-tier metadata & biophysical filtering (`spec.expr`) and returns the matched
     /// `RoaringBitmap` without computing summary histograms or materializing a page.
     pub fn filter_metadata(&self, spec: &MetadataFilterSpec) -> anyhow::Result<RoaringBitmap> {
-        self.evaluate_filter_expr(&spec.expr)
+        self.evaluate_filter_expr_with_precision(&spec.expr, spec.float_precision())
     }
 
     /// Executes 4-tier metadata & biophysical filtering (`spec.expr`) and
@@ -351,8 +404,11 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         spec: &MetadataFilterSpec,
     ) -> anyhow::Result<MetadataFilterReport> {
-        let (bitmap, cluster_count_source) =
-            self.evaluate_filter_expr_with_cluster_count(&spec.expr)?;
+        let (bitmap, cluster_count_source) = self
+            .evaluate_filter_expr_with_cluster_count_and_precision(
+                &spec.expr,
+                spec.float_precision(),
+            )?;
         self.build_filter_report_from_bitmap_with_cluster_count_and_expr(
             bitmap,
             cluster_count_source,
@@ -787,13 +843,15 @@ impl<S: VaultStorage> VaultService<S> {
 }
 
 /// Cohesive execution options for declarative [`QueryStatement`] evaluation across CLI, MCP, and REST
-/// (`INV-QUERY-STATEMENT-4SURFACE-4`).
+/// (`INV-QUERY-STATEMENT-4SURFACE-4`, `INV-DSL-FLOAT-PRECISION-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct QueryStatementExecOptions {
     pub explain: bool,
     pub default_limit: u16,
     pub max_limit: u16,
     pub histograms: FilterHistogramPolicy,
+    /// Optional explicit precision override (`opts.float_precision > stmt.float_precision > Quantized`).
+    pub float_precision: Option<FilterFloatPrecision>,
 }
 
 impl Default for QueryStatementExecOptions {
@@ -803,6 +861,7 @@ impl Default for QueryStatementExecOptions {
             default_limit: DEFAULT_FILTER_PAGE_LIMIT,
             max_limit: MAX_FILTER_PAGE_LIMIT,
             histograms: FilterHistogramPolicy::IncludeHistograms,
+            float_precision: None,
         }
     }
 }
@@ -853,9 +912,14 @@ pub struct QueryStructuresReportDto {
     pub offset: u64,
     pub limit: u16,
     pub sort: String,
+    #[serde(default)]
+    pub float_precision: FilterFloatPrecision,
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_columns: Option<Vec<String>>,
+    /// Parallel sequence strings populated strictly when `SELECT` includes `sequence`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequences: Option<Vec<String>>,
     pub chains: Vec<QueryStructureChainDto>,
 }
 
@@ -865,8 +929,13 @@ pub struct QueryVaultsReportDto {
     pub target: String,
     pub summary: MetadataFilterSummaryDto,
     pub sort_chain: String,
+    #[serde(default)]
+    pub float_precision: FilterFloatPrecision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_columns: Option<Vec<String>>,
+    /// Parallel sequence strings populated strictly when `SELECT` includes `sequence`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequences: Option<Vec<String>>,
 }
 
 /// Closed sum type produced by declarative [`QueryStatement`] execution (`INV-QUERY-STATEMENT-4SURFACE-4`).
@@ -893,18 +962,20 @@ pub fn page_request_for_query_statement(
         .limit
         .map_or(opts.default_limit, |l| l.min(opts.max_limit))
         .min(opts.max_limit);
+    let float_precision = opts
+        .float_precision
+        .or(stmt.float_precision)
+        .unwrap_or(FilterFloatPrecision::Quantized);
     FilterPageRequest::new(offset, limit, sort_chain.primary())
         .with_sort_chain(sort_chain)
         .with_histograms(opts.histograms)
         .with_projection(stmt.projection)
+        .with_float_precision(float_precision)
 }
 
 #[inline]
 fn selected_columns_from_spec(select: &QuerySelectSpec) -> Option<Vec<String>> {
-    match select {
-        QuerySelectSpec::All => None,
-        QuerySelectSpec::Columns(cols) => Some(cols.clone()),
-    }
+    select.column_names()
 }
 
 /// Materializes a [`QueryStructureChainDto`] zero-copy from `p3d` and its co-indexed `.p3d.p1d` companion.
@@ -914,6 +985,24 @@ pub fn materialize_structure_chain_dto(
     cid: P3dChainId,
     projection: FilterRecordProjection,
     include_biophysics: bool,
+) -> Option<QueryStructureChainDto> {
+    materialize_structure_chain_dto_with_precision(
+        p3d,
+        cid,
+        projection,
+        include_biophysics,
+        FilterFloatPrecision::Quantized,
+    )
+}
+
+/// Materializes a [`QueryStructureChainDto`] honoring explicit [`FilterFloatPrecision`].
+#[must_use]
+pub fn materialize_structure_chain_dto_with_precision(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    cid: P3dChainId,
+    projection: FilterRecordProjection,
+    include_biophysics: bool,
+    float_precision: FilterFloatPrecision,
 ) -> Option<QueryStructureChainDto> {
     let view = p3d.index_view();
     let c_idx = cid.get() as usize;
@@ -951,7 +1040,11 @@ pub fn materialize_structure_chain_dto(
         .map(|c| c.as_str().to_owned())
         .collect();
     let biophysics = if include_biophysics {
-        materialize_p1d_chain_biophysics(p1d, sid, projection.requires_exact_biophysics())
+        materialize_p1d_chain_biophysics(
+            p1d,
+            sid,
+            float_precision.is_exact() || projection.requires_exact_biophysics(),
+        )
     } else {
         None
     };
@@ -1000,34 +1093,80 @@ fn materialize_p1d_chain_biophysics(
     ))
 }
 
-fn select_wants_biophysics(select: &QuerySelectSpec) -> bool {
-    match select {
-        QuerySelectSpec::All => true,
-        QuerySelectSpec::Columns(cols) => cols.iter().any(|c| {
-            c == "biophysics"
-                || matches!(
-                    c.as_str(),
-                    "pi" | "charge"
-                        | "gravy"
-                        | "cys"
-                        | "cys_pct"
-                        | "aromatic_pct"
-                        | "trp_tyr"
-                        | "seq_entropy"
-                        | "mw"
-                        | "aliphatic_index"
-                        | "pro"
-                        | "pro_pct"
-                        | "a280"
-                        | "fcr"
-                        | "max_hydro_19"
-                        | "tm_helices"
-                        | "has_signal_peptide"
-                        | "coiled_coils"
-                        | "longest_idr"
-                )
-        }),
+fn decode_chain_sequences(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    chains: &[QueryStructureChainDto],
+) -> Vec<String> {
+    let p1d = p3d.companion_p1d();
+    let mut scratch = Vec::with_capacity(512);
+    let mut out = Vec::with_capacity(chains.len());
+    for ch in chains {
+        scratch.clear();
+        let ok = P3dChainId::new(ch.chain_id)
+            .and_then(|cid| {
+                p3d.unpack_chain_residues_window(cid, 0, ch.span_len, &mut scratch)
+                    .ok()
+            })
+            .unwrap_or(false);
+        if !ok
+            && let Some(sid) = SeqId::new(ch.chain_id)
+            && let Ok(res) = p1d.decode_sequence(sid)
+        {
+            scratch = res;
+        }
+        let s: String = scratch.iter().map(|r| r.to_ascii_upper() as char).collect();
+        out.push(s);
     }
+    out
+}
+
+type CachedVaultClusterSlot = (
+    usize,
+    Option<(ClusterId, crate::reader::CentroidProfile, Bytes)>,
+);
+
+fn decode_vault_group_record_sequences<S: VaultStorage>(
+    group: &VaultGroup<S>,
+    records: &[FilteredSeqRecordDto],
+) -> Vec<String> {
+    let mut cache: Option<CachedVaultClusterSlot> = None;
+    let mut scratch: Vec<Residue> = Vec::with_capacity(512);
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let target_idx = if group.targets.len() == 1 {
+            0
+        } else if let Some(vname) = rec.vault.as_deref() {
+            group
+                .targets
+                .iter()
+                .position(|(n, _)| n == vname)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let Some((_, svc)) = group.targets.get(target_idx) else {
+            out.push(String::new());
+            continue;
+        };
+        let (_, slot) = match &mut cache {
+            Some((cached_idx, _)) if *cached_idx == target_idx => {
+                cache.get_or_insert((target_idx, None))
+            }
+            slot => slot.insert((target_idx, None)),
+        };
+        scratch.clear();
+        let ok = SeqId::new(rec.seq_id).is_some_and(|sid| {
+            svc.reader()
+                .decode_sequence_with_cluster_cache(sid, slot, &mut scratch)
+                .is_ok()
+        });
+        if ok {
+            out.push(scratch.iter().map(|r| r.to_ascii_upper() as char).collect());
+        } else {
+            out.push(String::new());
+        }
+    }
+    out
 }
 
 /// Executes a parsed `FROM structures` [`QueryStatement`] over `p3d` and optional `relational_services`
@@ -1055,19 +1194,33 @@ pub fn execute_structures_query_statement<S: VaultStorage>(
         });
     }
 
-    let chain_bm = eval_p3d_chain_filter_expr(p3d, relational_services, &stmt.where_expr)?;
+    let chain_bm = eval_p3d_chain_filter_expr_with_precision(
+        p3d,
+        relational_services,
+        &stmt.where_expr,
+        page.float_precision,
+    )?;
     let matched_chain_count = chain_bm.len();
     let selected_ids = select_sorted_p3d_chain_ids(p3d, &chain_bm, page, sort_chain)?;
-    let include_bio = select_wants_biophysics(&stmt.select);
+    let include_bio = stmt.select.needs_biophysics();
     let mut chains = Vec::with_capacity(selected_ids.len());
     for raw_cid in selected_ids {
         if let Some(cid) = P3dChainId::new(raw_cid)
-            && let Some(dto) =
-                materialize_structure_chain_dto(p3d, cid, stmt.projection, include_bio)
+            && let Some(dto) = materialize_structure_chain_dto_with_precision(
+                p3d,
+                cid,
+                stmt.projection,
+                include_bio,
+                page.float_precision,
+            )
         {
             chains.push(dto);
         }
     }
+    let sequences = stmt
+        .select
+        .needs_sequence()
+        .then(|| decode_chain_sequences(p3d, &chains));
     let next_end = page
         .offset
         .saturating_add(u64::try_from(chains.len()).unwrap_or(0));
@@ -1080,8 +1233,10 @@ pub fn execute_structures_query_statement<S: VaultStorage>(
             offset: page.offset,
             limit: page.limit,
             sort: sort_chain.format_wire(),
+            float_precision: page.float_precision,
             has_more,
             selected_columns: selected_columns_from_spec(&stmt.select),
+            sequences,
             chains,
         },
     )))
@@ -1100,15 +1255,10 @@ pub fn select_sorted_p3d_chain_ids(
     }
     let coindexed_svc =
         VaultService::new(Arc::clone(p3d.companion_p1d())).with_structure_vault(Arc::clone(p3d));
-    if sort_chain.requires_materialized_refinement() {
-        let refined = coindexed_svc.materialize_filter_page(
-            chain_bm,
-            page.with_projection(FilterRecordProjection::HOT_INDEX_ONLY),
-        )?;
-        Ok(refined.into_iter().map(|r| r.seq_id).collect())
-    } else {
-        coindexed_svc.select_sorted_page_raw_ids(chain_bm, page)
-    }
+    let effective_page = page
+        .with_sort(sort_chain.primary())
+        .with_sort_chain(sort_chain);
+    coindexed_svc.select_sorted_page_raw_ids(chain_bm, effective_page)
 }
 
 /// Executes a parsed `FROM <vault>` / `FROM <v1> UNION <v2>` [`QueryStatement`] over `group`
@@ -1132,12 +1282,18 @@ pub fn execute_vault_group_query_statement<S: VaultStorage>(
         });
     }
     let summary = group.filter_metadata_with_summary(&spec)?;
+    let sequences = stmt
+        .select
+        .needs_sequence()
+        .then(|| decode_vault_group_record_sequences(group, &summary.records));
     Ok(QueryStatementOutcome::Vaults(Box::new(
         QueryVaultsReportDto {
             target: group.target_label.clone(),
             summary,
             sort_chain: sort_chain.format_wire(),
+            float_precision: page.float_precision,
             selected_columns: selected_columns_from_spec(&stmt.select),
+            sequences,
         },
     )))
 }

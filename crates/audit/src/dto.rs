@@ -396,7 +396,7 @@ pub struct ChainViabilityDto {
     pub signal_peptide_cleavage_pos: Option<ConstructPos1>,
     pub tm_helices: u8,
     pub coiled_coils: u8,
-    pub longest_idr: u8,
+    pub longest_idr: u16,
     pub max_hydro_19: f32,
     pub gravy: f32,
     pub cys_count: u16,

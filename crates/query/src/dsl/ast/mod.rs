@@ -22,9 +22,10 @@ pub use pvault_core::predicates::{
 };
 
 pub use dto::{
-    FilterBiophysicsMode, FilterDescriptionPolicy, FilterHistogramPolicy, FilterPageRequest,
-    FilterRecordProjection, FilteredClusterRecordDto, FilteredSeqRecordDto, MetadataFilterReport,
-    MetadataFilterSpec, MetadataFilterSummaryDto, TaxonCountDto, TerminiFlagsDto,
+    FilterBiophysicsMode, FilterDescriptionPolicy, FilterFloatPrecision, FilterHistogramPolicy,
+    FilterPageRequest, FilterRecordProjection, FilteredClusterRecordDto, FilteredSeqRecordDto,
+    MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, TaxonCountDto,
+    TerminiFlagsDto,
 };
 pub use expr::FilterExpr;
 pub use fields::{
@@ -44,12 +45,12 @@ pub const MAX_EXPR_DEPTH: usize = 32;
 pub const MAX_EXPR_NODES: usize = 256;
 
 /// Hard candidate ceiling (`67,108,864` sequences) before evaluating unanchored Tier-3A
-/// exact-member motif scans across `CentroidArena`.
-pub const MAX_EXACT_MOTIF_CANDIDATES: u64 = 67_108_864;
+/// exact-member `.pvpack` scans (motifs, exact continuous-float boundary bins, and exact tie-bands).
+pub const MAX_EXACT_SCAN_CANDIDATES: u64 = 67_108_864;
 
 /// Hard candidate ceiling (`2,097,152` non-centroid Range A sequences) before evaluating Tier-3A
-/// exact-member motif spans that require `.pvpack` delta decompression.
-pub const MAX_EXACT_MOTIF_DELTA_CANDIDATES: u64 = 2_097_152;
+/// exact-member `.pvpack` delta decompression scans.
+pub const MAX_EXACT_DELTA_CANDIDATES: u64 = 2_097_152;
 
 /// Default interactive page size for `filter` queries (`50` records).
 pub const DEFAULT_FILTER_PAGE_LIMIT: u16 = 50;

@@ -437,7 +437,8 @@ impl<'a> Parser<'a> {
         }
         if self.consume_ident_eq("LIKE").is_some() || self.consume_ident_eq("ILIKE").is_some() {
             let raw_pat = self.next_string_arg("LIKE", field_name)?;
-            return Ok(classify_like_pattern(field_name, &raw_pat, polarity)?.into_expr(wrap));
+            let sp = classify_like_pattern(field_name, &raw_pat, polarity)?;
+            return Ok(FilterExpr::Pred(wrap(sp)));
         }
         if matches!(polarity, PredicatePolarity::Negated) {
             anyhow::bail!(
@@ -487,9 +488,9 @@ impl<'a> Parser<'a> {
                     return Ok(FilterExpr::Pred(wrap(sp)));
                 }
                 let s = self.next_string_arg(op.as_str(), field_name)?;
-                let outcome =
+                let sp =
                     classify_eq_string_literal(field, field_name, s, default_eq_is_contains, pol)?;
-                Ok(outcome.into_expr(wrap))
+                Ok(FilterExpr::Pred(wrap(sp)))
             }
             _ => anyhow::bail!(
                 "Invalid operator {:?} for string field '{field_name}' at byte offset {} (expected =, !=, ~=, ^=, IN, LIKE)",
@@ -1558,7 +1559,7 @@ fn abs_tautology_expr(field: CanonicalFilterField, scope: FilterScope) -> Filter
         F::NTermGravy | F::NTermCharge => FilterExpr::Pred(FieldPredicate::HasIntactNTerm(true)),
         F::CTermGravy | F::CTermCharge => FilterExpr::Pred(FieldPredicate::HasIntactCTerm(true)),
         F::Pe => FilterExpr::Pred(FieldPredicate::Pe(NumericPredicate::Between {
-            min: 1,
+            min: 0,
             max: 5,
             polarity: PredicatePolarity::Positive,
         })),
@@ -1610,21 +1611,42 @@ where
         }
         CompOp::Lt => lower_abs_float_lt(&bounds, taut, wrap),
         CompOp::Ge => lower_abs_float_ge(&bounds, taut, wrap),
-        CompOp::Gt => {
-            if bounds.hi < dom_lo || bounds.lo > dom_hi {
-                taut()
-            } else if bounds.lo <= dom_lo && bounds.hi >= dom_hi {
-                FilterExpr::Empty
-            } else {
-                FilterExpr::Pred(wrap(NumericPredicate::Between {
-                    min: bounds.lo.max(dom_lo),
-                    max: bounds.hi.min(dom_hi),
-                    polarity: PredicatePolarity::Negated,
-                }))
-            }
-        }
+        CompOp::Gt => lower_abs_float_gt(&bounds, taut, wrap),
         CompOp::Eq => lower_abs_float_eq(&bounds, wrap),
         CompOp::Ne => lower_abs_float_ne(&bounds, taut, wrap),
+    }
+}
+
+fn lower_abs_float_gt<Taut, W>(b: &AbsFloatBounds, taut: Taut, wrap: W) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    if b.hi < b.dom_lo || b.lo > b.dom_hi {
+        taut()
+    } else if b.lo <= b.dom_lo && b.hi >= b.dom_hi {
+        FilterExpr::Empty
+    } else if b.lo > b.dom_lo && b.hi >= b.dom_hi {
+        FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Lt,
+            val: b.lo,
+        }))
+    } else if b.lo <= b.dom_lo && b.hi < b.dom_hi {
+        FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Gt,
+            val: b.hi,
+        }))
+    } else {
+        FilterExpr::Or(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Lt,
+                val: b.lo,
+            })),
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Gt,
+                val: b.hi,
+            })),
+        ])
     }
 }
 
@@ -1733,43 +1755,67 @@ where
     }
 }
 
+fn scope_with_taut(taut_expr: FilterExpr, mut preds: Vec<FilterExpr>) -> FilterExpr {
+    if !matches!(taut_expr, FilterExpr::All) {
+        preds.insert(0, taut_expr);
+    }
+    if preds.len() == 1 {
+        preds.pop().unwrap_or(FilterExpr::All)
+    } else {
+        FilterExpr::And(preds)
+    }
+}
+
 fn lower_abs_float_ne<Taut, W>(b: &AbsFloatBounds, taut: Taut, wrap: W) -> FilterExpr
 where
     Taut: FnOnce() -> FilterExpr,
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
+    let taut_expr = taut();
     if b.d == 0.0 {
         return if (b.dom_lo..=b.dom_hi).contains(&b.c) {
-            FilterExpr::Pred(wrap(NumericPredicate::Compare {
-                op: CompOp::Ne,
-                val: b.c,
-            }))
+            scope_with_taut(
+                taut_expr,
+                vec![FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                    op: CompOp::Ne,
+                    val: b.c,
+                }))],
+            )
         } else {
-            taut()
+            taut_expr
         };
     }
     let lo_ok = (b.dom_lo..=b.dom_hi).contains(&b.lo);
     let hi_ok = (b.dom_lo..=b.dom_hi).contains(&b.hi);
     match (lo_ok, hi_ok) {
-        (false, false) => taut(),
-        (true, false) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
-            op: CompOp::Ne,
-            val: b.lo,
-        })),
-        (false, true) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
-            op: CompOp::Ne,
-            val: b.hi,
-        })),
-        (true, true) => FilterExpr::And(vec![
-            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+        (false, false) => taut_expr,
+        (true, false) => scope_with_taut(
+            taut_expr,
+            vec![FilterExpr::Pred(wrap(NumericPredicate::Compare {
                 op: CompOp::Ne,
                 val: b.lo,
-            })),
-            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            }))],
+        ),
+        (false, true) => scope_with_taut(
+            taut_expr,
+            vec![FilterExpr::Pred(wrap(NumericPredicate::Compare {
                 op: CompOp::Ne,
                 val: b.hi,
-            })),
-        ]),
+            }))],
+        ),
+        (true, true) => scope_with_taut(
+            taut_expr,
+            vec![
+                FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                    op: CompOp::Ne,
+                    val: b.lo,
+                })),
+                FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                    op: CompOp::Ne,
+                    val: b.hi,
+                })),
+            ],
+        ),
     }
 }
 
@@ -2134,7 +2180,7 @@ fn build_abs_integer_filter_expr(spec: &AbsQuerySpec<'_>) -> anyhow::Result<Filt
         F::CoiledCoils => lower_abs_int_expr(spec, 0, i64::from(u8::MAX), |p| {
             FieldPredicate::CoiledCoils(map_u32_pred(p, to_u8))
         }),
-        F::Pe => lower_abs_int_expr(spec, 1, 5, |p| {
+        F::Pe => lower_abs_int_expr(spec, 0, 5, |p| {
             FieldPredicate::Pe(map_u32_pred(p, |v| u8::try_from(v).unwrap_or(5).min(5)))
         }),
         F::PctId => lower_abs_int_expr(spec, 0, 100, |p| {
@@ -2201,38 +2247,16 @@ fn extract_string_token(field_name: &str, sp: &SpannedToken<'_>) -> anyhow::Resu
     Ok(trimmed.to_owned())
 }
 
-enum LikePatternOutcome {
-    FoldAll,
-    FoldEmpty,
-    Pred(StringMatchPredicate),
-}
-
-impl LikePatternOutcome {
-    fn into_expr<W>(self, wrap: W) -> FilterExpr
-    where
-        W: FnOnce(StringMatchPredicate) -> FieldPredicate,
-    {
-        match self {
-            Self::FoldAll => FilterExpr::All,
-            Self::FoldEmpty => FilterExpr::Empty,
-            Self::Pred(sp) => FilterExpr::Pred(wrap(sp)),
-        }
-    }
-}
-
 fn classify_like_pattern(
     field_name: &str,
     raw_pat: &str,
     polarity: PredicatePolarity,
-) -> anyhow::Result<LikePatternOutcome> {
+) -> anyhow::Result<StringMatchPredicate> {
     let starts_wild = raw_pat.starts_with(['%', '*']);
     let ends_wild = raw_pat.ends_with(['%', '*']);
     let core = raw_pat.trim_matches(['%', '*']);
     if core.is_empty() {
-        return Ok(match polarity {
-            PredicatePolarity::Positive => LikePatternOutcome::FoldAll,
-            PredicatePolarity::Negated => LikePatternOutcome::FoldEmpty,
-        });
+        return Ok(StringMatchPredicate::AnyNonEmpty { polarity });
     }
     if core.contains(['%', '*']) {
         anyhow::bail!(
@@ -2257,7 +2281,7 @@ fn classify_like_pattern(
             polarity,
         },
     };
-    Ok(LikePatternOutcome::Pred(pred))
+    Ok(pred)
 }
 
 fn is_valid_trailing_ec_wildcard(raw: &str) -> bool {
@@ -2286,20 +2310,17 @@ fn classify_eq_string_literal(
     s: String,
     default_eq_is_contains: bool,
     polarity: PredicatePolarity,
-) -> anyhow::Result<LikePatternOutcome> {
+) -> anyhow::Result<StringMatchPredicate> {
     if field == CanonicalFilterField::Ec {
         if s.trim_matches(['*', '%']).is_empty() {
-            return Ok(match polarity {
-                PredicatePolarity::Positive => LikePatternOutcome::FoldAll,
-                PredicatePolarity::Negated => LikePatternOutcome::FoldEmpty,
-            });
+            return Ok(StringMatchPredicate::AnyNonEmpty { polarity });
         }
         if s.contains('*') && !s.contains('%') {
             if is_valid_trailing_ec_wildcard(&s) {
-                return Ok(LikePatternOutcome::Pred(StringMatchPredicate::Exact {
+                return Ok(StringMatchPredicate::Exact {
                     pattern: s,
                     polarity,
-                }));
+                });
             }
             anyhow::bail!(
                 "Invalid EC wildcard '{s}' for field '{field_name}': only trailing '.*' / '.-' hierarchy wildcards (e.g. '2.*.*', '2.4.*') are supported"
@@ -2308,10 +2329,10 @@ fn classify_eq_string_literal(
         if s.contains('%') {
             return classify_like_pattern(field_name, &s, polarity);
         }
-        return Ok(LikePatternOutcome::Pred(StringMatchPredicate::Exact {
+        return Ok(StringMatchPredicate::Exact {
             pattern: s,
             polarity,
-        }));
+        });
     }
 
     if s.contains('%') || s.contains('*') {
@@ -2328,7 +2349,7 @@ fn classify_eq_string_literal(
             polarity,
         }
     };
-    Ok(LikePatternOutcome::Pred(pred))
+    Ok(pred)
 }
 
 fn parse_structure_source_set(raw: &str, offset: usize) -> anyhow::Result<Vec<StructureSource>> {

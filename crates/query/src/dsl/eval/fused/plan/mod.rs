@@ -35,15 +35,6 @@ use crate::dsl::ast::{
 };
 use crate::reader::{ClusterMetaBounds, MemberSimilarityBounds, TerminiScanFilter};
 
-/// Candidate cap below which broad continuous-float boundary bins trigger exact Pass 3A refinement
-/// (above this cap, broad ranges fall back to the zero-I/O `quantized` LUT; narrow sub-bin / exact
-/// `=` predicates always refine via Pass 3A subject to `enforce_exact_motif_candidate_budget`).
-pub(crate) const HYBRID_FLOAT_BOUNDARY_REFINE_CAP: u64 = 16_384;
-
-/// Estimated post-1D survivor ceiling below which Pass 1/2 widens broad continuous-float `SoA`
-/// scans from `quantized` to `possible` so Pass 3A can verify exact boundary bins.
-pub(crate) const HYBRID_FLOAT_WIDEN_EST_CAP: u64 = 65_536;
-
 /// Kind of saturation-sentinel predicate tracked for `PVOVF1` RAM evaluation or pre-`PVOVF1`
 /// `.pvpack` fallback (`INV-OVF-MW-SENTINEL-COMPLETENESS-3`).
 #[derive(Clone, Debug)]
@@ -70,20 +61,15 @@ pub(crate) struct OverflowPredEntry<'a> {
     pub(crate) resolved_inline_in_soa_with_pvovf1: bool,
 }
 
-/// Combined per-metric boundary-refinement specification for continuous quantized float columns
-/// (`P1-2` hybrid float precision policy).
+/// Combined per-metric boundary-refinement specification for RAM-exact percentage (`CysPct`/`ProPct`)
+/// and `Exact`-mode continuous quantized float columns (`INV-DSL-FLOAT-PRECISION-1`).
 #[derive(Clone, Debug)]
 pub(crate) struct FloatBoundarySpec<'a> {
     pub(crate) metric: BiophysicsMetric,
     pub(crate) preds: Vec<&'a NumericPredicate<f32>>,
     pub(crate) possible_lut: [u64; 4],
     pub(crate) definite_lut: [u64; 4],
-    /// Quantized fallback LUT with active saturation sentinel bins preserved so pre-`PVOVF1`
-    /// `> 16_384` RAM fallback never drops sentinel rows before Pass 3A `.pvpack` verification.
-    pub(crate) quantized_lut: [u64; 4],
     pub(crate) boundary_lut: [u64; 4],
-    pub(crate) exact_interval: crate::dsl::optimizer::domains::ExactF32Interval,
-    pub(crate) is_narrow_sub_bin: bool,
 }
 
 impl FloatBoundarySpec<'_> {
@@ -396,7 +382,13 @@ impl<'a> FusedAndPlan<'a> {
     ) {
         for &(metric, np) in &self.exact_biophys_preds {
             let hybrid = np.compile_biophys_hybrid(metric);
-            compiled_broad.push(hybrid.quantized_with_sentinels.clone());
+            // `CysPct` and `ProPct` are RAM-exact in BOTH `Quantized` and `Exact` modes, so always
+            // widen their `SoaBiophysView` pre-scan to `possible` for `apply_ram_pct_float_spec`.
+            if matches!(metric, BiophysicsMetric::CysPct | BiophysicsMetric::ProPct) {
+                compiled_broad.push(hybrid.possible.clone());
+            } else {
+                compiled_broad.push(hybrid.quantized_with_sentinels.clone());
+            }
             compiled_possible_user.push(hybrid.possible.clone());
 
             if hybrid.sentinel_overlap != SentinelOverlap::None {
@@ -429,10 +421,7 @@ impl<'a> FusedAndPlan<'a> {
             }
 
             if is_continuous_float_metric(metric)
-                && let (Some(p_lut), Some(q_lut)) = (
-                    hybrid.possible.lut256(),
-                    hybrid.quantized_with_sentinels.lut256(),
-                )
+                && let Some(p_lut) = hybrid.possible.lut256()
             {
                 let d_lut = hybrid.definite_lut;
                 if let Some(existing) = self
@@ -444,25 +433,14 @@ impl<'a> FusedAndPlan<'a> {
                     for w in 0..4 {
                         existing.possible_lut[w] &= p_lut[w];
                         existing.definite_lut[w] &= d_lut[w];
-                        existing.quantized_lut[w] &= q_lut[w];
                     }
-                    existing.exact_interval.tighten(np);
-                    existing.is_narrow_sub_bin |= hybrid.is_narrow_sub_bin;
                 } else {
-                    let mut exact_interval =
-                        crate::dsl::optimizer::domains::ExactF32Interval::for_biophys_metric(
-                            metric,
-                        );
-                    exact_interval.tighten(np);
                     self.float_boundary_specs.push(FloatBoundarySpec {
                         metric,
                         preds: vec![np],
                         possible_lut: p_lut,
                         definite_lut: d_lut,
-                        quantized_lut: q_lut,
                         boundary_lut: [0; 4],
-                        exact_interval,
-                        is_narrow_sub_bin: hybrid.is_narrow_sub_bin,
                     });
                 }
             }
@@ -470,19 +448,10 @@ impl<'a> FusedAndPlan<'a> {
 
         self.float_boundary_specs.retain_mut(|spec| {
             let mut has_boundary = false;
-            let mut any_possible = false;
-            let mut any_definite = false;
             for w in 0..4 {
                 let b = spec.possible_lut[w] & !spec.definite_lut[w];
                 spec.boundary_lut[w] = b;
                 has_boundary |= b != 0;
-                any_possible |= spec.possible_lut[w] != 0;
-                any_definite |= spec.definite_lut[w] != 0;
-            }
-            let step = pvault_core::predicates::biophys_metric_bin_step(spec.metric);
-            let narrow_by_width = spec.exact_interval.finite_width().is_some_and(|w| w < step);
-            if (!any_definite && any_possible) || narrow_by_width {
-                spec.is_narrow_sub_bin = true;
             }
             has_boundary
         });
@@ -894,10 +863,13 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
-    pub(crate) fn has_narrow_float_boundary(&self) -> bool {
-        self.float_boundary_specs
-            .iter()
-            .any(|s| s.is_narrow_sub_bin)
+    pub(crate) fn has_ram_pct_boundary_specs(&self) -> bool {
+        self.float_boundary_specs.iter().any(|s| {
+            matches!(
+                s.metric,
+                BiophysicsMetric::CysPct | BiophysicsMetric::ProPct
+            )
+        })
     }
 
     #[inline]
@@ -1103,6 +1075,7 @@ impl<'a> FusedAndPlan<'a> {
         &self,
         hoisted_p3d: bool,
         fuse_exact_biophys: bool,
+        widen_floats: bool,
     ) -> bool {
         !self.deferred_post_1d_exprs.is_empty()
             || (!hoisted_p3d && !self.p3d_preds.is_empty())
@@ -1115,7 +1088,8 @@ impl<'a> FusedAndPlan<'a> {
             || !self.tm_helices_preds.is_empty()
             || !self.coiled_coils_preds.is_empty()
             || !self.longest_idr_preds.is_empty()
-            || !self.float_boundary_specs.is_empty()
+            || self.has_ram_pct_boundary_specs()
+            || (widen_floats && !self.float_boundary_specs.is_empty())
             || self.has_legacy_biophys_sentinels()
             || !self.tier3a_other_exprs.is_empty()
             || !self.constellation_preds.is_empty()

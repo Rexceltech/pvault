@@ -306,7 +306,7 @@ impl AaComposition {
             has_signal_peptide: topo.has_signal_peptide,
             signal_peptide_provenance: Some(super::topology::SignalPeptideProvenance::Predicted),
             coiled_coils: topo.coiled_coils,
-            longest_idr: topo.pack_longest_idr_q(),
+            longest_idr: topo.longest_idr,
         }
     }
 

@@ -22,9 +22,9 @@ use std::io::Cursor;
 use tempfile::TempDir;
 
 use crate::dsl::{
-    CompOp, FieldPredicate, FilterBiophysicsMode, FilterExpr, FilterPageRequest,
-    FilterRecordProjection, FilterSortOrder, FilteredSeqRecordDto, MetadataFilterSpec,
-    NumericPredicate, PredicatePolarity,
+    CompOp, FieldPredicate, FilterBiophysicsMode, FilterExpr, FilterFloatPrecision,
+    FilterPageRequest, FilterRecordProjection, FilterSortOrder, FilteredSeqRecordDto,
+    MetadataFilterSpec, NumericPredicate, PredicatePolarity,
 };
 use crate::service::{
     ConformationFilter, VaultService, federated_export_filtered_fasta,
@@ -200,16 +200,6 @@ impl OracleFixture {
     }
 }
 
-#[derive(Clone, Copy)]
-enum FloatPrecisionMode {
-    /// Vault has `<= 16_384` rows: every continuous float predicate evaluates strictly exact.
-    Exact,
-    /// Vault has `> 16_384` rows (`LARGE_ORACLE_FIXTURE`): broad continuous float predicates
-    /// (and narrow leaves under effective `Or`, which `coalesce_f32_intervals` may merge into
-    /// a broad predicate) use cell-closed 3-valued sound-sandwich bounds.
-    LargeVaultSandwich { in_effective_or: bool },
-}
-
 struct BiophysEvalRowCtx<'a> {
     exact_biophys: &'a pvault_core::biophysics::BiophysicsSummaryDto,
     exact_longest_idr: u16,
@@ -220,82 +210,37 @@ struct BiophysEvalRowCtx<'a> {
     charge_q: u8,
     a280_q: u8,
     has_pvovf1: bool,
-    precision_mode: FloatPrecisionMode,
+    float_precision: FilterFloatPrecision,
 }
 
-fn raw_continuous_planar_byte(metric: BiophysicsMetric, raw: &RawSeqBiophys) -> Option<u8> {
-    let bias = |v: i8| v.to_ne_bytes()[0] ^ 0x80;
-    match metric {
-        BiophysicsMetric::IsoelectricPoint => Some(raw.pi_q),
-        BiophysicsMetric::Gravy => Some(bias(raw.gravy_q)),
-        BiophysicsMetric::NetChargePh74 => Some(bias(raw.charge_q)),
-        BiophysicsMetric::ShannonEntropyBits => Some(raw.entropy_q),
-        BiophysicsMetric::AliphaticIndex => Some(raw.ai_q),
-        BiophysicsMetric::AromaticPct => Some(raw.aromatic_pct_q),
-        BiophysicsMetric::FractionChargedResidues => Some(raw.fcr_q),
-        BiophysicsMetric::Uv280Extinction => Some(raw.a280_q),
-        BiophysicsMetric::MaxHydropathyWindow19 => Some(bias(raw.max_hydro_19_q)),
-        _ => None,
-    }
-}
-
-fn is_narrow_float_pred(metric: BiophysicsMetric, pred: &NumericPredicate<f32>) -> bool {
-    let step = pvault_core::predicates::biophys_metric_bin_step(metric);
-    let syntactic_narrow = match pred {
-        NumericPredicate::Compare { op: CompOp::Eq, .. }
-        | NumericPredicate::InSet {
-            polarity: PredicatePolarity::Positive,
-            ..
-        } => true,
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Positive,
-        } => min.is_finite() && max.is_finite() && *max >= *min && (*max - *min) < step,
-        _ => false,
-    };
-    if syntactic_narrow {
-        return true;
-    }
-    let hybrid = pred.compile_biophys_hybrid(metric);
-    hybrid.quantized.is_always_false() && !hybrid.possible.is_always_false()
-}
-
-/// Non-circular exact sequence-decoded evaluator for `FieldPredicate::Biophysics1d`
-/// (`INV-ORACLE-NONCIRCULAR-1`). Never delegates overflow columns or `<= 16_384`-row continuous
-/// floats to `compile_biophys_predicate().evaluate_member(...)`.
-///
-/// Returns `(definite_hit, possible_hit)` where `definite_hit <= possible_hit`:
-/// - For all `<= 16_384`-row fixtures, all discrete/overflow/`CysPct`/`ProPct` columns, and all
-///   sub-bin narrow predicates at any scale: `definite == possible == exact`.
-/// - For broad continuous-float predicates on `> 16_384`-row fixtures (`LARGE_ORACLE_FIXTURE`),
-///   returns `(exact && quant, exact || quant)` so both exact Pass 3A (`cand_est <= 16_384` /
-///   `boundary <= 16_384`) and quantized fallback satisfy the sound sandwich.
-fn eval_biophys_1d_bounds(
+/// Non-circular reference evaluator for `FieldPredicate::Biophysics1d` (`INV-ORACLE-NONCIRCULAR-1`,
+/// `INV-DSL-FLOAT-PRECISION-1`). Returns exact boolean truth at every vault scale with ZERO
+/// sound-sandwich relaxation:
+/// - All discrete/overflow columns (`cys`, `pro`, `trp_tyr`, `longest_idr`, `mw`, `cys_pct`,
+///   `pro_pct`) and `PVOVF1` overflow sentinels (`charge`, `a280`) are 100% exact in both modes.
+/// - Continuous-float columns evaluate on `exact_biophys` under [`FilterFloatPrecision::Exact`]
+///   and uniformly on the stored 8-bit `SoaBiophysView` grid under [`FilterFloatPrecision::Quantized`].
+fn eval_biophys_1d_noncircular(
     metric: BiophysicsMetric,
     pred: &NumericPredicate<f32>,
     ctx: &BiophysEvalRowCtx<'_>,
-) -> (bool, bool) {
+) -> bool {
     let exact = match metric {
         BiophysicsMetric::CysCount => {
-            let hit = pred.matches_f32(f32::from(ctx.exact_biophys.cys_count));
-            return (hit, hit);
+            return pred.matches_f32(f32::from(ctx.exact_biophys.cys_count));
         }
         BiophysicsMetric::ProCount => {
-            let hit = pred.matches_f32(f32::from(ctx.exact_biophys.pro_count));
-            return (hit, hit);
+            return pred.matches_f32(f32::from(ctx.exact_biophys.pro_count));
         }
         BiophysicsMetric::TrpTyrCount => {
-            let hit = pred.matches_f32(f32::from(ctx.exact_biophys.trp_tyr_count));
-            return (hit, hit);
+            return pred.matches_f32(f32::from(ctx.exact_biophys.trp_tyr_count));
         }
         BiophysicsMetric::LongestIdr => {
-            let hit = pred.matches_f32(f32::from(ctx.exact_longest_idr));
-            return (hit, hit);
+            return pred.matches_f32(f32::from(ctx.exact_longest_idr));
         }
         BiophysicsMetric::MolecularWeightDa => {
             let exact_round = ctx.exact_biophys.mw_da.round();
-            let hit = if ctx.has_pvovf1 {
+            return if ctx.has_pvovf1 {
                 if ctx.mw_deca_da == u16::MAX || exact_round >= 655_350.0 {
                     pred.matches_f32(exact_round)
                 } else {
@@ -306,28 +251,30 @@ fn eval_biophys_1d_bounds(
             } else {
                 pred.matches_f32(f32::from(ctx.mw_deca_da) * 10.0)
             };
-            return (hit, hit);
         }
         BiophysicsMetric::CysPct | BiophysicsMetric::ProPct => {
-            let hit = ctx
+            return ctx
                 .exact_biophys
                 .metric_value(metric)
                 .is_some_and(|v| pred.matches_f32(v));
-            return (hit, hit);
         }
         BiophysicsMetric::NetChargePh74 => {
             if ctx.has_pvovf1 && (ctx.charge_q <= 1 || ctx.charge_q == u8::MAX) {
                 let charge_x10 = (ctx.exact_biophys.net_charge_ph74 * 10.0).round() / 10.0;
-                let hit = pred.matches_f32(charge_x10);
-                return (hit, hit);
+                return pred.matches_f32(charge_x10);
+            }
+            if !ctx.has_pvovf1 && (ctx.charge_q <= 1 || ctx.charge_q == u8::MAX) {
+                return pred.matches_f32(ctx.exact_biophys.net_charge_ph74);
             }
             ctx.exact_biophys.net_charge_ph74
         }
         BiophysicsMetric::Uv280Extinction => {
             if ctx.has_pvovf1 && ctx.a280_q == u8::MAX {
                 let a280_x100 = (ctx.exact_biophys.a280 * 100.0).round() / 100.0;
-                let hit = pred.matches_f32(a280_x100);
-                return (hit, hit);
+                return pred.matches_f32(a280_x100);
+            }
+            if !ctx.has_pvovf1 && ctx.a280_q == u8::MAX {
+                return pred.matches_f32(ctx.exact_biophys.a280);
             }
             ctx.exact_biophys.a280
         }
@@ -339,7 +286,7 @@ fn eval_biophys_1d_bounds(
         | BiophysicsMetric::FractionChargedResidues
         | BiophysicsMetric::AromaticPct => {
             let Some(v) = ctx.exact_biophys.metric_value(metric) else {
-                return (false, false);
+                return false;
             };
             v
         }
@@ -348,78 +295,22 @@ fn eval_biophys_1d_bounds(
         }
     };
 
-    let exact_hit = pred.matches_f32(exact);
-    let stay_exact = match ctx.precision_mode {
-        FloatPrecisionMode::Exact => true,
-        FloatPrecisionMode::LargeVaultSandwich { in_effective_or } => {
-            !in_effective_or && is_narrow_float_pred(metric, pred)
-        }
-    };
-    if stay_exact {
-        (exact_hit, exact_hit)
+    if ctx.float_precision.is_exact() {
+        pred.matches_f32(exact)
     } else {
         let hybrid = pred.compile_biophys_hybrid(metric);
-        let quant_hit =
-            hybrid
-                .quantized
-                .evaluate_member(ctx.raw_biophys, ctx.seq_len, ctx.mean_mass_q);
-        let poss_cell =
-            hybrid
-                .possible
-                .evaluate_member(ctx.raw_biophys, ctx.seq_len, ctx.mean_mass_q);
-        let def_cell = raw_continuous_planar_byte(metric, ctx.raw_biophys)
-            .is_some_and(|b| ((hybrid.definite_lut[usize::from(b >> 6)] >> (b & 63)) & 1) != 0);
-        (
-            exact_hit && quant_hit && def_cell,
-            exact_hit || quant_hit || poss_cell,
+        hybrid.quantized_with_sentinels.evaluate_member(
+            ctx.raw_biophys,
+            ctx.seq_len,
+            ctx.mean_mass_q,
         )
     }
-}
-
-fn eval_biophys_1d_noncircular(
-    metric: BiophysicsMetric,
-    pred: &NumericPredicate<f32>,
-    ctx: &BiophysEvalRowCtx<'_>,
-) -> bool {
-    let (def, poss) = eval_biophys_1d_bounds(metric, pred, ctx);
-    assert_eq!(
-        def, poss,
-        "eval_biophys_1d_noncircular requires exact regime (FloatPrecisionMode::Exact)"
-    );
-    def
-}
-
-fn eval_field_predicate_row_bounds(
-    pred: &FieldPredicate,
-    row: &OracleRow,
-    precision_mode: FloatPrecisionMode,
-) -> (bool, bool) {
-    if let FieldPredicate::Biophysics1d { metric, pred } = pred {
-        return eval_biophys_1d_bounds(
-            *metric,
-            pred,
-            &BiophysEvalRowCtx {
-                exact_biophys: &row.exact_biophys,
-                exact_longest_idr: row.exact_longest_idr,
-                raw_biophys: &row.raw_biophys,
-                seq_len: row.dto.seq_len,
-                mean_mass_q: row.mean_mass_q,
-                mw_deca_da: row.mw_deca_da,
-                charge_q: row.charge_q,
-                a280_q: row.a280_q,
-                has_pvovf1: row.has_pvovf1,
-                precision_mode,
-            },
-        );
-    }
-    let hit = eval_field_predicate_row(pred, row, precision_mode);
-    (hit, hit)
 }
 
 fn eval_field_predicate_row(
     pred: &FieldPredicate,
     row: &OracleRow,
-    precision_mode: FloatPrecisionMode,
+    float_precision: FilterFloatPrecision,
 ) -> bool {
     let d = &row.dto;
     match pred {
@@ -465,7 +356,7 @@ fn eval_field_predicate_row(
                 charge_q: row.charge_q,
                 a280_q: row.a280_q,
                 has_pvovf1: row.has_pvovf1,
-                precision_mode,
+                float_precision,
             },
         ),
         other => unreachable!("unsupported predicate in Wave 1 oracle: {other:?}"),
@@ -484,28 +375,21 @@ fn expand_oracle_clusters(bm: &RoaringBitmap, rows: &[OracleRow]) -> RoaringBitm
     out
 }
 
-fn eval_expr_row_oracle_bounds_ctx(
+/// Exact row-by-row reference evaluator for `FilterExpr` under `float_precision` at every vault
+/// scale (`INV-ORACLE-NONCIRCULAR-1`, `INV-DSL-FLOAT-PRECISION-1`).
+fn eval_expr_row_oracle_with_precision(
     expr: &FilterExpr,
     rows: &[OracleRow],
-    negated: bool,
-    in_effective_or: bool,
-) -> (RoaringBitmap, RoaringBitmap) {
-    let precision_mode = if rows.len() <= 16_384 {
-        FloatPrecisionMode::Exact
-    } else {
-        FloatPrecisionMode::LargeVaultSandwich { in_effective_or }
-    };
+    float_precision: FilterFloatPrecision,
+) -> RoaringBitmap {
     let full_u = || {
         let mut u = RoaringBitmap::new();
         u.insert_range(0..u32::try_from(rows.len()).unwrap_or(0));
         u
     };
     match expr {
-        FilterExpr::All => {
-            let u = full_u();
-            (u.clone(), u)
-        }
-        FilterExpr::Empty => (RoaringBitmap::new(), RoaringBitmap::new()),
+        FilterExpr::All => full_u(),
+        FilterExpr::Empty => RoaringBitmap::new(),
         FilterExpr::Bitmap(bm) => {
             let mut out = RoaringBitmap::new();
             for r in rows {
@@ -513,56 +397,38 @@ fn eval_expr_row_oracle_bounds_ctx(
                     out.insert(r.dto.seq_id);
                 }
             }
-            (out.clone(), out)
+            out
         }
         FilterExpr::Pred(p) => {
-            let mut def = RoaringBitmap::new();
-            let mut poss = RoaringBitmap::new();
+            let mut out = RoaringBitmap::new();
             for r in rows {
-                let (d, ps) = eval_field_predicate_row_bounds(p, r, precision_mode);
-                if d {
-                    def.insert(r.dto.seq_id);
-                }
-                if ps {
-                    poss.insert(r.dto.seq_id);
+                if eval_field_predicate_row(p, r, float_precision) {
+                    out.insert(r.dto.seq_id);
                 }
             }
-            (def, poss)
+            out
         }
         FilterExpr::Not(inner) => {
-            let (in_d, in_p) =
-                eval_expr_row_oracle_bounds_ctx(inner, rows, !negated, in_effective_or);
-            let u = full_u();
-            (&u - &in_p, &u - &in_d)
+            let in_bm = eval_expr_row_oracle_with_precision(inner, rows, float_precision);
+            full_u() - in_bm
         }
         FilterExpr::ClustersOf(inner) => {
-            let (in_d, in_p) = eval_expr_row_oracle_bounds_ctx(inner, rows, false, false);
-            (
-                expand_oracle_clusters(&in_d, rows),
-                expand_oracle_clusters(&in_p, rows),
-            )
+            let in_bm = eval_expr_row_oracle_with_precision(inner, rows, float_precision);
+            expand_oracle_clusters(&in_bm, rows)
         }
         FilterExpr::And(children) => {
-            let child_or = in_effective_or || negated;
-            let mut def = full_u();
-            let mut poss = full_u();
+            let mut acc = full_u();
             for c in children {
-                let (cd, cp) = eval_expr_row_oracle_bounds_ctx(c, rows, negated, child_or);
-                def &= &cd;
-                poss &= &cp;
+                acc &= eval_expr_row_oracle_with_precision(c, rows, float_precision);
             }
-            (def, poss)
+            acc
         }
         FilterExpr::Or(children) => {
-            let child_or = in_effective_or || !negated;
-            let mut def = RoaringBitmap::new();
-            let mut poss = RoaringBitmap::new();
+            let mut acc = RoaringBitmap::new();
             for c in children {
-                let (cd, cp) = eval_expr_row_oracle_bounds_ctx(c, rows, negated, child_or);
-                def |= &cd;
-                poss |= &cp;
+                acc |= eval_expr_row_oracle_with_precision(c, rows, float_precision);
             }
-            (def, poss)
+            acc
         }
         FilterExpr::Handle(_) | FilterExpr::Chain(_) | FilterExpr::Protein(_) => {
             unreachable!("Handle/Chain/Protein not generated in Wave 1 oracle")
@@ -570,24 +436,8 @@ fn eval_expr_row_oracle_bounds_ctx(
     }
 }
 
-/// Brute-force 3-valued sound-sandwich reference evaluator for `FilterExpr` with zero optimizer
-/// rewrites (`INV-ORACLE-NONCIRCULAR-1`). Returns `(definite_bm, possible_bm)` with
-/// `definite_bm ⊆ possible_bm`; on all `<= 16_384`-row fixtures, `definite_bm == possible_bm`.
-fn eval_expr_row_oracle_bounds(
-    expr: &FilterExpr,
-    rows: &[OracleRow],
-) -> (RoaringBitmap, RoaringBitmap) {
-    eval_expr_row_oracle_bounds_ctx(expr, rows, false, false)
-}
-
-/// Exact row-by-row reference evaluator for `<= 16_384`-row fixtures (`definite == possible`).
 fn eval_expr_row_oracle(expr: &FilterExpr, rows: &[OracleRow]) -> RoaringBitmap {
-    let (def, poss) = eval_expr_row_oracle_bounds(expr, rows);
-    assert_eq!(
-        def, poss,
-        "eval_expr_row_oracle expected exact bounds on <= 16_384 fixture"
-    );
-    def
+    eval_expr_row_oracle_with_precision(expr, rows, FilterFloatPrecision::Quantized)
 }
 
 fn cmp_rows_quantized(a: &OracleRow, b: &OracleRow, sort: FilterSortOrder) -> Ordering {
@@ -696,8 +546,8 @@ fn cmp_rows_exact(a: &OracleRow, b: &OracleRow, sort: FilterSortOrder) -> Orderi
         FilterSortOrder::TmHelicesDesc => bb.tm_helices.cmp(&ab.tm_helices),
         FilterSortOrder::CoiledCoilsAsc => ab.coiled_coils.cmp(&bb.coiled_coils),
         FilterSortOrder::CoiledCoilsDesc => bb.coiled_coils.cmp(&ab.coiled_coils),
-        FilterSortOrder::MwAsc => ab.mw_da.total_cmp(&bb.mw_da),
-        FilterSortOrder::MwDesc => bb.mw_da.total_cmp(&ab.mw_da),
+        FilterSortOrder::MwAsc => a.mw_deca_da.cmp(&b.mw_deca_da),
+        FilterSortOrder::MwDesc => b.mw_deca_da.cmp(&a.mw_deca_da),
         other => unreachable!("unsupported sort order in Wave 1 oracle: {other:?}"),
     };
     primary.then_with(|| ad.seq_id.cmp(&bd.seq_id))
@@ -712,16 +562,21 @@ fn sort_and_page_oracle(
         .iter()
         .map(|id| &rows[usize::try_from(id).unwrap_or(0)])
         .collect::<Vec<_>>();
-    matched_rows.sort_by(|a, b| cmp_rows_quantized(a, b, page.sort));
+    if page.float_precision.is_exact() {
+        matched_rows.sort_by(|a, b| cmp_rows_exact(a, b, page.sort));
+    } else {
+        matched_rows.sort_by(|a, b| cmp_rows_quantized(a, b, page.sort));
+    }
     let start = usize::try_from(page.offset).unwrap_or(usize::MAX);
     let len = usize::from(page.limit);
     if start >= matched_rows.len() || len == 0 {
         return Vec::new();
     }
     let end = start.saturating_add(len).min(matched_rows.len());
-    let mut page_rows = matched_rows[start..end].to_vec();
-    page_rows.sort_by(|a, b| cmp_rows_exact(a, b, page.sort));
-    page_rows.iter().map(|r| r.dto.seq_id).collect()
+    matched_rows[start..end]
+        .iter()
+        .map(|r| r.dto.seq_id)
+        .collect()
 }
 
 fn arb_polarity() -> impl Strategy<Value = PredicatePolarity> {
@@ -999,16 +854,25 @@ fn arb_federated_filter_expr() -> impl Strategy<Value = FilterExpr> {
     })
 }
 
+fn arb_float_precision() -> impl Strategy<Value = FilterFloatPrecision> {
+    prop_oneof![
+        Just(FilterFloatPrecision::Quantized),
+        Just(FilterFloatPrecision::Exact),
+    ]
+}
+
 fn arb_page_request() -> impl Strategy<Value = FilterPageRequest> {
     (
         proptest::sample::select(&[0u64, 1, 3, 10, 40]),
         proptest::sample::select(&[0u16, 1, 3, 10, 50]),
         arb_sort_order(),
+        arb_float_precision(),
     )
-        .prop_map(|(offset, limit, sort)| FilterPageRequest {
+        .prop_map(|(offset, limit, sort, float_precision)| FilterPageRequest {
             offset,
             limit,
             sort,
+            float_precision,
             ..FilterPageRequest::default()
         })
 }
@@ -1030,24 +894,15 @@ fn verify_dsl_oracle_case(
         .filter_metadata_with_summary(&spec)
         .expect("filter_metadata_with_summary succeeds on valid AST");
 
-    let (definite_bm, possible_bm) = eval_expr_row_oracle_bounds(expr, &fixture.rows);
-    if definite_bm == possible_bm {
-        prop_assert_eq!(
-            &actual.bitmap,
-            &definite_bm,
-            "bitmap mismatch for expr={:?}",
-            expr
-        );
-    } else {
-        prop_assert!(
-            definite_bm.is_subset(&actual.bitmap) && actual.bitmap.is_subset(&possible_bm),
-            "sound-sandwich violation for expr={:?}: |def|={}, |actual|={}, |poss|={}",
-            expr,
-            definite_bm.len(),
-            actual.bitmap.len(),
-            possible_bm.len()
-        );
-    }
+    let expected_bm =
+        eval_expr_row_oracle_with_precision(expr, &fixture.rows, page.float_precision);
+    prop_assert_eq!(
+        &actual.bitmap,
+        &expected_bm,
+        "exact bitmap mismatch for expr={:?}, float_precision={:?}",
+        expr,
+        page.float_precision
+    );
 
     let actual_page = actual
         .summary
@@ -1114,7 +969,8 @@ proptest! {
         let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
 
         // 1. Single-vault sentinel-overflow oracle parity on `vault_z` (contains IDR >= 255, TM >= 15, CC >= 7)
-        let expected_z_bm = eval_expr_row_oracle(&expr, &fx.rows_z);
+        let expected_z_bm =
+            eval_expr_row_oracle_with_precision(&expr, &fx.rows_z, page.float_precision);
         let expected_z_page = sort_and_page_oracle(&expected_z_bm, &fx.rows_z, page);
         let actual_z_mat = fx
             .svc_z
@@ -1366,74 +1222,18 @@ fn large_vault_or_coalescing_regression_exprs() -> [FilterExpr; 3] {
 }
 
 #[test]
-fn test_large_vault_or_coalescing_sound_sandwich_closure() {
-    // Regression pin for `coalesce_f32_intervals`: a row with exact `net_charge_ph74 = -1.0099`
-    // quantizing to bin `126` (`charge_q = -2`, bin center `-1.0`) must be excluded in exact
-    // single-predicate mode, yet admitted into `possible` when `Between(-1.0, -1.0)` sits under
-    // `Or` (or De Morgan `Not(And([Not(...), ...]))`) on a `> 16_384`-row vault.
-    let exact_biophys = pvault_core::biophysics::BiophysicsSummaryDto {
-        net_charge_ph74: -1.0099,
-        ..pvault_core::biophysics::BiophysicsSummaryDto::default()
-    };
-    let raw_biophys = RawSeqBiophys {
-        charge_q: -2,
-        ..RawSeqBiophys::default()
-    };
-    let eq_neg1 = NumericPredicate::Between {
-        min: -1.0,
-        max: -1.0,
-        polarity: PredicatePolarity::Positive,
-    };
-    let gt_neg1 = NumericPredicate::Compare {
-        op: CompOp::Gt,
-        val: -1.0,
-    };
-    let mk_ctx = |precision_mode| BiophysEvalRowCtx {
-        exact_biophys: &exact_biophys,
-        exact_longest_idr: 0,
-        raw_biophys: &raw_biophys,
-        seq_len: 32,
-        mean_mass_q: 110,
-        mw_deca_da: 350,
-        charge_q: 126,
-        a280_q: 50,
-        has_pvovf1: true,
-        precision_mode,
-    };
-
-    // Standalone narrow predicate stays strictly exact even on > 16_384 vaults
-    assert_eq!(
-        eval_biophys_1d_bounds(
-            BiophysicsMetric::NetChargePh74,
-            &eq_neg1,
-            &mk_ctx(FloatPrecisionMode::LargeVaultSandwich {
-                in_effective_or: false
-            })
-        ),
-        (false, false)
-    );
-    // Inside effective Or, cell-interval closure admits bin 126 into `possible` so coalescing
-    // `Between(-1.0, -1.0) OR Gt(-1.0) -> Ge(-1.0)` preserves `def ⊆ actual ⊆ poss`.
-    let (d1, p1) = eval_biophys_1d_bounds(
-        BiophysicsMetric::NetChargePh74,
-        &eq_neg1,
-        &mk_ctx(FloatPrecisionMode::LargeVaultSandwich {
-            in_effective_or: true,
-        }),
-    );
-    let (d2, p2) = eval_biophys_1d_bounds(
-        BiophysicsMetric::NetChargePh74,
-        &gt_neg1,
-        &mk_ctx(FloatPrecisionMode::LargeVaultSandwich {
-            in_effective_or: true,
-        }),
-    );
-    assert!(!(d1 || d2));
-    assert!(p1 || p2);
-    // On `<= 16_384` fixtures, all 3 coalesced expressions stay exact on `ORACLE_FIXTURE`
+fn test_large_vault_or_coalescing_exact_and_quantized_set_algebra_parity() {
+    // Regression pin for Middle Ground A (`INV-DSL-FLOAT-PRECISION-1`): zero silent candidate-size
+    // heuristic switching (`LargeVaultSandwich` retired). Every coalesced `OR` and De Morgan
+    // expression must match the exact oracle with 100% bitmap equality under BOTH `Quantized` and
+    // `Exact` precision modes.
     for expr in large_vault_or_coalescing_regression_exprs() {
-        verify_dsl_oracle_case(&ORACLE_FIXTURE, &expr, FilterPageRequest::default())
-            .expect("coalesced Or expressions must pass exact oracle on <= 16_384 fixture");
+        for fp in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+            let page = FilterPageRequest::default().with_float_precision(fp);
+            verify_dsl_oracle_case(&ORACLE_FIXTURE, &expr, page).expect(
+                "coalesced Or expressions must pass exact oracle in both Quantized and Exact",
+            );
+        }
     }
 }
 
@@ -1997,7 +1797,7 @@ fn eval_termini_pred_row(pred: &FieldPredicate, row: &TerminiOracleRow) -> bool 
                 charge_q: row.charge_q,
                 a280_q: row.a280_q,
                 has_pvovf1: row.has_pvovf1,
-                precision_mode: FloatPrecisionMode::Exact,
+                float_precision: FilterFloatPrecision::Quantized,
             },
         ),
         FieldPredicate::TerminalBiophysics(tp) => {
@@ -2593,30 +2393,35 @@ proptest! {
     #![proptest_config(ProptestConfig::default())]
 
     #[test]
-    fn proptest_oracle_biological_extremes_pvovf1_and_legacy(expr in arb_extremes_expr()) {
+    fn proptest_oracle_biological_extremes_pvovf1_and_legacy(
+        expr in arb_extremes_expr(),
+        fp in arb_float_precision(),
+    ) {
         let fx = &*BIOLOGICAL_EXTREMES_ORACLE;
-        let expected_pvovf1 = eval_expr_row_oracle(&expr, &fx.pvovf1_rows);
+        let expected_pvovf1 = eval_expr_row_oracle_with_precision(&expr, &fx.pvovf1_rows, fp);
         let actual_pvovf1 = fx
             .pvovf1_svc
-            .evaluate_filter_expr(&expr)
+            .evaluate_filter_expr_with_precision(&expr, fp)
             .expect("PVOVF1 biological-extremes filter succeeds");
         prop_assert_eq!(
             &actual_pvovf1,
             &expected_pvovf1,
-            "PVOVF1 biological-extremes mismatch for expr={:?}",
-            expr
+            "PVOVF1 biological-extremes mismatch for expr={:?}, fp={:?}",
+            expr,
+            fp
         );
 
-        let expected_legacy = eval_expr_row_oracle(&expr, &fx.legacy_rows);
+        let expected_legacy = eval_expr_row_oracle_with_precision(&expr, &fx.legacy_rows, fp);
         let actual_legacy = fx
             .legacy_svc
-            .evaluate_filter_expr(&expr)
+            .evaluate_filter_expr_with_precision(&expr, fp)
             .expect("legacy pre-PVOVF1 biological-extremes filter succeeds");
         prop_assert_eq!(
             &actual_legacy,
             &expected_legacy,
-            "legacy pre-PVOVF1 biological-extremes mismatch for expr={:?}",
-            expr
+            "legacy pre-PVOVF1 biological-extremes mismatch for expr={:?}, fp={:?}",
+            expr,
+            fp
         );
     }
 }

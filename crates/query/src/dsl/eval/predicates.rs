@@ -53,15 +53,6 @@ fn parse_accession_domain_bounds(acc: &str) -> Option<[u16; 2]> {
     Some([start, end])
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ArchMatchEmitMode {
-    /// Positive `arch = ...`: emit only the domains participating in a valid pattern alignment.
-    MatchedDomainsOnly,
-    /// Negated `arch != ...`: emit ALL domains of any protein that matches the positive pattern
-    /// so subtracting from the candidate/universe set excludes the entire matching protein.
-    AllProteinDomains,
-}
-
 struct ArchAlignmentCtx<'a> {
     domains: &'a [ProteinDomainSliceEntry],
     steps: &'a [CompiledArchStep],
@@ -168,7 +159,6 @@ fn collect_matched_protein_domains(
     domains: &[ProteinDomainSliceEntry],
     steps: &[CompiledArchStep],
     min_total_domains: usize,
-    emit_mode: ArchMatchEmitMode,
     dom_opt: Option<&pvault_storage::format::DomainSidecarView<'_>>,
     umask: Option<&RoaringBitmap>,
     out_seq_ids: &mut Vec<u32>,
@@ -202,7 +192,7 @@ fn collect_matched_protein_domains(
         return;
     }
     for (entry, &kept) in domains.iter().zip(&matched_mask) {
-        if emit_mode == ArchMatchEmitMode::MatchedDomainsOnly && !kept {
+        if !kept {
             continue;
         }
         if let (Some(lid), Some(dom)) = (entry.locus_id, dom_opt) {
@@ -460,26 +450,18 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             });
         }
 
-        let emit_mode = match pat.polarity {
-            PredicatePolarity::Positive => ArchMatchEmitMode::MatchedDomainsOnly,
-            PredicatePolarity::Negated => ArchMatchEmitMode::AllProteinDomains,
-        };
+        // Both positive `arch = X` and negated `arch != X` emit strictly the matched domain
+        // sequences before applying polarity, preserving `eval(arch != X) == eval(NOT (arch = X))`
+        // (`INV-DSL-SEMANTIC-TOTALITY-4`).
         let pos_bm = if let Some(ref dom) = dom_opt
             && dom.has_protein_csr()
         {
-            self.eval_domain_arch_with_csr(
-                dom,
-                &compiled_steps,
-                min_total_domains,
-                emit_mode,
-                candidates,
-            )
+            self.eval_domain_arch_with_csr(dom, &compiled_steps, min_total_domains, candidates)
         } else {
             self.eval_domain_arch_fallback(
                 dom_opt.as_ref(),
                 &compiled_steps,
                 min_total_domains,
-                emit_mode,
                 candidates,
             )
         };
@@ -492,7 +474,6 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         dom: &pvault_storage::format::DomainSidecarView<'_>,
         compiled_steps: &[CompiledArchStep],
         min_total_domains: usize,
-        emit_mode: ArchMatchEmitMode,
         pos_candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
         let reader = self.reader();
@@ -567,7 +548,6 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 &dom_scratch,
                 compiled_steps,
                 min_total_domains,
-                emit_mode,
                 Some(dom),
                 umask,
                 &mut matched_seq_ids,
@@ -584,7 +564,6 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         dom_opt: Option<&pvault_storage::format::DomainSidecarView<'_>>,
         compiled_steps: &[CompiledArchStep],
         min_total_domains: usize,
-        emit_mode: ArchMatchEmitMode,
         pos_candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
         const MAX_ANCHOR_PREFIX_PROBES: usize = 16_384;
@@ -658,7 +637,6 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 &domains,
                 compiled_steps,
                 min_total_domains,
-                emit_mode,
                 None,
                 self.universe_mask(),
                 &mut matched_seq_ids,
@@ -884,6 +862,17 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     .union();
                 (u, *polarity)
             }
+            StringMatchPredicate::AnyNonEmpty { polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let u = (0..meta.gene_count())
+                    .filter(|&idx| meta.gene_name_at(idx).is_some_and(|g| !g.is_empty()))
+                    .filter_map(|idx| meta.bitmap_for_gene_index(idx, kr))
+                    .filter(|bm| !bm.is_empty())
+                    .union();
+                (u, *polarity)
+            }
         };
         self.apply_polarity_bitmap(candidates, pos_bm, polarity)
     }
@@ -1032,6 +1021,17 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                         meta.ec_name_at(idx)
                             .is_some_and(|ename| pos_sp.matches_str(ename))
                     })
+                    .filter_map(|idx| meta.bitmap_for_ec_index(idx, kr))
+                    .filter(|bm| !bm.is_empty())
+                    .union();
+                (u, *polarity)
+            }
+            StringMatchPredicate::AnyNonEmpty { polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let u = (0..meta.ec_count())
+                    .filter(|&idx| meta.ec_name_at(idx).is_some_and(|e| !e.is_empty()))
                     .filter_map(|idx| meta.bitmap_for_ec_index(idx, kr))
                     .filter(|bm| !bm.is_empty())
                     .union();
@@ -1336,6 +1336,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 });
                 (bm, *polarity)
             }
+            StringMatchPredicate::AnyNonEmpty { polarity } => {
+                let bm = Self::scan_species_by_rank(meta, kr, |_, _| true);
+                (bm, *polarity)
+            }
         };
         self.apply_polarity_bitmap(candidates, pos_bm, polarity)
     }
@@ -1633,6 +1637,15 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     *polarity,
                 )
             }
+            StringMatchPredicate::AnyNonEmpty { polarity } => {
+                let positive_sp = StringMatchPredicate::AnyNonEmpty {
+                    polarity: PredicatePolarity::Positive,
+                };
+                (
+                    self.eval_family_name_substr(&positive_sp, candidates)?,
+                    *polarity,
+                )
+            }
         };
         Ok(self.apply_polarity_bitmap(candidates, pos_bm, polarity))
     }
@@ -1729,6 +1742,26 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 let superset = meta
                     .try_scan_accession_contains_with_candidates(suffix, centroid_cands.as_ref())?;
                 self.postverify_accession_suffix(&superset, positive_sp, "family")?
+            }
+            StringMatchPredicate::AnyNonEmpty { .. } => {
+                let mut pos_bm = candidates
+                    .cloned()
+                    .unwrap_or_else(|| self.full_universe_bitmap());
+                if meta.lookup_accession("").is_some() {
+                    let mut empty_clusters = RoaringBitmap::new();
+                    for raw_id in &pos_bm {
+                        if let Some(sid) = SeqId::new(raw_id)
+                            && let Some(cid) = view.cluster_id_for_seq(sid)
+                            && let Some(cmeta) = view.cluster_meta(cid)
+                            && let Some(centroid_sid) = SeqId::new(cmeta.first_seq_id)
+                            && meta.get_accession(centroid_sid).is_ok_and(|a| a.is_empty())
+                        {
+                            empty_clusters.insert(raw_id);
+                        }
+                    }
+                    pos_bm -= empty_clusters;
+                }
+                return Ok(pos_bm);
             }
             _ => return Ok(RoaringBitmap::new()),
         };
@@ -1955,6 +1988,25 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 let pos_bm = self.postverify_accession_suffix(&superset, &pos_sp, "accession")?;
                 Ok(self.apply_polarity_bitmap(candidates, pos_bm, *polarity))
             }
+            StringMatchPredicate::AnyNonEmpty { polarity } => {
+                let mut pos_bm = candidates
+                    .cloned()
+                    .unwrap_or_else(|| self.full_universe_bitmap());
+                if meta.lookup_accession("").is_some() {
+                    let mut empties = Vec::new();
+                    for raw_id in &pos_bm {
+                        if let Some(sid) = SeqId::new(raw_id)
+                            && meta.get_accession(sid).is_ok_and(|a| a.is_empty())
+                        {
+                            empties.push(raw_id);
+                        }
+                    }
+                    for raw_id in empties {
+                        pos_bm.remove(raw_id);
+                    }
+                }
+                Ok(self.apply_polarity_bitmap(candidates, pos_bm, *polarity))
+            }
         }
     }
 
@@ -2041,6 +2093,14 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 *polarity,
                 values.iter().any(|v| !v.is_empty()),
             ),
+            StringMatchPredicate::AnyNonEmpty { polarity } => (
+                StringMatchPredicate::AnyNonEmpty {
+                    polarity: PredicatePolarity::Positive,
+                },
+                DescriptionScanTerm::exact("", true),
+                *polarity,
+                false,
+            ),
         };
         let req_bloom = pos_sp.positive_trigram_bloom_256();
         let cands_for_scan = candidates.or(self.universe_mask());
@@ -2110,6 +2170,9 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 }
                 StringMatchPredicate::InSet { values, polarity } => {
                     DescriptionScanTerm::in_set(values, *polarity == PredicatePolarity::Negated)
+                }
+                StringMatchPredicate::AnyNonEmpty { polarity } => {
+                    DescriptionScanTerm::exact("", *polarity == PredicatePolarity::Positive)
                 }
                 StringMatchPredicate::Suffix { .. } => {
                     anyhow::bail!(

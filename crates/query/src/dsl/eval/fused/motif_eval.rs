@@ -16,9 +16,7 @@ use pvault_storage::MonotonicRunBitmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
-use super::plan::{
-    FloatBoundarySpec, HYBRID_FLOAT_BOUNDARY_REFINE_CAP, OverflowPredEntry, OverflowPredKind,
-};
+use super::plan::{FloatBoundarySpec, OverflowPredEntry, OverflowPredKind};
 use super::{charge_hits_sentinel, refine_mixed_pvovf1_bitmap};
 use crate::dsl::ast::{
     NumericPredicate, PredicatePolarity, TerminalWindowPredicate, TerminalWindowPredicateP3dExt,
@@ -46,6 +44,7 @@ pub(crate) struct Pass3ARefinementSpec<'a> {
     pub(crate) mixed_pvovf1_entries: &'a [OverflowPredEntry<'a>],
     pub(crate) float_boundary_specs: &'a [FloatBoundarySpec<'a>],
     pub(crate) legacy_biophys_sentinels: &'a [OverflowPredEntry<'a>],
+    pub(crate) refine_continuous_floats: bool,
 }
 
 impl Pass3ARefinementSpec<'_> {
@@ -53,12 +52,27 @@ impl Pass3ARefinementSpec<'_> {
         mixed_pvovf1_entries: &[],
         float_boundary_specs: &[],
         legacy_biophys_sentinels: &[],
+        refine_continuous_floats: false,
     };
 
     #[inline]
-    pub(crate) const fn is_empty(&self) -> bool {
+    pub(crate) fn has_active_float_specs(&self) -> bool {
+        if self.refine_continuous_floats {
+            !self.float_boundary_specs.is_empty()
+        } else {
+            self.float_boundary_specs.iter().any(|s| {
+                matches!(
+                    s.metric,
+                    BiophysicsMetric::CysPct | BiophysicsMetric::ProPct
+                )
+            })
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
         self.mixed_pvovf1_entries.is_empty()
-            && self.float_boundary_specs.is_empty()
+            && !self.has_active_float_specs()
             && self.legacy_biophys_sentinels.is_empty()
     }
 }
@@ -141,7 +155,7 @@ enum Stage1MotifOutcome<'a> {
 /// or reuses an already-populated cache (`INV-LAZY-P3D-JOIN-ON-1D-AND-CENTROID-MOTIFS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum MotifP3dBridgePolicy {
-    /// Zero delta candidates within budget (`delta_cands == 0 && total_cands <= MAX_EXACT_MOTIF_CANDIDATES`):
+    /// Zero delta candidates within budget (`delta_cands == 0 && total_cands <= MAX_EXACT_SCAN_CANDIDATES`):
     /// every candidate already resides uncompressed in 5-bit `CentroidAaArena`, so only use `p3d_join_cache.get()`
     /// if already initialized.
     ReuseWarmCacheOnly,
@@ -437,7 +451,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         for &(pat, pol) in motif_preds {
             if !crate::prosite::pattern_uses_syncmer_shortlist_o1(&index_view, pat) {
                 let cands = current.as_ref().map_or(total_clusters, RoaringBitmap::len);
-                enforce_exact_motif_candidate_budget(cands, 0)?;
+                enforce_exact_scan_candidate_budget(cands, 0)?;
             }
             let hits = reader.scan_centroid_seq_ids_prosite(pat, current.as_ref());
             match pol {
@@ -490,7 +504,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         if known_p3d_subset && has_packed_p3d {
             return Ok(MotifP3dBridgePolicy::AllCandidatesInP3d);
         }
-        let (max_total_cands, _) = active_motif_candidate_budgets();
+        let (max_total_cands, _) = active_exact_scan_candidate_budgets();
         let zero_delta_within_budget = delta_cands == 0 && active_len <= max_total_cands;
         let all_in_p3d = has_packed_p3d
             && if zero_delta_within_budget {
@@ -504,7 +518,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         if all_in_p3d {
             return Ok(MotifP3dBridgePolicy::AllCandidatesInP3d);
         }
-        enforce_exact_motif_candidate_budget(active_len, delta_cands)?;
+        enforce_exact_scan_candidate_budget(active_len, delta_cands)?;
         Ok(if zero_delta_within_budget {
             MotifP3dBridgePolicy::ReuseWarmCacheOnly
         } else {
@@ -588,7 +602,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         for &(pat, pol) in spec.motif_preds {
             let cur_bm = pruned_bm.as_ref().unwrap_or(active_base.as_ref());
             if !crate::prosite::pattern_uses_syncmer_shortlist_o1(&index_view, pat) {
-                enforce_exact_motif_candidate_budget(cur_bm.len(), 0)?;
+                enforce_exact_scan_candidate_budget(cur_bm.len(), 0)?;
             }
             let hits = reader.scan_centroid_seq_ids_prosite(pat, Some(cur_bm));
             match pol {
@@ -725,20 +739,20 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
 }
 
 #[inline]
-pub(crate) fn active_motif_candidate_budgets() -> (u64, u64) {
+pub(crate) fn active_exact_scan_candidate_budgets() -> (u64, u64) {
     let q = &pvault_storage::config::PvaultResourceConfig::global().query;
     (
-        q.max_exact_motif_candidates.get().get() as u64,
-        q.max_exact_motif_delta_candidates.get().get() as u64,
+        q.max_exact_scan_candidates.get().get() as u64,
+        q.max_exact_delta_candidates.get().get() as u64,
     )
 }
 
-pub(crate) fn enforce_exact_motif_candidate_budget(
+pub(crate) fn enforce_exact_scan_candidate_budget(
     total_cands: u64,
     delta_cands: u64,
 ) -> anyhow::Result<()> {
-    let (max_total_cands, max_delta_cands) = active_motif_candidate_budgets();
-    enforce_exact_motif_candidate_budget_with_limits(
+    let (max_total_cands, max_delta_cands) = active_exact_scan_candidate_budgets();
+    enforce_exact_scan_candidate_budget_with_limits(
         total_cands,
         delta_cands,
         max_total_cands,
@@ -746,14 +760,14 @@ pub(crate) fn enforce_exact_motif_candidate_budget(
     )
 }
 
-pub(crate) fn enforce_exact_motif_candidate_budget_with_limits(
+pub(crate) fn enforce_exact_scan_candidate_budget_with_limits(
     total_cands: u64,
     delta_cands: u64,
     max_total_cands: u64,
     max_delta_cands: u64,
 ) -> anyhow::Result<()> {
     let (eff_total, eff_delta) =
-        pvault_storage::config::QueryBudgetScope::accumulate_motif_candidates(
+        pvault_storage::config::QueryBudgetScope::accumulate_exact_scan_candidates(
             total_cands,
             delta_cands,
         );
@@ -761,7 +775,7 @@ pub(crate) fn enforce_exact_motif_candidate_budget_with_limits(
         return Ok(());
     }
     anyhow::bail!(
-        "Exact PROSITE/ELM motif evaluation requires scanning {eff_total} candidate sequences ({eff_delta} multi-member cluster candidates), exceeding the interactive exact-member budget (max {max_delta_cands} multi-member delta candidates / {max_total_cands} total candidates); narrow the query with selective filters (tax_id, family, gene, reviewed, has_3d, len, or stricter 1D biophysics) or add `is_centroid = true` to restrict to cluster representatives"
+        "Exact sequence scan requires evaluating {eff_total} candidate sequences ({eff_delta} multi-member cluster delta candidates), exceeding the interactive exact-scan budget (max {max_delta_cands} multi-member delta candidates / {max_total_cands} total candidates); narrow the query with selective filters (tax_id, family, gene, reviewed, has_3d, len, or stricter 1D biophysics), use default float_precision = quantized, or add `is_centroid = true` to restrict to cluster representatives"
     )
 }
 
@@ -1141,6 +1155,7 @@ fn run_pass3a_ram_refinements<'a, 'b>(
             &mut owned,
             soa,
             refinement.mixed_pvovf1_entries,
+            refinement.refine_continuous_floats,
             precomputed_cluster_count,
         ) {
             return None;
@@ -1148,7 +1163,7 @@ fn run_pass3a_ram_refinements<'a, 'b>(
         active_base = std::borrow::Cow::Owned(owned);
     }
 
-    let active_float_mask = if !refinement.float_boundary_specs.is_empty()
+    let active_float_mask = if refinement.has_active_float_specs()
         && let Some(soa) = soa_opt
     {
         let (next_base, mask) = apply_ram_float_refinement(
@@ -1156,6 +1171,7 @@ fn run_pass3a_ram_refinements<'a, 'b>(
             view,
             soa,
             refinement.float_boundary_specs,
+            refinement.refine_continuous_floats,
             precomputed_cluster_count,
         );
         if next_base.is_empty() {
@@ -1236,16 +1252,17 @@ fn apply_ram_pct_float_spec<'b>(
 
 /// Evaluates `CysPct` and `ProPct` exact float boundaries in RAM (zero `.pvpack` I/O for all
 /// `count < 255` rows and all `PVOVF1` `count == 255` rows; NEVER inspects raw clamped `SoA`
-/// percentage bytes when `count == 255`), and applies the `> 16,384` zero-I/O `quantized_lut`
-/// fallback for broad continuous-float metrics.
+/// percentage bytes when `count == 255`), and under `refine_continuous_floats` (`FilterFloatPrecision::Exact`)
+/// flags all continuous-float boundary bins (including sparse `PVOVF1` `charge`/`a280` sentinel
+/// boundary rows) for exact Pass 3A `.pvpack` verification (`INV-DSL-FLOAT-PRECISION-1`).
 fn apply_ram_float_refinement<'b>(
     mut active_base: std::borrow::Cow<'b, RoaringBitmap>,
     view: &pvault_storage::format::PinnedIndexView<'_>,
     soa: &SoaBiophysView<'_>,
     specs: &[FloatBoundarySpec<'_>],
+    refine_continuous_floats: bool,
     precomputed_cluster_count: &mut Option<u64>,
 ) -> (std::borrow::Cow<'b, RoaringBitmap>, u32) {
-    let has_pvovf1 = soa.overflow().is_some();
     let mut active_mask = 0u32;
 
     for (idx, spec) in specs.iter().enumerate() {
@@ -1268,46 +1285,13 @@ fn apply_ram_float_refinement<'b>(
             continue;
         }
 
-        let Some(col_id) = soa_col_for_continuous_float(spec.metric) else {
-            continue;
-        };
-        let col = soa.column(col_id);
-        let mut boundary_count = 0u64;
-        for raw_id in active_base.iter() {
-            let b = col.get(raw_id as usize).copied().unwrap_or(0);
-            if is_pvovf1_authoritative_float_sentinel(spec.metric, b, has_pvovf1) {
-                continue;
-            }
-            if FloatBoundarySpec::lut_contains(&spec.boundary_lut, b) {
-                boundary_count += 1;
-                if !spec.is_narrow_sub_bin && boundary_count > HYBRID_FLOAT_BOUNDARY_REFINE_CAP {
-                    break;
-                }
-            }
-        }
-        if boundary_count == 0 {
+        if !refine_continuous_floats {
             continue;
         }
-        if !spec.is_narrow_sub_bin && boundary_count > HYBRID_FLOAT_BOUNDARY_REFINE_CAP {
-            let mut kept = MonotonicRunBitmap::new();
-            let orig_len = active_base.len();
-            for raw_id in active_base.iter() {
-                let b = col.get(raw_id as usize).copied().unwrap_or(0);
-                if is_pvovf1_authoritative_float_sentinel(spec.metric, b, has_pvovf1)
-                    || FloatBoundarySpec::lut_contains(&spec.quantized_lut, b)
-                {
-                    kept.push_monotonic(raw_id);
-                }
-            }
-            let next_bm = kept.into_bitmap();
-            if next_bm.len() != orig_len {
-                *precomputed_cluster_count = None;
-                active_base = std::borrow::Cow::Owned(next_bm);
-            }
-            if active_base.is_empty() {
-                return (active_base, 0);
-            }
-        } else {
+        if active_base
+            .iter()
+            .any(|raw_id| seq_hits_active_float_boundary(raw_id, soa, spec))
+        {
             active_mask |= 1u32 << idx;
         }
     }
@@ -1390,7 +1374,8 @@ fn seq_hits_active_float_boundary(
     spec: &FloatBoundarySpec<'_>,
 ) -> bool {
     let idx = raw_id as usize;
-    let has_pvovf1 = soa.overflow().is_some();
+    let ovf_opt = soa.overflow();
+    let has_pvovf1 = ovf_opt.is_some();
     if spec.metric == BiophysicsMetric::CysPct {
         return !has_pvovf1
             && soa.column(BiophysicsColumnId::CysCount).get(idx).copied() == Some(u8::MAX);
@@ -1403,8 +1388,28 @@ fn seq_hits_active_float_boundary(
         return false;
     };
     let b = soa.column(col_id).get(idx).copied().unwrap_or(0);
-    if is_pvovf1_authoritative_float_sentinel(spec.metric, b, has_pvovf1) {
-        return false;
+    if let Some(ref ovf) = ovf_opt
+        && is_pvovf1_authoritative_float_sentinel(spec.metric, b, true)
+    {
+        return match spec.metric {
+            BiophysicsMetric::Uv280Extinction => ovf.lookup_a280_x100(raw_id).is_some_and(|raw| {
+                let v = f32::from(raw) / 100.0;
+                spec.preds
+                    .iter()
+                    .any(|p| !p.cell_overlap(v - 0.0051, v + 0.0051).1)
+            }),
+            BiophysicsMetric::NetChargePh74 => ovf.lookup_charge_x10(raw_id).is_some_and(|raw| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "|charge_x10| <= 660_000 < 2^24 is exactly representable in f32"
+                )]
+                let v = (raw as f32) / 10.0;
+                spec.preds
+                    .iter()
+                    .any(|p| !p.cell_overlap(v - 0.0501, v + 0.0501).1)
+            }),
+            _ => false,
+        };
     }
     FloatBoundarySpec::lut_contains(&spec.boundary_lut, b)
 }

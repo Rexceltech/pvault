@@ -452,7 +452,7 @@ fn read_where_dsl_overview() -> Value {
             "playbook_preset": "@preset:cytosolic_cys_free AND tax_id = 9606",
             "named_1d_motif": "motif = '@walker_a' AND motif != '@n_glycosylation'",
             "named_3di_motif": "motif_3di = '@3di_rossmann_bab'",
-            "query_statement": "FROM <vault|structures> [UNION <v2>] [WHERE ...] [ORDER BY ...] [LIMIT N] [OFFSET M] [SELECT ...]"
+            "query_statement": "FROM <vault|structures> [UNION <v2>] [WHERE ...] [ORDER BY ...] [LIMIT N] [OFFSET M] [PRECISION QUANTIZED|EXACT] [SELECT ...]"
         },
         "tiers": {
             "tier0": {
@@ -505,7 +505,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "accession", "type": "str", "ops": "=, !=, ^=, ~=, IN (...)", "example": "accession ^= 'P00533'" },
                 { "name": "gene", "type": "str", "ops": "=, !=, ^=, IN (...)", "example": "gene = 'EGFR'" },
                 { "name": "description", "type": "str", "ops": "=, !=, ~=, ^=", "example": "description ~= 'kinase'" },
-                { "name": "pe", "type": "u8 (1..5)", "ops": "=, <=, IN a..b", "example": "pe <= 2 (experimental evidence)" },
+                { "name": "pe", "type": "u8 (0..5)", "ops": "=, <=, IN a..b", "example": "pe <= 2 (0=unannotated, 1..5=UniProt PE)" },
                 { "name": "reviewed", "type": "bool", "ops": "=", "example": "reviewed = true (Swiss-Prot)" },
                 { "name": "has_3d", "type": "bool", "ops": "=", "example": "has_3d = true" },
                 { "name": "chain_count", "type": "u32", "ops": "=, !=, <, <=, >, >=, IN", "example": "chain_count >= 2" },
@@ -657,6 +657,7 @@ fn read_sort_and_projections_schema() -> Value {
         },
         "sort_notes": {
             "pvault_filter_metadata.pct_id": "Sorts by stored pct_id_to_centroid (identity to cluster centroid, NOT search-query identity when refining @h_xxxx handles).",
+            "pvault_filter_metadata.float_precision": "quantized (default: O(1) SoA 8-bit grid + exact PVOVF1/cys_pct/pro_pct) or exact (opt-in: exact f32 predicate + tie-band sort).",
             "pvault_filter_metadata.explain": "explain=true returns only the query execution plan and selectivity estimates (no handle_id or rows)."
         },
         "include_projections": {

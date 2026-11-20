@@ -2,8 +2,7 @@
 //! exact unified ranks, `.p3d`-first candidate pruning, deduplicated `hinge_rmsd` precomputation,
 //! and per-row legacy sentinel masking (`INV-DSL-MULTIKEY-OVERFLOW-4`, `INV-DSL-P3D-SORT-5`).
 
-use pvault_core::biophysics::{SoaBiophysView, member_pro_pct_q};
-use pvault_core::types::BiophysicsColumnId;
+use pvault_core::biophysics::SoaBiophysView;
 use pvault_storage::format::PinnedIndexView;
 use roaring::RoaringBitmap;
 
@@ -14,60 +13,39 @@ use super::p3d_sort::{
     P3dSortOrder, PrecomputedHingeRmsdTable, eval_p3d_rank_for_seq,
     for_each_qualifying_p3d_seq_rank,
 };
-use super::planar_u8::{
-    LEGACY_SENTINEL_REFINE_CAP, OverflowSortSpec, TopologyField, exact_residue_pct_q,
-};
+use super::planar_u8::{LEGACY_SENTINEL_REFINE_CAP, OverflowSortSpec, exact_residue_pct_bp};
 use super::seq_len_mw::eval_unified_mw_da;
 use super::{
     RankedMultiKeySeqId, SortDirection, SortIndexCtx, SortPageSlice, biophys_column_for_sort,
 };
-use crate::dsl::ast::{FilterSortChain, FilterSortOrder, MAX_SORT_CHAIN_KEYS};
+use crate::dsl::ast::{
+    FilterFloatPrecision, FilterSortChain, FilterSortOrder, MAX_SORT_CHAIN_KEYS,
+};
 
-/// Returns `true` iff `key` must be compared strictly by its hydrated unified `u32` rank in
-/// `RankedMultiKeySeqId` rather than `FilterSortOrder::compare_field_only` (covering all 5 `.p3d`
-/// orders plus `LongestIdr`, `TmHelices`, and `CoiledCoils`, `INV-DSL-MULTIKEY-OVERFLOW-4`).
+/// Returns the Phase-1 evaluated key prefix length (`1..=chain.len()`).
+///
+/// Under [`FilterFloatPrecision::Quantized`], all keys evaluate directly on their stored quantized /
+/// exact ranks (`chain.len()`). Under [`FilterFloatPrecision::Exact`], Phase 1 halts at the first
+/// continuous-float key (`INV-DSL-MULTIKEY-OVERFLOW-4`, `INV-DSL-FLOAT-PRECISION-1`).
 #[inline]
 #[must_use]
-pub(crate) const fn is_exact_rank_only_key(key: FilterSortOrder) -> bool {
-    key.is_p3d_sort()
-        || matches!(
-            key,
-            FilterSortOrder::LongestIdrAsc
-                | FilterSortOrder::LongestIdrDesc
-                | FilterSortOrder::TmHelicesAsc
-                | FilterSortOrder::TmHelicesDesc
-                | FilterSortOrder::CoiledCoilsAsc
-                | FilterSortOrder::CoiledCoilsDesc
-        )
-}
-
-/// Returns `true` iff `key` is an approximate continuous-`f32` biophysical metric whose quantized
-/// Phase-1 rank requires post-selection `f32` tie refinement (halting `multi_key_prefix_len`).
-#[inline]
-#[must_use]
-const fn is_continuous_f32_key(key: FilterSortOrder) -> bool {
-    key.requires_materialized_refinement()
-        && !matches!(
-            key,
-            FilterSortOrder::CysCountAsc | FilterSortOrder::CysCountDesc
-        )
-}
-
-/// Returns the Phase-1 evaluated key prefix length (`1..=chain.len()`), halting at the first
-/// approximate continuous-`f32` key (`INV-DSL-MULTIKEY-OVERFLOW-4`).
-#[inline]
-#[must_use]
-pub(crate) fn multi_key_prefix_len(chain: FilterSortChain) -> usize {
+pub(crate) fn multi_key_prefix_len(
+    chain: FilterSortChain,
+    precision: FilterFloatPrecision,
+) -> usize {
     let keys = chain.as_slice();
+    if precision.is_quantized() {
+        return keys.len();
+    }
     keys.iter()
-        .position(|&k| is_continuous_f32_key(k))
+        .position(|&k| k.is_quantized_continuous_float())
         .map_or(keys.len(), |idx| idx + 1)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct MultiSortCandidate {
-    ranks: [u32; MAX_SORT_CHAIN_KEYS],
-    raw_id: u32,
+pub(super) struct MultiSortCandidate {
+    pub(super) ranks: [u32; MAX_SORT_CHAIN_KEYS],
+    pub(super) raw_id: u32,
 }
 
 impl MultiSortCandidate {
@@ -77,12 +55,12 @@ impl MultiSortCandidate {
     };
 
     #[inline]
-    const fn into_ranked(self) -> RankedMultiKeySeqId {
+    pub(super) const fn into_ranked(self) -> RankedMultiKeySeqId {
         RankedMultiKeySeqId::new(self.ranks, self.raw_id)
     }
 }
 
-struct MultiKeyTopKSelector {
+pub(super) struct MultiKeyTopKSelector {
     k: usize,
     retain_ties: bool,
     max_retained: usize,
@@ -92,7 +70,7 @@ struct MultiKeyTopKSelector {
 }
 
 impl MultiKeyTopKSelector {
-    fn with_capacity(k: usize, retain_ties: bool, extra_tie_cap: usize) -> Self {
+    pub(super) fn with_capacity(k: usize, retain_ties: bool, extra_tie_cap: usize) -> Self {
         let max_retained = if retain_ties {
             k.saturating_add(extra_tie_cap).max(512)
         } else {
@@ -110,7 +88,12 @@ impl MultiKeyTopKSelector {
     }
 
     #[inline]
-    fn push(&mut self, cand: MultiSortCandidate) {
+    pub(super) const fn threshold(&self) -> MultiSortCandidate {
+        self.threshold
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, cand: MultiSortCandidate) {
         if self.k == 0 {
             return;
         }
@@ -154,7 +137,7 @@ impl MultiKeyTopKSelector {
         }
     }
 
-    fn into_sorted(mut self) -> Vec<MultiSortCandidate> {
+    pub(super) fn into_sorted(mut self) -> Vec<MultiSortCandidate> {
         if self.buf.len() > self.k {
             self.compact();
         }
@@ -163,10 +146,10 @@ impl MultiKeyTopKSelector {
     }
 }
 
-struct MultiKeyEvalEnv<'a> {
-    ctx: SortIndexCtx<'a>,
-    soa: Option<SoaBiophysView<'a>>,
-    hinge_table: PrecomputedHingeRmsdTable,
+pub(super) struct MultiKeyEvalEnv<'a> {
+    pub(super) ctx: SortIndexCtx<'a>,
+    pub(super) soa: Option<SoaBiophysView<'a>>,
+    pub(super) hinge_table: PrecomputedHingeRmsdTable,
 }
 
 impl MultiKeyEvalEnv<'_> {
@@ -179,7 +162,7 @@ impl MultiKeyEvalEnv<'_> {
     }
 
     #[inline]
-    fn eval_key_rank(
+    pub(super) fn eval_key_rank(
         &self,
         key: FilterSortOrder,
         raw_id: u32,
@@ -203,12 +186,6 @@ impl MultiKeyEvalEnv<'_> {
         }
         let idx = raw_id as usize;
         let soa_ref = self.soa.as_ref();
-        if matches!(
-            key,
-            FilterSortOrder::CysPctAsc | FilterSortOrder::CysPctDesc
-        ) {
-            return (self.eval_cys_pct_rank(key, raw_id), false);
-        }
         if let Some((col_id, dir)) = biophys_column_for_sort(key) {
             let Some(val) = soa_ref.and_then(|s| s.column(col_id).get(idx).copied()) else {
                 return (u32::MAX, false);
@@ -237,31 +214,32 @@ impl MultiKeyEvalEnv<'_> {
             return (u32::MAX, false);
         };
         let idx = raw_id as usize;
-        let raw_u8 = match spec {
-            OverflowSortSpec::Cys => soa.column(BiophysicsColumnId::CysCount).get(idx).copied(),
-            OverflowSortSpec::LongestIdr => {
-                soa.column(BiophysicsColumnId::LongestIdr).get(idx).copied()
-            }
-            OverflowSortSpec::A280 => soa
-                .column(BiophysicsColumnId::Uv280Extinction)
-                .get(idx)
-                .copied(),
-            OverflowSortSpec::Charge => soa
-                .column(BiophysicsColumnId::NetChargePh74)
-                .get(idx)
-                .copied(),
-            OverflowSortSpec::TmHelices => soa
-                .column(BiophysicsColumnId::Topology)
-                .get(idx)
-                .map(|&q| TopologyField::TransmembraneHelices.unpack(q)),
-            OverflowSortSpec::CoiledCoils => soa
-                .column(BiophysicsColumnId::Topology)
-                .get(idx)
-                .map(|&q| TopologyField::CoiledCoils.unpack(q)),
-        };
-        let Some(val) = raw_u8 else {
+        let Some(val) = spec.raw_u8_at(soa, idx) else {
             return (u32::MAX, false);
         };
+        if spec.is_residue_pct() {
+            let seq_len = self.ctx.view.seq_lens().get(idx).copied().unwrap_or(0);
+            if val == u8::MAX {
+                if let Some(ovf) = soa.overflow() {
+                    let exact_cnt = if spec == OverflowSortSpec::CysPct {
+                        ovf.lookup_cys(raw_id)
+                    } else {
+                        ovf.lookup_pro(raw_id)
+                    };
+                    if let Some(cnt) = exact_cnt {
+                        return (
+                            dir.to_u16_primary(exact_residue_pct_bp(cnt, seq_len)),
+                            false,
+                        );
+                    }
+                }
+                return (spec.lift_base_u8_to_unified_rank(val, dir), true);
+            }
+            return (
+                dir.to_u16_primary(exact_residue_pct_bp(u16::from(val), seq_len)),
+                false,
+            );
+        }
         if spec.is_raw_u8_sentinel(val) {
             if let Some(ovf) = soa.overflow()
                 && let Some(exact_rank) = spec.lookup_unified_rank_from_overflow(&ovf, raw_id, dir)
@@ -271,30 +249,6 @@ impl MultiKeyEvalEnv<'_> {
             return (spec.lift_base_u8_to_unified_rank(val, dir), true);
         }
         (spec.lift_base_u8_to_unified_rank(val, dir), false)
-    }
-
-    #[inline]
-    fn eval_cys_pct_rank(&self, key: FilterSortOrder, raw_id: u32) -> u32 {
-        let dir = if key == FilterSortOrder::CysPctDesc {
-            SortDirection::Desc
-        } else {
-            SortDirection::Asc
-        };
-        let Some(ref soa) = self.soa else {
-            return u32::MAX;
-        };
-        let idx = raw_id as usize;
-        if let Some(ovf) = soa.overflow()
-            && soa.column(BiophysicsColumnId::CysCount).get(idx).copied() == Some(u8::MAX)
-            && let Some(exact_cys) = ovf.lookup_cys(raw_id)
-        {
-            let seq_len = self.ctx.view.seq_lens().get(idx).copied().unwrap_or(0);
-            let q = exact_residue_pct_q(exact_cys, seq_len);
-            return u32::from(dir.to_u8_bucket(q));
-        }
-        soa.column(BiophysicsColumnId::CysPct)
-            .get(idx)
-            .map_or(u32::MAX, |&val| u32::from(dir.to_u8_bucket(val)))
     }
 }
 
@@ -314,28 +268,6 @@ fn eval_non_biophys_u8_rank(
         FilterSortOrder::SeqIdDesc => !raw_id,
         FilterSortOrder::SeqLenAsc => seq_lens.get(idx).map_or(u32::MAX, |&l| u32::from(l)),
         FilterSortOrder::SeqLenDesc => seq_lens.get(idx).map_or(u32::MAX, |&l| u32::from(!l)),
-        FilterSortOrder::ProPctAsc | FilterSortOrder::ProPctDesc => {
-            let dir = if key == FilterSortOrder::ProPctDesc {
-                SortDirection::Desc
-            } else {
-                SortDirection::Asc
-            };
-            let Some(pro) =
-                soa.and_then(|s| s.column(BiophysicsColumnId::ProCount).get(idx).copied())
-            else {
-                return u32::MAX;
-            };
-            let seq_len = seq_lens.get(idx).copied().unwrap_or(0);
-            let q = if pro == u8::MAX
-                && let Some(ovf) = soa.and_then(SoaBiophysView::overflow)
-                && let Some(exact_pro) = ovf.lookup_pro(raw_id)
-            {
-                exact_residue_pct_q(exact_pro, seq_len)
-            } else {
-                member_pro_pct_q(pro, seq_len)
-            };
-            u32::from(dir.to_u8_bucket(q))
-        }
         FilterSortOrder::PctIdAsc
         | FilterSortOrder::PctIdDesc
         | FilterSortOrder::CovDesc
@@ -451,13 +383,13 @@ fn eval_cluster_or_mw_sort_rank(
     }
 }
 
-struct MultiKeyCursors {
-    cluster: [usize; MAX_SORT_CHAIN_KEYS],
-    join: [usize; MAX_SORT_CHAIN_KEYS],
+pub(super) struct MultiKeyCursors {
+    pub(super) cluster: [usize; MAX_SORT_CHAIN_KEYS],
+    pub(super) join: [usize; MAX_SORT_CHAIN_KEYS],
 }
 
 impl MultiKeyCursors {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             cluster: [0usize; MAX_SORT_CHAIN_KEYS],
             join: [0usize; MAX_SORT_CHAIN_KEYS],
@@ -570,7 +502,7 @@ fn collect_multi_key_selector(
     let soa = ctx.view.soa_biophys();
     let seq_lens_len = ctx.view.seq_lens().len();
     let keys = chain.as_slice();
-    let prefix_len = multi_key_prefix_len(chain);
+    let prefix_len = multi_key_prefix_len(chain, ctx.float_precision);
     let needs_hinge = keys[..prefix_len].contains(&FilterSortOrder::HingeRmsdDesc);
     let hinge_table = match (needs_hinge, ctx.p3d) {
         (true, Some(p3d_ctx)) => PrecomputedHingeRmsdTable::build_for_bitmap(p3d_ctx, bitmap),
@@ -585,11 +517,11 @@ fn collect_multi_key_selector(
         && keys[..prefix_len]
             .iter()
             .any(|&key| OverflowSortSpec::from_filter_sort_order(key).is_some());
-    let retain_ties = chain.requires_materialized_refinement() || has_legacy_capped;
+    let retain_ties = has_legacy_capped;
     let extra_tie_cap = if has_legacy_capped {
         LEGACY_SENTINEL_REFINE_CAP
     } else {
-        500
+        0
     };
     let mut sel = MultiKeyTopKSelector::with_capacity(k, retain_ties, extra_tie_cap);
 
@@ -693,7 +625,7 @@ pub(in crate::dsl::eval) fn select_multi_key_candidate_band(
     chain: FilterSortChain,
     slice: SortPageSlice,
 ) -> MultiKeyBandSelection {
-    let prefix_len = multi_key_prefix_len(chain);
+    let prefix_len = multi_key_prefix_len(chain, ctx.float_precision);
     if slice.k == 0 || slice.take_count == 0 || bitmap.is_empty() {
         return MultiKeyBandSelection {
             candidates: Vec::new(),
@@ -717,8 +649,6 @@ pub(in crate::dsl::eval) fn select_multi_key_candidate_band(
         };
     }
     if collected.any_legacy_sentinel {
-        // Return the full retained candidate set so `DslEval` can hydrate legacy saturated ranks,
-        // restore zero-masked secondary ranks, re-sort, and slice exact band bounds.
         return MultiKeyBandSelection {
             candidates: sorted
                 .into_iter()
@@ -729,29 +659,12 @@ pub(in crate::dsl::eval) fn select_multi_key_candidate_band(
             needs_legacy_sentinel_hydration: true,
         };
     }
-    if !chain.requires_materialized_refinement() {
-        return MultiKeyBandSelection {
-            candidates: sorted[slice.offset..end]
-                .iter()
-                .map(|c| c.into_ranked())
-                .collect(),
-            rel_start: 0,
-            prefix_len: collected.prefix_len,
-            needs_legacy_sentinel_hydration: false,
-        };
-    }
-    let min_ranks = sorted[slice.offset].ranks;
-    let max_ranks = sorted[end - 1].ranks;
-    let band_start = sorted[..=slice.offset].partition_point(|c| c.ranks < min_ranks);
-    let band_end = sorted.partition_point(|c| c.ranks <= max_ranks);
-    let rel_start = slice.offset - band_start;
-    let candidates = sorted[band_start..band_end]
-        .iter()
-        .map(|c| c.into_ranked())
-        .collect();
     MultiKeyBandSelection {
-        candidates,
-        rel_start,
+        candidates: sorted[slice.offset..end]
+            .iter()
+            .map(|c| c.into_ranked())
+            .collect(),
+        rel_start: 0,
         prefix_len: collected.prefix_len,
         needs_legacy_sentinel_hydration: false,
     }
@@ -763,7 +676,7 @@ pub(in crate::dsl::eval) fn select_multi_key_sorted_multi_ranked_page(
     chain: FilterSortChain,
     slice: SortPageSlice,
 ) -> MultiKeyRankedSelection {
-    let prefix_len = multi_key_prefix_len(chain);
+    let prefix_len = multi_key_prefix_len(chain, ctx.float_precision);
     if slice.k == 0 || slice.take_count == 0 || bitmap.is_empty() {
         return MultiKeyRankedSelection {
             candidates: Vec::new(),
@@ -794,18 +707,11 @@ pub(in crate::dsl::eval) fn select_multi_key_sorted_multi_ranked_page(
             needs_legacy_sentinel_hydration: true,
         };
     }
-    let band_end = if chain.requires_materialized_refinement() {
-        let max_ranks = sorted[end - 1].ranks;
-        sorted.partition_point(|c| c.ranks <= max_ranks)
-    } else {
-        end
-    };
-    let candidates = sorted[slice.offset..band_end]
-        .iter()
-        .map(|c| c.into_ranked())
-        .collect();
     MultiKeyRankedSelection {
-        candidates,
+        candidates: sorted[slice.offset..end]
+            .iter()
+            .map(|c| c.into_ranked())
+            .collect(),
         prefix_len: collected.prefix_len,
         needs_legacy_sentinel_hydration: false,
     }

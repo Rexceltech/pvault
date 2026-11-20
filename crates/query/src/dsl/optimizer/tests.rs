@@ -24,8 +24,8 @@ fn test_optimizer_contradictions_and_interval_merging() {
         "pro = 0 AND motif = 'P-x(2)-P'",
         "len <= 10 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'",
         "is_centroid = true AND pct_id < 90",
-        "hinge_residues >= 5 AND conformations = 1",
-        "hinge_rmsd >= 2.0 AND conformations < 2",
+        "chain(hinge_residues >= 5 AND conformations = 1)",
+        "chain(hinge_rmsd >= 2.0 AND conformations < 2)",
         "pi > 14.5",
         "gravy > 5.0",
         "seq_entropy > 4.5",
@@ -281,9 +281,13 @@ fn test_rm79_motif_biophysics_contradictions_and_both_termini_len() {
         assert_eq!(plan.expr, FilterExpr::Empty);
     }
 
-    // Without an upper length bound, long proteins (`<= 65,535` aa) can display-round to `0.00`/`0.000`,
-    // so `optimize_filter_expr` must NOT fold `motif AND <metric> = 0` to Empty (`INV-OPT-SEMANTIC-EQUIVALENCE`),
-    // and monotonicity holds across `<= 0.00009` vs `<= 0.0001`.
+    // Without an upper length bound, long proteins (`<= 65,535` aa) can display-round to `0.00`/`0.000`
+    // in `Exact` mode, so `optimize_filter_expr_with_config(..., Exact)` must NOT fold
+    // `motif AND <metric> = 0` to Empty (`INV-OPT-SEMANTIC-EQUIVALENCE`).
+    let exact_cfg = crate::dsl::optimizer::OptimizerConfig::for_vault(
+        true,
+        crate::dsl::FilterFloatPrecision::Exact,
+    );
     for q in [
         "motif = '[DE]-x(2)-[RK]' AND fcr = 0",
         "motif = '[DE]-x(2)-[RK]' AND fcr <= 0.00009",
@@ -293,8 +297,9 @@ fn test_rm79_motif_biophysics_contradictions_and_both_termini_len() {
     ] {
         let e = FilterExpr::parse(q).expect(q);
         assert!(
-            !optimize_filter_expr(&e).short_circuited_empty,
-            "unbounded-length '{q}' must remain satisfiable for long display-rounded proteins"
+            !crate::dsl::optimizer::optimize_filter_expr_with_config(&e, exact_cfg)
+                .short_circuited_empty,
+            "unbounded-length '{q}' must remain satisfiable in Exact mode for long display-rounded proteins"
         );
     }
 
@@ -456,16 +461,31 @@ fn test_wave2_lane2a_optimizer_correctness_regressions() {
     assert!(!conf_ok.short_circuited_empty);
     let conf_empty = optimize_filter_expr(&FilterExpr::parse("conformations < 1").expect("p"));
     assert!(conf_empty.short_circuited_empty);
-    let conf_hinge_contra = optimize_filter_expr(&FilterExpr::And(vec![
-        conf_lt_frac,
+    // Bare top-level `conformations < 1.00005 AND hinge_residues > 0` is existential across
+    // distinct `.p3d` chains on the same protein, so it must NOT fold to Empty in `VaultSeq` scope;
+    // wrapped in single-chain `chain(...)`, it IS a contradiction and MUST fold to Empty.
+    let bare_existential = optimize_filter_expr(&FilterExpr::And(vec![
+        conf_lt_frac.clone(),
         FilterExpr::parse("hinge_residues > 0").expect("p"),
     ]));
+    assert!(!bare_existential.short_circuited_empty);
+    let conf_hinge_contra =
+        optimize_filter_expr(&FilterExpr::Chain(Box::new(FilterExpr::And(vec![
+            conf_lt_frac,
+            FilterExpr::parse("hinge_residues > 0").expect("p"),
+        ]))));
     assert!(conf_hinge_contra.short_circuited_empty);
 }
 
 #[test]
 fn test_wave2_lane2a_optimizer_overflow_float_null_scope_and_option_a() {
-    // 4. P0-6 & P1-2: Unclamped overflow ranges and off-grid / sub-bin continuous floats stay satisfiable.
+    // 4. P0-6 & P1-2: Unclamped overflow ranges stay satisfiable in both Quantized and Exact;
+    //    off-grid / sub-bin continuous floats stay satisfiable in Exact mode (and fold to Empty
+    //    in Quantized mode when no 8-bit bin center matches).
+    let exact_cfg = crate::dsl::optimizer::OptimizerConfig::for_vault(
+        true,
+        crate::dsl::FilterFloatPrecision::Exact,
+    );
     for q in [
         "mw > 655350",
         "mw >= 700000",
@@ -475,17 +495,34 @@ fn test_wave2_lane2a_optimizer_overflow_float_null_scope_and_option_a() {
         "charge > 63.5",
         "charge < -63.5",
         "a280 > 5.10",
-        "pi = 5.02",
-        "pi = 1.5",
-        "gravy > 0.0 AND gravy < 0.02",
     ] {
-        let plan = optimize_filter_expr(&FilterExpr::parse(q).expect(q));
+        let expr = FilterExpr::parse(q).expect(q);
+        for cfg in [
+            crate::dsl::optimizer::OptimizerConfig::vault_default(),
+            exact_cfg,
+        ] {
+            let plan = crate::dsl::optimizer::optimize_filter_expr_with_config(&expr, cfg);
+            assert!(
+                !plan.short_circuited_empty,
+                "'{q}' must remain satisfiable under {cfg:?}, got {:?}",
+                plan.expr
+            );
+        }
+    }
+    for q in ["pi = 5.02", "pi = 1.5", "gravy > 0.0 AND gravy < 0.02"] {
+        let expr = FilterExpr::parse(q).expect(q);
+        let plan = crate::dsl::optimizer::optimize_filter_expr_with_config(&expr, exact_cfg);
         assert!(
             !plan.short_circuited_empty,
-            "'{q}' must remain satisfiable, got {:?}",
+            "'{q}' must remain satisfiable in Exact mode, got {:?}",
             plan.expr
         );
     }
+    assert!(
+        optimize_filter_expr(&FilterExpr::parse("pi = 5.02").expect("pi = 5.02"))
+            .short_circuited_empty,
+        "off-grid 'pi = 5.02' has no matching quantized bin and must fold to Empty in Quantized mode"
+    );
     for contra in [
         "gravy > 1.0 AND gravy < 0.5",
         "pi = 5.0 AND pi = 6.0",

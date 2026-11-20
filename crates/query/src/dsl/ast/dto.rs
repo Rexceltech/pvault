@@ -41,6 +41,69 @@ pub enum FilterDescriptionPolicy {
 
 const _: () = assert!(core::mem::size_of::<Option<FilterDescriptionPolicy>>() == 1);
 
+/// Controls whether the 9 quantized continuous-float 1D biophysical columns (`pi`, `gravy`,
+/// `max_hydro_19`, `aliphatic_index`, `seq_entropy`, `fcr`, `aromatic_pct`, `charge`, `a280`)
+/// evaluate and sort on the stored RAM grid (`Quantized`, default, 0 `.pvpack` decodes) or
+/// unconditionally refine boundary bins and sort tie-bands via `.pvpack` (`Exact`, opt-in)
+/// (`INV-DSL-FLOAT-PRECISION-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterFloatPrecision {
+    /// Evaluate and sort continuous-float columns uniformly on stored RAM quantized bins + `PVOVF1`
+    /// with zero `.pvpack` decodes and strict $O(1)$ monotonic pagination (default).
+    #[default]
+    Quantized = 1,
+    /// Unconditionally refine continuous-float boundary bins and sort tie-bands via `.pvpack`
+    /// under `QueryBudgetScope` ceilings, hydrating exact residue-decoded DTOs on the returned page.
+    Exact = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterFloatPrecision>>() == 1);
+
+impl FilterFloatPrecision {
+    /// Parses a case-insensitive wire/CLI precision mode (`"quantized"` | `"exact"`).
+    #[inline]
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quantized" => Some(Self::Quantized),
+            "exact" => Some(Self::Exact),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `snake_case` wire string.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quantized => "quantized",
+            Self::Exact => "exact",
+        }
+    }
+
+    /// Returns `true` iff `self` is [`Self::Exact`].
+    #[inline]
+    #[must_use]
+    pub const fn is_exact(self) -> bool {
+        matches!(self, Self::Exact)
+    }
+
+    /// Returns `true` iff `self` is [`Self::Quantized`].
+    #[inline]
+    #[must_use]
+    pub const fn is_quantized(self) -> bool {
+        matches!(self, Self::Quantized)
+    }
+}
+
+impl core::fmt::Display for FilterFloatPrecision {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Controls how Phase 2 page materialization populates `FilteredSeqRecordDto::biophysics`
 /// (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
 #[repr(u8)]
@@ -48,13 +111,13 @@ const _: () = assert!(core::mem::size_of::<Option<FilterDescriptionPolicy>>() ==
 #[serde(rename_all = "snake_case")]
 pub enum FilterBiophysicsMode {
     /// Populate `BiophysicsSummaryDto` in $O(1)$ directly from hot Section 6 `SoaBiophysView` quantized
-    /// columns (`BiophysicsSummaryDto::from_soa_quantized`) without touching `.pvpack` `DeltaArena`
-    /// when `!sort.requires_materialized_refinement()` (automatically upgrades to exact residue decode
-    /// when `sort.requires_materialized_refinement()` is `true` or Section 6 is absent).
+    /// columns + `PVOVF1` (`BiophysicsSummaryDto::from_soa_quantized_with_clusters`) without touching
+    /// `.pvpack` `DeltaArena` when `float_precision == Quantized` and Section 6 is present (upgrades
+    /// to exact residue decode when `float_precision == Exact` or Section 6 is absent).
     #[default]
     SoaQuantizedFast = 1,
     /// Always reconstruct exact member residue sequences from `.pvpack` `DeltaArena` / `.p3d` and compute
-    /// exact residue-level `BiophysicsSummaryDto` even when `!sort.requires_materialized_refinement()`.
+    /// exact residue-level `BiophysicsSummaryDto`.
     ExactResidueDecode = 2,
 }
 
@@ -71,8 +134,8 @@ pub struct FilterRecordProjection {
 
 impl FilterRecordProjection {
     /// Standard interactive projection: includes `description` (with coalesced `.pvpack` `HeaderPage`
-    /// `MADV_WILLNEED` prefetching) and uses $O(1)$ `SoaBiophysView` quantized biophysics unless
-    /// `sort.requires_materialized_refinement()` requires exact residue-decoded tie-breaking.
+    /// `MADV_WILLNEED` prefetching) and uses $O(1)$ `SoaBiophysView` + `PVOVF1` biophysics unless
+    /// `FilterFloatPrecision::Exact` is requested.
     pub const FULL: Self = Self {
         description: FilterDescriptionPolicy::IncludeDescription,
         biophysics: FilterBiophysicsMode::SoaQuantizedFast,
@@ -126,6 +189,8 @@ pub struct FilterPageRequest {
     pub histograms: FilterHistogramPolicy,
     #[serde(default)]
     pub projection: FilterRecordProjection,
+    #[serde(default)]
+    pub float_precision: FilterFloatPrecision,
 }
 
 impl Default for FilterPageRequest {
@@ -137,6 +202,7 @@ impl Default for FilterPageRequest {
             sort_chain: FilterSortChain::default(),
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
+            float_precision: FilterFloatPrecision::Quantized,
         }
     }
 }
@@ -153,6 +219,7 @@ impl FilterPageRequest {
             sort_chain: FilterSortChain::from_single(sort),
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
+            float_precision: FilterFloatPrecision::Quantized,
         }
     }
 
@@ -170,6 +237,7 @@ impl FilterPageRequest {
             sort_chain: FilterSortChain::default(),
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
+            float_precision: FilterFloatPrecision::Quantized,
         }
     }
 
@@ -184,6 +252,7 @@ impl FilterPageRequest {
             sort_chain: FilterSortChain::from_single(FilterSortOrder::SeqIdAsc),
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
+            float_precision: FilterFloatPrecision::Quantized,
         }
     }
 
@@ -234,6 +303,14 @@ impl FilterPageRequest {
     #[must_use]
     pub const fn with_projection(mut self, projection: FilterRecordProjection) -> Self {
         self.projection = projection;
+        self
+    }
+
+    /// Overrides the continuous-float precision mode (`Quantized` default | `Exact` opt-in).
+    #[inline]
+    #[must_use]
+    pub const fn with_float_precision(mut self, float_precision: FilterFloatPrecision) -> Self {
+        self.float_precision = float_precision;
         self
     }
 }
@@ -359,6 +436,21 @@ impl MetadataFilterSpec {
     #[must_use]
     pub const fn with_page(mut self, page: FilterPageRequest) -> Self {
         self.page = page;
+        self
+    }
+
+    /// Returns the active [`FilterFloatPrecision`] mode (single source of truth on `self.page`).
+    #[inline]
+    #[must_use]
+    pub const fn float_precision(&self) -> FilterFloatPrecision {
+        self.page.float_precision
+    }
+
+    /// Overrides the active [`FilterFloatPrecision`] mode on `self.page`.
+    #[inline]
+    #[must_use]
+    pub const fn with_float_precision(mut self, float_precision: FilterFloatPrecision) -> Self {
+        self.page.float_precision = float_precision;
         self
     }
 

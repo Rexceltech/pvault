@@ -13,7 +13,8 @@ use pvault_storage::reader::VaultReader;
 use roaring::RoaringBitmap;
 
 use crate::dsl::{
-    FilterExpr, FilterPageRequest, FilterSortChain, FilterSortOrder, MetadataFilterSpec,
+    FilterExpr, FilterFloatPrecision, FilterPageRequest, FilterSortChain, FilterSortOrder,
+    MetadataFilterSpec, QueryStatement, SCIENTIFIC_QUERY_PLAYBOOK,
 };
 use crate::service::{VaultService, federated_filter_metadata_with_summary};
 
@@ -57,12 +58,80 @@ fn run_sprot_live_assertions(svc: &VaultService<LocalMmapStorage>) {
     // UTF-8 EC, EC wildcards, species operators, tax_id NOT IN
     assert!(eval_live(svc, "ec = '€'").is_empty());
     assert!(!eval_live(svc, "ec = '2.*.*'").is_empty());
-    let _ = eval_live(svc, "species = 'sapiens'");
+    let ec_star = eval_live(svc, "ec = '*'");
+    let ec_not_star = eval_live(svc, "ec != '*'");
+    assert!(!ec_star.is_empty() && ec_star.len() < u.len());
+    assert_eq!(&ec_star | &ec_not_star, u);
+    assert!(eval_live(svc, "species = 'sapiens'").is_empty());
+    assert_eq!(
+        eval_live(svc, "species = 'Homo sapiens'"),
+        eval_live(svc, "species IN ('Homo sapiens')")
+    );
     assert_eq!(
         eval_live(svc, "tax_id NOT IN 1..10000"),
         eval_live(svc, "NOT (tax_id IN 1..10000)")
     );
 
+    // QueryStatement unquoted clause keyword RHS (`gene = limit LIMIT 5`)
+    let stmt = QueryStatement::parse("FROM sprot2503 WHERE gene = limit LIMIT 5")
+        .expect("unquoted keyword value must parse");
+    let _ = svc
+        .evaluate_filter_expr(&stmt.where_expr)
+        .expect("gene = limit eval");
+
+    // Set-algebra invariance & monotonic gravy_asc pagination (Quantized default)
+    let g_only = eval_live(svc, "gravy > 0.123");
+    let id_only = eval_live(svc, "seq_id IN 0..10000");
+    assert_eq!(
+        eval_live(svc, "gravy > 0.123 AND seq_id IN 0..10000"),
+        &g_only & &id_only
+    );
+    let gp1 = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
+                0,
+                10,
+                FilterSortOrder::GravyAsc,
+            )),
+        )
+        .expect("gravy_asc p1")
+        .summary
+        .records;
+    let gp2 = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
+                10,
+                10,
+                FilterSortOrder::GravyAsc,
+            )),
+        )
+        .expect("gravy_asc p2")
+        .summary
+        .records;
+    assert!(
+        gp1.last().expect("gp1").biophysics.gravy <= gp2.first().expect("gp2").biophysics.gravy,
+        "live sprot gravy_asc Page 1 last must be <= Page 2 first"
+    );
+
+    // Exact longest_idr > 255 u16 display (never clamped to 255)
+    let idr_gt_255 = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::new(FilterExpr::parse("longest_idr > 255").expect("idr"))
+                .with_page(
+                    FilterPageRequest::new(0, 5, FilterSortOrder::LongestIdrDesc)
+                        .with_float_precision(FilterFloatPrecision::Quantized),
+                ),
+        )
+        .expect("longest_idr > 255")
+        .summary
+        .records;
+    assert!(!idr_gt_255.is_empty());
+    assert!(idr_gt_255.iter().all(|r| r.biophysics.longest_idr > 255));
+
+    run_sprot_live_sort_assertions(svc);
+}
+
+fn run_sprot_live_sort_assertions(svc: &VaultService<LocalMmapStorage>) {
     // mw_desc Page 1 >= Page 2 and multi-key longest_idr_desc,len_asc cross-page monotonicity
     let p1 = svc
         .filter_metadata_with_summary(
@@ -143,6 +212,23 @@ fn run_p3d_live_assertions(svc: &VaultService<LocalMmapStorage>) {
     assert_eq!(c0, eval_live(svc, "has_3d = false"));
     assert!((&c1 & &c2).is_empty());
     assert_eq!(&c1 | &c2, eval_live(svc, "has_3d = true"));
+    assert!(
+        eval_live(svc, "ABS(plddt - 80) > 10").is_subset(&eval_live(svc, "ABS(plddt - 80) >= 10")),
+        "ABS(plddt - 80) > 10 must be subset of ABS(plddt - 80) >= 10"
+    );
+
+    // Execute ALL 30 built-in @preset:* presets on live sprot2503 + structures.p3d
+    for entry in SCIENTIFIC_QUERY_PLAYBOOK {
+        let handle = format!("@preset:{}", entry.id);
+        let expr = FilterExpr::parse(&handle)
+            .unwrap_or_else(|e| panic!("live preset parse `{handle}`: {e}"));
+        let res = svc.evaluate_filter_expr(&expr);
+        if entry.where_expr.contains("arch") && svc.reader().domain_sidecar().is_none() {
+            // `arch` presets require a .pdom vault (e.g. pfam_a); verified on pfam_a below
+            continue;
+        }
+        res.unwrap_or_else(|e| panic!("live preset eval `{handle}` failed: {e}"));
+    }
 }
 
 #[test]
@@ -192,6 +278,16 @@ fn live_corpus_dsl_metamorphic_smoke() {
             "arch = 'PF00017~PF00069' OR arch = 'PF00018~PF00017'",
         );
         assert_eq!(arch_in, arch_or);
+        assert_eq!(
+            eval_live(&pfam_svc, "arch != 'PF00017~PF00069'"),
+            eval_live(&pfam_svc, "NOT (arch = 'PF00017~PF00069')")
+        );
+        for entry in SCIENTIFIC_QUERY_PLAYBOOK {
+            if entry.where_expr.contains("arch") {
+                let handle = format!("@preset:{}", entry.id);
+                let _ = eval_live(&pfam_svc, &handle);
+            }
+        }
 
         if let Some(sprot_svc) = &sprot_svc_opt {
             let roster = [

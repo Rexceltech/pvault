@@ -233,6 +233,7 @@ fn test_cli_filter_metric_sort_all_window_guard_and_seq_id_desc_stream() -> anyh
         limit: 50,
         all: true,
         explain: false,
+        float_precision: crate::CliFloatPrecision::Quantized,
         format: CliOutputFormat::Fasta,
     };
     let err = cmd_filter(&metric_all_args, None)
@@ -493,6 +494,7 @@ fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> a
             data_dir: Some(tmp.path().to_path_buf()),
             format: CliOutputFormat::Json,
             explain: false,
+            float_precision: None,
             output: Some(union_out.clone()),
         },
         None,
@@ -515,6 +517,7 @@ fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> a
             data_dir: Some(tmp.path().to_path_buf()),
             format: CliOutputFormat::Json,
             explain: false,
+            float_precision: None,
             output: Some(struct_out.clone()),
         },
         None,
@@ -536,6 +539,7 @@ fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> a
             data_dir: Some(tmp.path().to_path_buf()),
             format: CliOutputFormat::Json,
             explain: true,
+            float_precision: None,
             output: Some(exp_out.clone()),
         },
         None,

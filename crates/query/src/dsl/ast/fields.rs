@@ -506,6 +506,8 @@ pub enum StringMatchPredicate {
         values: Vec<String>,
         polarity: PredicatePolarity,
     },
+    /// Matches any non-empty value (`= '*'`, `LIKE '%'`), or empty/unannotated value when negated (`!= '*'`, `NOT LIKE '%'`).
+    AnyNonEmpty { polarity: PredicatePolarity },
 }
 
 /// Multi-conjunct fused `description` predicate combining a non-zero 256-bit positive trigram
@@ -568,6 +570,14 @@ impl StringMatchPredicate {
             } => (
                 Self::InSet {
                     values: values.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            Self::AnyNonEmpty {
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::AnyNonEmpty {
                     polarity: PredicatePolarity::Positive,
                 },
                 true,
@@ -662,6 +672,7 @@ impl StringMatchPredicate {
                 let hit = values.iter().any(|v| candidate.eq_ignore_ascii_case(v));
                 polarity.apply(hit)
             }
+            Self::AnyNonEmpty { polarity } => polarity.apply(!candidate.is_empty()),
         }
     }
 
@@ -687,6 +698,9 @@ impl StringMatchPredicate {
             },
             Self::InSet { values, polarity } => Self::InSet {
                 values: values.clone(),
+                polarity: polarity.invert(),
+            },
+            Self::AnyNonEmpty { polarity } => Self::AnyNonEmpty {
                 polarity: polarity.invert(),
             },
         }
@@ -1309,5 +1323,25 @@ impl FieldPredicate {
             // only while negated excludes all protein domains) / existential `.p3d` predicates:
             _ => None,
         }
+    }
+
+    /// Returns `true` iff `self` is a `1:1` chain-native `.p3d`/`.p3d.p1d` total field safe to
+    /// invert across `NOT` under `OptimizerUniverseScope::P3dChain` (`INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
+    #[inline]
+    #[must_use]
+    pub const fn is_p3d_chain_native_total(&self) -> bool {
+        matches!(
+            self,
+            Self::SeqLen(_)
+                | Self::Has3d(_)
+                | Self::ChainCount(_)
+                | Self::PrositeMotif { .. }
+                | Self::TmHelices(_)
+                | Self::HasSignalPeptide(_)
+                | Self::CoiledCoils(_)
+                | Self::LongestIdr(_)
+                | Self::HasIntactNTerm(_)
+                | Self::HasIntactCTerm(_)
+        )
     }
 }

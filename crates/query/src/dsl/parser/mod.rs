@@ -10,7 +10,7 @@ mod lexer;
 mod predicates;
 pub mod query_stmt;
 
-pub use query_stmt::{QueryFromTarget, QuerySelectSpec, QueryStatement};
+pub use query_stmt::{QueryFromTarget, QuerySelectSpec, QueryStatement, SelectColumn};
 
 use lexer::{SpannedToken, Token, tokenize};
 use predicates::{
@@ -380,7 +380,7 @@ impl<'a> Parser<'a> {
             F::TaxId => self.parse_num(raw, parse_tax_id, FieldPredicate::TaxId)?,
             F::Clade => self.parse_clade_predicate(raw)?,
             F::Species => {
-                return self.parse_str_expr(field, raw, true, FieldPredicate::Species);
+                return self.parse_str_expr(field, raw, false, FieldPredicate::Species);
             }
             F::FamilyId => self.parse_num(raw, parse_u32, FieldPredicate::FamilyId)?,
             F::Family => return self.parse_family_field_expr(raw),
@@ -543,6 +543,21 @@ impl<'a> Parser<'a> {
         let pred = self.parse_numeric_predicate(field_raw, parse_fn)?;
         Ok(FieldPredicate::Structure3d { metric, pred })
     }
+}
+
+pub(in crate::dsl::parser) fn parse_expr_from_cursor(
+    tokens: &[SpannedToken<'_>],
+    idx: &mut usize,
+) -> anyhow::Result<FilterExpr> {
+    let mut parser = Parser {
+        tokens,
+        idx: *idx,
+        node_count: 0,
+        scope: FilterScope::Root,
+    };
+    let expr = parser.parse_expr(0)?;
+    *idx = parser.idx;
+    Ok(expr)
 }
 
 fn parse_token_slice(tokens: &[SpannedToken<'_>]) -> anyhow::Result<FilterExpr> {

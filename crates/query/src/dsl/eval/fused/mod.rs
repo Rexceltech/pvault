@@ -20,8 +20,8 @@ use pvault_storage::backend::VaultStorage;
 
 use self::motif_eval::{ExactMemberPass3ASpec, ExactMotifScanScope, Pass3ARefinementSpec};
 use self::plan::{
-    FusedAndPlan, HYBRID_FLOAT_BOUNDARY_REFINE_CAP, HYBRID_FLOAT_WIDEN_EST_CAP, OverflowPredEntry,
-    OverflowPredKind, collect_and_conjuncts, estimate_tier0_expr_cardinality,
+    FusedAndPlan, OverflowPredEntry, OverflowPredKind, collect_and_conjuncts,
+    estimate_tier0_expr_cardinality,
 };
 use super::p3d_bridge::{P3dBaseGuarantee, P3dPredicateSplit};
 
@@ -135,23 +135,20 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             return Ok(RoaringBitmap::new());
         }
 
+        let exact_floats = self.float_precision.is_exact();
         let Some(ran_pvovf1_sentinel_only) = self.try_run_pvovf1_sentinel_only_prefilter(
             &plan,
             &view,
             &mut running,
             candidates,
+            exact_floats,
             precomputed_cluster_count,
         ) else {
             *precomputed_cluster_count = Some(0);
             return Ok(RoaringBitmap::new());
         };
 
-        let widen_floats = self.should_widen_continuous_floats(
-            &plan,
-            running.as_ref().or(candidates),
-            view.header().num_seqs,
-            advisor.priors,
-        );
+        let widen_floats = exact_floats && !plan.float_boundary_specs.is_empty();
         let active_compiled = plan.active_compiled_biophys(widen_floats, ran_pvovf1_sentinel_only);
 
         let skip_pass12_for_centroid_motif =
@@ -204,6 +201,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         biophys_evaluated_in_pass12: bool,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<bool> {
+        let exact_floats = self.float_precision.is_exact();
         if biophys_evaluated_in_pass12 || plan.can_fuse_cluster_and_seq_dir() {
             if !self.run_fused_pass1_and_pass2_pipelined(
                 plan,
@@ -241,6 +239,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 bm,
                 &soa,
                 &plan.overflow_entries,
+                exact_floats,
                 precomputed_cluster_count,
             ) {
                 return Ok(false);
@@ -249,37 +248,13 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         Ok(true)
     }
 
-    fn should_widen_continuous_floats(
-        &self,
-        plan: &FusedAndPlan<'_>,
-        current_cands: Option<&RoaringBitmap>,
-        raw_num_seqs: u64,
-        priors: pvault_core::column_stats::VaultShapePriors,
-    ) -> bool {
-        if plan.float_boundary_specs.is_empty() {
-            return false;
-        }
-        if plan.has_narrow_float_boundary() {
-            return true;
-        }
-        let universe_seqs = self.effective_universe_seqs(raw_num_seqs);
-        let cand_est = current_cands.map_or(universe_seqs, RoaringBitmap::len);
-        if cand_est <= HYBRID_FLOAT_BOUNDARY_REFINE_CAP {
-            return true;
-        }
-        let est_pm = plan
-            .est_fused_1d_survival_permille_with_priors(self.reader().column_stats(), priors)
-            .unwrap_or(1000);
-        let est_post_1d = cand_est.saturating_mul(u64::from(est_pm)) / 1000;
-        est_post_1d <= HYBRID_FLOAT_WIDEN_EST_CAP
-    }
-
     fn try_run_pvovf1_sentinel_only_prefilter(
         &self,
         plan: &FusedAndPlan<'_>,
         view: &pvault_storage::format::PinnedIndexView<'_>,
         running: &mut Option<RoaringBitmap>,
         initial_candidates: Option<&RoaringBitmap>,
+        exact_floats: bool,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> Option<bool> {
         if !plan.has_pvovf1_sentinel_only() {
@@ -293,6 +268,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             &ovf,
             running,
             initial_candidates,
+            exact_floats,
             precomputed_cluster_count,
         )
         .then_some(true)
@@ -304,6 +280,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         ovf: &pvault_core::biophysics::BiophysOverflowView<'_>,
         running: &mut Option<RoaringBitmap>,
         initial_candidates: Option<&RoaringBitmap>,
+        exact_floats: bool,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> bool {
         let umask = self.universe_mask();
@@ -312,7 +289,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 continue;
             }
             let cand = running.as_ref().or(initial_candidates);
-            let matched = eval_pvovf1_sentinel_only_entry(entry, ovf, cand, umask);
+            let matched = eval_pvovf1_sentinel_only_entry(entry, ovf, cand, umask, exact_floats);
             if matched.is_empty() {
                 return false;
             }
@@ -611,7 +588,11 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             return true;
         };
         let hoisted_p3d = matches!(ctx.p3d_schedule, P3dPassSchedule::HoistBeforePass12);
-        if !plan.has_pass3_remaining_work(hoisted_p3d, ctx.biophys_evaluated_in_pass12) {
+        if !plan.has_pass3_remaining_work(
+            hoisted_p3d,
+            ctx.biophys_evaluated_in_pass12,
+            ctx.widen_floats,
+        ) {
             return true;
         }
         if let Some(cur) = running.as_mut() {
@@ -748,11 +729,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             } else {
                 &[]
             };
-        let float_boundary_specs = if ctx.widen_floats {
-            plan.float_boundary_specs.as_slice()
-        } else {
-            &[]
-        };
+        let float_boundary_specs = plan.float_boundary_specs.as_slice();
         let legacy_biophys_sentinels: &[OverflowPredEntry<'_>] =
             if plan.has_legacy_biophys_sentinels() {
                 &plan.overflow_entries
@@ -763,6 +740,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             mixed_pvovf1_entries,
             float_boundary_specs,
             legacy_biophys_sentinels,
+            refine_continuous_floats: ctx.widen_floats,
         };
         let has_core_pass3a_work = !rem_compiled_biophys.is_empty()
             || rem_termini_filter.is_active()
@@ -875,6 +853,7 @@ fn eval_pvovf1_sentinel_only_entry(
     ovf: &pvault_core::biophysics::BiophysOverflowView<'_>,
     cand: Option<&RoaringBitmap>,
     umask: Option<&RoaringBitmap>,
+    exact_floats: bool,
 ) -> RoaringBitmap {
     match &entry.kind {
         OverflowPredKind::Biophys { metric, pred, .. } => match metric {
@@ -893,7 +872,12 @@ fn eval_pvovf1_sentinel_only_entry(
             BiophysicsMetric::Uv280Extinction => {
                 let (ids, vals) = ovf.a280_x100_entries();
                 scan_ovf_pairs(ids, vals, cand, umask, |v| {
-                    pred.matches_f32(f32::from(v) / 100.0)
+                    let val_f = f32::from(v) / 100.0;
+                    if exact_floats {
+                        pred.cell_overlap(val_f - 0.0051, val_f + 0.0051).0
+                    } else {
+                        pred.matches_f32(val_f)
+                    }
                 })
             }
             BiophysicsMetric::NetChargePh74 => {
@@ -904,7 +888,11 @@ fn eval_pvovf1_sentinel_only_entry(
                         reason = "|charge_x10| <= 660_000 < 2^24 is exactly representable in f32"
                     )]
                     let val_f = (v as f32) / 10.0;
-                    pred.matches_f32(val_f)
+                    if exact_floats {
+                        pred.cell_overlap(val_f - 0.0501, val_f + 0.0501).0
+                    } else {
+                        pred.matches_f32(val_f)
+                    }
                 })
             }
             BiophysicsMetric::MolecularWeightDa => {
@@ -990,6 +978,7 @@ fn refine_single_mixed_pvovf1_biophys(
     metric: BiophysicsMetric,
     pred: &crate::dsl::ast::NumericPredicate<f32>,
     charge_side: ChargeSentinelSide,
+    exact_floats: bool,
 ) -> bool {
     match metric {
         BiophysicsMetric::CysCount => {
@@ -1033,7 +1022,14 @@ fn refine_single_mixed_pvovf1_biophys(
                 ids,
                 vals,
                 |id| col.get(id as usize).copied() == Some(u8::MAX),
-                |v| pred.matches_f32(f32::from(v) / 100.0),
+                |v| {
+                    let val_f = f32::from(v) / 100.0;
+                    if exact_floats {
+                        pred.cell_overlap(val_f - 0.0051, val_f + 0.0051).0
+                    } else {
+                        pred.matches_f32(val_f)
+                    }
+                },
             )
         }
         BiophysicsMetric::NetChargePh74 => {
@@ -1053,7 +1049,11 @@ fn refine_single_mixed_pvovf1_biophys(
                         reason = "|charge_x10| <= 660_000 < 2^24 is exactly representable in f32"
                     )]
                     let val_f = (v as f32) / 10.0;
-                    pred.matches_f32(val_f)
+                    if exact_floats {
+                        pred.cell_overlap(val_f - 0.0501, val_f + 0.0501).0
+                    } else {
+                        pred.matches_f32(val_f)
+                    }
                 },
             )
         }
@@ -1067,6 +1067,7 @@ pub(super) fn refine_mixed_pvovf1_bitmap(
     running: &mut RoaringBitmap,
     soa: &SoaBiophysView<'_>,
     entries: &[OverflowPredEntry<'_>],
+    exact_floats: bool,
     precomputed_cluster_count: &mut Option<u64>,
 ) -> bool {
     let Some(ovf) = soa.overflow() else {
@@ -1082,9 +1083,15 @@ pub(super) fn refine_mixed_pvovf1_bitmap(
                 metric,
                 pred,
                 charge_side,
-            } => {
-                refine_single_mixed_pvovf1_biophys(running, soa, &ovf, *metric, pred, *charge_side)
-            }
+            } => refine_single_mixed_pvovf1_biophys(
+                running,
+                soa,
+                &ovf,
+                *metric,
+                pred,
+                *charge_side,
+                exact_floats,
+            ),
             OverflowPredKind::TmHelices(np) => {
                 let col = soa.column(BiophysicsColumnId::Topology);
                 let (ids, vals) = ovf.tm_helices_entries();

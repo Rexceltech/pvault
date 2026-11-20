@@ -213,7 +213,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &soluble_core_crop,
                 centroid_residues,
             );
-        bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
+        bio.longest_idr = soluble_core_crop.max_idr_span_len();
 
         let target_core_bounds = cleavage_profile.target_core_span;
         let mut motifs = partition_and_merge_chain_motifs(

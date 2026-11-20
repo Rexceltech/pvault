@@ -14,7 +14,8 @@ use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
 use pvault_ingest::a3m_ingest::IngestFormat;
 use pvault_query::colabfold::ParalogPairingStrategy;
-use pvault_query::reader::{ClusterSelector, MsaHeaderFormat};
+use pvault_query::dsl::FilterFloatPrecision;
+use pvault_query::reader::{ClusterSelector, MsaHeaderFormat, PrositeScanMode};
 use pvault_storage::config::{CliResourceOverrides, PvaultResourceConfig};
 use pvault_storage::metadata::HeaderPageCodec;
 use pvault_storage::runtime::{init_rayon_pool, verify_host_cpu_features};
@@ -103,6 +104,46 @@ impl From<CliMsaHeaderFormat> for MsaHeaderFormat {
         match f {
             CliMsaHeaderFormat::SeqId => Self::OrdinalSeqId,
             CliMsaHeaderFormat::Accession => Self::Accession,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliFloatPrecision {
+    /// Evaluate and sort the 7 continuous biophysical float columns on their stored 8-bit grid (0 `.pvpack` decodes).
+    #[default]
+    #[value(name = "quantized")]
+    Quantized,
+    /// Exact `.pvpack` boundary-bin refinement and adjacent-bin tie-band `f32` sorting (bounded by `QueryBudgetScope`).
+    #[value(name = "exact")]
+    Exact,
+}
+
+impl From<CliFloatPrecision> for FilterFloatPrecision {
+    fn from(p: CliFloatPrecision) -> Self {
+        match p {
+            CliFloatPrecision::Quantized => Self::Quantized,
+            CliFloatPrecision::Exact => Self::Exact,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliPrositeScanMode {
+    /// Scan cluster centroids and all cluster members (exact sequence-level hits; default).
+    #[default]
+    #[value(name = "deep")]
+    Deep,
+    /// Scan cluster centroids only (strictly matching centroid sequences without cluster expansion).
+    #[value(name = "centroid_fast", alias = "centroid-fast")]
+    CentroidFast,
+}
+
+impl From<CliPrositeScanMode> for PrositeScanMode {
+    fn from(m: CliPrositeScanMode) -> Self {
+        match m {
+            CliPrositeScanMode::Deep => Self::DeepClusterMembers,
+            CliPrositeScanMode::CentroidFast => Self::CentroidFast,
         }
     }
 }
@@ -657,11 +698,14 @@ pub(crate) struct FilterArgs {
     /// Print the optimizer and physical execution plan (`EXPLAIN`) as JSON without scanning
     #[arg(long)]
     pub(crate) explain: bool,
+    /// Continuous-float evaluation & sort precision (`quantized` [default, zero-decode] or `exact` [`.pvpack`-verified])
+    #[arg(long, value_enum, ignore_case = true, default_value_t = CliFloatPrecision::Quantized)]
+    pub(crate) float_precision: CliFloatPrecision,
 }
 
 #[derive(Args, Debug)]
 pub(crate) struct QueryArgs {
-    /// Declarative query statement (`FROM <vault|structures> [UNION <v2>] [WHERE ...] [ORDER BY ...] [LIMIT N] [OFFSET M] [SELECT ...]`)
+    /// Declarative query statement (`FROM <vault|structures> [UNION <v2>] [WHERE ...] [ORDER BY ...] [LIMIT N] [OFFSET M] [PRECISION QUANTIZED|EXACT] [SELECT ...]`)
     pub(crate) statement: String,
     /// Path(s) to `.pvault` file(s) mapped by filename stem (accepts comma-separated paths or repeated `--vault`)
     #[arg(short, long, value_delimiter = ',')]
@@ -675,6 +719,9 @@ pub(crate) struct QueryArgs {
     /// Print the zero-scan `EXPLAIN` query plan JSON without scanning
     #[arg(long)]
     pub(crate) explain: bool,
+    /// Override continuous-float evaluation & sort precision (`quantized` or `exact`; overrides any `PRECISION` clause)
+    #[arg(long, value_enum, ignore_case = true)]
+    pub(crate) float_precision: Option<CliFloatPrecision>,
     /// Optional output file path (writes to stdout if omitted)
     #[arg(short, long)]
     pub(crate) output: Option<PathBuf>,
@@ -777,9 +824,9 @@ pub(crate) struct SearchArgs {
     pub(crate) max_eval: Option<f64>,
     #[command(flatten)]
     pub(crate) scoring: SearchScoringArgs,
-    /// Deep member-verified PROSITE motif scan across cluster members
-    #[arg(long)]
-    pub(crate) deep_members: bool,
+    /// PROSITE motif scan mode (`deep` [default: exact cluster member scan] or `centroid_fast` [strict centroid-only])
+    #[arg(long, value_enum, ignore_case = true, default_value_t = CliPrositeScanMode::Deep)]
+    pub(crate) prosite_scan_mode: CliPrositeScanMode,
     /// Optional SQL-style 4-tier `WHERE` pre-filter expression (e.g. `"tax_id = 9606 AND family = 'PF00001' AND description ~= 'kinase'"`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
