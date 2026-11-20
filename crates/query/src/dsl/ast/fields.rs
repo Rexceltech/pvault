@@ -33,7 +33,7 @@ pub enum EvalCostTier {
 
 const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
 
-/// Closed 66-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
+/// Closed 67-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
 /// via niche optimization, `INV-DSL-CANONICAL-FIELDS-1`).
 ///
 /// Every filterable field in the `WHERE` Mini-DSL has exactly one canonical `snake_case` identifier
@@ -42,7 +42,7 @@ const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CanonicalFilterField {
-    // Tier 0: Index & Metadata Bitmaps (17 fields)
+    // Tier 0: Index & Metadata Bitmaps (18 fields)
     TaxId = 1,
     Clade = 2,
     Species = 3,
@@ -56,6 +56,7 @@ pub enum CanonicalFilterField {
     Pe = 11,
     Reviewed = 12,
     Has3d = 13,
+    ChainCount = 67,
     Tier = 14,
     Arch = 15,
     Ec = 56,
@@ -118,8 +119,8 @@ pub enum CanonicalFilterField {
 const _: () = assert!(core::mem::size_of::<Option<CanonicalFilterField>>() == 1);
 
 impl CanonicalFilterField {
-    /// Complete ordered list of all 66 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
-    pub const ALL: &'static [Self; 66] = &[
+    /// Complete ordered list of all 67 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
+    pub const ALL: &'static [Self; 67] = &[
         Self::TaxId,
         Self::Clade,
         Self::Species,
@@ -133,6 +134,7 @@ impl CanonicalFilterField {
         Self::Pe,
         Self::Reviewed,
         Self::Has3d,
+        Self::ChainCount,
         Self::Tier,
         Self::Arch,
         Self::Ec,
@@ -206,6 +208,7 @@ impl CanonicalFilterField {
             Self::Pe => "pe",
             Self::Reviewed => "reviewed",
             Self::Has3d => "has_3d",
+            Self::ChainCount => "chain_count",
             Self::Tier => "tier",
             Self::Arch => "arch",
             Self::Ec => "ec",
@@ -280,6 +283,7 @@ impl CanonicalFilterField {
             | Self::Pe
             | Self::Reviewed
             | Self::Has3d
+            | Self::ChainCount
             | Self::Tier
             | Self::Arch
             | Self::Ec
@@ -352,6 +356,7 @@ impl CanonicalFilterField {
             "pe" => Some(Self::Pe),
             "reviewed" => Some(Self::Reviewed),
             "has_3d" => Some(Self::Has3d),
+            "chain_count" => Some(Self::ChainCount),
             "tier" => Some(Self::Tier),
             "arch" => Some(Self::Arch),
             "ec" => Some(Self::Ec),
@@ -408,6 +413,63 @@ impl CanonicalFilterField {
             _ => None,
         }
     }
+
+    /// Returns `true` iff this field is valid inside a `chain(...)` `.p3d` subquery scope
+    /// (`INV-DSL-SCOPE-STATIC-1`): the 16 native `.p3d` fields plus the 28 chain-native `.p3d.p1d`
+    /// 1D biophysical/sequence/terminus/motif fields (`44` allowed, `23` vault/cluster/curation fields rejected).
+    #[inline]
+    #[must_use]
+    pub const fn is_chain_scope_allowed(self) -> bool {
+        matches!(
+            self,
+            // 16 Tier-3B .p3d structural fields
+            Self::Source
+                | Self::Resolution
+                | Self::Plddt
+                | Self::MinPlddt
+                | Self::BFactor
+                | Self::MaxBFactor
+                | Self::Cofactor
+                | Self::Conformations
+                | Self::HelixPct
+                | Self::SheetPct
+                | Self::CoilPct
+                | Self::Motif3di
+                | Self::HingeResidues
+                | Self::HingeRmsd
+                | Self::Triad
+                | Self::License
+                // 28 chain-native 1D .p3d.p1d fields
+                | Self::Accession
+                | Self::Len
+                | Self::Motif
+                | Self::Pi
+                | Self::Charge
+                | Self::Gravy
+                | Self::Cys
+                | Self::CysPct
+                | Self::AromaticPct
+                | Self::TrpTyr
+                | Self::SeqEntropy
+                | Self::Mw
+                | Self::AliphaticIndex
+                | Self::Pro
+                | Self::ProPct
+                | Self::A280
+                | Self::Fcr
+                | Self::MaxHydro19
+                | Self::TmHelices
+                | Self::HasSignalPeptide
+                | Self::CoiledCoils
+                | Self::LongestIdr
+                | Self::HasIntactNTerm
+                | Self::HasIntactCTerm
+                | Self::NTermGravy
+                | Self::CTermGravy
+                | Self::NTermCharge
+                | Self::CTermCharge
+        )
+    }
 }
 
 impl fmt::Display for CanonicalFilterField {
@@ -427,6 +489,11 @@ pub enum StringMatchPredicate {
     /// Case-insensitive prefix match (`^=` or `LIKE 'PF00001%'`).
     Prefix {
         prefix: String,
+        polarity: PredicatePolarity,
+    },
+    /// Case-insensitive suffix match (`ENDS_WITH` or `LIKE '%ase'`).
+    Suffix {
+        suffix: String,
         polarity: PredicatePolarity,
     },
     /// Case-insensitive substring match (`~=` / `CONTAINS` / `LIKE '%HUMAN%'`).
@@ -475,6 +542,16 @@ impl StringMatchPredicate {
                 },
                 true,
             ),
+            Self::Suffix {
+                suffix,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::Suffix {
+                    suffix: suffix.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
             Self::Contains {
                 needle,
                 polarity: PredicatePolarity::Negated,
@@ -516,6 +593,10 @@ impl StringMatchPredicate {
                 prefix: pat,
                 polarity: PredicatePolarity::Positive,
             }
+            | Self::Suffix {
+                suffix: pat,
+                polarity: PredicatePolarity::Positive,
+            }
             | Self::Contains {
                 needle: pat,
                 polarity: PredicatePolarity::Positive,
@@ -545,8 +626,17 @@ impl StringMatchPredicate {
                 polarity.apply(candidate.eq_ignore_ascii_case(pattern))
             }
             Self::Prefix { prefix, polarity } => {
-                let hit = candidate.len() >= prefix.len()
-                    && candidate[..prefix.len()].eq_ignore_ascii_case(prefix);
+                let c_bytes = candidate.as_bytes();
+                let p_bytes = prefix.as_bytes();
+                let hit = c_bytes.len() >= p_bytes.len()
+                    && c_bytes[..p_bytes.len()].eq_ignore_ascii_case(p_bytes);
+                polarity.apply(hit)
+            }
+            Self::Suffix { suffix, polarity } => {
+                let c_bytes = candidate.as_bytes();
+                let s_bytes = suffix.as_bytes();
+                let hit = c_bytes.len() >= s_bytes.len()
+                    && c_bytes[c_bytes.len() - s_bytes.len()..].eq_ignore_ascii_case(s_bytes);
                 polarity.apply(hit)
             }
             Self::Contains { needle, polarity } => {
@@ -585,6 +675,10 @@ impl StringMatchPredicate {
             },
             Self::Prefix { prefix, polarity } => Self::Prefix {
                 prefix: prefix.clone(),
+                polarity: polarity.invert(),
+            },
+            Self::Suffix { suffix, polarity } => Self::Suffix {
+                suffix: suffix.clone(),
                 polarity: polarity.invert(),
             },
             Self::Contains { needle, polarity } => Self::Contains {
@@ -996,6 +1090,7 @@ pub enum FieldPredicate {
     Pe(NumericPredicate<u8>),
     Reviewed(bool),
     Has3d(ConformationFilter),
+    ChainCount(NumericPredicate<u32>),
     Tier {
         tiers: Vec<PfamTier>,
         polarity: PredicatePolarity,
@@ -1086,6 +1181,7 @@ impl FieldPredicate {
             | Self::Pe(_)
             | Self::Reviewed(_)
             | Self::Has3d(_)
+            | Self::ChainCount(_)
             | Self::Tier { .. }
             | Self::Description(_)
             | Self::DescriptionFused(_)
@@ -1169,6 +1265,7 @@ impl FieldPredicate {
                 };
                 Some(Self::Has3d(inv))
             }
+            Self::ChainCount(np) => Some(Self::ChainCount(np.invert_ord())),
             Self::Species(sp) => Some(Self::Species(sp.invert())),
             Self::FamilyName(sp) => Some(Self::FamilyName(sp.invert())),
             Self::Accession(sp) => Some(Self::Accession(sp.invert())),

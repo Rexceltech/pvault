@@ -47,9 +47,9 @@ pub use self::evaluator::*;
 /// Canonical alias for a compiled PROSITE / ELM / 3Di motif automaton (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 pub type CompiledPrositePattern = PrositePattern;
 use self::parser::{
-    branch_terminal_lower_bounds, compute_branch_composition_bounds,
+    MotifAlphabetMode, branch_terminal_lower_bounds, compute_branch_composition_bounds,
     compute_branch_electrostatic_bounds, detect_motif_dialect, expand_motif_alternations,
-    parse_3di_class, parse_sequence_branch_tokens, parse_token_repetition,
+    parse_3di_branch_tokens, parse_sequence_branch_tokens,
 };
 use self::shift_or::{MultiBranchShiftOr, ShiftOrAutomaton};
 

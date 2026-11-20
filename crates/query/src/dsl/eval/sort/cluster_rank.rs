@@ -43,6 +43,7 @@ pub(super) const fn member_similarity_for_sort(
         FilterSortOrder::PctIdDesc => Some((MemberSimilarityField::PctId, SortDirection::Desc)),
         FilterSortOrder::PctIdAsc => Some((MemberSimilarityField::PctId, SortDirection::Asc)),
         FilterSortOrder::CovDesc => Some((MemberSimilarityField::Coverage, SortDirection::Desc)),
+        FilterSortOrder::CovAsc => Some((MemberSimilarityField::Coverage, SortDirection::Asc)),
         _ => None,
     }
 }
@@ -548,5 +549,43 @@ pub(super) fn collect_cluster_size_asc_selector(
         }
     }
 
+    sel
+}
+
+/// Top-$K$ selector for `CentroidLenAsc` / `CentroidLenDesc` using `ClusterDir::centroid_len` for
+/// multi-member Range A clusters and `seq_lens[raw_id]` for Range B singletons.
+pub(super) fn collect_centroid_len_selector(
+    view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
+    bitmap: &RoaringBitmap,
+    dir: SortDirection,
+    k: usize,
+) -> TopKU64Selector {
+    let mut sel = TopKU64Selector::with_capacity(k);
+    if k == 0 || bitmap.is_empty() {
+        return sel;
+    }
+    let num_seqs = view.header().num_seqs;
+    let multi_end = view.header().multi_member_seq_end.min(num_seqs);
+    let seq_lens = view.seq_lens();
+    let seq_lens_len = seq_lens.len();
+    let mut cluster_cursor = 0usize;
+
+    for raw_id in bitmap {
+        if u64::from(raw_id) >= num_seqs || (raw_id as usize) >= seq_lens_len {
+            break;
+        }
+        let clen = if u64::from(raw_id) < multi_end {
+            resolve_multi_cluster_from(view, stride_first_seq, raw_id, &mut cluster_cursor)
+                .map_or(seq_lens[raw_id as usize], |(_, m)| m.centroid_len)
+        } else {
+            seq_lens[raw_id as usize]
+        };
+        let primary = match dir {
+            SortDirection::Asc => u32::from(clen),
+            SortDirection::Desc => !u32::from(clen),
+        };
+        sel.push(primary, raw_id);
+    }
     sel
 }

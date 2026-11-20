@@ -834,6 +834,53 @@ impl ChainPassBitset {
         }
     }
 
+    fn eval_single_branch_3di_syncmer_words(
+        syncmer_idx: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
+        branch: &pvault_core::prosite::PrositeBranch,
+        num_chains: usize,
+        word_len: usize,
+        scratch: &mut Vec<u64>,
+    ) -> Option<Vec<u64>> {
+        match branch.syncmer_plan() {
+            pvault_core::prosite::BranchSyncmerPlan::None => None,
+            pvault_core::prosite::BranchSyncmerPlan::Conjunctive(anchors) => {
+                let mut branch_mask: Option<Vec<u64>> = None;
+                for &anchor in anchors {
+                    let words = syncmer_idx.bucket_words(anchor);
+                    if words.is_empty() {
+                        return Some(Vec::new());
+                    }
+                    if scratch.is_empty() {
+                        scratch.resize(word_len, 0u64);
+                    } else {
+                        scratch.fill(0u64);
+                    }
+                    Self::or_syncmer_bucket_into_words(words, num_chains, scratch);
+                    if !Self::intersect_bitset_words(&mut branch_mask, scratch) {
+                        return Some(Vec::new());
+                    }
+                }
+                branch_mask
+            }
+            pvault_core::prosite::BranchSyncmerPlan::Disjunctive(anchors) => {
+                let mut branch_words = vec![0u64; word_len];
+                let mut any = false;
+                for &anchor in anchors {
+                    let words = syncmer_idx.bucket_words(anchor);
+                    if !words.is_empty() {
+                        Self::or_syncmer_bucket_into_words(words, num_chains, &mut branch_words);
+                        any = true;
+                    }
+                }
+                if any {
+                    Some(branch_words)
+                } else {
+                    Some(Vec::new())
+                }
+            }
+        }
+    }
+
     fn intersect_3di_syncmer_index_word_mask(
         syncmer_idx: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
         split: &P3dPredicateSplit<'_>,
@@ -846,60 +893,48 @@ impl ChainPassBitset {
             CofactorWordMask::Unconstrained => None,
             CofactorWordMask::Active(m) => Some(m),
         };
-        let mut anchor_words = Vec::new();
-        for &pred in &split.cold_ss_preds {
+        let mut scratch = Vec::new();
+        let mut union_words = Vec::new();
+        'pred_loop: for &pred in &split.cold_ss_preds {
             if let FieldPredicate::Structure3diMotif {
                 pattern,
                 polarity: PredicatePolarity::Positive,
                 ..
             } = pred
             {
-                let Some(branch) = pattern.branches().first() else {
+                // Multi-branch soundness (`INV-3DI-MOTIF-ALPHABET-AND-BRANCH-PARITY-1`):
+                // bypass syncmer pruning unless every alternation branch has a syncmer plan.
+                if !pattern.has_all_branches_syncmer_plan() {
                     continue;
-                };
-                match branch.syncmer_plan() {
-                    pvault_core::prosite::BranchSyncmerPlan::None => {}
-                    pvault_core::prosite::BranchSyncmerPlan::Conjunctive(anchors) => {
-                        for &anchor in anchors {
-                            let words = syncmer_idx.bucket_words(anchor);
-                            if words.is_empty() {
-                                return CofactorWordMask::Empty;
-                            }
-                            if anchor_words.is_empty() {
-                                anchor_words.resize(word_len, 0u64);
-                            } else {
-                                anchor_words.fill(0u64);
-                            }
-                            Self::or_syncmer_bucket_into_words(
-                                words,
-                                num_chains,
-                                &mut anchor_words,
-                            );
-                            if !Self::intersect_bitset_words(&mut active_mask, &mut anchor_words) {
-                                return CofactorWordMask::Empty;
-                            }
+                }
+                if union_words.is_empty() {
+                    union_words.resize(word_len, 0u64);
+                } else {
+                    union_words.fill(0u64);
+                }
+                let mut any_branch_hit = false;
+                for branch in pattern.branches() {
+                    let Some(branch_mask) = Self::eval_single_branch_3di_syncmer_words(
+                        syncmer_idx,
+                        branch,
+                        num_chains,
+                        word_len,
+                        &mut scratch,
+                    ) else {
+                        continue 'pred_loop;
+                    };
+                    if !branch_mask.is_empty() {
+                        for (dst, &src) in union_words.iter_mut().zip(branch_mask.iter()) {
+                            *dst |= src;
                         }
+                        any_branch_hit = true;
                     }
-                    pvault_core::prosite::BranchSyncmerPlan::Disjunctive(anchors) => {
-                        if anchor_words.is_empty() {
-                            anchor_words.resize(word_len, 0u64);
-                        } else {
-                            anchor_words.fill(0u64);
-                        }
-                        for &anchor in anchors {
-                            let words = syncmer_idx.bucket_words(anchor);
-                            if !words.is_empty() {
-                                Self::or_syncmer_bucket_into_words(
-                                    words,
-                                    num_chains,
-                                    &mut anchor_words,
-                                );
-                            }
-                        }
-                        if !Self::intersect_bitset_words(&mut active_mask, &mut anchor_words) {
-                            return CofactorWordMask::Empty;
-                        }
-                    }
+                }
+                if !any_branch_hit {
+                    return CofactorWordMask::Empty;
+                }
+                if !Self::intersect_bitset_words(&mut active_mask, &mut union_words) {
+                    return CofactorWordMask::Empty;
                 }
             }
         }

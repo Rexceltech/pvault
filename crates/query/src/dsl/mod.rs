@@ -33,6 +33,7 @@ pub use explain::{
 pub use optimizer::{
     OptimizedFilterPlan, optimize_filter_expr, optimize_filter_expr_with_curated_sp,
 };
+pub use parser::{QueryFromTarget, QuerySelectSpec, QueryStatement};
 pub use presets::{
     QueryPresetCategory, QueryPresetDto, QueryPresetEntry, SCIENTIFIC_QUERY_PLAYBOOK,
     resolve_query_preset, search_query_presets, suggest_query_presets,

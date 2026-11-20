@@ -95,7 +95,7 @@ fn test_dsl_parser_all_canonical_fields() {
         "pro_pct >= 8.0",
         "pro_pct <= 12.5",
         "a280 >= 1.0",
-        "fcr <= 25.0",
+        "fcr <= 0.25",
         "max_hydro_19 >= 1.6",
         "tm_helices = 0",
         "tm_helices >= 2",
@@ -287,4 +287,534 @@ fn test_biophysics_and_motif_predicates() {
             ..
         })
     ));
+}
+
+#[test]
+fn test_utf8_safe_string_matching_and_lexer_errors() {
+    // P0-1: Prefix / Suffix / Contains / Exact must never panic on multi-byte UTF-8 inputs.
+    let prefix = StringMatchPredicate::Prefix {
+        prefix: "abc".to_owned(),
+        polarity: PredicatePolarity::Positive,
+    };
+    assert!(!prefix.matches_str("éa"));
+    assert!(!prefix.matches_str("αβ"));
+    assert!(prefix.matches_str("ABCdef"));
+
+    let suffix = StringMatchPredicate::Suffix {
+        suffix: "ase".to_owned(),
+        polarity: PredicatePolarity::Positive,
+    };
+    assert!(!suffix.matches_str("éa"));
+    assert!(!suffix.matches_str("αβ"));
+    assert!(suffix.matches_str("kinASE"));
+    assert!(suffix.matches_str("αβase"));
+
+    let neg_suffix = StringMatchPredicate::Suffix {
+        suffix: "ase".to_owned(),
+        polarity: PredicatePolarity::Negated,
+    };
+    assert!(neg_suffix.matches_str("éa"));
+    assert!(!neg_suffix.matches_str("kinase"));
+
+    // Multi-byte UTF-8 unexpected character in lexer reports the actual Unicode scalar cleanly.
+    let err = FilterExpr::parse("tax_id = 9606 § len > 10")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains('§'),
+        "expected Unicode char '§' in lexer error: {err}"
+    );
+}
+
+#[test]
+fn test_abs_all_six_operators_and_out_of_domain_clamping() {
+    // 1. Float <=, <, >=, >, =, != and negative/zero tolerances
+    assert_eq!(
+        FilterExpr::parse("ABS(gravy - 0.0) <= -0.5").unwrap(),
+        FilterExpr::Empty
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(gravy - 0.0) < 0.0").unwrap(),
+        FilterExpr::Empty
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(gravy - 0.0) >= 0.0").unwrap(),
+        FilterExpr::All
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(gravy - 0.0) > -1.0").unwrap(),
+        FilterExpr::All
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(gravy - 0.0) = -1.0").unwrap(),
+        FilterExpr::Empty
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(gravy - 0.0) != -1.0").unwrap(),
+        FilterExpr::All
+    );
+    assert!(matches!(
+        FilterExpr::parse("ABS(pi - 7.0) < 0.5").unwrap(),
+        FilterExpr::And(children) if children.len() == 2
+    ));
+    assert!(matches!(
+        FilterExpr::parse("ABS(pi - 7.0) = 0.5").unwrap(),
+        FilterExpr::Or(children) if children.len() == 2
+    ));
+    assert!(matches!(
+        FilterExpr::parse("ABS(pi - 7.0) != 0.5").unwrap(),
+        FilterExpr::And(children) if children.len() == 2
+    ));
+    assert!(matches!(
+        FilterExpr::parse("ABS(pi - 7.0) = 0.0").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Biophysics1d {
+            metric: BiophysicsMetric::IsoelectricPoint,
+            pred: NumericPredicate::Compare { op: CompOp::Eq, .. },
+        })
+    ));
+
+    // 2. Integer strict open intervals, non-integer endpoints, and empty open intervals
+    assert_eq!(
+        FilterExpr::parse("ABS(len - 100) < 2").unwrap(),
+        FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::Between {
+            min: 99,
+            max: 101,
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(len - 100) < 1").unwrap(),
+        FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::Between {
+            min: 100,
+            max: 100,
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(len - 100.5) > 0.2").unwrap(),
+        FilterExpr::All
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(len - 100.5) = 0.2").unwrap(),
+        FilterExpr::Empty
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(len - 100.5) != 0.2").unwrap(),
+        FilterExpr::All
+    );
+
+    // 3. Out-of-domain clamping NEVER collapses onto domain endpoints
+    assert_eq!(
+        FilterExpr::parse("ABS(pi - 20.0) <= 1.0").unwrap(),
+        FilterExpr::Empty
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(pi - -5.0) <= 1.0").unwrap(),
+        FilterExpr::Empty
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(pi - 20.0) > 1.0").unwrap(),
+        FilterExpr::All
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(len - 100000) <= 50").unwrap(),
+        FilterExpr::Empty
+    );
+
+    // 4. Overflow rejected and spacing around '-' works
+    assert!(FilterExpr::parse("ABS(gravy - 3e38) <= 3e38").is_err());
+    assert!(FilterExpr::parse("ABS(pi- 7.4) <= 0.5").is_ok());
+    assert!(FilterExpr::parse("ABS(charge--5.0) <= 1.0").is_ok());
+}
+
+#[test]
+fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
+    // Non-total .p3d metrics preserve modality gating instead of folding to FilterExpr::All.
+    assert_eq!(
+        FilterExpr::parse("ABS(helix_pct - 50) >= 0").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+    );
+    assert!(matches!(
+        FilterExpr::parse("ABS(plddt - 50) >= 0").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Structure3dMetric::Plddt,
+            ..
+        })
+    ));
+    assert!(matches!(
+        FilterExpr::parse("ABS(b_factor - 20) >= 0").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Structure3dMetric::BFactor,
+            ..
+        })
+    ));
+    // Terminal biophysics preserves intact terminus check.
+    assert_eq!(
+        FilterExpr::parse("ABS(n_term_gravy(20) - 0) >= 0").unwrap(),
+        FilterExpr::Pred(FieldPredicate::HasIntactNTerm(true))
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(c_term_charge(16) - 0) >= 0").unwrap(),
+        FilterExpr::Pred(FieldPredicate::HasIntactCTerm(true))
+    );
+    // `pe` is partial (1..=5); tautology preserves `pe BETWEEN 1 AND 5`.
+    assert_eq!(
+        FilterExpr::parse("ABS(pe - 3) >= 0").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Pe(NumericPredicate::Between {
+            min: 1,
+            max: 5,
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    // Inside `chain(...)`, `ABS(helix_pct - 50) >= 0` must NOT synthesize `Has3d` (which is forbidden in chain scope).
+    assert_eq!(
+        FilterExpr::parse("chain(ABS(helix_pct - 50) >= 0)").unwrap(),
+        FilterExpr::Chain(Box::new(FilterExpr::All))
+    );
+    // Optimizer rewrites `Chain(All)` to `Has3d(With3dEnsemble)` at root, NOT `All`!
+    let opt = optimize_filter_expr(&FilterExpr::Chain(Box::new(FilterExpr::All)));
+    assert_eq!(
+        opt.expr,
+        FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+    );
+}
+
+#[test]
+fn test_arch_in_ec_wildcards_and_like_classification() {
+    // P0-7: arch IN / NOT IN expands to Or / And of DomainArch predicates
+    let arch_in = FilterExpr::parse("arch IN ('SH2~SH3', 'PF00069->PF07714')").unwrap();
+    let FilterExpr::Or(items) = arch_in else {
+        panic!("expected Or for arch IN");
+    };
+    assert_eq!(items.len(), 2);
+    assert!(matches!(
+        items[0],
+        FilterExpr::Pred(FieldPredicate::DomainArch(ref p))
+            if p.polarity == PredicatePolarity::Positive && p.steps.len() == 2
+    ));
+
+    let arch_not_in = FilterExpr::parse("arch NOT IN ('SH2~SH3', 'Pkinase')").unwrap();
+    let FilterExpr::And(neg_items) = arch_not_in else {
+        panic!("expected And for arch NOT IN");
+    };
+    assert_eq!(neg_items.len(), 2);
+    assert!(matches!(
+        neg_items[0],
+        FilterExpr::Pred(FieldPredicate::DomainArch(ref p))
+            if p.polarity == PredicatePolarity::Negated
+    ));
+
+    // P1-4 / P1-5: ec = '2.*.*' and LIKE / ILIKE / ENDS_WITH / bare wildcard folding
+    assert_eq!(
+        FilterExpr::parse("ec = '2.*.*'").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Ec(StringMatchPredicate::Exact {
+            pattern: "2.*.*".to_owned(),
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    assert_eq!(
+        FilterExpr::parse("ec = 2.4.*").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Ec(StringMatchPredicate::Exact {
+            pattern: "2.4.*".to_owned(),
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    assert_eq!(
+        FilterExpr::parse("gene LIKE 'TP53'").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Gene(StringMatchPredicate::Exact {
+            pattern: "TP53".to_owned(),
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    assert_eq!(
+        FilterExpr::parse("description ILIKE '%ase'").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Description(StringMatchPredicate::Suffix {
+            suffix: "ase".to_owned(),
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    assert_eq!(
+        FilterExpr::parse("description ENDS_WITH 'kinase'").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Description(StringMatchPredicate::Suffix {
+            suffix: "kinase".to_owned(),
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    assert_eq!(
+        FilterExpr::parse("accession LIKE 'P00%'").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Accession(StringMatchPredicate::Prefix {
+            prefix: "P00".to_owned(),
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    assert_eq!(
+        FilterExpr::parse("description LIKE '%kinase%'").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Description(
+            StringMatchPredicate::Contains {
+                needle: "kinase".to_owned(),
+                polarity: PredicatePolarity::Positive,
+            }
+        ))
+    );
+    assert_eq!(
+        FilterExpr::parse("description LIKE '%'").unwrap(),
+        FilterExpr::All
+    );
+    assert_eq!(
+        FilterExpr::parse("description NOT LIKE '*'").unwrap(),
+        FilterExpr::Empty
+    );
+    assert!(FilterExpr::parse("accession LIKE 'P0*33'").is_err());
+    assert!(FilterExpr::parse("description LIKE 'tyrosine%kinase'").is_err());
+}
+
+#[test]
+fn test_lexer_unary_bang_depth_sci_notation_quotes_and_domain_validation() {
+    // P1-10: NOT and ! depth limits enforced cleanly
+    let deep_not = format!("{}tax_id = 9606", "NOT ".repeat(MAX_EXPR_DEPTH + 1));
+    assert!(FilterExpr::parse(&deep_not).is_err());
+    let deep_bang = format!("{}reviewed = true", "!".repeat(MAX_EXPR_DEPTH + 1));
+    assert!(FilterExpr::parse(&deep_bang).is_err());
+
+    // Unary ! and FALSE literal
+    assert_eq!(
+        FilterExpr::parse("!(tax_id = 9606)").unwrap(),
+        FilterExpr::Not(Box::new(FilterExpr::parse("tax_id = 9606").unwrap()))
+    );
+    assert_eq!(FilterExpr::parse("FALSE").unwrap(), FilterExpr::Empty);
+    assert_eq!(
+        FilterExpr::parse("!FALSE").unwrap(),
+        FilterExpr::Not(Box::new(FilterExpr::Empty))
+    );
+
+    // Scientific notation (signed & unsigned) without breaking PDB IDs like 1e23_A
+    assert!(FilterExpr::parse("gravy >= -1e-2 AND charge <= +1.5E+1 AND mw <= 5e4").is_ok());
+    assert_eq!(
+        FilterExpr::parse("accession = 1e23_A").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Accession(StringMatchPredicate::Exact {
+            pattern: "1e23_A".to_owned(),
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+
+    // Dotted bare identifiers & escaped quotes
+    assert_eq!(
+        FilterExpr::parse("accession = P00533.1 AND family = PF00001.21").unwrap(),
+        FilterExpr::And(vec![
+            FilterExpr::Pred(FieldPredicate::Accession(StringMatchPredicate::Exact {
+                pattern: "P00533.1".to_owned(),
+                polarity: PredicatePolarity::Positive,
+            })),
+            FilterExpr::Pred(FieldPredicate::FamilyName(StringMatchPredicate::Exact {
+                pattern: "PF00001.21".to_owned(),
+                polarity: PredicatePolarity::Positive,
+            })),
+        ])
+    );
+    assert_eq!(
+        FilterExpr::parse(r"description ~= '5\' nucleotidase'").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Description(
+            StringMatchPredicate::Contains {
+                needle: "5' nucleotidase".to_owned(),
+                polarity: PredicatePolarity::Positive,
+            }
+        ))
+    );
+    assert_eq!(
+        FilterExpr::parse("description ~= '5'' nucleotidase'").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Description(
+            StringMatchPredicate::Contains {
+                needle: "5' nucleotidase".to_owned(),
+                polarity: PredicatePolarity::Positive,
+            }
+        ))
+    );
+
+    // !~= on arch/motif/motif_3di/triad, location NOT CONTAINS, quoted numeric BETWEEN
+    assert!(FilterExpr::parse("arch !~= 'Pkinase'").is_ok());
+    assert!(FilterExpr::parse("motif !~= 'N-x-[ST]'").is_ok());
+    assert!(FilterExpr::parse("motif_3di !~= 'D-P-T'").is_ok());
+    assert!(FilterExpr::parse("triad !~= 'S-H:2.5..5.5, H-D:2.5..5.0'").is_ok());
+    assert!(FilterExpr::parse("location NOT CONTAINS 'Membrane'").is_ok());
+    assert!(FilterExpr::parse("len BETWEEN '100' AND '200'").is_ok());
+    assert!(FilterExpr::parse("motif NOT != 'N-x-[ST]'").is_err());
+
+    // Strict domain validation: fcr, conformations, clade
+    assert!(FilterExpr::parse("fcr <= 1.0 AND fcr >= 0.0").is_ok());
+    assert!(FilterExpr::parse("fcr <= 25.0").is_err());
+    assert!(FilterExpr::parse("fcr < -0.1").is_err());
+    assert!(FilterExpr::parse("conformations >= 2").is_ok());
+    assert!(FilterExpr::parse("conformations = -1").is_err());
+    assert!(FilterExpr::parse("conformations = 2.5").is_err());
+    assert!(FilterExpr::parse("clade = 0").is_err());
+    assert!(FilterExpr::parse("clade = -1").is_err());
+    assert!(FilterExpr::parse("clade = '0'").is_err());
+}
+
+#[test]
+fn test_chain_and_protein_scope_enforcement_and_existential_optimizer() {
+    // 67 canonical fields: 44 chain-allowed + 23 chain-rejected
+    let allowed_count = CanonicalFilterField::ALL
+        .iter()
+        .filter(|f| f.is_chain_scope_allowed())
+        .count();
+    let rejected_count = CanonicalFilterField::ALL.len() - allowed_count;
+    assert_eq!(CanonicalFilterField::ALL.len(), 67);
+    assert_eq!(allowed_count, 44);
+    assert_eq!(rejected_count, 23);
+
+    assert!(FilterExpr::parse("chain_count >= 2").is_ok());
+    assert!(
+        FilterExpr::parse(
+            "chain(plddt >= 85 AND len >= 100 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8')"
+        )
+        .is_ok()
+    );
+    assert!(
+        FilterExpr::parse("protein(reviewed = true AND family = 'PF00069' AND chain_count >= 2)")
+            .is_ok()
+    );
+
+    // Exhaustive rejection of all 23 vault-only fields inside `chain(...)`
+    for sample in [
+        "chain(tax_id = 9606)",
+        "chain(clade = 'Mammalia')",
+        "chain(species ~= 'HUMAN')",
+        "chain(family = 'PF00069')",
+        "chain(family_id = 0)",
+        "chain(cluster_id = 0)",
+        "chain(seq_id = 0)",
+        "chain(accession = 'P00533')",
+        "chain(gene = 'EGFR')",
+        "chain(description ~= 'kinase')",
+        "chain(pe <= 2)",
+        "chain(reviewed = true)",
+        "chain(has_3d = true)",
+        "chain(chain_count >= 2)",
+        "chain(tier = 'seed')",
+        "chain(arch ~= 'Pkinase')",
+        "chain(ec ^= '2.7.')",
+        "chain(location = 'Cytoplasm')",
+        "chain(cluster_size >= 10)",
+        "chain(centroid_len >= 100)",
+        "chain(conserved_pct >= 20)",
+        "chain(pct_id >= 50)",
+        "chain(cov >= 80)",
+        "chain(is_centroid = true)",
+    ] {
+        // Note: `accession` is allowed in chain scope (chain accession); skip it in rejected list check.
+        if sample.contains("accession =") {
+            assert!(
+                FilterExpr::parse(sample).is_ok(),
+                "expected accession to be allowed in chain(...)"
+            );
+        } else {
+            assert!(
+                FilterExpr::parse(sample).is_err(),
+                "expected vault-only clause '{sample}' to fail inside chain(...)"
+            );
+        }
+    }
+
+    // Forbidden combinators inside chain(...) and nested scopes
+    assert!(FilterExpr::parse("chain(chain(plddt >= 80))").is_err());
+    assert!(FilterExpr::parse("chain(protein(reviewed = true))").is_err());
+    assert!(FilterExpr::parse("protein(protein(reviewed = true))").is_err());
+    assert!(FilterExpr::parse("chain(@h_0001)").is_err());
+    assert!(FilterExpr::parse("chain(clusters_of(plddt >= 80))").is_err());
+    assert!(FilterExpr::parse("chain(@preset:zinc_3d_tetrahedral_site)").is_err());
+    assert!(FilterExpr::parse("chain(ABS(cluster_size - 10) <= 5)").is_err());
+
+    // Existential optimizer invariants:
+    // - `Chain(Empty)` -> `Empty`, `Protein(Empty)` -> `Empty`
+    // - `Protein(All)` MUST remain `Protein(All)` (NOT rewritten to `All`)
+    // - `NOT chain(P)` MUST NOT push NOT inside `chain(...)`
+    // - `chain(len >= 500) AND len <= 100` MUST NOT infer contradiction across chain/protein scopes!
+    assert_eq!(
+        optimize_filter_expr(&FilterExpr::Chain(Box::new(FilterExpr::Empty))).expr,
+        FilterExpr::Empty
+    );
+    assert_eq!(
+        optimize_filter_expr(&FilterExpr::Protein(Box::new(FilterExpr::Empty))).expr,
+        FilterExpr::Empty
+    );
+    assert_eq!(
+        optimize_filter_expr(&FilterExpr::Protein(Box::new(FilterExpr::All))).expr,
+        FilterExpr::Protein(Box::new(FilterExpr::All))
+    );
+    let not_chain = FilterExpr::parse("NOT chain(plddt >= 85)").unwrap();
+    let opt_not_chain = optimize_filter_expr(&not_chain).expr;
+    assert!(
+        matches!(opt_not_chain, FilterExpr::Not(inner) if matches!(*inner, FilterExpr::Chain(_)))
+    );
+
+    let cross_scope_len = FilterExpr::parse("chain(len >= 500) AND len <= 100").unwrap();
+    let opt_cross = optimize_filter_expr(&cross_scope_len);
+    assert!(
+        !opt_cross.short_circuited_empty,
+        "chain(len >= 500) must not leak length bounds into protein len <= 100"
+    );
+}
+
+#[test]
+fn test_query_statement_parser_and_sort_extensions() {
+    // 9 new FilterSortOrder variants + is_p3d_sort / first_p3d_sort
+    for (tok, expected_p3d) in [
+        ("plddt_desc", true),
+        ("resolution_asc", true),
+        ("hinge_rmsd_desc", true),
+        ("helix_pct_desc", true),
+        ("sheet_pct_desc", true),
+        ("cov_asc", false),
+        ("a280_asc", false),
+        ("centroid_len_asc", false),
+        ("centroid_len_desc", false),
+    ] {
+        let sort = FilterSortOrder::parse_str(tok).expect(tok);
+        assert_eq!(sort.is_p3d_sort(), expected_p3d, "is_p3d_sort({tok})");
+    }
+    let secondary_p3d = FilterSortChain::parse_str("gravy_asc,plddt_desc").unwrap();
+    assert_eq!(
+        secondary_p3d.first_p3d_sort(),
+        Some(FilterSortOrder::PlddtDesc)
+    );
+
+    // Canonical QueryStatement::parse matrix
+    let s1 = QueryStatement::parse(
+        "FROM sprot UNION pfam_a WHERE tax_id = 9606 ORDER BY gravy_asc, centroid_len_desc LIMIT 25 OFFSET 10 SELECT accession, biophysics, description;",
+    )
+    .unwrap();
+    assert_eq!(
+        s1.from,
+        QueryFromTarget::Vaults(vec!["sprot".to_owned(), "pfam_a".to_owned()])
+    );
+    assert_eq!(s1.limit, Some(25));
+    assert_eq!(s1.offset, Some(10));
+    assert_eq!(s1.projection, FilterRecordProjection::FULL);
+
+    let s2 = QueryStatement::parse(
+        "SELECT * FROM structures WHERE plddt >= 85 ORDER BY resolution_asc LIMIT 10",
+    )
+    .unwrap();
+    assert_eq!(s2.from, QueryFromTarget::Structures);
+    assert_eq!(s2.select, QuerySelectSpec::All);
+    assert_eq!(
+        s2.order_by.unwrap().first_p3d_sort(),
+        Some(FilterSortOrder::ResolutionAsc)
+    );
+
+    let s3 = QueryStatement::parse("FROM p3d WHERE source = 'pdb'").unwrap();
+    assert_eq!(s3.from, QueryFromTarget::Structures);
+
+    let s4 =
+        QueryStatement::parse("FROM sprot WHERE reviewed = true SELECT accession, len").unwrap();
+    assert_eq!(s4.projection, FilterRecordProjection::HOT_INDEX_ONLY);
+
+    // Rejected invalid QueryStatement forms
+    assert!(QueryStatement::parse("FROM sprot, pfam_a WHERE tax_id = 9606").is_err());
+    assert!(QueryStatement::parse("FROM structures UNION sprot WHERE plddt >= 80").is_err());
+    assert!(QueryStatement::parse("FROM sprot WHERE tax_id = 9606 WHERE len > 10").is_err());
+    assert!(QueryStatement::parse("FROM sprot LIMIT -5").is_err());
+    assert!(QueryStatement::parse("FROM sprot SELECT nonexistent_col").is_err());
+    assert!(QueryStatement::parse("FROM sprot ORDER BY gravy_asc, gravy_desc").is_err());
 }

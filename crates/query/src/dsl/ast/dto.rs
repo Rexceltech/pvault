@@ -272,6 +272,10 @@ pub struct FilteredSeqRecordDto {
     pub cluster_id: u32,
     #[serde(default)]
     pub cluster_size: u32,
+    /// Exact cluster centroid sequence length populated in $O(1)$ from `ClusterDir` for Phase-2
+    /// multi-key and federated `CentroidLen{Asc,Desc}` tie refinement (`INV-SORT-TOTAL-ORDER`).
+    #[serde(skip)]
+    pub centroid_len: u16,
     pub is_centroid: bool,
     pub accession: String,
     pub description: String,

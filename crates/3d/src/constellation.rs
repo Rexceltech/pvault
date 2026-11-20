@@ -77,7 +77,7 @@ pub struct ConstellationNodeSpec {
     pub residue: Residue,
     /// Optional 1-based sequence/alignment position anchor (e.g. `195` in `195S`).
     pub pos_1based: Option<NonZeroU16>,
-    /// Disambiguating role index (`0` by default, or explicit `1..=9` as in `C1-C2`, or auto-incremented on self-edges `C-C`).
+    /// Disambiguating role index (`0` by default, or explicit `1..=9` as in `C#1-C#2`, or auto-incremented on single-edge `C-C`).
     pub role_index: u8,
 }
 
@@ -208,7 +208,7 @@ impl<'a> MultiClauseRoleTracker<'a> {
             if raw_a.role_index > 0 {
                 let ch = raw_a.residue.to_char();
                 anyhow::bail!(
-                    "Self-distance constraint '{pair_part}' in '{clause}' references the same role-numbered node twice (use distinct role indices, e.g. '{ch}1-{ch}2')"
+                    "Self-distance constraint '{pair_part}' in '{clause}' references the same role-numbered node twice (use distinct role indices, e.g. '{ch}#1-{ch}#2')"
                 );
             }
             if aa_a < 20 {
@@ -235,12 +235,12 @@ impl<'a> MultiClauseRoleTracker<'a> {
                 && self.clauses_touching_aa[aa_idx] >= 2
             {
                 anyhow::bail!(
-                    "Ambiguous unnumbered homotypic '{ch}-{ch}' in multi-clause 3D constellation '{full_spec}': disambiguate with explicit role indices (e.g. '{ch}1-{ch}2:5.0..7.5, {ch}1-{ch}3:5.0..8.5' or '{ch}1-{ch}2:..., {ch}3-{ch}4:...')"
+                    "Ambiguous unnumbered homotypic '{ch}-{ch}' in multi-clause 3D constellation '{full_spec}': disambiguate with explicit role indices '#<1..=9>' (e.g. '{ch}#1-{ch}#2:5.0..7.5, {ch}#1-{ch}#3:5.0..8.5' or '{ch}#1-{ch}#2:..., {ch}#3-{ch}#4:...')"
                 );
             }
             if self.saw_unnumbered[aa_idx] && self.saw_role_numbered[aa_idx] {
                 anyhow::bail!(
-                    "Mixed unnumbered '{ch}' and role-numbered '{ch}1'/'{ch}2' across clauses in 3D constellation '{full_spec}': number every unanchored '{ch}' role explicitly (e.g. '{ch}1', '{ch}2')"
+                    "Mixed unnumbered '{ch}' and role-numbered '{ch}#1'/'{ch}#2' across clauses in 3D constellation '{full_spec}': number every unanchored '{ch}' role explicitly (e.g. '{ch}#1', '{ch}#2')"
                 );
             }
         }
@@ -264,7 +264,7 @@ impl ConstellationSpec {
     /// - Unanchored catalytic triad: `"S-H:2.5..5.5, H-D:2.5..5.0"`
     /// - Sequence-anchored catalytic triad: `"195S-57H:2.5..5.5, 57H-102D:2.5..5.0"`
     /// - Atom-anchor qualified constraint: `"C-C:3.0..6.5@CA"` or `"S-H:2.5..5.5@CB"`
-    /// - Role-disambiguated multi-residue motif: `"C1-C2:2.8..5.0, C1-H1:2.8..5.0, H1-H2:2.8..5.0"`
+    /// - Role-disambiguated multi-residue motif: `"C#1-C#2:2.8..5.0, C#1-H#1:2.8..5.0, H#1-H#2:2.8..5.0"`
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1475,9 +1475,32 @@ fn parse_endpoint_token(raw: &str) -> anyhow::Result<ConstellationNodeSpec> {
     if s.is_empty() {
         anyhow::bail!("Empty residue endpoint in 3D constellation");
     }
+
+    // Case 1: Explicit `#<1..=9>` unanchored homotypic role sigil, e.g. `C#1`, `C#2`, `His#1`
+    // (`INV-CONSTELLATION-ROLE-SIGIL-1`).
+    if let Some((aa_part, role_part)) = s.split_once('#') {
+        let res = parse_canonical_aa_token(aa_part, s)?;
+        let role_trimmed = role_part.trim();
+        let role_num: u8 = role_trimmed.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid role index '#{role_part}' in constellation token '{s}' (expected '#1'..'#9')"
+            )
+        })?;
+        if role_trimmed.len() != 1 || !(1..=9).contains(&role_num) {
+            anyhow::bail!(
+                "Role index '#{role_part}' out of range in constellation token '{s}' (expected '#1'..'#9')"
+            );
+        }
+        return Ok(ConstellationNodeSpec {
+            residue: res,
+            pos_1based: None,
+            role_index: role_num,
+        });
+    }
+
     let bytes = s.as_bytes();
 
-    // Case 1: Leading 1-based sequence position, e.g. `195S` or `57H`
+    // Case 2: Leading 1-based sequence position, e.g. `1S`, `5S`, `195S`, `57H`
     let mut lead_digits = 0usize;
     while lead_digits < bytes.len() && bytes[lead_digits].is_ascii_digit() {
         lead_digits += 1;
@@ -1499,7 +1522,8 @@ fn parse_endpoint_token(raw: &str) -> anyhow::Result<ConstellationNodeSpec> {
         });
     }
 
-    // Case 2: Trailing role index or position, e.g. `S`, `C1`, `C2`, or `SER`
+    // Case 3: Unanchored residue (`S`, `Ser`) or trailing 1-based sequence position (`S1`, `Ser5`, `S195`, `Ser195`)
+    // All bare trailing digits ALWAYS parse unambiguously as 1-based sequence positions.
     let mut trail_digits_start = bytes.len();
     while trail_digits_start > 0 && bytes[trail_digits_start - 1].is_ascii_digit() {
         trail_digits_start -= 1;
@@ -1514,28 +1538,17 @@ fn parse_endpoint_token(raw: &str) -> anyhow::Result<ConstellationNodeSpec> {
             role_index: 0,
         });
     }
-    let role_num: u16 = digit_part
+    let pos_val: u16 = digit_part
         .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid residue role/position '{digit_part}' in '{s}'"))?;
-    // Single-digit 1..=9 after a residue code (e.g. C1, C2) acts as an unanchored role index;
-    // larger numbers (e.g. Ser195 / S195) are treated as 1-based sequence positions.
-    if digit_part.len() == 1 && (1..=9).contains(&role_num) {
-        #[expect(clippy::cast_possible_truncation, reason = "role_num in 1..=9")]
-        Ok(ConstellationNodeSpec {
-            residue: res,
-            pos_1based: None,
-            role_index: role_num as u8,
-        })
-    } else {
-        let pos_nz = NonZeroU16::new(role_num).ok_or_else(|| {
-            anyhow::anyhow!("Residue position in '{s}' must be 1-based (>= 1), got 0")
-        })?;
-        Ok(ConstellationNodeSpec {
-            residue: res,
-            pos_1based: Some(pos_nz),
-            role_index: 0,
-        })
-    }
+        .map_err(|_| anyhow::anyhow!("Invalid 1-based residue position '{digit_part}' in '{s}'"))?;
+    let pos_nz = NonZeroU16::new(pos_val).ok_or_else(|| {
+        anyhow::anyhow!("Residue position in '{s}' must be 1-based (>= 1), got 0")
+    })?;
+    Ok(ConstellationNodeSpec {
+        residue: res,
+        pos_1based: Some(pos_nz),
+        role_index: 0,
+    })
 }
 
 fn parse_canonical_aa_token(aa_str: &str, full_token: &str) -> anyhow::Result<Residue> {
@@ -1758,11 +1771,11 @@ mod tests {
     fn test_constellation_role_unambiguity_self_edges_and_duplicate_edges() {
         // 1. Anchored & role-numbered self-edges rejected immediately
         assert!(ConstellationSpec::parse("94H-94H:2.5..5.5").is_err());
-        let self_role_err = ConstellationSpec::parse("H1-H1:2.5..5.5")
+        let self_role_err = ConstellationSpec::parse("H#1-H#1:2.5..5.5")
             .unwrap_err()
             .to_string();
         assert!(
-            self_role_err.contains("H1-H2"),
+            self_role_err.contains("H#1-H#2"),
             "expected actionable self-edge role hint, got: {self_role_err}"
         );
 
@@ -1779,28 +1792,74 @@ mod tests {
         ] {
             let err = ConstellationSpec::parse(ambiguous).unwrap_err().to_string();
             assert!(
-                err.contains("explicit role indices"),
-                "expected role-index hint for '{ambiguous}', got: {err}"
+                err.contains("#<1..=9>") || err.contains("C#1-C#2") || err.contains("H#1-H#2"),
+                "expected '#<1..=9>' role-index hint for '{ambiguous}', got: {err}"
             );
         }
 
-        // 4. Mixing unnumbered R and role-numbered R1/R2 for the same AA is rejected
-        assert!(ConstellationSpec::parse("C-H:2.5..5.5, C1-D:2.5..5.0").is_err());
-        assert!(ConstellationSpec::parse("H1-D:2.5..5.0, S-H:2.5..5.5").is_err());
+        // 4. Mixing unnumbered R and role-numbered R#1/R#2 for the same AA is rejected
+        assert!(ConstellationSpec::parse("C-H:2.5..5.5, C#1-D:2.5..5.0").is_err());
+        assert!(ConstellationSpec::parse("H#1-D:2.5..5.0, S-H:2.5..5.5").is_err());
 
         // 5. Duplicate undirected edges across clauses are rejected
-        assert!(ConstellationSpec::parse("H1-H2:2.5..5.5, H2-H1:3.0..6.0").is_err());
+        assert!(ConstellationSpec::parse("H#1-H#2:2.5..5.5, H#2-H#1:3.0..6.0").is_err());
         assert!(ConstellationSpec::parse("S-H:2.5..5.5, H-S:2.5..5.0").is_err());
 
-        // 6. Unnumbered heterotypic shared-node triads & explicit role-numbered motifs succeed
+        // 6. Unnumbered heterotypic shared-node triads & explicit `#<1..=9>` role-numbered motifs succeed
         let triad = ConstellationSpec::parse("S-H:2.5..5.5, H-D:2.5..5.0").unwrap();
         assert_eq!(triad.nodes().len(), 3);
         assert_eq!(triad.constraints().len(), 2);
 
         let zn_site =
-            ConstellationSpec::parse("H1-H2:5.0..7.5, H1-H3:5.0..8.5, H2-E:2.5..5.5").unwrap();
+            ConstellationSpec::parse("H#1-H#2:5.0..7.5, H#1-H#3:5.0..8.5, H#2-E:2.5..5.5").unwrap();
         assert_eq!(zn_site.nodes().len(), 4);
         assert_eq!(zn_site.constraints().len(), 3);
+        assert!(zn_site.nodes().iter().all(|n| n.pos_1based.is_none()));
+
+        let c2h_site = ConstellationSpec::parse("C#1-C#2:3.0..6.8, C#1-H:3.0..6.8").unwrap();
+        assert_eq!(c2h_site.nodes().len(), 3);
+        assert_eq!(c2h_site.constraints().len(), 2);
+        assert!(c2h_site.nodes().iter().all(|n| n.pos_1based.is_none()));
+
+        // 7. All bare leading or trailing digits ALWAYS parse unambiguously as 1-based position anchors
+        for (raw, expected_a, expected_b) in [
+            ("1S-5H:2.5..5.5", 1u16, 5u16),
+            ("S1-H5:2.5..5.5", 1, 5),
+            ("Ser1-His5:2.5..5.5", 1, 5),
+            ("195S-57H:2.5..5.5", 195, 57),
+            ("S195-H57:2.5..5.5", 195, 57),
+            ("Ser195-His57:2.5..5.5", 195, 57),
+            ("C1-C2:3.0..6.8", 1, 2),
+        ] {
+            let spec = ConstellationSpec::parse(raw).unwrap();
+            assert_eq!(
+                spec.nodes()[0].pos_1based.map(NonZeroU16::get),
+                Some(expected_a),
+                "{raw}"
+            );
+            assert_eq!(
+                spec.nodes()[1].pos_1based.map(NonZeroU16::get),
+                Some(expected_b),
+                "{raw}"
+            );
+            assert_eq!(spec.nodes()[0].role_index, 0, "{raw}");
+            assert_eq!(spec.nodes()[1].role_index, 0, "{raw}");
+        }
+
+        // 8. Invalid role indices & combined position+role tokens are rejected
+        for invalid in [
+            "C#0-C#1:3.0..6.8",
+            "C#10-C#2:3.0..6.8",
+            "C#01-C#2:3.0..6.8",
+            "C#-C#2:3.0..6.8",
+            "195C#1-H:3.0..6.8",
+            "S0-H5:2.5..5.5",
+        ] {
+            assert!(
+                ConstellationSpec::parse(invalid).is_err(),
+                "expected invalid constellation '{invalid}' to be rejected"
+            );
+        }
     }
 
     fn make_constellation_test_atom(cb: [f32; 3]) -> BackboneResidueAtoms {

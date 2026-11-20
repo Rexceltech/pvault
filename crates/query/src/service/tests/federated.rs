@@ -95,6 +95,10 @@ fn test_all_24_filter_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result
         FilterSortOrder::ProPctDesc,
         FilterSortOrder::FcrAsc,
         FilterSortOrder::FcrDesc,
+        FilterSortOrder::CovAsc,
+        FilterSortOrder::A280Asc,
+        FilterSortOrder::CentroidLenAsc,
+        FilterSortOrder::CentroidLenDesc,
     ];
 
     let i8_biased = |v: i8| -> u32 { u32::from(v.cast_unsigned() ^ 0x80) };
@@ -168,6 +172,17 @@ fn test_all_24_filter_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result
                     ),
                     FilterSortOrder::FcrAsc => u32::from(biophys.fcr_q),
                     FilterSortOrder::FcrDesc => u32::from(!biophys.fcr_q),
+                    FilterSortOrder::CovAsc => u32::from(entry.cov_to_centroid),
+                    FilterSortOrder::A280Asc => u32::from(biophys.a280_q),
+                    FilterSortOrder::CentroidLenAsc => u32::from(cmeta.centroid_len),
+                    FilterSortOrder::CentroidLenDesc => u32::from(!cmeta.centroid_len),
+                    FilterSortOrder::PlddtDesc
+                    | FilterSortOrder::ResolutionAsc
+                    | FilterSortOrder::HingeRmsdDesc
+                    | FilterSortOrder::HelixPctDesc
+                    | FilterSortOrder::SheetPctDesc => {
+                        unreachable!("p3d sort keys are Wave-3 and tested separately")
+                    }
                 };
             (u64::from(primary) << 32) | u64::from(raw_id)
         };

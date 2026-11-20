@@ -313,6 +313,7 @@ pub(crate) const fn biophys_column_for_sort(
         FilterSortOrder::A280Desc => {
             Some((BiophysicsColumnId::Uv280Extinction, SortDirection::Desc))
         }
+        FilterSortOrder::A280Asc => Some((BiophysicsColumnId::Uv280Extinction, SortDirection::Asc)),
         FilterSortOrder::LongestIdrAsc => {
             Some((BiophysicsColumnId::LongestIdr, SortDirection::Asc))
         }
@@ -390,6 +391,26 @@ pub(super) fn select_non_ordinal_sorted_output<O: TopKPageOutput>(
         ),
         FilterSortOrder::SeqLenDesc => O::finish_u64_selector(
             collect_seq_len_selector(view, meta_idx, bitmap, SortDirection::Desc, slice.k),
+            slice,
+        ),
+        FilterSortOrder::CentroidLenAsc => O::finish_u64_selector(
+            cluster_rank::collect_centroid_len_selector(
+                view,
+                stride_first_seq,
+                bitmap,
+                SortDirection::Asc,
+                slice.k,
+            ),
+            slice,
+        ),
+        FilterSortOrder::CentroidLenDesc => O::finish_u64_selector(
+            cluster_rank::collect_centroid_len_selector(
+                view,
+                stride_first_seq,
+                bitmap,
+                SortDirection::Desc,
+                slice.k,
+            ),
             slice,
         ),
         FilterSortOrder::ClusterSizeDesc => O::finish_u64_selector(

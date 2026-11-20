@@ -193,7 +193,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 selectors,
                 polarity,
             } => self.eval_clade_predicate(selectors, *polarity, candidates),
-            FieldPredicate::Species(sp) => Ok(self.eval_species_predicate(sp, candidates)),
+            FieldPredicate::Species(sp) => self.eval_species_predicate(sp, candidates),
             FieldPredicate::FamilyId(np) => Ok(self.eval_family_id_predicate(np, candidates)),
             FieldPredicate::FamilyName(sp) => self.eval_family_name_predicate(sp, candidates),
             FieldPredicate::ClusterId(np) => Ok(self.eval_cluster_id_predicate(np, candidates)),
@@ -210,6 +210,9 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             FieldPredicate::Has3d(conf_filter) => {
                 Ok(self.eval_has_3d_filter(candidates, *conf_filter))
             }
+            FieldPredicate::ChainCount(_) => anyhow::bail!(
+                "Field 'chain_count' requires Wave 2 .p3djoin chain-count execution (not yet enabled)"
+            ),
             FieldPredicate::Tier { tiers, polarity } => {
                 Ok(self.eval_pfam_tier_predicate(tiers, *polarity, candidates))
             }
@@ -833,6 +836,24 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     .union();
                 (u, *polarity)
             }
+            StringMatchPredicate::Suffix { suffix, polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let pos_sp = StringMatchPredicate::Suffix {
+                    suffix: suffix.clone(),
+                    polarity: PredicatePolarity::Positive,
+                };
+                let u = (0..meta.gene_count())
+                    .filter(|&idx| {
+                        meta.gene_name_at(idx)
+                            .is_some_and(|gname| pos_sp.matches_str(gname))
+                    })
+                    .filter_map(|idx| meta.bitmap_for_gene_index(idx, kr))
+                    .filter(|bm| !bm.is_empty())
+                    .union();
+                (u, *polarity)
+            }
         };
         self.apply_polarity_bitmap(candidates, pos_bm, polarity)
     }
@@ -864,43 +885,43 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         self.apply_polarity_bitmap(candidates, pos_bm, polarity)
     }
 
+    fn clean_ec_query(raw: &str) -> &str {
+        let s = raw.trim();
+        if s.len() >= 3 && s.as_bytes()[..2].eq_ignore_ascii_case(b"ec") {
+            let rest = s[2..].trim_start();
+            let rest = rest
+                .strip_prefix(':')
+                .or_else(|| rest.strip_prefix('='))
+                .unwrap_or(rest)
+                .trim_start();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+        s
+    }
+
+    fn wildcard_ec_prefix(clean: &str) -> Option<&str> {
+        let mut cur = clean;
+        let mut stripped = false;
+        while let Some(stem) = cur.strip_suffix(".-").or_else(|| cur.strip_suffix(".*")) {
+            cur = stem;
+            stripped = true;
+        }
+        if stripped && !cur.is_empty() {
+            let end_with_dot = cur.len() + 1;
+            clean.get(..end_with_dot)
+        } else {
+            None
+        }
+    }
+
     #[inline]
     fn eval_ec_predicate(
         &self,
         sp: &StringMatchPredicate,
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
-        fn clean_ec_query(raw: &str) -> &str {
-            let s = raw.trim();
-            if s.len() >= 3 && s[..2].eq_ignore_ascii_case("ec") {
-                let rest = s[2..].trim_start();
-                let rest = rest
-                    .strip_prefix(':')
-                    .or_else(|| rest.strip_prefix('='))
-                    .unwrap_or(rest)
-                    .trim_start();
-                if !rest.is_empty() {
-                    return rest;
-                }
-            }
-            s
-        }
-
-        fn wildcard_ec_prefix(clean: &str) -> Option<&str> {
-            let mut cur = clean;
-            let mut stripped = false;
-            while let Some(stem) = cur.strip_suffix(".-").or_else(|| cur.strip_suffix(".*")) {
-                cur = stem;
-                stripped = true;
-            }
-            if stripped && !cur.is_empty() {
-                let end_with_dot = cur.len() + 1;
-                clean.get(..end_with_dot)
-            } else {
-                None
-            }
-        }
-
         let meta = self.reader().metadata();
         let key_range = candidates.and_then(RoaringKeyRange::from_bitmap);
         let (pos_bm, polarity) = match sp {
@@ -908,8 +929,8 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 let kr = (*polarity == PredicatePolarity::Positive)
                     .then_some(key_range)
                     .flatten();
-                let clean = clean_ec_query(pattern);
-                let bm = if let Some(pfx) = wildcard_ec_prefix(clean) {
+                let clean = Self::clean_ec_query(pattern);
+                let bm = if let Some(pfx) = Self::wildcard_ec_prefix(clean) {
                     meta.bitmap_for_ec_prefix(pfx, kr)
                 } else {
                     meta.bitmap_for_ec(clean, kr).unwrap_or_default()
@@ -920,8 +941,8 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 let kr = (*polarity == PredicatePolarity::Positive)
                     .then_some(key_range)
                     .flatten();
-                let clean = clean_ec_query(prefix);
-                let pfx = wildcard_ec_prefix(clean).unwrap_or(clean);
+                let clean = Self::clean_ec_query(prefix);
+                let pfx = Self::wildcard_ec_prefix(clean).unwrap_or(clean);
                 let bm = meta.bitmap_for_ec_prefix(pfx, kr);
                 (bm, *polarity)
             }
@@ -932,8 +953,8 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 let u = values
                     .iter()
                     .map(|v| {
-                        let clean = clean_ec_query(v);
-                        if let Some(pfx) = wildcard_ec_prefix(clean) {
+                        let clean = Self::clean_ec_query(v);
+                        if let Some(pfx) = Self::wildcard_ec_prefix(clean) {
                             meta.bitmap_for_ec_prefix(pfx, kr)
                         } else {
                             meta.bitmap_for_ec(clean, kr).unwrap_or_default()
@@ -947,9 +968,28 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 let kr = (*polarity == PredicatePolarity::Positive)
                     .then_some(key_range)
                     .flatten();
-                let clean = clean_ec_query(needle);
+                let clean = Self::clean_ec_query(needle);
                 let pos_sp = StringMatchPredicate::Contains {
                     needle: clean.to_owned(),
+                    polarity: PredicatePolarity::Positive,
+                };
+                let u = (0..meta.ec_count())
+                    .filter(|&idx| {
+                        meta.ec_name_at(idx)
+                            .is_some_and(|ename| pos_sp.matches_str(ename))
+                    })
+                    .filter_map(|idx| meta.bitmap_for_ec_index(idx, kr))
+                    .filter(|bm| !bm.is_empty())
+                    .union();
+                (u, *polarity)
+            }
+            StringMatchPredicate::Suffix { suffix, polarity } => {
+                let kr = (*polarity == PredicatePolarity::Positive)
+                    .then_some(key_range)
+                    .flatten();
+                let clean = Self::clean_ec_query(suffix);
+                let pos_sp = StringMatchPredicate::Suffix {
+                    suffix: clean.to_owned(),
                     polarity: PredicatePolarity::Positive,
                 };
                 let u = (0..meta.ec_count())
@@ -1100,12 +1140,14 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         }
     }
 
-    #[inline]
+    const MAX_UNINDEXED_TAX_SUFFIX_SCAN: usize = 4_096;
+    const MAX_SUFFIX_POSTVERIFY_HITS: u64 = 65_536;
+
     fn eval_species_predicate(
         &self,
         sp: &StringMatchPredicate,
         candidates: Option<&RoaringBitmap>,
-    ) -> RoaringBitmap {
+    ) -> anyhow::Result<RoaringBitmap> {
         let meta = self.reader().metadata();
         let (pos_bm, polarity) = match sp {
             StringMatchPredicate::Exact { pattern, polarity }
@@ -1117,6 +1159,48 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 prefix: pattern,
                 polarity,
             } => (meta.filter_by_species(pattern), *polarity),
+            StringMatchPredicate::Suffix { suffix, polarity } => {
+                let tax_count = meta.tax_count();
+                if meta.taxonomy().is_none() && tax_count > Self::MAX_UNINDEXED_TAX_SUFFIX_SCAN {
+                    // O(N_tax) rank-indexed substring superset check avoids O(N_tax^2) linear
+                    // `tax_organism_name` lookups when `tax.pvtax` is unattached (`INV-DSL-SUFFIX-STORAGE-FROZEN-1`).
+                    if meta.filter_by_species(suffix).is_empty() {
+                        return Ok(self.apply_polarity_bitmap(
+                            candidates,
+                            RoaringBitmap::new(),
+                            *polarity,
+                        ));
+                    }
+                    anyhow::bail!(
+                        "Suffix filter 'species LIKE \"%{suffix}\"' on a {tax_count}-taxon vault without attached tax.pvtax exceeds the unindexed suffix scan cap ({}); attach tax.pvtax or use 'species ~= ...' / 'tax_id'",
+                        Self::MAX_UNINDEXED_TAX_SUFFIX_SCAN
+                    );
+                }
+                let pos_sp = StringMatchPredicate::Suffix {
+                    suffix: suffix.clone(),
+                    polarity: PredicatePolarity::Positive,
+                };
+                let mut bitmaps = Vec::new();
+                for rank_idx in 0..tax_count {
+                    let Some((tax_id, _)) = meta.tax_entry_by_index(rank_idx) else {
+                        continue;
+                    };
+                    let matches_label = meta
+                        .tax_organism_name(tax_id)
+                        .is_some_and(|n| pos_sp.matches_str(n))
+                        || pvault_storage::metadata::canonical_organism_name_for_tax_id(tax_id)
+                            .is_some_and(|n| pos_sp.matches_str(n))
+                        || pvault_storage::metadata::decode_synthetic_mnemonic_tax_id(tax_id)
+                            .is_some_and(|m| pos_sp.matches_str(&m));
+                    if matches_label
+                        && let Some(bm) = meta.bitmap_for_tax_rank(rank_idx)
+                        && !bm.is_empty()
+                    {
+                        bitmaps.push(bm);
+                    }
+                }
+                (bitmaps.into_iter().union(), *polarity)
+            }
             StringMatchPredicate::InSet { values, polarity } => {
                 let u = values
                     .iter()
@@ -1126,7 +1210,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 (u, *polarity)
             }
         };
-        self.apply_polarity_bitmap(candidates, pos_bm, polarity)
+        Ok(self.apply_polarity_bitmap(candidates, pos_bm, polarity))
     }
 
     #[inline]
@@ -1395,6 +1479,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 prefix: pat,
                 polarity,
             }
+            | StringMatchPredicate::Suffix {
+                suffix: pat,
+                polarity,
+            }
             | StringMatchPredicate::Contains {
                 needle: pat,
                 polarity,
@@ -1402,6 +1490,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 let positive_sp = match sp {
                     StringMatchPredicate::Prefix { prefix, .. } => StringMatchPredicate::Prefix {
                         prefix: prefix.clone(),
+                        polarity: PredicatePolarity::Positive,
+                    },
+                    StringMatchPredicate::Suffix { suffix, .. } => StringMatchPredicate::Suffix {
+                        suffix: suffix.clone(),
                         polarity: PredicatePolarity::Positive,
                     },
                     _ => StringMatchPredicate::Contains {
@@ -1491,6 +1583,25 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     }
                 }
                 meta.try_scan_accession_contains_with_candidates(needle, centroid_cands.as_ref())?
+            }
+            StringMatchPredicate::Suffix { suffix, .. } => {
+                if !suffix.is_empty()
+                    && pvault_storage::metadata::ascii_upper_trigram_mask_64(suffix.as_bytes()) == 0
+                {
+                    let cand_count = centroid_cands.as_ref().map_or_else(
+                        || u64::try_from(view.num_clusters()).unwrap_or(u64::MAX),
+                        RoaringBitmap::len,
+                    );
+                    if cand_count > Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS {
+                        anyhow::bail!(
+                            "Suffix filter 'family LIKE \"%{suffix}\"' has fewer than 3 ASCII characters (cannot use the 3-gram Bloom index) across {cand_count} candidate clusters (max {}). Provide at least 3 ASCII characters or combine with a selective filter.",
+                            Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS
+                        );
+                    }
+                }
+                let superset = meta
+                    .try_scan_accession_contains_with_candidates(suffix, centroid_cands.as_ref())?;
+                self.postverify_accession_suffix(&superset, positive_sp, "family")?
             }
             _ => return Ok(RoaringBitmap::new()),
         };
@@ -1695,7 +1806,56 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     meta.try_scan_accession_contains_with_candidates(needle, cands_for_scan)?;
                 Ok(self.apply_polarity_bitmap(candidates, pos_bm, *polarity))
             }
+            StringMatchPredicate::Suffix { suffix, polarity } => {
+                let cands_for_scan = candidates.or(self.universe_mask());
+                if !suffix.is_empty()
+                    && pvault_storage::metadata::ascii_upper_trigram_mask_64(suffix.as_bytes()) == 0
+                {
+                    let cand_count = cands_for_scan
+                        .map_or_else(|| u64::from(meta.num_seqs()), RoaringBitmap::len);
+                    if cand_count > Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS {
+                        anyhow::bail!(
+                            "Suffix filter 'accession LIKE \"%{suffix}\"' has fewer than 3 ASCII characters (cannot use the 3-gram Bloom index) across {cand_count} candidate sequences (max {}). Provide at least 3 ASCII characters or combine with a selective filter.",
+                            Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS
+                        );
+                    }
+                }
+                let pos_sp = StringMatchPredicate::Suffix {
+                    suffix: suffix.clone(),
+                    polarity: PredicatePolarity::Positive,
+                };
+                let superset =
+                    meta.try_scan_accession_contains_with_candidates(suffix, cands_for_scan)?;
+                let pos_bm = self.postverify_accession_suffix(&superset, &pos_sp, "accession")?;
+                Ok(self.apply_polarity_bitmap(candidates, pos_bm, *polarity))
+            }
         }
+    }
+
+    fn postverify_accession_suffix(
+        &self,
+        superset: &RoaringBitmap,
+        pos_sp: &StringMatchPredicate,
+        field_name: &str,
+    ) -> anyhow::Result<RoaringBitmap> {
+        if superset.len() > Self::MAX_SUFFIX_POSTVERIFY_HITS {
+            anyhow::bail!(
+                "Suffix filter on '{field_name}' matched {} substring candidates (exceeding post-verification cap {}); combine with a selective filter to narrow candidates",
+                superset.len(),
+                Self::MAX_SUFFIX_POSTVERIFY_HITS
+            );
+        }
+        let meta = self.reader().metadata();
+        let mut verified = MonotonicRunBitmap::new();
+        for raw_id in superset {
+            if let Some(sid) = SeqId::new(raw_id)
+                && let Ok(acc) = meta.get_accession(sid)
+                && pos_sp.matches_str(&acc)
+            {
+                verified.push_monotonic(raw_id);
+            }
+        }
+        Ok(verified.into_bitmap())
     }
 
     #[inline]
@@ -1705,6 +1865,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
         let meta = self.reader().metadata();
+        let mut needs_suffix_postverify = false;
         let (pos_sp, pos_term, polarity, is_non_empty_pattern) = match sp {
             StringMatchPredicate::Exact { pattern, polarity } => (
                 StringMatchPredicate::Exact {
@@ -1724,6 +1885,18 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 *polarity,
                 !prefix.is_empty(),
             ),
+            StringMatchPredicate::Suffix { suffix, polarity } => {
+                needs_suffix_postverify = true;
+                (
+                    StringMatchPredicate::Suffix {
+                        suffix: suffix.clone(),
+                        polarity: PredicatePolarity::Positive,
+                    },
+                    DescriptionScanTerm::contains(suffix, false),
+                    *polarity,
+                    !suffix.is_empty(),
+                )
+            }
             StringMatchPredicate::Contains { needle, polarity } => (
                 StringMatchPredicate::Contains {
                     needle: needle.clone(),
@@ -1755,8 +1928,27 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 );
             }
         }
-        let pos_bm =
+        let mut pos_bm =
             meta.scan_description_with_candidates(req_bloom, cands_for_scan, &[pos_term])?;
+        if needs_suffix_postverify {
+            if pos_bm.len() > Self::MAX_SUFFIX_POSTVERIFY_HITS {
+                anyhow::bail!(
+                    "Suffix filter on 'description' matched {} substring candidates (exceeding post-verification cap {}); combine with a selective filter to narrow candidates",
+                    pos_bm.len(),
+                    Self::MAX_SUFFIX_POSTVERIFY_HITS
+                );
+            }
+            let mut verified = MonotonicRunBitmap::new();
+            for raw_id in &pos_bm {
+                if let Some(sid) = SeqId::new(raw_id)
+                    && let Ok(desc) = meta.get_description(sid)
+                    && pos_sp.matches_str(&desc)
+                {
+                    verified.push_monotonic(raw_id);
+                }
+            }
+            pos_bm = verified.into_bitmap();
+        }
         Ok(self.apply_polarity_bitmap(candidates, pos_bm, polarity))
     }
 
@@ -1778,10 +1970,9 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 );
             }
         }
-        let terms: Vec<DescriptionScanTerm> = fused
-            .preds
-            .iter()
-            .map(|p| match p {
+        let mut terms: Vec<DescriptionScanTerm> = Vec::with_capacity(fused.preds.len());
+        for p in &fused.preds {
+            let term = match p {
                 StringMatchPredicate::Exact { pattern, polarity } => {
                     DescriptionScanTerm::exact(pattern, *polarity == PredicatePolarity::Negated)
                 }
@@ -1794,8 +1985,14 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 StringMatchPredicate::InSet { values, polarity } => {
                     DescriptionScanTerm::in_set(values, *polarity == PredicatePolarity::Negated)
                 }
-            })
-            .collect();
+                StringMatchPredicate::Suffix { .. } => {
+                    anyhow::bail!(
+                        "Suffix description predicate cannot be fused into DescriptionScanTerm (INV-DSL-SUFFIX-STORAGE-FROZEN-1)"
+                    );
+                }
+            };
+            terms.push(term);
+        }
         let matched =
             meta.scan_description_with_candidates(fused.required_bloom, cands_for_scan, &terms)?;
         Ok(match candidates {

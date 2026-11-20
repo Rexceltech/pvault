@@ -46,6 +46,7 @@ pub fn federated_filter_metadata_with_summary<S: VaultStorage, N: AsRef<str> + S
     services: &[(N, VaultService<S>)],
     spec: &MetadataFilterSpec,
 ) -> anyhow::Result<MetadataFilterSummaryDto> {
+    crate::dsl::eval::ensure_sort_chain_supported(spec.page.effective_sort_chain())?;
     if services.is_empty() {
         return Ok(MetadataFilterSummaryDto {
             matched_seq_count: 0,
@@ -305,6 +306,7 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage, N: AsRef<str> + 
     spec: &MetadataFilterSpec,
     page: FilterPageRequest,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+    crate::dsl::eval::ensure_sort_chain_supported(page.effective_sort_chain())?;
     if services.is_empty() {
         return Ok(Vec::new());
     }
@@ -409,6 +411,7 @@ pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
     spec: &MetadataFilterSpec,
     page: FilterPageRequest,
 ) -> anyhow::Result<Vec<u8>> {
+    crate::dsl::eval::ensure_sort_chain_supported(page.effective_sort_chain())?;
     if services.is_empty() || page.limit == 0 {
         return Ok(Vec::new());
     }
@@ -545,6 +548,7 @@ fn materialize_federated_seq_page_from_bitmaps<S: VaultStorage>(
     page: FilterPageRequest,
     expr: Option<&FilterExpr>,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+    crate::dsl::eval::ensure_sort_chain_supported(page.effective_sort_chain())?;
     if page.limit == 0 {
         return Ok(Vec::new());
     }
@@ -902,6 +906,7 @@ fn select_federated_vault_raw_ids<S: VaultStorage>(
     page: FilterPageRequest,
     expr: Option<&FilterExpr>,
 ) -> anyhow::Result<Vec<(usize, Vec<u32>)>> {
+    crate::dsl::eval::ensure_sort_chain_supported(page.effective_sort_chain())?;
     if page.limit == 0 {
         return Ok(Vec::new());
     }

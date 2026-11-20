@@ -21,6 +21,12 @@ pub enum FilterExpr {
     /// Cluster-wide expansion operator `clusters_of(expr)`: expands the inner sequence bitmap
     /// to all complete clusters `[first_seq_id .. first_seq_id + member_count)` containing any match.
     ClustersOf(Box<FilterExpr>),
+    /// Existential `.p3d` chain-scope subquery `chain(expr)`: matches any protein with at least one
+    /// joined `.p3d` chain satisfying `expr` (`INV-DSL-SCOPE-STATIC-1`).
+    Chain(Box<FilterExpr>),
+    /// Existential protein/vault-scope subquery `protein(expr)`: from `.p3d` chain space, matches
+    /// any chain whose joined protein sequence satisfies `expr` (`INV-DSL-SCOPE-STATIC-1`).
+    Protein(Box<FilterExpr>),
     /// Sequence-level complement `NOT expr` (`universe - eval(expr)`).
     Not(Box<FilterExpr>),
     /// Conjunction `expr_1 AND expr_2 AND ...` (evaluated in ascending `EvalCostTier` order).
@@ -52,7 +58,10 @@ impl FilterExpr {
                 EvalCostTier::Tier0IndexBitmap
             }
             Self::Pred(p) => p.cost_tier(),
-            Self::ClustersOf(inner) | Self::Not(inner) => inner.max_cost_tier(),
+            Self::Chain(inner) => inner.max_cost_tier().max(EvalCostTier::Tier3BStructure3D),
+            Self::ClustersOf(inner) | Self::Protein(inner) | Self::Not(inner) => {
+                inner.max_cost_tier()
+            }
             Self::And(children) | Self::Or(children) => children
                 .iter()
                 .map(Self::max_cost_tier)
@@ -136,6 +145,8 @@ impl FilterExpr {
             Self::ClustersOf(inner) => {
                 Ok(Self::ClustersOf(Box::new(inner.resolve_handles(resolver)?)))
             }
+            Self::Chain(inner) => Ok(Self::Chain(Box::new(inner.resolve_handles(resolver)?))),
+            Self::Protein(inner) => Ok(Self::Protein(Box::new(inner.resolve_handles(resolver)?))),
             Self::Not(inner) => Ok(Self::Not(Box::new(inner.resolve_handles(resolver)?))),
             Self::And(children) => {
                 let mut resolved = Vec::with_capacity(children.len());

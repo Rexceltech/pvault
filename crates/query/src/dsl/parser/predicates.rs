@@ -10,12 +10,22 @@ use pvault_core::types::{
     SubcellularLocation, TaxId,
 };
 
-use super::Parser;
 use super::lexer::{SpannedToken, Token};
+use super::{FilterScope, Parser};
 use crate::dsl::ast::{
-    ArchPattern, CanonicalFilterField, CompOp, FieldPredicate, NumericPredicate, PredicatePolarity,
-    StringMatchPredicate, Structure3dMetric, TerminalWindowPredicate,
+    ArchPattern, CanonicalFilterField, CompOp, ConformationFilter, FieldPredicate, FilterExpr,
+    NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    TerminalWindowPredicate,
 };
+
+#[inline]
+fn token_scalar_str<'a>(tok: &'a Token<'a>) -> Option<&'a str> {
+    match tok {
+        Token::Number(s) | Token::Ident(s) => Some(s),
+        Token::Quoted(s) => Some(s.as_ref()),
+        _ => None,
+    }
+}
 
 impl<'a> Parser<'a> {
     pub(super) fn next_value_looks_numeric_only(&self) -> bool {
@@ -56,31 +66,17 @@ impl<'a> Parser<'a> {
                 tok: Token::Op(op @ (CompOp::Eq | CompOp::Ne)),
                 offset,
             }) => {
+                let op = *op;
+                let offset = *offset;
                 self.next();
                 let val_sp = self.next().ok_or_else(|| {
                     anyhow::anyhow!(
                         "Expected boolean value (true/false/1/0) for '{field_name}' after operator at byte offset {offset}"
                     )
                 })?;
-                let raw_bool = match val_sp.tok {
-                    Token::Ident(s) | Token::Quoted(s) => {
-                        if s.eq_ignore_ascii_case("true")
-                            || s.eq_ignore_ascii_case("yes")
-                            || s == "1"
-                        {
-                            true
-                        } else if s.eq_ignore_ascii_case("false")
-                            || s.eq_ignore_ascii_case("no")
-                            || s == "0"
-                        {
-                            false
-                        } else {
-                            anyhow::bail!(
-                                "Invalid boolean value '{s}' for '{field_name}' at byte offset {} (expected true or false)",
-                                val_sp.offset
-                            );
-                        }
-                    }
+                let raw_bool = match &val_sp.tok {
+                    Token::Ident(s) => parse_bool_literal(s, field_name, val_sp.offset)?,
+                    Token::Quoted(s) => parse_bool_literal(s.as_ref(), field_name, val_sp.offset)?,
                     Token::Number("1") => true,
                     Token::Number("0") => false,
                     _ => anyhow::bail!(
@@ -110,7 +106,7 @@ impl<'a> Parser<'a> {
     fn parse_dotdot_range<T, F>(
         &mut self,
         field_name: &str,
-        lo_sp: SpannedToken<'a>,
+        lo_sp: &'a SpannedToken<'a>,
         polarity: PredicatePolarity,
         parse_val: &F,
     ) -> anyhow::Result<NumericPredicate<T>>
@@ -118,8 +114,7 @@ impl<'a> Parser<'a> {
         T: PartialOrd + Copy,
         F: Fn(&str, &str, usize) -> anyhow::Result<T>,
     {
-        let (Token::Number(lo_str) | Token::Ident(lo_str) | Token::Quoted(lo_str)) = lo_sp.tok
-        else {
+        let Some(lo_str) = token_scalar_str(&lo_sp.tok) else {
             anyhow::bail!(
                 "Expected numeric range start for '{field_name}' at byte offset {}",
                 lo_sp.offset
@@ -144,8 +139,7 @@ impl<'a> Parser<'a> {
                 lo_sp.offset
             )
         })?;
-        let (Token::Number(hi_str) | Token::Ident(hi_str) | Token::Quoted(hi_str)) = hi_sp.tok
-        else {
+        let Some(hi_str) = token_scalar_str(&hi_sp.tok) else {
             anyhow::bail!(
                 "Expected numeric range end for '{field_name}' at byte offset {}",
                 hi_sp.offset
@@ -168,7 +162,7 @@ impl<'a> Parser<'a> {
         mut push_item: F,
     ) -> anyhow::Result<()>
     where
-        F: FnMut(&str, SpannedToken<'a>) -> anyhow::Result<()>,
+        F: FnMut(&str, &'a SpannedToken<'a>) -> anyhow::Result<()>,
     {
         if !matches!(
             self.next(),
@@ -225,9 +219,7 @@ impl<'a> Parser<'a> {
     {
         let mut values = Vec::new();
         self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
-            let (Token::Number(val_str) | Token::Ident(val_str) | Token::Quoted(val_str)) =
-                item_sp.tok
-            else {
+            let Some(val_str) = token_scalar_str(&item_sp.tok) else {
                 anyhow::bail!(
                     "Expected numeric value in '{fname} IN (...)' at byte offset {}",
                     item_sp.offset
@@ -255,7 +247,7 @@ impl<'a> Parser<'a> {
                 "Expected lower bound after 'BETWEEN' for '{field_name}' at byte offset {bet_off}"
             )
         })?;
-        let (Token::Number(lo_str) | Token::Ident(lo_str)) = lo_sp.tok else {
+        let Some(lo_str) = token_scalar_str(&lo_sp.tok) else {
             anyhow::bail!(
                 "Expected numeric lower bound for '{field_name}' at byte offset {}",
                 lo_sp.offset
@@ -274,7 +266,7 @@ impl<'a> Parser<'a> {
                 lo_sp.offset
             )
         })?;
-        let (Token::Number(hi_str) | Token::Ident(hi_str)) = hi_sp.tok else {
+        let Some(hi_str) = token_scalar_str(&hi_sp.tok) else {
             anyhow::bail!(
                 "Expected numeric upper bound for '{field_name}' at byte offset {}",
                 hi_sp.offset
@@ -337,7 +329,7 @@ impl<'a> Parser<'a> {
         })?;
         if matches!(op_sp.tok, Token::Number(_) | Token::Ident(_))
             && matches!(
-                self.peek().map(|t| t.tok),
+                self.peek().map(|t| &t.tok),
                 Some(Token::DotDot | Token::DotDotEq)
             )
         {
@@ -359,7 +351,7 @@ impl<'a> Parser<'a> {
         })?;
         if matches!(op, CompOp::Eq | CompOp::Ne)
             && matches!(
-                self.peek().map(|t| t.tok),
+                self.peek().map(|t| &t.tok),
                 Some(Token::DotDot | Token::DotDotEq)
             )
         {
@@ -370,8 +362,7 @@ impl<'a> Parser<'a> {
             };
             return self.parse_dotdot_range(field_name, val_sp, range_pol, &parse_val);
         }
-        let (Token::Number(val_str) | Token::Ident(val_str) | Token::Quoted(val_str)) = val_sp.tok
-        else {
+        let Some(val_str) = token_scalar_str(&val_sp.tok) else {
             anyhow::bail!(
                 "Expected numeric value for field '{field_name}' at byte offset {}, found {:?}",
                 val_sp.offset,
@@ -403,11 +394,16 @@ impl<'a> Parser<'a> {
         extract_string_token(field_name, val_sp)
     }
 
-    pub(super) fn parse_string_predicate(
+    pub(super) fn parse_string_predicate_expr<W>(
         &mut self,
+        field: CanonicalFilterField,
         field_name: &str,
         default_eq_is_contains: bool,
-    ) -> anyhow::Result<StringMatchPredicate> {
+        wrap: W,
+    ) -> anyhow::Result<FilterExpr>
+    where
+        W: FnOnce(StringMatchPredicate) -> FieldPredicate,
+    {
         let polarity = if self.consume_ident_eq("NOT").is_some() {
             PredicatePolarity::Negated
         } else {
@@ -415,23 +411,37 @@ impl<'a> Parser<'a> {
         };
 
         if let Some(in_off) = self.consume_ident_eq("IN") {
-            return self.parse_string_in_set(field_name, in_off, polarity);
+            let sp = self.parse_string_in_set(field_name, in_off, polarity)?;
+            return Ok(FilterExpr::Pred(wrap(sp)));
         }
         if self.consume_ident_eq("CONTAINS").is_some() {
             let needle = self.next_string_arg("CONTAINS", field_name)?;
-            return Ok(StringMatchPredicate::Contains { needle, polarity });
+            return Ok(FilterExpr::Pred(wrap(StringMatchPredicate::Contains {
+                needle,
+                polarity,
+            })));
         }
         if self.consume_ident_eq("STARTS_WITH").is_some() {
             let prefix = self.next_string_arg("STARTS_WITH", field_name)?;
-            return Ok(StringMatchPredicate::Prefix { prefix, polarity });
+            return Ok(FilterExpr::Pred(wrap(StringMatchPredicate::Prefix {
+                prefix,
+                polarity,
+            })));
+        }
+        if self.consume_ident_eq("ENDS_WITH").is_some() {
+            let suffix = self.next_string_arg("ENDS_WITH", field_name)?;
+            return Ok(FilterExpr::Pred(wrap(StringMatchPredicate::Suffix {
+                suffix,
+                polarity,
+            })));
         }
         if self.consume_ident_eq("LIKE").is_some() || self.consume_ident_eq("ILIKE").is_some() {
             let raw_pat = self.next_string_arg("LIKE", field_name)?;
-            return Ok(classify_like_pattern(&raw_pat, polarity));
+            return Ok(classify_like_pattern(field_name, &raw_pat, polarity)?.into_expr(wrap));
         }
         if matches!(polarity, PredicatePolarity::Negated) {
             anyhow::bail!(
-                "Expected 'IN', 'LIKE', 'CONTAINS', or 'STARTS_WITH' after 'NOT' for field '{field_name}'"
+                "Expected 'IN', 'LIKE', 'ILIKE', 'CONTAINS', 'STARTS_WITH', or 'ENDS_WITH' after 'NOT' for field '{field_name}'"
             );
         }
 
@@ -446,10 +456,10 @@ impl<'a> Parser<'a> {
                     PredicatePolarity::Negated
                 };
                 let needle = self.next_string_arg("~=", field_name)?;
-                Ok(StringMatchPredicate::Contains {
+                Ok(FilterExpr::Pred(wrap(StringMatchPredicate::Contains {
                     needle,
                     polarity: pol,
-                })
+                })))
             }
             Token::CaretEq | Token::NotCaretEq => {
                 let pol = if matches!(op_sp.tok, Token::CaretEq) {
@@ -458,10 +468,10 @@ impl<'a> Parser<'a> {
                     PredicatePolarity::Negated
                 };
                 let prefix = self.next_string_arg("^=", field_name)?;
-                Ok(StringMatchPredicate::Prefix {
+                Ok(FilterExpr::Pred(wrap(StringMatchPredicate::Prefix {
                     prefix,
                     polarity: pol,
-                })
+                })))
             }
             Token::Op(op @ (CompOp::Eq | CompOp::Ne)) => {
                 let pol = if op == CompOp::Eq {
@@ -473,23 +483,13 @@ impl<'a> Parser<'a> {
                     .peek()
                     .is_some_and(|sp| matches!(sp.tok, Token::LParen))
                 {
-                    return self.parse_string_in_set(field_name, op_sp.offset, pol);
+                    let sp = self.parse_string_in_set(field_name, op_sp.offset, pol)?;
+                    return Ok(FilterExpr::Pred(wrap(sp)));
                 }
                 let s = self.next_string_arg(op.as_str(), field_name)?;
-                if s.contains('%') || s.contains('*') {
-                    return Ok(classify_like_pattern(&s.replace('*', "%"), pol));
-                }
-                if default_eq_is_contains {
-                    Ok(StringMatchPredicate::Contains {
-                        needle: s,
-                        polarity: pol,
-                    })
-                } else {
-                    Ok(StringMatchPredicate::Exact {
-                        pattern: s,
-                        polarity: pol,
-                    })
-                }
+                let outcome =
+                    classify_eq_string_literal(field, field_name, s, default_eq_is_contains, pol)?;
+                Ok(outcome.into_expr(wrap))
             }
             _ => anyhow::bail!(
                 "Invalid operator {:?} for string field '{field_name}' at byte offset {} (expected =, !=, ~=, ^=, IN, LIKE)",
@@ -756,8 +756,22 @@ impl<'a> Parser<'a> {
             });
         }
 
+        if self.consume_ident_eq("CONTAINS").is_some() {
+            let val_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Expected subcellular location value after 'CONTAINS' for '{field_name}'"
+                )
+            })?;
+            let raw = extract_string_token(field_name, val_sp)?;
+            let loc = parse_subcellular_location_str(&raw, val_sp.offset)?;
+            return Ok(FieldPredicate::Location {
+                locations: vec![loc],
+                polarity,
+            });
+        }
+
         if matches!(polarity, PredicatePolarity::Negated) {
-            anyhow::bail!("Expected 'IN' after 'NOT' for field '{field_name}'");
+            anyhow::bail!("Expected 'IN' or 'CONTAINS' after 'NOT' for field '{field_name}'");
         }
 
         let op_sp = self.next().ok_or_else(|| {
@@ -801,39 +815,44 @@ impl<'a> Parser<'a> {
         })
     }
 
-    pub(super) fn parse_domain_arch_predicate(
+    pub(super) fn parse_domain_arch_expr(
         &mut self,
         field_name: &str,
-    ) -> anyhow::Result<FieldPredicate> {
+    ) -> anyhow::Result<FilterExpr> {
         let mut negated = false;
         if self.consume_ident_eq("NOT").is_some() {
             negated = true;
         }
 
         if let Some(in_off) = self.consume_ident_eq("IN") {
-            let mut patterns = Vec::new();
-            self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
-                let raw = extract_string_token(fname, item_sp)?;
-                patterns.push(raw);
-                Ok(())
-            })?;
-            let joined = patterns.join("|");
             let polarity = if negated {
                 PredicatePolarity::Negated
             } else {
                 PredicatePolarity::Positive
             };
-            let pattern = ArchPattern::parse(&joined, polarity).map_err(|e| {
-                anyhow::anyhow!(
-                    "Invalid domain architecture pattern '{joined}' in '{field_name} IN (...)' at byte offset {in_off}: {e}"
-                )
+            let mut exprs = Vec::new();
+            self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
+                let raw = extract_string_token(fname, item_sp)?;
+                let pat = ArchPattern::parse(&raw, polarity).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Invalid domain architecture pattern '{raw}' in '{field_name} IN (...)' at byte offset {}: {e}",
+                        item_sp.offset
+                    )
+                })?;
+                exprs.push(FilterExpr::Pred(FieldPredicate::DomainArch(pat)));
+                Ok(())
             })?;
-            return Ok(FieldPredicate::DomainArch(pattern));
+            return Ok(match exprs.len() {
+                0 => FilterExpr::Empty,
+                1 => exprs.pop().unwrap_or(FilterExpr::Empty),
+                _ if negated => FilterExpr::And(exprs),
+                _ => FilterExpr::Or(exprs),
+            });
         }
 
         let op_sp = self.next().ok_or_else(|| {
             anyhow::anyhow!(
-                "Expected operator (=, !=, ~=, IN, CONTAINS, NOT) after domain architecture field '{field_name}'"
+                "Expected operator (=, !=, ~=, !~=, IN, CONTAINS, NOT) after domain architecture field '{field_name}'"
             )
         })?;
 
@@ -852,18 +871,24 @@ impl<'a> Parser<'a> {
                     op_sp.offset
                 )
             })?,
-            Token::Op(CompOp::Ne) => {
-                negated = !negated;
+            Token::NotTildeEq | Token::Op(CompOp::Ne) => {
+                if negated {
+                    anyhow::bail!(
+                        "Double negation ('NOT !=' / 'NOT !~=') is not allowed for field '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    );
+                }
+                negated = true;
                 self.next().ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Expected domain architecture pattern after '!=' for '{field_name}' at byte offset {}",
+                        "Expected domain architecture pattern after negated operator for '{field_name}' at byte offset {}",
                         op_sp.offset
                     )
                 })?
             }
             Token::Quoted(_) | Token::Ident(_) if negated => op_sp,
             _ => anyhow::bail!(
-                "Invalid operator {:?} for domain architecture field '{field_name}' at byte offset {} (expected =, !=, ~=, CONTAINS, or NOT)",
+                "Invalid operator {:?} for domain architecture field '{field_name}' at byte offset {} (expected =, !=, ~=, !~=, CONTAINS, or NOT)",
                 op_sp.tok,
                 op_sp.offset
             ),
@@ -881,7 +906,7 @@ impl<'a> Parser<'a> {
                 val_sp.offset
             )
         })?;
-        Ok(FieldPredicate::DomainArch(pattern))
+        Ok(FilterExpr::Pred(FieldPredicate::DomainArch(pattern)))
     }
 
     pub(super) fn parse_clade_predicate(
@@ -896,8 +921,7 @@ impl<'a> Parser<'a> {
         if let Some(in_off) = self.consume_ident_eq("IN") {
             let mut selectors = Vec::new();
             self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
-                let raw = extract_string_token(fname, item_sp)?;
-                let sel = pvault_storage::taxonomy::CladeSelector::parse(&raw);
+                let sel = parse_validated_clade_selector(fname, item_sp)?;
                 if !selectors.contains(&sel) {
                     selectors.push(sel);
                 }
@@ -928,8 +952,7 @@ impl<'a> Parser<'a> {
                 op.as_str()
             )
         })?;
-        let raw = extract_string_token(field_name, val_sp)?;
-        let sel = pvault_storage::taxonomy::CladeSelector::parse(&raw);
+        let sel = parse_validated_clade_selector(field_name, val_sp)?;
         let pol = if op == CompOp::Eq {
             PredicatePolarity::Positive
         } else {
@@ -953,7 +976,7 @@ impl<'a> Parser<'a> {
 
         let op_sp = self.next().ok_or_else(|| {
             anyhow::anyhow!(
-                "Expected operator (=, !=, ~=, CONTAINS, NOT) after motif field '{field_name}'"
+                "Expected operator (=, !=, ~=, !~=, CONTAINS, NOT) after motif field '{field_name}'"
             )
         })?;
 
@@ -972,25 +995,31 @@ impl<'a> Parser<'a> {
                     op_sp.offset
                 )
             })?,
-            Token::Op(CompOp::Ne) => {
-                negated = !negated;
+            Token::NotTildeEq | Token::Op(CompOp::Ne) => {
+                if negated {
+                    anyhow::bail!(
+                        "Double negation ('NOT !=' / 'NOT !~=') is not allowed for field '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    );
+                }
+                negated = true;
                 self.next().ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Expected PROSITE pattern string after '!=' for '{field_name}' at byte offset {}",
+                        "Expected PROSITE pattern string after negated operator for '{field_name}' at byte offset {}",
                         op_sp.offset
                     )
                 })?
             }
             Token::Quoted(_) | Token::Ident(_) | Token::Handle(_) if negated => op_sp,
             _ => anyhow::bail!(
-                "Invalid operator {:?} for motif field '{field_name}' at byte offset {} (expected =, !=, ~=, CONTAINS, or NOT)",
+                "Invalid operator {:?} for motif field '{field_name}' at byte offset {} (expected =, !=, ~=, !~=, CONTAINS, or NOT)",
                 op_sp.tok,
                 op_sp.offset
             ),
         };
 
         if matches!(
-            self.peek().map(|t| t.tok),
+            self.peek().map(|t| &t.tok),
             Some(Token::DotDot | Token::DotDotEq)
         ) {
             anyhow::bail!(
@@ -1035,11 +1064,21 @@ impl<'a> Parser<'a> {
     }
 
     fn extract_motif_pattern_literal(
-        val_sp: SpannedToken<'_>,
+        val_sp: &SpannedToken<'_>,
         field_name: &str,
     ) -> anyhow::Result<String> {
-        match val_sp.tok {
-            Token::Quoted(s) | Token::Ident(s) => {
+        match &val_sp.tok {
+            Token::Quoted(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!(
+                        "Empty motif pattern for field '{field_name}' at byte offset {}",
+                        val_sp.offset
+                    );
+                }
+                Ok(trimmed.to_owned())
+            }
+            Token::Ident(s) => {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
                     anyhow::bail!(
@@ -1078,13 +1117,14 @@ impl<'a> Parser<'a> {
             offset: lp_off,
         }) = self.peek()
         {
+            let lp_off = *lp_off;
             self.next();
             let win_sp = self.next().ok_or_else(|| {
                 anyhow::anyhow!(
                     "Expected integer window length ({MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN}) inside '{field_name}(...)' at byte offset {lp_off}"
                 )
             })?;
-            let (Token::Number(win_str) | Token::Ident(win_str)) = win_sp.tok else {
+            let Some(win_str) = token_scalar_str(&win_sp.tok) else {
                 anyhow::bail!(
                     "Expected integer window length ({MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN}) inside '{field_name}(...)' at byte offset {}, found {:?}",
                     win_sp.offset,
@@ -1143,7 +1183,7 @@ impl<'a> Parser<'a> {
 
         let op_sp = self.next().ok_or_else(|| {
             anyhow::anyhow!(
-                "Expected operator (=, !=, ~=, CONTAINS, NOT) after 3D constellation field '{field_name}'"
+                "Expected operator (=, !=, ~=, !~=, CONTAINS, NOT) after 3D constellation field '{field_name}'"
             )
         })?;
 
@@ -1162,18 +1202,24 @@ impl<'a> Parser<'a> {
                     op_sp.offset
                 )
             })?,
-            Token::Op(CompOp::Ne) => {
-                negated = !negated;
+            Token::NotTildeEq | Token::Op(CompOp::Ne) => {
+                if negated {
+                    anyhow::bail!(
+                        "Double negation ('NOT !=' / 'NOT !~=') is not allowed for field '{field_name}' at byte offset {}",
+                        op_sp.offset
+                    );
+                }
+                negated = true;
                 self.next().ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Expected 3D constellation string after '!=' for '{field_name}' at byte offset {}",
+                        "Expected 3D constellation string after negated operator for '{field_name}' at byte offset {}",
                         op_sp.offset
                     )
                 })?
             }
             Token::Quoted(_) | Token::Ident(_) if negated => op_sp,
             _ => anyhow::bail!(
-                "Invalid operator {:?} for 3D constellation field '{field_name}' at byte offset {} (expected =, !=, ~=, CONTAINS, or NOT)",
+                "Invalid operator {:?} for 3D constellation field '{field_name}' at byte offset {} (expected =, !=, ~=, !~=, CONTAINS, or NOT)",
                 op_sp.tok,
                 op_sp.offset
             ),
@@ -1198,10 +1244,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    pub(super) fn parse_abs_predicate(
-        &mut self,
-        abs_offset: usize,
-    ) -> anyhow::Result<FieldPredicate> {
+    pub(super) fn parse_abs_predicate(&mut self, abs_offset: usize) -> anyhow::Result<FilterExpr> {
         if !matches!(
             self.next(),
             Some(SpannedToken {
@@ -1228,6 +1271,7 @@ impl<'a> Parser<'a> {
         let Some(field) = CanonicalFilterField::parse_str(field_raw) else {
             return Err(super::unknown_field_error(field_raw, field_sp.offset));
         };
+        self.validate_field_in_scope(field, field_raw, field_sp.offset)?;
         let term_win = self.parse_optional_abs_terminal_window(field, field_raw)?;
         let target = self.parse_abs_target_value(field_raw, abs_offset)?;
         if !matches!(
@@ -1255,31 +1299,35 @@ impl<'a> Parser<'a> {
         };
         let tol_sp = self.next().ok_or_else(|| {
             anyhow::anyhow!(
-                "Expected non-negative numeric tolerance after '{}' for 'ABS({field_raw} - {target})' at byte offset {}",
+                "Expected numeric tolerance after '{}' for 'ABS({field_raw} - {target})' at byte offset {}",
                 op.as_str(),
                 op_sp.offset
             )
         })?;
-        let (Token::Number(tol_str) | Token::Ident(tol_str)) = tol_sp.tok else {
+        let Some(tol_str) = token_scalar_str(&tol_sp.tok) else {
             anyhow::bail!(
-                "Expected non-negative numeric tolerance for 'ABS({field_raw} - {target})' at byte offset {}, found {:?}",
+                "Expected numeric tolerance for 'ABS({field_raw} - {target})' at byte offset {}, found {:?}",
                 tol_sp.offset,
                 tol_sp.tok
             );
         };
-        let tol = parse_non_negative_f32(field_raw, tol_str, tol_sp.offset)?;
-        let polarity = match op {
-            CompOp::Le | CompOp::Lt | CompOp::Eq => PredicatePolarity::Positive,
-            CompOp::Ge | CompOp::Gt | CompOp::Ne => PredicatePolarity::Negated,
-        };
-        build_abs_field_predicate(&AbsWindowSpec {
+        let tol = parse_f32(field_raw, tol_str, tol_sp.offset)?;
+        if tol >= 0.0 && (!(target - tol).is_finite() || !(target + tol).is_finite()) {
+            anyhow::bail!(
+                "Numeric overflow in 'ABS({field_raw} - {target}) {} {tol}' at byte offset {} (bounds exceed finite f32 range)",
+                op.as_str(),
+                tol_sp.offset
+            );
+        }
+        build_abs_filter_expr(&AbsQuerySpec {
             field,
             field_raw,
             offset: field_sp.offset,
-            raw_min: target - tol,
-            raw_max: target + tol,
-            polarity,
+            target,
+            tol,
+            op,
             window_len: term_win,
+            scope: self.scope,
         })
     }
 
@@ -1398,21 +1446,22 @@ impl<'a> Parser<'a> {
     }
 }
 
-struct AbsWindowSpec<'a> {
+struct AbsQuerySpec<'a> {
     field: CanonicalFilterField,
     field_raw: &'a str,
     offset: usize,
-    raw_min: f32,
-    raw_max: f32,
-    polarity: PredicatePolarity,
+    target: f32,
+    tol: f32,
+    op: CompOp,
     window_len: u8,
+    scope: FilterScope,
 }
 
 fn abs_biophysics_1d_spec(field: CanonicalFilterField) -> Option<(BiophysicsMetric, f32, f32)> {
     use BiophysicsMetric as Bm;
     use CanonicalFilterField as F;
     Some(match field {
-        F::Pi => (Bm::IsoelectricPoint, f32::NEG_INFINITY, f32::INFINITY),
+        F::Pi => (Bm::IsoelectricPoint, 0.0, 14.0),
         F::Charge => (Bm::NetChargePh74, f32::NEG_INFINITY, f32::INFINITY),
         F::Gravy => (Bm::Gravy, f32::NEG_INFINITY, f32::INFINITY),
         F::Cys => (Bm::CysCount, 0.0, f32::INFINITY),
@@ -1450,188 +1499,836 @@ fn abs_structure_3d_spec(field: CanonicalFilterField) -> Option<(Structure3dMetr
     })
 }
 
-fn build_abs_field_predicate(spec: &AbsWindowSpec<'_>) -> anyhow::Result<FieldPredicate> {
+/// Returns the scope- and modality-preserving tautology expression for `field` (`INV-DSL-ABS-EXACT-1`).
+fn abs_tautology_expr(field: CanonicalFilterField, scope: FilterScope) -> FilterExpr {
+    use CanonicalFilterField as F;
+    use Structure3dMetric as Sm;
+    match field {
+        F::Plddt => FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Sm::Plddt,
+            pred: NumericPredicate::Between {
+                min: 0.0,
+                max: 100.0,
+                polarity: PredicatePolarity::Positive,
+            },
+        }),
+        F::MinPlddt => FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Sm::MinPlddt,
+            pred: NumericPredicate::Between {
+                min: 0.0,
+                max: 100.0,
+                polarity: PredicatePolarity::Positive,
+            },
+        }),
+        F::BFactor => FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Sm::BFactor,
+            pred: NumericPredicate::Between {
+                min: 0.5,
+                max: 127.5,
+                polarity: PredicatePolarity::Positive,
+            },
+        }),
+        F::MaxBFactor => FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Sm::MaxBFactor,
+            pred: NumericPredicate::Between {
+                min: 0.5,
+                max: 127.5,
+                polarity: PredicatePolarity::Positive,
+            },
+        }),
+        F::Resolution => FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Sm::Resolution,
+            pred: NumericPredicate::Compare {
+                op: CompOp::Ge,
+                val: 0.01,
+            },
+        }),
+        F::Conformations
+        | F::HelixPct
+        | F::SheetPct
+        | F::CoilPct
+        | F::HingeResidues
+        | F::HingeRmsd => {
+            if scope == FilterScope::Chain {
+                FilterExpr::All
+            } else {
+                FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+            }
+        }
+        F::NTermGravy | F::NTermCharge => FilterExpr::Pred(FieldPredicate::HasIntactNTerm(true)),
+        F::CTermGravy | F::CTermCharge => FilterExpr::Pred(FieldPredicate::HasIntactCTerm(true)),
+        F::Pe => FilterExpr::Pred(FieldPredicate::Pe(NumericPredicate::Between {
+            min: 1,
+            max: 5,
+            polarity: PredicatePolarity::Positive,
+        })),
+        _ => FilterExpr::All,
+    }
+}
+
+struct AbsFloatBounds {
+    c: f32,
+    d: f32,
+    lo: f32,
+    hi: f32,
+    dom_lo: f32,
+    dom_hi: f32,
+}
+
+fn lower_abs_float_expr<W>(spec: &AbsQuerySpec<'_>, dom_lo: f32, dom_hi: f32, wrap: W) -> FilterExpr
+where
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    let taut = || abs_tautology_expr(spec.field, spec.scope);
+    let c = spec.target;
+    let d = spec.tol;
+    if d < 0.0 {
+        return match spec.op {
+            CompOp::Le | CompOp::Lt | CompOp::Eq => FilterExpr::Empty,
+            CompOp::Ge | CompOp::Gt | CompOp::Ne => taut(),
+        };
+    }
+    let bounds = AbsFloatBounds {
+        c,
+        d,
+        lo: c - d,
+        hi: c + d,
+        dom_lo,
+        dom_hi,
+    };
+    match spec.op {
+        CompOp::Le => {
+            if bounds.hi < dom_lo || bounds.lo > dom_hi {
+                FilterExpr::Empty
+            } else {
+                FilterExpr::Pred(wrap(NumericPredicate::Between {
+                    min: bounds.lo.max(dom_lo),
+                    max: bounds.hi.min(dom_hi),
+                    polarity: PredicatePolarity::Positive,
+                }))
+            }
+        }
+        CompOp::Lt => lower_abs_float_lt(&bounds, taut, wrap),
+        CompOp::Ge => lower_abs_float_ge(&bounds, taut, wrap),
+        CompOp::Gt => {
+            if bounds.hi < dom_lo || bounds.lo > dom_hi {
+                taut()
+            } else if bounds.lo <= dom_lo && bounds.hi >= dom_hi {
+                FilterExpr::Empty
+            } else {
+                FilterExpr::Pred(wrap(NumericPredicate::Between {
+                    min: bounds.lo.max(dom_lo),
+                    max: bounds.hi.min(dom_hi),
+                    polarity: PredicatePolarity::Negated,
+                }))
+            }
+        }
+        CompOp::Eq => lower_abs_float_eq(&bounds, wrap),
+        CompOp::Ne => lower_abs_float_ne(&bounds, taut, wrap),
+    }
+}
+
+fn lower_abs_float_lt<Taut, W>(b: &AbsFloatBounds, taut: Taut, wrap: W) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    if b.d == 0.0 || b.hi <= b.dom_lo || b.lo >= b.dom_hi {
+        FilterExpr::Empty
+    } else if b.lo < b.dom_lo && b.hi > b.dom_hi {
+        taut()
+    } else if b.lo < b.dom_lo {
+        FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Lt,
+            val: b.hi,
+        }))
+    } else if b.hi > b.dom_hi {
+        FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Gt,
+            val: b.lo,
+        }))
+    } else {
+        FilterExpr::And(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Gt,
+                val: b.lo,
+            })),
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Lt,
+                val: b.hi,
+            })),
+        ])
+    }
+}
+
+fn lower_abs_float_ge<Taut, W>(b: &AbsFloatBounds, taut: Taut, wrap: W) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    if b.d == 0.0 || b.lo >= b.dom_hi || b.hi <= b.dom_lo {
+        taut()
+    } else if b.lo < b.dom_lo && b.hi > b.dom_hi {
+        FilterExpr::Empty
+    } else if b.lo >= b.dom_lo && b.hi > b.dom_hi {
+        FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Le,
+            val: b.lo,
+        }))
+    } else if b.lo < b.dom_lo && b.hi <= b.dom_hi {
+        FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Ge,
+            val: b.hi,
+        }))
+    } else {
+        FilterExpr::Or(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Le,
+                val: b.lo,
+            })),
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Ge,
+                val: b.hi,
+            })),
+        ])
+    }
+}
+
+fn lower_abs_float_eq<W>(b: &AbsFloatBounds, wrap: W) -> FilterExpr
+where
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    if b.d == 0.0 {
+        return if (b.dom_lo..=b.dom_hi).contains(&b.c) {
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val: b.c,
+            }))
+        } else {
+            FilterExpr::Empty
+        };
+    }
+    let lo_ok = (b.dom_lo..=b.dom_hi).contains(&b.lo);
+    let hi_ok = (b.dom_lo..=b.dom_hi).contains(&b.hi);
+    match (lo_ok, hi_ok) {
+        (false, false) => FilterExpr::Empty,
+        (true, false) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Eq,
+            val: b.lo,
+        })),
+        (false, true) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Eq,
+            val: b.hi,
+        })),
+        (true, true) => FilterExpr::Or(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val: b.lo,
+            })),
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val: b.hi,
+            })),
+        ]),
+    }
+}
+
+fn lower_abs_float_ne<Taut, W>(b: &AbsFloatBounds, taut: Taut, wrap: W) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    if b.d == 0.0 {
+        return if (b.dom_lo..=b.dom_hi).contains(&b.c) {
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Ne,
+                val: b.c,
+            }))
+        } else {
+            taut()
+        };
+    }
+    let lo_ok = (b.dom_lo..=b.dom_hi).contains(&b.lo);
+    let hi_ok = (b.dom_lo..=b.dom_hi).contains(&b.hi);
+    match (lo_ok, hi_ok) {
+        (false, false) => taut(),
+        (true, false) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Ne,
+            val: b.lo,
+        })),
+        (false, true) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Ne,
+            val: b.hi,
+        })),
+        (true, true) => FilterExpr::And(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Ne,
+                val: b.lo,
+            })),
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Ne,
+                val: b.hi,
+            })),
+        ]),
+    }
+}
+
+fn build_abs_filter_expr(spec: &AbsQuerySpec<'_>) -> anyhow::Result<FilterExpr> {
     use CanonicalFilterField as F;
     use TerminalMetricKind as Tmk;
     use TerminusKind as Tk;
 
-    if let Some((metric, lo, hi)) = abs_biophysics_1d_spec(spec.field) {
-        return Ok(FieldPredicate::Biophysics1d {
-            metric,
-            pred: NumericPredicate::Between {
-                min: spec.raw_min.clamp(lo, hi),
-                max: spec.raw_max.clamp(lo, hi),
-                polarity: spec.polarity,
-            },
-        });
+    if let Some((metric, dom_lo, dom_hi)) = abs_biophysics_1d_spec(spec.field) {
+        return Ok(lower_abs_float_expr(spec, dom_lo, dom_hi, |pred| {
+            FieldPredicate::Biophysics1d { metric, pred }
+        }));
     }
-    if let Some((metric, lo, hi)) = abs_structure_3d_spec(spec.field) {
-        return Ok(FieldPredicate::Structure3d {
-            metric,
-            pred: NumericPredicate::Between {
-                min: spec.raw_min.clamp(lo, hi),
-                max: spec.raw_max.clamp(lo, hi),
-                polarity: spec.polarity,
-            },
-        });
+    if let Some((metric, dom_lo, dom_hi)) = abs_structure_3d_spec(spec.field) {
+        return Ok(lower_abs_float_expr(spec, dom_lo, dom_hi, |pred| {
+            FieldPredicate::Structure3d { metric, pred }
+        }));
     }
-    let f32_between = NumericPredicate::Between {
-        min: spec.raw_min,
-        max: spec.raw_max,
-        polarity: spec.polarity,
-    };
+    let win = spec.window_len;
     match spec.field {
-        F::ConservedPct => Ok(FieldPredicate::ConservedPct(NumericPredicate::Between {
-            min: spec.raw_min.clamp(0.0, 100.0),
-            max: spec.raw_max.clamp(0.0, 100.0),
-            polarity: spec.polarity,
-        })),
-        F::NTermGravy => Ok(FieldPredicate::TerminalBiophysics(
-            TerminalWindowPredicate {
-                terminus: Tk::NTerm,
-                metric: Tmk::Gravy,
-                window_len: spec.window_len,
-                bounds: f32_between,
+        F::ConservedPct => Ok(lower_abs_float_expr(
+            spec,
+            0.0,
+            100.0,
+            FieldPredicate::ConservedPct,
+        )),
+        F::NTermGravy => Ok(lower_abs_float_expr(
+            spec,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            |bounds| {
+                FieldPredicate::TerminalBiophysics(TerminalWindowPredicate {
+                    terminus: Tk::NTerm,
+                    metric: Tmk::Gravy,
+                    window_len: win,
+                    bounds,
+                })
             },
         )),
-        F::CTermGravy => Ok(FieldPredicate::TerminalBiophysics(
-            TerminalWindowPredicate {
-                terminus: Tk::CTerm,
-                metric: Tmk::Gravy,
-                window_len: spec.window_len,
-                bounds: f32_between,
+        F::CTermGravy => Ok(lower_abs_float_expr(
+            spec,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            |bounds| {
+                FieldPredicate::TerminalBiophysics(TerminalWindowPredicate {
+                    terminus: Tk::CTerm,
+                    metric: Tmk::Gravy,
+                    window_len: win,
+                    bounds,
+                })
             },
         )),
-        F::NTermCharge => Ok(FieldPredicate::TerminalBiophysics(
-            TerminalWindowPredicate {
-                terminus: Tk::NTerm,
-                metric: Tmk::NetChargePh74,
-                window_len: spec.window_len,
-                bounds: f32_between,
+        F::NTermCharge => Ok(lower_abs_float_expr(
+            spec,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            |bounds| {
+                FieldPredicate::TerminalBiophysics(TerminalWindowPredicate {
+                    terminus: Tk::NTerm,
+                    metric: Tmk::NetChargePh74,
+                    window_len: win,
+                    bounds,
+                })
             },
         )),
-        F::CTermCharge => Ok(FieldPredicate::TerminalBiophysics(
-            TerminalWindowPredicate {
-                terminus: Tk::CTerm,
-                metric: Tmk::NetChargePh74,
-                window_len: spec.window_len,
-                bounds: f32_between,
+        F::CTermCharge => Ok(lower_abs_float_expr(
+            spec,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            |bounds| {
+                FieldPredicate::TerminalBiophysics(TerminalWindowPredicate {
+                    terminus: Tk::CTerm,
+                    metric: Tmk::NetChargePh74,
+                    window_len: win,
+                    bounds,
+                })
             },
         )),
-        _ => build_abs_integer_field_predicate(spec),
+        _ => build_abs_integer_filter_expr(spec),
     }
 }
 
-fn build_abs_integer_field_predicate(spec: &AbsWindowSpec<'_>) -> anyhow::Result<FieldPredicate> {
+#[inline]
+fn f64_to_i64_saturating(v: f64) -> i64 {
+    if v <= -9_000_000_000_000_000.0 {
+        i64::MIN / 2
+    } else if v >= 9_000_000_000_000_000.0 {
+        i64::MAX / 2
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "v is bounded to [-9e15, 9e15], exact integer range inside i64"
+        )]
+        {
+            v as i64
+        }
+    }
+}
+
+#[inline]
+fn exact_int_in_domain(v: f64, dom_lo: i64, dom_hi: i64) -> Option<u32> {
+    if v.fract() != 0.0 || v < 0.0 || v > f64::from(u32::MAX) {
+        return None;
+    }
+    let k = f64_to_i64_saturating(v);
+    if (dom_lo..=dom_hi).contains(&k) {
+        u32::try_from(k).ok()
+    } else {
+        None
+    }
+}
+
+struct AbsIntBounds {
+    c: f64,
+    d: f64,
+    lo: f64,
+    hi: f64,
+    dom_lo: i64,
+    dom_hi: i64,
+}
+
+fn lower_abs_int_expr<W>(spec: &AbsQuerySpec<'_>, dom_lo: i64, dom_hi: i64, wrap: W) -> FilterExpr
+where
+    W: Fn(NumericPredicate<u32>) -> FieldPredicate,
+{
+    let taut = || abs_tautology_expr(spec.field, spec.scope);
+    let c = f64::from(spec.target);
+    let d = f64::from(spec.tol);
+    if d < 0.0 {
+        return match spec.op {
+            CompOp::Le | CompOp::Lt | CompOp::Eq => FilterExpr::Empty,
+            CompOp::Ge | CompOp::Gt | CompOp::Ne => taut(),
+        };
+    }
+    let b = AbsIntBounds {
+        c,
+        d,
+        lo: c - d,
+        hi: c + d,
+        dom_lo,
+        dom_hi,
+    };
+    match spec.op {
+        CompOp::Le | CompOp::Lt | CompOp::Gt => lower_abs_int_range(&b, spec.op, taut, wrap),
+        CompOp::Ge => lower_abs_int_ge(&b, taut, wrap),
+        CompOp::Eq => lower_abs_int_eq(&b, wrap),
+        CompOp::Ne => lower_abs_int_ne(&b, taut, wrap),
+    }
+}
+
+fn lower_abs_int_range<Taut, W>(b: &AbsIntBounds, op: CompOp, taut: Taut, wrap: W) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<u32>) -> FieldPredicate,
+{
+    match op {
+        CompOp::Le => {
+            let k_lo = f64_to_i64_saturating(b.lo.ceil());
+            let k_hi = f64_to_i64_saturating(b.hi.floor());
+            if k_lo > k_hi || k_hi < b.dom_lo || k_lo > b.dom_hi {
+                FilterExpr::Empty
+            } else {
+                FilterExpr::Pred(wrap(NumericPredicate::Between {
+                    min: u32::try_from(k_lo.max(b.dom_lo)).unwrap_or(0),
+                    max: u32::try_from(k_hi.min(b.dom_hi)).unwrap_or(u32::MAX),
+                    polarity: PredicatePolarity::Positive,
+                }))
+            }
+        }
+        CompOp::Lt => {
+            if b.d == 0.0 {
+                return FilterExpr::Empty;
+            }
+            // Strict open interval (lo, hi): integers k satisfy floor(lo) + 1 <= k <= ceil(hi) - 1.
+            let k_lo = f64_to_i64_saturating(b.lo.floor()).saturating_add(1);
+            let k_hi = f64_to_i64_saturating(b.hi.ceil()).saturating_sub(1);
+            if k_lo > k_hi || k_hi < b.dom_lo || k_lo > b.dom_hi {
+                FilterExpr::Empty
+            } else {
+                FilterExpr::Pred(wrap(NumericPredicate::Between {
+                    min: u32::try_from(k_lo.max(b.dom_lo)).unwrap_or(0),
+                    max: u32::try_from(k_hi.min(b.dom_hi)).unwrap_or(u32::MAX),
+                    polarity: PredicatePolarity::Positive,
+                }))
+            }
+        }
+        CompOp::Gt => {
+            let f_lo = f64_to_i64_saturating(b.lo.ceil());
+            let f_hi = f64_to_i64_saturating(b.hi.floor());
+            if f_lo > f_hi || f_hi < b.dom_lo || f_lo > b.dom_hi {
+                taut()
+            } else if f_lo <= b.dom_lo && f_hi >= b.dom_hi {
+                FilterExpr::Empty
+            } else {
+                FilterExpr::Pred(wrap(NumericPredicate::Between {
+                    min: u32::try_from(f_lo.max(b.dom_lo)).unwrap_or(0),
+                    max: u32::try_from(f_hi.min(b.dom_hi)).unwrap_or(u32::MAX),
+                    polarity: PredicatePolarity::Negated,
+                }))
+            }
+        }
+        _ => taut(),
+    }
+}
+
+fn lower_abs_int_ge<Taut, W>(b: &AbsIntBounds, taut: Taut, wrap: W) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<u32>) -> FieldPredicate,
+{
+    if b.d == 0.0 {
+        return taut();
+    }
+    let left = f64_to_i64_saturating(b.lo.floor());
+    let right = f64_to_i64_saturating(b.hi.ceil());
+    if left.saturating_add(1) >= right || left >= b.dom_hi || right <= b.dom_lo {
+        return taut();
+    }
+    let left_ok = left >= b.dom_lo;
+    let right_ok = right <= b.dom_hi;
+    match (left_ok, right_ok) {
+        (false, false) => FilterExpr::Empty,
+        (true, false) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Le,
+            val: u32::try_from(left).unwrap_or(u32::MAX),
+        })),
+        (false, true) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Ge,
+            val: u32::try_from(right).unwrap_or(0),
+        })),
+        (true, true) => FilterExpr::Or(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Le,
+                val: u32::try_from(left).unwrap_or(u32::MAX),
+            })),
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Ge,
+                val: u32::try_from(right).unwrap_or(0),
+            })),
+        ]),
+    }
+}
+
+fn lower_abs_int_eq<W>(b: &AbsIntBounds, wrap: W) -> FilterExpr
+where
+    W: Fn(NumericPredicate<u32>) -> FieldPredicate,
+{
+    if b.d == 0.0 {
+        return match exact_int_in_domain(b.c, b.dom_lo, b.dom_hi) {
+            Some(k) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val: k,
+            })),
+            None => FilterExpr::Empty,
+        };
+    }
+    match (
+        exact_int_in_domain(b.lo, b.dom_lo, b.dom_hi),
+        exact_int_in_domain(b.hi, b.dom_lo, b.dom_hi),
+    ) {
+        (None, None) => FilterExpr::Empty,
+        (Some(k), None) | (None, Some(k)) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Eq,
+            val: k,
+        })),
+        (Some(k1), Some(k2)) => FilterExpr::Or(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val: k1,
+            })),
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val: k2,
+            })),
+        ]),
+    }
+}
+
+fn lower_abs_int_ne<Taut, W>(b: &AbsIntBounds, taut: Taut, wrap: W) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<u32>) -> FieldPredicate,
+{
+    if b.d == 0.0 {
+        return match exact_int_in_domain(b.c, b.dom_lo, b.dom_hi) {
+            Some(k) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Ne,
+                val: k,
+            })),
+            None => taut(),
+        };
+    }
+    match (
+        exact_int_in_domain(b.lo, b.dom_lo, b.dom_hi),
+        exact_int_in_domain(b.hi, b.dom_lo, b.dom_hi),
+    ) {
+        (None, None) => taut(),
+        (Some(k), None) | (None, Some(k)) => FilterExpr::Pred(wrap(NumericPredicate::Compare {
+            op: CompOp::Ne,
+            val: k,
+        })),
+        (Some(k1), Some(k2)) => FilterExpr::And(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Ne,
+                val: k1,
+            })),
+            FilterExpr::Pred(wrap(NumericPredicate::Compare {
+                op: CompOp::Ne,
+                val: k2,
+            })),
+        ]),
+    }
+}
+
+fn map_u32_pred<T, F>(pred: NumericPredicate<u32>, f: F) -> NumericPredicate<T>
+where
+    T: Copy,
+    F: Fn(u32) -> T,
+{
+    match pred {
+        NumericPredicate::Compare { op, val } => NumericPredicate::Compare { op, val: f(val) },
+        NumericPredicate::Between { min, max, polarity } => NumericPredicate::Between {
+            min: f(min),
+            max: f(max),
+            polarity,
+        },
+        NumericPredicate::InSet { values, polarity } => NumericPredicate::InSet {
+            values: values.into_iter().map(f).collect(),
+            polarity,
+        },
+    }
+}
+
+fn build_abs_integer_filter_expr(spec: &AbsQuerySpec<'_>) -> anyhow::Result<FilterExpr> {
     use CanonicalFilterField as F;
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "Bounds are clamped to finite non-negative integer ranges before casting"
-    )]
-    let (lo_u32, hi_u32) = (
-        spec.raw_min.ceil().clamp(0.0, 4_294_967_040.0) as u32,
-        spec.raw_max.floor().clamp(0.0, 4_294_967_040.0) as u32,
-    );
-    if lo_u32 > hi_u32 {
-        anyhow::bail!(
-            "Empty integer target window [{}, {}] for field '{}' at byte offset {}",
-            spec.raw_min,
-            spec.raw_max,
-            spec.field_raw,
-            spec.offset
-        );
-    }
-    let polarity = spec.polarity;
-    let u16_bounds = || NumericPredicate::Between {
-        min: u16::try_from(lo_u32).unwrap_or(u16::MAX),
-        max: u16::try_from(hi_u32).unwrap_or(u16::MAX),
-        polarity,
+    let to_u16 = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
+    let to_u8 = |v: u32| u8::try_from(v).unwrap_or(u8::MAX);
+    let to_pct = |v: u32| {
+        Percentage::new(u8::try_from(v).unwrap_or(100).min(100)).unwrap_or(Percentage::FULL)
     };
-    let u8_bounds = || NumericPredicate::Between {
-        min: u8::try_from(lo_u32).unwrap_or(u8::MAX),
-        max: u8::try_from(hi_u32).unwrap_or(u8::MAX),
-        polarity,
-    };
-    match spec.field {
-        F::Len => Ok(FieldPredicate::SeqLen(u16_bounds())),
-        F::CentroidLen => Ok(FieldPredicate::CentroidLen(u16_bounds())),
-        F::LongestIdr => Ok(FieldPredicate::LongestIdr(u16_bounds())),
-        F::ClusterSize => Ok(FieldPredicate::ClusterSize(NumericPredicate::Between {
-            min: lo_u32,
-            max: hi_u32,
-            polarity,
-        })),
-        F::TmHelices => Ok(FieldPredicate::TmHelices(u8_bounds())),
-        F::CoiledCoils => Ok(FieldPredicate::CoiledCoils(u8_bounds())),
-        F::Pe => Ok(FieldPredicate::Pe(NumericPredicate::Between {
-            min: u8::try_from(lo_u32).unwrap_or(5).min(5),
-            max: u8::try_from(hi_u32).unwrap_or(5).min(5),
-            polarity,
-        })),
-        F::PctId => Ok(FieldPredicate::PctId(NumericPredicate::Between {
-            min: Percentage::new(u8::try_from(lo_u32).unwrap_or(100).min(100))
-                .unwrap_or(Percentage::ZERO),
-            max: Percentage::new(u8::try_from(hi_u32).unwrap_or(100).min(100))
-                .unwrap_or(Percentage::FULL),
-            polarity,
-        })),
-        F::Cov => Ok(FieldPredicate::Cov(NumericPredicate::Between {
-            min: Percentage::new(u8::try_from(lo_u32).unwrap_or(100).min(100))
-                .unwrap_or(Percentage::ZERO),
-            max: Percentage::new(u8::try_from(hi_u32).unwrap_or(100).min(100))
-                .unwrap_or(Percentage::FULL),
-            polarity,
-        })),
+
+    let expr = match spec.field {
+        F::Len => lower_abs_int_expr(spec, 0, i64::from(u16::MAX), |p| {
+            FieldPredicate::SeqLen(map_u32_pred(p, to_u16))
+        }),
+        F::CentroidLen => lower_abs_int_expr(spec, 0, i64::from(u16::MAX), |p| {
+            FieldPredicate::CentroidLen(map_u32_pred(p, to_u16))
+        }),
+        F::LongestIdr => lower_abs_int_expr(spec, 0, i64::from(u16::MAX), |p| {
+            FieldPredicate::LongestIdr(map_u32_pred(p, to_u16))
+        }),
+        F::ClusterSize => {
+            lower_abs_int_expr(spec, 0, i64::from(u32::MAX), FieldPredicate::ClusterSize)
+        }
+        F::ChainCount => {
+            lower_abs_int_expr(spec, 0, i64::from(u32::MAX), FieldPredicate::ChainCount)
+        }
+        F::TmHelices => lower_abs_int_expr(spec, 0, i64::from(u8::MAX), |p| {
+            FieldPredicate::TmHelices(map_u32_pred(p, to_u8))
+        }),
+        F::CoiledCoils => lower_abs_int_expr(spec, 0, i64::from(u8::MAX), |p| {
+            FieldPredicate::CoiledCoils(map_u32_pred(p, to_u8))
+        }),
+        F::Pe => lower_abs_int_expr(spec, 1, 5, |p| {
+            FieldPredicate::Pe(map_u32_pred(p, |v| u8::try_from(v).unwrap_or(5).min(5)))
+        }),
+        F::PctId => lower_abs_int_expr(spec, 0, 100, |p| {
+            FieldPredicate::PctId(map_u32_pred(p, to_pct))
+        }),
+        F::Cov => lower_abs_int_expr(spec, 0, 100, |p| {
+            FieldPredicate::Cov(map_u32_pred(p, to_pct))
+        }),
         _ => anyhow::bail!(
             "Field '{}' at byte offset {} does not support numeric ABS(<field> - <target>) window predicates",
             spec.field_raw,
             spec.offset
         ),
+    };
+    Ok(expr)
+}
+
+fn parse_bool_literal(s: &str, field_name: &str, offset: usize) -> anyhow::Result<bool> {
+    if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes") || s == "1" {
+        Ok(true)
+    } else if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") || s == "0" {
+        Ok(false)
+    } else {
+        anyhow::bail!(
+            "Invalid boolean value '{s}' for '{field_name}' at byte offset {offset} (expected true or false)"
+        );
     }
 }
 
-fn extract_string_token(field_name: &str, sp: SpannedToken<'_>) -> anyhow::Result<String> {
-    match sp.tok {
-        Token::Quoted(s) | Token::Ident(s) | Token::Number(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                anyhow::bail!(
-                    "Empty string literal for field '{field_name}' at byte offset {}",
-                    sp.offset
-                );
-            }
-            Ok(trimmed.to_owned())
+fn parse_validated_clade_selector(
+    field_name: &str,
+    sp: &SpannedToken<'_>,
+) -> anyhow::Result<pvault_storage::taxonomy::CladeSelector> {
+    let raw = extract_string_token(field_name, sp)?;
+    let trimmed = raw.trim();
+    if matches!(sp.tok, Token::Number(_)) || trimmed.parse::<i64>().is_ok() {
+        let tax_id = parse_tax_id(field_name, trimmed, sp.offset)?;
+        if tax_id.get() == 0 {
+            anyhow::bail!(
+                "Invalid clade TaxId '0' for field '{field_name}' at byte offset {} (expected a positive NCBI TaxId >= 1 or clade scientific name)",
+                sp.offset
+            );
         }
-        _ => anyhow::bail!(
+        return Ok(pvault_storage::taxonomy::CladeSelector::ByTaxId(tax_id));
+    }
+    Ok(pvault_storage::taxonomy::CladeSelector::parse(trimmed))
+}
+
+fn extract_string_token(field_name: &str, sp: &SpannedToken<'_>) -> anyhow::Result<String> {
+    let Some(s) = token_scalar_str(&sp.tok) else {
+        anyhow::bail!(
             "Expected string or identifier value for field '{field_name}' at byte offset {}, found {:?}",
             sp.offset,
             sp.tok
-        ),
+        );
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "Empty string literal for field '{field_name}' at byte offset {}",
+            sp.offset
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+enum LikePatternOutcome {
+    FoldAll,
+    FoldEmpty,
+    Pred(StringMatchPredicate),
+}
+
+impl LikePatternOutcome {
+    fn into_expr<W>(self, wrap: W) -> FilterExpr
+    where
+        W: FnOnce(StringMatchPredicate) -> FieldPredicate,
+    {
+        match self {
+            Self::FoldAll => FilterExpr::All,
+            Self::FoldEmpty => FilterExpr::Empty,
+            Self::Pred(sp) => FilterExpr::Pred(wrap(sp)),
+        }
     }
 }
 
-fn classify_like_pattern(raw_pat: &str, polarity: PredicatePolarity) -> StringMatchPredicate {
-    let starts_pct = raw_pat.starts_with('%');
-    let ends_pct = raw_pat.ends_with('%');
-    let core = raw_pat.trim_matches('%');
-    if starts_pct {
-        StringMatchPredicate::Contains {
+fn classify_like_pattern(
+    field_name: &str,
+    raw_pat: &str,
+    polarity: PredicatePolarity,
+) -> anyhow::Result<LikePatternOutcome> {
+    let starts_wild = raw_pat.starts_with(['%', '*']);
+    let ends_wild = raw_pat.ends_with(['%', '*']);
+    let core = raw_pat.trim_matches(['%', '*']);
+    if core.is_empty() {
+        return Ok(match polarity {
+            PredicatePolarity::Positive => LikePatternOutcome::FoldAll,
+            PredicatePolarity::Negated => LikePatternOutcome::FoldEmpty,
+        });
+    }
+    if core.contains(['%', '*']) {
+        anyhow::bail!(
+            "Internal mid-string wildcard in '{raw_pat}' for field '{field_name}' is not supported; use leading/trailing '%' wildcards or combine predicates with AND"
+        );
+    }
+    let pred = match (starts_wild, ends_wild) {
+        (true, true) => StringMatchPredicate::Contains {
             needle: core.to_owned(),
             polarity,
-        }
-    } else if ends_pct {
-        StringMatchPredicate::Prefix {
+        },
+        (true, false) => StringMatchPredicate::Suffix {
+            suffix: core.to_owned(),
+            polarity,
+        },
+        (false, true) => StringMatchPredicate::Prefix {
             prefix: core.to_owned(),
+            polarity,
+        },
+        (false, false) => StringMatchPredicate::Exact {
+            pattern: core.to_owned(),
+            polarity,
+        },
+    };
+    Ok(LikePatternOutcome::Pred(pred))
+}
+
+fn is_valid_trailing_ec_wildcard(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let clean = if trimmed.len() >= 3 && trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"ec") {
+        let rest = trimmed[2..].trim_start();
+        rest.strip_prefix(':')
+            .or_else(|| rest.strip_prefix('='))
+            .unwrap_or(rest)
+            .trim_start()
+    } else {
+        trimmed
+    };
+    let mut cur = clean;
+    let mut stripped = false;
+    while let Some(stem) = cur.strip_suffix(".*").or_else(|| cur.strip_suffix(".-")) {
+        cur = stem;
+        stripped = true;
+    }
+    stripped && !cur.is_empty() && !cur.contains('*') && !cur.contains('%')
+}
+
+fn classify_eq_string_literal(
+    field: CanonicalFilterField,
+    field_name: &str,
+    s: String,
+    default_eq_is_contains: bool,
+    polarity: PredicatePolarity,
+) -> anyhow::Result<LikePatternOutcome> {
+    if field == CanonicalFilterField::Ec {
+        if s.trim_matches(['*', '%']).is_empty() {
+            return Ok(match polarity {
+                PredicatePolarity::Positive => LikePatternOutcome::FoldAll,
+                PredicatePolarity::Negated => LikePatternOutcome::FoldEmpty,
+            });
+        }
+        if s.contains('*') && !s.contains('%') {
+            if is_valid_trailing_ec_wildcard(&s) {
+                return Ok(LikePatternOutcome::Pred(StringMatchPredicate::Exact {
+                    pattern: s,
+                    polarity,
+                }));
+            }
+            anyhow::bail!(
+                "Invalid EC wildcard '{s}' for field '{field_name}': only trailing '.*' / '.-' hierarchy wildcards (e.g. '2.*.*', '2.4.*') are supported"
+            );
+        }
+        if s.contains('%') {
+            return classify_like_pattern(field_name, &s, polarity);
+        }
+        return Ok(LikePatternOutcome::Pred(StringMatchPredicate::Exact {
+            pattern: s,
+            polarity,
+        }));
+    }
+
+    if s.contains('%') || s.contains('*') {
+        return classify_like_pattern(field_name, &s.replace('*', "%"), polarity);
+    }
+    let pred = if default_eq_is_contains {
+        StringMatchPredicate::Contains {
+            needle: s,
             polarity,
         }
     } else {
-        StringMatchPredicate::Contains {
-            needle: core.to_owned(),
+        StringMatchPredicate::Exact {
+            pattern: s,
             polarity,
         }
-    }
+    };
+    Ok(LikePatternOutcome::Pred(pred))
 }
 
 fn parse_structure_source_set(raw: &str, offset: usize) -> anyhow::Result<Vec<StructureSource>> {
@@ -1865,4 +2562,31 @@ pub(super) fn parse_non_negative_f32(field: &str, raw: &str, offset: usize) -> a
         anyhow::bail!("Value '{raw}' must be >= 0.0 for field '{field}' at byte offset {offset}");
     }
     Ok(v)
+}
+
+pub(super) fn parse_unit_fraction_f32(
+    field: &str,
+    raw: &str,
+    offset: usize,
+) -> anyhow::Result<f32> {
+    let v = parse_f32(field, raw, offset)?;
+    if !(0.0..=1.0).contains(&v) {
+        anyhow::bail!(
+            "Fraction value '{raw}' out of bounds (expected 0.0..=1.0) for field '{field}' at byte offset {offset}"
+        );
+    }
+    Ok(v)
+}
+
+pub(super) fn parse_conformations_f32(
+    field: &str,
+    raw: &str,
+    offset: usize,
+) -> anyhow::Result<f32> {
+    let n = raw.parse::<u16>().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid conformation count '{raw}' for field '{field}' at byte offset {offset} (expected non-negative integer 0..=65535)"
+        )
+    })?;
+    Ok(f32::from(n))
 }

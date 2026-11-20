@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-/// Execution cost tiers of the 66-field `WHERE` DSL (`INV-DSL-CANONICAL-FIELDS-1`, `Option<WhereDslTier>` is 1 byte).
+/// Execution cost tiers of the 67-field `WHERE` DSL (`INV-DSL-CANONICAL-FIELDS-1`, `Option<WhereDslTier>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WhereDslTier {
@@ -107,7 +107,7 @@ pub fn list_resources_payload() -> Value {
                 "uri": "pvault://schema/where-dsl",
                 "name": "4-Tier WHERE DSL Field, Unit & Operator Reference",
                 "mimeType": "application/json",
-                "description": "Complete 66-field SQL-style WHERE DSL reference across Tiers 0..3B (canonical field names, numeric scales, operators, and @h_xxxx / @preset: / @motif composition). Read 'pvault://schema/where-dsl/<tier>' for per-tier details."
+                "description": "Complete 67-field SQL-style WHERE DSL reference across Tiers 0..3B (canonical field names, numeric scales, operators, and @h_xxxx / @preset: / @motif composition). Read 'pvault://schema/where-dsl/<tier>' for per-tier details."
             },
             {
                 "uri": "pvault://schema/prosite-and-3di",
@@ -441,11 +441,11 @@ fn read_motif_lookup_resource(lookup_q: &str) -> Value {
 
 fn read_where_dsl_overview() -> Value {
     json!({
-        "total_fields": 66,
-        "boolean_combinators": ["AND", "OR", "NOT", "!", "( ... )", "clusters_of(<expr>)"],
+        "total_fields": 67,
+        "boolean_combinators": ["AND", "OR", "NOT", "!", "( ... )", "clusters_of(<expr>)", "chain(<expr>)", "protein(<expr>)"],
         "operators": {
             "numeric": ["=", "!=", "<", "<=", ">", ">=", "IN a..b", "BETWEEN a AND b"],
-            "string_and_set": ["=", "!=", "~= (contains)", "^= (starts_with)", "STARTS_WITH", "IN ('a', 'b')"]
+            "string_and_set": ["=", "!=", "~= (contains)", "^= (starts_with)", "STARTS_WITH", "ENDS_WITH", "LIKE", "IN ('a', 'b')"]
         },
         "handle_and_catalog_composition": {
             "session_handle": "@h_0001 AND plddt >= 85",
@@ -457,7 +457,7 @@ fn read_where_dsl_overview() -> Value {
             "tier0": {
                 "uri": "pvault://schema/where-dsl/tier0",
                 "cost": "O(1) RoaringBitmap & CSR indexes",
-                "fields": ["tax_id", "clade", "species", "family", "family_id", "cluster_id", "seq_id", "accession", "gene", "description", "pe", "reviewed", "has_3d", "tier", "arch", "ec", "location"]
+                "fields": ["tax_id", "clade", "species", "family", "family_id", "cluster_id", "seq_id", "accession", "gene", "description", "pe", "reviewed", "has_3d", "chain_count", "tier", "arch", "ec", "location"]
             },
             "tier1": {
                 "uri": "pvault://schema/where-dsl/tier1",
@@ -507,6 +507,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "pe", "type": "u8 (1..5)", "ops": "=, <=, IN a..b", "example": "pe <= 2 (experimental evidence)" },
                 { "name": "reviewed", "type": "bool", "ops": "=", "example": "reviewed = true (Swiss-Prot)" },
                 { "name": "has_3d", "type": "bool", "ops": "=", "example": "has_3d = true" },
+                { "name": "chain_count", "type": "u32", "ops": "=, !=, <, <=, >, >=, IN", "example": "chain_count >= 2" },
                 { "name": "tier", "type": "enum", "ops": "=", "example": "tier = 'seed' | 'full'" },
                 { "name": "arch", "type": "str", "ops": "=, ~=, ^=, IN (...)", "example": "arch = 'SH2~SH3_1~Pkinase'" },
                 { "name": "ec", "type": "str", "ops": "=, ^=, IN (...)", "example": "ec ^= '2.7.11.'" },
@@ -611,8 +612,9 @@ fn read_sort_and_projections_schema() -> Value {
             "pvault_filter_metadata": [
                 "seq_id_asc / seq_id_desc",
                 "len_asc / len_desc",
+                "centroid_len_asc / centroid_len_desc",
                 "pct_id_desc / pct_id_asc",
-                "cov_desc",
+                "cov_desc / cov_asc",
                 "cluster_size_desc / members_desc / cluster_size_asc / members_asc",
                 "gravy_asc / soluble / gravy_desc / hydrophobic",
                 "pi_asc / pi_desc",
@@ -625,7 +627,7 @@ fn read_sort_and_projections_schema() -> Value {
                 "pro_pct_desc / pro_pct_asc",
                 "fcr_desc / fcr_asc",
                 "mw_asc / mw_desc",
-                "a280_desc",
+                "a280_desc / a280_asc",
                 "longest_idr_desc / longest_idr_asc / idr_desc / idr_asc",
                 "tm_helices_desc / tm_helices_asc / tm_desc / tm_asc",
                 "coiled_coils_desc / coiled_coils_asc / cc_desc / cc_asc"

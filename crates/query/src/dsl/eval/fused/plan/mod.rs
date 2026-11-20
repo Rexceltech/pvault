@@ -198,7 +198,10 @@ impl<'a> FusedAndPlan<'a> {
                 _ if expr_contains_cold_description(expr) => {
                     plan.deferred_cold_desc_exprs.push(expr);
                 }
-                FilterExpr::Not(_) | FilterExpr::ClustersOf(_) => match expr.max_cost_tier() {
+                FilterExpr::Not(_)
+                | FilterExpr::ClustersOf(_)
+                | FilterExpr::Chain(_)
+                | FilterExpr::Protein(_) => match expr.max_cost_tier() {
                     EvalCostTier::Tier0IndexBitmap => plan.tier0_exprs.push(expr),
                     EvalCostTier::Tier1ClusterDir | EvalCostTier::Tier2SeqDir => {
                         plan.deferred_post_1d_exprs.push(expr);
@@ -482,8 +485,12 @@ impl<'a> FusedAndPlan<'a> {
             }
             FieldPredicate::Description(_)
             | FieldPredicate::DescriptionFused(_)
-            | FieldPredicate::Accession(StringMatchPredicate::Contains { .. })
-            | FieldPredicate::FamilyName(StringMatchPredicate::Contains { .. }) => {
+            | FieldPredicate::Accession(
+                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+            )
+            | FieldPredicate::FamilyName(
+                StringMatchPredicate::Contains { .. } | StringMatchPredicate::Suffix { .. },
+            ) => {
                 self.deferred_cold_desc_exprs.push(expr);
             }
             _ => self.tier0_exprs.push(expr),
