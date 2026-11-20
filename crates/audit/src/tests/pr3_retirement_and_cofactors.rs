@@ -906,8 +906,17 @@ fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consis
             .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "Curated positive SP in cytosolic intent must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
+    if ch_a.signal_peptide_cleavage_pos.is_some() {
+        assert!(ch_a.boundary_cap_audit.hydrophobic_overhang);
+        assert!(
+            ch_a.boundary_cap_audit
+                .boundary_note
+                .as_deref()
+                .is_some_and(|n| n.contains("signal peptide"))
+        );
+    }
 
-    // Audit B: curated negative suppresses predicted positive across DTO, crop, cleavage & diagnostics!
+    // Audit B: curated negative suppresses predicted positive across DTO, crop, cleavage, caps & diagnostics!
     let rep_b = svc
         .audit_construct(&ConstructAuditQuery::new(&format!(">B\n{seq_curated_neg}")))
         .expect("audit curated negative");
@@ -918,19 +927,24 @@ fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consis
         Some(SignalPeptideProvenance::Curated)
     );
     assert_eq!(ch_b.signal_peptide_cleavage_pos, None);
+    assert!(!ch_b.boundary_cap_audit.hydrophobic_overhang);
+    assert!(
+        ch_b.boundary_cap_audit
+            .boundary_note
+            .as_deref()
+            .is_none_or(|n| !n.contains("signal peptide"))
+    );
     assert!(
         !ch_b
             .soluble_core_crop
             .topology_spans
             .iter()
-            .any(|s| s.kind == TopologySpanKind::SignalPeptide),
-        "Curated negative must suppress predicted SignalPeptide span from soluble_core_crop"
+            .any(|s| s.kind == TopologySpanKind::SignalPeptide)
     );
     assert!(
         !rep_b
             .diagnostics
             .iter()
-            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
-        "Curated negative must suppress SIGNAL_PEPTIDE_IN_CYTOSOLIC"
+            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
     );
 }

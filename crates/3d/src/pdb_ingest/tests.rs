@@ -1262,11 +1262,23 @@ ATOM 6 C C . GLY A 2 ? 5.5 2.7 0.0 95.0 A 1
     );
     let pdb_chains = parse_pdb_bytes(pdb_with_seqres.as_bytes(), Some("1seq.pdb")).expect("pdb");
     assert_eq!(pdb_chains[0].full_chain_len, 8);
+    assert_eq!(pdb_chains[0].seqres_full_len, 8);
     assert_eq!(pdb_chains[0].seqres_n_lead, 3);
 
     let pdb_no_seqres = pdb_with_seqres.split_once('\n').unwrap().1;
     let pdb_no_sr_chains =
         parse_pdb_bytes(pdb_no_seqres.as_bytes(), Some("1nos.pdb")).expect("pdb");
     assert_eq!(pdb_no_sr_chains[0].full_chain_len, 0);
+    assert_eq!(pdb_no_sr_chains[0].seqres_full_len, 0);
     assert_eq!(pdb_no_sr_chains[0].seqres_n_lead, 0);
+
+    // 4. Ambiguous repeating-prefix legacy .pdb SEQRES must fail closed atomically to (0, 0)
+    //    so downstream readers never hallucinate seqres_c_tail from full_chain_len - 0 - modeled_len.
+    let pdb_ambig_seqres =
+        format!("SEQRES   1 A    8  GLY MET ALA CYS MET ALA CYS GLU\n{pdb_no_seqres}");
+    let pdb_ambig_chains =
+        parse_pdb_bytes(pdb_ambig_seqres.as_bytes(), Some("1amb.pdb")).expect("pdb ambig");
+    assert_eq!(pdb_ambig_chains[0].full_chain_len, 8);
+    assert_eq!(pdb_ambig_chains[0].seqres_full_len, 0);
+    assert_eq!(pdb_ambig_chains[0].seqres_n_lead, 0);
 }

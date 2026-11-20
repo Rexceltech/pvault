@@ -741,11 +741,25 @@ fn test_p3d_state0_seqres_roundtrip_slice_zeroing_and_corrupt_fail_closed() {
     assert_eq!(loaded.seqres_full_len, 95);
     assert_eq!(loaded.seqres_n_lead, 25);
     assert_eq!(loaded.seqres_c_tail, 30);
+    assert!(
+        loaded.full_chain_len >= loaded.seqres_full_len,
+        "Unsliced experimental chain full_chain_len ({}) must be >= seqres_full_len ({})",
+        loaded.full_chain_len,
+        loaded.seqres_full_len
+    );
 
-    // Slicing to a sub-domain must zero terminal SEQRES overhangs.
+    // Single-ended C-slice (0..35) keeps seqres_n_lead while zeroing seqres_c_tail and seqres_full_len.
+    let mut n_kept = loaded.clone();
+    assert!(n_kept.slice_to_range(0..35));
+    assert_eq!(n_kept.seqres_n_lead, 25);
+    assert_eq!(n_kept.seqres_c_tail, 0);
+    assert_eq!(n_kept.seqres_full_len, 0);
+
+    // Interior sub-domain slice (5..35) must zero all SEQRES terminal overhangs and seqres_full_len.
     assert!(loaded.slice_to_range(5..35));
     assert_eq!(loaded.seqres_n_lead, 0);
     assert_eq!(loaded.seqres_c_tail, 0);
+    assert_eq!(loaded.seqres_full_len, 0);
 
     // Corrupted/overflowing State-0 SEQRES fields must fail closed to (0, 0, 0).
     let loaded_bad = reader

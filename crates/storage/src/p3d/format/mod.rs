@@ -541,8 +541,15 @@ impl ResolvedP3dChain {
         self.termini = self
             .termini
             .slice_subrange(range.start, range.end, full_len);
-        self.seqres_n_lead = 0;
-        self.seqres_c_tail = 0;
+        if range.start > 0 {
+            self.seqres_n_lead = 0;
+        }
+        if range.end < full_len {
+            self.seqres_c_tail = 0;
+        }
+        if range.start > 0 || range.end < full_len {
+            self.seqres_full_len = 0;
+        }
         self.span = new_span;
         self.residues = sliced_residues;
         if self.states_3di.len() >= range.end {

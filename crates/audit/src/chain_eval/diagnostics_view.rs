@@ -19,7 +19,7 @@ use pvault_core::biophysics::{
     TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
     evaluate_cleavage_and_mature_profile_with_sp,
     evaluate_isoelectric_buffer_audit_with_masked_cys,
-    evaluate_target_core_boundary_caps_with_reference,
+    evaluate_target_core_boundary_caps_with_reference_and_sp,
     scan_coil_gated_chemical_liabilities_with_3d,
 };
 use pvault_core::epistasis::HoistedClusterEpistasisTable;
@@ -170,10 +170,11 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop_and_sp(
         (intent, sp_override),
         non_titratable_cys_masked,
     );
-    let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference(
+    let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference_and_sp(
         construct_slice,
         &cleavage_profile,
         reference_residues,
+        sp_override,
     );
     (cleavage_profile, buffer_audit, boundary_cap_audit)
 }
@@ -490,10 +491,11 @@ fn build_cropped_core_chain_diagnostics(
         query.intent,
         evo_meta.sp_override,
     );
-    let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference(
+    let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference_and_sp(
         cropped_poly,
         &cropped_cp,
         evo_meta.centroid_residues,
+        evo_meta.sp_override,
     );
     rebase_cropped_cleavage_and_cap(&mut cropped_cp, &mut cropped_cap, crop_offset);
 

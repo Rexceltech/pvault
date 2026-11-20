@@ -394,13 +394,28 @@ pub fn evaluate_terminal_boundary_caps_with_sp(
 /// translating defective terminal coordinates back to 1-based full-construct space while preserving
 /// undamaged opposite-terminus tags (`1` or `seq_len`).
 #[must_use]
+pub fn evaluate_target_core_boundary_caps(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    cleavage: &CleavageMatureProfileDto,
+) -> TerminalBoundaryCapAuditDto {
+    evaluate_target_core_boundary_caps_with_sp(
+        polypeptide,
+        cleavage,
+        super::super::SignalPeptideOverride::Predicted,
+    )
+}
+
+/// Evaluates N/C-terminal boundary caps with explicit [`SignalPeptideOverride`] provenance
+/// (`INV-SP-CURATED-HYDRATION-PARITY`).
+#[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
 )]
-pub fn evaluate_target_core_boundary_caps(
+pub fn evaluate_target_core_boundary_caps_with_sp(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     cleavage: &CleavageMatureProfileDto,
+    sp_override: super::super::SignalPeptideOverride,
 ) -> TerminalBoundaryCapAuditDto {
     let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
@@ -409,7 +424,12 @@ pub fn evaluate_target_core_boundary_caps(
     }
     let full_end_1based = seq_len as u16;
     if cleavage.detected_tags.is_empty() && cleavage.protease_site.is_none() {
-        return evaluate_terminal_boundary_caps(polypeptide, 1, full_end_1based);
+        return evaluate_terminal_boundary_caps_with_sp(
+            polypeptide,
+            1,
+            full_end_1based,
+            sp_override,
+        );
     }
 
     let (core_s1, core_e1) = cleavage
@@ -419,7 +439,12 @@ pub fn evaluate_target_core_boundary_caps(
     let core_e0 = usize::from(core_e1).min(seq_len).max(core_s0);
     let core_slice = &residues[core_s0..core_e0];
     if core_slice.len() < MIN_MATURE_CORE_LEN {
-        return evaluate_terminal_boundary_caps(polypeptide, 1, full_end_1based);
+        return evaluate_terminal_boundary_caps_with_sp(
+            polypeptide,
+            1,
+            full_end_1based,
+            sp_override,
+        );
     }
 
     let core_len_u16 = core_slice.len() as u16;
@@ -427,10 +452,11 @@ pub fn evaluate_target_core_boundary_caps(
         polypeptide.termini().has_intact_n_term(),
         core_e0 == seq_len && polypeptide.termini().has_intact_c_term(),
     );
-    let mut cap = evaluate_terminal_boundary_caps(
+    let mut cap = evaluate_terminal_boundary_caps_with_sp(
         crate::types::PolypeptideSlice::with_termini(core_slice, core_termini),
         1,
         core_len_u16,
+        sp_override,
     );
     let n_def = matches!(
         cap.defect_locus,
@@ -509,16 +535,33 @@ fn detect_reference_structured_truncation(
 ///   (`ref_n0 > 0` or `ref_c0 + 1 < ref_seq.len()`) inside a 4-residue structured helix/sheet run,
 ///   `cuts_structured_element` fires and snaps the affected terminus back into an adjacent loop residue.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
-)]
 pub fn evaluate_target_core_boundary_caps_with_reference(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     cleavage: &CleavageMatureProfileDto,
     reference_residues: Option<&[Residue]>,
 ) -> TerminalBoundaryCapAuditDto {
-    let mut cap = evaluate_target_core_boundary_caps(polypeptide, cleavage);
+    evaluate_target_core_boundary_caps_with_reference_and_sp(
+        polypeptide,
+        cleavage,
+        reference_residues,
+        super::super::SignalPeptideOverride::Predicted,
+    )
+}
+
+/// Evaluates N/C-terminal boundary caps with optional homologous biological reference context and
+/// explicit [`SignalPeptideOverride`] provenance (`INV-SP-CURATED-HYDRATION-PARITY`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
+)]
+pub fn evaluate_target_core_boundary_caps_with_reference_and_sp(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    cleavage: &CleavageMatureProfileDto,
+    reference_residues: Option<&[Residue]>,
+    sp_override: super::super::SignalPeptideOverride,
+) -> TerminalBoundaryCapAuditDto {
+    let mut cap = evaluate_target_core_boundary_caps_with_sp(polypeptide, cleavage, sp_override);
     let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
     let Some(ref_seq) = reference_residues.filter(|r| r.len() >= MIN_MATURE_CORE_LEN) else {

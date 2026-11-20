@@ -626,10 +626,7 @@ pub(super) fn decode_structure_entry(
         }
         let full_chain_len = item.parsed.full_chain_len;
         let (seqres_full_len, seqres_n_lead) = if item.parsed.source.is_experimental() {
-            (
-                u16::try_from(item.parsed.full_chain_len).unwrap_or(0),
-                item.parsed.seqres_n_lead,
-            )
+            (item.parsed.seqres_full_len, item.parsed.seqres_n_lead)
         } else {
             (0, 0)
         };

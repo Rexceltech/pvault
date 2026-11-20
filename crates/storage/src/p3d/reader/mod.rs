@@ -796,11 +796,16 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let cofactor_contact_positions = soa.chain_cofactor_contact_positions(c_idx).to_vec();
 
         let polymer_span_len = ensemble.state0.polymer_span_len();
-        let full_chain_len =
-            u16::try_from(span.start().as_usize().saturating_add(polymer_span_len))
-                .unwrap_or(u16::MAX);
         let (seqres_full_len, seqres_n_lead, seqres_c_tail) =
             decode_validated_seqres_metrics(state0_conf, polymer_span_len);
+        let full_chain_len = u16::try_from(
+            span.start()
+                .as_usize()
+                .saturating_add(polymer_span_len)
+                .saturating_add(usize::from(seqres_c_tail))
+                .max(usize::from(seqres_full_len)),
+        )
+        .unwrap_or(u16::MAX);
         let termini = self.companion_p1d.index_view().soa_biophys().map_or_else(
             || {
                 crate::metadata::resolve_p3d_chain_termini(

@@ -162,17 +162,22 @@ fn filter_validated_hetatm_atoms(
         .collect()
 }
 
-/// Derives exact unmodeled N-terminal `SEQRES` residue count (`seqres_n_lead: u16`) for `model0`,
-/// failing closed to `0` whenever `full_chain_len == 0`, coordinates overflow `full_chain_len`,
-/// or a legacy `.pdb` `AuthorResSeq` chain lacks a unique unambiguous `SEQRES` prefix match.
-fn derive_chain_seqres_n_lead(
+/// Derives verified crystallized construct `SEQRES` metrics `(seqres_full_len, seqres_n_lead)`
+/// atomically for `model0`, failing closed to `(0, 0)` whenever `full_chain_len == 0`,
+/// `full_chain_len > u16::MAX`, coordinates overflow `full_chain_len`, `LabelPolySeq` lacks a
+/// valid `>= 1` `first_modeled_polymer_seq`, or a legacy `.pdb` `AuthorResSeq` chain lacks a
+/// unique unambiguous `SEQRES` prefix match.
+fn derive_chain_seqres_metrics(
     model0: &ParsedConformationModel,
     full_chain_len: u32,
     seqres_residues: &[Residue],
-) -> u16 {
-    let full_len = usize::try_from(full_chain_len).unwrap_or(0);
+) -> (u16, u16) {
+    let Ok(full_len_u16) = u16::try_from(full_chain_len) else {
+        return (0, 0);
+    };
+    let full_len = usize::from(full_len_u16);
     if full_len == 0 || model0.residues.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let gap_missing: usize = model0
         .gap_runs
@@ -181,44 +186,45 @@ fn derive_chain_seqres_n_lead(
         .sum();
     let polymer_span_len = model0.residues.len().saturating_add(gap_missing);
     if polymer_span_len > full_len {
-        return 0;
+        return (0, 0);
     }
     match model0.seq_origin {
         SeqIdOrigin::LabelPolySeq => {
-            let lead_i32 = model0
-                .first_modeled_polymer_seq
-                .unwrap_or(1)
-                .saturating_sub(1);
-            let Ok(lead) = usize::try_from(lead_i32) else {
-                return 0;
+            let Some(first_seq) = model0.first_modeled_polymer_seq.filter(|&v| v >= 1) else {
+                return (0, 0);
             };
-            if lead.saturating_add(polymer_span_len) <= full_len {
-                u16::try_from(lead).unwrap_or(0)
+            let Ok(lead) = usize::try_from(first_seq - 1) else {
+                return (0, 0);
+            };
+            if lead.saturating_add(polymer_span_len) <= full_len
+                && let Ok(lead_u16) = u16::try_from(lead)
+            {
+                (full_len_u16, lead_u16)
             } else {
-                0
+                (0, 0)
             }
         }
         SeqIdOrigin::AuthorResSeq => {
             let probe_len = model0.residues.len().min(6);
             if probe_len < 3 || seqres_residues.len() < probe_len {
-                return 0;
+                return (0, 0);
             }
             let probe = &model0.residues[..probe_len];
             let mut matched_idx: Option<usize> = None;
             for idx in 0..=(seqres_residues.len() - probe_len) {
                 if &seqres_residues[idx..idx + probe_len] == probe {
                     if matched_idx.is_some() {
-                        // Ambiguous match -> fail closed to 0
-                        return 0;
+                        // Ambiguous repeating prefix -> fail closed atomically to (0, 0)
+                        return (0, 0);
                     }
                     matched_idx = Some(idx);
                 }
             }
             match matched_idx {
                 Some(idx) if idx.saturating_add(polymer_span_len) <= full_len => {
-                    u16::try_from(idx).unwrap_or(0)
+                    u16::try_from(idx).map_or((0, 0), |lead_u16| (full_len_u16, lead_u16))
                 }
-                _ => 0,
+                _ => (0, 0),
             }
         }
     }
@@ -636,7 +642,7 @@ pub(super) fn group_builders_into_chains(
                 num_chains,
                 Some(&chain_meta.db_accession),
             );
-        let seqres_n_lead = derive_chain_seqres_n_lead(
+        let (seqres_full_len, seqres_n_lead) = derive_chain_seqres_metrics(
             &entry.models[0],
             chain_meta.full_chain_len,
             meta.seqres_residues_for_chain(&entry.chain_label),
@@ -654,6 +660,7 @@ pub(super) fn group_builders_into_chains(
             bound_cofactors: entry.bound_cofactors,
             cofactor_contact_positions: entry.cofactor_contact_positions,
             full_chain_len: chain_meta.full_chain_len,
+            seqres_full_len,
             seqres_n_lead,
             assembly1,
         });
