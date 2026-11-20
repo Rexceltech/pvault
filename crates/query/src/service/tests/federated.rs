@@ -726,3 +726,567 @@ fn test_federated_tandem_repeat_preserves_disjoint_spans_and_deduplicates_seq_co
     assert_eq!(spans, vec![(1, 56), (69, 124)]);
     Ok(())
 }
+
+#[test]
+fn test_federated_multikey_offset_pagination_zero_duplicates() -> anyhow::Result<()> {
+    use crate::dsl::{FilterExpr, FilterPageRequest, FilterSortChain, FilterSortOrder};
+    use std::collections::HashSet;
+    use std::fmt::Write as _;
+
+    let tmp = tempfile::tempdir()?;
+    let build_vault = |name: &str,
+                       len_base: usize,
+                       acid_bias: bool|
+     -> anyhow::Result<VaultService<LocalMmapStorage>> {
+        let mut sto = String::new();
+        for i in 0..45usize {
+            let core = if acid_bias { "DEDK" } else { "ALVG" };
+            let seq = format!("{}{}", core.repeat(5 + (i % 7)), "A".repeat(len_base + i));
+            let _ = writeln!(
+                sto,
+                "# STOCKHOLM 1.0\n#=GF ID {name}Fam{i}\n#=GF AC PF97{i:03}.1\n#=GS {name}_{i:02} DE Seq {i} TaxID=9606\n{name}_{i:02} {seq}\n//"
+            );
+        }
+        let path = tmp.path().join(format!("{name}.pvault"));
+        let mut w = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+        w.finish(&path)?;
+        Ok(VaultService::new(Arc::new(VaultReader::open(
+            LocalMmapStorage::open(&path)?,
+        )?)))
+    };
+
+    let svc_a = build_vault("VA", 10, true)?;
+    let svc_b = build_vault("VB", 12, false)?;
+    let services = [("vault_a", svc_a), ("vault_b", svc_b)];
+
+    for wire in ["tm_helices_asc,len_desc", "gravy_asc,len_desc"] {
+        let chain = FilterSortChain::parse_str(wire).unwrap();
+        let full_spec = MetadataFilterSpec::new(FilterExpr::All)
+            .with_page(FilterPageRequest::new(0, 75, chain.primary()).with_sort_chain(chain));
+        let full = federated_filter_metadata_with_summary(&services, &full_spec)?.records;
+        assert_eq!(full.len(), 75);
+
+        let page0_spec = MetadataFilterSpec::new(FilterExpr::All)
+            .with_page(FilterPageRequest::new(0, 5, chain.primary()).with_sort_chain(chain));
+        let page0 = federated_filter_metadata_with_summary(&services, &page0_spec)?.records;
+
+        let page70 = FilterPageRequest::new(70, 5, chain.primary()).with_sort_chain(chain);
+        let page70_spec = MetadataFilterSpec::new(FilterExpr::All).with_page(page70);
+        let sum70 = federated_filter_metadata_with_summary(&services, &page70_spec)?.records;
+        let mat70 = federated_materialize_filtered_seq_page(&services, &page70_spec, page70)?;
+        let fasta70 = String::from_utf8(federated_export_filtered_fasta(
+            &services,
+            &page70_spec,
+            page70,
+        )?)?;
+        let fasta_accs: Vec<&str> = fasta70
+            .lines()
+            .filter_map(|l| l.strip_prefix('>'))
+            .map(|h| h.split_whitespace().next().unwrap_or(""))
+            .collect();
+
+        let expected: Vec<(&str, u32)> = full[70..75]
+            .iter()
+            .map(|r| (r.accession.as_str(), r.seq_id))
+            .collect();
+        let actual_sum: Vec<(&str, u32)> = sum70
+            .iter()
+            .map(|r| (r.accession.as_str(), r.seq_id))
+            .collect();
+        let actual_mat: Vec<(&str, u32)> = mat70
+            .iter()
+            .map(|r| (r.accession.as_str(), r.seq_id))
+            .collect();
+        assert_eq!(actual_sum, expected, "{wire}: offset=70 summary mismatch");
+        assert_eq!(
+            actual_mat, expected,
+            "{wire}: offset=70 materialize mismatch"
+        );
+        assert_eq!(
+            fasta_accs,
+            full[70..75]
+                .iter()
+                .map(|r| r.accession.as_str())
+                .collect::<Vec<_>>(),
+            "{wire}: offset=70 FASTA mismatch"
+        );
+
+        let page0_accs: HashSet<&str> = page0.iter().map(|r| r.accession.as_str()).collect();
+        for rec in &sum70 {
+            assert!(
+                !page0_accs.contains(rec.accession.as_str()),
+                "{wire}: offset=70 duplicated Page-1 record {}",
+                rec.accession
+            );
+        }
+    }
+
+    // P2-7: 1-key non-default sort_chain honored even when page.sort == SeqIdAsc
+    let p27_chain = FilterSortChain::from_single(FilterSortOrder::SeqLenDesc);
+    let p27_page = FilterPageRequest {
+        offset: 0,
+        limit: 5,
+        sort: FilterSortOrder::SeqIdAsc,
+        sort_chain: p27_chain,
+        ..FilterPageRequest::default()
+    };
+    let p27 = federated_filter_metadata_with_summary(
+        &services,
+        &MetadataFilterSpec::new(FilterExpr::All).with_page(p27_page),
+    )?;
+    assert_eq!(p27.sort, FilterSortOrder::SeqLenDesc);
+    assert!(p27.records.windows(2).all(|w| w[0].seq_len >= w[1].seq_len));
+    Ok(())
+}
+
+fn strip_pvovf1_for_federated_legacy_test(
+    src_vault_path: &std::path::Path,
+    dst_vault_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    use pvault_core::types::{PVOVF_BIOPHYS_MAGIC, SectionKind};
+    use pvault_storage::format::{
+        RAW_FOOTER_CRC_BYTES, RawFooter, RawHeader, RawPvpackFooter, RawPvpackHeader,
+        compute_header_crc32c, compute_pvpack_footer_crc32c, compute_pvpack_header_crc32c,
+        pvpack_companion_path,
+    };
+
+    let mut vault_bytes = std::fs::read(src_vault_path)?;
+    let hdr_len = core::mem::size_of::<RawHeader>();
+    let mut hdr: RawHeader = bytemuck::pod_read_unaligned(&vault_bytes[..hdr_len]);
+    let sec6 = hdr.descriptor_mut(SectionKind::BiophysIndex);
+    let s6_start = usize::try_from(sec6.offset)?;
+    let s6_len = usize::try_from(sec6.byte_len)?;
+    let s6_slice = &vault_bytes[s6_start..s6_start + s6_len];
+    let ovf_rel = (0..s6_len / 64)
+        .rev()
+        .map(|i| i * 64)
+        .find(|&pos| s6_slice[pos..pos + 8] == PVOVF_BIOPHYS_MAGIC)
+        .ok_or_else(|| anyhow::anyhow!("PVOVF1 magic not found"))?;
+    sec6.byte_len = u64::try_from(ovf_rel)?;
+    sec6.crc32c = crc32c::crc32c(&s6_slice[..ovf_rel]);
+    let new_hdr_crc = compute_header_crc32c(&hdr);
+    hdr.descriptor_mut(SectionKind::Header).crc32c = new_hdr_crc;
+    vault_bytes[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+    let ftr_start = vault_bytes.len() - 64;
+    let mut ftr: RawFooter = bytemuck::pod_read_unaligned(&vault_bytes[ftr_start..]);
+    ftr.header_crc32c = new_hdr_crc;
+    ftr.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&ftr)[..RAW_FOOTER_CRC_BYTES]);
+    vault_bytes[ftr_start..].copy_from_slice(bytemuck::bytes_of(&ftr));
+    std::fs::write(dst_vault_path, &vault_bytes)?;
+
+    let src_pack = pvpack_companion_path(src_vault_path);
+    if src_pack.exists() {
+        let mut pack_bytes = std::fs::read(&src_pack)?;
+        let mut pack_hdr: RawPvpackHeader = bytemuck::pod_read_unaligned(&pack_bytes[..64]);
+        pack_hdr.header_crc32c = new_hdr_crc;
+        pack_hdr.pack_header_crc32c = compute_pvpack_header_crc32c(&pack_hdr);
+        pack_bytes[..64].copy_from_slice(bytemuck::bytes_of(&pack_hdr));
+        let pack_ftr_start = pack_bytes.len() - 64;
+        let mut pack_ftr: RawPvpackFooter =
+            bytemuck::pod_read_unaligned(&pack_bytes[pack_ftr_start..]);
+        pack_ftr.header_crc32c = new_hdr_crc;
+        pack_ftr.footer_crc32c = compute_pvpack_footer_crc32c(&pack_ftr);
+        pack_bytes[pack_ftr_start..].copy_from_slice(bytemuck::bytes_of(&pack_ftr));
+        std::fs::write(pvpack_companion_path(dst_vault_path), &pack_bytes)?;
+    }
+    Ok(())
+}
+
+fn write_single_chain_afdb_p3d(
+    p3d_path: &std::path::Path,
+    acc: &str,
+    sec: &str,
+    seq: &str,
+    plddt: u8,
+) -> anyhow::Result<
+    Arc<pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>>,
+> {
+    use core::f32::consts::PI;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+
+    let residues: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+    let ang = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); residues.len()];
+    let atoms = synthesize_ideal_backbone(&residues, &ang);
+    let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?
+        .with_quality_q(vec![plddt; residues.len()])?;
+    let mut pw = StructureVaultWriter::new();
+    pw.add_chain(P3dChainInput {
+        accession: acc.to_owned(),
+        secondary_accession: Some(sec.to_owned()),
+        description: format!("Fed 3D {acc}"),
+        tax_id: TaxId::new(9606),
+        residues: residues.clone(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(residues.len())?).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: plddt,
+        col1_worst_quality_q: plddt.saturating_sub(5),
+        states_3di: extract_3di_sequence(&atoms),
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    pw.finish(p3d_path)?;
+    Ok(Arc::new(StructureVaultReader::open_path(p3d_path)?))
+}
+
+#[test]
+fn test_federated_p3d_sort_and_mixed_pvovf1_legacy_sentinel_parity() -> anyhow::Result<()> {
+    use crate::dsl::{FilterExpr, FilterPageRequest, FilterSortChain, FilterSortOrder};
+
+    let tmp = tempfile::tempdir()?;
+
+    // 1. Mixed PVOVF1 vault (IDR=304) + Legacy vault with SINGLE sentinel row (IDR=400)
+    let idr_304 = "GSQN".repeat(76);
+    let idr_400 = "GSQN".repeat(100);
+    let short_seq = "ACDEFGHIKLMNPQRSTVWY".repeat(3);
+
+    let p_ovf = tmp.path().join("fed_ovf.pvault");
+    let sto_ovf = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID OvfV1\n#=GF AC PF98001.1\nOVF_304 {idr_304}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID OvfV2\n#=GF AC PF98002.1\nOVF_SHORT {short_seq}\n//\n"
+        ),
+        idr_304 = idr_304,
+        short_seq = short_seq,
+    );
+    let mut w1 = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_ovf.as_bytes()), |c| w1.add_cluster(c))?;
+    w1.finish(&p_ovf)?;
+
+    let p_leg_src = tmp.path().join("fed_leg_src.pvault");
+    let p_leg = tmp.path().join("fed_leg.pvault");
+    let sto_leg = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID LegV1\n#=GF AC PF98003.1\nLEG_400 {idr_400}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID LegV2\n#=GF AC PF98004.1\nLEG_SHORT {short_seq}\n//\n"
+        ),
+        idr_400 = idr_400,
+        short_seq = short_seq,
+    );
+    let mut w2 = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_leg.as_bytes()), |c| w2.add_cluster(c))?;
+    w2.finish(&p_leg_src)?;
+    strip_pvovf1_for_federated_legacy_test(&p_leg_src, &p_leg)?;
+
+    let p3d_reader = write_single_chain_afdb_p3d(
+        &tmp.path().join("fed_only_one.p3d"),
+        "AF-OVF_SHORT-F1",
+        "OVF_SHORT",
+        &short_seq,
+        90,
+    )?;
+    let svc_ovf = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &p_ovf,
+    )?)?))
+    .with_structure_vault(p3d_reader);
+    let svc_leg = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &p_leg,
+    )?)?));
+    assert!(
+        svc_leg
+            .reader()
+            .index_view()
+            .soa_biophys()
+            .unwrap()
+            .overflow()
+            .is_none()
+    );
+
+    let services = [("v_ovf", svc_ovf), ("v_leg", svc_leg)];
+
+    // Mixed PVOVF1 + legacy single-sentinel IDR sort: LEG_400 MUST beat OVF_304!
+    let idr_res = federated_filter_metadata_with_summary(
+        &services,
+        &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
+            0,
+            10,
+            FilterSortOrder::LongestIdrDesc,
+        )),
+    )?;
+    assert_eq!(idr_res.records[0].accession, "LEG_400");
+    assert_eq!(idr_res.records[1].accession, "OVF_304");
+
+    // Heterogeneous federated .p3d sort (one vault has .p3d, one has none): OVF_SHORT ranks #1!
+    let p3d_res = federated_filter_metadata_with_summary(
+        &services,
+        &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
+            0,
+            10,
+            FilterSortOrder::PlddtDesc,
+        )),
+    )?;
+    assert_eq!(p3d_res.records[0].accession, "OVF_SHORT");
+
+    // Federated continuous f32 + .p3d tail sort (`gravy_asc,plddt_desc`): tied GRAVY between OVF_SHORT and LEG_SHORT must pick OVF_SHORT!
+    let chain_gp = FilterSortChain::parse_str("gravy_asc,plddt_desc").unwrap();
+    let gp_res = federated_filter_metadata_with_summary(
+        &services,
+        &MetadataFilterSpec::parse_where(Some("len = 60"))?
+            .with_page(FilterPageRequest::new(0, 10, chain_gp.primary()).with_sort_chain(chain_gp)),
+    )?;
+    assert_eq!(gp_res.records.len(), 2);
+    assert_eq!(gp_res.records[0].accession, "OVF_SHORT");
+    assert_eq!(gp_res.records[1].accession, "LEG_SHORT");
+    Ok(())
+}
+
+fn build_pfam_and_unannotated_arch_services(
+    dir: &std::path::Path,
+) -> anyhow::Result<(
+    VaultService<LocalMmapStorage>,
+    VaultService<LocalMmapStorage>,
+)> {
+    use pvault_core::types::Residue;
+    use pvault_storage::writer::{IngestCluster, IngestMember};
+
+    let sto_pfam = concat!(
+        "# STOCKHOLM 1.0\n#=GF ID SH2\n#=GF AC PF00017.1\n",
+        "#=GS P00519/1-20 DE Abl SH2 TaxID=9606\n",
+        "P00519/1-20 ACDEFGHIKLMNPQRSTVWY\n//\n",
+        "# STOCKHOLM 1.0\n#=GF ID Pkinase\n#=GF AC PF00069.1\n",
+        "#=GS P00519/30-50 DE Abl Kinase TaxID=9606\n",
+        "P00519/30-50 ACDEFGHIKLMNPQRSTVWY\n//\n",
+        "# STOCKHOLM 1.0\n#=GF ID OtherFam\n#=GF AC PF00999.1\n",
+        "#=GS Q99999/1-40 DE Other TaxID=9606\n",
+        "Q99999/1-40 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n//\n"
+    );
+    let pfam_path = dir.join("arch_pfam.pvault");
+    let mut wp = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_pfam.as_bytes()), |c| wp.add_cluster(c))?;
+    wp.finish(&pfam_path)?;
+
+    let unann_path = dir.join("arch_unann.pvault");
+    let mut wu = VaultWriter::new(TopologyMode::Monolithic);
+    for (acc, seq_str) in [
+        ("UNANN_SHORT", "ACDEFGHIKLMNPQRSTVWY"),
+        ("UNANN_LONG", "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"),
+    ] {
+        let residues: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+        let seq_len = u16::try_from(residues.len())?;
+        wu.add_cluster(IngestCluster {
+            family_accession: String::new(),
+            family_id_name: String::new(),
+            centroid: residues,
+            col_entropy_bins: Vec::new(),
+            members: vec![IngestMember::centroid(
+                acc.to_owned(),
+                format!("Unannotated {acc}"),
+                pvault_core::types::TaxId::new(9606),
+                seq_len,
+            )],
+        })?;
+    }
+    wu.finish(&unann_path)?;
+
+    let svc_pfam = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &pfam_path,
+    )?)?));
+    let svc_unann = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &unann_path,
+    )?)?));
+    assert!(svc_pfam.reader().metadata().family_count() > 0);
+    assert_eq!(svc_unann.reader().metadata().family_count(), 0);
+    Ok((svc_pfam, svc_unann))
+}
+
+#[test]
+fn test_federated_domain_arch_kleene_three_valued_and_all_unsupported() -> anyhow::Result<()> {
+    use crate::dsl::{FilterClusterSortOrder, FilterPageRequest, FilterSortOrder};
+    use crate::service::FederatedClusterFilterPageRequest;
+
+    let tmp = tempfile::tempdir()?;
+    let (svc_pfam, svc_unann) = build_pfam_and_unannotated_arch_services(tmp.path())?;
+
+    let mixed = [("pfam", svc_pfam), ("unann", svc_unann.clone())];
+    let page = FilterPageRequest::new(0, 20, FilterSortOrder::SeqIdAsc);
+
+    // 1. Positive `arch = 'PF00017~PF00069'` succeeds across mixed vaults (unann contributes 0)
+    let pos_spec =
+        MetadataFilterSpec::parse_where(Some("arch = 'PF00017~PF00069'"))?.with_page(page);
+    let pos_sum = federated_filter_metadata_with_summary(&mixed, &pos_spec)?;
+    assert_eq!(pos_sum.matched_seq_count, 2);
+    assert!(
+        pos_sum
+            .records
+            .iter()
+            .all(|r| r.vault.as_deref() == Some("pfam"))
+    );
+    let (pos_csum, _) = federated_filter_clusters_with_summary(
+        &mixed,
+        &pos_spec,
+        FederatedClusterFilterPageRequest::new(0, 10, FilterClusterSortOrder::ClusterIdAsc),
+    )?;
+    assert_eq!(pos_csum.matched_seq_count, 2);
+    let pos_mat = federated_materialize_filtered_seq_page(&mixed, &pos_spec, page)?;
+    assert_eq!(pos_mat.len(), 2);
+    let pos_fasta = String::from_utf8(federated_export_filtered_fasta(&mixed, &pos_spec, page)?)?;
+    assert!(pos_fasta.contains("P00519/1-20"));
+
+    // 2. Kleene 3-valued negation: `NOT (arch = ...)`, `arch != ...`, `NOT clusters_of(arch = ...)` -> 0 from unann!
+    for clause in [
+        "NOT (arch = 'PF00017~PF00069')",
+        "arch != 'PF00017~PF00069'",
+        "NOT clusters_of(arch = 'PF00017~PF00069')",
+    ] {
+        let neg = federated_filter_metadata_with_summary(
+            &mixed,
+            &MetadataFilterSpec::parse_where(Some(clause))?.with_page(page),
+        )?;
+        assert!(
+            neg.records
+                .iter()
+                .all(|r| r.vault.as_deref() != Some("unann")),
+            "Kleene 3-valued logic violated for '{clause}': unannotated vault leaked rows"
+        );
+    }
+
+    // 3. `arch = ... OR len >= 30` -> unann contributes ONLY UNANN_LONG
+    let or_res = federated_filter_metadata_with_summary(
+        &mixed,
+        &MetadataFilterSpec::parse_where(Some("arch = 'PF00017~PF00069' OR len >= 30"))?
+            .with_page(page),
+    )?;
+    let unann_or: Vec<&str> = or_res
+        .records
+        .iter()
+        .filter(|r| r.vault.as_deref() == Some("unann"))
+        .map(|r| r.accession.as_str())
+        .collect();
+    assert_eq!(unann_or, vec!["UNANN_LONG"]);
+
+    // 4. `NOT (len >= 30 AND arch = 'PF00017~PF00069')` -> De Morgan -> unann contributes ONLY UNANN_SHORT (`len < 30`)
+    let dm_res = federated_filter_metadata_with_summary(
+        &mixed,
+        &MetadataFilterSpec::parse_where(Some("NOT (len >= 30 AND arch = 'PF00017~PF00069')"))?
+            .with_page(page),
+    )?;
+    let unann_dm: Vec<&str> = dm_res
+        .records
+        .iter()
+        .filter(|r| r.vault.as_deref() == Some("unann"))
+        .map(|r| r.accession.as_str())
+        .collect();
+    assert_eq!(unann_dm, vec!["UNANN_SHORT"]);
+
+    // 5. All vaults unannotated -> must error!
+    let all_unann = [("u1", svc_unann.clone()), ("u2", svc_unann)];
+    assert!(federated_filter_metadata_with_summary(&all_unann, &pos_spec).is_err());
+    Ok(())
+}
+
+#[test]
+fn test_federated_fagin_exact_top_tax_ids_superkingdoms_and_skip_histograms() -> anyhow::Result<()>
+{
+    use crate::dsl::{
+        FilterClusterSortOrder, FilterExpr, FilterHistogramPolicy, FilterPageRequest,
+        FilterSortOrder,
+    };
+    use crate::service::FederatedClusterFilterPageRequest;
+    use std::fmt::Write as _;
+
+    let tmp = tempfile::tempdir()?;
+
+    // Build Vault A & Vault B where taxon 9999 is ranked #17 (count=4) in EACH vault,
+    // behind 16 vault-local taxa of count=5 each! Globally 9999 has count=8 (#1 overall!).
+    let build_fagin_vault =
+        |name: &str, local_tax_base: u32| -> anyhow::Result<VaultService<LocalMmapStorage>> {
+            let mut sto = String::new();
+            let mut idx = 0usize;
+            for t in 0..16u32 {
+                let tid = local_tax_base + t;
+                let _ = writeln!(
+                    sto,
+                    "# STOCKHOLM 1.0\n#=GF ID {name}T{t}\n#=GF AC PF99{idx:03}.1"
+                );
+                for m in 0..5usize {
+                    let _ = writeln!(sto, "#=GS {name}_T{t}_M{m} DE Local TaxID={tid}");
+                }
+                for m in 0..5usize {
+                    let _ = writeln!(sto, "{name}_T{t}_M{m} ACDEFGHIKLMNPQRSTVWY");
+                }
+                let _ = writeln!(sto, "//");
+                idx += 1;
+            }
+            // Global hidden winner: TaxID=9999 with 4 seqs in each vault (#17 locally, #1 globally = 8!)
+            let _ = writeln!(
+                sto,
+                "# STOCKHOLM 1.0\n#=GF ID {name}Hidden\n#=GF AC PF99{idx:03}.1"
+            );
+            for m in 0..4usize {
+                let _ = writeln!(sto, "#=GS {name}_WIN_{m} DE Hidden TaxID=9999");
+            }
+            for m in 0..4usize {
+                let _ = writeln!(sto, "{name}_WIN_{m} ACDEFGHIKLMNPQRSTVWY");
+            }
+            let _ = writeln!(sto, "//");
+            idx += 1;
+            // Tie-break test taxon: TaxID=500 (smaller ascending tax_id than 1000+/2000+) with 3 seqs in each vault (=6 globally, #2!)
+            let _ = writeln!(
+                sto,
+                "# STOCKHOLM 1.0\n#=GF ID {name}Tie\n#=GF AC PF99{idx:03}.1"
+            );
+            for m in 0..3usize {
+                let _ = writeln!(sto, "#=GS {name}_TIE_{m} DE Tie TaxID=500");
+            }
+            for m in 0..3usize {
+                let _ = writeln!(sto, "{name}_TIE_{m} ACDEFGHIKLMNPQRSTVWY");
+            }
+            let _ = writeln!(sto, "//");
+
+            let path = tmp.path().join(format!("{name}.pvault"));
+            let mut w = VaultWriter::new(TopologyMode::Monolithic);
+            parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+            w.finish(&path)?;
+            Ok(VaultService::new(Arc::new(VaultReader::open(
+                LocalMmapStorage::open(&path)?,
+            )?)))
+        };
+
+    let svc_a = build_fagin_vault("FA", 1001)?;
+    let svc_b = build_fagin_vault("FB", 2001)?;
+    let services = [("fa", svc_a), ("fb", svc_b)];
+
+    // 1. Protein summary endpoint: Fagin expands past L=16 and finds 9999 (count=8) #1 & 500 (count=6) #2!
+    let inc_spec = MetadataFilterSpec::new(FilterExpr::All).with_page(
+        FilterPageRequest::new(0, 5, FilterSortOrder::SeqIdAsc)
+            .with_histograms(FilterHistogramPolicy::IncludeHistograms),
+    );
+    let sum = federated_filter_metadata_with_summary(&services, &inc_spec)?;
+    assert_eq!(sum.top_tax_ids.len(), 5);
+    assert_eq!(sum.top_tax_ids[0].tax_id, 9999);
+    assert_eq!(sum.top_tax_ids[0].count, 8);
+    assert_eq!(sum.top_tax_ids[1].tax_id, 500);
+    assert_eq!(sum.top_tax_ids[1].count, 6);
+    assert_eq!(sum.top_tax_ids[2].tax_id, 1001);
+    assert_eq!(sum.top_tax_ids[2].count, 5);
+    assert!(sum.length_bucket_histogram.iter().sum::<u32>() > 0);
+
+    // 2. Cluster summary endpoint shares exact same Fagin path!
+    let (csum, _) = federated_filter_clusters_with_summary(
+        &services,
+        &inc_spec,
+        FederatedClusterFilterPageRequest::new(0, 5, FilterClusterSortOrder::ClusterIdAsc),
+    )?;
+    assert_eq!(csum.top_tax_ids, sum.top_tax_ids);
+    assert_eq!(csum.length_bucket_histogram, sum.length_bucket_histogram);
+
+    // 3. SkipHistograms skips all histogram/tax work cleanly
+    let skip_spec = MetadataFilterSpec::new(FilterExpr::All).with_page(
+        FilterPageRequest::new(0, 5, FilterSortOrder::SeqIdAsc)
+            .with_histograms(FilterHistogramPolicy::SkipHistograms),
+    );
+    let skipped = federated_filter_metadata_with_summary(&services, &skip_spec)?;
+    assert!(skipped.top_tax_ids.is_empty());
+    assert!(skipped.top_superkingdoms.is_empty());
+    assert_eq!(
+        skipped.length_bucket_histogram,
+        [0; pvault_core::types::LengthBucket::COUNT]
+    );
+    Ok(())
+}

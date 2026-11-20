@@ -205,11 +205,16 @@ impl FilterPageRequest {
         self
     }
 
-    /// Returns the effective [`FilterSortChain`], honoring `self.sort` if `self.sort_chain` is single-key default.
+    /// Returns the effective [`FilterSortChain`], honoring `self.sort_chain` whenever it has
+    /// multiple keys or specifies a non-default single key alongside default `self.sort == SeqIdAsc` (`P2-7`).
     #[inline]
     #[must_use]
     pub const fn effective_sort_chain(&self) -> FilterSortChain {
-        if self.sort_chain.len() > 1 {
+        if self.sort_chain.len() > 1
+            || (self.sort_chain.len() == 1
+                && matches!(self.sort, FilterSortOrder::SeqIdAsc)
+                && !matches!(self.sort_chain.primary(), FilterSortOrder::SeqIdAsc))
+        {
             self.sort_chain
         } else {
             FilterSortChain::from_single(self.sort)

@@ -1,33 +1,31 @@
-//! Specialized `PVAULT30` planar, stratum-narrowed, cluster-interval, and 256-bucket L1 histogram
-//! top-$K$ sequence page selection kernels (`pvault_query::dsl::eval::sort`).
+//! Specialized `PVAULT30` planar, `PVOVF1` overflow-first, `.p3d` structural, stratum-narrowed,
+//! cluster-interval, and 256-bucket L1 histogram top-$K$ sequence page selection kernels
+//! (`pvault_query::dsl::eval::sort`).
 //!
 //! Enforces:
-//! - `INV-SORT-ORDER-1`: Total order and bitwise `(primary_key(raw_id), raw_id ASC)` tie-break parity.
-//! - `INV-SORT-PLANAR-2`: Single-column `1 B/seq` `SoaBiophysView` & `2 B/seq` `seq_lens` dispatch (zero dead gather).
-//! - `INV-SORT-HIST256-3`: 256-bucket L1 counting ratchet & $O(K)$ mathematical early exit for `u8` sort keys.
-//! - `INV-SORT-STRATA-4`: Section 4 `LengthBucket` stratum narrowing for `SeqLenAsc` / `SeqLenDesc`.
-//! - `INV-SORT-CLUSTER-5`: Range A / Range B singleton fast paths for `ClusterSize` & `PctId` / `Cov`.
-//! - `INV-SORT-CONTIGUOUS-SLICE-6`: Contiguous run slice scanning for dense bitmaps.
-//! - `INV-SORT-STRATA-DENSITY-7`: Vault-relative candidate density gate for Section 4 `LengthBucket` strata.
-//! - `INV-SORT-MW-STRATA-8`: Section 4 `LengthBucket` stratum pruning & integer `seq_len` pre-gate for `MwAsc` / `MwDesc`.
-//! - `INV-SORT-ADAPTIVE-ITER-9`: Span-density-aware `BitmapScanStrategy` dispatch (`SingleContiguousRange`, `ContiguousRuns`, `SparseElements`).
-//! - `INV-SORT-SIMD-CUTOFF-10`: 64-byte SIMD cutoff skipping in `push_planar_biophys_slice`.
-//! - `INV-SORT-CLUSTER-GALLOP-11`: Exponential galloping cluster lookup in `resolve_multi_cluster_from` and `>=` tie-cutoff cluster skipping.
-//! - `INV-SORT-U16-SIMD-CUTOFF-12`: 64-element SIMD `u16` cutoff skipping in `push_seq_len_slice` and `push_mw_slice` + contiguous-range stratum bypass.
-//! - `INV-SORT-U8-SIMD16-TAIL-13`: 16-byte SIMD tail loop in `push_planar_biophys_slice` + scalar pre-filter before `TopKHist256::push`.
-//! - `INV-SORT-U16-SIMD16-TAIL-14`: 16-element SIMD `u16` tail loop in `push_seq_len_slice` and `push_mw_slice`.
-//! - `INV-SORT-CLUSTER-STRIDE-GALLOP-15`: L3-resident 16-cluster stride pre-bounding (`cluster_stride_first_seq`) in `resolve_multi_cluster_from`.
+//! - `INV-SORT-ORDER-1`..`15`, `INV-DSL-OVERFLOW-EXACT-2`, `INV-DSL-OVERFLOW-LEGACY-CONTINUITY-3`,
+//!   `INV-DSL-MULTIKEY-OVERFLOW-4`, `INV-DSL-P3D-SORT-5`, and `INV-FED-MULTIKEY-EXACT-6`.
 
 mod cluster_rank;
 mod multi_key;
+mod p3d_sort;
 mod planar_u8;
 mod seq_len_mw;
 
 #[cfg(test)]
 mod tests;
 
-pub(super) use multi_key::{select_multi_key_candidate_band, select_multi_key_sorted_ranked_page};
-pub(super) use planar_u8::push_planar_biophys_bitmap_into_u64_selector;
+pub(crate) use multi_key::{is_exact_rank_only_key, multi_key_prefix_len};
+pub(in crate::dsl::eval) use multi_key::{
+    restore_legacy_masked_secondary_ranks, select_multi_key_candidate_band,
+    select_multi_key_sorted_multi_ranked_page,
+};
+pub(in crate::dsl::eval) use p3d_sort::{P3dSortContext, P3dSortOrder, hydrate_p3d_ranks_for_band};
+pub(in crate::dsl::eval) use planar_u8::{
+    LEGACY_SENTINEL_REFINE_CAP, LegacySentinelScope, OrPlanarPushdownSpec, OverflowSortSpec,
+    biased_charge_x10, collect_legacy_sentinel_ids, min_possible_unified_rank,
+    push_planar_biophys_bitmap_into_u64_selector,
+};
 
 use pvault_core::biophysics::{CompiledBiophysPredicate, SoaBiophysView};
 use pvault_core::sort::{RankedSeqId, TopKHist256, TopKU64Selector};
@@ -41,12 +39,38 @@ use self::cluster_rank::{
     collect_cluster_size_asc_selector, collect_cluster_size_desc_selector,
     collect_pct_id_or_cov_hist, member_similarity_for_sort,
 };
+use self::p3d_sort::select_p3d_sorted_ranked_page;
 use self::planar_u8::{
-    collect_planar_biophys_u8_hist, collect_pro_pct_hist, collect_topology_component_u8_hist,
-    topology_field_for_sort,
+    collect_cys_pct_with_overflow_selector, collect_planar_biophys_u8_hist, collect_pro_pct_hist,
+    collect_pvovf1_overflow_selector, collect_topology_component_u8_hist, topology_field_for_sort,
 };
 use self::seq_len_mw::{collect_mw_selector, collect_seq_len_selector};
-use super::super::ast::{FieldPredicate, FilterExpr, FilterSortOrder};
+use super::super::ast::{FieldPredicate, FilterExpr, FilterSortOrder, MAX_SORT_CHAIN_KEYS};
+
+/// Cohesive 20-byte multi-key ranked sequence candidate pairing up to `MAX_SORT_CHAIN_KEYS`
+/// vault-independent 32-bit sort ranks with `raw_seq_id` (`INV-FED-MULTIKEY-EXACT-6`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RankedMultiKeySeqId {
+    pub(crate) ranks: [u32; MAX_SORT_CHAIN_KEYS],
+    pub(crate) raw_seq_id: u32,
+}
+
+impl RankedMultiKeySeqId {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_single(ranked: RankedSeqId) -> Self {
+        Self {
+            ranks: [ranked.primary_rank, 0, 0, 0],
+            raw_seq_id: ranked.raw_seq_id,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(ranks: [u32; MAX_SORT_CHAIN_KEYS], raw_seq_id: u32) -> Self {
+        Self { ranks, raw_seq_id }
+    }
+}
 
 mod private {
     pub(in crate::dsl::eval) trait Sealed {}
@@ -60,13 +84,14 @@ pub(in crate::dsl::eval) struct RawSeqIds;
 /// Zero-sized marker selecting `Vec<RankedSeqId>` output (`select_sorted_page_ranked_ids_*`).
 pub(in crate::dsl::eval) struct RankedSeqIds;
 
-/// Zero-cost static monomorphization target unifying raw vs. ranked top-$K$ page extraction
-/// (`INV-BATCH9A-ZERO-COST-MONOMORPHIZATION`).
+/// Zero-cost static monomorphization target unifying raw vs. ranked top-$K$ page extraction.
 pub(in crate::dsl::eval) trait TopKPageOutput: private::Sealed {
     type Output: Default;
+    const IS_RANKED: bool;
 
     fn finish_hist256(hist: TopKHist256, slice: SortPageSlice) -> Self::Output;
     fn finish_u64_selector(sel: TopKU64Selector, slice: SortPageSlice) -> Self::Output;
+    fn finish_ranked_vec(ranked: Vec<RankedSeqId>) -> Self::Output;
     fn finish_missing_soa_fallback(
         view: &PinnedIndexView<'_>,
         bitmap: &RoaringBitmap,
@@ -76,6 +101,7 @@ pub(in crate::dsl::eval) trait TopKPageOutput: private::Sealed {
 
 impl TopKPageOutput for RawSeqIds {
     type Output = Vec<u32>;
+    const IS_RANKED: bool = false;
 
     #[inline]
     fn finish_hist256(hist: TopKHist256, slice: SortPageSlice) -> Vec<u32> {
@@ -85,6 +111,11 @@ impl TopKPageOutput for RawSeqIds {
     #[inline]
     fn finish_u64_selector(sel: TopKU64Selector, slice: SortPageSlice) -> Vec<u32> {
         sel.into_page(slice.offset, slice.take_count)
+    }
+
+    #[inline]
+    fn finish_ranked_vec(ranked: Vec<RankedSeqId>) -> Vec<u32> {
+        ranked.into_iter().map(|r| r.raw_seq_id).collect()
     }
 
     #[inline]
@@ -105,6 +136,7 @@ impl TopKPageOutput for RawSeqIds {
 
 impl TopKPageOutput for RankedSeqIds {
     type Output = Vec<RankedSeqId>;
+    const IS_RANKED: bool = true;
 
     #[inline]
     fn finish_hist256(hist: TopKHist256, slice: SortPageSlice) -> Vec<RankedSeqId> {
@@ -114,6 +146,11 @@ impl TopKPageOutput for RankedSeqIds {
     #[inline]
     fn finish_u64_selector(sel: TopKU64Selector, slice: SortPageSlice) -> Vec<RankedSeqId> {
         sel.into_ranked_page(slice.offset, slice.take_count)
+    }
+
+    #[inline]
+    fn finish_ranked_vec(ranked: Vec<RankedSeqId>) -> Vec<RankedSeqId> {
+        ranked
     }
 
     #[inline]
@@ -134,6 +171,19 @@ impl TopKPageOutput for RankedSeqIds {
             })
             .collect()
     }
+}
+
+/// Result of single-key non-ordinal top-$K$ selection, signalling Step-2 exact sentinel decode
+/// strictly when a pre-`PVOVF1` legacy vault hits a capped saturation sentinel bucket
+/// (`INV-DSL-OVERFLOW-LEGACY-CONTINUITY-3`).
+pub(super) enum SingleKeySortOutcome<T> {
+    Done(T),
+    NeedsLegacySentinelRefine {
+        non_sentinel_ranked: Vec<RankedSeqId>,
+        spec: OverflowSortSpec,
+        dir: SortDirection,
+        sentinel_scope: LegacySentinelScope,
+    },
 }
 
 /// Bounded top-$K$ pagination window parameters (`k = offset + take_count`).
@@ -324,7 +374,7 @@ pub(crate) const fn biophys_column_for_sort(
     }
 }
 
-/// Cohesive index context for non-ordinal top-$K$ sort evaluation (`INV-SORT-ORDER-1`..`15`).
+/// Cohesive index context for non-ordinal top-$K$ sort evaluation (`INV-SORT-ORDER-1`..`15`, `INV-DSL-P3D-SORT-5`).
 #[derive(Copy, Clone)]
 pub(super) struct SortIndexCtx<'a> {
     pub(super) view: &'a PinnedIndexView<'a>,
@@ -332,6 +382,7 @@ pub(super) struct SortIndexCtx<'a> {
     pub(super) stride_first_seq: &'a [u32],
     pub(super) superblocks: &'a [ClusterSuperblockSummary],
     pub(super) filter_expr: Option<&'a FilterExpr>,
+    pub(super) p3d: Option<P3dSortContext<'a>>,
 }
 
 #[inline]
@@ -347,43 +398,178 @@ fn select_soa_hist256_output<O: TopKPageOutput>(
     O::finish_hist256(collect(&soa), slice)
 }
 
-/// Executes top-$K$ selection (`Vec<u32>` or `Vec<RankedSeqId>`) for all 36 non-ordinal
-/// [`FilterSortOrder`] variants (`INV-SORT-ORDER-1`..`15`, `INV-SORT-DOMAIN-SATURATION`,
-/// `INV-FED-SORT-KEY-THEN-MATERIALIZE`).
-#[inline]
-pub(super) fn select_non_ordinal_sorted_output<O: TopKPageOutput>(
+fn evaluate_legacy_capped_hist<O: TopKPageOutput>(
+    hist: TopKHist256,
+    spec: OverflowSortSpec,
+    dir: SortDirection,
+    slice: SortPageSlice,
+) -> SingleKeySortOutcome<O::Output> {
+    let full_top_k = hist.into_ranked_page(0, slice.k);
+    let mut sentinel_count = 0usize;
+    let mut has_head_sentinel = false;
+    let mut has_tail_sentinel = false;
+    let mut sentinel_overlaps_window = false;
+    let end = slice.offset.saturating_add(slice.take_count);
+
+    for (pos, r) in full_top_k.iter().enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "TopKHist256::into_ranked_page always emits primary_rank in 0..=255"
+        )]
+        let bucket = r.primary_rank as u8;
+        let is_head = spec.is_head_bucket_sentinel(bucket, dir);
+        let is_tail = !is_head && spec.is_tail_bucket_sentinel(bucket, dir);
+        if is_head || is_tail {
+            sentinel_count += 1;
+            has_head_sentinel |= is_head;
+            has_tail_sentinel |= is_tail;
+            if pos >= slice.offset && pos < end {
+                sentinel_overlaps_window = true;
+            }
+        }
+    }
+
+    let last_is_sentinel = full_top_k.len() >= slice.k
+        && full_top_k.last().is_some_and(|r| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "TopKHist256::into_ranked_page always emits primary_rank in 0..=255"
+            )]
+            let bucket = r.primary_rank as u8;
+            spec.is_bucket_sentinel(bucket, dir)
+        });
+
+    let needs_refine = if O::IS_RANKED {
+        sentinel_count >= 1
+    } else {
+        sentinel_overlaps_window && (sentinel_count > 1 || last_is_sentinel)
+    };
+
+    if needs_refine {
+        let sentinel_scope = match (has_head_sentinel, has_tail_sentinel) {
+            (true, true) => LegacySentinelScope::Both,
+            (false, true) => LegacySentinelScope::TailOnly,
+            (_, false) => LegacySentinelScope::HeadOnly,
+        };
+        let non_sentinel_ranked: Vec<RankedSeqId> = full_top_k
+            .into_iter()
+            .filter_map(|r| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "TopKHist256::into_ranked_page always emits primary_rank in 0..=255"
+                )]
+                let bucket = r.primary_rank as u8;
+                (!spec.is_bucket_sentinel(bucket, dir)).then(|| {
+                    RankedSeqId::new(
+                        spec.lift_hist_bucket_to_unified_rank(bucket, dir),
+                        r.raw_seq_id,
+                    )
+                })
+            })
+            .collect();
+        return SingleKeySortOutcome::NeedsLegacySentinelRefine {
+            non_sentinel_ranked,
+            spec,
+            dir,
+            sentinel_scope,
+        };
+    }
+
+    let page_end = end.min(full_top_k.len());
+    if slice.offset >= page_end {
+        return SingleKeySortOutcome::Done(O::Output::default());
+    }
+    let lifted: Vec<RankedSeqId> = full_top_k[slice.offset..page_end]
+        .iter()
+        .map(|&r| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "TopKHist256::into_ranked_page always emits primary_rank in 0..=255"
+            )]
+            let bucket = r.primary_rank as u8;
+            RankedSeqId::new(
+                spec.lift_hist_bucket_to_unified_rank(bucket, dir),
+                r.raw_seq_id,
+            )
+        })
+        .collect();
+    SingleKeySortOutcome::Done(O::finish_ranked_vec(lifted))
+}
+
+fn select_overflow_backed_single_key<O: TopKPageOutput>(
+    view: &PinnedIndexView<'_>,
+    bitmap: &RoaringBitmap,
+    sort: FilterSortOrder,
+    spec: OverflowSortSpec,
+    dir: SortDirection,
+    filter_expr: Option<&FilterExpr>,
+    slice: SortPageSlice,
+) -> SingleKeySortOutcome<O::Output> {
+    let Some(soa) = view.soa_biophys() else {
+        return SingleKeySortOutcome::Done(O::finish_missing_soa_fallback(view, bitmap, slice));
+    };
+    let bounds = biophys_column_for_sort(sort).map_or(
+        SortDomainBounds {
+            min_raw_u8: 0,
+            max_raw_u8: u8::MAX,
+        },
+        |(col_id, _)| SortDomainBounds::for_expr(filter_expr, col_id),
+    );
+    if let Some(ovf) = soa.overflow() {
+        let sel = collect_pvovf1_overflow_selector(&soa, &ovf, bitmap, spec, dir, bounds, slice.k);
+        return SingleKeySortOutcome::Done(O::finish_u64_selector(sel, slice));
+    }
+    let hist = if let Some((col_id, _)) = biophys_column_for_sort(sort) {
+        collect_planar_biophys_u8_hist(&soa, bitmap, col_id, dir, bounds, slice.k)
+    } else if let Some((field, _)) = topology_field_for_sort(sort) {
+        collect_topology_component_u8_hist(&soa, bitmap, field, dir, slice.k)
+    } else {
+        return SingleKeySortOutcome::Done(O::Output::default());
+    };
+    evaluate_legacy_capped_hist::<O>(hist, spec, dir, slice)
+}
+
+fn select_cys_pct_single_key<O: TopKPageOutput>(
+    view: &PinnedIndexView<'_>,
+    bitmap: &RoaringBitmap,
+    dir: SortDirection,
+    filter_expr: Option<&crate::dsl::ast::FilterExpr>,
+    slice: SortPageSlice,
+) -> O::Output {
+    let Some(soa) = view.soa_biophys() else {
+        return O::finish_missing_soa_fallback(view, bitmap, slice);
+    };
+    if let Some(ovf) = soa.overflow()
+        && !ovf.cys_entries().0.is_empty()
+    {
+        let sel = collect_cys_pct_with_overflow_selector(view, &soa, &ovf, bitmap, dir, slice.k);
+        return O::finish_u64_selector(sel, slice);
+    }
+    let bounds = SortDomainBounds::for_expr(filter_expr, BiophysicsColumnId::CysPct);
+    let hist = collect_planar_biophys_u8_hist(
+        &soa,
+        bitmap,
+        BiophysicsColumnId::CysPct,
+        dir,
+        bounds,
+        slice.k,
+    );
+    O::finish_hist256(hist, slice)
+}
+
+fn select_seq_cluster_or_pro_pct_output<O: TopKPageOutput>(
     ctx: SortIndexCtx<'_>,
     bitmap: &RoaringBitmap,
     sort: FilterSortOrder,
     slice: SortPageSlice,
 ) -> O::Output {
-    if slice.k == 0 || slice.take_count == 0 || bitmap.is_empty() {
-        return O::Output::default();
-    }
     let SortIndexCtx {
         view,
         meta_idx,
         stride_first_seq,
         superblocks,
-        filter_expr,
+        ..
     } = ctx;
-    if let Some((col_id, dir)) = biophys_column_for_sort(sort) {
-        let bounds = SortDomainBounds::for_expr(filter_expr, col_id);
-        return select_soa_hist256_output::<O>(view, bitmap, slice, |soa| {
-            collect_planar_biophys_u8_hist(soa, bitmap, col_id, dir, bounds, slice.k)
-        });
-    }
-    if let Some((field, dir)) = member_similarity_for_sort(sort) {
-        return O::finish_hist256(
-            collect_pct_id_or_cov_hist(view, stride_first_seq, bitmap, field, dir, slice.k),
-            slice,
-        );
-    }
-    if let Some((field, dir)) = topology_field_for_sort(sort) {
-        return select_soa_hist256_output::<O>(view, bitmap, slice, |soa| {
-            collect_topology_component_u8_hist(soa, bitmap, field, dir, slice.k)
-        });
-    }
     match sort {
         FilterSortOrder::SeqLenAsc => O::finish_u64_selector(
             collect_seq_len_selector(view, meta_idx, bitmap, SortDirection::Asc, slice.k),
@@ -459,21 +645,84 @@ pub(super) fn select_non_ordinal_sorted_output<O: TopKPageOutput>(
     }
 }
 
-/// Span-density-aware traversal strategy for a `RoaringBitmap` clamped to `0..upper_bound`
-/// (`INV-SORT-CONTIGUOUS-SLICE-6`, `INV-SORT-ADAPTIVE-ITER-9`).
+/// Executes top-$K$ selection (`Vec<u32>` or `Vec<RankedSeqId>`) for all 42 non-ordinal
+/// [`FilterSortOrder`] variants (including `PVOVF1` overflow-first and all 5 `.p3d` orders).
+pub(super) fn select_non_ordinal_sorted_output<O: TopKPageOutput>(
+    ctx: SortIndexCtx<'_>,
+    bitmap: &RoaringBitmap,
+    sort: FilterSortOrder,
+    slice: SortPageSlice,
+) -> SingleKeySortOutcome<O::Output> {
+    if slice.k == 0 || slice.take_count == 0 || bitmap.is_empty() {
+        return SingleKeySortOutcome::Done(O::Output::default());
+    }
+    if let Some(p3d_ord) = P3dSortOrder::from_filter_sort_order(sort) {
+        return SingleKeySortOutcome::Done(O::finish_ranked_vec(select_p3d_sorted_ranked_page(
+            ctx.p3d, bitmap, p3d_ord, slice,
+        )));
+    }
+    let SortIndexCtx {
+        view,
+        stride_first_seq,
+        filter_expr,
+        ..
+    } = ctx;
+    if let Some((spec, dir)) = OverflowSortSpec::from_filter_sort_order(sort) {
+        return select_overflow_backed_single_key::<O>(
+            view,
+            bitmap,
+            sort,
+            spec,
+            dir,
+            filter_expr,
+            slice,
+        );
+    }
+    if matches!(
+        sort,
+        FilterSortOrder::CysPctAsc | FilterSortOrder::CysPctDesc
+    ) {
+        let dir = if sort == FilterSortOrder::CysPctDesc {
+            SortDirection::Desc
+        } else {
+            SortDirection::Asc
+        };
+        return SingleKeySortOutcome::Done(select_cys_pct_single_key::<O>(
+            view,
+            bitmap,
+            dir,
+            filter_expr,
+            slice,
+        ));
+    }
+    if let Some((col_id, dir)) = biophys_column_for_sort(sort) {
+        let bounds = SortDomainBounds::for_expr(filter_expr, col_id);
+        return SingleKeySortOutcome::Done(select_soa_hist256_output::<O>(
+            view,
+            bitmap,
+            slice,
+            |soa| collect_planar_biophys_u8_hist(soa, bitmap, col_id, dir, bounds, slice.k),
+        ));
+    }
+    if let Some((field, dir)) = member_similarity_for_sort(sort) {
+        return SingleKeySortOutcome::Done(O::finish_hist256(
+            collect_pct_id_or_cov_hist(view, stride_first_seq, bitmap, field, dir, slice.k),
+            slice,
+        ));
+    }
+    SingleKeySortOutcome::Done(select_seq_cluster_or_pro_pct_output::<O>(
+        ctx, bitmap, sort, slice,
+    ))
+}
+
+/// Span-density-aware traversal strategy for a `RoaringBitmap` clamped to `0..upper_bound`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum BitmapScanStrategy {
-    /// `bitmap` is empty or forms a single contiguous integer interval `min..=max`.
     SingleContiguousRange {
         start_id: u32,
         range: std::ops::Range<usize>,
     },
-    /// `bitmap` has average span density `>= 1 / 256` (`len * 256 >= max - min + 1`),
-    /// where `roaring::bitmap::Iter::next_range` coalesces contiguous cluster/tier runs profitably.
     ContiguousRuns,
-    /// `bitmap` is ultra-sparse across `min..=max` (`len * 256 < max - min + 1`, e.g. `< 0.4%` taxonomy
-    /// slices across 345M sequences), where direct element iteration `for raw_id in bitmap` avoids
-    /// `ArrayStore::next_range` binary searches on isolated IDs.
     SparseElements,
 }
 
@@ -527,10 +776,6 @@ pub(super) fn classify_bitmap_scan(
 }
 
 /// Heuristic gate for Section 4 `LengthBucket` stratum narrowing (`INV-SORT-STRATA-DENSITY-7`).
-///
-/// Only activates when the vault exceeds `4,194,304` sequences, the candidate bitmap is
-/// non-contiguous (since contiguous slices scan at `1.24 Ir/seq` via 64-element AVX2 SIMD),
-/// and the candidate set covers at least `1 / 64` (`~1.56%`) of the vault.
 #[inline]
 pub(super) fn should_use_length_strata(
     bitmap: &RoaringBitmap,
@@ -544,7 +789,7 @@ pub(super) fn should_use_length_strata(
 }
 
 /// Clamps an inclusive contiguous sequence-ID run from [`roaring::bitmap::Iter::next_range`]
-/// to `upper_bound`, returning `None` once the run starts at or past `upper_bound` (`INV-SORT-CONTIGUOUS-SLICE-6`).
+/// to `upper_bound`.
 #[inline]
 pub(super) fn clamp_inclusive_run(
     range_inc: std::ops::RangeInclusive<u32>,
