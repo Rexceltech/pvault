@@ -3,7 +3,8 @@
 use super::motifs::{StructuredLiabilityMotif, resolve_mature_post_sp_slice_bounds};
 use super::{ChainEvolutionaryAnd3dExtras, ChainViabilityBuildParts, PrecomputedChainSpine};
 use crate::diagnostics::{
-    ChainDiagnosticsInput, build_single_chain_diagnostics, reconcile_two_slice_chain_diagnostics,
+    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
+    reconcile_two_slice_chain_diagnostics,
 };
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
@@ -30,6 +31,7 @@ use pvault_storage::backend::VaultStorage;
 struct ChainEvoFinalizeMeta<'a> {
     sp_override: SignalPeptideOverride,
     is_multimer: bool,
+    ortholog_ctx: OrthologComplexContext,
     crop_abstention_reason: Option<&'a str>,
     centroid_residues: Option<&'a [Residue]>,
     clade_profile: Option<&'a CladeConservationProfile>,
@@ -112,7 +114,8 @@ pub(super) fn assemble_and_finalize_chain_viability(
         input.query,
         &ChainEvoFinalizeMeta {
             sp_override: input.spine.core.sp_override,
-            is_multimer: input.is_multimer,
+            is_multimer: input.stoichiometry.is_multimer(),
+            ortholog_ctx: parts.ortholog_ctx,
             crop_abstention_reason: parts.crop_abstention_reason.as_deref(),
             centroid_residues: parts.centroid_residues,
             clade_profile: evo_3d.clade_profile.as_ref(),
@@ -449,6 +452,7 @@ fn build_mature_raw_chain_diagnostics(
         intent: query.intent,
         is_multimer: evo_meta.is_multimer,
         include_rescue: query.include_rescue,
+        ortholog_ctx: evo_meta.ortholog_ctx,
         liability_motifs: evo_meta.liability_motifs,
         nglyc_spans,
         quaternary_interface_mask,
@@ -545,6 +549,7 @@ fn build_cropped_core_chain_diagnostics(
         intent: query.intent,
         is_multimer: evo_meta.is_multimer,
         include_rescue: query.include_rescue,
+        ortholog_ctx: evo_meta.ortholog_ctx,
         liability_motifs: &cropped_motifs,
         nglyc_spans: &cropped_nglyc,
         quaternary_interface_mask: &[],

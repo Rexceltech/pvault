@@ -6,5 +6,6 @@ mod fixtures;
 mod homomer_phase_a;
 mod motifs_metals_and_rescue;
 mod multidomain_and_cropping;
+mod ortholog_ranking_and_polish;
 mod pr3_retirement_and_cofactors;
 mod preflight_and_dto;

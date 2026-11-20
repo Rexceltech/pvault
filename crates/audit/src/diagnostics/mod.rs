@@ -7,6 +7,7 @@
 mod one_d_and_topology;
 mod surface_and_evolution;
 
+pub(crate) use surface_and_evolution::OrthologComplexContext;
 pub(super) use surface_and_evolution::append_novelty_diagnostics;
 
 use super::chain_eval::StructuredLiabilityMotif;
@@ -21,7 +22,8 @@ use pvault_core::biophysics::{
 };
 use pvault_core::types::ConstructSpan1;
 use surface_and_evolution::{
-    append_chain_evolutionary_diagnostics, append_chain_surface_and_cys_diagnostics,
+    EvolutionaryDiagnosticsCtx, append_chain_evolutionary_diagnostics,
+    append_chain_surface_and_cys_diagnostics,
 };
 
 pub(super) struct ChainDiagnosticsInput<'a> {
@@ -29,6 +31,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) is_multimer: bool,
     pub(super) include_rescue: bool,
+    pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) liability_motifs: &'a [StructuredLiabilityMotif],
     pub(super) nglyc_spans: &'a [ConstructSpan1],
     pub(super) quaternary_interface_mask: &'a [bool],
@@ -80,10 +83,13 @@ pub(super) fn build_single_chain_diagnostics(
     );
     append_chain_evolutionary_diagnostics(
         input.chain,
-        input.include_rescue,
-        input.fitness_abstained_pct_id,
-        input.fitness_abstained_centroid,
-        input.fitness_abstained_shallow_neff,
+        &EvolutionaryDiagnosticsCtx {
+            include_rescue: input.include_rescue,
+            ortholog_ctx: input.ortholog_ctx,
+            fitness_abstained_pct_id: input.fitness_abstained_pct_id,
+            fitness_abstained_centroid: input.fitness_abstained_centroid,
+            fitness_abstained_shallow_neff: input.fitness_abstained_shallow_neff,
+        },
         &mut out,
     );
     out

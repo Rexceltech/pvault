@@ -188,6 +188,15 @@ pub struct MultimerPairingSummary {
     pub total_chains: u8,
 }
 
+/// [`MultimerPairingSummary`] paired with the sorted, deduplicated species-rank [`TaxId`]s shared
+/// across all chains (capped at `MAX_COLABFOLD_MSA_ROWS`), enabling $O(\log S)$ heteromer backup-ortholog
+/// co-evolution taxon preference without redundant pairing scans.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MultimerPairingWithTaxa {
+    pub summary: MultimerPairingSummary,
+    pub paired_tax_ids: Vec<TaxId>,
+}
+
 /// Deduplicated sub-order (`Family..=SpeciesSubgroup`) LCA candidate sorted by `tax_id`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct NarrowCladeLcaEntry {
@@ -857,20 +866,23 @@ fn is_tuple_operon_proximal_for_strategy(
     true
 }
 
-/// Computes [`MultimerPairingSummary`] directly from pre-searched per-chain
-/// [`MultimerChainTaxInput`] slices in Section 4 (`MetadataIndex`) without touching Section 5
-/// rANS blocks or allocating `.a3m` strings (`INV-AUDIT-FAST-PREFLIGHT-1`, `INV-WAVE3-MULTIMER-LCA-EULER-6`).
-pub fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
+/// Computes [`MultimerPairingWithTaxa`] (summary counts + sorted deduplicated species-rank paired [`TaxId`]s)
+/// directly from pre-searched per-chain [`MultimerChainTaxInput`] slices in Section 4 (`MetadataIndex`)
+/// without touching Section 5 rANS blocks or allocating `.a3m` strings (`INV-AUDIT-FAST-PREFLIGHT-1`, `INV-WAVE3-MULTIMER-LCA-EULER-6`).
+pub fn collect_paired_species_summary_and_taxa_from_hits<S: VaultStorage>(
     reader: &VaultReader<S>,
     per_chain_inputs: &[MultimerChainTaxInput<'_>],
     strategy: ParalogPairingStrategy,
-) -> MultimerPairingSummary {
+) -> MultimerPairingWithTaxa {
     let num_chains = per_chain_inputs.len();
     let total_chains = u8::try_from(num_chains).unwrap_or(u8::MAX);
     if !(2..=MAX_PAIRING_CHAINS).contains(&num_chains) {
-        return MultimerPairingSummary {
-            total_chains,
-            ..MultimerPairingSummary::default()
+        return MultimerPairingWithTaxa {
+            summary: MultimerPairingSummary {
+                total_chains,
+                ..MultimerPairingSummary::default()
+            },
+            paired_tax_ids: Vec::new(),
         };
     }
     let view = reader.index_view();
@@ -897,7 +909,9 @@ pub fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
     let cap = MAX_COLABFOLD_MSA_ROWS as usize;
     let paired_species_count = (winning.species.len() + ambiguous.species.len()).min(cap);
     let mut operon_pair_count = 0usize;
+    let mut paired_tax_ids = Vec::with_capacity(paired_species_count);
     for sp in winning.species.iter().take(cap) {
+        paired_tax_ids.push(sp.tax_id);
         if is_tuple_operon_proximal_for_strategy(
             winning.tuple_slice(sp.tuple_idx),
             strategy,
@@ -908,6 +922,7 @@ pub fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
     }
     let rem_cap = cap.saturating_sub(winning.species.len());
     for sp in ambiguous.species.iter().take(rem_cap) {
+        paired_tax_ids.push(sp.tax_id);
         let range = ambiguous.tuple_range(sp.species_idx);
         if range.into_iter().any(|t_idx| {
             is_tuple_operon_proximal_for_strategy(
@@ -919,12 +934,28 @@ pub fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
             operon_pair_count += 1;
         }
     }
-    MultimerPairingSummary {
-        paired_species_count,
-        operon_pair_count,
-        max_subset_chains_paired,
-        total_chains,
+    paired_tax_ids.sort_unstable();
+    paired_tax_ids.dedup();
+    MultimerPairingWithTaxa {
+        summary: MultimerPairingSummary {
+            paired_species_count,
+            operon_pair_count,
+            max_subset_chains_paired,
+            total_chains,
+        },
+        paired_tax_ids,
     }
+}
+
+/// Computes [`MultimerPairingSummary`] directly from pre-searched per-chain
+/// [`MultimerChainTaxInput`] slices in Section 4 (`MetadataIndex`) without touching Section 5
+/// rANS blocks or allocating `.a3m` strings (`INV-AUDIT-FAST-PREFLIGHT-1`, `INV-WAVE3-MULTIMER-LCA-EULER-6`).
+pub fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    per_chain_inputs: &[MultimerChainTaxInput<'_>],
+    strategy: ParalogPairingStrategy,
+) -> MultimerPairingSummary {
+    collect_paired_species_summary_and_taxa_from_hits(reader, per_chain_inputs, strategy).summary
 }
 
 fn collect_candidate_species_union(per_chain_tax_csr: &[ChainTaxCsr]) -> Vec<TaxId> {

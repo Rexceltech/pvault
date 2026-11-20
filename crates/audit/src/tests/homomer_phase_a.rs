@@ -407,6 +407,11 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
         ConstructDiagnosticCategory::MultimerCoEvolution
     );
     assert_eq!(skip_diag.chain_id, None);
+    assert!(
+        skip_diag.construct_state.is_none(),
+        "HOMOMER_COEVOLUTION_SKIPPED must omit construct_state like all other invariant chainless for_complex diagnostics, got: {:?}",
+        skip_diag.construct_state
+    );
 
     // Requirement 3: O(U) diagnostic deduplication + identical_to_chain_id + Warning status preserved on #2..#6
     assert_eq!(rep.chains[0].identical_to_chain_id, None);
@@ -574,15 +579,18 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
         primary_bundles: &[],
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr::default(),
         paired_msa: None,
-        precomputed_paired_counts: None,
+        precomputed_paired: None,
         query: &query,
         explicit_cid: None,
         seeded_unique_member_sid: None,
     };
     crate::AuditSvc(&svc).evaluate_all_audit_chains(
         &core_in,
-        &partition,
-        &spines,
+        &crate::AuditChainsEvalContext {
+            partition: &partition,
+            chain_spines: &spines,
+            paired_tax_ids: &[],
+        },
         &mut chains,
         &mut diagnostics,
         &mut primary_hoisted,

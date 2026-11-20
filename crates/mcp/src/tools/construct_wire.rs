@@ -1481,5 +1481,29 @@ mod tests {
             serde_json::to_value(CofactorClass::SmallMoleculeLigandOrInhibitor).unwrap(),
             json!("small_molecule_ligand_or_inhibitor")
         );
+
+        let orth_with_qid = OrthologBackupDto {
+            seq_id: 42,
+            accession: "Q9SOLUBLE".to_owned(),
+            taxon_label: "Escherichia coli".to_owned(),
+            seq_len: 100,
+            pct_id_to_centroid: 74,
+            pct_id_to_query: Some(92),
+            tm_helices: 0,
+            gravy: -0.45,
+            cys_count: 0,
+            aliphatic_index: 88.0,
+            sequence: String::new(),
+        };
+        let orth_val = serde_json::to_value(&orth_with_qid).unwrap();
+        assert_eq!(orth_val["pct_id_to_query"], json!(92));
+        assert_eq!(orth_val["pct_id_to_centroid"], json!(74));
+
+        let orth_legacy = OrthologBackupDto {
+            pct_id_to_query: None,
+            ..orth_with_qid
+        };
+        let orth_legacy_val = serde_json::to_value(&orth_legacy).unwrap();
+        assert!(orth_legacy_val.get("pct_id_to_query").is_none());
     }
 }

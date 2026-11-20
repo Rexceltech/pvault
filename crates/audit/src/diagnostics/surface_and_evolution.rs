@@ -286,12 +286,23 @@ fn format_top_violation_detail(top_v: &ConstructColumnViolationDto, total_count:
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OrthologComplexContext {
+    MonomerOrHomomer,
+    Heteromer { top_in_paired_species: bool },
+}
+
+pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
+    pub(super) include_rescue: bool,
+    pub(super) ortholog_ctx: OrthologComplexContext,
+    pub(super) fitness_abstained_pct_id: Option<f32>,
+    pub(super) fitness_abstained_centroid: Option<&'a str>,
+    pub(super) fitness_abstained_shallow_neff: Option<f32>,
+}
+
 pub(super) fn append_chain_evolutionary_diagnostics(
     chain: &ChainViabilityDto,
-    include_rescue: bool,
-    fitness_abstained_pct_id: Option<f32>,
-    fitness_abstained_centroid: Option<&str>,
-    fitness_abstained_shallow_neff: Option<f32>,
+    ctx: &EvolutionaryDiagnosticsCtx<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
@@ -363,7 +374,18 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             "No homologous cluster matched in the active vault (Neff = 1.0); clade column conservation and co-evolutionary epistasis checks skipped.".to_owned(),
         ));
     }
-    if let Some(shallow_neff) = fitness_abstained_shallow_neff {
+    append_epistasis_fitness_abstained_diagnostic(chain, ctx, out);
+    append_pross_rescue_skipped_diagnostic(chain, ctx.include_rescue, out);
+    append_backup_ortholog_diagnostic(chain, ctx.ortholog_ctx, out);
+}
+
+fn append_epistasis_fitness_abstained_diagnostic(
+    chain: &ChainViabilityDto,
+    ctx: &EvolutionaryDiagnosticsCtx<'_>,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
+    if let Some(shallow_neff) = ctx.fitness_abstained_shallow_neff {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
@@ -374,8 +396,9 @@ pub(super) fn append_chain_evolutionary_diagnostics(
                 "Mutational ΔE fitness scoring abstained: effective MSA depth Neff = {shallow_neff:.1} (<= 1.5 singleton clade threshold; evolutionary epistasis requires homologous sequence depth)."
             ),
         ));
-    } else if let Some(pct_id) = fitness_abstained_pct_id {
-        let centroid_label = fitness_abstained_centroid
+    } else if let Some(pct_id) = ctx.fitness_abstained_pct_id {
+        let centroid_label = ctx
+            .fitness_abstained_centroid
             .filter(|s| !s.is_empty())
             .map_or_else(
                 || "cluster centroid".to_owned(),
@@ -392,8 +415,6 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             ),
         ));
     }
-    append_pross_rescue_skipped_diagnostic(chain, include_rescue, out);
-    append_backup_ortholog_diagnostic(chain, out);
 }
 
 fn append_pross_rescue_skipped_diagnostic(
@@ -428,33 +449,79 @@ fn append_pross_rescue_skipped_diagnostic(
 
 fn append_backup_ortholog_diagnostic(
     chain: &ChainViabilityDto,
+    ortholog_ctx: OrthologComplexContext,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    if let Some(top_orth) = chain.backup_orthologs.first() {
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
-                ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                None,
-                "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE",
-                format!(
-                    "{} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa, GRAVY {:+.2}, {} Cys).",
-                    chain.backup_orthologs.len(),
-                    top_orth.accession,
-                    top_orth.taxon_label,
-                    top_orth.seq_len,
-                    top_orth.gravy,
-                    top_orth.cys_count
-                ),
-            )
-            .with_remediation(format!(
+    let Some(top_orth) = chain.backup_orthologs.first() else {
+        return;
+    };
+    let id_clause = top_orth
+        .pct_id_to_query
+        .map_or_else(String::new, |qid| format!(", {qid}% query id"));
+    let count = chain.backup_orthologs.len();
+    let (message, remediation) = match ortholog_ctx {
+        OrthologComplexContext::MonomerOrHomomer => (
+            format!(
+                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys).",
+                top_orth.accession,
+                top_orth.taxon_label,
+                top_orth.seq_len,
+                top_orth.gravy,
+                top_orth.cys_count,
+            ),
+            format!(
                 "Swap construct to soluble ortholog {} if wild-type expression fails.",
                 top_orth.accession
-            ))
-            .with_action(DiagnosticActionKind::SwapOrtholog, top_orth.accession.clone()),
-        );
-    }
+            ),
+        ),
+        OrthologComplexContext::Heteromer {
+            top_in_paired_species: true,
+        } => (
+            format!(
+                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], co-evolving paired-species taxon, {} aa{id_clause}, GRAVY {:+.2}, {} Cys); verify heteromer interface compatibility before single-subunit swap.",
+                top_orth.accession,
+                top_orth.taxon_label,
+                top_orth.seq_len,
+                top_orth.gravy,
+                top_orth.cys_count,
+            ),
+            format!(
+                "Ortholog {} shares a co-evolving paired-species taxon with this complex, but swapping a single heteromer subunit can still disrupt binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
+                top_orth.accession
+            ),
+        ),
+        OrthologComplexContext::Heteromer {
+            top_in_paired_species: false,
+        } => (
+            format!(
+                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys); heteromer subunit swap carries interface-compatibility risk.",
+                top_orth.accession,
+                top_orth.taxon_label,
+                top_orth.seq_len,
+                top_orth.gravy,
+                top_orth.cys_count,
+            ),
+            format!(
+                "Exercise heteromer interface caution before swapping a single subunit to {}: cross-species substitution can disrupt heteromer binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
+                top_orth.accession
+            ),
+        ),
+    };
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Info,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            None,
+            "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE",
+            message,
+        )
+        .with_remediation(remediation)
+        .with_action(
+            DiagnosticActionKind::SwapOrtholog,
+            top_orth.accession.clone(),
+        ),
+    );
 }
 
 pub(crate) fn append_novelty_diagnostics(

@@ -72,10 +72,72 @@ impl BioTargetWindow {
     }
 }
 
+const ANCHOR_FOLDED_3D: u8 = 1 << 0;
+const ANCHOR_CORROBORATED_CORE: u8 = 1 << 1;
+const ANCHOR_COFACTOR_POCKET: u8 = 1 << 2;
+const ANCHOR_COILED_COIL: u8 = 1 << 3;
+const ANCHOR_QUATERNARY_INTERFACE: u8 = 1 << 4;
+const ANCHOR_MSA_ISLAND: u8 = 1 << 5;
+const ANCHOR_NON_MSA_MASK: u8 = ANCHOR_FOLDED_3D
+    | ANCHOR_CORROBORATED_CORE
+    | ANCHOR_COFACTOR_POCKET
+    | ANCHOR_COILED_COIL
+    | ANCHOR_QUATERNARY_INTERFACE;
+const ANCHOR_ANY_MASK: u8 = ANCHOR_NON_MSA_MASK | ANCHOR_MSA_ISLAND;
+
 struct AnchorMasks {
-    combined: Vec<bool>,
-    three_d_only: Vec<bool>,
-    msa_only: Option<Vec<bool>>,
+    layer_bits: Vec<u8>,
+    has_msa_layer: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PartialTrimStopAnchor {
+    QuaternaryInterface(ConstructSpan1),
+    CofactorPocket(ConstructSpan1),
+    CorroboratedCore(ConstructSpan1),
+    CoiledCoil(ConstructSpan1),
+    MsaConservedIsland(ConstructSpan1),
+}
+
+impl PartialTrimStopAnchor {
+    fn format_suffix(self) -> String {
+        let format_span = |sp: ConstructSpan1| {
+            if sp.start_1based() == sp.end_1based() {
+                format!("aa {}", sp.start_1based())
+            } else {
+                format!("aa {}..={}", sp.start_1based(), sp.end_1based())
+            }
+        };
+        match self {
+            Self::QuaternaryInterface(sp) => {
+                format!(
+                    "; halted before interchain interface anchor ({})",
+                    format_span(sp)
+                )
+            }
+            Self::CofactorPocket(sp) => {
+                format!(
+                    "; halted before cofactor pocket anchor ({})",
+                    format_span(sp)
+                )
+            }
+            Self::CorroboratedCore(sp) => format!(
+                "; halted before corroborated 3D metal/disulfide anchor ({})",
+                format_span(sp)
+            ),
+            Self::CoiledCoil(sp) => {
+                format!("; halted before coiled-coil anchor ({})", format_span(sp))
+            }
+            Self::MsaConservedIsland(sp) => {
+                format!("; halted before conserved MSA island ({})", format_span(sp))
+            }
+        }
+    }
+}
+
+struct TrimStopReasons {
+    nterm: Option<PartialTrimStopAnchor>,
+    cterm: Option<PartialTrimStopAnchor>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -228,9 +290,12 @@ fn evaluate_4layer_3d_crop_with_template(
         (quality, exp_z.as_deref()),
         win,
     );
-    let Some((first_anchor0, last_anchor0)) =
-        find_anchored_core_bounds(&masks.combined, win.bio_s0, win.bio_e0)
-    else {
+    let Some((first_anchor0, last_anchor0)) = find_anchored_core_bounds_with_mask(
+        &masks.layer_bits,
+        ANCHOR_ANY_MASK,
+        win.bio_s0,
+        win.bio_e0,
+    ) else {
         return (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
             "3D model lacks a >= 30 aa structured folded core; terminal IDR auto-cropping abstained.",
         ));
@@ -258,7 +323,21 @@ fn evaluate_4layer_3d_crop_with_template(
             .then(|| resolve_no_trim_abstention_reason(win, &masks, first_anchor0, last_anchor0));
     }
 
-    apply_validated_3d_trims(full_poly, crop, win, n_trim, c_trim);
+    let bounds_folded_3d =
+        find_bitmask_extrema(&masks.layer_bits, ANCHOR_FOLDED_3D, win.bio_s0, win.bio_e0);
+    let stop_reasons = TrimStopReasons {
+        nterm: n_trim.and_then(|_| {
+            bounds_folded_3d.and_then(|(first_3d, _)| {
+                resolve_partial_trim_stop_anchor(&masks.layer_bits, first_anchor0, first_3d, false)
+            })
+        }),
+        cterm: c_trim.and_then(|_| {
+            bounds_folded_3d.and_then(|(_, last_3d)| {
+                resolve_partial_trim_stop_anchor(&masks.layer_bits, last_anchor0, last_3d, true)
+            })
+        }),
+    };
+    apply_validated_3d_trims(full_poly, crop, win, (n_trim, c_trim), &stop_reasons);
     None
 }
 
@@ -378,36 +457,31 @@ fn build_4layer_anchor_masks(
     win: &BioTargetWindow,
 ) -> AnchorMasks {
     let seq_len = input.construct_slice.len();
-    let mut three_d_only = vec![false; seq_len];
+    let mut layer_bits = vec![0u8; seq_len];
     let atoms0 = &p3d_ctx.atoms0;
     let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
 
-    mark_globular_structured_atom_runs(atoms0.len(), quality, exp_z, proj, &mut three_d_only);
+    let mut folded_3d_bool = vec![false; seq_len];
+    mark_globular_structured_atom_runs(atoms0.len(), quality, exp_z, proj, &mut folded_3d_bool);
     let lr_atom_mask = compute_long_range_ca_contact_mask(atoms0, gap_runs, quality, 12, 8.0);
-    proj.project_atom_mask_to_construct(&lr_atom_mask, &mut three_d_only);
+    proj.project_atom_mask_to_construct(&lr_atom_mask, &mut folded_3d_bool);
+    for (dst, &is_folded) in layer_bits.iter_mut().zip(folded_3d_bool.iter()) {
+        if is_folded {
+            *dst |= ANCHOR_FOLDED_3D;
+        }
+    }
 
-    mark_cofactor_topology_and_interface_anchors(input, crop, p3d_ctx, proj, &mut three_d_only);
+    mark_cofactor_topology_and_interface_anchors(input, crop, p3d_ctx, proj, &mut layer_bits);
+    let mut has_msa_layer = false;
     if let (Some(clade), Some(cols)) = (input.clade_profile, input.aligned_query_cols)
         && clade.neff >= MIN_MSA_ANCHOR_NEFF
     {
-        let mut msa_only = vec![false; seq_len];
-        mark_msa_conserved_islands(clade, cols, win, &mut msa_only);
-        let combined = three_d_only
-            .iter()
-            .zip(msa_only.iter())
-            .map(|(&a, &b)| a || b)
-            .collect();
-        AnchorMasks {
-            combined,
-            three_d_only,
-            msa_only: Some(msa_only),
-        }
-    } else {
-        AnchorMasks {
-            combined: three_d_only.clone(),
-            three_d_only,
-            msa_only: None,
-        }
+        has_msa_layer = true;
+        mark_msa_conserved_islands(clade, cols, win, &mut layer_bits);
+    }
+    AnchorMasks {
+        layer_bits,
+        has_msa_layer,
     }
 }
 
@@ -416,32 +490,90 @@ fn build_4layer_anchor_masks(
     reason = "Construct residue indices are validated <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
 )]
 fn find_outermost_msa_island_span(
-    msa_only: &[bool],
+    layer_bits: &[u8],
     range_s0: usize,
     range_e0: usize,
     from_c_terminus: bool,
 ) -> Option<ConstructSpan1> {
-    let hi = range_e0.min(msa_only.len());
+    let hi = range_e0.min(layer_bits.len());
     if range_s0 >= hi {
         return None;
     }
-    let slice = &msa_only[range_s0..hi];
+    let slice = &layer_bits[range_s0..hi];
+    let is_msa = |b: &u8| (*b & ANCHOR_MSA_ISLAND) != 0;
     let (island_s0, island_e0) = if from_c_terminus {
-        let last_rel = slice.iter().rposition(|&b| b)?;
+        let last_rel = slice.iter().rposition(is_msa)?;
         let mut first_rel = last_rel;
-        while first_rel > 0 && slice[first_rel - 1] {
+        while first_rel > 0 && is_msa(&slice[first_rel - 1]) {
             first_rel -= 1;
         }
         (range_s0 + first_rel, range_s0 + last_rel + 1)
     } else {
-        let first_rel = slice.iter().position(|&b| b)?;
+        let first_rel = slice.iter().position(is_msa)?;
         let mut last_rel = first_rel;
-        while last_rel + 1 < slice.len() && slice[last_rel + 1] {
+        while last_rel + 1 < slice.len() && is_msa(&slice[last_rel + 1]) {
             last_rel += 1;
         }
         (range_s0 + first_rel, range_s0 + last_rel + 1)
     };
     ConstructSpan1::from_raw_1based((island_s0 + 1) as u16, island_e0 as u16)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "anchor_idx0 and run bounds are validated < layer_bits.len() <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
+)]
+fn resolve_partial_trim_stop_anchor(
+    layer_bits: &[u8],
+    anchor_idx0: usize,
+    folded_3d_bound0: usize,
+    is_cterm: bool,
+) -> Option<PartialTrimStopAnchor> {
+    if is_cterm {
+        if anchor_idx0 <= folded_3d_bound0 {
+            return None;
+        }
+    } else if anchor_idx0 >= folded_3d_bound0 {
+        return None;
+    }
+    let bits = *layer_bits.get(anchor_idx0)?;
+    if (bits & ANCHOR_FOLDED_3D) != 0 {
+        return None;
+    }
+    let priority_bit = [
+        ANCHOR_QUATERNARY_INTERFACE,
+        ANCHOR_COFACTOR_POCKET,
+        ANCHOR_CORROBORATED_CORE,
+        ANCHOR_COILED_COIL,
+        ANCHOR_MSA_ISLAND,
+    ]
+    .into_iter()
+    .find(|&bit| (bits & bit) != 0)?;
+
+    let (run_s0, run_e0) = if is_cterm {
+        let mut s0 = anchor_idx0;
+        let min_s0 = folded_3d_bound0.saturating_add(1);
+        while s0 > min_s0 && (layer_bits[s0 - 1] & priority_bit) != 0 {
+            s0 -= 1;
+        }
+        (s0, anchor_idx0)
+    } else {
+        let mut e0 = anchor_idx0;
+        let max_e0_excl = folded_3d_bound0.min(layer_bits.len());
+        while e0 + 1 < max_e0_excl && (layer_bits[e0 + 1] & priority_bit) != 0 {
+            e0 += 1;
+        }
+        (anchor_idx0, e0)
+    };
+    let span = ConstructSpan1::from_raw_1based((run_s0 + 1) as u16, (run_e0 + 1) as u16)?;
+    match priority_bit {
+        ANCHOR_QUATERNARY_INTERFACE => Some(PartialTrimStopAnchor::QuaternaryInterface(span)),
+        ANCHOR_COFACTOR_POCKET => Some(PartialTrimStopAnchor::CofactorPocket(span)),
+        ANCHOR_CORROBORATED_CORE => Some(PartialTrimStopAnchor::CorroboratedCore(span)),
+        ANCHOR_COILED_COIL => Some(PartialTrimStopAnchor::CoiledCoil(span)),
+        ANCHOR_MSA_ISLAND => Some(PartialTrimStopAnchor::MsaConservedIsland(span)),
+        _ => None,
+    }
 }
 
 #[expect(
@@ -454,16 +586,18 @@ fn classify_nterm_rejection(
     bounds_3d: Option<(usize, usize)>,
     first_anchor0: usize,
 ) -> TerminusCropRejection {
-    if let Some(ref msa_only) = masks.msa_only {
+    if masks.has_msa_layer {
         let min_needed = usize::from(MIN_LOOP_CUSHION_AA) + usize::from(MIN_TRIM_PER_TERMINUS_AA);
         let msa_span = match bounds_3d {
             Some((first_3d, _))
                 if first_anchor0 < first_3d
                     && first_3d.saturating_sub(win.bio_s0) >= min_needed =>
             {
-                find_outermost_msa_island_span(msa_only, win.bio_s0, first_3d, false)
+                find_outermost_msa_island_span(&masks.layer_bits, win.bio_s0, first_3d, false)
             }
-            None => find_outermost_msa_island_span(msa_only, win.bio_s0, win.bio_e0, false),
+            None => {
+                find_outermost_msa_island_span(&masks.layer_bits, win.bio_s0, win.bio_e0, false)
+            }
             _ => None,
         };
         if let Some(span) = msa_span {
@@ -493,16 +627,16 @@ fn classify_cterm_rejection(
     bounds_3d: Option<(usize, usize)>,
     last_anchor0: usize,
 ) -> TerminusCropRejection {
-    if let Some(ref msa_only) = masks.msa_only {
+    if masks.has_msa_layer {
         let min_needed = usize::from(MIN_LOOP_CUSHION_AA) + usize::from(MIN_TRIM_PER_TERMINUS_AA);
         let msa_span = match bounds_3d {
             Some((_, last_3d))
                 if last_anchor0 > last_3d
                     && win.bio_e0.saturating_sub(last_3d + 1) >= min_needed =>
             {
-                find_outermost_msa_island_span(msa_only, last_3d + 1, win.bio_e0, true)
+                find_outermost_msa_island_span(&masks.layer_bits, last_3d + 1, win.bio_e0, true)
             }
-            None => find_outermost_msa_island_span(msa_only, win.bio_s0, win.bio_e0, true),
+            None => find_outermost_msa_island_span(&masks.layer_bits, win.bio_s0, win.bio_e0, true),
             _ => None,
         };
         if let Some(span) = msa_span {
@@ -528,7 +662,12 @@ fn resolve_no_trim_abstention_reason(
     first_anchor0: usize,
     last_anchor0: usize,
 ) -> Cow<'static, str> {
-    let bounds_3d = find_anchored_core_bounds(&masks.three_d_only, win.bio_s0, win.bio_e0);
+    let bounds_3d = find_anchored_core_bounds_with_mask(
+        &masks.layer_bits,
+        ANCHOR_NON_MSA_MASK,
+        win.bio_s0,
+        win.bio_e0,
+    );
     let n_rej = win
         .has_1d_nterm_idr
         .then(|| classify_nterm_rejection(win, masks, bounds_3d, first_anchor0));
@@ -589,14 +728,14 @@ fn mark_cofactor_topology_and_interface_anchors(
     crop: &SolubleCoreCropDto,
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
     proj: &AtomConstructProjection,
-    is_anchored: &mut [bool],
+    layer_bits: &mut [u8],
 ) {
-    let seq_len = is_anchored.len();
+    let seq_len = layer_bits.len();
     for anchor in &input.spine.core.anchors {
         let s0 = usize::from(anchor.core_start_pos().saturating_sub(1)).min(seq_len);
         let e0 = usize::from(anchor.core_end_pos()).min(seq_len);
-        if e0 > s0 {
-            is_anchored[s0..e0].fill(true);
+        for slot in &mut layer_bits[s0..e0] {
+            *slot |= ANCHOR_CORROBORATED_CORE;
         }
     }
     for &raw_atom_pos in &p3d_ctx.resolved_3d.cofactor_contact_positions {
@@ -604,8 +743,8 @@ fn mark_cofactor_topology_and_interface_anchors(
         if let Some(Some(q_idx)) = proj.atom_to_construct.get(a_idx) {
             let lo = q_idx.saturating_sub(2);
             let hi = (q_idx + 3).min(seq_len);
-            if hi > lo {
-                is_anchored[lo..hi].fill(true);
+            for slot in &mut layer_bits[lo..hi] {
+                *slot |= ANCHOR_COFACTOR_POCKET;
             }
         }
     }
@@ -613,8 +752,8 @@ fn mark_cofactor_topology_and_interface_anchors(
         if in_pocket && q_idx < seq_len {
             let lo = q_idx.saturating_sub(2);
             let hi = (q_idx + 3).min(seq_len);
-            if hi > lo {
-                is_anchored[lo..hi].fill(true);
+            for slot in &mut layer_bits[lo..hi] {
+                *slot |= ANCHOR_COFACTOR_POCKET;
             }
         }
     }
@@ -622,8 +761,8 @@ fn mark_cofactor_topology_and_interface_anchors(
         if span.kind == TopologySpanKind::CoiledCoil {
             let s0 = usize::from(span.span.start_1based() - 1).min(seq_len);
             let e0 = usize::from(span.span.end_1based()).min(seq_len);
-            if e0 > s0 {
-                is_anchored[s0..e0].fill(true);
+            for slot in &mut layer_bits[s0..e0] {
+                *slot |= ANCHOR_COILED_COIL;
             }
         }
     }
@@ -633,7 +772,7 @@ fn mark_cofactor_topology_and_interface_anchors(
         }
         let pos_1b = u16::try_from(q_idx + 1).unwrap_or(u16::MAX);
         if !crop.is_soluble_tm_or_leader_exempt(pos_1b, input.intent) {
-            is_anchored[q_idx] = true;
+            layer_bits[q_idx] |= ANCHOR_QUATERNARY_INTERFACE;
         }
     }
 }
@@ -646,9 +785,9 @@ fn mark_msa_conserved_islands(
     clade: &CladeConservationProfile,
     aligned_cols: &[Option<CentroidCol0>],
     win: &BioTargetWindow,
-    is_anchored: &mut [bool],
+    layer_bits: &mut [u8],
 ) {
-    let limit = win.bio_e0.min(aligned_cols.len()).min(is_anchored.len());
+    let limit = win.bio_e0.min(aligned_cols.len()).min(layer_bits.len());
     if limit.saturating_sub(win.bio_s0) < MSA_ISLAND_WINDOW {
         return;
     }
@@ -673,21 +812,32 @@ fn mark_msa_conserved_islands(
             && sum_occ * inv_w >= MIN_MSA_ISLAND_OCCUPANCY
             && sum_ent * inv_w <= MAX_MSA_ISLAND_ENTROPY_BITS
         {
-            is_anchored[q..(q + MSA_ISLAND_WINDOW)].fill(true);
+            for slot in &mut layer_bits[q..(q + MSA_ISLAND_WINDOW)] {
+                *slot |= ANCHOR_MSA_ISLAND;
+            }
         }
     }
 }
 
-fn find_anchored_core_bounds(
-    is_anchored: &[bool],
+fn find_bitmask_extrema(
+    layer_bits: &[u8],
+    mask: u8,
     bio_s0: usize,
     bio_e0: usize,
 ) -> Option<(usize, usize)> {
-    let slice = is_anchored.get(bio_s0..bio_e0)?;
-    let first_rel = slice.iter().position(|&b| b)?;
-    let last_rel = slice.iter().rposition(|&b| b)?;
-    let first0 = bio_s0 + first_rel;
-    let last0 = bio_s0 + last_rel;
+    let slice = layer_bits.get(bio_s0..bio_e0)?;
+    let first_rel = slice.iter().position(|&b| (b & mask) != 0)?;
+    let last_rel = slice.iter().rposition(|&b| (b & mask) != 0)?;
+    Some((bio_s0 + first_rel, bio_s0 + last_rel))
+}
+
+fn find_anchored_core_bounds_with_mask(
+    layer_bits: &[u8],
+    mask: u8,
+    bio_s0: usize,
+    bio_e0: usize,
+) -> Option<(usize, usize)> {
+    let (first0, last0) = find_bitmask_extrema(layer_bits, mask, bio_s0, bio_e0)?;
     (last0 + 1 - first0 >= MIN_FOLDED_CORE_AA).then_some((first0, last0))
 }
 
@@ -925,8 +1075,8 @@ fn apply_validated_3d_trims(
     construct_slice: PolypeptideSlice<'_>,
     crop: &mut SolubleCoreCropDto,
     win: &BioTargetWindow,
-    n_trim: Option<u16>,
-    c_trim: Option<u16>,
+    (n_trim, c_trim): (Option<u16>, Option<u16>),
+    stop_reasons: &TrimStopReasons,
 ) {
     let residues = construct_slice.residues();
     let seq_len_u16 = residues.len() as u16;
@@ -947,8 +1097,11 @@ fn apply_validated_3d_trims(
         return;
     };
     if let Some(ns) = n_trim {
+        let stop_suffix = stop_reasons
+            .nterm
+            .map_or_else(String::new, PartialTrimStopAnchor::format_suffix);
         crop.rationale.push(format!(
-            "Trimmed 3D-disordered N-terminal overhang (aa {}..{}) with loop-cushioned micro-snap at {}{}",
+            "Trimmed 3D-disordered N-terminal overhang (aa {}..{}) with loop-cushioned micro-snap at {}{}{stop_suffix}",
             win.bio_span.start_1based(),
             ns.saturating_sub(1),
             residues[usize::from(ns - 1)].to_char(),
@@ -956,8 +1109,11 @@ fn apply_validated_3d_trims(
         ));
     }
     if let Some(ce) = c_trim {
+        let stop_suffix = stop_reasons
+            .cterm
+            .map_or_else(String::new, PartialTrimStopAnchor::format_suffix);
         crop.rationale.push(format!(
-            "Trimmed 3D-disordered C-terminal overhang (aa {}..{}) with loop-cushioned micro-snap at {}{}",
+            "Trimmed 3D-disordered C-terminal overhang (aa {}..{}) with loop-cushioned micro-snap at {}{}{stop_suffix}",
             ce.saturating_add(1),
             win.bio_span.end_1based(),
             residues[usize::from(ce - 1)].to_char(),

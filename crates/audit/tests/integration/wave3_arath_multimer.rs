@@ -413,8 +413,8 @@ fn build_kinb_envelope_service(dir: &Path) -> VaultService<LocalMmapStorage> {
 
     // Build SnRK1_Beta cluster with KINB2 (289 aa) centroid + ASC-only beta-3 homologs (with V114A so
     // KINB3_SEQ itself has is_exact_vault_member == false!) + length-mismatched decoys (+43% = 413 aa, -49% = 147 aa)
-    // + one genuine 0.85..=1.15 * 289 (280 aa, cov = 97% >= 80%) soluble ortholog!
-    let orth_good = &KINB2_SEQ[..280];
+    // + one genuine 0.85..=1.15 * 289 (280 aa, cov = 97% >= 80%, 0 Cys vs 2 WT Cys) soluble ortholog!
+    let orth_good = KINB2_SEQ[..280].replace('C', "S");
     let orth_short_frag = &KINB2_SEQ[142..]; // 147 aa (~51% len -> must be rejected!)
     let extra_124 = "AEKLAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGSAEKLGS";
     let pad_124 = ".".repeat(extra_124.len());

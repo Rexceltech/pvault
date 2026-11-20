@@ -75,6 +75,8 @@ pub struct OrthologBackupDto {
     pub taxon_label: String,
     pub seq_len: usize,
     pub pct_id_to_centroid: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pct_id_to_query: Option<u8>,
     pub tm_helices: u8,
     pub gravy: f32,
     pub cys_count: u16,

@@ -47,7 +47,7 @@ pub use variants::{
     synthesize_variant_panel_with_context,
 };
 
-use chain_eval::{AssemblyInterfaceMaskInput, SingleChainAuditInput};
+use chain_eval::{AssemblyInterfaceMaskInput, ComplexStoichiometryKind, SingleChainAuditInput};
 use diagnostics::append_novelty_diagnostics;
 use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort};
 use multimer_novelty::MultimerPairingContext;
@@ -55,11 +55,11 @@ use pvault_core::biophysics::{
     ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
 };
 use pvault_core::search::HomologSearchPassMode;
-use pvault_core::types::{ClusterId, ConstructSpan1, Residue, SeqId};
+use pvault_core::types::{ClusterId, ConstructSpan1, Residue, SeqId, TaxId};
 use pvault_query::colabfold::{
     ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, MultimerChainTaxInput,
-    MultimerPairingSummary, ParalogPairingStrategy, ParsedFastaChain, SynthesizedMsaBundle,
-    SynthesizedPairedMsa, count_paired_species_and_operons_from_hits,
+    MultimerPairingSummary, MultimerPairingWithTaxa, ParalogPairingStrategy, ParsedFastaChain,
+    SynthesizedMsaBundle, SynthesizedPairedMsa, collect_paired_species_summary_and_taxa_from_hits,
     lookup_header_accession_seq_id,
 };
 use pvault_query::reader::{
@@ -311,7 +311,7 @@ pub(crate) struct AuditCoreInput<'a> {
     pub(crate) primary_bundles: &'a [SynthesizedMsaBundle],
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
     pub(crate) paired_msa: Option<&'a SynthesizedPairedMsa>,
-    pub(crate) precomputed_paired_counts: Option<MultimerPairingSummary>,
+    pub(crate) precomputed_paired: Option<&'a MultimerPairingWithTaxa>,
     pub(crate) query: &'a ConstructAuditQuery<'a>,
     pub(crate) explicit_cid: Option<ClusterId>,
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
@@ -407,7 +407,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             effective_query.candidate_seqs,
         )?;
         let per_chain_hits = self.collect_audit_p3d_novelty_hits(&parsed.chains, &primary_clusters);
-        let paired_counts = self.compute_audit_multimer_paired_counts(
+        let paired_with_taxa = self.compute_audit_multimer_pairing(
             &parsed.chains,
             &primary_clusters,
             effective_query.pairing_strategy,
@@ -419,7 +419,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             primary_bundles: &[],
             per_chain_hits: &per_chain_hits,
             paired_msa: None,
-            precomputed_paired_counts: paired_counts,
+            precomputed_paired: paired_with_taxa.as_ref(),
             query: &effective_query,
             explicit_cid,
             seeded_unique_member_sid,
@@ -624,7 +624,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             primary_bundles: &audit_ctx.primary_bundles,
             per_chain_hits: &audit_ctx.per_chain_hits,
             paired_msa: audit_ctx.paired_msa.as_ref(),
-            precomputed_paired_counts: None,
+            precomputed_paired: None,
             query: &default_q,
             explicit_cid: None,
             seeded_unique_member_sid: None,
@@ -782,12 +782,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         per_chain_hits
     }
 
-    fn compute_audit_multimer_paired_counts(
+    fn compute_audit_multimer_pairing(
         self,
         chains: &[ParsedFastaChain],
         primary_clusters: &ChainClusterHitCsr,
         pairing_strategy: pvault_query::colabfold::ParalogPairingStrategy,
-    ) -> Option<MultimerPairingSummary> {
+    ) -> Option<MultimerPairingWithTaxa> {
         let partition = SubunitEquivalencePartition::from_parsed_chains(chains);
         if chains.len() < 2 || partition.is_pure_homomer() {
             return None;
@@ -808,63 +808,79 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 }
             })
             .collect();
-        Some(count_paired_species_and_operons_from_hits(
+        Some(collect_paired_species_summary_and_taxa_from_hits(
             self.reader(),
             &tax_inputs,
             pairing_strategy,
         ))
     }
 
-    fn resolve_mixed_stoichiometry_paired_counts(
+    fn resolve_effective_pairing_and_taxa(
         self,
         input: &AuditCoreInput<'_>,
         partition: &SubunitEquivalencePartition,
-    ) -> Option<MultimerPairingSummary> {
-        if input.precomputed_paired_counts.is_some() || !partition.is_mixed_stoichiometry() {
-            return input.precomputed_paired_counts;
+    ) -> (Option<MultimerPairingSummary>, Vec<TaxId>) {
+        if let Some(pre) = input.precomputed_paired {
+            return (Some(pre.summary), pre.paired_tax_ids.clone());
         }
-        // INV-4 + INV-VIABILITY-FUNNEL-ZERO-IO: reuse already-searched primary_clusters when
-        // populated (`UnpairedAndPaired`/`UnpairedOnly`); only execute a bounded representative
-        // cluster search when `primary_clusters` is unsearched (`ColabFoldSearchMode::PairedOnly`).
-        if input.primary_clusters.num_chains() >= input.parsed_chains.len() {
-            return self.compute_audit_multimer_paired_counts(
-                input.parsed_chains,
-                input.primary_clusters,
-                input.query.pairing_strategy,
-            );
+        if partition.is_mixed_stoichiometry() {
+            let mixed = if input.primary_clusters.num_chains() >= input.parsed_chains.len() {
+                self.compute_audit_multimer_pairing(
+                    input.parsed_chains,
+                    input.primary_clusters,
+                    input.query.pairing_strategy,
+                )
+            } else {
+                let rep_chains: Vec<ParsedFastaChain> = partition
+                    .unique_rep_indices
+                    .iter()
+                    .map(|&idx| input.parsed_chains[idx].clone())
+                    .collect();
+                self.search_audit_chain_clusters(
+                    &rep_chains,
+                    None,
+                    None,
+                    input.query.pass_mode,
+                    input.query.candidate_seqs,
+                )
+                .ok()
+                .map(|rep_clusters| {
+                    let tax_inputs: Vec<MultimerChainTaxInput<'_>> = rep_chains
+                        .iter()
+                        .enumerate()
+                        .map(|(rep_slot, c)| MultimerChainTaxInput {
+                            header: if c.raw_header.is_empty() {
+                                &c.header
+                            } else {
+                                &c.raw_header
+                            },
+                            query_len: u16::try_from(c.residues.len()).unwrap_or(u16::MAX),
+                            hits: rep_clusters.hits_for_chain(rep_slot),
+                        })
+                        .collect();
+                    collect_paired_species_summary_and_taxa_from_hits(
+                        self.reader(),
+                        &tax_inputs,
+                        input.query.pairing_strategy,
+                    )
+                })
+            };
+            if let Some(p) = mixed {
+                return (Some(p.summary), p.paired_tax_ids);
+            }
         }
-        let rep_chains: Vec<ParsedFastaChain> = partition
-            .unique_rep_indices
-            .iter()
-            .map(|&idx| input.parsed_chains[idx].clone())
-            .collect();
-        let rep_clusters = self
-            .search_audit_chain_clusters(
-                &rep_chains,
-                None,
-                None,
-                input.query.pass_mode,
-                input.query.candidate_seqs,
-            )
-            .ok()?;
-        let tax_inputs: Vec<MultimerChainTaxInput<'_>> = rep_chains
-            .iter()
-            .enumerate()
-            .map(|(rep_slot, c)| MultimerChainTaxInput {
-                header: if c.raw_header.is_empty() {
-                    &c.header
-                } else {
-                    &c.raw_header
-                },
-                query_len: u16::try_from(c.residues.len()).unwrap_or(u16::MAX),
-                hits: rep_clusters.hits_for_chain(rep_slot),
-            })
-            .collect();
-        Some(count_paired_species_and_operons_from_hits(
-            self.reader(),
-            &tax_inputs,
-            input.query.pairing_strategy,
-        ))
+        let mut paired_tax_ids = Vec::new();
+        if partition.unique_count() > 1
+            && let Some(p_msa) = input.paired_msa
+        {
+            paired_tax_ids.reserve(p_msa.slab.rows.len());
+            for row in &p_msa.slab.rows {
+                paired_tax_ids.push(row.tax_id);
+            }
+            paired_tax_ids.sort_unstable();
+            paired_tax_ids.dedup();
+        }
+        (None, paired_tax_ids)
     }
 
     fn search_audit_chain_clusters(
@@ -980,10 +996,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             input.primary_clusters,
             input.explicit_cid,
         );
+        let (effective_paired_counts, paired_tax_ids) =
+            self.resolve_effective_pairing_and_taxa(&input, &partition);
         self.evaluate_all_audit_chains(
             &input,
-            &partition,
-            &chain_spines,
+            &AuditChainsEvalContext {
+                partition: &partition,
+                chain_spines: &chain_spines,
+                paired_tax_ids: &paired_tax_ids,
+            },
             &mut chains,
             &mut diagnostics,
             &mut primary_hoisted,
@@ -1002,8 +1023,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             unique_subunit_count: partition.unique_count(),
             total_chain_count: input.parsed_chains.len(),
         };
-        let effective_paired_counts =
-            self.resolve_mixed_stoichiometry_paired_counts(&input, &partition);
         let pairing_eval = self.evaluate_complex_pairing_and_compartments(
             &chains,
             input.paired_msa,
@@ -1059,13 +1078,20 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     fn evaluate_all_audit_chains(
         self,
         input: &AuditCoreInput<'_>,
-        partition: &SubunitEquivalencePartition,
-        chain_spines: &[chain_eval::PrecomputedChainSpine],
+        eval_ctx: &AuditChainsEvalContext<'_>,
         chains: &mut Vec<ChainViabilityDto>,
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
         primary_hoisted: &mut Option<HoistedClusterEpistasisTable>,
     ) {
-        let is_multimer = input.parsed_chains.len() >= 2;
+        let partition = eval_ctx.partition;
+        let chain_spines = eval_ctx.chain_spines;
+        let stoichiometry = if input.parsed_chains.len() <= 1 {
+            ComplexStoichiometryKind::Monomer
+        } else if partition.unique_count() > 1 {
+            ComplexStoichiometryKind::Heteromer
+        } else {
+            ComplexStoichiometryKind::Homomer
+        };
         let n = input.parsed_chains.len();
         let mut evaluated_diags: Vec<Vec<ConstructDiagnosticItemDto>> = Vec::with_capacity(n);
         let mut emitted_asym_diags: Vec<Vec<ConstructDiagnosticItemDto>> = Vec::with_capacity(n);
@@ -1096,41 +1122,32 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 && equiv_contexts[ctx.rep_idx].same_eval_identity(ctx))
             .then_some(ctx.rep_idx);
 
-            if let Some(rep_idx) = canonical_rep_idx {
-                let rep_chain_id = chains[rep_idx].chain_id;
-                let memo_idx = (rep_idx..idx).find(|&prev_idx| {
+            if let Some(rep_idx) = canonical_rep_idx
+                && let Some(prev_idx) = (rep_idx..idx).find(|&prev_idx| {
                     (prev_idx == rep_idx || equiv_contexts[prev_idx].rep_idx == rep_idx)
                         && equiv_contexts[prev_idx].same_eval_identity(ctx)
                         && spines_share_3d_eval_state(&chain_spines[prev_idx], spine)
-                });
-                if let Some(prev_idx) = memo_idx {
-                    let cur_chain_id = u32::try_from(idx + 1).unwrap_or(1);
-                    let mut cloned = chains[prev_idx].clone();
-                    cloned.chain_id = cur_chain_id;
-                    cloned.header.clone_from(&chain.header);
-                    cloned.identical_to_chain_id = Some(rep_chain_id);
-                    cloned.backup_orthologs.clear();
-                    let restamped: Vec<ConstructDiagnosticItemDto> = if prev_idx == rep_idx {
-                        Vec::new()
-                    } else {
-                        restamp_chain_diagnostics(
-                            &emitted_asym_diags[prev_idx],
-                            cur_chain_id,
-                            &chain.header,
-                        )
-                    };
-                    diagnostics.extend(restamped.iter().cloned());
-                    chains.push(cloned);
-                    evaluated_diags.push(Vec::new());
-                    emitted_asym_diags.push(restamped);
-                    equiv_contexts.push(ctx);
-                    continue;
-                }
+                })
+            {
+                let (cloned, restamped) = clone_memoized_duplicate_chain(
+                    &chains[prev_idx],
+                    chains[rep_idx].chain_id,
+                    idx,
+                    &chain.header,
+                    (prev_idx != rep_idx).then_some(emitted_asym_diags[prev_idx].as_slice()),
+                );
+                diagnostics.extend(restamped.iter().cloned());
+                chains.push(cloned);
+                evaluated_diags.push(Vec::new());
+                emitted_asym_diags.push(restamped);
+                equiv_contexts.push(ctx);
+                continue;
             }
 
             let chain_input = SingleChainAuditInput {
                 idx,
-                is_multimer,
+                stoichiometry,
+                paired_tax_ids: eval_ctx.paired_tax_ids,
                 chain,
                 cluster_hits: input.primary_clusters.hits_for_chain(idx),
                 bundle_opt: input.primary_bundles.get(idx),
@@ -1166,6 +1183,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             equiv_contexts.push(ctx);
         }
     }
+}
+
+pub(crate) struct AuditChainsEvalContext<'a> {
+    pub(crate) partition: &'a SubunitEquivalencePartition,
+    pub(crate) chain_spines: &'a [chain_eval::PrecomputedChainSpine],
+    pub(crate) paired_tax_ids: &'a [TaxId],
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -1204,6 +1227,25 @@ fn spines_share_3d_eval_state(
         }
         _ => false,
     }
+}
+
+fn clone_memoized_duplicate_chain(
+    prev_chain: &ChainViabilityDto,
+    rep_chain_id: u32,
+    idx: usize,
+    header: &str,
+    asym_src: Option<&[ConstructDiagnosticItemDto]>,
+) -> (ChainViabilityDto, Vec<ConstructDiagnosticItemDto>) {
+    let cur_chain_id = u32::try_from(idx + 1).unwrap_or(1);
+    let mut cloned = prev_chain.clone();
+    cloned.chain_id = cur_chain_id;
+    header.clone_into(&mut cloned.header);
+    cloned.identical_to_chain_id = Some(rep_chain_id);
+    cloned.backup_orthologs.clear();
+    let restamped = asym_src.map_or_else(Vec::new, |diags| {
+        restamp_chain_diagnostics(diags, cur_chain_id, header)
+    });
+    (cloned, restamped)
 }
 
 fn restamp_chain_diagnostics(

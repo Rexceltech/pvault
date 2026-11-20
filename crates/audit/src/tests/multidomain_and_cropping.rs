@@ -1171,6 +1171,7 @@ fn run_idr_diags(
         intent,
         is_multimer: false,
         include_rescue: false,
+        ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         liability_motifs: &[],
         nglyc_spans: &[],
         quaternary_interface_mask: &[],

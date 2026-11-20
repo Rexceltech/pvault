@@ -27,12 +27,15 @@ use self::diagnostics_view::{
 };
 use self::domain_cover::select_non_overlapping_domain_cover;
 use self::motifs::partition_and_merge_chain_motifs;
+use super::diagnostics::OrthologComplexContext;
 use super::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, ConstructAuditQuery,
     ConstructColumnViolationDto, ConstructDiagnosticItemDto, ConstructDomainSpanDto,
     ConstructTemplateMutationDto, OrthologBackupDto,
 };
-use super::linkers_orthologs::{ChainVaultAnnotations, DomainEvalChainContext};
+use super::linkers_orthologs::{
+    BackupOrthologCollection, BackupOrthologQueryCtx, ChainVaultAnnotations, DomainEvalChainContext,
+};
 use super::surface_and_rescue::PrecomputedChainSpineCore;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
@@ -42,7 +45,7 @@ use pvault_core::biophysics::{
 use pvault_core::epistasis::{
     ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, EpistasisGatingMode,
 };
-use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, Residue, SeqId};
+use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, Residue, SeqId, TaxId};
 use pvault_query::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::reader::{
@@ -85,9 +88,29 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ComplexStoichiometryKind {
+    Monomer,
+    Homomer,
+    Heteromer,
+}
+
+impl ComplexStoichiometryKind {
+    #[inline]
+    pub(super) const fn is_multimer(self) -> bool {
+        !matches!(self, Self::Monomer)
+    }
+
+    #[inline]
+    pub(super) const fn is_heteromer(self) -> bool {
+        matches!(self, Self::Heteromer)
+    }
+}
+
 pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) idx: usize,
-    pub(super) is_multimer: bool,
+    pub(super) stoichiometry: ComplexStoichiometryKind,
+    pub(super) paired_tax_ids: &'a [TaxId],
     pub(super) chain: &'a ParsedFastaChain,
     pub(super) cluster_hits: &'a [TransitiveClusterHit],
     pub(super) bundle_opt: Option<&'a SynthesizedMsaBundle>,
@@ -106,6 +129,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(super) cofactors: Vec<CofactorAnnotationDto>,
     pub(super) backup_orthologs: Vec<OrthologBackupDto>,
+    pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) cleavage_profile: CleavageMatureProfileDto,
     pub(super) buffer_audit: IsoelectricBufferAuditDto,
     pub(super) cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
@@ -201,9 +225,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
         let chemical_liabilities =
             scan_target_core_chemical_liabilities(&chain.residues, &evo_3d, target_core_bounds);
-        let backup_orthologs = top_hit.map_or_else(Vec::new, |h| {
-            self.collect_cluster_backup_orthologs(h, chain_slice)
-        });
+        let (backup_orthologs, ortholog_ctx) =
+            self.resolve_chain_backup_orthologs_and_ctx(top_hit, chain_slice, &bio, input);
         let domains_and_linkers = self.evaluate_chain_domains_and_linkers(
             chain,
             DomainEvalChainContext::from_audit(input, &annotations),
@@ -224,6 +247,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 liability_motifs: std::mem::take(&mut motifs.liability_motifs),
                 cofactors: std::mem::take(&mut motifs.cofactors),
                 backup_orthologs,
+                ortholog_ctx,
                 cleavage_profile,
                 buffer_audit,
                 cropped_buffer_audit,
@@ -242,6 +266,41 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &motifs.nglyc_spans,
         );
         (chain_dto, chain_diags, hoisted_tuple)
+    }
+
+    fn resolve_chain_backup_orthologs_and_ctx(
+        self,
+        top_hit: Option<&TransitiveClusterHit>,
+        chain_slice: pvault_core::types::PolypeptideSlice<'_>,
+        bio: &BiophysicsSummaryDto,
+        input: &SingleChainAuditInput<'_>,
+    ) -> (Vec<OrthologBackupDto>, OrthologComplexContext) {
+        let BackupOrthologCollection {
+            orthologs,
+            top_in_paired_species,
+        } = top_hit.map_or_else(BackupOrthologCollection::default, |h| {
+            let paired_tax_ids = if input.stoichiometry.is_heteromer() {
+                input.paired_tax_ids
+            } else {
+                &[]
+            };
+            self.collect_cluster_backup_orthologs(
+                h,
+                chain_slice,
+                BackupOrthologQueryCtx {
+                    q_bio: bio,
+                    paired_tax_ids,
+                },
+            )
+        });
+        let ortholog_ctx = if input.stoichiometry.is_heteromer() {
+            OrthologComplexContext::Heteromer {
+                top_in_paired_species,
+            }
+        } else {
+            OrthologComplexContext::MonomerOrHomomer
+        };
+        (orthologs, ortholog_ctx)
     }
 
     fn resolve_chain_cover_and_annotations<'a>(

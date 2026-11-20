@@ -73,17 +73,14 @@ fn emit_homomer_coevolution_skipped(
             hints.join(", ")
         )
     };
-    diagnostics.push(
-        ConstructDiagnosticItemDto::for_complex(
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::MultimerCoEvolution,
-            "HOMOMER_COEVOLUTION_SKIPPED",
-            format!(
-                "All {total_chain_count} chains share an identical subunit sequence (homo-oligomer); cross-family taxonomic species pairing and operon co-evolution checks do not apply."
-            ),
-        )
-        .with_state(ConstructDiagnosticState::Both),
-    );
+    diagnostics.push(ConstructDiagnosticItemDto::for_complex(
+        ConstructDiagnosticSeverity::Skipped,
+        ConstructDiagnosticCategory::MultimerCoEvolution,
+        "HOMOMER_COEVOLUTION_SKIPPED",
+        format!(
+            "All {total_chain_count} chains share an identical subunit sequence (homo-oligomer); cross-family taxonomic species pairing and operon co-evolution checks do not apply."
+        ),
+    ));
     ComplexPairingEvaluation {
         compartment_conflict: false,
         compartment_summary,

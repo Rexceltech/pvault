@@ -10,9 +10,10 @@ use pvault_core::biophysics::{
     BiophysicsSummaryDto, InterDomainLinkerAuditDto, audit_inter_domain_linkers_with_optional_ca,
 };
 use pvault_core::blosum::BLOSUM62_SCORES;
+use pvault_core::search::align_dp::{AlignerScratch, align_pct_id_pass1};
 use pvault_core::types::{
     Canonical, CanonicalPos1, ClusterId, Construct, EcNumber, FamilyId, FrameProjection, Member,
-    MemberPos0, Residue, SeqId, SubcellularLocation,
+    MemberPos0, Residue, SeqId, SequenceTermini, SubcellularLocation, TaxId,
 };
 use pvault_query::colabfold::{
     MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle,
@@ -1275,40 +1276,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
-    pub(super) fn collect_cluster_backup_orthologs(
+    fn prescan_cluster_backup_orthologs(
         self,
-        top_hit: &TransitiveClusterHit,
-        query_slice: pvault_core::types::PolypeptideSlice<'_>,
-    ) -> Vec<OrthologBackupDto> {
-        let query_residues = query_slice.residues();
-        if top_hit.cov_query < 80
-            || query_residues.is_empty()
-            || self.reader().entity_kind() != pvault_core::types::VaultEntityKind::FullLengthProtein
-        {
-            return Vec::new();
-        }
+        cluster_id: ClusterId,
+        q_len: u32,
+        paired_tax_ids: &[TaxId],
+    ) -> Vec<BackupOrthologPrescanEntry> {
         let view = self.reader().index_view();
         let meta = self.reader().metadata();
-        let range = view.cluster_seq_id_range(top_hit.cluster_id);
+        let range = view.cluster_seq_id_range(cluster_id);
         if range.is_empty() {
             return Vec::new();
         }
-        let q_bio = BiophysicsSummaryDto::from_polypeptide(query_slice);
-        let q_len = u32::try_from(query_residues.len()).unwrap_or(u32::MAX);
         let first_raw_sid = range.start;
-        let mut cluster_cache = None;
-        let mut seq_scratch = Vec::new();
-        let mut raw_candidates = Vec::new();
-        let mut decoded_count = 0usize;
+        let mut prescan = Vec::with_capacity(96);
         for raw_sid in range.take(96) {
-            if decoded_count >= 24 {
-                break;
-            }
             let Some(sid) = SeqId::new(raw_sid) else {
                 continue;
             };
-            let member_termini = self.reader().seq_termini_at(sid);
-            if !member_termini.is_both_intact() {
+            let termini = self.reader().seq_termini_at(sid);
+            if !termini.is_both_intact() {
                 continue;
             }
             let Some(entry) = view.seq_entry(sid) else {
@@ -1326,9 +1313,55 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if cov_to_centroid < 80 {
                 continue;
             }
+            let in_paired_species = !paired_tax_ids.is_empty()
+                && meta
+                    .species_tax_id_for_seq(sid)
+                    .is_some_and(|tid| paired_tax_ids.binary_search(&tid).is_ok());
+            prescan.push(BackupOrthologPrescanEntry {
+                sid,
+                termini,
+                pct_id_to_centroid,
+                in_paired_species,
+            });
+        }
+        if !paired_tax_ids.is_empty() {
+            prescan.sort_by_key(|c| !c.in_paired_species);
+        }
+        prescan
+    }
+
+    pub(super) fn collect_cluster_backup_orthologs(
+        self,
+        top_hit: &TransitiveClusterHit,
+        query_slice: pvault_core::types::PolypeptideSlice<'_>,
+        ctx: BackupOrthologQueryCtx<'_>,
+    ) -> BackupOrthologCollection {
+        let query_residues = query_slice.residues();
+        if top_hit.cov_query < 80
+            || query_residues.is_empty()
+            || self.reader().entity_kind() != pvault_core::types::VaultEntityKind::FullLengthProtein
+        {
+            return BackupOrthologCollection::default();
+        }
+        let q_len = u32::try_from(query_residues.len()).unwrap_or(u32::MAX);
+        let prescan =
+            self.prescan_cluster_backup_orthologs(top_hit.cluster_id, q_len, ctx.paired_tax_ids);
+        if prescan.is_empty() {
+            return BackupOrthologCollection::default();
+        }
+        let meta = self.reader().metadata();
+        let mut cluster_cache = None;
+        let mut seq_scratch = Vec::new();
+        let mut align_scratch = AlignerScratch::new();
+        let mut raw_candidates = Vec::new();
+        let mut decoded_count = 0usize;
+        for cand in prescan {
+            if decoded_count >= 24 {
+                break;
+            }
             if self
                 .reader()
-                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut seq_scratch)
+                .decode_sequence_with_cluster_cache(cand.sid, &mut cluster_cache, &mut seq_scratch)
                 .is_err()
             {
                 continue;
@@ -1342,26 +1375,34 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let bio = BiophysicsSummaryDto::from_polypeptide(
-                pvault_core::types::PolypeptideSlice::with_termini(&seq_scratch, member_termini),
+                pvault_core::types::PolypeptideSlice::with_termini(&seq_scratch, cand.termini),
             );
-            if is_non_improving_backup_ortholog(&q_bio, &bio) {
+            if is_non_improving_backup_ortholog(ctx.q_bio, &bio) {
                 continue;
             }
+            let pct_id_to_query =
+                align_pct_id_pass1(query_residues, &seq_scratch, &mut align_scratch);
             let sequence: String = seq_scratch
                 .iter()
                 .map(|r| char::from(r.to_ascii_upper()))
                 .collect();
-            raw_candidates.push((sid, pct_id_to_centroid, bio, sequence));
+            raw_candidates.push(BackupOrthologCandidate {
+                sid: cand.sid,
+                pct_id_to_centroid: cand.pct_id_to_centroid,
+                pct_id_to_query,
+                in_paired_species: cand.in_paired_species,
+                len_diff: actual_len.abs_diff(q_len),
+                bio,
+                sequence,
+            });
         }
-        raw_candidates.sort_by(|a, b| {
-            a.2.tm_helices
-                .cmp(&b.2.tm_helices)
-                .then_with(|| (b.1 / 10).cmp(&(a.1 / 10)))
-                .then_with(|| a.2.gravy.total_cmp(&b.2.gravy))
-                .then_with(|| a.2.cys_count.cmp(&b.2.cys_count))
-                .then_with(|| b.1.cmp(&a.1))
-        });
-        format_top_backup_orthologs(meta, raw_candidates)
+        let q_gravy = ctx.q_bio.gravy;
+        raw_candidates.sort_by(|a, b| compare_backup_ortholog_candidates(q_gravy, a, b));
+        let top_in_paired_species = raw_candidates.first().is_some_and(|c| c.in_paired_species);
+        BackupOrthologCollection {
+            orthologs: format_top_backup_orthologs(meta, raw_candidates),
+            top_in_paired_species,
+        }
     }
 
     #[expect(
@@ -1449,36 +1490,110 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
+#[derive(Copy, Clone)]
+pub(super) struct BackupOrthologQueryCtx<'a> {
+    pub(super) q_bio: &'a BiophysicsSummaryDto,
+    pub(super) paired_tax_ids: &'a [TaxId],
+}
+
+#[derive(Default)]
+pub(super) struct BackupOrthologCollection {
+    pub(super) orthologs: Vec<OrthologBackupDto>,
+    pub(super) top_in_paired_species: bool,
+}
+
+#[derive(Copy, Clone)]
+struct BackupOrthologPrescanEntry {
+    sid: SeqId,
+    termini: SequenceTermini,
+    pct_id_to_centroid: u8,
+    in_paired_species: bool,
+}
+
+pub(crate) struct BackupOrthologCandidate {
+    pub(crate) sid: SeqId,
+    pub(crate) pct_id_to_centroid: u8,
+    pub(crate) pct_id_to_query: Option<u8>,
+    pub(crate) in_paired_species: bool,
+    pub(crate) len_diff: u32,
+    pub(crate) bio: BiophysicsSummaryDto,
+    pub(crate) sequence: String,
+}
+
+const CONSERVED_ORTHOLOG_MIN_PCT_ID: u8 = 50;
+
 #[inline]
-fn is_non_improving_backup_ortholog(
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Kyte-Doolittle GRAVY lies in [-4.5, +4.5], so (q_gravy - cand_gravy + 1e-5).clamp(0.0, 9.0) * 10.0 lies in [0.0, 90.0] <= u8::MAX"
+)]
+fn gravy_improvement_step_0p10(q_gravy: f32, cand_gravy: f32) -> u8 {
+    ((q_gravy - cand_gravy + 1e-5).clamp(0.0, 9.0) * 10.0).floor() as u8
+}
+
+pub(crate) fn compare_backup_ortholog_candidates(
+    q_gravy: f32,
+    a: &BackupOrthologCandidate,
+    b: &BackupOrthologCandidate,
+) -> core::cmp::Ordering {
+    let a_id = a.pct_id_to_query.unwrap_or(0);
+    let b_id = b.pct_id_to_query.unwrap_or(0);
+    let a_conserved = a_id >= CONSERVED_ORTHOLOG_MIN_PCT_ID;
+    let b_conserved = b_id >= CONSERVED_ORTHOLOG_MIN_PCT_ID;
+    let a_gravy_step = gravy_improvement_step_0p10(q_gravy, a.bio.gravy);
+    let b_gravy_step = gravy_improvement_step_0p10(q_gravy, b.bio.gravy);
+
+    a.bio
+        .tm_helices
+        .cmp(&b.bio.tm_helices)
+        .then_with(|| b.in_paired_species.cmp(&a.in_paired_species))
+        .then_with(|| b_conserved.cmp(&a_conserved))
+        .then_with(|| a.bio.cys_count.cmp(&b.bio.cys_count))
+        .then_with(|| b_gravy_step.cmp(&a_gravy_step))
+        .then_with(|| b_id.cmp(&a_id))
+        .then_with(|| a.bio.gravy.total_cmp(&b.bio.gravy))
+        .then_with(|| a.len_diff.cmp(&b.len_diff))
+        .then_with(|| b.pct_id_to_centroid.cmp(&a.pct_id_to_centroid))
+        .then_with(|| a.sid.cmp(&b.sid))
+}
+
+const GRAVY_EPS: f32 = 1e-5;
+
+#[inline]
+pub(crate) fn is_non_improving_backup_ortholog(
     q_bio: &BiophysicsSummaryDto,
     cand_bio: &BiophysicsSummaryDto,
 ) -> bool {
-    if cand_bio.tm_helices > 0 || cand_bio.gravy > 0.15 {
+    if !q_bio.gravy.is_finite() || !cand_bio.gravy.is_finite() {
         return true;
     }
-    if (q_bio.cys_count >= 4 && cand_bio.cys_count > q_bio.cys_count)
-        || cand_bio.cys_count > q_bio.cys_count.saturating_add(4)
-    {
+    if cand_bio.tm_helices > 0 || cand_bio.gravy > 0.15 + GRAVY_EPS {
         return true;
     }
-    q_bio.gravy >= 0.10 && cand_bio.gravy >= q_bio.gravy
+    if cand_bio.cys_count > q_bio.cys_count || cand_bio.gravy > q_bio.gravy + 0.05 + GRAVY_EPS {
+        return true;
+    }
+    let strictly_improves = q_bio.tm_helices > 0
+        || cand_bio.cys_count < q_bio.cys_count
+        || cand_bio.gravy <= q_bio.gravy - 0.05 + GRAVY_EPS;
+    !strictly_improves
 }
 
 fn format_top_backup_orthologs(
     meta: &pvault_storage::metadata::MetadataIndex,
-    raw_candidates: Vec<(SeqId, u8, BiophysicsSummaryDto, String)>,
+    raw_candidates: Vec<BackupOrthologCandidate>,
 ) -> Vec<OrthologBackupDto> {
     raw_candidates
         .into_iter()
         .take(3)
-        .map(|(sid, pct_id_to_centroid, bio, sequence)| {
-            let raw_sid = sid.get();
+        .map(|cand| {
+            let raw_sid = cand.sid.get();
             let (accession, desc) = meta
-                .get_header(sid)
+                .get_header(cand.sid)
                 .unwrap_or_else(|_| (format!("seq_{raw_sid}"), String::new()));
             let taxon_label = meta
-                .seq_tax_id(sid)
+                .seq_tax_id(cand.sid)
                 .map(|tid| meta.taxon_display_label(tid))
                 .or_else(|| extract_bracket_tag(&desc, "OS="))
                 .unwrap_or_else(|| "Homolog".to_owned());
@@ -1486,13 +1601,14 @@ fn format_top_backup_orthologs(
                 seq_id: raw_sid,
                 accession,
                 taxon_label,
-                seq_len: sequence.len(),
-                pct_id_to_centroid,
-                tm_helices: bio.tm_helices,
-                gravy: bio.gravy,
-                cys_count: bio.cys_count,
-                aliphatic_index: bio.aliphatic_index,
-                sequence,
+                seq_len: cand.sequence.len(),
+                pct_id_to_centroid: cand.pct_id_to_centroid,
+                pct_id_to_query: cand.pct_id_to_query,
+                tm_helices: cand.bio.tm_helices,
+                gravy: cand.bio.gravy,
+                cys_count: cand.bio.cys_count,
+                aliphatic_index: cand.bio.aliphatic_index,
+                sequence: cand.sequence,
             }
         })
         .collect()

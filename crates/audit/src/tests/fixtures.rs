@@ -109,6 +109,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         intent,
         is_multimer: false,
         include_rescue,
+        ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         liability_motifs,
         nglyc_spans,
         quaternary_interface_mask,

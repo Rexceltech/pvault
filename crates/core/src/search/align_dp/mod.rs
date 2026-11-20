@@ -677,6 +677,85 @@ pub(super) fn step_pass1_row_uniform_gaps(
     state.h_packed[col] = select_ge_packed(diag, best_gap);
 }
 
+/// Banded variant of [`step_pass1_row_uniform_gaps`] evaluating columns `j_lo..=j_hi` (`1 <= j_lo <= j_hi <= target.len()`)
+/// in `O(band_width)` time per row while matching the exact semi-global BLOSUM62 affine-gap recurrence.
+#[inline]
+pub(super) fn step_pass1_row_uniform_gaps_banded(
+    target: &[Residue],
+    q: Pass1RowQuery<'_>,
+    mut state: Pass1RowState<'_>,
+    col_range: core::ops::RangeInclusive<usize>,
+) {
+    let target_len = target.len();
+    let j_lo = *col_range.start();
+    let j_hi = *col_range.end();
+    if j_lo == 0 || j_lo > j_hi || j_hi > target_len {
+        return;
+    }
+    let q_bias_i32 = i32::from(q.q_bias);
+    let mut sub_lut = [0i64; Residue::COUNT];
+    for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
+        let adj_sub = i32::from(q.scores_q[aa_idx]) + q_bias_i32;
+        *slot = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == aa_idx) << 16) | 1;
+    }
+    let gap_open_packed = i64::from(GAP_OPEN + GAP_EXTEND) << 32;
+    let (e_open_packed, e_ext_packed) = if q.is_last_q {
+        (0, 0)
+    } else {
+        (gap_open_packed, GAP_EXTEND_PACKED)
+    };
+
+    let mut e_val = NEG_INF_PACKED;
+    let mut h_left = if j_lo == 1 {
+        state.h_packed[0]
+    } else {
+        NEG_INF_PACKED
+    };
+    let inner_hi = j_hi.min(target_len.saturating_sub(1));
+    if j_lo <= inner_hi {
+        for ((&c_res, h_slot), f_slot) in target[(j_lo - 1)..inner_hi]
+            .iter()
+            .zip(&mut state.h_packed[j_lo..=inner_hi])
+            .zip(&mut state.f_packed[j_lo..=inner_hi])
+        {
+            let diag = state.prev_h_diag + sub_lut[c_res.as_usize()];
+            let h_up = *h_slot;
+            state.prev_h_diag = h_up;
+
+            let f_from_m = h_up + gap_open_packed;
+            let f_from_f = *f_slot + GAP_EXTEND_PACKED;
+            let f_curr = select_ge_packed(f_from_f, f_from_m);
+            *f_slot = f_curr;
+
+            let e_from_m = h_left + e_open_packed;
+            let e_from_e = e_val + e_ext_packed;
+            let e_curr = select_ge_packed(e_from_e, e_from_m);
+            e_val = e_curr;
+
+            let best_gap = select_ge_packed(f_curr, e_curr);
+            let h_curr = select_ge_packed(diag, best_gap);
+            *h_slot = h_curr;
+            h_left = h_curr;
+        }
+    }
+
+    if j_hi == target_len {
+        let col = target_len;
+        let c_aa = target[col - 1].as_usize();
+        let diag = state.prev_h_diag + sub_lut[c_aa];
+        let h_up = state.h_packed[col];
+        let f_curr = select_ge_packed(state.f_packed[col], h_up);
+        state.f_packed[col] = f_curr;
+
+        let e_from_m = h_left + e_open_packed;
+        let e_from_e = e_val + e_ext_packed;
+        let e_curr = select_ge_packed(e_from_e, e_from_m);
+
+        let best_gap = select_ge_packed(f_curr, e_curr);
+        state.h_packed[col] = select_ge_packed(diag, best_gap);
+    }
+}
+
 /// Evaluates a single Pass-1 row of packed `(score << 32) | (matches << 16) | aligned_cols`
 /// affine Gotoh DP cells when per-column `entropy_bins` are active, peeling the terminal column
 /// `col = centroid_len` out of the `0..inner_len` main loop.
@@ -1380,5 +1459,78 @@ mod tests {
             "Joint 1D+3Di FreeTargetOverhang must not penalize unaligned target N/C overhangs"
         );
         assert_eq!(embedded_3di.cov_query, 100);
+    }
+
+    #[test]
+    fn align_pct_id_pass1_matches_full_dp_and_handles_indels_banded_and_u16_guard() {
+        let query: Vec<Residue> =
+            "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS"
+                .bytes()
+                .filter_map(Residue::from_ascii)
+                .collect();
+        // Indel-shifted ortholog: 3-aa N-terminal insertion + 2 internal substitutions
+        let mut indel_orth = vec![Residue::M, Residue::G, Residue::S];
+        indel_orth.extend_from_slice(&query);
+        indel_orth[15] = Residue::A;
+        indel_orth[42] = Residue::E;
+
+        let mut scratch = AlignerScratch::new();
+        let full_aln = align_query_to_centroid(&query, &indel_orth);
+        let pass1 = align_pct_id_pass1(&query, &indel_orth, &mut scratch).expect("pass1 pct_id");
+        assert_eq!(pass1, full_aln.pct_id);
+        assert!(
+            pass1 >= 95,
+            "Indel-shifted ortholog must retain >= 95% aligned identity, got {pass1}%"
+        );
+        assert_eq!(align_pct_id_pass1(&[], &query, &mut scratch), None);
+
+        // Banded > 2048 aa path with internal 6-aa insertion + ~4% substitutions
+        let alphabet = [
+            Residue::A,
+            Residue::C,
+            Residue::D,
+            Residue::E,
+            Residue::F,
+            Residue::G,
+            Residue::H,
+            Residue::I,
+            Residue::K,
+            Residue::L,
+            Residue::M,
+            Residue::N,
+            Residue::P,
+            Residue::Q,
+            Residue::R,
+            Residue::S,
+            Residue::T,
+            Residue::V,
+            Residue::W,
+            Residue::Y,
+        ];
+        let mut state: u64 = 0x517C_C1B7_2722_0A95;
+        let mut giant_q = Vec::with_capacity(2400);
+        for _ in 0..2400 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let idx = usize::try_from((state >> 32) % 20).expect("mod 20");
+            giant_q.push(alphabet[idx]);
+        }
+        let mut giant_t = Vec::with_capacity(2406);
+        giant_t.extend_from_slice(&giant_q[..1200]);
+        giant_t.extend_from_slice(&[Residue::G; 6]);
+        giant_t.extend_from_slice(&giant_q[1200..]);
+        for i in (0..giant_t.len()).step_by(25) {
+            giant_t[i] = alphabet[(giant_t[i].as_usize() + 1) % 20];
+        }
+        let giant_pct = align_pct_id_pass1(&giant_q, &giant_t, &mut scratch).expect("banded pct");
+        assert!(
+            (94..=97).contains(&giant_pct),
+            "Expected ~96% banded identity across 6-aa insertion, got {giant_pct}%"
+        );
+
+        // Boundary guard: min(q_len, target_len) > u16::MAX must return None without overflow
+        let over_u16 = vec![Residue::A; usize::from(u16::MAX) + 1];
+        assert_eq!(align_pct_id_pass1(&over_u16, &over_u16, &mut scratch), None);
     }
 }

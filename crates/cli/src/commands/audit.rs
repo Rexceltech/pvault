@@ -312,14 +312,7 @@ pub(super) fn format_audit_construct_text(
             }
         }
     }
-    if !report.cofactors.is_empty() {
-        let formatted: Vec<String> = report
-            .cofactors
-            .iter()
-            .map(format_cofactor_annotation_text)
-            .collect();
-        let _ = writeln!(out, "  Biological Cofactors: {}", formatted.join(", "));
-    }
+    append_report_cofactors_text(&mut out, &report.cofactors);
     if !report.shared_pdb_assemblies.is_empty() {
         let _ = writeln!(
             out,
@@ -357,13 +350,59 @@ pub(super) fn format_audit_construct_text(
     out
 }
 
-fn format_cofactor_annotation_text(c: &pvault_audit::CofactorAnnotationDto) -> String {
-    let src = match c.provenance {
+fn append_report_cofactors_text(
+    out: &mut String,
+    cofactors: &[pvault_audit::CofactorAnnotationDto],
+) {
+    use std::fmt::Write as _;
+
+    if cofactors.is_empty() {
+        return;
+    }
+    let genuine: Vec<String> = cofactors
+        .iter()
+        .filter(|c| c.cofactor_class != pvault_audit::CofactorClass::SmallMoleculeLigandOrInhibitor)
+        .map(format_cofactor_annotation_text)
+        .collect();
+    let ligands: Vec<String> = cofactors
+        .iter()
+        .filter(|c| c.cofactor_class == pvault_audit::CofactorClass::SmallMoleculeLigandOrInhibitor)
+        .map(format_bound_ligand_annotation_text)
+        .collect();
+    if !genuine.is_empty() {
+        let _ = writeln!(out, "  Biological Cofactors: {}", genuine.join(", "));
+    }
+    if !ligands.is_empty() {
+        let _ = writeln!(out, "  Bound Ligand / Pocket: {}", ligands.join(", "));
+    }
+}
+
+fn format_cofactor_provenance_text(prov: pvault_audit::CofactorProvenance) -> &'static str {
+    match prov {
         pvault_audit::CofactorProvenance::PdbHolo => "3D holo",
         pvault_audit::CofactorProvenance::Geometry3d => "3D geom",
         pvault_audit::CofactorProvenance::Motif1d => "1D motif",
-    };
-    format!("{} [{}, {src}]", c.label, c.cofactor_class.as_str())
+    }
+}
+
+fn format_cofactor_class_label(cls: pvault_audit::CofactorClass) -> &'static str {
+    match cls {
+        pvault_audit::CofactorClass::ProstheticMetalOrRedox => "prosthetic",
+        pvault_audit::CofactorClass::FoldingEssentialLigand => "folding-essential",
+        pvault_audit::CofactorClass::ReversibleCatalyticSubstrate => "substrate",
+        pvault_audit::CofactorClass::SmallMoleculeLigandOrInhibitor => "ligand",
+    }
+}
+
+fn format_cofactor_annotation_text(c: &pvault_audit::CofactorAnnotationDto) -> String {
+    let src = format_cofactor_provenance_text(c.provenance);
+    let cls = format_cofactor_class_label(c.cofactor_class);
+    format!("{} [{cls}, {src}]", c.label)
+}
+
+fn format_bound_ligand_annotation_text(c: &pvault_audit::CofactorAnnotationDto) -> String {
+    let src = format_cofactor_provenance_text(c.provenance);
+    format!("{} ({src})", c.label)
 }
 
 fn append_batch_and_dms_audit_text(
@@ -495,8 +534,34 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
         ch.coiled_coils,
         ch.longest_idr,
     );
+    append_backup_orthologs_text(out, &ch.backup_orthologs);
     if let Some(ref rescue) = ch.construct_rescue {
         append_construct_rescue_text(out, rescue);
+    }
+}
+
+fn append_backup_orthologs_text(out: &mut String, orthologs: &[pvault_audit::OrthologBackupDto]) {
+    use std::fmt::Write as _;
+
+    if orthologs.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "  Backup Orthologs ({}):", orthologs.len());
+    for orth in orthologs {
+        let id_str = orth.pct_id_to_query.map_or_else(
+            || format!("centroid_id={}%", orth.pct_id_to_centroid),
+            |qid| format!("query_id={qid}%"),
+        );
+        let _ = writeln!(
+            out,
+            "    - {} [{}] ({} aa, {id_str}, GRAVY={:+.2}, Cys={}, Aliph={:.0})",
+            orth.accession,
+            orth.taxon_label,
+            orth.seq_len,
+            orth.gravy,
+            orth.cys_count,
+            orth.aliphatic_index,
+        );
     }
 }
 

@@ -7,8 +7,9 @@ use super::{
     empty_centroid_alignment, init_pass1_first_row, init_score_only_first_row,
     init_score_only_first_row_i16, init_trace_first_row, step_pass1_row_entropy_weighted,
     step_pass1_row_score_only_entropy, step_pass1_row_score_only_uniform,
-    step_pass1_row_uniform_gaps, step_trace_row_entropy_weighted, step_trace_row_uniform_gaps,
-    traceback_affine_dp, unpack_dp_stats, with_tls_aligner_scratch,
+    step_pass1_row_uniform_gaps, step_pass1_row_uniform_gaps_banded,
+    step_trace_row_entropy_weighted, step_trace_row_uniform_gaps, traceback_affine_dp,
+    unpack_dp_stats, with_tls_aligner_scratch,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::delta::{compute_alignment_stats, extract_delta};
@@ -165,6 +166,96 @@ pub fn align_query_to_centroid_with_threshold(
         None,
         scratch,
     )
+}
+
+const MAX_UNBANDED_PASS1_PCT_ID_LEN: usize = 2048;
+const BANDED_PASS1_MARGIN_COLS: usize = 128;
+
+/// Computes exact aligned sequence identity (`0..=100`, integer floor `(matches * 100) / aligned_cols`)
+/// between `query` and `target` using 1D-row Pass-1 affine-gap BLOSUM62 Gotoh DP (zero 2D traceback
+/// allocation, reusing `scratch`).
+///
+/// - For `max(query.len(), target.len()) <= 2048`, executes full 1D-row Pass-1 Gotoh DP bit-for-bit
+///   matching [`align_query_to_centroid`]'s `pct_id`.
+/// - For `max(query.len(), target.len()) > 2048` with `min(query.len(), target.len()) <= u16::MAX`,
+///   executes banded 1D-row Pass-1 Gotoh DP with half-band `|query.len() - target.len()| + 128`,
+///   covering full-length constructs and `1.15x` orthologs up to `65,535` aa with `O(L)` memory.
+/// - Returns `None` if either sequence is empty or `min(query.len(), target.len()) > u16::MAX`
+///   (explicit `DpPathStats` `u16` bitfield overflow guard).
+#[must_use]
+pub fn align_pct_id_pass1(
+    query: &[Residue],
+    target: &[Residue],
+    scratch: &mut AlignerScratch,
+) -> Option<u8> {
+    let q_len = query.len();
+    let t_len = target.len();
+    if q_len == 0 || t_len == 0 || u16::try_from(q_len.min(t_len)).is_err() {
+        return None;
+    }
+    scratch.comp_bias.clear();
+    let stats = if q_len.max(t_len) <= MAX_UNBANDED_PASS1_PCT_ID_LEN {
+        score_and_stats_pass1_with_options(query, target, None, None, scratch)
+    } else {
+        score_and_stats_pass1_banded(query, target, scratch)
+    };
+    let pct_id = (usize::from(stats.matches) * 100)
+        .checked_div(usize::from(stats.aligned_cols))
+        .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    Some(pct_id)
+}
+
+fn score_and_stats_pass1_banded(
+    query: &[Residue],
+    target: &[Residue],
+    scratch: &mut AlignerScratch,
+) -> DpPathStats {
+    let query_len = query.len();
+    let target_len = target.len();
+    let stride = target_len + 1;
+    let half_band = query_len
+        .abs_diff(target_len)
+        .saturating_add(BANDED_PASS1_MARGIN_COLS);
+
+    scratch.h_packed.clear();
+    scratch.h_packed.resize(stride, NEG_INF_PACKED);
+    scratch.f_packed.clear();
+    scratch.f_packed.resize(stride, NEG_INF_PACKED);
+
+    let h_packed = &mut scratch.h_packed[..stride];
+    let f_packed = &mut scratch.f_packed[..stride];
+    let init_hi = half_band.min(target_len.saturating_sub(1));
+    h_packed[..=init_hi].fill(0);
+
+    for (q_idx, &q_res) in query.iter().enumerate() {
+        let row_1b = q_idx + 1;
+        let is_last_q = row_1b == query_len;
+        let j_lo = row_1b.saturating_sub(half_band).max(1);
+        let j_hi = row_1b.saturating_add(half_band).min(target_len);
+        let prev_h_diag = h_packed[j_lo - 1];
+        if j_lo == 1 {
+            h_packed[0] = if is_last_q { NEG_INF_PACKED } else { 0 };
+            f_packed[0] = NEG_INF_PACKED;
+        } else {
+            h_packed[j_lo - 1] = NEG_INF_PACKED;
+            f_packed[j_lo - 1] = NEG_INF_PACKED;
+        }
+        let q_aa = q_res.as_usize();
+        let row_q = Pass1RowQuery {
+            scores_q: &BLOSUM62_SCORES[q_aa],
+            q_aa,
+            q_bias: 0,
+            is_last_q,
+        };
+        let row_state = Pass1RowState {
+            prev_h_diag,
+            h_packed,
+            f_packed,
+        };
+        step_pass1_row_uniform_gaps_banded(target, row_q, row_state, j_lo..=j_hi);
+    }
+
+    unpack_dp_stats(h_packed[target_len])
 }
 
 /// Fast affine-gap global/semi-global BLOSUM62 aligner producing `Delta(Q -> C_k)` (`CentroidAlignment`).

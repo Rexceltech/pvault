@@ -17,7 +17,8 @@ use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
 
 pub use pairing::{
-    MultimerChainTaxInput, MultimerPairingSummary, count_paired_species_and_operons_from_hits,
+    MultimerChainTaxInput, MultimerPairingSummary, MultimerPairingWithTaxa,
+    collect_paired_species_summary_and_taxa_from_hits, count_paired_species_and_operons_from_hits,
     extract_accession_numeric_id, resolve_operon_numeric_id,
 };
 pub use tarball::{TarArchiveEntry, build_colabfold_tar_gz};
