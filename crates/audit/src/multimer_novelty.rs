@@ -609,7 +609,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     /// Evaluates Stage-5 PDB novelty strictly over the non-`NucleotideLikeShortCircuit` valid
     /// protein chain subset while preserving each valid chain's original 1-based `chain_id`
-    /// across `PdbSubunitMappingDto.query_chain_id` and monomer diagnostics (`INV-AUDIT-SHORT-CIRCUIT-5`).
+    /// across `PdbSubunitMappingDto.query_chain_id`, `PARALOGOUS_SUBUNIT_COMPETITION`, and
+    /// monomer assembly diagnostics (`INV-AUDIT-SHORT-CIRCUIT-5`).
     pub(super) fn evaluate_stage5_pdb_novelty_for_valid_chains(
         parsed_chains: &[ParsedFastaChain],
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
@@ -642,6 +643,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .iter()
             .map(|&idx| parsed_chains[idx].clone())
             .collect();
+        let orig_chain_ids: Vec<u32> = valid_indices
+            .iter()
+            .map(|&orig_idx| u32::try_from(orig_idx.saturating_add(1)).unwrap_or(1))
+            .collect();
         let mut sub_hits =
             pvault_query::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(
                 valid_indices.len(),
@@ -649,26 +654,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         for &idx in &valid_indices {
             sub_hits.push_chain_hits(per_chain_hits.hits_for_chain(idx).to_vec());
         }
-        let mut eval = Self::evaluate_stage5_pdb_novelty(&sub_chains, &sub_hits, p3d_opt);
-        let remap_chain_id = |sub_1based: u32| -> u32 {
-            let sub_idx = usize::try_from(sub_1based.saturating_sub(1)).unwrap_or(0);
-            valid_indices
-                .get(sub_idx)
-                .and_then(|&orig_idx| u32::try_from(orig_idx + 1).ok())
-                .unwrap_or(sub_1based)
-        };
-        for asm in &mut eval.shared_pdb_assemblies {
-            for mapping in &mut asm.subunit_mappings {
-                mapping.query_chain_id = remap_chain_id(mapping.query_chain_id);
-            }
-            asm.subunit_mappings.sort_by_key(|m| m.query_chain_id);
-        }
-        for diag in &mut eval.monomer_assembly_diagnostics {
-            if let Some(sub_cid) = diag.chain_id {
-                diag.chain_id = Some(remap_chain_id(sub_cid));
-            }
-        }
-        eval
+        Self::evaluate_stage5_pdb_novelty_with_chain_ids(
+            &sub_chains,
+            &sub_hits,
+            p3d_opt,
+            Some(&orig_chain_ids),
+        )
     }
 
     pub(super) fn evaluate_stage5_pdb_novelty(
@@ -676,19 +667,40 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     ) -> PdbNoveltyEvaluation {
+        Self::evaluate_stage5_pdb_novelty_with_chain_ids(
+            parsed_chains,
+            per_chain_hits,
+            p3d_opt,
+            None,
+        )
+    }
+
+    fn evaluate_stage5_pdb_novelty_with_chain_ids(
+        parsed_chains: &[ParsedFastaChain],
+        per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
+        p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+        orig_chain_ids: Option<&[u32]>,
+    ) -> PdbNoveltyEvaluation {
         let num_chains = parsed_chains.len().max(per_chain_hits.num_chains());
         if num_chains <= 1 {
+            let monomer_chain_id = resolve_orig_chain_id(orig_chain_ids, 0);
             return Self::evaluate_monomer_pdb_novelty(
                 parsed_chains,
                 per_chain_hits.hits_for_chain(0),
                 p3d_opt,
+                monomer_chain_id,
             );
         }
         let BipartiteAssembliesOutcome {
             shared,
             resolved_assembly_chains,
             paralog_competition_diagnostics,
-        } = collect_bipartite_shared_pdb_assemblies(parsed_chains, per_chain_hits, p3d_opt);
+        } = collect_bipartite_shared_pdb_assemblies(
+            parsed_chains,
+            per_chain_hits,
+            p3d_opt,
+            orig_chain_ids,
+        );
 
         if let Some(top) = shared.first() {
             let min_pct_id_1d = top
@@ -756,6 +768,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         parsed_chains: &[ParsedFastaChain],
         hits: &[P3dStructuralSearchHitDto],
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+        monomer_chain_id: u32,
     ) -> PdbNoveltyEvaluation {
         let mut assemblies = Vec::new();
         let mut top_hit_cid: Option<P3dChainId> = None;
@@ -780,7 +793,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             assemblies.push(SharedPdbAssemblyDto {
                 pdb_id,
                 subunit_mappings: vec![PdbSubunitMappingDto {
-                    query_chain_id: 1,
+                    query_chain_id: monomer_chain_id,
                     pdb_chain,
                     template_accession: hit.accession.clone(),
                     pct_id_1d: hit.pct_id_1d,
@@ -802,6 +815,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     top,
                     top_hit_cid,
                     p3d_opt,
+                    monomer_chain_id,
                 )
                 .into_iter()
                 .collect();
@@ -1007,11 +1021,19 @@ fn format_homomer_stoichiometry_noun(copies: u16) -> String {
     }
 }
 
+#[inline]
+fn resolve_orig_chain_id(orig_chain_ids: Option<&[u32]>, sub_idx: usize) -> u32 {
+    orig_chain_ids
+        .and_then(|ids| ids.get(sub_idx).copied())
+        .unwrap_or_else(|| u32::try_from(sub_idx.saturating_add(1)).unwrap_or(1))
+}
+
 fn build_monomer_native_homooligomer_diagnostic(
     parsed_chains: &[ParsedFastaChain],
     top: &SharedPdbAssemblyDto,
     top_hit_cid: Option<P3dChainId>,
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    monomer_chain_id: u32,
 ) -> Option<ConstructDiagnosticItemDto> {
     let (Some(p3d), Some(top_cid)) = (p3d_opt, top_hit_cid) else {
         return None;
@@ -1028,7 +1050,7 @@ fn build_monomer_native_homooligomer_diagnostic(
     );
     let header = parsed_chains
         .first()
-        .map_or("Chain 1", |c| c.header.as_str());
+        .map_or_else(|| format!("Chain {monomer_chain_id}"), |c| c.header.clone());
     let (message, remediation) = if total == copies {
         let noun = format_homomer_stoichiometry_noun(copies);
         (
@@ -1056,8 +1078,8 @@ fn build_monomer_native_homooligomer_diagnostic(
         message,
     )
     .with_remediation(remediation);
-    diag.chain_id = Some(1);
-    diag.chain_header = Some(header.to_owned());
+    diag.chain_id = Some(monomer_chain_id);
+    diag.chain_header = Some(header);
     Some(diag)
 }
 
@@ -1763,6 +1785,7 @@ fn collect_bipartite_shared_pdb_assemblies(
     parsed_chains: &[ParsedFastaChain],
     per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    orig_chain_ids: Option<&[u32]>,
 ) -> BipartiteAssembliesOutcome {
     let num_chains = parsed_chains.len().max(per_chain_hits.num_chains());
     let (classes, chain_to_class) = build_query_equivalence_classes(parsed_chains, num_chains);
@@ -1805,6 +1828,7 @@ fn collect_bipartite_shared_pdb_assemblies(
             &entities,
             &assignment,
             allowed_opt.as_ref(),
+            orig_chain_ids,
         );
         let is_multichain = mappings.len() >= 2;
         record_paralog_competition_witnesses(
@@ -1841,7 +1865,12 @@ fn collect_bipartite_shared_pdb_assemblies(
     let kept_stems: BTreeSet<&str> = shared.iter().map(|a| a.pdb_id.as_str()).collect();
     resolved_chains.retain(|(pdb_id, _), _| kept_stems.contains(pdb_id.as_str()));
 
-    let diags = build_paralog_competition_diagnostics(parsed_chains, &classes, paralog_witnesses);
+    let diags = build_paralog_competition_diagnostics(
+        parsed_chains,
+        &classes,
+        paralog_witnesses,
+        orig_chain_ids,
+    );
     BipartiteAssembliesOutcome {
         shared,
         resolved_assembly_chains: resolved_chains,
@@ -1989,6 +2018,7 @@ fn materialize_stem_subunit_mappings(
     entities: &[StemPolymerEntity],
     assignment: &[(usize, usize)],
     allowed_chains: Option<&BTreeMap<usize, BTreeSet<String>>>,
+    orig_chain_ids: Option<&[u32]>,
 ) -> Vec<PdbSubunitMappingDto> {
     let mut mappings = Vec::new();
     for &(u, e) in assignment {
@@ -2027,7 +2057,7 @@ fn materialize_stem_subunit_mappings(
             let q_idx = cls.chain_indices[0];
             let hit = ent.chain_best.get(&q_idx).unwrap_or(class_edge);
             mappings.push(PdbSubunitMappingDto {
-                query_chain_id: u32::try_from(q_idx + 1).unwrap_or(1),
+                query_chain_id: resolve_orig_chain_id(orig_chain_ids, q_idx),
                 pdb_chain: class_edge.pdb_chain.clone(),
                 template_accession: rec.accession.clone(),
                 pct_id_1d: hit.pct_id_1d,
@@ -2040,7 +2070,7 @@ fn materialize_stem_subunit_mappings(
         {
             let hit = ent.chain_best.get(&q_idx).unwrap_or(class_edge);
             mappings.push(PdbSubunitMappingDto {
-                query_chain_id: u32::try_from(q_idx + 1).unwrap_or(1),
+                query_chain_id: resolve_orig_chain_id(orig_chain_ids, q_idx),
                 pdb_chain: pdb_chain.clone(),
                 template_accession: rec.accession.clone(),
                 pct_id_1d: hit.pct_id_1d,
@@ -2098,6 +2128,7 @@ fn build_paralog_competition_diagnostics(
     parsed_chains: &[ParsedFastaChain],
     classes: &[QueryEquivalenceClass],
     witnesses: BTreeMap<(usize, usize), ParalogWitness>,
+    orig_chain_ids: Option<&[u32]>,
 ) -> Vec<ConstructDiagnosticItemDto> {
     let mut rows: Vec<((u32, u32), ConstructDiagnosticItemDto)> = Vec::new();
     for ((u_a, u_b), wit) in witnesses {
@@ -2113,13 +2144,13 @@ fn build_paralog_competition_diagnostics(
         else {
             continue;
         };
-        let (lo_idx, hi_idx) = if idx_a < idx_b {
-            (idx_a, idx_b)
+        let id_a = resolve_orig_chain_id(orig_chain_ids, idx_a);
+        let id_b = resolve_orig_chain_id(orig_chain_ids, idx_b);
+        let ((id_lo, lo_idx), (id_hi, hi_idx)) = if id_a <= id_b {
+            ((id_a, idx_a), (id_b, idx_b))
         } else {
-            (idx_b, idx_a)
+            ((id_b, idx_b), (id_a, idx_a))
         };
-        let id_lo = u32::try_from(lo_idx + 1).unwrap_or(1);
-        let id_hi = u32::try_from(hi_idx + 1).unwrap_or(2);
         let hdr_lo = parsed_chains
             .get(lo_idx)
             .map_or("chain", |c| c.header.as_str());

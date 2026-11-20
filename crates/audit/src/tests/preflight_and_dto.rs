@@ -902,6 +902,34 @@ fn assert_mixed_dna_stage5_pdb_novelty_preserves_chain_ids(dna: &str, prot_a: &s
         .map(|m| m.query_chain_id)
         .collect();
     assert_eq!(mapped_cids, vec![2, 3]);
+
+    // Paralogous subunit competition on [DNA (#1), protA (#2), protB (#3)] competing for the same
+    // single PDB chain `9XYZ_A` must report `Chain #2 ('protA')` and `Chain #3 ('protB')`, never `Chain #1`.
+    let mut csr_paralog = ChainStructuralHitCsr::with_chain_capacity(3);
+    csr_paralog.push_chain_hits(Vec::new());
+    csr_paralog.push_chain_hits(vec![mk_pdb_hit(1, "9XYZ_A")]);
+    csr_paralog.push_chain_hits(vec![mk_pdb_hit(1, "9XYZ_A")]);
+    let nov_paralog =
+        crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty_for_valid_chains(
+            &parsed_mix.chains,
+            &csr_paralog,
+            None,
+            &modes,
+        );
+    let paralog_diag = nov_paralog
+        .paralog_competition_diagnostics
+        .iter()
+        .find(|d| d.code == "PARALOGOUS_SUBUNIT_COMPETITION")
+        .expect(
+            "competing non-identical paralogs on 9XYZ_A must emit PARALOGOUS_SUBUNIT_COMPETITION",
+        );
+    assert!(
+        paralog_diag.message.contains("Chain #2 ('protA')")
+            && paralog_diag.message.contains("Chain #3 ('protB')")
+            && !paralog_diag.message.contains("Chain #1"),
+        "PARALOGOUS_SUBUNIT_COMPETITION must preserve original 1-based chain IDs: {}",
+        paralog_diag.message
+    );
 }
 
 #[test]
