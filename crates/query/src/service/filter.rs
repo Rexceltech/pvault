@@ -2,21 +2,29 @@
 
 use super::{
     FilterClusterSortOrder, FilteredClusterRecordDto, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
-    MetadataFilterReport, MetadataFilterSpec, VaultService,
+    MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, VaultGroup, VaultService,
+    eval_p3d_chain_filter_expr,
 };
 use crate::dsl::eval::fused::motif_eval::ExactMemberPass3ASpec;
 use crate::dsl::eval::{ClusterCountSource, DslEval, DslVaultEnv};
 use crate::dsl::{
-    ConstellationSpec, FieldPredicate, FilterExpr, FilterPageRequest, FilteredSeqRecordDto,
-    PredicatePolarity,
+    ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, FieldPredicate, FilterExpr,
+    FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortChain,
+    FilteredSeqRecordDto, PredicatePolarity, QueryExplainPlanDto, QueryFromTarget, QuerySelectSpec,
+    QueryStatement, build_p3d_chain_explain_plan, format_filter_expr,
 };
 use crate::p3d_join::{P3dJoinEntry, P3dJoinIndex};
+use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::sort::TopKU64Selector;
-use pvault_core::types::{ClusterId, LengthBucket, Residue, SeqId};
+use pvault_core::types::{
+    CanonicalSpan0, CanonicalSpan1, ClusterId, ExperimentalResolution, LengthBucket, LicenseKind,
+    P3dChainId, Residue, SeqId, StructureSource, TaxId,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::reader::VaultReader;
 use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 impl<S: VaultStorage> DslVaultEnv<S> for VaultService<S> {
@@ -776,4 +784,360 @@ impl<S: VaultStorage> VaultService<S> {
         }
         true
     }
+}
+
+/// Cohesive execution options for declarative [`QueryStatement`] evaluation across CLI, MCP, and REST
+/// (`INV-QUERY-STATEMENT-4SURFACE-4`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct QueryStatementExecOptions {
+    pub explain: bool,
+    pub default_limit: u16,
+    pub max_limit: u16,
+    pub histograms: FilterHistogramPolicy,
+}
+
+impl Default for QueryStatementExecOptions {
+    fn default() -> Self {
+        Self {
+            explain: false,
+            default_limit: DEFAULT_FILTER_PAGE_LIMIT,
+            max_limit: MAX_FILTER_PAGE_LIMIT,
+            histograms: FilterHistogramPolicy::IncludeHistograms,
+        }
+    }
+}
+
+/// Materialized `.p3d` chain record returned by `FROM structures` [`QueryStatement`] execution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueryStructureChainDto {
+    pub chain_id: u32,
+    pub accession: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_accession: Option<String>,
+    pub description: String,
+    pub tax_id: Option<u32>,
+    pub span_len: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_span: Option<CanonicalSpan1>,
+    pub conf_count: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_plddt: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_plddt: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_b_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_b_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_angstroms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helix_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coil_pct: Option<f32>,
+    pub source: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cofactors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biophysics: Option<BiophysicsSummaryDto>,
+}
+
+/// Paginated report returned by `FROM structures` [`QueryStatement`] execution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueryStructuresReportDto {
+    pub target: String,
+    pub matched_chain_count: u64,
+    pub offset: u64,
+    pub limit: u16,
+    pub sort: String,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_columns: Option<Vec<String>>,
+    pub chains: Vec<QueryStructureChainDto>,
+}
+
+/// Paginated report returned by `FROM <vault>` / `FROM <v1> UNION <v2>` [`QueryStatement`] execution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueryVaultsReportDto {
+    pub target: String,
+    pub summary: MetadataFilterSummaryDto,
+    pub sort_chain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_columns: Option<Vec<String>>,
+}
+
+/// Closed sum type produced by declarative [`QueryStatement`] execution (`INV-QUERY-STATEMENT-4SURFACE-4`).
+#[derive(Clone, Debug)]
+pub enum QueryStatementOutcome {
+    Explain {
+        target: String,
+        statement: String,
+        plan: Box<QueryExplainPlanDto>,
+    },
+    Vaults(Box<QueryVaultsReportDto>),
+    Structures(Box<QueryStructuresReportDto>),
+}
+
+/// Builds a bounded [`FilterPageRequest`] from a parsed [`QueryStatement`] and caller [`QueryStatementExecOptions`].
+#[must_use]
+pub fn page_request_for_query_statement(
+    stmt: &QueryStatement,
+    opts: QueryStatementExecOptions,
+) -> FilterPageRequest {
+    let sort_chain = stmt.order_by.unwrap_or_default();
+    let offset = stmt.offset.unwrap_or(0);
+    let limit = stmt
+        .limit
+        .map_or(opts.default_limit, |l| l.min(opts.max_limit))
+        .min(opts.max_limit);
+    FilterPageRequest::new(offset, limit, sort_chain.primary())
+        .with_sort_chain(sort_chain)
+        .with_histograms(opts.histograms)
+        .with_projection(stmt.projection)
+}
+
+#[inline]
+fn selected_columns_from_spec(select: &QuerySelectSpec) -> Option<Vec<String>> {
+    match select {
+        QuerySelectSpec::All => None,
+        QuerySelectSpec::Columns(cols) => Some(cols.clone()),
+    }
+}
+
+/// Materializes a [`QueryStructureChainDto`] zero-copy from `p3d` and its co-indexed `.p3d.p1d` companion.
+#[must_use]
+pub fn materialize_structure_chain_dto(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    cid: P3dChainId,
+    projection: FilterRecordProjection,
+    include_biophysics: bool,
+) -> Option<QueryStructureChainDto> {
+    let view = p3d.index_view();
+    let c_idx = cid.get() as usize;
+    let entry = view.chain_entry(cid)?;
+    let soa = view.soa_3d();
+    let sid = SeqId::new(cid.get())?;
+    let p1d = p3d.companion_p1d();
+    let (accession, description) = if projection.includes_description() {
+        p1d.metadata()
+            .get_header(sid)
+            .unwrap_or_else(|_| (format!("chain_{}", cid.get()), String::new()))
+    } else {
+        let acc = p1d
+            .metadata()
+            .get_accession(sid)
+            .unwrap_or_else(|_| format!("chain_{}", cid.get()));
+        (acc, String::new())
+    };
+    let secondary_accession = p3d.secondary_accession(cid).map(str::to_owned);
+    let tax_id = p1d.metadata().seq_tax_id(sid).map(TaxId::get);
+    let canonical_span = CanonicalSpan0::from_raw(entry.span_start, entry.span_len).map(Into::into);
+    let src_enum = soa.source(c_idx);
+    let source = src_enum
+        .map_or("unknown", StructureSource::as_str)
+        .to_owned();
+    let license = soa
+        .license_kind(c_idx)
+        .or_else(|| src_enum.map(StructureSource::default_license_kind))
+        .map_or("unknown", LicenseKind::default_spdx_id)
+        .to_owned();
+    let dssp_pct = |q: u8| (q <= 200).then(|| f32::from(q) * 0.5);
+    let cofactors: Vec<String> = soa
+        .chain_cofactors(c_idx)
+        .into_iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    let biophysics = if include_biophysics {
+        materialize_p1d_chain_biophysics(p1d, sid, projection.requires_exact_biophysics())
+    } else {
+        None
+    };
+
+    Some(QueryStructureChainDto {
+        chain_id: cid.get(),
+        accession,
+        secondary_accession,
+        description,
+        tax_id,
+        span_len: entry.span_len,
+        canonical_span,
+        conf_count: soa.conf_count(c_idx),
+        mean_plddt: soa.predicted_mean_plddt_at(c_idx),
+        min_plddt: soa.predicted_min_plddt_at(c_idx),
+        mean_b_factor: soa.experimental_mean_bfactor_at(c_idx),
+        max_b_factor: soa.experimental_max_bfactor_at(c_idx),
+        resolution_angstroms: soa.resolution(c_idx).map(ExperimentalResolution::angstroms),
+        helix_pct: dssp_pct(soa.helix_pct_q(c_idx)),
+        sheet_pct: dssp_pct(soa.sheet_pct_q(c_idx)),
+        coil_pct: dssp_pct(soa.coil_pct_q(c_idx)),
+        source,
+        license,
+        cofactors,
+        biophysics,
+    })
+}
+
+fn materialize_p1d_chain_biophysics(
+    p1d: &VaultReader<pvault_storage::backend::LocalMmapStorage>,
+    sid: SeqId,
+    exact_decode: bool,
+) -> Option<BiophysicsSummaryDto> {
+    if !exact_decode
+        && let Some(soa) = p1d.soa_biophys()
+        && let Some(entry) = p1d.seq_entry(sid)
+        && let Some(dto) =
+            BiophysicsSummaryDto::from_soa_quantized(&soa, sid.get() as usize, entry.seq_len)
+    {
+        return Some(dto);
+    }
+    let residues = p1d.decode_sequence(sid).ok()?;
+    let termini = p1d.seq_termini_at(sid);
+    Some(BiophysicsSummaryDto::from_polypeptide(
+        pvault_core::types::PolypeptideSlice::with_termini(&residues, termini),
+    ))
+}
+
+fn select_wants_biophysics(select: &QuerySelectSpec) -> bool {
+    match select {
+        QuerySelectSpec::All => true,
+        QuerySelectSpec::Columns(cols) => cols.iter().any(|c| {
+            c == "biophysics"
+                || matches!(
+                    c.as_str(),
+                    "pi" | "charge"
+                        | "gravy"
+                        | "cys"
+                        | "cys_pct"
+                        | "aromatic_pct"
+                        | "trp_tyr"
+                        | "seq_entropy"
+                        | "mw"
+                        | "aliphatic_index"
+                        | "pro"
+                        | "pro_pct"
+                        | "a280"
+                        | "fcr"
+                        | "max_hydro_19"
+                        | "tm_helices"
+                        | "has_signal_peptide"
+                        | "coiled_coils"
+                        | "longest_idr"
+                )
+        }),
+    }
+}
+
+/// Executes a parsed `FROM structures` [`QueryStatement`] over `p3d` and optional `relational_services`
+/// (`INV-QUERY-STATEMENT-4SURFACE-4`).
+pub fn execute_structures_query_statement<S: VaultStorage>(
+    p3d: &Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    relational_services: &[&VaultService<S>],
+    stmt: &QueryStatement,
+    raw_stmt: &str,
+    opts: QueryStatementExecOptions,
+) -> anyhow::Result<QueryStatementOutcome> {
+    if !matches!(stmt.from, QueryFromTarget::Structures) {
+        anyhow::bail!("Expected 'FROM structures' query statement");
+    }
+    let page = page_request_for_query_statement(stmt, opts);
+    let sort_chain = page.effective_sort_chain();
+    let spec = MetadataFilterSpec::new(stmt.where_expr.clone()).with_page(page);
+    if opts.explain {
+        let raw_where = format_filter_expr(&stmt.where_expr);
+        let plan = build_p3d_chain_explain_plan(p3d, &spec, Some(&raw_where));
+        return Ok(QueryStatementOutcome::Explain {
+            target: "structures".to_owned(),
+            statement: raw_stmt.trim().to_owned(),
+            plan: Box::new(plan),
+        });
+    }
+
+    let chain_bm = eval_p3d_chain_filter_expr(p3d, relational_services, &stmt.where_expr)?;
+    let matched_chain_count = chain_bm.len();
+    let selected_ids = select_sorted_p3d_chain_ids(p3d, &chain_bm, page, sort_chain)?;
+    let include_bio = select_wants_biophysics(&stmt.select);
+    let mut chains = Vec::with_capacity(selected_ids.len());
+    for raw_cid in selected_ids {
+        if let Some(cid) = P3dChainId::new(raw_cid)
+            && let Some(dto) =
+                materialize_structure_chain_dto(p3d, cid, stmt.projection, include_bio)
+        {
+            chains.push(dto);
+        }
+    }
+    let next_end = page
+        .offset
+        .saturating_add(u64::try_from(chains.len()).unwrap_or(0));
+    let has_more = page.limit > 0 && next_end < matched_chain_count;
+
+    Ok(QueryStatementOutcome::Structures(Box::new(
+        QueryStructuresReportDto {
+            target: "structures".to_owned(),
+            matched_chain_count,
+            offset: page.offset,
+            limit: page.limit,
+            sort: sort_chain.format_wire(),
+            has_more,
+            selected_columns: selected_columns_from_spec(&stmt.select),
+            chains,
+        },
+    )))
+}
+
+/// Selects `[page.offset .. page.offset + page.limit)` sorted `.p3d` `chain_id`s from `chain_bm`
+/// via the co-indexed `.p3d.p1d` + `.p3d` [`VaultService`] (`seq_id == chain_id`).
+pub fn select_sorted_p3d_chain_ids(
+    p3d: &Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    chain_bm: &RoaringBitmap,
+    page: FilterPageRequest,
+    sort_chain: FilterSortChain,
+) -> anyhow::Result<Vec<u32>> {
+    if page.limit == 0 || chain_bm.is_empty() {
+        return Ok(Vec::new());
+    }
+    let coindexed_svc =
+        VaultService::new(Arc::clone(p3d.companion_p1d())).with_structure_vault(Arc::clone(p3d));
+    if sort_chain.requires_materialized_refinement() {
+        let refined = coindexed_svc.materialize_filter_page(
+            chain_bm,
+            page.with_projection(FilterRecordProjection::HOT_INDEX_ONLY),
+        )?;
+        Ok(refined.into_iter().map(|r| r.seq_id).collect())
+    } else {
+        coindexed_svc.select_sorted_page_raw_ids(chain_bm, page)
+    }
+}
+
+/// Executes a parsed `FROM <vault>` / `FROM <v1> UNION <v2>` [`QueryStatement`] over `group`
+/// (`INV-QUERY-STATEMENT-4SURFACE-4`).
+pub fn execute_vault_group_query_statement<S: VaultStorage>(
+    group: &VaultGroup<S>,
+    stmt: &QueryStatement,
+    raw_stmt: &str,
+    opts: QueryStatementExecOptions,
+) -> anyhow::Result<QueryStatementOutcome> {
+    let page = page_request_for_query_statement(stmt, opts);
+    let sort_chain = page.effective_sort_chain();
+    let spec = MetadataFilterSpec::new(stmt.where_expr.clone()).with_page(page);
+    if opts.explain {
+        let raw_where = format_filter_expr(&stmt.where_expr);
+        let plan = group.explain_filter_metadata(&spec, Some(&raw_where))?;
+        return Ok(QueryStatementOutcome::Explain {
+            target: group.target_label.clone(),
+            statement: raw_stmt.trim().to_owned(),
+            plan: Box::new(plan),
+        });
+    }
+    let summary = group.filter_metadata_with_summary(&spec)?;
+    Ok(QueryStatementOutcome::Vaults(Box::new(
+        QueryVaultsReportDto {
+            target: group.target_label.clone(),
+            summary,
+            sort_chain: sort_chain.format_wire(),
+            selected_columns: selected_columns_from_spec(&stmt.select),
+        },
+    )))
 }

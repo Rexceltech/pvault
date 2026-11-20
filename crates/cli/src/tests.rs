@@ -168,7 +168,7 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 17, "Expected 17 canonical pvault CLI subcommands");
+    assert_eq!(count, 18, "Expected 18 canonical pvault CLI subcommands");
 
     for flag in ["--include-rescue", "--rescue"] {
         let parsed = Cli::try_parse_from([
@@ -407,6 +407,144 @@ fn test_cli_colabfold_pass_mode_and_two_pass_flags() -> anyhow::Result<()> {
         ])
         .is_err(),
         "--pass-mode and --two-pass must conflict cleanly via clap"
+    );
+    Ok(())
+}
+
+fn write_cli_query_fixtures(tmp_dir: &std::path::Path) -> anyhow::Result<()> {
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, Residue, StructureSource, TaxId, TopologyMode,
+    };
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let sto1 =
+        "# STOCKHOLM 1.0\n#=GF ID FamA\n#=GF AC PF00069.1\nP10001 ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let sto2 = "# STOCKHOLM 1.0\n#=GF ID FamB\n#=GF AC PF00001.1\nQ20002 ACDEFGHIKLMN\n//\n";
+    let mut w1 = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto1.as_bytes()), |c| w1.add_cluster(c))?;
+    w1.finish(&tmp_dir.join("sprot.pvault"))?;
+    let mut w2 = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto2.as_bytes()), |c| w2.add_cluster(c))?;
+    w2.finish(&tmp_dir.join("pfam_a.pvault"))?;
+
+    let mut pw = StructureVaultWriter::new().with_spool_dir(tmp_dir);
+    let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+    let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+    let frame = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+    pw.add_chain(P3dChainInput {
+        accession: "2XYZ_A".to_owned(),
+        secondary_accession: None,
+        description: "CLI query test structure".to_owned(),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(0, 20).expect("span"),
+        resolution: ExperimentalResolution::from_angstroms(1.5),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 24,
+        col1_worst_quality_q: 36,
+        residues,
+        states_3di,
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    pw.finish(&tmp_dir.join("structures.p3d"))?;
+    Ok(())
+}
+
+#[test]
+fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> anyhow::Result<()> {
+    let parsed = Cli::try_parse_from([
+        "pvault",
+        "query",
+        "FROM sprot WHERE len >= 10 ORDER BY len_desc LIMIT 5 SELECT accession, len",
+        "--data-dir",
+        "data",
+        "--explain",
+        "--output",
+        "out.json",
+    ])?;
+    match parsed.command {
+        Commands::Query(args) => {
+            assert!(args.explain);
+            assert_eq!(args.data_dir, Some(PathBuf::from("data")));
+            assert_eq!(args.output, Some(PathBuf::from("out.json")));
+        }
+        other => panic!("expected Query, got {other:?}"),
+    }
+
+    let tmp = tempfile::tempdir()?;
+    write_cli_query_fixtures(tmp.path())?;
+
+    // 1. UNION query written to --output JSON
+    let union_out = tmp.path().join("union.json");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot UNION pfam_a WHERE len >= 10 ORDER BY len_desc LIMIT 5 SELECT accession, len".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            explain: false,
+            output: Some(union_out.clone()),
+        },
+        None,
+    )?;
+    let union_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&union_out)?)?;
+    assert_eq!(union_val["kind"].as_str(), Some("vaults"));
+    assert_eq!(union_val["matched_seq_count"].as_u64(), Some(2));
+    assert_eq!(
+        union_val["records"][0]["accession"].as_str(),
+        Some("P10001")
+    );
+
+    // 2. FROM structures + --explain written to --output JSON
+    let struct_out = tmp.path().join("struct.json");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM structures WHERE source = 'wwpdb' ORDER BY resolution_asc LIMIT 5"
+                .to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            explain: false,
+            output: Some(struct_out.clone()),
+        },
+        None,
+    )?;
+    let struct_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&struct_out)?)?;
+    assert_eq!(struct_val["kind"].as_str(), Some("structures"));
+    assert_eq!(struct_val["matched_chain_count"].as_u64(), Some(1));
+    assert_eq!(
+        struct_val["chains"][0]["accession"].as_str(),
+        Some("2XYZ_A")
+    );
+
+    let exp_out = tmp.path().join("struct_explain.json");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM structures WHERE plddt >= 80".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            explain: true,
+            output: Some(exp_out.clone()),
+        },
+        None,
+    )?;
+    let exp_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&exp_out)?)?;
+    assert_eq!(exp_val["kind"].as_str(), Some("explain"));
+    assert_eq!(
+        exp_val["plan"]["top_level_strategy"].as_str(),
+        Some("p3d_chain_universe")
     );
     Ok(())
 }

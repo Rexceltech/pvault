@@ -124,11 +124,18 @@ impl<S: VaultStorage> McpServer<S> {
             .handles
             .get_by_str_for_vault(target, reader, target_vault_name)?
         {
-            let cids: Vec<ClusterId> = entry
-                .cluster_bitmap
-                .iter()
-                .filter_map(ClusterId::new)
-                .collect();
+            let cluster_bm = if let Some(umask) = svc.universe_mask()
+                && !(entry.universe_scope == crate::handle_store::HandleUniverseScope::TierMasked
+                    && target_vault_name
+                        .is_some_and(|tv| entry.vault_name.eq_ignore_ascii_case(tv))
+                    && entry.seq_bitmap.is_subset(umask))
+            {
+                let masked = &entry.seq_bitmap & umask;
+                std::borrow::Cow::Owned(reader.clusters_for_bitmap(&masked))
+            } else {
+                std::borrow::Cow::Borrowed(&entry.cluster_bitmap)
+            };
+            let cids: Vec<ClusterId> = cluster_bm.iter().filter_map(ClusterId::new).collect();
             if cids.is_empty() {
                 anyhow::bail!("Handle {target} has no matched clusters");
             }

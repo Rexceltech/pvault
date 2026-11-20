@@ -1,22 +1,33 @@
 //! Lookup, Metadata Filter, Ancestral Sequence Reconstruction, and MSA Export CLI Handlers.
 
 use super::{open_vault_group, open_vault_service};
-use crate::{AsrArgs, CliLookupFormat, CliOutputFormat, FilterArgs, LookupArgs, MsaArgs};
+use crate::{
+    AsrArgs, CliLookupFormat, CliOutputFormat, FilterArgs, LookupArgs, MsaArgs, QueryArgs,
+};
 use pvault_core::types::{
     CanonicalSpan0, CentroidCol, Percentage, PercentageRange, QueryCol, Residue, SeqId, Span0,
 };
-use pvault_query::dsl::{FilterPageRequest, FilterSortChain, FilterSortOrder};
+use pvault_query::dsl::{
+    FilterHistogramPolicy, FilterPageRequest, FilterSortChain, FilterSortOrder, QueryFromTarget,
+    QueryStatement,
+};
 use pvault_query::reader::{
     AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, LookupQuery, MsaExportQuery,
     MsaProjectionMode, MsaSubsamplingMode, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
     VaultExportExt,
 };
 use pvault_query::service::{
-    FederatedDedupMode, MetadataFilterSpec, SequenceLookupRecordDto, VaultGroup,
+    FederatedDedupMode, MetadataFilterSpec, QueryStatementExecOptions, QueryStatementOutcome,
+    QueryStructureChainDto, QueryStructuresReportDto, QueryVaultsReportDto,
+    SequenceLookupRecordDto, VaultCatalog, VaultGroup, VaultService,
+    execute_structures_query_statement,
 };
 use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn run_lookup_domain_architecture(
     group: &VaultGroup<LocalMmapStorage>,
@@ -218,7 +229,8 @@ fn build_cli_filter_pages(
     } else {
         page_limit
     };
-    let mut export_page = FilterPageRequest::new(args.offset, export_limit, interactive_page.sort);
+    let mut export_page = FilterPageRequest::new(args.offset, export_limit, interactive_page.sort)
+        .with_histograms(FilterHistogramPolicy::SkipHistograms);
     if let Some(chain) = sort_chain {
         export_page = export_page.with_sort_chain(chain);
     }
@@ -626,4 +638,329 @@ pub(crate) fn cmd_msa(
         args.output.display()
     );
     Ok(())
+}
+
+fn collect_cli_query_vault_paths(args: &QueryArgs) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = args.vault.clone();
+    if let Some(ref dir) = args.data_dir {
+        let mut discovered: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("pvault")
+                && !paths.contains(&path)
+            {
+                discovered.push(path);
+            }
+        }
+        discovered.sort();
+        paths.extend(discovered);
+    }
+    Ok(paths)
+}
+
+fn resolve_cli_query_p3d(
+    args: &QueryArgs,
+    vault_paths: &[PathBuf],
+    explicit_p3d: Option<&Path>,
+) -> anyhow::Result<Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>> {
+    if let Some(p) = explicit_p3d {
+        return Ok(Some(Arc::new(StructureVaultReader::open_path(p)?)));
+    }
+    if let Some(ref dir) = args.data_dir {
+        let cand = dir.join("structures.p3d");
+        if cand.is_file() {
+            return Ok(Some(Arc::new(StructureVaultReader::open_path(&cand)?)));
+        }
+    }
+    for vp in vault_paths {
+        if let Some(parent) = vp.parent() {
+            let cand = parent.join("structures.p3d");
+            if cand.is_file() {
+                return Ok(Some(Arc::new(StructureVaultReader::open_path(&cand)?)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn write_cli_query_bytes(output: Option<&Path>, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(path) = output {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = File::create(path)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        writer.write_all(bytes)?;
+        writer.flush()?;
+    } else {
+        let mut out = std::io::stdout().lock();
+        out.write_all(bytes)?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn format_cli_query_structures_output(
+    format: CliOutputFormat,
+    raw_stmt: &str,
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    rep: &QueryStructuresReportDto,
+) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    match format {
+        CliOutputFormat::Json => {
+            let mut val = serde_json::json!({
+                "kind": "structures",
+                "target": rep.target,
+                "query": raw_stmt.trim(),
+                "matched_chain_count": rep.matched_chain_count,
+                "offset": rep.offset,
+                "limit": rep.limit,
+                "returned_count": rep.chains.len(),
+                "sort": rep.sort,
+                "has_more": rep.has_more,
+                "chains": rep.chains,
+            });
+            if let Some(ref cols) = rep.selected_columns {
+                val["selected_columns"] = serde_json::json!(cols);
+            }
+            writeln!(buf, "{}", serde_json::to_string_pretty(&val)?)?;
+        }
+        CliOutputFormat::Tsv | CliOutputFormat::BlastM8 => {
+            writeln!(
+                buf,
+                "chain_id\taccession\tsource\tlicense\ttax_id\tspan_len\tconf_count\tmean_plddt\tmean_b_factor\tresolution_angstroms\tdescription"
+            )?;
+            for ch in &rep.chains {
+                write_cli_structure_tsv_row(&mut buf, ch)?;
+            }
+        }
+        CliOutputFormat::Fasta | CliOutputFormat::A3m => {
+            let p1d = p3d.companion_p1d();
+            for ch in &rep.chains {
+                let seq: String = SeqId::new(ch.chain_id)
+                    .and_then(|sid| p1d.decode_sequence(sid).ok())
+                    .map(|rs| {
+                        rs.into_iter()
+                            .map(|r| char::from(r.to_ascii_upper()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                writeln!(
+                    buf,
+                    ">{} {} chain_id={} source={} len={}",
+                    ch.accession, ch.description, ch.chain_id, ch.source, ch.span_len
+                )?;
+                writeln!(buf, "{seq}")?;
+            }
+        }
+    }
+    Ok(buf)
+}
+
+fn write_cli_structure_tsv_row(
+    buf: &mut Vec<u8>,
+    ch: &QueryStructureChainDto,
+) -> anyhow::Result<()> {
+    writeln!(
+        buf,
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        ch.chain_id,
+        ch.accession,
+        ch.source,
+        ch.license,
+        ch.tax_id.map_or_else(String::new, |v| v.to_string()),
+        ch.span_len,
+        ch.conf_count,
+        ch.mean_plddt.map_or_else(String::new, |v| v.to_string()),
+        ch.mean_b_factor
+            .map_or_else(String::new, |v| format!("{v:.2}")),
+        ch.resolution_angstroms
+            .map_or_else(String::new, |v| format!("{v:.2}")),
+        ch.description.replace(['\t', '\n', '\r'], " "),
+    )?;
+    Ok(())
+}
+
+fn format_cli_query_vaults_output(
+    format: CliOutputFormat,
+    raw_stmt: &str,
+    rep: &QueryVaultsReportDto,
+    catalog: &VaultCatalog<LocalMmapStorage>,
+) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    match format {
+        CliOutputFormat::Json => {
+            let mut val = serde_json::json!({
+                "kind": "vaults",
+                "target": rep.target,
+                "query": raw_stmt.trim(),
+                "matched_seq_count": rep.summary.matched_seq_count,
+                "matched_cluster_count": rep.summary.matched_cluster_count,
+                "offset": rep.summary.offset,
+                "limit": rep.summary.limit,
+                "returned_count": rep.summary.records.len(),
+                "sort": rep.sort_chain,
+                "has_more": rep.summary.has_more,
+                "length_bucket_histogram": rep.summary.length_bucket_histogram,
+                "top_tax_ids": rep.summary.top_tax_ids,
+                "top_superkingdoms": rep.summary.top_superkingdoms,
+                "records": rep.summary.records,
+            });
+            if let Some(ref cols) = rep.selected_columns {
+                val["selected_columns"] = serde_json::json!(cols);
+            }
+            writeln!(buf, "{}", serde_json::to_string_pretty(&val)?)?;
+        }
+        CliOutputFormat::Tsv | CliOutputFormat::BlastM8 => {
+            writeln!(
+                buf,
+                "vault\tseq_id\tcluster_id\taccession\tseq_len\ttax_id\tgravy\tpi\tdescription"
+            )?;
+            for rec in &rep.summary.records {
+                writeln!(
+                    buf,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}",
+                    rec.vault.as_deref().unwrap_or(&rep.target),
+                    rec.seq_id,
+                    rec.cluster_id,
+                    rec.accession,
+                    rec.seq_len,
+                    rec.tax_id.map_or_else(String::new, |v| v.to_string()),
+                    rec.biophysics.gravy,
+                    rec.biophysics.pi,
+                    rec.description.replace(['\t', '\n', '\r'], " "),
+                )?;
+            }
+        }
+        CliOutputFormat::Fasta | CliOutputFormat::A3m => {
+            for rec in &rep.summary.records {
+                let v_key = rec.vault.as_deref().unwrap_or(&rep.target);
+                let seq: String = catalog
+                    .resolve_single_named_vault(v_key)
+                    .and_then(|(_, svc)| {
+                        SeqId::new(rec.seq_id)
+                            .and_then(|sid| svc.reader().decode_sequence(sid).ok())
+                    })
+                    .map(|rs| {
+                        rs.into_iter()
+                            .map(|r| char::from(r.to_ascii_upper()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                writeln!(
+                    buf,
+                    ">{} {} seq_id={} cluster_id={} len={}",
+                    rec.accession, rec.description, rec.seq_id, rec.cluster_id, rec.seq_len
+                )?;
+                writeln!(buf, "{seq}")?;
+            }
+        }
+    }
+    Ok(buf)
+}
+
+pub(crate) fn cmd_query(args: &QueryArgs, explicit_p3d: Option<&Path>) -> anyhow::Result<()> {
+    let stmt = QueryStatement::parse(&args.statement)?;
+    let vault_paths = collect_cli_query_vault_paths(args)?;
+    let p3d_opt = resolve_cli_query_p3d(args, &vault_paths, explicit_p3d)?;
+    let histograms = if matches!(args.format, CliOutputFormat::Json) {
+        FilterHistogramPolicy::IncludeHistograms
+    } else {
+        FilterHistogramPolicy::SkipHistograms
+    };
+    let opts = QueryStatementExecOptions {
+        explain: args.explain,
+        default_limit: pvault_query::dsl::DEFAULT_FILTER_PAGE_LIMIT,
+        max_limit: pvault_query::dsl::MAX_FILTER_PAGE_LIMIT,
+        histograms,
+    };
+
+    if matches!(stmt.from, QueryFromTarget::Structures) {
+        let Some(p3d) = p3d_opt else {
+            anyhow::bail!(
+                "FROM structures requires an attached .p3d structure vault (pass --p3d <structures.p3d> or --data-dir <dir>)"
+            );
+        };
+        let mut rel_svcs: Vec<VaultService<LocalMmapStorage>> =
+            Vec::with_capacity(vault_paths.len());
+        for vp in &vault_paths {
+            rel_svcs.push(open_vault_service(vp, explicit_p3d)?);
+        }
+        let rel_refs: Vec<&VaultService<LocalMmapStorage>> = rel_svcs.iter().collect();
+        let outcome =
+            execute_structures_query_statement(&p3d, &rel_refs, &stmt, &args.statement, opts)?;
+        let bytes = match outcome {
+            QueryStatementOutcome::Explain {
+                target,
+                statement,
+                plan,
+            } => {
+                let mut out = serde_json::to_vec_pretty(&serde_json::json!({
+                    "kind": "explain",
+                    "target": target,
+                    "query": statement,
+                    "explain": true,
+                    "plan": plan,
+                }))?;
+                out.push(b'\n');
+                out
+            }
+            QueryStatementOutcome::Structures(rep) => {
+                format_cli_query_structures_output(args.format, &args.statement, &p3d, &rep)?
+            }
+            QueryStatementOutcome::Vaults(_) => unreachable!("FROM structures never yields Vaults"),
+        };
+        return write_cli_query_bytes(args.output.as_deref(), &bytes);
+    }
+
+    if vault_paths.is_empty() {
+        anyhow::bail!(
+            "Provide at least one --vault <path.pvault> or --data-dir <dir> for '{}'",
+            args.statement.trim()
+        );
+    }
+    let first_stem = vault_paths[0]
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("default")
+        .to_owned();
+    let first_svc = open_vault_service(&vault_paths[0], explicit_p3d)?;
+    let mut catalog = VaultCatalog::new(first_stem.clone(), first_svc.clone());
+    catalog.insert_named_vault(first_stem, first_svc);
+    for vp in &vault_paths[1..] {
+        let stem = vp
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vault")
+            .to_owned();
+        let svc = open_vault_service(vp, explicit_p3d)?;
+        catalog.insert_named_vault(stem, svc);
+    }
+    let outcome = catalog.execute_query_statement(&args.statement, opts)?;
+    let bytes = match outcome {
+        QueryStatementOutcome::Explain {
+            target,
+            statement,
+            plan,
+        } => {
+            let mut out = serde_json::to_vec_pretty(&serde_json::json!({
+                "kind": "explain",
+                "target": target,
+                "query": statement,
+                "explain": true,
+                "plan": plan,
+            }))?;
+            out.push(b'\n');
+            out
+        }
+        QueryStatementOutcome::Vaults(rep) => {
+            format_cli_query_vaults_output(args.format, &args.statement, &rep, &catalog)?
+        }
+        QueryStatementOutcome::Structures(_) => unreachable!("FROM vaults never yields Structures"),
+    };
+    write_cli_query_bytes(args.output.as_deref(), &bytes)
 }

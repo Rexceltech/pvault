@@ -257,16 +257,16 @@ pub const SCIENTIFIC_QUERY_PLAYBOOK: [QueryPresetEntry; 30] = [
         id: "zinc_3d_tetrahedral_site",
         category: QueryPresetCategory::CofactorAndMetal3D,
         title: "3D Tetrahedral Cys/His Zinc-Binding Constellation",
-        where_expr: "has_3d = true AND plddt >= 80.0 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8'",
-        description: "3D geometric constellation filter identifying pre-organized Cys-Cys-His metal-chelation pockets within 3.0-6.8 A in high-confidence structures",
+        where_expr: "chain(plddt >= 80.0 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8')",
+        description: "3D geometric constellation filter identifying pre-organized Cys-Cys-His metal-chelation pockets within 3.0-6.8 A on the same high-confidence chain",
         recommended_sort: Some("plddt_desc"),
     },
     QueryPresetEntry {
         id: "catalytic_triad_3d_ser_his_asp",
         category: QueryPresetCategory::CofactorAndMetal3D,
         title: "3D Ser-His-Asp Catalytic Triad Geometry",
-        where_expr: "has_3d = true AND plddt >= 80.0 AND triad = 'S-H:2.5..5.5, H-D:2.5..5.0'",
-        description: "Sequence-order-independent 3D geometric search for convergent or canonical Ser-His-Asp catalytic triads",
+        where_expr: "chain(plddt >= 80.0 AND triad = 'S-H:2.5..5.5, H-D:2.5..5.0')",
+        description: "Sequence-order-independent 3D geometric search for convergent or canonical Ser-His-Asp catalytic triads on the same high-confidence chain",
         recommended_sort: Some("plddt_desc"),
     },
     // 4. StructuralHingeAnd3D (5)
@@ -274,39 +274,39 @@ pub const SCIENTIFIC_QUERY_PLAYBOOK: [QueryPresetEntry; 30] = [
         id: "xray_high_resolution_monomers",
         category: QueryPresetCategory::StructuralHingeAnd3D,
         title: "Sub-2.0 A Experimental X-Ray Structures",
-        where_expr: "has_3d = true AND source = 'wwpdb' AND resolution <= 2.0",
-        description: "Experimental wwPDB crystal structures resolved at <= 2.0 A",
+        where_expr: "chain(source = 'wwpdb' AND resolution <= 2.0)",
+        description: "Experimental wwPDB crystal structures resolved at <= 2.0 A on the same chain",
         recommended_sort: Some("resolution_asc"),
     },
     QueryPresetEntry {
         id: "conformational_hinge_ensembles",
         category: QueryPresetCategory::StructuralHingeAnd3D,
         title: "Multi-State Conformational Hinge & Allosteric Ensembles",
-        where_expr: "has_3d = true AND hinge_residues >= 5 AND hinge_rmsd >= 2.5 AND conformations >= 2",
-        description: "Proteins with multiple experimental/structural conformations exhibiting significant conformational switching (hinge RMSD >= 2.5 A and >= 5 hinge residues)",
+        where_expr: "chain(hinge_residues >= 5 AND hinge_rmsd >= 2.5 AND conformations >= 2)",
+        description: "Proteins with a multi-conformer chain exhibiting significant conformational switching (hinge RMSD >= 2.5 A and >= 5 hinge residues)",
         recommended_sort: Some("hinge_rmsd_desc"),
     },
     QueryPresetEntry {
         id: "compact_alpha_helical_bundles",
         category: QueryPresetCategory::StructuralHingeAnd3D,
         title: "Ultracompact Alpha-Helical Bundles (3D + 3Di)",
-        where_expr: "has_3d = true AND plddt >= 85.0 AND helix_pct >= 65.0 AND sheet_pct <= 5.0 AND motif_3di = '@3di_helix_core'",
-        description: "High-confidence all-alpha helical bundles with >= 65% helix content and continuous State3Di L-state cores",
+        where_expr: "chain(plddt >= 85.0 AND helix_pct >= 65.0 AND sheet_pct <= 5.0 AND motif_3di = '@3di_helix_core')",
+        description: "High-confidence all-alpha helical bundles with >= 65% helix content and continuous State3Di L-state cores on the same chain",
         recommended_sort: Some("helix_pct_desc"),
     },
     QueryPresetEntry {
         id: "beta_barrel_and_sandwich_3d",
         category: QueryPresetCategory::StructuralHingeAnd3D,
         title: "All-Beta Barrels & Immunoglobulin-Like Sandwiches",
-        where_expr: "has_3d = true AND plddt >= 85.0 AND sheet_pct >= 45.0 AND helix_pct <= 10.0 AND motif_3di = '@3di_beta_hairpin'",
-        description: "High-confidence beta-rich architectures (>= 45% beta-sheet, <= 10% helix) containing State3Di beta-hairpin supersecondary motifs",
+        where_expr: "chain(plddt >= 85.0 AND sheet_pct >= 45.0 AND helix_pct <= 10.0 AND motif_3di = '@3di_beta_hairpin')",
+        description: "High-confidence beta-rich architectures (>= 45% beta-sheet, <= 10% helix) containing State3Di beta-hairpin supersecondary motifs on the same chain",
         recommended_sort: Some("sheet_pct_desc"),
     },
     QueryPresetEntry {
         id: "rossmann_fold_3di_ntpases",
         category: QueryPresetCategory::StructuralHingeAnd3D,
         title: "3Di Rossmann Beta-Alpha-Beta Dinucleotide Enzymes",
-        where_expr: "has_3d = true AND motif_3di = '@3di_rossmann_bab' AND (motif = '@rossmann_gxggxg' OR motif = '@walker_a')",
+        where_expr: "chain(motif_3di = '@3di_rossmann_bab') AND (motif = '@rossmann_gxggxg' OR motif = '@walker_a')",
         description: "Combines 3D State3Di beta-alpha-beta supersecondary structure with 1D Rossmann GxGxxG or Walker A nucleotide-binding loops",
         recommended_sort: Some("plddt_desc"),
     },
@@ -315,8 +315,8 @@ pub const SCIENTIFIC_QUERY_PLAYBOOK: [QueryPresetEntry; 30] = [
         id: "sh2_sh3_tyrosine_kinase_signaling",
         category: QueryPresetCategory::DomainArchitecture,
         title: "Src/Abl-Like SH3-SH2-Kinase Signaling Architectures",
-        where_expr: "arch = 'PF00018~PF00017~PF00069' OR arch = 'PF00017~PF00018~PF07714'",
-        description: "Non-receptor tyrosine kinase signaling proteins combining SH3 (PF00018), SH2 (PF00017), and protein kinase (PF00069/PF07714) domains",
+        where_expr: "arch = 'PF00018~PF00017~PF07714' OR arch = 'PF00018~PF00017~PF00069'",
+        description: "Non-receptor tyrosine kinase signaling proteins combining SH3 (PF00018), SH2 (PF00017), and protein kinase (PF07714/PF00069) domains",
         recommended_sort: Some("len_asc"),
     },
     QueryPresetEntry {
@@ -348,7 +348,7 @@ pub const SCIENTIFIC_QUERY_PLAYBOOK: [QueryPresetEntry; 30] = [
         id: "human_reviewed_druggable_3d",
         category: QueryPresetCategory::TaxonomicComparative,
         title: "Human Reviewed Proteome with High-Confidence 3D",
-        where_expr: "tax_id = 9606 AND reviewed = true AND pe <= 2 AND has_3d = true AND plddt >= 80.0",
+        where_expr: "tax_id = 9606 AND reviewed = true AND pe <= 2 AND chain(plddt >= 80.0)",
         description: "Curated human Swiss-Prot proteins with experimental protein/transcript evidence (PE 1-2) and high-confidence 3D structures",
         recommended_sort: Some("plddt_desc"),
     },
@@ -395,15 +395,30 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
         .any(|pos| h_bytes[pos + 1..pos + 1 + rest.len()].eq_ignore_ascii_case(rest))
 }
 
+/// Strips a leading `'@'` and **at most one** ASCII-case-insensitive `"preset:"` prefix when the
+/// input starts with `'@'`, preventing `@preset:preset:<id>` double-strip while accepting
+/// mixed-case `@Preset:<id>` handles (`INV-PRESET-PLAYBOOK-TOTALITY-5`).
+#[inline]
+fn strip_at_preset_prefix(trimmed: &str) -> &str {
+    let Some(without_at) = trimmed.strip_prefix('@') else {
+        return trimmed;
+    };
+    let after_at = without_at.trim();
+    if after_at
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"preset:"))
+    {
+        after_at[7..].trim()
+    } else {
+        after_at
+    }
+}
+
 /// Resolves a `@preset:<id>` handle against [`SCIENTIFIC_QUERY_PLAYBOOK`].
 pub fn resolve_query_preset(raw: &str) -> anyhow::Result<&'static QueryPresetEntry> {
     let trimmed = raw.trim().trim_matches('\'').trim_matches('"').trim();
-    let without_at = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
-    let key = without_at
-        .strip_prefix("preset:")
-        .or_else(|| without_at.strip_prefix("PRESET:"))
-        .unwrap_or(without_at)
-        .trim();
+    let key = strip_at_preset_prefix(trimmed);
 
     if key.is_empty() {
         anyhow::bail!(
@@ -430,12 +445,7 @@ pub fn resolve_query_preset(raw: &str) -> anyhow::Result<&'static QueryPresetEnt
 /// Returns up to `max_suggestions` `@preset:<id>` candidates matching `query`.
 #[must_use]
 pub fn suggest_query_presets(query: &str, max_suggestions: usize) -> Vec<String> {
-    let q_lower = query
-        .trim()
-        .trim_start_matches('@')
-        .strip_prefix("preset:")
-        .unwrap_or(query.trim().trim_start_matches('@'))
-        .to_ascii_lowercase();
+    let q_lower = strip_at_preset_prefix(query.trim()).to_ascii_lowercase();
     if q_lower.is_empty() || max_suggestions == 0 {
         return Vec::new();
     }
@@ -480,12 +490,7 @@ pub fn search_query_presets(
 ) -> Vec<QueryPresetDto> {
     let q_lower = query
         .map(str::trim)
-        .map(|s| {
-            s.trim_start_matches('@')
-                .strip_prefix("preset:")
-                .unwrap_or(s.trim_start_matches('@'))
-                .to_ascii_lowercase()
-        })
+        .map(|s| strip_at_preset_prefix(s).to_ascii_lowercase())
         .unwrap_or_default();
 
     SCIENTIFIC_QUERY_PLAYBOOK
@@ -509,4 +514,85 @@ pub fn search_query_presets(
         })
         .map(QueryPresetEntry::to_dto)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::{FilterExpr, FilterSortOrder};
+
+    #[test]
+    fn test_all_30_playbook_presets_parse_and_have_valid_recommended_sorts() {
+        assert_eq!(SCIENTIFIC_QUERY_PLAYBOOK.len(), 30);
+        for entry in &SCIENTIFIC_QUERY_PLAYBOOK {
+            FilterExpr::parse(entry.where_expr).unwrap_or_else(|e| {
+                panic!(
+                    "Playbook preset '{}' failed to parse '{}': {e}",
+                    entry.id, entry.where_expr
+                )
+            });
+            if let Some(sort_str) = entry.recommended_sort {
+                assert!(
+                    FilterSortOrder::parse_str(sort_str).is_some(),
+                    "Playbook preset '{}' has invalid recommended_sort '{sort_str}'",
+                    entry.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_resolve_query_preset_case_insensitive_and_rejects_double_prefix() {
+        assert_eq!(
+            resolve_query_preset("@preset:cytosolic_cys_free")
+                .unwrap()
+                .id,
+            "cytosolic_cys_free"
+        );
+        assert_eq!(
+            resolve_query_preset("@Preset:cytosolic_cys_free")
+                .unwrap()
+                .id,
+            "cytosolic_cys_free"
+        );
+        assert_eq!(
+            resolve_query_preset("@PRESET:cytosolic_cys_free")
+                .unwrap()
+                .id,
+            "cytosolic_cys_free"
+        );
+        assert_eq!(
+            resolve_query_preset("cytosolic_cys_free").unwrap().id,
+            "cytosolic_cys_free"
+        );
+        assert!(resolve_query_preset("@preset:preset:cytosolic_cys_free").is_err());
+        assert!(resolve_query_preset("preset:cytosolic_cys_free").is_err());
+        assert!(FilterExpr::parse("@preset:preset:cytosolic_cys_free").is_err());
+        assert!(FilterExpr::parse("@Preset:cytosolic_cys_free").is_ok());
+    }
+
+    #[test]
+    fn test_sh2_sh3_and_chain_scoped_p3d_presets() {
+        let src_abl = resolve_query_preset("sh2_sh3_tyrosine_kinase_signaling").unwrap();
+        assert!(src_abl.where_expr.contains("PF00018~PF00017~PF07714"));
+        assert!(src_abl.where_expr.contains("PF00018~PF00017~PF00069"));
+
+        for id in [
+            "zinc_3d_tetrahedral_site",
+            "catalytic_triad_3d_ser_his_asp",
+            "xray_high_resolution_monomers",
+            "conformational_hinge_ensembles",
+            "compact_alpha_helical_bundles",
+            "beta_barrel_and_sandwich_3d",
+            "rossmann_fold_3di_ntpases",
+            "human_reviewed_druggable_3d",
+        ] {
+            let entry = resolve_query_preset(id).unwrap();
+            assert!(
+                entry.where_expr.contains("chain("),
+                "Expected .p3d preset '{id}' to use chain(...) scope: {}",
+                entry.where_expr
+            );
+        }
+    }
 }

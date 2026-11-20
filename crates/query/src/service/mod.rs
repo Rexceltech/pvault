@@ -56,6 +56,12 @@ pub use dto::{
     SerpPatchDto, StoredEnsemble3D, TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto,
     VaultOverviewDto, VaultSectionDto, evaluate_n_degron_audit,
 };
+pub use filter::{
+    QueryStatementExecOptions, QueryStatementOutcome, QueryStructureChainDto,
+    QueryStructuresReportDto, QueryVaultsReportDto, execute_structures_query_statement,
+    execute_vault_group_query_statement, materialize_structure_chain_dto,
+    page_request_for_query_statement, select_sorted_p3d_chain_ids,
+};
 pub use pvault_3d::{
     HseSapInput, compute_spatial_conservation_hse_and_sap,
     compute_spatial_conservation_hse_sap_with_input,

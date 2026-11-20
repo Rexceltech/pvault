@@ -268,6 +268,8 @@ pub struct FilterMetadataParams {
     #[serde(rename = "where", default)]
     pub where_clause: Option<String>,
     #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
     pub offset: u64,
     #[serde(default)]
     pub limit: Option<u16>,

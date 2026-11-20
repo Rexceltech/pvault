@@ -88,6 +88,18 @@ pvault filter \
   --sort gravy_desc \
   --limit 25 \
   --explain
+
+# Execute full FROM ... [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [SELECT ...] statements
+# targeting named vaults, multi-vault UNIONs, or standalone .p3d chains (`FROM structures`)
+pvault query \
+  "FROM sprot2503 UNION pfam_a WHERE chain(source = 'wwpdb' AND resolution <= 2.0) ORDER BY resolution_asc LIMIT 25 SELECT accession, len, tax_id" \
+  --data-dir ./data \
+  --format json
+
+pvault query \
+  "FROM structures WHERE chain(plddt >= 80.0 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8') ORDER BY plddt_desc LIMIT 20" \
+  --p3d structures.p3d \
+  --explain
 ```
 
 ---
@@ -115,7 +127,7 @@ pvault search \
   --json
 
 # Foldseek-style State3Di-v2 structural homology search against a .p3d or .pvault
-# (supports 66-field --where, --min-pct-id [default 0], --min-pct-id-3di [default 0],
+# (supports 67-field --where, --min-pct-id [default 0], --min-pct-id-3di [default 0],
 # --min-cov, --max-e-value, --min-plddt, --max-b-factor, and --dedup-by-protein)
 pvault search \
   --vault structures.p3d \

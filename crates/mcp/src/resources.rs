@@ -451,7 +451,8 @@ fn read_where_dsl_overview() -> Value {
             "session_handle": "@h_0001 AND plddt >= 85",
             "playbook_preset": "@preset:cytosolic_cys_free AND tax_id = 9606",
             "named_1d_motif": "motif = '@walker_a' AND motif != '@n_glycosylation'",
-            "named_3di_motif": "motif_3di = '@3di_rossmann_bab'"
+            "named_3di_motif": "motif_3di = '@3di_rossmann_bab'",
+            "query_statement": "FROM <vault|structures> [UNION <v2>] [WHERE ...] [ORDER BY ...] [LIMIT N] [OFFSET M] [SELECT ...]"
         },
         "tiers": {
             "tier0": {
@@ -563,7 +564,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "helix_pct / sheet_pct / coil_pct", "scale": "0.0..100.0", "desc": "DSSP secondary structure percentages", "example": "helix_pct >= 50.0 AND coil_pct <= 25.0" },
                 { "name": "conformations / hinge_residues / hinge_rmsd", "scale": "u32 / u32 / Angstroms", "desc": "Multi-conformer ensemble count and conformational hinge metrics", "example": "conformations >= 2 AND hinge_rmsd >= 1.8" },
                 { "name": "motif_3di", "scale": "3Di pattern or @3di_<id>", "desc": "Foldseek 20-state (A..=T) structural motif", "example": "motif_3di = '@3di_rossmann_bab'" },
-                { "name": "triad", "scale": "3D constellation (Cβ–Cβ Å)", "desc": "Pairwise Cβ–Cβ distance constraints in Angstroms (default Cβ; suffix ':ca' for Cα)", "example": "triad = 'S-H:4.5..7.5, H-D:4.5..7.0'" }
+                { "name": "triad", "scale": "3D constellation (Cβ–Cβ Å)", "desc": "Pairwise Cβ–Cβ distance constraints (default Cβ; ':ca' for Cα; '#1..#9' role sigils for homotypic repeats); wrap coupled 3D terms in chain(...)", "example": "chain(plddt >= 80.0 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8')" }
             ]
         }),
     };
@@ -630,7 +631,12 @@ fn read_sort_and_projections_schema() -> Value {
                 "a280_desc / a280_asc",
                 "longest_idr_desc / longest_idr_asc / idr_desc / idr_asc",
                 "tm_helices_desc / tm_helices_asc / tm_desc / tm_asc",
-                "coiled_coils_desc / coiled_coils_asc / cc_desc / cc_asc"
+                "coiled_coils_desc / coiled_coils_asc / cc_desc / cc_asc",
+                "plddt_desc",
+                "resolution_asc",
+                "hinge_rmsd_desc",
+                "helix_pct_desc",
+                "sheet_pct_desc"
             ],
             "pvault_search_homologs_1d": [
                 "score_desc",

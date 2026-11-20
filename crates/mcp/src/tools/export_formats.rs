@@ -4,8 +4,9 @@ use super::decode_seq_string;
 use super::formatting::{Ranked3DiHit, RankedHomologHit, RankedSearchHits};
 use crate::protocol::McpExportFormat;
 use pvault_query::dsl::FilteredSeqRecordDto;
-use pvault_query::service::SequenceLookupRecordDto;
+use pvault_query::service::{QueryStructureChainDto, SequenceLookupRecordDto, VaultService};
 use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use serde_json::json;
 use std::io::Write;
 
@@ -325,6 +326,160 @@ pub(super) fn serialize_wide_lookup_records(
                     b.longest_idr,
                     b.mw_da,
                     rec.sequence
+                )?;
+            }
+        }
+    }
+    Ok(buf)
+}
+
+pub(super) fn serialize_wide_federated_filtered_records<S: VaultStorage>(
+    targets: &[(String, VaultService<S>)],
+    records: &[FilteredSeqRecordDto],
+    format: McpExportFormat,
+) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(records.len().saturating_mul(256));
+    let decode_for = |rec: &FilteredSeqRecordDto| -> String {
+        targets
+            .iter()
+            .find(|(n, _)| rec.vault.as_deref() == Some(n.as_str()))
+            .or_else(|| targets.first())
+            .map_or_else(String::new, |(_, svc)| {
+                decode_seq_string(svc.reader(), rec.seq_id)
+            })
+    };
+    match format {
+        McpExportFormat::Fasta => {
+            for rec in records {
+                let seq = decode_for(rec);
+                writeln!(
+                    buf,
+                    ">{} {} vault={} seq_id={} cluster_id={} len={}",
+                    rec.accession,
+                    rec.description,
+                    rec.vault.as_deref().unwrap_or(""),
+                    rec.seq_id,
+                    rec.cluster_id,
+                    rec.seq_len
+                )?;
+                writeln!(buf, "{seq}")?;
+            }
+        }
+        McpExportFormat::Jsonl => {
+            for rec in records {
+                let seq = decode_for(rec);
+                let mut val = serde_json::to_value(rec)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("sequence".to_owned(), json!(seq));
+                }
+                serde_json::to_writer(&mut buf, &val)?;
+                buf.push(b'\n');
+            }
+        }
+        McpExportFormat::Tsv => {
+            writeln!(
+                buf,
+                "vault\tseq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\thas_intact_n_term\thas_intact_c_term\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
+            )?;
+            for rec in records {
+                let seq = decode_for(rec);
+                let b = &rec.biophysics;
+                writeln!(
+                    buf,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{:.2}\t{}",
+                    rec.vault.as_deref().unwrap_or(""),
+                    rec.seq_id,
+                    rec.cluster_id,
+                    rec.is_centroid,
+                    rec.accession,
+                    rec.description.replace(['\t', '\n', '\r'], " "),
+                    rec.tax_id.map_or_else(String::new, |v| v.to_string()),
+                    rec.family_id.map_or_else(String::new, |v| v.to_string()),
+                    rec.family_name.as_deref().unwrap_or(""),
+                    rec.seq_len,
+                    rec.has_intact_n_term(),
+                    rec.has_intact_c_term(),
+                    rec.pct_id_to_centroid,
+                    rec.cov_to_centroid,
+                    rec.has_3d,
+                    b.pi,
+                    b.gravy,
+                    b.net_charge_ph74,
+                    b.seq_entropy,
+                    b.aliphatic_index,
+                    b.cys_count,
+                    b.cys_pct,
+                    b.pro_count,
+                    b.trp_tyr_count,
+                    b.aromatic_pct,
+                    b.fcr,
+                    b.a280,
+                    b.max_hydro_19,
+                    b.tm_helices,
+                    b.has_signal_peptide,
+                    b.coiled_coils,
+                    b.longest_idr,
+                    b.mw_da,
+                    seq
+                )?;
+            }
+        }
+    }
+    Ok(buf)
+}
+
+pub(super) fn serialize_wide_structure_chains(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    chains: &[QueryStructureChainDto],
+    format: McpExportFormat,
+) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(chains.len().saturating_mul(256));
+    let p1d = p3d.companion_p1d();
+    match format {
+        McpExportFormat::Fasta => {
+            for ch in chains {
+                let seq = decode_seq_string(p1d, ch.chain_id);
+                writeln!(
+                    buf,
+                    ">{} {} chain_id={} source={} len={}",
+                    ch.accession, ch.description, ch.chain_id, ch.source, ch.span_len
+                )?;
+                writeln!(buf, "{seq}")?;
+            }
+        }
+        McpExportFormat::Jsonl => {
+            for ch in chains {
+                serde_json::to_writer(&mut buf, ch)?;
+                buf.push(b'\n');
+            }
+        }
+        McpExportFormat::Tsv => {
+            writeln!(
+                buf,
+                "chain_id\taccession\tsecondary_accession\tsource\tlicense\ttax_id\tspan_len\tconf_count\tmean_plddt\tmean_b_factor\tresolution_angstroms\thelix_pct\tsheet_pct\tcoil_pct\tcofactors\tdescription"
+            )?;
+            for ch in chains {
+                writeln!(
+                    buf,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    ch.chain_id,
+                    ch.accession,
+                    ch.secondary_accession.as_deref().unwrap_or(""),
+                    ch.source,
+                    ch.license,
+                    ch.tax_id.map_or_else(String::new, |v| v.to_string()),
+                    ch.span_len,
+                    ch.conf_count,
+                    ch.mean_plddt.map_or_else(String::new, |v| v.to_string()),
+                    ch.mean_b_factor
+                        .map_or_else(String::new, |v| format!("{v:.2}")),
+                    ch.resolution_angstroms
+                        .map_or_else(String::new, |v| format!("{v:.2}")),
+                    ch.helix_pct.map_or_else(String::new, |v| format!("{v:.1}")),
+                    ch.sheet_pct.map_or_else(String::new, |v| format!("{v:.1}")),
+                    ch.coil_pct.map_or_else(String::new, |v| format!("{v:.1}")),
+                    ch.cofactors.join(","),
+                    ch.description.replace(['\t', '\n', '\r'], " "),
                 )?;
             }
         }

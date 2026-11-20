@@ -6,7 +6,7 @@ mod commands_search;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
     cmd_asr, cmd_audit, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
-    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_refresh_pdom, cmd_train_3di,
+    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query, cmd_refresh_pdom, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -636,10 +636,10 @@ pub(crate) struct FilterArgs {
     /// Path(s) to `.pvault` file(s) (accepts comma-separated paths or repeated `--vault`)
     #[arg(short, long, value_delimiter = ',', required = true)]
     pub(crate) vault: Vec<PathBuf>,
-    /// SQL-style 4-tier filter expression (e.g. `"tax_id = 9606 AND description ~= 'kinase' AND arch = 'SH2~SH3~Pkinase' AND len IN 150..350 AND gravy < 0 AND n_term_gravy(24) >= 1.2 AND c_term_charge <= -2.0 AND plddt >= 85"`)
+    /// SQL-style 4-tier filter expression (67 canonical fields including `chain_count`, `chain(...)`, `protein(...)`, `triad = 'C#1-C#2:...'`, `@preset:<id>`, and `@<motif>`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
-    /// Optional sort order or multi-column sort chain (e.g. `"plddt_desc,len_asc"` or `"gravy ASC, len ASC"`)
+    /// Optional sort order or multi-column sort chain (e.g. `"plddt_desc,len_asc"`, `"resolution_asc"`, `"hinge_rmsd_desc"`, `"helix_pct_desc"`, `"sheet_pct_desc"`, or `"gravy ASC, len ASC"`)
     #[arg(long)]
     pub(crate) sort: Option<String>,
     /// 0-based pagination offset into matched sequences (`RoaringBitmap::select(rank)`)
@@ -657,6 +657,27 @@ pub(crate) struct FilterArgs {
     /// Print the optimizer and physical execution plan (`EXPLAIN`) as JSON without scanning
     #[arg(long)]
     pub(crate) explain: bool,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct QueryArgs {
+    /// Declarative query statement (`FROM <vault|structures> [UNION <v2>] [WHERE ...] [ORDER BY ...] [LIMIT N] [OFFSET M] [SELECT ...]`)
+    pub(crate) statement: String,
+    /// Path(s) to `.pvault` file(s) mapped by filename stem (accepts comma-separated paths or repeated `--vault`)
+    #[arg(short, long, value_delimiter = ',')]
+    pub(crate) vault: Vec<PathBuf>,
+    /// Optional directory to auto-discover `.pvault` and `structures.p3d` datasets
+    #[arg(short = 'd', long = "data-dir")]
+    pub(crate) data_dir: Option<PathBuf>,
+    /// Output format (`json`, `tsv`, `fasta`)
+    #[arg(long, value_enum, default_value_t = CliOutputFormat::Json)]
+    pub(crate) format: CliOutputFormat,
+    /// Print the zero-scan `EXPLAIN` query plan JSON without scanning
+    #[arg(long)]
+    pub(crate) explain: bool,
+    /// Optional output file path (writes to stdout if omitted)
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -974,6 +995,8 @@ enum Commands {
     Lookup(LookupArgs),
     /// Filter sequences by taxonomy, species mnemonic, family, length, or `.p3d` 3D structural quality
     Filter(FilterArgs),
+    /// Execute a declarative `FROM <vault|structures> [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [SELECT ...]` query
+    Query(QueryArgs),
     /// Reconstruct ancestral sequences (`ASR`) at any phylogenetic node via Felsenstein pruning + Fitch indel parsimony
     Asr(AsrArgs),
     /// Materialize a cluster's `.a3m` Multiple Sequence Alignment (with optional subsampling, SDP rules, or query projection)
@@ -1027,6 +1050,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Audit(ref args) => cmd_audit(args, explicit_p3d),
         Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),
         Commands::Filter(ref args) => cmd_filter(args, explicit_p3d),
+        Commands::Query(ref args) => cmd_query(args, explicit_p3d),
         Commands::Asr(ref args) => cmd_asr(args, explicit_p3d),
         Commands::Msa(ref args) => cmd_msa(args, explicit_p3d),
         Commands::Search(ref args) => cmd_search(args, explicit_p3d),

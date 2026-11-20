@@ -10,16 +10,18 @@
 use std::fmt::Write as _;
 
 use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use serde::{Deserialize, Serialize};
 
 use super::ast::{
-    CompOp, ConformationFilter, FieldPredicate, FilterExpr, FilterPageRequest, FilterSortOrder,
-    MAX_SORT_WINDOW, MetadataFilterSpec, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    CompOp, ConformationFilter, FieldPredicate, FilterExpr, FilterHistogramPolicy,
+    FilterPageRequest, FilterSortOrder, MAX_SORT_WINDOW, MetadataFilterSpec, NumericPredicate,
+    PredicatePolarity, StringMatchPredicate,
 };
 use super::eval::fused::P3dPassSchedule;
 use super::eval::fused::plan::{
-    CentroidRoleFilter, ClusterBoundsStatus, FusedAndPlan, Tier0IndexAdvisor, Tier0SubCost,
-    collect_and_conjuncts, estimate_tier0_expr_cardinality, is_complement_tier0_expr,
+    CentroidRoleFilter, ClusterBoundsStatus, FusedAndPlan, OverflowPredKind, Tier0IndexAdvisor,
+    Tier0SubCost, collect_and_conjuncts, estimate_tier0_expr_cardinality, is_complement_tier0_expr,
 };
 use super::eval::p3d_bridge::P3dPredicateSplit;
 use super::eval::sort::{SortDomainBounds, biophys_column_for_sort};
@@ -27,7 +29,7 @@ use super::eval::{
     DslEval, DslVaultEnv, SelectivityContext, est_branch_selectivity_permille_with_ctx,
     or_branch_sort_key_with_ctx, or_eval_order_for_branches,
 };
-use super::optimizer::optimize_filter_expr_with_curated_sp;
+use super::optimizer::{optimize_filter_expr, optimize_filter_expr_with_curated_sp};
 
 /// Closed top-level execution strategy selected for a `WHERE` expression (`Option<T>` is 1 byte).
 #[repr(u8)]
@@ -43,6 +45,7 @@ pub enum ExplainTopLevelStrategy {
     Negation = 7,
     ClustersOf = 8,
     P3dJoinIndexFastPath = 9,
+    P3dChainUniverse = 10,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ExplainTopLevelStrategy>>() == 1);
@@ -236,11 +239,15 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     raw_where: Option<&str>,
 ) -> QueryExplainPlanDto {
     let reader = svc.reader();
-    let num_seqs = u64::from(reader.metadata().num_seqs());
+    let eval = DslEval::new(svc);
+    let raw_num_seqs = u64::from(reader.metadata().num_seqs());
+    let num_seqs = eval.effective_universe_seqs(raw_num_seqs);
     let num_clusters = reader.index_view().header().num_clusters;
     let p3d_num_chains = svc
         .structure_vault()
         .map_or(0, |p3d| p3d.index_view().header().num_chains);
+    let has_soa_biophys = reader.soa_biophys().is_some();
+    let has_pvovf1 = reader.soa_biophys().is_some_and(|s| s.overflow().is_some());
 
     let raw_str = raw_where
         .map(str::trim)
@@ -252,7 +259,15 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     let optimized_where = format_filter_expr(&opt_plan.expr);
     let inferred_len_bounds = opt_plan.inferred_len_bounds.map(|iv| [iv.min(), iv.max()]);
 
-    let sort_plan = build_sort_plan(spec.page, &opt_plan.expr);
+    let sort_plan = build_sort_plan(
+        spec.page,
+        &opt_plan.expr,
+        SortExplainCaps {
+            has_soa_biophys,
+            has_pvovf1,
+            allow_or_top_k_pushdown: true,
+        },
+    );
 
     if opt_plan.short_circuited_empty || matches!(opt_plan.expr, FilterExpr::Empty) {
         return QueryExplainPlanDto {
@@ -277,7 +292,8 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     }
 
     let (top_level_strategy, fused_and, or_branches) =
-        classify_top_level_plan(svc, &opt_plan.expr, num_seqs, p3d_num_chains);
+        classify_top_level_plan(svc, &opt_plan.expr, raw_num_seqs, p3d_num_chains);
+    let short_circuited_empty = fused_and.as_ref().is_some_and(|f| f.is_contradictory);
 
     QueryExplainPlanDto {
         vault: vault_label.map(str::to_owned),
@@ -286,7 +302,7 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
         p3d_num_chains,
         raw_where: raw_str,
         optimized_where,
-        short_circuited_empty: false,
+        short_circuited_empty,
         applied_rewrites: opt_plan.applied_rewrites,
         inferred_len_bounds,
         top_level_strategy,
@@ -300,6 +316,177 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     }
 }
 
+/// Builds a dedicated zero-scan chain-space [`QueryExplainPlanDto`] for `FROM structures`
+/// (`INV-EXPLAIN-ZERO-SCAN`, `INV-EXPLAIN-FIDELITY-ZERO-SCAN-3`).
+///
+/// Evaluates selectivity strictly against `p3d.column_stats()` and `cofactor_sub_arena` without
+/// fabricating `.pvault` `FusedAndPlan` / `companion_p1d` false-zero hints for relational
+/// predicates bridged via `relational_services`.
+#[must_use]
+pub fn build_p3d_chain_explain_plan(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    spec: &MetadataFilterSpec,
+    raw_where: Option<&str>,
+) -> QueryExplainPlanDto {
+    let p3d_view = p3d.index_view();
+    let p3d_num_chains = p3d_view.header().num_chains;
+    let p1d_reader = p3d.companion_p1d();
+    let has_soa_biophys = p1d_reader.soa_biophys().is_some();
+    let has_pvovf1 = p1d_reader
+        .soa_biophys()
+        .is_some_and(|s| s.overflow().is_some());
+
+    let raw_str = raw_where
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| format_filter_expr(&spec.expr), str::to_owned);
+
+    let opt_plan = optimize_filter_expr(&spec.expr);
+    let optimized_where = format_filter_expr(&opt_plan.expr);
+    let inferred_len_bounds = opt_plan.inferred_len_bounds.map(|iv| [iv.min(), iv.max()]);
+    let sort_plan = build_sort_plan(
+        spec.page,
+        &opt_plan.expr,
+        SortExplainCaps {
+            has_soa_biophys,
+            has_pvovf1,
+            allow_or_top_k_pushdown: false,
+        },
+    );
+
+    if opt_plan.short_circuited_empty
+        || p3d_num_chains == 0
+        || expr_contradicts_p3d_chain_universe(&opt_plan.expr)
+    {
+        return QueryExplainPlanDto {
+            vault: Some("structures".to_owned()),
+            num_seqs: p3d_num_chains,
+            num_clusters: 0,
+            p3d_num_chains,
+            raw_where: raw_str,
+            optimized_where,
+            short_circuited_empty: true,
+            applied_rewrites: opt_plan.applied_rewrites,
+            inferred_len_bounds,
+            top_level_strategy: ExplainTopLevelStrategy::Empty,
+            fused_and: None,
+            or_branches: Vec::new(),
+            sort_plan,
+            federated_vaults: Vec::new(),
+            truncated: false,
+            total_or_branches: None,
+            total_federated_vaults: None,
+        };
+    }
+
+    let (top_level_strategy, or_branches) = match &opt_plan.expr {
+        FilterExpr::All => (ExplainTopLevelStrategy::AllUniverse, Vec::new()),
+        FilterExpr::Or(branches) => {
+            let p3d_soa = p3d_view.soa_3d();
+            let cofactor_view = p3d_soa.cofactor_sub_arena();
+            let p3d_stats = p3d.column_stats();
+            let branch_dtos = branches
+                .iter()
+                .map(|b| ExplainOrBranchDto {
+                    expr: format_filter_expr(b),
+                    max_cost_tier: format!("{:?}", b.max_cost_tier()),
+                    contains_prosite_motif: b.contains_prosite_motif(),
+                    est_survival_permille: estimate_p3d_chain_branch_permille(
+                        b,
+                        p3d_stats,
+                        Some(cofactor_view),
+                        p3d_num_chains,
+                    ),
+                })
+                .collect();
+            (ExplainTopLevelStrategy::OrDisjunction, branch_dtos)
+        }
+        _ => (ExplainTopLevelStrategy::P3dChainUniverse, Vec::new()),
+    };
+
+    QueryExplainPlanDto {
+        vault: Some("structures".to_owned()),
+        num_seqs: p3d_num_chains,
+        num_clusters: 0,
+        p3d_num_chains,
+        raw_where: raw_str,
+        optimized_where,
+        short_circuited_empty: false,
+        applied_rewrites: opt_plan.applied_rewrites,
+        inferred_len_bounds,
+        top_level_strategy,
+        fused_and: None,
+        or_branches,
+        sort_plan,
+        federated_vaults: Vec::new(),
+        truncated: false,
+        total_or_branches: None,
+        total_federated_vaults: None,
+    }
+}
+
+fn expr_contradicts_p3d_chain_universe(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Empty
+        | FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble)) => true,
+        FilterExpr::Not(inner) => matches!(
+            inner.as_ref(),
+            FilterExpr::All
+                | FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+        ),
+        FilterExpr::And(children) => children.iter().any(expr_contradicts_p3d_chain_universe),
+        FilterExpr::Chain(inner) | FilterExpr::Protein(inner) => {
+            expr_contradicts_p3d_chain_universe(inner)
+        }
+        _ => false,
+    }
+}
+
+fn estimate_p3d_chain_branch_permille(
+    expr: &FilterExpr,
+    p3d_stats: &pvault_core::column_stats::P3dColumnStats,
+    cofactor_view: Option<pvault_core::types::CofactorSubArenaView<'_>>,
+    p3d_num_chains: u64,
+) -> u16 {
+    if expr_contradicts_p3d_chain_universe(expr) {
+        return 0;
+    }
+    if matches!(expr, FilterExpr::All) {
+        return 1_000;
+    }
+    let mut p3d_preds: Vec<&FieldPredicate> = Vec::new();
+    collect_positive_p3d_preds_for_explain(expr, &mut p3d_preds);
+    if p3d_preds.is_empty() {
+        return 500;
+    }
+    let split = P3dPredicateSplit::from_slice(&p3d_preds, Some(p3d_stats));
+    split
+        .estimate_survival(Some(p3d_stats), cofactor_view, p3d_num_chains)
+        .est_total_survival_permille
+}
+
+fn collect_positive_p3d_preds_for_explain<'a>(
+    expr: &'a FilterExpr,
+    out: &mut Vec<&'a FieldPredicate>,
+) {
+    match expr {
+        FilterExpr::Pred(
+            p @ (FieldPredicate::Structure3d { .. }
+            | FieldPredicate::StructureSource { .. }
+            | FieldPredicate::StructureLicense { .. }
+            | FieldPredicate::StructureCofactor { .. }
+            | FieldPredicate::Structure3diMotif { .. }),
+        ) => out.push(p),
+        FilterExpr::And(children) => {
+            for c in children {
+                collect_positive_p3d_preds_for_explain(c, out);
+            }
+        }
+        FilterExpr::Chain(inner) => collect_positive_p3d_preds_for_explain(inner, out),
+        _ => {}
+    }
+}
+
 fn classify_top_level_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     svc: &E,
     expr: &FilterExpr,
@@ -310,7 +497,7 @@ fn classify_top_level_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     Option<ExplainFusedAndDto>,
     Vec<ExplainOrBranchDto>,
 ) {
-    if expr.is_centroid_subset() {
+    if matches!(expr, FilterExpr::Pred(FieldPredicate::IsCentroid(true))) {
         return (ExplainTopLevelStrategy::CentroidSubset, None, Vec::new());
     }
     if matches!(expr, FilterExpr::All) {
@@ -422,17 +609,22 @@ fn build_fused_and_explain<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     let priors = super::eval::vault_shape_priors(&view);
     let universe_seqs = eval.effective_universe_seqs(num_seqs);
     let advisor = eval.tier0_advisor_with_join(&view, svc.prebuilt_p3d_join_bitmaps());
+    let flat_conjuncts = flat.clone();
     let plan = FusedAndPlan::from_flat_conjuncts_with_context(flat, Some(stats), Some(advisor));
     let (p3d_sched, has_large_p3d) =
         eval.choose_p3d_pass_schedule_for_explain(&plan, svc.universe_mask());
-    let p3d_schedule = if plan.p3d_preds.is_empty() {
-        ExplainP3dSchedule::None
-    } else {
+    let has_any_p3d_work = !plan.p3d_preds.is_empty()
+        || plan.has_3d_with_ensemble
+        || !plan.constellation_preds.is_empty()
+        || !plan.tier3b_other_exprs.is_empty();
+    let p3d_schedule = if has_any_p3d_work {
         match p3d_sched {
             P3dPassSchedule::StandardPass3B => ExplainP3dSchedule::StandardPass3B,
             P3dPassSchedule::HoistBeforePass12 => ExplainP3dSchedule::HoistBeforePass12,
             P3dPassSchedule::SeedAccInPass0ThenDefer => ExplainP3dSchedule::SeedAccInPass0ThenDefer,
         }
+    } else {
+        ExplainP3dSchedule::None
     };
     let role_filter = plan.role_filter.map(|r| match r {
         CentroidRoleFilter::CentroidOnly => ExplainRoleFilter::CentroidOnly,
@@ -445,7 +637,14 @@ fn build_fused_and_explain<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
         ClusterBoundsStatus::Contradictory => ExplainClusterBoundsStatus::Contradictory,
     });
 
-    let pass12_mode = if svc.universe_mask().is_none() && plan.is_pure_centroid_motif_scan() {
+    // Matches `DslEval::eval_fused_and_inner` (`running.is_none() && candidates.is_none() && is_pure_centroid_motif_scan()`):
+    // when `is_pure_centroid_motif_scan()` is true, Pass 0 only populates `running` if `tier0_exprs` is non-empty
+    // or `has_3d_with_ensemble` seeds Pass 0.
+    let pass12_mode = if svc.universe_mask().is_none()
+        && plan.tier0_exprs.is_empty()
+        && !plan.has_3d_with_ensemble
+        && plan.is_pure_centroid_motif_scan()
+    {
         ExplainPass12Mode::SkippedForCentroidMotif
     } else if plan.can_fuse_exact_biophys_with_pass1_or_pass2(has_large_p3d) {
         ExplainPass12Mode::PipelinedWithExactBiophys
@@ -483,7 +682,7 @@ fn build_fused_and_explain<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
             Some(p3d_est.est_survivor_chains),
         )
     };
-    let passes = populate_fused_passes(&plan, stats, Some(advisor));
+    let passes = populate_fused_passes(&plan, &flat_conjuncts, stats, Some(advisor));
 
     ExplainFusedAndDto {
         is_contradictory: plan.is_contradictory(),
@@ -533,8 +732,105 @@ fn collect_explain_biophys_1d_preds(
     out
 }
 
+fn resolve_motif_raw_pattern<'a>(
+    flat: &[&'a FilterExpr],
+    pat: &crate::prosite::PrositePattern,
+) -> Option<&'a str> {
+    for expr in flat {
+        if let FilterExpr::Pred(FieldPredicate::PrositeMotif { raw, pattern, .. }) = expr
+            && std::ptr::eq(pattern.as_ref(), pat)
+        {
+            return Some(raw.as_str());
+        }
+    }
+    None
+}
+
+fn resolve_constellation_raw<'a>(
+    flat: &[&'a FilterExpr],
+    spec: &pvault_3d::ConstellationSpec,
+) -> Option<&'a str> {
+    for expr in flat {
+        if let FilterExpr::Pred(FieldPredicate::StructureConstellation {
+            raw,
+            spec: pred_spec,
+            ..
+        }) = expr
+            && std::ptr::eq(pred_spec.as_ref(), spec)
+        {
+            return Some(raw.as_str());
+        }
+    }
+    None
+}
+
+fn append_residual_pass3a_preds(
+    plan: &FusedAndPlan<'_>,
+    flat: &[&FilterExpr],
+    out: &mut Vec<String>,
+) {
+    for np in &plan.tm_helices_preds {
+        out.push(format_numeric_pred("tm_helices", np));
+    }
+    for np in &plan.coiled_coils_preds {
+        out.push(format_numeric_pred("coiled_coils", np));
+    }
+    for np in &plan.longest_idr_preds {
+        out.push(format_numeric_pred("longest_idr", np));
+    }
+    for entry in &plan.overflow_entries {
+        let tag = if plan.vault_caps.has_pvovf1 {
+            "pvovf1"
+        } else {
+            "overflow"
+        };
+        match &entry.kind {
+            OverflowPredKind::Biophys { metric, pred, .. } => {
+                out.push(format!(
+                    "{tag}({})",
+                    format_numeric_pred(&format!("{metric:?}"), pred)
+                ));
+            }
+            OverflowPredKind::TmHelices(np) if plan.vault_caps.has_pvovf1 => {
+                out.push(format!("{tag}({})", format_numeric_pred("tm_helices", np)));
+            }
+            OverflowPredKind::CoiledCoils(np) if plan.vault_caps.has_pvovf1 => {
+                out.push(format!(
+                    "{tag}({})",
+                    format_numeric_pred("coiled_coils", np)
+                ));
+            }
+            OverflowPredKind::LongestIdr(np) if plan.vault_caps.has_pvovf1 => {
+                out.push(format!("{tag}({})", format_numeric_pred("longest_idr", np)));
+            }
+            OverflowPredKind::TmHelices(_)
+            | OverflowPredKind::CoiledCoils(_)
+            | OverflowPredKind::LongestIdr(_) => {}
+        }
+    }
+    for (pat, pol) in &plan.exact_motif_preds {
+        let op = if matches!(pol, PredicatePolarity::Negated) {
+            "!="
+        } else {
+            "="
+        };
+        if let Some(raw) = resolve_motif_raw_pattern(flat, pat) {
+            out.push(format!("motif {op} '{raw}'"));
+        } else {
+            out.push(format!("motif {op} <{} branch(es)>", pat.branches().len()));
+        }
+    }
+    for tp in &plan.terminal_biophys_preds {
+        out.push(format!("{:?}({})", tp.metric, tp.window_len));
+    }
+    for e in &plan.tier3a_other_exprs {
+        out.push(format_filter_expr(e));
+    }
+}
+
 fn populate_fused_passes(
     plan: &FusedAndPlan<'_>,
+    flat: &[&FilterExpr],
     stats: &pvault_core::column_stats::VaultColumnStats,
     advisor: Option<Tier0IndexAdvisor<'_>>,
 ) -> ExplainPassesDto {
@@ -600,25 +896,63 @@ fn populate_fused_passes(
         passes.pass2_seq_dir.push(format_filter_expr(e));
     }
 
-    for (pat, pol) in &plan.exact_motif_preds {
+    append_residual_pass3a_preds(plan, flat, &mut passes.pass3a_motifs_and_terminal);
+
+    if plan.has_3d_with_ensemble {
+        passes.pass3b_p3d.push("has_3d = true".to_owned());
+    }
+    for (spec, pol) in &plan.constellation_preds {
         let op = if matches!(pol, PredicatePolarity::Negated) {
             "!="
         } else {
             "="
         };
-        passes
-            .pass3a_motifs_and_terminal
-            .push(format!("motif {op} '{pat:?}'"));
+        if let Some(raw) = resolve_constellation_raw(flat, spec) {
+            passes.pass3b_p3d.push(format!("triad {op} '{raw}'"));
+        } else {
+            passes.pass3b_p3d.push(format!(
+                "triad {op} <{} constraint(s)>",
+                spec.constraints().len()
+            ));
+        }
     }
-    for tp in &plan.terminal_biophys_preds {
-        passes
-            .pass3a_motifs_and_terminal
-            .push(format!("{:?}({})", tp.metric, tp.window_len));
+    for e in &plan.tier3b_other_exprs {
+        passes.pass3b_p3d.push(format_filter_expr(e));
     }
     passes
 }
 
-fn build_sort_plan(page: FilterPageRequest, opt_expr: &FilterExpr) -> Option<ExplainSortPlanDto> {
+#[derive(Copy, Clone)]
+struct SortExplainCaps {
+    has_soa_biophys: bool,
+    has_pvovf1: bool,
+    allow_or_top_k_pushdown: bool,
+}
+
+#[inline]
+const fn is_overflow_capped_sort(sort: FilterSortOrder) -> bool {
+    matches!(
+        sort,
+        FilterSortOrder::CysCountAsc
+            | FilterSortOrder::CysCountDesc
+            | FilterSortOrder::LongestIdrAsc
+            | FilterSortOrder::LongestIdrDesc
+            | FilterSortOrder::A280Asc
+            | FilterSortOrder::A280Desc
+            | FilterSortOrder::ChargeAsc
+            | FilterSortOrder::ChargeDesc
+            | FilterSortOrder::TmHelicesAsc
+            | FilterSortOrder::TmHelicesDesc
+            | FilterSortOrder::CoiledCoilsAsc
+            | FilterSortOrder::CoiledCoilsDesc
+    )
+}
+
+fn build_sort_plan(
+    page: FilterPageRequest,
+    opt_expr: &FilterExpr,
+    caps: SortExplainCaps,
+) -> Option<ExplainSortPlanDto> {
     let sort_chain = page.effective_sort_chain();
     let primary = sort_chain.primary();
     if primary == FilterSortOrder::SeqIdAsc && sort_chain.len() <= 1 {
@@ -630,14 +964,19 @@ fn build_sort_plan(page: FilterPageRequest, opt_expr: &FilterExpr) -> Option<Exp
         format!("raw_u8[{}..={}]", bounds.min_raw_u8, bounds.max_raw_u8)
     });
     let window = page.offset.saturating_add(u64::from(page.limit));
-    let or_top_k_pushdown_eligible = matches!(opt_expr, FilterExpr::Or(_))
+    let legacy_capped_bypass = is_overflow_capped_sort(primary) && !caps.has_pvovf1;
+    let or_top_k_pushdown_eligible = caps.allow_or_top_k_pushdown
+        && page.histograms == FilterHistogramPolicy::SkipHistograms
+        && caps.has_soa_biophys
+        && !legacy_capped_bypass
+        && matches!(opt_expr, FilterExpr::Or(_))
         && sort_chain.len() <= 1
         && col_opt.is_some()
         && page.limit > 0
         && window <= MAX_SORT_WINDOW;
     Some(ExplainSortPlanDto {
         sort_chain: sort_chain.format_wire(),
-        uses_stratified_hist256: col_opt.is_some(),
+        uses_stratified_hist256: caps.has_soa_biophys && col_opt.is_some(),
         or_top_k_pushdown_eligible,
         tightened_sort_bounds,
     })
@@ -911,4 +1250,287 @@ fn format_tier0_field_pred(pred: &FieldPredicate) -> Option<String> {
         _ => return None,
     };
     Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::{
+        QueryStatementExecOptions, QueryStatementOutcome, VaultCatalog, VaultService,
+        federated_explain_filter_metadata,
+    };
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, Residue, StructureSource, TaxId,
+    };
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use pvault_test_utils::create_small_test_vault;
+    use roaring::RoaringBitmap;
+    use std::sync::Arc;
+
+    fn build_tiny_test_p3d(
+        dir: &std::path::Path,
+    ) -> anyhow::Result<Arc<StructureVaultReader<LocalP3dMmapStorage>>> {
+        let p3d_path = dir.join("structures.p3d");
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir);
+        let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+        let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+        let state0_frame =
+            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+        writer.add_chain(P3dChainInput {
+            accession: "P_PRED_HI".to_owned(),
+            secondary_accession: None,
+            description: "High pLDDT predicted chain".to_owned(),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(0, 20).expect("span"),
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 94,
+            col1_worst_quality_q: 88,
+            residues: residues.clone(),
+            states_3di: states_3di.clone(),
+            state0_frame: state0_frame.clone(),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+        writer.add_chain(P3dChainInput {
+            accession: "P_EXP_180".to_owned(),
+            secondary_accession: None,
+            description: "1.8 A experimental chain".to_owned(),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(0, 20).expect("span"),
+            resolution: ExperimentalResolution::from_angstroms(1.8),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 32,
+            col1_worst_quality_q: 40,
+            residues,
+            states_3di,
+            state0_frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+        writer.finish(&p3d_path)?;
+        Ok(Arc::new(StructureVaultReader::open_path(&p3d_path)?))
+    }
+
+    #[test]
+    fn test_explain_motif_concise_and_pass12_mode_and_hidden_buckets() -> anyhow::Result<()> {
+        let (tmp, reader) = create_small_test_vault("pvault_explain_fixes")?;
+        let p3d = build_tiny_test_p3d(tmp.path())?;
+        let svc = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+
+        // 1. Motif in FusedAndPlan uses concise raw string (never ShiftOrAutomaton Debug dump)
+        let motif_spec =
+            MetadataFilterSpec::parse_where(Some("motif = 'H-R-D-L-K-x-x-N' AND len >= 5"))?;
+        let motif_plan = svc.explain_filter_metadata(&motif_spec, Some("test"), None);
+        let fused = motif_plan.fused_and.as_ref().expect("fused_and");
+        assert!(
+            fused
+                .passes
+                .pass3a_motifs_and_terminal
+                .iter()
+                .any(|s| s == "motif = 'H-R-D-L-K-x-x-N'"),
+            "Expected concise motif string, got {:?}",
+            fused.passes.pass3a_motifs_and_terminal
+        );
+        let dbg_str = format!("{motif_plan:?}");
+        assert!(!dbg_str.contains("ShiftOrAutomaton"));
+        assert!(!dbg_str.contains("PrositePattern"));
+        assert!(!dbg_str.contains("masks:"));
+
+        // 2. SkippedForCentroidMotif only when Pass 0 does not populate `running`
+        let pure_cm_spec =
+            MetadataFilterSpec::parse_where(Some("is_centroid = true AND motif = 'A-C-D'"))?;
+        let pure_cm = svc.explain_filter_metadata(&pure_cm_spec, Some("test"), None);
+        assert_eq!(
+            pure_cm.fused_and.as_ref().map(|f| f.pass12_mode),
+            Some(ExplainPass12Mode::SkippedForCentroidMotif)
+        );
+        let tier0_cm_spec = MetadataFilterSpec::parse_where(Some(
+            "tax_id = 9606 AND is_centroid = true AND motif = 'A-C-D'",
+        ))?;
+        let tier0_cm = svc.explain_filter_metadata(&tier0_cm_spec, Some("test"), None);
+        assert_ne!(
+            tier0_cm.fused_and.as_ref().map(|f| f.pass12_mode),
+            Some(ExplainPass12Mode::SkippedForCentroidMotif)
+        );
+
+        // 3. All 6 previously hidden predicate buckets appear in fused_and.passes
+        let buckets_spec = MetadataFilterSpec::parse_where(Some(
+            "has_3d = true AND triad = 'S-H:2.5..5.5, H-D:2.5..5.0' AND chain(plddt >= 80.0 AND resolution <= 2.0) AND (gravy < 0.0 OR pi >= 7.0) AND tm_helices = 16 AND coiled_coils = 8 AND longest_idr = 300",
+        ))?;
+        let buckets_plan = svc.explain_filter_metadata(&buckets_spec, Some("test"), None);
+        let passes = &buckets_plan.fused_and.as_ref().expect("fused_and").passes;
+        assert!(passes.pass3b_p3d.iter().any(|s| s == "has_3d = true"));
+        assert!(passes.pass3b_p3d.iter().any(|s| s.starts_with("triad = '")));
+        assert!(passes.pass3b_p3d.iter().any(|s| s.starts_with("chain(")));
+        assert!(
+            passes
+                .pass3a_motifs_and_terminal
+                .iter()
+                .any(|s| s.contains("tm_helices"))
+        );
+        assert!(
+            passes
+                .pass3a_motifs_and_terminal
+                .iter()
+                .any(|s| s.contains("coiled_coils"))
+        );
+        assert!(
+            passes
+                .pass3a_motifs_and_terminal
+                .iter()
+                .any(|s| s.contains("longest_idr"))
+        );
+        assert!(
+            passes
+                .pass3a_motifs_and_terminal
+                .iter()
+                .any(|s| s.contains("OR"))
+        );
+
+        // 4. Virtual-tier universe_mask reports effective_universe_seqs for num_seqs
+        let mut tier_mask = RoaringBitmap::new();
+        tier_mask.insert(0);
+        let mut masked_svc = svc;
+        masked_svc.universe_mask_len = Some(tier_mask.len());
+        masked_svc.universe_mask = Some(Arc::new(tier_mask));
+        let masked_plan = masked_svc.explain_filter_metadata(
+            &MetadataFilterSpec::parse_where(Some("len >= 1"))?,
+            Some("pfam_a_seed"),
+            None,
+        );
+        assert_eq!(masked_plan.num_seqs, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_explain_or_topk_federated_p3d_and_query_statement() -> anyhow::Result<()> {
+        let (tmp, reader) = create_small_test_vault("pvault_explain_fed_qstmt")?;
+        let p3d = build_tiny_test_p3d(tmp.path())?;
+        let svc = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+
+        // 5. or_top_k_pushdown_eligible honors IncludeHistograms (false) vs SkipHistograms (true)
+        let or_expr =
+            FilterExpr::parse("(gravy >= 0.5 AND cys = 0) OR (gravy <= -0.5 AND len >= 5)")?;
+        let summary_page = FilterPageRequest::new(0, 10, FilterSortOrder::GravyDesc)
+            .with_histograms(FilterHistogramPolicy::IncludeHistograms);
+        let no_summary_page = summary_page.with_histograms(FilterHistogramPolicy::SkipHistograms);
+        let summary_plan = svc.explain_filter_metadata(
+            &MetadataFilterSpec::new(or_expr.clone()).with_page(summary_page),
+            Some("test"),
+            None,
+        );
+        let no_summary_plan = svc.explain_filter_metadata(
+            &MetadataFilterSpec::new(or_expr).with_page(no_summary_page),
+            Some("test"),
+            None,
+        );
+        assert_eq!(
+            summary_plan
+                .sort_plan
+                .as_ref()
+                .map(|s| s.or_top_k_pushdown_eligible),
+            Some(false)
+        );
+        assert_eq!(
+            no_summary_plan
+                .sort_plan
+                .as_ref()
+                .map(|s| s.or_top_k_pushdown_eligible),
+            Some(true)
+        );
+
+        // 6. Dedicated FROM structures EXPLAIN
+        let p3d_plan = build_p3d_chain_explain_plan(
+            &p3d,
+            &MetadataFilterSpec::parse_where(Some("plddt >= 80.0"))?
+                .with_page(FilterPageRequest::new(0, 10, FilterSortOrder::PlddtDesc)),
+            Some("plddt >= 80.0"),
+        );
+        assert_eq!(p3d_plan.vault.as_deref(), Some("structures"));
+        assert_eq!(p3d_plan.num_seqs, 2);
+        assert_eq!(p3d_plan.num_clusters, 0);
+        assert_eq!(
+            p3d_plan.top_level_strategy,
+            ExplainTopLevelStrategy::P3dChainUniverse
+        );
+        assert!(p3d_plan.fused_and.is_none());
+        assert_eq!(
+            p3d_plan
+                .sort_plan
+                .as_ref()
+                .map(|s| s.or_top_k_pushdown_eligible),
+            Some(false)
+        );
+
+        let p3d_empty = build_p3d_chain_explain_plan(
+            &p3d,
+            &MetadataFilterSpec::parse_where(Some("has_3d = false"))?,
+            Some("has_3d = false"),
+        );
+        assert!(p3d_empty.short_circuited_empty);
+        assert_eq!(p3d_empty.top_level_strategy, ExplainTopLevelStrategy::Empty);
+
+        // 7. Federated EXPLAIN omits Vault #0 fused_and and stays consistent when Vault #0 is empty
+        let empty_mask = Arc::new(RoaringBitmap::new());
+        let mut svc_v0 =
+            VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+        svc_v0.universe_mask_len = Some(0);
+        svc_v0.universe_mask = Some(empty_mask);
+        let svc_v1 = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+        let fed_services = vec![("v0", svc_v0), ("v1", svc_v1)];
+        let fed_plan = federated_explain_filter_metadata(
+            &fed_services,
+            Some("v0,v1"),
+            &MetadataFilterSpec::parse_where(Some("len >= 5 AND gravy < 5.0"))?
+                .with_page(no_summary_page),
+            Some("len >= 5 AND gravy < 5.0"),
+        )?;
+        assert!(fed_plan.fused_and.is_none());
+        assert_eq!(fed_plan.federated_vaults.len(), 2);
+        assert_eq!(fed_plan.p3d_num_chains, 2);
+        assert!(!fed_plan.short_circuited_empty);
+        assert_ne!(fed_plan.top_level_strategy, ExplainTopLevelStrategy::Empty);
+        Ok(())
+    }
+
+    #[test]
+    fn test_catalog_execute_query_statement_structures_and_union() -> anyhow::Result<()> {
+        let (tmp, reader) = create_small_test_vault("pvault_exec_qstmt")?;
+        let p3d = build_tiny_test_p3d(tmp.path())?;
+        let svc = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+
+        let mut catalog = VaultCatalog::new("v0", svc.clone());
+        catalog.insert_named_vault("v0", svc.clone());
+        catalog.insert_named_vault("v1", svc);
+        let out_struct = catalog.execute_query_statement(
+            "FROM structures WHERE source = 'wwpdb' ORDER BY resolution_asc LIMIT 5 SELECT accession, resolution",
+            QueryStatementExecOptions::default(),
+        )?;
+        let QueryStatementOutcome::Structures(rep) = out_struct else {
+            panic!("expected Structures outcome");
+        };
+        assert_eq!(rep.matched_chain_count, 1);
+        assert_eq!(rep.chains.len(), 1);
+        assert_eq!(rep.chains[0].accession, "P_EXP_180");
+        assert_eq!(
+            rep.selected_columns.as_deref(),
+            Some(&["accession".to_owned(), "resolution".to_owned()][..])
+        );
+
+        let out_union = catalog.execute_query_statement(
+            "FROM v0 UNION v1 WHERE len >= 1 ORDER BY len_desc LIMIT 3",
+            QueryStatementExecOptions::default(),
+        )?;
+        assert!(matches!(out_union, QueryStatementOutcome::Vaults(_)));
+
+        Ok(())
+    }
 }

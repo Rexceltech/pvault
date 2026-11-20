@@ -290,7 +290,16 @@ fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'sta
         }
     }
 
-    if let Some(chains) = obj.get("chains").and_then(Value::as_array) {
+    let is_paginated_structures = obj.contains_key("matched_chain_count");
+    if is_paginated_structures
+        && let Some(arr_len) = obj.get("chains").and_then(Value::as_array).map(Vec::len)
+        && arr_len > best_len
+    {
+        best_len = arr_len;
+        best_target = Some(TrimmableArrayTarget::TopLevel("chains"));
+    }
+
+    if !is_paginated_structures && let Some(chains) = obj.get("chains").and_then(Value::as_array) {
         for (idx, chain_val) in chains.iter().enumerate() {
             for &child_key in CHAIN_ELEMENT_TRIMMABLE_ARRAYS {
                 if let Some(arr_len) = chain_val
@@ -311,7 +320,7 @@ fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'sta
 
     match best_target? {
         TrimmableArrayTarget::TopLevel(key) => {
-            if key == "chains" && !obj.contains_key("chain_count") {
+            if key == "chains" && !is_paginated_structures && !obj.contains_key("chain_count") {
                 let n = obj
                     .get("chains")
                     .and_then(Value::as_array)
@@ -361,7 +370,9 @@ fn stamp_paging_continuation(
         return;
     };
     obj.insert("preview_truncated".to_owned(), Value::Bool(true));
-    if trimmed_key == "records" {
+    if trimmed_key == "records"
+        || (trimmed_key == "chains" && obj.contains_key("matched_chain_count"))
+    {
         insert_paging_window_fields(obj, remaining_len, base_offset);
     } else if matches!(trimmed_key, "top_hits" | "matches" | "domains") {
         obj.insert("returned_count".to_owned(), json!(remaining_len));
@@ -565,5 +576,66 @@ mod tests {
                 "0-ULP f32 round-trip violated for {key}"
             );
         }
+    }
+
+    #[test]
+    fn stage_b2_discriminates_paginated_structures_chains_from_construct_audit_chains() {
+        // 1. Paginated FROM structures payload (`matched_chain_count` present) trims `chains`
+        //    progressively and stamps paging continuation fields without spurious `chain_count`.
+        let big_desc = "X".repeat(1_600);
+        let chains: Vec<Value> = (0..16u32)
+            .map(|i| json!({ "chain_id": i, "accession": format!("1ABC_{i}"), "description": big_desc }))
+            .collect();
+        let struct_payload = json!({
+            "kind": "structures",
+            "target": "structures",
+            "query": "FROM structures LIMIT 16",
+            "handle_id": Value::Null,
+            "matched_chain_count": 500,
+            "offset": 10,
+            "limit": 16,
+            "returned_count": 16,
+            "sort": "seq_id_asc",
+            "has_more": true,
+            "chains": chains,
+        });
+        let raw_frame = fit_tool_call_response(json!(7), struct_payload).expect("fit structures");
+        assert!(raw_frame.len() < MAX_MCP_RESPONSE_BYTES);
+        let frame: Value = serde_json::from_str(&raw_frame).expect("parse frame");
+        let text = frame["result"]["content"][0]["text"]
+            .as_str()
+            .expect("content text");
+        let inner: Value = serde_json::from_str(text).expect("parse inner payload");
+        assert_eq!(inner["matched_chain_count"].as_u64(), Some(500));
+        let rem = inner["chains"].as_array().expect("chains array").len();
+        assert!(rem > 0 && rem < 16, "expected partial tail-trim, got {rem}");
+        assert_eq!(inner["returned_count"].as_u64(), Some(rem as u64));
+        assert_eq!(inner["has_more"].as_bool(), Some(true));
+        assert_eq!(inner["next_offset"].as_u64(), Some(10 + rem as u64));
+        assert!(inner.get("chain_count").is_none());
+
+        // 2. Construct Audit payload (`matched_chain_count` absent) preserves INV-AUDIT-PARITY-3:
+        //    trims CHAIN_ELEMENT_TRIMMABLE_ARRAYS before dropping chains, retains >= 1 chain,
+        //    and emits zero pagination fields.
+        let violations: Vec<Value> = (0..40u32)
+            .map(|i| json!({ "code": format!("V{i}"), "detail": "Y".repeat(320) }))
+            .collect();
+        let audit_payload = json!({
+            "status": "WARN",
+            "chains": [
+                { "chain_id": 1, "violations": violations.clone() },
+                { "chain_id": 2, "violations": violations }
+            ]
+        });
+        let audit_frame = fit_tool_call_response(json!(8), audit_payload).expect("fit audit");
+        assert!(audit_frame.len() < MAX_MCP_RESPONSE_BYTES);
+        let audit_json: Value = serde_json::from_str(&audit_frame).expect("parse audit frame");
+        let audit_text = audit_json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("audit text");
+        let audit_inner: Value = serde_json::from_str(audit_text).expect("parse audit inner");
+        assert_eq!(audit_inner["chains"].as_array().map(Vec::len), Some(2));
+        assert!(audit_inner.get("returned_count").is_none());
+        assert!(audit_inner.get("next_offset").is_none());
     }
 }

@@ -1028,6 +1028,79 @@ impl<S: VaultStorage> VaultCatalog<S> {
         anyhow::bail!("Unknown vault '{effective}'")
     }
 
+    /// Returns the first attached `.p3d` structure vault across the default and named services.
+    #[must_use]
+    pub fn find_structure_vault(
+        &self,
+    ) -> Option<
+        Arc<pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>>,
+    > {
+        if let Some(p3d) = self.default_service.structure_vault() {
+            return Some(Arc::clone(p3d));
+        }
+        self.named_vaults
+            .values()
+            .find_map(|svc| svc.structure_vault().map(Arc::clone))
+    }
+
+    /// Resolves the `FROM <v1> [UNION <v2> ...]` vault target list into a deduplicated [`VaultGroup<S>`].
+    pub fn resolve_query_vault_targets(
+        &self,
+        vault_names: &[String],
+    ) -> anyhow::Result<ResolvedVaultTargets<S>> {
+        if vault_names.is_empty() {
+            return self.resolve_targets(None);
+        }
+        if vault_names.len() == 1 {
+            return self.resolve_targets(Some(&vault_names[0]));
+        }
+        let siblings = self.all_query_resolution_services();
+        let mut out: Vec<(String, VaultService<S>)> = Vec::with_capacity(vault_names.len());
+        let mut label_parts: Vec<String> = Vec::with_capacity(vault_names.len());
+        for raw_name in vault_names {
+            let resolved = self.resolve_targets(Some(raw_name))?;
+            label_parts.push(resolved.target_label);
+            for (vname, svc) in resolved.targets {
+                if !out.iter().any(|(existing, _)| existing == &vname) {
+                    if out.len() >= MAX_FEDERATED_VAULTS {
+                        anyhow::bail!(
+                            "FROM UNION target list exceeds MAX_FEDERATED_VAULTS ({MAX_FEDERATED_VAULTS})"
+                        );
+                    }
+                    out.push((vname, svc));
+                }
+            }
+        }
+        Ok(ResolvedVaultTargets::new(label_parts.join(","), out)
+            .with_query_resolution_siblings(siblings))
+    }
+
+    /// Executes a declarative [`crate::dsl::QueryStatement`] (`FROM ... [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [SELECT ...]`)
+    /// against this catalog (`INV-QUERY-STATEMENT-4SURFACE-4`).
+    pub fn execute_query_statement(
+        &self,
+        raw_stmt: &str,
+        opts: super::QueryStatementExecOptions,
+    ) -> anyhow::Result<super::QueryStatementOutcome> {
+        let stmt = crate::dsl::QueryStatement::parse(raw_stmt)?;
+        match &stmt.from {
+            crate::dsl::QueryFromTarget::Structures => {
+                let Some(p3d) = self.find_structure_vault() else {
+                    anyhow::bail!(
+                        "FROM structures requires an attached .p3d structure vault (pass --p3d or mount structures.p3d)"
+                    );
+                };
+                let all_svcs = self.all_query_resolution_services();
+                let svc_refs: Vec<&VaultService<S>> = all_svcs.iter().collect();
+                super::execute_structures_query_statement(&p3d, &svc_refs, &stmt, raw_stmt, opts)
+            }
+            crate::dsl::QueryFromTarget::Vaults(names) => {
+                let group = self.resolve_query_vault_targets(names)?;
+                super::execute_vault_group_query_statement(&group, &stmt, raw_stmt, opts)
+            }
+        }
+    }
+
     /// Resolves a concrete key in a `BTreeMap<String, V>` matching either `raw` or `"{raw}.pvault"`.
     #[must_use]
     pub fn resolve_concrete_key_in_map<'a, V>(

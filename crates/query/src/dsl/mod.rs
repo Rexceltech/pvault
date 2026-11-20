@@ -28,7 +28,7 @@ pub use explain::{
     ExplainBiophysPredDto, ExplainClusterBoundsStatus, ExplainFusedAndDto, ExplainOrBranchDto,
     ExplainP3dSchedule, ExplainPass12Mode, ExplainPassesDto, ExplainRoleFilter, ExplainSortPlanDto,
     ExplainTier0ExprDto, ExplainTier0SubCost, ExplainTopLevelStrategy, QueryExplainPlanDto,
-    format_filter_expr,
+    build_p3d_chain_explain_plan, format_filter_expr,
 };
 pub use optimizer::{
     OptimizedFilterPlan, optimize_filter_expr, optimize_filter_expr_with_curated_sp,

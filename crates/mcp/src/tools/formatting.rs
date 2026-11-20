@@ -12,7 +12,7 @@ use pvault_query::dsl::{
 };
 use pvault_query::prosite::PrositePattern;
 use pvault_query::service::{
-    HomologClusterHitDto, MetadataFilterSummaryDto, P3dStructuralSearchHitDto, PrositeSampleHitDto,
+    HomologClusterHitDto, MetadataFilterSummaryDto, P3dStructuralSearchHitDto,
     SequenceLookupRecordDto, VaultOverviewDto,
 };
 use pvault_storage::backend::VaultStorage;
@@ -84,6 +84,17 @@ pub(super) fn extract_positive_prosite_patterns<'a>(
     }
 }
 
+fn flatten_top_level_and<'a>(expr: &'a FilterExpr, out: &mut Vec<&'a FilterExpr>) {
+    match expr {
+        FilterExpr::And(children) => {
+            for c in children {
+                flatten_top_level_and(c, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
 pub(super) fn extract_standalone_prosite_query(expr: &FilterExpr) -> Option<(&str, FilterExpr)> {
     match expr {
         FilterExpr::Pred(FieldPredicate::PrositeMotif {
@@ -91,10 +102,12 @@ pub(super) fn extract_standalone_prosite_query(expr: &FilterExpr) -> Option<(&st
             polarity: PredicatePolarity::Positive,
             ..
         }) => Some((raw.as_str(), FilterExpr::All)),
-        FilterExpr::And(children) => {
+        FilterExpr::And(_) => {
+            let mut flat = Vec::new();
+            flatten_top_level_and(expr, &mut flat);
             let mut found_raw: Option<&str> = None;
-            let mut rest = Vec::with_capacity(children.len());
-            for c in children {
+            let mut rest = Vec::with_capacity(flat.len());
+            for c in flat {
                 if found_raw.is_none()
                     && let FilterExpr::Pred(FieldPredicate::PrositeMotif {
                         raw,
@@ -117,6 +130,134 @@ pub(super) fn extract_standalone_prosite_query(expr: &FilterExpr) -> Option<(&st
         }
         _ => None,
     }
+}
+
+const MAX_INLINE_CHAIN_COFACTORS: usize = 8;
+const MAX_INLINE_CHAIN_DESC_BYTES: usize = 160;
+
+fn select_requests_column(select: &pvault_query::dsl::QuerySelectSpec, names: &[&str]) -> bool {
+    match select {
+        pvault_query::dsl::QuerySelectSpec::All => false,
+        pvault_query::dsl::QuerySelectSpec::Columns(cols) => {
+            cols.iter().any(|c| names.contains(&c.as_str()))
+        }
+    }
+}
+
+const BIOPHYS_SELECT_COLUMNS: &[&str] = &[
+    "biophysics",
+    "pi",
+    "charge",
+    "gravy",
+    "cys",
+    "cys_pct",
+    "aromatic_pct",
+    "trp_tyr",
+    "seq_entropy",
+    "mw",
+    "aliphatic_index",
+    "pro",
+    "pro_pct",
+    "a280",
+    "fcr",
+    "max_hydro_19",
+    "tm_helices",
+    "has_signal_peptide",
+    "coiled_coils",
+    "longest_idr",
+];
+
+fn insert_structure_chain_optional_fields(
+    map: &mut serde_json::Map<String, Value>,
+    chain: &pvault_query::service::QueryStructureChainDto,
+    mask: FilterProjectionMask,
+    select: &pvault_query::dsl::QuerySelectSpec,
+    sort: FilterSortOrder,
+) {
+    if (matches!(sort, FilterSortOrder::HelixPctDesc)
+        || select_requests_column(select, &["helix_pct"]))
+        && let Some(h) = chain.helix_pct
+    {
+        map.insert("helix_pct".to_owned(), json!(h));
+    }
+    if (matches!(sort, FilterSortOrder::SheetPctDesc)
+        || select_requests_column(select, &["sheet_pct"]))
+        && let Some(s) = chain.sheet_pct
+    {
+        map.insert("sheet_pct".to_owned(), json!(s));
+    }
+    if select_requests_column(select, &["coil_pct"])
+        && let Some(c) = chain.coil_pct
+    {
+        map.insert("coil_pct".to_owned(), json!(c));
+    }
+    if !chain.cofactors.is_empty() {
+        let truncated = chain.cofactors.len() > MAX_INLINE_CHAIN_COFACTORS;
+        let preview: Vec<&str> = chain
+            .cofactors
+            .iter()
+            .take(MAX_INLINE_CHAIN_COFACTORS)
+            .map(String::as_str)
+            .collect();
+        map.insert("cofactors".to_owned(), json!(preview));
+        if truncated {
+            map.insert("cofactors_truncated".to_owned(), json!(true));
+        }
+    }
+    let want_desc =
+        mask.has_description() || select_requests_column(select, &["description", "header"]);
+    if want_desc && !chain.description.is_empty() {
+        let mut end = chain.description.len().min(MAX_INLINE_CHAIN_DESC_BYTES);
+        while end > 0 && !chain.description.is_char_boundary(end) {
+            end -= 1;
+        }
+        let preview = if end < chain.description.len() {
+            format!("{}...", &chain.description[..end])
+        } else {
+            chain.description.clone()
+        };
+        map.insert("description".to_owned(), json!(preview));
+    }
+    if (mask.has_biophysics() || select_requests_column(select, BIOPHYS_SELECT_COLUMNS))
+        && let Some(ref bio) = chain.biophysics
+    {
+        map.insert("biophysics".to_owned(), json!(bio));
+    }
+}
+
+pub(super) fn format_structure_chain_inline(
+    chain: &pvault_query::service::QueryStructureChainDto,
+    mask: FilterProjectionMask,
+    select: &pvault_query::dsl::QuerySelectSpec,
+    sort: FilterSortOrder,
+) -> Value {
+    let mut map = serde_json::Map::with_capacity(14);
+    map.insert("chain_id".to_owned(), json!(chain.chain_id));
+    map.insert("accession".to_owned(), json!(&chain.accession));
+    if let Some(ref sec) = chain.secondary_accession {
+        map.insert("secondary_accession".to_owned(), json!(sec));
+    }
+    map.insert("span_len".to_owned(), json!(chain.span_len));
+    if let Some(span) = chain.canonical_span {
+        map.insert("canonical_span".to_owned(), json!(span));
+    }
+    map.insert("conf_count".to_owned(), json!(chain.conf_count));
+    map.insert("source".to_owned(), json!(&chain.source));
+    map.insert("license".to_owned(), json!(&chain.license));
+    if let Some(tid) = chain.tax_id {
+        map.insert("tax_id".to_owned(), json!(tid));
+    }
+    if let Some(plddt) = chain.mean_plddt {
+        map.insert("mean_plddt".to_owned(), json!(plddt));
+    }
+    if let Some(bf) = chain.mean_b_factor {
+        map.insert("mean_b_factor".to_owned(), json!(bf));
+    }
+    if let Some(res) = chain.resolution_angstroms {
+        map.insert("resolution_angstroms".to_owned(), json!(res));
+    }
+    insert_structure_chain_optional_fields(&mut map, chain, mask, select, sort);
+    Value::Object(map)
 }
 
 fn compute_record_motif_spans<S: VaultStorage>(
@@ -410,24 +551,6 @@ pub(super) fn compact_vault_overview_for_mcp(
         }
     }
     Ok(val)
-}
-
-pub(super) fn format_prosite_sample_hit(h: PrositeSampleHitDto) -> Option<Value> {
-    let cid = h.cluster_id?;
-    let mut obj = json!({
-        "cluster_id": cid,
-        "seq_id": h.seq_id,
-        "accession": h.accession,
-        "seq_len": h.seq_len,
-        "motif_spans": h.motif_spans,
-    });
-    if let Some(tid) = h.tax_id {
-        obj["tax_id"] = json!(tid);
-    }
-    if let Some(v) = h.vault {
-        obj["vault"] = json!(v);
-    }
-    Some(obj)
 }
 
 fn format_homolog_cluster_hit(item: RankedHomologHit, mask: SearchProjectionMask) -> Value {

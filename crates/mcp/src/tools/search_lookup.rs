@@ -405,7 +405,12 @@ impl<S: VaultStorage> McpServer<S> {
         .unwrap_or(NonZeroU32::MIN);
 
         let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
-        if resolved.targets.len() > 1 {
+        let has_handle_vault =
+            pvault_query::dsl::FilterExpr::parse_opt(params.where_clause.as_deref())
+                .ok()
+                .and_then(|e| self.find_handle_vault_in_expr(&e))
+                .is_some();
+        if resolved.targets.len() > 1 && !has_handle_vault {
             return self.search_homologs_federated(
                 &resolved,
                 &params,
@@ -445,11 +450,8 @@ impl<S: VaultStorage> McpServer<S> {
             }
         };
 
-        let entry = self.store_handle_for_vault(
-            svc.reader(),
-            concrete_vault_opt,
-            outcome.matched_seqs.clone(),
-        );
+        let entry =
+            self.store_handle_for_service(&svc, concrete_vault_opt, outcome.matched_seqs.clone());
         outcome.matched_cluster_count = entry.cluster_bitmap.len();
         self.finalize_search_response(
             Some(entry.handle_id),

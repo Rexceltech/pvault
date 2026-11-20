@@ -486,7 +486,7 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(self.resolve_primary_vault(vault_name)?.1)
     }
 
-    /// Allocates and stores a bounded `ResultSetEntry` tagged with `vault_name`.
+    /// Allocates and stores a bounded `ResultSetEntry` tagged with `vault_name` (`Unmasked`).
     pub(crate) fn store_handle_for_vault(
         &mut self,
         reader: &VaultReader<S>,
@@ -500,6 +500,32 @@ impl<S: VaultStorage> McpServer<S> {
             .to_string();
         self.handles
             .insert_from_sequences_for_vault(&vname, reader, seq_bitmap)
+    }
+
+    /// Allocates and stores a bounded `ResultSetEntry` tagged with `vault_name` and the
+    /// [`HandleUniverseScope`] matching `svc.universe_mask()` (`INV-MCP-HANDLE-TIER-ISOLATION-2`).
+    pub(crate) fn store_handle_for_service(
+        &mut self,
+        svc: &VaultService<S>,
+        vault_name: Option<&str>,
+        seq_bitmap: RoaringBitmap,
+    ) -> ResultSetEntry {
+        let vname = vault_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        let scope = if svc.universe_mask().is_some() {
+            crate::handle_store::HandleUniverseScope::TierMasked
+        } else {
+            crate::handle_store::HandleUniverseScope::Unmasked
+        };
+        self.handles.insert_from_sequences_for_vault_with_scope(
+            &vname,
+            svc.reader(),
+            scope,
+            seq_bitmap,
+        )
     }
 
     /// Dispatches a JSON-RPC 2.0 frame, discriminating notifications (`McpDispatchOutcome::NotificationAccepted`)

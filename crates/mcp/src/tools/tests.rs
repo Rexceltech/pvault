@@ -15,6 +15,7 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
         &[
             "vault",
             "where",
+            "query",
             "offset",
             "limit",
             "sort",
@@ -1031,5 +1032,318 @@ fn rca9_mcp_domain_slice_pfam_hint_and_schema_docs() -> anyhow::Result<()> {
         .as_str()
         .expect("resource text");
     assert!(res_text.contains("pct_id_to_centroid") && res_text.contains("explain=true"));
+    Ok(())
+}
+
+#[test]
+fn test_extract_standalone_prosite_query_flattens_nested_and_and_ignores_non_and() {
+    use super::formatting::extract_standalone_prosite_query;
+    use pvault_query::dsl::FilterExpr;
+
+    let nested =
+        FilterExpr::parse("(motif = 'H-R-D-L-K-x-x-N' AND len >= 50) AND tax_id = 9606").unwrap();
+    let (raw, rest) = extract_standalone_prosite_query(&nested).expect("extracted motif");
+    assert_eq!(raw, "H-R-D-L-K-x-x-N");
+    assert!(matches!(rest, FilterExpr::And(ref kids) if kids.len() == 2));
+
+    let in_or = FilterExpr::parse("motif = 'H-R-D' OR len >= 50").unwrap();
+    assert!(extract_standalone_prosite_query(&in_or).is_none());
+
+    let negated = FilterExpr::parse("motif != 'H-R-D' AND len >= 50").unwrap();
+    assert!(extract_standalone_prosite_query(&negated).is_none());
+}
+
+#[test]
+fn test_federated_motif_exact_evaluation_and_prosite_scan_mode_honors_sort_offset_export()
+-> anyhow::Result<()> {
+    use crate::McpServer;
+    use pvault_core::types::TopologyMode;
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let sto_v1 = "# STOCKHOLM 1.0\n#=GF ID KinaseA\n#=GF AC PF00069.1\nMEM_SHORT/1-12 AHRDLKPENAAA----\nMEM_LONG/1-16 AHRDLKPENAAAAAAA\n//\n";
+    let sto_v2 =
+        "# STOCKHOLM 1.0\n#=GF ID OtherB\n#=GF AC PF00001.1\nOTHER_1/1-12 ACDEFGHIKLMN\n//\n";
+    let p1 = tmp.path().join("pfam_a.pvault");
+    let p2 = tmp.path().join("sprot.pvault");
+    let mut w1 = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_v1.as_bytes()), |c| w1.add_cluster(c))?;
+    w1.finish(&p1)?;
+    let mut w2 = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_v2.as_bytes()), |c| w2.add_cluster(c))?;
+    w2.finish(&p2)?;
+
+    let r1 = Arc::new(VaultReader::open(LocalMmapStorage::open(&p1)?)?);
+    let r2 = Arc::new(VaultReader::open(LocalMmapStorage::open(&p2)?)?);
+    let mut mcp = McpServer::with_shared(Arc::clone(&r2))
+        .with_named_vault("sprot", VaultService::new(Arc::clone(&r2)))
+        .with_named_vault("pfam_a", VaultService::new(Arc::clone(&r1)));
+
+    // 1. Federated family + motif with prosite_scan_mode=None returns exact member hits (NOT 0!)
+    let fed = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "vault": "sprot,pfam_a",
+            "where": "family = 'PF00069' AND motif = 'H-R-D-L-K-x-x-N'",
+            "sort": "len_desc",
+            "offset": 1,
+            "limit": 1
+        }),
+    )?;
+    assert_eq!(fed["matched_seq_count"].as_u64(), Some(2));
+    assert_eq!(fed["matched_cluster_count"].as_u64(), Some(1));
+    assert_eq!(fed["returned_count"].as_u64(), Some(1));
+    assert_eq!(fed["sort"].as_str(), Some("seq_len_desc"));
+    assert_eq!(
+        fed["records"][0]["accession"].as_str(),
+        Some("MEM_SHORT/1-12")
+    );
+
+    // 2. Federated output_path export works cleanly
+    let exp_path = tmp.path().join("fed_motif.tsv");
+    let fed_exp = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "vault": "sprot,pfam_a",
+            "where": "family = 'PF00069' AND motif = 'H-R-D-L-K-x-x-N'",
+            "output_path": exp_path.to_str().unwrap()
+        }),
+    )?;
+    assert_eq!(fed_exp["exported_rows"].as_u64(), Some(2));
+    assert!(exp_path.is_file());
+
+    // 3. Explicit single-vault prosite_scan_mode='deep' honors sort + offset + matched_cluster_count
+    let single_deep = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "vault": "pfam_a",
+            "where": "(motif = 'H-R-D-L-K-x-x-N' AND len >= 10) AND len <= 30",
+            "prosite_scan_mode": "deep",
+            "sort": "len_desc",
+            "offset": 1,
+            "limit": 1
+        }),
+    )?;
+    assert_eq!(single_deep["matched_seq_count"].as_u64(), Some(2));
+    assert_eq!(single_deep["matched_cluster_count"].as_u64(), Some(1));
+    assert_eq!(single_deep["prosite_scan_mode"].as_str(), Some("deep"));
+    assert_eq!(
+        single_deep["records"][0]["accession"].as_str(),
+        Some("MEM_SHORT/1-12")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_mcp_bare_handle_tier_mask_isolation_and_search_homologs_handle_routing()
+-> anyhow::Result<()> {
+    use crate::McpServer;
+    use pvault_core::types::{PfamTier, TopologyMode, VaultEntityKind};
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let sto_pf = "# STOCKHOLM 1.0\n#=GF ID KinaseA\n#=GF AC PF00069.1\nP10001.1/1-20 ACDEFGHIKLMNPQRSTVWY\nP10002.1/1-20 ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let sto_sp =
+        "# STOCKHOLM 1.0\n#=GF ID SprotA\n#=GF AC SP00001\nQ90001 ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let pf_path = tmp.path().join("pfam_a.pvault");
+    let sp_path = tmp.path().join("sprot.pvault");
+    let mut w_pf =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
+    parse_stockholm_stream(Cursor::new(sto_pf.as_bytes()), |c| {
+        w_pf.add_cluster_with_tiers(c, &[PfamTier::Seed.bit(), 0])
+    })?;
+    w_pf.finish(&pf_path)?;
+    let mut w_sp = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_sp.as_bytes()), |c| w_sp.add_cluster(c))?;
+    w_sp.finish(&sp_path)?;
+
+    let r_pf = Arc::new(VaultReader::open(LocalMmapStorage::open(&pf_path)?)?);
+    let r_sp = Arc::new(VaultReader::open(LocalMmapStorage::open(&sp_path)?)?);
+
+    let mut mcp = McpServer::with_shared(Arc::clone(&r_sp))
+        .with_named_vault("sprot", VaultService::new(Arc::clone(&r_sp)))
+        .with_named_vault("pfam_a", VaultService::new(Arc::clone(&r_pf)))
+        .with_vault_group("both", vec!["sprot".to_owned(), "pfam_a".to_owned()]);
+
+    // 1. Mint handle on full pfam_a (2 seqs), then pass bare @handle to virtual tier pfam_a_seed (1 seq)
+    let full_res = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "vault": "pfam_a", "where": "len >= 10" }),
+    )?;
+    assert_eq!(full_res["matched_seq_count"].as_u64(), Some(2));
+    let full_hid = full_res["handle_id"]
+        .as_str()
+        .expect("handle_id")
+        .to_owned();
+
+    let seed_res = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "vault": "pfam_a_seed", "where": format!("@{full_hid}") }),
+    )?;
+    assert_eq!(
+        seed_res["matched_seq_count"].as_u64(),
+        Some(1),
+        "Bare @handle on pfam_a_seed must intersect with Seed universe_mask"
+    );
+    assert_eq!(seed_res["vault"].as_str(), Some("pfam_a_seed"));
+    assert_ne!(seed_res["handle_id"].as_str(), Some(full_hid.as_str()));
+
+    // 2. tool_search_homologs with where="@h_xxxx" on multi-vault group routes to handle's concrete vault
+    let search_res = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "vault": "both",
+            "query": "ACDEFGHIKLMNPQRSTVWY",
+            "where": format!("@{full_hid}"),
+            "min_pct_id": 20
+        }),
+    )?;
+    assert_eq!(search_res["vault"].as_str(), Some("pfam_a"));
+    assert!(search_res["matched_seq_count"].as_u64().unwrap_or(0) >= 1);
+    Ok(())
+}
+
+fn write_demo_p3d_fixture(
+    tmp_dir: &std::path::Path,
+    acc: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, Residue, StructureSource, TaxId,
+    };
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+
+    let p3d_path = tmp_dir.join("structures.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(tmp_dir);
+    let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+    let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+    let frame = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+    pw.add_chain(P3dChainInput {
+        accession: acc.to_owned(),
+        secondary_accession: None,
+        description: "Crystal demo".to_owned(),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(0, 20).expect("span"),
+        resolution: ExperimentalResolution::from_angstroms(1.6),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 30,
+        col1_worst_quality_q: 40,
+        residues,
+        states_3di,
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    pw.finish(&p3d_path)?;
+    Ok(p3d_path)
+}
+
+#[test]
+fn test_mcp_query_statement_vaults_structures_conflicts_and_export() -> anyhow::Result<()> {
+    use crate::McpServer;
+    use pvault_core::types::TopologyMode;
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::StructureVaultReader;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let sto = "# STOCKHOLM 1.0\n#=GF ID Demo\n#=GF AC PF00069.1\nP10001 ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let v_path = tmp.path().join("sprot.pvault");
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+    w.finish(&v_path)?;
+    let p3d_path = write_demo_p3d_fixture(tmp.path(), "1ABC_A")?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&v_path)?)?);
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+    let svc = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+    let mut mcp = McpServer::with_shared(Arc::clone(&reader))
+        .with_structure_vault(Arc::clone(&p3d))
+        .with_named_vault("sprot", svc);
+
+    // 1. Conflict rejections: query + where, vault + query, @h_xxxx on FROM structures
+    assert!(
+        mcp.call_tool(
+            "pvault_filter_metadata",
+            &json!({ "query": "FROM sprot", "where": "len >= 5" })
+        )
+        .is_err()
+    );
+    assert!(
+        mcp.call_tool(
+            "pvault_filter_metadata",
+            &json!({ "vault": "sprot", "query": "FROM structures" })
+        )
+        .is_err()
+    );
+    assert!(
+        mcp.call_tool(
+            "pvault_filter_metadata",
+            &json!({ "query": "FROM structures WHERE @h_0001" })
+        )
+        .is_err()
+    );
+
+    // 2. Single-vault FROM <vault> mints handle & emits unified kind="vaults" envelope
+    let q_v = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "query": "FROM sprot WHERE len >= 10 ORDER BY len_desc LIMIT 5 SELECT accession, len" }),
+    )?;
+    assert_eq!(q_v["kind"].as_str(), Some("vaults"));
+    assert_eq!(q_v["target"].as_str(), Some("sprot"));
+    assert!(q_v["handle_id"].as_str().is_some());
+    assert_eq!(q_v["matched_seq_count"].as_u64(), Some(1));
+
+    // 3. FROM structures via `where` auto-detect + explain + output_path export
+    let q_s = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "where": "FROM structures WHERE source = 'wwpdb' ORDER BY resolution_asc LIMIT 4" }),
+    )?;
+    assert_eq!(q_s["kind"].as_str(), Some("structures"));
+    assert_eq!(q_s["matched_chain_count"].as_u64(), Some(1));
+    assert_eq!(q_s["chains"][0]["accession"].as_str(), Some("1ABC_A"));
+
+    let q_exp = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "query": "FROM structures WHERE plddt >= 80", "explain": true }),
+    )?;
+    assert_eq!(q_exp["kind"].as_str(), Some("explain"));
+    assert_eq!(
+        q_exp["plan"]["top_level_strategy"].as_str(),
+        Some("p3d_chain_universe")
+    );
+
+    let out_tsv = tmp.path().join("chains.tsv");
+    let q_file = mcp.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "query": "FROM structures LIMIT 5", "output_path": out_tsv.to_str().unwrap() }),
+    )?;
+    assert_eq!(q_file["exported_rows"].as_u64(), Some(1));
+    assert!(out_tsv.is_file());
     Ok(())
 }

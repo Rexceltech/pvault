@@ -78,12 +78,27 @@ impl<'de> Deserialize<'de> for ResultSetHandleId {
     }
 }
 
+/// Distinguishes full-vault handles from virtual Pfam tier-masked handles sharing the same
+/// underlying `Arc<VaultReader<S>>` pointer (`INV-MCP-HANDLE-TIER-ISOLATION-2`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HandleUniverseScope {
+    /// Handle was evaluated against the full unmasked vault (`universe_mask.is_none()`).
+    #[default]
+    Unmasked = 1,
+    /// Handle was evaluated against a virtual tier-masked vault (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`).
+    TierMasked = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<HandleUniverseScope>>() == 1);
+
 /// In-memory handle representing a filtered set of sequences and their parent clusters.
 #[derive(Clone, Debug)]
 pub struct ResultSetEntry {
     pub handle_id: ResultSetHandleId,
     pub vault_name: String,
     pub vault_ptr: usize,
+    pub universe_scope: HandleUniverseScope,
     pub seq_bitmap: RoaringBitmap,
     pub cluster_bitmap: RoaringBitmap,
 }
@@ -173,11 +188,28 @@ impl ResultSetStore {
         }
     }
 
-    /// Allocates and stores a bounded `ResultSetEntry` tagged with its owning `vault_name`.
+    /// Allocates and stores a bounded `ResultSetEntry` tagged with its owning `vault_name` (`Unmasked`).
     pub fn insert_from_sequences_for_vault<S: VaultStorage>(
         &mut self,
         vault_name: &str,
         reader: &VaultReader<S>,
+        seq_bitmap: RoaringBitmap,
+    ) -> ResultSetEntry {
+        self.insert_from_sequences_for_vault_with_scope(
+            vault_name,
+            reader,
+            HandleUniverseScope::Unmasked,
+            seq_bitmap,
+        )
+    }
+
+    /// Allocates and stores a bounded `ResultSetEntry` tagged with its owning `vault_name` and
+    /// [`HandleUniverseScope`] (`INV-MCP-HANDLE-TIER-ISOLATION-2`).
+    pub fn insert_from_sequences_for_vault_with_scope<S: VaultStorage>(
+        &mut self,
+        vault_name: &str,
+        reader: &VaultReader<S>,
+        universe_scope: HandleUniverseScope,
         seq_bitmap: RoaringBitmap,
     ) -> ResultSetEntry {
         let cluster_bitmap = reader.clusters_for_bitmap(&seq_bitmap);
@@ -189,6 +221,7 @@ impl ResultSetStore {
             handle_id,
             vault_name: vault_name.to_owned(),
             vault_ptr: std::ptr::from_ref(reader) as usize,
+            universe_scope,
             seq_bitmap,
             cluster_bitmap,
         };

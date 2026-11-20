@@ -331,34 +331,103 @@ pub fn federated_explain_filter_metadata<S: VaultStorage, N: AsRef<str> + Sync>(
         .iter()
         .map(|(vname, svc)| svc.explain_filter_metadata(spec, Some(vname.as_ref()), raw_where))
         .collect();
-    let mut top =
+    if federated_vaults.is_empty() {
+        let raw_str = raw_where
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| crate::dsl::format_filter_expr(&spec.expr), str::to_owned);
+        return Ok(crate::dsl::QueryExplainPlanDto {
+            vault: target_label.map(str::to_owned),
+            num_seqs: 0,
+            num_clusters: 0,
+            p3d_num_chains: 0,
+            raw_where: raw_str,
+            optimized_where: crate::dsl::format_filter_expr(&spec.expr),
+            short_circuited_empty: true,
+            applied_rewrites: 0,
+            inferred_len_bounds: None,
+            top_level_strategy: crate::dsl::ExplainTopLevelStrategy::Empty,
+            fused_and: None,
+            or_branches: Vec::new(),
+            sort_plan: None,
+            federated_vaults,
+            truncated: false,
+            total_or_branches: None,
+            total_federated_vaults: None,
+        });
+    }
+
+    let num_seqs: u64 = federated_vaults.iter().map(|v| v.num_seqs).sum();
+    let num_clusters: u64 = federated_vaults.iter().map(|v| v.num_clusters).sum();
+    let p3d_num_chains: u64 = federated_vaults
+        .iter()
+        .map(|v| v.p3d_num_chains)
+        .max()
+        .unwrap_or(0);
+    let short_circuited_empty = federated_vaults.iter().all(|v| v.short_circuited_empty);
+    let rep = federated_vaults
+        .iter()
+        .find(|v| !v.short_circuited_empty)
+        .unwrap_or(&federated_vaults[0]);
+    let top_level_strategy = if short_circuited_empty {
+        crate::dsl::ExplainTopLevelStrategy::Empty
+    } else {
+        rep.top_level_strategy
+    };
+    let sort_plan = aggregate_federated_sort_plan(&federated_vaults);
+
+    Ok(crate::dsl::QueryExplainPlanDto {
+        vault: target_label.map(str::to_owned),
+        num_seqs,
+        num_clusters,
+        p3d_num_chains,
+        raw_where: rep.raw_where.clone(),
+        optimized_where: rep.optimized_where.clone(),
+        short_circuited_empty,
+        applied_rewrites: rep.applied_rewrites,
+        inferred_len_bounds: rep.inferred_len_bounds,
+        top_level_strategy,
+        fused_and: None,
+        or_branches: Vec::new(),
+        sort_plan,
+        federated_vaults,
+        truncated: false,
+        total_or_branches: None,
+        total_federated_vaults: None,
+    })
+}
+
+fn aggregate_federated_sort_plan(
+    federated_vaults: &[crate::dsl::QueryExplainPlanDto],
+) -> Option<crate::dsl::ExplainSortPlanDto> {
+    let active_plans: Vec<&crate::dsl::ExplainSortPlanDto> = federated_vaults
+        .iter()
+        .filter(|v| !v.short_circuited_empty)
+        .filter_map(|v| v.sort_plan.as_ref())
+        .collect();
+    let plans: Vec<&crate::dsl::ExplainSortPlanDto> = if active_plans.is_empty() {
         federated_vaults
-            .first()
-            .cloned()
-            .unwrap_or_else(|| crate::dsl::QueryExplainPlanDto {
-                vault: target_label.map(str::to_owned),
-                num_seqs: 0,
-                num_clusters: 0,
-                p3d_num_chains: 0,
-                raw_where: raw_where.unwrap_or("").to_owned(),
-                optimized_where: crate::dsl::format_filter_expr(&spec.expr),
-                short_circuited_empty: spec.expr.is_empty(),
-                applied_rewrites: 0,
-                inferred_len_bounds: None,
-                top_level_strategy: crate::dsl::ExplainTopLevelStrategy::Empty,
-                fused_and: None,
-                or_branches: Vec::new(),
-                sort_plan: None,
-                federated_vaults: Vec::new(),
-                truncated: false,
-                total_or_branches: None,
-                total_federated_vaults: None,
-            });
-    top.vault = target_label.map(str::to_owned);
-    top.num_seqs = federated_vaults.iter().map(|v| v.num_seqs).sum();
-    top.num_clusters = federated_vaults.iter().map(|v| v.num_clusters).sum();
-    top.federated_vaults = federated_vaults;
-    Ok(top)
+            .iter()
+            .filter_map(|v| v.sort_plan.as_ref())
+            .collect()
+    } else {
+        active_plans
+    };
+    let first = *plans.first()?;
+    let uses_stratified_hist256 = plans.iter().any(|p| p.uses_stratified_hist256);
+    let or_top_k_pushdown_eligible = !federated_vaults.iter().all(|v| v.short_circuited_empty)
+        && plans.iter().any(|p| p.or_top_k_pushdown_eligible);
+    let tightened_sort_bounds = first.tightened_sort_bounds.clone().filter(|b| {
+        plans
+            .iter()
+            .all(|p| p.tightened_sort_bounds.as_deref() == Some(b.as_str()))
+    });
+    Some(crate::dsl::ExplainSortPlanDto {
+        sort_chain: first.sort_chain.clone(),
+        uses_stratified_hist256,
+        or_top_k_pushdown_eligible,
+        tightened_sort_bounds,
+    })
 }
 
 struct PerVaultClusterEval<'a, S: VaultStorage> {
