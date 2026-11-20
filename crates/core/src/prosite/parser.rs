@@ -100,9 +100,21 @@ fn parse_group_suffix_quantifier<'a>(
             let rel_close = suffix[1..].find(')').ok_or_else(|| {
                 anyhow::anyhow!("Unclosed '(' quantifier in motif '{full_pattern}'")
             })?;
-            let inner = &suffix[1..=rel_close];
-            let q = parse_quantifier_range(inner, full_pattern)?;
-            Ok((q, &suffix[2 + rel_close..]))
+            let inner = suffix[1..=rel_close].trim();
+            // Distinguish PROSITE `(n)` / `(n,m)` quantifier from an adjacent parenthesized group
+            // such as `(S|T)(D|E)` or `(CK)(DE)`:
+            if !inner.is_empty()
+                && !inner.contains('(')
+                && inner
+                    .bytes()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || c == b',')
+            {
+                let q = parse_quantifier_range(inner, full_pattern)?;
+                Ok((q, &suffix[2 + rel_close..]))
+            } else {
+                Ok((MotifQuantifier::EXACT_ONE, suffix))
+            }
         }
         b'{' => {
             let rel_close = suffix[1..].find('}').ok_or_else(|| {
@@ -179,7 +191,23 @@ fn expand_quantified_group(
     let mut generated = Vec::with_capacity(total_new);
     for rep in min_rep..=max_rep {
         if rep == 0 {
-            let combined = format!("{}{}", spec.prefix, spec.after_q);
+            let prefix_trim = spec.prefix.trim_end();
+            let after_trim = spec.after_q.trim_start();
+            let combined = if prefix_trim.is_empty() {
+                after_trim
+                    .strip_prefix('-')
+                    .unwrap_or(after_trim)
+                    .to_owned()
+            } else if after_trim.is_empty() {
+                prefix_trim
+                    .strip_suffix('-')
+                    .unwrap_or(prefix_trim)
+                    .to_owned()
+            } else if prefix_trim.ends_with('-') && after_trim.starts_with('-') {
+                format!("{prefix_trim}{}", &after_trim[1..])
+            } else {
+                format!("{}{}", spec.prefix, spec.after_q)
+            };
             if combined.trim().trim_matches('-').is_empty() {
                 anyhow::bail!(
                     "Optional group in motif pattern '{}' can match an empty 0-residue sequence",
@@ -419,7 +447,7 @@ pub(super) fn split_top_level_pipe(s: &str) -> Option<Vec<&str>> {
 pub(super) fn find_innermost_elm_group(s: &str) -> Option<(usize, usize)> {
     let mut in_bracket = false;
     let mut in_brace = false;
-    let mut last_open: Option<usize> = None;
+    let mut open_stack: Vec<usize> = Vec::new();
 
     for (idx, b) in s.bytes().enumerate() {
         match b {
@@ -427,9 +455,9 @@ pub(super) fn find_innermost_elm_group(s: &str) -> Option<(usize, usize)> {
             b']' if !in_brace => in_bracket = false,
             b'{' if !in_bracket => in_brace = true,
             b'}' if !in_bracket => in_brace = false,
-            b'(' if !in_bracket && !in_brace => last_open = Some(idx),
+            b'(' if !in_bracket && !in_brace => open_stack.push(idx),
             b')' if !in_bracket && !in_brace => {
-                if let Some(open_idx) = last_open.take() {
+                if let Some(open_idx) = open_stack.pop() {
                     let inner = &s[open_idx + 1..idx];
                     let is_prosite_rep = open_idx > 0
                         && !inner.is_empty()

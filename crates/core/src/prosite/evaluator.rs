@@ -1779,11 +1779,12 @@ impl PrositePattern {
 
         let mut min_len = usize::MAX;
         let mut max_len = 0usize;
-        let composition_bounds = branches[0].composition_bounds;
+        let mut composition_bounds = branches[0].composition_bounds;
         let mut strict_syncmer_anchors = branches[0].strict_syncmer_anchors().to_vec();
         for b in &branches {
             min_len = min_len.min(b.fwd.min_len);
             max_len = max_len.max(b.fwd.len);
+            composition_bounds = composition_bounds.min_with(b.composition_bounds);
             let b_strict = b.strict_syncmer_anchors();
             strict_syncmer_anchors.retain(|id| b_strict.binary_search(id).is_ok());
         }
@@ -2724,7 +2725,7 @@ pub(super) fn select_teddy_anchor_pair(
 
 #[inline]
 fn branch_is_match_packed_3di(branch: &PrositeBranch, packed: &[u8], len: usize) -> bool {
-    if branch.fwd.opt_mask_0 == 0 {
+    if branch.fwd.opt_mask_0 == 0 && branch.fwd.start_entry_mask == 1 {
         branch_is_match_packed_3di_fixed(branch, packed, len)
     } else {
         branch_is_match_packed_3di_opt(branch, packed, len)
@@ -2996,5 +2997,74 @@ mod tests {
         assert!(PrositePattern::compile_3di("^DDD").is_err());
         assert!(PrositePattern::compile_3di("DDD$").is_err());
         assert!(PrositePattern::compile_3di("<D-P").is_err());
+    }
+
+    #[test]
+    fn prosite_and_3di_adjacent_nested_groups_leading_opt_and_comp_bounds() {
+        // 1. Adjacent parenthesized groups (1D & 3Di)
+        let adj1 = PrositePattern::compile("(S|T)(D|E)").expect("(S|T)(D|E)");
+        for ok in ["SD", "SE", "TD", "TE"] {
+            assert!(adj1.is_match(PolypeptideSlice::full_length(&parse_aa(ok))));
+        }
+        assert!(!adj1.is_match(PolypeptideSlice::full_length(&parse_aa("AD"))));
+        let adj_multi = PrositePattern::compile("(SA|TB)(DC|ED)").expect("(SA|TB)(DC|ED)");
+        assert_eq!(adj_multi.branches().len(), 4);
+        for ok in ["SADC", "SAED", "TBDC", "TBED"] {
+            assert!(adj_multi.is_match(PolypeptideSlice::full_length(&parse_aa(ok))));
+        }
+        let adj2 = PrositePattern::compile("(CK)(DE)").expect("(CK)(DE)");
+        assert!(adj2.is_match(PolypeptideSlice::full_length(&parse_aa("ACKDEA"))));
+
+        let adj3 = PrositePattern::compile_3di("(D|L)(P|T)").expect("3Di (D|L)(P|T)");
+        for ok in ["DP", "DT", "LP", "LT"] {
+            let st = parse_3di(ok);
+            assert!(adj3.is_match_3di(&st));
+            assert!(adj3.is_match_packed_3di(&pack_3di_5bit(&st), st.len()));
+        }
+        let miss_adj3 = parse_3di("AA");
+        assert!(!adj3.is_match_3di(&miss_adj3));
+        assert!(!adj3.is_match_packed_3di(&pack_3di_5bit(&miss_adj3), miss_adj3.len()));
+
+        // 2. Quantified outer group enclosing inner PROSITE (n) quantifier
+        let nested_1d = PrositePattern::compile("(C-x(2)-C){2}").expect("(C-x(2)-C){2}");
+        assert!(nested_1d.is_match(PolypeptideSlice::full_length(&parse_aa("CAACCAAC"))));
+        assert!(!nested_1d.is_match(PolypeptideSlice::full_length(&parse_aa("CAACAAA"))));
+
+        let nested_3di = PrositePattern::compile_3di("(D-x(2)-P){2}").expect("(D-x(2)-P){2}");
+        let hit_n3 = parse_3di("DAAPDAAP");
+        assert!(nested_3di.is_match_3di(&hit_n3));
+        assert!(nested_3di.is_match_packed_3di(&pack_3di_5bit(&hit_n3), hit_n3.len()));
+
+        // 3. Hyphenated optional 3Di groups must not synthesize illegal '--'
+        for raw in ["A-(DP)?-F", "A - (DP)? - F", "(DP)?-F", "A-(DP)?"] {
+            let pat = PrositePattern::compile_3di(raw).expect(raw);
+            let s_short = parse_3di("AF");
+            let s_long = parse_3di("ADPF");
+            assert!(pat.is_match_3di(&s_short), "short miss on {raw}");
+            assert!(pat.is_match_3di(&s_long), "long miss on {raw}");
+            assert!(pat.is_match_packed_3di(&pack_3di_5bit(&s_short), s_short.len()));
+            assert!(pat.is_match_packed_3di(&pack_3di_5bit(&s_long), s_long.len()));
+        }
+
+        // 4. Leading-optional 3Di motifs packed-vs-unpacked parity
+        for raw in ["D?PP", "D{0,2}PP", "[DL]?PP"] {
+            let pat = PrositePattern::compile_3di(raw).expect(raw);
+            for sample in ["PP", "DPP", "DDPP", "LPP", "CC", "DP"] {
+                let st = parse_3di(sample);
+                let unpacked = pat.is_match_3di(&st);
+                let packed = pat.is_match_packed_3di(&pack_3di_5bit(&st), st.len());
+                assert_eq!(
+                    unpacked, packed,
+                    "packed vs unpacked mismatch for '{raw}' on '{sample}'"
+                );
+            }
+            let pp = parse_3di("PP");
+            assert!(pat.is_match_packed_3di(&pack_3di_5bit(&pp), pp.len()));
+        }
+
+        // 5. Multi-branch 3Di composition_bounds.min_len folded across all branches
+        let multi_len = PrositePattern::compile_3di("DDDDDD|PP").expect("DDDDDD|PP");
+        assert_eq!(multi_len.min_len(), 2);
+        assert_eq!(multi_len.composition_bounds().min_len, 2);
     }
 }
