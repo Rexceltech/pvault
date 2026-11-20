@@ -338,6 +338,11 @@ fn build_multi_key_env<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized>(
     }
 }
 
+struct StepAVaultRankWindow {
+    lo: Vec<RankedMultiKeySeqId>,
+    hi: Option<Vec<RankedMultiKeySeqId>>,
+}
+
 fn step_a_collect_vault_rank_window<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     eval: DslEval<'_, S, E>,
     bitmap: &RoaringBitmap,
@@ -345,9 +350,12 @@ fn step_a_collect_vault_rank_window<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>
     prefix_exact_len: usize,
     k: usize,
     filter_expr: Option<&FilterExpr>,
-) -> Vec<RankedMultiKeySeqId> {
+) -> StepAVaultRankWindow {
     if k == 0 || bitmap.is_empty() {
-        return Vec::new();
+        return StepAVaultRankWindow {
+            lo: Vec::new(),
+            hi: None,
+        };
     }
     let reader = eval.reader();
     let view = reader.index_view();
@@ -360,16 +368,11 @@ fn step_a_collect_vault_rank_window<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>
         .then(|| eval.structure_vault())
         .flatten();
     let p3d_view_opt = p3d_opt.map(|p| p.index_view());
-    let p3d_ctx = p3d_opt.zip(p3d_view_opt.as_ref()).map(|(p3d, p3d_view)| {
-        let is_coindexed = eval.is_coindexed_p3d();
-        let join_idx = (!is_coindexed).then(|| eval.p3d_join_bitmaps()).flatten();
-        P3dSortContext {
-            p3d,
-            p3d_view,
-            join_idx,
-            is_coindexed,
-        }
-    });
+    let p3d_ctx = build_exact_p3d_sort_ctx(
+        eval,
+        p3d_opt.map(std::sync::Arc::as_ref),
+        p3d_view_opt.as_ref(),
+    );
     let env = build_multi_key_env(
         eval,
         &view,
@@ -379,7 +382,11 @@ fn step_a_collect_vault_rank_window<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>
         filter_expr,
         p3d_ctx,
     );
-    let mut sel = MultiKeyTopKSelector::with_capacity(k, false, 0);
+    let has_legacy_sentinel_interval = env.soa.as_ref().is_some_and(|s| s.overflow().is_none())
+        && OverflowSortSpec::from_filter_sort_order(key_j).is_some();
+    let mut sel_lo = MultiKeyTopKSelector::with_capacity(k, false, 0);
+    let mut sel_hi =
+        has_legacy_sentinel_interval.then(|| MultiKeyTopKSelector::with_capacity(k, false, 0));
     let mut state = ExactPrefixEvalState::with_scratch_capacity(0);
 
     for raw_id in bitmap {
@@ -388,23 +395,44 @@ fn step_a_collect_vault_rank_window<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>
         }
         let mut ranks =
             eval_exact_prefix_ranks(eval, &env, keys, prefix_exact_len, raw_id, &mut state);
-        if prefix_exact_len > 0 && ranks[0] > sel.threshold().ranks[0] {
+        let skip_lo = prefix_exact_len > 0 && ranks[0] > sel_lo.threshold().ranks[0];
+        let skip_hi = sel_hi
+            .as_ref()
+            .is_none_or(|sh| prefix_exact_len > 0 && ranks[0] > sh.threshold().ranks[0]);
+        if skip_lo && skip_hi {
             continue;
         }
-        let (row_lo, _) = eval_continuous_key_rank_interval(
+        let (row_lo, row_hi) = eval_continuous_key_rank_interval(
             &env,
             key_j,
             raw_id,
             &mut state.cursors,
             prefix_exact_len,
         );
-        ranks[prefix_exact_len] = row_lo;
-        sel.push(MultiSortCandidate { ranks, raw_id });
+        if !skip_lo {
+            ranks[prefix_exact_len] = row_lo;
+            sel_lo.push(MultiSortCandidate { ranks, raw_id });
+        }
+        if let Some(sh) = sel_hi.as_mut()
+            && !skip_hi
+        {
+            ranks[prefix_exact_len] = row_hi;
+            sh.push(MultiSortCandidate { ranks, raw_id });
+        }
     }
-    sel.into_sorted()
-        .into_iter()
-        .map(MultiSortCandidate::into_ranked)
-        .collect()
+    StepAVaultRankWindow {
+        lo: sel_lo
+            .into_sorted()
+            .into_iter()
+            .map(MultiSortCandidate::into_ranked)
+            .collect(),
+        hi: sel_hi.map(|sh| {
+            sh.into_sorted()
+                .into_iter()
+                .map(MultiSortCandidate::into_ranked)
+                .collect()
+        }),
+    }
 }
 
 fn step_b_count_vault_band<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
@@ -430,16 +458,11 @@ fn step_b_count_vault_band<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
         .then(|| eval.structure_vault())
         .flatten();
     let p3d_view_opt = p3d_opt.map(|p| p.index_view());
-    let p3d_ctx = p3d_opt.zip(p3d_view_opt.as_ref()).map(|(p3d, p3d_view)| {
-        let is_coindexed = eval.is_coindexed_p3d();
-        let join_idx = (!is_coindexed).then(|| eval.p3d_join_bitmaps()).flatten();
-        P3dSortContext {
-            p3d,
-            p3d_view,
-            join_idx,
-            is_coindexed,
-        }
-    });
+    let p3d_ctx = build_exact_p3d_sort_ctx(
+        eval,
+        p3d_opt.map(std::sync::Arc::as_ref),
+        p3d_view_opt.as_ref(),
+    );
     let env = build_multi_key_env(eval, &view, bitmap, chain, j + 1, filter_expr, p3d_ctx);
     let mut state = ExactPrefixEvalState::with_scratch_capacity(0);
     let mut counts = VaultBandCounts::default();
@@ -709,6 +732,15 @@ fn step_c_stream_vault_band<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     sel.into_sorted()
 }
 
+fn sort_merged_step_a_ranks(rows: &mut [(usize, RankedMultiKeySeqId)]) {
+    rows.sort_unstable_by(|(va, a), (vb, b)| {
+        a.ranks
+            .cmp(&b.ranks)
+            .then_with(|| va.cmp(vb))
+            .then_with(|| a.raw_seq_id.cmp(&b.raw_seq_id))
+    });
+}
+
 fn step_a_discover_tie_band_window<'a, S, E>(
     envs: &[(DslEval<'a, S, E>, &'a RoaringBitmap, Option<&'a FilterExpr>)],
     sort_chain: FilterSortChain,
@@ -721,37 +753,52 @@ where
     S: VaultStorage + 'a,
     E: DslVaultEnv<S> + ?Sized,
 {
-    let mut step_a_merged: Vec<(usize, RankedMultiKeySeqId)> = if envs.len() == 1 {
+    let per_vault: Vec<StepAVaultRankWindow> = if envs.len() == 1 {
         let (eval, bm, expr) = envs[0];
-        step_a_collect_vault_rank_window(eval, bm, sort_chain, j, k, expr)
-            .into_iter()
-            .map(|r| (0usize, r))
-            .collect()
+        vec![step_a_collect_vault_rank_window(
+            eval, bm, sort_chain, j, k, expr,
+        )]
     } else {
         envs.par_iter()
-            .enumerate()
-            .flat_map(|(v_idx, &(eval, bm, expr))| {
+            .map(|&(eval, bm, expr)| {
                 step_a_collect_vault_rank_window(eval, bm, sort_chain, j, k, expr)
-                    .into_iter()
-                    .map(move |r| (v_idx, r))
-                    .collect::<Vec<_>>()
             })
             .collect()
     };
-    step_a_merged.sort_unstable_by(|(va, a), (vb, b)| {
-        a.ranks
-            .cmp(&b.ranks)
-            .then_with(|| va.cmp(vb))
-            .then_with(|| a.raw_seq_id.cmp(&b.raw_seq_id))
-    });
-    let end = offset_usize
-        .saturating_add(take_count)
-        .min(step_a_merged.len());
+    let any_hi = per_vault.iter().any(|w| w.hi.is_some());
+    let mut lo_merged: Vec<(usize, RankedMultiKeySeqId)> = per_vault
+        .iter()
+        .enumerate()
+        .flat_map(|(v_idx, w)| w.lo.iter().copied().map(move |r| (v_idx, r)))
+        .collect();
+    sort_merged_step_a_ranks(&mut lo_merged);
+    let end = offset_usize.saturating_add(take_count).min(lo_merged.len());
     if offset_usize >= end {
         return None;
     }
-    let min_ranks = step_a_merged[offset_usize].1.ranks;
-    let max_ranks = step_a_merged[end - 1].1.ranks;
+    let min_ranks = lo_merged[offset_usize].1.ranks;
+    let max_ranks = if any_hi {
+        // Order-statistic upper bound: `x_(end-1) <= H_(end-1)` across interval-valued legacy sentinels.
+        let mut hi_merged: Vec<(usize, RankedMultiKeySeqId)> = per_vault
+            .iter()
+            .enumerate()
+            .flat_map(|(v_idx, w)| {
+                w.hi.as_deref()
+                    .unwrap_or(&w.lo)
+                    .iter()
+                    .copied()
+                    .map(move |r| (v_idx, r))
+            })
+            .collect();
+        sort_merged_step_a_ranks(&mut hi_merged);
+        let hi_end = offset_usize.saturating_add(take_count).min(hi_merged.len());
+        if offset_usize >= hi_end {
+            return None;
+        }
+        hi_merged[hi_end - 1].1.ranks
+    } else {
+        lo_merged[end - 1].1.ranks
+    };
     let (lo_rank, hi_rank) =
         exact_tie_band_rank_bounds(sort_chain.as_slice()[j], min_ranks[j], max_ranks[j]);
     Some(TieBandWindow {

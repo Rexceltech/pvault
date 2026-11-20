@@ -369,16 +369,23 @@ pub(in crate::dsl::eval) const fn min_possible_unified_rank(
     if matches!(col_id, BiophysicsColumnId::CysPct) {
         return match dir {
             SortDirection::Asc => {
+                // Sign-preserving bin `1` covers the entire `(0.0%, 0.75%)` preimage (`0..=75 bp`).
+                if bounds.min_raw_u8 <= 1 {
+                    return 0;
+                }
                 let min_bp = (bounds.min_raw_u8 as u16)
                     .saturating_mul(50)
-                    .saturating_sub(25);
+                    .saturating_sub(26);
                 let clamped = if min_bp > 10_000 { 10_000 } else { min_bp };
                 clamped as u32
             }
             SortDirection::Desc => {
+                if bounds.max_raw_u8 == 0 {
+                    return (!0u16) as u32;
+                }
                 let max_bp = (bounds.max_raw_u8 as u16)
                     .saturating_mul(50)
-                    .saturating_add(25);
+                    .saturating_add(26);
                 let clamped = if max_bp > 10_000 { 10_000 } else { max_bp };
                 (!clamped) as u32
             }

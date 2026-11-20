@@ -1554,3 +1554,217 @@ fn test_dsl_hardening_r2_quantized_pvovf1_saturation_exact_dto_and_projection_in
     assert_dsl_hardening_r2_projection_and_exact_dto(fx);
     assert_dsl_hardening_r2_mixed_federated_and_exact_budget(fx);
 }
+
+fn build_r1_review_legacy_vs_pvovf1_vaults(
+    dir: &std::path::Path,
+) -> (
+    VaultService<LocalMmapStorage>,
+    VaultService<LocalMmapStorage>,
+    VaultService<LocalMmapStorage>,
+) {
+    use pvault_core::types::TopologyMode;
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::writer::VaultWriter;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    // 1. Legacy pre-PVOVF1 vault with >= 6 sentinel rows for +charge (+65 > +63.5), -charge (-65), and high A280 (> 5.10)
+    let mut legacy_sto = String::from("# STOCKHOLM 1.0\n#=GF ID LEG_FAM\n#=GF AC PF90001.1\n");
+    let pos_65 = format!("{}{}", "K".repeat(66), "A".repeat(34)); // charge ~ +65.9 (sentinel 255)
+    let neg_65 = format!("{}{}", "D".repeat(66), "A".repeat(34)); // charge ~ -66.0 (sentinel 1)
+    let high_a280_leg = format!("{}{}", "W".repeat(15), "A".repeat(85)); // a280 ~ 8.0 (sentinel 255)
+    for i in 0..6 {
+        let _ = writeln!(legacy_sto, "LEG_POS_{i}/1-100 {pos_65}");
+        let _ = writeln!(legacy_sto, "LEG_NEG_{i}/1-100 {neg_65}");
+        let _ = writeln!(legacy_sto, "LEG_A280_{i}/1-100 {high_a280_leg}");
+    }
+    legacy_sto.push_str("//\n");
+    let legacy_raw_path = dir.join("r1_legacy_raw.pvault");
+    let legacy_path = dir.join("r1_legacy.pvault");
+    let mut w_leg = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(legacy_sto.as_bytes()), |c| w_leg.add_cluster(c))
+        .expect("parse legacy sto");
+    w_leg.finish(&legacy_raw_path).expect("finish legacy");
+    pvault_test_utils::extremes_fixture::strip_pvovf1_tail(&legacy_raw_path, &legacy_path)
+        .expect("strip pvovf1");
+    let legacy_svc = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&legacy_path).expect("mmap leg"))
+            .expect("open leg"),
+    ));
+
+    // 2. PVOVF1 vault with strictly MORE extreme values (+100 charge, -100 charge, A280 ~ 20.0)
+    let mut pvovf_sto = String::from("# STOCKHOLM 1.0\n#=GF ID OVF_FAM\n#=GF AC PF90002.1\n");
+    let pos_100 = "K".repeat(100);
+    let neg_100 = "D".repeat(100);
+    let high_a280_ovf = format!("{}{}", "W".repeat(55), "A".repeat(45));
+    for i in 0..6 {
+        let _ = writeln!(pvovf_sto, "OVF_POS_{i}/1-100 {pos_100}");
+        let _ = writeln!(pvovf_sto, "OVF_NEG_{i}/1-100 {neg_100}");
+        let _ = writeln!(pvovf_sto, "OVF_A280_{i}/1-100 {high_a280_ovf}");
+    }
+    pvovf_sto.push_str("//\n");
+    let pvovf_path = dir.join("r1_pvovf1.pvault");
+    let mut w_ovf = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(pvovf_sto.as_bytes()), |c| w_ovf.add_cluster(c))
+        .expect("parse pvovf sto");
+    w_ovf.finish(&pvovf_path).expect("finish pvovf");
+    let pvovf_svc = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&pvovf_path).expect("mmap ovf"))
+            .expect("open ovf"),
+    ));
+
+    // 3. Vault for sign-preserving `CysPct` bin 1 (`0.10%` = 10 bp vs `0.20%` = 20 bp) OR Top-K regression
+    let mut cys_sto = String::from("# STOCKHOLM 1.0\n#=GF ID CYS_FAM1\n#=GF AC PF90003.1\n");
+    let cys_10bp = format!("C{}", "A".repeat(999)); // 1/1000 = 0.10% = 10 bp (cys_pct_q == 1)
+    let cys_20bp = format!("C{}", "A".repeat(499)); // 1/500  = 0.20% = 20 bp (cys_pct_q == 1)
+    cys_sto.push_str("#=GS CYS_10BP/1-1000 DE Tax=Homo sapiens TaxID=9606\n");
+    let _ = writeln!(cys_sto, "CYS_10BP/1-1000 {cys_10bp}");
+    cys_sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID CYS_FAM2\n#=GF AC PF90004.1\n");
+    for i in 0..6 {
+        let _ = writeln!(
+            cys_sto,
+            "#=GS CYS_20BP_{i}/1-500 DE Tax=Mus musculus TaxID=10090"
+        );
+        let _ = writeln!(cys_sto, "CYS_20BP_{i}/1-500 {cys_20bp}");
+    }
+    cys_sto.push_str("//\n");
+    let cys_path = dir.join("r1_cys_or.pvault");
+    let mut w_cys = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(cys_sto.as_bytes()), |c| w_cys.add_cluster(c))
+        .expect("parse cys sto");
+    w_cys.finish(&cys_path).expect("finish cys");
+    let cys_svc = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&cys_path).expect("mmap cys")).expect("open cys"),
+    ));
+    (legacy_svc, pvovf_svc, cys_svc)
+}
+
+fn assert_r1_review_a280_asc_and_cys_pct_or_topk(
+    roster: &[(&str, VaultService<LocalMmapStorage>)],
+    cys_svc: &VaultService<LocalMmapStorage>,
+) {
+    use crate::dsl::FilterHistogramPolicy;
+
+    // Also verify A280Asc over sentinel-only subset (`a280 >= 5.10`): legacy 8.0 vs PVOVF1 20.0 -> legacy 8.0 comes first,
+    // and cross-page pagination is exact across all 12 rows.
+    let a280_expr = FilterExpr::parse("a280 >= 5.10").expect("a280 >= 5.10");
+    let a1 = federated_filter_metadata_with_summary(
+        roster,
+        &MetadataFilterSpec::new(a280_expr.clone()).with_page(
+            FilterPageRequest::new(0, 5, FilterSortOrder::A280Asc)
+                .with_float_precision(FilterFloatPrecision::Exact),
+        ),
+    )
+    .expect("a1")
+    .records;
+    let a2 = federated_filter_metadata_with_summary(
+        roster,
+        &MetadataFilterSpec::new(a280_expr.clone()).with_page(
+            FilterPageRequest::new(5, 5, FilterSortOrder::A280Asc)
+                .with_float_precision(FilterFloatPrecision::Exact),
+        ),
+    )
+    .expect("a2")
+    .records;
+    let a12 = federated_filter_metadata_with_summary(
+        roster,
+        &MetadataFilterSpec::new(a280_expr).with_page(
+            FilterPageRequest::new(0, 10, FilterSortOrder::A280Asc)
+                .with_float_precision(FilterFloatPrecision::Exact),
+        ),
+    )
+    .expect("a12")
+    .records;
+    let mut a_concat: Vec<String> = a1.iter().map(|r| r.accession.clone()).collect();
+    a_concat.extend(a2.iter().map(|r| r.accession.clone()));
+    let a_full: Vec<String> = a12.iter().map(|r| r.accession.clone()).collect();
+    assert_eq!(a_concat, a_full);
+    assert!(a1.iter().all(|r| r.accession.starts_with("LEG_A280_")));
+
+    // 2. OR Top-K pushdown with `cys_pct > 0.0` (bin 1: 10 bp) vs `tax_id = 10090` (20 bp) MUST NOT prune 10 bp branch!
+    let or_expr = FilterExpr::parse("(cys_pct > 0.0 AND tax_id = 9606) OR (tax_id = 10090)")
+        .expect("parse or cys_pct");
+    for fp in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+        let req = FilterPageRequest::new(0, 3, FilterSortOrder::CysPctAsc)
+            .with_histograms(FilterHistogramPolicy::SkipHistograms)
+            .with_float_precision(fp);
+        let page = cys_svc
+            .materialize_filtered_seq_page_for_expr(&or_expr, req)
+            .expect("materialize OR Top-K cys_pct_asc");
+        assert_eq!(
+            page.first().map(|r| r.accession.as_str()),
+            Some("CYS_10BP/1-1000"),
+            "OR Top-K cys_pct_asc pruned 0.10% (10 bp) bin-1 sequence under {fp:?}: {:?}",
+            page.iter().map(|r| &r.accession).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn test_dsl_hardening_r2_r1_review_legacy_sentinel_upper_bound_and_cys_pct_or_topk() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (legacy_svc, pvovf_svc, cys_svc) = build_r1_review_legacy_vs_pvovf1_vaults(tmp.path());
+    assert!(
+        legacy_svc
+            .reader()
+            .index_view()
+            .soa_biophys()
+            .expect("soa")
+            .overflow()
+            .is_none(),
+        "legacy vault must lack PVOVF1"
+    );
+    let roster = [("legacy", legacy_svc), ("pvovf1", pvovf_svc)];
+
+    // 1. Legacy sentinel rows (>= offset + limit) MUST NOT prune strictly better PVOVF1 rows in Exact mode
+    for (sort, expected_prefix) in [
+        (FilterSortOrder::ChargeDesc, "OVF_POS_"),
+        (FilterSortOrder::ChargeAsc, "OVF_NEG_"),
+        (FilterSortOrder::A280Desc, "OVF_A280_"),
+    ] {
+        let p1 = federated_filter_metadata_with_summary(
+            &roster,
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(
+                FilterPageRequest::new(0, 5, sort)
+                    .with_float_precision(FilterFloatPrecision::Exact),
+            ),
+        )
+        .expect("p1")
+        .records;
+        assert_eq!(p1.len(), 5);
+        for rec in &p1 {
+            assert!(
+                rec.accession.starts_with(expected_prefix),
+                "sort={sort:?} dropped PVOVF1 extreme rows; got {}",
+                rec.accession
+            );
+        }
+        let p2 = federated_filter_metadata_with_summary(
+            &roster,
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(
+                FilterPageRequest::new(5, 5, sort)
+                    .with_float_precision(FilterFloatPrecision::Exact),
+            ),
+        )
+        .expect("p2")
+        .records;
+        let p12 = federated_filter_metadata_with_summary(
+            &roster,
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(
+                FilterPageRequest::new(0, 10, sort)
+                    .with_float_precision(FilterFloatPrecision::Exact),
+            ),
+        )
+        .expect("p12")
+        .records;
+        let mut concat: Vec<String> = p1.iter().map(|r| r.accession.clone()).collect();
+        concat.extend(p2.iter().map(|r| r.accession.clone()));
+        let full: Vec<String> = p12.iter().map(|r| r.accession.clone()).collect();
+        assert_eq!(
+            concat, full,
+            "Exact legacy+PVOVF1 cross-page concat mismatch for {sort:?}"
+        );
+    }
+
+    assert_r1_review_a280_asc_and_cys_pct_or_topk(&roster, &cys_svc);
+}
