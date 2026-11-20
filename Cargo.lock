@@ -1281,7 +1281,10 @@ name = "pvault-test-utils"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
+ "crc32c",
  "proptest",
+ "pvault-3d",
  "pvault-core",
  "pvault-ingest",
  "pvault-storage",

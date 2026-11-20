@@ -1,10 +1,14 @@
 //! Unit and integration tests for `VaultService` (`pvault_query::service::tests`).
 
 mod colabfold;
+mod dsl_metamorphic;
 mod federated;
 mod filter;
+mod live_corpus_smoke;
 mod p3d_join;
+mod p3d_oracle;
 mod proptest_oracle;
+mod sort_federated_oracle;
 
 use super::*;
 use crate::reader::{ClusterSelector, LookupQuery};

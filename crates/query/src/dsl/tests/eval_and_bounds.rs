@@ -1711,3 +1711,37 @@ fn test_wave2_lane2a_domain_arch_gap_negation_and_fallback_intervening() {
         vec!["P2/1-50", "P2/100-150", "P2/60-90"]
     );
 }
+
+#[test]
+fn test_wave3_max_hydro_tenths_vxx_independence_and_fmn2_pro_pct_parity() {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let corpus = pvault_test_utils::extremes_fixture::build_biological_extremes_corpus(tmp.path())
+        .expect("build biological extremes corpus");
+
+    for (label, reader) in [
+        ("PVOVF1", corpus.pvovf1_reader),
+        ("legacy", corpus.legacy_reader),
+    ] {
+        let env = ReaderOnlyDslEnv(reader);
+        let eval_q = |q: &str| -> roaring::RoaringBitmap {
+            let expr = FilterExpr::parse(q).unwrap_or_else(|e| panic!("{label} parse `{q}`: {e}"));
+            DslEval::new(&env)
+                .evaluate_filter_expr(&expr)
+                .unwrap_or_else(|e| panic!("{label} eval `{q}`: {e}"))
+        };
+        // FMN2_HUMAN regression: exact pro=310, pro_pct ≈ 18% (never clamped 255/1722 = 14.8%)
+        let fmn2 = eval_q("gene = 'FMN2' AND pro = 310 AND pro_pct >= 17.5 AND pro_pct <= 18.5");
+        assert_eq!(fmn2.len(), 1, "{label}: FMN2_HUMAN pro_pct overflow check");
+
+        // Tenths 301..=304 around KD19 = 1.60 boundary + `("VXX")*20` independence
+        let t301_303 = eval_q("gene ^= 'HYD30' AND max_hydro_19 < 1.60");
+        assert_eq!(t301_303.len(), 3, "{label}: expected HYD301..HYD303 < 1.60");
+        let t304 = eval_q("gene = 'HYD304' AND max_hydro_19 >= 1.60");
+        assert_eq!(t304.len(), 1, "{label}: expected HYD304 >= 1.60");
+        let vxx = eval_q("gene = 'VXX1' AND tm_helices = 0");
+        assert_eq!(vxx.len(), 1, "{label}: expected VXX*20 tm_helices == 0");
+    }
+}

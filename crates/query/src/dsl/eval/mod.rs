@@ -551,6 +551,18 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         Ok(self.evaluate_filter_expr_with_cluster_count(expr)?.0)
     }
 
+    /// Test-only unoptimized evaluator bypassing [`optimize_filter_expr_with_curated_sp`] so
+    /// metamorphic property tests directly verify `eval(unoptimized) == eval(optimized)`.
+    #[cfg(test)]
+    pub(crate) fn evaluate_filter_expr_unoptimized(
+        self,
+        expr: &FilterExpr,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let _budget_scope = pvault_storage::config::QueryBudgetScope::enter();
+        let base_cands = self.universe_mask();
+        Ok(self.eval_top_expr_with_cluster_count(expr, base_cands)?.0)
+    }
+
     pub(crate) fn evaluate_filter_expr_with_cluster_count(
         self,
         expr: &FilterExpr,
