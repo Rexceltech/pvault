@@ -984,11 +984,91 @@ impl AndConjunctionState {
     }
 
     #[inline]
-    fn metric_forced_exact_zero(&self, metric: BiophysicsMetric) -> bool {
-        self.float_bounds
-            .get(metric as usize)
-            .and_then(|slot| *slot)
-            .is_some_and(ExactF32Interval::is_forced_zero)
+    fn float_bound_below_min_dto(&self, metric: BiophysicsMetric, min_dto: f32) -> bool {
+        min_dto > 0.0
+            && self
+                .float_bounds
+                .get(metric as usize)
+                .and_then(|slot| *slot)
+                .is_some_and(|iv| iv.strictly_below(min_dto))
+    }
+
+    #[inline]
+    fn conservative_display_floor_2dp(min_raw: f64) -> f32 {
+        if min_raw <= 0.005 + 1e-6 {
+            0.0
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "display-rounded 2-decimal percentage/index floor is finite and fits in f32"
+            )]
+            {
+                (((min_raw - 1e-6) * 100.0).round() / 100.0) as f32
+            }
+        }
+    }
+
+    #[inline]
+    fn conservative_display_floor_3dp(min_raw: f64) -> f32 {
+        if min_raw <= 0.0005 + 1e-7 {
+            0.0
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "display-rounded 3-decimal metric floor is finite and fits in f32"
+            )]
+            {
+                (((min_raw - 1e-7) * 1000.0).round() / 1000.0) as f32
+            }
+        }
+    }
+
+    fn motif_impossible_by_display_rounded_floor(
+        &self,
+        b: &pvault_core::prosite::MotifCompositionBounds,
+    ) -> bool {
+        let max_len = self.seq_len_iv.hi;
+        if max_len == 0 {
+            return false;
+        }
+        let max_len_f = f64::from(max_len);
+        let pct_floor = |min_cnt: u16| -> f32 {
+            if min_cnt == 0 {
+                0.0
+            } else {
+                Self::conservative_display_floor_2dp(100.0 * f64::from(min_cnt) / max_len_f)
+            }
+        };
+        let fcr_floor = if b.min_charged_dekr == 0 {
+            0.0
+        } else {
+            Self::conservative_display_floor_3dp(f64::from(b.min_charged_dekr) / max_len_f)
+        };
+        let a280_floor = if b.min_trp_tyr >= 1 || b.min_cys >= 2 {
+            let min_ext = f64::from(b.min_trp_tyr) * 1490.0 + f64::from(b.min_cys / 2) * 125.0;
+            let max_mw = 18.02 + 187.8 * max_len_f;
+            Self::conservative_display_floor_3dp(min_ext / max_mw)
+        } else {
+            0.0
+        };
+        let entropy_floor = if b.min_distinct_canon_classes >= 2 {
+            let n = f64::from(max_len.max(2));
+            let p = 1.0 / n;
+            let q = 1.0 - p;
+            Self::conservative_display_floor_3dp(-(p * p.log2() + q * q.log2()))
+        } else {
+            0.0
+        };
+        self.float_bound_below_min_dto(BiophysicsMetric::CysPct, pct_floor(b.min_cys))
+            || self
+                .float_bound_below_min_dto(BiophysicsMetric::AromaticPct, pct_floor(b.min_aromatic))
+            || self.float_bound_below_min_dto(
+                BiophysicsMetric::AliphaticIndex,
+                pct_floor(b.min_aliphatic),
+            )
+            || self.float_bound_below_min_dto(BiophysicsMetric::FractionChargedResidues, fcr_floor)
+            || self.float_bound_below_min_dto(BiophysicsMetric::Uv280Extinction, a280_floor)
+            || self.float_bound_below_min_dto(BiophysicsMetric::ShannonEntropyBits, entropy_floor)
     }
 
     fn motif_is_statically_impossible(&self, pattern: &crate::prosite::PrositePattern) -> bool {
@@ -998,24 +1078,13 @@ impl AndConjunctionState {
         let impossible_by_lower = b.min_cys > self.max_cys_count
             || b.min_trp_tyr > self.max_trp_tyr_count
             || b.min_pro > self.max_pro_count
-            || (b.min_cys >= 1
-                && (self.max_cys_pct_q == 0
-                    || self.metric_forced_exact_zero(BiophysicsMetric::CysPct)))
-            || (b.min_aromatic >= 1
-                && (self.max_aromatic_pct_q == 0
-                    || self.metric_forced_exact_zero(BiophysicsMetric::AromaticPct)))
-            || (b.min_charged_dekr >= 1
-                && (self.max_fcr_q == 0
-                    || self.metric_forced_exact_zero(BiophysicsMetric::FractionChargedResidues)))
-            || (b.min_aliphatic >= 1
-                && (self.max_ai_q == 0
-                    || self.metric_forced_exact_zero(BiophysicsMetric::AliphaticIndex)))
-            || ((b.min_trp_tyr >= 1 || b.min_cys >= 2)
-                && (self.max_a280_q == 0
-                    || self.metric_forced_exact_zero(BiophysicsMetric::Uv280Extinction)))
-            || (b.min_distinct_canon_classes >= 2
-                && (self.max_entropy_q == 0
-                    || self.metric_forced_exact_zero(BiophysicsMetric::ShannonEntropyBits)))
+            || (b.min_cys >= 1 && self.max_cys_pct_q == 0)
+            || (b.min_aromatic >= 1 && self.max_aromatic_pct_q == 0)
+            || (b.min_charged_dekr >= 1 && self.max_fcr_q == 0)
+            || (b.min_aliphatic >= 1 && self.max_ai_q == 0)
+            || ((b.min_trp_tyr >= 1 || b.min_cys >= 2) && self.max_a280_q == 0)
+            || (b.min_distinct_canon_classes >= 2 && self.max_entropy_q == 0)
+            || self.motif_impossible_by_display_rounded_floor(b)
             || b.required_min_hydro_19_q(max_wy_u8)
                 .is_some_and(|req_q| req_q > self.max_hydro_19_q);
         let impossible_by_upper = b.max_cys.is_some_and(|hi| hi < self.min_cys_count)

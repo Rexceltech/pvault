@@ -257,13 +257,13 @@ fn test_rm79_motif_biophysics_contradictions_and_both_termini_len() {
     for q in [
         "motif = '<M-x(10,20)-K>' AND len > 25",
         "motif = '<M-x(10,20)-K>' AND len < 12",
-        "motif = '[DE]-x(2)-[RK]' AND fcr = 0",
-        "motif = '[AVIL]-x(2)-[DE]' AND aliphatic_index = 0",
-        "motif = '[FWY]-x(2)-C' AND aromatic_pct = 0",
-        "motif = 'C-x(2)-C' AND cys_pct = 0",
-        "motif = 'C-x(2)-C' AND a280 = 0",
-        "motif = 'W-x(2)-A' AND a280 = 0",
-        "motif = '[DE]-x(2)-[RK]' AND seq_entropy = 0",
+        "motif = '[DE]-x(2)-[RK]' AND fcr = 0 AND len <= 1000",
+        "motif = '[AVIL]-x(2)-[DE]' AND aliphatic_index = 0 AND len <= 1000",
+        "motif = '[FWY]-x(2)-C' AND aromatic_pct = 0 AND len <= 1000",
+        "motif = 'C-x(2)-C' AND cys_pct = 0 AND len <= 1000",
+        "motif = 'C-x(2)-C' AND a280 = 0 AND len <= 1000",
+        "motif = 'W-x(2)-A' AND a280 = 0 AND len <= 1000",
+        "motif = '[DE]-x(2)-[RK]' AND seq_entropy = 0 AND len <= 1000",
         "motif = '[LIVMF](19)' AND max_hydro_19 <= 0",
         "n_term_gravy > 4.6",
         "c_term_gravy < -4.6",
@@ -281,10 +281,28 @@ fn test_rm79_motif_biophysics_contradictions_and_both_termini_len() {
         assert_eq!(plan.expr, FilterExpr::Empty);
     }
 
+    // Without an upper length bound, long proteins (`<= 65,535` aa) can display-round to `0.00`/`0.000`,
+    // so `optimize_filter_expr` must NOT fold `motif AND <metric> = 0` to Empty (`INV-OPT-SEMANTIC-EQUIVALENCE`),
+    // and monotonicity holds across `<= 0.00009` vs `<= 0.0001`.
+    for q in [
+        "motif = '[DE]-x(2)-[RK]' AND fcr = 0",
+        "motif = '[DE]-x(2)-[RK]' AND fcr <= 0.00009",
+        "motif = '[DE]-x(2)-[RK]' AND fcr <= 0.0001",
+        "motif = 'C-x(2)-C' AND a280 = 0",
+        "motif = 'C-x(2)-C' AND cys_pct = 0",
+    ] {
+        let e = FilterExpr::parse(q).expect(q);
+        assert!(
+            !optimize_filter_expr(&e).short_circuited_empty,
+            "unbounded-length '{q}' must remain satisfiable for long display-rounded proteins"
+        );
+    }
+
     // Methionine ('M') has zero weight in Ikai (1980) aliphatic index, so '[LIVM]' must not
     // falsely fold `aliphatic_index = 0` to Empty (`INV-OPT-SEMANTIC-EQUIVALENCE`).
-    let non_empty_expr = FilterExpr::parse("motif = '[LIVM]-x(2)-[DE]' AND aliphatic_index = 0")
-        .expect("parse [LIVM] + aliphatic_index = 0");
+    let non_empty_expr =
+        FilterExpr::parse("motif = '[LIVM]-x(2)-[DE]' AND aliphatic_index = 0 AND len <= 1000")
+            .expect("parse [LIVM] + aliphatic_index = 0");
     assert!(!optimize_filter_expr(&non_empty_expr).short_circuited_empty);
 }
 

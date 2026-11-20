@@ -104,8 +104,8 @@ impl ExactF32Interval {
     }
 
     #[inline]
-    pub(crate) const fn is_forced_zero(self) -> bool {
-        !self.empty && self.lo <= 0.0 && self.hi <= 1e-4
+    pub(crate) fn strictly_below(self, min_val: f32) -> bool {
+        self.empty || self.hi < min_val || (self.hi <= min_val && !self.hi_incl)
     }
 
     #[inline]

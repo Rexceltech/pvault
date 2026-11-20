@@ -1383,6 +1383,22 @@ fn build_lane2a_pvovf1_fixture_vault(
     neutral_hist.extend(std::iter::repeat_n(Residue::H, 12));
     neutral_hist.extend(std::iter::repeat_n(Residue::A, 100));
 
+    // Long low-density motif carrier (`DAAK + CAAC + 4092 A`, `len = 4,100`):
+    // `fcr = 2/4100 = 0.000488 -> dto.fcr = 0.000` and `a280 = 125/mw ≈ 0.000428 -> dto.a280 = 0.000`.
+    // Verifies `eval(optimize(E)) == eval(E)` on `motif = '[DE]-x(2)-[RK]' AND fcr = 0` and `motif = 'C-x(2)-C' AND a280 = 0`.
+    let mut long_zero_display = Vec::with_capacity(4100);
+    long_zero_display.extend_from_slice(&[
+        Residue::D,
+        Residue::A,
+        Residue::A,
+        Residue::K,
+        Residue::C,
+        Residue::A,
+        Residue::A,
+        Residue::C,
+    ]);
+    long_zero_display.extend(std::iter::repeat_n(Residue::A, 4092));
+
     let seqs = [
         ("GIANT_POS", giant_pos),
         ("NEG_IDR", neg_idr),
@@ -1390,6 +1406,7 @@ fn build_lane2a_pvovf1_fixture_vault(
         ("OFF_GRID", off_grid),
         ("HIGH_A280", high_a280),
         ("NEUTRAL_H12", neutral_hist),
+        ("LONG_ZERO_DISP", long_zero_display),
     ];
     let dtos: Vec<BiophysicsSummaryDto> = seqs
         .iter()
@@ -1463,7 +1480,7 @@ fn test_wave2_lane2a_pvovf1_all_capped_columns_and_hybrid_float_precision() {
     };
 
     // P0-6 & P1-1: Excluded middle & exact PVOVF1 queries across saturated columns.
-    let all_ids = vec![0, 1, 2, 3, 4, 5];
+    let all_ids = vec![0, 1, 2, 3, 4, 5, 6];
     for (q, expected) in [
         ("mw <= 655350 OR mw > 655350", all_ids.clone()),
         ("mw >= 700000", vec![0]),
@@ -1501,6 +1518,50 @@ fn test_wave2_lane2a_pvovf1_all_capped_columns_and_hybrid_float_precision() {
     // after PVOVF1 SentinelOnly prefiltering (`DslEval::evaluate_filter_expr` bypasses optimizer).
     assert_eq!(eval_q("longest_idr < 255 AND longest_idr >= 300"), vec![]);
     assert_lane2a_hybrid_float_edge_cases(&dtos, &eval_q);
+    assert_lane2a_long_motif_zero_display_opt_parity(&env, &dtos);
+}
+
+fn assert_lane2a_long_motif_zero_display_opt_parity(
+    env: &crate::dsl::eval::context::ReaderOnlyDslEnv<pvault_storage::backend::LocalMmapStorage>,
+    dtos: &[pvault_core::biophysics::BiophysicsSummaryDto],
+) {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::optimizer::optimize_filter_expr;
+    use pvault_core::biophysics::BiophysicsMetric;
+
+    assert_eq!(
+        dtos[6].metric_value(BiophysicsMetric::FractionChargedResidues),
+        Some(0.0)
+    );
+    assert_eq!(
+        dtos[6].metric_value(BiophysicsMetric::Uv280Extinction),
+        Some(0.0)
+    );
+    for q in [
+        "motif = '[DE]-x(2)-[RK]' AND fcr = 0",
+        "motif = '[DE]-x(2)-[RK]' AND fcr <= 0.00009",
+        "motif = '[DE]-x(2)-[RK]' AND fcr <= 0.0001",
+        "motif = 'C-x(2)-C' AND a280 = 0",
+    ] {
+        let raw = FilterExpr::parse(q).expect(q);
+        let opt = optimize_filter_expr(&raw);
+        assert!(
+            !opt.short_circuited_empty,
+            "optimizer must not fold '{q}' to Empty"
+        );
+        let raw_ids: Vec<u32> = DslEval::new(env)
+            .evaluate_filter_expr(&raw)
+            .expect(q)
+            .iter()
+            .collect();
+        let opt_ids: Vec<u32> = DslEval::new(env)
+            .evaluate_filter_expr(&opt.expr)
+            .expect(q)
+            .iter()
+            .collect();
+        assert_eq!(raw_ids, vec![6], "expected seq 6 to match '{q}'");
+        assert_eq!(opt_ids, raw_ids, "optimizer-evaluator divergence on '{q}'");
+    }
 }
 
 fn assert_lane2a_hybrid_float_edge_cases(
