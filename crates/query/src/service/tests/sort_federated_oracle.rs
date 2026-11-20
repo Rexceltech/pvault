@@ -35,6 +35,7 @@ use crate::service::{
 #[derive(Clone)]
 struct SortOracleRow {
     seq_id: u32,
+    accession: String,
     seq_len: u16,
     centroid_len: u16,
     pct_id: u8,
@@ -180,6 +181,7 @@ fn extract_sort_rows(
         });
         out.push(SortOracleRow {
             seq_id: raw_id,
+            accession: reader.metadata().get_accession(sid).expect("seq accession"),
             seq_len: entry.seq_len,
             centroid_len: cmeta.centroid_len,
             pct_id: entry.pct_id_to_centroid,
@@ -840,141 +842,489 @@ proptest! {
     }
 }
 
+fn phase1_prefix_keys(chain: &FilterSortChain) -> &[FilterSortOrder] {
+    let keys = chain.as_slice();
+    for (i, &k) in keys.iter().enumerate() {
+        if !is_exact_phase1_order(k) {
+            return &keys[..=i];
+        }
+    }
+    keys
+}
+
+fn cmp_phase1_keys(a: &SortOracleRow, b: &SortOracleRow, keys: &[FilterSortOrder]) -> Ordering {
+    for &k in keys {
+        let ord = cmp_phase1_field(a, b, k);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+fn cmp_exact_f32_chain(a: &SortOracleRow, b: &SortOracleRow, chain: FilterSortChain) -> Ordering {
+    for &k in chain.as_slice() {
+        let ord = cmp_exact_f32_field(a, b, k);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+fn oracle_multikey_page(
+    rows: &[SortOracleRow],
+    chain: FilterSortChain,
+    offset: u64,
+    limit: u16,
+) -> Vec<u32> {
+    let prefix = phase1_prefix_keys(&chain);
+    let mut cands: Vec<&SortOracleRow> = rows.iter().collect();
+    cands.sort_by(|a, b| cmp_phase1_keys(a, b, prefix).then_with(|| a.seq_id.cmp(&b.seq_id)));
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let end = start.saturating_add(usize::from(limit)).min(cands.len());
+    if start >= end {
+        return Vec::new();
+    }
+    let needs_refine = chain.as_slice().iter().any(|&k| !is_exact_phase1_order(k));
+    if !needs_refine {
+        return cands[start..end].iter().map(|r| r.seq_id).collect();
+    }
+    let min_row = cands[start];
+    let max_row = cands[end - 1];
+    let band_start = cands.partition_point(|r| cmp_phase1_keys(r, min_row, prefix).is_lt());
+    let band_end = cands.partition_point(|r| !cmp_phase1_keys(r, max_row, prefix).is_gt());
+    let mut band = cands[band_start..band_end].to_vec();
+    band.sort_by(|a, b| cmp_exact_f32_chain(a, b, chain).then_with(|| a.seq_id.cmp(&b.seq_id)));
+    let rel_start = start.saturating_sub(band_start);
+    let rel_take = end.saturating_sub(start);
+    band.into_iter()
+        .skip(rel_start)
+        .take(rel_take)
+        .map(|r| r.seq_id)
+        .collect()
+}
+
+fn oracle_federated_page(
+    vaults: &[(&str, &[SortOracleRow])],
+    chain: FilterSortChain,
+    offset: u64,
+    limit: u16,
+) -> Vec<(String, u32, String)> {
+    let prefix = phase1_prefix_keys(&chain);
+    let mut merged: Vec<(usize, &str, &SortOracleRow)> = Vec::new();
+    for (v_idx, &(v_name, rows)) in vaults.iter().enumerate() {
+        for r in rows {
+            merged.push((v_idx, v_name, r));
+        }
+    }
+    merged.sort_by(|(va, _, a), (vb, _, b)| {
+        cmp_phase1_keys(a, b, prefix)
+            .then_with(|| va.cmp(vb))
+            .then_with(|| a.seq_id.cmp(&b.seq_id))
+    });
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let end = start.saturating_add(usize::from(limit)).min(merged.len());
+    if start >= end {
+        return Vec::new();
+    }
+    let needs_refine = chain.as_slice().iter().any(|&k| !is_exact_phase1_order(k));
+    if !needs_refine {
+        return merged[start..end]
+            .iter()
+            .map(|&(_, vn, r)| (vn.to_owned(), r.seq_id, r.accession.clone()))
+            .collect();
+    }
+    let min_row = merged[start].2;
+    let max_row = merged[end - 1].2;
+    let band_start =
+        merged.partition_point(|(_, _, r)| cmp_phase1_keys(r, min_row, prefix).is_lt());
+    let band_end = merged.partition_point(|(_, _, r)| !cmp_phase1_keys(r, max_row, prefix).is_gt());
+    let mut band = merged[band_start..band_end].to_vec();
+    band.sort_by(|(va, _, a), (vb, _, b)| {
+        cmp_exact_f32_chain(a, b, chain)
+            .then_with(|| va.cmp(vb))
+            .then_with(|| a.seq_id.cmp(&b.seq_id))
+    });
+    let rel_start = start.saturating_sub(band_start);
+    let rel_take = end.saturating_sub(start);
+    band.into_iter()
+        .skip(rel_start)
+        .take(rel_take)
+        .map(|(_, vn, r)| (vn.to_owned(), r.seq_id, r.accession.clone()))
+        .collect()
+}
+
+fn parse_fasta_accessions(bytes: &[u8]) -> Vec<String> {
+    std::str::from_utf8(bytes)
+        .expect("utf8 fasta")
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix('>')
+                .map(|hdr| hdr.split_whitespace().next().unwrap_or("").to_owned())
+        })
+        .collect()
+}
+
+fn fetch_multikey_page(
+    svc: &VaultService<LocalMmapStorage>,
+    chain: FilterSortChain,
+    offset: u64,
+    limit: u16,
+) -> Vec<u32> {
+    let page = FilterPageRequest {
+        offset,
+        limit,
+        sort: chain.primary(),
+        sort_chain: chain,
+        projection: FilterRecordProjection {
+            biophysics: FilterBiophysicsMode::ExactResidueDecode,
+            ..FilterRecordProjection::FULL
+        },
+        ..FilterPageRequest::default()
+    };
+    svc.filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(page))
+        .expect("multi-key page")
+        .summary
+        .records
+        .iter()
+        .map(|r| r.seq_id)
+        .collect()
+}
+
+fn assert_distinct_overflow_cross_page(label: &str, svc: &VaultService<LocalMmapStorage>) {
+    let fetch_one = |sort: FilterSortOrder, offset: u64| {
+        let mut recs = svc
+            .filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(
+                FilterPageRequest {
+                    offset,
+                    limit: 1,
+                    sort,
+                    projection: FilterRecordProjection {
+                        biophysics: FilterBiophysicsMode::ExactResidueDecode,
+                        ..FilterRecordProjection::FULL
+                    },
+                    ..FilterPageRequest::default()
+                },
+            ))
+            .expect("overflow page")
+            .summary
+            .records;
+        recs.pop().expect("non-empty overflow page")
+    };
+
+    // `mw_desc` at limit=1 straddles distinct > 655_350 Da overflow ranks (TTN ~1.43 MDa > MWHI ~680 kDa > MWLO ~615 kDa)
+    let mw0 = fetch_one(FilterSortOrder::MwDesc, 0);
+    let mw1 = fetch_one(FilterSortOrder::MwDesc, 1);
+    let mw2 = fetch_one(FilterSortOrder::MwDesc, 2);
+    assert_ne!(mw0.seq_id, mw1.seq_id, "{label}: mw_desc duplicate p0/p1");
+    assert_ne!(mw1.seq_id, mw2.seq_id, "{label}: mw_desc duplicate p1/p2");
+    assert!(
+        mw0.biophysics.mw_da > 1_400_000.0 && mw1.biophysics.mw_da > 655_350.0,
+        "{label}: mw_desc limit=1 must straddle two distinct >655_350 Da giants ({}, {})",
+        mw0.biophysics.mw_da,
+        mw1.biophysics.mw_da
+    );
+    assert!(mw0.biophysics.mw_da > mw1.biophysics.mw_da, "{label}");
+    assert!(mw1.biophysics.mw_da >= mw2.biophysics.mw_da, "{label}");
+
+    // `charge_desc`, `charge_asc`, `a280_desc` distinct-rank overflow cross-page monotonicity
+    let ch_hi0 = fetch_one(FilterSortOrder::ChargeDesc, 0);
+    let ch_hi1 = fetch_one(FilterSortOrder::ChargeDesc, 1);
+    assert_ne!(ch_hi0.seq_id, ch_hi1.seq_id, "{label}: charge_desc dup");
+    assert!(ch_hi0.biophysics.net_charge_ph74 >= 120.0, "{label}");
+    assert!(
+        ch_hi0.biophysics.net_charge_ph74 >= ch_hi1.biophysics.net_charge_ph74,
+        "{label}"
+    );
+
+    let ch_lo0 = fetch_one(FilterSortOrder::ChargeAsc, 0);
+    let ch_lo1 = fetch_one(FilterSortOrder::ChargeAsc, 1);
+    assert_ne!(ch_lo0.seq_id, ch_lo1.seq_id, "{label}: charge_asc dup");
+    assert!(ch_lo0.biophysics.net_charge_ph74 <= -150.0, "{label}");
+    assert!(
+        ch_lo0.biophysics.net_charge_ph74 <= ch_lo1.biophysics.net_charge_ph74,
+        "{label}"
+    );
+
+    let a0 = fetch_one(FilterSortOrder::A280Desc, 0);
+    let a1 = fetch_one(FilterSortOrder::A280Desc, 1);
+    assert_ne!(a0.seq_id, a1.seq_id, "{label}: a280_desc dup");
+    assert!(a0.biophysics.a280 >= 8.5, "{label}");
+    assert!(a0.biophysics.a280 >= a1.biophysics.a280, "{label}");
+}
+
 #[test]
 fn test_multikey_and_federated_cross_page_exact_monotonicity() {
     let fx = &*SORT_ORACLE_FIXTURE;
-    // 1. Multi-key exact chains: `longest_idr_desc,len_asc`, `tm_helices_asc,len_desc`, `plddt_desc,len_asc`
-    for (svc, chain_str) in [
-        (&fx.bio_pvovf1_svc, "longest_idr_desc,len_asc"),
-        (&fx.bio_legacy_svc, "longest_idr_desc,len_asc"),
-        (&fx.bio_pvovf1_svc, "tm_helices_asc,len_desc"),
-        (&fx.bio_legacy_svc, "tm_helices_asc,len_desc"),
-        (&fx.p3d_fl_svc, "plddt_desc,len_asc"),
-        (&fx.p3d_slice_svc, "plddt_desc,len_asc"),
-        (&fx.p3d_fl_svc, "resolution_asc,len_asc"),
-        (&fx.p3d_fl_svc, "hinge_rmsd_desc,len_desc"),
+    // 1. Multi-key Exact Phase-1 chains verified against independent `oracle_multikey_page` + pairwise monotonicity
+    for (svc, rows, chain_str) in [
+        (
+            &fx.bio_pvovf1_svc,
+            &fx.bio_pvovf1_rows,
+            "longest_idr_desc,len_asc",
+        ),
+        (
+            &fx.bio_legacy_svc,
+            &fx.bio_legacy_rows,
+            "longest_idr_desc,len_asc",
+        ),
+        (
+            &fx.bio_pvovf1_svc,
+            &fx.bio_pvovf1_rows,
+            "tm_helices_asc,len_desc",
+        ),
+        (
+            &fx.bio_legacy_svc,
+            &fx.bio_legacy_rows,
+            "tm_helices_asc,len_desc",
+        ),
+        (&fx.p3d_fl_svc, &fx.p3d_fl_rows, "plddt_desc,len_asc"),
+        (&fx.p3d_slice_svc, &fx.p3d_slice_rows, "plddt_desc,len_asc"),
+        (&fx.p3d_fl_svc, &fx.p3d_fl_rows, "resolution_asc,len_asc"),
+        (&fx.p3d_fl_svc, &fx.p3d_fl_rows, "hinge_rmsd_desc,len_desc"),
     ] {
         let chain = FilterSortChain::parse_str(chain_str).expect("parse chain");
-        let fetch = |offset: u64, limit: u16| -> Vec<u32> {
-            let page = FilterPageRequest {
-                offset,
-                limit,
-                sort: chain.primary(),
-                sort_chain: chain,
-                ..FilterPageRequest::default()
-            };
-            svc.filter_metadata_with_summary(
-                &MetadataFilterSpec::new(FilterExpr::All).with_page(page),
-            )
-            .expect("multi-key page")
-            .summary
-            .records
-            .iter()
-            .map(|r| r.seq_id)
-            .collect()
-        };
         let p = 3u16;
         let mut concat = Vec::new();
-        concat.extend(fetch(0, p));
-        concat.extend(fetch(u64::from(p), p));
-        concat.extend(fetch(2 * u64::from(p), p));
-        let full_3p = fetch(0, p * 3);
+        concat.extend(fetch_multikey_page(svc, chain, 0, p));
+        concat.extend(fetch_multikey_page(svc, chain, u64::from(p), p));
+        concat.extend(fetch_multikey_page(svc, chain, 2 * u64::from(p), p));
+        let full_3p = fetch_multikey_page(svc, chain, 0, p * 3);
+        let expected_3p = oracle_multikey_page(rows, chain, 0, p * 3);
         assert_eq!(
             concat, full_3p,
-            "multi-key cross-page mismatch for `{chain_str}`"
+            "multi-key cross-page concat mismatch for `{chain_str}`"
         );
+        assert_eq!(
+            full_3p, expected_3p,
+            "multi-key ground-truth oracle mismatch for `{chain_str}`"
+        );
+        for w in full_3p.windows(2) {
+            assert_ne!(w[0], w[1], "duplicate seq_id in `{chain_str}`");
+            let ord = cmp_phase1_keys(&rows[w[0] as usize], &rows[w[1] as usize], chain.as_slice())
+                .then_with(|| w[0].cmp(&w[1]));
+            assert_eq!(
+                ord,
+                Ordering::Less,
+                "non-monotonic multi-key order for `{chain_str}`: {} before {}",
+                w[0],
+                w[1]
+            );
+        }
     }
 
-    // 2. Overflow `mw_desc` materialized cross-page monotonicity (`Page 1 >= Page 2`, zero duplicates)
-    for (label, svc) in [
-        ("PVOVF1", &fx.bio_pvovf1_svc),
-        ("legacy", &fx.bio_legacy_svc),
+    // 2. Multi-key Two-Stage Continuous-f32 tie-band-expanded equivalence (`mw_desc,len_asc`, etc.)
+    for (label, svc, rows) in [
+        ("PVOVF1", &fx.bio_pvovf1_svc, &fx.bio_pvovf1_rows),
+        ("legacy", &fx.bio_legacy_svc, &fx.bio_legacy_rows),
     ] {
-        let p1 = svc
-            .filter_metadata_with_summary(
-                &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
-                    0,
-                    3,
-                    FilterSortOrder::MwDesc,
-                )),
+        for chain_str in [
+            "mw_desc,len_asc",
+            "gravy_desc,len_asc",
+            "charge_desc,len_asc",
+        ] {
+            let chain = FilterSortChain::parse_str(chain_str).expect("parse cont chain");
+            for (offset, limit) in [(0u64, 4u16), (4, 4), (8, 4), (0, 12)] {
+                let got = fetch_multikey_page(svc, chain, offset, limit);
+                let expected = oracle_multikey_page(rows, chain, offset, limit);
+                assert_eq!(
+                    got, expected,
+                    "{label}: multi-key continuous-f32 tie-band oracle mismatch for `{chain_str}` off={offset} lim={limit}"
+                );
+                for w in got.windows(2) {
+                    assert_ne!(w[0], w[1], "{label}: duplicate in `{chain_str}`");
+                    let ord =
+                        cmp_exact_f32_chain(&rows[w[0] as usize], &rows[w[1] as usize], chain)
+                            .then_with(|| w[0].cmp(&w[1]));
+                    assert_eq!(
+                        ord,
+                        Ordering::Less,
+                        "{label}: non-monotonic within-page `{chain_str}`"
+                    );
+                }
+            }
+        }
+        assert_distinct_overflow_cross_page(label, svc);
+    }
+}
+
+fn fetch_federated_triple(
+    roster: &[(&str, VaultService<LocalMmapStorage>)],
+    sort: FilterSortOrder,
+    offset: u64,
+    limit: u16,
+) -> Vec<(String, u32, String)> {
+    let page = FilterPageRequest {
+        offset,
+        limit,
+        sort,
+        projection: FilterRecordProjection {
+            biophysics: FilterBiophysicsMode::ExactResidueDecode,
+            ..FilterRecordProjection::FULL
+        },
+        ..FilterPageRequest::default()
+    };
+    let spec = MetadataFilterSpec::new(FilterExpr::All).with_page(page);
+    let sum = federated_filter_metadata_with_summary(roster, &spec).expect("fed sum");
+    let mat = federated_materialize_filtered_seq_page(roster, &spec, page).expect("fed mat");
+    let fasta = federated_export_filtered_fasta(roster, &spec, page).expect("fed fasta");
+    let sum_triples: Vec<(String, u32, String)> = sum
+        .records
+        .iter()
+        .map(|r| {
+            (
+                r.vault.clone().unwrap_or_default(),
+                r.seq_id,
+                r.accession.clone(),
             )
-            .expect("mw page 1")
-            .summary
-            .records;
-        let p2 = svc
-            .filter_metadata_with_summary(
-                &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
-                    3,
-                    3,
-                    FilterSortOrder::MwDesc,
-                )),
+        })
+        .collect();
+    let mat_triples: Vec<(String, u32, String)> = mat
+        .iter()
+        .map(|r| {
+            (
+                r.vault.clone().unwrap_or_default(),
+                r.seq_id,
+                r.accession.clone(),
             )
-            .expect("mw page 2")
-            .summary
-            .records;
-        assert!(
-            p1.last().expect("p1").biophysics.mw_da >= p2.first().expect("p2").biophysics.mw_da,
-            "{label}: mw_desc Page 1 last ({}) < Page 2 first ({})",
-            p1.last().expect("p1").biophysics.mw_da,
-            p2.first().expect("p2").biophysics.mw_da
-        );
+        })
+        .collect();
+    assert_eq!(
+        sum_triples, mat_triples,
+        "fed summary vs materialize mismatch for {sort:?} off={offset} lim={limit}"
+    );
+    let fasta_accs = parse_fasta_accessions(&fasta);
+    let sum_accs: Vec<String> = sum_triples.iter().map(|(_, _, a)| a.clone()).collect();
+    assert_eq!(
+        fasta_accs, sum_accs,
+        "fed FASTA accession order mismatch for {sort:?} off={offset} lim={limit}"
+    );
+    sum_triples
+}
+
+fn assert_federated_p3d_missing_last(
+    fx: &SortOracleFixture,
+    sort: FilterSortOrder,
+    triples: &[(String, u32, String)],
+) {
+    let mut seen_missing = false;
+    for (v_name, sid, _) in triples {
+        let rows = if v_name == "p3d_fl" {
+            &fx.p3d_fl_rows
+        } else {
+            &fx.bio_pvovf1_rows
+        };
+        let r = &rows[*sid as usize];
+        let has_val = if sort == FilterSortOrder::PlddtDesc {
+            r.p3d_best_plddt.is_some()
+        } else {
+            r.p3d_best_res_h.is_some()
+        };
+        if has_val {
+            assert!(
+                !seen_missing,
+                "federated {sort:?}: present 3D metric appeared after missing-3D row"
+            );
+        } else {
+            seen_missing = true;
+        }
+    }
+}
+
+fn assert_federated_continuous_f32_tie_bands(
+    fx: &SortOracleFixture,
+    roster: &[(&str, VaultService<LocalMmapStorage>)],
+    oracle_vaults: &[(&str, &[SortOracleRow])],
+) {
+    for sort in [
+        FilterSortOrder::MwDesc,
+        FilterSortOrder::ChargeDesc,
+        FilterSortOrder::GravyDesc,
+        FilterSortOrder::ProPctDesc,
+    ] {
+        let chain = FilterSortChain::from_single(sort);
+        for (offset, limit) in [(0u64, 4u16), (4, 4), (8, 4), (0, 12)] {
+            let got = fetch_federated_triple(roster, sort, offset, limit);
+            let expected = oracle_federated_page(oracle_vaults, chain, offset, limit);
+            assert_eq!(
+                got, expected,
+                "federated continuous-f32 tie-band oracle mismatch for {sort:?} off={offset} lim={limit}"
+            );
+            for w in got.windows(2) {
+                assert_ne!((&w[0].0, w[0].1), (&w[1].0, w[1].1), "fed dup {sort:?}");
+                let lookup = |v: &str, sid: u32| -> (usize, &SortOracleRow) {
+                    if v == "bio_ovf" {
+                        (0, &fx.bio_pvovf1_rows[sid as usize])
+                    } else {
+                        (1, &fx.p3d_fl_rows[sid as usize])
+                    }
+                };
+                let (va, ra) = lookup(&w[0].0, w[0].1);
+                let (vb, rb) = lookup(&w[1].0, w[1].1);
+                let ord = cmp_exact_f32_field(ra, rb, sort)
+                    .then_with(|| va.cmp(&vb))
+                    .then_with(|| ra.seq_id.cmp(&rb.seq_id));
+                assert_eq!(
+                    ord,
+                    Ordering::Less,
+                    "federated within-page exact-f32 non-monotonic for {sort:?}"
+                );
+            }
+        }
     }
 }
 
 #[test]
 fn test_federated_cross_page_and_asymmetric_pdom_additivity() {
     let fx = &*SORT_ORACLE_FIXTURE;
-    // 3. 2-vault federated cross-page exact parity (`summary` == `materialize` == `fasta`)
     let roster = [
         ("bio_ovf", fx.bio_pvovf1_svc.clone()),
         ("p3d_fl", fx.p3d_fl_svc.clone()),
     ];
+    let oracle_vaults: [(&str, &[SortOracleRow]); 2] = [
+        ("bio_ovf", &fx.bio_pvovf1_rows),
+        ("p3d_fl", &fx.p3d_fl_rows),
+    ];
+
+    // 3a. 2-vault federated Exact Phase-1 orders against independent 2-vault oracle + FASTA order + missing-3D last
     for sort in [
         FilterSortOrder::LongestIdrDesc,
         FilterSortOrder::TmHelicesDesc,
         FilterSortOrder::CoiledCoilsDesc,
         FilterSortOrder::CysCountDesc,
+        FilterSortOrder::SeqLenDesc,
         FilterSortOrder::CentroidLenAsc,
         FilterSortOrder::CovAsc,
         FilterSortOrder::PlddtDesc,
         FilterSortOrder::ResolutionAsc,
     ] {
-        let fetch_fed = |offset: u64, limit: u16| -> Vec<(Option<String>, u32)> {
-            let page = FilterPageRequest::new(offset, limit, sort);
-            let spec = MetadataFilterSpec::new(FilterExpr::All).with_page(page);
-            let sum = federated_filter_metadata_with_summary(&roster, &spec).expect("fed sum");
-            let mat =
-                federated_materialize_filtered_seq_page(&roster, &spec, page).expect("fed mat");
-            let fasta = federated_export_filtered_fasta(&roster, &spec, page).expect("fed fasta");
-            let sum_pairs: Vec<_> = sum
-                .records
-                .iter()
-                .map(|r| (r.vault.clone(), r.seq_id))
-                .collect();
-            let mat_pairs: Vec<_> = mat.iter().map(|r| (r.vault.clone(), r.seq_id)).collect();
-            assert_eq!(
-                sum_pairs, mat_pairs,
-                "fed summary vs materialize for {sort:?}"
-            );
-            let fasta_cnt = std::str::from_utf8(&fasta)
-                .expect("utf8")
-                .lines()
-                .filter(|l| l.starts_with('>'))
-                .count();
-            assert_eq!(fasta_cnt, sum.records.len(), "fed fasta count for {sort:?}");
-            sum_pairs
-        };
         let p = 4u16;
         let mut concat = Vec::new();
-        concat.extend(fetch_fed(0, p));
-        concat.extend(fetch_fed(u64::from(p), p));
-        concat.extend(fetch_fed(2 * u64::from(p), p));
+        concat.extend(fetch_federated_triple(&roster, sort, 0, p));
+        concat.extend(fetch_federated_triple(&roster, sort, u64::from(p), p));
+        concat.extend(fetch_federated_triple(&roster, sort, 2 * u64::from(p), p));
+        let full_3p = fetch_federated_triple(&roster, sort, 0, p * 3);
+        let expected_3p =
+            oracle_federated_page(&oracle_vaults, FilterSortChain::from_single(sort), 0, p * 3);
         assert_eq!(
-            concat,
-            fetch_fed(0, p * 3),
-            "federated cross-page concat mismatch for {sort:?}"
+            concat, full_3p,
+            "federated exact cross-page concat mismatch for {sort:?}"
         );
+        assert_eq!(
+            full_3p, expected_3p,
+            "federated exact ground-truth oracle mismatch for {sort:?}"
+        );
+        if matches!(
+            sort,
+            FilterSortOrder::PlddtDesc | FilterSortOrder::ResolutionAsc
+        ) {
+            assert_federated_p3d_missing_last(fx, sort, &full_3p);
+        }
     }
+
+    // 3b. 2-vault federated Two-Stage Continuous-f32 tie-band-expanded equivalence across all 3 APIs
+    assert_federated_continuous_f32_tie_bands(fx, &roster, &oracle_vaults);
 
     // 4. Positive `arch` + `motif` exact additivity across asymmetric `.pdom` + unannotated roster
     let asym = [
