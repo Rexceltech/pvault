@@ -844,6 +844,21 @@ fn scan_ovf_pairs<V: Copy>(
     mut matches: impl FnMut(V) -> bool,
 ) -> RoaringBitmap {
     let mut out = MonotonicRunBitmap::new();
+    if let Some(c) = cand
+        && c.len() < u64::try_from(ids.len()).unwrap_or(u64::MAX)
+    {
+        for raw_id in c {
+            if umask.is_some_and(|u| !u.contains(raw_id)) {
+                continue;
+            }
+            if let Ok(pos) = ids.binary_search(&raw_id)
+                && matches(vals[pos])
+            {
+                out.push_monotonic(raw_id);
+            }
+        }
+        return out.into_bitmap();
+    }
     for (&raw_id, &val) in ids.iter().zip(vals.iter()) {
         if cand.is_some_and(|c| !c.contains(raw_id)) || umask.is_some_and(|u| !u.contains(raw_id)) {
             continue;

@@ -1376,12 +1376,20 @@ fn build_lane2a_pvovf1_fixture_vault(
     high_a280.extend(std::iter::repeat_n(Residue::W, 40));
     high_a280.extend(std::iter::repeat_n(Residue::A, 10));
 
+    // Physiologically neutral chain (`12 H + 100 A`, `charge ≈ -0.00303 -> charge_q = -1`,
+    // `dto.net_charge_ph74 == 0.00`) proving `q == ±1` preimage lower/upper bound `0.0` has
+    // zero false positives on `< 0.0` / `> 0.0` and zero false negatives on `= 0.0` / `>= 0.0`.
+    let mut neutral_hist = Vec::with_capacity(112);
+    neutral_hist.extend(std::iter::repeat_n(Residue::H, 12));
+    neutral_hist.extend(std::iter::repeat_n(Residue::A, 100));
+
     let seqs = [
         ("GIANT_POS", giant_pos),
         ("NEG_IDR", neg_idr),
         ("MULTI_TM", multi_tm),
         ("OFF_GRID", off_grid),
         ("HIGH_A280", high_a280),
+        ("NEUTRAL_H12", neutral_hist),
     ];
     let dtos: Vec<BiophysicsSummaryDto> = seqs
         .iter()
@@ -1455,29 +1463,30 @@ fn test_wave2_lane2a_pvovf1_all_capped_columns_and_hybrid_float_precision() {
     };
 
     // P0-6 & P1-1: Excluded middle & exact PVOVF1 queries across saturated columns.
+    let all_ids = vec![0, 1, 2, 3, 4, 5];
     for (q, expected) in [
-        ("mw <= 655350 OR mw > 655350", vec![0, 1, 2, 3, 4]),
+        ("mw <= 655350 OR mw > 655350", all_ids.clone()),
         ("mw >= 700000", vec![0]),
         ("cys > 255", vec![0]),
-        ("cys <= 280 OR cys > 280", vec![0, 1, 2, 3, 4]),
+        ("seq_id = 0 AND cys > 255", vec![0]),
+        ("seq_id = 1 AND cys > 255", vec![]),
+        ("cys <= 280 OR cys > 280", all_ids.clone()),
         ("pro > 255", vec![0]),
         ("trp_tyr > 255", vec![0]),
         ("charge > 70.0", vec![0]),
         ("charge < -70.0", vec![1]),
-        ("charge <= 70.0 OR charge > 70.0", vec![0, 1, 2, 3, 4]),
+        ("charge <= 70.0 OR charge > 70.0", all_ids.clone()),
         ("tm_helices >= 16", vec![2]),
-        ("tm_helices <= 15 OR tm_helices > 15", vec![0, 1, 2, 3, 4]),
-        (
-            "longest_idr <= 255 OR longest_idr > 255",
-            vec![0, 1, 2, 3, 4],
-        ),
+        ("tm_helices <= 15 OR tm_helices > 15", all_ids.clone()),
+        ("longest_idr <= 255 OR longest_idr > 255", all_ids.clone()),
         ("a280 > 10.0", vec![4]),
-        ("a280 <= 5.10 OR a280 > 5.10", vec![0, 1, 2, 3, 4]),
+        ("a280 <= 5.10 OR a280 > 5.10", all_ids),
         // Exact CysPct & ProPct on `255`-saturated sequence 0 (400/7200 = 5.56% vs clamped 3.54%).
         ("cys_pct > 4.5", vec![0]),
         ("pro_pct > 4.5", vec![0]),
         // P1-2: Off-grid & sub-bin continuous float precision.
         ("gravy > 0.0 AND gravy < 0.04", vec![3]),
+        ("gravy >= 0.0 AND gravy <= 0.04", vec![3]),
     ] {
         assert_eq!(eval_q(q), expected, "PVOVF1/float mismatch for {q}");
     }
@@ -1488,6 +1497,46 @@ fn test_wave2_lane2a_pvovf1_all_capped_columns_and_hybrid_float_precision() {
         .collect();
     assert!(expected_idr_ge_260.contains(&1));
     assert_eq!(eval_q("longest_idr >= 260"), expected_idr_ge_260);
+    assert_lane2a_hybrid_float_edge_cases(&dtos, &eval_q);
+}
+
+fn assert_lane2a_hybrid_float_edge_cases(
+    dtos: &[pvault_core::biophysics::BiophysicsSummaryDto],
+    eval_q: &impl Fn(&str) -> Vec<u32>,
+) {
+    // Physiologically neutral `12 H + 100 A` (`charge_q = -1, dto.net_charge_ph74 = 0.00`).
+    assert_eq!(
+        dtos[5].net_charge_ph74, 0.0,
+        "12 H + 100 A must display-round to 0.00 net charge"
+    );
+    for (q, expected) in [
+        ("seq_id = 5 AND charge = 0.0", vec![5]),
+        ("seq_id = 5 AND charge >= 0.0", vec![5]),
+        ("seq_id = 5 AND charge <= 0.0", vec![5]),
+        ("seq_id = 5 AND charge < 0.0", vec![]),
+        ("seq_id = 5 AND charge > 0.0", vec![]),
+    ] {
+        assert_eq!(eval_q(q), expected, "neutral charge mismatch for {q}");
+    }
+    assert_eq!(
+        eval_q("gravy >= 0.0 AND gravy <= 0.02"),
+        eval_q("gravy BETWEEN 0.0 AND 0.02")
+    );
+    let narrow_ge_le = FilterExpr::parse("gravy >= 0.0 AND gravy <= 0.02").unwrap();
+    let FilterExpr::And(children) = &narrow_ge_le else {
+        panic!("expected And");
+    };
+    let fused_narrow =
+        crate::dsl::eval::fused::plan::FusedAndPlan::from_flat_conjuncts_with_context(
+            children.iter().collect(),
+            None,
+            None,
+        );
+    assert_eq!(fused_narrow.float_boundary_specs.len(), 1);
+    assert!(
+        fused_narrow.float_boundary_specs[0].is_narrow_sub_bin,
+        "gravy >= 0.0 AND gravy <= 0.02 must set is_narrow_sub_bin = true even when q == 0 is definite"
+    );
     let exact_gravy_q = format!("gravy = {:.3}", dtos[3].gravy);
     assert_eq!(eval_q(&exact_gravy_q), vec![3]);
     let exact_pi_q = format!("pi = {:.2}", dtos[3].pi);

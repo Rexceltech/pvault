@@ -78,26 +78,18 @@ pub(crate) struct FloatBoundarySpec<'a> {
     pub(crate) preds: Vec<&'a NumericPredicate<f32>>,
     pub(crate) possible_lut: [u64; 4],
     pub(crate) definite_lut: [u64; 4],
+    /// Quantized fallback LUT with active saturation sentinel bins preserved so pre-`PVOVF1`
+    /// `> 16_384` RAM fallback never drops sentinel rows before Pass 3A `.pvpack` verification.
     pub(crate) quantized_lut: [u64; 4],
     pub(crate) boundary_lut: [u64; 4],
+    pub(crate) exact_interval: crate::dsl::optimizer::domains::ExactF32Interval,
     pub(crate) is_narrow_sub_bin: bool,
-    pub(crate) charge_sentinel_side: ChargeSentinelSide,
 }
 
 impl FloatBoundarySpec<'_> {
     #[inline]
     pub(crate) const fn lut_contains(lut: &[u64; 4], idx: u8) -> bool {
         (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0
-    }
-}
-
-#[inline]
-fn merge_charge_sentinel_side(a: ChargeSentinelSide, b: ChargeSentinelSide) -> ChargeSentinelSide {
-    match (a, b) {
-        (ChargeSentinelSide::Neither, x) | (x, ChargeSentinelSide::Neither) => x,
-        (ChargeSentinelSide::NegOnly, ChargeSentinelSide::NegOnly) => ChargeSentinelSide::NegOnly,
-        (ChargeSentinelSide::PosOnly, ChargeSentinelSide::PosOnly) => ChargeSentinelSide::PosOnly,
-        _ => ChargeSentinelSide::Both,
     }
 }
 
@@ -437,8 +429,10 @@ impl<'a> FusedAndPlan<'a> {
             }
 
             if is_continuous_float_metric(metric)
-                && let (Some(p_lut), Some(q_lut)) =
-                    (hybrid.possible.lut256(), hybrid.quantized.lut256())
+                && let (Some(p_lut), Some(q_lut)) = (
+                    hybrid.possible.lut256(),
+                    hybrid.quantized_with_sentinels.lut256(),
+                )
             {
                 let d_lut = hybrid.definite_lut;
                 if let Some(existing) = self
@@ -452,12 +446,14 @@ impl<'a> FusedAndPlan<'a> {
                         existing.definite_lut[w] &= d_lut[w];
                         existing.quantized_lut[w] &= q_lut[w];
                     }
+                    existing.exact_interval.tighten(np);
                     existing.is_narrow_sub_bin |= hybrid.is_narrow_sub_bin;
-                    existing.charge_sentinel_side = merge_charge_sentinel_side(
-                        existing.charge_sentinel_side,
-                        hybrid.charge_sentinel_side,
-                    );
                 } else {
+                    let mut exact_interval =
+                        crate::dsl::optimizer::domains::ExactF32Interval::for_biophys_metric(
+                            metric,
+                        );
+                    exact_interval.tighten(np);
                     self.float_boundary_specs.push(FloatBoundarySpec {
                         metric,
                         preds: vec![np],
@@ -465,8 +461,8 @@ impl<'a> FusedAndPlan<'a> {
                         definite_lut: d_lut,
                         quantized_lut: q_lut,
                         boundary_lut: [0; 4],
+                        exact_interval,
                         is_narrow_sub_bin: hybrid.is_narrow_sub_bin,
-                        charge_sentinel_side: hybrid.charge_sentinel_side,
                     });
                 }
             }
@@ -483,7 +479,9 @@ impl<'a> FusedAndPlan<'a> {
                 any_possible |= spec.possible_lut[w] != 0;
                 any_definite |= spec.definite_lut[w] != 0;
             }
-            if !any_definite && any_possible {
+            let step = pvault_core::predicates::biophys_metric_bin_step(spec.metric);
+            let narrow_by_width = spec.exact_interval.finite_width().is_some_and(|w| w < step);
+            if (!any_definite && any_possible) || narrow_by_width {
                 spec.is_narrow_sub_bin = true;
             }
             has_boundary

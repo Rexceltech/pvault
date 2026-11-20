@@ -107,7 +107,7 @@ struct AndConjunctionState {
     max_charge_q: i8,
     min_hydro_19_q: i8,
     max_hydro_19_q: i8,
-    float_bounds: [Option<ExactF32Interval>; 15],
+    float_bounds: [Option<ExactF32Interval>; 18],
     tm_helices_mask: U8Bitset256,
     coiled_coils_mask: U8Bitset256,
     has_signal_peptide_val: Option<bool>,
@@ -164,7 +164,7 @@ impl AndConjunctionState {
             max_charge_q: i8::MAX,
             min_hydro_19_q: i8::MIN,
             max_hydro_19_q: i8::MAX,
-            float_bounds: [None; 15],
+            float_bounds: [None; 18],
             tm_helices_mask: U8Bitset256::ALL,
             coiled_coils_mask: U8Bitset256::ALL,
             has_signal_peptide_val: None,
@@ -983,18 +983,39 @@ impl AndConjunctionState {
         }
     }
 
+    #[inline]
+    fn metric_forced_exact_zero(&self, metric: BiophysicsMetric) -> bool {
+        self.float_bounds
+            .get(metric as usize)
+            .and_then(|slot| *slot)
+            .is_some_and(ExactF32Interval::is_forced_zero)
+    }
+
     fn motif_is_statically_impossible(&self, pattern: &crate::prosite::PrositePattern) -> bool {
+        const _: () = assert!((BiophysicsMetric::ProPct as usize) < 18);
         let max_wy_u8 = u8::try_from(self.max_trp_tyr_count.min(255)).unwrap_or(255);
         let b = pattern.composition_bounds();
         let impossible_by_lower = b.min_cys > self.max_cys_count
             || b.min_trp_tyr > self.max_trp_tyr_count
             || b.min_pro > self.max_pro_count
-            || (b.min_cys >= 1 && self.max_cys_pct_q == 0)
-            || (b.min_aromatic >= 1 && self.max_aromatic_pct_q == 0)
-            || (b.min_charged_dekr >= 1 && self.max_fcr_q == 0)
-            || (b.min_aliphatic >= 1 && self.max_ai_q == 0)
-            || ((b.min_trp_tyr >= 1 || b.min_cys >= 2) && self.max_a280_q == 0)
-            || (b.min_distinct_canon_classes >= 2 && self.max_entropy_q == 0)
+            || (b.min_cys >= 1
+                && (self.max_cys_pct_q == 0
+                    || self.metric_forced_exact_zero(BiophysicsMetric::CysPct)))
+            || (b.min_aromatic >= 1
+                && (self.max_aromatic_pct_q == 0
+                    || self.metric_forced_exact_zero(BiophysicsMetric::AromaticPct)))
+            || (b.min_charged_dekr >= 1
+                && (self.max_fcr_q == 0
+                    || self.metric_forced_exact_zero(BiophysicsMetric::FractionChargedResidues)))
+            || (b.min_aliphatic >= 1
+                && (self.max_ai_q == 0
+                    || self.metric_forced_exact_zero(BiophysicsMetric::AliphaticIndex)))
+            || ((b.min_trp_tyr >= 1 || b.min_cys >= 2)
+                && (self.max_a280_q == 0
+                    || self.metric_forced_exact_zero(BiophysicsMetric::Uv280Extinction)))
+            || (b.min_distinct_canon_classes >= 2
+                && (self.max_entropy_q == 0
+                    || self.metric_forced_exact_zero(BiophysicsMetric::ShannonEntropyBits)))
             || b.required_min_hydro_19_q(max_wy_u8)
                 .is_some_and(|req_q| req_q > self.max_hydro_19_q);
         let impossible_by_upper = b.max_cys.is_some_and(|hi| hi < self.min_cys_count)

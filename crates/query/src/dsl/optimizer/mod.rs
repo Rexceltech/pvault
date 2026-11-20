@@ -12,7 +12,7 @@
 
 mod conjunction;
 mod disjunction;
-mod domains;
+pub(crate) mod domains;
 
 #[cfg(test)]
 mod tests;

@@ -472,6 +472,8 @@ fn test_wave2_lane2a_optimizer_overflow_float_null_scope_and_option_a() {
         "gravy > 1.0 AND gravy < 0.5",
         "pi = 5.0 AND pi = 6.0",
         "cys >= 300 AND cys <= 280",
+        "pro_pct > 20.0 AND pro_pct < 10.0",
+        "pro_pct = 5.0 AND pro_pct = 15.0",
     ] {
         let plan = optimize_filter_expr(&FilterExpr::parse(contra).expect(contra));
         assert!(

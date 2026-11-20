@@ -1155,10 +1155,10 @@ fn unsigned_sign_preserving_cell(
         return (0.0, 0.0);
     }
     if idx == 1 {
-        // `quantize_u8_sign_preserving` maps strictly positive values to `idx >= 1` (`0` is exact zero).
-        // `2e-4` lies strictly above `Eq 0.0`'s `1e-4` tolerance and below every nonzero display-rounded
-        // value (`>= 0.001`), keeping `metric = 0` / `metric > 0` exact on the `SoA` byte.
-        return (2e-4, (1.5 * step + extra).min(dom_max));
+        // `quantize_u8_sign_preserving` maps strictly positive values in `(0.0, 1.5 * step]` to
+        // `idx == 1`; very small positive values can display-round to `0.00`/`0.000` in
+        // `BiophysicsSummaryDto`, so the exact sound preimage lower bound is `0.0`.
+        return (0.0, (1.5 * step + extra).min(dom_max));
     }
     let margin = 0.5 * step + extra;
     if idx >= max_q {
@@ -1186,10 +1186,10 @@ fn signed_sign_preserving_cell(
         return (0.0, 0.0);
     }
     if q == 1 {
-        return (2e-4, (1.5 * step + extra).min(dom_abs));
+        return (0.0, (1.5 * step + extra).min(dom_abs));
     }
     if q == -1 {
-        return (-(1.5 * step + extra).min(dom_abs), -2e-4);
+        return (-(1.5 * step + extra).min(dom_abs), 0.0);
     }
     if let Some(sat) = sentinel_abs {
         if q <= -127 {
