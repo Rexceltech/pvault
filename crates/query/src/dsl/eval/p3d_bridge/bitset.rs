@@ -1,5 +1,7 @@
 //! Vectorized 3D `SoA` column predicates and `ChainPassBitset` evaluation (`pvault_query::dsl::eval::p3d_bridge::bitset`).
 
+use std::borrow::Cow;
+
 use pvault_core::column_stats::{CardinalityEstimate, P3dColumnStats};
 use pvault_core::types::{
     CofactorCode, CofactorSubArenaView, CompiledStructure3dPredicate, LicenseKind, P3dChainId,
@@ -9,8 +11,331 @@ use pvault_storage::p3d::P3dPinnedIndexView;
 use rayon::prelude::*;
 
 use crate::dsl::ast::{FieldPredicate, NumericPredicate, PredicatePolarity, Structure3dMetric};
+use crate::p3d_join::{RawSlice3dSummary, SLICE_FLAG_HAS_DSSP, SLICE_FLAG_HAS_QUALITY};
 
 use super::P3dCandidateScope;
+
+/// Polarity classification of a bare `.p3d` predicate under strict per-protein Boolean algebra
+/// (`INV-DSL-CHAIN-SCOPE-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BareP3dPolarity {
+    /// Positive existential over joined chains/slices (`\exists e \in E(s): P_pos(e)`).
+    Positive = 0,
+    /// Inline negation (`!=`, `NOT IN`, `NOT BETWEEN`) evaluated as exact protein-universe
+    /// complement (`base - eval(P_pos, base)` == `NOT (P_pos)`).
+    NegatedComplement = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<BareP3dPolarity>>() == 1);
+
+/// Decomposes any `.p3d` [`FieldPredicate`] into its positive form and [`BareP3dPolarity`].
+#[must_use]
+pub(crate) fn split_bare_p3d_predicate_negation(
+    pred: &FieldPredicate,
+) -> (Cow<'_, FieldPredicate>, BareP3dPolarity) {
+    match pred {
+        FieldPredicate::StructureSource {
+            sources,
+            polarity: PredicatePolarity::Negated,
+        } => (
+            Cow::Owned(FieldPredicate::StructureSource {
+                sources: sources.clone(),
+                polarity: PredicatePolarity::Positive,
+            }),
+            BareP3dPolarity::NegatedComplement,
+        ),
+        FieldPredicate::StructureLicense {
+            licenses,
+            polarity: PredicatePolarity::Negated,
+        } => (
+            Cow::Owned(FieldPredicate::StructureLicense {
+                licenses: licenses.clone(),
+                polarity: PredicatePolarity::Positive,
+            }),
+            BareP3dPolarity::NegatedComplement,
+        ),
+        FieldPredicate::StructureCofactor {
+            cofactors,
+            wildcard_any,
+            polarity: PredicatePolarity::Negated,
+        } => (
+            Cow::Owned(FieldPredicate::StructureCofactor {
+                cofactors: cofactors.clone(),
+                wildcard_any: *wildcard_any,
+                polarity: PredicatePolarity::Positive,
+            }),
+            BareP3dPolarity::NegatedComplement,
+        ),
+        FieldPredicate::Structure3diMotif {
+            raw,
+            pattern,
+            polarity: PredicatePolarity::Negated,
+        } => (
+            Cow::Owned(FieldPredicate::Structure3diMotif {
+                raw: raw.clone(),
+                pattern: pattern.clone(),
+                polarity: PredicatePolarity::Positive,
+            }),
+            BareP3dPolarity::NegatedComplement,
+        ),
+        FieldPredicate::Structure3d { metric, pred: np } => {
+            let (pos_np, is_neg) = np.split_negation();
+            if is_neg {
+                (
+                    Cow::Owned(FieldPredicate::Structure3d {
+                        metric: *metric,
+                        pred: pos_np,
+                    }),
+                    BareP3dPolarity::NegatedComplement,
+                )
+            } else {
+                (Cow::Borrowed(pred), BareP3dPolarity::Positive)
+            }
+        }
+        _ => (Cow::Borrowed(pred), BareP3dPolarity::Positive),
+    }
+}
+
+/// Identifies the 7 `RawSlice3dSummary` metrics evaluated directly on `.p3djoin` v9 `DomainSlice`
+/// entries (`INV-DOMAIN-SLICE-SUMMARY-LOCALITY-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Slice3dSummaryMetric {
+    HelixPct = 0,
+    SheetPct = 1,
+    CoilPct = 2,
+    Plddt = 3,
+    MinPlddt = 4,
+    BFactor = 5,
+    MaxBFactor = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<Slice3dSummaryMetric>>() == 1);
+
+/// 32-byte stack-allocated 256-bit branchless LUT for evaluating a positive bare `.p3d` numeric
+/// predicate against [`RawSlice3dSummary`] (`INV-DOMAIN-SLICE-SUMMARY-LOCALITY-4`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct SliceSummaryPredicateLut {
+    metric: Slice3dSummaryMetric,
+    required_flag: u8,
+    words: [u64; 4],
+}
+
+impl SliceSummaryPredicateLut {
+    /// Compiles a positive [`FieldPredicate::Structure3d`] into a [`SliceSummaryPredicateLut`]
+    /// if its metric is stored in [`RawSlice3dSummary`].
+    #[must_use]
+    pub(super) fn try_compile(pred: &FieldPredicate) -> Option<Self> {
+        let FieldPredicate::Structure3d { metric, pred: np } = pred else {
+            return None;
+        };
+        let (slice_metric, required_flag, min_q, max_q, scale) = match metric {
+            Structure3dMetric::HelixPct => (
+                Slice3dSummaryMetric::HelixPct,
+                SLICE_FLAG_HAS_DSSP,
+                0u8,
+                200u8,
+                0.5f32,
+            ),
+            Structure3dMetric::SheetPct => (
+                Slice3dSummaryMetric::SheetPct,
+                SLICE_FLAG_HAS_DSSP,
+                0u8,
+                200u8,
+                0.5f32,
+            ),
+            Structure3dMetric::CoilPct => (
+                Slice3dSummaryMetric::CoilPct,
+                SLICE_FLAG_HAS_DSSP,
+                0u8,
+                200u8,
+                0.5f32,
+            ),
+            Structure3dMetric::Plddt => (
+                Slice3dSummaryMetric::Plddt,
+                SLICE_FLAG_HAS_QUALITY,
+                0u8,
+                100u8,
+                1.0f32,
+            ),
+            Structure3dMetric::MinPlddt => (
+                Slice3dSummaryMetric::MinPlddt,
+                SLICE_FLAG_HAS_QUALITY,
+                0u8,
+                100u8,
+                1.0f32,
+            ),
+            Structure3dMetric::BFactor => (
+                Slice3dSummaryMetric::BFactor,
+                SLICE_FLAG_HAS_QUALITY,
+                1u8,
+                255u8,
+                0.5f32,
+            ),
+            Structure3dMetric::MaxBFactor => (
+                Slice3dSummaryMetric::MaxBFactor,
+                SLICE_FLAG_HAS_QUALITY,
+                1u8,
+                255u8,
+                0.5f32,
+            ),
+            Structure3dMetric::Resolution
+            | Structure3dMetric::Conformations
+            | Structure3dMetric::HingeResidues
+            | Structure3dMetric::HingeRmsd => return None,
+        };
+        let mut words = [0u64; 4];
+        for q in min_q..=max_q {
+            if np.matches_f32(f32::from(q) * scale) {
+                let idx = usize::from(q);
+                words[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        Some(Self {
+            metric: slice_metric,
+            required_flag,
+            words,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_always_false(self) -> bool {
+        (self.words[0] | self.words[1] | self.words[2] | self.words[3]) == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn matches(self, summary: RawSlice3dSummary) -> bool {
+        if (summary.flags & self.required_flag) == 0 {
+            return false;
+        }
+        let q = match self.metric {
+            Slice3dSummaryMetric::HelixPct => summary.helix_pct_q,
+            Slice3dSummaryMetric::SheetPct => summary.sheet_pct_q,
+            Slice3dSummaryMetric::CoilPct => summary.coil_pct_q,
+            Slice3dSummaryMetric::Plddt => summary.mean_plddt_u8,
+            Slice3dSummaryMetric::MinPlddt => summary.min_plddt_u8,
+            Slice3dSummaryMetric::BFactor => summary.mean_bfactor_half_u8,
+            Slice3dSummaryMetric::MaxBFactor => summary.max_bfactor_half_u8,
+        };
+        let idx = q as usize;
+        ((self.words[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+}
+
+/// Pre-evaluated matcher for a single positive bare `.p3d` predicate inside the single-pass bulk
+/// `.p3djoin` run evaluator (`INV-P3D-SINGLE-PASS-RUN-EVAL-2`).
+pub(super) enum PreEvaluatedEntryMatcher {
+    ChainBitset(ChainPassBitset),
+    SliceSummary(SliceSummaryPredicateLut),
+}
+
+impl PreEvaluatedEntryMatcher {
+    #[inline]
+    pub(super) fn matches_entry(
+        &self,
+        cid: P3dChainId,
+        entry_idx: usize,
+        summaries: Option<&[RawSlice3dSummary]>,
+    ) -> bool {
+        match self {
+            Self::ChainBitset(bs) => bs.test_pre_evaluated(cid),
+            Self::SliceSummary(lut) => summaries
+                .and_then(|s| s.get(entry_idx))
+                .is_some_and(|&raw| lut.matches(raw)),
+        }
+    }
+}
+
+/// On-demand per-entry matcher for selective `ConstrainedWith3d` galloping below the
+/// `INV-P3D-BIDIRECTIONAL-CROSSOVER` threshold (zero `ChainPassBitset` full-chain scan).
+pub(super) enum OnDemandEntryMatcher<'a> {
+    SoaHot(CompiledStructure3dPredicate),
+    Cofactor {
+        cofactors: &'a [CofactorCode],
+        wildcard_any: bool,
+    },
+    SliceSummary(SliceSummaryPredicateLut),
+}
+
+impl<'a> OnDemandEntryMatcher<'a> {
+    pub(super) fn compile_positive(
+        pred: &'a FieldPredicate,
+        use_slice_summaries: bool,
+    ) -> Option<Self> {
+        if use_slice_summaries && let Some(lut) = SliceSummaryPredicateLut::try_compile(pred) {
+            return Some(Self::SliceSummary(lut));
+        }
+        match pred {
+            FieldPredicate::StructureCofactor {
+                cofactors,
+                wildcard_any,
+                ..
+            } => Some(Self::Cofactor {
+                cofactors: cofactors.as_slice(),
+                wildcard_any: *wildcard_any,
+            }),
+            FieldPredicate::Structure3diMotif { .. }
+            | FieldPredicate::Structure3d {
+                metric: Structure3dMetric::HingeResidues | Structure3dMetric::HingeRmsd,
+                ..
+            } => None,
+            _ => Some(Self::SoaHot(compile_p3d_hot_predicate(pred))),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_always_false(&self) -> bool {
+        match self {
+            Self::SoaHot(cp) => cp.is_always_false(),
+            Self::Cofactor {
+                cofactors,
+                wildcard_any,
+            } => {
+                !wildcard_any
+                    && !cofactors
+                        .iter()
+                        .any(|c| !c.is_crystallographic_solvent_or_buffer())
+            }
+            Self::SliceSummary(lut) => lut.is_always_false(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn matches_entry(
+        &self,
+        soa: &SoaStructure3dView<'_>,
+        cid: P3dChainId,
+        entry_idx: usize,
+        summaries: Option<&[RawSlice3dSummary]>,
+    ) -> bool {
+        match self {
+            Self::SoaHot(cp) => {
+                let c_idx = cid.get() as usize;
+                c_idx < soa.num_chains() && cp.evaluate_chain(soa, c_idx)
+            }
+            Self::Cofactor {
+                cofactors,
+                wildcard_any,
+            } => {
+                let c_idx = cid.get() as usize;
+                c_idx < soa.num_chains()
+                    && matches_chain_cofactors(
+                        soa,
+                        c_idx,
+                        cofactors,
+                        *wildcard_any,
+                        PredicatePolarity::Positive,
+                    )
+            }
+            Self::SliceSummary(lut) => summaries
+                .and_then(|s| s.get(entry_idx))
+                .is_some_and(|&raw| lut.matches(raw)),
+        }
+    }
+}
 
 #[derive(Copy, Clone, Default)]
 pub(super) enum CachedMetric<T: Copy> {
@@ -119,7 +444,7 @@ fn compile_u16_scaled_metric_predicate(
     }
 }
 
-fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredicate {
+pub(super) fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredicate {
     match pred {
         FieldPredicate::StructureSource { sources, polarity } => {
             CompiledStructure3dPredicate::from_u8_domain(
@@ -219,6 +544,21 @@ fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredic
 }
 
 impl<'a> P3dPredicateSplit<'a> {
+    /// Returns `true` iff `pred` requires cold `.p3d` per-chain evaluation (`Structure3diMotif`,
+    /// `HingeResidues`, `HingeRmsd`).
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_cold_p3d_predicate(pred: &FieldPredicate) -> bool {
+        matches!(
+            pred,
+            FieldPredicate::Structure3diMotif { .. }
+                | FieldPredicate::Structure3d {
+                    metric: Structure3dMetric::HingeResidues | Structure3dMetric::HingeRmsd,
+                    ..
+                }
+        )
+    }
+
     /// Returns `true` iff `pred` is one of the 5 `.p3d` chain-attribute predicate variants
     /// (`StructureSource`, `StructureLicense`, `StructureCofactor`, `Structure3diMotif`, `Structure3d`)
     /// evaluated by [`P3dPredicateSplit`] / `eval_fused_p3d_predicates`.
@@ -1027,6 +1367,29 @@ impl ChainPassBitset {
         }
     }
 
+    /// Constructs a fully pre-evaluated `ChainPassBitset` directly from a `RoaringBitmap` of
+    /// `P3dChainId`s (reusing TLS word buffers) for $O(1)$-lookup parallel `.p3djoin` projection.
+    pub(super) fn from_roaring_bitmap(bm: &roaring::RoaringBitmap, num_chains: usize) -> Self {
+        let word_len = num_chains.div_ceil(64);
+        let mut words = acquire_tls_bitset_words(word_len, 0);
+        for raw_cid in bm {
+            let idx = raw_cid as usize;
+            if idx < num_chains {
+                words[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        Self {
+            words,
+            cold_evaluated: Vec::new(),
+        }
+    }
+
+    /// Returns `true` iff zero bits are set in `self.words`.
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
     /// Returns `true` iff every bit in `words` is already fully evaluated (no deferred on-demand
     /// `cold_evaluated` state).
     #[inline]
@@ -1163,7 +1526,7 @@ pub(super) fn matches_p3d_chain_predicate(
             pattern, polarity, ..
         } => {
             let Ok((packed_3di, len)) = p3d_view.chain_3di_packed(cid) else {
-                return false;
+                return polarity.apply(false);
             };
             polarity.apply(pattern.is_match_packed_3di(packed_3di, len))
         }

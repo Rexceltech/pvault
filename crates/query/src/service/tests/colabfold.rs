@@ -351,28 +351,66 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
     assert!(seq0_pdb.contains("Worldwide Protein Data Bank (wwPDB / PDB100)"));
     assert!(seq0_pdb.contains("CC0-1.0"));
 
-    // 9. Verify coupled per-chain existential join (`INV-P3D-JOIN-COUPLED`) and umbrella sets
-    // P00533 (seq 0) has Chain 0 = (AfdbSwissProt, CC-BY-4.0, plddt=95) and Chain 1 = (WwPdb, CC0-1.0, plddt=88).
-    // Split across chains (`source = 'pdb100' AND plddt >= 92` or `license = 'cc0' AND plddt >= 92`) MUST NOT match!
-    assert!(
+    // 9. Verify bare per-protein Boolean algebra vs. explicit `chain(...)` same-chain existential
+    // (`INV-DSL-CHAIN-SCOPE-1`) and umbrella sets:
+    // P00533 (seq 0) has Chain 0 = (AfdbSwissProt, CC-BY-4.0, plddt=95) and Chain 1 = (WwPdb, CC0-1.0, b_factor=20).
+    // - Bare per-protein `source = 'pdb100' AND plddt >= 92` MATCHES seq 0 (has both a PDB chain and a plddt>=92 chain).
+    // - Explicit `chain(source = 'pdb100' AND plddt >= 92)` MUST NOT match (no single chain satisfies both).
+    assert_eq!(
         service
             .evaluate_filter_expr(&FilterExpr::parse("source = 'pdb100' AND plddt >= 92")?)?
-            .is_empty()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    assert_eq!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse("license = 'cc0' AND plddt >= 92")?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    assert_eq!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse(
+                "seq_id = 0 AND source = 'pdb100' AND plddt >= 92"
+            )?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
     );
     assert!(
         service
-            .evaluate_filter_expr(&FilterExpr::parse("license = 'cc0' AND plddt >= 92")?)?
+            .evaluate_filter_expr(&FilterExpr::parse(
+                "chain(source = 'pdb100' AND plddt >= 92)"
+            )?)?
             .is_empty()
     );
     assert!(
         service
             .evaluate_filter_expr(&FilterExpr::parse(
-                "seq_id = 0 AND source = 'pdb100' AND plddt >= 92"
+                "chain(license = 'cc0' AND plddt >= 92)"
+            )?)?
+            .is_empty()
+    );
+    assert!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse(
+                "seq_id = 0 AND chain(source = 'pdb100' AND plddt >= 92)"
             )?)?
             .is_empty()
     );
 
-    // Coupled on the same chain MUST match!
+    // Coupled on the same chain MUST match both bare and inside `chain(...)`!
+    assert_eq!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse(
+                "chain(source = 'pdb100' AND license = 'cc0' AND b_factor <= 25.0)"
+            )?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
     assert_eq!(
         service
             .evaluate_filter_expr(&FilterExpr::parse(

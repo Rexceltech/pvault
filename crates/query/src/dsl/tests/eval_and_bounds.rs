@@ -1035,8 +1035,8 @@ fn test_wave2_fail_closed_execution() {
     ] {
         let spec = MetadataFilterSpec::parse_where(Some(where_clause)).unwrap();
         assert!(
-            svc.filter_metadata(&spec).is_err(),
-            "Wave-2 clause '{where_clause}' must fail closed"
+            svc.filter_metadata(&spec).is_ok(),
+            "Wave-2B clause '{where_clause}' must execute cleanly"
         );
     }
     for sort_wire in ["plddt_desc", "resolution_asc", "gravy_asc,plddt_desc"] {
