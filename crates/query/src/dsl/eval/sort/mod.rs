@@ -22,8 +22,8 @@ pub(in crate::dsl::eval) use multi_key::{
 };
 pub(in crate::dsl::eval) use p3d_sort::{P3dSortContext, P3dSortOrder, hydrate_p3d_ranks_for_band};
 pub(in crate::dsl::eval) use planar_u8::{
-    LEGACY_SENTINEL_REFINE_CAP, OrPlanarPushdownSpec, OverflowSortSpec, biased_charge_x10,
-    collect_legacy_sentinel_ids, min_possible_unified_rank,
+    LEGACY_SENTINEL_REFINE_CAP, LegacySentinelScope, OrPlanarPushdownSpec, OverflowSortSpec,
+    biased_charge_x10, collect_legacy_sentinel_ids, min_possible_unified_rank,
     push_planar_biophys_bitmap_into_u64_selector,
 };
 
@@ -182,6 +182,7 @@ pub(super) enum SingleKeySortOutcome<T> {
         non_sentinel_ranked: Vec<RankedSeqId>,
         spec: OverflowSortSpec,
         dir: SortDirection,
+        sentinel_scope: LegacySentinelScope,
     },
 }
 
@@ -405,6 +406,8 @@ fn evaluate_legacy_capped_hist<O: TopKPageOutput>(
 ) -> SingleKeySortOutcome<O::Output> {
     let full_top_k = hist.into_ranked_page(0, slice.k);
     let mut sentinel_count = 0usize;
+    let mut has_head_sentinel = false;
+    let mut has_tail_sentinel = false;
     let mut sentinel_overlaps_window = false;
     let end = slice.offset.saturating_add(slice.take_count);
 
@@ -414,8 +417,12 @@ fn evaluate_legacy_capped_hist<O: TopKPageOutput>(
             reason = "TopKHist256::into_ranked_page always emits primary_rank in 0..=255"
         )]
         let bucket = r.primary_rank as u8;
-        if spec.is_bucket_sentinel(bucket, dir) {
+        let is_head = spec.is_head_bucket_sentinel(bucket, dir);
+        let is_tail = !is_head && spec.is_tail_bucket_sentinel(bucket, dir);
+        if is_head || is_tail {
             sentinel_count += 1;
+            has_head_sentinel |= is_head;
+            has_tail_sentinel |= is_tail;
             if pos >= slice.offset && pos < end {
                 sentinel_overlaps_window = true;
             }
@@ -439,6 +446,11 @@ fn evaluate_legacy_capped_hist<O: TopKPageOutput>(
     };
 
     if needs_refine {
+        let sentinel_scope = match (has_head_sentinel, has_tail_sentinel) {
+            (true, true) => LegacySentinelScope::Both,
+            (false, true) => LegacySentinelScope::TailOnly,
+            (_, false) => LegacySentinelScope::HeadOnly,
+        };
         let non_sentinel_ranked: Vec<RankedSeqId> = full_top_k
             .into_iter()
             .filter_map(|r| {
@@ -459,6 +471,7 @@ fn evaluate_legacy_capped_hist<O: TopKPageOutput>(
             non_sentinel_ranked,
             spec,
             dir,
+            sentinel_scope,
         };
     }
 

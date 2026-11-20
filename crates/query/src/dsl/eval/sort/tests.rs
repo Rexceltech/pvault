@@ -1348,3 +1348,113 @@ fn test_effective_sort_chain_single_key_override_p2_7() -> anyhow::Result<()> {
     assert_eq!(summary.records[1].accession, "SHORT_1");
     Ok(())
 }
+
+#[test]
+fn test_legacy_charge_dual_sentinel_no_starvation() -> anyhow::Result<()> {
+    use crate::dsl::{FilterExpr, FilterPageRequest, MetadataFilterSpec};
+    use pvault_core::types::TopologyMode;
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let mut sto = String::new();
+    // 8 strongly basic (+charge, raw_u8 == 255) sequences with LOWER seq_ids (0..8)
+    for i in 0..8usize {
+        let seq = "K".repeat(80 + i * 5);
+        let _ = writeln!(
+            sto,
+            "# STOCKHOLM 1.0\n#=GF ID PosFam{i}\n#=GF AC PF961{i:02}.1\nPOS_{i} {seq}\n//"
+        );
+    }
+    // 3 strongly acidic (-charge, raw_u8 <= 1) sequences with HIGHER seq_ids (8..11)
+    for (idx, len) in [(0usize, 80usize), (1, 120), (2, 100)] {
+        let seq = "D".repeat(len);
+        let _ = writeln!(
+            sto,
+            "# STOCKHOLM 1.0\n#=GF ID NegFam{idx}\n#=GF AC PF962{idx:02}.1\nNEG_{len} {seq}\n//"
+        );
+    }
+
+    let src_path = tmp.path().join("chg_src.pvault");
+    let leg_path = tmp.path().join("chg_legacy.pvault");
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+    w.finish(&src_path)?;
+    strip_pvovf1_to_legacy_vault(&src_path, &leg_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&leg_path)?)?);
+    let view = reader.index_view();
+    let soa = view.soa_biophys().expect("soa");
+    assert!(soa.overflow().is_none());
+
+    let mut all_bm = RoaringBitmap::new();
+    all_bm.insert_range(0..11);
+
+    // Direct collector check with tiny cap=4 (< 8 preceding opposite-sign sentinels):
+    let head_only = collect_legacy_sentinel_ids(
+        &soa,
+        &all_bm,
+        OverflowSortSpec::Charge,
+        SortDirection::Asc,
+        LegacySentinelScope::HeadOnly,
+        4,
+    );
+    assert_eq!(
+        head_only,
+        vec![8, 9, 10],
+        "HeadOnly must skip all 8 preceding +charge sentinels and collect all 3 -charge head sentinels"
+    );
+
+    let both_sides = collect_legacy_sentinel_ids(
+        &soa,
+        &all_bm,
+        OverflowSortSpec::Charge,
+        SortDirection::Asc,
+        LegacySentinelScope::Both,
+        4,
+    );
+    assert_eq!(
+        both_sides,
+        vec![8, 9, 10, 0, 1, 2, 3],
+        "Both must give head sentinels an independent budget so preceding tail sentinels cannot starve them"
+    );
+
+    // End-to-end legacy ChargeAsc & ChargeDesc verification
+    let svc = crate::service::VaultService::new(reader);
+    let asc = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
+                0,
+                3,
+                FilterSortOrder::ChargeAsc,
+            )),
+        )?
+        .summary
+        .records;
+    assert_eq!(
+        asc.iter().map(|r| r.accession.as_str()).collect::<Vec<_>>(),
+        ["NEG_120", "NEG_100", "NEG_80"]
+    );
+    let desc = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
+                0,
+                3,
+                FilterSortOrder::ChargeDesc,
+            )),
+        )?
+        .summary
+        .records;
+    assert_eq!(
+        desc.iter()
+            .map(|r| r.accession.as_str())
+            .collect::<Vec<_>>(),
+        ["POS_7", "POS_6", "POS_5"]
+    );
+    Ok(())
+}

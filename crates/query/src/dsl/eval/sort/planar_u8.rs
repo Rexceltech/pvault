@@ -172,6 +172,46 @@ impl OverflowSortSpec {
 
     #[inline]
     #[must_use]
+    pub(super) const fn is_head_raw_u8_sentinel(self, raw_u8: u8, dir: SortDirection) -> bool {
+        match (self, dir) {
+            (Self::Charge, SortDirection::Asc) => raw_u8 <= 1,
+            (Self::Charge | Self::Cys | Self::A280, SortDirection::Desc) => raw_u8 == u8::MAX,
+            (Self::LongestIdr, SortDirection::Desc) => raw_u8 == TOPOLOGY_IDR_SENTINEL,
+            (Self::TmHelices, SortDirection::Desc) => raw_u8 >= TOPOLOGY_TM_SENTINEL,
+            (Self::CoiledCoils, SortDirection::Desc) => raw_u8 >= TOPOLOGY_CC_SENTINEL,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_tail_raw_u8_sentinel(self, raw_u8: u8, dir: SortDirection) -> bool {
+        match (self, dir) {
+            (Self::Charge, SortDirection::Desc) => raw_u8 <= 1,
+            (Self::Charge | Self::Cys | Self::A280, SortDirection::Asc) => raw_u8 == u8::MAX,
+            (Self::LongestIdr, SortDirection::Asc) => raw_u8 == TOPOLOGY_IDR_SENTINEL,
+            (Self::TmHelices, SortDirection::Asc) => raw_u8 >= TOPOLOGY_TM_SENTINEL,
+            (Self::CoiledCoils, SortDirection::Asc) => raw_u8 >= TOPOLOGY_CC_SENTINEL,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_head_bucket_sentinel(self, bucket: u8, dir: SortDirection) -> bool {
+        let raw_u8 = if dir.is_desc() { !bucket } else { bucket };
+        self.is_head_raw_u8_sentinel(raw_u8, dir)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_tail_bucket_sentinel(self, bucket: u8, dir: SortDirection) -> bool {
+        let raw_u8 = if dir.is_desc() { !bucket } else { bucket };
+        self.is_tail_raw_u8_sentinel(raw_u8, dir)
+    }
+
+    #[inline]
+    #[must_use]
     pub(super) const fn is_bucket_sentinel(self, bucket: u8, dir: SortDirection) -> bool {
         let raw_u8 = if dir.is_desc() { !bucket } else { bucket };
         self.is_raw_u8_sentinel(raw_u8)
@@ -1055,31 +1095,86 @@ pub(super) fn collect_cys_pct_with_overflow_selector(
     sel
 }
 
-/// Bounded sentinel-only collector for pre-`PVOVF1` legacy vaults (`INV-DSL-OVERFLOW-LEGACY-CONTINUITY-3`).
+/// Closed ADT selecting which saturation end(s) to collect during legacy pre-`PVOVF1`
+/// two-step sentinel refinement, preventing opposite-sign `Charge` tail sentinels from
+/// starving head sentinels (`INV-DSL-OVERFLOW-LEGACY-CONTINUITY-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::dsl::eval) enum LegacySentinelScope {
+    HeadOnly = 0,
+    TailOnly = 1,
+    Both = 2,
+}
+
+/// Direction- and side-aware bounded sentinel collector for pre-`PVOVF1` legacy vaults
+/// (`INV-DSL-OVERFLOW-LEGACY-CONTINUITY-3`).
+///
+/// Under [`LegacySentinelScope::Both`] (dual-ended `Charge` when both ends enter `[0..k)`),
+/// head and tail sentinels receive independent `cap` budgets in a single scan so opposite-sign
+/// tail sentinels can never starve true head sentinels.
 pub(in crate::dsl::eval) fn collect_legacy_sentinel_ids(
     soa: &SoaBiophysView<'_>,
     bitmap: &RoaringBitmap,
     spec: OverflowSortSpec,
+    dir: SortDirection,
+    scope: LegacySentinelScope,
     cap: usize,
 ) -> Vec<u32> {
     if cap == 0 || bitmap.is_empty() {
         return Vec::new();
     }
     let limit = soa.num_seqs();
-    let mut out = Vec::with_capacity(cap.min(256));
+    let mut head_ids = Vec::with_capacity(if scope == LegacySentinelScope::TailOnly {
+        0
+    } else {
+        cap.min(256)
+    });
+    let mut tail_ids = Vec::with_capacity(if scope == LegacySentinelScope::HeadOnly {
+        0
+    } else {
+        cap.min(256)
+    });
+    let mut visit = |raw_id: u32, idx: usize| -> bool {
+        let Some(raw_u8) = spec.raw_u8_at(soa, idx) else {
+            return false;
+        };
+        match scope {
+            LegacySentinelScope::HeadOnly => {
+                if spec.is_head_raw_u8_sentinel(raw_u8, dir) {
+                    head_ids.push(raw_id);
+                    if head_ids.len() >= cap {
+                        return true;
+                    }
+                }
+            }
+            LegacySentinelScope::TailOnly => {
+                if spec.is_tail_raw_u8_sentinel(raw_u8, dir) {
+                    tail_ids.push(raw_id);
+                    if tail_ids.len() >= cap {
+                        return true;
+                    }
+                }
+            }
+            LegacySentinelScope::Both => {
+                if head_ids.len() < cap && spec.is_head_raw_u8_sentinel(raw_u8, dir) {
+                    head_ids.push(raw_id);
+                } else if tail_ids.len() < cap && spec.is_tail_raw_u8_sentinel(raw_u8, dir) {
+                    tail_ids.push(raw_id);
+                }
+                if head_ids.len() >= cap && tail_ids.len() >= cap {
+                    return true;
+                }
+            }
+        }
+        false
+    };
     match classify_bitmap_scan(bitmap, limit) {
         BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
             for idx in range {
-                if let Some(raw_u8) = spec.raw_u8_at(soa, idx)
-                    && spec.is_raw_u8_sentinel(raw_u8)
-                {
-                    let raw_id = start_id.saturating_add(
-                        u32::try_from(idx - (start_id as usize)).unwrap_or(u32::MAX),
-                    );
-                    out.push(raw_id);
-                    if out.len() >= cap {
-                        break;
-                    }
+                let raw_id = start_id
+                    .saturating_add(u32::try_from(idx - (start_id as usize)).unwrap_or(u32::MAX));
+                if visit(raw_id, idx) {
+                    break;
                 }
             }
         }
@@ -1090,16 +1185,11 @@ pub(in crate::dsl::eval) fn collect_legacy_sentinel_ids(
                     break;
                 };
                 for idx in range {
-                    if let Some(raw_u8) = spec.raw_u8_at(soa, idx)
-                        && spec.is_raw_u8_sentinel(raw_u8)
-                    {
-                        let raw_id = start_id.saturating_add(
-                            u32::try_from(idx - (start_id as usize)).unwrap_or(u32::MAX),
-                        );
-                        out.push(raw_id);
-                        if out.len() >= cap {
-                            break 'runs;
-                        }
+                    let raw_id = start_id.saturating_add(
+                        u32::try_from(idx - (start_id as usize)).unwrap_or(u32::MAX),
+                    );
+                    if visit(raw_id, idx) {
+                        break 'runs;
                     }
                 }
             }
@@ -1107,21 +1197,17 @@ pub(in crate::dsl::eval) fn collect_legacy_sentinel_ids(
         BitmapScanStrategy::SparseElements => {
             for raw_id in bitmap {
                 let idx = raw_id as usize;
-                if idx >= limit {
+                if idx >= limit || visit(raw_id, idx) {
                     break;
-                }
-                if let Some(raw_u8) = spec.raw_u8_at(soa, idx)
-                    && spec.is_raw_u8_sentinel(raw_u8)
-                {
-                    out.push(raw_id);
-                    if out.len() >= cap {
-                        break;
-                    }
                 }
             }
         }
     }
-    out
+    if head_ids.is_empty() {
+        return tail_ids;
+    }
+    head_ids.extend(tail_ids);
+    head_ids
 }
 
 /// Lifts a `TopKHist256` output into unified `u32` `RankedSeqId`s (for `OverflowSortSpec` columns).

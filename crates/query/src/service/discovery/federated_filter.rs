@@ -1195,36 +1195,52 @@ fn hydrate_federated_band_exact_rank_tail<S: VaultStorage>(
     }
 
     let num_vaults = svc_refs.len();
-    let mut per_vault_slots: Vec<Vec<(usize, RankedMultiKeySeqId)>> =
-        (0..num_vaults).map(|_| Vec::new()).collect();
+    let mut counts = vec![0usize; num_vaults];
+    for &(v_rank, _) in band.iter() {
+        if let Some(c) = counts.get_mut(v_rank) {
+            *c += 1;
+        }
+    }
+    let mut offsets = Vec::with_capacity(num_vaults + 1);
+    let mut running = 0usize;
+    for &c in &counts {
+        offsets.push(running);
+        running += c;
+    }
+    offsets.push(running);
+
+    let mut write_pos = offsets[..num_vaults].to_vec();
+    let mut slot_indices = vec![0usize; running];
+    let mut cands =
+        vec![RankedMultiKeySeqId::new([0; crate::dsl::MAX_SORT_CHAIN_KEYS], 0); running];
     for (slot_idx, &(v_rank, ranked)) in band.iter().enumerate() {
-        if let Some(bucket) = per_vault_slots.get_mut(v_rank) {
-            bucket.push((slot_idx, ranked));
+        if let Some(pos) = write_pos.get_mut(v_rank) {
+            slot_indices[*pos] = slot_idx;
+            cands[*pos] = ranked;
+            *pos += 1;
         }
     }
 
-    let hydrated_buckets: Vec<Vec<(usize, RankedMultiKeySeqId)>> = svc_refs
-        .par_iter()
-        .zip(per_vault_slots.into_par_iter())
-        .map(|(&(_, svc), slots)| {
-            if slots.is_empty() {
-                return slots;
-            }
-            let mut cands: Vec<RankedMultiKeySeqId> = slots.iter().map(|(_, r)| *r).collect();
-            DslEval::new(svc)
-                .hydrate_exact_rank_only_tail_for_band(sort_chain, prefix_len, &mut cands);
-            slots
-                .into_iter()
-                .zip(cands)
-                .map(|((slot_idx, _), hydrated)| (slot_idx, hydrated))
-                .collect()
-        })
-        .collect();
+    let mut vault_slices: Vec<&mut [RankedMultiKeySeqId]> = Vec::with_capacity(num_vaults);
+    let mut rest = cands.as_mut_slice();
+    for &c in &counts {
+        let (head, tail) = rest.split_at_mut(c);
+        vault_slices.push(head);
+        rest = tail;
+    }
 
-    for bucket in hydrated_buckets {
-        for (slot_idx, hydrated) in bucket {
-            band[slot_idx].1 = hydrated;
-        }
+    svc_refs
+        .par_iter()
+        .zip(vault_slices.into_par_iter())
+        .for_each(|(&(_, svc), slice)| {
+            if !slice.is_empty() {
+                DslEval::new(svc)
+                    .hydrate_exact_rank_only_tail_for_band(sort_chain, prefix_len, slice);
+            }
+        });
+
+    for (slot_idx, hydrated) in slot_indices.into_iter().zip(cands) {
+        band[slot_idx].1 = hydrated;
     }
 }
 

@@ -1354,6 +1354,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         mut merged: Vec<pvault_core::sort::RankedSeqId>,
         spec: sort::OverflowSortSpec,
         dir: sort::SortDirection,
+        sentinel_scope: sort::LegacySentinelScope,
         slice: sort::SortPageSlice,
     ) -> O::Output {
         let reader = self.reader();
@@ -1362,7 +1363,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             return O::Output::default();
         };
         let cap = sort::LEGACY_SENTINEL_REFINE_CAP.max(slice.k);
-        let sentinel_ids = sort::collect_legacy_sentinel_ids(&soa, bitmap, spec, cap);
+        let sentinel_ids =
+            sort::collect_legacy_sentinel_ids(&soa, bitmap, spec, dir, sentinel_scope, cap);
         let decoded_sentinels: Vec<pvault_core::sort::RankedSeqId> = if sentinel_ids.len() >= 8 {
             let chunk_len = sentinel_ids
                 .len()
@@ -1494,11 +1496,13 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                         non_sentinel_ranked,
                         spec,
                         dir,
+                        sentinel_scope,
                     } => Ok(self.finish_legacy_sentinel_single_key::<O>(
                         bitmap,
                         non_sentinel_ranked,
                         spec,
                         dir,
+                        sentinel_scope,
                         slice,
                     )),
                 }
