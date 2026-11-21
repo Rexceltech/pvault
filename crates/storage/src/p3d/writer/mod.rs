@@ -58,6 +58,24 @@ pub const fn align_up_u64(val: u64, align: u64) -> u64 {
     (val + align - 1) & !(align - 1)
 }
 
+/// Quantizes `(helix_pct, sheet_pct, coil_pct)` in `[0.0, 100.0]` into canonical `0.5%`-step
+/// `u8` values (`0..=200`) stored in `.p3d` Section 4 and `.p3djoin` `RawSlice3dSummary`
+/// (`INV-P3D-INGEST-KABSCH-SANDER-DSSP-1`).
+#[inline]
+#[must_use]
+pub fn quantize_secondary_structure_pcts((h_pct, s_pct, c_pct): (f32, f32, f32)) -> (u8, u8, u8) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "quantized secondary structure pct clamped to [0.0, 200.0] fits exactly in u8"
+    )]
+    (
+        (h_pct * 2.0).round().clamp(0.0, 200.0) as u8,
+        (s_pct * 2.0).round().clamp(0.0, 200.0) as u8,
+        (c_pct * 2.0).round().clamp(0.0, 200.0) as u8,
+    )
+}
+
 struct AssembledP3dSections {
     raw_chains: Vec<RawP3dChainEntry>,
     raw_confs: Vec<RawConformationEntry>,
@@ -300,6 +318,22 @@ impl PreparedP3dChain {
     pub const fn with_assembly_entry(mut self, meta: RawChainAssemblyMeta, entry_id: u32) -> Self {
         self.common.assembly_meta = meta;
         self.common.assembly_entry_id = entry_id;
+        self
+    }
+
+    /// Overrides the quantized `0.5%`-step secondary structure percentages (`0..=200`) persisted in
+    /// `.p3d` Section 4 and `RawP3dColumnStats` (`INV-P3D-INGEST-KABSCH-SANDER-DSSP-1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_secondary_structure_pcts_q(
+        mut self,
+        helix_pct_q: u8,
+        sheet_pct_q: u8,
+        coil_pct_q: u8,
+    ) -> Self {
+        self.common.helix_pct_q = helix_pct_q;
+        self.common.sheet_pct_q = sheet_pct_q;
+        self.common.coil_pct_q = coil_pct_q;
         self
     }
 }
@@ -825,17 +859,8 @@ impl StructureVaultWriter {
             pack_3di_5bit(&chain.states_3di)
         };
 
-        let (h_pct, s_pct, c_pct) = chain.state0_frame.secondary_structure_pcts();
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "quantized secondary structure pct in 0..=200 fits in u8"
-        )]
-        let (helix_pct_q, sheet_pct_q, coil_pct_q) = (
-            (h_pct * 2.0).round().clamp(0.0, 200.0) as u8,
-            (s_pct * 2.0).round().clamp(0.0, 200.0) as u8,
-            (c_pct * 2.0).round().clamp(0.0, 200.0) as u8,
-        );
+        let (helix_pct_q, sheet_pct_q, coil_pct_q) =
+            quantize_secondary_structure_pcts(chain.state0_frame.secondary_structure_pcts());
 
         let num_conformations = 1 + (chain.variants.len() as u64);
         let gap_runs = chain.state0_frame.gap_runs.clone();

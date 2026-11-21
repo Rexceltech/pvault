@@ -28,5 +28,5 @@ pub use self::reader::{
 };
 pub use self::writer::{
     P3dChainCommon, PreEncodedConformationFrame, PreparedP3dChain, PreparedState0Payload,
-    StructureVaultWriter, align_up_u64,
+    StructureVaultWriter, align_up_u64, quantize_secondary_structure_pcts,
 };

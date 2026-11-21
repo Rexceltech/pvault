@@ -212,7 +212,8 @@ impl ColabFoldTemplateSearchSeed {
 }
 
 #[inline]
-fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
+#[must_use]
+pub fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
     h.cov_query >= 20 && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 25.0)
 }
 

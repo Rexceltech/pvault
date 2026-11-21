@@ -2583,3 +2583,309 @@ fn test_p3djoin_v9_domain_slice_summaries_and_full_length_zero_overhead() -> any
     assert_eq!(fl_join.chain_count(SeqId::new(0).unwrap()), 1);
     Ok(())
 }
+
+fn build_v10_cluster_pdb_test_p3d(
+    p3d_path: &std::path::Path,
+    residues: &[pvault_core::types::Residue],
+) -> anyhow::Result<Arc<pvault_storage::p3d::StructureVaultReader<LocalP3dMmapStorage>>> {
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, CanonicalSpan0,
+        ExperimentalResolution, RawChainAssemblyMeta, StructureSource,
+    };
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+
+    let ens = build_test_ensemble(residues, 0.15)?;
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len())?).unwrap();
+    let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(residues)?);
+    let mut pw = StructureVaultWriter::new();
+    let specs = [
+        ("1ABC_A", StructureSource::WwPdb, Some(120), false),
+        ("1ABC_B", StructureSource::WwPdb, Some(240), true),
+        ("2DEF_A", StructureSource::WwPdb, None, false),
+        ("2DEF_B", StructureSource::WwPdb, Some(190), false),
+        ("AF-P00001-F1", StructureSource::AfdbSwissProt, None, false),
+    ];
+    for (acc, src, res_h, in_asm1) in specs {
+        let mut prep = StructureVaultWriter::prepare_chain_input_with_license(
+            P3dChainInput {
+                accession: acc.to_owned(),
+                secondary_accession: Some("P00001".to_owned()),
+                description: acc.to_owned(),
+                tax_id: TaxId::new(9606),
+                residues: residues.to_vec(),
+                span,
+                resolution: res_h.and_then(ExperimentalResolution::from_hundredths),
+                source: src,
+                col0_quality_q: if src.is_experimental() { 36 } else { 90 },
+                col1_worst_quality_q: if src.is_experimental() { 44 } else { 85 },
+                states_3di: states_3di.clone(),
+                state0_frame: ens.state0.clone(),
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            },
+            None,
+        )?;
+        if in_asm1 {
+            prep.common.assembly_meta = RawChainAssemblyMeta {
+                assembly1_homomer_copies: 2,
+                assembly1_total_chains: 4,
+                flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+                reserved: [0; 3],
+            };
+        }
+        pw.add_prepared_chain(prep)?;
+    }
+    pw.finish(p3d_path)?;
+    Ok(Arc::new(StructureVaultReader::open(
+        LocalP3dMmapStorage::open(p3d_path)?,
+    )?))
+}
+
+const V10_TEST_SPROT_DAT: &str = "\
+ID   SEC1_HUMAN              Reviewed;         100 AA.\n\
+AC   P00001;\n\
+CC   -!- SUBCELLULAR LOCATION: Secreted {ECO:0000269}. Note=Also reported in\n\
+CC       Cytoplasm and Nucleus in synthetic overexpression assays.\n\
+//\n\
+ID   SEC2_HUMAN              Reviewed;         100 AA.\n\
+AC   P00002;\n\
+CC   -!- SUBCELLULAR LOCATION: Secreted.\n\
+//\n\
+ID   SEC3_HUMAN              Reviewed;         100 AA.\n\
+AC   P00003;\n\
+CC   -!- SUBCELLULAR LOCATION: Extracellular space.\n\
+//\n\
+ID   SEC4_HUMAN              Reviewed;         100 AA.\n\
+AC   P00004;\n\
+CC   -!- SUBCELLULAR LOCATION: Periplasm.\n\
+//\n\
+ID   CYT5_HUMAN              Reviewed;         100 AA.\n\
+AC   P00005;\n\
+CC   -!- SUBCELLULAR LOCATION: Cytoplasm.\n\
+//\n\
+ID   MIX1_HUMAN              Reviewed;         100 AA.\n\
+AC   Q00001;\n\
+CC   -!- SUBCELLULAR LOCATION: Cytoplasm.\n\
+//\n\
+ID   MIX2_HUMAN              Reviewed;         100 AA.\n\
+AC   Q00002;\n\
+CC   -!- SUBCELLULAR LOCATION: Nucleus.\n\
+//\n\
+ID   MIX3_HUMAN              Reviewed;         100 AA.\n\
+AC   Q00003;\n\
+CC   -!- SUBCELLULAR LOCATION: Mitochondrion.\n\
+//\n\
+ID   MIX4_HUMAN              Reviewed;         100 AA.\n\
+AC   Q00004;\n\
+CC   -!- SUBCELLULAR LOCATION: Cytoplasm. Secreted.\n\
+//\n\
+ID   TRAP_HUMAN              Reviewed;         100 AA.\n\
+AC   P1234;\n\
+CC   -!- SUBCELLULAR LOCATION: Secreted.\n\
+//\n";
+
+#[test]
+fn test_p3djoin_v10_cluster_pdb_csr_and_compartment_consensus_end_to_end() -> anyhow::Result<()> {
+    use pvault_core::types::{ClusterId, Residue};
+
+    let tmp = tempfile::tempdir()?;
+    let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKL"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).unwrap())
+        .collect();
+    let seq_str = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+    let p3d_path = tmp.path().join("v10_struct.p3d");
+    let p3d = build_v10_cluster_pdb_test_p3d(&p3d_path, &residues)?;
+
+    // Exclusively UniRef100_ vault with 3 clusters (distinct sequences so small-vault SeqHash64 join only hits Cluster 0!):
+    // - Cluster 0 (5 members): 4 pure Secreted + 1 Cytoplasm (80% -> PASS, including a Note= mentioning Cytoplasm!)
+    // - Cluster 1 (4 members): 3 pure Cytoplasm + 1 Dual-localized Cytoplasm+Secreted (75% -> ELIDED!)
+    // - Cluster 2 (1 member): UniRef100_P12345 (prefix collision test against P1234 in uniprot_sprot.dat!)
+    let seq_c1 = "WWWWWWWWWWGGGGGGGGGGCCCCCCCCCC";
+    let seq_c2 = "KKKKKKKKKKDDDDDDDDDDEEEEEEEEEE";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n\
+         #=GF ID SecCluster\n\
+         #=GF AC PF90001.1\n\
+         UniRef100_P00001 {seq_str}\n\
+         UniRef100_P00002 {seq_str}\n\
+         UniRef100_P00003 {seq_str}\n\
+         UniRef100_P00004 {seq_str}\n\
+         UniRef100_P00005 {seq_str}\n\
+         //\n\
+         # STOCKHOLM 1.0\n\
+         #=GF ID MixedCluster\n\
+         #=GF AC PF90002.1\n\
+         UniRef100_Q00001 {seq_c1}\n\
+         UniRef100_Q00002 {seq_c1}\n\
+         UniRef100_Q00003 {seq_c1}\n\
+         UniRef100_Q00004 {seq_c1}\n\
+         //\n\
+         # STOCKHOLM 1.0\n\
+         #=GF ID PrefixCollisionCluster\n\
+         #=GF AC PF90003.1\n\
+         UniRef100_P12345 {seq_c2}\n\
+         //\n"
+    );
+    let pv_path = tmp.path().join("uniref_test.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+    vw.finish(&pv_path)?;
+
+    // Case 1: Missing .reference/ -> graceful fallback (cluster_compartments == None), Cluster->PDB CSR populated!
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+    let svc_no_ref = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+    let stats_no_ref = svc_no_ref
+        .rebuild_and_save_p3d_join_sidecar()?
+        .expect("stats without reference");
+    assert_eq!(stats_no_ref.cluster_pdb_clusters, 1);
+    assert_eq!(stats_no_ref.cluster_pdb_entries, 2);
+    assert_eq!(stats_no_ref.cluster_compartment_clusters, 0);
+    assert!(
+        svc_no_ref
+            .cluster_compartment_consensus(ClusterId::new(0).unwrap())
+            .is_none()
+    );
+
+    let c0_pdbs = svc_no_ref.cluster_pdb_entries(ClusterId::new(0).unwrap());
+    assert_eq!(c0_pdbs.len(), 2);
+    assert_eq!(c0_pdbs[0].pdb_id, *b"1ABC");
+    assert_eq!(c0_pdbs[1].pdb_id, *b"2DEF");
+    // Verify in_assembly1 winner (1ABC_B) and NULLS LAST resolution winner (2DEF_B).
+    let acc_1abc = p3d
+        .metadata()
+        .get_accession(SeqId::new(c0_pdbs[0].chain_id).unwrap())?;
+    let acc_2def = p3d
+        .metadata()
+        .get_accession(SeqId::new(c0_pdbs[1].chain_id).unwrap())?;
+    assert_eq!(acc_1abc, "1ABC_B");
+    assert_eq!(acc_2def, "2DEF_B");
+
+    // Case 2: Write .reference/uniprot_sprot.dat with multi-line Note= & prefix collision trap!
+    let ref_dir = tmp.path().join(".reference");
+    std::fs::create_dir_all(&ref_dir)?;
+    std::fs::write(ref_dir.join("uniprot_sprot.dat"), V10_TEST_SPROT_DAT)?;
+
+    let svc_with_ref =
+        VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+    let stats_ref = svc_with_ref
+        .rebuild_and_save_p3d_join_sidecar()?
+        .expect("stats with reference");
+    assert_eq!(stats_ref.cluster_compartment_clusters, 1);
+
+    // Reload strictly from mmap to verify v10 on-disk persistence!
+    let svc_reloaded = VaultService::new(reader).with_structure_vault(p3d);
+    svc_reloaded.load_prebuilt_p3d_join_sidecar()?;
+    assert_eq!(
+        svc_reloaded.cluster_compartment_consensus(ClusterId::new(0).unwrap()),
+        Some((ClusterCompartmentConsensus::ExtracellularSecreted, 80, 5))
+    );
+    // 3/4 = 75% (dual-localized Q00004 stays in denominator) -> strictly elided!
+    assert_eq!(
+        svc_reloaded.cluster_compartment_consensus(ClusterId::new(1).unwrap()),
+        None
+    );
+    // Prefix collision P1234 must NOT match UniRef100_P12345!
+    assert_eq!(
+        svc_reloaded.cluster_compartment_consensus(ClusterId::new(2).unwrap()),
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn test_p3djoin_v10_domain_slice_dssp_ssot_parity_on_upgraded_p3d() -> anyhow::Result<()> {
+    use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
+    use pvault_3d::nerf::BackboneResidueAtoms;
+    use pvault_core::types::{
+        CanonicalSpan0, PfamTier, Residue, SecondaryStructure, StructureSource, VaultEntityKind,
+    };
+    use pvault_storage::p3d::{
+        P3dChainInput, StructureVaultReader, StructureVaultWriter,
+        quantize_secondary_structure_pcts,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    // 40-residue unpaired extended strand: dihedral frame tags Sheet, Kabsch-Sander DSSP assigns Coil (0% sheet)!
+    let residues: Vec<Residue> = vec![Residue::A; 40];
+    let mut atoms = Vec::with_capacity(40);
+    for r in 0..40usize {
+        #[expect(clippy::cast_precision_loss, reason = "r < 40 exact in f32")]
+        let x = (r as f32) * 3.35;
+        let y = if r % 2 == 0 { 0.4 } else { -0.4 };
+        atoms.push(BackboneResidueAtoms {
+            n: [x - 1.2, y, 0.0],
+            ca: [x, y, 0.0],
+            c: [x + 1.2, y, 0.0],
+            o: [x + 1.2, y + if r % 2 == 0 { 1.2 } else { -1.2 }, 0.0],
+            cb: [x, y - if r % 2 == 0 { 1.5 } else { -1.5 }, 0.5],
+        });
+    }
+    let mut frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+    for t in &mut frame.torsions {
+        t.packed_meta = t
+            .packed_meta
+            .with_secondary_structure(SecondaryStructure::Sheet);
+    }
+    let recon = frame.reconstruct_full(&residues)?;
+    let dssp = compute_dssp_secondary_structure_with_gaps(&recon, Some(&residues), &frame.gap_runs);
+    let (ks_h, ks_s, ks_c) = quantize_secondary_structure_pcts(dssp.secondary_structure_pcts());
+    assert_eq!(ks_s, 0, "unpaired single strand has 0% Kabsch-Sander sheet");
+
+    // Simulate a merge-3d-upgraded .p3d: state0 frame torsions retain legacy dihedral Sheet tags,
+    // while SoaStructure3dView carries upgraded Kabsch-Sander DSSP percentages!
+    let p3d_path = tmp.path().join("upgraded_ks.p3d");
+    let states_3di = extract_3di_sequence(&recon);
+    let mut pw = StructureVaultWriter::new();
+    let prep = StructureVaultWriter::prepare_chain_input_with_license(
+        P3dChainInput {
+            accession: "P99991".to_owned(),
+            secondary_accession: None,
+            description: "Upgraded KS strand".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: residues.clone(),
+            span: CanonicalSpan0::from_raw(0, 40).unwrap(),
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 90,
+            col1_worst_quality_q: 88,
+            states_3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        },
+        None,
+    )?
+    .with_secondary_structure_pcts_q(ks_h, ks_s, ks_c);
+    pw.add_prepared_chain(prep)?;
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+
+    let sub_seq = "A".repeat(20);
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID SliceDom\n#=GF AC PF90010.1\nP99991/11-30 {sub_seq}\n//\n"
+    );
+    let pfam_path = tmp.path().join("slice_ks.pvault");
+    let mut vw =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| {
+        let tiers = vec![PfamTier::Seed as u8; c.members.len()];
+        vw.add_cluster_with_tiers(c, &tiers)
+    })?;
+    vw.finish(&pfam_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
+    let svc = VaultService::new(reader).with_structure_vault(p3d);
+    svc.rebuild_and_save_p3d_join_sidecar()?;
+    let join = svc.p3d_join_bitmaps().expect("v10 join");
+    let s0 = join.slice_summaries().expect("slice summaries")[0];
+    assert_eq!(
+        s0.sheet_pct_q, 0,
+        "Sub-chain DomainSlice summary must match Kabsch-Sander SSOT (0% sheet), not dihedral Sheet tags"
+    );
+    Ok(())
+}

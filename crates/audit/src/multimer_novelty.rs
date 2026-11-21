@@ -16,19 +16,28 @@ use pvault_core::biophysics::{
 };
 use pvault_core::types::{
     ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, P3dChainId, RawAssemblyOp, RawChainAssemblyMeta,
-    Residue, SeqHash64, SeqId,
+    Residue, SeqHash64, SeqId, StructureSource,
 };
 use pvault_query::colabfold::{MultimerPairingSummary, ParsedFastaChain, SynthesizedPairedMsa};
+use pvault_query::reader::StructureVaultSearchExt;
 use pvault_query::service::colabfold::{
-    hit_raw_accession_source, normalize_colabfold_template_id, split_colabfold_template_and_chain,
+    ChainClusterHitCsr, ChainStructuralHitCsr, hit_raw_accession_source,
+    normalize_colabfold_template_id, passes_template_hit_gate, split_colabfold_template_and_chain,
 };
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
+use pvault_storage::p3d::{
+    CrossTableJoinKey, LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 const MAX_HOMOMER_EXPANSION_STEMS: usize = 16;
 const MAX_STEM_PREFIX_CHAINS: u32 = 64;
+const MAX_CLUSTERS_PER_CLASS_FOR_PDB_JOIN: usize = 16;
+const MAX_CLUSTER_INTERSECTED_PDBS: usize = 24;
+const MAX_HOMOMER_AUGMENT_PDBS: usize = 8;
+const MAX_AUGMENT_EVAL_CIDS_PER_CLASS: usize = 96;
+const MAX_STEM_ENTITY_EXPANSION_TOP_PDBS: usize = 8;
 
 pub(super) struct PdbNoveltyEvaluation {
     pub(super) novelty_status: ConstructNoveltyStatus,
@@ -270,23 +279,203 @@ fn emit_multimer_pairing_and_compartment_outcome(
     }
 }
 
-fn has_multimer_compartment_conflict(chains: &[ChainViabilityDto]) -> bool {
-    let has_intracellular = chains.iter().any(|c| {
-        c.compartment_hints.iter().any(|loc| {
+/// Closed macro-compartment classification for multimer co-localization conflict detection
+/// (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChainConflictCompartment {
+    Abstain = 0,
+    PureIntracellular = 1,
+    PureExtracellular = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ChainConflictCompartment>>() == 1);
+
+/// Classifies a chain into a pure conflict macro-compartment using curated/consensus
+/// `compartment_hints` first, falling back to first-principles biophysical indicators
+/// (`SP || >= 2 non-CXXC 3D disulfides` vs. `!SP && tm_helices == 0 && non_cxxc_disulfides == 0`)
+/// strictly when `compartment_hints` is empty (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+#[must_use]
+pub(crate) fn classify_chain_conflict_compartment(
+    chain: &ChainViabilityDto,
+) -> ChainConflictCompartment {
+    if !chain.compartment_hints.is_empty() {
+        let mut has_intra = false;
+        let mut has_mem = false;
+        let mut has_extra = false;
+        for loc in &chain.compartment_hints {
             let l = loc.to_ascii_lowercase();
-            l.contains("cytoplasm") || l.contains("cytosol") || l.contains("nucleus")
-        })
+            if l.contains("secreted") || l.contains("extracellular") || l.contains("periplasm") {
+                has_extra = true;
+            }
+            if l.contains("membrane")
+                || l.contains("endoplasmic_reticulum")
+                || l.contains("endoplasmic reticulum")
+                || l.contains("golgi")
+                || l.contains("vacuole")
+                || l.contains("lysosome")
+                || l.contains("endosome")
+            {
+                has_mem = true;
+            }
+            if l.contains("cytoplasm")
+                || l.contains("cytosol")
+                || l.contains("nucleus")
+                || l.contains("mitochondri")
+                || l.contains("chloroplast")
+                || l.contains("peroxisome")
+                || l.contains("intracellular")
+            {
+                has_intra = true;
+            }
+        }
+        return match (has_extra, has_mem, has_intra) {
+            (true, false, false) => ChainConflictCompartment::PureExtracellular,
+            (false, false, true) => ChainConflictCompartment::PureIntracellular,
+            _ => ChainConflictCompartment::Abstain,
+        };
+    }
+
+    if chain.tm_helices > 0 {
+        return ChainConflictCompartment::Abstain;
+    }
+    let non_cxxc_disulfides = chain.surface_audit.as_ref().map_or(0usize, |surf| {
+        surf.disulfide_pairs
+            .iter()
+            .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
+            .count()
     });
-    let has_extracellular = chains.iter().any(|c| {
-        c.compartment_hints.iter().any(|loc| {
-            let l = loc.to_ascii_lowercase();
-            l.contains("secreted") || l.contains("extracellular") || l.contains("periplasm")
-        })
-    });
+    if chain.has_signal_peptide || non_cxxc_disulfides >= 2 {
+        ChainConflictCompartment::PureExtracellular
+    } else if !chain.has_signal_peptide && chain.tm_helices == 0 && non_cxxc_disulfides == 0 {
+        ChainConflictCompartment::PureIntracellular
+    } else {
+        ChainConflictCompartment::Abstain
+    }
+}
+
+pub(crate) fn has_multimer_compartment_conflict(chains: &[ChainViabilityDto]) -> bool {
+    let mut has_intracellular = false;
+    let mut has_extracellular = false;
+    for chain in chains {
+        match classify_chain_conflict_compartment(chain) {
+            ChainConflictCompartment::PureIntracellular => has_intracellular = true,
+            ChainConflictCompartment::PureExtracellular => has_extracellular = true,
+            ChainConflictCompartment::Abstain => {}
+        }
+    }
     has_intracellular && has_extracellular
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    /// Augments per-chain structural hits on multimer constructs using the `.p3djoin` v10 inverted
+    /// `ClusterId -> PDB` CSR so co-complex assemblies are discovered across all query chains even
+    /// when truncated per-chain top-K buffers drop shared PDBs (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+    pub(super) fn augment_multimer_hits_with_cluster_pdb_intersection(
+        self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        chains: &[ParsedFastaChain],
+        chain_modes: &[super::chain_eval::ChainAuditExecutionMode],
+        primary_clusters: &ChainClusterHitCsr,
+        per_chain_hits: &mut ChainStructuralHitCsr,
+    ) {
+        let valid_indices: Vec<usize> = (0..chains.len())
+            .filter(|&idx| {
+                chain_modes
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(super::chain_eval::ChainAuditExecutionMode::FullProtein)
+                    == super::chain_eval::ChainAuditExecutionMode::FullProtein
+            })
+            .collect();
+        if valid_indices.len() < 2 {
+            return;
+        }
+        let valid_chains: Vec<ParsedFastaChain> = valid_indices
+            .iter()
+            .map(|&idx| chains[idx].clone())
+            .collect();
+        let (sub_classes, _) = build_query_equivalence_classes(&valid_chains, valid_chains.len());
+        let classes: Vec<Vec<usize>> = sub_classes
+            .into_iter()
+            .map(|cls| {
+                cls.chain_indices
+                    .into_iter()
+                    .map(|sub_i| valid_indices[sub_i])
+                    .collect()
+            })
+            .collect();
+        if classes.is_empty() {
+            return;
+        }
+
+        let class_pdb_maps: Vec<BTreeMap<[u8; 4], P3dChainId>> = classes
+            .iter()
+            .map(|c_indices| {
+                let rep_idx = c_indices[0];
+                collect_class_experimental_pdb_map(
+                    self,
+                    p3d,
+                    &chains[rep_idx],
+                    c_indices,
+                    primary_clusters,
+                    per_chain_hits.hits_for_chain(rep_idx),
+                )
+            })
+            .collect();
+
+        let existing_cids_per_class: Vec<BTreeSet<u32>> = classes
+            .iter()
+            .map(|c_indices| {
+                per_chain_hits
+                    .hits_for_chain(c_indices[0])
+                    .iter()
+                    .map(|h| h.chain_id)
+                    .collect()
+            })
+            .collect();
+
+        let proposed_cids: Vec<Vec<P3dChainId>> = if classes.len() >= 2 {
+            select_heteromer_augment_cids(p3d, &classes, &class_pdb_maps, &existing_cids_per_class)
+        } else {
+            let required_copies = u16::try_from(valid_indices.len()).unwrap_or(u16::MAX);
+            vec![select_homomer_augment_cids(
+                p3d,
+                required_copies,
+                &class_pdb_maps[0],
+                &existing_cids_per_class[0],
+            )]
+        };
+
+        let mut extra_hits_per_class: Vec<Vec<P3dStructuralSearchHitDto>> =
+            Vec::with_capacity(classes.len());
+        let mut any_added = false;
+        for (u, cids) in proposed_cids.iter().enumerate() {
+            if cids.is_empty() {
+                extra_hits_per_class.push(Vec::new());
+                continue;
+            }
+            let rep_idx = classes[u][0];
+            let evaluated: Vec<P3dStructuralSearchHitDto> = p3d
+                .evaluate_direct_template_candidates_with_3di(&chains[rep_idx].residues, None, cids)
+                .into_iter()
+                .filter(passes_template_hit_gate)
+                .collect();
+            if !evaluated.is_empty() {
+                any_added = true;
+            }
+            extra_hits_per_class.push(evaluated);
+        }
+        if any_added {
+            merge_extra_class_hits_into_csr(
+                chains.len(),
+                &classes,
+                &extra_hits_per_class,
+                per_chain_hits,
+            );
+        }
+    }
+
     pub(super) fn is_uniref_or_metagenomic_vault(self, query_vault_name: Option<&str>) -> bool {
         if let Some(v) = query_vault_name {
             let trimmed = v.trim();
@@ -1258,6 +1447,352 @@ fn resolve_hit_entity_key(
             proximity_rank: 0,
         });
     key
+}
+
+fn parse_experimental_pdb_id_4(raw_acc: &str, chain_id: u32) -> Option<[u8; 4]> {
+    if raw_acc.is_empty()
+        || raw_acc
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AF-"))
+    {
+        return None;
+    }
+    let (stem, _) = split_colabfold_template_and_chain(raw_acc, chain_id);
+    let bytes = stem.as_bytes();
+    if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    Some([
+        bytes[0].to_ascii_uppercase(),
+        bytes[1].to_ascii_uppercase(),
+        bytes[2].to_ascii_uppercase(),
+        bytes[3].to_ascii_uppercase(),
+    ])
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ClassPdbRepRank {
+    cluster_rank: u16,
+    inv_in_assembly1: core::cmp::Reverse<bool>,
+    inv_span_len: core::cmp::Reverse<u16>,
+    resolution_nulls_last: u16,
+    chain_id: u32,
+}
+
+fn upsert_class_pdb_rep(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    map: &mut BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)>,
+    pdb_id: [u8; 4],
+    cid: P3dChainId,
+    cluster_rank: u16,
+) {
+    let view = p3d.index_view();
+    let soa = view.soa_3d();
+    let c_idx = cid.get() as usize;
+    if !soa
+        .source(c_idx)
+        .is_some_and(StructureSource::is_experimental)
+    {
+        return;
+    }
+    let in_asm1 = soa
+        .chain_assembly_meta(c_idx)
+        .is_some_and(RawChainAssemblyMeta::in_assembly1);
+    let span_len = view.chains().get(c_idx).map_or(0, |c| c.span_len);
+    let res_nulls_last = soa.resolution(c_idx).map_or(
+        u16::MAX,
+        pvault_core::types::ExperimentalResolution::hundredths,
+    );
+    let rank = ClassPdbRepRank {
+        cluster_rank,
+        inv_in_assembly1: core::cmp::Reverse(in_asm1),
+        inv_span_len: core::cmp::Reverse(span_len),
+        resolution_nulls_last: res_nulls_last,
+        chain_id: cid.get(),
+    };
+    map.entry(pdb_id)
+        .and_modify(|cur| {
+            if rank < cur.0 {
+                *cur = (rank, cid);
+            }
+        })
+        .or_insert((rank, cid));
+}
+
+fn collect_class_experimental_pdb_map<S: VaultStorage>(
+    svc: crate::AuditSvc<'_, S>,
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    rep_chain: &ParsedFastaChain,
+    chain_indices: &[usize],
+    primary_clusters: &ChainClusterHitCsr,
+    existing_hits: &[P3dStructuralSearchHitDto],
+) -> BTreeMap<[u8; 4], P3dChainId> {
+    let mut ranked: BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)> = BTreeMap::new();
+    for hit in existing_hits {
+        if let Some(cid) = P3dChainId::new(hit.chain_id)
+            && let Some(pdb_id) =
+                parse_experimental_pdb_id_4(hit_raw_accession_source(hit), hit.chain_id)
+        {
+            upsert_class_pdb_rep(p3d, &mut ranked, pdb_id, cid, 0);
+        }
+    }
+    let q_hash = SeqHash64::compute(&rep_chain.residues);
+    for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(q_hash)) {
+        if let Some(sid) = SeqId::new(cid.get())
+            && let Ok(acc) = p3d.metadata().get_accession(sid)
+            && let Some(pdb_id) = parse_experimental_pdb_id_4(&acc, cid.get())
+        {
+            upsert_class_pdb_rep(p3d, &mut ranked, pdb_id, cid, 0);
+        }
+    }
+    for &c_idx in chain_indices {
+        for (rank_idx, hit) in primary_clusters
+            .hits_for_chain(c_idx)
+            .iter()
+            .enumerate()
+            .take(MAX_CLUSTERS_PER_CLASS_FOR_PDB_JOIN)
+        {
+            let admitted = (rank_idx == 0 && hit.pct_id_to_query >= 20)
+                || (hit.pct_id_to_query >= 25 && hit.cov_query >= 30);
+            if !admitted {
+                continue;
+            }
+            let c_rank = u16::try_from(rank_idx.saturating_add(1)).unwrap_or(u16::MAX);
+            for raw_entry in svc.cluster_pdb_entries(hit.cluster_id) {
+                if let Some(cid) = raw_entry.chain_id() {
+                    upsert_class_pdb_rep(p3d, &mut ranked, raw_entry.pdb_id, cid, c_rank);
+                }
+            }
+        }
+    }
+    ranked
+        .into_iter()
+        .map(|(pdb_id, (_, cid))| (pdb_id, cid))
+        .collect()
+}
+
+fn push_unique_bounded_cid(
+    target: &mut Vec<P3dChainId>,
+    existing: &BTreeSet<u32>,
+    cid: P3dChainId,
+) {
+    if target.len() >= MAX_AUGMENT_EVAL_CIDS_PER_CLASS
+        || existing.contains(&cid.get())
+        || target.contains(&cid)
+    {
+        return;
+    }
+    target.push(cid);
+}
+
+fn collect_unique_entity_stem_cids(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    pdb_id: [u8; 4],
+) -> Vec<P3dChainId> {
+    let Ok(pdb_str) = core::str::from_utf8(&pdb_id) else {
+        return Vec::new();
+    };
+    let view = p3d.index_view();
+    let mut seen_entities: BTreeSet<(u64, u16)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for (_, sib_cid, _) in enumerate_stem_prefix_chains(p3d, pdb_str) {
+        if let Some(entry) = view.chain_entry(sib_cid) {
+            let key = (entry.seq_hash64, entry.span_len);
+            if seen_entities.insert(key) {
+                out.push(sib_cid);
+            }
+        }
+    }
+    out
+}
+
+struct HeteromerPdbRankCandidate {
+    inv_covered_classes: core::cmp::Reverse<usize>,
+    inv_stoich_fit: core::cmp::Reverse<u32>,
+    best_res_nulls_last: u16,
+    pdb_id: [u8; 4],
+    covered: Vec<(usize, P3dChainId)>,
+}
+
+impl HeteromerPdbRankCandidate {
+    #[inline]
+    const fn sort_key(
+        &self,
+    ) -> (
+        core::cmp::Reverse<usize>,
+        core::cmp::Reverse<u32>,
+        u16,
+        [u8; 4],
+    ) {
+        (
+            self.inv_covered_classes,
+            self.inv_stoich_fit,
+            self.best_res_nulls_last,
+            self.pdb_id,
+        )
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HomomerPdbRankCandidate {
+    inv_meets_stoich: core::cmp::Reverse<bool>,
+    inv_matched_copies: core::cmp::Reverse<u16>,
+    inv_in_assembly1: core::cmp::Reverse<bool>,
+    inv_span_len: core::cmp::Reverse<u16>,
+    res_nulls_last: u16,
+    pdb_id: [u8; 4],
+    cid: P3dChainId,
+}
+
+fn merge_extra_class_hits_into_csr(
+    num_chains: usize,
+    classes: &[Vec<usize>],
+    extra_hits_per_class: &[Vec<P3dStructuralSearchHitDto>],
+    per_chain_hits: &mut ChainStructuralHitCsr,
+) {
+    let mut chain_to_class = vec![None; num_chains];
+    for (u, c_indices) in classes.iter().enumerate() {
+        for &c_idx in c_indices {
+            chain_to_class[c_idx] = Some(u);
+        }
+    }
+    let mut rebuilt = ChainStructuralHitCsr::with_chain_capacity(num_chains);
+    for (c_idx, cls_opt) in chain_to_class.iter().enumerate() {
+        let mut merged = per_chain_hits.hits_for_chain(c_idx).to_vec();
+        if let Some(u) = *cls_opt
+            && !extra_hits_per_class[u].is_empty()
+        {
+            let mut seen: BTreeSet<u32> = merged.iter().map(|h| h.chain_id).collect();
+            for hit in &extra_hits_per_class[u] {
+                if seen.insert(hit.chain_id) {
+                    merged.push(hit.clone());
+                }
+            }
+        }
+        rebuilt.push_chain_hits(merged);
+    }
+    *per_chain_hits = rebuilt;
+}
+
+fn select_heteromer_augment_cids(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    classes: &[Vec<usize>],
+    class_pdb_maps: &[BTreeMap<[u8; 4], P3dChainId>],
+    existing_cids: &[BTreeSet<u32>],
+) -> Vec<Vec<P3dChainId>> {
+    let mut pdb_coverage: BTreeMap<[u8; 4], Vec<(usize, P3dChainId)>> = BTreeMap::new();
+    for (u, pdb_map) in class_pdb_maps.iter().enumerate() {
+        for (&pdb_id, &cid) in pdb_map {
+            pdb_coverage.entry(pdb_id).or_default().push((u, cid));
+        }
+    }
+    let view = p3d.index_view();
+    let soa = view.soa_3d();
+    let mut ranked: Vec<HeteromerPdbRankCandidate> = pdb_coverage
+        .into_iter()
+        .filter(|(_, cov)| cov.len() >= 2)
+        .map(|(pdb_id, cov)| {
+            let mut stoich_fit = 0u32;
+            let mut best_res = u16::MAX;
+            for &(u, cid) in &cov {
+                let c_idx = cid.get() as usize;
+                let req = u16::try_from(classes[u].len()).unwrap_or(u16::MAX);
+                let fit = soa.chain_assembly_meta(c_idx).map_or(1u16, |m| {
+                    let copies = m.assembly1_homomer_copies.max(u16::from(m.in_assembly1()));
+                    copies.min(req)
+                });
+                stoich_fit = stoich_fit.saturating_add(u32::from(fit));
+                let res = soa.resolution(c_idx).map_or(
+                    u16::MAX,
+                    pvault_core::types::ExperimentalResolution::hundredths,
+                );
+                best_res = best_res.min(res);
+            }
+            HeteromerPdbRankCandidate {
+                inv_covered_classes: core::cmp::Reverse(cov.len()),
+                inv_stoich_fit: core::cmp::Reverse(stoich_fit),
+                best_res_nulls_last: best_res,
+                pdb_id,
+                covered: cov,
+            }
+        })
+        .collect();
+    ranked.sort_unstable_by_key(HeteromerPdbRankCandidate::sort_key);
+
+    let mut proposals: Vec<Vec<P3dChainId>> = vec![Vec::new(); classes.len()];
+    for (rank_pos, cand) in ranked
+        .into_iter()
+        .take(MAX_CLUSTER_INTERSECTED_PDBS)
+        .enumerate()
+    {
+        let mut distinct_reps = BTreeSet::new();
+        let mut has_dup_rep = false;
+        for &(u, cid) in &cand.covered {
+            if !distinct_reps.insert(cid) {
+                has_dup_rep = true;
+            }
+            push_unique_bounded_cid(&mut proposals[u], &existing_cids[u], cid);
+        }
+        let needs_entity_expansion = has_dup_rep
+            || cand.covered.len() < classes.len()
+            || rank_pos < MAX_STEM_ENTITY_EXPANSION_TOP_PDBS;
+        if needs_entity_expansion {
+            let stem_cids = collect_unique_entity_stem_cids(p3d, cand.pdb_id);
+            for (u, prop) in proposals.iter_mut().enumerate() {
+                for &sib_cid in &stem_cids {
+                    push_unique_bounded_cid(prop, &existing_cids[u], sib_cid);
+                }
+            }
+        }
+    }
+    proposals
+}
+
+fn select_homomer_augment_cids(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    required_copies: u16,
+    class0_pdbs: &BTreeMap<[u8; 4], P3dChainId>,
+    existing_cids: &BTreeSet<u32>,
+) -> Vec<P3dChainId> {
+    let view = p3d.index_view();
+    let soa = view.soa_3d();
+    let chains = view.chains();
+    let mut ranked: Vec<HomomerPdbRankCandidate> = Vec::new();
+    for (&pdb_id, &cid) in class0_pdbs {
+        let c_idx = cid.get() as usize;
+        let Some(meta) = soa.chain_assembly_meta(c_idx) else {
+            continue;
+        };
+        if !meta.has_assembly1_meta() || meta.assembly1_homomer_copies < 2 {
+            continue;
+        }
+        let copies = meta.assembly1_homomer_copies;
+        let span_len = chains.get(c_idx).map_or(0, |c| c.span_len);
+        let res_nulls_last = soa.resolution(c_idx).map_or(
+            u16::MAX,
+            pvault_core::types::ExperimentalResolution::hundredths,
+        );
+        ranked.push(HomomerPdbRankCandidate {
+            inv_meets_stoich: core::cmp::Reverse(copies >= required_copies),
+            inv_matched_copies: core::cmp::Reverse(copies.min(required_copies)),
+            inv_in_assembly1: core::cmp::Reverse(meta.in_assembly1()),
+            inv_span_len: core::cmp::Reverse(span_len),
+            res_nulls_last,
+            pdb_id,
+            cid,
+        });
+    }
+    ranked.sort_unstable();
+    let mut out = Vec::with_capacity(MAX_HOMOMER_AUGMENT_PDBS);
+    for cand in ranked {
+        if out.len() >= MAX_HOMOMER_AUGMENT_PDBS {
+            break;
+        }
+        if !existing_cids.contains(&cand.cid.get()) && !out.contains(&cand.cid) {
+            out.push(cand.cid);
+        }
+    }
+    out
 }
 
 fn enumerate_stem_prefix_chains(

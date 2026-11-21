@@ -135,12 +135,15 @@ fn cmd_refresh_p3djoin_only(args: &Merge3dArgs, compute_threads: usize) -> anyho
         );
         for s in &refreshed {
             println!(
-                "  -> {} (matched_seqs={}/{}, entries={}, clusters_with_3d={}, {:.2} MiB)",
+                "  -> {} (matched_seqs={}/{}, entries={}, clusters_with_3d={}, cluster_pdb={}/{}, cluster_comp={}, {:.2} MiB)",
                 s.sidecar_path,
                 s.matched_seqs,
                 s.pvault_num_seqs,
                 s.entries_count,
                 s.clusters_with_3d,
+                s.cluster_pdb_clusters,
+                s.cluster_pdb_entries,
+                s.cluster_compartment_clusters,
                 (s.bytes_written as f64) / (1024.0 * 1024.0),
             );
         }

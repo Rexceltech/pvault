@@ -20,7 +20,7 @@ use std::num::NonZeroU32;
 pub use crate::colabfold::ParalogPairingStrategy;
 pub use templates::{
     boost_shared_quaternary_template_hits, extract_bracket_tag, hit_raw_accession_source,
-    normalize_colabfold_template_id, split_colabfold_template_and_chain,
+    normalize_colabfold_template_id, passes_template_hit_gate, split_colabfold_template_and_chain,
 };
 
 /// Maximum 13-column `pdb70.m8` structural template rows emitted per query chain (`INV-CF-EXP-TEMPLATES-3`).

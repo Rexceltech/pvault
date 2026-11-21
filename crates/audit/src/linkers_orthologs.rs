@@ -1252,6 +1252,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &mut compartment_hints,
                 cofactor_hints,
             );
+            if compartment_hints.is_empty()
+                && hit.pct_id_to_query >= 40
+                && let Some((consensus, _agreement_pct, _annotated_count)) =
+                    self.cluster_compartment_consensus(hit.cluster_id)
+            {
+                compartment_hints.push(consensus.as_hint_str().to_owned());
+            }
         } else {
             if let Some(cid) = forced_cid {
                 cluster_id = Some(cid.get());

@@ -11,7 +11,7 @@
 
 use crate::reader::VaultReader;
 use memmap2::Mmap;
-use pvault_core::types::{P3dChainId, P3dSectionKind, SectionKind, SeqId};
+use pvault_core::types::{ClusterId, P3dChainId, P3dSectionKind, SectionKind, SeqId};
 use pvault_storage::backend::VaultStorage;
 pub use pvault_storage::p3d::{CertifiedChainJoinWindow, P3dJoinFlags};
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
@@ -26,8 +26,11 @@ use std::sync::{Arc, OnceLock};
 /// Magic bytes for the persistent bidirectional `.p3djoin` sidecar header (`"P3DJOIN2"`, `INV-P3DJOIN-BIDIRECTIONAL`).
 pub const P3D_JOIN_MAGIC: [u8; 8] = *b"P3DJOIN2";
 
-/// Format version for bidirectional 16-byte `.p3djoin` sidecars (`9`, `INV-P3DJOIN-V9-SLICE-SUMMARY-1`).
-pub const P3D_JOIN_VERSION: u32 = 9;
+/// Format version for bidirectional 16-byte `.p3djoin` sidecars (`10`, `INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+pub const P3D_JOIN_VERSION: u32 = 10;
+
+/// Legacy `.p3djoin` format version (`9`) accepted read-only for pre-reingest benchmark continuity.
+pub const P3D_JOIN_LEGACY_V9_VERSION: u32 = 9;
 
 /// Legacy `.p3djoin` format version (`8`) accepted read-only for Wave 1–3 pre-reingest benchmark continuity.
 pub const P3D_JOIN_LEGACY_V8_VERSION: u32 = 8;
@@ -220,6 +223,12 @@ pub struct P3dJoinSidecarRefreshStats {
     pub entries_count: u64,
     pub matched_seqs: u64,
     pub clusters_with_3d: u64,
+    #[serde(default)]
+    pub cluster_pdb_clusters: u64,
+    #[serde(default)]
+    pub cluster_pdb_entries: u64,
+    #[serde(default)]
+    pub cluster_compartment_clusters: u64,
     pub bytes_written: u64,
 }
 
@@ -913,6 +922,365 @@ impl Deref for P3dSliceSummaries {
     }
 }
 
+/// 8-byte `bytemuck::Pod` record in `.p3djoin` v10 mapping a `.pvault` cluster to a unique
+/// uppercase 4-character experimental PDB ID (`pdb_id`) and its highest-priority representative
+/// `.p3d` chain (`chain_id`, `INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawClusterPdbEntry {
+    /// Uppercase ASCII alphanumeric 4-character PDB code (e.g. `*b"1HHB"`).
+    pub pdb_id: [u8; 4],
+    /// Representative experimental `P3dChainId::get()` (`< p3d_num_chains`).
+    pub chain_id: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RawClusterPdbEntry>() == 8);
+const _: () = assert!(core::mem::align_of::<RawClusterPdbEntry>() == 4);
+
+impl RawClusterPdbEntry {
+    #[inline]
+    #[must_use]
+    pub const fn new(pdb_id: [u8; 4], chain_id: P3dChainId) -> Self {
+        Self {
+            pdb_id,
+            chain_id: chain_id.get(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_valid(self, p3d_num_chains: u64) -> bool {
+        self.pdb_id
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && P3dChainId::new(self.chain_id).is_some()
+            && u64::from(self.chain_id) < p3d_num_chains
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn pdb_id_str(&self) -> Option<&str> {
+        self.pdb_id
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            .then(|| core::str::from_utf8(&self.pdb_id).ok())
+            .flatten()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn chain_id(self) -> Option<P3dChainId> {
+        P3dChainId::new(self.chain_id)
+    }
+}
+
+/// Sparse zero-copy / owned inverted CSR mapping `ClusterId -> &[RawClusterPdbEntry]` persisted in
+/// `.p3djoin` v10 (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`, `INV-INGEST-OVER-STARTUP`).
+pub struct P3dClusterPdbIndex {
+    inner: P3dClusterPdbRepr,
+}
+
+enum P3dClusterPdbRepr {
+    Owned {
+        cluster_ids: Box<[u32]>,
+        offsets: Box<[u32]>,
+        entries: Box<[RawClusterPdbEntry]>,
+    },
+    Mmap {
+        mmap: Arc<Mmap>,
+        cluster_ids_offset: usize,
+        offsets_offset: usize,
+        entries_offset: usize,
+        cluster_count: usize,
+        entry_count: usize,
+    },
+}
+
+impl P3dClusterPdbIndex {
+    #[must_use]
+    pub fn from_boxed(
+        cluster_ids: Box<[u32]>,
+        offsets: Box<[u32]>,
+        entries: Box<[RawClusterPdbEntry]>,
+    ) -> Option<Self> {
+        if cluster_ids.is_empty()
+            || offsets.len() != cluster_ids.len().checked_add(1)?
+            || entries.is_empty()
+            || offsets.first().copied() != Some(0)
+            || offsets.last().copied().map(|v| v as usize) != Some(entries.len())
+        {
+            return None;
+        }
+        Some(Self {
+            inner: P3dClusterPdbRepr::Owned {
+                cluster_ids,
+                offsets,
+                entries,
+            },
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_mmap(mmap: Arc<Mmap>, span: ClusterPdbSlabSpan) -> Self {
+        Self {
+            inner: P3dClusterPdbRepr::Mmap {
+                mmap,
+                cluster_ids_offset: span.cluster_ids_offset,
+                offsets_offset: span.offsets_offset,
+                entries_offset: span.entries_offset,
+                cluster_count: span.cluster_count,
+                entry_count: span.entry_count,
+            },
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn cluster_count(&self) -> usize {
+        match &self.inner {
+            P3dClusterPdbRepr::Owned { cluster_ids, .. } => cluster_ids.len(),
+            P3dClusterPdbRepr::Mmap { cluster_count, .. } => *cluster_count,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn entry_count(&self) -> usize {
+        match &self.inner {
+            P3dClusterPdbRepr::Owned { entries, .. } => entries.len(),
+            P3dClusterPdbRepr::Mmap { entry_count, .. } => *entry_count,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.cluster_count() == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn slices(&self) -> (&[u32], &[u32], &[RawClusterPdbEntry]) {
+        match &self.inner {
+            P3dClusterPdbRepr::Owned {
+                cluster_ids,
+                offsets,
+                entries,
+            } => (cluster_ids, offsets, entries),
+            P3dClusterPdbRepr::Mmap {
+                mmap,
+                cluster_ids_offset,
+                offsets_offset,
+                entries_offset,
+                cluster_count,
+                entry_count,
+            } => {
+                let cids_end = cluster_ids_offset.saturating_add(cluster_count.saturating_mul(4));
+                let offs_end = offsets_offset.saturating_add((cluster_count + 1).saturating_mul(4));
+                let ents_end = entries_offset.saturating_add(entry_count.saturating_mul(8));
+                (
+                    bytemuck::cast_slice(&mmap[*cluster_ids_offset..cids_end]),
+                    bytemuck::cast_slice(&mmap[*offsets_offset..offs_end]),
+                    bytemuck::cast_slice(&mmap[*entries_offset..ents_end]),
+                )
+            }
+        }
+    }
+
+    /// Returns all unique experimental `(pdb_id, chain_id)` entries for `cluster_id` via $O(\log K)$
+    /// binary search with zero heap allocation and panic-free bounds checks on fast-opened `Mmap`s.
+    #[inline]
+    #[must_use]
+    pub fn entries_for_cluster(&self, cluster_id: ClusterId) -> &[RawClusterPdbEntry] {
+        let (cluster_ids, offsets, entries) = self.slices();
+        let Ok(pos) = cluster_ids.binary_search(&cluster_id.get()) else {
+            return &[];
+        };
+        let (Some(&start), Some(&end)) = (offsets.get(pos), offsets.get(pos + 1)) else {
+            return &[];
+        };
+        let (s, e) = (start as usize, end as usize);
+        if s > e {
+            return &[];
+        }
+        entries.get(s..e).unwrap_or(&[])
+    }
+}
+
+/// Closed macro-compartment consensus ADT persisted per cluster in `.p3djoin` v10 when `>= 80%`
+/// of annotated `Swiss-Prot` members agree (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ClusterCompartmentConsensus {
+    /// Pure `Secreted | Extracellular | Periplasm` consensus (`>= 80%`).
+    ExtracellularSecreted = 1,
+    /// Pure `CellMembrane | EndoplasmicReticulum | Golgi | Vacuole` consensus (`>= 80%`).
+    Membrane = 2,
+    /// Pure `Cytoplasm | Nucleus | Mitochondrion | Chloroplast | Peroxisome` consensus (`>= 80%`).
+    Intracellular = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ClusterCompartmentConsensus>>() == 1);
+
+impl ClusterCompartmentConsensus {
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::ExtracellularSecreted),
+            2 => Some(Self::Membrane),
+            3 => Some(Self::Intracellular),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_hint_str(self) -> &'static str {
+        match self {
+            Self::ExtracellularSecreted => "secreted",
+            Self::Membrane => "cell_membrane",
+            Self::Intracellular => "intracellular",
+        }
+    }
+}
+
+/// 8-byte `bytemuck::Pod` record persisting a cluster's `>= 80%` curated `Swiss-Prot` compartment
+/// consensus in `.p3djoin` v10 (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawClusterCompartmentEntry {
+    pub cluster_id: u32,
+    pub compartment: u8,
+    pub agreement_pct: u8,
+    pub annotated_count: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<RawClusterCompartmentEntry>() == 8);
+const _: () = assert!(core::mem::align_of::<RawClusterCompartmentEntry>() == 4);
+
+impl RawClusterCompartmentEntry {
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        cluster_id: ClusterId,
+        compartment: ClusterCompartmentConsensus,
+        agreement_pct: u8,
+        annotated_count: u16,
+    ) -> Self {
+        Self {
+            cluster_id: cluster_id.get(),
+            compartment: compartment as u8,
+            agreement_pct,
+            annotated_count,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_valid_fields(self) -> bool {
+        ClusterCompartmentConsensus::from_u8(self.compartment).is_some()
+            && self.agreement_pct >= 80
+            && self.agreement_pct <= 100
+            && self.annotated_count > 0
+            && ClusterId::new(self.cluster_id).is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_valid(self, pvault_num_clusters: u64) -> bool {
+        self.is_valid_fields() && (self.cluster_id as u64) < pvault_num_clusters
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn consensus(self) -> Option<(ClusterCompartmentConsensus, u8, u16)> {
+        if !self.is_valid_fields() {
+            return None;
+        }
+        match ClusterCompartmentConsensus::from_u8(self.compartment) {
+            Some(c) => Some((c, self.agreement_pct, self.annotated_count)),
+            None => None,
+        }
+    }
+}
+
+/// Sparse zero-copy / owned table mapping `ClusterId -> ClusterCompartmentConsensus` persisted in
+/// `.p3djoin` v10 (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+pub struct P3dClusterCompartmentMap {
+    inner: P3dClusterCompartmentRepr,
+}
+
+enum P3dClusterCompartmentRepr {
+    Owned(Box<[RawClusterCompartmentEntry]>),
+    Mmap {
+        mmap: Arc<Mmap>,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl P3dClusterCompartmentMap {
+    #[inline]
+    #[must_use]
+    pub fn from_boxed(slice: Box<[RawClusterCompartmentEntry]>) -> Option<Self> {
+        (!slice.is_empty()).then_some(Self {
+            inner: P3dClusterCompartmentRepr::Owned(slice),
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_mmap(mmap: Arc<Mmap>, offset: usize, len: usize) -> Self {
+        Self {
+            inner: P3dClusterCompartmentRepr::Mmap { mmap, offset, len },
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match &self.inner {
+            P3dClusterCompartmentRepr::Owned(b) => b.len(),
+            P3dClusterCompartmentRepr::Mmap { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[RawClusterCompartmentEntry] {
+        match &self.inner {
+            P3dClusterCompartmentRepr::Owned(b) => b,
+            P3dClusterCompartmentRepr::Mmap { mmap, offset, len } => {
+                let end = offset.saturating_add(len.saturating_mul(8));
+                bytemuck::cast_slice(&mmap[*offset..end])
+            }
+        }
+    }
+
+    /// Looks up `cluster_id` via $O(\log C)$ binary search with defensive value validation on
+    /// fast-opened `Mmap`s (`None` if unannotated, mixed, or corrupt).
+    #[inline]
+    #[must_use]
+    pub fn lookup_cluster(
+        &self,
+        cluster_id: ClusterId,
+    ) -> Option<(ClusterCompartmentConsensus, u8, u16)> {
+        let slice = self.as_slice();
+        let idx = slice
+            .binary_search_by_key(&cluster_id.get(), |e| e.cluster_id)
+            .ok()?;
+        slice.get(idx)?.consensus()
+    }
+}
+
 /// Builds the dense CSR offset slab `[u32; num_seqs + 1]` for sorted `entries` when
 /// `num_seqs <= MAX_DENSE_SEQ_OFFSET_SEQS && entries.len() <= u32::MAX as usize`.
 #[must_use]
@@ -1034,6 +1402,34 @@ pub struct RawP3dJoinV9ExtHeader {
 const _: () = assert!(core::mem::size_of::<RawP3dJoinV9ExtHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<RawP3dJoinV9ExtHeader>() == 64);
 
+/// 64-byte `.p3djoin` v10 extension header immediately following [`RawP3dJoinV9ExtHeader`] at byte
+/// range `[128..192)` (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawP3dJoinV10ExtHeader {
+    /// 64B-aligned byte offset to the Cluster->PDB CSR slab (`cluster_ids`, `offsets`, `entries`), or `0` when absent.
+    pub cluster_pdb_offset: u64,
+    /// 64B-aligned byte offset to `[RawClusterCompartmentEntry; cluster_comp_count]`, or `0` when absent.
+    pub cluster_comp_offset: u64,
+    /// Number `K` of distinct clusters having `>= 1` experimental PDB entry.
+    pub cluster_pdb_cluster_count: u32,
+    /// Total count `E` of `RawClusterPdbEntry` records across all `K` clusters.
+    pub cluster_pdb_entry_count: u32,
+    /// CRC32C of the padded Cluster->PDB CSR slab (`0` when `K == 0`).
+    pub cluster_pdb_crc32c: u32,
+    /// Number `C` of clusters with `>= 80%` curated `Swiss-Prot` compartment consensus.
+    pub cluster_comp_count: u32,
+    /// CRC32C of the padded Cluster-Compartment slab (`0` when `C == 0`).
+    pub cluster_comp_crc32c: u32,
+    /// Reserved zero bytes (must be all `0`).
+    pub reserved: [u8; 24],
+    /// CRC32C of `RawP3dJoinV10ExtHeader` bytes `0..60`.
+    pub v10_header_crc32c: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RawP3dJoinV10ExtHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<RawP3dJoinV10ExtHeader>() == 64);
+
 /// Cryptographic / CRC32C parent-binding stamp extracted from a `.pvault` and `.p3d` pair.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct P3dJoinParentStamp {
@@ -1042,6 +1438,7 @@ pub struct P3dJoinParentStamp {
     pub p3d_header_crc32c: u32,
     pub p3d_metadata_crc32c: u32,
     pub pvault_num_seqs: u64,
+    pub pvault_num_clusters: u64,
     pub p3d_num_chains: u64,
 }
 
@@ -1063,6 +1460,7 @@ impl P3dJoinParentStamp {
                 .descriptor(P3dSectionKind::ChainMetadataArena)
                 .crc32c,
             pvault_num_seqs: pv_hdr.num_seqs,
+            pvault_num_clusters: pv_hdr.num_clusters,
             p3d_num_chains: p3d_hdr.num_chains,
         }
     }
@@ -1317,6 +1715,209 @@ fn parse_v9_slice_summaries(
     Some((Some((cur, entries_count)), next_cur))
 }
 
+#[derive(Copy, Clone)]
+pub(crate) struct ClusterPdbSlabSpan {
+    pub(crate) cluster_ids_offset: usize,
+    pub(crate) offsets_offset: usize,
+    pub(crate) entries_offset: usize,
+    pub(crate) cluster_count: usize,
+    pub(crate) entry_count: usize,
+}
+
+fn validate_cluster_pdb_contents_full(
+    cluster_ids: &[u32],
+    offsets: &[u32],
+    entries: &[RawClusterPdbEntry],
+    stamp: &P3dJoinParentStamp,
+) -> bool {
+    let mut prev_cid: Option<u32> = None;
+    for (idx, &cid) in cluster_ids.iter().enumerate() {
+        if ClusterId::new(cid).is_none() || u64::from(cid) >= stamp.pvault_num_clusters {
+            return false;
+        }
+        if let Some(prev) = prev_cid
+            && cid <= prev
+        {
+            return false;
+        }
+        prev_cid = Some(cid);
+        let start = offsets[idx] as usize;
+        let end = offsets[idx + 1] as usize;
+        if start >= end || end > entries.len() {
+            return false;
+        }
+        let mut prev_pdb: Option<[u8; 4]> = None;
+        for &e in &entries[start..end] {
+            if !e.is_valid(stamp.p3d_num_chains) {
+                return false;
+            }
+            if let Some(pp) = prev_pdb
+                && e.pdb_id <= pp
+            {
+                return false;
+            }
+            prev_pdb = Some(e.pdb_id);
+        }
+    }
+    true
+}
+
+fn parse_v10_cluster_pdb(
+    buf: &[u8],
+    v10: &RawP3dJoinV10ExtHeader,
+    cur: usize,
+    stamp: &P3dJoinParentStamp,
+) -> Option<(Option<ClusterPdbSlabSpan>, usize)> {
+    let k = v10.cluster_pdb_cluster_count as usize;
+    let e = v10.cluster_pdb_entry_count as usize;
+    let has_k = k > 0;
+    if has_k != (e > 0) || has_k != (v10.cluster_pdb_offset != 0) {
+        return None;
+    }
+    if !has_k {
+        return (v10.cluster_pdb_crc32c == 0).then_some((None, cur));
+    }
+    if e < k || usize::try_from(v10.cluster_pdb_offset).ok()? != cur {
+        return None;
+    }
+    let cids_bytes = k.checked_mul(4)?;
+    let cids_aligned = align_up_64(cids_bytes)?;
+    let offs_len = k.checked_add(1)?;
+    let offs_bytes = offs_len.checked_mul(4)?;
+    let offs_aligned = align_up_64(offs_bytes)?;
+    let ents_bytes = e.checked_mul(core::mem::size_of::<RawClusterPdbEntry>())?;
+    let ents_aligned = align_up_64(ents_bytes)?;
+
+    let cids_start = cur;
+    let cids_end = cids_start.checked_add(cids_bytes)?;
+    let offs_start = cids_start.checked_add(cids_aligned)?;
+    let offs_end = offs_start.checked_add(offs_bytes)?;
+    let ents_start = offs_start.checked_add(offs_aligned)?;
+    let ents_end = ents_start.checked_add(ents_bytes)?;
+    let next_cur = ents_start.checked_add(ents_aligned)?;
+
+    let full_slab = buf.get(cids_start..next_cur)?;
+    if !is_all_zero(buf.get(cids_end..offs_start)?)
+        || !is_all_zero(buf.get(offs_end..ents_start)?)
+        || !is_all_zero(buf.get(ents_end..next_cur)?)
+    {
+        return None;
+    }
+    let cluster_ids: &[u32] = bytemuck::try_cast_slice(buf.get(cids_start..cids_end)?).ok()?;
+    let offsets: &[u32] = bytemuck::try_cast_slice(buf.get(offs_start..offs_end)?).ok()?;
+    let entries: &[RawClusterPdbEntry] =
+        bytemuck::try_cast_slice(buf.get(ents_start..ents_end)?).ok()?;
+    let e_u32 = u32::try_from(e).ok()?;
+    if offsets.first().copied() != Some(0) || offsets.last().copied() != Some(e_u32) {
+        return None;
+    }
+
+    if k <= MAX_FULL_VALIDATE_P3DJOIN_ENTRIES && e <= MAX_FULL_VALIDATE_P3DJOIN_ENTRIES {
+        if crc32c::crc32c(full_slab) != v10.cluster_pdb_crc32c
+            || !validate_cluster_pdb_contents_full(cluster_ids, offsets, entries, stamp)
+        {
+            return None;
+        }
+    } else {
+        let first_cid = *cluster_ids.first()?;
+        let last_cid = *cluster_ids.last()?;
+        if ClusterId::new(first_cid).is_none()
+            || ClusterId::new(last_cid).is_none()
+            || u64::from(last_cid) >= stamp.pvault_num_clusters
+            || (k > 1 && first_cid >= last_cid)
+            || !entries.first()?.is_valid(stamp.p3d_num_chains)
+            || !entries.last()?.is_valid(stamp.p3d_num_chains)
+        {
+            return None;
+        }
+    }
+    Some((
+        Some(ClusterPdbSlabSpan {
+            cluster_ids_offset: cids_start,
+            offsets_offset: offs_start,
+            entries_offset: ents_start,
+            cluster_count: k,
+            entry_count: e,
+        }),
+        next_cur,
+    ))
+}
+
+fn parse_v10_cluster_compartments(
+    buf: &[u8],
+    v10: &RawP3dJoinV10ExtHeader,
+    cur: usize,
+    stamp: &P3dJoinParentStamp,
+) -> Option<(Option<(usize, usize)>, usize)> {
+    let count = v10.cluster_comp_count as usize;
+    if (v10.cluster_comp_offset != 0) != (count > 0) {
+        return None;
+    }
+    if count == 0 {
+        return (v10.cluster_comp_crc32c == 0).then_some((None, cur));
+    }
+    if usize::try_from(v10.cluster_comp_offset).ok()? != cur {
+        return None;
+    }
+    let byte_len = count.checked_mul(core::mem::size_of::<RawClusterCompartmentEntry>())?;
+    let end = cur.checked_add(byte_len)?;
+    let next_cur = align_up_64(end)?;
+    let full_slab = buf.get(cur..next_cur)?;
+    if !is_all_zero(buf.get(end..next_cur)?) {
+        return None;
+    }
+    let entries: &[RawClusterCompartmentEntry] =
+        bytemuck::try_cast_slice(buf.get(cur..end)?).ok()?;
+    if count <= MAX_FULL_VALIDATE_P3DJOIN_ENTRIES {
+        if crc32c::crc32c(full_slab) != v10.cluster_comp_crc32c {
+            return None;
+        }
+        let mut prev_cid: Option<u32> = None;
+        for &entry in entries {
+            if !entry.is_valid(stamp.pvault_num_clusters) {
+                return None;
+            }
+            if let Some(prev) = prev_cid
+                && entry.cluster_id <= prev
+            {
+                return None;
+            }
+            prev_cid = Some(entry.cluster_id);
+        }
+    } else {
+        let first = *entries.first()?;
+        let last = *entries.last()?;
+        if !first.is_valid(stamp.pvault_num_clusters)
+            || !last.is_valid(stamp.pvault_num_clusters)
+            || (count > 1 && first.cluster_id >= last.cluster_id)
+        {
+            return None;
+        }
+    }
+    Some((Some((cur, count)), next_cur))
+}
+
+fn crc32c_padded_64_append(mut crc: u32, bytes: &[u8]) -> u32 {
+    let aligned = align_up_64(bytes.len()).unwrap_or(bytes.len());
+    let pad = aligned.saturating_sub(bytes.len());
+    let zeros = [0u8; 64];
+    crc = crc32c::crc32c_append(crc, bytes);
+    if pad > 0 {
+        crc = crc32c::crc32c_append(crc, &zeros[..pad]);
+    }
+    crc
+}
+
+fn cluster_pdb_slab_crc32c(
+    cluster_ids: &[u32],
+    offsets: &[u32],
+    entries: &[RawClusterPdbEntry],
+) -> u32 {
+    let crc = crc32c_padded_64_append(0, bytemuck::cast_slice(cluster_ids));
+    let crc = crc32c_padded_64_append(crc, bytemuck::cast_slice(offsets));
+    crc32c_padded_64_append(crc, bytemuck::cast_slice(entries))
+}
+
 fn write_padded_64(writer: &mut impl Write, bytes: &[u8]) -> std::io::Result<usize> {
     writer.write_all(bytes)?;
     let aligned = align_up_64(bytes.len()).unwrap_or(bytes.len());
@@ -1391,8 +1992,14 @@ pub struct P3dJoinIndex {
     /// Optional compact sparse multi-chain table (`seq_ids`, `counts` for all `seq_id`s with `chain_count >= 2`).
     pub multi_chain_counts: Option<P3dMultiChainCounts>,
     /// Optional slice-local 3D summaries `[RawSlice3dSummary; entries_count]` (populated exclusively on
-    /// `VaultEntityKind::DomainSlice` vaults in `.p3djoin` v9; `None` on `FullLengthProtein` and legacy `v8`).
+    /// `VaultEntityKind::DomainSlice` vaults in `.p3djoin` v9+; `None` on `FullLengthProtein` and legacy `v8`).
     pub slice_summaries: Option<P3dSliceSummaries>,
+    /// Optional sparse inverted `ClusterId -> &[RawClusterPdbEntry]` CSR persisted in `.p3djoin` v10
+    /// (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`; `None` on legacy `v8`/`v9` or vaults with zero experimental PDBs).
+    pub cluster_pdb_index: Option<P3dClusterPdbIndex>,
+    /// Optional sparse `ClusterId -> ClusterCompartmentConsensus` (`>= 80%` Swiss-Prot agreement) table
+    /// persisted in `.p3djoin` v10 (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`; `None` when absent).
+    pub cluster_compartments: Option<P3dClusterCompartmentMap>,
 }
 
 impl P3dJoinIndex {
@@ -1469,11 +2076,48 @@ impl P3dJoinIndex {
             .map(P3dSliceSummaries::as_slice)
     }
 
-    /// Returns the slice-local [`RawSlice3dSummary`] for entry `entry_idx` in $O(1)$ (`DomainSlice` v9 sidecars only).
+    /// Returns the slice-local [`RawSlice3dSummary`] for entry `entry_idx` in $O(1)$ (`DomainSlice` v9+ sidecars only).
     #[inline]
     #[must_use]
     pub fn slice_summary_at(&self, entry_idx: usize) -> Option<RawSlice3dSummary> {
         self.slice_summaries.as_ref().and_then(|s| s.get(entry_idx))
+    }
+
+    /// Returns all unique experimental `(pdb_id, chain_id)` entries linked to `cluster_id` in $O(\log K)$
+    /// with zero heap allocation (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+    #[inline]
+    #[must_use]
+    pub fn cluster_pdb_entries(&self, cluster_id: ClusterId) -> &[RawClusterPdbEntry] {
+        self.cluster_pdb_index
+            .as_ref()
+            .map_or(&[], |idx| idx.entries_for_cluster(cluster_id))
+    }
+
+    /// Returns the zero-copy [`P3dClusterPdbIndex`] if present in this `.p3djoin` v10 sidecar.
+    #[inline]
+    #[must_use]
+    pub const fn cluster_pdb_index(&self) -> Option<&P3dClusterPdbIndex> {
+        self.cluster_pdb_index.as_ref()
+    }
+
+    /// Returns the curated `>= 80%` `Swiss-Prot` compartment consensus `(consensus, agreement_pct, annotated_count)`
+    /// for `cluster_id` in $O(\log C)$ (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+    #[inline]
+    #[must_use]
+    pub fn cluster_compartment_consensus(
+        &self,
+        cluster_id: ClusterId,
+    ) -> Option<(ClusterCompartmentConsensus, u8, u16)> {
+        self.cluster_compartments
+            .as_ref()
+            .and_then(|m| m.lookup_cluster(cluster_id))
+    }
+
+    /// Returns the zero-copy [`P3dClusterCompartmentMap`] if present in this `.p3djoin` v10 sidecar.
+    #[inline]
+    #[must_use]
+    pub const fn cluster_compartments(&self) -> Option<&P3dClusterCompartmentMap> {
+        self.cluster_compartments.as_ref()
     }
 
     /// Resolves `chain_id` to its primary `.pvault` [`SeqId`] in $O(1)$ (`~2 ns`) via direct L1/mmap array read.
@@ -1739,26 +2383,55 @@ fn try_load_p3djoin_v8(
         seq_to_chain_offsets: None,
         multi_chain_counts: None,
         slice_summaries: None,
+        cluster_pdb_index: None,
+        cluster_compartments: None,
     })
 }
 
-fn try_load_p3djoin_v9(
-    buf: Mmap,
+struct ParsedV9V10Slabs {
+    entries_start: usize,
+    entries_end: usize,
+    entries_count: usize,
+    chain_to_seq_offset: usize,
+    p3d_num_chains: usize,
+    seq_off_span: Option<(usize, usize)>,
+    mc_span: Option<MultiChainSlabSpan>,
+    slice_span: Option<(usize, usize)>,
+    cluster_pdb_span: Option<ClusterPdbSlabSpan>,
+    cluster_comp_span: Option<(usize, usize)>,
+    bitmaps_offset: usize,
+    bitmaps_byte_len: usize,
+    multi_chain_count: u32,
+}
+
+fn parse_v9_v10_slabs(
+    buf: &[u8],
     hdr: &RawP3dJoinHeader,
     stamp: &P3dJoinParentStamp,
-) -> Option<P3dJoinIndex> {
-    if buf.len() < 128 {
+    is_v10: bool,
+) -> Option<ParsedV9V10Slabs> {
+    let entries_start = if is_v10 { 192 } else { 128 };
+    if buf.len() < entries_start {
         return None;
     }
     let ext: RawP3dJoinV9ExtHeader = bytemuck::pod_read_unaligned(&buf[64..128]);
     if ext.reserved != [0u8; 16] || ext.ext_header_crc32c != crc32c::crc32c(&buf[64..124]) {
         return None;
     }
+    let v10_opt = if is_v10 {
+        let v10: RawP3dJoinV10ExtHeader = bytemuck::pod_read_unaligned(&buf[128..192]);
+        if v10.reserved != [0u8; 24] || v10.v10_header_crc32c != crc32c::crc32c(&buf[128..188]) {
+            return None;
+        }
+        Some(v10)
+    } else {
+        None
+    };
 
     let entries_count = usize::try_from(hdr.entries_count).ok()?;
     let p3d_num_chains = usize::try_from(hdr.p3d_num_chains).ok()?;
     let pvault_num_seqs = usize::try_from(hdr.pvault_num_seqs).ok()?;
-    let entries_end = 128usize.checked_add(entries_count.checked_mul(16)?)?;
+    let entries_end = entries_start.checked_add(entries_count.checked_mul(16)?)?;
     let chain_to_seq_offset = align_up_64(entries_end)?;
     if !is_all_zero(buf.get(entries_end..chain_to_seq_offset)?) {
         return None;
@@ -1774,45 +2447,78 @@ fn try_load_p3djoin_v9(
         return None;
     }
 
-    let (seq_off_span, cur) = parse_v9_seq_offsets(
-        &buf,
-        &ext,
-        cur_after_c2s,
-        pvault_num_seqs,
-        hdr.entries_count,
-    )?;
+    let (seq_off_span, cur) =
+        parse_v9_seq_offsets(buf, &ext, cur_after_c2s, pvault_num_seqs, hdr.entries_count)?;
     let (mc_span, cur) =
-        parse_v9_multi_chain(&buf, &ext, cur, stamp.pvault_num_seqs, hdr.entries_count)?;
-    let (slice_span, bitmaps_offset) = parse_v9_slice_summaries(&buf, &ext, cur, entries_count)?;
+        parse_v9_multi_chain(buf, &ext, cur, stamp.pvault_num_seqs, hdr.entries_count)?;
+    let (slice_span, cur) = parse_v9_slice_summaries(buf, &ext, cur, entries_count)?;
+    let (cluster_pdb_span, cluster_comp_span, bitmaps_offset) = if let Some(ref v10) = v10_opt {
+        let (cpdb, cur) = parse_v10_cluster_pdb(buf, v10, cur, stamp)?;
+        let (ccomp, cur) = parse_v10_cluster_compartments(buf, v10, cur, stamp)?;
+        (cpdb, ccomp, cur)
+    } else {
+        (None, None, cur)
+    };
 
-    let bitmaps_byte_len = ext.bitmaps_byte_len as usize;
-    if bitmaps_offset.checked_add(bitmaps_byte_len)? != buf.len() {
+    Some(ParsedV9V10Slabs {
+        entries_start,
+        entries_end,
+        entries_count,
+        chain_to_seq_offset,
+        p3d_num_chains,
+        seq_off_span,
+        mc_span,
+        slice_span,
+        cluster_pdb_span,
+        cluster_comp_span,
+        bitmaps_offset,
+        bitmaps_byte_len: ext.bitmaps_byte_len as usize,
+        multi_chain_count: ext.multi_chain_count,
+    })
+}
+
+fn try_load_p3djoin_v9_or_v10(
+    buf: Mmap,
+    hdr: &RawP3dJoinHeader,
+    stamp: &P3dJoinParentStamp,
+    is_v10: bool,
+) -> Option<P3dJoinIndex> {
+    let slabs = parse_v9_v10_slabs(&buf, hdr, stamp, is_v10)?;
+    if slabs.bitmaps_offset.checked_add(slabs.bitmaps_byte_len)? != buf.len() {
         return None;
     }
-    let bitmap_bytes = &buf[bitmaps_offset..];
+    let bitmap_bytes = &buf[slabs.bitmaps_offset..];
     if crc32c::crc32c(bitmap_bytes) != hdr.bitmap_crc32c {
         return None;
     }
     let (acc_matches, clusters_with_3d) = deserialize_dual_p3djoin_bitmaps(bitmap_bytes)?;
     let has_multi_chain_seqs = hdr.entries_count > acc_matches.len();
-    if (ext.multi_chain_count > 0) != has_multi_chain_seqs {
+    if (slabs.multi_chain_count > 0) != has_multi_chain_seqs {
         return None;
     }
-    let validated = validate_p3djoin_entries(&buf[128..entries_end], hdr.entries_crc32c, stamp)?;
+    let validated = validate_p3djoin_entries(
+        &buf[slabs.entries_start..slabs.entries_end],
+        hdr.entries_crc32c,
+        stamp,
+    )?;
 
     let mmap = Arc::new(buf);
-    pvault_storage::backend::advise_hugepage_mmap_span(&mmap, 0, bitmaps_offset);
+    pvault_storage::backend::advise_hugepage_mmap_span(&mmap, 0, slabs.bitmaps_offset);
     let seq_to_chain = match validated {
         ValidatedP3dJoinEntries::SmallDecoded(boxed) => P3dJoinEntries::from_boxed(boxed),
         ValidatedP3dJoinEntries::LargeMmapBoundsVerified => {
-            P3dJoinEntries::from_mmap(Arc::clone(&mmap), 128, entries_count)
+            P3dJoinEntries::from_mmap(Arc::clone(&mmap), slabs.entries_start, slabs.entries_count)
         }
     };
-    let chain_to_seq_id =
-        P3dChainToSeqMap::from_mmap(Arc::clone(&mmap), chain_to_seq_offset, p3d_num_chains);
-    let seq_to_chain_offsets =
-        seq_off_span.map(|(off, len)| P3dSeqToChainOffsets::from_mmap(Arc::clone(&mmap), off, len));
-    let multi_chain_counts = mc_span.map(|mc| {
+    let chain_to_seq_id = P3dChainToSeqMap::from_mmap(
+        Arc::clone(&mmap),
+        slabs.chain_to_seq_offset,
+        slabs.p3d_num_chains,
+    );
+    let seq_to_chain_offsets = slabs
+        .seq_off_span
+        .map(|(off, len)| P3dSeqToChainOffsets::from_mmap(Arc::clone(&mmap), off, len));
+    let multi_chain_counts = slabs.mc_span.map(|mc| {
         P3dMultiChainCounts::from_mmap(
             Arc::clone(&mmap),
             mc.seq_ids_offset,
@@ -1820,8 +2526,15 @@ fn try_load_p3djoin_v9(
             mc.len,
         )
     });
-    let slice_summaries =
-        slice_span.map(|(off, len)| P3dSliceSummaries::from_mmap(Arc::clone(&mmap), off, len));
+    let slice_summaries = slabs
+        .slice_span
+        .map(|(off, len)| P3dSliceSummaries::from_mmap(Arc::clone(&mmap), off, len));
+    let cluster_pdb_index = slabs
+        .cluster_pdb_span
+        .map(|sp| P3dClusterPdbIndex::from_mmap(Arc::clone(&mmap), sp));
+    let cluster_compartments = slabs
+        .cluster_comp_span
+        .map(|(off, len)| P3dClusterCompartmentMap::from_mmap(Arc::clone(&mmap), off, len));
     Some(P3dJoinIndex {
         acc_matches,
         clusters_with_3d,
@@ -1831,14 +2544,15 @@ fn try_load_p3djoin_v9(
         seq_to_chain_offsets,
         multi_chain_counts,
         slice_summaries,
+        cluster_pdb_index,
+        cluster_compartments,
     })
 }
 
 /// Attempts to load and validate a cached [`P3dJoinIndex`] from `<vault>.p3djoin`
 /// (`INV-P3DJOIN-MMAP-AND-UNCHECKED-ROARING`, `INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`, `INV-P3DJOIN-BIDIRECTIONAL`).
-/// Accepts both `v9` (`P3D_JOIN_VERSION`) and legacy `v8` (`P3D_JOIN_LEGACY_V8_VERSION`, read-only
-/// with `slice_summaries() == None`). Returns `None` if the sidecar does not exist, fails CRC32C
-/// validation, or does not match `stamp`.
+/// Accepts `v10` (`P3D_JOIN_VERSION`) and legacy `v9`/`v8` read-only (with v10 tables set to `None`).
+/// Returns `None` if the sidecar does not exist, fails CRC32C validation, or does not match `stamp`.
 #[must_use]
 pub fn try_load_p3djoin_sidecar(
     sidecar_path: &Path,
@@ -1862,7 +2576,9 @@ pub fn try_load_p3djoin_sidecar(
 
     let hdr: RawP3dJoinHeader = bytemuck::pod_read_unaligned(&buf[..64]);
     if hdr.magic != P3D_JOIN_MAGIC
-        || (hdr.version != P3D_JOIN_VERSION && hdr.version != P3D_JOIN_LEGACY_V8_VERSION)
+        || (hdr.version != P3D_JOIN_VERSION
+            && hdr.version != P3D_JOIN_LEGACY_V9_VERSION
+            && hdr.version != P3D_JOIN_LEGACY_V8_VERSION)
     {
         return None;
     }
@@ -1879,10 +2595,11 @@ pub fn try_load_p3djoin_sidecar(
         return None;
     }
 
-    if hdr.version == P3D_JOIN_LEGACY_V8_VERSION {
-        try_load_p3djoin_v8(buf, &hdr, stamp)
-    } else {
-        try_load_p3djoin_v9(buf, &hdr, stamp)
+    match hdr.version {
+        P3D_JOIN_LEGACY_V8_VERSION => try_load_p3djoin_v8(buf, &hdr, stamp),
+        P3D_JOIN_LEGACY_V9_VERSION => try_load_p3djoin_v9_or_v10(buf, &hdr, stamp, false),
+        P3D_JOIN_VERSION => try_load_p3djoin_v9_or_v10(buf, &hdr, stamp, true),
+        _ => None,
     }
 }
 
@@ -1903,27 +2620,101 @@ fn serialize_join_entries_bytes(seq_to_chain: &P3dJoinEntries) -> Vec<u8> {
     entries_bytes
 }
 
-struct V9PreparedSlices<'a> {
+struct V10PreparedSlices<'a> {
     entries_bytes: &'a [u8],
     chain_to_seq_bytes: &'a [u8],
     seq_offsets: Option<&'a [u32]>,
     multi_chain: Option<(&'a [u32], &'a [u32])>,
     slice_summaries: Option<&'a [RawSlice3dSummary]>,
+    cluster_pdb: Option<(&'a [u32], &'a [u32], &'a [RawClusterPdbEntry])>,
+    cluster_comp: Option<&'a [RawClusterCompartmentEntry]>,
     bitmap_bytes: &'a [u8],
     entries_count: usize,
 }
 
-fn build_v9_headers(
+struct V10BuiltHeaders {
+    hdr: RawP3dJoinHeader,
+    ext: RawP3dJoinV9ExtHeader,
+    v10: RawP3dJoinV10ExtHeader,
+    total_bytes: u64,
+}
+
+fn build_v10_ext_header(
+    cur: &mut usize,
+    cluster_pdb: Option<(&[u32], &[u32], &[RawClusterPdbEntry])>,
+    cluster_comp: Option<&[RawClusterCompartmentEntry]>,
+) -> std::io::Result<RawP3dJoinV10ExtHeader> {
+    let (
+        cluster_pdb_offset,
+        cluster_pdb_cluster_count,
+        cluster_pdb_entry_count,
+        cluster_pdb_crc32c,
+    ) = if let Some((cids, offs, ents)) = cluster_pdb {
+        let k_u32 = u32::try_from(cids.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cluster_pdb_cluster_count exceeds u32::MAX",
+            )
+        })?;
+        let e_u32 = u32::try_from(ents.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cluster_pdb_entry_count exceeds u32::MAX",
+            )
+        })?;
+        let off = *cur as u64;
+        let crc = cluster_pdb_slab_crc32c(cids, offs, ents);
+        *cur = cur.saturating_add(align_up_64(cids.len() * 4).unwrap_or(cids.len() * 4));
+        *cur = cur.saturating_add(align_up_64(offs.len() * 4).unwrap_or(offs.len() * 4));
+        *cur = cur.saturating_add(align_up_64(ents.len() * 8).unwrap_or(ents.len() * 8));
+        (off, k_u32, e_u32, crc)
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    let (cluster_comp_offset, cluster_comp_count, cluster_comp_crc32c) =
+        if let Some(comps) = cluster_comp {
+            let c_u32 = u32::try_from(comps.len()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cluster_comp_count exceeds u32::MAX",
+                )
+            })?;
+            let off = *cur as u64;
+            let bytes: &[u8] = bytemuck::cast_slice(comps);
+            let crc = crc32c_padded_64_append(0, bytes);
+            *cur = cur.saturating_add(align_up_64(bytes.len()).unwrap_or(bytes.len()));
+            (off, c_u32, crc)
+        } else {
+            (0, 0, 0)
+        };
+
+    let mut v10 = RawP3dJoinV10ExtHeader {
+        cluster_pdb_offset,
+        cluster_comp_offset,
+        cluster_pdb_cluster_count,
+        cluster_pdb_entry_count,
+        cluster_pdb_crc32c,
+        cluster_comp_count,
+        cluster_comp_crc32c,
+        reserved: [0u8; 24],
+        v10_header_crc32c: 0,
+    };
+    v10.v10_header_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&v10)[..60]);
+    Ok(v10)
+}
+
+fn build_v10_headers(
     stamp: &P3dJoinParentStamp,
-    slices: &V9PreparedSlices<'_>,
-) -> std::io::Result<(RawP3dJoinHeader, RawP3dJoinV9ExtHeader, u64)> {
+    slices: &V10PreparedSlices<'_>,
+) -> std::io::Result<V10BuiltHeaders> {
     let bitmaps_byte_len = u32::try_from(slices.bitmap_bytes.len()).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Dual RoaringBitmap payload exceeds u32::MAX bytes",
         )
     })?;
-    let mut cur = 128usize;
+    let mut cur = 192usize;
     cur = cur.saturating_add(
         align_up_64(slices.entries_bytes.len()).unwrap_or(slices.entries_bytes.len()),
     );
@@ -1967,6 +2758,7 @@ fn build_v9_headers(
     } else {
         (0, 0)
     };
+    let v10 = build_v10_ext_header(&mut cur, slices.cluster_pdb, slices.cluster_comp)?;
     let total_bytes = (cur.saturating_add(slices.bitmap_bytes.len())) as u64;
 
     let mut hdr = RawP3dJoinHeader {
@@ -1998,10 +2790,15 @@ fn build_v9_headers(
         ext_header_crc32c: 0,
     };
     ext.ext_header_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&ext)[..60]);
-    Ok((hdr, ext, total_bytes))
+    Ok(V10BuiltHeaders {
+        hdr,
+        ext,
+        v10,
+        total_bytes,
+    })
 }
 
-fn write_v9_sidecar_payload(
+fn write_v10_sidecar_payload(
     tmp_path: &Path,
     stamp: &P3dJoinParentStamp,
     join_idx: &P3dJoinIndex,
@@ -2024,7 +2821,7 @@ fn write_v9_sidecar_payload(
         .as_ref()
         .or(computed_mc.as_ref());
 
-    let slices = V9PreparedSlices {
+    let slices = V10PreparedSlices {
         entries_bytes: &entries_bytes,
         chain_to_seq_bytes,
         seq_offsets: join_idx.seq_to_chain_offsets().filter(|s| {
@@ -2038,15 +2835,24 @@ fn write_v9_sidecar_payload(
         slice_summaries: join_idx
             .slice_summaries()
             .filter(|s| !s.is_empty() && s.len() == entries_count),
+        cluster_pdb: join_idx
+            .cluster_pdb_index()
+            .filter(|c| !c.is_empty())
+            .map(P3dClusterPdbIndex::slices),
+        cluster_comp: join_idx
+            .cluster_compartments()
+            .filter(|m| !m.is_empty())
+            .map(P3dClusterCompartmentMap::as_slice),
         bitmap_bytes: &bitmap_bytes,
         entries_count,
     };
-    let (hdr, ext, total_bytes) = build_v9_headers(stamp, &slices)?;
+    let built = build_v10_headers(stamp, &slices)?;
 
     let tmp_file = File::create(tmp_path)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, tmp_file);
-    writer.write_all(bytemuck::bytes_of(&hdr))?;
-    writer.write_all(bytemuck::bytes_of(&ext))?;
+    writer.write_all(bytemuck::bytes_of(&built.hdr))?;
+    writer.write_all(bytemuck::bytes_of(&built.ext))?;
+    writer.write_all(bytemuck::bytes_of(&built.v10))?;
     write_padded_64(&mut writer, slices.entries_bytes)?;
     write_padded_64(&mut writer, slices.chain_to_seq_bytes)?;
     if let Some(s) = slices.seq_offsets {
@@ -2059,16 +2865,24 @@ fn write_v9_sidecar_payload(
     if let Some(s) = slices.slice_summaries {
         write_padded_64(&mut writer, bytemuck::cast_slice(s))?;
     }
+    if let Some((cids, offs, ents)) = slices.cluster_pdb {
+        write_padded_64(&mut writer, bytemuck::cast_slice(cids))?;
+        write_padded_64(&mut writer, bytemuck::cast_slice(offs))?;
+        write_padded_64(&mut writer, bytemuck::cast_slice(ents))?;
+    }
+    if let Some(comps) = slices.cluster_comp {
+        write_padded_64(&mut writer, bytemuck::cast_slice(comps))?;
+    }
     writer.write_all(slices.bitmap_bytes)?;
     writer.flush()?;
     let flushed_file = writer
         .into_inner()
         .map_err(std::io::IntoInnerError::into_error)?;
     flushed_file.sync_all()?;
-    Ok(total_bytes)
+    Ok(built.total_bytes)
 }
 
-/// Atomically persists a [`P3dJoinIndex`] (`P3D_JOIN_VERSION == 9`) to `<vault>.p3djoin` via
+/// Atomically persists a [`P3dJoinIndex`] (`P3D_JOIN_VERSION == 10`) to `<vault>.p3djoin` via
 /// `<vault>.p3djoin.tmp.<pid>.<nonce>`, `BufWriter::flush()`, `File::sync_all()`,
 /// `std::fs::rename`, and `sync_parent_dir` (`INV-PVAULT-DEPLOY-3`, `INV-P3DJOIN-SERVER-FAILFAST-3`).
 pub fn save_p3djoin_sidecar(
@@ -2090,7 +2904,7 @@ pub fn save_p3djoin_sidecar(
     let nonce = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{pid}.{nonce}"));
 
-    let write_res = write_v9_sidecar_payload(&tmp_path, stamp, join_idx).and_then(|total_bytes| {
+    let write_res = write_v10_sidecar_payload(&tmp_path, stamp, join_idx).and_then(|total_bytes| {
         std::fs::rename(&tmp_path, sidecar_path)?;
         pvault_storage::spool::sync_parent_dir(sidecar_path);
         Ok(total_bytes)
@@ -2129,6 +2943,7 @@ mod tests {
             p3d_header_crc32c: 0x5555_6666,
             p3d_metadata_crc32c: 0x7777_8888,
             pvault_num_seqs,
+            pvault_num_clusters: pvault_num_seqs.max(1),
             p3d_num_chains,
         }
     }
@@ -2157,6 +2972,8 @@ mod tests {
             seq_to_chain_offsets,
             multi_chain_counts,
             slice_summaries: None,
+            cluster_pdb_index: None,
+            cluster_compartments: None,
         }
     }
 
@@ -2582,5 +3399,198 @@ mod tests {
         bad_slice[64..128].copy_from_slice(bytemuck::bytes_of(&ext));
         std::fs::write(&p_bad, &bad_slice).unwrap();
         assert!(try_load_p3djoin_sidecar(&p_bad, &stamp).is_none());
+    }
+
+    #[test]
+    fn test_p3djoin_v10_cluster_pdb_and_compartment_roundtrip_and_corrupt_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = dummy_stamp(16, 16);
+        let entries = vec![
+            P3dJoinEntry::anchored(0, P3dChainId::new(0).unwrap(), 0, 50),
+            P3dJoinEntry::anchored(1, P3dChainId::new(1).unwrap(), 0, 50),
+        ];
+        let mut acc_matches = RoaringBitmap::new();
+        acc_matches.insert(0);
+        acc_matches.insert(1);
+        let mut clusters = RoaringBitmap::new();
+        clusters.insert(0);
+        clusters.insert(2);
+        let mut chain_to_seq = vec![u32::MAX; 16];
+        chain_to_seq[0] = 0;
+        chain_to_seq[1] = 1;
+
+        let mut idx = make_test_join_index(acc_matches, clusters, entries, chain_to_seq, 16, false);
+        idx.cluster_pdb_index = P3dClusterPdbIndex::from_boxed(
+            vec![0, 2].into_boxed_slice(),
+            vec![0, 2, 3].into_boxed_slice(),
+            vec![
+                RawClusterPdbEntry::new(*b"1HHB", P3dChainId::new(0).unwrap()),
+                RawClusterPdbEntry::new(*b"2DN1", P3dChainId::new(1).unwrap()),
+                RawClusterPdbEntry::new(*b"1HHB", P3dChainId::new(2).unwrap()),
+            ]
+            .into_boxed_slice(),
+        );
+        idx.cluster_compartments = P3dClusterCompartmentMap::from_boxed(
+            vec![
+                RawClusterCompartmentEntry::new(
+                    ClusterId::new(0).unwrap(),
+                    ClusterCompartmentConsensus::Intracellular,
+                    90,
+                    10,
+                ),
+                RawClusterCompartmentEntry::new(
+                    ClusterId::new(2).unwrap(),
+                    ClusterCompartmentConsensus::ExtracellularSecreted,
+                    80,
+                    5,
+                ),
+            ]
+            .into_boxed_slice(),
+        );
+
+        let p = dir.path().join("v10.p3djoin");
+        save_p3djoin_sidecar(&p, &stamp, &idx).unwrap();
+        let loaded = try_load_p3djoin_sidecar(&p, &stamp).expect("valid v10 load");
+        assert_eq!(
+            loaded.cluster_pdb_entries(ClusterId::new(0).unwrap()).len(),
+            2
+        );
+        assert_eq!(
+            loaded.cluster_pdb_entries(ClusterId::new(0).unwrap())[0].pdb_id_str(),
+            Some("1HHB")
+        );
+        assert_eq!(
+            loaded.cluster_pdb_entries(ClusterId::new(1).unwrap()).len(),
+            0
+        );
+        assert_eq!(
+            loaded.cluster_compartment_consensus(ClusterId::new(0).unwrap()),
+            Some((ClusterCompartmentConsensus::Intracellular, 90, 10))
+        );
+        assert_eq!(
+            loaded.cluster_compartment_consensus(ClusterId::new(2).unwrap()),
+            Some((ClusterCompartmentConsensus::ExtracellularSecreted, 80, 5))
+        );
+        assert_eq!(
+            loaded.cluster_compartment_consensus(ClusterId::new(1).unwrap()),
+            None
+        );
+
+        let orig = std::fs::read(&p).unwrap();
+        let p_bad = dir.path().join("bad_v10.p3djoin");
+
+        // (a) Corrupt v10 header CRC
+        let mut bad_crc = orig.clone();
+        bad_crc[188] ^= 0xFF;
+        std::fs::write(&p_bad, &bad_crc).unwrap();
+        assert!(try_load_p3djoin_sidecar(&p_bad, &stamp).is_none());
+
+        // (b) Non-zero reserved byte in v10 header (re-CRC'd)
+        let mut bad_res = orig.clone();
+        bad_res[128 + 40] = 1;
+        let c = crc32c::crc32c(&bad_res[128..188]);
+        bad_res[188..192].copy_from_slice(&c.to_le_bytes());
+        std::fs::write(&p_bad, &bad_res).unwrap();
+        assert!(try_load_p3djoin_sidecar(&p_bad, &stamp).is_none());
+
+        // (c) Empty-section biconditional violation: K=0 with E>0
+        let mut bad_empty = orig.clone();
+        let mut v10: RawP3dJoinV10ExtHeader = bytemuck::pod_read_unaligned(&bad_empty[128..192]);
+        v10.cluster_pdb_cluster_count = 0;
+        v10.v10_header_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&v10)[..60]);
+        bad_empty[128..192].copy_from_slice(bytemuck::bytes_of(&v10));
+        std::fs::write(&p_bad, &bad_empty).unwrap();
+        assert!(try_load_p3djoin_sidecar(&p_bad, &stamp).is_none());
+
+        // (d) Out-of-bounds cluster_id >= pvault_num_clusters
+        let mut tight_stamp = stamp;
+        tight_stamp.pvault_num_clusters = 2;
+        assert!(try_load_p3djoin_sidecar(&p, &tight_stamp).is_none());
+    }
+
+    #[test]
+    fn test_p3djoin_v10_large_fast_open_defensive_accessors() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = u32::try_from(MAX_FULL_VALIDATE_P3DJOIN_ENTRIES + 32).unwrap();
+        let stamp = dummy_stamp(u64::from(n), u64::from(n));
+        let mut entries = Vec::with_capacity(n as usize);
+        let mut acc_matches = RoaringBitmap::new();
+        let mut clusters = RoaringBitmap::new();
+        let mut chain_to_seq = vec![u32::MAX; n as usize];
+        let mut c_ids = Vec::with_capacity(n as usize);
+        let mut c_offs = Vec::with_capacity(n as usize + 1);
+        let mut c_pdbs = Vec::with_capacity(n as usize);
+        let mut c_comps = Vec::with_capacity(n as usize);
+        c_offs.push(0u32);
+        for i in 0..n {
+            let cid = P3dChainId::new(i).unwrap();
+            entries.push(P3dJoinEntry::anchored(i, cid, 0, 60));
+            acc_matches.insert(i);
+            clusters.insert(i);
+            chain_to_seq[i as usize] = i;
+            c_ids.push(i);
+            c_pdbs.push(RawClusterPdbEntry::new(*b"1ABC", cid));
+            c_offs.push(i + 1);
+            c_comps.push(RawClusterCompartmentEntry::new(
+                ClusterId::new(i).unwrap(),
+                ClusterCompartmentConsensus::Intracellular,
+                100,
+                2,
+            ));
+        }
+        let mut idx = make_test_join_index(
+            acc_matches,
+            clusters,
+            entries,
+            chain_to_seq,
+            n as usize,
+            false,
+        );
+        idx.cluster_pdb_index = P3dClusterPdbIndex::from_boxed(
+            c_ids.into_boxed_slice(),
+            c_offs.into_boxed_slice(),
+            c_pdbs.into_boxed_slice(),
+        );
+        idx.cluster_compartments = P3dClusterCompartmentMap::from_boxed(c_comps.into_boxed_slice());
+
+        let p = dir.path().join("large_v10.p3djoin");
+        save_p3djoin_sidecar(&p, &stamp, &idx).unwrap();
+        let loaded = try_load_p3djoin_sidecar(&p, &stamp).expect("large v10 load");
+        assert_eq!(
+            loaded
+                .cluster_pdb_entries(ClusterId::new(500).unwrap())
+                .len(),
+            1
+        );
+        assert_eq!(
+            loaded.cluster_compartment_consensus(ClusterId::new(500).unwrap()),
+            Some((ClusterCompartmentConsensus::Intracellular, 100, 2))
+        );
+
+        // Corrupt an interior offset (start > end) and an interior compartment byte on a large fast-open file:
+        // runtime lookups must fail closed (&[] / None) without panicking!
+        let mut raw = std::fs::read(&p).unwrap();
+        let v10: RawP3dJoinV10ExtHeader = bytemuck::pod_read_unaligned(&raw[128..192]);
+        let k = v10.cluster_pdb_cluster_count as usize;
+        let offs_start =
+            usize::try_from(v10.cluster_pdb_offset).unwrap() + align_up_64(k * 4).unwrap();
+        // Set offsets[500] = 999999 > offsets[501]
+        raw[offs_start + 500 * 4..offs_start + 501 * 4].copy_from_slice(&999_999u32.to_le_bytes());
+        let comp_start = usize::try_from(v10.cluster_comp_offset).unwrap();
+        // Set interior compartment[500].compartment = 99 (invalid discriminant)
+        raw[comp_start + 500 * 8 + 4] = 99;
+        let p_corrupt = dir.path().join("large_v10_corrupt_interior.p3djoin");
+        std::fs::write(&p_corrupt, &raw).unwrap();
+        let loaded_corrupt =
+            try_load_p3djoin_sidecar(&p_corrupt, &stamp).expect("fast-open skips interior");
+        assert!(
+            loaded_corrupt
+                .cluster_pdb_entries(ClusterId::new(500).unwrap())
+                .is_empty()
+        );
+        assert_eq!(
+            loaded_corrupt.cluster_compartment_consensus(ClusterId::new(500).unwrap()),
+            None
+        );
     }
 }

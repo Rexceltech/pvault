@@ -1462,3 +1462,178 @@ fn test_p3d_p1d_emits_pvovf1_for_saturated_chain() {
         .expect("p1d PVOVF1");
     assert_eq!(ovf.lookup_cys(0), Some(270));
 }
+
+fn synthesize_backbone_from_angles(
+    seq: &[pvault_core::types::Residue],
+    angles: &[(f32, f32, f32)],
+) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
+    use core::f32::consts::PI;
+    use pvault_3d::nerf::BackboneResidueAtoms;
+
+    let deg = PI / 180.0;
+    let mut atoms: Vec<BackboneResidueAtoms> = Vec::with_capacity(seq.len());
+    let mut n = [0.0f32, 0.0, 0.0];
+    let mut ca = [1.458f32, 0.0, 0.0];
+    let theta_c = 111.2 * deg;
+    let mut c = [ca[0] - 1.525 * theta_c.cos(), 1.525 * theta_c.sin(), 0.0];
+    let place = |a: [f32; 3], b: [f32; 3], d: [f32; 3], len: f32, ang: f32, dih: f32| {
+        let bc = [d[0] - b[0], d[1] - b[1], d[2] - b[2]];
+        let bc_l = (bc[0] * bc[0] + bc[1] * bc[1] + bc[2] * bc[2]).sqrt();
+        let bc_u = [bc[0] / bc_l, bc[1] / bc_l, bc[2] / bc_l];
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let nv = [
+            ab[1] * bc_u[2] - ab[2] * bc_u[1],
+            ab[2] * bc_u[0] - ab[0] * bc_u[2],
+            ab[0] * bc_u[1] - ab[1] * bc_u[0],
+        ];
+        let n_l = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2])
+            .sqrt()
+            .max(1e-6);
+        let n_u = [nv[0] / n_l, nv[1] / n_l, nv[2] / n_l];
+        let m_u = [
+            n_u[1] * bc_u[2] - n_u[2] * bc_u[1],
+            n_u[2] * bc_u[0] - n_u[0] * bc_u[2],
+            n_u[0] * bc_u[1] - n_u[1] * bc_u[0],
+        ];
+        let d2 = [
+            -len * ang.cos(),
+            len * ang.sin() * dih.cos(),
+            len * ang.sin() * dih.sin(),
+        ];
+        [
+            d[0] + bc_u[0] * d2[0] + m_u[0] * d2[1] + n_u[0] * d2[2],
+            d[1] + bc_u[1] * d2[0] + m_u[1] * d2[1] + n_u[1] * d2[2],
+            d[2] + bc_u[2] * d2[0] + m_u[2] * d2[1] + n_u[2] * d2[2],
+        ]
+    };
+    for (i, &(phi, psi, omega)) in angles.iter().enumerate() {
+        if i > 0 {
+            let prev_psi = angles[i - 1].1;
+            n = place(
+                atoms[i - 1].n,
+                atoms[i - 1].ca,
+                atoms[i - 1].c,
+                1.329,
+                116.2 * deg,
+                prev_psi,
+            );
+            ca = place(
+                atoms[i - 1].ca,
+                atoms[i - 1].c,
+                n,
+                1.458,
+                121.7 * deg,
+                omega,
+            );
+            c = place(atoms[i - 1].c, n, ca, 1.525, 111.2 * deg, phi);
+        }
+        let o = place(n, ca, c, 1.231, 120.8 * deg, psi + PI);
+        let cb = place(n, c, ca, 1.53, 110.5 * deg, 122.5 * deg);
+        atoms.push(BackboneResidueAtoms { n, ca, c, o, cb });
+    }
+    atoms
+}
+
+#[test]
+fn test_merge_3d_upgrades_dihedral_ss_to_kabsch_sander_dssp_and_refreshes_stats() {
+    use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
+    use pvault_3d::nerf::AnchoredTorsionFrame;
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{
+        CanonicalSpan0, Residue, SecondaryStructure, Structure3dColumnId, StructureSource,
+    };
+    use pvault_storage::p3d::{
+        P3dChainInput, StructureVaultWriter, quantize_secondary_structure_pcts,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let deg = core::f32::consts::PI / 180.0;
+    let seq = vec![Residue::A; 20];
+
+    // Chain 0: ideal alpha-helix whose stored dihedral tags are deliberately poisoned to 100% Loop.
+    let helix_atoms = synthesize_backbone_from_angles(
+        &seq,
+        &vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); 20],
+    );
+    let mut helix_frame = AnchoredTorsionFrame::from_cartesian(&seq, &helix_atoms, None).unwrap();
+    for t in &mut helix_frame.torsions {
+        t.packed_meta = t
+            .packed_meta
+            .with_secondary_structure(SecondaryStructure::Loop);
+    }
+    let exp_helix_dssp = compute_dssp_secondary_structure_with_gaps(
+        &helix_frame.reconstruct_full(&seq).unwrap(),
+        Some(&seq),
+        &helix_frame.gap_runs,
+    );
+    let (exp_h_q, _, _) =
+        quantize_secondary_structure_pcts(exp_helix_dssp.secondary_structure_pcts());
+    assert!(
+        exp_h_q >= 150,
+        "ideal alpha-helix must have >=75% DSSP helix, got {exp_h_q}"
+    );
+
+    // Chain 1: isolated extended strand with NO H-bond partner (dihedral=100% Sheet, DSSP=0% Sheet).
+    let strand_atoms = synthesize_backbone_from_angles(
+        &seq,
+        &vec![(-135.0 * deg, 135.0 * deg, core::f32::consts::PI); 20],
+    );
+    let mut strand_frame = AnchoredTorsionFrame::from_cartesian(&seq, &strand_atoms, None).unwrap();
+    for t in &mut strand_frame.torsions {
+        t.packed_meta = t
+            .packed_meta
+            .with_secondary_structure(SecondaryStructure::Sheet);
+    }
+
+    let legacy_p3d = dir.path().join("legacy_dihedral.p3d");
+    let mut w = StructureVaultWriter::new();
+    for (acc, desc, atoms, frame) in [
+        ("1HLX_A", "Helix", &helix_atoms, helix_frame),
+        ("1STR_A", "Isolated Strand", &strand_atoms, strand_frame),
+    ] {
+        w.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: desc.to_owned(),
+            tax_id: None,
+            residues: seq.clone(),
+            span: CanonicalSpan0::from_raw(0, 20).unwrap(),
+            resolution: None,
+            source: StructureSource::WwPdb,
+            col0_quality_q: 0,
+            col1_worst_quality_q: 0,
+            states_3di: extract_3di_sequence(atoms),
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .unwrap();
+    }
+    w.finish(&legacy_p3d).unwrap();
+
+    // Confirm legacy fixture starts with poisoned dihedral values (helix=0, strand sheet=200).
+    let before = StructureVaultReader::open_path(&legacy_p3d).unwrap();
+    let b_view = before.index_view();
+    let b_soa = b_view.soa_3d();
+    assert_eq!(b_soa.helix_pct_q(0), 0);
+    assert_eq!(b_soa.sheet_pct_q(1), 200);
+
+    // Zero-redecode merge-3d upgrades persisted Section 4 helix_pct_q/sheet_pct_q & CDF stats!
+    let upgraded_p3d = dir.path().join("upgraded_dssp.p3d");
+    merge_p3d_vaults(&[legacy_p3d], &upgraded_p3d, &P3dIngestOptions::default()).unwrap();
+    let after = StructureVaultReader::open_path(&upgraded_p3d).unwrap();
+    let a_view = after.index_view();
+    let a_soa = a_view.soa_3d();
+    assert_eq!(a_soa.helix_pct_q(0), exp_h_q);
+    assert_eq!(a_soa.sheet_pct_q(1), 0);
+    let stats = a_soa.column_stats().expect("refreshed RawP3dColumnStats");
+    assert_eq!(
+        stats.u8_col_cdf[Structure3dColumnId::HelixPct as usize].range_count(exp_h_q, exp_h_q),
+        1
+    );
+    assert_eq!(
+        stats.u8_col_cdf[Structure3dColumnId::SheetPct as usize].range_count(0, 0),
+        2
+    );
+}

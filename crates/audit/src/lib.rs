@@ -905,6 +905,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             }
         }
         if is_multimer {
+            self.augment_multimer_hits_with_cluster_pdb_intersection(
+                p3d,
+                chains,
+                chain_modes,
+                primary_clusters,
+                &mut per_chain_hits,
+            );
             boost_shared_quaternary_template_hits(&mut per_chain_hits);
         }
         per_chain_hits

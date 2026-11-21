@@ -5,6 +5,8 @@ use super::chain_assembly::{
     infer_source_from_path_hint, resolve_ingest_provenance,
 };
 use super::sifts::SiftsCrossRefTable;
+use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
+use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_core::types::{
     ASM_OP_BIOMT_ASSEMBLY1, CanonicalSpan0, DatasetProvenance, LicenseKind, P3D_NO_ASSEMBLY_ENTRY,
     P3dChainId, P3dSectionKind, RawAssemblyOp, RawChainAssemblyMeta, SeqId, StructureSource,
@@ -15,11 +17,15 @@ use pvault_storage::p3d::format::{P3dChainInput, P3dVariantInput};
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::p3d::writer::{
     PreEncodedConformationFrame, PreparedP3dChain, StructureVaultWriter,
+    quantize_secondary_structure_pcts,
 };
 use pvault_storage::spool::lookup_or_hash_input_artifact;
+use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+const MERGE_DSSP_BATCH_SIZE: usize = 4_096;
 
 struct ScopedP3dMergeSequentialGuard {
     reader: StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
@@ -366,6 +372,88 @@ fn attach_remapped_shard_assembly(
         .unwrap_or(P3D_NO_ASSEMBLY_ENTRY);
 }
 
+fn compute_kabsch_sander_dssp_pcts_q(
+    frame: &AnchoredTorsionFrame,
+    residues: &[pvault_core::types::Residue],
+) -> Option<(u8, u8, u8)> {
+    if residues.is_empty() || frame.torsions.len() != residues.len() {
+        return None;
+    }
+    let atoms = frame.reconstruct_full(residues).ok()?;
+    if atoms.len() != residues.len() {
+        return None;
+    }
+    let dssp = compute_dssp_secondary_structure_with_gaps(&atoms, Some(residues), &frame.gap_runs);
+    Some(quantize_secondary_structure_pcts(
+        dssp.secondary_structure_pcts(),
+    ))
+}
+
+fn refresh_prepared_chain_kabsch_sander_dssp(prepared: &mut PreparedP3dChain) {
+    let pcts = match &prepared.state0 {
+        pvault_storage::p3d::PreparedState0Payload::PreEncodedConfs(confs) => confs
+            .first()
+            .and_then(|c0| AnchoredTorsionFrame::from_bytes(&c0.bytes).ok())
+            .and_then(|frame| compute_kabsch_sander_dssp_pcts_q(&frame, &prepared.common.residues)),
+        pvault_storage::p3d::PreparedState0Payload::RawBytes(bytes) => {
+            AnchoredTorsionFrame::from_bytes(bytes)
+                .ok()
+                .and_then(|frame| {
+                    compute_kabsch_sander_dssp_pcts_q(&frame, &prepared.common.residues)
+                })
+        }
+        pvault_storage::p3d::PreparedState0Payload::WithVariants { state0, .. } => {
+            compute_kabsch_sander_dssp_pcts_q(state0, &prepared.common.residues)
+        }
+    };
+    if let Some((h_q, s_q, c_q)) = pcts {
+        prepared.common.helix_pct_q = h_q;
+        prepared.common.sheet_pct_q = s_q;
+        prepared.common.coil_pct_q = c_q;
+    }
+}
+
+struct BatchedMergedChain {
+    prepared: PreparedP3dChain,
+    orig_termini: Option<pvault_core::types::SequenceTermini>,
+    raw_source: StructureSource,
+}
+
+fn flush_merged_chain_batch(
+    batch: &mut Vec<BatchedMergedChain>,
+    sink: &mut MergeVaultChainSink<'_>,
+    ref_table: Option<&pvault_storage::metadata::UniProtReferenceTable>,
+) -> anyhow::Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    batch
+        .par_iter_mut()
+        .for_each(|item| refresh_prepared_chain_kabsch_sander_dssp(&mut item.prepared));
+
+    for mut item in batch.drain(..) {
+        let pre_sifts_span = item.prepared.span;
+        let pre_sifts_sec = item.prepared.secondary_accession.clone();
+        let pre_sifts_desc = item.prepared.description.clone();
+        sink.sifts.enrich_prepared_chain(&mut item.prepared, None);
+        resolve_merged_chain_termini(
+            &mut item.prepared,
+            &PreMergeChainState {
+                orig_termini: item.orig_termini,
+                raw_source: item.raw_source,
+                pre_sifts_span,
+                pre_sifts_sec: pre_sifts_sec.as_deref(),
+                pre_sifts_desc: &pre_sifts_desc,
+            },
+            ref_table,
+        );
+        *sink.total_residues += u64::from(item.prepared.span.len_u16());
+        *sink.num_conformations += item.prepared.num_conformations;
+        sink.writer.add_prepared_chain(item.prepared)?;
+    }
+    Ok(())
+}
+
 fn append_vault_chains_to_writer(
     reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
     path_source_hint: Option<StructureSource>,
@@ -391,6 +479,8 @@ fn append_vault_chains_to_writer(
         Vec::new()
     };
 
+    let mut batch: Vec<BatchedMergedChain> =
+        Vec::with_capacity(MERGE_DSSP_BATCH_SIZE.min(chains.len()));
     for (c_idx, entry) in chains.iter().enumerate() {
         let cid_u32 = u32::try_from(c_idx)?;
         let (Some(cid), Some(seq_hash), Some(span)) = (
@@ -435,25 +525,16 @@ fn append_vault_chains_to_writer(
             prepare_multi_conf_merged_chain(reader, cid, entry, conf_count, confs, source, license)?
         };
         attach_remapped_shard_assembly(&mut prepared, &soa, c_idx, &old_entry_to_new);
-        let pre_sifts_span = prepared.span;
-        let pre_sifts_sec = prepared.secondary_accession.clone();
-        let pre_sifts_desc = prepared.description.clone();
-        sink.sifts.enrich_prepared_chain(&mut prepared, None);
-        resolve_merged_chain_termini(
-            &mut prepared,
-            &PreMergeChainState {
-                orig_termini,
-                raw_source,
-                pre_sifts_span,
-                pre_sifts_sec: pre_sifts_sec.as_deref(),
-                pre_sifts_desc: &pre_sifts_desc,
-            },
-            ref_table.as_deref(),
-        );
-        *sink.total_residues += u64::from(prepared.span.len_u16());
-        *sink.num_conformations += prepared.num_conformations;
-        sink.writer.add_prepared_chain(prepared)?;
+        batch.push(BatchedMergedChain {
+            prepared,
+            orig_termini,
+            raw_source,
+        });
+        if batch.len() >= MERGE_DSSP_BATCH_SIZE {
+            flush_merged_chain_batch(&mut batch, sink, ref_table.as_deref())?;
+        }
     }
+    flush_merged_chain_batch(&mut batch, sink, ref_table.as_deref())?;
     Ok(())
 }
 

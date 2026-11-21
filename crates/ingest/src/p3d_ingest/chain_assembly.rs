@@ -12,6 +12,7 @@ use crate::pdb_ingest::{
 };
 use core::num::{NonZeroU32, NonZeroU64};
 use pvault_3d::conf_delta::ConformationDelta;
+use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::nerf::compute_backbone_rmsd;
 use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::sha256::Sha256Hasher;
@@ -695,7 +696,15 @@ fn convert_parsed_chain_to_p3d_input(
         return Ok(None);
     };
 
-    let (state0_frame, q0) = model0.to_anchored_torsion_frame_for_source(parsed.source)?;
+    let (mut state0_frame, q0) = model0.to_anchored_torsion_frame_for_source(parsed.source)?;
+    let dssp = compute_dssp_secondary_structure_with_gaps(
+        &model0.atoms,
+        Some(&model0.residues),
+        &model0.gap_runs,
+    );
+    for (t, &ss) in state0_frame.torsions.iter_mut().zip(dssp.states.iter()) {
+        t.packed_meta = t.packed_meta.with_secondary_structure(ss);
+    }
     if measure_rmsd {
         let recon = state0_frame.reconstruct_full(&model0.residues)?;
         let rmsd = compute_backbone_rmsd(&model0.atoms, &recon);

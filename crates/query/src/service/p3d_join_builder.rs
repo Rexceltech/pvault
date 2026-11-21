@@ -794,10 +794,15 @@ impl<S: VaultStorage> VaultService<S> {
                         return local;
                     };
                     let is_experimental = src.is_experimental();
+                    let dssp_override =
+                        super::p3d_join_v10::resolve_parent_kabsch_sander_dssp_states(
+                            p3d, soa_3d, chain_id, &frame,
+                        );
                     for &(_, entry_idx_u32) in &sub_chain_tasks[g_start..g_end] {
                         let entry = matched_pairs[entry_idx_u32 as usize];
-                        let s = summarize_slice_from_frame(
+                        let s = summarize_slice_from_frame_with_dssp(
                             &frame,
+                            dssp_override.as_deref(),
                             entry.chain_start_0based,
                             entry.chain_atom_len,
                             is_experimental,
@@ -848,8 +853,25 @@ fn summarize_full_chain_from_soa(
     summary
 }
 
+#[cfg(test)]
 pub(super) fn summarize_slice_from_frame(
     frame: &pvault_3d::nerf::AnchoredTorsionFrame,
+    chain_start_0based: u16,
+    chain_atom_len: u16,
+    is_experimental: bool,
+) -> RawSlice3dSummary {
+    summarize_slice_from_frame_with_dssp(
+        frame,
+        None,
+        chain_start_0based,
+        chain_atom_len,
+        is_experimental,
+    )
+}
+
+fn summarize_slice_from_frame_with_dssp(
+    frame: &pvault_3d::nerf::AnchoredTorsionFrame,
+    dssp_states: Option<&[SecondaryStructure]>,
     chain_start_0based: u16,
     chain_atom_len: u16,
     is_experimental: bool,
@@ -865,11 +887,21 @@ pub(super) fn summarize_slice_from_frame(
     let mut helix = 0u32;
     let mut sheet = 0u32;
     let mut coil = 0u32;
-    for t in &frame.torsions[start..end] {
-        match t.secondary_structure() {
-            SecondaryStructure::Helix => helix += 1,
-            SecondaryStructure::Sheet => sheet += 1,
-            SecondaryStructure::Loop | SecondaryStructure::Turn => coil += 1,
+    if let Some(states) = dssp_states.and_then(|s| s.get(start..end)) {
+        for &st in states {
+            match st {
+                SecondaryStructure::Helix => helix += 1,
+                SecondaryStructure::Sheet => sheet += 1,
+                SecondaryStructure::Loop | SecondaryStructure::Turn => coil += 1,
+            }
+        }
+    } else {
+        for t in &frame.torsions[start..end] {
+            match t.secondary_structure() {
+                SecondaryStructure::Helix => helix += 1,
+                SecondaryStructure::Sheet => sheet += 1,
+                SecondaryStructure::Loop | SecondaryStructure::Turn => coil += 1,
+            }
         }
     }
     #[expect(

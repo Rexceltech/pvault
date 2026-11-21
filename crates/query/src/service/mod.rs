@@ -11,6 +11,7 @@ pub mod filter;
 pub mod overview;
 pub mod p3d_chain_filter;
 pub mod p3d_join_builder;
+mod p3d_join_v10;
 pub mod projection;
 pub mod structure3d;
 
@@ -73,11 +74,13 @@ pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto
 
 pub use crate::p3d_join as p3d_join_cache;
 pub use crate::p3d_join::{
-    CertifiedChainJoinWindow, MAX_DENSE_SEQ_OFFSET_SEQS, P3D_JOIN_LEGACY_V8_VERSION,
-    P3D_JOIN_MAGIC, P3D_JOIN_VERSION, P3dChainToSeqMap, P3dJoinEntries, P3dJoinEntriesView,
-    P3dJoinEntry, P3dJoinFlags, P3dJoinIndex, P3dJoinLoadPolicy, P3dJoinParentStamp,
-    P3dJoinSidecarRefreshStats, P3dMultiChainCounts, P3dSeqToChainOffsets, P3dSliceSummaries,
-    RawP3dJoinV9ExtHeader, RawSlice3dSummary, SLICE_FLAG_HAS_DSSP, SLICE_FLAG_HAS_QUALITY,
+    CertifiedChainJoinWindow, ClusterCompartmentConsensus, MAX_DENSE_SEQ_OFFSET_SEQS,
+    P3D_JOIN_LEGACY_V8_VERSION, P3D_JOIN_LEGACY_V9_VERSION, P3D_JOIN_MAGIC, P3D_JOIN_VERSION,
+    P3dChainToSeqMap, P3dClusterCompartmentMap, P3dClusterPdbIndex, P3dJoinEntries,
+    P3dJoinEntriesView, P3dJoinEntry, P3dJoinFlags, P3dJoinIndex, P3dJoinLoadPolicy,
+    P3dJoinParentStamp, P3dJoinSidecarRefreshStats, P3dMultiChainCounts, P3dSeqToChainOffsets,
+    P3dSliceSummaries, RawClusterCompartmentEntry, RawClusterPdbEntry, RawP3dJoinV9ExtHeader,
+    RawP3dJoinV10ExtHeader, RawSlice3dSummary, SLICE_FLAG_HAS_DSSP, SLICE_FLAG_HAS_QUALITY,
     SLICE_FLAG_VALID_MASK, SLICE_PLDDT_UNAVAILABLE, SLICE_SS_UNAVAILABLE, build_multi_chain_counts,
     build_seq_to_chain_offsets, p3djoin_companion_path, save_p3djoin_sidecar,
     try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
@@ -419,6 +422,14 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             None
         };
+        let cluster_pdb_index = self.build_cluster_pdb_index(p3d, chains, &soa_3d, &matched_pairs);
+        let cluster_compartments =
+            self.build_cluster_compartment_consensus(p3d_join_v10::ClusterCompartmentBuildConfig {
+                probe_uniref,
+                pipe_presence,
+                probe_bare_stems,
+                exclusively_uniref100,
+            });
         let seq_to_chain = P3dJoinEntries::from_boxed(matched_pairs.into_boxed_slice());
         let multi_chain_counts = if has_multi_chain_seqs {
             build_multi_chain_counts(&seq_to_chain)
@@ -434,7 +445,33 @@ impl<S: VaultStorage> VaultService<S> {
             seq_to_chain_offsets,
             multi_chain_counts,
             slice_summaries,
+            cluster_pdb_index,
+            cluster_compartments,
         }
+    }
+
+    /// Returns the zero-copy slice of unique experimental `(pdb_id, chain_id)` entries linked to
+    /// `cluster_id` in the `.p3djoin` v10 inverted CSR (`&[]` when unavailable).
+    #[inline]
+    #[must_use]
+    pub fn cluster_pdb_entries(
+        &self,
+        cluster_id: pvault_core::types::ClusterId,
+    ) -> &[RawClusterPdbEntry] {
+        self.p3d_join_bitmaps()
+            .map_or(&[], |idx| idx.cluster_pdb_entries(cluster_id))
+    }
+
+    /// Returns the `>= 80%` curated `Swiss-Prot` macro-compartment consensus for `cluster_id` from
+    /// `.p3djoin` v10 (`None` when unannotated, mixed, or unavailable).
+    #[inline]
+    #[must_use]
+    pub fn cluster_compartment_consensus(
+        &self,
+        cluster_id: pvault_core::types::ClusterId,
+    ) -> Option<(ClusterCompartmentConsensus, u8, u16)> {
+        self.p3d_join_bitmaps()?
+            .cluster_compartment_consensus(cluster_id)
     }
 
     fn build_sorted_acc_matches_bitmap(matched_pairs: &[P3dJoinEntry]) -> RoaringBitmap {
