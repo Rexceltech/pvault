@@ -148,10 +148,15 @@ pub(super) fn evaluate_disulfide_pair_candidate(
     if sep < 2 {
         return None;
     }
+    let cb_i = resolve_residue_cb(&atoms[i]);
+    let cb_j = resolve_residue_cb(&atoms[j]);
     let d_ca = sub(atoms[j].ca, atoms[i].ca);
     let ca_sq = dot(d_ca, d_ca);
-    let d_cb = sub(atoms[j].cb, atoms[i].cb);
+    let d_cb = sub(cb_j, cb_i);
     let cb_sq = dot(d_cb, d_cb);
+    if !ca_sq.is_finite() || !cb_sq.is_finite() {
+        return None;
+    }
 
     if let (Some(sg_a), Some(sg_b)) = (a.sg, b.sg) {
         if ca_sq > DISULFIDE_SG_CA_MAX_A * DISULFIDE_SG_CA_MAX_A
@@ -180,8 +185,8 @@ pub(super) fn evaluate_disulfide_pair_candidate(
     }
     let cb_dist = cb_sq.sqrt();
     let ca_dist = ca_sq.sqrt();
-    let cb_vec_i = sub(atoms[i].cb, atoms[i].ca);
-    let cb_vec_j = sub(atoms[j].cb, atoms[j].ca);
+    let cb_vec_i = sub(cb_i, atoms[i].ca);
+    let cb_vec_j = sub(cb_j, atoms[j].ca);
     let proj_i = dot(d_ca, cb_vec_i);
     let proj_j = dot(d_ca, cb_vec_j);
     let convergent = proj_i > 0.0 && proj_j < 0.0;

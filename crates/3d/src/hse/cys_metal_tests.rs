@@ -402,3 +402,45 @@ fn test_holo_his_cannot_double_dip_and_mutated_native_residues_falls_back() {
         QuantizedAngle::from_radians(core::f32::consts::FRAC_PI_3)
     );
 }
+
+#[test]
+fn test_sg_disulfide_resolves_nan_or_collapsed_cb_without_nan_leak() {
+    let mut seq = vec![Residue::A; 20];
+    seq[2] = Residue::C;
+    seq[10] = Residue::C;
+    let mut atoms = scaffold_atoms(seq.len());
+    let mut chis = vec![[0.0f32; 4]; seq.len()];
+    // Build Cys 2 on a valid (N, CA, C) triad whose virtual CB matches `reconstruct_cys_sg`,
+    // then place Cys 10 so d(SG2, SG10) = 2.05 A exactly.
+    let bb_a_base = BackboneResidueAtoms {
+        n: [-1.20, -0.80, 0.0],
+        ca: [0.0, 0.0, 0.0],
+        c: [1.20, -0.80, 0.0],
+        o: [1.20, -2.00, 0.0],
+        cb: [0.0, 0.0, 0.0],
+    };
+    let chi_a = -1.05f32;
+    let sg_a = reconstruct_cys_sg(&bb_a_base, chi_a).expect("SG via virtual CB");
+    let (bb_b, chi_b) = build_cys_with_target_sg(sg_a, [0.0, 0.0, 1.0], 2.05);
+    for corrupt_cb in [[f32::NAN; 3], bb_a_base.ca] {
+        atoms[2] = BackboneResidueAtoms {
+            cb: corrupt_cb,
+            ..bb_a_base
+        };
+        atoms[10] = bb_b;
+        chis[2][0] = chi_a;
+        chis[10][0] = chi_b;
+        let frame = build_frame_with_chis(&seq, &atoms, &chis);
+        let (_, sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            residues: Some(&seq),
+            chi_frame: Some(&frame),
+            ..HseSapInput::new(&atoms)
+        });
+        assert_eq!(sum.disulfide_pairs.len(), 1);
+        assert!(
+            sum.disulfide_pairs[0].cb_distance_a.is_finite()
+                && sum.disulfide_pairs[0].ca_distance_a.is_finite(),
+            "DisulfideCysPairDto distances must remain finite when raw bb.cb is NaN or collapsed"
+        );
+    }
+}
