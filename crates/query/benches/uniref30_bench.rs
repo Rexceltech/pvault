@@ -748,7 +748,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         common::ensure_rayon_pool();
         let svc = common::uniref30_service_plain();
         let spec = MetadataFilterSpec::parse_where(Some(
-            "gene = ('P53', 'DNAK', 'GROL', 'RECA') AND len = 100..600",
+            "gene IN ('P53', 'DNAK', 'GROL', 'RECA') AND len = 100..600",
         ))
         .expect("u30_gene_spec")
         .with_page(FilterPageRequest::new_interactive(0, Some(50)));
@@ -1078,7 +1078,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
             common::ensure_rayon_pool();
             let svc = common::uniref30_service_plain();
             let gene_pe_spec = MetadataFilterSpec::parse_where(Some(
-                "gene = ('DNAK', 'GROL', 'TUFA', 'RPB1', 'ATPA') AND pe <= 2 AND len = 100..800",
+                "gene IN ('DNAK', 'GROL', 'TUFA', 'RPB1', 'ATPA') AND pe <= 2 AND len = 100..800",
             ))
             .expect("u30_gene_pe_spec")
             .with_page(FilterPageRequest::new_interactive(0, Some(50)));

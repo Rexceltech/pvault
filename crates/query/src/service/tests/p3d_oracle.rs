@@ -309,8 +309,10 @@ fn eval_metric_on_chain(
             );
             (q <= 200).then(|| f32::from(q) * 0.5)
         }
-        Structure3dMetric::HingeResidues => Some(f32::from(c.hinge_residues)),
-        Structure3dMetric::HingeRmsd => Some(c.hinge_rmsd),
+        Structure3dMetric::HingeResidues => {
+            (c.conf_count >= 2).then(|| f32::from(c.hinge_residues))
+        }
+        Structure3dMetric::HingeRmsd => (c.conf_count >= 2).then_some(c.hinge_rmsd),
     };
     val_opt.is_some_and(|v| pred.matches_f32(v))
 }

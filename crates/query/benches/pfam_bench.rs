@@ -1033,7 +1033,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             common::ensure_rayon_pool();
             let seed_svc = common::pfam_seed_service_plain();
             let gene_spec = MetadataFilterSpec::parse_where(Some(
-                "gene = ('P53', 'BRCA1', 'EGFR', 'DNAK', 'CH60') AND len = 50..800",
+                "gene IN ('P53', 'BRCA1', 'EGFR', 'DNAK', 'CH60') AND len = 50..800",
             ))
             .expect("parse gene where")
             .with_page(FilterPageRequest::new_interactive(0, Some(50)));

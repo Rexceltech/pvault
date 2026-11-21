@@ -336,9 +336,9 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     let m3di = service.evaluate_filter_expr(&FilterExpr::parse("motif_3di = 'C-D-E'")?)?;
     assert_eq!(m3di.iter().collect::<Vec<_>>(), vec![3]);
 
-    // 5. Multi-state hinge predicates (`hinge_residues` & `hinge_rmsd`):
+    // 5. Multi-state hinge predicates (`hinge_residues` & `hinge_rmsd`, `INV-P3D-HINGE-NULL-PARITY-7`):
     // Chain 0 (seq 0 & seq 1 via SeqHash64) has 2 conformations with active hinge residues > 0 and RMSD > 0.
-    // Chain 1 (seq 3) has only 1 conformation -> hinge_residues == 0 and hinge_rmsd == 0.0.
+    // Chain 1 (seq 3) has only 1 conformation -> NULL (excluded from positive `= 0`, matched by `!= 0.0`).
     let hinge_active = service.evaluate_filter_expr(&FilterExpr::parse(
         "hinge_residues >= 1 AND hinge_rmsd > 0.05",
     )?)?;
@@ -347,7 +347,12 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     let hinge_zero = service.evaluate_filter_expr(&FilterExpr::parse(
         "has_3d = true AND hinge_residues = 0 AND hinge_rmsd = 0.0",
     )?)?;
-    assert_eq!(hinge_zero.iter().collect::<Vec<_>>(), vec![3]);
+    assert!(hinge_zero.is_empty());
+
+    let hinge_null_neg = service.evaluate_filter_expr(&FilterExpr::parse(
+        "has_3d = true AND conformations = 1 AND hinge_rmsd != 0.0",
+    )?)?;
+    assert_eq!(hinge_null_neg.iter().collect::<Vec<_>>(), vec![3]);
 
     Ok(())
 }

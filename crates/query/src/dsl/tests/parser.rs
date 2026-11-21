@@ -886,3 +886,161 @@ fn test_wave3_triad_roles_motif_syntax_scientific_and_utf8_no_panic_parser() {
         let _ = QueryStatement::parse(adversarial);
     }
 }
+
+#[test]
+fn test_strict_tuple_shorthand_rejection_and_ec_literal_dash() {
+    for bad in [
+        "gene = ('A', 'B')",
+        "gene != ('A', 'B')",
+        "family = ('PF00069', 'PF07714')",
+        "species = ('HUMAN', 'MOUSE')",
+        "ec = ('2.7.11.1', '2.7.10.1')",
+        "accession = ('P00533', 'P04637')",
+        "description = ('kinase', 'phosphatase')",
+        "tax_id = (9606, 10090)",
+        "tax_id != (9606, 10090)",
+        "family_id = (0, 1)",
+        "len = (100, 200)",
+        "gravy = (-0.5, 0.5)",
+        "location = ('Nucleus', 'Cytoplasm')",
+        "location != ('Nucleus', 'Cytoplasm')",
+        "source = ('pdb', 'afdb')",
+        "license = ('cc_by', 'cc0')",
+        "cofactor = ('ZN', 'MG')",
+        "tier = ('seed', 'rp15')",
+        "clade = ('Mammalia', 'Bacteria')",
+        "arch = ('PF00069', 'PF07714')",
+    ] {
+        let err = FilterExpr::parse(bad)
+            .expect_err(&format!("tuple shorthand `{bad}` must be rejected"))
+            .to_string();
+        assert!(
+            err.contains("IN (") || err.contains("NOT IN ("),
+            "error for `{bad}` should suggest IN/NOT IN: {err}"
+        );
+    }
+
+    // Valid IN / NOT IN forms remain accepted
+    for good in [
+        "gene IN ('A', 'B')",
+        "gene NOT IN ('A', 'B')",
+        "tax_id IN (9606, 10090)",
+        "location IN ('Nucleus', 'Cytoplasm')",
+        "ec = '2.4.1.-'",
+        "ec ^= '2.4.1.-'",
+        "ec = '2.4.1.*'",
+    ] {
+        FilterExpr::parse(good).unwrap_or_else(|e| panic!("expected valid `{good}`: {e}"));
+    }
+}
+
+#[test]
+fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
+    use pvault_core::predicates::{BoundKind, PositiveNumericPredicate};
+
+    // Evaluate lowered FilterExpr against a single `f32` value for `gravy`
+    fn eval_gravy_expr(expr: &FilterExpr, x: f32) -> bool {
+        match expr {
+            FilterExpr::All => true,
+            FilterExpr::Empty => false,
+            FilterExpr::Not(inner) => !eval_gravy_expr(inner, x),
+            FilterExpr::And(kids) => kids.iter().all(|k| eval_gravy_expr(k, x)),
+            FilterExpr::Or(kids) => kids.iter().any(|k| eval_gravy_expr(k, x)),
+            FilterExpr::Pred(FieldPredicate::Biophysics1d {
+                metric: BiophysicsMetric::Gravy,
+                pred,
+            }) => pred.matches_f32(x),
+            other => panic!("unexpected gravy expr: {other:?}"),
+        }
+    }
+
+    // Verify Knuth TwoSum directed-rounding float ABS across normal, symmetric sub-ULP,
+    // and both asymmetric power-of-2 regimes against exact `f64` oracle.
+    let c_d_pairs: [(f32, f32); 5] = [
+        (0.1, 0.2),
+        (2.0, 0.5),
+        (10.0, 1e-7),
+        (1.0, 0.6 * f32::from_bits(0x3380_0000)), // 0.6 * 2^-24
+        (1.0, 1.4 * f32::from_bits(0x3380_0000)), // 1.4 * 2^-24
+    ];
+    for (c, d) in c_d_pairs {
+        let lo_approx = c - d;
+        let hi_approx = c + d;
+
+        let mut samples = Vec::new();
+        for center in [lo_approx, c, hi_approx] {
+            let mut cur = center;
+            for _ in 0..4 {
+                samples.push(cur);
+                cur = cur.next_down();
+            }
+            cur = center.next_up();
+            for _ in 0..4 {
+                samples.push(cur);
+                cur = cur.next_up();
+            }
+        }
+
+        for op in ["<", "<=", ">", ">=", "=", "!="] {
+            let q = format!("ABS(gravy - {c:.9}) {op} {d:.9}");
+            let expr = FilterExpr::parse(&q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));
+            let c_p: f32 = format!("{c:.9}").parse().unwrap();
+            let d_p: f32 = format!("{d:.9}").parse().unwrap();
+            for &x in &samples {
+                let lhs = (f64::from(x) - f64::from(c_p)).abs();
+                let rhs = f64::from(d_p);
+                let oracle = match op {
+                    "<" => lhs < rhs,
+                    "<=" => lhs <= rhs,
+                    ">" => lhs > rhs,
+                    ">=" => lhs >= rhs,
+                    "=" => lhs.total_cmp(&rhs).is_eq(),
+                    "!=" => !lhs.total_cmp(&rhs).is_eq(),
+                    _ => unreachable!(),
+                };
+                let got = eval_gravy_expr(&expr, x);
+                assert_eq!(
+                    got,
+                    oracle,
+                    "TwoSum ABS oracle mismatch for `{q}` at x={x:?} (bits={:#x}): got={got}, oracle={oracle}, expr={expr:?}",
+                    x.to_bits()
+                );
+            }
+        }
+    }
+
+    // Positive integer `ABS(len - 100) > 20` lowers strictly to positive comparisons (`<= 79 OR >= 121`),
+    // identical to `ABS(len - 100) >= 21`.
+    let gt_expr = FilterExpr::parse("ABS(len - 100) > 20").unwrap();
+    let ge_expr = FilterExpr::parse("ABS(len - 100) >= 21").unwrap();
+    assert_eq!(gt_expr, ge_expr);
+    assert!(
+        !matches!(gt_expr, FilterExpr::Not(_)),
+        "ABS(len - 100) > 20 must not wrap in Not(...)"
+    );
+
+    // `ABS(hinge_rmsd) >= 0` and `ABS(hinge_residues) >= 0` lower to `conformations >= 2`
+    let hinge_rmsd_taut = FilterExpr::parse("ABS(hinge_rmsd) >= 0").unwrap();
+    let hinge_res_taut = FilterExpr::parse("ABS(hinge_residues) >= 0").unwrap();
+    let conf_ge_2 = FilterExpr::parse("conformations >= 2").unwrap();
+    assert_eq!(hinge_rmsd_taut, conf_ge_2);
+    assert_eq!(hinge_res_taut, conf_ge_2);
+
+    // Under `FilterScope::Protein`, `ABS(gravy) >= 0` lowers to positive `SeqLen >= 0` (never `All`)
+    let stmt = QueryStatement::parse("FROM structures WHERE protein(ABS(gravy) >= 0)").unwrap();
+    let FilterExpr::Protein(inner) = stmt.where_expr else {
+        panic!("expected Protein(...) wrapper");
+    };
+    assert_eq!(
+        *inner,
+        FilterExpr::Pred(FieldPredicate::SeqLen(
+            pvault_core::predicates::NumericPredicate::positive(
+                PositiveNumericPredicate::Compare {
+                    op: pvault_core::predicates::PositiveCompOp::Ge,
+                    val: 0,
+                }
+            )
+        ))
+    );
+    let _ = BoundKind::Included;
+}

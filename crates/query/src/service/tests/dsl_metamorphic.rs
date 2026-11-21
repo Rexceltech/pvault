@@ -929,6 +929,104 @@ fn test_dsl_p3d_u16_scaled_inset_disjoint_and_de_morgan() {
     }
 }
 
+#[test]
+fn test_zero_epsilon_f32_trichotomy_and_hinge_null_semantics() {
+    let fx = &*METAMORPHIC_FIXTURES;
+
+    // 1. Strict IEEE-754 total-order trichotomy (`INV-DSL-F32-EXACT-ORDER-4`) in both Quantized & Exact
+    for fp in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+        let opt_cfg =
+            OptimizerConfig::for_vault(fx.extremes_svc.reader().has_curated_signal_peptide(), fp);
+        let eval_fp = |q: &str| {
+            let expr = FilterExpr::parse(q).unwrap();
+            let opt = optimize_filter_expr_with_config(&expr, opt_cfg);
+            let bm = DslEval::new(&fx.extremes_svc, EvalContext::new(fp))
+                .evaluate_filter_expr(&opt.expr)
+                .unwrap();
+            (opt.expr, bm)
+        };
+
+        for c in ["0.000005", "0.877005", "0.0", "-0.48"] {
+            let (opt_disjoint, bm_disjoint) = eval_fp(&format!("gravy < {c} AND gravy >= {c}"));
+            assert_eq!(
+                opt_disjoint,
+                FilterExpr::Empty,
+                "gravy < {c} AND gravy >= {c} must fold to Empty under {fp:?}"
+            );
+            assert!(bm_disjoint.is_empty());
+
+            let (opt_lt_eq, bm_lt_eq) = eval_fp(&format!("gravy < {c} AND gravy = {c}"));
+            assert_eq!(opt_lt_eq, FilterExpr::Empty);
+            assert!(bm_lt_eq.is_empty());
+
+            let (_, bm_not_lt) = eval_fp(&format!("NOT (gravy < {c})"));
+            let (_, bm_ge) = eval_fp(&format!("gravy >= {c}"));
+            assert_eq!(
+                bm_not_lt, bm_ge,
+                "NOT (gravy < {c}) == gravy >= {c} ({fp:?})"
+            );
+
+            let (_, bm_union) = eval_fp(&format!("gravy < {c} OR gravy = {c}"));
+            let (_, bm_le) = eval_fp(&format!("gravy <= {c}"));
+            assert_eq!(
+                bm_union, bm_le,
+                "(gravy < {c} OR gravy = {c}) == gravy <= {c} ({fp:?})"
+            );
+        }
+    }
+
+    // 2. `hinge_rmsd` / `hinge_residues` NULL-vs-0 filter parity & optimizer NULL safety (`INV-P3D-HINGE-NULL-PARITY-7`)
+    let p3d = &fx.p3d_reader;
+    let svcs = [&fx.p3d_svc];
+    let eval_c =
+        |q: &str| eval_p3d_chain_filter_expr(p3d, &svcs, &FilterExpr::parse(q).unwrap()).unwrap();
+
+    let multi_conf = eval_c("conformations >= 2");
+    let single_conf = eval_c("conformations = 1");
+    assert!(
+        !single_conf.is_empty(),
+        "fixture must include single-conformer chains"
+    );
+
+    // `hinge_rmsd = 0` must NEVER match single-conformer chains
+    let h_zero = eval_c("hinge_rmsd = 0");
+    assert!((&h_zero & &single_conf).is_empty());
+    assert!(h_zero.is_subset(&multi_conf));
+
+    // `ABS(hinge_rmsd) >= 0` == `conformations >= 2`
+    assert_eq!(eval_c("ABS(hinge_rmsd) >= 0"), multi_conf);
+    assert_eq!(eval_c("ABS(hinge_residues) >= 0"), multi_conf);
+
+    // Inline negation matches outer NOT (and includes single-conformer NULL chains)
+    assert_eq!(eval_c("hinge_rmsd != 0"), eval_c("NOT (hinge_rmsd = 0)"));
+    assert!(single_conf.is_subset(&eval_c("hinge_rmsd != 0")));
+
+    // Optimizer must NOT fold `hinge_rmsd NOT BETWEEN 0 AND 1000` to Empty!
+    let not_between_expr = FilterExpr::parse("hinge_rmsd NOT BETWEEN 0 AND 1000").unwrap();
+    let p3d_opt = optimize_filter_expr_with_config(
+        &not_between_expr,
+        OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized),
+    );
+    assert_ne!(
+        p3d_opt.expr,
+        FilterExpr::Empty,
+        "hinge_rmsd NOT BETWEEN 0 AND 1000 must never fold to Empty"
+    );
+    assert_eq!(
+        eval_c("hinge_rmsd NOT BETWEEN 0 AND 1000"),
+        eval_c("NOT (hinge_rmsd BETWEEN 0 AND 1000)")
+    );
+    assert!(single_conf.is_subset(&eval_c("hinge_rmsd NOT BETWEEN 0 AND 1000")));
+
+    // Positive `hinge_rmsd = 0 AND conformations = 1` folds to Empty in P3dChain scope
+    let contra_expr = FilterExpr::parse("hinge_rmsd = 0 AND conformations = 1").unwrap();
+    let contra_opt = optimize_filter_expr_with_config(
+        &contra_expr,
+        OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized),
+    );
+    assert_eq!(contra_opt.expr, FilterExpr::Empty);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::default())]
 

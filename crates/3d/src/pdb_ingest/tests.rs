@@ -1282,3 +1282,196 @@ ATOM 6 C C . GLY A 2 ? 5.5 2.7 0.0 95.0 A 1
     assert_eq!(pdb_ambig_chains[0].seqres_full_len, 0);
     assert_eq!(pdb_ambig_chains[0].seqres_n_lead, 0);
 }
+
+#[test]
+fn test_mmcif_multi_entity_looped_src_gene_isolation() {
+    // Multi-polymer-entity complex with looped `_entity_src_gen`: Entity 1 has gene `TP53`,
+    // Entity 2 has `?` (no gene annotation). Entity 1's `GN=TP53` must NEVER bleed onto Chain B.
+    let multi_loop_cif = br#"data_9TST
+_entry.id 9TST
+loop_
+_entity.id
+_entity.pdbx_description
+1 "Cellular tumor antigen p53"
+2 "Partner peptide without gene"
+3 "ZINC ION"
+loop_
+_entity_poly.entity_id
+_entity_poly.pdbx_strand_id
+_entity_poly.pdbx_seq_one_letter_code_can
+1 A MAG
+2 B ALA
+loop_
+_entity_src_gen.entity_id
+_entity_src_gen.pdbx_gene_src_ncbi_taxonomy_id
+_entity_src_gen.pdbx_gene_src_scientific_name
+_entity_src_gen.pdbx_gene_src_gene
+1 9606 "Homo sapiens" TP53
+2 9606 "Homo sapiens" ?
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 1 ? 0.0 0.0 0.0 20.0 A 1
+ATOM 2 C CA . MET A 1 1 ? 1.4 0.0 0.0 20.0 A 1
+ATOM 3 C C . MET A 1 1 ? 2.0 1.4 0.0 20.0 A 1
+ATOM 4 N N . ALA A 1 2 ? 3.3 1.5 0.0 20.0 A 1
+ATOM 5 C CA . ALA A 1 2 ? 4.0 2.8 0.0 20.0 A 1
+ATOM 6 C C . ALA A 1 2 ? 5.5 2.7 0.0 20.0 A 1
+ATOM 7 N N . ALA B 2 1 ? 10.0 0.0 0.0 20.0 B 1
+ATOM 8 C CA . ALA B 2 1 ? 11.4 0.0 0.0 20.0 B 1
+ATOM 9 C C . ALA B 2 1 ? 12.0 1.4 0.0 20.0 B 1
+ATOM 10 N N . LEU B 2 2 ? 13.3 1.5 0.0 20.0 B 1
+ATOM 11 C CA . LEU B 2 2 ? 14.0 2.8 0.0 20.0 B 1
+ATOM 12 C C . LEU B 2 2 ? 15.5 2.7 0.0 20.0 B 1
+"#;
+    let chains = parse_mmcif_bytes(multi_loop_cif, Some("9tst.cif")).expect("multi loop");
+    let chain_a = chains
+        .iter()
+        .find(|c| c.primary_accession == "9TST_A")
+        .expect("chain A");
+    let chain_b = chains
+        .iter()
+        .find(|c| c.primary_accession == "9TST_B")
+        .expect("chain B");
+    assert!(
+        chain_a.description.contains("GN=TP53"),
+        "Entity 1 must retain GN=TP53: {}",
+        chain_a.description
+    );
+    assert!(
+        !chain_b.description.contains("GN="),
+        "Entity 2 must NOT inherit Entity 1's GN=TP53: {}",
+        chain_b.description
+    );
+}
+
+#[test]
+fn test_mmcif_multi_entity_scalar_src_nat_gene_isolation() {
+    // Multi-polymer-entity complex with scalar `_entity_src_nat` bound to `entity_id = 1`:
+    // Entity 1 receives `GN=NAT1`, Entity 2 must NOT inherit `GN=NAT1`.
+    let multi_scalar_cif = br#"data_9SCL
+_entry.id 9SCL
+loop_
+_entity.id
+_entity.pdbx_description
+1 "Natural enzyme"
+2 "Unannotated partner"
+loop_
+_entity_poly.entity_id
+_entity_poly.pdbx_strand_id
+_entity_poly.pdbx_seq_one_letter_code_can
+1 A MA
+2 B AL
+_entity_src_nat.entity_id 1
+_entity_src_nat.pdbx_ncbi_taxonomy_id 9606
+_entity_src_nat.pdbx_organism_scientific "Homo sapiens"
+_entity_src_nat.gene_src_gene NAT1
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 1 ? 0.0 0.0 0.0 20.0 A 1
+ATOM 2 C CA . MET A 1 1 ? 1.4 0.0 0.0 20.0 A 1
+ATOM 3 C C . MET A 1 1 ? 2.0 1.4 0.0 20.0 A 1
+ATOM 4 N N . ALA A 1 2 ? 3.3 1.5 0.0 20.0 A 1
+ATOM 5 C CA . ALA A 1 2 ? 4.0 2.8 0.0 20.0 A 1
+ATOM 6 C C . ALA A 1 2 ? 5.5 2.7 0.0 20.0 A 1
+ATOM 7 N N . ALA B 2 1 ? 10.0 0.0 0.0 20.0 B 1
+ATOM 8 C CA . ALA B 2 1 ? 11.4 0.0 0.0 20.0 B 1
+ATOM 9 C C . ALA B 2 1 ? 12.0 1.4 0.0 20.0 B 1
+ATOM 10 N N . LEU B 2 2 ? 13.3 1.5 0.0 20.0 B 1
+ATOM 11 C CA . LEU B 2 2 ? 14.0 2.8 0.0 20.0 B 1
+ATOM 12 C C . LEU B 2 2 ? 15.5 2.7 0.0 20.0 B 1
+"#;
+    let sc_chains = parse_mmcif_bytes(multi_scalar_cif, Some("9scl.cif")).expect("multi scalar");
+    let sc_a = sc_chains
+        .iter()
+        .find(|c| c.primary_accession == "9SCL_A")
+        .expect("chain A");
+    let sc_b = sc_chains
+        .iter()
+        .find(|c| c.primary_accession == "9SCL_B")
+        .expect("chain B");
+    assert!(sc_a.description.contains("GN=NAT1"));
+    assert!(!sc_b.description.contains("GN="));
+}
+
+#[test]
+fn test_mmcif_monomeric_single_polymer_with_ligands_retains_entry_gene_fallback() {
+    // Monomeric single-polymer-entity PDB with ligand + water non-polymer entities (3 total
+    // `_entity` rows, 1 polymer entity) MUST retain entry-level gene fallback.
+    let mono_with_ligands_cif = br#"data_9MNO
+_entry.id 9MNO
+loop_
+_entity.id
+_entity.pdbx_description
+1 "Monomeric kinase"
+2 "ZINC ION"
+3 "water"
+loop_
+_entity_poly.entity_id
+_entity_poly.pdbx_strand_id
+_entity_poly.pdbx_seq_one_letter_code_can
+1 A MA
+_entity_src_gen.pdbx_gene_src_gene MONO1
+_entity_src_gen.pdbx_gene_src_ncbi_taxonomy_id 9606
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 1 ? 0.0 0.0 0.0 20.0 A 1
+ATOM 2 C CA . MET A 1 1 ? 1.4 0.0 0.0 20.0 A 1
+ATOM 3 C C . MET A 1 1 ? 2.0 1.4 0.0 20.0 A 1
+ATOM 4 N N . ALA A 1 2 ? 3.3 1.5 0.0 20.0 A 1
+ATOM 5 C CA . ALA A 1 2 ? 4.0 2.8 0.0 20.0 A 1
+ATOM 6 C C . ALA A 1 2 ? 5.5 2.7 0.0 20.0 A 1
+"#;
+    let mono_chains =
+        parse_mmcif_bytes(mono_with_ligands_cif, Some("9mno.cif")).expect("mono with ligands");
+    assert_eq!(mono_chains.len(), 1);
+    assert!(
+        mono_chains[0].description.contains("GN=MONO1"),
+        "Monomeric PDB with ligand/water entities must retain GN=MONO1: {}",
+        mono_chains[0].description
+    );
+}

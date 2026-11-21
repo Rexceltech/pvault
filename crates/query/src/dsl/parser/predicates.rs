@@ -362,6 +362,14 @@ impl<'a> Parser<'a> {
             };
             return self.parse_dotdot_range(field_name, val_sp, range_pol, &parse_val);
         }
+        if matches!(op, CompOp::Eq | CompOp::Ne) && matches!(val_sp.tok, Token::LParen) {
+            let hint_op = if op == CompOp::Eq { "IN" } else { "NOT IN" };
+            anyhow::bail!(
+                "Tuple equality shorthand '{field_name} {} (...)' is not supported at byte offset {}; use '{field_name} {hint_op} (...)' instead",
+                op.as_str(),
+                op_sp.offset
+            );
+        }
         let Some(val_str) = token_scalar_str(&val_sp.tok) else {
             anyhow::bail!(
                 "Expected numeric value for field '{field_name}' at byte offset {}, found {:?}",
@@ -575,13 +583,11 @@ impl<'a> Parser<'a> {
                     .peek()
                     .is_some_and(|sp| matches!(sp.tok, Token::LParen))
                 {
-                    return self.parse_string_in_set_expr(
-                        field,
-                        field_name,
-                        op_sp.offset,
-                        default_eq_is_contains,
-                        pol,
-                        wrap,
+                    let hint_op = if op == CompOp::Eq { "IN" } else { "NOT IN" };
+                    anyhow::bail!(
+                        "Tuple equality shorthand '{field_name} {} (...)' is not supported at byte offset {}; use '{field_name} {hint_op} (...)' instead",
+                        op.as_str(),
+                        op_sp.offset
                     );
                 }
                 let s = self.next_string_arg(op.as_str(), field_name)?;
@@ -888,19 +894,11 @@ impl<'a> Parser<'a> {
             .peek()
             .is_some_and(|sp| matches!(sp.tok, Token::LParen))
         {
-            let mut locations = Vec::new();
-            self.parse_comma_separated_in_list(field_name, op_sp.offset, |fname, item_sp| {
-                let raw = extract_string_token(fname, item_sp)?;
-                let loc = parse_subcellular_location_str(&raw, item_sp.offset)?;
-                if !locations.contains(&loc) {
-                    locations.push(loc);
-                }
-                Ok(())
-            })?;
-            return Ok(FieldPredicate::Location {
-                locations,
-                polarity: pol,
-            });
+            let hint_op = if pol.is_positive() { "IN" } else { "NOT IN" };
+            anyhow::bail!(
+                "Tuple equality shorthand for '{field_name}' at byte offset {} is not supported; use '{field_name} {hint_op} (...)' instead",
+                op_sp.offset
+            );
         }
         let val_sp = self.next().ok_or_else(|| {
             anyhow::anyhow!("Expected subcellular location value after operator for '{field_name}'")
@@ -1405,7 +1403,14 @@ impl<'a> Parser<'a> {
             );
         };
         let tol = parse_f32(field_raw, tol_str, tol_sp.offset)?;
-        if tol >= 0.0 && (!(target - tol).is_finite() || !(target + tol).is_finite()) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "explicitly checking whether f64 c +/- d overflows finite f32 range"
+        )]
+        let bounds_overflow = tol >= 0.0
+            && (!((f64::from(target) - f64::from(tol)) as f32).is_finite()
+                || !((f64::from(target) + f64::from(tol)) as f32).is_finite());
+        if bounds_overflow {
             anyhow::bail!(
                 "Numeric overflow in 'ABS({field_raw} - {target}) {} {tol}' at byte offset {} (bounds exceed finite f32 range)",
                 op.as_str(),
@@ -1602,7 +1607,8 @@ fn abs_structure_3d_spec(field: CanonicalFilterField) -> Option<Structure3dMetri
     })
 }
 
-/// Returns the scope- and modality-preserving tautology expression for `field` (`INV-DSL-POSITIVE-ATOMIC-1`).
+/// Returns the scope- and modality-preserving tautology expression for `field`
+/// (`INV-DSL-POSITIVE-ATOMIC-1`, `INV-P3D-HINGE-NULL-PARITY-7`, `INV-P3D-PROTEIN-AUTHORITY-6`).
 fn abs_tautology_expr(field: CanonicalFilterField, scope: FilterScope) -> FilterExpr {
     use CanonicalFilterField as F;
     use Structure3dMetric as Sm;
@@ -1627,12 +1633,11 @@ fn abs_tautology_expr(field: CanonicalFilterField, scope: FilterScope) -> Filter
             metric: Sm::Resolution,
             pred: NumericPredicate::compare(CompOp::Ge, 0.01),
         }),
-        F::Conformations
-        | F::HelixPct
-        | F::SheetPct
-        | F::CoilPct
-        | F::HingeResidues
-        | F::HingeRmsd => {
+        F::HingeResidues | F::HingeRmsd => FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Sm::Conformations,
+            pred: NumericPredicate::compare(CompOp::Ge, 2.0),
+        }),
+        F::Conformations | F::HelixPct | F::SheetPct | F::CoilPct => {
             if scope == FilterScope::Chain {
                 FilterExpr::All
             } else {
@@ -1646,19 +1651,53 @@ fn abs_tautology_expr(field: CanonicalFilterField, scope: FilterScope) -> Filter
             5,
             PredicatePolarity::Positive,
         ))),
-        _ => FilterExpr::All,
+        _ => {
+            if scope == FilterScope::Protein {
+                // Full-length 1D fields are NULL on DomainSlice-only chains: emit a positive
+                // full-length presence predicate preserved by `OptimizerUniverseScope::ProteinScope`.
+                FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::compare(
+                    CompOp::Ge,
+                    0,
+                )))
+            } else {
+                FilterExpr::All
+            }
+        }
     }
 }
 
-/// Lowers `ABS(<f32_field> - c) <op> d` with zero pre-epsilon domain clamping (`INV-DSL-POSITIVE-ATOMIC-1`):
-/// - `< d` (`d > 0`) lowers to a single atomic open `Interval { Excluded(c - d), Excluded(c + d) }`
-///   so multi-chain `.p3d` predicates evaluate on one chain (`eval(< d) <= eval(<= d)`).
-/// - `!= d` lowers via outer `NOT (ABS(m - c) = d)` (`FilterExpr::All` when `d < 0`) with zero
-///   synthetic modality-presence tautology.
+/// Error-free Knuth `TwoSum` (`s + err == a + b` exact in real arithmetic for all finite `f64`).
+#[inline]
+fn two_sum_f64(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    let err = (a - (s - bb)) + (b - bb);
+    (s, err)
+}
+
+/// Rounds exact real sum `a + b` to nearest-even `f32` `f` and compares `f` against `a + b`
+/// exactly via Sterbenz's lemma (`INV-DSL-F32-EXACT-ORDER-4`).
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "parse_abs_predicate guarantees (a + b) fits in finite f32 range"
+)]
+fn rounded_f32_endpoint_cmp(a: f64, b: f64) -> (f32, core::cmp::Ordering) {
+    let (s, err) = two_sum_f64(a, b);
+    let f = s as f32;
+    let cmp = (f64::from(f) - s).total_cmp(&err);
+    (f, cmp)
+}
+
+/// Lowers `ABS(<f32_field> - c) <op> d` using Knuth error-free `TwoSum` directed endpoint
+/// classification matching the exact real-line oracle `|f64::from(x) - f64::from(c)| <op> f64::from(d)`
+/// across all finite `f32` values (`INV-DSL-F32-EXACT-ORDER-4`, `INV-DSL-POSITIVE-ATOMIC-1`).
 fn lower_abs_float_expr<W>(spec: &AbsQuerySpec<'_>, wrap: W) -> FilterExpr
 where
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
+    use core::cmp::Ordering;
+
     let taut = || abs_tautology_expr(spec.field, spec.scope);
     let c = spec.target;
     let d = spec.tol;
@@ -1669,55 +1708,93 @@ where
             CompOp::Ne => FilterExpr::All,
         };
     }
-    let lo = c - d;
-    let hi = c + d;
+    if d == 0.0 {
+        return match spec.op {
+            CompOp::Le | CompOp::Eq => {
+                FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, c)))
+            }
+            CompOp::Lt => FilterExpr::Empty,
+            CompOp::Ne => FilterExpr::Not(Box::new(FilterExpr::Pred(wrap(
+                NumericPredicate::compare(CompOp::Eq, c),
+            )))),
+            CompOp::Ge => taut(),
+            CompOp::Gt => FilterExpr::Or(vec![
+                FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Lt, c))),
+                FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Gt, c))),
+            ]),
+        };
+    }
+
+    let c64 = f64::from(c);
+    let d64 = f64::from(d);
+    let (lo, lo_cmp) = rounded_f32_endpoint_cmp(c64, -d64);
+    let (hi, hi_cmp) = rounded_f32_endpoint_cmp(c64, d64);
+
     match spec.op {
-        CompOp::Le => FilterExpr::Pred(wrap(NumericPredicate::between(
-            lo,
-            hi,
-            PredicatePolarity::Positive,
-        ))),
-        CompOp::Lt => {
-            if d == 0.0 {
-                FilterExpr::Empty
-            } else {
-                FilterExpr::Pred(wrap(NumericPredicate::open_interval(
-                    lo,
-                    hi,
-                    PredicatePolarity::Positive,
-                )))
-            }
+        CompOp::Le | CompOp::Lt => {
+            let strict = matches!(spec.op, CompOp::Lt);
+            let lo_bound = match lo_cmp {
+                Ordering::Less => RangeBound::excluded(lo),
+                Ordering::Equal if strict => RangeBound::excluded(lo),
+                Ordering::Greater | Ordering::Equal => RangeBound::included(lo),
+            };
+            let hi_bound = match hi_cmp {
+                Ordering::Greater => RangeBound::excluded(hi),
+                Ordering::Equal if strict => RangeBound::excluded(hi),
+                Ordering::Less | Ordering::Equal => RangeBound::included(hi),
+            };
+            FilterExpr::Pred(wrap(NumericPredicate::interval(
+                lo_bound,
+                hi_bound,
+                PredicatePolarity::Positive,
+            )))
         }
-        CompOp::Gt => FilterExpr::Or(vec![
-            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Lt, lo))),
-            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Gt, hi))),
-        ]),
-        CompOp::Ge => {
-            if d == 0.0 {
-                taut()
-            } else {
-                FilterExpr::Or(vec![
-                    FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Le, lo))),
-                    FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Ge, hi))),
-                ])
-            }
+        CompOp::Ge | CompOp::Gt => {
+            let strict = matches!(spec.op, CompOp::Gt);
+            let lo_op = match lo_cmp {
+                Ordering::Greater => CompOp::Lt,
+                Ordering::Equal if strict => CompOp::Lt,
+                Ordering::Less | Ordering::Equal => CompOp::Le,
+            };
+            let hi_op = match hi_cmp {
+                Ordering::Less => CompOp::Gt,
+                Ordering::Equal if strict => CompOp::Gt,
+                Ordering::Greater | Ordering::Equal => CompOp::Ge,
+            };
+            FilterExpr::Or(vec![
+                FilterExpr::Pred(wrap(NumericPredicate::compare(lo_op, lo))),
+                FilterExpr::Pred(wrap(NumericPredicate::compare(hi_op, hi))),
+            ])
         }
-        CompOp::Eq => lower_abs_float_eq(c, d, lo, hi, wrap),
-        CompOp::Ne => FilterExpr::Not(Box::new(lower_abs_float_eq(c, d, lo, hi, wrap))),
+        CompOp::Eq => lower_abs_float_eq(lo, lo_cmp, hi, hi_cmp, wrap),
+        CompOp::Ne => match lower_abs_float_eq(lo, lo_cmp, hi, hi_cmp, wrap) {
+            FilterExpr::Empty => FilterExpr::All,
+            eq_expr => FilterExpr::Not(Box::new(eq_expr)),
+        },
     }
 }
 
-fn lower_abs_float_eq<W>(c: f32, d: f32, lo: f32, hi: f32, wrap: W) -> FilterExpr
+fn lower_abs_float_eq<W>(
+    lo: f32,
+    lo_cmp: core::cmp::Ordering,
+    hi: f32,
+    hi_cmp: core::cmp::Ordering,
+    wrap: W,
+) -> FilterExpr
 where
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    if d == 0.0 {
-        FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, c)))
-    } else {
-        FilterExpr::Or(vec![
-            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo))),
-            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, hi))),
-        ])
+    let lo_exact = matches!(lo_cmp, core::cmp::Ordering::Equal).then_some(lo);
+    let hi_exact = matches!(hi_cmp, core::cmp::Ordering::Equal).then_some(hi);
+    match (lo_exact, hi_exact) {
+        (None, None) => FilterExpr::Empty,
+        (Some(v), None) | (None, Some(v)) => {
+            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, v)))
+        }
+        (Some(v1), Some(v2)) => FilterExpr::Or(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, v1))),
+            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, v2))),
+        ]),
     }
 }
 
@@ -1805,11 +1882,38 @@ fn exact_int_in_domain(v: f64, dom_lo: i64, dom_hi: i64) -> Option<u32> {
     }
 }
 
+#[inline]
+fn two_sum_floor_i64(a: f64, b: f64) -> i64 {
+    let (s, err) = two_sum_f64(a, b);
+    let mut k = f64_to_i64_saturating(s.floor());
+    if s.fract() == 0.0 && err < 0.0 {
+        k = k.saturating_sub(1);
+    }
+    k
+}
+
+#[inline]
+fn two_sum_ceil_i64(a: f64, b: f64) -> i64 {
+    let (s, err) = two_sum_f64(a, b);
+    let mut k = f64_to_i64_saturating(s.ceil());
+    if s.fract() == 0.0 && err > 0.0 {
+        k = k.saturating_add(1);
+    }
+    k
+}
+
+#[inline]
+fn two_sum_exact_int_in_domain(a: f64, b: f64, dom_lo: i64, dom_hi: i64) -> Option<u32> {
+    let (s, err) = two_sum_f64(a, b);
+    if err != 0.0 {
+        return None;
+    }
+    exact_int_in_domain(s, dom_lo, dom_hi)
+}
+
 struct AbsIntBounds {
     c: f64,
     d: f64,
-    lo: f64,
-    hi: f64,
     dom_lo: i64,
     dom_hi: i64,
 }
@@ -1831,14 +1935,12 @@ where
     let b = AbsIntBounds {
         c,
         d,
-        lo: c - d,
-        hi: c + d,
         dom_lo,
         dom_hi,
     };
     match spec.op {
-        CompOp::Le | CompOp::Lt | CompOp::Gt => lower_abs_int_range(&b, spec.op, taut, wrap),
-        CompOp::Ge => lower_abs_int_ge(&b, taut, wrap),
+        CompOp::Le | CompOp::Lt => lower_abs_int_inner(&b, spec.op, wrap),
+        CompOp::Ge | CompOp::Gt => lower_abs_int_outer(&b, spec.op, taut, wrap),
         CompOp::Eq => lower_abs_int_eq(&b, wrap),
         CompOp::Ne => match lower_abs_int_eq(&b, wrap) {
             FilterExpr::Empty => FilterExpr::All,
@@ -1847,71 +1949,54 @@ where
     }
 }
 
-fn lower_abs_int_range<Taut, W>(b: &AbsIntBounds, op: CompOp, taut: Taut, wrap: W) -> FilterExpr
+fn lower_abs_int_inner<W>(b: &AbsIntBounds, op: CompOp, wrap: W) -> FilterExpr
 where
-    Taut: FnOnce() -> FilterExpr,
     W: Fn(NumericPredicate<u32>) -> FieldPredicate,
 {
-    match op {
-        CompOp::Le => {
-            let k_lo = f64_to_i64_saturating(b.lo.ceil());
-            let k_hi = f64_to_i64_saturating(b.hi.floor());
-            if k_lo > k_hi || k_hi < b.dom_lo || k_lo > b.dom_hi {
-                FilterExpr::Empty
-            } else {
-                FilterExpr::Pred(wrap(NumericPredicate::between(
-                    u32::try_from(k_lo.max(b.dom_lo)).unwrap_or(0),
-                    u32::try_from(k_hi.min(b.dom_hi)).unwrap_or(u32::MAX),
-                    PredicatePolarity::Positive,
-                )))
-            }
-        }
+    let (k_lo, k_hi) = match op {
+        CompOp::Le => (two_sum_ceil_i64(b.c, -b.d), two_sum_floor_i64(b.c, b.d)),
         CompOp::Lt => {
             if b.d == 0.0 {
                 return FilterExpr::Empty;
             }
-            // Strict open interval (lo, hi): integers k satisfy floor(lo) + 1 <= k <= ceil(hi) - 1.
-            let k_lo = f64_to_i64_saturating(b.lo.floor()).saturating_add(1);
-            let k_hi = f64_to_i64_saturating(b.hi.ceil()).saturating_sub(1);
-            if k_lo > k_hi || k_hi < b.dom_lo || k_lo > b.dom_hi {
-                FilterExpr::Empty
-            } else {
-                FilterExpr::Pred(wrap(NumericPredicate::between(
-                    u32::try_from(k_lo.max(b.dom_lo)).unwrap_or(0),
-                    u32::try_from(k_hi.min(b.dom_hi)).unwrap_or(u32::MAX),
-                    PredicatePolarity::Positive,
-                )))
-            }
+            (
+                two_sum_floor_i64(b.c, -b.d).saturating_add(1),
+                two_sum_ceil_i64(b.c, b.d).saturating_sub(1),
+            )
         }
-        CompOp::Gt => {
-            let f_lo = f64_to_i64_saturating(b.lo.ceil());
-            let f_hi = f64_to_i64_saturating(b.hi.floor());
-            if f_lo > f_hi || f_hi < b.dom_lo || f_lo > b.dom_hi {
-                taut()
-            } else if f_lo <= b.dom_lo && f_hi >= b.dom_hi {
-                FilterExpr::Empty
-            } else {
-                FilterExpr::Pred(wrap(NumericPredicate::between(
-                    u32::try_from(f_lo.max(b.dom_lo)).unwrap_or(0),
-                    u32::try_from(f_hi.min(b.dom_hi)).unwrap_or(u32::MAX),
-                    PredicatePolarity::Negated,
-                )))
-            }
-        }
-        _ => taut(),
+        _ => return FilterExpr::Empty,
+    };
+    if k_lo > k_hi || k_hi < b.dom_lo || k_lo > b.dom_hi {
+        FilterExpr::Empty
+    } else {
+        FilterExpr::Pred(wrap(NumericPredicate::between(
+            u32::try_from(k_lo.max(b.dom_lo)).unwrap_or(0),
+            u32::try_from(k_hi.min(b.dom_hi)).unwrap_or(u32::MAX),
+            PredicatePolarity::Positive,
+        )))
     }
 }
 
-fn lower_abs_int_ge<Taut, W>(b: &AbsIntBounds, taut: Taut, wrap: W) -> FilterExpr
+/// Lowers integer `ABS(k - c) >= d` and `ABS(k - c) > d` strictly into positive order comparisons
+/// (never emitting `PredicatePolarity::Negated`, `INV-DSL-F32-EXACT-ORDER-4`).
+fn lower_abs_int_outer<Taut, W>(b: &AbsIntBounds, op: CompOp, taut: Taut, wrap: W) -> FilterExpr
 where
     Taut: FnOnce() -> FilterExpr,
     W: Fn(NumericPredicate<u32>) -> FieldPredicate,
 {
-    if b.d == 0.0 {
-        return taut();
-    }
-    let left = f64_to_i64_saturating(b.lo.floor());
-    let right = f64_to_i64_saturating(b.hi.ceil());
+    let (left, right) = match op {
+        CompOp::Ge => {
+            if b.d == 0.0 {
+                return taut();
+            }
+            (two_sum_floor_i64(b.c, -b.d), two_sum_ceil_i64(b.c, b.d))
+        }
+        CompOp::Gt => (
+            two_sum_ceil_i64(b.c, -b.d).saturating_sub(1),
+            two_sum_floor_i64(b.c, b.d).saturating_add(1),
+        ),
+        _ => return taut(),
+    };
     if left.saturating_add(1) >= right || left >= b.dom_hi || right <= b.dom_lo {
         return taut();
     }
@@ -1951,8 +2036,8 @@ where
         };
     }
     match (
-        exact_int_in_domain(b.lo, b.dom_lo, b.dom_hi),
-        exact_int_in_domain(b.hi, b.dom_lo, b.dom_hi),
+        two_sum_exact_int_in_domain(b.c, -b.d, b.dom_lo, b.dom_hi),
+        two_sum_exact_int_in_domain(b.c, b.d, b.dom_lo, b.dom_hi),
     ) {
         (None, None) => FilterExpr::Empty,
         (Some(k), None) | (None, Some(k)) => {
@@ -2072,6 +2157,12 @@ fn parse_validated_clade_selector(
 }
 
 fn extract_string_token(field_name: &str, sp: &SpannedToken<'_>) -> anyhow::Result<String> {
+    if matches!(sp.tok, Token::LParen) {
+        anyhow::bail!(
+            "Parenthesized tuple shorthand `= (...)` / `!= (...)` is not supported for field '{field_name}' at byte offset {}; use `IN (...)` or `NOT IN (...)`",
+            sp.offset
+        );
+    }
     let Some(s) = token_scalar_str(&sp.tok) else {
         anyhow::bail!(
             "Expected string or identifier value for field '{field_name}' at byte offset {}, found {:?}",
@@ -2145,7 +2236,7 @@ fn classify_eq_string_literal(
                 });
             }
             anyhow::bail!(
-                "Invalid EC wildcard '{s}' for field '{field_name}': only trailing '.*' / '.-' hierarchy wildcards (e.g. '2.*.*', '2.4.*') are supported"
+                "Invalid EC wildcard '{s}' for field '{field_name}': only trailing '.*' hierarchy wildcards (e.g. '2.*.*', '2.4.*') are supported; trailing '.-' (e.g. '2.4.1.-') matches literal UniProt partial EC codes"
             );
         }
         if s.contains('%') {

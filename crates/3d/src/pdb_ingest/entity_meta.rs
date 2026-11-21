@@ -211,12 +211,21 @@ pub(super) struct PerChainExtractedMeta {
 }
 
 #[derive(Default)]
+pub(super) struct PendingScalarEntitySrc {
+    pub(super) entity_id: String,
+    pub(super) tax_id: Option<TaxId>,
+    pub(super) organism_scientific: String,
+    pub(super) gene_name: String,
+}
+
+#[derive(Default)]
 pub(super) struct ExtractedStructureMeta {
     pub(super) entry_id: String,
     pub(super) db_name: String,
     pub(super) db_accession: String,
     pub(super) db_code: String,
     pub(super) gene_name: String,
+    pub(super) scalar_gene_from_ma: bool,
     pub(super) organism_scientific: String,
     pub(super) title: String,
     pub(super) tax_id: Option<TaxId>,
@@ -232,6 +241,8 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) assembly1_gen_rules: Vec<ParsedAssemblyGenRule>,
     pub(super) pending_kv_oper: PendingKvOperList,
     pub(super) pending_kv_assembly_gen: PendingKvAssemblyGen,
+    pub(super) pending_scalar_src_nat: PendingScalarEntitySrc,
+    pub(super) pending_scalar_src_gen: PendingScalarEntitySrc,
 }
 
 #[inline]
@@ -270,6 +281,51 @@ fn strip_structure_extensions(file_name: &str) -> &str {
 }
 
 impl ExtractedStructureMeta {
+    /// Counts distinct polymer entities (`!strand_ids.is_empty() || full_chain_len > 0`),
+    /// falling back to `entities.len()` only when no `_entity_poly` rows were present
+    /// (`INV-PDB-ENTITY-GENE-ISOLATION-10`).
+    #[must_use]
+    pub(super) fn polymer_entity_count(&self) -> usize {
+        let poly_cnt = self
+            .entities
+            .iter()
+            .filter(|e| !e.strand_ids.is_empty() || e.full_chain_len > 0)
+            .count();
+        if poly_cnt > 0 {
+            poly_cnt
+        } else {
+            self.entities.len()
+        }
+    }
+
+    /// Commits any pending scalar `_entity_src_{nat,gen}` blocks to their target `entity_id`
+    /// (or to entry-level `meta.gene_name` strictly for single-polymer-entity entries,
+    /// `INV-PDB-ENTITY-GENE-ISOLATION-10`).
+    pub(super) fn finalize_scalar_entity_sources(&mut self) {
+        let nat = core::mem::take(&mut self.pending_scalar_src_nat);
+        let gen_src = core::mem::take(&mut self.pending_scalar_src_gen);
+        let allow_entry_gene_fallback = self.polymer_entity_count() <= 1;
+        for src in [nat, gen_src] {
+            if !src.entity_id.is_empty() {
+                let ent = self.upsert_entity_mut(&src.entity_id);
+                if ent.tax_id.is_none() {
+                    ent.tax_id = src.tax_id;
+                }
+                if ent.organism_scientific.is_empty() && !src.organism_scientific.is_empty() {
+                    ent.organism_scientific = src.organism_scientific;
+                }
+                if ent.gene_name.is_empty() && !src.gene_name.is_empty() {
+                    ent.gene_name = src.gene_name;
+                }
+            } else if allow_entry_gene_fallback
+                && self.gene_name.is_empty()
+                && !src.gene_name.is_empty()
+            {
+                self.gene_name = src.gene_name;
+            }
+        }
+    }
+
     pub(super) fn upsert_entity_mut(&mut self, entity_id: &str) -> &mut PerEntityExtractedMeta {
         if let Some(pos) = self.entities.iter().position(|e| e.entity_id == entity_id) {
             return &mut self.entities[pos];
@@ -451,10 +507,13 @@ impl ExtractedStructureMeta {
             String::new()
         };
 
+        let allow_entry_gene_fallback =
+            self.scalar_gene_from_ma || self.polymer_entity_count() <= 1;
         let gene_name = entity_entry
             .map(|e| e.gene_name.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(&self.gene_name)
+            .or_else(|| allow_entry_gene_fallback.then_some(self.gene_name.as_str()))
+            .unwrap_or("")
             .to_owned();
         let organism_scientific = entity_entry
             .map(|e| e.organism_scientific.as_str())
@@ -480,6 +539,7 @@ impl ExtractedStructureMeta {
             db_accession,
             db_code,
             gene_name,
+            scalar_gene_from_ma: self.scalar_gene_from_ma,
             organism_scientific,
             title,
             tax_id,
@@ -495,6 +555,8 @@ impl ExtractedStructureMeta {
             assembly1_gen_rules: Vec::new(),
             pending_kv_oper: PendingKvOperList::default(),
             pending_kv_assembly_gen: PendingKvAssemblyGen::default(),
+            pending_scalar_src_nat: PendingScalarEntitySrc::default(),
+            pending_scalar_src_gen: PendingScalarEntitySrc::default(),
         })
     }
 

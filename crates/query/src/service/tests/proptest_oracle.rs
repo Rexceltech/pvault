@@ -2416,6 +2416,7 @@ proptest! {
 fn assert_extremes_biophysics_and_topology(
     label: &str,
     eval: &dyn Fn(&str) -> RoaringBitmap,
+    eval_exact: &dyn Fn(&str) -> RoaringBitmap,
     sid_of: &dyn Fn(&str) -> u32,
 ) {
     // Giant protein (`len = 13_000`, `mw > 1.4 MDa`) & all overflow columns
@@ -2463,9 +2464,18 @@ fn assert_extremes_biophysics_and_topology(
         "{label}: FMN2_HUMAN pro_pct overflow regression"
     );
 
-    // `max_hydro_19` tenths 301..=304 & `("VXX")*20` Hessa/KD19 independence
+    // `max_hydro_19` tenths 301..=304 (Exact sub-bin resolution vs Quantized 0.04 grid exactness)
+    // & `("VXX")*20` Hessa/KD19 independence (`INV-DSL-F32-EXACT-ORDER-4`)
     assert!(
-        eval("max_hydro_19 >= 1.58 AND max_hydro_19 < 1.60").len() >= 3,
+        eval_exact("max_hydro_19 >= 1.58 AND max_hydro_19 < 1.60").len() >= 3,
+        "{label}"
+    );
+    assert!(
+        eval("max_hydro_19 >= 1.58 AND max_hydro_19 < 1.60").is_empty(),
+        "{label}: no quantized 0.04-step grid point exists in [1.58, 1.60)"
+    );
+    assert!(
+        eval("max_hydro_19 = 1.60").contains(sid_of("HYD304_HUMAN")),
         "{label}"
     );
     assert!(
@@ -2495,10 +2505,19 @@ fn test_biological_extremes_noncircular_regressions() {
             svc.evaluate_filter_expr(&expr)
                 .unwrap_or_else(|e| panic!("{label} eval `{q}`: {e}"))
         };
+        let eval_exact = |q: &str| -> RoaringBitmap {
+            let expr = FilterExpr::parse(q).unwrap_or_else(|e| panic!("{label} parse `{q}`: {e}"));
+            svc.eval_expr_with_candidates_and_precision(
+                &expr,
+                None,
+                crate::dsl::FilterFloatPrecision::Exact,
+            )
+            .unwrap_or_else(|e| panic!("{label} exact eval `{q}`: {e}"))
+        };
         let u = eval("len >= 1");
         assert_eq!(u.len(), u64::try_from(fx.pvovf1_rows.len()).unwrap());
 
-        assert_extremes_biophysics_and_topology(label, &eval, &sid_of);
+        assert_extremes_biophysics_and_topology(label, &eval, &eval_exact, &sid_of);
 
         // Multi-member `seq_len != centroid_len` (`NOT (centroid_len < 200) AND len < 190`)
         let clen_not = eval("NOT (centroid_len < 200) AND len < 190");

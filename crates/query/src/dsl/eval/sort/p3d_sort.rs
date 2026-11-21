@@ -49,7 +49,9 @@ pub(in crate::dsl::eval) struct P3dSortContext<'a> {
 }
 
 /// Sorted flat 1D lookup table mapping distinct multi-conformer `P3dChainId`s to their
-/// order-preserving descending `hinge_rmsd` rank (`!rmsd.to_bits()`, strictly `< u32::MAX`).
+/// order-preserving descending `hinge_rmsd` rank (`0xFFFF_FFFE - rmsd.to_bits()` for finite `rmsd > 0.0`,
+/// `u32::MAX - 1` for `0.0`, strictly `< u32::MAX` which is reserved exclusively for `NULL`,
+/// `INV-P3D-HINGE-NULL-PARITY-7`).
 pub(super) struct PrecomputedHingeRmsdTable {
     entries: Vec<(u32, u32)>,
 }
@@ -154,13 +156,21 @@ impl PrecomputedHingeRmsdTable {
     }
 }
 
+/// Maps a multi-conformer `hinge_rmsd` value to a descending total-order `u32` sort key
+/// (`INV-P3D-HINGE-NULL-PARITY-7`):
+/// - `u32::MAX` (`0xFFFF_FFFF`): `NULL` (`conf_count < 2`, non-finite, or `< 0.0`)
+/// - `u32::MAX - 1` (`0xFFFF_FFFE`): valid multi-conformer `0.0` (including `-0.0`)
+/// - `0x807F_FFFF..=0xFFFF_FFFD`: finite `rmsd > 0.0` via `0xFFFF_FFFE - rmsd.to_bits()`
+///   (bijective, strictly descending, collision-free down to `f32::from_bits(1)`).
 #[inline]
 fn hinge_rmsd_to_desc_rank(rmsd: f32) -> u32 {
-    if !rmsd.is_finite() || rmsd <= 0.0 {
+    if !rmsd.is_finite() || rmsd < 0.0 {
         return u32::MAX;
     }
-    let bits = rmsd.to_bits();
-    if bits == 0 { u32::MAX } else { !bits }
+    if rmsd == 0.0 {
+        return u32::MAX - 1;
+    }
+    0xFFFF_FFFE - rmsd.to_bits()
 }
 
 fn collect_multi_conf_chains_from_join(
@@ -537,5 +547,33 @@ fn select_unqualified_tail_page(
             .take(slice.take_count)
             .map(|raw_id| RankedSeqId::new(u32::MAX, raw_id))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hinge_rmsd_to_desc_rank;
+
+    #[test]
+    fn test_hinge_rmsd_desc_rank_total_order_and_nulls_last() {
+        let r_max = hinge_rmsd_to_desc_rank(f32::MAX);
+        let r_high = hinge_rmsd_to_desc_rank(5.25);
+        let r_mid = hinge_rmsd_to_desc_rank(1.5);
+        let r_subnormal = hinge_rmsd_to_desc_rank(f32::from_bits(1));
+        let r_zero = hinge_rmsd_to_desc_rank(0.0);
+        let r_neg_zero = hinge_rmsd_to_desc_rank(-0.0);
+        let r_nan = hinge_rmsd_to_desc_rank(f32::NAN);
+        let r_inf = hinge_rmsd_to_desc_rank(f32::INFINITY);
+        let r_neg = hinge_rmsd_to_desc_rank(-0.001);
+
+        assert!(r_max < r_high);
+        assert!(r_high < r_mid);
+        assert!(r_mid < r_subnormal);
+        assert!(r_subnormal < r_zero);
+        assert_eq!(r_zero, u32::MAX - 1);
+        assert_eq!(r_neg_zero, u32::MAX - 1);
+        assert_eq!(r_nan, u32::MAX);
+        assert_eq!(r_inf, u32::MAX);
+        assert_eq!(r_neg, u32::MAX);
     }
 }

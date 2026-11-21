@@ -594,7 +594,7 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
     assert_eq!(brca_prefix_bm.iter().collect::<Vec<_>>(), vec![1, 2]);
 
     let multi_gene_bm =
-        service.evaluate_filter_expr(&FilterExpr::parse("gene = ('CDK2', 'EGFR')")?)?;
+        service.evaluate_filter_expr(&FilterExpr::parse("gene IN ('CDK2', 'EGFR')")?)?;
     assert_eq!(multi_gene_bm.iter().collect::<Vec<_>>(), vec![3, 4]);
 
     // 2. Verify ProteinExistence (`pe`) and `reviewed` bitmap queries

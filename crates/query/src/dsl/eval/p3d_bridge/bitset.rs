@@ -605,7 +605,10 @@ impl<'a> P3dPredicateSplit<'a> {
                     metric: Structure3dMetric::HingeResidues | Structure3dMetric::HingeRmsd,
                     pred: np,
                 } => {
-                    if !np.matches_f32(0.0) {
+                    // Single-conformer chains (`conf_count < 2`) have `NULL` hinge metrics, so
+                    // every positive hinge predicate requires `conf_count >= 2`
+                    // (`INV-P3D-HINGE-NULL-PARITY-7`).
+                    if !np.is_negated() {
                         requires_multi_conf = true;
                     }
                     cold_ss_preds.push(pred);
@@ -1538,18 +1541,18 @@ pub(super) fn matches_p3d_chain_predicate(
             pred: num_pred,
         } => {
             if soa.conf_count(c_idx) < 2 {
-                return num_pred.matches_f32(0.0);
+                return num_pred.polarity.apply(false);
             }
             let count = match cache.hinge_residues {
                 CachedMetric::Present(c) => c,
-                CachedMetric::Missing => return false,
+                CachedMetric::Missing => return num_pred.polarity.apply(false),
                 CachedMetric::Uncomputed => {
                     if let Ok(c) = p3d.chain_active_hinge_residues_with_view(p3d_view, cid) {
                         cache.hinge_residues = CachedMetric::Present(c);
                         c
                     } else {
                         cache.hinge_residues = CachedMetric::Missing;
-                        return false;
+                        return num_pred.polarity.apply(false);
                     }
                 }
             };
@@ -1564,18 +1567,18 @@ pub(super) fn matches_p3d_chain_predicate(
             pred: num_pred,
         } => {
             if soa.conf_count(c_idx) < 2 {
-                return num_pred.matches_f32(0.0);
+                return num_pred.polarity.apply(false);
             }
             let rmsd = match cache.hinge_rmsd {
                 CachedMetric::Present(r) => r,
-                CachedMetric::Missing => return false,
+                CachedMetric::Missing => return num_pred.polarity.apply(false),
                 CachedMetric::Uncomputed => {
                     if let Ok(r) = p3d.chain_hinge_backbone_rmsd_with_view(p3d_view, cid) {
                         cache.hinge_rmsd = CachedMetric::Present(r);
                         r
                     } else {
                         cache.hinge_rmsd = CachedMetric::Missing;
-                        return false;
+                        return num_pred.polarity.apply(false);
                     }
                 }
             };

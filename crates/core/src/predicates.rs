@@ -3,9 +3,10 @@
 //! Houses niche-optimized comparison operators (`CompOp`, `PositiveCompOp`), range/set polarities
 //! (`PredicatePolarity`), explicit inclusive/exclusive interval bounds (`BoundKind`, `RangeBound<T>`),
 //! positive-only numeric predicates (`PositiveNumericPredicate<T>`) paired with outer polarity
-//! (`Polarized<P>` / `NumericPredicate<T>`), the unified [`F32_INCLUSIVE_EPS`] / [`EffectiveF32Interval`]
-//! single source of truth (`INV-DSL-F32-EPS-UNIFIED-4`), 3D ensemble presence filters
-//! (`ConformationFilter`), and terminal sub-window biophysical predicates (`TerminalWindowPredicate`).
+//! (`Polarized<P>` / `NumericPredicate<T>`), the strict zero-epsilon IEEE-754 total-order
+//! [`EffectiveF32Interval`] single source of truth (`INV-DSL-F32-EXACT-ORDER-4`), 3D ensemble
+//! presence filters (`ConformationFilter`), and terminal sub-window biophysical predicates
+//! (`TerminalWindowPredicate`).
 
 use crate::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, MW_OVERFLOW_THRESHOLD_DA, TerminalBiophysMetrics,
@@ -14,10 +15,6 @@ use crate::biophysics::{
 };
 use crate::types::{Percentage, Residue, SequenceTermini};
 use serde::{Deserialize, Serialize};
-
-/// Unified inclusive tolerance for `f32` equality, discrete-set membership, and closed interval
-/// endpoints (`INV-DSL-F32-EPS-UNIFIED-4`).
-pub const F32_INCLUSIVE_EPS: f32 = 1e-5;
 
 /// Closed 2-variant filter for 3D conformational ensemble presence (`Option<ConformationFilter>` is 1 byte via niche optimization).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -665,8 +662,7 @@ impl NumericPredicate<Percentage> {
     }
 }
 
-/// Effective real-line interval after applying [`F32_INCLUSIVE_EPS`] (`1e-5`) to closed endpoints
-/// (`INV-DSL-F32-EPS-UNIFIED-4`).
+/// Exact IEEE-754 real-line interval with zero endpoint widening (`INV-DSL-F32-EXACT-ORDER-4`).
 ///
 /// Single source of truth shared across `matches_f32`, `cell_overlap`, `compile_u8_biophys_predicate`,
 /// `compile_mw_*`, and `optimizer::{domains, conjunction, disjunction}`.
@@ -697,7 +693,7 @@ impl EffectiveF32Interval {
         }
     }
 
-    /// Exact effective interval for `x = val`: `[val - F32_INCLUSIVE_EPS, val + F32_INCLUSIVE_EPS]`.
+    /// Exact effective interval for `x = val`: `[val, val]` (`INV-DSL-F32-EXACT-ORDER-4`).
     #[inline]
     #[must_use]
     pub const fn from_eq(val: f32) -> Option<Self> {
@@ -705,8 +701,8 @@ impl EffectiveF32Interval {
             return None;
         }
         Some(Self {
-            lo: RangeBound::included(val - F32_INCLUSIVE_EPS),
-            hi: RangeBound::included(val + F32_INCLUSIVE_EPS),
+            lo: RangeBound::included(val),
+            hi: RangeBound::included(val),
         })
     }
 
@@ -740,7 +736,7 @@ impl EffectiveF32Interval {
                         } else {
                             Some(Self {
                                 lo: RangeBound::excluded(f32::NEG_INFINITY),
-                                hi: RangeBound::included(*val + F32_INCLUSIVE_EPS),
+                                hi: RangeBound::included(*val),
                             })
                         }
                     }
@@ -761,7 +757,7 @@ impl EffectiveF32Interval {
                             Some(Self::unbounded())
                         } else {
                             Some(Self {
-                                lo: RangeBound::included(*val - F32_INCLUSIVE_EPS),
+                                lo: RangeBound::included(*val),
                                 hi: RangeBound::excluded(f32::INFINITY),
                             })
                         }
@@ -785,20 +781,14 @@ impl EffectiveF32Interval {
                 } else if lo.value == f32::NEG_INFINITY {
                     RangeBound::excluded(f32::NEG_INFINITY)
                 } else {
-                    match lo.kind {
-                        BoundKind::Included => RangeBound::included(lo.value - F32_INCLUSIVE_EPS),
-                        BoundKind::Excluded => RangeBound::excluded(lo.value),
-                    }
+                    *lo
                 };
                 let eff_hi = if hi.value == f32::NEG_INFINITY {
                     return None;
                 } else if hi.value == f32::INFINITY {
                     RangeBound::excluded(f32::INFINITY)
                 } else {
-                    match hi.kind {
-                        BoundKind::Included => RangeBound::included(hi.value + F32_INCLUSIVE_EPS),
-                        BoundKind::Excluded => RangeBound::excluded(hi.value),
-                    }
+                    *hi
                 };
                 Some(Self {
                     lo: eff_lo,
@@ -995,8 +985,8 @@ impl PositiveNumericPredicate<f32> {
         EffectiveF32Interval::from_positive_pred(self)
     }
 
-    /// Evaluates this strictly-positive predicate against an `f32` metric using [`EffectiveF32Interval`]
-    /// (`F32_INCLUSIVE_EPS = 1e-5`, `INV-DSL-F32-EPS-UNIFIED-4`).
+    /// Evaluates this strictly-positive predicate against an `f32` metric using exact
+    /// IEEE-754 total-order [`EffectiveF32Interval`] (`INV-DSL-F32-EXACT-ORDER-4`).
     #[inline]
     #[must_use]
     pub fn matches_f32(&self, v: f32) -> bool {
@@ -1082,7 +1072,8 @@ impl PositiveNumericPredicate<f32> {
 }
 
 impl NumericPredicate<f32> {
-    /// Evaluates this polarized predicate against an `f32` metric using unified [`F32_INCLUSIVE_EPS`] (`1e-5`).
+    /// Evaluates this polarized predicate against an `f32` metric using exact IEEE-754 total order
+    /// (`INV-DSL-F32-EXACT-ORDER-4`).
     #[inline]
     #[must_use]
     pub fn matches_f32(&self, v: f32) -> bool {
@@ -1587,26 +1578,24 @@ pub const fn biophys_metric_bin_step(metric: BiophysicsMetric) -> f32 {
 
 /// Returns the exact asymmetric preimage interval `[lo, hi]` (`lo <= hi`) of canonical
 /// `BiophysicsSummaryDto` display-rounded values that can quantize to raw `u8` byte `idx`
-/// for `metric` (`INV-DSL-FLOAT-HYBRID-6`).
+/// for `metric`, computed in `f64` integer-numerator arithmetic before narrowing to `f32`
+/// (`INV-DSL-FLOAT-HYBRID-6`, `INV-DSL-F32-EXACT-ORDER-4`).
 #[must_use]
 pub fn quantized_byte_cell_bounds(metric: BiophysicsMetric, idx: u8) -> (f32, f32) {
     match metric {
         BiophysicsMetric::IsoelectricPoint => {
             // 12-step Henderson-Hasselbalch bisection half-width (14/8192) + 2-decimal display half-step (0.005)
-            const PI_EXTRA: f32 = 0.005 + (14.0 / 8192.0) + 1e-4;
-            const PI_MARGIN: f32 = 0.025 + PI_EXTRA;
+            const PI_EXTRA: f64 = 0.005 + (14.0 / 8192.0) + 1e-4;
+            const PI_MARGIN: f64 = 0.025 + PI_EXTRA;
             if idx == 0 {
-                (0.0, 2.025 + PI_EXTRA)
+                f64_cell_to_f32(0.0, 2.025 + PI_EXTRA, 0.0, 14.0)
             } else {
-                let c = 2.0 + 0.05 * f32::from(idx);
-                (
-                    (c - PI_MARGIN).clamp(0.0, 14.0),
-                    (c + PI_MARGIN).clamp(0.0, 14.0),
-                )
+                let c = f64::from(200u16 + 5u16 * u16::from(idx)) / 100.0;
+                f64_cell_to_f32(c - PI_MARGIN, c + PI_MARGIN, 0.0, 14.0)
             }
         }
         BiophysicsMetric::Gravy | BiophysicsMetric::MaxHydropathyWindow19 => {
-            signed_sign_preserving_cell(idx, 0.04, 0.0005, 4.5, None)
+            signed_sign_preserving_cell(idx, 40.0 / 1000.0, 0.0005, 4.5, None)
         }
         BiophysicsMetric::NetChargePh74 => {
             signed_sign_preserving_cell(idx, 0.5, 0.005, 65_536.0, Some(63.25))
@@ -1615,16 +1604,16 @@ pub fn quantized_byte_cell_bounds(metric: BiophysicsMetric, idx: u8) -> (f32, f3
             unsigned_sign_preserving_cell(idx, 2.0, 0.005, 195, 390.0, None)
         }
         BiophysicsMetric::ShannonEntropyBits => {
-            unsigned_sign_preserving_cell(idx, 0.02, 0.0005, 216, 4.322, None)
+            unsigned_sign_preserving_cell(idx, 20.0 / 1000.0, 0.0005, 216, 4.322, None)
         }
         BiophysicsMetric::FractionChargedResidues => {
-            unsigned_sign_preserving_cell(idx, 0.005, 0.0005, 200, 1.0, None)
+            unsigned_sign_preserving_cell(idx, 5.0 / 1000.0, 0.0005, 200, 1.0, None)
         }
         BiophysicsMetric::AromaticPct | BiophysicsMetric::CysPct | BiophysicsMetric::ProPct => {
             unsigned_sign_preserving_cell(idx, 0.5, 0.005, 200, 100.0, None)
         }
         BiophysicsMetric::Uv280Extinction => {
-            unsigned_sign_preserving_cell(idx, 0.02, 0.0005, 255, 30.0, Some(5.09))
+            unsigned_sign_preserving_cell(idx, 20.0 / 1000.0, 0.0005, 255, 30.0, Some(5.09))
         }
         BiophysicsMetric::CysCount | BiophysicsMetric::ProCount | BiophysicsMetric::TrpTyrCount => {
             if idx == u8::MAX {
@@ -1644,40 +1633,49 @@ pub fn quantized_byte_cell_bounds(metric: BiophysicsMetric, idx: u8) -> (f32, f3
 }
 
 #[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "lo and hi are finite biophysical domain values clamped to [dom_min, dom_max] within [-65536.0, 65536.0]"
+)]
+fn f64_cell_to_f32(lo: f64, hi: f64, dom_min: f64, dom_max: f64) -> (f32, f32) {
+    (
+        lo.clamp(dom_min, dom_max) as f32,
+        hi.clamp(dom_min, dom_max) as f32,
+    )
+}
+
+#[inline]
 fn unsigned_sign_preserving_cell(
     idx: u8,
-    step: f32,
-    display_half: f32,
+    step: f64,
+    display_half: f64,
     max_q: u8,
-    dom_max: f32,
-    sentinel_lo: Option<f32>,
+    dom_max: f64,
+    sentinel_lo: Option<f64>,
 ) -> (f32, f32) {
     let extra = display_half + 1e-4;
     if idx == 0 {
         return (0.0, 0.0);
     }
     if idx == 1 {
-        return (0.0, (1.5 * step + extra).min(dom_max));
+        return f64_cell_to_f32(0.0, 1.5 * step + extra, 0.0, dom_max);
     }
     let margin = 0.5 * step + extra;
     if idx >= max_q {
-        let lo = sentinel_lo.map_or_else(
-            || (f32::from(max_q) * step - margin).max(0.0),
-            |s| (s - extra).max(0.0),
-        );
-        return (lo.min(dom_max), dom_max);
+        let lo = sentinel_lo.map_or_else(|| f64::from(max_q) * step - margin, |s| s - extra);
+        return f64_cell_to_f32(lo, dom_max, 0.0, dom_max);
     }
-    let c = f32::from(idx) * step;
-    ((c - margin).max(0.0), (c + margin).min(dom_max))
+    let c = f64::from(idx) * step;
+    f64_cell_to_f32(c - margin, c + margin, 0.0, dom_max)
 }
 
 #[inline]
 fn signed_sign_preserving_cell(
     idx: u8,
-    step: f32,
-    display_half: f32,
-    dom_abs: f32,
-    sentinel_abs: Option<f32>,
+    step: f64,
+    display_half: f64,
+    dom_abs: f64,
+    sentinel_abs: Option<f64>,
 ) -> (f32, f32) {
     let extra = display_half + 1e-4;
     let q = i16::from(idx) - 128;
@@ -1685,25 +1683,22 @@ fn signed_sign_preserving_cell(
         return (0.0, 0.0);
     }
     if q == 1 {
-        return (0.0, (1.5 * step + extra).min(dom_abs));
+        return f64_cell_to_f32(0.0, 1.5 * step + extra, -dom_abs, dom_abs);
     }
     if q == -1 {
-        return (-(1.5 * step + extra).min(dom_abs), 0.0);
+        return f64_cell_to_f32(-(1.5 * step + extra), 0.0, -dom_abs, dom_abs);
     }
     if let Some(sat) = sentinel_abs {
         if q <= -127 {
-            return (-dom_abs, (-sat + extra).min(0.0));
+            return f64_cell_to_f32(-dom_abs, (-sat + extra).min(0.0), -dom_abs, dom_abs);
         }
         if q >= 127 {
-            return ((sat - extra).max(0.0), dom_abs);
+            return f64_cell_to_f32((sat - extra).max(0.0), dom_abs, -dom_abs, dom_abs);
         }
     }
     let margin = 0.5 * step + extra;
-    let c = f32::from(q) * step;
-    (
-        (c - margin).clamp(-dom_abs, dom_abs),
-        (c + margin).clamp(-dom_abs, dom_abs),
-    )
+    let c = f64::from(q) * step;
+    f64_cell_to_f32(c - margin, c + margin, -dom_abs, dom_abs)
 }
 
 fn in_set_cell_overlap(values: &[f32], lo: f32, hi: f32) -> (bool, bool) {
@@ -2011,30 +2006,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn effective_f32_interval_unifies_1e5_epsilon_and_open_bounds() {
+    fn effective_f32_interval_strict_ieee754_total_order_and_trichotomy() {
+        let c = 6.509_95_f32;
         let lt = PositiveNumericPredicate::Compare {
             op: PositiveCompOp::Lt,
-            val: 6.509_95_f32,
+            val: c,
         };
         let eq = PositiveNumericPredicate::Compare {
             op: PositiveCompOp::Eq,
-            val: 6.509_95_f32,
+            val: c,
         };
         let le = PositiveNumericPredicate::Compare {
             op: PositiveCompOp::Le,
-            val: 6.509_95_f32,
+            val: c,
+        };
+        let ge = PositiveNumericPredicate::Compare {
+            op: PositiveCompOp::Ge,
+            val: c,
+        };
+        let gt = PositiveNumericPredicate::Compare {
+            op: PositiveCompOp::Gt,
+            val: c,
         };
         let iv_lt = lt.effective_f32_interval().expect("lt interval");
         let iv_eq = eq.effective_f32_interval().expect("eq interval");
         let iv_le = le.effective_f32_interval().expect("le interval");
-        assert_eq!(iv_lt.union_if_contiguous(iv_eq), Some(iv_le));
+        let iv_ge = ge.effective_f32_interval().expect("ge interval");
+        let iv_gt = gt.effective_f32_interval().expect("gt interval");
 
-        // Values in [1e-5, 1e-4] outside 6.50995 must NOT match `=` or `<=`.
-        assert!(!eq.matches_f32(6.510_02_f32));
-        assert!(!le.matches_f32(6.510_02_f32));
-        // Values within 1e-5 match both `=` and `<=`.
-        assert!(eq.matches_f32(6.509_955_f32));
-        assert!(le.matches_f32(6.509_955_f32));
+        // Exact union closure and strict trichotomy (zero epsilon bleed).
+        assert_eq!(iv_lt.union_if_contiguous(iv_eq), Some(iv_le));
+        assert_eq!(iv_eq.union_if_contiguous(iv_gt), Some(iv_ge));
+        assert!(iv_lt.intersect(iv_ge).is_none());
+        assert!(iv_lt.intersect(iv_eq).is_none());
+        assert!(iv_le.intersect(iv_gt).is_none());
+
+        // Strict single-ULP discrimination: even 5e-6 away must NOT match `=`, `<=`, or `>=`.
+        assert!(eq.matches_f32(c));
+        assert!(le.matches_f32(c));
+        assert!(ge.matches_f32(c));
+        assert!(!lt.matches_f32(c));
+        assert!(!gt.matches_f32(c));
+        assert!(!eq.matches_f32(6.509_955_f32));
+        assert!(!le.matches_f32(6.509_955_f32));
+        assert!(!ge.matches_f32(6.509_945_f32));
+
+        // Negation duality and -0.0 == 0.0 / NaN / Inf handling.
+        for v in [
+            0.0_f32,
+            -0.0_f32,
+            0.000_005_f32,
+            0.877_005_f32,
+            c,
+            f32::from_bits(c.to_bits() - 1),
+            f32::from_bits(c.to_bits() + 1),
+        ] {
+            assert_eq!(!lt.matches_f32(v), ge.matches_f32(v));
+            assert_eq!(!gt.matches_f32(v), le.matches_f32(v));
+            assert_eq!(lt.matches_f32(v) || eq.matches_f32(v), le.matches_f32(v));
+        }
+        let eq_zero = PositiveNumericPredicate::Compare {
+            op: PositiveCompOp::Eq,
+            val: 0.0_f32,
+        };
+        assert!(eq_zero.matches_f32(-0.0_f32));
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!eq.matches_f32(non_finite));
+            assert!(!le.matches_f32(non_finite));
+            assert!(!ge.matches_f32(non_finite));
+        }
 
         // Open interval strictly contained inside closed interval.
         let open = PositiveNumericPredicate::Interval {
@@ -2058,6 +2098,104 @@ mod tests {
             .effective_f32_interval()
             .is_none()
         );
+    }
+
+    #[test]
+    fn quantized_dequantize_matches_biophysics_summary_dto_bit_exact_across_all_256_bins() {
+        use crate::biophysics::{BiophysicsSummaryDto, i8_to_u8_biased};
+        use crate::types::RawSeqBiophys;
+
+        for idx in 0..=255u8 {
+            let signed_q = (idx ^ 0x80).cast_signed();
+            let raw = RawSeqBiophys {
+                pi_q: idx,
+                charge_q: signed_q,
+                gravy_q: signed_q,
+                cys: idx,
+                aromatic_pct_q: idx.min(200),
+                trp_tyr: idx,
+                entropy_q: idx.min(216),
+                ai_q: idx.min(195),
+                pro: idx,
+                a280_q: idx,
+                fcr_q: idx.min(200),
+                max_hydro_19_q: signed_q,
+                topology_q: 0,
+                longest_idr: idx,
+            };
+            let dto = BiophysicsSummaryDto::from_raw_seq_biophys_quantized(raw, 100, 110, 100);
+            assert_eq!(
+                CompiledBiophysPredicate::dequantize_byte_idx(
+                    BiophysicsMetric::IsoelectricPoint,
+                    idx
+                )
+                .to_bits(),
+                dto.pi.to_bits()
+            );
+            if signed_q != i8::MIN {
+                let biased = i8_to_u8_biased(signed_q);
+                assert_eq!(
+                    CompiledBiophysPredicate::dequantize_byte_idx(BiophysicsMetric::Gravy, biased)
+                        .to_bits(),
+                    dto.gravy.to_bits()
+                );
+                assert_eq!(
+                    CompiledBiophysPredicate::dequantize_byte_idx(
+                        BiophysicsMetric::MaxHydropathyWindow19,
+                        biased
+                    )
+                    .to_bits(),
+                    dto.max_hydro_19.to_bits()
+                );
+            }
+            assert_eq!(
+                CompiledBiophysPredicate::dequantize_byte_idx(
+                    BiophysicsMetric::ShannonEntropyBits,
+                    raw.entropy_q
+                )
+                .to_bits(),
+                dto.seq_entropy.to_bits()
+            );
+            assert_eq!(
+                CompiledBiophysPredicate::dequantize_byte_idx(
+                    BiophysicsMetric::Uv280Extinction,
+                    raw.a280_q
+                )
+                .to_bits(),
+                dto.a280.to_bits()
+            );
+            assert_eq!(
+                CompiledBiophysPredicate::dequantize_byte_idx(
+                    BiophysicsMetric::FractionChargedResidues,
+                    raw.fcr_q
+                )
+                .to_bits(),
+                dto.fcr.to_bits()
+            );
+        }
+
+        // Exact decimal queries match their quantized bins with zero epsilon widening.
+        for (metric, target, expected_idx) in [
+            (BiophysicsMetric::IsoelectricPoint, 7.15_f32, 103u8),
+            (BiophysicsMetric::Gravy, -0.48_f32, 116u8),
+            (BiophysicsMetric::FractionChargedResidues, 0.145_f32, 29u8),
+            (BiophysicsMetric::ShannonEntropyBits, 3.16_f32, 158u8),
+        ] {
+            let np = NumericPredicate::compare(CompOp::Eq, target);
+            let fast = np.compile_biophys_predicate(metric);
+            let scan = CompiledBiophysPredicate::from_predicate(metric, |v| np.matches_f32(v));
+            assert_eq!(fast, scan, "fast vs scan parity for {metric:?} = {target}");
+            assert_eq!(fast.active_quantized_bins(), 1);
+            assert_eq!(fast.min_active_u8_bin(), Some(expected_idx));
+            let hybrid = np.compile_biophys_hybrid(metric);
+            let (lo, hi) = quantized_byte_cell_bounds(metric, expected_idx);
+            assert!(lo <= target && target <= hi);
+            assert!(
+                (hybrid.possible.lut256().expect("lut")[(expected_idx >> 6) as usize]
+                    & (1u64 << (expected_idx & 63)))
+                    != 0
+            );
+        }
     }
 
     #[test]

@@ -917,7 +917,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     fn wildcard_ec_prefix(clean: &str) -> Option<&str> {
         let mut cur = clean;
         let mut stripped = false;
-        while let Some(stem) = cur.strip_suffix(".-").or_else(|| cur.strip_suffix(".*")) {
+        while let Some(stem) = cur.strip_suffix(".*") {
             cur = stem;
             stripped = true;
         }
@@ -927,6 +927,52 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         } else {
             None
         }
+    }
+
+    fn eval_literal_ec_prefix(
+        meta: &pvault_storage::metadata::index::MetadataIndex,
+        pfx: &str,
+        kr: Option<RoaringKeyRange>,
+    ) -> RoaringBitmap {
+        let count = meta.ec_count();
+        if count == 0 || pfx.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let pfx_bytes = pfx.as_bytes();
+        // `meta.ec_name_at(idx)` is sorted lexicographically in uppercase ASCII; find first entry
+        // >= `pfx` (case-insensitive) in O(log E) and scan the contiguous matching prefix run.
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let ord = meta.ec_name_at(mid).map_or(core::cmp::Ordering::Less, |e| {
+                e.bytes()
+                    .map(|b| b.to_ascii_uppercase())
+                    .cmp(pfx_bytes.iter().map(u8::to_ascii_uppercase))
+            });
+            if ord == core::cmp::Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut bitmaps = Vec::new();
+        for idx in lo..count {
+            let Some(ename) = meta.ec_name_at(idx) else {
+                break;
+            };
+            let eb = ename.as_bytes();
+            if eb.len() < pfx_bytes.len() || !eb[..pfx_bytes.len()].eq_ignore_ascii_case(pfx_bytes)
+            {
+                break;
+            }
+            if let Some(bm) = meta.bitmap_for_ec_index(idx, kr)
+                && !bm.is_empty()
+            {
+                bitmaps.push(bm);
+            }
+        }
+        bitmaps.into_iter().union()
     }
 
     #[inline]
@@ -956,7 +1002,11 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     .flatten();
                 let clean = Self::clean_ec_query(prefix);
                 let pfx = Self::wildcard_ec_prefix(clean).unwrap_or(clean);
-                let bm = meta.bitmap_for_ec_prefix(pfx, kr);
+                let bm = if pfx.ends_with('-') {
+                    Self::eval_literal_ec_prefix(meta, pfx, kr)
+                } else {
+                    meta.bitmap_for_ec_prefix(pfx, kr)
+                };
                 (bm, *polarity)
             }
             StringMatchPredicate::InSet { values, polarity } => {
@@ -1891,8 +1941,13 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             if let Some(sid) = meta.lookup_accession(pat) {
                 bm.insert(sid.get());
             }
-            for (sid, _) in meta.lookup_accession_stem(pat, NonZeroU32::MAX) {
-                bm.insert(sid.get());
+            // Only invoke stem lookup for bare accession stems (never explicit `/start-end`
+            // domain slices or fully qualified `sp|...|...` pipe-delimited accessions,
+            // `INV-DSL-ACCESSION-STEM-EXACT-8`).
+            if !pat.contains('/') && !pat.contains('|') {
+                for (sid, _) in meta.lookup_accession_stem(pat, NonZeroU32::MAX) {
+                    bm.insert(sid.get());
+                }
             }
             bm
         };

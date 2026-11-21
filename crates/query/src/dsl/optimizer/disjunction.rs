@@ -706,7 +706,11 @@ pub(super) fn optimize_or(
     // Pre-optimization common-conjunct OR factoring (`INV-OPT-OR-COMMON-FACTOR`):
     // Extracts identical conjuncts across OR branches before branch-local cross-tier absorption
     // (such as `mw -> len` interval tightening or `is_centroid -> pct_id` elision) mutates them.
-    if let Some(factored) = try_factor_common_or_conjuncts(&flat_raw, cfg, rewrites, out_len_bounds)
+    // Disabled under `ProteinScope` so OR factoring never alters chain-constant atom boundaries
+    // (`INV-P3D-PROTEIN-AUTHORITY-6`).
+    if !cfg.is_protein_scope()
+        && let Some(factored) =
+            try_factor_common_or_conjuncts(&flat_raw, cfg, rewrites, out_len_bounds)
     {
         return factored;
     }
@@ -746,14 +750,18 @@ pub(super) fn optimize_or(
     }
     if branches.len() == 1 {
         let single = branches.pop().unwrap_or(FilterExpr::Empty);
-        *out_len_bounds = branch_seq_len_interval(&single);
+        if !cfg.is_protein_scope() {
+            *out_len_bounds = branch_seq_len_interval(&single);
+        }
         return single;
     }
 
     // Post-optimization common-conjunct OR factoring: `(A AND B) OR (A AND C) -> A AND (B OR C)`
     // Catches conjuncts that became syntactically identical after branch-local normalization
     // (e.g., `has_3d = true` or merged `len BETWEEN lo AND hi`).
-    if let Some(factored) = try_factor_common_or_conjuncts(&branches, cfg, rewrites, out_len_bounds)
+    if !cfg.is_protein_scope()
+        && let Some(factored) =
+            try_factor_common_or_conjuncts(&branches, cfg, rewrites, out_len_bounds)
     {
         return factored;
     }
@@ -762,16 +770,19 @@ pub(super) fn optimize_or(
     coalesce_or_branches(&mut branches, rewrites);
     if branches.len() == 1 {
         let single = branches.pop().unwrap_or(FilterExpr::Empty);
-        *out_len_bounds = branch_seq_len_interval(&single);
+        if !cfg.is_protein_scope() {
+            *out_len_bounds = branch_seq_len_interval(&single);
+        }
         return single;
     }
 
     // Disjunctive `SeqLenInterval` bounding-hull hoisting: when every OR branch constrains
     // `seq_len` to `[lo_i, hi_i]`, hoist the union hull `[min_i lo_i, max_i hi_i]` into an
     // outer `And` conjunct so `FusedAndPlan` Pass 0/Pass 2 prunes sequences outside the hull once.
-    if branches
-        .iter()
-        .all(|b| branch_seq_len_interval(b).is_some())
+    if !cfg.is_protein_scope()
+        && branches
+            .iter()
+            .all(|b| branch_seq_len_interval(b).is_some())
     {
         let mut hull_lo = u16::MAX;
         let mut hull_hi = 0u16;

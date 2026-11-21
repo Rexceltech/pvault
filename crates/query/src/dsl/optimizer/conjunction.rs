@@ -191,6 +191,10 @@ impl AndConjunctionState {
         pred: FieldPredicate,
         rewrites: &mut u16,
     ) -> bool {
+        if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
+            self.push_unique_pred(pred, rewrites);
+            return true;
+        }
         if self.cfg.is_p3d_chain() {
             // `1:N` relational fields on `FROM structures`: check single-predicate emptiness only,
             // never contracting across distinct conjuncts (`INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
@@ -224,7 +228,9 @@ impl AndConjunctionState {
                     &mut self.centroid_len_iv,
                     DiscreteInterval::full(0u16, u16::MAX),
                 );
-                if !self.cfg.is_p3d_chain() {
+                if !(self.cfg.is_p3d_chain()
+                    || (self.cfg.is_protein_scope() && is_negated_numeric_pred(&np)))
+                {
                     self.centroid_len_pred_count += 1;
                 }
                 let ok = self.absorb_relational_interval(
@@ -243,7 +249,9 @@ impl AndConjunctionState {
                     &mut self.cluster_size_iv,
                     DiscreteInterval::full(1u32, u32::MAX),
                 );
-                if !self.cfg.is_p3d_chain() {
+                if !(self.cfg.is_p3d_chain()
+                    || (self.cfg.is_protein_scope() && is_negated_numeric_pred(&np)))
+                {
                     self.cluster_size_pred_count += 1;
                 }
                 let ok = self.absorb_relational_interval(
@@ -288,24 +296,38 @@ impl AndConjunctionState {
                 self.seq_id_iv = slot;
                 ok
             }
-            FieldPredicate::FamilyId(np) => {
-                let np = np.clone();
-                let mut slot = core::mem::replace(
-                    &mut self.family_id_iv,
-                    DiscreteInterval::full(0u32, u32::MAX - 1),
-                );
-                let ok = self.absorb_relational_interval(
-                    (0u32, u32::MAX - 1),
-                    &np,
-                    &mut slot,
-                    pred,
-                    rewrites,
-                );
-                self.family_id_iv = slot;
-                ok
-            }
+            FieldPredicate::FamilyId(_) => self.absorb_family_id_pred(pred, rewrites),
             _ => unreachable!("only relational id/len predicates dispatched here"),
         }
+    }
+
+    fn absorb_family_id_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) -> bool {
+        let FieldPredicate::FamilyId(np) = &pred else {
+            unreachable!("only FamilyId dispatched here");
+        };
+        if self.cfg.is_protein_scope() {
+            // Multi-domain & partial on FullLengthProtein-only chains (`INV-P3D-PROTEIN-AUTHORITY-6`):
+            // keep negated FamilyId verbatim and check single-predicate emptiness strictly on positive leaves.
+            if !is_negated_numeric_pred(np) {
+                let mut local = DiscreteInterval::full(0u32, u32::MAX - 1);
+                tighten_interval(&mut local, np);
+                if local.is_contradictory() {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+            }
+            self.push_unique_pred(pred, rewrites);
+            return true;
+        }
+        let np = np.clone();
+        let mut slot = core::mem::replace(
+            &mut self.family_id_iv,
+            DiscreteInterval::full(0u32, u32::MAX - 1),
+        );
+        let ok =
+            self.absorb_relational_interval((0u32, u32::MAX - 1), &np, &mut slot, pred, rewrites);
+        self.family_id_iv = slot;
+        ok
     }
 
     fn absorb_item(&mut self, item: FilterExpr, rewrites: &mut u16) -> bool {
@@ -320,6 +342,10 @@ impl AndConjunctionState {
 
         match &pred {
             FieldPredicate::SeqLen(np) => {
+                if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
+                    self.push_unique_pred(pred, rewrites);
+                    return true;
+                }
                 self.seq_len_pred_count += 1;
                 tighten_interval(&mut self.seq_len_iv, np);
                 if self.seq_len_iv.is_contradictory() {
@@ -337,6 +363,10 @@ impl AndConjunctionState {
             }
             FieldPredicate::TaxId(np) => {
                 let u32_np = map_numeric_to_u32(np, TaxId::get);
+                if self.cfg.is_protein_scope() && is_negated_numeric_pred(&u32_np) {
+                    self.push_unique_pred(pred, rewrites);
+                    return true;
+                }
                 let lo = u32::from(!is_negated_numeric_pred(&u32_np));
                 if !is_negated_numeric_pred(&u32_np) && !self.cfg.is_p3d_chain() {
                     self.tax_id_iv.tighten_lo(1);
@@ -392,16 +422,26 @@ impl AndConjunctionState {
                 self.has_3d_val = Some(*cf);
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
-            FieldPredicate::ConservedPct(np) => match check_f32_domain_bounds(np, 0.0, 100.0) {
-                DomainVerdict::AlwaysFalse => {
-                    bump_rewrite(rewrites);
-                    return false;
+            FieldPredicate::ConservedPct(np) => {
+                if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
+                    self.push_unique_pred(pred, rewrites);
+                    return true;
                 }
-                DomainVerdict::AlwaysTrue | DomainVerdict::Keep => {
-                    self.kept_exprs.push(FilterExpr::Pred(pred));
+                match check_f32_domain_bounds(np, 0.0, 100.0) {
+                    DomainVerdict::AlwaysFalse => {
+                        bump_rewrite(rewrites);
+                        return false;
+                    }
+                    DomainVerdict::AlwaysTrue | DomainVerdict::Keep => {
+                        self.kept_exprs.push(FilterExpr::Pred(pred));
+                    }
                 }
-            },
+            }
             FieldPredicate::Biophysics1d { metric, pred: np } => {
+                if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
+                    self.push_unique_pred(pred, rewrites);
+                    return true;
+                }
                 let hybrid = np.compile_biophys_hybrid(*metric);
                 let verdict = self.absorb_biophysics_1d(*metric, np, &hybrid);
                 let active_bins = if self.cfg.float_precision.is_exact()
@@ -418,7 +458,8 @@ impl AndConjunctionState {
                     bump_rewrite(rewrites);
                     return false;
                 }
-                if verdict == DomainVerdict::AlwaysTrue
+                if !self.cfg.is_protein_scope()
+                    && verdict == DomainVerdict::AlwaysTrue
                     && active_bins.is_always_true()
                     && hybrid.sentinel_overlap == SentinelOverlap::None
                 {
@@ -457,12 +498,15 @@ impl AndConjunctionState {
         unit_len: u32,
         rewrites: &mut u16,
     ) -> Option<bool> {
+        if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
+            return None;
+        }
         let mask = U8Bitset256::from_predicate(np);
         if mask.is_empty() {
             bump_rewrite(rewrites);
             return Some(false);
         }
-        if mask.is_all() {
+        if !self.cfg.is_protein_scope() && mask.is_all() {
             bump_rewrite(rewrites);
             return Some(true);
         }
@@ -568,6 +612,10 @@ impl AndConjunctionState {
         np: &NumericPredicate<u16>,
         rewrites: &mut u16,
     ) -> bool {
+        if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
+            self.push_unique_pred(pred, rewrites);
+            return true;
+        }
         tighten_interval(&mut self.longest_idr_iv, np);
         if self.longest_idr_iv.is_contradictory() {
             bump_rewrite(rewrites);
@@ -580,7 +628,7 @@ impl AndConjunctionState {
         if np.is_positive() && matches!(np.pred, ast::PositiveNumericPredicate::InSet { .. }) {
             matches_all = false;
         }
-        if matches_all {
+        if !self.cfg.is_protein_scope() && matches_all {
             bump_rewrite(rewrites);
             return true;
         }
@@ -735,6 +783,12 @@ impl AndConjunctionState {
         np: &NumericPredicate<f32>,
     ) -> DomainVerdict {
         let is_positive = !is_negated_numeric_pred(np);
+        if !is_positive {
+            // Nullable `.p3d` metrics (single-conformer hinge metrics, modality-specific pLDDT /
+            // B-factor / resolution, and 1D-only proteins) match negated predicates (`NULL`), so
+            // negated `Structure3d` predicates must NEVER fold to `AlwaysFalse` (`INV-P3D-HINGE-NULL-PARITY-7`).
+            return DomainVerdict::Keep;
+        }
         match metric {
             Structure3dMetric::Plddt
             | Structure3dMetric::MinPlddt
@@ -747,16 +801,12 @@ impl AndConjunctionState {
             Structure3dMetric::Conformations => self.absorb_conformations(np),
             Structure3dMetric::Resolution => check_f32_domain_bounds(np, 0.01, 655.35),
             Structure3dMetric::HingeResidues => {
-                if is_positive && !np.matches_f32(0.0) {
-                    self.implies_multi_conformation = true;
-                }
+                self.implies_multi_conformation = true;
                 check_f32_domain_bounds(np, 0.0, 65535.0)
             }
             Structure3dMetric::HingeRmsd => {
-                if is_positive && !np.matches_f32(0.0) {
-                    self.implies_multi_conformation = true;
-                }
-                check_f32_domain_bounds(np, 0.0, 1000.0)
+                self.implies_multi_conformation = true;
+                check_f32_domain_bounds(np, 0.0, f32::MAX)
             }
         }
     }
@@ -1009,7 +1059,7 @@ impl AndConjunctionState {
         }
         if self.cfg.is_p3d_chain()
             && self.implies_multi_conformation
-            && self.max_conformations_allowed < 2.0 - 1e-4
+            && self.max_conformations_allowed < 2.0
         {
             bump_rewrite(rewrites);
             return CrossTierPropagationOutcome::Contradiction;
@@ -1241,13 +1291,17 @@ impl AndConjunctionState {
             }) = item
                 && self.motif_is_statically_impossible(pattern)
             {
-                bump_rewrite(rewrites);
                 match polarity {
                     PredicatePolarity::Positive => {
+                        bump_rewrite(rewrites);
                         self.kept_exprs = filtered_kept;
                         return false;
                     }
-                    PredicatePolarity::Negated => continue,
+                    PredicatePolarity::Negated if !self.cfg.is_protein_scope() => {
+                        bump_rewrite(rewrites);
+                        continue;
+                    }
+                    PredicatePolarity::Negated => {}
                 }
             }
             filtered_kept.push(item);
@@ -1271,7 +1325,9 @@ impl AndConjunctionState {
         let mut after_centroid_simp = Vec::with_capacity(self.kept_exprs.len());
         for item in self.kept_exprs.drain(..) {
             match &item {
-                FilterExpr::Pred(FieldPredicate::PctId(np) | FieldPredicate::Cov(np)) => {
+                FilterExpr::Pred(FieldPredicate::PctId(np) | FieldPredicate::Cov(np))
+                    if !(self.cfg.is_protein_scope() && is_negated_numeric_pred(np)) =>
+                {
                     bump_rewrite(rewrites);
                     if !np.matches_ord(p100) {
                         return false;
@@ -1399,21 +1455,29 @@ impl AndConjunctionState {
     fn fuse_description_conjuncts(&mut self, rewrites: &mut u16) {
         use pvault_storage::metadata::HeaderPageTrigramBloom256;
 
+        let protein_scope = self.cfg.is_protein_scope();
+        let is_fusable_desc = |sp: &StringMatchPredicate| -> bool {
+            !matches!(sp, StringMatchPredicate::Suffix { .. })
+                && (!protein_scope || !sp.split_negation().1)
+        };
+        let is_fusable_group = |fused: &FusedDescriptionPredicate| -> bool {
+            !protein_scope || fused.preds.iter().all(|sp| !sp.split_negation().1)
+        };
         let mut desc_preds: Vec<StringMatchPredicate> = Vec::new();
         let mut combined_bloom = HeaderPageTrigramBloom256::ZERO;
         let mut desc_node_count = 0usize;
         for expr in &self.kept_exprs {
             match expr {
-                FilterExpr::Pred(FieldPredicate::Description(sp))
-                    if !matches!(sp, StringMatchPredicate::Suffix { .. }) =>
-                {
+                FilterExpr::Pred(FieldPredicate::Description(sp)) if is_fusable_desc(sp) => {
                     desc_node_count += 1;
                     combined_bloom.union_with(sp.positive_trigram_bloom_256());
                     if !desc_preds.contains(sp) {
                         desc_preds.push(sp.clone());
                     }
                 }
-                FilterExpr::Pred(FieldPredicate::DescriptionFused(fused)) => {
+                FilterExpr::Pred(FieldPredicate::DescriptionFused(fused))
+                    if is_fusable_group(fused) =>
+                {
                     desc_node_count += 1;
                     combined_bloom.union_with(fused.required_bloom);
                     for sp in &fused.preds {
@@ -1430,9 +1494,11 @@ impl AndConjunctionState {
             self.kept_exprs.retain(|e| {
                 !matches!(
                     e,
-                    FilterExpr::Pred(FieldPredicate::Description(sp))
-                        if !matches!(sp, StringMatchPredicate::Suffix { .. })
-                ) && !matches!(e, FilterExpr::Pred(FieldPredicate::DescriptionFused(_)))
+                    FilterExpr::Pred(FieldPredicate::Description(sp)) if is_fusable_desc(sp)
+                ) && !matches!(
+                    e,
+                    FilterExpr::Pred(FieldPredicate::DescriptionFused(fused)) if is_fusable_group(fused)
+                )
             });
             self.kept_exprs
                 .push(FilterExpr::Pred(FieldPredicate::DescriptionFused(

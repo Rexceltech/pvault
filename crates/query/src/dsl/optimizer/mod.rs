@@ -24,7 +24,7 @@ use conjunction::optimize_and;
 use disjunction::optimize_or;
 
 /// Evaluation universe scope for the algebraic optimizer (`Option<OptimizerUniverseScope>` is 1 byte,
-/// `INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
+/// `INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`, `INV-P3D-PROTEIN-AUTHORITY-6`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OptimizerUniverseScope {
@@ -33,6 +33,9 @@ pub enum OptimizerUniverseScope {
     VaultSeq = 1,
     /// `.p3d` structural chain universe where relational `.pvault` fields join `1:N` across sibling rows.
     P3dChain = 2,
+    /// Inside `FROM structures` `protein(...)` where `linked_scope = protein_owned_scope ∪ domain_linked_scope`
+    /// makes full-length fields partial on `DomainSlice`-only chains and domain fields partial/multi-valued.
+    ProteinScope = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<OptimizerUniverseScope>>() == 1);
@@ -90,6 +93,11 @@ impl OptimizerConfig {
     #[inline]
     pub(super) const fn is_p3d_chain(self) -> bool {
         matches!(self.scope, OptimizerUniverseScope::P3dChain)
+    }
+
+    #[inline]
+    pub(super) const fn is_protein_scope(self) -> bool {
+        matches!(self.scope, OptimizerUniverseScope::ProteinScope)
     }
 }
 
@@ -150,6 +158,9 @@ pub(super) fn bump_rewrite(rewrites: &mut u16) {
 
 #[inline]
 fn try_invert_pred_in_cfg(pred: &FieldPredicate, cfg: OptimizerConfig) -> Option<FieldPredicate> {
+    if cfg.is_protein_scope() {
+        return None;
+    }
     if cfg.is_p3d_chain() && !pred.is_p3d_chain_native_total() {
         return None;
     }
@@ -179,7 +190,7 @@ pub(super) fn optimize_node(
             let mut inner_bounds = None;
             let opt_inner = optimize_node(inner, cfg, rewrites, &mut inner_bounds);
             match opt_inner {
-                FilterExpr::All if !cfg.is_p3d_chain() => {
+                FilterExpr::All if !cfg.is_p3d_chain() && !cfg.is_protein_scope() => {
                     bump_rewrite(rewrites);
                     FilterExpr::All
                 }
@@ -216,13 +227,14 @@ pub(super) fn optimize_node(
             }
         }
         FilterExpr::Protein(inner) => {
-            // Existential over joined protein records (`INV-DSL-EXISTENTIAL-OPT-1`):
-            // `Protein(All)` is false on unjoined orphan .p3d chains so it must NOT rewrite to `All`.
-            // Inside `protein(...)`, predicates evaluate 1:1 on a single joined `.pvault` row.
+            // Existential over joined protein records (`INV-DSL-EXISTENTIAL-OPT-1`,
+            // `INV-P3D-PROTEIN-AUTHORITY-6`): `Protein(All)` is false on unjoined orphan .p3d
+            // chains, and inside `protein(...)` full-length fields are partial on DomainSlice-only
+            // chains while domain fields are partial/multi-valued (`ProteinScope`).
             let mut inner_bounds = None;
             let opt_inner = optimize_node(
                 inner,
-                cfg.with_scope(OptimizerUniverseScope::VaultSeq),
+                cfg.with_scope(OptimizerUniverseScope::ProteinScope),
                 rewrites,
                 &mut inner_bounds,
             );
@@ -237,6 +249,37 @@ pub(super) fn optimize_node(
         FilterExpr::Not(inner) => optimize_not(inner, cfg, rewrites, out_len_bounds),
         FilterExpr::And(children) => optimize_and(children, cfg, rewrites, out_len_bounds),
         FilterExpr::Or(children) => optimize_or(children, cfg, rewrites, out_len_bounds),
+    }
+}
+
+fn finalize_negated_opt_expr(
+    opt_inner: FilterExpr,
+    cfg: OptimizerConfig,
+    rewrites: &mut u16,
+    out_len_bounds: &mut Option<SeqLenInterval>,
+) -> FilterExpr {
+    match opt_inner {
+        FilterExpr::All => {
+            bump_rewrite(rewrites);
+            FilterExpr::Empty
+        }
+        FilterExpr::Empty => {
+            bump_rewrite(rewrites);
+            FilterExpr::All
+        }
+        FilterExpr::Not(double_inner) if !cfg.is_protein_scope() => {
+            bump_rewrite(rewrites);
+            *double_inner
+        }
+        FilterExpr::Pred(p) => {
+            if let Some(inv) = try_invert_pred_in_cfg(&p, cfg) {
+                bump_rewrite(rewrites);
+                optimize_single_pred(&inv, cfg, rewrites, out_len_bounds)
+            } else {
+                FilterExpr::Not(Box::new(FilterExpr::Pred(p)))
+            }
+        }
+        kept => FilterExpr::Not(Box::new(kept)),
     }
 }
 
@@ -256,8 +299,17 @@ fn optimize_not(
             FilterExpr::All
         }
         FilterExpr::Not(double_inner) => {
-            bump_rewrite(rewrites);
-            optimize_node(double_inner, cfg, rewrites, out_len_bounds)
+            if cfg.is_protein_scope() {
+                // Under `ProteinScope`, chain-level `Not(...)` carries an independent existential
+                // quantifier over chimeric M:1 rows; collapsing `Not(Not(X)) -> X` would fuse `X`
+                // into single-row `FullLengthCoupled` conjunctions (`INV-P3D-PROTEIN-AUTHORITY-6`).
+                let mut inner_bounds = None;
+                let opt_double = optimize_node(double_inner, cfg, rewrites, &mut inner_bounds);
+                FilterExpr::Not(Box::new(FilterExpr::Not(Box::new(opt_double))))
+            } else {
+                bump_rewrite(rewrites);
+                optimize_node(double_inner, cfg, rewrites, out_len_bounds)
+            }
         }
         FilterExpr::Or(branches) => {
             // Asymmetric De Morgan: NOT (A OR B) -> (NOT A) AND (NOT B)
@@ -272,29 +324,7 @@ fn optimize_not(
             // Preserve multi-conjunct NOT (A AND B) so fused AND passes prune first!
             let mut inner_bounds = None;
             let opt_and = optimize_and(conjuncts, cfg, rewrites, &mut inner_bounds);
-            match opt_and {
-                FilterExpr::All => {
-                    bump_rewrite(rewrites);
-                    FilterExpr::Empty
-                }
-                FilterExpr::Empty => {
-                    bump_rewrite(rewrites);
-                    FilterExpr::All
-                }
-                FilterExpr::Pred(p) => {
-                    if let Some(inv) = try_invert_pred_in_cfg(&p, cfg) {
-                        bump_rewrite(rewrites);
-                        optimize_single_pred(&inv, cfg, rewrites, out_len_bounds)
-                    } else {
-                        FilterExpr::Not(Box::new(FilterExpr::Pred(p)))
-                    }
-                }
-                FilterExpr::Not(inner_neg) => {
-                    bump_rewrite(rewrites);
-                    *inner_neg
-                }
-                other => FilterExpr::Not(Box::new(other)),
-            }
+            finalize_negated_opt_expr(opt_and, cfg, rewrites, out_len_bounds)
         }
         FilterExpr::Pred(p) => {
             if let Some(inv) = try_invert_pred_in_cfg(p, cfg) {
@@ -319,29 +349,7 @@ fn optimize_not(
         other => {
             let mut inner_bounds = None;
             let opt_inner = optimize_node(other, cfg, rewrites, &mut inner_bounds);
-            match opt_inner {
-                FilterExpr::All => {
-                    bump_rewrite(rewrites);
-                    FilterExpr::Empty
-                }
-                FilterExpr::Empty => {
-                    bump_rewrite(rewrites);
-                    FilterExpr::All
-                }
-                FilterExpr::Not(double_inner) => {
-                    bump_rewrite(rewrites);
-                    *double_inner
-                }
-                FilterExpr::Pred(p) => {
-                    if let Some(inv) = try_invert_pred_in_cfg(&p, cfg) {
-                        bump_rewrite(rewrites);
-                        optimize_single_pred(&inv, cfg, rewrites, out_len_bounds)
-                    } else {
-                        FilterExpr::Not(Box::new(FilterExpr::Pred(p)))
-                    }
-                }
-                kept => FilterExpr::Not(Box::new(kept)),
-            }
+            finalize_negated_opt_expr(opt_inner, cfg, rewrites, out_len_bounds)
         }
     }
 }

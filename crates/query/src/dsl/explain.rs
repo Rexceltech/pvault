@@ -455,9 +455,23 @@ fn expr_contradicts_p3d_chain_universe(expr: &FilterExpr) -> bool {
                 | FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
         ),
         FilterExpr::And(children) => children.iter().any(expr_contradicts_p3d_chain_universe),
-        FilterExpr::Chain(inner) | FilterExpr::Protein(inner) => {
-            expr_contradicts_p3d_chain_universe(inner)
-        }
+        FilterExpr::Chain(inner) => expr_contradicts_p3d_chain_universe(inner),
+        FilterExpr::Protein(inner) => expr_contradicts_protein_scope(inner),
+        _ => false,
+    }
+}
+
+/// Static contradiction check inside `FilterExpr::Protein(inner)` (`INV-P3D-PROTEIN-AUTHORITY-6`):
+/// `protein(NOT (has_3d = true))` / `protein(NOT (chain(ALL)))` evaluates to `linked_scope \ protein_owned_scope`
+/// (non-empty on `DomainSlice`-only chains) and must NOT be classified as statically empty.
+fn expr_contradicts_protein_scope(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Empty
+        | FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble)) => true,
+        FilterExpr::Not(inner) => matches!(inner.as_ref(), FilterExpr::All),
+        FilterExpr::And(children) => children.iter().any(expr_contradicts_protein_scope),
+        FilterExpr::Chain(inner) => expr_contradicts_p3d_chain_universe(inner),
+        FilterExpr::Protein(inner) => expr_contradicts_protein_scope(inner),
         _ => false,
     }
 }
@@ -720,6 +734,50 @@ fn build_fused_and_explain<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     }
 }
 
+/// Maps a [`pvault_core::biophysics::BiophysicsMetric`] to its canonical re-parseable lowercase
+/// DSL field name (`INV-DSL-SYNTAX-STRICT-AND-EXPLAIN-9`).
+#[inline]
+const fn biophysics_metric_dsl_name(
+    metric: pvault_core::biophysics::BiophysicsMetric,
+) -> &'static str {
+    use pvault_core::biophysics::BiophysicsMetric as Bm;
+    match metric {
+        Bm::IsoelectricPoint => "pi",
+        Bm::NetChargePh74 => "charge",
+        Bm::Gravy => "gravy",
+        Bm::CysCount => "cys",
+        Bm::CysPct => "cys_pct",
+        Bm::AromaticPct => "aromatic_pct",
+        Bm::TrpTyrCount => "trp_tyr",
+        Bm::ShannonEntropyBits => "seq_entropy",
+        Bm::MolecularWeightDa => "mw",
+        Bm::AliphaticIndex => "aliphatic_index",
+        Bm::ProCount => "pro",
+        Bm::ProPct => "pro_pct",
+        Bm::Uv280Extinction => "a280",
+        Bm::FractionChargedResidues => "fcr",
+        Bm::MaxHydropathyWindow19 => "max_hydro_19",
+        Bm::Topology => "topology",
+        Bm::LongestIdr => "longest_idr",
+    }
+}
+
+/// Maps a `(TerminusKind, TerminalMetricKind)` pair to its canonical re-parseable lowercase
+/// DSL field name prefix (`INV-DSL-SYNTAX-STRICT-AND-EXPLAIN-9`).
+#[inline]
+const fn terminal_biophys_dsl_name(
+    terminus: pvault_core::biophysics::TerminusKind,
+    metric: pvault_core::biophysics::TerminalMetricKind,
+) -> &'static str {
+    use pvault_core::biophysics::{TerminalMetricKind as Tmk, TerminusKind as Tk};
+    match (terminus, metric) {
+        (Tk::NTerm, Tmk::Gravy) => "n_term_gravy",
+        (Tk::CTerm, Tmk::Gravy) => "c_term_gravy",
+        (Tk::NTerm, Tmk::NetChargePh74) => "n_term_charge",
+        (Tk::CTerm, Tmk::NetChargePh74) => "c_term_charge",
+    }
+}
+
 fn collect_explain_biophys_1d_preds(
     plan: &FusedAndPlan<'_>,
     stats: &pvault_core::column_stats::VaultColumnStats,
@@ -728,7 +786,7 @@ fn collect_explain_biophys_1d_preds(
         .compiled_exact_biophys
         .iter()
         .map(|cp| ExplainBiophysPredDto {
-            metric: format!("{:?}", cp.metric()),
+            metric: biophysics_metric_dsl_name(cp.metric()).to_owned(),
             est_survival_permille: cp.est_survival_permille(Some(stats)),
             active_quantized_bins: cp.active_quantized_bins(),
             needs_seq_len: cp.needs_seq_len(),
@@ -810,7 +868,7 @@ fn append_residual_pass3a_preds(
             OverflowPredKind::Biophys { metric, pred, .. } => {
                 out.push(format!(
                     "{tag}({})",
-                    format_numeric_pred(&format!("{metric:?}"), pred)
+                    format_numeric_pred(biophysics_metric_dsl_name(*metric), pred)
                 ));
             }
             OverflowPredKind::TmHelices(np) if plan.vault_caps.has_pvovf1 => {
@@ -844,7 +902,11 @@ fn append_residual_pass3a_preds(
     }
     for tp in &plan.terminal_biophys_preds {
         out.push(format_polarized_numeric_pred(
-            &format!("{:?}({})", tp.metric, tp.window_len),
+            &format!(
+                "{}({})",
+                terminal_biophys_dsl_name(tp.terminus, tp.metric),
+                tp.window_len
+            ),
             &tp.bounds,
             tp.polarity,
         ));
@@ -1245,7 +1307,7 @@ fn format_field_pred(pred: &FieldPredicate) -> String {
             format!("constellation {op} '{raw}'")
         }
         FieldPredicate::Biophysics1d { metric, pred } => {
-            format_numeric_pred(&format!("{metric:?}"), pred)
+            format_numeric_pred(biophysics_metric_dsl_name(*metric), pred)
         }
         FieldPredicate::TmHelices(np) => format_numeric_pred("tm_helices", np),
         FieldPredicate::HasSignalPeptide(b) => format!("has_signal_peptide = {b}"),
@@ -1254,7 +1316,11 @@ fn format_field_pred(pred: &FieldPredicate) -> String {
         FieldPredicate::HasIntactNTerm(b) => format!("has_intact_n_term = {b}"),
         FieldPredicate::HasIntactCTerm(b) => format!("has_intact_c_term = {b}"),
         FieldPredicate::TerminalBiophysics(tp) => format_polarized_numeric_pred(
-            &format!("{:?}({})", tp.metric, tp.window_len),
+            &format!(
+                "{}({})",
+                terminal_biophys_dsl_name(tp.terminus, tp.metric),
+                tp.window_len
+            ),
             &tp.bounds,
             tp.polarity,
         ),
@@ -1604,6 +1670,101 @@ mod tests {
         )?;
         assert!(matches!(out_union, QueryStatementOutcome::Vaults(_)));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_explain_canonical_lowercase_biophys_and_p3d_protein_contradiction() -> anyhow::Result<()>
+    {
+        let (tmp, reader) = create_small_test_vault("pvault_explain_canonical")?;
+        let p3d = build_tiny_test_p3d(tmp.path())?;
+        let svc = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+
+        let spec = MetadataFilterSpec::parse_where(Some(
+            "gravy < 0.0 AND pi >= 5.0 AND charge <= 2.0 AND mw >= 1000 AND a280 >= 0.5 AND fcr <= 0.4 AND max_hydro_19 <= 1.6 AND n_term_gravy(20) >= 0.1 AND c_term_charge(16) <= 1.0",
+        ))?;
+        let plan = svc.explain_filter_metadata(&spec, Some("test"), None);
+        let fused = plan.fused_and.as_ref().expect("fused_and");
+        let all_rendered: Vec<&str> = fused
+            .passes
+            .pass2_3a_biophys_1d
+            .iter()
+            .map(|p| p.metric.as_str())
+            .chain(
+                fused
+                    .passes
+                    .pass3a_motifs_and_terminal
+                    .iter()
+                    .map(String::as_str),
+            )
+            .collect();
+        let joined = all_rendered.join(" | ");
+        for expected in [
+            "gravy",
+            "pi",
+            "charge",
+            "mw",
+            "a280",
+            "fcr",
+            "max_hydro_19",
+            "n_term_gravy(20)",
+            "c_term_charge(16)",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "EXPLAIN missing canonical lowercase token `{expected}`: {joined}"
+            );
+        }
+        for forbidden in [
+            "IsoelectricPoint",
+            "NetChargePh74",
+            "MolecularWeightDa",
+            "A280Extinction",
+            "FractionCharged",
+            "MaxHydropathy19",
+            "Gravy(",
+            "NetCharge(",
+        ] {
+            assert!(
+                !joined.contains(forbidden),
+                "EXPLAIN leaked Rust Debug token `{forbidden}`: {joined}"
+            );
+        }
+
+        // Static contradiction parity on FROM structures: `protein(NOT (has_3d = true))` and
+        // `protein(NOT (chain(ALL)))` may match DomainSlice-only chains -> never short-circuited empty.
+        for non_empty_q in ["protein(NOT (has_3d = true))", "protein(NOT (chain(ALL)))"] {
+            let stmt =
+                crate::dsl::QueryStatement::parse(&format!("FROM structures WHERE {non_empty_q}"))?;
+            let p3d_plan = build_p3d_chain_explain_plan(
+                &p3d,
+                &MetadataFilterSpec::new(stmt.where_expr),
+                Some(non_empty_q),
+            );
+            assert!(
+                !p3d_plan.short_circuited_empty,
+                "`{non_empty_q}` must not be statically marked empty"
+            );
+            assert_eq!(
+                p3d_plan.top_level_strategy,
+                ExplainTopLevelStrategy::P3dChainUniverse
+            );
+        }
+
+        for empty_q in ["protein(has_3d = false)", "NOT (has_3d = true)"] {
+            let stmt =
+                crate::dsl::QueryStatement::parse(&format!("FROM structures WHERE {empty_q}"))?;
+            let p3d_plan = build_p3d_chain_explain_plan(
+                &p3d,
+                &MetadataFilterSpec::new(stmt.where_expr),
+                Some(empty_q),
+            );
+            assert!(
+                p3d_plan.short_circuited_empty,
+                "`{empty_q}` should be statically marked empty"
+            );
+            assert_eq!(p3d_plan.top_level_strategy, ExplainTopLevelStrategy::Empty);
+        }
         Ok(())
     }
 }

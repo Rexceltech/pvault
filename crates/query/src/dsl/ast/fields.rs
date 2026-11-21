@@ -479,7 +479,7 @@ impl fmt::Display for CanonicalFilterField {
 }
 
 /// Validated exact string literal guaranteed to contain no unclassified `*` or `%` wildcards
-/// (or validated trailing `.*`/`.-` hierarchy wildcards exclusively for `CanonicalFilterField::Ec`),
+/// (or validated trailing `.*` hierarchy wildcards exclusively for `CanonicalFilterField::Ec`),
 /// constructible only through wildcard-classification constructors (`INV-DSL-INSET-CLASSIFY-6`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExactLiteral(String);
@@ -497,7 +497,7 @@ impl ExactLiteral {
     }
 
     /// Constructs an [`ExactLiteral`] for `CanonicalFilterField::Ec` iff `raw` contains no `%`
-    /// and any `*` is strictly a valid trailing `.*` / `.-` hierarchy wildcard (e.g. `"2.*.*"`).
+    /// and any `*` is strictly a valid trailing `.*` hierarchy wildcard (e.g. `"2.*.*"`).
     #[inline]
     #[must_use]
     pub fn try_new_ec(raw: String) -> Option<Self> {
@@ -545,7 +545,9 @@ impl fmt::Display for ExactLiteral {
     }
 }
 
-/// Validates whether `raw` is a trailing EC hierarchy wildcard (e.g. `"2.*.*"`, `"2.4.-"`).
+/// Validates whether `raw` is a trailing EC hierarchy wildcard (e.g. `"2.*.*"`, `"2.4.*"`).
+/// Literal `UniProt` partial EC codes with `'-'` (e.g. `"2.4.1.-"`) are NOT wildcards
+/// (`INV-DSL-SYNTAX-STRICT-AND-EXPLAIN-9`).
 #[must_use]
 pub fn is_valid_trailing_ec_wildcard_str(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -560,7 +562,7 @@ pub fn is_valid_trailing_ec_wildcard_str(raw: &str) -> bool {
     };
     let mut cur = clean;
     let mut stripped = false;
-    while let Some(stem) = cur.strip_suffix(".*").or_else(|| cur.strip_suffix(".-")) {
+    while let Some(stem) = cur.strip_suffix(".*") {
         cur = stem;
         stripped = true;
     }

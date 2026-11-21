@@ -98,7 +98,11 @@ fn test_joint_uniprot_ingest_ec_location_and_provenance_end_to_end() {
         ("ec = 2.4.1.15", &[0]),
         ("ec ^= '2.4.'", &[0]),
         ("ec = 2.4.*", &[0]),
-        ("ec = '2.4.1.-'", &[0]),
+        ("ec = '2.4.1.*'", &[0]),
+        ("ec ^= '2.4.1.'", &[0]),
+        // Literal EC `'-'` (e.g. `2.4.1.-`) is NOT a wildcard: must not match `2.4.1.15`
+        ("ec = '2.4.1.-'", &[]),
+        ("ec ^= '2.4.1.-'", &[]),
         ("location = 'Cytoplasm'", &[0]),
         ("location = 'Cell membrane'", &[1]),
         ("location = 'Nucleus'", &[0, 1]),
@@ -1844,4 +1848,78 @@ fn test_wave3_max_hydro_tenths_vxx_independence_and_fmn2_pro_pct_parity() {
         );
         assert_eq!(t304.len(), 1, "{label}: expected HYD304 >= 1.60");
     }
+}
+
+#[test]
+fn test_accession_stem_isolation_and_literal_ec_dash_monotonicity() {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+    use crate::reader::VaultReader;
+    use pvault_core::types::TopologyMode;
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::writer::VaultWriter;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vault_path = tmp.path().join("acc_ec_exact.pvault");
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID TestFam\n",
+        "#=GF AC PF90100.1\n",
+        "#=GS sp|Q9Z0V6|PRDX3_RAT/219-254 DE Peroxiredoxin slice A EC=2.4.1.- TaxID=10116\n",
+        "#=GS sp|Q9Z0V6|PRDX3_RAT/50-120 DE Peroxiredoxin slice B EC=2.4.1.15 TaxID=10116\n",
+        "#=GS sp|Q9Z0V6|PRDX3_RAT DE Peroxiredoxin full EC=2.4.1.-1 TaxID=10116\n",
+        "sp|Q9Z0V6|PRDX3_RAT/219-254 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRS\n",
+        "sp|Q9Z0V6|PRDX3_RAT/50-120  ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRA\n",
+        "sp|Q9Z0V6|PRDX3_RAT         ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRC\n",
+        "//\n",
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+    writer.finish(&vault_path).unwrap();
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
+    let env = ReaderOnlyDslEnv(reader);
+    let eval = |q: &str| -> Vec<u32> {
+        let expr = FilterExpr::parse(q).unwrap();
+        DslEval::new(&env, crate::dsl::eval::EvalContext::quantized())
+            .evaluate_filter_expr(&expr)
+            .unwrap()
+            .iter()
+            .collect()
+    };
+
+    // 1. Accession stem vs explicit domain-slice / pipe-qualified isolation (`INV-DSL-ACCESSION-STEM-EXACT-8`)
+    assert_eq!(eval("accession = 'Q9Z0V6'"), vec![0, 1, 2]);
+    assert_eq!(eval("accession = 'PRDX3_RAT'"), vec![0, 1, 2]);
+    assert_eq!(eval("accession = 'sp|Q9Z0V6|PRDX3_RAT/219-254'"), vec![0]);
+    assert_eq!(eval("accession = 'sp|Q9Z0V6|PRDX3_RAT/50-120'"), vec![1]);
+    assert_eq!(eval("accession = 'sp|Q9Z0V6|PRDX3_RAT'"), vec![2]);
+    assert!(eval("accession = 'sp|Q9Z0V6|PRDX3_RAT/1-5'").is_empty());
+    assert!(
+        eval(
+            "accession = 'sp|Q9Z0V6|PRDX3_RAT/219-254' AND accession = 'sp|Q9Z0V6|PRDX3_RAT/50-120'"
+        )
+        .is_empty()
+    );
+
+    // 2. Literal EC `'-'` exact & prefix monotonicity (`INV-DSL-SYNTAX-STRICT-AND-EXPLAIN-9`)
+    let ec_eq = eval("ec = '2.4.1.-'");
+    let ec_pref = eval("ec ^= '2.4.1.-'");
+    let ec_sub = eval("ec ~= '2.4.1.-'");
+    assert_eq!(ec_eq, vec![0]);
+    assert_eq!(ec_pref, vec![0, 2]);
+    assert_eq!(ec_sub, vec![0, 2]);
+    assert!(
+        !ec_eq.contains(&1),
+        "`ec = '2.4.1.-'` must never match 2.4.1.15"
+    );
+    assert!(
+        !ec_pref.contains(&1),
+        "`ec ^= '2.4.1.-'` must never match 2.4.1.15"
+    );
+    assert_eq!(eval("ec = '2.4.1.*'"), vec![0, 1, 2]);
+    assert_eq!(eval("ec ^= '2.4.1.'"), vec![0, 1, 2]);
 }

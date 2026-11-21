@@ -1194,22 +1194,24 @@ impl CompiledBiophysPredicate {
         }
     }
 
-    /// Dequantizes a raw `u8` byte bin `idx` (`0..=255`) for `metric` into its exact `f32` value.
+    /// Dequantizes a raw `u8` byte bin `idx` (`0..=255`) for `metric` into its exact `f32` value
+    /// using integer-numerator division matching `BiophysicsSummaryDto::from_raw_seq_biophys_quantized`
+    /// bit-for-bit (`INV-DSL-F32-EXACT-ORDER-4`).
     #[inline]
     #[must_use]
     pub fn dequantize_byte_idx(metric: BiophysicsMetric, idx: u8) -> f32 {
         match metric {
-            BiophysicsMetric::IsoelectricPoint => 2.0 + 0.05 * f32::from(idx),
+            BiophysicsMetric::IsoelectricPoint => f32::from(200u16 + 5u16 * u16::from(idx)) / 100.0,
             BiophysicsMetric::Gravy | BiophysicsMetric::MaxHydropathyWindow19 => {
                 let q = i16::from(idx) - 128;
-                0.04 * f32::from(q)
+                f32::from(q * 40) / 1000.0
             }
             BiophysicsMetric::NetChargePh74 => {
                 let q = i16::from(idx) - 128;
                 0.5 * f32::from(q)
             }
             BiophysicsMetric::ShannonEntropyBits | BiophysicsMetric::Uv280Extinction => {
-                0.02 * f32::from(idx)
+                f32::from(u16::from(idx) * 20) / 1000.0
             }
             BiophysicsMetric::AliphaticIndex => 2.0 * f32::from(idx),
             BiophysicsMetric::CysCount
@@ -1220,7 +1222,7 @@ impl CompiledBiophysPredicate {
             BiophysicsMetric::CysPct | BiophysicsMetric::ProPct | BiophysicsMetric::AromaticPct => {
                 0.5 * f32::from(idx)
             }
-            BiophysicsMetric::FractionChargedResidues => 0.005 * f32::from(idx),
+            BiophysicsMetric::FractionChargedResidues => f32::from(u16::from(idx) * 5) / 1000.0,
             BiophysicsMetric::MolecularWeightDa => 0.0,
         }
     }

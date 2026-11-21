@@ -811,10 +811,75 @@ fn push_mmcif_atom_row<'a>(
 }
 
 #[inline]
+fn apply_mmcif_entity_src_kv(key: &str, val: &str, meta: &mut ExtractedStructureMeta) -> bool {
+    match key {
+        "_entity_src_nat.entity_id" => {
+            if meta.pending_scalar_src_nat.entity_id.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_src_nat.entity_id);
+            }
+        }
+        "_entity_src_nat.gene_src_gene" | "_entity_src_nat.pdbx_gene_src_gene" => {
+            if meta.pending_scalar_src_nat.gene_name.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_src_nat.gene_name);
+            }
+        }
+        "_entity_src_gen.entity_id" => {
+            if meta.pending_scalar_src_gen.entity_id.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_src_gen.entity_id);
+            }
+        }
+        "_entity_src_gen.pdbx_gene_src_gene" => {
+            if meta.pending_scalar_src_gen.gene_name.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_src_gen.gene_name);
+            }
+        }
+        "_entity_src_nat.pdbx_ncbi_taxonomy_id" => {
+            let parsed = val.parse::<u32>().ok().and_then(TaxId::new);
+            if meta.pending_scalar_src_nat.tax_id.is_none() {
+                meta.pending_scalar_src_nat.tax_id = parsed;
+            }
+            if meta.tax_id.is_none() {
+                meta.tax_id = parsed;
+            }
+        }
+        "_entity_src_gen.pdbx_gene_src_ncbi_taxonomy_id" => {
+            let parsed = val.parse::<u32>().ok().and_then(TaxId::new);
+            if meta.pending_scalar_src_gen.tax_id.is_none() {
+                meta.pending_scalar_src_gen.tax_id = parsed;
+            }
+            if meta.tax_id.is_none() {
+                meta.tax_id = parsed;
+            }
+        }
+        "_entity_src_nat.pdbx_organism_scientific" => {
+            if meta.pending_scalar_src_nat.organism_scientific.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_src_nat.organism_scientific);
+            }
+            if meta.organism_scientific.is_empty() {
+                val.clone_into(&mut meta.organism_scientific);
+            }
+        }
+        "_entity_src_gen.pdbx_gene_src_scientific_name" => {
+            if meta.pending_scalar_src_gen.organism_scientific.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_src_gen.organism_scientific);
+            }
+            if meta.organism_scientific.is_empty() {
+                val.clone_into(&mut meta.organism_scientific);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[inline]
 fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructureMeta) {
     let Some(val) = clean_mmcif_val(raw_val) else {
         return;
     };
+    if apply_mmcif_entity_src_kv(key, val, meta) {
+        return;
+    }
     match key {
         "_entry.id" => val.clone_into(&mut meta.entry_id),
         "_database_2.database_id" if val.eq_ignore_ascii_case("AlphaFoldDB") => {
@@ -836,26 +901,14 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
         "_ma_target_ref_db_details.db_code" | "_struct_ref.db_code" if meta.db_code.is_empty() => {
             val.clone_into(&mut meta.db_code);
         }
-        "_ma_target_ref_db_details.gene_name"
-        | "_entity_src_nat.gene_src_gene"
-        | "_entity_src_nat.pdbx_gene_src_gene"
-        | "_entity_src_gen.pdbx_gene_src_gene"
-            if meta.gene_name.is_empty() =>
-        {
+        "_ma_target_ref_db_details.gene_name" if meta.gene_name.is_empty() => {
             val.clone_into(&mut meta.gene_name);
+            meta.scalar_gene_from_ma = true;
         }
-        "_ma_target_ref_db_details.ncbi_taxonomy_id"
-        | "_entity_src_nat.pdbx_ncbi_taxonomy_id"
-        | "_entity_src_gen.pdbx_gene_src_ncbi_taxonomy_id"
-            if meta.tax_id.is_none() =>
-        {
+        "_ma_target_ref_db_details.ncbi_taxonomy_id" if meta.tax_id.is_none() => {
             meta.tax_id = val.parse::<u32>().ok().and_then(TaxId::new);
         }
-        "_ma_target_ref_db_details.organism_scientific"
-        | "_entity_src_nat.pdbx_organism_scientific"
-        | "_entity_src_gen.pdbx_gene_src_scientific_name"
-            if meta.organism_scientific.is_empty() =>
-        {
+        "_ma_target_ref_db_details.organism_scientific" if meta.organism_scientific.is_empty() => {
             val.clone_into(&mut meta.organism_scientific);
         }
         "_ma_target_ref_db_details.seq_db_align_begin"
@@ -1846,6 +1899,8 @@ pub fn parse_mmcif_bytes(
         let _ = std::str::from_utf8(raw_bytes)
             .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
     }
+
+    meta.finalize_scalar_entity_sources();
 
     Ok(group_builders_into_chains(
         builders,
