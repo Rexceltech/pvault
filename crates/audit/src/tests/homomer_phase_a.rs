@@ -596,7 +596,8 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
             partition: &partition,
             per_chain_hits: &empty_hits,
         },
-        &primary_clusters,
+        &primary_clusters.clusters,
+        &primary_clusters.exact_member_anchors,
         None,
         &[],
     );
@@ -610,7 +611,8 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
     let core_in = crate::AuditCoreInput {
         parsed_chains: &parsed.chains,
         chain_modes: &[],
-        primary_clusters: &primary_clusters,
+        primary_clusters: &primary_clusters.clusters,
+        exact_member_anchors: &primary_clusters.exact_member_anchors,
         primary_bundles: &[],
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr::default(),
         paired_msa: None,
@@ -816,7 +818,8 @@ fn eval_test_spines(
             partition: &partition,
             per_chain_hits: &empty_hits,
         },
-        &primary_clusters,
+        &primary_clusters.clusters,
+        &primary_clusters.exact_member_anchors,
         None,
         &[],
     );

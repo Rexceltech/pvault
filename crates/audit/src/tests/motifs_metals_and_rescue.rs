@@ -510,12 +510,24 @@ fn wave5_compartment_proteases_1d_hx3h_pruning_and_radical_sam_fes() {
         "1D sequence-only HxxxH must be pruned without 3D 3-ligand corroboration: {:?}",
         m_cyto.cofactors
     );
+    // INV-D1-COFACTOR-SEA-5: degenerate 1D Radical SAM regex is retained in the Query DSL catalog
+    // (`scan_sequence_motifs`) but excluded from automatic construct-audit cofactor emission without
+    // authoritative UniProt CC / 3D holo-ligand corroboration.
+    let raw_catalog = pvault_query::prosite::scan_sequence_motifs(
+        pvault_core::types::PolypeptideSlice::full_length(&nifb_like),
+        None,
+        false,
+    );
     assert!(
-        m_cyto
+        raw_catalog.iter().any(|m| m.id == "radical_sam_cxxxcyyc"),
+        "Radical SAM CxxxCxxC must remain available in Query DSL catalog: {raw_catalog:?}"
+    );
+    assert!(
+        !m_cyto
             .cofactors
             .iter()
             .any(|h| h.label.to_ascii_lowercase().contains("radical sam")),
-        "Radical SAM CxxxCxxC must be detected in 1D: {:?}",
+        "INV-D1-COFACTOR-SEA-5: uncorroborated 1D radical_sam_cxxxcyyc must not auto-emit audit cofactor: {:?}",
         m_cyto.cofactors
     );
 }
@@ -1340,6 +1352,7 @@ fn batch5b_structured_liability_motif_crop_and_protease_span() {
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
+            pdom_sea_spans: &[cspan(1, 21)],
         },
     );
     assert!(
@@ -1643,7 +1656,7 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
     }));
 }
 
-fn build_deep_clade_w12_test_service(
+pub(super) fn build_deep_clade_w12_test_service(
     centroid_col11_aa: u8,
 ) -> (tempfile::TempDir, VaultService<LocalMmapStorage>, Vec<u8>) {
     use pvault_core::types::TopologyMode;
@@ -1710,10 +1723,9 @@ fn test_wave_a1_unanchored_single_query_delta_e_scoping_and_impossible_site_pari
     q_wt.include_epistasis = true;
     let rep_wt = svc.audit_construct(&q_wt).expect("unanchored wt");
     if let Some(fit) = &rep_wt.chains[0].construct_fitness {
-        assert_ne!(
-            fit.effect_class,
-            pvault_core::epistasis::MutationalEffectClass::Destabilizing,
-            "Unanchored WT query without impossible site must never classify Destabilizing: {fit:?}"
+        assert_eq!(
+            fit.effect_class, None,
+            "Unanchored WT query without impossible site must omit effect_class (None): {fit:?}"
         );
     }
 
@@ -1731,7 +1743,7 @@ fn test_wave_a1_unanchored_single_query_delta_e_scoping_and_impossible_site_pari
         .expect("construct_fitness");
     assert_eq!(
         fit_imp.effect_class,
-        pvault_core::epistasis::MutationalEffectClass::Destabilizing,
+        Some(pvault_core::epistasis::MutationalEffectClass::Destabilizing),
         "Unanchored query violating W12->D with H<=1, occ>=0.8, Neff>=50, Δh<=-5 must classify Destabilizing: {fit_imp:?}"
     );
     assert!(
@@ -1763,7 +1775,7 @@ fn test_wave_a1_unanchored_impossible_site_promotes_x_centroid_neutral_delta_e()
         .expect("construct_fitness_x");
     assert_eq!(
         fit_imp_x.effect_class,
-        pvault_core::epistasis::MutationalEffectClass::Destabilizing,
+        Some(pvault_core::epistasis::MutationalEffectClass::Destabilizing),
         "Unanchored impossible site must promote effect_class to Destabilizing even when centroid[col]==X yields total_delta_e==0: {fit_imp_x:?}"
     );
 }

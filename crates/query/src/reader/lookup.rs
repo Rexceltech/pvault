@@ -625,6 +625,34 @@ pub trait VaultLookupExt<S: VaultStorage> {
 
     fn lookup_sequences(&self, query: LookupQuery<'_>)
     -> anyhow::Result<Vec<SequenceLookupRecord>>;
+
+    /// Stage 1a (`INV-D1-EXACT-ANCHOR-4`): Pass-1 zero-DP exact centroid probe in Section 3
+    /// `CentroidArena` via compact syncmer run headers (`INV-SYNCMER-COMPACT-RUN-HDR`) and
+    /// bounded fallback (`INV-SEARCH-BOUNDED-SCAN-1`), honoring `candidate_seqs` inline.
+    fn find_exact_centroid_seq_id(
+        &self,
+        residues: &[Residue],
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Option<(ClusterId, SeqId)>;
+
+    /// Stage 1b (`INV-D1-EXACT-ANCHOR-4`): Bounded compact-vault (`num_clusters <= 512_000` and
+    /// Section 6 `BiophysIndex` present) zone-pruned exact non-centroid member lookup over Range A
+    /// multi-member clusters (`0..num_multi_clusters`), returning `None` in $O(1)$ on large vaults.
+    fn find_exact_member_in_compact_vault(
+        &self,
+        residues: &[Residue],
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Option<(ClusterId, SeqId)>;
+
+    /// Stage 2 (`INV-D1-EXACT-ANCHOR-4`): Post-search cluster-local exact member lookup over
+    /// candidate clusters using `ExactBiophysSignature` + `SoaBiophysView` pruning before
+    /// `decode_sequence`, honoring `candidate_seqs` inline.
+    fn find_exact_member_in_clusters(
+        &self,
+        cluster_ids: &[ClusterId],
+        residues: &[Residue],
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Option<(ClusterId, SeqId)>;
 }
 
 impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
@@ -805,6 +833,105 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
             )?);
         }
         Ok(out)
+    }
+
+    fn find_exact_centroid_seq_id(
+        &self,
+        residues: &[Residue],
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Option<(ClusterId, SeqId)> {
+        let target_len = u16::try_from(residues.len()).ok()?;
+        if target_len == 0 {
+            return None;
+        }
+        let view = self.index_view();
+        let mut matched_ids = Vec::with_capacity(1);
+        collect_exact_centroid_matches(
+            &view,
+            residues,
+            target_len,
+            1,
+            candidate_seqs,
+            &mut matched_ids,
+        );
+        let sid = matched_ids.into_iter().next()?;
+        let cid = view.cluster_id_for_seq(sid)?;
+        Some((cid, sid))
+    }
+
+    fn find_exact_member_in_compact_vault(
+        &self,
+        residues: &[Residue],
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Option<(ClusterId, SeqId)> {
+        const COMPACT_VAULT_MAX_CLUSTERS: usize = 512_000;
+        const COMPACT_VAULT_MAX_SEQS: u32 = 2_000_000;
+        let target_len = u16::try_from(residues.len()).ok()?;
+        if target_len == 0 {
+            return None;
+        }
+        let view = self.index_view();
+        if view.num_clusters() > COMPACT_VAULT_MAX_CLUSTERS
+            || self.metadata().num_seqs() > COMPACT_VAULT_MAX_SEQS
+        {
+            return None;
+        }
+        let soa = view.soa_biophys()?;
+        let curated_sp = self.has_curated_signal_peptide();
+        let sig = ExactBiophysSignature::from_residues(residues, target_len);
+        let spec = ExactMemberScanSpec {
+            sig: &sig,
+            soa: Some(&soa),
+            curated_sp,
+            residues,
+            target_len,
+            candidate_seqs,
+            skip_centroid: true,
+        };
+        let num_multi = view.num_multi_clusters();
+        for c_idx in 0..num_multi {
+            let cid = u32::try_from(c_idx).ok().and_then(ClusterId::new)?;
+            if let Some(sid) = scan_cluster_for_exact_member(self, &view, cid, &spec) {
+                return Some((cid, sid));
+            }
+        }
+        None
+    }
+
+    fn find_exact_member_in_clusters(
+        &self,
+        cluster_ids: &[ClusterId],
+        residues: &[Residue],
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Option<(ClusterId, SeqId)> {
+        let target_len = u16::try_from(residues.len()).ok()?;
+        if target_len == 0 || cluster_ids.is_empty() {
+            return None;
+        }
+        let view = self.index_view();
+        let soa = view.soa_biophys();
+        let curated_sp = self.has_curated_signal_peptide();
+        let sig = ExactBiophysSignature::from_residues(residues, target_len);
+        let spec = ExactMemberScanSpec {
+            sig: &sig,
+            soa: soa.as_ref(),
+            curated_sp,
+            residues,
+            target_len,
+            candidate_seqs,
+            skip_centroid: false,
+        };
+        let mut seen: Vec<ClusterId> = Vec::with_capacity(cluster_ids.len());
+        for &cid in cluster_ids {
+            if seen.contains(&cid) {
+                continue;
+            }
+            seen.push(cid);
+            if let Some(sid) = scan_cluster_for_exact_member(self, &view, cid, &spec) {
+                return Some((cid, sid));
+            }
+        }
+        None
     }
 }
 
@@ -1035,6 +1162,7 @@ fn check_exact_centroid_candidate(
     target_len: u16,
     aa_bytes: usize,
     packed_target: &[u8],
+    candidate_seqs: Option<&RoaringBitmap>,
 ) -> Option<SeqId> {
     if view.cluster_centroid_len(cid) == Some(target_len)
         && let Some(off) = view.canonical_seq_offset(cid)
@@ -1043,9 +1171,179 @@ fn check_exact_centroid_candidate(
         && let range = view.cluster_seq_id_range(cid)
         && !range.is_empty()
     {
-        SeqId::new(range.start)
+        let sid = SeqId::new(range.start)?;
+        candidate_seqs
+            .is_none_or(|bm| bm.contains(sid.get()))
+            .then_some(sid)
     } else {
         None
+    }
+}
+
+struct ExactMemberScanSpec<'a> {
+    sig: &'a ExactBiophysSignature,
+    soa: Option<&'a SoaBiophysView<'a>>,
+    curated_sp: bool,
+    residues: &'a [Residue],
+    target_len: u16,
+    candidate_seqs: Option<&'a RoaringBitmap>,
+    skip_centroid: bool,
+}
+
+fn check_exact_member_candidate<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    view: &PinnedIndexView<'_>,
+    cid: ClusterId,
+    first_seq_id: u32,
+    raw_id: u32,
+    spec: &ExactMemberScanSpec<'_>,
+) -> Option<SeqId> {
+    if let Some(soa_view) = spec.soa
+        && !spec
+            .sig
+            .matches_soa_member(soa_view, raw_id as usize, spec.curated_sp)
+    {
+        return None;
+    }
+    let sid = SeqId::new(raw_id)?;
+    let entry = view.seq_entry_in_cluster(cid, first_seq_id, sid)?;
+    if entry.seq_len != spec.target_len {
+        return None;
+    }
+    (reader.decode_sequence(sid).ok().as_deref() == Some(spec.residues)).then_some(sid)
+}
+
+fn scan_cluster_for_exact_member<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    view: &PinnedIndexView<'_>,
+    cid: ClusterId,
+    spec: &ExactMemberScanSpec<'_>,
+) -> Option<SeqId> {
+    let meta = view.cluster_meta(cid)?;
+    let seq_range = meta.seq_id_range();
+    if let Some(bm) = spec.candidate_seqs
+        && bm.range_cardinality(seq_range.clone()) == 0
+    {
+        return None;
+    }
+    let termini_zone = spec
+        .soa
+        .and_then(|s| s.cluster_termini_zone(cid.get() as usize));
+    if let Some(zone) = view.cluster_biophys_zone(cid)
+        && !spec.sig.zone_contains(&zone, termini_zone, spec.curated_sp)
+    {
+        return None;
+    }
+    let start_id = if spec.skip_centroid {
+        meta.first_seq_id.saturating_add(1)
+    } else {
+        seq_range.start
+    };
+    if let Some(bm) = spec.candidate_seqs {
+        for raw_id in bm.range(start_id..seq_range.end) {
+            if let Some(sid) =
+                check_exact_member_candidate(reader, view, cid, meta.first_seq_id, raw_id, spec)
+            {
+                return Some(sid);
+            }
+        }
+    } else {
+        for raw_id in start_id..seq_range.end {
+            if let Some(sid) =
+                check_exact_member_candidate(reader, view, cid, meta.first_seq_id, raw_id, spec)
+            {
+                return Some(sid);
+            }
+        }
+    }
+    None
+}
+
+struct ExactCentroidCheckCtx<'a> {
+    view: &'a PinnedIndexView<'a>,
+    target_len: u16,
+    aa_bytes: usize,
+    packed_target: &'a [u8],
+    candidate_seqs: Option<&'a RoaringBitmap>,
+    max_hits: usize,
+}
+
+impl ExactCentroidCheckCtx<'_> {
+    fn check_and_push(&self, c_idx: usize, matched_ids: &mut Vec<SeqId>) -> bool {
+        let Some(cid) = u32::try_from(c_idx).ok().and_then(ClusterId::new) else {
+            return matched_ids.len() >= self.max_hits;
+        };
+        if let Some(sid) = check_exact_centroid_candidate(
+            self.view,
+            cid,
+            self.target_len,
+            self.aa_bytes,
+            self.packed_target,
+            self.candidate_seqs,
+        ) {
+            matched_ids.push(sid);
+        }
+        matched_ids.len() >= self.max_hits
+    }
+}
+
+fn collect_exact_centroid_from_syncmer_buckets(
+    ctx: &ExactCentroidCheckCtx<'_>,
+    shards: &[RawSyncmerShardMeta],
+    mut primary: &[u16],
+    mut secondary: Option<&[u16]>,
+    mut tertiary: Option<&[u16]>,
+    matched_ids: &mut Vec<SeqId>,
+) {
+    while let Some((shard_id, count, payload_pos)) =
+        pvault_storage::syncmer_index::decode_syncmer_run_header(primary, 0)
+        && matched_ids.len() < ctx.max_hits
+    {
+        let frame_end = payload_pos.saturating_add(count);
+        if frame_end > primary.len() {
+            break;
+        }
+        let pri_local_ids = &primary[payload_pos..frame_end];
+        primary = &primary[frame_end..];
+
+        let Some(&shard_meta) = shards.get(shard_id as usize) else {
+            continue;
+        };
+        if ctx.target_len < shard_meta.min_centroid_len
+            || ctx.target_len > shard_meta.max_centroid_len
+        {
+            continue;
+        }
+        let sec_local_ids = match secondary.as_mut() {
+            Some(sec_words) => {
+                let Some(ids) = advance_postings_to_shard(sec_words, shard_id) else {
+                    continue;
+                };
+                Some(ids)
+            }
+            None => None,
+        };
+        let ter_local_ids = match tertiary.as_mut() {
+            Some(ter_words) => {
+                let Some(ids) = advance_postings_to_shard(ter_words, shard_id) else {
+                    continue;
+                };
+                Some(ids)
+            }
+            None => None,
+        };
+
+        let shard_base = (shard_id as usize) * SYNCMER_SHARD_CLUSTERS;
+        for &local_cid in pri_local_ids {
+            if sec_local_ids.is_some_and(|s| s.binary_search(&local_cid).is_err())
+                || ter_local_ids.is_some_and(|t| t.binary_search(&local_cid).is_err())
+            {
+                continue;
+            }
+            if ctx.check_and_push(shard_base + (local_cid as usize), matched_ids) {
+                break;
+            }
+        }
     }
 }
 
@@ -1054,100 +1352,59 @@ fn collect_exact_centroid_matches(
     residues: &[Residue],
     target_len: u16,
     max_hits: usize,
+    candidate_seqs: Option<&RoaringBitmap>,
     matched_ids: &mut Vec<SeqId>,
 ) {
-    let packed_target = pack_residues_5bit(residues);
-    let aa_bytes = packed_5bit_byte_len(target_len as usize);
-    let plan = CentroidExactScanPlan::build(view.syncmer_index(), residues);
+    use crate::reader::search::dp_refine::{NarrowedClusterScan, classify_cluster_scan_scope};
 
-    match plan {
+    let packed_target = pack_residues_5bit(residues);
+    let ctx = ExactCentroidCheckCtx {
+        view,
+        target_len,
+        aa_bytes: packed_5bit_byte_len(target_len as usize),
+        packed_target: &packed_target,
+        candidate_seqs,
+        max_hits,
+    };
+
+    match CentroidExactScanPlan::build(view.syncmer_index(), residues) {
         CentroidExactScanPlan::NoMatch => {}
         CentroidExactScanPlan::SyncmerBuckets {
             shards,
-            mut primary,
-            mut secondary,
-            mut tertiary,
+            primary,
+            secondary,
+            tertiary,
         } => {
-            while primary.len() >= 2 && matched_ids.len() < max_hits {
-                let shard_id = primary[0];
-                let count = (primary[1] as usize) + 1;
-                let frame_end = 2usize.saturating_add(count);
-                if frame_end > primary.len() {
-                    break;
-                }
-                let pri_local_ids = &primary[2..frame_end];
-                primary = &primary[frame_end..];
-
-                let Some(&shard_meta) = shards.get(shard_id as usize) else {
-                    continue;
-                };
-                if target_len < shard_meta.min_centroid_len
-                    || target_len > shard_meta.max_centroid_len
-                {
-                    continue;
-                }
-                let sec_local_ids = match secondary.as_mut() {
-                    Some(sec_words) => {
-                        let Some(ids) = advance_postings_to_shard(sec_words, shard_id) else {
-                            continue;
-                        };
-                        Some(ids)
-                    }
-                    None => None,
-                };
-                let ter_local_ids = match tertiary.as_mut() {
-                    Some(ter_words) => {
-                        let Some(ids) = advance_postings_to_shard(ter_words, shard_id) else {
-                            continue;
-                        };
-                        Some(ids)
-                    }
-                    None => None,
-                };
-
-                let shard_base = (shard_id as usize) * SYNCMER_SHARD_CLUSTERS;
-                for &local_cid in pri_local_ids {
-                    if sec_local_ids.is_some_and(|s| s.binary_search(&local_cid).is_err()) {
-                        continue;
-                    }
-                    if ter_local_ids.is_some_and(|t| t.binary_search(&local_cid).is_err()) {
-                        continue;
-                    }
-                    let c_idx = shard_base + (local_cid as usize);
-                    let Some(cid) = u32::try_from(c_idx).ok().and_then(ClusterId::new) else {
-                        continue;
-                    };
-                    if let Some(sid) = check_exact_centroid_candidate(
-                        view,
-                        cid,
-                        target_len,
-                        aa_bytes,
-                        &packed_target,
-                    ) {
-                        matched_ids.push(sid);
-                        if matched_ids.len() >= max_hits {
-                            break;
-                        }
-                    }
-                }
-            }
+            collect_exact_centroid_from_syncmer_buckets(
+                &ctx,
+                shards,
+                primary,
+                secondary,
+                tertiary,
+                matched_ids,
+            );
         }
-        CentroidExactScanPlan::FullClusterScan => {
-            let num_clusters = view.num_clusters();
-            for c_idx in 0..num_clusters {
-                let Some(cid) = u32::try_from(c_idx).ok().and_then(ClusterId::new) else {
-                    break;
-                };
-                if let Some(sid) =
-                    check_exact_centroid_candidate(view, cid, target_len, aa_bytes, &packed_target)
-                {
-                    matched_ids.push(sid);
-                    if matched_ids.len() >= max_hits {
+        CentroidExactScanPlan::FullClusterScan => match classify_cluster_scan_scope(
+            view,
+            candidate_seqs,
+            pvault_storage::syncmer_index::SYNCMER_SHORTLIST_GATE,
+        ) {
+            NarrowedClusterScan::SmallVaultFullScan => {
+                for c_idx in 0..view.num_clusters() {
+                    if ctx.check_and_push(c_idx, matched_ids) {
                         break;
                     }
                 }
             }
-        }
+            NarrowedClusterScan::NarrowedSubset(cids) => {
+                for c_idx in cids {
+                    if ctx.check_and_push(c_idx, matched_ids) {
+                        break;
+                    }
+                }
+            }
+            NarrowedClusterScan::UnboundedLargeVault => {}
+        },
     }
 }
 
@@ -1167,8 +1424,15 @@ fn lookup_by_exact_residues<S: VaultStorage>(
     let mut matched_ids: Vec<SeqId> = Vec::new();
 
     // Fast Pass 1: check exact centroid matches via SyncmerIndexView bucket intersection
-    // (or FullClusterScan for short queries < 12 aa / unindexed vaults) in Section 3 CentroidArena (0 I/O).
-    collect_exact_centroid_matches(&view, residues, target_len, max_hits, &mut matched_ids);
+    // (or bounded FullClusterScan for short queries < 12 aa / unindexed vaults) in Section 3 CentroidArena (0 I/O).
+    collect_exact_centroid_matches(
+        &view,
+        residues,
+        target_len,
+        max_hits,
+        None,
+        &mut matched_ids,
+    );
 
     // Pass 2: check homologous clusters for member matches, pruning via 16-byte ExactBiophysSignature
     // (RawClusterBiophysZone + SoaBiophysView) before touching DeltaArena.
@@ -1960,5 +2224,105 @@ mod tests {
             ColumnConstraint::parse_rule_list("0=C").is_err(),
             "0-based SDP column must be rejected"
         );
+    }
+
+    #[test]
+    fn exact_centroid_compact_syncmer_header_and_stage1b_member_and_candidate_filter()
+    -> anyhow::Result<()> {
+        use pvault_core::types::TopologyMode;
+        use pvault_ingest::stockholm::parse_stockholm_stream;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+        use std::io::Cursor;
+
+        // Cluster 0 (Range A multi-member): centroid + divergent non-centroid member (same length, >=60% id)
+        // Cluster 1 (Range B singleton): 1-member cluster with compact 1-word syncmer run header (count=1 <= 15)
+        // Cluster 2 (Range B singleton): duplicate sequence to Cluster 1 for inline candidate_seqs filter check
+        let sto = concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID FamA\n",
+            "#=GF AC PF90101.1\n",
+            "CENT_A MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ\n",
+            "MEMB_A MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGAGTAANLSGAEKAVQVKVKALPDAQFEVVHSLAKWKKQ\n",
+            "//\n",
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID FamB\n",
+            "#=GF AC PF90102.1\n",
+            "SING_B1 MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITKDEAEKLFNQDVDAAVRGIL\n",
+            "//\n",
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID FamC\n",
+            "#=GF AC PF90103.1\n",
+            "SING_B2 MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITKDEAEKLFNQDVDAAVRGIL\n",
+            "//\n",
+        );
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("wave_d1_exact_compact.pvault");
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let parse = |s: &str| -> Vec<Residue> {
+            s.bytes()
+                .map(|b| Residue::from_ascii(b).expect("valid aa"))
+                .collect()
+        };
+
+        // 1. Stage 1a exact centroid on Range A multi-member cluster (compact run header count=1)
+        let cent_a = parse(
+            "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ",
+        );
+        let (cid_a, sid_a) = reader
+            .find_exact_centroid_seq_id(&cent_a, None)
+            .expect("Range A centroid must match via compact syncmer run header");
+        assert_eq!(reader.metadata().get_accession(sid_a)?, "CENT_A");
+
+        // 2. Stage 1a exact centroid on Range B singleton cluster (compact run header count=2)
+        let sing_b = parse(
+            "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITKDEAEKLFNQDVDAAVRGIL",
+        );
+        let (_, sid_b1) = reader
+            .find_exact_centroid_seq_id(&sing_b, None)
+            .expect("Range B singleton must match via compact syncmer run header");
+        assert_eq!(reader.metadata().get_accession(sid_b1)?, "SING_B1");
+
+        // 3. Inline candidate_seqs filtering must return SING_B2 when SING_B1 is excluded!
+        let sid_b2_expected = reader
+            .metadata()
+            .lookup_accession("SING_B2")
+            .expect("SING_B2 seq_id");
+        let mut only_b2 = RoaringBitmap::new();
+        only_b2.insert(sid_b2_expected.get());
+        let (_, sid_b2) = reader
+            .find_exact_centroid_seq_id(&sing_b, Some(&only_b2))
+            .expect("inline candidate_seqs must find duplicate SING_B2");
+        assert_eq!(sid_b2, sid_b2_expected);
+
+        // 4. Stage 1b compact-vault zone-pruned member probe resolves non-centroid MEMB_A
+        let memb_a = parse(
+            "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGAGTAANLSGAEKAVQVKVKALPDAQFEVVHSLAKWKKQ",
+        );
+        assert!(reader.find_exact_centroid_seq_id(&memb_a, None).is_none());
+        let (cid_m, sid_m) = reader
+            .find_exact_member_in_compact_vault(&memb_a, None)
+            .expect("Stage 1b compact vault scan must resolve non-centroid member");
+        assert_eq!(cid_m, cid_a);
+        assert_eq!(reader.metadata().get_accession(sid_m)?, "MEMB_A");
+
+        // 5. Stage 2 cluster-local member probe resolves MEMB_A given candidate cluster list
+        let (cid_m2, sid_m2) = reader
+            .find_exact_member_in_clusters(&[cid_a], &memb_a, None)
+            .expect("Stage 2 cluster scan must resolve MEMB_A");
+        assert_eq!((cid_m2, sid_m2), (cid_a, sid_m));
+
+        // 6. INV-SEARCH-BOUNDED-SCAN-1 gate: when gate < num_clusters and candidate_seqs is None,
+        // classify_cluster_scan_scope returns UnboundedLargeVault.
+        let view = reader.index_view();
+        assert!(matches!(
+            crate::reader::search::dp_refine::classify_cluster_scan_scope(&view, None, 1),
+            crate::reader::search::dp_refine::NarrowedClusterScan::UnboundedLargeVault
+        ));
+        Ok(())
     }
 }

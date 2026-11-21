@@ -959,10 +959,11 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
-    /// Verifies that a header-resolved `.p3d` template shares genuine sequence homology with
-    /// `construct_residues` (`>= 50%` construct coverage and `>= 40%` aligned identity,
+    /// Verifies that a header-resolved or Stage-5 `.p3d` template shares genuine sequence homology
+    /// with `construct_residues` (`>= 50%` construct coverage and `>= 40%` aligned identity,
     /// `INV-AUDIT-HEADER-3D-HOMOLOGY-1`).
-    fn precomputed_3d_matches_construct_homology(
+    #[must_use]
+    pub fn precomputed_3d_matches_construct_homology(
         loaded: &PrecomputedCluster3d,
         construct_residues: &[Residue],
     ) -> bool {

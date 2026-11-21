@@ -732,7 +732,7 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
         delta_e_indep: -1.3,
         delta_e_epistatic: 0.0,
         delta_e_total: -1.3,
-        effect_class: MutationalEffectClass::Destabilizing,
+        effect_class: Some(MutationalEffectClass::Destabilizing),
         ..ConstructFitnessSummary::default()
     };
     let benef = ConstructFitnessSummary {
@@ -740,7 +740,7 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
         delta_e_indep: 0.6,
         delta_e_epistatic: 0.0,
         delta_e_total: 0.6,
-        effect_class: MutationalEffectClass::Beneficial,
+        effect_class: Some(MutationalEffectClass::Beneficial),
         ..ConstructFitnessSummary::default()
     };
     let wt = ConstructFitnessSummary::default();
@@ -753,7 +753,7 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
     ba.push(&destab);
     assert_eq!(
         ab.summary.effect_class,
-        MutationalEffectClass::Destabilizing
+        Some(MutationalEffectClass::Destabilizing)
     );
     assert_eq!(ab.summary.effect_class, ba.summary.effect_class);
 
@@ -763,7 +763,10 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
     let mut b_wt = MultiDomainFitnessAccumulator::default();
     b_wt.push(&benef);
     b_wt.push(&wt);
-    assert_eq!(wt_b.summary.effect_class, MutationalEffectClass::Beneficial);
+    assert_eq!(
+        wt_b.summary.effect_class,
+        Some(MutationalEffectClass::Beneficial)
+    );
     assert_eq!(wt_b.summary.effect_class, b_wt.summary.effect_class);
 
     // 2) Disjoint half-open windows + <=4 aa flank slack on odd gaps and 1..=10 aa overlaps
@@ -1047,8 +1050,8 @@ fn make_idr_test_chain(
     sp_pos: Option<u16>,
 ) -> ChainViabilityDto {
     use pvault_core::biophysics::{
-        CleavageMatureProfileDto, IsoelectricBufferAuditDto, IsoelectricRiskTier,
-        SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
+        CleavageMatureProfileDto, IsoelectricBufferAuditDto, SolubleCoreCropDto,
+        TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
     };
 
     let len_u16 = idr_span.1 - idr_span.0 + 1;
@@ -1094,7 +1097,6 @@ fn make_idr_test_chain(
                 .unwrap_or(u16::MAX)
                 .saturating_sub(rec_span.1),
             signal_peptide_cleavage_pos: sp_pos.map(cpos),
-            isoelectric_risk: IsoelectricRiskTier::Safe,
             topology_spans: vec![TopologySpanDto {
                 kind: TopologySpanKind::LowComplexityIdr,
                 span: cspan(idr_span.0, idr_span.1),

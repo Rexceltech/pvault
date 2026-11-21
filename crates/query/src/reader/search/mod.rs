@@ -1,6 +1,6 @@
 //! Homology Search, Prosite Scan, & Metadata Facet Filtering (`pvault_query::reader::search`).
 
-mod dp_refine;
+pub(crate) mod dp_refine;
 mod prefilter;
 
 #[cfg(test)]
@@ -566,6 +566,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             query,
             params,
             default_bounds,
+            dp_refine::HitRankingOrder::Standard,
             &mut hits,
             |sub_q, bounds| {
                 dp_refine::run_window_homolog_search(self, sub_q, &sub_params, bounds, query.len())
@@ -606,6 +607,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             query,
             &params,
             default_bounds,
+            dp_refine::HitRankingOrder::AuditBidirectional,
             &mut hits,
             |sub_q, bounds| {
                 dp_refine::run_audit_window_search(self, sub_q, &params, bounds, query.len())

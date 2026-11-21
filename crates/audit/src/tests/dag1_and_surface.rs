@@ -50,6 +50,8 @@ fn build_test_dag1_chain_dto_with_motifs(
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
+            // Human DAG1 (Q14118) harbors the canonical Pfam PF01390 SEA domain across aa 550..=670 (G653|S654).
+            pdom_sea_spans: &[cspan(550, 670)],
         },
     );
     let motif_strings: Vec<String> = dag1_motifs

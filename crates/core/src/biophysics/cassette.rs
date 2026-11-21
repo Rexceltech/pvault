@@ -608,10 +608,19 @@ fn detect_innermost_c_protease(
     None
 }
 
+struct NTerminalCassetteResolution {
+    tags: Vec<CandidateTagSpan>,
+    protease: Option<ProteaseCutHit>,
+    synthetic_end: usize,
+    /// Furthest N-terminal index claimed by detected N-terminal cassette elements even when
+    /// `synthetic_end` is clamped to `0` on bare tag-only sequences (`INV-D1-CLI-CASSETTE-8`).
+    claimed_end: usize,
+}
+
 fn resolve_n_terminal_cassette(
     residues: &[Residue],
     anchor_base: usize,
-) -> (Vec<CandidateTagSpan>, Option<ProteaseCutHit>, usize) {
+) -> NTerminalCassetteResolution {
     let seq_len = residues.len();
     let n_scan_end = seq_len.min(TERMINAL_CASSETTE_SCAN_WINDOW);
     let raw_n_cands = collect_window_tag_candidates(residues, 0, n_scan_end, false);
@@ -638,25 +647,31 @@ fn resolve_n_terminal_cassette(
         }
         _ => 0,
     };
+    let n_claimed_end = n_synthetic_end;
     if seq_len.saturating_sub(n_synthetic_end) < MIN_MATURE_CORE_LEN {
         n_synthetic_end = 0;
         n_protease = None;
-        n_tags.clear();
     }
-    (n_tags, n_protease, n_synthetic_end)
+    NTerminalCassetteResolution {
+        tags: n_tags,
+        protease: n_protease,
+        synthetic_end: n_synthetic_end,
+        claimed_end: n_claimed_end,
+    }
 }
 
 fn resolve_c_terminal_cassette(
     residues: &[Residue],
     n_synthetic_end: usize,
+    n_claimed_end: usize,
 ) -> (Vec<CandidateTagSpan>, Option<ProteaseCutHit>, usize) {
     let seq_len = residues.len();
     let c_scan_start = seq_len
         .saturating_sub(TERMINAL_CASSETTE_SCAN_WINDOW)
-        .max(n_synthetic_end);
+        .max(n_claimed_end);
     let raw_c_cands = collect_window_tag_candidates(residues, c_scan_start, seq_len, true);
     let mut c_tags = filter_anchored_c_tags(raw_c_cands, seq_len);
-    let min_c_start = n_synthetic_end + MIN_MATURE_CORE_LEN;
+    let min_c_start = n_claimed_end.saturating_add(MIN_MATURE_CORE_LEN);
     c_tags.retain(|t| t.start >= min_c_start);
     let mut c_protease = detect_innermost_c_protease(residues, c_scan_start, min_c_start, &c_tags);
     if let Some(cp) = c_protease {
@@ -715,12 +730,12 @@ pub fn scan_terminal_engineering_cassettes(
     }
 
     let anchor_base = usize::from(outer_sp_end.unwrap_or(0));
-    let (n_tags, n_protease, n_synthetic_end) = resolve_n_terminal_cassette(residues, anchor_base);
+    let n_res = resolve_n_terminal_cassette(residues, anchor_base);
     let (c_tags, c_protease, c_synthetic_start) =
-        resolve_c_terminal_cassette(residues, n_synthetic_end);
+        resolve_c_terminal_cassette(residues, n_res.synthetic_end, n_res.claimed_end);
 
-    let mut detected_tags = Vec::with_capacity(n_tags.len() + c_tags.len());
-    for t in &n_tags {
+    let mut detected_tags = Vec::with_capacity(n_res.tags.len() + c_tags.len());
+    for t in &n_res.tags {
         detected_tags.push(format!("N-term {}", t.label));
     }
     for t in &c_tags {
@@ -729,9 +744,47 @@ pub fn scan_terminal_engineering_cassettes(
 
     TerminalCassetteScan {
         detected_tags,
-        n_protease,
+        n_protease: n_res.protease,
         c_protease,
-        n_synthetic_end,
+        n_synthetic_end: n_res.synthetic_end,
         c_synthetic_start,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_his_tev_tag_retains_n_term_tag_without_misattributing_c_term_tev() {
+        let bare: Vec<Residue> = b"MGSSHHHHHHSSGENLYFQG"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let scan = scan_terminal_engineering_cassettes(&bare, None);
+        assert_eq!(scan.detected_tags, vec!["N-term His-tag"]);
+        assert_eq!(scan.n_protease, None);
+        assert_eq!(scan.c_protease, None);
+        assert_eq!(scan.n_synthetic_end, 0);
+        assert_eq!(scan.c_synthetic_start, bare.len());
+    }
+
+    #[test]
+    fn dual_tagged_construct_preserves_both_n_and_c_cassettes() {
+        let seq = concat!(
+            "MGSSHHHHHHSSGENLYFQG",
+            "DEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLK",
+            "LEVLFQGPWSHPQFEK"
+        );
+        let residues: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+        let scan = scan_terminal_engineering_cassettes(&residues, None);
+        assert_eq!(
+            scan.detected_tags,
+            vec!["N-term His-tag", "C-term Strep-tag II"]
+        );
+        assert!(scan.n_protease.is_some());
+        assert!(scan.c_protease.is_some());
+        assert_eq!(scan.n_synthetic_end, 20);
+        assert_eq!(scan.c_synthetic_start, 70);
     }
 }

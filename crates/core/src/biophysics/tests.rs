@@ -2192,7 +2192,6 @@ fn test_soluble_core_crop_contiguous_idr_union_is_permutation_invariant() {
         trimmed_n_term_residues: 0,
         trimmed_c_term_residues: 0,
         signal_peptide_cleavage_pos: None,
-        isoelectric_risk: IsoelectricRiskTier::Safe,
         topology_spans,
         rationale: Vec::new(),
         removed_functional_motifs: Vec::new(),

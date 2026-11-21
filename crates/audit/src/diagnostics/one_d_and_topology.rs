@@ -309,7 +309,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
         missing_met,
         out,
     );
-    append_chain_boundary_cap_diagnostic(chain, out);
+    append_chain_boundary_cap_diagnostic(chain, is_cropped_slice, out);
     if !is_cropped_slice
         && let Some(first) = chain.soluble_core_crop.removed_functional_motifs.first()
     {
@@ -480,6 +480,7 @@ fn append_chain_n_degron_diagnostic(
 
 fn append_chain_boundary_cap_diagnostic(
     chain: &ChainViabilityDto,
+    is_cropped_slice: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cp = &chain.cleavage_profile;
@@ -498,6 +499,12 @@ fn append_chain_boundary_cap_diagnostic(
             ),
         ));
     } else if cap.has_cap_defect() {
+        // INV-D1-CLI-CASSETTE-8: when auditing the auto-cropper's own recommended core slice,
+        // omit the self-contradictory `CroppedOnly` `TERMINAL_BOUNDARY_CAP` warning (and strictly
+        // never emit a false `TERMINAL_BOUNDARY_CAP_PASS`).
+        if is_cropped_slice {
+            return;
+        }
         let (tc_s, tc_e) = span_bounds_or_zero(cp.target_core_span);
         let offending_span = cap.offending_span(tc_s, tc_e);
         let actionable = cap.has_actionable_snap(tc_s, tc_e);

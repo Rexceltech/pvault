@@ -369,7 +369,7 @@ fn build_large_gate_test_vault(
 #[test]
 fn test_large_vault_short_and_homopolymer_queries_abstain_while_narrowed_bitmap_recalls()
 -> anyhow::Result<()> {
-    use super::dp_refine::finalize_multidomain_homolog_hits;
+    use super::dp_refine::{HitRankingOrder, finalize_multidomain_homolog_hits};
     use super::{HomologSearchParams, VaultSearchExt};
     use pvault_core::search::HomologSearchPassMode;
     use pvault_core::types::Residue;
@@ -437,18 +437,32 @@ fn test_large_vault_short_and_homopolymer_queries_abstain_while_narrowed_bitmap_
     let params = HomologSearchParams::default();
     let mut hits_empty = Vec::new();
     let mut calls_wide = 0usize;
-    finalize_multidomain_homolog_hits(&q_90, &params, (30, 270), &mut hits_empty, |_, bounds| {
-        calls_wide += 1;
-        assert_eq!(bounds, (20, 270));
-        Vec::new()
-    });
+    finalize_multidomain_homolog_hits(
+        &q_90,
+        &params,
+        (30, 270),
+        HitRankingOrder::Standard,
+        &mut hits_empty,
+        |_, bounds| {
+            calls_wide += 1;
+            assert_eq!(bounds, (20, 270));
+            Vec::new()
+        },
+    );
     assert_eq!(calls_wide, 1);
 
     let mut calls_already_min = 0usize;
-    finalize_multidomain_homolog_hits(&q_90, &params, (20, 270), &mut hits_empty, |_, _| {
-        calls_already_min += 1;
-        Vec::new()
-    });
+    finalize_multidomain_homolog_hits(
+        &q_90,
+        &params,
+        (20, 270),
+        HitRankingOrder::Standard,
+        &mut hits_empty,
+        |_, _| {
+            calls_already_min += 1;
+            Vec::new()
+        },
+    );
     assert_eq!(calls_already_min, 0);
     Ok(())
 }

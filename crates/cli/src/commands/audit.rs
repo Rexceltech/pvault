@@ -482,7 +482,9 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     }
     append_synthesized_variants_text(out, &ch.recommended_variants);
     if let Some(ref fit) = ch.construct_fitness {
-        let effect = mutational_effect_label(fit.effect_class);
+        let effect = fit
+            .effect_class
+            .map_or("unanchored", mutational_effect_label);
         let ref_clause = fit.reference_accession.as_deref().map_or_else(
             || format!(", ref_id={:.1}%", fit.reference_pct_id),
             |acc| format!(", ref={acc} ({:.1}% id)", fit.reference_pct_id),

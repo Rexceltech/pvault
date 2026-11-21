@@ -20,11 +20,10 @@ use pvault_3d::{
     PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_long_range_ca_contact_mask,
 };
 use pvault_core::biophysics::{
-    AaComposition, ConstructCompartmentIntent, DisorderSpanProvenance,
-    IDR_UNION_GAP_BRIDGE_RESIDUES, IsoelectricRiskTier, NDegronStabilityTier, ProtectedCoreAnchor,
-    SignalPeptideOverride, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
-    classify_ecoli_exposed_n_terminus, classify_eukaryotic_exposed_n_terminus,
-    evaluate_cleavage_and_mature_profile_with_sp,
+    ConstructCompartmentIntent, DisorderSpanProvenance, IDR_UNION_GAP_BRIDGE_RESIDUES,
+    NDegronStabilityTier, ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto,
+    TopologySpanDto, TopologySpanKind, classify_ecoli_exposed_n_terminus,
+    classify_eukaryotic_exposed_n_terminus, evaluate_cleavage_and_mature_profile_with_sp,
 };
 use pvault_core::types::{CentroidCol0, ConstructSpan1, PolypeptideSlice, Residue};
 use pvault_query::reader::CladeConservationProfile;
@@ -1292,20 +1291,6 @@ fn apply_validated_3d_trims(
     crop.trimmed_n_term_residues = new_start.saturating_sub(1);
     crop.trimmed_c_term_residues = seq_len_u16.saturating_sub(new_end);
     crop.crop_applied = new_start > 1 || new_end < seq_len_u16;
-
-    let s0 = usize::from(new_start - 1).min(residues.len());
-    let e0 = usize::from(new_end).min(residues.len()).max(s0);
-    if e0 > s0 {
-        let cropped_pi = AaComposition::from_residues(&residues[s0..e0]).isoelectric_point();
-        crop.isoelectric_risk = IsoelectricRiskTier::from_pi(cropped_pi);
-        crop.rationale
-            .retain(|r| !r.starts_with("Isoelectric point pI="));
-        if crop.isoelectric_risk == IsoelectricRiskTier::CytosolicDeadZone {
-            crop.rationale.push(format!(
-                "Isoelectric point pI={cropped_pi:.2} falls inside cytosolic pH 7.4 dead-zone [6.90, 7.90]; consider solubility tag or buffer pH shift"
-            ));
-        }
-    }
     crop.populate_removed_functional_motifs(construct_slice);
 }
 

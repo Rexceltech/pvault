@@ -6,7 +6,6 @@ use super::super::cassette::scan_terminal_engineering_cassettes;
 use super::super::developability::{
     ConstructCompartmentIntent, MIN_MATURE_CORE_LEN, mark_coiled_coil_heptad_core_mask,
 };
-use super::aa_composition::AaComposition;
 use super::topology::{
     SignalPeptideOverride, resolve_signal_peptide_residues, signal_peptide_cleavage_pos_raw,
 };
@@ -18,35 +17,6 @@ use super::topology_spans::{
 };
 use crate::types::{ConstructPos1, ConstructSpan1};
 use serde::{Deserialize, Serialize};
-
-/// Closed 2-variant isoelectric precipitation risk classification around physiological/lysis buffer pH 7.4
-/// (`size_of::<Option<IsoelectricRiskTier>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
-#[repr(u8)]
-#[derive(
-    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum IsoelectricRiskTier {
-    #[default]
-    Safe = 1,
-    CytosolicDeadZone = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<IsoelectricRiskTier>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<IsoelectricRiskTier>>() == 1);
-
-impl IsoelectricRiskTier {
-    /// Flags `CytosolicDeadZone` when `pi` falls inside `[6.90, 7.90]` ($\pm 0.5\text{ pH}$ units of pH 7.4).
-    #[inline]
-    #[must_use]
-    pub fn from_pi(pi: f32) -> Self {
-        if (6.90..=7.90).contains(&pi) {
-            Self::CytosolicDeadZone
-        } else {
-            Self::Safe
-        }
-    }
-}
 
 /// High-specificity terminal trafficking, lipidation, or nuclear sorting motif excised by auto-cropping.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +36,6 @@ pub struct SolubleCoreCropDto {
     pub trimmed_c_term_residues: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_peptide_cleavage_pos: Option<ConstructPos1>,
-    pub isoelectric_risk: IsoelectricRiskTier,
     pub topology_spans: Vec<TopologySpanDto>,
     pub rationale: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1015,8 +984,6 @@ struct CassetteCropParams<'a> {
     core_e0: usize,
     outer_sp: Option<u16>,
     sp_override: SignalPeptideOverride,
-    pi: f32,
-    isoelectric_risk: IsoelectricRiskTier,
     explicit_anchors: &'a [ProtectedCoreAnchor],
     tm_policy: TmCropPolicy,
 }
@@ -1115,13 +1082,6 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
         params.snap_preserved_cassette_termini(&mut state, core_bounds, seq_len);
     }
 
-    if params.isoelectric_risk == IsoelectricRiskTier::CytosolicDeadZone {
-        state.rationale.push(format!(
-            "Isoelectric point pI={:.2} falls inside cytosolic pH 7.4 dead-zone [6.90, 7.90]; consider solubility tag or buffer pH shift",
-            params.pi
-        ));
-    }
-
     let CoreCropWindowState {
         crop_bounds,
         rationale,
@@ -1138,7 +1098,6 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
         trimmed_n_term_residues: trimmed_n,
         trimmed_c_term_residues: trimmed_c,
         signal_peptide_cleavage_pos: eval.sp_cleave.and_then(ConstructPos1::new),
-        isoelectric_risk: params.isoelectric_risk,
         topology_spans: eval.topology_spans,
         rationale,
         removed_functional_motifs: Vec::new(),
@@ -1251,16 +1210,12 @@ fn compute_soluble_core_crop_impl(
             trimmed_n_term_residues: 0,
             trimmed_c_term_residues: 0,
             signal_peptide_cleavage_pos: None,
-            isoelectric_risk: IsoelectricRiskTier::Safe,
             topology_spans: Vec::new(),
             rationale: Vec::new(),
             removed_functional_motifs: Vec::new(),
         };
     }
 
-    let comp = AaComposition::from_residues(residues);
-    let pi = comp.isoelectric_point();
-    let isoelectric_risk = IsoelectricRiskTier::from_pi(pi);
     let resolved_sp = resolve_signal_peptide_residues(slice, sp_override);
     let sp_cleave = (resolved_sp.cleavage_end > 0).then_some(resolved_sp.cleavage_end);
     let cassette = scan_terminal_engineering_cassettes(residues, sp_cleave);
@@ -1273,8 +1228,6 @@ fn compute_soluble_core_crop_impl(
             core_e0,
             outer_sp: sp_cleave,
             sp_override,
-            pi,
-            isoelectric_risk,
             explicit_anchors,
             tm_policy,
         });
@@ -1315,12 +1268,6 @@ fn compute_soluble_core_crop_impl(
         let _ = state.partition_around_internal_tm_spans(ResidueSpan1Based::new(1, seq_len));
     }
 
-    if isoelectric_risk == IsoelectricRiskTier::CytosolicDeadZone {
-        state.rationale.push(format!(
-            "Isoelectric point pI={pi:.2} falls inside cytosolic pH 7.4 dead-zone [6.90, 7.90]; consider solubility tag or buffer pH shift"
-        ));
-    }
-
     let CoreCropWindowState {
         crop_bounds,
         rationale,
@@ -1338,7 +1285,6 @@ fn compute_soluble_core_crop_impl(
         trimmed_n_term_residues: trimmed_n,
         trimmed_c_term_residues: trimmed_c,
         signal_peptide_cleavage_pos: sp_cleave.and_then(ConstructPos1::new),
-        isoelectric_risk,
         topology_spans,
         rationale,
         removed_functional_motifs: Vec::new(),
@@ -1501,8 +1447,6 @@ mod tests {
             core_e0: full.len(),
             outer_sp: None,
             sp_override: SignalPeptideOverride::Predicted,
-            pi: 5.5,
-            isoelectric_risk: IsoelectricRiskTier::Safe,
             explicit_anchors: &[],
             tm_policy: TmCropPolicy::ExciseTmForSolubleCore,
         });

@@ -214,6 +214,254 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
     raw_records
 }
 
+struct ParsedChainAnomalyStats {
+    invalid_chars: usize,
+    fasta_colon_chars: usize,
+    gap_chars: usize,
+    internal_stop_count: usize,
+    first_internal_stop_pos1: Option<u16>,
+    internal_stop_samples: [u16; 4],
+    internal_stop_sample_len: usize,
+    ambiguous_count: usize,
+    first_ambiguous_pos1: Option<u16>,
+    ambiguous_letter_mask: u8,
+    acgtu_count: usize,
+}
+
+impl ParsedChainAnomalyStats {
+    fn new() -> Self {
+        Self {
+            invalid_chars: 0,
+            fasta_colon_chars: 0,
+            gap_chars: 0,
+            internal_stop_count: 0,
+            first_internal_stop_pos1: None,
+            internal_stop_samples: [0; 4],
+            internal_stop_sample_len: 0,
+            ambiguous_count: 0,
+            first_ambiguous_pos1: None,
+            ambiguous_letter_mask: 0,
+            acgtu_count: 0,
+        }
+    }
+
+    fn record_internal_stops(&mut self, count: usize, pos_1based: u16) {
+        if count == 0 {
+            return;
+        }
+        if self.first_internal_stop_pos1.is_none() {
+            self.first_internal_stop_pos1 = Some(pos_1based);
+        }
+        for _ in 0..count {
+            if self.internal_stop_sample_len < self.internal_stop_samples.len() {
+                self.internal_stop_samples[self.internal_stop_sample_len] = pos_1based;
+                self.internal_stop_sample_len += 1;
+            }
+        }
+        self.internal_stop_count += count;
+    }
+
+    fn record_ambiguous(&mut self, upper_ascii: u8, pos_1based: u16) {
+        let bit = match upper_ascii {
+            b'X' => 1u8 << 0,
+            b'B' => 1u8 << 1,
+            b'Z' => 1u8 << 2,
+            b'J' => 1u8 << 3,
+            b'O' => 1u8 << 4,
+            _ => return,
+        };
+        if self.first_ambiguous_pos1.is_none() {
+            self.first_ambiguous_pos1 = Some(pos_1based);
+        }
+        self.ambiguous_letter_mask |= bit;
+        self.ambiguous_count += 1;
+    }
+
+    fn ambiguous_letters_label(&self) -> String {
+        const LETTERS: [(u8, char); 5] = [
+            (1u8 << 0, 'X'),
+            (1u8 << 1, 'B'),
+            (1u8 << 2, 'Z'),
+            (1u8 << 3, 'J'),
+            (1u8 << 4, 'O'),
+        ];
+        let mut out = String::new();
+        for (bit, ch) in LETTERS {
+            if (self.ambiguous_letter_mask & bit) != 0 {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn internal_stop_positions_label(&self) -> String {
+        let mut out = String::new();
+        for &pos in &self.internal_stop_samples[..self.internal_stop_sample_len] {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{pos}"));
+        }
+        if self.internal_stop_count > self.internal_stop_sample_len {
+            let extra = self.internal_stop_count - self.internal_stop_sample_len;
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!(" (+{extra} more)"));
+        }
+        out
+    }
+}
+
+fn append_parsed_chain_anomaly_diagnostics(
+    chain_id_1based: u32,
+    hdr: &str,
+    residues_len: usize,
+    stats: &ParsedChainAnomalyStats,
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    append_parsed_chain_sequence_anomalies(chain_id_1based, hdr, residues_len, stats, diagnostics);
+    append_parsed_chain_formatting_anomalies(chain_id_1based, hdr, stats, diagnostics);
+}
+
+fn append_parsed_chain_sequence_anomalies(
+    chain_id_1based: u32,
+    hdr: &str,
+    residues_len: usize,
+    stats: &ParsedChainAnomalyStats,
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    if stats.internal_stop_count > 0 {
+        let pos_span = stats
+            .first_internal_stop_pos1
+            .and_then(|p| pvault_core::types::ConstructSpan1::from_raw_1based(p, p));
+        let positions = stats.internal_stop_positions_label();
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                Some(chain_id_1based),
+                hdr,
+                ConstructDiagnosticSeverity::Error,
+                ConstructDiagnosticCategory::InputValidation,
+                pos_span,
+                "INTERNAL_STOP_CODON",
+                format!(
+                    "Detected {} internal stop codon ('*') in chain '{hdr}' at residue position(s) {positions}; stripped '*' to continue evaluating downstream sequence.",
+                    stats.internal_stop_count
+                ),
+            )
+            .with_remediation(
+                "Remove internal stop codons (premature translation termination / frameshift) or split multi-ORF inputs into separate chains.",
+            ),
+        );
+    }
+    if stats.ambiguous_count > 0 {
+        let pos_span = stats
+            .first_ambiguous_pos1
+            .and_then(|p| pvault_core::types::ConstructSpan1::from_raw_1based(p, p));
+        let letters = stats.ambiguous_letters_label();
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                Some(chain_id_1based),
+                hdr,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::InputValidation,
+                pos_span,
+                "AMBIGUOUS_RESIDUE_DETECTED",
+                format!(
+                    "Detected {} ambiguous IUPAC residue(s) ({letters}) in chain '{hdr}' (first at position {}); preserved in-place for coordinate alignment, which reduces biophysical and homology accuracy.",
+                    stats.ambiguous_count,
+                    stats.first_ambiguous_pos1.unwrap_or(1)
+                ),
+            )
+            .with_remediation(
+                "Resolve ambiguous X/B/Z/J/O residues to canonical amino acids before cloning and expression.",
+            ),
+        );
+    }
+    if residues_len >= 20 && stats.acgtu_count * 100 >= residues_len * 85 {
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                Some(chain_id_1based),
+                hdr,
+                ConstructDiagnosticSeverity::Error,
+                ConstructDiagnosticCategory::InputValidation,
+                pvault_core::types::ConstructSpan1::from_raw_1based(
+                    1,
+                    u16::try_from(residues_len).unwrap_or(u16::MAX),
+                ),
+                "NUCLEOTIDE_LIKE_SEQUENCE",
+                format!(
+                    "Chain '{hdr}' is >= 85% A/C/G/T ({}/{residues_len} residues) and appears to be an untranslated DNA/RNA sequence.",
+                    stats.acgtu_count
+                ),
+            )
+            .with_remediation(
+                "Translate the nucleotide coding sequence (CDS) into protein amino acids before auditing.",
+            ),
+        );
+    }
+}
+
+fn append_parsed_chain_formatting_anomalies(
+    chain_id_1based: u32,
+    hdr: &str,
+    stats: &ParsedChainAnomalyStats,
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    if stats.gap_chars > 0 {
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                Some(chain_id_1based),
+                hdr,
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::InputValidation,
+                None,
+                "ALIGNMENT_GAPS_STRIPPED",
+                format!(
+                    "Stripped {} alignment gap character(s) ('-'/'.') from chain '{hdr}' prior to construct evaluation.",
+                    stats.gap_chars
+                ),
+            ),
+        );
+    }
+    if stats.fasta_colon_chars > 0 {
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                Some(chain_id_1based),
+                hdr,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::InputValidation,
+                None,
+                "FASTA_COLON_SEPARATOR_IGNORED",
+                format!(
+                    "Ignored {} ':' character(s) inside FASTA chain '{hdr}'; ':' only splits chains in raw non-FASTA mode, so flanking residues were concatenated into one chain.",
+                    stats.fasta_colon_chars
+                ),
+            )
+            .with_remediation(
+                "Use separate '>chain' FASTA headers on new lines to submit multiple chains in FASTA mode, or omit '>' headers to use ':'-delimited raw chains.",
+            ),
+        );
+    }
+    if stats.invalid_chars > 0 {
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                Some(chain_id_1based),
+                hdr,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::InputValidation,
+                None,
+                "NON_IUPAC_CHARACTERS_STRIPPED",
+                format!(
+                    "Ignored {} non-canonical character(s) in chain '{hdr}'.",
+                    stats.invalid_chars
+                ),
+            )
+            .with_remediation("Remove digits or non-IUPAC formatting artifacts."),
+        );
+    }
+}
+
 fn parse_single_audit_chain_record(
     raw_record_idx: usize,
     chain_id_1based: u32,
@@ -223,24 +471,44 @@ fn parse_single_audit_chain_record(
     let hdr = record.header.as_str();
     let raw_seq = record.raw_seq.as_str();
     let mut residues = Vec::with_capacity(raw_seq.len());
-    let mut invalid_chars = 0usize;
-    let mut fasta_colon_chars = 0usize;
-    let mut acgtu_count = 0usize;
+    let mut stats = ParsedChainAnomalyStats::new();
+    let mut pending_stops = 0usize;
+    let mut pending_stop_pos1 = 1u16;
     for b in raw_seq.bytes() {
-        if b.is_ascii_whitespace() || b == b'-' || b == b'.' || b == b'*' {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'-' || b == b'.' {
+            stats.gap_chars += 1;
+            continue;
+        }
+        if b == b'*' {
+            if pending_stops == 0 {
+                pending_stop_pos1 = u16::try_from(residues.len() + 1).unwrap_or(u16::MAX);
+            }
+            pending_stops += 1;
             continue;
         }
         if record.syntax == AuditInputSyntax::Fasta && b == b':' {
-            fasta_colon_chars += 1;
+            stats.fasta_colon_chars += 1;
             continue;
         }
-        if matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'U') {
-            acgtu_count += 1;
-        }
+        let upper = b.to_ascii_uppercase();
         if let Some(res) = Residue::from_ascii(b) {
+            if pending_stops > 0 {
+                stats.record_internal_stops(pending_stops, pending_stop_pos1);
+                pending_stops = 0;
+            }
+            if matches!(upper, b'A' | b'C' | b'G' | b'T' | b'U') {
+                stats.acgtu_count += 1;
+            }
+            if matches!(upper, b'X' | b'B' | b'Z' | b'J' | b'O') {
+                let pos1 = u16::try_from(residues.len() + 1).unwrap_or(u16::MAX);
+                stats.record_ambiguous(upper, pos1);
+            }
             residues.push(res);
         } else {
-            invalid_chars += 1;
+            stats.invalid_chars += 1;
         }
     }
     if residues.is_empty() {
@@ -261,62 +529,13 @@ fn parse_single_audit_chain_record(
         );
         return None;
     }
-    if fasta_colon_chars > 0 {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Warning,
-                ConstructDiagnosticCategory::InputValidation,
-                None,
-                "FASTA_COLON_SEPARATOR_IGNORED",
-                format!(
-                    "Ignored {fasta_colon_chars} ':' character(s) inside FASTA chain '{hdr}'; ':' only splits chains in raw non-FASTA mode, so flanking residues were concatenated into one chain."
-                ),
-            )
-            .with_remediation(
-                "Use separate '>chain' FASTA headers on new lines to submit multiple chains in FASTA mode, or omit '>' headers to use ':'-delimited raw chains.",
-            ),
-        );
-    }
-    if invalid_chars > 0 {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Warning,
-                ConstructDiagnosticCategory::InputValidation,
-                None,
-                "NON_IUPAC_CHARACTERS_STRIPPED",
-                format!("Ignored {invalid_chars} non-canonical character(s) in chain '{hdr}'."),
-            )
-            .with_remediation(
-                "Remove digits, ambiguous symbols ('X', 'B', 'Z'), or formatting artifacts.",
-            ),
-        );
-    }
-    if residues.len() >= 20 && acgtu_count * 100 >= residues.len() * 85 {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                Some(chain_id_1based),
-                hdr,
-                ConstructDiagnosticSeverity::Error,
-                ConstructDiagnosticCategory::InputValidation,
-                pvault_core::types::ConstructSpan1::from_raw_1based(
-                    1,
-                    u16::try_from(residues.len()).unwrap_or(u16::MAX),
-                ),
-                "NUCLEOTIDE_LIKE_SEQUENCE",
-                format!(
-                    "Chain '{hdr}' is >= 85% A/C/G/T ({acgtu_count}/{} residues) and appears to be an untranslated DNA/RNA sequence.",
-                    residues.len()
-                ),
-            )
-            .with_remediation(
-                "Translate the nucleotide coding sequence (CDS) into protein amino acids before auditing.",
-            ),
-        );
-    }
+    append_parsed_chain_anomaly_diagnostics(
+        chain_id_1based,
+        hdr,
+        residues.len(),
+        &stats,
+        diagnostics,
+    );
     Some(residues)
 }
 

@@ -522,6 +522,7 @@ pub(super) fn scan_and_partition_chain_motifs(
         refuted_3d_metal_spans: &spine_core.refuted_3d_metal_spans,
         verified_3d_hx3h_spans: &spine_core.verified_3d_hx3h_spans,
         metal_coordinated_residues: &[],
+        pdom_sea_spans: &[],
     };
     let mut out = super::super::chain_eval::partition_chain_motifs(&matched_motifs, &ctx);
     if let Some(p3d) = pre_resolved_3d {

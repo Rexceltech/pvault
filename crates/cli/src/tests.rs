@@ -181,6 +181,27 @@ fn test_cli_measure_3d_and_pairing_aliases() {
         ));
     }
 
+    // D1.8: leading-hyphen gapped construct sequence & visible `--pairing best` alias
+    let cli_gapped = Cli::try_parse_from([
+        "pvault",
+        "audit",
+        "--vault",
+        "test.pvault",
+        "--construct-seq",
+        "---MNIFEMLRIDEGLRLKIY",
+        "--pairing",
+        "best",
+    ]);
+    match cli_gapped.map(|c| c.command) {
+        Ok(Commands::Audit(args)) => {
+            assert_eq!(args.construct_seq.as_deref(), Some("---MNIFEMLRIDEGLRLKIY"));
+            assert_eq!(args.pairing, CliPairingStrategy::Greedy);
+        }
+        other => {
+            panic!("expected Audit subcommand with leading-hyphen construct-seq, got {other:?}")
+        }
+    }
+
     for pairing in ["greedy", "best", "GREEDY", "BEST"] {
         let cli_cf = Cli::try_parse_from([
             "pvault",

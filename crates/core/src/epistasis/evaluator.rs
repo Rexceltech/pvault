@@ -57,7 +57,8 @@ pub struct ConstructFitnessSummary {
     pub delta_e_indep: f32,
     pub delta_e_epistatic: f32,
     pub delta_e_total: f32,
-    pub effect_class: MutationalEffectClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_class: Option<MutationalEffectClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_accession: Option<String>,
     #[serde(default)]
@@ -71,7 +72,7 @@ impl Default for ConstructFitnessSummary {
             delta_e_indep: 0.0,
             delta_e_epistatic: 0.0,
             delta_e_total: 0.0,
-            effect_class: MutationalEffectClass::NearlyNeutral,
+            effect_class: None,
             reference_accession: None,
             reference_pct_id: 0.0,
         }
@@ -585,6 +586,8 @@ impl HoistedClusterEpistasisTable {
         };
         if scan.total_mutated_positions == 0 && scan.delta_e_indep == 0.0 {
             return ConstructFitnessSummary {
+                effect_class: (scan.aligned_positions > 0)
+                    .then_some(MutationalEffectClass::NearlyNeutral),
                 reference_pct_id,
                 ..ConstructFitnessSummary::default()
             };
@@ -596,7 +599,7 @@ impl HoistedClusterEpistasisTable {
             delta_e_indep: scan.delta_e_indep,
             delta_e_epistatic,
             delta_e_total,
-            effect_class: MutationalEffectClass::from_delta_e(delta_e_total),
+            effect_class: Some(MutationalEffectClass::from_delta_e(delta_e_total)),
             reference_accession: None,
             reference_pct_id,
         }

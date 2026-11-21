@@ -347,6 +347,11 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
+            pdom_sea_spans: &[ConstructSpan1::from_raw_1based(
+                1,
+                u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX),
+            )
+            .expect("valid span")],
         },
     );
     assert!(

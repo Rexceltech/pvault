@@ -726,7 +726,6 @@ fn build_cropped_chain_viability_view(
         trimmed_n_term_residues: 0,
         trimmed_c_term_residues: 0,
         signal_peptide_cleavage_pos: cropped_sp,
-        isoelectric_risk: crop.isoelectric_risk,
         topology_spans: cropped_spans,
         rationale: Vec::new(),
         removed_functional_motifs: Vec::new(),

@@ -2337,6 +2337,7 @@ fn collect_bipartite_shared_pdb_assemblies(
     let mut shared = Vec::new();
     let mut resolved_chains: BTreeMap<(String, String), ResolvedAssemblyChain> = BTreeMap::new();
     let mut paralog_witnesses: BTreeMap<(usize, usize), ParalogWitness> = BTreeMap::new();
+    let mut coassembled_distinct_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
 
     for (pdb_id, stem_entities) in by_stem {
         let do_expand = expand_stems.contains(&pdb_id);
@@ -2366,6 +2367,16 @@ fn collect_bipartite_shared_pdb_assemblies(
             orig_chain_ids,
         );
         let is_multichain = mappings.len() >= 2;
+        if is_multichain {
+            record_coassembled_distinct_pairs(
+                &classes,
+                &entities,
+                &assignment,
+                &mappings,
+                orig_chain_ids,
+                &mut coassembled_distinct_pairs,
+            );
+        }
         record_paralog_competition_witnesses(
             &pdb_id,
             &entities,
@@ -2395,6 +2406,8 @@ fn collect_bipartite_shared_pdb_assemblies(
             });
         }
     }
+
+    paralog_witnesses.retain(|pair, _| !coassembled_distinct_pairs.contains(pair));
 
     sort_and_truncate_shared_assemblies(&mut shared);
     let kept_stems: BTreeSet<&str> = shared.iter().map(|a| a.pdb_id.as_str()).collect();
@@ -2618,6 +2631,42 @@ fn materialize_stem_subunit_mappings(
     mappings
 }
 
+fn record_coassembled_distinct_pairs(
+    classes: &[QueryEquivalenceClass],
+    entities: &[StemPolymerEntity],
+    assignment: &[(usize, usize)],
+    mappings: &[PdbSubunitMappingDto],
+    orig_chain_ids: Option<&[u32]>,
+    coassembled_distinct_pairs: &mut BTreeSet<(usize, usize)>,
+) {
+    let strong_materialized: Vec<(usize, usize)> = assignment
+        .iter()
+        .copied()
+        .filter(|&(u, e)| {
+            let Some(cls) = classes.get(u) else {
+                return false;
+            };
+            let Some(edge) = entities.get(e).and_then(|ent| ent.class_best.get(&u)) else {
+                return false;
+            };
+            if edge.pct_id_1d < 70 || edge.cov_query < 80 {
+                return false;
+            }
+            cls.chain_indices.iter().any(|&q_idx| {
+                let q_id = resolve_orig_chain_id(orig_chain_ids, q_idx);
+                mappings.iter().any(|m| m.query_chain_id == q_id)
+            })
+        })
+        .collect();
+    for (idx_a, &(u, e_u)) in strong_materialized.iter().enumerate() {
+        for &(v, e_v) in &strong_materialized[(idx_a + 1)..] {
+            if u != v && e_u != e_v {
+                coassembled_distinct_pairs.insert(if u < v { (u, v) } else { (v, u) });
+            }
+        }
+    }
+}
+
 fn record_paralog_competition_witnesses(
     pdb_id: &str,
     entities: &[StemPolymerEntity],
@@ -2637,6 +2686,15 @@ fn record_paralog_competition_witnesses(
         }
         for (&v, edge_v) in &ent.class_best {
             if v == u || !edge_v.is_strong_paralog_match() {
+                continue;
+            }
+            // INV-D1-PARALOG-BIPARTITE-3: if paralogous class `v` is already assigned to its
+            // own distinct polymer entity `e_v != e` in this same PDB complex (e.g., Hb alpha/beta
+            // or Fab VH/VL), it is a co-assembling heteromer partner rather than a competing isoform.
+            if assignment
+                .iter()
+                .any(|&(c, ent_idx)| c == v && ent_idx != e)
+            {
                 continue;
             }
             let pair = if u < v { (u, v) } else { (v, u) };

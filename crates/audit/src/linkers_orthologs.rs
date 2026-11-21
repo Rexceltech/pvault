@@ -442,8 +442,16 @@ fn brick_slice_is_conserved(parent_slice: &[Residue], brick_seq: &[Residue]) -> 
 
 pub(super) struct ChainDomainsAndLinkers {
     pub(super) domains: Vec<ConstructDomainSpanDto>,
+    pub(super) pdom_sea_spans: Vec<pvault_core::types::ConstructSpan1>,
     pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
     pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
+}
+
+#[inline]
+fn is_pdom_sea_family_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    let base = trimmed.split('.').next().unwrap_or(trimmed);
+    base.eq_ignore_ascii_case("PF01390") || trimmed.eq_ignore_ascii_case("SEA")
 }
 
 pub(super) fn normalize_non_overlapping_labeled_domains(
@@ -516,6 +524,7 @@ pub(super) struct DomainEvalChainContext<'a> {
     pub(super) matched_seq_id: Option<u32>,
     pub(super) matched_accession: Option<&'a str>,
     pub(super) seeded_unique_member_sid: Option<SeqId>,
+    pub(super) exact_member_sid: Option<SeqId>,
     pub(super) intent: ConstructCompartmentIntent,
 }
 
@@ -530,6 +539,7 @@ impl<'a> DomainEvalChainContext<'a> {
             seeded_unique_member_sid: (input.idx == 0)
                 .then_some(input.seeded_unique_member_sid)
                 .flatten(),
+            exact_member_sid: input.exact_member_anchor.map(|a| a.seq_id),
             intent: input.query.intent,
         }
     }
@@ -588,11 +598,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         chain: &ParsedFastaChain,
         seeded_unique_member_sid: Option<SeqId>,
+        exact_member_sid: Option<SeqId>,
         matched_sid: Option<SeqId>,
     ) -> Option<SeqId> {
         let umask = self.universe_mask();
         let in_mask = |sid: SeqId| umask.is_none_or(|u| u.contains(sid.get()));
         if let Some(sid) = seeded_unique_member_sid.filter(|&sid| in_mask(sid)) {
+            return Some(sid);
+        }
+        if let Some(sid) = exact_member_sid.filter(|&sid| in_mask(sid)) {
             return Some(sid);
         }
         let verify = |sid: SeqId| {
@@ -621,6 +635,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let preferred_exact_sid = self.resolve_preferred_exact_chain_sid(
             chain,
             ctx.seeded_unique_member_sid,
+            ctx.exact_member_sid,
             matched_sid,
         );
         let candidate_stems =
@@ -631,6 +646,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &candidate_stems,
             spine,
         );
+        // INV-D1-COFACTOR-SEA-5: preserve `.pdom` Pfam `PF01390` (SEA) spans BEFORE DOMAK 3D
+        // segmentation can overwrite single-domain Pfam labels.
+        let pdom_sea_spans: Vec<pvault_core::types::ConstructSpan1> = pdom_spans
+            .iter()
+            .filter(|item| {
+                item.family_name
+                    .as_deref()
+                    .is_some_and(is_pdom_sea_family_name)
+            })
+            .filter_map(|item| {
+                pvault_core::types::ConstructSpan1::from_raw_1based(item.span[0], item.span[1])
+            })
+            .collect();
         let mut domain_source = (!pdom_spans.is_empty()).then_some(ConstructDomainSource::PfamPdom);
         let mut raw_labeled = pdom_spans;
 
@@ -700,6 +728,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.evaluate_chain_template_mutations(&chain.residues, ctx.matched_seq_id);
         ChainDomainsAndLinkers {
             domains,
+            pdom_sea_spans,
             template_mutations,
             inter_domain_linkers: linkers,
         }
@@ -1220,6 +1249,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         top_hit: Option<&TransitiveClusterHit>,
         forced_cid: Option<ClusterId>,
         seeded_unique_member_sid: Option<SeqId>,
+        exact_member_sid: Option<SeqId>,
         cofactor_hints: &mut Vec<String>,
     ) -> ChainVaultAnnotations {
         let meta = self.reader().metadata();
@@ -1234,6 +1264,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let index_view = self.reader().index_view();
             let member_sid = seeded_unique_member_sid
                 .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
+                .or_else(|| {
+                    exact_member_sid
+                        .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
+                })
                 .or_else(|| {
                     lookup_header_accession_seq_id(meta, &chain.header)
                         .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
@@ -1426,6 +1460,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         bundle_opt: Option<&SynthesizedMsaBundle>,
         primary_cid: Option<ClusterId>,
         primary_clade_neff: Option<f32>,
+        primary_clade_total_seqs: Option<usize>,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> (usize, f32) {
         if let Some(b) = bundle_opt {
@@ -1458,7 +1493,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 let count = self
                     .reader()
                     .cluster_meta(cid)
-                    .map_or(1, |m| m.member_count as usize);
+                    .map_or(1, |m| m.member_count as usize)
+                    .max(primary_clade_total_seqs.unwrap_or(0))
+                    .min(MAX_COLABFOLD_MSA_ROWS as usize);
                 let neff = primary_clade_neff
                     .or_else(|| {
                         self.reader()
@@ -1478,6 +1515,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .filter(|h| unique_member_clusters.insert(h.cluster_id.get()))
             .map(|h| h.member_count as usize)
             .sum::<usize>()
+            .max(primary_clade_total_seqs.unwrap_or(0))
             .min(MAX_COLABFOLD_MSA_ROWS as usize);
         let mut unique_neff_clusters = RoaringBitmap::new();
         let mut sum_neff = 0.0f32;

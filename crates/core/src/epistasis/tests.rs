@@ -864,7 +864,10 @@ fn test_durbin_hmm_deletions_affine_dampening_and_truncations() {
             "truncation {name} must incur strong negative penalty, got {}",
             fit_t.delta_e_total
         );
-        assert_eq!(fit_t.effect_class, MutationalEffectClass::Destabilizing);
+        assert_eq!(
+            fit_t.effect_class,
+            Some(MutationalEffectClass::Destabilizing)
+        );
     }
 
     let unaligned_cols = vec![None; centroid.len()];
@@ -872,7 +875,7 @@ fn test_durbin_hmm_deletions_affine_dampening_and_truncations() {
     assert!(fit_unaligned.delta_e_indep < -50.0);
     assert_eq!(
         fit_unaligned.effect_class,
-        MutationalEffectClass::Destabilizing
+        Some(MutationalEffectClass::Destabilizing)
     );
 
     let batch = vec![

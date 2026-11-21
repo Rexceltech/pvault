@@ -388,7 +388,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
 
 /// Explicit scan-scope classification preventing unbounded full-vault centroid scans on large
 /// vaults (`INV-SEARCH-BOUNDED-SCAN-1`).
-pub(super) enum NarrowedClusterScan {
+pub(crate) enum NarrowedClusterScan {
     /// Vault has `<= gate` clusters; full scan is bounded and fast.
     SmallVaultFullScan,
     /// Large vault narrowed by `candidate_seqs` to `<= gate` distinct clusters (sorted ascending).
@@ -400,7 +400,7 @@ pub(super) enum NarrowedClusterScan {
 /// Classifies whether an unindexed/short-query centroid scan is bounded within `gate` clusters
 /// in $O(\min(K, \text{gate}) \cdot \log N)$ without scanning `(0..total_clusters)` or touching
 /// `CentroidArena` (`INV-SEARCH-BOUNDED-SCAN-1`).
-pub(super) fn classify_cluster_scan_scope(
+pub(crate) fn classify_cluster_scan_scope(
     view: &pvault_storage::format::PinnedIndexView<'_>,
     candidate_seqs: Option<&RoaringBitmap>,
     gate: usize,
@@ -950,6 +950,12 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum HitRankingOrder {
+    Standard,
+    AuditBidirectional,
+}
+
 #[inline]
 pub(super) fn sort_homolog_hits(hits: &mut [TransitiveClusterHit]) {
     hits.sort_unstable_by(|a, b| {
@@ -960,6 +966,48 @@ pub(super) fn sort_homolog_hits(hits: &mut [TransitiveClusterHit]) {
             .then_with(|| a.cluster_id.get().cmp(&b.cluster_id.get()))
             .then_with(|| a.query_span.start().cmp(&b.query_span.start()))
     });
+}
+
+#[inline]
+fn audit_homolog_rank_key(
+    h: &TransitiveClusterHit,
+) -> (
+    i64,
+    u8,
+    bool,
+    u8,
+    u8,
+    core::cmp::Reverse<u32>,
+    core::cmp::Reverse<u16>,
+) {
+    let bidir_cov = h.cov_query.min(h.cov_target);
+    let bidir_weight = i64::from(50u32 + u32::from(bidir_cov) / 2);
+    let non_singleton_mult = if h.member_count > 1 { 105i64 } else { 100i64 };
+    let weighted_score = i64::from(h.alignment_score.max(0)) * bidir_weight * non_singleton_mult;
+    (
+        weighted_score,
+        bidir_cov,
+        h.member_count > 1,
+        h.pct_id_aligned,
+        h.cov_query,
+        core::cmp::Reverse(h.cluster_id.get()),
+        core::cmp::Reverse(h.query_span.start().get()),
+    )
+}
+
+/// Deterministic MMseqs2-style bidirectional coverage (`min(cov_q, cov_t)`) and non-singleton
+/// (`1.05x`) ranking for construct-audit homolog discovery (`INV-D1-EXACT-ANCHOR-4`).
+#[inline]
+pub(super) fn sort_audit_homolog_hits(hits: &mut [TransitiveClusterHit]) {
+    hits.sort_unstable_by_key(|h| core::cmp::Reverse(audit_homolog_rank_key(h)));
+}
+
+#[inline]
+fn sort_hits_with_order(hits: &mut [TransitiveClusterHit], order: HitRankingOrder) {
+    match order {
+        HitRankingOrder::Standard => sort_homolog_hits(hits),
+        HitRankingOrder::AuditBidirectional => sort_audit_homolog_hits(hits),
+    }
 }
 
 fn partition_domain_leaders_first(hits: &mut [TransitiveClusterHit]) {
@@ -1082,28 +1130,31 @@ pub(super) fn run_audit_window_search<S: VaultStorage>(
             full_query_len,
         );
         if let Some(mut fast_hits) = ctx.try_fast_audit_pass1() {
-            sort_homolog_hits(&mut fast_hits);
+            sort_audit_homolog_hits(&mut fast_hits);
             return fast_hits;
         }
         let mut pass1_hits = ctx.run_pass1();
-        sort_homolog_hits(&mut pass1_hits);
+        sort_audit_homolog_hits(&mut pass1_hits);
         if !pass1_hits.is_empty() || params.external_seed_centroids.is_empty() {
             return pass1_hits;
         }
     }
-    run_window_homolog_search(
+    let mut hits = run_window_homolog_search(
         reader,
         window_query,
         params,
         centroid_len_bounds,
         full_query_len,
-    )
+    );
+    sort_audit_homolog_hits(&mut hits);
+    hits
 }
 
 pub(super) fn finalize_multidomain_homolog_hits<F>(
     query: &[Residue],
     params: &HomologSearchParams<'_>,
     default_bounds: (u16, u16),
+    ranking_order: HitRankingOrder,
     hits: &mut Vec<TransitiveClusterHit>,
     mut sub_search: F,
 ) where
@@ -1112,7 +1163,7 @@ pub(super) fn finalize_multidomain_homolog_hits<F>(
     let full_len = query.len();
     if hits.is_empty() && full_len >= 60 && default_bounds.0 > 20 {
         *hits = sub_search(query, (20, default_bounds.1));
-        sort_homolog_hits(hits);
+        sort_hits_with_order(hits, ranking_order);
     }
     if hits.is_empty() || full_len < 60 {
         return;
@@ -1156,7 +1207,7 @@ pub(super) fn finalize_multidomain_homolog_hits<F>(
         }
     }
     if added_any {
-        sort_homolog_hits(hits);
+        sort_hits_with_order(hits, ranking_order);
     }
     partition_domain_leaders_first(hits);
 }

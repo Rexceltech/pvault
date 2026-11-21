@@ -59,6 +59,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) refuted_3d_metal_spans: &'a [(&'static str, [u16; 2])],
     pub(crate) verified_3d_hx3h_spans: &'a [[u16; 2]],
     pub(crate) metal_coordinated_residues: &'a [ConstructPos1],
+    pub(crate) pdom_sea_spans: &'a [ConstructSpan1],
 }
 
 pub(crate) fn scan_sequence_motifs_with_projected_3di(
@@ -198,6 +199,7 @@ struct SpineMotifPartitionSpec<'a> {
     mature_span: Option<ConstructSpan1>,
     topology_spans: &'a [TopologySpanDto],
     metal_coordinated_residues: &'a [ConstructPos1],
+    pdom_sea_spans: &'a [ConstructSpan1],
 }
 
 fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> PartitionedChainMotifs {
@@ -224,6 +226,7 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         refuted_3d_metal_spans: &spec.spine.core.refuted_3d_metal_spans,
         verified_3d_hx3h_spans: &spec.spine.core.verified_3d_hx3h_spans,
         metal_coordinated_residues: spec.metal_coordinated_residues,
+        pdom_sea_spans: spec.pdom_sea_spans,
     };
     let mut out = partition_chain_motifs(&spec.spine.matched_motifs, &ctx);
     for &cf in &spec.spine.verified_3d_cofactors {
@@ -240,6 +243,7 @@ pub(super) fn partition_and_merge_chain_motifs(
     (soluble_core_crop, cleavage_profile): (&SolubleCoreCropDto, &CleavageMatureProfileDto),
     raw_cofactor_hints: Vec<String>,
     evo_3d: &ChainEvolutionaryAnd3dExtras,
+    pdom_sea_spans: &[ConstructSpan1],
 ) -> PartitionedChainMotifs {
     let sp_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
     let metal_coordinated_residues = evo_3d
@@ -257,6 +261,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         mature_span: cleavage_profile.mature_span,
         topology_spans: &soluble_core_crop.topology_spans,
         metal_coordinated_residues,
+        pdom_sea_spans,
     });
     merge_extra_cofactors(
         &mut motifs.cofactors,
@@ -611,6 +616,16 @@ fn collect_matched_catalog_motif(
         m.category,
         pvault_query::prosite::MotifCategory::CofactorMetal
     ) {
+        // INV-D1-COFACTOR-SEA-5: exclude the 5 degenerate non-PROSITE 1D cofactor regexes from
+        // automatic `COFACTOR_SUPPLEMENTATION_HINT` emission while keeping them intact in
+        // `pvault-core::prosite::CURATED_MOTIFS` for explicit Query DSL searches and preserving
+        // 3D-corroborated `his_metal_hx3h` (`verified_3d_hx3h_spans` -> `Geometry3d`).
+        if matches!(
+            m.id.as_str(),
+            "zinc_hook_cxxc" | "radical_sam_cxxxcyyc" | "plp_schiff_base_lys" | "rossmann_gxggxg"
+        ) {
+            return;
+        }
         let provenance = if m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h" {
             if !m.spans.iter().any(|sp| {
                 ctx.verified_3d_hx3h_spans
@@ -657,6 +672,12 @@ fn append_sea_autoproteolysis_if_eligible(
     ploop_spans: &[[u16; 2]],
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
 ) {
+    // INV-D1-COFACTOR-SEA-5: require pre-DOMAK `.pdom` Pfam `PF01390` (SEA domain) overlap in
+    // addition to secretory/membrane compartment eligibility so bacterial SP+ proteins never emit
+    // false `@sea_autoproteolysis` warnings on incidental 5-mer `G-S-[IVL]-[IVL]-[IVLA]` hits.
+    if ctx.pdom_sea_spans.is_empty() {
+        return;
+    }
     let sea_compartment_eligible = ctx.intent == ConstructCompartmentIntent::Secreted
         || ctx.has_signal_peptide
         || ctx.tm_helices > 0;
@@ -675,6 +696,12 @@ fn append_sea_autoproteolysis_if_eligible(
         }
         let start_1based = u16::try_from(i + 1).unwrap_or(u16::MAX);
         let end_1based = start_1based.saturating_add(4);
+        let Some(sp) = ConstructSpan1::from_raw_1based(start_1based, end_1based) else {
+            continue;
+        };
+        if !ctx.pdom_sea_spans.iter().any(|sea| sea.overlaps(sp)) {
+            continue;
+        }
         if let Some(core) = ctx.target_core_bounds
             && (start_1based < core.start_1based() || end_1based > core.end_1based())
         {
@@ -693,10 +720,7 @@ fn append_sea_autoproteolysis_if_eligible(
                 pvault_3d::is_residue_in_alpha_helix_3d_with_gaps(atoms, atom_idx, ctx.gap_runs)
             })
         });
-        if !overlaps_ploop
-            && !helical_cleavage_site
-            && let Some(sp) = ConstructSpan1::from_raw_1based(start_1based, end_1based)
-        {
+        if !overlaps_ploop && !helical_cleavage_site {
             liability_motifs.push(StructuredLiabilityMotif::from_parts(
                 "sea_autoproteolysis",
                 "SEA-domain Gly|Ser autoproteolysis consensus",
@@ -799,6 +823,7 @@ mod tests {
                 refuted_3d_metal_spans: &[],
                 verified_3d_hx3h_spans: &[],
                 metal_coordinated_residues: &[],
+                pdom_sea_spans: &[],
             }
         }
 

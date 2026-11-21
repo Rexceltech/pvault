@@ -867,7 +867,20 @@ fn compact_evaluate_construct_with_limit(
         return Ok(val);
     }
 
-    apply_stage2_construct_compaction(resp, stage0_orig_diag_count);
+    // INV-D1-MCP-COMPACT-7: progressive fit-checked Stage 2a/2b/2c trimming bulk epistasis,
+    // verbose Info/Skipped rows, multimer epistasis shells, and Warning remediations BEFORE
+    // dropping any Error/Warning diagnostic or requested `construct_rescue`/`recommended_variants`.
+    apply_stage2a_trim_info_and_epistasis(resp, stage0_orig_diag_count);
+    if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
+        return Ok(val);
+    }
+
+    apply_stage2b_trim_multimer_epistasis_and_warning_remediations(resp, stage0_orig_diag_count);
+    if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
+        return Ok(val);
+    }
+
+    apply_stage2c_compact_rescue_and_surface(resp, stage0_orig_diag_count);
     if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
         return Ok(val);
     }
@@ -975,10 +988,17 @@ fn compact_chain_stage1(ch: &mut McpChainViabilityWire, is_single_chain: bool) {
         surf.disulfide_pairs.truncate(cap);
     }
     if let Some(ref mut rescue) = ch.construct_rescue {
+        let max_variant_muts = ch
+            .recommended_variants
+            .iter()
+            .map(|v| v.mutations_applied.len())
+            .max()
+            .unwrap_or(0);
+        let pross_cap = max_variant_muts.clamp(if is_single_chain { 2 } else { 1 }, 4);
+        rescue.pross_rescue_mutations.truncate(pross_cap);
         rescue
-            .pross_rescue_mutations
+            .serp_patches
             .truncate(if is_single_chain { 2 } else { 1 });
-        rescue.serp_patches.truncate(1);
         rescue.rescue_note = None;
     }
 }
@@ -1011,7 +1031,7 @@ fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
     }
 }
 
-fn apply_stage2_construct_compaction(
+fn apply_stage2a_trim_info_and_epistasis(
     resp: &mut McpEvaluateConstructResponse,
     stage0_orig_diag_count: usize,
 ) {
@@ -1030,10 +1050,6 @@ fn apply_stage2_construct_compaction(
             || d.code == "CLADE_CONSERVATION_SKIPPED"
             || d.code == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED"
     });
-    compact_diagnostics_pinned_round_robin(
-        &mut report.diagnostics,
-        if is_single_chain { 16 } else { 8 },
-    );
     update_diagnostics_truncated_count(report, stage0_orig_diag_count);
     for d in &mut report.diagnostics {
         if !matches!(
@@ -1056,7 +1072,6 @@ fn apply_stage2_construct_compaction(
         if let Some(ref mut ep) = ch.epistasis {
             ep.top_couplings.clear();
         }
-        ch.recommended_variants.clear();
         ch.backup_orthologs.clear();
         ch.violations.truncate(3);
         ch.inter_domain_linkers.truncate(2);
@@ -1080,6 +1095,37 @@ fn apply_stage2_construct_compaction(
             cbuf.strip_titration_curves();
         }
         ch.boundary_cap_audit = None;
+    }
+}
+
+fn apply_stage2b_trim_multimer_epistasis_and_warning_remediations(
+    resp: &mut McpEvaluateConstructResponse,
+    stage0_orig_diag_count: usize,
+) {
+    let report = &mut resp.report;
+    let is_single_chain = report.chains.len() <= 1;
+    report.diagnostics.retain(|d| {
+        d.chain_id.is_none()
+            || matches!(
+                d.severity,
+                ConstructDiagnosticSeverity::Error | ConstructDiagnosticSeverity::Warning
+            )
+    });
+    update_diagnostics_truncated_count(report, stage0_orig_diag_count);
+    for d in &mut report.diagnostics {
+        if d.severity != ConstructDiagnosticSeverity::Error {
+            d.remediation = None;
+        }
+    }
+    for ch in &mut report.chains {
+        if !is_single_chain {
+            ch.epistasis = None;
+            ch.cropped_buffer_audit = None;
+            ch.domains.clear();
+            ch.inter_domain_linkers.clear();
+            ch.putative_nglyc_positions.clear();
+            ch.template_mutations.clear();
+        }
         if let Some(ref mut surf) = ch.surface_audit {
             surf.disulfide_pairs_total_count = surf
                 .disulfide_pairs_total_count
@@ -1087,11 +1133,23 @@ fn apply_stage2_construct_compaction(
             surf.exposed_free_cysteines.clear();
             surf.disulfide_pairs.clear();
         }
-        if let Some(ref mut rescue) = ch.construct_rescue {
-            rescue.pross_rescue_mutations.clear();
-            rescue.serp_patches.clear();
-            rescue.rescue_note = None;
-        }
+    }
+}
+
+fn apply_stage2c_compact_rescue_and_surface(
+    resp: &mut McpEvaluateConstructResponse,
+    stage0_orig_diag_count: usize,
+) {
+    let report = &mut resp.report;
+    let is_single_chain = report.chains.len() <= 1;
+    compact_diagnostics_pinned_round_robin(
+        &mut report.diagnostics,
+        if is_single_chain { 16 } else { 12 },
+    );
+    update_diagnostics_truncated_count(report, stage0_orig_diag_count);
+    for ch in &mut report.chains {
+        ch.recommended_variants.clear();
+        ch.construct_rescue = None;
     }
 }
 
@@ -1341,7 +1399,9 @@ mod tests {
             Some(1)
         );
 
-        apply_stage2_construct_compaction(&mut resp, orig_cnt);
+        apply_stage2a_trim_info_and_epistasis(&mut resp, orig_cnt);
+        apply_stage2b_trim_multimer_epistasis_and_warning_remediations(&mut resp, orig_cnt);
+        apply_stage2c_compact_rescue_and_surface(&mut resp, orig_cnt);
         let stage2_val = serde_json::to_value(&resp).unwrap();
         assert!(stage2_val["chains"][0]["cropped_buffer_audit"]["charge_epps_ph85"].is_number());
         assert_eq!(
@@ -1604,7 +1664,9 @@ mod tests {
             McpEvaluateConstructResponse::from_report("test".to_owned(), Some(0), report.clone());
         apply_stage1_construct_compaction(&mut resp, orig_total);
         assert_conserved(&resp.report);
-        apply_stage2_construct_compaction(&mut resp, orig_total);
+        apply_stage2a_trim_info_and_epistasis(&mut resp, orig_total);
+        apply_stage2b_trim_multimer_epistasis_and_warning_remediations(&mut resp, orig_total);
+        apply_stage2c_compact_rescue_and_surface(&mut resp, orig_total);
         assert!(
             resp.report
                 .diagnostics
@@ -1905,5 +1967,206 @@ mod tests {
 
     const fn c_idx_id(n: usize) -> usize {
         n + 100
+    }
+
+    fn make_d1_7_rescue_base_report() -> ConstructAuditReportDto {
+        use pvault_core::types::{ConstructPos1, ConstructSpan1};
+
+        let mut base_report = make_stage2_test_report();
+        base_report.chains[0].construct_rescue = Some(ConstructRescueReportDto {
+            n_degron_audit: base_report.chains[0]
+                .cleavage_profile
+                .mature_n_degron
+                .clone(),
+            pross_rescue_mutations: (1..=4u16)
+                .map(|i| ProssRescueMutationDto {
+                    position_1based: ConstructPos1::new(i * 10).unwrap(),
+                    wt_aa: 'V',
+                    target_aa: 'E',
+                    wt_sap_8a: 1.5,
+                    predicted_delta_sap_8a: -1.1,
+                    pssm_log2_odds: 1.8,
+                    homolog_freq_pct: 65,
+                    shannon_entropy_bits: 1.2,
+                })
+                .collect(),
+            serp_patches: Vec::new(),
+            rescue_note: Some("PROSS surface solubilization".to_owned()),
+        });
+        base_report.chains[0]
+            .recommended_variants
+            .push(SynthesizedConstructVariantDto {
+                variant_id: "pross_top3".to_owned(),
+                label: "PROSS Top-3".to_owned(),
+                rationale: "Solubilize exposed hydrophobic patch".to_owned(),
+                crop_span: ConstructSpan1::from_raw_1based(1, 60).unwrap(),
+                mutations_applied: vec!["V10E".to_owned(), "V20E".to_owned(), "V30E".to_owned()],
+                mutation_count: 3,
+                predicted_delta_sap_8a: -2.5,
+                mw_da: 6500.0,
+                isoelectric_point: 5.9,
+                net_charge_ph74: -6.0,
+                gravy: -0.7,
+                delta_gravy: -0.2,
+                remaining_exposed_free_cys: 0,
+                sequence: "ACDEFGHIKLMNPQRSTVWY".to_owned(),
+                fasta_snippet: ">pross\nACDEFGHIKLMNPQRSTVWY\n".to_owned(),
+            });
+        base_report
+    }
+
+    #[test]
+    fn d1_7_eight_chain_compaction_preserves_warnings_rescue_and_exact_diag_counts() {
+        use pvault_core::biophysics::{
+            ConstructDiagnosticCategory as Cat, ConstructDiagnosticSeverity as Sev,
+        };
+
+        let mut rep8 = make_d1_7_rescue_base_report();
+        let template_ch = rep8.chains[0].clone();
+        rep8.chains.clear();
+        rep8.diagnostics.clear();
+        rep8.diagnostics
+            .push(ConstructDiagnosticItemDto::for_complex(
+                Sev::Error,
+                Cat::MultimerCoEvolution,
+                "MULTIMER_COMPARTMENT_CONFLICT",
+                "Compartment conflict across chains.".to_owned(),
+            ));
+        for c_idx in 1..=8u32 {
+            let mut ch = template_ch.clone();
+            ch.chain_id = c_idx;
+            ch.header = format!("SUBUNIT_{c_idx}");
+            rep8.chains.push(ch);
+            rep8.diagnostics.push(ConstructDiagnosticItemDto {
+                severity: Sev::Warning,
+                category: Cat::SurfaceAndDisulfide,
+                chain_id: Some(c_idx),
+                chain_header: Some(format!("SUBUNIT_{c_idx}")),
+                construct_state: Some(ConstructDiagnosticState::Both),
+                span: None,
+                code: "EXPOSED_FREE_CYSTEINE_3D".to_owned(),
+                message: format!("Chain {c_idx} has an exposed free cysteine."),
+                remediation: Some("Mutate Cys to Ser or Ala.".to_owned()),
+                action_kind: None,
+                action_payload: None,
+            });
+            rep8.diagnostics.push(ConstructDiagnosticItemDto {
+                severity: Sev::Info,
+                category: Cat::EvolutionaryEpistasis,
+                chain_id: Some(c_idx),
+                chain_header: Some(format!("SUBUNIT_{c_idx}")),
+                construct_state: Some(ConstructDiagnosticState::Both),
+                span: None,
+                code: "CLADE_DIVERGENCE_INFO".to_owned(),
+                message: "Verbose clade divergence informational note.".to_owned(),
+                remediation: None,
+                action_kind: None,
+                action_payload: None,
+            });
+        }
+        let stage0_diags_8 = rep8.diagnostics.len();
+        let mut resp8 = McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, rep8);
+        let val8 =
+            compact_evaluate_construct_for_id(&mut resp8, &json!(801)).expect("8-chain compaction");
+        let frame8 = ToolEnvelopeMode::TextContentOnly
+            .wrap_tool_payload(json!(801), &val8)
+            .unwrap();
+        let bytes8 = serde_json::to_string(&frame8).unwrap().len();
+        assert!(
+            bytes8 < MAX_MCP_RESPONSE_BYTES,
+            "8-chain payload must fit < 16384 B, got {bytes8}"
+        );
+        let diags8 = val8["diagnostics"].as_array().expect("diagnostics array");
+        let err_warn_8 = diags8
+            .iter()
+            .filter(|d| matches!(d["severity"].as_str(), Some("error" | "warning")))
+            .count();
+        assert_eq!(
+            err_warn_8, 9,
+            "8-chain compaction must preserve all 9 Error+Warning diagnostics"
+        );
+        let retained_8 = diags8.len();
+        let truncated_8 =
+            usize::try_from(val8["diagnostics_truncated_count"].as_u64().unwrap_or(0))
+                .expect("u64 fits");
+        assert_eq!(
+            retained_8 + truncated_8,
+            stage0_diags_8,
+            "diagnostics_truncated_count must conserve exact stage0 count"
+        );
+        // Coherence on 8-chain: Stage 2c drops variants and rescue arrays together (never emitting an
+        // empty `{}` construct_rescue shell or fewer pross_rescue_mutations than a retained variant).
+        for ch_val in val8["chains"].as_array().expect("chains array") {
+            let max_var_muts = ch_val
+                .get("recommended_variants")
+                .and_then(Value::as_array)
+                .map_or(0, |vars| {
+                    vars.iter()
+                        .filter_map(|v| v["mutations_applied"].as_array().map(Vec::len))
+                        .max()
+                        .unwrap_or(0)
+                });
+            if max_var_muts > 0 {
+                let pross_len = ch_val["construct_rescue"]["pross_rescue_mutations"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+                assert!(pross_len >= max_var_muts);
+            } else if let Some(rescue_obj) =
+                ch_val.get("construct_rescue").and_then(Value::as_object)
+            {
+                assert!(
+                    !rescue_obj.is_empty(),
+                    "Stage 2c must not emit empty construct_rescue shell: {ch_val}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn d1_7_single_chain_rescue_keeps_pross_mutations_coherent_with_recommended_variant() {
+        let mut resp1 = McpEvaluateConstructResponse::from_report(
+            "sprot".to_owned(),
+            None,
+            make_d1_7_rescue_base_report(),
+        );
+        let val1 =
+            compact_evaluate_construct_for_id(&mut resp1, &json!(101)).expect("1-chain compaction");
+        assert!(
+            val1["chains"][0]["construct_rescue"]["pross_rescue_mutations"]
+                .as_array()
+                .is_some_and(|m| m.len() >= 3 && m.len() <= 4),
+            "1-chain compaction must preserve >=3 (<=4) pross_rescue_mutations coherent with pross_top3: {}",
+            val1["chains"][0]["construct_rescue"]
+        );
+    }
+
+    #[test]
+    fn d1_7_sixteen_chain_compaction_fits_under_16kib_and_conserves_diag_counts() {
+        let mut rep16 = make_d1_7_rescue_base_report();
+        let template16 = rep16.chains[0].clone();
+        rep16.chains.clear();
+        for c_idx in 1..=16u32 {
+            let mut ch = template16.clone();
+            ch.chain_id = c_idx;
+            ch.header = format!("CHAIN16_{c_idx:02}_HEAVY");
+            rep16.chains.push(ch);
+        }
+        let stage0_diags_16 = rep16.diagnostics.len();
+        let mut resp16 = McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, rep16);
+        let val16 = compact_evaluate_construct_for_id(&mut resp16, &json!(1601))
+            .expect("16-chain compaction");
+        let frame16 = ToolEnvelopeMode::TextContentOnly
+            .wrap_tool_payload(json!(1601), &val16)
+            .unwrap();
+        let bytes16 = serde_json::to_string(&frame16).unwrap().len();
+        assert!(
+            bytes16 < MAX_MCP_RESPONSE_BYTES,
+            "16-chain payload must fit < 16384 B, got {bytes16}"
+        );
+        let retained_16 = val16["diagnostics"].as_array().map_or(0, Vec::len);
+        let truncated_16 =
+            usize::try_from(val16["diagnostics_truncated_count"].as_u64().unwrap_or(0))
+                .expect("u64 fits");
+        assert_eq!(retained_16 + truncated_16, stage0_diags_16);
     }
 }

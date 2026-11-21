@@ -273,7 +273,7 @@ fn test_storage_discovery_and_epistasis_asr_invariants() {
         .evaluate_construct_fitness(cid0, &prof, &bad_construct)
         .unwrap();
     assert!(fit.delta_e_total < -1.0);
-    assert_eq!(fit.effect_class, MutationalEffectClass::Destabilizing);
+    assert_eq!(fit.effect_class, Some(MutationalEffectClass::Destabilizing));
 
     // 6. Ancestral Sequence Reconstruction (ASR)
     let tree = reader

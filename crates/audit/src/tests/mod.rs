@@ -10,3 +10,4 @@ mod ortholog_ranking_and_polish;
 mod pr3_retirement_and_cofactors;
 mod preflight_and_dto;
 mod wave_c1_quaternary_and_compartments;
+mod wave_d1_remediation;

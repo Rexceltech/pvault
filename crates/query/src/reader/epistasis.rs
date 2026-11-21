@@ -982,7 +982,10 @@ mod tests {
         let fitness = reader.evaluate_construct_fitness(cid, &clade, &construct)?;
         assert_eq!(fitness.mutated_positions, 2);
         assert!(fitness.delta_e_epistatic <= 0.0);
-        assert_eq!(fitness.effect_class, MutationalEffectClass::Destabilizing);
+        assert_eq!(
+            fitness.effect_class,
+            Some(MutationalEffectClass::Destabilizing)
+        );
         Ok(())
     }
 

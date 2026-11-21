@@ -2,6 +2,8 @@
 
 use super::motifs::scan_sequence_motifs_with_projected_3di;
 use super::{ChainAuditExecutionMode, PrecomputedChainSpine};
+use crate::ExactMemberAnchor;
+use crate::ExactMemberMatchFrame;
 use crate::dto::SharedPdbAssemblyDto;
 use crate::projection::AtomConstructProjection;
 use crate::sibling_assembly::{
@@ -9,7 +11,6 @@ use crate::sibling_assembly::{
     SubunitEquivalencePartition, has_min_interchain_ca_contacts, transform_backbone_atoms,
 };
 use crate::surface_and_rescue::{PrecomputedChainSpineCore, single_non_signal_tm_span};
-use core::num::NonZeroU32;
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ConstructCompartmentIntent, SignalPeptideOverride, SolubleCoreCropDto,
@@ -23,7 +24,7 @@ use pvault_core::types::{
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::TransitiveClusterHit;
-use pvault_query::reader::{LookupQuery, VaultLookupExt};
+use pvault_query::service::VaultService;
 use pvault_query::service::colabfold::ChainClusterHitCsr;
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
@@ -103,45 +104,98 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         chain_residues: &[Residue],
         top_hit: Option<&TransitiveClusterHit>,
+        exact_member_anchor: Option<ExactMemberAnchor>,
     ) -> (SignalPeptideOverride, Option<u8>) {
         if !self.reader().has_curated_signal_peptide() {
             return (SignalPeptideOverride::Predicted, None);
         }
-        let exact_sid = top_hit
-            .filter(|h| {
-                h.pct_id_aligned == 100
-                    && h.cov_query == 100
-                    && usize::from(h.centroid_len) == chain_residues.len()
-            })
-            .map(|h| h.centroid_seq_id)
-            .filter(|&sid| {
-                self.reader()
-                    .decode_sequence(sid)
-                    .is_ok_and(|seq| seq == chain_residues)
-            })
-            .or_else(|| {
-                self.reader()
-                    .lookup_sequences(LookupQuery::BySequenceHash {
-                        residues: chain_residues,
-                        limit: NonZeroU32::MIN,
-                    })
-                    .ok()
-                    .and_then(|mut recs| recs.pop().map(|r| r.seq_id))
-            });
-        let Some(sid) = exact_sid else {
+        let anchor = exact_member_anchor.or_else(|| {
+            top_hit
+                .filter(|h| {
+                    h.pct_id_aligned == 100
+                        && h.cov_query == 100
+                        && usize::from(h.centroid_len) == chain_residues.len()
+                })
+                .map(|h| h.centroid_seq_id)
+                .filter(|&sid| {
+                    self.reader()
+                        .decode_sequence(sid)
+                        .is_ok_and(|seq| seq == chain_residues)
+                })
+                .map(|seq_id| ExactMemberAnchor {
+                    seq_id,
+                    match_frame: ExactMemberMatchFrame::NTermFlush,
+                })
+        });
+        let Some(anchor) = anchor else {
             return (SignalPeptideOverride::Predicted, None);
         };
         let view = self.reader().index_view();
         let Some(soa) = view.soa_biophys() else {
             return (SignalPeptideOverride::Predicted, None);
         };
-        let raw = soa.raw_seq_biophys(sid.get() as usize);
+        let raw = soa.raw_seq_biophys(anchor.seq_id.get() as usize);
         let sp_flag = unpack_topology_sp(raw.topology_q);
         let stored_tm = unpack_topology_tm(raw.topology_q);
-        (
-            SignalPeptideOverride::curated_flag(sp_flag),
-            (stored_tm < TOPOLOGY_TM_SENTINEL).then_some(stored_tm),
-        )
+        match anchor.match_frame {
+            ExactMemberMatchFrame::NTermFlush => (
+                SignalPeptideOverride::curated_flag(sp_flag),
+                (stored_tm < TOPOLOGY_TM_SENTINEL).then_some(stored_tm),
+            ),
+            // INV-D1-EXACT-ANCHOR-4: when an N-terminal synthetic cassette shifts coordinates,
+            // never force `Curated { has_signal_peptide: true }` at construct residue 1 so
+            // `resolve_cassette_signal_peptide` localizes buried SPs cleanly at `sp_start > 1`.
+            ExactMemberMatchFrame::NTermCassetteShifted => {
+                if sp_flag {
+                    (SignalPeptideOverride::Predicted, None)
+                } else {
+                    (SignalPeptideOverride::curated_flag(false), None)
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "tm_score in [0.0, 1.0] scaled by 1000 fits cleanly in i32"
+    )]
+    fn resolve_stage5_structural_3d_fallback(
+        self,
+        chain_residues: &[Residue],
+        structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
+    ) -> Option<PrecomputedCluster3d> {
+        let mut eligible: Vec<&pvault_storage::p3d::P3dStructuralSearchHitDto> = structural_hits
+            .iter()
+            .filter(|h| h.pct_id_1d >= 40 && h.cov_query >= 50)
+            .collect();
+        if eligible.is_empty() {
+            return None;
+        }
+        eligible.sort_unstable_by_key(|h| {
+            let tm_milli = (h.tm_score.clamp(0.0, 1.0) * 1000.0).round() as i32;
+            (
+                core::cmp::Reverse(h.pct_id_1d),
+                core::cmp::Reverse(h.cov_query),
+                core::cmp::Reverse(pvault_core::types::StructureSource::is_experimental_label(
+                    &h.source,
+                )),
+                core::cmp::Reverse(tm_milli),
+                h.chain_id,
+            )
+        });
+        for hit in eligible {
+            let Some(p3d_cid) = P3dChainId::new(hit.chain_id) else {
+                continue;
+            };
+            let Some(loaded) = self.load_p3d_chain_as_precomputed(p3d_cid) else {
+                continue;
+            };
+            if VaultService::<S>::precomputed_3d_matches_construct_homology(&loaded, chain_residues)
+            {
+                return Some(loaded);
+            }
+        }
+        None
     }
 
     fn build_fresh_chain_spine(
@@ -150,6 +204,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         execution_mode: ChainAuditExecutionMode,
         target_cid: Option<ClusterId>,
         top_cluster_hit: Option<&TransitiveClusterHit>,
+        exact_member_anchor: Option<ExactMemberAnchor>,
         structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
     ) -> PrecomputedChainSpine {
         if execution_mode == ChainAuditExecutionMode::NucleotideLikeShortCircuit {
@@ -157,6 +212,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         let pre_resolved_3d = if execution_mode == ChainAuditExecutionMode::FullProtein {
             self.resolve_chain_precomputed_3d(&chain.header, &chain.residues, target_cid)
+                .or_else(|| {
+                    self.resolve_stage5_structural_3d_fallback(&chain.residues, structural_hits)
+                })
                 .map(std::sync::Arc::new)
         } else {
             None
@@ -164,7 +222,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let chain_slice = chain.as_polypeptide_slice();
         let (sp_override, curated_stored_tm) =
             if execution_mode == ChainAuditExecutionMode::FullProtein {
-                self.resolve_chain_curated_sp_context(&chain.residues, top_cluster_hit)
+                self.resolve_chain_curated_sp_context(
+                    &chain.residues,
+                    top_cluster_hit,
+                    exact_member_anchor,
+                )
             } else {
                 (SignalPeptideOverride::Predicted, None)
             };
@@ -218,6 +280,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         asm_input: &AssemblyInterfaceMaskInput<'_>,
         primary_clusters: &ChainClusterHitCsr,
+        exact_member_anchors: &[Option<ExactMemberAnchor>],
         explicit_cid: Option<ClusterId>,
         chain_modes: &[ChainAuditExecutionMode],
     ) -> Vec<PrecomputedChainSpine> {
@@ -284,6 +347,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 mode,
                 target_cid,
                 primary_clusters.hits_for_chain(idx).first(),
+                exact_member_anchors.get(idx).copied().flatten(),
                 asm_input.per_chain_hits.hits_for_chain(idx),
             );
             spines.push(spine);

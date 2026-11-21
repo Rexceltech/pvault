@@ -564,7 +564,7 @@ pub(crate) struct AuditArgs {
     #[arg(short, long, conflicts_with = "cluster_id")]
     pub(crate) family: Option<String>,
     /// Optional candidate construct sequence or inline FASTA (`>chainA\nACDEF...`)
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) construct_seq: Option<String>,
     /// Optional multi-chain FASTA file path or inline FASTA string for construct audit
     #[arg(long)]
@@ -572,7 +572,7 @@ pub(crate) struct AuditArgs {
     /// Expression compartment intent (`cytosolic`, `secreted`, or `membrane`)
     #[arg(long, value_enum, ignore_case = true, default_value_t = CliCompartmentIntent::Cytosolic)]
     pub(crate) intent: CliCompartmentIntent,
-    /// Taxonomic paralog pairing strategy for multi-chain constructs (`greedy` or `operon`)
+    /// Taxonomic paralog pairing strategy for multi-chain constructs (`greedy` [alias: `best`] or `operon`)
     #[arg(long, value_enum, ignore_case = true, default_value_t = CliPairingStrategy::Greedy)]
     pub(crate) pairing: CliPairingStrategy,
     /// Optional FASTA file of up to 128 candidate constructs for hoisted leaderboard ranking (`RM-43`)

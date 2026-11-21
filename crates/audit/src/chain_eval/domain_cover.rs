@@ -10,7 +10,7 @@ use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::{TransitiveClusterHit, spans1_overlap};
 use pvault_query::reader::{
     CladeConservationProfile, ConstructViolationEvalSpec, HoistedClusterEpistasisTable,
-    VaultViewportExt, evaluate_construct_domain_violations,
+    VaultViewportExt, ViolationSeverityTier, evaluate_construct_domain_violations,
     project_model_atom_contacts_to_centroid_cols,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
@@ -128,18 +128,17 @@ impl MultiDomainFitnessAccumulator {
         self.summary.delta_e_indep += win_fit.delta_e_indep;
         self.summary.delta_e_epistatic += win_fit.delta_e_epistatic;
         self.summary.delta_e_total += win_fit.delta_e_total;
-        if win_fit.mutated_positions > 0
-            || win_fit.effect_class == MutationalEffectClass::Destabilizing
+        if (win_fit.mutated_positions > 0
+            || win_fit.effect_class == Some(MutationalEffectClass::Destabilizing))
+            && let Some(ec) = win_fit.effect_class
         {
-            self.worst_mutated_tier = Some(
-                self.worst_mutated_tier
-                    .map_or(win_fit.effect_class, |prev| prev.min(win_fit.effect_class)),
-            );
+            self.worst_mutated_tier = Some(self.worst_mutated_tier.map_or(ec, |prev| prev.min(ec)));
         }
         let global_tier = MutationalEffectClass::from_delta_e(self.summary.delta_e_total);
-        self.summary.effect_class = self
-            .worst_mutated_tier
-            .map_or(global_tier, |worst| global_tier.min(worst));
+        self.summary.effect_class = Some(
+            self.worst_mutated_tier
+                .map_or(global_tier, |worst| global_tier.min(worst)),
+        );
     }
 }
 
@@ -227,6 +226,15 @@ struct FitnessEvalOutcome {
 struct FitnessUnanchoredGuard {
     has_explicit_reference_parent: bool,
     has_unanchored_impossible_site: bool,
+    has_unanchored_ultraconserved_deletion: bool,
+}
+
+#[inline]
+fn has_ultraconserved_internal_deletion(violations: &[ConstructColumnViolationDto]) -> bool {
+    violations.iter().any(|v| {
+        v.defect_kind == ConstructDefectKind::Deleted
+            && v.severity_tier == ViolationSeverityTier::UltraconservedError
+    })
 }
 
 fn build_multidomain_fitness_outcome(
@@ -256,11 +264,13 @@ fn build_multidomain_fitness_outcome(
         summary.reference_accession = primary_centroid_acc;
         summary.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
         if !unanchored_guard.has_explicit_reference_parent {
-            if unanchored_guard.has_unanchored_impossible_site {
-                summary.effect_class = MutationalEffectClass::Destabilizing;
-            } else if summary.effect_class == MutationalEffectClass::Destabilizing {
-                summary.effect_class = MutationalEffectClass::NearlyNeutral;
-            }
+            summary.effect_class = if unanchored_guard.has_unanchored_impossible_site
+                || unanchored_guard.has_unanchored_ultraconserved_deletion
+            {
+                Some(MutationalEffectClass::Destabilizing)
+            } else {
+                None
+            };
         }
         FitnessEvalOutcome {
             construct_fitness: Some(summary),
@@ -355,7 +365,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         chain: &ParsedFastaChain,
         domain_cover: &[&TransitiveClusterHit],
         query: &ConstructAuditQuery<'_>,
-        is_seeded_unique_member: bool,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         contact_positions: &[u16],
     ) -> (
@@ -366,9 +375,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             HoistedClusterEpistasisTable,
         )>,
     ) {
-        let has_explicit_reference_parent = query.cluster_selector.is_some()
-            || query.batch_construct_seqs.is_some()
-            || (query.dms_span.is_some() && !is_seeded_unique_member);
+        // INV-D1-DMS-PARENT-1: only an explicit `--cluster-id` / `--family` reference parent
+        // promotes clade divergence to `ULTRACONSERVED_VIOLATION` (`Error`).
+        let has_explicit_reference_parent = query.cluster_selector.is_some();
         let windows = compute_domain_cover_windows(domain_cover, chain.residues.len());
         let mut table_cache: Vec<(
             ClusterId,
@@ -458,6 +467,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             FitnessUnanchoredGuard {
                 has_explicit_reference_parent,
                 has_unanchored_impossible_site: any_unanchored_impossible_site,
+                has_unanchored_ultraconserved_deletion: has_ultraconserved_internal_deletion(
+                    &merged_violations,
+                ),
             },
         );
         finalize_multidomain_evo_extras(
@@ -509,7 +521,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         chain: &ParsedFastaChain,
         target_cid: Option<ClusterId>,
         query: &ConstructAuditQuery<'_>,
-        is_seeded_unique_member: bool,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         contact_positions: &[u16],
     ) -> (
@@ -539,9 +550,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let is_exact_vault_member =
             self.reader()
                 .is_exact_cluster_member(cid, &hoisted.centroid_residues, &chain.residues);
-        let has_explicit_reference_parent = query.cluster_selector.is_some()
-            || query.batch_construct_seqs.is_some()
-            || (query.dms_span.is_some() && !is_seeded_unique_member);
+        // INV-D1-DMS-PARENT-1: only an explicit `--cluster-id` / `--family` reference parent
+        // promotes clade divergence to `ULTRACONSERVED_VIOLATION` (`Error`).
+        let has_explicit_reference_parent = query.cluster_selector.is_some();
         let projected_contacts: Vec<CentroidCol0> = pre_resolved_3d.map_or_else(Vec::new, |p3d| {
             project_model_atom_contacts_to_centroid_cols(
                 p3d.active_3d_residues(),
@@ -581,11 +592,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             fit.reference_accession = centroid_acc;
             fit.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
             if !has_explicit_reference_parent {
-                if has_unanchored_impossible_site {
-                    fit.effect_class = MutationalEffectClass::Destabilizing;
-                } else if fit.effect_class == MutationalEffectClass::Destabilizing {
-                    fit.effect_class = MutationalEffectClass::NearlyNeutral;
-                }
+                fit.effect_class = if has_unanchored_impossible_site
+                    || has_ultraconserved_internal_deletion(&violations)
+                {
+                    Some(MutationalEffectClass::Destabilizing)
+                } else {
+                    None
+                };
             }
             (Some(fit), None, None, None)
         };

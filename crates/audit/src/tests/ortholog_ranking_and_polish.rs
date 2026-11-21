@@ -439,7 +439,6 @@ fn build_disordered_overhang_crop_fixture(
         trimmed_n_term_residues: 0,
         trimmed_c_term_residues: 0,
         signal_peptide_cleavage_pos: None,
-        isoelectric_risk: pvault_core::biophysics::IsoelectricRiskTier::Safe,
         topology_spans: Vec::new(),
         rationale: Vec::new(),
         removed_functional_motifs: Vec::new(),

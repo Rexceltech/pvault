@@ -7,12 +7,12 @@ use crate::biophysics::composition::{
     COILED_COIL_STUTTER_HYSTERESIS_Q8, COILED_COIL_WINDOW, CoiledCoilOligomerState,
     ConstructTopologyMetrics, CoreAnchorKind, DEFAULT_TERMINAL_WINDOW_LEN,
     HESSA_TM_COOP_THRESHOLD_MCAL, HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN,
-    IsoelectricRiskTier, LUPAS_MTIDK_UNWEIGHTED_Q8_32, LUPAS_MTIDK_WEIGHTED_Q8_32,
-    MAX_TERMINAL_WINDOW_LEN, MIN_SIGNAL_PEPTIDE_SEQ_LEN, MIN_TERMINAL_WINDOW_LEN,
-    PackedSubwindowSlice, ProtectedCoreAnchor, SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10,
-    SEG20_LOW_COMPLEXITY_SUM_Q10, SP_SCAN_WINDOW, SP_UNPACK_WINDOW, SignalPeptideProvenance,
-    SolubleCoreCropDto, TerminalBiophysMetrics, TerminalMetricKind, TerminusKind, TopologySpanDto,
-    TopologySpanKind, compute_hydropathy_window_19_profile, compute_soluble_core_crop,
+    LUPAS_MTIDK_UNWEIGHTED_Q8_32, LUPAS_MTIDK_WEIGHTED_Q8_32, MAX_TERMINAL_WINDOW_LEN,
+    MIN_SIGNAL_PEPTIDE_SEQ_LEN, MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, ProtectedCoreAnchor,
+    SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10, SP_SCAN_WINDOW,
+    SP_UNPACK_WINDOW, SignalPeptideProvenance, SolubleCoreCropDto, TerminalBiophysMetrics,
+    TerminalMetricKind, TerminusKind, TopologySpanDto, TopologySpanKind,
+    compute_hydropathy_window_19_profile, compute_soluble_core_crop,
     compute_soluble_core_crop_ignoring_tm, compute_soluble_core_crop_with_anchors,
     count_coiled_coils_28, count_coiled_coils_28_packed, count_tm_helices_19,
     count_tm_helices_19_packed_with_termini, eval_construct_topology_packed_with_termini,
@@ -106,7 +106,6 @@ fn test_three_surface_reexport_parity() {
     assert_eq!(core::mem::size_of::<Option<TerminalMetricKind>>(), 1);
     assert_eq!(core::mem::size_of::<Option<TopologySpanKind>>(), 1);
     assert_eq!(core::mem::size_of::<Option<CoiledCoilOligomerState>>(), 1);
-    assert_eq!(core::mem::size_of::<Option<IsoelectricRiskTier>>(), 1);
     assert_eq!(core::mem::size_of::<Option<CoreAnchorKind>>(), 1);
 }
 
@@ -278,7 +277,6 @@ fn test_mw_bounds_hydropathy_profile_and_empty_soluble_crop() {
     let empty_crop: SolubleCoreCropDto = compute_soluble_core_crop(PolypeptideSlice::cropped(&[]));
     assert_eq!(empty_crop.recommended_span, None);
     assert!(!empty_crop.crop_applied);
-    assert_eq!(empty_crop.isoelectric_risk, IsoelectricRiskTier::Safe);
 
     // Inverted anchor endpoints normalize cleanly and clamp within 1..=seq_len
     let inv_anchor = ProtectedCoreAnchor::metal_cluster(45, 20, 40);

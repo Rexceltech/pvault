@@ -144,6 +144,7 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) paired_tax_ids: &'a [TaxId],
     pub(super) chain: &'a ParsedFastaChain,
     pub(super) cluster_hits: &'a [TransitiveClusterHit],
+    pub(super) exact_member_anchor: Option<crate::ExactMemberAnchor>,
     pub(super) bundle_opt: Option<&'a SynthesizedMsaBundle>,
     pub(super) query: &'a ConstructAuditQuery<'a>,
     pub(super) forced_cid: Option<ClusterId>,
@@ -230,11 +231,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             target_cid,
             base_crop,
         );
+        let primary_clade_total_seqs = evo_3d
+            .clade_profile
+            .as_ref()
+            .map(|p| p.total_cluster_seqs as usize);
         let (homolog_count, neff) = self.compute_chain_homolog_count_and_neff(
             input.cluster_hits,
             input.bundle_opt,
             target_cid,
             evo_3d.clade_neff,
+            primary_clade_total_seqs,
             query.candidate_seqs,
         );
         let centroid_residues = hoisted_tuple
@@ -250,9 +256,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         bio.longest_idr = soluble_core_crop.max_idr_span_len();
 
-        let target_core_bounds = cleavage_profile.target_core_span;
-        let mut motifs = partition_and_merge_chain_motifs(
+        let (domains_and_linkers, mut motifs) = self.evaluate_chain_domains_and_motifs(
             input,
+            &annotations,
             &bio,
             (&soluble_core_crop, &cleavage_profile),
             raw_cofactor_hints,
@@ -260,12 +266,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
         let (backup_orthologs, ortholog_ctx) =
             self.resolve_chain_backup_orthologs_and_ctx(top_hit, chain_slice, &bio, input);
-        let domains_and_linkers = self.evaluate_chain_domains_and_linkers(
-            chain,
-            DomainEvalChainContext::from_audit(input, &annotations),
-            spine,
-            target_core_bounds,
-        );
         let (epistasis_gating_mode, epistasis) =
             hoisted_tuple.as_ref().map_or((None, None), |(g, r, _)| {
                 (Some(*g), query.include_epistasis.then(|| r.clone()))
@@ -298,6 +298,40 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &motifs.nglyc_spans,
         );
         (chain_dto, chain_diags, hoisted_tuple)
+    }
+
+    fn evaluate_chain_domains_and_motifs(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        annotations: &super::linkers_orthologs::ChainVaultAnnotations,
+        bio: &BiophysicsSummaryDto,
+        crop_and_cleavage: (
+            &pvault_core::biophysics::SolubleCoreCropDto,
+            &pvault_core::biophysics::CleavageMatureProfileDto,
+        ),
+        raw_cofactor_hints: Vec<String>,
+        evo_3d: &ChainEvolutionaryAnd3dExtras,
+    ) -> (
+        super::linkers_orthologs::ChainDomainsAndLinkers,
+        motifs::PartitionedChainMotifs,
+    ) {
+        // INV-D1-COFACTOR-SEA-5: evaluate `.pdom` domains before motif partitioning so pre-DOMAK
+        // `PF01390` (SEA domain) spans gate `@sea_autoproteolysis` with zero extra I/O.
+        let domains_and_linkers = self.evaluate_chain_domains_and_linkers(
+            input.chain,
+            DomainEvalChainContext::from_audit(input, annotations),
+            input.spine,
+            crop_and_cleavage.1.target_core_span,
+        );
+        let motifs = partition_and_merge_chain_motifs(
+            input,
+            bio,
+            crop_and_cleavage,
+            raw_cofactor_hints,
+            evo_3d,
+            &domains_and_linkers.pdom_sea_spans,
+        );
+        (domains_and_linkers, motifs)
     }
 
     fn resolve_chain_backup_orthologs_and_ctx(
@@ -354,12 +388,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             input.cluster_hits.first(),
             input.forced_cid,
             input.seeded_unique_member_sid,
+            input.exact_member_anchor.map(|a| a.seq_id),
             &mut raw_cofactor_hints,
         );
         for &sec_hit in domain_cover.iter().skip(1) {
             let _ = self.resolve_chain_vault_annotations(
                 input.chain,
                 Some(sec_hit),
+                None,
                 None,
                 None,
                 &mut raw_cofactor_hints,
@@ -378,7 +414,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let chain = input.chain;
         let query = input.query;
         let spine = input.spine;
-        let is_seeded_unique_member = input.seeded_unique_member_sid.is_some();
         let pre_resolved_3d = spine.pre_resolved_3d.as_deref();
         let raw_contacts = pre_resolved_3d.map_or(&[][..], |p| {
             p.resolved_3d.cofactor_contact_positions.as_slice()
@@ -389,7 +424,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     chain,
                     domain_cover,
                     query,
-                    is_seeded_unique_member,
                     pre_resolved_3d,
                     raw_contacts,
                 )
@@ -398,7 +432,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     chain,
                     target_cid,
                     query,
-                    is_seeded_unique_member,
                     pre_resolved_3d,
                     raw_contacts,
                 )
