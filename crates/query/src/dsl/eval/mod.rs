@@ -99,9 +99,15 @@ pub(crate) fn hydrate_biophysics_for_vault_seq(
     curated_sp: bool,
 ) -> BiophysicsSummaryDto {
     let residues = poly.residues();
-    if !residues.is_empty()
-        && let Some(topo) = soa_opt.and_then(|soa| resolve_exact_soa_topology(soa, seq_idx))
-    {
+    if residues.is_empty() {
+        let sp_override = if curated_sp {
+            SignalPeptideOverride::curated_flag(false)
+        } else {
+            SignalPeptideOverride::Predicted
+        };
+        return BiophysicsSummaryDto::from_polypeptide_with_sp_override(poly, sp_override);
+    }
+    if let Some(topo) = soa_opt.and_then(|soa| resolve_exact_soa_topology(soa, seq_idx)) {
         let comp = pvault_core::biophysics::AaComposition::from_residues(residues);
         let max_h19 = pvault_core::biophysics::max_hydropathy_window_19(residues);
         let sp_prov = if curated_sp {

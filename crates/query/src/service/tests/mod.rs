@@ -514,8 +514,9 @@ fn test_lookup_enrichment_policies_and_section6_topology_reuse() -> anyhow::Resu
     assert!(!LookupEnrichment::ExactBiophysics.includes_motifs());
     assert!(LookupEnrichment::WithMotifs.includes_motifs());
 
-    // Sequence containing @kinase_dfg motif ("VDFG" at pos 10..=17) plus amphipathic/charged flanks
-    let seq_str = "MKKLVVLLADFGVAAKKDEEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQ";
+    // Sequence containing @kinase_dfg motif ("VDFG") plus an unambiguous Hessa TM helix and low-complexity IDR tail
+    let seq_str =
+        "MKKLVVLLADFGVAAKKDEEFGHIKLMNPQRSTVWYLLLLLLLLLLLLLLLLLLLLLAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let a3m = format!("#KinaseTestFam\n>P12345_KIN\n{seq_str}\n");
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
     pvault_ingest::parse_a3m_stream(Cursor::new(a3m.as_bytes()), "KinaseTestFam", |c| {
@@ -568,17 +569,25 @@ fn test_lookup_enrichment_policies_and_section6_topology_reuse() -> anyhow::Resu
         expected_exact.longest_idr
     );
 
-    // Empty-residue slice must never inherit non-zero stored topology
-    let empty_bio = crate::dsl::eval::hydrate_biophysics_for_vault_seq(
-        PolypeptideSlice::with_termini(&[], SequenceTermini::NONE),
-        view.soa_biophys().as_ref(),
-        0,
-        false,
+    assert!(
+        expected_exact.tm_helices >= 1 && expected_exact.longest_idr >= 20,
+        "test fixture must carry non-zero Section 6 topology so empty-slice guard is exercised"
     );
-    assert_eq!(empty_bio.tm_helices, 0);
-    assert!(!empty_bio.has_signal_peptide);
-    assert_eq!(empty_bio.coiled_coils, 0);
-    assert_eq!(empty_bio.longest_idr, 0);
+
+    // Empty-residue slice must never inherit non-zero stored topology for either curated_sp = false or true
+    for curated_sp in [false, true] {
+        let empty_bio = crate::dsl::eval::hydrate_biophysics_for_vault_seq(
+            PolypeptideSlice::with_termini(&[], SequenceTermini::NONE),
+            view.soa_biophys().as_ref(),
+            0,
+            curated_sp,
+        );
+        assert!((empty_bio.pi - 7.0).abs() < 1e-6);
+        assert_eq!(empty_bio.tm_helices, 0);
+        assert!(!empty_bio.has_signal_peptide);
+        assert_eq!(empty_bio.coiled_coils, 0);
+        assert_eq!(empty_bio.longest_idr, 0);
+    }
 
     Ok(())
 }
