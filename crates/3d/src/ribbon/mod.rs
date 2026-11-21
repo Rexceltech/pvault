@@ -201,7 +201,6 @@ impl RibbonColorMode {
             self,
             Self::ConservationEntropy
                 | Self::HydrophobicityKd
-                | Self::ElectrostaticChargePh74
                 | Self::SurfaceAggregationPropensity
                 | Self::MutationalSensitivityDms
                 | Self::ContactEntropy8A

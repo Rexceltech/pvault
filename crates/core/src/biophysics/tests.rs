@@ -2248,3 +2248,184 @@ fn test_soluble_core_crop_contiguous_idr_union_is_permutation_invariant() {
     assert_eq!(huge.max_idr_span_len(), 320);
     assert_eq!(huge.max_idr_span_len_q(), 255);
 }
+
+#[test]
+fn test_wave_a1_selenocysteine_biophysics_titration_bounds_and_prosite_pruning() {
+    use crate::packed::pack_residues_5bit;
+    use crate::prosite::{CURATED_MOTIFS, PrositePattern, resolve_named_motif};
+
+    // 1. Exact Selenocysteine (U) mass (150.035 Da), pKa = 5.20, Q74_SEC ≈ -0.99373,
+    //    packed 5-bit parity, LinearPiPredicate parity, and scan_composition_and_hydro_w19 parity.
+    let pure_u = parse_seq("UUU");
+    let comp_u = AaComposition::from_residues(&pure_u);
+    assert_eq!(comp_u.canonical_len(), 0);
+    assert_eq!(comp_u.total_len(), 3);
+    assert_eq!(comp_u.sec_count(), 3);
+    assert_eq!(comp_u.non_canonical, 0);
+    let expected_mw_u = 18.015_28_f32 + 3.0 * SELENOCYSTEINE_RESIDUE_MASS_DA;
+    assert!((comp_u.molecular_weight_da() - expected_mw_u).abs() < 1e-3);
+    assert!(
+        (residue_charge_ph74(Residue::U, false, false) - Q74_SEC).abs() < 1e-6,
+        "residue_charge_ph74(U) must match Q74_SEC"
+    );
+    assert!((Q74_SEC - (-1.0_f32 / (1.0_f32 + 10.0_f32.powf(5.2_f32 - 7.4_f32)))).abs() < 1e-6);
+    assert!((comp_u.net_charge_ph74() - comp_u.net_charge_at_ph(7.4)).abs() < 1e-4);
+    let packed_u = pack_residues_5bit(&pure_u);
+    assert_eq!(
+        AaComposition::from_packed_5bit(&packed_u, u16::try_from(pure_u.len()).unwrap()),
+        Some(comp_u)
+    );
+    let pi_u = comp_u.isoelectric_point();
+    assert!(
+        pi_u > 3.5 && pi_u < 4.5,
+        "pure UUU (pKa_C=3.55, pKa_U=5.20, pKa_N=7.50) must have acidic pI ~4.10, got {pi_u}"
+    );
+    let pred_lo = LinearPiPredicate::from_predicate(|p| p >= pi_u - 0.05 && p <= pi_u + 0.05);
+    assert!(pred_lo.matches(&comp_u));
+    let pred_hi = LinearPiPredicate::from_predicate(|p| p >= pi_u + 0.25);
+    assert!(!pred_hi.matches(&comp_u));
+
+    // Mixed sequence with U: scan_composition_and_hydro_w19 must match max_hydropathy_window_19 identically
+    let mixed_u = parse_seq("MKACDEFGHIKLMNPQRSTVWYUAAVVLLIIU");
+    let (comp_m, _total_m, hydro_scan) = scan_composition_and_hydro_w19(&mixed_u);
+    assert_eq!(comp_m.sec_count(), 2);
+    assert_eq!(comp_m.non_canonical, 0);
+    let hydro_direct = max_hydropathy_window_19(&mixed_u);
+    assert_eq!(
+        hydro_scan.to_bits(),
+        hydro_direct.to_bits(),
+        "scan_composition_and_hydro_w19 must match max_hydropathy_window_19 when sec_count > 0"
+    );
+    let packed_m = pack_residues_5bit(&mixed_u);
+    assert_eq!(
+        AaComposition::from_packed_5bit(&packed_m, u16::try_from(mixed_u.len()).unwrap()),
+        Some(comp_m)
+    );
+
+    // Two-sided mass bounds for U preserve zero-reingest soundness for legacy (110 Da) and new (150.04 Da) vaults
+    assert_eq!(RESIDUE_MASS_TENTHS_FLOOR[23], 1100);
+    assert_eq!(RESIDUE_MASS_TENTHS_CEIL[23], 1501);
+
+    // PROSITE 9-rank electrostatic bounds: <U(8) and <{DE}(8) must soundly bound both post-A1 U (pKa=5.2)
+    // and legacy-vault neutral-U sequences (zero false negatives on pre-A1 vaults!).
+    let u8_seq = parse_seq("UUUUUUUU");
+    let u8_comp = AaComposition::from_residues(&u8_seq);
+    let u8_legacy_comp = AaComposition::from_raw_parts([0u16; 20], 8);
+    for pat in ["<U(8)", "<{DE}(8)"] {
+        let compiled = PrositePattern::compile(pat).expect("compile motif");
+        assert!(compiled.is_match(full(&u8_seq)));
+        let bounds = compiled.synthesized_terminal_bounds();
+        for (_term, kind, _win, lb) in &bounds {
+            if *kind == TerminalMetricKind::NetChargePh74 {
+                assert!(
+                    u8_comp.net_charge_ph74() >= *lb - 1e-3,
+                    "{pat}: new U charge {} < lb {lb}",
+                    u8_comp.net_charge_ph74()
+                );
+                assert!(
+                    u8_legacy_comp.net_charge_ph74() >= *lb - 1e-3,
+                    "{pat}: legacy U charge {} < lb {lb}",
+                    u8_legacy_comp.net_charge_ph74()
+                );
+            }
+        }
+    }
+
+    // 2. Hard-deleted @dibasic_proteolysis and hardened @furin_dibasic (R-x-[RK]-R-{P})
+    assert!(resolve_named_motif("dibasic_proteolysis").is_err());
+    assert!(CURATED_MOTIFS.iter().all(|m| m.id != "dibasic_proteolysis"));
+    let furin = resolve_named_motif("furin_dibasic").expect("furin_dibasic present");
+    let compiled_furin = PrositePattern::compile(furin.pattern).expect("compile furin");
+    assert!(compiled_furin.is_match(full(&parse_seq("AAAARAKRSAAA"))));
+    assert!(compiled_furin.is_match(full(&parse_seq("AAAARARRGAAA"))));
+    assert!(
+        !compiled_furin.is_match(full(&parse_seq("AAAARAKRPAAA"))),
+        "P1' = Pro must inhibit Furin cleavage (Duckert et al. 2004)"
+    );
+    assert!(
+        !compiled_furin.is_match(full(&parse_seq("AAAARAKR"))),
+        "C-terminal R-x-[RK]-R without P1' must not match internal Furin cleavage"
+    );
+}
+
+#[test]
+fn test_wave_a1_membrane_tm_crop_preservation_and_positive_inside_topology() {
+    use crate::types::ConstructSpan1;
+
+    let mk_tm = |s: u16, e: u16| TopologySpanDto {
+        kind: TopologySpanKind::TransmembraneHelix,
+        span: ConstructSpan1::from_raw_1based(s, e).expect("tm span"),
+        peak_score: 2.0,
+        oligomer_state: None,
+        heptad_stutters: None,
+        provenance: None,
+    };
+
+    // Multi-pass membrane protein with N-terminal TM1, internal soluble domain, C-terminal TM2,
+    // and disordered/polar flanks: under Membrane intent, ALL detected Hessa TM helices MUST survive!
+    let seq = parse_seq(concat!(
+        "MKKR",                                             // cytosolic N-tail (4 aa, +3 K/R)
+        "LLLLIIIIVVVVLLLLIIIIVVV",                          // TM1 (23 aa)
+        "DDEEQQSSNNTTAAKKRREEDDGGAASSTTDDQQEEKKRRGGAAVVDD", // 48-aa loop
+        "VVVVLLLLIIIIVVVVLLLLIII",                          // TM2 (23 aa)
+        "KKRRDDEEQQ"                                        // C-tail (10 aa)
+    ));
+    let crop_mem = compute_soluble_core_crop_with_anchors_sp_and_intent(
+        full(&seq),
+        &[],
+        SignalPeptideOverride::Predicted,
+        ConstructCompartmentIntent::Membrane,
+    );
+    let tm_spans: Vec<_> = crop_mem
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .collect();
+    assert!(
+        tm_spans.len() >= 2,
+        "expected >= 2 TM helices detected, got {:?}",
+        crop_mem.topology_spans
+    );
+    if let Some(span) = crop_mem.recommended_span {
+        for tm in &tm_spans {
+            assert!(
+                span.start_1based() <= tm.span.start_1based()
+                    && span.end_1based() >= tm.span.end_1based(),
+                "Membrane intent must preserve TM helix {:?} inside crop {:?}",
+                tm.span,
+                span
+            );
+        }
+    }
+
+    // Positive-inside topology predictor (von Heijne 1986):
+    // 1. SP+ always yields LumenalOrPeriplasmicOutside
+    assert_eq!(
+        predict_membrane_n_term_topology(&seq, &[mk_tm(5, 27)], true),
+        MembraneNTermTopology::LumenalOrPeriplasmicOutside
+    );
+    // 2. Type-II (N-in): K/R enriched on N-side of TM1 (even loop 0) -> CytosolicInside
+    let type2 = parse_seq("MKKKRRRAAALLLLIIIIVVVVLLLLIIIIVVVAAADDDDEEEE");
+    assert_eq!(
+        predict_membrane_n_term_topology(&type2, &[mk_tm(11, 33)], false),
+        MembraneNTermTopology::CytosolicInside
+    );
+    // 3. Type-III (N-out): K/R enriched on C-side of TM1 (odd loop 1) -> LumenalOrPeriplasmicOutside
+    let type3 = parse_seq("MDDDDEEEEALLLLIIIIVVVVLLLLIIIIVVVAAAKKKRRRRR");
+    assert_eq!(
+        predict_membrane_n_term_topology(&type3, &[mk_tm(11, 33)], false),
+        MembraneNTermTopology::LumenalOrPeriplasmicOutside
+    );
+    // 4. Short <= 30 aa internal loop between TM1 & TM2 must NOT double-count K/R
+    let short_loop = parse_seq(concat!(
+        "MKK",                     // loop 0 (even): 2 K/R
+        "LLLLIIIIVVVVLLLLIIIIVVV", // TM1: 4..=26
+        "AAKKAA", // loop 1 (odd, len 6 <= 30): 2 K/R (if double-counted -> 4 -> N_out!)
+        "LLLLIIIIVVVVLLLLIIIIVVV", // TM2: 33..=55
+        "KK"      // loop 2 (even): 2 K/R -> total even = 4 vs odd = 2 -> CytosolicInside
+    ));
+    assert_eq!(
+        predict_membrane_n_term_topology(&short_loop, &[mk_tm(4, 26), mk_tm(33, 55)], false),
+        MembraneNTermTopology::CytosolicInside
+    );
+}

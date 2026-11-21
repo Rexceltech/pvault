@@ -9,10 +9,10 @@ use pvault_audit::{
     SynthesizedConstructVariantDto,
 };
 use pvault_core::biophysics::{
-    ChemicalDegradationSiteDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
-    ConstructDiagnosticSeverity, ConstructPreFlightStatus, HostNDegronOutcomeDto,
-    InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, MapExcisionOutcome, NDegronAuditDto,
-    SolubleCoreCropDto, TerminalBoundaryCapAuditDto,
+    CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticSeverity,
+    ConstructPreFlightStatus, HostNDegronOutcomeDto, InterDomainLinkerAuditDto,
+    IsoelectricBufferAuditDto, MapExcisionOutcome, NDegronAuditDto, SolubleCoreCropDto,
+    TerminalBoundaryCapAuditDto,
 };
 use pvault_query::reader::{
     ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, EpistasisGatingMode,
@@ -391,7 +391,6 @@ pub(super) struct McpChainViabilityWire {
     pub(super) buffer_audit: Option<McpBufferAuditWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cropped_buffer_audit: Option<McpBufferAuditWire>,
-    pub(super) chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) boundary_cap_audit: Option<TerminalBoundaryCapAuditDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -456,7 +455,6 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             cleavage_profile: Some(McpCleavageProfileWire::from(c.cleavage_profile)),
             buffer_audit: Some(McpBufferAuditWire::from(c.buffer_audit)),
             cropped_buffer_audit: c.cropped_buffer_audit.map(McpBufferAuditWire::from),
-            chemical_liabilities: c.chemical_liabilities,
             boundary_cap_audit: Some(c.boundary_cap_audit),
             soluble_core_crop: Some(c.soluble_core_crop),
             domains: c.domains,
@@ -944,8 +942,6 @@ fn compact_chain_stage1(ch: &mut McpChainViabilityWire, is_single_chain: bool) {
         .truncate(if is_single_chain { 4 } else { 2 });
     ch.putative_nglyc_positions
         .truncate(if is_single_chain { 8 } else { 4 });
-    ch.chemical_liabilities
-        .truncate(if is_single_chain { 4 } else { 2 });
     ch.liability_motifs
         .truncate(if is_single_chain { 4 } else { 2 });
     ch.compartment_hints.truncate(2);
@@ -994,7 +990,6 @@ fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
     ch.domains.clear();
     ch.template_mutations.clear();
     ch.putative_nglyc_positions.clear();
-    ch.chemical_liabilities.clear();
     ch.liability_motifs.clear();
     ch.compartment_hints.clear();
     ch.cofactors.clear();
@@ -1065,7 +1060,6 @@ fn apply_stage2_construct_compaction(
         ch.domains.truncate(2);
         ch.template_mutations.truncate(2);
         ch.putative_nglyc_positions.truncate(4);
-        ch.chemical_liabilities.clear();
         ch.liability_motifs.clear();
         ch.compartment_hints.truncate(1);
         ch.cofactors.truncate(1);
@@ -1253,7 +1247,6 @@ mod tests {
             ),
             buffer_audit: evaluate_isoelectric_buffer_audit(&seq),
             cropped_buffer_audit: Some(evaluate_isoelectric_buffer_audit(&seq[15..])),
-            chemical_liabilities: Vec::new(),
             boundary_cap_audit: evaluate_terminal_boundary_caps(poly, 1, 60),
             soluble_core_crop: crop,
             domains: Vec::new(),

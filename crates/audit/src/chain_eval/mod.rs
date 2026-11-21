@@ -23,7 +23,7 @@ pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 
 use self::diagnostics_view::{
     assemble_and_finalize_chain_viability, evaluate_chain_mature_and_cropped_buffers,
-    finalize_chain_evo_3d_surface_and_rescue, scan_target_core_chemical_liabilities,
+    finalize_chain_evo_3d_surface_and_rescue,
 };
 use self::domain_cover::select_non_overlapping_domain_cover;
 use self::motifs::partition_and_merge_chain_motifs;
@@ -38,9 +38,8 @@ use super::linkers_orthologs::{
 };
 use super::surface_and_rescue::PrecomputedChainSpineCore;
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
-    InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, SolubleCoreCropDto,
-    TerminalBoundaryCapAuditDto,
+    BiophysicsSummaryDto, CleavageMatureProfileDto, InterDomainLinkerAuditDto,
+    IsoelectricBufferAuditDto, SolubleCoreCropDto, TerminalBoundaryCapAuditDto,
 };
 use pvault_core::epistasis::{
     ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, EpistasisGatingMode,
@@ -70,9 +69,6 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub(super) raw_tail_buried_free_cysteines_count: u16,
     pub(super) construct_rescue: Option<ConstructRescueReportDto>,
-    pub(super) exposed_3d_mask: Option<Vec<bool>>,
-    pub(super) structured_3d_core_mask: Option<Vec<bool>>,
-    pub(super) hse_up_per_residue: Option<Vec<u8>>,
     pub(super) clade_neff: Option<f32>,
     pub(super) clade_profile: Option<CladeConservationProfile>,
     pub(super) aligned_query_cols: Option<Vec<Option<CentroidCol0>>>,
@@ -172,7 +168,6 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) soluble_core_crop: SolubleCoreCropDto,
     pub(super) crop_abstention_reason: Option<Cow<'static, str>>,
     pub(super) centroid_residues: Option<&'a [Residue]>,
-    pub(super) chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
     pub(super) domains: Vec<ConstructDomainSpanDto>,
     pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
     pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
@@ -217,8 +212,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .forced_cid
             .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
         let top_hit = input.cluster_hits.first();
-        let (base_crop, _tm_refuted) =
-            self.resolve_initial_crop_and_tm_refutation(chain_slice, top_hit, spine, &mut bio);
+        let (base_crop, _tm_refuted) = self.resolve_initial_crop_and_tm_refutation(
+            chain_slice,
+            query.intent,
+            top_hit,
+            spine,
+            &mut bio,
+        );
         let EvaluatedChainEvoCrop3d {
             evo_3d,
             hoisted_tuple,
@@ -258,8 +258,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             raw_cofactor_hints,
             &evo_3d,
         );
-        let chemical_liabilities =
-            scan_target_core_chemical_liabilities(&chain.residues, &evo_3d, target_core_bounds);
         let (backup_orthologs, ortholog_ctx) =
             self.resolve_chain_backup_orthologs_and_ctx(top_hit, chain_slice, &bio, input);
         let domains_and_linkers = self.evaluate_chain_domains_and_linkers(
@@ -290,7 +288,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 soluble_core_crop,
                 crop_abstention_reason,
                 centroid_residues,
-                chemical_liabilities,
                 domains: domains_and_linkers.domains,
                 template_mutations: domains_and_linkers.template_mutations,
                 inter_domain_linkers: domains_and_linkers.inter_domain_linkers,

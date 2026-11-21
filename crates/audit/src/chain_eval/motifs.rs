@@ -28,10 +28,7 @@ impl StructuredLiabilityMotif {
             ),
             None => format!("@{handle_tag} ({name})"),
         };
-        let is_endogenous_protease = matches!(
-            handle_tag,
-            "furin_dibasic" | "dibasic_kr" | "dibasic_proteolysis" | "sea_autoproteolysis"
-        );
+        let is_endogenous_protease = matches!(handle_tag, "furin_dibasic" | "sea_autoproteolysis");
         Self {
             display,
             span,
@@ -356,6 +353,11 @@ fn append_curated_liability_motifs(
         && ctx.tm_helices == 0;
 
     for hit in pvault_core::prosite::scan_curated_construct_liability_motifs(ctx.construct_slice) {
+        if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::FurinDibasic
+            && ctx.intent != ConstructCompartmentIntent::Secreted
+        {
+            continue;
+        }
         if purely_cytosolic && hit.motif_id.is_secretory_compartment_only() {
             continue;
         }
@@ -475,14 +477,7 @@ fn collect_matched_catalog_motif(
         pvault_query::prosite::MotifCategory::ConstructLiability
             | pvault_query::prosite::MotifCategory::ProteaseCleavage
     ) {
-        if ctx.intent == ConstructCompartmentIntent::Cytosolic
-            && !ctx.has_signal_peptide
-            && ctx.tm_helices == 0
-            && matches!(
-                m.id.as_str(),
-                "furin_dibasic" | "dibasic_kr" | "dibasic_proteolysis"
-            )
-        {
+        if m.id == "furin_dibasic" && ctx.intent != ConstructCompartmentIntent::Secreted {
             return;
         }
         let first_core_span = if let Some(core) = ctx.target_core_bounds

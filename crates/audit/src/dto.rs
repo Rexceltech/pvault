@@ -2,10 +2,9 @@
 //! (`pvault_query::service::audit::dto`).
 
 use pvault_core::biophysics::{
-    ChemicalDegradationSiteDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
-    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
-    InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, SolubleCoreCropDto,
-    TerminalBoundaryCapAuditDto,
+    CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
+    ConstructDiagnosticSeverity, ConstructPreFlightStatus, InterDomainLinkerAuditDto,
+    IsoelectricBufferAuditDto, SolubleCoreCropDto, TerminalBoundaryCapAuditDto,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -414,7 +413,6 @@ pub struct ChainViabilityDto {
     pub buffer_audit: IsoelectricBufferAuditDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
-    pub chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
     pub boundary_cap_audit: TerminalBoundaryCapAuditDto,
     pub soluble_core_crop: SolubleCoreCropDto,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -446,9 +446,10 @@ impl ProtectedCoreAnchor {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum TmSpanPolicy {
-    IncludePredictedTm = 1,
-    SuppressRefutedTm = 2,
+enum TmCropPolicy {
+    ExciseTmForSolubleCore = 1,
+    PreserveTmHelices = 2,
+    SuppressRefutedTm = 3,
 }
 
 fn collect_construct_topology_spans_and_anchors(
@@ -456,7 +457,7 @@ fn collect_construct_topology_spans_and_anchors(
     sp_end: u16,
     seq_len_u16: u16,
     explicit_anchors: &[ProtectedCoreAnchor],
-    tm_policy: TmSpanPolicy,
+    tm_policy: TmCropPolicy,
 ) -> (Vec<TopologySpanDto>, Vec<ProtectedCoreAnchor>) {
     let mut spans = Vec::new();
     let seq_len = usize::from(seq_len_u16);
@@ -471,7 +472,7 @@ fn collect_construct_topology_spans_and_anchors(
         });
     }
     let mature_start = usize::from(sp_end).min(seq_len);
-    if tm_policy == TmSpanPolicy::IncludePredictedTm {
+    if tm_policy != TmCropPolicy::SuppressRefutedTm {
         append_tm_topology_spans(residues, mature_start, seq_len_u16, &mut spans);
     }
     append_coiled_coil_topology_spans(residues, seq_len_u16, &mut spans);
@@ -518,6 +519,7 @@ struct CoreCropWindowState<'a> {
     soluble_anchors: &'a [ProtectedCoreAnchor],
     seg_bounds: ResidueSpan1Based,
     crop_bounds: ResidueSpan1Based,
+    preserve_tm_helices: bool,
     rationale: Vec<String>,
 }
 
@@ -530,12 +532,14 @@ impl<'a> CoreCropWindowState<'a> {
         topology_spans: &'a [TopologySpanDto],
         soluble_anchors: &'a [ProtectedCoreAnchor],
         initial_bounds: ResidueSpan1Based,
+        preserve_tm_helices: bool,
     ) -> Self {
         Self {
             topology_spans,
             soluble_anchors,
             seg_bounds: initial_bounds,
             crop_bounds: initial_bounds,
+            preserve_tm_helices,
             rationale: Vec::new(),
         }
     }
@@ -543,6 +547,25 @@ impl<'a> CoreCropWindowState<'a> {
     fn preserve_core_anchor_boundaries(&mut self) {
         let seg_min = self.seg_bounds.start_pos;
         let seg_max = self.seg_bounds.end_pos;
+        if self.preserve_tm_helices {
+            for tm in self
+                .topology_spans
+                .iter()
+                .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+            {
+                let tm_start = tm.span.start_1based();
+                let tm_end = tm.span.end_1based();
+                if tm_start < seg_min || tm_end > seg_max {
+                    continue;
+                }
+                if self.crop_bounds.start_pos > tm_start {
+                    self.crop_bounds.start_pos = tm_start;
+                }
+                if self.crop_bounds.end_pos < tm_end {
+                    self.crop_bounds.end_pos = tm_end;
+                }
+            }
+        }
         for cc in self
             .topology_spans
             .iter()
@@ -690,11 +713,13 @@ impl<'a> CoreCropWindowState<'a> {
 
     fn apply_terminal_core_trims(&mut self) {
         // Universal 1D IDR Abstention: cleave strictly high-confidence SignalPeptide and
-        // soluble-intent TransmembraneHelix spans in 1D; IDR tail cropping requires 3D/MSA
-        // corroboration in pvault-query.
+        // soluble-intent TransmembraneHelix spans in 1D; under Membrane intent, Hessa TM helices
+        // are unconditionally preserved. IDR tail cropping requires 3D/MSA corroboration.
         self.seg_bounds = self.crop_bounds;
-        self.trim_n_terminal_overhangs();
-        self.trim_c_terminal_overhangs();
+        if !self.preserve_tm_helices {
+            self.trim_n_terminal_overhangs();
+            self.trim_c_terminal_overhangs();
+        }
         self.preserve_core_anchor_boundaries();
     }
 
@@ -754,7 +779,7 @@ impl<'a> CoreCropWindowState<'a> {
             if seg.len() < Self::MIN_PARTITIONED_ECTODOMAIN_LEN {
                 continue;
             }
-            let mut sub_state = Self::new(self.topology_spans, self.soluble_anchors, seg);
+            let mut sub_state = Self::new(self.topology_spans, self.soluble_anchors, seg, false);
             sub_state.apply_terminal_core_trims();
             let trimmed_len = sub_state.crop_bounds.len();
             let ordered_len = self.non_idr_residue_count(sub_state.crop_bounds);
@@ -934,7 +959,7 @@ fn evaluate_cassette_core_topology(
     }
 
     let mut core_spans: Vec<TopologySpanDto> = Vec::new();
-    if params.tm_policy == TmSpanPolicy::IncludePredictedTm {
+    if params.tm_policy != TmCropPolicy::SuppressRefutedTm {
         append_tm_topology_spans(core_slice, mature_start_rel, core_len_u16, &mut core_spans);
     }
     append_coiled_coil_topology_spans(core_slice, core_len_u16, &mut core_spans);
@@ -993,7 +1018,7 @@ struct CassetteCropParams<'a> {
     pi: f32,
     isoelectric_risk: IsoelectricRiskTier,
     explicit_anchors: &'a [ProtectedCoreAnchor],
-    tm_policy: TmSpanPolicy,
+    tm_policy: TmCropPolicy,
 }
 
 impl CassetteCropParams<'_> {
@@ -1048,8 +1073,13 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
     let core_bounds = ResidueSpan1Based::new(core_offset_u16 + 1, core_offset_u16 + core_len_u16);
     let eval = evaluate_cassette_core_topology(core_slice, params);
 
-    let mut state =
-        CoreCropWindowState::new(&eval.topology_spans, &eval.soluble_anchors, core_bounds);
+    let preserve_tm = params.tm_policy == TmCropPolicy::PreserveTmHelices;
+    let mut state = CoreCropWindowState::new(
+        &eval.topology_spans,
+        &eval.soluble_anchors,
+        core_bounds,
+        preserve_tm,
+    );
     if let Some(sp) = eval.sp_span
         && sp.end_pos >= core_bounds.start_pos
     {
@@ -1076,8 +1106,11 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
     }
 
     state.apply_terminal_core_trims();
-    let unpartitionable_tm_fallback =
-        state.partition_around_internal_tm_spans(ResidueSpan1Based::new(1, seq_len));
+    let unpartitionable_tm_fallback = if preserve_tm {
+        false
+    } else {
+        state.partition_around_internal_tm_spans(ResidueSpan1Based::new(1, seq_len))
+    };
     if !unpartitionable_tm_fallback {
         params.snap_preserved_cassette_termini(&mut state, core_bounds, seq_len);
     }
@@ -1140,9 +1173,27 @@ pub fn compute_soluble_core_crop_with_anchors_and_sp(
     compute_soluble_core_crop_impl(
         slice,
         explicit_anchors,
-        TmSpanPolicy::IncludePredictedTm,
+        TmCropPolicy::ExciseTmForSolubleCore,
         sp_override,
     )
+}
+
+/// Computes the deterministic 1-click core crop honoring compartment intent: under
+/// [`ConstructCompartmentIntent::Membrane`], Hessa $\Delta G_{\text{app}} \le 0$ transmembrane
+/// helices are preserved intact (never terminal-trimmed or excised by internal TM partitioning).
+#[must_use]
+pub fn compute_soluble_core_crop_with_anchors_sp_and_intent(
+    slice: crate::types::PolypeptideSlice<'_>,
+    explicit_anchors: &[ProtectedCoreAnchor],
+    sp_override: SignalPeptideOverride,
+    intent: ConstructCompartmentIntent,
+) -> SolubleCoreCropDto {
+    let tm_policy = if intent == ConstructCompartmentIntent::Membrane {
+        TmCropPolicy::PreserveTmHelices
+    } else {
+        TmCropPolicy::ExciseTmForSolubleCore
+    };
+    compute_soluble_core_crop_impl(slice, explicit_anchors, tm_policy, sp_override)
 }
 
 /// Re-evaluates the canonical soluble folded-core crop (`recommended_span`),
@@ -1172,7 +1223,7 @@ pub fn compute_soluble_core_crop_ignoring_tm_with_sp(
     compute_soluble_core_crop_impl(
         slice,
         explicit_anchors,
-        TmSpanPolicy::SuppressRefutedTm,
+        TmCropPolicy::SuppressRefutedTm,
         sp_override,
     )
 }
@@ -1184,7 +1235,7 @@ pub fn compute_soluble_core_crop_ignoring_tm_with_sp(
 fn compute_soluble_core_crop_impl(
     input_slice: crate::types::PolypeptideSlice<'_>,
     explicit_anchors: &[ProtectedCoreAnchor],
-    tm_policy: TmSpanPolicy,
+    tm_policy: TmCropPolicy,
     sp_override: SignalPeptideOverride,
 ) -> SolubleCoreCropDto {
     let seq_len_usize = input_slice.len().min(usize::from(u16::MAX));
@@ -1239,10 +1290,12 @@ fn compute_soluble_core_crop_impl(
         tm_policy,
     );
 
+    let preserve_tm = tm_policy == TmCropPolicy::PreserveTmHelices;
     let mut state = CoreCropWindowState::new(
         &topology_spans,
         &soluble_anchors,
         ResidueSpan1Based::new(1, seq_len),
+        preserve_tm,
     );
 
     if sp_end > 0 {
@@ -1258,7 +1311,9 @@ fn compute_soluble_core_crop_impl(
     }
 
     state.apply_terminal_core_trims();
-    let _ = state.partition_around_internal_tm_spans(ResidueSpan1Based::new(1, seq_len));
+    if !preserve_tm {
+        let _ = state.partition_around_internal_tm_spans(ResidueSpan1Based::new(1, seq_len));
+    }
 
     if isoelectric_risk == IsoelectricRiskTier::CytosolicDeadZone {
         state.rationale.push(format!(
@@ -1317,6 +1372,106 @@ pub fn compute_soluble_core_crop(slice: crate::types::PolypeptideSlice<'_>) -> S
     compute_soluble_core_crop_with_anchors(slice, &anchors)
 }
 
+/// Closed 3-variant N-terminal membrane topology prediction (`size_of::<Option<...>>() == 1`)
+/// used to gate cytosolic Arg/N-end rule (`ClpS`/`UBR`) accessibility under `Membrane` intent.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MembraneNTermTopology {
+    /// N-terminus faces the cytosol (e.g., Type-II / positive-inside `N_in` TM protein without SP).
+    #[default]
+    CytosolicInside = 1,
+    /// N-terminus faces the ER lumen, extracellular space, or periplasm (N-terminal signal peptide
+    /// present or von Heijne positive-inside rule predicts `N_out`).
+    LumenalOrPeriplasmicOutside = 2,
+    /// No TM helix or SP detected, or flanking positive-charge sums are tied/uninformative.
+    Indeterminate = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<MembraneNTermTopology>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MembraneNTermTopology>>() == 1);
+
+#[inline]
+fn count_basic_kr(slice: &[Residue]) -> usize {
+    slice
+        .iter()
+        .filter(|&&r| matches!(r, Residue::K | Residue::R))
+        .count()
+}
+
+#[inline]
+fn count_inter_tm_flank_kr(residues: &[Residue], lo: usize, hi: usize) -> usize {
+    if lo >= hi {
+        return 0;
+    }
+    if hi - lo <= 30 {
+        count_basic_kr(&residues[lo..hi])
+    } else {
+        count_basic_kr(&residues[lo..(lo + 15)]) + count_basic_kr(&residues[(hi - 15)..hi])
+    }
+}
+
+/// Predicts N-terminal membrane orientation via von Heijne's positive-inside rule (1986):
+/// - Any detected N-terminal signal peptide places the mature N-terminus in the ER lumen /
+///   periplasm (`MembraneNTermTopology::LumenalOrPeriplasmicOutside`).
+/// - Otherwise, for chains with `>= 1` `TransmembraneHelix`, sums `K + R` in `15 aa` flanking
+///   windows across alternating even (N-term side) vs odd (opposite side) loops, counting short
+///   inter-TM loops (`<= 30 aa`) exactly once without double-counting.
+#[must_use]
+pub fn predict_membrane_n_term_topology(
+    residues: &[Residue],
+    topology_spans: &[TopologySpanDto],
+    has_signal_peptide: bool,
+) -> MembraneNTermTopology {
+    if has_signal_peptide
+        || topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::SignalPeptide)
+    {
+        return MembraneNTermTopology::LumenalOrPeriplasmicOutside;
+    }
+    let n = residues.len();
+    let mut tms: Vec<(usize, usize)> = topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .filter_map(|s| {
+            let s0 = usize::from(s.span.start_1based().saturating_sub(1)).min(n);
+            let e0 = usize::from(s.span.end_1based()).min(n);
+            (s0 < e0).then_some((s0, e0))
+        })
+        .collect();
+    if tms.is_empty() {
+        return MembraneNTermTopology::Indeterminate;
+    }
+    tms.sort_unstable();
+
+    let mut n_side_kr = count_basic_kr(&residues[tms[0].0.saturating_sub(15)..tms[0].0]);
+    let mut opp_side_kr = 0usize;
+
+    for (loop_idx, pair) in tms.windows(2).enumerate() {
+        let kr = count_inter_tm_flank_kr(residues, pair[0].1, pair[1].0);
+        if (loop_idx + 1).is_multiple_of(2) {
+            n_side_kr += kr;
+        } else {
+            opp_side_kr += kr;
+        }
+    }
+
+    let last_end = tms[tms.len() - 1].1;
+    let tail_kr = count_basic_kr(&residues[last_end..(last_end + 15).min(n)]);
+    if tms.len().is_multiple_of(2) {
+        n_side_kr += tail_kr;
+    } else {
+        opp_side_kr += tail_kr;
+    }
+
+    match opp_side_kr.cmp(&n_side_kr) {
+        core::cmp::Ordering::Greater => MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+        core::cmp::Ordering::Less => MembraneNTermTopology::CytosolicInside,
+        core::cmp::Ordering::Equal => MembraneNTermTopology::Indeterminate,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1349,7 +1504,7 @@ mod tests {
             pi: 5.5,
             isoelectric_risk: IsoelectricRiskTier::Safe,
             explicit_anchors: &[],
-            tm_policy: TmSpanPolicy::IncludePredictedTm,
+            tm_policy: TmCropPolicy::ExciseTmForSolubleCore,
         });
         assert_eq!(crop.signal_peptide_cleavage_pos, ConstructPos1::new(266));
         assert_eq!(crop.recommended_span.map(|s| s.start_1based()), Some(267));

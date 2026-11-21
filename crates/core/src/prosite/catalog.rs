@@ -1,7 +1,7 @@
 //! Zero-Allocation `.rodata` Named Motif Catalog (`@<motif>`, `INV-NAMED-MOTIF-CATALOG`).
 //!
 //! Provides $O(1)$ / $O(\log N)$ lookup and substring/fuzzy search across:
-//! - [`CURATED_MOTIFS`]: `92` curated biological, construct-liability, protease-cleavage,
+//! - [`CURATED_MOTIFS`]: `91` curated biological, construct-liability, protease-cleavage,
 //!   trafficking, `SLiM`, and 3Di structural motifs across 7 domain categories.
 //! - [`PROSITE_MOTIFS`]: all `1,304` `<= 64`-position official `ExPASy` `prosite.dat` `TYPE=PATTERN`
 //!   motifs, addressable by `@PSxxxxx` accession or `@<PROSITE_ID>`.
@@ -571,7 +571,6 @@ pub fn is_high_frequency_catalog_motif(
         "deamidation_ng",
         "isomerization_dg",
         "oxidation_met_trp",
-        "dibasic_proteolysis",
         "cdk_consensus",
         "pka_consensus",
         "sumo_psi_kx_e",
@@ -2066,23 +2065,22 @@ pub enum CuratedLiabilityMotifId {
     PolyProStall = 5,
     PolyGlnAggregation = 6,
     HydrophobicPatch6 = 7,
-    DibasicProteolysis = 8,
-    NTermPyroGln = 9,
-    CTermLysClipping = 10,
-    TevProtease = 11,
-    Hrv3cPrescission = 12,
-    ThrombinSite = 13,
-    FactorXaSite = 14,
-    EnterokinaseSite = 15,
-    SortaseLpxtg = 16,
-    FurinDibasic = 17,
-    Caspase3Devd = 18,
+    NTermPyroGln = 8,
+    CTermLysClipping = 9,
+    TevProtease = 10,
+    Hrv3cPrescission = 11,
+    ThrombinSite = 12,
+    FactorXaSite = 13,
+    EnterokinaseSite = 14,
+    SortaseLpxtg = 15,
+    FurinDibasic = 16,
+    Caspase3Devd = 17,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<CuratedLiabilityMotifId>>() == 1);
 
 impl CuratedLiabilityMotifId {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 17] = [
         Self::NLinkedGlycosylation,
         Self::IntegrinRgd,
         Self::FreeDithiolCx2c,
@@ -2090,7 +2088,6 @@ impl CuratedLiabilityMotifId {
         Self::PolyProStall,
         Self::PolyGlnAggregation,
         Self::HydrophobicPatch6,
-        Self::DibasicProteolysis,
         Self::NTermPyroGln,
         Self::CTermLysClipping,
         Self::TevProtease,
@@ -2114,7 +2111,6 @@ impl CuratedLiabilityMotifId {
             Self::PolyProStall => "poly_pro_stall",
             Self::PolyGlnAggregation => "poly_gln_aggregation",
             Self::HydrophobicPatch6 => "hydrophobic_patch_6",
-            Self::DibasicProteolysis => "dibasic_proteolysis",
             Self::NTermPyroGln => "n_term_pyro_gln",
             Self::CTermLysClipping => "c_term_lys_clipping",
             Self::TevProtease => "tev_protease",
@@ -2137,7 +2133,6 @@ impl CuratedLiabilityMotifId {
             self,
             Self::NLinkedGlycosylation
                 | Self::IntegrinRgd
-                | Self::DibasicProteolysis
                 | Self::CTermLysClipping
                 | Self::FurinDibasic
         )

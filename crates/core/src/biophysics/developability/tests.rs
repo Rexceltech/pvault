@@ -53,30 +53,16 @@ fn test_cleavage_mature_profile_his_tev_and_pyroglutamate() {
 }
 
 #[test]
-fn test_isoelectric_buffer_crash_and_coil_chemical_liabilities() {
+fn test_isoelectric_buffer_crash_and_severity_ordering() {
     assert_eq!(ConstructDiagnosticSeverity::Skipped.as_str(), "skipped");
     assert!(ConstructDiagnosticSeverity::Error > ConstructDiagnosticSeverity::Warning);
     assert!(ConstructDiagnosticSeverity::Warning > ConstructDiagnosticSeverity::Pass);
     assert!(ConstructDiagnosticSeverity::Pass > ConstructDiagnosticSeverity::Skipped);
 
-    // Sequence with pI near 7.4 and coil-exposed NG + NH + NS + DG motifs
     let seq = parse_seq("MGSNGGNHGSNSGKDGSPNGKRED");
     let buf = evaluate_isoelectric_buffer_audit(&seq);
     assert!(buf.charge_mes_ph60 > buf.net_charge_ph74);
     assert!(buf.charge_epps_ph85 < buf.net_charge_ph74);
-
-    let sites = scan_coil_gated_chemical_liabilities(&seq, None);
-    assert!(!sites.is_empty());
-    let ng = sites.iter().find(|s| s.motif == "NG").expect("NG site");
-    let nh = sites.iter().find(|s| s.motif == "NH").expect("NH site");
-    let ns = sites.iter().find(|s| s.motif == "NS").expect("NS site");
-    let t_ng = ng.estimated_half_life_days_ph74_37c.expect("NG half life");
-    let t_nh = nh.estimated_half_life_days_ph74_37c.expect("NH half life");
-    let t_ns = ns.estimated_half_life_days_ph74_37c.expect("NS half life");
-    assert!(
-        t_ng < t_nh && t_nh < t_ns,
-        "Robinson rank order NG ({t_ng} d) < NH ({t_nh} d) < NS ({t_ns} d) must hold"
-    );
 }
 
 #[test]
@@ -89,24 +75,63 @@ fn test_coiled_coil_heptad_core_mask_and_inter_domain_linker_audit() {
     assert!(mask[3], "Heptad d position (V4) must be masked");
     assert!(!mask[1], "Heptad b position (E2) must not be masked");
 
-    // Multi-domain construct with a 5-aa GGGGS linker + dibasic RR cleavage site strained over 28 A
-    let linker_seq = parse_seq("ACDEFGHIKLGGGGSRRACDEFGHIKL");
+    // Multi-domain construct with a 10-aa synthetic GGGGS + Furin R-A-K-R-S linker strained over 36 A
+    let linker_seq = parse_seq("ACDEFGHIKLGGGGSRAKRSACDEFGHIKL");
     let mut coords = vec![[0.0f32, 0.0, 0.0]; linker_seq.len()];
-    for c in &mut coords[17..] {
-        c[0] = 28.0;
+    for c in &mut coords[20..] {
+        c[0] = 36.0;
     }
-    let linkers = audit_inter_domain_linkers(
+    let spans = [
+        ConstructSpan1::from_raw_1based(1, 10).unwrap(),
+        ConstructSpan1::from_raw_1based(21, 30).unwrap(),
+    ];
+    let linkers_sec = audit_inter_domain_linkers(
         &linker_seq,
-        &[
-            ConstructSpan1::from_raw_1based(1, 10).unwrap(),
-            ConstructSpan1::from_raw_1based(18, 27).unwrap(),
-        ],
+        &spans,
         Some(&coords),
+        ConstructCompartmentIntent::Secreted,
     );
-    assert_eq!(linkers.len(), 1);
-    assert!(linkers[0].protease_liability.is_some());
-    assert!(linkers[0].is_geometrically_strained);
-    assert!(linkers[0].end_to_end_distance_a.unwrap_or(0.0) >= 27.9);
+    assert_eq!(linkers_sec.len(), 1);
+    assert!(
+        linkers_sec[0].protease_liability.is_some(),
+        "Furin R-A-K-R-S in synthetic linker must warn under Secreted intent"
+    );
+    assert!(
+        linkers_sec[0].is_geometrically_strained,
+        "Synthetic linker with d_ee/L = 3.6 >= 3.5 A/aa must flag geometric strain"
+    );
+    assert!(linkers_sec[0].end_to_end_distance_a.unwrap_or(0.0) >= 35.9);
+
+    let linkers_cyt = audit_inter_domain_linkers(
+        &linker_seq,
+        &spans,
+        Some(&coords),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert_eq!(linkers_cyt.len(), 1);
+    assert!(
+        linkers_cyt[0].protease_liability.is_none(),
+        "Furin must NOT warn under Cytosolic intent"
+    );
+
+    // Natural inter-domain linker (even with large anchor distance or KR/RR/Furin) must NEVER flag strain or protease
+    let nat_seq = parse_seq("ACDEFGHIKLTVSRAKRSAQACDEFGHIKL");
+    let nat_linkers = audit_inter_domain_linkers(
+        &nat_seq,
+        &spans,
+        Some(&coords),
+        ConstructCompartmentIntent::Secreted,
+    );
+    assert_eq!(nat_linkers.len(), 1);
+    assert_eq!(nat_linkers[0].linker_class, "natural_interdomain");
+    assert!(
+        !nat_linkers[0].is_geometrically_strained,
+        "natural_interdomain linker must NEVER flag geometric strain"
+    );
+    assert!(
+        nat_linkers[0].protease_liability.is_none(),
+        "natural_interdomain linker must NEVER flag linker protease liability"
+    );
 }
 
 #[test]
@@ -183,25 +208,6 @@ fn test_dag1_human_soluble_core_crop_top_idp25_and_3d_protected_deamidation() {
     let cap_snapped = cap.snapped_span.expect("snapped_span");
     assert_eq!(cap_snapped.start_1based(), 28);
     assert!(cap_snapped.end_1based() < 895);
-
-    // 3D secondary-structure protection suppresses false-positive rapid deamidation on beta-sheet NS509 and NC641
-    let mut ss_mask = vec![false; dag1.len()];
-    ss_mask[506] = true; // NS507
-    ss_mask[508] = true; // NS509
-    ss_mask[640] = true; // NC641
-    let sites_3d = scan_coil_gated_chemical_liabilities_with_3d(&dag1, None, Some(&ss_mask), None);
-    assert!(
-        !sites_3d.iter().any(|s| s.pos_1based.get() == 641),
-        "3D beta-strand NC641 must be suppressed when structured_3d_core_mask is true"
-    );
-    assert!(
-        !sites_3d
-            .iter()
-            .any(|s| (s.pos_1based.get() == 507 || s.pos_1based.get() == 509)
-                && s.estimated_half_life_days_ph74_37c
-                    .is_some_and(|t| t <= 7.0)),
-        "3D beta-strand NS507/NS509 must not be flagged as <= 7 d rapid deamidation errors"
-    );
 }
 
 #[test]
@@ -897,7 +903,12 @@ fn test_audit_inter_domain_linkers_with_optional_ca_handles_unmodeled_tag_overha
     for slot in &mut opt_ca[25..37] {
         *slot = Some([25.0, 0.0, 0.0]);
     }
-    let linkers = audit_inter_domain_linkers_with_optional_ca(&seq, &spans, Some(&opt_ca));
+    let linkers = audit_inter_domain_linkers_with_optional_ca(
+        &seq,
+        &spans,
+        Some(&opt_ca),
+        ConstructCompartmentIntent::Cytosolic,
+    );
     assert_eq!(linkers.len(), 1);
     assert_eq!(
         linkers[0].span,
@@ -945,4 +956,135 @@ fn test_binary_non_titratable_cys_masking_updates_both_pi_and_alkaline_titration
     let masked_36 = evaluate_isoelectric_buffer_audit_with_masked_cys(&many_cys, 18);
     assert_eq!(masked_36.non_titratable_cys_masked, 18);
     assert!(!masked_36.is_empty_slice());
+}
+
+#[test]
+fn test_wave_a1_linker_origin_strain_threshold_furin_and_cap_rebase() {
+    // 1. Natural interdomain linker (even hydrophobic gravy > 0.50, stretched d_ee = 60 Å, and RAKRS motif)
+    //    MUST NOT set is_geometrically_strained or protease_liability!
+    let nat_seq = parse_seq("ACDEFGHIKLMNIIIIVVVVRAKRSACDEFGHIKLMN");
+    let nat_spans = [
+        ConstructSpan1::from_raw_1based(1, 12).unwrap(),
+        ConstructSpan1::from_raw_1based(26, 37).unwrap(),
+    ];
+    let mut nat_ca: Vec<Option<[f32; 3]>> = vec![Some([0.0, 0.0, 0.0]); nat_seq.len()];
+    nat_ca[25] = Some([60.0, 0.0, 0.0]);
+    let nat_linkers = audit_inter_domain_linkers_with_optional_ca(
+        &nat_seq,
+        &nat_spans,
+        Some(&nat_ca),
+        ConstructCompartmentIntent::Secreted,
+    );
+    assert_eq!(nat_linkers.len(), 1);
+    assert!(!nat_linkers[0].is_geometrically_strained);
+    assert!(nat_linkers[0].protease_liability.is_none());
+
+    // 2. Synthetic (GGGGS) linker (L = 5): 17.4 Å (< 3.5*5 = 17.5) -> unstrained; 17.5 Å -> strained!
+    let syn_seq = parse_seq("ACDEFGHIKLMNGGGGSACDEFGHIKLMN");
+    let syn_spans = [
+        ConstructSpan1::from_raw_1based(1, 12).unwrap(),
+        ConstructSpan1::from_raw_1based(18, 29).unwrap(),
+    ];
+    let mut ca_ok: Vec<Option<[f32; 3]>> = vec![Some([0.0, 0.0, 0.0]); syn_seq.len()];
+    ca_ok[17] = Some([17.4, 0.0, 0.0]);
+    let l_ok = audit_inter_domain_linkers_with_optional_ca(
+        &syn_seq,
+        &syn_spans,
+        Some(&ca_ok),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert_eq!(l_ok[0].linker_class, "flexible_gs");
+    assert!(!l_ok[0].is_geometrically_strained);
+
+    ca_ok[17] = Some([17.5, 0.0, 0.0]);
+    let l_strained = audit_inter_domain_linkers_with_optional_ca(
+        &syn_seq,
+        &syn_spans,
+        Some(&ca_ok),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert!(l_strained[0].is_geometrically_strained);
+
+    // 3. Synthetic linker protease check: Furin R-x-[RK]-R-{P} strictly under Secreted intent; P1' = P excluded!
+    let syn_furin = parse_seq("ACDEFGHIKLMNGGGGSRAKRSGGGGSACDEFGHIKLMN");
+    let furin_spans = [
+        ConstructSpan1::from_raw_1based(1, 12).unwrap(),
+        ConstructSpan1::from_raw_1based(28, 39).unwrap(),
+    ];
+    let f_cyto = audit_inter_domain_linkers_with_optional_ca(
+        &syn_furin,
+        &furin_spans,
+        None,
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert!(f_cyto[0].protease_liability.is_none());
+    let f_mem = audit_inter_domain_linkers_with_optional_ca(
+        &syn_furin,
+        &furin_spans,
+        None,
+        ConstructCompartmentIntent::Membrane,
+    );
+    assert!(f_mem[0].protease_liability.is_none());
+    let f_sec = audit_inter_domain_linkers_with_optional_ca(
+        &syn_furin,
+        &furin_spans,
+        None,
+        ConstructCompartmentIntent::Secreted,
+    );
+    assert!(
+        f_sec[0]
+            .protease_liability
+            .as_deref()
+            .is_some_and(|s| s.contains("Furin"))
+    );
+
+    let syn_furin_pro = parse_seq("ACDEFGHIKLMNGGGGSRAKRPGOGGSACDEFGHIKLMN");
+    let f_pro = audit_inter_domain_linkers_with_optional_ca(
+        &syn_furin_pro,
+        &furin_spans,
+        None,
+        ConstructCompartmentIntent::Secreted,
+    );
+    assert!(
+        f_pro[0].protease_liability.is_none(),
+        "P1' = P must exclude Furin cleavage on synthetic linkers"
+    );
+}
+
+#[test]
+fn test_wave_a1_terminal_cap_rebase_by_offset() {
+    let overhang_seq = parse_seq("VVVDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVVV");
+    let mut cap = evaluate_terminal_boundary_caps(
+        full(&overhang_seq),
+        1,
+        u16::try_from(overhang_seq.len()).unwrap(),
+    );
+    assert!(cap.has_cap_defect());
+    let orig_snap = cap.snapped_span.expect("snapped_span");
+    let orig_offend = cap.offending_span(1, u16::try_from(overhang_seq.len()).unwrap());
+    let unchanged = cap.clone();
+    cap.rebase_by_offset(0);
+    assert_eq!(cap, unchanged);
+    cap.rebase_by_offset(20);
+    let shifted_snap = cap.snapped_span.expect("shifted snapped_span");
+    assert_eq!(shifted_snap.start_1based(), orig_snap.start_1based() + 20);
+    assert_eq!(shifted_snap.end_1based(), orig_snap.end_1based() + 20);
+    let shifted_offend = cap
+        .offending_span(21, u16::try_from(overhang_seq.len()).unwrap() + 20)
+        .expect("shifted offending span");
+    if let Some(oo) = orig_offend {
+        assert_eq!(shifted_offend.start_1based(), oo.start_1based() + 20);
+        assert_eq!(shifted_offend.end_1based(), oo.end_1based() + 20);
+    }
+    assert!(
+        cap.boundary_note
+            .as_deref()
+            .is_some_and(|n| n.contains(&format!(
+                "{}..={}",
+                shifted_snap.start_1based(),
+                shifted_snap.end_1based()
+            ))),
+        "rebased boundary_note must reflect shifted coordinates: {:?}",
+        cap.boundary_note
+    );
 }

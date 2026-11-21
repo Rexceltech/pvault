@@ -71,6 +71,44 @@ impl TerminalBoundaryCapAuditDto {
         }
     }
 
+    /// Atomically shifts `eval_start_1based`, `eval_end_1based`, `snapped_span`, and `boundary_note`
+    /// by `offset` (`0`-based slice start) so cropped-core terminal boundary diagnostics stay
+    /// coordinate-consistent in full-construct space (`INV-BOUNDARY-CAP-UNIFIED-SNAP-1`).
+    pub fn rebase_by_offset(&mut self, offset: u16) {
+        if offset == 0 {
+            return;
+        }
+        if self.eval_start_1based > 0 {
+            self.eval_start_1based = self.eval_start_1based.saturating_add(offset);
+        }
+        if self.eval_end_1based > 0 {
+            self.eval_end_1based = self.eval_end_1based.saturating_add(offset);
+        }
+        if let Some(span) = self.snapped_span
+            && let Some(shifted) = span.checked_shift(offset)
+        {
+            self.snapped_span = Some(shifted);
+        }
+        if self.has_cap_defect() {
+            let kind = if self.note_kind == TerminalCapNoteKind::None {
+                TerminalCapNoteKind::GenericCapOrOverhang
+            } else {
+                self.note_kind
+            };
+            let eval_s = self.eval_start_1based.max(1);
+            let eval_e = self.eval_end_1based.max(eval_s);
+            let snapped_s = self.snapped_span.map_or(eval_s, |s| s.start_1based());
+            let snapped_e = self.snapped_span.map_or(eval_e, |s| s.end_1based());
+            self.boundary_note = format_terminal_boundary_note_from_kind(
+                kind,
+                usize::from(eval_s),
+                usize::from(eval_e),
+                usize::from(snapped_s),
+                usize::from(snapped_e),
+            );
+        }
+    }
+
     /// Returns `true` when `snapped_span` forms a valid, non-noop trim relative to
     /// the evaluated bounds (`fallback_eval_start..=fallback_eval_end`).
     #[inline]

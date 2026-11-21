@@ -88,9 +88,6 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
         ),
         buffer_audit: evaluate_isoelectric_buffer_audit(residues),
         cropped_buffer_audit: None,
-        chemical_liabilities: pvault_core::biophysics::scan_coil_gated_chemical_liabilities(
-            residues, None,
-        ),
         boundary_cap_audit: evaluate_terminal_boundary_caps(
             poly,
             1,

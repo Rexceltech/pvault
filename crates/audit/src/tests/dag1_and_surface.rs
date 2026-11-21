@@ -90,7 +90,6 @@ fn build_test_dag1_chain_dto_with_motifs(
         ),
         buffer_audit: evaluate_isoelectric_buffer_audit(dag1),
         cropped_buffer_audit: None,
-        chemical_liabilities: Vec::new(),
         boundary_cap_audit: evaluate_terminal_boundary_caps(poly, 1, 895),
         soluble_core_crop,
         domains: Vec::new(),

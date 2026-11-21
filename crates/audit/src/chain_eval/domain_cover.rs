@@ -223,12 +223,19 @@ struct FitnessEvalOutcome {
     fitness_abstained_shallow_neff: Option<f32>,
 }
 
+#[derive(Copy, Clone)]
+struct FitnessUnanchoredGuard {
+    has_explicit_reference_parent: bool,
+    has_unanchored_impossible_site: bool,
+}
+
 fn build_multidomain_fitness_outcome(
     any_evaluated: bool,
     max_domain_neff: f32,
     aligned_pct_id: f32,
     primary_centroid_acc: Option<String>,
     acc_fitness: MultiDomainFitnessAccumulator,
+    unanchored_guard: FitnessUnanchoredGuard,
 ) -> FitnessEvalOutcome {
     if aligned_pct_id < MIN_PARENT_FITNESS_IDENTITY_PCT {
         FitnessEvalOutcome {
@@ -248,6 +255,12 @@ fn build_multidomain_fitness_outcome(
         let mut summary = acc_fitness.summary;
         summary.reference_accession = primary_centroid_acc;
         summary.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
+        if !unanchored_guard.has_explicit_reference_parent
+            && !unanchored_guard.has_unanchored_impossible_site
+            && summary.effect_class == MutationalEffectClass::Destabilizing
+        {
+            summary.effect_class = MutationalEffectClass::NearlyNeutral;
+        }
         FitnessEvalOutcome {
             construct_fitness: Some(summary),
             fitness_abstained_pct_id: None,
@@ -317,6 +330,24 @@ fn finalize_multidomain_evo_extras(
     }
 }
 
+impl PrimaryDomainEvoBundle {
+    fn from_window(
+        clade_profile: &CladeConservationProfile,
+        hoisted: &HoistedClusterEpistasisTable,
+        win_cols_opt: Option<Vec<Option<CentroidCol0>>>,
+        win_s0: usize,
+        full_len: usize,
+    ) -> Self {
+        Self {
+            clade_profile: clade_profile.clone(),
+            aligned_query_cols: expand_window_cols_to_construct(win_cols_opt, win_s0, full_len),
+            gating_mode: hoisted.gating_mode,
+            epistasis_report: hoisted.epistasis_report.clone(),
+            hoisted: hoisted.clone(),
+        }
+    }
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn resolve_multidomain_clade_and_epistasis(
         self,
@@ -348,6 +379,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut total_exact = 0usize;
         let mut total_denom = 0usize;
         let mut any_evaluated = false;
+        let mut any_unanchored_impossible_site = false;
         let mut max_domain_neff = 0.0_f32;
         let mut primary_bundle: Option<PrimaryDomainEvoBundle> = None;
 
@@ -381,7 +413,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     contact_positions,
                 )
             });
-            let (win_viols, win_cols_opt) =
+            let (win_viols, win_cols_opt, win_impossible) =
                 Self::collect_window_column_violations(&WindowViolationEvalArgs {
                     centroid_res: &hoisted.centroid_residues,
                     window_res: win_slice,
@@ -392,6 +424,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     is_exact_vault_member: is_exact_member,
                     has_explicit_reference_parent,
                 });
+            any_unanchored_impossible_site |= win_impossible;
             let (w_exact, w_denom) = compute_window_aligned_identity_counts(
                 win_slice,
                 &hoisted.centroid_residues,
@@ -401,17 +434,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             total_denom += w_denom;
             merge_window_violations(&mut merged_violations, win_viols);
             if k == 0 {
-                primary_bundle = Some(PrimaryDomainEvoBundle {
-                    clade_profile: clade_profile.clone(),
-                    aligned_query_cols: expand_window_cols_to_construct(
-                        win_cols_opt,
-                        win_s0,
-                        chain.residues.len(),
-                    ),
-                    gating_mode: hoisted.gating_mode,
-                    epistasis_report: hoisted.epistasis_report.clone(),
-                    hoisted: hoisted.clone(),
-                });
+                primary_bundle = Some(PrimaryDomainEvoBundle::from_window(
+                    clade_profile,
+                    hoisted,
+                    win_cols_opt,
+                    win_s0,
+                    chain.residues.len(),
+                ));
             }
         }
 
@@ -425,6 +454,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             aligned_pct_id,
             primary_centroid_acc,
             acc_fitness,
+            FitnessUnanchoredGuard {
+                has_explicit_reference_parent,
+                has_unanchored_impossible_site: any_unanchored_impossible_site,
+            },
         );
         finalize_multidomain_evo_extras(
             any_evaluated,
@@ -515,14 +548,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 contact_positions,
             )
         });
-        let (violations, aligned_query_cols) = Self::collect_chain_column_violations(
-            &hoisted.centroid_residues,
-            &chain.residues,
-            &clade_profile,
-            &projected_contacts,
-            is_exact_vault_member,
-            has_explicit_reference_parent,
-        );
+        let (violations, aligned_query_cols, has_unanchored_impossible_site) =
+            Self::collect_chain_column_violations(
+                &hoisted.centroid_residues,
+                &chain.residues,
+                &clade_profile,
+                &projected_contacts,
+                is_exact_vault_member,
+                has_explicit_reference_parent,
+            );
         let (exact_cnt, denom_cnt) = compute_window_aligned_identity_counts(
             &chain.residues,
             &hoisted.centroid_residues,
@@ -545,6 +579,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let mut fit = hoisted.evaluate_construct_residues(&chain.residues);
             fit.reference_accession = centroid_acc;
             fit.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
+            if !has_explicit_reference_parent
+                && !has_unanchored_impossible_site
+                && fit.effect_class == MutationalEffectClass::Destabilizing
+            {
+                fit.effect_class = MutationalEffectClass::NearlyNeutral;
+            }
             (Some(fit), None, None, None)
         };
         let gating = hoisted.gating_mode;
@@ -576,6 +616,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> (
         Vec<ConstructColumnViolationDto>,
         Option<Vec<Option<CentroidCol0>>>,
+        bool,
     ) {
         Self::collect_window_column_violations(&WindowViolationEvalArgs {
             centroid_res,
@@ -594,6 +635,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> (
         Vec<ConstructColumnViolationDto>,
         Option<Vec<Option<CentroidCol0>>>,
+        bool,
     ) {
         let Some(eval) = evaluate_construct_domain_violations(&ConstructViolationEvalSpec {
             query: args.window_res,
@@ -603,8 +645,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             is_exact_vault_member: args.is_exact_vault_member,
             has_explicit_reference_parent: args.has_explicit_reference_parent,
         }) else {
-            return (Vec::new(), None);
+            return (Vec::new(), None, false);
         };
+        let has_unanchored_impossible_site = eval.has_unanchored_impossible_site;
         let off_u16 = u16::try_from(args.win_s0).unwrap_or(u16::MAX);
         let boundary_anchor = (args.win_s0 > 0 && args.full_seq_len > 0)
             .then(|| ConstructPos1::try_from_usize((args.win_s0 + 1).min(args.full_seq_len)))
@@ -644,6 +687,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
             })
             .collect();
-        (dtos, Some(eval.query_to_centroid_col))
+        (
+            dtos,
+            Some(eval.query_to_centroid_col),
+            has_unanchored_impossible_site,
+        )
     }
 }

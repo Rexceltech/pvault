@@ -157,6 +157,10 @@ pub struct ConstructDomainEvaluation {
     pub envelope: AlignedDomainEnvelope,
     pub span_meta: Option<PinnedQuerySpanMeta>,
     pub violations: Vec<ConstructViolation>,
+    /// Pre-truncation flag indicating whether at least one anchored, locally register-coherent
+    /// substituted column satisfied the single-query unanchored evolutionary impossibility
+    /// conjunction (`H_smooth <= 1.0 bits && occ >= 0.80 && neff >= 50.0 && Delta_h_i <= -5.0 nats`).
+    pub has_unanchored_impossible_site: bool,
 }
 
 struct ProjectedQueryColumns {
@@ -166,6 +170,7 @@ struct ProjectedQueryColumns {
     envelope: AlignedDomainEnvelope,
     span_meta: Option<PinnedQuerySpanMeta>,
     violations: Vec<ConstructViolation>,
+    has_unanchored_impossible_site: bool,
 }
 
 /// Severity tier for a clade-conservation or cofactor-contact column violation
@@ -663,7 +668,8 @@ fn project_query_onto_centroid_columns(
     }
 
     let envelope = AlignedDomainEnvelope::compute(centroid, &query_at_centroid_col);
-    let violations = collect_construct_violations(&query_at_centroid_col, &envelope, spec);
+    let (violations, has_unanchored_impossible_site) =
+        collect_construct_violations(&query_at_centroid_col, &envelope, spec);
     let aligned_cols: Vec<u8> = query_at_centroid_col
         .iter()
         .map(|entry| entry.map_or(b'-', |(_, r)| r.to_ascii_upper()))
@@ -683,6 +689,7 @@ fn project_query_onto_centroid_columns(
         envelope,
         span_meta,
         violations,
+        has_unanchored_impossible_site,
     }
 }
 
@@ -849,16 +856,16 @@ fn compute_blosum62_regularized_entropy_bits(col_stat: &ColumnConservationStats,
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ReferenceAnchorMode {
     ExplicitParent,
-    AutoMatchedClade,
+    AutoMatchedClade { impossible_site: bool },
 }
 
 impl ReferenceAnchorMode {
     #[inline]
-    const fn from_explicit_flag(has_explicit: bool) -> Self {
+    const fn from_flags(has_explicit: bool, impossible_site: bool) -> Self {
         if has_explicit {
             Self::ExplicitParent
         } else {
-            Self::AutoMatchedClade
+            Self::AutoMatchedClade { impossible_site }
         }
     }
 }
@@ -878,17 +885,21 @@ fn classify_violation_severity(
     col_stat: &ColumnConservationStats,
     ctx: ViolationSeverityContext,
 ) -> Option<ViolationSeverityTier> {
-    if ctx.anchor_mode == ReferenceAnchorMode::AutoMatchedClade {
+    if let ReferenceAnchorMode::AutoMatchedClade { impossible_site } = ctx.anchor_mode {
         return match defect {
             ConstructDefect::Deleted { .. } => ctx
                 .in_multi_col_internal_deletion
                 .then_some(ViolationSeverityTier::UltraconservedError),
             ConstructDefect::Substituted { actual, .. } => {
-                let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
-                if ctx.is_exact_vault_member && s > 0 {
-                    None
+                if impossible_site {
+                    Some(ViolationSeverityTier::ConservativeWarning)
                 } else {
-                    Some(ViolationSeverityTier::CladeDivergenceInfo)
+                    let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
+                    if ctx.is_exact_vault_member && s > 0 {
+                        None
+                    } else {
+                        Some(ViolationSeverityTier::CladeDivergenceInfo)
+                    }
                 }
             }
         };
@@ -1003,16 +1014,17 @@ fn collect_construct_violations(
     query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
     envelope: &AlignedDomainEnvelope,
     spec: &ConstructViolationEvalSpec<'_>,
-) -> Vec<ConstructViolation> {
+) -> (Vec<ConstructViolation>, bool) {
     let mut violations = Vec::new();
     let Some(prof) = spec.clade_profile else {
-        return violations;
+        return (violations, false);
     };
     let c_len = spec.centroid.len().min(query_at_centroid_col.len());
     let mut centroid_functional_mask = vec![false; spec.centroid.len()];
     mark_catalytic_and_cofactor_conserved_residues(spec.centroid, &mut centroid_functional_mask);
     let internal_del_mask =
         build_multi_col_internal_deletion_mask(c_len, prof, query_at_centroid_col, envelope);
+    let mut has_unanchored_impossible_site = false;
 
     for col_stat in &prof.columns {
         let c = col_stat.col_idx.as_usize();
@@ -1020,11 +1032,24 @@ fn collect_construct_violations(
             continue;
         }
         let in_cofactor = spec.contact_positions.contains(&col_stat.col_idx);
-        if !passes_smoothed_clade_conservation_gate(col_stat) && !in_cofactor {
+        let col_coherent = query_at_centroid_col[c].is_none()
+            || has_local_register_coherence(c, c_len, spec.centroid, prof, query_at_centroid_col);
+        if !col_coherent {
             continue;
         }
-        if query_at_centroid_col[c].is_some()
-            && !has_local_register_coherence(c, c_len, spec.centroid, prof, query_at_centroid_col)
+        let col_unanchored_impossible = !spec.has_explicit_reference_parent
+            && envelope.anchored_col_mask.get(c).copied().unwrap_or(false)
+            && query_at_centroid_col[c].is_some_and(|(_, actual)| {
+                super::conservation::is_single_query_evolutionary_impossibility(
+                    col_stat, prof.neff, actual,
+                )
+            });
+        if col_unanchored_impossible {
+            has_unanchored_impossible_site = true;
+        }
+        if !passes_smoothed_clade_conservation_gate(col_stat)
+            && !in_cofactor
+            && !col_unanchored_impossible
         {
             continue;
         }
@@ -1043,8 +1068,9 @@ fn collect_construct_violations(
             col_stat,
             ViolationSeverityContext {
                 neff: prof.neff,
-                anchor_mode: ReferenceAnchorMode::from_explicit_flag(
+                anchor_mode: ReferenceAnchorMode::from_flags(
                     spec.has_explicit_reference_parent,
+                    col_unanchored_impossible,
                 ),
                 is_functional_site,
                 is_exact_vault_member: spec.is_exact_vault_member,
@@ -1069,13 +1095,14 @@ fn collect_construct_violations(
         &internal_del_mask,
         spec,
         &mut violations,
+        &mut has_unanchored_impossible_site,
     );
 
     violations.sort_by_key(|v| {
         let is_cofactor = spec.contact_positions.contains(&v.centroid_col);
         (v.severity_tier, !is_cofactor, v.centroid_col)
     });
-    violations
+    (violations, has_unanchored_impossible_site)
 }
 
 fn append_extra_cofactor_contact_violations(
@@ -1085,6 +1112,7 @@ fn append_extra_cofactor_contact_violations(
     internal_del_mask: &[bool],
     spec: &ConstructViolationEvalSpec<'_>,
     violations: &mut Vec<ConstructViolation>,
+    has_unanchored_impossible_site: &mut bool,
 ) {
     let c_len = spec.centroid.len().min(query_at_centroid_col.len());
     for &col0 in spec.contact_positions {
@@ -1100,6 +1128,16 @@ fn append_extra_cofactor_contact_violations(
         let Some(col_stat) = prof.columns.get(c) else {
             continue;
         };
+        let col_unanchored_impossible = !spec.has_explicit_reference_parent
+            && envelope.anchored_col_mask.get(c).copied().unwrap_or(false)
+            && query_at_centroid_col[c].is_some_and(|(_, actual)| {
+                super::conservation::is_single_query_evolutionary_impossibility(
+                    col_stat, prof.neff, actual,
+                )
+            });
+        if col_unanchored_impossible {
+            *has_unanchored_impossible_site = true;
+        }
         if let Some(defect) = classify_column_defect(
             c,
             c_len,
@@ -1113,8 +1151,9 @@ fn append_extra_cofactor_contact_violations(
             col_stat,
             ViolationSeverityContext {
                 neff: prof.neff,
-                anchor_mode: ReferenceAnchorMode::from_explicit_flag(
+                anchor_mode: ReferenceAnchorMode::from_flags(
                     spec.has_explicit_reference_parent,
+                    col_unanchored_impossible,
                 ),
                 is_functional_site: true,
                 is_exact_vault_member: spec.is_exact_vault_member,
@@ -1179,6 +1218,7 @@ pub fn evaluate_construct_domain_violations(
         envelope: proj.envelope,
         span_meta: proj.span_meta,
         violations: proj.violations,
+        has_unanchored_impossible_site: proj.has_unanchored_impossible_site,
     })
 }
 
@@ -1207,7 +1247,7 @@ mod wave5_occupancy_tests {
             &accessory_col,
             ViolationSeverityContext {
                 neff: 25.0,
-                anchor_mode: ReferenceAnchorMode::from_explicit_flag(true),
+                anchor_mode: ReferenceAnchorMode::from_flags(true, false),
                 is_functional_site: false,
                 is_exact_vault_member: false,
                 in_multi_col_internal_deletion: false,

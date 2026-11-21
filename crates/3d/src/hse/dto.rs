@@ -196,10 +196,6 @@ pub struct ExposedFreeCysDto<S = Construct> {
     pub coord_8a: u8,
 }
 
-/// Minimum magnitude of the $8.0\text{ \AA}$ Debye-Hückel screened electrostatic potential (`|\Phi_i| >= 1.50`)
-/// retained strictly for read-only `jain2017` scientific oracle evaluation.
-pub const ELECTROSTATIC_PATCH_PHI_THRESHOLD: f32 = 1.50;
-
 /// Modality-pure per-residue 3D coordinate quality track (`RM-120`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum PerResidue3dQuality<'a> {

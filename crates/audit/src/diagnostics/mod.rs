@@ -15,12 +15,14 @@ use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnos
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
     append_chain_disorder_and_gravy_diagnostics, append_chain_linker_diagnostics,
-    append_chain_nterm_and_cap_diagnostics, append_chain_signal_and_tm_diagnostics,
+    append_chain_nterm_and_cap_diagnostics, append_chain_selenocysteine_diagnostic,
+    append_chain_signal_and_tm_diagnostics,
 };
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
+    MembraneNTermTopology,
 };
-use pvault_core::types::ConstructSpan1;
+use pvault_core::types::{ConstructPos1, ConstructSpan1};
 use surface_and_evolution::{
     EvolutionaryDiagnosticsCtx, append_chain_evolutionary_diagnostics,
     append_chain_surface_and_cys_diagnostics,
@@ -35,6 +37,8 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) liability_motifs: &'a [StructuredLiabilityMotif],
     pub(super) nglyc_spans: &'a [ConstructSpan1],
+    pub(super) selenocysteine_positions: &'a [ConstructPos1],
+    pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
     pub(super) quaternary_interface_mask: &'a [bool],
     pub(super) post_sp_cys_count: u16,
     pub(super) fitness_abstained_pct_id: Option<f32>,
@@ -48,10 +52,12 @@ pub(super) fn build_single_chain_diagnostics(
     input: &ChainDiagnosticsInput<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
     let mut out = Vec::new();
+    append_chain_selenocysteine_diagnostic(input.chain, input.selenocysteine_positions, &mut out);
     append_chain_cleavage_tag_diagnostics(input.chain, input.liability_motifs, &mut out);
     append_chain_nterm_and_cap_diagnostics(
         input.chain,
         input.intent,
+        input.raw_membrane_n_term_topology,
         input.is_cropped_slice,
         &mut out,
     );

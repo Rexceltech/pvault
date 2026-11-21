@@ -8,9 +8,52 @@ use crate::dto::{
 };
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    DisorderSpanProvenance, TopologySpanKind,
+    DisorderSpanProvenance, MembraneNTermTopology, TopologySpanKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
+
+/// Emits an explicit `SELENOCYSTEINE_UGA_STOP_RISK` warning whenever a construct chain encodes
+/// one or more selenocysteine (`U`) residues, which require UGA stop-codon recoding (`SECIS`
+/// hairpin / bacterial `SelB`) in recombinant expression hosts.
+pub(super) fn append_chain_selenocysteine_diagnostic(
+    chain: &ChainViabilityDto,
+    selenocysteine_positions: &[ConstructPos1],
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let Some(&first_pos) = selenocysteine_positions.first() else {
+        return;
+    };
+    let preview: Vec<String> = selenocysteine_positions
+        .iter()
+        .take(4)
+        .map(|p| format!("Sec{}", p.get()))
+        .collect();
+    let more_suffix = if selenocysteine_positions.len() > preview.len() {
+        format!(
+            " (+{} more)",
+            selenocysteine_positions.len() - preview.len()
+        )
+    } else {
+        String::new()
+    };
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::InputValidation,
+            ConstructSpan1::try_new(first_pos, first_pos),
+            "SELENOCYSTEINE_UGA_STOP_RISK",
+            format!(
+                "{} selenocysteine (U) residue(s) detected ({}{more_suffix}): UGA stop-codon recoding is required for recombinant translation and will prematurely terminate without a compatible SECIS hairpin / SelB machinery.",
+                selenocysteine_positions.len(),
+                preview.join(", "),
+            ),
+        )
+        .with_remediation(
+            "Co-express bacterial SelB/SelA/SelC with an engineered in-frame SECIS element (or eukaryotic 3'-UTR SECIS), or substitute U->C if thiol catalysis is acceptable.",
+        ),
+    );
+}
 
 #[inline]
 const fn span_bounds_or_zero(span: Option<ConstructSpan1>) -> (u16, u16) {
@@ -228,6 +271,7 @@ pub(super) fn append_chain_linker_diagnostics(
 pub(super) fn append_chain_nterm_and_cap_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
     is_cropped_slice: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
@@ -258,7 +302,13 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
             ),
         );
     }
-    append_chain_n_degron_diagnostic(chain, intent, missing_met, out);
+    append_chain_n_degron_diagnostic(
+        chain,
+        intent,
+        raw_membrane_n_term_topology,
+        missing_met,
+        out,
+    );
     append_chain_boundary_cap_diagnostic(chain, out);
     if !is_cropped_slice
         && let Some(first) = chain.soluble_core_crop.removed_functional_motifs.first()
@@ -301,30 +351,53 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
 fn append_chain_n_degron_diagnostic(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
     missing_met: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cp = &chain.cleavage_profile;
     let nd = &cp.mature_n_degron;
-    let degron_risk =
-        nd.ecoli_direct.tier.is_destabilizing() || nd.eukaryotic_direct.tier.is_destabilizing();
     let nterm_span = cp.mature_span.and_then(|ms| {
         ConstructSpan1::from_raw_1based(
             ms.start_1based(),
             ms.start_1based().saturating_add(1).min(ms.end_1based()),
         )
     });
+    if intent == ConstructCompartmentIntent::Secreted {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            nterm_span,
+            "N_DEGRON_SKIPPED",
+            "Cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Secreted intent: secretory/extracellular N-termini are sequestered from cytosolic N-recognins.".to_owned(),
+        ));
+        return;
+    }
+    if intent == ConstructCompartmentIntent::Membrane
+        && (chain.has_signal_peptide
+            || raw_membrane_n_term_topology == MembraneNTermTopology::LumenalOrPeriplasmicOutside)
+    {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            nterm_span,
+            "N_DEGRON_SKIPPED",
+            "Cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Membrane intent: N-terminus is predicted ER-lumenal/periplasmic (signal peptide or von Heijne positive-inside N_out topology).".to_owned(),
+        ));
+        return;
+    }
+
+    let degron_risk =
+        nd.ecoli_direct.tier.is_destabilizing() || nd.eukaryotic_direct.tier.is_destabilizing();
     if degron_risk {
-        let conditional_met1_cytosolic = intent == ConstructCompartmentIntent::Cytosolic
-            && cp.detected_tags.is_empty()
-            && cp.protease_site.is_none()
-            && nd.first_residue == 'M'
-            && !nd.ecoli_direct.tier.is_destabilizing();
-        let (sev, msg) = if conditional_met1_cytosolic {
+        let is_engineered_neo_n_term = cp.cleavage_pos.is_some();
+        let (sev, msg) = if is_engineered_neo_n_term {
             (
-                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticSeverity::Warning,
                 format!(
-                    "Retained native Met1 ('{}{}') is stable in E. coli ({}) but exposes a conditional N-degron in eukaryotic cytosol ({}) or after flush Ulp1/SUMO cleavage.",
+                    "Engineered post-cleavage neo-N-terminus ('{}{}') triggers Varshavsky Arg/N-end rule proteolysis (E. coli t1/2: {}, Eukaryotic t1/2: {}).",
                     nd.first_residue,
                     nd.penultimate_residue,
                     nd.ecoli_direct.estimated_half_life,
@@ -345,9 +418,9 @@ fn append_chain_n_degron_diagnostic(
             )
         } else {
             (
-                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticSeverity::Info,
                 format!(
-                    "Exposed N-terminus ('{}{}') triggers N-degron proteolysis (E. coli t1/2: {}, Eukaryotic t1/2: {}).",
+                    "Intact native Met1 N-terminus ('{}{}') carries a conditional eukaryotic/post-cleavage N-degron signature (E. coli t1/2: {}, Eukaryotic t1/2: {}); Warnings are reserved for engineered post-cleavage neo-N-termini.",
                     nd.first_residue,
                     nd.penultimate_residue,
                     nd.ecoli_direct.estimated_half_life,
@@ -1166,75 +1239,6 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
         ));
     }
 
-    append_chain_chemical_degradation_diagnostics(chain, intent, nglyc_spans, out);
-}
-
-fn append_chain_chemical_degradation_diagnostics(
-    chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    nglyc_spans: &[ConstructSpan1],
-    out: &mut Vec<ConstructDiagnosticItemDto>,
-) {
-    if let Some(first) = chain.chemical_liabilities.first() {
-        let rapid_site = chain
-            .chemical_liabilities
-            .iter()
-            .find(|s| s.estimated_half_life_days_ph74_37c.is_some_and(|t| t < 5.0));
-        let preview: Vec<String> = chain
-            .chemical_liabilities
-            .iter()
-            .take(4)
-            .map(|s| {
-                let hl_str = s
-                    .estimated_half_life_days_ph74_37c
-                    .map(|t| format!(", t1/2={t:.1}d"))
-                    .unwrap_or_default();
-                format!(
-                    "{}{} ({}{hl_str})",
-                    s.motif,
-                    s.pos_1based,
-                    s.mechanism.replace('_', " ")
-                )
-            })
-            .collect();
-        let total_sites = chain.chemical_liabilities.len();
-        let more_suffix = if total_sites > preview.len() {
-            format!(" (+{} more)", total_sites - preview.len())
-        } else {
-            String::new()
-        };
-        let (code, target_pos) = if let Some(rapid) = rapid_site {
-            ("DEAMIDATION_HOTSPOT_INFO", rapid.pos_1based)
-        } else {
-            ("COIL_CHEMICAL_DEGRADATION", first.pos_1based)
-        };
-        let chem_span =
-            ConstructSpan1::from_raw_1based(target_pos.get(), target_pos.get().saturating_add(1));
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
-                ConstructDiagnosticCategory::ChemicalLiability,
-                chem_span,
-                code,
-                format!(
-                    "{total_sites} coil/surface-exposed chemical degradation site(s) detected: {}{more_suffix}.",
-                    preview.join(", ")
-                ),
-            )
-            .with_remediation(
-                "Formulate storage buffers at pH 6.0-6.8 (4 C / -80 C) or substitute Asn->Gln / Asp->Glu only if long-term 37 C shelf stability is required.",
-            ),
-        );
-    } else {
-        out.push(make_chain_pass_diagnostic(
-            chain,
-            ConstructDiagnosticCategory::ChemicalLiability,
-            None,
-            "NO_COIL_CHEMICAL_LIABILITIES_PASS",
-            "0 coil/surface-exposed deamidation (NG/NS), Asp isomerization (DG/DS), or acid-cleavage (DP) hotspots detected.".to_owned(),
-        ));
-    }
     append_secreted_nglyc_diagnostics(chain, intent, nglyc_spans, out);
 }
 

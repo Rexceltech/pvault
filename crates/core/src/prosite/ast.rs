@@ -228,12 +228,12 @@ impl MotifTopologyImplication {
 }
 
 /// Disjoint per-branch pH-invariant Bjellqvist electrostatic extremum counts over
-/// `[D, E, C, Y, Neutral, H, K, R]` plus precomputed `BothTermini` upper quantized bounds
+/// `[D, E, U, C, Y, Neutral, H, K, R]` plus precomputed `BothTermini` upper quantized bounds
 /// (`INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct BranchElectrostaticBounds {
-    /// Mandatory minimum-charge residue counts `[D, E, C, Y, Neutral, H, K, R]` (sum == `branch.min_len <= 64`).
-    pub min_charge_base: [u8; 8],
+    /// Mandatory minimum-charge residue counts `[D, E, U, C, Y, Neutral, H, K, R]` (sum == `branch.min_len <= 64`).
+    pub min_charge_base: [u8; 9],
     /// Exact quantized `charge_q` upper bound when `anchors == TerminalAnchorSpec::BothTermini`.
     pub both_termini_max_charge_q: Option<i8>,
     /// Exact quantized `pi_q` upper bound when `anchors == TerminalAnchorSpec::BothTermini`.
@@ -256,13 +256,14 @@ impl BranchElectrostaticBounds {
         counts[Residue::D.as_usize()] =
             u16::from(self.min_charge_base[0]).saturating_add(extra_asp);
         counts[Residue::E.as_usize()] = u16::from(self.min_charge_base[1]);
-        counts[Residue::C.as_usize()] = u16::from(self.min_charge_base[2]);
-        counts[Residue::Y.as_usize()] = u16::from(self.min_charge_base[3]);
-        counts[Residue::A.as_usize()] = u16::from(self.min_charge_base[4]);
-        counts[Residue::H.as_usize()] = u16::from(self.min_charge_base[5]);
-        counts[Residue::K.as_usize()] = u16::from(self.min_charge_base[6]);
-        counts[Residue::R.as_usize()] = u16::from(self.min_charge_base[7]);
-        let comp = AaComposition::from_raw_parts(counts, 0);
+        let sec_count = u16::from(self.min_charge_base[2]);
+        counts[Residue::C.as_usize()] = u16::from(self.min_charge_base[3]);
+        counts[Residue::Y.as_usize()] = u16::from(self.min_charge_base[4]);
+        counts[Residue::A.as_usize()] = u16::from(self.min_charge_base[5]);
+        counts[Residue::H.as_usize()] = u16::from(self.min_charge_base[6]);
+        counts[Residue::K.as_usize()] = u16::from(self.min_charge_base[7]);
+        counts[Residue::R.as_usize()] = u16::from(self.min_charge_base[8]);
+        let comp = AaComposition::from_raw_parts_with_sec(counts, sec_count, 0);
         let tot = u32::from(max_len);
         Some((
             quantize_net_charge_ph74_i8(&comp, tot),

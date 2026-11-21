@@ -60,7 +60,6 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
         cleavage_profile,
         buffer_audit,
         cropped_buffer_audit: None,
-        chemical_liabilities: Vec::new(),
         boundary_cap_audit: pvault_core::biophysics::evaluate_terminal_boundary_caps(
             poly, 1, len_u16,
         ),
@@ -113,6 +112,8 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         liability_motifs,
         nglyc_spans,
+        selenocysteine_positions: &[],
+        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask,
         post_sp_cys_count: chain.cys_count,
         fitness_abstained_pct_id: None,

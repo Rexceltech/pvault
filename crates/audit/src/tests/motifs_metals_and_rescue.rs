@@ -9,7 +9,7 @@ use super::fixtures::*;
 use crate::surface_and_rescue::evaluate_standalone_3d_rescue_without_cluster;
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
-    compute_soluble_core_crop, scan_coil_gated_chemical_liabilities_with_3d,
+    compute_soluble_core_crop,
 };
 use pvault_core::types::{CentroidCol0, ClusterId, ModelAtomSpan1, Pos1, Residue};
 use pvault_storage::backend::LocalMmapStorage;
@@ -216,8 +216,6 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
     flz1_dto.has_signal_peptide = false;
     flz1_dto.tm_helices = 0;
     flz1_dto.soluble_core_crop = flz1_crop;
-    flz1_dto.chemical_liabilities =
-        scan_coil_gated_chemical_liabilities_with_3d(&flz1, None, None, None);
     let flz1_diags_cyto = build_test_chain_diagnostics(
         &flz1_dto,
         ConstructCompartmentIntent::Cytosolic,
@@ -233,17 +231,6 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
         nglyc_skip
             .message
             .contains("(3 N-X-[S/T] motif(s) inactive)")
-    );
-    assert!(
-        flz1_diags_cyto
-            .iter()
-            .any(|d| d.code == "DEAMIDATION_HOTSPOT_INFO"
-                && d.severity == ConstructDiagnosticSeverity::Info)
-    );
-    assert!(
-        !flz1_diags_cyto
-            .iter()
-            .any(|d| d.code == "DEAMIDATION_RAPID_HALF_LIFE_ERROR")
     );
     let flz1_diags_sec = build_test_chain_diagnostics(
         &flz1_dto,
@@ -510,11 +497,9 @@ fn wave5_compartment_proteases_1d_hx3h_pruning_and_radical_sam_fes() {
     );
     assert!(
         !m_cyto.liability_motifs.iter().any(|s| {
-            s.display.contains("furin_dibasic")
-                || s.display.contains("dibasic_kr")
-                || s.display.contains("sea_autoproteolysis")
+            s.display.contains("furin_dibasic") || s.display.contains("sea_autoproteolysis")
         }),
-        "Cytosolic enzyme must suppress furin/dibasic and bare 3-mer GTS SEA false positives: {:?}",
+        "Cytosolic enzyme must suppress furin and bare 3-mer GTS SEA false positives: {:?}",
         m_cyto.liability_motifs
     );
     assert!(
@@ -930,6 +915,9 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
         fitness_abstained_shallow_neff: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        raw_membrane_n_term_topology:
+            pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
+        selenocysteine_positions: &[],
     });
     multi_diags.extend(build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &rep.chains[1],
@@ -947,6 +935,9 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
         fitness_abstained_shallow_neff: None,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        raw_membrane_n_term_topology:
+            pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
+        selenocysteine_positions: &[],
     }));
     crate::AuditSvc::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
         &parsed.chains,
@@ -1479,5 +1470,231 @@ fn rca4_cluster_id_clade_scope_respects_90pct_fitness_gate_and_preserves_dms_bat
         fit.reference_pct_id >= 95.0,
         "expected >= 95% reference_pct_id, got {}",
         fit.reference_pct_id
+    );
+}
+
+#[test]
+fn test_wave_a1_furin_secreted_only_and_selenocysteine() {
+    let (_tmp, svc, _) = build_polymorphic_audit_test_service();
+
+    // 1. Furin R-x-[RK]-R-{P}: warns strictly under Secreted intent; silent under Cytosolic & Membrane;
+    //    P1' = P never triggers even under Secreted.
+    let furin_ok = ">furin_pos\nMDEKTAYIAKQRQISFVKSHFSRQRAKRSLEERLGLIEVQAPILSRVGDGTQDQLSGAEK";
+    let furin_pro = ">furin_pro\nMDEKTAYIAKQRQISFVKSHFSRQRAKRPLEERLGLIEVQAPILSRVGDGTQDQLSGAEK";
+    for intent in [
+        ConstructCompartmentIntent::Cytosolic,
+        ConstructCompartmentIntent::Membrane,
+    ] {
+        let mut q = ConstructAuditQuery::new(furin_ok);
+        q.intent = intent;
+        let rep = svc.audit_construct(&q).expect("audit furin non-secreted");
+        assert!(
+            !rep.diagnostics
+                .iter()
+                .any(|d| d.code == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
+            "Furin must not emit warning under {intent:?}: {:?}",
+            rep.diagnostics
+        );
+    }
+    let mut q_sec = ConstructAuditQuery::new(furin_ok);
+    q_sec.intent = ConstructCompartmentIntent::Secreted;
+    let rep_sec = svc.audit_construct(&q_sec).expect("audit furin secreted");
+    assert!(
+        rep_sec.diagnostics.iter().any(|d| {
+            d.code == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+        }),
+        "Furin R-x-[RK]-R-{{P}} must warn under Secreted intent: {:?}",
+        rep_sec.diagnostics
+    );
+    let mut q_pro = ConstructAuditQuery::new(furin_pro);
+    q_pro.intent = ConstructCompartmentIntent::Secreted;
+    let rep_pro = svc.audit_construct(&q_pro).expect("audit furin P1'=P");
+    assert!(
+        !rep_pro
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
+        "Furin with P1'=P must not warn under Secreted intent"
+    );
+
+    // 2. Selenocysteine (U): emits SELENOCYSTEINE_UGA_STOP_RISK (Warning) when >= 1 U present
+    let seleno_seq = ">seleno_chain\nMDEKTAYIAKQRQISFVKSHFSUQRLEERLGLIEVQAPILSRVGDGTQDQLSGAEK";
+    let rep_u = svc
+        .audit_construct(&ConstructAuditQuery::new(seleno_seq))
+        .expect("audit selenoprotein");
+    assert!(
+        rep_u.diagnostics.iter().any(|d| {
+            d.code == "SELENOCYSTEINE_UGA_STOP_RISK"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+        }),
+        "Expected SELENOCYSTEINE_UGA_STOP_RISK warning: {:?}",
+        rep_u.diagnostics
+    );
+    let rep_no_u = svc
+        .audit_construct(&ConstructAuditQuery::new(furin_ok))
+        .expect("audit non-seleno");
+    assert!(
+        !rep_no_u
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SELENOCYSTEINE_UGA_STOP_RISK")
+    );
+}
+
+#[test]
+fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
+    let (_tmp, svc, _) = build_polymorphic_audit_test_service();
+    let furin_ok = ">furin_pos\nMDEKTAYIAKQRQISFVKSHFSRQRAKRSLEERLGLIEVQAPILSRVGDGTQDQLSGAEK";
+    let mut q_sec = ConstructAuditQuery::new(furin_ok);
+    q_sec.intent = ConstructCompartmentIntent::Secreted;
+    let rep_sec = svc.audit_construct(&q_sec).expect("audit secreted");
+
+    // (a) Secreted intent -> N_DEGRON_SKIPPED (zero N_DEGRON_HALF_LIFE_RISK warning)
+    assert!(
+        rep_sec.diagnostics.iter().any(|d| {
+            d.code == "N_DEGRON_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped
+        }),
+        "Secreted intent must emit N_DEGRON_SKIPPED: {:?}",
+        rep_sec.diagnostics
+    );
+    assert!(
+        !rep_sec
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "N_DEGRON_HALF_LIFE_RISK")
+    );
+    // (b) Membrane intent with Type-III N_out topology -> N_DEGRON_SKIPPED
+    let mem_nout = ">mem_nout\nMDDDDEEEEALLLLIIIIVVVVLLLLIIIIVVVAAAKKKRRRRRDEKTAYIAKQRQISFVK";
+    let mut q_mem = ConstructAuditQuery::new(mem_nout);
+    q_mem.intent = ConstructCompartmentIntent::Membrane;
+    let rep_mem = svc.audit_construct(&q_mem).expect("audit membrane N_out");
+    assert!(
+        rep_mem.diagnostics.iter().any(|d| {
+            d.code == "N_DEGRON_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped
+        }),
+        "Lumenal N_out Membrane construct must emit N_DEGRON_SKIPPED: {:?}",
+        rep_mem.diagnostics
+    );
+    // (c) Intact native Met1-Arg (Cytosolic, no cleavage) -> NEVER Warning (Info or Pass only)
+    let native_mr = ">native_mr\nMRDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLSGAEK";
+    let rep_mr = svc
+        .audit_construct(&ConstructAuditQuery::new(native_mr))
+        .expect("audit intact Met1-Arg");
+    assert!(
+        !rep_mr.diagnostics.iter().any(|d| {
+            d.code == "N_DEGRON_HALF_LIFE_RISK"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+        }),
+        "Intact Met1 construct must not emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
+        rep_mr.diagnostics
+    );
+    // (d) Post-cleavage neo-N-terminus (His6-TEV-Phe... exposing primary destabilizing F at P1') -> Warning!
+    let cleaved_phe =
+        ">cleaved_phe\nMGSSHHHHHHSSGENLYFQFDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS";
+    let rep_phe = svc
+        .audit_construct(&ConstructAuditQuery::new(cleaved_phe))
+        .expect("audit cleaved neo-N-term Phe");
+    assert!(
+        rep_phe.diagnostics.iter().any(|d| {
+            d.code == "N_DEGRON_HALF_LIFE_RISK"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+        }),
+        "Cleaved neo-N-terminal Phe must emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
+        rep_phe.diagnostics
+    );
+}
+
+#[test]
+fn test_wave_a1_unanchored_single_query_delta_e_scoping_and_impossible_site_parity() {
+    use pvault_core::types::TopologyMode;
+    use pvault_ingest::parse_stockholm_stream;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    // Build a deep clade (Neff >= 50) with an ultraconserved Trp at pos 12 (idx 11) and variable
+    // peripheral positions so a divergent WT homolog has negative total delta_e without violating
+    // any conserved site, whereas mutating W12->D triggers the exact site-level impossibility conjunction.
+    let base = b"ACDEFGHIKLMWPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    assert_eq!(base.len(), 60);
+    assert_eq!(base[11], b'W');
+    let alt_aas = *b"AILMVSTNQEDKR";
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID DeepCladeA1\n#=GF AC PF99001.1\n");
+    // Row 0 is exact `base` (cluster centroid); rows 1..200 span low-to-high identity buckets
+    // so compute_weighted_neff yields Neff >= 50.0 while col 11 is 100% conserved W.
+    let _ = writeln!(sto, "MEM_000/1-60 {}", std::str::from_utf8(base).unwrap());
+    for row in 1..200usize {
+        let mut s = base.to_vec();
+        let mut_pct = 20 + (row % 50); // 20%..69% divergence -> populates mid/low identity buckets
+        for (col, slot) in s.iter_mut().enumerate().take(60) {
+            if col == 11 {
+                continue;
+            }
+            let h = row
+                .wrapping_mul(37)
+                .wrapping_add(col.wrapping_mul(17))
+                .wrapping_add((row ^ col).wrapping_mul(13));
+            if h % 100 < mut_pct {
+                *slot = alt_aas[(h / 7) % alt_aas.len()];
+            }
+        }
+        let seq_s = String::from_utf8(s).expect("utf8");
+        let _ = writeln!(sto, "MEM_{row:03}/1-60 {seq_s}");
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("wave_a1_unanchored.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("sto");
+    vw.finish(&vault_path).expect("finish");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    let svc = VaultService::new(reader);
+
+    // 1. Unanchored WT-like query with 2 benign mutations at variable sites -> MUST NOT classify Destabilizing!
+    let mut wt_var = base.to_vec();
+    wt_var[0] = b'V';
+    wt_var[1] = b'L';
+    let wt_fasta = format!(">wt_var\n{}", std::str::from_utf8(&wt_var).unwrap());
+    let mut q_wt = ConstructAuditQuery::new(&wt_fasta);
+    q_wt.include_epistasis = true;
+    let rep_wt = svc.audit_construct(&q_wt).expect("unanchored wt");
+    if let Some(fit) = &rep_wt.chains[0].construct_fitness {
+        assert_ne!(
+            fit.effect_class,
+            pvault_core::epistasis::MutationalEffectClass::Destabilizing,
+            "Unanchored WT query without impossible site must never classify Destabilizing: {fit:?}"
+        );
+    }
+
+    // 2. Unanchored single-query with conserved W12 -> D (H_i <= 1.0, occ >= 0.80, neff >= 50, Δh_i <= -5 nats):
+    //    MUST trigger site-level impossibility -> Destabilizing!
+    let mut imp = base.to_vec();
+    imp[11] = b'D';
+    let imp_fasta = format!(">imp_w12d\n{}", std::str::from_utf8(&imp).unwrap());
+    let mut q_imp = ConstructAuditQuery::new(&imp_fasta);
+    q_imp.include_epistasis = true;
+    let rep_imp = svc.audit_construct(&q_imp).expect("unanchored impossible");
+    let fit_imp = rep_imp.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("construct_fitness");
+    assert_eq!(
+        fit_imp.effect_class,
+        pvault_core::epistasis::MutationalEffectClass::Destabilizing,
+        "Unanchored query violating W12->D with H<=1, occ>=0.8, Neff>=50, Δh<=-5 must classify Destabilizing: {fit_imp:?}"
+    );
+    assert!(
+        rep_imp.chains[0]
+            .violations
+            .iter()
+            .any(|v| v.query_pos_1based.map(Pos1::get) == Some(12)),
+        "violations must agree 1-to-1 on W12->D: {:?}",
+        rep_imp.chains[0].violations
     );
 }

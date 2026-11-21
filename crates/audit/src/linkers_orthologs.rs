@@ -7,7 +7,8 @@ use super::dto::{
     ConstructDomainSource, ConstructDomainSpanDto, ConstructTemplateMutationDto, OrthologBackupDto,
 };
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, InterDomainLinkerAuditDto, audit_inter_domain_linkers_with_optional_ca,
+    BiophysicsSummaryDto, ConstructCompartmentIntent, InterDomainLinkerAuditDto,
+    audit_inter_domain_linkers_with_optional_ca,
 };
 use pvault_core::blosum::BLOSUM62_SCORES;
 use pvault_core::search::align_dp::{AlignerScratch, align_pct_id_pass1};
@@ -515,6 +516,7 @@ pub(super) struct DomainEvalChainContext<'a> {
     pub(super) matched_seq_id: Option<u32>,
     pub(super) matched_accession: Option<&'a str>,
     pub(super) seeded_unique_member_sid: Option<SeqId>,
+    pub(super) intent: ConstructCompartmentIntent,
 }
 
 impl<'a> DomainEvalChainContext<'a> {
@@ -528,6 +530,7 @@ impl<'a> DomainEvalChainContext<'a> {
             seeded_unique_member_sid: (input.idx == 0)
                 .then_some(input.seeded_unique_member_sid)
                 .flatten(),
+            intent: input.query.intent,
         }
     }
 }
@@ -685,6 +688,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &chain.residues,
             domain_slice,
             ca_coords.as_deref(),
+            ctx.intent,
         );
         if let Some(core) = target_core_bounds {
             linkers.retain(|lnk| {

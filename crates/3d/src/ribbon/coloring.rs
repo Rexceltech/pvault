@@ -512,15 +512,7 @@ fn resolve_base_residue_rgba(
             hydropathy_window_19_rgba(kd19)
         }
         RibbonColorMode::ElectrostaticChargePh74 => {
-            let val = if ctx.spatial_pooling_3d {
-                ctx.spatial_report
-                    .and_then(|sp| sp.electrostatic_phi_15a.get(r).copied())
-                    .unwrap_or_else(|| {
-                        residue_charge_ph74(active_res, r == 0, r + 1 >= ctx.seq_len.max(1))
-                    })
-            } else {
-                residue_charge_ph74(active_res, r == 0, r + 1 >= ctx.seq_len.max(1))
-            };
+            let val = residue_charge_ph74(active_res, r == 0, r + 1 >= ctx.seq_len.max(1));
             electrostatic_charge_rgba(val)
         }
         RibbonColorMode::SurfaceAggregationPropensity => {
@@ -984,7 +976,7 @@ pub fn hydropathy_window_19_rgba(kd19: f32) -> [f32; 4] {
     }
 }
 
-/// Maps pH 7.4 partial charge or $15\text{ \AA}$ Yukawa Debye-Hückel potential (`[-1.0, +1.0]`) to RGBA.
+/// Maps pH 7.4 formal sidechain charge (`[-1.0, +1.0]`) to RGBA.
 #[inline]
 #[must_use]
 pub fn electrostatic_charge_rgba(charge: f32) -> [f32; 4] {

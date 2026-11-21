@@ -53,9 +53,12 @@ pub const RESIDUE_AVERAGE_MASS_DA: [f32; 20] = [
 
 pub(super) const TERMINAL_WATER_MASS_DA: f32 = 18.01528;
 pub(super) const NON_CANONICAL_RESIDUE_MASS_DA: f32 = 110.0;
+/// Exact IUPAC average residue mass for Selenocysteine (`U`: `168.05 - 18.015 = 150.035 Da`, rounds to `150.04 Da`).
+pub const SELENOCYSTEINE_RESIDUE_MASS_DA: f32 = 150.035;
 
 /// Directed lower-bound average residue mass in tenths of a Dalton (`floor(mass_da * 10)`) indexed
-/// by `Residue` (`0..26`, `A..=Y` from `RESIDUE_AVERAGE_MASS_DA`, non-canonical `20..26` = `1100`).
+/// by `Residue` (`0..26`, `A..=Y` from `RESIDUE_AVERAGE_MASS_DA`, non-canonical `20..26` = `1100`
+/// preserving zero-reingest soundness for legacy on-disk `.pvault` `U = 110 Da` rows).
 pub const RESIDUE_MASS_TENTHS_FLOOR: [u32; Residue::COUNT] = [
     710,  // A (71.0788)
     1031, // C (103.1388)
@@ -80,13 +83,14 @@ pub const RESIDUE_MASS_TENTHS_FLOOR: [u32; Residue::COUNT] = [
     1100, // B
     1100, // Z
     1100, // J
-    1100, // U
+    1100, // U (legacy 110.0 Da floor preserves zero-reingest soundness)
     1100, // O
     1100, // X
 ];
 
 /// Directed upper-bound average residue mass in tenths of a Dalton (`ceil(mass_da * 10)`) indexed
-/// by `Residue` (`0..26`, `A..=Y` from `RESIDUE_AVERAGE_MASS_DA`, non-canonical `20..26` = `1100`).
+/// by `Residue` (`0..26`, `A..=Y` from `RESIDUE_AVERAGE_MASS_DA`, `U = 1501` for `150.035 Da`,
+/// other non-canonical `20..26` = `1100`).
 pub const RESIDUE_MASS_TENTHS_CEIL: [u32; Residue::COUNT] = [
     711,  // A
     1032, // C
@@ -111,7 +115,7 @@ pub const RESIDUE_MASS_TENTHS_CEIL: [u32; Residue::COUNT] = [
     1100, // B
     1100, // Z
     1100, // J
-    1100, // U
+    1501, // U (150.035 Da exact Selenocysteine residue mass)
     1100, // O
     1100, // X
 ];
@@ -365,12 +369,13 @@ static C_LOG2_C_LUT: LazyLock<[f32; C_LOG2_C_LUT_LEN]> = LazyLock::new(|| {
     })
 });
 
-// ExPASy ProtParam / Bjellqvist et al. (1993) pKa constants:
-// N-term = 7.50, C-term = 3.55, Asp = 4.05, Glu = 4.45, His = 5.98, Cys = 9.00, Tyr = 10.00, Lys = 10.00, Arg = 12.00
+// ExPASy ProtParam / Bjellqvist et al. (1993) pKa constants + Huber & Criddle (1967) Selenocysteine pKa = 5.20:
+// N-term = 7.50, C-term = 3.55, Asp = 4.05, Glu = 4.45, Sec(U) = 5.20, His = 5.98, Cys = 9.00, Tyr = 10.00, Lys = 10.00, Arg = 12.00
 pub(super) const PKA_N_TERM: f32 = 7.50;
 pub(super) const PKA_C_TERM: f32 = 3.55;
 pub(super) const PKA_ASP: f32 = 4.05;
 pub(super) const PKA_GLU: f32 = 4.45;
+pub(super) const PKA_SEC: f32 = 5.20;
 pub(super) const PKA_HIS: f32 = 5.98;
 pub(super) const PKA_CYS: f32 = 9.00;
 pub(super) const PKA_TYR: f32 = 10.00;
@@ -387,11 +392,12 @@ pub const Q74_ARG: f32 = 0.999_974_9; // 1 / (1 + 10^(7.4 - 12.00))
 pub const Q74_HIS: f32 = 0.036_626_44; // 1 / (1 + 10^(7.4 - 5.98))
 pub const Q74_ASP: f32 = -0.999_553_5; // -1 / (1 + 10^(4.05 - 7.4))
 pub const Q74_GLU: f32 = -0.998_879_25; // -1 / (1 + 10^(4.45 - 7.4))
+pub const Q74_SEC: f32 = -0.993_73; // -1 / (1 + 10^(5.20 - 7.4)) = -0.9937299876585661
 pub const Q74_CYS: f32 = -0.024_503_367; // -1 / (1 + 10^(9.00 - 7.4))
 pub const Q74_TYR: f32 = -0.002_505_592_8; // -1 / (1 + 10^(10.00 - 7.4))
 
 /// 32-entry branchless side-chain partial charge lookup table at physiological $\text{pH } 7.4$
-/// indexed by `code & 0x1F` (`0..20` = canonical `A..=Y`, `20..32` = `0.0`).
+/// indexed by `code & 0x1F` (`0..20` = canonical `A..=Y`, `23` = `U` [`Q74_SEC`], others `0.0`).
 pub(super) const Q74_SIDECHAIN_32: [f32; 32] = [
     0.0,     // A (0)
     Q74_CYS, // C (1)
@@ -413,7 +419,13 @@ pub(super) const Q74_SIDECHAIN_32: [f32; 32] = [
     0.0,     // V (17)
     0.0,     // W (18)
     Q74_TYR, // Y (19)
-    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0,     // B (20)
+    0.0,     // Z (21)
+    0.0,     // J (22)
+    Q74_SEC, // U (23)
+    0.0,     // O (24)
+    0.0,     // X (25)
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
 ];
 
 /// Closed 16-variant ADT identifying a 1D biophysical or construct topology sequence property (`size_of::<Option<BiophysicsMetric>>() == 1`).

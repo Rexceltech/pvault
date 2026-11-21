@@ -528,8 +528,7 @@ pub fn compute_spatial_conservation_hse_and_sap(
 }
 
 /// Evaluates per-residue 3D spatial conservation, `HSE-up`/`HSE-down`, `SAP-8Å`, 3D Cysteine redox state,
-/// Debye-Hückel electrostatic surface patches (`Phi_i`), 3D charge dipole moment (`mu_Debye`),
-/// `PROPKA-lite` structure-shifted $\text{pI}_{\text{3D}}$, and quaternary interface masking (`RM-116`).
+/// and quaternary interface masking (`RM-116`).
 #[inline]
 #[must_use]
 pub fn compute_spatial_conservation_hse_sap_with_input(

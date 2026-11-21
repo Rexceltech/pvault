@@ -1,7 +1,6 @@
 //! 3D Spatial Conservation Pooling ($\bar{H}_{8\text{\AA}}$ & Global Moran's $I_{8\text{\AA}}$),
 //! Half-Sphere Exposure (`HSE-up` / `HSE-down`) × Clade Entropy 4-Quadrant Hotspot Discovery (`RM-44`),
-//! Spatial Aggregation Propensity (`SAP-8Å`, Chennamsetty et al., 2009), 3D Electrostatics / DOMAK
-//! Domain Dipole / `PROPKA-lite` $\text{pI}_{\text{3D}}$ (`RM-116`), 3D Cysteine Disulfide vs.
+//! Spatial Aggregation Propensity (`SAP-8Å`, Chennamsetty et al., 2009), 3D Cysteine Disulfide vs.
 //! Exposed Free-Thiol (`-SH`) & Metal Coordination Audit (`INV-CYS-DISULFIDE-EXPOSED-3D-1`,
 //! `INV-WAVE3-METAL-COORD-3D-1`), and `PROSS` / `SERp` Surface Rescue (`E16`, `E18`).
 //!
@@ -14,7 +13,6 @@ mod cys_metal;
 mod dto;
 mod exposure;
 mod holo_metal;
-mod propka_pi;
 mod rescue;
 mod sap_electrostatics;
 #[cfg(test)]
@@ -28,8 +26,8 @@ pub use self::cys_metal::{
 };
 pub use self::dto::{
     CysRedoxState, DISULFIDE_CA_CUTOFF_A, DISULFIDE_CB_CUTOFF_A, DISULFIDE_CB_NERF_MAX_A,
-    DISULFIDE_CB_SHORT_SEP_MAX_A, DisulfideCysPairDto, ELECTROSTATIC_PATCH_PHI_THRESHOLD,
-    ExposedFreeCysDto, HOTSPOT_ENTROPY_THRESHOLD_BITS, HOTSPOT_HSE_UP_THRESHOLD, HotspotQuadrant,
+    DISULFIDE_CB_SHORT_SEP_MAX_A, DisulfideCysPairDto, ExposedFreeCysDto,
+    HOTSPOT_ENTROPY_THRESHOLD_BITS, HOTSPOT_HSE_UP_THRESHOLD, HotspotQuadrant,
     HotspotQuadrantCounts, HotspotResidueDto, HseCoordinateMode, HseSapInput,
     MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS, MAX_REPORTED_PROSS_MUTATIONS,
     MAX_REPORTED_SERP_PATCHES, PerResidue3dQuality, ProssRescueMutationDto,
@@ -52,15 +50,15 @@ pub use self::holo_metal::{
     build_holo_cofactor_metal_masks, partition_cofactor_contact_clusters,
     partition_metal_positions_into_knuckle_spans,
 };
-pub use self::propka_pi::{
-    SurfaceSapPhiProfile, bjellqvist_model_pka, compute_propka_lite_per_residue_pkas,
-    compute_surface_sap_and_phi_profile,
-};
 pub use self::rescue::{
     detect_serp_crystallization_patches, detect_serp_crystallization_patches_with_gaps,
     propose_pross_surface_rescue,
 };
-pub use self::sap_electrostatics::mark_interchain_3d_interface_pair;
+pub use self::sap_electrostatics::{
+    SurfaceSapProfile, compute_surface_sap_profile,
+    compute_surface_sap_profile as compute_surface_sap_and_phi_profile,
+    mark_interchain_3d_interface_pair,
+};
 pub use self::workbench_profile::{
     WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,
     compute_workbench_spatial_profile, conservation_dms_proxy,

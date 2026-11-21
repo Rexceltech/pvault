@@ -252,7 +252,6 @@ const CHAIN_ELEMENT_TRIMMABLE_ARRAYS: &[&str] = &[
     "backup_orthologs",
     "violations",
     "inter_domain_linkers",
-    "chemical_liabilities",
 ];
 
 #[derive(Copy, Clone)]

@@ -2,14 +2,14 @@
 
 use super::super::{
     KYTE_DOOLITTLE_TENTHS_32, Q74_ARG, Q74_ASP, Q74_C_TERM, Q74_CYS, Q74_GLU, Q74_HIS, Q74_LYS,
-    Q74_N_TERM, Q74_SIDECHAIN_32, Q74_TYR, Residue,
+    Q74_N_TERM, Q74_SEC, Q74_SIDECHAIN_32, Q74_TYR, Residue,
 };
 use crate::packed::packed_5bit_byte_len;
 use serde::{Deserialize, Serialize};
 
 /// Returns the Henderson-Hasselbalch partial electrostatic charge of `res` at physiological
 /// $\text{pH } 7.4$ (`[-1.9994, +1.5573]`), including optional N-terminal (`+0.5573`) and
-/// C-terminal (`-0.9999`) backbone group contributions.
+/// C-terminal (`-0.9999`) backbone group contributions and Selenocysteine (`U`, `pKa = 5.20`).
 #[inline]
 #[must_use]
 pub const fn residue_charge_ph74(res: Residue, is_n_term: bool, is_c_term: bool) -> f32 {
@@ -19,6 +19,7 @@ pub const fn residue_charge_ph74(res: Residue, is_n_term: bool, is_c_term: bool)
         Residue::H => Q74_HIS,
         Residue::D => Q74_ASP,
         Residue::E => Q74_GLU,
+        Residue::U => Q74_SEC,
         Residue::C => Q74_CYS,
         Residue::Y => Q74_TYR,
         _ => 0.0,

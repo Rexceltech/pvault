@@ -1018,7 +1018,10 @@ fn accumulate_both_termini_max_counts(
 #[inline]
 fn token_charge_rank_minmax(allowed: &[bool; Residue::COUNT]) -> (usize, usize) {
     // Strict pH-invariant Bjellqvist ordering across all pH in [0, 14]:
-    // 0: D (4.05) < 1: E (4.45) < 2: C (9.00) < 3: Y (10.00) < 4: Neutral (0) < 5: H (5.98) < 6: K (10.00) < 7: R (12.00)
+    // 0: D (4.05) < 1: E (4.45) < 2: U (5.20) < 3: C (9.00) < 4: Y (10.00) < 5: Neutral (0) < 6: H (5.98) < 7: K (10.00) < 8: R (12.00)
+    // Keeping `allowed[20..Residue::COUNT]` (including `U`) in `has_neutral` guarantees that
+    // `max_rank >= 5` when `U` is allowed, preserving zero-reingest soundness on legacy `.pvault`
+    // rows where `U` was precomputed as neutral while `min_rank` captures negative `U` (pKa 5.20).
     let has_neutral = allowed[20..Residue::COUNT].iter().any(|&ok| ok)
         || [
             Residue::A,
@@ -1040,6 +1043,7 @@ fn token_charge_rank_minmax(allowed: &[bool; Residue::COUNT]) -> (usize, usize) 
     let flags = [
         allowed[Residue::D.as_usize()],
         allowed[Residue::E.as_usize()],
+        allowed[Residue::U.as_usize()],
         allowed[Residue::C.as_usize()],
         allowed[Residue::Y.as_usize()],
         has_neutral,
@@ -1048,7 +1052,7 @@ fn token_charge_rank_minmax(allowed: &[bool; Residue::COUNT]) -> (usize, usize) 
         allowed[Residue::R.as_usize()],
     ];
     let min_rank = flags.iter().position(|&ok| ok).unwrap_or(0);
-    let max_rank = flags.iter().rposition(|&ok| ok).unwrap_or(7);
+    let max_rank = flags.iter().rposition(|&ok| ok).unwrap_or(8);
     (min_rank, max_rank)
 }
 
@@ -1058,9 +1062,10 @@ pub(super) fn compute_branch_electrostatic_bounds(
     tokens: &[ParsedMotifToken],
     anchors: TerminalAnchorSpec,
 ) -> BranchElectrostaticBounds {
-    let mut min_charge_base = [0u8; 8];
+    let mut min_charge_base = [0u8; 9];
     let is_both_termini = anchors == TerminalAnchorSpec::BothTermini;
     let mut hi_counts = [0u16; 20];
+    let mut hi_sec_count = 0u16;
     let mut hi_tot = 0u32;
 
     for tok in tokens {
@@ -1068,29 +1073,33 @@ pub(super) fn compute_branch_electrostatic_bounds(
         min_charge_base[min_rank] =
             min_charge_base[min_rank].saturating_add(tok.quantifier.min_rep);
         if is_both_termini {
-            let add_rep = if max_rank >= 5 {
+            let add_rep = if max_rank >= 6 {
                 u16::from(tok.quantifier.max_rep)
             } else {
                 u16::from(tok.quantifier.min_rep)
             };
-            let target_res = match max_rank {
-                0 => Residue::D,
-                1 => Residue::E,
-                2 => Residue::C,
-                3 => Residue::Y,
-                5 => Residue::H,
-                6 => Residue::K,
-                7 => Residue::R,
-                _ => Residue::A,
-            };
-            hi_counts[target_res.as_usize()] =
-                hi_counts[target_res.as_usize()].saturating_add(add_rep);
+            if max_rank == 2 {
+                hi_sec_count = hi_sec_count.saturating_add(add_rep);
+            } else {
+                let target_res = match max_rank {
+                    0 => Residue::D,
+                    1 => Residue::E,
+                    3 => Residue::C,
+                    4 => Residue::Y,
+                    6 => Residue::H,
+                    7 => Residue::K,
+                    8 => Residue::R,
+                    _ => Residue::A,
+                };
+                hi_counts[target_res.as_usize()] =
+                    hi_counts[target_res.as_usize()].saturating_add(add_rep);
+            }
             hi_tot = hi_tot.saturating_add(u32::from(add_rep));
         }
     }
 
     let (both_termini_max_charge_q, both_termini_max_pi_q) = if is_both_termini && hi_tot > 0 {
-        let hi_comp = AaComposition::from_raw_parts(hi_counts, 0);
+        let hi_comp = AaComposition::from_raw_parts_with_sec(hi_counts, hi_sec_count, 0);
         (
             Some(quantize_net_charge_ph74_i8(&hi_comp, hi_tot)),
             Some(quantize_pi_q_with_total(&hi_comp, hi_tot)),
@@ -1206,7 +1215,7 @@ pub(super) fn token_min_kd_and_charge(allowed: &[bool; Residue::COUNT]) -> (i16,
             min_q74 = min_q74.min(residue_charge_ph74(Residue::ALL[idx], false, false));
         } else {
             min_kd = min_kd.min(0);
-            min_q74 = min_q74.min(0.0);
+            min_q74 = min_q74.min(residue_charge_ph74(Residue::ALL[idx], false, false));
         }
     }
     if min_kd == i16::MAX {

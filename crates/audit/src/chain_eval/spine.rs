@@ -12,8 +12,9 @@ use crate::surface_and_rescue::{PrecomputedChainSpineCore, single_non_signal_tm_
 use core::num::NonZeroU32;
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, SignalPeptideOverride, SolubleCoreCropDto, TopologySpanKind,
-    compute_soluble_core_crop_ignoring_tm_with_sp, count_tm_helices_19_with_sp,
+    BiophysicsSummaryDto, ConstructCompartmentIntent, SignalPeptideOverride, SolubleCoreCropDto,
+    TopologySpanKind, compute_soluble_core_crop_ignoring_tm_with_sp,
+    compute_soluble_core_crop_with_anchors_sp_and_intent, count_tm_helices_19_with_sp,
 };
 use pvault_core::types::{
     ASM_OP_BIOMT_ASSEMBLY1, ClusterId, P3dChainId, PolypeptideSlice, RawAssemblyOp,
@@ -503,10 +504,36 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn resolve_initial_crop_and_tm_refutation(
         self,
         construct_slice: PolypeptideSlice<'_>,
+        intent: ConstructCompartmentIntent,
         top_hit: Option<&TransitiveClusterHit>,
         spine: &PrecomputedChainSpine,
         bio: &mut BiophysicsSummaryDto,
     ) -> (SolubleCoreCropDto, bool) {
+        if intent == ConstructCompartmentIntent::Membrane {
+            let crop = compute_soluble_core_crop_with_anchors_sp_and_intent(
+                construct_slice,
+                &spine.core.anchors,
+                spine.core.sp_override,
+                intent,
+            );
+            if crop.signal_peptide_cleavage_pos.is_some() {
+                bio.has_signal_peptide = true;
+            }
+            if let Some(stored_tm) = spine.core.curated_stored_tm_helices
+                && bio.has_signal_peptide
+                && crop.signal_peptide_cleavage_pos.is_none()
+            {
+                bio.tm_helices = stored_tm;
+            } else {
+                let tm_count = crop
+                    .topology_spans
+                    .iter()
+                    .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+                    .count();
+                bio.tm_helices = u8::try_from(tm_count).unwrap_or(u8::MAX);
+            }
+            return (crop, false);
+        }
         let mut crop = spine.core.soluble_core_crop.clone();
         if crop.signal_peptide_cleavage_pos.is_some() {
             bio.has_signal_peptide = true;

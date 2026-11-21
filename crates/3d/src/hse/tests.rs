@@ -489,7 +489,7 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
 #[test]
 fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 1. Verify production submodule line budgets (strictly <= 900 lines each)
-    let prod_files: [(&str, &str); 10] = [
+    let prod_files: [(&str, &str); 9] = [
         ("mod.rs", include_str!("mod.rs")),
         ("contacts.rs", include_str!("contacts.rs")),
         ("dto.rs", include_str!("dto.rs")),
@@ -499,7 +499,6 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
             "sap_electrostatics.rs",
             include_str!("sap_electrostatics.rs"),
         ),
-        ("propka_pi.rs", include_str!("propka_pi.rs")),
         ("cys_metal.rs", include_str!("cys_metal.rs")),
         ("rescue.rs", include_str!("rescue.rs")),
         ("workbench_profile.rs", include_str!("workbench_profile.rs")),
@@ -525,7 +524,6 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     assert!((crate::hse::DISULFIDE_CB_NERF_MAX_A - 5.30).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CB_SHORT_SEP_MAX_A - 4.20).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CA_CUTOFF_A - 6.50).abs() < 1e-6);
-    assert!((crate::hse::ELECTROSTATIC_PATCH_PHI_THRESHOLD - 1.50).abs() < 1e-6);
 
     // 3. Verify degenerate n = 0, n = 1, NaN/Inf entropies, short B-factors, and u16 saturation
     let (empty_spots, empty_sum) = compute_spatial_conservation_and_hse(&[], None);
@@ -629,7 +627,6 @@ fn test_workbench_spatial_profile_block_aabb_parity_and_masked_flanks() {
     assert_eq!(report.outward_kd_8a.len(), len);
     assert_eq!(report.surface_sap_8a.len(), len);
     assert_eq!(report.surface_sap_1d.len(), len);
-    assert_eq!(report.electrostatic_phi_15a.len(), len);
     assert_eq!(report.hse_up.len(), len);
     assert_eq!(report.hse_down.len(), len);
     assert_eq!(report.coord_8a.len(), len);
@@ -637,7 +634,6 @@ fn test_workbench_spatial_profile_block_aabb_parity_and_masked_flanks() {
     assert_eq!(report.quadrant.len(), len);
     assert_eq!(report.quadrant_1d.len(), len);
     assert!(report.morans_i_8a.is_some());
-    assert!(report.electrostatic_phi_15a.iter().all(|v| v.is_finite()));
     assert!(report.surface_sap_8a.iter().all(|v| v.is_finite()));
     assert!(report.sphere_kd_8a.iter().all(|v| v.is_finite()));
     assert!(report.dms_delta_e_8a.iter().all(|v| v.is_finite()));
@@ -1082,12 +1078,10 @@ fn test_hse_coordinate_mode_polymer_rebased_shifts_all_six_1based_lists_and_keep
 }
 
 #[test]
-fn test_workbench_profile_canonical_cb_debye_sidechain_charge_non_globular_sap_and_dms_proxy() {
-    // 1. Non-globular extended 4-aa peptide (A-K-K-A) has coord_10a < 10 -> surface_sap_8a must be 0.0;
-    //    neutral termini A[0], A[3] use sidechain-only formal_charge_ph74 (0.0 self charge), while
-    //    K[1] and K[2] use Cbeta-Cbeta distance for Debye-Huckel phi_15a.
+fn test_workbench_profile_non_globular_sap_and_dms_proxy() {
+    // 1. Non-globular extended 4-aa peptide (A-K-K-A) has coord_10a < 10 -> surface_sap_8a must be 0.0.
     let seq = [Residue::A, Residue::K, Residue::K, Residue::A];
-    let mut atoms = vec![
+    let atoms = vec![
         BackboneResidueAtoms {
             n: [-1.0, 0.0, 0.0],
             ca: [0.0, 0.0, 0.0],
@@ -1126,25 +1120,6 @@ fn test_workbench_profile_canonical_cb_debye_sidechain_charge_non_globular_sap_a
         "Non-globular peptide (coord_10a < 10) must zero surface_sap_8a: {:?}",
         rep.surface_sap_8a
     );
-    // d(CB[1], CB[2]) = sqrt(5^2 + 3^2) = sqrt(34) ≈ 5.831 Å, whereas d(CA[1], CA[2]) = 5.0 Å
-    let d_cb = (25.0_f32 + 9.0_f32).sqrt();
-    let expected_phi_k = 0.60 + 4.50 * (-d_cb / 7.80).exp() / d_cb;
-    assert!(
-        (rep.electrostatic_phi_15a[1] - expected_phi_k).abs() < 1e-5,
-        "Expected Cb-Cb Debye phi {expected_phi_k}, got {}",
-        rep.electrostatic_phi_15a[1]
-    );
-    // Terminal A[0], A[3] have formal_charge_ph74 = 0.0 (no N/C-terminal +/-1.0 offset)
-    // and only receive screened potential from K[1], K[2].
-    let d_a0_k1 = (25.0_f32).sqrt();
-    let d_a0_k2 = (100.0_f32 + 9.0_f32).sqrt();
-    let expected_phi_a0 =
-        4.50 * (-d_a0_k1 / 7.80).exp() / d_a0_k1 + 4.50 * (-d_a0_k2 / 7.80).exp() / d_a0_k2;
-    assert!(
-        (rep.electrostatic_phi_15a[0] - expected_phi_a0).abs() < 1e-5,
-        "Expected sidechain-only phi at N-term Ala {expected_phi_a0}, got {}",
-        rep.electrostatic_phi_15a[0]
-    );
     // dms_scores must be pooled even when shannon_entropies is None
     let w_01 = (-25.0_f32 / 36.0).exp();
     let expected_dms_0 = (-2.0 - w_01) / (1.0 + w_01);
@@ -1158,15 +1133,6 @@ fn test_workbench_profile_canonical_cb_debye_sidechain_charge_non_globular_sap_a
     assert!((conservation_dms_proxy(0.0, 1.0) - (-4.321_928 * 1.4)).abs() < 1e-5);
     assert!((conservation_dms_proxy(1.0, 0.5) - (-(4.321_928 - 1.0) * 1.4 * 0.5)).abs() < 1e-5);
     assert_eq!(conservation_dms_proxy(f32::NAN, 1.0), 0.0);
-
-    // Keep atoms alive check for mutation test (shifting CB changes phi_15a while CA stays fixed)
-    atoms[2].cb = [10.0, -1.5, 0.0];
-    let rep_cb_aligned =
-        compute_workbench_spatial_profile(&WorkbenchSpatialProfileInput::new(&atoms, &seq));
-    assert!(
-        rep_cb_aligned.electrostatic_phi_15a[1] > rep.electrostatic_phi_15a[1],
-        "Closer Cb-Cb distance must increase phi_15a even with identical CA coordinates"
-    );
 }
 
 #[test]
@@ -1285,22 +1251,20 @@ fn build_convex_protrusion_and_idr_fixture() -> (Vec<Residue>, Vec<BackboneResid
 }
 
 #[test]
-fn test_oracle_surface_sap_and_phi_profile_retains_convex_folded_protrusion_and_excludes_idr_tail()
-{
+fn test_oracle_surface_sap_profile_retains_convex_folded_protrusion_and_excludes_idr_tail() {
     let (seq, atoms) = build_convex_protrusion_and_idr_fixture();
     let mut plddt = vec![96u8; seq.len()];
     for q in &mut plddt[18..26] {
         *q = 60;
     }
 
-    let prof = compute_surface_sap_and_phi_profile(&HseSapInput {
+    let prof = compute_surface_sap_profile(&HseSapInput {
         residues: Some(&seq),
         quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
         ..HseSapInput::new(&atoms)
     });
     assert_eq!(prof.hse_up[0], 0);
     assert!(prof.sap_globular_flags[0]);
-    assert!(prof.phi_15a[0].abs() >= ELECTROSTATIC_PATCH_PHI_THRESHOLD);
     assert!(!prof.sap_globular_flags[21]);
 }
 
@@ -1364,12 +1328,11 @@ fn rca2_disulfide_pairs_total_count_exceeds_inline_cap_of_16() {
 }
 
 #[test]
-fn test_surface_sap_phi_and_propka_lite_per_residue_pkas_parity() {
-    // 10 strong negative patches (Asp) + 2 positive patches (Arg) so MAX_REPORTED_HOTSPOTS=8
-    // truncates positive patches in summary.electrostatic_patches while SurfaceSapPhiProfile retains them.
+fn test_surface_sap_profile_matches_spatial_conservation_hse_and_sap_parity() {
     let mut atoms = Vec::new();
     let mut seq = Vec::new();
     for i in 0..24usize {
+        #[expect(clippy::cast_precision_loss, reason = "i < 24 fits exactly in f32")]
         let base_x = (i as f32) * 1.4;
         let base_y = if i < 12 { 0.0 } else { 18.0 };
         let res = if i < 10 {
@@ -1395,21 +1358,11 @@ fn test_surface_sap_phi_and_propka_lite_per_residue_pkas_parity() {
         ..HseSapInput::new(&atoms)
     };
     let (hotspots, _summary) = compute_spatial_conservation_hse_sap_with_input(&input);
-    let prof = compute_surface_sap_and_phi_profile(&input);
+    let prof = compute_surface_sap_profile(&input);
     assert_eq!(prof.sap_scores.len(), seq.len());
-    assert_eq!(prof.phi_15a.len(), seq.len());
-    assert_eq!(prof.propka_lite_pkas.len(), seq.len());
     for (i, h) in hotspots.iter().enumerate() {
         assert_eq!(prof.hse_up[i], h.hse_up);
         let rounded_sap = (prof.sap_scores[i] * 1000.0).round() / 1000.0;
         assert!((rounded_sap - h.sap_8a).abs() < 1e-4);
     }
-    assert!(
-        prof.phi_15a[12..16].iter().any(|&p| p > 0.5),
-        "Untruncated phi_15a must preserve positive Arg patch signal"
-    );
-    assert!(prof.propka_lite_pkas[0].is_some());
-    assert!(prof.propka_lite_pkas[10].is_none()); // Ala non-ionizable
-    assert_eq!(bjellqvist_model_pka(Residue::D), Some((4.05, true)));
-    assert_eq!(bjellqvist_model_pka(Residue::A), None);
 }

@@ -1,12 +1,12 @@
 //! Static `.rodata` tables for the Named Motif Catalog (`INV-NAMED-MOTIF-CATALOG`).
 //!
-//! Contains `92` curated short-alias biological/engineering motifs across 7 categories
+//! Contains `91` curated short-alias biological/engineering motifs across 7 categories
 //! and `1304` official `ExPASy` `prosite.dat` `TYPE=PATTERN` motifs (`<= 64` positions).
 
 use super::catalog::{CuratedMotifEntry, MotifCategory, PrositeCatalogEntry};
 
-/// `92` curated biological, construct-engineering, cleavage, trafficking, `SLiM`, and 3Di motifs.
-pub static CURATED_MOTIFS: [CuratedMotifEntry; 92] = [
+/// `91` curated biological, construct-engineering, cleavage, trafficking, `SLiM`, and 3Di motifs.
+pub static CURATED_MOTIFS: [CuratedMotifEntry; 91] = [
     CuratedMotifEntry {
         id: "walker_a",
         category: MotifCategory::Catalytic,
@@ -400,14 +400,6 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 92] = [
         description: "Continuous run of 6-10 bulky aliphatic/aromatic residues prone to aggregation",
     },
     CuratedMotifEntry {
-        id: "dibasic_proteolysis",
-        category: MotifCategory::ConstructLiability,
-        name: "Host Dibasic Proteolysis Clipping (KR/RR)",
-        pattern: "[RK]-[RK]",
-        prosite_accession: None,
-        description: "Paired basic residues cleaved by yeast Kex2, insect/mammalian furin, or E. coli OmpT",
-    },
-    CuratedMotifEntry {
         id: "n_term_pyro_gln",
         category: MotifCategory::ConstructLiability,
         name: "N-Terminal Pyroglutamate Liability (^Q)",
@@ -482,10 +474,10 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 92] = [
     CuratedMotifEntry {
         id: "furin_dibasic",
         category: MotifCategory::ProteaseCleavage,
-        name: "Furin / Proprotein Convertase (RxK/RR)",
-        pattern: "R-x-[RK]-R",
+        name: "Furin / Proprotein Convertase (RxK/RR-{P})",
+        pattern: "R-x-[RK]-R-{P}",
         prosite_accession: None,
-        description: "Trans-Golgi furin/PCSK R-x-K/R-R^ propeptide maturation site",
+        description: "Trans-Golgi furin/PCSK R-x-K/R-R^!P internal propeptide maturation site (Duckert et al. 2004)",
     },
     CuratedMotifEntry {
         id: "caspase3_devd",

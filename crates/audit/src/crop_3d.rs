@@ -78,11 +78,13 @@ const ANCHOR_COFACTOR_POCKET: u8 = 1 << 2;
 const ANCHOR_COILED_COIL: u8 = 1 << 3;
 const ANCHOR_QUATERNARY_INTERFACE: u8 = 1 << 4;
 const ANCHOR_MSA_ISLAND: u8 = 1 << 5;
+const ANCHOR_TM_HELIX: u8 = 1 << 6;
 const ANCHOR_NON_MSA_MASK: u8 = ANCHOR_FOLDED_3D
     | ANCHOR_CORROBORATED_CORE
     | ANCHOR_COFACTOR_POCKET
     | ANCHOR_COILED_COIL
-    | ANCHOR_QUATERNARY_INTERFACE;
+    | ANCHOR_QUATERNARY_INTERFACE
+    | ANCHOR_TM_HELIX;
 const ANCHOR_ANY_MASK: u8 = ANCHOR_NON_MSA_MASK | ANCHOR_MSA_ISLAND;
 
 struct AnchorMasks {
@@ -92,6 +94,7 @@ struct AnchorMasks {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum PartialTrimStopAnchor {
+    TransmembraneHelix(ConstructSpan1),
     QuaternaryInterface(ConstructSpan1),
     CofactorPocket(ConstructSpan1),
     CorroboratedCore(ConstructSpan1),
@@ -109,6 +112,12 @@ impl PartialTrimStopAnchor {
             }
         };
         match self {
+            Self::TransmembraneHelix(sp) => {
+                format!(
+                    "; halted before transmembrane helix anchor ({})",
+                    format_span(sp)
+                )
+            }
             Self::QuaternaryInterface(sp) => {
                 format!(
                     "; halted before interchain interface anchor ({})",
@@ -222,8 +231,8 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     let confirmed_mask = prepare_3d_refutation_and_confirmed_mask(input, &mut crop);
     crop.populate_removed_functional_motifs(full_poly);
 
-    let abstention_reason = if input.intent == ConstructCompartmentIntent::Membrane
-        || crop.contains_transmembrane_helix()
+    let abstention_reason = if (input.intent != ConstructCompartmentIntent::Membrane
+        && crop.contains_transmembrane_helix())
         || residues.len() < 45
     {
         None
@@ -541,6 +550,7 @@ fn resolve_partial_trim_stop_anchor(
         return None;
     }
     let priority_bit = [
+        ANCHOR_TM_HELIX,
         ANCHOR_QUATERNARY_INTERFACE,
         ANCHOR_COFACTOR_POCKET,
         ANCHOR_CORROBORATED_CORE,
@@ -567,6 +577,7 @@ fn resolve_partial_trim_stop_anchor(
     };
     let span = ConstructSpan1::from_raw_1based((run_s0 + 1) as u16, (run_e0 + 1) as u16)?;
     match priority_bit {
+        ANCHOR_TM_HELIX => Some(PartialTrimStopAnchor::TransmembraneHelix(span)),
         ANCHOR_QUATERNARY_INTERFACE => Some(PartialTrimStopAnchor::QuaternaryInterface(span)),
         ANCHOR_COFACTOR_POCKET => Some(PartialTrimStopAnchor::CofactorPocket(span)),
         ANCHOR_CORROBORATED_CORE => Some(PartialTrimStopAnchor::CorroboratedCore(span)),
@@ -763,6 +774,14 @@ fn mark_cofactor_topology_and_interface_anchors(
             let e0 = usize::from(span.span.end_1based()).min(seq_len);
             for slot in &mut layer_bits[s0..e0] {
                 *slot |= ANCHOR_COILED_COIL;
+            }
+        } else if input.intent == ConstructCompartmentIntent::Membrane
+            && span.kind == TopologySpanKind::TransmembraneHelix
+        {
+            let s0 = usize::from(span.span.start_1based() - 1).min(seq_len);
+            let e0 = usize::from(span.span.end_1based()).min(seq_len);
+            for slot in &mut layer_bits[s0..e0] {
+                *slot |= ANCHOR_TM_HELIX;
             }
         }
     }

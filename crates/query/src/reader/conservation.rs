@@ -282,6 +282,36 @@ impl ColumnConservationStats {
     }
 }
 
+/// Single-query unanchored evolutionary impossibility conjunction (`INV-WAVE-A1-UNANCHORED-DELTA-E`):
+/// returns `true` iff a clade column is deeply conserved (`neff >= 50.0`, `occupancy >= 0.80`,
+/// `smoothed_entropy_bits <= 1.0`) AND `query_aa` incurs a centroid-invariant site log-odds
+/// penalty `Delta_h_i <= -5.0 nats` relative to `col_stat.dominant_residue`
+/// (`LN_2 * blosum62_dirichlet_column_delta_e(&col_stat.aa_frequencies, neff * occupancy, dominant)[query_aa]`).
+#[inline]
+#[must_use]
+pub fn is_single_query_evolutionary_impossibility(
+    col_stat: &ColumnConservationStats,
+    neff: f32,
+    query_aa: Residue,
+) -> bool {
+    let q_idx = query_aa.as_usize();
+    if q_idx >= 20
+        || query_aa == col_stat.dominant_residue
+        || neff < 50.0
+        || col_stat.occupancy < 0.80
+        || col_stat.smoothed_entropy_bits > 1.0
+    {
+        return false;
+    }
+    let neff_col = neff * col_stat.occupancy;
+    let delta_bits = blosum62_dirichlet_column_delta_e(
+        &col_stat.aa_frequencies,
+        neff_col,
+        col_stat.dominant_residue,
+    )[q_idx];
+    (delta_bits * core::f32::consts::LN_2) <= -5.0
+}
+
 /// Complete clade-specific conservation & effective MSA depth profile for a cluster subset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CladeConservationProfile {

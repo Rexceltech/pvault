@@ -5,9 +5,9 @@ use super::super::{
     BiophysicsSummaryDto, C_LOG2_C_LUT, C_LOG2_C_LUT_LEN, GURUPRASAD_DIWV_1990,
     KYTE_DOOLITTLE_TENTHS, KYTE_DOOLITTLE_TENTHS_32, KYTE_DOOLITTLE_TM_WINDOW,
     NON_CANONICAL_RESIDUE_MASS_DA, PKA_ARG, PKA_ASP, PKA_C_TERM, PKA_CYS, PKA_GLU, PKA_HIS,
-    PKA_LYS, PKA_N_TERM, PKA_TYR, Q74_ARG, Q74_ASP, Q74_C_TERM, Q74_CYS, Q74_GLU, Q74_HIS, Q74_LYS,
-    Q74_N_TERM, Q74_TYR, RESIDUE_AVERAGE_MASS_DA, Residue, TERMINAL_WATER_MASS_DA,
-    packed_8x_5bit_has_lane_eq,
+    PKA_LYS, PKA_N_TERM, PKA_SEC, PKA_TYR, Q74_ARG, Q74_ASP, Q74_C_TERM, Q74_CYS, Q74_GLU, Q74_HIS,
+    Q74_LYS, Q74_N_TERM, Q74_SEC, Q74_TYR, RESIDUE_AVERAGE_MASS_DA, Residue,
+    SELENOCYSTEINE_RESIDUE_MASS_DA, TERMINAL_WATER_MASS_DA, packed_8x_5bit_has_lane_eq,
 };
 use super::terminal::{unpack_tail_w40, visit_packed_5bit_codes};
 use super::topology::ConstructTopologyMetrics;
@@ -28,16 +28,19 @@ fn accum_packed_w40_bins(bins: &mut [u16; 32], w: u64) {
     bins[((w >> 35) & 0x1F) as usize] += 1;
 }
 
-/// Stack-allocated (`42 bytes`), zero-heap-allocation amino acid composition vector.
+/// Stack-allocated (`44 bytes`), zero-heap-allocation amino acid composition vector tracking
+/// canonical 20 AAs, Selenocysteine (`U`), and generic non-canonical/ambiguous codes (`B, Z, J, O, X`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AaComposition {
     pub(in crate::biophysics) counts: [u16; 20],
+    pub(in crate::biophysics) sec_count: u16,
     pub(in crate::biophysics) non_canonical: u16,
 }
 
 impl AaComposition {
     pub const EMPTY: Self = Self {
         counts: [0; 20],
+        sec_count: 0,
         non_canonical: 0,
     };
 
@@ -47,6 +50,23 @@ impl AaComposition {
     pub const fn from_raw_parts(counts: [u16; 20], non_canonical: u16) -> Self {
         Self {
             counts,
+            sec_count: 0,
+            non_canonical,
+        }
+    }
+
+    /// Constructs an [`AaComposition`] directly from canonical 20-AA counts, Selenocysteine (`U`) count,
+    /// and generic non-canonical count.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw_parts_with_sec(
+        counts: [u16; 20],
+        sec_count: u16,
+        non_canonical: u16,
+    ) -> Self {
+        Self {
+            counts,
+            sec_count,
             non_canonical,
         }
     }
@@ -55,9 +75,11 @@ impl AaComposition {
     fn from_bins(bins: &[u16; 32]) -> Self {
         let mut counts = [0u16; 20];
         counts.copy_from_slice(&bins[..20]);
-        let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+        let sec_count = bins[Residue::U.as_usize()];
+        let non_canonical = bins[20] + bins[21] + bins[22] + bins[24] + bins[25];
         Self {
             counts,
+            sec_count,
             non_canonical,
         }
     }
@@ -155,7 +177,9 @@ impl AaComposition {
             let clamped = u16::try_from(add).unwrap_or(u16::MAX);
             *slot = slot.saturating_add(clamped);
         }
-        let non_canon_add = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+        let clamped_sec = u16::try_from(bins[Residue::U.as_usize()]).unwrap_or(u16::MAX);
+        self.sec_count = self.sec_count.saturating_add(clamped_sec);
+        let non_canon_add = bins[20] + bins[21] + bins[22] + bins[24] + bins[25];
         let clamped_nc = u16::try_from(non_canon_add).unwrap_or(u16::MAX);
         self.non_canonical = self.non_canonical.saturating_add(clamped_nc);
     }
@@ -166,6 +190,8 @@ impl AaComposition {
         let idx = r.as_usize();
         if idx < 20 {
             self.counts[idx] = self.counts[idx].saturating_add(1);
+        } else if r == Residue::U {
+            self.sec_count = self.sec_count.saturating_add(1);
         } else {
             self.non_canonical = self.non_canonical.saturating_add(1);
         }
@@ -177,6 +203,8 @@ impl AaComposition {
         let idx = r.as_usize();
         if idx < 20 {
             self.counts[idx] = self.counts[idx].saturating_sub(1);
+        } else if r == Residue::U {
+            self.sec_count = self.sec_count.saturating_sub(1);
         } else {
             self.non_canonical = self.non_canonical.saturating_sub(1);
         }
@@ -211,11 +239,18 @@ impl AaComposition {
         self.counts.iter().map(|&c| u32::from(c)).sum()
     }
 
-    /// Returns the total sequence length (`canonical + non_canonical`).
+    /// Returns the Selenocysteine (`U`) residue count.
+    #[inline]
+    #[must_use]
+    pub const fn sec_count(&self) -> u16 {
+        self.sec_count
+    }
+
+    /// Returns the total sequence length (`canonical + sec_count + non_canonical`).
     #[inline]
     #[must_use]
     pub fn total_len(&self) -> u32 {
-        self.canonical_len() + u32::from(self.non_canonical)
+        self.canonical_len() + u32::from(self.sec_count) + u32::from(self.non_canonical)
     }
 
     /// Computes the order-free bag-of-words mean-field approximation to the Guruprasad, Reddy &
@@ -321,25 +356,25 @@ impl AaComposition {
     }
 
     #[inline]
-    fn titratable_counts_f32(&self) -> [f32; 7] {
+    fn titratable_counts_f32(&self) -> [f32; 8] {
         [
             f32::from(self.counts[Residue::K.as_usize()]),
             f32::from(self.counts[Residue::R.as_usize()]),
             f32::from(self.counts[Residue::H.as_usize()]),
             f32::from(self.counts[Residue::D.as_usize()]),
             f32::from(self.counts[Residue::E.as_usize()]),
+            f32::from(self.sec_count),
             f32::from(self.counts[Residue::C.as_usize()]),
             f32::from(self.counts[Residue::Y.as_usize()]),
         ]
     }
 
-    /// Computes backbone free-terminus (`N-term = 7.50`, `C-term = 3.55`) plus unshifted side-chain
-    /// Henderson-Hasselbalch net charge at `ph`, even when all side-chains were partitioned into a
-    /// 3D-shifted `PROPKA-lite` list (`self.total_len() == 0`).
+    /// Computes backbone free-terminus (`N-term = 7.50`, `C-term = 3.55`) plus side-chain
+    /// Bjellqvist / Huber-Criddle (`U`, `pKa = 5.20`) Henderson-Hasselbalch net charge at `ph`.
     #[inline]
     #[must_use]
     pub fn net_charge_at_ph_including_termini(&self, ph: f32) -> f32 {
-        let [n_k, n_r, n_h, n_d, n_e, n_c, n_y] = self.titratable_counts_f32();
+        let [n_k, n_r, n_h, n_d, n_e, n_u, n_c, n_y] = self.titratable_counts_f32();
 
         let pos = (1.0 / (1.0 + 10.0_f32.powf(ph - PKA_N_TERM)))
             + n_k / (1.0 + 10.0_f32.powf(ph - PKA_LYS))
@@ -348,18 +383,17 @@ impl AaComposition {
         let neg = (1.0 / (1.0 + 10.0_f32.powf(PKA_C_TERM - ph)))
             + n_d / (1.0 + 10.0_f32.powf(PKA_ASP - ph))
             + n_e / (1.0 + 10.0_f32.powf(PKA_GLU - ph))
+            + n_u / (1.0 + 10.0_f32.powf(PKA_SEC - ph))
             + n_c / (1.0 + 10.0_f32.powf(PKA_CYS - ph))
             + n_y / (1.0 + 10.0_f32.powf(PKA_TYR - ph));
         pos - neg
     }
 
-    /// Computes exact IEEE-754 `f64` Bjellqvist Henderson-Hasselbalch net electrostatic charge at `ph`,
-    /// always including free N-terminus (`pKa = 7.50`) and C-terminus (`pKa = 3.55`)
-    /// backbone ionization even when `self.total_len() == 0` (e.g., when all ionizable sidechains
-    /// were partitioned into 3D-shifted lists in `PROPKA-lite`).
+    /// Computes exact IEEE-754 `f64` Bjellqvist + Huber-Criddle (`U`, `pKa = 5.20`) Henderson-Hasselbalch
+    /// net electrostatic charge at `ph`, always including free N-terminus (`pKa = 7.50`) and C-terminus (`pKa = 3.55`).
     ///
     /// Uses the exact identities `10^(pH - pKa) = 10^pH * 10^(-pKa)` and
-    /// `10^(pKa - pH) = 10^pKa * 10^(-pH)` to replace 9 transcendental `powf` evaluations
+    /// `10^(pKa - pH) = 10^pKa * 10^(-pH)` to replace 10 transcendental `powf` evaluations
     /// with 1 `powf` + 1 reciprocal.
     #[inline]
     #[must_use]
@@ -384,6 +418,7 @@ impl AaComposition {
         const TEN_C_TERM: f64 = 3.548_133_892_335_755e3; // 10^3.55
         const TEN_ASP: f64 = 1.122_018_454_301_963_3e4; // 10^4.05
         const TEN_GLU: f64 = 2.818_382_931_264_455e4; // 10^4.45
+        const TEN_SEC: f64 = 1.584_893_192_461_114e5; // 10^5.20
         const TEN_CYS: f64 = 1.0e9; // 10^9.00
         const TEN_TYR: f64 = 1.0e10; // 10^10.00
 
@@ -392,6 +427,7 @@ impl AaComposition {
         let n_h = f64::from(self.counts[Residue::H.as_usize()]);
         let n_d = f64::from(self.counts[Residue::D.as_usize()]);
         let n_e = f64::from(self.counts[Residue::E.as_usize()]);
+        let n_u = f64::from(self.sec_count);
         let n_c = f64::from(self.counts[Residue::C.as_usize()]);
         let n_y = f64::from(self.counts[Residue::Y.as_usize()]);
 
@@ -402,6 +438,7 @@ impl AaComposition {
         let neg = (1.0 / (1.0 + inv_ten_ph * TEN_C_TERM))
             + n_d / (1.0 + inv_ten_ph * TEN_ASP)
             + n_e / (1.0 + inv_ten_ph * TEN_GLU)
+            + n_u / (1.0 + inv_ten_ph * TEN_SEC)
             + n_c / (1.0 + inv_ten_ph * TEN_CYS)
             + n_y / (1.0 + inv_ten_ph * TEN_TYR);
         pos - neg
@@ -418,37 +455,40 @@ impl AaComposition {
         self.net_charge_at_ph_f64_including_termini(ph)
     }
 
-    /// Evaluates the 17-knot exact `f64` Bjellqvist Henderson-Hasselbalch net charge across
-    /// `pH 5.50..=9.50` (`step = 0.25 pH`, `k in 0..17`), always including free N/C-termini
-    /// (`7.50` / `3.55`) via a precomputed `[[f64; 9]; 17]` knot-weight table (zero `powf` calls).
+    /// Evaluates the 17-knot exact `f64` Bjellqvist + Huber-Criddle (`U`) Henderson-Hasselbalch net
+    /// charge across `pH 5.50..=9.50` (`step = 0.25 pH`, `k in 0..17`), always including free
+    /// N/C-termini (`7.50` / `3.55`) via a precomputed `[[f64; 10]; 17]` knot-weight table.
     #[must_use]
     pub fn compute_charge_curve_ph55_95_f64_including_termini(&self) -> [f64; 17] {
-        static KNOT_WEIGHTS: std::sync::LazyLock<[[f64; 9]; 17]> = std::sync::LazyLock::new(|| {
-            core::array::from_fn(|k| {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "k in 0..17 is exact in IEEE-754 f64"
-                )]
-                let ph_k = 5.50_f64 + 0.25_f64 * (k as f64);
-                [
-                    1.0 / (1.0 + 10.0_f64.powf(ph_k - 7.50)),
-                    1.0 / (1.0 + 10.0_f64.powf(ph_k - 10.00)),
-                    1.0 / (1.0 + 10.0_f64.powf(ph_k - 12.00)),
-                    1.0 / (1.0 + 10.0_f64.powf(ph_k - 5.98)),
-                    1.0 / (1.0 + 10.0_f64.powf(3.55 - ph_k)),
-                    1.0 / (1.0 + 10.0_f64.powf(4.05 - ph_k)),
-                    1.0 / (1.0 + 10.0_f64.powf(4.45 - ph_k)),
-                    1.0 / (1.0 + 10.0_f64.powf(9.00 - ph_k)),
-                    1.0 / (1.0 + 10.0_f64.powf(10.00 - ph_k)),
-                ]
-            })
-        });
+        static KNOT_WEIGHTS: std::sync::LazyLock<[[f64; 10]; 17]> =
+            std::sync::LazyLock::new(|| {
+                core::array::from_fn(|k| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "k in 0..17 is exact in IEEE-754 f64"
+                    )]
+                    let ph_k = 5.50_f64 + 0.25_f64 * (k as f64);
+                    [
+                        1.0 / (1.0 + 10.0_f64.powf(ph_k - 7.50)),
+                        1.0 / (1.0 + 10.0_f64.powf(ph_k - 10.00)),
+                        1.0 / (1.0 + 10.0_f64.powf(ph_k - 12.00)),
+                        1.0 / (1.0 + 10.0_f64.powf(ph_k - 5.98)),
+                        1.0 / (1.0 + 10.0_f64.powf(3.55 - ph_k)),
+                        1.0 / (1.0 + 10.0_f64.powf(4.05 - ph_k)),
+                        1.0 / (1.0 + 10.0_f64.powf(4.45 - ph_k)),
+                        1.0 / (1.0 + 10.0_f64.powf(9.00 - ph_k)),
+                        1.0 / (1.0 + 10.0_f64.powf(10.00 - ph_k)),
+                        1.0 / (1.0 + 10.0_f64.powf(5.20 - ph_k)),
+                    ]
+                })
+            });
 
         let n_k = f64::from(self.counts[Residue::K.as_usize()]);
         let n_r = f64::from(self.counts[Residue::R.as_usize()]);
         let n_h = f64::from(self.counts[Residue::H.as_usize()]);
         let n_d = f64::from(self.counts[Residue::D.as_usize()]);
         let n_e = f64::from(self.counts[Residue::E.as_usize()]);
+        let n_u = f64::from(self.sec_count);
         let n_c = f64::from(self.counts[Residue::C.as_usize()]);
         let n_y = f64::from(self.counts[Residue::Y.as_usize()]);
         let weights = &*KNOT_WEIGHTS;
@@ -456,7 +496,7 @@ impl AaComposition {
         core::array::from_fn(|k| {
             let w = &weights[k];
             let pos = w[0] + n_k * w[1] + n_r * w[2] + n_h * w[3];
-            let neg = w[4] + n_d * w[5] + n_e * w[6] + n_c * w[7] + n_y * w[8];
+            let neg = w[4] + n_d * w[5] + n_e * w[6] + n_c * w[7] + n_y * w[8] + n_u * w[9];
             pos - neg
         })
     }
@@ -538,7 +578,7 @@ impl AaComposition {
         if total_len == 0 {
             return 0.0;
         }
-        let [n_k, n_r, n_h, n_d, n_e, n_c, n_y] = self.titratable_counts_f32();
+        let [n_k, n_r, n_h, n_d, n_e, n_u, n_c, n_y] = self.titratable_counts_f32();
 
         let n_term = if include_n_term { Q74_N_TERM } else { 0.0 };
         let c_term = if include_c_term { Q74_C_TERM } else { 0.0 };
@@ -550,6 +590,7 @@ impl AaComposition {
             + n_h * Q74_HIS
             + n_d * Q74_ASP
             + n_e * Q74_GLU
+            + n_u * Q74_SEC
             + n_c * Q74_CYS
             + n_y * Q74_TYR
     }
@@ -705,8 +746,10 @@ impl AaComposition {
     #[must_use]
     pub fn residue_mass_tenths_bounds(&self) -> (u32, u32) {
         let non_canon_mass = u32::from(self.non_canonical).saturating_mul(1100);
-        let mut floor_sum = non_canon_mass;
-        let mut ceil_sum = non_canon_mass;
+        let mut floor_sum =
+            non_canon_mass.saturating_add(u32::from(self.sec_count).saturating_mul(1500));
+        let mut ceil_sum =
+            non_canon_mass.saturating_add(u32::from(self.sec_count).saturating_mul(1501));
         for (i, &cnt) in self.counts.iter().enumerate() {
             if cnt != 0 {
                 let c = u32::from(cnt);
@@ -722,7 +765,8 @@ impl AaComposition {
     }
 
     /// Computes molecular weight in Daltons (`mw_da`) using standard IUPAC average isotopic
-    /// residue masses plus terminal water ($18.01528\text{ Da}$) when `total_len() > 0`.
+    /// residue masses (including exact Selenocysteine `150.035 Da`) plus terminal water
+    /// ($18.01528\text{ Da}$) when `total_len() > 0`.
     #[inline]
     #[must_use]
     pub fn molecular_weight_da(&self) -> f32 {
@@ -734,8 +778,9 @@ impl AaComposition {
         if tot == 0 {
             return 0.0;
         }
-        let mut mass =
-            TERMINAL_WATER_MASS_DA + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
+        let mut mass = TERMINAL_WATER_MASS_DA
+            + f32::from(self.sec_count) * SELENOCYSTEINE_RESIDUE_MASS_DA
+            + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
         for (i, &cnt) in self.counts.iter().enumerate() {
             mass += f32::from(cnt) * RESIDUE_AVERAGE_MASS_DA[i];
         }
@@ -885,8 +930,9 @@ impl AaComposition {
         let lut: &[f32; C_LOG2_C_LUT_LEN] = &C_LOG2_C_LUT;
         let mut sum_tenths = 0i32;
         let mut sum_c_log2_c = 0.0_f32;
-        let mut mass =
-            TERMINAL_WATER_MASS_DA + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
+        let mut mass = TERMINAL_WATER_MASS_DA
+            + f32::from(self.sec_count) * SELENOCYSTEINE_RESIDUE_MASS_DA
+            + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
         for i in 0..20 {
             let cnt = self.counts[i];
             sum_tenths += i32::from(cnt) * i32::from(KYTE_DOOLITTLE_TENTHS[i]);

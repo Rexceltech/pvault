@@ -360,7 +360,6 @@ fn build_nucleotide_short_circuit_chain_dto(
         ),
         buffer_audit: pvault_core::biophysics::evaluate_isoelectric_buffer_audit(&[]),
         cropped_buffer_audit: None,
-        chemical_liabilities: Vec::new(),
         boundary_cap_audit: pvault_core::biophysics::evaluate_terminal_boundary_caps(
             empty_poly, 0, 0,
         ),

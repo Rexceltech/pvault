@@ -1,10 +1,8 @@
 //! Single-Pass `CaBlockAabb`-Pruned Workbench Spatial Conservation, $8\text{ \AA}$ Gaussian
-//! Biophysical Pooling, Canonical `SAP-8Å`, and $15\text{ \AA}$ $C_\beta$ Yukawa Debye-Hückel
-//! Electrostatic Potential Engine (`pvault_3d::hse::workbench_profile`).
+//! Biophysical Pooling, and Canonical `SAP-8Å` Surface Engine (`pvault_3d::hse::workbench_profile`).
 //!
 //! Delegates $10\text{ \AA}$ HSE / $8\text{ \AA}$ spatial entropy & Moran's $I$ accumulation to
-//! [`super::exposure`] and canonical `SAP-8Å` / $C_\beta$–$C_\beta$ sidechain-only Debye-Hückel
-//! $\Phi_{15\text{\AA}}$ (including globular, buried, and metal-Cys masking) to
+//! [`super::exposure`] and canonical `SAP-8Å` (including globular, buried, and metal-Cys masking) to
 //! [`super::sap_electrostatics`] so Web Workbench, ribbon coloring, and construct audits share one
 //! biophysical source of truth.
 
@@ -17,7 +15,7 @@ use super::exposure::{
     EntropyMappingBuffer, accumulate_entropy_8a_pair, accumulate_hse_with_hook, build_hse_frames,
     init_entropy_mapping_with_mask, resolve_residue_entropies,
 };
-use super::sap_electrostatics::{compute_sap_and_phi_profile, exposed_hydro_for_residue};
+use super::sap_electrostatics::{compute_sap_surface_only, exposed_hydro_for_residue};
 use crate::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::KYTE_DOOLITTLE_HYDROPATHY;
 use pvault_core::types::Residue;
@@ -60,7 +58,6 @@ pub struct WorkbenchSpatialProfileReport {
     pub outward_kd_8a: Vec<f32>,
     pub surface_sap_8a: Vec<f32>,
     pub surface_sap_1d: Vec<f32>,
-    pub electrostatic_phi_15a: Vec<f32>,
     pub hse_up: Vec<u8>,
     pub hse_down: Vec<u8>,
     pub coord_8a: Vec<u8>,
@@ -85,7 +82,6 @@ impl WorkbenchSpatialProfileReport {
             outward_kd_8a: Vec::new(),
             surface_sap_8a: Vec::new(),
             surface_sap_1d: Vec::new(),
-            electrostatic_phi_15a: Vec::new(),
             hse_up: Vec::new(),
             hse_down: Vec::new(),
             coord_8a: Vec::new(),
@@ -375,9 +371,8 @@ pub fn compute_workbench_spatial_profile(
     };
     let cys_audit = audit_3d_cysteines(&hse_input, &frames);
     let has_metal_cys = cys_audit.metal_coordinated_cysteines_count > 0;
-    let sap_phi = compute_sap_and_phi_profile(
+    let sap_out = compute_sap_surface_only(
         &hse_input,
-        active_seq.as_ref(),
         &frames,
         &cys_audit.per_residue_state,
         has_metal_cys,
@@ -399,9 +394,8 @@ pub fn compute_workbench_spatial_profile(
         &active_seq,
         &frames,
         &pool,
-        sap_phi.sap_scores,
+        sap_out.sap_scores,
         surface_sap_1d,
-        sap_phi.phi_15a,
     )
 }
 
@@ -417,7 +411,6 @@ fn finalize_workbench_report(
     pool: &WorkbenchPoolState,
     surface_sap_8a: Vec<f32>,
     surface_sap_1d: Vec<f32>,
-    electrostatic_phi_15a: Vec<f32>,
 ) -> WorkbenchSpatialProfileReport {
     let n = frames.len();
     let morans_i_8a = finalize_morans_i_8a(pool);
@@ -500,7 +493,6 @@ fn finalize_workbench_report(
         outward_kd_8a,
         surface_sap_8a,
         surface_sap_1d,
-        electrostatic_phi_15a,
         hse_up,
         hse_down,
         coord_8a,

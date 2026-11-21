@@ -2,16 +2,16 @@
 
 use super::{
     AaComposition, BIOPHYS_ZONE_U8_COLUMN_COUNT, KYTE_DOOLITTLE_TENTHS_32, LazyLock, PKA_ARG,
-    PKA_ASP, PKA_C_TERM, PKA_CYS, PKA_GLU, PKA_HIS, PKA_LYS, PKA_N_TERM, PKA_TYR, RawSeqBiophys,
-    RawSeqEntry, Residue, TERMINAL_WATER_MASS_DA, max_hydropathy_window_19,
+    PKA_ASP, PKA_C_TERM, PKA_CYS, PKA_GLU, PKA_HIS, PKA_LYS, PKA_N_TERM, PKA_SEC, PKA_TYR,
+    RawSeqBiophys, RawSeqEntry, Residue, TERMINAL_WATER_MASS_DA, max_hydropathy_window_19,
 };
 use crate::types::ClusterBiophysZone;
 
 /// Precomputed Henderson-Hasselbalch cut-point evaluator at a fixed `pH = 14 * k / 4096`.
 ///
 /// Evaluates `comp.net_charge_at_ph(ph) > 0.0` in $O(1)$ without transcendental `powf` calls:
-/// uses a fast 7-term FMA linear form when `|q_approx| > 1e-4`, and falls back to the exact
-/// precomputed IEEE-754 division expression when `|q_approx| <= 1e-4` for 100% bit-exact boundary parity.
+/// uses a fast 8-term FMA linear form when `|q_approx| > tol`, and falls back to the exact
+/// precomputed IEEE-754 division expression when `|q_approx| <= tol` for 100% bit-exact boundary parity.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct PiCutPoint {
     pub(super) w_term: f32,
@@ -20,6 +20,7 @@ pub struct PiCutPoint {
     pub(super) w_h: f32,
     pub(super) w_d: f32,
     pub(super) w_e: f32,
+    pub(super) w_u: f32,
     pub(super) w_c: f32,
     pub(super) w_y: f32,
     pub(super) p_n_term: f32,
@@ -29,6 +30,7 @@ pub struct PiCutPoint {
     pub(super) d_h: f32,
     pub(super) d_d: f32,
     pub(super) d_e: f32,
+    pub(super) d_u: f32,
     pub(super) d_c: f32,
     pub(super) d_y: f32,
 }
@@ -43,6 +45,7 @@ impl PiCutPoint {
         let d_h = 1.0 + 10.0_f32.powf(ph - PKA_HIS);
         let d_d = 1.0 + 10.0_f32.powf(PKA_ASP - ph);
         let d_e = 1.0 + 10.0_f32.powf(PKA_GLU - ph);
+        let d_u = 1.0 + 10.0_f32.powf(PKA_SEC - ph);
         let d_c = 1.0 + 10.0_f32.powf(PKA_CYS - ph);
         let d_y = 1.0 + 10.0_f32.powf(PKA_TYR - ph);
         Self {
@@ -52,6 +55,7 @@ impl PiCutPoint {
             w_h: 1.0 / d_h,
             w_d: -1.0 / d_d,
             w_e: -1.0 / d_e,
+            w_u: -1.0 / d_u,
             w_c: -1.0 / d_c,
             w_y: -1.0 / d_y,
             p_n_term,
@@ -61,6 +65,7 @@ impl PiCutPoint {
             d_h,
             d_d,
             d_e,
+            d_u,
             d_c,
             d_y,
         }
@@ -81,6 +86,7 @@ impl PiCutPoint {
             + ion.n_h * self.w_h
             + ion.n_d * self.w_d
             + ion.n_e * self.w_e
+            + ion.n_u * self.w_u
             + ion.n_c * self.w_c
             + ion.n_y * self.w_y;
         if q_approx > ion.tol {
@@ -93,6 +99,7 @@ impl PiCutPoint {
         let neg = self.q_c_term
             + ion.n_d / self.d_d
             + ion.n_e / self.d_e
+            + ion.n_u / self.d_u
             + ion.n_c / self.d_c
             + ion.n_y / self.d_y;
         (pos - neg) > 0.0
@@ -108,6 +115,7 @@ pub(super) struct IonizableCountsF32 {
     pub(super) n_h: f32,
     pub(super) n_d: f32,
     pub(super) n_e: f32,
+    pub(super) n_u: f32,
     pub(super) n_c: f32,
     pub(super) n_y: f32,
     pub(super) tol: f32,
@@ -121,9 +129,10 @@ impl IonizableCountsF32 {
         let n_h = f32::from(comp.counts[Residue::H.as_usize()]);
         let n_d = f32::from(comp.counts[Residue::D.as_usize()]);
         let n_e = f32::from(comp.counts[Residue::E.as_usize()]);
+        let n_u = f32::from(comp.sec_count);
         let n_c = f32::from(comp.counts[Residue::C.as_usize()]);
         let n_y = f32::from(comp.counts[Residue::Y.as_usize()]);
-        let n_ion = n_k + n_r + n_h + n_d + n_e + n_c + n_y;
+        let n_ion = n_k + n_r + n_h + n_d + n_e + n_u + n_c + n_y;
         let tol = 1e-4_f32.max(n_ion * 1e-5);
         Self {
             n_k,
@@ -131,6 +140,7 @@ impl IonizableCountsF32 {
             n_h,
             n_d,
             n_e,
+            n_u,
             n_c,
             n_y,
             tol,
@@ -311,12 +321,14 @@ pub(super) fn scan_composition_and_hydro_w19(residues: &[Residue]) -> (AaComposi
                 bins[idx] += 1;
                 window_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[idx]);
             }
-            let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+            let sec_count = bins[Residue::U.as_usize()];
+            let non_canonical = bins[20] + bins[21] + bins[22] + bins[24] + bins[25];
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "residues.len() <= 19 fits in u32"
             )]
-            let canon_len = (residues.len() as u32) - u32::from(non_canonical);
+            let canon_len =
+                (residues.len() as u32) - u32::from(sec_count) - u32::from(non_canonical);
             let mut counts = [0u16; 20];
             counts.copy_from_slice(&bins[..20]);
             #[expect(
@@ -331,6 +343,7 @@ pub(super) fn scan_composition_and_hydro_w19(residues: &[Residue]) -> (AaComposi
             return (
                 AaComposition {
                     counts,
+                    sec_count,
                     non_canonical,
                 },
                 canon_len,
@@ -355,19 +368,20 @@ pub(super) fn scan_composition_and_hydro_w19(residues: &[Residue]) -> (AaComposi
                 max_sum_19 = window_sum;
             }
         }
-        let non_canonical = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+        let sec_count = bins[Residue::U.as_usize()];
+        let non_canonical = bins[20] + bins[21] + bins[22] + bins[24] + bins[25];
         #[expect(
             clippy::cast_possible_truncation,
             reason = "residues.len() < u16::MAX fits in u32"
         )]
-        let canon_len = (residues.len() as u32) - u32::from(non_canonical);
+        let canon_len = (residues.len() as u32) - u32::from(sec_count) - u32::from(non_canonical);
         let mut counts = [0u16; 20];
         counts.copy_from_slice(&bins[..20]);
         #[expect(
             clippy::cast_precision_loss,
             reason = "max_sum_19 in [-855, 855] is exact in f32"
         )]
-        let max_hydro_19 = if non_canonical == 0 {
+        let max_hydro_19 = if non_canonical == 0 && sec_count == 0 {
             (max_sum_19 as f32) / 190.0
         } else {
             max_hydropathy_window_19(residues)
@@ -375,6 +389,7 @@ pub(super) fn scan_composition_and_hydro_w19(residues: &[Residue]) -> (AaComposi
         return (
             AaComposition {
                 counts,
+                sec_count,
                 non_canonical,
             },
             canon_len,
@@ -688,7 +703,7 @@ impl RawSeqBiophys {
     ) -> (Self, Option<super::SeqBiophysOverflow>) {
         let residues = slice.residues();
         let (comp, canon_len, max_hydro_19) = scan_composition_and_hydro_w19(residues);
-        let total_len = canon_len + u32::from(comp.non_canonical);
+        let total_len = canon_len + u32::from(comp.sec_count) + u32::from(comp.non_canonical);
         let exact_cys = comp.cys_count();
         let exact_pro = comp.pro_count();
         let exact_trp_tyr = comp.trp_tyr_count();

@@ -1,4 +1,4 @@
-//! Wet-Lab Construct Cleavage, Isoelectric Buffer Crash, Coil-Gated Chemical Liability,
+//! Wet-Lab Construct Cleavage, Isoelectric Buffer Crash, Inter-Domain Linker,
 //! and Terminal Cap Boundary Evaluators (`pvault_core::biophysics::developability`).
 
 use super::{
@@ -9,9 +9,6 @@ use serde::{Deserialize, Serialize};
 
 /// Minimum mature core length (`12 aa`) required before stripping terminal affinity tags or signal peptides.
 pub const MIN_MATURE_CORE_LEN: usize = 12;
-
-/// Maximum chemical degradation liability sites reported per chain (`16`).
-pub const MAX_CHEMICAL_LIABILITY_SITES: usize = 16;
 
 /// Closed 5-tier severity for construct audit diagnostics (`Option<ConstructDiagnosticSeverity>` is 1 byte,
 /// `INV-AUDIT-5TIER-SEVERITY-1`).

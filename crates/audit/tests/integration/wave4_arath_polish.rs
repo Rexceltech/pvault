@@ -965,18 +965,6 @@ fn req6_arath_cropped_only_companion_diagnostics_for_tps11_and_kinb2_core_liabil
     );
     assert!(
         rep.diagnostics.iter().any(|d| {
-            d.chain_id == Some(1)
-                && matches!(
-                    d.code.as_str(),
-                    "COIL_CHEMICAL_DEGRADATION" | "DEAMIDATION_HOTSPOT_INFO"
-                )
-                && d.construct_state == Some(ConstructDiagnosticState::CroppedOnly)
-        }),
-        "TPS11 surviving core DP618/DP632 must emit CroppedOnly chemical diagnostic: {:?}",
-        rep.diagnostics
-    );
-    assert!(
-        rep.diagnostics.iter().any(|d| {
             d.chain_id == Some(2)
                 && d.code == "EXPOSED_FREE_CYSTEINE_3D"
                 && d.construct_state == Some(ConstructDiagnosticState::CroppedOnly)

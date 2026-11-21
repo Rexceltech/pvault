@@ -230,10 +230,10 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&format!(">wt\n{}", f.wt_seq)))
             .expect("wt audit succeeds");
-        let wt_liab_positions: Vec<u16> = rep_wt.chains[0]
-            .chemical_liabilities
+        let wt_nglyc_positions: Vec<u16> = rep_wt.chains[0]
+            .putative_nglyc_positions
             .iter()
-            .map(|s| s.pos_1based.get())
+            .map(|p| p.get())
             .collect();
 
         let n_tag = N_TAG_POOL[n_tag_idx];
@@ -252,23 +252,23 @@ proptest! {
             .expect("target_core_span");
         let core_start = core_span.start_1based();
         let core_end = core_span.end_1based();
-        for site in &ch.chemical_liabilities {
+        for pos in &ch.putative_nglyc_positions {
             prop_assert!(
-                site.pos_1based.get() >= core_start && site.pos_1based.get() <= core_end,
-                "liability site {:?} fell outside target core [{}..={}] for n_tag={:?}, c_tag={:?}",
-                site,
+                pos.get() >= core_start && pos.get() <= core_end,
+                "N-glyc position {:?} fell outside target core [{}..={}] for n_tag={:?}, c_tag={:?}",
+                pos,
                 core_start,
                 core_end,
                 n_tag,
                 c_tag
             );
         }
-        let shifted_liab_positions: Vec<u16> = ch
-            .chemical_liabilities
+        let shifted_nglyc_positions: Vec<u16> = ch
+            .putative_nglyc_positions
             .iter()
-            .map(|s| s.pos_1based.get())
+            .map(|p| p.get())
             .collect();
-        let expected_shifted: Vec<u16> = wt_liab_positions.iter().map(|&p| p + l_n).collect();
-        prop_assert_eq!(shifted_liab_positions, expected_shifted);
+        let expected_shifted: Vec<u16> = wt_nglyc_positions.iter().map(|&p| p + l_n).collect();
+        prop_assert_eq!(shifted_nglyc_positions, expected_shifted);
     }
 }
