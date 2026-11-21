@@ -747,3 +747,78 @@ fn d2_r2_replicated_metal_subset_recomputes_pocket_mask_and_metal_cys() {
         "Rejected unreplicated ZN pocket residues must be false in cofactor_pocket_mask"
     );
 }
+
+#[test]
+fn d2_r3_replicated_nucleotide_supported_mg_survives_metal_subset_recompute() {
+    // Kinase/ATPase sibling PDBs: 1AAA carries [ATP, MG] (1 Asp donor + 2 non-acidic ATP pocket
+    // residues); 2BBB carries [ATP, MG, ZN] with a disjoint unreplicated single-crystal ZN soak.
+    // Recomputing against replicated [MG] must preserve non-emitted ATP cation support in Pass 1
+    // so MG stays validated, ATP+MG pocket remains true, and rejected ZN pocket/Cys are cleared!
+    let mut seq = vec![Residue::A; 45];
+    seq[10] = Residue::D;
+    seq[12] = Residue::G;
+    seq[14] = Residue::K;
+    seq[25] = Residue::C;
+    seq[27] = Residue::C;
+    seq[29] = Residue::H;
+    seq[31] = Residue::H;
+    let make_ctx = |acc: &str, codes: &[CofactorCode], contacts: &[u16]| {
+        let atoms: Vec<BackboneResidueAtoms> = (0..seq.len())
+            .map(|i| {
+                let ca = match i {
+                    10 => [1.5, 0.0, 0.0],
+                    12 => [-1.5, 0.0, 0.0],
+                    14 => [0.0, 1.5, 0.0],
+                    25 => [41.5, 0.0, 0.0],
+                    27 => [38.5, 0.0, 0.0],
+                    29 => [40.0, 1.5, 0.0],
+                    31 => [40.0, -1.5, 0.0],
+                    _ => {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "i < 45 fits exactly in f32"
+                        )]
+                        let x = 100.0 + (i as f32) * 3.8;
+                        [x, 0.0, 0.0]
+                    }
+                };
+                BackboneResidueAtoms {
+                    n: [ca[0] - 0.5, ca[1], ca[2]],
+                    ca,
+                    c: [ca[0] + 0.5, ca[1], ca[2]],
+                    o: [ca[0] + 0.5, ca[1] + 1.0, ca[2]],
+                    cb: [ca[0], ca[1] + 0.6, ca[2]],
+                }
+            })
+            .collect();
+        let mut ctx = build_synthetic_precomputed_3d(&seq, atoms, None);
+        ctx.resolved_3d.structure_source = Some(StructureSource::WwPdb);
+        ctx.resolved_3d.primary_accession = Some(acc.to_owned());
+        ctx.resolved_3d.bound_cofactors = codes.to_vec();
+        ctx.resolved_3d.cofactor_contact_positions = contacts.to_vec();
+        ctx
+    };
+    let atp = CofactorCode::from_ascii_const(b"ATP");
+    let mg = CofactorCode::from_ascii_const(b"MG");
+    let zn = CofactorCode::from_ascii_const(b"ZN");
+    let mut seen = Vec::new();
+    let ctx1 = make_ctx("1AAA_A", &[atp, mg], &[10, 12, 14]);
+    assert!(accept_propagated_holo_candidate(&ctx1, &seq, true, &mut seen).is_none());
+    let ctx2 = make_ctx("2BBB_A", &[atp, mg, zn], &[10, 12, 14, 25, 27, 29, 31]);
+    let accepted = accept_propagated_holo_candidate(&ctx2, &seq, true, &mut seen)
+        .expect("ATP-supported MG replicated across 1AAA and 2BBB must survive subset recompute");
+    assert_eq!(accepted.verified_cofactors, vec![mg]);
+    assert!(accepted.propagated_metal_cys_construct_indices.is_empty());
+    assert!(
+        [10usize, 12, 14]
+            .iter()
+            .all(|&idx| accepted.cofactor_pocket_mask[idx]),
+        "ATP+MG pocket residues must remain true in cofactor_pocket_mask"
+    );
+    assert!(
+        [25usize, 27, 29, 31]
+            .iter()
+            .all(|&idx| !accepted.cofactor_pocket_mask[idx]),
+        "Rejected unreplicated ZN pocket residues must be false in cofactor_pocket_mask"
+    );
+}

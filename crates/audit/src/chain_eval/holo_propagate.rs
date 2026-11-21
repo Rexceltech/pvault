@@ -449,7 +449,13 @@ fn validate_holo_chain_cofactors_filtered(
         .filter(|c| {
             c.classify_cofactor().is_some()
                 && !c.is_covalent_glycan_monosaccharide()
-                && allowed_codes.is_none_or(|allowed| allowed.contains(c))
+                && allowed_codes.is_none_or(|allowed| {
+                    allowed.contains(c)
+                        || (is_propagated_template
+                            && is_organic_non_heme_cofactor(*c)
+                            && is_nucleoside_or_coenzyme_for_cation_support(*c)
+                            && !is_propagatable_cofactor_class(*c))
+                })
         })
         .collect();
     if bio_cofactors.is_empty() {
