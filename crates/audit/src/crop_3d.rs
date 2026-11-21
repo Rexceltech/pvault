@@ -183,10 +183,149 @@ impl TerminusCropRejection {
     }
 }
 
+/// Closed 2-variant 3D globular fold authority classification (`size_of::<Option<_>>() == 1`).
+///
+/// Gates whether per-residue local quality runs (`pLDDT >= 70` / low B-factor) may act as
+/// globular folded-domain anchors and refute 1D disorder predictions (`Lobanov et al., 2008`
+/// Flory scaling (`R_g / N^(1/3)`) + non-local tertiary contact density (`|i - j| >= 12`, `< 8.0 Å`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum GlobularFoldAuthority {
+    GlobularCompact = 1,
+    NonGlobularExtended = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<GlobularFoldAuthority>>() == 1);
+
+/// Minimum non-local (`|i - j| >= 12`, `d_Ca < 8.0 Å`) tertiary contact fraction
+/// required for an extended (`R_g / N^(1/3) > 3.5 Å`) 3D structure to retain globular authority.
+const NON_GLOBULAR_MAX_LR_CONTACT_FRAC: f64 = 0.20;
+/// Strict non-local tertiary contact floor below which any >= 30-aa structure lacks a globular
+/// fold even when curved (e.g., micelle-bound helical hairpins such as `1XQ8` alpha-synuclein).
+const NON_GLOBULAR_STRICT_LR_CONTACT_FLOOR: f64 = 0.05;
+/// Lobanov et al. (2008) Flory compactness ceiling (`R_g / N^(1/3)`) separating globular proteins
+/// (`~2.2--2.8 Å`) from extended single helices and unfolded IDPs.
+const NON_GLOBULAR_FLORY_RG_RATIO_MIN: f64 = 3.5;
+
+/// Hoisted per-chain 3D disorder & tertiary-packing precomputation bundle, computing
+/// `compute_experimental_bfactor_z_scores`, `compute_long_range_ca_contact_mask`, and
+/// [`GlobularFoldAuthority`] once per chain across refutation, anchor-masking, and `Confirmed3d`.
+struct Prepared3dDisorderContext {
+    exp_z: Option<Vec<f32>>,
+    lr_atom_mask: Vec<bool>,
+    fold_authority: GlobularFoldAuthority,
+}
+
+impl Prepared3dDisorderContext {
+    fn build(p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d) -> Self {
+        let atoms0 = &p3d_ctx.atoms0;
+        let quality = p3d_ctx.quality_track();
+        let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
+        let exp_z = match quality {
+            PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+                Some(compute_experimental_bfactor_z_scores(qs, atoms0.len()))
+            }
+            PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+        };
+        let lr_atom_mask = compute_long_range_ca_contact_mask(atoms0, gap_runs, quality, 12, 8.0);
+        let fold_authority =
+            classify_3d_globular_fold_authority(atoms0, quality, exp_z.as_deref(), &lr_atom_mask);
+        Self {
+            exp_z,
+            lr_atom_mask,
+            fold_authority,
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "atom counts <= 16,384 fit exactly in IEEE-754 f64 mantissa (53 bits)"
+)]
+fn evaluate_subset_fold_authority(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    lr_atom_mask: &[bool],
+    include_atom: impl Fn(usize) -> bool,
+) -> Option<GlobularFoldAuthority> {
+    let mut sum_x = 0.0_f64;
+    let mut sum_y = 0.0_f64;
+    let mut sum_z = 0.0_f64;
+    let mut count = 0usize;
+    let mut lr_hits = 0usize;
+
+    for (idx, atom) in atoms0.iter().enumerate() {
+        if !atom.ca.iter().all(|c| c.is_finite()) || !include_atom(idx) {
+            continue;
+        }
+        sum_x += f64::from(atom.ca[0]);
+        sum_y += f64::from(atom.ca[1]);
+        sum_z += f64::from(atom.ca[2]);
+        count += 1;
+        if lr_atom_mask.get(idx).copied().unwrap_or(false) {
+            lr_hits += 1;
+        }
+    }
+    if count < MIN_FOLDED_CORE_AA {
+        return None;
+    }
+
+    let n_f = count as f64;
+    let lr_frac = (lr_hits as f64) / n_f;
+    if lr_frac < NON_GLOBULAR_STRICT_LR_CONTACT_FLOOR {
+        return Some(GlobularFoldAuthority::NonGlobularExtended);
+    }
+    if lr_frac >= NON_GLOBULAR_MAX_LR_CONTACT_FRAC {
+        return Some(GlobularFoldAuthority::GlobularCompact);
+    }
+
+    let cx = sum_x / n_f;
+    let cy = sum_y / n_f;
+    let cz = sum_z / n_f;
+    let mut rg_sq_sum = 0.0_f64;
+    for (idx, atom) in atoms0.iter().enumerate() {
+        if !atom.ca.iter().all(|c| c.is_finite()) || !include_atom(idx) {
+            continue;
+        }
+        let dx = f64::from(atom.ca[0]) - cx;
+        let dy = f64::from(atom.ca[1]) - cy;
+        let dz = f64::from(atom.ca[2]) - cz;
+        rg_sq_sum += dx * dx + dy * dy + dz * dz;
+    }
+    let rg = (rg_sq_sum / n_f).sqrt();
+    let rg_flory_ratio = rg / n_f.cbrt();
+    Some(if rg_flory_ratio > NON_GLOBULAR_FLORY_RG_RATIO_MIN {
+        GlobularFoldAuthority::NonGlobularExtended
+    } else {
+        GlobularFoldAuthority::GlobularCompact
+    })
+}
+
+fn classify_3d_globular_fold_authority(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    quality: PerResidue3dQuality<'_>,
+    exp_z: Option<&[f32]>,
+    lr_atom_mask: &[bool],
+) -> GlobularFoldAuthority {
+    let is_unannotated = matches!(quality, PerResidue3dQuality::Unannotated);
+    if !is_unannotated
+        && let Some(structured_verdict) =
+            evaluate_subset_fold_authority(atoms0, lr_atom_mask, |idx| {
+                quality.is_globular_structured_at(exp_z, idx)
+            })
+    {
+        return structured_verdict;
+    }
+    // When < 30 structured residues exist (e.g., moderate-pLDDT 50..69 extended AFDB IDPs or
+    // Unannotated NMR micelle helices), evaluate whole-chain non-local contact density and Flory
+    // compactness over all finite modeled atoms; short (< 30 aa) peptides default GlobularCompact.
+    evaluate_subset_fold_authority(atoms0, lr_atom_mask, |_| true)
+        .unwrap_or(GlobularFoldAuthority::GlobularCompact)
+}
+
 fn prepare_3d_refutation_and_confirmed_mask(
     input: &FourLayerCropInput<'_>,
     crop: &mut SolubleCoreCropDto,
-) -> Option<Vec<bool>> {
+) -> Option<(Prepared3dDisorderContext, Vec<bool>)> {
     let p3d_ctx = input.spine.pre_resolved_3d.as_ref()?;
     let residues = input.construct_slice.residues();
     let seq_len = residues.len();
@@ -197,10 +336,12 @@ fn prepare_3d_refutation_and_confirmed_mask(
         fallback_proj = AtomConstructProjection::build(p3d_ctx, residues);
         &fallback_proj
     };
-    let is_3d_structured = build_3d_structured_mask(
+    let disorder_ctx = Prepared3dDisorderContext::build(p3d_ctx);
+    let is_3d_structured = build_3d_structured_mask_with_ctx(
         seq_len,
         p3d_ctx,
         proj,
+        &disorder_ctx,
         &input.spine.core.anchors,
         Some(&input.spine.interchain_3d_mask),
     );
@@ -212,14 +353,17 @@ fn prepare_3d_refutation_and_confirmed_mask(
     {
         retain_unrefuted_idr_subspans(&mut crop.topology_spans, &is_3d_structured, seq_len);
     }
-    Some(build_confirmed_3d_disorder_mask(
+    let confirmed_mask = build_confirmed_3d_disorder_mask(&Confirmed3dDisorderInput {
         crop,
         seq_len,
         p3d_ctx,
         proj,
-        &input.spine.core.anchors,
-        &is_3d_structured,
-    ))
+        disorder_ctx: &disorder_ctx,
+        corroborated_3d_anchors: &input.spine.core.anchors,
+        interchain_3d_mask: Some(&input.spine.interchain_3d_mask),
+        is_3d_structured: &is_3d_structured,
+    });
+    Some((disorder_ctx, confirmed_mask))
 }
 
 pub(super) fn resolve_4layer_3d_soluble_core_crop(
@@ -228,7 +372,8 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     let mut crop = input.base_crop.clone();
     let full_poly = input.construct_slice;
     let residues = full_poly.residues();
-    let confirmed_mask = prepare_3d_refutation_and_confirmed_mask(input, &mut crop);
+    let prepared = prepare_3d_refutation_and_confirmed_mask(input, &mut crop);
+    let confirmed_mask = prepared.as_ref().map(|(_, m)| m.as_slice());
     crop.populate_removed_functional_motifs(full_poly);
 
     let abstention_reason = if (input.intent != ConstructCompartmentIntent::Membrane
@@ -241,10 +386,12 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         input.intent,
         input.spine.core.sp_override,
         &crop,
-        confirmed_mask.as_deref(),
+        confirmed_mask,
     ) {
-        if let Some(p3d_ctx) = input.spine.pre_resolved_3d.as_ref() {
-            evaluate_4layer_3d_crop_with_template(input, &mut crop, p3d_ctx, &win)
+        if let (Some(p3d_ctx), Some((disorder_ctx, _))) =
+            (input.spine.pre_resolved_3d.as_ref(), prepared.as_ref())
+        {
+            evaluate_4layer_3d_crop_with_template(input, &mut crop, p3d_ctx, disorder_ctx, &win)
         } else {
             (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
                 "No linked .p3d 3D structure resolved; terminal IDR auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
@@ -254,7 +401,7 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         None
     };
 
-    if let Some(ref cm) = confirmed_mask {
+    if let Some(cm) = confirmed_mask {
         let _ = apply_confirmed_3d_idr_spans(&mut crop, cm);
     }
 
@@ -268,6 +415,7 @@ fn evaluate_4layer_3d_crop_with_template(
     input: &FourLayerCropInput<'_>,
     crop: &mut SolubleCoreCropDto,
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    disorder_ctx: &Prepared3dDisorderContext,
     win: &BioTargetWindow,
 ) -> Option<Cow<'static, str>> {
     let full_poly = input.construct_slice;
@@ -285,20 +433,8 @@ fn evaluate_4layer_3d_crop_with_template(
         fallback_proj = AtomConstructProjection::build(p3d_ctx, residues);
         &fallback_proj
     };
-    let exp_z = match quality {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => Some(
-            compute_experimental_bfactor_z_scores(qs, p3d_ctx.atoms0.len()),
-        ),
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
 
-    let masks = build_4layer_anchor_masks(
-        input,
-        crop,
-        (p3d_ctx, proj),
-        (quality, exp_z.as_deref()),
-        win,
-    );
+    let masks = build_4layer_anchor_masks(input, crop, (p3d_ctx, proj), disorder_ctx, win);
     let Some((first_anchor0, last_anchor0)) = find_anchored_core_bounds_with_mask(
         &masks.layer_bits,
         ANCHOR_ANY_MASK,
@@ -320,12 +456,18 @@ fn evaluate_4layer_3d_crop_with_template(
         residues,
         proj,
         quality,
-        exp_z.as_deref(),
+        disorder_ctx.exp_z.as_deref(),
         win,
         first_anchor0,
     );
-    let c_trim =
-        select_cterm_3d_crop_pos(residues, proj, quality, exp_z.as_deref(), win, last_anchor0);
+    let c_trim = select_cterm_3d_crop_pos(
+        residues,
+        proj,
+        quality,
+        disorder_ctx.exp_z.as_deref(),
+        win,
+        last_anchor0,
+    );
 
     if n_trim.is_none() && c_trim.is_none() {
         return (!crop.crop_applied && win.has_1d_terminal_idr())
@@ -462,18 +604,25 @@ fn build_4layer_anchor_masks(
         &pvault_query::service::discovery::PrecomputedCluster3d,
         &AtomConstructProjection,
     ),
-    (quality, exp_z): (PerResidue3dQuality<'_>, Option<&[f32]>),
+    disorder_ctx: &Prepared3dDisorderContext,
     win: &BioTargetWindow,
 ) -> AnchorMasks {
     let seq_len = input.construct_slice.len();
     let mut layer_bits = vec![0u8; seq_len];
     let atoms0 = &p3d_ctx.atoms0;
-    let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
+    let quality = p3d_ctx.quality_track();
 
     let mut folded_3d_bool = vec![false; seq_len];
-    mark_globular_structured_atom_runs(atoms0.len(), quality, exp_z, proj, &mut folded_3d_bool);
-    let lr_atom_mask = compute_long_range_ca_contact_mask(atoms0, gap_runs, quality, 12, 8.0);
-    proj.project_atom_mask_to_construct(&lr_atom_mask, &mut folded_3d_bool);
+    if disorder_ctx.fold_authority == GlobularFoldAuthority::GlobularCompact {
+        mark_globular_structured_atom_runs(
+            atoms0.len(),
+            quality,
+            disorder_ctx.exp_z.as_deref(),
+            proj,
+            &mut folded_3d_bool,
+        );
+    }
+    proj.project_atom_mask_to_construct(&disorder_ctx.lr_atom_mask, &mut folded_3d_bool);
     for (dst, &is_folded) in layer_bits.iter_mut().zip(folded_3d_bool.iter()) {
         if is_folded {
             *dst |= ANCHOR_FOLDED_3D;
@@ -1160,10 +1309,11 @@ fn apply_validated_3d_trims(
     crop.populate_removed_functional_motifs(construct_slice);
 }
 
-fn build_3d_structured_mask(
+fn build_3d_structured_mask_with_ctx(
     seq_len: usize,
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
     proj: &AtomConstructProjection,
+    disorder_ctx: &Prepared3dDisorderContext,
     corroborated_3d_anchors: &[ProtectedCoreAnchor],
     interchain_3d_mask: Option<&[bool]>,
 ) -> Vec<bool> {
@@ -1172,27 +1322,21 @@ fn build_3d_structured_mask(
     if seq_len == 0 || atoms0.is_empty() {
         return is_3d_structured;
     }
-    let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
     let quality = p3d_ctx.quality_track();
 
-    if !matches!(quality, PerResidue3dQuality::Unannotated) {
-        let exp_z = match quality {
-            PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-                Some(compute_experimental_bfactor_z_scores(qs, atoms0.len()))
-            }
-            PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-        };
+    if !matches!(quality, PerResidue3dQuality::Unannotated)
+        && disorder_ctx.fold_authority == GlobularFoldAuthority::GlobularCompact
+    {
         mark_globular_structured_atom_runs(
             atoms0.len(),
             quality,
-            exp_z.as_deref(),
+            disorder_ctx.exp_z.as_deref(),
             proj,
             &mut is_3d_structured,
         );
     }
 
-    let lr_atom_mask = compute_long_range_ca_contact_mask(atoms0, gap_runs, quality, 12, 8.0);
-    proj.project_atom_mask_to_construct(&lr_atom_mask, &mut is_3d_structured);
+    proj.project_atom_mask_to_construct(&disorder_ctx.lr_atom_mask, &mut is_3d_structured);
 
     for anchor in corroborated_3d_anchors {
         let s0 = usize::from(anchor.core_start_pos().saturating_sub(1)).min(seq_len);
@@ -1243,10 +1387,11 @@ fn build_3d_structured_mask(
 ///
 /// Marks `is_3d_structured[q] = true` strictly where `proj.construct_to_atom[q].is_some()` AND `q`
 /// belongs to a `>= 4`-residue globular structured run (when per-residue pLDDT / $B'$-factor quality
-/// is annotated), a long-range $C_\alpha$ tertiary contact ($d_{C_\alpha} < 8.0\text{ \AA}$,
-/// $|i - j| \ge 12$), or a 3D-corroborated metal/disulfide/cofactor/interchain atom contact —
-/// **excluding** 1D MSA conserved islands and unmodeled 1D coiled-coils so `pLDDT < 50` disordered
-/// `SLiMs` remain reported as `LowComplexityIdr`. Retains only contiguous unrefuted sub-spans `>= 20 aa`.
+/// is annotated AND [`GlobularFoldAuthority::GlobularCompact`] holds), a long-range $C_\alpha$
+/// tertiary contact ($d_{C_\alpha} < 8.0\text{ \AA}$, $|i - j| \ge 12$), or a 3D-corroborated
+/// metal/disulfide/cofactor/interchain atom contact — **excluding** 1D MSA conserved islands and
+/// unmodeled 1D coiled-coils so `pLDDT < 50` disordered `SLiMs` remain reported as
+/// `LowComplexityIdr`. Retains only contiguous unrefuted sub-spans `>= 20 aa`.
 pub(super) fn subtract_3d_modeled_structured_from_idr_spans(
     crop: &mut SolubleCoreCropDto,
     seq_len: usize,
@@ -1263,10 +1408,12 @@ pub(super) fn subtract_3d_modeled_structured_from_idr_spans(
     {
         return;
     }
-    let is_3d_structured = build_3d_structured_mask(
+    let disorder_ctx = Prepared3dDisorderContext::build(p3d_ctx);
+    let is_3d_structured = build_3d_structured_mask_with_ctx(
         seq_len,
         p3d_ctx,
         proj,
+        &disorder_ctx,
         corroborated_3d_anchors,
         interchain_3d_mask,
     );
@@ -1318,11 +1465,15 @@ fn retain_unrefuted_idr_subspans(
     *spans = updated;
 }
 
-/// Builds a construct-frame exclusion mask over TM helices, `CoiledCoil` spans, and corroborated
-/// 3D anchors so synthesized `Confirmed3d` disorder spans never overlap structured anchors.
+/// Builds a construct-frame exclusion mask over TM helices, `CoiledCoil` spans, corroborated 3D
+/// metal/disulfide anchors, cofactor contact pockets (`±2 aa`), and inter-chain 3D interfaces so
+/// synthesized `Confirmed3d` disorder spans never overlap structured or exempt anchors.
 fn build_3d_disorder_anchor_exclude_mask(
     crop: &SolubleCoreCropDto,
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
     corroborated_3d_anchors: &[ProtectedCoreAnchor],
+    interchain_3d_mask: Option<&[bool]>,
     seq_len: usize,
 ) -> Vec<bool> {
     let mut excluded = vec![false; seq_len];
@@ -1343,6 +1494,23 @@ fn build_3d_disorder_anchor_exclude_mask(
         let e0 = usize::from(anchor.core_end_pos()).min(seq_len);
         if e0 > s0 {
             excluded[s0..e0].fill(true);
+        }
+    }
+    for &raw_atom_pos in &p3d_ctx.resolved_3d.cofactor_contact_positions {
+        let a_idx = usize::from(raw_atom_pos);
+        if let Some(Some(q_idx)) = proj.atom_to_construct.get(a_idx) {
+            let lo = q_idx.saturating_sub(2);
+            let hi = (q_idx + 3).min(seq_len);
+            if hi > lo {
+                excluded[lo..hi].fill(true);
+            }
+        }
+    }
+    if let Some(ic_mask) = interchain_3d_mask {
+        for (dst, &in_ic) in excluded.iter_mut().zip(ic_mask.iter()) {
+            if in_ic {
+                *dst = true;
+            }
         }
     }
     excluded
@@ -1500,26 +1668,48 @@ fn bridge_confirmed_3d_micro_gaps(
     }
 }
 
-fn build_confirmed_3d_disorder_mask(
-    crop: &SolubleCoreCropDto,
+struct Confirmed3dDisorderInput<'a> {
+    crop: &'a SolubleCoreCropDto,
     seq_len: usize,
-    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
-    proj: &AtomConstructProjection,
-    corroborated_3d_anchors: &[ProtectedCoreAnchor],
-    is_3d_structured: &[bool],
-) -> Vec<bool> {
+    p3d_ctx: &'a pvault_query::service::discovery::PrecomputedCluster3d,
+    proj: &'a AtomConstructProjection,
+    disorder_ctx: &'a Prepared3dDisorderContext,
+    corroborated_3d_anchors: &'a [ProtectedCoreAnchor],
+    interchain_3d_mask: Option<&'a [bool]>,
+    is_3d_structured: &'a [bool],
+}
+
+fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec<bool> {
+    let Confirmed3dDisorderInput {
+        crop,
+        seq_len,
+        p3d_ctx,
+        proj,
+        disorder_ctx,
+        corroborated_3d_anchors,
+        interchain_3d_mask,
+        is_3d_structured,
+    } = *input;
     let mut confirmed_mask = vec![false; seq_len];
     let atoms0 = &p3d_ctx.atoms0;
     if seq_len < usize::from(MIN_TRIM_PER_TERMINUS_AA) || atoms0.is_empty() {
         return confirmed_mask;
     }
     let quality = p3d_ctx.quality_track();
-    if matches!(quality, PerResidue3dQuality::Unannotated) {
+    let is_non_globular = disorder_ctx.fold_authority == GlobularFoldAuthority::NonGlobularExtended;
+    if matches!(quality, PerResidue3dQuality::Unannotated) && !is_non_globular {
         return confirmed_mask;
     }
     let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
-    let lr_atom_mask = compute_long_range_ca_contact_mask(atoms0, gap_runs, quality, 12, 8.0);
-    let excluded = build_3d_disorder_anchor_exclude_mask(crop, corroborated_3d_anchors, seq_len);
+    let lr_atom_mask = &disorder_ctx.lr_atom_mask;
+    let excluded = build_3d_disorder_anchor_exclude_mask(
+        crop,
+        p3d_ctx,
+        proj,
+        corroborated_3d_anchors,
+        interchain_3d_mask,
+        seq_len,
+    );
 
     match quality {
         PerResidue3dQuality::PredictedPlddt(plddts) => {
@@ -1536,7 +1726,7 @@ fn build_confirmed_3d_disorder_mask(
             }
         }
         PerResidue3dQuality::ExperimentalHalfBFactor(half_bs) => {
-            let exp_z = compute_experimental_bfactor_z_scores(half_bs, atoms0.len());
+            let exp_z = disorder_ctx.exp_z.as_deref().unwrap_or(&[]);
             for (q_idx, opt_a) in proj.construct_to_atom.iter().enumerate().take(seq_len) {
                 if excluded[q_idx] {
                     continue;
@@ -1559,7 +1749,33 @@ fn build_confirmed_3d_disorder_mask(
                 &mut confirmed_mask,
             );
         }
-        PerResidue3dQuality::Unannotated => return confirmed_mask,
+        PerResidue3dQuality::Unannotated => {}
+    }
+
+    // Non-local contact & Flory compactness gate: when a predominantly modeled (>= 70%) 3D chain
+    // fails globular fold authority (e.g., micelle-bound NMR helices such as 1XQ8 alpha-synuclein
+    // or conditional AFDB isolated helices with near-zero tertiary packing), emit Confirmed3d
+    // across non-contacting, non-exempt modeled residues (exempting coiled-coils, TM helices,
+    // 3D metal/disulfide cores, cofactor pockets, and interchain interfaces).
+    if is_non_globular {
+        let modeled_in_construct = proj
+            .construct_to_atom
+            .iter()
+            .take(seq_len)
+            .filter(|a| a.is_some())
+            .count();
+        if modeled_in_construct.saturating_mul(10) >= seq_len.saturating_mul(7) {
+            for (q_idx, opt_a) in proj.construct_to_atom.iter().enumerate().take(seq_len) {
+                if excluded[q_idx] || is_3d_structured[q_idx] {
+                    continue;
+                }
+                if let Some(a_idx) = *opt_a
+                    && !lr_atom_mask.get(a_idx).copied().unwrap_or(false)
+                {
+                    confirmed_mask[q_idx] = true;
+                }
+            }
+        }
     }
 
     bridge_confirmed_3d_micro_gaps(&mut confirmed_mask, &excluded, is_3d_structured);
@@ -1650,15 +1866,89 @@ pub(crate) fn synthesize_confirmed_3d_idr_spans(
     proj: &AtomConstructProjection,
     corroborated_3d_anchors: &[ProtectedCoreAnchor],
 ) -> Vec<ConstructSpan1> {
-    let is_3d_structured =
-        build_3d_structured_mask(seq_len, p3d_ctx, proj, corroborated_3d_anchors, None);
-    let confirmed_mask = build_confirmed_3d_disorder_mask(
+    let disorder_ctx = Prepared3dDisorderContext::build(p3d_ctx);
+    let is_3d_structured = build_3d_structured_mask_with_ctx(
+        seq_len,
+        p3d_ctx,
+        proj,
+        &disorder_ctx,
+        corroborated_3d_anchors,
+        None,
+    );
+    let confirmed_mask = build_confirmed_3d_disorder_mask(&Confirmed3dDisorderInput {
         crop,
         seq_len,
         p3d_ctx,
         proj,
+        disorder_ctx: &disorder_ctx,
         corroborated_3d_anchors,
-        &is_3d_structured,
-    );
+        interchain_3d_mask: None,
+        is_3d_structured: &is_3d_structured,
+    });
     apply_confirmed_3d_idr_spans(crop, &confirmed_mask)
+}
+
+#[cfg(test)]
+mod fold_authority_tests {
+    use super::*;
+    use core::f32::consts::PI;
+
+    #[test]
+    fn test_globular_fold_authority_separates_extended_helix_from_compact_fold() {
+        // 80-aa isolated extended alpha-helix (zero non-local contacts |i-j| >= 12, high Rg/N^(1/3))
+        let seq = vec![Residue::A; 80];
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 80];
+        let ext_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &angles);
+        let plddts = vec![90u8; 80];
+        let q_plddt = PerResidue3dQuality::PredictedPlddt(&plddts);
+        let lr_ext = compute_long_range_ca_contact_mask(&ext_atoms, &[], q_plddt, 12, 8.0);
+        assert_eq!(
+            classify_3d_globular_fold_authority(&ext_atoms, q_plddt, None, &lr_ext),
+            GlobularFoldAuthority::NonGlobularExtended,
+            "Isolated 80-aa AFDB high-pLDDT helix without non-local contacts must classify NonGlobularExtended"
+        );
+        let lr_unann = compute_long_range_ca_contact_mask(
+            &ext_atoms,
+            &[],
+            PerResidue3dQuality::Unannotated,
+            12,
+            8.0,
+        );
+        assert_eq!(
+            classify_3d_globular_fold_authority(
+                &ext_atoms,
+                PerResidue3dQuality::Unannotated,
+                None,
+                &lr_unann
+            ),
+            GlobularFoldAuthority::NonGlobularExtended,
+            "Isolated 80-aa Unannotated NMR helix (1XQ8-like) must classify NonGlobularExtended"
+        );
+
+        // Compact 80-aa folded ball on a 4x4x5 lattice (4.5 A spacing -> dense |i-j|>=12 contacts, low Rg/N^(1/3))
+        let mut compact_atoms = ext_atoms.clone();
+        for (idx, atom) in compact_atoms.iter_mut().enumerate() {
+            let x = ((idx % 4) as f32) * 4.5;
+            let y = (((idx / 4) % 4) as f32) * 4.5;
+            let z = ((idx / 16) as f32) * 4.5;
+            atom.ca = [x, y, z];
+        }
+        let lr_comp = compute_long_range_ca_contact_mask(
+            &compact_atoms,
+            &[],
+            PerResidue3dQuality::Unannotated,
+            12,
+            8.0,
+        );
+        assert_eq!(
+            classify_3d_globular_fold_authority(
+                &compact_atoms,
+                PerResidue3dQuality::Unannotated,
+                None,
+                &lr_comp
+            ),
+            GlobularFoldAuthority::GlobularCompact,
+            "Compact 80-aa tertiary fold must retain GlobularCompact authority"
+        );
+    }
 }

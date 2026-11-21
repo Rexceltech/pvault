@@ -67,13 +67,23 @@ fn test_isoelectric_buffer_crash_and_severity_ordering() {
 
 #[test]
 fn test_coiled_coil_heptad_core_mask_and_inter_domain_linker_audit() {
-    // GCN4-like coiled-coil heptad repeat: L (a) E K V (d) E E L (3x)
-    let cc_seq = parse_seq("LEKVEELLEKVEELLEKVEEL");
+    // Canonical 21-aa coiled-coil heptad repeat: I (a) E K L (d) E E K (3x)
+    let cc_seq = parse_seq("IEKLEEKIEKLEEKIEKLEEK");
     let mut mask = vec![false; cc_seq.len()];
     mark_coiled_coil_heptad_core_mask(&cc_seq, &mut mask);
-    assert!(mask[0], "Heptad a position (L1) must be masked");
-    assert!(mask[3], "Heptad d position (V4) must be masked");
+    assert!(mask[0], "Heptad a position (I1) must be masked");
+    assert!(mask[3], "Heptad d position (L4) must be masked");
     assert!(!mask[1], "Heptad b position (E2) must not be masked");
+
+    // Globular amphipathic helix (myoglobin-like) and monomeric SAH must NOT be false-masked
+    let glob_seq =
+        parse_seq("VLSEGEWQLVLHVWAKVEADVAGHGQDILIRLFKSHPETLEKFDRFKHLKTEAEMKASEDLKKHGVTVLTALGAILKK");
+    let mut glob_mask = vec![false; glob_seq.len()];
+    mark_coiled_coil_heptad_core_mask(&glob_seq, &mut glob_mask);
+    assert!(
+        !glob_mask.iter().any(|&b| b),
+        "Globular myoglobin helices must not be false-masked by Paircoil2/MTIDK"
+    );
 
     // Multi-domain construct with a 10-aa synthetic GGGGS + Furin R-A-K-R-S linker strained over 36 A
     let linker_seq = parse_seq("ACDEFGHIKLGGGGSRAKRSACDEFGHIKL");

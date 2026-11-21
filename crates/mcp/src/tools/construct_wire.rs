@@ -377,6 +377,8 @@ pub(super) struct McpChainViabilityWire {
     pub(super) cys_count: u16,
     pub(super) aliphatic_index: f32,
     pub(super) net_charge_ph74: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) protein_sol_score: Option<f32>,
     pub(super) status: ConstructPreFlightStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) liability_motifs: Vec<String>,
@@ -443,6 +445,7 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             cys_count: c.cys_count,
             aliphatic_index: c.aliphatic_index,
             net_charge_ph74: c.net_charge_ph74,
+            protein_sol_score: c.protein_sol_score,
             status: c.status,
             liability_motifs: c.liability_motifs,
             compartment_hints: c.compartment_hints,
@@ -1236,6 +1239,7 @@ mod tests {
             cys_count: 1,
             aliphatic_index: 65.0,
             net_charge_ph74: -6.0,
+            protein_sol_score: Some(0.512),
             status: ConstructPreFlightStatus::Warning,
             liability_motifs: Vec::new(),
             compartment_hints: Vec::new(),

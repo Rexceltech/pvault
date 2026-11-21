@@ -79,6 +79,7 @@ fn build_test_dag1_chain_dto_with_motifs(
         cys_count: bio.cys_count,
         aliphatic_index: bio.aliphatic_index,
         net_charge_ph74: bio.net_charge_ph74,
+        protein_sol_score: None,
         status: ConstructPreFlightStatus::Error,
         liability_motifs: motif_strings,
         compartment_hints: Vec::new(),
@@ -705,7 +706,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
         fx.full_hoisted.centroid_residues[29 + 12 + off] = aa;
     }
     let pi = std::f32::consts::PI;
-    let mut angles = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); fx.partial_seq.len()];
+    let mut angles = compact_globular_torsion_angles(fx.partial_seq.len());
     for ang in &mut angles[10..20] {
         *ang = (1.1, 0.4, pi);
     }
@@ -938,8 +939,7 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
     let tmp = tempfile::tempdir().expect("tempdir");
     let pv_reader = build_idr_refutation_pvault(&tmp, tm_ecto);
 
-    let helix_angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); residues.len()];
-    let rigid_atoms = synthesize_ideal_backbone(&residues, &helix_angles);
+    let rigid_atoms = synthesize_compact_globular_backbone(&residues);
     let mut rigid_frame =
         AnchoredTorsionFrame::from_cartesian(&residues, &rigid_atoms, None).expect("frame");
     rigid_frame.quality_q = vec![97u8; residues.len()];
@@ -985,7 +985,7 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
         );
     }
 
-    let mut dis_angles = helix_angles;
+    let mut dis_angles = compact_globular_torsion_angles(residues.len());
     for slot in &mut dis_angles[21..85] {
         *slot = (-120.0 * PI / 180.0, 140.0 * PI / 180.0, PI);
     }
@@ -1170,8 +1170,7 @@ fn build_rca1a_102_chain_p3d(
     use std::sync::Arc;
 
     let mut pw = StructureVaultWriter::new();
-    let wt_angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); wt_res.len()];
-    let wt_atoms = synthesize_ideal_backbone(wt_res, &wt_angles);
+    let wt_atoms = synthesize_compact_globular_backbone(wt_res);
     let mut wt_frame =
         AnchoredTorsionFrame::from_cartesian(wt_res, &wt_atoms, None).expect("wt frame");
     wt_frame.quality_q = vec![95u8; wt_res.len()];

@@ -34,57 +34,41 @@ struct LinkerSliceSpec {
     origin: LinkerOrigin,
 }
 
-#[inline]
-const fn is_coiled_coil_core_hydrophobic(r: Residue) -> bool {
-    matches!(
-        r,
-        Residue::I | Residue::L | Residue::V | Residue::M | Residue::F | Residue::Y
-    )
-}
-
-/// Identifies 1D Lupas/Harbury coiled-coil heptad repeat (`a-b-c-d-e-f-g`) windows (`>= 21 aa`)
-/// and marks hydrophobic `a` and `d` core register positions (`I, L, V, M, F, Y`) in `mask` as `true`
-/// so oligomerization interfaces are protected from `SAP-8Å` warnings and `PROSS`/`SERp` mutations (`RM-116`).
+/// Identifies 1D coiled-coil heptad repeat (`a-b-c-d-e-f-g`) windows using the exact published
+/// Lupas (1996) `MTIDK` dual-window (`28 aa` at $P \ge 0.50$ and `21 aa` at $P \ge 0.90$)
+/// weighted + unweighted Gaussian posterior and core-balance criterion, assigning each covered
+/// residue the register of its highest-scoring covering window and marking `a` and `d` core
+/// register positions in `mask` as `true` so oligomerization interfaces are protected from
+/// `SAP-8Å` warnings and `PROSS`/`SERp` mutations without false-masking globular amphipathic
+/// $\alpha$-helices (`RM-116`).
 pub fn mark_coiled_coil_heptad_core_mask(residues: &[Residue], mask: &mut [bool]) {
-    const WINDOW: usize = 21;
     let n = residues.len().min(mask.len());
-    if n < WINDOW {
+    if n < super::super::composition::COILED_COIL_SHORT_WINDOW {
         return;
     }
-    for start in 0..=(n - WINDOW) {
-        let win = &residues[start..(start + WINDOW)];
-        if win.contains(&Residue::P) {
+    let mut best_score = vec![i32::MIN; n];
+    let mut best_reg = vec![u8::MAX; n];
+    let mut stepper = super::super::composition::CoiledCoilDualWindowStepper::new();
+    for (idx, &res) in residues[..n].iter().enumerate() {
+        let Some(active) = stepper.step(res.as_u8()) else {
             continue;
-        }
-        let charged_cnt = win
-            .iter()
-            .filter(|&&r| matches!(r, Residue::K | Residue::R | Residue::E | Residue::D))
-            .count();
-        if charged_cnt < 5 {
-            continue;
-        }
-        let mut best_phase = None;
-        let mut best_ad_hydro = 0usize;
-        for phase in 0..7 {
-            let mut ad_hydro = 0usize;
-            for (offset, &res) in win.iter().enumerate() {
-                let reg = (offset + phase) % 7;
-                if (reg == 0 || reg == 3) && is_coiled_coil_core_hydrophobic(res) {
-                    ad_hydro += 1;
-                }
-            }
-            if ad_hydro >= 4 && ad_hydro > best_ad_hydro {
-                best_ad_hydro = ad_hydro;
-                best_phase = Some(phase);
+        };
+        let start = idx + 1 - active.win_len;
+        for pos in start..=idx {
+            if active.norm_q8 > best_score[pos] {
+                best_score[pos] = active.norm_q8;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "heptad register modulo 7 is strictly in 0..=6 <= u8::MAX"
+                )]
+                let reg = ((pos + active.phase) % 7) as u8;
+                best_reg[pos] = reg;
             }
         }
-        if let Some(phase) = best_phase {
-            for (offset, &res) in win.iter().enumerate() {
-                let reg = (offset + phase) % 7;
-                if (reg == 0 || reg == 3) && is_coiled_coil_core_hydrophobic(res) {
-                    mask[start + offset] = true;
-                }
-            }
+    }
+    for (m, &reg) in mask[..n].iter_mut().zip(&best_reg) {
+        if reg == 0 || reg == 3 {
+            *m = true;
         }
     }
 }

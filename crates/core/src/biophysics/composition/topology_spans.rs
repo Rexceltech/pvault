@@ -3,8 +3,9 @@
 
 use super::super::{KYTE_DOOLITTLE_TENTHS_32, Residue};
 use super::topology::{
-    COILED_COIL_28_THRESHOLD, COILED_COIL_WINDOW, LUPAS_MTIDK_PHASE_LUT, SEG_IDR_WINDOW,
-    SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10, visit_hessa_tm_spans_residues,
+    ActiveCoiledCoilWindow, COILED_COIL_SHORT_WINDOW, COILED_COIL_STUTTER_HYSTERESIS_Q8,
+    COILED_COIL_WINDOW, CoiledCoilDualWindowStepper, SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10,
+    SEG20_LOW_COMPLEXITY_SUM_Q10, visit_hessa_tm_spans_residues,
 };
 use crate::types::ConstructSpan1;
 use serde::{Deserialize, Serialize};
@@ -288,13 +289,9 @@ pub(super) fn append_tm_topology_spans(
     });
 }
 
-/// Sliding 28-residue heptad ring + Harbury oligomer/stutter tracker for `TopologySpanKind::CoiledCoil`.
+/// Sliding dual-window (`28 aa` / `21 aa`) heptad ring + Harbury oligomer/stutter tracker for `TopologySpanKind::CoiledCoil`.
 struct CoiledCoilSpanTracker {
-    ring: [u8; COILED_COIL_WINDOW],
-    ring_pos: usize,
-    pos_mod7: usize,
-    win_len: usize,
-    phase_sum: [i16; 7],
+    stepper: CoiledCoilDualWindowStepper,
     active_phase: usize,
     core_counts: CoiledCoilCoreCounts,
 }
@@ -302,11 +299,7 @@ struct CoiledCoilSpanTracker {
 impl CoiledCoilSpanTracker {
     const fn new() -> Self {
         Self {
-            ring: [0u8; COILED_COIL_WINDOW],
-            ring_pos: 0,
-            pos_mod7: 0,
-            win_len: 0,
-            phase_sum: [0i16; 7],
+            stepper: CoiledCoilDualWindowStepper::new(),
             active_phase: 0,
             core_counts: CoiledCoilCoreCounts {
                 iv_at_a: 0,
@@ -318,72 +311,36 @@ impl CoiledCoilSpanTracker {
         }
     }
 
-    #[inline]
-    fn step_residue(&mut self, r: Residue) {
-        let code = r.as_u8() & 0x1F;
-        let in_rot = &LUPAS_MTIDK_PHASE_LUT[usize::from(code)][self.pos_mod7];
-        if self.win_len < COILED_COIL_WINDOW {
-            self.ring[self.ring_pos] = code;
-            for (slot, &v) in self.phase_sum.iter_mut().zip(in_rot.iter()) {
-                *slot += i16::from(v);
-            }
-            self.ring_pos += 1;
-            self.win_len += 1;
-            if self.ring_pos == COILED_COIL_WINDOW {
-                self.ring_pos = 0;
-            }
-        } else {
-            let out_code = self.ring[self.ring_pos];
-            let out_rot = &LUPAS_MTIDK_PHASE_LUT[usize::from(out_code)][self.pos_mod7];
-            self.ring[self.ring_pos] = code;
-            for ((slot, &in_v), &out_v) in self
-                .phase_sum
-                .iter_mut()
-                .zip(in_rot.iter())
-                .zip(out_rot.iter())
-            {
-                *slot += i16::from(in_v) - i16::from(out_v);
-            }
-            self.ring_pos += 1;
-            if self.ring_pos == COILED_COIL_WINDOW {
-                self.ring_pos = 0;
-            }
-        }
-        self.pos_mod7 = if self.pos_mod7 == 6 {
-            0
-        } else {
-            self.pos_mod7 + 1
-        };
-    }
-
-    fn emit_if_active(
+    fn emit_active(
         &mut self,
         residues: &[Residue],
+        active: ActiveCoiledCoilWindow,
         window: ResidueSpan1Based,
         spans: &mut Vec<TopologySpanDto>,
     ) {
-        if self.win_len < COILED_COIL_WINDOW {
-            return;
-        }
-        let mut best_phase = 0usize;
-        let mut max_p = self.phase_sum[0];
-        for (p, &val) in self.phase_sum.iter().enumerate().skip(1) {
-            if val > max_p {
-                max_p = val;
-                best_phase = p;
-            }
-        }
-        if max_p < COILED_COIL_28_THRESHOLD {
-            return;
-        }
-        let score = f32::from(max_p);
+        let best_phase = active.phase;
+        let denom = if active.win_len == COILED_COIL_WINDOW {
+            40.0_f32
+        } else {
+            30.0_f32
+        };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "weighted_q8 in [3486, 20_000] is exact in IEEE-754 f32; exp(w / (denom*256)) is normalized Lupas geometric mean"
+        )]
+        let score = (((active.weighted_q8 as f32) / (denom * 256.0)).exp() * 100.0).round() / 100.0;
         if let Some(last) = spans
             .iter_mut()
             .rev()
             .find(|s| s.kind == TopologySpanKind::CoiledCoil)
             && window.start_pos <= last.span.end_1based().saturating_add(1)
         {
-            if best_phase != self.active_phase && max_p >= self.phase_sum[self.active_phase] + 16 {
+            if active.win_len == COILED_COIL_WINDOW
+                && best_phase != self.active_phase
+                && active.weighted_q8
+                    >= self.stepper.weighted_28_at_phase(self.active_phase)
+                        + COILED_COIL_STUTTER_HYSTERESIS_Q8
+            {
                 last.heptad_stutters = Some(last.heptad_stutters.unwrap_or(0).saturating_add(1));
                 self.active_phase = best_phase;
             }
@@ -434,16 +391,15 @@ pub(super) fn append_coiled_coil_topology_spans(
     spans: &mut Vec<TopologySpanDto>,
 ) {
     let seq_len = usize::from(seq_len_u16).min(residues.len());
-    if seq_len < COILED_COIL_WINDOW {
+    if seq_len < COILED_COIL_SHORT_WINDOW {
         return;
     }
     let mut tracker = CoiledCoilSpanTracker::new();
     for (idx, &r) in residues[..seq_len].iter().enumerate() {
-        tracker.step_residue(r);
-        if idx + 1 >= COILED_COIL_WINDOW {
+        if let Some(active) = tracker.stepper.step(r.as_u8()) {
             let window =
-                ResidueSpan1Based::new((idx + 2 - COILED_COIL_WINDOW) as u16, (idx + 1) as u16);
-            tracker.emit_if_active(residues, window, spans);
+                ResidueSpan1Based::new((idx + 2 - active.win_len) as u16, (idx + 1) as u16);
+            tracker.emit_active(residues, active, window, spans);
         }
     }
 }

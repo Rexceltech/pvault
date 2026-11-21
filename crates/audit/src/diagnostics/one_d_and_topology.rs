@@ -1260,7 +1260,92 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
         ));
     }
 
+    append_cytosolic_protein_sol_diagnostics(chain, intent, out);
     append_secreted_nglyc_diagnostics(chain, intent, nglyc_spans, out);
+}
+
+fn append_cytosolic_protein_sol_diagnostics(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    use pvault_core::biophysics::{
+        PROTEIN_SOL_LOW_THRESHOLD, PROTEIN_SOL_MIN_RESIDUES, PROTEIN_SOL_POP_AVG_SCALED,
+    };
+
+    let cat = ConstructDiagnosticCategory::BufferAndIsoelectric;
+    if intent != ConstructCompartmentIntent::Cytosolic {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            cat,
+            None,
+            "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED",
+            format!(
+                "Expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol (Hebditch et al., 2017) solubility prediction skipped.",
+                intent.as_str()
+            ),
+        ));
+        return;
+    }
+    let Some(score) = chain.protein_sol_score else {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            cat,
+            None,
+            "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED",
+            format!(
+                "Mature polypeptide length ({} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped.",
+                chain.cleavage_profile.mature_len
+            ),
+        ));
+        return;
+    };
+
+    if score < PROTEIN_SOL_LOW_THRESHOLD {
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Warning,
+                cat,
+                chain.cleavage_profile.mature_span,
+                "CYTOSOLIC_EXPRESSION_SOLUBILITY_LOW",
+                format!(
+                    "Low predicted E. coli cytosolic solubility: Protein-Sol scaled score = {score:.3} (< {PROTEIN_SOL_LOW_THRESHOLD:.2}; E. coli population average = {PROTEIN_SOL_POP_AVG_SCALED:.2})."
+                ),
+            )
+            .with_remediation(
+                "Fuse to an N-terminal solubility enhancer (His6-MBP, His6-SUMO, or His6-Trx) and express at 16–18 °C (or screen soluble orthologs).",
+            ),
+        );
+    } else if score < PROTEIN_SOL_POP_AVG_SCALED {
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Info,
+                cat,
+                chain.cleavage_profile.mature_span,
+                "CYTOSOLIC_EXPRESSION_SOLUBILITY_MODERATE",
+                format!(
+                    "Moderate predicted E. coli cytosolic solubility: Protein-Sol scaled score = {score:.3} ({PROTEIN_SOL_LOW_THRESHOLD:.2}..<{PROTEIN_SOL_POP_AVG_SCALED:.2}; E. coli population average = {PROTEIN_SOL_POP_AVG_SCALED:.2})."
+                ),
+            )
+            .with_remediation(
+                "Standard E. coli expression is viable; consider 18 °C induction or a cleavable His6-SUMO tag if inclusion bodies occur.",
+            ),
+        );
+    } else {
+        out.push(make_chain_pass_diagnostic(
+            chain,
+            cat,
+            chain.cleavage_profile.mature_span,
+            "CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS",
+            format!(
+                "Favorable predicted E. coli cytosolic solubility: Protein-Sol scaled score = {score:.3} (>= {PROTEIN_SOL_POP_AVG_SCALED:.2} E. coli population average)."
+            ),
+        ));
+    }
 }
 
 fn append_secreted_nglyc_diagnostics(

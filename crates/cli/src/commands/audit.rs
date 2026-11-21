@@ -457,6 +457,9 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
         }
     }
     append_chain_buffer_audit_text(out, "Buffer & Isoelectric", &ch.buffer_audit);
+    if let Some(psol) = ch.protein_sol_score {
+        let _ = writeln!(out, "  Protein-Sol (E. coli): {psol:.3} (pop avg 0.45)");
+    }
     if let Some(ref cropped_buf) = ch.cropped_buffer_audit {
         append_chain_buffer_audit_text(out, "Cropped Core Buffer", cropped_buf);
     }
@@ -477,25 +480,7 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
             .join(", ");
         let _ = writeln!(out, "  Excised Terminal Motifs: {motifs_str}");
     }
-    if !ch.recommended_variants.is_empty() {
-        let _ = writeln!(
-            out,
-            "  Synthesized Construct Variants ({}):",
-            ch.recommended_variants.len()
-        );
-        for v in &ch.recommended_variants {
-            let _ = writeln!(
-                out,
-                "    - {} ({}) [muts={}, dSAP={:+.2}, pI={:.2}, GRAVY={:+.2}]",
-                v.variant_id,
-                v.label,
-                v.mutation_count,
-                v.predicted_delta_sap_8a,
-                v.isoelectric_point,
-                v.gravy,
-            );
-        }
-    }
+    append_synthesized_variants_text(out, &ch.recommended_variants);
     if let Some(ref fit) = ch.construct_fitness {
         let effect = mutational_effect_label(fit.effect_class);
         let ref_clause = fit.reference_accession.as_deref().map_or_else(
@@ -537,6 +522,34 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     append_backup_orthologs_text(out, &ch.backup_orthologs);
     if let Some(ref rescue) = ch.construct_rescue {
         append_construct_rescue_text(out, rescue);
+    }
+}
+
+fn append_synthesized_variants_text(
+    out: &mut String,
+    variants: &[pvault_audit::SynthesizedConstructVariantDto],
+) {
+    use std::fmt::Write as _;
+
+    if variants.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  Synthesized Construct Variants ({}):",
+        variants.len()
+    );
+    for v in variants {
+        let _ = writeln!(
+            out,
+            "    - {} ({}) [muts={}, dSAP={:+.2}, pI={:.2}, GRAVY={:+.2}]",
+            v.variant_id,
+            v.label,
+            v.mutation_count,
+            v.predicted_delta_sap_8a,
+            v.isoelectric_point,
+            v.gravy,
+        );
     }
 }
 

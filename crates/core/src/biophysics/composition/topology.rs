@@ -35,12 +35,29 @@ pub const SP_SCAN_WINDOW: usize = 48;
 /// extending past `c + 3` (`<= 52`) without over-reading short `35..64` aa packed sequences.
 pub const SP_UNPACK_WINDOW: usize = 64;
 
-/// Canonical 28-residue (`4 × 7` heptad) sliding window width for Lupas `COILS` (`MTIDK`) coiled-coil detection.
+/// Canonical 28-residue (`4 × 7` heptad) primary sliding window width for Lupas `COILS` (`MTIDK`) coiled-coil detection.
 pub const COILED_COIL_WINDOW: usize = 28;
+/// Canonical 21-residue (`3 × 7` heptad) secondary sliding window width for short 3-heptad coiled coils (Lupas 1996).
+pub const COILED_COIL_SHORT_WINDOW: usize = 21;
 
-/// Scaled integer log-odds threshold (`240`) over a 28-residue (`4`-heptad) window for classifying
-/// a Lupas `COILS` (`MTIDK`) coiled-coil segment.
-pub const COILED_COIL_28_THRESHOLD: i16 = 240;
+/// Exact Lupas (1996) *Methods Enzymol.* 266:513–525 `MTIDK` 2.5x core-weighted Q8 log-sum threshold
+/// (`round(40 * 256 * ln(1.41791)) = 3576`) corresponding to Gaussian posterior $P = 0.50$ on a 28-residue window.
+pub const COILED_COIL_28_WEIGHTED_Q8_THRESHOLD: i32 = 3576;
+
+/// Exact Lupas (1996) `MTIDK` unweighted Q8 log-sum threshold (`round(28 * 256 * ln(1.36882)) = 2250`)
+/// corresponding to Gaussian posterior $P = 0.50$ on a 28-residue window.
+pub const COILED_COIL_28_UNWEIGHTED_Q8_THRESHOLD: i32 = 2250;
+
+/// Exact Lupas (1996) `MTIDK` 2.5x core-weighted Q8 log-sum threshold (`round(30 * 256 * ln(1.5744)) = 3486`)
+/// corresponding to high-specificity Gaussian posterior $P = 0.90$ on a 21-residue (`3`-heptad) window.
+pub const COILED_COIL_21_WEIGHTED_Q8_THRESHOLD: i32 = 3486;
+
+/// Exact Lupas (1996) `MTIDK` unweighted Q8 log-sum threshold (`round(21 * 256 * ln(1.4896)) = 2142`)
+/// corresponding to high-specificity Gaussian posterior $P = 0.90$ on a 21-residue (`3`-heptad) window.
+pub const COILED_COIL_21_UNWEIGHTED_Q8_THRESHOLD: i32 = 2142;
+
+/// Q8 heptad-stutter phase-switch hysteresis margin (`240` Q8 units $\approx +0.94$ log-odds over 40 weighted slots).
+pub const COILED_COIL_STUTTER_HYSTERESIS_Q8: i32 = 240;
 
 /// Canonical 20-residue sliding window width for Wootton-Federhen `SEG` low-complexity / IDR detection.
 pub const SEG_IDR_WINDOW: usize = 20;
@@ -1069,55 +1086,89 @@ pub fn count_tm_helices_19_packed_with_sp_hint(
 }
 
 // ---------------------------------------------------------------------------
-// Lupas COILS (MTIDK) 28-aa Coiled-Coil & Wootton-Federhen SEG20 IDR Kernels
+// Lupas (1996) MTIDK + Paircoil2 (McDonnell et al. 2006) Coiled-Coil & SEG20 Kernels
 // ---------------------------------------------------------------------------
 
-/// Scaled Lupas, Van Dyke & Stock (1991) / Lupas (1996) `2.5x` core-weighted `COILS` (`MTIDK`)
-/// heptad repeat log-odds matrix (`[a, b, c, d, e, f, g, 0]` per residue `0..32`, `256 bytes` = `4` cache lines,
-/// `INV-CC-LUPAS96-CORE-BALANCE-1`).
-pub const LUPAS_MTIDK_LOG_ODDS_32: [[i8; 8]; 32] = [
-    [-4, 6, 5, -2, 3, 6, 3, 0],             // A (0)
-    [-4, -12, -12, -4, -12, -12, -12, 0],   // C (1)
-    [-56, 7, 7, -56, 4, 7, 5, 0],           // D (2)
-    [-48, 10, 10, -48, 13, 9, 11, 0],       // E (3)
-    [6, -14, -14, 8, -14, -14, -14, 0],     // F (4)
-    [-56, -24, -24, -56, -24, -20, -24, 0], // G (5)
-    [-16, 3, 3, -16, 3, 3, 3, 0],           // H (6)
-    [32, -10, -12, 28, -10, -12, -10, 0],   // I (7)
-    [-42, 9, 9, -46, 12, 9, 11, 0],         // K (8)
-    [35, -6, -8, 42, -8, -8, -8, 0],        // L (9)
-    [22, -4, -6, 24, -4, -6, -6, 0],        // M (10)
-    [4, 5, 5, -20, 4, 6, 4, 0],             // N (11)
-    [-64, -40, -40, -64, -40, -40, -40, 0], // P (12)
-    [-28, 8, 8, -24, 11, 8, 10, 0],         // Q (13)
-    [-42, 8, 8, -46, 11, 8, 11, 0],         // R (14)
-    [-32, 3, 4, -32, 2, 4, 2, 0],           // S (15)
-    [-24, 2, 2, -24, 2, 3, 2, 0],           // T (16)
-    [22, -8, -10, 18, -10, -10, -10, 0],    // V (17)
-    [-10, -16, -16, -8, -16, -16, -16, 0],  // W (18)
-    [10, -12, -12, 12, -12, -10, -12, 0],   // Y (19)
-    [-16, -16, -16, -16, -16, -16, -16, 0], // B (20)
-    [-16, -16, -16, -16, -16, -16, -16, 0], // Z (21)
-    [-16, -16, -16, -16, -16, -16, -16, 0], // J (22)
-    [-16, -16, -16, -16, -16, -16, -16, 0], // U (23)
-    [-16, -16, -16, -16, -16, -16, -16, 0], // O (24)
-    [-16, -16, -16, -16, -16, -16, -16, 0], // X (25)
-    [-16, -16, -16, -16, -16, -16, -16, 0], // 26
-    [-16, -16, -16, -16, -16, -16, -16, 0], // 27
-    [-16, -16, -16, -16, -16, -16, -16, 0], // 28
-    [-16, -16, -16, -16, -16, -16, -16, 0], // 29
-    [-16, -16, -16, -16, -16, -16, -16, 0], // 30
-    [-16, -16, -16, -16, -16, -16, -16, 0], // 31
+/// Published Lupas (1996) *Methods Enzymol.* 266:513–525 `MTIDK` (`new.mat`) `2.5x` core-weighted
+/// Q8 log-propensity table (`round(256 * w * ln(max(M, 0.002)))`, `w = 2.5` at `a`/`d`, `1.0` at
+/// `b,c,e,f,g`, `[a, b, c, d, e, f, g, 0]` per 5-bit residue code `0..32`, `INV-CC-LUPAS96-CORE-BALANCE-1`).
+pub const LUPAS_MTIDK_WEIGHTED_Q8_32: [[i16; 8]; 32] = [
+    [159, 79, 19, 510, -183, 60, -26, 0],                // A (0)
+    [-55, -1591, -244, -525, -507, -215, -650, 0],       // C (1)
+    [-1720, 190, 128, -1090, -105, 117, 86, 0],          // D (2)
+    [-812, 310, 281, -152, 405, 258, 343, 0],            // E (3)
+    [-457, -663, -240, -287, -532, -643, -837, 0],       // F (4)
+    [-1585, -394, -215, -1407, -481, -257, -532, 0],     // G (5)
+    [-338, -112, -138, -110, -302, -126, -237, 0],       // H (6)
+    [562, -344, -272, -46, -233, -210, -318, 0],         // I (7)
+    [134, 201, 153, -315, 189, 134, 181, 0],             // K (8)
+    [703, -336, -257, 863, -172, -170, -148, 0],         // L (9)
+    [493, -129, -209, 234, -128, -200, -144, 0],         // M (10)
+    [133, 133, 197, -1040, 129, 227, 186, 0],            // N (11)
+    [-3534, -570, -1028, -3274, -1179, -1413, -1270, 0], // P (12)
+    [-747, 212, 217, -134, 244, 197, 243, 0],            // Q (13)
+    [9, 100, 146, -1390, 131, 178, 157, 0],              // R (14)
+    [-706, -73, -19, -549, -79, -57, -168, 0],           // S (15)
+    [-1040, -156, -111, -247, -26, -113, -55, 0],        // T (16)
+    [270, -188, -269, -77, -320, -269, -260, 0],         // V (17)
+    [-1740, -704, -700, -187, -1310, -554, -1093, 0],    // W (18)
+    [177, -704, -643, 270, -407, -547, -600, 0],         // Y (19)
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // B (20)
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // Z (21)
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // J (22)
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // U (23)
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // O (24)
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // X (25)
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // 26
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // 27
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // 28
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // 29
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // 30
+    [-444, -177, -177, -444, -177, -177, -177, 0],       // 31
 ];
 
-/// Pre-rotated 7-phase lookup table `LUPAS_MTIDK_PHASE_LUT[code][pos_mod7][phase]` (`1,792 bytes`),
-/// exploiting $28 \equiv 0 \pmod 7$ so both entering (`i`) and leaving (`i - 28`) residues share
-/// `pos_mod7 = i % 7` and update all 7 heptad phases with zero runtime modulo arithmetic.
-pub(super) const LUPAS_MTIDK_PHASE_LUT: [[[i8; 8]; 7]; 32] = {
-    let mut table = [[[0i8; 8]; 7]; 32];
+/// Published Lupas (1996) `MTIDK` unweighted Q8 log-propensity table (`round(256 * ln(max(M, 0.002)))`,
+/// `[a, b, c, d, e, f, g, 0]` per 5-bit residue code `0..32`).
+pub const LUPAS_MTIDK_UNWEIGHTED_Q8_32: [[i16; 8]; 32] = [
+    [64, 79, 19, 204, -183, 60, -26, 0],                 // A (0)
+    [-22, -1591, -244, -210, -507, -215, -650, 0],       // C (1)
+    [-688, 190, 128, -436, -105, 117, 86, 0],            // D (2)
+    [-325, 310, 281, -61, 405, 258, 343, 0],             // E (3)
+    [-183, -663, -240, -115, -532, -643, -837, 0],       // F (4)
+    [-634, -394, -215, -563, -481, -257, -532, 0],       // G (5)
+    [-135, -112, -138, -44, -302, -126, -237, 0],        // H (6)
+    [225, -344, -272, -18, -233, -210, -318, 0],         // I (7)
+    [54, 201, 153, -126, 189, 134, 181, 0],              // K (8)
+    [281, -336, -257, 345, -172, -170, -148, 0],         // L (9)
+    [197, -129, -209, 94, -128, -200, -144, 0],          // M (10)
+    [53, 133, 197, -416, 129, 227, 186, 0],              // N (11)
+    [-1413, -570, -1028, -1310, -1179, -1413, -1270, 0], // P (12)
+    [-299, 212, 217, -54, 244, 197, 243, 0],             // Q (13)
+    [4, 100, 146, -556, 131, 178, 157, 0],               // R (14)
+    [-282, -73, -19, -220, -79, -57, -168, 0],           // S (15)
+    [-416, -156, -111, -99, -26, -113, -55, 0],          // T (16)
+    [108, -188, -269, -31, -320, -269, -260, 0],         // V (17)
+    [-696, -704, -700, -75, -1310, -554, -1093, 0],      // W (18)
+    [71, -704, -643, 108, -407, -547, -600, 0],          // Y (19)
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // B (20)
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // Z (21)
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // J (22)
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // U (23)
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // O (24)
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // X (25)
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // 26
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // 27
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // 28
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // 29
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // 30
+    [-177, -177, -177, -177, -177, -177, -177, 0],       // 31
+];
+
+const fn build_phase_lut_i16(base_table: &[[i16; 8]; 32]) -> [[[i16; 8]; 7]; 32] {
+    let mut table = [[[0i16; 8]; 7]; 32];
     let mut c = 0usize;
     while c < 32 {
-        let base = LUPAS_MTIDK_LOG_ODDS_32[c];
+        let base = base_table[c];
         let mut r = 0usize;
         while r < 7 {
             let mut f = 0usize;
@@ -1131,17 +1182,234 @@ pub(super) const LUPAS_MTIDK_PHASE_LUT: [[[i8; 8]; 7]; 32] = {
         c += 1;
     }
     table
+}
+
+/// Pre-rotated 7-phase lookup table `LUPAS_MTIDK_WEIGHTED_PHASE_LUT[code][pos_mod7][phase]` (`3,584 bytes`),
+/// exploiting $28 \equiv 0 \pmod 7$ so both entering (`i`) and leaving (`i - 28`) residues share
+/// `pos_mod7 = i % 7` and update all 7 heptad phases with zero runtime modulo arithmetic.
+pub(super) const LUPAS_MTIDK_WEIGHTED_PHASE_LUT: [[[i16; 8]; 7]; 32] =
+    build_phase_lut_i16(&LUPAS_MTIDK_WEIGHTED_Q8_32);
+
+/// Pre-rotated 7-phase lookup table `LUPAS_MTIDK_UNWEIGHTED_PHASE_LUT[code][pos_mod7][phase]` (`3,584 bytes`).
+pub(super) const LUPAS_MTIDK_UNWEIGHTED_PHASE_LUT: [[[i16; 8]; 7]; 32] =
+    build_phase_lut_i16(&LUPAS_MTIDK_UNWEIGHTED_Q8_32);
+
+/// 5-bit residue code bitmask for canonical hydrophobic coiled-coil core residues `{F, I, L, M, V, Y}`.
+pub(super) const CC_CORE_HYDRO_MASK: u32 =
+    (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 19);
+
+#[inline]
+pub(super) const fn is_cc_core_hydro_code(code: u8) -> u8 {
+    let idx = code & 0x1F;
+    if idx < 20 && ((CC_CORE_HYDRO_MASK >> idx) & 1) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Pre-rotated 7-phase lookup table `CC_AD_PHASE_MASK[pos_mod7]` (`[u8; 7]`) where entry `phase`
+/// is `1` iff `(pos_mod7 + phase) % 7` is an `a` (`0`) or `d` (`3`) core heptad position.
+pub(super) const CC_AD_PHASE_MASK: [[u8; 7]; 7] = {
+    let mut lut = [[0u8; 7]; 7];
+    let mut r = 0usize;
+    while r < 7 {
+        let mut phase = 0usize;
+        while phase < 7 {
+            let reg = (r + phase) % 7;
+            if reg == 0 || reg == 3 {
+                lut[r][phase] = 1;
+            }
+            phase += 1;
+        }
+        r += 1;
+    }
+    lut
 };
 
+/// Shared dual-window (`28 aa` at $P \ge 0.50$ and `21 aa` at $P \ge 0.90$) Lupas (1996) `MTIDK`
+/// sliding-window accumulator in $O(L)$ with zero heap allocations and zero inner-loop division.
 #[derive(Copy, Clone)]
-struct CoiledCoilRingState {
+pub(in crate::biophysics) struct CoiledCoilDualWindowStepper {
     ring: [u8; COILED_COIL_WINDOW],
     ring_pos: usize,
     pos_mod7: usize,
-    win_len: u8,
+    seen: usize,
+    pro_28: u8,
+    pro_21: u8,
+    w28: [i32; 7],
+    u28: [i32; 7],
+    h28: [u8; 7],
+    w21: [i32; 7],
+    u21: [i32; 7],
+    h21: [u8; 7],
+}
+
+/// Winning coiled-coil window activation at the current residue position.
+#[derive(Copy, Clone, Debug)]
+pub(in crate::biophysics) struct ActiveCoiledCoilWindow {
+    /// Window length (`28` or `21`).
+    pub(in crate::biophysics) win_len: usize,
+    /// Global phase `0..7` such that position `i` has register `(i + phase) % 7`.
+    pub(in crate::biophysics) phase: usize,
+    /// Raw weighted Q8 sum for the winning window (`w28` or `w21`).
+    pub(in crate::biophysics) weighted_q8: i32,
+    /// Length-normalized Q8 score (`w28 * 3 / 4` vs `w21`, both over `30` weighted slots) for comparing `w28` vs `w21`.
+    pub(in crate::biophysics) norm_q8: i32,
+}
+
+impl CoiledCoilDualWindowStepper {
+    #[inline]
+    pub(in crate::biophysics) const fn new() -> Self {
+        Self {
+            ring: [0u8; COILED_COIL_WINDOW],
+            ring_pos: 0,
+            pos_mod7: 0,
+            seen: 0,
+            pro_28: 0,
+            pro_21: 0,
+            w28: [0i32; 7],
+            u28: [0i32; 7],
+            h28: [0u8; 7],
+            w21: [0i32; 7],
+            u21: [0i32; 7],
+            h21: [0u8; 7],
+        }
+    }
+
+    #[inline]
+    pub(in crate::biophysics) fn weighted_28_at_phase(&self, phase: usize) -> i32 {
+        self.w28[phase]
+    }
+
+    #[inline]
+    pub(in crate::biophysics) fn step(&mut self, code: u8) -> Option<ActiveCoiledCoilWindow> {
+        let in_code = code & 0x1F;
+        let in_idx = usize::from(in_code);
+        let r = self.pos_mod7;
+        let w_in = &LUPAS_MTIDK_WEIGHTED_PHASE_LUT[in_idx][r];
+        let u_in = &LUPAS_MTIDK_UNWEIGHTED_PHASE_LUT[in_idx][r];
+        let h_in = is_cc_core_hydro_code(in_code);
+        let ad_mask = &CC_AD_PHASE_MASK[r];
+
+        if self.seen >= COILED_COIL_WINDOW {
+            let out28 = self.ring[self.ring_pos];
+            let out28_idx = usize::from(out28);
+            let w_out28 = &LUPAS_MTIDK_WEIGHTED_PHASE_LUT[out28_idx][r];
+            let u_out28 = &LUPAS_MTIDK_UNWEIGHTED_PHASE_LUT[out28_idx][r];
+            let h_out28 = is_cc_core_hydro_code(out28);
+            self.pro_28 = self.pro_28 + u8::from(in_code == 12) - u8::from(out28 == 12);
+            for p in 0..7 {
+                self.w28[p] += i32::from(w_in[p]) - i32::from(w_out28[p]);
+                self.u28[p] += i32::from(u_in[p]) - i32::from(u_out28[p]);
+                if ad_mask[p] != 0 {
+                    self.h28[p] = self.h28[p] + h_in - h_out28;
+                }
+            }
+        } else {
+            self.pro_28 += u8::from(in_code == 12);
+            for p in 0..7 {
+                self.w28[p] += i32::from(w_in[p]);
+                self.u28[p] += i32::from(u_in[p]);
+                if ad_mask[p] != 0 {
+                    self.h28[p] += h_in;
+                }
+            }
+        }
+
+        if self.seen >= COILED_COIL_SHORT_WINDOW {
+            let pos21 = if self.ring_pos + 7 >= COILED_COIL_WINDOW {
+                self.ring_pos + 7 - COILED_COIL_WINDOW
+            } else {
+                self.ring_pos + 7
+            };
+            let out21 = self.ring[pos21];
+            let out21_idx = usize::from(out21);
+            let w_out21 = &LUPAS_MTIDK_WEIGHTED_PHASE_LUT[out21_idx][r];
+            let u_out21 = &LUPAS_MTIDK_UNWEIGHTED_PHASE_LUT[out21_idx][r];
+            let h_out21 = is_cc_core_hydro_code(out21);
+            self.pro_21 = self.pro_21 + u8::from(in_code == 12) - u8::from(out21 == 12);
+            for p in 0..7 {
+                self.w21[p] += i32::from(w_in[p]) - i32::from(w_out21[p]);
+                self.u21[p] += i32::from(u_in[p]) - i32::from(u_out21[p]);
+                if ad_mask[p] != 0 {
+                    self.h21[p] = self.h21[p] + h_in - h_out21;
+                }
+            }
+        } else {
+            self.pro_21 += u8::from(in_code == 12);
+            for p in 0..7 {
+                self.w21[p] += i32::from(w_in[p]);
+                self.u21[p] += i32::from(u_in[p]);
+                if ad_mask[p] != 0 {
+                    self.h21[p] += h_in;
+                }
+            }
+        }
+
+        self.ring[self.ring_pos] = in_code;
+        self.ring_pos += 1;
+        if self.ring_pos == COILED_COIL_WINDOW {
+            self.ring_pos = 0;
+        }
+        self.pos_mod7 = if r == 6 { 0 } else { r + 1 };
+        self.seen += 1;
+
+        self.active_window()
+    }
+
+    #[inline]
+    fn active_window(&self) -> Option<ActiveCoiledCoilWindow> {
+        let mut best: Option<ActiveCoiledCoilWindow> = None;
+        if self.seen >= COILED_COIL_WINDOW && self.pro_28 == 0 {
+            for p in 0..7 {
+                let w = self.w28[p];
+                let u = self.u28[p];
+                if w >= COILED_COIL_28_WEIGHTED_Q8_THRESHOLD
+                    && u >= COILED_COIL_28_UNWEIGHTED_Q8_THRESHOLD
+                    && w > u
+                    && self.h28[p] >= 3
+                {
+                    let norm_q8 = (w * 3) / 4;
+                    if best.is_none_or(|b| norm_q8 > b.norm_q8) {
+                        best = Some(ActiveCoiledCoilWindow {
+                            win_len: COILED_COIL_WINDOW,
+                            phase: p,
+                            weighted_q8: w,
+                            norm_q8,
+                        });
+                    }
+                }
+            }
+        }
+        if self.seen >= COILED_COIL_SHORT_WINDOW && self.pro_21 == 0 {
+            for p in 0..7 {
+                let w = self.w21[p];
+                let u = self.u21[p];
+                if w >= COILED_COIL_21_WEIGHTED_Q8_THRESHOLD
+                    && u >= COILED_COIL_21_UNWEIGHTED_Q8_THRESHOLD
+                    && w > u
+                    && self.h21[p] >= 3
+                    && best.is_none_or(|b| w > b.norm_q8)
+                {
+                    best = Some(ActiveCoiledCoilWindow {
+                        win_len: COILED_COIL_SHORT_WINDOW,
+                        phase: p,
+                        weighted_q8: w,
+                        norm_q8: w,
+                    });
+                }
+            }
+        }
+        best
+    }
+}
+
+#[derive(Copy, Clone)]
+struct CoiledCoilRingState {
+    stepper: CoiledCoilDualWindowStepper,
     seq_pos: usize,
     last_end_pos: usize,
-    phase_sum: [i16; 7],
     count: u8,
 }
 
@@ -1149,89 +1417,34 @@ impl CoiledCoilRingState {
     #[inline]
     const fn new() -> Self {
         Self {
-            ring: [0u8; COILED_COIL_WINDOW],
-            ring_pos: 0,
-            pos_mod7: 0,
-            win_len: 0,
+            stepper: CoiledCoilDualWindowStepper::new(),
             seq_pos: 0,
             last_end_pos: 0,
-            phase_sum: [0i16; 7],
             count: 0,
         }
     }
 
     #[inline]
-    const fn has_active_heptad(&self) -> bool {
-        self.phase_sum[0] >= COILED_COIL_28_THRESHOLD
-            || self.phase_sum[1] >= COILED_COIL_28_THRESHOLD
-            || self.phase_sum[2] >= COILED_COIL_28_THRESHOLD
-            || self.phase_sum[3] >= COILED_COIL_28_THRESHOLD
-            || self.phase_sum[4] >= COILED_COIL_28_THRESHOLD
-            || self.phase_sum[5] >= COILED_COIL_28_THRESHOLD
-            || self.phase_sum[6] >= COILED_COIL_28_THRESHOLD
-    }
-
-    #[inline]
-    fn record_coiled_coil_window(&mut self) {
-        let win_end = self.seq_pos + 1;
-        let win_start = win_end + 1 - COILED_COIL_WINDOW;
-        if self.last_end_pos == 0 || win_start > self.last_end_pos + 1 {
-            self.count = self.count.saturating_add(1);
-        }
-        self.last_end_pos = win_end;
-    }
-
-    #[inline]
     fn step(&mut self, code: u8) {
-        let in_idx = usize::from(code & 0x1F);
-        let r = self.pos_mod7;
-        self.pos_mod7 = if r == 6 { 0 } else { r + 1 };
-        let in_rot = &LUPAS_MTIDK_PHASE_LUT[in_idx][r];
-
-        if usize::from(self.win_len) < COILED_COIL_WINDOW {
-            self.ring[self.ring_pos] = code & 0x1F;
-            for (sum_slot, &in_v) in self.phase_sum.iter_mut().zip(in_rot.iter()) {
-                *sum_slot += i16::from(in_v);
+        if let Some(active) = self.stepper.step(code) {
+            let win_end = self.seq_pos + 1;
+            let win_start = win_end + 1 - active.win_len;
+            if self.last_end_pos == 0 || win_start > self.last_end_pos + 1 {
+                self.count = self.count.saturating_add(1);
             }
-            self.ring_pos += 1;
-            self.win_len += 1;
-            if usize::from(self.win_len) == COILED_COIL_WINDOW {
-                self.ring_pos = 0;
-                if self.has_active_heptad() {
-                    self.record_coiled_coil_window();
-                }
-            }
-        } else {
-            let out_idx = usize::from(self.ring[self.ring_pos]);
-            let out_rot = &LUPAS_MTIDK_PHASE_LUT[out_idx][r];
-            self.ring[self.ring_pos] = code & 0x1F;
-            for ((sum_slot, &in_v), &out_v) in self
-                .phase_sum
-                .iter_mut()
-                .zip(in_rot.iter())
-                .zip(out_rot.iter())
-            {
-                *sum_slot += i16::from(in_v) - i16::from(out_v);
-            }
-            self.ring_pos += 1;
-            if self.ring_pos == COILED_COIL_WINDOW {
-                self.ring_pos = 0;
-            }
-            if self.has_active_heptad() {
-                self.record_coiled_coil_window();
-            }
+            self.last_end_pos = win_end;
         }
         self.seq_pos += 1;
     }
 }
 
-/// Counts greedy non-overlapping 28-residue (`4`-heptad) Lupas `COILS` (`MTIDK`) coiled-coil
-/// segments across `residues` in $O(L)$ with zero heap allocations and zero floating-point ops
-/// (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
+/// Counts greedy non-overlapping Lupas (1996) `MTIDK` dual-window (`28 aa` $P \ge 0.50$ and
+/// `21 aa` $P \ge 0.90$) coiled-coil segments across `residues` in $O(L)$ with zero heap
+/// allocations and zero floating-point ops (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
 #[inline]
 #[must_use]
 pub fn count_coiled_coils_28(residues: &[Residue]) -> u8 {
-    if residues.len() < COILED_COIL_WINDOW {
+    if residues.len() < COILED_COIL_SHORT_WINDOW {
         return 0;
     }
     let mut state = CoiledCoilRingState::new();
@@ -1241,12 +1454,13 @@ pub fn count_coiled_coils_28(residues: &[Residue]) -> u8 {
     state.count
 }
 
-/// Counts greedy non-overlapping 28-residue (`4`-heptad) Lupas `COILS` (`MTIDK`) coiled-coil
-/// segments directly from a 5-bit packed `.pvpack` sequence slice in $O(L)$ with zero heap allocations.
+/// Counts greedy non-overlapping 28-residue (`4`-heptad) Lupas (1996) `MTIDK` + Paircoil2
+/// coiled-coil segments directly from a 5-bit packed `.pvpack` sequence slice in $O(L)$ with zero
+/// heap allocations.
 #[inline]
 #[must_use]
 pub fn count_coiled_coils_28_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
-    if seq_len < COILED_COIL_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+    if seq_len < COILED_COIL_SHORT_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
         return 0;
     }
     let mut state = CoiledCoilRingState::new();

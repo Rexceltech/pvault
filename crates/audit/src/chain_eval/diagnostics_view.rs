@@ -19,11 +19,12 @@ use crate::variants::{VariantSynthesisContext, synthesize_variant_panel_with_con
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
     ConstructDiagnosticSeverity, ConstructPreFlightStatus, IsoelectricBufferAuditDto,
-    MembraneNTermTopology, SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto,
-    TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
-    evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys,
+    MembraneNTermTopology, PROTEIN_SOL_MIN_RESIDUES, SignalPeptideOverride,
+    SignalPeptideProvenance, SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanDto,
+    TopologySpanKind, evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys,
     evaluate_isoelectric_buffer_audit_with_masked_cys,
     evaluate_target_core_boundary_caps_with_reference_and_sp, predict_membrane_n_term_topology,
+    protein_sol_scaled_solubility,
 };
 use pvault_core::epistasis::HoistedClusterEpistasisTable;
 use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
@@ -49,6 +50,35 @@ struct ChainEvoFinalizeMeta<'a> {
     liability_motifs: &'a [StructuredLiabilityMotif],
 }
 
+/// Computes the Hebditch et al. (2017) `Protein-Sol` cytosolic *E. coli* solubility score
+/// (`0.0..=1.0`, rounded to 3 decimal places) strictly under `ConstructCompartmentIntent::Cytosolic`
+/// when the mature polypeptide slice has `>= PROTEIN_SOL_MIN_RESIDUES` (`20`) residues (`INV-6`).
+#[inline]
+fn compute_cytosolic_protein_sol_for_mature_slice(
+    residues: &[Residue],
+    mature_span: Option<ConstructSpan1>,
+    mature_len: u16,
+    intent: ConstructCompartmentIntent,
+) -> Option<f32> {
+    if intent != ConstructCompartmentIntent::Cytosolic {
+        return None;
+    }
+    let slice = match mature_span {
+        None => &[][..],
+        Some(_) if mature_len == 0 => &[][..],
+        Some(ms) => {
+            let s0 = usize::from(ms.start_1based() - 1).min(residues.len());
+            let e0 = usize::from(ms.end_1based()).min(residues.len()).max(s0);
+            residues.get(s0..e0).unwrap_or(&[])
+        }
+    };
+    if slice.len() < PROTEIN_SOL_MIN_RESIDUES {
+        return None;
+    }
+    let raw = protein_sol_scaled_solubility(slice);
+    Some((raw * 1000.0).round() / 1000.0)
+}
+
 pub(super) fn assemble_and_finalize_chain_viability(
     parts: ChainViabilityBuildParts<'_>,
     nglyc_spans: &[ConstructSpan1],
@@ -63,6 +93,12 @@ pub(super) fn assemble_and_finalize_chain_viability(
         .iter()
         .map(|m| m.display.clone())
         .collect();
+    let protein_sol_score = compute_cytosolic_protein_sol_for_mature_slice(
+        &chain.residues,
+        parts.cleavage_profile.mature_span,
+        parts.cleavage_profile.mature_len,
+        input.query.intent,
+    );
     let mut dto = ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -85,6 +121,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         cys_count: bio.cys_count,
         aliphatic_index: bio.aliphatic_index,
         net_charge_ph74: parts.cleavage_profile.expressed_charge_ph74,
+        protein_sol_score,
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: liability_motif_strings,
         compartment_hints: annotations.compartment_hints,
@@ -543,11 +580,18 @@ fn build_cropped_core_chain_diagnostics(
         .collect();
     let cropped_motifs =
         filter_liability_motifs_to_bounds(evo_meta.liability_motifs, cropped_core_bounds);
+    let cropped_protein_sol = compute_cytosolic_protein_sol_for_mature_slice(
+        raw_residues,
+        cropped_cp.mature_span,
+        cropped_cp.mature_len,
+        query.intent,
+    );
     let cropped_view = build_cropped_chain_viability_view(
         chain_dto,
         CroppedChainViewArgs {
             len: cropped_slice.len(),
             bio: &cropped_bio,
+            protein_sol_score: cropped_protein_sol,
             cleavage: cropped_cp,
             buffer: cropped_buf,
             boundary_cap: cropped_cap,
@@ -627,6 +671,7 @@ pub(crate) fn filter_liability_motifs_to_bounds(
 struct CroppedChainViewArgs<'a> {
     len: usize,
     bio: &'a BiophysicsSummaryDto,
+    protein_sol_score: Option<f32>,
     cleavage: CleavageMatureProfileDto,
     buffer: IsoelectricBufferAuditDto,
     boundary_cap: TerminalBoundaryCapAuditDto,
@@ -641,6 +686,7 @@ fn build_cropped_chain_viability_view(
     let CroppedChainViewArgs {
         len: cropped_len,
         bio: cropped_bio,
+        protein_sol_score: cropped_protein_sol,
         cleavage: cropped_cp,
         buffer: cropped_buf,
         boundary_cap: cropped_cap,
@@ -701,6 +747,7 @@ fn build_cropped_chain_viability_view(
     view.cys_count = cropped_bio.cys_count;
     view.aliphatic_index = cropped_bio.aliphatic_index;
     view.net_charge_ph74 = cropped_cp.expressed_charge_ph74;
+    view.protein_sol_score = cropped_protein_sol;
     view.liability_motifs = cropped_motifs.iter().map(|m| m.display.clone()).collect();
     view.cleavage_profile = cropped_cp;
     view.buffer_audit = cropped_buf;

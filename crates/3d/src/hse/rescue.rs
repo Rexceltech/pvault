@@ -9,7 +9,8 @@ use super::dto::{
     ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
     SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto, compute_experimental_bfactor_z_scores,
 };
-use super::exposure::{is_helical_or_sheet_core_canonical, is_peptide_window_contiguous};
+use super::exposure::is_peptide_window_contiguous;
+use crate::dssp::compute_dssp_secondary_structure_with_gaps;
 use crate::nerf::BackboneResidueAtoms;
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
 use pvault_core::types::{PolymerGapRun, Residue, canonicalize_polymer_gap_runs};
@@ -342,9 +343,10 @@ pub fn detect_serp_crystallization_patches_with_gaps(
         }
         PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
     };
-    let core_mask: Vec<bool> = (0..n)
-        .map(|idx| is_helical_or_sheet_core_canonical(&atoms[..n], idx, gap_runs))
-        .collect();
+    let wt_residues: Vec<Residue> = priors[..n].iter().map(|p| p.wt_residue).collect();
+    let dssp =
+        compute_dssp_secondary_structure_with_gaps(&atoms[..n], Some(&wt_residues), gap_runs);
+    let core_mask: Vec<bool> = (0..n).map(|idx| dssp.is_core(idx)).collect();
     let eval_inp = SerpEvalInputs {
         atoms: &atoms[..n],
         gap_runs,

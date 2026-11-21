@@ -77,6 +77,7 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
         cys_count: bio.cys_count,
         aliphatic_index: bio.aliphatic_index,
         net_charge_ph74: bio.net_charge_ph74,
+        protein_sol_score: None,
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
@@ -1035,4 +1036,90 @@ fn test_short_peptide_skips_homology_on_large_unfiltered_vault_preserving_1d_and
             .any(|d| d.code == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED")
     );
     Ok(())
+}
+
+#[test]
+fn test_protein_sol_cytosolic_intent_gating_short_skip_and_two_slice_reconciliation() {
+    use pvault_core::biophysics::protein_sol_scaled_solubility;
+
+    // 1. Short (< 20 aa) Cytosolic peptide -> protein_sol_score: None + SKIPPED
+    let short_seq: Vec<Residue> = b"MKTAYIAKQRQISFV"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let short_ch = make_minimal_chain_dto(&short_seq);
+    let short_diags = build_test_chain_diagnostics(
+        &short_ch,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    assert!(
+        short_diags.iter().any(|d| {
+            d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped
+        }),
+        "Short (<20 aa) Cytosolic chain must emit CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED: {short_diags:?}"
+    );
+
+    // 2. Non-Cytosolic intents (Secreted, Membrane) -> SKIPPED even when >= 20 aa
+    let soluble_seq: Vec<Residue> = b"DEKDEKDEKVAEKDEKVAEKDEKVAEDEKVAEKDEK"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let mut sol_ch = make_minimal_chain_dto(&soluble_seq);
+    sol_ch.protein_sol_score = None;
+    for intent in [
+        ConstructCompartmentIntent::Secreted,
+        ConstructCompartmentIntent::Membrane,
+    ] {
+        let diags = build_test_chain_diagnostics(&sol_ch, intent, false, &[], &[]);
+        assert!(
+            diags.iter().any(|d| {
+                d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
+                    && d.severity == ConstructDiagnosticSeverity::Skipped
+            }),
+            "Non-Cytosolic intent {intent:?} must skip Protein-Sol: {diags:?}"
+        );
+    }
+
+    // 3. Cytosolic >= 20 aa: high solubility emits PASS, low solubility emits Warning cleanly decoupled from ISOELECTRIC_CRASH_PH74
+    sol_ch.protein_sol_score = Some(protein_sol_scaled_solubility(&soluble_seq));
+    let pass_diags = build_test_chain_diagnostics(
+        &sol_ch,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    assert!(
+        pass_diags.iter().any(|d| {
+            d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS"
+                && d.severity == ConstructDiagnosticSeverity::Pass
+        }),
+        "High Protein-Sol (>= 0.45) must emit PASS: {pass_diags:?}"
+    );
+
+    let insol_str = "FWYLHRACGNQSTMIWFLHD".repeat(20);
+    let insol_seq: Vec<Residue> = insol_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let mut insol_ch = make_minimal_chain_dto(&insol_seq);
+    insol_ch.protein_sol_score = Some(protein_sol_scaled_solubility(&insol_seq));
+    let low_diags = build_test_chain_diagnostics(
+        &insol_ch,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    assert!(
+        low_diags.iter().any(|d| {
+            d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_LOW"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+        }),
+        "Low Protein-Sol (< 0.35) must emit Warning: {low_diags:?}"
+    );
 }

@@ -369,9 +369,70 @@ fn is_span_refuted_in_3d(
         .any(|&(rid, [rs, re])| rid == motif_id && rs <= start_pos && end_pos <= re)
 }
 
+/// Returns `true` iff a secreted Furin/PCSK cleavage span (`R-x-[KR]-R|X`) has its modeled
+/// scissile-bond residues (`P1` and `P1'`) confirmed inside rigid Kabsch–Sander DSSP secondary
+/// structure (`Helix | Sheet`), suppressing buried non-loop false positives while preserving
+/// unmodeled and coil/turn sites (`INV-2`).
+fn is_furin_cleavage_locked_in_dssp_core(
+    ctx: &ContextualMotifContext<'_>,
+    span: ConstructSpan1,
+    dssp_states: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
+) -> bool {
+    let Some(atoms) = ctx.atoms0 else {
+        return false;
+    };
+    let residues = ctx.construct_slice.residues();
+    let seq_len = residues.len();
+    let s0 = usize::from(span.start_1based().saturating_sub(1));
+    let span_len = usize::from(span.len_u16());
+    let p1_q0 = if span_len >= 4 {
+        s0 + 3
+    } else {
+        usize::from(span.end_1based().saturating_sub(1))
+    };
+    if p1_q0 >= seq_len {
+        return false;
+    }
+    let map_q_to_a = |q0: usize| -> Option<usize> {
+        if let Some(proj) = ctx.projection {
+            proj.construct_to_atom.get(q0).copied().flatten()
+        } else {
+            (atoms.len() == seq_len).then_some(q0)
+        }
+    };
+    let Some(a1) = map_q_to_a(p1_q0) else {
+        return false;
+    };
+    let a2_opt = if p1_q0 + 1 < seq_len {
+        let Some(a2) = map_q_to_a(p1_q0 + 1) else {
+            return false;
+        };
+        Some(a2)
+    } else {
+        None
+    };
+
+    let states = dssp_states.get_or_insert_with(|| {
+        let res_opt = (atoms.len() == seq_len && ctx.projection.is_none()).then_some(residues);
+        pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps(atoms, res_opt, ctx.gap_runs)
+            .states
+    });
+    let is_core = |a_idx: usize| {
+        matches!(
+            states.get(a_idx).copied(),
+            Some(
+                pvault_core::types::SecondaryStructure::Helix
+                    | pvault_core::types::SecondaryStructure::Sheet
+            )
+        )
+    };
+    is_core(a1) && a2_opt.is_none_or(is_core)
+}
+
 fn append_curated_liability_motifs(
     ctx: &ContextualMotifContext<'_>,
     active_metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
+    dssp_states: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
 ) {
     let purely_cytosolic = ctx.intent == ConstructCompartmentIntent::Cytosolic
@@ -394,9 +455,14 @@ fn append_curated_liability_motifs(
         {
             continue;
         }
-        let chosen_span = hit.spans.iter().find(|sp| {
+        let chosen_span = hit.spans.iter().find(|&&sp| {
             if let Some(core) = ctx.target_core_bounds
                 && (sp.start_1based() < core.start_1based() || sp.end_1based() > core.end_1based())
+            {
+                return false;
+            }
+            if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::FurinDibasic
+                && is_furin_cleavage_locked_in_dssp_core(ctx, sp, dssp_states)
             {
                 return false;
             }
@@ -436,11 +502,13 @@ pub(crate) fn partition_chain_motifs(
         ctx.mature_span,
     );
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
+    let mut dssp_states: Option<Vec<pvault_core::types::SecondaryStructure>> = None;
 
     for m in matched_motifs {
         collect_matched_catalog_motif(
             m,
             ctx,
+            &mut dssp_states,
             &mut ploop_spans,
             &mut liability_motifs,
             &mut cofactors,
@@ -477,7 +545,12 @@ pub(crate) fn partition_chain_motifs(
         }
     }
 
-    append_curated_liability_motifs(ctx, &active_metal_spans, &mut liability_motifs);
+    append_curated_liability_motifs(
+        ctx,
+        &active_metal_spans,
+        &mut dssp_states,
+        &mut liability_motifs,
+    );
     append_sea_autoproteolysis_if_eligible(ctx, &ploop_spans, &mut liability_motifs);
     PartitionedChainMotifs {
         liability_motifs,
@@ -489,6 +562,7 @@ pub(crate) fn partition_chain_motifs(
 fn collect_matched_catalog_motif(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
     ctx: &ContextualMotifContext<'_>,
+    dssp_states: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
     ploop_spans: &mut Vec<[u16; 2]>,
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
     cofactors: &mut Vec<CofactorAnnotationDto>,
@@ -506,17 +580,26 @@ fn collect_matched_catalog_motif(
         if m.id == "furin_dibasic" && ctx.intent != ConstructCompartmentIntent::Secreted {
             return;
         }
-        let first_core_span = if let Some(core) = ctx.target_core_bounds
-            && !m.spans.is_empty()
-        {
-            let Some(sp) = m.spans.iter().find(|sp| {
-                sp.start_1based() >= core.start_1based() && sp.end_1based() <= core.end_1based()
+        let first_core_span = if m.spans.is_empty() {
+            None
+        } else {
+            let Some(&sp) = m.spans.iter().find(|&&sp| {
+                let in_core = ctx.target_core_bounds.is_none_or(|core| {
+                    sp.start_1based() >= core.start_1based() && sp.end_1based() <= core.end_1based()
+                });
+                if !in_core {
+                    return false;
+                }
+                if m.id == "furin_dibasic"
+                    && is_furin_cleavage_locked_in_dssp_core(ctx, sp, dssp_states)
+                {
+                    return false;
+                }
+                true
             }) else {
                 return;
             };
-            Some(*sp)
-        } else {
-            m.spans.first().copied()
+            Some(sp)
         };
         let handle_tag = m.handle.strip_prefix('@').unwrap_or(m.handle.as_str());
         liability_motifs.push(StructuredLiabilityMotif::from_parts(
@@ -690,5 +773,75 @@ mod tests {
         );
         assert_eq!(cyto_cofactors.len(), 1);
         assert_eq!(cyto_cofactors[0].provenance, CofactorProvenance::Geometry3d);
+    }
+
+    #[test]
+    fn test_furin_dibasic_dssp_loop_gate_suppresses_helix_and_preserves_coil_and_unmodeled() {
+        use core::f32::consts::PI;
+
+        fn make_ctx<'a>(
+            poly: PolypeptideSlice<'a>,
+            atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
+        ) -> ContextualMotifContext<'a> {
+            ContextualMotifContext {
+                construct_slice: poly,
+                intent: ConstructCompartmentIntent::Secreted,
+                has_signal_peptide: false,
+                sp_cleavage_pos: None,
+                tm_helices: 0,
+                target_core_bounds: None,
+                mature_span: None,
+                topology_spans: &[],
+                atoms0,
+                gap_runs: &[],
+                projection: None,
+                states_3di: None,
+                refuted_3d_metal_spans: &[],
+                verified_3d_hx3h_spans: &[],
+                metal_coordinated_residues: &[],
+            }
+        }
+
+        // 16-aa sequence with R-A-K-R-S at positions 7..=11 (scissile bond R10|S11)
+        let seq: Vec<Residue> = b"AAAAAARAKRSAAAAA"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+            .collect();
+        let poly = PolypeptideSlice::full_length(&seq);
+
+        // 1. Unmodeled (no 3D atoms) -> Furin warning preserved
+        let unmodeled = partition_chain_motifs(&[], &make_ctx(poly, None));
+        assert!(
+            unmodeled
+                .liability_motifs
+                .iter()
+                .any(|m| m.display.contains("@furin_dibasic")),
+            "Unmodeled secreted Furin site must remain active"
+        );
+
+        // 2. Ideal alpha-helix across the entire 16-aa chain -> R10|S11 locked in DSSP Helix -> suppressed
+        let helix_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+        let helix_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &helix_angles);
+        let helical = partition_chain_motifs(&[], &make_ctx(poly, Some(&helix_atoms)));
+        assert!(
+            !helical
+                .liability_motifs
+                .iter()
+                .any(|m| m.display.contains("@furin_dibasic")),
+            "Furin site buried inside rigid DSSP alpha-helix must be suppressed: {:?}",
+            helical.liability_motifs
+        );
+
+        // 3. Extended coil/loop (no partner strand, no helix H-bonds) -> Furin warning preserved
+        let loop_angles = vec![(-75.0 * PI / 180.0, 145.0 * PI / 180.0, PI); seq.len()];
+        let loop_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq, &loop_angles);
+        let coiled = partition_chain_motifs(&[], &make_ctx(poly, Some(&loop_atoms)));
+        assert!(
+            coiled
+                .liability_motifs
+                .iter()
+                .any(|m| m.display.contains("@furin_dibasic")),
+            "Furin site in exposed DSSP coil/loop must remain active"
+        );
     }
 }

@@ -349,6 +349,7 @@ fn build_nucleotide_short_circuit_chain_dto(
         cys_count: 0,
         aliphatic_index: 0.0,
         net_charge_ph74: 0.0,
+        protein_sol_score: None,
         status: ConstructPreFlightStatus::Error,
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),

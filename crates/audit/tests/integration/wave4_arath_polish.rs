@@ -143,6 +143,101 @@ fn build_min_pvtax(dir: &Path) {
     TaxPvtaxBuilder::build_to_file(&src, &dir.join("tax.pvtax"), "2026_03").expect("pvtax");
 }
 
+fn compact_hairpin_turn_angles() -> [(f32, f32, f32); 3] {
+    use std::sync::OnceLock;
+    static TURN: OnceLock<[(f32, f32, f32); 3]> = OnceLock::new();
+    *TURN.get_or_init(|| {
+        let probe = vec![Residue::A; 53];
+        let base = (-60.0_f32.to_radians(), -45.0_f32.to_radians(), PI);
+        let grid = [-120.0_f32, -90.0, -60.0, 0.0, 60.0, 90.0, 120.0];
+        let mut best_turn = [base; 3];
+        let mut best_contacts = 0usize;
+        for &phi1 in &grid {
+            for &psi1 in &grid {
+                for &phi2 in &grid {
+                    for &psi2 in &grid {
+                        let mut angles = vec![base; probe.len()];
+                        angles[25] = (phi1.to_radians(), psi1.to_radians(), PI);
+                        angles[26] = (phi2.to_radians(), psi2.to_radians(), PI);
+                        angles[27] = (phi1.to_radians(), (-psi2).to_radians(), PI);
+                        let cand = synthesize_ideal_backbone(&probe, &angles);
+                        let mut min_d2 = f32::INFINITY;
+                        let mut contacts = 0usize;
+                        for i in 2..24 {
+                            for j in 29..51 {
+                                let d = dist3(cand[i].ca, cand[j].ca);
+                                min_d2 = min_d2.min(d * d);
+                                if d <= 8.0 {
+                                    contacts += 1;
+                                }
+                            }
+                        }
+                        if min_d2 >= 14.0 && contacts > best_contacts {
+                            best_contacts = contacts;
+                            best_turn = [angles[25], angles[26], angles[27]];
+                            if best_contacts >= 28 {
+                                return best_turn;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best_turn
+    })
+}
+
+fn fill_compact_globular_span(angles: &mut [(f32, f32, f32)], start: usize, end: usize) {
+    let end = end.min(angles.len());
+    if end <= start {
+        return;
+    }
+    let helix = (-58.0_f32.to_radians(), -47.0_f32.to_radians(), PI);
+    for a in &mut angles[start..end] {
+        *a = helix;
+    }
+    let span_len = end - start;
+    if span_len < 30 {
+        return;
+    }
+    let turn = compact_hairpin_turn_angles();
+    let stride = if span_len < 50 { span_len / 2 } else { 22 };
+    let mut pos = start + stride;
+    while pos + 8 < end {
+        angles[pos] = turn[0];
+        angles[pos + 1] = turn[1];
+        angles[pos + 2] = turn[2];
+        pos += stride + 3;
+    }
+}
+
+fn compact_angles_outside_ext_ranges(
+    len: usize,
+    ext_ranges: &[(usize, usize)],
+) -> Vec<(f32, f32, f32)> {
+    let ext = (-135.0_f32.to_radians(), 135.0_f32.to_radians(), PI);
+    let mut is_ext = vec![false; len];
+    for &(lo, hi) in ext_ranges {
+        let s = lo.min(len);
+        let e = hi.min(len);
+        is_ext[s..e].fill(true);
+    }
+    let mut angles = vec![ext; len];
+    let mut i = 0usize;
+    while i < len {
+        if is_ext[i] {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < len && !is_ext[i] {
+            i += 1;
+        }
+        fill_compact_globular_span(&mut angles, s, i);
+    }
+    angles
+}
+
 /// Synthesizes a covalently continuous Engh & Huber backbone whose N-knuckle (`n_knuckle_1based`)
 /// and C-knuckle (`c_knuckle_1based`) form an apo-relaxed antiparallel hairpin (`7.0 Å <= min d(Cb, Cb) <= 10.8 Å`)
 /// without collapsing into a tight holo (`<= 4.8 Å` centroid) clique, while flanking tails stay solvent-exposed.
@@ -151,7 +246,11 @@ fn synthesize_apo_znf_backbone(
     n_knuckle_1based: &[u16],
     c_knuckle_1based: &[u16],
 ) -> Vec<BackboneResidueAtoms> {
-    let base_angles = vec![(-135.0 * PI / 180.0, 135.0 * PI / 180.0, PI); res.len()];
+    let n_lo = usize::from(n_knuckle_1based[0]).saturating_sub(4).min(75);
+    let mut base_angles = vec![(-135.0 * PI / 180.0, 135.0 * PI / 180.0, PI); res.len()];
+    // Fold an N-terminal globular domain so the unannotated scaffold satisfies GlobularCompact
+    // while keeping non-ZnF cysteines (e.g. C87, C194) and the apo-relaxed ZnF knuckle exposed.
+    fill_compact_globular_span(&mut base_angles, 0, n_lo);
     let n_mid = usize::from(n_knuckle_1based[n_knuckle_1based.len() - 1]) - 1;
     let c_mid = usize::from(c_knuckle_1based[0]) - 1;
     let turn_center = usize::midpoint(n_mid, c_mid);
@@ -287,7 +386,7 @@ fn build_wave4_arath_6chain_service(dir: &Path) -> VaultService<LocalMmapStorage
         ("Q38997/1-512", "Q38997", KIN10_SEQ),
     ] {
         let res = parse_aa(seq_str);
-        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res.len()];
+        let angles = compact_angles_outside_ext_ranges(res.len(), &[]);
         let atoms = synthesize_ideal_backbone(&res, &angles);
         push_p3d_chain(&mut p3d_writer, acc, Some(sec), res, &atoms);
     }
@@ -764,7 +863,8 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
 
     // Synthesize DAG1 backbone with authentic beta-dystroglycan Cys669-Cys713 disulfide bridge (`d_CA = 5.5 Å, d_CB = 3.85 Å`)
     let dag1_res = parse_aa(DAG1_HUMAN_SEQ);
-    let angles = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); dag1_res.len()];
+    let angles =
+        compact_angles_outside_ext_ranges(dag1_res.len(), &[(313, 485), (778, dag1_res.len())]);
     let mut dag1_atoms = synthesize_ideal_backbone(&dag1_res, &angles);
     let c669 = dag1_atoms[668];
     dag1_atoms[712] = BackboneResidueAtoms {
@@ -865,7 +965,7 @@ fn push_afdb_low_plddt_chain(
     low_ranges: &[(usize, usize)],
 ) {
     let res = parse_aa(seq_str);
-    let angles = vec![(-135.0 * PI / 180.0, 135.0 * PI / 180.0, PI); res.len()];
+    let angles = compact_angles_outside_ext_ranges(res.len(), low_ranges);
     let atoms = synthesize_ideal_backbone(&res, &angles);
     let span = CanonicalSpan0::from_raw(0, u16::try_from(res.len()).unwrap()).unwrap();
     let mut frame0 = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).unwrap();

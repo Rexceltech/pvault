@@ -2,15 +2,17 @@
 //! for `pvault_core::biophysics::composition`.
 
 use crate::biophysics::composition::{
-    AaComposition, COILED_COIL_28_THRESHOLD, COILED_COIL_WINDOW, CoiledCoilOligomerState,
+    AaComposition, COILED_COIL_21_UNWEIGHTED_Q8_THRESHOLD, COILED_COIL_21_WEIGHTED_Q8_THRESHOLD,
+    COILED_COIL_28_UNWEIGHTED_Q8_THRESHOLD, COILED_COIL_28_WEIGHTED_Q8_THRESHOLD,
+    COILED_COIL_STUTTER_HYSTERESIS_Q8, COILED_COIL_WINDOW, CoiledCoilOligomerState,
     ConstructTopologyMetrics, CoreAnchorKind, DEFAULT_TERMINAL_WINDOW_LEN,
     HESSA_TM_COOP_THRESHOLD_MCAL, HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN,
-    IsoelectricRiskTier, LUPAS_MTIDK_LOG_ODDS_32, MAX_TERMINAL_WINDOW_LEN,
-    MIN_SIGNAL_PEPTIDE_SEQ_LEN, MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, ProtectedCoreAnchor,
-    SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10, SP_SCAN_WINDOW,
-    SP_UNPACK_WINDOW, SignalPeptideProvenance, SolubleCoreCropDto, TerminalBiophysMetrics,
-    TerminalMetricKind, TerminusKind, TopologySpanDto, TopologySpanKind,
-    compute_hydropathy_window_19_profile, compute_soluble_core_crop,
+    IsoelectricRiskTier, LUPAS_MTIDK_UNWEIGHTED_Q8_32, LUPAS_MTIDK_WEIGHTED_Q8_32,
+    MAX_TERMINAL_WINDOW_LEN, MIN_SIGNAL_PEPTIDE_SEQ_LEN, MIN_TERMINAL_WINDOW_LEN,
+    PackedSubwindowSlice, ProtectedCoreAnchor, SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10,
+    SEG20_LOW_COMPLEXITY_SUM_Q10, SP_SCAN_WINDOW, SP_UNPACK_WINDOW, SignalPeptideProvenance,
+    SolubleCoreCropDto, TerminalBiophysMetrics, TerminalMetricKind, TerminusKind, TopologySpanDto,
+    TopologySpanKind, compute_hydropathy_window_19_profile, compute_soluble_core_crop,
     compute_soluble_core_crop_ignoring_tm, compute_soluble_core_crop_with_anchors,
     count_coiled_coils_28, count_coiled_coils_28_packed, count_tm_helices_19,
     count_tm_helices_19_packed_with_termini, eval_construct_topology_packed_with_termini,
@@ -50,7 +52,26 @@ fn test_three_surface_reexport_parity() {
         crate::MIN_SIGNAL_PEPTIDE_SEQ_LEN
     );
     assert_eq!(COILED_COIL_WINDOW, crate::COILED_COIL_WINDOW);
-    assert_eq!(COILED_COIL_28_THRESHOLD, crate::COILED_COIL_28_THRESHOLD);
+    assert_eq!(
+        COILED_COIL_28_WEIGHTED_Q8_THRESHOLD,
+        crate::COILED_COIL_28_WEIGHTED_Q8_THRESHOLD
+    );
+    assert_eq!(
+        COILED_COIL_28_UNWEIGHTED_Q8_THRESHOLD,
+        crate::COILED_COIL_28_UNWEIGHTED_Q8_THRESHOLD
+    );
+    assert_eq!(
+        COILED_COIL_21_WEIGHTED_Q8_THRESHOLD,
+        crate::COILED_COIL_21_WEIGHTED_Q8_THRESHOLD
+    );
+    assert_eq!(
+        COILED_COIL_21_UNWEIGHTED_Q8_THRESHOLD,
+        crate::COILED_COIL_21_UNWEIGHTED_Q8_THRESHOLD
+    );
+    assert_eq!(
+        COILED_COIL_STUTTER_HYSTERESIS_Q8,
+        crate::COILED_COIL_STUTTER_HYSTERESIS_Q8
+    );
     assert_eq!(SEG_IDR_WINDOW, crate::SEG_IDR_WINDOW);
     assert_eq!(
         SEG20_LOW_COMPLEXITY_SUM_Q10,
@@ -59,8 +80,17 @@ fn test_three_surface_reexport_parity() {
     assert_eq!(SP_SCAN_WINDOW, 48);
     assert_eq!(SP_UNPACK_WINDOW, 64);
     assert_eq!(core::mem::size_of::<Option<SignalPeptideProvenance>>(), 1);
-    assert_eq!(LUPAS_MTIDK_LOG_ODDS_32[9][3], 42);
+    assert_eq!(LUPAS_MTIDK_WEIGHTED_Q8_32[9][3], 863);
+    assert_eq!(LUPAS_MTIDK_UNWEIGHTED_Q8_32[9][3], 345);
     assert_eq!(SEG20_ENTROPY_DELTA_Q10[1], 2048);
+
+    // Extreme negative-penalty sequences (all-Pro, all-Trp, all-Cys) must never overflow i32 accumulators
+    for ch in ['P', 'W', 'C', 'F'] {
+        let extreme = parse_seq(&ch.to_string().repeat(40));
+        let packed_ext = pack_residues_5bit(&extreme);
+        assert_eq!(count_coiled_coils_28(&extreme), 0);
+        assert_eq!(count_coiled_coils_28_packed(&packed_ext, extreme.len()), 0);
+    }
 
     let seq = parse_seq("ACDEFGHIKLMNPQRSTVWY");
     let comp_a = AaComposition::from_residues(&seq);

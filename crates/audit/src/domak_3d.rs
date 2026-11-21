@@ -7,30 +7,31 @@
 //! mapped via [`AtomConstructProjection`].
 
 use super::projection::AtomConstructProjection;
+use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::nerf::{BackboneResidueAtoms, dist_sq};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
-use pvault_3d::{
-    PerResidue3dQuality, compute_experimental_bfactor_z_scores, is_helical_or_sheet_core_with_gaps,
+use pvault_3d::{PerResidue3dQuality, compute_experimental_bfactor_z_scores};
+use pvault_core::types::{
+    ConstructPos1, PolymerGapRun, Residue, SecondaryStructure, canonicalize_polymer_gap_runs,
 };
-use pvault_core::types::{ConstructPos1, PolymerGapRun, canonicalize_polymer_gap_runs};
 use pvault_query::service::discovery::PrecomputedCluster3d;
 
 /// Cohesive zero-copy input bundle for [`segment_domains_domak_3d`].
 #[derive(Copy, Clone)]
 pub struct Domak3dInput<'a> {
     pub atoms: &'a [BackboneResidueAtoms],
+    pub residues: Option<&'a [Residue]>,
     pub quality: PerResidue3dQuality<'a>,
     pub gap_runs: &'a [PolymerGapRun],
     pub atom_to_construct: &'a [Option<usize>],
     pub construct_len: usize,
 }
 
-const MIN_DOMAK_MAPPED_ATOMS: usize = 220;
-const MIN_DOMAK_GLOBULE_ATOMS: usize = 80;
+const MIN_DOMAK_MAPPED_ATOMS: usize = 100;
+const MIN_DOMAK_GLOBULE_ATOMS: usize = 40;
 const DOMAK_CA_CUTOFF_A: f32 = 8.0;
 const DOMAK_MIN_SEQ_SEP: usize = 5;
-const DOMAK_MAX_INTER_CONTACTS: u32 = 8;
-const DOMAK_MIN_SPLIT_SCORE: f64 = 25.0;
+const DOMAK_MIN_SPLIT_SCORE: f64 = 50.0;
 const DOMAK_NEAR_PEAK_FRAC: f64 = 0.98;
 const DOMAK_CORE_MIN_COORD_8A: u16 = 6;
 const MIN_LINKER_CONNECTOR_AA: u16 = 4;
@@ -40,7 +41,17 @@ const MAX_LINKER_CONNECTOR_AA: u16 = 60;
 struct MappedGlobularAtom {
     ca: [f32; 3],
     construct_pos1: ConstructPos1,
-    is_ss_core_candidate: bool,
+    ss: SecondaryStructure,
+}
+
+impl MappedGlobularAtom {
+    #[inline]
+    const fn is_ss_core(self) -> bool {
+        matches!(
+            self.ss,
+            SecondaryStructure::Helix | SecondaryStructure::Sheet
+        )
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -50,7 +61,8 @@ struct CandidateDomakCut {
 }
 
 /// Segments a construct into $\ge 2$ ordered 1-based domain spans (`[start_1based, end_1based]`)
-/// via contiguous-plateau DOMAK $C_\alpha$ contact profiling (`Siddiqui & Barton, 1995`).
+/// via contiguous-plateau DOMAK $C_\alpha$ contact profiling (`Siddiqui & Barton, 1995`) with
+/// Kabsch–Sander DSSP secondary-structure element non-splitting.
 /// Returns `Vec::new()` (abstaining cleanly) whenever `< 2` domains qualify.
 #[must_use]
 pub fn segment_domains_domak_3d(input: &Domak3dInput<'_>) -> Vec<[u16; 2]> {
@@ -63,7 +75,7 @@ pub fn segment_domains_domak_3d(input: &Domak3dInput<'_>) -> Vec<[u16; 2]> {
     if contact_pairs.is_empty() {
         return Vec::new();
     }
-    let cuts = select_recursive_domak_cuts(n, &contact_pairs);
+    let cuts = select_recursive_domak_cuts(&mapped, &contact_pairs);
     if cuts.is_empty() {
         return Vec::new();
     }
@@ -79,8 +91,11 @@ pub(super) fn segment_construct_domains_domak_3d(
     proj: &AtomConstructProjection,
     construct_len: usize,
 ) -> Vec<[u16; 2]> {
+    let active_res = p3d_ctx.active_3d_residues();
+    let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
     segment_domains_domak_3d(&Domak3dInput {
         atoms: &p3d_ctx.atoms0,
+        residues,
         quality: p3d_ctx.quality_track(),
         gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
         atom_to_construct: &proj.atom_to_construct,
@@ -104,6 +119,7 @@ fn collect_mapped_globular_atoms(input: &Domak3dInput<'_>) -> Vec<MappedGlobular
     };
     let canon_gaps = canonicalize_polymer_gap_runs(input.gap_runs, n_atoms);
     let gaps = canon_gaps.as_ref();
+    let dssp = compute_dssp_secondary_structure_with_gaps(atoms, input.residues, gaps);
 
     let mut out = Vec::with_capacity(n_atoms);
     let mut prev_c1 = 0u16;
@@ -126,11 +142,15 @@ fn collect_mapped_globular_atoms(input: &Domak3dInput<'_>) -> Vec<MappedGlobular
             continue;
         }
         prev_c1 = c1.get();
-        let is_ss_core_candidate = is_helical_or_sheet_core_with_gaps(atoms, a_idx, gaps);
+        let ss = dssp
+            .states
+            .get(a_idx)
+            .copied()
+            .unwrap_or(SecondaryStructure::Loop);
         out.push(MappedGlobularAtom {
             ca: atom.ca,
             construct_pos1: c1,
-            is_ss_core_candidate,
+            ss,
         });
     }
     out
@@ -195,9 +215,22 @@ fn compute_domak_contact_pairs_and_coord(
     (coord_8a, contact_pairs)
 }
 
+#[inline]
+fn cut_slices_contiguous_dssp_sse(mapped: &[MappedGlobularAtom], cut_abs: usize) -> bool {
+    if cut_abs == 0 || cut_abs >= mapped.len() {
+        return false;
+    }
+    let left = mapped[cut_abs - 1];
+    let right = mapped[cut_abs];
+    right.construct_pos1.get() == left.construct_pos1.get().saturating_add(1)
+        && left.is_ss_core()
+        && left.ss == right.ss
+}
+
 fn find_best_domak_split_in_range(
     lo: usize,
     hi: usize,
+    mapped: &[MappedGlobularAtom],
     contact_pairs: &[(usize, usize)],
 ) -> Option<usize> {
     let sub_len = hi.saturating_sub(lo);
@@ -241,7 +274,7 @@ fn find_best_domak_split_in_range(
         let s_k = (f64::from(n_aa) * f64::from(n_bb)) / (eff_ab * eff_ab);
         scores[k] = s_k;
         n_ab_vec[k] = n_ab;
-        valid[k] = n_ab <= DOMAK_MAX_INTER_CONTACTS && s_k >= DOMAK_MIN_SPLIT_SCORE;
+        valid[k] = !cut_slices_contiguous_dssp_sse(mapped, lo + k) && s_k >= DOMAK_MIN_SPLIT_SCORE;
     }
 
     let mut best_cand: Option<CandidateDomakCut> = None;
@@ -271,14 +304,18 @@ fn find_best_domak_split_in_range(
     best_cand.map(|c| lo + c.cut_idx)
 }
 
-fn select_recursive_domak_cuts(n: usize, contact_pairs: &[(usize, usize)]) -> Vec<usize> {
+fn select_recursive_domak_cuts(
+    mapped: &[MappedGlobularAtom],
+    contact_pairs: &[(usize, usize)],
+) -> Vec<usize> {
+    let n = mapped.len();
     if n < 2 * MIN_DOMAK_GLOBULE_ATOMS {
         return Vec::new();
     }
     let mut cuts = Vec::new();
     let mut stack = vec![(0usize, n)];
     while let Some((lo, hi)) = stack.pop() {
-        if let Some(cut_abs) = find_best_domak_split_in_range(lo, hi, contact_pairs) {
+        if let Some(cut_abs) = find_best_domak_split_in_range(lo, hi, mapped, contact_pairs) {
             cuts.push(cut_abs);
             stack.push((lo, cut_abs));
             stack.push((cut_abs, hi));
@@ -354,7 +391,7 @@ fn project_domak_cuts_to_construct_domains(
         return Vec::new();
     };
     let is_core_anchor: Vec<bool> = (0..n)
-        .map(|idx| mapped[idx].is_ss_core_candidate && coord_8a[idx] >= DOMAK_CORE_MIN_COORD_8A)
+        .map(|idx| mapped[idx].is_ss_core() && coord_8a[idx] >= DOMAK_CORE_MIN_COORD_8A)
         .collect();
 
     // Resolve valid projected connector boundaries `(left_domain_end_1b, right_domain_start_1b)` per cut.
@@ -423,24 +460,28 @@ fn project_domak_cuts_to_construct_domains(
 mod tests {
     use super::*;
 
-    fn mk_atom(ca: [f32; 3], pos1: u16) -> MappedGlobularAtom {
+    fn mk_atom(ca: [f32; 3], pos1: u16, ss: SecondaryStructure) -> MappedGlobularAtom {
         MappedGlobularAtom {
             ca,
             construct_pos1: ConstructPos1::new(pos1).expect("pos1 > 0"),
-            is_ss_core_candidate: true,
+            ss,
         }
+    }
+
+    fn mk_loop_chain(n: usize) -> Vec<MappedGlobularAtom> {
+        (0..n)
+            .map(|i| {
+                mk_atom(
+                    [0.0, 0.0, 0.0],
+                    u16::try_from(i + 1).expect("fits u16"),
+                    SecondaryStructure::Loop,
+                )
+            })
+            .collect()
     }
 
     #[test]
     fn test_domak_binary_recursive_splits_three_globules_with_bridging_contacts() {
-        // Construct 3 globules of 90 atoms each (total 270):
-        // - G1 (0..90), G2 (90..180), G3 (180..270)
-        // - Each globule has dense internal contacts (250+ pairs)
-        // - G1-G3 has 6 bridging contacts, G2-G3 has 6 bridging contacts, G1-G2 has 0 contacts:
-        //   At root, cut at k=180 sees n_ab = 6 + 6 = 12 > DOMAK_MAX_INTER_CONTACTS (8), so a
-        //   single-pass scanner misses k=180! Binary recursive DOMAK splits k=90 (n_ab=6 <= 8)
-        //   first, then recurses on [90..270) where G1 is excluded and n_ab(180)=6 <= 8, finding
-        //   both cuts [90, 180].
         let mut pairs = Vec::new();
         for base in [0usize, 90, 180] {
             for i in base..(base + 90) {
@@ -453,19 +494,63 @@ mod tests {
             pairs.push((10 + k, 200 + k)); // G1-G3: 6 contacts
             pairs.push((110 + k, 220 + k)); // G2-G3: 6 contacts
         }
-        let cuts = select_recursive_domak_cuts(270, &pairs);
+        let mapped = mk_loop_chain(270);
+        let cuts = select_recursive_domak_cuts(&mapped, &pairs);
         assert_eq!(cuts, vec![90, 180]);
     }
 
     #[test]
+    fn test_domak_touching_two_domain_with_18_inter_contacts_and_shorter_chain() {
+        // Two touching 70-aa globules (total 140 aa >= MIN_DOMAK_MAPPED_ATOMS = 100)
+        // with 18 inter-domain contacts (E_AB = 18 > legacy cap 8): SV > 50.0 splits cleanly at 70!
+        let mut pairs = Vec::new();
+        for base in [0usize, 70] {
+            for i in base..(base + 70) {
+                for j in (i + 5)..(base + 70).min(i + 15) {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        for k in 0..18 {
+            pairs.push((20 + k, 80 + k));
+        }
+        let mapped = mk_loop_chain(140);
+        let cuts = select_recursive_domak_cuts(&mapped, &pairs);
+        assert_eq!(cuts, vec![70]);
+    }
+
+    #[test]
+    fn test_domak_prohibits_cutting_inside_contiguous_dssp_helix() {
+        let mut pairs = Vec::new();
+        for base in [0usize, 60] {
+            for i in base..(base + 60) {
+                for j in (i + 5)..(base + 60).min(i + 12) {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        // Mark the entire chain as one continuous DSSP alpha-helix -> every cut slices Helix-Helix!
+        let mapped: Vec<MappedGlobularAtom> = (0..120)
+            .map(|i| {
+                mk_atom(
+                    [0.0, 0.0, 0.0],
+                    u16::try_from(i + 1).expect("fits u16"),
+                    SecondaryStructure::Helix,
+                )
+            })
+            .collect();
+        assert!(
+            select_recursive_domak_cuts(&mapped, &pairs).is_empty(),
+            "DOMAK must never slice through a contiguous DSSP alpha-helix"
+        );
+    }
+
+    #[test]
     fn test_domak_contact_seq_sep_uses_construct_pos1_over_filtered_indices() {
-        // Two mapped atoms adjacent in `mapped` (i=0, j=1, so j - i == 1 < 5)
-        // whose construct_pos1 are 10 and 16 (sep = 6 >= DOMAK_MIN_SEQ_SEP = 5)
-        // MUST be counted as a non-local DOMAK contact, whereas pos1=10 and pos1=13 (sep=3) must not.
         let mapped = [
-            mk_atom([0.0, 0.0, 0.0], 10),
-            mk_atom([2.0, 0.0, 0.0], 13),
-            mk_atom([4.0, 0.0, 0.0], 16),
+            mk_atom([0.0, 0.0, 0.0], 10, SecondaryStructure::Helix),
+            mk_atom([2.0, 0.0, 0.0], 13, SecondaryStructure::Helix),
+            mk_atom([4.0, 0.0, 0.0], 16, SecondaryStructure::Helix),
         ];
         let (coord_8a, pairs) = compute_domak_contact_pairs_and_coord(&mapped);
         assert_eq!(coord_8a, vec![2, 2, 2]);

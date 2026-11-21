@@ -706,19 +706,50 @@ fn test_gapped_cys80_cys95_disulfide_and_broken_helix_contiguity_guards() {
 }
 
 fn make_gapped_antiparallel_sheet() -> Vec<BackboneResidueAtoms> {
+    use crate::math::{cross, dot, normalize, sub};
+
     let deg = PI / 180.0;
-    let strand_seq = vec![Residue::V; 3];
-    let strand_angles = vec![(-135.0 * deg, 135.0 * deg, PI); 3];
+    let strand_seq = vec![Residue::V; 5];
+    let strand_angles = vec![(-135.0 * deg, 135.0 * deg, PI); 5];
     let strand_a = synthesize_ideal_backbone(&strand_seq, &strand_angles);
-    let mut strand_b = strand_a.clone();
-    strand_b.reverse();
-    for at in &mut strand_b {
-        for pt in [&mut at.n, &mut at.ca, &mut at.c, &mut at.o, &mut at.cb] {
-            pt[1] += 4.8;
+    let u = normalize(sub(strand_a[4].ca, strand_a[0].ca));
+    let co = sub(strand_a[2].o, strand_a[2].c);
+    let proj = dot(co, u);
+    let v = normalize([
+        co[0] - proj * u[0],
+        co[1] - proj * u[1],
+        co[2] - proj * u[2],
+    ]);
+    let w = normalize(cross(u, v));
+    let mid_ca = [
+        f32::midpoint(strand_a[0].ca[0], strand_a[4].ca[0]),
+        f32::midpoint(strand_a[0].ca[1], strand_a[4].ca[1]),
+        f32::midpoint(strand_a[0].ca[2], strand_a[4].ca[2]),
+    ];
+    let origin = [
+        2.4_f32.mul_add(v[0], mid_ca[0]),
+        2.4_f32.mul_add(v[1], mid_ca[1]),
+        2.4_f32.mul_add(v[2], mid_ca[2]),
+    ];
+    let mut gapped_sheet = strand_a.clone();
+    for mut partner in strand_a {
+        for pt in [
+            &mut partner.n,
+            &mut partner.ca,
+            &mut partner.c,
+            &mut partner.o,
+            &mut partner.cb,
+        ] {
+            let d = sub(*pt, origin);
+            let dw2 = 2.0 * dot(d, w);
+            *pt = [
+                origin[0] + dw2 * w[0] - d[0],
+                origin[1] + dw2 * w[1] - d[1],
+                origin[2] + dw2 * w[2] - d[2],
+            ];
         }
+        gapped_sheet.push(partner);
     }
-    let mut gapped_sheet = strand_a;
-    gapped_sheet.extend(strand_b);
     gapped_sheet
 }
 
@@ -745,11 +776,14 @@ fn test_nicked_helix_and_gapped_beta_hairpin_core_guards() {
     assert!(!is_helical_or_sheet_core(&nicked_hx, 3));
 
     let gapped_sheet = make_gapped_antiparallel_sheet();
-    let sheet_gap = [PolymerGapRun::new(3, 3)];
+    let sheet_gap = [PolymerGapRun::new(5, 3)];
     assert!(
         is_helical_or_sheet_core_with_gaps(&gapped_sheet, 2, &sheet_gap),
-        "beta-strand residue adjacent to unmodeled turn must pair across gap via polymer_sep >= 3"
+        "beta-strand interior residue adjacent to unmodeled turn must pair across gap via Kabsch-Sander H-bonds"
     );
+    let dssp =
+        crate::dssp::compute_dssp_secondary_structure_with_gaps(&gapped_sheet, None, &sheet_gap);
+    assert_eq!(dssp.states[2], crate::SecondaryStructure::Sheet);
 }
 
 #[test]

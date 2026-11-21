@@ -1,6 +1,6 @@
 use super::super::*;
-use super::fixtures::build_wave6_p3d_vault_chain;
-use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
+use super::fixtures::{build_wave6_p3d_vault_chain, synthesize_compact_globular_backbone};
+use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
@@ -20,6 +20,40 @@ use pvault_test_utils::parse_stockholm_stream;
 use std::io::Cursor;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+
+fn tangent_surface_dock_shift(
+    atoms: &[BackboneResidueAtoms],
+    target_idx: usize,
+    gap_a: f32,
+) -> [f32; 3] {
+    #[expect(clippy::cast_precision_loss, reason = "test chain len <= 100")]
+    let inv_n = 1.0 / (atoms.len() as f32);
+    let mut c = [0.0_f32; 3];
+    for a in atoms {
+        c[0] += a.ca[0] * inv_n;
+        c[1] += a.ca[1] * inv_n;
+        c[2] += a.ca[2] * inv_n;
+    }
+    let t = atoms[target_idx].ca;
+    let d = [t[0] - c[0], t[1] - c[1], t[2] - c[2]];
+    let norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-4);
+    let out = [d[0] / norm, d[1] / norm, d[2] / norm];
+    let mut min_proj = f32::INFINITY;
+    let mut min_idx = 0usize;
+    for (i, a) in atoms.iter().enumerate() {
+        let proj = a.ca[0] * out[0] + a.ca[1] * out[1] + a.ca[2] * out[2];
+        if proj < min_proj {
+            min_proj = proj;
+            min_idx = i;
+        }
+    }
+    let b_ref = atoms[min_idx].ca;
+    [
+        t[0] + gap_a * out[0] - b_ref[0],
+        t[1] + gap_a * out[1] - b_ref[1],
+        t[2] + gap_a * out[2] - b_ref[2],
+    ]
+}
 
 fn shift_atoms(atoms: &[BackboneResidueAtoms], delta: [f32; 3]) -> Vec<BackboneResidueAtoms> {
     let shift = |p: [f32; 3]| [p[0] + delta[0], p[1] + delta[1], p[2] + delta[2]];
@@ -43,9 +77,7 @@ fn build_wwpdb_chain_with_offset(
     offset: [f32; 3],
 ) -> P3dChainInput {
     let residues: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
-    let pi = std::f32::consts::PI;
-    let angles = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); residues.len()];
-    let atoms0 = shift_atoms(&synthesize_ideal_backbone(&residues, &angles), offset);
+    let atoms0 = shift_atoms(&synthesize_compact_globular_backbone(&residues), offset);
     let mut frame0 =
         AnchoredTorsionFrame::from_cartesian(&residues, &atoms0, None).expect("frame0");
     frame0.quality_q = vec![36u8; residues.len()];
@@ -1422,11 +1454,7 @@ fn p3d_v4_domain_swapped_multiconformer_homodimer_no_phantom_duplicates() {
     let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
     let seq_b = &seq[..seq.len() - 1];
     let res_a: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
-    let pi = std::f32::consts::PI;
-    let atoms_a = synthesize_ideal_backbone(
-        &res_a,
-        &vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); res_a.len()],
-    );
+    let atoms_a = synthesize_compact_globular_backbone(&res_a);
     let half_shift = [
         atoms_a[40].ca[0] - atoms_a[0].ca[0],
         atoms_a[40].ca[1] - atoms_a[0].ca[1],
@@ -1500,21 +1528,9 @@ fn p3d_v4_multiconformer_biomt_homodimer_uses_single_anchor_frame_not_crystal_co
     let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSWFIVWFKVKALPDAQFEVVHS";
     let seq_b = &seq[..seq.len() - 1];
     let res_a: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
-    let pi = std::f32::consts::PI;
-    let atoms_a = synthesize_ideal_backbone(
-        &res_a,
-        &vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); res_a.len()],
-    );
-    let asu_crystal_shift = [
-        atoms_a[0].ca[0] - atoms_a[52].ca[0],
-        atoms_a[0].ca[1] - atoms_a[52].ca[1],
-        atoms_a[0].ca[2] - atoms_a[52].ca[2] + 5.0,
-    ];
-    let bio_target_shift = [
-        atoms_a[42].ca[0] - atoms_a[0].ca[0],
-        atoms_a[42].ca[1] - atoms_a[0].ca[1],
-        atoms_a[42].ca[2] - atoms_a[0].ca[2] + 5.0,
-    ];
+    let atoms_a = synthesize_compact_globular_backbone(&res_a);
+    let asu_crystal_shift = tangent_surface_dock_shift(&atoms_a, 5, 4.8);
+    let bio_target_shift = tangent_surface_dock_shift(&atoms_a, 50, 4.8);
     let t2_delta = [
         bio_target_shift[0] - asu_crystal_shift[0],
         bio_target_shift[1] - asu_crystal_shift[1],
@@ -1604,21 +1620,9 @@ fn p3d_v4_symmetry_mate_heterodimer_projects_biological_t2_not_asu_crystal_conta
     let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSWFIVWFKVKALPDAQFEVVHS";
     let seq_b = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
     let res_a: Vec<Residue> = seq_a.bytes().filter_map(Residue::from_ascii).collect();
-    let pi = std::f32::consts::PI;
-    let atoms_a = synthesize_ideal_backbone(
-        &res_a,
-        &vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); res_a.len()],
-    );
-    let asu_crystal_shift = [
-        atoms_a[0].ca[0] - atoms_a[52].ca[0],
-        atoms_a[0].ca[1] - atoms_a[52].ca[1],
-        atoms_a[0].ca[2] - atoms_a[52].ca[2] + 5.0,
-    ];
-    let bio_target_shift = [
-        atoms_a[42].ca[0] - atoms_a[0].ca[0],
-        atoms_a[42].ca[1] - atoms_a[0].ca[1],
-        atoms_a[42].ca[2] - atoms_a[0].ca[2] + 5.0,
-    ];
+    let atoms_a = synthesize_compact_globular_backbone(&res_a);
+    let asu_crystal_shift = tangent_surface_dock_shift(&atoms_a, 5, 4.8);
+    let bio_target_shift = tangent_surface_dock_shift(&atoms_a, 50, 4.8);
     let t2_delta = [
         bio_target_shift[0] - asu_crystal_shift[0],
         bio_target_shift[1] - asu_crystal_shift[1],

@@ -124,19 +124,33 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     let dir = tempfile::tempdir().expect("tempdir");
     let svc = VaultService::new(build_public_corpus_reader(dir.path()));
 
-    // 1. E. coli OtsA homodimer: clean soluble complex rolls up to PASS (0 Errors, 0 Warnings)
+    // 1. E. coli OtsA homodimer: zero Errors and zero false-positive topology/isoelectric/cleavage
+    //    warnings; the sole Warning is CYTOSOLIC_EXPRESSION_SOLUBILITY_LOW (Protein-Sol ~0.11 < 0.35),
+    //    corroborated by Niwa et al. (2009) eSol experimental cell-free solubility = 30%.
     let mut q_otsa = ConstructAuditQuery::new(ECOLI_OTSA_FASTA);
     q_otsa.intent = ConstructCompartmentIntent::Cytosolic;
     let rep_otsa = svc.audit_construct(&q_otsa).expect("audit OtsA");
     assert_eq!(rep_otsa.chains.len(), 2);
+    assert_eq!(rep_otsa.error_count, 0, "{:?}", rep_otsa.diagnostics);
+    assert!(
+        rep_otsa.chains[0]
+            .protein_sol_score
+            .is_some_and(|s| s > 0.05 && s < 0.35),
+        "Expected OtsA Protein-Sol < 0.35 (eSol 30%), got {:?}",
+        rep_otsa.chains[0].protein_sol_score
+    );
+    let otsa_warnings: Vec<&str> = rep_otsa
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == ConstructDiagnosticSeverity::Warning)
+        .map(|d| d.code.as_str())
+        .collect();
     assert_eq!(
-        rep_otsa.status,
-        ConstructPreFlightStatus::Pass,
-        "{:?}",
+        otsa_warnings,
+        vec!["CYTOSOLIC_EXPRESSION_SOLUBILITY_LOW"],
+        "OtsA must emit only the experimentally corroborated Protein-Sol Warning: {:?}",
         rep_otsa.diagnostics
     );
-    assert_eq!(rep_otsa.error_count, 0);
-    assert_eq!(rep_otsa.warning_count, 0);
     assert!(
         rep_otsa.info_count > 0,
         "Actionable hygiene/template hints must emit as Info"

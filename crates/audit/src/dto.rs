@@ -401,6 +401,11 @@ pub struct ChainViabilityDto {
     pub cys_count: u16,
     pub aliphatic_index: f32,
     pub net_charge_ph74: f32,
+    /// Hebditch et al. (2017) *Bioinformatics* `Protein-Sol` scaled *E. coli* cytosolic solubility
+    /// score (`0.0..=1.0`, population average `0.45`), populated strictly under
+    /// [`ConstructCompartmentIntent::Cytosolic`] when the mature polypeptide has `>= 20` residues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protein_sol_score: Option<f32>,
     pub status: ConstructPreFlightStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub liability_motifs: Vec<String>,

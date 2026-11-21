@@ -295,15 +295,69 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
     Ok(())
 }
 
+fn synthesize_compact_core_with_extended_tails_mcp(
+    residues: &[pvault_core::types::Residue],
+    core_start0: usize,
+    core_end0: usize,
+) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+    use pvault_core::types::Residue;
+    use std::f32::consts::PI;
+
+    let ext = (-135.0_f32.to_radians(), 135.0_f32.to_radians(), PI);
+    let helix = (-58.0_f32.to_radians(), -47.0_f32.to_radians(), PI);
+    let mut angles = vec![ext; residues.len()];
+    for a in &mut angles[core_start0..core_end0] {
+        *a = helix;
+    }
+    let probe = vec![Residue::A; 53];
+    let grid = [-120.0_f32, -90.0, -60.0, 0.0, 60.0, 90.0, 120.0];
+    let mut best_turn = [helix; 3];
+    let mut best_contacts = 0usize;
+    'search: for &phi1 in &grid {
+        for &psi1 in &grid {
+            for &phi2 in &grid {
+                for &psi2 in &grid {
+                    let mut cand_ang = vec![helix; 53];
+                    cand_ang[25] = (phi1.to_radians(), psi1.to_radians(), PI);
+                    cand_ang[26] = (phi2.to_radians(), psi2.to_radians(), PI);
+                    cand_ang[27] = (phi1.to_radians(), (-psi2).to_radians(), PI);
+                    let cand = synthesize_ideal_backbone(&probe, &cand_ang);
+                    let mut min_d2 = f32::INFINITY;
+                    let mut contacts = 0usize;
+                    for i in 2..24 {
+                        for j in 29..51 {
+                            let d2 = pvault_3d::nerf::dist_sq(cand[i].ca, cand[j].ca);
+                            min_d2 = min_d2.min(d2);
+                            if d2 <= 64.0 {
+                                contacts += 1;
+                            }
+                        }
+                    }
+                    if min_d2 >= 14.0 && contacts > best_contacts {
+                        best_contacts = contacts;
+                        best_turn = [cand_ang[25], cand_ang[26], cand_ang[27]];
+                        if best_contacts >= 28 {
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mid = core_start0 + (core_end0 - core_start0) / 2;
+    angles[mid..(mid + 3)].copy_from_slice(&best_turn);
+    synthesize_ideal_backbone(residues, &angles)
+}
+
 #[test]
 fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyhow::Result<()> {
-    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::nerf::AnchoredTorsionFrame;
     use pvault_3d::state3di::extract_3di_sequence;
     use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId};
     use pvault_storage::p3d::{
         LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
     };
-    use std::f32::consts::PI;
 
     let flz1 = concat!(
         "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
@@ -315,8 +369,7 @@ fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyho
 
     let p3d_path = tmp.path().join("structures.p3d");
     let flz1_res: Vec<Residue> = flz1.bytes().filter_map(Residue::from_ascii).collect();
-    let angles = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); flz1_res.len()];
-    let atoms0 = synthesize_ideal_backbone(&flz1_res, &angles);
+    let atoms0 = synthesize_compact_core_with_extended_tails_mcp(&flz1_res, 73, 128);
     let mut frame0 = AnchoredTorsionFrame::from_cartesian(&flz1_res, &atoms0, None)?;
     frame0.quality_q = (0..flz1_res.len())
         .map(|idx| if (73..128).contains(&idx) { 88u8 } else { 32u8 })
@@ -363,6 +416,14 @@ fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyho
         "micro-snap steps C-terminus from Glu134 (penultimate Ile133) to Arg135 to avoid hydrophobic C-plug"
     );
     assert!(flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]["charge_epps_ph85"].is_number());
+    assert!(
+        flz1_3d_mcp["chains"][0]["protein_sol_score"].is_number(),
+        "Cytosolic >= 20 aa construct must expose Protein-Sol score on MCP wire"
+    );
+    assert!(
+        serde_json::to_vec(&flz1_3d_mcp)?.len() < 16_384,
+        "MCP evaluate_construct payload must stay strictly under 16,384 B (INV-5.1)"
+    );
     assert_eq!(
         flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]["charge_curve_ph55_95"]
             .as_array()

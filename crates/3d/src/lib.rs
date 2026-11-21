@@ -3,6 +3,7 @@
 
 pub mod conf_delta;
 pub mod constellation;
+pub mod dssp;
 pub mod export;
 pub mod hse;
 pub mod math;
@@ -28,6 +29,9 @@ pub use crate::constellation::{
     ResidueAtomAnchor,
 };
 
+pub use crate::dssp::{
+    DsspAssignment, compute_dssp_secondary_structure, compute_dssp_secondary_structure_with_gaps,
+};
 pub use crate::hse::{
     CysRedoxState, DisulfideCysPairDto, ExposedFreeCysDto, HoloCofactorMetalMaskInput,
     HoloCofactorMetalMasks, HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto,

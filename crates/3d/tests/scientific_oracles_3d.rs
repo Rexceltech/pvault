@@ -715,16 +715,77 @@ fn test_3d_11_hse_outward_vector_glycine_and_ca_only_termini() {
     );
 }
 
+fn build_antiparallel_partner_sheet(
+    strand1: &[BackboneResidueAtoms],
+    strand2: Vec<BackboneResidueAtoms>,
+) -> Vec<BackboneResidueAtoms> {
+    let sub3 = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let norm3 = |a: [f32; 3]| {
+        let len = dot3(a, a).sqrt();
+        [a[0] / len, a[1] / len, a[2] / len]
+    };
+    let cross3 = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+
+    let first = usize::from(strand1.len().is_multiple_of(2));
+    let last = strand1.len() - 1;
+    let u = norm3(sub3(strand1[last].ca, strand1[0].ca));
+    let co = sub3(strand1[1].o, strand1[1].c);
+    let proj = dot3(co, u);
+    let v = norm3([
+        co[0] - proj * u[0],
+        co[1] - proj * u[1],
+        co[2] - proj * u[2],
+    ]);
+    let w = norm3(cross3(u, v));
+    let mid_ca = [
+        f32::midpoint(strand1[first].ca[0], strand1[last].ca[0]),
+        f32::midpoint(strand1[first].ca[1], strand1[last].ca[1]),
+        f32::midpoint(strand1[first].ca[2], strand1[last].ca[2]),
+    ];
+    let origin = [
+        2.4_f32.mul_add(v[0], mid_ca[0]),
+        2.4_f32.mul_add(v[1], mid_ca[1]),
+        2.4_f32.mul_add(v[2], mid_ca[2]),
+    ];
+    let mut paired = strand1.to_vec();
+    for mut partner in strand2 {
+        for pt in [
+            &mut partner.n,
+            &mut partner.ca,
+            &mut partner.c,
+            &mut partner.o,
+            &mut partner.cb,
+        ] {
+            let d = sub3(*pt, origin);
+            let dw2 = 2.0 * dot3(d, w);
+            *pt = [
+                origin[0] + dw2 * w[0] - d[0],
+                origin[1] + dw2 * w[1] - d[1],
+                origin[2] + dw2 * w[2] - d[2],
+            ];
+        }
+        paired.push(partner);
+    }
+    paired
+}
+
 /// (e-2) `3D-15`: `is_helical_or_sheet_core` protects C-terminal helix residues and paired antiparallel beta-sheets.
 #[test]
 fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() {
     let seq_hx = vec![Residue::A; 12];
     let angles_hx = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 12];
     let atoms_hx = synthesize_ideal_backbone(&seq_hx, &angles_hx);
-    for idx in 0..seq_hx.len() {
+    for idx in 1..(seq_hx.len() - 1) {
         assert!(
             is_helical_or_sheet_core(&atoms_hx, idx),
-            "Alpha-helix residue {idx} (including C-terminal 4 residues) must be protected"
+            "Alpha-helix interior residue {idx} (including C-terminal H-bonded turn) must be protected"
         );
     }
 
@@ -742,7 +803,7 @@ fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() 
         Residue::L,
         Residue::G,
     ];
-    let angles_ext = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); 6];
+    let angles_ext = vec![(-135.0 * PI / 180.0, 135.0 * PI / 180.0, PI); 6];
     let strand1 = synthesize_ideal_backbone(&seq_sheet[0..6], &angles_ext);
     for idx in 0..strand1.len() {
         assert!(
@@ -752,26 +813,11 @@ fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() 
     }
 
     let strand2 = synthesize_ideal_backbone(&seq_sheet[6..12], &angles_ext);
-    let x_sum = strand1[0].ca[0] + strand1[5].ca[0];
-    let y_sum = strand1[0].ca[1] + strand1[5].ca[1] + 4.8;
-    let mut paired_atoms = strand1.clone();
-    for mut partner in strand2 {
-        for pt in [
-            &mut partner.n,
-            &mut partner.ca,
-            &mut partner.c,
-            &mut partner.o,
-            &mut partner.cb,
-        ] {
-            pt[0] = x_sum - pt[0];
-            pt[1] = y_sum - pt[1];
-        }
-        paired_atoms.push(partner);
-    }
-    for idx in 0..paired_atoms.len() {
+    let paired_atoms = build_antiparallel_partner_sheet(&strand1, strand2);
+    for idx in [1usize, 2, 3, 4, 7, 8, 9, 10] {
         assert!(
             is_helical_or_sheet_core(&paired_atoms, idx),
-            "Paired antiparallel beta-sheet residue {idx} must be protected by is_helical_or_sheet_core"
+            "Paired antiparallel beta-sheet interior residue {idx} must be protected by Kabsch-Sander DSSP"
         );
     }
 

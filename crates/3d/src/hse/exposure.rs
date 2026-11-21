@@ -687,7 +687,11 @@ pub fn is_residue_in_alpha_helix_3d_with_gaps(
 }
 
 /// Returns `true` if residue `idx` belongs to an $\alpha$-helix or paired $\beta$-sheet secondary-structure
-/// core that must be protected from `SERp` surface-entropy reduction mutagenesis (`3D-15`, Derewenda 2004/2011).
+/// core (exact Kabsch & Sander 1983 H-bond DSSP) that must be protected from `SERp` surface-entropy
+/// reduction mutagenesis (`3D-15`, Derewenda 2004/2011).
+///
+/// For per-chain iteration across all residues, call
+/// [`crate::dssp::compute_dssp_secondary_structure_with_gaps`] once per chain in $O(N)$ expected time.
 #[inline]
 #[must_use]
 pub fn is_helical_or_sheet_core(atoms: &[BackboneResidueAtoms], idx: usize) -> bool {
@@ -700,54 +704,10 @@ pub(super) fn is_helical_or_sheet_core_canonical(
     idx: usize,
     gap_runs: &[PolymerGapRun],
 ) -> bool {
-    let n = atoms.len();
-    if idx >= n {
+    if idx >= atoms.len() {
         return false;
     }
-    let h_start = idx.saturating_sub(4);
-    for h in h_start..=idx {
-        if h + 4 < n {
-            let d3 = sub(atoms[h + 3].ca, atoms[h].ca);
-            let d3_sq = dot(d3, d3);
-            let d4 = sub(atoms[h + 4].ca, atoms[h].ca);
-            let d4_sq = dot(d4, d4);
-            if (22.0..=31.5).contains(&d3_sq)
-                && (33.5..=42.5).contains(&d4_sq)
-                && is_peptide_window_contiguous(atoms, h, h + 4, gap_runs)
-            {
-                return true;
-            }
-        }
-    }
-
-    if n >= 3 {
-        let w_start = idx.saturating_sub(2);
-        for w in w_start..=idx {
-            if w + 2 < n {
-                let d_ext = sub(atoms[w + 2].ca, atoms[w].ca);
-                let d_ext_sq = dot(d_ext, d_ext);
-                if (36.0..=54.0).contains(&d_ext_sq)
-                    && is_peptide_window_contiguous(atoms, w, w + 2, gap_runs)
-                {
-                    for r in w..=w + 2 {
-                        let ca_r = atoms[r].ca;
-                        for (j, atom_j) in atoms.iter().enumerate() {
-                            if r.abs_diff(j) >= 3
-                                || (!gap_runs.is_empty()
-                                    && polymer_sep_slice(gap_runs, r.min(j), r.max(j)) >= 3)
-                            {
-                                let d_rj = sub(atom_j.ca, ca_r);
-                                if dot(d_rj, d_rj) <= 33.64 {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
+    crate::dssp::compute_dssp_secondary_structure_with_gaps(atoms, None, gap_runs).is_core(idx)
 }
 
 /// Polymer-gap-aware variant of [`is_helical_or_sheet_core`] (`INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).

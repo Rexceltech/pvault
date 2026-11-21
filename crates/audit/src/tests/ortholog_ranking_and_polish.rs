@@ -412,9 +412,7 @@ fn build_disordered_overhang_crop_fixture(
     let residues: Vec<Residue> = (0..seq_len)
         .map(|i| Residue::from_ascii(pattern[i % pattern.len()]).expect("aa"))
         .collect();
-    let pi = std::f32::consts::PI;
-    let angles = vec![(-60.0 * pi / 180.0, -45.0 * pi / 180.0, pi); seq_len];
-    let atoms0 = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+    let atoms0 = super::fixtures::synthesize_compact_globular_backbone(&residues);
     let mut p3d = build_synthetic_precomputed_3d(&residues, atoms0, None);
     let mut q = vec![35u8; seq_len];
     for slot in &mut q[(folded_start_1b - 1)..folded_end_1b] {

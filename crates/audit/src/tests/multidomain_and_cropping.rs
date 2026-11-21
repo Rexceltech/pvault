@@ -1076,6 +1076,7 @@ fn make_idr_test_chain(
         cys_count: 0,
         aliphatic_index: 70.0,
         net_charge_ph74: -3.0,
+        protein_sol_score: None,
         status: ConstructPreFlightStatus::Pass,
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
@@ -1295,7 +1296,6 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     use super::super::surface_and_rescue::{
         PrecomputedChainSpineCore, build_single_sequence_clade_and_hoisted,
     };
-    use pvault_3d::nerf::synthesize_ideal_backbone;
     use pvault_core::types::{CentroidCol0, PolypeptideSlice};
 
     // 120-aa construct: 40-aa N-terminal low-complexity tail + 80-aa folded core (41..=120)
@@ -1308,9 +1308,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     assert_eq!(full_seq.len(), 120);
     let poly = PolypeptideSlice::full_length(&full_seq);
     let base_crop = compute_soluble_core_crop(poly);
-    let pi = std::f32::consts::PI;
-    let angles = vec![(-60.0 * pi / 180.0, -45.0 * pi / 180.0, pi); full_seq.len()];
-    let atoms0 = synthesize_ideal_backbone(&full_seq, &angles);
+    let atoms0 = synthesize_compact_core_with_extended_tails(&full_seq, 40, 120);
 
     let make_spine = |quality_q: Vec<u8>| {
         let mut p3d = build_synthetic_precomputed_3d(&full_seq, atoms0.clone(), None);

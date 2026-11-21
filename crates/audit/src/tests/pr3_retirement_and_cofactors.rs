@@ -4,6 +4,7 @@
 //! 3. Singleton `neff <= 1.5` epistasis abstention (`EPISTASIS_FITNESS_SKIPPED`).
 
 use super::super::*;
+use super::fixtures::synthesize_compact_globular_backbone;
 use super::fixtures::{build_synthetic_precomputed_3d, place_atom_with_cb};
 use crate::chain_eval::holo_propagate::validate_holo_chain_cofactors;
 use crate::projection::{AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input};
@@ -655,12 +656,7 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
     // 2. Unemitted `< 20 aa` low-pLDDT run inside an overlapping `>= 50 aa` 1D fallback span
     //    must NOT fragment the 1D span even when a separate `>= 20 aa` Confirmed3d span exists.
     let seq100 = parse_res(&"A".repeat(100));
-    let atoms100: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..100)
-        .map(|i| {
-            #[expect(clippy::cast_precision_loss, reason = "i < 100")]
-            place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0])
-        })
-        .collect();
+    let atoms100 = synthesize_compact_globular_backbone(&seq100);
     let mut plddt = vec![90u8; 100];
     // Short 10-aa low-pLDDT run (pos 21..=30, < 20 aa -> NOT emitted as Confirmed3d)
     for p in &mut plddt[20..30] {
@@ -958,12 +954,7 @@ fn req1_confirmed_3d_precedence_over_higher_peak_fallback_and_micro_gap_bridging
     use pvault_core::biophysics::{DisorderSpanProvenance, TopologySpanDto, TopologySpanKind};
 
     let seq = parse_res(&"A".repeat(100));
-    let atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..100)
-        .map(|i| {
-            #[expect(clippy::cast_precision_loss, reason = "i < 100")]
-            place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0])
-        })
-        .collect();
+    let atoms = synthesize_compact_globular_backbone(&seq);
     // 1..=28 (28 aa) pLDDT=35, 29..=31 (3 aa micro-gap) pLDDT=55 (un-excluded, non-structured),
     // 32..=60 (29 aa) pLDDT=35, 61..=100 pLDDT=92.
     let mut plddt = vec![92u8; 100];
@@ -1075,12 +1066,7 @@ fn req2_terminal_15aa_ssot_afdb_and_pdb_seqres_and_soluble_core_crop_available()
 
     // 1. AFDB 18-aa terminal low-pLDDT tail (like TPS11 845..=862) emitted as Confirmed3d
     let seq = parse_res(&"ACDEFGHIKLMNPQRSTVWY".repeat(5));
-    let atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..100)
-        .map(|i| {
-            #[expect(clippy::cast_precision_loss, reason = "i < 100")]
-            place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0])
-        })
-        .collect();
+    let atoms = synthesize_compact_globular_backbone(&seq);
     let mut plddt = vec![92u8; 100];
     plddt[82..100].fill(35); // 18-aa C-terminal tail
     plddt[30..48].fill(35); // 18-aa internal loop -> must NOT be emitted (< 20 aa internal floor)
