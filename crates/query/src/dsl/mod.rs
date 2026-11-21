@@ -8,8 +8,8 @@ pub mod parser;
 pub mod presets;
 
 pub use ast::{
-    ArchPattern, ArchStep, ArchTarget, BoundKind, CanonicalFilterField, CompOp, ConformationFilter,
-    ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
+    ArchPattern, ArchStep, ArchTarget, BoolPredicate, BoundKind, CanonicalFilterField, CompOp,
+    ConformationFilter, ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
     DEFAULT_ARCH_MIN_LINKER_GAP, DEFAULT_FILTER_PAGE_LIMIT, DiscreteBounds, DistanceConstraintSpec,
     EffectiveF32Interval, EvalCostTier, ExactLiteral, ExplainExecutionMode, FieldPredicate,
     FilterBiophysicsMode, FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr,

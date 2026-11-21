@@ -327,7 +327,7 @@ fn eval_field_predicate_row(
             let pos = pos_p.matches_ord(row.pe);
             polarity.apply(pos)
         }
-        FieldPredicate::Reviewed(want) => row.reviewed == *want,
+        FieldPredicate::Reviewed(bp) => bp.matches(row.reviewed),
         FieldPredicate::ClusterId(p) => {
             ClusterId::new(d.cluster_id).is_some_and(|c| p.matches_ord(c))
         }
@@ -337,9 +337,9 @@ fn eval_field_predicate_row(
         FieldPredicate::SeqLen(p) => p.matches_ord(d.seq_len),
         FieldPredicate::PctId(p) => p.matches_ord(Percentage::clamped(d.pct_id_to_centroid)),
         FieldPredicate::Cov(p) => p.matches_ord(Percentage::clamped(d.cov_to_centroid)),
-        FieldPredicate::IsCentroid(want) => d.is_centroid == *want,
-        FieldPredicate::HasIntactNTerm(want) => d.has_intact_n_term() == *want,
-        FieldPredicate::HasIntactCTerm(want) => d.has_intact_c_term() == *want,
+        FieldPredicate::IsCentroid(bp) => bp.matches(d.is_centroid),
+        FieldPredicate::HasIntactNTerm(bp) => bp.matches(d.has_intact_n_term()),
+        FieldPredicate::HasIntactCTerm(bp) => bp.matches(d.has_intact_c_term()),
         FieldPredicate::LongestIdr(p) => p.matches_ord(row.exact_longest_idr),
         FieldPredicate::TmHelices(p) => p.matches_ord(row.exact_biophys.tm_helices),
         FieldPredicate::CoiledCoils(p) => p.matches_ord(row.exact_biophys.coiled_coils),
@@ -722,9 +722,12 @@ fn arb_field_predicate_scaled(
         2 => (arb_comp_op(), 1u32..=10u32)
             .prop_map(|(op, val)| FieldPredicate::ClusterSize(NumericPredicate::compare(op, val))),
         3 => arb_u16_pred(10, 45).prop_map(FieldPredicate::SeqLen),
-        1 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
-        1 => any::<bool>().prop_map(FieldPredicate::HasIntactNTerm),
-        1 => any::<bool>().prop_map(FieldPredicate::HasIntactCTerm),
+        1 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::IsCentroid(crate::dsl::BoolPredicate::new(b, p))),
+        1 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::HasIntactNTerm(crate::dsl::BoolPredicate::new(b, p))),
+        1 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::HasIntactCTerm(crate::dsl::BoolPredicate::new(b, p))),
         1 => (arb_comp_op(), 0u8..=100u8).prop_map(|(op, val)| {
             FieldPredicate::PctId(NumericPredicate::compare(op, Percentage::clamped(val)))
         }),
@@ -814,9 +817,12 @@ fn arb_federated_filter_expr() -> impl Strategy<Value = FilterExpr> {
         2 => (arb_comp_op(), 1u32..=6u32)
             .prop_map(|(op, val)| FieldPredicate::ClusterSize(NumericPredicate::compare(op, val))),
         3 => arb_u16_pred(15, 420).prop_map(FieldPredicate::SeqLen),
-        1 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
-        1 => any::<bool>().prop_map(FieldPredicate::HasIntactNTerm),
-        1 => any::<bool>().prop_map(FieldPredicate::HasIntactCTerm),
+        1 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::IsCentroid(crate::dsl::BoolPredicate::new(b, p))),
+        1 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::HasIntactNTerm(crate::dsl::BoolPredicate::new(b, p))),
+        1 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::HasIntactCTerm(crate::dsl::BoolPredicate::new(b, p))),
         1 => (arb_comp_op(), 0u8..=20u8)
             .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::compare(op, val))),
         1 => (arb_comp_op(), 0u16..=340u16)
@@ -1738,11 +1744,11 @@ fn eval_termini_pred_row(pred: &FieldPredicate, row: &TerminiOracleRow) -> bool 
         FieldPredicate::SeqLen(p) => p.matches_ord(row.seq_len),
         FieldPredicate::PctId(p) => p.matches_ord(Percentage::clamped(row.pct_id)),
         FieldPredicate::Cov(p) => p.matches_ord(Percentage::clamped(row.cov)),
-        FieldPredicate::IsCentroid(want) => row.is_centroid == *want,
+        FieldPredicate::IsCentroid(bp) => bp.matches(row.is_centroid),
         FieldPredicate::Has3d(cf) => cf.matches(row.has_3d),
-        FieldPredicate::HasIntactNTerm(want) => row.termini.has_intact_n_term() == *want,
-        FieldPredicate::HasIntactCTerm(want) => row.termini.has_intact_c_term() == *want,
-        FieldPredicate::HasSignalPeptide(want) => row.exact_biophys.has_signal_peptide == *want,
+        FieldPredicate::HasIntactNTerm(bp) => bp.matches(row.termini.has_intact_n_term()),
+        FieldPredicate::HasIntactCTerm(bp) => bp.matches(row.termini.has_intact_c_term()),
+        FieldPredicate::HasSignalPeptide(bp) => bp.matches(row.exact_biophys.has_signal_peptide),
         FieldPredicate::TmHelices(np) => np.matches_ord(row.exact_biophys.tm_helices),
         FieldPredicate::CoiledCoils(np) => np.matches_ord(row.exact_biophys.coiled_coils),
         FieldPredicate::LongestIdr(np) => np.matches_ord(row.exact_longest_idr),
@@ -1955,9 +1961,13 @@ fn arb_terminal_window_pred() -> impl Strategy<Value = FieldPredicate> {
 
 fn arb_termini_field_pred() -> impl Strategy<Value = FieldPredicate> {
     prop_oneof![
-        3 => any::<bool>().prop_map(FieldPredicate::HasIntactNTerm),
-        3 => any::<bool>().prop_map(FieldPredicate::HasIntactCTerm),
-        2 => any::<bool>().prop_map(FieldPredicate::HasSignalPeptide),
+        3 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::HasIntactNTerm(crate::dsl::BoolPredicate::new(b, p))),
+        3 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::HasIntactCTerm(crate::dsl::BoolPredicate::new(b, p))),
+        2 => (any::<bool>(), arb_polarity()).prop_map(|(b, p)| {
+            FieldPredicate::HasSignalPeptide(crate::dsl::BoolPredicate::new(b, p))
+        }),
         2 => (arb_comp_op(), 0u8..=3u8)
             .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::compare(op, val))),
         2 => (arb_comp_op(), 0u8..=2u8).prop_map(|(op, val)| {
@@ -1968,8 +1978,14 @@ fn arb_termini_field_pred() -> impl Strategy<Value = FieldPredicate> {
         4 => arb_termini_motif_pred(),
         3 => arb_terminal_window_pred(),
         3 => arb_biophys_pred(),
-        2 => any::<bool>().prop_map(|b| FieldPredicate::Has3d(ConformationFilter::from_bool(b))),
-        2 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
+        2 => (any::<bool>(), arb_polarity()).prop_map(|(b, p)| {
+            FieldPredicate::Has3d(crate::dsl::Polarized::new(
+                ConformationFilter::from_bool(b),
+                p,
+            ))
+        }),
+        2 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::IsCentroid(crate::dsl::BoolPredicate::new(b, p))),
         2 => arb_u16_pred(20, 65).prop_map(FieldPredicate::SeqLen),
         1 => arb_tax_pred().prop_map(FieldPredicate::TaxId),
     ]
@@ -2056,11 +2072,16 @@ fn format_num_pred_dsl<T: core::fmt::Display>(field: &str, np: &NumericPredicate
     format_num_pred_dsl_with(field, np, ToString::to_string)
 }
 
+fn format_bool_pred_dsl(field: &str, bp: crate::dsl::BoolPredicate) -> String {
+    let op = if bp.is_negated() { "!=" } else { "=" };
+    format!("{field} {op} {}", bp.pred)
+}
+
 fn format_termini_field_pred_dsl(pred: &FieldPredicate) -> String {
     match pred {
-        FieldPredicate::HasIntactNTerm(b) => format!("has_intact_n_term = {b}"),
-        FieldPredicate::HasIntactCTerm(b) => format!("has_intact_c_term = {b}"),
-        FieldPredicate::HasSignalPeptide(b) => format!("has_signal_peptide = {b}"),
+        FieldPredicate::HasIntactNTerm(bp) => format_bool_pred_dsl("has_intact_n_term", *bp),
+        FieldPredicate::HasIntactCTerm(bp) => format_bool_pred_dsl("has_intact_c_term", *bp),
+        FieldPredicate::HasSignalPeptide(bp) => format_bool_pred_dsl("has_signal_peptide", *bp),
         FieldPredicate::TmHelices(np) => format_num_pred_dsl("tm_helices", np),
         FieldPredicate::CoiledCoils(np) => format_num_pred_dsl("coiled_coils", np),
         FieldPredicate::LongestIdr(np) => format_num_pred_dsl("longest_idr", np),
@@ -2119,10 +2140,10 @@ fn format_termini_field_pred_dsl(pred: &FieldPredicate) -> String {
             format_num_pred_dsl(field, pred)
         }
         FieldPredicate::Has3d(cf) => {
-            let want = matches!(cf, ConformationFilter::With3dEnsemble);
-            format!("has_3d = {want}")
+            let want = matches!(cf.pred, ConformationFilter::With3dEnsemble);
+            format_bool_pred_dsl("has_3d", crate::dsl::BoolPredicate::new(want, cf.polarity))
         }
-        FieldPredicate::IsCentroid(b) => format!("is_centroid = {b}"),
+        FieldPredicate::IsCentroid(bp) => format_bool_pred_dsl("is_centroid", *bp),
         FieldPredicate::SeqLen(np) => format_num_pred_dsl("len", np),
         FieldPredicate::TaxId(np) => {
             format_num_pred_dsl_with("tax_id", np, |t| t.get().to_string())
@@ -2211,9 +2232,9 @@ proptest! {
         // 2. Subset Monotonicity across .p3d fast paths: WHERE (expr) AND has_3d = true <= WHERE (expr)
         let p3d_conj = FilterExpr::And(vec![
             expr.clone(),
-            FilterExpr::Pred(FieldPredicate::Has3d(
+            FilterExpr::Pred(FieldPredicate::Has3d(crate::dsl::Polarized::positive(
                 ConformationFilter::With3dEnsemble,
-            )),
+            ))),
         ]);
         let p3d_actual = fx
             .service
@@ -2232,7 +2253,7 @@ proptest! {
         // 3. Subset Monotonicity across Stage-1 centroid fast paths: WHERE (expr) AND is_centroid = true <= WHERE (expr)
         let cent_conj = FilterExpr::And(vec![
             expr.clone(),
-            FilterExpr::Pred(FieldPredicate::IsCentroid(true)),
+            FilterExpr::Pred(FieldPredicate::IsCentroid(crate::dsl::BoolPredicate::eq(true))),
         ]);
         let cent_actual = fx
             .service
@@ -2360,8 +2381,10 @@ fn arb_extremes_field_pred() -> impl Strategy<Value = FieldPredicate> {
         2 => arb_tax_pred().prop_map(FieldPredicate::TaxId),
         2 => (arb_comp_op(), pe_strat)
             .prop_map(|(op, val)| FieldPredicate::Pe(NumericPredicate::compare(op, val))),
-        1 => any::<bool>().prop_map(FieldPredicate::Reviewed),
-        1 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
+        1 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::Reviewed(crate::dsl::BoolPredicate::new(b, p))),
+        1 => (any::<bool>(), arb_polarity())
+            .prop_map(|(b, p)| FieldPredicate::IsCentroid(crate::dsl::BoolPredicate::new(b, p))),
     ]
 }
 

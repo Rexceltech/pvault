@@ -17,9 +17,9 @@ pub use pvault_3d::{
     ResidueAtomAnchor,
 };
 pub use pvault_core::predicates::{
-    BoundKind, CompOp, ConformationFilter, DiscreteBounds, EffectiveF32Interval, NumericPredicate,
-    Polarized, PositiveCompOp, PositiveNumericPredicate, PredicatePolarity, RangeBound,
-    TerminalWindowPredicate,
+    BoolPredicate, BoundKind, CompOp, ConformationFilter, DiscreteBounds, EffectiveF32Interval,
+    NumericPredicate, Polarized, PositiveCompOp, PositiveNumericPredicate, PredicatePolarity,
+    RangeBound, TerminalWindowPredicate,
 };
 
 pub use dto::{

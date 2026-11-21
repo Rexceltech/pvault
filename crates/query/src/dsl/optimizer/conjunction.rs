@@ -390,36 +390,39 @@ impl AndConjunctionState {
 
     fn absorb_secondary_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) -> bool {
         match &pred {
-            FieldPredicate::IsCentroid(want) => {
-                if self.cfg.is_p3d_chain() {
+            FieldPredicate::IsCentroid(bp) => {
+                if self.cfg.is_p3d_chain() || (self.cfg.is_protein_scope() && bp.is_negated()) {
                     self.push_unique_pred(pred, rewrites);
                     return true;
                 }
+                let want = bp.effective_value();
                 if let Some(prev) = self.is_centroid_val {
                     bump_rewrite(rewrites);
-                    return prev == *want;
+                    return prev == want;
                 }
-                self.is_centroid_val = Some(*want);
+                self.is_centroid_val = Some(want);
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
-            FieldPredicate::Reviewed(want) => {
-                if self.cfg.is_p3d_chain() {
+            FieldPredicate::Reviewed(bp) => {
+                if self.cfg.is_p3d_chain() || (self.cfg.is_protein_scope() && bp.is_negated()) {
                     self.push_unique_pred(pred, rewrites);
                     return true;
                 }
+                let want = bp.effective_value();
                 if let Some(prev) = self.reviewed_val {
                     bump_rewrite(rewrites);
-                    return prev == *want;
+                    return prev == want;
                 }
-                self.reviewed_val = Some(*want);
+                self.reviewed_val = Some(want);
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::Has3d(cf) => {
+                let eff = cf.effective_filter();
                 if let Some(prev) = self.has_3d_val {
                     bump_rewrite(rewrites);
-                    return prev == *cf;
+                    return prev == eff;
                 }
-                self.has_3d_val = Some(*cf);
+                self.has_3d_val = Some(eff);
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::ConservedPct(np) => {
@@ -542,13 +545,18 @@ impl AndConjunctionState {
                 }
                 self.push_unique_pred(pred, rewrites);
             }
-            FieldPredicate::HasSignalPeptide(want) => {
+            FieldPredicate::HasSignalPeptide(bp) => {
+                if self.cfg.is_protein_scope() && bp.is_negated() {
+                    self.push_unique_pred(pred, rewrites);
+                    return true;
+                }
+                let want = bp.effective_value();
                 if let Some(prev) = self.has_signal_peptide_val {
                     bump_rewrite(rewrites);
-                    return prev == *want;
+                    return prev == want;
                 }
-                self.has_signal_peptide_val = Some(*want);
-                if *want {
+                self.has_signal_peptide_val = Some(want);
+                if want {
                     // `resolve_signal_peptide_from_codes` unconditionally requires
                     // `has_intact_n_term && seq_len >= 35` for both curated and predicted SP.
                     self.max_motif_min_len = self.max_motif_min_len.max(35);
@@ -559,13 +567,18 @@ impl AndConjunctionState {
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
-            FieldPredicate::HasIntactNTerm(want) => {
+            FieldPredicate::HasIntactNTerm(bp) => {
+                if self.cfg.is_protein_scope() && bp.is_negated() {
+                    self.push_unique_pred(pred, rewrites);
+                    return true;
+                }
+                let want = bp.effective_value();
                 if let Some(prev) = self.intact_n_term_val {
                     bump_rewrite(rewrites);
-                    return prev == *want;
+                    return prev == want;
                 }
-                self.intact_n_term_val = Some(*want);
-                if *want {
+                self.intact_n_term_val = Some(want);
+                if want {
                     self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
                         true,
                         self.implied_termini.has_intact_c_term(),
@@ -573,13 +586,18 @@ impl AndConjunctionState {
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
-            FieldPredicate::HasIntactCTerm(want) => {
+            FieldPredicate::HasIntactCTerm(bp) => {
+                if self.cfg.is_protein_scope() && bp.is_negated() {
+                    self.push_unique_pred(pred, rewrites);
+                    return true;
+                }
+                let want = bp.effective_value();
                 if let Some(prev) = self.intact_c_term_val {
                     bump_rewrite(rewrites);
-                    return prev == *want;
+                    return prev == want;
                 }
-                self.intact_c_term_val = Some(*want);
-                if *want {
+                self.intact_c_term_val = Some(want);
+                if want {
                     self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
                         self.implied_termini.has_intact_n_term(),
                         true,

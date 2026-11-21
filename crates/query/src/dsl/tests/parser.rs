@@ -448,7 +448,9 @@ fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
     // Non-total .p3d metrics preserve modality gating instead of folding to FilterExpr::All.
     assert_eq!(
         FilterExpr::parse("ABS(helix_pct - 50) >= 0").unwrap(),
-        FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+        FilterExpr::Pred(FieldPredicate::Has3d(Polarized::positive(
+            ConformationFilter::With3dEnsemble
+        )))
     );
     assert!(matches!(
         FilterExpr::parse("ABS(plddt - 50) >= 0").unwrap(),
@@ -467,11 +469,11 @@ fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
     // Terminal biophysics preserves intact terminus check.
     assert_eq!(
         FilterExpr::parse("ABS(n_term_gravy(20) - 0) >= 0").unwrap(),
-        FilterExpr::Pred(FieldPredicate::HasIntactNTerm(true))
+        FilterExpr::Pred(FieldPredicate::HasIntactNTerm(BoolPredicate::eq(true)))
     );
     assert_eq!(
         FilterExpr::parse("ABS(c_term_charge(16) - 0) >= 0").unwrap(),
-        FilterExpr::Pred(FieldPredicate::HasIntactCTerm(true))
+        FilterExpr::Pred(FieldPredicate::HasIntactCTerm(BoolPredicate::eq(true)))
     );
     // `pe` spans `0..=5` (`0` = unannotated / non-UniProt, `1..=5` = UniProt PE levels).
     assert_eq!(
@@ -487,12 +489,82 @@ fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
         FilterExpr::parse("chain(ABS(helix_pct - 50) >= 0)").unwrap(),
         FilterExpr::Chain(Box::new(FilterExpr::All))
     );
-    // Optimizer rewrites `Chain(All)` to `Has3d(With3dEnsemble)` at root, NOT `All`!
+    // Optimizer rewrites `Chain(All)` to `Has3d(Positive(With3dEnsemble))` at root, NOT `All`!
     let opt = optimize_filter_expr(&FilterExpr::Chain(Box::new(FilterExpr::All)));
     assert_eq!(
         opt.expr,
-        FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+        FilterExpr::Pred(FieldPredicate::Has3d(Polarized::positive(
+            ConformationFilter::With3dEnsemble
+        )))
     );
+}
+
+#[test]
+fn test_boolean_predicate_polarity_split_negation_and_invalid_operators() {
+    // Distinct positive vs negated AST representations (`INV-DSL-POSITIVE-ATOMIC-1`):
+    for field in [
+        "reviewed",
+        "is_centroid",
+        "has_3d",
+        "has_signal_peptide",
+        "has_intact_n_term",
+        "has_intact_c_term",
+    ] {
+        let bare = FilterExpr::parse(field).unwrap();
+        let eq_t = FilterExpr::parse(&format!("{field} = true")).unwrap();
+        let eq_f = FilterExpr::parse(&format!("{field} = false")).unwrap();
+        let ne_t = FilterExpr::parse(&format!("{field} != true")).unwrap();
+        let ne_f = FilterExpr::parse(&format!("{field} != false")).unwrap();
+        assert_eq!(bare, eq_t, "bare shorthand must equal `{field} = true`");
+        assert_ne!(
+            eq_f, ne_t,
+            "`{field} = false` must NOT fold into `{field} != true`"
+        );
+        assert_ne!(
+            eq_t, ne_f,
+            "`{field} = true` must NOT fold into `{field} != false`"
+        );
+
+        let (
+            FilterExpr::Pred(p_eq_t),
+            FilterExpr::Pred(p_eq_f),
+            FilterExpr::Pred(p_ne_t),
+            FilterExpr::Pred(p_ne_f),
+        ) = (&eq_t, &eq_f, &ne_t, &ne_f)
+        else {
+            panic!("expected Pred for boolean field {field}");
+        };
+        assert_eq!(p_eq_t.split_negation(), None);
+        assert_eq!(p_eq_f.split_negation(), None);
+        assert_eq!(p_ne_t.split_negation(), Some(p_eq_t.clone()));
+        assert_eq!(p_ne_f.split_negation(), Some(p_eq_f.clone()));
+
+        // Bare shorthand remains valid inside compounds, parens, and full statements:
+        assert!(FilterExpr::parse(&format!("{field} AND len > 100")).is_ok());
+        assert!(FilterExpr::parse(&format!("{field} OR len > 100")).is_ok());
+        assert!(FilterExpr::parse(&format!("({field})")).is_ok());
+        assert!(QueryStatement::parse(&format!("FROM sprot WHERE {field} LIMIT 10")).is_ok());
+        assert!(QueryStatement::parse(&format!("FROM sprot WHERE {field} ORDER BY len")).is_ok());
+        assert!(QueryStatement::parse(&format!("FROM sprot WHERE {field};")).is_ok());
+
+        // Invalid operators fail with a clear field-level error:
+        for bad in [
+            format!("{field} IN (true, false)"),
+            format!("{field} NOT IN (true)"),
+            format!("{field} ~= true"),
+            format!("{field} ^= true"),
+            format!("{field} >= true"),
+            format!("{field} BETWEEN 0 AND 1"),
+            format!("{field} LIKE 'true'"),
+            format!("{field} true"),
+        ] {
+            let err = FilterExpr::parse(&bad).expect_err(&format!("expected error for `{bad}`"));
+            assert!(
+                err.to_string().contains(field),
+                "error for `{bad}` should reference field `{field}`, got: {err}"
+            );
+        }
+    }
 }
 
 #[test]

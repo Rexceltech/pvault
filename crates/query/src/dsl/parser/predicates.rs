@@ -13,10 +13,23 @@ use pvault_core::types::{
 use super::lexer::{SpannedToken, Token};
 use super::{FilterScope, Parser};
 use crate::dsl::ast::{
-    ArchPattern, CanonicalFilterField, CompOp, ConformationFilter, ExactLiteral, FieldPredicate,
-    FilterExpr, NumericPredicate, PositiveNumericPredicate, PredicatePolarity, RangeBound,
-    StringMatchPredicate, Structure3dMetric, TerminalWindowPredicate,
+    ArchPattern, BoolPredicate, CanonicalFilterField, CompOp, ConformationFilter, ExactLiteral,
+    FieldPredicate, FilterExpr, NumericPredicate, Polarized, PositiveNumericPredicate,
+    PredicatePolarity, RangeBound, StringMatchPredicate, Structure3dMetric,
+    TerminalWindowPredicate,
 };
+
+#[inline]
+fn is_valid_bare_bool_follow_keyword(kw: &str) -> bool {
+    kw.eq_ignore_ascii_case("AND")
+        || kw.eq_ignore_ascii_case("OR")
+        || kw.eq_ignore_ascii_case("GROUP")
+        || kw.eq_ignore_ascii_case("ORDER")
+        || kw.eq_ignore_ascii_case("LIMIT")
+        || kw.eq_ignore_ascii_case("OFFSET")
+        || kw.eq_ignore_ascii_case("PRECISION")
+        || kw.eq_ignore_ascii_case("SELECT")
+}
 
 #[inline]
 fn token_scalar_str<'a>(tok: &'a Token<'a>) -> Option<&'a str> {
@@ -60,7 +73,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn parse_bool_predicate(&mut self, field_name: &str) -> anyhow::Result<bool> {
+    pub(super) fn parse_bool_predicate(
+        &mut self,
+        field_name: &str,
+    ) -> anyhow::Result<BoolPredicate> {
         match self.peek() {
             Some(SpannedToken {
                 tok: Token::Op(op @ (CompOp::Eq | CompOp::Ne)),
@@ -86,9 +102,9 @@ impl<'a> Parser<'a> {
                     ),
                 };
                 Ok(if op == CompOp::Eq {
-                    raw_bool
+                    BoolPredicate::eq(raw_bool)
                 } else {
-                    !raw_bool
+                    BoolPredicate::ne(raw_bool)
                 })
             }
             Some(SpannedToken {
@@ -98,8 +114,21 @@ impl<'a> Parser<'a> {
                 "Boolean field '{field_name}' only supports '=' or '!=' (found '{}' at byte offset {offset})",
                 other_op.as_str()
             ),
-            // Bare boolean shorthand: `has_3d` -> `has_3d = true`
-            _ => Ok(true),
+            // Bare boolean shorthand: `has_3d` -> `has_3d = true`, strictly gated on valid
+            // expression/statement boundary tokens so bogus operators (`IN`, `~=`, `NOT`, etc.)
+            // fail with a clear field-level error.
+            None
+            | Some(SpannedToken {
+                tok: Token::RParen | Token::Semicolon,
+                ..
+            }) => Ok(BoolPredicate::eq(true)),
+            Some(SpannedToken {
+                tok: Token::Ident(kw),
+                ..
+            }) if is_valid_bare_bool_follow_keyword(kw) => Ok(BoolPredicate::eq(true)),
+            Some(SpannedToken { tok, offset }) => anyhow::bail!(
+                "Boolean field '{field_name}' only supports '=' or '!=' (or bare shorthand), found {tok:?} at byte offset {offset}"
+            ),
         }
     }
 
@@ -1641,11 +1670,17 @@ fn abs_tautology_expr(field: CanonicalFilterField, scope: FilterScope) -> Filter
             if scope == FilterScope::Chain {
                 FilterExpr::All
             } else {
-                FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+                FilterExpr::Pred(FieldPredicate::Has3d(Polarized::positive(
+                    ConformationFilter::With3dEnsemble,
+                )))
             }
         }
-        F::NTermGravy | F::NTermCharge => FilterExpr::Pred(FieldPredicate::HasIntactNTerm(true)),
-        F::CTermGravy | F::CTermCharge => FilterExpr::Pred(FieldPredicate::HasIntactCTerm(true)),
+        F::NTermGravy | F::NTermCharge => {
+            FilterExpr::Pred(FieldPredicate::HasIntactNTerm(BoolPredicate::eq(true)))
+        }
+        F::CTermGravy | F::CTermCharge => {
+            FilterExpr::Pred(FieldPredicate::HasIntactCTerm(BoolPredicate::eq(true)))
+        }
         F::Pe => FilterExpr::Pred(FieldPredicate::Pe(NumericPredicate::between(
             0,
             5,

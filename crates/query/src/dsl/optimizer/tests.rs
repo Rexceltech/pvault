@@ -109,7 +109,9 @@ fn test_optimizer_asymmetric_de_morgan_and_totality_guard() {
                 CompOp::Ge,
                 100
             ))),
-            FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble)),
+            FilterExpr::Pred(FieldPredicate::Has3d(crate::dsl::Polarized::positive(
+                ConformationFilter::With3dEnsemble
+            ),)),
         ])
     );
 

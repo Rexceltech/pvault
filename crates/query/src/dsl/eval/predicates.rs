@@ -234,9 +234,11 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 polarity,
             } => Ok(self.eval_location_predicate(locations, *polarity, candidates)),
             FieldPredicate::Pe(np) => Ok(self.eval_pe_predicate(np, candidates)),
-            FieldPredicate::Reviewed(want) => Ok(self.eval_reviewed_predicate(*want, candidates)),
+            FieldPredicate::Reviewed(bp) => {
+                Ok(self.eval_reviewed_predicate(bp.effective_value(), candidates))
+            }
             FieldPredicate::Has3d(conf_filter) => {
-                Ok(self.eval_has_3d_filter(candidates, *conf_filter))
+                Ok(self.eval_has_3d_filter(candidates, conf_filter.effective_filter()))
             }
             FieldPredicate::ChainCount(np) => Ok(self.eval_chain_count_predicate(np, candidates)),
             FieldPredicate::Tier { tiers, polarity } => {

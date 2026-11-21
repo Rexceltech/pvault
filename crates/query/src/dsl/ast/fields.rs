@@ -4,7 +4,8 @@ use crate::prosite::PrositePattern;
 use pvault_3d::ConstellationSpec;
 use pvault_core::biophysics::BiophysicsMetric;
 use pvault_core::predicates::{
-    ConformationFilter, NumericPredicate, PredicatePolarity, TerminalWindowPredicate,
+    BoolPredicate, ConformationFilter, NumericPredicate, Polarized, PredicatePolarity,
+    TerminalWindowPredicate,
 };
 use pvault_core::types::{
     ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource,
@@ -1226,8 +1227,8 @@ pub enum FieldPredicate {
     Accession(StringMatchPredicate),
     Gene(StringMatchPredicate),
     Pe(NumericPredicate<u8>),
-    Reviewed(bool),
-    Has3d(ConformationFilter),
+    Reviewed(BoolPredicate),
+    Has3d(Polarized<ConformationFilter>),
     ChainCount(NumericPredicate<u32>),
     Tier {
         tiers: Vec<PfamTier>,
@@ -1251,7 +1252,7 @@ pub enum FieldPredicate {
     SeqLen(NumericPredicate<u16>),
     PctId(NumericPredicate<Percentage>),
     Cov(NumericPredicate<Percentage>),
-    IsCentroid(bool),
+    IsCentroid(BoolPredicate),
 
     // --- Tier 3B: .p3d 3D Structural, 3Di Motif, Secondary Structure & Hinge Dynamics ---
     StructureSource {
@@ -1288,11 +1289,11 @@ pub enum FieldPredicate {
         pred: NumericPredicate<f32>,
     },
     TmHelices(NumericPredicate<u8>),
-    HasSignalPeptide(bool),
+    HasSignalPeptide(BoolPredicate),
     CoiledCoils(NumericPredicate<u8>),
     LongestIdr(NumericPredicate<u16>),
-    HasIntactNTerm(bool),
-    HasIntactCTerm(bool),
+    HasIntactNTerm(BoolPredicate),
+    HasIntactCTerm(BoolPredicate),
     TerminalBiophysics(TerminalWindowPredicate),
     PrositeMotif {
         pattern: Box<PrositePattern>,
@@ -1394,15 +1395,9 @@ impl FieldPredicate {
             Self::ClusterSize(np) => Some(Self::ClusterSize(np.invert_ord())),
             Self::ClusterId(np) => Some(Self::ClusterId(np.invert_ord())),
             Self::SeqId(np) => Some(Self::SeqId(np.invert_ord())),
-            Self::IsCentroid(want) => Some(Self::IsCentroid(!want)),
-            Self::Reviewed(want) => Some(Self::Reviewed(!want)),
-            Self::Has3d(cf) => {
-                let inv = match cf {
-                    ConformationFilter::With3dEnsemble => ConformationFilter::Without3dEnsemble,
-                    ConformationFilter::Without3dEnsemble => ConformationFilter::With3dEnsemble,
-                };
-                Some(Self::Has3d(inv))
-            }
+            Self::IsCentroid(bp) => Some(Self::IsCentroid(bp.invert_total())),
+            Self::Reviewed(bp) => Some(Self::Reviewed(bp.invert_total())),
+            Self::Has3d(cf) => Some(Self::Has3d(cf.invert_total())),
             Self::ChainCount(np) => Some(Self::ChainCount(np.invert_ord())),
             Self::Species(sp) => Some(Self::Species(sp.invert())),
             Self::FamilyName(sp) => Some(Self::FamilyName(sp.invert())),
@@ -1438,14 +1433,89 @@ impl FieldPredicate {
                 polarity: polarity.invert(),
             }),
             Self::TmHelices(np) => Some(Self::TmHelices(np.invert_ord())),
-            Self::HasSignalPeptide(want) => Some(Self::HasSignalPeptide(!want)),
+            Self::HasSignalPeptide(bp) => Some(Self::HasSignalPeptide(bp.invert_total())),
             Self::CoiledCoils(np) => Some(Self::CoiledCoils(np.invert_ord())),
             Self::LongestIdr(np) => Some(Self::LongestIdr(np.invert_ord())),
-            Self::HasIntactNTerm(want) => Some(Self::HasIntactNTerm(!want)),
-            Self::HasIntactCTerm(want) => Some(Self::HasIntactCTerm(!want)),
+            Self::HasIntactNTerm(bp) => Some(Self::HasIntactNTerm(bp.invert_total())),
+            Self::HasIntactCTerm(bp) => Some(Self::HasIntactCTerm(bp.invert_total())),
             // Non-total / nullable / domain-sharded (`DomainArch`: positive emits matched domains
             // only while negated excludes all protein domains) / existential `.p3d` predicates:
             _ => None,
+        }
+    }
+
+    /// Exhaustively splits any inline-negated atomic [`FieldPredicate`] (`PredicatePolarity::Negated`)
+    /// into its strictly-positive counterpart (`Some(pos_pred)`), returning `None` for positive
+    /// leaves and compound [`FieldPredicate::DescriptionFused`] (`INV-DSL-POSITIVE-ATOMIC-1`).
+    ///
+    /// Deliberately matches every variant explicitly with zero `_ => None` wildcard so adding a
+    /// new `FieldPredicate` variant fails compilation until its polarity splitting is specified.
+    #[must_use]
+    pub fn split_negation(&self) -> Option<Self> {
+        match self {
+            Self::TaxId(np) => pos_num(np, Self::TaxId),
+            Self::FamilyId(np) => pos_num(np, Self::FamilyId),
+            Self::ClusterId(np) => pos_num(np, Self::ClusterId),
+            Self::SeqId(np) => pos_num(np, Self::SeqId),
+            Self::Pe(np) => pos_num(np, Self::Pe),
+            Self::ChainCount(np) => pos_num(np, Self::ChainCount),
+            Self::ClusterSize(np) => pos_num(np, Self::ClusterSize),
+            Self::CentroidLen(np) => pos_num(np, Self::CentroidLen),
+            Self::ConservedPct(np) => pos_num(np, Self::ConservedPct),
+            Self::SeqLen(np) => pos_num(np, Self::SeqLen),
+            Self::PctId(np) => pos_num(np, Self::PctId),
+            Self::Cov(np) => pos_num(np, Self::Cov),
+            Self::TmHelices(np) => pos_num(np, Self::TmHelices),
+            Self::CoiledCoils(np) => pos_num(np, Self::CoiledCoils),
+            Self::LongestIdr(np) => pos_num(np, Self::LongestIdr),
+            Self::Biophysics1d { metric, pred } => pos_biophys(*metric, pred),
+            Self::Structure3d { metric, pred } => pos_structure_3d(*metric, pred),
+            Self::TerminalBiophysics(tp) => pos_terminal_biophys(tp),
+            Self::Reviewed(bp) => pos_bool(*bp, Self::Reviewed),
+            Self::IsCentroid(bp) => pos_bool(*bp, Self::IsCentroid),
+            Self::HasSignalPeptide(bp) => pos_bool(*bp, Self::HasSignalPeptide),
+            Self::HasIntactNTerm(bp) => pos_bool(*bp, Self::HasIntactNTerm),
+            Self::HasIntactCTerm(bp) => pos_bool(*bp, Self::HasIntactCTerm),
+            Self::Has3d(cf) => pos_has_3d(*cf),
+            Self::Species(sp) => pos_str(sp, Self::Species),
+            Self::FamilyName(sp) => pos_str(sp, Self::FamilyName),
+            Self::Accession(sp) => pos_str(sp, Self::Accession),
+            Self::Gene(sp) => pos_str(sp, Self::Gene),
+            Self::Description(sp) => pos_str(sp, Self::Description),
+            Self::Ec(sp) => pos_str(sp, Self::Ec),
+            Self::DescriptionFused(_) => None,
+            Self::Clade {
+                selectors,
+                polarity,
+            } => pos_clade(selectors, *polarity),
+            Self::Location {
+                locations,
+                polarity,
+            } => pos_location(locations, *polarity),
+            Self::Tier { tiers, polarity } => pos_tier(tiers, *polarity),
+            Self::DomainArch(pat) => pos_arch(pat),
+            Self::PrositeMotif {
+                pattern,
+                raw,
+                polarity,
+            } => pos_motif(pattern, raw, *polarity, false),
+            Self::StructureSource { sources, polarity } => pos_sources(sources, *polarity),
+            Self::StructureLicense { licenses, polarity } => pos_licenses(licenses, *polarity),
+            Self::StructureCofactor {
+                cofactors,
+                wildcard_any,
+                polarity,
+            } => pos_cofactors(cofactors, *wildcard_any, *polarity),
+            Self::Structure3diMotif {
+                pattern,
+                raw,
+                polarity,
+            } => pos_motif(pattern, raw, *polarity, true),
+            Self::StructureConstellation {
+                spec,
+                raw,
+                polarity,
+            } => pos_constellation(spec, raw, *polarity),
         }
     }
 
@@ -1468,4 +1538,168 @@ impl FieldPredicate {
                 | Self::HasIntactCTerm(_)
         )
     }
+}
+
+fn pos_num<T: Clone>(
+    np: &NumericPredicate<T>,
+    wrap: fn(NumericPredicate<T>) -> FieldPredicate,
+) -> Option<FieldPredicate> {
+    np.is_negated()
+        .then(|| wrap(NumericPredicate::positive(np.pred.clone())))
+}
+
+#[inline]
+fn pos_bool(
+    bp: BoolPredicate,
+    wrap: fn(BoolPredicate) -> FieldPredicate,
+) -> Option<FieldPredicate> {
+    bp.is_negated()
+        .then(|| wrap(BoolPredicate::positive(bp.pred)))
+}
+
+#[inline]
+fn pos_has_3d(cf: Polarized<ConformationFilter>) -> Option<FieldPredicate> {
+    cf.is_negated()
+        .then(|| FieldPredicate::Has3d(Polarized::positive(cf.pred)))
+}
+
+fn pos_str(
+    sp: &StringMatchPredicate,
+    wrap: fn(StringMatchPredicate) -> FieldPredicate,
+) -> Option<FieldPredicate> {
+    let (pos, neg) = sp.split_negation();
+    neg.then(|| wrap(pos))
+}
+
+fn pos_biophys(metric: BiophysicsMetric, pred: &NumericPredicate<f32>) -> Option<FieldPredicate> {
+    pred.is_negated().then(|| FieldPredicate::Biophysics1d {
+        metric,
+        pred: NumericPredicate::positive(pred.pred.clone()),
+    })
+}
+
+fn pos_structure_3d(
+    metric: Structure3dMetric,
+    pred: &NumericPredicate<f32>,
+) -> Option<FieldPredicate> {
+    pred.is_negated().then(|| FieldPredicate::Structure3d {
+        metric,
+        pred: NumericPredicate::positive(pred.pred.clone()),
+    })
+}
+
+fn pos_terminal_biophys(tp: &TerminalWindowPredicate) -> Option<FieldPredicate> {
+    tp.polarity.is_negated().then(|| {
+        let mut pos = tp.clone();
+        pos.polarity = PredicatePolarity::Positive;
+        FieldPredicate::TerminalBiophysics(pos)
+    })
+}
+
+fn pos_clade(
+    selectors: &[pvault_storage::taxonomy::CladeSelector],
+    polarity: PredicatePolarity,
+) -> Option<FieldPredicate> {
+    polarity.is_negated().then(|| FieldPredicate::Clade {
+        selectors: selectors.to_vec(),
+        polarity: PredicatePolarity::Positive,
+    })
+}
+
+fn pos_location(
+    locations: &[SubcellularLocation],
+    polarity: PredicatePolarity,
+) -> Option<FieldPredicate> {
+    polarity.is_negated().then(|| FieldPredicate::Location {
+        locations: locations.to_vec(),
+        polarity: PredicatePolarity::Positive,
+    })
+}
+
+fn pos_tier(tiers: &[PfamTier], polarity: PredicatePolarity) -> Option<FieldPredicate> {
+    polarity.is_negated().then(|| FieldPredicate::Tier {
+        tiers: tiers.to_vec(),
+        polarity: PredicatePolarity::Positive,
+    })
+}
+
+fn pos_arch(pat: &ArchPattern) -> Option<FieldPredicate> {
+    pat.polarity.is_negated().then(|| {
+        FieldPredicate::DomainArch(ArchPattern {
+            steps: pat.steps.clone(),
+            raw: pat.raw.clone(),
+            polarity: PredicatePolarity::Positive,
+        })
+    })
+}
+
+fn pos_motif(
+    pattern: &PrositePattern,
+    raw: &str,
+    polarity: PredicatePolarity,
+    is_3di: bool,
+) -> Option<FieldPredicate> {
+    polarity.is_negated().then(|| {
+        let pattern = Box::new(pattern.clone());
+        let raw = raw.to_owned();
+        if is_3di {
+            FieldPredicate::Structure3diMotif {
+                pattern,
+                raw,
+                polarity: PredicatePolarity::Positive,
+            }
+        } else {
+            FieldPredicate::PrositeMotif {
+                pattern,
+                raw,
+                polarity: PredicatePolarity::Positive,
+            }
+        }
+    })
+}
+
+fn pos_sources(sources: &[StructureSource], polarity: PredicatePolarity) -> Option<FieldPredicate> {
+    polarity
+        .is_negated()
+        .then(|| FieldPredicate::StructureSource {
+            sources: sources.to_vec(),
+            polarity: PredicatePolarity::Positive,
+        })
+}
+
+fn pos_licenses(licenses: &[LicenseKind], polarity: PredicatePolarity) -> Option<FieldPredicate> {
+    polarity
+        .is_negated()
+        .then(|| FieldPredicate::StructureLicense {
+            licenses: licenses.to_vec(),
+            polarity: PredicatePolarity::Positive,
+        })
+}
+
+fn pos_cofactors(
+    cofactors: &[CofactorCode],
+    wildcard_any: bool,
+    polarity: PredicatePolarity,
+) -> Option<FieldPredicate> {
+    polarity
+        .is_negated()
+        .then(|| FieldPredicate::StructureCofactor {
+            cofactors: cofactors.to_vec(),
+            wildcard_any,
+            polarity: PredicatePolarity::Positive,
+        })
+}
+
+fn pos_constellation(
+    spec: &ConstellationSpec,
+    raw: &str,
+    polarity: PredicatePolarity,
+) -> Option<FieldPredicate> {
+    polarity
+        .is_negated()
+        .then(|| FieldPredicate::StructureConstellation {
+            spec: Box::new(spec.clone()),
+            raw: raw.to_owned(),
+            polarity: PredicatePolarity::Positive,
+        })
 }

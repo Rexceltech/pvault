@@ -525,8 +525,10 @@ fn eval_chain_space_pred(
 ) -> anyhow::Result<RoaringBitmap> {
     let coindexed_eval = ctx.coindexed_eval;
     match pred {
-        FieldPredicate::Has3d(ConformationFilter::With3dEnsemble) => Ok(scope.clone()),
-        FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble) => Ok(RoaringBitmap::new()),
+        FieldPredicate::Has3d(cf) => match cf.effective_filter() {
+            ConformationFilter::With3dEnsemble => Ok(scope.clone()),
+            ConformationFilter::Without3dEnsemble => Ok(RoaringBitmap::new()),
+        },
         p if P3dPredicateSplit::is_p3d_field_predicate(p) => {
             Ok(coindexed_eval.eval_fused_p3d_predicates(Some(scope), &[p]))
         }

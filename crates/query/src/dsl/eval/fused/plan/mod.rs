@@ -567,8 +567,8 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::ClusterSize(np) => self.cluster_size_preds.push(np),
             FieldPredicate::CentroidLen(np) => self.centroid_len_preds.push(np),
             FieldPredicate::ConservedPct(np) => self.conserved_pct_preds.push(np),
-            FieldPredicate::IsCentroid(want) => {
-                let next = CentroidRoleFilter::from_bool(*want);
+            FieldPredicate::IsCentroid(bp) => {
+                let next = CentroidRoleFilter::from_bool(bp.effective_value());
                 self.role_filter = Some(match self.role_filter {
                     Some(existing) => existing.merge(next),
                     None => next,
@@ -603,14 +603,14 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::TmHelices(np) => {
                 self.push_tm_helices_predicate(np);
             }
-            FieldPredicate::HasSignalPeptide(want) => {
-                self.push_has_signal_peptide_predicate(*want);
+            FieldPredicate::HasSignalPeptide(bp) => {
+                self.push_has_signal_peptide_predicate(bp.effective_value());
             }
-            FieldPredicate::HasIntactNTerm(want) => {
-                self.termini_filter = self.termini_filter.require_n_intact(*want);
+            FieldPredicate::HasIntactNTerm(bp) => {
+                self.termini_filter = self.termini_filter.require_n_intact(bp.effective_value());
             }
-            FieldPredicate::HasIntactCTerm(want) => {
-                self.termini_filter = self.termini_filter.require_c_intact(*want);
+            FieldPredicate::HasIntactCTerm(bp) => {
+                self.termini_filter = self.termini_filter.require_c_intact(bp.effective_value());
             }
             FieldPredicate::CoiledCoils(np) => {
                 self.push_coiled_coils_predicate(np);
@@ -636,12 +636,14 @@ impl<'a> FusedAndPlan<'a> {
             } => {
                 self.push_prosite_motif_predicate(pattern, *polarity);
             }
-            FieldPredicate::Has3d(ConformationFilter::With3dEnsemble) => {
-                self.has_3d_with_ensemble = true;
-            }
-            FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble) => {
-                self.tier3b_other_exprs.push(expr);
-            }
+            FieldPredicate::Has3d(cf) => match cf.effective_filter() {
+                ConformationFilter::With3dEnsemble => {
+                    self.has_3d_with_ensemble = true;
+                }
+                ConformationFilter::Without3dEnsemble => {
+                    self.tier3b_other_exprs.push(expr);
+                }
+            },
             FieldPredicate::Description(_)
             | FieldPredicate::DescriptionFused(_)
             | FieldPredicate::Accession(

@@ -23,8 +23,8 @@ use predicates::{
 use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
 
 use super::ast::{
-    CanonicalFilterField, ConformationFilter, FieldPredicate, FilterExpr, MAX_EXPR_DEPTH,
-    MAX_EXPR_NODES, Structure3dMetric,
+    BoolPredicate, CanonicalFilterField, ConformationFilter, FieldPredicate, FilterExpr,
+    MAX_EXPR_DEPTH, MAX_EXPR_NODES, Polarized, Structure3dMetric,
 };
 
 /// Closed parser scope state enforcing `INV-DSL-SCOPE-STATIC-1` across `chain(...)` / `protein(...)`.
@@ -487,14 +487,16 @@ impl<'a> Parser<'a> {
 
     fn parse_bool<W>(&mut self, field_raw: &'a str, wrap: W) -> anyhow::Result<FieldPredicate>
     where
-        W: FnOnce(bool) -> FieldPredicate,
+        W: FnOnce(BoolPredicate) -> FieldPredicate,
     {
         Ok(wrap(self.parse_bool_predicate(field_raw)?))
     }
 
     fn parse_has_3d_field(&mut self, field_raw: &'a str) -> anyhow::Result<FieldPredicate> {
-        let b = self.parse_bool_predicate(field_raw)?;
-        Ok(FieldPredicate::Has3d(ConformationFilter::from_bool(b)))
+        let bp = self.parse_bool_predicate(field_raw)?;
+        Ok(FieldPredicate::Has3d(
+            Polarized::<ConformationFilter>::from_bool_predicate(bp),
+        ))
     }
 
     fn parse_family_field_expr(&mut self, field_raw: &'a str) -> anyhow::Result<FilterExpr> {

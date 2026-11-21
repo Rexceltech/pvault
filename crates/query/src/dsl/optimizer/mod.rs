@@ -33,8 +33,9 @@ pub enum OptimizerUniverseScope {
     VaultSeq = 1,
     /// `.p3d` structural chain universe where relational `.pvault` fields join `1:N` across sibling rows.
     P3dChain = 2,
-    /// Inside `FROM structures` `protein(...)` where `linked_scope = protein_owned_scope ∪ domain_linked_scope`
-    /// makes full-length fields partial on `DomainSlice`-only chains and domain fields partial/multi-valued.
+    /// Inside `FROM structures` `protein(...)` where the universe is strictly `full_length_scope`
+    /// (`FullLengthProtein`-owned chains only, excluding orphans and `DomainSlice`-only chains),
+    /// full-length rows may join chimeric `M:1`, and domain-layer fields are orthogonal/multi-valued.
     ProteinScope = 3,
 }
 
@@ -219,18 +220,18 @@ pub(super) fn optimize_node(
                 }
                 FilterExpr::All => {
                     bump_rewrite(rewrites);
-                    FilterExpr::Pred(FieldPredicate::Has3d(
+                    FilterExpr::Pred(FieldPredicate::Has3d(super::ast::Polarized::positive(
                         super::ast::ConformationFilter::With3dEnsemble,
-                    ))
+                    )))
                 }
                 other => FilterExpr::Chain(Box::new(other)),
             }
         }
         FilterExpr::Protein(inner) => {
-            // Existential over joined protein records (`INV-DSL-EXISTENTIAL-OPT-1`,
-            // `INV-P3D-PROTEIN-AUTHORITY-6`): `Protein(All)` is false on unjoined orphan .p3d
-            // chains, and inside `protein(...)` full-length fields are partial on DomainSlice-only
-            // chains while domain fields are partial/multi-valued (`ProteinScope`).
+            // Existential over authoritative `FullLengthProtein` records (`INV-DSL-EXISTENTIAL-OPT-1`,
+            // `INV-P3D-PROTEIN-AUTHORITY-6`): `Protein(All)` evaluates to `full_length_scope`
+            // (excluding both orphan and `DomainSlice`-only chains), while chimeric M:1 rows and
+            // orthogonal multi-valued domain-layer fields require `ProteinScope` guards.
             let mut inner_bounds = None;
             let opt_inner = optimize_node(
                 inner,

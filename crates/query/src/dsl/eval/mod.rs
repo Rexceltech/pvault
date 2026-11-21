@@ -254,7 +254,7 @@ impl FilterExpr {
             | Self::Chain(_)
             | Self::Protein(_)
             | Self::Not(_) => false,
-            Self::Pred(p) => matches!(p, FieldPredicate::IsCentroid(true)),
+            Self::Pred(p) => matches!(p, FieldPredicate::IsCentroid(bp) if bp.effective_value()),
             Self::And(children) => children.iter().any(Self::is_centroid_subset),
             Self::Or(children) => {
                 !children.is_empty() && children.iter().all(Self::is_centroid_subset)
@@ -571,7 +571,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         {
             if matches!(
                 expr,
-                FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+                FilterExpr::Pred(FieldPredicate::Has3d(cf))
+                    if cf.effective_filter() == ConformationFilter::With3dEnsemble
             ) && let Some(join_idx) = self.p3d_join_bitmaps()
             {
                 return Ok((
@@ -582,7 +583,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             if let FilterExpr::ClustersOf(inner) = expr
                 && matches!(
                     inner.as_ref(),
-                    FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+                    FilterExpr::Pred(FieldPredicate::Has3d(cf))
+                        if cf.effective_filter() == ConformationFilter::With3dEnsemble
                 )
                 && let Some(join_idx) = self.p3d_join_bitmaps()
             {
@@ -759,7 +761,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         if self.universe_mask().is_none()
             && matches!(
                 inner,
-                FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+                FilterExpr::Pred(FieldPredicate::Has3d(cf))
+                    if cf.effective_filter() == ConformationFilter::With3dEnsemble
             )
             && let Some(join_idx) = self.p3d_join_bitmaps()
         {
@@ -2480,17 +2483,18 @@ fn est_leaf_predicate_permille(
             .estimate_cov_survival_permille(ctx.priors, |p| {
                 pvault_core::types::Percentage::new(p).is_some_and(|pct| np.matches_ord(pct))
             }),
-        FieldPredicate::IsCentroid(want) => {
+        FieldPredicate::IsCentroid(bp) => {
             pvault_core::column_stats::VaultColumnStats::estimate_is_centroid_survival_permille(
-                ctx.priors, *want,
+                ctx.priors,
+                bp.effective_value(),
             )
         }
-        FieldPredicate::HasIntactNTerm(want) => ctx
+        FieldPredicate::HasIntactNTerm(bp) => ctx
             .vault_stats
-            .estimate_intact_n_term_survival_permille(*want),
-        FieldPredicate::HasIntactCTerm(want) => ctx
+            .estimate_intact_n_term_survival_permille(bp.effective_value()),
+        FieldPredicate::HasIntactCTerm(bp) => ctx
             .vault_stats
-            .estimate_intact_c_term_survival_permille(*want),
+            .estimate_intact_c_term_survival_permille(bp.effective_value()),
         FieldPredicate::Biophysics1d { metric, pred: np } => {
             est_biophys_1d_permille(*metric, np, ctx.vault_stats)
         }

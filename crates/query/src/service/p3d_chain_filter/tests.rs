@@ -1,0 +1,1761 @@
+//! Unit & Property Tests for `p3d_chain_filter` (`U_p3d` & Option A `protein(...)`).
+
+use super::*;
+use crate::dsl::{CanonicalFilterField, FilterFloatPrecision};
+use crate::reader::VaultReader;
+use crate::service::VaultService;
+use proptest::prelude::*;
+use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+use pvault_3d::state3di::extract_3di_sequence;
+use pvault_core::types::{
+    CanonicalSpan0, CofactorCode, ExperimentalResolution, PfamTier, Residue, StructureSource,
+    TaxId, TopologyMode, VaultEntityKind,
+};
+use pvault_ingest::stockholm::parse_stockholm_stream;
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::format::IntegrityPolicy;
+use pvault_storage::p3d::{
+    LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+};
+use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+use pvault_storage::writer::VaultWriter;
+use roaring::RoaringBitmap;
+use std::f32::consts::PI;
+use std::io::Cursor;
+use std::sync::Arc;
+
+struct DeMorganTestFixture {
+    _tmp: tempfile::TempDir,
+    p3d: Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    sprot_svc: VaultService<LocalMmapStorage>,
+    pfam_svc: VaultService<LocalMmapStorage>,
+    u_p3d: RoaringBitmap,
+}
+
+fn build_synthetic_pvtax(dir: &std::path::Path) -> anyhow::Result<Arc<TaxPvtaxView>> {
+    let tax_dir = dir.join("taxdump");
+    std::fs::create_dir_all(&tax_dir)?;
+    std::fs::write(
+        tax_dir.join("nodes.dmp"),
+        concat!(
+            "1\t|\t1\t|\tno rank\t|\n",
+            "2\t|\t1\t|\tsuperkingdom\t|\n",
+            "2759\t|\t1\t|\tsuperkingdom\t|\n",
+            "40674\t|\t2759\t|\tclass\t|\n",
+            "9606\t|\t40674\t|\tspecies\t|\n",
+            "562\t|\t2\t|\tspecies\t|\n",
+        ),
+    )?;
+    std::fs::write(
+        tax_dir.join("names.dmp"),
+        concat!(
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n",
+            "2\t|\tBacteria\t|\t\t|\tscientific name\t|\n",
+            "2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n",
+            "40674\t|\tMammalia\t|\t\t|\tscientific name\t|\n",
+            "9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n",
+            "562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n",
+        ),
+    )?;
+    let pvtax_path = dir.join("tax.pvtax");
+    let src = TaxonomyInputSource::detect(&tax_dir)?;
+    TaxPvtaxBuilder::build_to_file(&src, &pvtax_path, "test")?;
+    Ok(Arc::new(TaxPvtaxView::open(
+        &pvtax_path,
+        IntegrityPolicy::VerifyAllCrc32c,
+    )?))
+}
+
+#[derive(Clone, Copy)]
+struct FixtureChainSpec<'a> {
+    acc: &'a str,
+    sec: Option<&'a str>,
+    seq_str: &'a str,
+    tax: Option<u32>,
+    src: StructureSource,
+    qual_q: u8,
+    cof: Option<&'a str>,
+}
+
+fn push_fixture_chain(
+    pw: &mut StructureVaultWriter,
+    spec: FixtureChainSpec<'_>,
+) -> anyhow::Result<()> {
+    let residues: Vec<Residue> = spec
+        .seq_str
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); residues.len()];
+    let atoms = synthesize_ideal_backbone(&residues, &angles);
+    let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len())?).unwrap();
+    pw.add_chain(P3dChainInput {
+        accession: spec.acc.to_owned(),
+        secondary_accession: spec.sec.map(str::to_owned),
+        description: format!("Chain {} kinase catalytic", spec.acc),
+        tax_id: spec.tax.and_then(TaxId::new),
+        residues,
+        span,
+        resolution: spec
+            .src
+            .is_experimental()
+            .then(|| ExperimentalResolution::from_hundredths(180))
+            .flatten(),
+        source: spec.src,
+        col0_quality_q: spec.qual_q,
+        col1_worst_quality_q: spec.qual_q.saturating_sub(8),
+        states_3di: extract_3di_sequence(&atoms),
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: spec
+            .cof
+            .and_then(CofactorCode::from_ascii_trimmed)
+            .into_iter()
+            .collect(),
+        cofactor_contact_positions: spec.cof.map_or_else(Vec::new, |_| vec![3, 6]),
+    })?;
+    Ok(())
+}
+
+fn build_demorgan_p3d(
+    dir: &std::path::Path,
+    seq_egfr: &str,
+    seq_ecoli: &str,
+    seq_orphan: &str,
+) -> anyhow::Result<Arc<StructureVaultReader<LocalP3dMmapStorage>>> {
+    let p3d_path = dir.join("structures.p3d");
+    let mut pw = StructureVaultWriter::new();
+    for spec in [
+        FixtureChainSpec {
+            acc: "AF-P00533-F1",
+            sec: Some("EGFR_HUMAN"),
+            seq_str: seq_egfr,
+            tax: Some(9606),
+            src: StructureSource::AfdbSwissProt,
+            qual_q: 93,
+            cof: Some("ATP"),
+        },
+        FixtureChainSpec {
+            acc: "1M17_A",
+            sec: Some("P00533"),
+            seq_str: seq_egfr,
+            tax: Some(9606),
+            src: StructureSource::WwPdb,
+            qual_q: 38,
+            cof: Some("ZN"),
+        },
+        FixtureChainSpec {
+            acc: "P0A6F5",
+            sec: Some("CH60_ECOLI"),
+            seq_str: seq_ecoli,
+            tax: Some(562),
+            src: StructureSource::AfdbSwissProt,
+            qual_q: 78,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "7ORP_A",
+            sec: None,
+            seq_str: seq_orphan,
+            tax: None,
+            src: StructureSource::WwPdb,
+            qual_q: 52,
+            cof: None,
+        },
+    ] {
+        push_fixture_chain(&mut pw, spec)?;
+    }
+    pw.finish(&p3d_path)?;
+    Ok(Arc::new(StructureVaultReader::open(
+        LocalP3dMmapStorage::open(&p3d_path)?,
+    )?))
+}
+
+fn build_demorgan_fixture() -> anyhow::Result<DeMorganTestFixture> {
+    let tmp = tempfile::tempdir()?;
+    let pvtax = build_synthetic_pvtax(tmp.path())?;
+    let seq_egfr = "MACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVW";
+    let seq_ecoli = "MKTIILSYIFCLVFADDDDDDDDDDEEEEEEEEEEKKKKKKKKKKRRRRRRRRRRHHHHH";
+    let seq_orphan = "MGGGGGGGGGGSSSSSSSSSSTTTTTTTTTTAAAAAAAAAAVVVVVVVVVVLLLLLLLLL";
+    let p3d = build_demorgan_p3d(tmp.path(), seq_egfr, seq_ecoli, seq_orphan)?;
+
+    let sprot_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID Sprot1\n#=GF AC PF90001.1\n",
+            "#=GS sp|P00533|EGFR_HUMAN DE Receptor tyrosine-protein kinase EGFR OS=Homo sapiens OX=9606 GN=EGFR EC=2.7.10.1 SL=Cell_membrane PE=1 SV=2\n",
+            "sp|P00533|EGFR_HUMAN {seq_egfr}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID Sprot2\n#=GF AC PF90002.1\n",
+            "#=GS sp|P0A6F5|CH60_ECOLI DE Chaperonin GroEL OS=Escherichia coli OX=562 GN=groL EC=5.6.1.7 SL=Cytoplasm PE=1 SV=1\n",
+            "sp|P0A6F5|CH60_ECOLI {seq_ecoli}\n//\n",
+        ),
+        seq_egfr = seq_egfr,
+        seq_ecoli = seq_ecoli
+    );
+    let sprot_path = tmp.path().join("sprot.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic);
+    sw.set_taxonomy_fallback(Arc::clone(&pvtax));
+    parse_stockholm_stream(Cursor::new(sprot_sto.as_bytes()), |c| sw.add_cluster(c))?;
+    sw.finish(&sprot_path)?;
+    let sprot_reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&sprot_path)?)?.with_taxonomy(Arc::clone(&pvtax)),
+    );
+    let sprot_svc = VaultService::new(sprot_reader).with_structure_vault(Arc::clone(&p3d));
+
+    let pfam_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID Pkinase\n#=GF AC PF00069.1\n",
+            "#=GS P00533_HUMAN/1-30 DE Kinase N-lobe TaxID=9606\n",
+            "P00533_HUMAN/1-30 {d1}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID Pkinase_Tyr\n#=GF AC PF07714.1\n",
+            "#=GS P00533_HUMAN/31-60 DE Kinase C-lobe TaxID=9606\n",
+            "P00533_HUMAN/31-60 {d2}\n//\n",
+        ),
+        d1 = &seq_egfr[0..30],
+        d2 = &seq_egfr[30..60],
+    );
+    let pfam_path = tmp.path().join("pfam_a.pvault");
+    let mut fw = VaultWriter::new(TopologyMode::Monolithic);
+    fw.set_taxonomy_fallback(Arc::clone(&pvtax));
+    parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| {
+        let tiers = vec![PfamTier::Seed as u8; c.members.len()];
+        fw.add_cluster_with_tiers(c, &tiers)
+    })?;
+    fw.finish(&pfam_path)?;
+    let pfam_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?.with_taxonomy(pvtax));
+    let pfam_svc = VaultService::new(pfam_reader).with_structure_vault(Arc::clone(&p3d));
+
+    let mut u_p3d = RoaringBitmap::new();
+    u_p3d.insert_range(0..4);
+    Ok(DeMorganTestFixture {
+        _tmp: tmp,
+        p3d,
+        sprot_svc,
+        pfam_svc,
+        u_p3d,
+    })
+}
+
+const ALL_67_CANONICAL_CLAUSE_PAIRS: &[(&str, Option<&str>)] = &[
+    ("tax_id = 9606", Some("tax_id != 9606")),
+    ("clade = 'Mammalia'", Some("clade != 'Mammalia'")),
+    ("species = 'HUMAN'", Some("species != 'HUMAN'")),
+    ("family = 'PF00069'", Some("family != 'PF00069'")),
+    ("family_id = 0", Some("family_id != 0")),
+    ("cluster_id = 0", Some("cluster_id != 0")),
+    ("seq_id = 0", Some("seq_id != 0")),
+    ("accession = 'P00533'", Some("accession != 'P00533'")),
+    ("gene = 'EGFR'", Some("gene != 'EGFR'")),
+    ("description ~= 'kinase'", Some("description !~= 'kinase'")),
+    ("pe = 1", Some("pe != 1")),
+    ("reviewed = true", Some("reviewed = false")),
+    ("has_3d = true", Some("has_3d = false")),
+    ("chain_count = 1", Some("chain_count != 1")),
+    ("tier = 'seed'", Some("tier != 'seed'")),
+    (
+        "arch = 'PF00069~PF07714'",
+        Some("arch != 'PF00069~PF07714'"),
+    ),
+    ("ec = '2.7.10.1'", Some("ec != '2.7.10.1'")),
+    (
+        "location = 'cell_membrane'",
+        Some("location != 'cell_membrane'"),
+    ),
+    ("cluster_size = 1", Some("cluster_size != 1")),
+    ("centroid_len = 60", Some("centroid_len != 60")),
+    ("conserved_pct >= 50.0", None),
+    ("len >= 60", None),
+    ("pct_id = 100", Some("pct_id != 100")),
+    ("cov = 100", Some("cov != 100")),
+    ("is_centroid = true", Some("is_centroid = false")),
+    ("pi >= 6.5", None),
+    ("charge <= 0.0", None),
+    ("gravy < 0.0", None),
+    ("cys >= 1", None),
+    ("cys_pct >= 1.0", None),
+    ("aromatic_pct >= 5.0", None),
+    ("trp_tyr >= 2", None),
+    ("seq_entropy >= 2.0", None),
+    ("mw >= 5000.0", None),
+    ("aliphatic_index >= 50.0", None),
+    ("pro >= 1", None),
+    ("pro_pct >= 1.0", None),
+    ("a280 >= 0.5", None),
+    ("fcr >= 0.1", None),
+    ("max_hydro_19 >= 0.0", None),
+    ("tm_helices = 0", Some("tm_helices != 0")),
+    (
+        "has_signal_peptide = false",
+        Some("has_signal_peptide = true"),
+    ),
+    ("coiled_coils = 0", Some("coiled_coils != 0")),
+    ("longest_idr >= 20", None),
+    (
+        "has_intact_n_term = true",
+        Some("has_intact_n_term = false"),
+    ),
+    (
+        "has_intact_c_term = true",
+        Some("has_intact_c_term = false"),
+    ),
+    ("motif = 'C-x(1,4)-H'", Some("motif != 'C-x(1,4)-H'")),
+    ("n_term_gravy >= -1.0", None),
+    ("c_term_gravy >= -1.0", None),
+    ("n_term_charge >= -5.0", None),
+    ("c_term_charge >= -5.0", None),
+    ("plddt >= 85", None),
+    ("min_plddt >= 75", None),
+    ("b_factor <= 25.0", None),
+    ("max_b_factor <= 30.0", None),
+    ("resolution <= 2.0", None),
+    ("source = 'pdb'", Some("source != 'pdb'")),
+    ("license = 'cc-by-4.0'", Some("license != 'cc-by-4.0'")),
+    ("cofactor = 'ZN'", Some("cofactor != 'ZN'")),
+    ("conformations >= 1", None),
+    ("helix_pct >= 10.0", None),
+    ("sheet_pct >= 0.0", None),
+    ("coil_pct >= 0.0", None),
+    ("motif_3di = 'S-x-S'", Some("motif_3di != 'S-x-S'")),
+    ("hinge_residues >= 0", None),
+    ("hinge_rmsd >= 0.0", None),
+    ("triad = 'C-H:2.0..15.0'", Some("triad != 'C-H:2.0..15.0'")),
+];
+
+fn arb_chain_scope_inner() -> impl Strategy<Value = FilterExpr> {
+    let allowed_clauses: Vec<&'static str> = ALL_67_CANONICAL_CLAUSE_PAIRS
+        .iter()
+        .flat_map(|&(pos, neg_opt)| {
+            let is_allowed = FilterExpr::parse(&format!("chain({pos})")).is_ok();
+            if is_allowed {
+                neg_opt.into_iter().chain(std::iter::once(pos)).collect()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let leaf = (0..allowed_clauses.len()).prop_map(move |idx| {
+        FilterExpr::parse(allowed_clauses[idx]).expect("valid chain-scope leaf")
+    });
+    leaf.prop_recursive(2, 8, 2, |inner| {
+        prop_oneof![
+            inner.clone().prop_map(|e| FilterExpr::Not(Box::new(e))),
+            prop::collection::vec(inner.clone(), 1..=2).prop_map(FilterExpr::And),
+            prop::collection::vec(inner, 1..=2).prop_map(FilterExpr::Or),
+        ]
+    })
+}
+
+fn arb_protein_scope_inner() -> impl Strategy<Value = FilterExpr> {
+    let leaf = (0..ALL_67_CANONICAL_CLAUSE_PAIRS.len(), any::<bool>()).prop_map(
+        |(idx, use_inline_neg)| {
+            let (pos_s, neg_opt) = ALL_67_CANONICAL_CLAUSE_PAIRS[idx];
+            let raw = if use_inline_neg {
+                neg_opt.unwrap_or(pos_s)
+            } else {
+                pos_s
+            };
+            FilterExpr::parse(raw).expect("valid canonical leaf")
+        },
+    );
+    let chain_leaf = arb_chain_scope_inner().prop_map(|e| FilterExpr::Chain(Box::new(e)));
+    prop_oneof![4 => leaf, 1 => chain_leaf].prop_recursive(2, 10, 2, |inner| {
+        prop_oneof![
+            inner.clone().prop_map(|e| FilterExpr::Not(Box::new(e))),
+            inner
+                .clone()
+                .prop_map(|e| FilterExpr::ClustersOf(Box::new(e))),
+            prop::collection::vec(inner.clone(), 1..=2).prop_map(FilterExpr::And),
+            prop::collection::vec(inner, 1..=2).prop_map(FilterExpr::Or),
+        ]
+    })
+}
+
+fn arb_chain_expr() -> impl Strategy<Value = FilterExpr> {
+    let leaf = (0..ALL_67_CANONICAL_CLAUSE_PAIRS.len(), any::<bool>()).prop_map(
+        |(idx, use_inline_neg)| {
+            let (pos_s, neg_opt) = ALL_67_CANONICAL_CLAUSE_PAIRS[idx];
+            let raw = if use_inline_neg {
+                neg_opt.unwrap_or(pos_s)
+            } else {
+                pos_s
+            };
+            FilterExpr::parse(raw).expect("valid canonical leaf")
+        },
+    );
+    let chain_leaf = arb_chain_scope_inner().prop_map(|e| FilterExpr::Chain(Box::new(e)));
+    let protein_leaf = arb_protein_scope_inner().prop_map(|e| FilterExpr::Protein(Box::new(e)));
+    prop_oneof![4 => leaf, 1 => chain_leaf, 1 => protein_leaf].prop_recursive(3, 16, 3, |inner| {
+        prop_oneof![
+            inner.clone().prop_map(|e| FilterExpr::Not(Box::new(e))),
+            inner
+                .clone()
+                .prop_map(|e| FilterExpr::ClustersOf(Box::new(e))),
+            prop::collection::vec(inner.clone(), 1..=3).prop_map(FilterExpr::And),
+            prop::collection::vec(inner, 1..=3).prop_map(FilterExpr::Or),
+        ]
+    })
+}
+
+#[test]
+fn test_all_67_canonical_fields_partition_u_p3d_and_inline_negation_matches_not()
+-> anyhow::Result<()> {
+    assert_eq!(
+        ALL_67_CANONICAL_CLAUSE_PAIRS.len(),
+        CanonicalFilterField::ALL.len(),
+        "Clause table covers all 67 CanonicalFilterField variants"
+    );
+    let fx = build_demorgan_fixture()?;
+    let services = [&fx.sprot_svc, &fx.pfam_svc];
+
+    for &(pos_raw, neg_opt) in ALL_67_CANONICAL_CLAUSE_PAIRS {
+        let pos_expr = FilterExpr::parse(pos_raw)?;
+        let not_pos_expr = FilterExpr::Not(Box::new(pos_expr.clone()));
+        let pos_bm = eval_p3d_chain_filter_expr(&fx.p3d, &services, &pos_expr)?;
+        let not_bm = eval_p3d_chain_filter_expr(&fx.p3d, &services, &not_pos_expr)?;
+        assert!(
+            (&pos_bm & &not_bm).is_empty(),
+            "Overlap on {pos_raw}: pos={pos_bm:?}, not={not_bm:?}"
+        );
+        assert_eq!(
+            &pos_bm | &not_bm,
+            fx.u_p3d,
+            "Non-exhaustive partition on {pos_raw}: pos={pos_bm:?}, not={not_bm:?}"
+        );
+        if let Some(neg_raw) = neg_opt {
+            let neg_expr = FilterExpr::parse(neg_raw)?;
+            let inline_neg_bm = eval_p3d_chain_filter_expr(&fx.p3d, &services, &neg_expr)?;
+            assert_eq!(
+                inline_neg_bm, not_bm,
+                "Inline negation '{neg_raw}' diverged from 'NOT ({pos_raw})'"
+            );
+        }
+    }
+
+    let mut expected_egfr = RoaringBitmap::new();
+    for tok in ["1M17_A", "AF-P00533-F1"] {
+        for sid in fx.p3d.companion_p1d().metadata().lookup_all_accessions(tok) {
+            expected_egfr.insert(sid.get());
+        }
+    }
+    assert_eq!(expected_egfr.len(), 2);
+    let expected_non_egfr = &fx.u_p3d - &expected_egfr;
+    let fam_pos = eval_p3d_chain_filter_expr(
+        &fx.p3d,
+        &services,
+        &FilterExpr::parse("family = 'PF00069'")?,
+    )?;
+    let fam_neg = eval_p3d_chain_filter_expr(
+        &fx.p3d,
+        &services,
+        &FilterExpr::parse("family != 'PF00069'")?,
+    )?;
+    assert_eq!(fam_pos, expected_egfr);
+    assert_eq!(fam_neg, expected_non_egfr);
+    Ok(())
+}
+
+#[test]
+fn test_chain_count_protein_chain_and_species_pdb_parity() -> anyhow::Result<()> {
+    let fx = build_demorgan_fixture()?;
+    let services = [&fx.sprot_svc, &fx.pfam_svc];
+    let eval = |q: &str| {
+        eval_p3d_chain_filter_expr(&fx.p3d, &services, &FilterExpr::parse(q).unwrap()).unwrap()
+    };
+
+    let mut expected_egfr = RoaringBitmap::new();
+    for tok in ["1M17_A", "AF-P00533-F1"] {
+        for sid in fx.p3d.companion_p1d().metadata().lookup_all_accessions(tok) {
+            expected_egfr.insert(sid.get());
+        }
+    }
+    let expected_non_egfr = &fx.u_p3d - &expected_egfr;
+
+    // Fix `species` `is_tax_bound` PDB retain bug: PDB chain `1M17_A` MUST match `species = 'HUMAN'`!
+    assert_eq!(eval("species = 'HUMAN'"), expected_egfr);
+
+    // `chain_count` orphan-chain totality & NNF total-inversion laws:
+    assert!(eval("chain_count = 0").is_empty());
+    assert_eq!(eval("chain_count >= 1"), fx.u_p3d);
+    assert_eq!(eval("chain_count != 0"), fx.u_p3d);
+    assert_eq!(eval("chain_count >= 2"), expected_egfr);
+    assert_eq!(eval("chain_count < 2"), expected_non_egfr);
+    assert_eq!(eval("chain_count = 1"), expected_non_egfr);
+    assert_eq!(eval("NOT (chain_count >= 2)"), eval("chain_count < 2"));
+
+    // `FilterExpr::Protein` and `FilterExpr::Chain` on `.p3d`-rooted queries:
+    let orphan_id = fx
+        .p3d
+        .companion_p1d()
+        .metadata()
+        .lookup_accession("7ORP_A")
+        .expect("7ORP_A")
+        .get();
+    let prot_all = eval("protein(all)");
+    assert!(!prot_all.contains(orphan_id));
+    assert_eq!(prot_all.len(), 3);
+    assert_eq!(
+        eval("NOT protein(all)").iter().collect::<Vec<_>>(),
+        vec![orphan_id]
+    );
+    assert_eq!(
+        eval("protein(reviewed = true AND chain(source = 'pdb'))"),
+        expected_egfr
+    );
+
+    let pdb_id = fx
+        .p3d
+        .companion_p1d()
+        .metadata()
+        .lookup_accession("1M17_A")
+        .expect("1M17_A")
+        .get();
+    assert_eq!(
+        eval("chain(source = 'pdb' AND cofactor = 'ZN')")
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![pdb_id]
+    );
+
+    // `clusters_of` prevents multi-service negation split-brain & protein-space leakage:
+    assert_eq!(eval("clusters_of(family != 'PF00069')"), expected_non_egfr);
+    assert!(eval("clusters_of(source = 'pdb' AND plddt >= 90)").is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_clusters_of_retains_1d_only_seeds_and_guards_untaxed_clade() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let pvtax = build_synthetic_pvtax(tmp.path())?;
+    let seq_1d_human = "MACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVW";
+    let seq_3d_mouse = "MACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVA";
+
+    // Build `.p3d` containing ONLY `seq_3d_mouse` (`P99999_MOUSE`); `seq_1d_human` has NO 3D chain!
+    let p3d_path = tmp.path().join("structures.p3d");
+    let mut pw = StructureVaultWriter::new();
+    push_fixture_chain(
+        &mut pw,
+        FixtureChainSpec {
+            acc: "AF-P99999-F1",
+            sec: Some("KIN_MOUSE"),
+            seq_str: seq_3d_mouse,
+            tax: Some(562),
+            src: StructureSource::AfdbSwissProt,
+            qual_q: 90,
+            cof: None,
+        },
+    )?;
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+
+    // Build `.pvault` cluster with BOTH 1D-only `P88888_HUMAN` and 3D-modeled `P99999_MOUSE` in cluster 0.
+    let sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID MixedCluster\n#=GF AC PF90010.1\n",
+            "#=GS sp|P88888|KIN_HUMAN DE Human 1D-only kinase OS=Homo sapiens OX=9606 GN=KINH PE=1 SV=1\n",
+            "#=GS sp|P99999|KIN_MOUSE DE Mouse 3D kinase OS=Escherichia coli OX=562 GN=KINM PE=1 SV=1\n",
+            "sp|P88888|KIN_HUMAN {seq_1d_human}\n",
+            "sp|P99999|KIN_MOUSE {seq_3d_mouse}\n",
+            "//\n",
+        ),
+        seq_1d_human = seq_1d_human,
+        seq_3d_mouse = seq_3d_mouse
+    );
+    let pv_path = tmp.path().join("mixed.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    vw.set_taxonomy_fallback(Arc::clone(&pvtax));
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+    vw.finish(&pv_path)?;
+
+    let taxed_reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&pv_path)?)?.with_taxonomy(Arc::clone(&pvtax)),
+    );
+    let untaxed_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+    let taxed_svc = VaultService::new(taxed_reader).with_structure_vault(Arc::clone(&p3d));
+    let untaxed_svc = VaultService::new(untaxed_reader).with_structure_vault(Arc::clone(&p3d));
+
+    // 1D-only human seed expands to cluster 0 and projects to mouse 3D chain 0!
+    let bm_species = eval_p3d_chain_filter_expr(
+        &p3d,
+        &[&taxed_svc],
+        &FilterExpr::parse("clusters_of(species = 'HUMAN')")?,
+    )?;
+    assert_eq!(bm_species.iter().collect::<Vec<_>>(), vec![0]);
+
+    // Scope invariance: narrowed `scope` matches full-universe result intersected with `scope`.
+    let bm_narrow = eval_p3d_chain_filter_expr(
+        &p3d,
+        &[&taxed_svc],
+        &FilterExpr::parse("source = 'afdb' AND clusters_of(species = 'HUMAN')")?,
+    )?;
+    assert_eq!(bm_narrow, bm_species);
+
+    // Untaxed companion service must NOT trigger a missing-pvtax error when another service provides taxonomy.
+    let bm_clade = eval_p3d_chain_filter_expr(
+        &p3d,
+        &[&taxed_svc, &untaxed_svc],
+        &FilterExpr::parse("clusters_of(clade = 'Mammalia')")?,
+    )?;
+    assert_eq!(bm_clade.iter().collect::<Vec<_>>(), vec![0]);
+    Ok(())
+}
+
+#[test]
+fn test_chain_count_prebuilt_sidecar_only_missing_skips_exempt_fallback() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let p3d_path = tmp.path().join("non_exempt_260.p3d");
+    let seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let mut pw = StructureVaultWriter::new();
+    // Add 260 chains (> 256 exempt threshold) with two chains mapping to P00001.
+    for i in 0..260u32 {
+        let acc = if i < 2 {
+            format!("1TST_{i}")
+        } else {
+            format!("AF-P{i:05}-F1")
+        };
+        let sec = if i < 2 {
+            Some("P00001".to_owned())
+        } else {
+            Some(format!("P{i:05}"))
+        };
+        let src = if i == 0 {
+            StructureSource::WwPdb
+        } else {
+            StructureSource::AfdbSwissProt
+        };
+        push_fixture_chain(
+            &mut pw,
+            FixtureChainSpec {
+                acc: &acc,
+                sec: sec.as_deref(),
+                seq_str: seq,
+                tax: Some(9606),
+                src,
+                qual_q: if src.is_experimental() { 36 } else { 90 },
+                cof: None,
+            },
+        )?;
+    }
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+
+    let sto = format!("# STOCKHOLM 1.0\nsp|P00001|T1_HUMAN {seq}\n//\n");
+    let pv_path = tmp.path().join("non_exempt.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+    vw.finish(&pv_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+    let svc = VaultService::new(reader)
+        .with_p3d_join_policy(crate::service::P3dJoinLoadPolicy::PrebuiltSidecarOnly)
+        .with_structure_vault(Arc::clone(&p3d));
+    assert!(svc.requires_p3d_join_sidecar());
+    assert!(svc.p3d_join_bitmaps().is_none());
+
+    let mut u_p3d = RoaringBitmap::new();
+    u_p3d.insert_range(0..260);
+    assert!(
+        eval_p3d_chain_filter_expr(&p3d, &[&svc], &FilterExpr::parse("chain_count >= 2")?)?
+            .is_empty(),
+        "Missing .p3djoin under PrebuiltSidecarOnly must NOT run exempt certification fallback"
+    );
+    assert_eq!(
+        eval_p3d_chain_filter_expr(&p3d, &[&svc], &FilterExpr::parse("chain_count = 1")?)?,
+        u_p3d
+    );
+    Ok(())
+}
+
+struct PeAuthorityFixture {
+    _tmp: tempfile::TempDir,
+    p3d: Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    sprot_svc: VaultService<LocalMmapStorage>,
+    pfam_svc: VaultService<LocalMmapStorage>,
+    uniref_svc: VaultService<LocalMmapStorage>,
+}
+
+fn build_pe_authority_p3d(
+    dir: &std::path::Path,
+    seq_c0: &str,
+    seq_c1: &str,
+    seq_c2: &str,
+    seq_c3: &str,
+) -> anyhow::Result<Arc<StructureVaultReader<LocalP3dMmapStorage>>> {
+    let p3d_path = dir.join("pe_authority.p3d");
+    let mut pw = StructureVaultWriter::new();
+    for spec in [
+        FixtureChainSpec {
+            acc: "AF-P00533-F1",
+            sec: Some("DOMX_HUMAN"),
+            seq_str: seq_c0,
+            tax: Some(9606),
+            src: StructureSource::AfdbSwissProt,
+            qual_q: 92,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "1ISO_A",
+            sec: Some("DOMX_HUMAN"),
+            seq_str: seq_c1,
+            tax: Some(9606),
+            src: StructureSource::WwPdb,
+            qual_q: 40,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "7ORP_A",
+            sec: None,
+            seq_str: seq_c2,
+            tax: None,
+            src: StructureSource::WwPdb,
+            qual_q: 50,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "2DOM_A",
+            sec: Some("ONLYDOM_HUMAN"),
+            seq_str: seq_c3,
+            tax: Some(9606),
+            src: StructureSource::WwPdb,
+            qual_q: 44,
+            cof: None,
+        },
+    ] {
+        push_fixture_chain(&mut pw, spec)?;
+    }
+    pw.finish(&p3d_path)?;
+    Ok(Arc::new(StructureVaultReader::open(
+        LocalP3dMmapStorage::open(&p3d_path)?,
+    )?))
+}
+
+fn build_pe_authority_fixture() -> anyhow::Result<PeAuthorityFixture> {
+    let tmp = tempfile::tempdir()?;
+    let pvtax = build_synthetic_pvtax(tmp.path())?;
+    let dom_a = "MACDEFGHIKLMNPQRSTVWYACDEFGHIK";
+    let seq_c0 = format!("{dom_a}LMNPQRSTVWYACDEFGHIKLMNPQRSTVW");
+    let seq_c1 = format!("{dom_a}GGGGGGGGGGSSSSSSSSSSTTTTTTTTTT");
+    let seq_c2 = "MAAAAAAAAAANNNNNNNNNNCCCCCCCCCCDDDDDDDDDDEEEEEEEEEELLLLLLLLLL";
+    let seq_c3 = format!("{dom_a}AAAAAAAAAAVVVVVVVVVVCCCCCCCCCC");
+    let p3d = build_pe_authority_p3d(tmp.path(), &seq_c0, &seq_c1, seq_c2, &seq_c3)?;
+
+    let sprot_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GS sp|P00533|EGFR_HUMAN DE Receptor kinase OS=Homo sapiens OX=9606 GN=EGFR PE=1 SV=2\n",
+            "sp|P00533|EGFR_HUMAN {seq_c0}\n//\n",
+        ),
+        seq_c0 = seq_c0
+    );
+    let sprot_svc = build_test_vault_svc(
+        tmp.path(),
+        "sprot_pe.pvault",
+        &sprot_sto,
+        VaultEntityKind::FullLengthProtein,
+        None,
+        &pvtax,
+        &p3d,
+    )?;
+
+    let uniref_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GS DOMX_HUMAN DE Unreviewed isoform OS=Homo sapiens OX=9606\n",
+            "DOMX_HUMAN {seq_c1}\n//\n",
+        ),
+        seq_c1 = seq_c1
+    );
+    let uniref_svc = build_test_vault_svc(
+        tmp.path(),
+        "uniref_pe.pvault",
+        &uniref_sto,
+        VaultEntityKind::FullLengthProtein,
+        None,
+        &pvtax,
+        &p3d,
+    )?;
+
+    let pfam_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID Pkinase\n#=GF AC PF00069.1\n",
+            "#=GS DOMX_HUMAN/1-30 DE Kinase domain TaxID=9606\n",
+            "#=GS ONLYDOM_HUMAN/1-30 DE Domain-only kinase TaxID=9606\n",
+            "DOMX_HUMAN/1-30 {dom_a}\n",
+            "ONLYDOM_HUMAN/1-30 {dom_a}\n//\n",
+        ),
+        dom_a = dom_a
+    );
+    let pfam_svc = build_test_vault_svc(
+        tmp.path(),
+        "pfam_pe.pvault",
+        &pfam_sto,
+        VaultEntityKind::DomainSlice,
+        Some(PfamTier::Seed),
+        &pvtax,
+        &p3d,
+    )?;
+
+    Ok(PeAuthorityFixture {
+        _tmp: tmp,
+        p3d,
+        sprot_svc,
+        pfam_svc,
+        uniref_svc,
+    })
+}
+
+fn build_test_vault_svc(
+    dir: &std::path::Path,
+    file_name: &str,
+    sto: &str,
+    kind: VaultEntityKind,
+    tier_opt: Option<PfamTier>,
+    pvtax: &Arc<TaxPvtaxView>,
+    p3d: &Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+) -> anyhow::Result<VaultService<LocalMmapStorage>> {
+    let path = dir.join(file_name);
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(kind);
+    vw.set_taxonomy_fallback(Arc::clone(pvtax));
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| {
+        if let Some(tier) = tier_opt {
+            let tiers = vec![tier as u8; c.members.len()];
+            vw.add_cluster_with_tiers(c, &tiers)
+        } else {
+            vw.add_cluster(c)
+        }
+    })?;
+    vw.finish(&path)?;
+    Ok(VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&path)?)?.with_taxonomy(Arc::clone(pvtax)),
+    ))
+    .with_structure_vault(Arc::clone(p3d)))
+}
+
+#[test]
+fn test_curated_pe_authority_masks_unannotated_pe0_including_mn_joins() -> anyhow::Result<()> {
+    let fx = build_pe_authority_fixture()?;
+    let p3d = &fx.p3d;
+    let services = [&fx.sprot_svc, &fx.pfam_svc, &fx.uniref_svc];
+    let eval = |q: &str| {
+        eval_p3d_chain_filter_expr(p3d, &services, &FilterExpr::parse(q).unwrap()).unwrap()
+    };
+    let cid = |acc: &str| {
+        p3d.companion_p1d()
+            .metadata()
+            .lookup_accession(acc)
+            .expect(acc)
+            .get()
+    };
+    let (c0, c1, c2, c3) = (
+        cid("AF-P00533-F1"),
+        cid("1ISO_A"),
+        cid("7ORP_A"),
+        cid("2DOM_A"),
+    );
+
+    // Top-level authoritative PE resolution (`INV-P3D-PE-AUTHORITY-5`):
+    assert!(eval("pe = 0 AND pe >= 1").is_empty());
+    assert_eq!(eval("pe = 0"), eval("NOT (pe >= 1)"));
+    assert_eq!(eval("pe = 1").iter().collect::<Vec<_>>(), vec![c0]);
+    let mut expected_pe0 = vec![c1, c2, c3];
+    expected_pe0.sort_unstable();
+    assert_eq!(eval("pe = 0").iter().collect::<Vec<_>>(), expected_pe0);
+
+    // Inside `protein(...)` under Option A (`INV-P3D-PROTEIN-AUTHORITY-6`): universe is strictly
+    // `full_length_scope` (`FullLengthProtein`-owned chains only), excluding `c3` (DomainSlice-only)
+    // and `c2` (orphan) uniformly across both positive and negated predicates.
+    assert!(eval("protein(pe = 0) AND protein(pe >= 1)").is_empty());
+    assert!(eval("protein(pe = 0 AND pe >= 1)").is_empty());
+    assert_eq!(eval("protein(pe = 1)").iter().collect::<Vec<_>>(), vec![c0]);
+    assert_eq!(eval("protein(pe = 0)").iter().collect::<Vec<_>>(), vec![c1]);
+    assert_eq!(
+        eval("protein(NOT (pe >= 1))").iter().collect::<Vec<_>>(),
+        vec![c1]
+    );
+    assert_eq!(eval("protein(pe = 0)"), eval("protein(NOT (pe >= 1))"));
+    Ok(())
+}
+
+struct MultiVaultAuthorityFixture {
+    _tmp: tempfile::TempDir,
+    p3d: Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    sprot_svc: VaultService<LocalMmapStorage>,
+    pfam_svc: VaultService<LocalMmapStorage>,
+    uniref_svc: VaultService<LocalMmapStorage>,
+    u_p3d: RoaringBitmap,
+    c_shared: u32,
+    c_uniref_only: u32,
+    c_dom_only: u32,
+    c_orphan: u32,
+    c_chim: u32,
+    c_n1: u32,
+    c_n2: u32,
+    c_sp_tax: u32,
+    c_sp_notax: u32,
+}
+
+#[derive(Copy, Clone)]
+struct AuthoritySeqs<'a> {
+    shared: &'a str,
+    uniref: &'a str,
+    dom_only: &'a str,
+    orphan: &'a str,
+    chim_core: &'a str,
+    multi: &'a str,
+}
+
+fn build_authority_p3d(
+    dir: &std::path::Path,
+    s: AuthoritySeqs<'_>,
+) -> anyhow::Result<Arc<StructureVaultReader<LocalP3dMmapStorage>>> {
+    let p3d_path = dir.join("authority.p3d");
+    let mut pw = StructureVaultWriter::new();
+    for spec in [
+        FixtureChainSpec {
+            acc: "AF-P10001-F1",
+            sec: Some("KIN1_HUMAN"),
+            seq_str: s.shared,
+            tax: Some(9606),
+            src: StructureSource::AfdbSwissProt,
+            qual_q: 94,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "AF-Q20002-F1",
+            sec: Some("UNR2_HUMAN"),
+            seq_str: s.uniref,
+            tax: Some(9606),
+            src: StructureSource::AfdbProteome,
+            qual_q: 85,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "AF-D30003-F1",
+            sec: Some("DOM3_HUMAN"),
+            seq_str: s.dom_only,
+            tax: Some(9606),
+            src: StructureSource::AfdbProteome,
+            qual_q: 80,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "7ORP_Z",
+            sec: None,
+            seq_str: s.orphan,
+            tax: None,
+            src: StructureSource::WwPdb,
+            qual_q: 40,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "1CHM_A",
+            sec: Some("P40004"),
+            seq_str: s.chim_core,
+            tax: Some(9606),
+            src: StructureSource::WwPdb,
+            qual_q: 35,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "AF-P50005-F1",
+            sec: Some("MULT_HUMAN"),
+            seq_str: s.multi,
+            tax: Some(9606),
+            src: StructureSource::AfdbSwissProt,
+            qual_q: 95,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "1MN2_A",
+            sec: Some("P50005"),
+            seq_str: s.multi,
+            tax: Some(9606),
+            src: StructureSource::WwPdb,
+            qual_q: 38,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "1TAX_A",
+            sec: Some("FOO_ECOLI"),
+            seq_str: s.orphan,
+            tax: Some(9606),
+            src: StructureSource::WwPdb,
+            qual_q: 42,
+            cof: None,
+        },
+        FixtureChainSpec {
+            acc: "1NTX_A",
+            sec: Some("BAR_ECOLI"),
+            seq_str: s.orphan,
+            tax: None,
+            src: StructureSource::WwPdb,
+            qual_q: 42,
+            cof: None,
+        },
+    ] {
+        push_fixture_chain(&mut pw, spec)?;
+    }
+    pw.finish(&p3d_path)?;
+    Ok(Arc::new(StructureVaultReader::open(
+        LocalP3dMmapStorage::open(&p3d_path)?,
+    )?))
+}
+
+fn build_authority_vaults(
+    dir: &std::path::Path,
+    s: AuthoritySeqs<'_>,
+    pvtax: &Arc<TaxPvtaxView>,
+    p3d: &Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+) -> anyhow::Result<(
+    VaultService<LocalMmapStorage>,
+    VaultService<LocalMmapStorage>,
+    VaultService<LocalMmapStorage>,
+)> {
+    let seq_chim_a = format!("MIIIIIVVVV{}", s.chim_core); // len 50 (40/50 = 80% cov)
+    let seq_chim_b = format!("MDDDDDDEEEEEEKKKKKKRRR{}", s.chim_core); // len 62 (40/62 = 65% cov)
+    let sprot_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GS sp|P10001|KIN1_HUMAN DE Curated kinase OS=Homo sapiens OX=9606 GN=KIN1 PE=1 SV=1\n",
+            "sp|P10001|KIN1_HUMAN {seq_shared}\n//\n",
+            "# STOCKHOLM 1.0\n",
+            "#=GS sp|P40004|CHMA_HUMAN DE Alpha chimeric subunit OS=Homo sapiens OX=9606 GN=CHMA PE=1 SV=1\n",
+            "sp|P40004|CHMA_HUMAN {seq_chim_a}\n//\n",
+            "# STOCKHOLM 1.0\n",
+            "#=GS sp|P40004|CHMB_HUMAN DE Beta chimeric subunit OS=Homo sapiens OX=9606 GN=CHMB PE=2 SV=1\n",
+            "sp|P40004|CHMB_HUMAN {seq_chim_b}\n//\n",
+            "# STOCKHOLM 1.0\n",
+            "#=GS sp|P50005|MULT_HUMAN DE Multi-chain kinase OS=Homo sapiens OX=9606 GN=MULT PE=1 SV=1\n",
+            "sp|P50005|MULT_HUMAN {seq_multi}\n//\n",
+        ),
+        seq_shared = s.shared,
+        seq_chim_a = seq_chim_a,
+        seq_chim_b = seq_chim_b,
+        seq_multi = s.multi,
+    );
+    let sprot_svc = build_test_vault_svc(
+        dir,
+        "sprot_auth.pvault",
+        &sprot_sto,
+        VaultEntityKind::FullLengthProtein,
+        None,
+        pvtax,
+        p3d,
+    )?;
+    let uniref_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GS UniRef100_P10001 DE Unreviewed copy OS=Homo sapiens OX=9606\n",
+            "UniRef100_P10001 {seq_shared}\n//\n",
+            "# STOCKHOLM 1.0\n",
+            "#=GS UniRef100_Q20002 DE Unreviewed protein OS=Homo sapiens OX=9606\n",
+            "UniRef100_Q20002 {seq_uniref}\n//\n",
+        ),
+        seq_shared = s.shared,
+        seq_uniref = s.uniref,
+    );
+    let uniref_svc = build_test_vault_svc(
+        dir,
+        "uniref_auth.pvault",
+        &uniref_sto,
+        VaultEntityKind::FullLengthProtein,
+        None,
+        pvtax,
+        p3d,
+    )?;
+    let pfam_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID Pkinase\n#=GF AC PF00069.1\n",
+            "#=GS P10001_HUMAN/21-50 DE Kinase dom TaxID=9606\n",
+            "#=GS D30003_HUMAN/1-30 DE Dom-only kinase TaxID=9606\n",
+            "#=GS P40004_HUMAN/1-30 DE Chimeric kinase TaxID=9606\n",
+            "#=GS MULT_HUMAN/1-30 DE Multi-chain AFDB-only domain TaxID=9606\n",
+            "P10001_HUMAN/21-50 {d_shared}\n",
+            "D30003_HUMAN/1-30 {d_dom}\n",
+            "P40004_HUMAN/1-30 {chim_core}\n",
+            "MULT_HUMAN/1-30 {d_multi}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID Pkinase_Tyr\n#=GF AC PF07714.1\n",
+            "#=GS Q20002_HUMAN/1-30 DE Tyr kinase TaxID=9606\n",
+            "#=GS P40004_HUMAN/1-30 DE Chimeric tyr TaxID=9606\n",
+            "Q20002_HUMAN/1-30 {d_uniref}\n",
+            "P40004_HUMAN/1-30 {chim_core}\n//\n",
+        ),
+        d_shared = &s.shared[20..50],
+        d_dom = &s.dom_only[0..30],
+        chim_core = &s.chim_core[0..30],
+        d_multi = &s.multi[0..30],
+        d_uniref = &s.uniref[0..30],
+    );
+    let pfam_svc = build_test_vault_svc(
+        dir,
+        "pfam_auth.pvault",
+        &pfam_sto,
+        VaultEntityKind::DomainSlice,
+        Some(PfamTier::Rp15),
+        pvtax,
+        p3d,
+    )?;
+    Ok((sprot_svc, pfam_svc, uniref_svc))
+}
+
+fn build_multi_vault_authority_fixture() -> anyhow::Result<MultiVaultAuthorityFixture> {
+    let tmp = tempfile::tempdir()?;
+    let pvtax = build_synthetic_pvtax(tmp.path())?;
+    let seqs = AuthoritySeqs {
+        shared: "MKTIILSYIFCLVFADDDDDDDDDDEEEEEEEEEEKKKKKKKKKKRRRRRRRRRRHHHHH",
+        uniref: "MDDDDDDDDDDEEEEEEEEEEKKKKKKKKKKRRRRRRRRRRHHHHHHHHHHGGGGGGGGG",
+        dom_only: "MSSSSSSSSSSTTTTTTTTTTAAAAAAAAAAVVVVVVVVVVLLLLLLLLLLIIIIIIIII",
+        orphan: "MPPPPPPPPPPGGGGGGGGGGSSSSSSSSSSTTTTTTTTTTAAAAAAAAAAVVVVVVVVV",
+        chim_core: "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+        multi: "MACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDE",
+    };
+    let p3d = build_authority_p3d(tmp.path(), seqs)?;
+    let (sprot_svc, pfam_svc, uniref_svc) = build_authority_vaults(tmp.path(), seqs, &pvtax, &p3d)?;
+
+    let cid = |acc: &str| {
+        p3d.companion_p1d()
+            .metadata()
+            .lookup_accession(acc)
+            .expect(acc)
+            .get()
+    };
+    let mut u_p3d = RoaringBitmap::new();
+    u_p3d.insert_range(0..9);
+    Ok(MultiVaultAuthorityFixture {
+        _tmp: tmp,
+        c_shared: cid("AF-P10001-F1"),
+        c_uniref_only: cid("AF-Q20002-F1"),
+        c_dom_only: cid("AF-D30003-F1"),
+        c_orphan: cid("7ORP_Z"),
+        c_chim: cid("1CHM_A"),
+        c_n1: cid("AF-P50005-F1"),
+        c_n2: cid("1MN2_A"),
+        c_sp_tax: cid("1TAX_A"),
+        c_sp_notax: cid("1NTX_A"),
+        p3d,
+        sprot_svc,
+        pfam_svc,
+        uniref_svc,
+        u_p3d,
+    })
+}
+
+#[test]
+fn test_protein_scope_vault_authority_shadowing_and_domain_orthogonality() -> anyhow::Result<()> {
+    let fx = build_multi_vault_authority_fixture()?;
+    // Deliberately pass `uniref` and `pfam` BEFORE `sprot` to verify deterministic authority ordering.
+    let services = [&fx.uniref_svc, &fx.pfam_svc, &fx.sprot_svc];
+    let eval = |q: &str| {
+        eval_p3d_chain_filter_expr(&fx.p3d, &services, &FilterExpr::parse(q).unwrap()).unwrap()
+    };
+
+    // 1. `sprot` shadows `uniref30` and `pfam_a` never leaks unreviewed/slice attributes:
+    assert!(eval("protein(reviewed = true) AND protein(reviewed = false)").is_empty());
+    assert!(
+        eval("protein(has_signal_peptide = true) AND protein(has_signal_peptide = false)")
+            .is_empty()
+    );
+    assert!(
+        eval("protein(has_intact_n_term = true) AND protein(has_intact_n_term = false)").is_empty()
+    );
+    assert!(eval("protein(reviewed = true)").contains(fx.c_shared));
+    assert!(!eval("protein(reviewed = false)").contains(fx.c_shared));
+    assert!(eval("protein(reviewed = false)").contains(fx.c_uniref_only));
+    assert!(!eval("protein(reviewed = false)").contains(fx.c_dom_only));
+
+    // `protein(reviewed = false)` agrees with top-level `reviewed = false` on FullLength-owned chains
+    let full_owned = eval("protein(len >= 0)");
+    assert_eq!(
+        eval("protein(reviewed = false)"),
+        &eval("reviewed = false") & &full_owned
+    );
+
+    // 2. Orthogonal `DomainSlice` layer composes with `FullLengthProtein` under AND / NOT:
+    let rev_and_kinase = eval("protein(reviewed = true AND arch = 'PF00069')");
+    assert!(rev_and_kinase.contains(fx.c_shared));
+    assert!(rev_and_kinase.contains(fx.c_chim));
+    assert!(rev_and_kinase.contains(fx.c_n1));
+    assert!(!rev_and_kinase.contains(fx.c_n2));
+    assert!(!rev_and_kinase.contains(fx.c_dom_only));
+
+    assert_eq!(
+        eval("protein(len >= 50 AND NOT (arch = 'PF00069'))"),
+        eval("protein(len >= 50 AND arch != 'PF00069')")
+    );
+    assert!(eval("protein(len >= 50 AND arch != 'PF00069')").contains(fx.c_uniref_only));
+    assert!(eval("protein(len >= 50 AND arch != 'PF00069')").contains(fx.c_n2));
+    assert!(!eval("protein(len >= 50 AND arch != 'PF00069')").contains(fx.c_shared));
+
+    // 3. `species` secondary-accession `tax_id == 0` gate (`INV-SPECIES-MNEMONIC-UNIFIED-8`):
+    let ecoli_chains = eval("species = 'ECOLI'");
+    assert!(
+        !ecoli_chains.contains(fx.c_sp_tax),
+        "Chain with tax_id=9606 must NOT match stale _ECOLI secondary accession"
+    );
+    assert!(
+        ecoli_chains.contains(fx.c_sp_notax),
+        "Chain with tax_id=0 must still match _ECOLI secondary accession"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_protein_scope_chimeric_multichain_abs_and_optimizer_invariance() -> anyhow::Result<()> {
+    let fx = build_multi_vault_authority_fixture()?;
+    let services = [&fx.sprot_svc, &fx.pfam_svc, &fx.uniref_svc];
+    let opt_cfg = crate::dsl::OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized);
+    let eval_checked = |q: &str| -> RoaringBitmap {
+        let expr = FilterExpr::parse(q).unwrap();
+        let unopt = eval_p3d_chain_filter_expr(&fx.p3d, &services, &expr).unwrap();
+        let opt = crate::dsl::optimize_filter_expr_with_config(&expr, opt_cfg).expr;
+        let after = eval_p3d_chain_filter_expr(&fx.p3d, &services, &opt).unwrap();
+        assert_eq!(
+            unopt, after,
+            "optimizer invariance failed for `{q}` -> {opt:?}"
+        );
+        unopt
+    };
+
+    // 1. Chimeric M:1 row-coupling & native positive `pe` (Option A excludes `c_dom_only`):
+    assert!(eval_checked("protein(pe = 1 AND len = 62)").is_empty());
+    assert!(eval_checked("protein(pe = 2 AND len = 62)").contains(fx.c_chim));
+    assert!(!eval_checked("protein(pe = 1 OR arch = 'PF00069')").contains(fx.c_dom_only));
+
+    // 2. Chimeric double-negation & nested Mixed And-of-Or invariance:
+    for q in [
+        "protein(len = 50 AND NOT (NOT (len = 62)))",
+        "protein(len = 50 AND (NOT (NOT (len = 62)) OR len = 999))",
+        "protein(NOT (NOT (len = 50) OR NOT (len = 62)))",
+        "protein(len = 50 AND ((len = 62 AND arch = 'PF00069') OR gravy < -5.0))",
+        "protein(len = 50 AND (len = 62 AND arch = 'PF00069'))",
+        "protein(description ~= 'Alpha' AND description !~= 'Beta')",
+        "protein(len NOT BETWEEN 0 AND 65535)",
+        "protein(gravy NOT BETWEEN -5.0 AND 5.0)",
+        "protein(tm_helices NOT BETWEEN 0 AND 255)",
+        "protein(family_id NOT BETWEEN 0 AND 4294967294)",
+        "protein(family_id = 0 AND family_id = 1)",
+        "protein(gravy >= -5.0)",
+        "protein(tm_helices >= 0)",
+        "protein(longest_idr >= 0)",
+        "protein(has_3d = false)",
+        "protein(has_3d != true)",
+        "protein(NOT (has_3d = true))",
+        "protein(chain(ALL))",
+        "protein(clusters_of(ALL))",
+        "protein(clusters_of(arch = 'PF00069'))",
+    ] {
+        let _ = eval_checked(q);
+    }
+    assert!(eval_checked("protein(len = 50 AND NOT (NOT (len = 62)))").contains(fx.c_chim));
+    assert!(eval_checked("protein(len NOT BETWEEN 0 AND 65535)").is_empty());
+    assert!(eval_checked("protein(has_3d = false)").is_empty());
+    assert!(eval_checked("protein(has_3d != true)").is_empty());
+    assert!(eval_checked("protein(NOT (has_3d = true))").is_empty());
+    assert!(eval_checked("protein(family_id = 0 AND family_id = 1)").contains(fx.c_chim));
+    assert_eq!(
+        eval_checked("protein(chain(ALL))"),
+        eval_checked("protein(has_3d = true)")
+    );
+
+    // 3. Multi-chain 1:N zero-smearing & scope invariance (`s_multi -> {c_n1, c_n2}`):
+    let mc_q = "protein(len = 65 AND (arch = 'PF00069' OR gravy > 10.0))";
+    let mc_full = eval_checked(mc_q);
+    assert!(mc_full.contains(fx.c_n1));
+    assert!(
+        !mc_full.contains(fx.c_n2),
+        "1:N chain c_n2 (lacking PF00069) must NOT be smeared from c_n1"
+    );
+    let mut scope_n2 = RoaringBitmap::new();
+    scope_n2.insert(fx.c_n2);
+    let mc_narrow = eval_p3d_chain_filter_expr_with_precision(
+        &fx.p3d,
+        &services,
+        &FilterExpr::parse(&format!("accession = '1MN2_A' AND ({mc_q})"))?,
+        FilterFloatPrecision::Quantized,
+    )?;
+    assert_eq!(&mc_full & &scope_n2, mc_narrow);
+
+    // 4. Positive `ABS(...)` parity & `FilterScope::Protein` tautology on DomainSlice-only + chimeric:
+    assert_eq!(
+        eval_checked("protein(ABS(len - 50) > 20)"),
+        eval_checked("protein(ABS(len - 50) >= 21)")
+    );
+    assert_eq!(
+        eval_checked("protein(ABS(gravy) >= 0)"),
+        eval_checked("protein(ABS(gravy) > 0 OR ABS(gravy) = 0)")
+    );
+    assert_eq!(
+        eval_checked("protein(ABS(len) >= 0)"),
+        eval_checked("protein(len >= 0)")
+    );
+    assert!(!eval_checked("protein(ABS(gravy) >= 0)").contains(fx.c_dom_only));
+    assert!(
+        !eval_checked("protein(NOT (len = 40) AND NOT (arch = 'PF00069'))").contains(fx.c_orphan)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_protein_scope_universe_mask_preserves_secondary_joined_seq() -> anyhow::Result<()> {
+    let fx = build_multi_vault_authority_fixture()?;
+    // Mask out the first chimeric sequence `sp|P40004|CHMA_HUMAN` (len=50), keeping
+    // `sp|P40004|CHMB_HUMAN` (len=62) active!
+    let excluded_sid = fx
+        .sprot_svc
+        .reader()
+        .metadata()
+        .lookup_accession("sp|P40004|CHMA_HUMAN")
+        .expect("P40004 CHMA")
+        .get();
+    let mut masked_sprot = fx.sprot_svc.clone();
+    let mut mask = RoaringBitmap::new();
+    for sid in 0..fx.sprot_svc.reader().metadata().num_seqs() {
+        if sid != excluded_sid {
+            mask.insert(sid);
+        }
+    }
+    masked_sprot.universe_mask_len = Some(mask.len());
+    masked_sprot.universe_mask = Some(Arc::new(mask));
+
+    let services = [&masked_sprot, &fx.pfam_svc, &fx.uniref_svc];
+    let eval = |q: &str| {
+        eval_p3d_chain_filter_expr(&fx.p3d, &services, &FilterExpr::parse(q).unwrap()).unwrap()
+    };
+    // `c_chim` must remain in `linked_scope` and `protein_owned_slices` via its unmasked row (len = 62, pe = 2).
+    assert!(eval("protein(ALL)").contains(fx.c_chim));
+    assert!(eval("protein(len = 62)").contains(fx.c_chim));
+    assert!(!eval("protein(len = 50)").contains(fx.c_chim));
+    Ok(())
+}
+
+#[test]
+fn proptest_protein_scope_multivault_boolean_and_optimizer_laws() -> anyhow::Result<()> {
+    const LEAF_POOL: &[&str] = &[
+        "reviewed = true",
+        "reviewed = false",
+        "reviewed != true",
+        "reviewed != false",
+        "is_centroid = true",
+        "is_centroid != true",
+        "has_signal_peptide = true",
+        "has_signal_peptide != true",
+        "has_intact_n_term = true",
+        "has_intact_n_term != true",
+        "has_intact_c_term = true",
+        "has_intact_c_term != true",
+        "has_3d = true",
+        "has_3d != true",
+        "pe = 1",
+        "pe != 1",
+        "len = 50",
+        "len = 62",
+        "len = 65",
+        "len != 60",
+        "gravy >= -5.0",
+        "arch = 'PF00069'",
+        "arch != 'PF00069'",
+        "tier = 'rp15'",
+        "description ~= 'Alpha'",
+        "description !~= 'Beta'",
+        "gene NOT IN ('KIN1', 'CHMA')",
+        "chain(plddt >= 90)",
+    ];
+    let fx = build_multi_vault_authority_fixture()?;
+    let services = [&fx.sprot_svc, &fx.pfam_svc, &fx.uniref_svc];
+    let opt_cfg = crate::dsl::OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized);
+    let non_chim = {
+        let mut bm = fx.u_p3d.clone();
+        bm.remove(fx.c_chim);
+        bm
+    };
+
+    let strat = proptest::sample::select(LEAF_POOL)
+        .prop_map(str::to_owned)
+        .prop_recursive(2, 6, 2, |inner| {
+            prop_oneof![
+                1 => inner.clone().prop_map(|e| format!("NOT ({e})")),
+                2 => (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("({a} AND {b})")),
+                2 => (inner.clone(), inner).prop_map(|(a, b)| format!("({a} OR {b})")),
+            ]
+        });
+
+    let mut runner =
+        proptest::test_runner::TestRunner::new(proptest::test_runner::Config::with_cases(48));
+    runner
+        .run(&(strat.clone(), strat), |(a, b)| {
+            let eval_p = |inner: &str| {
+                let e = FilterExpr::parse(&format!("protein({inner})")).unwrap();
+                let unopt = eval_p3d_chain_filter_expr(&fx.p3d, &services, &e).unwrap();
+                let opt = crate::dsl::optimize_filter_expr_with_config(&e, opt_cfg).expr;
+                let after = eval_p3d_chain_filter_expr(&fx.p3d, &services, &opt).unwrap();
+                prop_assert_eq!(
+                    &unopt,
+                    &after,
+                    "opt mismatch for protein({}): {:?}",
+                    inner,
+                    opt
+                );
+                Ok(unopt)
+            };
+            let full_scope = eval_p("ALL")?;
+            let pa = eval_p(&a)?;
+            let pb = eval_p(&b)?;
+            prop_assert!(pa.is_subset(&full_scope));
+            prop_assert!(pb.is_subset(&full_scope));
+            prop_assert!(!pa.contains(fx.c_orphan));
+            prop_assert!(!pa.contains(fx.c_dom_only));
+
+            // Inner disjunctive De Morgan holds unconditionally across ALL chains:
+            let lhs_or = eval_p(&format!("NOT (({a}) OR ({b}))"))?;
+            let rhs_or = eval_p(&format!("(NOT ({a})) AND (NOT ({b}))"))?;
+            prop_assert_eq!(lhs_or, rhs_or);
+
+            // Inner conjunctive negation: `NOT A OR NOT B ⊆ NOT (A AND B)` unconditionally,
+            // and exact equality on non-chimeric chains:
+            let not_and = eval_p(&format!("NOT (({a}) AND ({b}))"))?;
+            let or_not = eval_p(&format!("(NOT ({a})) OR (NOT ({b}))"))?;
+            prop_assert!(or_not.is_subset(&not_and));
+            prop_assert_eq!(&or_not & &non_chim, &not_and & &non_chim);
+            Ok(())
+        })
+        .expect("multi-vault protein(...) proptest");
+    Ok(())
+}
+
+#[test]
+fn proptest_67_field_u_p3d_boolean_algebra_and_de_morgan_laws() -> anyhow::Result<()> {
+    let fx = build_demorgan_fixture()?;
+    let services = [&fx.sprot_svc, &fx.pfam_svc];
+    let mut runner =
+        proptest::test_runner::TestRunner::new(proptest::test_runner::Config::with_cases(64));
+    runner
+        .run(&(arb_chain_expr(), arb_chain_expr()), |(a, b)| {
+            let bm_a = eval_p3d_chain_filter_expr(&fx.p3d, &services, &a).unwrap();
+            let bm_b = eval_p3d_chain_filter_expr(&fx.p3d, &services, &b).unwrap();
+            let bm_not_a = eval_p3d_chain_filter_expr(
+                &fx.p3d,
+                &services,
+                &FilterExpr::Not(Box::new(a.clone())),
+            )
+            .unwrap();
+            prop_assert!((&bm_a & &bm_not_a).is_empty());
+            prop_assert_eq!(&bm_a | &bm_not_a, fx.u_p3d.clone());
+
+            // De Morgan: NOT (A AND B) == (NOT A) OR (NOT B)
+            let lhs = eval_p3d_chain_filter_expr(
+                &fx.p3d,
+                &services,
+                &FilterExpr::Not(Box::new(FilterExpr::And(vec![a.clone(), b.clone()]))),
+            )
+            .unwrap();
+            let rhs = eval_p3d_chain_filter_expr(
+                &fx.p3d,
+                &services,
+                &FilterExpr::Or(vec![
+                    FilterExpr::Not(Box::new(a)),
+                    FilterExpr::Not(Box::new(b)),
+                ]),
+            )
+            .unwrap();
+            prop_assert_eq!(lhs, rhs);
+            let _ = bm_b;
+            Ok(())
+        })
+        .expect("67-field U_p3d De Morgan proptest");
+    Ok(())
+}
+
+#[test]
+fn test_option_a_protein_scope_excludes_domain_only_and_zero_full_length_catalog()
+-> anyhow::Result<()> {
+    let fx = build_multi_vault_authority_fixture()?;
+    let services = [&fx.sprot_svc, &fx.pfam_svc, &fx.uniref_svc];
+    let eval = |q: &str| {
+        eval_p3d_chain_filter_expr(&fx.p3d, &services, &FilterExpr::parse(q).unwrap()).unwrap()
+    };
+
+    // Option A: `c_dom_only` is strictly excluded from ALL `protein(...)` queries, while
+    // remaining queryable at top-level `WHERE arch = 'PF00069'`.
+    assert!(eval("arch = 'PF00069'").contains(fx.c_dom_only));
+    for q in [
+        "protein(ALL)",
+        "protein(arch = 'PF00069')",
+        "protein(arch != 'PF00069')",
+        "protein(NOT (reviewed = true))",
+        "protein(reviewed != true)",
+        "protein(reviewed = false)",
+        "protein(NOT (pe >= 1))",
+        "protein(pe = 0)",
+        "protein(NOT (has_3d = true))",
+        "protein(has_3d != true)",
+        "protein(has_3d = false)",
+        "protein(len NOT BETWEEN 0 AND 65535)",
+    ] {
+        let bm = eval(q);
+        assert!(
+            !bm.contains(fx.c_dom_only),
+            "DomainSlice-only chain must be excluded from `{q}`, got {bm:?}"
+        );
+        assert!(
+            !bm.contains(fx.c_orphan),
+            "Orphan chain must be excluded from `{q}`, got {bm:?}"
+        );
+    }
+
+    // Zero `FullLengthProtein` vaults (`pfam_a` only): `protein(...)` cleanly returns empty,
+    // while zero-`.pdom` vaults (`sprot`/`uniref` without Pfam families) MUST still fail closed on `arch`.
+    for q in [
+        "protein(ALL)",
+        "protein(arch = 'PF00069')",
+        "protein(arch != 'PF00069')",
+        "protein(NOT (reviewed = true))",
+    ] {
+        let bm = eval_p3d_chain_filter_expr(&fx.p3d, &[&fx.pfam_svc], &FilterExpr::parse(q)?)?;
+        assert!(bm.is_empty(), "pfam-only `{q}` must return empty");
+    }
+    assert!(
+        eval_p3d_chain_filter_expr(
+            &fx.p3d,
+            &[&fx.sprot_svc],
+            &FilterExpr::parse("protein(arch = 'PF00069')")?,
+        )
+        .is_err(),
+        "zero-.pdom catalog must fail closed on `protein(arch = ...)`"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_all_67_canonical_fields_protein_scope_complement_and_boolean_polarity() -> anyhow::Result<()>
+{
+    let fx = build_multi_vault_authority_fixture()?;
+    let services = [&fx.sprot_svc, &fx.pfam_svc, &fx.uniref_svc];
+    let eval = |q: &str| {
+        eval_p3d_chain_filter_expr(&fx.p3d, &services, &FilterExpr::parse(q).unwrap()).unwrap()
+    };
+    let full_scope = eval("protein(ALL)");
+    let non_chim = {
+        let mut bm = full_scope.clone();
+        bm.remove(fx.c_chim);
+        bm
+    };
+
+    // All 67 canonical fields satisfy `protein(f != v) == protein(NOT (f = v))` and stay within `full_length_scope`.
+    for &(pos_raw, neg_opt) in ALL_67_CANONICAL_CLAUSE_PAIRS {
+        let pos_bm = eval(&format!("protein({pos_raw})"));
+        let not_bm = eval(&format!("protein(NOT ({pos_raw}))"));
+        assert!(
+            pos_bm.is_subset(&full_scope),
+            "subset violated for {pos_raw}"
+        );
+        assert!(
+            not_bm.is_subset(&full_scope),
+            "subset violated for NOT {pos_raw}"
+        );
+        assert!((&pos_bm & &not_bm).is_empty(), "overlap for {pos_raw}");
+        assert_eq!(&pos_bm | &not_bm, full_scope, "partition for {pos_raw}");
+        if let Some(neg_raw) = neg_opt {
+            // Skip `f = false` entries here (tested explicitly with `!=` below) because on chimeric chains
+            // `f = false` is positive existential while `f != true` is negated.
+            if !neg_raw.contains(" = false") && !neg_raw.contains(" = true") {
+                let inline_bm = eval(&format!("protein({neg_raw})"));
+                assert_eq!(
+                    inline_bm, not_bm,
+                    "protein({neg_raw}) diverged from protein(NOT ({pos_raw}))"
+                );
+            }
+        }
+    }
+
+    // All 6 boolean fields satisfy `f != v == NOT (f = v)` unconditionally on both top-level `U_p3d` and `protein(...)`:
+    for field in [
+        "reviewed",
+        "is_centroid",
+        "has_3d",
+        "has_signal_peptide",
+        "has_intact_n_term",
+        "has_intact_c_term",
+    ] {
+        for v in ["true", "false"] {
+            assert_eq!(
+                eval(&format!("{field} != {v}")),
+                eval(&format!("NOT ({field} = {v})")),
+                "top-level {field} != {v} vs NOT ({field} = {v})"
+            );
+            assert_eq!(
+                eval(&format!("protein({field} != {v})")),
+                eval(&format!("protein(NOT ({field} = {v}))")),
+                "protein({field} != {v}) vs protein(NOT ({field} = {v}))"
+            );
+        }
+    }
+
+    // Key Option A identities:
+    assert_eq!(eval("protein(pe = 0)"), eval("protein(NOT (pe >= 1))"));
+    assert_eq!(
+        &eval("protein(pe != 1)") & &non_chim,
+        &eval("protein(pe = 0 OR pe >= 2)") & &non_chim
+    );
+    assert!(eval("protein(has_3d = false)").is_empty());
+    assert!(eval("protein(has_3d != true)").is_empty());
+    assert!(eval("protein(NOT (has_3d = true))").is_empty());
+    assert!(eval("protein(len NOT BETWEEN 0 AND 65535)").is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_chimeric_m1_boolean_polarity_and_optimizer_invariance() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let pvtax = build_synthetic_pvtax(tmp.path())?;
+    let core = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"; // len 40
+    // Row A: sp| reviewed=true, centroid=true, signal peptide (MKTIILSYIFCLVFA prefix), intact termini
+    let seq_a = format!("MKTIILSYIFCLVFA{core}"); // len 55
+    // Row B: tr| reviewed=false, delta member in same cluster (is_centroid=false), no signal peptide,
+    // Fragment in description (so has_intact_n_term=false, has_intact_c_term=false)
+    let seq_b = format!("DDDDDDDDDDDDDDD{core}"); // len 55
+
+    let p3d_path = tmp.path().join("chim_bool.p3d");
+    let mut pw = StructureVaultWriter::new();
+    push_fixture_chain(
+        &mut pw,
+        FixtureChainSpec {
+            acc: "1CHB_A",
+            sec: Some("P77777"),
+            seq_str: core,
+            tax: Some(9606),
+            src: StructureSource::WwPdb,
+            qual_q: 38,
+            cof: None,
+        },
+    )?;
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+
+    let sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GS sp|P77777|CHM1_HUMAN DE Chimeric reviewed centroid OS=Homo sapiens OX=9606 PE=1 SV=1\n",
+            "#=GS tr|P77777|CHM2_HUMAN DE Chimeric unreviewed (Fragment) OS=Homo sapiens OX=9606 PE=4 SV=1\n",
+            "sp|P77777|CHM1_HUMAN {seq_a}\n",
+            "tr|P77777|CHM2_HUMAN {seq_b}\n//\n",
+        ),
+        seq_a = seq_a,
+        seq_b = seq_b,
+    );
+    let fl_svc = build_test_vault_svc(
+        tmp.path(),
+        "chim_bool.pvault",
+        &sto,
+        VaultEntityKind::FullLengthProtein,
+        None,
+        &pvtax,
+        &p3d,
+    )?;
+    let services = [&fl_svc];
+    let opt_cfg = crate::dsl::OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized);
+    let eval_checked = |q: &str| -> RoaringBitmap {
+        let expr = FilterExpr::parse(q).unwrap();
+        let unopt = eval_p3d_chain_filter_expr(&p3d, &services, &expr).unwrap();
+        let opt = crate::dsl::optimize_filter_expr_with_config(&expr, opt_cfg).expr;
+        let after = eval_p3d_chain_filter_expr(&p3d, &services, &opt).unwrap();
+        assert_eq!(unopt, after, "optimizer drift on chimeric `{q}` -> {opt:?}");
+        unopt
+    };
+
+    // Row A has reviewed=true & is_centroid=true; Row B has reviewed=false & is_centroid=false.
+    // On this chimeric M:1 chain:
+    //   - `protein(f = true)` matches (via Row A) AND `protein(f = false)` matches (via Row B)
+    //   - `protein(f = true AND f = false)` is EMPTY (single-row coupling)
+    //   - `protein(f != true) == protein(NOT (f = true)) == EMPTY` (Row A witnesses `true`!)
+    //   - `protein(f != false) == protein(NOT (f = false)) == EMPTY` (Row B witnesses `false`!)
+    //   - `protein(f = true AND f != false)` is EMPTY (and optimizer MUST NOT fold `f != false` into `f = true`!)
+    for field in [
+        "reviewed",
+        "is_centroid",
+        "has_signal_peptide",
+        "has_intact_n_term",
+        "has_intact_c_term",
+    ] {
+        let pos_t = eval_checked(&format!("protein({field} = true)"));
+        let pos_f = eval_checked(&format!("protein({field} = false)"));
+        let ne_t = eval_checked(&format!("protein({field} != true)"));
+        let ne_f = eval_checked(&format!("protein({field} != false)"));
+        let not_t = eval_checked(&format!("protein(NOT ({field} = true))"));
+        let not_f = eval_checked(&format!("protein(NOT ({field} = false))"));
+        assert_eq!(
+            ne_t, not_t,
+            "chimeric {field} != true vs NOT ({field} = true)"
+        );
+        assert_eq!(
+            ne_f, not_f,
+            "chimeric {field} != false vs NOT ({field} = false)"
+        );
+        assert!(
+            eval_checked(&format!("protein({field} = true AND {field} = false)")).is_empty(),
+            "chimeric single-row coupling for {field}"
+        );
+        // Optimizer invariance for mixed positive + negated boolean conjunctions:
+        assert_eq!(
+            eval_checked(&format!("protein({field} = true AND {field} != false)")),
+            &pos_t & &ne_f
+        );
+        assert_eq!(
+            eval_checked(&format!("protein({field} = false AND {field} != true)")),
+            &pos_f & &ne_t
+        );
+    }
+    // Confirm reviewed & is_centroid truly split across the two chimeric rows on chain 0:
+    for field in ["reviewed", "is_centroid"] {
+        assert!(eval_checked(&format!("protein({field} = true)")).contains(0));
+        assert!(eval_checked(&format!("protein({field} = false)")).contains(0));
+        assert!(eval_checked(&format!("protein({field} != true)")).is_empty());
+        assert!(eval_checked(&format!("protein({field} != false)")).is_empty());
+        assert!(eval_checked(&format!("protein({field} = true AND {field} != false)")).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_warm_oncelock_narrow_scope_clipping() -> anyhow::Result<()> {
+    let fx = build_multi_vault_authority_fixture()?;
+    let services = [&fx.sprot_svc, &fx.pfam_svc, &fx.uniref_svc];
+    let eval = |q: &str| {
+        eval_p3d_chain_filter_expr(&fx.p3d, &services, &FilterExpr::parse(q).unwrap()).unwrap()
+    };
+
+    // Broad `protein(ALL)` warms `JoinedVaultTopology::global_protein_ownership` (`OnceLock`),
+    // followed by a narrow `accession = 'AF-P10001-F1' AND protein(...)` branch in the SAME query.
+    let narrow_only = eval("accession = 'AF-P10001-F1' AND protein(reviewed = true)");
+    assert_eq!(narrow_only.iter().collect::<Vec<_>>(), vec![fx.c_shared]);
+
+    // Branch 1 warms OnceLock on `U_p3d`; Branch 2 enters `protein(...)` with `entry_scope = {c_shared}`.
+    let warm_then_narrow_and =
+        eval("protein(pe = 5) OR (accession = 'AF-P10001-F1' AND protein(reviewed = true))");
+    assert_eq!(
+        warm_then_narrow_and, narrow_only,
+        "warm OnceLock must clip narrow entry_scope strictly to {{c_shared}}"
+    );
+
+    // Warm OnceLock followed by narrow branch targeting `c_dom_only` (must yield empty, never leak global slices):
+    let warm_then_dom_only =
+        eval("protein(pe = 5) OR (accession = 'AF-D30003-F1' AND protein(ALL))");
+    assert!(
+        warm_then_dom_only.is_empty(),
+        "narrow DomainSlice-only branch must stay empty even with warm global OnceLock"
+    );
+
+    // Warm OnceLock followed by narrow negated & nested mixed protein(...) branches:
+    let warm_then_neg =
+        eval("protein(pe = 5) OR (accession = 'AF-Q20002-F1' AND protein(NOT (reviewed = true)))");
+    assert_eq!(
+        warm_then_neg.iter().collect::<Vec<_>>(),
+        vec![fx.c_uniref_only]
+    );
+    Ok(())
+}

@@ -635,9 +635,13 @@ impl Tier0IndexAdvisor<'_> {
             FieldPredicate::FamilyId(np) => self.estimate_family_id_np(np),
             FieldPredicate::FamilyName(sp) => self.estimate_family_name_sp(sp),
             FieldPredicate::TaxId(np) => self.estimate_tax_id_np(np),
-            FieldPredicate::Reviewed(want) => {
+            FieldPredicate::Reviewed(bp) => {
                 let pos = CardinalityEstimate::exact(self.meta_idx.reviewed_cardinality());
-                self.scale_parent_est(if *want { pos } else { pos.complement(n) })
+                self.scale_parent_est(if bp.effective_value() {
+                    pos
+                } else {
+                    pos.complement(n)
+                })
             }
             FieldPredicate::Pe(np) => {
                 let (pos_pred, polarity) = np.split_negation();
@@ -690,7 +694,7 @@ impl Tier0IndexAdvisor<'_> {
                 polarity,
             } => self.estimate_clade_selectors(selectors, *polarity),
             FieldPredicate::Has3d(conf) => match self.p3d_acc_matches {
-                Some(acc_est) => match conf {
+                Some(acc_est) => match conf.effective_filter() {
                     ConformationFilter::With3dEnsemble => acc_est,
                     ConformationFilter::Without3dEnsemble => acc_est.complement(self.universe_seqs),
                 },

@@ -44,6 +44,15 @@ impl ConformationFilter {
             (Self::With3dEnsemble, true) | (Self::Without3dEnsemble, false)
         )
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn invert(self) -> Self {
+        match self {
+            Self::With3dEnsemble => Self::Without3dEnsemble,
+            Self::Without3dEnsemble => Self::With3dEnsemble,
+        }
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ConformationFilter>>() == 1);
@@ -342,6 +351,90 @@ impl<P> Polarized<P> {
 
 /// Canonical polarized numeric predicate (`Polarized<PositiveNumericPredicate<T>>`).
 pub type NumericPredicate<T> = Polarized<PositiveNumericPredicate<T>>;
+
+/// Canonical polarized boolean predicate (`Polarized<bool>`, `INV-DSL-POSITIVE-ATOMIC-1`).
+///
+/// Preserves exact syntactic polarity (`f = false` -> `{ pred: false, polarity: Positive }`,
+/// `f != true` -> `{ pred: true, polarity: Negated }`) so `eval(f != v) == eval(NOT (f = v))`
+/// holds uniformly across single-vault queries, top-level `FROM structures`, and chimeric M:1
+/// `protein(...)` scopes.
+pub type BoolPredicate = Polarized<bool>;
+
+const _: () = assert!(core::mem::size_of::<BoolPredicate>() == 2);
+const _: () = assert!(core::mem::size_of::<Option<BoolPredicate>>() == 2);
+const _: () = assert!(core::mem::size_of::<Polarized<ConformationFilter>>() == 2);
+const _: () = assert!(core::mem::size_of::<Option<Polarized<ConformationFilter>>>() == 2);
+
+impl BoolPredicate {
+    /// Positive equality predicate (`field = want`).
+    #[inline]
+    #[must_use]
+    pub const fn eq(want: bool) -> Self {
+        Self::positive(want)
+    }
+
+    /// Negated equality predicate (`field != want`).
+    #[inline]
+    #[must_use]
+    pub const fn ne(want: bool) -> Self {
+        Self::negated(want)
+    }
+
+    /// Effective target boolean on any `1:1` total boolean column (`polarity.apply(pred)`).
+    #[inline]
+    #[must_use]
+    pub const fn effective_value(self) -> bool {
+        self.polarity.apply(self.pred)
+    }
+
+    /// Evaluates this polarized predicate against a single `1:1` boolean value.
+    #[inline]
+    #[must_use]
+    pub const fn matches(self, val: bool) -> bool {
+        self.polarity.apply(val == self.pred)
+    }
+
+    /// Total `1:1` inversion (`NOT (field = v)` / `NOT (field != v)` -> positive canonical dual).
+    #[inline]
+    #[must_use]
+    pub const fn invert_total(self) -> Self {
+        Self::positive(!self.effective_value())
+    }
+}
+
+impl Polarized<ConformationFilter> {
+    /// Constructs a polarized 3D conformation filter from a parsed [`BoolPredicate`].
+    #[inline]
+    #[must_use]
+    pub const fn from_bool_predicate(bp: BoolPredicate) -> Self {
+        Self::new(ConformationFilter::from_bool(bp.pred), bp.polarity)
+    }
+
+    /// Effective 3D conformation filter on any `1:1` total sequence or chain (`Positive -> pred`,
+    /// `Negated -> pred.invert()`).
+    #[inline]
+    #[must_use]
+    pub const fn effective_filter(self) -> ConformationFilter {
+        match self.polarity {
+            PredicatePolarity::Positive => self.pred,
+            PredicatePolarity::Negated => self.pred.invert(),
+        }
+    }
+
+    /// Evaluates this polarized filter against a single `1:1` `has_3d` boolean.
+    #[inline]
+    #[must_use]
+    pub const fn matches(self, has_3d: bool) -> bool {
+        self.polarity.apply(self.pred.matches(has_3d))
+    }
+
+    /// Total `1:1` inversion (`NOT has_3d ...` -> positive canonical dual).
+    #[inline]
+    #[must_use]
+    pub const fn invert_total(self) -> Self {
+        Self::positive(self.effective_filter().invert())
+    }
+}
 
 impl<T> NumericPredicate<T> {
     #[inline]
@@ -2226,5 +2319,33 @@ mod tests {
         // On truncated N-term: `= 1.8` is false, `!= 1.8` is true == `NOT (= 1.8)`.
         assert!(!eq_zero.matches_residues_with_termini(&seq, trunc_n));
         assert!(ne_zero.matches_residues_with_termini(&seq, trunc_n));
+    }
+
+    #[test]
+    fn bool_and_conformation_polarized_predicates_preserve_polarity() {
+        assert!(BoolPredicate::eq(true).effective_value());
+        assert!(!BoolPredicate::eq(false).effective_value());
+        assert!(!BoolPredicate::ne(true).effective_value());
+        assert!(BoolPredicate::ne(false).effective_value());
+        assert!(BoolPredicate::eq(false).is_positive());
+        assert!(BoolPredicate::ne(true).is_negated());
+        assert_ne!(BoolPredicate::eq(false), BoolPredicate::ne(true));
+
+        for bp in [
+            BoolPredicate::eq(true),
+            BoolPredicate::eq(false),
+            BoolPredicate::ne(true),
+            BoolPredicate::ne(false),
+        ] {
+            for val in [false, true] {
+                assert_eq!(bp.matches(val), val == bp.effective_value());
+                assert_eq!(bp.invert_total().matches(val), !bp.matches(val));
+            }
+            let cf = Polarized::<ConformationFilter>::from_bool_predicate(bp);
+            for has_3d in [false, true] {
+                assert_eq!(cf.matches(has_3d), cf.effective_filter().matches(has_3d));
+                assert_eq!(cf.invert_total().matches(has_3d), !cf.matches(has_3d));
+            }
+        }
     }
 }

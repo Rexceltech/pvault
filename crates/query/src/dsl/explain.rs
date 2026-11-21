@@ -14,7 +14,7 @@ use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use serde::{Deserialize, Serialize};
 
 use super::ast::{
-    BoundKind, ConformationFilter, FieldPredicate, FilterExpr, FilterFloatPrecision,
+    BoolPredicate, BoundKind, ConformationFilter, FieldPredicate, FilterExpr, FilterFloatPrecision,
     FilterPageRequest, FilterSortOrder, MAX_SORT_WINDOW, MetadataFilterSpec, NumericPredicate,
     PositiveCompOp, PositiveNumericPredicate, PredicatePolarity, QueryExplainTargetMode,
     StringMatchPredicate,
@@ -461,16 +461,28 @@ pub fn build_p3d_chain_explain_plan(
     }
 }
 
+fn expr_is_p3d_chain_tautology(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::All => true,
+        FilterExpr::Pred(FieldPredicate::Has3d(cf)) => {
+            cf.effective_filter() == ConformationFilter::With3dEnsemble
+        }
+        FilterExpr::Chain(inner) => expr_is_p3d_chain_tautology(inner),
+        _ => false,
+    }
+}
+
 fn expr_contradicts_p3d_chain_universe(expr: &FilterExpr) -> bool {
     match expr {
-        FilterExpr::Empty
-        | FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble)) => true,
-        FilterExpr::Not(inner) => matches!(
-            inner.as_ref(),
-            FilterExpr::All
-                | FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
-        ),
+        FilterExpr::Empty => true,
+        FilterExpr::Pred(FieldPredicate::Has3d(cf)) => {
+            cf.effective_filter() == ConformationFilter::Without3dEnsemble
+        }
+        FilterExpr::Not(inner) => expr_is_p3d_chain_tautology(inner),
         FilterExpr::And(children) => children.iter().any(expr_contradicts_p3d_chain_universe),
+        FilterExpr::Or(children) => {
+            !children.is_empty() && children.iter().all(expr_contradicts_p3d_chain_universe)
+        }
         FilterExpr::Chain(inner) => expr_contradicts_p3d_chain_universe(inner),
         FilterExpr::Protein(inner) => expr_contradicts_protein_scope(inner),
         _ => false,
@@ -478,14 +490,21 @@ fn expr_contradicts_p3d_chain_universe(expr: &FilterExpr) -> bool {
 }
 
 /// Static contradiction check inside `FilterExpr::Protein(inner)` (`INV-P3D-PROTEIN-AUTHORITY-6`):
-/// `protein(NOT (has_3d = true))` / `protein(NOT (chain(ALL)))` evaluates to `linked_scope \ protein_owned_scope`
-/// (non-empty on `DomainSlice`-only chains) and must NOT be classified as statically empty.
+/// Under Option A (`full_length_scope` = `FullLengthProtein`-owned chains only), every chain in
+/// `full_length_scope` and every joined protein row has `has_3d == true`, so `protein(has_3d = false)`,
+/// `protein(has_3d != true)`, `protein(NOT (has_3d = true))`, and `protein(NOT (chain(ALL)))`
+/// are all identically unsatisfiable (`short_circuited_empty == true`).
 fn expr_contradicts_protein_scope(expr: &FilterExpr) -> bool {
     match expr {
-        FilterExpr::Empty
-        | FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble)) => true,
-        FilterExpr::Not(inner) => matches!(inner.as_ref(), FilterExpr::All),
+        FilterExpr::Empty => true,
+        FilterExpr::Pred(FieldPredicate::Has3d(cf)) => {
+            cf.effective_filter() == ConformationFilter::Without3dEnsemble
+        }
+        FilterExpr::Not(inner) => expr_is_p3d_chain_tautology(inner),
         FilterExpr::And(children) => children.iter().any(expr_contradicts_protein_scope),
+        FilterExpr::Or(children) => {
+            !children.is_empty() && children.iter().all(expr_contradicts_protein_scope)
+        }
         FilterExpr::Chain(inner) => expr_contradicts_p3d_chain_universe(inner),
         FilterExpr::Protein(inner) => expr_contradicts_protein_scope(inner),
         _ => false,
@@ -548,7 +567,10 @@ fn classify_top_level_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     Option<ExplainFusedAndDto>,
     Vec<ExplainOrBranchDto>,
 ) {
-    if matches!(expr, FilterExpr::Pred(FieldPredicate::IsCentroid(true))) {
+    if matches!(
+        expr,
+        FilterExpr::Pred(FieldPredicate::IsCentroid(bp)) if bp.effective_value()
+    ) {
         return (ExplainTopLevelStrategy::CentroidSubset, None, Vec::new());
     }
     if matches!(expr, FilterExpr::All) {
@@ -637,13 +659,15 @@ fn classify_top_level_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
 fn is_has_3d_ensemble_or_clusters(expr: &FilterExpr) -> bool {
     matches!(
         expr,
-        FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+        FilterExpr::Pred(FieldPredicate::Has3d(cf))
+            if cf.effective_filter() == ConformationFilter::With3dEnsemble
     ) || matches!(
         expr,
         FilterExpr::ClustersOf(inner)
             if matches!(
                 inner.as_ref(),
-                FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
+                FilterExpr::Pred(FieldPredicate::Has3d(cf))
+                    if cf.effective_filter() == ConformationFilter::With3dEnsemble
             )
     )
 }
@@ -1272,6 +1296,12 @@ fn format_string_pred(field: &str, sp: &StringMatchPredicate) -> String {
     }
 }
 
+#[inline]
+fn format_bool_pred(field: &str, bp: BoolPredicate) -> String {
+    let op = if bp.is_negated() { "!=" } else { "=" };
+    format!("{field} {op} {}", bp.pred)
+}
+
 fn format_field_pred(pred: &FieldPredicate) -> String {
     if let Some(s) = format_tier0_field_pred(pred) {
         return s;
@@ -1283,7 +1313,7 @@ fn format_field_pred(pred: &FieldPredicate) -> String {
         FieldPredicate::SeqLen(np) => format_numeric_pred("len", np),
         FieldPredicate::PctId(np) => format_numeric_pred("pct_id", np),
         FieldPredicate::Cov(np) => format_numeric_pred("cov", np),
-        FieldPredicate::IsCentroid(b) => format!("is_centroid = {b}"),
+        FieldPredicate::IsCentroid(bp) => format_bool_pred("is_centroid", *bp),
         FieldPredicate::StructureSource { sources, polarity } => {
             let op = if matches!(polarity, PredicatePolarity::Negated) {
                 "NOT IN"
@@ -1339,11 +1369,11 @@ fn format_field_pred(pred: &FieldPredicate) -> String {
             format_numeric_pred(biophysics_metric_dsl_name(*metric), pred)
         }
         FieldPredicate::TmHelices(np) => format_numeric_pred("tm_helices", np),
-        FieldPredicate::HasSignalPeptide(b) => format!("has_signal_peptide = {b}"),
+        FieldPredicate::HasSignalPeptide(bp) => format_bool_pred("has_signal_peptide", *bp),
         FieldPredicate::CoiledCoils(np) => format_numeric_pred("coiled_coils", np),
         FieldPredicate::LongestIdr(np) => format_numeric_pred("longest_idr", np),
-        FieldPredicate::HasIntactNTerm(b) => format!("has_intact_n_term = {b}"),
-        FieldPredicate::HasIntactCTerm(b) => format!("has_intact_c_term = {b}"),
+        FieldPredicate::HasIntactNTerm(bp) => format_bool_pred("has_intact_n_term", *bp),
+        FieldPredicate::HasIntactCTerm(bp) => format_bool_pred("has_intact_c_term", *bp),
         FieldPredicate::TerminalBiophysics(tp) => format_polarized_numeric_pred(
             &format!(
                 "{}({})",
@@ -1387,8 +1417,11 @@ fn format_tier0_field_pred(pred: &FieldPredicate) -> Option<String> {
         FieldPredicate::Accession(sp) => format_string_pred("accession", sp),
         FieldPredicate::Gene(sp) => format_string_pred("gene", sp),
         FieldPredicate::Pe(np) => format_numeric_pred("pe", np),
-        FieldPredicate::Reviewed(b) => format!("reviewed = {b}"),
-        FieldPredicate::Has3d(cf) => format!("has_3d({cf:?})"),
+        FieldPredicate::Reviewed(bp) => format_bool_pred("reviewed", *bp),
+        FieldPredicate::Has3d(cf) => format_bool_pred(
+            "has_3d",
+            BoolPredicate::new(cf.pred == ConformationFilter::With3dEnsemble, cf.polarity),
+        ),
         FieldPredicate::ChainCount(np) => format_numeric_pred("chain_count", np),
         FieldPredicate::Tier { tiers, polarity } => {
             let op = if matches!(polarity, PredicatePolarity::Negated) {
@@ -1775,27 +1808,18 @@ mod tests {
             );
         }
 
-        // Static contradiction parity on FROM structures: `protein(NOT (has_3d = true))` and
-        // `protein(NOT (chain(ALL)))` may match DomainSlice-only chains -> never short-circuited empty.
-        for non_empty_q in ["protein(NOT (has_3d = true))", "protein(NOT (chain(ALL)))"] {
-            let stmt =
-                crate::dsl::QueryStatement::parse(&format!("FROM structures WHERE {non_empty_q}"))?;
-            let p3d_plan = build_p3d_chain_explain_plan(
-                &p3d,
-                &MetadataFilterSpec::new(stmt.where_expr),
-                Some(non_empty_q),
-            );
-            assert!(
-                !p3d_plan.short_circuited_empty,
-                "`{non_empty_q}` must not be statically marked empty"
-            );
-            assert_eq!(
-                p3d_plan.top_level_strategy,
-                ExplainTopLevelStrategy::P3dChainUniverse
-            );
-        }
-
-        for empty_q in ["protein(has_3d = false)", "NOT (has_3d = true)"] {
+        // Static contradiction parity on FROM structures under Option A (`INV-P3D-PROTEIN-AUTHORITY-6`):
+        // `protein(has_3d = false)`, `protein(has_3d != true)`, `protein(NOT (has_3d = true))`, and
+        // `protein(NOT (chain(ALL)))` are all identically unsatisfiable on `full_length_scope`,
+        // while top-level `NOT protein(ALL)` remains non-empty (matches orphan + DomainSlice-only chains).
+        for empty_q in [
+            "protein(has_3d = false)",
+            "protein(has_3d != true)",
+            "protein(NOT (has_3d = true))",
+            "protein(NOT (chain(ALL)))",
+            "NOT (has_3d = true)",
+            "has_3d != true",
+        ] {
             let stmt =
                 crate::dsl::QueryStatement::parse(&format!("FROM structures WHERE {empty_q}"))?;
             let p3d_plan = build_p3d_chain_explain_plan(
@@ -1809,6 +1833,23 @@ mod tests {
             );
             assert_eq!(p3d_plan.top_level_strategy, ExplainTopLevelStrategy::Empty);
         }
+
+        let not_prot_all = "NOT protein(ALL)";
+        let stmt =
+            crate::dsl::QueryStatement::parse(&format!("FROM structures WHERE {not_prot_all}"))?;
+        let not_prot_plan = build_p3d_chain_explain_plan(
+            &p3d,
+            &MetadataFilterSpec::new(stmt.where_expr),
+            Some(not_prot_all),
+        );
+        assert!(
+            !not_prot_plan.short_circuited_empty,
+            "`{not_prot_all}` must not be statically marked empty"
+        );
+        assert_eq!(
+            not_prot_plan.top_level_strategy,
+            ExplainTopLevelStrategy::P3dChainUniverse
+        );
         Ok(())
     }
 }

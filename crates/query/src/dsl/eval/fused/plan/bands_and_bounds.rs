@@ -104,9 +104,13 @@ pub(crate) fn is_complement_tier0_expr(expr: &FilterExpr) -> bool {
     match expr {
         FilterExpr::Not(_) => true,
         FilterExpr::Pred(p) => match p {
-            FieldPredicate::Reviewed(false)
-            | FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble)
-            | FieldPredicate::Clade {
+            FieldPredicate::Reviewed(bp) if !bp.effective_value() => true,
+            FieldPredicate::Has3d(cf)
+                if cf.effective_filter() == ConformationFilter::Without3dEnsemble =>
+            {
+                true
+            }
+            FieldPredicate::Clade {
                 polarity: PredicatePolarity::Negated,
                 ..
             }
