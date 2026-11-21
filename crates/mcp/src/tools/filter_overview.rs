@@ -27,7 +27,7 @@ use pvault_query::service::{
     federated_explain_filter_metadata_with_mode, federated_filter_clusters_with_summary,
     federated_filter_metadata_with_summary, federated_materialize_filtered_cluster_page,
     federated_materialize_filtered_seq_page, project_cluster_records, project_structure_chains,
-    project_vault_records,
+    project_vault_records, validate_cluster_sort_window,
 };
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
@@ -381,6 +381,14 @@ impl<S: VaultStorage> McpServer<S> {
 
         if let Some(exp) = ctx.export_spec {
             return self.export_single_vault_query(concrete_vname, svc, &resolved_expr, ctx, exp);
+        }
+
+        if ctx.stmt.is_grouped_by_cluster() {
+            validate_cluster_sort_window(
+                ctx.offset,
+                ctx.inline_limit,
+                ctx.stmt.cluster_sort_order(),
+            )?;
         }
 
         let svc_owned = svc.clone();

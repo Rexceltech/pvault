@@ -557,25 +557,265 @@ fn filter_single_vault_clusters_with_summary<S: VaultStorage>(
     Ok((report.summary, clusters))
 }
 
-fn validate_federated_cluster_sort_window(
-    cluster_page: FederatedClusterFilterPageRequest,
+/// Validates that a cluster-grouped pagination window (`offset + limit`) does not exceed
+/// `MAX_SORT_WINDOW` (`50,000`) for non-ordinal cluster sorts (`INV-WHERE-CLUSTER-PROJECTION-2`).
+pub fn validate_cluster_sort_window(
+    offset: u64,
+    limit: u16,
+    sort: FilterClusterSortOrder,
 ) -> anyhow::Result<()> {
-    let eff_limit = cluster_page.effective_limit();
-    let window = cluster_page.offset.saturating_add(u64::from(eff_limit));
-    if cluster_page.sort != FilterClusterSortOrder::ClusterIdAsc
-        && eff_limit > 0
-        && window > MAX_SORT_WINDOW
-    {
+    let window = offset.saturating_add(u64::from(limit));
+    if sort != FilterClusterSortOrder::ClusterIdAsc && limit > 0 && window > MAX_SORT_WINDOW {
         anyhow::bail!(
             "Cluster sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use cluster_id_asc for deep pagination",
-            cluster_page.offset,
-            eff_limit,
+            offset,
+            limit,
             window,
             MAX_SORT_WINDOW,
-            cluster_page.sort.as_str()
+            sort.as_str()
         );
     }
     Ok(())
+}
+
+fn validate_federated_cluster_sort_window(
+    cluster_page: FederatedClusterFilterPageRequest,
+) -> anyhow::Result<()> {
+    validate_cluster_sort_window(
+        cluster_page.offset,
+        cluster_page.effective_limit(),
+        cluster_page.sort,
+    )
+}
+
+/// Pre-evaluated per-vault `WHERE` bitmaps, summary counts, optional histograms, and per-vault
+/// rewritten `FilterExpr`s for single-pass CLI `--all` streaming and federated ranking
+/// (`INV-TRACK2-ZERO-COPY-STREAM-1`).
+pub struct EvaluatedFederatedVaults<S: VaultStorage> {
+    pub per_vault: Vec<(String, VaultService<S>, MetadataFilterReport)>,
+    pub per_vault_exprs: Option<Vec<FilterExpr>>,
+    pub matched_seq_count: u64,
+    pub matched_cluster_count: u64,
+    pub histograms: Option<(Vec<u64>, Vec<TaxonCountDto>, Vec<TaxonCountDto>)>,
+}
+
+fn evaluate_single_vault_bitmap_with_summary<S: VaultStorage>(
+    vname: &str,
+    svc: &VaultService<S>,
+    spec: &MetadataFilterSpec,
+    include_histograms: bool,
+) -> anyhow::Result<EvaluatedFederatedVaults<S>> {
+    let summary_page = FilterPageRequest::summary_only()
+        .with_float_precision(spec.float_precision())
+        .with_histograms(if include_histograms {
+            FilterHistogramPolicy::IncludeHistograms
+        } else {
+            FilterHistogramPolicy::SkipHistograms
+        });
+    let single_spec = MetadataFilterSpec::new(spec.expr.clone()).with_page(summary_page);
+    let report = svc.filter_metadata_with_summary(&single_spec)?;
+    let matched_seq_count = report.summary.matched_seq_count;
+    let matched_cluster_count = report.summary.matched_cluster_count;
+    let histograms = include_histograms.then(|| {
+        (
+            report
+                .summary
+                .length_bucket_histogram
+                .iter()
+                .map(|&c| u64::from(c))
+                .collect(),
+            report.summary.top_tax_ids.clone(),
+            report.summary.top_superkingdoms.clone(),
+        )
+    });
+    Ok(EvaluatedFederatedVaults {
+        per_vault: vec![(vname.to_owned(), svc.clone(), report)],
+        per_vault_exprs: None,
+        matched_seq_count,
+        matched_cluster_count,
+        histograms,
+    })
+}
+
+/// Evaluates `spec.expr` strictly once across one or more named `.pvault` targets — enforcing
+/// vault-local ordinal rejection on federated `UNION` targets and Kleene 3-valued `.pdom` `arch`
+/// rewriting (`INV-FED-ARCH-PARTIAL-7`, `INV-TRACK2-ZERO-COPY-STREAM-1`).
+pub fn federated_evaluate_vault_bitmaps_with_summary<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
+    spec: &MetadataFilterSpec,
+    include_histograms: bool,
+) -> anyhow::Result<EvaluatedFederatedVaults<S>> {
+    if services.is_empty() {
+        return Ok(EvaluatedFederatedVaults {
+            per_vault: Vec::new(),
+            per_vault_exprs: None,
+            matched_seq_count: 0,
+            matched_cluster_count: 0,
+            histograms: include_histograms
+                .then(|| (vec![0u64; LengthBucket::COUNT], Vec::new(), Vec::new())),
+        });
+    }
+    if services.len() == 1 {
+        let (vname, svc) = &services[0];
+        return evaluate_single_vault_bitmap_with_summary(
+            vname.as_ref(),
+            svc,
+            spec,
+            include_histograms,
+        );
+    }
+    if spec.expr.has_vault_local_ordinals() {
+        anyhow::bail!(
+            "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target (use symbolic `family` or `accession` for federated filtering)"
+        );
+    }
+
+    let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
+        services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
+    let per_vault_exprs = prepare_federated_vault_exprs(&svc_refs, &spec.expr)?;
+    let summary_only_page = FilterPageRequest::summary_only()
+        .with_histograms(FilterHistogramPolicy::SkipHistograms)
+        .with_float_precision(spec.float_precision());
+    let per_vault: Vec<(String, VaultService<S>, MetadataFilterReport)> = svc_refs
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &(vname, svc))| {
+            let v_expr = resolve_vault_expr(per_vault_exprs.as_deref(), idx, &spec.expr);
+            let vault_spec = MetadataFilterSpec::new(v_expr.clone()).with_page(summary_only_page);
+            let report = svc.filter_metadata_with_summary(&vault_spec)?;
+            Ok((vname.to_owned(), svc.clone(), report))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let per_vault_refs: Vec<(&str, &VaultService<S>, MetadataFilterReport)> = per_vault
+        .iter()
+        .map(|(v, s, r)| (v.as_str(), s, r.clone()))
+        .collect();
+    let agg_page = FilterPageRequest::summary_only()
+        .with_float_precision(spec.float_precision())
+        .with_histograms(if include_histograms {
+            FilterHistogramPolicy::IncludeHistograms
+        } else {
+            FilterHistogramPolicy::SkipHistograms
+        });
+    let summary = aggregate_federated_filter_summaries(
+        &per_vault_refs,
+        agg_page,
+        &spec.expr,
+        per_vault_exprs.as_deref(),
+    );
+    let histograms = include_histograms.then(|| {
+        (
+            summary
+                .length_bucket_histogram
+                .iter()
+                .map(|&c| u64::from(c))
+                .collect(),
+            summary.top_tax_ids,
+            summary.top_superkingdoms,
+        )
+    });
+    Ok(EvaluatedFederatedVaults {
+        per_vault,
+        per_vault_exprs,
+        matched_seq_count: summary.matched_seq_count,
+        matched_cluster_count: summary.matched_cluster_count,
+        histograms,
+    })
+}
+
+/// Materializes a globally ordered `[page.offset .. page.offset + page.limit)` sequence page from
+/// pre-evaluated per-vault bitmaps without re-evaluating `WHERE` (`INV-TRACK2-ZERO-COPY-STREAM-1`).
+pub fn federated_materialize_seq_page_from_bitmaps<S: VaultStorage>(
+    eval: &EvaluatedFederatedVaults<S>,
+    page: FilterPageRequest,
+    fallback_expr: &FilterExpr,
+) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+    if eval.per_vault.is_empty() || page.limit == 0 {
+        return Ok(Vec::new());
+    }
+    if eval.per_vault.len() == 1 {
+        let (_, svc, report) = &eval.per_vault[0];
+        return svc.materialize_filter_page_with_expr(&report.bitmap, page, Some(fallback_expr));
+    }
+    let refs: Vec<VaultBitmapRef<'_, S>> = eval
+        .per_vault
+        .iter()
+        .map(|(v, s, r)| (v.as_str(), s, &r.bitmap))
+        .collect();
+    materialize_federated_seq_page_from_bitmaps(
+        &refs,
+        page,
+        Some(fallback_expr),
+        eval.per_vault_exprs.as_deref(),
+    )
+}
+
+/// Materializes a globally ordered cluster page from pre-evaluated per-vault bitmaps without
+/// re-evaluating `WHERE` (`INV-TRACK2-ZERO-COPY-STREAM-1`, `INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+pub fn federated_materialize_cluster_page_from_bitmaps<S: VaultStorage>(
+    eval: &EvaluatedFederatedVaults<S>,
+    cluster_page: FederatedClusterFilterPageRequest,
+) -> anyhow::Result<Vec<FilteredClusterRecordDto>> {
+    validate_federated_cluster_sort_window(cluster_page)?;
+    let eff_limit = cluster_page.effective_limit();
+    if eval.per_vault.is_empty() || eff_limit == 0 {
+        return Ok(Vec::new());
+    }
+    if eval.per_vault.len() == 1 {
+        let (_, svc, report) = &eval.per_vault[0];
+        return Ok(svc
+            .materialize_filtered_cluster_page_with_opts(
+                &report.bitmap,
+                cluster_page.to_materialize_opts(),
+            )
+            .0);
+    }
+    if cluster_page.sort == FilterClusterSortOrder::ClusterIdAsc {
+        let per_vault_refs: Vec<(&str, &VaultService<S>, MetadataFilterReport)> = eval
+            .per_vault
+            .iter()
+            .map(|(v, s, r)| (v.as_str(), s, r.clone()))
+            .collect();
+        return Ok(materialize_ordinal_cluster_page(
+            &per_vault_refs,
+            cluster_page.offset,
+            usize::from(eff_limit),
+            cluster_page.description,
+        ));
+    }
+    let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> = eval
+        .per_vault
+        .iter()
+        .map(|(v, s, _)| (v.as_str(), s))
+        .collect();
+    let window_k = usize::try_from(cluster_page.offset.saturating_add(u64::from(eff_limit)))
+        .unwrap_or(usize::MAX)
+        .min(usize::try_from(MAX_SORT_WINDOW).unwrap_or(usize::MAX));
+    let merged_keys: Vec<(usize, RankedClusterKey)> = eval
+        .per_vault
+        .par_iter()
+        .enumerate()
+        .map(|(v_rank, (_, svc, report))| {
+            if report.bitmap.is_empty() {
+                return Vec::new();
+            }
+            let (keys, _) = svc.select_ranked_cluster_top_k_keys_with_count(
+                &report.bitmap,
+                window_k,
+                cluster_page.sort,
+            );
+            keys.into_iter().map(|k| (v_rank, k)).collect()
+        })
+        .reduce(Vec::new, |mut acc, mut rhs| {
+            acc.append(&mut rhs);
+            acc
+        });
+    Ok(materialize_ranked_cluster_winners(
+        &svc_refs,
+        merged_keys,
+        cluster_page,
+    ))
 }
 
 /// Evaluates a 4-tier [`MetadataFilterSpec`] across one or more named `.pvault` services and projects

@@ -2173,10 +2173,26 @@ fn test_query_statement_group_by_cluster_export_streaming_and_explain() -> anyho
         FilterDescriptionPolicy::SkipDescription,
         |chunk| {
             streamed_total += chunk.len();
-            Ok(())
+            Ok(core::ops::ControlFlow::Continue(()))
         },
     )?;
     assert_eq!(streamed_total, 510);
+
+    // Early Break(()) aborts immediately after first chunk (e.g. BrokenPipe on stdout)
+    let mut early_chunks = 0usize;
+    let mut early_rows = 0usize;
+    svc_a.for_each_matched_cluster_chunk(
+        &bm_a,
+        0,
+        50,
+        FilterDescriptionPolicy::SkipDescription,
+        |chunk| {
+            early_chunks += 1;
+            early_rows += chunk.len();
+            Ok(core::ops::ControlFlow::Break(()))
+        },
+    )?;
+    assert_eq!((early_chunks, early_rows), (1, 50));
 
     let QueryStatementOutcome::Explain { plan, .. } = catalog.execute_query_statement(
         "FROM va UNION vb WHERE len >= 10 GROUP BY cluster ORDER BY members DESC",

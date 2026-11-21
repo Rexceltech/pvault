@@ -1529,5 +1529,26 @@ fn test_mcp_evaluate_construct_omitted_vault_single_pass_default_routing_and_esc
         )
         .expect_err("escaped whitespace must fail closed");
     assert!(escaped_err.to_string().contains("canonical amino acid"));
+
+    // 7. Single-vault inline MCP GROUP BY cluster exceeding MAX_SORT_WINDOW fails closed before
+    //    evaluating WHERE or minting a handle.
+    let handles_before = mcp.handles.len();
+    let window_err = mcp
+        .call_tool(
+            "pvault_query",
+            &json!({
+                "query": "FROM sprot2503 GROUP BY cluster ORDER BY matched_members_desc OFFSET 50000 LIMIT 8"
+            }),
+        )
+        .expect_err("single-vault GROUP BY cluster past MAX_SORT_WINDOW must fail closed");
+    assert!(
+        window_err.to_string().contains("MAX_SORT_WINDOW"),
+        "expected MAX_SORT_WINDOW error, got {window_err}"
+    );
+    assert_eq!(
+        mcp.handles.len(),
+        handles_before,
+        "invalid sort-window request must not mint or leak a handle"
+    );
     Ok(())
 }

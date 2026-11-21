@@ -651,3 +651,96 @@ fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> a
     );
     Ok(())
 }
+
+#[test]
+fn test_cli_query_federated_all_ordinals_ranked_and_arch() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    write_cli_query_fixtures(tmp.path())?;
+
+    // 1. Federated `--all` rejects vault-local ordinals (`seq_id = 0`) cleanly.
+    let ord_err = cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot UNION pfam_a WHERE seq_id = 0".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            all: true,
+            histograms: false,
+            explain: false,
+            output: Some(tmp.path().join("ord_err.json")),
+        },
+        None,
+    )
+    .expect_err("federated --all must reject vault-local ordinal predicates");
+    assert!(
+        ord_err.to_string().contains("single concrete"),
+        "expected federated ordinal rejection, got {ord_err}"
+    );
+
+    // 4. Federated `--all` ranked (`ORDER BY len_desc`) and reverse ordinal (`ORDER BY seq_id_desc`)
+    //    stream cleanly in a single WHERE pass with accurate ordering & vault provenance.
+    let ranked_all_out = tmp.path().join("ranked_all.json");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot UNION pfam_a WHERE len >= 10 ORDER BY len_desc".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            all: true,
+            histograms: false,
+            explain: false,
+            output: Some(ranked_all_out.clone()),
+        },
+        None,
+    )?;
+    let ranked_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ranked_all_out)?)?;
+    assert_eq!(ranked_val["matched_seq_count"].as_u64(), Some(2));
+    assert_eq!(ranked_val["records"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        ranked_val["records"][0]["accession"].as_str(),
+        Some("P10001")
+    );
+
+    let desc_all_out = tmp.path().join("desc_all.json");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot UNION pfam_a WHERE len >= 10 ORDER BY seq_id_desc".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            all: true,
+            histograms: false,
+            explain: false,
+            output: Some(desc_all_out.clone()),
+        },
+        None,
+    )?;
+    let desc_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&desc_all_out)?)?;
+    assert_eq!(desc_val["records"].as_array().map(Vec::len), Some(2));
+    assert_eq!(desc_val["records"][0]["vault"].as_str(), Some("pfam_a"));
+    assert_eq!(desc_val["records"][1]["vault"].as_str(), Some("sprot"));
+
+    // 5. Federated `--all` with `arch` on mixed annotated (`pfam_a`) + unannotated (`sprot`) vaults
+    //    succeeds via Kleene 3-valued rewriting instead of failing on the unannotated vault.
+    let arch_all_out = tmp.path().join("arch_all.json");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot UNION pfam_a WHERE arch = 'PF00001'".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            all: true,
+            histograms: false,
+            explain: false,
+            output: Some(arch_all_out.clone()),
+        },
+        None,
+    )?;
+    let arch_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&arch_all_out)?)?;
+    assert_eq!(arch_val["matched_seq_count"].as_u64(), Some(1));
+    assert_eq!(arch_val["records"][0]["vault"].as_str(), Some("pfam_a"));
+    Ok(())
+}

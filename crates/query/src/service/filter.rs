@@ -596,6 +596,9 @@ impl<S: VaultStorage> VaultService<S> {
 
     /// Streams all matched clusters in monotonic ascending `ClusterIdAsc` order in bounded
     /// `chunk_size` batches with a single $O(N)$ pass over `bitmap` (`INV-TRACK2-ZERO-COPY-STREAM-1`).
+    ///
+    /// Returning `Ok(ControlFlow::Break(()))` from `on_chunk` aborts both multi-member and
+    /// singleton cluster iteration immediately (e.g., on stdout `BrokenPipe`).
     pub fn for_each_matched_cluster_chunk<F>(
         &self,
         bitmap: &RoaringBitmap,
@@ -605,7 +608,7 @@ impl<S: VaultStorage> VaultService<S> {
         mut on_chunk: F,
     ) -> anyhow::Result<()>
     where
-        F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<()>,
+        F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<core::ops::ControlFlow<()>>,
     {
         if bitmap.is_empty() || chunk_size == 0 {
             return Ok(());
@@ -613,6 +616,7 @@ impl<S: VaultStorage> VaultService<S> {
         let mut seen = 0u64;
         let mut pending: Vec<(u32, u32)> = Vec::with_capacity(chunk_size);
         let mut callback_err: Option<anyhow::Error> = None;
+        let mut stopped = false;
 
         self.reader
             .try_for_each_matched_multi_cluster(bitmap, |raw_cid, meta| {
@@ -627,15 +631,25 @@ impl<S: VaultStorage> VaultService<S> {
                 if pending.len() >= chunk_size {
                     let batch = self.materialize_cluster_records_for_pairs(&pending, description);
                     pending.clear();
-                    if let Err(e) = on_chunk(batch) {
-                        callback_err = Some(e);
-                        return core::ops::ControlFlow::Break(());
+                    match on_chunk(batch) {
+                        Ok(core::ops::ControlFlow::Continue(())) => {}
+                        Ok(core::ops::ControlFlow::Break(())) => {
+                            stopped = true;
+                            return core::ops::ControlFlow::Break(());
+                        }
+                        Err(e) => {
+                            callback_err = Some(e);
+                            return core::ops::ControlFlow::Break(());
+                        }
                     }
                 }
                 core::ops::ControlFlow::Continue(())
             });
         if let Some(err) = callback_err {
             return Err(err);
+        }
+        if stopped {
+            return Ok(());
         }
 
         let view = self.reader.index_view();
@@ -661,13 +675,15 @@ impl<S: VaultStorage> VaultService<S> {
                 if pending.len() >= chunk_size {
                     let batch = self.materialize_cluster_records_for_pairs(&pending, description);
                     pending.clear();
-                    on_chunk(batch)?;
+                    if on_chunk(batch)?.is_break() {
+                        return Ok(());
+                    }
                 }
             }
         }
         if !pending.is_empty() {
             let batch = self.materialize_cluster_records_for_pairs(&pending, description);
-            on_chunk(batch)?;
+            let _ = on_chunk(batch)?;
         }
         Ok(())
     }

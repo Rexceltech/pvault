@@ -18,12 +18,13 @@ use pvault_query::dsl::{
     SelectColumn,
 };
 use pvault_query::service::{
-    ClusterPageMaterializeOpts, FederatedClusterFilterPageRequest, MetadataFilterReport,
-    MetadataFilterSpec, QueryClustersReportDto, QueryStatementExecOptions, QueryStatementOutcome,
+    EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, MetadataFilterSpec,
+    QueryClustersReportDto, QueryStatementExecOptions, QueryStatementOutcome,
     QueryStructureChainDto, QueryStructuresReportDto, QueryVaultsReportDto,
-    StructureChainHydration, TaxonCountDto, VaultCatalog, VaultGroup, VaultService,
-    encode_cluster_centroid_fasta, eval_p3d_chain_filter_expr_with_precision,
-    execute_structures_query_statement, format_projected_cluster_tsv_cell,
+    StructureChainHydration, VaultCatalog, VaultGroup, VaultService, encode_cluster_centroid_fasta,
+    eval_p3d_chain_filter_expr_with_precision, execute_structures_query_statement,
+    federated_evaluate_vault_bitmaps_with_summary, federated_materialize_cluster_page_from_bitmaps,
+    federated_materialize_seq_page_from_bitmaps, format_projected_cluster_tsv_cell,
     format_projected_structure_tsv_cell, format_projected_vault_tsv_cell,
     materialize_structure_chain_dto_with_hydration, parse_select_columns, project_cluster_records,
     project_structure_chains, project_vault_records, select_sorted_p3d_chain_ids,
@@ -959,98 +960,14 @@ fn run_bounded_vaults_export(
     sink.finish()
 }
 
-struct EvaluatedGroupBitmaps {
-    per_vault: Vec<(String, VaultService<LocalMmapStorage>, MetadataFilterReport)>,
-    matched_seq_count: u64,
-    matched_cluster_count: u64,
-    histograms: Option<(Vec<u64>, Vec<TaxonCountDto>, Vec<TaxonCountDto>)>,
-}
-
 fn evaluate_group_bitmaps_once(
     group: &VaultGroup<LocalMmapStorage>,
     stmt: &QueryStatement,
     include_histograms: bool,
-) -> anyhow::Result<EvaluatedGroupBitmaps> {
+) -> anyhow::Result<EvaluatedFederatedVaults<LocalMmapStorage>> {
     let fp = stmt.float_precision.unwrap_or_default();
-    let summary_page = FilterPageRequest::summary_only()
-        .with_float_precision(fp)
-        .with_histograms(if include_histograms {
-            FilterHistogramPolicy::IncludeHistograms
-        } else {
-            FilterHistogramPolicy::SkipHistograms
-        });
-    let spec = MetadataFilterSpec::new(stmt.where_expr.clone()).with_page(summary_page);
-
-    let mut per_vault = Vec::with_capacity(group.targets.len());
-    let mut matched_seq_count = 0u64;
-    let mut matched_cluster_count = 0u64;
-    let mut merged_len_hist: Vec<u64> = Vec::new();
-    let mut merged_tax: std::collections::BTreeMap<u32, (u64, String)> =
-        std::collections::BTreeMap::new();
-    let mut merged_sk: std::collections::BTreeMap<u32, (u64, String)> =
-        std::collections::BTreeMap::new();
-
-    for (vname, svc) in &group.targets {
-        let report = svc.filter_metadata_with_summary(&spec)?;
-        matched_seq_count = matched_seq_count.saturating_add(report.summary.matched_seq_count);
-        matched_cluster_count =
-            matched_cluster_count.saturating_add(report.summary.matched_cluster_count);
-        if include_histograms {
-            if merged_len_hist.len() < report.summary.length_bucket_histogram.len() {
-                merged_len_hist.resize(report.summary.length_bucket_histogram.len(), 0);
-            }
-            for (dst, &src) in merged_len_hist
-                .iter_mut()
-                .zip(&report.summary.length_bucket_histogram)
-            {
-                *dst = dst.saturating_add(u64::from(src));
-            }
-            for tc in &report.summary.top_tax_ids {
-                let e = merged_tax
-                    .entry(tc.tax_id)
-                    .or_insert_with(|| (0, tc.taxon_label.clone()));
-                e.0 = e.0.saturating_add(tc.count);
-            }
-            for tc in &report.summary.top_superkingdoms {
-                let e = merged_sk
-                    .entry(tc.tax_id)
-                    .or_insert_with(|| (0, tc.taxon_label.clone()));
-                e.0 = e.0.saturating_add(tc.count);
-            }
-        }
-        per_vault.push((vname.clone(), svc.clone(), report));
-    }
-
-    let histograms = include_histograms.then(|| {
-        let mut top_tax: Vec<_> = merged_tax
-            .into_iter()
-            .map(|(tax_id, (count, taxon_label))| TaxonCountDto {
-                tax_id,
-                taxon_label,
-                count,
-            })
-            .collect();
-        top_tax.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tax_id.cmp(&b.tax_id)));
-        top_tax.truncate(20);
-        let mut top_sk: Vec<_> = merged_sk
-            .into_iter()
-            .map(|(tax_id, (count, taxon_label))| TaxonCountDto {
-                tax_id,
-                taxon_label,
-                count,
-            })
-            .collect();
-        top_sk.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tax_id.cmp(&b.tax_id)));
-        top_sk.truncate(10);
-        (merged_len_hist, top_tax, top_sk)
-    });
-
-    Ok(EvaluatedGroupBitmaps {
-        per_vault,
-        matched_seq_count,
-        matched_cluster_count,
-        histograms,
-    })
+    let spec = MetadataFilterSpec::new(stmt.where_expr.clone()).with_float_precision(fp);
+    federated_evaluate_vault_bitmaps_with_summary(&group.targets, &spec, include_histograms)
 }
 
 struct StreamingJsonHeader<'a> {
@@ -1066,7 +983,7 @@ struct StreamingJsonHeader<'a> {
 fn write_streaming_json_prefix(
     sink: &mut CliQuerySink,
     hdr: &StreamingJsonHeader<'_>,
-    eval: &EvaluatedGroupBitmaps,
+    eval: &EvaluatedFederatedVaults<LocalMmapStorage>,
 ) -> anyhow::Result<bool> {
     use std::fmt::Write as _;
     let mut prefix = format!(
@@ -1145,33 +1062,15 @@ fn write_streamed_cluster_chunk(
 
 fn materialize_ranked_all_clusters(
     stmt: &QueryStatement,
-    group: &VaultGroup<LocalMmapStorage>,
-    eval: &EvaluatedGroupBitmaps,
+    eval: &EvaluatedFederatedVaults<LocalMmapStorage>,
     desc_policy: FilterDescriptionPolicy,
 ) -> anyhow::Result<Vec<FilteredClusterRecordDto>> {
     let offset = stmt.offset.unwrap_or(0);
-    let fp = stmt.float_precision.unwrap_or_default();
     let cluster_sort = stmt.cluster_sort_order();
     let remaining = eval.matched_cluster_count.saturating_sub(offset);
     let lim = u16::try_from(remaining.min(MAX_SORT_WINDOW)).unwrap_or(max_sort_window_u16());
-    if eval.per_vault.len() == 1 {
-        return Ok(eval.per_vault[0]
-            .1
-            .materialize_filtered_cluster_page_with_opts(
-                &eval.per_vault[0].2.bitmap,
-                ClusterPageMaterializeOpts::bounded_export(
-                    offset,
-                    lim,
-                    max_sort_window_u16(),
-                    cluster_sort,
-                    desc_policy,
-                ),
-            )
-            .0);
-    }
-    let spec = MetadataFilterSpec::new(stmt.where_expr.clone()).with_float_precision(fp);
-    group.materialize_filtered_cluster_page(
-        &spec,
+    federated_materialize_cluster_page_from_bitmaps(
+        eval,
         FederatedClusterFilterPageRequest::new_bounded_export(
             offset,
             lim,
@@ -1252,13 +1151,14 @@ fn stream_all_grouped_clusters(
                         &mut sink, args, group, &chunk, cols, &mut first,
                     )? {
                         broken = true;
+                        return Ok(core::ops::ControlFlow::Break(()));
                     }
-                    Ok(())
+                    Ok(core::ops::ControlFlow::Continue(()))
                 },
             )?;
         }
     } else {
-        let clusters = materialize_ranked_all_clusters(stmt, group, &eval, desc_policy)?;
+        let clusters = materialize_ranked_all_clusters(stmt, &eval, desc_policy)?;
         for chunk in clusters.chunks(CLI_STREAM_CHUNK_SIZE as usize) {
             if !write_streamed_cluster_chunk(&mut sink, args, group, chunk, cols, &mut first)? {
                 break;
@@ -1340,8 +1240,7 @@ fn write_streamed_seq_chunk(
 
 fn materialize_ranked_all_sequences(
     stmt: &QueryStatement,
-    group: &VaultGroup<LocalMmapStorage>,
-    eval: &EvaluatedGroupBitmaps,
+    eval: &EvaluatedFederatedVaults<LocalMmapStorage>,
     projection: FilterRecordProjection,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
     let offset = stmt.offset.unwrap_or(0);
@@ -1354,15 +1253,108 @@ fn materialize_ranked_all_sequences(
         .with_histograms(FilterHistogramPolicy::SkipHistograms)
         .with_float_precision(fp)
         .with_projection(projection);
-    if eval.per_vault.len() == 1 {
-        return eval.per_vault[0].1.materialize_filter_page_with_expr(
-            &eval.per_vault[0].2.bitmap,
-            page,
-            Some(&stmt.where_expr),
-        );
+    federated_materialize_seq_page_from_bitmaps(eval, page, &stmt.where_expr)
+}
+
+fn stream_ordinal_bitmap_chunks<I>(
+    iter: I,
+    local_skip: u64,
+    svc: &VaultService<LocalMmapStorage>,
+    vault_tag: Option<&str>,
+    chunk_page: FilterPageRequest,
+    mut on_chunk: impl FnMut(&[FilteredSeqRecordDto]) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool>
+where
+    I: Iterator<Item = u32>,
+{
+    let mut chunk_ids: Vec<u32> = Vec::with_capacity(CLI_STREAM_CHUNK_SIZE as usize);
+    let skip_usize = usize::try_from(local_skip).unwrap_or(usize::MAX);
+    for raw_id in iter.skip(skip_usize) {
+        chunk_ids.push(raw_id);
+        if chunk_ids.len() >= CLI_STREAM_CHUNK_SIZE as usize {
+            let mut chunk = svc.materialize_filter_page_for_raw_ids(&chunk_ids, chunk_page);
+            chunk_ids.clear();
+            if let Some(vname) = vault_tag {
+                for r in &mut chunk {
+                    r.vault = Some(vname.to_owned());
+                }
+            }
+            if !on_chunk(&chunk)? {
+                return Ok(false);
+            }
+        }
     }
-    let spec = MetadataFilterSpec::new(stmt.where_expr.clone()).with_page(page);
-    group.materialize_filtered_seq_page(&spec, page)
+    if !chunk_ids.is_empty() {
+        let mut chunk = svc.materialize_filter_page_for_raw_ids(&chunk_ids, chunk_page);
+        if let Some(vname) = vault_tag {
+            for r in &mut chunk {
+                r.vault = Some(vname.to_owned());
+            }
+        }
+        if !on_chunk(&chunk)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn stream_ordinal_all_sequences(
+    sink: &mut CliQuerySink,
+    args: &QueryArgs,
+    stmt: &QueryStatement,
+    group: &VaultGroup<LocalMmapStorage>,
+    eval: &EvaluatedFederatedVaults<LocalMmapStorage>,
+    projection: FilterRecordProjection,
+    first: &mut bool,
+) -> anyhow::Result<()> {
+    let sort_chain = stmt.sequence_sort_chain();
+    let is_desc = sort_chain.primary() == FilterSortOrder::SeqIdDesc;
+    let fp = stmt.float_precision.unwrap_or_default();
+    let chunk_page = FilterPageRequest::new(0, CLI_STREAM_CHUNK_SIZE, sort_chain.primary())
+        .with_histograms(FilterHistogramPolicy::SkipHistograms)
+        .with_float_precision(fp)
+        .with_projection(projection);
+    let cols = select_cols_slice(&stmt.select);
+    let tag_vault = group.targets.len() > 1;
+    let ordered_vaults: Vec<_> = if is_desc {
+        eval.per_vault.iter().rev().collect()
+    } else {
+        eval.per_vault.iter().collect()
+    };
+    let mut remaining_skip = stmt.offset.unwrap_or(0);
+    for (vname, svc, report) in ordered_vaults {
+        let v_len = report.bitmap.len();
+        if remaining_skip >= v_len {
+            remaining_skip = remaining_skip.saturating_sub(v_len);
+            continue;
+        }
+        let local_skip = remaining_skip;
+        remaining_skip = 0;
+        let vault_tag = tag_vault.then_some(vname.as_str());
+        let keep_going = if is_desc {
+            stream_ordinal_bitmap_chunks(
+                report.bitmap.iter().rev(),
+                local_skip,
+                svc,
+                vault_tag,
+                chunk_page,
+                |chunk| write_streamed_seq_chunk(sink, args, stmt, group, chunk, cols, first),
+            )?
+        } else {
+            stream_ordinal_bitmap_chunks(
+                report.bitmap.iter(),
+                local_skip,
+                svc,
+                vault_tag,
+                chunk_page,
+                |chunk| write_streamed_seq_chunk(sink, args, stmt, group, chunk, cols, first),
+            )?
+        };
+        if !keep_going {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn stream_all_vault_sequences(
@@ -1391,7 +1383,6 @@ fn stream_all_vault_sequences(
     };
     let projection = FilterRecordProjection::new(desc_policy, bio_mode);
     let cols = select_cols_slice(&stmt.select);
-    let tag_vault = group.targets.len() > 1;
     let mut sink = CliQuerySink::open(args.output.as_deref())?;
 
     if matches!(args.format, CliOutputFormat::Json) {
@@ -1414,44 +1405,9 @@ fn stream_all_vault_sequences(
 
     let mut first = true;
     if stmt.is_ordinal_sort() {
-        let mut remaining_skip = offset;
-        'vault_loop: for (vname, svc, report) in &eval.per_vault {
-            let v_len = report.bitmap.len();
-            if remaining_skip >= v_len {
-                remaining_skip = remaining_skip.saturating_sub(v_len);
-                continue;
-            }
-            let mut cur_off = remaining_skip;
-            remaining_skip = 0;
-            while cur_off < v_len {
-                let step_page =
-                    FilterPageRequest::new(cur_off, CLI_STREAM_CHUNK_SIZE, sort_chain.primary())
-                        .with_histograms(FilterHistogramPolicy::SkipHistograms)
-                        .with_float_precision(fp)
-                        .with_projection(projection);
-                let mut chunk = svc.materialize_filter_page_with_expr(
-                    &report.bitmap,
-                    step_page,
-                    Some(&stmt.where_expr),
-                )?;
-                if chunk.is_empty() {
-                    break;
-                }
-                if tag_vault {
-                    for r in &mut chunk {
-                        r.vault = Some(vname.clone());
-                    }
-                }
-                cur_off = cur_off.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
-                if !write_streamed_seq_chunk(
-                    &mut sink, args, stmt, group, &chunk, cols, &mut first,
-                )? {
-                    break 'vault_loop;
-                }
-            }
-        }
+        stream_ordinal_all_sequences(&mut sink, args, stmt, group, &eval, projection, &mut first)?;
     } else {
-        let records = materialize_ranked_all_sequences(stmt, group, &eval, projection)?;
+        let records = materialize_ranked_all_sequences(stmt, &eval, projection)?;
         for chunk in records.chunks(CLI_STREAM_CHUNK_SIZE as usize) {
             if !write_streamed_seq_chunk(&mut sink, args, stmt, group, chunk, cols, &mut first)? {
                 break;
