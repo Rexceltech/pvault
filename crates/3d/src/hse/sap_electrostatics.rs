@@ -37,11 +37,21 @@ pub fn compute_surface_sap_profile(input: &HseSapInput<'_>) -> SurfaceSapProfile
     if n == 0 {
         return SurfaceSapProfile::default();
     }
-    let mut frames = build_hse_frames(input.atoms);
+    let canon_gaps = pvault_core::types::canonicalize_polymer_gap_runs(input.polymer_gap_runs, n);
+    let canon_input = HseSapInput {
+        polymer_gap_runs: &canon_gaps,
+        ..*input
+    };
+    let mut frames = build_hse_frames(canon_input.atoms);
     accumulate_hse_and_coord_8a_unmapped(&mut frames);
-    let cys_audit = audit_3d_cysteines(input, &frames);
+    let cys_audit = audit_3d_cysteines(&canon_input, &frames);
     let has_metal_cys = cys_audit.metal_coordinated_cysteines_count > 0;
-    let sap = compute_sap_surface_only(input, &frames, &cys_audit.per_residue_state, has_metal_cys);
+    let sap = compute_sap_surface_only(
+        &canon_input,
+        &frames,
+        &cys_audit.per_residue_state,
+        has_metal_cys,
+    );
     SurfaceSapProfile {
         sap_scores: sap.sap_scores,
         hse_up: frames.iter().map(|f| f.up).collect(),

@@ -64,6 +64,18 @@ impl NDegronStabilityTier {
                 | Self::Gid4ProlineDegron
         )
     }
+
+    /// Returns `true` iff this tier is a primary or secondary Varshavsky Arg/N-end rule degron
+    /// (`DestabilizingPrimary | DestabilizingSecondary`), excluding tertiary (`N`/`Q`/`C`) and
+    /// `GID4` proline (`P`) degrons.
+    #[inline]
+    #[must_use]
+    pub const fn is_primary_or_secondary(self) -> bool {
+        matches!(
+            self,
+            Self::DestabilizingPrimary | Self::DestabilizingSecondary
+        )
+    }
 }
 
 /// Specific molecular recognition branch of the N-degron pathway.

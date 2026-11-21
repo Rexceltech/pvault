@@ -348,6 +348,61 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
     }
 }
 
+fn classify_n_degron_risk_severity_and_message(
+    nd: &pvault_core::biophysics::NDegronAuditDto,
+    has_cleavage_site: bool,
+    missing_met: bool,
+) -> (ConstructDiagnosticSeverity, String) {
+    let is_primary_or_secondary = nd.ecoli_direct.tier.is_primary_or_secondary()
+        || nd.eukaryotic_direct.tier.is_primary_or_secondary();
+    if has_cleavage_site && is_primary_or_secondary {
+        (
+            ConstructDiagnosticSeverity::Warning,
+            format!(
+                "Engineered post-cleavage neo-N-terminus ('{}{}') triggers Varshavsky Arg/N-end rule proteolysis (E. coli t1/2: {}, Eukaryotic t1/2: {}).",
+                nd.first_residue,
+                nd.penultimate_residue,
+                nd.ecoli_direct.estimated_half_life,
+                nd.eukaryotic_direct.estimated_half_life,
+            ),
+        )
+    } else if has_cleavage_site {
+        (
+            ConstructDiagnosticSeverity::Info,
+            format!(
+                "Engineered post-cleavage neo-N-terminus ('{}{}') exposes a tertiary/proline N-degron signature (E. coli t1/2: {}, Eukaryotic t1/2: {}); Warnings are reserved for primary/secondary Varshavsky Arg/N-end rule destabilizing residues.",
+                nd.first_residue,
+                nd.penultimate_residue,
+                nd.ecoli_direct.estimated_half_life,
+                nd.eukaryotic_direct.estimated_half_life,
+            ),
+        )
+    } else if missing_met {
+        (
+            ConstructDiagnosticSeverity::Info,
+            format!(
+                "Uninitiated cropped insert begins with destabilizing residue '{}{}' (E. coli t1/2: {}, Eukaryotic t1/2: {}); avoid flush Ulp1/SUMO cleavage that would expose '{}' directly, and instead prepend Met1/Met-Gly or use TEV/HRV-3C.",
+                nd.first_residue,
+                nd.penultimate_residue,
+                nd.ecoli_direct.estimated_half_life,
+                nd.eukaryotic_direct.estimated_half_life,
+                nd.first_residue,
+            ),
+        )
+    } else {
+        (
+            ConstructDiagnosticSeverity::Info,
+            format!(
+                "Intact native Met1 N-terminus ('{}{}') carries a conditional eukaryotic/post-cleavage N-degron signature (E. coli t1/2: {}, Eukaryotic t1/2: {}); Warnings are reserved for engineered post-cleavage neo-N-termini.",
+                nd.first_residue,
+                nd.penultimate_residue,
+                nd.ecoli_direct.estimated_half_life,
+                nd.eukaryotic_direct.estimated_half_life,
+            ),
+        )
+    }
+}
+
 fn append_chain_n_degron_diagnostic(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
@@ -392,42 +447,8 @@ fn append_chain_n_degron_diagnostic(
     let degron_risk =
         nd.ecoli_direct.tier.is_destabilizing() || nd.eukaryotic_direct.tier.is_destabilizing();
     if degron_risk {
-        let is_engineered_neo_n_term = cp.cleavage_pos.is_some();
-        let (sev, msg) = if is_engineered_neo_n_term {
-            (
-                ConstructDiagnosticSeverity::Warning,
-                format!(
-                    "Engineered post-cleavage neo-N-terminus ('{}{}') triggers Varshavsky Arg/N-end rule proteolysis (E. coli t1/2: {}, Eukaryotic t1/2: {}).",
-                    nd.first_residue,
-                    nd.penultimate_residue,
-                    nd.ecoli_direct.estimated_half_life,
-                    nd.eukaryotic_direct.estimated_half_life,
-                ),
-            )
-        } else if missing_met {
-            (
-                ConstructDiagnosticSeverity::Info,
-                format!(
-                    "Uninitiated cropped insert begins with destabilizing residue '{}{}' (E. coli t1/2: {}, Eukaryotic t1/2: {}); avoid flush Ulp1/SUMO cleavage that would expose '{}' directly, and instead prepend Met1/Met-Gly or use TEV/HRV-3C.",
-                    nd.first_residue,
-                    nd.penultimate_residue,
-                    nd.ecoli_direct.estimated_half_life,
-                    nd.eukaryotic_direct.estimated_half_life,
-                    nd.first_residue,
-                ),
-            )
-        } else {
-            (
-                ConstructDiagnosticSeverity::Info,
-                format!(
-                    "Intact native Met1 N-terminus ('{}{}') carries a conditional eukaryotic/post-cleavage N-degron signature (E. coli t1/2: {}, Eukaryotic t1/2: {}); Warnings are reserved for engineered post-cleavage neo-N-termini.",
-                    nd.first_residue,
-                    nd.penultimate_residue,
-                    nd.ecoli_direct.estimated_half_life,
-                    nd.eukaryotic_direct.estimated_half_life,
-                ),
-            )
-        };
+        let (sev, msg) =
+            classify_n_degron_risk_severity_and_message(nd, cp.cleavage_pos.is_some(), missing_met);
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,

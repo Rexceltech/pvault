@@ -295,12 +295,22 @@ pub fn is_single_query_evolutionary_impossibility(
     query_aa: Residue,
 ) -> bool {
     let q_idx = query_aa.as_usize();
+    let dom_idx = col_stat.dominant_residue.as_usize();
     if q_idx >= 20
+        || dom_idx >= 20
         || query_aa == col_stat.dominant_residue
+        || col_stat.non_gap_count == 0
+        || !neff.is_finite()
+        || !col_stat.occupancy.is_finite()
+        || !col_stat.smoothed_entropy_bits.is_finite()
         || neff < 50.0
         || col_stat.occupancy < 0.80
         || col_stat.smoothed_entropy_bits > 1.0
     {
+        return false;
+    }
+    let freq_sum: f32 = col_stat.aa_frequencies.iter().copied().sum();
+    if !freq_sum.is_finite() || freq_sum <= 0.0 {
         return false;
     }
     let neff_col = neff * col_stat.occupancy;
@@ -309,7 +319,7 @@ pub fn is_single_query_evolutionary_impossibility(
         neff_col,
         col_stat.dominant_residue,
     )[q_idx];
-    (delta_bits * core::f32::consts::LN_2) <= -5.0
+    delta_bits.is_finite() && (delta_bits * core::f32::consts::LN_2) <= -5.0
 }
 
 /// Complete clade-specific conservation & effective MSA depth profile for a cluster subset.
@@ -668,5 +678,60 @@ mod tests {
             u_stat.shannon_entropy_bits
         );
         assert!((u_stat.shannon_entropy_bits - max_h).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_single_query_impossibility_guards_non_finite_and_empty_stats() {
+        let col0 = CentroidCol0::new(0).expect("col0");
+        let mut counts = [0u32; Residue::COUNT];
+        counts[Residue::W.as_usize()] = 100;
+        let valid_w = ColumnConservationStats::from_counts(col0, &counts, 100, Residue::W);
+        assert!(is_single_query_evolutionary_impossibility(
+            &valid_w,
+            100.0,
+            Residue::D
+        ));
+        assert!(!is_single_query_evolutionary_impossibility(
+            &valid_w,
+            f32::NAN,
+            Residue::D
+        ));
+        assert!(!is_single_query_evolutionary_impossibility(
+            &valid_w,
+            f32::INFINITY,
+            Residue::D
+        ));
+
+        let mut zero_freq = valid_w.clone();
+        zero_freq.aa_frequencies = [0.0; 20];
+        assert!(!is_single_query_evolutionary_impossibility(
+            &zero_freq,
+            100.0,
+            Residue::D
+        ));
+
+        let mut zero_nongap = valid_w.clone();
+        zero_nongap.non_gap_count = 0;
+        assert!(!is_single_query_evolutionary_impossibility(
+            &zero_nongap,
+            100.0,
+            Residue::D
+        ));
+
+        let mut non_canonical_dom = valid_w.clone();
+        non_canonical_dom.dominant_residue = Residue::X;
+        assert!(!is_single_query_evolutionary_impossibility(
+            &non_canonical_dom,
+            100.0,
+            Residue::D
+        ));
+
+        let mut nan_entropy = valid_w;
+        nan_entropy.smoothed_entropy_bits = f32::NAN;
+        assert!(!is_single_query_evolutionary_impossibility(
+            &nan_entropy,
+            100.0,
+            Residue::D
+        ));
     }
 }

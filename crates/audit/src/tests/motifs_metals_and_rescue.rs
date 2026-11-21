@@ -1589,7 +1589,7 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         "Intact Met1 construct must not emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
         rep_mr.diagnostics
     );
-    // (d) Post-cleavage neo-N-terminus (His6-TEV-Phe... exposing primary destabilizing F at P1') -> Warning!
+    // (d) Post-cleavage neo-N-terminus (His6-TEV-Phe/Asp exposing primary/secondary Arg/N-end) -> Warning!
     let cleaved_phe =
         ">cleaved_phe\nMGSSHHHHHHSSGENLYFQFDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS";
     let rep_phe = svc
@@ -1603,10 +1603,49 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         "Cleaved neo-N-terminal Phe must emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
         rep_phe.diagnostics
     );
+    let cleaved_asp =
+        ">cleaved_asp\nMGSSHHHHHHSSGENLYFQDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS";
+    let rep_asp = svc
+        .audit_construct(&ConstructAuditQuery::new(cleaved_asp))
+        .expect("audit cleaved neo-N-term Asp");
+    assert!(
+        rep_asp.diagnostics.iter().any(|d| {
+            d.code == "N_DEGRON_HALF_LIFE_RISK"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+        }),
+        "Cleaved neo-N-terminal Asp (secondary) must emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
+        rep_asp.diagnostics
+    );
+    // (e) Post-cleavage tertiary Asn (N) -> Info (never Warning)
+    let cleaved_asn =
+        ">cleaved_asn\nMGSSHHHHHHSSGENLYFQNDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS";
+    let rep_asn = svc
+        .audit_construct(&ConstructAuditQuery::new(cleaved_asn))
+        .expect("audit cleaved neo-N-term Asn");
+    assert!(
+        rep_asn.diagnostics.iter().any(|d| {
+            d.code == "N_DEGRON_HALF_LIFE_RISK" && d.severity == ConstructDiagnosticSeverity::Info
+        }),
+        "Cleaved neo-N-terminal Asn (tertiary) must emit N_DEGRON_HALF_LIFE_RISK Info: {:?}",
+        rep_asn.diagnostics
+    );
+    assert!(!rep_asn.diagnostics.iter().any(|d| {
+        d.code == "N_DEGRON_HALF_LIFE_RISK" && d.severity == ConstructDiagnosticSeverity::Warning
+    }));
+    // (f) Post-cleavage Pro (P via WELQ↓P; TEV disallows P1'=P) -> Info (never Warning)
+    let cleaved_pro =
+        ">cleaved_pro\nMGSSHHHHHHSSGWELQPDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS";
+    let rep_pro = svc
+        .audit_construct(&ConstructAuditQuery::new(cleaved_pro))
+        .expect("audit cleaved neo-N-term Pro");
+    assert!(!rep_pro.diagnostics.iter().any(|d| {
+        d.code == "N_DEGRON_HALF_LIFE_RISK" && d.severity == ConstructDiagnosticSeverity::Warning
+    }));
 }
 
-#[test]
-fn test_wave_a1_unanchored_single_query_delta_e_scoping_and_impossible_site_parity() {
+fn build_deep_clade_w12_test_service(
+    centroid_col11_aa: u8,
+) -> (tempfile::TempDir, VaultService<LocalMmapStorage>, Vec<u8>) {
     use pvault_core::types::TopologyMode;
     use pvault_ingest::parse_stockholm_stream;
     use pvault_storage::reader::VaultReader;
@@ -1615,20 +1654,21 @@ fn test_wave_a1_unanchored_single_query_delta_e_scoping_and_impossible_site_pari
     use std::io::Cursor;
     use std::sync::Arc;
 
-    // Build a deep clade (Neff >= 50) with an ultraconserved Trp at pos 12 (idx 11) and variable
-    // peripheral positions so a divergent WT homolog has negative total delta_e without violating
-    // any conserved site, whereas mutating W12->D triggers the exact site-level impossibility conjunction.
     let base = b"ACDEFGHIKLMWPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
     assert_eq!(base.len(), 60);
     assert_eq!(base[11], b'W');
+    let mut centroid = base.to_vec();
+    centroid[11] = centroid_col11_aa;
     let alt_aas = *b"AILMVSTNQEDKR";
     let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID DeepCladeA1\n#=GF AC PF99001.1\n");
-    // Row 0 is exact `base` (cluster centroid); rows 1..200 span low-to-high identity buckets
-    // so compute_weighted_neff yields Neff >= 50.0 while col 11 is 100% conserved W.
-    let _ = writeln!(sto, "MEM_000/1-60 {}", std::str::from_utf8(base).unwrap());
+    let _ = writeln!(
+        sto,
+        "MEM_000/1-60 {}",
+        std::str::from_utf8(&centroid).unwrap()
+    );
     for row in 1..200usize {
         let mut s = base.to_vec();
-        let mut_pct = 20 + (row % 50); // 20%..69% divergence -> populates mid/low identity buckets
+        let mut_pct = 20 + (row % 50);
         for (col, slot) in s.iter_mut().enumerate().take(60) {
             if col == 11 {
                 continue;
@@ -1654,10 +1694,15 @@ fn test_wave_a1_unanchored_single_query_delta_e_scoping_and_impossible_site_pari
     let reader = Arc::new(
         VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
     );
-    let svc = VaultService::new(reader);
+    (tmp, VaultService::new(reader), base.to_vec())
+}
+
+#[test]
+fn test_wave_a1_unanchored_single_query_delta_e_scoping_and_impossible_site_parity() {
+    let (_tmp, svc, base) = build_deep_clade_w12_test_service(b'W');
 
     // 1. Unanchored WT-like query with 2 benign mutations at variable sites -> MUST NOT classify Destabilizing!
-    let mut wt_var = base.to_vec();
+    let mut wt_var = base.clone();
     wt_var[0] = b'V';
     wt_var[1] = b'L';
     let wt_fasta = format!(">wt_var\n{}", std::str::from_utf8(&wt_var).unwrap());
@@ -1674,7 +1719,7 @@ fn test_wave_a1_unanchored_single_query_delta_e_scoping_and_impossible_site_pari
 
     // 2. Unanchored single-query with conserved W12 -> D (H_i <= 1.0, occ >= 0.80, neff >= 50, Δh_i <= -5 nats):
     //    MUST trigger site-level impossibility -> Destabilizing!
-    let mut imp = base.to_vec();
+    let mut imp = base;
     imp[11] = b'D';
     let imp_fasta = format!(">imp_w12d\n{}", std::str::from_utf8(&imp).unwrap());
     let mut q_imp = ConstructAuditQuery::new(&imp_fasta);
@@ -1696,5 +1741,29 @@ fn test_wave_a1_unanchored_single_query_delta_e_scoping_and_impossible_site_pari
             .any(|v| v.query_pos_1based.map(Pos1::get) == Some(12)),
         "violations must agree 1-to-1 on W12->D: {:?}",
         rep_imp.chains[0].violations
+    );
+}
+
+#[test]
+fn test_wave_a1_unanchored_impossible_site_promotes_x_centroid_neutral_delta_e() {
+    // Centroid has non-canonical 'X' at col 11 while clade is 100% W:
+    // `evaluate_construct_residues` skips 'X' (total_delta_e == 0.0 -> NearlyNeutral),
+    // yet site-level impossibility on W12->D must STILL promote effect_class to Destabilizing!
+    let (_tmp, svc_x, mut imp) = build_deep_clade_w12_test_service(b'X');
+    imp[11] = b'D';
+    let imp_fasta = format!(">imp_w12d\n{}", std::str::from_utf8(&imp).unwrap());
+    let mut q_imp = ConstructAuditQuery::new(&imp_fasta);
+    q_imp.include_epistasis = true;
+    let rep_imp_x = svc_x
+        .audit_construct(&q_imp)
+        .expect("unanchored impossible with X centroid");
+    let fit_imp_x = rep_imp_x.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("construct_fitness_x");
+    assert_eq!(
+        fit_imp_x.effect_class,
+        pvault_core::epistasis::MutationalEffectClass::Destabilizing,
+        "Unanchored impossible site must promote effect_class to Destabilizing even when centroid[col]==X yields total_delta_e==0: {fit_imp_x:?}"
     );
 }

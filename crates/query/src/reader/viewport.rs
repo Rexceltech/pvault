@@ -892,7 +892,11 @@ fn classify_violation_severity(
                 .then_some(ViolationSeverityTier::UltraconservedError),
             ConstructDefect::Substituted { actual, .. } => {
                 if impossible_site {
-                    Some(ViolationSeverityTier::ConservativeWarning)
+                    Some(if ctx.is_functional_site {
+                        ViolationSeverityTier::UltraconservedError
+                    } else {
+                        ViolationSeverityTier::ConservativeWarning
+                    })
                 } else {
                     let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
                     if ctx.is_exact_vault_member && s > 0 {
@@ -1263,5 +1267,49 @@ mod wave5_occupancy_tests {
         let dense_col = ColumnConservationStats::from_counts(col3, &counts, 8, Residue::W);
         assert!(dense_col.is_ultraconserved());
         assert!(passes_smoothed_clade_conservation_gate(&dense_col));
+    }
+
+    #[test]
+    fn unanchored_impossible_site_respects_functional_site_escalation() {
+        let mut counts = [0u32; Residue::COUNT];
+        counts[Residue::W.as_usize()] = 100;
+        let col3 = CentroidCol0::new(3).expect("valid CentroidCol0");
+        let qpos3 = QueryCol0::new(3).expect("valid QueryCol0");
+        let col_stat = ColumnConservationStats::from_counts(col3, &counts, 100, Residue::W);
+        let defect = ConstructDefect::Substituted {
+            actual: Residue::D,
+            query_pos: qpos3,
+        };
+        let non_func = classify_violation_severity(
+            defect,
+            Residue::W,
+            &col_stat,
+            ViolationSeverityContext {
+                neff: 100.0,
+                anchor_mode: ReferenceAnchorMode::AutoMatchedClade {
+                    impossible_site: true,
+                },
+                is_functional_site: false,
+                is_exact_vault_member: false,
+                in_multi_col_internal_deletion: false,
+            },
+        );
+        assert_eq!(non_func, Some(ViolationSeverityTier::ConservativeWarning));
+
+        let func = classify_violation_severity(
+            defect,
+            Residue::W,
+            &col_stat,
+            ViolationSeverityContext {
+                neff: 100.0,
+                anchor_mode: ReferenceAnchorMode::AutoMatchedClade {
+                    impossible_site: true,
+                },
+                is_functional_site: true,
+                is_exact_vault_member: false,
+                in_multi_col_internal_deletion: false,
+            },
+        );
+        assert_eq!(func, Some(ViolationSeverityTier::UltraconservedError));
     }
 }

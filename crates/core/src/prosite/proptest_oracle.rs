@@ -9,7 +9,7 @@
 //! 3. `Prosite` vs. `ElmRegex` dialect equivalence.
 //! 4. Universal zero-false-negative biophysical, electrostatic, fractional-GRAVY, directed-mass,
 //!    spacer-bridged `hydro_19`, and non-Cartesian `TopologyComponentMask` zone-envelope soundness.
-//! 5. Bit-identical catalog (`1,396` motifs) & curated liability reverse-scan equivalence vs.
+//! 5. Bit-identical catalog (`1,395` motifs) & curated liability reverse-scan equivalence vs.
 //!    unindexed reference loops (including `len == 1` and mixed-anchor `[G>]` motifs).
 
 use super::catalog::{

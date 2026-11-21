@@ -255,11 +255,12 @@ fn build_multidomain_fitness_outcome(
         let mut summary = acc_fitness.summary;
         summary.reference_accession = primary_centroid_acc;
         summary.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
-        if !unanchored_guard.has_explicit_reference_parent
-            && !unanchored_guard.has_unanchored_impossible_site
-            && summary.effect_class == MutationalEffectClass::Destabilizing
-        {
-            summary.effect_class = MutationalEffectClass::NearlyNeutral;
+        if !unanchored_guard.has_explicit_reference_parent {
+            if unanchored_guard.has_unanchored_impossible_site {
+                summary.effect_class = MutationalEffectClass::Destabilizing;
+            } else if summary.effect_class == MutationalEffectClass::Destabilizing {
+                summary.effect_class = MutationalEffectClass::NearlyNeutral;
+            }
         }
         FitnessEvalOutcome {
             construct_fitness: Some(summary),
@@ -579,11 +580,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let mut fit = hoisted.evaluate_construct_residues(&chain.residues);
             fit.reference_accession = centroid_acc;
             fit.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
-            if !has_explicit_reference_parent
-                && !has_unanchored_impossible_site
-                && fit.effect_class == MutationalEffectClass::Destabilizing
-            {
-                fit.effect_class = MutationalEffectClass::NearlyNeutral;
+            if !has_explicit_reference_parent {
+                if has_unanchored_impossible_site {
+                    fit.effect_class = MutationalEffectClass::Destabilizing;
+                } else if fit.effect_class == MutationalEffectClass::Destabilizing {
+                    fit.effect_class = MutationalEffectClass::NearlyNeutral;
+                }
             }
             (Some(fit), None, None, None)
         };

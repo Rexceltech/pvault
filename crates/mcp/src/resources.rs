@@ -89,7 +89,7 @@ pub fn list_resources_payload() -> Value {
                 "uri": "pvault://catalog/motifs/curated",
                 "name": "Curated Named Motifs (@<motif>)",
                 "mimeType": "application/json",
-                "description": "92 curated biological, catalytic, cofactor, liability, cleavage, trafficking, SLiM, and 3Di motifs (@walker_a, @n_glycosylation, @zinc_finger_c2h2, @tev_protease). Read 'pvault://catalog/motifs/curated/<category>' for patterns."
+                "description": "91 curated biological, catalytic, cofactor, liability, cleavage, trafficking, SLiM, and 3Di motifs (@walker_a, @n_glycosylation, @zinc_finger_c2h2, @tev_protease). Read 'pvault://catalog/motifs/curated/<category>' for patterns."
             },
             {
                 "uri": "pvault://catalog/motifs/prosite/1",
@@ -158,7 +158,7 @@ pub fn list_resource_templates_payload() -> Value {
                 "uriTemplate": "pvault://catalog/motifs/lookup/{query}",
                 "name": "Search or Resolve Named Motif / PROSITE Handle",
                 "mimeType": "application/json",
-                "description": "Search all 1,396 curated + ExPASy PROSITE motifs by @handle, PSxxxxx accession, or substring keyword."
+                "description": "Search all 1,395 curated + ExPASy PROSITE motifs by @handle, PSxxxxx accession, or substring keyword."
             },
             {
                 "uriTemplate": "pvault://schema/where-dsl/{tier}",

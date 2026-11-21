@@ -1218,7 +1218,7 @@ fn sort_matched_catalog_hits<S>(hits: &mut [MatchedCatalogMotifDto<S>]) {
 }
 
 /// Scans a [`crate::types::PolypeptideSlice`] and optional Foldseek `State3Di` structural sequence
-/// (`states_3di`) against the entire pre-compiled `1,396`-entry motif catalog (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`,
+/// (`states_3di`) against the entire pre-compiled `1,395`-entry motif catalog (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`,
 /// `INV-TERMINUS-QUERY-PRE-POLARITY-3`, `INV-MOTIF-CATALOG-PAIR-SIG-5`), suppressing N/C-terminal
 /// anchored catalog motifs (`<...`, `...>`, `^...`, `...$`) when the corresponding biological
 /// terminus is not intact in `slice.termini()`.
@@ -1321,7 +1321,7 @@ fn scan_catalog_bucket_3<S>(
 ) {
     let residues = ctx.slice.residues();
     let termini = ctx.slice.termini();
-    let mut triggered = [0u64; 32]; // 2,048 bits on stack (>= 1,396 catalog entries)
+    let mut triggered = [0u64; 32]; // 2,048 bits on stack (>= 1,395 catalog entries)
 
     let mark = |triggered: &mut [u64; 32], idx: usize| {
         if let Some(word) = triggered.get_mut(idx >> 6) {
