@@ -322,13 +322,6 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
     evo_3d.cropped_non_titratable_cys_masked = surf_ctx.cropped_non_titratable_cys_masked;
     evo_3d.raw_tail_exposed_free_cysteines = surf_ctx.raw_tail_exposed_free_cysteines;
     evo_3d.raw_tail_buried_free_cysteines_count = surf_ctx.raw_tail_buried_free_cysteines_count;
-    // Cross-lane A2 bridge: `surface_and_rescue.rs` is owned by sibling Lane A2 and still populates
-    // these retired chemical-liability 3D masks until post-merge cleanup.
-    let _ = (
-        &surf_ctx.exposed_3d_mask,
-        &surf_ctx.structured_3d_core_mask,
-        &surf_ctx.hse_up_per_residue,
-    );
 }
 
 /// Permanently merges raw-tail free cysteines onto `surface_audit` so `ChainViabilityDto::surface_audit`

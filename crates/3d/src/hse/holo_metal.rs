@@ -71,20 +71,35 @@ fn sidechains_mutually_converge(atoms: &[BackboneResidueAtoms], lo: usize, hi: u
     dot(d_ca, cb_vec_lo) > 0.0 && dot(d_ca, cb_vec_hi) < 0.0
 }
 
+/// Maximum radius (`8.20 Å`) from an iron-sulfur cluster (`SF4`/`F3S`/`FES`) component's
+/// $\mathbf{C}_\beta$ centroid $\bar{\mathbf{c}}$ permitted under mixed-cofactor shell gating.
+const HOLO_FES_SHELL_MAX_CENTROID_DIST_SQ: f32 = 8.20 * 8.20;
+
+/// Tighter single-linkage threshold (`8.50 Å`) used when separating a mononuclear metal sub-core
+/// from neighboring organic cofactor (`NAD`/`ATP`/`SAM`) contacts in a shared active-site cleft.
+const HOLO_MONONUCLEAR_SUBCORE_MAX_CB_SQ: f32 = 8.50 * 8.50;
+
+#[inline]
+fn is_iron_sulfur_cluster(code: CofactorCode) -> bool {
+    matches!(
+        code.as_str(),
+        "SF4" | "F3S" | "FES" | "F4S" | "CLF" | "CNF" | "CFM" | "FS4" | "FS2"
+    )
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Component ligand count k <= 65_535 (< 2^24), exact in IEEE-754 f32 mantissa"
 )]
-fn passes_mixed_cofactor_coordination_shell_gate(
+fn component_within_centroid_radius(
     atoms: &[BackboneResidueAtoms],
-    canon_gaps: &[PolymerGapRun],
     comp: &[usize],
+    max_radius_sq: f32,
 ) -> bool {
-    let k = comp.len();
-    if k < 2 {
+    if comp.is_empty() {
         return false;
     }
-    let inv_k = 1.0 / (k as f32);
+    let inv_k = 1.0 / (comp.len() as f32);
     let mut centroid = [0.0f32; 3];
     for &idx in comp {
         let cb = resolve_residue_cb(&atoms[idx]);
@@ -92,17 +107,35 @@ fn passes_mixed_cofactor_coordination_shell_gate(
         centroid[1] += cb[1] * inv_k;
         centroid[2] += cb[2] * inv_k;
     }
-    for &idx in comp {
-        if dist_sq(resolve_residue_cb(&atoms[idx]), centroid)
-            > HOLO_MIXED_SHELL_MAX_CENTROID_DIST_SQ
-        {
-            return false;
-        }
+    comp.iter()
+        .all(|&idx| dist_sq(resolve_residue_cb(&atoms[idx]), centroid) <= max_radius_sq)
+}
+
+fn passes_mixed_cofactor_coordination_shell_gate(
+    atoms: &[BackboneResidueAtoms],
+    template_residues: &[Residue],
+    canon_gaps: &[PolymerGapRun],
+    comp: &[usize],
+    max_radius_sq: f32,
+) -> bool {
+    let k = comp.len();
+    if k < 2 || !component_within_centroid_radius(atoms, comp, max_radius_sq) {
+        return false;
     }
     if k == 2 {
         let (lo, hi) = (comp[0].min(comp[1]), comp[0].max(comp[1]));
         let sep = effective_cys_metal_sep(atoms, canon_gaps, lo, hi);
         return (1..=6).contains(&sep) && sidechains_mutually_converge(atoms, lo, hi);
+    }
+    // Catalytic `k >= 3` metal sites (e.g. `NAD + ZN` alcohol dehydrogenase `C46/H67/C174`) may
+    // lack a sequence-local `1..=6` knuckle while still assembling `>= 2` soft `{Cys, His}` ligands
+    // inside the compact coordination sphere.
+    let cys_his_count = comp
+        .iter()
+        .filter(|&&idx| matches!(template_residues[idx], Residue::C | Residue::H))
+        .count();
+    if cys_his_count >= 2 {
+        return true;
     }
     for (pos_a, &a) in comp.iter().enumerate() {
         for &b in comp.iter().skip(pos_a + 1) {
@@ -115,9 +148,10 @@ fn passes_mixed_cofactor_coordination_shell_gate(
     false
 }
 
-fn partition_holo_contact_components(
+fn partition_holo_contact_components_within(
     atoms: &[BackboneResidueAtoms],
     candidates: &[usize],
+    max_cb_sq: f32,
 ) -> Vec<Vec<usize>> {
     let m = candidates.len();
     let mut visited = vec![false; m];
@@ -139,10 +173,7 @@ fn partition_holo_contact_components(
             comp.push(idx_u);
             let cb_u = resolve_residue_cb(&atoms[idx_u]);
             for (v, &idx_v) in candidates.iter().enumerate() {
-                if !visited[v]
-                    && dist_sq(cb_u, resolve_residue_cb(&atoms[idx_v]))
-                        <= HOLO_METAL_COMPONENT_MAX_CB_SQ
-                {
+                if !visited[v] && dist_sq(cb_u, resolve_residue_cb(&atoms[idx_v])) <= max_cb_sq {
                     visited[v] = true;
                     queue.push(v);
                 }
@@ -152,6 +183,86 @@ fn partition_holo_contact_components(
         components.push(comp);
     }
     components
+}
+
+fn partition_holo_contact_components(
+    atoms: &[BackboneResidueAtoms],
+    candidates: &[usize],
+) -> Vec<Vec<usize>> {
+    partition_holo_contact_components_within(atoms, candidates, HOLO_METAL_COMPONENT_MAX_CB_SQ)
+}
+
+/// Extracts verified metal-coordinating sub-components from a mixed organic+metal contact
+/// component `comp`. When an active-site organic cofactor (`NAD`, `SAM`, `FAD`, `FMN`) bridges to
+/// a nearby `ZN` or `SF4`/`FES` pocket within `10.50 Å`, isolates the compact `{Cys, His}` metal
+/// sub-core rather than discarding the entire site (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
+fn extract_verified_mixed_metal_subcores(
+    atoms: &[BackboneResidueAtoms],
+    template_residues: &[Residue],
+    canon_gaps: &[PolymerGapRun],
+    comp: Vec<usize>,
+    has_fe_s: bool,
+) -> Vec<Vec<usize>> {
+    let max_radius_sq = if has_fe_s {
+        HOLO_FES_SHELL_MAX_CENTROID_DIST_SQ
+    } else {
+        HOLO_MIXED_SHELL_MAX_CENTROID_DIST_SQ
+    };
+    if passes_mixed_cofactor_coordination_shell_gate(
+        atoms,
+        template_residues,
+        canon_gaps,
+        &comp,
+        max_radius_sq,
+    ) {
+        return vec![comp];
+    }
+    if comp.len() < 3 {
+        return Vec::new();
+    }
+    let cys_his: Vec<usize> = comp
+        .into_iter()
+        .filter(|&idx| matches!(template_residues[idx], Residue::C | Residue::H))
+        .collect();
+    if cys_his.len() < 2 {
+        return Vec::new();
+    }
+    let accept_subcore = |sub: &Vec<usize>| {
+        sub.len() >= 2
+            && component_within_centroid_radius(atoms, sub, max_radius_sq)
+            && (sub.len() >= 3
+                || has_fe_s
+                || (1..=6).contains(&effective_cys_metal_sep(
+                    atoms,
+                    canon_gaps,
+                    sub[0].min(sub[1]),
+                    sub[0].max(sub[1]),
+                )))
+    };
+    let sub_link_sq = if has_fe_s {
+        HOLO_METAL_COMPONENT_MAX_CB_SQ
+    } else {
+        HOLO_MONONUCLEAR_SUBCORE_MAX_CB_SQ
+    };
+    let mut out = Vec::new();
+    for sub in partition_holo_contact_components_within(atoms, &cys_his, sub_link_sq) {
+        if accept_subcore(&sub) {
+            out.push(sub);
+        } else if has_fe_s && sub.len() >= 4 {
+            // Separate adjacent Fe-S clusters in electron-transfer chains (e.g. `F3S`/`FES`/`SF4`
+            // separated by 9-10.5 Å) using the tighter intra-cluster `8.50 Å` linkage threshold.
+            for tight in partition_holo_contact_components_within(
+                atoms,
+                &sub,
+                HOLO_MONONUCLEAR_SUBCORE_MAX_CB_SQ,
+            ) {
+                if accept_subcore(&tight) {
+                    out.push(tight);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Partitions arbitrary 0-based `PV3DCOF1` cofactor contact atom indices into 3D spatially
@@ -214,6 +325,40 @@ pub fn partition_metal_positions_into_knuckle_spans(positions_1based: &[u16]) ->
     spans
 }
 
+/// Returns `true` for non-porphyrin transition metals and metalloclusters capable of coordinating
+/// soft Cysteine thiolates ($S_\gamma$) or Histidine imidazoles, excluding hard alkaline-earth
+/// cations (`CA`, `MG`) that coordinate oxygen donors under Pearson HSAB theory (Harding 2004/2006).
+#[inline]
+fn is_thiolate_or_imidazole_metal(code: CofactorCode) -> bool {
+    code.is_non_porphyrin_metal_or_cluster() && !matches!(code.as_str(), "CA" | "MG")
+}
+
+fn select_verified_holo_subcores(
+    input: &HoloCofactorMetalMaskInput<'_>,
+    canon_gaps: &[PolymerGapRun],
+    comp: Vec<usize>,
+    requires_mixed_shell_gate: bool,
+    has_non_porphyrin_metal: bool,
+    has_fe_s: bool,
+) -> Vec<Vec<usize>> {
+    if requires_mixed_shell_gate {
+        return extract_verified_mixed_metal_subcores(
+            input.atoms,
+            input.template_residues,
+            canon_gaps,
+            comp,
+            has_fe_s,
+        );
+    }
+    if has_non_porphyrin_metal && comp.len() == 2 {
+        let (lo, hi) = (comp[0].min(comp[1]), comp[0].max(comp[1]));
+        if !(1..=6).contains(&effective_cys_metal_sep(input.atoms, canon_gaps, lo, hi)) {
+            return Vec::new();
+        }
+    }
+    vec![comp]
+}
+
 /// Shared chelation-verified crystallographic metal-cofactor mask builder wired across
 /// `evaluate_3d_geometry_report_rebased`, `PrecomputedChainSpineCore::build`, and
 /// `VaultService::inspect_cluster` (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
@@ -228,7 +373,8 @@ pub fn build_holo_cofactor_metal_masks(
     let has_non_porphyrin_metal = input
         .bound_cofactors
         .iter()
-        .any(CofactorCode::is_non_porphyrin_metal_or_cluster);
+        .copied()
+        .any(is_thiolate_or_imidazole_metal);
     if (!has_porphyrin && !has_non_porphyrin_metal) || input.raw_cofactor_contacts_0based.is_empty()
     {
         return HoloCofactorMetalMasks::default();
@@ -260,6 +406,11 @@ pub fn build_holo_cofactor_metal_masks(
         .iter()
         .any(|c| !c.is_coordinating_metal_or_cluster());
     let requires_mixed_shell_gate = has_non_porphyrin_metal && has_organic_ligand;
+    let has_fe_s = input
+        .bound_cofactors
+        .iter()
+        .copied()
+        .any(is_iron_sulfur_cluster);
     let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, len);
     let construct_seq = input
         .construct_atom_residues
@@ -267,29 +418,29 @@ pub fn build_holo_cofactor_metal_masks(
 
     let mut verified_atom_indices = Vec::new();
     for comp in partition_holo_contact_components(input.atoms, &candidates) {
-        let k_template = comp.len();
-        if k_template < min_k_template {
+        if comp.len() < min_k_template {
             continue;
         }
-        if requires_mixed_shell_gate
-            && !passes_mixed_cofactor_coordination_shell_gate(
-                input.atoms,
-                canon_gaps.as_ref(),
-                &comp,
-            )
-        {
-            continue;
-        }
-        let intact: Vec<usize> = comp
-            .into_iter()
-            .filter(|&a| {
-                a < construct_seq.len()
-                    && !is_mask_set(input.unmapped_atom_exclude_mask, a)
-                    && is_chelating_holo_residue(construct_seq[a])
-            })
-            .collect();
-        if intact.len() >= k_template.min(3) {
-            verified_atom_indices.extend(intact);
+        for sub in select_verified_holo_subcores(
+            input,
+            canon_gaps.as_ref(),
+            comp,
+            requires_mixed_shell_gate,
+            has_non_porphyrin_metal,
+            has_fe_s,
+        ) {
+            let k_template = sub.len();
+            let intact: Vec<usize> = sub
+                .into_iter()
+                .filter(|&a| {
+                    a < construct_seq.len()
+                        && !is_mask_set(input.unmapped_atom_exclude_mask, a)
+                        && is_chelating_holo_residue(construct_seq[a])
+                })
+                .collect();
+            if intact.len() >= k_template.min(3) {
+                verified_atom_indices.extend(intact);
+            }
         }
     }
     if verified_atom_indices.is_empty() {
@@ -355,4 +506,165 @@ pub(super) fn apply_motif_metal_ligand_mask(
         }
     }
     metal_coordinated_atoms.sort_unstable();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_atom(ca: [f32; 3], cb: [f32; 3]) -> BackboneResidueAtoms {
+        BackboneResidueAtoms {
+            n: [ca[0] - 1.2, ca[1], ca[2]],
+            ca,
+            c: [ca[0] + 1.2, ca[1], ca[2]],
+            o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+            cb,
+        }
+    }
+
+    #[test]
+    fn test_hsab_alkaline_earth_ca_mg_excluded_from_cys_metal_mask() {
+        let mut seq = vec![Residue::A; 20];
+        seq[3] = Residue::D;
+        seq[5] = Residue::D;
+        seq[7] = Residue::C;
+        let mut atoms = vec![make_atom([50.0, 0.0, 0.0], [50.0, 1.5, 0.0]); 20];
+        atoms[3] = make_atom([0.0, 0.0, 0.0], [0.0, 1.5, 0.0]);
+        atoms[5] = make_atom([4.0, 0.0, 0.0], [3.5, 1.5, 0.0]);
+        atoms[7] = make_atom([2.0, 4.0, 0.0], [2.0, 2.5, 0.0]);
+
+        for code_str in ["CA", "MG"] {
+            let code = CofactorCode::from_ascii_trimmed(code_str).expect("valid code");
+            let masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+                atoms: &atoms,
+                template_residues: &seq,
+                construct_atom_residues: None,
+                unmapped_atom_exclude_mask: None,
+                polymer_gap_runs: &[],
+                bound_cofactors: &[code],
+                raw_cofactor_contacts_0based: &[3, 5, 7],
+            });
+            assert!(
+                masks.verified_atom_indices.is_empty(),
+                "Hard alkaline-earth cation {code_str} must not mask Cys/His thiolate metal mask"
+            );
+        }
+
+        // Transition metal ZN with same 3 chelating donors must still mask cleanly
+        let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+        let zn_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+            atoms: &atoms,
+            template_residues: &seq,
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &[],
+            bound_cofactors: &[zn],
+            raw_cofactor_contacts_0based: &[3, 5, 7],
+        });
+        assert_eq!(zn_masks.verified_atom_indices, vec![3, 5, 7]);
+    }
+
+    #[test]
+    fn test_k2_non_porphyrin_metal_requires_local_convergent_knuckle() {
+        let mut seq = vec![Residue::A; 40];
+        seq[5] = Residue::C;
+        seq[8] = Residue::C; // CXXC local knuckle (sep = 3)
+        seq[30] = Residue::C; // distant surface residue (sep = 25)
+        let mut atoms = vec![make_atom([100.0, 0.0, 0.0], [100.0, 1.5, 0.0]); 40];
+        atoms[5] = make_atom([0.0, 0.0, 0.0], [1.2, 0.5, 0.0]);
+        atoms[8] = make_atom([5.2, 0.0, 0.0], [4.0, 0.5, 0.0]); // mutually convergent
+        atoms[30] = make_atom([5.2, 0.0, 0.0], [4.0, 0.5, 0.0]); // distant in sequence
+
+        let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+        let local_cxxc = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+            atoms: &atoms,
+            template_residues: &seq,
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &[],
+            bound_cofactors: &[zn],
+            raw_cofactor_contacts_0based: &[5, 8],
+        });
+        assert_eq!(local_cxxc.verified_atom_indices, vec![5, 8]);
+
+        let distant_crystal_zn = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+            atoms: &atoms,
+            template_residues: &seq,
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &[],
+            bound_cofactors: &[zn],
+            raw_cofactor_contacts_0based: &[5, 30],
+        });
+        assert!(
+            distant_crystal_zn.verified_atom_indices.is_empty(),
+            "Non-local 2-ligand crystal-packing ZN must fail closed"
+        );
+    }
+
+    #[test]
+    fn test_mixed_nad_zn_catalytic_and_fes_chain_subcore_extraction() {
+        // 1. Catalytic ZN (`C10, H30, C60`, sep > 6) bridged to a peripheral NAD-contacting D45
+        let mut seq = vec![Residue::A; 80];
+        seq[10] = Residue::C;
+        seq[30] = Residue::H;
+        seq[45] = Residue::D;
+        seq[60] = Residue::C;
+        let mut atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 80];
+        atoms[10] = make_atom([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        atoms[30] = make_atom([4.0, 0.0, 0.0], [4.0, 0.0, 0.0]);
+        atoms[60] = make_atom([2.0, 3.5, 0.0], [2.0, 3.5, 0.0]);
+        atoms[45] = make_atom([13.0, 0.0, 0.0], [13.5, 0.0, 0.0]); // 9.5 A from H30 -> bridges 10.5 A, breaks 6.8 A global radius
+
+        let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+        let nad = CofactorCode::from_ascii_trimmed("NAD").expect("NAD");
+        let masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+            atoms: &atoms,
+            template_residues: &seq,
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &[],
+            bound_cofactors: &[zn, nad],
+            raw_cofactor_contacts_0based: &[10, 30, 45, 60],
+        });
+        assert_eq!(masks.verified_atom_indices, vec![10, 30, 60]);
+
+        // 2. Two adjacent Fe-S clusters (SF4 + FES) separated by 9.5 A along an electron-transfer wire
+        let mut fe_seq = vec![Residue::A; 80];
+        for &idx in &[5usize, 8, 11, 15, 40, 43, 46, 50] {
+            fe_seq[idx] = Residue::C;
+        }
+        let mut fe_atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 80];
+        for (&idx, pt) in [5usize, 8, 11, 15].iter().zip([
+            [0.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [2.5, 4.5, 0.0],
+            [2.5, 1.5, 4.5],
+        ]) {
+            fe_atoms[idx] = make_atom(pt, pt);
+        }
+        for (&idx, pt) in [40usize, 43, 46, 50].iter().zip([
+            [14.5, 0.0, 0.0], // 9.5 A from atom 8 -> bridges 10.5 A, separated by 8.5 A
+            [19.5, 0.0, 0.0],
+            [17.0, 4.5, 0.0],
+            [17.0, 1.5, 4.5],
+        ]) {
+            fe_atoms[idx] = make_atom(pt, pt);
+        }
+        let sf4 = CofactorCode::from_ascii_trimmed("SF4").expect("SF4");
+        let fad = CofactorCode::from_ascii_trimmed("FAD").expect("FAD");
+        let fe_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+            atoms: &fe_atoms,
+            template_residues: &fe_seq,
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &[],
+            bound_cofactors: &[sf4, fad],
+            raw_cofactor_contacts_0based: &[5, 8, 11, 15, 40, 43, 46, 50],
+        });
+        assert_eq!(
+            fe_masks.verified_atom_indices,
+            vec![5, 8, 11, 15, 40, 43, 46, 50]
+        );
+    }
 }

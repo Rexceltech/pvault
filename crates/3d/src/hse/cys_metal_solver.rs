@@ -1,0 +1,626 @@
+//! Heavy-donor (`SG`, `ND1`/`NE2`) and $C_\beta$-fallback metal coordination shell solver
+//! (`INV-WAVE3-METAL-COORD-3D-1`, `INV-A2-3`).
+//!
+//! Isolated from `cys_metal.rs` orchestration so every `hse/*.rs` production module stays cleanly
+//! modular and well under the 900-line ceiling.
+
+use super::cys_metal::{IndexedCys, effective_cys_metal_sep, evaluate_disulfide_pair_candidate};
+use crate::nerf::{BackboneResidueAtoms, cross, dist_sq, dot, sub};
+use crate::sidechain::HisDonorAtoms;
+use pvault_core::types::PolymerGapRun;
+
+/// Canonical mononuclear $\text{Zn}^{2+}$/$\text{Fe}$–$S_\gamma$ distance bounds
+/// (Harding 2004/2006: $2.35 \pm 0.35\text{ \AA}$).
+const METAL_CYS_SG_TARGET_A: f32 = 2.35;
+const METAL_CYS_SG_MIN_A: f32 = 2.00;
+const METAL_CYS_SG_MAX_A: f32 = 2.70;
+const METAL_CYS_MIN_CB_A: f32 = 2.60;
+const METAL_CYS_MIN_CA_A: f32 = 2.85;
+/// Allowed $\cos\angle(C_\beta, S_\gamma, M)$ for tetrahedral thiolate ligation
+/// ($\angle \in [75^\circ, 145^\circ]$, ideal $\sim 107^\circ$).
+const METAL_CYS_CB_SG_M_COS_MIN: f32 = -0.8192;
+const METAL_CYS_CB_SG_M_COS_MAX: f32 = 0.2588;
+
+/// Canonical mononuclear $\text{Zn}^{2+}$/$\text{Fe}$–$N_{\delta 1}/N_{\epsilon 2}$ distance bounds
+/// (Harding 2004/2006: $2.05 \pm 0.35\text{ \AA}$).
+const METAL_HIS_N_TARGET_A: f32 = 2.05;
+const METAL_HIS_N_MIN_A: f32 = 1.70;
+const METAL_HIS_N_MAX_A: f32 = 2.40;
+const METAL_HIS_MIN_CB_A: f32 = 2.80;
+const METAL_HIS_MIN_CA_A: f32 = 2.95;
+/// Minimum alignment $\hat{\mathbf{l}}_N \cdot \widehat{M - N} \ge \cos(60^\circ) = 0.50$ along the
+/// outward $sp^2$ imidazole lone pair.
+const METAL_HIS_LONE_PAIR_COS_MIN: f32 = 0.50;
+
+/// Canonical tetrahedral inter-ligand coordination angle bounds (`[80 deg, 140 deg]`, ideal `109.5 deg`).
+const METAL_TETRA_ANGLE_COS_MIN: f32 = -0.7660;
+const METAL_TETRA_ANGLE_COS_MAX: f32 = 0.1736;
+
+/// Physical heavy-donor tetrahedral chord squared-distance bounds for $O(1)$ CSR prefiltering.
+const CHORD_SG_SG_MIN_SQ: f32 = 2.60 * 2.60;
+const CHORD_SG_SG_MAX_SQ: f32 = 5.20 * 5.20;
+const CHORD_SG_N_MIN_SQ: f32 = 2.30 * 2.30;
+const CHORD_SG_N_MAX_SQ: f32 = 4.90 * 4.90;
+const CHORD_N_N_MIN_SQ: f32 = 2.10 * 2.10;
+const CHORD_N_N_MAX_SQ: f32 = 4.65 * 4.65;
+
+#[derive(Copy, Clone)]
+pub(super) enum LigandDonorAtoms {
+    CysWithSg {
+        sg: [f32; 3],
+        sg_to_cb_unit: [f32; 3],
+    },
+    CysBackboneOnly,
+    HisWithImidazole(HisDonorAtoms),
+    HisBackboneOnly,
+}
+
+impl LigandDonorAtoms {
+    #[inline]
+    fn translated(self, origin: [f32; 3]) -> Self {
+        match self {
+            Self::CysWithSg { sg, sg_to_cb_unit } => Self::CysWithSg {
+                sg: sub(sg, origin),
+                sg_to_cb_unit,
+            },
+            Self::CysBackboneOnly => Self::CysBackboneOnly,
+            Self::HisWithImidazole(h) => Self::HisWithImidazole(HisDonorAtoms {
+                nd1: sub(h.nd1, origin),
+                ne2: sub(h.ne2, origin),
+                nd1_lone_pair: h.nd1_lone_pair,
+                ne2_lone_pair: h.ne2_lone_pair,
+                nd1_flip: sub(h.nd1_flip, origin),
+                ne2_flip: sub(h.ne2_flip, origin),
+                nd1_flip_lone_pair: h.nd1_flip_lone_pair,
+                ne2_flip_lone_pair: h.ne2_flip_lone_pair,
+            }),
+            Self::HisBackboneOnly => Self::HisBackboneOnly,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn cys_sg(self) -> Option<[f32; 3]> {
+        match self {
+            Self::CysWithSg { sg, .. } => Some(sg),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct MetalLigandNode {
+    pub(super) seq_idx: usize,
+    pub(super) is_cys: bool,
+    pub(super) ca: [f32; 3],
+    pub(super) cb: [f32; 3],
+    pub(super) unit_dir: [f32; 3],
+    pub(super) donors: LigandDonorAtoms,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum DonorShell {
+    Cys,
+    HisNd1,
+    HisNe2,
+    HisNd1Flip,
+    HisNe2Flip,
+}
+
+impl DonorShell {
+    #[inline]
+    const fn target_cb_radius(self) -> f32 {
+        match self {
+            Self::Cys => 3.40,
+            Self::HisNd1 | Self::HisNd1Flip => 3.50,
+            Self::HisNe2 | Self::HisNe2Flip => 5.55,
+        }
+    }
+
+    #[inline]
+    const fn is_flipped_his(self) -> bool {
+        matches!(self, Self::HisNd1Flip | Self::HisNe2Flip)
+    }
+
+    #[inline]
+    fn accepts_cb_fallback(self, r_cb: f32, r_ca: f32, cos_u: f32) -> bool {
+        match self {
+            Self::Cys => (2.80..=4.25).contains(&r_cb) && r_ca >= 2.95 && cos_u >= -0.40,
+            Self::HisNd1 | Self::HisNd1Flip => {
+                (3.00..=4.10).contains(&r_cb) && r_ca >= 3.10 && cos_u >= -0.35
+            }
+            Self::HisNe2 | Self::HisNe2Flip => {
+                (4.65..=6.15).contains(&r_cb) && r_ca >= 4.50 && (0.05..=0.85).contains(&cos_u)
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+enum DonorValidationMode {
+    HeavyCys { sg_to_cb_unit: [f32; 3] },
+    HeavyHis { lone_pair: [f32; 3] },
+    BackboneCbFallback(DonorShell),
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct ResolvedDonorSphere {
+    center: [f32; 3],
+    radius: f32,
+    mode: DonorValidationMode,
+}
+
+impl ResolvedDonorSphere {
+    #[inline]
+    const fn is_heavy(self) -> bool {
+        !matches!(self.mode, DonorValidationMode::BackboneCbFallback(_))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn center(self) -> [f32; 3] {
+        self.center
+    }
+}
+
+#[inline]
+pub(super) fn resolve_donor_sphere(
+    node: &MetalLigandNode,
+    shell: DonorShell,
+) -> ResolvedDonorSphere {
+    match (shell, node.donors) {
+        (DonorShell::Cys, LigandDonorAtoms::CysWithSg { sg, sg_to_cb_unit }) => {
+            ResolvedDonorSphere {
+                center: sg,
+                radius: METAL_CYS_SG_TARGET_A,
+                mode: DonorValidationMode::HeavyCys { sg_to_cb_unit },
+            }
+        }
+        (DonorShell::HisNd1, LigandDonorAtoms::HisWithImidazole(h)) => ResolvedDonorSphere {
+            center: h.nd1,
+            radius: METAL_HIS_N_TARGET_A,
+            mode: DonorValidationMode::HeavyHis {
+                lone_pair: h.nd1_lone_pair,
+            },
+        },
+        (DonorShell::HisNe2, LigandDonorAtoms::HisWithImidazole(h)) => ResolvedDonorSphere {
+            center: h.ne2,
+            radius: METAL_HIS_N_TARGET_A,
+            mode: DonorValidationMode::HeavyHis {
+                lone_pair: h.ne2_lone_pair,
+            },
+        },
+        (DonorShell::HisNd1Flip, LigandDonorAtoms::HisWithImidazole(h)) => ResolvedDonorSphere {
+            center: h.nd1_flip,
+            radius: METAL_HIS_N_TARGET_A,
+            mode: DonorValidationMode::HeavyHis {
+                lone_pair: h.nd1_flip_lone_pair,
+            },
+        },
+        (DonorShell::HisNe2Flip, LigandDonorAtoms::HisWithImidazole(h)) => ResolvedDonorSphere {
+            center: h.ne2_flip,
+            radius: METAL_HIS_N_TARGET_A,
+            mode: DonorValidationMode::HeavyHis {
+                lone_pair: h.ne2_flip_lone_pair,
+            },
+        },
+        _ => ResolvedDonorSphere {
+            center: node.cb,
+            radius: shell.target_cb_radius(),
+            mode: DonorValidationMode::BackboneCbFallback(shell),
+        },
+    }
+}
+
+#[inline]
+fn his_donor_positions(h: HisDonorAtoms) -> [[f32; 3]; 4] {
+    [h.nd1, h.ne2, h.nd1_flip, h.ne2_flip]
+}
+
+#[inline]
+fn passes_heavy_donor_chord_prefilter(a: LigandDonorAtoms, b: LigandDonorAtoms) -> bool {
+    match (a, b) {
+        (
+            LigandDonorAtoms::CysWithSg { sg: sa, .. },
+            LigandDonorAtoms::CysWithSg { sg: sb, .. },
+        ) => (CHORD_SG_SG_MIN_SQ..=CHORD_SG_SG_MAX_SQ).contains(&dist_sq(sa, sb)),
+        (LigandDonorAtoms::CysWithSg { sg, .. }, LigandDonorAtoms::HisWithImidazole(h))
+        | (LigandDonorAtoms::HisWithImidazole(h), LigandDonorAtoms::CysWithSg { sg, .. }) => {
+            his_donor_positions(h)
+                .iter()
+                .any(|&n_pos| (CHORD_SG_N_MIN_SQ..=CHORD_SG_N_MAX_SQ).contains(&dist_sq(sg, n_pos)))
+        }
+        (LigandDonorAtoms::HisWithImidazole(ha), LigandDonorAtoms::HisWithImidazole(hb)) => {
+            let pa = his_donor_positions(ha);
+            let pb = his_donor_positions(hb);
+            pa.iter().any(|&na| {
+                pb.iter()
+                    .any(|&nb| (CHORD_N_N_MIN_SQ..=CHORD_N_N_MAX_SQ).contains(&dist_sq(na, nb)))
+            })
+        }
+        _ => true,
+    }
+}
+
+#[inline]
+pub(super) fn passes_metal_backbone_prefilter(a: &MetalLigandNode, b: &MetalLigandNode) -> bool {
+    let d_ca = sub(b.ca, a.ca);
+    if dot(d_ca, d_ca) > 13.80 * 13.80 {
+        return false;
+    }
+    let d_cb = sub(b.cb, a.cb);
+    let cb_sq = dot(d_cb, d_cb);
+    if cb_sq < 3.00 * 3.00 {
+        return false;
+    }
+    let max_cb = match (a.is_cys, b.is_cys) {
+        (true, true) => 8.00,
+        (true, false) | (false, true) => 9.80,
+        (false, false) => 11.00,
+    };
+    cb_sq <= max_cb * max_cb && passes_heavy_donor_chord_prefilter(a.donors, b.donors)
+}
+
+#[inline]
+fn is_non_local_covalent_disulfide(
+    atoms: &[BackboneResidueAtoms],
+    gap_runs: &[PolymerGapRun],
+    a: &MetalLigandNode,
+    b: &MetalLigandNode,
+) -> bool {
+    let (lo, hi) = if a.seq_idx <= b.seq_idx {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    a.is_cys
+        && b.is_cys
+        && effective_cys_metal_sep(atoms, gap_runs, lo.seq_idx, hi.seq_idx) >= 7
+        && evaluate_disulfide_pair_candidate(
+            atoms,
+            gap_runs,
+            IndexedCys {
+                atom_idx: lo.seq_idx,
+                sg: lo.donors.cys_sg(),
+            },
+            IndexedCys {
+                atom_idx: hi.seq_idx,
+                sg: hi.donors.cys_sg(),
+            },
+        )
+        .is_some()
+}
+
+fn trilaterate_three_spheres(
+    spheres: [ResolvedDonorSphere; 3],
+    seeds: &mut [[f32; 3]; 5],
+    seed_count: &mut usize,
+) {
+    let (p0, r0) = (spheres[0].center, spheres[0].radius);
+    let (p1, r1) = (spheres[1].center, spheres[1].radius);
+    let (p2, r2) = (spheres[2].center, spheres[2].radius);
+    let v01 = sub(p1, p0);
+    let d_sq = dot(v01, v01);
+    if d_sq <= 1e-6 {
+        return;
+    }
+    let d = d_sq.sqrt();
+    let ex = [v01[0] / d, v01[1] / d, v01[2] / d];
+    let v02 = sub(p2, p0);
+    let ix = dot(ex, v02);
+    let v_perp = [
+        ix.mul_add(-ex[0], v02[0]),
+        ix.mul_add(-ex[1], v02[1]),
+        ix.mul_add(-ex[2], v02[2]),
+    ];
+    let jy_sq = dot(v_perp, v_perp);
+    if jy_sq <= 1e-6 {
+        return;
+    }
+    let jy = jy_sq.sqrt();
+    let ey = [v_perp[0] / jy, v_perp[1] / jy, v_perp[2] / jy];
+    let ez = cross(ex, ey);
+    let x = (r0 * r0 - r1 * r1 + d_sq) / (2.0 * d);
+    let y = (r0 * r0 - r2 * r2 + ix * ix + jy_sq - 2.0 * ix * x) / (2.0 * jy);
+    let base = [
+        p0[0] + x * ex[0] + y * ey[0],
+        p0[1] + x * ex[1] + y * ey[1],
+        p0[2] + x * ex[2] + y * ey[2],
+    ];
+    let z_sq = r0 * r0 - x * x - y * y;
+    if z_sq > 1e-6 {
+        let z = z_sq.sqrt();
+        seeds[*seed_count] = [
+            base[0] + z * ez[0],
+            base[1] + z * ez[1],
+            base[2] + z * ez[2],
+        ];
+        *seed_count += 1;
+        seeds[*seed_count] = [
+            base[0] - z * ez[0],
+            base[1] - z * ez[1],
+            base[2] - z * ez[2],
+        ];
+        *seed_count += 1;
+    } else {
+        seeds[*seed_count] = base;
+        *seed_count += 1;
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Clique size nodes.len() is 3 or 4 (< 2^24), exact in IEEE-754 f32 mantissa"
+)]
+fn project_onto_donor_shells(
+    nodes: &[MetalLigandNode],
+    spheres: &[ResolvedDonorSphere],
+    mut z: [f32; 3],
+) -> [f32; 3] {
+    let inv_k = 1.0 / (nodes.len() as f32);
+    for _ in 0..12 {
+        let mut acc = [0.0f32; 3];
+        for (node, sphere) in nodes.iter().zip(spheres.iter()) {
+            let dir = sub(z, sphere.center);
+            let dir_sq = dot(dir, dir);
+            let unit = if dir_sq > 1e-8 {
+                let inv = 1.0 / dir_sq.sqrt();
+                [dir[0] * inv, dir[1] * inv, dir[2] * inv]
+            } else {
+                node.unit_dir
+            };
+            acc[0] += sphere.center[0] + sphere.radius * unit[0];
+            acc[1] += sphere.center[1] + sphere.radius * unit[1];
+            acc[2] += sphere.center[2] + sphere.radius * unit[2];
+        }
+        z = [acc[0] * inv_k, acc[1] * inv_k, acc[2] * inv_k];
+    }
+    z
+}
+
+#[inline]
+pub(super) fn accepts_single_donor_geometry(
+    node: &MetalLigandNode,
+    sphere: ResolvedDonorSphere,
+    r_donor: f32,
+    u_donor_to_m: [f32; 3],
+    z: [f32; 3],
+) -> bool {
+    let v_cb = sub(z, node.cb);
+    let r_cb = dot(v_cb, v_cb).sqrt();
+    let v_ca = sub(z, node.ca);
+    let r_ca = dot(v_ca, v_ca).sqrt();
+    match sphere.mode {
+        DonorValidationMode::HeavyCys { sg_to_cb_unit } => {
+            if !(METAL_CYS_SG_MIN_A..=METAL_CYS_SG_MAX_A).contains(&r_donor)
+                || r_cb < METAL_CYS_MIN_CB_A
+                || r_ca < METAL_CYS_MIN_CA_A
+            {
+                return false;
+            }
+            let cos_cb_sg_m = dot(sg_to_cb_unit, u_donor_to_m);
+            (METAL_CYS_CB_SG_M_COS_MIN..=METAL_CYS_CB_SG_M_COS_MAX).contains(&cos_cb_sg_m)
+        }
+        DonorValidationMode::HeavyHis { lone_pair } => {
+            (METAL_HIS_N_MIN_A..=METAL_HIS_N_MAX_A).contains(&r_donor)
+                && r_cb >= METAL_HIS_MIN_CB_A
+                && r_ca >= METAL_HIS_MIN_CA_A
+                && dot(lone_pair, u_donor_to_m) >= METAL_HIS_LONE_PAIR_COS_MIN
+        }
+        DonorValidationMode::BackboneCbFallback(shell) => {
+            let cos_u = dot(node.unit_dir, u_donor_to_m);
+            shell.accepts_cb_fallback(r_cb, r_ca, cos_u)
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Clique size k is 3 or 4 (< 2^24), exact in IEEE-754 f32 mantissa"
+)]
+fn validate_metal_center(
+    nodes: &[MetalLigandNode],
+    spheres: &[ResolvedDonorSphere],
+    z: [f32; 3],
+) -> Option<f32> {
+    if !z[0].is_finite() || !z[1].is_finite() || !z[2].is_finite() {
+        return None;
+    }
+    let k = nodes.len();
+    let mut radial_w = [[0.0f32; 3]; 4];
+    let mut is_heavy = [false; 4];
+    let mut sum_w = [0.0f32; 3];
+    let mut err_sq = 0.0f32;
+    let mut all_heavy = true;
+
+    for (m, (node, &sphere)) in nodes.iter().zip(spheres.iter()).enumerate() {
+        let v_donor = sub(z, sphere.center);
+        let r_sq = dot(v_donor, v_donor);
+        if !r_sq.is_finite() || r_sq <= 1e-6 {
+            return None;
+        }
+        let r_donor = r_sq.sqrt();
+        let inv_r = 1.0 / r_donor;
+        let u_donor_to_m = [v_donor[0] * inv_r, v_donor[1] * inv_r, v_donor[2] * inv_r];
+        if !accepts_single_donor_geometry(node, sphere, r_donor, u_donor_to_m, z) {
+            return None;
+        }
+        let w = [-u_donor_to_m[0], -u_donor_to_m[1], -u_donor_to_m[2]];
+        let heavy_m = sphere.is_heavy();
+        all_heavy &= heavy_m;
+        for prev_idx in 0..m {
+            let cos_ab = dot(radial_w[prev_idx], w);
+            if heavy_m && is_heavy[prev_idx] {
+                if !(METAL_TETRA_ANGLE_COS_MIN..=METAL_TETRA_ANGLE_COS_MAX).contains(&cos_ab) {
+                    return None;
+                }
+            } else if cos_ab > 0.55 {
+                return None;
+            }
+        }
+        radial_w[m] = w;
+        is_heavy[m] = heavy_m;
+        sum_w[0] += w[0];
+        sum_w[1] += w[1];
+        sum_w[2] += w[2];
+        let dr = r_donor - sphere.radius;
+        err_sq += dr * dr;
+    }
+
+    let inv_k = 1.0 / (k as f32);
+    let mean_w_norm = dot(sum_w, sum_w).sqrt() * inv_k;
+    let max_resultant = if k == 4 {
+        if all_heavy { 0.45 } else { 0.55 }
+    } else {
+        0.60
+    };
+    if !mean_w_norm.is_finite() || mean_w_norm > max_resultant {
+        return None;
+    }
+    let mse = err_sq * inv_k;
+    mse.is_finite().then_some(mse)
+}
+
+#[inline]
+fn clique_passes_chelation_and_disulfide_guards(
+    atoms: &[BackboneResidueAtoms],
+    gap_runs: &[PolymerGapRun],
+    nodes: &[&MetalLigandNode],
+) -> bool {
+    let k = nodes.len();
+    if !nodes.iter().any(|n| n.is_cys) {
+        return false;
+    }
+    let mut has_local_chelation = false;
+    for a in 0..k {
+        for b in (a + 1)..k {
+            let (lo, hi) = if nodes[a].seq_idx <= nodes[b].seq_idx {
+                (nodes[a].seq_idx, nodes[b].seq_idx)
+            } else {
+                (nodes[b].seq_idx, nodes[a].seq_idx)
+            };
+            let sep = effective_cys_metal_sep(atoms, gap_runs, lo, hi);
+            if (1..=6).contains(&sep) {
+                has_local_chelation = true;
+            }
+            if is_non_local_covalent_disulfide(atoms, gap_runs, nodes[a], nodes[b]) {
+                return false;
+            }
+        }
+    }
+    has_local_chelation
+}
+
+#[inline]
+fn center_clique_nodes_at_origin(nodes: &[&MetalLigandNode]) -> [MetalLigandNode; 4] {
+    let origin = nodes[0].cb;
+    let mut local = [*nodes[0]; 4];
+    for (slot, src) in local.iter_mut().zip(nodes.iter()) {
+        *slot = MetalLigandNode {
+            seq_idx: src.seq_idx,
+            is_cys: src.is_cys,
+            ca: sub(src.ca, origin),
+            cb: sub(src.cb, origin),
+            unit_dir: src.unit_dir,
+            donors: src.donors.translated(origin),
+        };
+    }
+    local
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Clique size active_spheres.len() is 3 or 4 (< 2^24), exact in IEEE-754 f32 mantissa"
+)]
+#[inline]
+fn sphere_centroid(active_spheres: &[ResolvedDonorSphere]) -> [f32; 3] {
+    let inv_k = 1.0 / (active_spheres.len() as f32);
+    let mut c = [0.0f32; 3];
+    for s in active_spheres {
+        c[0] += s.center[0] * inv_k;
+        c[1] += s.center[1] * inv_k;
+        c[2] += s.center[2] * inv_k;
+    }
+    c
+}
+
+pub(super) fn solve_clique_metal_center(
+    atoms: &[BackboneResidueAtoms],
+    gap_runs: &[PolymerGapRun],
+    nodes: &[&MetalLigandNode],
+) -> Option<f32> {
+    let k = nodes.len();
+    if !clique_passes_chelation_and_disulfide_guards(atoms, gap_runs, nodes) {
+        return None;
+    }
+
+    let local_buf = center_clique_nodes_at_origin(nodes);
+    let local_nodes = &local_buf[..k];
+    let mut radices = [1usize; 4];
+    let mut combos = 1usize;
+    for (slot, node) in radices.iter_mut().zip(local_nodes.iter()) {
+        *slot = match node.donors {
+            LigandDonorAtoms::HisWithImidazole(_) => 4,
+            LigandDonorAtoms::HisBackboneOnly => 2,
+            LigandDonorAtoms::CysWithSg { .. } | LigandDonorAtoms::CysBackboneOnly => 1,
+        };
+        combos *= *slot;
+    }
+
+    let mut best_err: Option<f32> = None;
+    let mut spheres_buf = [resolve_donor_sphere(&local_nodes[0], DonorShell::Cys); 4];
+    let mut seeds = [[0.0f32; 3]; 5];
+    for mut combo in 0..combos {
+        let mut flip_penalty = 0.0f32;
+        for ((slot, node), &radix) in spheres_buf
+            .iter_mut()
+            .zip(local_nodes.iter())
+            .zip(radices.iter())
+        {
+            let state = combo % radix;
+            combo /= radix;
+            let shell = if node.is_cys {
+                DonorShell::Cys
+            } else {
+                match state {
+                    0 => DonorShell::HisNd1,
+                    1 => DonorShell::HisNe2,
+                    2 => DonorShell::HisNd1Flip,
+                    _ => DonorShell::HisNe2Flip,
+                }
+            };
+            if shell.is_flipped_his() {
+                flip_penalty += 0.02;
+            }
+            *slot = resolve_donor_sphere(node, shell);
+        }
+        let active_spheres = &spheres_buf[..k];
+        seeds[0] = sphere_centroid(active_spheres);
+        let mut seed_count = 1usize;
+        trilaterate_three_spheres(
+            [active_spheres[0], active_spheres[1], active_spheres[2]],
+            &mut seeds,
+            &mut seed_count,
+        );
+        if k == 4 {
+            trilaterate_three_spheres(
+                [active_spheres[0], active_spheres[1], active_spheres[3]],
+                &mut seeds,
+                &mut seed_count,
+            );
+        }
+        for &seed in &seeds[..seed_count] {
+            for z in [
+                seed,
+                project_onto_donor_shells(local_nodes, active_spheres, seed),
+            ] {
+                if let Some(raw_err) = validate_metal_center(local_nodes, active_spheres, z) {
+                    let err = raw_err + flip_penalty;
+                    if best_err.is_none_or(|b| err < b) {
+                        best_err = Some(err);
+                    }
+                }
+            }
+        }
+    }
+    best_err
+}
