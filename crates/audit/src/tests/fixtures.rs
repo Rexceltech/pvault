@@ -104,6 +104,19 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
     nglyc_spans: &[ConstructSpan1],
     quaternary_interface_mask: &[bool],
 ) -> Vec<ConstructDiagnosticItemDto> {
+    let clade_conservation_status = if chain.homolog_count >= 2 && chain.neff > 1.5 {
+        crate::chain_eval::CladeConservationStatus::Evaluated {
+            homolog_count: chain.homolog_count,
+            neff: chain.neff,
+        }
+    } else if chain.homolog_count > 0 {
+        crate::chain_eval::CladeConservationStatus::SingletonOrShallow {
+            homolog_count: chain.homolog_count,
+            neff: chain.neff,
+        }
+    } else {
+        crate::chain_eval::CladeConservationStatus::NoCluster
+    };
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
@@ -117,6 +130,8 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask,
         post_sp_cys_count: chain.cys_count,
+        clade_conservation_status,
+        pross_abstention: None,
         fitness_abstained_pct_id: None,
         fitness_abstained_centroid: None,
         fitness_abstained_shallow_neff: None,
@@ -244,7 +259,8 @@ pub(super) fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixtur
         CanonicalSpan0::from_raw(0, 500),
     );
     partial_p3d.rep_residues.clone_from(&dag1);
-    let (_, full_hoisted) = build_single_sequence_clade_and_hoisted(&dag1);
+    let (_, mut full_hoisted) = build_single_sequence_clade_and_hoisted(&dag1);
+    full_hoisted.sampled_rows = 16;
     let cid = ClusterId::new(1).expect("valid cid");
     let full_clade = pvault_query::reader::CladeConservationProfile {
         cluster_id: cid,

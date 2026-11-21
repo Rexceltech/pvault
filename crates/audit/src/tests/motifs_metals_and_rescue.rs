@@ -911,46 +911,32 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
         "Must never emit BUFFER_SOLUBILITY_PH74_PASS when in_precipitation_zone is true: {mono_diags:?}"
     );
 
-    let mut multi_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
-        chain: &rep.chains[0],
-        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        intent: ConstructCompartmentIntent::Cytosolic,
-        is_multimer: true,
-        include_rescue: true,
-        ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
-        liability_motifs: &[],
-        nglyc_spans: &[],
-        quaternary_interface_mask: &[],
-        post_sp_cys_count: rep.chains[0].cys_count,
-        fitness_abstained_pct_id: None,
-        fitness_abstained_centroid: None,
-        fitness_abstained_shallow_neff: None,
-        crop_abstention_reason: None,
-        is_cropped_slice: false,
-        raw_membrane_n_term_topology:
-            pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
-        selenocysteine_positions: &[],
-    });
-    multi_diags.extend(build_single_chain_diagnostics(&ChainDiagnosticsInput {
-        chain: &rep.chains[1],
-        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        intent: ConstructCompartmentIntent::Cytosolic,
-        is_multimer: true,
-        include_rescue: true,
-        ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
-        liability_motifs: &[],
-        nglyc_spans: &[],
-        quaternary_interface_mask: &[],
-        post_sp_cys_count: rep.chains[1].cys_count,
-        fitness_abstained_pct_id: None,
-        fitness_abstained_centroid: None,
-        fitness_abstained_shallow_neff: None,
-        crop_abstention_reason: None,
-        is_cropped_slice: false,
-        raw_membrane_n_term_topology:
-            pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
-        selenocysteine_positions: &[],
-    }));
+    let build_multimer_diags = |chain: &ChainViabilityDto| {
+        build_single_chain_diagnostics(&ChainDiagnosticsInput {
+            chain,
+            execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            is_multimer: true,
+            include_rescue: true,
+            ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
+            liability_motifs: &[],
+            nglyc_spans: &[],
+            quaternary_interface_mask: &[],
+            post_sp_cys_count: chain.cys_count,
+            clade_conservation_status: crate::chain_eval::CladeConservationStatus::NoCluster,
+            pross_abstention: None,
+            fitness_abstained_pct_id: None,
+            fitness_abstained_centroid: None,
+            fitness_abstained_shallow_neff: None,
+            crop_abstention_reason: None,
+            is_cropped_slice: false,
+            raw_membrane_n_term_topology:
+                pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
+            selenocysteine_positions: &[],
+        })
+    };
+    let mut multi_diags = build_multimer_diags(&rep.chains[0]);
+    multi_diags.extend(build_multimer_diags(&rep.chains[1]));
     crate::AuditSvc::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
         &parsed.chains,
         &rep.chains,

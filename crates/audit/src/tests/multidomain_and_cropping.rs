@@ -1140,6 +1140,8 @@ fn run_idr_diags(
         nglyc_spans: &[],
         quaternary_interface_mask: &[],
         post_sp_cys_count: 0,
+        clade_conservation_status: crate::chain_eval::CladeConservationStatus::NoCluster,
+        pross_abstention: None,
         fitness_abstained_pct_id: None,
         fitness_abstained_centroid: None,
         fitness_abstained_shallow_neff: None,

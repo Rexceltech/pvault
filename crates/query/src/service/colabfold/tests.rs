@@ -787,3 +787,92 @@ fn colabfold_tarball_batch_py_simulation_paired_only_and_zero_nul_in_standalone_
     assert!(m8_qids.is_subset(&HashSet::from(["101", "102"])));
     Ok(())
 }
+
+#[test]
+fn test_spoofed_header_accession_rejected_while_homologous_header_admitted() {
+    use super::templates::{UniqueSeqCandidateBuffer, extend_verified_header_accession_candidates};
+    use pvault_core::types::StructureSource;
+    use pvault_storage::p3d::{P3dSourceFilter, StructureVaultReader, StructureVaultWriter};
+
+    let q_98_str = concat!(
+        "MSTAQSLKSVDYEVFGRVQGVCFRMYTEDEARKIGVVGWVKNTSKGTVTGQVQGPEDKVN",
+        "SMKSWLSKVGSPSSRIDRTNFSNEKTISKLEYSNFSIR"
+    );
+    let decoy_98_str = concat!(
+        "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+        "YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY"
+    );
+    let q_98: Vec<Residue> = q_98_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let crystal_97: Vec<Residue> = q_98[1..].to_vec();
+    let decoy_98: Vec<Residue> = decoy_98_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = dir.path().join("spoof_header.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+    writer
+        .add_chain(build_1aps_test_chain_input(
+            "P61626",
+            decoy_98,
+            (-1.1, -0.7),
+            StructureSource::WwPdb,
+        ))
+        .expect("decoy");
+    writer
+        .add_chain(build_1aps_test_chain_input(
+            "1APS_A",
+            crystal_97,
+            (-2.1, 2.3),
+            StructureSource::WwPdb,
+        ))
+        .expect("1aps");
+    writer.finish(&p3d_path).expect("finish");
+    let p3d = StructureVaultReader::open_path(&p3d_path).expect("open");
+    let p3d_view = p3d.index_view();
+    let soa = p3d_view.soa_3d();
+
+    // 1. Spoofed FASTA header `P61626` carrying `q_98` sequence MUST be rejected!
+    let mut spoof_buf = UniqueSeqCandidateBuffer::new(
+        p3d_view.chains(),
+        Some(&soa),
+        P3dSourceFilter::AllSources,
+        8,
+    );
+    extend_verified_header_accession_candidates(
+        &p3d,
+        &q_98,
+        8,
+        p3d.resolve_matching_chain_ids_for_accession("P61626", 1),
+        &mut spoof_buf,
+    );
+    assert!(
+        spoof_buf.finalize(8).is_empty(),
+        "Spoofed header accession P61626 must not admit unrelated decoy chain"
+    );
+
+    // 2. Homologous FASTA header `1APS_A` carrying `q_98` sequence MUST still be admitted!
+    let mut legit_buf = UniqueSeqCandidateBuffer::new(
+        p3d_view.chains(),
+        Some(&soa),
+        P3dSourceFilter::AllSources,
+        8,
+    );
+    extend_verified_header_accession_candidates(
+        &p3d,
+        &q_98,
+        8,
+        p3d.resolve_matching_chain_ids_for_accession("1APS_A", 1),
+        &mut legit_buf,
+    );
+    let admitted = legit_buf.finalize(8);
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(
+        admitted[0],
+        p3d.resolve_matching_chain_ids_for_accession("1APS_A", 1)[0]
+    );
+}

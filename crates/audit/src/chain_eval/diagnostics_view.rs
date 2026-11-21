@@ -3,7 +3,7 @@
 use super::motifs::{StructuredLiabilityMotif, resolve_mature_post_sp_slice_bounds};
 use super::{
     ChainAuditExecutionMode, ChainEvolutionaryAnd3dExtras, ChainViabilityBuildParts,
-    PrecomputedChainSpine,
+    CladeConservationStatus, PrecomputedChainSpine,
 };
 use crate::diagnostics::{
     ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
@@ -13,7 +13,8 @@ use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
 };
 use crate::surface_and_rescue::{
-    Chain3dSurfaceAndContacts, RescueEval3dContext, evaluate_standalone_3d_rescue_without_cluster,
+    Chain3dSurfaceAndContacts, ProssRescueAbstention, RescueEval3dContext,
+    evaluate_standalone_3d_rescue_without_cluster_with_abstention,
 };
 use crate::variants::{VariantSynthesisContext, synthesize_variant_panel_with_context};
 use pvault_core::biophysics::{
@@ -40,6 +41,8 @@ struct ChainEvoFinalizeMeta<'a> {
     centroid_residues: Option<&'a [Residue]>,
     clade_profile: Option<&'a CladeConservationProfile>,
     aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
+    clade_conservation_status: CladeConservationStatus,
+    pross_abstention: Option<ProssRescueAbstention>,
     fitness_abstained_pct_id: Option<f32>,
     fitness_abstained_centroid: Option<&'a str>,
     fitness_abstained_shallow_neff: Option<f32>,
@@ -157,6 +160,8 @@ pub(super) fn assemble_and_finalize_chain_viability(
             centroid_residues: parts.centroid_residues,
             clade_profile: evo_3d.clade_profile.as_ref(),
             aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
+            clade_conservation_status: evo_3d.clade_conservation_status,
+            pross_abstention: evo_3d.pross_abstention,
             fitness_abstained_pct_id: evo_3d.fitness_abstained_pct_id,
             fitness_abstained_centroid: evo_3d.fitness_abstained_centroid.as_deref(),
             fitness_abstained_shallow_neff: evo_3d.fitness_abstained_shallow_neff,
@@ -321,9 +326,11 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
         .flatten();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
     let cofactor_pocket_mask = &spine.cofactor_pocket_mask;
-    evo_3d.construct_rescue = query.include_rescue.then(|| {
-        if let (Some(clade_profile), Some(hoisted)) = (evo_3d.clade_profile.as_ref(), hoisted_opt) {
-            crate::AuditSvc::<S>::evaluate_construct_rescue_report_with_3d(
+    let (construct_rescue, pross_abstention) = if query.include_rescue {
+        let (rep, abstention) = if let (Some(clade_profile), Some(hoisted)) =
+            (evo_3d.clade_profile.as_ref(), hoisted_opt)
+        {
+            crate::AuditSvc::<S>::evaluate_construct_rescue_report_with_3d_and_abstention(
                 construct_slice,
                 clade_profile,
                 hoisted,
@@ -344,7 +351,7 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                 (8, 4),
             )
         } else {
-            evaluate_standalone_3d_rescue_without_cluster(
+            evaluate_standalone_3d_rescue_without_cluster_with_abstention(
                 residues,
                 query.intent,
                 effective_3d,
@@ -352,8 +359,13 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                 quaternary_interface_mask,
                 cofactor_pocket_mask,
             )
-        }
-    });
+        };
+        (Some(rep), abstention)
+    } else {
+        (None, None)
+    };
+    evo_3d.construct_rescue = construct_rescue;
+    evo_3d.pross_abstention = pross_abstention;
     evo_3d.surface_audit = surf_ctx.surface_audit;
     evo_3d.raw_non_titratable_cys_masked = surf_ctx.raw_non_titratable_cys_masked;
     evo_3d.cropped_non_titratable_cys_masked = surf_ctx.cropped_non_titratable_cys_masked;
@@ -514,6 +526,8 @@ fn build_mature_raw_chain_diagnostics(
         raw_membrane_n_term_topology,
         quaternary_interface_mask,
         post_sp_cys_count,
+        clade_conservation_status: evo_meta.clade_conservation_status,
+        pross_abstention: evo_meta.pross_abstention,
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
         fitness_abstained_centroid: evo_meta.fitness_abstained_centroid,
         fitness_abstained_shallow_neff: evo_meta.fitness_abstained_shallow_neff,
@@ -615,6 +629,8 @@ fn build_cropped_core_chain_diagnostics(
         raw_membrane_n_term_topology,
         quaternary_interface_mask: &[],
         post_sp_cys_count: post_sp_cys,
+        clade_conservation_status: evo_meta.clade_conservation_status,
+        pross_abstention: evo_meta.pross_abstention,
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
         fitness_abstained_centroid: evo_meta.fitness_abstained_centroid,
         fitness_abstained_shallow_neff: evo_meta.fitness_abstained_shallow_neff,

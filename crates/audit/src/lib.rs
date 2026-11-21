@@ -1556,6 +1556,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let (batch_leaderboard, dms_window) = Self::evaluate_optional_batch_and_dms(
             explicit_primary_residues,
             primary_hoisted.as_ref(),
+            chains.first(),
             input.query,
         )?;
 

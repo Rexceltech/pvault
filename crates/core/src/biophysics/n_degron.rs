@@ -446,16 +446,31 @@ fn format_n_degron_recommendation(audit: &NDegronAuditDto, met_initiated: bool) 
             }
         }
         MapExcisionOutcome::Retained | MapExcisionOutcome::NotMetInitiated => {
-            if audit.eukaryotic_direct.tier.is_destabilizing()
-                || audit.ecoli_post_sumo_flush.tier.is_destabilizing()
-            {
+            let euk_direct_destab = audit.eukaryotic_direct.tier.is_destabilizing();
+            let ecoli_flush_destab = audit.ecoli_post_sumo_flush.tier.is_destabilizing();
+            let euk_flush_destab = audit.eukaryotic_post_sumo_flush.tier.is_destabilizing();
+            if euk_direct_destab && ecoli_flush_destab {
                 format!(
-                    "MAP retains Met1 ({map_prob}% cleavage) before bulky/charged P1'='{p1_ch}': Met-'{p1_ch}' triggers eukaryotic UBR/NatC degradation ({}) and flush SUMO cleavage exposes destabilizing '{p1_ch}' (E. coli: {}, Euk: {}); use TEV/3C (Gly-Ser scar) or insert Ala/Ser at position 2.",
+                    "MAP retains Met1 ({map_prob}% cleavage) before bulky/hydrophobic P1'='{p1_ch}': Met-'{p1_ch}' triggers eukaryotic UBR/NatC degradation ({}) and flush SUMO cleavage exposes destabilizing '{p1_ch}' (E. coli: {}, Euk: {}); use TEV/3C (Gly-Ser scar) or insert Ala/Ser at position 2.",
                     audit.eukaryotic_direct.estimated_half_life,
                     audit.ecoli_post_sumo_flush.estimated_half_life,
                     audit.eukaryotic_post_sumo_flush.estimated_half_life
                 )
-            } else if audit.eukaryotic_post_sumo_flush.tier.is_destabilizing() {
+            } else if euk_direct_destab {
+                format!(
+                    "MAP retains Met1 ({map_prob}% cleavage) before bulky/hydrophobic P1'='{p1_ch}': Met-'{p1_ch}' triggers eukaryotic UBR/NatC degradation ({}; stable in E. coli: {}); insert Ala/Ser at position 2 or use TEV/3C (Gly-Ser scar) for eukaryotic expression.",
+                    audit.eukaryotic_direct.estimated_half_life,
+                    audit.ecoli_direct.estimated_half_life
+                )
+            } else if ecoli_flush_destab {
+                format!(
+                    "MAP retains Met1 ({map_prob}% cleavage) before P1'='{p1_ch}' (direct expression stable — E. coli: {}, Euk: {}), but flush SUMO cleavage would expose destabilizing '{p1_ch}' (E. coli: {}, Euk: {}); prefer TEV/3C (Gly-Ser scar) if affinity-tagged.",
+                    audit.ecoli_direct.estimated_half_life,
+                    audit.eukaryotic_direct.estimated_half_life,
+                    audit.ecoli_post_sumo_flush.estimated_half_life,
+                    audit.eukaryotic_post_sumo_flush.estimated_half_life
+                )
+            } else if euk_flush_destab {
                 format!(
                     "MAP retains Met1 ({map_prob}% cleavage) before P1'='{p1_ch}' (stable for direct expression), but flush SUMO cleavage would expose destabilizing '{p1_ch}' in eukaryotes ({}); prefer TEV/3C (Gly-Ser scar) if affinity-tagged.",
                     audit.eukaryotic_post_sumo_flush.estimated_half_life
@@ -581,5 +596,45 @@ mod tests {
             mc.recommendation
         );
         assert!(!mc.recommendation.contains("stabilizing 'C' in both"));
+    }
+
+    #[test]
+    fn test_retained_met_basic_does_not_contradict_euk_direct_stability() {
+        // Met-Arg / Met-Lys: MAP retained, direct expression is stable (> 20 h) in BOTH hosts,
+        // while flush SUMO cleavage exposes destabilizing Arg/Lys (~2 min in E. coli).
+        for (p1, p1_ch) in [(Residue::R, 'R'), (Residue::K, 'K')] {
+            let audit = evaluate_n_degron_audit(&[Residue::M, p1, Residue::A, Residue::L]);
+            assert_eq!(audit.map_outcome, MapExcisionOutcome::Retained);
+            assert!(!audit.eukaryotic_direct.tier.is_destabilizing());
+            assert!(audit.ecoli_post_sumo_flush.tier.is_destabilizing());
+            assert!(
+                !audit
+                    .recommendation
+                    .contains("triggers eukaryotic UBR/NatC degradation"),
+                "Met-{p1_ch} must NOT claim eukaryotic UBR/NatC degradation when eukaryotic_direct is stable: {}",
+                audit.recommendation
+            );
+            assert!(
+                audit.recommendation.contains("direct expression stable")
+                    && audit.recommendation.contains("flush SUMO cleavage"),
+                "Met-{p1_ch} should clearly distinguish stable direct expression from flush SUMO risk: {}",
+                audit.recommendation
+            );
+        }
+
+        // Met-Ile: MAP retained, eukaryotic_direct is destabilizing (UBR/NatC Met-Φ), while
+        // ecoli_post_sumo_flush is stabilizing (> 10 h) — must NOT claim flush SUMO is destabilizing in E. coli.
+        let mi = evaluate_n_degron_audit(&[Residue::M, Residue::I, Residue::A, Residue::L]);
+        assert_eq!(mi.map_outcome, MapExcisionOutcome::Retained);
+        assert!(mi.eukaryotic_direct.tier.is_destabilizing());
+        assert!(!mi.ecoli_post_sumo_flush.tier.is_destabilizing());
+        assert!(
+            mi.recommendation
+                .contains("triggers eukaryotic UBR/NatC degradation")
+        );
+        assert!(
+            !mi.recommendation
+                .contains("flush SUMO cleavage exposes destabilizing")
+        );
     }
 }

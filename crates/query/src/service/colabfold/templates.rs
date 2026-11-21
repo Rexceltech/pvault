@@ -306,6 +306,101 @@ impl<'a> UniqueSeqCandidateBuffer<'a> {
     }
 }
 
+const MAX_DISTINCT_HEADER_SEQ_CHECKS: usize = 16;
+
+fn header_chain_matches_query_sequence(
+    chain_aa: &[Residue],
+    query_residues: &[Residue],
+    query_counts: &[u32; 32],
+    min_aligned: usize,
+) -> bool {
+    if chain_aa.len() < min_aligned {
+        return false;
+    }
+    let upper_matches = residue_multiset_upper_matches(chain_aa, query_counts);
+    if upper_matches.saturating_mul(100) < min_aligned.saturating_mul(35) {
+        return false;
+    }
+    let proj = pvault_core::types::FrameProjection::<
+        pvault_core::types::ModelAtom,
+        pvault_core::types::Construct,
+    >::build(chain_aa, query_residues);
+    let aligned_pairs = proj.aligned_pair_count();
+    if aligned_pairs < min_aligned {
+        return false;
+    }
+    let mut matches_1d = 0usize;
+    for (q_idx, &q_aa) in query_residues.iter().enumerate() {
+        if let Some(atom_pos) = proj.project_back_raw_0based(q_idx)
+            && chain_aa[atom_pos.as_usize()] == q_aa
+        {
+            matches_1d += 1;
+        }
+    }
+    matches_1d.saturating_mul(100) >= aligned_pairs.saturating_mul(35)
+}
+
+pub(super) fn extend_verified_header_accession_candidates(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    query_residues: &[Residue],
+    max_direct_candidates: usize,
+    cids: impl IntoIterator<Item = P3dChainId>,
+    buf: &mut UniqueSeqCandidateBuffer<'_>,
+) {
+    if query_residues.is_empty() || buf.primary.len() >= max_direct_candidates {
+        return;
+    }
+    let min_aligned = (query_residues.len() / 5).max(1);
+    let query_counts = count_residue_multiset(query_residues);
+    let mut verdicts: std::collections::HashMap<(u64, u16), bool> =
+        std::collections::HashMap::new();
+    let mut distinct_checked = 0usize;
+
+    for cid in cids {
+        if buf.primary.len() >= max_direct_candidates {
+            break;
+        }
+        let c_idx = cid.get() as usize;
+        if let Some(soa) = buf.chain_soa
+            && !buf.source_filter.accepts(soa.source(c_idx))
+        {
+            continue;
+        }
+        let Some(entry) = buf.chains.get(c_idx) else {
+            continue;
+        };
+        if usize::from(entry.span_len) < min_aligned {
+            continue;
+        }
+        let key = (entry.seq_hash64, entry.span_len);
+        if buf.seen_seq_keys.contains(&key) {
+            buf.push(cid);
+            continue;
+        }
+        let passes = if let Some(&cached) = verdicts.get(&key) {
+            cached
+        } else {
+            if distinct_checked >= MAX_DISTINCT_HEADER_SEQ_CHECKS {
+                continue;
+            }
+            distinct_checked += 1;
+            let ok = p3d.unpack_chain_residues(cid).is_ok_and(|chain_aa| {
+                header_chain_matches_query_sequence(
+                    &chain_aa,
+                    query_residues,
+                    &query_counts,
+                    min_aligned,
+                )
+            });
+            verdicts.insert(key, ok);
+            ok
+        };
+        if passes {
+            buf.push(cid);
+        }
+    }
+}
+
 impl<S: VaultStorage> VaultService<S> {
     pub(super) fn synthesize_templates_for_chains(
         &self,
@@ -460,17 +555,23 @@ impl<S: VaultStorage> VaultService<S> {
                 query_residues,
             ))),
         );
-        let q_min_len = if q_id.contains('/') {
-            query_len_u16
-        } else {
-            min_template_len
-        };
-        buf.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len));
         buf.extend(p3d.query_1d_syncmer_candidates(
             query_residues,
             source_filter,
             max_direct_candidates,
         ));
+        let q_min_len = if q_id.contains('/') {
+            query_len_u16
+        } else {
+            min_template_len
+        };
+        extend_verified_header_accession_candidates(
+            p3d,
+            query_residues,
+            max_direct_candidates,
+            p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len),
+            &mut buf,
+        );
 
         if let Some(bundle) = msa_bundle {
             let view = self.reader.index_view();
@@ -834,17 +935,23 @@ impl<S: VaultStorage> VaultService<S> {
                 query_residues,
             ))),
         );
-        let q_min_len = if q_id.contains('/') {
-            query_len_u16
-        } else {
-            min_template_len
-        };
-        buf.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len));
         buf.extend(p3d.query_1d_syncmer_candidates(
             query_residues,
             source_filter,
             max_direct_candidates,
         ));
+        let q_min_len = if q_id.contains('/') {
+            query_len_u16
+        } else {
+            min_template_len
+        };
+        extend_verified_header_accession_candidates(
+            p3d,
+            query_residues,
+            max_direct_candidates,
+            p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len),
+            &mut buf,
+        );
         let view = self.reader.index_view();
         for (idx, c_hit) in matched_clusters.iter().take(8).enumerate() {
             if buf.primary.len() >= max_direct_candidates {

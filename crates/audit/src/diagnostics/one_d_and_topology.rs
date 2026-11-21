@@ -449,6 +449,22 @@ fn append_chain_n_degron_diagnostic(
     if degron_risk {
         let (sev, msg) =
             classify_n_degron_risk_severity_and_message(nd, cp.cleavage_pos.is_some(), missing_met);
+        let remediation = if cp.cleavage_pos.is_some() {
+            let site_label = cp
+                .protease_site
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || "the N-terminal protease cleavage site".to_owned(),
+                    |p| format!("the detected {p} cleavage site"),
+                );
+            format!(
+                "Insert a stabilizing Gly, Ser, or Ala spacer residue immediately after {site_label} (P1' position) so post-cleavage processing exposes a stabilizing neo-N-terminus instead of '{}'.",
+                nd.first_residue
+            )
+        } else {
+            nd.recommendation.clone()
+        };
         out.push(
             ConstructDiagnosticItemDto::for_chain(
                 chain,
@@ -458,7 +474,7 @@ fn append_chain_n_degron_diagnostic(
                 "N_DEGRON_HALF_LIFE_RISK",
                 msg,
             )
-            .with_remediation(nd.recommendation.clone()),
+            .with_remediation(remediation),
         );
     } else if !missing_met && !cp.nt_pyroglutamate_risk {
         out.push(ConstructDiagnosticItemDto::for_chain(

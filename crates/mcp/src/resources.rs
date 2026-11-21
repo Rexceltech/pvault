@@ -588,19 +588,32 @@ fn read_prosite_and_3di_schema() -> Value {
         "foldseek_3di_alphabet_a_to_t": {
             "valid_letters": "A B C D E F G H I J K L M N O P Q R S T (20 states; U, V, W, Y, Z are INVALID in 3Di)",
             "geometric_groups": {
-                "alpha_helical_core": ["D (canonical right-handed alpha-helix core)", "L (helical N/C cap & compact helix interaction)", "Q (helical bundle packing)", "R (curved/kinked alpha-helix)"],
-                "beta_strand_sheet": ["C (antiparallel beta-sheet core)", "E (extended parallel/antiparallel beta-strand)", "I (buried hydrophobic beta-strand)", "F (edge beta-strand)", "H (twisted beta-sheet)"],
-                "turns_loops_and_coils": ["P (tight beta-turn / hairpin)", "T (helix-to-strand transition turn)", "G (glycine-rich / flexible loop)", "N (exposed polar loop)", "S (solvent-exposed coil)", "A, B, J, K, M, O (tertiary loop/packing microstates)"]
+                "alpha_helical_core": [
+                    "L (buried/packed alpha-helix core)",
+                    "R (canonical alpha-helix core)",
+                    "N (abundant exposed/rod alpha-helix)",
+                    "K, H, O, T (helical caps and curved/kinked helices)"
+                ],
+                "beta_strand_sheet": [
+                    "J (primary beta-strand core)",
+                    "E (canonical extended beta-sheet core)",
+                    "B (buried beta-strand)",
+                    "D (antiparallel/twisted beta-sheet core)"
+                ],
+                "turns_loops_and_coils": [
+                    "I (flexible loop and coil-rich segments)",
+                    "C (extended coil / edge beta-strand)",
+                    "G (turn/loop transitions)",
+                    "A, F, M, P, Q, S (tertiary turn, cap, and packing microstates)"
+                ]
             },
             "curated_3di_handles": [
-                "@3di_alpha_helix_run",
-                "@3di_beta_hairpin",
+                "@3di_helix_core",
+                "@3di_beta_strand",
                 "@3di_helix_turn_helix",
+                "@3di_beta_hairpin",
                 "@3di_rossmann_bab",
-                "@3di_tim_barrel_repeat",
-                "@3di_ig_beta_sandwich",
-                "@3di_coiled_coil_heptad",
-                "@3di_beta_propeller_blade"
+                "@3di_coiled_coil_long"
             ]
         }
     })
@@ -882,6 +895,37 @@ mod tests {
                     "Documented pvault_search_homologs_3di sort token '{tok}' failed Structural3DiSortOrder::parse_str"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_documented_curated_3di_handles_resolve_and_compile() {
+        let schema = read_prosite_and_3di_schema();
+        let handles = schema["foldseek_3di_alphabet_a_to_t"]["curated_3di_handles"]
+            .as_array()
+            .expect("curated_3di_handles array");
+        assert_eq!(handles.len(), 6);
+        for entry in handles {
+            let handle = entry.as_str().expect("handle str");
+            let motif = pvault_core::prosite::resolve_named_motif(handle).unwrap_or_else(|e| {
+                panic!("Documented handle '{handle}' missing from catalog: {e}")
+            });
+            assert_eq!(
+                motif.category,
+                pvault_core::prosite::MotifCategory::Structural3Di
+            );
+            let parsed = pvault_core::prosite::PrositePattern::compile_3di(motif.pattern)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "3Di motif '{handle}' ('{}') failed compile_3di: {e}",
+                        motif.pattern
+                    )
+                });
+            assert!(
+                parsed.min_len() >= 5 && parsed.min_len() <= 64,
+                "3Di motif '{handle}' has unexpected min_len {}",
+                parsed.min_len()
+            );
         }
     }
 }

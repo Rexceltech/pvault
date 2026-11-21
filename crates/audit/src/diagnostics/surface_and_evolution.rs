@@ -297,6 +297,8 @@ pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
     pub(super) execution_mode: ChainAuditExecutionMode,
     pub(super) include_rescue: bool,
     pub(super) ortholog_ctx: OrthologComplexContext,
+    pub(super) clade_conservation_status: crate::chain_eval::CladeConservationStatus,
+    pub(super) pross_abstention: Option<crate::surface_and_rescue::ProssRescueAbstention>,
     pub(super) fitness_abstained_pct_id: Option<f32>,
     pub(super) fitness_abstained_centroid: Option<&'a str>,
     pub(super) fitness_abstained_shallow_neff: Option<f32>,
@@ -350,23 +352,9 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             )
             .with_remediation(rem),
         );
-    } else if chain.homolog_count > 0 {
-        let delta_str = chain
-            .construct_fitness
-            .as_ref()
-            .map(|f| format!(", ΔE = {:+.2}", f.delta_e_total))
-            .unwrap_or_default();
-        out.push(make_chain_pass_diagnostic(
-            chain,
-            cat,
-            None,
-            "CLADE_CONSERVATION_PASS",
-            format!(
-                "0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {:.1}{delta_str}).",
-                chain.homolog_count, chain.neff
-            ),
-        ));
-    } else if ctx.execution_mode == ChainAuditExecutionMode::ShortPeptide1dOnly {
+    } else if ctx.execution_mode == ChainAuditExecutionMode::ShortPeptide1dOnly
+        && chain.homolog_count == 0
+    {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
@@ -380,18 +368,80 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             ),
         ));
     } else {
-        out.push(ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Skipped,
-            cat,
-            None,
-            "CLADE_CONSERVATION_SKIPPED",
-            "No homologous cluster matched in the active vault (Neff = 1.0); clade column conservation and co-evolutionary epistasis checks skipped.".to_owned(),
-        ));
+        append_clade_conservation_status_diagnostic(chain, ctx.clade_conservation_status, out);
     }
     append_epistasis_fitness_abstained_diagnostic(chain, ctx, out);
-    append_pross_rescue_skipped_diagnostic(chain, ctx.include_rescue, out);
+    append_pross_rescue_skipped_diagnostic(chain, ctx.include_rescue, ctx.pross_abstention, out);
     append_backup_ortholog_diagnostic(chain, ctx.ortholog_ctx, out);
+}
+
+fn append_clade_conservation_status_diagnostic(
+    chain: &ChainViabilityDto,
+    status: crate::chain_eval::CladeConservationStatus,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    use crate::chain_eval::CladeConservationStatus;
+    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
+    match status {
+        CladeConservationStatus::Evaluated { .. } => {
+            let delta_str = chain
+                .construct_fitness
+                .as_ref()
+                .map(|f| format!(", ΔE = {:+.2}", f.delta_e_total))
+                .unwrap_or_default();
+            out.push(make_chain_pass_diagnostic(
+                chain,
+                cat,
+                None,
+                "CLADE_CONSERVATION_PASS",
+                format!(
+                    "0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {:.1}{delta_str}).",
+                    chain.homolog_count, chain.neff
+                ),
+            ));
+        }
+        CladeConservationStatus::UnalignedMismatch {
+            aligned_pct_id,
+            aligned_cols,
+        } => {
+            out.push(ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Skipped,
+                cat,
+                None,
+                "CLADE_CONSERVATION_SKIPPED",
+                format!(
+                    "Construct did not align to target/forced cluster centroid ({aligned_cols} aligned columns, {aligned_pct_id:.1}% identity < {:.1}% threshold); clade column conservation check skipped.",
+                    CladeConservationStatus::MIN_ALIGNED_IDENTITY_PCT
+                ),
+            ));
+        }
+        CladeConservationStatus::SingletonOrShallow {
+            homolog_count,
+            neff,
+        } => {
+            out.push(ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Skipped,
+                cat,
+                None,
+                "CLADE_CONSERVATION_SKIPPED",
+                format!(
+                    "Matched cluster is a singleton or shallow clade ({homolog_count} homolog(s), Neff = {neff:.1} <= 1.5); clade column conservation check skipped (retry against a deeper vault such as 'uniref30_2601')."
+                ),
+            ));
+        }
+        CladeConservationStatus::NoCluster => {
+            out.push(ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Skipped,
+                cat,
+                None,
+                "CLADE_CONSERVATION_SKIPPED",
+                "No homologous cluster matched in the active vault (Neff = 1.0); clade column conservation and co-evolutionary epistasis checks skipped.".to_owned(),
+            ));
+        }
+    }
 }
 
 fn append_epistasis_fitness_abstained_diagnostic(
@@ -435,8 +485,11 @@ fn append_epistasis_fitness_abstained_diagnostic(
 fn append_pross_rescue_skipped_diagnostic(
     chain: &ChainViabilityDto,
     include_rescue: bool,
+    pross_abstention: Option<crate::surface_and_rescue::ProssRescueAbstention>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    use crate::surface_and_rescue::{PROSS_MIN_NEFF, ProssRescueAbstention};
+
     let msg = if !include_rescue {
         Some(
             "Mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
@@ -448,7 +501,18 @@ fn append_pross_rescue_skipped_diagnostic(
                 .to_owned(),
         )
     } else {
-        None
+        match pross_abstention {
+            Some(ProssRescueAbstention::ShallowClade {
+                clade_neff,
+                sampled_rows,
+            }) => Some(format!(
+                "3D PROSS surface solubilization skipped: primary clade evolutionary depth is too shallow (Neff = {clade_neff:.1} < {PROSS_MIN_NEFF:.1}, {sampled_rows} sampled row(s)); retry against a deeper vault such as 'uniref30_2601' (3D SERp patch screening preserved)."
+            )),
+            Some(ProssRescueAbstention::OrphanNoCluster) => Some(format!(
+                "3D PROSS surface solubilization skipped: orphan construct has no homologous cluster (Neff = 1.0 < {PROSS_MIN_NEFF:.1}); retry against a deeper vault such as 'uniref30_2601' (3D SERp patch screening preserved)."
+            )),
+            None => None,
+        }
     };
     if let Some(message) = msg {
         out.push(ConstructDiagnosticItemDto::for_chain(

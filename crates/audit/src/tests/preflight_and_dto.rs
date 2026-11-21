@@ -1128,3 +1128,222 @@ fn test_protein_sol_cytosolic_intent_gating_short_skip_and_two_slice_reconciliat
         "Low Protein-Sol (< 0.35) must emit Warning: {low_diags:?}"
     );
 }
+
+fn run_audit_polish_chain_diags(
+    chain: &ChainViabilityDto,
+    include_rescue: bool,
+    status: crate::chain_eval::CladeConservationStatus,
+    pross_abstention: Option<crate::surface_and_rescue::ProssRescueAbstention>,
+) -> Vec<ConstructDiagnosticItemDto> {
+    use crate::chain_eval::ChainAuditExecutionMode;
+    use crate::diagnostics::{
+        ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
+    };
+    use pvault_core::biophysics::MembraneNTermTopology;
+
+    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        chain,
+        execution_mode: ChainAuditExecutionMode::FullProtein,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        is_multimer: false,
+        include_rescue,
+        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        liability_motifs: &[],
+        nglyc_spans: &[],
+        selenocysteine_positions: &[],
+        raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        quaternary_interface_mask: &[],
+        post_sp_cys_count: chain.cys_count,
+        clade_conservation_status: status,
+        pross_abstention,
+        fitness_abstained_pct_id: None,
+        fitness_abstained_centroid: None,
+        fitness_abstained_shallow_neff: None,
+        crop_abstention_reason: None,
+        is_cropped_slice: false,
+    })
+}
+
+#[test]
+fn audit_polish_6_clade_conservation_fail_closed() {
+    use crate::chain_eval::CladeConservationStatus;
+
+    let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ";
+    let seq: Vec<Residue> = seq_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let mut ch = make_minimal_chain_dto(&seq);
+    ch.homolog_count = 12;
+    ch.neff = 8.4;
+
+    for (label, status) in [
+        (
+            "unaligned_0pct",
+            CladeConservationStatus::UnalignedMismatch {
+                aligned_pct_id: 0.0,
+                aligned_cols: 0,
+            },
+        ),
+        (
+            "singleton",
+            CladeConservationStatus::SingletonOrShallow {
+                homolog_count: 1,
+                neff: 1.0,
+            },
+        ),
+        ("fail_closed_default", CladeConservationStatus::default()),
+    ] {
+        let diags = run_audit_polish_chain_diags(&ch, false, status, None);
+        assert!(
+            diags.iter().any(|d| {
+                d.code == "CLADE_CONSERVATION_SKIPPED"
+                    && d.severity == ConstructDiagnosticSeverity::Skipped
+            }),
+            "{label}: expected CLADE_CONSERVATION_SKIPPED: {diags:?}"
+        );
+        assert!(
+            !diags.iter().any(|d| d.code == "CLADE_CONSERVATION_PASS"),
+            "{label}: must NOT emit CLADE_CONSERVATION_PASS: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn audit_polish_6_pross_single_source_abstention() {
+    use crate::chain_eval::CladeConservationStatus;
+    use crate::surface_and_rescue::{PROSS_MIN_NEFF, ProssRescueAbstention};
+    use pvault_storage::backend::LocalMmapStorage;
+
+    let fx = build_partial_domain_rescue_fixture();
+    let surf_full = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&fx.partial_p3d),
+        pvault_core::types::PolypeptideSlice::full_length(&fx.dag1),
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    let mut shallow_clade = fx.full_clade.clone();
+    shallow_clade.neff = 4.96;
+    let (shallow_rescue, shallow_abst) =
+        crate::AuditSvc::<LocalMmapStorage>::evaluate_construct_rescue_report_with_3d_and_abstention(
+            pvault_core::types::PolypeptideSlice::full_length(&fx.dag1),
+            &shallow_clade,
+            &fx.full_hoisted,
+            &crate::surface_and_rescue::RescueEval3dContext {
+                precomputed_3d: Some(&fx.partial_p3d),
+                cached_active_hse: surf_full.cached_active_hse.as_deref(),
+                projection: surf_full.projection.as_ref(),
+                quaternary_interface_mask: None,
+                cofactor_pocket_mask: None,
+                construct_topology_exclude_mask: Some(&surf_full.construct_topo_mask),
+                atom_topology_exclude_mask: Some(&surf_full.atom_topo_mask),
+                metal_coordinated_construct_positions: None,
+                intent: ConstructCompartmentIntent::Cytosolic,
+            },
+            (8, 4),
+        );
+    assert!(
+        shallow_rescue.pross_rescue_mutations.is_empty(),
+        "Shallow clade (Neff=4.96 < {PROSS_MIN_NEFF}) must suppress PROSS mutations"
+    );
+    assert_eq!(
+        shallow_abst,
+        Some(ProssRescueAbstention::ShallowClade {
+            clade_neff: 4.96,
+            sampled_rows: 16,
+        })
+    );
+    let mut ch_rounded = make_minimal_chain_dto(&fx.dag1);
+    ch_rounded.neff = 5.0;
+    ch_rounded.surface_audit = surf_full.surface_audit;
+    let pross_skip_diags = run_audit_polish_chain_diags(
+        &ch_rounded,
+        true,
+        CladeConservationStatus::Evaluated {
+            homolog_count: 16,
+            neff: 4.96,
+        },
+        shallow_abst,
+    );
+    assert!(
+        pross_skip_diags.iter().any(|d| {
+            d.code == "PROSS_RESCUE_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped
+                && d.message.contains("uniref30_2601")
+        }),
+        "Primary clade PROSS abstention must emit PROSS_RESCUE_SKIPPED even when chain.neff rounds to 5.0: {pross_skip_diags:?}"
+    );
+}
+
+#[test]
+fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
+    use pvault_storage::backend::LocalMmapStorage;
+
+    let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ";
+    let seq: Vec<Residue> = seq_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let fx = build_partial_domain_rescue_fixture();
+
+    let mut singleton_hoisted = fx.full_hoisted;
+    singleton_hoisted.sampled_rows = 1;
+    let mut singleton_ch = make_minimal_chain_dto(&seq);
+    singleton_ch.cluster_id = Some(42);
+    singleton_ch.homolog_count = 1;
+    singleton_ch.neff = 1.0;
+    let mut q_dms = ConstructAuditQuery::new(seq_str);
+    q_dms.vault_name = Some("sprot2503");
+    q_dms.dms_span = Some(cspan(1, 5));
+    let err = crate::AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
+        Some(&seq),
+        Some(&singleton_hoisted),
+        Some(&singleton_ch),
+        &q_dms,
+    )
+    .expect_err("singleton cluster DMS must fail closed")
+    .to_string();
+    assert!(
+        err.contains("cluster 42")
+            && err.contains("sprot2503")
+            && err.contains("1 homolog")
+            && err.contains("uniref30_2601"),
+        "Actionable singleton DMS error expected, got: {err}"
+    );
+
+    let tev_f_str = format!("MGSSHHHHHHSSGENLYFQF{seq_str}");
+    let tev_f_res: Vec<Residue> = tev_f_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let mut tev_ch = make_minimal_chain_dto(&tev_f_res);
+    tev_ch.cleavage_profile =
+        pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
+            pvault_core::types::PolypeptideSlice::full_length(&tev_f_res),
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            0,
+        );
+    assert!(tev_ch.cleavage_profile.cleavage_pos.is_some());
+    assert!(tev_ch.cleavage_profile.protease_site.is_some());
+    let tev_diags = build_test_chain_diagnostics(
+        &tev_ch,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    let nd_diag = tev_diags
+        .iter()
+        .find(|d| d.code == "N_DEGRON_HALF_LIFE_RISK")
+        .expect("His6-TEV-F must emit N_DEGRON_HALF_LIFE_RISK");
+    let rem = nd_diag.remediation.as_deref().unwrap_or("");
+    assert!(
+        rem.contains("Gly, Ser, or Ala spacer") && rem.contains("TEV"),
+        "Detected TEV site remediation should recommend P1' spacer after TEV, got: {rem}"
+    );
+    assert!(
+        !rem.contains("avoid flush SUMO") && !rem.contains("use a TEV/3C protease site"),
+        "Detected TEV site must NOT tell user to avoid SUMO / use TEV/3C: {rem}"
+    );
+}

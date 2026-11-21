@@ -56,6 +56,57 @@ use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 use std::borrow::Cow;
 
+/// Fail-closed clade conservation evaluation state (`INV-SCI-EXTERNAL-ORACLE-1`).
+///
+/// Defaults to [`Self::NoCluster`] so empty/error early returns can never silently emit
+/// `CLADE_CONSERVATION_PASS`.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) enum CladeConservationStatus {
+    #[default]
+    NoCluster,
+    UnalignedMismatch {
+        aligned_pct_id: f32,
+        aligned_cols: usize,
+    },
+    SingletonOrShallow {
+        homolog_count: usize,
+        neff: f32,
+    },
+    Evaluated {
+        homolog_count: usize,
+        neff: f32,
+    },
+}
+
+impl CladeConservationStatus {
+    pub(crate) const MIN_ALIGNED_IDENTITY_PCT: f32 = 15.0;
+
+    #[must_use]
+    pub(crate) fn from_alignment(
+        aligned_cols: usize,
+        aligned_pct_id: f32,
+        homolog_count: usize,
+        neff: f32,
+    ) -> Self {
+        if aligned_cols == 0 || aligned_pct_id < Self::MIN_ALIGNED_IDENTITY_PCT {
+            Self::UnalignedMismatch {
+                aligned_pct_id,
+                aligned_cols,
+            }
+        } else if homolog_count < 2 || neff <= 1.5 {
+            Self::SingletonOrShallow {
+                homolog_count,
+                neff,
+            }
+        } else {
+            Self::Evaluated {
+                homolog_count,
+                neff,
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) violations: Vec<ConstructColumnViolationDto>,
@@ -63,6 +114,8 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) fitness_abstained_pct_id: Option<f32>,
     pub(super) fitness_abstained_centroid: Option<String>,
     pub(super) fitness_abstained_shallow_neff: Option<f32>,
+    pub(super) clade_conservation_status: CladeConservationStatus,
+    pub(super) pross_abstention: Option<crate::surface_and_rescue::ProssRescueAbstention>,
     pub(super) surface_audit: Option<ChainSurfaceAuditDto>,
     pub(super) raw_non_titratable_cys_masked: u16,
     pub(super) cropped_non_titratable_cys_masked: u16,
@@ -490,6 +543,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn evaluate_optional_batch_and_dms(
         base_residues: Option<&[Residue]>,
         hoisted: Option<&HoistedClusterEpistasisTable>,
+        primary_chain: Option<&ChainViabilityDto>,
         query: &ConstructAuditQuery<'_>,
     ) -> anyhow::Result<(
         Option<Vec<ConstructBatchRankEntry>>,
@@ -498,9 +552,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if query.batch_construct_seqs.is_none() && query.dms_span.is_none() {
             return Ok((None, None));
         }
-        let Some(h_table) = hoisted.filter(|h| h.sampled_rows > 0) else {
+        let sampled_rows = hoisted.map_or(0, |h| h.sampled_rows);
+        let Some(h_table) = hoisted.filter(|h| h.sampled_rows >= 2) else {
+            let vault = query.vault_name.unwrap_or("active vault");
+            if let Some(cid) = primary_chain.and_then(|c| c.cluster_id) {
+                let homologs = primary_chain.map_or(0, |c| c.homolog_count);
+                let neff = primary_chain.map_or(1.0, |c| c.neff);
+                anyhow::bail!(
+                    "Matched cluster {cid} in vault '{vault}' is a singleton/empty clade ({homologs} homolog(s), Neff = {neff:.1}, {sampled_rows} sampled row(s)) and cannot support evolutionary batch/DMS scoring; retry against a deeper vault such as 'uniref30_2601' or supply an explicit multi-sequence cluster_id"
+                );
+            }
             anyhow::bail!(
-                "No homologous cluster or non-empty candidate clade available for batch/DMS construct evaluation"
+                "No homologous cluster matched in vault '{vault}' for batch/DMS construct evaluation; retry against a deeper vault such as 'uniref30_2601' or supply an explicit cluster_id"
             );
         };
         let dms_top_k = query
