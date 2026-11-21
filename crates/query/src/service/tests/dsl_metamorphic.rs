@@ -867,6 +867,66 @@ fn test_dsl_ergonomics_abs_single_arg_and_select_hinge_demand_gating() {
             .any(|c| c.hinge_rmsd.is_some_and(|r| r > 0.0)),
         "multi-conformer hinge chain should report positive hinge_rmsd"
     );
+
+    // Single-conformer chains (conf_count < 2) MUST yield None for hinge_residues and hinge_rmsd
+    // under both explicit SELECT and ORDER BY hinge_rmsd_desc (matching NULLS LAST semantics).
+    for stmt in [
+        "FROM structures WHERE conformations = 1 SELECT accession, hinge_residues, hinge_rmsd",
+        "FROM structures WHERE conformations = 1 ORDER BY hinge_rmsd_desc LIMIT 5",
+    ] {
+        let out = catalog
+            .execute_query_statement(stmt, QueryStatementExecOptions::default())
+            .expect(stmt);
+        let QueryStatementOutcome::Structures(rep) = out else {
+            panic!("expected Structures for `{stmt}`");
+        };
+        assert!(!rep.chains.is_empty(), "expected single-conformer chains");
+        assert!(
+            rep.chains
+                .iter()
+                .all(|c| c.hinge_residues.is_none() && c.hinge_rmsd.is_none()),
+            "single-conformer chains must have hinge_residues=None and hinge_rmsd=None for `{stmt}`"
+        );
+    }
+}
+
+#[test]
+fn test_dsl_p3d_u16_scaled_inset_disjoint_and_de_morgan() {
+    let fx = &*METAMORPHIC_FIXTURES;
+    // Disjoint multi-value IN / NOT IN on u16-scaled 3D metrics (resolution, conformations)
+    for (in_q, or_q, not_in_q, not_q) in [
+        (
+            "resolution IN (1.5, 3.0)",
+            "resolution = 1.5 OR resolution = 3.0",
+            "resolution NOT IN (1.5, 3.0)",
+            "NOT (resolution IN (1.5, 3.0))",
+        ),
+        (
+            "conformations IN (1, 3)",
+            "conformations = 1 OR conformations = 3",
+            "conformations NOT IN (1, 3)",
+            "NOT (conformations IN (1, 3))",
+        ),
+    ] {
+        let eval_c = |q: &str| {
+            eval_p3d_chain_filter_expr(
+                &fx.p3d_reader,
+                &[&fx.p3d_svc],
+                &FilterExpr::parse(q).expect(q),
+            )
+            .expect(q)
+        };
+        let bm_in = eval_c(in_q);
+        let bm_or = eval_c(or_q);
+        let bm_not_in = eval_c(not_in_q);
+        let bm_not = eval_c(not_q);
+        assert_eq!(bm_in, bm_or, "`{in_q}` must equal `{or_q}`");
+        assert_eq!(bm_not_in, bm_not, "`{not_in_q}` must equal `{not_q}`");
+        assert!(
+            (&bm_in & &bm_not_in).is_empty(),
+            "`{in_q}` AND `{not_in_q}` must be disjoint"
+        );
+    }
 }
 
 proptest! {

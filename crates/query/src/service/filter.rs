@@ -1086,24 +1086,12 @@ pub fn materialize_structure_chain_dto_with_hydration(
         .map(|c| c.as_str().to_owned())
         .collect();
     let conf_count = soa.conf_count(c_idx);
-    let hinge_residues = if hydration.include_hinge_residues {
-        if conf_count < 2 {
-            Some(0)
-        } else {
-            p3d.chain_active_hinge_residues_with_view(&view, cid).ok()
-        }
-    } else {
-        None
-    };
-    let hinge_rmsd = if hydration.include_hinge_rmsd {
-        if conf_count < 2 {
-            Some(0.0)
-        } else {
-            p3d.chain_hinge_backbone_rmsd_with_view(&view, cid).ok()
-        }
-    } else {
-        None
-    };
+    let hinge_residues = (hydration.include_hinge_residues && conf_count >= 2)
+        .then(|| p3d.chain_active_hinge_residues_with_view(&view, cid).ok())
+        .flatten();
+    let hinge_rmsd = (hydration.include_hinge_rmsd && conf_count >= 2)
+        .then(|| p3d.chain_hinge_backbone_rmsd_with_view(&view, cid).ok())
+        .flatten();
     let biophysics = if hydration.include_biophysics {
         materialize_p1d_chain_biophysics(
             p1d,

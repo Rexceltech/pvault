@@ -407,7 +407,10 @@ fn compile_u16_scaled_metric_predicate(
     on_range: fn(u16, u16) -> CompiledStructure3dPredicate,
     on_intervals: fn(Vec<(u16, u16)>) -> CompiledStructure3dPredicate,
 ) -> CompiledStructure3dPredicate {
-    if let Some((lo_f, hi_f)) = np.positive_bounds_f32(min_f32, max_f32) {
+    if np.is_positive()
+        && np.pred.effective_f32_interval().is_some()
+        && let Some((lo_f, hi_f)) = np.positive_bounds_f32(min_f32, max_f32)
+    {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -1685,5 +1688,63 @@ mod tests {
             }
             _ => panic!("Expected Active word mask selecting only chain 1"),
         }
+    }
+
+    #[test]
+    fn test_u16_scaled_metric_inset_disjoint_and_de_morgan() {
+        let res_in = compile_p3d_hot_predicate(&FieldPredicate::Structure3d {
+            metric: Structure3dMetric::Resolution,
+            pred: NumericPredicate::in_set(vec![1.5, 3.0], PredicatePolarity::Positive),
+        });
+        let res_not_in = compile_p3d_hot_predicate(&FieldPredicate::Structure3d {
+            metric: Structure3dMetric::Resolution,
+            pred: NumericPredicate::in_set(vec![1.5, 3.0], PredicatePolarity::Negated),
+        });
+        let CompiledStructure3dPredicate::ResolutionIntervals(in_ivs) = res_in else {
+            panic!(
+                "positive multi-value resolution IN must compile to disjoint ResolutionIntervals, got {res_in:?}"
+            );
+        };
+        let CompiledStructure3dPredicate::ResolutionIntervals(not_in_ivs) = res_not_in else {
+            panic!(
+                "negated multi-value resolution NOT IN must compile to ResolutionIntervals, got {res_not_in:?}"
+            );
+        };
+        let in_contains = |q: u16| in_ivs.iter().any(|&(lo, hi)| q >= lo && q <= hi);
+        let not_in_contains = |q: u16| not_in_ivs.iter().any(|&(lo, hi)| q >= lo && q <= hi);
+        assert!(in_contains(150));
+        assert!(in_contains(300));
+        assert!(
+            !in_contains(200),
+            "interior 2.0 A must NOT match IN (1.5, 3.0)"
+        );
+        for q in [100u16, 150, 200, 250, 300, 400] {
+            assert_ne!(
+                in_contains(q),
+                not_in_contains(q),
+                "De Morgan complement violated at resolution hundredths={q}"
+            );
+        }
+
+        let conf_in = compile_p3d_hot_predicate(&FieldPredicate::Structure3d {
+            metric: Structure3dMetric::Conformations,
+            pred: NumericPredicate::in_set(vec![2.0, 5.0], PredicatePolarity::Positive),
+        });
+        let CompiledStructure3dPredicate::ConfCountIntervals(conf_ivs) = conf_in else {
+            panic!(
+                "positive multi-value conformations IN must compile to ConfCountIntervals, got {conf_in:?}"
+            );
+        };
+        let conf_contains = |q: u16| conf_ivs.iter().any(|&(lo, hi)| q >= lo && q <= hi);
+        assert!(conf_contains(2));
+        assert!(conf_contains(5));
+        assert!(
+            !conf_contains(3),
+            "interior 3 must NOT match conformations IN (2, 5)"
+        );
+        assert!(
+            !conf_contains(4),
+            "interior 4 must NOT match conformations IN (2, 5)"
+        );
     }
 }
