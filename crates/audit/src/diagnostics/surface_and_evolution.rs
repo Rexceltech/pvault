@@ -221,20 +221,37 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
     cys_diag || disulfide_cytosolic_warn
 }
 
-/// Exempts soft $d^{10}$ `Zn`/`Cd`/`Cu`-thiolate cages from oxidizing `SHuffle`/`Origami`
-/// recommendations (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`).
+/// Exempts soft $d^{10}$ `Zn`/`Cd`/`Cu` and mononuclear `Fe`-thiolate cages from oxidizing
+/// `SHuffle`/`Origami` recommendations (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`).
 fn has_soft_thiolate_metal_cage(chain: &ChainViabilityDto, surf: &ChainSurfaceAuditDto) -> bool {
     if surf.metal_coordinated_cysteines_count >= 3 {
         return true;
     }
     surf.metal_coordinated_cysteines_count >= 2
         && chain.cofactors.iter().any(|cf| {
-            let l = cf.label.to_ascii_lowercase();
-            l.contains("zn")
-                || l.contains("zinc")
-                || l.contains("cd")
-                || l.contains("cadmium")
-                || l.contains("cu")
+            if cf.cofactor_class != pvault_core::types::CofactorClass::ProstheticMetalOrRedox {
+                return false;
+            }
+            let trimmed = cf.label.trim();
+            if matches!(trimmed, "ZN" | "CD" | "CU" | "CU1" | "CUA" | "FE" | "FE2") {
+                return true;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "zn" | "cd" | "cu" | "cu1" | "cua" | "fe" | "fe2"
+            ) || lower.contains("zn2+")
+                || lower.contains("zn(2+)")
+                || lower.contains("zinc")
+                || lower.contains("cd2+")
+                || lower.contains("cadmium")
+                || lower.contains("cu2+")
+                || lower.contains("cu+")
+                || lower.contains("copper")
+                || lower.contains("fe2+")
+                || lower.contains("fe3+")
+                || lower.contains("fe(2+)")
+                || lower.contains("rubredoxin")
         })
 }
 

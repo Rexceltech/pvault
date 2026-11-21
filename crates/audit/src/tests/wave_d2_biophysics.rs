@@ -1,11 +1,14 @@
 //! Comprehensive Wave D2 First-Principles Biophysical & Evolutionary Regression Tests
 //! (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1` .. `INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`).
 
-use super::super::chain_eval::holo_propagate::validate_holo_chain_cofactors;
+use super::super::chain_eval::holo_propagate::{
+    accept_propagated_holo_candidate, validate_holo_chain_cofactors,
+};
 use super::super::chain_eval::{
     ChainAuditExecutionMode, CladeConservationStatus, ContextualMotifContext,
     partition_chain_motifs,
 };
+use super::super::crop_3d::{GlobularFoldAuthority, classify_3d_fold_authority};
 use super::super::diagnostics::{
     ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
 };
@@ -22,7 +25,8 @@ use pvault_core::biophysics::{
     compute_soluble_core_crop_with_anchors_sp_and_intent, is_within_tm_clearance_1based,
 };
 use pvault_core::types::{
-    CofactorCode, PolypeptideSlice, Residue, StructureSource, lookup_pfam_obligate_cofactor,
+    CofactorClass, CofactorCode, PolypeptideSlice, Residue, StructureSource,
+    lookup_pfam_obligate_cofactor,
 };
 use pvault_query::prosite::{MatchedCatalogMotifDto, MotifCatalogSource, MotifCategory};
 
@@ -420,5 +424,180 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
         ortho_diag.message.contains("beta-barrel") || ortho_diag.message.contains("β-barrel"),
         "Outer-membrane beta-barrel backup ortholog must use OMP wording instead of alpha-helical TM wording: {}",
         ortho_diag.message
+    );
+}
+
+#[test]
+fn d2_r1_soft_thiolate_cage_rejects_cdp_and_accepts_copper_and_fe2() {
+    let seq: Vec<Residue> = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEHHHHHH"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let make_chain = |label: &str, cofactor_class: CofactorClass| {
+        let mut chain = make_minimal_chain_dto(&seq);
+        chain.cofactors = vec![CofactorAnnotationDto {
+            label: label.to_owned(),
+            cofactor_class,
+            provenance: CofactorProvenance::PdbHolo,
+            verified_3d: true,
+        }];
+        chain.surface_audit = Some(ChainSurfaceAuditDto {
+            max_sap_8a: 0.3,
+            folded_surface_residues_count: 40,
+            disulfide_pairs: vec![DisulfideCysPairDto {
+                res_i_1based: cpos(10),
+                res_j_1based: cpos(30),
+                cb_distance_a: 3.9,
+                ca_distance_a: 5.4,
+            }],
+            disulfide_pairs_total_count: 1,
+            exposed_free_cysteines: Vec::new(),
+            exposed_free_cysteines_total_count: 0,
+            buried_free_cysteines_count: 0,
+            metal_coordinated_cysteines_count: 2,
+            metal_coordinated_residues: vec![cpos(40), cpos(43)],
+            protected_interface_residues_count: 0,
+        });
+        chain
+    };
+    // 1. Non-metal nucleotide/organic ligands ("CDP", "CUR") MUST NOT suppress DISULFIDE_IN_CYTOSOLIC
+    for (label, class) in [
+        ("CDP", CofactorClass::SmallMoleculeLigandOrInhibitor),
+        ("CUR", CofactorClass::FoldingEssentialLigand),
+    ] {
+        let chain = make_chain(label, class);
+        let diags = build_test_chain_diagnostics(
+            &chain,
+            ConstructCompartmentIntent::Cytosolic,
+            false,
+            &[],
+            &[],
+        );
+        assert!(
+            diags.iter().any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"),
+            "Non-metal cofactor {label} must NOT suppress DISULFIDE_IN_CYTOSOLIC: {diags:?}"
+        );
+    }
+    // 2. Soft metal/mononuclear Fe prosthetic cofactors ("copper", "FE2", "ZN") DO exempt SHuffle
+    for label in ["Copper (Cu2+)", "FE2", "ZN"] {
+        let chain = make_chain(label, CofactorClass::ProstheticMetalOrRedox);
+        let diags = build_test_chain_diagnostics(
+            &chain,
+            ConstructCompartmentIntent::Cytosolic,
+            false,
+            &[],
+            &[],
+        );
+        assert!(
+            !diags.iter().any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"),
+            "Soft thiolate/Fe cofactor {label} with >=2 metal Cys must exempt DISULFIDE_IN_CYTOSOLIC: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn d2_r1_holo_propagate_cross_pdb_metal_replication_strict_per_code_and_non_empty_pdb4() {
+    // 40-aa chain with compact cluster of Cys/His/Asp/Glu donors at indices 10, 12, 14, 16
+    let mut seq = vec![Residue::A; 40];
+    seq[10] = Residue::C;
+    seq[12] = Residue::H;
+    seq[14] = Residue::D;
+    seq[16] = Residue::E;
+    let make_ctx = |acc: Option<&str>, codes: &[CofactorCode]| {
+        let atoms: Vec<BackboneResidueAtoms> = (0..seq.len())
+            .map(|i| {
+                // Place donor indices 10, 12, 14, 16 in a tight 3.5 A sphere around (0, 0, 0)
+                let ca = match i {
+                    10 => [1.5, 0.0, 0.0],
+                    12 => [-1.5, 0.0, 0.0],
+                    14 => [0.0, 1.5, 0.0],
+                    16 => [0.0, -1.5, 0.0],
+                    _ => {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "i < 40 fits exactly in f32"
+                        )]
+                        let x = 20.0 + (i as f32) * 3.8;
+                        [x, 0.0, 0.0]
+                    }
+                };
+                BackboneResidueAtoms {
+                    n: [ca[0] - 0.5, ca[1], ca[2]],
+                    ca,
+                    c: [ca[0] + 0.5, ca[1], ca[2]],
+                    o: [ca[0] + 0.5, ca[1] + 1.0, ca[2]],
+                    cb: [ca[0], ca[1] + 0.8, ca[2]],
+                }
+            })
+            .collect();
+        let mut ctx = build_synthetic_precomputed_3d(&seq, atoms, None);
+        ctx.resolved_3d.structure_source = Some(StructureSource::WwPdb);
+        ctx.resolved_3d.primary_accession = acc.map(str::to_owned);
+        ctx.resolved_3d.bound_cofactors = codes.to_vec();
+        ctx.resolved_3d.cofactor_contact_positions = vec![10, 12, 14, 16];
+        ctx
+    };
+
+    let ca = CofactorCode::from_ascii_const(b"CA");
+    let zn = CofactorCode::from_ascii_const(b"ZN");
+    let mut seen = Vec::new();
+
+    // 1. Missing primary_accession must NOT poison seen_metal_pdb4s
+    let ctx_none = make_ctx(None, &[zn]);
+    assert!(accept_propagated_holo_candidate(&ctx_none, &seq, true, &mut seen).is_none());
+    assert!(seen.is_empty(), "None PDB4 must never record a sentinel");
+
+    // 2. First valid PDB4 (1AAA with CA) records CA only -> not yet replicated
+    let ctx_1aaa_ca = make_ctx(Some("1AAA_A"), &[ca]);
+    assert!(accept_propagated_holo_candidate(&ctx_1aaa_ca, &seq, true, &mut seen).is_none());
+
+    // 3. Different metal (2BBB with ZN) MUST NOT replicate against 1AAA's CA
+    let ctx_2bbb_zn = make_ctx(Some("2BBB_A"), &[zn]);
+    assert!(
+        accept_propagated_holo_candidate(&ctx_2bbb_zn, &seq, true, &mut seen).is_none(),
+        "CA in 1AAA and ZN in 2BBB must NOT falsely replicate"
+    );
+
+    // 4. Same PDB4 chain B (2BBB_B with ZN) MUST NOT self-replicate
+    let ctx_2bbb_b_zn = make_ctx(Some("2BBB_B"), &[zn]);
+    assert!(
+        accept_propagated_holo_candidate(&ctx_2bbb_b_zn, &seq, true, &mut seen).is_none(),
+        "Two chains of the same PDB 2BBB must NOT satisfy cross-PDB replication"
+    );
+
+    // 5. Distinct PDB4 (3CCC_A with ZN + MG) replicates strictly ZN (not un-replicated MG)
+    let mg = CofactorCode::from_ascii_const(b"MG");
+    let ctx_3ccc = make_ctx(Some("3CCC_A"), &[zn, mg]);
+    let accepted = accept_propagated_holo_candidate(&ctx_3ccc, &seq, true, &mut seen)
+        .expect("ZN replicated across 2BBB and 3CCC must be accepted");
+    assert_eq!(
+        accepted.verified_cofactors,
+        vec![zn],
+        "Only cross-PDB replicated metal code ZN must be retained"
+    );
+}
+
+#[test]
+fn d2_r1_classify_3d_fold_authority_detects_unannotated_extended_helix() {
+    // 90-aa extended straight helix (zero long-range |i-j| >= 12 contacts, Unannotated quality like NMR 1XQ8)
+    let seq = vec![Residue::A; 90];
+    let atoms: Vec<BackboneResidueAtoms> = (0..seq.len())
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "i < 90 fits exactly in f32")]
+            let x = (i as f32) * 3.8;
+            BackboneResidueAtoms {
+                n: [x - 0.5, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 0.5, 0.0, 0.0],
+                o: [x + 0.5, 1.0, 0.0],
+                cb: [x, 1.5, 0.0],
+            }
+        })
+        .collect();
+    let ctx = build_synthetic_precomputed_3d(&seq, atoms, None);
+    assert_eq!(
+        classify_3d_fold_authority(&ctx),
+        GlobularFoldAuthority::NonGlobularExtended,
+        "Unannotated extended NMR-like helix must classify NonGlobularExtended for Web Cluster Workbench SERp parity"
     );
 }

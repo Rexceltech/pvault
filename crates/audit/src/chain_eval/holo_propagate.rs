@@ -673,34 +673,52 @@ fn is_monoatomic_metal_only(cofactors: &[CofactorCode]) -> bool {
             .all(|c| c.is_structural_transition_metal() || c.is_catalytic_alkaline_earth_cation())
 }
 
-fn pdb4_stem_of(holo_ctx: &PrecomputedCluster3d) -> Option<&str> {
+fn pdb4_stem_of(holo_ctx: &PrecomputedCluster3d) -> Option<[u8; 4]> {
     let acc = holo_ctx.resolved_3d.primary_accession.as_deref()?;
     let stem = acc.split('_').next().unwrap_or(acc);
-    (stem.len() == 4).then_some(stem)
+    let bytes = stem.as_bytes();
+    if bytes.len() == 4 && bytes.iter().all(u8::is_ascii_alphanumeric) {
+        Some([
+            bytes[0].to_ascii_uppercase(),
+            bytes[1].to_ascii_uppercase(),
+            bytes[2].to_ascii_uppercase(),
+            bytes[3].to_ascii_uppercase(),
+        ])
+    } else {
+        None
+    }
 }
 
-fn accept_propagated_holo_candidate(
+pub(crate) fn accept_propagated_holo_candidate(
     holo_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
     is_primary_apo_exp: bool,
-    first_metal_only_pdb4: &mut Option<String>,
+    seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
 ) -> Option<ValidatedHoloCofactorResult> {
-    let propagated = validate_holo_chain_cofactors(holo_ctx, construct_residues, true);
+    let mut propagated = validate_holo_chain_cofactors(holo_ctx, construct_residues, true);
     if propagated.verified_cofactors.is_empty() {
         return None;
     }
     if !is_primary_apo_exp || !is_monoatomic_metal_only(&propagated.verified_cofactors) {
         return Some(propagated);
     }
-    let pdb4 = pdb4_stem_of(holo_ctx).unwrap_or("").to_ascii_uppercase();
-    if let Some(prev_pdb4) = first_metal_only_pdb4.as_deref() {
-        if !pdb4.is_empty() && pdb4 != prev_pdb4 {
-            return Some(propagated);
+    let pdb4 = pdb4_stem_of(holo_ctx)?;
+    let mut replicated = Vec::new();
+    for &code in &propagated.verified_cofactors {
+        let has_distinct_pdb = seen_metal_pdb4s
+            .iter()
+            .any(|&(prev_code, prev_pdb4)| prev_code == code && prev_pdb4 != pdb4);
+        if has_distinct_pdb {
+            replicated.push(code);
+        } else if !seen_metal_pdb4s.contains(&(code, pdb4)) {
+            seen_metal_pdb4s.push((code, pdb4));
         }
-    } else {
-        *first_metal_only_pdb4 = Some(pdb4);
     }
-    None
+    if replicated.is_empty() {
+        return None;
+    }
+    propagated.verified_cofactors = replicated;
+    Some(propagated)
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -744,7 +762,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         });
         let sibling_cids =
             collect_sibling_experimental_holo_cids(p3d, primary_3d, construct_residues.len());
-        let mut first_metal_only_pdb4: Option<String> = None;
+        let mut seen_metal_pdb4s: Vec<(CofactorCode, [u8; 4])> = Vec::new();
         for &cid in &sibling_cids {
             let Some(holo_ctx) = self.load_p3d_chain_as_precomputed(cid) else {
                 continue;
@@ -758,7 +776,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &holo_ctx,
                 construct_residues,
                 is_primary_apo_exp,
-                &mut first_metal_only_pdb4,
+                &mut seen_metal_pdb4s,
             ) {
                 return res;
             }
@@ -797,7 +815,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &holo_ctx,
                 construct_residues,
                 is_primary_apo_exp,
-                &mut first_metal_only_pdb4,
+                &mut seen_metal_pdb4s,
             ) {
                 return res;
             }

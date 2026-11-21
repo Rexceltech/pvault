@@ -238,6 +238,15 @@ impl Prepared3dDisorderContext {
     }
 }
 
+/// Classifies the 3D tertiary packing authority (`GlobularCompact` vs. `NonGlobularExtended`)
+/// for a precomputed 3D template (`INV-D2-SERP-APPLICABILITY-5`, `INV-AUDIT-PARITY-3`).
+#[must_use]
+pub(crate) fn classify_3d_fold_authority(
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+) -> GlobularFoldAuthority {
+    Prepared3dDisorderContext::build(p3d_ctx).fold_authority
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "atom counts <= 16,384 fit exactly in IEEE-754 f64 mantissa (53 bits)"

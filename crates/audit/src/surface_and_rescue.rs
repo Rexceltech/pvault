@@ -1319,7 +1319,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                                 .as_ref()
                                 .map(|s| s.metal_coordinated_residues.as_slice()),
                             intent: req.intent,
-                            fold_authority: None,
+                            fold_authority: effective_3d
+                                .map(crate::crop_3d::classify_3d_fold_authority),
                             raw_non_titratable_cys_masked: surf_ctx.raw_non_titratable_cys_masked,
                         },
                         (max_mutations, max_patches),
