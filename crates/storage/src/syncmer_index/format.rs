@@ -9,6 +9,9 @@ use pvault_core::types::{
 /// Maximum number of candidate clusters forwarded from Stage 0 (`SyncmerIndex`) to Stage 1 (`QueryKmerScorer`).
 pub const SYNCMER_SHORTLIST_GATE: usize = 8_192;
 
+/// Maximum number of candidate chains forwarded from Stage 0 (`Syncmer3DiIndex`) to Stage 1 (`Query3DiScorer`).
+pub const SYNCMER_3DI_SHORTLIST_GATE: usize = 16_384;
+
 const SYNCMER_COMPACT_SHARD_LIMIT: u16 = 0x0FFF;
 
 /// Returns the number of `u16` header words (`1`, `2`, or `3`) required to encode a syncmer

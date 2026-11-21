@@ -2921,3 +2921,10 @@ impl SimdBitmaskCounter16 {
 
 #[cfg(test)]
 mod tests;
+
+pub mod joint_local_sw;
+pub use joint_local_sw::{
+    JointLocalSwPeak, JointLocalSwScratch, JointLocalSwSimdParams, can_use_joint_local_sw_i16_simd,
+    score_local_sw_joint_1d_3di_simd, score_local_sw_joint_i32_scalar,
+    try_fill_local_sw_joint_trace_simd,
+};

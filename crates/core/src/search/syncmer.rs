@@ -750,13 +750,13 @@ pub fn expand_pssm_open_syncmers(
 // ============================================================================
 
 /// Hard upper bound on added neighbor budget ceiling for 3Di matrix seed expansion.
-pub const MAX_3DI_EXPANDED_SYNCMER_BUCKETS: usize = 1_024;
+pub const MAX_3DI_EXPANDED_SYNCMER_BUCKETS: usize = 2_048;
 
 /// Default soft target for total 3Di Stage-0 syncmer buckets (`Exact` seeds are never truncated).
-pub const DEFAULT_3DI_MAX_TOTAL_BUCKETS: usize = 512;
+pub const DEFAULT_3DI_MAX_TOTAL_BUCKETS: usize = 1_024;
 
 /// Default maximum matrix-guided neighbor open syncmers retained per 7-residue 3Di window.
-pub const DEFAULT_3DI_MAX_NEIGHBORS_PER_WINDOW: usize = 12;
+pub const DEFAULT_3DI_MAX_NEIGHBORS_PER_WINDOW: usize = 16;
 
 /// Compile-time $21 \times 8$ lookup table (`168 B` in `.rodata`) mapping each query `State3Di` token
 /// (`0..20`, plus `Unknown = 20`) to its maximum `FOLDSEEK_3DI_SCORES` log-odds score across all
@@ -847,9 +847,9 @@ impl Default for State3DiNeighborExpansionConfig {
     #[inline]
     fn default() -> Self {
         Self {
-            min_kmer_score: 38,
-            strong_kmer_score: 44,
-            min_pos_sub_score: -1,
+            min_kmer_score: 26,
+            strong_kmer_score: 36,
+            min_pos_sub_score: -2,
             min_distinct_groups: 3,
             max_dominant_group_count: 4,
             max_neighbors_per_window: DEFAULT_3DI_MAX_NEIGHBORS_PER_WINDOW,
@@ -1061,7 +1061,7 @@ pub fn expand_3di_open_syncmers_scored(
 
     let max_total = cfg.max_total_buckets.min(MAX_3DI_EXPANDED_SYNCMER_BUCKETS);
     let neighbor_budget = max_total.saturating_sub(exact_buckets.len());
-    let max_per_win = cfg.max_neighbors_per_window.min(16);
+    let max_per_win = cfg.max_neighbors_per_window.min(24);
 
     out.reserve(exact_buckets.len() + neighbor_budget);
     for &bucket in &exact_buckets {
@@ -1328,9 +1328,9 @@ mod tests {
         assert_eq!(expanded_two.len(), exact_two.len());
         assert!(expanded_two.iter().all(|b| b.seed_kind.is_exact()));
 
-        // 2. Long 4,000-residue chain retains 100% of exact syncmers without silent truncation.
+        // 2. Long 10,000-residue chain retains 100% of exact syncmers without silent truncation.
         let mut rng = 0x243F_6A88_85A3_08D3u64;
-        let long_seq: Vec<State3Di> = (0..4_000)
+        let long_seq: Vec<State3Di> = (0..10_000)
             .map(|_| {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;

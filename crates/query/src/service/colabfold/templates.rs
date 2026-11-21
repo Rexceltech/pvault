@@ -214,7 +214,15 @@ impl ColabFoldTemplateSearchSeed {
 #[inline]
 #[must_use]
 pub fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
-    h.cov_query >= 20 && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 25.0)
+    let meets_global_cov =
+        h.cov_query >= 20 && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 25.0);
+    // Local SW cleanly clips intrinsically disordered flanks and unaligned domains instead of
+    // stretching across full-length multidomain queries; admit statistically significant local
+    // interaction domains (`aln_len >= 30`, `bit_score >= 30.0` -> pairwise P < 1e-5) covering
+    // either `>= 70%` of the solved PDB fragment or `>= 25%` 1D identity across the aligned domain.
+    let meets_local_domain =
+        h.aln_len >= 30 && h.bit_score >= 30.0 && (h.cov_target >= 70 || h.pct_id_1d >= 25);
+    meets_global_cov || meets_local_domain
 }
 
 #[inline]

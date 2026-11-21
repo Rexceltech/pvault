@@ -8,7 +8,9 @@ use crate::service::{
     FederatedDedupMode, HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec,
     PrositeSearchDto, SequenceLookupRecordDto, VaultService,
 };
-use pvault_core::search::{HomologSearchPassMode, compute_karlin_altschul_stats};
+use pvault_core::search::{
+    HomologSearchPassMode, Structural3DiRankKey, compute_karlin_altschul_stats,
+};
 use pvault_core::types::{SeqId, TaxId};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
@@ -748,11 +750,23 @@ fn merge_and_dedup_federated_3di_hits(
 ) -> Vec<P3dStructuralSearchHitDto> {
     let mut merged: Vec<P3dStructuralSearchHitDto> = batches.into_iter().flatten().collect();
     merged.sort_unstable_by(|a, b| {
-        b.tm_score
-            .total_cmp(&a.tm_score)
-            .then_with(|| a.e_value.total_cmp(&b.e_value))
-            .then_with(|| b.alignment_score.cmp(&a.alignment_score))
-            .then_with(|| a.chain_id.cmp(&b.chain_id))
+        let ka = Structural3DiRankKey::from_metrics(
+            a.bit_score,
+            a.e_value,
+            a.tm_score,
+            a.lddt,
+            a.alignment_score,
+            a.chain_id,
+        );
+        let kb = Structural3DiRankKey::from_metrics(
+            b.bit_score,
+            b.e_value,
+            b.tm_score,
+            b.lddt,
+            b.alignment_score,
+            b.chain_id,
+        );
+        ka.cmp_best_first(kb)
     });
     let cap = params.limit.get() as usize;
     let mut deduped = Vec::with_capacity(merged.len().min(cap));

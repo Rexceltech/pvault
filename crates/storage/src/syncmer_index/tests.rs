@@ -892,3 +892,85 @@ fn test_scored_syncmer_frequency_guard_post_guard_min_hits_and_weights() {
     assert_eq!(w8.scaled_by_quarter(2).get(), 4);
     assert!(SyncmerHitWeight::UNIT.scaled_by_quarter(1).get() >= 1);
 }
+
+#[test]
+fn test_scored_syncmer_adaptive_sparse_fallback_recovers_single_hit_below_multi_hit() {
+    use pvault_core::search::{ScoredSyncmerBucket, SyncmerSeedKind};
+
+    struct VirtualLargeIndex<'a> {
+        inner: &'a [RawClusterMeta],
+        virtual_total: usize,
+    }
+    impl SyncmerClusterIndex for VirtualLargeIndex<'_> {
+        fn num_clusters(&self) -> usize {
+            self.virtual_total
+        }
+        fn cluster_centroid_len(&self, cid: pvault_core::types::ClusterId) -> Option<u16> {
+            self.inner.cluster_centroid_len(cid)
+        }
+        fn cluster_seq_id_range(
+            &self,
+            cid: pvault_core::types::ClusterId,
+        ) -> core::ops::Range<u32> {
+            self.inner.cluster_seq_id_range(cid)
+        }
+    }
+
+    let mut sink = SyncmerIndexSink::new();
+    let buckets: Vec<SyncmerBucketId> = (100..114)
+        .map(|i| SyncmerBucketId::new(i).expect("bucket"))
+        .collect();
+    let mut clusters = Vec::with_capacity(64);
+    for cid in 0..64usize {
+        let c_u32 = u32::try_from(cid).expect("u32");
+        let mut bs = Vec::new();
+        if cid == 5 {
+            // Multi-hit target (matches 2 query syncmer buckets)
+            bs.push(buckets[0]);
+            bs.push(buckets[1]);
+        } else if cid == 19 {
+            // Remote single-syncmer-hit target (matches only 1 query bucket)
+            bs.push(buckets[2]);
+        } else if cid < 16 {
+            // Populate buckets[3..14] so >= 12 buckets are non-empty on a >65,536-cluster vault
+            bs.push(buckets[3 + (cid % 11)]);
+        }
+        sink.append_cluster(c_u32, 60, &bs, None).expect("append");
+        clusters.push(RawClusterMeta {
+            first_seq_id: c_u32,
+            member_count: 1,
+            centroid_len: 60,
+            delta_shard_id: 0,
+            delta_block_len: 0,
+            delta_block_offset: 0,
+            centroid_data_offset: 0,
+        });
+    }
+    let bytes = sink.build_single_shard_in_memory().expect("build");
+    let view = SyncmerIndexView::from_validated(&bytes).expect("view");
+    let large = VirtualLargeIndex {
+        inner: &clusters,
+        virtual_total: 70_000,
+    };
+    let scored_buckets: Vec<ScoredSyncmerBucket> = buckets
+        .iter()
+        .map(|&bucket| ScoredSyncmerBucket {
+            bucket,
+            seed_kind: SyncmerSeedKind::Exact,
+        })
+        .collect();
+    let spec = ScoredSyncmerQuerySpec {
+        buckets: &scored_buckets,
+        query_len: 60,
+        centroid_len_bounds: None,
+        excluded_clusters: None,
+        shortlist_gate: 32,
+        frequency_guard: SyncmerNeighborFrequencyGuard::default_for_corpus(70_000),
+    };
+    let hits = query_syncmer_shortlist_from_scored_buckets(view, &spec, &large, None)
+        .expect("adaptive shortlist");
+    assert!(
+        hits.contains(&5) && hits.contains(&19),
+        "adaptive 2->1 sparse Stage-0 fallback must retain multi-hit cid=5 AND recover single-hit cid=19: {hits:?}"
+    );
+}

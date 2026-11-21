@@ -1040,6 +1040,7 @@ pub(super) const fn entropy_adjusted_sub_and_gap(
 pub(super) const TRACE_PRED_MATCH_OR_SUB: u8 = 0;
 pub(super) const TRACE_PRED_DELETE_FROM_QUERY: u8 = 1;
 pub(super) const TRACE_PRED_INSERT_IN_CENTROID: u8 = 2;
+pub(super) const TRACE_PRED_STOP: u8 = 3;
 pub(super) const TRACE_PREDECESSOR_MASK: u8 = 0b0011;
 pub(super) const TRACE_EXTEND_E: u8 = 1 << 2;
 pub(super) const TRACE_EXTEND_F: u8 = 1 << 3;

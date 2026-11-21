@@ -1,13 +1,10 @@
 //! Reduced-Alphabet 5-mer & Exact 3-mer Diagonal Prefilter (`pvault_core::search::kmer_prefilter`).
 
-use crate::blosum::FOLDSEEK_3DI_SCORES;
-use crate::packed::unpack_residue_at;
-use crate::simd::{
-    SimdBitmaskCounter16, max_u16_64, visit_packed_3di_5bit, visit_packed_residue_blocks_5bit,
-};
+use crate::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
+use crate::packed::{unpack_3di_5bit_into, unpack_residue_at, unpack_residues_5bit_into};
+use crate::simd::{SimdBitmaskCounter16, max_u16_64, visit_packed_residue_blocks_5bit};
 use crate::types::{CentroidCol0, ModelAtomIdx0, QueryCol0, Residue, State3Di};
 use core::num::NonZeroU16;
-use core::ops::ControlFlow;
 
 // ============================================================================
 // Reduced-Alphabet 5-mer & Exact 3-mer Diagonal Prefilter
@@ -1528,203 +1525,424 @@ impl Structural3DiGroup {
     }
 }
 
-/// 15-bit reduced-alphabet `State3Di` 5-mer key (`0..32,768`).
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct State3Di5Mer(u16);
+/// Base-20 3Di 3-mer key space (`20^3 = 8,000` buckets; fits in 13 bits).
+const BASE20_3MER_SPACE: usize = 8_000;
+const BASE20_BITSET_WORDS: usize = BASE20_3MER_SPACE / 64; // 125 u64 words = 1,000 B (L1D-resident)
+const MIN_3MER_NEIGHBOR_SCORE: i16 = 16;
+const MAX_3MER_NEIGHBORS_PER_POS: usize = 24;
+const TOP_DIAGONALS_FOR_UNGAPPED: usize = 6;
+const MAX_TLS_DIAG_CAP: usize = 8_192;
 
-impl State3Di5Mer {
-    pub const SPACE: usize = 1 << 15;
-    pub const BITSET_WORDS: usize = Self::SPACE / 64;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "State3Di5Mer::SPACE is 32,768 (1 << 15), so SPACE - 1 is 0x7FFF which fits in u16"
-    )]
-    const MASK: u16 = (Self::SPACE - 1) as u16;
-
-    #[inline]
-    #[must_use]
-    pub const fn as_usize(self) -> usize {
-        self.0 as usize
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn word_and_mask(self) -> (usize, u64) {
-        let idx = self.0 as usize;
-        (idx >> 6, 1u64 << (idx & 63))
-    }
+/// Compact `4-byte` CSR posting entry mapping a base-20 3Di 3-mer bucket to a query position
+/// and excess substitution-matrix weight (`INV-3DI-PREFILTER-MATRIX-DIAG-1`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Seed3DiPosting {
+    query_pos: QueryCol0,
+    weight: u8,
+    _pad: u8,
 }
 
-/// 15-bit exact `State3Di` 3-mer key (`3 x 5-bit` `State3Di` codes in `0..32,768`).
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Exact3Di3Mer(u16);
-
-impl Exact3Di3Mer {
-    pub const SPACE: usize = 1 << 15;
-    pub const BITSET_WORDS: usize = Self::SPACE / 64;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Exact3Di3Mer::SPACE is 32,768 (1 << 15), so SPACE - 1 is 0x7FFF which fits in u16"
-    )]
-    const MASK: u16 = (Self::SPACE - 1) as u16;
-
-    #[inline]
-    #[must_use]
-    pub const fn word_and_mask(self) -> (usize, u64) {
-        let idx = self.0 as usize;
-        (idx >> 6, 1u64 << (idx & 63))
-    }
+impl Seed3DiPosting {
+    const EMPTY: Self = Self {
+        query_pos: QueryCol0::ZERO,
+        weight: 0,
+        _pad: 0,
+    };
 }
 
-/// Stateful rolling 5-token window over `Structural3DiGroup` codes.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct Rolling3Di5Mer {
-    bits: u16,
-    primed: u8,
-}
+const _: () = assert!(core::mem::size_of::<Seed3DiPosting>() == 4);
 
-impl Rolling3Di5Mer {
-    pub const WINDOW: usize = 5;
-
-    #[inline]
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { bits: 0, primed: 0 }
-    }
-
-    #[inline]
-    pub fn push(&mut self, st: State3Di) -> Option<State3Di5Mer> {
-        if st == State3Di::Unknown {
-            self.bits = 0;
-            self.primed = 0;
-            return None;
-        }
-        let grp = Structural3DiGroup::code_u16(st);
-        self.bits = ((self.bits << 3) | grp) & State3Di5Mer::MASK;
-        if (self.primed as usize) < Self::WINDOW {
-            self.primed += 1;
-        }
-        if (self.primed as usize) == Self::WINDOW {
-            Some(State3Di5Mer(self.bits))
-        } else {
-            None
-        }
-    }
-}
-
-/// Stateful rolling 3-token window over exact 5-bit `State3Di` codes.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct RollingExact3Di3Mer {
-    bits: u16,
-    primed: u8,
-}
-
-impl RollingExact3Di3Mer {
-    pub const WINDOW: usize = 3;
-
-    #[inline]
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { bits: 0, primed: 0 }
-    }
-
-    #[inline]
-    pub fn push(&mut self, st: State3Di) -> Option<Exact3Di3Mer> {
-        if st == State3Di::Unknown {
-            self.bits = 0;
-            self.primed = 0;
-            return None;
-        }
-        self.bits = ((self.bits << 5) | u16::from(st.as_u8())) & Exact3Di3Mer::MASK;
-        if (self.primed as usize) < Self::WINDOW {
-            self.primed += 1;
-        }
-        if (self.primed as usize) == Self::WINDOW {
-            Some(Exact3Di3Mer(self.bits))
-        } else {
-            None
-        }
-    }
-}
-
-/// Flat CSR query `State3Di` $k$-mer index for queries with `L_Q >= 5`.
+/// Flat, zero-jagged-allocation base-20 matrix-scored 3Di 3-mer index + query slices for
+/// exact-diagonal ungapped Kadane prefiltering (`INV-3DI-PREFILTER-MATRIX-DIAG-1`).
 #[derive(Clone, Debug)]
 pub struct IndexedQuery3DiKmers {
     query_len: NonZeroU16,
-    head_offsets: Box<[u16]>,
-    positions: Vec<QueryCol0>,
-    exact_3mer_bits: Box<[u64]>,
-    structural_5mer_bits: Box<[u64]>,
+    presence_bits: [u64; BASE20_BITSET_WORDS],
+    head_offsets: Box<[u32]>,
+    postings: Vec<Seed3DiPosting>,
+    query_3di: Vec<State3Di>,
+    query_aa: Vec<Residue>,
+    scores_3di: [[i8; 21]; 21],
 }
 
-/// Zero-allocation `State3Di` 5-mer diagonal & exact 3-mer prefilter over a query's 3Di profile.
+/// Matrix-scored similar-3-mer exact-diagonal + ungapped Kadane `State3Di` prefilter
+/// (`INV-3DI-PREFILTER-MATRIX-DIAG-1`).
 #[derive(Clone, Debug)]
 pub enum Query3DiScorer {
     ShortBypass { query_len: u8 },
-    Indexed(IndexedQuery3DiKmers),
+    Indexed(Box<IndexedQuery3DiKmers>),
+}
+
+struct DiagonalScoreScratch {
+    diag_scores: Vec<u16>,
+    touched_diags: Vec<u32>,
+    target_3di: Vec<State3Di>,
+    target_aa: Vec<Residue>,
+}
+
+impl DiagonalScoreScratch {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            diag_scores: Vec::new(),
+            touched_diags: Vec::new(),
+            target_3di: Vec::new(),
+            target_aa: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn ensure_diag_len(&mut self, needed: usize) {
+        if self.diag_scores.len() < needed {
+            self.diag_scores.resize(needed, 0);
+        }
+    }
+
+    #[inline]
+    fn clear_and_trim_high_water(&mut self) {
+        for &d in &self.touched_diags {
+            if let Some(slot) = self.diag_scores.get_mut(d as usize) {
+                *slot = 0;
+            }
+        }
+        self.touched_diags.clear();
+        if self.diag_scores.capacity() > MAX_TLS_DIAG_CAP {
+            self.diag_scores.clear();
+            self.diag_scores.shrink_to(MAX_TLS_DIAG_CAP);
+        }
+        if self.touched_diags.capacity() > MAX_TLS_DIAG_CAP {
+            self.touched_diags.shrink_to(MAX_TLS_DIAG_CAP);
+        }
+        self.target_3di.clear();
+        if self.target_3di.capacity() > MAX_TLS_DIAG_CAP {
+            self.target_3di.shrink_to(MAX_TLS_DIAG_CAP);
+        }
+        self.target_aa.clear();
+        if self.target_aa.capacity() > MAX_TLS_DIAG_CAP {
+            self.target_aa.shrink_to(MAX_TLS_DIAG_CAP);
+        }
+    }
+}
+
+thread_local! {
+    static TLS_3DI_DIAG_SCRATCH: std::cell::Cell<Option<Box<DiagonalScoreScratch>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct Tls3DiDiagScratchGuard {
+    scratch: Option<Box<DiagonalScoreScratch>>,
+}
+
+impl Tls3DiDiagScratchGuard {
+    #[inline]
+    fn checkout() -> Self {
+        let scratch = TLS_3DI_DIAG_SCRATCH
+            .with(std::cell::Cell::take)
+            .unwrap_or_else(|| Box::new(DiagonalScoreScratch::new()));
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+}
+
+impl Drop for Tls3DiDiagScratchGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.scratch.take() {
+            scratch.clear_and_trim_high_water();
+            TLS_3DI_DIAG_SCRATCH.with(|cell| {
+                if let Some(existing) = cell.take() {
+                    cell.set(Some(existing));
+                } else {
+                    cell.set(Some(scratch));
+                }
+            });
+        }
+    }
+}
+
+#[inline]
+fn with_tls_3di_diag_scratch<R, F: FnOnce(&mut DiagonalScoreScratch) -> R>(f: F) -> R {
+    let mut guard = Tls3DiDiagScratchGuard::checkout();
+    let mut fallback;
+    let sc = if let Some(ref mut b) = guard.scratch {
+        b.as_mut()
+    } else {
+        fallback = DiagonalScoreScratch::new();
+        &mut fallback
+    };
+    f(sc)
+}
+
+/// Precomputed per-state sorted substitution neighbors (`scores_3di[s][t]` descending) to accelerate
+/// similar-3-mer enumeration during [`Query3DiScorer`] construction.
+struct MatrixStateNeighbors {
+    sorted_states: [[(u8, i8); 20]; 20],
+    max_score: [i16; 20],
+}
+
+impl MatrixStateNeighbors {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "State3Di canonical indices 0..20 fit in u8"
+    )]
+    fn from_matrix(scores_3di: &[[i8; 21]; 21]) -> Self {
+        let mut sorted_states = [[(0u8, 0i8); 20]; 20];
+        let mut max_score = [0i16; 20];
+        for s in 0..20 {
+            let mut row = [(0u8, 0i8); 20];
+            let mut row_max = i16::MIN;
+            for (t, slot) in row.iter_mut().enumerate() {
+                let sc = scores_3di[s][t];
+                *slot = (t as u8, sc);
+                if i16::from(sc) > row_max {
+                    row_max = i16::from(sc);
+                }
+            }
+            row.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            sorted_states[s] = row;
+            max_score[s] = row_max;
+        }
+        Self {
+            sorted_states,
+            max_score,
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "base-20 3-mer key is in 0..8000 (fits u16) and excess weight is clamped to 1..=255 (fits u8)"
+    )]
+    fn collect_3mer_neighbors(
+        &self,
+        a: usize,
+        b: usize,
+        c: usize,
+        scores_3di: &[[i8; 21]; 21],
+        out: &mut [(u16, u8); MAX_3MER_NEIGHBORS_PER_POS],
+    ) -> usize {
+        let exact_key = ((a * 20 + b) * 20 + c) as u16;
+        let exact_sc =
+            i16::from(scores_3di[a][a]) + i16::from(scores_3di[b][b]) + i16::from(scores_3di[c][c]);
+        let exact_w =
+            u8::try_from((exact_sc - (MIN_3MER_NEIGHBOR_SCORE - 1)).clamp(1, 255)).unwrap_or(255);
+
+        let mut cands: [(i16, u16, u8); 64] = [(0, 0, 0); 64];
+        let mut n_cands = 0usize;
+        let mut saw_exact = false;
+
+        let max_b = self.max_score[b];
+        let max_c = self.max_score[c];
+        for &(a_u8, sa_i8) in &self.sorted_states[a] {
+            let sa = i16::from(sa_i8);
+            if sa + max_b + max_c < MIN_3MER_NEIGHBOR_SCORE {
+                break;
+            }
+            let base_a = usize::from(a_u8) * 400;
+            for &(b_u8, sb_i8) in &self.sorted_states[b] {
+                let sab = sa + i16::from(sb_i8);
+                if sab + max_c < MIN_3MER_NEIGHBOR_SCORE {
+                    break;
+                }
+                let base_ab = base_a + usize::from(b_u8) * 20;
+                for &(c_u8, sc_i8) in &self.sorted_states[c] {
+                    let total = sab + i16::from(sc_i8);
+                    if total < MIN_3MER_NEIGHBOR_SCORE {
+                        break;
+                    }
+                    let key = (base_ab + usize::from(c_u8)) as u16;
+                    let w = u8::try_from((total - (MIN_3MER_NEIGHBOR_SCORE - 1)).clamp(1, 255))
+                        .unwrap_or(255);
+                    if key == exact_key {
+                        saw_exact = true;
+                    }
+                    if n_cands < cands.len() {
+                        cands[n_cands] = (total, key, w);
+                        n_cands += 1;
+                    } else if let Some((min_i, min_v)) = cands
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, x)| (x.0, core::cmp::Reverse(x.1)))
+                        && total > min_v.0
+                    {
+                        cands[min_i] = (total, key, w);
+                    }
+                }
+            }
+        }
+
+        cands[..n_cands].sort_unstable_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
+        let take_n = n_cands.min(MAX_3MER_NEIGHBORS_PER_POS);
+        let mut len = 0usize;
+        let mut included_exact = false;
+        for &(_, key, w) in &cands[..take_n] {
+            if key == exact_key {
+                included_exact = true;
+            }
+            out[len] = (key, w);
+            len += 1;
+        }
+        if !saw_exact || !included_exact {
+            if len < MAX_3MER_NEIGHBORS_PER_POS {
+                out[len] = (exact_key, exact_w);
+                len += 1;
+            } else {
+                out[MAX_3MER_NEIGHBORS_PER_POS - 1] = (exact_key, exact_w);
+            }
+        }
+        len
+    }
+}
+
+#[inline]
+fn eval_ungapped_kadane_diagonal(
+    ix: &IndexedQuery3DiKmers,
+    target_3di: &[State3Di],
+    target_aa: Option<&[Residue]>,
+    diag_idx: usize,
+) -> i32 {
+    let q_len = ix.query_3di.len();
+    let t_len = target_3di.len();
+    let (q_start, t_start) = if diag_idx >= q_len {
+        (0usize, diag_idx - q_len)
+    } else {
+        (q_len - diag_idx, 0usize)
+    };
+    let overlap = (q_len.saturating_sub(q_start)).min(t_len.saturating_sub(t_start));
+    if overlap == 0 {
+        return 0;
+    }
+
+    let q3 = &ix.query_3di[q_start..q_start + overlap];
+    let t3 = &target_3di[t_start..t_start + overlap];
+    let mut cur = 0i32;
+    let mut best = 0i32;
+
+    if let Some(t_aa_full) = target_aa
+        && ix.query_aa.len() == q_len
+        && t_aa_full.len() >= t_start + overlap
+    {
+        let q1 = &ix.query_aa[q_start..q_start + overlap];
+        let t1 = &t_aa_full[t_start..t_start + overlap];
+        for (((&qs3, &ts3), &qa), &ta) in q3.iter().zip(t3).zip(q1).zip(t1) {
+            let s3 = i32::from(ix.scores_3di[qs3.as_usize()][ts3.as_usize()]) * 2;
+            let s1 = i32::from(BLOSUM62_SCORES[qa.as_usize()][ta.as_usize()]);
+            cur = (cur + s3 + s1).max(0);
+            if cur > best {
+                best = cur;
+            }
+        }
+    } else {
+        for (&qs3, &ts3) in q3.iter().zip(t3) {
+            let s3 = i32::from(ix.scores_3di[qs3.as_usize()][ts3.as_usize()]) * 2;
+            cur = (cur + s3).max(0);
+            if cur > best {
+                best = cur;
+            }
+        }
+    }
+    best
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "MAX_POSTINGS_PER_KMER is 16 and total capped postings <= 128_000 fits losslessly in u32"
+)]
+fn build_capped_3di_csr_offsets(raw_counts: &[u32]) -> (Box<[u32]>, usize) {
+    let cap_u32 = MAX_POSTINGS_PER_KMER as u32;
+    let mut head_offsets = vec![0u32; BASE20_3MER_SPACE + 1].into_boxed_slice();
+    let mut running = 0u32;
+    for (bucket, &cnt) in raw_counts.iter().enumerate() {
+        head_offsets[bucket] = running;
+        running = running.saturating_add(cnt.min(cap_u32));
+    }
+    head_offsets[BASE20_3MER_SPACE] = running;
+    (head_offsets, running as usize)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "MAX_POSTINGS_PER_KMER is 16 and total capped postings <= 128_000 fits losslessly in u32"
+)]
+fn scatter_strided_3di_postings(
+    query_slice: &[State3Di],
+    neighbors: &MatrixStateNeighbors,
+    scores_3di: &[[i8; 21]; 21],
+    raw_counts: &[u32],
+    head_offsets: &[u32],
+    total_postings: usize,
+) -> Vec<Seed3DiPosting> {
+    let cap_u32 = MAX_POSTINGS_PER_KMER as u32;
+    let mut postings = vec![Seed3DiPosting::EMPTY; total_postings];
+    let mut seen = vec![0u32; BASE20_3MER_SPACE];
+    let mut written = vec![0u32; BASE20_3MER_SPACE];
+    let mut nb_buf = [(0u16, 0u8); MAX_3MER_NEIGHBORS_PER_POS];
+    for (q_idx, win) in query_slice.windows(3).enumerate() {
+        let (st0, st1, st2) = (win[0].as_usize(), win[1].as_usize(), win[2].as_usize());
+        if st0 >= 20 || st1 >= 20 || st2 >= 20 {
+            continue;
+        }
+        let q_pos = QueryCol0::try_from_usize(q_idx).unwrap_or(QueryCol0::ZERO);
+        let nb_len = neighbors.collect_3mer_neighbors(st0, st1, st2, scores_3di, &mut nb_buf);
+        for &(key, weight) in &nb_buf[..nb_len] {
+            let b_idx = usize::from(key);
+            let seen_idx = seen[b_idx];
+            seen[b_idx] = seen_idx + 1;
+            let w_cnt = written[b_idx];
+            let raw_k = raw_counts[b_idx];
+            let accept = if raw_k <= cap_u32 {
+                w_cnt < cap_u32
+            } else {
+                w_cnt < cap_u32
+                    && seen_idx
+                        == ((u64::from(w_cnt) * u64::from(raw_k - 1)) / u64::from(cap_u32 - 1))
+                            as u32
+            };
+            if accept {
+                let dst = (head_offsets[b_idx] + w_cnt) as usize;
+                postings[dst] = Seed3DiPosting {
+                    query_pos: q_pos,
+                    weight,
+                    _pad: 0,
+                };
+                written[b_idx] = w_cnt + 1;
+            }
+        }
+    }
+    postings
 }
 
 impl Query3DiScorer {
-    #[inline]
-    fn insert_3mer_with_neighbors(
-        e3: Exact3Di3Mer,
-        scores_3di: &[[i8; 21]; 21],
-        exact_3mer_bits: &mut [u64],
-    ) {
-        let (w, mask) = e3.word_and_mask();
-        exact_3mer_bits[w] |= mask;
-
-        let raw = e3.0;
-        let a = ((raw >> 10) & 0x1F) as usize;
-        let b = ((raw >> 5) & 0x1F) as usize;
-        let c = (raw & 0x1F) as usize;
-        if a >= 20 || b >= 20 || c >= 20 {
-            return;
-        }
-
-        let row_a = &scores_3di[a][..20];
-        let row_b = &scores_3di[b][..20];
-        let row_c = &scores_3di[c][..20];
-
-        for (alt, ((&sa, &sb), &sc)) in row_a.iter().zip(row_b).zip(row_c).enumerate() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "alt is in 0..20 which fits in u16"
-            )]
-            let alt_u16 = alt as u16;
-            if sa >= 2 {
-                let nb = Exact3Di3Mer((alt_u16 << 10) | (raw & 0x03FF));
-                let (nw, nmask) = nb.word_and_mask();
-                exact_3mer_bits[nw] |= nmask;
-            }
-            if sb >= 2 {
-                let nb = Exact3Di3Mer((raw & 0x7C1F) | (alt_u16 << 5));
-                let (nw, nmask) = nb.word_and_mask();
-                exact_3mer_bits[nw] |= nmask;
-            }
-            if sc >= 2 {
-                let nb = Exact3Di3Mer((raw & 0x7FE0) | alt_u16);
-                let (nw, nmask) = nb.word_and_mask();
-                exact_3mer_bits[nw] |= nmask;
-            }
-        }
-    }
-
-    /// Builds a `Query3DiScorer` in 2 linear `O(L_Q)` passes with zero jagged allocations,
-    /// using the compiled `FOLDSEEK_3DI_SCORES` substitution matrix for 3-mer neighbor expansion.
+    /// Builds a pure-3Di [`Query3DiScorer`] using [`FOLDSEEK_3DI_SCORES`].
     #[must_use]
     pub fn new(query_3di: &[State3Di]) -> Self {
-        Self::with_scores(query_3di, &FOLDSEEK_3DI_SCORES)
+        Self::with_scores_and_aa(query_3di, &[], &FOLDSEEK_3DI_SCORES)
     }
 
-    /// Builds a `Query3DiScorer` using an explicit $21 \times 21$ `scores_3di` log-odds matrix
-    /// for 3-mer neighbor expansion (`scores_3di[x][alt] >= 2`).
+    /// Builds a joint `3Di + 1D` [`Query3DiScorer`] using [`FOLDSEEK_3DI_SCORES`] + [`BLOSUM62_SCORES`]
+    /// for exact-diagonal ungapped Kadane scoring (`INV-3DI-PREFILTER-MATRIX-DIAG-1`).
+    #[must_use]
+    pub fn new_joint(query_3di: &[State3Di], query_aa: &[Residue]) -> Self {
+        Self::with_scores_and_aa(query_3di, query_aa, &FOLDSEEK_3DI_SCORES)
+    }
+
+    /// Builds a pure-3Di [`Query3DiScorer`] using an explicit $21 \times 21$ `scores_3di` matrix.
     #[must_use]
     pub fn with_scores(query_3di: &[State3Di], scores_3di: &[[i8; 21]; 21]) -> Self {
+        Self::with_scores_and_aa(query_3di, &[], scores_3di)
+    }
+
+    /// Builds a flat 2-pass `u32` CSR [`Query3DiScorer`] with strided bucket capping (`<= 16` postings
+    /// per bucket, `<= 128,000` total postings) across the full `MAX_SEQ_LEN = 65,535` range.
+    #[must_use]
+    pub fn with_scores_and_aa(
+        query_3di: &[State3Di],
+        query_aa: &[Residue],
+        scores_3di: &[[i8; 21]; 21],
+    ) -> Self {
         let capped_len = query_3di.len().min(usize::from(u16::MAX));
-        if capped_len < Rolling3Di5Mer::WINDOW {
+        if capped_len < 3 {
             return Self::ShortBypass {
                 query_len: u8::try_from(capped_len).unwrap_or(0),
             };
@@ -1734,69 +1952,58 @@ impl Query3DiScorer {
             return Self::ShortBypass { query_len: 0 };
         };
 
-        let mut head_offsets = vec![0u16; State3Di5Mer::SPACE + 1].into_boxed_slice();
-        let mut exact_3mer_bits = vec![0u64; Exact3Di3Mer::BITSET_WORDS].into_boxed_slice();
-        let mut structural_5mer_bits = vec![0u64; State3Di5Mer::BITSET_WORDS].into_boxed_slice();
+        let neighbors = MatrixStateNeighbors::from_matrix(scores_3di);
+        let mut raw_counts = vec![0u32; BASE20_3MER_SPACE];
+        let mut presence_bits = [0u64; BASE20_BITSET_WORDS];
+        let mut nb_buf = [(0u16, 0u8); MAX_3MER_NEIGHBORS_PER_POS];
+        let mut canonical_3mers = 0usize;
 
-        let mut s5_roller = Rolling3Di5Mer::new();
-        let mut e3_roller = RollingExact3Di3Mer::new();
-        let mut has_overflow_bucket = false;
-        for &st in query_slice {
-            if let Some(e3) = e3_roller.push(st) {
-                Self::insert_3mer_with_neighbors(e3, scores_3di, &mut exact_3mer_bits);
+        // Pass 1: count raw bucket frequencies and set L1D presence bitset
+        for win in query_slice.windows(3) {
+            let (a, b, c) = (win[0].as_usize(), win[1].as_usize(), win[2].as_usize());
+            if a >= 20 || b >= 20 || c >= 20 {
+                continue;
             }
-            if let Some(s5) = s5_roller.push(st) {
-                let (w, mask) = s5.word_and_mask();
-                structural_5mer_bits[w] |= mask;
-                let slot = &mut head_offsets[s5.as_usize() + 1];
-                *slot = slot.saturating_add(1);
-                if usize::from(*slot) > MAX_POSTINGS_PER_KMER {
-                    has_overflow_bucket = true;
-                }
+            canonical_3mers += 1;
+            let n = neighbors.collect_3mer_neighbors(a, b, c, scores_3di, &mut nb_buf);
+            for &(key, _) in &nb_buf[..n] {
+                let idx = usize::from(key);
+                presence_bits[idx >> 6] |= 1u64 << (idx & 63);
+                raw_counts[idx] = raw_counts[idx].saturating_add(1);
             }
         }
-
-        let mut running = 0u16;
-        for slot in &mut *head_offsets {
-            running = running.saturating_add(*slot);
-            *slot = running;
-        }
-
-        if running == 0 {
+        if canonical_3mers == 0 {
             return Self::ShortBypass {
                 query_len: u8::try_from(capped_len.min(usize::from(u8::MAX))).unwrap_or(u8::MAX),
             };
         }
 
-        let num_kmers = usize::from(running);
-        let mut positions = vec![QueryCol0::ZERO; num_kmers];
-        let mut s5_roller2 = Rolling3Di5Mer::new();
-        for (idx, &st) in query_slice.iter().enumerate() {
-            if let Some(s5) = s5_roller2.push(st) {
-                let start_pos = QueryCol0::try_from_usize(idx + 1 - Rolling3Di5Mer::WINDOW)
-                    .unwrap_or(QueryCol0::ZERO);
-                let bucket = s5.as_usize();
-                let dst = head_offsets[bucket] as usize;
-                if let Some(cell) = positions.get_mut(dst) {
-                    *cell = start_pos;
-                }
-                head_offsets[bucket] = head_offsets[bucket].saturating_add(1);
-            }
-        }
-        head_offsets.copy_within(0..State3Di5Mer::SPACE, 1);
-        head_offsets[0] = 0;
+        // Prefix sum with per-bucket cap `MAX_POSTINGS_PER_KMER` (`<= 128,000` total postings)
+        let (head_offsets, total_postings) = build_capped_3di_csr_offsets(&raw_counts);
+        let postings = scatter_strided_3di_postings(
+            query_slice,
+            &neighbors,
+            scores_3di,
+            &raw_counts,
+            &head_offsets,
+            total_postings,
+        );
 
-        if has_overflow_bucket {
-            decimate_overflow_buckets_strided(&head_offsets, &structural_5mer_bits, &mut positions);
-        }
+        let stored_aa = if query_aa.len() >= capped_len {
+            query_aa[..capped_len].to_vec()
+        } else {
+            Vec::new()
+        };
 
-        Self::Indexed(IndexedQuery3DiKmers {
+        Self::Indexed(Box::new(IndexedQuery3DiKmers {
             query_len,
+            presence_bits,
             head_offsets,
-            positions,
-            exact_3mer_bits,
-            structural_5mer_bits,
-        })
+            postings,
+            query_3di: query_slice.to_vec(),
+            query_aa: stored_aa,
+            scores_3di: *scores_3di,
+        }))
     }
 
     #[inline]
@@ -1808,63 +2015,164 @@ impl Query3DiScorer {
         }
     }
 
-    /// Scores a 5-bit packed `State3Di` slice directly in `O(L_T)` time with **zero heap allocations**.
+    /// Scores a 5-bit packed `State3Di` target slice using matrix-scored similar-3-mer seeding and
+    /// top-$K$ exact-diagonal ungapped Kadane alignment (`INV-3DI-PREFILTER-MATRIX-DIAG-1`).
     #[must_use]
     pub fn score_packed_3di(&self, packed_3di: &[u8], target_len: u16) -> PrefilterScore {
         let Self::Indexed(ix) = self else {
             return PrefilterScore::default();
         };
-        if usize::from(target_len) < RollingExact3Di3Mer::WINDOW {
+        let t_len = usize::from(target_len);
+        if t_len < 3 {
             return PrefilterScore::default();
         }
-
-        with_tls_prefilter_hit_acc(|acc| {
-            let mut s5_roller = Rolling3Di5Mer::new();
-            let mut e3_roller = RollingExact3Di3Mer::new();
-
-            let _ = visit_packed_3di_5bit(packed_3di, target_len, |t_idx, st| {
-                Self::step_state3di(ix, st, t_idx, &mut s5_roller, &mut e3_roller, acc);
-                ControlFlow::Continue(())
-            });
-
-            acc.resolve_score()
+        with_tls_3di_diag_scratch(|sc| {
+            if !unpack_3di_5bit_into(packed_3di, t_len, &mut sc.target_3di) {
+                return PrefilterScore::default();
+            }
+            let target_3di = core::mem::take(&mut sc.target_3di);
+            let score = Self::score_unpacked_with_scratch(ix, &target_3di, None, sc);
+            sc.target_3di = target_3di;
+            score
         })
     }
 
-    #[inline]
-    fn step_state3di(
+    /// Scores paired 5-bit packed `State3Di` + `Residue` target slices using matrix-scored similar-3-mer
+    /// seeding and top-$K$ exact-diagonal joint `3Di + 1D` ungapped Kadane alignment.
+    #[must_use]
+    pub fn score_packed_joint(
+        &self,
+        packed_3di: &[u8],
+        packed_aa: &[u8],
+        target_len: u16,
+    ) -> PrefilterScore {
+        let Self::Indexed(ix) = self else {
+            return PrefilterScore::default();
+        };
+        let t_len = usize::from(target_len);
+        if t_len < 3 {
+            return PrefilterScore::default();
+        }
+        with_tls_3di_diag_scratch(|sc| {
+            if !unpack_3di_5bit_into(packed_3di, t_len, &mut sc.target_3di) {
+                return PrefilterScore::default();
+            }
+            let has_aa = !ix.query_aa.is_empty()
+                && unpack_residues_5bit_into(packed_aa, t_len, &mut sc.target_aa);
+            let target_3di = core::mem::take(&mut sc.target_3di);
+            let target_aa = core::mem::take(&mut sc.target_aa);
+            let aa_opt = has_aa.then_some(target_aa.as_slice());
+            let score = Self::score_unpacked_with_scratch(ix, &target_3di, aa_opt, sc);
+            sc.target_3di = target_3di;
+            sc.target_aa = target_aa;
+            score
+        })
+    }
+
+    /// Scores already-unpacked `target_3di` (and optional `target_aa`) slices directly without
+    /// unpacking overhead (`INV-3DI-PREFILTER-MATRIX-DIAG-1`).
+    #[must_use]
+    pub fn score_unpacked_joint(
+        &self,
+        target_3di: &[State3Di],
+        target_aa: Option<&[Residue]>,
+    ) -> PrefilterScore {
+        let Self::Indexed(ix) = self else {
+            return PrefilterScore::default();
+        };
+        if target_3di.len() < 3 {
+            return PrefilterScore::default();
+        }
+        with_tls_3di_diag_scratch(|sc| {
+            Self::score_unpacked_with_scratch(ix, target_3di, target_aa, sc)
+        })
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "diag_idx < q_len + t_len <= 131_070 fits losslessly in u32"
+    )]
+    fn score_unpacked_with_scratch(
         ix: &IndexedQuery3DiKmers,
-        st: State3Di,
-        t_idx: u16,
-        s5_roller: &mut Rolling3Di5Mer,
-        e3_roller: &mut RollingExact3Di3Mer,
-        acc: &mut PrefilterHitAccumulator,
-    ) {
-        if let Some(e3) = e3_roller.push(st) {
-            let (w, mask) = e3.word_and_mask();
-            if (ix.exact_3mer_bits[w] & mask) != 0 {
-                acc.exact_3mer_hits = acc.exact_3mer_hits.saturating_add(1);
+        target_3di: &[State3Di],
+        target_aa: Option<&[Residue]>,
+        sc: &mut DiagonalScoreScratch,
+    ) -> PrefilterScore {
+        let q_len = ix.query_3di.len();
+        let t_len = target_3di.len().min(usize::from(u16::MAX));
+        if t_len < 3 {
+            return PrefilterScore::default();
+        }
+        sc.ensure_diag_len(q_len + t_len + 1);
+        sc.touched_diags.clear();
+
+        let diag_scores = &mut sc.diag_scores;
+        let touched = &mut sc.touched_diags;
+        for (t_pos, win) in target_3di[..t_len].windows(3).enumerate() {
+            let (a, b, c) = (win[0].as_usize(), win[1].as_usize(), win[2].as_usize());
+            if a >= 20 || b >= 20 || c >= 20 {
+                continue;
+            }
+            let key = (a * 20 + b) * 20 + c;
+            if (ix.presence_bits[key >> 6] & (1u64 << (key & 63))) == 0 {
+                continue;
+            }
+            let start = ix.head_offsets[key] as usize;
+            let end = ix.head_offsets[key + 1] as usize;
+            let base_d = t_pos + q_len;
+            for &posting in &ix.postings[start..end] {
+                let d = base_d - usize::from(posting.query_pos.get());
+                let prev = diag_scores[d];
+                if prev == 0 {
+                    touched.push(d as u32);
+                }
+                diag_scores[d] = prev.saturating_add(u16::from(posting.weight));
             }
         }
-        if let Some(s5) = s5_roller.push(st) {
-            let (sw, smask) = s5.word_and_mask();
-            if (ix.structural_5mer_bits[sw] & smask) != 0 {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "Rolling3Di5Mer::WINDOW is the constant 5, which fits in u16"
-                )]
-                let window_u16 = Rolling3Di5Mer::WINDOW as u16;
-                let t_start =
-                    ModelAtomIdx0::new(t_idx + 1 - window_u16).unwrap_or(ModelAtomIdx0::ZERO);
-                let bucket = s5.as_usize();
-                let start = ix.head_offsets[bucket] as usize;
-                let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
-                acc.diag_presence = DiagonalHitPresence::NonEmpty;
-                for &q_pos in &ix.positions[start..end] {
-                    let bin = DiagonalBin::from_3di_positions(t_start, q_pos);
-                    acc.diag_hist.record_hit(bin);
-                }
+
+        if touched.is_empty() {
+            return PrefilterScore::default();
+        }
+
+        let mut top_diags: [(u16, u32); TOP_DIAGONALS_FOR_UNGAPPED] =
+            [(0, 0); TOP_DIAGONALS_FOR_UNGAPPED];
+        let mut top_len = 0usize;
+        let mut peak_seed_sum = 0u16;
+
+        for &d_u32 in touched.iter() {
+            let d = d_u32 as usize;
+            let s = diag_scores[d];
+            diag_scores[d] = 0;
+            if s > peak_seed_sum {
+                peak_seed_sum = s;
             }
+            if top_len < TOP_DIAGONALS_FOR_UNGAPPED {
+                top_diags[top_len] = (s, d_u32);
+                top_len += 1;
+            } else if let Some((min_i, min_v)) = top_diags
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, x)| (x.0, core::cmp::Reverse(x.1)))
+                && s > min_v.0
+            {
+                top_diags[min_i] = (s, d_u32);
+            }
+        }
+        touched.clear();
+
+        let mut best_ungapped = 0i32;
+        for &(_, d_u32) in &top_diags[..top_len] {
+            let ungapped = eval_ungapped_kadane_diagonal(ix, target_3di, target_aa, d_u32 as usize);
+            if ungapped > best_ungapped {
+                best_ungapped = ungapped;
+            }
+        }
+
+        let best_u16 =
+            u16::try_from(best_ungapped.clamp(0, i32::from(u16::MAX))).unwrap_or(u16::MAX);
+        PrefilterScore {
+            best_diagonal_hits: best_u16,
+            exact_3mer_hits: peak_seed_sum,
         }
     }
 }
@@ -2044,5 +2352,106 @@ mod multi_scorer_tests {
                 assert_eq!(actual, (expected_accepted, expected_best));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod query_3di_scorer_tests {
+    use super::Query3DiScorer;
+    use crate::packed::{pack_3di_5bit, pack_residues_5bit};
+    use crate::types::{Residue, State3Di};
+
+    #[test]
+    fn matrix_scored_3di_joint_prefilter_recalls_remote_homolog_and_suppresses_helical_decoy() {
+        let q_3di: Vec<State3Di> = [
+            0usize, 4, 6, 7, 12, 14, 1, 3, 5, 8, 10, 13, 15, 2, 6, 12, 7, 4, 17, 16, 18, 0, 5, 11,
+        ]
+        .into_iter()
+        .map(|i| State3Di::ALL[i])
+        .collect();
+        let q_aa: Vec<Residue> = b"MKWVTFISLLFLFSSAYSRGVFRR"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+
+        // Mutated structural homolog (0 exact 5-mers, high-scoring matrix substitutions)
+        let mut homolog_3di = q_3di.clone();
+        for pos in (1..homolog_3di.len()).step_by(3) {
+            homolog_3di[pos] = match homolog_3di[pos] {
+                State3Di::S4 => State3Di::S17,
+                State3Di::S12 => State3Di::S6,
+                State3Di::S16 => State3Di::S18,
+                other => other,
+            };
+        }
+        let mut homolog_aa = q_aa.clone();
+        homolog_aa[2] = Residue::Y;
+        homolog_aa[9] = Residue::I;
+
+        let helical_decoy_3di = vec![State3Di::S17; q_3di.len()];
+        let helical_decoy_aa = vec![Residue::A; q_aa.len()];
+
+        let scorer = Query3DiScorer::new_joint(&q_3di, &q_aa);
+        let t_len = u16::try_from(q_3di.len()).expect("fits");
+        let homolog_score = scorer.score_packed_joint(
+            &pack_3di_5bit(&homolog_3di),
+            &pack_residues_5bit(&homolog_aa),
+            t_len,
+        );
+        let decoy_score = scorer.score_packed_joint(
+            &pack_3di_5bit(&helical_decoy_3di),
+            &pack_residues_5bit(&helical_decoy_aa),
+            t_len,
+        );
+        assert!(
+            homolog_score.best_diagonal_hits > decoy_score.best_diagonal_hits * 3,
+            "homolog ({homolog_score:?}) must decisively outscore helical decoy ({decoy_score:?})"
+        );
+        assert_eq!(
+            homolog_score,
+            scorer.score_unpacked_joint(&homolog_3di, Some(&homolog_aa)),
+            "packed and unpacked joint 3Di prefilter scores must be bit-identical"
+        );
+    }
+
+    #[test]
+    fn long_query_u32_csr_zero_truncation_and_strided_repeat_preservation() {
+        // 3,200-residue query (> u16::MAX / 25) with 32 repeats of a 6-state motif and a unique C-tail.
+        let mut query = Vec::with_capacity(3_200);
+        for i in 0..3_180usize {
+            query.push(State3Di::ALL[(i * 7 + (i / 17)) % 20]);
+        }
+        let c_tail: Vec<State3Di> = [
+            0usize, 1, 2, 3, 5, 7, 8, 10, 11, 13, 14, 15, 0, 1, 2, 3, 5, 7, 8, 10,
+        ]
+        .into_iter()
+        .map(|i| State3Di::ALL[i])
+        .collect();
+        query.extend_from_slice(&c_tail);
+        assert_eq!(query.len(), 3_200);
+
+        let scorer = Query3DiScorer::new(&query);
+        let Query3DiScorer::Indexed(ref ix) = scorer else {
+            panic!("3200-residue canonical 3Di query must build Indexed scorer");
+        };
+        assert!(
+            ix.postings.len() <= 8_000 * 16,
+            "capped CSR postings must stay bounded <= 128_000"
+        );
+        let tail_score = scorer.score_unpacked_joint(&c_tail, None);
+        assert!(
+            tail_score.best_diagonal_hits >= 200,
+            "C-terminal motif at pos 3180 must remain indexed without u16 CSR overflow: {tail_score:?}"
+        );
+
+        // Short / all-Unknown bypass invariants
+        assert!(matches!(
+            Query3DiScorer::new(&[State3Di::S0, State3Di::S1]),
+            Query3DiScorer::ShortBypass { query_len: 2 }
+        ));
+        assert!(matches!(
+            Query3DiScorer::new(&[State3Di::Unknown; 16]),
+            Query3DiScorer::ShortBypass { .. }
+        ));
     }
 }

@@ -599,10 +599,10 @@ fn differential_gotoh_dp_property_tests() {
     }
 }
 
-/// Independent textbook 2D-matrix Gotoh DP reference oracle for joint 1D+3Di alignment with
-/// four-terminus free overhangs and corner anti-bypass guards (`H[0, L_t] = H[L_q, 0] = NEG_INF`).
+/// Independent textbook 2D-matrix Gotoh Local Smith-Waterman reference oracle for joint 1D+3Di alignment
+/// (`H[i, j] >= 0`, `max_{i, j} H[i, j]`, `JointGapPenalties::for_weights(w_1d, w_3di)`).
 #[must_use]
-fn reference_joint_1d_3di_free_overhang_dp_score(
+fn reference_joint_1d_3di_local_sw_dp_score(
     query_aa: &[Residue],
     query_3di: &[State3Di],
     target_aa: &[Residue],
@@ -610,36 +610,22 @@ fn reference_joint_1d_3di_free_overhang_dp_score(
     w_1d: i32,
     w_3di: i32,
 ) -> i32 {
-    const NEG_INF: i32 = -1_000_000_000;
-
     let q_len = query_3di.len();
     let t_len = target_3di.len();
     if q_len == 0 || t_len == 0 {
         return 0;
     }
     let use_1d = w_1d != 0 && query_aa.len() >= q_len && target_aa.len() >= t_len;
-    let weight_sum = w_1d.saturating_add(w_3di).max(1);
-    let gap_open = -11 * weight_sum;
-    let gap_ext = -weight_sum;
+    let gaps = pvault_core::search::JointGapPenalties::for_weights(w_1d, w_3di);
+    let gap_first = gaps.gap_first;
+    let gap_ext = gaps.gap_extend;
 
-    let mut h = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
-    let mut e = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
-    let mut f = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
-
-    for slot in h[0].iter_mut().take(t_len) {
-        *slot = 0;
-    }
-    for row in h.iter_mut().take(q_len).skip(1) {
-        row[0] = 0;
-    }
+    let mut h = vec![vec![0i32; t_len + 1]; q_len + 1];
+    let mut e = vec![vec![0i32; t_len + 1]; q_len + 1];
+    let mut f = vec![vec![0i32; t_len + 1]; q_len + 1];
+    let mut best = 0i32;
 
     for i in 1..=q_len {
-        let is_last_q = i == q_len;
-        let (e_open, e_ext) = if is_last_q {
-            (0, 0)
-        } else {
-            (gap_open, gap_ext)
-        };
         let q_s = query_3di[i - 1].as_usize();
         let q_a = if use_1d {
             Some(query_aa[i - 1].as_usize())
@@ -647,12 +633,6 @@ fn reference_joint_1d_3di_free_overhang_dp_score(
             None
         };
         for j in 1..=t_len {
-            let is_last_t = j == t_len;
-            let (f_open, f_ext) = if is_last_t {
-                (0, 0)
-            } else {
-                (gap_open, gap_ext)
-            };
             let t_s = target_3di[j - 1].as_usize();
             let mut sub_score = i32::from(FOLDSEEK_3DI_SCORES[q_s][t_s]) * w_3di;
             if let Some(qa) = q_a {
@@ -660,13 +640,16 @@ fn reference_joint_1d_3di_free_overhang_dp_score(
             }
 
             let diag = h[i - 1][j - 1] + sub_score;
-            f[i][j] = (f[i - 1][j] + f_ext).max(h[i - 1][j] + f_open);
-            e[i][j] = (e[i][j - 1] + e_ext).max(h[i][j - 1] + e_open);
-            h[i][j] = diag.max(f[i][j]).max(e[i][j]);
+            f[i][j] = (f[i - 1][j] + gap_ext).max(h[i - 1][j] + gap_first).max(0);
+            e[i][j] = (e[i][j - 1] + gap_ext).max(h[i][j - 1] + gap_first).max(0);
+            h[i][j] = diag.max(f[i][j]).max(e[i][j]).max(0);
+            if h[i][j] > best {
+                best = h[i][j];
+            }
         }
     }
 
-    h[q_len][t_len]
+    best
 }
 
 struct JointDpOracleInput<'a> {
@@ -683,7 +666,7 @@ fn assert_joint_dp_matches_oracle(
     input: &JointDpOracleInput<'_>,
     scratch: &mut AlignerScratch,
 ) {
-    let expected = reference_joint_1d_3di_free_overhang_dp_score(
+    let expected = reference_joint_1d_3di_local_sw_dp_score(
         input.q_aa,
         input.q_3di,
         input.t_aa,

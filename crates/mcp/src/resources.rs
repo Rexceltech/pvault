@@ -652,6 +652,7 @@ fn read_sort_and_projections_schema() -> Value {
                 "len_asc / len_desc"
             ],
             "pvault_search_homologs_3di": [
+                "structural_score_desc",
                 "tm_score_desc",
                 "lddt_desc",
                 "bit_score_desc",

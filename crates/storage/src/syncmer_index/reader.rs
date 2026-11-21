@@ -2,8 +2,8 @@
 //! (`pvault_storage::syncmer_index::reader`).
 
 use super::format::{
-    PackedSyncmerScore, SYNCMER_SHORTLIST_GATE, SyncmerHitWeight, SyncmerIndexView,
-    decode_syncmer_run_header,
+    PackedSyncmerScore, SYNCMER_3DI_SHORTLIST_GATE, SYNCMER_SHORTLIST_GATE, SyncmerHitWeight,
+    SyncmerIndexView, decode_syncmer_run_header,
 };
 use crate::format::PinnedIndexView;
 use pvault_core::search::{
@@ -1360,7 +1360,7 @@ impl<'a> State3DiSyncmerQuerySpec<'a> {
             states_3di,
             centroid_len_bounds: None,
             excluded_clusters: None,
-            shortlist_gate: SYNCMER_SHORTLIST_GATE,
+            shortlist_gate: SYNCMER_3DI_SHORTLIST_GATE,
             expansion_cfg: State3DiNeighborExpansionConfig::default(),
             frequency_guard: None,
         }
@@ -1449,12 +1449,27 @@ pub fn query_syncmer_shortlist_from_scored_buckets<I: SyncmerClusterIndex + ?Siz
         min_centroid_len,
         max_centroid_len,
     };
-    Some(execute_presliced_syncmer_shortlist(
-        view,
-        &presliced,
-        &query_ctx,
-        spec.shortlist_gate,
-    ))
+    let primary =
+        execute_presliced_syncmer_shortlist(view, &presliced, &query_ctx, spec.shortlist_gate);
+    // Adaptive sparse Stage-0 fallback: when a remote-homolog 3Di query yields too few
+    // `>= 2`-hit chains on a large vault (`total_clusters > 65,536`), re-evaluate the already-
+    // presliced shard runs at `min_syncmer_hits = 1`. Because `PackedSyncmerScore` sets bit 7
+    // (`MULTI_HIT_MASK = 0x80`) on every `>= 2`-hit target, all multi-hit chains remain strictly
+    // ranked above single-hit candidates while recovering high-IDF single-syncmer remote homologs.
+    let sparse_floor = (spec.shortlist_gate / 4).clamp(1, 2_048);
+    if min_syncmer_hits >= 2 && primary.len() < sparse_floor {
+        let fallback_ctx = SyncmerShardQueryCtx {
+            min_syncmer_hits: 1,
+            ..query_ctx
+        };
+        return Some(execute_presliced_syncmer_shortlist(
+            view,
+            &presliced,
+            &fallback_ctx,
+            spec.shortlist_gate,
+        ));
+    }
+    Some(primary)
 }
 
 /// Canonical single-source Stage-0 `Syncmer3DiIndex` shortlist entrypoint combining entropy-filtered

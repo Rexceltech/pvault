@@ -51,11 +51,11 @@ fn resolve_homolog_sort(raw: Option<&str>) -> anyhow::Result<HomologSortOrder> {
 
 fn resolve_3di_sort(raw: Option<&str>) -> anyhow::Result<Structural3DiSortOrder> {
     let Some(s) = raw else {
-        return Ok(Structural3DiSortOrder::TmScoreDesc);
+        return Ok(Structural3DiSortOrder::StructuralScoreDesc);
     };
     Structural3DiSortOrder::parse_str(s).ok_or_else(|| {
         anyhow::anyhow!(
-            "Invalid sort order '{s}' for structural_3di search (expected 'tm_score_desc', 'lddt_desc', 'bit_score_desc', 'evalue_asc', 'pct_id_3di_desc', 'pct_id_1d_desc', 'len_asc', or 'len_desc')"
+            "Invalid sort order '{s}' for structural_3di search (expected 'structural_score_desc', 'tm_score_desc', 'lddt_desc', 'bit_score_desc', 'evalue_asc', 'pct_id_3di_desc', 'pct_id_1d_desc', 'len_asc', or 'len_desc')"
         )
     })
 }

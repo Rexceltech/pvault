@@ -269,12 +269,11 @@ impl SearchMode {
     }
 }
 
-/// Closed 8-variant sort order for 3Di structural homology hits (`Option<Structural3DiSortOrder>` is 1 byte).
+/// Closed 9-variant sort order for 3Di structural homology hits (`Option<Structural3DiSortOrder>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Structural3DiSortOrder {
-    #[default]
     TmScoreDesc = 1,
     LddtDesc = 2,
     BitScoreDesc = 3,
@@ -283,6 +282,8 @@ pub enum Structural3DiSortOrder {
     PctId1dDesc = 6,
     SpanLenAsc = 7,
     SpanLenDesc = 8,
+    #[default]
+    StructuralScoreDesc = 9,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<Structural3DiSortOrder>>() == 1);
@@ -292,7 +293,10 @@ impl Structural3DiSortOrder {
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "tm_score_desc" | "tm_score" | "default" | "score_desc" => Some(Self::TmScoreDesc),
+            "" | "default" | "score_desc" | "structural_score_desc" => {
+                Some(Self::StructuralScoreDesc)
+            }
+            "tm_score_desc" | "tm_score" => Some(Self::TmScoreDesc),
             "lddt_desc" | "lddt" => Some(Self::LddtDesc),
             "bit_score_desc" | "bit_score" => Some(Self::BitScoreDesc),
             "evalue_asc" | "e_value_asc" | "e_value" | "evalue" => Some(Self::EValueAsc),
@@ -309,6 +313,7 @@ impl Structural3DiSortOrder {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::StructuralScoreDesc => "structural_score_desc",
             Self::TmScoreDesc => "tm_score_desc",
             Self::LddtDesc => "lddt_desc",
             Self::BitScoreDesc => "bit_score_desc",
@@ -322,8 +327,31 @@ impl Structural3DiSortOrder {
 
     /// Sorts a slice of [`P3dStructuralSearchHitDto`] in place using deterministic tie-breaking.
     pub fn sort_hits(self, hits: &mut [P3dStructuralSearchHitDto]) {
+        if self == Self::StructuralScoreDesc {
+            hits.sort_unstable_by(|a, b| {
+                let ka = pvault_core::search::Structural3DiRankKey::from_metrics(
+                    a.bit_score,
+                    a.e_value,
+                    a.tm_score,
+                    a.lddt,
+                    a.alignment_score,
+                    a.chain_id,
+                );
+                let kb = pvault_core::search::Structural3DiRankKey::from_metrics(
+                    b.bit_score,
+                    b.e_value,
+                    b.tm_score,
+                    b.lddt,
+                    b.alignment_score,
+                    b.chain_id,
+                );
+                ka.cmp_best_first(kb)
+            });
+            return;
+        }
         hits.sort_unstable_by(|a, b| {
             let primary = match self {
+                Self::StructuralScoreDesc => unreachable!("handled above"),
                 Self::TmScoreDesc => b.tm_score.total_cmp(&a.tm_score),
                 Self::LddtDesc => b.lddt.unwrap_or(0.0).total_cmp(&a.lddt.unwrap_or(0.0)),
                 Self::BitScoreDesc => b.bit_score.total_cmp(&a.bit_score),

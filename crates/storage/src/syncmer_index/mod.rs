@@ -19,8 +19,9 @@ mod reader;
 
 pub use builder::SyncmerIndexSink;
 pub use format::{
-    PackedSyncmerScore, SYNCMER_SHORTLIST_GATE, SyncmerHitWeight, SyncmerIndexView,
-    decode_syncmer_run_header, encode_syncmer_run_header, syncmer_run_header_words,
+    PackedSyncmerScore, SYNCMER_3DI_SHORTLIST_GATE, SYNCMER_SHORTLIST_GATE, SyncmerHitWeight,
+    SyncmerIndexView, decode_syncmer_run_header, encode_syncmer_run_header,
+    syncmer_run_header_words,
 };
 pub use reader::{
     PROSITE_SYNCMER_BAILOUT_MIN_CLUSTERS, PROSITE_SYNCMER_MULTI_ANCHOR_MIN_BUCKET_DIVISOR,

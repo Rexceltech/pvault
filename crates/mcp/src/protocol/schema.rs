@@ -89,7 +89,7 @@ fn schema_search_homologs() -> Value {
                 },
                 "two_pass": { "type": "boolean", "description": "Two-pass search." },
                 "limit": { "type": "integer", "description": "Max hits (1..=32)." },
-                "sort": { "type": "string", "description": "1D: score_desc, pct_id_desc, cov_desc, members_desc; 3Di: tm_score_desc, lddt_desc, bit_score_desc, evalue_asc." },
+                "sort": { "type": "string", "description": "1D: score_desc, pct_id_desc, cov_desc, members_desc; 3Di: structural_score_desc, tm_score_desc, lddt_desc, bit_score_desc, evalue_asc." },
                 "include": { "type": "array", "description": "'sequence', 'description'." },
                 "output_path": { "type": "string", "description": "Export (.tsv, .jsonl, .fasta)." }
             }

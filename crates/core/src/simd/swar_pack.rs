@@ -170,6 +170,8 @@ pub const fn decode_8_residues_swar(w: u64) -> Option<[Residue; 8]> {
 
 const _: () = assert!(core::mem::size_of::<Residue>() == core::mem::size_of::<u8>());
 const _: () = assert!(core::mem::align_of::<Residue>() == core::mem::align_of::<u8>());
+const _: () = assert!(core::mem::size_of::<State3Di>() == core::mem::size_of::<u8>());
+const _: () = assert!(core::mem::align_of::<State3Di>() == core::mem::align_of::<u8>());
 
 /// Zero-copy view of a `&[Residue]` slice as its underlying `#[repr(u8)]` discriminant bytes (`0..=25`).
 #[inline]
@@ -177,6 +179,16 @@ const _: () = assert!(core::mem::align_of::<Residue>() == core::mem::align_of::<
 pub const fn residue_slice_as_u8(slice: &[Residue]) -> &[u8] {
     // SAFETY: `Residue` is `#[repr(u8)]` with size 1 and alignment 1 (enforced by compile-time assertions above),
     // and every `Residue` value is an initialized `u8` in `0..=25`. Reinterpreting `&[Residue]`
+    // of length `slice.len()` as `&[u8]` of the same length and lifetime is sound.
+    unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len()) }
+}
+
+/// Zero-copy view of a `&[State3Di]` slice as its underlying `#[repr(u8)]` discriminant bytes (`0..=20`).
+#[inline]
+#[must_use]
+pub const fn state3di_slice_as_u8(slice: &[State3Di]) -> &[u8] {
+    // SAFETY: `State3Di` is `#[repr(u8)]` with size 1 and alignment 1 (enforced by compile-time assertions above),
+    // and every `State3Di` value is an initialized `u8` in `0..=20`. Reinterpreting `&[State3Di]`
     // of length `slice.len()` as `&[u8]` of the same length and lifetime is sound.
     unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len()) }
 }
