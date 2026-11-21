@@ -11,20 +11,8 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
         &["vault", "query", "mode", "limit", "include", "output_path"],
     ),
     (
-        "pvault_filter_metadata",
-        &[
-            "vault",
-            "where",
-            "query",
-            "offset",
-            "limit",
-            "sort",
-            "float_precision",
-            "prosite_scan_mode",
-            "include",
-            "output_path",
-            "explain",
-        ],
+        "pvault_query",
+        &["query", "explain", "histograms", "output_path"],
     ),
     (
         "pvault_search_homologs",
@@ -37,8 +25,6 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "min_pct_id_3di",
             "min_cov",
             "max_e_value",
-            "min_plddt",
-            "max_b_factor",
             "dedup_by_protein",
             "comp_bias",
             "scoring_mode",
@@ -73,7 +59,6 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "accession",
             "residue_pairs",
             "constellation",
-            "where",
             "export_pdb",
             "output_pdb_path",
             "state_idx",
@@ -87,8 +72,6 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "fasta_query",
             "output_path",
             "max_sequences",
-            "min_pct_id",
-            "min_cov",
             "where",
             "col_start",
             "col_count",
@@ -127,8 +110,10 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
     let payload = list_tools_payload();
     let serialized_len = serde_json::to_string(&payload).map_or(0, |s| s.len());
     assert!(
-        serialized_len > 0 && serialized_len + 64 < MAX_MCP_TOOLS_LIST_BYTES,
-        "tools/list serialized length ({serialized_len}) must fit comfortably inside MAX_MCP_TOOLS_LIST_BYTES ({MAX_MCP_TOOLS_LIST_BYTES})"
+        serialized_len > 0
+            && serialized_len < 8_192
+            && serialized_len + 64 < MAX_MCP_TOOLS_LIST_BYTES,
+        "tools/list serialized length ({serialized_len}) must fit comfortably inside 8,192 B and MAX_MCP_TOOLS_LIST_BYTES ({MAX_MCP_TOOLS_LIST_BYTES})"
     );
 
     let Some(tools) = payload["tools"].as_array() else {
@@ -146,10 +131,12 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
         let Some(props) = tool["inputSchema"]["properties"].as_object() else {
             panic!("Missing inputSchema.properties on {tool_name}");
         };
-        assert!(
-            props.contains_key("vault"),
-            "Tool {tool_name} must expose 'vault' in inputSchema.properties"
-        );
+        if *tool_name != "pvault_query" {
+            assert!(
+                props.contains_key("vault"),
+                "Tool {tool_name} must expose 'vault' in inputSchema.properties"
+            );
+        }
         let actual_set: BTreeSet<&str> = props.keys().map(String::as_str).collect();
         let expected_set: BTreeSet<&str> = expected_keys.iter().copied().collect();
         assert_eq!(
@@ -276,41 +263,43 @@ fn test_compact_vault_overview_with_all_8_structure_sources_respects_inv_5_1() {
 }
 
 #[test]
-fn test_filter_projection_mask_to_record_projection_invariants() {
-    use crate::protocol::{FilterIncludeField, FilterProjectionMask};
+fn test_query_statement_projection_skip_description_and_exact_precision_invariants() {
     use pvault_query::dsl::{
-        FilterBiophysicsMode, FilterDescriptionPolicy, FilterFloatPrecision, FilterRecordProjection,
+        FilterBiophysicsMode, FilterDescriptionPolicy, FilterFloatPrecision,
+        FilterRecordProjection, QueryStatement,
     };
 
-    let acc_only = FilterProjectionMask::from_slice(&[]);
-    assert_eq!(
-        acc_only.to_record_projection(FilterFloatPrecision::Quantized),
-        FilterRecordProjection::HOT_INDEX_ONLY
-    );
+    let hot_stmt = QueryStatement::parse("FROM default SELECT accession, len, gravy").unwrap();
+    assert_eq!(hot_stmt.projection, FilterRecordProjection::HOT_INDEX_ONLY);
 
-    let acc_and_biophys = FilterProjectionMask::from_slice(&[FilterIncludeField::Biophysics]);
+    let desc_stmt = QueryStatement::parse(
+        "FROM default WHERE len >= 10 PRECISION EXACT SELECT accession, description, gravy",
+    )
+    .unwrap();
+    assert_eq!(desc_stmt.float_precision, Some(FilterFloatPrecision::Exact));
     assert_eq!(
-        acc_and_biophys.to_record_projection(FilterFloatPrecision::Quantized),
-        FilterRecordProjection::HOT_INDEX_ONLY
-    );
-    assert_eq!(
-        acc_and_biophys.to_record_projection(FilterFloatPrecision::Exact),
-        FilterRecordProjection::new(
-            FilterDescriptionPolicy::SkipDescription,
-            FilterBiophysicsMode::ExactResidueDecode,
-        )
-    );
-
-    let with_desc = FilterProjectionMask::from_slice(&[
-        FilterIncludeField::Description,
-        FilterIncludeField::Biophysics,
-    ]);
-    assert_eq!(
-        with_desc.to_record_projection(FilterFloatPrecision::Quantized),
+        desc_stmt.projection,
         FilterRecordProjection::new(
             FilterDescriptionPolicy::IncludeDescription,
             FilterBiophysicsMode::SoaQuantizedFast,
         )
+    );
+
+    let cluster_hot = QueryStatement::parse(
+        "FROM default GROUP BY cluster SELECT cluster_id, centroid_accession",
+    )
+    .unwrap();
+    assert_eq!(
+        cluster_hot.projection.description,
+        FilterDescriptionPolicy::SkipDescription
+    );
+    let cluster_desc = QueryStatement::parse(
+        "FROM default GROUP BY cluster SELECT cluster_id, centroid_description",
+    )
+    .unwrap();
+    assert_eq!(
+        cluster_desc.projection.description,
+        FilterDescriptionPolicy::IncludeDescription
     );
 }
 
@@ -695,8 +684,8 @@ fn test_evaluate_construct_de_novo_and_where_handle_parity() -> anyhow::Result<(
     );
 
     let h_fam_a = mcp.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "where": "family = 'PF91001'" }),
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE family = 'PF91001'" }),
     )?;
     let hid_a = h_fam_a["handle_id"].as_str().expect("handle_id");
     let ep_val = mcp.call_tool(
@@ -714,7 +703,7 @@ fn test_evaluate_construct_de_novo_and_where_handle_parity() -> anyhow::Result<(
             .is_some_and(|c| c <= 4)
     );
 
-    let h_all = mcp.call_tool("pvault_filter_metadata", &json!({}))?;
+    let h_all = mcp.call_tool("pvault_query", &json!({ "query": "FROM default" }))?;
     let hid_all = h_all["handle_id"].as_str().expect("handle_id all");
     let multi_err = mcp
         .call_tool(
@@ -756,10 +745,10 @@ fn test_evaluate_construct_de_novo_and_where_handle_parity() -> anyhow::Result<(
         .collect::<Vec<_>>()
         .join(" OR ");
     let explain_val = mcp.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "where": huge_or, "explain": true }),
+        "pvault_query",
+        &json!({ "query": format!("FROM default WHERE {huge_or}"), "explain": true }),
     )?;
-    assert!(explain_val.get("top_level_strategy").is_some());
+    assert!(explain_val["plan"].get("top_level_strategy").is_some());
     let explain_frame = crate::compaction::fit_tool_call_response(json!(100), explain_val)?;
     assert!(
         explain_frame.len() < MAX_MCP_RESPONSE_BYTES,
@@ -1082,29 +1071,38 @@ fn test_mcp_prosite_scan_mode_strict_centroid_fast_and_select_projection() -> an
     let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&path)?)?);
     let mut mcp = McpServer::with_shared(reader);
 
-    // Default mode (omitted) is exact DeepClusterMembers -> both centroid and member match.
+    // Default mode is exact DeepClusterMembers -> both centroid and member match.
     let default_deep = mcp.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "where": "motif = 'H-R-D-L-K-x-x-N'", "limit": 5 }),
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE motif = 'H-R-D-L-K-x-x-N' LIMIT 5" }),
     )?;
     assert_eq!(default_deep["matched_seq_count"].as_u64(), Some(2));
     assert_eq!(default_deep["float_precision"].as_str(), Some("quantized"));
 
-    // Explicit centroid_fast strictly returns centroid matches only (1, NOT expanded to 2!).
+    // Explicit `is_centroid = true` replaces retired `prosite_scan_mode: "centroid_fast"` (1 match, not 2!).
     let cfast = mcp.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "where": "motif = 'H-R-D-L-K-x-x-N'",
-            "prosite_scan_mode": "centroid_fast",
-            "limit": 5
+            "query": "FROM default WHERE is_centroid = true AND motif = 'H-R-D-L-K-x-x-N' LIMIT 5"
         }),
     )?;
     assert_eq!(cfast["matched_seq_count"].as_u64(), Some(1));
-    assert_eq!(cfast["prosite_scan_mode"].as_str(), Some("centroid_fast"));
+
+    // Legacy `prosite_scan_mode` key is rejected via #[serde(deny_unknown_fields)]
+    assert!(
+        mcp.call_tool(
+            "pvault_query",
+            &json!({
+                "query": "FROM default WHERE motif = 'H-R-D-L-K-x-x-N'",
+                "prosite_scan_mode": "centroid_fast"
+            }),
+        )
+        .is_err()
+    );
 
     // True SELECT projection + PRECISION EXACT via `query`.
     let proj = mcp.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
             "query": "FROM default WHERE len >= 10 ORDER BY len_desc LIMIT 2 PRECISION EXACT SELECT accession, len, gravy"
         }),
@@ -1125,8 +1123,7 @@ fn test_mcp_prosite_scan_mode_strict_centroid_fast_and_select_projection() -> an
 }
 
 #[test]
-fn test_federated_motif_exact_evaluation_and_prosite_scan_mode_honors_sort_offset_export()
--> anyhow::Result<()> {
+fn test_federated_motif_exact_evaluation_and_group_by_cluster_export() -> anyhow::Result<()> {
     use crate::McpServer;
     use pvault_core::types::TopologyMode;
     use pvault_query::service::VaultService;
@@ -1157,15 +1154,11 @@ fn test_federated_motif_exact_evaluation_and_prosite_scan_mode_honors_sort_offse
         .with_named_vault("sprot", VaultService::new(Arc::clone(&r2)))
         .with_named_vault("pfam_a", VaultService::new(Arc::clone(&r1)));
 
-    // 1. Federated family + motif with prosite_scan_mode=None returns exact member hits (NOT 0!)
+    // 1. Federated family + motif via UNION returns exact member hits (NOT 0!)
     let fed = mcp.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "vault": "sprot,pfam_a",
-            "where": "family = 'PF00069' AND motif = 'H-R-D-L-K-x-x-N'",
-            "sort": "len_desc",
-            "offset": 1,
-            "limit": 1
+            "query": "FROM sprot UNION pfam_a WHERE family = 'PF00069' AND motif = 'H-R-D-L-K-x-x-N' ORDER BY len_desc LIMIT 1 OFFSET 1"
         }),
     )?;
     assert_eq!(fed["matched_seq_count"].as_u64(), Some(2));
@@ -1177,38 +1170,35 @@ fn test_federated_motif_exact_evaluation_and_prosite_scan_mode_honors_sort_offse
         Some("MEM_SHORT/1-12")
     );
 
-    // 2. Federated output_path export works cleanly
+    // 2. Federated output_path export with SELECT projection works cleanly
     let exp_path = tmp.path().join("fed_motif.tsv");
     let fed_exp = mcp.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "vault": "sprot,pfam_a",
-            "where": "family = 'PF00069' AND motif = 'H-R-D-L-K-x-x-N'",
+            "query": "FROM sprot UNION pfam_a WHERE family = 'PF00069' AND motif = 'H-R-D-L-K-x-x-N' SELECT accession, len",
             "output_path": exp_path.to_str().unwrap()
         }),
     )?;
     assert_eq!(fed_exp["exported_rows"].as_u64(), Some(2));
+    assert!(fed_exp["handle_id"].is_null());
     assert!(exp_path.is_file());
+    let exp_text = std::fs::read_to_string(&exp_path)?;
+    assert_eq!(exp_text.lines().next(), Some("accession\tlen"));
 
-    // 3. Explicit single-vault prosite_scan_mode='deep' honors sort + offset + matched_cluster_count
-    let single_deep = mcp.call_tool(
-        "pvault_filter_metadata",
+    // 3. Single-vault GROUP BY cluster mints handle, supports paging, and exports FASTA/TSV
+    let grp = mcp.call_tool(
+        "pvault_query",
         &json!({
-            "vault": "pfam_a",
-            "where": "(motif = 'H-R-D-L-K-x-x-N' AND len >= 10) AND len <= 30",
-            "prosite_scan_mode": "deep",
-            "sort": "len_desc",
-            "offset": 1,
-            "limit": 1
+            "query": "FROM pfam_a WHERE (motif = 'H-R-D-L-K-x-x-N' AND len >= 10) AND len <= 30 GROUP BY cluster ORDER BY matched_members DESC LIMIT 5",
+            "histograms": true
         }),
     )?;
-    assert_eq!(single_deep["matched_seq_count"].as_u64(), Some(2));
-    assert_eq!(single_deep["matched_cluster_count"].as_u64(), Some(1));
-    assert_eq!(single_deep["prosite_scan_mode"].as_str(), Some("deep"));
-    assert_eq!(
-        single_deep["records"][0]["accession"].as_str(),
-        Some("MEM_SHORT/1-12")
-    );
+    assert_eq!(grp["kind"].as_str(), Some("clusters"));
+    assert!(grp["handle_id"].as_str().is_some());
+    assert_eq!(grp["matched_seq_count"].as_u64(), Some(2));
+    assert_eq!(grp["matched_cluster_count"].as_u64(), Some(1));
+    assert_eq!(grp["clusters"][0]["matched_member_count"].as_u64(), Some(2));
+    assert!(grp["length_bucket_histogram"].is_array());
     Ok(())
 }
 
@@ -1252,8 +1242,8 @@ fn test_mcp_bare_handle_tier_mask_isolation_and_search_homologs_handle_routing()
 
     // 1. Mint handle on full pfam_a (2 seqs), then pass bare @handle to virtual tier pfam_a_seed (1 seq)
     let full_res = mcp.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "vault": "pfam_a", "where": "len >= 10" }),
+        "pvault_query",
+        &json!({ "query": "FROM pfam_a WHERE len >= 10" }),
     )?;
     assert_eq!(full_res["matched_seq_count"].as_u64(), Some(2));
     let full_hid = full_res["handle_id"]
@@ -1262,8 +1252,8 @@ fn test_mcp_bare_handle_tier_mask_isolation_and_search_homologs_handle_routing()
         .to_owned();
 
     let seed_res = mcp.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "vault": "pfam_a_seed", "where": format!("@{full_hid}") }),
+        "pvault_query",
+        &json!({ "query": format!("FROM pfam_a_seed WHERE @{full_hid}") }),
     )?;
     assert_eq!(
         seed_res["matched_seq_count"].as_u64(),
@@ -1283,8 +1273,8 @@ fn test_mcp_bare_handle_tier_mask_isolation_and_search_homologs_handle_routing()
         .expect("lookup handle_id")
         .to_owned();
     let re_full = mcp.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "vault": "pfam_a", "where": format!("@{lk_hid}") }),
+        "pvault_query",
+        &json!({ "query": format!("FROM pfam_a WHERE @{lk_hid}") }),
     )?;
     assert_eq!(re_full["vault"].as_str(), Some("pfam_a"));
     assert_ne!(re_full["handle_id"].as_str(), Some(lk_hid.as_str()));
@@ -1373,24 +1363,28 @@ fn test_mcp_query_statement_vaults_structures_conflicts_and_export() -> anyhow::
         .with_structure_vault(Arc::clone(&p3d))
         .with_named_vault("sprot", svc);
 
-    // 1. Conflict rejections: query + where, vault + query, @h_xxxx on FROM structures
+    // 1. Retired tool & legacy-field rejections + @h_xxxx on FROM structures
+    assert!(
+        mcp.call_tool("pvault_filter_metadata", &json!({ "query": "FROM sprot" }))
+            .is_err()
+    );
     assert!(
         mcp.call_tool(
-            "pvault_filter_metadata",
+            "pvault_query",
             &json!({ "query": "FROM sprot", "where": "len >= 5" })
         )
         .is_err()
     );
     assert!(
         mcp.call_tool(
-            "pvault_filter_metadata",
+            "pvault_query",
             &json!({ "vault": "sprot", "query": "FROM structures" })
         )
         .is_err()
     );
     assert!(
         mcp.call_tool(
-            "pvault_filter_metadata",
+            "pvault_query",
             &json!({ "query": "FROM structures WHERE @h_0001" })
         )
         .is_err()
@@ -1398,7 +1392,7 @@ fn test_mcp_query_statement_vaults_structures_conflicts_and_export() -> anyhow::
 
     // 2. Single-vault FROM <vault> mints handle & emits unified kind="vaults" envelope
     let q_v = mcp.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({ "query": "FROM sprot WHERE len >= 10 ORDER BY len_desc LIMIT 5 SELECT accession, len" }),
     )?;
     assert_eq!(q_v["kind"].as_str(), Some("vaults"));
@@ -1406,28 +1400,34 @@ fn test_mcp_query_statement_vaults_structures_conflicts_and_export() -> anyhow::
     assert!(q_v["handle_id"].as_str().is_some());
     assert_eq!(q_v["matched_seq_count"].as_u64(), Some(1));
 
-    // 3. FROM structures via `where` auto-detect + explain + output_path export
+    // 3. FROM structures + explain + output_path export (and explain+output_path writes zero files!)
     let q_s = mcp.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "where": "FROM structures WHERE source = 'wwpdb' ORDER BY resolution_asc LIMIT 4" }),
+        "pvault_query",
+        &json!({ "query": "FROM structures WHERE source = 'wwpdb' ORDER BY resolution_asc LIMIT 4" }),
     )?;
     assert_eq!(q_s["kind"].as_str(), Some("structures"));
     assert_eq!(q_s["matched_chain_count"].as_u64(), Some(1));
     assert_eq!(q_s["chains"][0]["accession"].as_str(), Some("1ABC_A"));
 
+    let unused_path = tmp.path().join("explain_never_written.tsv");
     let q_exp = mcp.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "query": "FROM structures WHERE plddt >= 80", "explain": true }),
+        "pvault_query",
+        &json!({
+            "query": "FROM structures WHERE plddt >= 80",
+            "explain": true,
+            "output_path": unused_path.to_str().unwrap()
+        }),
     )?;
     assert_eq!(q_exp["kind"].as_str(), Some("explain"));
     assert_eq!(
         q_exp["plan"]["top_level_strategy"].as_str(),
         Some("p3d_chain_universe")
     );
+    assert!(!unused_path.exists());
 
     let out_tsv = tmp.path().join("chains.tsv");
     let q_file = mcp.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({ "query": "FROM structures LIMIT 5", "output_path": out_tsv.to_str().unwrap() }),
     )?;
     assert_eq!(q_file["exported_rows"].as_u64(), Some(1));
@@ -1503,8 +1503,8 @@ fn test_mcp_evaluate_construct_omitted_vault_single_pass_default_routing_and_esc
 
     // 4. Omitted vault with `where: "@handle"` still smart-routes to the handle's vault (`pfam_a`).
     let filt = mcp.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "vault": "pfam_a", "where": "len >= 10" }),
+        "pvault_query",
+        &json!({ "query": "FROM pfam_a WHERE len >= 10" }),
     )?;
     let hid = filt["handle_id"].as_str().expect("handle_id");
     let where_res = mcp.call_tool(

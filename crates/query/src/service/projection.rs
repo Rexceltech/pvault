@@ -6,7 +6,7 @@
 //! clauses emit strictly the requested columns with consistent canonical field names across all
 //! 4 surfaces without requiring `serde_json` inside `pvault-query`.
 
-use crate::dsl::{FilteredSeqRecordDto, SelectColumn};
+use crate::dsl::{FilteredClusterRecordDto, FilteredSeqRecordDto, SelectColumn};
 use crate::service::QueryStructureChainDto;
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use serde::Serialize;
@@ -344,6 +344,84 @@ pub fn format_projected_structure_tsv_cell(
         SelectColumn::Source => sanitize_tsv_cell(&chain.source),
         SelectColumn::License => sanitize_tsv_cell(&chain.license),
         SelectColumn::Cofactor => chain.cofactors.join(","),
+        _ => String::new(),
+    }
+}
+
+/// Zero-allocation `serde::Serialize` view of a [`FilteredClusterRecordDto`] containing strictly `cols`.
+#[derive(Copy, Clone, Debug)]
+pub struct ProjectedClusterRecord<'a> {
+    pub record: &'a FilteredClusterRecordDto,
+    pub cols: &'a [SelectColumn],
+}
+
+impl Serialize for ProjectedClusterRecord<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.cols.len()))?;
+        let rec = self.record;
+        for &col in self.cols {
+            let key = col.as_str();
+            match col {
+                SelectColumn::Vault => map.serialize_entry(key, &rec.vault)?,
+                SelectColumn::ClusterId => map.serialize_entry(key, &rec.cluster_id)?,
+                SelectColumn::FamilyId => map.serialize_entry(key, &rec.family_id)?,
+                SelectColumn::Family => map.serialize_entry(key, &rec.family_name)?,
+                SelectColumn::CentroidSeqId => map.serialize_entry(key, &rec.centroid_seq_id)?,
+                SelectColumn::CentroidAccession => {
+                    map.serialize_entry(key, &rec.centroid_accession)?;
+                }
+                SelectColumn::CentroidDescription => {
+                    map.serialize_entry(key, &rec.centroid_description)?;
+                }
+                SelectColumn::CentroidLen => map.serialize_entry(key, &rec.centroid_len)?,
+                SelectColumn::MemberCount => map.serialize_entry(key, &rec.member_count)?,
+                SelectColumn::MatchedMemberCount => {
+                    map.serialize_entry(key, &rec.matched_member_count)?;
+                }
+                SelectColumn::Has3d => map.serialize_entry(key, &rec.has_3d)?,
+                _ => map.serialize_entry(key, &None::<()>)?,
+            }
+        }
+        map.end()
+    }
+}
+
+/// Builds a `Vec<ProjectedClusterRecord>` slice view ready for direct `serde_json` serialization.
+#[must_use]
+pub fn project_cluster_records<'a>(
+    records: &'a [FilteredClusterRecordDto],
+    cols: &'a [SelectColumn],
+) -> Vec<ProjectedClusterRecord<'a>> {
+    records
+        .iter()
+        .map(|record| ProjectedClusterRecord { record, cols })
+        .collect()
+}
+
+/// Formats a single [`FilteredClusterRecordDto`] cell for projected TSV output.
+#[must_use]
+pub fn format_projected_cluster_tsv_cell(
+    rec: &FilteredClusterRecordDto,
+    col: SelectColumn,
+) -> String {
+    match col {
+        SelectColumn::Vault => rec
+            .vault
+            .as_deref()
+            .map_or_else(String::new, sanitize_tsv_cell),
+        SelectColumn::ClusterId => rec.cluster_id.to_string(),
+        SelectColumn::FamilyId => rec.family_id.map_or_else(String::new, |f| f.to_string()),
+        SelectColumn::Family => rec
+            .family_name
+            .as_deref()
+            .map_or_else(String::new, sanitize_tsv_cell),
+        SelectColumn::CentroidSeqId => rec.centroid_seq_id.to_string(),
+        SelectColumn::CentroidAccession => sanitize_tsv_cell(&rec.centroid_accession),
+        SelectColumn::CentroidDescription => sanitize_tsv_cell(&rec.centroid_description),
+        SelectColumn::CentroidLen => rec.centroid_len.to_string(),
+        SelectColumn::MemberCount => rec.member_count.to_string(),
+        SelectColumn::MatchedMemberCount => rec.matched_member_count.to_string(),
+        SelectColumn::Has3d => rec.has_3d.to_string(),
         _ => String::new(),
     }
 }

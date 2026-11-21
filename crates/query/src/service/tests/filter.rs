@@ -1988,3 +1988,209 @@ fn test_biolip2_artifact_purity_across_where_cofactor_dsl_and_3d_geometry() -> a
     assert!(gol_ens.cofactor_contact_positions.is_empty());
     Ok(())
 }
+
+fn build_cluster_group_by_test_catalog() -> anyhow::Result<(
+    tempfile::TempDir,
+    VaultService<LocalMmapStorage>,
+    crate::service::VaultCatalog<LocalMmapStorage>,
+)> {
+    use std::fmt::Write as _;
+
+    let tmp = tempfile::tempdir()?;
+    let mut sto_a = String::new();
+    for i in 0..520usize {
+        let _ = writeln!(sto_a, "# STOCKHOLM 1.0");
+        let _ = writeln!(sto_a, "#=GF ID FamA_{i}");
+        let _ = writeln!(sto_a, "#=GF AC PF{:05}.1", i + 1);
+        let _ = writeln!(
+            sto_a,
+            "#=GS A{i}/1-12 DE Cluster {i} desc Tax=Homo sapiens TaxID=9606"
+        );
+        let _ = writeln!(sto_a, "A{i}/1-12 ACDEFGHIKLMN");
+        if i == 0 {
+            let _ = writeln!(
+                sto_a,
+                "#=GS A0B/1-12 DE Second member Tax=Homo sapiens TaxID=9606"
+            );
+            let _ = writeln!(sto_a, "A0B/1-12 ACDEFGHIKLMM");
+        }
+        let _ = writeln!(sto_a, "//");
+    }
+    let path_a = tmp.path().join("va.pvault");
+    let mut wa = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_a.as_bytes()), |c| wa.add_cluster(c))?;
+    wa.finish(&path_a)?;
+
+    let sto_b = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamB\n",
+        "#=GF AC PF09999.1\n",
+        "#=GS B1/1-20 DE Beta one Tax=Homo sapiens TaxID=9606\n",
+        "#=GS B2/1-20 DE Beta two Tax=Homo sapiens TaxID=9606\n",
+        "#=GS B3/1-20 DE Beta three Tax=Homo sapiens TaxID=9606\n",
+        "B1/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "B2/1-20 ACDEFGHIKLMNPQRSTVWF\n",
+        "B3/1-20 ACDEFGHIKLMNPQRSTVWL\n",
+        "//\n"
+    );
+    let path_b = tmp.path().join("vb.pvault");
+    let mut wb = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_b.as_bytes()), |c| wb.add_cluster(c))?;
+    wb.finish(&path_b)?;
+
+    let svc_a = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &path_a,
+    )?)?));
+    let svc_b = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &path_b,
+    )?)?));
+    let mut catalog = crate::service::VaultCatalog::new("va", svc_a.clone());
+    catalog.insert_named_vault("va", svc_a.clone());
+    catalog.insert_named_vault("vb", svc_b);
+    Ok((tmp, svc_a, catalog))
+}
+
+#[test]
+fn test_query_statement_group_by_cluster_exec_and_projection() -> anyhow::Result<()> {
+    use crate::dsl::FilterHistogramPolicy;
+    use crate::service::{
+        QueryStatementExecOptions, QueryStatementOutcome, format_projected_cluster_tsv_cell,
+        project_cluster_records,
+    };
+
+    let (_tmp, _svc_a, catalog) = build_cluster_group_by_test_catalog()?;
+
+    let out = catalog.execute_query_statement(
+        "FROM va UNION vb WHERE tax_id = 9606 GROUP BY cluster ORDER BY matched_members DESC LIMIT 3 SELECT vault, cluster_id, centroid_accession, matched_member_count",
+        QueryStatementExecOptions::default(),
+    )?;
+    let QueryStatementOutcome::Clusters(rep) = out else {
+        panic!("expected Clusters outcome");
+    };
+    assert!(!rep.histograms_included && rep.summary.top_tax_ids.is_empty());
+    assert_eq!(
+        (rep.summary.matched_cluster_count, rep.clusters.len()),
+        (521, 3)
+    );
+    assert_eq!(
+        (
+            rep.clusters[0].vault.as_deref(),
+            rep.clusters[0].matched_member_count
+        ),
+        (Some("vb"), 3)
+    );
+    assert!(rep.clusters[0].centroid_description.is_empty());
+    assert_eq!(
+        (
+            rep.clusters[1].vault.as_deref(),
+            rep.clusters[1].matched_member_count
+        ),
+        (Some("va"), 2)
+    );
+    assert_eq!(
+        project_cluster_records(
+            &rep.clusters[..1],
+            &[
+                crate::dsl::SelectColumn::ClusterId,
+                crate::dsl::SelectColumn::CentroidAccession,
+                crate::dsl::SelectColumn::MatchedMemberCount,
+            ],
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        format_projected_cluster_tsv_cell(
+            &rep.clusters[0],
+            crate::dsl::SelectColumn::MatchedMemberCount
+        ),
+        "3"
+    );
+
+    let QueryStatementOutcome::Clusters(rep_hist) = catalog.execute_query_statement(
+        "FROM va WHERE tax_id = 9606 GROUP BY cluster LIMIT 2",
+        QueryStatementExecOptions {
+            histograms: FilterHistogramPolicy::IncludeHistograms,
+            ..Default::default()
+        },
+    )?
+    else {
+        panic!("expected Clusters outcome");
+    };
+    assert!(rep_hist.histograms_included && !rep_hist.summary.top_tax_ids.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_query_statement_group_by_cluster_export_streaming_and_explain() -> anyhow::Result<()> {
+    use crate::dsl::{ExplainExecutionMode, FilterDescriptionPolicy};
+    use crate::service::{
+        ClusterPageMaterializeOpts, FederatedClusterFilterPageRequest, QueryStatementExecOptions,
+        QueryStatementOutcome,
+    };
+
+    let (_tmp, svc_a, catalog) = build_cluster_group_by_test_catalog()?;
+
+    let bm_a = svc_a.evaluate_filter_expr(&FilterExpr::parse("tax_id = 9606")?)?;
+    let (exported_520, _) = svc_a.materialize_filtered_cluster_page_with_opts(
+        &bm_a,
+        ClusterPageMaterializeOpts::bounded_export(
+            0,
+            600,
+            5_000,
+            FilterClusterSortOrder::ClusterIdAsc,
+            FilterDescriptionPolicy::SkipDescription,
+        ),
+    );
+    assert_eq!(exported_520.len(), 520);
+    assert!(
+        exported_520
+            .iter()
+            .all(|c| c.centroid_description.is_empty())
+    );
+
+    let group = catalog.resolve_query_vault_targets(&["va".to_owned(), "vb".to_owned()])?;
+    let fed_export = group.materialize_filtered_cluster_page(
+        &MetadataFilterSpec::parse_where(Some("tax_id = 9606"))?,
+        FederatedClusterFilterPageRequest::new_bounded_export(
+            0,
+            600,
+            5_000,
+            FilterClusterSortOrder::MatchedMembersDesc,
+            FilterDescriptionPolicy::SkipDescription,
+        ),
+    )?;
+    assert_eq!(
+        (fed_export.len(), fed_export[0].matched_member_count),
+        (521, 3)
+    );
+
+    let mut streamed_total = 0usize;
+    svc_a.for_each_matched_cluster_chunk(
+        &bm_a,
+        10,
+        100,
+        FilterDescriptionPolicy::SkipDescription,
+        |chunk| {
+            streamed_total += chunk.len();
+            Ok(())
+        },
+    )?;
+    assert_eq!(streamed_total, 510);
+
+    let QueryStatementOutcome::Explain { plan, .. } = catalog.execute_query_statement(
+        "FROM va UNION vb WHERE len >= 10 GROUP BY cluster ORDER BY members DESC",
+        QueryStatementExecOptions {
+            explain: true,
+            explain_mode: ExplainExecutionMode::SummaryFreeExport,
+            ..Default::default()
+        },
+    )?
+    else {
+        panic!("expected Explain");
+    };
+    let sp = plan.sort_plan.as_ref().expect("cluster sort_plan");
+    assert_eq!(sp.sort_chain, "members_desc");
+    assert!(!sp.or_top_k_pushdown_eligible);
+    Ok(())
+}

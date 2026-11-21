@@ -165,12 +165,10 @@ impl FilterSortOrder {
             "pct_id_asc" | "id_pct_asc" => Some(Self::PctIdAsc),
             "cov_desc" | "cov" | "coverage_desc" => Some(Self::CovDesc),
             "cov_asc" | "coverage_asc" => Some(Self::CovAsc),
-            "cluster_size_desc" | "members_desc" | "member_count_desc" | "matched_members_desc" => {
+            "cluster_size_desc" | "members_desc" | "member_count_desc" => {
                 Some(Self::ClusterSizeDesc)
             }
-            "cluster_size_asc" | "members_asc" | "member_count_asc" | "matched_members_asc" => {
-                Some(Self::ClusterSizeAsc)
-            }
+            "cluster_size_asc" | "members_asc" | "member_count_asc" => Some(Self::ClusterSizeAsc),
             "gravy_asc" | "soluble" => Some(Self::GravyAsc),
             "gravy_desc" | "hydrophobic" => Some(Self::GravyDesc),
             "pi_asc" => Some(Self::PiAsc),
@@ -676,8 +674,12 @@ impl FilterClusterSortOrder {
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "cluster_id_asc" | "id_asc" | "seq_id_asc" | "default" => Some(Self::ClusterIdAsc),
-            "matched_members_desc" | "matched_desc" => Some(Self::MatchedMembersDesc),
-            "matched_members_asc" | "matched_asc" => Some(Self::MatchedMembersAsc),
+            "matched_members_desc" | "matched_member_count_desc" | "matched_desc" => {
+                Some(Self::MatchedMembersDesc)
+            }
+            "matched_members_asc" | "matched_member_count_asc" | "matched_asc" => {
+                Some(Self::MatchedMembersAsc)
+            }
             "members_desc" | "cluster_size_desc" | "member_count_desc" => Some(Self::MembersDesc),
             "centroid_len_desc" | "len_desc" | "seq_len_desc" | "length_desc" => {
                 Some(Self::CentroidLenDesc)

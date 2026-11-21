@@ -10,9 +10,10 @@ use super::{
     FederatedDedupMode, FilterPageRequest, FilteredClusterRecordDto, FilteredSeqRecordDto,
     HomologSearchDto, MetadataFilterSpec, MetadataFilterSummaryDto, P3dStructuralSearchHitDto,
     PrositeScanMode, PrositeSearchDto, SequenceLookupRecordDto, VaultService,
-    federated_explain_filter_metadata, federated_export_filtered_fasta,
-    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
-    federated_lookup, federated_materialize_filtered_seq_page,
+    federated_explain_filter_metadata_with_mode, federated_export_filtered_cluster_fasta,
+    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
+    federated_filter_metadata_with_summary, federated_lookup,
+    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
     federated_resolve_domain_architecture, federated_search_3di_with_resolution_siblings,
     federated_search_homologs, federated_search_prosite,
 };
@@ -348,12 +349,34 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         spec: &MetadataFilterSpec,
         raw_where: Option<&str>,
     ) -> anyhow::Result<crate::dsl::QueryExplainPlanDto> {
+        let target_mode =
+            crate::dsl::QueryExplainTargetMode::from_execution_mode(spec.page.explain_mode);
+        self.explain_filter_metadata_with_mode(spec, raw_where, target_mode)
+    }
+
+    /// Returns the read-only `EXPLAIN` query plan across this resolved vault group under an
+    /// explicit [`crate::dsl::QueryExplainTargetMode`] (`INV-EXPLAIN-ZERO-SCAN`, `INV-TRACK2-EXPLAIN-PARITY-3`).
+    pub fn explain_filter_metadata_with_mode(
+        &self,
+        spec: &MetadataFilterSpec,
+        raw_where: Option<&str>,
+        target_mode: crate::dsl::QueryExplainTargetMode,
+    ) -> anyhow::Result<crate::dsl::QueryExplainPlanDto> {
         if self.omit_single_vault_tag() {
-            return Ok(self.targets[0]
-                .1
-                .explain_filter_metadata(spec, None, raw_where));
+            return Ok(self.targets[0].1.explain_filter_metadata_with_mode(
+                spec,
+                None,
+                raw_where,
+                target_mode,
+            ));
         }
-        federated_explain_filter_metadata(&self.targets, Some(&self.target_label), spec, raw_where)
+        federated_explain_filter_metadata_with_mode(
+            &self.targets,
+            Some(&self.target_label),
+            spec,
+            raw_where,
+            target_mode,
+        )
     }
 
     /// Evaluates a 4-tier [`MetadataFilterSpec`] across all member vaults in this group and projects matching clusters.
@@ -363,17 +386,30 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         cluster_page: FederatedClusterFilterPageRequest,
     ) -> anyhow::Result<(MetadataFilterSummaryDto, Vec<FilteredClusterRecordDto>)> {
         if self.omit_single_vault_tag() {
+            let eff_limit = cluster_page.effective_limit();
+            let window = cluster_page.offset.saturating_add(u64::from(eff_limit));
+            if cluster_page.sort != crate::dsl::FilterClusterSortOrder::ClusterIdAsc
+                && eff_limit > 0
+                && window > crate::dsl::MAX_SORT_WINDOW
+            {
+                anyhow::bail!(
+                    "Cluster sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use cluster_id_asc for deep pagination",
+                    cluster_page.offset,
+                    eff_limit,
+                    window,
+                    crate::dsl::MAX_SORT_WINDOW,
+                    cluster_page.sort.as_str()
+                );
+            }
             let svc = &self.targets[0].1;
             let (bitmap, cluster_count_source) = svc
                 .evaluate_filter_expr_with_cluster_count_and_precision(
                     &spec.expr,
                     spec.float_precision(),
                 )?;
-            let (clusters, exact_cnt_opt) = svc.materialize_filtered_cluster_page_and_count(
+            let (clusters, exact_cnt_opt) = svc.materialize_filtered_cluster_page_with_opts(
                 &bitmap,
-                cluster_page.offset,
-                cluster_page.limit,
-                cluster_page.sort,
+                cluster_page.to_materialize_opts(),
             );
             let effective_source = exact_cnt_opt.map_or(
                 cluster_count_source,
@@ -385,12 +421,12 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
                 FilterPageRequest::summary_only().with_histograms(spec.page.histograms),
             )?;
             report.summary.offset = cluster_page.offset;
-            report.summary.limit = cluster_page.limit;
-            report.summary.has_more = cluster_page.limit > 0
-                && cluster_page
-                    .offset
-                    .saturating_add(u64::from(cluster_page.limit))
-                    < report.summary.matched_cluster_count;
+            report.summary.limit = eff_limit;
+            let next_end = cluster_page
+                .offset
+                .saturating_add(u64::try_from(clusters.len()).unwrap_or(0));
+            report.summary.has_more =
+                eff_limit > 0 && next_end < report.summary.matched_cluster_count;
             return Ok((report.summary, clusters));
         }
         federated_filter_clusters_with_summary(&self.targets, spec, cluster_page)
@@ -403,6 +439,49 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<u8>> {
         federated_export_filtered_fasta(&self.targets, spec, page)
+    }
+
+    /// Summary-free single-pass bounded cluster materialization across all member vaults in this group.
+    pub fn materialize_filtered_cluster_page(
+        &self,
+        spec: &MetadataFilterSpec,
+        cluster_page: FederatedClusterFilterPageRequest,
+    ) -> anyhow::Result<Vec<FilteredClusterRecordDto>> {
+        if self.omit_single_vault_tag() {
+            let eff_limit = cluster_page.effective_limit();
+            let window = cluster_page.offset.saturating_add(u64::from(eff_limit));
+            if cluster_page.sort != crate::dsl::FilterClusterSortOrder::ClusterIdAsc
+                && eff_limit > 0
+                && window > crate::dsl::MAX_SORT_WINDOW
+            {
+                anyhow::bail!(
+                    "Cluster sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use cluster_id_asc for deep pagination",
+                    cluster_page.offset,
+                    eff_limit,
+                    window,
+                    crate::dsl::MAX_SORT_WINDOW,
+                    cluster_page.sort.as_str()
+                );
+            }
+            let svc = &self.targets[0].1;
+            let bm = svc.evaluate_filter_expr_with_precision(&spec.expr, spec.float_precision())?;
+            return Ok(svc
+                .materialize_filtered_cluster_page_with_opts(
+                    &bm,
+                    cluster_page.to_materialize_opts(),
+                )
+                .0);
+        }
+        federated_materialize_filtered_cluster_page(&self.targets, spec, cluster_page)
+    }
+
+    /// Summary-free single-pass bounded cluster centroid FASTA export across all member vaults in this group.
+    pub fn export_filtered_cluster_fasta(
+        &self,
+        spec: &MetadataFilterSpec,
+        cluster_page: FederatedClusterFilterPageRequest,
+    ) -> anyhow::Result<Vec<u8>> {
+        federated_export_filtered_cluster_fasta(&self.targets, spec, cluster_page)
     }
 
     /// Materializes a paginated sequence record slice across all member vaults in this group.

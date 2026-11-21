@@ -18,6 +18,7 @@ pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 16_384;
 /// Ordered list of preview array keys eligible for progressive tail trimming in Stage B.
 const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
     "records",
+    "clusters",
     "top_hits",
     "hits",
     "matches",
@@ -370,6 +371,7 @@ fn stamp_paging_continuation(
     };
     obj.insert("preview_truncated".to_owned(), Value::Bool(true));
     if trimmed_key == "records"
+        || trimmed_key == "clusters"
         || (trimmed_key == "chains" && obj.contains_key("matched_chain_count"))
     {
         insert_paging_window_fields(obj, remaining_len, base_offset);
@@ -636,5 +638,70 @@ mod tests {
         assert_eq!(audit_inner["chains"].as_array().map(Vec::len), Some(2));
         assert!(audit_inner.get("returned_count").is_none());
         assert!(audit_inner.get("next_offset").is_none());
+    }
+
+    #[test]
+    fn stage_b2_trims_grouped_clusters_array_and_handles_zero_cluster_clearance() {
+        let big_desc = "C".repeat(1_800);
+        let clusters: Vec<Value> = (0..16u32)
+            .map(|i| {
+                json!({
+                    "cluster_id": i,
+                    "family_name": format!("PF{i:05}"),
+                    "centroid_description": big_desc
+                })
+            })
+            .collect();
+        let payload = json!({
+            "kind": "clusters",
+            "vault": "pfam_a",
+            "handle_id": "h_0007",
+            "matched_cluster_count": 400,
+            "offset": 4,
+            "limit": 16,
+            "returned_count": 16,
+            "has_more": true,
+            "clusters": clusters,
+        });
+        let raw_frame = fit_tool_call_response(json!(15), payload).expect("fit clusters");
+        assert!(raw_frame.len() < MAX_MCP_RESPONSE_BYTES);
+        let frame: Value = serde_json::from_str(&raw_frame).expect("parse frame");
+        let inner: Value = serde_json::from_str(
+            frame["result"]["content"][0]["text"]
+                .as_str()
+                .expect("content text"),
+        )
+        .expect("parse inner payload");
+        let rem = inner["clusters"].as_array().expect("clusters array").len();
+        assert!(rem > 0 && rem < 16);
+        assert_eq!(inner["returned_count"].as_u64(), Some(rem as u64));
+        assert_eq!(inner["has_more"].as_bool(), Some(true));
+        assert_eq!(inner["next_offset"].as_u64(), Some(4 + rem as u64));
+
+        // Oversized single cluster trims to 0 and clears next_offset
+        let huge_cluster = json!({
+            "kind": "clusters",
+            "vault": "pfam_a",
+            "handle_id": "h_0008",
+            "offset": 9,
+            "limit": 1,
+            "returned_count": 1,
+            "has_more": true,
+            "next_offset": 10,
+            "clusters": [{ "cluster_id": 1, "centroid_description": "D".repeat(MAX_MCP_RESPONSE_BYTES + 128) }]
+        });
+        let raw_zero = fit_tool_call_response(json!(16), huge_cluster).expect("fit zero cluster");
+        assert!(raw_zero.len() < MAX_MCP_RESPONSE_BYTES);
+        let frame_zero: Value = serde_json::from_str(&raw_zero).expect("parse frame");
+        let inner_zero: Value = serde_json::from_str(
+            frame_zero["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("inner");
+        assert_eq!(inner_zero["returned_count"].as_u64(), Some(0));
+        assert_eq!(inner_zero["has_more"].as_bool(), Some(false));
+        assert_eq!(inner_zero["truncated"].as_bool(), Some(true));
+        assert!(inner_zero.get("next_offset").is_none());
     }
 }

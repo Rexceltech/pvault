@@ -1,6 +1,6 @@
 # CLI Reference & Walkthrough
 
-The `pvault` binary provides **17 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `filter`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, and `train-3di`) for building, inspecting, searching, slicing, and serving `.pvault` and `.p3d` containers.
+The `pvault` binary provides **17 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, and `train-3di`) for building, inspecting, searching, slicing, and serving `.pvault` and `.p3d` containers.
 
 ---
 
@@ -66,39 +66,36 @@ pvault lookup --vault pfam_seed.pvault --seq-exact "MKTIIALSYIFCLVFA..."
 
 ---
 
-## 3. SQL-Style 4-Tier Metadata, Biophysics & 3D Filtering (`filter`)
+## 3. Declarative 4-Tier Metadata, Motif, Biophysics & 3D Query (`query`)
 
 ```bash
-# Filter by NCBI Taxonomy, species, biological terminus intactness,
-# length, sequence biophysics (pI, GRAVY, charge), and companion .p3d quality
-# (--float-precision defaults to quantized; pass --float-precision exact for .pvpack float refinement)
-pvault filter \
+# Execute full FROM <vault|v1 UNION v2|structures> [WHERE ...] [GROUP BY cluster]
+# [ORDER BY ...] [LIMIT ...] [OFFSET ...] [PRECISION QUANTIZED|EXACT] [SELECT ...]
+# statements across JSON, TSV, and FASTA outputs (`--histograms` enables summary histograms;
+# `--all` streams all matches in chunked O(1) RAM without truncation; `-o` stages atomically)
+pvault query \
+  "FROM pfam_seed WHERE tax_id = 9606 AND species ~= 'HUMAN' AND has_intact_n_term = true AND len IN 100..500 AND gravy < 0.0 AND plddt >= 80 LIMIT 50 PRECISION QUANTIZED" \
   --vault pfam_seed.pvault \
   --p3d structures.p3d \
-  --where "tax_id = 9606 AND species ~= 'HUMAN' AND has_intact_n_term = true AND len IN 100..500 AND gravy < 0.0 AND plddt >= 80" \
-  --float-precision quantized \
-  --offset 0 \
-  --limit 50 \
+  --histograms \
   --format json
+
+# Group filtered sequences by cluster (or scan PROSITE/ELM motifs via `WHERE motif = '...'`)
+pvault query \
+  "FROM sprot2503 UNION pfam_a WHERE motif = '[LIVM]-x(2)-G-{P}-[ST]' AND tax_id = 9606 GROUP BY cluster ORDER BY matched_members DESC LIMIT 25 SELECT vault, cluster_id, family_name, matched_members" \
+  --data-dir ./data \
+  --format tsv
+
+# Stream all matching sequences as FASTA to an atomic output file
+pvault query \
+  "FROM pfam_seed WHERE tax_id = 9606 ORDER BY seq_id_asc" \
+  --vault pfam_seed.pvault \
+  --all \
+  --format fasta \
+  --output human_pfam.fasta
 
 # Inspect the zero-scan physical query plan (Tier-0 cardinality_hint, .p3d schedule &
 # est_p3d_survival_permille, OR est_survival_permille, and or_top_k_pushdown_eligible)
-pvault filter \
-  --vault pfam_seed.pvault \
-  --p3d structures.p3d \
-  --where "(gravy >= 1.5 AND cys = 0) OR (cofactor = 'ZN' AND plddt >= 85)" \
-  --sort gravy_desc \
-  --limit 25 \
-  --explain
-
-# Execute full FROM ... [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]
-# [PRECISION QUANTIZED|EXACT] [SELECT ...] statements targeting named vaults, multi-vault UNIONs,
-# or standalone .p3d chains (`FROM structures`) with true SELECT column projection in JSON & TSV
-pvault query \
-  "FROM sprot2503 UNION pfam_a WHERE chain(source = 'wwpdb' AND resolution <= 2.0) ORDER BY resolution_asc LIMIT 25 PRECISION QUANTIZED SELECT accession, len, tax_id" \
-  --data-dir ./data \
-  --format json
-
 pvault query \
   "FROM structures WHERE chain(plddt >= 80.0 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8') ORDER BY plddt_desc LIMIT 20" \
   --p3d structures.p3d \
@@ -107,7 +104,7 @@ pvault query \
 
 ---
 
-## 4. Homology, PROSITE/ELM Motif & 3Di Structural Search (`search`)
+## 4. Homology & 3Di Structural Search (`search`)
 
 ```bash
 # Two-stage Open Syncmer + SWAR Gotoh affine-gap DP sequence homology search
@@ -121,24 +118,14 @@ pvault search \
   --two-pass \
   --format m8
 
-# PROSITE or ELM regular expression / NFA motif scan
-# (--prosite-scan-mode defaults to `deep` for exact all-member verification; pass `centroid_fast` for strict centroids-only scan)
-pvault search \
-  --vault pfam_seed.pvault \
-  --pattern "[LIVM]-x(2)-G-{P}-[ST]" \
-  --prosite-scan-mode deep \
-  --where "tax_id = 9606" \
-  --json
-
 # Foldseek-style State3Di-v2 structural homology search against a .p3d or .pvault
-# (supports 67-field --where, --min-pct-id [default 0], --min-pct-id-3di [default 0],
-# --min-cov, --max-e-value, --min-plddt, --max-b-factor, and --dedup-by-protein)
+# (supports 67-field --where including plddt/b_factor/source, --min-pct-id [default 0],
+# --min-pct-id-3di [default 0], --min-cov, --max-e-value, and --dedup-by-protein)
 pvault search \
   --vault structures.p3d \
   --chain-3d "AF-P00533-F1" \
-  --where "source != 'custom'" \
+  --where "source != 'custom' AND b_factor <= 30.0" \
   --min-pct-id-3di 30 \
-  --max-b-factor 30.0 \
   --dedup-by-protein \
   --json
 ```
@@ -148,11 +135,11 @@ pvault search \
 ## 5. MSA Materialization & Subsampling (`msa`)
 
 ```bash
-# Export an .a3m alignment filtered by WHERE clause, column slice, SDP rules, and diversity subsampling
+# Export an .a3m alignment filtered by WHERE clause (including pct_id / cov), column slice, SDP rules, and diversity subsampling
 pvault msa \
   --vault pfam_seed.pvault \
   --family PF00001 \
-  --where "tax_id = 9606" \
+  --where "tax_id = 9606 AND pct_id >= 40 AND cov >= 70" \
   --cols 0..120 \
   --subsample "hhfilter:90:128" \
   --sdp "189D, 216G, !226A" \
@@ -174,19 +161,13 @@ pvault asr \
   --node 0 \
   --json
 
-# Measure local anchored NeRF Cα/Cβ distances (1-based --pairs), 3Di states, or batch 3D active-site constellations
-# (position-anchored constellation tokens such as 57H-102D:2.5..6.0@CB use canonical 1-based sequence coordinates)
+# Measure local anchored NeRF Cα/Cβ distances (1-based --pairs), 3Di states, or single-structure 3D constellations
+# (for vault-wide 3D constellation screening, use `pvault query "FROM structures WHERE triad = '...'"`)
 pvault measure-3d \
   --vault structures.p3d \
   --accession "AF-P00533-F1" \
   --pairs "10:45,22:88" \
-  --json
-
-pvault measure-3d \
-  --vault structures.p3d \
   --constellation "S-H:2.5..5.5, H-D:2.5..5.0" \
-  --where "plddt >= 85" \
-  --limit 25 \
   --json
 
 # Reconstruct and export explicit atomistic backbone + Cβ coordinates as a standard PDB file

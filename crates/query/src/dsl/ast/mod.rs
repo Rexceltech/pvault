@@ -23,10 +23,10 @@ pub use pvault_core::predicates::{
 };
 
 pub use dto::{
-    FilterBiophysicsMode, FilterDescriptionPolicy, FilterFloatPrecision, FilterHistogramPolicy,
-    FilterPageRequest, FilterRecordProjection, FilteredClusterRecordDto, FilteredSeqRecordDto,
-    MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, TaxonCountDto,
-    TerminiFlagsDto,
+    ExplainExecutionMode, FilterBiophysicsMode, FilterDescriptionPolicy, FilterFloatPrecision,
+    FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilteredClusterRecordDto,
+    FilteredSeqRecordDto, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
+    QueryExplainTargetMode, TaxonCountDto, TerminiFlagsDto,
 };
 pub use expr::FilterExpr;
 pub use fields::{

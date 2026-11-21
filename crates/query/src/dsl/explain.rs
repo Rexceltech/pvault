@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use super::ast::{
     BoundKind, ConformationFilter, FieldPredicate, FilterExpr, FilterFloatPrecision,
-    FilterHistogramPolicy, FilterPageRequest, FilterSortOrder, MAX_SORT_WINDOW, MetadataFilterSpec,
-    NumericPredicate, PositiveCompOp, PositiveNumericPredicate, PredicatePolarity,
+    FilterPageRequest, FilterSortOrder, MAX_SORT_WINDOW, MetadataFilterSpec, NumericPredicate,
+    PositiveCompOp, PositiveNumericPredicate, PredicatePolarity, QueryExplainTargetMode,
     StringMatchPredicate,
 };
 use super::eval::fused::P3dPassSchedule;
@@ -242,6 +242,20 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     spec: &MetadataFilterSpec,
     raw_where: Option<&str>,
 ) -> QueryExplainPlanDto {
+    let target_mode = QueryExplainTargetMode::from_execution_mode(spec.page.explain_mode);
+    build_explain_plan_with_mode(svc, vault_label, spec, raw_where, target_mode)
+}
+
+/// Builds a read-only [`QueryExplainPlanDto`] for `spec` on `svc` under an explicit
+/// [`QueryExplainTargetMode`] (`SummaryWithCounts`, `SummaryFreeExport`, or `ClustersGrouped`)
+/// (`INV-EXPLAIN-ZERO-SCAN`, `INV-TRACK2-EXPLAIN-PARITY-3`).
+pub(crate) fn build_explain_plan_with_mode<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
+    svc: &E,
+    vault_label: Option<&str>,
+    spec: &MetadataFilterSpec,
+    raw_where: Option<&str>,
+    target_mode: QueryExplainTargetMode,
+) -> QueryExplainPlanDto {
     let reader = svc.reader();
     let float_precision = spec.float_precision();
     let eval = DslEval::new(svc, EvalContext::new(float_precision));
@@ -269,6 +283,7 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     let sort_plan = build_sort_plan(
         spec.page,
         &opt_plan.expr,
+        target_mode,
         SortExplainCaps {
             has_soa_biophys,
             has_pvovf1,
@@ -365,6 +380,7 @@ pub fn build_p3d_chain_explain_plan(
     let sort_plan = build_sort_plan(
         spec.page,
         &opt_plan.expr,
+        QueryExplainTargetMode::SequencesSummaryWithCounts,
         SortExplainCaps {
             has_soa_biophys,
             has_pvovf1,
@@ -1043,8 +1059,17 @@ const fn is_overflow_capped_sort(sort: FilterSortOrder) -> bool {
 fn build_sort_plan(
     page: FilterPageRequest,
     opt_expr: &FilterExpr,
+    target_mode: QueryExplainTargetMode,
     caps: SortExplainCaps,
 ) -> Option<ExplainSortPlanDto> {
+    if let QueryExplainTargetMode::ClustersGrouped(cluster_sort) = target_mode {
+        return Some(ExplainSortPlanDto {
+            sort_chain: cluster_sort.as_str().to_owned(),
+            uses_stratified_hist256: false,
+            or_top_k_pushdown_eligible: false,
+            tightened_sort_bounds: None,
+        });
+    }
     let sort_chain = page.effective_sort_chain();
     let primary = sort_chain.primary();
     if primary == FilterSortOrder::SeqIdAsc && sort_chain.len() <= 1 {
@@ -1057,8 +1082,12 @@ fn build_sort_plan(
     });
     let window = page.offset.saturating_add(u64::from(page.limit));
     let legacy_capped_bypass = is_overflow_capped_sort(primary) && !caps.has_pvovf1;
+    let is_summary_free_export = matches!(
+        target_mode,
+        QueryExplainTargetMode::SequencesSummaryFreeExport
+    );
     let or_top_k_pushdown_eligible = caps.allow_or_top_k_pushdown
-        && page.histograms == FilterHistogramPolicy::SkipHistograms
+        && is_summary_free_export
         && caps.has_soa_biophys
         && !legacy_capped_bypass
         && !sort_chain.requires_exact_float_refinement(page.float_precision)
@@ -1555,19 +1584,21 @@ mod tests {
         let p3d = build_tiny_test_p3d(tmp.path())?;
         let svc = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
 
-        // 5. or_top_k_pushdown_eligible honors IncludeHistograms (false) vs SkipHistograms (true)
+        // 5. or_top_k_pushdown_eligible is governed by ExplainExecutionMode, NOT FilterHistogramPolicy
         let or_expr =
             FilterExpr::parse("(gravy >= 0.5 AND cys = 0) OR (gravy <= -0.5 AND len >= 5)")?;
-        let summary_page = FilterPageRequest::new(0, 10, FilterSortOrder::GravyDesc)
-            .with_histograms(FilterHistogramPolicy::IncludeHistograms);
-        let no_summary_page = summary_page.with_histograms(FilterHistogramPolicy::SkipHistograms);
+        let summary_skip_hist_page = FilterPageRequest::new(0, 10, FilterSortOrder::GravyDesc)
+            .with_histograms(crate::dsl::FilterHistogramPolicy::SkipHistograms)
+            .with_explain_mode(crate::dsl::ExplainExecutionMode::SummaryWithCounts);
+        let export_page = summary_skip_hist_page
+            .with_explain_mode(crate::dsl::ExplainExecutionMode::SummaryFreeExport);
         let summary_plan = svc.explain_filter_metadata(
-            &MetadataFilterSpec::new(or_expr.clone()).with_page(summary_page),
+            &MetadataFilterSpec::new(or_expr.clone()).with_page(summary_skip_hist_page),
             Some("test"),
             None,
         );
-        let no_summary_plan = svc.explain_filter_metadata(
-            &MetadataFilterSpec::new(or_expr).with_page(no_summary_page),
+        let export_plan = svc.explain_filter_metadata(
+            &MetadataFilterSpec::new(or_expr.clone()).with_page(export_page),
             Some("test"),
             None,
         );
@@ -1579,12 +1610,25 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            no_summary_plan
+            export_plan
                 .sort_plan
                 .as_ref()
                 .map(|s| s.or_top_k_pushdown_eligible),
             Some(true)
         );
+        let cluster_plan = svc.explain_filter_metadata_with_mode(
+            &MetadataFilterSpec::new(or_expr).with_page(export_page),
+            Some("test"),
+            None,
+            QueryExplainTargetMode::ClustersGrouped(
+                crate::dsl::FilterClusterSortOrder::MatchedMembersDesc,
+            ),
+        );
+        let cluster_sort_plan = cluster_plan.sort_plan.as_ref().expect("cluster sort_plan");
+        assert_eq!(cluster_sort_plan.sort_chain, "matched_members_desc");
+        assert!(!cluster_sort_plan.uses_stratified_hist256);
+        assert!(!cluster_sort_plan.or_top_k_pushdown_eligible);
+        assert!(cluster_sort_plan.tightened_sort_bounds.is_none());
 
         // 6. Dedicated FROM structures EXPLAIN
         let p3d_plan = build_p3d_chain_explain_plan(
@@ -1629,7 +1673,7 @@ mod tests {
             &fed_services,
             Some("v0,v1"),
             &MetadataFilterSpec::parse_where(Some("len >= 5 AND gravy < 5.0"))?
-                .with_page(no_summary_page),
+                .with_page(export_page),
             Some("len >= 5 AND gravy < 5.0"),
         )?;
         assert!(fed_plan.fused_and.is_none());

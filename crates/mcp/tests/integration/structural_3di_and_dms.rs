@@ -276,8 +276,8 @@ fn test_mcp_pvdom21_titin_140_domain_csr_pivot_cross_tier_mnemonic_and_canonical
     assert_eq!(titin_val["truncated"].as_bool(), Some(true));
     let handle_id = titin_val["handle_id"].as_str().expect("handle_id");
     let filtered = server.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "vault": "pfam_a", "where": format!("@{handle_id}") }),
+        "pvault_query",
+        &json!({ "query": format!("FROM pfam_a WHERE @{handle_id}") }),
     )?;
     assert_eq!(filtered["matched_seq_count"].as_u64(), Some(140));
 
@@ -446,8 +446,8 @@ fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geome
     assert!(hits_unfiltered.iter().any(|h| h["accession"] == "7REM_A"));
     let pfam_handle = res_unfiltered["handle_id"].as_str().expect("handle_id");
     let pfam_handle_check = server.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "vault": "pfam_a", "where": format!("@{pfam_handle}") }),
+        "pvault_query",
+        &json!({ "query": format!("FROM pfam_a WHERE @{pfam_handle}") }),
     )?;
     assert_eq!(pfam_handle_check["matched_seq_count"].as_u64(), Some(2));
 
@@ -707,8 +707,8 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
 
     // Mint singleton handle `@h_xxxx` matching ONLY `MEM1` (`tax_id = 9606`, cardinality == 1)
     let filter_out = server.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "where": "tax_id = 9606" }),
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE tax_id = 9606" }),
     )?;
     assert_eq!(filter_out["matched_seq_count"], 1);
     let handle_id = filter_out["handle_id"].as_str().unwrap().to_owned();

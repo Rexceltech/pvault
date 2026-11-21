@@ -35,9 +35,11 @@ pub use catalog::{
 };
 pub use colabfold::{ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldSynthesisOptions};
 pub use discovery::{
-    CrossVaultDedupSet, FederatedClusterFilterPageRequest, federated_explain_filter_metadata,
-    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
-    federated_filter_metadata_with_summary, federated_lookup,
+    CrossVaultDedupSet, FederatedClusterFilterPageRequest, encode_cluster_centroid_fasta,
+    federated_explain_filter_metadata, federated_explain_filter_metadata_with_mode,
+    federated_export_filtered_cluster_fasta, federated_export_filtered_fasta,
+    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
+    federated_lookup, federated_materialize_filtered_cluster_page,
     federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
     federated_search_3di_by_query_str, federated_search_3di_with_params,
     federated_search_3di_with_resolution_siblings, federated_search_homologs,
@@ -60,11 +62,12 @@ pub use dto::{
     evaluate_n_degron_audit,
 };
 pub use filter::{
-    QueryStatementExecOptions, QueryStatementOutcome, QueryStructureChainDto,
-    QueryStructuresReportDto, QueryVaultsReportDto, StructureChainHydration,
-    execute_structures_query_statement, execute_vault_group_query_statement,
-    materialize_structure_chain_dto, materialize_structure_chain_dto_with_hydration,
-    page_request_for_query_statement, select_sorted_p3d_chain_ids,
+    ClusterPageMaterializeOpts, QueryClustersReportDto, QueryStatementExecOptions,
+    QueryStatementOutcome, QueryStructureChainDto, QueryStructuresReportDto, QueryVaultsReportDto,
+    StructureChainHydration, execute_structures_query_statement,
+    execute_vault_group_query_statement, materialize_structure_chain_dto,
+    materialize_structure_chain_dto_with_hydration, page_request_for_query_statement,
+    select_sorted_p3d_chain_ids,
 };
 pub use pvault_3d::{
     HseSapInput, compute_spatial_conservation_hse_and_sap,
@@ -91,9 +94,10 @@ pub use p3d_chain_filter::{
     project_service_seq_bitmap_to_chains, resolve_joined_accession_for_chain,
 };
 pub use projection::{
-    ProjectedStructureChain, ProjectedVaultRecord, format_projected_structure_tsv_cell,
-    format_projected_vault_tsv_cell, parse_select_columns, project_structure_chains,
-    project_vault_records,
+    ProjectedClusterRecord, ProjectedStructureChain, ProjectedVaultRecord,
+    format_projected_cluster_tsv_cell, format_projected_structure_tsv_cell,
+    format_projected_vault_tsv_cell, parse_select_columns, project_cluster_records,
+    project_structure_chains, project_vault_records,
 };
 pub use structure3d::{
     Structural3DiQueryServices, execute_3di_search_with_services, order_service_refs_for_accession,

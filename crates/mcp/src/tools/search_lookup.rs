@@ -98,8 +98,6 @@ fn build_3di_search_params(
         min_pct_id_3di: params.min_pct_id_3di.unwrap_or(0),
         min_cov: params.min_cov,
         max_e_value: params.max_e_value,
-        min_plddt: params.min_plddt,
-        max_b_factor: params.max_b_factor,
         dedup_by_protein: params.dedup_by_protein,
         limit,
     };
@@ -812,7 +810,7 @@ fn is_pfam_family_token(raw: &str) -> bool {
 fn format_pfam_family_lookup_hint(query: &str, vault_name: &str) -> String {
     let q = query.trim();
     format!(
-        "Query '{q}' looks like a Pfam family accession on domain_slice vault '{vault_name}'; pvault_lookup_accession searches member sequence accessions. Use pvault_inspect_cluster(family_name='{q}', vault='{vault_name}') or pvault_filter_metadata(where=\"family = '{q}'\", vault='{vault_name}') instead."
+        "Query '{q}' looks like a Pfam family accession on domain_slice vault '{vault_name}'; pvault_lookup_accession searches member sequence accessions. Use pvault_inspect_cluster(family_name='{q}', vault='{vault_name}') or pvault_query(query=\"FROM {vault_name} WHERE family = '{q}'\") instead."
     )
 }
 

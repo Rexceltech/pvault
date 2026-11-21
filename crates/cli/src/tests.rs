@@ -38,23 +38,6 @@ fn test_cli_subcommands_and_output_format_niche() {
     .unwrap();
     assert!(matches!(cli_asr.command, Commands::Asr(_)));
 
-    let cli_filter = Cli::try_parse_from([
-        "pvault",
-        "filter",
-        "--vault",
-        "test.pvault",
-        "--where",
-        "species ~= 'HUMAN' AND tax_id != 562 AND plddt >= 80",
-        "--offset",
-        "0",
-        "--limit",
-        "50",
-        "--format",
-        "tsv",
-    ])
-    .unwrap();
-    assert!(matches!(cli_filter.command, Commands::Filter(_)));
-
     let cli_ingest_3d = Cli::try_parse_from([
         "pvault",
         "ingest-3d",
@@ -104,6 +87,78 @@ fn test_cli_subcommands_and_output_format_niche() {
     match cli_audit.command {
         Commands::Audit(ref a) => assert_eq!(a.max_active_cols, 24),
         ref other => panic!("expected Audit subcommand, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_cli_retired_subcommand_and_flags_rejected() {
+    for argv in [
+        &["pvault", "filter", "--vault", "test.pvault"][..],
+        &[
+            "pvault",
+            "search",
+            "--vault",
+            "test.pvault",
+            "--pattern",
+            "C-x(2)-C",
+        ],
+        &[
+            "pvault",
+            "search",
+            "--vault",
+            "test.pvault",
+            "--chain-3d",
+            "1ABC_A",
+            "--min-plddt",
+            "80",
+        ],
+        &[
+            "pvault",
+            "search",
+            "--vault",
+            "test.pvault",
+            "--chain-3d",
+            "1ABC_A",
+            "--max-b-factor",
+            "30",
+        ],
+        &[
+            "pvault",
+            "msa",
+            "--vault",
+            "test.pvault",
+            "--cluster-id",
+            "0",
+            "--output",
+            "o.a3m",
+            "--min-pct-id",
+            "30",
+        ],
+        &[
+            "pvault",
+            "msa",
+            "--vault",
+            "test.pvault",
+            "--cluster-id",
+            "0",
+            "--output",
+            "o.a3m",
+            "--min-cov",
+            "70",
+        ],
+        &[
+            "pvault",
+            "measure-3d",
+            "--vault",
+            "structures.p3d",
+            "--constellation",
+            "S-H:2.5..5.5",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(argv).is_err(),
+            "retired CLI invocation must fail: {argv:?}"
+        );
     }
 }
 
@@ -168,7 +223,7 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 18, "Expected 18 canonical pvault CLI subcommands");
+    assert_eq!(count, 17, "Expected 17 canonical pvault CLI subcommands");
 
     for flag in ["--include-rescue", "--rescue"] {
         let parsed = Cli::try_parse_from([
@@ -206,47 +261,83 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
 }
 
 #[test]
-fn test_cli_filter_metric_sort_all_window_guard_and_seq_id_desc_stream() -> anyhow::Result<()> {
-    use pvault_core::types::TopologyMode;
-    use pvault_ingest::stockholm::parse_stockholm_stream;
-    use pvault_storage::writer::VaultWriter;
-    use std::io::Cursor;
-
+fn test_cli_query_all_limit_conflict_ranked_guard_and_streaming() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
-    let vault_path = tmp.path().join("cli_filter_guard.pvault");
-    let sto = concat!(
-        "# STOCKHOLM 1.0\n#=GF ID CliFam\n#=GF AC PF97001.1\n",
-        "C_SEQ0/1-12 ACDEFGHIKLMN\n",
-        "C_SEQ1/1-12 ACDEFGHIKLMF\n",
-        "//\n"
+    write_cli_query_fixtures(tmp.path())?;
+
+    // 1. `--all` + explicit LIMIT must fail before touching output file
+    let bad_out = tmp.path().join("never_created.json");
+    let err = cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot WHERE len >= 10 LIMIT 5".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            all: true,
+            histograms: false,
+            explain: false,
+            output: Some(bad_out.clone()),
+        },
+        None,
+    )
+    .expect_err("--all with explicit LIMIT must fail");
+    assert!(err.to_string().contains("Cannot combine --all"));
+    assert!(!bad_out.exists());
+
+    // 2. Ranked --all window guard rejects matched_count > MAX_SORT_WINDOW
+    let win_err = crate::commands::query::validate_ranked_all_window(
+        pvault_query::dsl::MAX_SORT_WINDOW + 1,
+        "gravy_desc",
+        "sequences",
+    )
+    .expect_err("must reject > MAX_SORT_WINDOW");
+    assert!(win_err.to_string().contains("MAX_SORT_WINDOW"));
+
+    // 3. `--all` ordinal streaming across UNION in JSON, TSV, and GROUP BY cluster
+    let all_json = tmp.path().join("all_union.json");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot UNION pfam_a WHERE len >= 10 ORDER BY seq_id_desc".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            all: true,
+            histograms: true,
+            explain: false,
+            output: Some(all_json.clone()),
+        },
+        None,
+    )?;
+    let parsed_all: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&all_json)?)?;
+    assert_eq!(parsed_all["all"].as_bool(), Some(true));
+    assert!(parsed_all["limit"].is_null());
+    assert_eq!(parsed_all["matched_seq_count"].as_u64(), Some(2));
+    assert_eq!(parsed_all["records"].as_array().map(Vec::len), Some(2));
+    assert!(parsed_all["length_bucket_histogram"].is_array());
+
+    // 4. GROUP BY cluster --all TSV with SELECT projection
+    let grp_tsv = tmp.path().join("clusters_all.tsv");
+    cmd_query(
+        &QueryArgs {
+            statement:
+                "FROM sprot UNION pfam_a WHERE len >= 10 GROUP BY cluster SELECT vault, cluster_id, matched_members"
+                    .to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Tsv,
+            all: true,
+            histograms: false,
+            explain: false,
+            output: Some(grp_tsv.clone()),
+        },
+        None,
+    )?;
+    let tsv_text = std::fs::read_to_string(&grp_tsv)?;
+    assert_eq!(
+        tsv_text.lines().next(),
+        Some("vault\tcluster_id\tmatched_member_count")
     );
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
-    writer.finish(&vault_path)?;
-
-    // 1. `--sort gravy_desc --all` must fail fast with MAX_SORT_WINDOW error
-    let metric_all_args = FilterArgs {
-        vault: vec![vault_path.clone()],
-        where_clause: Some("len >= 10".to_owned()),
-        sort: Some("gravy_desc".to_owned()),
-        offset: 0,
-        limit: 50,
-        all: true,
-        explain: false,
-        float_precision: crate::CliFloatPrecision::Quantized,
-        format: CliOutputFormat::Fasta,
-    };
-    let err = cmd_filter(&metric_all_args, None)
-        .expect_err("metric sort with --all must fail MAX_SORT_WINDOW check");
-    assert!(err.to_string().contains("MAX_SORT_WINDOW"));
-
-    // 2. `--sort seq_id_desc --all` succeeds (unbounded ordinal reverse streaming)
-    let ordinal_all_args = FilterArgs {
-        sort: Some("seq_id_desc".to_owned()),
-        ..metric_all_args
-    };
-    cmd_filter(&ordinal_all_args, None)?;
-
+    assert_eq!(tsv_text.lines().count(), 3);
     Ok(())
 }
 
@@ -299,7 +390,9 @@ fn test_cli_refresh_pdom_and_search_3di_mode_aware_flags() -> anyhow::Result<()>
                     assert_eq!(min_pct_id.get(), 0);
                     assert_eq!(min_pct_id_3di.get(), 35);
                 }
-                other => panic!("expected Structural3Di, got {other:?}"),
+                other @ CliSearchMode::HomologQuery { .. } => {
+                    panic!("expected Structural3Di, got {other:?}")
+                }
             }
         }
         other => panic!("expected Search, got {other:?}"),
@@ -318,7 +411,9 @@ fn test_cli_refresh_pdom_and_search_3di_mode_aware_flags() -> anyhow::Result<()>
             CliSearchMode::HomologQuery { min_pct_id, .. } => {
                 assert_eq!(min_pct_id.get(), 20);
             }
-            other => panic!("expected HomologQuery, got {other:?}"),
+            other @ CliSearchMode::Structural3Di { .. } => {
+                panic!("expected HomologQuery, got {other:?}")
+            }
         },
         other => panic!("expected Search, got {other:?}"),
     }
@@ -485,7 +580,7 @@ fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> a
     let tmp = tempfile::tempdir()?;
     write_cli_query_fixtures(tmp.path())?;
 
-    // 1. UNION query written to --output JSON
+    // 1. UNION query written to --output JSON (default histograms=false omits histograms)
     let union_out = tmp.path().join("union.json");
     cmd_query(
         &QueryArgs {
@@ -493,8 +588,9 @@ fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> a
             vault: Vec::new(),
             data_dir: Some(tmp.path().to_path_buf()),
             format: CliOutputFormat::Json,
+            all: false,
+            histograms: false,
             explain: false,
-            float_precision: None,
             output: Some(union_out.clone()),
         },
         None,
@@ -502,6 +598,7 @@ fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> a
     let union_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&union_out)?)?;
     assert_eq!(union_val["kind"].as_str(), Some("vaults"));
     assert_eq!(union_val["matched_seq_count"].as_u64(), Some(2));
+    assert!(union_val.get("length_bucket_histogram").is_none());
     assert_eq!(
         union_val["records"][0]["accession"].as_str(),
         Some("P10001")
@@ -516,8 +613,9 @@ fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> a
             vault: Vec::new(),
             data_dir: Some(tmp.path().to_path_buf()),
             format: CliOutputFormat::Json,
+            all: false,
+            histograms: false,
             explain: false,
-            float_precision: None,
             output: Some(struct_out.clone()),
         },
         None,
@@ -538,8 +636,9 @@ fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> a
             vault: Vec::new(),
             data_dir: Some(tmp.path().to_path_buf()),
             format: CliOutputFormat::Json,
+            all: false,
+            histograms: false,
             explain: true,
-            float_precision: None,
             output: Some(exp_out.clone()),
         },
         None,

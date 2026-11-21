@@ -6,8 +6,49 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use super::expr::FilterExpr;
-use super::sort::{FilterSortChain, FilterSortOrder};
+use super::sort::{FilterClusterSortOrder, FilterSortChain, FilterSortOrder};
 use super::{DEFAULT_FILTER_PAGE_LIMIT, MAX_FILTER_PAGE_LIMIT};
+
+/// Controls whether `EXPLAIN` models a full-summary JSON query (`SummaryWithCounts`, where full
+/// `OR` union cardinality must be materialized so `or_top_k_pushdown_eligible = false`) or a
+/// summary-free bounded export (`SummaryFreeExport`, where single-key biophysical `OR` Top-$K$
+/// pushdown is eligible) (`INV-TRACK2-EXPLAIN-PARITY-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplainExecutionMode {
+    /// Summary-bearing execution (`matched_seq_count` / `matched_cluster_count` computed).
+    #[default]
+    SummaryWithCounts = 1,
+    /// Summary-free bounded export (`format=tsv|fasta|jsonl`, MCP `output_path`, bounded CLI TSV/FASTA).
+    SummaryFreeExport = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ExplainExecutionMode>>() == 1);
+
+/// Closed target execution shape passed to `EXPLAIN` plan generation (`INV-TRACK2-EXPLAIN-PARITY-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum QueryExplainTargetMode {
+    /// Ungrouped sequence query computing full summary counts (`or_top_k_pushdown_eligible = false`).
+    #[default]
+    SequencesSummaryWithCounts,
+    /// Ungrouped summary-free bounded export (`or_top_k_pushdown_eligible` evaluated against sort/caps).
+    SequencesSummaryFreeExport,
+    /// Cluster-grouped query (`GROUP BY cluster`) ordered by a [`FilterClusterSortOrder`].
+    ClustersGrouped(FilterClusterSortOrder),
+}
+
+impl QueryExplainTargetMode {
+    /// Derives the ungrouped sequence target mode from [`ExplainExecutionMode`].
+    #[inline]
+    #[must_use]
+    pub const fn from_execution_mode(mode: ExplainExecutionMode) -> Self {
+        match mode {
+            ExplainExecutionMode::SummaryWithCounts => Self::SequencesSummaryWithCounts,
+            ExplainExecutionMode::SummaryFreeExport => Self::SequencesSummaryFreeExport,
+        }
+    }
+}
 
 /// Controls whether [`FilterPageRequest`] computes summary length-bucket and top-taxon/superkingdom histograms
 /// during filter report materialization.
@@ -191,6 +232,8 @@ pub struct FilterPageRequest {
     pub projection: FilterRecordProjection,
     #[serde(default)]
     pub float_precision: FilterFloatPrecision,
+    #[serde(default)]
+    pub explain_mode: ExplainExecutionMode,
 }
 
 impl Default for FilterPageRequest {
@@ -203,6 +246,7 @@ impl Default for FilterPageRequest {
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
             float_precision: FilterFloatPrecision::Quantized,
+            explain_mode: ExplainExecutionMode::SummaryWithCounts,
         }
     }
 }
@@ -220,6 +264,7 @@ impl FilterPageRequest {
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
             float_precision: FilterFloatPrecision::Quantized,
+            explain_mode: ExplainExecutionMode::SummaryWithCounts,
         }
     }
 
@@ -238,6 +283,7 @@ impl FilterPageRequest {
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
             float_precision: FilterFloatPrecision::Quantized,
+            explain_mode: ExplainExecutionMode::SummaryWithCounts,
         }
     }
 
@@ -253,6 +299,7 @@ impl FilterPageRequest {
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
             float_precision: FilterFloatPrecision::Quantized,
+            explain_mode: ExplainExecutionMode::SummaryWithCounts,
         }
     }
 
@@ -311,6 +358,14 @@ impl FilterPageRequest {
     #[must_use]
     pub const fn with_float_precision(mut self, float_precision: FilterFloatPrecision) -> Self {
         self.float_precision = float_precision;
+        self
+    }
+
+    /// Overrides the `EXPLAIN` execution mode (`SummaryWithCounts` default | `SummaryFreeExport`).
+    #[inline]
+    #[must_use]
+    pub const fn with_explain_mode(mut self, explain_mode: ExplainExecutionMode) -> Self {
+        self.explain_mode = explain_mode;
         self
     }
 }

@@ -182,32 +182,22 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 5: `pvault_measure_3d_geometry`
     /// Uses local anchored `NeRF` segment reconstruction
     /// via `VaultService::measure_3d_geometry` or `measure_3d_by_accession`, returning Kabsch TM-score
-    /// and superposition-free Cα lDDT, with optional 2-stage 3D constellation filtering (`constellation`, `where`)
-    /// and optional PDB file export (`output_pdb_path`, `state_idx`).
-    pub(crate) fn tool_measure_3d_geometry(&mut self, args: &Value) -> anyhow::Result<Value> {
+    /// and superposition-free Cα lDDT, with optional single-structure 3D constellation measurement
+    /// (`constellation`) and optional PDB file export (`output_pdb_path`, `state_idx`).
+    pub(crate) fn tool_measure_3d_geometry(&self, args: &Value) -> anyhow::Result<Value> {
         let params: Measure3dGeometryParams = serde_json::from_value(args.clone())?;
+        let target = params.resolve_target()?;
         let raw_constellation = params
             .constellation
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let has_single_target = params.seq_id.is_some()
-            || params
-                .accession
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-
-        if !has_single_target && let Some(const_str) = raw_constellation {
-            return self.measure_batch_constellation_geometry(&params, const_str);
-        }
 
         let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
         let contact_pairs = parse_mcp_residue_contact_pairs(&params.residue_pairs)?;
         let parsed_constellation = raw_constellation
             .map(pvault_query::service::ConstellationSpec::parse)
             .transpose()?;
-        let target = params.resolve_target()?;
         let (svc, mut dto) = match target {
             pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
                 if resolved.targets.len() > 1 {
@@ -264,37 +254,6 @@ impl<S: VaultStorage> McpServer<S> {
             val["exported_state_idx"] = json!(params.state_idx);
         }
         Ok(val)
-    }
-
-    fn measure_batch_constellation_geometry(
-        &mut self,
-        params: &Measure3dGeometryParams,
-        const_str: &str,
-    ) -> anyhow::Result<Value> {
-        let spec = pvault_query::service::ConstellationSpec::parse(const_str)?;
-        let (concrete_vname, svc) = self.resolve_smart_primary_vault(
-            params.vault.as_deref(),
-            None,
-            params.where_clause.as_deref(),
-        )?;
-        let concrete_vault_opt = Some(concrete_vname.as_str());
-        let (where_spec, _) = self.resolve_where_spec(
-            params.where_clause.as_deref(),
-            svc.reader(),
-            concrete_vault_opt,
-        )?;
-        let res = svc.measure_3d_constellation_batch_expr(&spec, const_str, &where_spec.expr, 8)?;
-        let entry = self.store_handle_for_service(&svc, concrete_vault_opt, res.matched_bitmap);
-        Ok(json!({
-            "handle_id": entry.handle_id,
-            "vault": entry.vault_name,
-            "constellation": res.dto.constellation,
-            "candidate_seq_count": res.dto.candidate_seq_count,
-            "stage1_passed_count": res.dto.stage1_passed_count,
-            "matched_seq_count": res.dto.matched_seq_count,
-            "matched_cluster_count": entry.cluster_bitmap.len(),
-            "hits": res.dto.hits,
-        }))
     }
 }
 

@@ -823,7 +823,7 @@ fn test_query_statement_parser_and_sort_extensions() {
     assert_eq!(s2.from, QueryFromTarget::Structures);
     assert_eq!(s2.select, QuerySelectSpec::All);
     assert_eq!(
-        s2.order_by.unwrap().first_p3d_sort(),
+        s2.sequence_sort_chain().first_p3d_sort(),
         Some(FilterSortOrder::ResolutionAsc)
     );
 
@@ -1043,4 +1043,93 @@ fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
         ))
     );
     let _ = BoundKind::Included;
+}
+
+#[test]
+fn test_query_statement_group_by_cluster_grammar_and_rejections() {
+    // 1. Valid GROUP BY cluster statements (clause-order independence, SQL ASC/DESC aliases, cluster SELECT)
+    let stmt = QueryStatement::parse(
+        "FROM sprot WHERE tax_id = 9606 GROUP BY cluster ORDER BY matched_members DESC LIMIT 20 OFFSET 5 SELECT cluster_id, centroid_accession, matched_member_count, members, has_3d",
+    )
+    .expect("valid GROUP BY cluster");
+    assert_eq!(stmt.group_by, Some(QueryGroupBy::Cluster));
+    assert_eq!(
+        stmt.order_by,
+        Some(QueryOrderBy::Clusters(
+            FilterClusterSortOrder::MatchedMembersDesc
+        ))
+    );
+    assert_eq!(stmt.limit, Some(20));
+    assert_eq!(stmt.offset, Some(5));
+    assert_eq!(
+        stmt.projection.description,
+        FilterDescriptionPolicy::SkipDescription
+    );
+
+    // Order-independent ORDER BY before GROUP BY cluster
+    let reversed = QueryStatement::parse(
+        "SELECT centroid_accession, centroid_description FROM sprot UNION pfam_a ORDER BY centroid_len ASC GROUP BY clusters WHERE description ~= 'group'",
+    )
+    .expect("reversed clause order + literal 'group'");
+    assert_eq!(reversed.group_by, Some(QueryGroupBy::Cluster));
+    assert_eq!(
+        reversed.order_by,
+        Some(QueryOrderBy::Clusters(
+            FilterClusterSortOrder::CentroidLenAsc
+        ))
+    );
+    assert_eq!(
+        reversed.projection.description,
+        FilterDescriptionPolicy::IncludeDescription
+    );
+
+    // All 6 valid cluster sort keys + SQL aliases
+    for (clause, expected) in [
+        ("cluster_id_asc", FilterClusterSortOrder::ClusterIdAsc),
+        ("cluster_id ASC", FilterClusterSortOrder::ClusterIdAsc),
+        (
+            "matched_members_desc",
+            FilterClusterSortOrder::MatchedMembersDesc,
+        ),
+        (
+            "matched_member_count DESC",
+            FilterClusterSortOrder::MatchedMembersDesc,
+        ),
+        (
+            "matched_members_asc",
+            FilterClusterSortOrder::MatchedMembersAsc,
+        ),
+        ("matched ASC", FilterClusterSortOrder::MatchedMembersAsc),
+        ("members_desc", FilterClusterSortOrder::MembersDesc),
+        ("cluster_size DESC", FilterClusterSortOrder::MembersDesc),
+        ("centroid_len_desc", FilterClusterSortOrder::CentroidLenDesc),
+        ("len DESC", FilterClusterSortOrder::CentroidLenDesc),
+        ("centroid_len_asc", FilterClusterSortOrder::CentroidLenAsc),
+        ("seq_len ASC", FilterClusterSortOrder::CentroidLenAsc),
+    ] {
+        let q = format!("FROM sprot GROUP BY cluster ORDER BY {clause}");
+        let parsed = QueryStatement::parse(&q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));
+        assert_eq!(parsed.order_by, Some(QueryOrderBy::Clusters(expected)));
+    }
+
+    // 2. Parse-time rejections
+    for bad in [
+        "FROM structures GROUP BY cluster",
+        "FROM sprot GROUP BY tax_id",
+        "FROM sprot GROUP BY cluster GROUP BY cluster",
+        "FROM sprot GROUP BY cluster ORDER BY gravy DESC",
+        "FROM sprot GROUP BY cluster ORDER BY seq_id ASC",
+        "FROM sprot GROUP BY cluster ORDER BY cluster_id DESC",
+        "FROM sprot GROUP BY cluster ORDER BY members ASC",
+        "FROM sprot GROUP BY cluster ORDER BY matched_members_desc, members_desc",
+        "FROM sprot GROUP BY cluster SELECT accession, gravy",
+        "FROM sprot SELECT matched_member_count",
+        "FROM structures SELECT centroid_accession",
+        "FROM sprot ORDER BY matched_members_desc",
+    ] {
+        assert!(
+            QueryStatement::parse(bad).is_err(),
+            "expected parse error for `{bad}`"
+        );
+    }
 }

@@ -10,7 +10,9 @@ mod lexer;
 mod predicates;
 pub mod query_stmt;
 
-pub use query_stmt::{QueryFromTarget, QuerySelectSpec, QueryStatement, SelectColumn};
+pub use query_stmt::{
+    QueryFromTarget, QueryGroupBy, QueryOrderBy, QuerySelectSpec, QueryStatement, SelectColumn,
+};
 
 use lexer::{SpannedToken, Token, tokenize};
 use predicates::{

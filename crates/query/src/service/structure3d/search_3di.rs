@@ -145,9 +145,8 @@ fn classify_3di_query_string<'a, S: VaultStorage>(
 }
 
 /// Canonical single-source `3Di` structural homology query router shared across `VaultService`,
-/// `VaultGroup` / federated search, CLI, MCP, `/api/v1/search?mode=3di`, and
-/// `/api/v1/p3d/search?mode=3di` (`INV-3DI-QUERY-CERTIFIED-FIRST-1`,
-/// `INV-3DI-QUERY-NO-SILENT-ID-FALLBACK-2`).
+/// `VaultGroup` / federated search, CLI, MCP, and `/api/v1/search?mode=3di`
+/// (`INV-3DI-QUERY-CERTIFIED-FIRST-1`, `INV-3DI-QUERY-NO-SILENT-ID-FALLBACK-2`).
 pub fn execute_3di_search_with_services<S: VaultStorage>(
     p3d: &std::sync::Arc<
         pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,

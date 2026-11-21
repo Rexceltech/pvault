@@ -11,9 +11,7 @@ use pvault_core::search::{
 use pvault_core::types::Percentage;
 use pvault_mcp::McpServer;
 use pvault_query::colabfold::{ColabFoldEnvMode, ColabFoldSearchMode, parse_colabfold_fasta};
-use pvault_query::reader::{
-    HomologSearchParams, MsaSubsamplingMode, PrositeScanMode, Structural3DiSearchParams,
-};
+use pvault_query::reader::{HomologSearchParams, MsaSubsamplingMode, Structural3DiSearchParams};
 use pvault_query::service::{
     ColabFoldSynthesisOptions, FederatedDedupMode, Geometry3dQuery, MetadataFilterSpec, VaultGroup,
     VaultService,
@@ -148,8 +146,6 @@ fn run_search_3di(
         min_pct_id_3di: min_ids.1.get(),
         min_cov: args.min_cov,
         max_e_value: args.max_eval,
-        min_plddt: args.min_plddt,
-        max_b_factor: args.max_b_factor,
         dedup_by_protein: args.dedup_by_protein,
         limit: args.limit,
     };
@@ -158,66 +154,6 @@ fn run_search_3di(
     let hits = group.search_3di_with_params(&resolved_query, &params_3di, filter)?;
 
     write_3di_search_results(args, &hits, out)
-}
-
-fn run_search_motif(
-    args: &SearchArgs,
-    group: &VaultGroup<LocalMmapStorage>,
-    filter: &MetadataFilterSpec,
-    pattern: &str,
-    out: &mut impl Write,
-) -> anyhow::Result<()> {
-    let scan_mode: PrositeScanMode = args.prosite_scan_mode.into();
-    let dto = group.search_prosite(
-        pattern,
-        filter,
-        args.limit,
-        scan_mode,
-        FederatedDedupMode::DeduplicateByAccessionAndLength,
-    )?;
-    if args.wants_json() {
-        let _ = writeln!(out, "{}", serde_json::to_string_pretty(&dto)?);
-        return Ok(());
-    }
-    if matches!(args.format, Some(CliOutputFormat::Tsv)) {
-        for hit in &dto.sample_hits {
-            writeln!(
-                out,
-                "{}\t{}\t{}\t{}\t{}",
-                hit.seq_id,
-                hit.cluster_id.unwrap_or(0),
-                hit.accession,
-                hit.seq_len,
-                hit.description
-            )?;
-        }
-        return Ok(());
-    }
-    if let Err(e) = writeln!(
-        out,
-        "Found {} matching member sequences",
-        dto.matched_seq_count
-    ) && e.kind() != std::io::ErrorKind::BrokenPipe
-    {
-        return Err(e.into());
-    }
-    for hit in &dto.sample_hits {
-        let tax_str = hit.taxon_label.as_deref().unwrap_or("-");
-        let cid_str = hit
-            .cluster_id
-            .map_or_else(|| "-".to_owned(), |c| c.to_string());
-        if let Err(e) = writeln!(
-            out,
-            "  seq_id={} cluster_id={cid_str} accession={} len={} tax={tax_str} desc=\"{}\"",
-            hit.seq_id, hit.accession, hit.seq_len, hit.description
-        ) {
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
-                break;
-            }
-            return Err(e.into());
-        }
-    }
-    Ok(())
 }
 
 fn write_homolog_search_results(
@@ -375,9 +311,6 @@ pub(crate) fn cmd_search(
             (min_pct_id, min_pct_id_3di),
             &mut out,
         ),
-        CliSearchMode::PrositeMotif(pattern) => {
-            run_search_motif(args, &group, &filter, pattern, &mut out)
-        }
         CliSearchMode::HomologQuery {
             query_seq,
             min_pct_id,
@@ -395,33 +328,25 @@ pub(crate) fn cmd_measure_3d(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let has_single_target = args.seq_id.is_some()
-        || args
-            .accession
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-
-    if !has_single_target && let Some(const_str) = raw_constellation {
-        return cmd_measure_3d_constellation_batch(&service, args, const_str);
-    }
 
     let pairs = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs(&args.pairs)?;
     let parsed_constellation = raw_constellation
         .map(pvault_3d::ConstellationSpec::parse)
         .transpose()?;
-    let report = if let Some(raw_id) = args.seq_id {
+    let report = if let Some(raw_id) = args.target.seq_id {
         let seq_id = pvault_core::types::SeqId::new(raw_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
         let mut query = Geometry3dQuery::new(seq_id, pairs);
         query.constellation = parsed_constellation;
         service.measure_3d_geometry(&query)?
-    } else if let Some(ref acc) = args.accession
+    } else if let Some(ref acc) = args.target.accession
         && !acc.trim().is_empty()
     {
         service.measure_3d_by_accession_with_constellation(acc, pairs, parsed_constellation)?
     } else {
-        anyhow::bail!("Provide --seq-id, --accession, or --constellation")
+        anyhow::bail!(
+            "Provide --seq-id or --accession (for vault-wide 3D constellation screening use `pvault query \"FROM ... WHERE triad = '...'\"`)"
+        )
     };
 
     if args.json {
@@ -470,54 +395,6 @@ pub(crate) fn cmd_measure_3d(
     for (alt_idx, alt) in report.constellation_alternatives.iter().enumerate() {
         println!("  Constellation Alternative #{}:", alt_idx + 2);
         for m in alt {
-            println!(
-                "    {}({})-{}({}) [{}]: {:.3} A",
-                m.res_a,
-                m.pos_a_1based,
-                m.res_b,
-                m.pos_b_1based,
-                m.atom_anchor,
-                m.distance_angstroms
-            );
-        }
-    }
-    Ok(())
-}
-
-fn cmd_measure_3d_constellation_batch(
-    service: &VaultService<LocalMmapStorage>,
-    args: &Measure3dArgs,
-    const_str: &str,
-) -> anyhow::Result<()> {
-    let batch = service.measure_3d_constellation_batch(
-        const_str,
-        args.where_clause.as_deref(),
-        args.limit.max(1),
-    )?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&batch.dto)?);
-        return Ok(());
-    }
-    println!(
-        "3D Constellation Batch Filter: spec=\"{}\" candidates={} stage1_passed={} matched={}",
-        batch.dto.constellation,
-        batch.dto.candidate_seq_count,
-        batch.dto.stage1_passed_count,
-        batch.dto.matched_seq_count
-    );
-    for hit in &batch.dto.hits {
-        let quality_str = if let Some(p) = hit.mean_plddt {
-            format!("plddt={p}")
-        } else if let Some(b) = hit.mean_b_factor {
-            format!("b_factor={b:.1}A^2")
-        } else {
-            "quality=unannotated".to_owned()
-        };
-        println!(
-            "  seq_id={} chain_id={} acc={} len={} {quality_str}",
-            hit.seq_id, hit.chain_id, hit.accession, hit.seq_len
-        );
-        for m in &hit.constellation_matches {
             println!(
                 "    {}({})-{}({}) [{}]: {:.3} A",
                 m.res_a,
@@ -678,7 +555,6 @@ mod tests {
         let args = SearchArgs {
             vault: vec![PathBuf::from("dummy.pvault")],
             target: CliSearchTarget {
-                pattern: None,
                 seq: Some("ACDEFGHIKLMNPQRSTVWY".to_owned()),
                 chain_3d: None,
             },
@@ -691,10 +567,7 @@ mod tests {
                 entropy_weighted: false,
                 two_pass: false,
             },
-            prosite_scan_mode: crate::CliPrositeScanMode::Deep,
             where_clause: None,
-            min_plddt: None,
-            max_b_factor: None,
             dedup_by_protein: false,
             limit: NonZeroU32::new(25).expect("nonzero"),
             format: Some(CliOutputFormat::BlastM8),
@@ -783,7 +656,6 @@ mod tests {
         let args = SearchArgs {
             vault: vec![PathBuf::from("dummy.pvault")],
             target: CliSearchTarget {
-                pattern: None,
                 seq: Some("ACDEFGHIKLMNPQRSTVWY".to_owned()),
                 chain_3d: None,
             },
@@ -796,10 +668,7 @@ mod tests {
                 entropy_weighted: false,
                 two_pass: false,
             },
-            prosite_scan_mode: crate::CliPrositeScanMode::Deep,
             where_clause: None,
-            min_plddt: None,
-            max_b_factor: None,
             dedup_by_protein: false,
             limit: NonZeroU32::new(25).expect("nonzero"),
             format: Some(CliOutputFormat::BlastM8),

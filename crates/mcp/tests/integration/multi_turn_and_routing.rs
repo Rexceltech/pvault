@@ -41,9 +41,9 @@ fn verify_handshake_and_scoped_search(
         id: json!(3),
         method: "tools/call".to_string(),
         params: json!({
-            "name": "pvault_filter_metadata",
+            "name": "pvault_query",
             "arguments": {
-                "where": "tax_id = 9606 AND len >= 30"
+                "query": "FROM default WHERE tax_id = 9606 AND len >= 30"
             }
         }),
     })?;
@@ -63,9 +63,9 @@ fn verify_handshake_and_scoped_search(
         id: json!(4),
         method: "tools/call".to_string(),
         params: json!({
-            "name": "pvault_filter_metadata",
+            "name": "pvault_query",
             "arguments": {
-                "where": format!("@{handle_1} AND motif = '[AC]-C-D-x(2)-G-H'")
+                "query": format!("FROM default WHERE @{handle_1} AND motif = '[AC]-C-D-x(2)-G-H'")
             }
         }),
     })?;
@@ -597,25 +597,25 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
 
     // Verify RM-42 server-side boolean handle set algebra via 4-Tier WHERE DSL (@h_xxxx, OR, AND NOT, NOT clusters_of(@h_xxxx))
     let h_fam0_val = server.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "where": "family = 'PF00001'" }),
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE family = 'PF00001'" }),
     )?;
     let h_fam0 = h_fam0_val["handle_id"].as_str().unwrap().to_string();
     assert_eq!(h_fam0_val["matched_seq_count"].as_u64(), Some(16));
     assert_eq!(h_fam0_val["matched_cluster_count"].as_u64(), Some(1));
 
     let h_fam1_val = server.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "where": "family = 'PF00002'" }),
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE family = 'PF00002'" }),
     )?;
     let h_fam1 = h_fam1_val["handle_id"].as_str().unwrap().to_string();
     assert_eq!(h_fam1_val["matched_seq_count"].as_u64(), Some(16));
 
     // Union of PF00001 (16 seqs) and PF00002 (16 seqs) -> 32 seqs across 2 clusters
     let h_union_val = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "where": format!("@{h_fam0} OR @{h_fam1}")
+            "query": format!("FROM default WHERE @{h_fam0} OR @{h_fam1}")
         }),
     )?;
     let h_union = h_union_val["handle_id"].as_str().unwrap().to_string();
@@ -624,9 +624,9 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
 
     // Subtract PF00002 via AND NOT -> back to 16 seqs in 1 cluster
     let h_excl_val = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "where": format!("@{h_union} AND NOT @{h_fam1}")
+            "query": format!("FROM default WHERE @{h_union} AND NOT @{h_fam1}")
         }),
     )?;
     assert_eq!(h_excl_val["matched_seq_count"].as_u64(), Some(16));
@@ -634,9 +634,9 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
 
     // Subset of PF00001 with tax_id=9606 (8 seqs out of 16 in cluster 0)
     let h_fam0_human_val = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "where": "family = 'PF00001' AND tax_id = 9606"
+            "query": "FROM default WHERE family = 'PF00001' AND tax_id = 9606"
         }),
     )?;
     let h_fam0_human = h_fam0_human_val["handle_id"].as_str().unwrap().to_string();
@@ -645,9 +645,9 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
 
     // NOT clusters_of(@h_fam0_human) on h_fam0_human (8 seqs in cluster 0) must remove ALL 16 seqs of cluster 0 from h_union (32 -> 16)
     let h_excl_clusters_val = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "where": format!("@{h_union} AND NOT clusters_of(@{h_fam0_human})")
+            "query": format!("FROM default WHERE @{h_union} AND NOT clusters_of(@{h_fam0_human})")
         }),
     )?;
     assert_eq!(h_excl_clusters_val["matched_seq_count"].as_u64(), Some(16));
@@ -658,11 +658,9 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
 
     // Zero-recomputation paging on bare handle reference `@h_union`
     let page_val = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "where": format!("@{h_union}"),
-            "offset": 0,
-            "limit": 3
+            "query": format!("FROM default WHERE @{h_union} LIMIT 3 OFFSET 0")
         }),
     )?;
     assert_eq!(page_val["handle_id"].as_str(), Some(h_union.as_str()));
@@ -684,10 +682,9 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         id: json!(23),
         method: "tools/call".to_string(),
         params: json!({
-            "name": "pvault_filter_metadata",
+            "name": "pvault_query",
             "arguments": {
-                "vault": "other_vault",
-                "where": format!("@{handle_2}")
+                "query": format!("FROM other_vault WHERE @{handle_2}")
             }
         }),
     })?;
@@ -721,12 +718,10 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
 fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
     let mut wide_sto = String::from("# STOCKHOLM 1.0\n#=GF ID WideCompaction\n#=GF AC PF90999.1\n");
     let wide_seq = "ACDEFGHIKLMNPQRSTVWY".repeat(16);
+    let long_desc = "Detailed cytosolic multidomain kinase test protein annotation ".repeat(14);
     for seq_idx in 0..64 {
         let name = format!("WIDE_{seq_idx:03}/1-320");
-        let _ = writeln!(
-            wide_sto,
-            "#=GS {name} DE TaxID=9606 Wide multidomain cytosolic test protein record {seq_idx} with rich metadata"
-        );
+        let _ = writeln!(wide_sto, "#=GS {name} DE TaxID=9606 {long_desc} #{seq_idx}");
         let _ = writeln!(wide_sto, "{name} {wide_seq}");
     }
     wide_sto.push_str("//\n");
@@ -747,19 +742,18 @@ fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
     let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
     let mut server = McpServer::new(reader);
 
-    // Request limit=64 with wide 240-aa inline fields (`include: ["sequence", "biophysics", "description", "histograms"]`)
-    // so dual-envelope (and raw 64-record array) exceeds 16,384 bytes,
+    // Request LIMIT 16 with wide inline fields (`SELECT accession, len, description, biophysics, sequence` + `histograms: true`)
+    // so both dual-envelope and single-envelope exceed 16,384 bytes,
     // triggering Stage B envelope deduplication + progressive array tail trimming.
     let resp_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
         id: json!(101),
         method: "tools/call".to_string(),
         params: json!({
-            "name": "pvault_filter_metadata",
+            "name": "pvault_query",
             "arguments": {
-                "limit": 64,
-                "sort": "soluble",
-                "include": ["sequence", "biophysics", "description", "histograms"]
+                "query": "FROM default ORDER BY soluble LIMIT 16 SELECT accession, len, description, biophysics, sequence",
+                "histograms": true
             }
         }),
     })?;
@@ -783,7 +777,7 @@ fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
     assert_eq!(payload["preview_truncated"].as_bool(), Some(true));
     assert_eq!(payload["has_more"].as_bool(), Some(true));
     let returned = payload["returned_count"].as_u64().expect("returned_count");
-    assert!(returned > 0 && returned < 64);
+    assert!(returned > 0 && returned < 16);
     assert_eq!(
         payload["records"].as_array().map(Vec::len),
         Some(usize::try_from(returned).unwrap())
@@ -792,12 +786,9 @@ fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
 
     // Page continuation via @handle_id and next_offset
     let page2_val = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "where": format!("@{handle_id}"),
-            "offset": returned,
-            "limit": 4,
-            "sort": "soluble"
+            "query": format!("FROM default WHERE @{handle_id} ORDER BY soluble LIMIT 4 OFFSET {returned}")
         }),
     )?;
     assert_eq!(page2_val["handle_id"].as_str(), Some(handle_id));
@@ -857,10 +848,10 @@ fn test_smart_vault_routing_discovery_where_inspect_and_federated_search() -> an
     // 2. Smart default vault routing on pvault_inspect_cluster(family_name: "PF00001") + where scoping
     verify_federated_group_mcp_routing(&mut server)?;
 
-    // 3. Smart default vault routing on pvault_filter_metadata(where: "family = 'PF00002'")
+    // 3. Smart default vault routing on pvault_query(FROM default WHERE family = 'PF00002' ...)
     let filt = server.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "where": "family = 'PF00002'", "limit": 3, "sort": "len_asc" }),
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE family = 'PF00002' ORDER BY len_asc LIMIT 3" }),
     )?;
     assert_eq!(filt["vault"].as_str(), Some("pfam_a"));
     assert_eq!(filt["matched_seq_count"].as_u64(), Some(16));
@@ -868,12 +859,9 @@ fn test_smart_vault_routing_discovery_where_inspect_and_federated_search() -> an
 
     // 4. Federated multi-vault motif filter + homolog sorting + wide output_path export
     let fed_prosite = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "vault": "all",
-            "where": "motif = 'A-C-D-E'",
-            "limit": 4,
-            "sort": "len_desc"
+            "query": "FROM all WHERE motif = 'A-C-D-E' ORDER BY len_desc LIMIT 4"
         }),
     )?;
     assert_eq!(fed_prosite["vault"].as_str(), Some("all"));
@@ -884,6 +872,21 @@ fn test_smart_vault_routing_discovery_where_inspect_and_federated_search() -> an
     assert!(hits[0]["accession"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(hits[0]["vault"].as_str().is_some());
     assert!(hits[0]["motif_spans"].is_array());
+
+    // 4b. Federated GROUP BY cluster query via pvault_query
+    let fed_clusters = server.call_tool(
+        "pvault_query",
+        &json!({
+            "query": "FROM curated WHERE tax_id = 9606 GROUP BY cluster ORDER BY matched_members_desc LIMIT 3",
+            "histograms": true
+        }),
+    )?;
+    assert_eq!(fed_clusters["kind"].as_str(), Some("clusters"));
+    assert_eq!(fed_clusters["matched_seq_count"].as_u64(), Some(25));
+    assert_eq!(fed_clusters["matched_cluster_count"].as_u64(), Some(4));
+    assert_eq!(fed_clusters["returned_count"].as_u64(), Some(3));
+    assert_eq!(fed_clusters["has_more"].as_bool(), Some(true));
+    assert!(fed_clusters["length_bucket_histogram"].is_array());
 
     let fed_homolog = server.call_tool(
         "pvault_search_homologs",
@@ -928,13 +931,10 @@ fn verify_federated_group_mcp_routing<S: pvault_storage::backend::VaultStorage>(
     assert_eq!(insp_group["member_count"].as_u64(), Some(16));
 
     let fed_meta = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "vault": "curated",
-            "where": "tax_id = 9606",
-            "offset": 1,
-            "limit": 3,
-            "include": ["histograms"]
+            "query": "FROM curated WHERE tax_id = 9606 LIMIT 3 OFFSET 1",
+            "histograms": true
         }),
     )?;
     assert_eq!(fed_meta["vault"].as_str(), Some("curated"));
@@ -962,73 +962,67 @@ fn verify_mcp_explain_plans<S: pvault_storage::backend::VaultStorage>(
 ) -> anyhow::Result<()> {
     // Federated standalone motif with `explain: true` must return QueryExplainPlanDto (< 4,096 B) without scanning motifs
     let fed_motif_explain = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "vault": "curated",
-            "where": "motif = 'A-C-D'",
-            "explain": true,
-            "sort": "gravy_desc",
-            "offset": 0,
-            "limit": 10
+            "query": "FROM curated WHERE motif = 'A-C-D' ORDER BY gravy_desc LIMIT 10 OFFSET 0",
+            "explain": true
         }),
     )?;
-    assert!(fed_motif_explain.get("top_level_strategy").is_some());
+    assert_eq!(fed_motif_explain["kind"].as_str(), Some("explain"));
+    assert!(
+        fed_motif_explain["plan"]
+            .get("top_level_strategy")
+            .is_some()
+    );
     assert!(serde_json::to_string(&fed_motif_explain)?.len() <= 4_096);
 
-    // Single-vault OR Top-K eligibility reflects effective inline/export pagination window
-    let or_ok = server.call_tool(
-        "pvault_filter_metadata",
+    // Inline `pvault_query` returns exact summary counts (SummaryWithCounts), so OR Top-K pushdown is disabled.
+    let or_inline = server.call_tool(
+        "pvault_query",
         &json!({
-            "vault": "pfam_a",
-            "where": "(gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10)",
-            "explain": true,
-            "sort": "gravy_desc",
-            "offset": 0,
-            "limit": 10
+            "query": "FROM pfam_a WHERE (gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10) ORDER BY gravy_desc LIMIT 10 OFFSET 0",
+            "explain": true
         }),
     )?;
     assert_eq!(
-        or_ok["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
-        Some(true)
+        or_inline["plan"]["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
+        Some(false)
     );
     assert!(
-        or_ok["or_branches"][0]["est_survival_permille"]
+        or_inline["plan"]["or_branches"][0]["est_survival_permille"]
             .as_u64()
             .is_some()
     );
 
-    let or_overflow_inline = server.call_tool(
-        "pvault_filter_metadata",
+    // Summary-free `output_path` export `explain: true` enables OR Top-K pushdown within MAX_SORT_WINDOW
+    // and never creates the output file on disk.
+    let or_export_ok = server.call_tool(
+        "pvault_query",
         &json!({
-            "vault": "pfam_a",
-            "where": "(gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10)",
+            "query": "FROM pfam_a WHERE (gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10) ORDER BY gravy_desc LIMIT 10 OFFSET 0",
             "explain": true,
-            "sort": "gravy_desc",
-            "offset": 49_995,
-            "limit": 10
+            "output_path": "/tmp/explain_only_ok_unused.fasta"
         }),
     )?;
     assert_eq!(
-        or_overflow_inline["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
-        Some(false)
+        or_export_ok["plan"]["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
+        Some(true)
     );
+    assert!(!std::path::Path::new("/tmp/explain_only_ok_unused.fasta").exists());
 
     let or_overflow_export = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "vault": "pfam_a",
-            "where": "(gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10)",
+            "query": "FROM pfam_a WHERE (gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10) ORDER BY gravy_desc LIMIT 5000 OFFSET 46000",
             "explain": true,
-            "sort": "gravy_desc",
-            "output_path": "/tmp/explain_only_unused.fasta",
-            "offset": 46_000,
-            "limit": 5_000
+            "output_path": "/tmp/explain_only_unused.fasta"
         }),
     )?;
     assert_eq!(
-        or_overflow_export["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
+        or_overflow_export["plan"]["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
         Some(false)
     );
+    assert!(!std::path::Path::new("/tmp/explain_only_unused.fasta").exists());
 
     Ok(())
 }
@@ -1039,18 +1033,47 @@ fn verify_wide_file_exports<S: pvault_storage::backend::VaultStorage>(
 ) -> anyhow::Result<()> {
     let tsv_path = tmp_dir.join("pf00001_wide.tsv");
     let export_res = server.call_tool(
-        "pvault_filter_metadata",
+        "pvault_query",
         &json!({
-            "vault": "pfam_a",
-            "where": "family = 'PF00001'",
+            "query": "FROM pfam_a WHERE family = 'PF00001'",
             "output_path": tsv_path.to_str().unwrap()
         }),
     )?;
     assert_eq!(export_res["exported_rows"].as_u64(), Some(16));
     assert_eq!(export_res["format"].as_str(), Some("tsv"));
+    assert!(export_res["handle_id"].is_null());
     let tsv_text = std::fs::read_to_string(&tsv_path)?;
     assert_eq!(tsv_text.lines().count(), 17); // header + 16 rows
     assert!(tsv_text.lines().next().unwrap().ends_with("\tsequence"));
+
+    let proj_tsv_path = tmp_dir.join("pf00001_projected.tsv");
+    let proj_res = server.call_tool(
+        "pvault_query",
+        &json!({
+            "query": "FROM pfam_a WHERE family = 'PF00001' SELECT accession, len, tax_id LIMIT 5",
+            "output_path": proj_tsv_path.to_str().unwrap()
+        }),
+    )?;
+    assert_eq!(proj_res["exported_rows"].as_u64(), Some(5));
+    let proj_text = std::fs::read_to_string(&proj_tsv_path)?;
+    assert_eq!(proj_text.lines().next(), Some("accession\tlen\ttax_id"));
+    assert_eq!(proj_text.lines().count(), 6);
+
+    let cluster_tsv_path = tmp_dir.join("clusters_export.tsv");
+    let cluster_res = server.call_tool(
+        "pvault_query",
+        &json!({
+            "query": "FROM pfam_a WHERE tax_id = 9606 GROUP BY cluster SELECT cluster_id, family_name, matched_members",
+            "output_path": cluster_tsv_path.to_str().unwrap()
+        }),
+    )?;
+    assert_eq!(cluster_res["exported_rows"].as_u64(), Some(3));
+    let cluster_text = std::fs::read_to_string(&cluster_tsv_path)?;
+    assert_eq!(
+        cluster_text.lines().next(),
+        Some("cluster_id\tfamily\tmatched_member_count")
+    );
+    assert_eq!(cluster_text.lines().count(), 4);
 
     let fasta_path = tmp_dir.join("lookup.fasta");
     let lookup_exp = server.call_tool(
@@ -1209,16 +1232,16 @@ fn test_mcp_pagination_exhaustion_and_lookup_non_silent_limit_truncation() -> an
 
     // 3. Pagination exhaustion & past-end offset must have `has_more: false` and NO `next_offset`
     let p_last = server.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "offset": 24, "limit": 10 }),
+        "pvault_query",
+        &json!({ "query": "FROM default LIMIT 10 OFFSET 24" }),
     )?;
     assert_eq!(p_last["returned_count"].as_u64(), Some(6));
     assert_eq!(p_last["has_more"].as_bool(), Some(false));
     assert!(p_last.get("next_offset").is_none());
 
     let p_past_end = server.call_tool(
-        "pvault_filter_metadata",
-        &json!({ "offset": 30, "limit": 10 }),
+        "pvault_query",
+        &json!({ "query": "FROM default LIMIT 10 OFFSET 30" }),
     )?;
     assert_eq!(p_past_end["returned_count"].as_u64(), Some(0));
     assert_eq!(p_past_end["has_more"].as_bool(), Some(false));

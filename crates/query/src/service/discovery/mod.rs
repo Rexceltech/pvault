@@ -11,9 +11,11 @@ pub use federated::{
     federated_search_prosite,
 };
 pub use federated_filter::{
-    FederatedClusterFilterPageRequest, federated_explain_filter_metadata,
-    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
-    federated_filter_metadata_with_summary, federated_materialize_filtered_seq_page,
+    FederatedClusterFilterPageRequest, encode_cluster_centroid_fasta,
+    federated_explain_filter_metadata, federated_explain_filter_metadata_with_mode,
+    federated_export_filtered_cluster_fasta, federated_export_filtered_fasta,
+    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
+    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
 };
 
 use crate::dsl::FilterPageRequest;

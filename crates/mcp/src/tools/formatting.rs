@@ -1,14 +1,12 @@
 //! MCP Inline JSON Compaction & Response Formatting (`pvault_mcp::tools::formatting`).
 
 use super::cap_inline_sequence;
-use super::decode_seq_string;
 use crate::handle_store::ResultSetEntry;
-use crate::protocol::{
-    FilterProjectionMask, LookupProjectionMask, OverviewProjectionMask, SearchProjectionMask,
-};
+use crate::protocol::{LookupProjectionMask, OverviewProjectionMask, SearchProjectionMask};
 use pvault_core::types::{MemberSpan1, Residue, SeqId};
 use pvault_query::dsl::{
-    FieldPredicate, FilterExpr, FilterSortOrder, FilteredSeqRecordDto, PredicatePolarity,
+    FieldPredicate, FilterExpr, FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
+    PredicatePolarity,
 };
 use pvault_query::prosite::PrositePattern;
 use pvault_query::service::{
@@ -102,7 +100,6 @@ fn select_requests_column(
 fn insert_structure_chain_optional_fields(
     map: &mut serde_json::Map<String, Value>,
     chain: &pvault_query::service::QueryStructureChainDto,
-    mask: FilterProjectionMask,
     select: &pvault_query::dsl::QuerySelectSpec,
     sort: FilterSortOrder,
 ) {
@@ -149,8 +146,7 @@ fn insert_structure_chain_optional_fields(
             map.insert("cofactors_truncated".to_owned(), json!(true));
         }
     }
-    let want_desc = mask.has_description() || select_requests_column(select, &[Sc::Description]);
-    if want_desc && !chain.description.is_empty() {
+    if select_requests_column(select, &[Sc::Description]) && !chain.description.is_empty() {
         let mut end = chain.description.len().min(MAX_INLINE_CHAIN_DESC_BYTES);
         while end > 0 && !chain.description.is_char_boundary(end) {
             end -= 1;
@@ -162,7 +158,8 @@ fn insert_structure_chain_optional_fields(
         };
         map.insert("description".to_owned(), json!(preview));
     }
-    if (mask.has_biophysics() || select.needs_biophysics())
+    if matches!(select, pvault_query::dsl::QuerySelectSpec::Columns(_))
+        && select.needs_biophysics()
         && let Some(ref bio) = chain.biophysics
     {
         map.insert("biophysics".to_owned(), json!(bio));
@@ -171,7 +168,6 @@ fn insert_structure_chain_optional_fields(
 
 pub(super) fn format_structure_chain_inline(
     chain: &pvault_query::service::QueryStructureChainDto,
-    mask: FilterProjectionMask,
     select: &pvault_query::dsl::QuerySelectSpec,
     sort: FilterSortOrder,
 ) -> Value {
@@ -200,7 +196,7 @@ pub(super) fn format_structure_chain_inline(
     if let Some(res) = chain.resolution_angstroms {
         map.insert("resolution_angstroms".to_owned(), json!(res));
     }
-    insert_structure_chain_optional_fields(&mut map, chain, mask, select, sort);
+    insert_structure_chain_optional_fields(&mut map, chain, select, sort);
     Value::Object(map)
 }
 
@@ -317,7 +313,6 @@ fn insert_sorted_biophysics_metric(
 pub(super) fn format_filter_record_inline<S: VaultStorage>(
     reader: &pvault_storage::reader::VaultReader<S>,
     rec: &FilteredSeqRecordDto,
-    mask: FilterProjectionMask,
     sort: FilterSortOrder,
     motif_patterns: &[&PrositePattern],
 ) -> Value {
@@ -348,18 +343,34 @@ pub(super) fn format_filter_record_inline<S: VaultStorage>(
     if !spans.is_empty() {
         map.insert("motif_spans".to_owned(), json!(spans));
     }
-    if mask.has_description() {
-        map.insert("description".to_owned(), json!(&rec.description));
+    insert_sorted_biophysics_metric(&mut map, rec, sort);
+    Value::Object(map)
+}
+
+pub(super) fn format_cluster_record_inline(c: &FilteredClusterRecordDto) -> Value {
+    let mut map = serde_json::Map::with_capacity(10);
+    if let Some(ref v) = c.vault {
+        map.insert("vault".to_owned(), json!(v));
     }
-    if mask.has_biophysics() {
-        map.insert("biophysics".to_owned(), json!(&rec.biophysics));
-    } else {
-        insert_sorted_biophysics_metric(&mut map, rec, sort);
+    map.insert("cluster_id".to_owned(), json!(c.cluster_id));
+    if let Some(fid) = c.family_id {
+        map.insert("family_id".to_owned(), json!(fid));
     }
-    if mask.has_sequence() {
-        let seq = cap_inline_sequence(decode_seq_string(reader, rec.seq_id));
-        map.insert("sequence".to_owned(), json!(seq));
+    if let Some(ref fname) = c.family_name {
+        map.insert("family_name".to_owned(), json!(fname));
     }
+    map.insert("centroid_seq_id".to_owned(), json!(c.centroid_seq_id));
+    map.insert(
+        "centroid_accession".to_owned(),
+        json!(&c.centroid_accession),
+    );
+    map.insert("centroid_len".to_owned(), json!(c.centroid_len));
+    map.insert("member_count".to_owned(), json!(c.member_count));
+    map.insert(
+        "matched_member_count".to_owned(),
+        json!(c.matched_member_count),
+    );
+    map.insert("has_3d".to_owned(), json!(c.has_3d));
     Value::Object(map)
 }
 
@@ -368,14 +379,15 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
     entry: &ResultSetEntry,
     summary: &MetadataFilterSummaryDto,
     expr: &FilterExpr,
-    mask: FilterProjectionMask,
+    sort_wire: &str,
+    include_histograms: bool,
 ) -> Value {
     let mut motif_patterns = Vec::new();
     extract_positive_prosite_patterns(expr, &mut motif_patterns);
     let records: Vec<Value> = summary
         .records
         .iter()
-        .map(|rec| format_filter_record_inline(reader, rec, mask, summary.sort, &motif_patterns))
+        .map(|rec| format_filter_record_inline(reader, rec, summary.sort, &motif_patterns))
         .collect();
     let returned_count = records.len();
     let has_more = summary.has_more && returned_count > 0;
@@ -388,11 +400,11 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
         "offset": summary.offset,
         "limit": summary.limit,
         "returned_count": returned_count,
-        "sort": summary.sort.as_str(),
+        "sort": sort_wire,
         "has_more": has_more,
         "records": records,
     });
-    if mask.has_histograms() {
+    if include_histograms {
         out["length_bucket_histogram"] = json!(summary.length_bucket_histogram);
         out["top_tax_ids"] = json!(summary.top_tax_ids);
         out["top_superkingdoms"] = json!(summary.top_superkingdoms);

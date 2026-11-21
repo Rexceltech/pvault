@@ -1,11 +1,7 @@
 //! Typed MCP Tool Parameter ADTs, Niche-Optimized Projection Masks, and Wire Validations.
 
-use pvault_core::types::{Percentage, Residue};
+use pvault_core::types::Residue;
 use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
-use pvault_query::dsl::{
-    FilterBiophysicsMode, FilterDescriptionPolicy, FilterFloatPrecision, FilterRecordProjection,
-    FilterSortChain, FilterSortOrder,
-};
 use pvault_query::reader::{
     AsrSubstitutionModel, ColumnConstraint, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
 };
@@ -102,64 +98,6 @@ define_projection_mask! {
     }
 }
 
-/// Niche-optimized optional field projection for `pvault_filter_metadata`.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FilterIncludeField {
-    Sequence = 1,
-    Biophysics = 2,
-    Description = 3,
-    Histograms = 4,
-}
-
-const _: () = assert!(core::mem::size_of::<Option<FilterIncludeField>>() == 1);
-
-define_projection_mask! {
-    /// Compact stack-allocated bitset of `FilterIncludeField` flags.
-    pub struct FilterProjectionMask(FilterIncludeField) {
-        has_sequence => Sequence,
-        has_biophysics => Biophysics,
-        has_description => Description,
-        has_histograms => Histograms,
-    }
-}
-
-impl FilterProjectionMask {
-    /// Maps this MCP projection mask and `float_precision` into a [`FilterRecordProjection`],
-    /// skipping `.pvpack` `HeaderPage` decompression when `description` is omitted and using
-    /// $O(1)$ quantized Section 6 `SoaBiophysView` metrics under `Quantized` precision
-    /// (`INV-PHASE2-PREFETCH-AND-PROJECTION`, `INV-DSL-FLOAT-PRECISION-1`).
-    #[inline]
-    #[must_use]
-    pub const fn to_record_projection(
-        self,
-        float_precision: FilterFloatPrecision,
-    ) -> FilterRecordProjection {
-        let description = if self.has_description() {
-            FilterDescriptionPolicy::IncludeDescription
-        } else {
-            FilterDescriptionPolicy::SkipDescription
-        };
-        let biophysics = if float_precision.is_exact() {
-            FilterBiophysicsMode::ExactResidueDecode
-        } else {
-            FilterBiophysicsMode::SoaQuantizedFast
-        };
-        FilterRecordProjection::new(description, biophysics)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn to_record_projection_chain(
-        self,
-        _sort_chain: FilterSortChain,
-        float_precision: FilterFloatPrecision,
-    ) -> FilterRecordProjection {
-        self.to_record_projection(float_precision)
-    }
-}
-
 /// Niche-optimized optional field projection for `pvault_search_homologs`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -178,19 +116,6 @@ define_projection_mask! {
         has_description => Description,
     }
 }
-
-/// Niche-optimized PROSITE scan depth mode (`Option<McpPrositeScanMode>` is 1 byte).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum McpPrositeScanMode {
-    CentroidFast = 1,
-    #[default]
-    #[serde(alias = "member_verified")]
-    Deep = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<Option<McpPrositeScanMode>>() == 1);
 
 /// Niche-optimized bulk file export format (`Option<McpExportFormat>` is 1 byte).
 #[repr(u8)]
@@ -233,7 +158,7 @@ impl McpExportFormat {
     }
 }
 
-/// Validated bulk export specification for `lookup`, `filter`, and `search`.
+/// Validated bulk export specification for `lookup`, `query`, and `search`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpExportSpec {
     pub path: String,
@@ -253,65 +178,20 @@ impl McpExportSpec {
     }
 }
 
-/// Typed parameters for `pvault_filter_metadata`.
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct FilterMetadataParams {
-    #[serde(default)]
-    pub vault: Option<String>,
-    #[serde(rename = "where", default)]
-    pub where_clause: Option<String>,
-    #[serde(default)]
-    pub query: Option<String>,
-    #[serde(default)]
-    pub offset: u64,
-    #[serde(default)]
-    pub limit: Option<u16>,
-    #[serde(default, alias = "sort_by")]
-    pub sort: Option<String>,
-    #[serde(default)]
-    pub prosite_scan_mode: Option<McpPrositeScanMode>,
-    #[serde(default)]
-    pub float_precision: Option<FilterFloatPrecision>,
-    #[serde(default)]
-    pub include: Vec<FilterIncludeField>,
-    #[serde(default)]
-    pub output_path: Option<String>,
+/// Typed parameters for `pvault_query` (strictly 4 fields; rejects legacy `pvault_filter_metadata` keys).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryParams {
+    pub query: String,
     #[serde(default)]
     pub explain: bool,
+    #[serde(default)]
+    pub histograms: bool,
+    #[serde(default)]
+    pub output_path: Option<String>,
 }
 
-impl FilterMetadataParams {
-    #[inline]
-    #[must_use]
-    pub const fn resolved_float_precision(&self) -> FilterFloatPrecision {
-        match self.float_precision {
-            Some(p) => p,
-            None => FilterFloatPrecision::Quantized,
-        }
-    }
-    /// Resolves `self.sort` via [`FilterSortChain::parse_str`] (supporting single keys, SQL-style `<field> ASC|DESC`, and up to 4 comma-separated keys).
-    pub fn resolved_sort_chain(&self) -> anyhow::Result<FilterSortChain> {
-        let Some(ref raw) = self.sort else {
-            return Ok(FilterSortChain::from_single(FilterSortOrder::SeqIdAsc));
-        };
-        FilterSortChain::parse_str(raw).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Invalid sort order '{raw}' for pvault_filter_metadata (expected e.g. 'seq_id_asc', 'len_asc', 'len_desc', 'pct_id_desc', 'cov_desc', 'members_desc', 'gravy_asc'/'soluble', 'gravy_desc'/'hydrophobic', 'pi_asc', 'pi_desc', 'charge_asc', 'charge_desc', 'ai_desc', 'entropy_desc', 'cys_asc', 'cys_pct_asc', 'aromatic_pct_desc', 'pro_pct_desc', 'fcr_desc', 'mw_asc', 'mw_desc', 'a280_desc', 'longest_idr_desc', 'tm_helices_desc', 'coiled_coils_desc', or comma-separated multi-key sort)"
-            )
-        })
-    }
-
-    /// Resolves the primary [`FilterSortOrder`] for `self.sort`.
-    pub fn resolved_sort(&self) -> anyhow::Result<FilterSortOrder> {
-        Ok(self.resolved_sort_chain()?.primary())
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn projection_mask(&self) -> FilterProjectionMask {
-        FilterProjectionMask::from_slice(&self.include)
-    }
-
+impl QueryParams {
     pub fn export_spec(&self) -> anyhow::Result<Option<McpExportSpec>> {
         McpExportSpec::parse_opt(self.output_path.as_deref())
     }
@@ -480,10 +360,6 @@ pub struct SearchHomologsParams {
     pub min_cov: u8,
     #[serde(default)]
     pub max_e_value: Option<f64>,
-    #[serde(default)]
-    pub min_plddt: Option<u8>,
-    #[serde(default)]
-    pub max_b_factor: Option<f32>,
     #[serde(default)]
     pub dedup_by_protein: bool,
     #[serde(default)]
@@ -709,7 +585,7 @@ impl EvaluateConstructParams {
     }
 }
 
-/// Typed parameters for `pvault_measure_3d_geometry`.
+/// Typed parameters for `pvault_measure_3d_geometry` (single-structure target required).
 #[derive(Clone, Debug, Deserialize)]
 pub struct Measure3dGeometryParams {
     #[serde(default)]
@@ -722,8 +598,6 @@ pub struct Measure3dGeometryParams {
     pub residue_pairs: Vec<[usize; 2]>,
     #[serde(default)]
     pub constellation: Option<String>,
-    #[serde(rename = "where", default)]
-    pub where_clause: Option<String>,
     #[serde(default)]
     pub export_pdb: bool,
     #[serde(default)]
@@ -745,7 +619,9 @@ impl Measure3dGeometryParams {
         {
             Ok(Measure3dTarget::ByAccession(acc.trim().to_owned()))
         } else {
-            anyhow::bail!("Either seq_id or accession must be provided")
+            anyhow::bail!(
+                "Either seq_id or accession must be provided (for vault-wide 3D constellation screening, use pvault_query with WHERE triad = '...')"
+            )
         }
     }
 }
@@ -767,8 +643,6 @@ const _: () = assert!(core::mem::size_of::<Option<McpHeaderFormat>>() == 1);
 pub enum MsaSynthesisRequest {
     ClusterOrHandle {
         target: String,
-        min_pct_id: Percentage,
-        min_cov: Percentage,
         col_start: Option<u16>,
         col_count: Option<u16>,
         query_residues: Vec<Residue>,
@@ -795,10 +669,6 @@ pub struct MaterializeMsaParams {
     pub output_path: Option<String>,
     #[serde(default)]
     pub max_sequences: Option<usize>,
-    #[serde(default)]
-    pub min_pct_id: Option<u8>,
-    #[serde(default)]
-    pub min_cov: Option<u8>,
     #[serde(rename = "where", default)]
     pub where_clause: Option<String>,
     #[serde(default)]
@@ -858,10 +728,6 @@ impl MaterializeMsaParams {
                 })
             }
             (Some(target), None) => {
-                let min_pct_id = Percentage::new(self.min_pct_id.unwrap_or(0))
-                    .ok_or_else(|| anyhow::anyhow!("min_pct_id must be in 0..=100"))?;
-                let min_cov = Percentage::new(self.min_cov.unwrap_or(0))
-                    .ok_or_else(|| anyhow::anyhow!("min_cov must be in 0..=100"))?;
                 if matches!(self.col_count, Some(0)) {
                     anyhow::bail!("col_count must be > 0");
                 }
@@ -881,8 +747,6 @@ impl MaterializeMsaParams {
                 };
                 Ok(MsaSynthesisRequest::ClusterOrHandle {
                     target: target.to_owned(),
-                    min_pct_id,
-                    min_cov,
                     col_start: self.col_start,
                     col_count: self.col_count,
                     query_residues,

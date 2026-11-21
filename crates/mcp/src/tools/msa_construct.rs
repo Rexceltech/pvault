@@ -33,8 +33,6 @@ struct MsaMaterializeContext<'a, S: VaultStorage> {
     svc: &'a VaultService<S>,
     params: &'a MaterializeMsaParams,
     query_residues: &'a [Residue],
-    min_pct: Percentage,
-    min_cov: Percentage,
     col_start: Option<u16>,
     col_count: Option<u16>,
     header_format: McpHeaderFormat,
@@ -102,7 +100,7 @@ impl<S: VaultStorage> McpServer<S> {
         let max_rows =
             NonZeroU32::new(u32::try_from(raw_max).unwrap_or(1_000)).unwrap_or(NonZeroU32::MIN);
         let mut mc_query = MultiClusterMsaQuery::new("query", ctx.query_residues);
-        mc_query.min_centroid_pct_id = ctx.min_pct;
+        mc_query.min_centroid_pct_id = Percentage::ZERO;
         mc_query.max_clusters =
             NonZeroU16::new(u16::try_from(cluster_ids.len().min(64)).unwrap_or(8))
                 .unwrap_or(NonZeroU16::MIN);
@@ -111,10 +109,8 @@ impl<S: VaultStorage> McpServer<S> {
         mc_query.filter = ClusterFacetFilter {
             tax_ids: &[],
             exclude_tax_ids: &[],
-            pct_id: PercentageRange::new(ctx.min_pct, Percentage::FULL)
-                .unwrap_or(PercentageRange::ALL),
-            coverage: PercentageRange::new(ctx.min_cov, Percentage::FULL)
-                .unwrap_or(PercentageRange::ALL),
+            pct_id: PercentageRange::ALL,
+            coverage: PercentageRange::ALL,
             candidate_seqs: ctx.where_bm,
             ..Default::default()
         };
@@ -208,8 +204,6 @@ impl<S: VaultStorage> McpServer<S> {
             ),
             MsaSynthesisRequest::ClusterOrHandle {
                 target,
-                min_pct_id,
-                min_cov,
                 col_start,
                 col_count,
                 query_residues,
@@ -248,8 +242,6 @@ impl<S: VaultStorage> McpServer<S> {
                     svc: &svc,
                     params: &params,
                     query_residues: &query_residues,
-                    min_pct: min_pct_id,
-                    min_cov,
                     col_start,
                     col_count,
                     header_format,
@@ -341,10 +333,8 @@ impl<S: VaultStorage> McpServer<S> {
             filter: ClusterFacetFilter {
                 tax_ids: &[],
                 exclude_tax_ids: &[],
-                pct_id: PercentageRange::new(ctx.min_pct, Percentage::FULL)
-                    .unwrap_or(PercentageRange::ALL),
-                coverage: PercentageRange::new(ctx.min_cov, Percentage::FULL)
-                    .unwrap_or(PercentageRange::ALL),
+                pct_id: PercentageRange::ALL,
+                coverage: PercentageRange::ALL,
                 candidate_seqs: ctx.where_bm,
                 ..Default::default()
             },

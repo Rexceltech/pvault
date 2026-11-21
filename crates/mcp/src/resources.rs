@@ -117,15 +117,15 @@ pub fn list_resources_payload() -> Value {
             },
             {
                 "uri": "pvault://schema/sort-and-projections",
-                "name": "Sort Orders (sort), Field Projections (include) & Bulk Exports (output_path)",
+                "name": "Sort Orders (ORDER BY), SELECT Projections & Bulk Exports (output_path)",
                 "mimeType": "application/json",
-                "description": "Valid 'sort' values for pvault_filter_metadata and pvault_search_homologs, O(1) quantized Section 6 vs .pvpack 'include' projections, and wide .tsv/.jsonl/.fasta 'output_path' exports."
+                "description": "Valid ORDER BY sort keys for pvault_query (sequence & GROUP BY cluster) and pvault_search_homologs, SELECT column projection, PRECISION QUANTIZED|EXACT, and .tsv/.jsonl/.fasta output_path exports."
             },
             {
                 "uri": "pvault://guides/workflows",
                 "name": "Multi-Tool Agent Playbooks & Handle Chaining",
                 "mimeType": "application/json",
-                "description": "Canonical multi-step recipes chaining pvault_search_homologs -> @h_xxxx -> pvault_filter_metadata -> pvault_inspect_cluster / pvault_evaluate_construct / pvault_materialize_msa."
+                "description": "Canonical multi-step recipes chaining pvault_search_homologs -> @h_xxxx -> pvault_query -> pvault_inspect_cluster / pvault_evaluate_construct / pvault_materialize_msa."
             }
         ]
     })
@@ -608,9 +608,9 @@ fn read_prosite_and_3di_schema() -> Value {
 
 fn read_sort_and_projections_schema() -> Value {
     json!({
-        "sort_parameter": "sort",
+        "sort_parameter": "ORDER BY (pvault_query) / sort (pvault_search_homologs)",
         "sort_values": {
-            "pvault_filter_metadata": [
+            "pvault_query": [
                 "seq_id_asc / seq_id_desc",
                 "len_asc / len_desc",
                 "centroid_len_asc / centroid_len_desc",
@@ -638,6 +638,12 @@ fn read_sort_and_projections_schema() -> Value {
                 "helix_pct_desc",
                 "sheet_pct_desc"
             ],
+            "pvault_query_group_by_cluster": [
+                "cluster_id_asc",
+                "matched_members_desc / matched_members_asc",
+                "members_desc",
+                "centroid_len_desc / centroid_len_asc"
+            ],
             "pvault_search_homologs_1d": [
                 "score_desc",
                 "pct_id_desc",
@@ -656,17 +662,15 @@ fn read_sort_and_projections_schema() -> Value {
             ]
         },
         "sort_notes": {
-            "pvault_filter_metadata.pct_id": "Sorts by stored pct_id_to_centroid (identity to cluster centroid, NOT search-query identity when refining @h_xxxx handles).",
-            "pvault_filter_metadata.float_precision": "quantized (default: O(1) SoA 8-bit grid + exact PVOVF1/cys_pct/pro_pct) or exact (opt-in: exact f32 predicate + tie-band sort).",
-            "pvault_filter_metadata.explain": "explain=true returns only the query execution plan and selectivity estimates (no handle_id or rows)."
+            "pvault_query.pct_id": "Sorts by stored pct_id_to_centroid (identity to cluster centroid, NOT search-query identity when refining @h_xxxx handles).",
+            "pvault_query.precision": "PRECISION QUANTIZED (default: O(1) SoA 8-bit grid + PVOVF1) or PRECISION EXACT (opt-in exact f32 refinement).",
+            "pvault_query.explain": "explain=true returns only the query execution plan (zero scans, no handle_id or file write)."
         },
-        "include_projections": {
-            "pvault_filter_metadata": {
-                "default_omitted": "Returns narrow core row (seq_id, accession, cluster_id, length, tax_id) at ~100 B/row with zero .pvpack decompression.",
-                "biophysics": "Reads O(1) quantized Section 6 SoaBiophysView metrics (pi, charge, gravy, cys, max_hydro_19, etc.).",
-                "sequence": "Decodes full amino-acid sequence from rANS .pvpack delta slab.",
-                "description": "Decompresses Zstd HeaderPage description string.",
-                "histograms": "Includes corpus-wide length, pI, GRAVY, and taxonomy facet distributions."
+        "select_and_histograms": {
+            "pvault_query": {
+                "default_select": "Narrow core row (~100 B/row, zero .pvpack HeaderPage decompression).",
+                "explicit_select": "Use SELECT <cols> for biophysics, description, centroid_description, sequence, or cluster columns.",
+                "histograms": "histograms=true opts into length_bucket_histogram, top_tax_ids, and top_superkingdoms (default false)."
             },
             "pvault_lookup_accession": {
                 "default": "Always includes full untruncated sequence inline (with automatic exact -> UniProt stem fallback).",
@@ -675,12 +679,8 @@ fn read_sort_and_projections_schema() -> Value {
         },
         "wide_file_exports": {
             "parameter": "output_path (*.tsv, *.jsonl, *.fasta, *.json, *.nwk)",
-            "supported_tools": ["pvault_lookup_accession", "pvault_filter_metadata", "pvault_search_homologs", "pvault_inspect_cluster", "pvault_materialize_msa"],
-            "behavior": "In stdio mode writes full records/trees directly to local output_path; over remote HTTP MCP omit output_path to receive a downloadable download_url (client-supplied output_path is rejected on remote HTTP)."
-        },
-        "explain_behavior": {
-            "parameter": "explain: true (pvault_filter_metadata)",
-            "behavior": "Returns the cost-based query execution plan only (omits data rows and does not mint a ResultSetHandleId)."
+            "supported_tools": ["pvault_lookup_accession", "pvault_query", "pvault_search_homologs", "pvault_inspect_cluster", "pvault_materialize_msa"],
+            "behavior": "In stdio mode writes up to 5000 rows directly to local output_path (honoring OFFSET/LIMIT/SELECT); over remote HTTP MCP omit output_path."
         }
     })
 }
@@ -693,7 +693,7 @@ fn read_workflows_guide() -> Value {
                 "title": "1. Soluble & Expressible Homolog Replacement",
                 "steps": [
                     "Step 1: Call pvault_search_homologs(query='<target_seq>', mode='homolog_align', min_pct_id=30) -> returns session handle '@h_0001'.",
-                    "Step 2: Call pvault_filter_metadata(where='@h_0001 AND @preset:ecoli_soluble_workhorse AND motif != \\'@n_glycosylation\\'', sort='gravy_asc', include=['biophysics']) -> ranks soluble, tag-ready homologs and returns '@h_0002'.",
+                    "Step 2: Call pvault_query(query=\"FROM default WHERE @h_0001 AND @preset:ecoli_soluble_workhorse AND motif != '@n_glycosylation' ORDER BY gravy ASC LIMIT 8 SELECT accession, len, gravy, pi\") -> ranks soluble, tag-ready homologs and returns '@h_0002'.",
                     "Step 3: Call pvault_measure_3d_geometry(seq_id=<top_hit_seq_id>) to verify active-site 3D constellation and pLDDT."
                 ]
             },
@@ -710,8 +710,8 @@ fn read_workflows_guide() -> Value {
                 "id": "colabfold_multimer_and_filtered_msa",
                 "title": "3. Filtered Clade A3M & ColabFold Multimer MSA Synthesis",
                 "steps": [
-                    "Step 1: Narrow a family to high-confidence 3D or taxonomic members via pvault_filter_metadata(where='family = \\'PF00069\\' AND @preset:active_protein_kinases_hrd_dfg') -> '@h_0003'.",
-                    "Step 2 (Monomer A3M): Call pvault_materialize_msa(handle_id_or_cluster_id='@h_0003', max_sequences=512, sdp_rules='189=D', output_path='/tmp/kinase_active.a3m').",
+                    "Step 1: Narrow a family to high-confidence 3D or taxonomic members via pvault_query(query=\"FROM default WHERE family = 'PF00069' AND @preset:active_protein_kinases_hrd_dfg\") -> '@h_0003'.",
+                    "Step 2 (Monomer A3M): Call pvault_materialize_msa(handle_id_or_cluster_id='@h_0003', max_sequences=512, where='pct_id >= 40 AND cov >= 70', sdp_rules='189=D', output_path='/tmp/kinase_active.a3m').",
                     "Step 3 (Hetero-Multimer): Call pvault_materialize_msa(fasta_query='>ChainA\\n...\\n>ChainB\\n...', mode='all', pairing_strategy='operon', output_path='/tmp/multimer.tar.gz')."
                 ]
             }
@@ -834,15 +834,27 @@ mod tests {
         use pvault_query::service::HomologSortOrder;
 
         let schema = read_sort_and_projections_schema();
-        for entry in schema["sort_values"]["pvault_filter_metadata"]
+        for entry in schema["sort_values"]["pvault_query"]
             .as_array()
-            .expect("filter sort array")
+            .expect("query sort array")
         {
             for token in entry.as_str().expect("str").split('/') {
                 let tok = token.trim();
                 assert!(
                     FilterSortOrder::parse_str(tok).is_some(),
-                    "Documented pvault_filter_metadata sort token '{tok}' failed FilterSortOrder::parse_str"
+                    "Documented pvault_query sort token '{tok}' failed FilterSortOrder::parse_str"
+                );
+            }
+        }
+        for entry in schema["sort_values"]["pvault_query_group_by_cluster"]
+            .as_array()
+            .expect("cluster sort array")
+        {
+            for token in entry.as_str().expect("str").split('/') {
+                let tok = token.trim();
+                assert!(
+                    pvault_query::dsl::FilterClusterSortOrder::parse_str(tok).is_some(),
+                    "Documented pvault_query_group_by_cluster sort token '{tok}' failed FilterClusterSortOrder::parse_str"
                 );
             }
         }

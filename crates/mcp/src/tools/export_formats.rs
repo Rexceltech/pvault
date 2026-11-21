@@ -3,19 +3,75 @@
 use super::decode_seq_string;
 use super::formatting::{Ranked3DiHit, RankedHomologHit, RankedSearchHits};
 use crate::protocol::McpExportFormat;
-use pvault_query::dsl::FilteredSeqRecordDto;
-use pvault_query::service::{QueryStructureChainDto, SequenceLookupRecordDto, VaultService};
+use pvault_query::dsl::{FilteredClusterRecordDto, FilteredSeqRecordDto, SelectColumn};
+use pvault_query::service::{
+    ProjectedClusterRecord, ProjectedStructureChain, ProjectedVaultRecord, QueryStructureChainDto,
+    SequenceLookupRecordDto, VaultService, encode_cluster_centroid_fasta,
+    format_projected_cluster_tsv_cell, format_projected_structure_tsv_cell,
+    format_projected_vault_tsv_cell,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use serde_json::json;
 use std::io::Write;
 
+fn write_projected_vault_rows<F>(
+    buf: &mut Vec<u8>,
+    records: &[FilteredSeqRecordDto],
+    cols: &[SelectColumn],
+    format: McpExportFormat,
+    decode_seq: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(&FilteredSeqRecordDto) -> String,
+{
+    let needs_seq = cols.contains(&SelectColumn::Sequence);
+    match format {
+        McpExportFormat::Jsonl => {
+            for rec in records {
+                let seq_opt = needs_seq.then(|| decode_seq(rec));
+                let proj = ProjectedVaultRecord {
+                    record: rec,
+                    cols,
+                    sequence: seq_opt.as_deref(),
+                    max_seq_chars: None,
+                };
+                serde_json::to_writer(&mut *buf, &proj)?;
+                buf.push(b'\n');
+            }
+        }
+        McpExportFormat::Tsv => {
+            let header: Vec<&str> = cols.iter().map(|c| c.as_str()).collect();
+            writeln!(buf, "{}", header.join("\t"))?;
+            for rec in records {
+                let seq_opt = needs_seq.then(|| decode_seq(rec));
+                let cells: Vec<String> = cols
+                    .iter()
+                    .map(|&c| format_projected_vault_tsv_cell(rec, c, seq_opt.as_deref()))
+                    .collect();
+                writeln!(buf, "{}", cells.join("\t"))?;
+            }
+        }
+        McpExportFormat::Fasta => {}
+    }
+    Ok(())
+}
+
 pub(super) fn serialize_wide_filtered_records<S: VaultStorage>(
     reader: &pvault_storage::reader::VaultReader<S>,
     records: &[FilteredSeqRecordDto],
     format: McpExportFormat,
+    select_cols: Option<&[SelectColumn]>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(records.len().saturating_mul(256));
+    if let Some(cols) = select_cols
+        && !matches!(format, McpExportFormat::Fasta)
+    {
+        write_projected_vault_rows(&mut buf, records, cols, format, |rec| {
+            decode_seq_string(reader, rec.seq_id)
+        })?;
+        return Ok(buf);
+    }
     match format {
         McpExportFormat::Fasta => {
             for rec in records {
@@ -337,6 +393,7 @@ pub(super) fn serialize_wide_federated_filtered_records<S: VaultStorage>(
     targets: &[(String, VaultService<S>)],
     records: &[FilteredSeqRecordDto],
     format: McpExportFormat,
+    select_cols: Option<&[SelectColumn]>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(records.len().saturating_mul(256));
     let decode_for = |rec: &FilteredSeqRecordDto| -> String {
@@ -348,6 +405,12 @@ pub(super) fn serialize_wide_federated_filtered_records<S: VaultStorage>(
                 decode_seq_string(svc.reader(), rec.seq_id)
             })
     };
+    if let Some(cols) = select_cols
+        && !matches!(format, McpExportFormat::Fasta)
+    {
+        write_projected_vault_rows(&mut buf, records, cols, format, decode_for)?;
+        return Ok(buf);
+    }
     match format {
         McpExportFormat::Fasta => {
             for rec in records {
@@ -428,13 +491,129 @@ pub(super) fn serialize_wide_federated_filtered_records<S: VaultStorage>(
     Ok(buf)
 }
 
+pub(super) fn serialize_wide_cluster_records<S: VaultStorage>(
+    targets: &[(String, VaultService<S>)],
+    clusters: &[FilteredClusterRecordDto],
+    format: McpExportFormat,
+    select_cols: Option<&[SelectColumn]>,
+) -> anyhow::Result<Vec<u8>> {
+    if matches!(format, McpExportFormat::Fasta) {
+        let svc_refs: Vec<(&str, &VaultService<S>)> =
+            targets.iter().map(|(n, s)| (n.as_str(), s)).collect();
+        return Ok(encode_cluster_centroid_fasta(&svc_refs, clusters));
+    }
+    let mut buf = Vec::with_capacity(clusters.len().saturating_mul(160));
+    if let Some(cols) = select_cols {
+        match format {
+            McpExportFormat::Jsonl => {
+                for rec in clusters {
+                    let proj = ProjectedClusterRecord { record: rec, cols };
+                    serde_json::to_writer(&mut buf, &proj)?;
+                    buf.push(b'\n');
+                }
+            }
+            McpExportFormat::Tsv => {
+                let header: Vec<&str> = cols.iter().map(|c| c.as_str()).collect();
+                writeln!(buf, "{}", header.join("\t"))?;
+                for rec in clusters {
+                    let cells: Vec<String> = cols
+                        .iter()
+                        .map(|&c| format_projected_cluster_tsv_cell(rec, c))
+                        .collect();
+                    writeln!(buf, "{}", cells.join("\t"))?;
+                }
+            }
+            McpExportFormat::Fasta => {}
+        }
+        return Ok(buf);
+    }
+    match format {
+        McpExportFormat::Jsonl => {
+            for rec in clusters {
+                serde_json::to_writer(&mut buf, rec)?;
+                buf.push(b'\n');
+            }
+        }
+        McpExportFormat::Tsv => {
+            let include_vault = clusters.iter().any(|c| c.vault.is_some());
+            if include_vault {
+                writeln!(
+                    buf,
+                    "vault\tcluster_id\tfamily_id\tfamily_name\tcentroid_seq_id\tcentroid_accession\tcentroid_description\tcentroid_len\tmember_count\tmatched_member_count\thas_3d"
+                )?;
+            } else {
+                writeln!(
+                    buf,
+                    "cluster_id\tfamily_id\tfamily_name\tcentroid_seq_id\tcentroid_accession\tcentroid_description\tcentroid_len\tmember_count\tmatched_member_count\thas_3d"
+                )?;
+            }
+            for c in clusters {
+                if include_vault {
+                    write!(buf, "{}\t", c.vault.as_deref().unwrap_or(""))?;
+                }
+                writeln!(
+                    buf,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    c.cluster_id,
+                    c.family_id.map_or_else(String::new, |v| v.to_string()),
+                    c.family_name.as_deref().unwrap_or(""),
+                    c.centroid_seq_id,
+                    c.centroid_accession,
+                    c.centroid_description.replace(['\t', '\n', '\r'], " "),
+                    c.centroid_len,
+                    c.member_count,
+                    c.matched_member_count,
+                    c.has_3d,
+                )?;
+            }
+        }
+        McpExportFormat::Fasta => {}
+    }
+    Ok(buf)
+}
+
 pub(super) fn serialize_wide_structure_chains(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     chains: &[QueryStructureChainDto],
     format: McpExportFormat,
+    select_cols: Option<&[SelectColumn]>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(chains.len().saturating_mul(256));
     let p1d = p3d.companion_p1d();
+    if let Some(cols) = select_cols
+        && !matches!(format, McpExportFormat::Fasta)
+    {
+        let needs_seq = cols.contains(&SelectColumn::Sequence);
+        match format {
+            McpExportFormat::Jsonl => {
+                for ch in chains {
+                    let seq_opt = needs_seq.then(|| decode_seq_string(p1d, ch.chain_id));
+                    let proj = ProjectedStructureChain {
+                        chain: ch,
+                        cols,
+                        sequence: seq_opt.as_deref(),
+                        max_seq_chars: None,
+                    };
+                    serde_json::to_writer(&mut buf, &proj)?;
+                    buf.push(b'\n');
+                }
+            }
+            McpExportFormat::Tsv => {
+                let header: Vec<&str> = cols.iter().map(|c| c.as_str()).collect();
+                writeln!(buf, "{}", header.join("\t"))?;
+                for ch in chains {
+                    let seq_opt = needs_seq.then(|| decode_seq_string(p1d, ch.chain_id));
+                    let cells: Vec<String> = cols
+                        .iter()
+                        .map(|&c| format_projected_structure_tsv_cell(ch, c, seq_opt.as_deref()))
+                        .collect();
+                    writeln!(buf, "{}", cells.join("\t"))?;
+                }
+            }
+            McpExportFormat::Fasta => {}
+        }
+        return Ok(buf);
+    }
     match format {
         McpExportFormat::Fasta => {
             for ch in chains {

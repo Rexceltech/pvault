@@ -639,7 +639,7 @@ impl<S: VaultStorage> McpServer<S> {
         let mut val = match name {
             "pvault_vault_overview" => self.tool_vault_overview(args),
             "pvault_lookup_accession" => self.tool_lookup_accession(args),
-            "pvault_filter_metadata" => self.tool_filter_metadata(args),
+            "pvault_query" => self.tool_query(args),
             "pvault_search_homologs" => self.tool_search_homologs(args),
             "pvault_inspect_cluster" => self.tool_inspect_cluster(args),
             "pvault_measure_3d_geometry" => self.tool_measure_3d_geometry(args),

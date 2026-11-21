@@ -1,70 +1,201 @@
-//! Vault Overview and Metadata/PROSITE Filter MCP Tool Handlers (`pvault_vault_overview`, `pvault_filter_metadata`).
+//! Vault Overview and Declarative Query MCP Tool Handlers (`pvault_vault_overview`, `pvault_query`).
 
 use super::decode_seq_string;
 use super::export_formats::{
-    serialize_wide_federated_filtered_records, serialize_wide_filtered_records,
-    serialize_wide_structure_chains,
+    serialize_wide_cluster_records, serialize_wide_federated_filtered_records,
+    serialize_wide_filtered_records, serialize_wide_structure_chains,
 };
 use super::formatting::{
     compact_vault_overview_for_mcp, extract_positive_prosite_patterns,
-    format_filter_metadata_response, format_filter_record_inline, format_structure_chain_inline,
+    format_cluster_record_inline, format_filter_metadata_response, format_filter_record_inline,
+    format_structure_chain_inline,
 };
 use crate::McpServer;
 use crate::handle_store::HandleUniverseScope;
-use crate::protocol::{
-    FilterMetadataParams, FilterProjectionMask, MAX_MCP_EXPORT_ROWS, McpExportSpec,
-    McpPrositeScanMode, VaultOverviewParams,
-};
+use crate::protocol::{MAX_MCP_EXPORT_ROWS, McpExportSpec, QueryParams, VaultOverviewParams};
 use pvault_query::dsl::{
-    ClusterCountSource, ExplainPassesDto, FieldPredicate, FilterExpr, FilterFloatPrecision,
+    ClusterCountSource, ExplainExecutionMode, ExplainPassesDto, FilterBiophysicsMode,
+    FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision,
     FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortChain,
-    QueryExplainPlanDto, QueryFromTarget, QuerySelectSpec, QueryStatement, SelectColumn,
-    build_p3d_chain_explain_plan, format_filter_expr,
+    QueryExplainPlanDto, QueryExplainTargetMode, QueryFromTarget, QuerySelectSpec, QueryStatement,
+    SelectColumn, build_p3d_chain_explain_plan, format_filter_expr,
 };
 use pvault_query::service::{
-    MetadataFilterSpec, QueryStatementExecOptions, QueryStatementOutcome, VaultService,
-    VaultTargetQuery, execute_structures_query_statement, federated_explain_filter_metadata,
-    federated_filter_metadata_with_summary, federated_materialize_filtered_seq_page,
-    project_structure_chains, project_vault_records,
+    ClusterPageMaterializeOpts, FederatedClusterFilterPageRequest, MetadataFilterSpec,
+    QueryStatementExecOptions, QueryStatementOutcome, ResolvedVaultTargets, VaultService,
+    VaultTargetQuery, execute_structures_query_statement,
+    federated_explain_filter_metadata_with_mode, federated_filter_clusters_with_summary,
+    federated_filter_metadata_with_summary, federated_materialize_filtered_cluster_page,
+    federated_materialize_filtered_seq_page, project_cluster_records, project_structure_chains,
+    project_vault_records,
 };
 use pvault_storage::backend::VaultStorage;
-use roaring::RoaringBitmap;
 use serde_json::{Value, json};
 
 const MCP_INLINE_SELECT_SEQ_MAX_CHARS: usize = 256;
+const MCP_INLINE_DEFAULT_LIMIT: u16 = 8;
+const MCP_INLINE_MAX_LIMIT: u16 = 16;
 
-fn apply_mcp_prosite_scan_mode(
-    expr: FilterExpr,
-    mode_opt: Option<McpPrositeScanMode>,
-) -> (FilterExpr, Option<McpPrositeScanMode>) {
-    if let Some(mode) = mode_opt
-        && expr.contains_prosite_motif()
+#[inline]
+const fn max_mcp_export_u16() -> u16 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "MAX_MCP_EXPORT_ROWS (5_000) fits in u16"
+    )]
     {
-        if matches!(mode, McpPrositeScanMode::CentroidFast) {
-            return (
-                FilterExpr::And(vec![
-                    expr,
-                    FilterExpr::Pred(FieldPredicate::IsCentroid(true)),
-                ]),
-                Some(mode),
-            );
-        }
-        return (expr, Some(mode));
+        MAX_MCP_EXPORT_ROWS as u16
     }
-    (expr, None)
 }
 
-fn stamp_scan_mode_and_precision(
-    out: &mut Value,
-    scan_mode: Option<McpPrositeScanMode>,
+#[inline]
+fn inline_description_policy(select: &QuerySelectSpec) -> FilterDescriptionPolicy {
+    match select {
+        QuerySelectSpec::All => FilterDescriptionPolicy::SkipDescription,
+        QuerySelectSpec::Columns(_) => {
+            if select.needs_description() {
+                FilterDescriptionPolicy::IncludeDescription
+            } else {
+                FilterDescriptionPolicy::SkipDescription
+            }
+        }
+    }
+}
+
+#[inline]
+fn export_description_policy(select: &QuerySelectSpec) -> FilterDescriptionPolicy {
+    match select {
+        QuerySelectSpec::All => FilterDescriptionPolicy::IncludeDescription,
+        QuerySelectSpec::Columns(_) => {
+            if select.needs_description() {
+                FilterDescriptionPolicy::IncludeDescription
+            } else {
+                FilterDescriptionPolicy::SkipDescription
+            }
+        }
+    }
+}
+
+#[inline]
+fn record_projection_for_policy(
+    description: FilterDescriptionPolicy,
     float_precision: FilterFloatPrecision,
-) {
-    out["float_precision"] = json!(float_precision.as_str());
-    if let Some(mode) = scan_mode {
-        out["prosite_scan_mode"] = json!(match mode {
-            McpPrositeScanMode::CentroidFast => "centroid_fast",
-            McpPrositeScanMode::Deep => "deep",
-        });
+) -> FilterRecordProjection {
+    let biophysics = if float_precision.is_exact() {
+        FilterBiophysicsMode::ExactResidueDecode
+    } else {
+        FilterBiophysicsMode::SoaQuantizedFast
+    };
+    FilterRecordProjection::new(description, biophysics)
+}
+
+#[inline]
+fn select_cols_slice(select: &QuerySelectSpec) -> Option<&[SelectColumn]> {
+    match select {
+        QuerySelectSpec::All => None,
+        QuerySelectSpec::Columns(cols) => Some(cols.as_slice()),
+    }
+}
+
+struct McpQueryCtx<'a> {
+    raw_stmt: &'a str,
+    stmt: &'a QueryStatement,
+    offset: u64,
+    inline_limit: u16,
+    export_limit: u16,
+    float_precision: FilterFloatPrecision,
+    explain: bool,
+    histograms: bool,
+    export_spec: Option<&'a McpExportSpec>,
+}
+
+impl<'a> McpQueryCtx<'a> {
+    fn from_parts(
+        raw_stmt: &'a str,
+        stmt: &'a QueryStatement,
+        params: &QueryParams,
+        export_spec: Option<&'a McpExportSpec>,
+    ) -> Self {
+        let max_exp = max_mcp_export_u16();
+        let inline_limit = stmt
+            .limit
+            .map_or(MCP_INLINE_DEFAULT_LIMIT, |l| l.min(MCP_INLINE_MAX_LIMIT));
+        let export_limit = stmt.limit.map_or(max_exp, |l| l.clamp(1, max_exp));
+        Self {
+            raw_stmt: raw_stmt.trim(),
+            stmt,
+            offset: stmt.offset.unwrap_or(0),
+            inline_limit,
+            export_limit,
+            float_precision: stmt
+                .float_precision
+                .unwrap_or(FilterFloatPrecision::Quantized),
+            explain: params.explain,
+            histograms: params.histograms,
+            export_spec,
+        }
+    }
+
+    #[inline]
+    fn histogram_policy(&self) -> FilterHistogramPolicy {
+        if self.histograms && self.export_spec.is_none() {
+            FilterHistogramPolicy::IncludeHistograms
+        } else {
+            FilterHistogramPolicy::SkipHistograms
+        }
+    }
+
+    #[inline]
+    fn explain_target_mode(&self) -> QueryExplainTargetMode {
+        if self.stmt.is_grouped_by_cluster() {
+            QueryExplainTargetMode::ClustersGrouped(self.stmt.cluster_sort_order())
+        } else if self.export_spec.is_some() {
+            QueryExplainTargetMode::SequencesSummaryFreeExport
+        } else {
+            QueryExplainTargetMode::SequencesSummaryWithCounts
+        }
+    }
+
+    #[inline]
+    fn explain_page(&self) -> FilterPageRequest {
+        let sort_chain = self.stmt.sequence_sort_chain();
+        let limit = if self.export_spec.is_some() {
+            self.export_limit
+        } else {
+            self.inline_limit
+        };
+        let explain_mode = if self.export_spec.is_some() {
+            ExplainExecutionMode::SummaryFreeExport
+        } else {
+            ExplainExecutionMode::SummaryWithCounts
+        };
+        FilterPageRequest::new(self.offset, limit, sort_chain.primary())
+            .with_sort_chain(sort_chain)
+            .with_histograms(self.histogram_policy())
+            .with_float_precision(self.float_precision)
+            .with_explain_mode(explain_mode)
+    }
+
+    #[inline]
+    fn export_seq_page(&self) -> FilterPageRequest {
+        let sort_chain = self.stmt.sequence_sort_chain();
+        let desc = export_description_policy(&self.stmt.select);
+        FilterPageRequest::new(self.offset, self.export_limit, sort_chain.primary())
+            .with_sort_chain(sort_chain)
+            .with_histograms(FilterHistogramPolicy::SkipHistograms)
+            .with_projection(record_projection_for_policy(desc, self.float_precision))
+            .with_float_precision(self.float_precision)
+            .with_explain_mode(ExplainExecutionMode::SummaryFreeExport)
+    }
+
+    #[inline]
+    fn inline_seq_page(&self) -> FilterPageRequest {
+        let sort_chain = self.stmt.sequence_sort_chain();
+        let desc = inline_description_policy(&self.stmt.select);
+        FilterPageRequest::new_interactive(self.offset, Some(self.inline_limit))
+            .with_sort_chain(sort_chain)
+            .with_histograms(self.histogram_policy())
+            .with_projection(record_projection_for_policy(desc, self.float_precision))
+            .with_float_precision(self.float_precision)
     }
 }
 
@@ -92,202 +223,429 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(val)
     }
 
-    fn explain_page_for_mcp_params(
-        params: &FilterMetadataParams,
-        has_export: bool,
-        sort_chain: FilterSortChain,
-        mask: FilterProjectionMask,
-    ) -> FilterPageRequest {
-        let float_precision = params.resolved_float_precision();
-        let histograms = if mask.has_histograms() && !has_export {
-            FilterHistogramPolicy::IncludeHistograms
-        } else {
-            FilterHistogramPolicy::SkipHistograms
-        };
-        if has_export {
-            let max_exp = u16::try_from(MAX_MCP_EXPORT_ROWS).unwrap_or(5_000);
-            let exp_limit = params.limit.map_or(max_exp, |l| l.min(max_exp));
-            return FilterPageRequest::new(params.offset, exp_limit, sort_chain.primary())
-                .with_sort_chain(sort_chain)
-                .with_histograms(histograms)
-                .with_float_precision(float_precision);
+    /// Tool 1: `pvault_query`
+    pub(crate) fn tool_query(&mut self, args: &Value) -> anyhow::Result<Value> {
+        let params: QueryParams = serde_json::from_value(args.clone())?;
+        let stmt = QueryStatement::parse(&params.query)?;
+        let export_spec = params.export_spec()?;
+        let ctx = McpQueryCtx::from_parts(&params.query, &stmt, &params, export_spec.as_ref());
+
+        match &stmt.from {
+            QueryFromTarget::Structures => self.execute_mcp_structures_query(&ctx),
+            QueryFromTarget::Vaults(names) => self.execute_mcp_vaults_query(names, &ctx),
         }
-        match params.limit {
-            Some(0) => FilterPageRequest::new(params.offset, 0, sort_chain.primary())
-                .with_sort_chain(sort_chain)
-                .with_histograms(histograms)
-                .with_float_precision(float_precision),
-            limit_opt => {
-                let page_limit = limit_opt.map_or(8, |l| l.min(16));
-                FilterPageRequest::new_interactive(params.offset, Some(page_limit))
-                    .with_sort_chain(sort_chain)
-                    .with_histograms(histograms)
-                    .with_float_precision(float_precision)
+    }
+
+    fn resolve_mcp_query_vault_group(
+        &self,
+        vault_names: &[String],
+        where_expr: &FilterExpr,
+    ) -> anyhow::Result<ResolvedVaultTargets<S>> {
+        if vault_names.len() == 1 && VaultTargetQuery::parse(Some(&vault_names[0])).is_default() {
+            if let Some(handle_vault) = self.find_handle_vault_in_expr(where_expr)
+                && let Some((canonical, svc)) =
+                    self.catalog.resolve_single_named_vault(&handle_vault)
+            {
+                return Ok(ResolvedVaultTargets::single(canonical, svc));
             }
+            let default_group = self.catalog.resolve_query_vault_targets(vault_names)?;
+            if default_group.targets.len() == 1 {
+                let raw_where = format_filter_expr(where_expr);
+                let (vname, svc) =
+                    self.resolve_smart_primary_vault(None, None, Some(raw_where.as_str()))?;
+                return Ok(ResolvedVaultTargets::single(vname, svc));
+            }
+            return Ok(default_group);
         }
+        self.catalog.resolve_query_vault_targets(vault_names)
     }
 
-    fn explain_filter_metadata_federated(
-        target_label: &str,
-        targets: &[(String, VaultService<S>)],
-        expr: FilterExpr,
-        params: &FilterMetadataParams,
-        has_export: bool,
-        sort_chain: FilterSortChain,
-    ) -> anyhow::Result<Value> {
-        let mask = params.projection_mask();
-        let explain_spec = MetadataFilterSpec::new(expr).with_page(
-            Self::explain_page_for_mcp_params(params, has_export, sort_chain, mask),
-        );
-        let plan = federated_explain_filter_metadata(
-            targets,
-            Some(target_label),
-            &explain_spec,
-            params.where_clause.as_deref(),
-        )?;
-        Ok(compact_explain_plan_to_budget(&plan, 3_600))
-    }
-
-    fn export_federated_filter_records(
-        &self,
-        target_label: &str,
-        targets: &[(String, VaultService<S>)],
-        expr: FilterExpr,
-        page_opts: FederatedFilterExportOpts<'_>,
-    ) -> anyhow::Result<Value> {
-        let max_exp = u16::try_from(MAX_MCP_EXPORT_ROWS).unwrap_or(5_000);
-        let export_limit = page_opts.limit.map_or(max_exp, |l| l.clamp(1, max_exp));
-        let page = FilterPageRequest::new(
-            page_opts.offset,
-            export_limit,
-            page_opts.sort_chain.primary(),
-        )
-        .with_sort_chain(page_opts.sort_chain)
-        .with_histograms(FilterHistogramPolicy::SkipHistograms)
-        .with_float_precision(page_opts.float_precision);
-        let spec = MetadataFilterSpec::new(expr).with_page(page);
-        let exported_records = federated_materialize_filtered_seq_page(targets, &spec, page)?;
-        let exported_rows = exported_records.len();
-        let payload_bytes = serialize_wide_federated_filtered_records(
-            targets,
-            &exported_records,
-            page_opts.export_spec.format,
-        )?;
-        let (out_path, download_url) =
-            self.write_or_sink_artifact(Some(&page_opts.export_spec.path), payload_bytes)?;
-        Ok(json!({
-            "handle_id": Value::Null,
-            "vault": target_label,
-            "exported_rows": exported_rows,
-            "format": page_opts.export_spec.format.as_str(),
-            "output_path": out_path,
-            "download_url": download_url,
-        }))
-    }
-
-    fn filter_metadata_federated(
-        &self,
-        target_label: &str,
-        targets: &[(String, VaultService<S>)],
-        params: &FilterMetadataParams,
-        export_spec: Option<&McpExportSpec>,
-        sort_chain: FilterSortChain,
-    ) -> anyhow::Result<Value> {
-        let float_precision = params.resolved_float_precision();
-        let raw_expr = FilterExpr::parse_opt(params.where_clause.as_deref())?;
-        let (expr, active_scan_mode) =
-            apply_mcp_prosite_scan_mode(raw_expr, params.prosite_scan_mode);
-        if params.explain {
-            return Self::explain_filter_metadata_federated(
-                target_label,
-                targets,
-                expr,
-                params,
-                export_spec.is_some(),
-                sort_chain,
+    fn execute_mcp_structures_query(&self, ctx: &McpQueryCtx<'_>) -> anyhow::Result<Value> {
+        if expr_contains_session_handle(&ctx.stmt.where_expr) {
+            anyhow::bail!(
+                "Session handles (@h_xxxx) are scoped to a single .pvault and cannot be used in FROM structures"
             );
         }
-
-        if let Some(exp) = export_spec {
-            return self.export_federated_filter_records(
-                target_label,
-                targets,
-                expr,
-                FederatedFilterExportOpts {
-                    offset: params.offset,
-                    limit: params.limit,
-                    sort_chain,
-                    float_precision,
-                    export_spec: exp,
-                },
+        let Some(p3d) = self
+            .p3d_reader
+            .clone()
+            .or_else(|| self.catalog.find_structure_vault())
+        else {
+            anyhow::bail!(
+                "FROM structures requires an attached .p3d structure vault (pass --p3d or mount structures.p3d)"
             );
+        };
+        let raw_where = format_filter_expr(&ctx.stmt.where_expr);
+        if ctx.explain {
+            let spec =
+                MetadataFilterSpec::new(ctx.stmt.where_expr.clone()).with_page(ctx.explain_page());
+            let plan = build_p3d_chain_explain_plan(&p3d, &spec, Some(&raw_where));
+            return Ok(format_explain_envelope("structures", ctx.raw_stmt, &plan));
         }
 
-        let mask = params.projection_mask();
-        let page_limit = params.limit.map_or(8, |l| l.min(16));
-        let mut out = format_federated_filter_summary(
-            target_label,
-            targets,
-            &expr,
-            FederatedFilterPageOpts {
-                offset: params.offset,
-                page_limit,
-                sort_chain,
-                mask,
-                projection: mask.to_record_projection_chain(sort_chain, float_precision),
-                float_precision,
-                select_cols: None,
-            },
+        let all_svcs = self.catalog.all_query_resolution_services();
+        let svc_refs: Vec<&VaultService<S>> = all_svcs.iter().collect();
+        let max_exp = max_mcp_export_u16();
+        let opts = if ctx.export_spec.is_some() {
+            QueryStatementExecOptions {
+                explain: false,
+                default_limit: max_exp,
+                max_limit: max_exp,
+                histograms: FilterHistogramPolicy::SkipHistograms,
+                explain_mode: ExplainExecutionMode::SummaryFreeExport,
+                default_description_policy: FilterDescriptionPolicy::IncludeDescription,
+            }
+        } else {
+            QueryStatementExecOptions {
+                explain: false,
+                default_limit: MCP_INLINE_DEFAULT_LIMIT,
+                max_limit: MCP_INLINE_MAX_LIMIT,
+                histograms: FilterHistogramPolicy::SkipHistograms,
+                explain_mode: ExplainExecutionMode::SummaryWithCounts,
+                default_description_policy: FilterDescriptionPolicy::SkipDescription,
+            }
+        };
+        let outcome =
+            execute_structures_query_statement(&p3d, &svc_refs, ctx.stmt, ctx.raw_stmt, opts)?;
+        let QueryStatementOutcome::Structures(report) = outcome else {
+            anyhow::bail!("Unexpected non-structure outcome for FROM structures");
+        };
+        if let Some(exp) = ctx.export_spec {
+            let payload_bytes = serialize_wide_structure_chains(
+                &p3d,
+                &report.chains,
+                exp.format,
+                select_cols_slice(&ctx.stmt.select),
+            )?;
+            let (out_path, download_url) =
+                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+            return Ok(json!({
+                "kind": "structures",
+                "target": "structures",
+                "query": ctx.raw_stmt,
+                "handle_id": Value::Null,
+                "matched_chain_count": report.matched_chain_count,
+                "exported_rows": report.chains.len(),
+                "format": exp.format.as_str(),
+                "output_path": out_path,
+                "download_url": download_url,
+            }));
+        }
+        Ok(format_mcp_structures_inline_envelope(&report, ctx))
+    }
+
+    fn execute_mcp_vaults_query(
+        &mut self,
+        vault_names: &[String],
+        ctx: &McpQueryCtx<'_>,
+    ) -> anyhow::Result<Value> {
+        let group = self.resolve_mcp_query_vault_group(vault_names, &ctx.stmt.where_expr)?;
+        let raw_where = format_filter_expr(&ctx.stmt.where_expr);
+
+        if group.targets.len() == 1 {
+            let (concrete_vname, svc) = &group.targets[0];
+            return self.execute_mcp_single_vault_query(concrete_vname, svc, &raw_where, ctx);
+        }
+        self.execute_mcp_federated_query(&group, &raw_where, ctx)
+    }
+
+    fn execute_mcp_single_vault_query(
+        &mut self,
+        concrete_vname: &str,
+        svc: &VaultService<S>,
+        raw_where: &str,
+        ctx: &McpQueryCtx<'_>,
+    ) -> anyhow::Result<Value> {
+        let bare_handle_id = match &ctx.stmt.where_expr {
+            FilterExpr::Handle(raw) => raw.parse::<crate::handle_store::ResultSetHandleId>().ok(),
+            _ => None,
+        };
+        let resolved_expr = ctx.stmt.where_expr.resolve_handles(&mut |raw_handle| {
+            let entry = self
+                .handles
+                .get_by_str_for_vault(raw_handle, svc.reader(), Some(concrete_vname))?
+                .ok_or_else(|| anyhow::anyhow!("Unknown ResultSetHandleId: {raw_handle}"))?;
+            Ok(entry.seq_bitmap.clone())
+        })?;
+
+        if ctx.explain {
+            let spec = MetadataFilterSpec::new(resolved_expr).with_page(ctx.explain_page());
+            let plan = svc.explain_filter_metadata_with_mode(
+                &spec,
+                Some(concrete_vname),
+                Some(raw_where),
+                ctx.explain_target_mode(),
+            );
+            return Ok(format_explain_envelope(concrete_vname, ctx.raw_stmt, &plan));
+        }
+
+        if let Some(exp) = ctx.export_spec {
+            return self.export_single_vault_query(concrete_vname, svc, &resolved_expr, ctx, exp);
+        }
+
+        let svc_owned = svc.clone();
+        let page = ctx.inline_seq_page();
+        let spec = MetadataFilterSpec::new(resolved_expr).with_page(page);
+        let entry = self.resolve_or_mint_bare_handle_entry(
+            &svc_owned,
+            concrete_vname,
+            &spec,
+            bare_handle_id,
         )?;
-        stamp_scan_mode_and_precision(&mut out, active_scan_mode, float_precision);
+
+        if ctx.stmt.is_grouped_by_cluster() {
+            return Self::format_single_vault_inline_clusters(&svc_owned, &entry, ctx);
+        }
+        let report = svc_owned.build_filter_report_from_bitmap_with_cluster_count_and_expr(
+            entry.seq_bitmap.clone(),
+            ClusterCountSource::Precomputed(entry.cluster_bitmap.len()),
+            page,
+            Some(&spec.expr),
+        )?;
+        let sort_wire = ctx.stmt.sequence_sort_chain().format_wire();
+        let mut out = match &ctx.stmt.select {
+            QuerySelectSpec::All => format_filter_metadata_response(
+                svc_owned.reader(),
+                &entry,
+                &report.summary,
+                &spec.expr,
+                &sort_wire,
+                ctx.histograms,
+            ),
+            QuerySelectSpec::Columns(cols) => format_projected_single_vault_records(
+                svc_owned.reader(),
+                &entry,
+                &report.summary,
+                cols,
+                &sort_wire,
+                ctx,
+            ),
+        };
+        stamp_query_envelope_meta(&mut out, "vaults", concrete_vname, ctx);
         Ok(out)
     }
 
-    pub(super) fn export_filter_bitmap_records(
+    fn export_single_vault_query(
         &self,
+        concrete_vname: &str,
+        svc: &VaultService<S>,
+        resolved_expr: &FilterExpr,
+        ctx: &McpQueryCtx<'_>,
+        exp: &McpExportSpec,
+    ) -> anyhow::Result<Value> {
+        let select_cols = select_cols_slice(&ctx.stmt.select);
+        if ctx.stmt.is_grouped_by_cluster() {
+            let cluster_sort = ctx.stmt.cluster_sort_order();
+            let max_exp = max_mcp_export_u16();
+            let cluster_page = FederatedClusterFilterPageRequest::new_bounded_export(
+                ctx.offset,
+                ctx.export_limit,
+                max_exp,
+                cluster_sort,
+                export_description_policy(&ctx.stmt.select),
+            );
+            let single_target = [(concrete_vname.to_owned(), svc.clone())];
+            let spec = MetadataFilterSpec::new(resolved_expr.clone())
+                .with_float_precision(ctx.float_precision);
+            let clusters =
+                federated_materialize_filtered_cluster_page(&single_target, &spec, cluster_page)?;
+            let exported_rows = clusters.len();
+            let payload_bytes =
+                serialize_wide_cluster_records(&single_target, &clusters, exp.format, select_cols)?;
+            let (out_path, download_url) =
+                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+            return Ok(format_export_envelope(
+                "clusters",
+                concrete_vname,
+                ctx.raw_stmt,
+                exported_rows,
+                exp,
+                out_path.as_deref(),
+                download_url.as_deref(),
+            ));
+        }
+
+        let export_page = ctx.export_seq_page();
+        let exported_records =
+            svc.materialize_filtered_seq_page_for_expr(resolved_expr, export_page)?;
+        let exported_rows = exported_records.len();
+        let payload_bytes = serialize_wide_filtered_records(
+            svc.reader(),
+            &exported_records,
+            exp.format,
+            select_cols,
+        )?;
+        let (out_path, download_url) =
+            self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+        Ok(format_export_envelope(
+            "vaults",
+            concrete_vname,
+            ctx.raw_stmt,
+            exported_rows,
+            exp,
+            out_path.as_deref(),
+            download_url.as_deref(),
+        ))
+    }
+
+    fn format_single_vault_inline_clusters(
         svc: &VaultService<S>,
         entry: &crate::handle_store::ResultSetEntry,
-        bitmap: &RoaringBitmap,
-        sort_chain: FilterSortChain,
-        float_precision: FilterFloatPrecision,
-        export_spec: &McpExportSpec,
+        ctx: &McpQueryCtx<'_>,
     ) -> anyhow::Result<Value> {
-        let mut exported_records = Vec::new();
-        let page_step = pvault_query::dsl::MAX_FILTER_PAGE_LIMIT;
-        let mut cur_offset = 0u64;
-        while exported_records.len() < MAX_MCP_EXPORT_ROWS && cur_offset < bitmap.len() {
-            let rem = u16::try_from(
-                (MAX_MCP_EXPORT_ROWS - exported_records.len()).min(usize::from(page_step)),
-            )
-            .unwrap_or(page_step);
-            if rem == 0 {
-                break;
-            }
-            let page = FilterPageRequest::new_interactive(cur_offset, Some(rem))
-                .with_sort_chain(sort_chain)
-                .with_float_precision(float_precision);
-            let chunk = svc.materialize_filter_page(bitmap, page)?;
-            if chunk.is_empty() {
-                break;
-            }
-            cur_offset = cur_offset.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
-            exported_records.extend(chunk);
+        let cluster_sort = ctx.stmt.cluster_sort_order();
+        let desc_policy = inline_description_policy(&ctx.stmt.select);
+        let (clusters, exact_cnt_opt) = svc.materialize_filtered_cluster_page_with_opts(
+            &entry.seq_bitmap,
+            ClusterPageMaterializeOpts::bounded_export(
+                ctx.offset,
+                ctx.inline_limit,
+                MCP_INLINE_MAX_LIMIT,
+                cluster_sort,
+                desc_policy,
+            ),
+        );
+        let effective_source = exact_cnt_opt.map_or(
+            ClusterCountSource::Precomputed(entry.cluster_bitmap.len()),
+            ClusterCountSource::Precomputed,
+        );
+        let report = svc.build_filter_report_from_bitmap_with_cluster_count(
+            entry.seq_bitmap.clone(),
+            effective_source,
+            FilterPageRequest::summary_only().with_histograms(ctx.histogram_policy()),
+        )?;
+        let mut out = format_clusters_inline_envelope(
+            Some(entry.handle_id),
+            &entry.vault_name,
+            &report.summary,
+            &clusters,
+            cluster_sort,
+            ctx,
+        );
+        stamp_query_envelope_meta(&mut out, "clusters", &entry.vault_name, ctx);
+        Ok(out)
+    }
+
+    fn execute_mcp_federated_query(
+        &self,
+        group: &ResolvedVaultTargets<S>,
+        raw_where: &str,
+        ctx: &McpQueryCtx<'_>,
+    ) -> anyhow::Result<Value> {
+        if ctx.explain {
+            let spec =
+                MetadataFilterSpec::new(ctx.stmt.where_expr.clone()).with_page(ctx.explain_page());
+            let plan = federated_explain_filter_metadata_with_mode(
+                &group.targets,
+                Some(&group.target_label),
+                &spec,
+                Some(raw_where),
+                ctx.explain_target_mode(),
+            )?;
+            return Ok(format_explain_envelope(
+                &group.target_label,
+                ctx.raw_stmt,
+                &plan,
+            ));
         }
+
+        if let Some(exp) = ctx.export_spec {
+            return self.export_federated_query(group, ctx, exp);
+        }
+
+        if ctx.stmt.is_grouped_by_cluster() {
+            let cluster_sort = ctx.stmt.cluster_sort_order();
+            let spec = MetadataFilterSpec::new(ctx.stmt.where_expr.clone()).with_page(
+                FilterPageRequest::summary_only()
+                    .with_histograms(ctx.histogram_policy())
+                    .with_float_precision(ctx.float_precision),
+            );
+            let cluster_page = FederatedClusterFilterPageRequest::new_bounded_export(
+                ctx.offset,
+                ctx.inline_limit,
+                MCP_INLINE_MAX_LIMIT,
+                cluster_sort,
+                inline_description_policy(&ctx.stmt.select),
+            );
+            let (summary, clusters) =
+                federated_filter_clusters_with_summary(&group.targets, &spec, cluster_page)?;
+            let mut out = format_clusters_inline_envelope(
+                None,
+                &group.target_label,
+                &summary,
+                &clusters,
+                cluster_sort,
+                ctx,
+            );
+            stamp_query_envelope_meta(&mut out, "clusters", &group.target_label, ctx);
+            return Ok(out);
+        }
+
+        let mut out =
+            format_federated_inline_vault_records(&group.target_label, &group.targets, ctx)?;
+        stamp_query_envelope_meta(&mut out, "vaults", &group.target_label, ctx);
+        Ok(out)
+    }
+
+    fn export_federated_query(
+        &self,
+        group: &ResolvedVaultTargets<S>,
+        ctx: &McpQueryCtx<'_>,
+        exp: &McpExportSpec,
+    ) -> anyhow::Result<Value> {
+        let select_cols = select_cols_slice(&ctx.stmt.select);
+        if ctx.stmt.is_grouped_by_cluster() {
+            let cluster_sort = ctx.stmt.cluster_sort_order();
+            let max_exp = max_mcp_export_u16();
+            let cluster_page = FederatedClusterFilterPageRequest::new_bounded_export(
+                ctx.offset,
+                ctx.export_limit,
+                max_exp,
+                cluster_sort,
+                export_description_policy(&ctx.stmt.select),
+            );
+            let spec = MetadataFilterSpec::new(ctx.stmt.where_expr.clone())
+                .with_float_precision(ctx.float_precision);
+            let clusters =
+                federated_materialize_filtered_cluster_page(&group.targets, &spec, cluster_page)?;
+            let exported_rows = clusters.len();
+            let payload_bytes =
+                serialize_wide_cluster_records(&group.targets, &clusters, exp.format, select_cols)?;
+            let (out_path, download_url) =
+                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+            return Ok(format_export_envelope(
+                "clusters",
+                &group.target_label,
+                ctx.raw_stmt,
+                exported_rows,
+                exp,
+                out_path.as_deref(),
+                download_url.as_deref(),
+            ));
+        }
+
+        let export_page = ctx.export_seq_page();
+        let spec = MetadataFilterSpec::new(ctx.stmt.where_expr.clone()).with_page(export_page);
+        let exported_records =
+            federated_materialize_filtered_seq_page(&group.targets, &spec, export_page)?;
         let exported_rows = exported_records.len();
-        let payload_bytes =
-            serialize_wide_filtered_records(svc.reader(), &exported_records, export_spec.format)?;
+        let payload_bytes = serialize_wide_federated_filtered_records(
+            &group.targets,
+            &exported_records,
+            exp.format,
+            select_cols,
+        )?;
         let (out_path, download_url) =
-            self.write_or_sink_artifact(Some(&export_spec.path), payload_bytes)?;
-        Ok(json!({
-            "handle_id": entry.handle_id,
-            "vault": entry.vault_name,
-            "matched_seq_count": entry.seq_bitmap.len(),
-            "matched_cluster_count": entry.cluster_bitmap.len(),
-            "exported_rows": exported_rows,
-            "format": export_spec.format.as_str(),
-            "output_path": out_path,
-            "download_url": download_url,
-        }))
+            self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+        Ok(format_export_envelope(
+            "vaults",
+            &group.target_label,
+            ctx.raw_stmt,
+            exported_rows,
+            exp,
+            out_path.as_deref(),
+            download_url.as_deref(),
+        ))
     }
 
     fn resolve_or_mint_bare_handle_entry(
@@ -326,492 +684,59 @@ impl<S: VaultStorage> McpServer<S> {
         let bitmap = svc.filter_metadata(spec)?;
         Ok(self.store_handle_for_service(svc, concrete_vault_opt, bitmap))
     }
+}
 
-    /// Tool 1: `pvault_filter_metadata`
-    pub(crate) fn tool_filter_metadata(&mut self, args: &Value) -> anyhow::Result<Value> {
-        let params: FilterMetadataParams = serde_json::from_value(args.clone())?;
-        if let Some(raw_stmt) = extract_query_statement_input(&params)? {
-            return self.execute_mcp_query_statement(raw_stmt, &params);
-        }
+fn format_explain_envelope(target: &str, raw_stmt: &str, plan: &QueryExplainPlanDto) -> Value {
+    json!({
+        "kind": "explain",
+        "target": target,
+        "query": raw_stmt,
+        "explain": true,
+        "plan": compact_explain_plan_to_budget(plan, 3_600),
+    })
+}
 
-        let sort_chain = params.resolved_sort_chain()?;
-        let export_spec = params.export_spec()?;
-        let mask = params.projection_mask();
+fn format_export_envelope(
+    kind: &str,
+    target: &str,
+    raw_stmt: &str,
+    exported_rows: usize,
+    exp: &McpExportSpec,
+    out_path: Option<&str>,
+    download_url: Option<&str>,
+) -> Value {
+    json!({
+        "kind": kind,
+        "target": target,
+        "vault": target,
+        "query": raw_stmt,
+        "handle_id": Value::Null,
+        "exported_rows": exported_rows,
+        "format": exp.format.as_str(),
+        "output_path": out_path,
+        "download_url": download_url,
+    })
+}
 
-        let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
-        let has_handle_vault = FilterExpr::parse_opt(params.where_clause.as_deref())
-            .ok()
-            .and_then(|e| self.find_handle_vault_in_expr(&e))
-            .is_some();
-        if resolved.targets.len() > 1 && !has_handle_vault {
-            return self.filter_metadata_federated(
-                &resolved.target_label,
-                &resolved.targets,
-                &params,
-                export_spec.as_ref(),
-                sort_chain,
-            );
-        }
-
-        let (concrete_vname, svc) = self.resolve_smart_primary_vault(
-            params.vault.as_deref(),
-            None,
-            params.where_clause.as_deref(),
-        )?;
-        let concrete_vault_opt = Some(concrete_vname.as_str());
-        let float_precision = params.resolved_float_precision();
-        let (mut spec, bare_handle_id) = self.resolve_where_spec(
-            params.where_clause.as_deref(),
-            svc.reader(),
-            concrete_vault_opt,
-        )?;
-        let (eff_expr, active_scan_mode) =
-            apply_mcp_prosite_scan_mode(spec.expr, params.prosite_scan_mode);
-        spec.expr = eff_expr;
-        if params.explain {
-            let explain_spec = spec.with_page(Self::explain_page_for_mcp_params(
-                &params,
-                export_spec.is_some(),
-                sort_chain,
-                mask,
-            ));
-            let plan = svc.explain_filter_metadata(
-                &explain_spec,
-                concrete_vault_opt,
-                params.where_clause.as_deref(),
-            );
-            return Ok(compact_explain_plan_to_budget(&plan, 3_600));
-        }
-
-        let page_limit = params.limit.map_or(8, |l| l.min(16));
-        let histogram_policy = if mask.has_histograms() {
-            FilterHistogramPolicy::IncludeHistograms
-        } else {
-            FilterHistogramPolicy::SkipHistograms
-        };
-        let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
-            .with_sort_chain(sort_chain)
-            .with_histograms(histogram_policy)
-            .with_projection(mask.to_record_projection_chain(sort_chain, float_precision))
-            .with_float_precision(float_precision);
-        spec = spec.with_page(page);
-
-        let entry =
-            self.resolve_or_mint_bare_handle_entry(&svc, &concrete_vname, &spec, bare_handle_id)?;
-
-        if let Some(ref exp) = export_spec {
-            return self.export_filter_bitmap_records(
-                &svc,
-                &entry,
-                &entry.seq_bitmap,
-                sort_chain,
-                float_precision,
-                exp,
-            );
-        }
-
-        let report = svc.build_filter_report_from_bitmap_with_cluster_count_and_expr(
-            entry.seq_bitmap.clone(),
-            ClusterCountSource::Precomputed(entry.cluster_bitmap.len()),
-            page,
-            Some(&spec.expr),
-        )?;
-
-        let mut out = format_filter_metadata_response(
-            svc.reader(),
-            &entry,
-            &report.summary,
-            &spec.expr,
-            mask,
-        );
-        stamp_scan_mode_and_precision(&mut out, active_scan_mode, float_precision);
-        Ok(out)
-    }
-
-    fn execute_mcp_query_statement(
-        &mut self,
-        raw_stmt: &str,
-        params: &FilterMetadataParams,
-    ) -> anyhow::Result<Value> {
-        let mut stmt = QueryStatement::parse(raw_stmt)?;
-        let export_spec = params.export_spec()?;
-        let mask = params.projection_mask();
-        let sort_chain = if params.sort.is_some() {
-            params.resolved_sort_chain()?
-        } else {
-            stmt.order_by.unwrap_or_default()
-        };
-        let offset = if params.offset > 0 {
-            params.offset
-        } else {
-            stmt.offset.unwrap_or(0)
-        };
-        let inline_limit = params.limit.or(stmt.limit).map_or(8, |l| l.min(16));
-        let float_precision = params
-            .float_precision
-            .or(stmt.float_precision)
-            .unwrap_or(FilterFloatPrecision::Quantized);
-        let selected_columns = stmt.select.column_names();
-
-        match &stmt.from {
-            QueryFromTarget::Structures => {
-                if matches!(
-                    params.prosite_scan_mode,
-                    Some(McpPrositeScanMode::CentroidFast)
-                ) && stmt.where_expr.contains_prosite_motif()
-                {
-                    anyhow::bail!(
-                        "prosite_scan_mode='centroid_fast' requires a .pvault sequence vault target (not FROM structures)"
-                    );
-                }
-                self.execute_mcp_structures_statement(
-                    raw_stmt,
-                    &stmt,
-                    &McpQueryStmtRuntime {
-                        offset,
-                        inline_limit,
-                        sort_chain,
-                        mask,
-                        explain: params.explain,
-                        float_precision,
-                        active_scan_mode: None,
-                        export_spec: export_spec.as_ref(),
-                        selected_columns,
-                        explicit_limit: params.limit.or(stmt.limit),
-                    },
-                )
-            }
-            QueryFromTarget::Vaults(names) => {
-                let vault_names = names.clone();
-                let (eff_where, active_scan_mode) =
-                    apply_mcp_prosite_scan_mode(stmt.where_expr, params.prosite_scan_mode);
-                stmt.where_expr = eff_where;
-                self.execute_mcp_vaults_statement(
-                    raw_stmt,
-                    &vault_names,
-                    &stmt,
-                    McpQueryStmtRuntime {
-                        offset,
-                        inline_limit,
-                        sort_chain,
-                        mask,
-                        explain: params.explain,
-                        float_precision,
-                        active_scan_mode,
-                        export_spec: export_spec.as_ref(),
-                        selected_columns,
-                        explicit_limit: params.limit.or(stmt.limit),
-                    },
-                )
-            }
-        }
-    }
-
-    fn execute_mcp_structures_statement(
-        &self,
-        raw_stmt: &str,
-        stmt: &QueryStatement,
-        rt: &McpQueryStmtRuntime<'_>,
-    ) -> anyhow::Result<Value> {
-        if expr_contains_session_handle(&stmt.where_expr) {
-            anyhow::bail!(
-                "Session handles (@h_xxxx) are scoped to a single .pvault and cannot be used in FROM structures"
-            );
-        }
-        let Some(p3d) = self
-            .p3d_reader
-            .clone()
-            .or_else(|| self.catalog.find_structure_vault())
-        else {
-            anyhow::bail!(
-                "FROM structures requires an attached .p3d structure vault (pass --p3d or mount structures.p3d)"
-            );
-        };
-        let raw_where = format_filter_expr(&stmt.where_expr);
-        if rt.explain {
-            let max_exp = u16::try_from(MAX_MCP_EXPORT_ROWS).unwrap_or(5_000);
-            let limit = if rt.export_spec.is_some() {
-                rt.explicit_limit.map_or(max_exp, |l| l.min(max_exp))
-            } else {
-                rt.inline_limit
-            };
-            let page = FilterPageRequest::new(rt.offset, limit, rt.sort_chain.primary())
-                .with_sort_chain(rt.sort_chain)
-                .with_histograms(FilterHistogramPolicy::SkipHistograms)
-                .with_float_precision(rt.float_precision);
-            let spec = MetadataFilterSpec::new(stmt.where_expr.clone()).with_page(page);
-            let plan = build_p3d_chain_explain_plan(&p3d, &spec, Some(&raw_where));
-            return Ok(json!({
-                "kind": "explain",
-                "target": "structures",
-                "query": raw_stmt.trim(),
-                "explain": true,
-                "plan": compact_explain_plan_to_budget(&plan, 3_600),
-            }));
-        }
-
-        let all_svcs = self.catalog.all_query_resolution_services();
-        let svc_refs: Vec<&VaultService<S>> = all_svcs.iter().collect();
-        let max_exp = u16::try_from(MAX_MCP_EXPORT_ROWS).unwrap_or(5_000);
-        let mut eff_stmt = stmt.clone();
-        eff_stmt.order_by = Some(rt.sort_chain);
-        eff_stmt.offset = Some(rt.offset);
-        let opts = if rt.export_spec.is_some() {
-            eff_stmt.limit = Some(rt.explicit_limit.map_or(max_exp, |l| l.clamp(1, max_exp)));
-            QueryStatementExecOptions {
-                explain: false,
-                default_limit: max_exp,
-                max_limit: max_exp,
-                histograms: FilterHistogramPolicy::SkipHistograms,
-                float_precision: Some(rt.float_precision),
-            }
-        } else {
-            eff_stmt.limit = Some(rt.inline_limit);
-            QueryStatementExecOptions {
-                explain: false,
-                default_limit: 8,
-                max_limit: 16,
-                histograms: FilterHistogramPolicy::SkipHistograms,
-                float_precision: Some(rt.float_precision),
-            }
-        };
-        let outcome =
-            execute_structures_query_statement(&p3d, &svc_refs, &eff_stmt, raw_stmt, opts)?;
-        let QueryStatementOutcome::Structures(report) = outcome else {
-            anyhow::bail!("Unexpected non-structure outcome for FROM structures");
-        };
-        if let Some(exp) = rt.export_spec {
-            let payload_bytes = serialize_wide_structure_chains(&p3d, &report.chains, exp.format)?;
-            let (out_path, download_url) =
-                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-            return Ok(json!({
-                "kind": "structures",
-                "target": "structures",
-                "query": raw_stmt.trim(),
-                "handle_id": Value::Null,
-                "matched_chain_count": report.matched_chain_count,
-                "exported_rows": report.chains.len(),
-                "format": exp.format.as_str(),
-                "output_path": out_path,
-                "download_url": download_url,
-            }));
-        }
-        Ok(format_mcp_structures_inline_envelope(
-            raw_stmt, &report, stmt, rt,
-        ))
-    }
-
-    fn execute_mcp_vaults_statement(
-        &mut self,
-        raw_stmt: &str,
-        vault_names: &[String],
-        stmt: &QueryStatement,
-        rt: McpQueryStmtRuntime<'_>,
-    ) -> anyhow::Result<Value> {
-        let group = self.catalog.resolve_query_vault_targets(vault_names)?;
-        let raw_where = format_filter_expr(&stmt.where_expr);
-        let histogram_policy = if rt.mask.has_histograms() && rt.export_spec.is_none() {
-            FilterHistogramPolicy::IncludeHistograms
-        } else {
-            FilterHistogramPolicy::SkipHistograms
-        };
-        let projection = if matches!(stmt.select, QuerySelectSpec::Columns(_)) {
-            stmt.projection
-        } else {
-            rt.mask
-                .to_record_projection_chain(rt.sort_chain, rt.float_precision)
-        };
-
-        if group.targets.len() == 1 {
-            let (concrete_vname, svc) = &group.targets[0];
-            return self.execute_mcp_single_vault_statement(
-                concrete_vname,
-                svc,
-                raw_stmt,
-                &raw_where,
-                stmt,
-                McpVaultStmtExecArgs {
-                    rt,
-                    histogram_policy,
-                    projection,
-                },
-            );
-        }
-
-        if rt.explain {
-            let page = FilterPageRequest::new_interactive(rt.offset, Some(rt.inline_limit))
-                .with_sort_chain(rt.sort_chain)
-                .with_histograms(histogram_policy)
-                .with_projection(projection)
-                .with_float_precision(rt.float_precision);
-            let spec = MetadataFilterSpec::new(stmt.where_expr.clone()).with_page(page);
-            let plan = federated_explain_filter_metadata(
-                &group.targets,
-                Some(&group.target_label),
-                &spec,
-                Some(&raw_where),
-            )?;
-            return Ok(json!({
-                "kind": "explain",
-                "target": group.target_label,
-                "query": raw_stmt.trim(),
-                "explain": true,
-                "plan": compact_explain_plan_to_budget(&plan, 3_600),
-            }));
-        }
-        if let Some(exp) = rt.export_spec {
-            let mut out = self.export_federated_filter_records(
-                &group.target_label,
-                &group.targets,
-                stmt.where_expr.clone(),
-                FederatedFilterExportOpts {
-                    offset: rt.offset,
-                    limit: rt.explicit_limit,
-                    sort_chain: rt.sort_chain,
-                    float_precision: rt.float_precision,
-                    export_spec: exp,
-                },
-            )?;
-            out["kind"] = json!("vaults");
-            out["target"] = json!(group.target_label);
-            out["query"] = json!(raw_stmt.trim());
-            return Ok(out);
-        }
-        let select_cols = match &stmt.select {
-            QuerySelectSpec::All => None,
-            QuerySelectSpec::Columns(cols) => Some(cols.as_slice()),
-        };
-        let mut out = format_federated_filter_summary(
-            &group.target_label,
-            &group.targets,
-            &stmt.where_expr,
-            FederatedFilterPageOpts {
-                offset: rt.offset,
-                page_limit: rt.inline_limit,
-                sort_chain: rt.sort_chain,
-                mask: rt.mask,
-                projection,
-                float_precision: rt.float_precision,
-                select_cols,
-            },
-        )?;
-        out["kind"] = json!("vaults");
-        out["target"] = json!(group.target_label);
-        out["query"] = json!(raw_stmt.trim());
-        stamp_scan_mode_and_precision(&mut out, rt.active_scan_mode, rt.float_precision);
-        if let Some(cols) = rt.selected_columns {
-            out["selected_columns"] = json!(cols);
-        }
-        Ok(out)
-    }
-
-    fn execute_mcp_single_vault_statement(
-        &mut self,
-        concrete_vname: &str,
-        svc: &VaultService<S>,
-        raw_stmt: &str,
-        raw_where: &str,
-        stmt: &QueryStatement,
-        args: McpVaultStmtExecArgs<'_>,
-    ) -> anyhow::Result<Value> {
-        let rt = args.rt;
-        let bare_handle_id = match &stmt.where_expr {
-            FilterExpr::Handle(raw) => raw.parse::<crate::handle_store::ResultSetHandleId>().ok(),
-            _ => None,
-        };
-        let resolved_expr = stmt.where_expr.resolve_handles(&mut |raw_handle| {
-            let entry = self
-                .handles
-                .get_by_str_for_vault(raw_handle, svc.reader(), Some(concrete_vname))?
-                .ok_or_else(|| anyhow::anyhow!("Unknown ResultSetHandleId: {raw_handle}"))?;
-            Ok(entry.seq_bitmap.clone())
-        })?;
-        let page = FilterPageRequest::new_interactive(rt.offset, Some(rt.inline_limit))
-            .with_sort_chain(rt.sort_chain)
-            .with_histograms(args.histogram_policy)
-            .with_projection(args.projection)
-            .with_float_precision(rt.float_precision);
-        let spec = MetadataFilterSpec::new(resolved_expr).with_page(page);
-        if rt.explain {
-            let plan = svc.explain_filter_metadata(&spec, Some(concrete_vname), Some(raw_where));
-            return Ok(json!({
-                "kind": "explain",
-                "target": concrete_vname,
-                "query": raw_stmt.trim(),
-                "explain": true,
-                "plan": compact_explain_plan_to_budget(&plan, 3_600),
-            }));
-        }
-        let svc_owned = svc.clone();
-        let entry = self.resolve_or_mint_bare_handle_entry(
-            &svc_owned,
-            concrete_vname,
-            &spec,
-            bare_handle_id,
-        )?;
-        if let Some(exp) = rt.export_spec {
-            let mut out = self.export_filter_bitmap_records(
-                &svc_owned,
-                &entry,
-                &entry.seq_bitmap,
-                rt.sort_chain,
-                rt.float_precision,
-                exp,
-            )?;
-            out["kind"] = json!("vaults");
-            out["target"] = json!(concrete_vname);
-            out["query"] = json!(raw_stmt.trim());
-            return Ok(out);
-        }
-        let report = svc_owned.build_filter_report_from_bitmap_with_cluster_count_and_expr(
-            entry.seq_bitmap.clone(),
-            ClusterCountSource::Precomputed(entry.cluster_bitmap.len()),
-            page,
-            Some(&spec.expr),
-        )?;
-        let mut out = match &stmt.select {
-            QuerySelectSpec::All => format_filter_metadata_response(
-                svc_owned.reader(),
-                &entry,
-                &report.summary,
-                &spec.expr,
-                rt.mask,
-            ),
-            QuerySelectSpec::Columns(cols) => format_projected_single_vault_statement_json(
-                svc_owned.reader(),
-                &entry,
-                &report.summary,
-                cols,
-                stmt.select.needs_sequence(),
-                &rt,
-            ),
-        };
-        out["kind"] = json!("vaults");
-        out["target"] = json!(concrete_vname);
-        out["query"] = json!(raw_stmt.trim());
-        stamp_scan_mode_and_precision(&mut out, rt.active_scan_mode, rt.float_precision);
-        if let Some(cols) = rt.selected_columns {
-            out["selected_columns"] = json!(cols);
-        }
-        Ok(out)
+fn stamp_query_envelope_meta(out: &mut Value, kind: &str, target: &str, ctx: &McpQueryCtx<'_>) {
+    out["kind"] = json!(kind);
+    out["target"] = json!(target);
+    out["query"] = json!(ctx.raw_stmt);
+    out["float_precision"] = json!(ctx.float_precision.as_str());
+    if let Some(cols) = ctx.stmt.select.column_names() {
+        out["selected_columns"] = json!(cols);
     }
 }
 
-struct McpVaultStmtExecArgs<'a> {
-    rt: McpQueryStmtRuntime<'a>,
-    histogram_policy: FilterHistogramPolicy,
-    projection: FilterRecordProjection,
-}
-
-fn format_projected_single_vault_statement_json<S: VaultStorage>(
+fn format_projected_single_vault_records<S: VaultStorage>(
     reader: &pvault_storage::reader::VaultReader<S>,
     entry: &crate::handle_store::ResultSetEntry,
     summary: &pvault_query::service::MetadataFilterSummaryDto,
     cols: &[SelectColumn],
-    needs_sequence: bool,
-    rt: &McpQueryStmtRuntime<'_>,
+    sort_wire: &str,
+    ctx: &McpQueryCtx<'_>,
 ) -> Value {
-    let seqs: Option<Vec<String>> = needs_sequence.then(|| {
+    let seqs: Option<Vec<String>> = ctx.stmt.select.needs_sequence().then(|| {
         summary
             .records
             .iter()
@@ -834,11 +759,11 @@ fn format_projected_single_vault_statement_json<S: VaultStorage>(
         "offset": summary.offset,
         "limit": summary.limit,
         "returned_count": returned_count,
-        "sort": rt.sort_chain.format_wire(),
+        "sort": sort_wire,
         "has_more": has_more,
         "records": projected,
     });
-    if rt.mask.has_histograms() {
+    if ctx.histograms {
         val["length_bucket_histogram"] = json!(summary.length_bucket_histogram);
         val["top_tax_ids"] = json!(summary.top_tax_ids);
         val["top_superkingdoms"] = json!(summary.top_superkingdoms);
@@ -853,53 +778,61 @@ fn format_projected_single_vault_statement_json<S: VaultStorage>(
     val
 }
 
-#[derive(Copy, Clone)]
-struct FederatedFilterExportOpts<'a> {
-    offset: u64,
-    limit: Option<u16>,
-    sort_chain: FilterSortChain,
-    float_precision: FilterFloatPrecision,
-    export_spec: &'a McpExportSpec,
-}
-
-#[derive(Copy, Clone)]
-struct FederatedFilterPageOpts<'a> {
-    offset: u64,
-    page_limit: u16,
-    sort_chain: FilterSortChain,
-    mask: FilterProjectionMask,
-    projection: FilterRecordProjection,
-    float_precision: FilterFloatPrecision,
-    select_cols: Option<&'a [SelectColumn]>,
-}
-
-struct McpQueryStmtRuntime<'a> {
-    offset: u64,
-    inline_limit: u16,
-    sort_chain: FilterSortChain,
-    mask: FilterProjectionMask,
-    explain: bool,
-    float_precision: FilterFloatPrecision,
-    active_scan_mode: Option<McpPrositeScanMode>,
-    export_spec: Option<&'a McpExportSpec>,
-    selected_columns: Option<Vec<String>>,
-    explicit_limit: Option<u16>,
+fn format_clusters_inline_envelope(
+    handle_id: Option<crate::handle_store::ResultSetHandleId>,
+    vault_label: &str,
+    summary: &pvault_query::service::MetadataFilterSummaryDto,
+    clusters: &[pvault_query::dsl::FilteredClusterRecordDto],
+    cluster_sort: FilterClusterSortOrder,
+    ctx: &McpQueryCtx<'_>,
+) -> Value {
+    let clusters_val = match &ctx.stmt.select {
+        QuerySelectSpec::All => {
+            let rows: Vec<Value> = clusters.iter().map(format_cluster_record_inline).collect();
+            json!(rows)
+        }
+        QuerySelectSpec::Columns(cols) => json!(project_cluster_records(clusters, cols)),
+    };
+    let returned_count = clusters.len();
+    let next_end = ctx
+        .offset
+        .saturating_add(u64::try_from(returned_count).unwrap_or(0));
+    let has_more =
+        ctx.inline_limit > 0 && returned_count > 0 && next_end < summary.matched_cluster_count;
+    let mut out = json!({
+        "handle_id": handle_id,
+        "vault": vault_label,
+        "matched_seq_count": summary.matched_seq_count,
+        "matched_cluster_count": summary.matched_cluster_count,
+        "offset": ctx.offset,
+        "limit": ctx.inline_limit,
+        "returned_count": returned_count,
+        "sort": cluster_sort.as_str(),
+        "has_more": has_more,
+        "clusters": clusters_val,
+    });
+    if ctx.histograms {
+        out["length_bucket_histogram"] = json!(summary.length_bucket_histogram);
+        out["top_tax_ids"] = json!(summary.top_tax_ids);
+        out["top_superkingdoms"] = json!(summary.top_superkingdoms);
+    }
+    if has_more {
+        out["next_offset"] = json!(next_end);
+    }
+    out
 }
 
 fn format_mcp_structures_inline_envelope(
-    raw_stmt: &str,
     report: &pvault_query::service::QueryStructuresReportDto,
-    stmt: &QueryStatement,
-    rt: &McpQueryStmtRuntime<'_>,
+    ctx: &McpQueryCtx<'_>,
 ) -> Value {
-    let chains_val = match &stmt.select {
+    let sort_chain = ctx.stmt.sequence_sort_chain();
+    let chains_val = match &ctx.stmt.select {
         QuerySelectSpec::All => {
             let chains: Vec<Value> = report
                 .chains
                 .iter()
-                .map(|c| {
-                    format_structure_chain_inline(c, rt.mask, &stmt.select, rt.sort_chain.primary())
-                })
+                .map(|c| format_structure_chain_inline(c, &ctx.stmt.select, sort_chain.primary()))
                 .collect();
             json!(chains)
         }
@@ -918,18 +851,19 @@ fn format_mcp_structures_inline_envelope(
     let mut out = json!({
         "kind": "structures",
         "target": "structures",
-        "query": raw_stmt.trim(),
+        "query": ctx.raw_stmt,
         "handle_id": Value::Null,
+        "total_chains": report.total_chains,
         "matched_chain_count": report.matched_chain_count,
         "offset": report.offset,
         "limit": report.limit,
         "returned_count": returned_count,
         "sort": report.sort,
-        "float_precision": rt.float_precision.as_str(),
+        "float_precision": ctx.float_precision.as_str(),
         "has_more": has_more,
         "chains": chains_val,
     });
-    if let Some(ref cols) = rt.selected_columns {
+    if let Some(cols) = ctx.stmt.select.column_names() {
         out["selected_columns"] = json!(cols);
     }
     if has_more {
@@ -942,86 +876,18 @@ fn format_mcp_structures_inline_envelope(
     out
 }
 
-fn looks_like_query_statement(raw: &str) -> bool {
-    let trimmed = raw.trim_start();
-    let starts_kw = |kw: &str| {
-        trimmed.len() > kw.len()
-            && trimmed
-                .as_bytes()
-                .get(..kw.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(kw.as_bytes()))
-            && trimmed
-                .as_bytes()
-                .get(kw.len())
-                .is_some_and(u8::is_ascii_whitespace)
-    };
-    starts_kw("FROM") || starts_kw("SELECT")
-}
-
-fn extract_query_statement_input(params: &FilterMetadataParams) -> anyhow::Result<Option<&str>> {
-    let q_opt = params
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let w_opt = params
-        .where_clause
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let stmt_opt = match (q_opt, w_opt) {
-        (Some(_), Some(_)) => {
-            anyhow::bail!(
-                "Cannot specify both 'query' and 'where' in pvault_filter_metadata; put your filter inside 'FROM ... WHERE ...' in 'query' or use 'where' alone"
-            );
-        }
-        (Some(q), None) => Some(q),
-        (None, Some(w)) if looks_like_query_statement(w) => Some(w),
-        _ => None,
-    };
-    if stmt_opt.is_some() && !VaultTargetQuery::parse(params.vault.as_deref()).is_default() {
-        anyhow::bail!(
-            "Cannot specify both 'vault' and a 'FROM ...' query statement; omit 'vault' and specify the target in 'FROM <vault>'"
-        );
-    }
-    Ok(stmt_opt)
-}
-
-fn expr_contains_session_handle(expr: &FilterExpr) -> bool {
-    match expr {
-        FilterExpr::Handle(_) => true,
-        FilterExpr::ClustersOf(inner)
-        | FilterExpr::Chain(inner)
-        | FilterExpr::Protein(inner)
-        | FilterExpr::Not(inner) => expr_contains_session_handle(inner),
-        FilterExpr::And(children) | FilterExpr::Or(children) => {
-            children.iter().any(expr_contains_session_handle)
-        }
-        FilterExpr::All | FilterExpr::Empty | FilterExpr::Pred(_) | FilterExpr::Bitmap(_) => false,
-    }
-}
-
-fn format_federated_filter_summary<S: VaultStorage>(
+fn format_federated_inline_vault_records<S: VaultStorage>(
     target_label: &str,
     targets: &[(String, VaultService<S>)],
-    expr: &FilterExpr,
-    opts: FederatedFilterPageOpts<'_>,
+    ctx: &McpQueryCtx<'_>,
 ) -> anyhow::Result<Value> {
-    let sort_order = opts.sort_chain.primary();
-    let histogram_policy = if opts.mask.has_histograms() {
-        FilterHistogramPolicy::IncludeHistograms
-    } else {
-        FilterHistogramPolicy::SkipHistograms
-    };
-    let page = FilterPageRequest::new_interactive(opts.offset, Some(opts.page_limit))
-        .with_sort_chain(opts.sort_chain)
-        .with_histograms(histogram_policy)
-        .with_projection(opts.projection)
-        .with_float_precision(opts.float_precision);
-    let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
+    let sort_chain: FilterSortChain = ctx.stmt.sequence_sort_chain();
+    let sort_order = sort_chain.primary();
+    let page = ctx.inline_seq_page();
+    let spec = MetadataFilterSpec::new(ctx.stmt.where_expr.clone()).with_page(page);
     let summary = federated_filter_metadata_with_summary(targets, &spec)?;
 
-    let (records_val, returned_count) = if let Some(cols) = opts.select_cols {
+    let (records_val, returned_count) = if let Some(cols) = select_cols_slice(&ctx.stmt.select) {
         let needs_seq = cols.contains(&SelectColumn::Sequence);
         let seqs: Option<Vec<String>> = needs_seq.then(|| {
             summary
@@ -1048,7 +914,7 @@ fn format_federated_filter_summary<S: VaultStorage>(
         (json!(projected), cnt)
     } else {
         let mut motif_patterns = Vec::new();
-        extract_positive_prosite_patterns(expr, &mut motif_patterns);
+        extract_positive_prosite_patterns(&ctx.stmt.where_expr, &mut motif_patterns);
         let mut combined_records = Vec::with_capacity(summary.records.len());
         for rec in &summary.records {
             let Some((_, svc)) = targets
@@ -1058,13 +924,8 @@ fn format_federated_filter_summary<S: VaultStorage>(
             else {
                 continue;
             };
-            let mut formatted = format_filter_record_inline(
-                svc.reader(),
-                rec,
-                opts.mask,
-                sort_order,
-                &motif_patterns,
-            );
+            let mut formatted =
+                format_filter_record_inline(svc.reader(), rec, sort_order, &motif_patterns);
             if let (Some(obj), Some(v_name)) = (formatted.as_object_mut(), rec.vault.as_deref()) {
                 obj.insert("vault".to_owned(), json!(v_name));
             }
@@ -1082,11 +943,11 @@ fn format_federated_filter_summary<S: VaultStorage>(
         "offset": summary.offset,
         "limit": summary.limit,
         "returned_count": returned_count,
-        "sort": opts.sort_chain.format_wire(),
+        "sort": sort_chain.format_wire(),
         "has_more": has_more,
         "records": records_val,
     });
-    if opts.mask.has_histograms() {
+    if ctx.histograms {
         out["length_bucket_histogram"] = json!(summary.length_bucket_histogram);
         out["top_tax_ids"] = json!(summary.top_tax_ids);
         out["top_superkingdoms"] = json!(summary.top_superkingdoms);
@@ -1099,6 +960,20 @@ fn format_federated_filter_summary<S: VaultStorage>(
         );
     }
     Ok(out)
+}
+
+fn expr_contains_session_handle(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Handle(_) => true,
+        FilterExpr::ClustersOf(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::Not(inner) => expr_contains_session_handle(inner),
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            children.iter().any(expr_contains_session_handle)
+        }
+        FilterExpr::All | FilterExpr::Empty | FilterExpr::Pred(_) | FilterExpr::Bitmap(_) => false,
+    }
 }
 
 fn compact_explain_plan_to_budget(plan: &QueryExplainPlanDto, max_bytes: usize) -> Value {

@@ -8,10 +8,12 @@ use super::{
 use crate::dsl::eval::fused::motif_eval::ExactMemberPass3ASpec;
 use crate::dsl::eval::{ClusterCountSource, DslEval, DslVaultEnv, EvalContext};
 use crate::dsl::{
-    ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, FieldPredicate, FilterExpr, FilterFloatPrecision,
-    FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortChain,
-    FilterSortOrder, FilteredSeqRecordDto, PredicatePolarity, QueryExplainPlanDto, QueryFromTarget,
-    QuerySelectSpec, QueryStatement, build_p3d_chain_explain_plan, format_filter_expr,
+    ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, ExplainExecutionMode, FieldPredicate,
+    FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision, FilterHistogramPolicy,
+    FilterPageRequest, FilterRecordProjection, FilterSortChain, FilterSortOrder,
+    FilteredSeqRecordDto, PredicatePolarity, QueryExplainPlanDto, QueryExplainTargetMode,
+    QueryFromTarget, QuerySelectSpec, QueryStatement, build_p3d_chain_explain_plan,
+    format_filter_expr,
 };
 use crate::p3d_join::{P3dJoinEntry, P3dJoinIndex};
 use bytes::Bytes;
@@ -403,7 +405,62 @@ impl<S: VaultStorage> VaultService<S> {
             Some(&spec.expr),
         )
     }
+}
 
+/// Cohesive options for cluster page materialization (`INV-TRACK2-ZERO-COPY-STREAM-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ClusterPageMaterializeOpts {
+    pub offset: u64,
+    pub limit: u16,
+    pub max_limit: u16,
+    pub sort: FilterClusterSortOrder,
+    pub description: FilterDescriptionPolicy,
+}
+
+impl ClusterPageMaterializeOpts {
+    /// Interactive cluster page options capped at [`MAX_FILTER_PAGE_LIMIT`] (`500`).
+    #[inline]
+    #[must_use]
+    pub const fn interactive(offset: u64, limit: u16, sort: FilterClusterSortOrder) -> Self {
+        Self {
+            offset,
+            limit,
+            max_limit: MAX_FILTER_PAGE_LIMIT,
+            sort,
+            description: FilterDescriptionPolicy::IncludeDescription,
+        }
+    }
+
+    /// Bounded export cluster options allowing up to `max_limit` rows in a single pass.
+    #[inline]
+    #[must_use]
+    pub const fn bounded_export(
+        offset: u64,
+        limit: u16,
+        max_limit: u16,
+        sort: FilterClusterSortOrder,
+        description: FilterDescriptionPolicy,
+    ) -> Self {
+        Self {
+            offset,
+            limit,
+            max_limit,
+            sort,
+            description,
+        }
+    }
+}
+
+/// Lightweight 12-byte `Copy` carrier for Phase 1 federated ranked cluster Top-$K$ selection
+/// (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RankedClusterKey {
+    pub primary_rank: u32,
+    pub raw_cid: u32,
+    pub matched_member_count: u32,
+}
+
+impl<S: VaultStorage> VaultService<S> {
     /// Returns the read-only `EXPLAIN` query plan for `spec` without scanning vault arenas
     /// (`INV-EXPLAIN-ZERO-SCAN`).
     #[must_use]
@@ -414,6 +471,19 @@ impl<S: VaultStorage> VaultService<S> {
         raw_where: Option<&str>,
     ) -> crate::dsl::QueryExplainPlanDto {
         crate::dsl::build_explain_plan(self, vault_label, spec, raw_where)
+    }
+
+    /// Returns the read-only `EXPLAIN` query plan for `spec` under an explicit
+    /// [`QueryExplainTargetMode`] (`INV-EXPLAIN-ZERO-SCAN`, `INV-TRACK2-EXPLAIN-PARITY-3`).
+    #[must_use]
+    pub fn explain_filter_metadata_with_mode(
+        &self,
+        spec: &MetadataFilterSpec,
+        vault_label: Option<&str>,
+        raw_where: Option<&str>,
+        target_mode: QueryExplainTargetMode,
+    ) -> crate::dsl::QueryExplainPlanDto {
+        crate::dsl::build_explain_plan_with_mode(self, vault_label, spec, raw_where, target_mode)
     }
 
     /// Projects a pre-evaluated `RoaringBitmap` of matched `SeqId`s into a paginated slice of
@@ -446,14 +516,45 @@ impl<S: VaultStorage> VaultService<S> {
         limit: u16,
         sort: FilterClusterSortOrder,
     ) -> (Vec<FilteredClusterRecordDto>, Option<u64>) {
+        self.materialize_filtered_cluster_page_with_opts(
+            bitmap,
+            ClusterPageMaterializeOpts::interactive(offset, limit, sort),
+        )
+    }
+
+    /// Projects a pre-evaluated `RoaringBitmap` of matched `SeqId`s into a bounded cluster page
+    /// honoring explicit `max_limit` (single-pass bounded export up to `MAX_EXPORT_ROWS`) and
+    /// [`FilterDescriptionPolicy`] (`SkipDescription` avoids cold `.pvpack` `HeaderPage` reads).
+    #[must_use]
+    pub fn materialize_filtered_cluster_page_with_opts(
+        &self,
+        bitmap: &RoaringBitmap,
+        opts: ClusterPageMaterializeOpts,
+    ) -> (Vec<FilteredClusterRecordDto>, Option<u64>) {
         let (winner_pairs, exact_cluster_cnt_opt) =
-            self.select_filtered_cluster_page_winners_with_count(bitmap, offset, limit, sort);
+            self.select_filtered_cluster_page_winners_with_count(bitmap, opts);
         if winner_pairs.is_empty() {
             return (Vec::new(), exact_cluster_cnt_opt);
         }
+        (
+            self.materialize_cluster_records_for_pairs(&winner_pairs, opts.description),
+            exact_cluster_cnt_opt,
+        )
+    }
+
+    /// Materializes [`FilteredClusterRecordDto`] records for an explicit slice of
+    /// `(raw_cluster_id, matched_member_count)` winners, honoring `description` (`SkipDescription`
+    /// resolves `centroid_accession` from hot Section 4 with zero `.pvpack` decodes).
+    #[must_use]
+    pub fn materialize_cluster_records_for_pairs(
+        &self,
+        winner_pairs: &[(u32, u32)],
+        description: FilterDescriptionPolicy,
+    ) -> Vec<FilteredClusterRecordDto> {
         let meta_idx = self.reader.metadata();
+        let include_desc = matches!(description, FilterDescriptionPolicy::IncludeDescription);
         let mut out = Vec::with_capacity(winner_pairs.len());
-        for (raw_cid, matched_member_count) in winner_pairs {
+        for &(raw_cid, matched_member_count) in winner_pairs {
             let Some(cid) = ClusterId::new(raw_cid) else {
                 continue;
             };
@@ -465,9 +566,16 @@ impl<S: VaultStorage> VaultService<S> {
                 None => (None, None),
             };
             let centroid_seq_id = meta.first_seq_id;
-            let (centroid_accession, centroid_description) = SeqId::new(centroid_seq_id)
-                .and_then(|sid| meta_idx.get_header(sid).ok())
-                .unwrap_or_else(|| (format!("seq_{centroid_seq_id}"), String::new()));
+            let (centroid_accession, centroid_description) = if include_desc {
+                SeqId::new(centroid_seq_id)
+                    .and_then(|sid| meta_idx.get_header(sid).ok())
+                    .unwrap_or_else(|| (format!("seq_{centroid_seq_id}"), String::new()))
+            } else {
+                let acc = SeqId::new(centroid_seq_id)
+                    .and_then(|sid| meta_idx.get_accession(sid).ok())
+                    .unwrap_or_else(|| format!("seq_{centroid_seq_id}"));
+                (acc, String::new())
+            };
             let has_3d = self.cluster_has_3d(cid);
             out.push(FilteredClusterRecordDto {
                 vault: None,
@@ -483,39 +591,228 @@ impl<S: VaultStorage> VaultService<S> {
                 has_3d,
             });
         }
-        (out, exact_cluster_cnt_opt)
+        out
+    }
+
+    /// Streams all matched clusters in monotonic ascending `ClusterIdAsc` order in bounded
+    /// `chunk_size` batches with a single $O(N)$ pass over `bitmap` (`INV-TRACK2-ZERO-COPY-STREAM-1`).
+    pub fn for_each_matched_cluster_chunk<F>(
+        &self,
+        bitmap: &RoaringBitmap,
+        offset: u64,
+        chunk_size: usize,
+        description: FilterDescriptionPolicy,
+        mut on_chunk: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<()>,
+    {
+        if bitmap.is_empty() || chunk_size == 0 {
+            return Ok(());
+        }
+        let mut seen = 0u64;
+        let mut pending: Vec<(u32, u32)> = Vec::with_capacity(chunk_size);
+        let mut callback_err: Option<anyhow::Error> = None;
+
+        self.reader
+            .try_for_each_matched_multi_cluster(bitmap, |raw_cid, meta| {
+                if seen >= offset {
+                    let end = meta.first_seq_id.saturating_add(meta.member_count);
+                    let matched_cnt =
+                        u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                            .unwrap_or(meta.member_count);
+                    pending.push((raw_cid, matched_cnt));
+                }
+                seen = seen.saturating_add(1);
+                if pending.len() >= chunk_size {
+                    let batch = self.materialize_cluster_records_for_pairs(&pending, description);
+                    pending.clear();
+                    if let Err(e) = on_chunk(batch) {
+                        callback_err = Some(e);
+                        return core::ops::ControlFlow::Break(());
+                    }
+                }
+                core::ops::ControlFlow::Continue(())
+            });
+        if let Some(err) = callback_err {
+            return Err(err);
+        }
+
+        let view = self.reader.index_view();
+        let multi_end = view.header().multi_member_seq_end;
+        let num_multi = view.header().num_multi_clusters;
+        let num_seqs = view.header().num_seqs;
+        if multi_end < num_seqs
+            && let Ok(start_u32) = u32::try_from(multi_end)
+        {
+            let mut s_iter = bitmap.iter();
+            s_iter.advance_to(start_u32);
+            let skip_singletons =
+                usize::try_from(offset.saturating_sub(seen)).unwrap_or(usize::MAX);
+            for raw_seq_id in s_iter.skip(skip_singletons) {
+                if u64::from(raw_seq_id) >= num_seqs {
+                    break;
+                }
+                let Ok(raw_cid) = u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                else {
+                    break;
+                };
+                pending.push((raw_cid, 1));
+                if pending.len() >= chunk_size {
+                    let batch = self.materialize_cluster_records_for_pairs(&pending, description);
+                    pending.clear();
+                    on_chunk(batch)?;
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let batch = self.materialize_cluster_records_for_pairs(&pending, description);
+            on_chunk(batch)?;
+        }
+        Ok(())
     }
 
     fn select_filtered_cluster_page_winners_with_count(
         &self,
         bitmap: &RoaringBitmap,
-        offset: u64,
-        limit: u16,
-        sort: FilterClusterSortOrder,
+        opts: ClusterPageMaterializeOpts,
     ) -> (Vec<(u32, u32)>, Option<u64>) {
         if bitmap.is_empty() {
             return (Vec::new(), Some(0));
         }
-        let clamped_limit = usize::from(limit.min(MAX_FILTER_PAGE_LIMIT));
+        let clamped_limit = usize::from(opts.limit.min(opts.max_limit));
         if clamped_limit == 0 {
             return (Vec::new(), None);
         }
-        let Ok(offset_usize) = usize::try_from(offset) else {
+        let Ok(offset_usize) = usize::try_from(opts.offset) else {
             return (Vec::new(), None);
         };
 
-        if sort == FilterClusterSortOrder::ClusterIdAsc {
+        if opts.sort == FilterClusterSortOrder::ClusterIdAsc {
             return (
                 self.select_cluster_id_asc_winners(bitmap, offset_usize, clamped_limit),
                 None,
             );
         }
-        self.select_ranked_cluster_page_winners_with_count(
-            bitmap,
-            offset_usize,
-            clamped_limit,
-            sort,
-        )
+        let max_sort_window = usize::try_from(MAX_SORT_WINDOW).unwrap_or(usize::MAX);
+        if offset_usize >= max_sort_window {
+            return (Vec::new(), None);
+        }
+        let window_k = offset_usize
+            .saturating_add(clamped_limit)
+            .min(max_sort_window);
+        let (ranked, exact_total) =
+            self.select_ranked_cluster_top_k_keys_with_count(bitmap, window_k, opts.sort);
+        let start = offset_usize.min(ranked.len());
+        let end = start.saturating_add(clamped_limit).min(ranked.len());
+        let pairs = ranked[start..end]
+            .iter()
+            .map(|r| (r.raw_cid, r.matched_member_count))
+            .collect();
+        (pairs, exact_total)
+    }
+
+    /// Phase 1 ranked Top-$K$ cluster key selector returning lightweight `Copy` [`RankedClusterKey`]
+    /// winners (`0..window_k`) and exact matched cluster count with zero header/string allocations
+    /// (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+    pub(crate) fn select_ranked_cluster_top_k_keys_with_count(
+        &self,
+        bitmap: &RoaringBitmap,
+        window_k: usize,
+        sort: FilterClusterSortOrder,
+    ) -> (Vec<RankedClusterKey>, Option<u64>) {
+        if bitmap.is_empty() {
+            return (Vec::new(), Some(0));
+        }
+        let max_sort_window = usize::try_from(MAX_SORT_WINDOW).unwrap_or(usize::MAX);
+        let eff_k = window_k.min(max_sort_window);
+        if eff_k == 0 {
+            return (Vec::new(), None);
+        }
+
+        let mut sel = TopKU64Selector::with_capacity(eff_k);
+        let mut range_a_count = 0usize;
+
+        self.reader
+            .try_for_each_matched_multi_cluster(bitmap, |raw_cid, meta| {
+                range_a_count += 1;
+                let primary_rank = match sort {
+                    FilterClusterSortOrder::ClusterIdAsc => raw_cid,
+                    FilterClusterSortOrder::MembersDesc => !meta.member_count,
+                    FilterClusterSortOrder::CentroidLenDesc => u32::from(!meta.centroid_len),
+                    FilterClusterSortOrder::CentroidLenAsc => u32::from(meta.centroid_len),
+                    FilterClusterSortOrder::MatchedMembersDesc => {
+                        if !meta.member_count > sel.threshold_primary_u32() {
+                            return core::ops::ControlFlow::Continue(());
+                        }
+                        let end = meta.first_seq_id.saturating_add(meta.member_count);
+                        let matched_cnt =
+                            u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                                .unwrap_or(meta.member_count);
+                        !matched_cnt
+                    }
+                    FilterClusterSortOrder::MatchedMembersAsc => {
+                        let end = meta.first_seq_id.saturating_add(meta.member_count);
+                        u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                            .unwrap_or(meta.member_count)
+                    }
+                };
+                sel.push(primary_rank, raw_cid);
+                if matches!(sort, FilterClusterSortOrder::ClusterIdAsc) && range_a_count >= eff_k {
+                    return core::ops::ControlFlow::Break(());
+                }
+                core::ops::ControlFlow::Continue(())
+            });
+
+        self.append_ranked_singleton_candidates(bitmap, sort, eff_k, range_a_count, &mut sel);
+
+        let view = self.reader.index_view();
+        let multi_end = view.header().multi_member_seq_end;
+        let num_seqs = view.header().num_seqs;
+        let range_b_count = if multi_end < num_seqs
+            && let Ok(start_u32) = u32::try_from(multi_end)
+            && let Ok(end_u32) = u32::try_from(num_seqs)
+        {
+            bitmap.range_cardinality(start_u32..end_u32)
+        } else {
+            0
+        };
+        let exact_total = u64::try_from(range_a_count)
+            .unwrap_or(u64::MAX)
+            .saturating_add(range_b_count);
+
+        let winning = sel.into_ranked_page(0, eff_k);
+        if winning.is_empty() {
+            return (Vec::new(), Some(exact_total));
+        }
+
+        let num_multi = view.header().num_multi_clusters;
+        let clusters = view.clusters();
+
+        let keys = winning
+            .into_iter()
+            .map(|r| {
+                let raw_cid = r.raw_seq_id;
+                let matched_cnt = match sort {
+                    FilterClusterSortOrder::MatchedMembersDesc => !r.primary_rank,
+                    FilterClusterSortOrder::MatchedMembersAsc => r.primary_rank,
+                    _ if u64::from(raw_cid) < num_multi => {
+                        clusters.get(raw_cid as usize).map_or(1, |meta| {
+                            let end = meta.first_seq_id.saturating_add(meta.member_count);
+                            u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                                .unwrap_or(meta.member_count)
+                        })
+                    }
+                    _ => 1,
+                };
+                RankedClusterKey {
+                    primary_rank: r.primary_rank,
+                    raw_cid,
+                    matched_member_count: matched_cnt,
+                }
+            })
+            .collect();
+        (keys, Some(exact_total))
     }
 
     fn select_cluster_id_asc_winners(
@@ -568,102 +865,6 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         pairs
-    }
-
-    fn select_ranked_cluster_page_winners_with_count(
-        &self,
-        bitmap: &RoaringBitmap,
-        offset_usize: usize,
-        clamped_limit: usize,
-        sort: FilterClusterSortOrder,
-    ) -> (Vec<(u32, u32)>, Option<u64>) {
-        let max_sort_window = usize::try_from(MAX_SORT_WINDOW).unwrap_or(usize::MAX);
-        if offset_usize >= max_sort_window {
-            return (Vec::new(), None);
-        }
-        let window_k = offset_usize
-            .saturating_add(clamped_limit)
-            .min(max_sort_window);
-        if window_k == 0 {
-            return (Vec::new(), None);
-        }
-
-        let mut sel = TopKU64Selector::with_capacity(window_k);
-        let mut range_a_count = 0usize;
-
-        self.reader
-            .try_for_each_matched_multi_cluster(bitmap, |raw_cid, meta| {
-                range_a_count += 1;
-                let primary_rank = match sort {
-                    FilterClusterSortOrder::ClusterIdAsc => raw_cid,
-                    FilterClusterSortOrder::MembersDesc => !meta.member_count,
-                    FilterClusterSortOrder::CentroidLenDesc => u32::from(!meta.centroid_len),
-                    FilterClusterSortOrder::CentroidLenAsc => u32::from(meta.centroid_len),
-                    FilterClusterSortOrder::MatchedMembersDesc => {
-                        if !meta.member_count > sel.threshold_primary_u32() {
-                            return core::ops::ControlFlow::Continue(());
-                        }
-                        let end = meta.first_seq_id.saturating_add(meta.member_count);
-                        let matched_cnt =
-                            u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
-                                .unwrap_or(meta.member_count);
-                        !matched_cnt
-                    }
-                    FilterClusterSortOrder::MatchedMembersAsc => {
-                        let end = meta.first_seq_id.saturating_add(meta.member_count);
-                        u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
-                            .unwrap_or(meta.member_count)
-                    }
-                };
-                sel.push(primary_rank, raw_cid);
-                if matches!(sort, FilterClusterSortOrder::ClusterIdAsc) && range_a_count >= window_k
-                {
-                    return core::ops::ControlFlow::Break(());
-                }
-                core::ops::ControlFlow::Continue(())
-            });
-
-        self.append_ranked_singleton_candidates(bitmap, sort, window_k, range_a_count, &mut sel);
-
-        let view = self.reader.index_view();
-        let multi_end = view.header().multi_member_seq_end;
-        let num_seqs = view.header().num_seqs;
-        let range_b_count = if multi_end < num_seqs
-            && let Ok(start_u32) = u32::try_from(multi_end)
-            && let Ok(end_u32) = u32::try_from(num_seqs)
-        {
-            bitmap.range_cardinality(start_u32..end_u32)
-        } else {
-            0
-        };
-        let exact_total = u64::try_from(range_a_count)
-            .unwrap_or(u64::MAX)
-            .saturating_add(range_b_count);
-
-        let winning_cids = sel.into_page(offset_usize, clamped_limit);
-        if winning_cids.is_empty() {
-            return (Vec::new(), Some(exact_total));
-        }
-
-        let num_multi = view.header().num_multi_clusters;
-        let clusters = view.clusters();
-
-        let pairs = winning_cids
-            .into_iter()
-            .map(|raw_cid| {
-                let matched_cnt = if u64::from(raw_cid) < num_multi
-                    && let Some(meta) = clusters.get(raw_cid as usize)
-                {
-                    let end = meta.first_seq_id.saturating_add(meta.member_count);
-                    u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
-                        .unwrap_or(meta.member_count)
-                } else {
-                    1
-                };
-                (raw_cid, matched_cnt)
-            })
-            .collect();
-        (pairs, Some(exact_total))
     }
 
     fn append_ranked_singleton_candidates(
@@ -830,15 +1031,17 @@ impl<S: VaultStorage> VaultService<S> {
 }
 
 /// Cohesive execution options for declarative [`QueryStatement`] evaluation across CLI, MCP, and REST
-/// (`INV-QUERY-STATEMENT-4SURFACE-4`, `INV-DSL-FLOAT-PRECISION-1`).
+/// (`INV-QUERY-STATEMENT-4SURFACE-4`, `INV-TRACK2-HISTOGRAM-OPTIN-2`, `INV-TRACK2-EXPLAIN-PARITY-3`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct QueryStatementExecOptions {
     pub explain: bool,
     pub default_limit: u16,
     pub max_limit: u16,
     pub histograms: FilterHistogramPolicy,
-    /// Optional explicit precision override (`opts.float_precision > stmt.float_precision > Quantized`).
-    pub float_precision: Option<FilterFloatPrecision>,
+    pub explain_mode: ExplainExecutionMode,
+    /// Description policy used when `stmt.select == QuerySelectSpec::All` (explicit `SELECT`
+    /// always overrides this based on whether `description`/`centroid_description` is selected).
+    pub default_description_policy: FilterDescriptionPolicy,
 }
 
 impl Default for QueryStatementExecOptions {
@@ -847,8 +1050,9 @@ impl Default for QueryStatementExecOptions {
             explain: false,
             default_limit: DEFAULT_FILTER_PAGE_LIMIT,
             max_limit: MAX_FILTER_PAGE_LIMIT,
-            histograms: FilterHistogramPolicy::IncludeHistograms,
-            float_precision: None,
+            histograms: FilterHistogramPolicy::SkipHistograms,
+            explain_mode: ExplainExecutionMode::SummaryWithCounts,
+            default_description_policy: FilterDescriptionPolicy::IncludeDescription,
         }
     }
 }
@@ -899,6 +1103,8 @@ pub struct QueryStructureChainDto {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueryStructuresReportDto {
     pub target: String,
+    #[serde(default)]
+    pub total_chains: u64,
     pub matched_chain_count: u64,
     pub offset: u64,
     pub limit: u16,
@@ -927,6 +1133,23 @@ pub struct QueryVaultsReportDto {
     /// Parallel sequence strings populated strictly when `SELECT` includes `sequence`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequences: Option<Vec<String>>,
+    #[serde(default)]
+    pub histograms_included: bool,
+}
+
+/// Paginated report returned by `FROM <vault> ... GROUP BY cluster` [`QueryStatement`] execution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueryClustersReportDto {
+    pub target: String,
+    pub summary: MetadataFilterSummaryDto,
+    pub clusters: Vec<FilteredClusterRecordDto>,
+    pub sort: String,
+    #[serde(default)]
+    pub float_precision: FilterFloatPrecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_columns: Option<Vec<String>>,
+    #[serde(default)]
+    pub histograms_included: bool,
 }
 
 /// Closed sum type produced by declarative [`QueryStatement`] execution (`INV-QUERY-STATEMENT-4SURFACE-4`).
@@ -938,6 +1161,7 @@ pub enum QueryStatementOutcome {
         plan: Box<QueryExplainPlanDto>,
     },
     Vaults(Box<QueryVaultsReportDto>),
+    Clusters(Box<QueryClustersReportDto>),
     Structures(Box<QueryStructuresReportDto>),
 }
 
@@ -947,21 +1171,27 @@ pub fn page_request_for_query_statement(
     stmt: &QueryStatement,
     opts: QueryStatementExecOptions,
 ) -> FilterPageRequest {
-    let sort_chain = stmt.order_by.unwrap_or_default();
+    let sort_chain = stmt.sequence_sort_chain();
     let offset = stmt.offset.unwrap_or(0);
     let limit = stmt
         .limit
         .map_or(opts.default_limit, |l| l.min(opts.max_limit))
         .min(opts.max_limit);
-    let float_precision = opts
+    let float_precision = stmt
         .float_precision
-        .or(stmt.float_precision)
         .unwrap_or(FilterFloatPrecision::Quantized);
+    let projection = match stmt.select {
+        QuerySelectSpec::All => {
+            FilterRecordProjection::new(opts.default_description_policy, stmt.projection.biophysics)
+        }
+        QuerySelectSpec::Columns(_) => stmt.projection,
+    };
     FilterPageRequest::new(offset, limit, sort_chain.primary())
         .with_sort_chain(sort_chain)
         .with_histograms(opts.histograms)
-        .with_projection(stmt.projection)
+        .with_projection(projection)
         .with_float_precision(float_precision)
+        .with_explain_mode(opts.explain_mode)
 }
 
 #[inline]
@@ -1284,6 +1514,7 @@ pub fn execute_structures_query_statement<S: VaultStorage>(
     Ok(QueryStatementOutcome::Structures(Box::new(
         QueryStructuresReportDto {
             target: "structures".to_owned(),
+            total_chains: p3d.index_view().header().num_chains,
             matched_chain_count,
             offset: page.offset,
             limit: page.limit,
@@ -1325,11 +1556,53 @@ pub fn execute_vault_group_query_statement<S: VaultStorage>(
     opts: QueryStatementExecOptions,
 ) -> anyhow::Result<QueryStatementOutcome> {
     let page = page_request_for_query_statement(stmt, opts);
-    let sort_chain = page.effective_sort_chain();
     let spec = MetadataFilterSpec::new(stmt.where_expr.clone()).with_page(page);
+    let histograms_included = opts.histograms == FilterHistogramPolicy::IncludeHistograms;
+
+    if stmt.is_grouped_by_cluster() {
+        let cluster_sort = stmt.cluster_sort_order();
+        if opts.explain {
+            let raw_where = format_filter_expr(&stmt.where_expr);
+            let plan = group.explain_filter_metadata_with_mode(
+                &spec,
+                Some(&raw_where),
+                QueryExplainTargetMode::ClustersGrouped(cluster_sort),
+            )?;
+            return Ok(QueryStatementOutcome::Explain {
+                target: group.target_label.clone(),
+                statement: raw_stmt.trim().to_owned(),
+                plan: Box::new(plan),
+            });
+        }
+        let cluster_page = super::FederatedClusterFilterPageRequest {
+            offset: page.offset,
+            limit: page.limit,
+            max_limit: opts.max_limit,
+            sort: cluster_sort,
+            description: page.projection.description,
+        };
+        let (summary, clusters) = group.filter_clusters_with_summary(&spec, cluster_page)?;
+        return Ok(QueryStatementOutcome::Clusters(Box::new(
+            QueryClustersReportDto {
+                target: group.target_label.clone(),
+                summary,
+                clusters,
+                sort: cluster_sort.as_str().to_owned(),
+                float_precision: page.float_precision,
+                selected_columns: selected_columns_from_spec(&stmt.select),
+                histograms_included,
+            },
+        )));
+    }
+
+    let sort_chain = page.effective_sort_chain();
     if opts.explain {
         let raw_where = format_filter_expr(&stmt.where_expr);
-        let plan = group.explain_filter_metadata(&spec, Some(&raw_where))?;
+        let plan = group.explain_filter_metadata_with_mode(
+            &spec,
+            Some(&raw_where),
+            QueryExplainTargetMode::from_execution_mode(opts.explain_mode),
+        )?;
         return Ok(QueryStatementOutcome::Explain {
             target: group.target_label.clone(),
             statement: raw_stmt.trim().to_owned(),
@@ -1349,6 +1622,7 @@ pub fn execute_vault_group_query_statement<S: VaultStorage>(
             float_precision: page.float_precision,
             selected_columns: selected_columns_from_spec(&stmt.select),
             sequences,
+            histograms_included,
         },
     )))
 }

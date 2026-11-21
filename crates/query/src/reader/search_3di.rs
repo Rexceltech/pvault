@@ -50,10 +50,6 @@ pub struct Structural3DiSearchParams {
     pub min_cov: u8,
     /// Optional maximum Karlin-Altschul E-value cutoff enforced in Stage 2 before Stage 3 cold Section 5 I/O.
     pub max_e_value: Option<f64>,
-    /// Optional minimum predicted mean `pLDDT` (`0` = modality-neutral no-op; `1..=100` = predicted structures only).
-    pub min_plddt: Option<u8>,
-    /// Optional maximum experimental mean $B$-factor in $\text{\AA}^2$ (`0.5..=127.5`, experimental structures only).
-    pub max_b_factor: Option<f32>,
     /// Collapse redundant chains sharing the same canonical protein stem (keeping best `TM-score` across PDB + AFDB).
     pub dedup_by_protein: bool,
     /// Maximum ranked structural hits returned (`>= 1`).
@@ -71,14 +67,12 @@ impl Structural3DiSearchParams {
             min_pct_id_3di,
             min_cov: 0,
             max_e_value: None,
-            min_plddt: None,
-            max_b_factor: None,
             dedup_by_protein: false,
             limit,
         }
     }
 
-    /// Validates numeric ranges on all 8 structural search parameters.
+    /// Validates numeric ranges on all 6 structural search parameters.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.min_pct_id <= 100,
@@ -101,15 +95,6 @@ impl Structural3DiSearchParams {
                 "max_e_value must be finite and >= 0.0, got {ev}"
             );
         }
-        if let Some(p) = self.min_plddt {
-            anyhow::ensure!(p <= 100, "min_plddt must be in 0..=100, got {p}");
-        }
-        if let Some(b) = self.max_b_factor {
-            anyhow::ensure!(
-                b.is_finite() && (0.5..=127.5).contains(&b),
-                "max_b_factor must be in 0.5..=127.5, got {b}"
-            );
-        }
         Ok(())
     }
 }
@@ -120,54 +105,6 @@ pub struct P3dSearchFilterCtx<'a> {
     pub source_filter: P3dSourceFilter,
     pub candidate_chains: Option<&'a RoaringBitmap>,
     pub p3djoin_stem_resolver: Option<&'a (dyn Fn(P3dChainId) -> Option<String> + Sync)>,
-}
-
-#[derive(Copy, Clone, Default)]
-struct P3dChainQualityGate {
-    min_plddt: Option<u8>,
-    max_b_factor: Option<f32>,
-}
-
-impl P3dChainQualityGate {
-    #[inline]
-    fn from_params(params: &Structural3DiSearchParams) -> Self {
-        Self {
-            min_plddt: params.min_plddt.filter(|&p| p > 0),
-            max_b_factor: params.max_b_factor,
-        }
-    }
-
-    #[inline]
-    const fn is_contradictory(self) -> bool {
-        self.min_plddt.is_some() && self.max_b_factor.is_some()
-    }
-
-    #[inline]
-    fn accepts(self, soa: &SoaStructure3dView<'_>, c_idx: usize) -> bool {
-        if let Some(min_p) = self.min_plddt {
-            let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
-            if src.is_experimental() {
-                return false;
-            }
-            let (mean_p, _) = decode_modality_scalar_quality(src, soa.mean_plddt_q(c_idx));
-            if mean_p.is_none_or(|p| p < min_p) {
-                return false;
-            }
-        }
-        if let Some(max_b) = self.max_b_factor {
-            let Some(src) = soa.source(c_idx) else {
-                return false;
-            };
-            if !src.is_experimental() {
-                return false;
-            }
-            let (_, mean_b) = decode_modality_scalar_quality(src, soa.mean_plddt_q(c_idx));
-            if mean_b.is_none_or(|b| b > max_b + 1e-5) {
-                return false;
-            }
-        }
-        true
-    }
 }
 
 fn try_extract_canonical_uniprot_ac(
@@ -248,7 +185,6 @@ struct P3dSourceFilteredClusterIndex<'a> {
     chains: &'a [RawP3dChainEntry],
     soa: SoaStructure3dView<'a>,
     source_filter: P3dSourceFilter,
-    quality_gate: P3dChainQualityGate,
     candidate_chains: Option<&'a RoaringBitmap>,
 }
 
@@ -265,9 +201,7 @@ impl SyncmerClusterIndex for P3dSourceFilteredClusterIndex<'_> {
             return None;
         }
         let idx = raw as usize;
-        if !self.source_filter.accepts(self.soa.source(idx))
-            || !self.quality_gate.accepts(&self.soa, idx)
-        {
+        if !self.source_filter.accepts(self.soa.source(idx)) {
             return None;
         }
         self.chains.get(idx).map(|c| c.span_len)
@@ -369,7 +303,6 @@ struct Stage1ScorerCtx<'a> {
     p1d_view: &'a PinnedIndexView<'a>,
     prep: &'a PreparedStructuralQuery<'a>,
     source_filter: P3dSourceFilter,
-    quality_gate: P3dChainQualityGate,
     candidate_chains: Option<&'a RoaringBitmap>,
     scorer_3di: Option<&'a Query3DiScorer>,
     scorer_1d: Option<&'a QueryKmerScorer>,
@@ -393,7 +326,7 @@ impl Stage1ScorerCtx<'_> {
         if self.candidate_chains.is_some_and(|bm| !bm.contains(raw_id)) {
             return false;
         }
-        self.source_filter.accepts(soa.source(c_idx)) && self.quality_gate.accepts(soa, c_idx)
+        self.source_filter.accepts(soa.source(c_idx))
     }
 
     #[inline]
@@ -518,7 +451,6 @@ trait StructureVaultSearchInternal {
         view: &P3dPinnedIndexView<'_>,
         p1d_view: &PinnedIndexView<'_>,
         prep: &PreparedStructuralQuery<'_>,
-        quality_gate: P3dChainQualityGate,
         filter_ctx: P3dSearchFilterCtx<'_>,
     ) -> Vec<usize>;
 
@@ -728,7 +660,6 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             chains,
             soa,
             source_filter: ctx.source_filter,
-            quality_gate: ctx.quality_gate,
             candidate_chains: ctx.candidate_chains,
         };
         let mut shortlist = Vec::new();
@@ -807,7 +738,6 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
         view: &P3dPinnedIndexView<'_>,
         p1d_view: &PinnedIndexView<'_>,
         prep: &PreparedStructuralQuery<'_>,
-        quality_gate: P3dChainQualityGate,
         filter_ctx: P3dSearchFilterCtx<'_>,
     ) -> Vec<usize> {
         let chains = view.chains();
@@ -823,7 +753,6 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                     .filter(|&idx| {
                         chains.get(idx).is_some_and(|e| e.span_len > 0)
                             && filter_ctx.source_filter.accepts(soa.source(idx))
-                            && quality_gate.accepts(&soa, idx)
                     })
                     .collect();
             }
@@ -843,7 +772,6 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                             .candidate_chains
                             .is_none_or(|bm| bm.contains(raw_id))
                         && filter_ctx.source_filter.accepts(soa.source(idx))
-                        && quality_gate.accepts(&soa, idx)
                 })
                 .map(|(idx, _)| idx)
                 .collect();
@@ -864,7 +792,6 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             p1d_view,
             prep,
             source_filter: filter_ctx.source_filter,
-            quality_gate,
             candidate_chains: filter_ctx.candidate_chains,
             scorer_3di: scorer_3di.as_ref(),
             scorer_1d: scorer_1d.as_ref(),
@@ -1324,11 +1251,9 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
         filter_ctx: P3dSearchFilterCtx<'_>,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
         params.validate()?;
-        let quality_gate = P3dChainQualityGate::from_params(params);
-        if quality_gate.is_contradictory()
-            || filter_ctx
-                .candidate_chains
-                .is_some_and(RoaringBitmap::is_empty)
+        if filter_ctx
+            .candidate_chains
+            .is_some_and(RoaringBitmap::is_empty)
         {
             return Ok(Vec::new());
         }
@@ -1343,8 +1268,7 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
         };
 
         let p1d_view = self.companion_p1d().index_view();
-        let candidates =
-            self.stage1_prefilter_3di_candidates(&view, &p1d_view, &prep, quality_gate, filter_ctx);
+        let candidates = self.stage1_prefilter_3di_candidates(&view, &p1d_view, &prep, filter_ctx);
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -1374,7 +1298,6 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
             chains,
             soa,
             source_filter,
-            quality_gate: P3dChainQualityGate::default(),
             candidate_chains: None,
         };
         let mut query_1d_buckets = Vec::with_capacity(query_residues.len());
@@ -1607,8 +1530,6 @@ mod tests {
             min_pct_id_3di: 0,
             min_cov: 50,
             max_e_value: None,
-            min_plddt: None,
-            max_b_factor: None,
             dedup_by_protein: false,
             limit: NonZeroU32::new(5).ok_or_else(|| anyhow::anyhow!("nonzero"))?,
         };

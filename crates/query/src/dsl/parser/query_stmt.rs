@@ -1,8 +1,9 @@
-//! Declarative `QueryStatement` Frontend Grammar (`FROM ... [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [PRECISION ...] [SELECT ...]`).
+//! Declarative `QueryStatement` Frontend Grammar (`FROM ... [UNION ...] [WHERE ...] [GROUP BY cluster] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [PRECISION ...] [SELECT ...]`).
 
 use crate::dsl::ast::{
-    FilterBiophysicsMode, FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision,
-    FilterRecordProjection, FilterSortChain, FilterSortOrder, MAX_SORT_CHAIN_KEYS,
+    FilterBiophysicsMode, FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr,
+    FilterFloatPrecision, FilterRecordProjection, FilterSortChain, FilterSortOrder,
+    MAX_SORT_CHAIN_KEYS,
 };
 
 use super::lexer::{SpannedToken, Token, tokenize};
@@ -17,7 +18,58 @@ pub enum QueryFromTarget {
     Vaults(Vec<String>),
 }
 
-/// Closed 54-variant projectable `SELECT` column ADT (`Option<SelectColumn>` is 1 byte via niche
+/// Niche-optimized grouping clause for [`QueryStatement`] (`Option<QueryGroupBy>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum QueryGroupBy {
+    /// Group matched sequences by cluster (`GROUP BY cluster`).
+    Cluster = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<QueryGroupBy>>() == 1);
+
+/// Illegal-state-unrepresentable `ORDER BY` payload partitioned by `GROUP BY` mode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum QueryOrderBy {
+    /// Ungrouped sequence/structure sort chain (valid exclusively when `group_by.is_none()`).
+    Sequences(FilterSortChain),
+    /// Cluster-grouped single-key sort order (valid exclusively when `group_by == Some(QueryGroupBy::Cluster)`).
+    Clusters(FilterClusterSortOrder),
+}
+
+impl QueryOrderBy {
+    /// Returns the sequence [`FilterSortChain`] when ungrouped.
+    #[inline]
+    #[must_use]
+    pub const fn as_sequence_sort_chain(self) -> Option<FilterSortChain> {
+        match self {
+            Self::Sequences(chain) => Some(chain),
+            Self::Clusters(_) => None,
+        }
+    }
+
+    /// Returns the [`FilterClusterSortOrder`] when grouped by cluster.
+    #[inline]
+    #[must_use]
+    pub const fn as_cluster_sort(self) -> Option<FilterClusterSortOrder> {
+        match self {
+            Self::Clusters(sort) => Some(sort),
+            Self::Sequences(_) => None,
+        }
+    }
+
+    /// Formats the active sort specification as its canonical wire string.
+    #[inline]
+    #[must_use]
+    pub fn format_wire(self) -> String {
+        match self {
+            Self::Sequences(chain) => chain.format_wire(),
+            Self::Clusters(sort) => sort.as_str().to_owned(),
+        }
+    }
+}
+
+/// Closed 60-variant projectable `SELECT` column ADT (`Option<SelectColumn>` is 1 byte via niche
 /// optimization, `INV-QUERY-STMT-GRAMMAR-2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -80,6 +132,13 @@ pub enum SelectColumn {
     Cofactor = 52,
     HingeResidues = 53,
     HingeRmsd = 54,
+    // Cluster-aggregate-only (`GROUP BY cluster`) columns
+    CentroidSeqId = 55,
+    CentroidAccession = 56,
+    CentroidDescription = 57,
+    CentroidLen = 58,
+    MemberCount = 59,
+    MatchedMemberCount = 60,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<SelectColumn>>() == 1);
@@ -143,6 +202,12 @@ impl SelectColumn {
             "cofactor" | "cofactors" => Some(Self::Cofactor),
             "hinge_residues" => Some(Self::HingeResidues),
             "hinge_rmsd" => Some(Self::HingeRmsd),
+            "centroid_seq_id" => Some(Self::CentroidSeqId),
+            "centroid_accession" => Some(Self::CentroidAccession),
+            "centroid_description" => Some(Self::CentroidDescription),
+            "centroid_len" => Some(Self::CentroidLen),
+            "member_count" | "members" => Some(Self::MemberCount),
+            "matched_member_count" | "matched_members" => Some(Self::MatchedMemberCount),
             _ => None,
         }
     }
@@ -206,13 +271,50 @@ impl SelectColumn {
             Self::Cofactor => "cofactor",
             Self::HingeResidues => "hinge_residues",
             Self::HingeRmsd => "hinge_rmsd",
+            Self::CentroidSeqId => "centroid_seq_id",
+            Self::CentroidAccession => "centroid_accession",
+            Self::CentroidDescription => "centroid_description",
+            Self::CentroidLen => "centroid_len",
+            Self::MemberCount => "member_count",
+            Self::MatchedMemberCount => "matched_member_count",
         }
     }
 
-    /// Returns `true` iff this column is valid for `target`.
+    /// Returns `true` iff this column is valid for `GROUP BY cluster` queries.
+    #[inline]
+    #[must_use]
+    pub const fn is_supported_for_clusters(self) -> bool {
+        matches!(
+            self,
+            Self::Vault
+                | Self::ClusterId
+                | Self::FamilyId
+                | Self::Family
+                | Self::CentroidSeqId
+                | Self::CentroidAccession
+                | Self::CentroidDescription
+                | Self::CentroidLen
+                | Self::MemberCount
+                | Self::MatchedMemberCount
+                | Self::Has3d
+        )
+    }
+
+    /// Returns `true` iff this column is valid for an ungrouped `target`.
     #[inline]
     #[must_use]
     pub const fn is_supported_for(self, target: &QueryFromTarget) -> bool {
+        if matches!(
+            self,
+            Self::CentroidSeqId
+                | Self::CentroidAccession
+                | Self::CentroidDescription
+                | Self::CentroidLen
+                | Self::MemberCount
+                | Self::MatchedMemberCount
+        ) {
+            return false;
+        }
         match target {
             QueryFromTarget::Vaults(_) => !matches!(
                 self,
@@ -284,7 +386,7 @@ impl SelectColumn {
     #[inline]
     #[must_use]
     pub const fn requires_description(self) -> bool {
-        matches!(self, Self::Description)
+        matches!(self, Self::Description | Self::CentroidDescription)
     }
 
     /// Returns `true` iff projecting this column requires residue sequence hydration.
@@ -363,13 +465,14 @@ impl QuerySelectSpec {
     }
 }
 
-/// Parsed declarative query statement lowered cleanly to [`FilterExpr`], [`FilterSortChain`],
-/// pagination bounds, [`FilterFloatPrecision`], and [`FilterRecordProjection`].
+/// Parsed declarative query statement lowered cleanly to [`FilterExpr`], [`QueryGroupBy`],
+/// [`QueryOrderBy`], pagination bounds, [`FilterFloatPrecision`], and [`FilterRecordProjection`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryStatement {
     pub from: QueryFromTarget,
     pub where_expr: FilterExpr,
-    pub order_by: Option<FilterSortChain>,
+    pub group_by: Option<QueryGroupBy>,
+    pub order_by: Option<QueryOrderBy>,
     pub limit: Option<u16>,
     pub offset: Option<u64>,
     pub float_precision: Option<FilterFloatPrecision>,
@@ -378,8 +481,50 @@ pub struct QueryStatement {
 }
 
 impl QueryStatement {
+    /// Returns `true` iff this statement groups matched sequences by cluster (`GROUP BY cluster`).
+    #[inline]
+    #[must_use]
+    pub const fn is_grouped_by_cluster(&self) -> bool {
+        matches!(self.group_by, Some(QueryGroupBy::Cluster))
+    }
+
+    /// Returns the effective ungrouped [`FilterSortChain`] (`SeqIdAsc` when omitted).
+    #[inline]
+    #[must_use]
+    pub fn sequence_sort_chain(&self) -> FilterSortChain {
+        self.order_by
+            .and_then(QueryOrderBy::as_sequence_sort_chain)
+            .unwrap_or_default()
+    }
+
+    /// Returns the effective [`FilterClusterSortOrder`] (`ClusterIdAsc` when omitted).
+    #[inline]
+    #[must_use]
+    pub fn cluster_sort_order(&self) -> FilterClusterSortOrder {
+        self.order_by
+            .and_then(QueryOrderBy::as_cluster_sort)
+            .unwrap_or(FilterClusterSortOrder::ClusterIdAsc)
+    }
+
+    /// Returns `true` iff the statement uses an ordinal sort suitable for unbounded monotonic
+    /// streaming (`SeqIdAsc`/`SeqIdDesc` ungrouped, or `ClusterIdAsc` under `GROUP BY cluster`).
+    #[inline]
+    #[must_use]
+    pub fn is_ordinal_sort(&self) -> bool {
+        if self.is_grouped_by_cluster() {
+            self.cluster_sort_order() == FilterClusterSortOrder::ClusterIdAsc
+        } else {
+            let chain = self.sequence_sort_chain();
+            chain.len() <= 1
+                && matches!(
+                    chain.primary(),
+                    FilterSortOrder::SeqIdAsc | FilterSortOrder::SeqIdDesc
+                )
+        }
+    }
+
     /// Parses a declarative query statement:
-    /// `FROM <target> [UNION <target> ...] [WHERE <filter_expr>] [ORDER BY <sort_chain>] [LIMIT <u16>] [OFFSET <u64>] [PRECISION <QUANTIZED|EXACT>] [SELECT <field_list>]`
+    /// `FROM <target> [UNION <target> ...] [WHERE <filter_expr>] [GROUP BY cluster] [ORDER BY <sort_spec>] [LIMIT <u16>] [OFFSET <u64>] [PRECISION <QUANTIZED|EXACT>] [SELECT <field_list>]`
     /// (also accepting leading `SELECT <field_list> FROM ...` and optional trailing `;`).
     pub fn parse(input: &str) -> anyhow::Result<Self> {
         let trimmed = input.trim();
@@ -408,15 +553,33 @@ impl QueryStatement {
         };
         cursor.parse_trailing_clauses(&mut clauses)?;
 
+        if matches!(clauses.group_by, Some(QueryGroupBy::Cluster))
+            && matches!(from, QueryFromTarget::Structures)
+        {
+            anyhow::bail!(
+                "GROUP BY cluster is only supported on .pvault targets, not FROM structures; use 'FROM <vault> WHERE has_3d = true GROUP BY cluster'"
+            );
+        }
+
+        let order_by = match clauses.raw_order_by {
+            Some((raw_items, order_off)) => Some(resolve_raw_order_by_clause(
+                &raw_items,
+                order_off,
+                clauses.group_by,
+            )?),
+            None => None,
+        };
+
         let select = clauses
             .select
             .map_or(QuerySelectSpec::All, |(spec, _)| spec);
-        validate_select_for_target(&select, &from)?;
+        validate_select_for_target(&select, &from, clauses.group_by)?;
         let projection = lower_select_to_projection(&select);
         Ok(Self {
             from,
             where_expr: clauses.where_expr.unwrap_or(FilterExpr::All),
-            order_by: clauses.order_by,
+            group_by: clauses.group_by,
+            order_by,
             limit: clauses.limit,
             offset: clauses.offset,
             float_precision: clauses.precision,
@@ -426,10 +589,18 @@ impl QueryStatement {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+struct RawOrderByItem<'a> {
+    field: &'a str,
+    dir: Option<&'static str>,
+    offset: usize,
+}
+
 #[derive(Default)]
-struct ParsedClauses {
+struct ParsedClauses<'a> {
     where_expr: Option<FilterExpr>,
-    order_by: Option<FilterSortChain>,
+    group_by: Option<QueryGroupBy>,
+    raw_order_by: Option<(Vec<RawOrderByItem<'a>>, usize)>,
     limit: Option<u16>,
     offset: Option<u64>,
     precision: Option<FilterFloatPrecision>,
@@ -486,15 +657,19 @@ impl<'a> StmtCursor<'a> {
             {
                 true
             }
-            Token::Ident(s) if s.eq_ignore_ascii_case("ORDER") => matches!(
-                self.tokens.get(idx + 1).map(|t| &t.tok),
-                Some(Token::Ident(by)) if by.eq_ignore_ascii_case("BY")
-            ),
+            Token::Ident(s)
+                if s.eq_ignore_ascii_case("ORDER") || s.eq_ignore_ascii_case("GROUP") =>
+            {
+                matches!(
+                    self.tokens.get(idx + 1).map(|t| &t.tok),
+                    Some(Token::Ident(by)) if by.eq_ignore_ascii_case("BY")
+                )
+            }
             _ => false,
         }
     }
 
-    fn parse_trailing_clauses(&mut self, out: &mut ParsedClauses) -> anyhow::Result<()> {
+    fn parse_trailing_clauses(&mut self, out: &mut ParsedClauses<'a>) -> anyhow::Result<()> {
         while let Some(sp) = self.peek() {
             let sp_offset = sp.offset;
             if matches!(sp.tok, Token::Semicolon) {
@@ -513,14 +688,22 @@ impl<'a> StmtCursor<'a> {
                     anyhow::bail!("Duplicate 'WHERE' clause at byte offset {sp_offset}");
                 }
                 out.where_expr = Some(self.parse_where_clause()?);
+            } else if self.consume_kw("GROUP").is_some() {
+                if out.group_by.is_some() {
+                    anyhow::bail!("Duplicate 'GROUP BY' clause at byte offset {sp_offset}");
+                }
+                if self.consume_kw("BY").is_none() {
+                    anyhow::bail!("Expected 'BY' after 'GROUP' at byte offset {sp_offset}");
+                }
+                out.group_by = Some(self.parse_group_by_clause(sp_offset)?);
             } else if self.consume_kw("ORDER").is_some() {
-                if out.order_by.is_some() {
+                if out.raw_order_by.is_some() {
                     anyhow::bail!("Duplicate 'ORDER BY' clause at byte offset {sp_offset}");
                 }
                 if self.consume_kw("BY").is_none() {
                     anyhow::bail!("Expected 'BY' after 'ORDER' at byte offset {sp_offset}");
                 }
-                out.order_by = Some(self.parse_order_by_clause(sp_offset)?);
+                out.raw_order_by = Some((self.parse_raw_order_by_clause(sp_offset)?, sp_offset));
             } else if self.consume_kw("LIMIT").is_some() {
                 if out.limit.is_some() {
                     anyhow::bail!("Duplicate 'LIMIT' clause at byte offset {sp_offset}");
@@ -543,7 +726,7 @@ impl<'a> StmtCursor<'a> {
                 out.select = Some((self.parse_select_clause()?, sp_offset));
             } else {
                 anyhow::bail!(
-                    "Unexpected token {:?} at byte offset {sp_offset} in query statement (expected WHERE, ORDER BY, LIMIT, OFFSET, PRECISION, or SELECT)",
+                    "Unexpected token {:?} at byte offset {sp_offset} in query statement (expected WHERE, GROUP BY, ORDER BY, LIMIT, OFFSET, PRECISION, or SELECT)",
                     sp.tok,
                 );
             }
@@ -642,10 +825,34 @@ impl<'a> StmtCursor<'a> {
         })
     }
 
-    fn parse_order_by_clause(&mut self, order_off: usize) -> anyhow::Result<FilterSortChain> {
-        let mut keys = Vec::with_capacity(MAX_SORT_CHAIN_KEYS);
+    fn parse_group_by_clause(&mut self, group_off: usize) -> anyhow::Result<QueryGroupBy> {
+        let sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!("Expected 'cluster' after 'GROUP BY' at byte offset {group_off}")
+        })?;
+        let Token::Ident(raw) = sp.tok else {
+            anyhow::bail!(
+                "Unsupported GROUP BY target {:?} at byte offset {}; only 'GROUP BY cluster' is supported",
+                sp.tok,
+                sp.offset
+            );
+        };
+        if raw.eq_ignore_ascii_case("cluster") || raw.eq_ignore_ascii_case("clusters") {
+            Ok(QueryGroupBy::Cluster)
+        } else {
+            anyhow::bail!(
+                "Unsupported GROUP BY target '{raw}' at byte offset {}; only 'GROUP BY cluster' is supported",
+                sp.offset
+            )
+        }
+    }
+
+    fn parse_raw_order_by_clause(
+        &mut self,
+        order_off: usize,
+    ) -> anyhow::Result<Vec<RawOrderByItem<'a>>> {
+        let mut items = Vec::with_capacity(MAX_SORT_CHAIN_KEYS);
         loop {
-            if keys.len() >= MAX_SORT_CHAIN_KEYS {
+            if items.len() >= MAX_SORT_CHAIN_KEYS {
                 anyhow::bail!(
                     "ORDER BY clause exceeds maximum of {MAX_SORT_CHAIN_KEYS} sort keys near byte offset {order_off}"
                 );
@@ -667,32 +874,18 @@ impl<'a> StmtCursor<'a> {
             } else {
                 None
             };
-            let order = resolve_order_by_key(field_tok, dir_opt, sp.offset)?;
-            if keys
-                .iter()
-                .any(|k: &FilterSortOrder| k.metric_family_id() == order.metric_family_id())
-            {
-                anyhow::bail!(
-                    "Duplicate sort metric family '{}' in ORDER BY at byte offset {}",
-                    order.as_str(),
-                    sp.offset
-                );
-            }
-            keys.push(order);
-
+            items.push(RawOrderByItem {
+                field: field_tok,
+                dir: dir_opt,
+                offset: sp.offset,
+            });
             if matches!(self.peek().map(|t| &t.tok), Some(Token::Comma)) {
                 self.next();
             } else {
                 break;
             }
         }
-        let wire: String = keys
-            .iter()
-            .map(|k| k.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        FilterSortChain::parse_str(&wire)
-            .ok_or_else(|| anyhow::anyhow!("Failed to assemble ORDER BY sort chain '{wire}'"))
+        Ok(items)
     }
 
     fn parse_limit_clause(&mut self, limit_off: usize) -> anyhow::Result<u16> {
@@ -783,10 +976,22 @@ impl<'a> StmtCursor<'a> {
 fn validate_select_for_target(
     select: &QuerySelectSpec,
     target: &QueryFromTarget,
+    group_by: Option<QueryGroupBy>,
 ) -> anyhow::Result<()> {
     let QuerySelectSpec::Columns(cols) = select else {
         return Ok(());
     };
+    if matches!(group_by, Some(QueryGroupBy::Cluster)) {
+        for &col in cols {
+            if !col.is_supported_for_clusters() {
+                anyhow::bail!(
+                    "SELECT column '{}' is not available for GROUP BY cluster queries (valid columns: vault, cluster_id, family_id, family, centroid_seq_id, centroid_accession, centroid_description, centroid_len, member_count, matched_member_count, has_3d)",
+                    col.as_str()
+                );
+            }
+        }
+        return Ok(());
+    }
     let target_label = match target {
         QueryFromTarget::Structures => "FROM structures",
         QueryFromTarget::Vaults(_) => "FROM <vault>",
@@ -807,6 +1012,91 @@ fn is_structures_target(raw: &str) -> bool {
     raw.eq_ignore_ascii_case("structures")
         || raw.eq_ignore_ascii_case("p3d")
         || raw.eq_ignore_ascii_case("structures.p3d")
+}
+
+const VALID_CLUSTER_SORTS_HINT: &str = "cluster_id_asc, matched_members_desc, matched_members_asc, members_desc, centroid_len_desc, centroid_len_asc";
+
+fn resolve_raw_order_by_clause(
+    items: &[RawOrderByItem<'_>],
+    order_off: usize,
+    group_by: Option<QueryGroupBy>,
+) -> anyhow::Result<QueryOrderBy> {
+    if matches!(group_by, Some(QueryGroupBy::Cluster)) {
+        if items.len() > 1 {
+            anyhow::bail!(
+                "GROUP BY cluster supports only a single ORDER BY key near byte offset {order_off} (valid keys: {VALID_CLUSTER_SORTS_HINT})"
+            );
+        }
+        let item = items.first().ok_or_else(|| {
+            anyhow::anyhow!("Expected cluster sort key after 'ORDER BY' at byte offset {order_off}")
+        })?;
+        return resolve_cluster_order_by_key(item.field, item.dir, item.offset)
+            .map(QueryOrderBy::Clusters);
+    }
+
+    let mut keys = Vec::with_capacity(items.len());
+    for item in items {
+        let order = resolve_order_by_key(item.field, item.dir, item.offset)?;
+        if keys
+            .iter()
+            .any(|k: &FilterSortOrder| k.metric_family_id() == order.metric_family_id())
+        {
+            anyhow::bail!(
+                "Duplicate sort metric family '{}' in ORDER BY at byte offset {}",
+                order.as_str(),
+                item.offset
+            );
+        }
+        keys.push(order);
+    }
+    let wire: String = keys
+        .iter()
+        .map(|k| k.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let chain = FilterSortChain::parse_str(&wire)
+        .ok_or_else(|| anyhow::anyhow!("Failed to assemble ORDER BY sort chain '{wire}'"))?;
+    Ok(QueryOrderBy::Sequences(chain))
+}
+
+fn resolve_cluster_order_by_key(
+    field_tok: &str,
+    dir_opt: Option<&str>,
+    offset: usize,
+) -> anyhow::Result<FilterClusterSortOrder> {
+    let lower = field_tok.to_ascii_lowercase();
+    let combined = match dir_opt {
+        Some(dir) => format!("{lower}_{dir}"),
+        None => lower,
+    };
+    let parsed = match combined.as_str() {
+        "cluster_id_asc" | "cluster_id" => Some(FilterClusterSortOrder::ClusterIdAsc),
+        "matched_members_desc" | "matched_member_count_desc" | "matched_desc" => {
+            Some(FilterClusterSortOrder::MatchedMembersDesc)
+        }
+        "matched_members_asc" | "matched_member_count_asc" | "matched_asc" => {
+            Some(FilterClusterSortOrder::MatchedMembersAsc)
+        }
+        "members_desc" | "member_count_desc" | "cluster_size_desc" => {
+            Some(FilterClusterSortOrder::MembersDesc)
+        }
+        "centroid_len_desc" | "len_desc" | "seq_len_desc" => {
+            Some(FilterClusterSortOrder::CentroidLenDesc)
+        }
+        "centroid_len_asc" | "len_asc" | "seq_len_asc" => {
+            Some(FilterClusterSortOrder::CentroidLenAsc)
+        }
+        _ => None,
+    };
+    parsed.ok_or_else(|| {
+        let shown = dir_opt.map_or_else(
+            || field_tok.to_owned(),
+            |d| format!("{field_tok} {}", d.to_ascii_uppercase()),
+        );
+        anyhow::anyhow!(
+            "Unsupported GROUP BY cluster ORDER BY sort key '{shown}' at byte offset {offset} (valid keys: {VALID_CLUSTER_SORTS_HINT})"
+        )
+    })
 }
 
 fn resolve_order_by_key(

@@ -5,7 +5,7 @@ mod commands_search;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
-    cmd_asr, cmd_audit, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
+    cmd_asr, cmd_audit, cmd_export_pdb, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
     cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query, cmd_refresh_pdom, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
@@ -14,8 +14,7 @@ use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
 use pvault_ingest::a3m_ingest::IngestFormat;
 use pvault_query::colabfold::ParalogPairingStrategy;
-use pvault_query::dsl::FilterFloatPrecision;
-use pvault_query::reader::{ClusterSelector, MsaHeaderFormat, PrositeScanMode};
+use pvault_query::reader::{ClusterSelector, MsaHeaderFormat};
 use pvault_storage::config::{CliResourceOverrides, PvaultResourceConfig};
 use pvault_storage::metadata::HeaderPageCodec;
 use pvault_storage::runtime::{init_rayon_pool, verify_host_cpu_features};
@@ -108,46 +107,6 @@ impl From<CliMsaHeaderFormat> for MsaHeaderFormat {
     }
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub(crate) enum CliFloatPrecision {
-    /// Evaluate and sort the 7 continuous biophysical float columns on their stored 8-bit grid (0 `.pvpack` decodes).
-    #[default]
-    #[value(name = "quantized")]
-    Quantized,
-    /// Exact `.pvpack` boundary-bin refinement and adjacent-bin tie-band `f32` sorting (bounded by `QueryBudgetScope`).
-    #[value(name = "exact")]
-    Exact,
-}
-
-impl From<CliFloatPrecision> for FilterFloatPrecision {
-    fn from(p: CliFloatPrecision) -> Self {
-        match p {
-            CliFloatPrecision::Quantized => Self::Quantized,
-            CliFloatPrecision::Exact => Self::Exact,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
-pub(crate) enum CliPrositeScanMode {
-    /// Scan cluster centroids and all cluster members (exact sequence-level hits; default).
-    #[default]
-    #[value(name = "deep")]
-    Deep,
-    /// Scan cluster centroids only (strictly matching centroid sequences without cluster expansion).
-    #[value(name = "centroid_fast", alias = "centroid-fast")]
-    CentroidFast,
-}
-
-impl From<CliPrositeScanMode> for PrositeScanMode {
-    fn from(m: CliPrositeScanMode) -> Self {
-        match m {
-            CliPrositeScanMode::Deep => Self::DeepClusterMembers,
-            CliPrositeScanMode::CentroidFast => Self::CentroidFast,
-        }
-    }
-}
-
 #[derive(Args, Debug)]
 #[group(required = true, multiple = false)]
 pub(crate) struct CliLookupTarget {
@@ -198,7 +157,6 @@ impl CliClusterTarget {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CliSearchMode<'a> {
-    PrositeMotif(&'a str),
     HomologQuery {
         query_seq: &'a str,
         min_pct_id: Percentage,
@@ -213,9 +171,6 @@ pub(crate) enum CliSearchMode<'a> {
 #[derive(Args, Debug)]
 #[group(required = true, multiple = false)]
 pub(crate) struct CliSearchTarget {
-    /// PROSITE or ELM (`SLiM`) motif pattern (e.g. `[AC]-x-V-x(4)-{ED}`, `[RK].[^P][ST]P`, `^M.{0,1}[ST]`, `KDEL$`)
-    #[arg(short, long, visible_alias = "elm")]
-    pub(crate) pattern: Option<String>,
     /// Query amino acid sequence for two-stage `QueryKmerScorer` + 64-bit SWAR DP homolog search
     #[arg(short, long)]
     pub(crate) seq: Option<String>,
@@ -230,9 +185,7 @@ impl CliSearchTarget {
         min_id: Option<u8>,
         min_pct_id_3di: u8,
     ) -> anyhow::Result<CliSearchMode<'_>> {
-        if let Some(ref pattern) = self.pattern {
-            Ok(CliSearchMode::PrositeMotif(pattern))
-        } else if let Some(ref query_seq) = self.seq {
+        if let Some(ref query_seq) = self.seq {
             let min_pct_id = Percentage::new(min_id.unwrap_or(20))
                 .ok_or_else(|| anyhow::anyhow!("--min-id must be in 0..=100"))?;
             Ok(CliSearchMode::HomologQuery {
@@ -251,7 +204,9 @@ impl CliSearchTarget {
                 min_pct_id_3di,
             })
         } else {
-            anyhow::bail!("Specify --pattern, --seq, or --chain-3d")
+            anyhow::bail!(
+                "Specify --seq or --chain-3d (for PROSITE/ELM motif queries, use `pvault query \"FROM <vault> WHERE motif = '...'\"`)"
+            )
         }
     }
 }
@@ -673,39 +628,8 @@ pub(crate) struct LookupArgs {
 }
 
 #[derive(Args, Debug)]
-pub(crate) struct FilterArgs {
-    /// Path(s) to `.pvault` file(s) (accepts comma-separated paths or repeated `--vault`)
-    #[arg(short, long, value_delimiter = ',', required = true)]
-    pub(crate) vault: Vec<PathBuf>,
-    /// SQL-style 4-tier filter expression (67 canonical fields including `chain_count`, `chain(...)`, `protein(...)`, `triad = 'C#1-C#2:...'`, `@preset:<id>`, and `@<motif>`)
-    #[arg(short = 'w', long = "where")]
-    pub(crate) where_clause: Option<String>,
-    /// Optional sort order or multi-column sort chain (e.g. `"plddt_desc,len_asc"`, `"resolution_asc"`, `"hinge_rmsd_desc"`, `"helix_pct_desc"`, `"sheet_pct_desc"`, or `"gravy ASC, len ASC"`)
-    #[arg(long)]
-    pub(crate) sort: Option<String>,
-    /// 0-based pagination offset into matched sequences (`RoaringBitmap::select(rank)`)
-    #[arg(long, default_value_t = 0)]
-    pub(crate) offset: u64,
-    /// Maximum records returned per page (`1..=500` in JSON mode, or sample limit for FASTA/TSV unless `--all` is set)
-    #[arg(short, long, default_value_t = 50)]
-    pub(crate) limit: u32,
-    /// Stream all matching records without truncation (for `--format fasta`, `tsv`, or `json`)
-    #[arg(long)]
-    pub(crate) all: bool,
-    /// Output format (`json`, `tsv`, `m8`, `fasta`, `a3m`)
-    #[arg(long, value_enum, default_value_t = CliOutputFormat::Json)]
-    pub(crate) format: CliOutputFormat,
-    /// Print the optimizer and physical execution plan (`EXPLAIN`) as JSON without scanning
-    #[arg(long)]
-    pub(crate) explain: bool,
-    /// Continuous-float evaluation & sort precision (`quantized` [default, zero-decode] or `exact` [`.pvpack`-verified])
-    #[arg(long, value_enum, ignore_case = true, default_value_t = CliFloatPrecision::Quantized)]
-    pub(crate) float_precision: CliFloatPrecision,
-}
-
-#[derive(Args, Debug)]
 pub(crate) struct QueryArgs {
-    /// Declarative query statement (`FROM <vault|structures> [UNION <v2>] [WHERE ...] [ORDER BY ...] [LIMIT N] [OFFSET M] [PRECISION QUANTIZED|EXACT] [SELECT ...]`)
+    /// Declarative query statement (`FROM <vault|structures> [UNION <v2>] [WHERE ...] [GROUP BY cluster] [ORDER BY ...] [LIMIT N] [OFFSET M] [PRECISION QUANTIZED|EXACT] [SELECT ...]`)
     pub(crate) statement: String,
     /// Path(s) to `.pvault` file(s) mapped by filename stem (accepts comma-separated paths or repeated `--vault`)
     #[arg(short, long, value_delimiter = ',')]
@@ -716,13 +640,16 @@ pub(crate) struct QueryArgs {
     /// Output format (`json`, `tsv`, `fasta`)
     #[arg(long, value_enum, default_value_t = CliOutputFormat::Json)]
     pub(crate) format: CliOutputFormat,
+    /// Stream all matching records without truncation (for `--format json`, `tsv`, or `fasta`; incompatible with explicit `LIMIT`)
+    #[arg(long)]
+    pub(crate) all: bool,
+    /// Include `length_bucket_histogram`, `top_tax_ids`, and `top_superkingdoms` in JSON output
+    #[arg(long)]
+    pub(crate) histograms: bool,
     /// Print the zero-scan `EXPLAIN` query plan JSON without scanning
     #[arg(long)]
     pub(crate) explain: bool,
-    /// Override continuous-float evaluation & sort precision (`quantized` or `exact`; overrides any `PRECISION` clause)
-    #[arg(long, value_enum, ignore_case = true)]
-    pub(crate) float_precision: Option<CliFloatPrecision>,
-    /// Optional output file path (writes to stdout if omitted)
+    /// Optional output file path (writes atomically via `.tmp_<filename>.<pid>` + `rename`; stdout if omitted)
     #[arg(short, long)]
     pub(crate) output: Option<PathBuf>,
 }
@@ -764,13 +691,7 @@ pub(crate) struct MsaArgs {
     /// Optional query sequence to project transitively onto the cluster (`Delta(Q -> C_k) o Delta(C_k -> S_i)`)
     #[arg(short, long)]
     pub(crate) query: Option<String>,
-    /// Minimum % identity to cluster centroid (`0..=100`)
-    #[arg(long, default_value_t = 0)]
-    pub(crate) min_pct_id: u8,
-    /// Minimum % coverage of cluster centroid (`0..=100`)
-    #[arg(long, default_value_t = 0)]
-    pub(crate) min_cov: u8,
-    /// Optional SQL-style 4-tier `WHERE` expression to filter cluster members
+    /// Optional SQL-style 4-tier `WHERE` expression to filter cluster members (e.g. `"pct_id >= 40 AND cov >= 70 AND tax_id = 9606"`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
     /// Optional reference column window `START..END` (0-based, end-exclusive) or `START:LEN`
@@ -824,22 +745,13 @@ pub(crate) struct SearchArgs {
     pub(crate) max_eval: Option<f64>,
     #[command(flatten)]
     pub(crate) scoring: SearchScoringArgs,
-    /// PROSITE motif scan mode (`deep` [default: exact cluster member scan] or `centroid_fast` [strict centroid-only])
-    #[arg(long, value_enum, ignore_case = true, default_value_t = CliPrositeScanMode::Deep)]
-    pub(crate) prosite_scan_mode: CliPrositeScanMode,
-    /// Optional SQL-style 4-tier `WHERE` pre-filter expression (e.g. `"tax_id = 9606 AND family = 'PF00001' AND description ~= 'kinase'"`)
+    /// Optional SQL-style 4-tier `WHERE` pre-filter expression (e.g. `"tax_id = 9606 AND plddt >= 80 AND b_factor <= 30.0"`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
-    /// Minimum predicted `pLDDT` cutoff for `--chain-3d` structural search (`0` = modality-neutral no-op; `1..=100` = predicted models only)
-    #[arg(long)]
-    pub(crate) min_plddt: Option<u8>,
-    /// Maximum experimental mean crystallographic/cryo-EM `B`-factor cutoff in `Å²` (`0.5..=127.5`, experimental chains only) for `--chain-3d`
-    #[arg(long)]
-    pub(crate) max_b_factor: Option<f32>,
     /// Collapse redundant `--chain-3d` hits sharing the same canonical protein stem across PDB + AFDB
     #[arg(long)]
     pub(crate) dedup_by_protein: bool,
-    /// Maximum sample sequences or homologous clusters returned (`1..=256`)
+    /// Maximum homologous clusters or 3Di chains returned (`1..=256`)
     #[arg(short, long, default_value = "25")]
     pub(crate) limit: NonZeroU32,
     /// Output format (`json`, `tsv`, `m8`, `fasta`, `a3m`)
@@ -851,28 +763,29 @@ pub(crate) struct SearchArgs {
 }
 
 #[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+pub(crate) struct CliMeasure3dTarget {
+    /// Ordinal 0-based `SeqId`
+    #[arg(short, long)]
+    pub(crate) seq_id: Option<u32>,
+    /// Accession or domain slice (e.g. `P0A6F5`, `CH60_ECOLI`, or `CH60_ECOLI/19-524`)
+    #[arg(short, long)]
+    pub(crate) accession: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub(crate) struct Measure3dArgs {
     /// Path to the `.pvault` or standalone `.p3d` file
     #[arg(short, long)]
     pub(crate) vault: PathBuf,
-    /// Ordinal 0-based `SeqId` (optional when `--constellation` is used in batch mode)
-    #[arg(short, long, conflicts_with = "accession")]
-    pub(crate) seq_id: Option<u32>,
-    /// Accession or domain slice (e.g. `P0A6F5`, `CH60_ECOLI`, or `CH60_ECOLI/19-524`)
-    #[arg(short, long, conflicts_with = "seq_id")]
-    pub(crate) accession: Option<String>,
+    #[command(flatten)]
+    pub(crate) target: CliMeasure3dTarget,
     /// Comma-separated 1-based residue contact pairs `r1:r2` (e.g. `2:10,5:32`)
     #[arg(short, long, default_value = "")]
     pub(crate) pairs: String,
-    /// 3D geometric constellation / catalytic triad specification (e.g. `"S-H:2.5..5.5, H-D:2.5..5.0"` or `"195S-57H:2.5..5.5"`)
+    /// Single-structure 3D geometric constellation / catalytic triad evaluation (e.g. `"S-H:2.5..5.5, H-D:2.5..5.0"`; for vault-wide screening use `pvault query "FROM ... WHERE triad = '...'"`)
     #[arg(long, visible_alias = "triad")]
     pub(crate) constellation: Option<String>,
-    /// Optional SQL-style 4-tier `WHERE` pre-filter expression for batch `--constellation` evaluation
-    #[arg(short = 'w', long = "where")]
-    pub(crate) where_clause: Option<String>,
-    /// Maximum matched chains to display in batch `--constellation` mode
-    #[arg(short, long, default_value_t = 25)]
-    pub(crate) limit: usize,
     /// Emit structured JSON output
     #[arg(long)]
     pub(crate) json: bool,
@@ -1040,16 +953,14 @@ enum Commands {
     Audit(AuditArgs),
     /// Sub-millisecond sequence, stem, exact sequence hash, or 1D domain architecture retrieval
     Lookup(LookupArgs),
-    /// Filter sequences by taxonomy, species mnemonic, family, length, or `.p3d` 3D structural quality
-    Filter(FilterArgs),
-    /// Execute a declarative `FROM <vault|structures> [UNION ...] [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [SELECT ...]` query
+    /// Execute a declarative `FROM <vault|structures> [UNION ...] [WHERE ...] [GROUP BY cluster] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [PRECISION ...] [SELECT ...]` query
     Query(QueryArgs),
     /// Reconstruct ancestral sequences (`ASR`) at any phylogenetic node via Felsenstein pruning + Fitch indel parsimony
     Asr(AsrArgs),
     /// Materialize a cluster's `.a3m` Multiple Sequence Alignment (with optional subsampling, SDP rules, or query projection)
     #[command(visible_alias = "export-a3m")]
     Msa(MsaArgs),
-    /// Scan the `.pvault` database with a bit-parallel PROSITE motif (`--pattern`) or statistical SWAR DP homolog search (`--seq`)
+    /// Search `.pvault` / `.p3d` vaults via statistical SWAR DP sequence homology (`--seq`) or `State3Di-v2` 3D structural homology (`--chain-3d`)
     Search(SearchArgs),
     /// Evaluate local anchored `NeRF` 3D residue pair distances ($C_\alpha / C_\beta$), `3Di` states, Kabsch TM-score, and Cα lDDT
     #[command(name = "measure-3d", visible_alias = "measure3d")]
@@ -1096,7 +1007,6 @@ fn main() -> anyhow::Result<()> {
         Commands::Inspect(ref args) => cmd_inspect(args, explicit_p3d),
         Commands::Audit(ref args) => cmd_audit(args, explicit_p3d),
         Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),
-        Commands::Filter(ref args) => cmd_filter(args, explicit_p3d),
         Commands::Query(ref args) => cmd_query(args, explicit_p3d),
         Commands::Asr(ref args) => cmd_asr(args, explicit_p3d),
         Commands::Msa(ref args) => cmd_msa(args, explicit_p3d),

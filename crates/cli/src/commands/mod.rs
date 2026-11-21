@@ -6,14 +6,16 @@ mod ingest;
 mod ingest_3d;
 mod ingest_preflight;
 mod inspect;
+pub(crate) mod query;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::analysis::{cmd_asr, cmd_filter, cmd_lookup, cmd_msa, cmd_query};
+pub(crate) use self::analysis::{cmd_asr, cmd_lookup, cmd_msa};
 pub(crate) use self::audit::cmd_audit;
 pub(crate) use self::ingest::{cmd_ingest, cmd_ingest_taxonomy, cmd_refresh_pdom};
 pub(crate) use self::ingest_3d::{cmd_export_pdb, cmd_ingest_3d, cmd_merge_3d, cmd_train_3di};
 pub(crate) use self::inspect::cmd_inspect;
+pub(crate) use self::query::cmd_query;
 
 use crate::ProvenanceCliOpts;
 use pvault_core::types::{DatasetProvenance, OwnedLicensePolicy, ProvenancePreset};
