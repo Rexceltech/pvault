@@ -420,13 +420,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
             },
         );
-        let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
-            pre_resolved_3d,
-            chain_slice,
-            query.intent,
-            &spine.core,
-            &soluble_core_crop,
-            &spine.quaternary_interface_mask,
+        let msa_conservation = evo_3d
+            .clade_profile
+            .as_ref()
+            .zip(evo_3d.aligned_query_cols.as_deref())
+            .map(|(clade_profile, aligned_query_cols)| {
+                super::surface_and_rescue::MsaAtomConservationCtx {
+                    clade_profile,
+                    aligned_query_cols,
+                }
+            });
+        let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_input(
+            &super::surface_and_rescue::Chain3dSurfaceEvalInput {
+                precomputed_3d: pre_resolved_3d,
+                construct_slice: chain_slice,
+                intent: query.intent,
+                spine_core: &spine.core,
+                active_crop: &soluble_core_crop,
+                quaternary_interface_mask: &spine.quaternary_interface_mask,
+                msa_conservation,
+            },
         );
         finalize_chain_evo_3d_surface_and_rescue::<S>(
             &mut evo_3d,

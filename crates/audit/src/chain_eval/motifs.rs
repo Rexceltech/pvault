@@ -140,10 +140,20 @@ fn upsert_cofactor_annotation(
     }
 }
 
+/// Minimum verified 3D disulfide bridges on a secreted protein (`has_signal_peptide`) to activate
+/// the oxidizing-compartment guard against speculative `Geometry3d` metal announcements (`INV-A2-4`).
+const OXIDIZING_ECTODOMAIN_MIN_DISULFIDES: u16 = 4;
+
+struct ExtraCofactorMergeCtx<'a> {
+    surface_audit: Option<&'a ChainSurfaceAuditDto>,
+    has_signal_peptide: bool,
+    clade_neff: Option<f32>,
+}
+
 fn merge_extra_cofactors(
     cofactors: &mut Vec<CofactorAnnotationDto>,
     raw_cofactor_hints: Vec<String>,
-    surface_audit: Option<&ChainSurfaceAuditDto>,
+    ctx: &ExtraCofactorMergeCtx<'_>,
 ) {
     for hint in raw_cofactor_hints {
         upsert_cofactor_annotation(
@@ -155,16 +165,28 @@ fn merge_extra_cofactors(
         let l = c.label.to_ascii_lowercase();
         l.contains("fe") || l.contains("zn") || l.contains("zinc") || l.contains("iron")
     });
-    if surface_audit.is_some_and(|s| s.metal_coordinated_cysteines_count > 0)
+    if let Some(s) = ctx.surface_audit
+        && s.metal_coordinated_cysteines_count > 0
         && !has_specific_metal_or_fes
     {
-        upsert_cofactor_annotation(
-            cofactors,
-            annotation_from_cofactor_hint(
-                "Zn2+ / structural metal",
-                CofactorProvenance::Geometry3d,
-            ),
-        );
+        // Oxidizing-compartment guard (`INV-A2-4`): on disulfide-rich secreted ectodomains
+        // (`has_signal_peptide && disulfide_pairs_total_count >= 4`), suppress speculative
+        // `Geometry3d` structural metal calls unless backed by a conserved 4-Cys tetrahedral shell.
+        let is_disulfide_rich_secreted = ctx.has_signal_peptide
+            && s.disulfide_pairs_total_count >= OXIDIZING_ECTODOMAIN_MIN_DISULFIDES;
+        let conserved_c4_shell = s.metal_coordinated_cysteines_count >= 4
+            && ctx.clade_neff.is_some_and(|n| {
+                n.is_finite() && n >= pvault_3d::hse::MSA_METAL_CONSERVATION_MIN_NEFF
+            });
+        if !is_disulfide_rich_secreted || conserved_c4_shell {
+            upsert_cofactor_annotation(
+                cofactors,
+                annotation_from_cofactor_hint(
+                    "Zn2+ / structural metal",
+                    CofactorProvenance::Geometry3d,
+                ),
+            );
+        }
     }
 }
 
@@ -242,7 +264,11 @@ pub(super) fn partition_and_merge_chain_motifs(
     merge_extra_cofactors(
         &mut motifs.cofactors,
         raw_cofactor_hints,
-        evo_3d.surface_audit.as_ref(),
+        &ExtraCofactorMergeCtx {
+            surface_audit: evo_3d.surface_audit.as_ref(),
+            has_signal_peptide: bio.has_signal_peptide,
+            clade_neff: evo_3d.clade_neff,
+        },
     );
     motifs
 }
@@ -600,5 +626,74 @@ fn append_sea_autoproteolysis_if_eligible(
             ));
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_surface_audit(disulfides: u16, metal_cys: u16) -> ChainSurfaceAuditDto {
+        ChainSurfaceAuditDto {
+            max_sap_8a: 0.0,
+            folded_surface_residues_count: 100,
+            disulfide_pairs: Vec::new(),
+            disulfide_pairs_total_count: disulfides,
+            exposed_free_cysteines: Vec::new(),
+            exposed_free_cysteines_total_count: 0,
+            buried_free_cysteines_count: 0,
+            metal_coordinated_cysteines_count: metal_cys,
+            metal_coordinated_residues: Vec::new(),
+            protected_interface_residues_count: 0,
+        }
+    }
+
+    #[test]
+    fn test_oxidizing_compartment_guard_on_speculative_geometry3d_metal() {
+        // Disulfide-rich secreted ectodomain (SP + 5 disulfides) with speculative 2-Cys Geometry3d
+        // call must NOT announce "Zn2+ / structural metal" without PdbHolo or conserved C4 shell.
+        let mut cofactors = Vec::new();
+        let sa_spec = make_surface_audit(5, 2);
+        merge_extra_cofactors(
+            &mut cofactors,
+            Vec::new(),
+            &ExtraCofactorMergeCtx {
+                surface_audit: Some(&sa_spec),
+                has_signal_peptide: true,
+                clade_neff: Some(5.0),
+            },
+        );
+        assert!(
+            cofactors.is_empty(),
+            "Speculative Geometry3d metal on disulfide-rich secreted ectodomain must be suppressed"
+        );
+
+        // Conserved 4-Cys tetrahedral shell (Neff >= 20) IS preserved even with signal peptide.
+        let sa_c4 = make_surface_audit(4, 4);
+        merge_extra_cofactors(
+            &mut cofactors,
+            Vec::new(),
+            &ExtraCofactorMergeCtx {
+                surface_audit: Some(&sa_c4),
+                has_signal_peptide: true,
+                clade_neff: Some(35.0),
+            },
+        );
+        assert_eq!(cofactors.len(), 1);
+        assert_eq!(cofactors[0].provenance, CofactorProvenance::Geometry3d);
+
+        // Cytosolic protein (no signal peptide) with 2-Cys C2H2 zinc finger IS preserved.
+        let mut cyto_cofactors = Vec::new();
+        merge_extra_cofactors(
+            &mut cyto_cofactors,
+            Vec::new(),
+            &ExtraCofactorMergeCtx {
+                surface_audit: Some(&sa_spec),
+                has_signal_peptide: false,
+                clade_neff: Some(5.0),
+            },
+        );
+        assert_eq!(cyto_cofactors.len(), 1);
+        assert_eq!(cyto_cofactors[0].provenance, CofactorProvenance::Geometry3d);
     }
 }

@@ -8,8 +8,8 @@
 
 use crate::nerf::{
     AnchoredTorsionFrame, BOND_ANGLE_N_C_CA_CB, BOND_LEN_CA_CB_PRO, BackboneResidueAtoms, ChiMask,
-    DIHEDRAL_N_C_CA_CB_PRO, NerfBondGeometry, dist, dist_sq, dot, nerf_place_atom_precomputed,
-    nerf_place_atom_with_sincos, sub,
+    DIHEDRAL_N_C_CA_CB_PRO, NerfBondGeometry, QuantizedAngle, cross, dist, dist_sq, dot,
+    nerf_place_atom_precomputed, nerf_place_atom_with_sincos, sub,
 };
 use core::f32::consts::PI;
 use pvault_core::types::Residue;
@@ -19,11 +19,291 @@ pub const MAX_RESIDUE_HEAVY_ATOMS: usize = 14;
 /// Maximum intra-residue covalent bonds (`Trp` = 4 backbone + 11 sidechain/ring = 15).
 pub const MAX_RESIDUE_BONDS: usize = 15;
 
+/// Quantized unmodeled-sidechain sentinel (`+pi/3 = +60.0 deg`, `QuantizedAngle(10_922)`) written by
+/// `pdb_ingest` / `AnchoredTorsionFrame::from_cartesian_with_gaps_and_anchors` when sidechain heavy
+/// atoms are absent in the source model.
+pub const DEFAULT_UNMODELED_CHI_Q: QuantizedAngle = QuantizedAngle(10_922);
+
 const DEG_TO_RAD: f32 = PI / 180.0;
 /// Exact IUPAC tetrahedral fork offset ($\pm 122.6^\circ$) around $sp^3$ branch centers.
 const TETRA_BRANCH_RAD: f32 = 122.6 * DEG_TO_RAD;
 const PRO_CG_ENDO_CHI1_RAD: f32 = 29.6 * DEG_TO_RAD;
 const PRO_CG_ENDO_CHI2_RAD: f32 = -34.8 * DEG_TO_RAD;
+
+const CYS_CB_SG_LEN_A: f32 = 1.808;
+const CYS_CA_CB_SG_ANGLE_DEG: f32 = 114.1;
+const HIS_CB_CG_LEN_A: f32 = 1.497;
+const HIS_CA_CB_CG_ANGLE_DEG: f32 = 113.8;
+const HIS_CG_ND1_LEN_A: f32 = 1.378;
+const HIS_CB_CG_ND1_ANGLE_DEG: f32 = 122.7;
+const HIS_CG_CD2_LEN_A: f32 = 1.354;
+const HIS_CB_CG_CD2_ANGLE_DEG: f32 = 131.2;
+const HIS_ND1_CE1_LEN_A: f32 = 1.321;
+const HIS_CG_ND1_CE1_ANGLE_DEG: f32 = 109.0;
+const HIS_CD2_NE2_LEN_A: f32 = 1.374;
+const HIS_CG_CD2_NE2_ANGLE_DEG: f32 = 107.2;
+
+/// Reconstructed Histidine imidazole metal-donor nitrogens (`ND1`, `NE2`) paired with their unit
+/// outward in-plane $sp^2$ lone-pair bisector vectors for both `chi2` and its 180-degree
+/// crystallographic ring-flip isomer `chi2 + pi` (Engh & Huber 1991; Word et al. 1999; Harding 2004/2006).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct HisDonorAtoms {
+    pub nd1: [f32; 3],
+    pub ne2: [f32; 3],
+    pub nd1_lone_pair: [f32; 3],
+    pub ne2_lone_pair: [f32; 3],
+    pub nd1_flip: [f32; 3],
+    pub ne2_flip: [f32; 3],
+    pub nd1_flip_lone_pair: [f32; 3],
+    pub ne2_flip_lone_pair: [f32; 3],
+}
+
+#[derive(Copy, Clone)]
+struct HisRingAtoms {
+    cg: [f32; 3],
+    nd1: [f32; 3],
+    cd2: [f32; 3],
+    ce1: [f32; 3],
+    ne2: [f32; 3],
+}
+
+#[inline]
+const fn is_finite_vec3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+#[inline]
+fn validate_non_gly_sidechain_triad(bb: &BackboneResidueAtoms) -> Option<[f32; 3]> {
+    if !is_finite_vec3(bb.n) || !is_finite_vec3(bb.ca) || dist_sq(bb.n, bb.ca) <= 1e-6 {
+        return None;
+    }
+    let cb = if is_finite_vec3(bb.cb) && dist_sq(bb.cb, bb.ca) >= 0.25 {
+        bb.cb
+    } else if is_finite_vec3(bb.c) && dist_sq(bb.c, bb.ca) > 1e-6 {
+        let triad_nc = cross(sub(bb.n, bb.ca), sub(bb.c, bb.ca));
+        if dot(triad_nc, triad_nc) <= 1e-6 {
+            return None;
+        }
+        let ideal = place(bb.n, bb.c, bb.ca, 1.521, 110.5, 122.5 * DEG_TO_RAD);
+        if !is_finite_vec3(ideal) || dist_sq(ideal, bb.ca) < 0.25 {
+            return None;
+        }
+        ideal
+    } else {
+        return None;
+    };
+    let triad_ncb = cross(sub(bb.ca, bb.n), sub(cb, bb.ca));
+    (dot(triad_ncb, triad_ncb) > 1e-6).then_some(cb)
+}
+
+#[inline]
+fn place_his_ring_atoms(
+    n: [f32; 3],
+    ca: [f32; 3],
+    cb: [f32; 3],
+    chi1_rad: f32,
+    chi2_rad: f32,
+) -> HisRingAtoms {
+    let cg = place(n, ca, cb, HIS_CB_CG_LEN_A, HIS_CA_CB_CG_ANGLE_DEG, chi1_rad);
+    let nd1 = place(
+        ca,
+        cb,
+        cg,
+        HIS_CG_ND1_LEN_A,
+        HIS_CB_CG_ND1_ANGLE_DEG,
+        chi2_rad,
+    );
+    let cd2 = place(
+        ca,
+        cb,
+        cg,
+        HIS_CG_CD2_LEN_A,
+        HIS_CB_CG_CD2_ANGLE_DEG,
+        chi2_rad + PI,
+    );
+    let ce1 = place(cb, cg, nd1, HIS_ND1_CE1_LEN_A, HIS_CG_ND1_CE1_ANGLE_DEG, PI);
+    let ne2 = place(cb, cg, cd2, HIS_CD2_NE2_LEN_A, HIS_CG_CD2_NE2_ANGLE_DEG, PI);
+    HisRingAtoms {
+        cg,
+        nd1,
+        cd2,
+        ce1,
+        ne2,
+    }
+}
+
+#[inline]
+fn normalize_nonzero_vec3(v: [f32; 3]) -> Option<[f32; 3]> {
+    let sq = dot(v, v);
+    if !sq.is_finite() || sq <= 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / sq.sqrt();
+    let out = [v[0] * inv, v[1] * inv, v[2] * inv];
+    is_finite_vec3(out).then_some(out)
+}
+
+/// Zero-heap Engh & Huber (1991) reconstruction of a Cysteine `SG` atom from backbone triad
+/// and `chi_1` (in radians), returning `None` on non-finite, `Cα`-only, or collinear triads.
+#[inline]
+#[must_use]
+pub fn reconstruct_cys_sg(bb: &BackboneResidueAtoms, chi1_rad: f32) -> Option<[f32; 3]> {
+    if !chi1_rad.is_finite() {
+        return None;
+    }
+    let cb = validate_non_gly_sidechain_triad(bb)?;
+    let sg = place(
+        bb.n,
+        bb.ca,
+        cb,
+        CYS_CB_SG_LEN_A,
+        CYS_CA_CB_SG_ANGLE_DEG,
+        chi1_rad,
+    );
+    is_finite_vec3(sg).then_some(sg)
+}
+
+#[derive(Copy, Clone)]
+struct HisRingDonorPair {
+    nd1: [f32; 3],
+    ne2: [f32; 3],
+    nd1_lone_pair: [f32; 3],
+    ne2_lone_pair: [f32; 3],
+}
+
+#[inline]
+fn extract_his_ring_donors(ring: HisRingAtoms) -> Option<HisRingDonorPair> {
+    if !is_finite_vec3(ring.cg)
+        || !is_finite_vec3(ring.nd1)
+        || !is_finite_vec3(ring.cd2)
+        || !is_finite_vec3(ring.ce1)
+        || !is_finite_vec3(ring.ne2)
+    {
+        return None;
+    }
+    let nd1_a = sub(ring.nd1, ring.cg);
+    let nd1_b = sub(ring.nd1, ring.ce1);
+    let nd1_lone_pair = normalize_nonzero_vec3([
+        nd1_a[0] + nd1_b[0],
+        nd1_a[1] + nd1_b[1],
+        nd1_a[2] + nd1_b[2],
+    ])?;
+    let ne2_a = sub(ring.ne2, ring.cd2);
+    let ne2_b = sub(ring.ne2, ring.ce1);
+    let ne2_lone_pair = normalize_nonzero_vec3([
+        ne2_a[0] + ne2_b[0],
+        ne2_a[1] + ne2_b[1],
+        ne2_a[2] + ne2_b[2],
+    ])?;
+    Some(HisRingDonorPair {
+        nd1: ring.nd1,
+        ne2: ring.ne2,
+        nd1_lone_pair,
+        ne2_lone_pair,
+    })
+}
+
+/// Zero-heap Engh & Huber (1991) reconstruction of Histidine imidazole `ND1`/`NE2` nitrogens and
+/// outward in-plane $sp^2$ lone-pair bisectors for both `chi2` and its 180-degree flipped
+/// isomer `chi2 + pi` (Word et al. 1999 *JMB*), returning `None` on degenerate/non-finite triads.
+#[inline]
+#[must_use]
+pub fn reconstruct_his_nd1_ne2(
+    bb: &BackboneResidueAtoms,
+    chi1_rad: f32,
+    chi2_rad: f32,
+) -> Option<HisDonorAtoms> {
+    if !chi1_rad.is_finite() || !chi2_rad.is_finite() {
+        return None;
+    }
+    let cb = validate_non_gly_sidechain_triad(bb)?;
+    let base = extract_his_ring_donors(place_his_ring_atoms(bb.n, bb.ca, cb, chi1_rad, chi2_rad))?;
+    let flip = extract_his_ring_donors(place_his_ring_atoms(
+        bb.n,
+        bb.ca,
+        cb,
+        chi1_rad,
+        chi2_rad + PI,
+    ))?;
+    Some(HisDonorAtoms {
+        nd1: base.nd1,
+        ne2: base.ne2,
+        nd1_lone_pair: base.nd1_lone_pair,
+        ne2_lone_pair: base.ne2_lone_pair,
+        nd1_flip: flip.nd1,
+        ne2_flip: flip.ne2,
+        nd1_flip_lone_pair: flip.nd1_lone_pair,
+        ne2_flip_lone_pair: flip.ne2_lone_pair,
+    })
+}
+
+/// Returns `true` when `frame` matches `expected_len` and contains at least one non-sentinel
+/// sidechain dihedral angle in `chi_slab` (distinguishing all-atom models from backbone-only traces).
+#[inline]
+#[must_use]
+pub fn frame_has_authentic_sidechain_chis(
+    frame: &AnchoredTorsionFrame,
+    expected_len: usize,
+) -> bool {
+    frame.torsions.len() == expected_len
+        && frame.chi_offsets.len() == expected_len
+        && !frame.chi_slab.is_empty()
+        && frame.chi_slab.iter().any(|&q| q != DEFAULT_UNMODELED_CHI_Q)
+}
+
+#[inline]
+fn safe_frame_chi_slice(
+    frame: &AnchoredTorsionFrame,
+    expected_len: usize,
+    idx: usize,
+) -> Option<&[QuantizedAngle]> {
+    if frame.torsions.len() != expected_len
+        || frame.chi_offsets.len() != expected_len
+        || idx >= expected_len
+    {
+        return None;
+    }
+    let start = usize::try_from(frame.chi_offsets[idx]).ok()?;
+    let count = frame.torsions[idx].chi_mask().count();
+    let end = start.checked_add(count)?;
+    (end <= frame.chi_slab.len()).then(|| &frame.chi_slab[start..end])
+}
+
+/// Safely reconstructs Cysteine $S_\gamma$ from `AnchoredTorsionFrame::chi_slab` at `idx`,
+/// returning `None` on length mismatch, out-of-bounds/overflowing offsets, or unmodeled sentinel.
+#[inline]
+#[must_use]
+pub fn try_reconstruct_cys_sg_from_frame(
+    bb: &BackboneResidueAtoms,
+    frame: &AnchoredTorsionFrame,
+    expected_len: usize,
+    idx: usize,
+) -> Option<[f32; 3]> {
+    let chis = safe_frame_chi_slice(frame, expected_len, idx)?;
+    let &q0 = chis.first()?;
+    if q0 == DEFAULT_UNMODELED_CHI_Q {
+        return None;
+    }
+    reconstruct_cys_sg(bb, q0.to_radians())
+}
+
+/// Safely reconstructs Histidine `ND1`/`NE2` + lone-pair vectors from `AnchoredTorsionFrame::chi_slab`
+/// at `idx`, returning `None` on length mismatch, out-of-bounds offsets, or if *either* `chi_1` or
+/// `chi_2` equals `DEFAULT_UNMODELED_CHI_Q` (catching `CG`-only truncated His sidechains).
+#[inline]
+#[must_use]
+pub fn try_reconstruct_his_nd1_ne2_from_frame(
+    bb: &BackboneResidueAtoms,
+    frame: &AnchoredTorsionFrame,
+    expected_len: usize,
+    idx: usize,
+) -> Option<HisDonorAtoms> {
+    let chis = safe_frame_chi_slice(frame, expected_len, idx)?;
+    if chis.len() < 2 || chis[0] == DEFAULT_UNMODELED_CHI_Q || chis[1] == DEFAULT_UNMODELED_CHI_Q {
+        return None;
+    }
+    reconstruct_his_nd1_ne2(bb, chis[0].to_radians(), chis[1].to_radians())
+}
 
 /// Closed chemical element discriminator for protein heavy atoms (`size_of == 1`).
 #[repr(u8)]
@@ -557,7 +837,7 @@ fn append_sidechain_beyond_cb(
             out.push_bond(cb_idx, og_i, false);
         }
         Residue::C => {
-            let sg = place(n, ca, cb, 1.808, 114.1, chis[0]);
+            let sg = place(n, ca, cb, CYS_CB_SG_LEN_A, CYS_CA_CB_SG_ANGLE_DEG, chis[0]);
             let sg_i = out.push_atom(side_atom(sg, " SG ", "SG", AtomElement::Sulfur, col));
             out.push_bond(cb_idx, sg_i, false);
         }
@@ -819,11 +1099,13 @@ fn append_aromatic_ring_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainB
             }
         }
         Residue::H => {
-            let cg = place(n, ca, cb, 1.497, 113.8, chis[0]);
-            let nd1 = place(ca, cb, cg, 1.378, 122.7, chis[1]);
-            let cd2 = place(ca, cb, cg, 1.354, 131.2, chis[1] + PI);
-            let ce1 = place(cb, cg, nd1, 1.321, 109.0, PI);
-            let ne2 = place(cb, cg, cd2, 1.374, 107.2, PI);
+            let HisRingAtoms {
+                cg,
+                nd1,
+                cd2,
+                ce1,
+                ne2,
+            } = place_his_ring_atoms(n, ca, cb, chis[0], chis[1]);
             let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
             let nd1_i = out.push_atom(side_atom(nd1, " ND1", "ND1", AtomElement::Nitrogen, col));
             let cd2_i = out.push_atom(side_atom(cd2, " CD2", "CD2", AtomElement::Carbon, col));
@@ -1331,5 +1613,81 @@ mod tests {
             core_ao < end_ao,
             "Helix interior residue (ao={core_ao}) must have lower AO than N-terminus (ao={end_ao})"
         );
+    }
+
+    #[test]
+    fn test_cys_sg_and_his_donor_reconstruction_parity_and_preconditions() {
+        assert_eq!(
+            DEFAULT_UNMODELED_CHI_Q,
+            QuantizedAngle::from_radians(core::f32::consts::FRAC_PI_3)
+        );
+        let seq = [Residue::C, Residue::H];
+        let angles = [(-60.0 * DEG_TO_RAD, -45.0 * DEG_TO_RAD, PI); 2];
+        let bb = synthesize_ideal_backbone(&seq, &angles);
+        let chi1_cys = -65.0 * DEG_TO_RAD;
+        let chi1_his = -62.0 * DEG_TO_RAD;
+        let chi2_his = -78.0 * DEG_TO_RAD;
+
+        let sg = reconstruct_cys_sg(&bb[0], chi1_cys).expect("valid Cys SG");
+        let full_cys = reconstruct_residue_heavy_atoms(Residue::C, 0, &bb[0], Some(&[chi1_cys]));
+        assert!(dist(sg, find_atom_pos(&full_cys, "SG")) < 1e-5);
+
+        let his = reconstruct_his_nd1_ne2(&bb[1], chi1_his, chi2_his).expect("valid His donors");
+        let full_his =
+            reconstruct_residue_heavy_atoms(Residue::H, 1, &bb[1], Some(&[chi1_his, chi2_his]));
+        assert!(dist(his.nd1, find_atom_pos(&full_his, "ND1")) < 1e-5);
+        assert!(dist(his.ne2, find_atom_pos(&full_his, "NE2")) < 1e-5);
+        assert!((dot(his.nd1_lone_pair, his.nd1_lone_pair) - 1.0).abs() < 1e-5);
+        assert!((dot(his.ne2_lone_pair, his.ne2_lone_pair) - 1.0).abs() < 1e-5);
+        // Outward lone pair must point away from CG -> ND1 / CD2 -> NE2 ring interior
+        let cg = find_atom_pos(&full_his, "CG");
+        assert!(dot(his.nd1_lone_pair, sub(his.nd1, cg)) > 0.5);
+        assert!(dot(his.ne2_lone_pair, sub(his.ne2, cg)) > 0.5);
+
+        // Pre-NeRF degenerate triad guards: NaN N, Cα-only collapsed, and collinear (N, CA, CB)
+        let mut nan_bb = bb[0];
+        nan_bb.n[0] = f32::NAN;
+        assert!(reconstruct_cys_sg(&nan_bb, chi1_cys).is_none());
+        assert!(reconstruct_his_nd1_ne2(&nan_bb, chi1_his, chi2_his).is_none());
+
+        let ca_only = BackboneResidueAtoms {
+            n: [1.0, 2.0, 3.0],
+            ca: [1.0, 2.0, 3.0],
+            c: [1.0, 2.0, 3.0],
+            o: [1.0, 2.0, 3.0],
+            cb: [1.0, 2.0, 3.0],
+        };
+        assert!(reconstruct_cys_sg(&ca_only, chi1_cys).is_none());
+        assert!(reconstruct_his_nd1_ne2(&ca_only, chi1_his, chi2_his).is_none());
+
+        let collinear = BackboneResidueAtoms {
+            n: [0.0, 0.0, 0.0],
+            ca: [1.458, 0.0, 0.0],
+            c: [2.0, 1.4, 0.0],
+            o: [2.0, 2.6, 0.0],
+            cb: [2.979, 0.0, 0.0],
+        };
+        assert!(reconstruct_cys_sg(&collinear, chi1_cys).is_none());
+        assert!(reconstruct_his_nd1_ne2(&collinear, chi1_his, chi2_his).is_none());
+
+        // Frame sentinel checks: CG-only truncated His (`q0 != sentinel && q1 == sentinel`) must return None
+        let mut frame = AnchoredTorsionFrame::from_cartesian(
+            &seq,
+            &bb,
+            Some(&[
+                [chi1_cys, 0.0, 0.0, 0.0],
+                [chi1_his, core::f32::consts::FRAC_PI_3, 0.0, 0.0],
+            ]),
+        )
+        .expect("frame");
+        assert!(frame_has_authentic_sidechain_chis(&frame, 2));
+        assert!(try_reconstruct_cys_sg_from_frame(&bb[0], &frame, 2, 0).is_some());
+        assert!(
+            try_reconstruct_his_nd1_ne2_from_frame(&bb[1], &frame, 2, 1).is_none(),
+            "CG-only truncated His (chi2 == DEFAULT_UNMODELED_CHI_Q) must fall back to None"
+        );
+        // Overflowing chi_offset must safely return None
+        frame.chi_offsets[0] = u32::MAX;
+        assert!(try_reconstruct_cys_sg_from_frame(&bb[0], &frame, 2, 0).is_none());
     }
 }

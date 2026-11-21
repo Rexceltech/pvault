@@ -62,6 +62,71 @@ pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
 }
 
+/// Cohesive borrowed MSA clade-conservation context projected onto 3D atom space for gating
+/// geometry-only (`Geometry3d`) metal cliques (`INV-A2-4`).
+#[derive(Copy, Clone)]
+pub(crate) struct MsaAtomConservationCtx<'a> {
+    pub(crate) clade_profile: &'a CladeConservationProfile,
+    pub(crate) aligned_query_cols: &'a [Option<CentroidCol0>],
+}
+
+/// Cohesive parameter descriptor for [`crate::AuditSvc::compute_chain_3d_surface_and_contacts_with_input`].
+#[derive(Copy, Clone)]
+pub(crate) struct Chain3dSurfaceEvalInput<'a> {
+    pub(crate) precomputed_3d: Option<&'a PrecomputedCluster3d>,
+    pub(crate) construct_slice: PolypeptideSlice<'a>,
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) spine_core: &'a PrecomputedChainSpineCore,
+    pub(crate) active_crop: &'a SolubleCoreCropDto,
+    pub(crate) quaternary_interface_mask: &'a [bool],
+    pub(crate) msa_conservation: Option<MsaAtomConservationCtx<'a>>,
+}
+
+/// Projects clade conditional non-gap `{Cys, His}` frequencies onto `0..atoms_len` for statistically
+/// powered columns (`non_gap_count >= 5`, `occupancy >= 0.50`, `M_eff = neff * occupancy >= 10.0`),
+/// emitting `f32::NAN` (abstain) on unmapped or low-power columns (`INV-A2-4`).
+///
+/// Allocates nothing when `neff < 20.0` or when `seq_for_audit` contains zero cysteines.
+fn project_msa_cys_his_freq_to_atoms(
+    msa: MsaAtomConservationCtx<'_>,
+    proj: &AtomConstructProjection,
+    seq_for_audit: &[Residue],
+    atoms_len: usize,
+) -> Option<Vec<f32>> {
+    let neff = msa.clade_profile.neff;
+    if !neff.is_finite()
+        || neff < pvault_3d::hse::MSA_METAL_CONSERVATION_MIN_NEFF
+        || !seq_for_audit.contains(&Residue::C)
+    {
+        return None;
+    }
+    let mut freqs = vec![f32::NAN; atoms_len];
+    let c_idx = Residue::C.as_usize();
+    let h_idx = Residue::H.as_usize();
+    for a_idx in 0..atoms_len.min(seq_for_audit.len()) {
+        if !matches!(seq_for_audit[a_idx], Residue::C | Residue::H) {
+            continue;
+        }
+        let Some(q_idx) = proj.atom_to_construct.get(a_idx).copied().flatten() else {
+            continue;
+        };
+        let Some(c0) = msa.aligned_query_cols.get(q_idx).copied().flatten() else {
+            continue;
+        };
+        let Some(col) = msa.clade_profile.columns.get(c0.as_usize()) else {
+            continue;
+        };
+        let m_eff = neff * col.occupancy;
+        if col.non_gap_count >= pvault_query::reader::MIN_VIOLATION_NON_GAP_COUNT
+            && col.occupancy >= pvault_3d::hse::MSA_METAL_CONSERVATION_MIN_COL_OCC
+            && m_eff >= pvault_3d::hse::MSA_METAL_CONSERVATION_MIN_COL_MEFF
+        {
+            freqs[a_idx] = (col.aa_frequencies[c_idx] + col.aa_frequencies[h_idx]).clamp(0.0, 1.0);
+        }
+    }
+    Some(freqs)
+}
+
 #[derive(Default)]
 pub(crate) struct Chain3dSurfaceAndContacts {
     pub(crate) contact_positions: Vec<u16>,
@@ -122,6 +187,100 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) anchors: Vec<ProtectedCoreAnchor>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
     pub(crate) tm_refuted: bool,
+}
+
+struct SpineMetalDisulfidePrep {
+    motif_metal_ligand_mask: Vec<bool>,
+    motif_binuclear_ligand_mask: Vec<bool>,
+    refuted_3d_metal_spans: Vec<(&'static str, [u16; 2])>,
+    verified_3d_hx3h_spans: Vec<[u16; 2]>,
+    anchors: Vec<ProtectedCoreAnchor>,
+}
+
+fn collect_3d_spine_metal_and_disulfide_masks(
+    p3d_ctx: &PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    seq_for_audit: &[Residue],
+    metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
+    proj: &AtomConstructProjection,
+    seq_len_u16: u16,
+) -> SpineMetalDisulfidePrep {
+    let atoms0 = &p3d_ctx.atoms0;
+    let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
+    let mut motif_metal_ligand_mask = vec![false; atoms0.len()];
+    let mut motif_binuclear_ligand_mask = vec![false; atoms0.len()];
+    let mut refuted_3d_metal_spans = Vec::new();
+    let mut verified_3d_hx3h_spans = Vec::new();
+    let mut anchors = Vec::with_capacity(metal_spans.len() + 4);
+
+    // Step 1 (`INV-A2-1`): Verified PV3DCOF1 PDB holo metal ligands take strict precedence.
+    corroborate_3d_holo_cofactor_metal_masks(
+        p3d_ctx,
+        seq_for_audit,
+        proj,
+        seq_len_u16,
+        &mut HoloCofactorCorroborationOut {
+            motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
+            motif_binuclear_ligand_mask: &mut motif_binuclear_ligand_mask,
+            anchors: &mut anchors,
+        },
+    );
+    // Step 2 (`INV-A2-1`): Chain-wide oxidized covalent SG-SG disulfide mask (excluding verified
+    // PV3DCOF1 holo ligands, respecting `native_residues`) guards 1D apo metal motif corroboration
+    // against stealing interleaved cross-partner disulfides (e.g. EGF/TNFR ladders).
+    let native_res = (!proj.is_identity).then_some(p3d_ctx.active_3d_residues());
+    let sg_disulfide_cys_mask = pvault_3d::hse::detect_covalent_sg_disulfide_cys_mask(
+        &pvault_3d::HseSapInput {
+            residues: Some(seq_for_audit),
+            polymer_gap_runs: gap_runs,
+            chi_frame: Some(&p3d_ctx.resolved_3d.ensemble.state0),
+            native_residues: native_res,
+            ..pvault_3d::HseSapInput::new(atoms0)
+        },
+        Some(&motif_metal_ligand_mask),
+    );
+    corroborate_3d_apo_metal_spans(
+        construct_residues,
+        metal_spans,
+        proj,
+        atoms0,
+        seq_len_u16,
+        &mut ApoMetalCorroborationOut {
+            sg_disulfide_cys_mask: &sg_disulfide_cys_mask,
+            motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
+            motif_binuclear_ligand_mask: &mut motif_binuclear_ligand_mask,
+            refuted_3d_metal_spans: &mut refuted_3d_metal_spans,
+            anchors: &mut anchors,
+        },
+    );
+    corroborate_3d_hx3h_metal_spans(
+        construct_residues,
+        seq_for_audit,
+        proj,
+        (atoms0, gap_runs),
+        seq_len_u16,
+        &mut Hx3hCorroborationOut {
+            sg_disulfide_cys_mask: &sg_disulfide_cys_mask,
+            motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
+            verified_3d_hx3h_spans: &mut verified_3d_hx3h_spans,
+            anchors: &mut anchors,
+        },
+    );
+    append_3d_holo_metal_and_disulfide_anchors(
+        p3d_ctx,
+        seq_for_audit,
+        (&motif_metal_ligand_mask, &motif_binuclear_ligand_mask),
+        proj,
+        seq_len_u16,
+        &mut anchors,
+    );
+    SpineMetalDisulfidePrep {
+        motif_metal_ligand_mask,
+        motif_binuclear_ligand_mask,
+        refuted_3d_metal_spans,
+        verified_3d_hx3h_spans,
+        anchors,
+    }
 }
 
 impl PrecomputedChainSpineCore {
@@ -210,54 +369,19 @@ impl PrecomputedChainSpineCore {
             .then(|| build_overlaid_atom_residues(p3d_ctx, &proj, construct_residues));
         let seq_for_audit = owned_atom_seq.as_deref().unwrap_or(construct_residues);
 
-        let mut motif_metal_ligand_mask = vec![false; atoms0.len()];
-        let mut motif_binuclear_ligand_mask = vec![false; atoms0.len()];
-        let mut refuted_3d_metal_spans = Vec::new();
-        let mut verified_3d_hx3h_spans = Vec::new();
-        let mut anchors = Vec::with_capacity(metal_spans.len() + 4);
-        corroborate_3d_apo_metal_spans(
+        let SpineMetalDisulfidePrep {
+            motif_metal_ligand_mask,
+            motif_binuclear_ligand_mask,
+            refuted_3d_metal_spans,
+            verified_3d_hx3h_spans,
+            anchors,
+        } = collect_3d_spine_metal_and_disulfide_masks(
+            p3d_ctx,
             construct_residues,
+            seq_for_audit,
             &metal_spans,
             &proj,
-            atoms0,
             seq_len_u16,
-            &mut ApoMetalCorroborationOut {
-                motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
-                motif_binuclear_ligand_mask: &mut motif_binuclear_ligand_mask,
-                refuted_3d_metal_spans: &mut refuted_3d_metal_spans,
-                anchors: &mut anchors,
-            },
-        );
-        corroborate_3d_hx3h_metal_spans(
-            construct_residues,
-            seq_for_audit,
-            &proj,
-            (atoms0, gap_runs),
-            seq_len_u16,
-            &mut Hx3hCorroborationOut {
-                motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
-                verified_3d_hx3h_spans: &mut verified_3d_hx3h_spans,
-                anchors: &mut anchors,
-            },
-        );
-        corroborate_3d_holo_cofactor_metal_masks(
-            p3d_ctx,
-            seq_for_audit,
-            &proj,
-            seq_len_u16,
-            &mut HoloCofactorCorroborationOut {
-                motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
-                motif_binuclear_ligand_mask: &mut motif_binuclear_ligand_mask,
-                anchors: &mut anchors,
-            },
-        );
-        append_3d_holo_metal_and_disulfide_anchors(
-            (atoms0, gap_runs),
-            seq_for_audit,
-            &motif_metal_ligand_mask,
-            &proj,
-            seq_len_u16,
-            &mut anchors,
         );
 
         let (mut soluble_core_crop, tm_refuted) = build_spine_crop_with_3d_tm_guard(
@@ -410,6 +534,7 @@ fn build_spine_crop_with_3d_tm_guard(
 }
 
 struct Hx3hCorroborationOut<'a> {
+    sg_disulfide_cys_mask: &'a [bool],
     motif_metal_ligand_mask: &'a mut [bool],
     verified_3d_hx3h_spans: &'a mut Vec<[u16; 2]>,
     anchors: &'a mut Vec<ProtectedCoreAnchor>,
@@ -461,6 +586,15 @@ fn corroborate_3d_hx3h_metal_spans(
         ) else {
             continue;
         };
+        if seq_for_audit.get(a_third).copied() == Some(Residue::C)
+            && out
+                .sg_disulfide_cys_mask
+                .get(a_third)
+                .copied()
+                .unwrap_or(false)
+        {
+            continue;
+        }
         let (Ok(s_1b), Some(t_1b)) = (
             u16::try_from(q_h0 + 1),
             proj.atom_to_construct
@@ -496,6 +630,7 @@ fn corroborate_3d_hx3h_metal_spans(
 }
 
 struct ApoMetalCorroborationOut<'a> {
+    sg_disulfide_cys_mask: &'a [bool],
     motif_metal_ligand_mask: &'a mut [bool],
     motif_binuclear_ligand_mask: &'a mut [bool],
     refuted_3d_metal_spans: &'a mut Vec<(&'static str, [u16; 2])>,
@@ -799,6 +934,12 @@ fn select_span_3d_metal_atoms(
     }
 }
 
+fn any_atom_is_covalent_sg_disulfide(atoms: &[usize], sg_disulfide_cys_mask: &[bool]) -> bool {
+    atoms
+        .iter()
+        .any(|&a| sg_disulfide_cys_mask.get(a).copied().unwrap_or(false))
+}
+
 fn corroborate_3d_apo_metal_spans(
     construct_residues: &[Residue],
     metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
@@ -810,6 +951,11 @@ fn corroborate_3d_apo_metal_spans(
     for span in metal_spans {
         match select_span_3d_metal_atoms(construct_residues, span, proj, atoms0) {
             MetalSpan3dSelection::Corroborated(chosen_atoms) => {
+                if any_atom_is_covalent_sg_disulfide(&chosen_atoms, out.sg_disulfide_cys_mask) {
+                    out.refuted_3d_metal_spans
+                        .push((span.motif_id, [span.start_pos, span.end_pos]));
+                    continue;
+                }
                 let is_binuc = span.is_binuclear();
                 for a in chosen_atoms {
                     if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a) {
@@ -830,6 +976,11 @@ fn corroborate_3d_apo_metal_spans(
                     .push((span.motif_id, [span.start_pos, span.end_pos]));
             }
             MetalSpan3dSelection::UnmodeledFallback(mapped_partial) => {
+                if any_atom_is_covalent_sg_disulfide(&mapped_partial, out.sg_disulfide_cys_mask) {
+                    out.refuted_3d_metal_spans
+                        .push((span.motif_id, [span.start_pos, span.end_pos]));
+                    continue;
+                }
                 let is_binuc = span.is_binuclear();
                 for a in mapped_partial {
                     if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a) {
@@ -922,24 +1073,29 @@ fn corroborate_3d_holo_cofactor_metal_masks(
 }
 
 fn append_3d_holo_metal_and_disulfide_anchors(
-    (atoms0, gap_runs): (
-        &[pvault_3d::nerf::BackboneResidueAtoms],
-        &[pvault_3d::PolymerGapRun],
-    ),
+    p3d_ctx: &PrecomputedCluster3d,
     seq_for_audit: &[Residue],
-    motif_metal_ligand_mask: &[bool],
+    (motif_metal_ligand_mask, motif_binuclear_ligand_mask): (&[bool], &[bool]),
     proj: &AtomConstructProjection,
     seq_len_u16: u16,
     anchors: &mut Vec<ProtectedCoreAnchor>,
 ) {
+    let atoms0 = &p3d_ctx.atoms0;
+    let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
     let unmapped_mask = unmapped_atom_exclude_mask(proj, atoms0.len(), usize::from(seq_len_u16));
+    let native_res = (!proj.is_identity).then_some(p3d_ctx.active_3d_residues());
     let (holo_metal_spans, disulfide_spans) =
-        pvault_3d::detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
-            atoms0,
-            seq_for_audit,
-            Some(motif_metal_ligand_mask),
-            unmapped_mask.as_deref(),
-            gap_runs,
+        pvault_3d::hse::detect_3d_metal_and_disulfide_anchor_spans_with_input(
+            &pvault_3d::HseSapInput {
+                residues: Some(seq_for_audit),
+                topology_exclude_mask: unmapped_mask.as_deref(),
+                motif_metal_ligand_mask: Some(motif_metal_ligand_mask),
+                motif_binuclear_ligand_mask: Some(motif_binuclear_ligand_mask),
+                polymer_gap_runs: gap_runs,
+                chi_frame: Some(&p3d_ctx.resolved_3d.ensemble.state0),
+                native_residues: native_res,
+                ..pvault_3d::HseSapInput::new(atoms0)
+            },
         );
     let map_atom_1based = |a_pos: u16| -> Option<u16> {
         let q_idx = proj
@@ -1264,9 +1420,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         active_crop: &SolubleCoreCropDto,
         quaternary_interface_mask: &[bool],
     ) -> Chain3dSurfaceAndContacts {
-        let Some(p3d_ctx) = precomputed_3d else {
+        Self::compute_chain_3d_surface_and_contacts_with_input(&Chain3dSurfaceEvalInput {
+            precomputed_3d,
+            construct_slice,
+            intent,
+            spine_core,
+            active_crop,
+            quaternary_interface_mask,
+            msa_conservation: None,
+        })
+    }
+
+    pub(crate) fn compute_chain_3d_surface_and_contacts_with_input(
+        eval_in: &Chain3dSurfaceEvalInput<'_>,
+    ) -> Chain3dSurfaceAndContacts {
+        let Some(p3d_ctx) = eval_in.precomputed_3d else {
             return Chain3dSurfaceAndContacts::default();
         };
+        let construct_slice = eval_in.construct_slice;
+        let intent = eval_in.intent;
+        let spine_core = eval_in.spine_core;
+        let active_crop = eval_in.active_crop;
+        let quaternary_interface_mask = eval_in.quaternary_interface_mask;
         let construct_residues = construct_slice.residues();
         let atoms0 = &p3d_ctx.atoms0;
         let proj = spine_core
@@ -1293,7 +1468,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let motif_binuclear_mask = (!spine_core.motif_binuclear_ligand_mask.is_empty())
             .then_some(spine_core.motif_binuclear_ligand_mask.as_slice());
 
+        let msa_cys_his_freqs = eval_in.msa_conservation.and_then(|msa| {
+            project_msa_cys_his_freq_to_atoms(msa, &proj, seq_for_audit, atoms0.len())
+        });
+        let msa_metal_ligand_conservation = msa_cys_his_freqs.as_deref().and_then(|freqs| {
+            eval_in
+                .msa_conservation
+                .map(|msa| pvault_3d::hse::MsaMetalLigandConservation {
+                    neff: msa.clade_profile.neff,
+                    cys_his_freq_per_atom: freqs,
+                })
+        });
+
         let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
+        let native_res = (!proj.is_identity).then_some(p3d_ctx.active_3d_residues());
         let (per_res, s) = pvault_3d::compute_spatial_conservation_hse_sap_in::<
             pvault_core::types::ModelAtom,
         >(&pvault_3d::HseSapInput {
@@ -1308,6 +1496,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             motif_binuclear_ligand_mask: motif_binuclear_mask,
             polymer_gap_runs: gap_runs,
             coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
+            chi_frame: Some(&p3d_ctx.resolved_3d.ensemble.state0),
+            native_residues: native_res,
+            msa_metal_ligand_conservation,
         });
         let sp_override = spine_core.sp_override;
         let raw_non_titratable_cys_masked = count_non_titratable_cys_in_mature_slice(
@@ -1734,5 +1925,154 @@ fn build_no_3d_cluster_construct_audit(
         surface_audit: None,
         construct_rescue,
         soluble_core_crop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::types::ClusterId;
+    use pvault_query::reader::{ColumnConservationStats, FoldabilityTier};
+
+    fn make_col(
+        col_idx: u16,
+        non_gap_count: u32,
+        occupancy: f32,
+        p_c: f32,
+        p_h: f32,
+    ) -> ColumnConservationStats {
+        let mut aa_frequencies = [0.0f32; 20];
+        aa_frequencies[Residue::C.as_usize()] = p_c;
+        aa_frequencies[Residue::H.as_usize()] = p_h;
+        let rem = (1.0 - p_c - p_h).max(0.0);
+        aa_frequencies[Residue::A.as_usize()] = rem;
+        ColumnConservationStats {
+            col_idx: CentroidCol0::new(col_idx).expect("col_idx"),
+            dominant_residue: if p_c >= p_h { Residue::C } else { Residue::H },
+            non_gap_count,
+            occupancy,
+            shannon_entropy_bits: 0.0,
+            smoothed_entropy_bits: 0.0,
+            info_content_bits: 4.0,
+            top_residues: [pvault_core::types::LogoResidueCount {
+                residue: Residue::A,
+                count: 0,
+            }; 4],
+            aa_frequencies,
+            dms_delta_e: [0.0; 20],
+        }
+    }
+
+    #[test]
+    fn test_msa_cys_his_conservation_monotonicity_and_multidomain_coverage() {
+        let seq = [Residue::C, Residue::C, Residue::H, Residue::A];
+        let proj = AtomConstructProjection {
+            atom_to_construct: vec![Some(0), Some(1), Some(2), Some(3)],
+            construct_to_atom: vec![Some(0), Some(1), Some(2), Some(3)],
+            is_identity: true,
+        };
+        let aligned: Vec<Option<CentroidCol0>> = (0..4).map(CentroidCol0::new).collect();
+
+        // 1. Adding conserved Cys homologs across non_gap_count (4 -> 5) and occupancy (0.45 -> 0.55)
+        //    at Neff = 30.0 must NEVER flip an accepted site to rejected!
+        for (ng, occ) in [
+            (4u32, 0.02f32),
+            (5, 0.025),
+            (10, 0.45),
+            (20, 0.55),
+            (60, 0.60),
+        ] {
+            let profile = CladeConservationProfile {
+                cluster_id: ClusterId::new(1).expect("cid"),
+                matched_seq_count: 200,
+                total_cluster_seqs: 200,
+                neff: 30.0,
+                neff_per_sqrt_len: 15.0,
+                foldability_tier: FoldabilityTier::ModerateConfidence,
+                centroid_residues: seq.to_vec(),
+                columns: vec![
+                    make_col(0, ng, occ, 1.0, 0.0),
+                    make_col(1, ng, occ, 1.0, 0.0),
+                    make_col(2, ng, occ, 0.0, 1.0),
+                    make_col(3, 100, 0.9, 0.0, 0.0),
+                ],
+            };
+            let freqs = project_msa_cys_his_freq_to_atoms(
+                MsaAtomConservationCtx {
+                    clade_profile: &profile,
+                    aligned_query_cols: &aligned,
+                },
+                &proj,
+                &seq,
+                4,
+            )
+            .expect("neff >= 20 with Cys");
+            let cons = pvault_3d::hse::MsaMetalLigandConservation {
+                neff: profile.neff,
+                cys_his_freq_per_atom: &freqs,
+            };
+            assert!(
+                cons.accepts_geometry3d_ligand(0)
+                    && cons.accepts_geometry3d_ligand(1)
+                    && cons.accepts_geometry3d_ligand(2),
+                "Monotonicity violated for ng={ng}, occ={occ}: freqs={freqs:?}"
+            );
+            // Low-coverage columns abstain (NaN), well-covered 60% multi-domain zinc finger emits 1.0
+            if occ < 0.50 {
+                assert!(freqs[0].is_nan());
+            } else {
+                assert!((freqs[0] - 1.0).abs() < 1e-6);
+            }
+        }
+
+        // 2. Well-covered unconserved surface Cys (occ = 0.80, p_C + p_H = 0.25 < 0.80) is rejected
+        let unconserved = CladeConservationProfile {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            matched_seq_count: 200,
+            total_cluster_seqs: 200,
+            neff: 40.0,
+            neff_per_sqrt_len: 20.0,
+            foldability_tier: FoldabilityTier::ModerateConfidence,
+            centroid_residues: seq.to_vec(),
+            columns: vec![
+                make_col(0, 160, 0.80, 0.20, 0.05),
+                make_col(1, 160, 0.80, 0.95, 0.0),
+                make_col(2, 160, 0.80, 0.0, 0.95),
+                make_col(3, 160, 0.80, 0.0, 0.0),
+            ],
+        };
+        let freqs = project_msa_cys_his_freq_to_atoms(
+            MsaAtomConservationCtx {
+                clade_profile: &unconserved,
+                aligned_query_cols: &aligned,
+            },
+            &proj,
+            &seq,
+            4,
+        )
+        .expect("freqs");
+        let cons = pvault_3d::hse::MsaMetalLigandConservation {
+            neff: unconserved.neff,
+            cys_his_freq_per_atom: &freqs,
+        };
+        assert!(!cons.accepts_geometry3d_ligand(0));
+        assert!(cons.accepts_geometry3d_ligand(1));
+        assert!(cons.accepts_geometry3d_ligand(2));
+    }
+
+    #[test]
+    fn test_whole_chain_sg_disulfide_guard_refutes_interleaved_apo_metal_motif() {
+        // Interleaved EGF/TNFR-like disulfide topology where C1-C3 and C2-C4 form covalent SG-SG
+        // bonds, while a 1D apo motif tries to select (C1, C2) as a metal knuckle.
+        let mut sg_mask = vec![false; 20];
+        sg_mask[2] = true;
+        sg_mask[10] = true;
+        sg_mask[5] = true;
+        sg_mask[14] = true;
+        assert!(any_atom_is_covalent_sg_disulfide(&[2, 5, 16, 19], &sg_mask));
+        assert!(!any_atom_is_covalent_sg_disulfide(
+            &[16, 17, 18, 19],
+            &sg_mask
+        ));
     }
 }

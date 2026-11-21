@@ -1,7 +1,7 @@
 //! Public Domain ADTs, Biophysical Threshold Constants, Zero-Copy Input Descriptors,
 //! and Wire/JSON Summary DTOs for `pvault_3d::hse`.
 
-use crate::nerf::BackboneResidueAtoms;
+use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use core::num::NonZeroU16;
 use pvault_core::types::{Construct, ModelAtomPos1, PolymerGapRun, Pos1, Residue, Span1};
 use serde::{Deserialize, Serialize};
@@ -39,8 +39,37 @@ pub const DISULFIDE_CB_NERF_MAX_A: f32 = 5.30;
 /// (`2 <= |i - j| <= 3`), preventing false disulfide pairing of `CXXC` $\text{Zn}^{2+}$-coordination motifs.
 pub const DISULFIDE_CB_SHORT_SEP_MAX_A: f32 = 4.20;
 
-/// Maximum $C_\alpha - C_\alpha$ distance (`6.50 Å`) for a 3D disulfide bridge (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
+/// Maximum $C_\alpha - C_\alpha$ distance (`6.50 Å`) for a backbone-only ($C_\beta$-fallback) 3D disulfide bridge (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const DISULFIDE_CA_CUTOFF_A: f32 = 6.50;
+
+/// Minimum reconstructed $S_\gamma - S_\gamma$ bond distance (`1.40 Å`) rejecting clashing/corrupted coordinates.
+pub const DISULFIDE_SG_MIN_A: f32 = 1.40;
+
+/// Maximum reconstructed $S_\gamma - S_\gamma$ bond distance (`2.55 Å`) for a covalent disulfide bridge
+/// (Petersen et al. 1999 $2.033 \pm 0.017\text{ \AA}$ + `NeRF` v2 / Engh-Huber idealization budget $\le 0.50\text{ \AA}$,
+/// safely below non-bonded thiol vdW contact $3.60\text{ \AA}$ and $\text{Zn}^{2+}$ thiolate edge $3.84\text{ \AA}$).
+pub const DISULFIDE_SG_MAX_A: f32 = 2.55;
+
+/// Generous backbone $C_\alpha - C_\alpha$ sanity ceiling (`7.50 Å`) when exact `SG` atoms verify a covalent disulfide
+/// (capturing extended / `RHStaple` disulfides with $d_{C_\alpha} \in (6.50, 7.50]\text{ \AA}$, Petersen et al. 1999).
+pub const DISULFIDE_SG_CA_MAX_A: f32 = 7.50;
+
+/// Generous $C_\beta - C_\beta$ sanity ceiling (`5.50 Å`) when exact `SG` atoms verify a covalent disulfide.
+pub const DISULFIDE_SG_CB_MAX_A: f32 = 5.50;
+
+/// Minimum clade effective depth (`Neff >= 20.0`) required to activate the MSA `{Cys, His}` conservation gate
+/// on geometry-only (`Geometry3d`) metal cliques.
+pub const MSA_METAL_CONSERVATION_MIN_NEFF: f32 = 20.0;
+
+/// Minimum conditional non-gap `{Cys, His}` frequency (`>= 0.80`) on statistically powered MSA columns
+/// required for every ligand in a geometry-only (`Geometry3d`) metal clique.
+pub const MSA_METAL_CONSERVATION_MIN_FREQ: f32 = 0.80;
+
+/// Minimum column non-gap occupancy (`>= 0.50`) required before gating a column on conditional `{Cys, His}` frequency.
+pub const MSA_METAL_CONSERVATION_MIN_COL_OCC: f32 = 0.50;
+
+/// Minimum effective column depth (`M_eff_i = neff * occupancy >= 10.0`) required before gating a column.
+pub const MSA_METAL_CONSERVATION_MIN_COL_MEFF: f32 = 10.0;
 
 /// Closed 4-variant domain ADT representing the `HSE-up × Clade Entropy (H)` protein-engineering
 /// quadrant (`INV-HOTSPOT-QUADRANT-ADT`).
@@ -365,6 +394,34 @@ impl HseCoordinateMode {
     }
 }
 
+/// Borrowed clade `{Cys, His}` conservation descriptor gating geometry-only (`Geometry3d`)
+/// metal-coordination cliques without penalizing unaligned or low-coverage columns (`INV-A2-4`).
+#[derive(Copy, Clone, Debug)]
+pub struct MsaMetalLigandConservation<'a> {
+    /// Clade effective sequence depth (`Neff`); gate activates strictly when `neff >= 20.0`.
+    pub neff: f32,
+    /// Per-atom (`0..atoms.len()`) conditional non-gap `{Cys, His}` frequency in `[0.0, 1.0]`
+    /// on statistically powered columns (`non_gap_count >= 5`, `occupancy >= 0.50`, `M_eff >= 10.0`),
+    /// or `f32::NAN` to abstain on unaligned / low-coverage columns.
+    pub cys_his_freq_per_atom: &'a [f32],
+}
+
+impl MsaMetalLigandConservation<'_> {
+    /// Returns `true` when `atom_idx` passes the clade `{Cys, His}` conservation gate or abstains
+    /// due to shallow depth (`neff < 20.0`), unaligned column, or non-finite sentinel (`NaN`).
+    #[inline]
+    #[must_use]
+    pub fn accepts_geometry3d_ligand(&self, atom_idx: usize) -> bool {
+        if !self.neff.is_finite() || self.neff < MSA_METAL_CONSERVATION_MIN_NEFF {
+            return true;
+        }
+        match self.cys_his_freq_per_atom.get(atom_idx).copied() {
+            Some(freq) if freq.is_finite() => freq >= MSA_METAL_CONSERVATION_MIN_FREQ,
+            _ => true,
+        }
+    }
+}
+
 /// Cohesive borrowed input descriptor for [`super::compute_spatial_conservation_hse_sap_with_input`] (`RM-116`,
 /// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`, `INV-P3D-PER-RESIDUE-CONFIDENCE`, `INV-GEOM-COORD-PROJECTION-1`).
 ///
@@ -382,6 +439,13 @@ pub struct HseSapInput<'a> {
     pub motif_binuclear_ligand_mask: Option<&'a [bool]>,
     pub polymer_gap_runs: &'a [PolymerGapRun],
     pub coord_mode: HseCoordinateMode,
+    /// Optional `.p3d` torsion frame supplying quantized `chi_slab` for heavy-atom `SG`/`ND1`/`NE2` reconstruction.
+    pub chi_frame: Option<&'a AnchoredTorsionFrame>,
+    /// Optional native template residues aligned to `chi_frame`; when `Some(native)`, `chi_frame` is only
+    /// consulted at positions where `native[i] == residues[i]` so engineered mutations fall back to $C_\beta$.
+    pub native_residues: Option<&'a [Residue]>,
+    /// Optional clade `{Cys, His}` conservation track gating geometry-only (`Geometry3d`) metal cliques.
+    pub msa_metal_ligand_conservation: Option<MsaMetalLigandConservation<'a>>,
 }
 
 impl<'a> HseSapInput<'a> {
@@ -400,6 +464,9 @@ impl<'a> HseSapInput<'a> {
             motif_binuclear_ligand_mask: None,
             polymer_gap_runs: &[],
             coord_mode: HseCoordinateMode::DenseModelAtom1Based,
+            chi_frame: None,
+            native_residues: None,
+            msa_metal_ligand_conservation: None,
         }
     }
 
