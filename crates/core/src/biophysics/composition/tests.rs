@@ -531,3 +531,367 @@ fn test_coiled_coil_dual_window_norm_q8_precedence_parity() {
     assert_eq!(count_coiled_coils_28(&seq), 2);
     assert_eq!(count_coiled_coils_28_packed(&packed, seq.len()), 2);
 }
+
+/// Original unoptimized Hessa et al. (2007) reference formula using `f32::hypot` (`libm::hypotf`)
+/// for bit-exact regression verification (`INV-RM125-2`, `INV-SCI-EXTERNAL-ORACLE-1`).
+fn reference_hessa_window_dg_mcal_hypot(codes: &[u8], start: usize, len: usize) -> i32 {
+    use super::topology_luts::{
+        HESSA_C0, HESSA_COS_100, HESSA_DG_MCAL, HESSA_LEN_CORR_MCAL, HESSA_SIN_100,
+    };
+    let l_idx = len - HESSA_TM_MIN_LEN;
+    let table = &HESSA_DG_MCAL[l_idx];
+    let mut dg_sum = 0i32;
+    let mut dg_sin = 0.0f32;
+    let mut dg_cos = 0.0f32;
+    for (k, &code) in codes[start..start + len].iter().enumerate() {
+        let m = table[k][usize::from(code & 0x1F)];
+        dg_sum += i32::from(m);
+        let mf = f32::from(m);
+        dg_sin += mf * HESSA_SIN_100[k];
+        dg_cos += mf * HESSA_COS_100[k];
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "reference test oracle matches bounded Hessa moment in i32"
+    )]
+    let mu_mcal = (HESSA_C0 * dg_sin.hypot(dg_cos)).round() as i32;
+    dg_sum + mu_mcal + HESSA_LEN_CORR_MCAL[l_idx]
+}
+
+/// Independent naive 2-pass Hessa reference span detector for single-pass parity testing.
+fn reference_hessa_tm_spans_2pass(codes: &[u8]) -> Vec<(usize, usize, i32)> {
+    let m = codes.len().min(usize::from(u16::MAX));
+    if m < HESSA_TM_MIN_LEN {
+        return Vec::new();
+    }
+    let mut has_primary = false;
+    'prim: for s in 0..=(m - HESSA_TM_MIN_LEN) {
+        let max_l = HESSA_TM_MAX_LEN.min(m - s);
+        for l in HESSA_TM_MIN_LEN..=max_l {
+            if reference_hessa_window_dg_mcal_hypot(codes, s, l) <= HESSA_TM_INIT_THRESHOLD_MCAL {
+                has_primary = true;
+                break 'prim;
+            }
+        }
+    }
+    if !has_primary {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut island: Vec<(usize, usize, i32)> = Vec::new();
+    let mut island_max_end = 0usize;
+    let flush = |isl: &[(usize, usize, i32)], dst: &mut Vec<(usize, usize, i32)>| {
+        if isl.is_empty() {
+            return;
+        }
+        let mut active = vec![true; isl.len()];
+        let mut picked = Vec::new();
+        loop {
+            let mut best: Option<(usize, (i32, usize, usize))> = None;
+            for (idx, &(s, l, dg)) in isl.iter().enumerate() {
+                if !active[idx] {
+                    continue;
+                }
+                let key = (dg, s, l);
+                if best.is_none_or(|(_, bk)| key < bk) {
+                    best = Some((idx, key));
+                }
+            }
+            let Some((idx, _)) = best else {
+                break;
+            };
+            let (ps, pl, pdg) = isl[idx];
+            let pe = ps + pl - 1;
+            picked.push((ps, pl, pdg));
+            for (k, &(cs, cl, _)) in isl.iter().enumerate() {
+                if active[k] && cs <= pe && (cs + cl - 1) >= ps {
+                    active[k] = false;
+                }
+            }
+        }
+        picked.sort_unstable_by_key(|&(s, _, _)| s);
+        dst.extend(picked);
+    };
+    for s in 0..=(m - HESSA_TM_MIN_LEN) {
+        let max_l = HESSA_TM_MAX_LEN.min(m - s);
+        let mut best_dg = HESSA_TM_COOP_THRESHOLD_MCAL + 1;
+        let mut best_l = 0usize;
+        for l in HESSA_TM_MIN_LEN..=max_l {
+            let dg = reference_hessa_window_dg_mcal_hypot(codes, s, l);
+            if dg <= HESSA_TM_COOP_THRESHOLD_MCAL && dg < best_dg {
+                best_dg = dg;
+                best_l = l;
+            }
+        }
+        if best_l == 0 {
+            continue;
+        }
+        if !island.is_empty() && s > island_max_end + 1 {
+            flush(&island, &mut out);
+            island.clear();
+        }
+        let end = s + best_l - 1;
+        if island.is_empty() || end > island_max_end {
+            island_max_end = end;
+        }
+        island.push((s, best_l, best_dg));
+    }
+    flush(&island, &mut out);
+    out
+}
+
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn random_biased_codes(rng: &mut u64, len: usize, hydro_pct: u64) -> Vec<u8> {
+    const HYDRO: [u8; 8] = [0, 1, 4, 7, 9, 10, 17, 18]; // A, C, F, I, L, M, V, W
+    (0..len)
+        .map(|_| {
+            let r = xorshift64(rng);
+            if (r % 100) < hydro_pct {
+                let idx = usize::try_from((r >> 8) & 7).expect("0..8 fits in usize");
+                HYDRO[idx]
+            } else {
+                u8::try_from((r >> 8) & 31).expect("0..32 fits in u8")
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn test_rm125_hessa_sqrt_and_integer_pregate_bit_exact_with_hypot() {
+    use super::topology::{hessa_window_dg_mcal, hessa_window_dg_mcal_le};
+
+    let mut rng = 0x51A7_9E37_79B9_7F4A_u64;
+    let mut near_neg500 = 0usize;
+    let mut near_zero = 0usize;
+    let mut near_pos1000 = 0usize;
+    let mut near_pos2000 = 0usize;
+
+    // 10,000 sequences x 5 lengths (19..=23) = 50,000 windows across full 5-bit alphabet + hydrophobic mixtures
+    for i in 0..10_000usize {
+        let hydro_pct = match i % 5 {
+            0 => 0,
+            1 => 45,
+            2 => 65,
+            3 => 80,
+            _ => 92,
+        };
+        let codes = random_biased_codes(&mut rng, HESSA_TM_MAX_LEN, hydro_pct);
+        for len in HESSA_TM_MIN_LEN..=HESSA_TM_MAX_LEN {
+            let expected = reference_hessa_window_dg_mcal_hypot(&codes, 0, len);
+            let actual = hessa_window_dg_mcal(&codes, 0, len);
+            assert_eq!(
+                actual, expected,
+                "hessa_window_dg_mcal diverged from hypot reference at i={i}, len={len}"
+            );
+            if (-600..=-400).contains(&expected) {
+                near_neg500 += 1;
+            }
+            if (-100..=100).contains(&expected) {
+                near_zero += 1;
+            }
+            if (900..=1100).contains(&expected) {
+                near_pos1000 += 1;
+            }
+            if (1900..=2100).contains(&expected) {
+                near_pos2000 += 1;
+            }
+            for thr in [-500, 0, 1000, 2000, expected - 1, expected, expected + 1] {
+                let got = hessa_window_dg_mcal_le(&codes, 0, len, thr);
+                let want = (expected <= thr).then_some(expected);
+                assert_eq!(
+                    got, want,
+                    "hessa_window_dg_mcal_le mismatch at i={i}, len={len}, thr={thr}, expected={expected}"
+                );
+            }
+        }
+    }
+    assert!(
+        near_neg500 > 20 && near_zero > 20 && near_pos1000 > 20 && near_pos2000 > 20,
+        "Expected boundary coverage near -500/0/+1000/+2000 mcal: ({near_neg500}, {near_zero}, {near_pos1000}, {near_pos2000})"
+    );
+}
+
+#[test]
+fn test_rm125_single_pass_hessa_spans_match_2pass_reference() {
+    use super::topology::{visit_hessa_tm_spans_codes, visit_hessa_tm_spans_residues};
+
+    // Cooperative helix (+0..+2000 mcal): 19x Ala has dG = +1.465 kcal/mol (+1465 mcal)
+    let coop = "AAAAAAAAAAAAAAAAAAA";
+    let primary = "LLLLLLLLLLLLLLLLLLLLL";
+    let linker = "DDDDDDDDDD";
+
+    // Build edge-case suite:
+    // 1. Cooperative-only (no primary -> 0 spans)
+    // 2. Cooperative before primary (both emitted in ascending order)
+    // 3. >16 cooperative islands before a late primary (exercises PendingTmSpans SBO spill)
+    // 4. 180-aa poly-Leu single island (exercises HessaIslandBuf SBO spill)
+    // 5. Boundary lengths around 18..=1025
+    let mut many_coop_before_primary = String::new();
+    for _ in 0..20 {
+        many_coop_before_primary.push_str(linker);
+        many_coop_before_primary.push_str(coop);
+    }
+    many_coop_before_primary.push_str(linker);
+    many_coop_before_primary.push_str(primary);
+
+    let mut fixtures: Vec<Vec<Residue>> = vec![
+        parse_seq(&format!("{linker}{coop}{linker}{coop}{linker}")),
+        parse_seq(&format!("{linker}{coop}{linker}{primary}{linker}{coop}")),
+        parse_seq(&many_coop_before_primary),
+        parse_seq(&"L".repeat(180)),
+        parse_seq(&format!("{}{}", "D".repeat(1005), primary)),
+    ];
+    let boundary_template = parse_seq(&format!("{primary}{linker}{coop}{linker}{primary}"));
+    for len in [0usize, 1, 18, 19, 20, 23, 24, 31, 32, 33, 64] {
+        fixtures.push(boundary_template[..len.min(boundary_template.len())].to_vec());
+    }
+
+    let mut rng = 0xCAFE_BABE_1234_5678_u64;
+    for i in 0..200usize {
+        let len = 19 + usize::try_from(xorshift64(&mut rng) % 240).expect("0..240 fits in usize");
+        let hydro_pct = 55 + ((i as u64 * 7) % 40);
+        let seq: Vec<Residue> = random_biased_codes(&mut rng, len, hydro_pct)
+            .into_iter()
+            .map(|c| Residue::ALL[(c as usize) % Residue::COUNT])
+            .collect();
+        fixtures.push(seq);
+    }
+
+    let mut saw_spill_case = false;
+    for (idx, seq) in fixtures.iter().enumerate() {
+        let codes: Vec<u8> = seq.iter().map(|r| r.as_u8() & 0x1F).collect();
+        let expected = reference_hessa_tm_spans_2pass(&codes);
+        let mut from_codes = Vec::new();
+        visit_hessa_tm_spans_codes(&codes, |sp| {
+            from_codes.push((sp.start_0based, sp.len, sp.dg_mcal));
+        });
+        let mut from_residues = Vec::new();
+        visit_hessa_tm_spans_residues(seq, |sp| {
+            from_residues.push((sp.start_0based, sp.len, sp.dg_mcal));
+        });
+        assert_eq!(
+            from_codes,
+            expected,
+            "single-pass codes mismatch at fixture {idx} (len={})",
+            seq.len()
+        );
+        assert_eq!(
+            from_residues,
+            expected,
+            "single-pass residues mismatch at fixture {idx} (len={})",
+            seq.len()
+        );
+        if idx == 2 {
+            assert!(
+                expected.len() >= 21,
+                "Expected >16 pre-primary cooperative spans + primary span: got {}",
+                expected.len()
+            );
+            saw_spill_case = true;
+        }
+    }
+    assert!(saw_spill_case);
+}
+
+#[test]
+fn test_rm125_fused_composition_hessa_pregate_zero_false_negatives() {
+    use super::topology::HessaTmGate;
+    use crate::biophysics::isoelectric::scan_composition_hydro_and_tm_gate;
+    use crate::types::{RawSeqBiophys, unpack_topology_tm};
+
+    let mut rng = 0xDEAD_BEEF_9E37_79B9_u64;
+    let mut total_pruned = 0usize;
+    let mut total_random_globular = 0usize;
+
+    // Explicit edge cases: len=0, 18, 19-aa TM, 19-aa polar, interfacial W/Y low-KD TM, SP+TM,
+    // proline/charged-borderline helices, non-canonical U/X/B/Z/J/O mixed, and len=65_535 fallback.
+    let explicit: Vec<Vec<Residue>> = vec![
+        Vec::new(),
+        parse_seq("LLLLLLLLLLLLLLLLLL"),
+        parse_seq("LLLLLLLLLLLLLLLLLLL"),
+        parse_seq("DDDDDDDDDDDDDDDDDDD"),
+        parse_seq("DDDDDDDDDDWWYLLVVAAFIILLVVAAYWWDDDDDDDDDD"),
+        parse_seq("MKKLLLLLLLLLLLLSSAQADDDDDDDDDDIIILLLVVVFFFAAALLLVVVIIIDDDDD"),
+        parse_seq("DDDDLLLPIIIVVVFFFLLLIIIVVVDDDD"),
+        parse_seq("XUOBZLLLLLLLLLLLLLLLLLLLXUOBZ"),
+    ];
+    for seq in &explicit {
+        let scan = scan_composition_hydro_and_tm_gate(seq);
+        let slice_full = PolypeptideSlice::full_length(seq);
+        let slice_crop = PolypeptideSlice::cropped(seq);
+        let tm_full = count_tm_helices_19(slice_full);
+        let tm_crop = count_tm_helices_19(slice_crop);
+        if tm_full > 0 || tm_crop > 0 {
+            assert_eq!(
+                scan.tm_gate,
+                HessaTmGate::MayHaveTm,
+                "Pre-gate false negative on explicit len={}",
+                seq.len()
+            );
+        }
+        let raw = RawSeqBiophys::from_polypeptide(slice_full);
+        assert_eq!(unpack_topology_tm(raw.topology_q), tm_full.min(15));
+    }
+
+    // 65,535-aa (>= u16::MAX) fallback must conservatively return MayHaveTm
+    let mut long_65535 = vec![Residue::D; usize::from(u16::MAX)];
+    long_65535[65_500..65_521].fill(Residue::L);
+    let long_scan = scan_composition_hydro_and_tm_gate(&long_65535);
+    assert_eq!(long_scan.tm_gate, HessaTmGate::MayHaveTm);
+    assert_eq!(
+        unpack_topology_tm(
+            RawSeqBiophys::from_polypeptide(PolypeptideSlice::cropped(&long_65535)).topology_q
+        ),
+        1
+    );
+
+    // 5,000 pseudorandom sequences across cytosolic, borderline, hydrophobic, and non-canonical mixes
+    for i in 0..5_000usize {
+        let len = 19 + usize::try_from(xorshift64(&mut rng) % 220).expect("0..220 fits in usize");
+        let hydro_pct = match i % 5 {
+            0 => 0,  // uniform random cytosolic
+            1 => 25, // mildly hydrophobic globular
+            2 => 50, // borderline
+            3 => 70, // membrane-rich
+            _ => 85, // strongly hydrophobic TM
+        };
+        let seq: Vec<Residue> = random_biased_codes(&mut rng, len, hydro_pct)
+            .into_iter()
+            .map(|c| Residue::ALL[(c as usize) % Residue::COUNT])
+            .collect();
+        let scan = scan_composition_hydro_and_tm_gate(&seq);
+        let slice_full = PolypeptideSlice::full_length(&seq);
+        let slice_crop = PolypeptideSlice::cropped(&seq);
+        let tm_full = count_tm_helices_19(slice_full);
+        let tm_crop = count_tm_helices_19(slice_crop);
+        if tm_full > 0 || tm_crop > 0 {
+            assert_eq!(
+                scan.tm_gate,
+                HessaTmGate::MayHaveTm,
+                "Fused Hessa pre-gate false negative at i={i}, len={len}, tm_full={tm_full}, tm_crop={tm_crop}"
+            );
+        }
+        if i % 5 == 0 {
+            total_random_globular += 1;
+            if scan.tm_gate == HessaTmGate::ProvenAbsent {
+                total_pruned += 1;
+            }
+        }
+        let raw_full = RawSeqBiophys::from_polypeptide(slice_full);
+        let topo_ungated = eval_construct_topology_residues(slice_full);
+        assert_eq!(raw_full.topology_q, topo_ungated.pack_topology_q());
+        assert_eq!(raw_full.longest_idr, topo_ungated.pack_longest_idr_q());
+    }
+    assert!(
+        total_pruned * 2 >= total_random_globular,
+        "Expected fused pre-gate to prune >= 50% of uniform cytosolic sequences: pruned {total_pruned}/{total_random_globular}"
+    );
+}

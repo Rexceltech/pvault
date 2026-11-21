@@ -172,9 +172,19 @@ fn assert_arena_record_matches(
         )
     );
     assert_eq!(
+        decoded_full.biophys_meta,
+        crate::a3m_ingest::quartet_types::SpoolBiophysMeta::resolved(
+            pvault_core::types::SequenceTermini::NONE,
+            true,
+        )
+    );
+    assert_eq!(
         decoded_full.full_biophys,
         pvault_core::types::RawSeqBiophys::from_polypeptide(
-            pvault_core::types::PolypeptideSlice::full_length(expected_seq)
+            pvault_core::types::PolypeptideSlice::with_termini(
+                expected_seq,
+                pvault_core::types::SequenceTermini::NONE,
+            )
         )
     );
 }
@@ -443,4 +453,278 @@ fn verify_evict_source_on_synthetic_quartet(
     .unwrap();
     let hdr_evict = reader_evict.index_view().header();
     assert_eq!(hdr_evict.dataset_uuid, expected_dataset_uuid);
+}
+
+#[test]
+fn test_rm125_termini_aware_spool_fragment_orphan_overflow_and_corrupt_meta() {
+    use super::super::quartet_types::{SpoolBiophysMeta, decode_unified_spool_record_full};
+    use pvault_core::types::{PolypeptideSlice, RawSeqBiophys, SequenceTermini};
+
+    // Canonical cleavable N-terminal secretory signal peptide + soluble mature tail
+    let sp_seq: Vec<Residue> =
+        b"MKKLLLLLLLLLLLLSSAQADDDDDKKKKKEEEEERRRRRQQQQQNNNNNTTTTTSSSSSAAAAAGGGGG"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+    assert!(
+        RawSeqBiophys::from_polypeptide(PolypeptideSlice::full_length(&sp_seq))
+            .has_signal_peptide()
+    );
+    assert!(
+        !RawSeqBiophys::from_polypeptide(PolypeptideSlice::with_termini(
+            &sp_seq,
+            SequenceTermini::NONE
+        ))
+        .has_signal_peptide()
+    );
+
+    let mut rec_scratch = Vec::new();
+    let mut packed_scratch = Vec::new();
+    let mut seq_out = Vec::new();
+
+    // 1. Intact header -> resolved BOTH_INTACT, overflow_clean = true, SP = true
+    assert!(encode_unified_spool_payload(
+        &mut rec_scratch,
+        &mut packed_scratch,
+        1,
+        Some((
+            b"UniRef100_P00001",
+            b"Secretory protein n=1 Tax=Homo sapiens TaxID=9606",
+            None,
+        )),
+        &sp_seq,
+    ));
+    let dec_intact = decode_unified_spool_record_full(&rec_scratch, &mut seq_out).unwrap();
+    assert_eq!(
+        dec_intact.biophys_meta,
+        SpoolBiophysMeta::resolved(SequenceTermini::BOTH_INTACT, true)
+    );
+    assert!(dec_intact.full_biophys.has_signal_peptide());
+
+    // 2. (Fragment) header -> resolved NONE, overflow_clean = true, SP = false (reused directly in Pass 3!)
+    assert!(encode_unified_spool_payload(
+        &mut rec_scratch,
+        &mut packed_scratch,
+        2,
+        Some((
+            b"UniRef100_P00002",
+            b"Secretory protein (Fragment) n=1 Tax=Homo sapiens TaxID=9606",
+            None,
+        )),
+        &sp_seq,
+    ));
+    let dec_frag = decode_unified_spool_record_full(&rec_scratch, &mut seq_out).unwrap();
+    assert_eq!(
+        dec_frag.biophys_meta,
+        SpoolBiophysMeta::resolved(SequenceTermini::NONE, true)
+    );
+    assert!(!dec_frag.full_biophys.has_signal_peptide());
+
+    // 3. Orphan header (None) -> unresolved default BOTH_INTACT, overflow_clean = true
+    assert!(encode_unified_spool_payload(
+        &mut rec_scratch,
+        &mut packed_scratch,
+        3,
+        None,
+        &sp_seq,
+    ));
+    let dec_orphan = decode_unified_spool_record_full(&rec_scratch, &mut seq_out).unwrap();
+    assert_eq!(
+        dec_orphan.biophys_meta,
+        SpoolBiophysMeta::unresolved_default(true)
+    );
+    assert!(!dec_orphan.biophys_meta.has_resolved_termini());
+
+    // 4. Overflow-sentinel (Fragment) sequence (260 Cys -> cys == 255 sentinel) -> overflow_clean = false
+    let mut ovf_seq = sp_seq.clone();
+    ovf_seq.extend(std::iter::repeat_n(Residue::C, 260));
+    assert!(encode_unified_spool_payload(
+        &mut rec_scratch,
+        &mut packed_scratch,
+        4,
+        Some((
+            b"UniRef100_P00004",
+            b"Cysteine-rich protein (Fragment) n=1 Tax=Homo sapiens TaxID=9606",
+            None,
+        )),
+        &ovf_seq,
+    ));
+    let dec_ovf = decode_unified_spool_record_full(&rec_scratch, &mut seq_out).unwrap();
+    assert_eq!(
+        dec_ovf.biophys_meta,
+        SpoolBiophysMeta::resolved(SequenceTermini::NONE, false)
+    );
+    assert!(!dec_ovf.biophys_meta.is_overflow_clean());
+    assert_eq!(dec_ovf.full_biophys.cys, u8::MAX);
+
+    // 5. Corrupt reserved bits (0x10) in SpoolBiophysMeta byte (offset 32) -> fail closed
+    rec_scratch[32] |= 0x10;
+    assert!(decode_unified_spool_record_full(&rec_scratch, &mut seq_out).is_err());
+
+    verify_rm125_bucketed_vs_direct_parity();
+}
+
+fn write_rm125_parity_quartet(p: &Path) -> ColabFoldTsvQuartet {
+    let sp_ascii = b"MKKLLLLLLLLLLLLSSAQADDDDDKKKKKEEEEERRRRRQQQQQNNNNNTTTTTSSSSSAAAAAGGGGG";
+    let mut ovf_ascii = sp_ascii.to_vec();
+    ovf_ascii.extend(std::iter::repeat_n(b'C', 260));
+
+    let seq_entries: &[(u32, &[u8])] = &[
+        (0, sp_ascii),
+        (1, sp_ascii),
+        (2, sp_ascii),
+        (3, &ovf_ascii),
+        (4, sp_ascii),
+    ];
+    // Write header for mid=4 BEFORE mid=0 (out-of-order) so Pass 2 routes mid=4 to orphan_headers!
+    let hdr_entries: &[(u32, &[u8])] = &[
+        (
+            4,
+            b"UniRef100_P00004 Secretory orphan (Fragment) n=1 Tax=Homo sapiens TaxID=9606",
+        ),
+        (
+            0,
+            b"UniRef100_P00000 Secretory intact n=1 Tax=Homo sapiens TaxID=9606",
+        ),
+        (
+            1,
+            b"UniRef100_P00001 Secretory frag (Fragment) n=1 Tax=Homo sapiens TaxID=9606",
+        ),
+        (
+            2,
+            b"UniRef100_P00002/10-70 Secretory subrange n=1 Tax=Homo sapiens TaxID=9606",
+        ),
+        (
+            3,
+            b"UniRef100_P00003 Cys-rich frag (Fragment) n=1 Tax=Homo sapiens TaxID=9606",
+        ),
+    ];
+
+    let mut seq_data = Vec::new();
+    let mut seq_idx = Vec::new();
+    for &(mid, seq) in seq_entries {
+        let off = seq_data.len();
+        seq_data.extend_from_slice(seq);
+        seq_data.extend_from_slice(b"\n\0");
+        seq_idx.extend_from_slice(format!("{mid}\t{off}\t{}\n", seq_data.len() - off).as_bytes());
+    }
+    let mut hdr_data = Vec::new();
+    let mut hdr_idx = Vec::new();
+    for &(mid, hdr) in hdr_entries {
+        let off = hdr_data.len();
+        hdr_data.extend_from_slice(hdr);
+        hdr_data.extend_from_slice(b"\n\0");
+        hdr_idx.extend_from_slice(format!("{mid}\t{off}\t{}\n", hdr_data.len() - off).as_bytes());
+    }
+    let mut aln_data = Vec::new();
+    let mut aln_idx = Vec::new();
+    for (cid, &(mid, seq)) in seq_entries.iter().enumerate() {
+        let off = aln_data.len();
+        let len = seq.len();
+        let last = len - 1;
+        aln_data.extend_from_slice(
+            format!("{mid}\t250\t1.00\t0.00E+00\t0\t{last}\t{len}\t0\t{last}\t{len}\t{len}M\n\0")
+                .as_bytes(),
+        );
+        aln_idx.extend_from_slice(format!("{cid}\t{off}\t{}\n", aln_data.len() - off).as_bytes());
+    }
+    std::fs::write(p.join("rm125_seq"), &seq_data).unwrap();
+    std::fs::write(p.join("rm125_seq.index"), &seq_idx).unwrap();
+    std::fs::write(p.join("rm125_seq_h"), &hdr_data).unwrap();
+    std::fs::write(p.join("rm125_seq_h.index"), &hdr_idx).unwrap();
+    std::fs::write(p.join("rm125_aln"), &aln_data).unwrap();
+    std::fs::write(p.join("rm125_aln.index"), &aln_idx).unwrap();
+    ColabFoldTsvQuartet {
+        header: p.join("rm125_seq_h"),
+        aln: p.join("rm125_aln"),
+        seq: p.join("rm125_seq"),
+    }
+}
+
+fn verify_rm125_bucketed_vs_direct_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let quartet = write_rm125_parity_quartet(p);
+
+    let spooled_path = p.join("rm125_spooled.pvault");
+    let mut w_spooled =
+        VaultWriter::new(pvault_core::types::TopologyMode::Monolithic).with_spool_dir(p);
+    parse_colabfold_tsv_quartet_into_writer_with_limits(
+        &quartet,
+        p,
+        QuartetCorpusLimits {
+            max_in_memory_arena_bytes: 0,
+            max_dense_mem_id: 0,
+        },
+        &mut w_spooled,
+    )
+    .unwrap();
+    w_spooled.finish(&spooled_path).unwrap();
+
+    let direct_path = p.join("rm125_direct.pvault");
+    let mut w_direct =
+        VaultWriter::new(pvault_core::types::TopologyMode::Monolithic).with_spool_dir(p);
+    parse_colabfold_tsv_quartet_into_writer_with_limits(
+        &quartet,
+        p,
+        QuartetCorpusLimits::default(),
+        &mut w_direct,
+    )
+    .unwrap();
+    w_direct.finish(&direct_path).unwrap();
+
+    let r_spooled = pvault_storage::reader::VaultReader::open(
+        pvault_storage::backend::LocalMmapStorage::open(&spooled_path).unwrap(),
+    )
+    .unwrap();
+    let r_direct = pvault_storage::reader::VaultReader::open(
+        pvault_storage::backend::LocalMmapStorage::open(&direct_path).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        r_spooled.index_view().header().dataset_uuid,
+        r_direct.index_view().header().dataset_uuid,
+        "BucketArena and DirectFfindex must produce bit-identical dataset_uuid across intact/(Fragment)/orphan/overflow records"
+    );
+
+    let soa_s = r_spooled.soa_biophys().unwrap();
+    let soa_d = r_direct.soa_biophys().unwrap();
+    let ovf_s = soa_s
+        .overflow()
+        .expect("PVOVF1 must record 260-Cys overflow");
+    let ovf_d = soa_d
+        .overflow()
+        .expect("PVOVF1 must record 260-Cys overflow");
+    let mut saw_260_cys = false;
+    let mut sp_true_count = 0usize;
+    let mut sp_false_count = 0usize;
+    for seq_idx in 0..5usize {
+        let seq_id = u32::try_from(seq_idx).unwrap();
+        assert_eq!(
+            soa_s.raw_seq_biophys(seq_idx),
+            soa_d.raw_seq_biophys(seq_idx)
+        );
+        assert_eq!(soa_s.seq_termini(seq_idx), soa_d.seq_termini(seq_idx));
+        assert_eq!(ovf_s.lookup_cys(seq_id), ovf_d.lookup_cys(seq_id));
+        if ovf_s.lookup_cys(seq_id) == Some(260) {
+            saw_260_cys = true;
+        }
+        if soa_s.raw_seq_biophys(seq_idx).has_signal_peptide() {
+            sp_true_count += 1;
+        } else {
+            sp_false_count += 1;
+        }
+    }
+    assert!(
+        saw_260_cys,
+        "Expected 260-Cys overflow hydration on (Fragment) sequence"
+    );
+    assert_eq!(
+        sp_true_count, 1,
+        "Only the single intact record should have SP=true"
+    );
+    assert_eq!(
+        sp_false_count, 4,
+        "All 4 (Fragment)/subrange/orphan-(Fragment) records must have SP=false"
+    );
 }

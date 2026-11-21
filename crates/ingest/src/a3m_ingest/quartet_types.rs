@@ -8,7 +8,9 @@ use super::{
 };
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use memmap2::{Advice, Mmap};
-use pvault_core::types::{RawSeqBiophys, Residue, TaxId};
+use pvault_core::types::{
+    PolypeptideSlice, RawSeqBiophys, Residue, SequenceTermini, TaxId, VaultEntityKind,
+};
 use pvault_storage::metadata::PreDecomposedMemberMeta;
 use pvault_storage::spool::BufTempFile;
 use std::fs::File;
@@ -1341,11 +1343,88 @@ impl CompactIdIndex {
     }
 }
 
-/// Fixed prefix size (`32 + PreDecomposedMemberMeta::WIRE_BYTES` = `96 bytes`:
-/// `[local_ordinal: u32][orig_mid: u32][tax_id: u32][acc_len: u16][desc_len: u16][seq_len: u16][full_biophys: 14B][pre_meta: 64B]`)
-/// of a self-indexing `UnifiedSpoolRecord` (`INV-INGEST-UNIFIED-SPOOL-META`).
+/// 1-byte packed provenance flags carried alongside `full_biophys` inside each transient
+/// `UnifiedSpoolRecord` prefix (`INV-RM125-5`):
+/// - Bits `0..=1`: [`SequenceTermini`] under which `full_biophys` was computed in Pass 2.
+/// - Bit `2`: `FLAG_TERMINI_RESOLVED` (`1` iff resolved from inline header; `0` if orphan header).
+/// - Bit `3`: `FLAG_OVERFLOW_CLEAN` (`1` iff zero overflow sentinels & zero MW overflow risk).
+/// - Bits `4..=7`: reserved `0` (validated fail-closed on decode).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpoolBiophysMeta(u8);
+
+impl SpoolBiophysMeta {
+    const TERMINI_MASK: u8 = 0b0000_0011;
+    const FLAG_TERMINI_RESOLVED: u8 = 0b0000_0100;
+    const FLAG_OVERFLOW_CLEAN: u8 = 0b0000_1000;
+    const RESERVED_MASK: u8 = 0b1111_0000;
+
+    #[inline]
+    pub(crate) const fn resolved(termini: SequenceTermini, overflow_clean: bool) -> Self {
+        let mut raw = termini.bits() | Self::FLAG_TERMINI_RESOLVED;
+        if overflow_clean {
+            raw |= Self::FLAG_OVERFLOW_CLEAN;
+        }
+        Self(raw)
+    }
+
+    #[inline]
+    pub(crate) const fn unresolved_default(overflow_clean: bool) -> Self {
+        let mut raw = SequenceTermini::BOTH_INTACT.bits();
+        if overflow_clean {
+            raw |= Self::FLAG_OVERFLOW_CLEAN;
+        }
+        Self(raw)
+    }
+
+    #[inline]
+    pub(crate) const fn from_raw(raw: u8) -> Option<Self> {
+        if (raw & Self::RESERVED_MASK) == 0 {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn as_u8(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn termini(self) -> SequenceTermini {
+        match SequenceTermini::from_bits(self.0 & Self::TERMINI_MASK) {
+            Some(t) => t,
+            None => SequenceTermini::NONE,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn has_resolved_termini(self) -> bool {
+        (self.0 & Self::FLAG_TERMINI_RESOLVED) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_overflow_clean(self) -> bool {
+        (self.0 & Self::FLAG_OVERFLOW_CLEAN) != 0
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<SpoolBiophysMeta>() == 1);
+
+/// Cohesive precomputed Pass-2 biophysics payload and provenance flags forwarded to Pass-3
+/// `select_full_chain_biophys` (`INV-RM125-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpoolPrecomputedBiophys {
+    pub biophys: RawSeqBiophys,
+    pub meta: SpoolBiophysMeta,
+}
+
+/// Fixed prefix size (`33 + PreDecomposedMemberMeta::WIRE_BYTES` = `97 bytes`:
+/// `[local_ordinal: u32][orig_mid: u32][tax_id: u32][acc_len: u16][desc_len: u16][seq_len: u16][full_biophys: 14B][biophys_meta: 1B][pre_meta: 64B]`)
+/// of a self-indexing `UnifiedSpoolRecord` (`INV-INGEST-UNIFIED-SPOOL-META`, `INV-RM125-5`).
 pub(crate) const UNIFIED_SPOOL_RECORD_PREFIX_BYTES: usize =
-    32 + PreDecomposedMemberMeta::WIRE_BYTES;
+    33 + PreDecomposedMemberMeta::WIRE_BYTES;
 
 /// Decoded metadata and optional header view from a `UnifiedSpoolRecord`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1353,12 +1432,14 @@ pub(crate) struct DecodedUnifiedSpoolRecord<'a> {
     pub orig_mid: MemberSeqId,
     pub seq_len: u16,
     pub full_biophys: RawSeqBiophys,
+    pub biophys_meta: SpoolBiophysMeta,
     pub header: Option<BorrowedHeaderView<'a>>,
 }
 
 /// Encodes a single co-located `UnifiedSpoolRecord`
-/// (`[75B prefix: local_ordinal, orig_mid, tax_id, acc_len, desc_len, seq_len, full_biophys (12B), pre_meta (45B)][acc][desc][5-bit packed seq]`)
-/// into `record_scratch`, computing `RawSeqBiophys` and `PreDecomposedMemberMeta` once in parallel on Rayon worker threads.
+/// (`[97B prefix: local_ordinal, orig_mid, tax_id, acc_len, desc_len, seq_len, full_biophys (14B), biophys_meta (1B), pre_meta (64B)][acc][desc][5-bit packed seq]`)
+/// into `record_scratch`, resolving [`SequenceTermini`] and computing `RawSeqBiophys` +
+/// `PreDecomposedMemberMeta` once in parallel on Rayon worker threads.
 pub(crate) fn encode_unified_spool_payload(
     record_scratch: &mut Vec<u8>,
     packed_seq_scratch: &mut Vec<u8>,
@@ -1376,7 +1457,7 @@ pub(crate) fn encode_unified_spool_payload(
     let raw_acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
     let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
 
-    let (norm_acc_cow, tax_id, pre_meta_wire) = if raw_acc_len > 0 {
+    let (norm_acc_cow, tax_id, pre_meta_wire, resolved_termini) = if raw_acc_len > 0 {
         let raw_acc_str =
             simdutf8::basic::from_utf8(&acc_bytes[..usize::from(raw_acc_len)]).unwrap_or("");
         let desc_str =
@@ -1393,20 +1474,39 @@ pub(crate) fn encode_unified_spool_payload(
             desc_str,
             initial_tid,
         );
-        (norm_acc, tid, pre.to_wire_bytes())
+        let final_acc_len = u16::try_from(norm_acc.len()).unwrap_or(u16::MAX);
+        let final_acc_str =
+            simdutf8::basic::from_utf8(&norm_acc.as_bytes()[..usize::from(final_acc_len)])
+                .unwrap_or("");
+        let termini = pvault_storage::metadata::resolve_sequence_termini(
+            VaultEntityKind::FullLengthProtein,
+            final_acc_str,
+            desc_str,
+            ref_table.as_deref(),
+        );
+        (norm_acc, tid, pre.to_wire_bytes(), Some(termini))
     } else {
         (
             std::borrow::Cow::Borrowed(""),
             maybe_tax_id,
             [0u8; PreDecomposedMemberMeta::WIRE_BYTES],
+            None,
         )
     };
     let final_acc_bytes = norm_acc_cow.as_bytes();
     let acc_len = u16::try_from(final_acc_bytes.len()).unwrap_or(u16::MAX);
 
-    let full_biophys = RawSeqBiophys::from_polypeptide(
-        pvault_core::types::PolypeptideSlice::full_length(residues),
-    );
+    let effective_termini = resolved_termini.unwrap_or(SequenceTermini::BOTH_INTACT);
+    let full_biophys = RawSeqBiophys::from_polypeptide(PolypeptideSlice::with_termini(
+        residues,
+        effective_termini,
+    ));
+    let overflow_clean = !full_biophys.has_any_overflow_sentinel()
+        && !pvault_core::biophysics::mw_seq_len_may_overflow(seq_len);
+    let biophys_meta = match resolved_termini {
+        Some(t) => SpoolBiophysMeta::resolved(t, overflow_clean),
+        None => SpoolBiophysMeta::unresolved_default(overflow_clean),
+    };
     pack_residues_5bit(residues, packed_seq_scratch);
 
     let total_byte_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES
@@ -1422,6 +1522,7 @@ pub(crate) fn encode_unified_spool_payload(
     record_scratch.extend_from_slice(&desc_len.to_le_bytes());
     record_scratch.extend_from_slice(&seq_len.to_le_bytes());
     record_scratch.extend_from_slice(bytemuck::bytes_of(&full_biophys));
+    record_scratch.push(biophys_meta.as_u8());
     record_scratch.extend_from_slice(&pre_meta_wire);
     record_scratch.extend_from_slice(&final_acc_bytes[..usize::from(acc_len)]);
     record_scratch.extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
@@ -1429,14 +1530,14 @@ pub(crate) fn encode_unified_spool_payload(
     true
 }
 
-/// Validated 75-byte prefix summary of a self-indexing `UnifiedSpoolRecord`.
+/// Validated 97-byte prefix summary of a self-indexing `UnifiedSpoolRecord`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnifiedSpoolRecordHeader {
     pub mid: u32,
     pub total_byte_len: usize,
 }
 
-/// Inspects the `75-byte` self-indexing prefix of a `UnifiedSpoolRecord` at the front of `buf`
+/// Inspects the `97-byte` self-indexing prefix of a `UnifiedSpoolRecord` at the front of `buf`
 /// in `O(1)` time (`0` copies) and returns its [`UnifiedSpoolRecordHeader`].
 #[inline]
 pub(crate) fn inspect_unified_spool_record_header(
@@ -1444,7 +1545,7 @@ pub(crate) fn inspect_unified_spool_record_header(
 ) -> anyhow::Result<UnifiedSpoolRecordHeader> {
     if buf.len() < UNIFIED_SPOOL_RECORD_PREFIX_BYTES {
         anyhow::bail!(
-            "Truncated UnifiedSpoolRecord 75-byte prefix: {} bytes",
+            "Truncated UnifiedSpoolRecord {UNIFIED_SPOOL_RECORD_PREFIX_BYTES}-byte prefix: {} bytes",
             buf.len()
         );
     }
@@ -1494,6 +1595,17 @@ fn parse_unified_spool_record_meta(
     let mut biophys_bytes = [0u8; 14];
     biophys_bytes.copy_from_slice(&raw[18..32]);
     let full_biophys: RawSeqBiophys = bytemuck::cast(biophys_bytes);
+    let Some(biophys_meta) = SpoolBiophysMeta::from_raw(raw[32]) else {
+        anyhow::bail!(
+            "Corrupt UnifiedSpoolRecord biophys_meta flags: {:#04x}",
+            raw[32]
+        );
+    };
+    debug_assert!(
+        !biophys_meta.is_overflow_clean()
+            || (!full_biophys.has_any_overflow_sentinel()
+                && !pvault_core::biophysics::mw_seq_len_may_overflow(seq_len_u16))
+    );
 
     let acc_start = UNIFIED_SPOOL_RECORD_PREFIX_BYTES;
     let desc_start = acc_start + acc_len;
@@ -1506,7 +1618,7 @@ fn parse_unified_spool_record_meta(
         let acc = simdutf8::basic::from_utf8(&raw[acc_start..desc_start]).unwrap_or("");
         let desc = simdutf8::basic::from_utf8(&raw[desc_start..seq_start]).unwrap_or("");
         let mut pre_wire = [0u8; PreDecomposedMemberMeta::WIRE_BYTES];
-        pre_wire.copy_from_slice(&raw[32..UNIFIED_SPOOL_RECORD_PREFIX_BYTES]);
+        pre_wire.copy_from_slice(&raw[33..UNIFIED_SPOOL_RECORD_PREFIX_BYTES]);
         let pre_meta = PreDecomposedMemberMeta::from_wire_bytes(acc, &pre_wire);
         Some(BorrowedHeaderView {
             accession: acc,
@@ -1521,6 +1633,7 @@ fn parse_unified_spool_record_meta(
             orig_mid,
             seq_len: seq_len_u16,
             full_biophys,
+            biophys_meta,
             header,
         },
         packed_slice,

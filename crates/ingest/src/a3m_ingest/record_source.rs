@@ -10,13 +10,13 @@ use super::orphan_headers::{
 };
 use super::quartet_types::{
     CompactIdIndex, CorpusSeqSpan, FfindexSpanDirectory, KeyedRecordStream, MAX_QUARTET_SEQ_LEN,
-    MemberSeqId, PackedFfindexSpan, QuartetCorpusLimits, SpanSlot, decode_unified_spool_record,
-    decode_unified_spool_record_full, decode_unified_spool_record_window, map_readonly_optional,
-    trim_ffindex_record_bytes,
+    MemberSeqId, PackedFfindexSpan, QuartetCorpusLimits, SpanSlot, SpoolPrecomputedBiophys,
+    decode_unified_spool_record, decode_unified_spool_record_full,
+    decode_unified_spool_record_window, map_readonly_optional, trim_ffindex_record_bytes,
 };
 use super::{BorrowedHeaderView, has_ext_ci, parse_fasta_header_view};
 use core::num::NonZeroU16;
-use pvault_core::biophysics::{SeqBiophysOverflow, mw_seq_len_may_overflow};
+use pvault_core::biophysics::SeqBiophysOverflow;
 use pvault_core::types::{RawSeqBiophys, Residue, SequenceTermini, TaxId, VaultEntityKind};
 use pvault_storage::writer::{
     CuratedSignalPeptideMode, clamp_str_to_u16_char_boundary, resolve_member_sp_override,
@@ -397,16 +397,14 @@ fn select_full_chain_biophys(
     curated_sp_mode: CuratedSignalPeptideMode,
     accession: &str,
     description: &str,
-    spool_both_intact_biophys: Option<RawSeqBiophys>,
+    spool_precomputed: Option<SpoolPrecomputedBiophys>,
 ) -> (RawSeqBiophys, Option<SeqBiophysOverflow>) {
-    let seq_len_u16 = u16::try_from(full_seq.len()).unwrap_or(u16::MAX);
     if !curated_sp_mode.is_curated()
-        && let Some(pre) = spool_both_intact_biophys
-        && termini == SequenceTermini::BOTH_INTACT
-        && !pre.has_any_overflow_sentinel()
-        && !mw_seq_len_may_overflow(seq_len_u16)
+        && let Some(pre) = spool_precomputed
+        && pre.meta.is_overflow_clean()
+        && pre.meta.termini() == termini
     {
-        return (pre, None);
+        return (pre.biophys, None);
     }
     let sp_override = resolve_member_sp_override(curated_sp_mode, accession, description);
     RawSeqBiophys::from_polypeptide_with_sp_override_and_overflow(
@@ -713,14 +711,21 @@ impl BatchRecordSource<'_> {
                 &mut hdr.fallback_acc,
             )?;
             let seq = seq_out.as_slice();
-            let termini = resolve_quartet_termini(view.accession, view.description);
+            let termini = if decoded.biophys_meta.has_resolved_termini() {
+                decoded.biophys_meta.termini()
+            } else {
+                resolve_quartet_termini(view.accession, view.description)
+            };
             let (biophys, biophys_overflow) = select_full_chain_biophys(
                 seq,
                 termini,
                 curated_sp_mode,
                 view.accession,
                 view.description,
-                Some(decoded.full_biophys),
+                Some(SpoolPrecomputedBiophys {
+                    biophys: decoded.full_biophys,
+                    meta: decoded.biophys_meta,
+                }),
             );
             return Ok(Some(ResolvedCentroidRecord {
                 seq,
@@ -845,14 +850,21 @@ impl BatchRecordSource<'_> {
                 &mut hdr.header_bytes,
                 &mut hdr.fallback_acc,
             )?;
-            let termini = resolve_quartet_termini(view.accession, view.description);
+            let termini = if decoded.biophys_meta.has_resolved_termini() {
+                decoded.biophys_meta.termini()
+            } else {
+                resolve_quartet_termini(view.accession, view.description)
+            };
             let (biophys, biophys_overflow) = select_full_chain_biophys(
                 full_seq,
                 termini,
                 curated_sp_mode,
                 view.accession,
                 view.description,
-                Some(decoded.full_biophys),
+                Some(SpoolPrecomputedBiophys {
+                    biophys: decoded.full_biophys,
+                    meta: decoded.biophys_meta,
+                }),
             );
             return Ok(Some(ResolvedMemberRecord {
                 full_seq,

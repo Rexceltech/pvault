@@ -491,6 +491,8 @@ fn bench_biophysics(c: &mut Criterion) {
         b.iter(|| black_box(max_hydropathy_window_19(black_box(&fix.centroid_residues))));
     });
 
+    register_raw_seq_biophys_mixed_bench(&mut group);
+
     group.throughput(Throughput::Elements(1));
     group.bench_function("eval_terminal_biophysics_packed_nt24", |b| {
         let fix = core_fixtures();
@@ -561,6 +563,69 @@ fn bench_biophysics(c: &mut Criterion) {
     register_planar_member_benches(&mut group);
 
     group.finish();
+}
+
+fn register_raw_seq_biophys_mixed_bench(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+) {
+    // Mixed realistic 256-sequence corpus (~70% cytosolic globular, ~20% TM with primary +
+    // cooperative/interfacial W-Y helices, ~10% (Fragment) / SP-bearing) for RawSeqBiophys kernel profiling.
+    let mut rng = 0x51A7_9E37_79B9_7F4A_u64;
+    let canonical = &Residue::ALL[..20];
+    let tm_primary: Vec<Residue> = b"WWYLLVVAAFIILLVVAAYWW"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let tm_coop: Vec<Residue> = b"AAAAAAAAAAAAAAAAAAA"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let sp_leader: Vec<Residue> = b"MKKLLLLLLLLLLLLSSAQA"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let mixed_corpus: Vec<(Vec<Residue>, pvault_core::types::SequenceTermini)> = (0..256usize)
+        .map(|idx| {
+            let len = 180 + ((idx * 29) % 160);
+            let mut seq: Vec<Residue> = (0..len)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    canonical[(rng as usize) % 20]
+                })
+                .collect();
+            let kind = idx % 10;
+            if kind == 0 || kind == 1 {
+                seq[30..30 + tm_coop.len()].copy_from_slice(&tm_coop);
+                seq[90..90 + tm_primary.len()].copy_from_slice(&tm_primary);
+                (seq, pvault_core::types::SequenceTermini::BOTH_INTACT)
+            } else if kind == 2 {
+                seq[..sp_leader.len()].copy_from_slice(&sp_leader);
+                let term = if (idx / 10).is_multiple_of(2) {
+                    pvault_core::types::SequenceTermini::NONE
+                } else {
+                    pvault_core::types::SequenceTermini::BOTH_INTACT
+                };
+                (seq, term)
+            } else {
+                (seq, pvault_core::types::SequenceTermini::BOTH_INTACT)
+            }
+        })
+        .collect();
+    group.throughput(Throughput::Elements(mixed_corpus.len() as u64));
+    group.bench_function("raw_seq_biophys_mixed_256_seqs", |b| {
+        b.iter(|| {
+            let mut acc = 0u64;
+            for (seq, termini) in black_box(mixed_corpus.as_slice()) {
+                let bio = RawSeqBiophys::from_polypeptide(
+                    pvault_core::types::PolypeptideSlice::with_termini(seq, *termini),
+                );
+                acc = acc.wrapping_add(u64::from(bio.topology_q) + u64::from(bio.pi_q));
+            }
+            black_box(acc)
+        });
+    });
 }
 
 fn build_synthetic_zone_soa_buf(

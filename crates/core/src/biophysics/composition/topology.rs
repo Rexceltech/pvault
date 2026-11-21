@@ -12,10 +12,12 @@
 use super::super::{KYTE_DOOLITTLE_TENTHS_32, Residue};
 use super::terminal::{unpack_tail_w40, visit_packed_5bit_codes};
 use super::topology_luts::{
-    HESSA_C0, HESSA_COS_100, HESSA_DG_MCAL, HESSA_LEN_CORR_FLOOR_MCAL, HESSA_LEN_CORR_MCAL,
-    HESSA_MIN_DG_FLOOR_MCAL, HESSA_SIN_100, HESSA_TM_COOP_THRESHOLD_MCAL,
-    HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN, VON_HEIJNE_EUK_PSSM,
-    VON_HEIJNE_PRO_PSSM,
+    HESSA_C0, HESSA_COS_100, HESSA_DG_MCAL, HESSA_LEN_CORR_MCAL, HESSA_SIN_100,
+    HESSA_TM_COOP_THRESHOLD_MCAL, HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN,
+    VON_HEIJNE_EUK_PSSM, VON_HEIJNE_PRO_PSSM,
+};
+pub(in crate::biophysics) use super::topology_luts::{
+    HESSA_LEN_CORR_FLOOR_MCAL, HESSA_MIN_DG_FLOOR_MCAL,
 };
 use crate::packed::packed_5bit_byte_len;
 use crate::types::SequenceTermini;
@@ -191,33 +193,230 @@ impl ConstructTopologyMetrics {
 // Hessa et al. (2007) Nature 450:1026-1030 Delta-G_app Transmembrane Kernel
 // ---------------------------------------------------------------------------
 
-/// Evaluates exact Hessa et al. (2007) $\Delta G_{\text{app}}(s, L)$ in millicalories/mol for a
-/// 5-bit residue code window `codes[start..start + len]` (`len in 19..=23`).
+/// Power-of-two cumulative prefix-sum ring capacity (`32 > HESSA_TM_MAX_LEN = 23`) so every ring
+/// index compiles to bitwise `& 31` instead of non-power-of-two `% 24` integer divisions.
+const HESSA_RING_LEN: usize = 32;
+const HESSA_RING_MASK: usize = HESSA_RING_LEN - 1;
+/// Number of flanking helix residues excluded from the interior core lower-bound excess (`k in 5..(L - 5)`).
+const HESSA_CORE_FLANK: usize = 5;
+
+/// Linear shift (`300 mcal/aa`) applied to `HESSA_MIN_DG_FLOOR_MCAL` to flatten the length
+/// correction across `L in 19..=23` into a 34-mcal band (`5670..=5704`) for single-pass pre-gating.
+pub(in crate::biophysics) const HESSA_SHIFTED_FLOOR_STEP_MCAL: i32 = 300;
+
+/// Exact minimum shifted length offset $\min_{L \in 19..=23} (300 L + \text{HESSA\_LEN\_CORR\_FLOOR\_MCAL}[L - 19]) = 5670$.
+pub(in crate::biophysics) const HESSA_SHIFTED_FLOOR_OFFSET_MIN_MCAL: i32 = 5670;
+
+/// Shifted per-residue lower bound `HESSA_MIN_DG_FLOOR_MCAL[c] - 300` (`64 B`, 1 cache line)
+/// fused into `scan_composition_hydro_and_tm_gate` for zero-FN cytosolic TM pre-gating.
+pub(in crate::biophysics) const HESSA_SHIFTED_FLOOR_32: [i16; 32] = {
+    let mut table = [0i16; 32];
+    let mut c = 0usize;
+    while c < 32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "HESSA_MIN_DG_FLOOR_MCAL[c] in [-460, 688], shifted by -300 -> [-760, 388] fits in i16"
+        )]
+        {
+            table[c] = (HESSA_MIN_DG_FLOOR_MCAL[c] as i32 - HESSA_SHIFTED_FLOOR_STEP_MCAL) as i16;
+        }
+        c += 1;
+    }
+    table
+};
+
+/// Minimum non-negative interior-helix (`k in 5..(L - 5)`) excess free energy over
+/// `HESSA_MIN_DG_FLOOR_MCAL[c]` across all `L in 19..=23` (`64 B`, 1 cache line), raising random
+/// window lower bounds above `+2000 mcal` for single-pass cooperative pruning with zero FN.
+pub(in crate::biophysics) const HESSA_CORE_EXTRA_MCAL: [i16; 32] = {
+    let mut extra = [0i16; 32];
+    let mut c = 0usize;
+    while c < 32 {
+        let floor = HESSA_MIN_DG_FLOOR_MCAL[c] as i32;
+        let mut min_delta = i32::MAX;
+        let mut l_idx = 0usize;
+        while l_idx < 5 {
+            let len = HESSA_TM_MIN_LEN + l_idx;
+            let mut k = HESSA_CORE_FLANK;
+            while k < len - HESSA_CORE_FLANK {
+                let d = HESSA_DG_MCAL[l_idx][k][c] as i32 - floor;
+                if d < min_delta {
+                    min_delta = d;
+                }
+                k += 1;
+            }
+            l_idx += 1;
+        }
+        if min_delta < 0 {
+            min_delta = 0;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "min_delta in [0, 1500] fits strictly in i16"
+        )]
+        {
+            extra[c] = min_delta as i16;
+        }
+        c += 1;
+    }
+    extra
+};
+
+// Compile-time mathematical soundness proofs for all Hessa ring and lower-bound invariants.
+const _: () = {
+    const HESSA_LENS_I32: [i32; 5] = [19, 20, 21, 22, 23];
+    assert!(HESSA_RING_LEN.is_power_of_two() && HESSA_RING_LEN > HESSA_TM_MAX_LEN);
+    let mut l_idx = 0usize;
+    while l_idx < 5 {
+        let len = HESSA_TM_MIN_LEN + l_idx;
+        assert!(HESSA_LEN_CORR_FLOOR_MCAL[l_idx] <= HESSA_LEN_CORR_MCAL[l_idx]);
+        let shifted_offset = HESSA_SHIFTED_FLOOR_STEP_MCAL * HESSA_LENS_I32[l_idx]
+            + HESSA_LEN_CORR_FLOOR_MCAL[l_idx];
+        assert!(HESSA_SHIFTED_FLOOR_OFFSET_MIN_MCAL <= shifted_offset);
+        let mut c = 0usize;
+        while c < 32 {
+            assert!(HESSA_CORE_EXTRA_MCAL[c] >= 0);
+            let mut k = 0usize;
+            while k < len {
+                assert!(HESSA_MIN_DG_FLOOR_MCAL[c] <= HESSA_DG_MCAL[l_idx][k][c]);
+                if k >= HESSA_CORE_FLANK && k < len - HESSA_CORE_FLANK {
+                    assert!(
+                        (HESSA_MIN_DG_FLOOR_MCAL[c] as i32) + (HESSA_CORE_EXTRA_MCAL[c] as i32)
+                            <= (HESSA_DG_MCAL[l_idx][k][c] as i32)
+                    );
+                }
+                k += 1;
+            }
+            c += 1;
+        }
+        l_idx += 1;
+    }
+};
+
+/// Sound single-pass Hessa transmembrane feasibility gate returned by
+/// `scan_composition_hydro_and_tm_gate` (`size_of::<Option<HessaTmGate>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::biophysics) enum HessaTmGate {
+    /// Sequence was not ruled out by the shifted-floor lower bound; execute exact Hessa scan.
+    MayHaveTm = 1,
+    /// Mathematically proven to contain zero `19..=23`-aa windows with $\Delta G_{\text{app}} \le 0$.
+    ProvenAbsent = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<HessaTmGate>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<HessaTmGate>>() == 1);
+
+/// Zero-copy element adapter allowing Hessa kernels to scan `&[Residue]` and `&[u8]` directly
+/// under `unsafe_code = "deny"`.
+trait HessaSeqElem: Copy {
+    fn code_idx(self) -> usize;
+}
+
+impl HessaSeqElem for u8 {
+    #[inline]
+    fn code_idx(self) -> usize {
+        usize::from(self & 0x1F)
+    }
+}
+
+impl HessaSeqElem for Residue {
+    #[inline]
+    fn code_idx(self) -> usize {
+        self.as_usize() & 0x1F
+    }
+}
+
+/// Evaluates the non-negative Hessa hydrophobic-moment term
+/// `HESSA_C0 * sqrt(dg_sin^2 + dg_cos^2)` in millicalories/mol using hardware `sqrtsd`
+/// (`0` ULP delta vs `f32::hypot`, zero `libm` call).
 #[inline]
-#[must_use]
-pub(crate) fn hessa_window_dg_mcal(codes: &[u8], start: usize, len: usize) -> i32 {
-    debug_assert!((HESSA_TM_MIN_LEN..=HESSA_TM_MAX_LEN).contains(&len));
-    debug_assert!(start + len <= codes.len());
-    let l_idx = len - HESSA_TM_MIN_LEN;
-    let table = &HESSA_DG_MCAL[l_idx];
-    let win = &codes[start..start + len];
-    let mut dg_sum = 0i32;
+fn hessa_moment_mcal<T: HessaSeqElem>(win: &[T], table: &[[i16; 32]; 23]) -> i32 {
     let mut dg_sin = 0.0f32;
     let mut dg_cos = 0.0f32;
-    for (k, &code) in win.iter().enumerate() {
-        let m = table[k][usize::from(code & 0x1F)];
-        dg_sum += i32::from(m);
-        let mf = f32::from(m);
+    for (k, &elem) in win.iter().enumerate() {
+        let mf = f32::from(table[k][elem.code_idx()]);
         dg_sin += mf * HESSA_SIN_100[k];
         dg_cos += mf * HESSA_COS_100[k];
     }
-    let mu_mcal_f = HESSA_C0 * dg_sin.hypot(dg_cos);
+    let sin64 = f64::from(dg_sin);
+    let cos64 = f64::from(dg_cos);
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "mu_mcal_f is non-negative and bounded by ~15,000 mcal, well inside i32"
+        reason = "|dg_sin|, |dg_cos| <= 23 * 1849 = 42_527 so sqrt(sin^2 + cos^2) <= 60_143 fits in finite normal f32 with 0 ULP delta vs f32::hypot"
+    )]
+    let norm = (sin64 * sin64 + cos64 * cos64).sqrt() as f32;
+    let mu_mcal_f = HESSA_C0 * norm;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "mu_mcal_f is non-negative and bounded by ~16_266 mcal, well inside i32"
     )]
     let mu_mcal = mu_mcal_f.round() as i32;
-    dg_sum + mu_mcal + HESSA_LEN_CORR_MCAL[l_idx]
+    mu_mcal
+}
+
+#[inline]
+fn hessa_window_dg_mcal_generic<T: HessaSeqElem>(seq: &[T], start: usize, len: usize) -> i32 {
+    debug_assert!((HESSA_TM_MIN_LEN..=HESSA_TM_MAX_LEN).contains(&len));
+    debug_assert!(start + len <= seq.len());
+    let l_idx = len - HESSA_TM_MIN_LEN;
+    let table = &HESSA_DG_MCAL[l_idx];
+    let win = &seq[start..start + len];
+    let mut dg_sum = 0i32;
+    for (k, &elem) in win.iter().enumerate() {
+        dg_sum += i32::from(table[k][elem.code_idx()]);
+    }
+    dg_sum + hessa_moment_mcal(win, table) + HESSA_LEN_CORR_MCAL[l_idx]
+}
+
+/// Threshold-aware Hessa $\Delta G_{\text{app}}$ evaluator: checks the pure-integer base sum
+/// `dg_sum + HESSA_LEN_CORR_MCAL[l_idx]` first and bails immediately when `base_dg > max_dg_mcal`
+/// (sound because $\mu \ge 0$), returning `Some(dg)` iff exact `dg <= max_dg_mcal`.
+#[inline]
+fn hessa_window_dg_mcal_le_generic<T: HessaSeqElem>(
+    seq: &[T],
+    start: usize,
+    len: usize,
+    max_dg_mcal: i32,
+) -> Option<i32> {
+    debug_assert!((HESSA_TM_MIN_LEN..=HESSA_TM_MAX_LEN).contains(&len));
+    debug_assert!(start + len <= seq.len());
+    let l_idx = len - HESSA_TM_MIN_LEN;
+    let table = &HESSA_DG_MCAL[l_idx];
+    let win = &seq[start..start + len];
+    let mut dg_sum = 0i32;
+    for (k, &elem) in win.iter().enumerate() {
+        dg_sum += i32::from(table[k][elem.code_idx()]);
+    }
+    let base_dg = dg_sum + HESSA_LEN_CORR_MCAL[l_idx];
+    if base_dg > max_dg_mcal {
+        return None;
+    }
+    let total = base_dg + hessa_moment_mcal(win, table);
+    (total <= max_dg_mcal).then_some(total)
+}
+
+/// Evaluates exact Hessa et al. (2007) $\Delta G_{\text{app}}(s, L)$ in millicalories/mol for a
+/// 5-bit residue code window `codes[start..start + len]` (`len in 19..=23`).
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub(crate) fn hessa_window_dg_mcal(codes: &[u8], start: usize, len: usize) -> i32 {
+    hessa_window_dg_mcal_generic(codes, start, len)
+}
+
+/// Evaluates threshold-gated Hessa et al. (2007) $\Delta G_{\text{app}}(s, L) \le \text{max\_dg\_mcal}$
+/// on a 5-bit residue code window `codes[start..start + len]` (`len in 19..=23`).
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub(super) fn hessa_window_dg_mcal_le(
+    codes: &[u8],
+    start: usize,
+    len: usize,
+    max_dg_mcal: i32,
+) -> Option<i32> {
+    hessa_window_dg_mcal_le_generic(codes, start, len, max_dg_mcal)
 }
 
 /// Evaluates exact Hessa et al. (2007) $\Delta G_{\text{app}}$ in kcal/mol for an explicit
@@ -228,15 +427,11 @@ pub fn hessa_segment_dg_kcal(residues: &[Residue]) -> Option<f32> {
     if !(HESSA_TM_MIN_LEN..=HESSA_TM_MAX_LEN).contains(&len) {
         return None;
     }
-    let mut codes = [0u8; HESSA_TM_MAX_LEN];
-    for (slot, &r) in codes[..len].iter_mut().zip(residues.iter()) {
-        *slot = r.as_u8() & 0x1F;
-    }
     #[expect(
         clippy::cast_precision_loss,
         reason = "dg_mcal is in [-20_000, +60_000], completely exact in IEEE-754 f32"
     )]
-    let kcal = (hessa_window_dg_mcal(&codes[..len], 0, len) as f32) / 1000.0;
+    let kcal = (hessa_window_dg_mcal_generic(residues, 0, len) as f32) / 1000.0;
     Some(kcal)
 }
 
@@ -260,7 +455,58 @@ struct HessaTmCand {
 /// transparently spilling to a `Vec` only when a single contiguous hydrophobic island exceeds
 /// `64` passing starts (`MAX_SEQ_LEN = 65,535` safe with zero truncation).
 const INLINE_ISLAND_CAP: usize = 64;
-const HESSA_RING_LEN: usize = HESSA_TM_MAX_LEN + 1;
+const INLINE_PENDING_SPANS_CAP: usize = 16;
+
+struct PendingTmSpans {
+    inline: [HessaTmSpan; INLINE_PENDING_SPANS_CAP],
+    inline_len: usize,
+    spill: Vec<HessaTmSpan>,
+}
+
+impl PendingTmSpans {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            inline: [HessaTmSpan {
+                start_0based: 0,
+                len: 0,
+                dg_mcal: 0,
+            }; INLINE_PENDING_SPANS_CAP],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, span: HessaTmSpan) {
+        if self.spill.is_empty() && self.inline_len < INLINE_PENDING_SPANS_CAP {
+            self.inline[self.inline_len] = span;
+            self.inline_len += 1;
+        } else {
+            if self.spill.is_empty() {
+                self.spill.reserve(INLINE_PENDING_SPANS_CAP * 2);
+                self.spill
+                    .extend_from_slice(&self.inline[..self.inline_len]);
+                self.inline_len = 0;
+            }
+            self.spill.push(span);
+        }
+    }
+
+    #[inline]
+    fn drain_into<F: FnMut(HessaTmSpan)>(&mut self, on_span: &mut F) {
+        if self.spill.is_empty() {
+            for &sp in &self.inline[..self.inline_len] {
+                on_span(sp);
+            }
+            self.inline_len = 0;
+        } else {
+            for sp in self.spill.drain(..) {
+                on_span(sp);
+            }
+        }
+    }
+}
 
 struct HessaIslandBuf {
     inline: [HessaTmCand; INLINE_ISLAND_CAP],
@@ -441,87 +687,70 @@ fn flush_hessa_island<F: FnMut(HessaTmSpan)>(island: &[HessaTmCand], on_span: &m
     }
 }
 
-/// Checks whether `mature_codes` contains at least one primary Sec61-initiating transmembrane
-/// helix ($\Delta G_{\text{app}} \le \text{HESSA\_TM\_INIT\_THRESHOLD\_MCAL} = 0\text{ kcal/mol}$)
-/// using a 24-slot cumulative floor ring (`0` heap allocations, `0` false negatives).
-#[inline]
-fn has_primary_hessa_tm_helix(mature_codes: &[u8]) -> bool {
-    let m = mature_codes.len();
-    if m < HESSA_TM_MIN_LEN {
-        return false;
-    }
-    // 24-slot cumulative prefix sum of HESSA_MIN_DG_FLOOR_MCAL (covers L up to 23 cleanly).
-    let mut cum = [0i32; HESSA_RING_LEN];
-    let mut filled = 0usize;
-    let mut running = 0i32;
-
-    for s in 0..=(m - HESSA_TM_MIN_LEN) {
-        let max_l = HESSA_TM_MAX_LEN.min(m - s);
-        let need_end = s + max_l;
-        while filled < need_end {
-            running += i32::from(HESSA_MIN_DG_FLOOR_MCAL[usize::from(mature_codes[filled] & 0x1F)]);
-            filled += 1;
-            cum[filled % HESSA_RING_LEN] = running;
-        }
-        let base = cum[s % HESSA_RING_LEN];
-        for l in HESSA_TM_MIN_LEN..=max_l {
-            let lb = (cum[(s + l) % HESSA_RING_LEN] - base)
-                + HESSA_LEN_CORR_FLOOR_MCAL[l - HESSA_TM_MIN_LEN];
-            if lb <= HESSA_TM_INIT_THRESHOLD_MCAL
-                && hessa_window_dg_mcal(mature_codes, s, l) <= HESSA_TM_INIT_THRESHOLD_MCAL
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Single canonical Hessa et al. (2007) variable-length (`19..=23`) $\alpha$-TM span engine shared
-/// across `count_tm_helices_19*`, `eval_construct_topology_*`, and `append_tm_topology_spans`,
-/// guaranteeing 100% bit-exact count and span parity (`INV-BIOPHYS-PARITY`).
-pub(super) fn visit_hessa_tm_spans_codes<F: FnMut(HessaTmSpan)>(
-    mature_codes: &[u8],
+/// Single-pass canonical Hessa et al. (2007) variable-length (`19..=23`) $\alpha$-TM span engine
+/// shared across `count_tm_helices_19*`, `eval_construct_topology_*`, and `append_tm_topology_spans`,
+/// guaranteeing 100% bit-exact count and span parity (`INV-BIOPHYS-PARITY`, `INV-RM125-1..3`).
+fn visit_hessa_tm_spans_generic<T: HessaSeqElem, F: FnMut(HessaTmSpan)>(
+    mature: &[T],
     mut on_span: F,
 ) {
-    let m = mature_codes.len().min(usize::from(u16::MAX));
-    if m < HESSA_TM_MIN_LEN || !has_primary_hessa_tm_helix(&mature_codes[..m]) {
+    let m = mature.len().min(usize::from(u16::MAX));
+    if m < HESSA_TM_MIN_LEN {
         return;
     }
-    let mut cum = [0i32; HESSA_RING_LEN];
+    let slice = &mature[..m];
+    let mut cum_floor = [0i32; HESSA_RING_LEN];
+    let mut cum_core = [0i32; HESSA_RING_LEN];
     let mut filled = 0usize;
-    let mut running = 0i32;
+    let mut run_floor = 0i32;
+    let mut run_core = 0i32;
     let mut island = HessaIslandBuf::new();
     let mut island_max_end = 0usize;
+    let mut pending = PendingTmSpans::new();
+    let mut has_primary = false;
 
     for s in 0..=(m - HESSA_TM_MIN_LEN) {
         let max_l = HESSA_TM_MAX_LEN.min(m - s);
         let need_end = s + max_l;
         while filled < need_end {
-            running += i32::from(HESSA_MIN_DG_FLOOR_MCAL[usize::from(mature_codes[filled] & 0x1F)]);
+            let code = slice[filled].code_idx();
+            run_floor += i32::from(HESSA_MIN_DG_FLOOR_MCAL[code]);
+            run_core += i32::from(HESSA_CORE_EXTRA_MCAL[code]);
             filled += 1;
-            cum[filled % HESSA_RING_LEN] = running;
+            cum_floor[filled & HESSA_RING_MASK] = run_floor;
+            cum_core[filled & HESSA_RING_MASK] = run_core;
         }
-        let base = cum[s % HESSA_RING_LEN];
+        let base_floor = cum_floor[s & HESSA_RING_MASK];
+        let base_core = cum_core[(s + HESSA_CORE_FLANK) & HESSA_RING_MASK];
         let mut best_dg = HESSA_TM_COOP_THRESHOLD_MCAL + 1;
         let mut best_l = 0usize;
         for l in HESSA_TM_MIN_LEN..=max_l {
-            let lb = (cum[(s + l) % HESSA_RING_LEN] - base)
+            let end = s + l;
+            let lb = (cum_floor[end & HESSA_RING_MASK] - base_floor)
+                + (cum_core[(end - HESSA_CORE_FLANK) & HESSA_RING_MASK] - base_core)
                 + HESSA_LEN_CORR_FLOOR_MCAL[l - HESSA_TM_MIN_LEN];
-            if lb <= HESSA_TM_COOP_THRESHOLD_MCAL {
-                let dg = hessa_window_dg_mcal(&mature_codes[..m], s, l);
-                if dg <= HESSA_TM_COOP_THRESHOLD_MCAL && dg < best_dg {
-                    best_dg = dg;
-                    best_l = l;
-                }
+            let max_allowed = best_dg - 1;
+            if lb <= max_allowed
+                && let Some(dg) = hessa_window_dg_mcal_le_generic(slice, s, l, max_allowed)
+            {
+                best_dg = dg;
+                best_l = l;
             }
         }
         if best_l == 0 {
             continue;
         }
         if !island.is_empty() && s > island_max_end + 1 {
-            flush_hessa_island(island.as_slice(), &mut on_span);
+            if has_primary {
+                flush_hessa_island(island.as_slice(), &mut on_span);
+            } else {
+                flush_hessa_island(island.as_slice(), &mut |sp| pending.push(sp));
+            }
             island.clear();
+        }
+        if !has_primary && best_dg <= HESSA_TM_INIT_THRESHOLD_MCAL {
+            has_primary = true;
+            pending.drain_into(&mut on_span);
         }
         let end = s + best_l - 1;
         if island.is_empty() || end > island_max_end {
@@ -537,27 +766,20 @@ pub(super) fn visit_hessa_tm_spans_codes<F: FnMut(HessaTmSpan)>(
             dg_mcal: best_dg,
         });
     }
-    flush_hessa_island(island.as_slice(), &mut on_span);
+    if has_primary {
+        flush_hessa_island(island.as_slice(), &mut on_span);
+    }
 }
 
-/// Visits Hessa et al. (2007) $\alpha$-TM spans on an unpacked `Residue` mature slice using a
-/// stack buffer for all sequences `<= 1024` aa (`0` heap allocs on typical chains).
+/// Visits Hessa et al. (2007) $\alpha$-TM spans on a 5-bit residue code mature slice in a single pass.
+pub(super) fn visit_hessa_tm_spans_codes<F: FnMut(HessaTmSpan)>(mature_codes: &[u8], on_span: F) {
+    visit_hessa_tm_spans_generic(mature_codes, on_span);
+}
+
+/// Visits Hessa et al. (2007) $\alpha$-TM spans directly on an unpacked `&[Residue]` mature slice
+/// with zero intermediate copy buffers (`0` stack/heap code copies).
 pub(super) fn visit_hessa_tm_spans_residues<F: FnMut(HessaTmSpan)>(mature: &[Residue], on_span: F) {
-    const STACK_CODE_CAP: usize = 1024;
-    if mature.len() < HESSA_TM_MIN_LEN {
-        return;
-    }
-    if mature.len() <= STACK_CODE_CAP {
-        let mut buf = [0u8; STACK_CODE_CAP];
-        for (slot, &r) in buf[..mature.len()].iter_mut().zip(mature.iter()) {
-            *slot = r.as_u8() & 0x1F;
-        }
-        visit_hessa_tm_spans_codes(&buf[..mature.len()], on_span);
-    } else {
-        let mut buf = Vec::with_capacity(mature.len());
-        buf.extend(mature.iter().map(|r| r.as_u8() & 0x1F));
-        visit_hessa_tm_spans_codes(&buf, on_span);
-    }
+    visit_hessa_tm_spans_generic(mature, on_span);
 }
 
 // ---------------------------------------------------------------------------
@@ -640,7 +862,7 @@ fn is_hessa_type2_signal_anchor(codes: &[u8], h_start: usize, cleave_pos: usize)
         for l in [19usize, 21, 23] {
             if s + l <= lim
                 && s + l >= cleave_pos + 5
-                && hessa_window_dg_mcal(codes, s, l) <= SP_SIGNAL_ANCHOR_DG_MCAL
+                && hessa_window_dg_mcal_le_generic(codes, s, l, SP_SIGNAL_ANCHOR_DG_MCAL).is_some()
             {
                 return true;
             }
@@ -1699,6 +1921,19 @@ pub fn eval_construct_topology_residues_with_sp(
     slice: crate::types::PolypeptideSlice<'_>,
     sp_override: SignalPeptideOverride,
 ) -> ConstructTopologyMetrics {
+    eval_construct_topology_residues_with_sp_and_tm_hint(slice, sp_override, HessaTmGate::MayHaveTm)
+}
+
+/// Evaluates all four construct-topology properties on `slice`, skipping the Hessa TM traversal
+/// when `tm_gate == HessaTmGate::ProvenAbsent` (sound zero-FN lower bound from single-pass
+/// `scan_composition_hydro_and_tm_gate`, `INV-RM125-4`).
+#[inline]
+#[must_use]
+pub(in crate::biophysics) fn eval_construct_topology_residues_with_sp_and_tm_hint(
+    slice: crate::types::PolypeptideSlice<'_>,
+    sp_override: SignalPeptideOverride,
+    tm_gate: HessaTmGate,
+) -> ConstructTopologyMetrics {
     let residues = slice.residues();
     if residues.len() < HESSA_TM_MIN_LEN {
         return ConstructTopologyMetrics::default();
@@ -1706,7 +1941,10 @@ pub fn eval_construct_topology_residues_with_sp(
     let sp = resolve_signal_peptide_residues(slice, sp_override);
     let sp_end = usize::from(sp.cleavage_end).min(residues.len());
     let mature = &residues[sp_end..];
-    let tm_helices = count_tm_helices_19_from_slice(mature);
+    let tm_helices = match tm_gate {
+        HessaTmGate::ProvenAbsent => 0,
+        HessaTmGate::MayHaveTm => count_tm_helices_19_from_slice(mature),
+    };
     let coiled_coils = count_coiled_coils_28(residues);
     let longest_idr = longest_idr_seg20_from_slice(mature);
     ConstructTopologyMetrics {
