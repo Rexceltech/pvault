@@ -422,6 +422,20 @@ pub(crate) fn validate_holo_chain_cofactors(
     construct_residues: &[Residue],
     is_propagated_template: bool,
 ) -> ValidatedHoloCofactorResult {
+    validate_holo_chain_cofactors_filtered(
+        holo_ctx,
+        construct_residues,
+        is_propagated_template,
+        None,
+    )
+}
+
+fn validate_holo_chain_cofactors_filtered(
+    holo_ctx: &PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    is_propagated_template: bool,
+    allowed_codes: Option<&[CofactorCode]>,
+) -> ValidatedHoloCofactorResult {
     let mut out = ValidatedHoloCofactorResult {
         verified_cofactors: Vec::new(),
         cofactor_pocket_mask: vec![false; construct_residues.len()],
@@ -432,7 +446,11 @@ pub(crate) fn validate_holo_chain_cofactors(
         .bound_cofactors
         .iter()
         .copied()
-        .filter(|c| c.classify_cofactor().is_some() && !c.is_covalent_glycan_monosaccharide())
+        .filter(|c| {
+            c.classify_cofactor().is_some()
+                && !c.is_covalent_glycan_monosaccharide()
+                && allowed_codes.is_none_or(|allowed| allowed.contains(c))
+        })
         .collect();
     if bio_cofactors.is_empty() {
         return out;
@@ -483,9 +501,46 @@ pub(crate) fn validate_holo_chain_cofactors(
         .collect();
     let eval =
         evaluate_cofactors_against_clusters(&bio_cofactors, &profiles, is_propagated_template);
+    let mut validated_contact_positions_0b = collect_validated_pocket_and_metal_contacts(
+        &clusters,
+        &eval,
+        &proj,
+        is_propagated_template,
+        &mut out.cofactor_pocket_mask,
+    );
     out.verified_cofactors = eval.verified_cofactors;
 
-    let mut validated_contact_positions_0b: Vec<u16> = Vec::new();
+    // INV-D2-DISULFIDE-METAL-PRECEDENCE-1 + INV-3D-HOLO-COFACTOR-METAL-MASK-5:
+    // On propagated templates (`is_propagated_template == true`), derive metal-coordinated `Cys`
+    // positions strictly via `build_holo_cofactor_metal_masks` (preserving mixed-cofactor subcore
+    // isolation by retaining non-coordinating organic ligands from `template_bound_cofactors`)
+    // and exclude template `SG-SG` covalent disulfide cysteines.
+    if is_propagated_template && !validated_contact_positions_0b.is_empty() {
+        out.propagated_metal_cys_construct_indices = collect_propagated_metal_cys_indices(
+            &PropagatedMetalCysInputs {
+                atoms0,
+                template_slice,
+                gap_runs,
+                verified_cofactors: &out.verified_cofactors,
+                template_bound_cofactors: &holo_ctx.resolved_3d.bound_cofactors,
+                template_sg_disulfide_mask: &template_sg_disulfide_mask,
+                proj: &proj,
+                construct_residues,
+            },
+            &mut validated_contact_positions_0b,
+        );
+    }
+    out
+}
+
+fn collect_validated_pocket_and_metal_contacts(
+    clusters: &[Vec<usize>],
+    eval: &EvaluatedClusterFlags,
+    proj: &AtomConstructProjection,
+    is_propagated_template: bool,
+    cofactor_pocket_mask: &mut [bool],
+) -> Vec<u16> {
+    let mut validated_contact_positions_0b = Vec::new();
     for (cl, (&val, &is_metal_cl)) in clusters.iter().zip(
         eval.validated_cluster_flags
             .iter()
@@ -496,7 +551,7 @@ pub(crate) fn validate_holo_chain_cofactors(
         }
         for &a_idx in cl {
             if let Some(q_idx) = proj.atom_to_construct.get(a_idx).copied().flatten()
-                && let Some(slot) = out.cofactor_pocket_mask.get_mut(q_idx)
+                && let Some(slot) = cofactor_pocket_mask.get_mut(q_idx)
             {
                 *slot = true;
             }
@@ -508,26 +563,7 @@ pub(crate) fn validate_holo_chain_cofactors(
             }
         }
     }
-
-    // INV-D2-DISULFIDE-METAL-PRECEDENCE-1 + INV-3D-HOLO-COFACTOR-METAL-MASK-5:
-    // On propagated templates (`is_propagated_template == true`), derive metal-coordinated `Cys`
-    // positions strictly via `build_holo_cofactor_metal_masks` (preserving mixed-cofactor subcore
-    // isolation) and exclude template `SG-SG` covalent disulfide cysteines.
-    if is_propagated_template && !validated_contact_positions_0b.is_empty() {
-        out.propagated_metal_cys_construct_indices = collect_propagated_metal_cys_indices(
-            &PropagatedMetalCysInputs {
-                atoms0,
-                template_slice,
-                gap_runs,
-                verified_cofactors: &out.verified_cofactors,
-                template_sg_disulfide_mask: &template_sg_disulfide_mask,
-                proj: &proj,
-                construct_residues,
-            },
-            &mut validated_contact_positions_0b,
-        );
-    }
-    out
+    validated_contact_positions_0b
 }
 
 struct PropagatedMetalCysInputs<'a> {
@@ -535,6 +571,7 @@ struct PropagatedMetalCysInputs<'a> {
     template_slice: &'a [Residue],
     gap_runs: &'a [pvault_3d::PolymerGapRun],
     verified_cofactors: &'a [CofactorCode],
+    template_bound_cofactors: &'a [CofactorCode],
     template_sg_disulfide_mask: &'a [bool],
     proj: &'a AtomConstructProjection,
     construct_residues: &'a [Residue],
@@ -546,14 +583,22 @@ fn collect_propagated_metal_cys_indices(
 ) -> Vec<usize> {
     validated_contact_positions_0b.sort_unstable();
     validated_contact_positions_0b.dedup();
-    let metal_cofactors: Vec<CofactorCode> = inp
+    let mut mask_bound_cofactors: Vec<CofactorCode> = inp
         .verified_cofactors
         .iter()
         .copied()
         .filter(|c| c.is_structural_transition_metal() || c.is_polynuclear_fe_s_cluster())
         .collect();
-    if metal_cofactors.is_empty() {
+    if mask_bound_cofactors.is_empty() {
         return Vec::new();
+    }
+    // Preserve non-coordinating organic ligands from the template so `build_holo_cofactor_metal_masks`
+    // activates `INV-3D-HOLO-COFACTOR-METAL-MASK-5` mixed-cofactor subcore isolation (`6.80 A` / `8.20 A`)
+    // whenever the template's contact clusters can mix organic-pocket residues with metal ligands.
+    for &code in inp.template_bound_cofactors {
+        if !code.is_coordinating_metal_or_cluster() && !mask_bound_cofactors.contains(&code) {
+            mask_bound_cofactors.push(code);
+        }
     }
     let masks =
         pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
@@ -562,7 +607,7 @@ fn collect_propagated_metal_cys_indices(
             construct_atom_residues: None,
             unmapped_atom_exclude_mask: None,
             polymer_gap_runs: inp.gap_runs,
-            bound_cofactors: &metal_cofactors,
+            bound_cofactors: &mask_bound_cofactors,
             raw_cofactor_contacts_0based: validated_contact_positions_0b,
         });
     let mut indices = Vec::new();
@@ -695,7 +740,7 @@ pub(crate) fn accept_propagated_holo_candidate(
     is_primary_apo_exp: bool,
     seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
 ) -> Option<ValidatedHoloCofactorResult> {
-    let mut propagated = validate_holo_chain_cofactors(holo_ctx, construct_residues, true);
+    let propagated = validate_holo_chain_cofactors(holo_ctx, construct_residues, true);
     if propagated.verified_cofactors.is_empty() {
         return None;
     }
@@ -717,7 +762,15 @@ pub(crate) fn accept_propagated_holo_candidate(
     if replicated.is_empty() {
         return None;
     }
-    propagated.verified_cofactors = replicated;
+    if replicated.len() < propagated.verified_cofactors.len() {
+        let filtered = validate_holo_chain_cofactors_filtered(
+            holo_ctx,
+            construct_residues,
+            true,
+            Some(&replicated),
+        );
+        return (!filtered.verified_cofactors.is_empty()).then_some(filtered);
+    }
     Some(propagated)
 }
 

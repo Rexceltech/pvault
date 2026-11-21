@@ -601,3 +601,149 @@ fn d2_r1_classify_3d_fold_authority_detects_unannotated_extended_helix() {
         "Unannotated extended NMR-like helix must classify NonGlobularExtended for Web Cluster Workbench SERp parity"
     );
 }
+
+#[test]
+fn d2_r2_propagated_mixed_cofactor_preserves_subcore_isolation() {
+    // Mixed-cofactor template (ZN + NAD) sharing one 10.5 A contact cluster:
+    // - Tight Zn Cys4 subcore at indices 5, 7, 9, 11 (within 4.0 A of each other)
+    // - Intermediate NAD-pocket Gly bridge at index 15 (~7.0 A from Zn subcore)
+    // - Distant NAD-pocket Cys at index 20 (~13.0 A from Zn subcore, ~6.0 A from bridge 15)
+    // All 6 contacts link into ONE 10.5 A single-linkage cluster, so INV-3D-HOLO-COFACTOR-METAL-MASK-5
+    // must isolate the Zn subcore (indices 5,7,9,11) and exclude the distant NAD-pocket Cys (index 20)!
+    let mut seq_mix = vec![Residue::A; 45];
+    for &i in &[5usize, 7, 9, 11, 20] {
+        seq_mix[i] = Residue::C;
+    }
+    seq_mix[15] = Residue::G;
+    let atoms_mix: Vec<BackboneResidueAtoms> = (0..seq_mix.len())
+        .map(|i| {
+            let ca = match i {
+                5 => [1.5, 0.0, 0.0],
+                7 => [-1.5, 0.0, 0.0],
+                9 => [0.0, 1.5, 0.0],
+                11 => [0.0, -1.5, 0.0],
+                15 => [7.5, 0.0, 0.0],
+                20 => [13.5, 0.0, 0.0],
+                _ => {
+                    #[expect(clippy::cast_precision_loss, reason = "i < 45 fits exactly in f32")]
+                    let x = 50.0 + (i as f32) * 3.8;
+                    [x, 0.0, 0.0]
+                }
+            };
+            BackboneResidueAtoms {
+                n: [ca[0] - 0.5, ca[1], ca[2]],
+                ca,
+                c: [ca[0] + 0.5, ca[1], ca[2]],
+                o: [ca[0] + 0.5, ca[1] + 1.0, ca[2]],
+                cb: [ca[0], ca[1] + 0.6, ca[2]],
+            }
+        })
+        .collect();
+    let mut mix_ctx = build_synthetic_precomputed_3d(&seq_mix, atoms_mix, None);
+    mix_ctx.resolved_3d.structure_source = Some(StructureSource::WwPdb);
+    mix_ctx.resolved_3d.primary_accession = Some("1MIX_A".to_owned());
+    mix_ctx.resolved_3d.bound_cofactors = vec![
+        CofactorCode::from_ascii_const(b"ZN"),
+        CofactorCode::from_ascii_const(b"NAD"),
+    ];
+    mix_ctx.resolved_3d.cofactor_contact_positions = vec![5, 7, 9, 11, 15, 20];
+    let mix_res = validate_holo_chain_cofactors(&mix_ctx, &seq_mix, true);
+    assert!(
+        mix_res
+            .verified_cofactors
+            .contains(&CofactorCode::from_ascii_const(b"ZN")),
+        "Mixed ZN+NAD template must retain ZN: {:?}",
+        mix_res.verified_cofactors
+    );
+    assert!(
+        [5usize, 7, 9, 11]
+            .iter()
+            .all(|idx| mix_res.propagated_metal_cys_construct_indices.contains(idx)),
+        "Tight Zn subcore cysteines [5,7,9,11] must be flagged metal-coordinated: {:?}",
+        mix_res.propagated_metal_cys_construct_indices
+    );
+    assert!(
+        !mix_res
+            .propagated_metal_cys_construct_indices
+            .contains(&20usize),
+        "Distant NAD-pocket Cys20 (> 6.80 A from Zn subcore) must be excluded by mixed-cofactor subcore isolation: {:?}",
+        mix_res.propagated_metal_cys_construct_indices
+    );
+}
+
+#[test]
+fn d2_r2_replicated_metal_subset_recomputes_pocket_mask_and_metal_cys() {
+    // Cross-PDB metal subset replication ([CA] in 1AAA + [CA, ZN] disjoint clusters in 2BBB):
+    // Recomputing against replicated [CA] must keep CA pocket mask true, drop ZN pocket mask
+    // to false, and emit zero propagated_metal_cys_construct_indices!
+    let mut seq_sub = vec![Residue::A; 45];
+    seq_sub[10] = Residue::D;
+    seq_sub[12] = Residue::E;
+    seq_sub[14] = Residue::D;
+    seq_sub[25] = Residue::C;
+    seq_sub[27] = Residue::C;
+    seq_sub[29] = Residue::H;
+    seq_sub[31] = Residue::H;
+    let make_disjoint_ctx = |acc: &str, codes: &[CofactorCode], contacts: &[u16]| {
+        let atoms: Vec<BackboneResidueAtoms> = (0..seq_sub.len())
+            .map(|i| {
+                let ca = match i {
+                    10 => [1.5, 0.0, 0.0],
+                    12 => [-1.5, 0.0, 0.0],
+                    14 => [0.0, 1.5, 0.0],
+                    25 => [41.5, 0.0, 0.0],
+                    27 => [38.5, 0.0, 0.0],
+                    29 => [40.0, 1.5, 0.0],
+                    31 => [40.0, -1.5, 0.0],
+                    _ => {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "i < 45 fits exactly in f32"
+                        )]
+                        let x = 100.0 + (i as f32) * 3.8;
+                        [x, 0.0, 0.0]
+                    }
+                };
+                BackboneResidueAtoms {
+                    n: [ca[0] - 0.5, ca[1], ca[2]],
+                    ca,
+                    c: [ca[0] + 0.5, ca[1], ca[2]],
+                    o: [ca[0] + 0.5, ca[1] + 1.0, ca[2]],
+                    cb: [ca[0], ca[1] + 0.6, ca[2]],
+                }
+            })
+            .collect();
+        let mut ctx = build_synthetic_precomputed_3d(&seq_sub, atoms, None);
+        ctx.resolved_3d.structure_source = Some(StructureSource::WwPdb);
+        ctx.resolved_3d.primary_accession = Some(acc.to_owned());
+        ctx.resolved_3d.bound_cofactors = codes.to_vec();
+        ctx.resolved_3d.cofactor_contact_positions = contacts.to_vec();
+        ctx
+    };
+    let ca = CofactorCode::from_ascii_const(b"CA");
+    let zn = CofactorCode::from_ascii_const(b"ZN");
+    let mut seen = Vec::new();
+    let ctx1 = make_disjoint_ctx("1AAA_A", &[ca], &[10, 12, 14]);
+    assert!(accept_propagated_holo_candidate(&ctx1, &seq_sub, true, &mut seen).is_none());
+    let ctx2 = make_disjoint_ctx("2BBB_A", &[ca, zn], &[10, 12, 14, 25, 27, 29, 31]);
+    let accepted = accept_propagated_holo_candidate(&ctx2, &seq_sub, true, &mut seen)
+        .expect("CA replicated across 1AAA and 2BBB must be accepted");
+    assert_eq!(accepted.verified_cofactors, vec![ca]);
+    assert!(
+        accepted.propagated_metal_cys_construct_indices.is_empty(),
+        "Rejected unreplicated ZN cysteines must NOT leak into propagated_metal_cys_construct_indices: {:?}",
+        accepted.propagated_metal_cys_construct_indices
+    );
+    assert!(
+        [10usize, 12, 14]
+            .iter()
+            .all(|&idx| accepted.cofactor_pocket_mask[idx]),
+        "Replicated CA pocket residues must remain true in cofactor_pocket_mask"
+    );
+    assert!(
+        [25usize, 27, 29, 31]
+            .iter()
+            .all(|&idx| !accepted.cofactor_pocket_mask[idx]),
+        "Rejected unreplicated ZN pocket residues must be false in cofactor_pocket_mask"
+    );
+}
