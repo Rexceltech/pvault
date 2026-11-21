@@ -1,6 +1,11 @@
 //! Hoisted Cluster Epistasis Evaluation, Construct Batch Ranking, and Windowed In-Silico DMS.
 
 use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
+use super::indel_hmm::{
+    ColumnIndelProfile, IndelDefectKind, IndelRunSpan, ProjectedIndelDefect,
+    extract_projected_columns_and_insertions, hoist_column_indel_profiles, score_deletion_run,
+    score_internal_insertion,
+};
 use super::msa_mi::{
     SampledRowBitmask, compute_apc_marginals_and_coupled_pairs_from_bitmasks,
     pairwise_epistatic_log2_bits,
@@ -314,6 +319,7 @@ pub struct HoistedClusterEpistasisTable {
     /// (`effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF` = `64.0`, Hopf et al. 2017).
     pub effective_neff: f32,
     pub(super) col_residue_masks: Vec<[SampledRowBitmask; 21]>,
+    pub(super) col_indel_profile: Vec<ColumnIndelProfile>,
     pub dms_delta_e: Vec<[f32; 20]>,
     pub ultraconserved_flags: Vec<bool>,
     pub dominant_residues: Vec<Residue>,
@@ -344,6 +350,7 @@ pub(super) struct MutatedSitesScan {
     pub(super) delta_e_indep: f32,
     pub(super) ultraconserved_violations: u16,
     pub(super) worst_single: Option<ProjectedMutatedSite>,
+    pub(super) worst_indel: Option<ProjectedIndelDefect>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -379,14 +386,22 @@ impl HoistedClusterEpistasisTable {
         epistasis_report: ColumnEpistasisReport,
     ) -> Self {
         let cluster_id = epistasis_report.cluster_id;
+        let effective_neff = f32::from(sampled_rows);
+        let col_indel_profile = hoist_column_indel_profiles(
+            &centroid_residues,
+            &col_residue_masks,
+            sampled_rows,
+            effective_neff,
+        );
         let (col_apc_marginal, mean_apc_mi, apc_coupled_pairs) =
             compute_apc_marginals_and_coupled_pairs_from_bitmasks(&col_residue_masks);
         Self {
             cluster_id,
             centroid_residues,
             sampled_rows,
-            effective_neff: f32::from(sampled_rows),
+            effective_neff,
             col_residue_masks,
+            col_indel_profile,
             dms_delta_e,
             ultraconserved_flags,
             dominant_residues,
@@ -400,7 +415,8 @@ impl HoistedClusterEpistasisTable {
     }
 
     /// Sets the effective MSA depth (`effective_neff`, clamped to `>= 0.0` when finite, else `0.0`)
-    /// governing the `EVmutation` pairwise depth gate (`effective_neff >= 64.0`).
+    /// governing the `EVmutation` pairwise depth gate (`effective_neff >= 64.0`) and recomputing
+    /// `col_indel_profile` (`INV-EPISTASIS-HMM-INDEL-1`).
     #[must_use]
     pub fn with_effective_neff(mut self, effective_neff: f32) -> Self {
         self.effective_neff = if effective_neff.is_finite() && effective_neff >= 0.0 {
@@ -408,7 +424,21 @@ impl HoistedClusterEpistasisTable {
         } else {
             0.0
         };
+        self.col_indel_profile = hoist_column_indel_profiles(
+            &self.centroid_residues,
+            &self.col_residue_masks,
+            self.sampled_rows,
+            self.effective_neff,
+        );
         self
+    }
+
+    /// Returns the per-column Durbin et al. (1998) profile-HMM occupancy, transition, and
+    /// relative-entropy lookup table (`INV-EPISTASIS-HMM-INDEL-1`).
+    #[inline]
+    #[must_use]
+    pub fn column_indel_profiles(&self) -> &[ColumnIndelProfile] {
+        &self.col_indel_profile
     }
 
     /// Attaches an optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, upgrading
@@ -526,11 +556,19 @@ impl HoistedClusterEpistasisTable {
         &self,
         construct_at_col: &[Option<Residue>],
     ) -> ConstructFitnessSummary {
+        self.evaluate_preprojected_construct_with_insertions(construct_at_col, &[])
+    }
+
+    fn evaluate_preprojected_construct_with_insertions(
+        &self,
+        construct_at_col: &[Option<Residue>],
+        insertions: &[IndelRunSpan],
+    ) -> ConstructFitnessSummary {
         let c_len = self.centroid_residues.len();
         if c_len == 0 || construct_at_col.len() != c_len || self.dms_delta_e.len() != c_len {
             return ConstructFitnessSummary::default();
         }
-        let scan = self.collect_mutated_sites(construct_at_col);
+        let scan = self.collect_mutated_sites_with_insertions(construct_at_col, insertions);
         self.finalize_construct_fitness_summary(&scan)
     }
 
@@ -545,7 +583,7 @@ impl HoistedClusterEpistasisTable {
                 .round()
                 / 10.0
         };
-        if scan.total_mutated_positions == 0 {
+        if scan.total_mutated_positions == 0 && scan.delta_e_indep == 0.0 {
             return ConstructFitnessSummary {
                 reference_pct_id,
                 ..ConstructFitnessSummary::default()
@@ -564,9 +602,9 @@ impl HoistedClusterEpistasisTable {
         }
     }
 
-    /// Hoists a wild-type construct's `FrameProjection` and background pairwise epistatic sums once
-    /// so thousands of DMS single/multi-mutant variants can be scored relative to WT in $O(d^2)$
-    /// (`O(1)` for single mutants) instead of $O(M \cdot (L^2 + K^2))$.
+    /// Hoists a wild-type construct's `FrameProjection`, internal insertions, and background pairwise
+    /// epistatic sums once so thousands of DMS single/multi-mutant variants can be scored relative to
+    /// WT in $O(d^2)$ (`O(1)` for single mutants) instead of $O(M \cdot (L^2 + K^2))$.
     #[must_use]
     pub fn prepare_wt_epistasis_context(
         &self,
@@ -581,6 +619,7 @@ impl HoistedClusterEpistasisTable {
             FrameProjection::<Construct, CentroidCol>::build(wt_residues, &self.centroid_residues);
         let mut wt_at_col = vec![None; c_len];
         let mut construct_to_col = vec![None; wt_len];
+        let mut wt_insertions = Vec::new();
         if proj.is_one_to_one() {
             let n = wt_len.min(c_len);
             for (idx, &res) in wt_residues.iter().enumerate().take(n) {
@@ -588,19 +627,19 @@ impl HoistedClusterEpistasisTable {
                 construct_to_col[idx] = Some(idx);
             }
         } else {
-            for (c_idx, slot) in wt_at_col.iter_mut().enumerate() {
-                if let Some(q_pos) = proj.project_back_raw_0based(c_idx) {
-                    let q_idx = q_pos.as_usize();
-                    if let Some(&res) = wt_residues.get(q_idx) {
-                        *slot = Some(res);
-                        if let Some(m) = construct_to_col.get_mut(q_idx) {
-                            *m = Some(c_idx);
-                        }
-                    }
+            let (projected_cols, projected_ins) =
+                extract_projected_columns_and_insertions(&proj, wt_residues, c_len);
+            wt_at_col = projected_cols;
+            wt_insertions = projected_ins;
+            for c_idx in 0..c_len {
+                if let Some(q_pos) = proj.project_back_raw_0based(c_idx)
+                    && let Some(m) = construct_to_col.get_mut(q_pos.as_usize())
+                {
+                    *m = Some(c_idx);
                 }
             }
         }
-        let wt_scan = self.collect_mutated_sites(&wt_at_col);
+        let wt_scan = self.collect_mutated_sites_with_insertions(&wt_at_col, &wt_insertions);
         let wt_summary = self.finalize_construct_fitness_summary(&wt_scan);
         let wt_differing_count = usize::from(wt_scan.total_mutated_positions);
         let bg_epistasis = if wt_differing_count < MAX_CONSTRUCT_MUTATED_SITES {
@@ -640,6 +679,7 @@ impl HoistedClusterEpistasisTable {
         };
         HoistedWtEpistasisContext {
             wt_at_col,
+            wt_insertions,
             construct_to_col,
             wt_summary,
             wt_differing_count,
@@ -747,7 +787,8 @@ impl HoistedClusterEpistasisTable {
             let (delta_e_epistatic, worst_pair) =
                 self.compute_epistatic_sum_and_worst_defect(&scan.sites);
             let composite_score = scan.delta_e_indep + delta_e_epistatic;
-            let top_defect = format_top_defect(&scan.sites, scan.worst_single, worst_pair);
+            let top_defect =
+                format_top_defect(&scan.sites, scan.worst_single, worst_pair, scan.worst_indel);
 
             entries.push(ConstructBatchRankEntry {
                 rank: 0,
@@ -909,6 +950,7 @@ impl HoistedClusterEpistasisTable {
                 delta_e_indep: 0.0,
                 ultraconserved_violations: 0,
                 worst_single: None,
+                worst_indel: None,
             };
         }
         if proj.is_one_to_one() {
@@ -973,24 +1015,32 @@ impl HoistedClusterEpistasisTable {
                 delta_e_indep,
                 ultraconserved_violations,
                 worst_single,
+                worst_indel: None,
             }
         } else {
             let c_len = self.centroid_residues.len();
-            let mut construct_at_col: Vec<Option<Residue>> = vec![None; c_len];
-            for (c_idx, slot) in construct_at_col.iter_mut().enumerate() {
-                *slot = proj
-                    .project_back_raw_0based(c_idx)
-                    .and_then(|c_pos| construct_residues.get(c_pos.as_usize()).copied());
-            }
-            self.collect_mutated_sites(&construct_at_col)
+            let (construct_at_col, insertions) =
+                extract_projected_columns_and_insertions(&proj, construct_residues, c_len);
+            self.collect_mutated_sites_with_insertions(&construct_at_col, &insertions)
         }
     }
 
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "Sampled row counts <= 1024 fit exactly in f32 mantissa"
-    )]
-    fn collect_mutated_sites(&self, construct_at_col: &[Option<Residue>]) -> MutatedSitesScan {
+    fn collect_mutated_sites_with_insertions(
+        &self,
+        construct_at_col: &[Option<Residue>],
+        insertions: &[IndelRunSpan],
+    ) -> MutatedSitesScan {
+        let mut scan = self.collect_aligned_substitutions(construct_at_col);
+        self.accumulate_deletion_runs(construct_at_col, &mut scan);
+        self.accumulate_internal_insertions(insertions, &mut scan);
+        rank_and_cap_mutated_sites(&mut scan.sites);
+        scan
+    }
+
+    fn collect_aligned_substitutions(
+        &self,
+        construct_at_col: &[Option<Residue>],
+    ) -> MutatedSitesScan {
         let mut sites = Vec::new();
         let mut total_mutated_positions = 0u16;
         let mut aligned_positions = 0u16;
@@ -998,8 +1048,6 @@ impl HoistedClusterEpistasisTable {
         let mut delta_e_indep = 0.0f32;
         let mut ultraconserved_violations = 0u16;
         let mut worst_single: Option<ProjectedMutatedSite> = None;
-        let first_aligned_col = construct_at_col.iter().position(Option::is_some);
-        let last_aligned_col = construct_at_col.iter().rposition(Option::is_some);
 
         for (col_idx, (&wt_aa, maybe_mut)) in self
             .centroid_residues
@@ -1007,70 +1055,46 @@ impl HoistedClusterEpistasisTable {
             .zip(construct_at_col.iter())
             .enumerate()
         {
-            if let Some(mut_aa) = *maybe_mut {
-                aligned_positions = aligned_positions.saturating_add(1);
-                if mut_aa == wt_aa {
-                    exact_matches = exact_matches.saturating_add(1);
-                } else {
-                    total_mutated_positions = total_mutated_positions.saturating_add(1);
-                    let mut_idx = mut_aa.as_usize().min(19);
-                    let site_delta = self.dms_delta_e[col_idx][mut_idx];
-                    delta_e_indep += site_delta;
+            let Some(mut_aa) = *maybe_mut else {
+                continue;
+            };
+            aligned_positions = aligned_positions.saturating_add(1);
+            if mut_aa == wt_aa {
+                exact_matches = exact_matches.saturating_add(1);
+                continue;
+            }
+            total_mutated_positions = total_mutated_positions.saturating_add(1);
+            let mut_idx = mut_aa.as_usize().min(19);
+            let site_delta = self.dms_delta_e[col_idx][mut_idx];
+            delta_e_indep += site_delta;
 
-                    if self
-                        .ultraconserved_flags
+            if self
+                .ultraconserved_flags
+                .get(col_idx)
+                .copied()
+                .unwrap_or(false)
+                && mut_aa
+                    != self
+                        .dominant_residues
                         .get(col_idx)
                         .copied()
-                        .unwrap_or(false)
-                        && mut_aa
-                            != self
-                                .dominant_residues
-                                .get(col_idx)
-                                .copied()
-                                .unwrap_or(wt_aa)
-                    {
-                        ultraconserved_violations = ultraconserved_violations.saturating_add(1);
-                    }
-
-                    let candidate_site = ProjectedMutatedSite {
-                        col_idx,
-                        wt_aa,
-                        mut_aa,
-                        indep_delta_e: site_delta,
-                    };
-                    if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
-                        worst_single = Some(candidate_site);
-                    }
-                    sites.push(candidate_site);
-                }
-            } else if first_aligned_col
-                .zip(last_aligned_col)
-                .is_some_and(|(first, last)| col_idx > first && col_idx < last)
+                        .unwrap_or(wt_aa)
             {
-                total_mutated_positions = total_mutated_positions.saturating_add(1);
-                let occ = if self.sampled_rows > 0 {
-                    let non_gap = self
-                        .col_residue_masks
-                        .get(col_idx)
-                        .map_or(0, |m| m[NON_GAP_BITMASK_SLOT].popcnt());
-                    ((non_gap as f32) / f32::from(self.sampled_rows)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let del_penalty = (((1.0 - occ) + 0.05) / (occ + 0.05)).log2();
-                delta_e_indep += del_penalty;
-                if self
-                    .ultraconserved_flags
-                    .get(col_idx)
-                    .copied()
-                    .unwrap_or(false)
-                {
-                    ultraconserved_violations = ultraconserved_violations.saturating_add(1);
-                }
+                ultraconserved_violations = ultraconserved_violations.saturating_add(1);
             }
+
+            let candidate_site = ProjectedMutatedSite {
+                col_idx,
+                wt_aa,
+                mut_aa,
+                indep_delta_e: site_delta,
+            };
+            if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
+                worst_single = Some(candidate_site);
+            }
+            sites.push(candidate_site);
         }
 
-        rank_and_cap_mutated_sites(&mut sites);
         MutatedSitesScan {
             sites,
             total_mutated_positions,
@@ -1079,6 +1103,106 @@ impl HoistedClusterEpistasisTable {
             delta_e_indep,
             ultraconserved_violations,
             worst_single,
+            worst_indel: None,
+        }
+    }
+
+    fn accumulate_deletion_runs(
+        &self,
+        construct_at_col: &[Option<Residue>],
+        scan: &mut MutatedSitesScan,
+    ) {
+        let c_len = self
+            .centroid_residues
+            .len()
+            .min(construct_at_col.len())
+            .min(self.col_indel_profile.len());
+        if c_len == 0 {
+            return;
+        }
+        let first_aligned_col = construct_at_col[..c_len].iter().position(Option::is_some);
+        let last_aligned_col = construct_at_col[..c_len].iter().rposition(Option::is_some);
+
+        let mut col = 0usize;
+        while col < c_len {
+            if construct_at_col[col].is_some() {
+                col += 1;
+                continue;
+            }
+            let run_start = col;
+            while col < c_len && construct_at_col[col].is_none() {
+                col += 1;
+            }
+            let run_end = col - 1;
+            let penalty = score_deletion_run(&self.col_indel_profile, run_start, run_end);
+            scan.delta_e_indep += penalty;
+
+            if let Some((first, last)) = first_aligned_col.zip(last_aligned_col)
+                && run_start > first
+                && run_end < last
+            {
+                let run_len = u16::try_from(run_end - run_start + 1).unwrap_or(u16::MAX);
+                scan.total_mutated_positions = scan.total_mutated_positions.saturating_add(run_len);
+                for del_col in run_start..=run_end {
+                    if self
+                        .ultraconserved_flags
+                        .get(del_col)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        scan.ultraconserved_violations =
+                            scan.ultraconserved_violations.saturating_add(1);
+                    }
+                }
+            }
+
+            let candidate = ProjectedIndelDefect {
+                kind: IndelDefectKind::Deletion {
+                    start_col_1based: u16::try_from(run_start + 1).unwrap_or(u16::MAX),
+                    end_col_1based: u16::try_from(run_end + 1).unwrap_or(u16::MAX),
+                },
+                penalty_bits: penalty,
+            };
+            if scan
+                .worst_indel
+                .is_none_or(|w| candidate.penalty_bits < w.penalty_bits)
+            {
+                scan.worst_indel = Some(candidate);
+            }
+        }
+    }
+
+    fn accumulate_internal_insertions(
+        &self,
+        insertions: &[IndelRunSpan],
+        scan: &mut MutatedSitesScan,
+    ) {
+        for &span in insertions {
+            let penalty = score_internal_insertion(
+                &self.col_indel_profile,
+                &self.col_residue_masks,
+                self.sampled_rows,
+                self.effective_neff,
+                span,
+            );
+            scan.delta_e_indep += penalty;
+            scan.total_mutated_positions = scan
+                .total_mutated_positions
+                .saturating_add(span.inserted_len);
+
+            let candidate = ProjectedIndelDefect {
+                kind: IndelDefectKind::Insertion {
+                    after_col_1based: u16::try_from(span.left_col + 1).unwrap_or(u16::MAX),
+                    inserted_len: span.inserted_len,
+                },
+                penalty_bits: penalty,
+            };
+            if scan
+                .worst_indel
+                .is_none_or(|w| candidate.penalty_bits < w.penalty_bits)
+            {
+                scan.worst_indel = Some(candidate);
+            }
         }
     }
 
@@ -1617,6 +1741,7 @@ pub struct WtDeltaFitness {
 #[derive(Clone, Debug)]
 pub struct HoistedWtEpistasisContext {
     wt_at_col: Vec<Option<Residue>>,
+    wt_insertions: Vec<IndelRunSpan>,
     construct_to_col: Vec<Option<usize>>,
     wt_summary: ConstructFitnessSummary,
     wt_differing_count: usize,
@@ -1627,6 +1752,7 @@ impl HoistedWtEpistasisContext {
     fn empty(wt_len: usize, c_len: usize) -> Self {
         Self {
             wt_at_col: vec![None; c_len],
+            wt_insertions: Vec::new(),
             construct_to_col: vec![None; wt_len],
             wt_summary: ConstructFitnessSummary::default(),
             wt_differing_count: 0,
@@ -1695,7 +1821,8 @@ impl HoistedWtEpistasisContext {
                 *slot = Some(mut_aa);
             }
         }
-        let var_summary = table.evaluate_preprojected_construct(&variant_cols);
+        let var_summary = table
+            .evaluate_preprojected_construct_with_insertions(&variant_cols, &self.wt_insertions);
         let delta_e_indep = var_summary.delta_e_indep - self.wt_summary.delta_e_indep;
         let delta_e_epistatic = var_summary.delta_e_epistatic - self.wt_summary.delta_e_epistatic;
         WtDeltaFitness {

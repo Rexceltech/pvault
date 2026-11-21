@@ -86,6 +86,23 @@ fn p53_fixture() -> &'static P53Fixture {
     })
 }
 
+struct BenchP3dIndex<'a>(&'a [pvault_core::types::RawP3dChainEntry]);
+
+impl pvault_storage::syncmer_index::SyncmerClusterIndex for BenchP3dIndex<'_> {
+    fn num_clusters(&self) -> usize {
+        self.0.len()
+    }
+
+    fn cluster_centroid_len(&self, cid: pvault_core::types::ClusterId) -> Option<u16> {
+        self.0.get(cid.get() as usize).map(|e| e.span_len)
+    }
+
+    fn cluster_seq_id_range(&self, cid: pvault_core::types::ClusterId) -> core::ops::Range<u32> {
+        let id = cid.get();
+        id..id.saturating_add(1)
+    }
+}
+
 fn bench_p3d_swissprot(c: &mut Criterion) {
     if !common::swissprot_p3d_path().exists() {
         return;
@@ -283,6 +300,45 @@ fn bench_p3d_swissprot(c: &mut Criterion) {
             black_box(resolved.states_3di.len())
         });
     });
+
+    {
+        let p3d_arc = common::swissprot_p3d_reader();
+        let fx = p53_fixture();
+        if p3d_arc.syncmer_3di_index().is_some() {
+            let p53_3di = p3d_arc
+                .unpack_chain_3di(fx.cid)
+                .expect("unpack p53 states_3di");
+            let helical_3di = vec![pvault_core::types::State3Di::S18; 300];
+            c.bench_function("p3d_structures_syncmer_3di_stage0_globular_p53", |b| {
+                let view = p3d_arc.index_view();
+                let syncmer = p3d_arc.syncmer_3di_index().expect("syncmer_3di_index");
+                let idx = BenchP3dIndex(view.chains());
+                b.iter(|| {
+                    let spec = pvault_storage::syncmer_index::State3DiSyncmerQuerySpec::new(
+                        black_box(&p53_3di),
+                    );
+                    let hits = pvault_storage::syncmer_index::query_syncmer_3di_expanded_shortlist(
+                        syncmer, &spec, &idx, None,
+                    );
+                    black_box(hits.as_ref().map_or(0, Vec::len))
+                });
+            });
+            c.bench_function("p3d_structures_syncmer_3di_stage0_helical_low_comp", |b| {
+                let view = p3d_arc.index_view();
+                let syncmer = p3d_arc.syncmer_3di_index().expect("syncmer_3di_index");
+                let idx = BenchP3dIndex(view.chains());
+                b.iter(|| {
+                    let spec = pvault_storage::syncmer_index::State3DiSyncmerQuerySpec::new(
+                        black_box(&helical_3di),
+                    );
+                    let hits = pvault_storage::syncmer_index::query_syncmer_3di_expanded_shortlist(
+                        syncmer, &spec, &idx, None,
+                    );
+                    black_box(hits.as_ref().map_or(0, Vec::len))
+                });
+            });
+        }
+    }
 
     if common::pfam_seed_vault_path().exists() {
         c.bench_function("p3d_swissprot_export_pdb_domain_with_provenance", |b| {

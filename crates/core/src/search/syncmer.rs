@@ -744,6 +744,372 @@ pub fn expand_pssm_open_syncmers(
     }
 }
 
+// ============================================================================
+// State3Di Matrix-Guided Similar-kmer Open Syncmer Expansion
+// (`INV-3DI-SEED-EXPANSION-ENTROPY-1` & `INV-3DI-SEED-EXPANSION-BUDGET-2`)
+// ============================================================================
+
+/// Hard upper bound on added neighbor budget ceiling for 3Di matrix seed expansion.
+pub const MAX_3DI_EXPANDED_SYNCMER_BUCKETS: usize = 1_024;
+
+/// Default soft target for total 3Di Stage-0 syncmer buckets (`Exact` seeds are never truncated).
+pub const DEFAULT_3DI_MAX_TOTAL_BUCKETS: usize = 512;
+
+/// Default maximum matrix-guided neighbor open syncmers retained per 7-residue 3Di window.
+pub const DEFAULT_3DI_MAX_NEIGHBORS_PER_WINDOW: usize = 12;
+
+/// Compile-time $21 \times 8$ lookup table (`168 B` in `.rodata`) mapping each query `State3Di` token
+/// (`0..20`, plus `Unknown = 20`) to its maximum `FOLDSEEK_3DI_SCORES` log-odds score across all
+/// canonical member states (`0..20`, excluding `Unknown`) of each `Structural3DiGroup` (`0..8`).
+pub const STATE3DI_TO_GROUP_MAX_SCORE: [[i8; Structural3DiGroup::COUNT]; 21] = {
+    let mut table = [[i8::MIN; Structural3DiGroup::COUNT]; 21];
+    let mut s = 0usize;
+    while s < 20 {
+        let mut t = 0usize;
+        while t < 20 {
+            let grp = Structural3DiGroup::from_state3di(State3Di::ALL[t]) as usize;
+            let sc = crate::blosum::FOLDSEEK_3DI_SCORES[s][t];
+            if sc > table[s][grp] {
+                table[s][grp] = sc;
+            }
+            t += 1;
+        }
+        s += 1;
+    }
+    let mut g = 0usize;
+    while g < Structural3DiGroup::COUNT {
+        table[20][g] = 0;
+        g += 1;
+    }
+    table
+};
+
+/// Seed provenance and relative IDF quarter-scale weight (`2/4`, `3/4`, `4/4`) for Stage-0
+/// scored syncmer shortlisting (`1 byte`, niche-optimized, `INV-3DI-SEED-EXPANSION-ENTROPY-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SyncmerSeedKind {
+    /// Moderate-similarity matrix neighbor ($T_{\text{seed}} \le S(W, W') < T_{\text{strong}}$): `2/4` IDF weight.
+    NeighborModerate = 2,
+    /// High-similarity matrix neighbor ($S(W, W') \ge T_{\text{strong}}$): `3/4` IDF weight.
+    NeighborStrong = 3,
+    /// Exact query open syncmer: `4/4` full IDF weight, exempt from neighbor posting-list frequency guard.
+    Exact = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<SyncmerSeedKind>>() == 1);
+
+impl SyncmerSeedKind {
+    /// Returns `true` iff this bucket came from an exact query open syncmer.
+    #[inline]
+    #[must_use]
+    pub const fn is_exact(self) -> bool {
+        matches!(self, Self::Exact)
+    }
+
+    /// Returns the numerator (`2`, `3`, or `4`) for quarter-scaling `SyncmerHitWeight`.
+    #[inline]
+    #[must_use]
+    pub const fn quarter_scale(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Deduplicated Stage-0 query syncmer bucket paired with its [`SyncmerSeedKind`] provenance (`8 B`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ScoredSyncmerBucket {
+    pub bucket: SyncmerBucketId,
+    pub seed_kind: SyncmerSeedKind,
+}
+
+/// Cohesive configuration for Foldseek/MMseqs2 matrix-guided 3Di Open Syncmer neighbor expansion
+/// (`INV-3DI-SEED-EXPANSION-ENTROPY-1`, `INV-3DI-SEED-EXPANSION-BUDGET-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct State3DiNeighborExpansionConfig {
+    /// Minimum 7-mer substitution sum $S(W, W') \ge T_{\text{seed}}$ (half-bit units) to emit a neighbor.
+    pub min_kmer_score: i16,
+    /// Score threshold $T_{\text{strong}}$ separating `NeighborStrong` from `NeighborModerate`.
+    pub strong_kmer_score: i16,
+    /// Minimum single-position cross-group score `M_grp[s][g']` allowing a substitution.
+    pub min_pos_sub_score: i8,
+    /// Minimum distinct `Structural3DiGroup`s required in a 7-mer (both query window and emitted neighbor).
+    pub min_distinct_groups: u8,
+    /// Maximum count of any single `Structural3DiGroup` permitted in a 7-mer (both query and neighbor).
+    pub max_dominant_group_count: u8,
+    /// Per-7-mer fan-out cap (clamped `<= 16`).
+    pub max_neighbors_per_window: usize,
+    /// Soft total bucket target governing `neighbor_budget = max_total_buckets.saturating_sub(exact.len())`
+    /// (`Exact` seeds are never truncated; clamped `<= MAX_3DI_EXPANDED_SYNCMER_BUCKETS`).
+    pub max_total_buckets: usize,
+}
+
+impl Default for State3DiNeighborExpansionConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            min_kmer_score: 38,
+            strong_kmer_score: 44,
+            min_pos_sub_score: -1,
+            min_distinct_groups: 3,
+            max_dominant_group_count: 4,
+            max_neighbors_per_window: DEFAULT_3DI_MAX_NEIGHBORS_PER_WINDOW,
+            max_total_buckets: DEFAULT_3DI_MAX_TOTAL_BUCKETS,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct Alt3DiGroupMutation {
+    pos: u8,
+    grp: u8,
+    delta: i16,
+}
+
+#[inline]
+fn window_passes_3di_complexity(
+    grps: [u8; 7],
+    min_distinct_groups: u8,
+    max_dominant_group_count: u8,
+) -> bool {
+    let mut counts = [0u8; Structural3DiGroup::COUNT];
+    let mut mask = 0u8;
+    let mut max_cnt = 0u8;
+    for g in grps {
+        let idx = usize::from(g & 7);
+        counts[idx] += 1;
+        mask |= 1u8 << (g & 7);
+        if counts[idx] > max_cnt {
+            max_cnt = counts[idx];
+        }
+    }
+    let distinct = u8::try_from(mask.count_ones()).unwrap_or(8);
+    distinct >= min_distinct_groups && max_cnt <= max_dominant_group_count
+}
+
+fn collect_window_3di_alt_mutations(
+    window: &[State3Di],
+    base_grps: [u8; 7],
+    min_pos_sub_score: i8,
+) -> ([Alt3DiGroupMutation; 10], usize) {
+    let mut alt_muts = [Alt3DiGroupMutation::default(); 10];
+    let mut alt_len = 0usize;
+    for (pos, (&st, &wt_grp)) in window.iter().zip(base_grps.iter()).enumerate() {
+        let row = &STATE3DI_TO_GROUP_MAX_SCORE[st as usize];
+        let self_sc = i16::from(row[usize::from(wt_grp)]);
+        for (alt_grp, &sc) in row.iter().enumerate() {
+            if alt_grp == usize::from(wt_grp) || sc < min_pos_sub_score {
+                continue;
+            }
+            let delta = i16::from(sc) - self_sc;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "pos < 7 and alt_grp < 8 fit losslessly in u8"
+            )]
+            let cand = Alt3DiGroupMutation {
+                pos: pos as u8,
+                grp: alt_grp as u8,
+                delta,
+            };
+            if alt_len < alt_muts.len() {
+                alt_muts[alt_len] = cand;
+                alt_len += 1;
+            } else if let Some((worst_idx, worst_item)) = alt_muts
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, item)| (item.delta, core::cmp::Reverse((item.pos, item.grp))))
+                && cand.delta > worst_item.delta
+            {
+                alt_muts[worst_idx] = cand;
+            }
+        }
+    }
+    alt_muts[..alt_len].sort_unstable_by(|a, b| {
+        b.delta
+            .cmp(&a.delta)
+            .then_with(|| a.pos.cmp(&b.pos))
+            .then_with(|| a.grp.cmp(&b.grp))
+    });
+    (alt_muts, alt_len)
+}
+
+fn expand_single_3di_window_neighbors(
+    window: &[State3Di],
+    cfg: State3DiNeighborExpansionConfig,
+    max_per_win: usize,
+    raw_neighbors: &mut Vec<(i16, SyncmerBucketId)>,
+) {
+    let mut base_bits21 = 0u32;
+    let mut base_grps = [0u8; 7];
+    let mut self_score = 0i16;
+    for (offset, &st) in window.iter().enumerate() {
+        if st == State3Di::Unknown {
+            return;
+        }
+        let g = Structural3DiGroup::from_state3di(st) as u8;
+        base_grps[offset] = g;
+        base_bits21 = (base_bits21 << 3) | u32::from(g);
+        self_score += i16::from(STATE3DI_TO_GROUP_MAX_SCORE[st as usize][usize::from(g)]);
+    }
+    if !window_passes_3di_complexity(
+        base_grps,
+        cfg.min_distinct_groups,
+        cfg.max_dominant_group_count,
+    ) {
+        return;
+    }
+
+    let (alt_muts, alt_len) =
+        collect_window_3di_alt_mutations(window, base_grps, cfg.min_pos_sub_score);
+    if alt_len == 0 {
+        return;
+    }
+
+    let mut win_hits: [(i16, SyncmerBucketId); 32] = [(0, SyncmerBucketId(0)); 32];
+    let mut win_hit_len = 0usize;
+
+    // 1-step Structural3DiGroup substitutions
+    for m1 in &alt_muts[..alt_len] {
+        let sc1 = self_score + m1.delta;
+        if sc1 < cfg.min_kmer_score {
+            break;
+        }
+        let mut grps1 = base_grps;
+        grps1[usize::from(m1.pos)] = m1.grp;
+        if !window_passes_3di_complexity(
+            grps1,
+            cfg.min_distinct_groups,
+            cfg.max_dominant_group_count,
+        ) {
+            continue;
+        }
+        let shift1 = u32::from(6 - m1.pos) * 3;
+        let bits1 = (base_bits21 & !(0b111 << shift1)) | (u32::from(m1.grp) << shift1);
+        if let (Some(bucket), _, _) = classify_open_syncmer7(bits1)
+            && win_hit_len < win_hits.len()
+        {
+            win_hits[win_hit_len] = (sc1, bucket);
+            win_hit_len += 1;
+        }
+    }
+
+    // 2-step Structural3DiGroup substitutions at distinct positions
+    for i in 0..alt_len {
+        let m1 = alt_muts[i];
+        let sc1 = self_score + m1.delta;
+        if sc1 < cfg.min_kmer_score {
+            break;
+        }
+        let shift1 = u32::from(6 - m1.pos) * 3;
+        for m2 in &alt_muts[(i + 1)..alt_len] {
+            if m1.pos == m2.pos {
+                continue;
+            }
+            let sc2 = sc1 + m2.delta;
+            if sc2 < cfg.min_kmer_score {
+                break;
+            }
+            let mut grps2 = base_grps;
+            grps2[usize::from(m1.pos)] = m1.grp;
+            grps2[usize::from(m2.pos)] = m2.grp;
+            if !window_passes_3di_complexity(
+                grps2,
+                cfg.min_distinct_groups,
+                cfg.max_dominant_group_count,
+            ) {
+                continue;
+            }
+            let shift2 = u32::from(6 - m2.pos) * 3;
+            let bits2 = (base_bits21 & !((0b111 << shift1) | (0b111 << shift2)))
+                | (u32::from(m1.grp) << shift1)
+                | (u32::from(m2.grp) << shift2);
+            if let (Some(bucket), _, _) = classify_open_syncmer7(bits2)
+                && win_hit_len < win_hits.len()
+            {
+                win_hits[win_hit_len] = (sc2, bucket);
+                win_hit_len += 1;
+            }
+        }
+    }
+
+    win_hits[..win_hit_len].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for &entry in win_hits[..win_hit_len].iter().take(max_per_win) {
+        raw_neighbors.push(entry);
+    }
+}
+
+/// Extracts exact `State3Di` Open Syncmers unconditionally alongside entropy-filtered, fan-out-capped
+/// Foldseek/MMseqs2 matrix-guided similar-kmer neighbor syncmers (`INV-3DI-SEED-EXPANSION-ENTROPY-1`,
+/// `INV-3DI-SEED-EXPANSION-BUDGET-2`).
+///
+/// Guarantees:
+/// - Every exact open syncmer from [`extract_open_syncmers_3di`] is preserved as [`SyncmerSeedKind::Exact`]
+///   without truncation (`out.len() <= max_total_buckets.max(exact.len())`).
+/// - Neighbor candidates are deduplicated by `SyncmerBucketId` (retaining maximum score) and filtered
+///   against `Exact` buckets prior to sorting by `(score DESC, bucket ASC)` and enforcing `neighbor_budget`.
+/// - Output `out` is sorted strictly ascending by `bucket` with unique `SyncmerBucketId`s.
+pub fn expand_3di_open_syncmers_scored(
+    states_3di: &[State3Di],
+    cfg: State3DiNeighborExpansionConfig,
+    out: &mut Vec<ScoredSyncmerBucket>,
+) {
+    out.clear();
+    let mut exact_buckets = Vec::with_capacity(states_3di.len() / 4 + 4);
+    extract_open_syncmers_3di(states_3di, &mut exact_buckets);
+    if exact_buckets.is_empty() && states_3di.len() < Rolling3Di2MerWindow::WINDOW {
+        return;
+    }
+
+    let max_total = cfg.max_total_buckets.min(MAX_3DI_EXPANDED_SYNCMER_BUCKETS);
+    let neighbor_budget = max_total.saturating_sub(exact_buckets.len());
+    let max_per_win = cfg.max_neighbors_per_window.min(16);
+
+    out.reserve(exact_buckets.len() + neighbor_budget);
+    for &bucket in &exact_buckets {
+        out.push(ScoredSyncmerBucket {
+            bucket,
+            seed_kind: SyncmerSeedKind::Exact,
+        });
+    }
+
+    if neighbor_budget == 0 || max_per_win == 0 || states_3di.len() < Rolling3Di2MerWindow::WINDOW {
+        return;
+    }
+
+    let mut raw_neighbors: Vec<(i16, SyncmerBucketId)> =
+        Vec::with_capacity(states_3di.len().saturating_mul(2).min(4_096));
+    for window in states_3di.windows(Rolling3Di2MerWindow::WINDOW) {
+        expand_single_3di_window_neighbors(window, cfg, max_per_win, &mut raw_neighbors);
+    }
+    if raw_neighbors.is_empty() {
+        return;
+    }
+
+    // Pre-budget deduplication retaining max score per unique bucket, excluding all Exact buckets.
+    raw_neighbors.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+    let mut unique_neighbors: Vec<(i16, SyncmerBucketId)> = Vec::with_capacity(raw_neighbors.len());
+    let mut prev_bucket: Option<SyncmerBucketId> = None;
+    for (score, bucket) in raw_neighbors {
+        if prev_bucket == Some(bucket) {
+            continue;
+        }
+        prev_bucket = Some(bucket);
+        if exact_buckets.binary_search(&bucket).is_err() {
+            unique_neighbors.push((score, bucket));
+        }
+    }
+
+    unique_neighbors.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for &(score, bucket) in unique_neighbors.iter().take(neighbor_budget) {
+        let seed_kind = if score >= cfg.strong_kmer_score {
+            SyncmerSeedKind::NeighborStrong
+        } else {
+            SyncmerSeedKind::NeighborModerate
+        };
+        out.push(ScoredSyncmerBucket { bucket, seed_kind });
+    }
+    out.sort_unstable_by_key(|s| s.bucket);
+}
+
 #[cfg(test)]
 #[expect(
     clippy::cast_possible_truncation,
@@ -906,5 +1272,156 @@ mod tests {
         assert_eq!(homolog_centroid_len_bounds(98), (39, 196));
         assert_eq!(homolog_centroid_len_bounds(164), (65, 328));
         assert_eq!(homolog_centroid_len_bounds(800), (20, 1600));
+    }
+
+    #[test]
+    fn test_state3di_to_group_max_score_matches_foldseek_matrix() {
+        for (s, actual) in STATE3DI_TO_GROUP_MAX_SCORE.iter().enumerate().take(20) {
+            let mut expected = [i8::MIN; Structural3DiGroup::COUNT];
+            for (t, &st) in State3Di::ALL.iter().enumerate().take(20) {
+                let g = Structural3DiGroup::from_state3di(st) as usize;
+                let sc = crate::blosum::FOLDSEEK_3DI_SCORES[s][t];
+                if sc > expected[g] {
+                    expected[g] = sc;
+                }
+            }
+            assert_eq!(
+                *actual, expected,
+                "STATE3DI_TO_GROUP_MAX_SCORE mismatch for State3Di::{s}"
+            );
+        }
+        assert_eq!(STATE3DI_TO_GROUP_MAX_SCORE[20], [0; 8]);
+    }
+
+    #[test]
+    fn test_expand_3di_open_syncmers_low_complexity_and_long_exact_preservation() {
+        // 1. Pure-helical & 2-group low-complexity sequences emit 0 expanded neighbors while keeping exact seeds.
+        let pure_helix = vec![State3Di::S18; 32];
+        let mut exact_helix = Vec::new();
+        extract_open_syncmers_3di(&pure_helix, &mut exact_helix);
+        let mut expanded_helix = Vec::new();
+        expand_3di_open_syncmers_scored(
+            &pure_helix,
+            State3DiNeighborExpansionConfig::default(),
+            &mut expanded_helix,
+        );
+        assert_eq!(expanded_helix.len(), exact_helix.len());
+        assert!(expanded_helix.iter().all(|b| b.seed_kind.is_exact()));
+
+        let two_group_helix: Vec<State3Di> = (0..32)
+            .map(|i| {
+                if i % 2 == 0 {
+                    State3Di::S16
+                } else {
+                    State3Di::S18
+                }
+            })
+            .collect();
+        let mut exact_two = Vec::new();
+        extract_open_syncmers_3di(&two_group_helix, &mut exact_two);
+        let mut expanded_two = Vec::new();
+        expand_3di_open_syncmers_scored(
+            &two_group_helix,
+            State3DiNeighborExpansionConfig::default(),
+            &mut expanded_two,
+        );
+        assert_eq!(expanded_two.len(), exact_two.len());
+        assert!(expanded_two.iter().all(|b| b.seed_kind.is_exact()));
+
+        // 2. Long 4,000-residue chain retains 100% of exact syncmers without silent truncation.
+        let mut rng = 0x243F_6A88_85A3_08D3u64;
+        let long_seq: Vec<State3Di> = (0..4_000)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                State3Di::ALL[(rng as usize) % 20]
+            })
+            .collect();
+        let mut long_exact = Vec::new();
+        extract_open_syncmers_3di(&long_seq, &mut long_exact);
+        assert!(long_exact.len() > DEFAULT_3DI_MAX_TOTAL_BUCKETS);
+        let mut long_expanded = Vec::new();
+        expand_3di_open_syncmers_scored(
+            &long_seq,
+            State3DiNeighborExpansionConfig::default(),
+            &mut long_expanded,
+        );
+        assert_eq!(long_expanded.len(), long_exact.len());
+        assert!(long_expanded.iter().all(|b| b.seed_kind.is_exact()));
+    }
+
+    #[test]
+    fn test_expand_3di_open_syncmers_homolog_overlap_and_dedup() {
+        let globular = vec![
+            State3Di::S0,
+            State3Di::S4,
+            State3Di::S6,
+            State3Di::S7,
+            State3Di::S12,
+            State3Di::S14,
+            State3Di::S16,
+            State3Di::S18,
+            State3Di::S1,
+            State3Di::S3,
+            State3Di::S5,
+            State3Di::S8,
+            State3Di::S10,
+            State3Di::S13,
+            State3Di::S15,
+            State3Di::S17,
+            State3Di::S2,
+            State3Di::S6,
+            State3Di::S12,
+            State3Di::S7,
+            State3Di::S4,
+            State3Di::S17,
+            State3Di::S16,
+            State3Di::S18,
+            State3Di::S0,
+            State3Di::S3,
+            State3Di::S12,
+            State3Di::S6,
+            State3Di::S14,
+            State3Di::S15,
+        ];
+        let mut homolog = globular.clone();
+        homolog[1] = State3Di::S17;
+        homolog[4] = State3Di::S6;
+        homolog[6] = State3Di::S18;
+        homolog[17] = State3Di::S10;
+        homolog[26] = State3Di::S6;
+
+        let mut exact_q = Vec::new();
+        extract_open_syncmers_3di(&globular, &mut exact_q);
+        let mut expanded_q = Vec::new();
+        expand_3di_open_syncmers_scored(
+            &globular,
+            State3DiNeighborExpansionConfig::default(),
+            &mut expanded_q,
+        );
+        assert!(expanded_q.len() > exact_q.len());
+        assert!(expanded_q.windows(2).all(|w| w[0].bucket < w[1].bucket));
+        for &b in &exact_q {
+            let idx = expanded_q
+                .binary_search_by_key(&b, |s| s.bucket)
+                .expect("every exact bucket must be preserved");
+            assert_eq!(expanded_q[idx].seed_kind, SyncmerSeedKind::Exact);
+        }
+
+        let mut homolog_exact = Vec::new();
+        extract_open_syncmers_3di(&homolog, &mut homolog_exact);
+        let overlap_exact = homolog_exact
+            .iter()
+            .filter(|b| exact_q.binary_search(b).is_ok())
+            .count();
+        let overlap_expanded = homolog_exact
+            .iter()
+            .filter(|&b| expanded_q.binary_search_by_key(b, |s| s.bucket).is_ok())
+            .count();
+        assert!(
+            overlap_expanded > overlap_exact,
+            "matrix-guided 3Di expansion must increase homolog overlap ({overlap_expanded} vs {overlap_exact})"
+        );
     }
 }

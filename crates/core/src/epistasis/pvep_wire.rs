@@ -4,6 +4,7 @@ use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
 use super::evaluator::{
     ColumnEpistasisCoupling, ColumnEpistasisReport, HoistedClusterEpistasisTable,
 };
+use super::indel_hmm::hoist_column_indel_profiles;
 use super::msa_mi::SampledRowBitmask;
 use super::{
     MAX_EPISTASIS_SAMPLED_ROWS, PVEP_HEADER_BYTES, SAMPLED_ROW_BITMASK_WORDS, WIRE_MAGIC_EPISTASIS,
@@ -216,23 +217,8 @@ impl HoistedClusterEpistasisTable {
         let sparse_words_start = cursor;
         cursor += hdr.nnz_masks * hdr.words_per_mask * 8;
 
-        let mut dms_delta_e = vec![[0.0f32; 20]; hdr.c_len];
-        for row in &mut dms_delta_e {
-            for slot in row.iter_mut() {
-                *slot = read_f32_le(bytes, cursor);
-                cursor += 4;
-            }
-        }
-        let mut col_apc_marginal = Vec::with_capacity(hdr.c_len);
-        for _ in 0..hdr.c_len {
-            col_apc_marginal.push(read_f32_le(bytes, cursor));
-            cursor += 4;
-        }
-        let mut contact_offsets = Vec::with_capacity(hdr.c_len + 1);
-        for _ in 0..=hdr.c_len {
-            contact_offsets.push(read_u32_le(bytes, cursor));
-            cursor += 4;
-        }
+        let (dms_delta_e, col_apc_marginal, contact_offsets) =
+            decode_pvep_f32_and_offsets(bytes, hdr.c_len, &mut cursor);
         let couplings_f32_start = cursor;
         cursor += hdr.n_couplings * 12;
         let sparse_cols_start = cursor;
@@ -248,20 +234,8 @@ impl HoistedClusterEpistasisTable {
         let sparse_slots_start = cursor;
         cursor += hdr.nnz_masks;
 
-        let centroid_residues: Vec<Residue> = bytes[cursor..cursor + hdr.c_len]
-            .iter()
-            .map(|&b| Residue::from_u8(b).unwrap_or(Residue::X))
-            .collect();
-        cursor += hdr.c_len;
-        let dominant_residues: Vec<Residue> = bytes[cursor..cursor + hdr.c_len]
-            .iter()
-            .map(|&b| Residue::from_u8(b).unwrap_or(Residue::X))
-            .collect();
-        cursor += hdr.c_len;
-        let ultraconserved_flags: Vec<bool> = bytes[cursor..cursor + hdr.c_len]
-            .iter()
-            .map(|&b| b != 0)
-            .collect();
+        let (centroid_residues, dominant_residues, ultraconserved_flags) =
+            decode_pvep_residue_flags(bytes, hdr.c_len, cursor);
 
         let col_residue_masks = decode_pvep_sparse_masks(
             bytes,
@@ -289,12 +263,20 @@ impl HoistedClusterEpistasisTable {
             }
         };
 
+        let col_indel_profile = hoist_column_indel_profiles(
+            &centroid_residues,
+            &col_residue_masks,
+            hdr.sampled_rows,
+            hdr.effective_neff,
+        );
+
         Ok(Self {
             cluster_id: hdr.cluster_id,
             centroid_residues,
             sampled_rows: hdr.sampled_rows,
             effective_neff: hdr.effective_neff,
             col_residue_masks,
+            col_indel_profile,
             dms_delta_e,
             ultraconserved_flags,
             dominant_residues,
@@ -430,6 +412,53 @@ fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
         cutoff_angstroms,
         effective_neff,
     })
+}
+
+fn decode_pvep_f32_and_offsets(
+    bytes: &[u8],
+    c_len: usize,
+    cursor: &mut usize,
+) -> (Vec<[f32; 20]>, Vec<f32>, Vec<u32>) {
+    let mut dms_delta_e = vec![[0.0f32; 20]; c_len];
+    for row in &mut dms_delta_e {
+        for slot in row.iter_mut() {
+            *slot = read_f32_le(bytes, *cursor);
+            *cursor += 4;
+        }
+    }
+    let mut col_apc_marginal = Vec::with_capacity(c_len);
+    for _ in 0..c_len {
+        col_apc_marginal.push(read_f32_le(bytes, *cursor));
+        *cursor += 4;
+    }
+    let mut contact_offsets = Vec::with_capacity(c_len + 1);
+    for _ in 0..=c_len {
+        contact_offsets.push(read_u32_le(bytes, *cursor));
+        *cursor += 4;
+    }
+    (dms_delta_e, col_apc_marginal, contact_offsets)
+}
+
+fn decode_pvep_residue_flags(
+    bytes: &[u8],
+    c_len: usize,
+    start: usize,
+) -> (Vec<Residue>, Vec<Residue>, Vec<bool>) {
+    let centroid_residues: Vec<Residue> = bytes[start..start + c_len]
+        .iter()
+        .map(|&b| Residue::from_u8(b).unwrap_or(Residue::X))
+        .collect();
+    let dom_start = start + c_len;
+    let dominant_residues: Vec<Residue> = bytes[dom_start..dom_start + c_len]
+        .iter()
+        .map(|&b| Residue::from_u8(b).unwrap_or(Residue::X))
+        .collect();
+    let uc_start = dom_start + c_len;
+    let ultraconserved_flags: Vec<bool> = bytes[uc_start..uc_start + c_len]
+        .iter()
+        .map(|&b| b != 0)
+        .collect();
+    (centroid_residues, dominant_residues, ultraconserved_flags)
 }
 
 fn decode_pvep_sparse_masks(

@@ -1,6 +1,7 @@
 //! Candidate Construct FASTA/Label Parsers, DMS Window Span Parsing, and Defect Formatting.
 
 use super::evaluator::ProjectedMutatedSite;
+use super::indel_hmm::{IndelDefectKind, ProjectedIndelDefect};
 use super::{MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS};
 use crate::types::Residue;
 use std::borrow::Cow;
@@ -197,7 +198,39 @@ pub(super) fn format_top_defect(
     sites: &[ProjectedMutatedSite],
     worst_single: Option<ProjectedMutatedSite>,
     worst_pair: Option<(ProjectedMutatedSite, ProjectedMutatedSite, f32)>,
+    worst_indel: Option<ProjectedIndelDefect>,
 ) -> String {
+    let best_sub_score = worst_pair
+        .map(|(_, _, p)| p)
+        .into_iter()
+        .chain(worst_single.map(|s| s.indep_delta_e))
+        .fold(f32::INFINITY, f32::min);
+    if let Some(indel) = worst_indel
+        && (sites.is_empty() || indel.penalty_bits < best_sub_score)
+    {
+        return match indel.kind {
+            IndelDefectKind::Deletion {
+                start_col_1based,
+                end_col_1based,
+            } => {
+                if start_col_1based == end_col_1based {
+                    format!("DEL {start_col_1based} ({:+.2})", indel.penalty_bits)
+                } else {
+                    format!(
+                        "DEL {start_col_1based}..{end_col_1based} ({:+.2})",
+                        indel.penalty_bits
+                    )
+                }
+            }
+            IndelDefectKind::Insertion {
+                after_col_1based,
+                inserted_len,
+            } => format!(
+                "INS {after_col_1based}+{inserted_len} ({:+.2})",
+                indel.penalty_bits
+            ),
+        };
+    }
     if sites.is_empty() {
         return "WT".to_string();
     }

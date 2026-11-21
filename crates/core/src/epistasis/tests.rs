@@ -665,3 +665,366 @@ fn test_epistasis_parsers_unescape_literal_whitespace_and_bare_cr() -> anyhow::R
     assert_eq!(batch, vec!["v1:ACDEFGHIKL", "v2:MNPQRSTVWY"]);
     Ok(())
 }
+
+#[test]
+fn test_durbin_hmm_column_indel_profile_closed_form_oracle_and_boundaries() {
+    let cid = ClusterId::new(77).expect("nonzero");
+    // 6 columns: cols 0..3 conserved core (100% occupied), cols 3..5 gappy loop (50% occupied: rows 0..100 present, 100..200 gapped), col 5 conserved (100% occupied)
+    let centroid = vec![
+        Residue::W,
+        Residue::F,
+        Residue::Y,
+        Residue::G,
+        Residue::S,
+        Residue::L,
+    ];
+    let n_rows = 200u16;
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; 6];
+    for r in 0..usize::from(n_rows) {
+        for (c, &aa) in centroid.iter().enumerate() {
+            if (c == 3 || c == 4) && r >= 100 {
+                continue;
+            }
+            let emitted = if (c == 3 || c == 4) && r % 2 == 1 {
+                Residue::A
+            } else {
+                aa
+            };
+            masks[c][emitted.as_usize()].set(r);
+            masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    // Inject a malformed extra bit above sampled_rows (row 250) to verify valid_rows_mask clamping.
+    masks[0][NON_GAP_BITMASK_SLOT].set(250);
+    masks[3][NON_GAP_BITMASK_SLOT].set(250);
+
+    let dms = vec![[-1.0f32; 20]; 6];
+    let uc = vec![true, true, true, false, false, true];
+    let dom = centroid.clone();
+    let report = ColumnEpistasisReport {
+        cluster_id: cid,
+        evaluated_seqs: u32::from(n_rows),
+        active_columns: 6,
+        top_couplings: Vec::new(),
+    };
+
+    // 1. Deep table (Neff = 100.0 => s_eff = 100 / 200 = 0.5)
+    let table = HoistedClusterEpistasisTable::new(
+        centroid.clone(),
+        n_rows,
+        masks.clone(),
+        dms.clone(),
+        uc.clone(),
+        dom.clone(),
+        report.clone(),
+    )
+    .with_effective_neff(100.0);
+
+    let profs = table.column_indel_profiles();
+    assert_eq!(profs.len(), 6);
+
+    // Closed-form check at col 0: n_M=200, s_eff=0.5 => eff_M=100, eff_N=100
+    let exp_occ0: f32 = (100.0 + 0.95) / 101.0;
+    assert!((profs[0].match_occupancy - exp_occ0).abs() < 1e-5);
+    let exp_a_mm0: f32 = (100.0 + 9.5) / 110.0;
+    let exp_open0 = ((1.0 - exp_a_mm0) / exp_a_mm0).log2().min(0.0);
+    assert!((profs[0].del_open_bits - exp_open0).abs() < 1e-5);
+
+    // Closed-form check at col 3 (transition from core col 2 [200] -> gappy col 3 [100]):
+    // c_MM = 100, c_MD = 100, eff_c_MM = 50, eff_c_MD = 50, eff_prev_M = 100
+    let exp_a_mm3: f32 = (50.0 + 9.5) / 110.0;
+    let exp_a_md3: f32 = (50.0 + 0.5) / 110.0;
+    let exp_open3 = (exp_a_md3 / exp_a_mm3).log2().min(0.0);
+    assert!((profs[3].del_open_bits - exp_open3).abs() < 1e-5);
+    assert!((profs[3].junction_co_occ - 0.5).abs() < 1e-5);
+
+    // Closed-form check at col 4 (gappy col 3 [100] -> gappy col 4 [100]):
+    // c_DD = 100, c_DM = 0, prev_n_D = 100 => a_DD = (50 + 6.5) / (50 + 10)
+    let exp_a_mm4: f32 = (50.0 + 9.5) / 60.0;
+    let exp_a_dd4: f32 = (50.0 + 6.5) / 60.0;
+    let exp_ext4 = (exp_a_dd4 / exp_a_mm4).log2().min(0.0);
+    assert!((profs[4].del_extend_bits - exp_ext4).abs() < 1e-5);
+    assert!(
+        profs[1].match_info_bits > profs[3].match_info_bits,
+        "conserved core F col must have higher relative entropy than polymorphic G/A loop col"
+    );
+
+    // 2. PVEP v2 round-trip reconstructs col_indel_profile bit-identically
+    let wire = table.encode_wire_bytes();
+    let decoded = HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("valid PVEP");
+    assert_eq!(decoded, table);
+
+    // 3. Clone cluster (Neff = 1.0) scales down raw count inflation vs deep cluster (Neff = 100.0)
+    let clone_tbl = table.clone().with_effective_neff(1.0);
+    assert!(
+        clone_tbl.column_indel_profiles()[1].del_open_bits
+            > table.column_indel_profiles()[1].del_open_bits,
+        "Neff=1 clone table must have milder gap-open penalty than Neff=100 deep table"
+    );
+
+    // 4. Degenerate sampled_rows == 0 & NaN/negative effective_neff fall back cleanly to finite priors
+    let empty_tbl = HoistedClusterEpistasisTable::new(
+        centroid,
+        0,
+        vec![[SampledRowBitmask::default(); 21]; 6],
+        dms,
+        uc,
+        dom,
+        report,
+    )
+    .with_effective_neff(f32::NAN);
+    for p in empty_tbl.column_indel_profiles() {
+        assert!((p.match_occupancy - HMM_OCC_PRIOR_MATCH).abs() < 1e-6);
+        assert!(p.del_open_bits.is_finite() && p.del_open_bits <= 0.0);
+        assert!(p.del_extend_bits.is_finite() && p.del_extend_bits <= 0.0);
+        assert!(p.del_close_bits.is_finite() && p.del_close_bits <= 0.0);
+        assert!(p.match_info_bits.is_finite() && p.match_info_bits >= 0.0);
+    }
+}
+
+fn build_core_and_loop_hmm_fixture() -> (HoistedClusterEpistasisTable, Vec<Residue>, &'static str) {
+    let cid = ClusterId::new(88).expect("nonzero");
+    let wt_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let centroid: Vec<Residue> = wt_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid aa"))
+        .collect();
+    let n_cols = centroid.len();
+    let n_rows = 200u16;
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; n_cols];
+    for r in 0..usize::from(n_rows) {
+        for (c, &aa) in centroid.iter().enumerate() {
+            if (20..26).contains(&c) && r >= 100 {
+                continue;
+            }
+            let emitted = if (20..26).contains(&c) {
+                Residue::ALL[(r + c) % 10]
+            } else {
+                aa
+            };
+            masks[c][emitted.as_usize()].set(r);
+            masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    let mut dms = vec![[-1.5f32; 20]; n_cols];
+    for (c, &aa) in centroid.iter().enumerate() {
+        dms[c][aa.as_usize()] = 0.0;
+    }
+    let table = HoistedClusterEpistasisTable::new(
+        centroid.clone(),
+        n_rows,
+        masks,
+        dms,
+        vec![false; n_cols],
+        centroid.clone(),
+        ColumnEpistasisReport {
+            cluster_id: cid,
+            evaluated_seqs: u32::from(n_rows),
+            active_columns: 6,
+            top_couplings: Vec::new(),
+        },
+    )
+    .with_effective_neff(120.0);
+    (table, centroid, wt_str)
+}
+
+#[test]
+fn test_durbin_hmm_deletions_affine_dampening_and_truncations() {
+    let (table, centroid, wt_str) = build_core_and_loop_hmm_fixture();
+
+    let mut sub_only = centroid.clone();
+    sub_only[5] = Residue::A;
+    let fit_sub = table.evaluate_construct_residues(&sub_only);
+    assert_eq!(fit_sub.mutated_positions, 1);
+    assert!((fit_sub.delta_e_indep - (-1.5)).abs() < 1e-6);
+
+    let mut del_core = centroid.clone();
+    del_core.remove(10);
+    let mut del_loop = centroid.clone();
+    del_loop.remove(22);
+    let fit_del_core = table.evaluate_construct_residues(&del_core);
+    let fit_del_loop = table.evaluate_construct_residues(&del_loop);
+    assert!(fit_del_core.delta_e_indep < fit_del_loop.delta_e_indep);
+    assert!(fit_del_loop.delta_e_indep < 0.0);
+
+    let mut del_loop_3_contig = centroid.clone();
+    del_loop_3_contig.drain(21..24);
+    let fit_contig = table.evaluate_construct_residues(&del_loop_3_contig);
+    assert!(fit_contig.delta_e_indep < fit_del_loop.delta_e_indep);
+    assert!(fit_contig.delta_e_indep > 3.0 * fit_del_loop.delta_e_indep);
+
+    for (name, seq) in [
+        ("N", &centroid[..25]),
+        ("MID", &centroid[12..37]),
+        ("C", &centroid[25..]),
+    ] {
+        let fit_t = table.evaluate_construct_residues(seq);
+        assert!(
+            fit_t.delta_e_total < -20.0,
+            "truncation {name} must incur strong negative penalty, got {}",
+            fit_t.delta_e_total
+        );
+        assert_eq!(fit_t.effect_class, MutationalEffectClass::Destabilizing);
+    }
+
+    let unaligned_cols = vec![None; centroid.len()];
+    let fit_unaligned = table.evaluate_preprojected_construct(&unaligned_cols);
+    assert!(fit_unaligned.delta_e_indep < -50.0);
+    assert_eq!(
+        fit_unaligned.effect_class,
+        MutationalEffectClass::Destabilizing
+    );
+
+    let batch = vec![
+        format!("wt:{wt_str}"),
+        format!(
+            "del_core:{}",
+            del_core.iter().map(|r| r.to_char()).collect::<String>()
+        ),
+    ];
+    let lb = table.evaluate_construct_batch(&batch).expect("batch");
+    assert_eq!(lb[0].construct_label, "wt");
+    assert!(lb[1].top_defect.starts_with("DEL "));
+}
+
+#[test]
+fn test_durbin_hmm_internal_insertions_monotonicity_and_terminal_tag_exemption() {
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    };
+    let (table, centroid, wt_str) = build_core_and_loop_hmm_fixture();
+    let make_ins = |pos: usize, ins: &str| -> Vec<Residue> {
+        let mut s = centroid[..pos].to_vec();
+        s.extend_from_slice(&parse(ins));
+        s.extend_from_slice(&centroid[pos..]);
+        s
+    };
+
+    let ins_loop_1 = table.evaluate_construct_residues(&make_ins(23, "G"));
+    let ins_loop_2 = table.evaluate_construct_residues(&make_ins(23, "GG"));
+    let ins_loop_4 = table.evaluate_construct_residues(&make_ins(23, "GGGG"));
+    let ins_core_1 = table.evaluate_construct_residues(&make_ins(10, "G"));
+    assert!(ins_loop_1.delta_e_indep < -1.0);
+    assert!(ins_loop_2.delta_e_indep < ins_loop_1.delta_e_indep);
+    assert!(ins_loop_4.delta_e_indep < ins_loop_2.delta_e_indep);
+    assert!(ins_core_1.delta_e_indep < ins_loop_1.delta_e_indep);
+
+    let mut tagged = parse("MGSSHHHHHHENLYFQG");
+    tagged.extend_from_slice(&centroid);
+    tagged.extend_from_slice(&parse("WSHPQFEK"));
+    let fit_tagged = table.evaluate_construct_residues(&tagged);
+    assert_eq!(fit_tagged.mutated_positions, 0);
+    assert_eq!(fit_tagged.delta_e_indep, 0.0);
+
+    let batch = vec![
+        format!("wt:{wt_str}"),
+        format!(
+            "ins_core:{}",
+            make_ins(10, "GG")
+                .iter()
+                .map(|r| r.to_char())
+                .collect::<String>()
+        ),
+    ];
+    let lb = table.evaluate_construct_batch(&batch).expect("batch");
+    assert_eq!(lb[0].construct_label, "wt");
+    assert!(lb[1].top_defect.starts_with("INS "));
+}
+
+#[test]
+fn test_hoisted_wt_epistasis_context_internal_insertion_parity_and_512_fallback() {
+    let cid = ClusterId::new(91).expect("nonzero");
+    // 520-aa centroid so we can trigger the `> MAX_CONSTRUCT_MUTATED_SITES` (512) fallback cleanly.
+    let motif = [
+        Residue::M,
+        Residue::K,
+        Residue::T,
+        Residue::A,
+        Residue::Y,
+        Residue::I,
+        Residue::Q,
+        Residue::R,
+        Residue::F,
+        Residue::V,
+    ];
+    let centroid: Vec<Residue> = motif.iter().copied().cycle().take(520).collect();
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; centroid.len()];
+    for r in 0..100 {
+        for (c, &aa) in centroid.iter().enumerate() {
+            masks[c][aa.as_usize()].set(r);
+            masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    let mut dms = vec![[-0.8f32; 20]; centroid.len()];
+    for (c, &aa) in centroid.iter().enumerate() {
+        dms[c][aa.as_usize()] = 0.0;
+        dms[c][Residue::C.as_usize()] = -0.5;
+    }
+    let table = HoistedClusterEpistasisTable::new(
+        centroid.clone(),
+        100,
+        masks,
+        dms,
+        vec![false; centroid.len()],
+        centroid.clone(),
+        ColumnEpistasisReport {
+            cluster_id: cid,
+            evaluated_seqs: 100,
+            active_columns: 0,
+            top_couplings: Vec::new(),
+        },
+    )
+    .with_effective_neff(80.0);
+
+    // WT has a 2-aa internal insertion after col 12 and 1 point substitution at col 4
+    let mut wt = centroid[..12].to_vec();
+    wt.push(Residue::G);
+    wt.push(Residue::S);
+    wt.extend_from_slice(&centroid[12..]);
+    wt[4] = Residue::C;
+
+    let ctx = table.prepare_wt_epistasis_context(&wt);
+    let wt_direct = table.evaluate_construct_residues(&wt);
+    assert!((ctx.wt_summary().delta_e_indep - wt_direct.delta_e_indep).abs() < 1e-5);
+    assert!((ctx.wt_summary().delta_e_total - wt_direct.delta_e_total).abs() < 1e-5);
+    assert!(
+        wt_direct.delta_e_indep < -2.0,
+        "WT internal insertion must incur negative HMM penalty"
+    );
+
+    // 1. Fast path single mutation relative to inserted WT
+    let mut var_single = wt.clone();
+    var_single[20] = Residue::C;
+    let direct_single = table.evaluate_construct_residues(&var_single);
+    let hoisted_single = ctx.evaluate_wt_delta_construct_mutations(&table, &[(20, Residue::C)]);
+    assert!(
+        (hoisted_single.delta_e_indep - (direct_single.delta_e_indep - wt_direct.delta_e_indep))
+            .abs()
+            < 1e-4
+    );
+
+    // 2. Fallback path (> MAX_CONSTRUCT_MUTATED_SITES = 512): WT's internal insertion must cancel identically!
+    let mut big_muts = Vec::with_capacity(515);
+    for (pos, &aa) in wt.iter().enumerate().skip(14) {
+        if aa != Residue::C {
+            big_muts.push((pos, Residue::C));
+        }
+    }
+    for (pos, &aa) in wt.iter().enumerate().take(12) {
+        if aa != Residue::C {
+            big_muts.push((pos, Residue::C));
+        }
+    }
+    assert!(big_muts.len() > MAX_CONSTRUCT_MUTATED_SITES);
+    let hoisted_big = ctx.evaluate_wt_delta_construct_mutations(&table, &big_muts);
+    // Every mutated position is a substitution with delta_e = -0.5 -> sum must equal -(mapped * 0.5),
+    // proving WT's internal insertion penalty (>2.0 bits) cancels identically in the 512-site fallback.
+    let expected_big = -0.5f32 * f32::from(hoisted_big.mapped_mutations);
+    assert!(
+        (hoisted_big.delta_e_indep - expected_big).abs() < 1e-4,
+        "512-site fallback must preserve WT insertion cancellation: got {} vs expected {expected_big}",
+        hoisted_big.delta_e_indep
+    );
+}
