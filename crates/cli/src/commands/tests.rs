@@ -271,6 +271,7 @@ fn cmd_merge_3d_refresh_p3djoin_rebuilds_v6_and_skips_colabfold_envdb() {
         output: p3d_path,
         refresh_p3djoin: true,
         vault: Vec::new(),
+        recompute_3di: false,
         exclude_source: None,
         sifts: None,
         sifts_taxonomy: None,

@@ -184,7 +184,7 @@ fn compute_residue_phi_psi_sincos(
 }
 
 #[inline]
-fn project_descriptor_latent_4d_transposed(
+fn project_descriptor_latent_transposed(
     desc: &Chiral3DiDescriptor,
     weights: &VqVaeEncoderWeights,
     trans: &AlignedTransposedVqVaeWeights,
@@ -216,8 +216,10 @@ fn project_descriptor_latent_4d_transposed(
 
     let mut h2 = weights.b2;
     for (&x, col) in h1.iter().zip(&trans.w2) {
-        for (slot, &w) in h2.iter_mut().zip(col) {
-            *slot = w.mul_add(x, *slot);
+        if x > 0.0 {
+            for (slot, &w) in h2.iter_mut().zip(col) {
+                *slot = w.mul_add(x, *slot);
+            }
         }
     }
     for slot in &mut h2 {
@@ -226,31 +228,36 @@ fn project_descriptor_latent_4d_transposed(
 
     let mut z = weights.b3;
     for (&x, col) in h2.iter().zip(&trans.w3) {
-        for (slot, &w) in z.iter_mut().zip(col) {
-            *slot = w.mul_add(x, *slot);
+        if x > 0.0 {
+            for (slot, &w) in z.iter_mut().zip(col) {
+                *slot = w.mul_add(x, *slot);
+            }
         }
     }
     z
 }
 
+/// Quantizes an 18-dimensional [`Chiral3DiDescriptor`] to the nearest of the 20 codebook centroids
+/// (`S0..=S19`) using a caller-hoisted [`AlignedTransposedVqVaeWeights`] table.
 #[inline]
-fn encode_descriptor_with_transposed_weights(
+#[must_use]
+pub fn encode_descriptor_with_transposed_weights(
     desc: &Chiral3DiDescriptor,
     weights: &VqVaeEncoderWeights,
     trans: &AlignedTransposedVqVaeWeights,
 ) -> State3Di {
-    let z = project_descriptor_latent_4d_transposed(desc, weights, trans);
+    let z = project_descriptor_latent_transposed(desc, weights, trans);
     if !z.iter().all(|v| v.is_finite()) {
         return State3Di::Unknown;
     }
     let mut best_idx = 0usize;
     let mut best_d2 = f32::MAX;
     for (k, c) in weights.centroids.iter().enumerate() {
-        let d0 = z[0] - c[0];
-        let d1 = z[1] - c[1];
-        let d2 = z[2] - c[2];
-        let d3 = z[3] - c[3];
-        let dist2 = d0.mul_add(d0, d1.mul_add(d1, d2.mul_add(d2, d3 * d3)));
+        let mut dist2 = 0.0f32;
+        for (&zv, &cv) in z.iter().zip(c.iter()) {
+            let d = zv - cv;
+            dist2 = d.mul_add(d, dist2);
+        }
         if dist2 < best_d2 {
             best_d2 = dist2;
             best_idx = k;
@@ -1399,6 +1406,34 @@ mod tests {
                 (a - b).abs() < 1e-4,
                 "SE(3) drift on 1-residue island partner: {a} vs {b}"
             );
+        }
+    }
+
+    #[test]
+    fn test_vqvae_weights_alignment_finiteness_and_transposed_parity() {
+        use crate::state3di_weights::VQVAE_HIDDEN_DIM;
+
+        assert_eq!(VQVAE_HIDDEN_DIM, 64);
+        assert_eq!(core::mem::align_of::<AlignedTransposedVqVaeWeights>(), 32);
+        assert!(DEFAULT_3DI_VQVAE_WEIGHTS.is_all_finite());
+
+        let trans = AlignedTransposedVqVaeWeights::from_weights(&DEFAULT_3DI_VQVAE_WEIGHTS);
+        assert_eq!(trans, DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED);
+
+        for seed in 0..16u32 {
+            let desc = Chiral3DiDescriptor(core::array::from_fn(|k| {
+                let k_u32 = u32::try_from(k).expect("k < NUM_3DI_FEATURES");
+                let s = ((seed.wrapping_mul(31) + k_u32) as f32) * 0.17;
+                s.sin() * 2.5
+            }));
+            let direct = encode_descriptor_with_weights(&desc, &DEFAULT_3DI_VQVAE_WEIGHTS);
+            let hoisted = encode_descriptor_with_transposed_weights(
+                &desc,
+                &DEFAULT_3DI_VQVAE_WEIGHTS,
+                &trans,
+            );
+            assert_eq!(direct, hoisted);
+            assert_ne!(direct, State3Di::Unknown);
         }
     }
 }

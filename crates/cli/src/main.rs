@@ -479,6 +479,9 @@ pub(crate) struct Merge3dArgs {
     /// Optional `.pvault` file path(s) to refresh when `--refresh-p3djoin` is set (defaults to all sibling `.pvault` archives in `<output_dir>`)
     #[arg(long, value_delimiter = ',')]
     pub(crate) vault: Vec<PathBuf>,
+    /// Recompute `State3DiArena` (Section 3) and `Syncmer3DiIndex` (Section 6) from reconstructed `State 0` `NeRF` backbones without raw mmCIF re-ingest
+    #[arg(long)]
+    pub(crate) recompute_3di: bool,
     /// Optional structure source to exclude from the first input vault during zero-redecode merge (`pdb`, `afdb-swissprot`, `afdb-proteome`, `scope40`, `esmatlas`, `boltz`, `af3`, or `custom`)
     #[arg(long, value_enum)]
     pub(crate) exclude_source: Option<CliStructureSource>,
@@ -843,28 +846,40 @@ pub(crate) struct ServeMcpArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct Train3diArgs {
-    /// Training `.p3d` structure vault path (e.g. `afdb_swissprot.p3d`)
+    /// Training `.p3d` structure vault path (e.g. `structures.p3d`)
     #[arg(long)]
     pub(crate) p3d: PathBuf,
-    /// Path(s) to Pfam `.pvault` file(s) (accepts comma-separated paths or repeated `--vault`)
-    #[arg(short, long, value_delimiter = ',', required = true)]
+    /// Optional path(s) to Pfam `.pvault` file(s) (accepts comma-separated paths or repeated `--vault`)
+    #[arg(short, long, value_delimiter = ',')]
     pub(crate) vault: Vec<PathBuf>,
     /// Optional `Pfam-A.clans.tsv.gz` path for cross-family clan homology pairing
     #[arg(long)]
     pub(crate) clans_tsv: Option<PathBuf>,
-    /// Optional held-out `SCOPe40` `.p3d` vault path for sensitivity benchmarking
+    /// Optional CATH v4.3.0 `cath-domain-list-v4_3_0.txt` path for remote cross-S35 H-superfamily training & held-out CATH validation
+    #[arg(long)]
+    pub(crate) cath_list: Option<PathBuf>,
+    /// Optional CATH v4.3.0 `cath-domain-boundaries-seqreschopping-v4_3_0.txt` path (required when `--cath-list` is set)
+    #[arg(long)]
+    pub(crate) cath_boundaries: Option<PathBuf>,
+    /// Optional `SCOPe` `dir.cla.scope.2.08-stable.txt` strict zero-leakage exclusion list (`INV-3DI-TRAIN-ZERO-LEAKAGE-1`)
+    #[arg(long)]
+    pub(crate) exclude_scope40: Option<PathBuf>,
+    /// Percentage (`0..=50`, default `10`) of multi-S35 CATH H-superfamilies reserved for held-out validation
+    #[arg(long, default_value_t = 10)]
+    pub(crate) cath_val_pct: u8,
+    /// Optional post-selection diagnostic `SCOPe40` `.p3d` vault path (NEVER used for seed/model selection)
     #[arg(long)]
     pub(crate) scope40_p3d: Option<PathBuf>,
-    /// Minimum chain mean `pLDDT` (`0..=100`) for training structure selection
+    /// Minimum chain mean `pLDDT` (`0..=100`) for predicted training structure selection
     #[arg(long, default_value_t = 80)]
     pub(crate) min_plddt: u8,
     /// Maximum stratified homologous domain pairs to sample
-    #[arg(long, default_value_t = 25_000)]
+    #[arg(long, default_value_t = 40_000)]
     pub(crate) max_domain_pairs: usize,
-    /// Number of parallel deterministic RNG seeds (`1..=32`) for 4D VQ-VAE training
+    /// Number of parallel deterministic RNG seeds (`1..=32`) for VQ-VAE training
     #[arg(long, default_value_t = 12)]
     pub(crate) seeds: usize,
-    /// Maximum `SCOPe40` queries to evaluate (`1..=15177`)
+    /// Maximum `SCOPe40` diagnostic queries to evaluate (`1..=15177`)
     #[arg(long, default_value_t = 2048)]
     pub(crate) scope40_queries: usize,
     /// Optional path to `crates/3d/src/state3di_weights.rs` to atomically write trained weights

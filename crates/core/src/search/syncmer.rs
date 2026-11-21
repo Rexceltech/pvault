@@ -1385,12 +1385,23 @@ mod tests {
             State3Di::S14,
             State3Di::S15,
         ];
+        // Construct a conservative homolog using the highest-scoring cross-group substitute
+        // under FOLDSEEK_3DI_SCORES so exact syncmers break while matrix-guided neighbors recover them.
+        let best_cross_group_sub = |st: State3Di| -> State3Di {
+            let g0 = Structural3DiGroup::from_state3di(st);
+            let row = &crate::blosum::FOLDSEEK_3DI_SCORES[st.as_usize()];
+            State3Di::ALL
+                .iter()
+                .copied()
+                .take(20)
+                .filter(|&cand| Structural3DiGroup::from_state3di(cand) != g0)
+                .max_by_key(|&cand| row[cand.as_usize()])
+                .unwrap_or(st)
+        };
         let mut homolog = globular.clone();
-        homolog[1] = State3Di::S17;
-        homolog[4] = State3Di::S6;
-        homolog[6] = State3Di::S18;
-        homolog[17] = State3Di::S10;
-        homolog[26] = State3Di::S6;
+        for pos in [1usize, 4, 6, 17, 26] {
+            homolog[pos] = best_cross_group_sub(globular[pos]);
+        }
 
         let mut exact_q = Vec::new();
         extract_open_syncmers_3di(&globular, &mut exact_q);

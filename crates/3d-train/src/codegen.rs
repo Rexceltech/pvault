@@ -1,38 +1,101 @@
 //! Rust Source Code Generators for `state3di_weights.rs` and `blosum.rs`
-//! (`pvault_storage::p3d::train_3di::codegen`).
+//! (`pvault_3d_train::codegen`).
 
 use anyhow::Context as _;
-use pvault_3d::state3di_weights::VqVaeEncoderWeights;
+use pvault_3d::state3di_weights::{VQVAE_HIDDEN_DIM, VQVAE_LATENT_DIM, VqVaeEncoderWeights};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 
-const STATE3DI_WEIGHTS_HEADER: &str = "\
-//! Static `State3Di-v2` 18-Feature Chiral 4D VQ-VAE Encoder Weights (`pvault_3d::state3di_weights`).
+const STATE3DI_WEIGHTS_TRAILER: &str = "\
+/// 32-byte-aligned column-major (transposed) VQ-VAE encoder weight tables for contiguous SIMD FMA
+/// accumulation across the hidden layers (`h1 += x_k * col_k`) and latent layer.
+#[repr(C, align(32))]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct AlignedTransposedVqVaeWeights {
+    pub w1: [[f32; VQVAE_HIDDEN_DIM]; NUM_3DI_FEATURES],
+    pub w2: [[f32; VQVAE_HIDDEN_DIM]; VQVAE_HIDDEN_DIM],
+    pub w3: [[f32; VQVAE_LATENT_DIM]; VQVAE_HIDDEN_DIM],
+}
+
+const _: () = assert!(core::mem::align_of::<AlignedTransposedVqVaeWeights>() == 32);
+
+impl AlignedTransposedVqVaeWeights {
+    /// Transposes `VqVaeEncoderWeights` (`w1`, `w2`, `w3`) into contiguous output-lane columns at
+    /// compile time (`const fn`) or runtime.
+    #[inline]
+    #[must_use]
+    pub const fn from_weights(weights: &VqVaeEncoderWeights) -> Self {
+        let mut w1 = [[0.0f32; VQVAE_HIDDEN_DIM]; NUM_3DI_FEATURES];
+        let mut o = 0usize;
+        while o < VQVAE_HIDDEN_DIM {
+            let mut k = 0usize;
+            while k < NUM_3DI_FEATURES {
+                w1[k][o] = weights.w1[o][k];
+                k += 1;
+            }
+            o += 1;
+        }
+
+        let mut w2 = [[0.0f32; VQVAE_HIDDEN_DIM]; VQVAE_HIDDEN_DIM];
+        let mut o2 = 0usize;
+        while o2 < VQVAE_HIDDEN_DIM {
+            let mut k2 = 0usize;
+            while k2 < VQVAE_HIDDEN_DIM {
+                w2[k2][o2] = weights.w2[o2][k2];
+                k2 += 1;
+            }
+            o2 += 1;
+        }
+
+        let mut w3 = [[0.0f32; VQVAE_LATENT_DIM]; VQVAE_HIDDEN_DIM];
+        let mut o3 = 0usize;
+        while o3 < VQVAE_LATENT_DIM {
+            let mut k3 = 0usize;
+            while k3 < VQVAE_HIDDEN_DIM {
+                w3[k3][o3] = weights.w3[o3][k3];
+                k3 += 1;
+            }
+            o3 += 1;
+        }
+
+        Self { w1, w2, w3 }
+    }
+}
+
+/// Compile-time pre-transposed, 32-byte-aligned `.rodata` static for [`DEFAULT_3DI_VQVAE_WEIGHTS`].
+pub static DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED: AlignedTransposedVqVaeWeights =
+    AlignedTransposedVqVaeWeights::from_weights(&DEFAULT_3DI_VQVAE_WEIGHTS);
+";
+
+fn write_header(buf: &mut String) {
+    let _ = writeln!(
+        buf,
+        "//! Static `State3Di-v2` 18-Feature Chiral {VQVAE_LATENT_DIM}D VQ-VAE Encoder Weights (`pvault_3d::state3di_weights`).
 //!
 //! Architecture & Invariants:
-//! - Encapsulates input standardization (`mean`, `inv_std`), two 16-unit `ReLU` hidden layers
-//!   (`18 -> 16 -> 16`), a 4D latent projection (`16 -> 4`), and 20 4D codebook centroids
+//! - Encapsulates input standardization (`mean`, `inv_std`), two {VQVAE_HIDDEN_DIM}-unit `ReLU` hidden layers
+//!   (`18 -> {VQVAE_HIDDEN_DIM} -> {VQVAE_HIDDEN_DIM}`), a {VQVAE_LATENT_DIM}D latent projection (`{VQVAE_HIDDEN_DIM} -> {VQVAE_LATENT_DIM}`), and 20 {VQVAE_LATENT_DIM}D codebook centroids
 //!   (`S0..=S19` ordered by `Structural3DiGroup` log-odds equivalence clusters).
-//! - 100% first-party weights trained in pure Rust on `afdb_swissprot.p3d` (`CC-BY-4.0`) joined
-//!   with `pfam_a_seed.pvault` + `pfam_a_rp35.pvault` + `Pfam-A.clans.tsv.gz` (`CC0-1.0`).
+//! - 100% first-party weights trained in pure Rust via `pvault train-3di` on zero-leakage
+//!   CATH v4.3.0 + Pfam-A + Pfam-Clan remote structural homologs (strictly disjoint from `SCOPe40`).
 
 /// Number of continuous input features in [`super::state3di::Chiral3DiDescriptor`].
 pub const NUM_3DI_FEATURES: usize = 18;
 
 /// Width of each hidden `ReLU` layer in the `State3Di-v2` VQ-VAE encoder.
-pub const VQVAE_HIDDEN_DIM: usize = 16;
+pub const VQVAE_HIDDEN_DIM: usize = {VQVAE_HIDDEN_DIM};
 
-/// Dimensionality of the continuous latent bottleneck space (`R^4`).
-pub const VQVAE_LATENT_DIM: usize = 4;
+/// Dimensionality of the continuous latent bottleneck space (`R^{VQVAE_LATENT_DIM}`).
+pub const VQVAE_LATENT_DIM: usize = {VQVAE_LATENT_DIM};
 
 /// Number of discrete non-unknown `State3Di` codebook centroids (`S0..=S19`).
 pub const VQVAE_NUM_CENTROIDS: usize = 20;
 
-/// Static weight tables for the `18 -> 16 -> 16 -> 4 -> 20 centroids` VQ-VAE encoder.
+/// Static weight tables for the `18 -> {VQVAE_HIDDEN_DIM} -> {VQVAE_HIDDEN_DIM} -> {VQVAE_LATENT_DIM} -> 20 centroids` VQ-VAE encoder.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct VqVaeEncoderWeights {
+pub struct VqVaeEncoderWeights {{
     pub feature_mean: [f32; NUM_3DI_FEATURES],
     pub feature_inv_std: [f32; NUM_3DI_FEATURES],
     pub w1: [[f32; NUM_3DI_FEATURES]; VQVAE_HIDDEN_DIM],
@@ -42,13 +105,13 @@ pub struct VqVaeEncoderWeights {
     pub w3: [[f32; VQVAE_HIDDEN_DIM]; VQVAE_LATENT_DIM],
     pub b3: [f32; VQVAE_LATENT_DIM],
     pub centroids: [[f32; VQVAE_LATENT_DIM]; VQVAE_NUM_CENTROIDS],
-}
+}}
 
-impl VqVaeEncoderWeights {
-    /// Returns `true` if and only if every weight, bias, standardization statistic, and 4D centroid
+impl VqVaeEncoderWeights {{
+    /// Returns `true` if and only if every weight, bias, standardization statistic, and centroid
     /// coordinate in this table is finite (`!is_nan() && !is_infinite()`).
     #[must_use]
-    pub fn is_all_finite(&self) -> bool {
+    pub fn is_all_finite(&self) -> bool {{
         self.feature_mean.iter().all(|v| v.is_finite())
             && self.feature_inv_std.iter().all(|v| v.is_finite())
             && self.w1.iter().flatten().all(|v| v.is_finite())
@@ -58,8 +121,8 @@ impl VqVaeEncoderWeights {
             && self.w3.iter().flatten().all(|v| v.is_finite())
             && self.b3.iter().all(|v| v.is_finite())
             && self.centroids.iter().flatten().all(|v| v.is_finite())
-    }
-}
+    }}
+}}
 
 /// Default compiled `State3Di-v2` VQ-VAE encoder weights.
 #[expect(
@@ -67,8 +130,9 @@ impl VqVaeEncoderWeights {
     clippy::excessive_precision,
     reason = \"Machine-generated 6-decimal f32 weight tables from pvault train-3di\"
 )]
-pub const DEFAULT_3DI_VQVAE_WEIGHTS: VqVaeEncoderWeights = VqVaeEncoderWeights {
-";
+pub const DEFAULT_3DI_VQVAE_WEIGHTS: VqVaeEncoderWeights = VqVaeEncoderWeights {{"
+    );
+}
 
 fn write_f32_array(buf: &mut String, name: &str, vals: &[f32]) {
     let _ = write!(buf, "    {name}: [");
@@ -96,11 +160,12 @@ fn write_f32_matrix_2d<const COLS: usize>(buf: &mut String, name: &str, rows: &[
     let _ = writeln!(buf, "    ],");
 }
 
-/// Renders the complete `crates/3d/src/state3di_weights.rs` Rust source file for `weights`.
+/// Renders the complete `crates/3d/src/state3di_weights.rs` Rust source file for `weights`
+/// (including `AlignedTransposedVqVaeWeights` and `DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED`).
 #[must_use]
 pub fn format_state3di_weights_rs(weights: &VqVaeEncoderWeights) -> String {
-    let mut out = String::with_capacity(16 * 1024);
-    out.push_str(STATE3DI_WEIGHTS_HEADER);
+    let mut out = String::with_capacity(96 * 1024);
+    write_header(&mut out);
 
     write_f32_array(&mut out, "feature_mean", &weights.feature_mean);
     write_f32_array(&mut out, "feature_inv_std", &weights.feature_inv_std);
@@ -112,7 +177,8 @@ pub fn format_state3di_weights_rs(weights: &VqVaeEncoderWeights) -> String {
     write_f32_array(&mut out, "b3", &weights.b3);
     write_f32_matrix_2d(&mut out, "centroids", &weights.centroids);
 
-    let _ = writeln!(out, "}};");
+    let _ = writeln!(out, "}};\n");
+    out.push_str(STATE3DI_WEIGHTS_TRAILER);
     out
 }
 
@@ -214,6 +280,20 @@ pub fn update_blosum_3di_scores_in_place(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pvault_3d::state3di_weights::DEFAULT_3DI_VQVAE_WEIGHTS;
+
+    #[test]
+    fn test_format_state3di_weights_rs_includes_transposed_static() {
+        let rendered = format_state3di_weights_rs(&DEFAULT_3DI_VQVAE_WEIGHTS);
+        assert!(rendered.contains("pub struct AlignedTransposedVqVaeWeights"));
+        assert!(rendered.contains("pub static DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED"));
+        assert!(rendered.contains(&format!(
+            "pub const VQVAE_HIDDEN_DIM: usize = {VQVAE_HIDDEN_DIM};"
+        )));
+        assert!(rendered.contains(&format!(
+            "pub const VQVAE_LATENT_DIM: usize = {VQVAE_LATENT_DIM};"
+        )));
+    }
 
     #[test]
     fn test_atomic_write_file_round_trip_and_no_leftover_tmp() {

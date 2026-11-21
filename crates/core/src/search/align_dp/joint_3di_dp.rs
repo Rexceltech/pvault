@@ -1017,7 +1017,9 @@ mod tests {
         let mut scratch = AlignerScratch::new();
         let sc = score_joint_1d_3di_into_scratch(&q_aa, &q_3di, &q_aa, &q_3di, 1, 2, &mut scratch)
             .expect("score");
-        assert_eq!(sc.0, 1_200 * (11 + 2 * 9));
+        let s0_diag =
+            i32::from(FOLDSEEK_3DI_SCORES[State3Di::S0.as_usize()][State3Di::S0.as_usize()]);
+        assert_eq!(sc.0, 1_200 * (11 + 2 * s0_diag));
 
         // Negative weight must be rejected by i16 SIMD guard
         let neg_params = JointLocalSwSimdParams {

@@ -168,18 +168,21 @@ impl KarlinAltschulParams {
     };
 
     /// Altschul-Gish EVD-calibrated gapped local SW parameters for joint `1 * BLOSUM62 + 2 * FOLDSEEK_3DI_SCORES`
-    /// with uncoupled Foldseek-equivalent affine gaps (`gap_first = -20, gap_extend = -2`).
+    /// with uncoupled Foldseek-equivalent affine gaps (`gap_first = -20, gap_extend = -2`),
+    /// calibrated via Newton-Raphson Gumbel MLE over random non-homologous alignments of the
+    /// `State3Di-v2` (`18->64->64->4->20`) substitution matrix (`E[S] = -3.3547`).
     pub const JOINT_3DI_1D_GAPPED: Self = Self {
-        lambda: 0.133,
-        k: 0.041,
+        lambda: 0.1656,
+        k: 0.0901,
         h: 0.140,
     };
 
     /// Altschul-Gish EVD-calibrated gapped local SW parameters for pure `2 * FOLDSEEK_3DI_SCORES`
-    /// (`w_1d = 0, w_3di = 2`) with Foldseek-equivalent affine gaps (`gap_first = -20, gap_extend = -2`).
+    /// (`w_1d = 0, w_3di = 2`) with Foldseek-equivalent affine gaps (`gap_first = -20, gap_extend = -2`),
+    /// calibrated via Newton-Raphson Gumbel MLE over random non-homologous alignments.
     pub const PURE_3DI_GAPPED: Self = Self {
-        lambda: 0.118,
-        k: 0.041,
+        lambda: 0.1418,
+        k: 0.0621,
         h: 0.140,
     };
 

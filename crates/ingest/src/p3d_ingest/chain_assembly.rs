@@ -61,6 +61,10 @@ pub struct P3dIngestOptions {
     pub sifts_taxonomy_tsv: Option<PathBuf>,
     pub header_codec: HeaderPageCodec,
     pub error_policy: P3dIngestErrorPolicy,
+    /// When `true` during `merge_p3d_vaults`, recomputes each chain's `State3Di` sequence from its
+    /// reconstructed `State 0` backbone (`extract_3di_sequence_with_gaps`) and rebuilds Section 3
+    /// `State3DiArena` + Section 6 `Syncmer3DiIndex` without raw mmCIF re-ingestion.
+    pub recompute_3di: bool,
 }
 
 impl Default for P3dIngestOptions {
@@ -77,6 +81,7 @@ impl Default for P3dIngestOptions {
             sifts_taxonomy_tsv: None,
             header_codec: HeaderPageCodec::Lz4,
             error_policy: P3dIngestErrorPolicy::SkipMalformedEntries,
+            recompute_3di: false,
         }
     }
 }

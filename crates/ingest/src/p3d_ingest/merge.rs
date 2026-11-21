@@ -7,9 +7,12 @@ use super::chain_assembly::{
 use super::sifts::SiftsCrossRefTable;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::nerf::AnchoredTorsionFrame;
+use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+use pvault_core::packed::pack_3di_5bit;
 use pvault_core::types::{
     ASM_OP_BIOMT_ASSEMBLY1, CanonicalSpan0, DatasetProvenance, LicenseKind, P3D_NO_ASSEMBLY_ENTRY,
-    P3dChainId, P3dSectionKind, RawAssemblyOp, RawChainAssemblyMeta, SeqId, StructureSource,
+    P3dChainId, P3dSectionKind, RawAssemblyOp, RawChainAssemblyMeta, SeqId, State3Di,
+    StructureSource,
 };
 use pvault_storage::backend::{AccessPatternHint, VaultStorage};
 use pvault_storage::format::{p3d_companion_quartet_paths, p3d_pack_companion_path};
@@ -275,6 +278,7 @@ struct MergeVaultChainSink<'a> {
     total_residues: &'a mut u64,
     num_conformations: &'a mut u64,
     preserve_multi_conf_bytes: bool,
+    recompute_3di: bool,
 }
 
 fn resolve_merge_chain_source(
@@ -372,44 +376,106 @@ fn attach_remapped_shard_assembly(
         .unwrap_or(P3D_NO_ASSEMBLY_ENTRY);
 }
 
-fn compute_kabsch_sander_dssp_pcts_q(
-    frame: &AnchoredTorsionFrame,
-    residues: &[pvault_core::types::Residue],
-) -> Option<(u8, u8, u8)> {
-    if residues.is_empty() || frame.torsions.len() != residues.len() {
-        return None;
-    }
-    let atoms = frame.reconstruct_full(residues).ok()?;
-    if atoms.len() != residues.len() {
-        return None;
-    }
-    let dssp = compute_dssp_secondary_structure_with_gaps(&atoms, Some(residues), &frame.gap_runs);
-    Some(quantize_secondary_structure_pcts(
-        dssp.secondary_structure_pcts(),
-    ))
+struct BackboneDerivedFields {
+    helix_pct_q: u8,
+    sheet_pct_q: u8,
+    coil_pct_q: u8,
+    packed_3di: Option<Vec<u8>>,
 }
 
-fn refresh_prepared_chain_kabsch_sander_dssp(prepared: &mut PreparedP3dChain) {
-    let pcts = match &prepared.state0 {
-        pvault_storage::p3d::PreparedState0Payload::PreEncodedConfs(confs) => confs
-            .first()
-            .and_then(|c0| AnchoredTorsionFrame::from_bytes(&c0.bytes).ok())
-            .and_then(|frame| compute_kabsch_sander_dssp_pcts_q(&frame, &prepared.common.residues)),
+fn compute_backbone_derived_fields(
+    frame: &AnchoredTorsionFrame,
+    residues: &[pvault_core::types::Residue],
+    recompute_3di: bool,
+) -> anyhow::Result<BackboneDerivedFields> {
+    anyhow::ensure!(
+        frame.torsions.len() == residues.len(),
+        "State 0 torsion frame length ({}) != residue count ({})",
+        frame.torsions.len(),
+        residues.len()
+    );
+    let atoms = frame
+        .reconstruct_full(residues)
+        .map_err(|e| anyhow::anyhow!("State 0 backbone reconstruction failed: {e}"))?;
+    anyhow::ensure!(
+        atoms.len() == residues.len(),
+        "Reconstructed atom count ({}) != residue count ({})",
+        atoms.len(),
+        residues.len()
+    );
+    let dssp = compute_dssp_secondary_structure_with_gaps(&atoms, Some(residues), &frame.gap_runs);
+    let (helix_pct_q, sheet_pct_q, coil_pct_q) =
+        quantize_secondary_structure_pcts(dssp.secondary_structure_pcts());
+    let packed_3di = if recompute_3di {
+        let states = extract_3di_sequence_with_gaps(&atoms, &frame.gap_runs);
+        Some(pack_3di_5bit(&states))
+    } else {
+        None
+    };
+    Ok(BackboneDerivedFields {
+        helix_pct_q,
+        sheet_pct_q,
+        coil_pct_q,
+        packed_3di,
+    })
+}
+
+fn decode_state0_frame_for_refresh(
+    state0: &pvault_storage::p3d::PreparedState0Payload,
+) -> anyhow::Result<std::borrow::Cow<'_, AnchoredTorsionFrame>> {
+    match state0 {
+        pvault_storage::p3d::PreparedState0Payload::PreEncodedConfs(confs) => {
+            let c0 = confs
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("Prepared chain has 0 conformations"))?;
+            let frame = AnchoredTorsionFrame::from_bytes(&c0.bytes)
+                .map_err(|e| anyhow::anyhow!("Failed to decode State 0 frame bytes: {e}"))?;
+            Ok(std::borrow::Cow::Owned(frame))
+        }
         pvault_storage::p3d::PreparedState0Payload::RawBytes(bytes) => {
-            AnchoredTorsionFrame::from_bytes(bytes)
-                .ok()
-                .and_then(|frame| {
-                    compute_kabsch_sander_dssp_pcts_q(&frame, &prepared.common.residues)
-                })
+            let frame = AnchoredTorsionFrame::from_bytes(bytes)
+                .map_err(|e| anyhow::anyhow!("Failed to decode raw State 0 frame bytes: {e}"))?;
+            Ok(std::borrow::Cow::Owned(frame))
         }
         pvault_storage::p3d::PreparedState0Payload::WithVariants { state0, .. } => {
-            compute_kabsch_sander_dssp_pcts_q(state0, &prepared.common.residues)
+            Ok(std::borrow::Cow::Borrowed(state0))
         }
-    };
-    if let Some((h_q, s_q, c_q)) = pcts {
-        prepared.common.helix_pct_q = h_q;
-        prepared.common.sheet_pct_q = s_q;
-        prepared.common.coil_pct_q = c_q;
+    }
+}
+
+fn refresh_prepared_chain_backbone_derived_fields(
+    prepared: &mut PreparedP3dChain,
+    recompute_3di: bool,
+) -> anyhow::Result<()> {
+    let n = prepared.common.residues.len();
+    if n < 3 {
+        if recompute_3di {
+            let states = vec![State3Di::Unknown; n];
+            prepared.common.packed_3di = pack_3di_5bit(&states);
+        }
+        if n == 0 {
+            return Ok(());
+        }
+    }
+    let decoded = decode_state0_frame_for_refresh(&prepared.state0);
+    let computed = decoded.and_then(|frame| {
+        compute_backbone_derived_fields(frame.as_ref(), &prepared.common.residues, recompute_3di)
+    });
+    match computed {
+        Ok(fields) => {
+            prepared.common.helix_pct_q = fields.helix_pct_q;
+            prepared.common.sheet_pct_q = fields.sheet_pct_q;
+            prepared.common.coil_pct_q = fields.coil_pct_q;
+            if let Some(packed) = fields.packed_3di {
+                prepared.common.packed_3di = packed;
+            }
+            Ok(())
+        }
+        Err(err) if recompute_3di => Err(anyhow::anyhow!(
+            "Failed to recompute State3Di for chain '{}': {err}",
+            prepared.common.accession
+        )),
+        Err(_) => Ok(()),
     }
 }
 
@@ -427,9 +493,10 @@ fn flush_merged_chain_batch(
     if batch.is_empty() {
         return Ok(());
     }
-    batch
-        .par_iter_mut()
-        .for_each(|item| refresh_prepared_chain_kabsch_sander_dssp(&mut item.prepared));
+    let recompute_3di = sink.recompute_3di;
+    batch.par_iter_mut().try_for_each(|item| {
+        refresh_prepared_chain_backbone_derived_fields(&mut item.prepared, recompute_3di)
+    })?;
 
     for mut item in batch.drain(..) {
         let pre_sifts_span = item.prepared.span;
@@ -647,6 +714,7 @@ pub fn merge_p3d_vaults(
             total_residues: &mut total_residues,
             num_conformations: &mut num_conformations,
             preserve_multi_conf_bytes,
+            recompute_3di: options.recompute_3di,
         };
         append_vault_chains_to_writer(
             reader,

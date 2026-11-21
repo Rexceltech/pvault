@@ -688,6 +688,22 @@ fn test_query_syncmer_shortlist_empty_buckets_returns_authoritative_empty_above_
     assert_eq!(batch, seq);
 }
 
+fn best_cross_group_3di_sub(st: pvault_core::types::State3Di) -> pvault_core::types::State3Di {
+    use pvault_core::blosum::FOLDSEEK_3DI_SCORES;
+    use pvault_core::search::Structural3DiGroup;
+    use pvault_core::types::State3Di;
+
+    let g0 = Structural3DiGroup::from_state3di(st);
+    let row = &FOLDSEEK_3DI_SCORES[st.as_usize()];
+    State3Di::ALL
+        .iter()
+        .copied()
+        .take(20)
+        .filter(|&cand| Structural3DiGroup::from_state3di(cand) != g0)
+        .max_by_key(|&cand| row[cand.as_usize()])
+        .unwrap_or(st)
+}
+
 #[test]
 fn test_scored_syncmer_3di_expansion_recalls_remote_homolog() {
     use pvault_core::search::{
@@ -702,13 +718,11 @@ fn test_scored_syncmer_3di_expansion_recalls_remote_homolog() {
     .into_iter()
     .map(|i| State3Di::ALL[i])
     .collect();
-    // Remote structural homolog with cross-group high-scoring substitutions (`S12->S6`, `S4->S17`, `S16->S18`)
+    // Remote structural homolog with cross-group high-scoring substitutions derived from FOLDSEEK_3DI_SCORES
     let mut remote_homolog = query_3di.clone();
-    remote_homolog[1] = State3Di::S17;
-    remote_homolog[4] = State3Di::S6;
-    remote_homolog[6] = State3Di::S18;
-    remote_homolog[18] = State3Di::S6;
-    remote_homolog[20] = State3Di::S17;
+    for pos in [1usize, 4, 6, 18, 20] {
+        remote_homolog[pos] = best_cross_group_3di_sub(query_3di[pos]);
+    }
 
     let decoys: Vec<Vec<State3Di>> = (0..8)
         .map(|k| {

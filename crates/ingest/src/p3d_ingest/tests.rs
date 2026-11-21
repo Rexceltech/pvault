@@ -1637,3 +1637,191 @@ fn test_merge_3d_upgrades_dihedral_ss_to_kabsch_sander_dssp_and_refreshes_stats(
         2
     );
 }
+
+struct Stale3DiFixture {
+    p3d_path: std::path::PathBuf,
+    poisoned_3di: Vec<pvault_core::types::State3Di>,
+    expected_3di: Vec<pvault_core::types::State3Di>,
+    expected_dssp: (u8, u8, u8),
+    gaps: Vec<pvault_core::types::PolymerGapRun>,
+    zn: pvault_core::types::CofactorCode,
+}
+
+fn build_stale_3di_multi_conf_fixture(dir: &std::path::Path) -> Stale3DiFixture {
+    use pvault_3d::conf_delta::ConformationDelta;
+    use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+    use pvault_core::types::{
+        CanonicalSpan0, CofactorCode, PolymerGapRun, Residue, State3Di, StructureSource,
+    };
+    use pvault_storage::p3d::format::{P3dChainInput, P3dVariantInput};
+    use pvault_storage::p3d::writer::{StructureVaultWriter, quantize_secondary_structure_pcts};
+
+    let seq: Vec<Residue> = (0..36usize)
+        .map(|i| Residue::ALL[(i * 5 + 1) % 20])
+        .collect();
+    let angles_0: Vec<(f32, f32, f32)> = (0..36)
+        .map(|i| {
+            if i < 18 {
+                (-1.05, -0.78, core::f32::consts::PI)
+            } else {
+                (-2.15, 2.25, core::f32::consts::PI)
+            }
+        })
+        .collect();
+    let mut angles_1 = angles_0.clone();
+    angles_1[10] = (-1.15, -0.65, core::f32::consts::PI);
+
+    let atoms_0 = synthesize_ideal_backbone(&seq, &angles_0);
+    let atoms_1 = synthesize_ideal_backbone(&seq, &angles_1);
+    let gaps = vec![PolymerGapRun {
+        atom_idx: 18,
+        missing_residues: 5,
+    }];
+    let frame_0 = AnchoredTorsionFrame::from_cartesian_with_gaps(&seq, &atoms_0, None, &gaps)
+        .expect("frame_0");
+    let frame_1 = AnchoredTorsionFrame::from_cartesian_with_gaps(&seq, &atoms_1, None, &gaps)
+        .expect("frame_1");
+    let delta = ConformationDelta::extract(&frame_0, &frame_1, 0).expect("delta");
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+
+    let reconstructed = frame_0.reconstruct_full(&seq).expect("reconstruct");
+    let expected_3di = extract_3di_sequence_with_gaps(&reconstructed, &frame_0.gap_runs);
+    let expected_dssp = quantize_secondary_structure_pcts(
+        compute_dssp_secondary_structure_with_gaps(&reconstructed, Some(&seq), &frame_0.gap_runs)
+            .secondary_structure_pcts(),
+    );
+    let poisoned_3di = vec![State3Di::S19; seq.len()];
+    assert_ne!(poisoned_3di, expected_3di);
+
+    let p3d_path = dir.join("stale_3di.p3d");
+    let mut w = StructureVaultWriter::new().with_spool_dir(dir);
+    w.add_chain(P3dChainInput {
+        accession: "1REC_A".to_owned(),
+        secondary_accession: Some("P12345".to_owned()),
+        description: "Multi-conf gapped cofactor chain".to_owned(),
+        tax_id: None,
+        residues: seq,
+        span: CanonicalSpan0::from_raw(0, 36).unwrap(),
+        resolution: None,
+        source: StructureSource::WwPdb,
+        col0_quality_q: 20,
+        col1_worst_quality_q: 30,
+        states_3di: poisoned_3di.clone(),
+        state0_frame: frame_0,
+        variants: vec![P3dVariantInput {
+            delta,
+            condition_dict_id: 1,
+            source: StructureSource::WwPdb,
+            mean_quality_q: 22,
+        }],
+        bound_cofactors: vec![zn],
+        cofactor_contact_positions: vec![4, 12],
+    })
+    .unwrap();
+    w.finish(&p3d_path).unwrap();
+
+    Stale3DiFixture {
+        p3d_path,
+        poisoned_3di,
+        expected_3di,
+        expected_dssp,
+        gaps,
+        zn,
+    }
+}
+
+#[test]
+fn test_merge_p3d_vaults_recompute_3di_refreshes_arena_and_syncmer_index_preserving_ensemble() {
+    use pvault_core::search::extract_open_syncmers_3di;
+    use pvault_core::types::P3dChainId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_stale_3di_multi_conf_fixture(dir.path());
+
+    // 1. Default merge (recompute_3di: false) preserves stored poisoned 3Di tokens verbatim
+    let preserved_p3d = dir.path().join("preserved_3di.p3d");
+    merge_p3d_vaults(
+        std::slice::from_ref(&fx.p3d_path),
+        &preserved_p3d,
+        &P3dIngestOptions::default(),
+    )
+    .unwrap();
+    let pres_reader = StructureVaultReader::open_path(&preserved_p3d).unwrap();
+    let cid0 = P3dChainId::new(0).unwrap();
+    assert_eq!(pres_reader.unpack_chain_3di(cid0).unwrap(), fx.poisoned_3di);
+
+    // 2. merge-3d --recompute-3di refreshes Section 3 State3DiArena & Section 6 Syncmer3DiIndex
+    //    while preserving multi-conformation variants, gap_runs, cofactors, and DSSP pcts
+    let refreshed_p3d = dir.path().join("refreshed_3di.p3d");
+    merge_p3d_vaults(
+        &[fx.p3d_path],
+        &refreshed_p3d,
+        &P3dIngestOptions {
+            recompute_3di: true,
+            ..P3dIngestOptions::default()
+        },
+    )
+    .unwrap();
+    let ref_reader = StructureVaultReader::open_path(&refreshed_p3d).unwrap();
+    assert_eq!(ref_reader.unpack_chain_3di(cid0).unwrap(), fx.expected_3di);
+
+    let syncmer_view = ref_reader
+        .syncmer_3di_index()
+        .expect("rebuilt Section 6 Syncmer3DiIndex");
+    let mut expected_buckets = Vec::new();
+    extract_open_syncmers_3di(&fx.expected_3di, &mut expected_buckets);
+    assert!(!expected_buckets.is_empty());
+    for bucket in expected_buckets {
+        assert!(
+            !syncmer_view.bucket_words(bucket).is_empty(),
+            "rebuilt Syncmer3DiIndex missing refreshed bucket {bucket:?}"
+        );
+    }
+
+    let resolved = ref_reader.load_chain(cid0).unwrap();
+    assert_eq!(resolved.ensemble.variant_deltas.len(), 1);
+    assert_eq!(resolved.ensemble.state0.gap_runs, fx.gaps);
+    assert_eq!(resolved.bound_cofactors, vec![fx.zn]);
+    assert_eq!(resolved.cofactor_contact_positions, vec![4, 12]);
+    let soa = ref_reader.index_view().soa_3d();
+    assert_eq!(
+        (soa.helix_pct_q(0), soa.sheet_pct_q(0), soa.coil_pct_q(0)),
+        fx.expected_dssp
+    );
+}
+
+#[test]
+fn test_merge_p3d_vaults_recompute_3di_fails_loudly_on_corrupt_state0() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = build_stale_3di_multi_conf_fixture(dir.path());
+
+    // Corrupt bytes inside the encoded State 0 NeRF frame payload in .p3d.pack
+    let pack_path = dir.path().join("stale_3di.p3d.pack");
+    let mut pack_bytes = fs::read(&pack_path).unwrap();
+    let len = pack_bytes.len();
+    for b in &mut pack_bytes[len.saturating_sub(32)..] {
+        *b ^= 0xFF;
+    }
+    fs::write(&pack_path, pack_bytes).unwrap();
+
+    let failed_out = dir.path().join("should_fail.p3d");
+    let err = merge_p3d_vaults(
+        &[fx.p3d_path],
+        &failed_out,
+        &P3dIngestOptions {
+            recompute_3di: true,
+            ..P3dIngestOptions::default()
+        },
+    )
+    .expect_err("corrupt State 0 frame must fail loudly under --recompute-3di");
+    assert!(
+        err.to_string().contains("recompute-3di")
+            || err.to_string().contains("State 0")
+            || err.to_string().contains("frame")
+            || err.to_string().contains("CRC")
+            || err.to_string().contains("corrupt"),
+        "unexpected error context: {err}"
+    );
+}

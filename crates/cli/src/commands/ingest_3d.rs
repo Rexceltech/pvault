@@ -270,6 +270,7 @@ pub(crate) fn cmd_merge_3d(args: &Merge3dArgs, compute_threads: usize) -> anyhow
             .and_then(crate::CliStructureSource::to_source_override),
         sifts_uniprot_tsv: args.sifts.clone(),
         sifts_taxonomy_tsv: args.sifts_taxonomy.clone(),
+        recompute_3di: args.recompute_3di,
         ..P3dIngestOptions::default()
     };
     let stats = merge_p3d_vaults(&args.input, &args.output, &options)?;
@@ -340,12 +341,103 @@ pub(crate) fn cmd_export_pdb(
     Ok(())
 }
 
+fn print_train_3di_report(
+    report: &pvault_3d_train::Train3diReport,
+    elapsed: std::time::Duration,
+    peak_rss: f64,
+) {
+    println!(
+        "State3Di-v2 Training Complete in {:.2?} (Peak RSS: {:.1} MiB)\n  Zero-Leakage Exclusions:   scope40_pdb4={}, scope40_uniprot={}, by_src={}, by_pdb={}, by_uniprot={}, by_seqhash={}, cath_val_chains={}, slices_by_hash={}\n  Joined CATH Train:         {} superfamilies ({} domains); Pfam: {} families (Clans: {}, Domains: {})\n  Domain Pairs Sampled:      {} (CATH={}, Clans={}, Within={}; Refined 3D: {})\n  Homologous Residue Pairs:  {}\n  Winning Seed Index:        {} (VQ-VAE Loss: {:.4}, MI: {:.4} bits, E[S]: {:.4}, Range: {}..={}, MeanDiag: {:.2})\n  Centroid Occupancy Range:  {:.2}% .. {:.2}%",
+        elapsed,
+        peak_rss,
+        report.zero_leakage.excluded_scope40_pdb_ids,
+        report.zero_leakage.excluded_scope40_uniprot_acs,
+        report.zero_leakage.excluded_p3d_chains_by_source,
+        report.zero_leakage.excluded_p3d_chains_by_pdb,
+        report.zero_leakage.excluded_p3d_chains_by_uniprot,
+        report.zero_leakage.excluded_p3d_chains_by_seq_hash,
+        report.zero_leakage.excluded_cath_val_chains,
+        report.zero_leakage.excluded_domain_slices_by_seq_hash,
+        report.joined_cath_train_superfamilies,
+        report.joined_cath_train_domains,
+        report.joined_pfam_families,
+        report.joined_pfam_clans,
+        report.joined_domains_total,
+        report.candidate_domain_pairs,
+        report.cath_candidate_pairs,
+        report.clan_candidate_pairs,
+        report.within_candidate_pairs,
+        report.refined_domain_pairs,
+        report.homologous_residue_pairs,
+        report.winning_seed_index,
+        report.winning_vqvae_loss,
+        report.mutual_information_bits,
+        report.expected_bg_score,
+        report.matrix_min_score,
+        report.matrix_max_score,
+        report.matrix_mean_diag,
+        report.min_centroid_occupancy_pct,
+        report.max_centroid_occupancy_pct,
+    );
+    if let Some(ref cv) = report.cath_validation {
+        println!(
+            "  Held-Out CATH Validation:  Joint Sfam ROC1={:.4}, Pure-3Di Sfam ROC1={:.4} (Domains={}, Queries={}, EVD lambda_joint={:.4}/K={:.4}, lambda_pure={:.4}/K={:.4})",
+            cv.joint_superfamily_roc1,
+            cv.pure_3di_superfamily_roc1,
+            cv.total_domains,
+            cv.evaluated_queries,
+            cv.lambda_joint,
+            cv.k_joint,
+            cv.lambda_pure_3di,
+            cv.k_pure_3di,
+        );
+    }
+    if let Some(ref leg) = report.legacy_scope40 {
+        println!(
+            "  SCOPe40 Legacy Grid:       Family={:.4}, Superfamily={:.4}, Fold={:.4}, Composite={:.4} (Queries={})",
+            leg.family_auc_1st_fp,
+            leg.superfamily_auc_1st_fp,
+            leg.fold_auc_1st_fp,
+            leg.weighted_composite_auc,
+            leg.evaluated_queries,
+        );
+    }
+    if let Some(ref tr) = report.trained_scope40 {
+        println!(
+            "  SCOPe40 State3Di-v2:       Family={:.4}, Superfamily={:.4}, Fold={:.4}, Composite={:.4} (Queries={})",
+            tr.family_auc_1st_fp,
+            tr.superfamily_auc_1st_fp,
+            tr.fold_auc_1st_fp,
+            tr.weighted_composite_auc,
+            tr.evaluated_queries,
+        );
+    }
+    if let Some(ref wp) = report.wrote_weights_path {
+        println!("  Wrote VQ-VAE Weights:      {wp}");
+    }
+    if let Some(ref bp) = report.wrote_blosum_path {
+        println!("  Updated BLOSUM 3Di Scores: {bp}");
+    }
+}
+
 pub(crate) fn cmd_train_3di(args: &Train3diArgs) -> anyhow::Result<()> {
+    if args.vault.is_empty() && args.cath_list.is_none() {
+        anyhow::bail!(
+            "At least one of --vault or --cath-list must be provided to pvault train-3di"
+        );
+    }
+    if args.cath_list.is_some() != args.cath_boundaries.is_some() {
+        anyhow::bail!("--cath-list and --cath-boundaries must be provided together");
+    }
     let t0 = Instant::now();
     let cfg = Train3diConfig {
         p3d_path: &args.p3d,
         vault_paths: &args.vault,
         clans_tsv_path: args.clans_tsv.as_deref(),
+        cath_list_path: args.cath_list.as_deref(),
+        cath_boundaries_path: args.cath_boundaries.as_deref(),
+        exclude_scope40_path: args.exclude_scope40.as_deref(),
+        cath_val_fraction_pct: args.cath_val_pct,
         scope40_p3d_path: args.scope40_p3d.as_deref(),
         min_plddt: args.min_plddt,
         max_domain_pairs: args.max_domain_pairs,
@@ -361,48 +453,7 @@ pub(crate) fn cmd_train_3di(args: &Train3diArgs) -> anyhow::Result<()> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!(
-            "State3Di-v2 Training Complete in {:.2?} (Peak RSS: {:.1} MiB)\n  Joined Pfam Families:      {} (Clans: {}, Total Domains: {})\n  Domain Pairs Sampled:      {} (Refined 3D Alignments: {})\n  Homologous Residue Pairs:  {}\n  Winning Seed Index:        {} (VQ-VAE Loss: {:.4}, MI: {:.4} bits)\n  Centroid Occupancy Range:  {:.2}% .. {:.2}%",
-            elapsed,
-            peak_rss,
-            report.joined_pfam_families,
-            report.joined_pfam_clans,
-            report.joined_domains_total,
-            report.candidate_domain_pairs,
-            report.refined_domain_pairs,
-            report.homologous_residue_pairs,
-            report.winning_seed_index,
-            report.winning_vqvae_loss,
-            report.mutual_information_bits,
-            report.min_centroid_occupancy_pct,
-            report.max_centroid_occupancy_pct,
-        );
-        if let Some(ref leg) = report.legacy_scope40 {
-            println!(
-                "  SCOPe40 Legacy Grid:       Family={:.4}, Superfamily={:.4}, Fold={:.4}, Composite={:.4} (Queries={})",
-                leg.family_auc_1st_fp,
-                leg.superfamily_auc_1st_fp,
-                leg.fold_auc_1st_fp,
-                leg.weighted_composite_auc,
-                leg.evaluated_queries,
-            );
-        }
-        if let Some(ref tr) = report.trained_scope40 {
-            println!(
-                "  SCOPe40 State3Di-v2:       Family={:.4}, Superfamily={:.4}, Fold={:.4}, Composite={:.4} (Queries={})",
-                tr.family_auc_1st_fp,
-                tr.superfamily_auc_1st_fp,
-                tr.fold_auc_1st_fp,
-                tr.weighted_composite_auc,
-                tr.evaluated_queries,
-            );
-        }
-        if let Some(ref wp) = report.wrote_weights_path {
-            println!("  Wrote VQ-VAE Weights:      {wp}");
-        }
-        if let Some(ref bp) = report.wrote_blosum_path {
-            println!("  Updated BLOSUM 3Di Scores: {bp}");
-        }
+        print_train_3di_report(&report, elapsed, peak_rss);
     }
     Ok(())
 }
