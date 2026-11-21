@@ -104,26 +104,28 @@ fn insert_structure_chain_optional_fields(
     sort: FilterSortOrder,
 ) {
     use pvault_query::dsl::SelectColumn as Sc;
-    if (matches!(sort, FilterSortOrder::HingeRmsdDesc)
-        || select_requests_column(select, &[Sc::HingeResidues]))
+    if (sort.is_hinge_rmsd_sort() || select_requests_column(select, &[Sc::HingeResidues]))
         && let Some(hr) = chain.hinge_residues
     {
         map.insert("hinge_residues".to_owned(), json!(hr));
     }
-    if (matches!(sort, FilterSortOrder::HingeRmsdDesc)
-        || select_requests_column(select, &[Sc::HingeRmsd]))
+    if (sort.is_hinge_rmsd_sort() || select_requests_column(select, &[Sc::HingeRmsd]))
         && let Some(rmsd) = chain.hinge_rmsd
     {
         map.insert("hinge_rmsd".to_owned(), json!(rmsd));
     }
-    if (matches!(sort, FilterSortOrder::HelixPctDesc)
-        || select_requests_column(select, &[Sc::HelixPct]))
+    if (matches!(
+        sort,
+        FilterSortOrder::HelixPctDesc | FilterSortOrder::HelixPctAsc
+    ) || select_requests_column(select, &[Sc::HelixPct]))
         && let Some(h) = chain.helix_pct
     {
         map.insert("helix_pct".to_owned(), json!(h));
     }
-    if (matches!(sort, FilterSortOrder::SheetPctDesc)
-        || select_requests_column(select, &[Sc::SheetPct]))
+    if (matches!(
+        sort,
+        FilterSortOrder::SheetPctDesc | FilterSortOrder::SheetPctAsc
+    ) || select_requests_column(select, &[Sc::SheetPct]))
         && let Some(s) = chain.sheet_pct
     {
         map.insert("sheet_pct".to_owned(), json!(s));

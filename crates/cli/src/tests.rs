@@ -653,6 +653,39 @@ fn test_cli_query_subcommand_parse_and_execute_vault_union_and_structures() -> a
 }
 
 #[test]
+fn test_cli_query_reverse_p3d_sorts() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    write_cli_query_fixtures(tmp.path())?;
+    for order in [
+        "plddt_asc",
+        "resolution_desc",
+        "hinge_rmsd_asc",
+        "helix_pct_asc",
+        "sheet_pct_asc",
+    ] {
+        let rev_out = tmp.path().join(format!("struct_{order}.json"));
+        cmd_query(
+            &QueryArgs {
+                statement: format!("FROM structures ORDER BY {order} LIMIT 5"),
+                vault: Vec::new(),
+                data_dir: Some(tmp.path().to_path_buf()),
+                format: CliOutputFormat::Json,
+                all: false,
+                histograms: false,
+                explain: false,
+                output: Some(rev_out.clone()),
+            },
+            None,
+        )?;
+        let rev_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&rev_out)?)?;
+        assert_eq!(rev_val["kind"].as_str(), Some("structures"));
+        assert_eq!(rev_val["sort"].as_str(), Some(order));
+        assert_eq!(rev_val["chains"][0]["accession"].as_str(), Some("2XYZ_A"));
+    }
+    Ok(())
+}
+
+#[test]
 fn test_cli_query_federated_all_ordinals_ranked_and_arch() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     write_cli_query_fixtures(tmp.path())?;

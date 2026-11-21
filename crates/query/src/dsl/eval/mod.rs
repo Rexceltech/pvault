@@ -144,6 +144,18 @@ impl DslSortedPageTarget for sort::RankedSeqIds {
 }
 
 #[inline]
+pub(crate) fn validate_sort_chain_window(
+    page: FilterPageRequest,
+    sort_chain: super::ast::FilterSortChain,
+) -> anyhow::Result<u64> {
+    if sort_chain.is_ordinal() {
+        Ok(page.offset.saturating_add(u64::from(page.limit)))
+    } else {
+        validate_sort_window(page, &sort_chain.format_wire())
+    }
+}
+
+#[inline]
 fn validate_sort_window(page: FilterPageRequest, sort_label: &str) -> anyhow::Result<u64> {
     let window = page.offset.saturating_add(u64::from(page.limit));
     if window > MAX_SORT_WINDOW {
@@ -960,6 +972,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
     ) -> anyhow::Result<Vec<sort::RankedMultiKeySeqId>> {
         let eval = self.with_float_precision(page.float_precision);
         let sort_chain = page.effective_sort_chain();
+        validate_sort_chain_window(page, sort_chain)?;
         if sort_chain.len() <= 1 {
             let single = eval.select_sorted_page_ranked_ids_for_expr(expr, candidates, page)?;
             return Ok(single
@@ -990,6 +1003,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
     ) -> anyhow::Result<Vec<sort::RankedMultiKeySeqId>> {
         let eval = self.with_float_precision(page.float_precision);
         let sort_chain = page.effective_sort_chain();
+        validate_sort_chain_window(page, sort_chain)?;
         if sort_chain.len() <= 1 {
             let single = eval.select_sorted_page_ranked_ids(bitmap, page, filter_expr)?;
             return Ok(single
@@ -1017,6 +1031,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
     ) -> anyhow::Result<O::Output> {
         let eval = self.with_float_precision(page.float_precision);
         let sort_chain = page.effective_sort_chain();
+        let window = validate_sort_chain_window(page, sort_chain)?;
         let opt = optimize_filter_expr_with_config(
             expr,
             OptimizerConfig::for_vault(
@@ -1029,7 +1044,6 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             return Ok(O::Output::default());
         }
         let primary_sort = sort_chain.primary();
-        let window = page.offset.saturating_add(u64::from(page.limit));
         let legacy_capped_bypass = sort::OverflowSortSpec::from_filter_sort_order(primary_sort)
             .is_some()
             && eval
@@ -1066,6 +1080,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         expr: &FilterExpr,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        validate_sort_chain_window(page, page.effective_sort_chain())?;
         if page.limit == 0 {
             return Ok(Vec::new());
         }
@@ -1401,6 +1416,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<O::Output> {
         let sort_chain = page.effective_sort_chain();
+        validate_sort_chain_window(page, sort_chain)?;
         let total = bitmap.len();
         if page.limit == 0 || page.offset >= total {
             return Ok(O::Output::default());

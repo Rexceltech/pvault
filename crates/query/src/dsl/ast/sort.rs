@@ -5,7 +5,7 @@ use std::fmt;
 
 use super::dto::{FilterFloatPrecision, FilteredClusterRecordDto, FilteredSeqRecordDto};
 
-/// Closed 47-variant sort order for sequence filter and motif search results
+/// Closed 52-variant sort order for sequence filter and motif search results
 /// (`Option<FilterSortOrder>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -124,6 +124,16 @@ pub enum FilterSortOrder {
     CentroidLenAsc = 46,
     /// Longest cluster centroid sequence length first (`RawClusterMeta.centroid_len` Desc).
     CentroidLenDesc = 47,
+    /// Lowest `.p3d` State 0 mean `pLDDT` confidence score first (`NULLS LAST`).
+    PlddtAsc = 48,
+    /// Coarsest (highest) `.p3d` experimental resolution in Ångströms first (`NULLS LAST`).
+    ResolutionDesc = 49,
+    /// Smallest `.p3d` conformational hinge backbone RMSD in Ångströms first (`NULLS LAST`).
+    HingeRmsdAsc = 50,
+    /// Lowest `.p3d` State 0 $\alpha$-helix percentage first (`NULLS LAST`).
+    HelixPctAsc = 51,
+    /// Lowest `.p3d` State 0 $\beta$-sheet percentage first (`NULLS LAST`).
+    SheetPctAsc = 52,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<FilterSortOrder>>() == 1);
@@ -200,26 +210,44 @@ impl FilterSortOrder {
             "fcr_asc" => Some(Self::FcrAsc),
             "fcr_desc" => Some(Self::FcrDesc),
             "plddt_desc" => Some(Self::PlddtDesc),
+            "plddt_asc" => Some(Self::PlddtAsc),
             "resolution_asc" => Some(Self::ResolutionAsc),
+            "resolution_desc" => Some(Self::ResolutionDesc),
             "hinge_rmsd_desc" => Some(Self::HingeRmsdDesc),
+            "hinge_rmsd_asc" => Some(Self::HingeRmsdAsc),
             "helix_pct_desc" => Some(Self::HelixPctDesc),
+            "helix_pct_asc" => Some(Self::HelixPctAsc),
             "sheet_pct_desc" => Some(Self::SheetPctDesc),
+            "sheet_pct_asc" => Some(Self::SheetPctAsc),
             _ => None,
         }
     }
 
-    /// Returns `true` iff this sort key targets a `.p3d` structural metric (`Wave 2C`).
+    /// Returns `true` iff this sort key targets a `.p3d` structural metric (`INV-P3D-SORT-KEYS-5`).
     #[inline]
     #[must_use]
     pub const fn is_p3d_sort(self) -> bool {
         matches!(
             self,
             Self::PlddtDesc
+                | Self::PlddtAsc
                 | Self::ResolutionAsc
+                | Self::ResolutionDesc
                 | Self::HingeRmsdDesc
+                | Self::HingeRmsdAsc
                 | Self::HelixPctDesc
+                | Self::HelixPctAsc
                 | Self::SheetPctDesc
+                | Self::SheetPctAsc
         )
+    }
+
+    /// Returns `true` iff this sort key sorts by `.p3d` conformational hinge backbone RMSD
+    /// (`hinge_rmsd_desc` or `hinge_rmsd_asc`, `INV-P3D-HINGE-NULL-PARITY-7`).
+    #[inline]
+    #[must_use]
+    pub const fn is_hinge_rmsd_sort(self) -> bool {
+        matches!(self, Self::HingeRmsdDesc | Self::HingeRmsdAsc)
     }
 
     /// Returns a canonical metric family ID (`1..=26`) used to detect duplicate sort columns in [`FilterSortChain`].
@@ -247,11 +275,11 @@ impl FilterSortOrder {
             Self::AromaticPctAsc | Self::AromaticPctDesc => 18,
             Self::ProPctAsc | Self::ProPctDesc => 19,
             Self::FcrAsc | Self::FcrDesc => 20,
-            Self::PlddtDesc => 21,
-            Self::ResolutionAsc => 22,
-            Self::HingeRmsdDesc => 23,
-            Self::HelixPctDesc => 24,
-            Self::SheetPctDesc => 25,
+            Self::PlddtDesc | Self::PlddtAsc => 21,
+            Self::ResolutionAsc | Self::ResolutionDesc => 22,
+            Self::HingeRmsdDesc | Self::HingeRmsdAsc => 23,
+            Self::HelixPctDesc | Self::HelixPctAsc => 24,
+            Self::SheetPctDesc | Self::SheetPctAsc => 25,
             Self::CentroidLenAsc | Self::CentroidLenDesc => 26,
         }
     }
@@ -300,10 +328,15 @@ impl FilterSortOrder {
             Self::FcrAsc => "fcr_asc",
             Self::FcrDesc => "fcr_desc",
             Self::PlddtDesc => "plddt_desc",
+            Self::PlddtAsc => "plddt_asc",
             Self::ResolutionAsc => "resolution_asc",
+            Self::ResolutionDesc => "resolution_desc",
             Self::HingeRmsdDesc => "hinge_rmsd_desc",
+            Self::HingeRmsdAsc => "hinge_rmsd_asc",
             Self::HelixPctDesc => "helix_pct_desc",
+            Self::HelixPctAsc => "helix_pct_asc",
             Self::SheetPctDesc => "sheet_pct_desc",
+            Self::SheetPctAsc => "sheet_pct_asc",
             Self::CovAsc => "cov_asc",
             Self::A280Asc => "a280_asc",
             Self::CentroidLenAsc => "centroid_len_asc",
@@ -427,12 +460,17 @@ impl FilterSortOrder {
             Self::A280Asc => a.biophysics.a280.total_cmp(&b.biophysics.a280),
             Self::CentroidLenAsc => a.centroid_len.cmp(&b.centroid_len),
             Self::CentroidLenDesc => b.centroid_len.cmp(&a.centroid_len),
-            // Wave 2C: `.p3d` structural sorts fail closed before record materialization.
+            // `.p3d` structural sorts evaluate in `.p3d` rank space before record materialization.
             Self::PlddtDesc
+            | Self::PlddtAsc
             | Self::ResolutionAsc
+            | Self::ResolutionDesc
             | Self::HingeRmsdDesc
+            | Self::HingeRmsdAsc
             | Self::HelixPctDesc
-            | Self::SheetPctDesc => core::cmp::Ordering::Equal,
+            | Self::HelixPctAsc
+            | Self::SheetPctDesc
+            | Self::SheetPctAsc => core::cmp::Ordering::Equal,
         }
     }
 
@@ -549,6 +587,18 @@ impl FilterSortChain {
     pub fn as_slice(&self) -> &[FilterSortOrder] {
         let n = (self.len as usize).clamp(1, MAX_SORT_CHAIN_KEYS);
         &self.keys[..n]
+    }
+
+    /// Returns `true` iff this chain is a pure single-key ordinal sort (`seq_id_asc` or
+    /// `seq_id_desc`), which permits unrestricted deep pagination beyond `MAX_SORT_WINDOW`.
+    #[inline]
+    #[must_use]
+    pub const fn is_ordinal(&self) -> bool {
+        self.len <= 1
+            && matches!(
+                self.keys[0],
+                FilterSortOrder::SeqIdAsc | FilterSortOrder::SeqIdDesc
+            )
     }
 
     /// Returns the first `.p3d` structural sort key in this chain, if any (`Wave 2C` fail-closed guard).

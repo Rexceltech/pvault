@@ -52,10 +52,15 @@ struct SortOracleRow {
     aromatic_pct_q: u8,
     fcr_q: u8,
     p3d_best_plddt: Option<u8>,
+    p3d_min_plddt: Option<u8>,
     p3d_best_res_h: Option<u16>,
+    p3d_max_res_h: Option<u16>,
     p3d_best_hinge_rmsd: Option<f32>,
+    p3d_min_hinge_rmsd: Option<f32>,
     p3d_best_helix_q: Option<u8>,
+    p3d_min_helix_q: Option<u8>,
     p3d_best_sheet_q: Option<u8>,
+    p3d_min_sheet_q: Option<u8>,
 }
 
 struct SortOracleFixture {
@@ -75,10 +80,15 @@ struct SortOracleFixture {
 #[derive(Copy, Clone, Default)]
 struct P3dBestSortMetrics {
     plddt: Option<u8>,
+    plddt_min: Option<u8>,
     res_h: Option<u16>,
+    res_h_max: Option<u16>,
     hinge_rmsd: Option<f32>,
+    hinge_rmsd_min: Option<f32>,
     helix_q: Option<u8>,
+    helix_q_min: Option<u8>,
     sheet_q: Option<u8>,
+    sheet_q_min: Option<u8>,
 }
 
 fn extract_p3d_best_metrics(
@@ -107,6 +117,7 @@ fn extract_p3d_best_metrics(
         );
         if let Some(p) = plddt {
             best.plddt = Some(best.plddt.map_or(p, |cur| cur.max(p)));
+            best.plddt_min = Some(best.plddt_min.map_or(p, |cur| cur.min(p)));
         }
         if soa
             .source(c_idx)
@@ -115,15 +126,17 @@ fn extract_p3d_best_metrics(
             let res_h = soa.resolution_hundredths_at(c_idx);
             if res_h > 0 {
                 best.res_h = Some(best.res_h.map_or(res_h, |cur| cur.min(res_h)));
+                best.res_h_max = Some(best.res_h_max.map_or(res_h, |cur| cur.max(res_h)));
             }
         }
         if soa.conf_count(c_idx) >= 2
             && let Some(cid) = P3dChainId::new(entry.chain_id.get())
             && let Ok(rmsd) = p3d.chain_hinge_backbone_rmsd_with_view(&view, cid)
             && rmsd.is_finite()
-            && rmsd > 0.0
+            && rmsd >= 0.0
         {
             best.hinge_rmsd = Some(best.hinge_rmsd.map_or(rmsd, |cur| cur.max(rmsd)));
+            best.hinge_rmsd_min = Some(best.hinge_rmsd_min.map_or(rmsd, |cur| cur.min(rmsd)));
         }
         let hq = summary.map_or_else(
             || soa.helix_pct_q(c_idx),
@@ -131,6 +144,7 @@ fn extract_p3d_best_metrics(
         );
         if hq <= 200 {
             best.helix_q = Some(best.helix_q.map_or(hq, |cur| cur.max(hq)));
+            best.helix_q_min = Some(best.helix_q_min.map_or(hq, |cur| cur.min(hq)));
         }
         let sq = summary.map_or_else(
             || soa.sheet_pct_q(c_idx),
@@ -138,6 +152,7 @@ fn extract_p3d_best_metrics(
         );
         if sq <= 200 {
             best.sheet_q = Some(best.sheet_q.map_or(sq, |cur| cur.max(sq)));
+            best.sheet_q_min = Some(best.sheet_q_min.map_or(sq, |cur| cur.min(sq)));
         }
         e_idx += 1;
     }
@@ -195,10 +210,15 @@ fn extract_sort_rows(
             aromatic_pct_q: soa.column(BiophysicsColumnId::AromaticPct)[idx],
             fcr_q: soa.column(BiophysicsColumnId::FractionChargedResidues)[idx],
             p3d_best_plddt: p3d_best.plddt,
+            p3d_min_plddt: p3d_best.plddt_min,
             p3d_best_res_h: p3d_best.res_h,
+            p3d_max_res_h: p3d_best.res_h_max,
             p3d_best_hinge_rmsd: p3d_best.hinge_rmsd,
+            p3d_min_hinge_rmsd: p3d_best.hinge_rmsd_min,
             p3d_best_helix_q: p3d_best.helix_q,
+            p3d_min_helix_q: p3d_best.helix_q_min,
             p3d_best_sheet_q: p3d_best.sheet_q,
+            p3d_min_sheet_q: p3d_best.sheet_q_min,
         });
     }
     let _ = (unpack_topology_tm(0), unpack_topology_cc(0));
@@ -392,12 +412,28 @@ fn cmp_phase1_field(a: &SortOracleRow, b: &SortOracleRow, sort: FilterSortOrder)
         FilterSortOrder::FcrAsc => a.fcr_q.cmp(&b.fcr_q),
         FilterSortOrder::FcrDesc => b.fcr_q.cmp(&a.fcr_q),
         FilterSortOrder::PlddtDesc => cmp_opt_desc(a.p3d_best_plddt, b.p3d_best_plddt),
+        FilterSortOrder::PlddtAsc => cmp_opt_asc(a.p3d_min_plddt, b.p3d_min_plddt),
         FilterSortOrder::ResolutionAsc => cmp_opt_asc(a.p3d_best_res_h, b.p3d_best_res_h),
+        FilterSortOrder::ResolutionDesc => cmp_opt_desc(a.p3d_max_res_h, b.p3d_max_res_h),
         FilterSortOrder::HingeRmsdDesc => {
             cmp_opt_f32_desc(a.p3d_best_hinge_rmsd, b.p3d_best_hinge_rmsd)
         }
+        FilterSortOrder::HingeRmsdAsc => {
+            cmp_opt_f32_asc(a.p3d_min_hinge_rmsd, b.p3d_min_hinge_rmsd)
+        }
         FilterSortOrder::HelixPctDesc => cmp_opt_desc(a.p3d_best_helix_q, b.p3d_best_helix_q),
+        FilterSortOrder::HelixPctAsc => cmp_opt_asc(a.p3d_min_helix_q, b.p3d_min_helix_q),
         FilterSortOrder::SheetPctDesc => cmp_opt_desc(a.p3d_best_sheet_q, b.p3d_best_sheet_q),
+        FilterSortOrder::SheetPctAsc => cmp_opt_asc(a.p3d_min_sheet_q, b.p3d_min_sheet_q),
+    }
+}
+
+fn cmp_opt_f32_asc(a: Option<f32>, b: Option<f32>) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
     }
 }
 

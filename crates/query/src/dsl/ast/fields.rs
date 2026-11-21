@@ -828,6 +828,25 @@ pub enum Structure3dMetric {
 }
 
 impl Structure3dMetric {
+    /// Returns the canonical lowercase `WHERE` DSL field identifier for this metric.
+    #[inline]
+    #[must_use]
+    pub const fn as_dsl_name(self) -> &'static str {
+        match self {
+            Self::Plddt => "plddt",
+            Self::Resolution => "resolution",
+            Self::Conformations => "conformations",
+            Self::HelixPct => "helix_pct",
+            Self::SheetPct => "sheet_pct",
+            Self::CoilPct => "coil_pct",
+            Self::HingeResidues => "hinge_residues",
+            Self::HingeRmsd => "hinge_rmsd",
+            Self::MinPlddt => "min_plddt",
+            Self::BFactor => "b_factor",
+            Self::MaxBFactor => "max_b_factor",
+        }
+    }
+
     /// Returns the short-circuit evaluation priority within Tier 3B (`1..=5`, lower is cheaper).
     #[inline]
     #[must_use]

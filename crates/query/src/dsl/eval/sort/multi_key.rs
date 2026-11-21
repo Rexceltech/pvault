@@ -503,7 +503,7 @@ fn collect_multi_key_selector(
     let seq_lens_len = ctx.view.seq_lens().len();
     let keys = chain.as_slice();
     let prefix_len = multi_key_prefix_len(chain, ctx.float_precision);
-    let needs_hinge = keys[..prefix_len].contains(&FilterSortOrder::HingeRmsdDesc);
+    let needs_hinge = keys[..prefix_len].iter().any(|k| k.is_hinge_rmsd_sort());
     let hinge_table = match (needs_hinge, ctx.p3d) {
         (true, Some(p3d_ctx)) => PrecomputedHingeRmsdTable::build_for_bitmap(p3d_ctx, bitmap),
         _ => PrecomputedHingeRmsdTable::EMPTY,
@@ -578,7 +578,7 @@ pub(in crate::dsl::eval) fn restore_legacy_masked_secondary_ranks(
     first_sat_key_idx: &[Option<usize>],
 ) {
     let keys = chain.as_slice();
-    let needs_hinge = keys[..prefix_len].contains(&FilterSortOrder::HingeRmsdDesc);
+    let needs_hinge = keys[..prefix_len].iter().any(|k| k.is_hinge_rmsd_sort());
     let hinge_table = match (needs_hinge, ctx.p3d) {
         (true, Some(p3d_ctx)) => {
             let seq_ids: Vec<u32> = candidates.iter().map(|c| c.raw_seq_id).collect();

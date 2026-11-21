@@ -387,20 +387,7 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
     ) -> anyhow::Result<(MetadataFilterSummaryDto, Vec<FilteredClusterRecordDto>)> {
         if self.omit_single_vault_tag() {
             let eff_limit = cluster_page.effective_limit();
-            let window = cluster_page.offset.saturating_add(u64::from(eff_limit));
-            if cluster_page.sort != crate::dsl::FilterClusterSortOrder::ClusterIdAsc
-                && eff_limit > 0
-                && window > crate::dsl::MAX_SORT_WINDOW
-            {
-                anyhow::bail!(
-                    "Cluster sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use cluster_id_asc for deep pagination",
-                    cluster_page.offset,
-                    eff_limit,
-                    window,
-                    crate::dsl::MAX_SORT_WINDOW,
-                    cluster_page.sort.as_str()
-                );
-            }
+            super::validate_cluster_sort_window(cluster_page.offset, eff_limit, cluster_page.sort)?;
             let svc = &self.targets[0].1;
             let (bitmap, cluster_count_source) = svc
                 .evaluate_filter_expr_with_cluster_count_and_precision(
@@ -449,20 +436,7 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
     ) -> anyhow::Result<Vec<FilteredClusterRecordDto>> {
         if self.omit_single_vault_tag() {
             let eff_limit = cluster_page.effective_limit();
-            let window = cluster_page.offset.saturating_add(u64::from(eff_limit));
-            if cluster_page.sort != crate::dsl::FilterClusterSortOrder::ClusterIdAsc
-                && eff_limit > 0
-                && window > crate::dsl::MAX_SORT_WINDOW
-            {
-                anyhow::bail!(
-                    "Cluster sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use cluster_id_asc for deep pagination",
-                    cluster_page.offset,
-                    eff_limit,
-                    window,
-                    crate::dsl::MAX_SORT_WINDOW,
-                    cluster_page.sort.as_str()
-                );
-            }
+            super::validate_cluster_sort_window(cluster_page.offset, eff_limit, cluster_page.sort)?;
             let svc = &self.targets[0].1;
             let bm = svc.evaluate_filter_expr_with_precision(&spec.expr, spec.float_precision())?;
             return Ok(svc

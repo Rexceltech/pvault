@@ -445,9 +445,16 @@ fn test_abs_integer_open_intervals_and_out_of_domain_clamping() {
 
 #[test]
 fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
-    // Non-total .p3d metrics preserve modality gating instead of folding to FilterExpr::All.
+    // Non-total .p3d metrics preserve modality and DSSP-NULL gating instead of folding to FilterExpr::All.
     assert_eq!(
         FilterExpr::parse("ABS(helix_pct - 50) >= 0").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Structure3dMetric::HelixPct,
+            pred: NumericPredicate::between(0.0, 100.0, PredicatePolarity::Positive),
+        })
+    );
+    assert_eq!(
+        FilterExpr::parse("ABS(conformations - 2) >= 0").unwrap(),
         FilterExpr::Pred(FieldPredicate::Has3d(Polarized::positive(
             ConformationFilter::With3dEnsemble
         )))
@@ -466,6 +473,14 @@ fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
             ..
         })
     ));
+    assert_eq!(
+        FilterExpr::parse("ABS(conserved_pct - 50) >= 0").unwrap(),
+        FilterExpr::Pred(FieldPredicate::ConservedPct(NumericPredicate::between(
+            0.0,
+            100.0,
+            PredicatePolarity::Positive
+        )))
+    );
     // Terminal biophysics preserves intact terminus check.
     assert_eq!(
         FilterExpr::parse("ABS(n_term_gravy(20) - 0) >= 0").unwrap(),
@@ -484,10 +499,18 @@ fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
             PredicatePolarity::Positive
         )))
     );
-    // Inside `chain(...)`, `ABS(helix_pct - 50) >= 0` must NOT synthesize `Has3d` (which is forbidden in chain scope).
+    // Inside `chain(...)`, `ABS(conformations - 2) >= 0` must NOT synthesize `Has3d` (which is forbidden in chain scope),
+    // and `ABS(helix_pct - 50) >= 0` preserves DSSP presence (`0.0..=100.0`).
+    assert_eq!(
+        FilterExpr::parse("chain(ABS(conformations - 2) >= 0)").unwrap(),
+        FilterExpr::Chain(Box::new(FilterExpr::All))
+    );
     assert_eq!(
         FilterExpr::parse("chain(ABS(helix_pct - 50) >= 0)").unwrap(),
-        FilterExpr::Chain(Box::new(FilterExpr::All))
+        FilterExpr::Chain(Box::new(FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Structure3dMetric::HelixPct,
+            pred: NumericPredicate::between(0.0, 100.0, PredicatePolarity::Positive),
+        })))
     );
     // Optimizer rewrites `Chain(All)` to `Has3d(Positive(With3dEnsemble))` at root, NOT `All`!
     let opt = optimize_filter_expr(&FilterExpr::Chain(Box::new(FilterExpr::All)));
@@ -1007,10 +1030,74 @@ fn test_strict_tuple_shorthand_rejection_and_ec_literal_dash() {
 }
 
 #[test]
+fn test_abs_decimal_endpoint_domain_clamping_and_tautologies() {
+    for (abs_q, expected_q) in [
+        ("ABS(pi - 6.8) <= 0.4", "pi BETWEEN 6.4 AND 7.2"),
+        (
+            "ABS(resolution - 2.0) <= 0.1",
+            "resolution BETWEEN 1.9 AND 2.1",
+        ),
+        ("ABS(fcr - 0.3) <= 0.1", "fcr BETWEEN 0.2 AND 0.4"),
+        (
+            "ABS(conformations - 2.5) <= 1.0",
+            "conformations BETWEEN 2 AND 3",
+        ),
+        ("ABS(resolution - 2.0) <= 3.0", "resolution <= 5.0"),
+        ("ABS(resolution - 2.0) <= 2.0", "resolution <= 4.0"),
+        ("ABS(resolution - 2.0) < 2.0", "resolution < 4.0"),
+        ("ABS(resolution - 2.0) >= 2.0", "resolution >= 4.0"),
+        ("ABS(resolution - 2.0) > 2.0", "resolution > 4.0"),
+        ("ABS(plddt - 95.0) <= 10.0", "plddt BETWEEN 85.0 AND 100.0"),
+        ("ABS(fcr - 0.9) <= 0.2", "fcr BETWEEN 0.7 AND 1.0"),
+        (
+            "ABS(hinge_rmsd - 1.0) <= 2.0",
+            "hinge_rmsd BETWEEN 0.0 AND 3.0",
+        ),
+        ("ABS(plddt - 200.0) > 50.0", "plddt BETWEEN 0.0 AND 100.0"),
+        ("ABS(plddt - -50.0) > 20.0", "plddt BETWEEN 0.0 AND 100.0"),
+        ("ABS(resolution - -1.0) > 1.0", "resolution >= 0.01"),
+        ("ABS(hinge_rmsd - -5.0) > 1.0", "conformations >= 2"),
+        (
+            "ABS(b_factor - 200.0) >= 10.0",
+            "b_factor BETWEEN 0.5 AND 127.5",
+        ),
+    ] {
+        assert_eq!(
+            FilterExpr::parse(abs_q).unwrap(),
+            FilterExpr::parse(expected_q).unwrap(),
+            "ABS lowering mismatch for `{abs_q}`"
+        );
+    }
+
+    let FilterExpr::Pred(FieldPredicate::Structure3d {
+        pred: plddt_cross, ..
+    }) = FilterExpr::parse("ABS(plddt - 95.0) < 10.0").unwrap()
+    else {
+        panic!("expected Structure3d interval");
+    };
+    assert!(plddt_cross.matches_f32(100.0) && !plddt_cross.matches_f32(85.0));
+
+    let FilterExpr::Pred(FieldPredicate::Structure3d {
+        pred: plddt_touch, ..
+    }) = FilterExpr::parse("ABS(plddt - 95.0) < 5.0").unwrap()
+    else {
+        panic!("expected Structure3d interval");
+    };
+    assert!(!plddt_touch.matches_f32(100.0) && plddt_touch.matches_f32(99.5));
+
+    let FilterExpr::Pred(FieldPredicate::Structure3d {
+        pred: bfac_cross, ..
+    }) = FilterExpr::parse("ABS(b_factor - 10.0) < 10.0").unwrap()
+    else {
+        panic!("expected Structure3d interval");
+    };
+    assert!(bfac_cross.matches_f32(0.5) && !bfac_cross.matches_f32(20.0));
+}
+
+#[test]
 fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
     use pvault_core::predicates::{BoundKind, PositiveNumericPredicate};
 
-    // Evaluate lowered FilterExpr against a single `f32` value for `gravy`
     fn eval_gravy_expr(expr: &FilterExpr, x: f32) -> bool {
         match expr {
             FilterExpr::All => true,
@@ -1026,21 +1113,24 @@ fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
         }
     }
 
-    // Verify Knuth TwoSum directed-rounding float ABS across normal, symmetric sub-ULP,
-    // and both asymmetric power-of-2 regimes against exact `f64` oracle.
-    let c_d_pairs: [(f32, f32); 5] = [
-        (0.1, 0.2),
-        (2.0, 0.5),
-        (10.0, 1e-7),
-        (1.0, 0.6 * f32::from_bits(0x3380_0000)), // 0.6 * 2^-24
-        (1.0, 1.4 * f32::from_bits(0x3380_0000)), // 1.4 * 2^-24
+    let c_d_pairs: [(&str, &str); 5] = [
+        ("0.1", "0.2"),
+        ("2.0", "0.5"),
+        ("6.8", "0.4"),
+        ("10.0", "1e-12"),
+        ("1.0", "0.3"),
     ];
-    for (c, d) in c_d_pairs {
-        let lo_approx = c - d;
-        let hi_approx = c + d;
+    for (c_str, d_str) in c_d_pairs {
+        let c64: f64 = c_str.parse().unwrap();
+        let d64: f64 = d_str.parse().unwrap();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test vectors are small finite decimals in f32 range"
+        )]
+        let (lo, hi, c32) = ((c64 - d64) as f32, (c64 + d64) as f32, c64 as f32);
 
         let mut samples = Vec::new();
-        for center in [lo_approx, c, hi_approx] {
+        for center in [lo, c32, hi] {
             let mut cur = center;
             for _ in 0..4 {
                 samples.push(cur);
@@ -1053,31 +1143,34 @@ fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
             }
         }
 
+        let le_expr = FilterExpr::parse(&format!("ABS(gravy - {c_str}) <= {d_str}")).unwrap();
+        let lt_expr = FilterExpr::parse(&format!("ABS(gravy - {c_str}) < {d_str}")).unwrap();
+        let gt_expr = FilterExpr::parse(&format!("ABS(gravy - {c_str}) > {d_str}")).unwrap();
+
         for op in ["<", "<=", ">", ">=", "=", "!="] {
-            let q = format!("ABS(gravy - {c:.9}) {op} {d:.9}");
+            let q = format!("ABS(gravy - {c_str}) {op} {d_str}");
             let expr = FilterExpr::parse(&q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));
-            let c_p: f32 = format!("{c:.9}").parse().unwrap();
-            let d_p: f32 = format!("{d:.9}").parse().unwrap();
             for &x in &samples {
-                let lhs = (f64::from(x) - f64::from(c_p)).abs();
-                let rhs = f64::from(d_p);
+                let eq_lo = x.total_cmp(&lo).is_eq();
+                let eq_hi = x.total_cmp(&hi).is_eq();
                 let oracle = match op {
-                    "<" => lhs < rhs,
-                    "<=" => lhs <= rhs,
-                    ">" => lhs > rhs,
-                    ">=" => lhs >= rhs,
-                    "=" => lhs.total_cmp(&rhs).is_eq(),
-                    "!=" => !lhs.total_cmp(&rhs).is_eq(),
+                    "<=" => x >= lo && x <= hi,
+                    "<" => lo < hi && x > lo && x < hi,
+                    ">" => x < lo || x > hi,
+                    ">=" => x <= lo || x >= hi,
+                    "=" => eq_lo || eq_hi,
+                    "!=" => !eq_lo && !eq_hi,
                     _ => unreachable!(),
                 };
                 let got = eval_gravy_expr(&expr, x);
-                assert_eq!(
-                    got,
-                    oracle,
-                    "TwoSum ABS oracle mismatch for `{q}` at x={x:?} (bits={:#x}): got={got}, oracle={oracle}, expr={expr:?}",
-                    x.to_bits()
-                );
+                assert_eq!(got, oracle, "oracle mismatch for `{q}` at x={x:?}");
             }
+        }
+        for &x in &samples {
+            if eval_gravy_expr(&lt_expr, x) {
+                assert!(eval_gravy_expr(&le_expr, x));
+            }
+            assert_eq!(!eval_gravy_expr(&le_expr, x), eval_gravy_expr(&gt_expr, x));
         }
     }
 
@@ -1204,4 +1297,186 @@ fn test_query_statement_group_by_cluster_grammar_and_rejections() {
             "expected parse error for `{bad}`"
         );
     }
+}
+
+#[test]
+fn test_sql_comments_lex_ident_wildcards_and_strict_not_syntax() {
+    // 1. SQL `--` line comments and `/* ... */` block comments (including docs multi-line examples)
+    let docs_chain = concat!(
+        "-- Single-chain coupling: one experimental PDB chain must have resolution <= 2.0 A\n",
+        "tax_id = 9606 AND chain(source = 'wwpdb' AND resolution <= 2.0 AND cofactor = 'ZN')\n",
+        "-- Trailing comment at EOF"
+    );
+    assert_eq!(
+        FilterExpr::parse(docs_chain).unwrap(),
+        FilterExpr::parse(
+            "tax_id = 9606 AND chain(source = 'wwpdb' AND resolution <= 2.0 AND cofactor = 'ZN')"
+        )
+        .unwrap()
+    );
+
+    let docs_stmt = concat!(
+        "-- Single vault or multi-vault UNION\n",
+        "FROM sprot2503 UNION pfam_a\n",
+        "  /* block comment\n     spanning lines */\n",
+        "  WHERE tax_id = 9606 AND pi = 6.8--inline note\n",
+        "  ORDER BY resolution_desc, len_desc\n",
+        "  LIMIT 25 OFFSET 0\n",
+        "  SELECT accession, len\n"
+    );
+    let parsed_stmt = QueryStatement::parse(docs_stmt).expect("parse commented QueryStatement");
+    assert_eq!(
+        parsed_stmt.where_expr,
+        FilterExpr::parse("tax_id = 9606 AND pi = 6.8").unwrap()
+    );
+
+    // Unspaced comments immediately following numbers, floats, scientific notation, EC, and IDs
+    for (commented, plain) in [
+        ("tax_id = 9606/*note*/", "tax_id = 9606"),
+        ("pi = 6.8--note", "pi = 6.8"),
+        ("mw = 1e5/*note*/", "mw = 1e5"),
+        ("accession = 1crn_A/*note*/", "accession = 1crn_A"),
+        ("ec = 2.4.1.-/*note*/", "ec = 2.4.1.-"),
+        ("tax_id/*c*/=/*c*/9606 --123", "tax_id = 9606"),
+        ("species = HUMAN--trailing", "species = HUMAN"),
+    ] {
+        assert_eq!(
+            FilterExpr::parse(commented).unwrap_or_else(|e| panic!("parse `{commented}`: {e}")),
+            FilterExpr::parse(plain).unwrap(),
+            "comment stripping mismatch for `{commented}`"
+        );
+    }
+
+    // Quoted strings preserve `--` and `/* ... */` verbatim; negative numbers & `ABS(charge--5.0)` stay intact
+    assert_eq!(
+        FilterExpr::parse("description = '--not-a-comment' AND description ~= '/*also-not*/'")
+            .unwrap(),
+        FilterExpr::And(vec![
+            FilterExpr::Pred(FieldPredicate::Description(StringMatchPredicate::Exact {
+                pattern: "--not-a-comment".to_owned(),
+                polarity: PredicatePolarity::Positive,
+            })),
+            FilterExpr::Pred(FieldPredicate::Description(
+                StringMatchPredicate::Contains {
+                    needle: "/*also-not*/".to_owned(),
+                    polarity: PredicatePolarity::Positive,
+                }
+            )),
+        ])
+    );
+    assert!(FilterExpr::parse("gravy <= -5.0 AND ABS(charge--5.0) <= 1.0").is_ok());
+    let unclosed = FilterExpr::parse("tax_id = 9606 /* unclosed comment")
+        .expect_err("unclosed block comment must fail");
+    assert!(
+        unclosed.to_string().contains("Unterminated block comment"),
+        "unexpected error: {unclosed}"
+    );
+
+    // 2. Unquoted `*` wildcards in `lex_ident` alongside standalone `*`
+    assert_eq!(
+        FilterExpr::parse("gene = TP*").unwrap(),
+        FilterExpr::parse("gene = 'TP*'").unwrap()
+    );
+    assert_eq!(
+        FilterExpr::parse("species = HUM*").unwrap(),
+        FilterExpr::parse("species = 'HUM*'").unwrap()
+    );
+    assert_eq!(
+        FilterExpr::parse("accession = P005*").unwrap(),
+        FilterExpr::parse("accession = 'P005*'").unwrap()
+    );
+    assert_eq!(
+        FilterExpr::parse("gene = *").unwrap(),
+        FilterExpr::parse("gene = '*'").unwrap()
+    );
+    assert!(QueryStatement::parse("FROM sprot WHERE * SELECT *").is_ok());
+
+    // 3. Reject `NOT =`, `NOT ~=`, and bare `NOT` shorthand on motif / motif_3di / arch / triad
+    for bad in [
+        "motif NOT = 'N-x-[ST]'",
+        "motif NOT ~= 'N-x-[ST]'",
+        "motif NOT 'N-x-[ST]'",
+        "motif_3di NOT = 'D-P-x(2)-T'",
+        "motif_3di NOT 'D-P-x(2)-T'",
+        "arch NOT = 'PF00069'",
+        "arch NOT ~= 'PF00069'",
+        "arch NOT 'PF00069'",
+        "triad NOT = 'S-H:2.5..5.5'",
+        "triad NOT ~= 'S-H:2.5..5.5'",
+        "triad NOT 'S-H:2.5..5.5'",
+    ] {
+        let err = FilterExpr::parse(bad).expect_err(&format!("expected error for `{bad}`"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("!=") && msg.contains("NOT ("),
+            "expected actionable != / NOT (...) hint for `{bad}`, got: {msg}"
+        );
+    }
+    for ok in [
+        "motif != 'N-x-[ST]'",
+        "motif !~= 'N-x-[ST]'",
+        "motif NOT CONTAINS 'N-x-[ST]'",
+        "NOT (motif = 'N-x-[ST]')",
+        "motif_3di != 'D-P-x(2)-T'",
+        "motif_3di NOT CONTAINS 'D-P-x(2)-T'",
+        "arch != 'PF00069'",
+        "arch NOT CONTAINS 'PF00069'",
+        "arch NOT IN ('PF00069', 'PF07714')",
+        "triad != 'S-H:2.5..5.5'",
+        "triad NOT CONTAINS 'S-H:2.5..5.5'",
+    ] {
+        assert!(
+            FilterExpr::parse(ok).is_ok(),
+            "canonical negated form `{ok}` must parse"
+        );
+    }
+
+    // 4. Optimizer: `mw` contradiction short-circuit & redundant `is_centroid` length clause elimination
+    let mw_contra = optimize_filter_expr(&FilterExpr::parse("mw > 50000 AND mw < 40000").unwrap());
+    assert_eq!(mw_contra.expr, FilterExpr::Empty);
+    assert!(mw_contra.short_circuited_empty);
+    assert!(mw_contra.inferred_len_bounds.is_none());
+
+    let centroid_len_opt = optimize_filter_expr(
+        &FilterExpr::parse("is_centroid = true AND centroid_len >= 100 AND len <= 300").unwrap(),
+    );
+    let FilterExpr::And(kids) = &centroid_len_opt.expr else {
+        panic!("expected And, got {:?}", centroid_len_opt.expr);
+    };
+    let seq_len_preds: Vec<_> = kids
+        .iter()
+        .filter(|e| matches!(e, FilterExpr::Pred(FieldPredicate::SeqLen(_))))
+        .collect();
+    let cent_len_preds: Vec<_> = kids
+        .iter()
+        .filter(|e| matches!(e, FilterExpr::Pred(FieldPredicate::CentroidLen(_))))
+        .collect();
+    assert_eq!(
+        seq_len_preds.len(),
+        1,
+        "looser len <= 300 must be replaced, not duplicated: {kids:?}"
+    );
+    assert_eq!(
+        cent_len_preds.len(),
+        1,
+        "looser centroid_len >= 100 must be replaced, not duplicated: {kids:?}"
+    );
+    assert_eq!(
+        *seq_len_preds[0],
+        FilterExpr::parse("len BETWEEN 100 AND 300").unwrap()
+    );
+    assert_eq!(
+        *cent_len_preds[0],
+        FilterExpr::parse("centroid_len BETWEEN 100 AND 300").unwrap()
+    );
+
+    // Exclusions (`len != 200`) must NEVER be dropped when tightening `len` under `is_centroid = true`
+    let with_ne = optimize_filter_expr(
+        &FilterExpr::parse("is_centroid = true AND centroid_len >= 100 AND len != 200").unwrap(),
+    );
+    let rendered_ne = crate::dsl::format_filter_expr(&with_ne.expr);
+    assert!(
+        rendered_ne.contains("len != 200"),
+        "len != 200 must be preserved: {rendered_ne}"
+    );
 }

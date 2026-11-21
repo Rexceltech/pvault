@@ -13,10 +13,10 @@ use pvault_core::types::{
 use super::lexer::{SpannedToken, Token};
 use super::{FilterScope, Parser};
 use crate::dsl::ast::{
-    ArchPattern, BoolPredicate, CanonicalFilterField, CompOp, ConformationFilter, ExactLiteral,
-    FieldPredicate, FilterExpr, NumericPredicate, Polarized, PositiveNumericPredicate,
-    PredicatePolarity, RangeBound, StringMatchPredicate, Structure3dMetric,
-    TerminalWindowPredicate,
+    ArchPattern, BoolPredicate, BoundKind, CanonicalFilterField, CompOp, ConformationFilter,
+    ExactLiteral, FieldPredicate, FilterExpr, NumericPredicate, Polarized,
+    PositiveNumericPredicate, PredicatePolarity, RangeBound, StringMatchPredicate,
+    Structure3dMetric, TerminalWindowPredicate,
 };
 
 #[inline]
@@ -975,50 +975,62 @@ impl<'a> Parser<'a> {
             });
         }
 
+        if self.consume_ident_eq("CONTAINS").is_some() {
+            let val_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Expected domain architecture pattern after 'CONTAINS' for '{field_name}'"
+                )
+            })?;
+            return Self::finish_domain_arch_pred(field_name, val_sp, negated);
+        }
+
+        if negated {
+            let err_off = self.peek().map_or(0, |t| t.offset);
+            anyhow::bail!(
+                "Invalid syntax '{field_name} NOT ...' at byte offset {err_off}; use '{field_name} != ...', '{field_name} !~= ...', '{field_name} NOT IN (...)', '{field_name} NOT CONTAINS ...', or 'NOT ({field_name} = ...)'"
+            );
+        }
+
         let op_sp = self.next().ok_or_else(|| {
             anyhow::anyhow!(
-                "Expected operator (=, !=, ~=, !~=, IN, CONTAINS, NOT) after domain architecture field '{field_name}'"
+                "Expected operator (=, !=, ~=, !~=, IN, CONTAINS) after domain architecture field '{field_name}'"
             )
         })?;
 
-        let val_sp = match op_sp.tok {
-            Token::Ident(kw) if kw.eq_ignore_ascii_case("CONTAINS") => {
+        let (val_sp, is_neg) = match op_sp.tok {
+            Token::TildeEq | Token::Op(CompOp::Eq) => (
                 self.next().ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Expected domain architecture pattern after 'CONTAINS' for '{field_name}' at byte offset {}",
+                        "Expected domain architecture pattern after operator for '{field_name}' at byte offset {}",
                         op_sp.offset
                     )
-                })?
-            }
-            Token::TildeEq | Token::Op(CompOp::Eq) => self.next().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Expected domain architecture pattern after operator for '{field_name}' at byte offset {}",
-                    op_sp.offset
-                )
-            })?,
-            Token::NotTildeEq | Token::Op(CompOp::Ne) => {
-                if negated {
-                    anyhow::bail!(
-                        "Double negation ('NOT !=' / 'NOT !~=') is not allowed for field '{field_name}' at byte offset {}",
-                        op_sp.offset
-                    );
-                }
-                negated = true;
+                })?,
+                false,
+            ),
+            Token::NotTildeEq | Token::Op(CompOp::Ne) => (
                 self.next().ok_or_else(|| {
                     anyhow::anyhow!(
                         "Expected domain architecture pattern after negated operator for '{field_name}' at byte offset {}",
                         op_sp.offset
                     )
-                })?
-            }
-            Token::Quoted(_) | Token::Ident(_) if negated => op_sp,
+                })?,
+                true,
+            ),
             _ => anyhow::bail!(
-                "Invalid operator {:?} for domain architecture field '{field_name}' at byte offset {} (expected =, !=, ~=, !~=, CONTAINS, or NOT)",
+                "Invalid operator {:?} for domain architecture field '{field_name}' at byte offset {} (expected =, !=, ~=, !~=, IN, or CONTAINS)",
                 op_sp.tok,
                 op_sp.offset
             ),
         };
 
+        Self::finish_domain_arch_pred(field_name, val_sp, is_neg)
+    }
+
+    fn finish_domain_arch_pred(
+        field_name: &str,
+        val_sp: &SpannedToken<'_>,
+        negated: bool,
+    ) -> anyhow::Result<FilterExpr> {
         let raw = extract_string_token(field_name, val_sp)?;
         let polarity = if negated {
             PredicatePolarity::Negated
@@ -1094,53 +1106,50 @@ impl<'a> Parser<'a> {
         field_name: &str,
         is_3di: bool,
     ) -> anyhow::Result<FieldPredicate> {
-        let mut negated = false;
-        if self.consume_ident_eq("NOT").is_some() {
-            negated = true;
-        }
-
-        let op_sp = self.next().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Expected operator (=, !=, ~=, !~=, CONTAINS, NOT) after motif field '{field_name}'"
-            )
-        })?;
-
-        let val_sp = match op_sp.tok {
-            Token::Ident(kw) if kw.eq_ignore_ascii_case("CONTAINS") => {
-                self.next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Expected PROSITE pattern string after 'CONTAINS' for '{field_name}' at byte offset {}",
-                        op_sp.offset
-                    )
-                })?
-            }
-            Token::TildeEq | Token::Op(CompOp::Eq) => self.next().ok_or_else(|| {
+        let negated = self.consume_ident_eq("NOT").is_some();
+        let (val_sp, is_neg) = if let Some(c_off) = self.consume_ident_eq("CONTAINS") {
+            let v = self.next().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Expected PROSITE pattern string after operator for '{field_name}' at byte offset {}",
-                    op_sp.offset
+                    "Expected PROSITE pattern string after 'CONTAINS' for '{field_name}' at byte offset {c_off}"
                 )
-            })?,
-            Token::NotTildeEq | Token::Op(CompOp::Ne) => {
-                if negated {
-                    anyhow::bail!(
-                        "Double negation ('NOT !=' / 'NOT !~=') is not allowed for field '{field_name}' at byte offset {}",
-                        op_sp.offset
-                    );
-                }
-                negated = true;
-                self.next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Expected PROSITE pattern string after negated operator for '{field_name}' at byte offset {}",
-                        op_sp.offset
-                    )
-                })?
+            })?;
+            (v, negated)
+        } else if negated {
+            let err_off = self.peek().map_or(0, |t| t.offset);
+            anyhow::bail!(
+                "Invalid syntax '{field_name} NOT ...' at byte offset {err_off}; use '{field_name} != ...', '{field_name} !~= ...', '{field_name} NOT CONTAINS ...', or 'NOT ({field_name} = ...)'"
+            );
+        } else {
+            let op_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Expected operator (=, !=, ~=, !~=, CONTAINS) after motif field '{field_name}'"
+                )
+            })?;
+            match op_sp.tok {
+                Token::TildeEq | Token::Op(CompOp::Eq) => (
+                    self.next().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Expected PROSITE pattern string after operator for '{field_name}' at byte offset {}",
+                            op_sp.offset
+                        )
+                    })?,
+                    false,
+                ),
+                Token::NotTildeEq | Token::Op(CompOp::Ne) => (
+                    self.next().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Expected PROSITE pattern string after negated operator for '{field_name}' at byte offset {}",
+                            op_sp.offset
+                        )
+                    })?,
+                    true,
+                ),
+                _ => anyhow::bail!(
+                    "Invalid operator {:?} for motif field '{field_name}' at byte offset {} (expected =, !=, ~=, !~=, or CONTAINS)",
+                    op_sp.tok,
+                    op_sp.offset
+                ),
             }
-            Token::Quoted(_) | Token::Ident(_) | Token::Handle(_) if negated => op_sp,
-            _ => anyhow::bail!(
-                "Invalid operator {:?} for motif field '{field_name}' at byte offset {} (expected =, !=, ~=, !~=, CONTAINS, or NOT)",
-                op_sp.tok,
-                op_sp.offset
-            ),
         };
 
         if matches!(
@@ -1155,7 +1164,7 @@ impl<'a> Parser<'a> {
 
         let raw = Self::extract_motif_pattern_literal(val_sp, field_name)?;
 
-        let polarity = if negated {
+        let polarity = if is_neg {
             PredicatePolarity::Negated
         } else {
             PredicatePolarity::Positive
@@ -1296,57 +1305,54 @@ impl<'a> Parser<'a> {
         &mut self,
         field_name: &str,
     ) -> anyhow::Result<FieldPredicate> {
-        let mut negated = false;
-        if self.consume_ident_eq("NOT").is_some() {
-            negated = true;
-        }
-
-        let op_sp = self.next().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Expected operator (=, !=, ~=, !~=, CONTAINS, NOT) after 3D constellation field '{field_name}'"
-            )
-        })?;
-
-        let val_sp = match op_sp.tok {
-            Token::Ident(kw) if kw.eq_ignore_ascii_case("CONTAINS") => {
-                self.next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Expected 3D constellation string after 'CONTAINS' for '{field_name}' at byte offset {}",
-                        op_sp.offset
-                    )
-                })?
-            }
-            Token::TildeEq | Token::Op(CompOp::Eq) => self.next().ok_or_else(|| {
+        let negated = self.consume_ident_eq("NOT").is_some();
+        let (val_sp, is_neg) = if let Some(c_off) = self.consume_ident_eq("CONTAINS") {
+            let v = self.next().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Expected 3D constellation string after operator for '{field_name}' at byte offset {}",
-                    op_sp.offset
+                    "Expected 3D constellation string after 'CONTAINS' for '{field_name}' at byte offset {c_off}"
                 )
-            })?,
-            Token::NotTildeEq | Token::Op(CompOp::Ne) => {
-                if negated {
-                    anyhow::bail!(
-                        "Double negation ('NOT !=' / 'NOT !~=') is not allowed for field '{field_name}' at byte offset {}",
-                        op_sp.offset
-                    );
-                }
-                negated = true;
-                self.next().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Expected 3D constellation string after negated operator for '{field_name}' at byte offset {}",
-                        op_sp.offset
-                    )
-                })?
+            })?;
+            (v, negated)
+        } else if negated {
+            let err_off = self.peek().map_or(0, |t| t.offset);
+            anyhow::bail!(
+                "Invalid syntax '{field_name} NOT ...' at byte offset {err_off}; use '{field_name} != ...', '{field_name} !~= ...', '{field_name} NOT CONTAINS ...', or 'NOT ({field_name} = ...)'"
+            );
+        } else {
+            let op_sp = self.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Expected operator (=, !=, ~=, !~=, CONTAINS) after 3D constellation field '{field_name}'"
+                )
+            })?;
+            match op_sp.tok {
+                Token::TildeEq | Token::Op(CompOp::Eq) => (
+                    self.next().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Expected 3D constellation string after operator for '{field_name}' at byte offset {}",
+                            op_sp.offset
+                        )
+                    })?,
+                    false,
+                ),
+                Token::NotTildeEq | Token::Op(CompOp::Ne) => (
+                    self.next().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Expected 3D constellation string after negated operator for '{field_name}' at byte offset {}",
+                            op_sp.offset
+                        )
+                    })?,
+                    true,
+                ),
+                _ => anyhow::bail!(
+                    "Invalid operator {:?} for 3D constellation field '{field_name}' at byte offset {} (expected =, !=, ~=, !~=, or CONTAINS)",
+                    op_sp.tok,
+                    op_sp.offset
+                ),
             }
-            Token::Quoted(_) | Token::Ident(_) if negated => op_sp,
-            _ => anyhow::bail!(
-                "Invalid operator {:?} for 3D constellation field '{field_name}' at byte offset {} (expected =, !=, ~=, !~=, CONTAINS, or NOT)",
-                op_sp.tok,
-                op_sp.offset
-            ),
         };
 
         let raw = extract_string_token(field_name, val_sp)?;
-        let polarity = if negated {
+        let polarity = if is_neg {
             PredicatePolarity::Negated
         } else {
             PredicatePolarity::Positive
@@ -1431,14 +1437,10 @@ impl<'a> Parser<'a> {
                 tol_sp.tok
             );
         };
-        let tol = parse_f32(field_raw, tol_str, tol_sp.offset)?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "explicitly checking whether f64 c +/- d overflows finite f32 range"
-        )]
+        let tol = parse_f64(field_raw, tol_str, tol_sp.offset)?;
         let bounds_overflow = tol >= 0.0
-            && (!((f64::from(target) - f64::from(tol)) as f32).is_finite()
-                || !((f64::from(target) + f64::from(tol)) as f32).is_finite());
+            && (single_rounded_sum_f32(target, -tol).is_none()
+                || single_rounded_sum_f32(target, tol).is_none());
         if bounds_overflow {
             anyhow::bail!(
                 "Numeric overflow in 'ABS({field_raw} - {target}) {} {tol}' at byte offset {} (bounds exceed finite f32 range)",
@@ -1521,7 +1523,7 @@ impl<'a> Parser<'a> {
         &mut self,
         field_raw: &str,
         abs_offset: usize,
-    ) -> anyhow::Result<f32> {
+    ) -> anyhow::Result<f64> {
         if matches!(
             self.peek(),
             Some(SpannedToken {
@@ -1552,7 +1554,7 @@ impl<'a> Parser<'a> {
                         num_sp.tok
                     );
                 };
-                parse_f32(field_raw, s, num_sp.offset)
+                parse_f64(field_raw, s, num_sp.offset)
             }
             Token::Plus => {
                 let num_sp = self.next().ok_or_else(|| {
@@ -1568,11 +1570,11 @@ impl<'a> Parser<'a> {
                         num_sp.tok
                     );
                 };
-                Ok(-parse_f32(field_raw, s, num_sp.offset)?)
+                Ok(-parse_f64(field_raw, s, num_sp.offset)?)
             }
             Token::Number(s) if s.starts_with('-') || s.starts_with('+') => {
                 // `ABS(pI -7.4)` or `ABS(pI-7.4)` where `-7.4` was lexed as a signed number
-                Ok(-parse_f32(field_raw, s, sign_or_num.offset)?)
+                Ok(-parse_f64(field_raw, s, sign_or_num.offset)?)
             }
             _ => anyhow::bail!(
                 "Expected '-' followed by target number inside 'ABS({field_raw} - <target>)' at byte offset {}, found {:?}",
@@ -1587,11 +1589,186 @@ struct AbsQuerySpec<'a> {
     field: CanonicalFilterField,
     field_raw: &'a str,
     offset: usize,
-    target: f32,
-    tol: f32,
+    target: f64,
+    tol: f64,
     op: CompOp,
     window_len: u8,
     scope: FilterScope,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct AbsFloatDomain {
+    lo: Option<RangeBound<f32>>,
+    hi: Option<RangeBound<f32>>,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum OuterArmVerdict {
+    Empty = 0,
+    Bounded = 1,
+    Tautology = 2,
+}
+
+impl AbsFloatDomain {
+    const UNBOUNDED: Self = Self { lo: None, hi: None };
+
+    #[inline]
+    const fn closed(lo: f32, hi: f32) -> Self {
+        Self {
+            lo: Some(RangeBound::included(lo)),
+            hi: Some(RangeBound::included(hi)),
+        }
+    }
+
+    #[inline]
+    const fn closed_lo(lo: f32) -> Self {
+        Self {
+            lo: Some(RangeBound::included(lo)),
+            hi: None,
+        }
+    }
+
+    #[inline]
+    const fn open_lo(lo: f32) -> Self {
+        Self {
+            lo: Some(RangeBound::excluded(lo)),
+            hi: None,
+        }
+    }
+
+    #[inline]
+    fn contains(self, v: f32) -> bool {
+        let lo_ok = match self.lo {
+            None => true,
+            Some(RangeBound {
+                value,
+                kind: BoundKind::Included,
+            }) => v >= value,
+            Some(RangeBound {
+                value,
+                kind: BoundKind::Excluded,
+            }) => v > value,
+        };
+        let hi_ok = match self.hi {
+            None => true,
+            Some(RangeBound {
+                value,
+                kind: BoundKind::Included,
+            }) => v <= value,
+            Some(RangeBound {
+                value,
+                kind: BoundKind::Excluded,
+            }) => v < value,
+        };
+        lo_ok && hi_ok
+    }
+
+    #[inline]
+    fn intersect_lo(self, bound: RangeBound<f32>) -> RangeBound<f32> {
+        let Some(dlo) = self.lo else {
+            return bound;
+        };
+        if bound.value < dlo.value {
+            dlo
+        } else if bound.value.total_cmp(&dlo.value).is_eq() {
+            let kind = if bound.kind == BoundKind::Excluded || dlo.kind == BoundKind::Excluded {
+                BoundKind::Excluded
+            } else {
+                BoundKind::Included
+            };
+            RangeBound {
+                value: dlo.value,
+                kind,
+            }
+        } else {
+            bound
+        }
+    }
+
+    #[inline]
+    fn intersect_hi(self, bound: RangeBound<f32>) -> RangeBound<f32> {
+        let Some(dhi) = self.hi else {
+            return bound;
+        };
+        if bound.value > dhi.value {
+            dhi
+        } else if bound.value.total_cmp(&dhi.value).is_eq() {
+            let kind = if bound.kind == BoundKind::Excluded || dhi.kind == BoundKind::Excluded {
+                BoundKind::Excluded
+            } else {
+                BoundKind::Included
+            };
+            RangeBound {
+                value: dhi.value,
+                kind,
+            }
+        } else {
+            bound
+        }
+    }
+
+    /// Classifies an outer left comparison (`x < lo` if `strict`, else `x <= lo`) against both
+    /// domain bounds (`INV-SPOT-1`).
+    #[inline]
+    fn classify_left_arm(self, lo: f32, strict: bool) -> OuterArmVerdict {
+        if let Some(dlo) = self.lo
+            && (lo < dlo.value
+                || (lo.total_cmp(&dlo.value).is_eq()
+                    && (strict || dlo.kind == BoundKind::Excluded)))
+        {
+            return OuterArmVerdict::Empty;
+        }
+        if let Some(dhi) = self.hi
+            && (lo > dhi.value
+                || (lo.total_cmp(&dhi.value).is_eq()
+                    && (!strict || dhi.kind == BoundKind::Excluded)))
+        {
+            return OuterArmVerdict::Tautology;
+        }
+        OuterArmVerdict::Bounded
+    }
+
+    /// Classifies an outer right comparison (`x > hi` if `strict`, else `x >= hi`) against both
+    /// domain bounds (`INV-SPOT-1`).
+    #[inline]
+    fn classify_right_arm(self, hi: f32, strict: bool) -> OuterArmVerdict {
+        if let Some(dhi) = self.hi
+            && (hi > dhi.value
+                || (hi.total_cmp(&dhi.value).is_eq()
+                    && (strict || dhi.kind == BoundKind::Excluded)))
+        {
+            return OuterArmVerdict::Empty;
+        }
+        if let Some(dlo) = self.lo
+            && (hi < dlo.value
+                || (hi.total_cmp(&dlo.value).is_eq()
+                    && (!strict || dlo.kind == BoundKind::Excluded)))
+        {
+            return OuterArmVerdict::Tautology;
+        }
+        OuterArmVerdict::Bounded
+    }
+}
+
+fn abs_float_domain(field: CanonicalFilterField) -> AbsFloatDomain {
+    use CanonicalFilterField as F;
+    match field {
+        F::Plddt
+        | F::MinPlddt
+        | F::HelixPct
+        | F::SheetPct
+        | F::CoilPct
+        | F::CysPct
+        | F::AromaticPct
+        | F::ProPct
+        | F::ConservedPct => AbsFloatDomain::closed(0.0, 100.0),
+        F::Fcr => AbsFloatDomain::closed(0.0, 1.0),
+        F::BFactor | F::MaxBFactor => AbsFloatDomain::closed(0.5, 127.5),
+        F::Resolution => AbsFloatDomain::open_lo(0.0),
+        F::HingeResidues | F::HingeRmsd => AbsFloatDomain::closed_lo(0.0),
+        _ => AbsFloatDomain::UNBOUNDED,
+    }
 }
 
 fn abs_biophysics_1d_spec(field: CanonicalFilterField) -> Option<BiophysicsMetric> {
@@ -1626,7 +1803,6 @@ fn abs_structure_3d_spec(field: CanonicalFilterField) -> Option<Structure3dMetri
         F::BFactor => Sm::BFactor,
         F::MaxBFactor => Sm::MaxBFactor,
         F::Resolution => Sm::Resolution,
-        F::Conformations => Sm::Conformations,
         F::HelixPct => Sm::HelixPct,
         F::SheetPct => Sm::SheetPct,
         F::CoilPct => Sm::CoilPct,
@@ -1636,7 +1812,7 @@ fn abs_structure_3d_spec(field: CanonicalFilterField) -> Option<Structure3dMetri
     })
 }
 
-/// Returns the scope- and modality-preserving tautology expression for `field`
+/// Returns the scope-, modality-, DSSP-, and orphan-preserving tautology expression for `field`
 /// (`INV-DSL-POSITIVE-ATOMIC-1`, `INV-P3D-HINGE-NULL-PARITY-7`, `INV-P3D-PROTEIN-AUTHORITY-6`).
 fn abs_tautology_expr(field: CanonicalFilterField, scope: FilterScope) -> FilterExpr {
     use CanonicalFilterField as F;
@@ -1666,7 +1842,19 @@ fn abs_tautology_expr(field: CanonicalFilterField, scope: FilterScope) -> Filter
             metric: Sm::Conformations,
             pred: NumericPredicate::compare(CompOp::Ge, 2.0),
         }),
-        F::Conformations | F::HelixPct | F::SheetPct | F::CoilPct => {
+        F::HelixPct => FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Sm::HelixPct,
+            pred: NumericPredicate::between(0.0, 100.0, PredicatePolarity::Positive),
+        }),
+        F::SheetPct => FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Sm::SheetPct,
+            pred: NumericPredicate::between(0.0, 100.0, PredicatePolarity::Positive),
+        }),
+        F::CoilPct => FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Sm::CoilPct,
+            pred: NumericPredicate::between(0.0, 100.0, PredicatePolarity::Positive),
+        }),
+        F::Conformations => {
             if scope == FilterScope::Chain {
                 FilterExpr::All
             } else {
@@ -1675,6 +1863,9 @@ fn abs_tautology_expr(field: CanonicalFilterField, scope: FilterScope) -> Filter
                 )))
             }
         }
+        F::ConservedPct => FilterExpr::Pred(FieldPredicate::ConservedPct(
+            NumericPredicate::between(0.0, 100.0, PredicatePolarity::Positive),
+        )),
         F::NTermGravy | F::NTermCharge => {
             FilterExpr::Pred(FieldPredicate::HasIntactNTerm(BoolPredicate::eq(true)))
         }
@@ -1710,29 +1901,58 @@ fn two_sum_f64(a: f64, b: f64) -> (f64, f64) {
     (s, err)
 }
 
-/// Rounds exact real sum `a + b` to nearest-even `f32` `f` and compares `f` against `a + b`
-/// exactly via Sterbenz's lemma (`INV-DSL-F32-EXACT-ORDER-4`).
+#[inline]
+fn normalize_zero_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Computes the exact single-rounded nearest-even `f32` of the real sum `a + b` using Knuth
+/// `TwoSum` to eliminate `f64 -> f32` double-rounding at exact `f32` midpoints, returning `None`
+/// if the rounded value overflows finite `f32` (`INV-DSL-F32-EXACT-ORDER-4`).
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "parse_abs_predicate guarantees (a + b) fits in finite f32 range"
+    reason = "explicitly testing and returning None if the f64 sum overflows finite f32 range"
 )]
-fn rounded_f32_endpoint_cmp(a: f64, b: f64) -> (f32, core::cmp::Ordering) {
+fn single_rounded_sum_f32(a: f64, b: f64) -> Option<f32> {
     let (s, err) = two_sum_f64(a, b);
+    if !s.is_finite() {
+        return None;
+    }
     let f = s as f32;
-    let cmp = (f64::from(f) - s).total_cmp(&err);
-    (f, cmp)
+    if !f.is_finite() {
+        return None;
+    }
+    let rounded = if err == 0.0 {
+        f
+    } else {
+        let adj = if err > 0.0 {
+            f.next_up()
+        } else {
+            f.next_down()
+        };
+        if adj.is_finite()
+            && (f64::from(f) - s)
+                .abs()
+                .total_cmp(&(f64::from(adj) - s).abs())
+                .is_eq()
+        {
+            adj
+        } else {
+            f
+        }
+    };
+    rounded.is_finite().then(|| normalize_zero_f32(rounded))
 }
 
-/// Lowers `ABS(<f32_field> - c) <op> d` using Knuth error-free `TwoSum` directed endpoint
-/// classification matching the exact real-line oracle `|f64::from(x) - f64::from(c)| <op> f64::from(d)`
-/// across all finite `f32` values (`INV-DSL-F32-EXACT-ORDER-4`, `INV-DSL-POSITIVE-ATOMIC-1`).
+/// Lowers `ABS(<f32_field> - c) <op> d` using `f64`-parsed single-rounded nearest-`f32` endpoints
+/// intersected with the field's physical/parser domain (`INV-DSL-F32-EXACT-ORDER-4`,
+/// `INV-DSL-POSITIVE-ATOMIC-1`).
 fn lower_abs_float_expr<W>(spec: &AbsQuerySpec<'_>, wrap: W) -> FilterExpr
 where
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    use core::cmp::Ordering;
-
+    let domain = abs_float_domain(spec.field);
     let taut = || abs_tautology_expr(spec.field, spec.scope);
     let c = spec.target;
     let d = spec.tol;
@@ -1743,92 +1963,154 @@ where
             CompOp::Ne => FilterExpr::All,
         };
     }
-    if d == 0.0 {
-        return match spec.op {
-            CompOp::Le | CompOp::Eq => {
-                FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, c)))
-            }
-            CompOp::Lt => FilterExpr::Empty,
-            CompOp::Ne => FilterExpr::Not(Box::new(FilterExpr::Pred(wrap(
-                NumericPredicate::compare(CompOp::Eq, c),
-            )))),
-            CompOp::Ge => taut(),
-            CompOp::Gt => FilterExpr::Or(vec![
-                FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Lt, c))),
-                FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Gt, c))),
-            ]),
-        };
-    }
 
-    let c64 = f64::from(c);
-    let d64 = f64::from(d);
-    let (lo, lo_cmp) = rounded_f32_endpoint_cmp(c64, -d64);
-    let (hi, hi_cmp) = rounded_f32_endpoint_cmp(c64, d64);
+    let (lo, hi) = if d == 0.0 {
+        let c32 = single_rounded_sum_f32(c, 0.0).unwrap_or(0.0);
+        (c32, c32)
+    } else {
+        let lo = single_rounded_sum_f32(c, -d).unwrap_or(f32::MIN);
+        let hi = single_rounded_sum_f32(c, d).unwrap_or(f32::MAX);
+        (lo, hi)
+    };
 
     match spec.op {
         CompOp::Le | CompOp::Lt => {
-            let strict = matches!(spec.op, CompOp::Lt);
-            let lo_bound = match lo_cmp {
-                Ordering::Less => RangeBound::excluded(lo),
-                Ordering::Equal if strict => RangeBound::excluded(lo),
-                Ordering::Greater | Ordering::Equal => RangeBound::included(lo),
-            };
-            let hi_bound = match hi_cmp {
-                Ordering::Greater => RangeBound::excluded(hi),
-                Ordering::Equal if strict => RangeBound::excluded(hi),
-                Ordering::Less | Ordering::Equal => RangeBound::included(hi),
-            };
-            FilterExpr::Pred(wrap(NumericPredicate::interval(
-                lo_bound,
-                hi_bound,
-                PredicatePolarity::Positive,
-            )))
+            lower_abs_float_inner(lo, hi, matches!(spec.op, CompOp::Lt), domain, taut, wrap)
         }
         CompOp::Ge | CompOp::Gt => {
-            let strict = matches!(spec.op, CompOp::Gt);
-            let lo_op = match lo_cmp {
-                Ordering::Greater => CompOp::Lt,
-                Ordering::Equal if strict => CompOp::Lt,
-                Ordering::Less | Ordering::Equal => CompOp::Le,
-            };
-            let hi_op = match hi_cmp {
-                Ordering::Less => CompOp::Gt,
-                Ordering::Equal if strict => CompOp::Gt,
-                Ordering::Greater | Ordering::Equal => CompOp::Ge,
-            };
-            FilterExpr::Or(vec![
-                FilterExpr::Pred(wrap(NumericPredicate::compare(lo_op, lo))),
-                FilterExpr::Pred(wrap(NumericPredicate::compare(hi_op, hi))),
-            ])
+            if d == 0.0 && spec.op == CompOp::Ge {
+                return taut();
+            }
+            lower_abs_float_outer(lo, hi, matches!(spec.op, CompOp::Gt), domain, taut, wrap)
         }
-        CompOp::Eq => lower_abs_float_eq(lo, lo_cmp, hi, hi_cmp, wrap),
-        CompOp::Ne => match lower_abs_float_eq(lo, lo_cmp, hi, hi_cmp, wrap) {
+        CompOp::Eq => lower_abs_float_eq(lo, hi, domain, wrap),
+        CompOp::Ne => match lower_abs_float_eq(lo, hi, domain, wrap) {
             FilterExpr::Empty => FilterExpr::All,
             eq_expr => FilterExpr::Not(Box::new(eq_expr)),
         },
     }
 }
 
-fn lower_abs_float_eq<W>(
+fn lower_abs_float_inner<Taut, W>(
     lo: f32,
-    lo_cmp: core::cmp::Ordering,
     hi: f32,
-    hi_cmp: core::cmp::Ordering,
+    strict: bool,
+    domain: AbsFloatDomain,
+    taut: Taut,
     wrap: W,
 ) -> FilterExpr
 where
+    Taut: FnOnce() -> FilterExpr,
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    let lo_exact = matches!(lo_cmp, core::cmp::Ordering::Equal).then_some(lo);
-    let hi_exact = matches!(hi_cmp, core::cmp::Ordering::Equal).then_some(hi);
-    match (lo_exact, hi_exact) {
-        (None, None) => FilterExpr::Empty,
-        (Some(v), None) | (None, Some(v)) => {
-            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, v)))
+    if strict && lo >= hi {
+        return FilterExpr::Empty;
+    }
+    let raw_lo = if strict {
+        RangeBound::excluded(lo)
+    } else {
+        RangeBound::included(lo)
+    };
+    let raw_hi = if strict {
+        RangeBound::excluded(hi)
+    } else {
+        RangeBound::included(hi)
+    };
+    let eff_lo = domain.intersect_lo(raw_lo);
+    let eff_hi = domain.intersect_hi(raw_hi);
+
+    if eff_lo.value > eff_hi.value
+        || (eff_lo.value.total_cmp(&eff_hi.value).is_eq()
+            && (eff_lo.kind == BoundKind::Excluded || eff_hi.kind == BoundKind::Excluded))
+    {
+        return FilterExpr::Empty;
+    }
+
+    if domain.lo == Some(eff_lo) && domain.hi == Some(eff_hi) {
+        return taut();
+    }
+
+    if domain.lo.is_some_and(|dlo| {
+        dlo.kind == BoundKind::Excluded
+            && eff_lo.value.total_cmp(&dlo.value).is_eq()
+            && eff_lo.kind == dlo.kind
+    }) {
+        let hi_op = if eff_hi.kind == BoundKind::Excluded {
+            CompOp::Lt
+        } else {
+            CompOp::Le
+        };
+        return FilterExpr::Pred(wrap(NumericPredicate::compare(hi_op, eff_hi.value)));
+    }
+
+    if eff_lo.value.total_cmp(&eff_hi.value).is_eq() {
+        return FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, eff_lo.value)));
+    }
+
+    FilterExpr::Pred(wrap(NumericPredicate::interval(
+        eff_lo,
+        eff_hi,
+        PredicatePolarity::Positive,
+    )))
+}
+
+fn lower_abs_float_outer<Taut, W>(
+    lo: f32,
+    hi: f32,
+    strict: bool,
+    domain: AbsFloatDomain,
+    taut: Taut,
+    wrap: W,
+) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    let left_v = domain.classify_left_arm(lo, strict);
+    let right_v = domain.classify_right_arm(hi, strict);
+    if left_v == OuterArmVerdict::Tautology
+        || right_v == OuterArmVerdict::Tautology
+        || (!strict
+            && lo >= hi
+            && left_v == OuterArmVerdict::Bounded
+            && right_v == OuterArmVerdict::Bounded)
+    {
+        return taut();
+    }
+    let left_op = if strict { CompOp::Lt } else { CompOp::Le };
+    let right_op = if strict { CompOp::Gt } else { CompOp::Ge };
+    match (left_v, right_v) {
+        (OuterArmVerdict::Empty, OuterArmVerdict::Empty) => FilterExpr::Empty,
+        (OuterArmVerdict::Bounded, OuterArmVerdict::Empty) => {
+            FilterExpr::Pred(wrap(NumericPredicate::compare(left_op, lo)))
         }
-        (Some(v1), Some(v2)) => FilterExpr::Or(vec![
-            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, v1))),
-            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, v2))),
+        (OuterArmVerdict::Empty, OuterArmVerdict::Bounded) => {
+            FilterExpr::Pred(wrap(NumericPredicate::compare(right_op, hi)))
+        }
+        (OuterArmVerdict::Bounded, OuterArmVerdict::Bounded) => FilterExpr::Or(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::compare(left_op, lo))),
+            FilterExpr::Pred(wrap(NumericPredicate::compare(right_op, hi))),
+        ]),
+        _ => taut(),
+    }
+}
+
+fn lower_abs_float_eq<W>(lo: f32, hi: f32, domain: AbsFloatDomain, wrap: W) -> FilterExpr
+where
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    let lo_ok = domain.contains(lo);
+    let hi_ok = domain.contains(hi);
+    match (lo_ok, hi_ok) {
+        (false, false) => FilterExpr::Empty,
+        (true, false) => FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo))),
+        (false, true) => FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, hi))),
+        (true, true) if lo == hi => {
+            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo)))
+        }
+        (true, true) => FilterExpr::Or(vec![
+            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo))),
+            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, hi))),
         ]),
     }
 }
@@ -1958,8 +2240,8 @@ where
     W: Fn(NumericPredicate<u32>) -> FieldPredicate,
 {
     let taut = || abs_tautology_expr(spec.field, spec.scope);
-    let c = f64::from(spec.target);
-    let d = f64::from(spec.tol);
+    let c = spec.target;
+    let d = spec.tol;
     if d < 0.0 {
         return match spec.op {
             CompOp::Le | CompOp::Lt | CompOp::Eq => FilterExpr::Empty,
@@ -2150,6 +2432,12 @@ fn build_abs_integer_filter_expr(spec: &AbsQuerySpec<'_>) -> anyhow::Result<Filt
         }),
         F::Cov => lower_abs_int_expr(spec, 0, 100, |p| {
             FieldPredicate::Cov(map_u32_pred(p, to_pct))
+        }),
+        F::Conformations => lower_abs_int_expr(spec, 1, i64::from(u16::MAX), |p| {
+            FieldPredicate::Structure3d {
+                metric: Structure3dMetric::Conformations,
+                pred: map_u32_pred(p, |v| f32::from(to_u16(v))),
+            }
         }),
         _ => anyhow::bail!(
             "Field '{}' at byte offset {} does not support numeric ABS(<field> - <target>) window predicates",
@@ -2487,6 +2775,18 @@ pub(super) fn parse_percentage(
 
 pub(super) fn parse_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
     let v: f32 = raw.parse::<f32>().map_err(|_| {
+        anyhow::anyhow!("Invalid numeric value '{raw}' for field '{field}' at byte offset {offset}")
+    })?;
+    if !v.is_finite() {
+        anyhow::bail!(
+            "Non-finite numeric value '{raw}' for field '{field}' at byte offset {offset}"
+        );
+    }
+    Ok(v)
+}
+
+fn parse_f64(field: &str, raw: &str, offset: usize) -> anyhow::Result<f64> {
+    let v: f64 = raw.parse::<f64>().map_err(|_| {
         anyhow::anyhow!("Invalid numeric value '{raw}' for field '{field}' at byte offset {offset}")
     })?;
     if !v.is_finite() {

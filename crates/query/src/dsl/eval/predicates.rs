@@ -1570,6 +1570,12 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
         let meta = reader.metadata();
+        if reader.entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice
+            && meta.family_mapping_mode() != FamilyMappingMode::IdentityClusterCentroid
+            && meta.gene_count() > 0
+        {
+            return Ok(self.eval_domain_slice_family_name_predicate(sp, candidates));
+        }
         let (pos_bm, polarity) = match sp {
             StringMatchPredicate::Exact { pattern, polarity } => {
                 let bm = reader
@@ -1595,28 +1601,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     .collect();
                 fids.sort_unstable();
                 fids.dedup();
-                let u = match meta.family_mapping_mode() {
-                    FamilyMappingMode::IdentityClusterCentroid
-                    | FamilyMappingMode::ExplicitFamilyNames => {
-                        let view = reader.index_view();
-                        let mut bm = MonotonicRunBitmap::new();
-                        for fid in fids {
-                            if let Some(cid) = ClusterId::new(fid.get()) {
-                                bm.push_monotonic_range(view.cluster_seq_id_range(cid));
-                            }
-                        }
-                        bm.into_bitmap()
-                    }
-                    FamilyMappingMode::GeneralDisjointBitmaps => {
-                        let arcs: Vec<std::sync::Arc<RoaringBitmap>> = fids
-                            .into_iter()
-                            .filter_map(|fid| reader.bitmap_for_family_arc(fid))
-                            .collect();
-                        arcs.iter()
-                            .map(std::sync::Arc::as_ref)
-                            .symmetric_difference()
-                    }
-                };
+                let u = self.materialize_family_ids_bitmap(&fids);
                 (u, *polarity)
             }
             StringMatchPredicate::Prefix {
@@ -1661,6 +1646,200 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             }
         };
         Ok(self.apply_polarity_bitmap(candidates, pos_bm, polarity))
+    }
+
+    fn eval_domain_slice_family_name_predicate(
+        &self,
+        sp: &StringMatchPredicate,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        let reader = self.reader();
+        let view = reader.index_view();
+        let meta = reader.metadata();
+        let total_families = match meta.family_mapping_mode() {
+            FamilyMappingMode::ExplicitFamilyNames => meta.family_count().min(view.num_clusters()),
+            _ => meta.family_count(),
+        };
+        let (pos_sp, is_neg) = sp.split_negation();
+        let polarity = if is_neg {
+            PredicatePolarity::Negated
+        } else {
+            PredicatePolarity::Positive
+        };
+
+        let mut fids: Vec<FamilyId> = Vec::new();
+        match &pos_sp {
+            StringMatchPredicate::Exact { pattern, .. } => {
+                fids.extend(meta.resolve_all_family_names(pattern));
+            }
+            StringMatchPredicate::InSet { values, .. } => {
+                for v in values {
+                    fids.extend(meta.resolve_all_family_names(v.as_str()));
+                }
+            }
+            StringMatchPredicate::Prefix { .. }
+            | StringMatchPredicate::Suffix { .. }
+            | StringMatchPredicate::Contains { .. }
+            | StringMatchPredicate::AnyNonEmpty { .. } => {
+                for idx in 0..total_families {
+                    if meta
+                        .family_name_by_index(idx)
+                        .is_some_and(|fname| pos_sp.matches_str(fname))
+                        && let Some(fid) = u32::try_from(idx).ok().and_then(FamilyId::new)
+                    {
+                        fids.push(fid);
+                    }
+                }
+            }
+        }
+        fids.sort_unstable();
+        fids.dedup();
+
+        // Family-saturation short-circuit (`INV-SPOT-4`): skip decoding `gene_names` bitmaps
+        // completely when `family_names` already matched every family in the vault (e.g. `family = '*'`).
+        if fids.len() < total_families {
+            self.collect_domain_slice_gene_family_ids(&pos_sp, total_families, &mut fids);
+            fids.sort_unstable();
+            fids.dedup();
+        }
+
+        let pos_bm = self.materialize_family_ids_bitmap(&fids);
+        self.apply_polarity_bitmap(candidates, pos_bm, polarity)
+    }
+
+    fn collect_domain_slice_gene_family_ids(
+        &self,
+        pos_sp: &StringMatchPredicate,
+        total_families: usize,
+        out_fids: &mut Vec<FamilyId>,
+    ) {
+        let meta = self.reader().metadata();
+        let gene_count = meta.gene_count();
+        if gene_count == 0 {
+            return;
+        }
+        let mut matched_gene_indices: Vec<usize> = Vec::new();
+        match pos_sp {
+            StringMatchPredicate::Exact { pattern, .. } => {
+                if let Some(idx) = find_gene_dict_exact_index(meta, pattern) {
+                    matched_gene_indices.push(idx);
+                }
+            }
+            StringMatchPredicate::InSet { values, .. } => {
+                for v in values {
+                    if let Some(idx) = find_gene_dict_exact_index(meta, v.as_str()) {
+                        matched_gene_indices.push(idx);
+                    }
+                }
+                matched_gene_indices.sort_unstable();
+                matched_gene_indices.dedup();
+            }
+            StringMatchPredicate::Prefix { prefix, .. } => {
+                collect_gene_dict_prefix_indices(meta, prefix, &mut matched_gene_indices);
+            }
+            StringMatchPredicate::Suffix { .. }
+            | StringMatchPredicate::Contains { .. }
+            | StringMatchPredicate::AnyNonEmpty { .. } => {
+                for idx in 0..gene_count {
+                    if meta
+                        .gene_name_at(idx)
+                        .is_some_and(|gname| pos_sp.matches_str(gname))
+                    {
+                        matched_gene_indices.push(idx);
+                    }
+                }
+            }
+        }
+        for g_idx in matched_gene_indices {
+            if let Some(gene_bm) = meta.bitmap_for_gene_index(g_idx, None)
+                && !gene_bm.is_empty()
+            {
+                self.append_family_ids_from_gene_bitmap(&gene_bm, total_families, out_fids);
+            }
+        }
+    }
+
+    fn append_family_ids_from_gene_bitmap(
+        &self,
+        gene_bm: &RoaringBitmap,
+        total_families: usize,
+        out_fids: &mut Vec<FamilyId>,
+    ) {
+        let reader = self.reader();
+        let view = reader.index_view();
+        let meta = reader.metadata();
+        if meta.family_mapping_mode() == FamilyMappingMode::ExplicitFamilyNames {
+            // Strict-progress $O(k \log C)$ cluster-skip cursor (`INV-SPOT-4`): jumps past entire
+            // matched clusters without per-sequence scanning and terminates safely even on corrupted
+            // or out-of-range cluster directories.
+            let mut next_start = 0u32;
+            while let Some(raw_sid) = gene_bm.range(next_start..).next() {
+                if let Some(sid) = SeqId::new(raw_sid)
+                    && let Some(cid) = view.cluster_id_for_seq(sid)
+                {
+                    if (cid.get() as usize) < total_families
+                        && let Some(fid) = FamilyId::new(cid.get())
+                    {
+                        out_fids.push(fid);
+                    }
+                    let c_end = view.cluster_seq_id_range(cid).end;
+                    if c_end == u32::MAX {
+                        break;
+                    }
+                    if c_end > raw_sid {
+                        next_start = c_end;
+                        continue;
+                    }
+                }
+                let Some(step) = raw_sid.checked_add(1) else {
+                    break;
+                };
+                next_start = step;
+            }
+            return;
+        }
+        let dom = reader.domain_sidecar();
+        for raw_sid in gene_bm {
+            let Some(sid) = SeqId::new(raw_sid) else {
+                continue;
+            };
+            let fid_opt = dom.and_then(|d| d.family_id_for_seq(sid)).or_else(|| {
+                let cid = view.cluster_id_for_seq(sid)?;
+                reader.family_for_cluster(cid).map(|(f, _)| f)
+            });
+            if let Some(fid) = fid_opt {
+                out_fids.push(fid);
+            }
+        }
+    }
+
+    fn materialize_family_ids_bitmap(&self, fids: &[FamilyId]) -> RoaringBitmap {
+        if fids.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let reader = self.reader();
+        let meta = reader.metadata();
+        match meta.family_mapping_mode() {
+            FamilyMappingMode::IdentityClusterCentroid | FamilyMappingMode::ExplicitFamilyNames => {
+                let view = reader.index_view();
+                let mut bm = MonotonicRunBitmap::new();
+                for &fid in fids {
+                    if let Some(cid) = ClusterId::new(fid.get()) {
+                        bm.push_monotonic_range(view.cluster_seq_id_range(cid));
+                    }
+                }
+                bm.into_bitmap()
+            }
+            FamilyMappingMode::GeneralDisjointBitmaps => {
+                let arcs: Vec<std::sync::Arc<RoaringBitmap>> = fids
+                    .iter()
+                    .filter_map(|&fid| reader.bitmap_for_family_arc(fid))
+                    .collect();
+                arcs.iter()
+                    .map(std::sync::Arc::as_ref)
+                    .symmetric_difference()
+            }
+        }
     }
 
     fn eval_family_name_substr(
@@ -2217,6 +2396,65 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     }
 }
 
+fn find_gene_dict_exact_index(
+    meta: &pvault_storage::metadata::MetadataIndex,
+    raw: &str,
+) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let needle = upper.as_bytes();
+    let count = meta.gene_count();
+    let (mut left, mut right) = (0usize, count);
+    while left < right {
+        let mid = left + (right - left) / 2;
+        let cand = meta.gene_name_at(mid)?;
+        match cand.as_bytes().cmp(needle) {
+            core::cmp::Ordering::Less => left = mid + 1,
+            core::cmp::Ordering::Greater => right = mid,
+            core::cmp::Ordering::Equal => return Some(mid),
+        }
+    }
+    None
+}
+
+fn collect_gene_dict_prefix_indices(
+    meta: &pvault_storage::metadata::MetadataIndex,
+    raw_prefix: &str,
+    out: &mut Vec<usize>,
+) {
+    let trimmed = raw_prefix.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let prefix_bytes = upper.as_bytes();
+    let count = meta.gene_count();
+    let (mut left, mut right) = (0usize, count);
+    while left < right {
+        let mid = left + (right - left) / 2;
+        let Some(cand) = meta.gene_name_at(mid) else {
+            break;
+        };
+        if cand.as_bytes() < prefix_bytes {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    for idx in left..count {
+        let Some(cand) = meta.gene_name_at(idx) else {
+            break;
+        };
+        if !cand.as_bytes().starts_with(prefix_bytes) {
+            break;
+        }
+        out.push(idx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2365,6 +2603,166 @@ mod tests {
         )))?;
         assert_eq!(ec_contains.iter().collect::<Vec<_>>(), vec![0, 1]);
 
+        Ok(())
+    }
+
+    fn build_domain_slice_short_name_service(
+        dir: &std::path::Path,
+    ) -> anyhow::Result<crate::service::VaultService<LocalMmapStorage>> {
+        use pvault_core::types::{SequenceDelta, VaultEntityKind};
+
+        let seq = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKL"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect::<Vec<_>>();
+        let seq_len = u16::try_from(seq.len()).unwrap();
+        let pfam_path = dir.join("pfam_short.pvault");
+        let mut pw = VaultWriter::new(TopologyMode::Monolithic)
+            .with_entity_kind(VaultEntityKind::DomainSlice);
+        pw.add_cluster(IngestCluster {
+            family_accession: "PF00069".to_owned(),
+            family_id_name: "Pkinase".to_owned(),
+            centroid: seq.clone(),
+            col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+            members: vec![
+                IngestMember::centroid(
+                    "P00533/712-968".to_owned(),
+                    "EGFR kinase GN=Pkinase".to_owned(),
+                    TaxId::new(9606),
+                    seq_len,
+                ),
+                IngestMember::aligned_member(
+                    "P04626/720-976".to_owned(),
+                    "ERBB2 kinase without gene tag".to_owned(),
+                    TaxId::new(9606),
+                    seq_len,
+                    95,
+                    100,
+                    SequenceDelta {
+                        start_pos: 0,
+                        ops: Vec::new(),
+                    },
+                ),
+            ],
+        })?;
+        for (acc, fam_name, mem_acc, desc) in [
+            ("PF00017", "SH2", "P12931/151-248", "SRC SH2 domain GN=SH2"),
+            (
+                "PF00001",
+                "7TM_1",
+                "P08100/50-300",
+                "Rhodopsin GPCR GN=7TM_1",
+            ),
+            ("PF00099", "TwinSH2", "Q99999/1-30", "Twin family GN=SH2"),
+        ] {
+            pw.add_cluster(IngestCluster {
+                family_accession: acc.to_owned(),
+                family_id_name: fam_name.to_owned(),
+                centroid: seq.clone(),
+                col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+                members: vec![IngestMember::centroid(
+                    mem_acc.to_owned(),
+                    desc.to_owned(),
+                    TaxId::new(9606),
+                    seq_len,
+                )],
+            })?;
+        }
+        pw.finish(&pfam_path)?;
+        let pfam_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
+        Ok(crate::service::VaultService::new(pfam_reader))
+    }
+
+    #[test]
+    fn test_domain_slice_family_short_name_resolution_and_full_length_isolation()
+    -> anyhow::Result<()> {
+        use pvault_core::types::VaultEntityKind;
+
+        let tmp = tempfile::tempdir()?;
+        let pfam_svc = build_domain_slice_short_name_service(tmp.path())?;
+        let eval = |q: &str| -> RoaringBitmap {
+            pfam_svc
+                .evaluate_filter_expr(&FilterExpr::parse(q).unwrap())
+                .unwrap()
+        };
+
+        let pkin = eval("family = 'Pkinase'");
+        let pf69 = eval("family = 'PF00069'");
+        assert_eq!(pkin, pf69);
+        assert_eq!(pkin.iter().collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(
+            eval("family = 'SH2'").iter().collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        assert_eq!(
+            eval("family IN ('Pkinase', 'PF00001')")
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![0, 1, 3]
+        );
+        assert_eq!(eval("family ^= 'Pkin'"), pf69);
+        assert_eq!(eval("family ^= '7'").iter().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(eval("family ENDS_WITH 'kinase'"), pf69);
+        assert_eq!(eval("family ~= 'kin'"), pf69);
+        assert_eq!(eval("family = '*'").len(), 5);
+        assert!(eval("family != '*'").is_empty());
+
+        for tok in ["Pkinase", "7TM_1", "SH2", "PF00069", "NoSuchFam"] {
+            let eq_bm = eval(&format!("family = '{tok}'"));
+            let pre_bm = eval(&format!("family ^= '{tok}'"));
+            let con_bm = eval(&format!("family ~= '{tok}'"));
+            assert!(eq_bm.is_subset(&pre_bm), "eq ⊆ prefix failed for {tok}");
+            assert!(
+                pre_bm.is_subset(&con_bm),
+                "prefix ⊆ contains failed for {tok}"
+            );
+            assert_eq!(
+                eval(&format!("family != '{tok}'")),
+                eval(&format!("NOT (family = '{tok}')"))
+            );
+        }
+
+        let plan = pfam_svc.explain_filter_metadata(
+            &crate::dsl::MetadataFilterSpec::parse_where(Some("family = 'Pkinase'"))?,
+            Some("pfam"),
+            None,
+        );
+        assert!(!plan.short_circuited_empty);
+
+        let seq = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKL"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect::<Vec<_>>();
+        let seq_len = u16::try_from(seq.len()).unwrap();
+        let fl_path = tmp.path().join("sprot_fl.pvault");
+        let mut fw = VaultWriter::new(TopologyMode::Monolithic)
+            .with_entity_kind(VaultEntityKind::FullLengthProtein);
+        fw.add_cluster(IngestCluster {
+            family_accession: "CLUST_0".to_owned(),
+            family_id_name: "CLUST_0".to_owned(),
+            centroid: seq.clone(),
+            col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+            members: vec![IngestMember::centroid(
+                "P04637".to_owned(),
+                "Tumor protein p53 GN=TP53".to_owned(),
+                TaxId::new(9606),
+                seq_len,
+            )],
+        })?;
+        fw.finish(&fl_path)?;
+        let fl_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&fl_path)?)?);
+        let fl_svc = crate::service::VaultService::new(fl_reader);
+        assert!(
+            fl_svc
+                .evaluate_filter_expr(&FilterExpr::parse("family = 'TP53'")?)?
+                .is_empty()
+        );
+        assert_eq!(
+            fl_svc
+                .evaluate_filter_expr(&FilterExpr::parse("gene = 'TP53'")?)?
+                .len(),
+            1
+        );
         Ok(())
     }
 }

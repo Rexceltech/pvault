@@ -1436,6 +1436,101 @@ fn test_mcp_query_statement_vaults_structures_conflicts_and_export() -> anyhow::
 }
 
 #[test]
+fn test_mcp_query_reverse_p3d_sorts_emit_optional_fields_and_respect_inv51() -> anyhow::Result<()> {
+    use crate::McpServer;
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, Residue, StructureSource, TaxId, TopologyMode,
+    };
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{
+        P3dChainInput, P3dVariantInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let sto = "# STOCKHOLM 1.0\n#=GF ID Demo\n#=GF AC PF00069.1\nP10001 ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let v_path = tmp.path().join("sprot.pvault");
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+    w.finish(&v_path)?;
+
+    let p3d_path = tmp.path().join("rev_structures.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(tmp.path());
+    let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let angles0 = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+    let mut angles1 = angles0.clone();
+    angles1[10] = (-2.2, 2.1, core::f32::consts::PI);
+    let atoms0 = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles0);
+    let atoms1 = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles1);
+    let frame0 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms0, None)?;
+    let frame1 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms1, None)?;
+    let delta = pvault_3d::conf_delta::ConformationDelta::extract(&frame0, &frame1, 0)?;
+    pw.add_chain(P3dChainInput {
+        accession: "2HNG_A".to_owned(),
+        secondary_accession: None,
+        description: "Two-conformer hinge demo".to_owned(),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(0, 20).expect("span"),
+        resolution: ExperimentalResolution::from_angstroms(1.8),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 30,
+        col1_worst_quality_q: 40,
+        residues,
+        states_3di: pvault_3d::state3di::extract_3di_sequence(&atoms0),
+        state0_frame: frame0,
+        variants: vec![P3dVariantInput {
+            delta,
+            condition_dict_id: 1,
+            source: StructureSource::WwPdb,
+            mean_quality_q: 30,
+        }],
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    pw.finish(&p3d_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&v_path)?)?);
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+    let svc = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+    let mut mcp = McpServer::with_shared(Arc::clone(&reader))
+        .with_structure_vault(Arc::clone(&p3d))
+        .with_named_vault("sprot", svc);
+
+    for (order, expected_fields) in [
+        ("helix_pct_asc", &["helix_pct"][..]),
+        ("sheet_pct_asc", &["sheet_pct"][..]),
+        ("resolution_desc", &["resolution_angstroms"][..]),
+        ("hinge_rmsd_asc", &["hinge_rmsd", "hinge_residues"][..]),
+        ("plddt_asc", &[][..]),
+    ] {
+        let q_rev = mcp.call_tool(
+            "pvault_query",
+            &json!({ "query": format!("FROM structures ORDER BY {order} LIMIT 4") }),
+        )?;
+        assert_eq!(q_rev["kind"].as_str(), Some("structures"));
+        assert_eq!(q_rev["sort"].as_str(), Some(order));
+        assert!(serde_json::to_vec(&q_rev)?.len() < 16_384);
+        for field in expected_fields {
+            assert!(
+                q_rev["chains"][0].get(*field).is_some(),
+                "ORDER BY {order} under SELECT * must emit `{field}` in MCP JSON: {}",
+                q_rev["chains"][0]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_mcp_evaluate_construct_omitted_vault_single_pass_default_routing_and_escaped_whitespace()
 -> anyhow::Result<()> {
     use crate::McpServer;

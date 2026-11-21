@@ -326,7 +326,7 @@ fn build_multi_key_env<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized>(
         float_precision: FilterFloatPrecision::Exact,
     };
     let keys = chain.as_slice();
-    let needs_hinge = keys[..key_limit].contains(&FilterSortOrder::HingeRmsdDesc);
+    let needs_hinge = keys[..key_limit].iter().any(|k| k.is_hinge_rmsd_sort());
     let hinge_table = match (needs_hinge, p3d_ctx) {
         (true, Some(pc)) => PrecomputedHingeRmsdTable::build_for_bitmap(pc, bitmap),
         _ => PrecomputedHingeRmsdTable::EMPTY,
@@ -830,10 +830,6 @@ where
     else {
         return Ok(Vec::new());
     };
-    let total: u64 = envs.iter().map(|(_, bm, _)| bm.len()).sum();
-    if page.limit == 0 || page.offset >= total {
-        return Ok(Vec::new());
-    }
     let window_u64 = page.offset.saturating_add(u64::from(page.limit));
     if window_u64 > MAX_SORT_WINDOW {
         anyhow::bail!(
@@ -844,6 +840,10 @@ where
             MAX_SORT_WINDOW,
             sort_chain.format_wire()
         );
+    }
+    let total: u64 = envs.iter().map(|(_, bm, _)| bm.len()).sum();
+    if page.limit == 0 || page.offset >= total {
+        return Ok(Vec::new());
     }
     let available = total.saturating_sub(page.offset);
     let take_count = usize::try_from(available.min(u64::from(page.limit))).unwrap_or(0);

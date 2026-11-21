@@ -632,11 +632,11 @@ fn read_sort_and_projections_schema() -> Value {
                 "longest_idr_desc / longest_idr_asc / idr_desc / idr_asc",
                 "tm_helices_desc / tm_helices_asc / tm_desc / tm_asc",
                 "coiled_coils_desc / coiled_coils_asc / cc_desc / cc_asc",
-                "plddt_desc",
-                "resolution_asc",
-                "hinge_rmsd_desc",
-                "helix_pct_desc",
-                "sheet_pct_desc"
+                "plddt_desc / plddt_asc",
+                "resolution_asc / resolution_desc",
+                "hinge_rmsd_desc / hinge_rmsd_asc",
+                "helix_pct_desc / helix_pct_asc",
+                "sheet_pct_desc / sheet_pct_asc"
             ],
             "pvault_query_group_by_cluster": [
                 "cluster_id_asc",

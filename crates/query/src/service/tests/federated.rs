@@ -177,10 +177,15 @@ fn test_all_24_filter_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result
             FilterSortOrder::CentroidLenAsc => u32::from(cmeta.centroid_len),
             FilterSortOrder::CentroidLenDesc => u32::from(!cmeta.centroid_len),
             FilterSortOrder::PlddtDesc
+            | FilterSortOrder::PlddtAsc
             | FilterSortOrder::ResolutionAsc
+            | FilterSortOrder::ResolutionDesc
             | FilterSortOrder::HingeRmsdDesc
+            | FilterSortOrder::HingeRmsdAsc
             | FilterSortOrder::HelixPctDesc
-            | FilterSortOrder::SheetPctDesc => {
+            | FilterSortOrder::HelixPctAsc
+            | FilterSortOrder::SheetPctDesc
+            | FilterSortOrder::SheetPctAsc => {
                 unreachable!("p3d sort keys are Wave-3 and tested separately")
             }
         };

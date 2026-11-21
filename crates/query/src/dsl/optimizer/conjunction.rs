@@ -1001,6 +1001,15 @@ impl AndConjunctionState {
     }
 
     fn absorb_molecular_weight_da(&mut self, np: &NumericPredicate<f32>) -> DomainVerdict {
+        let verdict = self.tighten_exact_float_domain(
+            BiophysicsMetric::MolecularWeightDa,
+            np,
+            0.0,
+            12_500_000.0,
+        );
+        if matches!(verdict, DomainVerdict::AlwaysFalse) {
+            return DomainVerdict::AlwaysFalse;
+        }
         if let Some((lo, hi)) = np.positive_bounds_f32(0.0, f32::MAX) {
             let (min_l, max_l) = inferred_len_bounds_for_mw(lo, hi);
             let Some(mw_iv) = SeqLenInterval::try_new(min_l, max_l) else {
@@ -1016,7 +1025,7 @@ impl AndConjunctionState {
                 None => Some(mw_iv),
             };
         }
-        check_f32_domain_bounds(np, 0.0, 12_500_000.0)
+        verdict
     }
 
     fn has_terminal_biophys_contradiction(&self) -> bool {
@@ -1385,7 +1394,8 @@ impl AndConjunctionState {
         rewrites: &mut u16,
         out_len_bounds: &mut Option<SeqLenInterval>,
     ) -> FilterExpr {
-        let can_replace_seq_len = self.seq_len_pred_count > 1
+        let can_replace_seq_len = (self.seq_len_pred_count > 1
+            || (self.seq_len_pred_count >= 1 && seq_len_action.should_emit()))
             && self.seq_len_iv.not_eq.is_empty()
             && self.seq_len_iv.not_between.is_empty()
             && self.kept_exprs.iter().all(|e| match e {
@@ -1411,7 +1421,8 @@ impl AndConjunctionState {
                 )));
         }
 
-        let can_replace_centroid_len = self.centroid_len_pred_count > 1
+        let can_replace_centroid_len = (self.centroid_len_pred_count > 1
+            || (self.centroid_len_pred_count >= 1 && centroid_len_action.should_emit()))
             && self.centroid_len_iv.not_eq.is_empty()
             && self.centroid_len_iv.not_between.is_empty()
             && self.kept_exprs.iter().all(|e| match e {

@@ -10,10 +10,9 @@ use crate::dsl::eval::{ClusterCountSource, DslEval, DslVaultEnv, EvalContext};
 use crate::dsl::{
     ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, ExplainExecutionMode, FieldPredicate,
     FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision, FilterHistogramPolicy,
-    FilterPageRequest, FilterRecordProjection, FilterSortChain, FilterSortOrder,
-    FilteredSeqRecordDto, PredicatePolarity, QueryExplainPlanDto, QueryExplainTargetMode,
-    QueryFromTarget, QuerySelectSpec, QueryStatement, build_p3d_chain_explain_plan,
-    format_filter_expr,
+    FilterPageRequest, FilterRecordProjection, FilterSortChain, FilteredSeqRecordDto,
+    PredicatePolarity, QueryExplainPlanDto, QueryExplainTargetMode, QueryFromTarget,
+    QuerySelectSpec, QueryStatement, build_p3d_chain_explain_plan, format_filter_expr,
 };
 use crate::p3d_join::{P3dJoinEntry, P3dJoinIndex};
 use bytes::Bytes;
@@ -1232,9 +1231,7 @@ impl StructureChainHydration {
     #[inline]
     #[must_use]
     pub fn from_query(select: &QuerySelectSpec, sort_chain: FilterSortChain) -> Self {
-        let sort_has_hinge = sort_chain
-            .as_slice()
-            .contains(&FilterSortOrder::HingeRmsdDesc);
+        let sort_has_hinge = sort_chain.as_slice().iter().any(|k| k.is_hinge_rmsd_sort());
         Self {
             include_biophysics: select.needs_biophysics(),
             include_hinge_residues: select.needs_hinge_residues() || sort_has_hinge,
@@ -1552,6 +1549,7 @@ pub fn select_sorted_p3d_chain_ids(
     page: FilterPageRequest,
     sort_chain: FilterSortChain,
 ) -> anyhow::Result<Vec<u32>> {
+    crate::dsl::eval::validate_sort_chain_window(page, sort_chain)?;
     if page.limit == 0 || chain_bm.is_empty() {
         return Ok(Vec::new());
     }

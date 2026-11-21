@@ -52,6 +52,30 @@ pub(super) fn tokenize(input: &str) -> anyhow::Result<Vec<SpannedToken<'_>>> {
             pos += 1;
             continue;
         }
+        if starts_line_comment_at(bytes, pos) {
+            pos += 2;
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if starts_block_comment(bytes, pos) {
+            let start = pos;
+            pos += 2;
+            let mut closed = false;
+            while pos + 1 < len {
+                if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    pos += 2;
+                    closed = true;
+                    break;
+                }
+                pos += 1;
+            }
+            if !closed {
+                anyhow::bail!("Unterminated block comment '/*' starting at byte offset {start}");
+            }
+            continue;
+        }
         let start = pos;
         if let Some((tok, step)) = lex_operator_or_punct(&bytes[pos..]) {
             out.push(SpannedToken { tok, offset: start });
@@ -209,9 +233,11 @@ fn lex_number_or_ident<'a>(
     }
 
     // Check for scientific notation exponent (`1e5`, `1e-2`, `-1.5E+3`, `+1e-2`) when NOT
-    // followed by an identifier letter/underscore (so PDB IDs like `1e23_A` stay `Token::Ident`).
+    // followed by an identifier letter/underscore (so PDB IDs like `1e23_A` stay `Token::Ident`),
+    // while terminating cleanly before an unspaced `/*` block comment (`1e5/*note*/`).
     if let Some(exp_end) = try_scan_scientific_exponent(bytes, *pos) {
         let followed_by_ident = exp_end < len
+            && !starts_block_comment(bytes, exp_end)
             && (bytes[exp_end].is_ascii_alphabetic() || matches!(bytes[exp_end], b'_' | b'/'));
         if !followed_by_ident || b == b'-' || b == b'+' {
             *pos = exp_end;
@@ -221,8 +247,10 @@ fn lex_number_or_ident<'a>(
 
     // If immediately followed by alphabetic/underscore (e.g. `9606_HUMAN` or `3di` or `1e23_A`),
     // or a second single '.' / '*' / '-' in an EC number (e.g. `2.4.1.15`, `2.4.1.-`, `2.4.*`),
-    // treat as identifier if it didn't start with a sign.
+    // treat as identifier if it didn't start with a sign, stopping strictly before `/*` or `--` comments.
     let is_ec_or_ident_tail = *pos < len
+        && !starts_block_comment(bytes, *pos)
+        && !starts_inline_line_comment(bytes, *pos)
         && (bytes[*pos].is_ascii_alphabetic()
             || matches!(bytes[*pos], b'_' | b'/' | b'*')
             || (had_dot
@@ -236,12 +264,44 @@ fn lex_number_or_ident<'a>(
             if bytes[*pos] == b'.' && *pos + 1 < len && bytes[*pos + 1] == b'.' {
                 break;
             }
+            if starts_block_comment(bytes, *pos) || starts_inline_line_comment(bytes, *pos) {
+                break;
+            }
             *pos += 1;
         }
         Token::Ident(&input[start..*pos])
     } else {
         Token::Number(&input[start..*pos])
     }
+}
+
+#[inline]
+fn starts_block_comment(bytes: &[u8], pos: usize) -> bool {
+    pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'*'
+}
+
+/// Returns `true` when `bytes[pos..]` begins an inline `--` comment immediately following a token
+/// (`--` at EOF or followed by any non-digit byte, preserving unspaced `ABS(charge--5.0)`).
+#[inline]
+fn starts_inline_line_comment(bytes: &[u8], pos: usize) -> bool {
+    pos + 1 < bytes.len()
+        && bytes[pos] == b'-'
+        && bytes[pos + 1] == b'-'
+        && (pos + 2 >= bytes.len() || !bytes[pos + 2].is_ascii_digit())
+}
+
+/// Returns `true` when `bytes[pos..]` begins a SQL `--` line comment at token start:
+/// always recognized after start-of-input or ASCII whitespace (including `--123`), and after a
+/// non-whitespace token whenever followed by EOF or a non-digit byte (preserving `ABS(charge--5.0)`).
+#[inline]
+fn starts_line_comment_at(bytes: &[u8], pos: usize) -> bool {
+    if pos + 1 >= bytes.len() || bytes[pos] != b'-' || bytes[pos + 1] != b'-' {
+        return false;
+    }
+    pos == 0
+        || bytes[pos - 1].is_ascii_whitespace()
+        || pos + 2 >= bytes.len()
+        || !bytes[pos + 2].is_ascii_digit()
 }
 
 #[inline]
@@ -271,13 +331,16 @@ fn lex_ident<'a>(input: &'a str, bytes: &[u8], start: usize, pos: &mut usize) ->
             && (bytes[*pos].is_ascii_alphanumeric()
                 || matches!(
                     bytes[*pos],
-                    b'_' | b'-' | b'.' | b'/' | b'%' | b'~' | b'{' | b'}'
+                    b'_' | b'-' | b'.' | b'/' | b'%' | b'~' | b'{' | b'}' | b'*'
                 ))
         {
             if bytes[*pos] == b'.' && *pos + 1 < len && bytes[*pos + 1] == b'.' {
                 break;
             }
             if bytes[*pos] == b'~' && *pos + 1 < len && bytes[*pos + 1] == b'=' {
+                break;
+            }
+            if starts_block_comment(bytes, *pos) || starts_inline_line_comment(bytes, *pos) {
                 break;
             }
             if bytes[*pos] == b'-'

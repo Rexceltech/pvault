@@ -1153,7 +1153,7 @@ fn test_p3d_five_sort_orders_modality_and_multikey() -> anyhow::Result<()> {
     assert_eq!(hinge[1].accession, "P_HINGE_SML");
     assert!(hinge[2..].windows(2).all(|w| w[0].seq_id < w[1].seq_id));
 
-    // 4. sheet_pct_desc
+    // 4. sheet_pct_desc (`P_NO_3D` strictly last)
     let sheet = svc
         .filter_metadata_with_summary(
             &MetadataFilterSpec::new(FilterExpr::All).with_page(FilterPageRequest::new(
@@ -1456,5 +1456,437 @@ fn test_legacy_charge_dual_sentinel_no_starvation() -> anyhow::Result<()> {
             .collect::<Vec<_>>(),
         ["POS_7", "POS_6", "POS_5"]
     );
+    Ok(())
+}
+
+#[test]
+fn test_p3d_reverse_five_sort_orders_nulls_last_exact_and_structures() -> anyhow::Result<()> {
+    use crate::dsl::{FilterExpr, FilterPageRequest, FilterSortChain, MetadataFilterSpec};
+
+    let tmp = tempfile::tempdir()?;
+    let (_svc_no_3d, svc) = build_p3d_sort_test_services(tmp.path())?;
+    let run_accs = |order: FilterSortOrder| -> anyhow::Result<Vec<String>> {
+        Ok(svc
+            .filter_metadata_with_summary(
+                &MetadataFilterSpec::new(FilterExpr::All)
+                    .with_page(FilterPageRequest::new(0, 10, order)),
+            )?
+            .summary
+            .records
+            .into_iter()
+            .map(|r| r.accession)
+            .collect())
+    };
+
+    let plddt_asc = run_accs(FilterSortOrder::PlddtAsc)?;
+    // `P_PRED_LO` (64) < `P_PRED_HI` (min(70, 95)=70) < `P_HINGE_BIG` (80) == `P_HINGE_SML` (80);
+    // experimental & no-3D strictly NULLS LAST.
+    assert_eq!(plddt_asc[0], "P_PRED_LO");
+    assert_eq!(plddt_asc[1], "P_PRED_HI");
+    assert_eq!(&plddt_asc[2..4], &["P_HINGE_BIG", "P_HINGE_SML"]);
+    assert_eq!(
+        &plddt_asc[4..],
+        &["P_EXP_140", "P_NMR_NO_RES", "P_NO_3D", "P_EXP_280"]
+    );
+
+    let res_desc = run_accs(FilterSortOrder::ResolutionDesc)?;
+    assert_eq!(res_desc[0], "P_EXP_280");
+    assert_eq!(res_desc[1], "P_EXP_140");
+
+    let hinge_asc = run_accs(FilterSortOrder::HingeRmsdAsc)?;
+    assert_eq!(hinge_asc[0], "P_HINGE_SML");
+    assert_eq!(hinge_asc[1], "P_HINGE_BIG");
+
+    let sheet_asc = run_accs(FilterSortOrder::SheetPctAsc)?;
+    assert_eq!(sheet_asc.last().map(String::as_str), Some("P_NO_3D"));
+    assert_ne!(sheet_asc[0], "P_PRED_LO");
+    assert_eq!(
+        run_accs(FilterSortOrder::HelixPctAsc)?
+            .last()
+            .map(String::as_str),
+        Some("P_NO_3D")
+    );
+
+    let c_exact_rev = FilterSortChain::parse_str("hinge_rmsd_asc,gravy_asc").unwrap();
+    let exact_rev_page = FilterPageRequest::new(0, 10, c_exact_rev.primary())
+        .with_sort_chain(c_exact_rev)
+        .with_float_precision(crate::dsl::FilterFloatPrecision::Exact);
+    let exact_rev = svc
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(exact_rev_page),
+        )?
+        .summary
+        .records;
+    assert_eq!(exact_rev[0].accession, "P_HINGE_SML");
+    assert_eq!(exact_rev[1].accession, "P_HINGE_BIG");
+
+    let struct_stmt =
+        crate::dsl::QueryStatement::parse("FROM structures ORDER BY hinge_rmsd_asc LIMIT 10")?;
+    let crate::service::QueryStatementOutcome::Structures(struct_rep) =
+        crate::service::execute_structures_query_statement(
+            svc.structure_vault().expect("p3d"),
+            &[&svc],
+            &struct_stmt,
+            "FROM structures ORDER BY hinge_rmsd_asc LIMIT 10",
+            crate::service::QueryStatementExecOptions::default(),
+        )?
+    else {
+        panic!("expected Structures outcome");
+    };
+    assert_eq!(struct_rep.chains[0].accession, "AF-P_HINGE_SML-F1");
+    assert_eq!(struct_rep.chains[1].accession, "AF-P_HINGE_BIG-F1");
+    assert!(struct_rep.chains[0].hinge_rmsd.unwrap() <= struct_rep.chains[1].hinge_rmsd.unwrap());
+    assert!(
+        struct_rep.chains[2..]
+            .iter()
+            .all(|c| c.hinge_rmsd.is_none())
+    );
+    Ok(())
+}
+
+fn build_sort_window_test_service(
+    dir: &std::path::Path,
+) -> anyhow::Result<(
+    crate::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+    std::sync::Arc<
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    >,
+)> {
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId, TopologyMode};
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n#=GF ID FamA\n#=GF AC PF97001.1\nSEQ_A ACDEFGHIKLMNPQRSTVWY\n//\n",
+        "# STOCKHOLM 1.0\n#=GF ID FamB\n#=GF AC PF97002.1\nSEQ_B KKKKKRRRRRDDDDDEEEEE\n//\n"
+    );
+    let vp = dir.join("win.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+    vw.finish(&vp)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vp)?)?);
+
+    let p3d_path = dir.join("win.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+    let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+    let state0_frame =
+        pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+    pw.add_chain(P3dChainInput {
+        accession: "SEQ_A".to_owned(),
+        secondary_accession: None,
+        description: "win p3d chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(0, 20).expect("span"),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 90,
+        col1_worst_quality_q: 85,
+        residues,
+        states_3di,
+        state0_frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+    let svc = crate::service::VaultService::new(reader).with_structure_vault(Arc::clone(&p3d));
+    Ok((svc, p3d))
+}
+
+#[test]
+fn test_max_sort_window_enforced_before_offset_ge_total_and_empty_short_circuits()
+-> anyhow::Result<()> {
+    use crate::dsl::{
+        FilterExpr, FilterFloatPrecision, FilterPageRequest, FilterSortChain, MAX_SORT_WINDOW,
+        MetadataFilterSpec,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let (svc, p3d) = build_sort_window_test_service(tmp.path())?;
+    let ranked_chains = [
+        FilterSortChain::from_single(FilterSortOrder::GravyAsc),
+        FilterSortChain::parse_str("gravy_asc,len_asc").unwrap(),
+        FilterSortChain::from_single(FilterSortOrder::PlddtAsc),
+    ];
+
+    for chain in ranked_chains {
+        for prec in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+            for (offset, limit) in [
+                (u64::MAX, 1u16),
+                (u64::MAX, 0u16),
+                (MAX_SORT_WINDOW, 1u16),
+                (MAX_SORT_WINDOW + 1, 0u16),
+            ] {
+                let page = FilterPageRequest::new(offset, limit, chain.primary())
+                    .with_sort_chain(chain)
+                    .with_float_precision(prec);
+                let spec = MetadataFilterSpec::new(FilterExpr::All).with_page(page);
+                let err = svc.filter_metadata_with_summary(&spec).unwrap_err();
+                assert!(err.to_string().contains("MAX_SORT_WINDOW"), "{err}");
+                assert!(
+                    svc.materialize_filtered_seq_page_for_expr(&FilterExpr::Empty, page)
+                        .is_err()
+                );
+                assert!(
+                    crate::service::select_sorted_p3d_chain_ids(
+                        &p3d,
+                        &RoaringBitmap::new(),
+                        page,
+                        chain
+                    )
+                    .is_err()
+                );
+            }
+            for (offset, limit) in [(0u64, 0u16), (MAX_SORT_WINDOW, 0u16)] {
+                let page = FilterPageRequest::new(offset, limit, chain.primary())
+                    .with_sort_chain(chain)
+                    .with_float_precision(prec);
+                let rep = svc.filter_metadata_with_summary(
+                    &MetadataFilterSpec::new(FilterExpr::All).with_page(page),
+                )?;
+                assert_eq!(rep.summary.matched_seq_count, 2);
+                assert!(rep.summary.records.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_max_sort_window_ordinal_federated_and_cluster_parity() -> anyhow::Result<()> {
+    use crate::dsl::{
+        FilterClusterSortOrder, FilterExpr, FilterPageRequest, FilterSortChain, MetadataFilterSpec,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let (svc, p3d) = build_sort_window_test_service(tmp.path())?;
+    for ord in [FilterSortOrder::SeqIdAsc, FilterSortOrder::SeqIdDesc] {
+        for limit in [0u16, 1u16] {
+            let page = FilterPageRequest::new(u64::MAX, limit, ord);
+            let rep = svc.filter_metadata_with_summary(
+                &MetadataFilterSpec::new(FilterExpr::All).with_page(page),
+            )?;
+            assert!(rep.summary.records.is_empty());
+            assert!(
+                crate::service::select_sorted_p3d_chain_ids(
+                    &p3d,
+                    &RoaringBitmap::new(),
+                    page,
+                    FilterSortChain::from_single(ord),
+                )?
+                .is_empty()
+            );
+        }
+    }
+
+    let services = vec![("v1".to_owned(), svc.clone()), ("v2".to_owned(), svc)];
+    let bad_page = FilterPageRequest::new(u64::MAX, 1, FilterSortOrder::GravyAsc);
+    let bad_spec = MetadataFilterSpec::new(FilterExpr::All).with_page(bad_page);
+    assert!(
+        crate::service::federated_materialize_filtered_seq_page(&services, &bad_spec, bad_page)
+            .is_err()
+    );
+    assert!(
+        crate::service::federated_export_filtered_fasta(&services, &bad_spec, bad_page).is_err()
+    );
+    let bad_zero = FilterPageRequest::new(u64::MAX, 0, FilterSortOrder::GravyAsc);
+    assert!(
+        crate::service::federated_materialize_filtered_seq_page(&services, &bad_spec, bad_zero)
+            .is_err()
+    );
+    assert!(
+        crate::service::validate_cluster_sort_window(
+            u64::MAX,
+            0,
+            FilterClusterSortOrder::MatchedMembersDesc
+        )
+        .is_err()
+    );
+    assert!(
+        crate::service::validate_cluster_sort_window(
+            0,
+            0,
+            FilterClusterSortOrder::MatchedMembersDesc
+        )
+        .is_ok()
+    );
+    assert!(
+        crate::service::validate_cluster_sort_window(
+            u64::MAX,
+            1,
+            FilterClusterSortOrder::ClusterIdAsc
+        )
+        .is_ok()
+    );
+    Ok(())
+}
+
+struct McRevChainSpec {
+    chain_acc: &'static str,
+    prot_acc: &'static str,
+    seq: &'static str,
+    is_pred: bool,
+    q0: u8,
+    res_h: Option<u16>,
+}
+
+const MC_REV_CHAINS: [McRevChainSpec; 6] = [
+    McRevChainSpec {
+        chain_acc: "AF-SINGLE_P-F1",
+        prot_acc: "SINGLE_P",
+        seq: "ACDEFGHIKLMNPQRSTVWY",
+        is_pred: true,
+        q0: 75,
+        res_h: None,
+    },
+    McRevChainSpec {
+        chain_acc: "1SGL_A",
+        prot_acc: "SINGLE_P",
+        seq: "ACDEFGHIKLMNPQRSTVWY",
+        is_pred: false,
+        q0: 30,
+        res_h: Some(220),
+    },
+    McRevChainSpec {
+        chain_acc: "AF-MULTI_P-F1",
+        prot_acc: "MULTI_P",
+        seq: "KLMNPQRSTVWYACDEFGHI",
+        is_pred: true,
+        q0: 92,
+        res_h: None,
+    },
+    McRevChainSpec {
+        chain_acc: "AF-MULTI_P-F2",
+        prot_acc: "MULTI_P",
+        seq: "KLMNPQRSTVWYACDEFGHI",
+        is_pred: true,
+        q0: 55,
+        res_h: None,
+    },
+    McRevChainSpec {
+        chain_acc: "1MLT_A",
+        prot_acc: "MULTI_P",
+        seq: "KLMNPQRSTVWYACDEFGHI",
+        is_pred: false,
+        q0: 30,
+        res_h: Some(140),
+    },
+    McRevChainSpec {
+        chain_acc: "2MLT_A",
+        prot_acc: "MULTI_P",
+        seq: "KLMNPQRSTVWYACDEFGHI",
+        is_pred: false,
+        q0: 30,
+        res_h: Some(360),
+    },
+];
+
+fn build_multichain_reverse_p3d_service(
+    dir: &std::path::Path,
+) -> anyhow::Result<crate::service::VaultService<pvault_storage::backend::LocalMmapStorage>> {
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, Residue, StructureSource, TaxId, TopologyMode,
+    };
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n#=GF ID F1\n#=GF AC PF98001.1\nSINGLE_P ACDEFGHIKLMNPQRSTVWY\n//\n",
+        "# STOCKHOLM 1.0\n#=GF ID F2\n#=GF AC PF98002.1\nMULTI_P KLMNPQRSTVWYACDEFGHI\n//\n",
+        "# STOCKHOLM 1.0\n#=GF ID F3\n#=GF AC PF98003.1\nNO_3D_P WYVTSRQPNMLKIHGFEDCA\n//\n"
+    );
+    let vp = dir.join("mc_rev.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+    vw.finish(&vp)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vp)?)?);
+
+    let p3d_path = dir.join("mc_rev.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    for spec in MC_REV_CHAINS {
+        let residues: Vec<Residue> = spec.seq.bytes().filter_map(Residue::from_ascii).collect();
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(
+            &residues,
+            &vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()],
+        );
+        let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+        let frame = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+        let source = if spec.is_pred {
+            StructureSource::AfdbSwissProt
+        } else {
+            StructureSource::WwPdb
+        };
+        let resolution = spec.res_h.and_then(ExperimentalResolution::from_hundredths);
+        pw.add_chain(P3dChainInput {
+            accession: spec.chain_acc.to_owned(),
+            secondary_accession: Some(spec.prot_acc.to_owned()),
+            description: "mc".to_owned(),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(0, 20).expect("span"),
+            resolution,
+            source,
+            col0_quality_q: spec.q0,
+            col1_worst_quality_q: spec.q0,
+            residues,
+            states_3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    pw.finish(&p3d_path)?;
+    let svc = crate::service::VaultService::new(reader)
+        .with_structure_vault(Arc::new(StructureVaultReader::open_path(&p3d_path)?));
+    svc.rebuild_and_save_p3d_join_sidecar()?;
+    svc.load_prebuilt_p3d_join_sidecar()?;
+    Ok(svc)
+}
+
+#[test]
+fn test_multichain_reverse_p3d_sort_and_missing_dssp_abs_null_safety() -> anyhow::Result<()> {
+    use crate::dsl::{FilterExpr, FilterPageRequest, MetadataFilterSpec};
+
+    let tmp = tempfile::tempdir()?;
+    let svc = build_multichain_reverse_p3d_service(tmp.path())?;
+
+    for order in [
+        FilterSortOrder::PlddtAsc,
+        FilterSortOrder::PlddtDesc,
+        FilterSortOrder::ResolutionAsc,
+        FilterSortOrder::ResolutionDesc,
+    ] {
+        let recs = svc
+            .filter_metadata_with_summary(
+                &MetadataFilterSpec::new(FilterExpr::All)
+                    .with_page(FilterPageRequest::new(0, 10, order)),
+            )?
+            .summary
+            .records;
+        let accs: Vec<&str> = recs.iter().map(|r| r.accession.as_str()).collect();
+        assert_eq!(accs, vec!["MULTI_P", "SINGLE_P", "NO_3D_P"], "{order:?}");
+    }
+
+    let h50 = svc.evaluate_filter_expr(&FilterExpr::parse("ABS(helix_pct - 50.0) <= 50.0")?)?;
+    let h60 = svc.evaluate_filter_expr(&FilterExpr::parse("ABS(helix_pct - 50.0) <= 60.0")?)?;
+    let h_bet = svc.evaluate_filter_expr(&FilterExpr::parse("helix_pct BETWEEN 0.0 AND 100.0")?)?;
+    assert!(h50 == h_bet && h60 == h_bet && !h50.contains(2));
     Ok(())
 }

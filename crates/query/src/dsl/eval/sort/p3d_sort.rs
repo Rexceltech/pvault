@@ -1,5 +1,6 @@
-//! Modality-pure `.p3d` structural top-$K$ sequence sorting (`plddt_desc`, `resolution_asc`,
-//! `hinge_rmsd_desc`, `helix_pct_desc`, `sheet_pct_desc`, `INV-DSL-P3D-SORT-5`).
+//! Modality-pure `.p3d` structural top-$K$ sequence sorting (`plddt_{desc,asc}`,
+//! `resolution_{asc,desc}`, `hinge_rmsd_{desc,asc}`, `helix_pct_{desc,asc}`,
+//! `sheet_pct_{desc,asc}`, `INV-P3D-SORT-KEYS-5`, `INV-P3D-HINGE-NULL-PARITY-7`).
 
 use pvault_core::sort::{RankedSeqId, TopKU64Selector};
 use pvault_core::types::{P3dChainId, SoaStructure3dView, StructureSource};
@@ -13,7 +14,7 @@ use crate::p3d_join::{
     P3dJoinEntries, P3dJoinEntriesView, P3dJoinEntry, P3dJoinIndex, RawSlice3dSummary,
 };
 
-/// Closed 5-variant ADT for `.p3d` structural sort orders (`INV-DSL-P3D-SORT-5`).
+/// Closed 10-variant ADT for bidirectional `.p3d` structural sort orders (`INV-P3D-SORT-KEYS-5`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum P3dSortOrder {
@@ -22,6 +23,11 @@ pub(crate) enum P3dSortOrder {
     HingeRmsdDesc = 2,
     HelixPctDesc = 3,
     SheetPctDesc = 4,
+    PlddtAsc = 5,
+    ResolutionDesc = 6,
+    HingeRmsdAsc = 7,
+    HelixPctAsc = 8,
+    SheetPctAsc = 9,
 }
 
 impl P3dSortOrder {
@@ -30,16 +36,27 @@ impl P3dSortOrder {
     pub(crate) const fn from_filter_sort_order(sort: FilterSortOrder) -> Option<Self> {
         match sort {
             FilterSortOrder::PlddtDesc => Some(Self::PlddtDesc),
+            FilterSortOrder::PlddtAsc => Some(Self::PlddtAsc),
             FilterSortOrder::ResolutionAsc => Some(Self::ResolutionAsc),
+            FilterSortOrder::ResolutionDesc => Some(Self::ResolutionDesc),
             FilterSortOrder::HingeRmsdDesc => Some(Self::HingeRmsdDesc),
+            FilterSortOrder::HingeRmsdAsc => Some(Self::HingeRmsdAsc),
             FilterSortOrder::HelixPctDesc => Some(Self::HelixPctDesc),
+            FilterSortOrder::HelixPctAsc => Some(Self::HelixPctAsc),
             FilterSortOrder::SheetPctDesc => Some(Self::SheetPctDesc),
+            FilterSortOrder::SheetPctAsc => Some(Self::SheetPctAsc),
             _ => None,
         }
     }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_hinge_rmsd(self) -> bool {
+        matches!(self, Self::HingeRmsdDesc | Self::HingeRmsdAsc)
+    }
 }
 
-/// Cohesive zero-copy `.p3d` sorting context carried inside `SortIndexCtx` (`INV-DSL-P3D-SORT-5`).
+/// Cohesive zero-copy `.p3d` sorting context carried inside `SortIndexCtx` (`INV-P3D-SORT-KEYS-5`).
 #[derive(Copy, Clone)]
 pub(in crate::dsl::eval) struct P3dSortContext<'a> {
     pub(in crate::dsl::eval) p3d: &'a StructureVaultReader<LocalP3dMmapStorage>,
@@ -48,10 +65,10 @@ pub(in crate::dsl::eval) struct P3dSortContext<'a> {
     pub(in crate::dsl::eval) is_coindexed: bool,
 }
 
-/// Sorted flat 1D lookup table mapping distinct multi-conformer `P3dChainId`s to their
-/// order-preserving descending `hinge_rmsd` rank (`0xFFFF_FFFE - rmsd.to_bits()` for finite `rmsd > 0.0`,
-/// `u32::MAX - 1` for `0.0`, strictly `< u32::MAX` which is reserved exclusively for `NULL`,
-/// `INV-P3D-HINGE-NULL-PARITY-7`).
+/// Sorted flat 1D lookup table mapping distinct multi-conformer `P3dChainId`s to normalized
+/// non-negative IEEE-754 `hinge_rmsd` magnitude bits (`0` for `±0.0`, `rmsd.to_bits()` for finite
+/// `rmsd > 0.0`), omitting invalid/non-finite/negative entries so missing lookups map cleanly to
+/// `u32::MAX` (`NULLS LAST`) in both ascending and descending sorts (`INV-P3D-HINGE-NULL-PARITY-7`).
 pub(super) struct PrecomputedHingeRmsdTable {
     entries: Vec<(u32, u32)>,
 }
@@ -63,10 +80,18 @@ impl PrecomputedHingeRmsdTable {
 
     #[inline]
     #[must_use]
-    pub(super) fn lookup_rank(&self, chain_id: u32) -> u32 {
+    pub(super) fn lookup_asc_rank(&self, chain_id: u32) -> u32 {
         self.entries
             .binary_search_by_key(&chain_id, |&(cid, _)| cid)
             .map_or(u32::MAX, |idx| self.entries[idx].1)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn lookup_desc_rank(&self, chain_id: u32) -> u32 {
+        self.entries
+            .binary_search_by_key(&chain_id, |&(cid, _)| cid)
+            .map_or(u32::MAX, |idx| 0xFFFF_FFFE - self.entries[idx].1)
     }
 
     pub(super) fn build_for_bitmap(ctx: P3dSortContext<'_>, bitmap: &RoaringBitmap) -> Self {
@@ -140,8 +165,8 @@ impl PrecomputedHingeRmsdTable {
                 .p3d
                 .chain_hinge_backbone_rmsd_with_view(ctx.p3d_view, cid)
                 .ok()?;
-            let rank = hinge_rmsd_to_desc_rank(rmsd);
-            (rank < u32::MAX).then_some((raw_cid, rank))
+            let bits = hinge_rmsd_to_asc_bits(rmsd)?;
+            Some((raw_cid, bits))
         };
 
         let entries: Vec<(u32, u32)> = if chain_ids.len() > 16 {
@@ -156,21 +181,42 @@ impl PrecomputedHingeRmsdTable {
     }
 }
 
+/// Normalizes a valid multi-conformer `hinge_rmsd` (`finite && >= 0.0`) to its bijective ascending
+/// IEEE-754 bit rank (`0` for `±0.0`, `rmsd.to_bits()` in `1..=0x7F7F_FFFF` for finite `rmsd > 0.0`),
+/// returning `None` for non-finite or negative values (`NULL`, `INV-P3D-HINGE-NULL-PARITY-7`).
+#[inline]
+fn hinge_rmsd_to_asc_bits(rmsd: f32) -> Option<u32> {
+    if !rmsd.is_finite() || rmsd < 0.0 {
+        return None;
+    }
+    if rmsd == 0.0 {
+        Some(0)
+    } else {
+        Some(rmsd.to_bits())
+    }
+}
+
+/// Maps a multi-conformer `hinge_rmsd` value to an ascending total-order `u32` sort key
+/// (`INV-P3D-HINGE-NULL-PARITY-7`):
+/// - `0`: valid multi-conformer `0.0` (including `-0.0`)
+/// - `1..=0x7F7F_FFFF`: finite `rmsd > 0.0` via `rmsd.to_bits()` (strictly ascending)
+/// - `u32::MAX` (`0xFFFF_FFFF`): `NULL` (`conf_count < 2`, non-finite, or `< 0.0`).
+#[cfg(test)]
+#[inline]
+fn hinge_rmsd_to_asc_rank(rmsd: f32) -> u32 {
+    hinge_rmsd_to_asc_bits(rmsd).unwrap_or(u32::MAX)
+}
+
 /// Maps a multi-conformer `hinge_rmsd` value to a descending total-order `u32` sort key
 /// (`INV-P3D-HINGE-NULL-PARITY-7`):
 /// - `u32::MAX` (`0xFFFF_FFFF`): `NULL` (`conf_count < 2`, non-finite, or `< 0.0`)
 /// - `u32::MAX - 1` (`0xFFFF_FFFE`): valid multi-conformer `0.0` (including `-0.0`)
 /// - `0x807F_FFFF..=0xFFFF_FFFD`: finite `rmsd > 0.0` via `0xFFFF_FFFE - rmsd.to_bits()`
 ///   (bijective, strictly descending, collision-free down to `f32::from_bits(1)`).
+#[cfg(test)]
 #[inline]
 fn hinge_rmsd_to_desc_rank(rmsd: f32) -> u32 {
-    if !rmsd.is_finite() || rmsd < 0.0 {
-        return u32::MAX;
-    }
-    if rmsd == 0.0 {
-        return u32::MAX - 1;
-    }
-    0xFFFF_FFFE - rmsd.to_bits()
+    hinge_rmsd_to_asc_bits(rmsd).map_or(u32::MAX, |bits| 0xFFFF_FFFE - bits)
 }
 
 fn collect_multi_conf_chains_from_join(
@@ -205,21 +251,31 @@ fn eval_entry_p3d_rank(
         return u32::MAX;
     }
     match order {
-        P3dSortOrder::PlddtDesc => {
+        P3dSortOrder::PlddtDesc | P3dSortOrder::PlddtAsc => {
             let plddt = match slice_summary {
                 Some(summary) => summary.mean_plddt(),
                 None => soa_3d.predicted_mean_plddt_at(c_idx),
             };
-            plddt.map_or(u32::MAX, |p| u32::from(100u8.saturating_sub(p)))
+            plddt.map_or(u32::MAX, |p| {
+                if order == P3dSortOrder::PlddtDesc {
+                    u32::from(100u8.saturating_sub(p))
+                } else {
+                    u32::from(p)
+                }
+            })
         }
-        P3dSortOrder::ResolutionAsc => {
+        P3dSortOrder::ResolutionAsc | P3dSortOrder::ResolutionDesc => {
             if soa_3d
                 .source(c_idx)
                 .is_some_and(StructureSource::is_experimental)
             {
                 let res_h = soa_3d.resolution_hundredths_at(c_idx);
                 if res_h > 0 {
-                    u32::from(res_h)
+                    if order == P3dSortOrder::ResolutionAsc {
+                        u32::from(res_h)
+                    } else {
+                        u32::from(u16::MAX - res_h)
+                    }
                 } else {
                     u32::MAX
                 }
@@ -231,26 +287,45 @@ fn eval_entry_p3d_rank(
             if soa_3d.conf_count(c_idx) < 2 {
                 u32::MAX
             } else {
-                hinge_table.lookup_rank(chain_id)
+                hinge_table.lookup_desc_rank(chain_id)
             }
         }
-        P3dSortOrder::HelixPctDesc => {
+        P3dSortOrder::HingeRmsdAsc => {
+            if soa_3d.conf_count(c_idx) < 2 {
+                u32::MAX
+            } else {
+                hinge_table.lookup_asc_rank(chain_id)
+            }
+        }
+        P3dSortOrder::HelixPctDesc | P3dSortOrder::HelixPctAsc => {
             let q = if let Some(summary) = slice_summary {
                 (summary.has_dssp() && summary.helix_pct_q <= 200).then_some(summary.helix_pct_q)
             } else {
                 let v = soa_3d.helix_pct_q(c_idx);
                 (v <= 200).then_some(v)
             };
-            q.map_or(u32::MAX, |v| u32::from(200u8 - v))
+            q.map_or(u32::MAX, |v| {
+                if order == P3dSortOrder::HelixPctDesc {
+                    u32::from(200u8 - v)
+                } else {
+                    u32::from(v)
+                }
+            })
         }
-        P3dSortOrder::SheetPctDesc => {
+        P3dSortOrder::SheetPctDesc | P3dSortOrder::SheetPctAsc => {
             let q = if let Some(summary) = slice_summary {
                 (summary.has_dssp() && summary.sheet_pct_q <= 200).then_some(summary.sheet_pct_q)
             } else {
                 let v = soa_3d.sheet_pct_q(c_idx);
                 (v <= 200).then_some(v)
             };
-            q.map_or(u32::MAX, |v| u32::from(200u8 - v))
+            q.map_or(u32::MAX, |v| {
+                if order == P3dSortOrder::SheetPctDesc {
+                    u32::from(200u8 - v)
+                } else {
+                    u32::from(v)
+                }
+            })
         }
     }
 }
@@ -475,7 +550,7 @@ pub(super) fn select_p3d_sorted_ranked_page(
         return select_unqualified_tail_page(bitmap, None, slice);
     }
 
-    let hinge_table = if order == P3dSortOrder::HingeRmsdDesc {
+    let hinge_table = if order.is_hinge_rmsd() {
         PrecomputedHingeRmsdTable::build_for_bitmap(ctx, bitmap)
     } else {
         PrecomputedHingeRmsdTable::EMPTY
@@ -552,10 +627,10 @@ fn select_unqualified_tail_page(
 
 #[cfg(test)]
 mod tests {
-    use super::hinge_rmsd_to_desc_rank;
+    use super::{hinge_rmsd_to_asc_rank, hinge_rmsd_to_desc_rank};
 
     #[test]
-    fn test_hinge_rmsd_desc_rank_total_order_and_nulls_last() {
+    fn test_hinge_rmsd_desc_and_asc_rank_total_order_and_nulls_last() {
         let r_max = hinge_rmsd_to_desc_rank(f32::MAX);
         let r_high = hinge_rmsd_to_desc_rank(5.25);
         let r_mid = hinge_rmsd_to_desc_rank(1.5);
@@ -575,5 +650,27 @@ mod tests {
         assert_eq!(r_nan, u32::MAX);
         assert_eq!(r_inf, u32::MAX);
         assert_eq!(r_neg, u32::MAX);
+
+        // Ascending order: 0.0 == -0.0 == 0 < subnormal < 1.5 < 5.25 < f32::MAX < NULL (u32::MAX)
+        let a_zero = hinge_rmsd_to_asc_rank(0.0);
+        let a_neg_zero = hinge_rmsd_to_asc_rank(-0.0);
+        let a_subnormal = hinge_rmsd_to_asc_rank(f32::from_bits(1));
+        let a_mid = hinge_rmsd_to_asc_rank(1.5);
+        let a_high = hinge_rmsd_to_asc_rank(5.25);
+        let a_max = hinge_rmsd_to_asc_rank(f32::MAX);
+        let a_nan = hinge_rmsd_to_asc_rank(f32::NAN);
+        let a_inf = hinge_rmsd_to_asc_rank(f32::INFINITY);
+        let a_neg = hinge_rmsd_to_asc_rank(-0.001);
+
+        assert_eq!(a_zero, 0);
+        assert_eq!(a_neg_zero, 0);
+        assert!(a_zero < a_subnormal);
+        assert!(a_subnormal < a_mid);
+        assert!(a_mid < a_high);
+        assert!(a_high < a_max);
+        assert!(a_max < u32::MAX);
+        assert_eq!(a_nan, u32::MAX);
+        assert_eq!(a_inf, u32::MAX);
+        assert_eq!(a_neg, u32::MAX);
     }
 }

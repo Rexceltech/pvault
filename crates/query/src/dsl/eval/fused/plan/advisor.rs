@@ -424,9 +424,20 @@ impl Tier0IndexAdvisor<'_> {
         }
         let n = self.priors.num_seqs;
 
+        let is_domain_slice_with_genes = self.index_view.entity_kind()
+            == pvault_core::types::VaultEntityKind::DomainSlice
+            && self.meta_idx.gene_count() > 0;
+
         let resolve_name = |name: &str| -> CardinalityEstimate {
             let fids = self.meta_idx.resolve_all_family_names(name);
             if fids.is_empty() {
+                if is_domain_slice_with_genes {
+                    let gene_est = self.meta_idx.gene_cardinality_estimate(name);
+                    if gene_est.count > 0 {
+                        // `gene_bm.len() <= family_bm.len()` when some members lack gene tokens.
+                        return CardinalityEstimate::heuristic(gene_est.count.min(n));
+                    }
+                }
                 return CardinalityEstimate::exact(0);
             }
             let mut sum = 0u64;

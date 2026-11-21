@@ -565,7 +565,7 @@ pub fn validate_cluster_sort_window(
     sort: FilterClusterSortOrder,
 ) -> anyhow::Result<()> {
     let window = offset.saturating_add(u64::from(limit));
-    if sort != FilterClusterSortOrder::ClusterIdAsc && limit > 0 && window > MAX_SORT_WINDOW {
+    if sort != FilterClusterSortOrder::ClusterIdAsc && window > MAX_SORT_WINDOW {
         anyhow::bail!(
             "Cluster sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use cluster_id_asc for deep pagination",
             offset,
@@ -731,6 +731,7 @@ pub fn federated_materialize_seq_page_from_bitmaps<S: VaultStorage>(
     page: FilterPageRequest,
     fallback_expr: &FilterExpr,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+    crate::dsl::eval::validate_sort_chain_window(page, page.effective_sort_chain())?;
     if eval.per_vault.is_empty() || page.limit == 0 {
         return Ok(Vec::new());
     }
@@ -1085,6 +1086,7 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage, N: AsRef<str> + 
             "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target"
         );
     }
+    crate::dsl::eval::validate_sort_chain_window(page, page.effective_sort_chain())?;
     if page.limit == 0 {
         return Ok(Vec::new());
     }
@@ -1184,6 +1186,7 @@ pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
     spec: &MetadataFilterSpec,
     page: FilterPageRequest,
 ) -> anyhow::Result<Vec<u8>> {
+    crate::dsl::eval::validate_sort_chain_window(page, page.effective_sort_chain())?;
     if services.is_empty() || page.limit == 0 {
         return Ok(Vec::new());
     }
@@ -1531,6 +1534,7 @@ fn materialize_federated_seq_page_from_bitmaps<S: VaultStorage>(
     per_vault_exprs: Option<&[FilterExpr]>,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
     let sort_chain = page.effective_sort_chain();
+    crate::dsl::eval::validate_sort_chain_window(page, sort_chain)?;
     if page.limit == 0 {
         return Ok(Vec::new());
     }
@@ -1911,6 +1915,7 @@ fn select_federated_vault_raw_ids<S: VaultStorage>(
     per_vault_exprs: Option<&[FilterExpr]>,
 ) -> anyhow::Result<Vec<(usize, Vec<u32>)>> {
     let sort_chain = page.effective_sort_chain();
+    crate::dsl::eval::validate_sort_chain_window(page, sort_chain)?;
     if page.limit == 0 {
         return Ok(Vec::new());
     }
