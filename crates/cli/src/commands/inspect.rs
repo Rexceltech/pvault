@@ -3,11 +3,32 @@
 use super::audit::attach_cli_hoisted_suite;
 use super::open_vault_service;
 use crate::{InspectArgs, InspectScope};
-use pvault_core::types::{ClusterId, DatasetProvenance, P3dSectionKind, StructureSourceSummaryDto};
+use pvault_core::biophysics::SoaBiophysView;
+use pvault_core::types::{
+    CURRENT_BIOPHYS_ALGO_FINGERPRINT, ClusterId, DatasetProvenance, P3dSectionKind,
+    StructureSourceSummaryDto,
+};
 use pvault_query::reader::ClusterSelector;
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{P3D_FLAG_HAS_PACKED_RESIDUES, StructureVaultReader};
+
+pub(super) fn format_biophys_algo_fingerprint(
+    soa_opt: Option<&SoaBiophysView<'_>>,
+) -> (Option<String>, &'static str) {
+    match soa_opt {
+        Some(soa) => {
+            let fp = soa.biophys_algo_fingerprint();
+            let status = if fp == CURRENT_BIOPHYS_ALGO_FINGERPRINT {
+                "current"
+            } else {
+                "mismatch"
+            };
+            (Some(format!("0x{fp:016x}")), status)
+        }
+        None => (None, "absent"),
+    }
+}
 
 fn compute_p3d_source_and_license_breakdown(
     p3d: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
@@ -138,6 +159,9 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
     }
 
     let (sources_json, licenses_json) = compute_p3d_source_and_license_breakdown(&p3d);
+    let p1d_view = p3d.companion_p1d().index_view();
+    let (biophys_fp_hex, biophys_fp_status) =
+        format_biophys_algo_fingerprint(p1d_view.soa_biophys().as_ref());
 
     if args.json {
         let val = serde_json::json!({
@@ -148,6 +172,8 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
             "total_chains": header.num_chains,
             "total_conformations": header.num_conformations,
             "total_residues": total_residues,
+            "biophys_algo_fingerprint": biophys_fp_hex,
+            "biophys_algo_fingerprint_status": biophys_fp_status,
             "sources": sources_json,
             "licenses": licenses_json,
             "structure_sources": p3d.source_breakdown(),
@@ -159,13 +185,15 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
     }
 
     println!(
-        "3D Structure Vault (.p3d): {}\n  Version:              {}\n  Chains:               {}\n  Conformations:        {}\n  Total Residues:       {}\n  Packed 5-bit Seq:     {}",
+        "3D Structure Vault (.p3d): {}\n  Version:              {}\n  Chains:               {}\n  Conformations:        {}\n  Total Residues:       {}\n  Packed 5-bit Seq:     {}\n  BiophysAlgo:          {} ({})",
         args.vault.display(),
         header.version,
         header.num_chains,
         header.num_conformations,
         total_residues,
         has_packed_residues,
+        biophys_fp_hex.as_deref().unwrap_or("none"),
+        biophys_fp_status,
     );
     if !sources_json.is_empty() {
         println!("  Dataset Sources:");
@@ -250,8 +278,13 @@ fn inspect_vault_overview(
     let meta = service.reader().metadata();
     let sb_count = meta.superblock_count();
     let bucket_count = meta.bucket_count();
+    let view = service.reader().index_view();
+    let (biophys_fp_hex, biophys_fp_status) =
+        format_biophys_algo_fingerprint(view.soa_biophys().as_ref());
     if args.json {
         let mut val = serde_json::to_value(&overview)?;
+        val["biophys_algo_fingerprint"] = serde_json::to_value(&biophys_fp_hex)?;
+        val["biophys_algo_fingerprint_status"] = serde_json::Value::from(biophys_fp_status);
         val["resource_config"] = serde_json::to_value(res_cfg)?;
         val["superblock_fences"] = serde_json::json!({
             "superblock_count": sb_count,
@@ -261,13 +294,15 @@ fn inspect_vault_overview(
         return Ok(());
     }
     println!(
-        "Vault: {}\n  EntityKind:   {}\n  TopologyMode: {}\n  Clusters:     {}\n  Sequences:    {}\n  Residues:     {}\n  Superblock-LCP Fences: superblocks={}, buckets={}",
+        "Vault: {}\n  EntityKind:   {}\n  TopologyMode: {}\n  Clusters:     {}\n  Sequences:    {}\n  Residues:     {}\n  BiophysAlgo:  {} ({})\n  Superblock-LCP Fences: superblocks={}, buckets={}",
         args.vault.display(),
         overview.entity_kind.as_str(),
         overview.topology_mode,
         overview.total_clusters,
         overview.total_sequences,
         overview.total_residues,
+        biophys_fp_hex.as_deref().unwrap_or("none"),
+        biophys_fp_status,
         sb_count,
         bucket_count,
     );

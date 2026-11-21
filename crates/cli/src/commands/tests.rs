@@ -296,3 +296,49 @@ fn cmd_merge_3d_refresh_p3djoin_rebuilds_v6_and_skips_colabfold_envdb() {
         "ColabFoldEnvDb vault must be skipped during --refresh-p3djoin"
     );
 }
+
+#[test]
+fn cmd_inspect_surfaces_section6_biophys_algo_fingerprint() {
+    use crate::InspectArgs;
+    use pvault_core::types::CURRENT_BIOPHYS_ALGO_FINGERPRINT;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("inspect_fp.pvault");
+    let sto = "# STOCKHOLM 1.0\n#=GF ID InspectFam\n#=GF AC PF20001.1\nsp|P12345|TEST_HUMAN ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c)).expect("parse");
+    w.finish(&vault_path).expect("finish");
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open"))
+        .expect("VaultReader::open");
+    let view = reader.index_view();
+    let (hex, status) =
+        super::inspect::format_biophys_algo_fingerprint(view.soa_biophys().as_ref());
+    assert_eq!(
+        hex,
+        Some(format!("0x{CURRENT_BIOPHYS_ALGO_FINGERPRINT:016x}"))
+    );
+    assert_eq!(status, "current");
+    assert_eq!(
+        super::inspect::format_biophys_algo_fingerprint(None),
+        (None, "absent")
+    );
+
+    for json in [false, true] {
+        let args = InspectArgs {
+            vault: vault_path.clone(),
+            cluster_id: None,
+            family: None,
+            epistasis: false,
+            construct_seq: None,
+            batch_fasta: None,
+            dms_window: None,
+            json,
+        };
+        super::cmd_inspect(&args, None).expect("cmd_inspect succeeds");
+    }
+}

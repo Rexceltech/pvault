@@ -2210,3 +2210,303 @@ fn test_query_statement_group_by_cluster_export_streaming_and_explain() -> anyho
     assert!(!sp.or_top_k_pushdown_eligible);
     Ok(())
 }
+
+fn build_authority_test_pvault(vault_path: &std::path::Path, curated: bool) -> anyhow::Result<()> {
+    use pvault_core::types::{
+        EntropyBin, RawSeqBiophys, Residue, TaxId, TopologyMode, pack_topology_q,
+    };
+    use pvault_storage::writer::{
+        CuratedSignalPeptideMode, IngestCluster, IngestMember, VaultWriter,
+    };
+
+    let parse_res =
+        |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+    let seq_plain = parse_res("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+    let seq_idr = parse_res(&"GGSS".repeat(100));
+    let seq_tm16 = parse_res(&"LLLLLLLLLLLLLLLLLLLLLKDKDKDKDKDKD".repeat(16));
+    let seq_cc8 = parse_res(&format!("{}{}", "LKELEEK".repeat(5), "PPPPPGGGGGPPPPP").repeat(8));
+
+    let mut synthetic_override = RawSeqBiophys::from_polypeptide(
+        pvault_core::types::PolypeptideSlice::full_length(&seq_plain),
+    );
+    synthetic_override.topology_q = pack_topology_q(4, 5, true);
+    synthetic_override.longest_idr = 123;
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    if curated {
+        writer =
+            writer.with_curated_signal_peptide_mode(CuratedSignalPeptideMode::SwissProtFtSignal);
+    }
+    for (idx, (acc, res, pre_biophys)) in [
+        ("S_AUTH_OVERRIDE", seq_plain, Some(synthetic_override)),
+        ("S_IDR_OVF", seq_idr, None),
+        ("S_TM16_OVF", seq_tm16, None),
+        ("S_CC8_OVF", seq_cc8, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq_len = u16::try_from(res.len())?;
+        let mut member = IngestMember::centroid(
+            acc.to_owned(),
+            format!("Desc {acc}"),
+            TaxId::new(9606),
+            seq_len,
+        );
+        member.pre_biophys = pre_biophys;
+        writer.add_cluster(IngestCluster {
+            family_accession: format!("PF9000{idx}"),
+            family_id_name: format!("Fam{idx}"),
+            col_entropy_bins: vec![EntropyBin::Conserved; res.len()],
+            centroid: res,
+            members: vec![member],
+        })?;
+    }
+    writer.finish(vault_path)
+}
+
+fn verify_single_authority_pvault(
+    vault_path: &std::path::Path,
+    curated: bool,
+) -> anyhow::Result<()> {
+    use crate::dsl::{
+        FilterExpr, FilterFloatPrecision, FilterPageRequest, FilterSortOrder, MetadataFilterSpec,
+    };
+    use crate::service::VaultService;
+    use pvault_core::biophysics::SignalPeptideProvenance;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use std::sync::Arc;
+
+    build_authority_test_pvault(vault_path, curated)?;
+    let svc = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        vault_path,
+    )?)?));
+    let expected_prov = if curated {
+        SignalPeptideProvenance::Curated
+    } else {
+        SignalPeptideProvenance::Predicted
+    };
+    let q_rep = svc.filter_metadata_with_summary(
+        &MetadataFilterSpec::new(FilterExpr::All).with_page(
+            FilterPageRequest::new(0, 10, FilterSortOrder::CoiledCoilsDesc)
+                .with_float_precision(FilterFloatPrecision::Quantized),
+        ),
+    )?;
+    let e_rep = svc.filter_metadata_with_summary(
+        &MetadataFilterSpec::new(FilterExpr::All).with_page(
+            FilterPageRequest::new(0, 10, FilterSortOrder::CoiledCoilsDesc)
+                .with_float_precision(FilterFloatPrecision::Exact),
+        ),
+    )?;
+    assert_eq!(
+        (q_rep.summary.records.len(), e_rep.summary.records.len()),
+        (4, 4)
+    );
+
+    let mut prev_cc = u8::MAX;
+    for (qr, er) in q_rep.summary.records.iter().zip(&e_rep.summary.records) {
+        assert_eq!(qr.accession, er.accession);
+        assert_eq!(
+            (
+                qr.biophysics.tm_helices,
+                qr.biophysics.coiled_coils,
+                qr.biophysics.longest_idr,
+                qr.biophysics.has_signal_peptide,
+                qr.biophysics.signal_peptide_provenance,
+            ),
+            (
+                er.biophysics.tm_helices,
+                er.biophysics.coiled_coils,
+                er.biophysics.longest_idr,
+                er.biophysics.has_signal_peptide,
+                Some(expected_prov),
+            )
+        );
+        assert_eq!(er.biophysics.signal_peptide_provenance, Some(expected_prov));
+        assert!(er.biophysics.coiled_coils <= prev_cc);
+        prev_cc = er.biophysics.coiled_coils;
+    }
+
+    let auth_row = e_rep
+        .summary
+        .records
+        .iter()
+        .find(|r| r.accession == "S_AUTH_OVERRIDE")
+        .expect("S_AUTH_OVERRIDE present");
+    assert_eq!(
+        (
+            auth_row.biophysics.tm_helices,
+            auth_row.biophysics.coiled_coils,
+            auth_row.biophysics.longest_idr,
+            auth_row.biophysics.has_signal_peptide,
+        ),
+        (4, 5, 123, true)
+    );
+
+    verify_single_authority_sentinels(&svc)
+}
+
+fn verify_single_authority_sentinels(
+    svc: &crate::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+) -> anyhow::Result<()> {
+    use crate::dsl::{
+        FilterExpr, FilterFloatPrecision, FilterPageRequest, FilterSortOrder, MetadataFilterSpec,
+    };
+
+    struct SentinelCheck {
+        where_clause: &'static str,
+        expected_acc: &'static str,
+        predicate: fn(&pvault_core::biophysics::BiophysicsSummaryDto) -> bool,
+    }
+    let sentinel_checks = [
+        SentinelCheck {
+            where_clause: "coiled_coils >= 8",
+            expected_acc: "S_CC8_OVF",
+            predicate: |b| b.coiled_coils >= 8,
+        },
+        SentinelCheck {
+            where_clause: "tm_helices >= 15",
+            expected_acc: "S_TM16_OVF",
+            predicate: |b| b.tm_helices >= 15,
+        },
+        SentinelCheck {
+            where_clause: "longest_idr >= 255",
+            expected_acc: "S_IDR_OVF",
+            predicate: |b| b.longest_idr >= 255,
+        },
+    ];
+    for check in sentinel_checks {
+        let expr = FilterExpr::parse(check.where_clause)?;
+        let rep = svc.filter_metadata_with_summary(
+            &MetadataFilterSpec::new(expr).with_page(
+                FilterPageRequest::new(0, 10, FilterSortOrder::SeqIdAsc)
+                    .with_float_precision(FilterFloatPrecision::Exact),
+            ),
+        )?;
+        assert!(
+            rep.summary
+                .records
+                .iter()
+                .any(|r| r.accession == check.expected_acc)
+        );
+        for rec in &rep.summary.records {
+            assert!((check.predicate)(&rec.biophysics));
+        }
+    }
+    Ok(())
+}
+
+fn build_authority_test_p3d(tmp: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+
+    let parse_res =
+        |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+    let seq_plain = parse_res("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+    let seq_idr = parse_res(&"GGSS".repeat(100));
+
+    let p3d_path = tmp.join("authority_p3d.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(tmp);
+    for (acc, res) in [("P3D_PLAIN", seq_plain), ("P3D_IDR", seq_idr)] {
+        let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); res.len()];
+        let atoms = synthesize_ideal_backbone(&res, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None)?;
+        let len_u16 = u16::try_from(res.len())?;
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: format!("Chain {acc}"),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 90,
+            col1_worst_quality_q: 85,
+            residues: res,
+            states_3di,
+            state0_frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    pw.finish(&p3d_path)?;
+    Ok(p3d_path)
+}
+
+#[test]
+fn test_section6_single_authority_exact_hydration_curated_uncurated_overflow_and_p3d()
+-> anyhow::Result<()> {
+    use crate::dsl::QueryStatement;
+    use crate::service::{
+        QueryStatementExecOptions, QueryStatementOutcome, execute_structures_query_statement,
+    };
+    use pvault_core::biophysics::SignalPeptideProvenance;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    verify_single_authority_pvault(&tmp.path().join("uncurated_authority.pvault"), false)?;
+    verify_single_authority_pvault(&tmp.path().join("curated_authority.pvault"), true)?;
+
+    let p3d_path = build_authority_test_p3d(tmp.path())?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let q_raw = "FROM structures SELECT accession, tm_helices, coiled_coils, longest_idr, has_signal_peptide, pi PRECISION QUANTIZED";
+    let e_raw = "FROM structures SELECT accession, tm_helices, coiled_coils, longest_idr, has_signal_peptide, pi PRECISION EXACT";
+    let QueryStatementOutcome::Structures(q_p3d) =
+        execute_structures_query_statement::<LocalMmapStorage>(
+            &p3d,
+            &[],
+            &QueryStatement::parse(q_raw)?,
+            q_raw,
+            QueryStatementExecOptions::default(),
+        )?
+    else {
+        panic!("expected Structures outcome (quantized)");
+    };
+    let QueryStatementOutcome::Structures(e_p3d) =
+        execute_structures_query_statement::<LocalMmapStorage>(
+            &p3d,
+            &[],
+            &QueryStatement::parse(e_raw)?,
+            e_raw,
+            QueryStatementExecOptions::default(),
+        )?
+    else {
+        panic!("expected Structures outcome (exact)");
+    };
+    assert_eq!((q_p3d.chains.len(), e_p3d.chains.len()), (2, 2));
+    for (qc, ec) in q_p3d.chains.iter().zip(&e_p3d.chains) {
+        assert_eq!(qc.accession, ec.accession);
+        let qb = qc.biophysics.as_ref().expect("quantized p3d biophysics");
+        let eb = ec.biophysics.as_ref().expect("exact p3d biophysics");
+        assert_eq!(
+            (
+                qb.tm_helices,
+                qb.coiled_coils,
+                qb.longest_idr,
+                qb.has_signal_peptide,
+                qb.signal_peptide_provenance,
+            ),
+            (
+                eb.tm_helices,
+                eb.coiled_coils,
+                eb.longest_idr,
+                eb.has_signal_peptide,
+                Some(SignalPeptideProvenance::Predicted),
+            )
+        );
+        assert_eq!(
+            eb.signal_peptide_provenance,
+            Some(SignalPeptideProvenance::Predicted)
+        );
+    }
+    Ok(())
+}

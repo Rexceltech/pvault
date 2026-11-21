@@ -30,6 +30,7 @@ pub use envelope::{
 pub(crate) use envelope::{cast_validated_pod_section, slice_validated_section};
 #[cfg(any(test, feature = "test-helpers"))]
 pub use envelope::{
+    rewrite_p3d_p1d_biophys_algo_fingerprint, rewrite_vault_biophys_algo_fingerprint,
     simulate_legacy_pvault30_p3d_quartet, simulate_legacy_pvault30_vault,
     simulate_stale_p3d_p1d_section6,
 };

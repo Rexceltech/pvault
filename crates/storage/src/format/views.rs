@@ -10,15 +10,16 @@ use super::envelope::{
 use crate::syncmer_index::SyncmerIndexView;
 use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::types::{
-    CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterBiophysZone, ClusterDeltaOffset, ClusterId,
-    ClusterMemberRole, DELTA_CHECKPOINT_STRIDE, LARGE_MEMBER_DELTA_ESCAPE_SENTINEL, PVAULT_MAGIC,
-    PVAULT30_LEGACY_MAGIC, ProvenanceView, RawClusterDecodeMeta, RawClusterMeta, RawSeqBiophys,
-    RawSeqEntry, SEQ_CHECKPOINT_STRIDE, SectionKind, SeqId, VaultEntityKind,
-    aligned_cluster_centroid_lens_byte_len, aligned_cluster_decode_meta_byte_len,
-    aligned_cluster_seq_offsets_byte_len, aligned_member_delta_lens_byte_len,
-    aligned_member_u8_col_byte_len, aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len,
-    expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len,
-    expected_seq_dir_v2_byte_len_with_escapes, expected_soa_biophys_index_byte_len,
+    CANONICAL_SEQ_CHECKPOINT_STRIDE, CURRENT_BIOPHYS_ALGO_FINGERPRINT, ClusterBiophysZone,
+    ClusterDeltaOffset, ClusterId, ClusterMemberRole, DELTA_CHECKPOINT_STRIDE,
+    LARGE_MEMBER_DELTA_ESCAPE_SENTINEL, PVAULT_MAGIC, PVAULT30_LEGACY_MAGIC, ProvenanceView,
+    RawClusterDecodeMeta, RawClusterMeta, RawSeqBiophys, RawSeqEntry, SEQ_CHECKPOINT_STRIDE,
+    SectionKind, SeqId, VaultEntityKind, aligned_cluster_centroid_lens_byte_len,
+    aligned_cluster_decode_meta_byte_len, aligned_cluster_seq_offsets_byte_len,
+    aligned_member_delta_lens_byte_len, aligned_member_u8_col_byte_len,
+    aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, expected_cluster_dir_byte_len,
+    expected_seq_dir_v2_byte_len, expected_seq_dir_v2_byte_len_with_escapes,
+    expected_soa_biophys_index_byte_len,
 };
 
 /// Zero-copy planar view over Section 1 (`ClusterDir`, `INV-CLUSTER-DIR-HOT-CSR`):
@@ -1184,6 +1185,21 @@ impl<'a> PinnedIndexView<'a> {
         }
         if bytes.is_empty() {
             return Ok(BiophysIndexView { soa: None });
+        }
+        if let Some(stored_fp) = SoaBiophysView::read_header_fingerprint(bytes)
+            && stored_fp != CURRENT_BIOPHYS_ALGO_FINGERPRINT
+        {
+            if matches!(biophys_policy, BiophysSchemaPolicy::IgnoreMismatchForMerge) {
+                return Ok(BiophysIndexView { soa: None });
+            }
+            if stored_fp == 0 {
+                anyhow::bail!(
+                    "Section 6 (SoaBiophysIndex) biophys_algo_fingerprint is legacy unstamped (0x0000000000000000), expected 0x{CURRENT_BIOPHYS_ALGO_FINGERPRINT:016x}; re-ingest this dataset with `pvault ingest` (or `pvault merge-3d` for .p3d/.p3d.p1d)"
+                );
+            }
+            anyhow::bail!(
+                "Section 6 (SoaBiophysIndex) biophys_algo_fingerprint mismatch: stored 0x{stored_fp:016x}, expected 0x{CURRENT_BIOPHYS_ALGO_FINGERPRINT:016x}; re-ingest this dataset with `pvault ingest` (or `pvault merge-3d` for .p3d/.p3d.p1d)"
+            );
         }
         let Some(soa) = SoaBiophysView::from_bytes(bytes, num_seqs, num_multi_clusters) else {
             if matches!(biophys_policy, BiophysSchemaPolicy::IgnoreMismatchForMerge) {

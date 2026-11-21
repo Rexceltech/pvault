@@ -1376,18 +1376,35 @@ fn materialize_p1d_chain_biophysics(
     sid: SeqId,
     exact_decode: bool,
 ) -> Option<BiophysicsSummaryDto> {
+    let seq_idx = sid.get() as usize;
+    let curated_sp = p1d.has_curated_signal_peptide();
+    let sp_prov = if curated_sp {
+        pvault_core::biophysics::SignalPeptideProvenance::Curated
+    } else {
+        pvault_core::biophysics::SignalPeptideProvenance::Predicted
+    };
+    let view = p1d.index_view();
+    let soa_opt = view.soa_biophys();
     if !exact_decode
-        && let Some(soa) = p1d.soa_biophys()
-        && let Some(entry) = p1d.seq_entry(sid)
-        && let Some(dto) =
-            BiophysicsSummaryDto::from_soa_quantized(&soa, sid.get() as usize, entry.seq_len)
+        && let Some(ref soa) = soa_opt
+        && !soa.has_unresolved_topology_sentinel(seq_idx)
+        && let Some(entry) = view.seq_entry(sid)
+        && let Some(dto) = BiophysicsSummaryDto::from_soa_quantized_with_clusters(
+            soa,
+            seq_idx,
+            entry.seq_len,
+            view.clusters().seq_offsets(),
+        )
     {
-        return Some(dto);
+        return Some(dto.with_sp_provenance(sp_prov));
     }
     let residues = p1d.decode_sequence(sid).ok()?;
     let termini = p1d.seq_termini_at(sid);
-    Some(BiophysicsSummaryDto::from_polypeptide(
+    Some(crate::dsl::eval::hydrate_biophysics_for_vault_seq(
         pvault_core::types::PolypeptideSlice::with_termini(&residues, termini),
+        soa_opt.as_ref(),
+        seq_idx,
+        curated_sp,
     ))
 }
 

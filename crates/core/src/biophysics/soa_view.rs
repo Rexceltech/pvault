@@ -1,19 +1,21 @@
 //! Zero-copy Structure-of-Arrays (`SoaBiophysView`) and 64B planar zone-map evaluation.
 
 use super::{
-    BiophysicsColumnId, CompiledBiophysPredicate, CompiledBiophysRepr, MW_OVERFLOW_MIN_ZONE_DECA,
-    MwEvalSpec, PVSOA_BIOPHYS_MAGIC, RawSeqBiophys, RawSoaBiophysHeader, SoaChunk64EvalCtx,
-    ZoneMatch, cluster_seq_len_bounds_from_mw, eval_pct_sentinel_member, eval_u8_range_mask64,
-    eval_u8_range_mask64_exact, eval_u16_range_mask64, i8_to_u8_biased, member_cys_pct_q,
-    member_mw_deca_da, member_pro_pct_q, mw_seq_len_may_overflow, pct_lut_contains,
+    BiophysicsColumnId, CompiledBiophysPredicate, CompiledBiophysRepr, ConstructTopologyMetrics,
+    MW_OVERFLOW_MIN_ZONE_DECA, MwEvalSpec, PVSOA_BIOPHYS_MAGIC, RawSeqBiophys, RawSoaBiophysHeader,
+    SoaChunk64EvalCtx, ZoneMatch, cluster_seq_len_bounds_from_mw, eval_pct_sentinel_member,
+    eval_u8_range_mask64, eval_u8_range_mask64_exact, eval_u16_range_mask64, i8_to_u8_biased,
+    member_cys_pct_q, member_mw_deca_da, member_pro_pct_q, mw_seq_len_may_overflow,
+    pct_lut_contains,
 };
 use crate::types::{
     CLUSTER_TERMINI_ZONE_ANY_C_FALSE, CLUSTER_TERMINI_ZONE_ANY_C_TRUE,
     CLUSTER_TERMINI_ZONE_ANY_N_FALSE, CLUSTER_TERMINI_ZONE_ANY_N_TRUE,
-    CLUSTER_TERMINI_ZONE_VALID_MASK, ClusterBiophysZone, SequenceTermini,
+    CLUSTER_TERMINI_ZONE_VALID_MASK, CURRENT_BIOPHYS_ALGO_FINGERPRINT, ClusterBiophysZone,
+    SequenceTermini, TOPOLOGY_CC_SENTINEL, TOPOLOGY_IDR_SENTINEL, TOPOLOGY_TM_SENTINEL,
     aligned_cluster_termini_zones_byte_len, aligned_soa_bitplane_byte_len,
     soa_biophys_zones_offset, soa_cluster_termini_zones_offset, soa_intact_c_term_bits_offset,
-    soa_intact_n_term_bits_offset, unpack_topology_sp,
+    soa_intact_n_term_bits_offset, unpack_topology_cc, unpack_topology_sp, unpack_topology_tm,
 };
 
 /// Zero-copy Structure-of-Arrays (`SoA`) view over the 15 full-vault `1 B/seq` biophysical columns,
@@ -273,6 +275,18 @@ impl<'a> SoaBiophysView<'a> {
         Some((active, end))
     }
 
+    /// Inspects `RawSoaBiophysHeader.biophys_algo_fingerprint` from `section_bytes` in $O(1)$
+    /// without touching cold tail pages, returning `None` if the header is truncated, unaligned,
+    /// or does not carry `PVSOA_BIOPHYS_MAGIC`.
+    #[inline]
+    #[must_use]
+    pub fn read_header_fingerprint(section_bytes: &[u8]) -> Option<u64> {
+        let hdr_size = core::mem::size_of::<RawSoaBiophysHeader>();
+        let hdr_slice = section_bytes.get(..hdr_size)?;
+        let hdr: &RawSoaBiophysHeader = bytemuck::try_from_bytes(hdr_slice).ok()?;
+        (hdr.magic == PVSOA_BIOPHYS_MAGIC).then_some(hdr.biophys_algo_fingerprint)
+    }
+
     /// Parses and validates a zero-copy [`SoaBiophysView`] from `section_bytes` in $O(1)$ time.
     #[must_use]
     pub fn from_bytes(
@@ -318,7 +332,9 @@ impl<'a> SoaBiophysView<'a> {
         }
         let hdr: &RawSoaBiophysHeader =
             bytemuck::try_from_bytes(&section_bytes[..hdr_size]).ok()?;
-        if hdr.magic != PVSOA_BIOPHYS_MAGIC || hdr.reserved != [0; 8] {
+        if hdr.magic != PVSOA_BIOPHYS_MAGIC
+            || hdr.biophys_algo_fingerprint != CURRENT_BIOPHYS_ALGO_FINGERPRINT
+        {
             return None;
         }
         if usize::try_from(hdr.num_seqs).ok()? != expected_num_seqs
@@ -448,13 +464,122 @@ impl<'a> SoaBiophysView<'a> {
         let Some(&q) = self.columns[BiophysicsColumnId::LongestIdr.as_usize()].get(seq_idx) else {
             return 0;
         };
-        if q < crate::types::TOPOLOGY_IDR_SENTINEL {
+        if q < TOPOLOGY_IDR_SENTINEL {
             return u16::from(q);
         }
         u32::try_from(seq_idx)
             .ok()
             .and_then(|sid| self.overflow?.lookup_longest_idr(sid))
             .unwrap_or(u16::from(q))
+    }
+
+    /// Returns the exact unclamped `tm_helices` (`u8`) for `seq_idx`, consulting `PVOVF1`
+    /// only when bits `0..3` of `Topology` hit the `15` saturation sentinel.
+    #[inline]
+    #[must_use]
+    pub fn exact_tm_helices(&self, seq_idx: usize) -> u8 {
+        let Some(&top_q) = self.columns[BiophysicsColumnId::Topology.as_usize()].get(seq_idx)
+        else {
+            return 0;
+        };
+        let q = unpack_topology_tm(top_q);
+        if q < TOPOLOGY_TM_SENTINEL {
+            return q;
+        }
+        u32::try_from(seq_idx)
+            .ok()
+            .and_then(|sid| self.overflow?.lookup_tm_helices(sid))
+            .unwrap_or(q)
+    }
+
+    /// Returns the exact unclamped `coiled_coils` (`u8`) for `seq_idx`, consulting `PVOVF1`
+    /// only when bits `4..6` of `Topology` hit the `7` saturation sentinel.
+    #[inline]
+    #[must_use]
+    pub fn exact_coiled_coils(&self, seq_idx: usize) -> u8 {
+        let Some(&top_q) = self.columns[BiophysicsColumnId::Topology.as_usize()].get(seq_idx)
+        else {
+            return 0;
+        };
+        let q = unpack_topology_cc(top_q);
+        if q < TOPOLOGY_CC_SENTINEL {
+            return q;
+        }
+        u32::try_from(seq_idx)
+            .ok()
+            .and_then(|sid| self.overflow?.lookup_coiled_coils(sid))
+            .unwrap_or(q)
+    }
+
+    /// Returns all 4 authoritative discrete construct-topology metrics (`has_signal_peptide`,
+    /// `tm_helices`, `coiled_coils`, `longest_idr`) for `seq_idx` directly from Section 6 +
+    /// `PVOVF1` (`INV-SECTION6-SINGLE-AUTHORITY-HYDRATION-2`), or `None` if `seq_idx >= num_seqs`.
+    #[inline]
+    #[must_use]
+    pub fn exact_topology_metrics(&self, seq_idx: usize) -> Option<ConstructTopologyMetrics> {
+        let &top_q = self.columns[BiophysicsColumnId::Topology.as_usize()].get(seq_idx)?;
+        let &idr_q = self.columns[BiophysicsColumnId::LongestIdr.as_usize()].get(seq_idx)?;
+        let sid_opt = u32::try_from(seq_idx).ok();
+        let tm_q = unpack_topology_tm(top_q);
+        let tm_helices = if tm_q < TOPOLOGY_TM_SENTINEL {
+            tm_q
+        } else {
+            sid_opt
+                .and_then(|sid| self.overflow?.lookup_tm_helices(sid))
+                .unwrap_or(tm_q)
+        };
+        let cc_q = unpack_topology_cc(top_q);
+        let coiled_coils = if cc_q < TOPOLOGY_CC_SENTINEL {
+            cc_q
+        } else {
+            sid_opt
+                .and_then(|sid| self.overflow?.lookup_coiled_coils(sid))
+                .unwrap_or(cc_q)
+        };
+        let longest_idr = if idr_q < TOPOLOGY_IDR_SENTINEL {
+            u16::from(idr_q)
+        } else {
+            sid_opt
+                .and_then(|sid| self.overflow?.lookup_longest_idr(sid))
+                .unwrap_or(u16::from(idr_q))
+        };
+        Some(ConstructTopologyMetrics {
+            has_signal_peptide: unpack_topology_sp(top_q),
+            signal_peptide_end: 0,
+            tm_helices,
+            coiled_coils,
+            longest_idr,
+        })
+    }
+
+    /// Returns `true` iff `self.overflow` is absent (`None`) and `seq_idx` hits at least one
+    /// saturated discrete topology sentinel (`tm == 15`, `cc == 7`, or `longest_idr == 255`).
+    /// Always returns `false` on ingested vaults carrying a `PVOVF1` tail.
+    #[inline]
+    #[must_use]
+    pub fn has_unresolved_topology_sentinel(&self, seq_idx: usize) -> bool {
+        if self.overflow.is_some() {
+            return false;
+        }
+        let Some(&top_q) = self.columns[BiophysicsColumnId::Topology.as_usize()].get(seq_idx)
+        else {
+            return false;
+        };
+        let Some(&idr_q) = self.columns[BiophysicsColumnId::LongestIdr.as_usize()].get(seq_idx)
+        else {
+            return false;
+        };
+        unpack_topology_tm(top_q) == TOPOLOGY_TM_SENTINEL
+            || unpack_topology_cc(top_q) == TOPOLOGY_CC_SENTINEL
+            || idr_q == TOPOLOGY_IDR_SENTINEL
+    }
+
+    /// Returns the Section 6 biophysical algorithm provenance fingerprint stamped into
+    /// [`RawSoaBiophysHeader::biophys_algo_fingerprint`] (`INV-SECTION6-BIOPHYS-PROVENANCE-1`).
+    #[inline]
+    #[must_use]
+    pub const fn biophys_algo_fingerprint(&self) -> u64 {
+        self.header.biophys_algo_fingerprint
     }
 
     #[inline]

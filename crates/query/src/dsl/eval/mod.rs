@@ -41,55 +41,11 @@ use crate::p3d_join::P3dJoinIndex;
 use crate::reader::CentroidProfile;
 use pvault_storage::backend::VaultStorage;
 
-/// Resolves all 4 discrete topology metrics (`has_signal_peptide`, `tm_helices`, `coiled_coils`,
-/// `longest_idr`) directly from persisted Section 6 (`SoaBiophysView` + `PVOVF1`), returning
-/// `None` if `seq_idx` is out of bounds or any saturation sentinel lacks a `PVOVF1` overflow entry
-/// (`INV-LOOKUP-FASTPATH-1`).
-#[inline]
-fn resolve_exact_soa_topology(
-    soa: &SoaBiophysView<'_>,
-    seq_idx: usize,
-) -> Option<pvault_core::biophysics::ConstructTopologyMetrics> {
-    if seq_idx >= soa.num_seqs() {
-        return None;
-    }
-    let raw = soa.raw_seq_biophys(seq_idx);
-    let seq_id = u32::try_from(seq_idx).ok();
-    let ovf = soa.overflow();
-
-    let raw_tm = unpack_topology_tm(raw.topology_q);
-    let tm_helices = if raw_tm < TOPOLOGY_TM_SENTINEL {
-        raw_tm
-    } else {
-        ovf.as_ref()?.lookup_tm_helices(seq_id?)?
-    };
-
-    let raw_cc = pvault_core::types::unpack_topology_cc(raw.topology_q);
-    let coiled_coils = if raw_cc < TOPOLOGY_CC_SENTINEL {
-        raw_cc
-    } else {
-        ovf.as_ref()?.lookup_coiled_coils(seq_id?)?
-    };
-
-    let longest_idr = if raw.longest_idr < TOPOLOGY_IDR_SENTINEL {
-        u16::from(raw.longest_idr)
-    } else {
-        ovf.as_ref()?.lookup_longest_idr(seq_id?)?
-    };
-
-    Some(pvault_core::biophysics::ConstructTopologyMetrics {
-        tm_helices,
-        has_signal_peptide: unpack_topology_sp(raw.topology_q),
-        signal_peptide_end: 0,
-        coiled_coils,
-        longest_idr,
-    })
-}
-
-/// Hydrates a [`BiophysicsSummaryDto`] from decoded residues while preserving authoritative
-/// curated Swiss-Prot `FT SIGNAL` status (`VAULT_FLAG_CURATED_SIGNAL_PEPTIDE`) and reusing
-/// persisted Section 6 + `PVOVF1` topology (`tm_helices`, `coiled_coils`, `has_signal_peptide`,
-/// `longest_idr`) without recomputing Hessa/Lupas/SP/SEG-20 (`INV-SP-CURATED-HYDRATION-PARITY`,
+/// Hydrates a [`BiophysicsSummaryDto`] with exact continuous floats from `poly` while reading all
+/// 4 discrete construct-topology fields (`has_signal_peptide`, `tm_helices`, `coiled_coils`,
+/// `longest_idr`) authoritatively from Section 6 + `PVOVF1` on every vault (curated and uncurated),
+/// skipping redundant live Hessa/Lupas/SEG/von Heijne recomputation
+/// (`INV-SECTION6-SINGLE-AUTHORITY-HYDRATION-2`, `INV-SP-CURATED-HYDRATION-PARITY`,
 /// `INV-LOOKUP-FASTPATH-1`).
 #[must_use]
 pub(crate) fn hydrate_biophysics_for_vault_seq(
@@ -98,8 +54,7 @@ pub(crate) fn hydrate_biophysics_for_vault_seq(
     seq_idx: usize,
     curated_sp: bool,
 ) -> BiophysicsSummaryDto {
-    let residues = poly.residues();
-    if residues.is_empty() {
+    if poly.residues().is_empty() {
         let sp_override = if curated_sp {
             SignalPeptideOverride::curated_flag(false)
         } else {
@@ -107,50 +62,46 @@ pub(crate) fn hydrate_biophysics_for_vault_seq(
         };
         return BiophysicsSummaryDto::from_polypeptide_with_sp_override(poly, sp_override);
     }
-    if let Some(topo) = soa_opt.and_then(|soa| resolve_exact_soa_topology(soa, seq_idx)) {
-        let comp = pvault_core::biophysics::AaComposition::from_residues(residues);
-        let max_h19 = pvault_core::biophysics::max_hydropathy_window_19(residues);
-        let sp_prov = if curated_sp {
-            SignalPeptideProvenance::Curated
-        } else {
-            SignalPeptideProvenance::Predicted
-        };
-        return comp
-            .to_summary_dto_with_topology(max_h19, topo)
-            .with_sp_provenance(sp_prov);
-    }
-    if !curated_sp {
-        return BiophysicsSummaryDto::from_polypeptide_with_sp_override(
-            poly,
-            SignalPeptideOverride::Predicted,
-        );
-    }
-    let Some(soa) = soa_opt else {
-        return BiophysicsSummaryDto::from_polypeptide_with_sp_override(
-            poly,
-            SignalPeptideOverride::curated_flag(false),
-        );
+    let sp_prov = if curated_sp {
+        SignalPeptideProvenance::Curated
+    } else {
+        SignalPeptideProvenance::Predicted
     };
-    if seq_idx >= soa.num_seqs() {
-        return BiophysicsSummaryDto::from_polypeptide_with_sp_override(
+    if let Some(soa) = soa_opt
+        && let Some(mut stored_topo) = soa.exact_topology_metrics(seq_idx)
+    {
+        if soa.has_unresolved_topology_sentinel(seq_idx) {
+            let sp_override = if curated_sp {
+                SignalPeptideOverride::curated_flag(stored_topo.has_signal_peptide)
+            } else {
+                SignalPeptideOverride::Predicted
+            };
+            let live_topo = pvault_core::biophysics::eval_construct_topology_residues_with_sp(
+                poly,
+                sp_override,
+            );
+            if stored_topo.tm_helices == TOPOLOGY_TM_SENTINEL {
+                stored_topo.tm_helices = live_topo.tm_helices;
+            }
+            if stored_topo.coiled_coils == TOPOLOGY_CC_SENTINEL {
+                stored_topo.coiled_coils = live_topo.coiled_coils;
+            }
+            if stored_topo.longest_idr == u16::from(TOPOLOGY_IDR_SENTINEL) {
+                stored_topo.longest_idr = live_topo.longest_idr;
+            }
+        }
+        return BiophysicsSummaryDto::from_polypeptide_with_stored_topology(
             poly,
-            SignalPeptideOverride::curated_flag(false),
+            stored_topo,
+            sp_prov,
         );
     }
-    let raw = soa.raw_seq_biophys(seq_idx);
-    let sp_flag = unpack_topology_sp(raw.topology_q);
-    let mut dto = BiophysicsSummaryDto::from_polypeptide_with_sp_override(
-        poly,
-        SignalPeptideOverride::curated_flag(sp_flag),
-    );
-    let stored_tm = unpack_topology_tm(raw.topology_q);
-    if stored_tm < TOPOLOGY_TM_SENTINEL {
-        dto.tm_helices = stored_tm;
-    }
-    if raw.longest_idr < TOPOLOGY_IDR_SENTINEL {
-        dto.longest_idr = u16::from(raw.longest_idr);
-    }
-    dto
+    let fallback_sp = if curated_sp {
+        SignalPeptideOverride::curated_flag(false)
+    } else {
+        SignalPeptideOverride::Predicted
+    };
+    BiophysicsSummaryDto::from_polypeptide_with_sp_override(poly, fallback_sp)
 }
 
 /// Indicates whether `DslEval::build_filter_report_from_bitmap_with_cluster_count`

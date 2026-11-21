@@ -79,3 +79,161 @@ fn test_domain_sidecar_random_access_relative_spans_with_and_without_protein_csr
     assert_eq!(no_csr_span1, 0..0);
     assert!(no_csr_span1.is_empty());
 }
+
+#[test]
+fn test_section6_biophys_algo_fingerprint_strict_and_merge_enforcement_pvault() {
+    use crate::backend::LocalMmapStorage;
+    use crate::reader::VaultReader;
+    use crate::writer::{IngestCluster, IngestMember, VaultWriter};
+    use pvault_core::types::{
+        CURRENT_BIOPHYS_ALGO_FINGERPRINT, EntropyBin, Residue, TaxId, TopologyMode,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let expected_hex = format!("0x{CURRENT_BIOPHYS_ALGO_FINGERPRINT:016x}");
+    let vault_path = tmp.path().join("fp_test.pvault");
+    let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let seq_len = u16::try_from(residues.len()).expect("len fits u16");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    writer
+        .add_cluster(IngestCluster {
+            family_accession: "PF00001".to_owned(),
+            family_id_name: "FamFP".to_owned(),
+            col_entropy_bins: vec![EntropyBin::Conserved; residues.len()],
+            centroid: residues,
+            members: vec![IngestMember::centroid(
+                "P00001".to_owned(),
+                "Fingerprint test protein".to_owned(),
+                TaxId::new(9606),
+                seq_len,
+            )],
+        })
+        .expect("add_cluster");
+    writer.finish(&vault_path).expect("finish .pvault");
+
+    {
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open"))
+            .expect("Strict open of freshly written .pvault");
+        let soa = reader
+            .index_view()
+            .soa_biophys()
+            .expect("SoaBiophysView present");
+        assert_eq!(
+            soa.biophys_algo_fingerprint(),
+            CURRENT_BIOPHYS_ALGO_FINGERPRINT
+        );
+    }
+
+    let stale_fp = CURRENT_BIOPHYS_ALGO_FINGERPRINT ^ 1;
+    let stale_hex = format!("0x{stale_fp:016x}");
+    for (bad_fp, expected_needle) in [(0u64, "legacy unstamped"), (stale_fp, stale_hex.as_str())] {
+        rewrite_vault_biophys_algo_fingerprint(&vault_path, bad_fp).expect("rewrite fp");
+        let err = LocalMmapStorage::open(&vault_path)
+            .err()
+            .expect("Strict open must reject mismatched biophys_algo_fingerprint")
+            .to_string();
+        assert!(
+            err.contains(expected_needle)
+                && err.contains(&expected_hex)
+                && err.contains("pvault ingest"),
+            "unexpected error for fp={bad_fp:#018x}: {err}"
+        );
+        let merge_reader = VaultReader::open_for_merge(
+            LocalMmapStorage::open_for_merge(&vault_path).expect("open_for_merge"),
+        )
+        .expect("VaultReader::open_for_merge");
+        assert!(
+            merge_reader.index_view().soa_biophys().is_none(),
+            "from_validated must keep soa_biophys == None for stale merge input"
+        );
+    }
+}
+
+#[test]
+fn test_section6_biophys_algo_fingerprint_strict_and_merge_enforcement_p3d() {
+    use crate::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{
+        CURRENT_BIOPHYS_ALGO_FINGERPRINT, CanonicalSpan0, Residue, StructureSource, TaxId,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let expected_hex = format!("0x{CURRENT_BIOPHYS_ALGO_FINGERPRINT:016x}");
+    let p3d_path = tmp.path().join("fp_test.p3d");
+    let p3d_res: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); p3d_res.len()];
+    let atoms = synthesize_ideal_backbone(&p3d_res, &angles);
+    let states_3di = extract_3di_sequence(&atoms);
+    let state0_frame = AnchoredTorsionFrame::from_cartesian(&p3d_res, &atoms, None).expect("frame");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(tmp.path());
+    pw.add_chain(P3dChainInput {
+        accession: "P00002".to_owned(),
+        secondary_accession: None,
+        description: "P3D fingerprint test chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(0, 20).expect("span"),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 92,
+        col1_worst_quality_q: 88,
+        residues: p3d_res,
+        states_3di,
+        state0_frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+    .expect("add_chain");
+    pw.finish(&p3d_path).expect("finish .p3d");
+
+    {
+        let p3d =
+            StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open .p3d"))
+                .expect("Strict open of fresh .p3d");
+        let p1d_soa = p3d
+            .companion_p1d()
+            .index_view()
+            .soa_biophys()
+            .expect("companion .p1d SoaBiophysView");
+        assert_eq!(
+            p1d_soa.biophys_algo_fingerprint(),
+            CURRENT_BIOPHYS_ALGO_FINGERPRINT
+        );
+    }
+
+    let stale_fp = CURRENT_BIOPHYS_ALGO_FINGERPRINT ^ 1;
+    let stale_hex = format!("0x{stale_fp:016x}");
+    for (bad_fp, expected_needle) in [(0u64, "legacy unstamped"), (stale_fp, stale_hex.as_str())] {
+        rewrite_p3d_p1d_biophys_algo_fingerprint(&p3d_path, bad_fp).expect("rewrite p3d fp");
+        let err = StructureVaultReader::open(
+            LocalP3dMmapStorage::open(&p3d_path).expect("open .p3d outer"),
+        )
+        .err()
+        .expect("Strict StructureVaultReader::open must reject mismatched .p3d.p1d fingerprint")
+        .to_string();
+        assert!(
+            err.contains(expected_needle) && err.contains(&expected_hex),
+            "unexpected .p3d error for fp={bad_fp:#018x}: {err}"
+        );
+        let merge_p3d = StructureVaultReader::open_for_merge(
+            LocalP3dMmapStorage::open_for_merge(&p3d_path).expect("open_for_merge .p3d"),
+        )
+        .expect("StructureVaultReader::open_for_merge must allow stale .p3d.p1d");
+        assert!(
+            merge_p3d
+                .companion_p1d()
+                .index_view()
+                .soa_biophys()
+                .is_none()
+        );
+    }
+}

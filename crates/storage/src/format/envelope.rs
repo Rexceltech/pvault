@@ -690,6 +690,7 @@ pub fn simulate_legacy_pvault30_vault(pvault_path: &std::path::Path) -> anyhow::
     soa_hdr.intact_n_term_bits_offset = 0;
     soa_hdr.intact_c_term_bits_offset = 0;
     soa_hdr.cluster_termini_zones_offset = 0;
+    soa_hdr.biophys_algo_fingerprint = 0;
     bytes[sec6_off..soa_hdr_end].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
     let new_sec6_end = sec6_off
         .checked_add(legacy_sec6_len)
@@ -752,5 +753,101 @@ pub fn simulate_legacy_pvault30_p3d_quartet(p3d_path: &std::path::Path) -> anyho
 
     let p3d_pack = p3d_pack_companion_path(p3d_path);
     rewrite_pack_to_pvpack10(&p3d_pack, None)?;
+    Ok(())
+}
+
+/// Test-support helper that rewrites `RawSoaBiophysHeader.biophys_algo_fingerprint` in Section 6
+/// of an on-disk `.pvault` / `.p3d.p1d` (+ companion `.pvpack`) while keeping Section 6, Section 0,
+/// Tail Footer, and `.pvpack` CRC32C envelopes self-consistent, returning the updated Section 0
+/// `header_crc32c`. Never call while the file is actively `mmap`'d.
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn rewrite_vault_biophys_algo_fingerprint(
+    pvault_path: &std::path::Path,
+    fingerprint: u64,
+) -> anyhow::Result<u32> {
+    let mut bytes = std::fs::read(pvault_path)?;
+    let hdr_len = core::mem::size_of::<RawHeader>();
+    let hdr_slice = bytes
+        .get(..hdr_len)
+        .ok_or_else(|| anyhow::anyhow!(".pvault smaller than RawHeader"))?;
+    let mut header: RawHeader = bytemuck::pod_read_unaligned(hdr_slice);
+    let sec6 = *header.descriptor(SectionKind::BiophysIndex);
+    let sec6_off = usize::try_from(sec6.offset)?;
+    let sec6_len = usize::try_from(sec6.byte_len)?;
+    let sec6_end = sec6_off
+        .checked_add(sec6_len)
+        .ok_or_else(|| anyhow::anyhow!("Section 6 end overflow"))?;
+    let soa_hdr_size = core::mem::size_of::<RawSoaBiophysHeader>();
+    let soa_hdr_end = sec6_off
+        .checked_add(soa_hdr_size)
+        .ok_or_else(|| anyhow::anyhow!("Section 6 header overflow"))?;
+    anyhow::ensure!(
+        sec6_len >= soa_hdr_size && sec6_end <= bytes.len(),
+        "Section 6 out of bounds"
+    );
+    let mut soa_hdr: RawSoaBiophysHeader =
+        bytemuck::pod_read_unaligned(&bytes[sec6_off..soa_hdr_end]);
+    soa_hdr.biophys_algo_fingerprint = fingerprint;
+    bytes[sec6_off..soa_hdr_end].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
+
+    let sec6_crc = crc32c::crc32c(&bytes[sec6_off..sec6_end]);
+    header.descriptor_mut(SectionKind::BiophysIndex).crc32c = sec6_crc;
+    let new_hdr_crc = compute_header_crc32c(&header);
+    header.descriptor_mut(SectionKind::Header).crc32c = new_hdr_crc;
+    bytes[..hdr_len].copy_from_slice(bytemuck::bytes_of(&header));
+
+    let ftr_start = bytes
+        .len()
+        .checked_sub(64)
+        .ok_or_else(|| anyhow::anyhow!(".pvault smaller than RawFooter"))?;
+    let mut footer: RawFooter = bytemuck::pod_read_unaligned(&bytes[ftr_start..]);
+    footer.header_crc32c = new_hdr_crc;
+    footer.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&footer)[..RAW_FOOTER_CRC_BYTES]);
+    bytes[ftr_start..].copy_from_slice(bytemuck::bytes_of(&footer));
+    std::fs::write(pvault_path, &bytes)?;
+
+    let pack_path = pvpack_companion_path(pvault_path);
+    if pack_path.exists() {
+        let mut pack_bytes = std::fs::read(&pack_path)?;
+        anyhow::ensure!(
+            pack_bytes.len() >= 128,
+            ".pvpack smaller than header+footer"
+        );
+        let mut pack_hdr: RawPvpackHeader = bytemuck::pod_read_unaligned(&pack_bytes[..64]);
+        pack_hdr.header_crc32c = new_hdr_crc;
+        pack_hdr.pack_header_crc32c = compute_pvpack_header_crc32c(&pack_hdr);
+        pack_bytes[..64].copy_from_slice(bytemuck::bytes_of(&pack_hdr));
+
+        let pack_ftr_start = pack_bytes.len() - 64;
+        let mut pack_ftr: RawPvpackFooter =
+            bytemuck::pod_read_unaligned(&pack_bytes[pack_ftr_start..]);
+        pack_ftr.header_crc32c = new_hdr_crc;
+        pack_ftr.footer_crc32c = compute_pvpack_footer_crc32c(&pack_ftr);
+        pack_bytes[pack_ftr_start..].copy_from_slice(bytemuck::bytes_of(&pack_ftr));
+        std::fs::write(&pack_path, &pack_bytes)?;
+    }
+    Ok(new_hdr_crc)
+}
+
+/// Test-support helper that rewrites `RawSoaBiophysHeader.biophys_algo_fingerprint` on a `.p3d`'s
+/// companion `.p3d.p1d` and updates the `.p3d` `SidecarHeader.parent_p1d_crc32c` consistently.
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub fn rewrite_p3d_p1d_biophys_algo_fingerprint(
+    p3d_path: &std::path::Path,
+    fingerprint: u64,
+) -> anyhow::Result<()> {
+    let p1d_path = p3d_p1d_companion_path(p3d_path);
+    let new_p1d_hdr_crc = rewrite_vault_biophys_algo_fingerprint(&p1d_path, fingerprint)?;
+    let mut p3d_bytes = std::fs::read(p3d_path)?;
+    let sidecar_slice = p3d_bytes
+        .get(..64)
+        .ok_or_else(|| anyhow::anyhow!(".p3d smaller than SidecarHeader"))?;
+    let mut sidecar: SidecarHeader = bytemuck::pod_read_unaligned(sidecar_slice);
+    sidecar.parent_p1d_crc32c = new_p1d_hdr_crc;
+    sidecar.header_crc32c = compute_sidecar_header_crc32c(&sidecar);
+    p3d_bytes[..64].copy_from_slice(bytemuck::bytes_of(&sidecar));
+    std::fs::write(p3d_path, &p3d_bytes)?;
     Ok(())
 }

@@ -497,7 +497,7 @@ fn test_soa_biophys_evaluate_chunk64_masked_parity() {
         intact_n_term_bits_offset: n_bits_off as u64,
         intact_c_term_bits_offset: c_bits_off as u64,
         cluster_termini_zones_offset: cz_off as u64,
-        reserved: [0; 8],
+        biophys_algo_fingerprint: crate::types::CURRENT_BIOPHYS_ALGO_FINGERPRINT,
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
 
@@ -1739,7 +1739,7 @@ fn test_pvsoa21_bitplanes_padding_rejection_and_termini_zones() {
         intact_n_term_bits_offset: n_bits_off as u64,
         intact_c_term_bits_offset: c_bits_off as u64,
         cluster_termini_zones_offset: cz_off as u64,
-        reserved: [0; 8],
+        biophys_algo_fingerprint: crate::types::CURRENT_BIOPHYS_ALGO_FINGERPRINT,
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
 
@@ -2426,5 +2426,215 @@ fn test_wave_a1_membrane_tm_crop_preservation_and_positive_inside_topology() {
     assert_eq!(
         predict_membrane_n_term_topology(&short_loop, &[mk_tm(4, 26), mk_tm(33, 55)], false),
         MembraneNTermTopology::CytosolicInside
+    );
+}
+
+fn build_test_soa_with_ovf_and_fp(
+    num_seqs: usize,
+    fingerprint: u64,
+) -> (Vec<RawSoaBiophysHeader>, usize) {
+    use crate::types::{
+        BIOPHYS_OVERFLOW_TABLE_COUNT, PVOVF_BIOPHYS_MAGIC, RawBiophysColumnDesc,
+        RawBiophysOverflowHeader, RawVaultColumnStats, TOPOLOGY_CC_SENTINEL, TOPOLOGY_IDR_SENTINEL,
+        TOPOLOGY_TM_SENTINEL, aligned_cluster_termini_zones_byte_len,
+        aligned_overflow_array_byte_len, aligned_soa_column_byte_len,
+        expected_biophys_overflow_byte_len, pack_topology_q, soa_biophys_zones_offset,
+        soa_cluster_termini_zones_offset, soa_intact_c_term_bits_offset,
+        soa_intact_n_term_bits_offset,
+    };
+
+    let hdr_len = core::mem::size_of::<RawSoaBiophysHeader>();
+    let col_stride = aligned_soa_column_byte_len(num_seqs);
+    let zones_off = soa_biophys_zones_offset(num_seqs, 0);
+    let n_bits_off = soa_intact_n_term_bits_offset(num_seqs, 0, 0);
+    let c_bits_off = soa_intact_c_term_bits_offset(num_seqs, 0, 0);
+    let cz_off = soa_cluster_termini_zones_offset(num_seqs, 0, 0);
+    let ovf_off = cz_off
+        + aligned_cluster_termini_zones_byte_len(0)
+        + core::mem::size_of::<RawVaultColumnStats>();
+
+    let mut ovf_counts = [0u32; BIOPHYS_OVERFLOW_TABLE_COUNT];
+    ovf_counts[crate::types::BiophysOverflowTableId::LongestIdr.as_usize()] = 1;
+    ovf_counts[crate::types::BiophysOverflowTableId::TmHelices.as_usize()] = 1;
+    ovf_counts[crate::types::BiophysOverflowTableId::CoiledCoils.as_usize()] = 1;
+    let ovf_len = expected_biophys_overflow_byte_len(&ovf_counts).expect("ovf len");
+    let total_len = ovf_off + ovf_len;
+
+    let mut aligned: Vec<RawSoaBiophysHeader> =
+        vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(hdr_len)];
+    let buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned)[..total_len];
+
+    let mut columns = [RawBiophysColumnDesc::default(); BiophysicsColumnId::COUNT];
+    for (i, desc) in columns.iter_mut().enumerate() {
+        desc.column_id = u8::try_from(i).expect("fits");
+        desc.offset = (hdr_len + i * col_stride) as u64;
+        desc.byte_len = u32::try_from(num_seqs).expect("fits");
+    }
+    let hdr = RawSoaBiophysHeader {
+        magic: PVSOA_BIOPHYS_MAGIC,
+        num_seqs: num_seqs as u64,
+        num_multi_clusters: 0,
+        zones_offset: zones_off as u64,
+        columns,
+        intact_n_term_bits_offset: n_bits_off as u64,
+        intact_c_term_bits_offset: c_bits_off as u64,
+        cluster_termini_zones_offset: cz_off as u64,
+        biophys_algo_fingerprint: fingerprint,
+    };
+    buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+
+    let topo_off = hdr_len + BiophysicsColumnId::Topology.as_usize() * col_stride;
+    let idr_off = hdr_len + BiophysicsColumnId::LongestIdr.as_usize() * col_stride;
+    buf[topo_off] = pack_topology_q(3, 2, true);
+    buf[idr_off] = 42;
+    buf[topo_off + 1] = pack_topology_q(TOPOLOGY_TM_SENTINEL, TOPOLOGY_CC_SENTINEL, false);
+    buf[idr_off + 1] = TOPOLOGY_IDR_SENTINEL;
+
+    let ovf_hdr = RawBiophysOverflowHeader {
+        magic: PVOVF_BIOPHYS_MAGIC,
+        counts: ovf_counts,
+        reserved_u32: 0,
+        total_byte_len: ovf_len as u64,
+        reserved_u64: 0,
+    };
+    let mut cur = ovf_off;
+    buf[cur..cur + 64].copy_from_slice(bytemuck::bytes_of(&ovf_hdr));
+    cur += 64;
+    let id_stride = aligned_overflow_array_byte_len(1, 4).expect("id stride");
+    let u16_stride = aligned_overflow_array_byte_len(1, 2).expect("u16 stride");
+    let u8_stride = aligned_overflow_array_byte_len(1, 1).expect("u8 stride");
+    buf[cur..cur + 4].copy_from_slice(&1u32.to_le_bytes());
+    cur += id_stride;
+    buf[cur..cur + 2].copy_from_slice(&310u16.to_le_bytes());
+    cur += u16_stride;
+    buf[cur..cur + 4].copy_from_slice(&1u32.to_le_bytes());
+    cur += id_stride;
+    buf[cur] = 17u8;
+    cur += u8_stride;
+    buf[cur..cur + 4].copy_from_slice(&1u32.to_le_bytes());
+    cur += id_stride;
+    buf[cur] = 9u8;
+    cur += u8_stride;
+    assert_eq!(cur, total_len);
+    (aligned, total_len)
+}
+
+#[test]
+fn test_section6_biophys_algo_fingerprint_validation_and_pvovf1_topology() {
+    use crate::types::CURRENT_BIOPHYS_ALGO_FINGERPRINT;
+
+    assert_ne!(CURRENT_BIOPHYS_ALGO_FINGERPRINT, 0);
+    assert_eq!(core::mem::size_of::<RawSoaBiophysHeader>(), 320);
+    assert_eq!(core::mem::align_of::<RawSoaBiophysHeader>(), 64);
+
+    let num_seqs = 4usize;
+    let (mut aligned, total_len) =
+        build_test_soa_with_ovf_and_fp(num_seqs, CURRENT_BIOPHYS_ALGO_FINGERPRINT);
+    let buf: &[u8] = &bytemuck::cast_slice(&aligned)[..total_len];
+
+    assert_eq!(
+        SoaBiophysView::read_header_fingerprint(buf),
+        Some(CURRENT_BIOPHYS_ALGO_FINGERPRINT)
+    );
+    let soa = SoaBiophysView::from_bytes(buf, num_seqs, 0).expect("valid fingerprint");
+    let soa_val =
+        SoaBiophysView::from_validated_bytes(buf, num_seqs, 0).expect("valid from_validated_bytes");
+    assert_eq!(
+        soa.biophys_algo_fingerprint(),
+        CURRENT_BIOPHYS_ALGO_FINGERPRINT
+    );
+    assert_eq!(
+        soa_val.biophys_algo_fingerprint(),
+        CURRENT_BIOPHYS_ALGO_FINGERPRINT
+    );
+    assert_eq!(
+        (
+            soa.exact_tm_helices(0),
+            soa.exact_coiled_coils(0),
+            soa.exact_longest_idr(0)
+        ),
+        (3, 2, 42)
+    );
+    assert_eq!(
+        (
+            soa.exact_tm_helices(1),
+            soa.exact_coiled_coils(1),
+            soa.exact_longest_idr(1)
+        ),
+        (17, 9, 310)
+    );
+    assert!(!soa.has_unresolved_topology_sentinel(1));
+    assert_eq!(
+        soa.exact_topology_metrics(1),
+        Some(ConstructTopologyMetrics {
+            has_signal_peptide: false,
+            signal_peptide_end: 0,
+            tm_helices: 17,
+            coiled_coils: 9,
+            longest_idr: 310,
+        })
+    );
+    assert!(soa.exact_topology_metrics(num_seqs).is_none());
+
+    for bad_fp in [0u64, CURRENT_BIOPHYS_ALGO_FINGERPRINT ^ 1] {
+        let (bad_aligned, bad_len) = build_test_soa_with_ovf_and_fp(num_seqs, bad_fp);
+        let bad_buf: &[u8] = &bytemuck::cast_slice(&bad_aligned)[..bad_len];
+        assert_eq!(
+            SoaBiophysView::read_header_fingerprint(bad_buf),
+            Some(bad_fp)
+        );
+        assert!(SoaBiophysView::from_bytes(bad_buf, num_seqs, 0).is_none());
+        assert!(SoaBiophysView::from_validated_bytes(bad_buf, num_seqs, 0).is_none());
+    }
+
+    assert!(SoaBiophysView::read_header_fingerprint(&buf[..16]).is_none());
+    let bad_magic_buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned)[..total_len];
+    bad_magic_buf[0] ^= 0xFF;
+    assert!(SoaBiophysView::read_header_fingerprint(bad_magic_buf).is_none());
+}
+
+#[test]
+fn test_biophysics_summary_dto_from_polypeptide_with_stored_topology() {
+    let seq = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+    let live_dto = BiophysicsSummaryDto::from_polypeptide(full(&seq));
+    let stored_dto = BiophysicsSummaryDto::from_polypeptide_with_stored_topology(
+        full(&seq),
+        ConstructTopologyMetrics {
+            has_signal_peptide: true,
+            signal_peptide_end: 0,
+            tm_helices: 19,
+            coiled_coils: 11,
+            longest_idr: 400,
+        },
+        SignalPeptideProvenance::Curated,
+    );
+    assert_eq!(
+        (
+            stored_dto.pi,
+            stored_dto.gravy,
+            stored_dto.mw_da,
+            stored_dto.max_hydro_19,
+            stored_dto.cys_count,
+        ),
+        (
+            live_dto.pi,
+            live_dto.gravy,
+            live_dto.mw_da,
+            live_dto.max_hydro_19,
+            live_dto.cys_count,
+        )
+    );
+    assert_eq!(
+        (
+            stored_dto.tm_helices,
+            stored_dto.coiled_coils,
+            stored_dto.longest_idr,
+            stored_dto.has_signal_peptide,
+        ),
+        (19, 11, 400, true)
+    );
+    assert_eq!(
+        stored_dto.signal_peptide_provenance,
+        Some(SignalPeptideProvenance::Curated)
     );
 }

@@ -566,6 +566,23 @@ impl BiophysicsSummaryDto {
             .with_sp_provenance(sp_override.provenance())
     }
 
+    /// Computes exact continuous 1D biophysical floats and exact integer residue counts from `slice`
+    /// while injecting authoritative precomputed discrete construct topology (`topo`, `sp_provenance`)
+    /// directly without re-running live Hessa TM, Lupas MTIDK coiled-coil, SEG IDR, or von Heijne SP
+    /// predictors (`INV-SECTION6-SINGLE-AUTHORITY-HYDRATION-2`).
+    #[must_use]
+    pub fn from_polypeptide_with_stored_topology(
+        slice: crate::types::PolypeptideSlice<'_>,
+        topo: ConstructTopologyMetrics,
+        sp_provenance: SignalPeptideProvenance,
+    ) -> Self {
+        let residues = slice.residues();
+        let comp = AaComposition::from_residues(residues);
+        let max_h19 = max_hydropathy_window_19(residues);
+        comp.to_summary_dto_with_topology(max_h19, topo)
+            .with_sp_provenance(sp_provenance)
+    }
+
     /// Reconstructs all 18 1D biophysical and construct topology summary metrics in $O(1)$ directly
     /// from quantized [`RawSeqBiophys`] fields, cluster `mean_res_mass_q`, `cys_pct_q`, and `seq_len`
     /// without reading `.pvpack` delta arenas (`INV-PHASE2-PREFETCH-AND-PROJECTION`).

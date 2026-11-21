@@ -83,9 +83,10 @@ fn build_singleton_soa_buffer(
     num_seqs: usize,
 ) -> (Vec<pvault_core::types::RawSoaBiophysHeader>, usize) {
     use pvault_core::types::{
-        BiophysicsColumnId, PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc, RawSoaBiophysHeader,
-        aligned_cluster_termini_zones_byte_len, soa_cluster_termini_zones_offset,
-        soa_intact_c_term_bits_offset, soa_intact_n_term_bits_offset,
+        BiophysicsColumnId, CURRENT_BIOPHYS_ALGO_FINGERPRINT, PVSOA_BIOPHYS_MAGIC,
+        RawBiophysColumnDesc, RawSoaBiophysHeader, aligned_cluster_termini_zones_byte_len,
+        soa_cluster_termini_zones_offset, soa_intact_c_term_bits_offset,
+        soa_intact_n_term_bits_offset,
     };
 
     let hdr_len = core::mem::size_of::<RawSoaBiophysHeader>();
@@ -112,7 +113,7 @@ fn build_singleton_soa_buffer(
         intact_n_term_bits_offset: n_bits_off as u64,
         intact_c_term_bits_offset: c_bits_off as u64,
         cluster_termini_zones_offset: cz_off as u64,
-        reserved: [0; 8],
+        biophys_algo_fingerprint: CURRENT_BIOPHYS_ALGO_FINGERPRINT,
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
     (aligned, total_len)
@@ -216,11 +217,11 @@ fn build_test_soa_zone_buffer(
     num_clusters: usize,
 ) -> (Vec<pvault_core::types::RawSoaBiophysHeader>, usize) {
     use pvault_core::types::{
-        BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, PVSOA_BIOPHYS_MAGIC,
-        RawBiophysColumnDesc, RawSoaBiophysHeader, aligned_cluster_termini_zones_byte_len,
-        aligned_member_u8_col_byte_len, aligned_zone_mw_byte_len, soa_biophys_zones_offset,
-        soa_cluster_termini_zones_offset, soa_intact_c_term_bits_offset,
-        soa_intact_n_term_bits_offset,
+        BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, CURRENT_BIOPHYS_ALGO_FINGERPRINT,
+        PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc, RawSoaBiophysHeader,
+        aligned_cluster_termini_zones_byte_len, aligned_member_u8_col_byte_len,
+        aligned_zone_mw_byte_len, soa_biophys_zones_offset, soa_cluster_termini_zones_offset,
+        soa_intact_c_term_bits_offset, soa_intact_n_term_bits_offset,
     };
 
     let hdr_len = core::mem::size_of::<RawSoaBiophysHeader>();
@@ -252,7 +253,7 @@ fn build_test_soa_zone_buffer(
         intact_n_term_bits_offset: n_bits_off as u64,
         intact_c_term_bits_offset: c_bits_off as u64,
         cluster_termini_zones_offset: cz_off as u64,
-        reserved: [0; 8],
+        biophys_algo_fingerprint: CURRENT_BIOPHYS_ALGO_FINGERPRINT,
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
 

@@ -1156,6 +1156,34 @@ pub struct RawBiophysColumnDesc {
 const _: () = assert!(core::mem::size_of::<RawBiophysColumnDesc>() == 16);
 const _: () = assert!(core::mem::align_of::<RawBiophysColumnDesc>() == 8);
 
+/// Deterministic compile-time 64-bit FNV-1a hash helper for Section 6 predictor provenance stamping.
+const fn fnv1a_64_const(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
+/// Canonical version-descriptor string enumerating all active Section 6 (`SoaBiophysIndex`)
+/// biophysical predictor algorithms and overflow schema (`INV-SECTION6-BIOPHYS-PROVENANCE-1`).
+///
+/// Any algorithmic change to Hessa TM, Lupas MTIDK coiled-coil, SEG IDR, von Heijne SP,
+/// Kyte-Doolittle hydropathy, Bjellqvist pI, or `PVOVF1` MUST bump the corresponding version token
+/// so [`CURRENT_BIOPHYS_ALGO_FINGERPRINT`] invalidates stale on-disk `.pvault` / `.p3d.p1d` files.
+pub const CURRENT_BIOPHYS_ALGO_SPEC: &str = "Hessa2007-v1|LupasMTIDK-DualWin-v2|SegIdr-v1|VonHeijneSP-v2|KyteDoolittle-v1|BjellqvistPi-v1|Pvovf1-v1";
+
+/// Deterministic non-zero 64-bit FNV-1a provenance fingerprint stamped into
+/// [`RawSoaBiophysHeader::biophys_algo_fingerprint`] and verified fail-closed on vault open
+/// (`INV-SECTION6-BIOPHYS-PROVENANCE-1`).
+pub const CURRENT_BIOPHYS_ALGO_FINGERPRINT: u64 =
+    fnv1a_64_const(CURRENT_BIOPHYS_ALGO_SPEC.as_bytes());
+
+const _: () = assert!(CURRENT_BIOPHYS_ALGO_FINGERPRINT != 0);
+
 /// 320-byte (`5 CPU cache lines`) header at the start of `SectionKind::BiophysIndex` in `PVAULT31` (`PVSOA21`).
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1171,7 +1199,9 @@ pub struct RawSoaBiophysHeader {
     pub intact_c_term_bits_offset: u64,
     /// 64-byte-aligned byte offset to `cluster_termini_zones: [u8; align64(num_multi_clusters)]`.
     pub cluster_termini_zones_offset: u64,
-    pub reserved: [u8; 8],
+    /// Deterministic non-zero 64-bit algorithm provenance fingerprint ([`CURRENT_BIOPHYS_ALGO_FINGERPRINT`]);
+    /// `0` denotes a legacy unstamped Section 6 rejected fail-closed under `BiophysSchemaPolicy::Strict`.
+    pub biophys_algo_fingerprint: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<RawSoaBiophysHeader>() == 320);

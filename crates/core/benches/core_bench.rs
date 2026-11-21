@@ -26,9 +26,10 @@ use pvault_core::simd::{
     first_mismatch_offset, max_u16_64, minmax_raw_seq_biophys,
 };
 use pvault_core::types::{
-    BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, EntropyBin, PVSOA_BIOPHYS_MAGIC,
-    RawBiophysColumnDesc, RawSeqBiophys, RawSoaBiophysHeader, Residue, SequenceDelta, State3Di,
-    ZoneMatch, aligned_member_u8_col_byte_len, aligned_zone_mw_byte_len, soa_biophys_zones_offset,
+    BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, CURRENT_BIOPHYS_ALGO_FINGERPRINT, EntropyBin,
+    PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc, RawSeqBiophys, RawSoaBiophysHeader, Residue,
+    SequenceDelta, State3Di, ZoneMatch, aligned_member_u8_col_byte_len, aligned_zone_mw_byte_len,
+    soa_biophys_zones_offset,
 };
 use std::hint::black_box;
 use std::sync::OnceLock;
@@ -666,7 +667,7 @@ fn build_synthetic_zone_soa_buf(
         intact_n_term_bits_offset: n_bits_offset as u64,
         intact_c_term_bits_offset: c_bits_offset as u64,
         cluster_termini_zones_offset: cz_offset as u64,
-        reserved: [0; 8],
+        biophys_algo_fingerprint: CURRENT_BIOPHYS_ALGO_FINGERPRINT,
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
 

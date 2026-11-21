@@ -18,20 +18,21 @@ use pvault_core::column_stats::{
 };
 use pvault_core::types::{
     BIOPHYS_OVERFLOW_TABLE_COUNT, BIOPHYS_SOA_COLUMN_COUNT, BIOPHYS_ZONE_U8_COLUMN_COUNT,
-    CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterBiophysZone, ClusterDeltaOffset,
-    DELTA_CHECKPOINT_STRIDE, LARGE_MEMBER_DELTA_ESCAPE_SENTINEL, PVOVF_BIOPHYS_MAGIC,
-    PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc, RawBiophysOverflowHeader, RawClusterDecodeMeta,
-    RawClusterMeta, RawSeqBiophys, RawSeqEntry, RawSoaBiophysHeader, RawVaultColumnStats,
-    SEQ_CHECKPOINT_STRIDE, SequenceTermini, aligned_cluster_centroid_lens_byte_len,
-    aligned_cluster_decode_meta_byte_len, aligned_cluster_delta_checkpoints_byte_len,
-    aligned_cluster_seq_offsets_byte_len, aligned_cluster_termini_zones_byte_len,
-    aligned_large_delta_escape_table_byte_len, aligned_member_delta_lens_byte_len,
-    aligned_member_u8_col_byte_len, aligned_overflow_array_byte_len,
-    aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, aligned_soa_bitplane_byte_len,
-    aligned_soa_column_byte_len, aligned_zone_mw_byte_len, expected_biophys_overflow_byte_len,
-    expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len_with_escapes,
-    expected_soa_biophys_index_byte_len, member_termini_zone_bits, soa_biophys_zones_offset,
-    soa_cluster_termini_zones_offset, soa_intact_c_term_bits_offset, soa_intact_n_term_bits_offset,
+    CANONICAL_SEQ_CHECKPOINT_STRIDE, CURRENT_BIOPHYS_ALGO_FINGERPRINT, ClusterBiophysZone,
+    ClusterDeltaOffset, DELTA_CHECKPOINT_STRIDE, LARGE_MEMBER_DELTA_ESCAPE_SENTINEL,
+    PVOVF_BIOPHYS_MAGIC, PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc, RawBiophysOverflowHeader,
+    RawClusterDecodeMeta, RawClusterMeta, RawSeqBiophys, RawSeqEntry, RawSoaBiophysHeader,
+    RawVaultColumnStats, SEQ_CHECKPOINT_STRIDE, SequenceTermini,
+    aligned_cluster_centroid_lens_byte_len, aligned_cluster_decode_meta_byte_len,
+    aligned_cluster_delta_checkpoints_byte_len, aligned_cluster_seq_offsets_byte_len,
+    aligned_cluster_termini_zones_byte_len, aligned_large_delta_escape_table_byte_len,
+    aligned_member_delta_lens_byte_len, aligned_member_u8_col_byte_len,
+    aligned_overflow_array_byte_len, aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len,
+    aligned_soa_bitplane_byte_len, aligned_soa_column_byte_len, aligned_zone_mw_byte_len,
+    expected_biophys_overflow_byte_len, expected_cluster_dir_byte_len,
+    expected_seq_dir_v2_byte_len_with_escapes, expected_soa_biophys_index_byte_len,
+    member_termini_zone_bits, soa_biophys_zones_offset, soa_cluster_termini_zones_offset,
+    soa_intact_c_term_bits_offset, soa_intact_n_term_bits_offset,
 };
 use std::io::Write;
 use std::path::Path;
@@ -1554,7 +1555,7 @@ impl BiophysIndexSink {
             intact_n_term_bits_offset,
             intact_c_term_bits_offset,
             cluster_termini_zones_offset,
-            reserved: [0; 8],
+            biophys_algo_fingerprint: CURRENT_BIOPHYS_ALGO_FINGERPRINT,
         }
     }
 
