@@ -45,6 +45,7 @@ const MAX_MSA_ISLAND_ENTROPY_BITS: f32 = 1.20;
 pub(super) struct FourLayerCropOutcome {
     pub(super) crop: SolubleCoreCropDto,
     pub(super) abstention_reason: Option<Cow<'static, str>>,
+    pub(super) fold_authority: Option<GlobularFoldAuthority>,
 }
 
 pub(super) struct FourLayerCropInput<'a> {
@@ -189,7 +190,7 @@ impl TerminusCropRejection {
 /// Flory scaling (`R_g / N^(1/3)`) + non-local tertiary contact density (`|i - j| >= 12`, `< 8.0 Å`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum GlobularFoldAuthority {
+pub(crate) enum GlobularFoldAuthority {
     GlobularCompact = 1,
     NonGlobularExtended = 2,
 }
@@ -404,10 +405,62 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         let _ = apply_confirmed_3d_idr_spans(&mut crop, cm);
     }
 
+    let fold_authority = prepared.as_ref().map(|(ctx, _)| ctx.fold_authority);
     FourLayerCropOutcome {
         crop,
         abstention_reason,
+        fold_authority,
     }
+}
+
+/// Evaluates whether a Type-I single-pass receptor's post-TM1 intracellular segment
+/// `[intra_start_1based..=seq_len]` contains a 3D-structured folded core (`>= 40 aa`,
+/// `INV-D2-TYPE1-CROP-ORIENTATION-9`).
+///
+/// Returns:
+/// - `Some(true)` when annotated 3D quality (`PredictedPlddt` / `ExperimentalHalfBFactor`) covers
+///   `>= 50%` of the intracellular segment and `>= 40 aa` are 3D-structured (e.g., EGFR kinase).
+/// - `Some(false)` when annotated 3D quality covers `>= 50%` and `< 40 aa` are 3D-structured
+///   (e.g., `DAG1_HUMAN` `775..=895` at `pLDDT = 35`), signaling fallback to the largest soluble core.
+/// - `None` when annotated 3D coverage over the intracellular segment is absent or `< 50%`
+///   (delegating to the 1D `>= 40 aa` non-IDR floor).
+pub(super) fn has_folded_3d_intracellular_core(
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    seq_len: usize,
+    intra_start_1based: u16,
+    anchors: &[ProtectedCoreAnchor],
+) -> Option<bool> {
+    const MIN_FOLDED_INTRACELLULAR_AA: usize = 40;
+    let quality = p3d_ctx.quality_track();
+    if matches!(quality, PerResidue3dQuality::Unannotated) {
+        return None;
+    }
+    let intra_s0 = usize::from(intra_start_1based.saturating_sub(1)).min(seq_len);
+    let intra_len = seq_len.saturating_sub(intra_s0);
+    if intra_len < MIN_FOLDED_INTRACELLULAR_AA {
+        return Some(false);
+    }
+    let mapped_annotated = (intra_s0..seq_len)
+        .filter(|&q0| {
+            proj.construct_to_atom
+                .get(q0)
+                .copied()
+                .flatten()
+                .is_some_and(|a_idx| a_idx < p3d_ctx.atoms0.len())
+        })
+        .count();
+    if mapped_annotated.saturating_mul(2) < intra_len {
+        return None;
+    }
+    let disorder_ctx = Prepared3dDisorderContext::build(p3d_ctx);
+    let is_3d_structured =
+        build_3d_structured_mask_with_ctx(seq_len, p3d_ctx, proj, &disorder_ctx, anchors, None);
+    let structured_count = is_3d_structured[intra_s0..seq_len]
+        .iter()
+        .filter(|&&s| s)
+        .count();
+    Some(structured_count >= MIN_FOLDED_INTRACELLULAR_AA)
 }
 
 fn evaluate_4layer_3d_crop_with_template(

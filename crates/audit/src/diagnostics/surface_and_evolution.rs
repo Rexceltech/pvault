@@ -175,8 +175,10 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
         .iter()
         .any(|cf| is_o2_labile_fes_hint(&cf.label));
     let total_ss = usize::from(surf.disulfide_pairs_total_count).max(surf.disulfide_pairs.len());
-    let disulfide_cytosolic_warn =
-        total_ss > 0 && intent == ConstructCompartmentIntent::Cytosolic && !has_fes;
+    let disulfide_cytosolic_warn = total_ss > 0
+        && intent == ConstructCompartmentIntent::Cytosolic
+        && !has_fes
+        && !has_soft_thiolate_metal_cage(chain, surf);
     if disulfide_cytosolic_warn {
         let span = surf.disulfide_pairs.first().and_then(|first_pair| {
             let pair_lo = first_pair.res_i_1based.min(first_pair.res_j_1based);
@@ -217,6 +219,23 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
         );
     }
     cys_diag || disulfide_cytosolic_warn
+}
+
+/// Exempts soft $d^{10}$ `Zn`/`Cd`/`Cu`-thiolate cages from oxidizing `SHuffle`/`Origami`
+/// recommendations (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`).
+fn has_soft_thiolate_metal_cage(chain: &ChainViabilityDto, surf: &ChainSurfaceAuditDto) -> bool {
+    if surf.metal_coordinated_cysteines_count >= 3 {
+        return true;
+    }
+    surf.metal_coordinated_cysteines_count >= 2
+        && chain.cofactors.iter().any(|cf| {
+            let l = cf.label.to_ascii_lowercase();
+            l.contains("zn")
+                || l.contains("zinc")
+                || l.contains("cd")
+                || l.contains("cadmium")
+                || l.contains("cu")
+        })
 }
 
 fn append_chain_3d_surface_diagnostics(
@@ -299,6 +318,7 @@ pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
     pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) clade_conservation_status: crate::chain_eval::CladeConservationStatus,
     pub(super) pross_abstention: Option<crate::surface_and_rescue::ProssRescueAbstention>,
+    pub(super) serp_abstention: Option<crate::surface_and_rescue::SerpRescueAbstention>,
     pub(super) fitness_abstained_pct_id: Option<f32>,
     pub(super) fitness_abstained_centroid: Option<&'a str>,
     pub(super) fitness_abstained_shallow_neff: Option<f32>,
@@ -371,7 +391,14 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         append_clade_conservation_status_diagnostic(chain, ctx.clade_conservation_status, out);
     }
     append_epistasis_fitness_abstained_diagnostic(chain, ctx, out);
-    append_pross_rescue_skipped_diagnostic(chain, ctx.include_rescue, ctx.pross_abstention, out);
+    append_pross_rescue_skipped_diagnostic(
+        chain,
+        ctx.include_rescue,
+        ctx.pross_abstention,
+        ctx.serp_abstention,
+        out,
+    );
+    append_serp_rescue_skipped_diagnostic(chain, ctx.include_rescue, ctx.serp_abstention, out);
     append_backup_ortholog_diagnostic(chain, ctx.ortholog_ctx, out);
 }
 
@@ -486,10 +513,16 @@ fn append_pross_rescue_skipped_diagnostic(
     chain: &ChainViabilityDto,
     include_rescue: bool,
     pross_abstention: Option<crate::surface_and_rescue::ProssRescueAbstention>,
+    serp_abstention: Option<crate::surface_and_rescue::SerpRescueAbstention>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     use crate::surface_and_rescue::{PROSS_MIN_NEFF, ProssRescueAbstention};
 
+    let serp_suffix = if serp_abstention.is_some() {
+        ""
+    } else {
+        " (3D SERp patch screening preserved)"
+    };
     let msg = if !include_rescue {
         Some(
             "Mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
@@ -506,10 +539,13 @@ fn append_pross_rescue_skipped_diagnostic(
                 clade_neff,
                 sampled_rows,
             }) => Some(format!(
-                "3D PROSS surface solubilization skipped: primary clade evolutionary depth is too shallow (Neff = {clade_neff:.1} < {PROSS_MIN_NEFF:.1}, {sampled_rows} sampled row(s)); retry against a deeper vault such as 'uniref30_2601' (3D SERp patch screening preserved)."
+                "3D PROSS surface solubilization skipped: primary clade evolutionary depth is too shallow (Neff = {clade_neff:.1} < {PROSS_MIN_NEFF:.1}, {sampled_rows} sampled row(s)); retry against a deeper vault such as 'uniref30_2601'{serp_suffix}."
             )),
             Some(ProssRescueAbstention::OrphanNoCluster) => Some(format!(
-                "3D PROSS surface solubilization skipped: orphan construct has no homologous cluster (Neff = 1.0 < {PROSS_MIN_NEFF:.1}); retry against a deeper vault such as 'uniref30_2601' (3D SERp patch screening preserved)."
+                "3D PROSS surface solubilization skipped: orphan construct has no homologous cluster (Neff = 1.0 < {PROSS_MIN_NEFF:.1}); retry against a deeper vault such as 'uniref30_2601'{serp_suffix}."
+            )),
+            Some(ProssRescueAbstention::ColloidalChargeBlocked) => Some(format!(
+                "3D PROSS surface solubilization skipped: all candidate mutations moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone (|7.40 - pI| <= 0.50 or |Z| < 1.50){serp_suffix}."
             )),
             None => None,
         }
@@ -526,6 +562,38 @@ fn append_pross_rescue_skipped_diagnostic(
     }
 }
 
+fn append_serp_rescue_skipped_diagnostic(
+    chain: &ChainViabilityDto,
+    include_rescue: bool,
+    serp_abstention: Option<crate::surface_and_rescue::SerpRescueAbstention>,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    use crate::surface_and_rescue::SerpRescueAbstention;
+
+    if !include_rescue || chain.surface_audit.is_none() {
+        return;
+    }
+    let Some(reason) = serp_abstention else {
+        return;
+    };
+    let message = match reason {
+        SerpRescueAbstention::NonGlobularFold => {
+            "3D SERp crystallization patch screening skipped: 3D fold authority classified this chain as non-globular / intrinsically disordered (Goldschmidt et al., 2007 applicability domain requires a compact globular fold with patch pLDDT >= 70).".to_owned()
+        }
+        SerpRescueAbstention::MembraneIntent => {
+            "3D SERp crystallization patch screening skipped under Membrane expression intent (Derewenda SERp targets soluble globular crystal-contact loops).".to_owned()
+        }
+    };
+    out.push(ConstructDiagnosticItemDto::for_chain(
+        chain,
+        ConstructDiagnosticSeverity::Skipped,
+        ConstructDiagnosticCategory::EvolutionaryEpistasis,
+        None,
+        "SERP_RESCUE_SKIPPED",
+        message,
+    ));
+}
+
 fn append_backup_ortholog_diagnostic(
     chain: &ChainViabilityDto,
     ortholog_ctx: OrthologComplexContext,
@@ -538,10 +606,16 @@ fn append_backup_ortholog_diagnostic(
         .pct_id_to_query
         .map_or_else(String::new, |qid| format!(", {qid}% query id"));
     let count = chain.backup_orthologs.len();
-    let (message, remediation) = match ortholog_ctx {
-        OrthologComplexContext::MonomerOrHomomer => (
+    // INV-D2-OUTER-MEMBRANE-BETA-BARREL-10: suppress misleading "soluble 0-TM" phrasing for
+    // outer-membrane beta-barrel proteins (e.g., E. coli OmpA) whose 0 alpha-TM helices reflect
+    // transmembrane beta-barrel architecture rather than cytosolic solubility.
+    let is_outer_membrane = chain.compartment_hints.iter().any(|h| {
+        h.eq_ignore_ascii_case("outer_membrane") || h.eq_ignore_ascii_case("cell_outer_membrane")
+    });
+    let (message, remediation) = if is_outer_membrane {
+        (
             format!(
-                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys).",
+                "{count} 0-TM-helix backup ortholog(s) available in outer-membrane β-barrel cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys); outer-membrane β-barrels require detergent/refolding rather than soluble cytosolic expression.",
                 top_orth.accession,
                 top_orth.taxon_label,
                 top_orth.seq_len,
@@ -549,42 +623,59 @@ fn append_backup_ortholog_diagnostic(
                 top_orth.cys_count,
             ),
             format!(
-                "Swap construct to soluble ortholog {} if wild-type expression fails.",
+                "Screen outer-membrane β-barrel ortholog {} in detergent/liposome refolding or native outer-membrane expression if wild-type yield is low.",
                 top_orth.accession
             ),
-        ),
-        OrthologComplexContext::Heteromer {
-            top_in_paired_species: true,
-        } => (
-            format!(
-                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], co-evolving paired-species taxon, {} aa{id_clause}, GRAVY {:+.2}, {} Cys); verify heteromer interface compatibility before single-subunit swap.",
-                top_orth.accession,
-                top_orth.taxon_label,
-                top_orth.seq_len,
-                top_orth.gravy,
-                top_orth.cys_count,
+        )
+    } else {
+        match ortholog_ctx {
+            OrthologComplexContext::MonomerOrHomomer => (
+                format!(
+                    "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys).",
+                    top_orth.accession,
+                    top_orth.taxon_label,
+                    top_orth.seq_len,
+                    top_orth.gravy,
+                    top_orth.cys_count,
+                ),
+                format!(
+                    "Swap construct to soluble ortholog {} if wild-type expression fails.",
+                    top_orth.accession
+                ),
             ),
-            format!(
-                "Ortholog {} shares a co-evolving paired-species taxon with this complex, but swapping a single heteromer subunit can still disrupt binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
-                top_orth.accession
+            OrthologComplexContext::Heteromer {
+                top_in_paired_species: true,
+            } => (
+                format!(
+                    "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], co-evolving paired-species taxon, {} aa{id_clause}, GRAVY {:+.2}, {} Cys); verify heteromer interface compatibility before single-subunit swap.",
+                    top_orth.accession,
+                    top_orth.taxon_label,
+                    top_orth.seq_len,
+                    top_orth.gravy,
+                    top_orth.cys_count,
+                ),
+                format!(
+                    "Ortholog {} shares a co-evolving paired-species taxon with this complex, but swapping a single heteromer subunit can still disrupt binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
+                    top_orth.accession
+                ),
             ),
-        ),
-        OrthologComplexContext::Heteromer {
-            top_in_paired_species: false,
-        } => (
-            format!(
-                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys); heteromer subunit swap carries interface-compatibility risk.",
-                top_orth.accession,
-                top_orth.taxon_label,
-                top_orth.seq_len,
-                top_orth.gravy,
-                top_orth.cys_count,
+            OrthologComplexContext::Heteromer {
+                top_in_paired_species: false,
+            } => (
+                format!(
+                    "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys); heteromer subunit swap carries interface-compatibility risk.",
+                    top_orth.accession,
+                    top_orth.taxon_label,
+                    top_orth.seq_len,
+                    top_orth.gravy,
+                    top_orth.cys_count,
+                ),
+                format!(
+                    "Exercise heteromer interface caution before swapping a single subunit to {}: cross-species substitution can disrupt heteromer binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
+                    top_orth.accession
+                ),
             ),
-            format!(
-                "Exercise heteromer interface caution before swapping a single subunit to {}: cross-species substitution can disrupt heteromer binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
-                top_orth.accession
-            ),
-        ),
+        }
     };
     out.push(
         ConstructDiagnosticItemDto::for_chain(

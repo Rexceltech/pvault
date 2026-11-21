@@ -403,7 +403,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if args.clade_profile.neff > 1.5 {
             state
                 .acc_fitness
-                .push(&args.hoisted.evaluate_construct_residues(win_slice));
+                .push(&args.hoisted.evaluate_construct_residues_glocal(win_slice));
         }
         state.any_evaluated = true;
 
@@ -652,7 +652,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } else if clade_profile.neff <= 1.5 {
             (None, None, None, Some(clade_profile.neff))
         } else {
-            let mut fit = hoisted.evaluate_construct_residues(&chain.residues);
+            let mut fit = hoisted.evaluate_construct_residues_glocal(&chain.residues);
             fit.reference_accession = centroid_acc;
             fit.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
             if !has_explicit_reference_parent {

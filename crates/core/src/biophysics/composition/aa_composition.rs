@@ -71,6 +71,20 @@ impl AaComposition {
         }
     }
 
+    /// Returns a new [`AaComposition`] with a single canonical substitution `wt -> target` applied
+    /// in $O(1)$ stack arithmetic (`INV-D2-PROSS-COLLOIDAL-GUARD-6`).
+    #[inline]
+    #[must_use]
+    pub const fn with_substitution(mut self, wt: Residue, target: Residue) -> Self {
+        let wt_idx = wt.as_usize();
+        let tgt_idx = target.as_usize();
+        if wt_idx < 20 && tgt_idx < 20 && wt_idx != tgt_idx && self.counts[wt_idx] > 0 {
+            self.counts[wt_idx] -= 1;
+            self.counts[tgt_idx] = self.counts[tgt_idx].saturating_add(1);
+        }
+        self
+    }
+
     #[inline]
     fn from_bins(bins: &[u16; 32]) -> Self {
         let mut counts = [0u16; 20];

@@ -370,7 +370,6 @@ fn append_pross_variants(
     }
 
     if pross_mutations.len() >= 4 {
-        let agg_slice = &pross_mutations[..pross_mutations.len().min(8)];
         let mut span = ctx.full_span;
         let mut agg_termini = ctx.raw_termini;
         let mut used_crop_span = false;
@@ -393,6 +392,31 @@ fn append_pross_variants(
                 .map_or(agg_termini, |s| s.termini());
             }
         }
+        // INV-D2-PROSS-COLLOIDAL-GUARD-6: when `pross_aggressive` uses a cropped span, re-verify
+        // cumulative Bjellqvist colloidal charge/pI safety directly on the cropped wild-type slice
+        // with `cropped_non_titratable_cys_masked` so removing a charged tail never introduces a
+        // cropped-slice precipitation regression.
+        let filtered_cropped_agg;
+        let agg_slice: &[pvault_3d::ProssRescueMutationDto] = if used_crop_span {
+            let s0 = usize::from(span.start_1based() - 1).min(ctx.raw_residues.len());
+            let e0 = usize::from(span.end_1based())
+                .min(ctx.raw_residues.len())
+                .max(s0);
+            let in_span: Vec<pvault_3d::ProssRescueMutationDto> = pross_mutations
+                .iter()
+                .filter(|m| span.contains(m.position_1based))
+                .copied()
+                .collect();
+            filtered_cropped_agg = crate::surface_and_rescue::filter_pross_proposals_colloidal_safe(
+                &ctx.raw_residues[s0..e0],
+                ctx.cropped_non_titratable_cys_masked,
+                &in_span,
+                8,
+            );
+            &filtered_cropped_agg
+        } else {
+            &pross_mutations[..pross_mutations.len().min(8)]
+        };
         let (agg_seq, agg_muts, agg_dsap) =
             apply_pross_mutations_in_span(ctx.raw_residues, agg_slice, span);
         if !agg_muts.is_empty() {

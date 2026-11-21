@@ -372,11 +372,12 @@ fn test_nerf_orientation_gated_disulfide_vs_diverging_strands_cxxc_and_tm_mask()
     let mut atoms = synthesize_ideal_backbone(&seq, &angles);
 
     // Case 1: Convergent NeRF-reconstructed disulfide at |i - j| = 7 (idx 1 & 8),
-    // d(CA) = 5.60 A, d(CB) = 5.19 A (< d(CA) + 0.30 A), with C_alpha->C_beta vectors pointing toward each other
+    // d(CA) = 5.60 A, d(CB) = 4.40 A (<= 4.50 A tight Wave D2 cutoff), with C_alpha->C_beta
+    // vectors pointing toward each other.
     atoms[1].ca = [0.0, 0.0, 0.0];
-    atoms[1].cb = [0.205, 1.50, 0.0];
+    atoms[1].cb = [0.60, 1.38, 0.0];
     atoms[8].ca = [5.60, 0.0, 0.0];
-    atoms[8].cb = [5.395, 1.50, 0.0];
+    atoms[8].cb = [5.00, 1.38, 0.0];
 
     // Case 2: CXXC metal motif (|11 - 14| = 3) with d(CB) = 4.45 A (> 4.20 A short-sep cutoff) must NOT pair
     atoms[11].ca = [20.0, 0.0, 0.0];
@@ -521,7 +522,7 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     assert_eq!(crate::hse::SURFACE_LIABILITY_HSE_UP_MAX, 12);
     assert!((crate::hse::SAP_8A_PATCH_THRESHOLD - 0.85).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CB_CUTOFF_A - 4.50).abs() < 1e-6);
-    assert!((crate::hse::DISULFIDE_CB_NERF_MAX_A - 5.30).abs() < 1e-6);
+    assert!((crate::hse::DISULFIDE_CB_NERF_MAX_A - 4.50).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CB_SHORT_SEP_MAX_A - 4.20).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CA_CUTOFF_A - 6.50).abs() < 1e-6);
 
@@ -1399,4 +1400,98 @@ fn test_surface_sap_profile_matches_spatial_conservation_hse_and_sap_parity() {
         let rounded_sap = (prof.sap_scores[i] * 1000.0).round() / 1000.0;
         assert!((rounded_sap - h.sap_8a).abs() < 1e-4);
     }
+}
+
+#[test]
+fn test_wave_d2_tight_backbone_disulfide_cutoff_and_serp_plddt_and_adjacency_guards() {
+    // 1. INV-D2-DISULFIDE-METAL-PRECEDENCE-1: backbone-only d(CB) = 5.19 A (> 4.50 A) is rejected
+    let mut seq = vec![Residue::A; 16];
+    seq[1] = Residue::C;
+    seq[8] = Residue::C;
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    atoms[1].ca = [0.0, 0.0, 0.0];
+    atoms[1].cb = [0.205, 1.50, 0.0];
+    atoms[8].ca = [5.60, 0.0, 0.0];
+    atoms[8].cb = [5.395, 1.50, 0.0];
+    let (_, summary_wide) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        ..HseSapInput::new(&atoms)
+    });
+    assert!(
+        summary_wide.disulfide_pairs.is_empty(),
+        "Backbone-only d(CB) = 5.19 A (> 4.50 A) must be rejected without exact chi1 SG-SG"
+    );
+
+    // 2. INV-D2-SERP-FOLDEDNESS-5: SERp requires pLDDT >= 70 and rejects +-1 disulfide/protected adjacency
+    let serp_seq: Vec<Residue> = b"AAAAAKCKAAAAAAAA"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let mut serp_atoms = synthesize_ideal_backbone(
+        &serp_seq,
+        &vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); serp_seq.len()],
+    );
+    for (i, a) in serp_atoms.iter_mut().enumerate() {
+        #[expect(clippy::cast_precision_loss, reason = "i < 16 fits exactly in f32")]
+        let x = (i as f32) * 3.8;
+        a.ca = [x, 0.0, 0.0];
+        a.cb = [x, 1.5, 0.0];
+    }
+    let (hotspots, _) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&serp_seq),
+        ..HseSapInput::new(&serp_atoms)
+    });
+    let priors: Vec<ResidueEvolutionaryPrior> = serp_seq
+        .iter()
+        .enumerate()
+        .map(|(i, &wt)| ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
+            wt_residue: wt,
+            aa_log2_odds: [0.5; 20],
+            aa_freq_pct: [12; 20],
+            shannon_entropy_bits: 1.85,
+            occupancy: 0.90,
+            is_protected_site: false,
+            has_msa_coverage: true,
+        })
+        .collect();
+    let low_plddt = vec![65u8; serp_seq.len()];
+    let high_plddt = vec![85u8; serp_seq.len()];
+
+    let patches_low = detect_serp_crystallization_patches(
+        &serp_atoms,
+        &hotspots,
+        &priors,
+        PerResidue3dQuality::PredictedPlddt(&low_plddt),
+    );
+    assert!(
+        patches_low.is_empty(),
+        "AFDB SERp candidate with pLDDT = 65 (< 70) must be rejected"
+    );
+
+    let patches_high = detect_serp_crystallization_patches(
+        &serp_atoms,
+        &hotspots,
+        &priors,
+        PerResidue3dQuality::PredictedPlddt(&high_plddt),
+    );
+    assert!(
+        !patches_high.is_empty(),
+        "Surface KCK patch with pLDDT = 85 must be detected when unbridged"
+    );
+
+    // Mark central Cys (idx 6, Fab-hinge `KSCDK`-style) as DisulfideBridged -> +-1 guard blocks all KCK windows
+    let mut hotspots_adj = hotspots;
+    hotspots_adj[6].cys_redox_state = Some(CysRedoxState::DisulfideBridged);
+    let patches_adj = detect_serp_crystallization_patches(
+        &serp_atoms,
+        &hotspots_adj,
+        &priors,
+        PerResidue3dQuality::PredictedPlddt(&high_plddt),
+    );
+    assert!(
+        patches_adj.is_empty(),
+        "SERp window overlapping or immediately adjacent (+-1) to a disulfide bond must be rejected: {patches_adj:?}"
+    );
 }

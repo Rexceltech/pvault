@@ -36,8 +36,9 @@ pub use self::dto::{
     MSA_METAL_CONSERVATION_MIN_COL_OCC, MSA_METAL_CONSERVATION_MIN_FREQ,
     MSA_METAL_CONSERVATION_MIN_NEFF, MsaMetalLigandConservation, PerResidue3dQuality,
     ProssRescueMutationDto, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
-    SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto,
-    SpatialConservationSummaryDto, SpatialConservationTier, compute_experimental_bfactor_z_scores,
+    SAP_8A_PATCH_THRESHOLD, SERP_MAX_EXP_BFACTOR_Z, SERP_MAX_EXP_HALF_BFACTOR, SERP_MIN_PLDDT,
+    SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto, SpatialConservationSummaryDto,
+    SpatialConservationTier, compute_experimental_bfactor_z_scores,
 };
 pub use self::exposure::{
     compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,
@@ -56,7 +57,7 @@ pub use self::holo_metal::{
 };
 pub use self::rescue::{
     detect_serp_crystallization_patches, detect_serp_crystallization_patches_with_gaps,
-    propose_pross_surface_rescue,
+    propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
 };
 pub use self::sap_electrostatics::{
     SurfaceSapProfile, compute_surface_sap_profile, mark_interchain_3d_interface_pair,

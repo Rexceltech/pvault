@@ -132,6 +132,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         post_sp_cys_count: chain.cys_count,
         clade_conservation_status,
         pross_abstention: None,
+        serp_abstention: None,
         fitness_abstained_pct_id: None,
         fitness_abstained_centroid: None,
         fitness_abstained_shallow_neff: None,
@@ -538,7 +539,12 @@ pub(super) fn scan_and_partition_chain_motifs(
         refuted_3d_metal_spans: &spine_core.refuted_3d_metal_spans,
         verified_3d_hx3h_spans: &spine_core.verified_3d_hx3h_spans,
         metal_coordinated_residues: &[],
+        disulfide_bonded_residues: &[],
+        has_full_cov_exp_pdb: false,
+        verified_3d_cofactors: &[],
         pdom_sea_spans: &[],
+        pdom_cofactors: &[],
+        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
     };
     let mut out = super::super::chain_eval::partition_chain_motifs(&matched_motifs, &ctx);
     if let Some(p3d) = pre_resolved_3d {

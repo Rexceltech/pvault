@@ -323,6 +323,8 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
     let sheet_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&sheet_seq, &sheet_angles);
     let slice = pvault_core::types::PolypeptideSlice::full_length(&sheet_seq);
     let raw_motifs = pvault_query::prosite::scan_sequence_motifs(slice, None, false);
+    let full_span =
+        ConstructSpan1::from_raw_1based(1, u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX));
     let partitioned = partition_chain_motifs(
         &raw_motifs,
         &ContextualMotifContext {
@@ -331,14 +333,8 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             has_signal_peptide: false,
             sp_cleavage_pos: None,
             tm_helices: 0,
-            target_core_bounds: ConstructSpan1::from_raw_1based(
-                1,
-                u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX),
-            ),
-            mature_span: ConstructSpan1::from_raw_1based(
-                1,
-                u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX),
-            ),
+            target_core_bounds: full_span,
+            mature_span: full_span,
             topology_spans: &[],
             atoms0: Some(&sheet_atoms),
             gap_runs: &[],
@@ -347,11 +343,13 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
-            pdom_sea_spans: &[ConstructSpan1::from_raw_1based(
-                1,
-                u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX),
-            )
-            .expect("valid span")],
+            disulfide_bonded_residues: &[],
+            has_full_cov_exp_pdb: false,
+            verified_3d_cofactors: &[],
+            pdom_sea_spans: &[full_span.expect("valid span")],
+            pdom_cofactors: &[],
+            raw_membrane_n_term_topology:
+                pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         },
     );
     assert!(
@@ -1156,6 +1154,7 @@ fn run_audit_polish_chain_diags(
         post_sp_cys_count: chain.cys_count,
         clade_conservation_status: status,
         pross_abstention,
+        serp_abstention: None,
         fitness_abstained_pct_id: None,
         fitness_abstained_centroid: None,
         fitness_abstained_shallow_neff: None,
@@ -1224,7 +1223,7 @@ fn audit_polish_6_pross_single_source_abstention() {
     );
     let mut shallow_clade = fx.full_clade.clone();
     shallow_clade.neff = 4.96;
-    let (shallow_rescue, shallow_abst) =
+    let (shallow_rescue, shallow_abst, _) =
         crate::AuditSvc::<LocalMmapStorage>::evaluate_construct_rescue_report_with_3d_and_abstention(
             pvault_core::types::PolypeptideSlice::full_length(&fx.dag1),
             &shallow_clade,
@@ -1239,6 +1238,8 @@ fn audit_polish_6_pross_single_source_abstention() {
                 atom_topology_exclude_mask: Some(&surf_full.atom_topo_mask),
                 metal_coordinated_construct_positions: None,
                 intent: ConstructCompartmentIntent::Cytosolic,
+                fold_authority: None,
+                raw_non_titratable_cys_masked: surf_full.raw_non_titratable_cys_masked,
             },
             (8, 4),
         );

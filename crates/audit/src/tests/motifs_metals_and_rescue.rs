@@ -925,6 +925,7 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
             post_sp_cys_count: chain.cys_count,
             clade_conservation_status: crate::chain_eval::CladeConservationStatus::NoCluster,
             pross_abstention: None,
+            serp_abstention: None,
             fitness_abstained_pct_id: None,
             fitness_abstained_centroid: None,
             fitness_abstained_shallow_neff: None,
@@ -1338,7 +1339,13 @@ fn batch5b_structured_liability_motif_crop_and_protease_span() {
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
+            disulfide_bonded_residues: &[],
+            has_full_cov_exp_pdb: false,
+            verified_3d_cofactors: &[],
             pdom_sea_spans: &[cspan(1, 21)],
+            pdom_cofactors: &[],
+            raw_membrane_n_term_topology:
+                pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         },
     );
     assert!(

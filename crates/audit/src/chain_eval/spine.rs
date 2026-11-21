@@ -99,6 +99,70 @@ enum SpineReuseDecision {
     },
 }
 
+/// Applies intent-oriented Type-I (`SP + 1 TM`) soluble core cropping (`INV-D2-TYPE1-CROP-ORIENTATION-9`):
+/// `Secreted` targets the pre-TM1 ectodomain, while `Cytosolic` targets the post-TM1 intracellular
+/// domain when it contains a folded core (`>= 40 aa` 3D-structured whenever `>= 50%` quality-annotated
+/// 3D coverage exists, falling back cleanly to the largest soluble core on disordered tails such as
+/// `DAG1_HUMAN` `775..=895` at `pLDDT = 35`).
+fn apply_type1_intent_oriented_crop(
+    construct_slice: PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    spine: &PrecomputedChainSpine,
+    crop: &mut SolubleCoreCropDto,
+) {
+    let Some(tm1_span) = crop
+        .topology_spans
+        .iter()
+        .find(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .map(|s| s.span)
+    else {
+        return;
+    };
+    let use_intent_crop = match intent {
+        ConstructCompartmentIntent::Secreted => true,
+        ConstructCompartmentIntent::Cytosolic => {
+            let intra_start_1b = tm1_span.end_1based().saturating_add(1);
+            let folded_3d = spine
+                .pre_resolved_3d
+                .as_deref()
+                .zip(spine.core.projection.as_ref())
+                .and_then(|(p3d, proj)| {
+                    crate::crop_3d::has_folded_3d_intracellular_core(
+                        p3d,
+                        proj,
+                        construct_slice.len(),
+                        intra_start_1b,
+                        &spine.core.anchors,
+                    )
+                });
+            folded_3d != Some(false)
+        }
+        ConstructCompartmentIntent::Membrane => false,
+    };
+    if !use_intent_crop {
+        return;
+    }
+    *crop = compute_soluble_core_crop_with_anchors_sp_and_intent(
+        construct_slice,
+        &spine.core.anchors,
+        spine.core.sp_override,
+        intent,
+    );
+    if let (Some(p3d), Some(proj)) = (
+        spine.pre_resolved_3d.as_deref(),
+        spine.core.projection.as_ref(),
+    ) {
+        crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
+            crop,
+            construct_slice.len(),
+            p3d,
+            proj,
+            &spine.core.anchors,
+            None,
+        );
+    }
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_chain_curated_sp_context(
         self,
@@ -230,12 +294,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             } else {
                 (SignalPeptideOverride::Predicted, None)
             };
-        let mut core = PrecomputedChainSpineCore::build_with_sp(
-            chain_slice,
-            pre_resolved_3d.as_deref(),
-            sp_override,
-            curated_stored_tm,
-        );
         let holo = if execution_mode == ChainAuditExecutionMode::FullProtein {
             self.resolve_validated_chain_holo_cofactors(
                 &chain.residues,
@@ -249,17 +307,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 propagated_metal_cys_construct_indices: Vec::new(),
             }
         };
-        if !holo.propagated_metal_cys_construct_indices.is_empty()
-            && let Some(ref proj) = core.projection
-        {
-            for &q_idx in &holo.propagated_metal_cys_construct_indices {
-                if let Some(a_idx) = proj.construct_to_atom.get(q_idx).copied().flatten()
-                    && let Some(slot) = core.motif_metal_ligand_mask.get_mut(a_idx)
-                {
-                    *slot = true;
-                }
-            }
-        }
+        // INV-D2-DISULFIDE-METAL-PRECEDENCE-1: pass validated propagated holo metal-Cys indices
+        // into `PrecomputedChainSpineCore::build_with_sp_and_propagated_metal` BEFORE Step 2
+        // `sg_disulfide_cys_mask`, `anchors`, and `soluble_core_crop` execute.
+        let core = PrecomputedChainSpineCore::build_with_sp_and_propagated_metal(
+            chain_slice,
+            pre_resolved_3d.as_deref(),
+            sp_override,
+            curated_stored_tm,
+            &holo.propagated_metal_cys_construct_indices,
+        );
         let matched_motifs = scan_sequence_motifs_with_projected_3di(
             chain_slice,
             pre_resolved_3d.as_deref(),
@@ -618,6 +675,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
                 .count();
             bio.tm_helices = u8::try_from(tm_count).unwrap_or(u8::MAX);
+        }
+        if bio.has_signal_peptide && bio.tm_helices == 1 {
+            apply_type1_intent_oriented_crop(construct_slice, intent, spine, &mut crop);
         }
         if let Some(tm_span) = single_non_signal_tm_span(&crop)
             && !bio.has_signal_peptide

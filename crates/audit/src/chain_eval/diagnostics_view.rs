@@ -13,7 +13,7 @@ use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
 };
 use crate::surface_and_rescue::{
-    Chain3dSurfaceAndContacts, ProssRescueAbstention, RescueEval3dContext,
+    Chain3dSurfaceAndContacts, ProssRescueAbstention, RescueEval3dContext, SerpRescueAbstention,
     evaluate_standalone_3d_rescue_without_cluster_with_abstention,
 };
 use crate::variants::{VariantSynthesisContext, synthesize_variant_panel_with_context};
@@ -24,8 +24,7 @@ use pvault_core::biophysics::{
     SignalPeptideProvenance, SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanDto,
     TopologySpanKind, evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys,
     evaluate_isoelectric_buffer_audit_with_masked_cys,
-    evaluate_target_core_boundary_caps_with_reference_and_sp, predict_membrane_n_term_topology,
-    protein_sol_scaled_solubility,
+    evaluate_target_core_boundary_caps_with_reference_and_sp, protein_sol_scaled_solubility,
 };
 use pvault_core::epistasis::HoistedClusterEpistasisTable;
 use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
@@ -43,6 +42,7 @@ struct ChainEvoFinalizeMeta<'a> {
     aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
     clade_conservation_status: CladeConservationStatus,
     pross_abstention: Option<ProssRescueAbstention>,
+    serp_abstention: Option<SerpRescueAbstention>,
     fitness_abstained_pct_id: Option<f32>,
     fitness_abstained_centroid: Option<&'a str>,
     fitness_abstained_shallow_neff: Option<f32>,
@@ -85,6 +85,7 @@ fn compute_cytosolic_protein_sol_for_mature_slice(
 pub(super) fn assemble_and_finalize_chain_viability(
     parts: ChainViabilityBuildParts<'_>,
     nglyc_spans: &[ConstructSpan1],
+    raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> (ChainViabilityDto, Vec<ConstructDiagnosticItemDto>) {
     let input = parts.input;
     let chain = input.chain;
@@ -162,6 +163,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
             clade_conservation_status: evo_3d.clade_conservation_status,
             pross_abstention: evo_3d.pross_abstention,
+            serp_abstention: evo_3d.serp_abstention,
             fitness_abstained_pct_id: evo_3d.fitness_abstained_pct_id,
             fitness_abstained_centroid: evo_3d.fitness_abstained_centroid.as_deref(),
             fitness_abstained_shallow_neff: evo_3d.fitness_abstained_shallow_neff,
@@ -171,7 +173,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             raw_tail_buried_free_cysteines_count: evo_3d.raw_tail_buried_free_cysteines_count,
             liability_motifs: &liability_motifs_structured,
         },
-        (nglyc_spans, input.spine),
+        (nglyc_spans, input.spine, raw_membrane_n_term_topology),
     );
     (dto, diags)
 }
@@ -313,6 +315,7 @@ fn evaluate_cropped_core_buffer_audit(
 pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
     evo_3d: &mut ChainEvolutionaryAnd3dExtras,
     surf_ctx: Chain3dSurfaceAndContacts,
+    fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
     hoisted_opt: Option<&HoistedClusterEpistasisTable>,
     construct_slice: PolypeptideSlice<'_>,
     query: &ConstructAuditQuery<'_>,
@@ -326,8 +329,8 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
         .flatten();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
     let cofactor_pocket_mask = &spine.cofactor_pocket_mask;
-    let (construct_rescue, pross_abstention) = if query.include_rescue {
-        let (rep, abstention) = if let (Some(clade_profile), Some(hoisted)) =
+    let (construct_rescue, pross_abstention, serp_abstention) = if query.include_rescue {
+        let (rep, pross_abs, serp_abs) = if let (Some(clade_profile), Some(hoisted)) =
             (evo_3d.clade_profile.as_ref(), hoisted_opt)
         {
             crate::AuditSvc::<S>::evaluate_construct_rescue_report_with_3d_and_abstention(
@@ -347,6 +350,8 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                         .as_ref()
                         .map(|s| s.metal_coordinated_residues.as_slice()),
                     intent: query.intent,
+                    fold_authority,
+                    raw_non_titratable_cys_masked: surf_ctx.raw_non_titratable_cys_masked,
                 },
                 (8, 4),
             )
@@ -354,18 +359,20 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
             evaluate_standalone_3d_rescue_without_cluster_with_abstention(
                 residues,
                 query.intent,
+                fold_authority,
                 effective_3d,
                 &surf_ctx,
                 quaternary_interface_mask,
                 cofactor_pocket_mask,
             )
         };
-        (Some(rep), abstention)
+        (Some(rep), pross_abs, serp_abs)
     } else {
-        (None, None)
+        (None, None, None)
     };
     evo_3d.construct_rescue = construct_rescue;
     evo_3d.pross_abstention = pross_abstention;
+    evo_3d.serp_abstention = serp_abstention;
     evo_3d.surface_audit = surf_ctx.surface_audit;
     evo_3d.raw_non_titratable_cys_masked = surf_ctx.raw_non_titratable_cys_masked;
     evo_3d.cropped_non_titratable_cys_masked = surf_ctx.cropped_non_titratable_cys_masked;
@@ -411,7 +418,11 @@ fn attach_variants_and_finalize_diagnostics(
     raw_slice: PolypeptideSlice<'_>,
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
-    (nglyc_spans, spine): (&[ConstructSpan1], &PrecomputedChainSpine),
+    (nglyc_spans, spine, raw_membrane_n_term_topology): (
+        &[ConstructSpan1],
+        &PrecomputedChainSpine,
+        MembraneNTermTopology,
+    ),
 ) -> Vec<ConstructDiagnosticItemDto> {
     let raw_residues = raw_slice.residues();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
@@ -437,11 +448,6 @@ fn attach_variants_and_finalize_diagnostics(
             cropped_non_titratable_cys_masked: evo_meta.cropped_non_titratable_cys_masked,
         });
 
-    let raw_membrane_n_term_topology = predict_membrane_n_term_topology(
-        raw_residues,
-        &chain_dto.soluble_core_crop.topology_spans,
-        chain_dto.has_signal_peptide,
-    );
     let raw_diags = build_mature_raw_chain_diagnostics(
         chain_dto,
         raw_residues,
@@ -528,6 +534,7 @@ fn build_mature_raw_chain_diagnostics(
         post_sp_cys_count,
         clade_conservation_status: evo_meta.clade_conservation_status,
         pross_abstention: evo_meta.pross_abstention,
+        serp_abstention: evo_meta.serp_abstention,
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
         fitness_abstained_centroid: evo_meta.fitness_abstained_centroid,
         fitness_abstained_shallow_neff: evo_meta.fitness_abstained_shallow_neff,
@@ -631,6 +638,7 @@ fn build_cropped_core_chain_diagnostics(
         post_sp_cys_count: post_sp_cys,
         clade_conservation_status: evo_meta.clade_conservation_status,
         pross_abstention: evo_meta.pross_abstention,
+        serp_abstention: evo_meta.serp_abstention,
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
         fitness_abstained_centroid: evo_meta.fitness_abstained_centroid,
         fitness_abstained_shallow_neff: evo_meta.fitness_abstained_shallow_neff,

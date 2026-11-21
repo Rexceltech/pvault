@@ -21,6 +21,43 @@ use crate::types::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Minimum aligned match-column count (`>= 50 aa`) required before Durbin et al. (1998) Ch. 5
+/// glocal entry/exit (`B -> M_i`, `M_j -> E`) zero-penalty overhang transitions activate
+/// (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`). Short `< 50 aa` fragments remain strictly global so
+/// truncation decoys cannot evade affine deletion penalties.
+pub const GLOCAL_MIN_DOMAIN_LEN: u16 = 50;
+
+/// Profile-HMM alignment frame mode for terminal overhang scoring (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignmentFrameMode {
+    /// Full end-to-end global scoring: all unaligned centroid columns pay Durbin affine deletion
+    /// log-odds (used by standalone chunk-invariant `evaluate_construct_batch`).
+    #[default]
+    Global = 1,
+    /// Durbin et al. (1998) Ch. 5 glocal entry/exit transitions: external terminal overhangs
+    /// strictly outside the aligned domain envelope `[first..=last]` pay `0` penalty when
+    /// `aligned_positions >= GLOCAL_MIN_DOMAIN_LEN` (`50 aa`), while internal deletions strictly
+    /// inside `(first..last)` pay full Durbin affine deletion log-odds.
+    GlocalDomainOverhang = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<AlignmentFrameMode>>() == 1);
+
+/// Internal deletion-scoring envelope applied by `accumulate_deletion_runs`.
+#[derive(Copy, Clone, Debug)]
+enum DeletionFrameScope {
+    /// Charge full Durbin affine deletion log-odds on every unaligned centroid column.
+    Global,
+    /// Zero terminal deletion runs strictly outside the construct's own `[first..=last]` aligned
+    /// span when `aligned_positions >= GLOCAL_MIN_DOMAIN_LEN`.
+    SelfGlocal,
+    /// Zero terminal deletion runs strictly outside a fixed reference envelope `(ref_first, ref_last)`
+    /// (for audit-driven batch ranking against a known primary construct).
+    FixedReferenceEnvelope(usize, usize),
+}
+
 /// Zero-shot mutational effect classification (`1 byte`, non-zero niche).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -535,18 +572,89 @@ impl HoistedClusterEpistasisTable {
         construct_at_col
     }
 
-    /// Evaluates a single candidate construct against the hoisted table with zero `.pvpack` I/O.
+    /// Evaluates a single candidate construct against the hoisted table with zero `.pvpack` I/O
+    /// under [`AlignmentFrameMode::Global`].
     #[must_use]
     pub fn evaluate_construct_residues(
         &self,
         construct_residues: &[Residue],
     ) -> ConstructFitnessSummary {
+        self.evaluate_construct_residues_with_mode(construct_residues, AlignmentFrameMode::Global)
+    }
+
+    /// Evaluates a single candidate construct under Durbin et al. (1998) Ch. 5 glocal entry/exit
+    /// transitions ([`AlignmentFrameMode::GlocalDomainOverhang`], `INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`):
+    /// when `aligned_positions >= GLOCAL_MIN_DOMAIN_LEN` (`50 aa`), external terminal overhangs
+    /// strictly outside `[first_aligned_col..=last_aligned_col]` (e.g., an Fc domain on full-length
+    /// `IgG1` when auditing a `Fab VH` construct) incur zero terminal-gap penalty, while internal
+    /// deletions strictly inside `(first_aligned_col..last_aligned_col)` pay full Durbin affine
+    /// deletion log-odds.
+    #[must_use]
+    pub fn evaluate_construct_residues_glocal(
+        &self,
+        construct_residues: &[Residue],
+    ) -> ConstructFitnessSummary {
+        self.evaluate_construct_residues_with_mode(
+            construct_residues,
+            AlignmentFrameMode::GlocalDomainOverhang,
+        )
+    }
+
+    /// Evaluates a single candidate construct against the hoisted table under an explicit
+    /// [`AlignmentFrameMode`].
+    #[must_use]
+    pub fn evaluate_construct_residues_with_mode(
+        &self,
+        construct_residues: &[Residue],
+        mode: AlignmentFrameMode,
+    ) -> ConstructFitnessSummary {
         let c_len = self.centroid_residues.len();
         if c_len == 0 || construct_residues.is_empty() || self.dms_delta_e.len() != c_len {
             return ConstructFitnessSummary::default();
         }
-        let scan = self.scan_construct_mutations(construct_residues);
+        let scope = match mode {
+            AlignmentFrameMode::Global => DeletionFrameScope::Global,
+            AlignmentFrameMode::GlocalDomainOverhang => DeletionFrameScope::SelfGlocal,
+        };
+        let scan = self.scan_construct_mutations_with_scope(construct_residues, scope);
         self.finalize_construct_fitness_summary(&scan)
+    }
+
+    /// Computes the aligned centroid column envelope `(first_col, last_col)` of `construct_residues`
+    /// when at least [`GLOCAL_MIN_DOMAIN_LEN`] (`50`) positions align, suitable as a chunk-invariant
+    /// `reference_envelope` for [`Self::evaluate_construct_batch_with_reference_envelope`].
+    #[must_use]
+    pub fn aligned_centroid_envelope(
+        &self,
+        construct_residues: &[Residue],
+    ) -> Option<(usize, usize)> {
+        let c_len = self.centroid_residues.len();
+        if c_len == 0 || construct_residues.is_empty() {
+            return None;
+        }
+        let stripped =
+            strip_non_homologous_terminal_cassette(construct_residues, &self.centroid_residues);
+        let proj =
+            FrameProjection::<Construct, CentroidCol>::build(stripped, &self.centroid_residues);
+        if proj.is_one_to_one() {
+            let n = stripped.len().min(c_len);
+            return (n >= usize::from(GLOCAL_MIN_DOMAIN_LEN)).then_some((0, n - 1));
+        }
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        let mut aligned = 0usize;
+        for c_idx in 0..c_len {
+            if proj.project_back_raw_0based(c_idx).is_some() {
+                aligned += 1;
+                first.get_or_insert(c_idx);
+                last = Some(c_idx);
+            }
+        }
+        if aligned >= usize::from(GLOCAL_MIN_DOMAIN_LEN) {
+            first.zip(last)
+        } else {
+            None
+        }
     }
 
     /// Evaluates a construct already projected onto centroid columns (`construct_at_col.len() == centroid_len`)
@@ -765,13 +873,31 @@ impl HoistedClusterEpistasisTable {
 
     /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table in a single pass
     /// and returns a deterministic leaderboard sorted descending by `composite_score` ($\Delta E_{\text{total}}$).
+    ///
+    /// Executes in chunk-invariant [`AlignmentFrameMode::Global`] mode while stripping synthetic
+    /// terminal engineering cassettes that are non-homologous to the centroid terminus
+    /// (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`).
+    pub fn evaluate_construct_batch(
+        &self,
+        construct_seqs: &[String],
+    ) -> anyhow::Result<Vec<ConstructBatchRankEntry>> {
+        self.evaluate_construct_batch_with_reference_envelope(construct_seqs, None)
+    }
+
+    /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table using an
+    /// optional fixed primary-construct `reference_envelope = Some((first_col, last_col))`
+    /// (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`): centroid overhangs strictly outside the fixed reference
+    /// envelope pay `0` terminal penalty, while deletions overlapping `first_col..=last_col` pay full
+    /// Durbin affine deletion log-odds (preserving chunk-order invariance and `0%` truncation-decoy
+    /// inversions).
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Batch size <= 128 fits in u16"
     )]
-    pub fn evaluate_construct_batch(
+    pub fn evaluate_construct_batch_with_reference_envelope(
         &self,
         construct_seqs: &[String],
+        reference_envelope: Option<(usize, usize)>,
     ) -> anyhow::Result<Vec<ConstructBatchRankEntry>> {
         if construct_seqs.is_empty() {
             anyhow::bail!("construct_seqs must contain at least 1 candidate sequence");
@@ -783,10 +909,21 @@ impl HoistedClusterEpistasisTable {
             );
         }
 
+        let scope = match reference_envelope {
+            Some((first, last))
+                if last >= first && last - first + 1 >= usize::from(GLOCAL_MIN_DOMAIN_LEN) =>
+            {
+                DeletionFrameScope::FixedReferenceEnvelope(first, last)
+            }
+            _ => DeletionFrameScope::Global,
+        };
+
         let mut entries = Vec::with_capacity(construct_seqs.len());
         for (idx, raw_entry) in construct_seqs.iter().enumerate() {
             let (label, residues) = parse_labeled_construct_sequence(raw_entry, idx)?;
-            let scan = self.scan_construct_mutations(&residues);
+            let scored_slice =
+                strip_non_homologous_terminal_cassette(&residues, &self.centroid_residues);
+            let scan = self.scan_construct_mutations_with_scope(scored_slice, scope);
             let (delta_e_epistatic, worst_pair) =
                 self.compute_epistatic_sum_and_worst_defect(&scan.sites);
             let composite_score = scan.delta_e_indep + delta_e_epistatic;
@@ -939,6 +1076,14 @@ impl HoistedClusterEpistasisTable {
         &self,
         construct_residues: &[Residue],
     ) -> MutatedSitesScan {
+        self.scan_construct_mutations_with_scope(construct_residues, DeletionFrameScope::Global)
+    }
+
+    fn scan_construct_mutations_with_scope(
+        &self,
+        construct_residues: &[Residue],
+        scope: DeletionFrameScope,
+    ) -> MutatedSitesScan {
         let proj = FrameProjection::<Construct, CentroidCol>::build(
             construct_residues,
             &self.centroid_residues,
@@ -1024,7 +1169,11 @@ impl HoistedClusterEpistasisTable {
             let c_len = self.centroid_residues.len();
             let (construct_at_col, insertions) =
                 extract_projected_columns_and_insertions(&proj, construct_residues, c_len);
-            self.collect_mutated_sites_with_insertions(&construct_at_col, &insertions)
+            self.collect_mutated_sites_with_insertions_and_scope(
+                &construct_at_col,
+                &insertions,
+                scope,
+            )
         }
     }
 
@@ -1033,8 +1182,21 @@ impl HoistedClusterEpistasisTable {
         construct_at_col: &[Option<Residue>],
         insertions: &[IndelRunSpan],
     ) -> MutatedSitesScan {
+        self.collect_mutated_sites_with_insertions_and_scope(
+            construct_at_col,
+            insertions,
+            DeletionFrameScope::Global,
+        )
+    }
+
+    fn collect_mutated_sites_with_insertions_and_scope(
+        &self,
+        construct_at_col: &[Option<Residue>],
+        insertions: &[IndelRunSpan],
+        scope: DeletionFrameScope,
+    ) -> MutatedSitesScan {
         let mut scan = self.collect_aligned_substitutions(construct_at_col);
-        self.accumulate_deletion_runs(construct_at_col, &mut scan);
+        self.accumulate_deletion_runs(construct_at_col, scope, &mut scan);
         self.accumulate_internal_insertions(insertions, &mut scan);
         rank_and_cap_mutated_sites(&mut scan.sites);
         scan
@@ -1113,6 +1275,7 @@ impl HoistedClusterEpistasisTable {
     fn accumulate_deletion_runs(
         &self,
         construct_at_col: &[Option<Residue>],
+        scope: DeletionFrameScope,
         scan: &mut MutatedSitesScan,
     ) {
         let c_len = self
@@ -1125,6 +1288,19 @@ impl HoistedClusterEpistasisTable {
         }
         let first_aligned_col = construct_at_col[..c_len].iter().position(Option::is_some);
         let last_aligned_col = construct_at_col[..c_len].iter().rposition(Option::is_some);
+        let glocal_bounds: Option<(usize, usize)> = match scope {
+            DeletionFrameScope::Global => None,
+            DeletionFrameScope::SelfGlocal => {
+                if scan.aligned_positions >= GLOCAL_MIN_DOMAIN_LEN {
+                    first_aligned_col.zip(last_aligned_col)
+                } else {
+                    None
+                }
+            }
+            DeletionFrameScope::FixedReferenceEnvelope(ref_first, ref_last) => {
+                Some((ref_first.min(c_len - 1), ref_last.min(c_len - 1)))
+            }
+        };
 
         let mut col = 0usize;
         while col < c_len {
@@ -1137,16 +1313,25 @@ impl HoistedClusterEpistasisTable {
                 col += 1;
             }
             let run_end = col - 1;
-            let penalty = score_deletion_run(&self.col_indel_profile, run_start, run_end);
+            let (scored_start, scored_end) = match glocal_bounds {
+                Some((env_lo, env_hi)) => {
+                    if run_end < env_lo || run_start > env_hi {
+                        continue;
+                    }
+                    (run_start.max(env_lo), run_end.min(env_hi))
+                }
+                None => (run_start, run_end),
+            };
+            let penalty = score_deletion_run(&self.col_indel_profile, scored_start, scored_end);
             scan.delta_e_indep += penalty;
 
             if let Some((first, last)) = first_aligned_col.zip(last_aligned_col)
-                && run_start > first
-                && run_end < last
+                && scored_start > first
+                && scored_end < last
             {
-                let run_len = u16::try_from(run_end - run_start + 1).unwrap_or(u16::MAX);
+                let run_len = u16::try_from(scored_end - scored_start + 1).unwrap_or(u16::MAX);
                 scan.total_mutated_positions = scan.total_mutated_positions.saturating_add(run_len);
-                for del_col in run_start..=run_end {
+                for del_col in scored_start..=scored_end {
                     if self
                         .ultraconserved_flags
                         .get(del_col)
@@ -1161,8 +1346,8 @@ impl HoistedClusterEpistasisTable {
 
             let candidate = ProjectedIndelDefect {
                 kind: IndelDefectKind::Deletion {
-                    start_col_1based: u16::try_from(run_start + 1).unwrap_or(u16::MAX),
-                    end_col_1based: u16::try_from(run_end + 1).unwrap_or(u16::MAX),
+                    start_col_1based: u16::try_from(scored_start + 1).unwrap_or(u16::MAX),
+                    end_col_1based: u16::try_from(scored_end + 1).unwrap_or(u16::MAX),
                 },
                 penalty_bits: penalty,
             };
@@ -1898,5 +2083,198 @@ fn rank_and_cap_mutated_sites(sites: &mut Vec<ProjectedMutatedSite>) {
         });
         sites.truncate(MAX_CONSTRUCT_MUTATED_SITES);
         sites.sort_by_key(|s| s.col_idx);
+    }
+}
+
+/// Strips a detected synthetic terminal engineering cassette (e.g., `His6-TEV` or `C-term Strep-II`)
+/// from a batch candidate prior to centroid projection (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`) **only**
+/// when the stripped overhang is non-homologous (`< 60%` exact identity) to the centroid's own
+/// corresponding terminus, preventing asymmetry on native terminal motifs such as α-synuclein
+/// `EPEA` or native poly-His tracts.
+fn strip_non_homologous_terminal_cassette<'a>(
+    residues: &'a [Residue],
+    centroid: &[Residue],
+) -> &'a [Residue] {
+    const MIN_CORE_AFTER_STRIP: usize = 15;
+    if residues.len() <= MIN_CORE_AFTER_STRIP || centroid.is_empty() {
+        return residues;
+    }
+    let cassette = crate::biophysics::scan_terminal_engineering_cassettes(residues, None);
+    let mut s0 = cassette.n_synthetic_end.min(residues.len());
+    let mut e0 = cassette.c_synthetic_start.min(residues.len()).max(s0);
+    if s0 == 0 && e0 == residues.len() {
+        return residues;
+    }
+    if s0 > 0 && prefix_matches_terminus(&residues[..s0], centroid, true) {
+        s0 = 0;
+    }
+    if e0 < residues.len() && prefix_matches_terminus(&residues[e0..], centroid, false) {
+        e0 = residues.len();
+    }
+    if e0.saturating_sub(s0) >= MIN_CORE_AFTER_STRIP && (s0 > 0 || e0 < residues.len()) {
+        &residues[s0..e0]
+    } else {
+        residues
+    }
+}
+
+fn prefix_matches_terminus(overhang: &[Residue], centroid: &[Residue], is_n_term: bool) -> bool {
+    let ov_len = overhang.len();
+    if ov_len == 0 || centroid.len() < ov_len {
+        return false;
+    }
+    let cent_slice = if is_n_term {
+        &centroid[..ov_len]
+    } else {
+        &centroid[centroid.len() - ov_len..]
+    };
+    let exact = overhang
+        .iter()
+        .zip(cent_slice.iter())
+        .filter(|&(a, b)| a == b)
+        .count();
+    exact.saturating_mul(5) >= ov_len.saturating_mul(3)
+}
+
+#[cfg(test)]
+mod wave_d2_glocal_tests {
+    use super::*;
+    use crate::epistasis::{ColumnEpistasisReport, NON_GAP_BITMASK_SLOT, SampledRowBitmask};
+    use crate::types::ClusterId;
+
+    fn build_synthetic_epistasis_table(
+        centroid: &[Residue],
+        neff: f32,
+    ) -> HoistedClusterEpistasisTable {
+        let m = centroid.len();
+        let mut masks = vec![[SampledRowBitmask::default(); 21]; m];
+        for r in 0..64 {
+            for (c, &res) in centroid.iter().enumerate() {
+                masks[c][res.as_usize()].set(r);
+                masks[c][NON_GAP_BITMASK_SLOT].set(r);
+            }
+        }
+        let mut dms = vec![[-6.0f32; 20]; m];
+        for (c, &res) in centroid.iter().enumerate() {
+            dms[c][res.as_usize()] = 0.0;
+        }
+        let uc = vec![true; m];
+        let dom = centroid.to_vec();
+        let report = ColumnEpistasisReport {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            evaluated_seqs: 64,
+            active_columns: u16::try_from(m).expect("m fits u16"),
+            top_couplings: Vec::new(),
+        };
+        HoistedClusterEpistasisTable::new(centroid.to_vec(), 64, masks, dms, uc, dom, report)
+            .with_effective_neff(neff)
+    }
+
+    #[test]
+    fn test_wave_d2_glocal_domain_overhang_eliminates_spurious_terminal_deletion_penalty() {
+        // 300-aa multidomain centroid; 100-aa N-terminal domain query (Fab VH against full IgH)
+        let pattern = b"ACDEFGHIKLMNPQRSTVWY";
+        let centroid: Vec<Residue> = (0..300)
+            .map(|i| Residue::from_ascii(pattern[(i * 7 + 3) % 20]).expect("aa"))
+            .collect();
+        let table = build_synthetic_epistasis_table(&centroid, 120.0);
+        let domain_query = &centroid[0..100];
+
+        let global_res = table.evaluate_construct_residues(domain_query);
+        let glocal_res = table.evaluate_construct_residues_glocal(domain_query);
+        assert!(
+            global_res.delta_e_total < -500.0,
+            "Global mode penalizes 200 absent overhang columns: {}",
+            global_res.delta_e_total
+        );
+        assert!(
+            glocal_res.delta_e_total.abs() < 1.0e-3,
+            "INV-D2-GLOCAL-DELTA-E-7: GlocalDomainOverhang must score exact matched domain at ~0.0, got {}",
+            glocal_res.delta_e_total
+        );
+
+        // Internal 10-aa deletion inside the 100-aa domain must STILL incur strong negative penalty
+        let mut del_domain = Vec::with_capacity(90);
+        del_domain.extend_from_slice(&domain_query[0..45]);
+        del_domain.extend_from_slice(&domain_query[55..100]);
+        let del_res = table.evaluate_construct_residues_glocal(&del_domain);
+        assert!(
+            del_res.delta_e_total < -30.0,
+            "Internal core deletion must remain strongly penalized in glocal mode: {}",
+            del_res.delta_e_total
+        );
+    }
+
+    #[test]
+    fn test_wave_d2_guarded_cassette_strip_and_batch_reference_envelope_ranking() {
+        let pattern = b"ACDEFGHIKLMNPQRSTVWY";
+        let wt: Vec<Residue> = (0..120)
+            .map(|i| Residue::from_ascii(pattern[(i * 11 + 5) % 20]).expect("aa"))
+            .collect();
+        let table = build_synthetic_epistasis_table(&wt, 120.0);
+
+        // Prepend synthetic His6-TEV tag (`MHHHHHHENLYFQS`) to WT
+        let tag: Vec<Residue> = b"MHHHHHHENLYFQS"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let mut tagged_wt = tag.clone();
+        tagged_wt.extend_from_slice(&wt);
+
+        // Mutate 1 conserved position in WT
+        let mut mutant = wt.clone();
+        mutant[10] = if wt[10] == Residue::A {
+            Residue::W
+        } else {
+            Residue::A
+        };
+
+        let to_fasta = |lbl: &str, res: &[Residue]| -> String {
+            let s: String = res.iter().map(|r| r.to_char()).collect();
+            format!(">{lbl}\n{s}")
+        };
+        let env = table.aligned_centroid_envelope(&wt);
+        let batch = vec![
+            to_fasta("wt_bare", &wt),
+            to_fasta("his6_tev_wt", &tagged_wt),
+            to_fasta("single_mutant", &mutant),
+        ];
+        let ranked = table
+            .evaluate_construct_batch_with_reference_envelope(&batch, env)
+            .expect("batch evaluation");
+        assert_eq!(ranked.len(), 3);
+        let bare_e = ranked
+            .iter()
+            .find(|r| r.construct_label == "wt_bare")
+            .expect("wt_bare")
+            .composite_score;
+        let tagged_e = ranked
+            .iter()
+            .find(|r| r.construct_label == "his6_tev_wt")
+            .expect("his6_tev_wt")
+            .composite_score;
+        let mut_e = ranked
+            .iter()
+            .find(|r| r.construct_label == "single_mutant")
+            .expect("single_mutant")
+            .composite_score;
+        assert!(
+            (bare_e - tagged_e).abs() < 1.0e-3,
+            "Tagged WT ({tagged_e}) must score identically to bare WT ({bare_e})"
+        );
+        assert!(
+            tagged_e > mut_e + 1.0,
+            "Tagged WT ({tagged_e}) must strictly outrank deleterious mutant ({mut_e})"
+        );
+
+        // Guarded stripping must NOT strip a real homologous His-rich N-terminus matching centroid
+        let mut homol_his = tag;
+        homol_his.extend_from_slice(&wt[..60]);
+        let stripped_homol = strip_non_homologous_terminal_cassette(&homol_his, &homol_his);
+        assert_eq!(
+            stripped_homol.len(),
+            homol_his.len(),
+            "Homologous terminal motif matching centroid >= 60% must NOT be stripped"
+        );
     }
 }

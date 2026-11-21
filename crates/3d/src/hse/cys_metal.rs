@@ -200,15 +200,7 @@ pub(super) fn evaluate_disulfide_pair_candidate(
     if cb_dist <= 4.05 {
         return Some((cb_dist, cb_dist, ca_dist));
     }
-    if cb_dist <= DISULFIDE_CB_CUTOFF_A {
-        return convergent.then_some((cb_dist, cb_dist, ca_dist));
-    }
-    let min_nerf_inward = 0.12 * ca_dist;
-    (cb_dist <= DISULFIDE_CB_NERF_MAX_A
-        && cb_dist <= ca_dist
-        && proj_i >= min_nerf_inward
-        && proj_j <= -min_nerf_inward)
-        .then_some((cb_dist, cb_dist, ca_dist))
+    (cb_dist <= DISULFIDE_CB_CUTOFF_A && convergent).then_some((cb_dist, cb_dist, ca_dist))
 }
 
 struct DisulfidePairAccum<'a> {

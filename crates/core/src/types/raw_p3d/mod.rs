@@ -12,9 +12,15 @@ use nonmax::NonMaxU32;
 use serde::{Deserialize, Serialize};
 
 mod biolip2;
+mod pfam_cofactors;
 pub use self::biolip2::{
-    BIOLIP2_ARTIFACT_CODES, BIOLIP2_BIOLOGICAL_RESCUE_CODES, CofactorClass,
-    ENDOGENOUS_SUBSTRATE_CCD_CODES, WATER_AND_UNKNOWN_CCD_CODES, classify_cofactor_hint,
+    BIOLIP2_ARTIFACT_CODES, BIOLIP2_BIOLOGICAL_RESCUE_CODES, COVALENT_GLYCAN_CCD_CODES,
+    CofactorClass, ENDOGENOUS_SUBSTRATE_CCD_CODES, WATER_AND_UNKNOWN_CCD_CODES,
+    classify_cofactor_hint,
+};
+pub use self::pfam_cofactors::{
+    PFAM_OBLIGATE_COFACTOR_FAMILIES, PFAM_OUTER_MEMBRANE_BETA_BARREL_FAMILIES,
+    PfamObligateCofactor, is_pfam_outer_membrane_beta_barrel, lookup_pfam_obligate_cofactor,
 };
 
 // Orthogonal 3D Structural Vault (`.p3d`) & Cross-Table Biological Identity Join Types
@@ -747,6 +753,16 @@ impl CofactorCode {
     #[must_use]
     pub fn is_coordinating_metal_or_cluster(&self) -> bool {
         self.is_porphyrin_heme() || self.is_non_porphyrin_metal_or_cluster()
+    }
+
+    /// Returns `true` if this component code is a canonical covalent post-translational N-/O-glycan
+    /// monosaccharide (`BGC`, `BMA`, `FUC`, `GAL`, `GLC`, `MAN`, `NAG`, `NDG`, `NGA`, `SIA`, `XYP`),
+    /// excluded from small-molecule cofactor validation in `holo_propagate`
+    /// (`INV-D2-PDB-HOLO-COORDINATION-4`).
+    #[inline]
+    #[must_use]
+    pub fn is_covalent_glycan_monosaccharide(&self) -> bool {
+        COVALENT_GLYCAN_CCD_CODES.binary_search(self).is_ok()
     }
 }
 

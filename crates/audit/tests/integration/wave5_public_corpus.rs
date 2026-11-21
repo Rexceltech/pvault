@@ -179,10 +179,8 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
         "Unexpected false-positive rule on cytosolic nifABDENQ: {:?}",
         rep_nif.diagnostics
     );
-    // Complex-level O2-labile Fe-S warning + per-chain cofactor_hints on NifQ.
-    // Note (INV-D1-COFACTOR-SEA-5): uncorroborated 1D `radical_sam_cxxxcyyc` regex emission is
-    // retired in Wave D1 (Pfam PF04055 cofactor mapping is scoped to Wave D2), while NifQ
-    // [Mo-3Fe-4S] continues to emit cleanly.
+    // Complex-level O2-labile Fe-S warning + per-chain cofactors on NifB (PF04055 Radical SAM,
+    // INV-D2-PFAM-COFACTOR-2) and NifQ ([Mo-3Fe-4S]).
     assert!(
         rep_nif.diagnostics.iter().any(|d| {
             d.code == "FE_S_CLUSTER_O2_LABILE_WARN"
@@ -193,11 +191,11 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
         rep_nif.diagnostics
     );
     assert!(
-        !rep_nif.chains[1]
+        rep_nif.chains[1]
             .cofactors
             .iter()
             .any(|h| h.label.contains("Radical SAM")),
-        "INV-D1-COFACTOR-SEA-5: uncorroborated 1D radical_sam_cxxxcyyc must not auto-emit without CC/3D/Pfam: {:?}",
+        "INV-D2-PFAM-COFACTOR-2: Pfam PF04055 NifB_Fam must emit Radical SAM 4Fe-4S cofactor: {:?}",
         rep_nif.chains[1].cofactors
     );
     assert!(

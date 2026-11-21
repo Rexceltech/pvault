@@ -14,7 +14,7 @@ use super::chain_eval::{
     ChainAuditExecutionMode, CladeConservationStatus, StructuredLiabilityMotif,
 };
 use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState};
-use super::surface_and_rescue::ProssRescueAbstention;
+use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
     append_chain_disorder_and_gravy_diagnostics, append_chain_linker_diagnostics,
@@ -46,6 +46,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) post_sp_cys_count: u16,
     pub(super) clade_conservation_status: CladeConservationStatus,
     pub(super) pross_abstention: Option<ProssRescueAbstention>,
+    pub(super) serp_abstention: Option<SerpRescueAbstention>,
     pub(super) fitness_abstained_pct_id: Option<f32>,
     pub(super) fitness_abstained_centroid: Option<&'a str>,
     pub(super) fitness_abstained_shallow_neff: Option<f32>,
@@ -83,6 +84,7 @@ pub(super) fn build_single_chain_diagnostics(
     append_chain_buffer_and_chemical_diagnostics(
         input.chain,
         input.intent,
+        input.raw_membrane_n_term_topology,
         input.is_multimer,
         input.nglyc_spans,
         &mut out,
@@ -101,6 +103,7 @@ pub(super) fn build_single_chain_diagnostics(
             ortholog_ctx: input.ortholog_ctx,
             clade_conservation_status: input.clade_conservation_status,
             pross_abstention: input.pross_abstention,
+            serp_abstention: input.serp_abstention,
             fitness_abstained_pct_id: input.fitness_abstained_pct_id,
             fitness_abstained_centroid: input.fitness_abstained_centroid,
             fitness_abstained_shallow_neff: input.fitness_abstained_shallow_neff,

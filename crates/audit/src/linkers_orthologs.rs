@@ -299,6 +299,28 @@ fn populate_member_vault_annotations(
             compartment_hints.push(sub);
         }
     }
+    // INV-D2-OUTER-MEMBRANE-BETA-BARREL-10: preserve explicit `outer_membrane` provenance both
+    // from `[SUBCELL=...]` tags (synthetic/custom headers) and from production Swiss-Prot
+    // descriptions (`"outer membrane"` / `"porin"`) paired with `CellMembrane`, since `pvault-ingest`
+    // maps `cell_outer_membrane` into `SubcellularLocation::CellMembrane` without writing `[SUBCELL=]`.
+    let has_outer_hint = compartment_hints.iter().any(|h| {
+        h.eq_ignore_ascii_case("outer_membrane") || h.eq_ignore_ascii_case("cell_outer_membrane")
+    });
+    if !has_outer_hint {
+        let subcell_mentions_outer = extract_bracket_tag(&desc, "SUBCELL=").is_some_and(|s| {
+            s.to_ascii_lowercase().contains("outer membrane")
+                || s.to_ascii_lowercase().contains("outer_membrane")
+        });
+        let desc_lower = desc.to_ascii_lowercase();
+        let desc_mentions_outer_barrel = (meta
+            .bitmap_for_location(SubcellularLocation::CellMembrane)
+            .contains(sid.get())
+            || desc_lower.contains("outer membrane"))
+            && (desc_lower.contains("outer membrane") || desc_lower.contains("porin"));
+        if subcell_mentions_outer || desc_mentions_outer_barrel {
+            compartment_hints.push("outer_membrane".to_owned());
+        }
+    }
     if let Some(ec) = EcNumber::extract_from_description(&desc)
         .map(|e| e.as_str().to_owned())
         .or_else(|| extract_bracket_tag(&desc, "EC="))
@@ -443,6 +465,8 @@ fn brick_slice_is_conserved(parent_slice: &[Residue], brick_seq: &[Residue]) -> 
 pub(super) struct ChainDomainsAndLinkers {
     pub(super) domains: Vec<ConstructDomainSpanDto>,
     pub(super) pdom_sea_spans: Vec<pvault_core::types::ConstructSpan1>,
+    pub(super) pdom_cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
+    pub(super) pdom_has_outer_membrane_beta_barrel: bool,
     pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
     pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
 }
@@ -452,6 +476,41 @@ fn is_pdom_sea_family_name(name: &str) -> bool {
     let trimmed = name.trim();
     let base = trimmed.split('.').next().unwrap_or(trimmed);
     base.eq_ignore_ascii_case("PF01390") || trimmed.eq_ignore_ascii_case("SEA")
+}
+
+/// Preserves pre-DOMAK `.pdom` Pfam annotations (`PF01390` SEA spans, obligate prosthetic
+/// cofactor families, and outer-membrane β-barrel families) before DOMAK 3D segmentation
+/// (`INV-D1-COFACTOR-SEA-5`, `INV-D2-PFAM-PDOM-COFACTOR-2`, `INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`).
+fn extract_pre_domak_pdom_annotations(
+    pdom_spans: &[LabeledDomainSpan],
+) -> (
+    Vec<pvault_core::types::ConstructSpan1>,
+    Vec<&'static pvault_core::types::PfamObligateCofactor>,
+    bool,
+) {
+    let mut pdom_sea_spans = Vec::new();
+    let mut pdom_cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor> = Vec::new();
+    let mut has_outer_barrel = false;
+    for item in pdom_spans {
+        let Some(fname) = item.family_name.as_deref() else {
+            continue;
+        };
+        if is_pdom_sea_family_name(fname)
+            && let Some(sp) =
+                pvault_core::types::ConstructSpan1::from_raw_1based(item.span[0], item.span[1])
+        {
+            pdom_sea_spans.push(sp);
+        }
+        if let Some(cf) = pvault_core::types::lookup_pfam_obligate_cofactor(fname)
+            && !pdom_cofactors.iter().any(|ex| ex.accession == cf.accession)
+        {
+            pdom_cofactors.push(cf);
+        }
+        if pvault_core::types::is_pfam_outer_membrane_beta_barrel(fname) {
+            has_outer_barrel = true;
+        }
+    }
+    (pdom_sea_spans, pdom_cofactors, has_outer_barrel)
 }
 
 pub(super) fn normalize_non_overlapping_labeled_domains(
@@ -646,19 +705,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &candidate_stems,
             spine,
         );
-        // INV-D1-COFACTOR-SEA-5: preserve `.pdom` Pfam `PF01390` (SEA) spans BEFORE DOMAK 3D
-        // segmentation can overwrite single-domain Pfam labels.
-        let pdom_sea_spans: Vec<pvault_core::types::ConstructSpan1> = pdom_spans
-            .iter()
-            .filter(|item| {
-                item.family_name
-                    .as_deref()
-                    .is_some_and(is_pdom_sea_family_name)
-            })
-            .filter_map(|item| {
-                pvault_core::types::ConstructSpan1::from_raw_1based(item.span[0], item.span[1])
-            })
-            .collect();
+        let (pdom_sea_spans, pdom_cofactors, pdom_has_outer_membrane_beta_barrel) =
+            extract_pre_domak_pdom_annotations(&pdom_spans);
         let mut domain_source = (!pdom_spans.is_empty()).then_some(ConstructDomainSource::PfamPdom);
         let mut raw_labeled = pdom_spans;
 
@@ -729,6 +777,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ChainDomainsAndLinkers {
             domains,
             pdom_sea_spans,
+            pdom_cofactors,
+            pdom_has_outer_membrane_beta_barrel,
             template_mutations,
             inter_domain_linkers: linkers,
         }

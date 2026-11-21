@@ -26,7 +26,7 @@ use self::diagnostics_view::{
     finalize_chain_evo_3d_surface_and_rescue,
 };
 use self::domain_cover::select_non_overlapping_domain_cover;
-use self::motifs::partition_and_merge_chain_motifs;
+use self::motifs::{MotifMergePdomInputs, partition_and_merge_chain_motifs};
 use super::diagnostics::OrthologComplexContext;
 use super::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, ConstructAuditQuery,
@@ -48,8 +48,7 @@ use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, Residue, SeqId, 
 use pvault_query::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::reader::{
-    CladeConservationProfile, HoistedClusterEpistasisTable, HoistedConstructSuiteRequest,
-    MAX_DMS_WINDOW_COLS, WindowedDmsReport,
+    CladeConservationProfile, HoistedClusterEpistasisTable, MAX_DMS_WINDOW_COLS, WindowedDmsReport,
 };
 use pvault_query::service::ConstructRescueReportDto;
 use pvault_query::service::discovery::PrecomputedCluster3d;
@@ -116,6 +115,7 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) fitness_abstained_shallow_neff: Option<f32>,
     pub(super) clade_conservation_status: CladeConservationStatus,
     pub(super) pross_abstention: Option<crate::surface_and_rescue::ProssRescueAbstention>,
+    pub(super) serp_abstention: Option<crate::surface_and_rescue::SerpRescueAbstention>,
     pub(super) surface_audit: Option<ChainSurfaceAuditDto>,
     pub(super) raw_non_titratable_cys_masked: u16,
     pub(super) cropped_non_titratable_cys_masked: u16,
@@ -243,6 +243,31 @@ pub(super) struct EvaluatedChainEvoCrop3d {
     pub(super) crop_abstention_reason: Option<Cow<'static, str>>,
 }
 
+fn push_outer_membrane_hint_if_absent(compartment_hints: &mut Vec<String>) {
+    if !compartment_hints.iter().any(|h| {
+        h.eq_ignore_ascii_case("outer_membrane") || h.eq_ignore_ascii_case("cell_outer_membrane")
+    }) {
+        compartment_hints.push("outer_membrane".to_owned());
+    }
+}
+
+struct SingleChainPostCropState {
+    bio: BiophysicsSummaryDto,
+    annotations: ChainVaultAnnotations,
+    raw_cofactor_hints: Vec<String>,
+    evo_crop: EvaluatedChainEvoCrop3d,
+}
+
+struct ChainDomainMotifEvalInput<'a> {
+    input: &'a SingleChainAuditInput<'a>,
+    annotations: &'a super::linkers_orthologs::ChainVaultAnnotations,
+    bio: &'a BiophysicsSummaryDto,
+    soluble_core_crop: &'a SolubleCoreCropDto,
+    cleavage_profile: &'a CleavageMatureProfileDto,
+    evo_3d: &'a ChainEvolutionaryAnd3dExtras,
+    raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology,
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn evaluate_single_chain_audit(
         self,
@@ -273,17 +298,52 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             spine,
             &mut bio,
         );
-        let EvaluatedChainEvoCrop3d {
-            evo_3d,
-            hoisted_tuple,
-            soluble_core_crop,
-            crop_abstention_reason,
-        } = self.evaluate_chain_evolutionary_crop_and_3d(
+        let evo_crop = self.evaluate_chain_evolutionary_crop_and_3d(
             input,
             &domain_cover,
             target_cid,
             base_crop,
         );
+        self.finalize_single_chain_after_evo_crop(
+            input,
+            target_cid,
+            top_hit,
+            SingleChainPostCropState {
+                bio,
+                annotations,
+                raw_cofactor_hints,
+                evo_crop,
+            },
+        )
+    }
+
+    fn finalize_single_chain_after_evo_crop(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        target_cid: Option<ClusterId>,
+        top_hit: Option<&TransitiveClusterHit>,
+        state: SingleChainPostCropState,
+    ) -> (
+        ChainViabilityDto,
+        Vec<ConstructDiagnosticItemDto>,
+        Option<HoistedEpistasisTuple>,
+    ) {
+        let SingleChainPostCropState {
+            mut bio,
+            mut annotations,
+            raw_cofactor_hints,
+            evo_crop,
+        } = state;
+        let chain = input.chain;
+        let chain_slice = chain.as_polypeptide_slice();
+        let query = input.query;
+        let spine = input.spine;
+        let EvaluatedChainEvoCrop3d {
+            evo_3d,
+            hoisted_tuple,
+            soluble_core_crop,
+            crop_abstention_reason,
+        } = evo_crop;
         let primary_clade_total_seqs = evo_3d
             .clade_profile
             .as_ref()
@@ -308,15 +368,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 centroid_residues,
             );
         bio.longest_idr = soluble_core_crop.max_idr_span_len();
+        let raw_membrane_n_term_topology =
+            pvault_core::biophysics::predict_membrane_n_term_topology(
+                &chain.residues,
+                &soluble_core_crop.topology_spans,
+                bio.has_signal_peptide,
+            );
 
-        let (domains_and_linkers, mut motifs) = self.evaluate_chain_domains_and_motifs(
-            input,
-            &annotations,
-            &bio,
-            (&soluble_core_crop, &cleavage_profile),
+        let (domains_and_linkers, motifs) = self.evaluate_chain_domains_and_motifs(
+            &ChainDomainMotifEvalInput {
+                input,
+                annotations: &annotations,
+                bio: &bio,
+                soluble_core_crop: &soluble_core_crop,
+                cleavage_profile: &cleavage_profile,
+                evo_3d: &evo_3d,
+                raw_membrane_n_term_topology,
+            },
             raw_cofactor_hints,
-            &evo_3d,
         );
+        if domains_and_linkers.pdom_has_outer_membrane_beta_barrel && bio.tm_helices == 0 {
+            push_outer_membrane_hint_if_absent(&mut annotations.compartment_hints);
+        }
         let (backup_orthologs, ortholog_ctx) =
             self.resolve_chain_backup_orthologs_and_ctx(top_hit, chain_slice, &bio, input);
         let (epistasis_gating_mode, epistasis) =
@@ -330,8 +403,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 annotations,
                 neff,
                 homolog_count,
-                liability_motifs: std::mem::take(&mut motifs.liability_motifs),
-                cofactors: std::mem::take(&mut motifs.cofactors),
+                liability_motifs: motifs.liability_motifs,
+                cofactors: motifs.cofactors,
                 backup_orthologs,
                 ortholog_ctx,
                 cleavage_profile,
@@ -349,40 +422,39 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 epistasis,
             },
             &motifs.nglyc_spans,
+            raw_membrane_n_term_topology,
         );
         (chain_dto, chain_diags, hoisted_tuple)
     }
 
     fn evaluate_chain_domains_and_motifs(
         self,
-        input: &SingleChainAuditInput<'_>,
-        annotations: &super::linkers_orthologs::ChainVaultAnnotations,
-        bio: &BiophysicsSummaryDto,
-        crop_and_cleavage: (
-            &pvault_core::biophysics::SolubleCoreCropDto,
-            &pvault_core::biophysics::CleavageMatureProfileDto,
-        ),
+        args: &ChainDomainMotifEvalInput<'_>,
         raw_cofactor_hints: Vec<String>,
-        evo_3d: &ChainEvolutionaryAnd3dExtras,
     ) -> (
         super::linkers_orthologs::ChainDomainsAndLinkers,
         motifs::PartitionedChainMotifs,
     ) {
-        // INV-D1-COFACTOR-SEA-5: evaluate `.pdom` domains before motif partitioning so pre-DOMAK
-        // `PF01390` (SEA domain) spans gate `@sea_autoproteolysis` with zero extra I/O.
+        // INV-D1-COFACTOR-SEA-5 & INV-D2-PFAM-PDOM-COFACTOR-2: evaluate `.pdom` domains before
+        // motif partitioning so pre-DOMAK Pfam annotations gate SEA and obligate cofactors with
+        // zero extra I/O.
         let domains_and_linkers = self.evaluate_chain_domains_and_linkers(
-            input.chain,
-            DomainEvalChainContext::from_audit(input, annotations),
-            input.spine,
-            crop_and_cleavage.1.target_core_span,
+            args.input.chain,
+            DomainEvalChainContext::from_audit(args.input, args.annotations),
+            args.input.spine,
+            args.cleavage_profile.target_core_span,
         );
         let motifs = partition_and_merge_chain_motifs(
-            input,
-            bio,
-            crop_and_cleavage,
+            args.input,
+            args.bio,
+            (args.soluble_core_crop, args.cleavage_profile),
             raw_cofactor_hints,
-            evo_3d,
-            &domains_and_linkers.pdom_sea_spans,
+            args.evo_3d,
+            &MotifMergePdomInputs {
+                raw_membrane_n_term_topology: args.raw_membrane_n_term_topology,
+                pdom_sea_spans: &domains_and_linkers.pdom_sea_spans,
+                pdom_cofactors: &domains_and_linkers.pdom_cofactors,
+            },
         );
         (domains_and_linkers, motifs)
     }
@@ -493,6 +565,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let super::crop_3d::FourLayerCropOutcome {
             crop: soluble_core_crop,
             abstention_reason: crop_abstention_reason,
+            fold_authority,
         } = super::crop_3d::resolve_4layer_3d_soluble_core_crop(
             &super::crop_3d::FourLayerCropInput {
                 construct_slice: chain_slice,
@@ -527,6 +600,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         finalize_chain_evo_3d_surface_and_rescue::<S>(
             &mut evo_3d,
             surf_ctx,
+            fold_authority,
             hoisted_tuple.as_ref().map(|(_, _, h)| h),
             chain_slice,
             query,
@@ -570,13 +644,25 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .dms_top_k
             .unwrap_or(query.top_k)
             .clamp(1, usize::from(MAX_DMS_WINDOW_COLS) * 19);
-        let suite = h_table.evaluate_suite(&HoistedConstructSuiteRequest {
-            base_residues,
-            include_single_fitness: false,
-            batch_construct_seqs: query.batch_construct_seqs,
-            dms_span: query.dms_span,
-            dms_top_k,
-        })?;
-        Ok((suite.batch_leaderboard, suite.dms_window))
+        // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7: when ranking batch candidates alongside a known
+        // primary construct, anchor glocal overhang exclusion on the primary construct's fixed
+        // aligned centroid envelope (chunk-invariant, preserving full deletion penalties inside).
+        let batch_leaderboard = match query.batch_construct_seqs {
+            Some(seqs) if !seqs.is_empty() => {
+                let ref_env = base_residues.and_then(|res| h_table.aligned_centroid_envelope(res));
+                Some(h_table.evaluate_construct_batch_with_reference_envelope(seqs, ref_env)?)
+            }
+            _ => None,
+        };
+        let dms_window = match query.dms_span {
+            Some(span) => Some(h_table.scan_windowed_dms(
+                base_residues,
+                span.start_1based(),
+                span.end_1based(),
+                dms_top_k,
+            )?),
+            None => None,
+        };
+        Ok((batch_leaderboard, dms_window))
     }
 }

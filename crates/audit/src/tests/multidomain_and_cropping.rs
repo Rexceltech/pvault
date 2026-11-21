@@ -459,7 +459,9 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
         pross_rescue_mutations: vec![
             mk_mut(1, 'G', 'S', -0.5),
             mk_mut(5, 'G', 'D', -0.4),
-            mk_mut(21, 'L', 'E', -0.75),
+            // Cropped core is basic (pI ~ 8.59, Z ~ +1.6); L21K increases net charge away from
+            // pH 7.4 precipitation dead-zone (whereas L21E is blocked by INV-D2-PROSS-COLLOIDAL-6).
+            mk_mut(21, 'L', 'K', -0.75),
             mk_mut(22, 'W', 'K', -0.6),
         ],
         serp_patches: Vec::new(),
@@ -478,8 +480,8 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
         .expect("pross_aggressive must be synthesized");
     assert_eq!(aggr.sequence.len(), 30);
     assert_eq!(aggr.crop_span, cspan(11, 40));
-    assert_eq!(aggr.mutations_applied, vec!["L11E".to_owned()]);
-    assert_eq!(aggr.sequence.as_bytes()[10], b'E');
+    assert_eq!(aggr.mutations_applied, vec!["L11K".to_owned()]);
+    assert_eq!(aggr.sequence.as_bytes()[10], b'K');
     assert!((aggr.predicted_delta_sap_8a - (-0.75)).abs() < 1e-5);
     assert_eq!(aggr.remaining_exposed_free_cys, 1);
 }
@@ -1142,6 +1144,7 @@ fn run_idr_diags(
         post_sp_cys_count: 0,
         clade_conservation_status: crate::chain_eval::CladeConservationStatus::NoCluster,
         pross_abstention: None,
+        serp_abstention: None,
         fitness_abstained_pct_id: None,
         fitness_abstained_centroid: None,
         fitness_abstained_shallow_neff: None,

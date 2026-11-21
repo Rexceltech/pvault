@@ -350,7 +350,12 @@ fn d1_5_degenerate_1d_cofactor_regexes_excluded_and_sea_requires_pf01390() {
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
+            disulfide_bonded_residues: &[],
+            has_full_cov_exp_pdb: false,
+            verified_3d_cofactors: &[],
             pdom_sea_spans: &[],
+            pdom_cofactors: &[],
+            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         },
     );
     assert!(
@@ -385,7 +390,12 @@ fn d1_5_degenerate_1d_cofactor_regexes_excluded_and_sea_requires_pf01390() {
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
             metal_coordinated_residues: &[],
+            disulfide_bonded_residues: &[],
+            has_full_cov_exp_pdb: false,
+            verified_3d_cofactors: &[],
             pdom_sea_spans: &[cspan(40, 54)],
+            pdom_cofactors: &[],
+            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         },
     );
     assert!(
@@ -475,6 +485,7 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         post_sp_cys_count: 6,
         clade_conservation_status: super::super::chain_eval::CladeConservationStatus::NoCluster,
         pross_abstention: None,
+        serp_abstention: None,
         fitness_abstained_pct_id: None,
         fitness_abstained_centroid: None,
         fitness_abstained_shallow_neff: None,

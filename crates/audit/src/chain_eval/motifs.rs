@@ -5,10 +5,13 @@ use super::{ChainEvolutionaryAnd3dExtras, PrecomputedChainSpine, SingleChainAudi
 use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorProvenance};
 use crate::projection::AtomConstructProjection;
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent, SolubleCoreCropDto,
-    TopologySpanDto, TopologySpanKind,
+    BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
+    MembraneNTermTopology, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
+    is_within_tm_clearance_1based,
 };
-use pvault_core::types::{ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
+use pvault_core::types::{
+    CofactorCode, ConstructPos1, ConstructSpan1, PfamObligateCofactor, PolypeptideSlice, Residue,
+};
 use pvault_query::service::discovery::PrecomputedCluster3d;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +52,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) has_signal_peptide: bool,
     pub(crate) sp_cleavage_pos: Option<ConstructPos1>,
     pub(crate) tm_helices: u8,
+    pub(crate) raw_membrane_n_term_topology: MembraneNTermTopology,
     pub(crate) target_core_bounds: Option<ConstructSpan1>,
     pub(crate) mature_span: Option<ConstructSpan1>,
     pub(crate) topology_spans: &'a [TopologySpanDto],
@@ -59,7 +63,11 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) refuted_3d_metal_spans: &'a [(&'static str, [u16; 2])],
     pub(crate) verified_3d_hx3h_spans: &'a [[u16; 2]],
     pub(crate) metal_coordinated_residues: &'a [ConstructPos1],
+    pub(crate) disulfide_bonded_residues: &'a [ConstructPos1],
+    pub(crate) has_full_cov_exp_pdb: bool,
+    pub(crate) verified_3d_cofactors: &'a [CofactorCode],
     pub(crate) pdom_sea_spans: &'a [ConstructSpan1],
+    pub(crate) pdom_cofactors: &'a [&'static PfamObligateCofactor],
 }
 
 pub(crate) fn scan_sequence_motifs_with_projected_3di(
@@ -195,11 +203,40 @@ struct SpineMotifPartitionSpec<'a> {
     has_signal_peptide: bool,
     sp_cleavage_pos: Option<ConstructPos1>,
     tm_helices: u8,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
     target_core_bounds: Option<ConstructSpan1>,
     mature_span: Option<ConstructSpan1>,
     topology_spans: &'a [TopologySpanDto],
     metal_coordinated_residues: &'a [ConstructPos1],
+    disulfide_bonded_residues: &'a [ConstructPos1],
     pdom_sea_spans: &'a [ConstructSpan1],
+    pdom_cofactors: &'a [&'static PfamObligateCofactor],
+}
+
+fn has_full_coverage_experimental_pdb(
+    pre_resolved_3d: Option<&PrecomputedCluster3d>,
+    proj: Option<&AtomConstructProjection>,
+    construct_len: usize,
+) -> bool {
+    let Some(p3d) = pre_resolved_3d else {
+        return false;
+    };
+    let is_exp = p3d
+        .resolved_3d
+        .structure_source
+        .is_some_and(pvault_core::types::StructureSource::is_experimental);
+    if !is_exp || construct_len == 0 {
+        return false;
+    }
+    let mapped = if let Some(p) = proj {
+        p.construct_to_atom
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count()
+    } else {
+        p3d.atoms0.len().min(construct_len)
+    };
+    mapped.saturating_mul(10) >= construct_len.saturating_mul(7)
 }
 
 fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> PartitionedChainMotifs {
@@ -208,12 +245,18 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
     let states_3di_slice = pre_resolved_3d
         .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
         .filter(|s| pre_resolved_3d.is_some_and(|p3d| s.len() == p3d.atoms0.len()));
+    let has_full_cov_exp_pdb = has_full_coverage_experimental_pdb(
+        pre_resolved_3d,
+        spec.spine.core.projection.as_ref(),
+        spec.construct_slice.len(),
+    );
     let ctx = ContextualMotifContext {
         construct_slice: spec.construct_slice,
         intent: spec.intent,
         has_signal_peptide: spec.has_signal_peptide,
         sp_cleavage_pos: spec.sp_cleavage_pos,
         tm_helices: spec.tm_helices,
+        raw_membrane_n_term_topology: spec.raw_membrane_n_term_topology,
         target_core_bounds: spec.target_core_bounds,
         mature_span: spec.mature_span,
         topology_spans: spec.topology_spans,
@@ -226,7 +269,11 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         refuted_3d_metal_spans: &spec.spine.core.refuted_3d_metal_spans,
         verified_3d_hx3h_spans: &spec.spine.core.verified_3d_hx3h_spans,
         metal_coordinated_residues: spec.metal_coordinated_residues,
+        disulfide_bonded_residues: spec.disulfide_bonded_residues,
+        has_full_cov_exp_pdb,
+        verified_3d_cofactors: &spec.spine.verified_3d_cofactors,
         pdom_sea_spans: spec.pdom_sea_spans,
+        pdom_cofactors: spec.pdom_cofactors,
     };
     let mut out = partition_chain_motifs(&spec.spine.matched_motifs, &ctx);
     for &cf in &spec.spine.verified_3d_cofactors {
@@ -237,19 +284,37 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
     out
 }
 
+pub(super) struct MotifMergePdomInputs<'a> {
+    pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
+    pub(super) pdom_sea_spans: &'a [ConstructSpan1],
+    pub(super) pdom_cofactors: &'a [&'static PfamObligateCofactor],
+}
+
 pub(super) fn partition_and_merge_chain_motifs(
     input: &SingleChainAuditInput<'_>,
     bio: &BiophysicsSummaryDto,
     (soluble_core_crop, cleavage_profile): (&SolubleCoreCropDto, &CleavageMatureProfileDto),
     raw_cofactor_hints: Vec<String>,
     evo_3d: &ChainEvolutionaryAnd3dExtras,
-    pdom_sea_spans: &[ConstructSpan1],
+    pdom: &MotifMergePdomInputs<'_>,
 ) -> PartitionedChainMotifs {
     let sp_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
     let metal_coordinated_residues = evo_3d
         .surface_audit
         .as_ref()
         .map_or(&[][..], |s| s.metal_coordinated_residues.as_slice());
+    let mut disulfide_bonded_residues: Vec<ConstructPos1> =
+        evo_3d.surface_audit.as_ref().map_or_else(Vec::new, |s| {
+            let mut v = Vec::with_capacity(s.disulfide_pairs.len() * 2);
+            for p in &s.disulfide_pairs {
+                v.push(p.res_i_1based);
+                v.push(p.res_j_1based);
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        });
+    disulfide_bonded_residues.shrink_to_fit();
     let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
         spine: input.spine,
         construct_slice: input.chain.as_polypeptide_slice(),
@@ -257,11 +322,14 @@ pub(super) fn partition_and_merge_chain_motifs(
         has_signal_peptide: bio.has_signal_peptide,
         sp_cleavage_pos,
         tm_helices: bio.tm_helices,
+        raw_membrane_n_term_topology: pdom.raw_membrane_n_term_topology,
         target_core_bounds: cleavage_profile.target_core_span,
         mature_span: cleavage_profile.mature_span,
         topology_spans: &soluble_core_crop.topology_spans,
         metal_coordinated_residues,
-        pdom_sea_spans,
+        disulfide_bonded_residues: &disulfide_bonded_residues,
+        pdom_sea_spans: pdom.pdom_sea_spans,
+        pdom_cofactors: pdom.pdom_cofactors,
     });
     merge_extra_cofactors(
         &mut motifs.cofactors,
@@ -331,9 +399,21 @@ fn scan_unconditional_nglyc_spans(
     topology_spans: &[TopologySpanDto],
     sp_cleavage_pos: Option<ConstructPos1>,
     mature_span: Option<ConstructSpan1>,
+    intent: ConstructCompartmentIntent,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> Vec<ConstructSpan1> {
     let (mature_s0, mature_e0) =
         resolve_mature_post_sp_slice_bounds(residues.len(), sp_cleavage_pos, mature_span);
+    let mut tm_spans: Vec<(u16, u16)> = topology_spans
+        .iter()
+        .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
+        .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
+        .collect();
+    tm_spans.sort_unstable();
+    let enforce_lumenal_side = intent == ConstructCompartmentIntent::Membrane
+        && !tm_spans.is_empty()
+        && raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate;
+
     let mut spans = Vec::new();
     for (rel_i, w) in residues[mature_s0..mature_e0].windows(4).enumerate() {
         if w[0] == Residue::N
@@ -348,15 +428,27 @@ fn scan_unconditional_nglyc_spans(
             let Some(cand_span) = ConstructSpan1::from_raw_1based(start_1based, end_1based) else {
                 continue;
             };
-            let in_sp_or_tm = topology_spans.iter().any(|sp| {
-                matches!(
-                    sp.kind,
-                    TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix
-                ) && sp.span.overlaps(cand_span)
+            let in_sp = topology_spans.iter().any(|sp| {
+                sp.kind == TopologySpanKind::SignalPeptide && sp.span.overlaps(cand_span)
             });
-            if !in_sp_or_tm {
-                spans.push(cand_span);
+            if in_sp || is_within_tm_clearance_1based(start_1based, topology_spans) {
+                continue;
             }
+            if enforce_lumenal_side {
+                let seg_idx = tm_spans
+                    .iter()
+                    .filter(|&&(_, tm_e)| tm_e < start_1based)
+                    .count();
+                let is_lumenal = match raw_membrane_n_term_topology {
+                    MembraneNTermTopology::LumenalOrPeriplasmicOutside => seg_idx.is_multiple_of(2),
+                    MembraneNTermTopology::CytosolicInside => !seg_idx.is_multiple_of(2),
+                    MembraneNTermTopology::Indeterminate => true,
+                };
+                if !is_lumenal {
+                    continue;
+                }
+            }
+            spans.push(cand_span);
         }
     }
     spans
@@ -505,6 +597,8 @@ pub(crate) fn partition_chain_motifs(
         ctx.topology_spans,
         ctx.sp_cleavage_pos,
         ctx.mature_span,
+        ctx.intent,
+        ctx.raw_membrane_n_term_topology,
     );
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
     let mut dssp_states: Option<Vec<pvault_core::types::SecondaryStructure>> = None;
@@ -517,6 +611,21 @@ pub(crate) fn partition_chain_motifs(
             &mut ploop_spans,
             &mut liability_motifs,
             &mut cofactors,
+        );
+    }
+
+    // INV-D2-PFAM-PDOM-COFACTOR-2: emit curated obligate prosthetic-cofactor Pfam `.pdom`
+    // annotations under `CofactorProvenance::Motif1d` (`verified_3d = false`) for high-precision
+    // apo/AFDB-only cofactor supplementation hints.
+    for pfam_cf in ctx.pdom_cofactors {
+        upsert_cofactor_annotation(
+            &mut cofactors,
+            CofactorAnnotationDto {
+                label: pfam_cf.label.to_owned(),
+                cofactor_class: pfam_cf.cofactor_class,
+                provenance: CofactorProvenance::Motif1d,
+                verified_3d: false,
+            },
         );
     }
 
@@ -616,55 +725,94 @@ fn collect_matched_catalog_motif(
         m.category,
         pvault_query::prosite::MotifCategory::CofactorMetal
     ) {
-        // INV-D1-COFACTOR-SEA-5: exclude the 5 degenerate non-PROSITE 1D cofactor regexes from
-        // automatic `COFACTOR_SUPPLEMENTATION_HINT` emission while keeping them intact in
-        // `pvault-core::prosite::CURATED_MOTIFS` for explicit Query DSL searches and preserving
-        // 3D-corroborated `his_metal_hx3h` (`verified_3d_hx3h_spans` -> `Geometry3d`).
-        if matches!(
-            m.id.as_str(),
-            "zinc_hook_cxxc" | "radical_sam_cxxxcyyc" | "plp_schiff_base_lys" | "rossmann_gxggxg"
-        ) {
+        collect_cofactor_catalog_motif(m, ctx, cofactors);
+    }
+}
+
+fn collect_cofactor_catalog_motif(
+    m: &pvault_query::prosite::MatchedCatalogMotifDto,
+    ctx: &ContextualMotifContext<'_>,
+    cofactors: &mut Vec<CofactorAnnotationDto>,
+) {
+    // INV-D1-COFACTOR-SEA-5: exclude the 5 degenerate non-PROSITE 1D cofactor regexes from
+    // automatic `COFACTOR_SUPPLEMENTATION_HINT` emission while keeping them intact in
+    // `pvault-core::prosite::CURATED_MOTIFS` for explicit Query DSL searches and preserving
+    // 3D-corroborated `his_metal_hx3h` (`verified_3d_hx3h_spans` -> `Geometry3d`).
+    if matches!(
+        m.id.as_str(),
+        "zinc_hook_cxxc" | "radical_sam_cxxxcyyc" | "plp_schiff_base_lys" | "rossmann_gxggxg"
+    ) {
+        return;
+    }
+    let provenance = if m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h" {
+        if !m.spans.iter().any(|sp| {
+            ctx.verified_3d_hx3h_spans
+                .contains(&[sp.start_1based(), sp.end_1based()])
+        }) {
             return;
         }
-        let provenance = if m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h" {
-            if !m.spans.iter().any(|sp| {
-                ctx.verified_3d_hx3h_spans
-                    .contains(&[sp.start_1based(), sp.end_1based()])
-            }) {
-                return;
-            }
+        CofactorProvenance::Geometry3d
+    } else if is_multi_knuckle_structural_metal_motif_id(&m.id) {
+        if !m.spans.is_empty()
+            && m.spans.iter().all(|sp| {
+                is_span_refuted_in_3d(
+                    ctx.refuted_3d_metal_spans,
+                    m.id.as_str(),
+                    sp.start_1based(),
+                    sp.end_1based(),
+                )
+            })
+        {
+            return;
+        }
+        let overlaps_metal_geom = m.spans.iter().any(|sp| {
+            ctx.metal_coordinated_residues
+                .iter()
+                .any(|p| p.get() >= sp.start_1based() && p.get() <= sp.end_1based())
+        });
+        if overlaps_metal_geom {
             CofactorProvenance::Geometry3d
-        } else if is_multi_knuckle_structural_metal_motif_id(&m.id) {
-            if !m.spans.is_empty()
-                && m.spans.iter().all(|sp| {
-                    is_span_refuted_in_3d(
-                        ctx.refuted_3d_metal_spans,
-                        m.id.as_str(),
-                        sp.start_1based(),
-                        sp.end_1based(),
-                    )
-                })
-            {
-                return;
-            }
-            let overlaps_metal_geom = m.spans.iter().any(|sp| {
-                ctx.metal_coordinated_residues
-                    .iter()
-                    .any(|p| p.get() >= sp.start_1based() && p.get() <= sp.end_1based())
-            });
-            if overlaps_metal_geom {
-                CofactorProvenance::Geometry3d
-            } else {
-                CofactorProvenance::Motif1d
-            }
         } else {
             CofactorProvenance::Motif1d
-        };
-        upsert_cofactor_annotation(
-            cofactors,
-            annotation_from_cofactor_hint(&m.name, provenance),
-        );
+        }
+    } else {
+        CofactorProvenance::Motif1d
+    };
+    // INV-D2-PROSITE-3D-EXCLUSIVITY-3: physical mutual exclusivity on curated PROSITE cofactor
+    // signatures:
+    // (1) `heme_c_cxxch` (`PS00190`) is physically impossible if either Cys (`s` or `s+3`) is
+    //     already locked in a verified 3D covalent disulfide bond.
+    // (2) Refute 1D `Motif1d` PROSITE cofactor emission when a full-coverage experimental PDB
+    //     structure (`is_experimental()`, `>= 70%` mapped) carries zero matching `BioLiP2`
+    //     biological ligand of the same `CofactorClass`.
+    if (m.id == "heme_c_cxxch" || m.secondary_id.as_deref() == Some("PS00190"))
+        && !m.spans.is_empty()
+        && !ctx.disulfide_bonded_residues.is_empty()
+    {
+        let any_unbridged = m.spans.iter().any(|sp| {
+            let c1 = sp.start_1based();
+            let c2 = c1.saturating_add(3);
+            let c1_ss = ConstructPos1::new(c1)
+                .is_some_and(|p| ctx.disulfide_bonded_residues.binary_search(&p).is_ok());
+            let c2_ss = ConstructPos1::new(c2)
+                .is_some_and(|p| ctx.disulfide_bonded_residues.binary_search(&p).is_ok());
+            !c1_ss && !c2_ss
+        });
+        if !any_unbridged {
+            return;
+        }
     }
+    let ann = annotation_from_cofactor_hint(&m.name, provenance);
+    if provenance == CofactorProvenance::Motif1d
+        && ctx.has_full_cov_exp_pdb
+        && !ctx
+            .verified_3d_cofactors
+            .iter()
+            .any(|c| c.classify_cofactor() == Some(ann.cofactor_class))
+    {
+        return;
+    }
+    upsert_cofactor_annotation(cofactors, ann);
 }
 
 fn append_sea_autoproteolysis_if_eligible(
@@ -823,7 +971,12 @@ mod tests {
                 refuted_3d_metal_spans: &[],
                 verified_3d_hx3h_spans: &[],
                 metal_coordinated_residues: &[],
+                disulfide_bonded_residues: &[],
+                has_full_cov_exp_pdb: false,
+                verified_3d_cofactors: &[],
                 pdom_sea_spans: &[],
+                pdom_cofactors: &[],
+                raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
             }
         }
 

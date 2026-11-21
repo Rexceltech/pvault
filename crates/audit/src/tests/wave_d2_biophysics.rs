@@ -1,0 +1,424 @@
+//! Comprehensive Wave D2 First-Principles Biophysical & Evolutionary Regression Tests
+//! (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1` .. `INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`).
+
+use super::super::chain_eval::holo_propagate::validate_holo_chain_cofactors;
+use super::super::chain_eval::{
+    ChainAuditExecutionMode, CladeConservationStatus, ContextualMotifContext,
+    partition_chain_motifs,
+};
+use super::super::diagnostics::{
+    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
+};
+use super::super::surface_and_rescue::{
+    ProssRescueAbstention, SerpRescueAbstention, filter_pross_proposals_colloidal_safe,
+};
+use super::super::*;
+use super::fixtures::*;
+use pvault_3d::nerf::BackboneResidueAtoms;
+use pvault_3d::{DisulfideCysPairDto, ProssRescueMutationDto};
+use pvault_core::biophysics::{
+    ConstructCompartmentIntent, ConstructDiagnosticSeverity, MembraneNTermTopology,
+    SignalPeptideOverride, TopologySpanDto, TopologySpanKind,
+    compute_soluble_core_crop_with_anchors_sp_and_intent, is_within_tm_clearance_1based,
+};
+use pvault_core::types::{
+    CofactorCode, PolypeptideSlice, Residue, StructureSource, lookup_pfam_obligate_cofactor,
+};
+use pvault_query::prosite::{MatchedCatalogMotifDto, MotifCatalogSource, MotifCategory};
+
+#[test]
+fn d2_1_soft_d10_zn_thiolate_cage_exempts_oxidizing_shuffle_on_disulfide_in_cytosolic() {
+    let seq: Vec<Residue> = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEHHHHHH"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let mut chain = make_minimal_chain_dto(&seq);
+    chain.surface_audit = Some(ChainSurfaceAuditDto {
+        max_sap_8a: 0.3,
+        folded_surface_residues_count: 40,
+        disulfide_pairs: vec![DisulfideCysPairDto {
+            res_i_1based: cpos(10),
+            res_j_1based: cpos(30),
+            cb_distance_a: 3.9,
+            ca_distance_a: 5.4,
+        }],
+        disulfide_pairs_total_count: 1,
+        exposed_free_cysteines: Vec::new(),
+        exposed_free_cysteines_total_count: 0,
+        buried_free_cysteines_count: 0,
+        metal_coordinated_cysteines_count: 4,
+        metal_coordinated_residues: vec![cpos(40), cpos(43), cpos(55), cpos(58)],
+        protected_interface_residues_count: 0,
+    });
+    let diags = build_test_chain_diagnostics(
+        &chain,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    assert!(
+        !diags.iter().any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"),
+        "Soft d10 Zn-thiolate cage must suppress oxidizing SHuffle/Origami DISULFIDE_IN_CYTOSOLIC warning: {diags:?}"
+    );
+    // Negative control: without metal-coordinated thiolates, DISULFIDE_IN_CYTOSOLIC DOES emit
+    if let Some(ref mut surf) = chain.surface_audit {
+        surf.metal_coordinated_cysteines_count = 0;
+        surf.metal_coordinated_residues.clear();
+    }
+    let diags_plain = build_test_chain_diagnostics(
+        &chain,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    assert!(
+        diags_plain
+            .iter()
+            .any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"),
+        "Non-metal disulfide under Cytosolic intent must emit DISULFIDE_IN_CYTOSOLIC: {diags_plain:?}"
+    );
+}
+
+#[test]
+fn d2_2_and_d2_3_pfam_pdom_cofactor_and_3d_refuted_prosite_exclusivity() {
+    let seq: Vec<Residue> = b"MKTAYIAKCAACHKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQ"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let poly = PolypeptideSlice::full_length(&seq);
+    let heme_c_motif = MatchedCatalogMotifDto {
+        id: "heme_c_cxxch".to_owned(),
+        handle: "@heme_c_cxxch".to_owned(),
+        name: "Cytochrome c Heme-Binding Site (CxxCH)".to_owned(),
+        pattern: "C-x(2)-C-H".to_owned(),
+        category: MotifCategory::CofactorMetal,
+        category_label: "Cofactor/Metal".to_owned(),
+        source: MotifCatalogSource::Curated,
+        description: "Cytochrome c covalent heme-binding signature".to_owned(),
+        is_3di: false,
+        secondary_id: Some("PS00190".to_owned()),
+        spans: vec![cspan(9, 13)],
+        high_frequency: false,
+    };
+    let p450_motif = MatchedCatalogMotifDto {
+        id: "PS00086".to_owned(),
+        handle: "@PS00086".to_owned(),
+        name: "Cytochrome P450 cysteine heme-iron ligand signature".to_owned(),
+        pattern: "[FW]-[SGNH]-x-[GD]-{F}-[RKHPT]-{P}-C-[LIVMFAP]-[GAD]".to_owned(),
+        category: MotifCategory::CofactorMetal,
+        category_label: "Cofactor/Metal".to_owned(),
+        source: MotifCatalogSource::Prosite,
+        description: "Cytochrome P450 cysteine heme-iron ligand signature".to_owned(),
+        is_3di: false,
+        secondary_id: Some("PS00086".to_owned()),
+        spans: vec![cspan(20, 29)],
+        high_frequency: false,
+    };
+    let rsam = lookup_pfam_obligate_cofactor("PF04055").expect("PF04055");
+
+    // 1. Disulfide on Cys9 refutes heme_c_cxxch (`PS00190`), while Pfam PF04055 emits Radical SAM
+    let disulf = [cpos(9), cpos(12)];
+    let mut ctx = ContextualMotifContext {
+        construct_slice: poly,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        has_signal_peptide: false,
+        sp_cleavage_pos: None,
+        tm_helices: 0,
+        raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        target_core_bounds: None,
+        mature_span: None,
+        topology_spans: &[],
+        atoms0: None,
+        gap_runs: &[],
+        projection: None,
+        states_3di: None,
+        refuted_3d_metal_spans: &[],
+        verified_3d_hx3h_spans: &[],
+        metal_coordinated_residues: &[],
+        disulfide_bonded_residues: &disulf,
+        has_full_cov_exp_pdb: false,
+        verified_3d_cofactors: &[],
+        pdom_sea_spans: &[],
+        pdom_cofactors: &[rsam],
+    };
+    let out = partition_chain_motifs(std::slice::from_ref(&heme_c_motif), &ctx);
+    assert!(
+        !out.cofactors.iter().any(|c| c.label.contains("Heme")),
+        "3D disulfide on CxxCH must refute heme_c_cxxch: {:?}",
+        out.cofactors
+    );
+    assert!(
+        out.cofactors
+            .iter()
+            .any(|c| c.label.contains("Radical SAM") && c.provenance == CofactorProvenance::Motif1d),
+        "Pfam PF04055 must emit Radical SAM cofactor: {:?}",
+        out.cofactors
+    );
+
+    // 2. Full-coverage apo experimental PDB refutes 1D PROSITE cofactor (`PS00086`)
+    ctx.disulfide_bonded_residues = &[];
+    ctx.pdom_cofactors = &[];
+    ctx.has_full_cov_exp_pdb = true;
+    let out_apo_exp = partition_chain_motifs(&[heme_c_motif, p450_motif], &ctx);
+    assert!(
+        out_apo_exp.cofactors.is_empty(),
+        "Full-coverage apo experimental PDB with zero matching BioLiP2 ligands must refute 1D PROSITE cofactors: {:?}",
+        out_apo_exp.cofactors
+    );
+}
+
+#[test]
+fn d2_4_holo_propagate_rejects_covalent_glycans_and_glycan_rescued_ca() {
+    let seq: Vec<Residue> = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let atoms: Vec<BackboneResidueAtoms> = (0..seq.len())
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "i < 40 fits exactly in f32")]
+            let x = (i as f32) * 3.8;
+            BackboneResidueAtoms {
+                n: [x - 0.5, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 0.5, 0.0, 0.0],
+                o: [x + 0.5, 1.0, 0.0],
+                cb: [x, 1.5, 0.0],
+            }
+        })
+        .collect();
+    let mut holo_ctx = build_synthetic_precomputed_3d(&seq, atoms, None);
+    holo_ctx.resolved_3d.structure_source = Some(StructureSource::WwPdb);
+    holo_ctx.resolved_3d.primary_accession = Some("1ABC_A".to_owned());
+    holo_ctx.resolved_3d.bound_cofactors = vec![
+        CofactorCode::from_ascii_const(b"MAN"),
+        CofactorCode::from_ascii_const(b"BMA"),
+        CofactorCode::from_ascii_const(b"FUC"),
+        CofactorCode::from_ascii_const(b"GLA"),
+        CofactorCode::from_ascii_const(b"CA"),
+    ];
+    // 1 Asp (idx 36) + 2 non-acidic contacts next to covalent glycans -> must NOT rescue CA
+    holo_ctx.resolved_3d.cofactor_contact_positions = vec![1, 2, 36];
+    let res = validate_holo_chain_cofactors(&holo_ctx, &seq, true);
+    assert!(
+        res.verified_cofactors.is_empty(),
+        "Covalent glycans (MAN/BMA/FUC/GLA) and under-coordinated CA must be rejected: {:?}",
+        res.verified_cofactors
+    );
+}
+
+#[test]
+fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter() {
+    // 1. PROSS colloidal filter blocks basic-protein L->E (pushes pI into 7.4 +- 0.5) and keeps L->K
+    let raw_30: Vec<Residue> = b"KTAYIAKQRQLSFVCSHFSRQLEERLGLIE"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let mk_mut = |pos: u16, wt: char, tgt: char, dsap: f32| ProssRescueMutationDto {
+        position_1based: cpos(pos),
+        wt_aa: wt,
+        target_aa: tgt,
+        wt_sap_8a: 1.5,
+        predicted_delta_sap_8a: dsap,
+        pssm_log2_odds: 1.8,
+        homolog_freq_pct: 55,
+        shannon_entropy_bits: 1.6,
+    };
+    let bad_only = vec![mk_mut(11, 'L', 'E', -0.9)];
+    let kept_bad = filter_pross_proposals_colloidal_safe(&raw_30, 0, &bad_only, 4);
+    assert!(
+        kept_bad.is_empty(),
+        "INV-D2-PROSS-COLLOIDAL-6: L11E pushing basic peptide into pH 7.4 dead-zone must be blocked: {kept_bad:?}"
+    );
+    let mixed = vec![mk_mut(11, 'L', 'E', -0.9), mk_mut(11, 'L', 'K', -0.7)];
+    let kept_mixed = filter_pross_proposals_colloidal_safe(&raw_30, 0, &mixed, 4);
+    assert_eq!(kept_mixed.len(), 1);
+    assert_eq!(kept_mixed[0].target_aa, 'K');
+
+    // 2. NonGlobularExtended SERp abstention & ColloidalChargeBlocked PROSS abstention emit clean Skipped diags
+    let mut chain = make_minimal_chain_dto(&raw_30);
+    chain.surface_audit = Some(ChainSurfaceAuditDto {
+        max_sap_8a: 0.4,
+        folded_surface_residues_count: 25,
+        disulfide_pairs: Vec::new(),
+        disulfide_pairs_total_count: 0,
+        exposed_free_cysteines: Vec::new(),
+        exposed_free_cysteines_total_count: 0,
+        buried_free_cysteines_count: 0,
+        metal_coordinated_cysteines_count: 0,
+        metal_coordinated_residues: Vec::new(),
+        protected_interface_residues_count: 0,
+    });
+    let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        chain: &chain,
+        execution_mode: ChainAuditExecutionMode::FullProtein,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        is_multimer: false,
+        include_rescue: true,
+        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        liability_motifs: &[],
+        nglyc_spans: &[],
+        selenocysteine_positions: &[],
+        raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        quaternary_interface_mask: &[],
+        post_sp_cys_count: chain.cys_count,
+        clade_conservation_status: CladeConservationStatus::Evaluated {
+            homolog_count: 50,
+            neff: 30.0,
+        },
+        pross_abstention: Some(ProssRescueAbstention::ColloidalChargeBlocked),
+        serp_abstention: Some(SerpRescueAbstention::NonGlobularFold),
+        fitness_abstained_pct_id: None,
+        fitness_abstained_centroid: None,
+        fitness_abstained_shallow_neff: None,
+        crop_abstention_reason: None,
+        is_cropped_slice: false,
+    });
+    assert!(
+        diags.iter().any(|d| d.code == "SERP_RESCUE_SKIPPED"
+            && d.severity == ConstructDiagnosticSeverity::Skipped),
+        "Non-globular SERp abstention must emit SERP_RESCUE_SKIPPED: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "PROSS_RESCUE_SKIPPED"
+            && d.severity == ConstructDiagnosticSeverity::Skipped
+            && d.message.contains("isoelectric precipitation")),
+        "Colloidal-blocked PROSS must emit coherent PROSS_RESCUE_SKIPPED: {diags:?}"
+    );
+}
+
+#[test]
+fn d2_8_membrane_nglyc_lumenal_side_and_nilsson_12aa_clearance() {
+    // 1. Nilsson & von Heijne (1993) 12-aa TM clearance boundary
+    let tm_spans = [TopologySpanDto {
+        kind: TopologySpanKind::TransmembraneHelix,
+        span: cspan(100, 120),
+        peak_score: 2.4,
+        heptad_stutters: None,
+        oligomer_state: None,
+        provenance: None,
+    }];
+    assert!(is_within_tm_clearance_1based(89, &tm_spans)); // 11 aa before TM start -> blocked
+    assert!(!is_within_tm_clearance_1based(88, &tm_spans)); // 12 aa before TM start -> allowed
+    assert!(is_within_tm_clearance_1based(131, &tm_spans)); // 11 aa after TM end -> blocked
+    assert!(!is_within_tm_clearance_1based(132, &tm_spans)); // 12 aa after TM end -> allowed
+
+    // 2. Membrane N-glyc active on lumenal sequon >= 12 aa from TM, suppressed on cytosolic & < 12 aa
+    let mut seq = vec![Residue::A; 200];
+    seq[39] = Residue::N;
+    seq[40] = Residue::A;
+    seq[41] = Residue::T;
+    seq[91] = Residue::N;
+    seq[92] = Residue::A;
+    seq[93] = Residue::S;
+    seq[159] = Residue::N;
+    seq[160] = Residue::A;
+    seq[161] = Residue::T;
+    let ctx_mem = ContextualMotifContext {
+        construct_slice: PolypeptideSlice::full_length(&seq),
+        intent: ConstructCompartmentIntent::Membrane,
+        has_signal_peptide: true,
+        sp_cleavage_pos: Some(cpos(20)),
+        tm_helices: 1,
+        raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+        target_core_bounds: None,
+        mature_span: None,
+        topology_spans: &tm_spans,
+        atoms0: None,
+        gap_runs: &[],
+        projection: None,
+        states_3di: None,
+        refuted_3d_metal_spans: &[],
+        verified_3d_hx3h_spans: &[],
+        metal_coordinated_residues: &[],
+        disulfide_bonded_residues: &[],
+        has_full_cov_exp_pdb: false,
+        verified_3d_cofactors: &[],
+        pdom_sea_spans: &[],
+        pdom_cofactors: &[],
+    };
+    let part = partition_chain_motifs(&[], &ctx_mem);
+    assert_eq!(
+        part.nglyc_spans,
+        vec![cspan(40, 43)],
+        "Only lumenal >=12-aa-cleared sequon 40..=43 must survive Membrane filtering: {:?}",
+        part.nglyc_spans
+    );
+}
+
+#[test]
+fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
+    // 1. Type-I (SP + 1 TM) intent-oriented crop: Secreted -> ectodomain; Cytosolic -> intracellular
+    let mut type1 = Vec::new();
+    type1.extend(
+        b"MKLLVLLLLLLVLLLLLLGAAA"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b)),
+    );
+    type1.extend(
+        (0..100).map(|i| [Residue::A, Residue::E, Residue::K, Residue::L, Residue::S][i % 5]),
+    );
+    type1.extend(std::iter::repeat_n(Residue::L, 23));
+    type1.extend(
+        (0..60).map(|i| [Residue::D, Residue::K, Residue::V, Residue::A, Residue::E][i % 5]),
+    );
+    let poly_t1 = PolypeptideSlice::full_length(&type1);
+    let sp_ov = SignalPeptideOverride::curated_flag(true);
+    let crop_sec = compute_soluble_core_crop_with_anchors_sp_and_intent(
+        poly_t1,
+        &[],
+        sp_ov,
+        ConstructCompartmentIntent::Secreted,
+    );
+    let crop_cyto = compute_soluble_core_crop_with_anchors_sp_and_intent(
+        poly_t1,
+        &[],
+        sp_ov,
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    let sp_sec = crop_sec.recommended_span.expect("secreted span");
+    let sp_cyto = crop_cyto.recommended_span.expect("cytosolic span");
+    assert!(
+        sp_sec.end_1based() < 125,
+        "Secreted Type-I crop must select pre-TM1 ectodomain: {sp_sec:?}"
+    );
+    assert!(
+        sp_cyto.start_1based() > 140,
+        "Cytosolic Type-I crop must select post-TM1 intracellular core: {sp_cyto:?}"
+    );
+
+    // 4. Outer-membrane beta-barrel backup ortholog wording (INV-D2-OUTER-MEMBRANE-BETA-BARREL-10)
+    let mut chain = make_minimal_chain_dto(&type1);
+    chain.tm_helices = 0;
+    chain.compartment_hints = vec!["outer_membrane".to_owned()];
+    chain.backup_orthologs = vec![OrthologBackupDto {
+        seq_id: 1,
+        accession: "OMPA_TEST".to_owned(),
+        taxon_label: "Escherichia coli".to_owned(),
+        seq_len: 200,
+        pct_id_to_centroid: 92,
+        pct_id_to_query: Some(90),
+        tm_helices: 0,
+        gravy: -0.2,
+        cys_count: 2,
+        aliphatic_index: 78.0,
+        sequence: "A".repeat(200),
+    }];
+    let diags = build_test_chain_diagnostics(
+        &chain,
+        ConstructCompartmentIntent::Membrane,
+        false,
+        &[],
+        &[],
+    );
+    let ortho_diag = diags
+        .iter()
+        .find(|d| d.code == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
+        .expect("SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE must emit");
+    assert!(
+        ortho_diag.message.contains("beta-barrel") || ortho_diag.message.contains("β-barrel"),
+        "Outer-membrane beta-barrel backup ortholog must use OMP wording instead of alpha-helical TM wording: {}",
+        ortho_diag.message
+    );
+}

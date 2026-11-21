@@ -1240,6 +1240,7 @@ fn format_ph74_crash_reason(pi: f32, z_ph74: f32) -> &'static str {
 pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
     is_multimer: bool,
     nglyc_spans: &[ConstructSpan1],
     out: &mut Vec<ConstructDiagnosticItemDto>,
@@ -1284,7 +1285,13 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     }
 
     append_cytosolic_protein_sol_diagnostics(chain, intent, out);
-    append_secreted_nglyc_diagnostics(chain, intent, nglyc_spans, out);
+    append_secreted_nglyc_diagnostics(
+        chain,
+        intent,
+        raw_membrane_n_term_topology,
+        nglyc_spans,
+        out,
+    );
 }
 
 fn append_cytosolic_protein_sol_diagnostics(
@@ -1374,50 +1381,96 @@ fn append_cytosolic_protein_sol_diagnostics(
 fn append_secreted_nglyc_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
     nglyc_spans: &[ConstructSpan1],
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    if intent == ConstructCompartmentIntent::Secreted {
-        if let Some(&first_span) = nglyc_spans.first() {
-            out.push(
-                ConstructDiagnosticItemDto::for_chain(
-                    chain,
-                    ConstructDiagnosticSeverity::Warning,
-                    ConstructDiagnosticCategory::ChemicalLiability,
-                    Some(first_span),
-                    "SECRETED_N_GLYCOSYLATION",
-                    format!(
-                        "{} N-linked glycosylation sequon(s) (N-{{P}}-[ST]-{{P}}) active under Secreted expression intent (first at {}..={}).",
-                        nglyc_spans.len(),
-                        first_span.start_1based(),
-                        first_span.end_1based()
+    match intent {
+        ConstructCompartmentIntent::Secreted => {
+            if let Some(&first_span) = nglyc_spans.first() {
+                out.push(
+                    ConstructDiagnosticItemDto::for_chain(
+                        chain,
+                        ConstructDiagnosticSeverity::Warning,
+                        ConstructDiagnosticCategory::ChemicalLiability,
+                        Some(first_span),
+                        "SECRETED_N_GLYCOSYLATION",
+                        format!(
+                            "{} N-linked glycosylation sequon(s) (N-{{P}}-[ST]-{{P}}) active under Secreted expression intent (first at {}..={}).",
+                            nglyc_spans.len(),
+                            first_span.start_1based(),
+                            first_span.end_1based()
+                        ),
+                    )
+                    .with_remediation(
+                        "Treat with EndoH/PNGaseF or mutate Asn->Gln if glycan heterogeneity impedes crystallization.",
                     ),
-                )
-                .with_remediation(
-                    "Treat with EndoH/PNGaseF or mutate Asn->Gln if glycan heterogeneity impedes crystallization.",
-                ),
-            );
-        } else {
-            out.push(make_chain_pass_diagnostic(
+                );
+            } else {
+                out.push(make_chain_pass_diagnostic(
+                    chain,
+                    ConstructDiagnosticCategory::ChemicalLiability,
+                    None,
+                    "SECRETED_NGLYC_PASS",
+                    "0 N-linked glycosylation sequons (N-{P}-[ST]-{P}) detected under Secreted expression intent.".to_owned(),
+                ));
+            }
+        }
+        ConstructCompartmentIntent::Membrane => {
+            if raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate {
+                out.push(ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Skipped,
+                    ConstructDiagnosticCategory::ChemicalLiability,
+                    None,
+                    "SECRETED_NGLYC_SKIPPED",
+                    format!(
+                        "Membrane N-linked glycosylation orientation is indeterminate (equal K+R positive-inside counts or 0 TM helices without signal peptide); abstaining from lumenal vs. cytosolic sequon assignment ({} TM-cleared N-X-[S/T] motif(s)).",
+                        nglyc_spans.len()
+                    ),
+                ));
+            } else if let Some(&first_span) = nglyc_spans.first() {
+                out.push(
+                    ConstructDiagnosticItemDto::for_chain(
+                        chain,
+                        ConstructDiagnosticSeverity::Warning,
+                        ConstructDiagnosticCategory::ChemicalLiability,
+                        Some(first_span),
+                        "SECRETED_N_GLYCOSYLATION",
+                        format!(
+                            "{} lumenal/extracellular N-linked glycosylation sequon(s) (N-{{P}}-[ST]-{{P}}, >= 12 aa from TM boundaries) active under Membrane expression intent (first at {}..={}).",
+                            nglyc_spans.len(),
+                            first_span.start_1based(),
+                            first_span.end_1based()
+                        ),
+                    )
+                    .with_remediation(
+                        "Treat with EndoH/PNGaseF, express in GnTI- (HEK293S) cells, or mutate exposed Asn->Gln if glycan heterogeneity impedes structural characterization.",
+                    ),
+                );
+            } else {
+                out.push(make_chain_pass_diagnostic(
+                    chain,
+                    ConstructDiagnosticCategory::ChemicalLiability,
+                    None,
+                    "SECRETED_NGLYC_PASS",
+                    "0 lumenal/extracellular N-linked glycosylation sequons (N-{P}-[ST]-{P}, >= 12 aa from TM boundaries) detected under Membrane expression intent.".to_owned(),
+                ));
+            }
+        }
+        ConstructCompartmentIntent::Cytosolic => {
+            out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
+                ConstructDiagnosticSeverity::Skipped,
                 ConstructDiagnosticCategory::ChemicalLiability,
                 None,
-                "SECRETED_NGLYC_PASS",
-                "0 N-linked glycosylation sequons (N-{P}-[ST]-{P}) detected under Secreted expression intent.".to_owned(),
+                "SECRETED_NGLYC_SKIPPED",
+                format!(
+                    "Expression intent is '{}' (not Secreted/Membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped ({} N-X-[S/T] motif(s) inactive).",
+                    intent.as_str(),
+                    nglyc_spans.len()
+                ),
             ));
         }
-    } else {
-        out.push(ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::ChemicalLiability,
-            None,
-            "SECRETED_NGLYC_SKIPPED",
-            format!(
-                "Expression intent is '{}' (not Secreted); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped ({} N-X-[S/T] motif(s) inactive).",
-                intent.as_str(),
-                nglyc_spans.len()
-            ),
-        ));
     }
 }

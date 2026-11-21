@@ -7,6 +7,7 @@ use super::dto::{
     CysRedoxState, HOTSPOT_HSE_UP_THRESHOLD, HotspotQuadrant, MAX_REPORTED_PROSS_MUTATIONS,
     MAX_REPORTED_SERP_PATCHES, PerResidue3dQuality, ProssRescueMutationDto,
     ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
+    SERP_MAX_EXP_BFACTOR_Z, SERP_MAX_EXP_HALF_BFACTOR, SERP_MIN_PLDDT,
     SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto, compute_experimental_bfactor_z_scores,
 };
 use super::exposure::is_peptide_window_contiguous;
@@ -37,19 +38,12 @@ const fn is_surface_hydrophobic_wt(res: Residue) -> bool {
     )
 }
 
-/// Proposes evolutionarily tolerated surface-solubilizing point mutations (`E16`, Goldenzweig et al.
-/// 2016 PROSS) at solvent-exposed hydrophobic aggregation patches (`SAP-8Å >= 1.25`, `HSE-up <= 12`).
-///
-/// Enforces all 5 safety guards:
-/// 1. Mapped to an active construct position (`construct_pos_1based > 0`) with multi-sequence MSA coverage.
-/// 2. Not a protected catalytic, active-site, disulfide-bridged, or ligand-contact residue.
-/// 3. Non-gap MSA column occupancy $\ge 0.75$ (excludes indel-variable loops).
-/// 4. Surface-exposed residue (`HSE-up <= 12`) with `SAP-8Å >= 0.85`, or exposed hydrophobic
-///    (`L, I, V, F, Y, W, M`) with `SAP-8Å >= 0.45`.
-/// 5. Target polar/charged substitution (`D, E, K, R, N, Q, S, T, H`) has positive evolutionary log-odds
-///    ($\Delta\text{PSSM} \ge 0.0$), homolog frequency $\ge 5\%$, and predicted $\Delta\text{SAP}_{\text{self}} \le -0.15$.
+/// Proposes all ranked evolutionarily tolerated surface-solubilizing point mutations (`E16`,
+/// Goldenzweig et al. 2016 PROSS) without applying the [`MAX_REPORTED_PROSS_MUTATIONS`] cap,
+/// enabling downstream cumulative Bjellqvist colloidal charge/`pI` filtering
+/// (`INV-D2-PROSS-COLLOIDAL-GUARD-6`) to evaluate the complete ranked pool before truncation.
 #[must_use]
-pub fn propose_pross_surface_rescue(
+pub fn propose_pross_surface_rescue_ranked(
     hotspots: &[ResidueSpatialHotspot],
     priors: &[ResidueEvolutionaryPrior],
 ) -> Vec<ProssRescueMutationDto> {
@@ -132,6 +126,18 @@ pub fn propose_pross_surface_rescue(
             .then_with(|| b.pssm_log2_odds.total_cmp(&a.pssm_log2_odds))
             .then_with(|| a.position_1based.cmp(&b.position_1based))
     });
+    proposals
+}
+
+/// Proposes evolutionarily tolerated surface-solubilizing point mutations (`E16`, Goldenzweig et al.
+/// 2016 PROSS) at solvent-exposed hydrophobic aggregation patches (`SAP-8Å >= 1.25`, `HSE-up <= 12`),
+/// truncated to [`MAX_REPORTED_PROSS_MUTATIONS`] (`6`).
+#[must_use]
+pub fn propose_pross_surface_rescue(
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+) -> Vec<ProssRescueMutationDto> {
+    let mut proposals = propose_pross_surface_rescue_ranked(hotspots, priors);
     proposals.truncate(MAX_REPORTED_PROSS_MUTATIONS);
     proposals
 }
@@ -194,6 +200,49 @@ fn build_serp_substitutions(
     (suggested_substitutions, any_guarded)
 }
 
+/// Rejects any candidate `SERp` window touching or immediately flanking (`±1`) a verified
+/// disulfide bridge, metal ligand, or protected interface/pocket residue (Goldschmidt et al. 2007;
+/// `INV-D2-SERP-APPLICABILITY-5`).
+#[inline]
+fn serp_window_touches_protected_or_cys_bond(
+    inp: &SerpEvalInputs<'_>,
+    start: usize,
+    end: usize,
+) -> bool {
+    let n = inp.hotspots.len().min(inp.priors.len());
+    let guard_lo = start.saturating_sub(1);
+    let guard_hi = end.min(n.saturating_sub(1));
+    (guard_lo..=guard_hi).any(|g_idx| {
+        inp.priors[g_idx].is_protected_site
+            || matches!(
+                inp.hotspots[g_idx].cys_redox_state,
+                Some(CysRedoxState::DisulfideBridged | CysRedoxState::MetalCoordinated)
+            )
+    })
+}
+
+/// Returns `true` when residue `idx` fails the Goldschmidt (2007) / Piovesan (2022) `SERp`
+/// folded-loop confidence floor (`pLDDT < 70` on predicted models, or hyper-mobile `B >= 80 Å²`
+/// with `z > 3.5` on experimental models; `INV-D2-SERP-APPLICABILITY-5`).
+#[inline]
+fn serp_residue_fails_quality_guard(inp: &SerpEvalInputs<'_>, idx: usize) -> bool {
+    match inp.quality_track {
+        PerResidue3dQuality::PredictedPlddt(ps) => {
+            ps.get(idx).copied().is_some_and(|p| p < SERP_MIN_PLDDT)
+        }
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            qs.get(idx)
+                .copied()
+                .is_some_and(|q| q >= SERP_MAX_EXP_HALF_BFACTOR)
+                && inp
+                    .exp_z_scores
+                    .and_then(|zs| zs.get(idx).copied())
+                    .is_some_and(|z| z > SERP_MAX_EXP_BFACTOR_Z)
+        }
+        PerResidue3dQuality::Unannotated => false,
+    }
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Window length win_len in 3..=5 and keq_len <= 5 (< 2^24) are exact in IEEE-754 f32 mantissa"
@@ -206,7 +255,9 @@ fn evaluate_serp_window(
     let end = start + win_len;
     let first_pos_typed = inp.priors[start].construct_pos?;
     let first_pos = first_pos_typed.get();
-    if !is_peptide_window_contiguous(inp.atoms, start, end - 1, inp.gap_runs) {
+    if !is_peptide_window_contiguous(inp.atoms, start, end - 1, inp.gap_runs)
+        || serp_window_touches_protected_or_cys_bond(inp, start, end)
+    {
         return None;
     }
 
@@ -220,9 +271,7 @@ fn evaluate_serp_window(
     let mut keq_len = 0usize;
 
     for idx in start..end {
-        if let PerResidue3dQuality::PredictedPlddt(ps) = inp.quality_track
-            && ps.get(idx).copied().is_some_and(|p| p < 50)
-        {
+        if serp_residue_fails_quality_guard(inp, idx) {
             return None;
         }
         let spot = &inp.hotspots[idx];

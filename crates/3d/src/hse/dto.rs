@@ -30,10 +30,23 @@ pub const SAP_8A_PATCH_THRESHOLD: f32 = 0.85;
 /// Tight native $C_\beta - C_\beta$ distance cutoff (`4.50 Å`) for an unconditional 3D disulfide bridge (`|i - j| >= 4`).
 pub const DISULFIDE_CB_CUTOFF_A: f32 = 4.50;
 
-/// Maximum `NeRF` v2 idealized $C_\beta - C_\beta$ distance (`5.30 Å`) for an orientation-verified
-/// 3D disulfide bridge (`|i - j| >= 4`, $d_{C_\beta} < d_{C_\alpha} + 0.30\text{ \AA}$, and convergent
-/// $\overrightarrow{C_\alpha C_\beta}$ vectors, `INV-3D-DISULFIDE-VECTOR-GEOM-1`).
-pub const DISULFIDE_CB_NERF_MAX_A: f32 = 5.30;
+/// Maximum `NeRF` v2 idealized backbone-only $C_\beta - C_\beta$ distance (`4.50 Å`, Engh & Huber 1991;
+/// Petersen et al. 1999) for a non-$\chi$-verified 3D disulfide bridge (`|i - j| >= 4`,
+/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-3D-DISULFIDE-NON-DIVERGENT-4`).
+pub const DISULFIDE_CB_NERF_MAX_A: f32 = 4.50;
+
+/// Minimum predicted `pLDDT` confidence (`>= 70`, Goldschmidt et al. 2007; Piovesan et al. 2022)
+/// required on every residue of a `SERp` crystallization patch (`INV-D2-SERP-APPLICABILITY-5`).
+pub const SERP_MIN_PLDDT: u8 = 70;
+
+/// Maximum Carugo–Argos normalized experimental B-factor $z$-score (`3.5`) paired with high
+/// absolute $B \ge 80.0\text{ \AA}^2$ (`half_b >= 160`) before rejecting hyper-mobile experimental
+/// loops from `SERp` patch proposals (`INV-D2-SERP-APPLICABILITY-5`).
+pub const SERP_MAX_EXP_BFACTOR_Z: f32 = 3.5;
+
+/// Half-B-factor threshold (`160` = `80.0 Å²`) paired with [`SERP_MAX_EXP_BFACTOR_Z`] to reject
+/// hyper-mobile unanchored experimental loops from `SERp` (`INV-D2-SERP-APPLICABILITY-5`).
+pub const SERP_MAX_EXP_HALF_BFACTOR: u8 = 160;
 
 /// Strict $C_\beta - C_\beta$ distance cutoff (`4.20 Å`) required when sequence separation is short
 /// (`2 <= |i - j| <= 3`), preventing false disulfide pairing of `CXXC` $\text{Zn}^{2+}$-coordination motifs.

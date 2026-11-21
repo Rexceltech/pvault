@@ -125,6 +125,28 @@ pub const WATER_AND_UNKNOWN_CCD_CODES: [CofactorCode; 7] = [
     CofactorCode::from_ascii_const(b"WAT"),
 ];
 
+/// Sorted `.rodata` table of canonical covalent post-translational N-/O-glycan monosaccharide CCD
+/// codes (`INV-D2-PDB-HOLO-COORDINATION-4`).
+///
+/// Kept strictly orthogonal to [`BIOLIP2_ARTIFACT_CODES`] and [`ENDOGENOUS_SUBSTRATE_CCD_CODES`]
+/// so `BioLiP2` artifact classification remains bit-identical while `holo_propagate` excludes
+/// covalently attached glycoprotein sugars from rescuing crystallographic cations or emitting
+/// organic cofactor hints.
+pub const COVALENT_GLYCAN_CCD_CODES: [CofactorCode; 12] = [
+    CofactorCode::from_ascii_const(b"BGC"),
+    CofactorCode::from_ascii_const(b"BMA"),
+    CofactorCode::from_ascii_const(b"FUC"),
+    CofactorCode::from_ascii_const(b"GAL"),
+    CofactorCode::from_ascii_const(b"GLA"),
+    CofactorCode::from_ascii_const(b"GLC"),
+    CofactorCode::from_ascii_const(b"MAN"),
+    CofactorCode::from_ascii_const(b"NAG"),
+    CofactorCode::from_ascii_const(b"NDG"),
+    CofactorCode::from_ascii_const(b"NGA"),
+    CofactorCode::from_ascii_const(b"SIA"),
+    CofactorCode::from_ascii_const(b"XYP"),
+];
+
 /// Exact canonical sorted 463-code `BioLiP2` crystallographic solvent/buffer/detergent/artifact CCD table
 /// (`3,704 B` in static `.rodata`, `O(log 463) <= 9` binary search, zero heap allocation).
 ///

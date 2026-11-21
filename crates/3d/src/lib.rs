@@ -56,7 +56,7 @@ pub use crate::hse::{
     is_helical_or_sheet_core_with_gaps, is_residue_in_alpha_helix_3d,
     is_residue_in_alpha_helix_3d_with_gaps, mark_interchain_3d_interface_pair,
     partition_cofactor_contact_clusters, partition_metal_positions_into_knuckle_spans,
-    propose_pross_surface_rescue,
+    propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,

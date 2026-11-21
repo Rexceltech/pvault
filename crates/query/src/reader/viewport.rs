@@ -992,24 +992,38 @@ fn build_multi_col_internal_deletion_mask(
     if last_c <= first_c + 3 {
         return mask;
     }
-    let mut run_start: Option<usize> = None;
-    for c in (first_c + 1)..last_c {
-        let is_conserved_del = query_at_centroid_col[c].is_none()
-            && prof.columns.get(c).is_some_and(|st| {
-                st.occupancy >= 0.70 && passes_smoothed_clade_conservation_gate(st)
-            });
-        if is_conserved_del {
-            run_start.get_or_insert(c);
-        } else if let Some(s) = run_start.take()
-            && c - s >= 3
-        {
-            mask[s..c].fill(true);
+    // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7: within each unbroken internal deletion run strictly inside
+    // `(first_c + 1)..last_c`, count all deleted columns that satisfy the conserved core gate
+    // (`occupancy >= 0.70 && passes_smoothed_clade_conservation_gate`). An unbroken core deletion
+    // (such as a 15-aa amphipathic alpha-helix deletion) destroys conserved hydrophobic core
+    // columns interleaved every 3-4 residues, so >= 3 conserved columns inside the same unbroken
+    // deletion run escalates those conserved sites to `UltraconservedError`.
+    let mut col = first_c + 1;
+    while col < last_c {
+        if query_at_centroid_col[col].is_some() {
+            col += 1;
+            continue;
         }
-    }
-    if let Some(s) = run_start
-        && last_c - s >= 3
-    {
-        mask[s..last_c].fill(true);
+        let run_start = col;
+        while col < last_c && query_at_centroid_col[col].is_none() {
+            col += 1;
+        }
+        let conserved_count = (run_start..col)
+            .filter(|&c| {
+                prof.columns.get(c).is_some_and(|st| {
+                    st.occupancy >= 0.70 && passes_smoothed_clade_conservation_gate(st)
+                })
+            })
+            .count();
+        if conserved_count >= 3 {
+            for (c, slot) in mask.iter_mut().enumerate().take(col).skip(run_start) {
+                if prof.columns.get(c).is_some_and(|st| {
+                    st.occupancy >= 0.70 && passes_smoothed_clade_conservation_gate(st)
+                }) {
+                    *slot = true;
+                }
+            }
+        }
     }
     mask
 }
@@ -1311,5 +1325,68 @@ mod wave5_occupancy_tests {
             },
         );
         assert_eq!(func, Some(ViolationSeverityTier::UltraconservedError));
+    }
+
+    #[test]
+    fn test_wave_d2_interleaved_internal_deletion_run_escalates_conserved_core_columns() {
+        // 20-column centroid; unbroken internal deletion across columns 5..=12 where 3 conserved
+        // columns (5, 7, 10) are interleaved with non-conserved columns inside one deletion run.
+        let mut cols = Vec::with_capacity(20);
+        let mut counts_conserved = [0u32; Residue::COUNT];
+        counts_conserved[0] = 100;
+        let mut counts_variable = [0u32; Residue::COUNT];
+        for slot in counts_variable.iter_mut().take(20) {
+            *slot = 5;
+        }
+        for c in 0..20u16 {
+            let col0 = CentroidCol0::new(c).expect("col0");
+            let is_cons = matches!(c, 5 | 7 | 10);
+            let cnt = if is_cons {
+                &counts_conserved
+            } else {
+                &counts_variable
+            };
+            cols.push(ColumnConservationStats::from_counts(
+                col0,
+                cnt,
+                100,
+                Residue::A,
+            ));
+        }
+        let prof = CladeConservationProfile {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            total_cluster_seqs: 100,
+            matched_seq_count: 100,
+            neff: 80.0,
+            neff_per_sqrt_len: 80.0 / 20.0_f32.sqrt(),
+            foldability_tier: crate::reader::FoldabilityTier::AlphaFold3Ready,
+            centroid_residues: vec![Residue::A; 20],
+            columns: cols,
+        };
+        let mut query_at_col: Vec<Option<(QueryCol0, Residue)>> = (0..20u16)
+            .map(|c| Some((QueryCol0::new(c).expect("q"), Residue::A)))
+            .collect();
+        for slot in &mut query_at_col[5..=12] {
+            *slot = None;
+        }
+        let envelope = AlignedDomainEnvelope {
+            anchored_col_mask: (0..20).map(|c| !(5..=12).contains(&c)).collect(),
+            anchored_centroid_span: Some((0, 19)),
+            anchored_query_span: Some((0, 19)),
+            aligned_domain_residues: 12,
+        };
+        let mask = build_multi_col_internal_deletion_mask(20, &prof, &query_at_col, &envelope);
+        assert!(
+            mask[5] && mask[7] && mask[10],
+            "Interleaved >=3 conserved core deletion run must escalate"
+        );
+        assert!(
+            !mask[6],
+            "Non-conserved deleted column must remain unmarked"
+        );
+        assert!(
+            !mask[0] && !mask[19],
+            "Aligned flanking columns must remain unmarked"
+        );
     }
 }
