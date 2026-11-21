@@ -1079,7 +1079,10 @@ fn test_rm81_pdom_protein_csr_and_domain_arch_dsl() -> anyhow::Result<()> {
 
     let wildcard_any_bm =
         service.evaluate_filter_expr(&FilterExpr::parse("arch = 'SH3_1~*~Pkinase'")?)?;
+    // Protein-scoped `arch` emission (`INV-ARCH-PROTEIN-SCOPED-7`) returns ALL active domains of
+    // both matching proteins (`P00519_HUMAN` and `P12931_HUMAN`).
     let mut expected_wc_any = vec![
+        abl_sh2_sid.get(),
         abl_sh3_sid.get(),
         abl_pk_sid.get(),
         src_sh3_sid.get(),
@@ -1096,9 +1099,10 @@ fn test_rm81_pdom_protein_csr_and_domain_arch_dsl() -> anyhow::Result<()> {
     assert_eq!(wd_range_bm, wd_bm);
 
     // 5. Linker gap bounds: P00519_HUMAN SH2 (120..200) -> SH3_1 (215..275) has linker gap = 215 - 200 - 1 = 14 aa
+    // Protein-scoped emission yields all 3 domain slices of P00519_HUMAN.
     let gap_ok =
         service.evaluate_filter_expr(&FilterExpr::parse("arch = 'SH2-[10..20]->SH3_1'")?)?;
-    assert_eq!(gap_ok.len(), 2);
+    assert_eq!(gap_ok.len(), 3);
     let gap_miss =
         service.evaluate_filter_expr(&FilterExpr::parse("arch = 'SH2-[30..60]->SH3_1'")?)?;
     assert!(gap_miss.is_empty());
@@ -1418,11 +1422,11 @@ fn test_e6_e7_e8_e9_multi_column_sort_abs_pro_pct_and_arch_in() -> anyhow::Resul
         assert_eq!(page.len(), 4);
     }
 
-    // E9: `arch IN (...)` and `arch NOT IN (...)` set membership via `dom.pdom`
+    // E9: `arch IN (...)` and `arch NOT IN (...)` set membership via `dom.pdom` (`INV-ARCH-PROTEIN-SCOPED-7`)
     let arch_in =
         service.evaluate_filter_expr(&FilterExpr::parse("arch IN ('PF00017', 'PF00400')")?)?;
-    // PF00017 (2 SH2 domain rows) + PF00400 (2 WD40 domain rows) = 4 matched domain rows
-    assert_eq!(arch_in.len(), 4);
+    // Matching proteins: P00519_HUMAN (3 domains), P12931_HUMAN (3 domains), Q13547_HUMAN (2 domains) = 8 domain rows
+    assert_eq!(arch_in.len(), 8);
 
     let arch_wd40_only =
         service.evaluate_filter_expr(&FilterExpr::parse("arch IN ('PF00400')")?)?;

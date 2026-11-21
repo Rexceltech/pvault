@@ -132,7 +132,7 @@ struct ConstellationWindowCtx<'a> {
 
 struct ChainScopeCtx<'a> {
     p3d: &'a Arc<StructureVaultReader<LocalP3dMmapStorage>>,
-    coindexed_env: CoindexedP3dEnv<'a>,
+    coindexed_eval: DslEval<'a, LocalMmapStorage, CoindexedP3dEnv<'a>>,
     win_ctx: ConstellationWindowCtx<'a>,
 }
 
@@ -175,9 +175,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             if scope.is_empty() {
                 return Ok(RoaringBitmap::new());
             }
+            let coindexed_env = CoindexedP3dEnv { p3d };
             let ctx = ChainScopeCtx {
                 p3d,
-                coindexed_env: CoindexedP3dEnv { p3d },
+                coindexed_eval: self.with_env(&coindexed_env),
                 win_ctx: ConstellationWindowCtx {
                     parent_reader_kind: reader.entity_kind(),
                     join_idx: None,
@@ -200,9 +201,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             if chain_scope.is_empty() {
                 return Ok(RoaringBitmap::new());
             }
+            let coindexed_env = CoindexedP3dEnv { p3d };
             let ctx = ChainScopeCtx {
                 p3d,
-                coindexed_env: CoindexedP3dEnv { p3d },
+                coindexed_eval: self.with_env(&coindexed_env),
                 win_ctx: ConstellationWindowCtx {
                     parent_reader_kind: reader.entity_kind(),
                     join_idx: Some(join_idx),
@@ -269,9 +271,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         if chain_scope.is_empty() {
             return Ok(RoaringBitmap::new());
         }
+        let coindexed_env = CoindexedP3dEnv { p3d };
         let ctx = ChainScopeCtx {
             p3d,
-            coindexed_env: CoindexedP3dEnv { p3d },
+            coindexed_eval: self.with_env(&coindexed_env),
             win_ctx: ConstellationWindowCtx {
                 parent_reader_kind: self.reader().entity_kind(),
                 join_idx: None,
@@ -411,7 +414,7 @@ fn eval_chain_space_and(
         &mut constellations,
     );
 
-    let coindexed_eval = DslEval::new(&ctx.coindexed_env);
+    let coindexed_eval = ctx.coindexed_eval;
     let mut running = scope.clone();
 
     if !p3d_preds.is_empty() {
@@ -520,7 +523,7 @@ fn eval_chain_space_pred(
     pred: &FieldPredicate,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    let coindexed_eval = DslEval::new(&ctx.coindexed_env);
+    let coindexed_eval = ctx.coindexed_eval;
     match pred {
         FieldPredicate::Has3d(ConformationFilter::With3dEnsemble) => Ok(scope.clone()),
         FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble) => Ok(RoaringBitmap::new()),

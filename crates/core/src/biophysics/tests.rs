@@ -2049,77 +2049,50 @@ fn test_compile_biophys_hybrid_asymmetric_preimages_and_sentinels() {
     use crate::predicates::{ChargeSentinelSide, CompOp, NumericPredicate, SentinelOverlap};
 
     // Acidic lower-sentinel pI (`pi = 1.5`) must NOT fold to empty (covers q == 0).
-    let pi_low = NumericPredicate::Compare {
-        op: CompOp::Eq,
-        val: 1.5,
-    }
-    .compile_biophys_hybrid(BiophysicsMetric::IsoelectricPoint);
+    let pi_low = NumericPredicate::compare(CompOp::Eq, 1.5)
+        .compile_biophys_hybrid(BiophysicsMetric::IsoelectricPoint);
     assert!(!pi_low.possible.is_always_false());
     assert!(pi_low.is_narrow_sub_bin);
 
     // Off-grid pI (`pi = 5.02`) must cover adjacent possible bins.
-    let pi_off = NumericPredicate::Compare {
-        op: CompOp::Eq,
-        val: 5.02,
-    }
-    .compile_biophys_hybrid(BiophysicsMetric::IsoelectricPoint);
+    let pi_off = NumericPredicate::compare(CompOp::Eq, 5.02)
+        .compile_biophys_hybrid(BiophysicsMetric::IsoelectricPoint);
     assert!(!pi_off.possible.is_always_false());
     assert!(pi_off.is_narrow_sub_bin);
 
     // `charge = 63.25` overlaps both q=+126 and sentinel q=+127 -> Mixed (never SentinelOnly).
-    let q_edge = NumericPredicate::Compare {
-        op: CompOp::Eq,
-        val: 63.25,
-    }
-    .compile_biophys_hybrid(BiophysicsMetric::NetChargePh74);
+    let q_edge = NumericPredicate::compare(CompOp::Eq, 63.25)
+        .compile_biophys_hybrid(BiophysicsMetric::NetChargePh74);
     assert_eq!(q_edge.sentinel_overlap, SentinelOverlap::Mixed);
     assert_eq!(q_edge.charge_sentinel_side, ChargeSentinelSide::PosOnly);
 
     // `charge > 70.0` and `charge < -70.0` are purely above/below saturation -> SentinelOnly.
-    let q_pos = NumericPredicate::Compare {
-        op: CompOp::Gt,
-        val: 70.0,
-    }
-    .compile_biophys_hybrid(BiophysicsMetric::NetChargePh74);
+    let q_pos = NumericPredicate::compare(CompOp::Gt, 70.0)
+        .compile_biophys_hybrid(BiophysicsMetric::NetChargePh74);
     assert_eq!(q_pos.sentinel_overlap, SentinelOverlap::SentinelOnly);
     assert_eq!(q_pos.charge_sentinel_side, ChargeSentinelSide::PosOnly);
 
-    let q_neg = NumericPredicate::Compare {
-        op: CompOp::Lt,
-        val: -70.0,
-    }
-    .compile_biophys_hybrid(BiophysicsMetric::NetChargePh74);
+    let q_neg = NumericPredicate::compare(CompOp::Lt, -70.0)
+        .compile_biophys_hybrid(BiophysicsMetric::NetChargePh74);
     assert_eq!(q_neg.sentinel_overlap, SentinelOverlap::SentinelOnly);
     assert_eq!(q_neg.charge_sentinel_side, ChargeSentinelSide::NegOnly);
 
     // `a280 = 5.09` is Mixed; `a280 > 6.0` is SentinelOnly.
-    let a280_edge = NumericPredicate::Compare {
-        op: CompOp::Eq,
-        val: 5.09,
-    }
-    .compile_biophys_hybrid(BiophysicsMetric::Uv280Extinction);
+    let a280_edge = NumericPredicate::compare(CompOp::Eq, 5.09)
+        .compile_biophys_hybrid(BiophysicsMetric::Uv280Extinction);
     assert_eq!(a280_edge.sentinel_overlap, SentinelOverlap::Mixed);
 
-    let a280_hi = NumericPredicate::Compare {
-        op: CompOp::Gt,
-        val: 6.0,
-    }
-    .compile_biophys_hybrid(BiophysicsMetric::Uv280Extinction);
+    let a280_hi = NumericPredicate::compare(CompOp::Gt, 6.0)
+        .compile_biophys_hybrid(BiophysicsMetric::Uv280Extinction);
     assert_eq!(a280_hi.sentinel_overlap, SentinelOverlap::SentinelOnly);
 
     // `mw > 700_000` and `cys > 255` are SentinelOnly and never statically false.
-    let mw_hi = NumericPredicate::Compare {
-        op: CompOp::Gt,
-        val: 700_000.0,
-    }
-    .compile_biophys_hybrid(BiophysicsMetric::MolecularWeightDa);
+    let mw_hi = NumericPredicate::compare(CompOp::Gt, 700_000.0)
+        .compile_biophys_hybrid(BiophysicsMetric::MolecularWeightDa);
     assert_eq!(mw_hi.sentinel_overlap, SentinelOverlap::SentinelOnly);
 
-    let cys_hi = NumericPredicate::Compare {
-        op: CompOp::Gt,
-        val: 255.0,
-    }
-    .compile_biophys_hybrid(BiophysicsMetric::CysCount);
+    let cys_hi = NumericPredicate::compare(CompOp::Gt, 255.0)
+        .compile_biophys_hybrid(BiophysicsMetric::CysCount);
     assert_eq!(cys_hi.sentinel_overlap, SentinelOverlap::SentinelOnly);
     assert!(!cys_hi.possible.is_always_false());
 }

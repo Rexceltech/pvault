@@ -80,12 +80,12 @@ pub(crate) fn split_bare_p3d_predicate_negation(
             BareP3dPolarity::NegatedComplement,
         ),
         FieldPredicate::Structure3d { metric, pred: np } => {
-            let (pos_np, is_neg) = np.split_negation();
-            if is_neg {
+            let (pos_pred, polarity) = np.split_negation();
+            if polarity.is_negated() {
                 (
                     Cow::Owned(FieldPredicate::Structure3d {
                         metric: *metric,
-                        pred: pos_np,
+                        pred: NumericPredicate::positive(pos_pred.clone()),
                     }),
                     BareP3dPolarity::NegatedComplement,
                 )

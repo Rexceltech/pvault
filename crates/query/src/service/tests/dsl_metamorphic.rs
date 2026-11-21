@@ -14,11 +14,15 @@ use pvault_test_utils::proptest_strategies::arb_adversarial_utf8_string;
 use roaring::RoaringBitmap;
 use tempfile::TempDir;
 
-use crate::dsl::eval::DslEval;
+use crate::dsl::eval::{DslEval, EvalContext};
 use crate::dsl::{
-    FilterExpr, MetadataFilterSpec, QueryStatement, optimize_filter_expr_with_curated_sp,
+    FilterExpr, FilterFloatPrecision, MetadataFilterSpec, OptimizerConfig, QueryStatement,
+    optimize_filter_expr_with_config,
 };
-use crate::service::{VaultService, eval_p3d_chain_filter_expr};
+use crate::service::{
+    QueryStatementExecOptions, QueryStatementOutcome, VaultCatalog, VaultService,
+    eval_p3d_chain_filter_expr, eval_p3d_chain_filter_expr_with_precision,
+};
 
 struct MetamorphicFixtures {
     _tmp: TempDir,
@@ -76,26 +80,38 @@ fn arb_1d_dsl_leaf() -> impl Strategy<Value = String> {
     proptest::sample::select(&[
         "ABS(gravy - 0.0) < 0.5",
         "ABS(gravy - 0.0) <= 1.2",
+        "ABS(gravy) < 0.5",
         "ABS(charge - 0) >= 10",
+        "ABS(charge) <= 2",
         "ABS(charge - 0) > 100",
         "ABS(charge - 0) = 0",
         "ABS(charge - 0) != 0",
         "ABS(charge - 0) < -1e-2",
         "ABS(pi - 7.0) <= 2.5",
+        "(pi < 6.50995 OR pi = 6.50995)",
+        "n_term_gravy(20) != 0.0",
+        "c_term_charge(16) != 0.0",
         "tax_id NOT IN 1..20000",
         "len NOT IN 10..200",
         "pe != 1",
         "gene LIKE 'KIN%'",
         "gene ILIKE 'fmn%'",
         "gene ENDS_WITH '1'",
+        "gene IN ('*')",
         "accession = 'sp|P91*'",
         "description ^= 'Multi'",
         "description ~= 'α-subunit'",
         "description !~= '€'",
         "ec = '2.*.*'",
+        "ec IN ('*')",
         "ec ^= '2.7'",
         "ec = '1.1.1.1'",
         "species = 'sapiens'",
+        "species = 'HUMAN'",
+        "species ^= 'HUM'",
+        "species ENDS_WITH 'MAN'",
+        "species ~= 'HUMAN'",
+        "species IN ('HUMAN*')",
         "species ^= 'Homo'",
         "species ~= 'musculus'",
         "motif = '(CK){2}'",
@@ -131,15 +147,22 @@ fn arb_p3d_dsl_leaf() -> impl Strategy<Value = String> {
         "chain_count >= 2",
         "source = 'pdb'",
         "cofactor != '*'",
+        "cofactor IN ('*')",
         "cofactor = 'ZN'",
         "plddt >= 85",
         "resolution <= 2.0",
+        "ABS(resolution - 2.0) < 0.5",
+        "ABS(resolution - 2.0) <= 0.5",
+        "ABS(resolution - 2.5) != 0",
+        "ABS(helix_pct - 50.0) < 20.0",
+        "ABS(b_factor - 20.0) != 5.0",
         "triad = 'C#1-C#2:1.0..25.0'",
         "triad = 'Ser1-His2:1.0..25.0'",
         "triad != 'C#1-C#2:1.0..25.0'",
         "chain(source = 'pdb' AND resolution <= 2.0 AND len <= 350)",
         "chain(motif = '(CK){2}' AND cofactor = 'ZN')",
         "chain(plddt >= 90)",
+        "chain(pi >= 4.0 AND pi <= 9.0)",
         "len >= 1000",
         "FALSE",
     ])
@@ -166,22 +189,40 @@ fn assert_metamorphic_laws(
     a_str: &str,
     b_str: &str,
 ) -> Result<(), TestCaseError> {
+    for fp in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+        assert_metamorphic_laws_with_precision(svc, universe, a_str, b_str, fp)?;
+    }
+    Ok(())
+}
+
+fn assert_metamorphic_laws_with_precision(
+    svc: &VaultService<LocalMmapStorage>,
+    universe: &RoaringBitmap,
+    a_str: &str,
+    b_str: &str,
+    float_precision: FilterFloatPrecision,
+) -> Result<(), TestCaseError> {
     let curated_sp = svc.reader().has_curated_signal_peptide();
+    let eval_ctx = EvalContext::new(float_precision);
+    let opt_cfg = OptimizerConfig::for_vault(curated_sp, float_precision);
     let eval_checked = |raw: &str| -> Result<RoaringBitmap, TestCaseError> {
         let expr = FilterExpr::parse(raw)
             .unwrap_or_else(|e| panic!("generated DSL must parse `{raw}`: {e}"));
-        let unopt = DslEval::new(svc)
+        let unopt = DslEval::new(svc, eval_ctx)
             .evaluate_filter_expr_unoptimized(&expr)
-            .unwrap_or_else(|e| panic!("unoptimized eval `{raw}` failed: {e}"));
-        let opt_plan = optimize_filter_expr_with_curated_sp(&expr, curated_sp);
-        let opt = DslEval::new(svc)
+            .unwrap_or_else(|e| {
+                panic!("unoptimized eval `{raw}` ({float_precision:?}) failed: {e}")
+            });
+        let opt_plan = optimize_filter_expr_with_config(&expr, opt_cfg);
+        let opt = DslEval::new(svc, eval_ctx)
             .evaluate_filter_expr(&opt_plan.expr)
-            .unwrap_or_else(|e| panic!("optimized eval `{raw}` failed: {e}"));
+            .unwrap_or_else(|e| panic!("optimized eval `{raw}` ({float_precision:?}) failed: {e}"));
         prop_assert_eq!(
             &unopt,
             &opt,
-            "optimizer invariance violated for `{}` (opt={:?})",
+            "optimizer invariance violated for `{}` under {:?} (opt={:?})",
             raw,
+            float_precision,
             opt_plan.expr
         );
         Ok(opt)
@@ -196,21 +237,24 @@ fn assert_metamorphic_laws(
     prop_assert_eq!(
         &(&bm_a | &bm_not_a),
         universe,
-        "Excluded Middle union failed for `{}`",
-        a_str
+        "Excluded Middle union failed for `{}` under {:?}",
+        a_str,
+        float_precision
     );
     prop_assert!(
         (&bm_a & &bm_not_a).is_empty(),
-        "Excluded Middle intersection failed for `{}`",
-        a_str
+        "Excluded Middle intersection failed for `{}` under {:?}",
+        a_str,
+        float_precision
     );
 
     // 2. Double Negation: NOT (NOT A) == A
     prop_assert_eq!(
         &bm_not_not_a,
         &bm_a,
-        "Double Negation failed for `{}`",
-        a_str
+        "Double Negation failed for `{}` under {:?}",
+        a_str,
+        float_precision
     );
 
     // 3. De Morgan: NOT (A AND B) == NOT A OR NOT B, and NOT (A OR B) == NOT A AND NOT B
@@ -219,36 +263,47 @@ fn assert_metamorphic_laws(
     prop_assert_eq!(
         dm_and_lhs,
         dm_and_rhs,
-        "De Morgan AND failed for A=`{}`, B=`{}`",
+        "De Morgan AND failed for A=`{}`, B=`{}` under {:?}",
         a_str,
-        b_str
+        b_str,
+        float_precision
     );
     let dm_or_lhs = eval_checked(&format!("NOT (({a_str}) OR ({b_str}))"))?;
     let dm_or_rhs = eval_checked(&format!("(NOT ({a_str})) AND (NOT ({b_str}))"))?;
     prop_assert_eq!(
         dm_or_lhs,
         dm_or_rhs,
-        "De Morgan OR failed for A=`{}`, B=`{}`",
+        "De Morgan OR failed for A=`{}`, B=`{}` under {:?}",
         a_str,
-        b_str
+        b_str,
+        float_precision
     );
 
-    // 4. Union Bound & Identity: |A OR B| <= |A| + |B| and A AND (B OR seq_id = 999999999) == A AND B
+    // 4. Union Monotonicity, Bound & Identity: A ⊆ (A OR B), B ⊆ (A OR B), |A OR B| <= |A| + |B|
     let bm_or = eval_checked(&format!("({a_str}) OR ({b_str})"))?;
     prop_assert!(
-        bm_or.len() <= bm_a.len() + bm_b.len(),
-        "Union bound violated for A=`{}`, B=`{}`",
+        bm_a.is_subset(&bm_or) && bm_b.is_subset(&bm_or),
+        "Disjunction monotonicity violated for A=`{}`, B=`{}` under {:?}",
         a_str,
-        b_str
+        b_str,
+        float_precision
+    );
+    prop_assert!(
+        bm_or.len() <= bm_a.len() + bm_b.len(),
+        "Union bound violated for A=`{}`, B=`{}` under {:?}",
+        a_str,
+        b_str,
+        float_precision
     );
     let bm_and = eval_checked(&format!("({a_str}) AND ({b_str})"))?;
     let bm_and_id = eval_checked(&format!("({a_str}) AND (({b_str}) OR seq_id = 999999999)"))?;
     prop_assert_eq!(
         bm_and_id,
         bm_and,
-        "OR-identity violated for A=`{}`, B=`{}`",
+        "OR-identity violated for A=`{}`, B=`{}` under {:?}",
         a_str,
-        b_str
+        b_str,
+        float_precision
     );
     Ok(())
 }
@@ -412,6 +467,406 @@ fn test_dsl_hardening_r2_set_algebra_pe_species_wildcards_query_stmt_and_prosite
     );
 
     assert_dsl_hardening_r2_wildcards_query_stmt_and_prosite_modes(fx);
+}
+
+#[test]
+fn test_dsl_algebra_bugs_1_2_3_p3d_abs_and_chain_exact() {
+    let fx = &*METAMORPHIC_FIXTURES;
+    let eval_p3d = |q: &str, fp: FilterFloatPrecision| {
+        fx.p3d_svc
+            .evaluate_filter_expr_with_precision(&FilterExpr::parse(q).expect(q), fp)
+            .expect(q)
+    };
+
+    // Bug #1: Atomic open Interval for ABS(<3d_metric> - c) < d preserves `< ⊆ <=` on multi-chain .p3d
+    for (lt_q, le_q) in [
+        (
+            "ABS(resolution - 2.0) < 0.5",
+            "ABS(resolution - 2.0) <= 0.5",
+        ),
+        (
+            "ABS(b_factor - 25.0) < 10.0",
+            "ABS(b_factor - 25.0) <= 10.0",
+        ),
+        (
+            "ABS(helix_pct - 50.0) < 25.0",
+            "ABS(helix_pct - 50.0) <= 25.0",
+        ),
+        ("ABS(plddt - 80.0) < 15.0", "ABS(plddt - 80.0) <= 15.0"),
+    ] {
+        let lt_bm = eval_p3d(lt_q, FilterFloatPrecision::Quantized);
+        let le_bm = eval_p3d(le_q, FilterFloatPrecision::Quantized);
+        assert!(
+            lt_bm.is_subset(&le_bm),
+            "Bug #1 violated: `{lt_q}` ({lt_bm:?}) not subset of `{le_q}` ({le_bm:?})"
+        );
+    }
+
+    // Bug #2: ABS(<3d_metric> - c) != 0 <=> m != c and ABS(m - c) != d <=> NOT (ABS(m - c) = d)
+    for (m, c, d) in [
+        ("resolution", "2.5", "0.5"),
+        ("b_factor", "20.0", "5.0"),
+        ("plddt", "90.0", "5.0"),
+    ] {
+        let abs_ne0 = eval_p3d(
+            &format!("ABS({m} - {c}) != 0"),
+            FilterFloatPrecision::Quantized,
+        );
+        let direct_ne = eval_p3d(&format!("{m} != {c}"), FilterFloatPrecision::Quantized);
+        assert_eq!(abs_ne0, direct_ne, "Bug #2 failed for ABS({m} - {c}) != 0");
+
+        let abs_ned = eval_p3d(
+            &format!("ABS({m} - {c}) != {d}"),
+            FilterFloatPrecision::Quantized,
+        );
+        let not_abs_eqd = eval_p3d(
+            &format!("NOT (ABS({m} - {c}) = {d})"),
+            FilterFloatPrecision::Quantized,
+        );
+        assert_eq!(
+            abs_ned, not_abs_eqd,
+            "Bug #2 failed for ABS({m} - {c}) != {d}"
+        );
+    }
+
+    // Bug #3: chain(...) propagates PRECISION EXACT identically to FROM structures
+    let first_chain_sid = pvault_core::types::SeqId::new(0).expect("sid0");
+    let first_chain_res = fx
+        .p3d_reader
+        .companion_p1d()
+        .decode_sequence(first_chain_sid)
+        .expect("decode chain 0");
+    let exact_pi = pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(
+        pvault_core::types::PolypeptideSlice::full_length(&first_chain_res),
+    )
+    .pi;
+    let narrow_q = format!(
+        "chain(pi >= {:.5} AND pi <= {:.5})",
+        exact_pi - 0.002,
+        exact_pi + 0.002
+    );
+    let from_vault = eval_p3d(&narrow_q, FilterFloatPrecision::Exact);
+    let from_structures_chains = eval_p3d_chain_filter_expr_with_precision(
+        &fx.p3d_reader,
+        &[&fx.p3d_svc],
+        &FilterExpr::parse(&narrow_q).expect("narrow"),
+        FilterFloatPrecision::Exact,
+    )
+    .expect("structures exact");
+    let expected_vault_seqs = crate::service::collect_service_seq_ids_for_chains(
+        &fx.p3d_svc,
+        &fx.p3d_reader,
+        &from_structures_chains,
+        None,
+    );
+    assert!(
+        !from_vault.is_empty(),
+        "narrow exact chain(pi) query `{narrow_q}` should match at least chain 0's protein"
+    );
+    assert_eq!(
+        from_vault, expected_vault_seqs,
+        "Bug #3: PRECISION EXACT chain(pi) diverged between FROM <vault> and FROM structures"
+    );
+}
+
+#[test]
+fn test_dsl_algebra_bugs_4_and_7_epsilon_and_terminal_window_demorgan() {
+    let fx = &*METAMORPHIC_FIXTURES;
+    let eval_ext = |q: &str, fp: FilterFloatPrecision| {
+        fx.extremes_svc
+            .evaluate_filter_expr_with_precision(&FilterExpr::parse(q).expect(q), fp)
+            .expect(q)
+    };
+
+    // Bug #4: Unified 1e-5 epsilon + Disjunction Monotonicity within [1e-5, 1e-4]
+    let seq0_res = fx
+        .extremes_svc
+        .reader()
+        .decode_sequence(pvault_core::types::SeqId::new(0).expect("sid0"))
+        .expect("seq0");
+    let seq0_pi = pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(
+        pvault_core::types::PolypeptideSlice::full_length(&seq0_res),
+    )
+    .pi;
+    for delta in [-5e-5_f32, -5e-6_f32, 0.0_f32, 5e-6_f32, 5e-5_f32] {
+        let v = seq0_pi + delta;
+        let q_lt_or_eq = format!("(pi < {v:.7} OR pi = {v:.7})");
+        let q_le = format!("pi <= {v:.7}");
+        let q_gt_or_eq = format!("(pi > {v:.7} OR pi = {v:.7})");
+        let q_ge = format!("pi >= {v:.7}");
+        let q_eq = format!("pi = {v:.7}");
+        assert_eq!(
+            eval_ext(&q_lt_or_eq, FilterFloatPrecision::Exact),
+            eval_ext(&q_le, FilterFloatPrecision::Exact),
+            "Bug #4: (pi < v OR pi = v) != (pi <= v) at v={v}"
+        );
+        assert_eq!(
+            eval_ext(&q_gt_or_eq, FilterFloatPrecision::Exact),
+            eval_ext(&q_ge, FilterFloatPrecision::Exact),
+            "Bug #4: (pi > v OR pi = v) != (pi >= v) at v={v}"
+        );
+        assert!(
+            eval_ext(&q_eq, FilterFloatPrecision::Exact)
+                .is_subset(&eval_ext(&q_lt_or_eq, FilterFloatPrecision::Exact)),
+            "Bug #4: disjunction monotonicity violated at v={v}"
+        );
+    }
+
+    // Bug #7: TerminalWindowPredicate pre-polarity intactness gating on truncated fragments
+    verify_bug7_terminal_window_demorgan();
+}
+
+fn verify_bug7_terminal_window_demorgan() {
+    use pvault_core::types::{EntropyBin, SequenceTermini, TopologyMode};
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+
+    let tmp = TempDir::new().expect("tmp");
+    let vpath = tmp.path().join("trunc_term.pvault");
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+    let aa: Vec<pvault_core::types::Residue> = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKL"
+        .iter()
+        .filter_map(|&b| pvault_core::types::Residue::from_ascii(b))
+        .collect();
+    let terms = [
+        ("INTACT_BOTH", SequenceTermini::BOTH_INTACT),
+        ("TRUNC_N", SequenceTermini::from_flags(false, true)),
+        ("TRUNC_C", SequenceTermini::from_flags(true, false)),
+        ("TRUNC_BOTH", SequenceTermini::NONE),
+    ];
+    for (idx, (acc, term)) in terms.into_iter().enumerate() {
+        let mut m = IngestMember::centroid(
+            acc.to_owned(),
+            acc.to_owned(),
+            None,
+            u16::try_from(aa.len()).expect("len"),
+        );
+        m.termini = term;
+        w.add_cluster(IngestCluster {
+            family_id_name: format!("F{idx}"),
+            family_accession: String::new(),
+            col_entropy_bins: vec![EntropyBin::Conserved; aa.len()],
+            centroid: aa.clone(),
+            members: vec![m],
+        })
+        .expect("add cluster");
+    }
+    w.finish(&vpath).expect("finish");
+    let reader = Arc::new(
+        pvault_storage::reader::VaultReader::open(LocalMmapStorage::open(&vpath).expect("open"))
+            .expect("reader"),
+    );
+    let svc = VaultService::new(reader);
+    for (ne_q, not_eq_q, trunc_q) in [
+        (
+            "n_term_gravy(20) != 0.0",
+            "NOT (n_term_gravy(20) = 0.0)",
+            "has_intact_n_term = false AND n_term_gravy(20) != 0.0",
+        ),
+        (
+            "c_term_charge(16) != 0.0",
+            "NOT (c_term_charge(16) = 0.0)",
+            "has_intact_c_term = false AND c_term_charge(16) != 0.0",
+        ),
+    ] {
+        let bm_ne = svc
+            .evaluate_filter_expr(&FilterExpr::parse(ne_q).expect(ne_q))
+            .expect(ne_q);
+        let bm_not_eq = svc
+            .evaluate_filter_expr(&FilterExpr::parse(not_eq_q).expect(not_eq_q))
+            .expect(not_eq_q);
+        assert_eq!(bm_ne, bm_not_eq, "Bug #7 De Morgan failed for `{ne_q}`");
+        let bm_trunc = svc
+            .evaluate_filter_expr(&FilterExpr::parse(trunc_q).expect(trunc_q))
+            .expect(trunc_q);
+        assert_eq!(
+            bm_trunc.len(),
+            2,
+            "Bug #7: truncated fragments must satisfy `{trunc_q}`"
+        );
+    }
+}
+
+#[test]
+fn test_dsl_algebra_bug_9_species_mnemonic_unified() {
+    let fx = &*METAMORPHIC_FIXTURES;
+    let eval_ext = |q: &str, fp: FilterFloatPrecision| {
+        fx.extremes_svc
+            .evaluate_filter_expr_with_precision(&FilterExpr::parse(q).expect(q), fp)
+            .expect(q)
+    };
+
+    // Bug #9: Unified species mnemonic resolution (`=` ⊆ `^=` ⊆ `~=` and `=` ⊆ `ENDS_WITH` ⊆ `~=`)
+    for tok in ["HUMAN", "9606", "Homo sapiens"] {
+        let eq = eval_ext(
+            &format!("species = '{tok}'"),
+            FilterFloatPrecision::Quantized,
+        );
+        let pfx = eval_ext(
+            &format!("species ^= '{tok}'"),
+            FilterFloatPrecision::Quantized,
+        );
+        let sfx = eval_ext(
+            &format!("species ENDS_WITH '{tok}'"),
+            FilterFloatPrecision::Quantized,
+        );
+        let sub = eval_ext(
+            &format!("species ~= '{tok}'"),
+            FilterFloatPrecision::Quantized,
+        );
+        assert!(!eq.is_empty(), "expected non-empty species = '{tok}'");
+        assert!(eq.is_subset(&pfx), "species = '{tok}' must be ⊆ ^= '{tok}'");
+        assert!(
+            pfx.is_subset(&sub),
+            "species ^= '{tok}' must be ⊆ ~= '{tok}'"
+        );
+        assert!(
+            eq.is_subset(&sfx),
+            "species = '{tok}' must be ⊆ ENDS_WITH '{tok}'"
+        );
+        assert!(
+            sfx.is_subset(&sub),
+            "species ENDS_WITH '{tok}' must be ⊆ ~= '{tok}'"
+        );
+    }
+    let eq_human = eval_ext("species = 'HUMAN'", FilterFloatPrecision::Quantized);
+    assert!(eq_human.is_subset(&eval_ext(
+        "species ^= 'HUM'",
+        FilterFloatPrecision::Quantized
+    )));
+    assert!(eq_human.is_subset(&eval_ext(
+        "species ENDS_WITH 'MAN'",
+        FilterFloatPrecision::Quantized
+    )));
+    assert!(eq_human.is_subset(&eval_ext(
+        "species ~= 'HUMAN'",
+        FilterFloatPrecision::Quantized
+    )));
+}
+
+#[test]
+fn test_dsl_algebra_bug_10_string_inset_wildcard_parity() {
+    let fx = &*METAMORPHIC_FIXTURES;
+    let eval_p3d = |q: &str, fp: FilterFloatPrecision| {
+        fx.p3d_svc
+            .evaluate_filter_expr_with_precision(&FilterExpr::parse(q).expect(q), fp)
+            .expect(q)
+    };
+    let eval_ext = |q: &str, fp: FilterFloatPrecision| {
+        fx.extremes_svc
+            .evaluate_filter_expr_with_precision(&FilterExpr::parse(q).expect(q), fp)
+            .expect(q)
+    };
+
+    // Bug #10: Singleton `IN` / `NOT IN` parity with `=` / `!=` across all string/wildcard fields
+    for (field, val) in [
+        ("ec", "*"),
+        ("ec", "2.*"),
+        ("gene", "*"),
+        ("gene", "KIN%"),
+        ("species", "*"),
+        ("species", "HUMAN*"),
+        ("accession", "*"),
+        ("accession", "sp|P91*"),
+        ("family", "*"),
+        ("description", "*"),
+    ] {
+        let eq = eval_ext(
+            &format!("{field} = '{val}'"),
+            FilterFloatPrecision::Quantized,
+        );
+        let in1 = eval_ext(
+            &format!("{field} IN ('{val}')"),
+            FilterFloatPrecision::Quantized,
+        );
+        assert_eq!(
+            eq, in1,
+            "Bug #10: {field} IN ('{val}') != {field} = '{val}'"
+        );
+
+        let ne = eval_ext(
+            &format!("{field} != '{val}'"),
+            FilterFloatPrecision::Quantized,
+        );
+        let not_in1 = eval_ext(
+            &format!("{field} NOT IN ('{val}')"),
+            FilterFloatPrecision::Quantized,
+        );
+        assert_eq!(
+            ne, not_in1,
+            "Bug #10: {field} NOT IN ('{val}') != {field} != '{val}'"
+        );
+    }
+    assert_eq!(
+        eval_p3d("cofactor IN ('*')", FilterFloatPrecision::Quantized),
+        eval_p3d("cofactor = '*'", FilterFloatPrecision::Quantized)
+    );
+    assert_eq!(
+        eval_p3d("cofactor NOT IN ('*')", FilterFloatPrecision::Quantized),
+        eval_p3d("cofactor != '*'", FilterFloatPrecision::Quantized)
+    );
+}
+
+#[test]
+fn test_dsl_ergonomics_abs_single_arg_and_select_hinge_demand_gating() {
+    let fx = &*METAMORPHIC_FIXTURES;
+    let eval_ext = |q: &str, fp: FilterFloatPrecision| {
+        fx.extremes_svc
+            .evaluate_filter_expr_with_precision(&FilterExpr::parse(q).expect(q), fp)
+            .expect(q)
+    };
+
+    assert_eq!(
+        eval_ext("ABS(charge) <= 2", FilterFloatPrecision::Quantized),
+        eval_ext("ABS(charge - 0) <= 2", FilterFloatPrecision::Quantized)
+    );
+    assert_eq!(
+        eval_ext("ABS(gravy) < 0.5", FilterFloatPrecision::Exact),
+        eval_ext("ABS(gravy - 0.0) < 0.5", FilterFloatPrecision::Exact)
+    );
+
+    let catalog = VaultCatalog::new("p3d_fl", fx.p3d_svc.clone());
+    let default_out = catalog
+        .execute_query_statement(
+            "FROM structures WHERE conformations >= 2 LIMIT 5",
+            QueryStatementExecOptions::default(),
+        )
+        .expect("default structures query");
+    let QueryStatementOutcome::Structures(default_rep) = default_out else {
+        panic!("expected Structures");
+    };
+    assert!(!default_rep.chains.is_empty());
+    assert!(
+        default_rep
+            .chains
+            .iter()
+            .all(|c| c.hinge_residues.is_none() && c.hinge_rmsd.is_none()),
+        "default SELECT * without ORDER BY hinge_rmsd_desc must keep hinge fields None (zero cold pack I/O)"
+    );
+
+    let hinge_out = catalog
+        .execute_query_statement(
+            "FROM structures WHERE conformations >= 2 SELECT accession, hinge_residues, hinge_rmsd, conformations, helix_pct, sheet_pct, coil_pct",
+            QueryStatementExecOptions::default(),
+        )
+        .expect("select hinge query");
+    let QueryStatementOutcome::Structures(hinge_rep) = hinge_out else {
+        panic!("expected Structures");
+    };
+    assert!(!hinge_rep.chains.is_empty());
+    assert!(
+        hinge_rep
+            .chains
+            .iter()
+            .all(|c| c.hinge_residues.is_some() && c.hinge_rmsd.is_some()),
+        "explicit SELECT hinge_residues, hinge_rmsd must populate both fields"
+    );
+    assert!(
+        hinge_rep
+            .chains
+            .iter()
+            .any(|c| c.hinge_rmsd.is_some_and(|r| r > 0.0)),
+        "multi-conformer hinge chain should report positive hinge_rmsd"
+    );
 }
 
 proptest! {

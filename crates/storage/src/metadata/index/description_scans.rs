@@ -180,10 +180,10 @@ impl DescriptionScanTerm {
     /// Constructs a polarity-explicit case-insensitive discrete set (`description IN (...)` / `description NOT IN (...)`) term.
     #[inline]
     #[must_use]
-    pub fn in_set_with_polarity(values: &[String], polarity: ScanTermPolarity) -> Self {
+    pub fn in_set_with_polarity<S: AsRef<str>>(values: &[S], polarity: ScanTermPolarity) -> Self {
         let values_upper = values
             .iter()
-            .map(|v| v.bytes().map(|b| b.to_ascii_uppercase()).collect())
+            .map(|v| v.as_ref().bytes().map(|b| b.to_ascii_uppercase()).collect())
             .collect();
         Self {
             kind: DescriptionScanKind::InSet { values_upper },
@@ -215,7 +215,7 @@ impl DescriptionScanTerm {
     /// Constructs a case-insensitive discrete set (`description IN (...)` / `description NOT IN (...)`) term.
     #[inline]
     #[must_use]
-    pub fn in_set(values: &[String], negated: bool) -> Self {
+    pub fn in_set<S: AsRef<str>>(values: &[S], negated: bool) -> Self {
         Self::in_set_with_polarity(values, ScanTermPolarity::from_negated(negated))
     }
 

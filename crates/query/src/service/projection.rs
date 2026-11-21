@@ -154,6 +154,8 @@ impl Serialize for ProjectedStructureChain<'_> {
                     map.serialize_entry(key, &ch.secondary_accession)?;
                 }
                 SelectColumn::Conformations => map.serialize_entry(key, &ch.conf_count)?,
+                SelectColumn::HingeResidues => map.serialize_entry(key, &ch.hinge_residues)?,
+                SelectColumn::HingeRmsd => map.serialize_entry(key, &ch.hinge_rmsd)?,
                 SelectColumn::Plddt => map.serialize_entry(key, &ch.mean_plddt)?,
                 SelectColumn::MinPlddt => map.serialize_entry(key, &ch.min_plddt)?,
                 SelectColumn::BFactor => map.serialize_entry(key, &ch.mean_b_factor)?,
@@ -313,6 +315,12 @@ pub fn format_projected_structure_tsv_cell(
             .as_deref()
             .map_or_else(String::new, sanitize_tsv_cell),
         SelectColumn::Conformations => chain.conf_count.to_string(),
+        SelectColumn::HingeResidues => chain
+            .hinge_residues
+            .map_or_else(String::new, |v| v.to_string()),
+        SelectColumn::HingeRmsd => chain
+            .hinge_rmsd
+            .map_or_else(String::new, |v| format!("{v:.3}")),
         SelectColumn::Plddt => chain.mean_plddt.map_or_else(String::new, |v| v.to_string()),
         SelectColumn::MinPlddt => chain.min_plddt.map_or_else(String::new, |v| v.to_string()),
         SelectColumn::BFactor => chain

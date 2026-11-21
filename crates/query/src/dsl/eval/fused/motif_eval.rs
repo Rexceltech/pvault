@@ -122,12 +122,14 @@ impl ExactMemberPass3ASpec<'_> {
             }
         }
         for &tp in self.terminal_preds {
-            match tp.terminus {
-                pvault_core::biophysics::TerminusKind::NTerm => {
-                    tf = tf.require_n_intact(true);
-                }
-                pvault_core::biophysics::TerminusKind::CTerm => {
-                    tf = tf.require_c_intact(true);
+            if tp.polarity.is_positive() {
+                match tp.terminus {
+                    pvault_core::biophysics::TerminusKind::NTerm => {
+                        tf = tf.require_n_intact(true);
+                    }
+                    pvault_core::biophysics::TerminusKind::CTerm => {
+                        tf = tf.require_c_intact(true);
+                    }
                 }
             }
         }

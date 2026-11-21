@@ -11,8 +11,9 @@ use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::types::BiophysicsColumnId;
 
 use crate::dsl::ast::{
-    CompOp, ConformationFilter, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity,
-    StringMatchPredicate, TerminalWindowPredicate,
+    BoundKind, CompOp, ConformationFilter, FieldPredicate, FilterExpr, NumericPredicate,
+    PositiveCompOp, PositiveNumericPredicate, PredicatePolarity, StringMatchPredicate,
+    TerminalWindowPredicate,
 };
 
 /// Maximum empirical sequence-level survival fraction (in permille, `850` = `85%`) for a
@@ -51,19 +52,8 @@ pub(super) fn expr_contains_cold_description(expr: &FilterExpr) -> bool {
     }
 }
 
-pub(crate) fn is_negated_numeric_pred<T>(np: &NumericPredicate<T>) -> bool {
-    matches!(
-        np,
-        NumericPredicate::Compare { op: CompOp::Ne, .. }
-            | NumericPredicate::Between {
-                polarity: PredicatePolarity::Negated,
-                ..
-            }
-            | NumericPredicate::InSet {
-                polarity: PredicatePolarity::Negated,
-                ..
-            }
-    )
+pub(crate) const fn is_negated_numeric_pred<T>(np: &NumericPredicate<T>) -> bool {
+    np.is_negated()
 }
 
 /// Returns `true` iff `pred` is a positive `.p3d` / `triad` predicate that implies `has_3d = true`.
@@ -501,6 +491,9 @@ fn push_terminal_window_soa_bounds(
     compiled: &mut Vec<CompiledBiophysPredicate>,
     emission: TerminalSoaEmission<'_>,
 ) {
+    if tp.polarity.is_negated() {
+        return;
+    }
     let mut emit = |cp: CompiledBiophysPredicate| match emission {
         TerminalSoaEmission::Explicit => compiled.push(cp),
         TerminalSoaEmission::SyntheticMotif(stats) => {
@@ -529,10 +522,7 @@ fn push_terminal_window_soa_bounds(
                 if let Some(whole_min) = whole_min_opt {
                     let safe_min = whole_min - 0.05;
                     if safe_min > -4.45 {
-                        let pred = NumericPredicate::Compare {
-                            op: CompOp::Ge,
-                            val: safe_min,
-                        };
+                        let pred = NumericPredicate::compare(CompOp::Ge, safe_min);
                         emit(pred.compile_biophys_predicate(BiophysicsMetric::Gravy));
                     }
                 }
@@ -550,10 +540,7 @@ fn push_terminal_window_soa_bounds(
                 if let Some(whole_max) = whole_max_opt {
                     let safe_max = whole_max + 0.05;
                     if safe_max < 4.45 {
-                        let pred = NumericPredicate::Compare {
-                            op: CompOp::Le,
-                            val: safe_max,
-                        };
+                        let pred = NumericPredicate::compare(CompOp::Le, safe_max);
                         emit(pred.compile_biophys_predicate(BiophysicsMetric::Gravy));
                     }
                 }
@@ -574,10 +561,7 @@ fn push_terminal_window_soa_bounds(
                     };
                 let safe_min = q_min + opp_min - r_m - 0.51;
                 if safe_min > -63.5 {
-                    let pred = NumericPredicate::Compare {
-                        op: CompOp::Ge,
-                        val: safe_min,
-                    };
+                    let pred = NumericPredicate::compare(CompOp::Ge, safe_min);
                     emit(pred.compile_biophys_predicate(BiophysicsMetric::NetChargePh74));
                 }
             }
@@ -590,10 +574,7 @@ fn push_terminal_window_soa_bounds(
                     };
                 let safe_max = q_max + opp_max + r_m + 0.51;
                 if safe_max < 63.0 {
-                    let pred = NumericPredicate::Compare {
-                        op: CompOp::Le,
-                        val: safe_max,
-                    };
+                    let pred = NumericPredicate::compare(CompOp::Le, safe_max);
                     emit(pred.compile_biophys_predicate(BiophysicsMetric::NetChargePh74));
                 }
             }
@@ -693,36 +674,33 @@ fn push_length_normalized_motif_bounds(
 }
 
 pub(super) fn longest_idr_sentinel_status(np: &NumericPredicate<u16>) -> (bool, bool) {
-    match np {
-        NumericPredicate::Compare { op, val } => match op {
-            CompOp::Eq => (*val >= 255, false),
-            CompOp::Ne => (true, *val < 255),
-            CompOp::Lt => (*val > 255, false),
-            CompOp::Le => (*val >= 255, *val == u16::MAX),
-            CompOp::Gt => (*val < u16::MAX, *val < 255),
-            CompOp::Ge => (true, *val <= 255),
+    let (pos_p, pos_d) = match &np.pred {
+        PositiveNumericPredicate::Compare { op, val } => match op {
+            PositiveCompOp::Eq => (*val >= 255, false),
+            PositiveCompOp::Lt => (*val > 255, false),
+            PositiveCompOp::Le => (*val >= 255, *val == u16::MAX),
+            PositiveCompOp::Gt => (*val < u16::MAX, *val < 255),
+            PositiveCompOp::Ge => (true, *val <= 255),
         },
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Positive,
-        } => (*min <= *max && *max >= 255, *min <= 255 && *max == u16::MAX),
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Negated,
-        } => (
-            !(*min <= 255 && *max == u16::MAX),
-            *min > *max || *max < 255,
-        ),
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Positive,
-        } => (values.iter().any(|&v| v >= 255), false),
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Negated,
-        } => (true, values.iter().all(|&v| v < 255)),
+        PositiveNumericPredicate::Interval { lo, hi } => {
+            let lo_v = match lo.kind {
+                BoundKind::Included => Some(lo.value),
+                BoundKind::Excluded => lo.value.checked_add(1),
+            };
+            let hi_v = match hi.kind {
+                BoundKind::Included => Some(hi.value),
+                BoundKind::Excluded => hi.value.checked_sub(1),
+            };
+            match (lo_v, hi_v) {
+                (Some(a), Some(b)) if a <= b => (b >= 255, a <= 255 && b == u16::MAX),
+                _ => (false, false),
+            }
+        }
+        PositiveNumericPredicate::InSet { values } => (values.iter().any(|&v| v >= 255), false),
+    };
+    match np.polarity {
+        PredicatePolarity::Positive => (pos_p, pos_d),
+        PredicatePolarity::Negated => (!pos_d, !pos_p),
     }
 }
 
@@ -805,39 +783,39 @@ pub(crate) fn numeric_pred_matches_u16_interval(
     if lo > hi {
         return false;
     }
-    match np {
-        NumericPredicate::Compare { op, val } => match op {
-            CompOp::Eq => *val >= lo && *val <= hi,
-            CompOp::Ne => lo < hi || lo != *val,
-            CompOp::Lt => lo < *val,
-            CompOp::Le => lo <= *val,
-            CompOp::Gt => hi > *val,
-            CompOp::Ge => hi >= *val,
+    let (pos_p, pos_d) = match &np.pred {
+        PositiveNumericPredicate::Compare { op, val } => match op {
+            PositiveCompOp::Eq => (*val >= lo && *val <= hi, lo == hi && lo == *val),
+            PositiveCompOp::Lt => (lo < *val, hi < *val),
+            PositiveCompOp::Le => (lo <= *val, hi <= *val),
+            PositiveCompOp::Gt => (hi > *val, lo > *val),
+            PositiveCompOp::Ge => (hi >= *val, lo >= *val),
         },
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Positive,
-        } => *min <= *max && lo <= *max && hi >= *min,
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Negated,
-        } => *min > *max || lo < *min || hi > *max,
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Positive,
-        } => values.iter().any(|&v| v >= lo && v <= hi),
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Negated,
-        } => {
-            let span = u32::from(hi) - u32::from(lo) + 1;
-            if span > u32::try_from(values.len()).unwrap_or(u32::MAX) {
-                return true;
+        PositiveNumericPredicate::Interval { lo: lo_b, hi: hi_b } => {
+            let eff_lo = match lo_b.kind {
+                BoundKind::Included => Some(lo_b.value),
+                BoundKind::Excluded => lo_b.value.checked_add(1),
+            };
+            let eff_hi = match hi_b.kind {
+                BoundKind::Included => Some(hi_b.value),
+                BoundKind::Excluded => hi_b.value.checked_sub(1),
+            };
+            match (eff_lo, eff_hi) {
+                (Some(a), Some(b)) if a <= b => (lo <= b && hi >= a, lo >= a && hi <= b),
+                _ => (false, false),
             }
-            (lo..=hi).any(|v| !values.contains(&v))
         }
+        PositiveNumericPredicate::InSet { values } => {
+            let any = values.iter().any(|&v| v >= lo && v <= hi);
+            let span = u32::from(hi) - u32::from(lo) + 1;
+            let all = span <= u32::try_from(values.len()).unwrap_or(u32::MAX)
+                && (lo..=hi).all(|v| values.contains(&v));
+            (any, all)
+        }
+    };
+    match np.polarity {
+        PredicatePolarity::Positive => pos_p,
+        PredicatePolarity::Negated => !pos_d,
     }
 }
 
@@ -849,38 +827,38 @@ pub(crate) fn numeric_pred_matches_u32_interval(
     if lo > hi {
         return false;
     }
-    match np {
-        NumericPredicate::Compare { op, val } => match op {
-            CompOp::Eq => *val >= lo && *val <= hi,
-            CompOp::Ne => lo < hi || lo != *val,
-            CompOp::Lt => lo < *val,
-            CompOp::Le => lo <= *val,
-            CompOp::Gt => hi > *val,
-            CompOp::Ge => hi >= *val,
+    let (pos_p, pos_d) = match &np.pred {
+        PositiveNumericPredicate::Compare { op, val } => match op {
+            PositiveCompOp::Eq => (*val >= lo && *val <= hi, lo == hi && lo == *val),
+            PositiveCompOp::Lt => (lo < *val, hi < *val),
+            PositiveCompOp::Le => (lo <= *val, hi <= *val),
+            PositiveCompOp::Gt => (hi > *val, lo > *val),
+            PositiveCompOp::Ge => (hi >= *val, lo >= *val),
         },
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Positive,
-        } => *min <= *max && lo <= *max && hi >= *min,
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Negated,
-        } => *min > *max || lo < *min || hi > *max,
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Positive,
-        } => values.iter().any(|&v| v >= lo && v <= hi),
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Negated,
-        } => {
-            let span = u64::from(hi) - u64::from(lo) + 1;
-            if span > u64::try_from(values.len()).unwrap_or(u64::MAX) {
-                return true;
+        PositiveNumericPredicate::Interval { lo: lo_b, hi: hi_b } => {
+            let eff_lo = match lo_b.kind {
+                BoundKind::Included => Some(lo_b.value),
+                BoundKind::Excluded => lo_b.value.checked_add(1),
+            };
+            let eff_hi = match hi_b.kind {
+                BoundKind::Included => Some(hi_b.value),
+                BoundKind::Excluded => hi_b.value.checked_sub(1),
+            };
+            match (eff_lo, eff_hi) {
+                (Some(a), Some(b)) if a <= b => (lo <= b && hi >= a, lo >= a && hi <= b),
+                _ => (false, false),
             }
-            (lo..=hi).any(|v| !values.contains(&v))
         }
+        PositiveNumericPredicate::InSet { values } => {
+            let any = values.iter().any(|&v| v >= lo && v <= hi);
+            let span = u64::from(hi) - u64::from(lo) + 1;
+            let all = span <= u64::try_from(values.len()).unwrap_or(u64::MAX)
+                && (lo..=hi).all(|v| values.contains(&v));
+            (any, all)
+        }
+    };
+    match np.polarity {
+        PredicatePolarity::Positive => pos_p,
+        PredicatePolarity::Negated => !pos_d,
     }
 }

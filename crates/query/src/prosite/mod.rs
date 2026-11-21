@@ -3,7 +3,10 @@
 //! Re-exports the pure-Rust core motif engine from [`pvault_core::prosite`] (`INV-WASM-1D-BIOPHYSICS-PARITY-1`)
 //! and adds storage/DSL query extensions (`PrositeQueryExt`, `query_prosite_candidate_clusters`).
 
-pub use pvault_core::predicates::{CompOp, NumericPredicate, TerminalWindowPredicate};
+pub use pvault_core::predicates::{
+    CompOp, NumericPredicate, PositiveCompOp, PositiveNumericPredicate, PredicatePolarity,
+    TerminalWindowPredicate,
+};
 pub use pvault_core::prosite::*;
 
 /// Storage and DSL query extensions for [`PrositePattern`].
@@ -44,10 +47,11 @@ impl PrositeQueryExt for PrositePattern {
                     terminus,
                     metric,
                     window_len,
-                    bounds: NumericPredicate::Compare {
-                        op: CompOp::Ge,
+                    bounds: PositiveNumericPredicate::Compare {
+                        op: PositiveCompOp::Ge,
                         val,
                     },
+                    polarity: PredicatePolarity::Positive,
                 },
             )
             .collect()
@@ -65,10 +69,11 @@ impl PrositeQueryExt for PrositePattern {
                     terminus,
                     metric,
                     window_len,
-                    bounds: NumericPredicate::Compare {
-                        op: CompOp::Ge,
+                    bounds: PositiveNumericPredicate::Compare {
+                        op: PositiveCompOp::Ge,
                         val,
                     },
+                    polarity: PredicatePolarity::Positive,
                 },
             )
             .collect()

@@ -1008,7 +1008,11 @@ fn aggregate_federated_filter_summaries<S: VaultStorage>(
                         return [0u32; LengthBucket::COUNT];
                     }
                     let v_expr = resolve_vault_expr(per_vault_exprs, idx, fallback_expr);
-                    DslEval::new(*svc).compute_length_bucket_histogram(&report.bitmap, Some(v_expr))
+                    DslEval::new(
+                        *svc,
+                        crate::dsl::eval::EvalContext::new(page.float_precision),
+                    )
+                    .compute_length_bucket_histogram(&report.bitmap, Some(v_expr))
                 })
                 .collect();
             let mut merged_len = [0u32; LengthBucket::COUNT];
@@ -1195,8 +1199,11 @@ fn select_federated_metric_ranked_entries<S: VaultStorage>(
                 return Ok(Vec::new());
             }
             let v_expr = per_vault_exprs.and_then(|v| v.get(v_rank)).or(expr);
-            let ranked =
-                DslEval::new(*svc).select_sorted_page_multi_ranked_ids(bm, local_page, v_expr)?;
+            let ranked = DslEval::new(
+                *svc,
+                crate::dsl::eval::EvalContext::new(local_page.float_precision),
+            )
+            .select_sorted_page_multi_ranked_ids(bm, local_page, v_expr)?;
             Ok(ranked.into_iter().map(|r| (v_rank, r)).collect())
         })
         .try_reduce(Vec::new, |mut acc, mut rhs| {
@@ -1219,7 +1226,11 @@ fn select_federated_metric_ranked_entries_for_expr<S: VaultStorage>(
         .enumerate()
         .map(|(v_rank, (_, svc))| -> anyhow::Result<Vec<_>> {
             let v_expr = resolve_vault_expr(per_vault_exprs, v_rank, expr);
-            let ranked = DslEval::new(*svc).select_sorted_page_multi_ranked_ids_for_expr(
+            let ranked = DslEval::new(
+                *svc,
+                crate::dsl::eval::EvalContext::new(local_page.float_precision),
+            )
+            .select_sorted_page_multi_ranked_ids_for_expr(
                 v_expr,
                 svc.universe_mask.as_deref(),
                 local_page,
@@ -1295,9 +1306,11 @@ fn materialize_federated_winners_records<S: VaultStorage>(
             if raw_ids.is_empty() {
                 return Vec::new().into_iter();
             }
-            let mut recs = DslEval::new(*svc)
-                .with_float_precision(page.float_precision)
-                .materialize_filter_page_for_raw_ids(raw_ids, page);
+            let mut recs = DslEval::new(
+                *svc,
+                crate::dsl::eval::EvalContext::new(page.float_precision),
+            )
+            .materialize_filter_page_for_raw_ids(raw_ids, page);
             for r in &mut recs {
                 r.vault = Some((*vname).to_owned());
             }
@@ -1354,7 +1367,10 @@ fn select_federated_exact_tie_band_winners<S: VaultStorage>(
         .map(|(v_rank, &(_, svc, bm))| {
             let v_expr = per_vault_exprs.and_then(|v| v.get(v_rank)).or(expr);
             (
-                DslEval::new(svc).with_float_precision(page.float_precision),
+                DslEval::new(
+                    svc,
+                    crate::dsl::eval::EvalContext::new(page.float_precision),
+                ),
                 bm,
                 v_expr,
             )

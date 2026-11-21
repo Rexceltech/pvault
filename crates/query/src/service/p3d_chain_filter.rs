@@ -16,7 +16,10 @@ use crate::service::discovery::federated_filter::{
     vault_supports_domain_arch,
 };
 use crate::service::{ConformationFilter, VaultService};
-use pvault_core::types::{P3dChainId, PolymerGapRun, Residue, SeqId, VaultEntityKind};
+use pvault_core::types::{
+    P3dChainId, PolymerGapRun, ProteinExistence, ProteinExistenceLevel, Residue, SeqId,
+    VaultEntityKind,
+};
 use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
 use pvault_storage::metadata::MonotonicRunBitmap;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
@@ -435,7 +438,243 @@ fn select_relational_expr_for_svc<'a, S: VaultStorage>(
     orig
 }
 
-fn eval_protein_scope_in_chain_space<S: VaultStorage>(
+/// Closed attribute resolution policy for every [`FieldPredicate`] evaluated over `FROM structures`
+/// (`INV-P3D-PE-AUTHORITY-5`, `Option<ChainAttrResolution>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ChainAttrResolution {
+    /// Evaluated natively on `.p3d` / `.p3d.p1d` (exact chain-level attribute).
+    ChainNative = 1,
+    /// Single-valued curated protein attribute: highest-authority curated value (`Some(1..=5)`)
+    /// across attached vaults masks unannotated sentinels (`None` / `0`) in lower-authority vaults.
+    CuratedSingleValued = 2,
+    /// Multi-valued or source-existential attribute merged across `.p3d.p1d` and/or relational vaults.
+    MultiValuedExistential = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ChainAttrResolution>>() == 1);
+
+impl ChainAttrResolution {
+    #[inline]
+    const fn of(pred: &FieldPredicate) -> Self {
+        match pred {
+            FieldPredicate::Has3d(_)
+            | FieldPredicate::ChainCount(_)
+            | FieldPredicate::StructureSource { .. }
+            | FieldPredicate::StructureLicense { .. }
+            | FieldPredicate::StructureCofactor { .. }
+            | FieldPredicate::Structure3diMotif { .. }
+            | FieldPredicate::Structure3d { .. }
+            | FieldPredicate::StructureConstellation { .. }
+            | FieldPredicate::SeqLen(_)
+            | FieldPredicate::Biophysics1d { .. }
+            | FieldPredicate::TmHelices(_)
+            | FieldPredicate::HasSignalPeptide(_)
+            | FieldPredicate::CoiledCoils(_)
+            | FieldPredicate::LongestIdr(_)
+            | FieldPredicate::HasIntactNTerm(_)
+            | FieldPredicate::HasIntactCTerm(_)
+            | FieldPredicate::TerminalBiophysics(_)
+            | FieldPredicate::PrositeMotif { .. } => Self::ChainNative,
+            FieldPredicate::Pe(_) => Self::CuratedSingleValued,
+            FieldPredicate::Accession(_)
+            | FieldPredicate::Species(_)
+            | FieldPredicate::Description(_)
+            | FieldPredicate::DescriptionFused(_)
+            | FieldPredicate::TaxId(_)
+            | FieldPredicate::Clade { .. }
+            | FieldPredicate::Gene(_)
+            | FieldPredicate::Ec(_)
+            | FieldPredicate::Location { .. }
+            | FieldPredicate::Reviewed(_)
+            | FieldPredicate::SeqId(_)
+            | FieldPredicate::FamilyId(_)
+            | FieldPredicate::FamilyName(_)
+            | FieldPredicate::ClusterId(_)
+            | FieldPredicate::Tier { .. }
+            | FieldPredicate::DomainArch(_)
+            | FieldPredicate::ClusterSize(_)
+            | FieldPredicate::CentroidLen(_)
+            | FieldPredicate::ConservedPct(_)
+            | FieldPredicate::PctId(_)
+            | FieldPredicate::Cov(_)
+            | FieldPredicate::IsCentroid(_) => Self::MultiValuedExistential,
+        }
+    }
+}
+
+/// Computes the exact disjoint 6-way authoritative `pe` partition `[S_0, S_1, S_2, S_3, S_4, S_5]`
+/// of `scope` (`INV-P3D-PE-AUTHORITY-5`).
+///
+/// Curated levels `1..=5` (`ProteinExistenceLevel`) are assigned in vault authority order
+/// (`FullLengthProtein` -> `DomainSlice` -> `.p3d.p1d`), skipping any vault with zero curated
+/// `PE 1..=5` annotations in $O(1)$. All remaining chains in `scope` land in `S_0` (`None`).
+fn compute_authoritative_pe_partition<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    scope: &RoaringBitmap,
+) -> [RoaringBitmap; 6] {
+    let mut buckets: [RoaringBitmap; 6] = core::array::from_fn(|_| RoaringBitmap::new());
+    if scope.is_empty() {
+        return buckets;
+    }
+    let mut remaining = scope.clone();
+
+    for want_full in [true, false] {
+        for &svc in &ctx.relational_services {
+            if remaining.is_empty() {
+                break;
+            }
+            let is_full = svc.reader().entity_kind() == VaultEntityKind::FullLengthProtein;
+            if is_full != want_full {
+                continue;
+            }
+            let meta = svc.reader().metadata();
+            let has_curated_pe = ProteinExistenceLevel::ALL
+                .iter()
+                .any(|&lvl| meta.pe_cardinality(lvl.to_pe()) > 0);
+            if !has_curated_pe {
+                continue;
+            }
+            let svc_cands = project_chain_scope_to_service_seqs(ctx, svc, &remaining);
+            if svc_cands.is_empty() {
+                continue;
+            }
+            for lvl in ProteinExistenceLevel::ALL {
+                if remaining.is_empty() {
+                    break;
+                }
+                let pe_enum = lvl.to_pe();
+                if meta.pe_cardinality(pe_enum) == 0 {
+                    continue;
+                }
+                let seq_hits = &svc_cands & meta.bitmap_for_pe(pe_enum);
+                if seq_hits.is_empty() {
+                    continue;
+                }
+                let mut chain_hits = project_service_seq_bitmap_to_chains(svc, ctx.p3d, &seq_hits);
+                chain_hits &= &remaining;
+                if !chain_hits.is_empty() {
+                    remaining -= &chain_hits;
+                    buckets[usize::from(lvl.as_u8())] |= chain_hits;
+                }
+            }
+        }
+    }
+
+    if !remaining.is_empty() {
+        let p1d_meta = ctx.p3d.metadata();
+        let has_curated_pe = ProteinExistenceLevel::ALL
+            .iter()
+            .any(|&lvl| p1d_meta.pe_cardinality(lvl.to_pe()) > 0);
+        if has_curated_pe {
+            for lvl in ProteinExistenceLevel::ALL {
+                if remaining.is_empty() {
+                    break;
+                }
+                let pe_enum = lvl.to_pe();
+                if p1d_meta.pe_cardinality(pe_enum) == 0 {
+                    continue;
+                }
+                let chain_hits = &remaining & p1d_meta.bitmap_for_pe(pe_enum);
+                if !chain_hits.is_empty() {
+                    remaining -= &chain_hits;
+                    buckets[usize::from(lvl.as_u8())] |= chain_hits;
+                }
+            }
+        }
+    }
+
+    buckets[0] = remaining;
+    buckets
+}
+
+fn eval_curated_pe_in_chain_space<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    np: &NumericPredicate<u8>,
+    scope: &RoaringBitmap,
+) -> RoaringBitmap {
+    if scope.is_empty() {
+        return RoaringBitmap::new();
+    }
+    let mut match_mask = 0u8;
+    for pe in ProteinExistence::ALL {
+        if np.matches_ord(pe.as_u8()) {
+            match_mask |= 1u8 << pe.as_u8();
+        }
+    }
+    if match_mask == 0 {
+        return RoaringBitmap::new();
+    }
+    if match_mask == 0b0011_1111 {
+        return scope.clone();
+    }
+    let buckets = compute_authoritative_pe_partition(ctx, scope);
+    let mut out = RoaringBitmap::new();
+    for (idx, bm) in buckets.into_iter().enumerate() {
+        if ((match_mask >> idx) & 1) != 0 && !bm.is_empty() {
+            if out.is_empty() {
+                out = bm;
+            } else {
+                out |= bm;
+            }
+        }
+    }
+    out
+}
+
+fn collect_direct_pe_leaves<'a>(expr: &'a FilterExpr, out: &mut Vec<&'a NumericPredicate<u8>>) {
+    match expr {
+        FilterExpr::Pred(FieldPredicate::Pe(np)) => out.push(np),
+        FilterExpr::Not(inner) | FilterExpr::Chain(inner) | FilterExpr::Protein(inner) => {
+            collect_direct_pe_leaves(inner, out);
+        }
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            for c in children {
+                collect_direct_pe_leaves(c, out);
+            }
+        }
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_)
+        | FilterExpr::ClustersOf(_)
+        | FilterExpr::Pred(_) => {}
+    }
+}
+
+fn substitute_direct_pe(expr: &FilterExpr, pe_val: u8) -> FilterExpr {
+    match expr {
+        FilterExpr::Pred(FieldPredicate::Pe(np)) => {
+            if np.matches_ord(pe_val) {
+                FilterExpr::All
+            } else {
+                FilterExpr::Empty
+            }
+        }
+        FilterExpr::Not(inner) => FilterExpr::Not(Box::new(substitute_direct_pe(inner, pe_val))),
+        FilterExpr::Chain(inner) => {
+            FilterExpr::Chain(Box::new(substitute_direct_pe(inner, pe_val)))
+        }
+        FilterExpr::Protein(inner) => {
+            FilterExpr::Protein(Box::new(substitute_direct_pe(inner, pe_val)))
+        }
+        FilterExpr::And(children) => FilterExpr::And(
+            children
+                .iter()
+                .map(|c| substitute_direct_pe(c, pe_val))
+                .collect(),
+        ),
+        FilterExpr::Or(children) => FilterExpr::Or(
+            children
+                .iter()
+                .map(|c| substitute_direct_pe(c, pe_val))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn eval_protein_scope_no_direct_pe<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
     inner: &FilterExpr,
     scope: &RoaringBitmap,
@@ -464,6 +703,58 @@ fn eval_protein_scope_in_chain_space<S: VaultStorage>(
         out |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &seq_bm);
     }
     Ok(&out & scope)
+}
+
+fn eval_protein_scope_in_chain_space<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    inner: &FilterExpr,
+    scope: &RoaringBitmap,
+) -> anyhow::Result<RoaringBitmap> {
+    if scope.is_empty() || ctx.relational_services.is_empty() {
+        return Ok(RoaringBitmap::new());
+    }
+    let mut pe_leaves = Vec::new();
+    collect_direct_pe_leaves(inner, &mut pe_leaves);
+    if pe_leaves.is_empty() {
+        return eval_protein_scope_no_direct_pe(ctx, inner, scope);
+    }
+
+    // Partition `scope` into disjoint authoritative `PE` buckets `S_0..=S_5`, group non-empty
+    // buckets that share identical truth vectors across all direct `Pe` leaves (`<= 6` groups),
+    // and evaluate each equivalence class cleanly so `M:N` joins never leak `pe = 0` from
+    // unannotated vaults (`INV-P3D-PE-AUTHORITY-5`).
+    let buckets = compute_authoritative_pe_partition(ctx, scope);
+    let mut groups: Vec<(Vec<bool>, u8, RoaringBitmap)> = Vec::with_capacity(6);
+    for (k_usize, bm) in buckets.into_iter().enumerate() {
+        if bm.is_empty() {
+            continue;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "k_usize is bounded by array index 0..6"
+        )]
+        let k = k_usize as u8;
+        let truth_vec: Vec<bool> = pe_leaves.iter().map(|np| np.matches_ord(k)).collect();
+        if let Some((_, _, existing)) = groups.iter_mut().find(|(tv, _, _)| *tv == truth_vec) {
+            *existing |= bm;
+        } else {
+            groups.push((truth_vec, k, bm));
+        }
+    }
+
+    let mut out = RoaringBitmap::new();
+    for (_, sample_k, s_bucket) in groups {
+        let rewritten = substitute_direct_pe(inner, sample_k);
+        let group_hits = eval_protein_scope_no_direct_pe(ctx, &rewritten, &s_bucket)?;
+        if !group_hits.is_empty() {
+            if out.is_empty() {
+                out = group_hits;
+            } else {
+                out |= group_hits;
+            }
+        }
+    }
+    Ok(out)
 }
 
 enum ChainCountSource<'a, S: VaultStorage> {
@@ -1045,8 +1336,13 @@ fn eval_num_dual<S: VaultStorage, T: Copy>(
     wrap: fn(NumericPredicate<T>) -> FieldPredicate,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    let (pos_np, neg) = np.split_negation();
-    eval_dual_source_pred(ctx, wrap(pos_np), neg, scope)
+    let (pos_pred, polarity) = np.split_negation();
+    eval_dual_source_pred(
+        ctx,
+        wrap(NumericPredicate::positive(pos_pred.clone())),
+        polarity.is_negated(),
+        scope,
+    )
 }
 
 fn eval_str_rel<S: VaultStorage>(
@@ -1065,8 +1361,13 @@ fn eval_num_rel<S: VaultStorage, T: Copy>(
     wrap: fn(NumericPredicate<T>) -> FieldPredicate,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    let (pos_np, neg) = np.split_negation();
-    eval_relational_only_pred(ctx, wrap(pos_np), neg, scope)
+    let (pos_pred, polarity) = np.split_negation();
+    eval_relational_only_pred(
+        ctx,
+        wrap(NumericPredicate::positive(pos_pred.clone())),
+        polarity.is_negated(),
+        scope,
+    )
 }
 
 fn eval_seq_id_chain_pred<S: VaultStorage>(
@@ -1074,7 +1375,9 @@ fn eval_seq_id_chain_pred<S: VaultStorage>(
     np: &NumericPredicate<SeqId>,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    let (pos_np, neg) = np.split_negation();
+    let (pos_pred, polarity) = np.split_negation();
+    let pos_np = NumericPredicate::positive(pos_pred.clone());
+    let neg = polarity.is_negated();
     if ctx.relational_services.is_empty() {
         let pos_bm = ctx.coindexed_svc.eval_expr_with_candidates(
             &FilterExpr::Pred(FieldPredicate::SeqId(pos_np)),
@@ -1158,6 +1461,23 @@ fn eval_chain_pred<S: VaultStorage>(
     if scope.is_empty() {
         return Ok(RoaringBitmap::new());
     }
+    match ChainAttrResolution::of(pred) {
+        ChainAttrResolution::ChainNative => eval_chain_native_pred(ctx, pred, scope),
+        ChainAttrResolution::CuratedSingleValued => match pred {
+            FieldPredicate::Pe(np) => Ok(eval_curated_pe_in_chain_space(ctx, np, scope)),
+            _ => unreachable!("ChainAttrResolution::CuratedSingleValued covers only Pe"),
+        },
+        ChainAttrResolution::MultiValuedExistential => {
+            eval_chain_existential_pred(ctx, pred, scope)
+        }
+    }
+}
+
+fn eval_chain_native_pred<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    pred: &FieldPredicate,
+    scope: &RoaringBitmap,
+) -> anyhow::Result<RoaringBitmap> {
     match pred {
         FieldPredicate::Has3d(ConformationFilter::With3dEnsemble) => Ok(scope.clone()),
         FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble) => Ok(RoaringBitmap::new()),
@@ -1188,6 +1508,16 @@ fn eval_chain_pred<S: VaultStorage>(
                 ctx.float_precision,
             )
         }
+        _ => unreachable!("non-ChainNative predicate routed to eval_chain_native_pred"),
+    }
+}
+
+fn eval_chain_existential_pred<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    pred: &FieldPredicate,
+    scope: &RoaringBitmap,
+) -> anyhow::Result<RoaringBitmap> {
+    match pred {
         FieldPredicate::Accession(sp) => eval_str_dual(ctx, sp, FieldPredicate::Accession, scope),
         FieldPredicate::Species(sp) => eval_str_dual(ctx, sp, FieldPredicate::Species, scope),
         FieldPredicate::Description(sp) => {
@@ -1205,7 +1535,6 @@ fn eval_chain_pred<S: VaultStorage>(
             locations,
             polarity,
         } => eval_location_dual(ctx, locations, *polarity, scope),
-        FieldPredicate::Pe(np) => eval_num_dual(ctx, np, FieldPredicate::Pe, scope),
         FieldPredicate::Reviewed(want) => {
             eval_dual_source_pred(ctx, FieldPredicate::Reviewed(true), !want, scope)
         }
@@ -1229,6 +1558,9 @@ fn eval_chain_pred<S: VaultStorage>(
         FieldPredicate::IsCentroid(want) => {
             eval_relational_only_pred(ctx, FieldPredicate::IsCentroid(true), !want, scope)
         }
+        _ => unreachable!(
+            "non-MultiValuedExistential predicate routed to eval_chain_existential_pred"
+        ),
     }
 }
 
@@ -1902,6 +2234,156 @@ mod tests {
             eval_p3d_chain_filter_expr(&p3d, &[&svc], &FilterExpr::parse("chain_count = 1")?)?,
             u_p3d
         );
+        Ok(())
+    }
+
+    fn build_pe_authority_fixture() -> anyhow::Result<DeMorganTestFixture> {
+        let tmp = tempfile::tempdir()?;
+        let pvtax = build_synthetic_pvtax(tmp.path())?;
+        // Shared 30-aa N-terminal domain + distinct 30-aa C-terminal tails so:
+        // - `sprot` has `P00533` (`PE=1`) with `dom_a + tail_sprot` (60 aa) -> joins C0 only.
+        // - `pfam` has `DOMX_HUMAN/1-30` (`PE=0`) with `dom_a` (30 aa) -> joins BOTH C0 and C1 (true M:N join!).
+        // - `C2` (`7ORP_A`) is an orphan chain (`PE=0`, unjoined).
+        let dom_a = "MACDEFGHIKLMNPQRSTVWYACDEFGHIK";
+        let tail_sprot = "LMNPQRSTVWYACDEFGHIKLMNPQRSTVW";
+        let tail_isoform = "GGGGGGGGGGSSSSSSSSSSTTTTTTTTTT";
+        let seq_c0 = format!("{dom_a}{tail_sprot}");
+        let seq_c1 = format!("{dom_a}{tail_isoform}");
+        let seq_c2 = "MAAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDDDDEEEEEEEEEEFFFFFFFFFF"
+            .replace('B', "N")
+            .replace('F', "L");
+
+        let p3d_path = tmp.path().join("pe_authority.p3d");
+        let mut pw = StructureVaultWriter::new();
+        for spec in [
+            FixtureChainSpec {
+                acc: "AF-P00533-F1",
+                sec: Some("DOMX_HUMAN"),
+                seq_str: &seq_c0,
+                tax: Some(9606),
+                src: StructureSource::AfdbSwissProt,
+                qual_q: 92,
+                cof: None,
+            },
+            FixtureChainSpec {
+                acc: "1ISO_A",
+                sec: Some("DOMX_HUMAN"),
+                seq_str: &seq_c1,
+                tax: Some(9606),
+                src: StructureSource::WwPdb,
+                qual_q: 40,
+                cof: None,
+            },
+            FixtureChainSpec {
+                acc: "7ORP_A",
+                sec: None,
+                seq_str: &seq_c2,
+                tax: None,
+                src: StructureSource::WwPdb,
+                qual_q: 50,
+                cof: None,
+            },
+        ] {
+            push_fixture_chain(&mut pw, spec)?;
+        }
+        pw.finish(&p3d_path)?;
+        let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+            &p3d_path,
+        )?)?);
+
+        let sprot_sto = format!(
+            concat!(
+                "# STOCKHOLM 1.0\n#=GF ID Sprot1\n#=GF AC PF90001.1\n",
+                "#=GS sp|P00533|EGFR_HUMAN DE Receptor kinase OS=Homo sapiens OX=9606 GN=EGFR PE=1 SV=2\n",
+                "sp|P00533|EGFR_HUMAN {seq_c0}\n//\n",
+            ),
+            seq_c0 = seq_c0
+        );
+        let sprot_path = tmp.path().join("sprot_pe.pvault");
+        let mut sw = VaultWriter::new(TopologyMode::Monolithic);
+        sw.set_taxonomy_fallback(Arc::clone(&pvtax));
+        parse_stockholm_stream(Cursor::new(sprot_sto.as_bytes()), |c| sw.add_cluster(c))?;
+        sw.finish(&sprot_path)?;
+        let sprot_svc = VaultService::new(Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&sprot_path)?)?
+                .with_taxonomy(Arc::clone(&pvtax)),
+        ))
+        .with_structure_vault(Arc::clone(&p3d));
+
+        let pfam_sto = format!(
+            concat!(
+                "# STOCKHOLM 1.0\n#=GF ID Pkinase\n#=GF AC PF00069.1\n",
+                "#=GS DOMX_HUMAN/1-30 DE Kinase domain TaxID=9606\n",
+                "DOMX_HUMAN/1-30 {dom_a}\n//\n",
+            ),
+            dom_a = dom_a
+        );
+        let pfam_path = tmp.path().join("pfam_pe.pvault");
+        let mut fw = VaultWriter::new(TopologyMode::Monolithic);
+        fw.set_taxonomy_fallback(Arc::clone(&pvtax));
+        parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| {
+            let tiers = vec![PfamTier::Seed as u8; c.members.len()];
+            fw.add_cluster_with_tiers(c, &tiers)
+        })?;
+        fw.finish(&pfam_path)?;
+        let pfam_svc = VaultService::new(Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?.with_taxonomy(pvtax),
+        ))
+        .with_structure_vault(Arc::clone(&p3d));
+
+        let mut u_p3d = RoaringBitmap::new();
+        u_p3d.insert_range(0..3);
+        Ok(DeMorganTestFixture {
+            _tmp: tmp,
+            p3d,
+            sprot_svc,
+            pfam_svc,
+            u_p3d,
+        })
+    }
+
+    #[test]
+    fn test_curated_pe_authority_masks_unannotated_pe0_including_mn_joins() -> anyhow::Result<()> {
+        let fx = build_pe_authority_fixture()?;
+        let p3d = &fx.p3d;
+        let services = [&fx.sprot_svc, &fx.pfam_svc];
+        let eval = |q: &str| {
+            eval_p3d_chain_filter_expr(p3d, &services, &FilterExpr::parse(q).unwrap()).unwrap()
+        };
+
+        let c0 = p3d
+            .companion_p1d()
+            .metadata()
+            .lookup_accession("AF-P00533-F1")
+            .expect("c0")
+            .get();
+        let c1 = p3d
+            .companion_p1d()
+            .metadata()
+            .lookup_accession("1ISO_A")
+            .expect("c1")
+            .get();
+        let c2 = p3d
+            .companion_p1d()
+            .metadata()
+            .lookup_accession("7ORP_A")
+            .expect("c2")
+            .get();
+
+        // Top-level authoritative PE resolution (`INV-P3D-PE-AUTHORITY-5`):
+        assert!(eval("pe = 0 AND pe >= 1").is_empty());
+        assert_eq!(eval("pe = 0"), eval("NOT (pe >= 1)"));
+        assert_eq!(eval("pe = 1").iter().collect::<Vec<_>>(), vec![c0]);
+        let mut expected_pe0 = vec![c1, c2];
+        expected_pe0.sort_unstable();
+        assert_eq!(eval("pe = 0").iter().collect::<Vec<_>>(), expected_pe0);
+
+        // Inside `protein(...)` with M:N shared `pfam` sequence (`P00533_HUMAN/1-30` joins BOTH C0 and C1):
+        assert!(eval("protein(pe = 0) AND protein(pe >= 1)").is_empty());
+        assert!(eval("protein(pe = 0 AND pe >= 1)").is_empty());
+        assert_eq!(eval("protein(pe = 0)"), eval("protein(NOT (pe >= 1))"));
+        assert_eq!(eval("protein(pe = 1)").iter().collect::<Vec<_>>(), vec![c0]);
+        assert_eq!(eval("protein(pe = 0)").iter().collect::<Vec<_>>(), vec![c1]);
         Ok(())
     }
 

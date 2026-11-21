@@ -1,6 +1,9 @@
 //! Discrete integer and floating-point domain interval algebra for AST optimization.
 
-use crate::dsl::ast::{CompOp, NumericPredicate, PredicatePolarity};
+use crate::dsl::ast::{
+    BoundKind, CompOp, EffectiveF32Interval, NumericPredicate, PositiveCompOp,
+    PositiveNumericPredicate, PredicatePolarity, RangeBound,
+};
 
 /// Exact 256-bit value set covering the full `u8` domain (`0..=255`) for discrete count columns
 /// (`tm_helices`, `coiled_coils`) without artificially capping at `64`.
@@ -58,123 +61,51 @@ impl U8Bitset256 {
     }
 }
 
-/// Sound exact `f32` interval tracker honoring [`NumericPredicate::matches_f32`] tolerances
-/// (`1e-4` for `Eq`/`InSet`, `1e-5` for `Le`/`Ge`/`Between`) so contradictory continuous-float
-/// conjunctions fold to `Empty` while valid narrow sub-bin conjunctions remain satisfiable.
+/// Sound exact `f32` interval tracker backed exclusively by [`EffectiveF32Interval`]
+/// (`INV-DSL-F32-EPS-UNIFIED-4`) so contradictory continuous-float conjunctions fold to `Empty`
+/// while valid narrow sub-bin conjunctions remain satisfiable.
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct ExactF32Interval {
-    lo: f32,
-    lo_incl: bool,
-    hi: f32,
-    hi_incl: bool,
-    empty: bool,
-}
+pub(crate) struct ExactF32Interval(Option<EffectiveF32Interval>);
 
 impl ExactF32Interval {
     #[inline]
     pub(crate) const fn full(domain_min: f32, domain_max: f32) -> Self {
-        Self {
-            lo: domain_min,
-            lo_incl: true,
-            hi: domain_max,
-            hi_incl: true,
-            empty: false,
-        }
+        Self(Some(EffectiveF32Interval::full(domain_min, domain_max)))
     }
 
     #[inline]
     pub(crate) fn strictly_below(self, min_val: f32) -> bool {
-        self.empty || self.hi < min_val || (self.hi <= min_val && !self.hi_incl)
-    }
-
-    #[inline]
-    fn tighten_lo(&mut self, val: f32, incl: bool) {
-        if val > self.lo {
-            self.lo = val;
-            self.lo_incl = incl;
-        } else if (val - self.lo).abs() == 0.0 && !incl {
-            self.lo_incl = false;
-        }
-    }
-
-    #[inline]
-    fn tighten_hi(&mut self, val: f32, incl: bool) {
-        if val < self.hi {
-            self.hi = val;
-            self.hi_incl = incl;
-        } else if (val - self.hi).abs() == 0.0 && !incl {
-            self.hi_incl = false;
-        }
+        self.0.is_none_or(|iv| iv.strictly_below(min_val))
     }
 
     pub(crate) fn tighten(&mut self, np: &NumericPredicate<f32>) {
-        match np {
-            NumericPredicate::Compare { op, val } => {
-                if val.is_nan() {
-                    if !matches!(op, CompOp::Ne) {
-                        self.empty = true;
-                    }
-                    return;
-                }
-                match op {
-                    CompOp::Eq => {
-                        self.tighten_lo(*val - 1e-4, true);
-                        self.tighten_hi(*val + 1e-4, true);
-                    }
-                    CompOp::Ne => {}
-                    CompOp::Lt => self.tighten_hi(*val, false),
-                    CompOp::Le => self.tighten_hi(*val + 1e-5, true),
-                    CompOp::Gt => self.tighten_lo(*val, false),
-                    CompOp::Ge => self.tighten_lo(*val - 1e-5, true),
-                }
-            }
-            NumericPredicate::Between {
-                min,
-                max,
-                polarity: PredicatePolarity::Positive,
-            } => {
-                if min.is_nan() || max.is_nan() || min > max {
-                    self.empty = true;
-                    return;
-                }
-                self.tighten_lo(*min - 1e-5, true);
-                self.tighten_hi(*max + 1e-5, true);
-            }
-            NumericPredicate::InSet {
-                values,
-                polarity: PredicatePolarity::Positive,
-            } => {
-                let mut min_v = f32::INFINITY;
-                let mut max_v = f32::NEG_INFINITY;
-                for &v in values {
-                    if !v.is_nan() {
-                        min_v = min_v.min(v);
-                        max_v = max_v.max(v);
-                    }
-                }
-                if min_v > max_v {
-                    self.empty = true;
-                } else {
-                    self.tighten_lo(min_v - 1e-4, true);
-                    self.tighten_hi(max_v + 1e-4, true);
-                }
-            }
-            NumericPredicate::Between {
-                polarity: PredicatePolarity::Negated,
-                ..
-            }
-            | NumericPredicate::InSet {
-                polarity: PredicatePolarity::Negated,
-                ..
-            } => {}
+        if np.is_negated() {
+            return;
         }
+        let Some(cur) = self.0 else {
+            return;
+        };
+        let next_iv = match &np.pred {
+            PositiveNumericPredicate::InSet { values } => {
+                let mut hull: Option<(f32, f32)> = None;
+                for &v in values {
+                    if let Some(eq_iv) = EffectiveF32Interval::from_eq(v) {
+                        hull = Some(match hull {
+                            Some((lo, hi)) => (lo.min(eq_iv.lo.value), hi.max(eq_iv.hi.value)),
+                            None => (eq_iv.lo.value, eq_iv.hi.value),
+                        });
+                    }
+                }
+                hull.map(|(lo, hi)| EffectiveF32Interval::full(lo, hi))
+            }
+            other => other.effective_f32_interval(),
+        };
+        self.0 = next_iv.and_then(|iv| cur.intersect(iv));
     }
 
     #[inline]
-    pub(super) fn is_empty(self) -> bool {
-        self.empty
-            || self.lo > self.hi
-            || ((self.lo - self.hi).abs() == 0.0 && !(self.lo_incl && self.hi_incl))
+    pub(super) const fn is_empty(self) -> bool {
+        self.0.is_none()
     }
 }
 
@@ -322,23 +253,33 @@ pub(super) fn trim_interval_exclusions<T: DiscreteDomainVal>(iv: &mut DiscreteIn
     changed
 }
 
+fn resolve_discrete_bounds<T: DiscreteDomainVal>(
+    lo: RangeBound<T>,
+    hi: RangeBound<T>,
+) -> Option<(T, T)> {
+    let min = match lo.kind {
+        BoundKind::Included => lo.value,
+        BoundKind::Excluded => lo.value.checked_increment()?,
+    };
+    let max = match hi.kind {
+        BoundKind::Included => hi.value,
+        BoundKind::Excluded => hi.value.checked_decrement()?,
+    };
+    (min <= max).then_some((min, max))
+}
+
 pub(super) fn tighten_interval<T: DiscreteDomainVal>(
     iv: &mut DiscreteInterval<T>,
     np: &NumericPredicate<T>,
 ) -> bool {
     let mut changed = false;
-    match np {
-        NumericPredicate::Compare { op, val } => match op {
-            CompOp::Eq => {
+    match (&np.pred, np.polarity) {
+        (PositiveNumericPredicate::Compare { op, val }, PredicatePolarity::Positive) => match op {
+            PositiveCompOp::Eq => {
                 changed |= iv.tighten_lo(*val);
                 changed |= iv.tighten_hi(*val);
             }
-            CompOp::Ne => {
-                if !iv.not_eq.contains(val) {
-                    iv.not_eq.push(*val);
-                }
-            }
-            CompOp::Lt => {
+            PositiveCompOp::Lt => {
                 if let Some(prev) = val.checked_decrement() {
                     changed |= iv.tighten_hi(prev);
                 } else {
@@ -346,10 +287,10 @@ pub(super) fn tighten_interval<T: DiscreteDomainVal>(
                     changed = true;
                 }
             }
-            CompOp::Le => {
+            PositiveCompOp::Le => {
                 changed |= iv.tighten_hi(*val);
             }
-            CompOp::Gt => {
+            PositiveCompOp::Gt => {
                 if let Some(next) = val.checked_increment() {
                     changed |= iv.tighten_lo(next);
                 } else {
@@ -357,37 +298,52 @@ pub(super) fn tighten_interval<T: DiscreteDomainVal>(
                     changed = true;
                 }
             }
-            CompOp::Ge => {
+            PositiveCompOp::Ge => {
                 changed |= iv.tighten_lo(*val);
             }
         },
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Positive,
-        } => {
-            if min > max {
+        (PositiveNumericPredicate::Compare { op, val }, PredicatePolarity::Negated) => match op {
+            PositiveCompOp::Eq => {
+                iv.record_ne(*val);
+            }
+            PositiveCompOp::Lt => {
+                changed |= iv.tighten_lo(*val);
+            }
+            PositiveCompOp::Le => {
+                if let Some(next) = val.checked_increment() {
+                    changed |= iv.tighten_lo(next);
+                } else {
+                    iv.excluded = true;
+                    changed = true;
+                }
+            }
+            PositiveCompOp::Gt => {
+                changed |= iv.tighten_hi(*val);
+            }
+            PositiveCompOp::Ge => {
+                if let Some(prev) = val.checked_decrement() {
+                    changed |= iv.tighten_hi(prev);
+                } else {
+                    iv.excluded = true;
+                    changed = true;
+                }
+            }
+        },
+        (PositiveNumericPredicate::Interval { lo, hi }, PredicatePolarity::Positive) => {
+            if let Some((min, max)) = resolve_discrete_bounds(*lo, *hi) {
+                changed |= iv.tighten_lo(min);
+                changed |= iv.tighten_hi(max);
+            } else {
                 iv.excluded = true;
                 changed = true;
-            } else {
-                changed |= iv.tighten_lo(*min);
-                changed |= iv.tighten_hi(*max);
             }
         }
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Negated,
-        } => {
-            let pair = (*min, *max);
-            if !iv.not_between.contains(&pair) {
-                iv.not_between.push(pair);
+        (PositiveNumericPredicate::Interval { lo, hi }, PredicatePolarity::Negated) => {
+            if let Some((min, max)) = resolve_discrete_bounds(*lo, *hi) {
+                iv.record_not_between(min, max);
             }
         }
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Positive,
-        } => {
+        (PositiveNumericPredicate::InSet { values }, PredicatePolarity::Positive) => {
             if let (Some(&lo), Some(&hi)) = (values.iter().min(), values.iter().max()) {
                 changed |= iv.tighten_lo(lo);
                 changed |= iv.tighten_hi(hi);
@@ -396,14 +352,9 @@ pub(super) fn tighten_interval<T: DiscreteDomainVal>(
                 changed = true;
             }
         }
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Negated,
-        } => {
+        (PositiveNumericPredicate::InSet { values }, PredicatePolarity::Negated) => {
             for &v in values {
-                if !iv.not_eq.contains(&v) {
-                    iv.not_eq.push(v);
-                }
+                iv.record_ne(v);
             }
         }
     }
@@ -418,111 +369,20 @@ pub(super) enum DomainVerdict {
     AlwaysFalse,
 }
 
-/// Checks if an `f32` predicate is statically impossible or tautological over `[domain_min, domain_max]`.
+/// Checks if an `f32` predicate is statically impossible or tautological over `[domain_min, domain_max]`
+/// via the unified [`EffectiveF32Interval`] / `cell_overlap` single source of truth (`INV-DSL-F32-EPS-UNIFIED-4`).
 pub(super) fn check_f32_domain_bounds(
     np: &NumericPredicate<f32>,
     domain_min: f32,
     domain_max: f32,
 ) -> DomainVerdict {
-    match np {
-        NumericPredicate::Compare { op, val } => match op {
-            CompOp::Eq => {
-                if *val < domain_min - 1e-4 || *val > domain_max + 1e-4 {
-                    DomainVerdict::AlwaysFalse
-                } else {
-                    DomainVerdict::Keep
-                }
-            }
-            CompOp::Ne => {
-                if *val < domain_min - 1e-4 || *val > domain_max + 1e-4 {
-                    DomainVerdict::AlwaysTrue
-                } else {
-                    DomainVerdict::Keep
-                }
-            }
-            CompOp::Lt => {
-                if *val <= domain_min {
-                    DomainVerdict::AlwaysFalse
-                } else if *val > domain_max {
-                    DomainVerdict::AlwaysTrue
-                } else {
-                    DomainVerdict::Keep
-                }
-            }
-            CompOp::Le => {
-                if *val + 1e-5 < domain_min {
-                    DomainVerdict::AlwaysFalse
-                } else if *val >= domain_max {
-                    DomainVerdict::AlwaysTrue
-                } else {
-                    DomainVerdict::Keep
-                }
-            }
-            CompOp::Gt => {
-                if *val >= domain_max {
-                    DomainVerdict::AlwaysFalse
-                } else if *val < domain_min {
-                    DomainVerdict::AlwaysTrue
-                } else {
-                    DomainVerdict::Keep
-                }
-            }
-            CompOp::Ge => {
-                if *val - 1e-5 > domain_max {
-                    DomainVerdict::AlwaysFalse
-                } else if *val <= domain_min {
-                    DomainVerdict::AlwaysTrue
-                } else {
-                    DomainVerdict::Keep
-                }
-            }
-        },
-        NumericPredicate::Between { min, max, polarity } => {
-            let impossible_positive =
-                *min > *max || *max + 1e-5 < domain_min || *min - 1e-5 > domain_max;
-            let covers_all = *min <= domain_min && *max >= domain_max;
-            match polarity {
-                PredicatePolarity::Positive => {
-                    if impossible_positive {
-                        DomainVerdict::AlwaysFalse
-                    } else if covers_all {
-                        DomainVerdict::AlwaysTrue
-                    } else {
-                        DomainVerdict::Keep
-                    }
-                }
-                PredicatePolarity::Negated => {
-                    if impossible_positive {
-                        DomainVerdict::AlwaysTrue
-                    } else if covers_all {
-                        DomainVerdict::AlwaysFalse
-                    } else {
-                        DomainVerdict::Keep
-                    }
-                }
-            }
-        }
-        NumericPredicate::InSet { values, polarity } => {
-            let any_in_domain = values
-                .iter()
-                .any(|&v| v >= domain_min - 1e-4 && v <= domain_max + 1e-4);
-            match polarity {
-                PredicatePolarity::Positive => {
-                    if any_in_domain {
-                        DomainVerdict::Keep
-                    } else {
-                        DomainVerdict::AlwaysFalse
-                    }
-                }
-                PredicatePolarity::Negated => {
-                    if any_in_domain {
-                        DomainVerdict::Keep
-                    } else {
-                        DomainVerdict::AlwaysTrue
-                    }
-                }
-            }
-        }
+    let (possible, definite) = np.cell_overlap(domain_min, domain_max);
+    if !possible {
+        DomainVerdict::AlwaysFalse
+    } else if definite {
+        DomainVerdict::AlwaysTrue
+    } else {
+        DomainVerdict::Keep
     }
 }
 
@@ -530,20 +390,77 @@ pub(super) fn map_numeric_to_u32<T: Copy>(
     np: &NumericPredicate<T>,
     to_u32: impl Fn(T) -> u32,
 ) -> NumericPredicate<u32> {
-    match np {
-        NumericPredicate::Compare { op, val } => NumericPredicate::Compare {
+    let inner = match &np.pred {
+        PositiveNumericPredicate::Compare { op, val } => PositiveNumericPredicate::Compare {
             op: *op,
             val: to_u32(*val),
         },
-        NumericPredicate::Between { min, max, polarity } => NumericPredicate::Between {
-            min: to_u32(*min),
-            max: to_u32(*max),
-            polarity: *polarity,
+        PositiveNumericPredicate::Interval { lo, hi } => PositiveNumericPredicate::Interval {
+            lo: RangeBound {
+                value: to_u32(lo.value),
+                kind: lo.kind,
+            },
+            hi: RangeBound {
+                value: to_u32(hi.value),
+                kind: hi.kind,
+            },
         },
-        NumericPredicate::InSet { values, polarity } => NumericPredicate::InSet {
+        PositiveNumericPredicate::InSet { values } => PositiveNumericPredicate::InSet {
             values: values.iter().copied().map(to_u32).collect(),
-            polarity: *polarity,
         },
+    };
+    NumericPredicate::new(inner, np.polarity)
+}
+
+/// Outcome of projecting a `NumericPredicate<f32>` onto an integer domain `[dom_min, dom_max]`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum PositiveIntegerBounds {
+    /// Predicate is negated and cannot tighten positive integer interval bounds.
+    NotApplicable,
+    /// Positive predicate has zero satisfying integer values within `[dom_min, dom_max]`.
+    Empty,
+    /// Positive predicate is satisfied only by integers within inclusive `[lo, hi]`.
+    Range(u32, u32),
+}
+
+/// Computes the exact integer bounding interval `[lo, hi]` within `[dom_min, dom_max]` for a
+/// positive `NumericPredicate<f32>` via [`EffectiveF32Interval::exact_u32_range`] (`INV-DSL-F32-EPS-UNIFIED-4`).
+pub(super) fn positive_f32_integer_bounds(
+    np: &NumericPredicate<f32>,
+    dom_min: u32,
+    dom_max: u32,
+) -> PositiveIntegerBounds {
+    if np.is_negated() {
+        return PositiveIntegerBounds::NotApplicable;
+    }
+    let raw = match &np.pred {
+        PositiveNumericPredicate::InSet { values } => {
+            let mut hull: Option<(u32, u32)> = None;
+            for &v in values {
+                if let Some((a, b)) =
+                    EffectiveF32Interval::from_eq(v).and_then(EffectiveF32Interval::exact_u32_range)
+                {
+                    hull = Some(match hull {
+                        Some((lo, hi)) => (lo.min(a), hi.max(b)),
+                        None => (a, b),
+                    });
+                }
+            }
+            hull
+        }
+        other => other
+            .effective_f32_interval()
+            .and_then(EffectiveF32Interval::exact_u32_range),
+    };
+    let Some((lo, hi)) = raw else {
+        return PositiveIntegerBounds::Empty;
+    };
+    let c_lo = lo.max(dom_min);
+    let c_hi = hi.min(dom_max);
+    if c_lo <= c_hi {
+        PositiveIntegerBounds::Range(c_lo, c_hi)
+    } else {
+        PositiveIntegerBounds::Empty
     }
 }
 
@@ -552,129 +469,53 @@ pub(super) fn update_residue_count_bound(
     min_bound: &mut u16,
     max_bound: &mut u16,
 ) -> DomainVerdict {
-    if let Some((lo, hi)) = np.positive_bounds_f32(0.0, 65535.0) {
-        let lo_int = match np {
-            NumericPredicate::Compare {
-                op: CompOp::Gt,
-                val,
-            } if val.is_finite() => (val.floor() + 1.0).max(0.0),
-            NumericPredicate::Compare {
-                op: CompOp::Ge,
-                val,
-            } if val.is_finite() => (*val - 1e-5).ceil().max(0.0),
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
-                val,
-            } if val.is_finite() => (*val - 1e-4).ceil().max(0.0),
-            NumericPredicate::Between {
-                min,
-                polarity: PredicatePolarity::Positive,
-                ..
-            } if min.is_finite() => (*min - 1e-5).ceil().max(0.0),
-            _ => lo.ceil(),
-        };
-        let hi_int = match np {
-            NumericPredicate::Compare {
-                op: CompOp::Lt,
-                val,
-            } if val.is_finite() => val.ceil() - 1.0,
-            NumericPredicate::Compare {
-                op: CompOp::Le,
-                val,
-            } if val.is_finite() => (*val + 1e-5).floor(),
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
-                val,
-            } if val.is_finite() => (*val + 1e-4).floor(),
-            NumericPredicate::Between {
-                max,
-                polarity: PredicatePolarity::Positive,
-                ..
-            } if max.is_finite() => (*max + 1e-5).floor(),
-            _ => hi.floor(),
-        };
-        if lo_int > hi_int || hi_int < 0.0 || lo_int > 65535.0 {
-            return DomainVerdict::AlwaysFalse;
+    match positive_f32_integer_bounds(np, 0, u32::from(u16::MAX)) {
+        PositiveIntegerBounds::NotApplicable => {}
+        PositiveIntegerBounds::Empty => return DomainVerdict::AlwaysFalse,
+        PositiveIntegerBounds::Range(lo_u32, hi_u32) => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "lo_u32 and hi_u32 are clamped to 0..=u16::MAX by positive_f32_integer_bounds"
+            )]
+            let (lo_u16, hi_u16) = (lo_u32 as u16, hi_u32 as u16);
+            *min_bound = (*min_bound).max(lo_u16);
+            *max_bound = (*max_bound).min(hi_u16);
+            if *min_bound > *max_bound {
+                return DomainVerdict::AlwaysFalse;
+            }
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "lo_int and hi_int are verified within [0.0, 65535.0] before casting to u16"
-        )]
-        let (lo_u16, hi_u16) = (
-            lo_int.clamp(0.0, 65535.0) as u16,
-            hi_int.clamp(0.0, 65535.0) as u16,
-        );
-        *min_bound = (*min_bound).max(lo_u16);
-        *max_bound = (*max_bound).min(hi_u16);
-        if *min_bound > *max_bound {
-            return DomainVerdict::AlwaysFalse;
-        }
-        check_f32_domain_bounds(np, 0.0, 65535.0)
-    } else {
-        check_f32_domain_bounds(np, 0.0, 65535.0)
     }
+    check_f32_domain_bounds(np, 0.0, 65535.0)
 }
 
 pub(super) fn is_positive_interval_pred<T>(np: &NumericPredicate<T>) -> bool {
-    matches!(
-        np,
-        NumericPredicate::Compare {
-            op: CompOp::Eq | CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge,
-            ..
-        } | NumericPredicate::Between {
-            polarity: PredicatePolarity::Positive,
-            ..
-        }
-    )
+    np.is_positive()
+        && matches!(
+            np.pred,
+            PositiveNumericPredicate::Compare { .. } | PositiveNumericPredicate::Interval { .. }
+        )
 }
 
 pub(super) fn interval_to_u16_pred(lo: u16, hi: u16) -> NumericPredicate<u16> {
     if lo == hi {
-        NumericPredicate::Compare {
-            op: CompOp::Eq,
-            val: lo,
-        }
+        NumericPredicate::compare(CompOp::Eq, lo)
     } else if lo == 0 {
-        NumericPredicate::Compare {
-            op: CompOp::Le,
-            val: hi,
-        }
+        NumericPredicate::compare(CompOp::Le, hi)
     } else if hi == u16::MAX {
-        NumericPredicate::Compare {
-            op: CompOp::Ge,
-            val: lo,
-        }
+        NumericPredicate::compare(CompOp::Ge, lo)
     } else {
-        NumericPredicate::Between {
-            min: lo,
-            max: hi,
-            polarity: PredicatePolarity::Positive,
-        }
+        NumericPredicate::between(lo, hi, PredicatePolarity::Positive)
     }
 }
 
 pub(super) fn interval_to_u32_pred(lo: u32, hi: u32) -> NumericPredicate<u32> {
     if lo == hi {
-        NumericPredicate::Compare {
-            op: CompOp::Eq,
-            val: lo,
-        }
+        NumericPredicate::compare(CompOp::Eq, lo)
     } else if lo <= 1 {
-        NumericPredicate::Compare {
-            op: CompOp::Le,
-            val: hi,
-        }
+        NumericPredicate::compare(CompOp::Le, hi)
     } else if hi == u32::MAX {
-        NumericPredicate::Compare {
-            op: CompOp::Ge,
-            val: lo,
-        }
+        NumericPredicate::compare(CompOp::Ge, lo)
     } else {
-        NumericPredicate::Between {
-            min: lo,
-            max: hi,
-            polarity: PredicatePolarity::Positive,
-        }
+        NumericPredicate::between(lo, hi, PredicatePolarity::Positive)
     }
 }

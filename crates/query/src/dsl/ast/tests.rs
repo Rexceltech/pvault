@@ -32,25 +32,22 @@ fn compile_biophys_predicate_mw_matches_exhaustive_65536_scan() {
             CompOp::Gt,
             CompOp::Ge,
         ] {
-            preds.push(NumericPredicate::Compare { op, val });
+            preds.push(NumericPredicate::compare(op, val));
         }
     }
     for &min in &test_vals {
         for &max in &test_vals {
             for polarity in [PredicatePolarity::Positive, PredicatePolarity::Negated] {
-                preds.push(NumericPredicate::Between { min, max, polarity });
+                preds.push(NumericPredicate::between(min, max, polarity));
             }
         }
     }
     for polarity in [PredicatePolarity::Positive, PredicatePolarity::Negated] {
-        preds.push(NumericPredicate::InSet {
-            values: vec![],
+        preds.push(NumericPredicate::in_set(vec![], polarity));
+        preds.push(NumericPredicate::in_set(
+            vec![0.0, 10.0, 20.0, 10_000.0, 655_350.0, f32::NAN, -5.0],
             polarity,
-        });
-        preds.push(NumericPredicate::InSet {
-            values: vec![0.0, 10.0, 20.0, 10_000.0, 655_350.0, f32::NAN, -5.0],
-            polarity,
-        });
+        ));
     }
 
     for np in &preds {
@@ -115,13 +112,13 @@ fn compile_biophys_predicate_u8_metrics_match_exhaustive_256_scan() {
             CompOp::Gt,
             CompOp::Ge,
         ] {
-            preds.push(NumericPredicate::Compare { op, val });
+            preds.push(NumericPredicate::compare(op, val));
         }
     }
     for &min in &test_vals {
         for &max in &test_vals {
             for polarity in [PredicatePolarity::Positive, PredicatePolarity::Negated] {
-                preds.push(NumericPredicate::Between { min, max, polarity });
+                preds.push(NumericPredicate::between(min, max, polarity));
             }
         }
     }

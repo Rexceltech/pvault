@@ -7,8 +7,8 @@ use pvault_storage::metadata::{FamilyMappingMode, MetadataIndex};
 
 use super::bands_and_bounds::is_complement_tier0_expr;
 use crate::dsl::ast::{
-    CompOp, ConformationFilter, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity,
-    StringMatchPredicate,
+    BoundKind, ConformationFilter, FieldPredicate, FilterExpr, NumericPredicate, PositiveCompOp,
+    PositiveNumericPredicate, PredicatePolarity, StringMatchPredicate,
 };
 
 /// Sub-cost ordering for Tier-0 index/bitmap predicates (`PERF-3`, `Option<Tier0SubCost>` is 1 byte).
@@ -63,45 +63,38 @@ impl Tier0SubCost {
             | FieldPredicate::Location { .. }
             | FieldPredicate::Tier { .. }
             | FieldPredicate::Has3d(_)
-            | FieldPredicate::SeqId(
-                NumericPredicate::Compare {
-                    op: CompOp::Eq | CompOp::Lt | CompOp::Le | CompOp::Gt | CompOp::Ge,
-                    ..
-                }
-                | NumericPredicate::Between {
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                }
-                | NumericPredicate::InSet {
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                },
-            )
-            | FieldPredicate::ClusterId(
-                NumericPredicate::Compare { op: CompOp::Eq, .. }
-                | NumericPredicate::Between {
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                }
-                | NumericPredicate::InSet {
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                },
-            )
-            | FieldPredicate::TaxId(
-                NumericPredicate::Compare { op: CompOp::Eq, .. }
-                | NumericPredicate::InSet {
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                },
-            )
-            | FieldPredicate::FamilyId(
-                NumericPredicate::Compare { op: CompOp::Eq, .. }
-                | NumericPredicate::InSet {
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                },
-            ) => Self::PrecomputedBitmapOrId,
+            | FieldPredicate::SeqId(NumericPredicate {
+                polarity: PredicatePolarity::Positive,
+                ..
+            })
+            | FieldPredicate::ClusterId(NumericPredicate {
+                pred:
+                    PositiveNumericPredicate::Compare {
+                        op: PositiveCompOp::Eq,
+                        ..
+                    }
+                    | PositiveNumericPredicate::Interval { .. }
+                    | PositiveNumericPredicate::InSet { .. },
+                polarity: PredicatePolarity::Positive,
+            })
+            | FieldPredicate::TaxId(NumericPredicate {
+                pred:
+                    PositiveNumericPredicate::Compare {
+                        op: PositiveCompOp::Eq,
+                        ..
+                    }
+                    | PositiveNumericPredicate::InSet { .. },
+                polarity: PredicatePolarity::Positive,
+            })
+            | FieldPredicate::FamilyId(NumericPredicate {
+                pred:
+                    PositiveNumericPredicate::Compare {
+                        op: PositiveCompOp::Eq,
+                        ..
+                    }
+                    | PositiveNumericPredicate::InSet { .. },
+                polarity: PredicatePolarity::Positive,
+            }) => Self::PrecomputedBitmapOrId,
             FieldPredicate::Accession(StringMatchPredicate::Exact {
                 polarity: PredicatePolarity::Positive,
                 ..
@@ -223,33 +216,42 @@ impl Tier0IndexAdvisor<'_> {
             return CardinalityEstimate::exact(0);
         }
         let max_valid = n - 1;
-        let raw = match np {
-            NumericPredicate::Compare { op, val } => {
+        let pos = match &np.pred {
+            PositiveNumericPredicate::Compare { op, val } => {
                 let v = u64::from(val.get());
                 match op {
-                    CompOp::Eq => CardinalityEstimate::exact(u64::from(v <= max_valid)),
-                    CompOp::Ne => {
-                        CardinalityEstimate::exact(n.saturating_sub(u64::from(v <= max_valid)))
-                    }
-                    CompOp::Lt => CardinalityEstimate::exact(v.min(n)),
-                    CompOp::Le => CardinalityEstimate::exact(v.saturating_add(1).min(n)),
-                    CompOp::Gt => CardinalityEstimate::exact(max_valid.saturating_sub(v)),
-                    CompOp::Ge => CardinalityEstimate::exact(n.saturating_sub(v)),
+                    PositiveCompOp::Eq => CardinalityEstimate::exact(u64::from(v <= max_valid)),
+                    PositiveCompOp::Lt => CardinalityEstimate::exact(v.min(n)),
+                    PositiveCompOp::Le => CardinalityEstimate::exact(v.saturating_add(1).min(n)),
+                    PositiveCompOp::Gt => CardinalityEstimate::exact(max_valid.saturating_sub(v)),
+                    PositiveCompOp::Ge => CardinalityEstimate::exact(n.saturating_sub(v)),
                 }
             }
-            NumericPredicate::Between { min, max, polarity } => {
-                let pos = if min > max || u64::from(min.get()) > max_valid {
+            PositiveNumericPredicate::Interval { lo, hi } => {
+                let eff_lo = match lo.kind {
+                    BoundKind::Included => u64::from(lo.value.get()),
+                    BoundKind::Excluded => u64::from(lo.value.get()).saturating_add(1),
+                };
+                let eff_hi = match hi.kind {
+                    BoundKind::Included => u64::from(hi.value.get()),
+                    BoundKind::Excluded => {
+                        if hi.value.get() == 0 {
+                            return self.scale_parent_est(match np.polarity {
+                                PredicatePolarity::Positive => CardinalityEstimate::exact(0),
+                                PredicatePolarity::Negated => CardinalityEstimate::exact(n),
+                            });
+                        }
+                        u64::from(hi.value.get() - 1)
+                    }
+                };
+                let count = if eff_lo > eff_hi || eff_lo > max_valid {
                     0
                 } else {
-                    u64::from(max.get()).min(max_valid) - u64::from(min.get()) + 1
+                    eff_hi.min(max_valid) - eff_lo + 1
                 };
-                let est = CardinalityEstimate::exact(pos);
-                match polarity {
-                    PredicatePolarity::Positive => est,
-                    PredicatePolarity::Negated => est.complement(n),
-                }
+                CardinalityEstimate::exact(count)
             }
-            NumericPredicate::InSet { values, polarity } => {
+            PositiveNumericPredicate::InSet { values } => {
                 let mut uniq: Vec<u32> = values
                     .iter()
                     .map(|s| s.get())
@@ -257,30 +259,24 @@ impl Tier0IndexAdvisor<'_> {
                     .collect();
                 uniq.sort_unstable();
                 uniq.dedup();
-                let est = CardinalityEstimate::exact(uniq.len() as u64);
-                match polarity {
-                    PredicatePolarity::Positive => est,
-                    PredicatePolarity::Negated => est.complement(n),
-                }
+                CardinalityEstimate::exact(uniq.len() as u64)
             }
+        };
+        let raw = match np.polarity {
+            PredicatePolarity::Positive => pos,
+            PredicatePolarity::Negated => pos.complement(n),
         };
         self.scale_parent_est(raw)
     }
 
     fn estimate_cluster_id_np(&self, np: &NumericPredicate<ClusterId>) -> CardinalityEstimate {
         let n = self.priors.num_seqs;
-        let raw = match np {
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
+        let pos = match &np.pred {
+            PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
                 val,
             } => CardinalityEstimate::exact(self.exact_cluster_member_count(val.get())),
-            NumericPredicate::Compare {
-                op: CompOp::Ne,
-                val,
-            } => {
-                CardinalityEstimate::exact(self.exact_cluster_member_count(val.get())).complement(n)
-            }
-            NumericPredicate::InSet { values, polarity } => {
+            PositiveNumericPredicate::InSet { values } => {
                 let mut uniq: Vec<u32> = values.iter().map(|c| c.get()).collect();
                 uniq.sort_unstable();
                 uniq.dedup();
@@ -288,36 +284,47 @@ impl Tier0IndexAdvisor<'_> {
                     .into_iter()
                     .map(|cid| self.exact_cluster_member_count(cid))
                     .sum();
-                let est = CardinalityEstimate::exact(sum.min(n));
-                match polarity {
-                    PredicatePolarity::Positive => est,
-                    PredicatePolarity::Negated => est.complement(n),
-                }
+                CardinalityEstimate::exact(sum.min(n))
             }
-            NumericPredicate::Between { min, max, polarity } => {
-                let (lo, hi) = (min.get(), max.get());
-                let est = if lo > hi || u64::from(lo) >= self.priors.num_clusters {
-                    CardinalityEstimate::exact(0)
-                } else if hi.saturating_sub(lo) <= 64 {
-                    let sum: u64 = (lo..=hi)
-                        .map(|cid| self.exact_cluster_member_count(cid))
-                        .sum();
-                    CardinalityEstimate::exact(sum.min(n))
-                } else {
-                    let clamped_hi = u64::from(hi).min(self.priors.num_clusters.saturating_sub(1));
-                    let cnt = clamped_hi.saturating_sub(u64::from(lo)).saturating_add(1);
-                    CardinalityEstimate::heuristic(
-                        cnt.saturating_mul(self.mean_cluster_size()).min(n),
-                    )
+            PositiveNumericPredicate::Interval { lo, hi } => {
+                let eff_lo = match lo.kind {
+                    BoundKind::Included => lo.value.get(),
+                    BoundKind::Excluded => lo.value.get().saturating_add(1),
                 };
-                match polarity {
-                    PredicatePolarity::Positive => est,
-                    PredicatePolarity::Negated => est.complement(n),
+                let eff_hi_opt = match hi.kind {
+                    BoundKind::Included => Some(hi.value.get()),
+                    BoundKind::Excluded => hi.value.get().checked_sub(1),
+                };
+                match eff_hi_opt {
+                    None => CardinalityEstimate::exact(0),
+                    Some(eff_hi) => {
+                        if eff_lo > eff_hi || u64::from(eff_lo) >= self.priors.num_clusters {
+                            CardinalityEstimate::exact(0)
+                        } else if eff_hi.saturating_sub(eff_lo) <= 64 {
+                            let sum: u64 = (eff_lo..=eff_hi)
+                                .map(|cid| self.exact_cluster_member_count(cid))
+                                .sum();
+                            CardinalityEstimate::exact(sum.min(n))
+                        } else {
+                            let clamped_hi =
+                                u64::from(eff_hi).min(self.priors.num_clusters.saturating_sub(1));
+                            let cnt = clamped_hi
+                                .saturating_sub(u64::from(eff_lo))
+                                .saturating_add(1);
+                            CardinalityEstimate::heuristic(
+                                cnt.saturating_mul(self.mean_cluster_size()).min(n),
+                            )
+                        }
+                    }
                 }
             }
-            NumericPredicate::Compare { .. } => {
+            PositiveNumericPredicate::Compare { .. } => {
                 CardinalityEstimate::heuristic((n / 2).max(u64::from(n > 0)))
             }
+        };
+        let raw = match np.polarity {
+            PredicatePolarity::Positive => pos,
+            PredicatePolarity::Negated => pos.complement(n),
         };
         self.scale_parent_est(raw)
     }
@@ -338,16 +345,12 @@ impl Tier0IndexAdvisor<'_> {
 
     fn estimate_family_id_np(&self, np: &NumericPredicate<u32>) -> CardinalityEstimate {
         let n = self.priors.num_seqs;
-        let raw = match np {
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
+        let pos = match &np.pred {
+            PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
                 val,
             } => self.single_family_id_cardinality(*val),
-            NumericPredicate::Compare {
-                op: CompOp::Ne,
-                val,
-            } => self.single_family_id_cardinality(*val).complement(n),
-            NumericPredicate::InSet { values, polarity } => {
+            PositiveNumericPredicate::InSet { values } => {
                 let mut uniq = values.clone();
                 uniq.sort_unstable();
                 uniq.dedup();
@@ -358,17 +361,17 @@ impl Tier0IndexAdvisor<'_> {
                     sum = sum.saturating_add(est.count);
                     all_exact &= est.is_exact;
                 }
-                let pos = if all_exact {
+                if all_exact {
                     CardinalityEstimate::exact(sum.min(n))
                 } else {
                     CardinalityEstimate::heuristic(sum.min(n))
-                };
-                match polarity {
-                    PredicatePolarity::Positive => pos,
-                    PredicatePolarity::Negated => pos.complement(n),
                 }
             }
             _ => CardinalityEstimate::heuristic((n / 2).max(u64::from(n > 0))),
+        };
+        let raw = match np.polarity {
+            PredicatePolarity::Positive => pos,
+            PredicatePolarity::Negated => pos.complement(n),
         };
         self.scale_parent_est(raw)
     }
@@ -490,16 +493,12 @@ impl Tier0IndexAdvisor<'_> {
 
     fn estimate_tax_id_np(&self, np: &NumericPredicate<TaxId>) -> CardinalityEstimate {
         let n = self.priors.num_seqs;
-        let raw = match np {
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
+        let pos = match &np.pred {
+            PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
                 val,
             } => self.meta_idx.tax_cardinality_estimate(*val),
-            NumericPredicate::Compare {
-                op: CompOp::Ne,
-                val,
-            } => self.meta_idx.tax_cardinality_estimate(*val).complement(n),
-            NumericPredicate::InSet { values, polarity } => {
+            PositiveNumericPredicate::InSet { values } => {
                 let mut uniq = values.clone();
                 uniq.sort_unstable();
                 uniq.dedup();
@@ -510,17 +509,17 @@ impl Tier0IndexAdvisor<'_> {
                     sum = sum.saturating_add(est.count);
                     all_exact &= est.is_exact;
                 }
-                let pos = if all_exact {
+                if all_exact {
                     CardinalityEstimate::exact(sum.min(n))
                 } else {
                     CardinalityEstimate::heuristic(sum.min(n))
-                };
-                match polarity {
-                    PredicatePolarity::Positive => pos,
-                    PredicatePolarity::Negated => pos.complement(n),
                 }
             }
             _ => CardinalityEstimate::heuristic((n / 4).max(u64::from(n > 0))),
+        };
+        let raw = match np.polarity {
+            PredicatePolarity::Positive => pos,
+            PredicatePolarity::Negated => pos.complement(n),
         };
         self.scale_parent_est(raw)
     }
@@ -641,14 +640,18 @@ impl Tier0IndexAdvisor<'_> {
                 self.scale_parent_est(if *want { pos } else { pos.complement(n) })
             }
             FieldPredicate::Pe(np) => {
-                let (pos_np, is_negated) = np.split_negation();
+                let (pos_pred, polarity) = np.split_negation();
                 let sum: u64 = ProteinExistence::ALL
                     .into_iter()
-                    .filter(|pe| pos_np.matches_ord(pe.as_u8()))
+                    .filter(|pe| pos_pred.matches_ord(pe.as_u8()))
                     .map(|pe| self.meta_idx.pe_cardinality(pe))
                     .sum();
                 let pos = CardinalityEstimate::exact(sum.min(n));
-                self.scale_parent_est(if is_negated { pos.complement(n) } else { pos })
+                self.scale_parent_est(if polarity.is_negated() {
+                    pos.complement(n)
+                } else {
+                    pos
+                })
             }
             FieldPredicate::Location {
                 locations,
@@ -781,36 +784,48 @@ fn static_tier0_cardinality_fallback(expr: &FilterExpr) -> u64 {
         return u64::MAX / 2;
     };
     match pred {
-        FieldPredicate::SeqId(np) => match np {
-            NumericPredicate::Compare { op: CompOp::Eq, .. } => 1,
-            NumericPredicate::InSet { values, .. } => u64::try_from(values.len()).unwrap_or(64),
-            NumericPredicate::Between { min, max, .. } => {
-                u64::from(max.get().saturating_sub(min.get())).saturating_add(1)
+        FieldPredicate::SeqId(np) => match &np.pred {
+            PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
+                ..
+            } => 1,
+            PositiveNumericPredicate::InSet { values } => u64::try_from(values.len()).unwrap_or(64),
+            PositiveNumericPredicate::Interval { lo, hi } => {
+                u64::from(hi.value.get().saturating_sub(lo.value.get())).saturating_add(1)
             }
-            NumericPredicate::Compare { .. } => 10_000,
+            PositiveNumericPredicate::Compare { .. } => 10_000,
         },
-        FieldPredicate::ClusterId(np) => match np {
-            NumericPredicate::Compare { op: CompOp::Eq, .. } => 8,
-            NumericPredicate::InSet { values, .. } => {
+        FieldPredicate::ClusterId(np) => match &np.pred {
+            PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
+                ..
+            } => 8,
+            PositiveNumericPredicate::InSet { values } => {
                 u64::try_from(values.len()).unwrap_or(64).saturating_mul(8)
             }
-            NumericPredicate::Between { min, max, .. } => {
-                u64::from(max.get().saturating_sub(min.get()))
+            PositiveNumericPredicate::Interval { lo, hi } => {
+                u64::from(hi.value.get().saturating_sub(lo.value.get()))
                     .saturating_add(1)
                     .saturating_mul(8)
             }
-            NumericPredicate::Compare { .. } => 50_000,
+            PositiveNumericPredicate::Compare { .. } => 50_000,
         },
-        FieldPredicate::FamilyId(np) => match np {
-            NumericPredicate::Compare { op: CompOp::Eq, .. } => 16,
-            NumericPredicate::InSet { values, .. } => {
+        FieldPredicate::FamilyId(np) => match &np.pred {
+            PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
+                ..
+            } => 16,
+            PositiveNumericPredicate::InSet { values } => {
                 u64::try_from(values.len()).unwrap_or(64).saturating_mul(16)
             }
             _ => 50_000,
         },
-        FieldPredicate::TaxId(np) => match np {
-            NumericPredicate::Compare { op: CompOp::Eq, .. } => 32,
-            NumericPredicate::InSet { values, .. } => {
+        FieldPredicate::TaxId(np) => match &np.pred {
+            PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
+                ..
+            } => 32,
+            PositiveNumericPredicate::InSet { values } => {
                 u64::try_from(values.len()).unwrap_or(64).saturating_mul(32)
             }
             _ => 100_000,

@@ -283,10 +283,7 @@ fn test_synthetic_motif_soa_selectivity_gate() {
     );
 
     // Explicit user predicates are NEVER dropped by the synthetic motif gate, even at 950 permille.
-    let user_cys = NumericPredicate::Compare {
-        op: CompOp::Ge,
-        val: 1.0,
-    };
+    let user_cys = NumericPredicate::compare(CompOp::Ge, 1.0);
     let compiled_with_user = compile_biophys_and_motif_bounds_with_len(
         &[(BiophysicsMetric::CysCount, &user_cys)],
         &[(&pat, PredicatePolarity::Positive)],

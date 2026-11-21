@@ -337,7 +337,12 @@ fn eval_chain_positive_pred(
         }
         FieldPredicate::Structure3d { metric, pred } => {
             let (pos_p, _) = pred.split_negation();
-            eval_metric_on_chain(*metric, &pos_p, c, slice)
+            eval_metric_on_chain(
+                *metric,
+                &NumericPredicate::positive(pos_p.clone()),
+                c,
+                slice,
+            )
         }
         FieldPredicate::StructureConstellation { spec, .. } => {
             if let Some((l, prot_res)) = link {
@@ -358,12 +363,12 @@ fn eval_chain_positive_pred(
         }
         FieldPredicate::SeqLen(np) => np.matches_ord(u16::try_from(c.residues.len()).unwrap_or(0)),
         FieldPredicate::TaxId(np) => {
-            let (pos_p, is_neg) = np.split_negation();
+            let (pos_p, polarity) = np.split_negation();
             let hit = c
                 .tax_id
                 .and_then(TaxId::new)
                 .is_some_and(|t| pos_p.matches_ord(t));
-            if is_neg { !hit } else { hit }
+            polarity.apply(hit)
         }
         FieldPredicate::LongestIdr(np) => np.matches_ord(c.exact_longest_idr),
         FieldPredicate::PrositeMotif {
@@ -388,7 +393,7 @@ fn pred_is_inline_negated(pred: &FieldPredicate) -> bool {
         | FieldPredicate::StructureConstellation { polarity, .. } => {
             matches!(polarity, PredicatePolarity::Negated)
         }
-        FieldPredicate::Structure3d { pred, .. } => pred.split_negation().1,
+        FieldPredicate::Structure3d { pred, .. } => pred.is_negated(),
         _ => false,
     }
 }
@@ -436,12 +441,12 @@ fn eval_protein_pred_bruteforce(
         }
         FieldPredicate::SeqLen(np) => np.matches_ord(p.seq_len),
         FieldPredicate::TaxId(np) => {
-            let (pos_p, is_neg) = np.split_negation();
+            let (pos_p, polarity) = np.split_negation();
             let hit = p
                 .tax_id
                 .and_then(TaxId::new)
                 .is_some_and(|t| pos_p.matches_ord(t));
-            if is_neg { !hit } else { hit }
+            polarity.apply(hit)
         }
         FieldPredicate::Biophysics1d { metric, pred } => p
             .exact_biophys

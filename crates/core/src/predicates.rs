@@ -1,10 +1,11 @@
 //! Pure Relational Predicate Value Types & Biophysical Interval Compilers (`pvault_core::predicates`).
 //!
-//! Houses niche-optimized comparison operators (`CompOp`), range/set polarities
-//! (`PredicatePolarity`), generic numeric predicates (`NumericPredicate<T>`),
-//! 3D ensemble presence filters (`ConformationFilter`), and terminal sub-window
-//! biophysical predicates (`TerminalWindowPredicate`) as a shared dependency-free leaf
-//! below `prosite`, `dsl`, and `service`.
+//! Houses niche-optimized comparison operators (`CompOp`, `PositiveCompOp`), range/set polarities
+//! (`PredicatePolarity`), explicit inclusive/exclusive interval bounds (`BoundKind`, `RangeBound<T>`),
+//! positive-only numeric predicates (`PositiveNumericPredicate<T>`) paired with outer polarity
+//! (`Polarized<P>` / `NumericPredicate<T>`), the unified [`F32_INCLUSIVE_EPS`] / [`EffectiveF32Interval`]
+//! single source of truth (`INV-DSL-F32-EPS-UNIFIED-4`), 3D ensemble presence filters
+//! (`ConformationFilter`), and terminal sub-window biophysical predicates (`TerminalWindowPredicate`).
 
 use crate::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, MW_OVERFLOW_THRESHOLD_DA, TerminalBiophysMetrics,
@@ -13,6 +14,10 @@ use crate::biophysics::{
 };
 use crate::types::{Percentage, Residue, SequenceTermini};
 use serde::{Deserialize, Serialize};
+
+/// Unified inclusive tolerance for `f32` equality, discrete-set membership, and closed interval
+/// endpoints (`INV-DSL-F32-EPS-UNIFIED-4`).
+pub const F32_INCLUSIVE_EPS: f32 = 1e-5;
 
 /// Closed 2-variant filter for 3D conformational ensemble presence (`Option<ConformationFilter>` is 1 byte via niche optimization).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +51,7 @@ impl ConformationFilter {
 
 const _: () = assert!(core::mem::size_of::<Option<ConformationFilter>>() == 1);
 
-/// Closed 6-variant relational comparison operator (`Option<CompOp>` is 1 byte via niche optimization).
+/// Closed 6-variant relational comparison operator used by the DSL lexer/parser (`Option<CompOp>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompOp {
@@ -102,9 +107,87 @@ impl CompOp {
             Self::Gt => Self::Le,
         }
     }
+
+    /// Splits a 6-variant parser operator into a strictly-positive [`PositiveCompOp`] and outer [`PredicatePolarity`].
+    #[inline]
+    #[must_use]
+    pub const fn split_positive(self) -> (PositiveCompOp, PredicatePolarity) {
+        match self {
+            Self::Eq => (PositiveCompOp::Eq, PredicatePolarity::Positive),
+            Self::Ne => (PositiveCompOp::Eq, PredicatePolarity::Negated),
+            Self::Lt => (PositiveCompOp::Lt, PredicatePolarity::Positive),
+            Self::Le => (PositiveCompOp::Le, PredicatePolarity::Positive),
+            Self::Gt => (PositiveCompOp::Gt, PredicatePolarity::Positive),
+            Self::Ge => (PositiveCompOp::Ge, PredicatePolarity::Positive),
+        }
+    }
 }
 
-/// Closed 2-variant polarity for range (`IN a..b` / `NOT IN a..b`) and set (`IN (...)` / `NOT IN (...)`) predicates
+/// Strictly-positive 5-variant relational comparison operator (`Option<PositiveCompOp>` is 1 byte,
+/// `INV-DSL-POSITIVE-ATOMIC-1`). Deliberately omits `Ne` so negation is carried exclusively outside.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PositiveCompOp {
+    Eq = 1,
+    Lt = 2,
+    Le = 3,
+    Gt = 4,
+    Ge = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<PositiveCompOp>>() == 1);
+
+impl PositiveCompOp {
+    #[inline]
+    #[must_use]
+    pub const fn eval_ordering(self, ord: core::cmp::Ordering) -> bool {
+        match self {
+            Self::Eq => matches!(ord, core::cmp::Ordering::Equal),
+            Self::Lt => matches!(ord, core::cmp::Ordering::Less),
+            Self::Le => matches!(ord, core::cmp::Ordering::Less | core::cmp::Ordering::Equal),
+            Self::Gt => matches!(ord, core::cmp::Ordering::Greater),
+            Self::Ge => matches!(
+                ord,
+                core::cmp::Ordering::Greater | core::cmp::Ordering::Equal
+            ),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_comp_op(self, polarity: PredicatePolarity) -> Option<CompOp> {
+        match (self, polarity) {
+            (Self::Eq, PredicatePolarity::Positive) => Some(CompOp::Eq),
+            (Self::Eq, PredicatePolarity::Negated) => Some(CompOp::Ne),
+            (Self::Lt, PredicatePolarity::Positive) | (Self::Ge, PredicatePolarity::Negated) => {
+                Some(CompOp::Lt)
+            }
+            (Self::Le, PredicatePolarity::Positive) | (Self::Gt, PredicatePolarity::Negated) => {
+                Some(CompOp::Le)
+            }
+            (Self::Gt, PredicatePolarity::Positive) | (Self::Le, PredicatePolarity::Negated) => {
+                Some(CompOp::Gt)
+            }
+            (Self::Ge, PredicatePolarity::Positive) | (Self::Lt, PredicatePolarity::Negated) => {
+                Some(CompOp::Ge)
+            }
+        }
+    }
+}
+
+/// Closed 2-variant polarity carried outside atomic positive predicates
 /// (`Option<PredicatePolarity>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -133,99 +216,260 @@ impl PredicatePolarity {
             Self::Negated => Self::Positive,
         }
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_positive(self) -> bool {
+        matches!(self, Self::Positive)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_negated(self) -> bool {
+        matches!(self, Self::Negated)
+    }
 }
 
-/// Generic strongly-typed numeric comparison, inclusive range (`min..=max`), or discrete set predicate.
+/// Explicit inclusive/exclusive endpoint classification (`Option<BoundKind>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BoundKind {
+    Included = 1,
+    Excluded = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<BoundKind>>() == 1);
+
+/// Single typed interval endpoint pairing a scalar boundary `value` with [`BoundKind`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RangeBound<T> {
+    pub value: T,
+    pub kind: BoundKind,
+}
+
+impl<T> RangeBound<T> {
+    #[inline]
+    #[must_use]
+    pub const fn included(value: T) -> Self {
+        Self {
+            value,
+            kind: BoundKind::Included,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn excluded(value: T) -> Self {
+        Self {
+            value,
+            kind: BoundKind::Excluded,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_included(&self) -> bool {
+        matches!(self.kind, BoundKind::Included)
+    }
+}
+
+/// Strictly-positive generic numeric comparison, inclusive/exclusive/half-open interval, or discrete set predicate
+/// (`INV-DSL-POSITIVE-ATOMIC-1`). Contains zero negation variants.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NumericPredicate<T> {
+pub enum PositiveNumericPredicate<T> {
     Compare {
-        op: CompOp,
+        op: PositiveCompOp,
         val: T,
     },
-    Between {
-        min: T,
-        max: T,
-        polarity: PredicatePolarity,
+    Interval {
+        lo: RangeBound<T>,
+        hi: RangeBound<T>,
     },
     InSet {
         values: Vec<T>,
-        polarity: PredicatePolarity,
     },
 }
 
-impl<T: Ord + Copy> NumericPredicate<T> {
-    /// Evaluates this predicate against a discrete ordered value `v`.
+/// Outer polarity wrapper pairing any positive atomic predicate `P` with [`PredicatePolarity`]
+/// (`INV-DSL-POSITIVE-ATOMIC-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Polarized<P> {
+    pub pred: P,
+    pub polarity: PredicatePolarity,
+}
+
+impl<P> Polarized<P> {
+    #[inline]
+    #[must_use]
+    pub const fn new(pred: P, polarity: PredicatePolarity) -> Self {
+        Self { pred, polarity }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn positive(pred: P) -> Self {
+        Self {
+            pred,
+            polarity: PredicatePolarity::Positive,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn negated(pred: P) -> Self {
+        Self {
+            pred,
+            polarity: PredicatePolarity::Negated,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_positive(&self) -> bool {
+        self.polarity.is_positive()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_negated(&self) -> bool {
+        self.polarity.is_negated()
+    }
+
+    /// Zero-clone view splitting outer polarity from the inner positive predicate.
+    #[inline]
+    #[must_use]
+    pub const fn split_negation(&self) -> (&P, PredicatePolarity) {
+        (&self.pred, self.polarity)
+    }
+}
+
+/// Canonical polarized numeric predicate (`Polarized<PositiveNumericPredicate<T>>`).
+pub type NumericPredicate<T> = Polarized<PositiveNumericPredicate<T>>;
+
+impl<T> NumericPredicate<T> {
+    #[inline]
+    #[must_use]
+    pub const fn compare(op: CompOp, val: T) -> Self {
+        let (pos_op, polarity) = op.split_positive();
+        Self {
+            pred: PositiveNumericPredicate::Compare { op: pos_op, val },
+            polarity,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn between(min: T, max: T, polarity: PredicatePolarity) -> Self {
+        Self {
+            pred: PositiveNumericPredicate::Interval {
+                lo: RangeBound::included(min),
+                hi: RangeBound::included(max),
+            },
+            polarity,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn open_interval(min: T, max: T, polarity: PredicatePolarity) -> Self {
+        Self {
+            pred: PositiveNumericPredicate::Interval {
+                lo: RangeBound::excluded(min),
+                hi: RangeBound::excluded(max),
+            },
+            polarity,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn interval(
+        lo: RangeBound<T>,
+        hi: RangeBound<T>,
+        polarity: PredicatePolarity,
+    ) -> Self {
+        Self {
+            pred: PositiveNumericPredicate::Interval { lo, hi },
+            polarity,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn in_set(values: Vec<T>, polarity: PredicatePolarity) -> Self {
+        Self {
+            pred: PositiveNumericPredicate::InSet { values },
+            polarity,
+        }
+    }
+}
+
+impl<T: Ord + Copy> PositiveNumericPredicate<T> {
+    /// Evaluates this strictly-positive predicate against a discrete ordered value `v`.
     #[inline]
     #[must_use]
     pub fn matches_ord(&self, v: T) -> bool {
         match self {
             Self::Compare { op, val } => op.eval_ordering(v.cmp(val)),
-            Self::Between { min, max, polarity } => polarity.apply(v >= *min && v <= *max),
-            Self::InSet { values, polarity } => polarity.apply(values.contains(&v)),
-        }
-    }
-
-    /// Inverts this discrete ordered numeric predicate (`!(self.matches_ord(v))`).
-    #[inline]
-    #[must_use]
-    pub fn invert_ord(&self) -> Self {
-        match self {
-            Self::Compare { op, val } => Self::Compare {
-                op: op.invert(),
-                val: *val,
-            },
-            Self::Between { min, max, polarity } => Self::Between {
-                min: *min,
-                max: *max,
-                polarity: polarity.invert(),
-            },
-            Self::InSet { values, polarity } => Self::InSet {
-                values: values.clone(),
-                polarity: polarity.invert(),
-            },
+            Self::Interval { lo, hi } => {
+                let lo_ok = match lo.kind {
+                    BoundKind::Included => v >= lo.value,
+                    BoundKind::Excluded => v > lo.value,
+                };
+                let hi_ok = match hi.kind {
+                    BoundKind::Included => v <= hi.value,
+                    BoundKind::Excluded => v < hi.value,
+                };
+                lo_ok && hi_ok
+            }
+            Self::InSet { values } => values.contains(&v),
         }
     }
 }
 
-impl<T: Copy> NumericPredicate<T> {
-    /// Splits inline negation (`!=`, `NOT BETWEEN`, `NOT IN`) into `(positive_predicate, is_negated)`.
+impl<T: Ord + Copy> NumericPredicate<T> {
+    /// Evaluates this polarized predicate against a discrete ordered value `v`.
     #[inline]
     #[must_use]
-    pub fn split_negation(&self) -> (Self, bool) {
-        match self {
-            Self::Compare {
-                op: CompOp::Ne,
-                val,
-            } => (
-                Self::Compare {
-                    op: CompOp::Eq,
-                    val: *val,
-                },
-                true,
-            ),
-            Self::Between {
-                min,
-                max,
-                polarity: PredicatePolarity::Negated,
-            } => (
-                Self::Between {
-                    min: *min,
-                    max: *max,
-                    polarity: PredicatePolarity::Positive,
-                },
-                true,
-            ),
-            Self::InSet {
-                values,
-                polarity: PredicatePolarity::Negated,
-            } => (
-                Self::InSet {
-                    values: values.clone(),
-                    polarity: PredicatePolarity::Positive,
-                },
-                true,
-            ),
-            other => (other.clone(), false),
+    pub fn matches_ord(&self, v: T) -> bool {
+        self.polarity.apply(self.pred.matches_ord(v))
+    }
+
+    /// Inverts this discrete ordered numeric predicate (`!(self.matches_ord(v))`), folding
+    /// order comparisons (`<`/`<=`/`>`/`>=`) to their positive duals so downstream interval bounds
+    /// remain contiguous.
+    #[inline]
+    #[must_use]
+    pub fn invert_ord(&self) -> Self {
+        match (&self.pred, self.polarity) {
+            (PositiveNumericPredicate::Compare { op, val }, PredicatePolarity::Positive) => {
+                match op {
+                    PositiveCompOp::Eq => Self::negated(PositiveNumericPredicate::Compare {
+                        op: PositiveCompOp::Eq,
+                        val: *val,
+                    }),
+                    PositiveCompOp::Lt => Self::positive(PositiveNumericPredicate::Compare {
+                        op: PositiveCompOp::Ge,
+                        val: *val,
+                    }),
+                    PositiveCompOp::Le => Self::positive(PositiveNumericPredicate::Compare {
+                        op: PositiveCompOp::Gt,
+                        val: *val,
+                    }),
+                    PositiveCompOp::Gt => Self::positive(PositiveNumericPredicate::Compare {
+                        op: PositiveCompOp::Le,
+                        val: *val,
+                    }),
+                    PositiveCompOp::Ge => Self::positive(PositiveNumericPredicate::Compare {
+                        op: PositiveCompOp::Lt,
+                        val: *val,
+                    }),
+                }
+            }
+            (pred, pol) => Self {
+                pred: pred.clone(),
+                polarity: pol.invert(),
+            },
         }
     }
 }
@@ -244,9 +488,9 @@ pub enum DiscreteBounds<T> {
 
 macro_rules! impl_exact_discrete_bounds {
     ($int_ty:ty) => {
-        impl NumericPredicate<$int_ty> {
-            /// Classifies this discrete integer predicate into an exact inclusive `[min, max]` interval,
-            /// an empty (contradictory) set, or a non-contiguous predicate requiring residual evaluation.
+        impl PositiveNumericPredicate<$int_ty> {
+            /// Classifies this strictly-positive discrete integer predicate into an exact inclusive
+            /// `[min, max]` interval, an empty set, or a non-contiguous predicate.
             #[inline]
             #[must_use]
             pub fn exact_discrete_bounds(
@@ -256,33 +500,40 @@ macro_rules! impl_exact_discrete_bounds {
             ) -> DiscreteBounds<$int_ty> {
                 let raw_bounds = match self {
                     Self::Compare { op, val } => match op {
-                        CompOp::Eq => Some((*val, *val)),
-                        CompOp::Lt => match val.checked_sub(1) {
+                        PositiveCompOp::Eq => Some((*val, *val)),
+                        PositiveCompOp::Lt => match val.checked_sub(1) {
                             Some(hi) => Some((domain_min, hi)),
                             None => return DiscreteBounds::Empty,
                         },
-                        CompOp::Le => Some((domain_min, *val)),
-                        CompOp::Gt => match val.checked_add(1) {
+                        PositiveCompOp::Le => Some((domain_min, *val)),
+                        PositiveCompOp::Gt => match val.checked_add(1) {
                             Some(lo) => Some((lo, domain_max)),
                             None => return DiscreteBounds::Empty,
                         },
-                        CompOp::Ge => Some((*val, domain_max)),
-                        CompOp::Ne => None,
+                        PositiveCompOp::Ge => Some((*val, domain_max)),
                     },
-                    Self::Between {
-                        min,
-                        max,
-                        polarity: PredicatePolarity::Positive,
-                    } => Some((*min, *max)),
-                    Self::InSet {
-                        values,
-                        polarity: PredicatePolarity::Positive,
-                    } => match (values.iter().min(), values.iter().max()) {
+                    Self::Interval { lo, hi } => {
+                        let lo_v = match lo.kind {
+                            BoundKind::Included => lo.value,
+                            BoundKind::Excluded => match lo.value.checked_add(1) {
+                                Some(v) => v,
+                                None => return DiscreteBounds::Empty,
+                            },
+                        };
+                        let hi_v = match hi.kind {
+                            BoundKind::Included => hi.value,
+                            BoundKind::Excluded => match hi.value.checked_sub(1) {
+                                Some(v) => v,
+                                None => return DiscreteBounds::Empty,
+                            },
+                        };
+                        Some((lo_v, hi_v))
+                    }
+                    Self::InSet { values } => match (values.iter().min(), values.iter().max()) {
                         (Some(&lo), Some(&hi)) if lo == hi => Some((lo, hi)),
                         (Some(_), Some(_)) => None,
                         _ => return DiscreteBounds::Empty,
                     },
-                    _ => None,
                 };
                 let Some((lo, hi)) = raw_bounds else {
                     return DiscreteBounds::NonContiguous;
@@ -299,6 +550,38 @@ macro_rules! impl_exact_discrete_bounds {
                 }
             }
         }
+
+        impl NumericPredicate<$int_ty> {
+            /// Classifies this polarized discrete integer predicate into an exact inclusive
+            /// `[min, max]` interval, an empty set, or a non-contiguous predicate.
+            #[inline]
+            #[must_use]
+            pub fn exact_discrete_bounds(
+                &self,
+                domain_min: $int_ty,
+                domain_max: $int_ty,
+            ) -> DiscreteBounds<$int_ty> {
+                match self.polarity {
+                    PredicatePolarity::Positive => {
+                        self.pred.exact_discrete_bounds(domain_min, domain_max)
+                    }
+                    PredicatePolarity::Negated => {
+                        match self.pred.exact_discrete_bounds(domain_min, domain_max) {
+                            DiscreteBounds::Empty => DiscreteBounds::Interval {
+                                min: domain_min,
+                                max: domain_max,
+                            },
+                            DiscreteBounds::Interval { min, max }
+                                if min == domain_min && max == domain_max =>
+                            {
+                                DiscreteBounds::Empty
+                            }
+                            _ => DiscreteBounds::NonContiguous,
+                        }
+                    }
+                }
+            }
+        }
     };
 }
 
@@ -306,9 +589,8 @@ impl_exact_discrete_bounds!(u8);
 impl_exact_discrete_bounds!(u16);
 impl_exact_discrete_bounds!(u32);
 
-impl NumericPredicate<Percentage> {
-    /// Classifies this `[0..=100]` percentage predicate into an exact inclusive `[min, max]` interval,
-    /// an empty (contradictory) set, or a non-contiguous predicate requiring residual evaluation.
+impl PositiveNumericPredicate<Percentage> {
+    /// Classifies this strictly-positive `[0..=100]` percentage predicate into an exact inclusive `[min, max]` interval.
     #[inline]
     #[must_use]
     pub fn exact_discrete_bounds(&self) -> DiscreteBounds<u8> {
@@ -316,43 +598,49 @@ impl NumericPredicate<Percentage> {
             Self::Compare { op, val } => {
                 let v = val.get();
                 match op {
-                    CompOp::Eq => Some((v, v)),
-                    CompOp::Lt => match v.checked_sub(1) {
+                    PositiveCompOp::Eq => Some((v, v)),
+                    PositiveCompOp::Lt => match v.checked_sub(1) {
                         Some(hi) => Some((0, hi)),
                         None => return DiscreteBounds::Empty,
                     },
-                    CompOp::Le => Some((0, v)),
-                    CompOp::Gt => match v.checked_add(1) {
+                    PositiveCompOp::Le => Some((0, v)),
+                    PositiveCompOp::Gt => match v.checked_add(1) {
                         Some(lo) => Some((lo, 100)),
                         None => return DiscreteBounds::Empty,
                     },
-                    CompOp::Ge => Some((v, 100)),
-                    CompOp::Ne => None,
+                    PositiveCompOp::Ge => Some((v, 100)),
                 }
             }
-            Self::Between {
-                min,
-                max,
-                polarity: PredicatePolarity::Positive,
-            } => Some((min.get(), max.get())),
-            Self::InSet {
-                values,
-                polarity: PredicatePolarity::Positive,
-            } => match (values.iter().min(), values.iter().max()) {
+            Self::Interval { lo, hi } => {
+                let lo_v = match lo.kind {
+                    BoundKind::Included => lo.value.get(),
+                    BoundKind::Excluded => match lo.value.get().checked_add(1) {
+                        Some(v) => v,
+                        None => return DiscreteBounds::Empty,
+                    },
+                };
+                let hi_v = match hi.kind {
+                    BoundKind::Included => hi.value.get(),
+                    BoundKind::Excluded => match hi.value.get().checked_sub(1) {
+                        Some(v) => v,
+                        None => return DiscreteBounds::Empty,
+                    },
+                };
+                Some((lo_v, hi_v))
+            }
+            Self::InSet { values } => match (values.iter().min(), values.iter().max()) {
                 (Some(lo), Some(hi)) if lo == hi => Some((lo.get(), hi.get())),
                 (Some(_), Some(_)) => None,
                 _ => return DiscreteBounds::Empty,
             },
-            _ => None,
         };
         let Some((lo, hi)) = raw_bounds else {
             return DiscreteBounds::NonContiguous;
         };
-        let clamped_lo = lo;
         let clamped_hi = hi.min(100);
-        if clamped_lo <= clamped_hi {
+        if lo <= clamped_hi {
             DiscreteBounds::Interval {
-                min: clamped_lo,
+                min: lo,
                 max: clamped_hi,
             }
         } else {
@@ -361,8 +649,354 @@ impl NumericPredicate<Percentage> {
     }
 }
 
-impl NumericPredicate<f32> {
-    /// Evaluates this predicate against an `f32` metric (using `1e-4` tolerance on `=` / `!=`).
+impl NumericPredicate<Percentage> {
+    /// Classifies this polarized `[0..=100]` percentage predicate into an exact inclusive `[min, max]` interval.
+    #[inline]
+    #[must_use]
+    pub fn exact_discrete_bounds(&self) -> DiscreteBounds<u8> {
+        match self.polarity {
+            PredicatePolarity::Positive => self.pred.exact_discrete_bounds(),
+            PredicatePolarity::Negated => match self.pred.exact_discrete_bounds() {
+                DiscreteBounds::Empty => DiscreteBounds::Interval { min: 0, max: 100 },
+                DiscreteBounds::Interval { min: 0, max: 100 } => DiscreteBounds::Empty,
+                _ => DiscreteBounds::NonContiguous,
+            },
+        }
+    }
+}
+
+/// Effective real-line interval after applying [`F32_INCLUSIVE_EPS`] (`1e-5`) to closed endpoints
+/// (`INV-DSL-F32-EPS-UNIFIED-4`).
+///
+/// Single source of truth shared across `matches_f32`, `cell_overlap`, `compile_u8_biophys_predicate`,
+/// `compile_mw_*`, and `optimizer::{domains, conjunction, disjunction}`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct EffectiveF32Interval {
+    pub lo: RangeBound<f32>,
+    pub hi: RangeBound<f32>,
+}
+
+impl EffectiveF32Interval {
+    /// Full closed finite domain `[domain_min, domain_max]`.
+    #[inline]
+    #[must_use]
+    pub const fn full(domain_min: f32, domain_max: f32) -> Self {
+        Self {
+            lo: RangeBound::included(domain_min),
+            hi: RangeBound::included(domain_max),
+        }
+    }
+
+    /// All finite `f32` values `(-inf, +inf)`.
+    #[inline]
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self {
+            lo: RangeBound::excluded(f32::NEG_INFINITY),
+            hi: RangeBound::excluded(f32::INFINITY),
+        }
+    }
+
+    /// Exact effective interval for `x = val`: `[val - F32_INCLUSIVE_EPS, val + F32_INCLUSIVE_EPS]`.
+    #[inline]
+    #[must_use]
+    pub const fn from_eq(val: f32) -> Option<Self> {
+        if !val.is_finite() {
+            return None;
+        }
+        Some(Self {
+            lo: RangeBound::included(val - F32_INCLUSIVE_EPS),
+            hi: RangeBound::included(val + F32_INCLUSIVE_EPS),
+        })
+    }
+
+    /// Converts a single-interval [`PositiveNumericPredicate<f32>`] (`Compare` or `Interval`) into
+    /// its canonical [`EffectiveF32Interval`], returning `None` if statically empty (or `InSet`).
+    #[inline]
+    #[must_use]
+    pub fn from_positive_pred(pred: &PositiveNumericPredicate<f32>) -> Option<Self> {
+        match pred {
+            PositiveNumericPredicate::Compare { op, val } => {
+                if val.is_nan() {
+                    return None;
+                }
+                match op {
+                    PositiveCompOp::Eq => Self::from_eq(*val),
+                    PositiveCompOp::Lt => {
+                        if *val == f32::NEG_INFINITY {
+                            None
+                        } else {
+                            Some(Self {
+                                lo: RangeBound::excluded(f32::NEG_INFINITY),
+                                hi: RangeBound::excluded(*val),
+                            })
+                        }
+                    }
+                    PositiveCompOp::Le => {
+                        if *val == f32::NEG_INFINITY {
+                            None
+                        } else if *val == f32::INFINITY {
+                            Some(Self::unbounded())
+                        } else {
+                            Some(Self {
+                                lo: RangeBound::excluded(f32::NEG_INFINITY),
+                                hi: RangeBound::included(*val + F32_INCLUSIVE_EPS),
+                            })
+                        }
+                    }
+                    PositiveCompOp::Gt => {
+                        if *val == f32::INFINITY {
+                            None
+                        } else {
+                            Some(Self {
+                                lo: RangeBound::excluded(*val),
+                                hi: RangeBound::excluded(f32::INFINITY),
+                            })
+                        }
+                    }
+                    PositiveCompOp::Ge => {
+                        if *val == f32::INFINITY {
+                            None
+                        } else if *val == f32::NEG_INFINITY {
+                            Some(Self::unbounded())
+                        } else {
+                            Some(Self {
+                                lo: RangeBound::included(*val - F32_INCLUSIVE_EPS),
+                                hi: RangeBound::excluded(f32::INFINITY),
+                            })
+                        }
+                    }
+                }
+            }
+            PositiveNumericPredicate::Interval { lo, hi } => {
+                if lo.value.is_nan() || hi.value.is_nan() || lo.value > hi.value {
+                    return None;
+                }
+                if matches!(
+                    lo.value.partial_cmp(&hi.value),
+                    Some(core::cmp::Ordering::Equal)
+                ) && (matches!(lo.kind, BoundKind::Excluded)
+                    || matches!(hi.kind, BoundKind::Excluded))
+                {
+                    return None;
+                }
+                let eff_lo = if lo.value == f32::INFINITY {
+                    return None;
+                } else if lo.value == f32::NEG_INFINITY {
+                    RangeBound::excluded(f32::NEG_INFINITY)
+                } else {
+                    match lo.kind {
+                        BoundKind::Included => RangeBound::included(lo.value - F32_INCLUSIVE_EPS),
+                        BoundKind::Excluded => RangeBound::excluded(lo.value),
+                    }
+                };
+                let eff_hi = if hi.value == f32::NEG_INFINITY {
+                    return None;
+                } else if hi.value == f32::INFINITY {
+                    RangeBound::excluded(f32::INFINITY)
+                } else {
+                    match hi.kind {
+                        BoundKind::Included => RangeBound::included(hi.value + F32_INCLUSIVE_EPS),
+                        BoundKind::Excluded => RangeBound::excluded(hi.value),
+                    }
+                };
+                Some(Self {
+                    lo: eff_lo,
+                    hi: eff_hi,
+                })
+            }
+            PositiveNumericPredicate::InSet { .. } => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn contains_f32(self, v: f32) -> bool {
+        if !v.is_finite() {
+            return false;
+        }
+        self.satisfies_lo(v) && self.satisfies_hi(v)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn satisfies_lo(self, v: f32) -> bool {
+        match self.lo.kind {
+            BoundKind::Included => v >= self.lo.value,
+            BoundKind::Excluded => v > self.lo.value,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn satisfies_hi(self, v: f32) -> bool {
+        match self.hi.kind {
+            BoundKind::Included => v <= self.hi.value,
+            BoundKind::Excluded => v < self.hi.value,
+        }
+    }
+
+    /// Evaluates `(possible, definite)` over a closed finite interval `[cell_lo, cell_hi]`.
+    #[inline]
+    #[must_use]
+    pub fn overlaps_closed_cell(self, cell_lo: f32, cell_hi: f32) -> (bool, bool) {
+        if cell_lo > cell_hi {
+            return (false, false);
+        }
+        let possible = self.satisfies_lo(cell_hi) && self.satisfies_hi(cell_lo);
+        let definite = self.satisfies_lo(cell_lo) && self.satisfies_hi(cell_hi);
+        (possible, definite)
+    }
+
+    /// Returns `true` iff every value in `self` is strictly below `min_val`.
+    #[inline]
+    #[must_use]
+    pub fn strictly_below(self, min_val: f32) -> bool {
+        self.hi.value < min_val || (self.hi.value <= min_val && !self.hi.is_included())
+    }
+
+    /// Intersects two effective intervals, returning `None` if their intersection is empty.
+    #[inline]
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let lo = if other.lo.value > self.lo.value {
+            other.lo
+        } else if other.lo.value < self.lo.value {
+            self.lo
+        } else if self.lo.is_included() && other.lo.is_included() {
+            RangeBound::included(self.lo.value)
+        } else {
+            RangeBound::excluded(self.lo.value)
+        };
+        let hi = if other.hi.value < self.hi.value {
+            other.hi
+        } else if other.hi.value > self.hi.value {
+            self.hi
+        } else if self.hi.is_included() && other.hi.is_included() {
+            RangeBound::included(self.hi.value)
+        } else {
+            RangeBound::excluded(self.hi.value)
+        };
+        if lo.value > hi.value
+            || (matches!(
+                lo.value.partial_cmp(&hi.value),
+                Some(core::cmp::Ordering::Equal)
+            ) && (!lo.is_included() || !hi.is_included()))
+        {
+            None
+        } else {
+            Some(Self { lo, hi })
+        }
+    }
+
+    /// Returns `true` iff `self` and `other` (with `self.lo <= other.lo`) overlap or touch
+    /// contiguously on the real line.
+    #[inline]
+    #[must_use]
+    pub fn overlaps_or_adjacent(self, other: Self) -> bool {
+        if other.lo.value < self.hi.value {
+            true
+        } else if other.lo.value > self.hi.value {
+            false
+        } else {
+            self.hi.is_included() || other.lo.is_included()
+        }
+    }
+
+    /// Computes the exact real-line union of two contiguous effective intervals (`self.lo <= other.lo`).
+    #[inline]
+    #[must_use]
+    pub fn union_if_contiguous(self, other: Self) -> Option<Self> {
+        if !self.overlaps_or_adjacent(other) {
+            return None;
+        }
+        let lo = if other.lo.value < self.lo.value {
+            other.lo
+        } else if other.lo.value > self.lo.value {
+            self.lo
+        } else if self.lo.is_included() || other.lo.is_included() {
+            RangeBound::included(self.lo.value)
+        } else {
+            RangeBound::excluded(self.lo.value)
+        };
+        let hi = if other.hi.value > self.hi.value {
+            other.hi
+        } else if other.hi.value < self.hi.value {
+            self.hi
+        } else if self.hi.is_included() || other.hi.is_included() {
+            RangeBound::included(self.hi.value)
+        } else {
+            RangeBound::excluded(self.hi.value)
+        };
+        Some(Self { lo, hi })
+    }
+
+    /// Projects this effective interval onto exact integer `u32` Dalton bounds `[lo, hi]`.
+    #[must_use]
+    pub fn exact_u32_range(self) -> Option<(u32, u32)> {
+        let lo_64 = f64::from(self.lo.value);
+        let hi_64 = f64::from(self.hi.value);
+        let lo = if self.lo.value.is_infinite() && self.lo.value.is_sign_negative() {
+            0u32
+        } else if lo_64 > f64::from(u32::MAX) {
+            return None;
+        } else if self.lo.is_included() {
+            f64_to_u32_clamped(lo_64.ceil())
+        } else {
+            if lo_64 >= f64::from(u32::MAX) {
+                return None;
+            }
+            if lo_64 < 0.0 {
+                0u32
+            } else {
+                f64_to_u32_clamped(lo_64.floor() + 1.0)
+            }
+        };
+        let hi = if self.hi.value.is_infinite() && self.hi.value.is_sign_positive() {
+            u32::MAX
+        } else if hi_64 < 0.0 {
+            return None;
+        } else if self.hi.is_included() {
+            f64_to_u32_clamped(hi_64.floor())
+        } else {
+            if hi_64 <= 0.0 {
+                return None;
+            }
+            if hi_64 > f64::from(u32::MAX) {
+                u32::MAX
+            } else {
+                f64_to_u32_clamped(hi_64.ceil() - 1.0)
+            }
+        };
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// Projects this effective interval onto exact integer `u16` bounds inside `[sent_min, sent_max]`
+    /// and returns `(possible, definite)`.
+    #[must_use]
+    pub fn discrete_u16_overlap(self, sent_min: u16, sent_max: u16) -> (bool, bool) {
+        let Some((lo_u32, hi_u32)) = self.exact_u32_range() else {
+            return (false, false);
+        };
+        let lo = lo_u32.max(u32::from(sent_min));
+        let hi = hi_u32.min(u32::from(sent_max));
+        (
+            lo <= hi,
+            lo <= u32::from(sent_min) && hi >= u32::from(sent_max),
+        )
+    }
+}
+
+impl PositiveNumericPredicate<f32> {
+    /// Returns the single [`EffectiveF32Interval`] for `Compare` and `Interval` variants.
+    #[inline]
+    #[must_use]
+    pub fn effective_f32_interval(&self) -> Option<EffectiveF32Interval> {
+        EffectiveF32Interval::from_positive_pred(self)
+    }
+
+    /// Evaluates this strictly-positive predicate against an `f32` metric using [`EffectiveF32Interval`]
+    /// (`F32_INCLUSIVE_EPS = 1e-5`, `INV-DSL-F32-EPS-UNIFIED-4`).
     #[inline]
     #[must_use]
     pub fn matches_f32(&self, v: f32) -> bool {
@@ -370,68 +1004,104 @@ impl NumericPredicate<f32> {
             return false;
         }
         match self {
-            Self::Compare { op, val } => match op {
-                CompOp::Eq => (v - *val).abs() <= 1e-4,
-                CompOp::Ne => (v - *val).abs() > 1e-4,
-                CompOp::Lt => v < *val,
-                CompOp::Le => v <= *val + 1e-5,
-                CompOp::Gt => v > *val,
-                CompOp::Ge => v >= *val - 1e-5,
-            },
-            Self::Between { min, max, polarity } => {
-                polarity.apply(v >= *min - 1e-5 && v <= *max + 1e-5)
-            }
-            Self::InSet { values, polarity } => {
-                let hit = values.iter().any(|x| (v - *x).abs() <= 1e-4);
-                polarity.apply(hit)
-            }
+            Self::InSet { values } => values
+                .iter()
+                .any(|&x| EffectiveF32Interval::from_eq(x).is_some_and(|iv| iv.contains_f32(v))),
+            _ => self
+                .effective_f32_interval()
+                .is_some_and(|iv| iv.contains_f32(v)),
         }
     }
 
-    /// Returns inclusive `(min_bound, max_bound)` if this `f32` predicate restricts values to a positive interval.
+    /// Returns inclusive `(min_bound, max_bound)` bounding hull if this positive `f32` predicate is non-empty.
     #[must_use]
     pub fn positive_bounds_f32(&self, absolute_min: f32, absolute_max: f32) -> Option<(f32, f32)> {
-        match self {
-            Self::Compare { op, val } => match op {
-                CompOp::Eq => Some((*val - 1e-4, *val + 1e-4)),
-                CompOp::Lt | CompOp::Le => Some((absolute_min, *val + 1e-5)),
-                CompOp::Gt | CompOp::Ge => Some((*val - 1e-5, absolute_max)),
-                CompOp::Ne => None,
-            },
-            Self::Between {
-                min,
-                max,
-                polarity: PredicatePolarity::Positive,
-            } => Some((*min - 1e-5, *max + 1e-5)),
-            Self::InSet {
-                values,
-                polarity: PredicatePolarity::Positive,
-            } => {
-                if values.is_empty() {
-                    return None;
+        if let Self::InSet { values } = self {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for &v in values {
+                if let Some(iv) = EffectiveF32Interval::from_eq(v) {
+                    lo = lo.min(iv.lo.value);
+                    hi = hi.max(iv.hi.value);
                 }
-                let mut lo = f32::INFINITY;
-                let mut hi = f32::NEG_INFINITY;
-                for &v in values {
-                    lo = lo.min(v - 1e-4);
-                    hi = hi.max(v + 1e-4);
-                }
-                Some((lo, hi))
             }
-            _ => None,
+            (lo <= hi).then_some((lo.max(absolute_min), hi.min(absolute_max)))
+        } else {
+            let iv = self.effective_f32_interval()?;
+            let lo = if iv.lo.value.is_infinite() && iv.lo.value.is_sign_negative() {
+                absolute_min
+            } else {
+                iv.lo.value.max(absolute_min)
+            };
+            let hi = if iv.hi.value.is_infinite() && iv.hi.value.is_sign_positive() {
+                absolute_max
+            } else {
+                iv.hi.value.min(absolute_max)
+            };
+            Some((lo, hi))
         }
+    }
+
+    /// Evaluates `(possible, definite)` over a closed exact real interval `[lo, hi]` (`lo <= hi`).
+    #[must_use]
+    pub fn cell_overlap(&self, lo: f32, hi: f32) -> (bool, bool) {
+        if lo > hi {
+            return (false, false);
+        }
+        match self {
+            Self::InSet { values } => in_set_cell_overlap(values, lo, hi),
+            _ => self
+                .effective_f32_interval()
+                .map_or((false, false), |iv| iv.overlaps_closed_cell(lo, hi)),
+        }
+    }
+
+    fn compile_mw_deca_positive(&self) -> Vec<(u16, u16)> {
+        match self {
+            Self::InSet { values } => compile_mw_in_set_positive(values),
+            _ => self
+                .effective_f32_interval()
+                .and_then(|iv| {
+                    mw_deca_single_interval(|v| iv.satisfies_lo(v), |v| iv.satisfies_hi(v))
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn compile_mw_exact_da_positive(&self) -> Vec<(u32, u32)> {
+        match self {
+            Self::InSet { values } => compile_mw_exact_da_in_set_positive(values),
+            _ => self
+                .effective_f32_interval()
+                .and_then(EffectiveF32Interval::exact_u32_range)
+                .into_iter()
+                .collect(),
+        }
+    }
+}
+
+impl NumericPredicate<f32> {
+    /// Evaluates this polarized predicate against an `f32` metric using unified [`F32_INCLUSIVE_EPS`] (`1e-5`).
+    #[inline]
+    #[must_use]
+    pub fn matches_f32(&self, v: f32) -> bool {
+        if !v.is_finite() {
+            return false;
+        }
+        self.polarity.apply(self.pred.matches_f32(v))
+    }
+
+    /// Returns inclusive `(min_bound, max_bound)` if this predicate is positive and restricts values to a bounded hull.
+    #[must_use]
+    pub fn positive_bounds_f32(&self, absolute_min: f32, absolute_max: f32) -> Option<(f32, f32)> {
+        self.polarity
+            .is_positive()
+            .then(|| self.pred.positive_bounds_f32(absolute_min, absolute_max))
+            .flatten()
     }
 
     /// Compiles this `f32` predicate into a quantized [`CompiledBiophysPredicate`] for `metric`.
-    ///
-    /// - For [`BiophysicsMetric::MolecularWeightDa`] (`u16` deca-Dalton units `0..=65535`), exploits
-    ///   the strict monotonicity of `f32::from(q) * 10.0` via a 16-step binary search per interval
-    ///   instead of scanning all $65,536$ values linearly, paired with exact unclamped `u32` Dalton
-    ///   intervals for two-way `PVOVF1::MwDa` evaluation (`INV-DSL-OVF-MW-TWOWAY-3`).
-    /// - For all 13 `1 B/seq` metrics (`INV-U8-BIOPHYS-MONOTONIC-COMPILE`), exploits the strict
-    ///   monotonicity of [`CompiledBiophysPredicate::dequantize_byte_idx`] via an 8-step binary
-    ///   search over `valid_raw_u8_domain()` and $O(1)$ 256-bit mask construction for `Compare`
-    ///   and `Between`, preserving 100% bit-exact IEEE-754 equivalence with [`Self::matches_f32`].
     #[must_use]
     pub fn compile_biophys_predicate(&self, metric: BiophysicsMetric) -> CompiledBiophysPredicate {
         if metric != BiophysicsMetric::MolecularWeightDa {
@@ -448,22 +1118,10 @@ impl NumericPredicate<f32> {
     }
 
     fn compile_mw_deca_intervals(&self) -> Vec<(u16, u16)> {
-        match self {
-            Self::Compare { op, val } => compile_mw_compare(*op, *val),
-            Self::Between { min, max, polarity } => {
-                let pos_iv: Vec<(u16, u16)> = if min.is_nan() || max.is_nan() {
-                    Vec::new()
-                } else {
-                    mw_deca_single_interval(|v| v >= *min - 1e-5, |v| v <= *max + 1e-5)
-                        .into_iter()
-                        .collect()
-                };
-                match polarity {
-                    PredicatePolarity::Positive => pos_iv,
-                    PredicatePolarity::Negated => complement_mw_intervals(&pos_iv),
-                }
-            }
-            Self::InSet { values, polarity } => compile_mw_in_set(values, *polarity),
+        let pos_iv = self.pred.compile_mw_deca_positive();
+        match self.polarity {
+            PredicatePolarity::Positive => pos_iv,
+            PredicatePolarity::Negated => complement_mw_intervals(&pos_iv),
         }
     }
 
@@ -471,22 +1129,10 @@ impl NumericPredicate<f32> {
     /// `0..=u32::MAX` for two-way `PVOVF1::MwDa` evaluation (`INV-DSL-OVF-MW-TWOWAY-3`).
     #[must_use]
     pub fn compile_mw_exact_da_intervals(&self) -> Vec<(u32, u32)> {
-        match self {
-            Self::Compare { op, val } => compile_mw_exact_da_compare(*op, *val),
-            Self::Between { min, max, polarity } => {
-                let pos_iv: Vec<(u32, u32)> = if min.is_nan() || max.is_nan() || min > max {
-                    Vec::new()
-                } else {
-                    mw_exact_da_range(*min - 1e-5, *max + 1e-5)
-                        .into_iter()
-                        .collect()
-                };
-                match polarity {
-                    PredicatePolarity::Positive => pos_iv,
-                    PredicatePolarity::Negated => complement_u32_intervals(&pos_iv),
-                }
-            }
-            Self::InSet { values, polarity } => compile_mw_exact_da_in_set(values, *polarity),
+        let pos_iv = self.pred.compile_mw_exact_da_positive();
+        match self.polarity {
+            PredicatePolarity::Positive => pos_iv,
+            PredicatePolarity::Negated => complement_u32_intervals(&pos_iv),
         }
     }
 
@@ -497,28 +1143,10 @@ impl NumericPredicate<f32> {
         if lo > hi {
             return (false, false);
         }
-        match self {
-            Self::Compare { op, val } => compare_cell_overlap(*op, *val, lo, hi),
-            Self::Between { min, max, polarity } => {
-                let (pos_p, pos_d) = if min.is_nan() || max.is_nan() || min > max {
-                    (false, false)
-                } else {
-                    let a = *min - 1e-5;
-                    let b = *max + 1e-5;
-                    (hi >= a && lo <= b, lo >= a && hi <= b)
-                };
-                match polarity {
-                    PredicatePolarity::Positive => (pos_p, pos_d),
-                    PredicatePolarity::Negated => (!pos_d, !pos_p),
-                }
-            }
-            Self::InSet { values, polarity } => {
-                let (pos_p, pos_d) = in_set_cell_overlap(values, lo, hi);
-                match polarity {
-                    PredicatePolarity::Positive => (pos_p, pos_d),
-                    PredicatePolarity::Negated => (!pos_d, !pos_p),
-                }
-            }
+        let (pos_p, pos_d) = self.pred.cell_overlap(lo, hi);
+        match self.polarity {
+            PredicatePolarity::Positive => (pos_p, pos_d),
+            PredicatePolarity::Negated => (!pos_d, !pos_p),
         }
     }
 
@@ -642,96 +1270,34 @@ impl NumericPredicate<f32> {
         if quantized_empty && possible_non_empty {
             return true;
         }
+        if self.polarity.is_negated() {
+            return false;
+        }
         let step = biophys_metric_bin_step(metric);
-        match self {
-            Self::Compare { op: CompOp::Eq, .. }
-            | Self::InSet {
-                polarity: PredicatePolarity::Positive,
+        match &self.pred {
+            PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
                 ..
-            } => true,
-            Self::Between {
-                min,
-                max,
-                polarity: PredicatePolarity::Positive,
-            } => min.is_finite() && max.is_finite() && *max >= *min && (*max - *min) < step,
-            _ => false,
+            }
+            | PositiveNumericPredicate::InSet { .. } => true,
+            PositiveNumericPredicate::Interval { lo, hi } => {
+                lo.value.is_finite()
+                    && hi.value.is_finite()
+                    && hi.value >= lo.value
+                    && (hi.value - lo.value) < step
+            }
+            PositiveNumericPredicate::Compare { .. } => false,
         }
     }
 
     fn compile_u8_biophys_predicate(&self, metric: BiophysicsMetric) -> CompiledBiophysPredicate {
-        match self {
-            Self::Compare { op, val } => compile_u8_compare(metric, *op, *val),
-            Self::Between { min, max, polarity } => {
-                let pos_iv = if min.is_nan() || max.is_nan() {
-                    None
-                } else {
-                    u8_biophys_single_interval(metric, |v| v >= *min - 1e-5, |v| v <= *max + 1e-5)
-                };
-                CompiledBiophysPredicate::from_u8_interval(
-                    metric,
-                    pos_iv,
-                    *polarity == PredicatePolarity::Negated,
-                )
-            }
-            Self::InSet { .. } => {
-                CompiledBiophysPredicate::from_predicate(metric, |v| self.matches_f32(v))
-            }
-        }
-    }
-}
-
-fn compile_u8_compare(metric: BiophysicsMetric, op: CompOp, val: f32) -> CompiledBiophysPredicate {
-    match op {
-        CompOp::Eq => {
-            let iv = if val.is_finite() {
-                u8_biophys_single_interval(metric, |v| v - val >= -1e-4, |v| v - val <= 1e-4)
-            } else {
-                None
-            };
-            CompiledBiophysPredicate::from_u8_interval(metric, iv, false)
-        }
-        CompOp::Ne => {
-            if val.is_nan() {
-                CompiledBiophysPredicate::from_u8_interval(metric, None, false)
-            } else if !val.is_finite() {
-                CompiledBiophysPredicate::from_u8_interval(metric, None, true)
-            } else {
-                let eq_iv =
-                    u8_biophys_single_interval(metric, |v| v - val >= -1e-4, |v| v - val <= 1e-4);
-                CompiledBiophysPredicate::from_u8_interval(metric, eq_iv, true)
-            }
-        }
-        CompOp::Lt => {
-            let iv = if val.is_nan() {
-                None
-            } else {
-                u8_biophys_single_interval(metric, |_| true, |v| v < val)
-            };
-            CompiledBiophysPredicate::from_u8_interval(metric, iv, false)
-        }
-        CompOp::Le => {
-            let iv = if val.is_nan() {
-                None
-            } else {
-                u8_biophys_single_interval(metric, |_| true, |v| v <= val + 1e-5)
-            };
-            CompiledBiophysPredicate::from_u8_interval(metric, iv, false)
-        }
-        CompOp::Gt => {
-            let iv = if val.is_nan() {
-                None
-            } else {
-                u8_biophys_single_interval(metric, |v| v > val, |_| true)
-            };
-            CompiledBiophysPredicate::from_u8_interval(metric, iv, false)
-        }
-        CompOp::Ge => {
-            let iv = if val.is_nan() {
-                None
-            } else {
-                u8_biophys_single_interval(metric, |v| v >= val - 1e-5, |_| true)
-            };
-            CompiledBiophysPredicate::from_u8_interval(metric, iv, false)
+        if matches!(self.pred, PositiveNumericPredicate::InSet { .. }) {
+            CompiledBiophysPredicate::from_predicate(metric, |v| self.matches_f32(v))
+        } else {
+            let pos_iv = self.pred.effective_f32_interval().and_then(|iv| {
+                u8_biophys_single_interval(metric, |v| iv.satisfies_lo(v), |v| iv.satisfies_hi(v))
+            });
+            CompiledBiophysPredicate::from_u8_interval(metric, pos_iv, self.polarity.is_negated())
         }
     }
 }
@@ -807,75 +1373,14 @@ where
     Some((first_idx, last_idx))
 }
 
-fn compile_mw_compare(op: CompOp, val: f32) -> Vec<(u16, u16)> {
-    match op {
-        CompOp::Eq => {
-            if val.is_finite() {
-                mw_deca_single_interval(|v| v - val >= -1e-4, |v| v - val <= 1e-4)
-                    .into_iter()
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        }
-        CompOp::Ne => {
-            if val.is_nan() {
-                Vec::new()
-            } else if !val.is_finite() {
-                vec![(0, u16::MAX)]
-            } else {
-                let eq_iv = mw_deca_single_interval(|v| v - val >= -1e-4, |v| v - val <= 1e-4)
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                complement_mw_intervals(&eq_iv)
-            }
-        }
-        CompOp::Lt => {
-            if val.is_nan() {
-                Vec::new()
-            } else {
-                mw_deca_single_interval(|_| true, |v| v < val)
-                    .into_iter()
-                    .collect()
-            }
-        }
-        CompOp::Le => {
-            if val.is_nan() {
-                Vec::new()
-            } else {
-                mw_deca_single_interval(|_| true, |v| v <= val + 1e-5)
-                    .into_iter()
-                    .collect()
-            }
-        }
-        CompOp::Gt => {
-            if val.is_nan() {
-                Vec::new()
-            } else {
-                mw_deca_single_interval(|v| v > val, |_| true)
-                    .into_iter()
-                    .collect()
-            }
-        }
-        CompOp::Ge => {
-            if val.is_nan() {
-                Vec::new()
-            } else {
-                mw_deca_single_interval(|v| v >= val - 1e-5, |_| true)
-                    .into_iter()
-                    .collect()
-            }
-        }
-    }
-}
-
-fn compile_mw_in_set(values: &[f32], polarity: PredicatePolarity) -> Vec<(u16, u16)> {
+fn compile_mw_in_set_positive(values: &[f32]) -> Vec<(u16, u16)> {
     let mut pos_ivs = Vec::with_capacity(values.len());
     for &x in values {
-        if x.is_finite()
-            && let Some(iv) = mw_deca_single_interval(|v| v - x >= -1e-4, |v| v - x <= 1e-4)
+        if let Some(iv) = EffectiveF32Interval::from_eq(x)
+            && let Some(deca) =
+                mw_deca_single_interval(|v| iv.satisfies_lo(v), |v| iv.satisfies_hi(v))
         {
-            pos_ivs.push(iv);
+            pos_ivs.push(deca);
         }
     }
     pos_ivs.sort_unstable_by_key(|&(lo, _)| lo);
@@ -889,10 +1394,7 @@ fn compile_mw_in_set(values: &[f32], polarity: PredicatePolarity) -> Vec<(u16, u
             merged.push((lo, hi));
         }
     }
-    match polarity {
-        PredicatePolarity::Positive => merged,
-        PredicatePolarity::Negated => complement_mw_intervals(&merged),
-    }
+    merged
 }
 
 /// Binary-searches the monotonic domain `q in 0..=65535` (`f32::from(q) * 10.0`) in $2 \times 16$
@@ -1155,9 +1657,6 @@ fn unsigned_sign_preserving_cell(
         return (0.0, 0.0);
     }
     if idx == 1 {
-        // `quantize_u8_sign_preserving` maps strictly positive values in `(0.0, 1.5 * step]` to
-        // `idx == 1`; very small positive values can display-round to `0.00`/`0.000` in
-        // `BiophysicsSummaryDto`, so the exact sound preimage lower bound is `0.0`.
         return (0.0, (1.5 * step + extra).min(dom_max));
     }
     let margin = 0.5 * step + extra;
@@ -1207,43 +1706,10 @@ fn signed_sign_preserving_cell(
     )
 }
 
-#[inline]
-fn compare_cell_overlap(op: CompOp, val: f32, lo: f32, hi: f32) -> (bool, bool) {
-    if val.is_nan() {
-        return (false, false);
-    }
-    if !val.is_finite() {
-        let pos_inf = val.is_sign_positive();
-        let hit = match op {
-            CompOp::Eq => false,
-            CompOp::Ne => true,
-            CompOp::Lt | CompOp::Le => pos_inf,
-            CompOp::Gt | CompOp::Ge => !pos_inf,
-        };
-        return (hit, hit);
-    }
-    match op {
-        CompOp::Eq => (
-            hi >= val - 1e-4 && lo <= val + 1e-4,
-            lo >= val - 1e-4 && hi <= val + 1e-4,
-        ),
-        CompOp::Ne => (
-            lo < val - 1e-4 || hi > val + 1e-4,
-            hi < val - 1e-4 || lo > val + 1e-4,
-        ),
-        CompOp::Lt => (lo < val, hi < val),
-        CompOp::Le => (lo <= val + 1e-5, hi <= val + 1e-5),
-        CompOp::Gt => (hi > val, lo > val),
-        CompOp::Ge => (hi >= val - 1e-5, lo >= val - 1e-5),
-    }
-}
-
 fn in_set_cell_overlap(values: &[f32], lo: f32, hi: f32) -> (bool, bool) {
     let mut intervals: Vec<(f32, f32)> = values
         .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .map(|v| (v - 1e-4, v + 1e-4))
+        .filter_map(|&v| EffectiveF32Interval::from_eq(v).map(|iv| (iv.lo.value, iv.hi.value)))
         .collect();
     if intervals.is_empty() {
         return (false, false);
@@ -1279,63 +1745,26 @@ fn discrete_sentinel_u16_overlap(
     sent_min: u16,
     sent_max: u16,
 ) -> (bool, bool) {
-    let min_f = f32::from(sent_min);
-    let max_f = f32::from(sent_max);
-    match pred {
-        NumericPredicate::Compare { op, val } => {
-            if val.is_nan() {
-                return (false, false);
-            }
-            if !val.is_finite() {
-                return compare_cell_overlap(*op, *val, min_f, max_f);
-            }
-            match op {
-                CompOp::Eq => {
-                    let k = val.round();
-                    let any = (min_f..=max_f).contains(&k) && (k - *val).abs() <= 1e-4;
-                    (any, false)
-                }
-                CompOp::Ne => {
-                    let k = val.round();
-                    let eq_any = (min_f..=max_f).contains(&k) && (k - *val).abs() <= 1e-4;
-                    (true, !eq_any)
-                }
-                CompOp::Lt => (min_f < *val, max_f < *val),
-                CompOp::Le => (min_f <= *val + 1e-5, max_f <= *val + 1e-5),
-                CompOp::Gt => (max_f > *val, min_f > *val),
-                CompOp::Ge => (max_f >= *val - 1e-5, min_f >= *val - 1e-5),
-            }
-        }
-        NumericPredicate::Between { min, max, polarity } => {
-            let (pos_p, pos_d) = if min.is_nan() || max.is_nan() || min > max {
-                (false, false)
-            } else {
-                let lo_int = (*min - 1e-5).ceil().max(min_f);
-                let hi_int = (*max + 1e-5).floor().min(max_f);
-                (lo_int <= hi_int, lo_int <= min_f && hi_int >= max_f)
-            };
-            match polarity {
-                PredicatePolarity::Positive => (pos_p, pos_d),
-                PredicatePolarity::Negated => (!pos_d, !pos_p),
-            }
-        }
-        NumericPredicate::InSet { values, polarity } => {
-            let mut matched = 0usize;
+    let (pos_p, pos_d) = match &pred.pred {
+        PositiveNumericPredicate::InSet { values } => {
+            let mut matched = false;
             for &v in values {
-                if v.is_finite() {
-                    let k = v.round();
-                    if (min_f..=max_f).contains(&k) && (k - v).abs() <= 1e-4 {
-                        matched += 1;
-                    }
+                if let Some(iv) = EffectiveF32Interval::from_eq(v)
+                    && iv.discrete_u16_overlap(sent_min, sent_max).0
+                {
+                    matched = true;
+                    break;
                 }
             }
-            let pos_p = matched > 0;
-            let pos_d = false;
-            match polarity {
-                PredicatePolarity::Positive => (pos_p, pos_d),
-                PredicatePolarity::Negated => (!pos_d, !pos_p),
-            }
+            (matched, false)
         }
+        other => other.effective_f32_interval().map_or((false, false), |iv| {
+            iv.discrete_u16_overlap(sent_min, sent_max)
+        }),
+    };
+    match pred.polarity {
+        PredicatePolarity::Positive => (pos_p, pos_d),
+        PredicatePolarity::Negated => (!pos_d, !pos_p),
     }
 }
 
@@ -1425,91 +1854,11 @@ fn f64_to_u32_clamped(v: f64) -> u32 {
     v.clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
-#[inline]
-fn mw_exact_da_range(lo_f: f32, hi_f: f32) -> Option<(u32, u32)> {
-    if lo_f.is_nan() || hi_f.is_nan() || lo_f > hi_f || hi_f < 0.0 {
-        return None;
-    }
-    let lo_64 = f64::from(lo_f);
-    let hi_64 = f64::from(hi_f);
-    if lo_64 > f64::from(u32::MAX) {
-        return None;
-    }
-    let lo = f64_to_u32_clamped(lo_64.ceil());
-    let hi = f64_to_u32_clamped(hi_64.floor());
-    (lo <= hi).then_some((lo, hi))
-}
-
-fn compile_mw_exact_da_compare(op: CompOp, val: f32) -> Vec<(u32, u32)> {
-    if val.is_nan() {
-        return Vec::new();
-    }
-    if !val.is_finite() {
-        let pos_inf = val.is_sign_positive();
-        return match op {
-            CompOp::Eq => Vec::new(),
-            CompOp::Ne => vec![(0, u32::MAX)],
-            CompOp::Lt | CompOp::Le => {
-                if pos_inf {
-                    vec![(0, u32::MAX)]
-                } else {
-                    Vec::new()
-                }
-            }
-            CompOp::Gt | CompOp::Ge => {
-                if pos_inf {
-                    Vec::new()
-                } else {
-                    vec![(0, u32::MAX)]
-                }
-            }
-        };
-    }
-    let v64 = f64::from(val);
-    match op {
-        CompOp::Eq => mw_exact_da_range(val - 1e-4, val + 1e-4)
-            .into_iter()
-            .collect(),
-        CompOp::Ne => {
-            let eq: Vec<(u32, u32)> = mw_exact_da_range(val - 1e-4, val + 1e-4)
-                .into_iter()
-                .collect();
-            complement_u32_intervals(&eq)
-        }
-        CompOp::Lt => {
-            if v64 <= 0.0 {
-                Vec::new()
-            } else if v64 > f64::from(u32::MAX) {
-                vec![(0, u32::MAX)]
-            } else {
-                let hi = f64_to_u32_clamped(v64.ceil() - 1.0);
-                vec![(0, hi)]
-            }
-        }
-        CompOp::Le => mw_exact_da_range(0.0, val + 1e-5).into_iter().collect(),
-        CompOp::Gt => {
-            if v64 >= f64::from(u32::MAX) {
-                Vec::new()
-            } else if v64 < 0.0 {
-                vec![(0, u32::MAX)]
-            } else {
-                let lo = f64_to_u32_clamped(v64.floor() + 1.0);
-                vec![(lo, u32::MAX)]
-            }
-        }
-        CompOp::Ge => mw_exact_da_range(val - 1e-5, f32::INFINITY)
-            .into_iter()
-            .collect(),
-    }
-}
-
-fn compile_mw_exact_da_in_set(values: &[f32], polarity: PredicatePolarity) -> Vec<(u32, u32)> {
+fn compile_mw_exact_da_in_set_positive(values: &[f32]) -> Vec<(u32, u32)> {
     let mut pos_ivs: Vec<(u32, u32)> = values
         .iter()
         .filter_map(|&x| {
-            x.is_finite()
-                .then(|| mw_exact_da_range(x - 1e-4, x + 1e-4))
-                .flatten()
+            EffectiveF32Interval::from_eq(x).and_then(EffectiveF32Interval::exact_u32_range)
         })
         .collect();
     pos_ivs.sort_unstable_by_key(|&(lo, _)| lo);
@@ -1523,10 +1872,7 @@ fn compile_mw_exact_da_in_set(values: &[f32], polarity: PredicatePolarity) -> Ve
             merged.push((lo, hi));
         }
     }
-    match polarity {
-        PredicatePolarity::Positive => merged,
-        PredicatePolarity::Negated => complement_u32_intervals(&merged),
-    }
+    merged
 }
 
 fn complement_u32_intervals(pos_ivs: &[(u32, u32)]) -> Vec<(u32, u32)> {
@@ -1552,45 +1898,90 @@ fn complement_u32_intervals(pos_ivs: &[(u32, u32)]) -> Vec<(u32, u32)> {
     out
 }
 
-/// Cohesive N/C-terminal polypeptide sub-window biophysical predicate (`INV-SWAR-TERMINAL-BIOPHYS-1`).
+/// Cohesive N/C-terminal polypeptide sub-window biophysical predicate with strictly-positive
+/// inner bounds and outer [`PredicatePolarity`] (`INV-SWAR-TERMINAL-BIOPHYS-1`, `INV-TERMINUS-POLARITY-OUTER-2`).
+///
+/// Biological [`SequenceTermini`] intactness is gated strictly inside the positive match before
+/// `polarity` inversion, preserving `eval(n_term_gravy(w) != x) == eval(NOT (n_term_gravy(w) = x))`
+/// on truncated fragments.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerminalWindowPredicate {
     pub terminus: TerminusKind,
     pub metric: TerminalMetricKind,
     pub window_len: u8,
-    pub bounds: NumericPredicate<f32>,
+    pub bounds: PositiveNumericPredicate<f32>,
+    pub polarity: PredicatePolarity,
 }
 
 impl TerminalWindowPredicate {
-    /// Evaluates this predicate against precomputed [`TerminalBiophysMetrics`].
+    /// Constructs a [`TerminalWindowPredicate`] from a polarized [`NumericPredicate<f32>`].
     #[inline]
     #[must_use]
-    pub fn matches_metrics(&self, m: TerminalBiophysMetrics) -> bool {
+    pub fn from_polarized(
+        terminus: TerminusKind,
+        metric: TerminalMetricKind,
+        window_len: u8,
+        polarized: NumericPredicate<f32>,
+    ) -> Self {
+        Self {
+            terminus,
+            metric,
+            window_len,
+            bounds: polarized.pred,
+            polarity: polarized.polarity,
+        }
+    }
+
+    /// Evaluates the inner strictly-positive bounds against precomputed [`TerminalBiophysMetrics`].
+    #[inline]
+    #[must_use]
+    pub fn matches_metrics_positive(&self, m: TerminalBiophysMetrics) -> bool {
         self.bounds.matches_f32(m.metric_value(self.metric))
     }
 
-    /// Evaluates this predicate directly on a 5-bit packed sequence slice of length `seq_len` (`0` heap allocations).
+    /// Evaluates this predicate (with polarity) against precomputed [`TerminalBiophysMetrics`]
+    /// assuming the terminus is intact.
+    #[inline]
+    #[must_use]
+    pub fn matches_metrics(&self, m: TerminalBiophysMetrics) -> bool {
+        self.polarity.apply(self.matches_metrics_positive(m))
+    }
+
+    /// Evaluates the inner strictly-positive predicate on a 5-bit packed sequence slice (`0` heap allocations).
+    #[inline]
+    #[must_use]
+    pub fn matches_packed_positive(&self, packed_seq: &[u8], seq_len: usize) -> bool {
+        let m =
+            eval_terminal_biophysics_packed(packed_seq, seq_len, self.terminus, self.window_len);
+        self.matches_metrics_positive(m)
+    }
+
+    /// Evaluates this predicate directly on a 5-bit packed sequence slice assuming intact terminus.
     #[inline]
     #[must_use]
     pub fn matches_packed(&self, packed_seq: &[u8], seq_len: usize) -> bool {
-        let m =
-            eval_terminal_biophysics_packed(packed_seq, seq_len, self.terminus, self.window_len);
-        self.matches_metrics(m)
+        self.polarity
+            .apply(self.matches_packed_positive(packed_seq, seq_len))
     }
 
-    /// Evaluates this predicate on an unpacked `&[Residue]` sequence slice.
+    /// Evaluates the inner strictly-positive predicate on an unpacked `&[Residue]` slice.
+    #[inline]
+    #[must_use]
+    pub fn matches_residues_positive(&self, seq: &[Residue]) -> bool {
+        let m = eval_terminal_biophysics_residues(seq, self.terminus, self.window_len);
+        self.matches_metrics_positive(m)
+    }
+
+    /// Evaluates this predicate on an unpacked `&[Residue]` slice assuming intact terminus.
     #[inline]
     #[must_use]
     pub fn matches_residues(&self, seq: &[Residue]) -> bool {
-        let m = eval_terminal_biophysics_residues(seq, self.terminus, self.window_len);
-        self.matches_metrics(m)
+        self.polarity.apply(self.matches_residues_positive(seq))
     }
 
     /// Evaluates this predicate directly on a 5-bit packed sequence slice gated by biological
-    /// [`SequenceTermini`] intactness (`INV-TERMINUS-PREDICATE-GUARD-1`).
-    ///
-    /// When `!termini.has_terminus(self.terminus)`, raw `self` evaluates to `false` prior to any
-    /// outer `NOT (...)` boolean negation (`A OR NOT A == U`).
+    /// [`SequenceTermini`] intactness strictly **before** outer polarity inversion
+    /// (`INV-TERMINUS-POLARITY-OUTER-2`).
     #[inline]
     #[must_use]
     pub fn matches_packed_with_termini(
@@ -1599,14 +1990,103 @@ impl TerminalWindowPredicate {
         seq_len: usize,
         termini: SequenceTermini,
     ) -> bool {
-        self.terminus.is_intact_in(termini) && self.matches_packed(packed_seq, seq_len)
+        let raw_hit = self.terminus.is_intact_in(termini)
+            && self.matches_packed_positive(packed_seq, seq_len);
+        self.polarity.apply(raw_hit)
     }
 
-    /// Evaluates this predicate on an unpacked `&[Residue]` sequence slice gated
-    /// by biological [`SequenceTermini`] intactness (`INV-TERMINUS-PREDICATE-GUARD-1`).
+    /// Evaluates this predicate on an unpacked `&[Residue]` sequence slice gated by biological
+    /// [`SequenceTermini`] intactness strictly **before** outer polarity inversion
+    /// (`INV-TERMINUS-POLARITY-OUTER-2`).
     #[inline]
     #[must_use]
     pub fn matches_residues_with_termini(&self, seq: &[Residue], termini: SequenceTermini) -> bool {
-        self.terminus.is_intact_in(termini) && self.matches_residues(seq)
+        let raw_hit = self.terminus.is_intact_in(termini) && self.matches_residues_positive(seq);
+        self.polarity.apply(raw_hit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_f32_interval_unifies_1e5_epsilon_and_open_bounds() {
+        let lt = PositiveNumericPredicate::Compare {
+            op: PositiveCompOp::Lt,
+            val: 6.509_95_f32,
+        };
+        let eq = PositiveNumericPredicate::Compare {
+            op: PositiveCompOp::Eq,
+            val: 6.509_95_f32,
+        };
+        let le = PositiveNumericPredicate::Compare {
+            op: PositiveCompOp::Le,
+            val: 6.509_95_f32,
+        };
+        let iv_lt = lt.effective_f32_interval().expect("lt interval");
+        let iv_eq = eq.effective_f32_interval().expect("eq interval");
+        let iv_le = le.effective_f32_interval().expect("le interval");
+        assert_eq!(iv_lt.union_if_contiguous(iv_eq), Some(iv_le));
+
+        // Values in [1e-5, 1e-4] outside 6.50995 must NOT match `=` or `<=`.
+        assert!(!eq.matches_f32(6.510_02_f32));
+        assert!(!le.matches_f32(6.510_02_f32));
+        // Values within 1e-5 match both `=` and `<=`.
+        assert!(eq.matches_f32(6.509_955_f32));
+        assert!(le.matches_f32(6.509_955_f32));
+
+        // Open interval strictly contained inside closed interval.
+        let open = PositiveNumericPredicate::Interval {
+            lo: RangeBound::excluded(2.0_f32),
+            hi: RangeBound::excluded(3.0_f32),
+        };
+        let closed = PositiveNumericPredicate::Interval {
+            lo: RangeBound::included(2.0_f32),
+            hi: RangeBound::included(3.0_f32),
+        };
+        assert!(!open.matches_f32(2.0));
+        assert!(!open.matches_f32(3.0));
+        assert!(open.matches_f32(2.5));
+        assert!(closed.matches_f32(2.0));
+        assert!(closed.matches_f32(3.0));
+        assert!(
+            PositiveNumericPredicate::Interval {
+                lo: RangeBound::excluded(2.0_f32),
+                hi: RangeBound::excluded(2.0_f32),
+            }
+            .effective_f32_interval()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn terminal_window_predicate_gates_termini_before_polarity() {
+        let seq = vec![Residue::A; 24];
+        let intact = SequenceTermini::from_flags(true, true);
+        let trunc_n = SequenceTermini::from_flags(false, true);
+
+        let eq_zero = TerminalWindowPredicate {
+            terminus: TerminusKind::NTerm,
+            metric: TerminalMetricKind::Gravy,
+            window_len: 20,
+            bounds: PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
+                val: 1.8,
+            },
+            polarity: PredicatePolarity::Positive,
+        };
+        let ne_zero = TerminalWindowPredicate {
+            polarity: PredicatePolarity::Negated,
+            ..eq_zero.clone()
+        };
+
+        // On intact N-term poly-Ala (GRAVY == 1.8): `= 1.8` is true, `!= 1.8` is false.
+        assert!(eq_zero.matches_residues_with_termini(&seq, intact));
+        assert!(!ne_zero.matches_residues_with_termini(&seq, intact));
+
+        // On truncated N-term: `= 1.8` is false, `!= 1.8` is true == `NOT (= 1.8)`.
+        assert!(!eq_zero.matches_residues_with_termini(&seq, trunc_n));
+        assert!(ne_zero.matches_residues_with_termini(&seq, trunc_n));
     }
 }

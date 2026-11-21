@@ -73,7 +73,7 @@ fn test_joint_uniprot_ingest_ec_location_and_provenance_end_to_end() {
 
     let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
     let env = ReaderOnlyDslEnv(Arc::clone(&reader));
-    let svc = DslEval::new(&env);
+    let svc = DslEval::new(&env, crate::dsl::eval::EvalContext::quantized());
     let meta = reader.metadata();
     for (sid, expected_acc, probes) in [
         (0u32, "sp|Q9ZV48|TPS11_ARATH", ["Q9ZV48", "TPS11_ARATH"]),
@@ -216,7 +216,7 @@ fn test_dsl_worst_case_invariants_pushdown_sort_and_arch_dp() {
 
     let tmp = tempfile::tempdir().unwrap();
     let env = build_worst_case_invariants_test_env(&tmp);
-    let svc = DslEval::new(&env);
+    let svc = DslEval::new(&env, crate::dsl::eval::EvalContext::quantized());
 
     // 1. INV-DSL-CLUSTERS-OF-PUSHDOWN & INV-DSL-NOT-CANDIDATE-PUSHDOWN
     let q_pos =
@@ -334,7 +334,7 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
     writer.finish(&vault_path).unwrap();
     let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
     let env = crate::dsl::eval::context::ReaderOnlyDslEnv(reader);
-    let svc = crate::dsl::eval::DslEval::new(&env);
+    let svc = crate::dsl::eval::DslEval::new(&env, crate::dsl::eval::EvalContext::quantized());
 
     let eval = |q: &str| -> Vec<u32> {
         let parsed = FilterExpr::parse(q).unwrap();
@@ -399,7 +399,7 @@ fn test_wave2_or_complement_clusters_of_and_not_ordering() {
 
     let tmp = tempfile::tempdir().unwrap();
     let env = build_worst_case_invariants_test_env(&tmp);
-    let svc = crate::dsl::eval::DslEval::new(&env);
+    let svc = crate::dsl::eval::DslEval::new(&env, crate::dsl::eval::EvalContext::quantized());
 
     // 1. INV-DSL-OR-COMPLEMENT-THRESHOLD: tiny first OR branch followed by Tier-2/3 second branch
     let q_or_motif = FilterExpr::parse(
@@ -507,7 +507,8 @@ fn test_wave2_identity_cluster_centroid_family_predicates() {
         FamilyMappingMode::IdentityClusterCentroid
     );
     let id_env = crate::dsl::eval::context::ReaderOnlyDslEnv(id_reader);
-    let id_svc = crate::dsl::eval::DslEval::new(&id_env);
+    let id_svc =
+        crate::dsl::eval::DslEval::new(&id_env, crate::dsl::eval::EvalContext::quantized());
 
     let eval_id = |q: &str| -> Vec<u32> {
         id_svc
@@ -571,7 +572,7 @@ fn test_rm112_construct_topology_columns_sort_and_sentinel_fallback() {
     writer.finish(&vault_path).unwrap();
     let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
     let env = crate::dsl::eval::context::ReaderOnlyDslEnv(reader);
-    let svc = crate::dsl::eval::DslEval::new(&env);
+    let svc = crate::dsl::eval::DslEval::new(&env, crate::dsl::eval::EvalContext::quantized());
 
     let eval = |q: &str| -> Vec<u32> {
         let parsed = FilterExpr::parse(q).unwrap();
@@ -902,7 +903,7 @@ fn test_suffix_eval_cold_deferral_and_ec_wildcard_end_to_end() {
 
     let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
     let env = ReaderOnlyDslEnv(Arc::clone(&reader));
-    let eval = DslEval::new(&env);
+    let eval = DslEval::new(&env, crate::dsl::eval::EvalContext::quantized());
 
     // 1. `ec = '2.*.*'` matches the same sequence(s) as `ec ^= '2.'` and `ec = '2.4.1.15'`.
     let bm_ec_star = eval
@@ -1260,7 +1261,7 @@ fn test_wave2_lane2a_ec_utf8_centroid_len_tax_pe_null_and_species_ops() {
     let env = ReaderOnlyDslEnv(Arc::clone(&reader));
     let eval_q = |q: &str| -> Vec<u32> {
         let expr = FilterExpr::parse(q).expect(q);
-        DslEval::new(&env)
+        DslEval::new(&env, crate::dsl::eval::EvalContext::quantized())
             .with_float_precision(crate::dsl::FilterFloatPrecision::Exact)
             .evaluate_filter_expr(&expr)
             .expect(q)
@@ -1321,7 +1322,7 @@ fn test_wave2_lane2a_ec_utf8_centroid_len_tax_pe_null_and_species_ops() {
         },
     ));
     assert_eq!(
-        DslEval::new(&env)
+        DslEval::new(&env, crate::dsl::eval::EvalContext::quantized())
             .evaluate_filter_expr(&exact_ast)
             .expect("exact ast")
             .iter()
@@ -1473,7 +1474,7 @@ fn test_wave2_lane2a_pvovf1_all_capped_columns_and_hybrid_float_precision() {
     let env = ReaderOnlyDslEnv(Arc::clone(&reader));
     let eval_q = |q: &str| -> Vec<u32> {
         let expr = FilterExpr::parse(q).expect(q);
-        DslEval::new(&env)
+        DslEval::new(&env, crate::dsl::eval::EvalContext::quantized())
             .with_float_precision(crate::dsl::FilterFloatPrecision::Exact)
             .evaluate_filter_expr(&expr)
             .expect(q)
@@ -1558,13 +1559,13 @@ fn assert_lane2a_long_motif_zero_display_opt_parity(
             !opt_exact.short_circuited_empty,
             "Exact optimizer must not fold '{q}' to Empty"
         );
-        let raw_exact: Vec<u32> = DslEval::new(env)
+        let raw_exact: Vec<u32> = DslEval::new(env, crate::dsl::eval::EvalContext::quantized())
             .with_float_precision(crate::dsl::FilterFloatPrecision::Exact)
             .evaluate_filter_expr(&raw)
             .expect(q)
             .iter()
             .collect();
-        let opt_exact_ids: Vec<u32> = DslEval::new(env)
+        let opt_exact_ids: Vec<u32> = DslEval::new(env, crate::dsl::eval::EvalContext::quantized())
             .with_float_precision(crate::dsl::FilterFloatPrecision::Exact)
             .evaluate_filter_expr(&opt_exact.expr)
             .expect(q)
@@ -1583,12 +1584,12 @@ fn assert_lane2a_long_motif_zero_display_opt_parity(
         // In Quantized mode, `quantize_u8_sign_preserving` maps strictly >0 values to q>=1,
         // so both raw and optimized Quantized evaluations agree identically (`[]`).
         let opt_q = optimize_filter_expr(&raw);
-        let raw_q: Vec<u32> = DslEval::new(env)
+        let raw_q: Vec<u32> = DslEval::new(env, crate::dsl::eval::EvalContext::quantized())
             .evaluate_filter_expr(&raw)
             .expect(q)
             .iter()
             .collect();
-        let opt_q_ids: Vec<u32> = DslEval::new(env)
+        let opt_q_ids: Vec<u32> = DslEval::new(env, crate::dsl::eval::EvalContext::quantized())
             .evaluate_filter_expr(&opt_q.expr)
             .expect(q)
             .iter()
@@ -1653,20 +1654,17 @@ fn assert_lane2a_hybrid_float_edge_cases(
     assert!(eval_q(&exact_pi_q).contains(&3));
 }
 
-#[test]
-fn test_wave2_lane2a_domain_arch_gap_negation_and_fallback_intervening() {
-    use crate::dsl::eval::DslEval;
-    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+fn build_lane2a_arch_reader(
+    dir: &std::path::Path,
+) -> std::sync::Arc<pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>>
+{
     use pvault_core::types::{EntropyBin, Residue, TopologyMode};
     use pvault_storage::backend::LocalMmapStorage;
     use pvault_storage::reader::VaultReader;
     use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
-    use std::sync::Arc;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let vpath = tmp.path().join("lane2a_arch.pvault");
+    let vpath = dir.join("lane2a_arch.pvault");
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-
     // Protein P1: A (1-50), B (56-105) [gap = 6], C (120-160).
     // Protein P2: A (1-50), C (60-90), B (100-150) [intervening C between A and B!].
     // Protein P3: A (1-50), B (101-150) [gap = 51].
@@ -1714,12 +1712,23 @@ fn test_wave2_lane2a_domain_arch_gap_negation_and_fallback_intervening() {
             .unwrap();
     }
     writer.finish(&vpath).unwrap();
+    std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&vpath).unwrap()).unwrap())
+}
 
-    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vpath).unwrap()).unwrap());
+#[test]
+fn test_wave2_lane2a_domain_arch_gap_negation_and_fallback_intervening() {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let reader = build_lane2a_arch_reader(tmp.path());
     let env = ReaderOnlyDslEnv(Arc::clone(&reader));
     let eval_accs = |q: &str| -> Vec<String> {
         let expr = FilterExpr::parse(q).expect(q);
-        let bm = DslEval::new(&env).evaluate_filter_expr(&expr).expect(q);
+        let bm = DslEval::new(&env, crate::dsl::eval::EvalContext::quantized())
+            .evaluate_filter_expr(&expr)
+            .expect(q);
         let mut out: Vec<String> = bm
             .iter()
             .map(|id| {
@@ -1733,33 +1742,52 @@ fn test_wave2_lane2a_domain_arch_gap_negation_and_fallback_intervening() {
         out
     };
 
-    // Fallback without `.pdom` sidecar MUST load intervening C on P2 (`A~C~B` must NOT match `DOM_A~DOM_B`).
+    // Fallback without `.pdom` sidecar MUST load intervening C on P2 (`A~C~B` must NOT match `DOM_A~DOM_B`),
+    // and protein-scoped `arch` emission (`INV-ARCH-PROTEIN-SCOPED-7`) emits ALL active domains of matching proteins.
     assert_eq!(
         eval_accs("arch = 'DOM_A~DOM_B'"),
-        vec!["P1/1-50", "P1/56-105", "P3/1-50", "P3/101-150"]
+        vec![
+            "P1/1-50",
+            "P1/120-160",
+            "P1/56-105",
+            "P3/1-50",
+            "P3/101-150"
+        ]
     );
+    // Subset monotonicity: `eval(arch = A~B~C) ⊆ eval(arch = A~B)`
+    let abc = eval_accs("arch = 'DOM_A~DOM_B~DOM_C'");
+    let ab = eval_accs("arch = 'DOM_A~DOM_B'");
+    assert_eq!(abc, vec!["P1/1-50", "P1/120-160", "P1/56-105"]);
+    assert!(abc.iter().all(|a| ab.contains(a)));
 
     // 0-rep wildcard linker gap propagation:
     // - `DOM_A-[0..8]->*{0,1}~DOM_B` matches P1 (0-rep gap 6 <= 8), rejects P2 (1-rep gap A->C = 10 > 8) and P3 (0-rep gap 51 > 8)!
     // - `DOM_A-[0..10]->*{0,1}~DOM_B` matches P1 (0-rep gap 6 <= 10) and P2 (1-rep gap A->C = 10 <= 10), still rejects P3 (0-rep gap 51 > 10)!
     assert_eq!(
         eval_accs("arch = 'DOM_A-[0..8]->*{0,1}~DOM_B'"),
-        vec!["P1/1-50", "P1/56-105"]
+        vec!["P1/1-50", "P1/120-160", "P1/56-105"]
     );
     assert_eq!(
         eval_accs("arch = 'DOM_A-[0..10]->*{0,1}~DOM_B'"),
-        vec!["P1/1-50", "P1/56-105", "P2/1-50", "P2/100-150", "P2/60-90"]
+        vec![
+            "P1/1-50",
+            "P1/120-160",
+            "P1/56-105",
+            "P2/1-50",
+            "P2/100-150",
+            "P2/60-90"
+        ]
     );
 
     // Negated `arch != 'DOM_A~DOM_B'` MUST strictly equal `NOT (arch = 'DOM_A~DOM_B')`
-    // (`INV-DSL-SEMANTIC-TOTALITY-4`), excluding strictly the matched slices while retaining P1/120-160 + P2.
+    // (`INV-DSL-SEMANTIC-TOTALITY-4`, `INV-ARCH-PROTEIN-SCOPED-7`), retaining strictly non-matching protein P2.
     assert_eq!(
         eval_accs("arch != 'DOM_A~DOM_B'"),
         eval_accs("NOT (arch = 'DOM_A~DOM_B')")
     );
     assert_eq!(
         eval_accs("arch != 'DOM_A~DOM_B'"),
-        vec!["P1/120-160", "P2/1-50", "P2/100-150", "P2/60-90"]
+        vec!["P2/1-50", "P2/100-150", "P2/60-90"]
     );
 }
 
@@ -1780,7 +1808,7 @@ fn test_wave3_max_hydro_tenths_vxx_independence_and_fmn2_pro_pct_parity() {
         let env = ReaderOnlyDslEnv(reader);
         let eval_q = |q: &str, prec: FilterFloatPrecision| -> roaring::RoaringBitmap {
             let expr = FilterExpr::parse(q).unwrap_or_else(|e| panic!("{label} parse `{q}`: {e}"));
-            DslEval::new(&env)
+            DslEval::new(&env, crate::dsl::eval::EvalContext::quantized())
                 .with_float_precision(prec)
                 .evaluate_filter_expr(&expr)
                 .unwrap_or_else(|e| panic!("{label} eval `{q}`: {e}"))

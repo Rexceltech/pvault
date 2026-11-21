@@ -8,8 +8,9 @@ use super::domains::{
 };
 use super::{OptimizerConfig, bump_rewrite, optimize_node};
 use crate::dsl::ast::{
-    CompOp, FieldPredicate, FilterExpr, MAX_EXPR_NODES, NumericPredicate, PredicatePolarity,
-    StringMatchPredicate,
+    BoundKind, CompOp, EffectiveF32Interval, ExactLiteral, FieldPredicate, FilterExpr,
+    MAX_EXPR_NODES, NumericPredicate, PositiveCompOp, PositiveNumericPredicate, PredicatePolarity,
+    RangeBound, StringMatchPredicate,
 };
 
 fn flatten_or_into(children: &[FilterExpr], out: &mut Vec<FilterExpr>, rewrites: &mut u16) {
@@ -159,114 +160,136 @@ fn strip_exact_conjunct_if_redundant(branch: FilterExpr, target: &FilterExpr) ->
 }
 
 #[derive(Copy, Clone)]
-struct F32Interval {
-    lo: f32,
-    lo_incl: bool,
-    hi: f32,
-    hi_incl: bool,
+struct CoalesceF32Entry {
+    raw_lo: RangeBound<f32>,
+    raw_hi: RangeBound<f32>,
+    eff: EffectiveF32Interval,
 }
 
-impl F32Interval {
+impl CoalesceF32Entry {
     fn from_pred(np: &NumericPredicate<f32>) -> Option<Self> {
-        match *np {
-            NumericPredicate::Compare { op, val } if !val.is_nan() => match op {
-                CompOp::Eq => Some(Self {
-                    lo: val,
-                    lo_incl: true,
-                    hi: val,
-                    hi_incl: true,
-                }),
-                CompOp::Ge => Some(Self {
-                    lo: val,
-                    lo_incl: true,
-                    hi: f32::INFINITY,
-                    hi_incl: false,
-                }),
-                CompOp::Gt => Some(Self {
-                    lo: val,
-                    lo_incl: false,
-                    hi: f32::INFINITY,
-                    hi_incl: false,
-                }),
-                CompOp::Le => Some(Self {
-                    lo: f32::NEG_INFINITY,
-                    lo_incl: false,
-                    hi: val,
-                    hi_incl: true,
-                }),
-                CompOp::Lt => Some(Self {
-                    lo: f32::NEG_INFINITY,
-                    lo_incl: false,
-                    hi: val,
-                    hi_incl: false,
-                }),
-                CompOp::Ne => None,
+        if np.is_negated() {
+            return None;
+        }
+        let eff = np.pred.effective_f32_interval()?;
+        let (raw_lo, raw_hi) = match &np.pred {
+            PositiveNumericPredicate::Compare { op, val } => match op {
+                PositiveCompOp::Eq => (RangeBound::included(*val), RangeBound::included(*val)),
+                PositiveCompOp::Ge => (
+                    RangeBound::included(*val),
+                    RangeBound::excluded(f32::INFINITY),
+                ),
+                PositiveCompOp::Gt => (
+                    RangeBound::excluded(*val),
+                    RangeBound::excluded(f32::INFINITY),
+                ),
+                PositiveCompOp::Le => (
+                    RangeBound::excluded(f32::NEG_INFINITY),
+                    RangeBound::included(*val),
+                ),
+                PositiveCompOp::Lt => (
+                    RangeBound::excluded(f32::NEG_INFINITY),
+                    RangeBound::excluded(*val),
+                ),
             },
-            NumericPredicate::Between {
-                min,
-                max,
-                polarity: PredicatePolarity::Positive,
-            } if !min.is_nan() && !max.is_nan() && min <= max => Some(Self {
-                lo: min,
-                lo_incl: true,
-                hi: max,
-                hi_incl: true,
-            }),
-            _ => None,
-        }
-    }
-
-    fn can_merge_with(self, next: Self) -> bool {
-        if next.lo < self.hi {
-            true
-        } else if (next.lo - self.hi).abs() == 0.0 {
-            self.hi_incl || next.lo_incl
-        } else {
-            false
-        }
-    }
-
-    fn merge(self, next: Self) -> Self {
-        let (hi, hi_incl) = if next.hi > self.hi {
-            (next.hi, next.hi_incl)
-        } else if (next.hi - self.hi).abs() == 0.0 {
-            (self.hi, self.hi_incl || next.hi_incl)
-        } else {
-            (self.hi, self.hi_incl)
+            PositiveNumericPredicate::Interval { lo, hi } => (*lo, *hi),
+            PositiveNumericPredicate::InSet { .. } => return None,
         };
-        Self {
-            lo: self.lo,
-            lo_incl: self.lo_incl,
-            hi,
-            hi_incl,
-        }
+        Some(Self {
+            raw_lo,
+            raw_hi,
+            eff,
+        })
+    }
+
+    /// Merges two entries iff their [`EffectiveF32Interval`]s overlap/touch AND the reconstructed
+    /// predicate produces a bit-exact identical [`EffectiveF32Interval`] (`INV-DSL-F32-EPS-UNIFIED-4`).
+    fn try_merge(self, next: Self) -> Option<Self> {
+        let eff_union = self.eff.union_if_contiguous(next.eff)?;
+        let raw_lo = if next.eff.lo.value < self.eff.lo.value {
+            next.raw_lo
+        } else if next.eff.lo.value > self.eff.lo.value {
+            self.raw_lo
+        } else if self.raw_lo.is_included() || next.raw_lo.is_included() {
+            if self.raw_lo.value <= next.raw_lo.value {
+                RangeBound::included(self.raw_lo.value)
+            } else {
+                RangeBound::included(next.raw_lo.value)
+            }
+        } else if self.raw_lo.value <= next.raw_lo.value {
+            self.raw_lo
+        } else {
+            next.raw_lo
+        };
+        let raw_hi = if next.eff.hi.value > self.eff.hi.value {
+            next.raw_hi
+        } else if next.eff.hi.value < self.eff.hi.value {
+            self.raw_hi
+        } else if self.raw_hi.is_included() || next.raw_hi.is_included() {
+            if self.raw_hi.value >= next.raw_hi.value {
+                RangeBound::included(self.raw_hi.value)
+            } else {
+                RangeBound::included(next.raw_hi.value)
+            }
+        } else if self.raw_hi.value >= next.raw_hi.value {
+            self.raw_hi
+        } else {
+            next.raw_hi
+        };
+        let merged = Self {
+            raw_lo,
+            raw_hi,
+            eff: eff_union,
+        };
+        let cand_pred = merged.to_pred()?;
+        (cand_pred.pred.effective_f32_interval() == Some(eff_union)).then_some(merged)
     }
 
     fn to_pred(self) -> Option<NumericPredicate<f32>> {
-        if self.lo.is_infinite() && self.lo.is_sign_negative() && self.hi.is_finite() {
-            return Some(NumericPredicate::Compare {
-                op: if self.hi_incl { CompOp::Le } else { CompOp::Lt },
-                val: self.hi,
-            });
+        if self.raw_lo.value.is_infinite()
+            && self.raw_lo.value.is_sign_negative()
+            && self.raw_hi.value.is_finite()
+        {
+            return Some(NumericPredicate::positive(
+                PositiveNumericPredicate::Compare {
+                    op: if self.raw_hi.is_included() {
+                        PositiveCompOp::Le
+                    } else {
+                        PositiveCompOp::Lt
+                    },
+                    val: self.raw_hi.value,
+                },
+            ));
         }
-        if self.hi.is_infinite() && self.hi.is_sign_positive() && self.lo.is_finite() {
-            return Some(NumericPredicate::Compare {
-                op: if self.lo_incl { CompOp::Ge } else { CompOp::Gt },
-                val: self.lo,
-            });
+        if self.raw_hi.value.is_infinite()
+            && self.raw_hi.value.is_sign_positive()
+            && self.raw_lo.value.is_finite()
+        {
+            return Some(NumericPredicate::positive(
+                PositiveNumericPredicate::Compare {
+                    op: if self.raw_lo.is_included() {
+                        PositiveCompOp::Ge
+                    } else {
+                        PositiveCompOp::Gt
+                    },
+                    val: self.raw_lo.value,
+                },
+            ));
         }
-        if self.lo.is_finite() && self.hi.is_finite() && self.lo_incl && self.hi_incl {
-            if (self.lo - self.hi).abs() == 0.0 {
-                return Some(NumericPredicate::Compare {
-                    op: CompOp::Eq,
-                    val: self.lo,
-                });
+        if self.raw_lo.value.is_finite() && self.raw_hi.value.is_finite() {
+            if matches!(
+                self.raw_lo.value.partial_cmp(&self.raw_hi.value),
+                Some(core::cmp::Ordering::Equal)
+            ) && matches!(self.raw_lo.kind, BoundKind::Included)
+                && matches!(self.raw_hi.kind, BoundKind::Included)
+            {
+                return Some(NumericPredicate::compare(CompOp::Eq, self.raw_lo.value));
             }
-            return Some(NumericPredicate::Between {
-                min: self.lo,
-                max: self.hi,
-                polarity: PredicatePolarity::Positive,
-            });
+            return Some(NumericPredicate::interval(
+                self.raw_lo,
+                self.raw_hi,
+                PredicatePolarity::Positive,
+            ));
         }
         None
     }
@@ -284,18 +307,18 @@ fn coalesce_positive_ord_set<T: Ord + Copy>(
         let Some(np) = extract(expr) else {
             continue;
         };
-        match np {
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
+        if np.is_negated() {
+            continue;
+        }
+        match &np.pred {
+            PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
                 val,
             } => {
                 indices.push(idx);
                 vals.push(*val);
             }
-            NumericPredicate::InSet {
-                values,
-                polarity: PredicatePolarity::Positive,
-            } => {
+            PositiveNumericPredicate::InSet { values } => {
                 indices.push(idx);
                 vals.extend(values.iter().copied());
             }
@@ -312,15 +335,9 @@ fn coalesce_positive_ord_set<T: Ord + Copy>(
     }
     bump_rewrite(rewrites);
     let replacement = if vals.len() == 1 {
-        wrap(NumericPredicate::Compare {
-            op: CompOp::Eq,
-            val: vals[0],
-        })
+        wrap(NumericPredicate::compare(CompOp::Eq, vals[0]))
     } else {
-        wrap(NumericPredicate::InSet {
-            values: vals,
-            polarity: PredicatePolarity::Positive,
-        })
+        wrap(NumericPredicate::in_set(vals, PredicatePolarity::Positive))
     };
     let first_idx = indices[0];
     items[first_idx] = replacement;
@@ -331,12 +348,13 @@ fn coalesce_positive_ord_set<T: Ord + Copy>(
 
 fn coalesce_positive_string_set(
     items: &mut Vec<FilterExpr>,
+    is_ec: bool,
     extract: impl Fn(&FilterExpr) -> Option<&StringMatchPredicate>,
     wrap: impl Fn(StringMatchPredicate) -> FilterExpr,
     rewrites: &mut u16,
 ) {
     let mut indices = Vec::new();
-    let mut vals: Vec<String> = Vec::new();
+    let mut vals: Vec<ExactLiteral> = Vec::new();
     for (idx, expr) in items.iter().enumerate() {
         let Some(sp) = extract(expr) else {
             continue;
@@ -346,9 +364,20 @@ fn coalesce_positive_string_set(
                 pattern,
                 polarity: PredicatePolarity::Positive,
             } => {
+                let lit_opt = if is_ec {
+                    ExactLiteral::try_new_ec(pattern.clone())
+                } else {
+                    ExactLiteral::try_new(pattern.clone())
+                };
+                let Some(lit) = lit_opt else {
+                    continue;
+                };
                 indices.push(idx);
-                if !vals.iter().any(|v| v.eq_ignore_ascii_case(pattern)) {
-                    vals.push(pattern.clone());
+                if !vals
+                    .iter()
+                    .any(|v| v.as_str().eq_ignore_ascii_case(lit.as_str()))
+                {
+                    vals.push(lit);
                 }
             }
             StringMatchPredicate::InSet {
@@ -357,7 +386,10 @@ fn coalesce_positive_string_set(
             } => {
                 indices.push(idx);
                 for pat in values {
-                    if !vals.iter().any(|v| v.eq_ignore_ascii_case(pat)) {
+                    if !vals
+                        .iter()
+                        .any(|v| v.as_str().eq_ignore_ascii_case(pat.as_str()))
+                    {
                         vals.push(pat.clone());
                     }
                 }
@@ -371,7 +403,10 @@ fn coalesce_positive_string_set(
     bump_rewrite(rewrites);
     let replacement = if vals.len() == 1 {
         wrap(StringMatchPredicate::Exact {
-            pattern: vals.into_iter().next().unwrap_or_default(),
+            pattern: vals
+                .into_iter()
+                .next()
+                .map_or_else(String::new, ExactLiteral::into_inner),
             polarity: PredicatePolarity::Positive,
         })
     } else {
@@ -441,10 +476,10 @@ fn coalesce_f32_intervals(
     rewrites: &mut u16,
 ) {
     let mut indices = Vec::new();
-    let mut ivs: Vec<F32Interval> = Vec::new();
+    let mut ivs: Vec<CoalesceF32Entry> = Vec::new();
     for (idx, expr) in items.iter().enumerate() {
         if let Some(np) = extract(expr)
-            && let Some(iv) = F32Interval::from_pred(np)
+            && let Some(iv) = CoalesceF32Entry::from_pred(np)
         {
             indices.push(idx);
             ivs.push(iv);
@@ -454,19 +489,19 @@ fn coalesce_f32_intervals(
         return;
     }
     ivs.sort_by(|a, b| {
-        a.lo.total_cmp(&b.lo)
-            .then_with(|| b.lo_incl.cmp(&a.lo_incl))
+        a.eff
+            .lo
+            .value
+            .total_cmp(&b.eff.lo.value)
+            .then_with(|| b.eff.lo.is_included().cmp(&a.eff.lo.is_included()))
     });
-    let mut merged: Vec<F32Interval> = Vec::with_capacity(ivs.len());
+    let mut merged: Vec<CoalesceF32Entry> = Vec::with_capacity(ivs.len());
     for iv in ivs {
         if let Some(last) = merged.last_mut()
-            && last.can_merge_with(iv)
+            && let Some(combined) = last.try_merge(iv)
         {
-            let combined = last.merge(iv);
-            if combined.to_pred().is_some() {
-                *last = combined;
-                continue;
-            }
+            *last = combined;
+            continue;
         }
         merged.push(iv);
     }
@@ -552,6 +587,7 @@ fn coalesce_or_ord_sets(branches: &mut Vec<FilterExpr>, rewrites: &mut u16) {
 fn coalesce_or_string_sets_and_intervals(branches: &mut Vec<FilterExpr>, rewrites: &mut u16) {
     coalesce_positive_string_set(
         branches,
+        false,
         |e| match e {
             FilterExpr::Pred(FieldPredicate::Accession(sp)) => Some(sp),
             _ => None,
@@ -561,6 +597,7 @@ fn coalesce_or_string_sets_and_intervals(branches: &mut Vec<FilterExpr>, rewrite
     );
     coalesce_positive_string_set(
         branches,
+        false,
         |e| match e {
             FilterExpr::Pred(FieldPredicate::FamilyName(sp)) => Some(sp),
             _ => None,
@@ -570,6 +607,7 @@ fn coalesce_or_string_sets_and_intervals(branches: &mut Vec<FilterExpr>, rewrite
     );
     coalesce_positive_string_set(
         branches,
+        false,
         |e| match e {
             FilterExpr::Pred(FieldPredicate::Gene(sp)) => Some(sp),
             _ => None,
@@ -579,6 +617,7 @@ fn coalesce_or_string_sets_and_intervals(branches: &mut Vec<FilterExpr>, rewrite
     );
     coalesce_positive_string_set(
         branches,
+        true,
         |e| match e {
             FilterExpr::Pred(FieldPredicate::Ec(sp)) => Some(sp),
             _ => None,

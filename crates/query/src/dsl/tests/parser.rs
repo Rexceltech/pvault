@@ -355,7 +355,14 @@ fn test_abs_all_six_operators_and_out_of_domain_clamping() {
     );
     assert!(matches!(
         FilterExpr::parse("ABS(pi - 7.0) < 0.5").unwrap(),
-        FilterExpr::And(children) if children.len() == 2
+        FilterExpr::Pred(FieldPredicate::Biophysics1d {
+            metric: BiophysicsMetric::IsoelectricPoint,
+            pred: NumericPredicate {
+                pred: crate::dsl::ast::PositiveNumericPredicate::Interval { lo, hi },
+                polarity: PredicatePolarity::Positive,
+            },
+        }) if lo.kind == crate::dsl::ast::BoundKind::Excluded
+            && hi.kind == crate::dsl::ast::BoundKind::Excluded
     ));
     assert!(matches!(
         FilterExpr::parse("ABS(pi - 7.0) = 0.5").unwrap(),
@@ -363,32 +370,41 @@ fn test_abs_all_six_operators_and_out_of_domain_clamping() {
     ));
     assert!(matches!(
         FilterExpr::parse("ABS(pi - 7.0) != 0.5").unwrap(),
-        FilterExpr::And(children) if children.len() == 2
+        FilterExpr::Not(inner) if matches!(inner.as_ref(), FilterExpr::Or(children) if children.len() == 2)
     ));
     assert!(matches!(
         FilterExpr::parse("ABS(pi - 7.0) = 0.0").unwrap(),
         FilterExpr::Pred(FieldPredicate::Biophysics1d {
             metric: BiophysicsMetric::IsoelectricPoint,
-            pred: NumericPredicate::Compare { op: CompOp::Eq, .. },
+            pred: NumericPredicate {
+                pred: crate::dsl::ast::PositiveNumericPredicate::Compare {
+                    op: crate::dsl::ast::PositiveCompOp::Eq,
+                    ..
+                },
+                polarity: PredicatePolarity::Positive,
+            },
         })
     ));
+}
 
-    // 2. Integer strict open intervals, non-integer endpoints, and empty open intervals
+#[test]
+fn test_abs_integer_open_intervals_and_out_of_domain_clamping() {
+    // Integer strict open intervals, non-integer endpoints, and empty open intervals
     assert_eq!(
         FilterExpr::parse("ABS(len - 100) < 2").unwrap(),
-        FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::Between {
-            min: 99,
-            max: 101,
-            polarity: PredicatePolarity::Positive,
-        }))
+        FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::between(
+            99,
+            101,
+            PredicatePolarity::Positive
+        )))
     );
     assert_eq!(
         FilterExpr::parse("ABS(len - 100) < 1").unwrap(),
-        FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::Between {
-            min: 100,
-            max: 100,
-            polarity: PredicatePolarity::Positive,
-        }))
+        FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::between(
+            100,
+            100,
+            PredicatePolarity::Positive
+        )))
     );
     assert_eq!(
         FilterExpr::parse("ABS(len - 100.5) > 0.2").unwrap(),
@@ -403,17 +419,17 @@ fn test_abs_all_six_operators_and_out_of_domain_clamping() {
         FilterExpr::All
     );
 
-    // 3. Out-of-domain clamping NEVER collapses onto domain endpoints
+    // 3. Out-of-domain intervals NEVER collapse onto domain endpoints (optimizer folds post-epsilon)
     assert_eq!(
-        FilterExpr::parse("ABS(pi - 20.0) <= 1.0").unwrap(),
+        optimize_filter_expr(&FilterExpr::parse("ABS(pi - 20.0) <= 1.0").unwrap()).expr,
         FilterExpr::Empty
     );
     assert_eq!(
-        FilterExpr::parse("ABS(pi - -5.0) <= 1.0").unwrap(),
+        optimize_filter_expr(&FilterExpr::parse("ABS(pi - -5.0) <= 1.0").unwrap()).expr,
         FilterExpr::Empty
     );
     assert_eq!(
-        FilterExpr::parse("ABS(pi - 20.0) > 1.0").unwrap(),
+        optimize_filter_expr(&FilterExpr::parse("ABS(pi - 20.0) > 1.0").unwrap()).expr,
         FilterExpr::All
     );
     assert_eq!(
@@ -460,11 +476,11 @@ fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
     // `pe` spans `0..=5` (`0` = unannotated / non-UniProt, `1..=5` = UniProt PE levels).
     assert_eq!(
         FilterExpr::parse("ABS(pe - 3) >= 0").unwrap(),
-        FilterExpr::Pred(FieldPredicate::Pe(NumericPredicate::Between {
-            min: 0,
-            max: 5,
-            polarity: PredicatePolarity::Positive,
-        }))
+        FilterExpr::Pred(FieldPredicate::Pe(NumericPredicate::between(
+            0,
+            5,
+            PredicatePolarity::Positive
+        )))
     );
     // Inside `chain(...)`, `ABS(helix_pct - 50) >= 0` must NOT synthesize `Has3d` (which is forbidden in chain scope).
     assert_eq!(

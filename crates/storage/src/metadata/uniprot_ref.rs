@@ -380,6 +380,20 @@ impl UniProtReferenceTable {
         self.mnemonic_to_tax.get(&key).copied()
     }
 
+    /// Collects all NCBI `TaxId`s whose `UniProt` mnemonic satisfies `pred` in a single
+    /// $O(N_{\text{speclist}})$ pass with zero per-entry heap allocations (`INV-SPECIES-MNEMONIC-UNIFIED-8`).
+    pub fn collect_matching_mnemonic_tax_ids(
+        &self,
+        mut pred: impl FnMut(&str) -> bool,
+        out: &mut Vec<u32>,
+    ) {
+        for (mnemonic, &tid) in &self.mnemonic_to_tax {
+            if pred(mnemonic.as_str()) {
+                out.push(tid.get());
+            }
+        }
+    }
+
     /// Looks up a [`UniProtRefRecord`] by exact primary/secondary accession (`"Q9ZV48"`) or
     /// entry name (`"TPS11_ARATH"`).
     #[inline]

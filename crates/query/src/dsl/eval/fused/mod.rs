@@ -135,7 +135,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             return Ok(RoaringBitmap::new());
         }
 
-        let exact_floats = self.float_precision.is_exact();
+        let exact_floats = self.float_precision().is_exact();
         let Some(ran_pvovf1_sentinel_only) = self.try_run_pvovf1_sentinel_only_prefilter(
             &plan,
             &view,
@@ -201,7 +201,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         biophys_evaluated_in_pass12: bool,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<bool> {
-        let exact_floats = self.float_precision.is_exact();
+        let exact_floats = self.float_precision().is_exact();
         if biophys_evaluated_in_pass12 || plan.can_fuse_cluster_and_seq_dir() {
             if !self.run_fused_pass1_and_pass2_pipelined(
                 plan,

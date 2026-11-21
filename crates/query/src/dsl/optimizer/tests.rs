@@ -63,11 +63,11 @@ fn test_optimizer_contradictions_and_interval_merging() {
     assert_eq!(plan.inferred_len_bounds, SeqLenInterval::try_new(200, 400));
     assert_eq!(
         plan.expr,
-        FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::Between {
-            min: 200,
-            max: 400,
-            polarity: PredicatePolarity::Positive,
-        }))
+        FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::between(
+            200,
+            400,
+            PredicatePolarity::Positive,
+        )))
     );
 }
 
@@ -105,10 +105,10 @@ fn test_optimizer_asymmetric_de_morgan_and_totality_guard() {
     assert_eq!(
         plan.expr,
         FilterExpr::And(vec![
-            FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::Compare {
-                op: CompOp::Ge,
-                val: 100,
-            })),
+            FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::compare(
+                CompOp::Ge,
+                100
+            ))),
             FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble)),
         ])
     );
@@ -191,10 +191,7 @@ fn test_optimizer_mw_and_or_factoring() {
     };
     assert!(
         mw_top_and.contains(&FilterExpr::Pred(FieldPredicate::SeqLen(
-            NumericPredicate::Compare {
-                op: CompOp::Ge,
-                val: 100,
-            }
+            NumericPredicate::compare(CompOp::Ge, 100)
         )))
     );
     assert!(mw_top_and.iter().any(|e| matches!(e, FilterExpr::Or(_))));
@@ -217,11 +214,7 @@ fn test_optimizer_mw_and_or_factoring() {
     };
     assert!(
         merged_top_and.contains(&FilterExpr::Pred(FieldPredicate::SeqLen(
-            NumericPredicate::Between {
-                min: 100,
-                max: 200,
-                polarity: PredicatePolarity::Positive,
-            }
+            NumericPredicate::between(100, 200, PredicatePolarity::Positive)
         )))
     );
 
@@ -243,11 +236,7 @@ fn test_optimizer_mw_and_or_factoring() {
     };
     assert!(
         hull_top_and.contains(&FilterExpr::Pred(FieldPredicate::SeqLen(
-            NumericPredicate::Between {
-                min: 100,
-                max: 220,
-                polarity: PredicatePolarity::Positive,
-            }
+            NumericPredicate::between(100, 220, PredicatePolarity::Positive)
         )))
     );
 }
@@ -341,7 +330,10 @@ fn test_or_to_in_and_interval_coalescing() {
     let tax_plan = optimize_filter_expr(&tax_or);
     assert!(matches!(
         tax_plan.expr,
-        FilterExpr::Pred(FieldPredicate::TaxId(NumericPredicate::InSet { .. }))
+        FilterExpr::Pred(FieldPredicate::TaxId(NumericPredicate {
+            pred: super::super::ast::PositiveNumericPredicate::InSet { .. },
+            ..
+        }))
     ));
 
     let acc_or = FilterExpr::parse("accession = 'P01308' OR accession = 'P04637'").expect("parse");
@@ -452,10 +444,7 @@ fn test_wave2_lane2a_optimizer_correctness_regressions() {
     // 3. P1-8: `conformations < 1.00005` matches `1` (must NOT fold to Empty), whereas `< 1` folds to Empty.
     let conf_lt_frac = FilterExpr::Pred(FieldPredicate::Structure3d {
         metric: crate::dsl::ast::Structure3dMetric::Conformations,
-        pred: NumericPredicate::Compare {
-            op: CompOp::Lt,
-            val: 1.00005,
-        },
+        pred: NumericPredicate::compare(CompOp::Lt, 1.00005),
     });
     let conf_ok = optimize_filter_expr(&conf_lt_frac);
     assert!(!conf_ok.short_circuited_empty);

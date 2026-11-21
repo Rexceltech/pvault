@@ -838,6 +838,68 @@ impl Percentage {
     }
 }
 
+/// Closed 5-variant curated `UniProt` Protein Existence level (`PE=1..=5`), strictly separating
+/// curated annotations (`Some(level)`) from unannotated/absent (`None` / `PE=0`)
+/// (`Option<ProteinExistenceLevel>` is 1 byte via niche optimization, `INV-P3D-PE-AUTHORITY-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ProteinExistenceLevel {
+    /// `PE=1`: Experimental evidence at protein level.
+    Protein = 1,
+    /// `PE=2`: Experimental evidence at transcript level.
+    Transcript = 2,
+    /// `PE=3`: Protein inferred from homology.
+    Homology = 3,
+    /// `PE=4`: Protein predicted.
+    Predicted = 4,
+    /// `PE=5`: Protein uncertain.
+    Uncertain = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ProteinExistenceLevel>>() == 1);
+
+impl ProteinExistenceLevel {
+    /// All 5 curated `UniProt` evidence levels ordered from strongest (`Protein = 1`) to weakest (`Uncertain = 5`).
+    pub const ALL: [Self; 5] = [
+        Self::Protein,
+        Self::Transcript,
+        Self::Homology,
+        Self::Predicted,
+        Self::Uncertain,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            1 => Some(Self::Protein),
+            2 => Some(Self::Transcript),
+            3 => Some(Self::Homology),
+            4 => Some(Self::Predicted),
+            5 => Some(Self::Uncertain),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_pe(self) -> ProteinExistence {
+        match self {
+            Self::Protein => ProteinExistence::ProteinLevel,
+            Self::Transcript => ProteinExistence::TranscriptLevel,
+            Self::Homology => ProteinExistence::Homology,
+            Self::Predicted => ProteinExistence::Predicted,
+            Self::Uncertain => ProteinExistence::Uncertain,
+        }
+    }
+}
+
 /// Closed 6-state `UniProt` Protein Existence (`PE=1..5`) classification (`0` = unannotated/unknown)
 /// for Section 4 (`core.p1d`) Tier-0 `RoaringBitmap` indexing (`INV-P3-GENE-PE-INDEX`).
 #[repr(u8)]
@@ -870,6 +932,19 @@ impl ProteinExistence {
         Self::Predicted,
         Self::Uncertain,
     ];
+
+    #[inline]
+    #[must_use]
+    pub const fn curated_level(self) -> Option<ProteinExistenceLevel> {
+        match self {
+            Self::Unknown => None,
+            Self::ProteinLevel => Some(ProteinExistenceLevel::Protein),
+            Self::TranscriptLevel => Some(ProteinExistenceLevel::Transcript),
+            Self::Homology => Some(ProteinExistenceLevel::Homology),
+            Self::Predicted => Some(ProteinExistenceLevel::Predicted),
+            Self::Uncertain => Some(ProteinExistenceLevel::Uncertain),
+        }
+    }
 
     #[inline]
     #[must_use]

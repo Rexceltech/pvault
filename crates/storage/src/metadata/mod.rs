@@ -667,20 +667,35 @@ pub const fn canonical_organism_name_for_tax_id(tax_id: TaxId) -> Option<&'stati
     None
 }
 
-/// Decodes a synthetic base-36 `UniProt` mnemonic `TaxId` (`>= 100_000_000`) back into its 1..=5 character
-/// uppercase ASCII mnemonic.
+/// Supplemental common organism aliases and species-level NCBI `TaxId` synonyms paired with
+/// [`CANONICAL_UNIPROT_ORGANISMS`] (`INV-SPECIES-MNEMONIC-UNIFIED-8`).
+pub const SPECIES_COMMON_ALIASES: [(&str, u32); 10] = [
+    ("HSA", 9606),
+    ("MMU", 10090),
+    ("RNO", 10116),
+    ("ZEBRAFISH", 7955),
+    ("FRUITFLY", 7227),
+    ("WORM", 6239),
+    ("SCE", 4932),
+    ("SCE", 559_292),
+    ("YEAST", 4932),
+    ("ECOLI", 562),
+];
+
+/// Decodes a synthetic base-36 `UniProt` mnemonic `TaxId` (`>= 100_000_000`) into caller-owned
+/// stack buffer `buf` with zero heap allocations (`INV-SPECIES-MNEMONIC-UNIFIED-8`).
+#[inline]
 #[must_use]
-pub fn decode_synthetic_mnemonic_tax_id(tax_id: TaxId) -> Option<String> {
+pub fn decode_synthetic_mnemonic_buf(tax_id: TaxId, buf: &mut [u8; 5]) -> Option<&str> {
     let raw = tax_id.get();
     let mut code = raw.checked_sub(SYNTHETIC_MNEMONIC_TAX_ID_BASE)?;
     if code == 0 || code >= 36u32.pow(5) {
         return None;
     }
-    let mut chars = [0u8; 5];
     let mut len = 0usize;
     while code > 0 && len < 5 {
         let rem = (code % 36) as u8;
-        chars[len] = if rem < 10 {
+        buf[len] = if rem < 10 {
             b'0' + rem
         } else {
             b'A' + (rem - 10)
@@ -691,8 +706,109 @@ pub fn decode_synthetic_mnemonic_tax_id(tax_id: TaxId) -> Option<String> {
     if code != 0 {
         return None;
     }
-    chars[..len].reverse();
-    String::from_utf8(chars[..len].to_vec()).ok()
+    buf[..len].reverse();
+    core::str::from_utf8(&buf[..len]).ok()
+}
+
+/// Decodes a synthetic base-36 `UniProt` mnemonic `TaxId` (`>= 100_000_000`) back into its 1..=5 character
+/// uppercase ASCII mnemonic.
+#[must_use]
+pub fn decode_synthetic_mnemonic_tax_id(tax_id: TaxId) -> Option<String> {
+    let mut buf = [0u8; 5];
+    decode_synthetic_mnemonic_buf(tax_id, &mut buf).map(str::to_owned)
+}
+
+/// Formats a `u32` as ASCII decimal into a caller-owned 10-byte stack buffer with zero heap allocations.
+#[inline]
+#[must_use]
+pub fn format_u32_decimal_buf(mut val: u32, buf: &mut [u8; 10]) -> &str {
+    if val == 0 {
+        buf[9] = b'0';
+        return core::str::from_utf8(&buf[9..10]).unwrap_or("0");
+    }
+    let mut idx = 10usize;
+    while val > 0 && idx > 0 {
+        idx -= 1;
+        let digit = (val % 10) as u8;
+        buf[idx] = b'0' + digit;
+        val /= 10;
+    }
+    core::str::from_utf8(&buf[idx..10]).unwrap_or("")
+}
+
+/// Pre-resolves all canonical `UniProt` mnemonic, common alias, and loaded `UniProtReferenceTable`
+/// `TaxId`s matching `matcher` once per query (`O(N_speclist)` worst-case, `O(|terms|)` for exact
+/// lookups; `INV-SPECIES-MNEMONIC-UNIFIED-8`).
+#[must_use]
+pub fn collect_matching_species_alias_tax_ids(
+    exact_terms: Option<&[&str]>,
+    mut matcher: impl FnMut(&str) -> bool,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &(mnemonic, tid, _) in &CANONICAL_UNIPROT_ORGANISMS {
+        if matcher(mnemonic) {
+            out.push(tid);
+        }
+    }
+    for &(alias, tid) in &SPECIES_COMMON_ALIASES {
+        if matcher(alias) {
+            out.push(tid);
+        }
+    }
+    if let Some(ref_table) = uniprot_ref::global_uniprot_reference() {
+        if let Some(terms) = exact_terms {
+            for &term in terms {
+                if let Some(tid) = ref_table.lookup_mnemonic_tax_id(term) {
+                    out.push(tid.get());
+                }
+            }
+        } else {
+            ref_table.collect_matching_mnemonic_tax_ids(&mut matcher, &mut out);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Evaluates whether the taxon at `(rank_idx, tax_id)` matches `matcher` against its unified label
+/// set (`prematched_tax_ids`, indexed organism name, canonical scientific name, stack-decoded
+/// synthetic base-36 mnemonic, and optional stack-formatted decimal `tax_id`) with zero per-taxon
+/// heap allocations (`INV-SPECIES-MNEMONIC-UNIFIED-8`).
+#[inline]
+#[must_use]
+pub fn species_tax_matches_matcher(
+    meta: &MetadataIndex,
+    rank_idx: usize,
+    tax_id: TaxId,
+    prematched_tax_ids: &[u32],
+    match_decimal: bool,
+    mut matcher: impl FnMut(&str) -> bool,
+) -> bool {
+    let raw_tid = tax_id.get();
+    if prematched_tax_ids.binary_search(&raw_tid).is_ok() {
+        return true;
+    }
+    if meta
+        .tax_organism_name_by_rank(rank_idx)
+        .is_some_and(&mut matcher)
+    {
+        return true;
+    }
+    if canonical_organism_name_for_tax_id(tax_id).is_some_and(&mut matcher) {
+        return true;
+    }
+    let mut mn_buf = [0u8; 5];
+    if decode_synthetic_mnemonic_buf(tax_id, &mut mn_buf).is_some_and(&mut matcher) {
+        return true;
+    }
+    if match_decimal {
+        let mut dec_buf = [0u8; 10];
+        if matcher(format_u32_decimal_buf(raw_tid, &mut dec_buf)) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

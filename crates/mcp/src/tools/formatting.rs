@@ -107,6 +107,18 @@ fn insert_structure_chain_optional_fields(
     sort: FilterSortOrder,
 ) {
     use pvault_query::dsl::SelectColumn as Sc;
+    if (matches!(sort, FilterSortOrder::HingeRmsdDesc)
+        || select_requests_column(select, &[Sc::HingeResidues]))
+        && let Some(hr) = chain.hinge_residues
+    {
+        map.insert("hinge_residues".to_owned(), json!(hr));
+    }
+    if (matches!(sort, FilterSortOrder::HingeRmsdDesc)
+        || select_requests_column(select, &[Sc::HingeRmsd]))
+        && let Some(rmsd) = chain.hinge_rmsd
+    {
+        map.insert("hinge_rmsd".to_owned(), json!(rmsd));
+    }
     if (matches!(sort, FilterSortOrder::HelixPctDesc)
         || select_requests_column(select, &[Sc::HelixPct]))
         && let Some(h) = chain.helix_pct

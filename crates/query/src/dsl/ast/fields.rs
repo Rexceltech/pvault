@@ -478,6 +478,95 @@ impl fmt::Display for CanonicalFilterField {
     }
 }
 
+/// Validated exact string literal guaranteed to contain no unclassified `*` or `%` wildcards
+/// (or validated trailing `.*`/`.-` hierarchy wildcards exclusively for `CanonicalFilterField::Ec`),
+/// constructible only through wildcard-classification constructors (`INV-DSL-INSET-CLASSIFY-6`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExactLiteral(String);
+
+impl ExactLiteral {
+    /// Constructs an [`ExactLiteral`] iff `raw` contains neither `*` nor `%`.
+    #[inline]
+    #[must_use]
+    pub fn try_new(raw: String) -> Option<Self> {
+        if raw.contains('*') || raw.contains('%') {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    /// Constructs an [`ExactLiteral`] for `CanonicalFilterField::Ec` iff `raw` contains no `%`
+    /// and any `*` is strictly a valid trailing `.*` / `.-` hierarchy wildcard (e.g. `"2.*.*"`).
+    #[inline]
+    #[must_use]
+    pub fn try_new_ec(raw: String) -> Option<Self> {
+        if raw.contains('%') {
+            return None;
+        }
+        if raw.contains('*') && !is_valid_trailing_ec_wildcard_str(&raw) {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl core::ops::Deref for ExactLiteral {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ExactLiteral {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ExactLiteral {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validates whether `raw` is a trailing EC hierarchy wildcard (e.g. `"2.*.*"`, `"2.4.-"`).
+#[must_use]
+pub fn is_valid_trailing_ec_wildcard_str(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let clean = if trimmed.len() >= 3 && trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"ec") {
+        let rest = trimmed[2..].trim_start();
+        rest.strip_prefix(':')
+            .or_else(|| rest.strip_prefix('='))
+            .unwrap_or(rest)
+            .trim_start()
+    } else {
+        trimmed
+    };
+    let mut cur = clean;
+    let mut stripped = false;
+    while let Some(stem) = cur.strip_suffix(".*").or_else(|| cur.strip_suffix(".-")) {
+        cur = stem;
+        stripped = true;
+    }
+    stripped && !cur.is_empty() && !cur.contains('*') && !cur.contains('%')
+}
+
 /// Strongly-typed string matching predicate for `species`, `family`, `accession`, `gene`, and `description`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StringMatchPredicate {
@@ -501,9 +590,9 @@ pub enum StringMatchPredicate {
         needle: String,
         polarity: PredicatePolarity,
     },
-    /// Case-insensitive discrete set membership (`IN ('HUMAN', 'ECOLI')`).
+    /// Case-insensitive discrete set membership (`IN ('HUMAN', 'ECOLI')`) restricted to validated [`ExactLiteral`]s.
     InSet {
-        values: Vec<String>,
+        values: Vec<ExactLiteral>,
         polarity: PredicatePolarity,
     },
     /// Matches any non-empty value (`= '*'`, `LIKE '%'`), or empty/unannotated value when negated (`!= '*'`, `NOT LIKE '%'`).
@@ -1047,32 +1136,35 @@ pub trait TerminalWindowPredicateP3dExt {
 impl TerminalWindowPredicateP3dExt for TerminalWindowPredicate {
     #[inline]
     fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool {
-        let m = match slice {
+        self.polarity.apply(match slice {
             pvault_storage::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
-                pvault_core::biophysics::eval_terminal_biophysics_packed(
+                let m = pvault_core::biophysics::eval_terminal_biophysics_packed(
                     packed_5bit,
                     usize::from(len),
                     self.terminus,
                     self.window_len,
-                )
+                );
+                self.matches_metrics_positive(m)
             }
             pvault_storage::p3d::P3dResidueSlice::SubChainWindow {
                 packed_5bit,
                 chain_len,
                 start_0based,
                 slice_len,
-            } => pvault_core::biophysics::eval_terminal_biophysics_subwindow(
-                pvault_core::biophysics::PackedSubwindowSlice {
-                    packed_seq: packed_5bit,
-                    chain_len: usize::from(chain_len),
-                    start_0based: usize::from(start_0based),
-                    slice_len: usize::from(slice_len),
-                },
-                self.terminus,
-                self.window_len,
-            ),
-        };
-        self.matches_metrics(m)
+            } => {
+                let m = pvault_core::biophysics::eval_terminal_biophysics_subwindow(
+                    pvault_core::biophysics::PackedSubwindowSlice {
+                        packed_seq: packed_5bit,
+                        chain_len: usize::from(chain_len),
+                        start_0based: usize::from(start_0based),
+                        slice_len: usize::from(slice_len),
+                    },
+                    self.terminus,
+                    self.window_len,
+                );
+                self.matches_metrics_positive(m)
+            }
+        })
     }
 
     #[inline]
@@ -1081,7 +1173,37 @@ impl TerminalWindowPredicateP3dExt for TerminalWindowPredicate {
         slice: pvault_storage::p3d::P3dResidueSlice<'_>,
         termini: pvault_core::types::SequenceTermini,
     ) -> bool {
-        self.terminus.is_intact_in(termini) && self.matches_p3d_residue_slice(slice)
+        let raw_hit = self.terminus.is_intact_in(termini)
+            && match slice {
+                pvault_storage::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
+                    let m = pvault_core::biophysics::eval_terminal_biophysics_packed(
+                        packed_5bit,
+                        usize::from(len),
+                        self.terminus,
+                        self.window_len,
+                    );
+                    self.matches_metrics_positive(m)
+                }
+                pvault_storage::p3d::P3dResidueSlice::SubChainWindow {
+                    packed_5bit,
+                    chain_len,
+                    start_0based,
+                    slice_len,
+                } => {
+                    let m = pvault_core::biophysics::eval_terminal_biophysics_subwindow(
+                        pvault_core::biophysics::PackedSubwindowSlice {
+                            packed_seq: packed_5bit,
+                            chain_len: usize::from(chain_len),
+                            start_0based: usize::from(start_0based),
+                            slice_len: usize::from(slice_len),
+                        },
+                        self.terminus,
+                        self.window_len,
+                    );
+                    self.matches_metrics_positive(m)
+                }
+            };
+        self.polarity.apply(raw_hit)
     }
 }
 

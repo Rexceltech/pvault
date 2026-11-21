@@ -60,8 +60,9 @@ pub use dto::{
 };
 pub use filter::{
     QueryStatementExecOptions, QueryStatementOutcome, QueryStructureChainDto,
-    QueryStructuresReportDto, QueryVaultsReportDto, execute_structures_query_statement,
-    execute_vault_group_query_statement, materialize_structure_chain_dto,
+    QueryStructuresReportDto, QueryVaultsReportDto, StructureChainHydration,
+    execute_structures_query_statement, execute_vault_group_query_statement,
+    materialize_structure_chain_dto, materialize_structure_chain_dto_with_hydration,
     page_request_for_query_statement, select_sorted_p3d_chain_ids,
 };
 pub use pvault_3d::{

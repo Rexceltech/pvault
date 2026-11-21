@@ -8,14 +8,16 @@ use pvault_core::predicates::{CompiledBiophysHybrid, SentinelOverlap};
 use pvault_core::types::{ClusterId, Percentage, SeqId, SeqLenInterval, TaxId};
 
 use super::domains::{
-    DiscreteDomainVal, DiscreteInterval, DomainVerdict, ExactF32Interval, U8Bitset256,
-    check_f32_domain_bounds, interval_to_u16_pred, interval_to_u32_pred, is_positive_interval_pred,
-    map_numeric_to_u32, tighten_interval, trim_interval_exclusions, update_residue_count_bound,
+    DiscreteDomainVal, DiscreteInterval, DomainVerdict, ExactF32Interval, PositiveIntegerBounds,
+    U8Bitset256, check_f32_domain_bounds, interval_to_u16_pred, interval_to_u32_pred,
+    is_positive_interval_pred, map_numeric_to_u32, positive_f32_integer_bounds, tighten_interval,
+    trim_interval_exclusions, update_residue_count_bound,
 };
 use super::{OptimizerConfig, bump_rewrite, optimize_node};
 use crate::dsl::ast::{
-    self, CompOp, ConformationFilter, FieldPredicate, FilterExpr, FusedDescriptionPredicate,
-    NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    self, ConformationFilter, EffectiveF32Interval, FieldPredicate, FilterExpr,
+    FusedDescriptionPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    Structure3dMetric,
 };
 use crate::dsl::eval::fused::plan::bands_and_bounds::{
     is_negated_numeric_pred, p3d_pred_implies_has_3d,
@@ -416,6 +418,13 @@ impl AndConjunctionState {
                     bump_rewrite(rewrites);
                     return false;
                 }
+                if verdict == DomainVerdict::AlwaysTrue
+                    && active_bins.is_always_true()
+                    && hybrid.sentinel_overlap == SentinelOverlap::None
+                {
+                    bump_rewrite(rewrites);
+                    return true;
+                }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::TmHelices(_)
@@ -568,13 +577,7 @@ impl AndConjunctionState {
             && self.longest_idr_iv.hi == u16::MAX
             && self.longest_idr_iv.not_eq.is_empty()
             && self.longest_idr_iv.not_between.is_empty();
-        if matches!(
-            np,
-            NumericPredicate::InSet {
-                polarity: PredicatePolarity::Positive,
-                ..
-            }
-        ) {
+        if np.is_positive() && matches!(np.pred, ast::PositiveNumericPredicate::InSet { .. }) {
             matches_all = false;
         }
         if matches_all {
@@ -602,22 +605,40 @@ impl AndConjunctionState {
                 f32::from(tp.window_len) + 0.801,
             ),
         };
-        if check_f32_domain_bounds(&tp.bounds, dom_min, dom_max) == DomainVerdict::AlwaysFalse {
-            bump_rewrite(rewrites);
-            return false;
-        }
-        match tp.terminus {
-            pvault_core::biophysics::TerminusKind::NTerm => {
-                self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
-                    true,
-                    self.implied_termini.has_intact_c_term(),
-                );
+        let pos_verdict = check_f32_domain_bounds(
+            &NumericPredicate::positive(tp.bounds.clone()),
+            dom_min,
+            dom_max,
+        );
+        match tp.polarity {
+            PredicatePolarity::Positive => {
+                if pos_verdict == DomainVerdict::AlwaysFalse {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                match tp.terminus {
+                    pvault_core::biophysics::TerminusKind::NTerm => {
+                        self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
+                            true,
+                            self.implied_termini.has_intact_c_term(),
+                        );
+                    }
+                    pvault_core::biophysics::TerminusKind::CTerm => {
+                        self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
+                            self.implied_termini.has_intact_n_term(),
+                            true,
+                        );
+                    }
+                }
             }
-            pvault_core::biophysics::TerminusKind::CTerm => {
-                self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
-                    self.implied_termini.has_intact_n_term(),
-                    true,
-                );
+            PredicatePolarity::Negated => {
+                // If the positive inner match is statically impossible, `NOT false` is a tautology
+                // even on truncated fragments; if it is always true on intact termini, truncated
+                // fragments still match `NOT (intact && true) == true`, so keep the predicate.
+                if pos_verdict == DomainVerdict::AlwaysFalse {
+                    bump_rewrite(rewrites);
+                    return true;
+                }
             }
         }
         self.push_unique_pred(pred, rewrites);
@@ -741,56 +762,19 @@ impl AndConjunctionState {
     }
 
     fn absorb_conformations(&mut self, np: &NumericPredicate<f32>) -> DomainVerdict {
-        if let Some((lo, hi)) = np.positive_bounds_f32(1.0, 65535.0) {
-            let lo_int = match np {
-                NumericPredicate::Compare {
-                    op: CompOp::Gt,
-                    val,
-                } if val.is_finite() => (val.floor() + 1.0).max(1.0),
-                NumericPredicate::Compare {
-                    op: CompOp::Ge,
-                    val,
-                } if val.is_finite() => (*val - 1e-5).ceil().max(1.0),
-                NumericPredicate::Compare {
-                    op: CompOp::Eq,
-                    val,
-                } if val.is_finite() => (*val - 1e-4).ceil().max(1.0),
-                NumericPredicate::Between {
-                    min,
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                } if min.is_finite() => (*min - 1e-5).ceil().max(1.0),
-                _ => lo.ceil().max(1.0),
-            };
-            let hi_int = match np {
-                NumericPredicate::Compare {
-                    op: CompOp::Lt,
-                    val,
-                } if val.is_finite() => val.ceil() - 1.0,
-                NumericPredicate::Compare {
-                    op: CompOp::Le,
-                    val,
-                } if val.is_finite() => (*val + 1e-5).floor(),
-                NumericPredicate::Compare {
-                    op: CompOp::Eq,
-                    val,
-                } if val.is_finite() => (*val + 1e-4).floor(),
-                NumericPredicate::Between {
-                    max,
-                    polarity: PredicatePolarity::Positive,
-                    ..
-                } if max.is_finite() => (*max + 1e-5).floor(),
-                _ => hi.floor(),
-            };
-            if lo_int > hi_int || hi_int < 1.0 {
-                DomainVerdict::AlwaysFalse
-            } else {
-                self.max_conformations_allowed = self.max_conformations_allowed.min(hi_int);
-                check_f32_domain_bounds(np, 1.0, 65535.0)
+        match positive_f32_integer_bounds(np, 1, 65535) {
+            PositiveIntegerBounds::NotApplicable => {}
+            PositiveIntegerBounds::Empty => return DomainVerdict::AlwaysFalse,
+            PositiveIntegerBounds::Range(_, hi_u32) => {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "hi_u32 is clamped to 1..=65535, which is exact in f32"
+                )]
+                let hi_f32 = hi_u32 as f32;
+                self.max_conformations_allowed = self.max_conformations_allowed.min(hi_f32);
             }
-        } else {
-            check_f32_domain_bounds(np, 1.0, 65535.0)
         }
+        check_f32_domain_bounds(np, 1.0, 65535.0)
     }
 
     #[inline]
@@ -972,26 +956,22 @@ impl AndConjunctionState {
             pvault_core::biophysics::TerminusKind,
             TerminalMetricKind,
             u8,
-            f32,
-            f32,
+            EffectiveF32Interval,
         )> = Vec::new();
         for item in &self.kept_exprs {
             if let FilterExpr::Pred(FieldPredicate::TerminalBiophysics(tp)) = item
-                && let Some((lo, hi)) = tp.bounds.positive_bounds_f32(-1000.0, 1000.0)
+                && tp.polarity.is_positive()
+                && let Some(iv) = tp.bounds.effective_f32_interval()
             {
-                if lo > hi + 1e-4 {
-                    return true;
-                }
-                if let Some(existing) = term_bounds.iter_mut().find(|(t, m, w, _, _)| {
+                if let Some(existing) = term_bounds.iter_mut().find(|(t, m, w, _)| {
                     *t == tp.terminus && *m == tp.metric && *w == tp.window_len
                 }) {
-                    existing.3 = existing.3.max(lo);
-                    existing.4 = existing.4.min(hi);
-                    if existing.3 > existing.4 + 1e-4 {
+                    let Some(merged) = existing.3.intersect(iv) else {
                         return true;
-                    }
+                    };
+                    existing.3 = merged;
                 } else {
-                    term_bounds.push((tp.terminus, tp.metric, tp.window_len, lo, hi));
+                    term_bounds.push((tp.terminus, tp.metric, tp.window_len, iv));
                 }
             }
         }
@@ -1005,13 +985,13 @@ impl AndConjunctionState {
                 ..
             }) = item
             {
-                for &(terminus, metric, window_len, _lo, hi) in &term_bounds {
+                for &(terminus, metric, window_len, iv) in &term_bounds {
                     for syn in pattern.synthesized_terminal_predicates_for_window(window_len) {
                         if syn.terminus == terminus
                             && syn.metric == metric
-                            && let Some((syn_lo, _)) =
-                                syn.bounds.positive_bounds_f32(-1000.0, 1000.0)
-                            && syn_lo > hi + 1e-4
+                            && syn.polarity.is_positive()
+                            && let Some(syn_iv) = syn.bounds.effective_f32_interval()
+                            && iv.intersect(syn_iv).is_none()
                         {
                             return true;
                         }

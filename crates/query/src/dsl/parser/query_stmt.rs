@@ -17,7 +17,7 @@ pub enum QueryFromTarget {
     Vaults(Vec<String>),
 }
 
-/// Closed 52-variant projectable `SELECT` column ADT (`Option<SelectColumn>` is 1 byte via niche
+/// Closed 54-variant projectable `SELECT` column ADT (`Option<SelectColumn>` is 1 byte via niche
 /// optimization, `INV-QUERY-STMT-GRAMMAR-2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +78,8 @@ pub enum SelectColumn {
     Source = 50,
     License = 51,
     Cofactor = 52,
+    HingeResidues = 53,
+    HingeRmsd = 54,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<SelectColumn>>() == 1);
@@ -139,6 +141,8 @@ impl SelectColumn {
             "source" => Some(Self::Source),
             "license" => Some(Self::License),
             "cofactor" | "cofactors" => Some(Self::Cofactor),
+            "hinge_residues" => Some(Self::HingeResidues),
+            "hinge_rmsd" => Some(Self::HingeRmsd),
             _ => None,
         }
     }
@@ -200,6 +204,8 @@ impl SelectColumn {
             Self::Source => "source",
             Self::License => "license",
             Self::Cofactor => "cofactor",
+            Self::HingeResidues => "hinge_residues",
+            Self::HingeRmsd => "hinge_rmsd",
         }
     }
 
@@ -224,6 +230,8 @@ impl SelectColumn {
                     | Self::Source
                     | Self::License
                     | Self::Cofactor
+                    | Self::HingeResidues
+                    | Self::HingeRmsd
             ),
             QueryFromTarget::Structures => !matches!(
                 self,
@@ -331,6 +339,26 @@ impl QuerySelectSpec {
         match self {
             Self::All => false,
             Self::Columns(cols) => cols.iter().copied().any(SelectColumn::is_sequence),
+        }
+    }
+
+    /// Returns `true` iff `hinge_residues` was explicitly selected (`QuerySelectSpec::All` leaves
+    /// hinge hydration demand-gated to avoid cold `.p3d.pack` reads).
+    #[must_use]
+    pub fn needs_hinge_residues(&self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Columns(cols) => cols.contains(&SelectColumn::HingeResidues),
+        }
+    }
+
+    /// Returns `true` iff `hinge_rmsd` was explicitly selected (`QuerySelectSpec::All` leaves
+    /// cold `.p3d.pack` rANS + `NeRF` hinge reconstruction demand-gated).
+    #[must_use]
+    pub fn needs_hinge_rmsd(&self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Columns(cols) => cols.contains(&SelectColumn::HingeRmsd),
         }
     }
 }

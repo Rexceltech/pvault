@@ -619,12 +619,14 @@ impl<'a> FusedAndPlan<'a> {
                 self.push_longest_idr_predicate(np);
             }
             FieldPredicate::TerminalBiophysics(tp) => {
-                match tp.terminus {
-                    TerminusKind::NTerm => {
-                        self.termini_filter = self.termini_filter.require_n_intact(true);
-                    }
-                    TerminusKind::CTerm => {
-                        self.termini_filter = self.termini_filter.require_c_intact(true);
+                if tp.polarity.is_positive() {
+                    match tp.terminus {
+                        TerminusKind::NTerm => {
+                            self.termini_filter = self.termini_filter.require_n_intact(true);
+                        }
+                        TerminusKind::CTerm => {
+                            self.termini_filter = self.termini_filter.require_c_intact(true);
+                        }
                     }
                 }
                 self.terminal_biophys_preds.push(tp);

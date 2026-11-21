@@ -15,7 +15,7 @@ pub(crate) mod p3d_bridge;
 mod predicates;
 pub(crate) mod sort;
 
-pub(crate) use context::{DslEval, DslVaultEnv};
+pub(crate) use context::{DslEval, DslVaultEnv, EvalContext};
 
 use bytes::Bytes;
 use pvault_core::biophysics::{
@@ -31,10 +31,10 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use super::ast::{
-    CompOp, ConformationFilter, FieldPredicate, FilterExpr, FilterHistogramPolicy,
+    BoundKind, ConformationFilter, FieldPredicate, FilterExpr, FilterHistogramPolicy,
     FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto, MAX_SORT_WINDOW,
-    MetadataFilterReport, MetadataFilterSummaryDto, NumericPredicate, PredicatePolarity,
-    TaxonCountDto,
+    MetadataFilterReport, MetadataFilterSummaryDto, NumericPredicate, PositiveCompOp,
+    PositiveNumericPredicate, PredicatePolarity, TaxonCountDto,
 };
 use super::optimizer::{OptimizerConfig, optimize_filter_expr_with_config};
 use crate::p3d_join::P3dJoinIndex;
@@ -278,43 +278,38 @@ fn expr_needs_ast_optimizer(expr: &FilterExpr) -> bool {
 }
 
 fn tighten_u16_bounds(pred: &NumericPredicate<u16>, lo: &mut u16, hi: &mut u16) {
-    match pred {
-        NumericPredicate::Compare { op, val } => match op {
-            CompOp::Eq => {
+    if pred.is_negated() {
+        return;
+    }
+    match &pred.pred {
+        PositiveNumericPredicate::Compare { op, val } => match op {
+            PositiveCompOp::Eq => {
                 *lo = (*lo).max(*val);
                 *hi = (*hi).min(*val);
             }
-            CompOp::Gt => *lo = (*lo).max(val.saturating_add(1)),
-            CompOp::Ge => *lo = (*lo).max(*val),
-            CompOp::Lt => *hi = (*hi).min(val.saturating_sub(1)),
-            CompOp::Le => *hi = (*hi).min(*val),
-            CompOp::Ne => {}
+            PositiveCompOp::Gt => *lo = (*lo).max(val.saturating_add(1)),
+            PositiveCompOp::Ge => *lo = (*lo).max(*val),
+            PositiveCompOp::Lt => *hi = (*hi).min(val.saturating_sub(1)),
+            PositiveCompOp::Le => *hi = (*hi).min(*val),
         },
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Positive,
-        } => {
-            *lo = (*lo).max(*min);
-            *hi = (*hi).min(*max);
+        PositiveNumericPredicate::Interval { lo: lo_b, hi: hi_b } => {
+            let eff_lo = match lo_b.kind {
+                BoundKind::Included => lo_b.value,
+                BoundKind::Excluded => lo_b.value.saturating_add(1),
+            };
+            let eff_hi = match hi_b.kind {
+                BoundKind::Included => hi_b.value,
+                BoundKind::Excluded => hi_b.value.saturating_sub(1),
+            };
+            *lo = (*lo).max(eff_lo);
+            *hi = (*hi).min(eff_hi);
         }
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Positive,
-        } => {
+        PositiveNumericPredicate::InSet { values } => {
             if let (Some(&min_v), Some(&max_v)) = (values.iter().min(), values.iter().max()) {
                 *lo = (*lo).max(min_v);
                 *hi = (*hi).min(max_v);
             }
         }
-        NumericPredicate::Between {
-            polarity: PredicatePolarity::Negated,
-            ..
-        }
-        | NumericPredicate::InSet {
-            polarity: PredicatePolarity::Negated,
-            ..
-        } => {}
     }
 }
 
@@ -340,19 +335,18 @@ fn collect_conjunctive_len_preds(
             metric: BiophysicsMetric::MolecularWeightDa,
             pred,
         }) => {
-            let mw_range = match pred {
-                NumericPredicate::Compare { op, val } => match op {
-                    CompOp::Eq => Some((*val, *val)),
-                    CompOp::Gt | CompOp::Ge => Some((*val, f32::INFINITY)),
-                    CompOp::Lt | CompOp::Le => Some((0.0, *val)),
-                    CompOp::Ne => None,
-                },
-                NumericPredicate::Between {
-                    min,
-                    max,
-                    polarity: PredicatePolarity::Positive,
-                } => Some((*min, *max)),
-                _ => None,
+            let mw_range = if pred.is_positive() {
+                match &pred.pred {
+                    PositiveNumericPredicate::Compare { op, val } => match op {
+                        PositiveCompOp::Eq => Some((*val, *val)),
+                        PositiveCompOp::Gt | PositiveCompOp::Ge => Some((*val, f32::INFINITY)),
+                        PositiveCompOp::Lt | PositiveCompOp::Le => Some((0.0, *val)),
+                    },
+                    PositiveNumericPredicate::Interval { lo, hi } => Some((lo.value, hi.value)),
+                    PositiveNumericPredicate::InSet { .. } => None,
+                }
+            } else {
+                None
             };
             if let Some((min_mw, max_mw)) = mw_range {
                 let (mw_lo, mw_hi) = inferred_len_bounds_for_mw(min_mw, max_mw);
@@ -541,7 +535,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             expr,
             OptimizerConfig::for_vault(
                 self.reader().has_curated_signal_peptide(),
-                self.float_precision,
+                self.float_precision(),
             ),
         );
         if plan.short_circuited_empty {
@@ -974,7 +968,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             expr,
             OptimizerConfig::for_vault(
                 eval.reader().has_curated_signal_peptide(),
-                eval.float_precision,
+                eval.float_precision(),
             ),
         )
         .expr;
@@ -1024,7 +1018,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             expr,
             OptimizerConfig::for_vault(
                 eval.reader().has_curated_signal_peptide(),
-                eval.float_precision,
+                eval.float_precision(),
             ),
         )
         .expr;
@@ -1105,7 +1099,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             .iter()
             .map(|b| {
                 let bounds =
-                    sort::SortDomainBounds::for_expr(Some(b), col_id, self.float_precision);
+                    sort::SortDomainBounds::for_expr(Some(b), col_id, self.float_precision());
                 OrTopKBranch {
                     min_rank: sort::min_possible_unified_rank(col_id, dir, bounds),
                     sort_key: (b.max_cost_tier(), b.contains_prosite_motif(), 0),
@@ -2427,6 +2421,30 @@ fn est_biophys_1d_permille(
     cp.est_survival_permille(Some(stats))
 }
 
+fn is_pos_numeric_eq<T>(np: &NumericPredicate<T>) -> bool {
+    matches!(
+        np,
+        NumericPredicate {
+            pred: PositiveNumericPredicate::Compare {
+                op: PositiveCompOp::Eq,
+                ..
+            },
+            polarity: PredicatePolarity::Positive,
+        }
+    )
+}
+
+fn est_tier0_direct_fallback_permille(pred: &FieldPredicate) -> u16 {
+    match pred {
+        FieldPredicate::SeqId(np) if is_pos_numeric_eq(np) => 1,
+        FieldPredicate::Accession(super::ast::StringMatchPredicate::Exact { .. }) => 1,
+        FieldPredicate::ClusterId(np) if is_pos_numeric_eq(np) => 10,
+        FieldPredicate::FamilyId(np) if is_pos_numeric_eq(np) => 10,
+        FieldPredicate::TaxId(np) if is_pos_numeric_eq(np) => 10,
+        _ => 500,
+    }
+}
+
 fn est_leaf_predicate_permille(
     expr: &FilterExpr,
     pred: &FieldPredicate,
@@ -2438,14 +2456,7 @@ fn est_leaf_predicate_permille(
                 .estimate_tier0_cardinality(expr)
                 .to_survival_permille(adv.universe_seqs);
         }
-        return match pred {
-            FieldPredicate::SeqId(NumericPredicate::Compare { op: CompOp::Eq, .. })
-            | FieldPredicate::Accession(super::ast::StringMatchPredicate::Exact { .. }) => 1,
-            FieldPredicate::ClusterId(NumericPredicate::Compare { op: CompOp::Eq, .. })
-            | FieldPredicate::FamilyId(NumericPredicate::Compare { op: CompOp::Eq, .. })
-            | FieldPredicate::TaxId(NumericPredicate::Compare { op: CompOp::Eq, .. }) => 10,
-            _ => 500,
-        };
+        return est_tier0_direct_fallback_permille(pred);
     }
 
     match pred {

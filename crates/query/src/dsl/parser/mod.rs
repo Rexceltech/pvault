@@ -478,7 +478,7 @@ impl<'a> Parser<'a> {
         wrap: W,
     ) -> anyhow::Result<FilterExpr>
     where
-        W: FnOnce(super::ast::StringMatchPredicate) -> FieldPredicate,
+        W: Fn(super::ast::StringMatchPredicate) -> FieldPredicate,
     {
         self.parse_string_predicate_expr(field, field_raw, default_contains, wrap)
     }

@@ -17,8 +17,9 @@ pub use pvault_3d::{
     ResidueAtomAnchor,
 };
 pub use pvault_core::predicates::{
-    CompOp, ConformationFilter, DiscreteBounds, NumericPredicate, PredicatePolarity,
-    TerminalWindowPredicate,
+    BoundKind, CompOp, ConformationFilter, DiscreteBounds, EffectiveF32Interval, F32_INCLUSIVE_EPS,
+    NumericPredicate, Polarized, PositiveCompOp, PositiveNumericPredicate, PredicatePolarity,
+    RangeBound, TerminalWindowPredicate,
 };
 
 pub use dto::{
@@ -30,8 +31,8 @@ pub use dto::{
 pub use expr::FilterExpr;
 pub use fields::{
     ArchPattern, ArchStep, ArchTarget, CanonicalFilterField, DEFAULT_ARCH_MIN_LINKER_GAP,
-    EvalCostTier, FieldPredicate, FusedDescriptionPredicate, MAX_ARCH_STEPS, PredEvalRoute,
-    StringMatchPredicate, Structure3dMetric, TerminalWindowPredicateP3dExt,
+    EvalCostTier, ExactLiteral, FieldPredicate, FusedDescriptionPredicate, MAX_ARCH_STEPS,
+    PredEvalRoute, StringMatchPredicate, Structure3dMetric, TerminalWindowPredicateP3dExt,
 };
 pub use sort::{FilterClusterSortOrder, FilterSortChain, FilterSortOrder, MAX_SORT_CHAIN_KEYS};
 

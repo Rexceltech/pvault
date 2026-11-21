@@ -14,8 +14,9 @@ use pvault_storage::metadata::{
 use roaring::{MultiOps, RoaringBitmap};
 
 use crate::dsl::ast::{
-    ArchPattern, ArchTarget, CompOp, DEFAULT_ARCH_MIN_LINKER_GAP, FieldPredicate,
-    FusedDescriptionPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    ArchPattern, ArchTarget, BoundKind, DEFAULT_ARCH_MIN_LINKER_GAP, FieldPredicate,
+    FusedDescriptionPredicate, NumericPredicate, PositiveCompOp, PositiveNumericPredicate,
+    PredicatePolarity, StringMatchPredicate,
 };
 use crate::dsl::eval::context::{DslEval, DslVaultEnv};
 use pvault_storage::backend::VaultStorage;
@@ -60,7 +61,6 @@ struct ArchAlignmentCtx<'a> {
     gap_states: usize,
     stride: usize,
     memo: &'a mut [Option<bool>],
-    matched_mask: &'a mut [bool],
 }
 
 impl ArchAlignmentCtx<'_> {
@@ -92,69 +92,73 @@ impl ArchAlignmentCtx<'_> {
         let prev_end = prev_step
             .filter(|_| dom_idx > 0)
             .map(|p| (p, self.domains[dom_idx - 1].env_end));
-        let mut any_matched = false;
+        let mut matched = false;
 
         if step.min_rep == 0 && self.match_from(step_idx + 1, dom_idx, prev_step) {
-            any_matched = true;
+            matched = true;
         }
 
-        for r in 1..=step.max_rep {
-            let cur_idx = dom_idx + (r as usize) - 1;
-            let Some(&dom_entry) = self.domains.get(cur_idx) else {
-                break;
-            };
-            let target_matches = match &step.target {
-                CompiledArchTarget::Wildcard => true,
-                CompiledArchTarget::Families {
-                    family_ids,
-                    seq_bitmap,
-                } => {
-                    dom_entry
-                        .fam_id
-                        .is_some_and(|f| family_ids.contains(&f.get()))
-                        || seq_bitmap.contains(dom_entry.raw_sid)
-                        || dom_entry
-                            .locus_id
-                            .zip(self.dom_opt)
-                            .is_some_and(|(lid, dom)| {
-                                dom.locus_seq_ids(lid)
-                                    .iter()
-                                    .any(|&sid| seq_bitmap.contains(sid))
-                            })
+        if !matched {
+            for r in 1..=step.max_rep {
+                let cur_idx = dom_idx + (r as usize) - 1;
+                let Some(&dom_entry) = self.domains.get(cur_idx) else {
+                    break;
+                };
+                let target_matches = match &step.target {
+                    CompiledArchTarget::Wildcard => true,
+                    CompiledArchTarget::Families {
+                        family_ids,
+                        seq_bitmap,
+                    } => {
+                        dom_entry
+                            .fam_id
+                            .is_some_and(|f| family_ids.contains(&f.get()))
+                            || seq_bitmap.contains(dom_entry.raw_sid)
+                            || dom_entry
+                                .locus_id
+                                .zip(self.dom_opt)
+                                .is_some_and(|(lid, dom)| {
+                                    dom.locus_seq_ids(lid)
+                                        .iter()
+                                        .any(|&sid| seq_bitmap.contains(sid))
+                                })
+                    }
+                };
+                if !target_matches {
+                    break;
                 }
-            };
-            if !target_matches {
-                break;
-            }
-            if r == 1 {
-                if let Some((p_step, p_end)) = prev_end {
-                    let (eff_min_gap, eff_max_gap) = self.effective_linker_gap(p_step, step_idx);
-                    let gap = i32::from(dom_entry.env_start) - i32::from(p_end);
-                    if gap < eff_min_gap || gap > eff_max_gap {
+                if r == 1 {
+                    if let Some((p_step, p_end)) = prev_end {
+                        let (eff_min_gap, eff_max_gap) =
+                            self.effective_linker_gap(p_step, step_idx);
+                        let gap = i32::from(dom_entry.env_start) - i32::from(p_end);
+                        if gap < eff_min_gap || gap > eff_max_gap {
+                            break;
+                        }
+                    }
+                } else {
+                    let prev_r_end = self.domains[cur_idx - 1].env_end;
+                    let gap = i32::from(dom_entry.env_start) - i32::from(prev_r_end);
+                    if gap < DEFAULT_ARCH_MIN_LINKER_GAP {
                         break;
                     }
                 }
-            } else {
-                let prev_r_end = self.domains[cur_idx - 1].env_end;
-                let gap = i32::from(dom_entry.env_start) - i32::from(prev_r_end);
-                if gap < DEFAULT_ARCH_MIN_LINKER_GAP {
+
+                if r >= step.min_rep && self.match_from(step_idx + 1, cur_idx + 1, Some(step_idx)) {
+                    matched = true;
                     break;
                 }
             }
-
-            if r >= step.min_rep && self.match_from(step_idx + 1, cur_idx + 1, Some(step_idx)) {
-                for flag in &mut self.matched_mask[dom_idx..=cur_idx] {
-                    *flag = true;
-                }
-                any_matched = true;
-            }
         }
 
-        self.memo[memo_idx] = Some(any_matched);
-        any_matched
+        self.memo[memo_idx] = Some(matched);
+        matched
     }
 }
 
+/// Evaluates `arch` as a protein-scoped predicate (`INV-ARCH-PROTEIN-SCOPED-7`): whenever the
+/// parent protein matches `steps`, emits ALL active domain-slice rows of that protein (respecting
+/// `umask`), guaranteeing `eval(arch = A~B~C) ⊆ eval(arch = A~B)` and `eval(arch = A~B) & eval(arch = B~C)`.
 fn collect_matched_protein_domains(
     domains: &[ProteinDomainSliceEntry],
     steps: &[CompiledArchStep],
@@ -166,7 +170,6 @@ fn collect_matched_protein_domains(
     if domains.len() < min_total_domains {
         return;
     }
-    let mut matched_mask = vec![false; domains.len()];
     let gap_states = steps.len() + 1;
     let stride = (domains.len() + 1) * gap_states;
     let mut memo = vec![None; steps.len() * stride];
@@ -180,28 +183,25 @@ fn collect_matched_protein_domains(
             gap_states,
             stride,
             memo: &mut memo,
-            matched_mask: &mut matched_mask,
         };
         for start_idx in 0..=max_start {
             if ctx.match_from(0, start_idx, None) {
                 protein_matched = true;
+                break;
             }
         }
     }
     if !protein_matched {
         return;
     }
-    for (entry, &kept) in domains.iter().zip(&matched_mask) {
-        if !kept {
-            continue;
-        }
+    for entry in domains {
         if let (Some(lid), Some(dom)) = (entry.locus_id, dom_opt) {
             for &raw_sid in dom.locus_seq_ids(lid) {
                 if umask.is_none_or(|u| u.contains(raw_sid)) {
                     out_seq_ids.push(raw_sid);
                 }
             }
-        } else {
+        } else if umask.is_none_or(|u| u.contains(entry.raw_sid)) {
             out_seq_ids.push(entry.raw_sid);
         }
     }
@@ -352,10 +352,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 seq_bitmap |= bm.as_ref();
             } else {
                 seq_bitmap |= self.eval_family_id_predicate(
-                    &NumericPredicate::Compare {
-                        op: CompOp::Eq,
-                        val: fid.get(),
-                    },
+                    &NumericPredicate::compare(crate::dsl::ast::CompOp::Eq, fid.get()),
                     None,
                 );
             }
@@ -384,10 +381,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 {
                     family_ids.push(fid_u32);
                     seq_bitmap |= self.eval_family_id_predicate(
-                        &NumericPredicate::Compare {
-                            op: CompOp::Eq,
-                            val: fid_u32,
-                        },
+                        &NumericPredicate::compare(crate::dsl::ast::CompOp::Eq, fid_u32),
                         None,
                     );
                 }
@@ -411,7 +405,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let reader = self.reader();
         let meta = reader.metadata();
         let dom_opt = reader.domain_sidecar();
-        if dom_opt.is_none() && meta.family_count() == 0 && meta.num_seqs() > 100_000 {
+        if dom_opt.is_none() && meta.family_count() == 0 {
             anyhow::bail!(
                 "Cannot evaluate domain architecture filter '{}' on this vault ({} sequences): no companion .pdom domain sidecar or Pfam family index is present.",
                 pat.raw,
@@ -759,18 +753,13 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
         let meta = self.reader().metadata();
-        let (pos_np, is_negated) = np.split_negation();
-        let polarity = if is_negated {
-            PredicatePolarity::Negated
-        } else {
-            PredicatePolarity::Positive
-        };
+        let (pos_pred, polarity) = np.split_negation();
         if let Some(c) = candidates
             && c.len() <= ROARING_VIEW_PROBE_MAX_CANDIDATES
         {
             let views: Vec<_> = ProteinExistence::ALL
                 .into_iter()
-                .filter(|pe| pos_np.matches_ord(pe.as_u8()))
+                .filter(|pe| pos_pred.matches_ord(pe.as_u8()))
                 .filter_map(|pe| meta.pe_bitmap_view(pe))
                 .collect();
             return match polarity {
@@ -780,7 +769,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         }
         let pos_bm = ProteinExistence::ALL
             .into_iter()
-            .filter(|pe| pos_np.matches_ord(pe.as_u8()))
+            .filter(|pe| pos_pred.matches_ord(pe.as_u8()))
             .map(|pe| meta.bitmap_for_pe(pe))
             .symmetric_difference();
         self.apply_polarity_bitmap(candidates, pos_bm, polarity)
@@ -1047,37 +1036,37 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         np: &NumericPredicate<TaxId>,
         candidates: &RoaringBitmap,
     ) -> Option<RoaringBitmap> {
-        match np {
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
-                val,
-            } => Some(
+        match (&np.pred, np.polarity) {
+            (
+                PositiveNumericPredicate::Compare {
+                    op: PositiveCompOp::Eq,
+                    val,
+                },
+                PredicatePolarity::Positive,
+            ) => Some(
                 meta.tax_bitmap_view(*val)
                     .map_or_else(RoaringBitmap::new, |v| {
                         filter_bitmap_by_view(candidates, &v)
                     }),
             ),
-            NumericPredicate::Compare {
-                op: CompOp::Ne,
-                val,
-            } => Some(meta.tax_bitmap_view(*val).map_or_else(
+            (
+                PositiveNumericPredicate::Compare {
+                    op: PositiveCompOp::Eq,
+                    val,
+                },
+                PredicatePolarity::Negated,
+            ) => Some(meta.tax_bitmap_view(*val).map_or_else(
                 || candidates.clone(),
                 |v| filter_bitmap_excluding_view(candidates, &v),
             )),
-            NumericPredicate::InSet {
-                values,
-                polarity: PredicatePolarity::Positive,
-            } => {
+            (PositiveNumericPredicate::InSet { values }, PredicatePolarity::Positive) => {
                 let views: Vec<_> = values
                     .iter()
                     .filter_map(|&tid| meta.tax_bitmap_view(tid))
                     .collect();
                 Some(filter_bitmap_by_any_view(candidates, &views))
             }
-            NumericPredicate::InSet {
-                values,
-                polarity: PredicatePolarity::Negated,
-            } => {
+            (PositiveNumericPredicate::InSet { values }, PredicatePolarity::Negated) => {
                 let views: Vec<_> = values
                     .iter()
                     .filter_map(|&tid| meta.tax_bitmap_view(tid))
@@ -1091,7 +1080,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     fn scan_tax_id_ranks_matching(
         meta: &pvault_storage::metadata::index::MetadataIndex,
         kr: Option<RoaringKeyRange>,
-        np: &NumericPredicate<TaxId>,
+        np: &PositiveNumericPredicate<TaxId>,
     ) -> RoaringBitmap {
         (0..meta.tax_count())
             .filter(|&idx| {
@@ -1116,11 +1105,14 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         {
             return filtered;
         }
-        let tax_bm = match np {
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
-                val,
-            } => {
+        let tax_bm = match (&np.pred, np.polarity) {
+            (
+                PositiveNumericPredicate::Compare {
+                    op: PositiveCompOp::Eq,
+                    val,
+                },
+                PredicatePolarity::Positive,
+            ) => {
                 let Some(bm) = meta.bitmap_for_tax_arc(*val) else {
                     return RoaringBitmap::new();
                 };
@@ -1129,10 +1121,13 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     None => std::sync::Arc::unwrap_or_clone(bm),
                 };
             }
-            NumericPredicate::Compare {
-                op: CompOp::Ne,
-                val,
-            } => {
+            (
+                PositiveNumericPredicate::Compare {
+                    op: PositiveCompOp::Eq,
+                    val,
+                },
+                PredicatePolarity::Negated,
+            ) => {
                 let mut base = candidates
                     .cloned()
                     .unwrap_or_else(|| self.full_universe_bitmap());
@@ -1141,10 +1136,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 }
                 return base;
             }
-            NumericPredicate::InSet {
-                values,
-                polarity: PredicatePolarity::Positive,
-            } => {
+            (PositiveNumericPredicate::InSet { values }, PredicatePolarity::Positive) => {
                 let mut tids = values.clone();
                 tids.sort_unstable();
                 tids.dedup();
@@ -1156,10 +1148,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     .map(std::sync::Arc::as_ref)
                     .symmetric_difference()
             }
-            NumericPredicate::InSet {
-                values,
-                polarity: PredicatePolarity::Negated,
-            } => {
+            (PositiveNumericPredicate::InSet { values }, PredicatePolarity::Negated) => {
                 let mut base = candidates
                     .cloned()
                     .unwrap_or_else(|| self.full_universe_bitmap());
@@ -1170,23 +1159,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 }
                 return base;
             }
-            NumericPredicate::Between {
-                min,
-                max,
-                polarity: PredicatePolarity::Negated,
-            } => {
-                let pos_between = NumericPredicate::Between {
-                    min: *min,
-                    max: *max,
-                    polarity: PredicatePolarity::Positive,
-                };
+            (pos_pred, polarity) => {
                 let kr = candidates.and_then(RoaringKeyRange::from_bitmap);
-                let pos_bm = Self::scan_tax_id_ranks_matching(meta, kr, &pos_between);
-                return self.apply_polarity_bitmap(candidates, pos_bm, PredicatePolarity::Negated);
-            }
-            _ => {
-                let kr = candidates.and_then(RoaringKeyRange::from_bitmap);
-                Self::scan_tax_id_ranks_matching(meta, kr, np)
+                let pos_bm = Self::scan_tax_id_ranks_matching(meta, kr, pos_pred);
+                return self.apply_polarity_bitmap(candidates, pos_bm, polarity);
             }
         };
         match candidates {
@@ -1196,59 +1172,6 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     }
 
     const MAX_SUFFIX_POSTVERIFY_HITS: u64 = 65_536;
-
-    fn species_exact_mnemonic_tax_ids(raw_pattern: &str) -> (Option<u32>, Option<u32>) {
-        let trimmed = raw_pattern.trim();
-        if trimmed.is_empty() {
-            return (None, None);
-        }
-        let q_lower = trimmed.to_ascii_lowercase();
-        let mnemonic_tax: Option<u32> = match q_lower.as_str() {
-            "human" | "hsa" => Some(9606),
-            "mouse" | "mmu" => Some(10090),
-            "rat" | "rno" => Some(10116),
-            "danre" | "zebrafish" => Some(7955),
-            "drome" | "fruitfly" => Some(7227),
-            "caeel" | "worm" => Some(6239),
-            "arath" => Some(3702),
-            "yeast" | "sce" => Some(4932),
-            "ecoli" => Some(562),
-            "bacsu" => Some(224_308),
-            _ => trimmed.parse::<u32>().ok(),
-        };
-        let synthetic_tax =
-            pvault_storage::metadata::extract_uniprot_mnemonic_tax_id(&format!("X_{trimmed}"))
-                .map(TaxId::get);
-        (mnemonic_tax, synthetic_tax)
-    }
-
-    fn species_tax_matches_exact(
-        meta: &pvault_storage::metadata::index::MetadataIndex,
-        rank_idx: usize,
-        tax_id: TaxId,
-        pattern: &str,
-        mnemonic_tax: Option<u32>,
-        synthetic_tax: Option<u32>,
-    ) -> bool {
-        let raw_tid = tax_id.get();
-        let matches_mnemonic = mnemonic_tax == Some(raw_tid)
-            || (mnemonic_tax == Some(562) && raw_tid == 83333)
-            || (mnemonic_tax == Some(4932) && raw_tid == 559_292)
-            || synthetic_tax == Some(raw_tid);
-        if matches_mnemonic {
-            return true;
-        }
-        let trimmed = pattern.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        meta.tax_organism_name_by_rank(rank_idx)
-            .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
-            || pvault_storage::metadata::canonical_organism_name_for_tax_id(tax_id)
-                .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
-            || pvault_storage::metadata::decode_synthetic_mnemonic_tax_id(tax_id)
-                .is_some_and(|m| m.eq_ignore_ascii_case(trimmed))
-    }
 
     fn scan_species_by_rank(
         meta: &pvault_storage::metadata::index::MetadataIndex,
@@ -1273,6 +1196,31 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         bitmaps.into_iter().union()
     }
 
+    fn scan_species_with_matcher(
+        meta: &pvault_storage::metadata::index::MetadataIndex,
+        kr: Option<RoaringKeyRange>,
+        exact_terms: Option<&[&str]>,
+        match_decimal: bool,
+        mut matcher: impl FnMut(&str) -> bool,
+    ) -> RoaringBitmap {
+        let prematched = pvault_storage::metadata::collect_matching_species_alias_tax_ids(
+            exact_terms,
+            &mut matcher,
+        );
+        Self::scan_species_by_rank(meta, kr, |rank_idx, tax_id| {
+            pvault_storage::metadata::species_tax_matches_matcher(
+                meta,
+                rank_idx,
+                tax_id,
+                &prematched,
+                match_decimal,
+                &mut matcher,
+            )
+        })
+    }
+
+    /// Evaluates `species` predicates across `Exact`, `InSet`, `Prefix`, `Suffix`, `Contains`, and
+    /// `AnyNonEmpty` using one unified mnemonic + organism-name matcher (`INV-SPECIES-MNEMONIC-UNIFIED-8`).
     fn eval_species_predicate(
         &self,
         sp: &StringMatchPredicate,
@@ -1280,65 +1228,74 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     ) -> RoaringBitmap {
         let meta = self.reader().metadata();
         let kr = candidates.and_then(RoaringKeyRange::from_bitmap);
-        let (pos_bm, polarity) = match sp {
-            StringMatchPredicate::Contains { needle, polarity } => {
-                (meta.filter_by_species(needle), *polarity)
+        let (pos_sp, is_negated) = sp.split_negation();
+        let polarity = if is_negated {
+            PredicatePolarity::Negated
+        } else {
+            PredicatePolarity::Positive
+        };
+        let pos_bm = match &pos_sp {
+            StringMatchPredicate::AnyNonEmpty { .. } => {
+                Self::scan_species_by_rank(meta, kr, |_, _| true)
             }
-            StringMatchPredicate::Exact { pattern, polarity } => {
-                let (mn, syn) = Self::species_exact_mnemonic_tax_ids(pattern);
-                let bm = Self::scan_species_by_rank(meta, kr, |rank_idx, tax_id| {
-                    Self::species_tax_matches_exact(meta, rank_idx, tax_id, pattern, mn, syn)
-                });
-                (bm, *polarity)
+            StringMatchPredicate::Exact { pattern, .. } => {
+                let trimmed = pattern.trim();
+                if trimmed.is_empty() {
+                    RoaringBitmap::new()
+                } else {
+                    Self::scan_species_with_matcher(
+                        meta,
+                        kr,
+                        Some(&[trimmed]),
+                        trimmed.bytes().all(|b| b.is_ascii_digit()),
+                        |cand| cand.eq_ignore_ascii_case(trimmed),
+                    )
+                }
             }
-            StringMatchPredicate::InSet { values, polarity } => {
-                let specs: Vec<(&str, Option<u32>, Option<u32>)> = values
+            StringMatchPredicate::InSet { values, .. } => {
+                let terms: Vec<&str> = values
                     .iter()
-                    .map(|v| {
-                        let (mn, syn) = Self::species_exact_mnemonic_tax_ids(v);
-                        (v.as_str(), mn, syn)
-                    })
+                    .map(|v| v.as_str().trim())
+                    .filter(|s| !s.is_empty())
                     .collect();
-                let bm = Self::scan_species_by_rank(meta, kr, |rank_idx, tax_id| {
-                    specs.iter().any(|&(pat, mn, syn)| {
-                        Self::species_tax_matches_exact(meta, rank_idx, tax_id, pat, mn, syn)
+                if terms.is_empty() {
+                    RoaringBitmap::new()
+                } else {
+                    let match_decimal = terms.iter().any(|t| t.bytes().all(|b| b.is_ascii_digit()));
+                    Self::scan_species_with_matcher(meta, kr, Some(&terms), match_decimal, |cand| {
+                        terms.iter().any(|t| cand.eq_ignore_ascii_case(t))
                     })
-                });
-                (bm, *polarity)
+                }
             }
-            StringMatchPredicate::Prefix { prefix, polarity } => {
-                let pos_sp = StringMatchPredicate::Prefix {
-                    prefix: prefix.clone(),
-                    polarity: PredicatePolarity::Positive,
-                };
-                let bm = Self::scan_species_by_rank(meta, kr, |rank_idx, tax_id| {
-                    meta.tax_organism_name_by_rank(rank_idx)
-                        .is_some_and(|n| pos_sp.matches_str(n))
-                        || pvault_storage::metadata::canonical_organism_name_for_tax_id(tax_id)
-                            .is_some_and(|n| pos_sp.matches_str(n))
-                        || pvault_storage::metadata::decode_synthetic_mnemonic_tax_id(tax_id)
-                            .is_some_and(|m| pos_sp.matches_str(&m))
-                });
-                (bm, *polarity)
-            }
-            StringMatchPredicate::Suffix { suffix, polarity } => {
-                let pos_sp = StringMatchPredicate::Suffix {
-                    suffix: suffix.clone(),
-                    polarity: PredicatePolarity::Positive,
-                };
-                let bm = Self::scan_species_by_rank(meta, kr, |rank_idx, tax_id| {
-                    meta.tax_organism_name_by_rank(rank_idx)
-                        .is_some_and(|n| pos_sp.matches_str(n))
-                        || pvault_storage::metadata::canonical_organism_name_for_tax_id(tax_id)
-                            .is_some_and(|n| pos_sp.matches_str(n))
-                        || pvault_storage::metadata::decode_synthetic_mnemonic_tax_id(tax_id)
-                            .is_some_and(|m| pos_sp.matches_str(&m))
-                });
-                (bm, *polarity)
-            }
-            StringMatchPredicate::AnyNonEmpty { polarity } => {
-                let bm = Self::scan_species_by_rank(meta, kr, |_, _| true);
-                (bm, *polarity)
+            StringMatchPredicate::Prefix { prefix: raw, .. }
+            | StringMatchPredicate::Suffix { suffix: raw, .. }
+            | StringMatchPredicate::Contains { needle: raw, .. } => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Self::scan_species_by_rank(meta, kr, |_, _| true)
+                } else {
+                    let norm_sp = match &pos_sp {
+                        StringMatchPredicate::Prefix { .. } => StringMatchPredicate::Prefix {
+                            prefix: trimmed.to_owned(),
+                            polarity: PredicatePolarity::Positive,
+                        },
+                        StringMatchPredicate::Suffix { .. } => StringMatchPredicate::Suffix {
+                            suffix: trimmed.to_owned(),
+                            polarity: PredicatePolarity::Positive,
+                        },
+                        _ => StringMatchPredicate::Contains {
+                            needle: trimmed.to_owned(),
+                            polarity: PredicatePolarity::Positive,
+                        },
+                    };
+                    Self::scan_species_with_matcher(
+                        meta,
+                        kr,
+                        None,
+                        trimmed.bytes().all(|b| b.is_ascii_digit()),
+                        |cand| norm_sp.matches_str(cand),
+                    )
+                }
             }
         };
         self.apply_polarity_bitmap(candidates, pos_bm, polarity)
@@ -1359,11 +1316,14 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         );
         let total_fams =
             u32::try_from(meta.family_count().max(view.num_clusters())).unwrap_or(u32::MAX);
-        match np {
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
-                val,
-            } => {
+        match (&np.pred, np.polarity) {
+            (
+                PositiveNumericPredicate::Compare {
+                    op: PositiveCompOp::Eq,
+                    val,
+                },
+                PredicatePolarity::Positive,
+            ) => {
                 if is_identity_cluster_family {
                     let Some(cid) = ClusterId::new(*val) else {
                         return RoaringBitmap::new();
@@ -1396,10 +1356,13 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     None => std::sync::Arc::unwrap_or_clone(bm),
                 }
             }
-            NumericPredicate::Compare {
-                op: CompOp::Ne,
-                val,
-            } => {
+            (
+                PositiveNumericPredicate::Compare {
+                    op: PositiveCompOp::Eq,
+                    val,
+                },
+                PredicatePolarity::Negated,
+            ) => {
                 let mut base = candidates
                     .cloned()
                     .unwrap_or_else(|| self.full_universe_bitmap());
@@ -1437,8 +1400,8 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             return RoaringBitmap::new();
         }
         let reader = self.reader();
-        match np {
-            NumericPredicate::InSet { values, polarity } => {
+        match &np.pred {
+            PositiveNumericPredicate::InSet { values } => {
                 let mut fids = values.clone();
                 fids.sort_unstable();
                 fids.dedup();
@@ -1464,27 +1427,25 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                         .map(std::sync::Arc::as_ref)
                         .symmetric_difference()
                 };
-                self.apply_polarity_bitmap(candidates, pos_bm, *polarity)
+                self.apply_polarity_bitmap(candidates, pos_bm, np.polarity)
             }
-            NumericPredicate::Between { min, max, polarity } => self.eval_family_id_interval(
-                *min,
-                *max,
-                total_fams,
-                is_identity_cluster_family,
-                *polarity,
-                candidates,
-            ),
-            NumericPredicate::Compare { .. } => {
-                match np.exact_discrete_bounds(0, total_fams.saturating_sub(1)) {
+            PositiveNumericPredicate::Interval { .. }
+            | PositiveNumericPredicate::Compare { .. } => {
+                match np
+                    .pred
+                    .exact_discrete_bounds(0, total_fams.saturating_sub(1))
+                {
                     crate::dsl::ast::DiscreteBounds::Empty
-                    | crate::dsl::ast::DiscreteBounds::NonContiguous => RoaringBitmap::new(),
+                    | crate::dsl::ast::DiscreteBounds::NonContiguous => {
+                        self.apply_polarity_bitmap(candidates, RoaringBitmap::new(), np.polarity)
+                    }
                     crate::dsl::ast::DiscreteBounds::Interval { min, max } => self
                         .eval_family_id_interval(
                             min,
                             max,
                             total_fams,
                             is_identity_cluster_family,
-                            PredicatePolarity::Positive,
+                            np.polarity,
                             candidates,
                         ),
                 }
@@ -1819,20 +1780,20 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let reader = self.reader();
         let view = reader.index_view();
         let mut cluster_bm = RoaringBitmap::new();
-        match np {
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
-                val,
-            } => {
+        match (&np.pred, np.polarity) {
+            (
+                PositiveNumericPredicate::Compare {
+                    op: PositiveCompOp::Eq,
+                    val,
+                },
+                PredicatePolarity::Positive,
+            ) => {
                 let r = view.cluster_seq_id_range(*val);
                 if !r.is_empty() {
                     pvault_storage::metadata::insert_range_non_run(&mut cluster_bm, r.start, r.end);
                 }
             }
-            NumericPredicate::InSet {
-                values,
-                polarity: PredicatePolarity::Positive,
-            } => {
+            (PositiveNumericPredicate::InSet { values }, PredicatePolarity::Positive) => {
                 let mut cids = values.clone();
                 cids.sort_unstable();
                 cids.dedup();
@@ -1862,34 +1823,42 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let reader = self.reader();
         let num_seqs = reader.metadata().num_seqs();
         let mut seq_bm = RoaringBitmap::new();
-        match np {
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
-                val,
-            } => {
+        match (&np.pred, np.polarity) {
+            (
+                PositiveNumericPredicate::Compare {
+                    op: PositiveCompOp::Eq,
+                    val,
+                },
+                PredicatePolarity::Positive,
+            ) => {
                 if val.get() < num_seqs {
                     seq_bm.insert(val.get());
                 }
             }
-            NumericPredicate::Between {
-                min,
-                max,
-                polarity: PredicatePolarity::Positive,
-            } => {
-                let lo = min.get().min(num_seqs);
-                let hi = max.get().min(num_seqs.saturating_sub(1));
-                if lo <= hi && num_seqs > 0 {
-                    pvault_storage::metadata::insert_range_non_run(
-                        &mut seq_bm,
-                        lo,
-                        hi.saturating_add(1),
-                    );
+            (PositiveNumericPredicate::Interval { lo, hi }, PredicatePolarity::Positive) => {
+                let eff_lo = match lo.kind {
+                    BoundKind::Included => Some(lo.value.get()),
+                    BoundKind::Excluded => lo.value.get().checked_add(1),
+                };
+                let eff_hi = match hi.kind {
+                    BoundKind::Included => Some(hi.value.get()),
+                    BoundKind::Excluded => hi.value.get().checked_sub(1),
+                };
+                if let (Some(a), Some(b)) = (eff_lo, eff_hi)
+                    && num_seqs > 0
+                {
+                    let clamped_lo = a.min(num_seqs);
+                    let clamped_hi = b.min(num_seqs.saturating_sub(1));
+                    if clamped_lo <= clamped_hi {
+                        pvault_storage::metadata::insert_range_non_run(
+                            &mut seq_bm,
+                            clamped_lo,
+                            clamped_hi.saturating_add(1),
+                        );
+                    }
                 }
             }
-            NumericPredicate::InSet {
-                values,
-                polarity: PredicatePolarity::Positive,
-            } => {
+            (PositiveNumericPredicate::InSet { values }, PredicatePolarity::Positive) => {
                 let mut ids: Vec<u32> = values
                     .iter()
                     .map(|sid| sid.get())
@@ -2310,11 +2279,14 @@ mod tests {
     fn eval_gene_and_ec_multi_key_union_retains_overlapping_seq() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let env = build_multi_key_gene_ec_test_env(&tmp.path().join("multi.pvault"))?;
-        let service = DslEval::new(&env);
+        let service = DslEval::new(&env, crate::dsl::eval::EvalContext::quantized());
 
         let gene_inset = service.evaluate_filter_expr(&FilterExpr::Pred(FieldPredicate::Gene(
             StringMatchPredicate::InSet {
-                values: vec!["BRCA1".to_string(), "BRCA2".to_string()],
+                values: vec![
+                    crate::dsl::ast::ExactLiteral::try_new("BRCA1".to_string()).expect("literal"),
+                    crate::dsl::ast::ExactLiteral::try_new("BRCA2".to_string()).expect("literal"),
+                ],
                 polarity: PredicatePolarity::Positive,
             },
         )))?;

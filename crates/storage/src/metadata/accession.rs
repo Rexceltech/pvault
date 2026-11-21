@@ -1023,9 +1023,9 @@ where
 }
 
 impl crate::metadata::MetadataIndex {
-    /// Scans the CSR `tax_organism_names` dictionary (and standard model organism names / mnemonics)
-    /// for case-insensitive substring matches to `query` and returns the union `RoaringBitmap` of
-    /// matching `SeqId`s.
+    /// Scans the CSR `tax_organism_names` dictionary (and unified canonical model organism names /
+    /// mnemonics via `INV-SPECIES-MNEMONIC-UNIFIED-8`) for case-insensitive substring matches to
+    /// `query` and returns the union `RoaringBitmap` of matching `SeqId`s.
     #[must_use]
     pub fn filter_by_species(&self, query: &str) -> roaring::RoaringBitmap {
         use roaring::MultiOps;
@@ -1038,23 +1038,8 @@ impl crate::metadata::MetadataIndex {
         let contains_ci = |haystack: &str| {
             crate::metadata::index::contains_ascii_case_insensitive(haystack.as_bytes(), q_bytes)
         };
-        let q_lower = trimmed.to_ascii_lowercase();
-        let mnemonic_tax: Option<u32> = match q_lower.as_str() {
-            "human" | "hsa" => Some(9606),
-            "mouse" | "mmu" => Some(10090),
-            "rat" | "rno" => Some(10116),
-            "danre" | "zebrafish" => Some(7955),
-            "drome" | "fruitfly" => Some(7227),
-            "caeel" | "worm" => Some(6239),
-            "arath" => Some(3702),
-            "yeast" | "sce" => Some(4932),
-            "ecoli" => Some(562),
-            "bacsu" => Some(224_308),
-            _ => trimmed.parse::<u32>().ok(),
-        };
-        let synthetic_tax =
-            crate::metadata::extract_uniprot_mnemonic_tax_id(&format!("X_{trimmed}"))
-                .map(pvault_core::types::TaxId::get);
+        let match_decimal = trimmed.bytes().all(|b| b.is_ascii_digit());
+        let prematched = crate::metadata::collect_matching_species_alias_tax_ids(None, contains_ci);
 
         let mut bitmaps = Vec::new();
         for rank_idx in 0..self.tax_dir_count() {
@@ -1064,20 +1049,14 @@ impl crate::metadata::MetadataIndex {
             let Some(tax_id) = pvault_core::types::TaxId::new(entry.key_id) else {
                 continue;
             };
-            let matches_mnemonic = mnemonic_tax == Some(entry.key_id)
-                || (mnemonic_tax == Some(562) && entry.key_id == 83333)
-                || (mnemonic_tax == Some(4932) && entry.key_id == 559_292)
-                || synthetic_tax == Some(entry.key_id);
-            let matches_label = matches_mnemonic
-                || self
-                    .tax_organism_name_by_rank(rank_idx)
-                    .is_some_and(contains_ci)
-                || crate::metadata::canonical_organism_name_for_tax_id(tax_id)
-                    .is_some_and(contains_ci)
-                || crate::metadata::decode_synthetic_mnemonic_tax_id(tax_id)
-                    .is_some_and(|m| contains_ci(&m));
-            if matches_label
-                && let Some(bm) = self.bitmap_for_tax_rank(rank_idx)
+            if crate::metadata::species_tax_matches_matcher(
+                self,
+                rank_idx,
+                tax_id,
+                &prematched,
+                match_decimal,
+                contains_ci,
+            ) && let Some(bm) = self.bitmap_for_tax_rank(rank_idx)
                 && !bm.is_empty()
             {
                 bitmaps.push(bm);

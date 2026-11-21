@@ -315,17 +315,17 @@ fn eval_field_predicate_row(
     let d = &row.dto;
     match pred {
         FieldPredicate::TaxId(p) => {
-            let (pos_p, is_neg) = p.split_negation();
+            let (pos_p, polarity) = p.split_negation();
             let pos = d
                 .tax_id
                 .and_then(TaxId::new)
                 .is_some_and(|t| pos_p.matches_ord(t));
-            if is_neg { !pos } else { pos }
+            polarity.apply(pos)
         }
         FieldPredicate::Pe(p) => {
-            let (pos_p, is_neg) = p.split_negation();
+            let (pos_p, polarity) = p.split_negation();
             let pos = pos_p.matches_ord(row.pe);
-            if is_neg { !pos } else { pos }
+            polarity.apply(pos)
         }
         FieldPredicate::Reviewed(want) => row.reviewed == *want,
         FieldPredicate::ClusterId(p) => {
@@ -609,22 +609,22 @@ fn arb_range_comp_op() -> impl Strategy<Value = CompOp> {
 fn arb_u16_pred(min: u16, max: u16) -> impl Strategy<Value = NumericPredicate<u16>> {
     prop_oneof![
         (arb_comp_op(), arb_biased_u16(min, max))
-            .prop_map(|(op, val)| NumericPredicate::Compare { op, val }),
+            .prop_map(|(op, val)| NumericPredicate::compare(op, val)),
         (
             arb_biased_u16(min, max),
             arb_biased_u16(min, max),
             arb_polarity()
         )
-            .prop_map(|(a, b, polarity)| NumericPredicate::Between {
-                min: a.min(b),
-                max: a.max(b),
-                polarity,
-            }),
+            .prop_map(|(a, b, polarity)| NumericPredicate::between(
+                a.min(b),
+                a.max(b),
+                polarity
+            )),
         (
             proptest::collection::vec(arb_biased_u16(min, max), 1..=5),
             arb_polarity()
         )
-            .prop_map(|(values, polarity)| NumericPredicate::InSet { values, polarity }),
+            .prop_map(|(values, polarity)| NumericPredicate::in_set(values, polarity)),
     ]
 }
 
@@ -632,19 +632,12 @@ fn arb_tax_pred() -> impl Strategy<Value = NumericPredicate<TaxId>> {
     let tax_pool = proptest::sample::select(&[9606u32, 10090, 7955, 562, 3702, 999_999])
         .prop_map(|v| TaxId::new(v).expect("valid tax id"));
     prop_oneof![
-        3 => (arb_comp_op(), tax_pool.clone()).prop_map(|(op, val)| NumericPredicate::Compare {
-            op,
-            val,
-        }),
+        3 => (arb_comp_op(), tax_pool.clone()).prop_map(|(op, val)| NumericPredicate::compare(op, val)),
         1 => (tax_pool.clone(), tax_pool.clone(), arb_polarity()).prop_map(|(a, b, polarity)| {
-            NumericPredicate::Between {
-                min: a.min(b),
-                max: a.max(b),
-                polarity,
-            }
+            NumericPredicate::between(a.min(b), a.max(b), polarity)
         }),
         2 => (proptest::collection::vec(tax_pool, 1..=4), arb_polarity()).prop_map(
-            |(values, polarity)| NumericPredicate::InSet { values, polarity }
+            |(values, polarity)| NumericPredicate::in_set(values, polarity)
         ),
     ]
 }
@@ -672,7 +665,7 @@ fn arb_biophys_pred() -> impl Strategy<Value = FieldPredicate> {
             3 => (arb_range_comp_op(), arb_biased_finite_f32(lo, hi)).prop_map(move |(op, val)| {
                 FieldPredicate::Biophysics1d {
                     metric,
-                    pred: NumericPredicate::Compare { op, val },
+                    pred: NumericPredicate::compare(op, val),
                 }
             }),
             2 => (
@@ -682,11 +675,7 @@ fn arb_biophys_pred() -> impl Strategy<Value = FieldPredicate> {
             )
                 .prop_map(move |(a, b, polarity)| FieldPredicate::Biophysics1d {
                     metric,
-                    pred: NumericPredicate::Between {
-                        min: a.min(b),
-                        max: a.max(b),
-                        polarity,
-                    },
+                    pred: NumericPredicate::between(a.min(b), a.max(b), polarity),
                 }),
         ]
     })
@@ -719,34 +708,28 @@ fn arb_field_predicate_scaled(
     prop_oneof![
         3 => arb_tax_pred().prop_map(FieldPredicate::TaxId),
         2 => (arb_comp_op(), cluster_id_strat).prop_map(|(op, val)| {
-            FieldPredicate::ClusterId(NumericPredicate::Compare {
+            FieldPredicate::ClusterId(NumericPredicate::compare(
                 op,
-                val: ClusterId::new(val).expect("valid cluster id"),
-            })
+                ClusterId::new(val).expect("valid cluster id"),
+            ))
         }),
         2 => (arb_comp_op(), seq_id_strat).prop_map(|(op, val)| {
-            FieldPredicate::SeqId(NumericPredicate::Compare {
+            FieldPredicate::SeqId(NumericPredicate::compare(
                 op,
-                val: SeqId::new(val).expect("valid seq id"),
-            })
+                SeqId::new(val).expect("valid seq id"),
+            ))
         }),
         2 => (arb_comp_op(), 1u32..=10u32)
-            .prop_map(|(op, val)| FieldPredicate::ClusterSize(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::ClusterSize(NumericPredicate::compare(op, val))),
         3 => arb_u16_pred(10, 45).prop_map(FieldPredicate::SeqLen),
         1 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
         1 => any::<bool>().prop_map(FieldPredicate::HasIntactNTerm),
         1 => any::<bool>().prop_map(FieldPredicate::HasIntactCTerm),
         1 => (arb_comp_op(), 0u8..=100u8).prop_map(|(op, val)| {
-            FieldPredicate::PctId(NumericPredicate::Compare {
-                op,
-                val: Percentage::clamped(val),
-            })
+            FieldPredicate::PctId(NumericPredicate::compare(op, Percentage::clamped(val)))
         }),
         1 => (arb_comp_op(), 0u8..=100u8).prop_map(|(op, val)| {
-            FieldPredicate::Cov(NumericPredicate::Compare {
-                op,
-                val: Percentage::clamped(val),
-            })
+            FieldPredicate::Cov(NumericPredicate::compare(op, Percentage::clamped(val)))
         }),
         4 => arb_biophys_pred(),
     ]
@@ -829,15 +812,15 @@ fn arb_federated_filter_expr() -> impl Strategy<Value = FilterExpr> {
     let pred = prop_oneof![
         3 => arb_tax_pred().prop_map(FieldPredicate::TaxId),
         2 => (arb_comp_op(), 1u32..=6u32)
-            .prop_map(|(op, val)| FieldPredicate::ClusterSize(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::ClusterSize(NumericPredicate::compare(op, val))),
         3 => arb_u16_pred(15, 420).prop_map(FieldPredicate::SeqLen),
         1 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
         1 => any::<bool>().prop_map(FieldPredicate::HasIntactNTerm),
         1 => any::<bool>().prop_map(FieldPredicate::HasIntactCTerm),
         1 => (arb_comp_op(), 0u8..=20u8)
-            .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::compare(op, val))),
         1 => (arb_comp_op(), 0u16..=340u16)
-            .prop_map(|(op, val)| FieldPredicate::LongestIdr(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::LongestIdr(NumericPredicate::compare(op, val))),
         4 => arb_biophys_pred(),
     ];
     let leaf = prop_oneof![
@@ -1173,40 +1156,23 @@ static FEDERATED_OVERFLOW_FIXTURE: std::sync::LazyLock<FederatedOverflowFixture>
 fn large_vault_or_coalescing_regression_exprs() -> [FilterExpr; 3] {
     let eq_neg1 = FieldPredicate::Biophysics1d {
         metric: BiophysicsMetric::NetChargePh74,
-        pred: NumericPredicate::Between {
-            min: -1.0,
-            max: -1.0,
-            polarity: PredicatePolarity::Positive,
-        },
+        pred: NumericPredicate::between(-1.0, -1.0, PredicatePolarity::Positive),
     };
     let gt_neg1 = FieldPredicate::Biophysics1d {
         metric: BiophysicsMetric::NetChargePh74,
-        pred: NumericPredicate::Compare {
-            op: CompOp::Gt,
-            val: -1.0,
-        },
+        pred: NumericPredicate::compare(CompOp::Gt, -1.0),
     };
     let le_neg1 = FieldPredicate::Biophysics1d {
         metric: BiophysicsMetric::NetChargePh74,
-        pred: NumericPredicate::Compare {
-            op: CompOp::Le,
-            val: -1.0,
-        },
+        pred: NumericPredicate::compare(CompOp::Le, -1.0),
     };
     let eq_pos05 = FieldPredicate::Biophysics1d {
         metric: BiophysicsMetric::NetChargePh74,
-        pred: NumericPredicate::Between {
-            min: 0.5,
-            max: 0.5,
-            polarity: PredicatePolarity::Positive,
-        },
+        pred: NumericPredicate::between(0.5, 0.5, PredicatePolarity::Positive),
     };
     let lt_pos05 = FieldPredicate::Biophysics1d {
         metric: BiophysicsMetric::NetChargePh74,
-        pred: NumericPredicate::Compare {
-            op: CompOp::Lt,
-            val: 0.5,
-        },
+        pred: NumericPredicate::compare(CompOp::Lt, 0.5),
     };
     [
         FilterExpr::Or(vec![
@@ -1329,17 +1295,13 @@ fn proptest_oracle_large_stress_shard_3() {
 fn proptest_oracle_repro_finding4_mw_negated_between() {
     let fixture = &*ORACLE_FIXTURE;
     let expr = FilterExpr::Or(vec![
-        FilterExpr::Pred(FieldPredicate::TaxId(NumericPredicate::Compare {
-            op: CompOp::Ne,
-            val: TaxId::new(9606).expect("valid tax id"),
-        })),
+        FilterExpr::Pred(FieldPredicate::TaxId(NumericPredicate::compare(
+            CompOp::Ne,
+            TaxId::new(9606).expect("valid tax id"),
+        ))),
         FilterExpr::Not(Box::new(FilterExpr::Pred(FieldPredicate::Biophysics1d {
             metric: BiophysicsMetric::MolecularWeightDa,
-            pred: NumericPredicate::Between {
-                min: 500.0,
-                max: 3250.0,
-                polarity: PredicatePolarity::Positive,
-            },
+            pred: NumericPredicate::between(500.0, 3250.0, PredicatePolarity::Positive),
         }))),
     ]);
     let actual = fixture
@@ -1762,12 +1724,12 @@ impl TerminiOracleFixture {
 fn eval_termini_pred_row(pred: &FieldPredicate, row: &TerminiOracleRow) -> bool {
     match pred {
         FieldPredicate::TaxId(p) => {
-            let (pos_p, is_neg) = p.split_negation();
+            let (pos_p, polarity) = p.split_negation();
             let pos = row
                 .tax_id
                 .and_then(TaxId::new)
                 .is_some_and(|t| pos_p.matches_ord(t));
-            if is_neg { !pos } else { pos }
+            polarity.apply(pos)
         }
         FieldPredicate::ClusterId(p) => {
             ClusterId::new(row.cluster_id).is_some_and(|c| p.matches_ord(c))
@@ -1978,12 +1940,14 @@ fn arb_terminal_window_pred() -> impl Strategy<Value = FieldPredicate> {
     (term_strat, metric_strat, win_strat, arb_range_comp_op()).prop_flat_map(
         |(terminus, (metric, lo, hi), window_len, op)| {
             arb_biased_finite_f32(lo, hi).prop_map(move |val| {
-                FieldPredicate::TerminalBiophysics(crate::dsl::TerminalWindowPredicate {
-                    terminus,
-                    metric,
-                    window_len,
-                    bounds: NumericPredicate::Compare { op, val },
-                })
+                FieldPredicate::TerminalBiophysics(
+                    crate::dsl::TerminalWindowPredicate::from_polarized(
+                        terminus,
+                        metric,
+                        window_len,
+                        NumericPredicate::compare(op, val),
+                    ),
+                )
             })
         },
     )
@@ -1995,12 +1959,12 @@ fn arb_termini_field_pred() -> impl Strategy<Value = FieldPredicate> {
         3 => any::<bool>().prop_map(FieldPredicate::HasIntactCTerm),
         2 => any::<bool>().prop_map(FieldPredicate::HasSignalPeptide),
         2 => (arb_comp_op(), 0u8..=3u8)
-            .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::compare(op, val))),
         2 => (arb_comp_op(), 0u8..=2u8).prop_map(|(op, val)| {
-            FieldPredicate::CoiledCoils(NumericPredicate::Compare { op, val })
+            FieldPredicate::CoiledCoils(NumericPredicate::compare(op, val))
         }),
         2 => (arb_comp_op(), proptest::sample::select(&[0u16, 15, 20, 24, 35]))
-            .prop_map(|(op, val)| FieldPredicate::LongestIdr(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::LongestIdr(NumericPredicate::compare(op, val))),
         4 => arb_termini_motif_pred(),
         3 => arb_terminal_window_pred(),
         3 => arb_biophys_pred(),
@@ -2028,36 +1992,60 @@ fn format_num_pred_dsl_with<T, F: Fn(&T) -> String>(
     np: &NumericPredicate<T>,
     fmt_val: F,
 ) -> String {
-    match np {
-        NumericPredicate::Compare { op, val } => {
-            let op_s = match op {
-                CompOp::Eq => "=",
-                CompOp::Ne => "!=",
-                CompOp::Lt => "<",
-                CompOp::Le => "<=",
-                CompOp::Gt => ">",
-                CompOp::Ge => ">=",
-            };
-            format!("{field} {op_s} {}", fmt_val(val))
-        }
-        NumericPredicate::Between { min, max, polarity } => {
-            let prefix = if matches!(polarity, PredicatePolarity::Negated) {
-                "NOT "
+    use crate::dsl::{BoundKind, PositiveCompOp, PositiveNumericPredicate};
+    let is_neg = np.is_negated();
+    match &np.pred {
+        PositiveNumericPredicate::Compare { op, val } => match (op, is_neg) {
+            (PositiveCompOp::Eq, true) => format!("{field} != {}", fmt_val(val)),
+            (op, false) => {
+                let op_s = match op {
+                    PositiveCompOp::Eq => "=",
+                    PositiveCompOp::Lt => "<",
+                    PositiveCompOp::Le => "<=",
+                    PositiveCompOp::Gt => ">",
+                    PositiveCompOp::Ge => ">=",
+                };
+                format!("{field} {op_s} {}", fmt_val(val))
+            }
+            (op, true) => {
+                let op_s = match op {
+                    PositiveCompOp::Eq => "=",
+                    PositiveCompOp::Lt => "<",
+                    PositiveCompOp::Le => "<=",
+                    PositiveCompOp::Gt => ">",
+                    PositiveCompOp::Ge => ">=",
+                };
+                format!("NOT ({field} {op_s} {})", fmt_val(val))
+            }
+        },
+        PositiveNumericPredicate::Interval { lo, hi } => {
+            let prefix = if is_neg { "NOT " } else { "" };
+            if lo.kind == BoundKind::Included && hi.kind == BoundKind::Included {
+                format!(
+                    "{field} {prefix}BETWEEN {} AND {}",
+                    fmt_val(&lo.value),
+                    fmt_val(&hi.value)
+                )
             } else {
-                ""
-            };
-            format!(
-                "{field} {prefix}BETWEEN {} AND {}",
-                fmt_val(min),
-                fmt_val(max)
-            )
+                let lo_op = if lo.kind == BoundKind::Included {
+                    ">="
+                } else {
+                    ">"
+                };
+                let hi_op = if hi.kind == BoundKind::Included {
+                    "<="
+                } else {
+                    "<"
+                };
+                format!(
+                    "{prefix}({field} {lo_op} {} AND {field} {hi_op} {})",
+                    fmt_val(&lo.value),
+                    fmt_val(&hi.value)
+                )
+            }
         }
-        NumericPredicate::InSet { values, polarity } => {
-            let prefix = if matches!(polarity, PredicatePolarity::Negated) {
-                "NOT "
-            } else {
-                ""
-            };
+        PositiveNumericPredicate::InSet { values } => {
+            let prefix = if is_neg { "NOT " } else { "" };
             let list = values.iter().map(fmt_val).collect::<Vec<_>>().join(", ");
             format!("{field} {prefix}IN ({list})")
         }
@@ -2103,7 +2091,10 @@ fn format_termini_field_pred_dsl(pred: &FieldPredicate) -> String {
                     pvault_core::biophysics::TerminalMetricKind::NetChargePh74,
                 ) => "c_term_charge",
             };
-            format_num_pred_dsl(&format!("{name}({})", tp.window_len), &tp.bounds)
+            format_num_pred_dsl(
+                &format!("{name}({})", tp.window_len),
+                &NumericPredicate::new(tp.bounds.clone(), tp.polarity),
+            )
         }
         FieldPredicate::Biophysics1d { metric, pred } => {
             let field = match metric {
@@ -2336,7 +2327,7 @@ fn arb_extremes_biophys_pred() -> impl Strategy<Value = FieldPredicate> {
             3 => (arb_range_comp_op(), arb_biased_finite_f32(lo, hi)).prop_map(move |(op, val)| {
                 FieldPredicate::Biophysics1d {
                     metric,
-                    pred: NumericPredicate::Compare { op, val },
+                    pred: NumericPredicate::compare(op, val),
                 }
             }),
             2 => (
@@ -2346,11 +2337,7 @@ fn arb_extremes_biophys_pred() -> impl Strategy<Value = FieldPredicate> {
             )
                 .prop_map(move |(a, b, polarity)| FieldPredicate::Biophysics1d {
                     metric,
-                    pred: NumericPredicate::Between {
-                        min: a.min(b),
-                        max: a.max(b),
-                        polarity,
-                    },
+                    pred: NumericPredicate::between(a.min(b), a.max(b), polarity),
                 }),
         ]
     })
@@ -2361,18 +2348,18 @@ fn arb_extremes_field_pred() -> impl Strategy<Value = FieldPredicate> {
     prop_oneof![
         5 => arb_extremes_biophys_pred(),
         2 => (arb_comp_op(), proptest::sample::select(&[0u16, 20, 254, 255, 256, 599, 600, 650]))
-            .prop_map(|(op, val)| FieldPredicate::LongestIdr(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::LongestIdr(NumericPredicate::compare(op, val))),
         2 => (arb_comp_op(), proptest::sample::select(&[0u8, 1, 14, 15, 16, 20, 69, 70, 75]))
-            .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::compare(op, val))),
         2 => (arb_comp_op(), proptest::sample::select(&[0u8, 1, 6, 7, 8, 10, 69, 70, 75]))
-            .prop_map(|(op, val)| FieldPredicate::CoiledCoils(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::CoiledCoils(NumericPredicate::compare(op, val))),
         2 => (arb_comp_op(), proptest::sample::select(&[50u16, 150, 190, 200, 240, 1722, 13_000]))
-            .prop_map(|(op, val)| FieldPredicate::SeqLen(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::SeqLen(NumericPredicate::compare(op, val))),
         2 => (arb_comp_op(), proptest::sample::select(&[50u16, 150, 200, 240, 13_000]))
-            .prop_map(|(op, val)| FieldPredicate::CentroidLen(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::CentroidLen(NumericPredicate::compare(op, val))),
         2 => arb_tax_pred().prop_map(FieldPredicate::TaxId),
         2 => (arb_comp_op(), pe_strat)
-            .prop_map(|(op, val)| FieldPredicate::Pe(NumericPredicate::Compare { op, val })),
+            .prop_map(|(op, val)| FieldPredicate::Pe(NumericPredicate::compare(op, val))),
         1 => any::<bool>().prop_map(FieldPredicate::Reviewed),
         1 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
     ]

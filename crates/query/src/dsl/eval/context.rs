@@ -43,10 +43,34 @@ pub(crate) trait DslVaultEnv<S: VaultStorage>: Sync {
     ) -> anyhow::Result<RoaringBitmap>;
 }
 
-/// Zero-cost borrowed evaluator handle over any [`DslVaultEnv`].
+/// Mandatory execution context for [`DslEval`]. Deliberately does NOT implement [`Default`]
+/// so nested evaluators (such as `chain(...)` `.p3d.p1d` bridges) cannot silently reset
+/// `float_precision` to `Quantized` (`INV-DSL-EVAL-CTX-PROPAGATE-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct EvalContext {
+    pub(crate) float_precision: FilterFloatPrecision,
+}
+
+impl EvalContext {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(float_precision: FilterFloatPrecision) -> Self {
+        Self { float_precision }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn quantized() -> Self {
+        Self {
+            float_precision: FilterFloatPrecision::Quantized,
+        }
+    }
+}
+
+/// Zero-cost borrowed evaluator handle over any [`DslVaultEnv`] carrying an explicit [`EvalContext`].
 pub(crate) struct DslEval<'a, S: VaultStorage, E: DslVaultEnv<S> + ?Sized> {
     pub(crate) env: &'a E,
-    pub(crate) float_precision: FilterFloatPrecision,
+    pub(crate) ctx: EvalContext,
     _marker: core::marker::PhantomData<fn() -> S>,
 }
 
@@ -61,12 +85,33 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> Clone for DslEval<'_, S, E> {
 impl<'a, S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
     #[inline]
     #[must_use]
-    pub(crate) const fn new(env: &'a E) -> Self {
+    pub(crate) const fn new(env: &'a E, ctx: EvalContext) -> Self {
         Self {
             env,
-            float_precision: FilterFloatPrecision::Quantized,
+            ctx,
             _marker: core::marker::PhantomData,
         }
+    }
+
+    /// Rebinds this evaluator onto a nested environment (such as `.p3d.p1d` inside `chain(...)`)
+    /// while preserving `self.ctx` automatically (`INV-DSL-EVAL-CTX-PROPAGATE-3`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_env<S2: VaultStorage, E2: DslVaultEnv<S2> + ?Sized>(
+        self,
+        env: &E2,
+    ) -> DslEval<'_, S2, E2> {
+        DslEval {
+            env,
+            ctx: self.ctx,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn float_precision(self) -> FilterFloatPrecision {
+        self.ctx.float_precision
     }
 
     #[inline]
@@ -75,7 +120,7 @@ impl<'a, S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         mut self,
         float_precision: FilterFloatPrecision,
     ) -> Self {
-        self.float_precision = float_precision;
+        self.ctx.float_precision = float_precision;
         self
     }
 

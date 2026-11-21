@@ -14,9 +14,10 @@ use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use serde::{Deserialize, Serialize};
 
 use super::ast::{
-    CompOp, ConformationFilter, FieldPredicate, FilterExpr, FilterFloatPrecision,
+    BoundKind, ConformationFilter, FieldPredicate, FilterExpr, FilterFloatPrecision,
     FilterHistogramPolicy, FilterPageRequest, FilterSortOrder, MAX_SORT_WINDOW, MetadataFilterSpec,
-    NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    NumericPredicate, PositiveCompOp, PositiveNumericPredicate, PredicatePolarity,
+    StringMatchPredicate,
 };
 use super::eval::fused::P3dPassSchedule;
 use super::eval::fused::plan::{
@@ -26,8 +27,9 @@ use super::eval::fused::plan::{
 use super::eval::p3d_bridge::P3dPredicateSplit;
 use super::eval::sort::{SortDomainBounds, biophys_column_for_sort};
 use super::eval::{
-    DslEval, DslVaultEnv, SelectivityContext, est_branch_selectivity_permille_with_ctx,
-    or_branch_sort_key_with_ctx, or_eval_order_for_branches,
+    DslEval, DslVaultEnv, EvalContext, SelectivityContext,
+    est_branch_selectivity_permille_with_ctx, or_branch_sort_key_with_ctx,
+    or_eval_order_for_branches,
 };
 use super::optimizer::{OptimizerConfig, optimize_filter_expr_with_config};
 
@@ -241,7 +243,8 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     raw_where: Option<&str>,
 ) -> QueryExplainPlanDto {
     let reader = svc.reader();
-    let eval = DslEval::new(svc);
+    let float_precision = spec.float_precision();
+    let eval = DslEval::new(svc, EvalContext::new(float_precision));
     let raw_num_seqs = u64::from(reader.metadata().num_seqs());
     let num_seqs = eval.effective_universe_seqs(raw_num_seqs);
     let num_clusters = reader.index_view().header().num_clusters;
@@ -256,7 +259,6 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
         .filter(|s| !s.is_empty())
         .map_or_else(|| format_filter_expr(&spec.expr), str::to_owned);
 
-    let float_precision = spec.float_precision();
     let opt_plan = optimize_filter_expr_with_config(
         &spec.expr,
         OptimizerConfig::for_vault(reader.has_curated_signal_peptide(), float_precision),
@@ -297,8 +299,13 @@ pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
         };
     }
 
-    let (top_level_strategy, fused_and, or_branches) =
-        classify_top_level_plan(svc, &opt_plan.expr, raw_num_seqs, p3d_num_chains);
+    let (top_level_strategy, fused_and, or_branches) = classify_top_level_plan(
+        svc,
+        &opt_plan.expr,
+        raw_num_seqs,
+        p3d_num_chains,
+        float_precision,
+    );
     let short_circuited_empty = fused_and.as_ref().is_some_and(|f| f.is_contradictory);
 
     QueryExplainPlanDto {
@@ -505,6 +512,7 @@ fn classify_top_level_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     expr: &FilterExpr,
     num_seqs: u64,
     p3d_num_chains: u64,
+    float_precision: FilterFloatPrecision,
 ) -> (
     ExplainTopLevelStrategy,
     Option<ExplainFusedAndDto>,
@@ -540,7 +548,7 @@ fn classify_top_level_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
             {
                 return (ExplainTopLevelStrategy::SinglePredicate, None, Vec::new());
             }
-            let fused = build_fused_and_explain(svc, flat, num_seqs);
+            let fused = build_fused_and_explain(svc, flat, num_seqs, float_precision);
             (
                 ExplainTopLevelStrategy::FusedAndPipeline,
                 Some(fused),
@@ -548,7 +556,7 @@ fn classify_top_level_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
             )
         }
         FilterExpr::Pred(p) if p.eval_route() == super::ast::PredEvalRoute::FusedPipeline => {
-            let fused = build_fused_and_explain(svc, vec![expr], num_seqs);
+            let fused = build_fused_and_explain(svc, vec![expr], num_seqs, float_precision);
             (
                 ExplainTopLevelStrategy::FusedAndPipeline,
                 Some(fused),
@@ -559,8 +567,8 @@ fn classify_top_level_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
             let reader = svc.reader();
             let view = reader.index_view();
             let priors = super::eval::vault_shape_priors(&view);
-            let advisor =
-                DslEval::new(svc).tier0_advisor_with_join(&view, svc.prebuilt_p3d_join_bitmaps());
+            let advisor = DslEval::new(svc, EvalContext::new(float_precision))
+                .tier0_advisor_with_join(&view, svc.prebuilt_p3d_join_bitmaps());
             let p3d_opt = svc.structure_vault();
             let p3d_view_opt = p3d_opt.map(|p3d| p3d.index_view());
             let p3d_soa_opt = p3d_view_opt
@@ -614,8 +622,9 @@ fn build_fused_and_explain<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
     svc: &E,
     flat: Vec<&FilterExpr>,
     num_seqs: u64,
+    float_precision: FilterFloatPrecision,
 ) -> ExplainFusedAndDto {
-    let eval = DslEval::new(svc);
+    let eval = DslEval::new(svc, EvalContext::new(float_precision));
     let reader = svc.reader();
     let stats = reader.column_stats();
     let view = reader.index_view();
@@ -834,7 +843,11 @@ fn append_residual_pass3a_preds(
         }
     }
     for tp in &plan.terminal_biophys_preds {
-        out.push(format!("{:?}({})", tp.metric, tp.window_len));
+        out.push(format_polarized_numeric_pred(
+            &format!("{:?}({})", tp.metric, tp.window_len),
+            &tp.bounds,
+            tp.polarity,
+        ));
     }
     for e in &plan.tier3a_other_exprs {
         out.push(format_filter_expr(e));
@@ -1037,32 +1050,62 @@ pub fn format_filter_expr(expr: &FilterExpr) -> String {
 }
 
 fn format_numeric_pred<T: core::fmt::Debug>(field: &str, np: &NumericPredicate<T>) -> String {
-    match np {
-        NumericPredicate::Compare { op, val } => {
-            let op_s = match op {
-                CompOp::Eq => "=",
-                CompOp::Ne => "!=",
-                CompOp::Lt => "<",
-                CompOp::Le => "<=",
-                CompOp::Gt => ">",
-                CompOp::Ge => ">=",
-            };
-            format!("{field} {op_s} {val:?}")
-        }
-        NumericPredicate::Between { min, max, polarity } => {
-            let prefix = if matches!(polarity, PredicatePolarity::Negated) {
-                "NOT "
+    format_polarized_numeric_pred(field, &np.pred, np.polarity)
+}
+
+fn format_polarized_numeric_pred<T: core::fmt::Debug>(
+    field: &str,
+    pred: &PositiveNumericPredicate<T>,
+    polarity: PredicatePolarity,
+) -> String {
+    let is_neg = matches!(polarity, PredicatePolarity::Negated);
+    match pred {
+        PositiveNumericPredicate::Compare { op, val } => match (op, is_neg) {
+            (PositiveCompOp::Eq, true) => format!("{field} != {val:?}"),
+            (op, false) => {
+                let op_s = match op {
+                    PositiveCompOp::Eq => "=",
+                    PositiveCompOp::Lt => "<",
+                    PositiveCompOp::Le => "<=",
+                    PositiveCompOp::Gt => ">",
+                    PositiveCompOp::Ge => ">=",
+                };
+                format!("{field} {op_s} {val:?}")
+            }
+            (op, true) => {
+                let op_s = match op {
+                    PositiveCompOp::Eq => "=",
+                    PositiveCompOp::Lt => "<",
+                    PositiveCompOp::Le => "<=",
+                    PositiveCompOp::Gt => ">",
+                    PositiveCompOp::Ge => ">=",
+                };
+                format!("NOT ({field} {op_s} {val:?})")
+            }
+        },
+        PositiveNumericPredicate::Interval { lo, hi } => {
+            let prefix = if is_neg { "NOT " } else { "" };
+            if lo.kind == BoundKind::Included && hi.kind == BoundKind::Included {
+                format!("{field} {prefix}BETWEEN {:?} AND {:?}", lo.value, hi.value)
             } else {
-                ""
-            };
-            format!("{field} {prefix}BETWEEN {min:?} AND {max:?}")
+                let lo_op = if lo.kind == BoundKind::Included {
+                    ">="
+                } else {
+                    ">"
+                };
+                let hi_op = if hi.kind == BoundKind::Included {
+                    "<="
+                } else {
+                    "<"
+                };
+                format!(
+                    "{prefix}({field} {lo_op} {:?} AND {field} {hi_op} {:?})",
+                    lo.value, hi.value
+                )
+            }
         }
-        NumericPredicate::InSet { values, polarity } => {
-            let prefix = if matches!(polarity, PredicatePolarity::Negated) {
-                "NOT "
-            } else {
-                ""
-            };
+        PositiveNumericPredicate::InSet { values } => {
+            let prefix = if is_neg { "NOT " } else { "" };
             let mut out = format!("{field} {prefix}IN (");
             for (idx, v) in values.iter().take(8).enumerate() {
                 if idx > 0 {
@@ -1210,7 +1253,11 @@ fn format_field_pred(pred: &FieldPredicate) -> String {
         FieldPredicate::LongestIdr(np) => format_numeric_pred("longest_idr", np),
         FieldPredicate::HasIntactNTerm(b) => format!("has_intact_n_term = {b}"),
         FieldPredicate::HasIntactCTerm(b) => format!("has_intact_c_term = {b}"),
-        FieldPredicate::TerminalBiophysics(tp) => format!("{:?}({})", tp.metric, tp.window_len),
+        FieldPredicate::TerminalBiophysics(tp) => format_polarized_numeric_pred(
+            &format!("{:?}({})", tp.metric, tp.window_len),
+            &tp.bounds,
+            tp.polarity,
+        ),
         FieldPredicate::PrositeMotif { raw, polarity, .. } => {
             let op = if matches!(polarity, PredicatePolarity::Negated) {
                 "!="

@@ -1298,11 +1298,18 @@ fn test_federated_cross_page_and_asymmetric_pdom_additivity() {
             .evaluate_filter_expr(&expr)
             .expect("c1")
             .len();
-        let c2 = fx
-            .fed_unann_svc
-            .evaluate_filter_expr(&expr)
-            .expect("c2")
-            .len();
+        let c2 = if q.contains("arch") {
+            assert!(
+                fx.fed_unann_svc.evaluate_filter_expr(&expr).is_err(),
+                "unannotated vault without .pdom/families must fail closed on standalone `{q}`"
+            );
+            0
+        } else {
+            fx.fed_unann_svc
+                .evaluate_filter_expr(&expr)
+                .expect("c2")
+                .len()
+        };
         assert_eq!(
             fed.matched_seq_count,
             c1 + c2,
