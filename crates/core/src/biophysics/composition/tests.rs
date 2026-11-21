@@ -522,3 +522,14 @@ fn test_sp_boundary_parity_conditional_mle_afdb_v6_and_seqres_header() {
     assert_eq!(delta.seqres_full_len(), 0);
     assert_eq!(delta.seqres_n_lead(), 0);
 }
+
+#[test]
+fn test_coiled_coil_dual_window_norm_q8_precedence_parity() {
+    // Concrete dual-window arbitration test (INV-CC-TS-PARITY-4): at end=44 both the 28-aa
+    // window (norm_q8=3835, overlapping previous segment) and the 21-aa window (norm_q8=5202,
+    // disjoint from previous segment) pass; 21-aa wins by length-normalized Q8 score -> count = 2.
+    let seq = parse_seq("LKQLEDKVEELLSKNYHLENEGWWWWLEELEEKLEELEEKLEELEEK");
+    let packed = pack_residues_5bit(&seq);
+    assert_eq!(count_coiled_coils_28(&seq), 2);
+    assert_eq!(count_coiled_coils_28_packed(&packed, seq.len()), 2);
+}

@@ -82,7 +82,7 @@ fn test_coiled_coil_heptad_core_mask_and_inter_domain_linker_audit() {
     mark_coiled_coil_heptad_core_mask(&glob_seq, &mut glob_mask);
     assert!(
         !glob_mask.iter().any(|&b| b),
-        "Globular myoglobin helices must not be false-masked by Paircoil2/MTIDK"
+        "Globular myoglobin helices must not be false-masked by Lupas (1996) MTIDK"
     );
 
     // Multi-domain construct with a 10-aa synthetic GGGGS + Furin R-A-K-R-S linker strained over 36 A

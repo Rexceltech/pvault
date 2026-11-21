@@ -1086,7 +1086,7 @@ pub fn count_tm_helices_19_packed_with_sp_hint(
 }
 
 // ---------------------------------------------------------------------------
-// Lupas (1996) MTIDK + Paircoil2 (McDonnell et al. 2006) Coiled-Coil & SEG20 Kernels
+// Lupas (1996) MTIDK Dual-Window Coiled-Coil & SEG20 Kernels
 // ---------------------------------------------------------------------------
 
 /// Published Lupas (1996) *Methods Enzymol.* 266:513–525 `MTIDK` (`new.mat`) `2.5x` core-weighted
@@ -1454,9 +1454,9 @@ pub fn count_coiled_coils_28(residues: &[Residue]) -> u8 {
     state.count
 }
 
-/// Counts greedy non-overlapping 28-residue (`4`-heptad) Lupas (1996) `MTIDK` + Paircoil2
-/// coiled-coil segments directly from a 5-bit packed `.pvpack` sequence slice in $O(L)$ with zero
-/// heap allocations.
+/// Counts greedy non-overlapping Lupas (1996) `MTIDK` dual-window (`28 aa` $P \ge 0.50$ and
+/// `21 aa` $P \ge 0.90$) coiled-coil segments directly from a 5-bit packed `.pvpack` sequence
+/// slice in $O(L)$ with zero heap allocations.
 #[inline]
 #[must_use]
 pub fn count_coiled_coils_28_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
