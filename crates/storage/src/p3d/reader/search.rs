@@ -462,7 +462,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     }
                 }
             });
-        if !q.q_upper.contains('|') && q.q_upper.len() <= 56 {
+        if !super::join::rejects_pipe_prefix_probe(q.q_upper) {
             let pipe = self.pipe_presence();
             let mut prefix_buf = [0u8; 64];
             for (enabled, tag) in [(pipe.has_sp_pipe, b"sp"), (pipe.has_tr_pipe, b"tr")] {

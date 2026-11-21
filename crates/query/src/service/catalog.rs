@@ -8,14 +8,15 @@
 use super::{
     ColabFoldArchiveBundle, ColabFoldSynthesisOptions, FederatedClusterFilterPageRequest,
     FederatedDedupMode, FilterPageRequest, FilteredClusterRecordDto, FilteredSeqRecordDto,
-    HomologSearchDto, MetadataFilterSpec, MetadataFilterSummaryDto, P3dStructuralSearchHitDto,
-    PrositeScanMode, PrositeSearchDto, SequenceLookupRecordDto, VaultService,
-    federated_explain_filter_metadata_with_mode, federated_export_filtered_cluster_fasta,
-    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
-    federated_filter_metadata_with_summary, federated_lookup,
-    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
-    federated_resolve_domain_architecture, federated_search_3di_with_resolution_siblings,
-    federated_search_homologs, federated_search_prosite,
+    HomologSearchDto, LookupEnrichment, MetadataFilterSpec, MetadataFilterSummaryDto,
+    P3dStructuralSearchHitDto, PrositeScanMode, PrositeSearchDto, SequenceLookupRecordDto,
+    VaultService, federated_explain_filter_metadata_with_mode,
+    federated_export_filtered_cluster_fasta, federated_export_filtered_fasta,
+    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
+    federated_lookup, federated_materialize_filtered_cluster_page,
+    federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
+    federated_search_3di_with_resolution_siblings, federated_search_homologs,
+    federated_search_prosite,
 };
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
@@ -226,16 +227,17 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         Ok((primary_name, primary_svc))
     }
 
-    /// Executes a sequence lookup across all member vaults in this group.
+    /// Executes a sequence lookup across all member vaults in this group with explicit [`LookupEnrichment`].
     pub fn lookup(
         &self,
         query: crate::reader::LookupQuery<'_>,
         dedup_mode: FederatedDedupMode,
+        enrichment: LookupEnrichment,
     ) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
         if self.omit_single_vault_tag() {
-            return self.targets[0].1.lookup(query);
+            return self.targets[0].1.lookup(query, enrichment);
         }
-        federated_lookup(&self.targets, query, dedup_mode)
+        federated_lookup(&self.targets, query, dedup_mode, enrichment)
     }
 
     /// Resolves N-to-C 1D domain architecture across all member vaults in this group.

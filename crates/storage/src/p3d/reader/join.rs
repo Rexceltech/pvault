@@ -962,14 +962,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                         }
                     });
                 self.append_pipe_prefixed_accession_matches(acc, &mut out);
+                let direct_len = out.len();
                 // Also check all secondary UniProt entry codes (`CH60_ECOLI`) indexed via `ExplicitFamilyNames` (`O(log N)`)
-                for fam_id in self.metadata().resolve_all_family_names(acc) {
-                    if let Some(cid) = P3dChainId::new(fam_id.get())
-                        && !out.contains(&cid)
-                    {
-                        out.push(cid);
-                    }
-                }
+                let fam_ids = self.metadata().resolve_all_family_names(acc);
+                append_deduped_family_matches(&mut out, direct_len, fam_ids);
                 out
             }
         }
@@ -1009,14 +1005,12 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     }
 
     #[inline]
-    pub(super) fn pipe_presence(&self) -> crate::metadata::UniProtPipePrefixPresence {
-        *self
-            .pipe_presence
-            .get_or_init(|| self.metadata().uniprot_pipe_prefix_presence())
+    pub(super) const fn pipe_presence(&self) -> crate::metadata::UniProtPipePrefixPresence {
+        self.pipe_presence
     }
 
     fn append_pipe_prefixed_accession_matches(&self, acc: &str, out: &mut Vec<P3dChainId>) {
-        if acc.is_empty() || acc.len() > 56 || acc.contains('|') || acc.contains('/') {
+        if rejects_pipe_prefix_probe(acc) {
             return;
         }
         let pipe = self.pipe_presence();
@@ -1044,7 +1038,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     }
 
     fn has_pipe_prefixed_accession_match(&self, acc: &str) -> bool {
-        if acc.is_empty() || acc.len() > 56 || acc.contains('|') || acc.contains('/') {
+        if rejects_pipe_prefix_probe(acc) {
             return false;
         }
         let pipe = self.pipe_presence();
@@ -1107,6 +1101,56 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             }
         });
         out
+    }
+}
+
+/// Returns `true` when `acc` cannot match a `UniProt` primary accession slot inside
+/// `sp|<AC>|...` / `tr|<AC>|...` (`INV-LOOKUP-FASTPATH-1`).
+///
+/// Primary `UniProt` accessions (`P04637`, `A0A024RBG1`, `P04637-2`, `P04637-F1`) never contain
+/// `'|'`, `'/'`, or `'_'`, whereas entry names (`P53_HUMAN`) and experimental PDB chain keys
+/// (`1M17_A`) always contain `'_'`.
+#[inline]
+pub(super) fn rejects_pipe_prefix_probe(acc: &str) -> bool {
+    acc.is_empty() || acc.len() > 56 || acc.bytes().any(|b| matches!(b, b'|' | b'/' | b'_'))
+}
+
+/// Appends already-sorted, deduplicated `fam_ids` from `MetadataIndex::resolve_all_family_names`
+/// into `out`, deduplicating strictly against the `direct_len` exact/pipe matches already present
+/// (`O(F)` for `direct_len <= 16`, `O((D + F) log D)` otherwise; `INV-LOOKUP-FASTPATH-1`).
+fn append_deduped_family_matches(
+    out: &mut Vec<P3dChainId>,
+    direct_len: usize,
+    fam_ids: Vec<pvault_core::types::FamilyId>,
+) {
+    if fam_ids.is_empty() {
+        return;
+    }
+    out.reserve(fam_ids.len());
+    if direct_len == 0 {
+        for fam_id in fam_ids {
+            if let Some(cid) = P3dChainId::new(fam_id.get()) {
+                out.push(cid);
+            }
+        }
+    } else if direct_len <= 16 {
+        for fam_id in fam_ids {
+            if let Some(cid) = P3dChainId::new(fam_id.get())
+                && !out[..direct_len].contains(&cid)
+            {
+                out.push(cid);
+            }
+        }
+    } else {
+        let mut direct_sorted = out[..direct_len].to_vec();
+        direct_sorted.sort_unstable();
+        for fam_id in fam_ids {
+            if let Some(cid) = P3dChainId::new(fam_id.get())
+                && direct_sorted.binary_search(&cid).is_err()
+            {
+                out.push(cid);
+            }
+        }
     }
 }
 
@@ -1221,4 +1265,184 @@ fn is_matching_non_af_tile_accession(acc: &str, base_ac: &str) -> bool {
         && rhs.len() >= 2
         && matches!(rhs.as_bytes()[0], b'F' | b'f')
         && rhs.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p3d::format::P3dChainInput;
+    use crate::p3d::writer::StructureVaultWriter;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_core::types::{
+        CanonicalSpan0, FamilyId, P3dChainId, Residue, State3Di, StructureSource,
+    };
+
+    fn make_synthetic_frame(residues: &[Residue]) -> AnchoredTorsionFrame {
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(residues, &angles);
+        AnchoredTorsionFrame::from_cartesian(residues, &atoms, None)
+            .expect("encode synthetic frame")
+    }
+
+    fn make_chain_input(
+        accession: &str,
+        secondary_accession: Option<&str>,
+        description: &str,
+        source: StructureSource,
+        residues: &[Residue],
+        frame: &AnchoredTorsionFrame,
+    ) -> P3dChainInput {
+        let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).unwrap()).unwrap();
+        P3dChainInput {
+            accession: accession.to_owned(),
+            secondary_accession: secondary_accession.map(str::to_owned),
+            description: description.to_owned(),
+            tax_id: None,
+            residues: residues.to_vec(),
+            span,
+            resolution: None,
+            source,
+            col0_quality_q: 90,
+            col1_worst_quality_q: 85,
+            states_3di: vec![State3Di::S0; residues.len()],
+            state0_frame: frame.clone(),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_rejects_pipe_prefix_probe_and_dedup_family_matches() {
+        assert!(!rejects_pipe_prefix_probe("P04637"));
+        assert!(!rejects_pipe_prefix_probe("A0A024RBG1"));
+        assert!(!rejects_pipe_prefix_probe("P04637-2"));
+        assert!(!rejects_pipe_prefix_probe("P04637-F1"));
+
+        assert!(rejects_pipe_prefix_probe(""));
+        assert!(rejects_pipe_prefix_probe("P53_HUMAN"));
+        assert!(rejects_pipe_prefix_probe("1M17_A"));
+        assert!(rejects_pipe_prefix_probe("sp|P04637|P53_HUMAN"));
+        assert!(rejects_pipe_prefix_probe("P04637/10-50"));
+        assert!(rejects_pipe_prefix_probe(&"A".repeat(57)));
+
+        // Small direct_len (<= 16) preserves order & eliminates duplicates
+        let mut out_small = vec![P3dChainId::new(3).unwrap(), P3dChainId::new(1).unwrap()];
+        let fams_small = vec![
+            FamilyId::new(0).unwrap(),
+            FamilyId::new(1).unwrap(),
+            FamilyId::new(3).unwrap(),
+            FamilyId::new(5).unwrap(),
+        ];
+        append_deduped_family_matches(&mut out_small, 2, fams_small);
+        assert_eq!(
+            out_small,
+            vec![
+                P3dChainId::new(3).unwrap(),
+                P3dChainId::new(1).unwrap(),
+                P3dChainId::new(0).unwrap(),
+                P3dChainId::new(5).unwrap(),
+            ]
+        );
+
+        // Large direct_len (> 16) exercises sorted binary_search branch with exact uniqueness
+        let mut out_large: Vec<P3dChainId> = (0..20u32)
+            .rev()
+            .map(|i| P3dChainId::new(i * 2).unwrap())
+            .collect();
+        let direct_len = out_large.len();
+        let fams_large: Vec<FamilyId> = (0..40u32).map(|i| FamilyId::new(i).unwrap()).collect();
+        append_deduped_family_matches(&mut out_large, direct_len, fams_large);
+        assert_eq!(out_large.len(), 40);
+        assert_eq!(out_large[0], P3dChainId::new(38).unwrap());
+        assert_eq!(out_large[direct_len], P3dChainId::new(1).unwrap());
+    }
+
+    #[test]
+    fn test_eager_pipe_presence_and_primary_vs_underscore_resolve_join() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p3d_path = tmp.path().join("pipe_lookup.p3d");
+        let seq: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let frame = make_synthetic_frame(&seq);
+
+        let mut writer = StructureVaultWriter::new();
+        writer.add_chain(make_chain_input(
+            "sp|P04637|P53_HUMAN",
+            Some("P53_HUMAN"),
+            "Cellular tumor antigen p53",
+            StructureSource::AfdbSwissProt,
+            &seq,
+            &frame,
+        ))?;
+        writer.add_chain(make_chain_input(
+            "tr|A0A024RBG1|NUD4B_HUMAN",
+            Some("NUD4B_HUMAN"),
+            "NUDT4B",
+            StructureSource::AfdbProteome,
+            &seq,
+            &frame,
+        ))?;
+        writer.add_chain(make_chain_input(
+            "sp|P04637-2|P53_HUMAN",
+            Some("P53_HUMAN"),
+            "p53 isoform 2",
+            StructureSource::AfdbSwissProt,
+            &seq,
+            &frame,
+        ))?;
+        writer.add_chain(make_chain_input(
+            "1M17_A",
+            Some("P00533"),
+            "EGFR kinase domain",
+            StructureSource::WwPdb,
+            &seq,
+            &frame,
+        ))?;
+        writer.finish(&p3d_path)?;
+
+        let reader = StructureVaultReader::open_path(&p3d_path)?;
+        assert!(reader.pipe_presence().has_sp_pipe);
+        assert!(reader.pipe_presence().has_tr_pipe);
+
+        // Primary accessions resolve sp| and tr| entries with 100% recall
+        assert_eq!(
+            reader
+                .resolve_join(CrossTableJoinKey::ByAccession("P04637"))
+                .len(),
+            1
+        );
+        assert!(reader.contains_join(CrossTableJoinKey::ByAccession("P04637")));
+        assert_eq!(
+            reader
+                .resolve_join(CrossTableJoinKey::ByAccession("A0A024RBG1"))
+                .len(),
+            1
+        );
+        assert_eq!(
+            reader
+                .resolve_join(CrossTableJoinKey::ByAccession("P04637-2"))
+                .len(),
+            1
+        );
+
+        // Underscore entry codes & PDB keys bypass pipe probes yet resolve 100% via exact/secondary indices
+        assert_eq!(
+            reader
+                .resolve_join(CrossTableJoinKey::ByAccession("P53_HUMAN"))
+                .len(),
+            2
+        );
+        assert!(reader.contains_join(CrossTableJoinKey::ByAccession("P53_HUMAN")));
+        assert_eq!(
+            reader
+                .resolve_join(CrossTableJoinKey::ByAccession("1M17_A"))
+                .len(),
+            1
+        );
+        assert!(reader.contains_join(CrossTableJoinKey::ByAccession("1M17_A")));
+        Ok(())
+    }
 }

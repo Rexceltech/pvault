@@ -5,13 +5,13 @@ use crate::prosite::PrositePattern;
 use crate::reader::search::{spans_1based_overlap, spans1_overlap};
 use crate::reader::{HomologSearchParams, LookupQuery, PrositeScanMode, ProteinDomainArchitecture};
 use crate::service::{
-    FederatedDedupMode, HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec,
-    PrositeSearchDto, SequenceLookupRecordDto, VaultService,
+    FederatedDedupMode, HomologClusterHitDto, HomologSearchDto, LookupEnrichment,
+    MetadataFilterSpec, PrositeSearchDto, SequenceLookupRecordDto, VaultService,
 };
 use pvault_core::search::{
     HomologSearchPassMode, Structural3DiRankKey, compute_karlin_altschul_stats,
 };
-use pvault_core::types::{SeqId, TaxId};
+use pvault_core::types::TaxId;
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
 use rayon::prelude::*;
@@ -114,24 +114,14 @@ pub fn federated_lookup<S: VaultStorage, N: AsRef<str> + Sync>(
     services: &[(N, VaultService<S>)],
     query: LookupQuery<'_>,
     dedup_mode: FederatedDedupMode,
+    enrichment: LookupEnrichment,
 ) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
     if services.is_empty() {
         return Ok(Vec::new());
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
-        let vname_str = vname.as_ref();
-        let mut records = svc.lookup(query)?;
-        for rec in &mut records {
-            if rec.cluster_id != 0
-                || SeqId::new(rec.seq_id)
-                    .and_then(|sid| svc.reader().seq_entry(sid))
-                    .is_some()
-            {
-                rec.vault = Some(vname_str.to_owned());
-            }
-        }
-        return Ok(records);
+        return svc.lookup_with_vault_tag(query, Some(vname.as_ref()), enrichment);
     }
     if matches!(query, LookupQuery::BySeqId(_)) {
         anyhow::bail!(
@@ -150,7 +140,7 @@ pub fn federated_lookup<S: VaultStorage, N: AsRef<str> + Sync>(
 
     let per_vault: Vec<Vec<SequenceLookupRecordDto>> = services
         .par_iter()
-        .map(|(vname, svc)| svc.lookup_pvault_only(query, Some(vname.as_ref())))
+        .map(|(vname, svc)| svc.lookup_pvault_only(query, Some(vname.as_ref()), enrichment))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let mut merged = Vec::new();
@@ -174,7 +164,7 @@ pub fn federated_lookup<S: VaultStorage, N: AsRef<str> + Sync>(
     }
 
     Ok(fallback_p3d_lookup(
-        services, query, dedup_mode, limit_cap, &mut seen,
+        services, query, dedup_mode, enrichment, limit_cap, &mut seen,
     ))
 }
 
@@ -182,6 +172,7 @@ fn fallback_p3d_lookup<S: VaultStorage, N: AsRef<str>>(
     services: &[(N, VaultService<S>)],
     query: LookupQuery<'_>,
     dedup_mode: FederatedDedupMode,
+    enrichment: LookupEnrichment,
     limit_cap: usize,
     seen: &mut CrossVaultDedupSet,
 ) -> Vec<SequenceLookupRecordDto> {
@@ -201,7 +192,7 @@ fn fallback_p3d_lookup<S: VaultStorage, N: AsRef<str>>(
         let (candidate_chain_ids, limit) =
             VaultService::<S>::resolve_p3d_lookup_candidates(&p3d, query);
         for cid in candidate_chain_ids.into_iter().take(limit.get() as usize) {
-            if let Some(dto) = VaultService::<S>::load_p3d_chain_lookup_dto(&p3d, cid) {
+            if let Some(dto) = VaultService::<S>::load_p3d_chain_lookup_dto(&p3d, cid, enrichment) {
                 if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
                     && !seen.insert(&dto.accession, dto.seq_len)
                 {

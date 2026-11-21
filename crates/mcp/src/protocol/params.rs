@@ -86,6 +86,7 @@ impl VaultOverviewParams {
 pub enum LookupIncludeField {
     ClusterDelta = 1,
     Biophysics = 2,
+    Motifs = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<LookupIncludeField>>() == 1);
@@ -95,6 +96,7 @@ define_projection_mask! {
     pub struct LookupProjectionMask(LookupIncludeField) {
         has_cluster_delta => ClusterDelta,
         has_biophysics => Biophysics,
+        has_motifs => Motifs,
     }
 }
 

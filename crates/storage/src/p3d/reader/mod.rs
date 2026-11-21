@@ -194,7 +194,7 @@ pub struct StructureVaultReader<S: VaultStorage = LocalP3dMmapStorage> {
     pub(super) decode_luts: Box<StaticDecodeLutTables>,
     source_breakdown: std::sync::OnceLock<Vec<StructureSourceSummaryDto>>,
     column_stats: std::sync::OnceLock<Box<pvault_core::column_stats::P3dColumnStats>>,
-    pub(super) pipe_presence: std::sync::OnceLock<crate::metadata::UniProtPipePrefixPresence>,
+    pub(super) pipe_presence: crate::metadata::UniProtPipePrefixPresence,
 }
 
 impl StructureVaultReader<LocalP3dMmapStorage> {
@@ -289,13 +289,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             );
         }
 
+        let pipe_presence = companion_p1d.metadata().uniprot_pipe_prefix_presence();
         Ok(Self {
             storage,
             companion_p1d,
             decode_luts,
             source_breakdown: std::sync::OnceLock::new(),
             column_stats: std::sync::OnceLock::new(),
-            pipe_presence: std::sync::OnceLock::new(),
+            pipe_presence,
         })
     }
 

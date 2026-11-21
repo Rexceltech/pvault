@@ -8,8 +8,9 @@ use super::formatting::{
 use super::{decode_seq_string, is_pvault_lookup_record};
 use crate::McpServer;
 use crate::protocol::{
-    LookupAccessionParams, LookupProjectionMask, MAX_MCP_EXPORT_ROWS, McpExportSpec, McpLookupMode,
-    SearchHomologsParams, SearchMode, SearchProjectionMask, Structural3DiSortOrder,
+    LookupAccessionParams, LookupProjectionMask, MAX_MCP_EXPORT_ROWS, McpExportFormat,
+    McpExportSpec, McpLookupMode, SearchHomologsParams, SearchMode, SearchProjectionMask,
+    Structural3DiSortOrder,
 };
 use pvault_core::search::{
     CompositionBiasMode, EValueThreshold, HomologSearchPassMode, ScoringMode,
@@ -19,8 +20,8 @@ use pvault_query::reader::{
     HomologSearchParams as QueryHomologSearchParams, LookupQuery, Structural3DiSearchParams,
 };
 use pvault_query::service::{
-    FederatedDedupMode, HomologSortOrder, MetadataFilterSpec, P3dStructuralSearchHitDto,
-    ResolvedVaultTargets, Structural3DiQueryServices, VaultService,
+    FederatedDedupMode, HomologSortOrder, LookupEnrichment, MetadataFilterSpec,
+    P3dStructuralSearchHitDto, ResolvedVaultTargets, Structural3DiQueryServices, VaultService,
     collect_primary_and_domain_seq_ids_for_chain, execute_3di_search_with_services,
     federated_lookup, federated_resolve_domain_architecture, federated_search_homologs,
     order_service_refs_for_accession,
@@ -121,9 +122,12 @@ fn decode_3di_hit_sequence<S: VaultStorage>(
             .collect();
         return Some(seq_str);
     }
-    svc.lookup(LookupQuery::ExactAccession(&h.accession))
-        .ok()
-        .and_then(|recs| recs.into_iter().next().map(|r| r.sequence))
+    svc.lookup(
+        LookupQuery::ExactAccession(&h.accession),
+        LookupEnrichment::FastSoa,
+    )
+    .ok()
+    .and_then(|recs| recs.into_iter().next().map(|r| r.sequence))
 }
 
 fn materialize_3di_matched_seqs<S: VaultStorage>(
@@ -160,7 +164,10 @@ fn materialize_3di_matched_seqs<S: VaultStorage>(
         return out;
     }
     for hit in hits {
-        if let Ok(records) = svc.lookup(LookupQuery::ExactAccession(&hit.accession)) {
+        if let Ok(records) = svc.lookup(
+            LookupQuery::ExactAccession(&hit.accession),
+            LookupEnrichment::FastSoa,
+        ) {
             for rec in &records {
                 if is_pvault_lookup_record(svc.reader(), rec) {
                     out.insert(rec.seq_id);
@@ -599,10 +606,12 @@ impl<S: VaultStorage> McpServer<S> {
             McpLookupMode::DomainArchitecture => unreachable!(),
         };
 
+        let enrichment = resolve_mcp_lookup_enrichment(mask, export_spec);
         let mut records = federated_lookup(
             targets,
             lookup_query,
             FederatedDedupMode::DeduplicateByAccessionAndLength,
+            enrichment,
         )?;
         if records.is_empty() && matches!(params.mode, McpLookupMode::Exact) {
             records = federated_lookup(
@@ -612,6 +621,7 @@ impl<S: VaultStorage> McpServer<S> {
                     limit: capped_limit,
                 },
                 FederatedDedupMode::DeduplicateByAccessionAndLength,
+                enrichment,
             )?;
         }
         let matched_count = records.len();
@@ -736,12 +746,16 @@ impl<S: VaultStorage> McpServer<S> {
             McpLookupMode::DomainArchitecture => unreachable!(),
         };
 
-        let mut records = svc.lookup(lookup_query)?;
+        let enrichment = resolve_mcp_lookup_enrichment(mask, export_spec);
+        let mut records = svc.lookup(lookup_query, enrichment)?;
         if records.is_empty() && matches!(params.mode, McpLookupMode::Exact) {
-            records = svc.lookup(LookupQuery::AccessionStem {
-                stem: &params.query,
-                limit: capped_limit,
-            })?;
+            records = svc.lookup(
+                LookupQuery::AccessionStem {
+                    stem: &params.query,
+                    limit: capped_limit,
+                },
+                enrichment,
+            )?;
         }
         let matched_count = records.len();
         let mut bm = RoaringBitmap::new();
@@ -824,6 +838,32 @@ struct LookupMatchesPayloadSpec<'a> {
     include_vault_key: bool,
 }
 
+#[inline]
+const fn resolve_mcp_lookup_enrichment(
+    mask: LookupProjectionMask,
+    export_spec: Option<&McpExportSpec>,
+) -> LookupEnrichment {
+    if let Some(exp) = export_spec {
+        match exp.format {
+            McpExportFormat::Fasta => LookupEnrichment::FastSoa,
+            McpExportFormat::Tsv => LookupEnrichment::ExactBiophysics,
+            McpExportFormat::Jsonl => {
+                if mask.has_motifs() {
+                    LookupEnrichment::WithMotifs
+                } else {
+                    LookupEnrichment::ExactBiophysics
+                }
+            }
+        }
+    } else if mask.has_motifs() {
+        LookupEnrichment::WithMotifs
+    } else if mask.has_biophysics() {
+        LookupEnrichment::ExactBiophysics
+    } else {
+        LookupEnrichment::FastSoa
+    }
+}
+
 fn format_lookup_matches_payload(
     spec: LookupMatchesPayloadSpec<'_>,
     records: Vec<pvault_query::service::SequenceLookupRecordDto>,
@@ -832,7 +872,6 @@ fn format_lookup_matches_payload(
     let max_inline = usize::try_from(spec.capped_limit.get()).unwrap_or(usize::MAX);
     let fmt_opts = InlineLookupFormatOptions {
         include_vault_key: spec.include_vault_key,
-        include_matched_motifs: matched_count == 1,
     };
     let previews: Vec<Value> = records
         .into_iter()

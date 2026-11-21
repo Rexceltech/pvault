@@ -91,6 +91,26 @@ pub(crate) enum CliLookupFormat {
     Tsv,
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum)]
+pub(crate) enum CliLookupEnrichment {
+    /// $O(1)$ Section 6 quantized biophysics, zero PROSITE motif scan
+    Fast,
+    /// Exact 19-metric biophysics reusing Section 6 topology, zero PROSITE motif scan
+    Exact,
+    /// Exact 19-metric biophysics plus reverse PROSITE catalog motif scan
+    Motifs,
+}
+
+impl From<CliLookupEnrichment> for pvault_query::service::LookupEnrichment {
+    fn from(e: CliLookupEnrichment) -> Self {
+        match e {
+            CliLookupEnrichment::Fast => Self::FastSoa,
+            CliLookupEnrichment::Exact => Self::ExactBiophysics,
+            CliLookupEnrichment::Motifs => Self::WithMotifs,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Default, ValueEnum)]
 pub(crate) enum CliMsaHeaderFormat {
     #[default]
@@ -628,6 +648,9 @@ pub(crate) struct LookupArgs {
     /// Output format (`fasta`, `json`, or `tsv`)
     #[arg(long, value_enum, default_value_t = CliLookupFormat::Fasta)]
     pub(crate) format: CliLookupFormat,
+    /// Lookup enrichment level (`fast`, `exact`, or `motifs`; defaults to `fast` for FASTA/TSV and `exact` for JSON)
+    #[arg(long, value_enum, ignore_case = true)]
+    pub(crate) enrichment: Option<CliLookupEnrichment>,
 }
 
 #[derive(Args, Debug)]

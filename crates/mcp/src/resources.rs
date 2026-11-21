@@ -696,7 +696,7 @@ fn read_sort_and_projections_schema() -> Value {
             },
             "pvault_lookup_accession": {
                 "default": "Always includes full untruncated sequence inline (with automatic exact -> UniProt stem fallback).",
-                "optional_include": ["biophysics", "cluster_delta"]
+                "optional_include": ["biophysics", "cluster_delta", "motifs"]
             }
         },
         "wide_file_exports": {

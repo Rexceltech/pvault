@@ -412,7 +412,10 @@ fn test_otsa_p31677_and_egfr_p00533_biophysics_lookup_and_p3d_join_oracle() {
 
     // 2. OtsA P31677: full-length (474 aa, BOTH_INTACT, aligned_span = 17..=453) vs DomainSlice 17-453 (NONE)
     let otsa_full_dto = full_svc
-        .lookup(LookupQuery::ExactAccession("sp|P31677|OTSA_ECOLI"))
+        .lookup(
+            LookupQuery::ExactAccession("sp|P31677|OTSA_ECOLI"),
+            pvault_query::service::LookupEnrichment::ExactBiophysics,
+        )
         .unwrap();
     assert_eq!(otsa_full_dto.len(), 1);
     let otsa_rec = &otsa_full_dto[0];
@@ -434,7 +437,10 @@ fn test_otsa_p31677_and_egfr_p00533_biophysics_lookup_and_p3d_join_oracle() {
         "sanity check: un-gated 17-453 slice starts with synthetic SP mimic"
     );
     let otsa_slice_dto = slice_svc
-        .lookup(LookupQuery::ExactAccession("P31677.1/17-453"))
+        .lookup(
+            LookupQuery::ExactAccession("P31677.1/17-453"),
+            pvault_query::service::LookupEnrichment::ExactBiophysics,
+        )
         .unwrap();
     assert_eq!(otsa_slice_dto.len(), 1);
     assert!(!otsa_slice_dto[0].has_intact_n_term());
@@ -458,10 +464,13 @@ fn verify_otsa_egfr_exact_hash_and_p3d_lookup(
 ) {
     let slice_res = aa_vec(&otsa[16..453]);
     let by_hash_full_vault = full_svc
-        .lookup(LookupQuery::BySequenceHash {
-            residues: &slice_res,
-            limit: NonZeroU32::new(8).unwrap(),
-        })
+        .lookup(
+            LookupQuery::BySequenceHash {
+                residues: &slice_res,
+                limit: NonZeroU32::new(8).unwrap(),
+            },
+            pvault_query::service::LookupEnrichment::ExactBiophysics,
+        )
         .unwrap();
     assert_eq!(
         by_hash_full_vault.len(),
@@ -469,20 +478,26 @@ fn verify_otsa_egfr_exact_hash_and_p3d_lookup(
         "must match BOTH intact centroid Q8CORE_ECOLI and fragment tr|Q9FRAG|FRAG_ECOLI without false negatives"
     );
     let by_hash_slice_vault = slice_svc
-        .lookup(LookupQuery::BySequenceHash {
-            residues: &slice_res,
-            limit: NonZeroU32::new(8).unwrap(),
-        })
+        .lookup(
+            LookupQuery::BySequenceHash {
+                residues: &slice_res,
+                limit: NonZeroU32::new(8).unwrap(),
+            },
+            pvault_query::service::LookupEnrichment::ExactBiophysics,
+        )
         .unwrap();
     assert_eq!(by_hash_slice_vault.len(), 1);
     assert_eq!(by_hash_slice_vault[0].accession, "P31677.1/17-453");
 
     let egfr_res = aa_vec(egfr);
     let egfr_by_hash = full_svc
-        .lookup(LookupQuery::BySequenceHash {
-            residues: &egfr_res,
-            limit: NonZeroU32::new(4).unwrap(),
-        })
+        .lookup(
+            LookupQuery::BySequenceHash {
+                residues: &egfr_res,
+                limit: NonZeroU32::new(4).unwrap(),
+            },
+            pvault_query::service::LookupEnrichment::ExactBiophysics,
+        )
         .unwrap();
     assert_eq!(egfr_by_hash.len(), 1);
     assert_eq!(egfr_by_hash[0].accession, "sp|P00533|EGFR_HUMAN");
@@ -490,15 +505,24 @@ fn verify_otsa_egfr_exact_hash_and_p3d_lookup(
     assert!(egfr_by_hash[0].biophysics.tm_helices >= 1);
 
     let bridged_pdb = slice_svc
-        .lookup(LookupQuery::ExactAccession("1M17_A"))
+        .lookup(
+            LookupQuery::ExactAccession("1M17_A"),
+            pvault_query::service::LookupEnrichment::ExactBiophysics,
+        )
         .unwrap();
     assert_eq!(bridged_pdb.len(), 3);
     let pdb_lookup = slice_svc
-        .lookup(LookupQuery::ExactAccession("2GS6_A"))
+        .lookup(
+            LookupQuery::ExactAccession("2GS6_A"),
+            pvault_query::service::LookupEnrichment::ExactBiophysics,
+        )
         .unwrap();
     assert_eq!(pdb_lookup.len(), 1);
     let slice_kin = slice_svc
-        .lookup(LookupQuery::ExactAccession("P00533.1/672-998"))
+        .lookup(
+            LookupQuery::ExactAccession("P00533.1/672-998"),
+            pvault_query::service::LookupEnrichment::ExactBiophysics,
+        )
         .unwrap();
     assert!(!pdb_lookup[0].has_intact_n_term());
     assert!(!pdb_lookup[0].has_intact_c_term());
@@ -509,12 +533,18 @@ fn verify_otsa_egfr_exact_hash_and_p3d_lookup(
     assert_eq!(pdb_lookup[0].biophysics, slice_kin[0].biophysics);
 
     let l1_dto = &slice_svc
-        .lookup(LookupQuery::ExactAccession("P00533.1/1-165"))
+        .lookup(
+            LookupQuery::ExactAccession("P00533.1/1-165"),
+            pvault_query::service::LookupEnrichment::ExactBiophysics,
+        )
         .unwrap()[0];
     assert!(l1_dto.has_intact_n_term() && !l1_dto.has_intact_c_term());
     assert!(l1_dto.biophysics.has_signal_peptide);
     let ctail_dto = &slice_svc
-        .lookup(LookupQuery::ExactAccession("P00533.1/999-1210"))
+        .lookup(
+            LookupQuery::ExactAccession("P00533.1/999-1210"),
+            pvault_query::service::LookupEnrichment::ExactBiophysics,
+        )
         .unwrap()[0];
     assert!(!ctail_dto.has_intact_n_term() && ctail_dto.has_intact_c_term());
 }

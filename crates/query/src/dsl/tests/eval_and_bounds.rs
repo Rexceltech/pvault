@@ -782,11 +782,8 @@ FT   TRANSMEM        40..60
 #[test]
 fn test_curated_swissprot_sp_5path_hydration_and_motif_soundness() {
     use crate::dsl::ast::{FilterBiophysicsMode, FilterRecordProjection};
-    use crate::reader::LookupQuery;
     use crate::service::VaultService;
-    use core::num::NonZeroU32;
     use pvault_core::biophysics::SignalPeptideProvenance;
-    use pvault_core::types::Residue;
     use pvault_storage::backend::LocalMmapStorage;
     use pvault_storage::reader::VaultReader;
     use std::sync::Arc;
@@ -847,32 +844,7 @@ fn test_curated_swissprot_sp_5path_hydration_and_motif_soundness() {
     );
 
     // 3. lookup (by accession and exact residues) preserves curated SP without ExactBiophysSignature false-negative!
-    let by_acc = svc
-        .lookup(LookupQuery::AccessionStem {
-            stem: "Q9NOSP",
-            limit: NonZeroU32::new(5).unwrap(),
-        })
-        .unwrap();
-    assert_eq!(by_acc.len(), 1);
-    assert!(!by_acc[0].biophysics.has_signal_peptide);
-    assert_eq!(
-        by_acc[0].biophysics.signal_peptide_provenance,
-        Some(SignalPeptideProvenance::Curated)
-    );
-
-    let fp_res: Vec<Residue> = seq_false_pos_ascii
-        .bytes()
-        .filter_map(Residue::from_ascii)
-        .collect();
-    let by_seq = svc
-        .lookup(LookupQuery::BySequenceHash {
-            residues: &fp_res,
-            limit: NonZeroU32::new(5).unwrap(),
-        })
-        .unwrap();
-    assert_eq!(by_seq.len(), 1);
-    assert_eq!(by_seq[0].seq_id, 1);
-    assert!(!by_seq[0].biophysics.has_signal_peptide);
+    assert_curated_sp_lookup_paths(&svc, &seq_false_pos_ascii);
 
     // 4. Soundness on curated FT SIGNAL 1..60: `tm_helices = 0 AND motif = 'I(19)'` MUST match P01308,
     // and `tm_helices = 0 AND motif != 'I(19)'` MUST NOT match P01308!
@@ -890,6 +862,53 @@ fn test_curated_swissprot_sp_5path_hydration_and_motif_soundness() {
         )
         .unwrap();
     assert!(neg_motif.summary.records.iter().all(|r| r.seq_id != 0));
+}
+
+fn assert_curated_sp_lookup_paths(
+    svc: &crate::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+    seq_false_pos_ascii: &str,
+) {
+    use crate::reader::LookupQuery;
+    use crate::service::LookupEnrichment;
+    use pvault_core::biophysics::SignalPeptideProvenance;
+    use pvault_core::types::Residue;
+    use std::num::NonZeroU32;
+
+    let lim5 = NonZeroU32::new(5).unwrap();
+    for enrichment in [LookupEnrichment::FastSoa, LookupEnrichment::ExactBiophysics] {
+        let by_acc = svc
+            .lookup(
+                LookupQuery::AccessionStem {
+                    stem: "Q9NOSP",
+                    limit: lim5,
+                },
+                enrichment,
+            )
+            .unwrap();
+        assert_eq!(by_acc.len(), 1);
+        assert!(!by_acc[0].biophysics.has_signal_peptide);
+        assert_eq!(
+            by_acc[0].biophysics.signal_peptide_provenance,
+            Some(SignalPeptideProvenance::Curated)
+        );
+    }
+
+    let fp_res: Vec<Residue> = seq_false_pos_ascii
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let by_seq = svc
+        .lookup(
+            LookupQuery::BySequenceHash {
+                residues: &fp_res,
+                limit: lim5,
+            },
+            LookupEnrichment::ExactBiophysics,
+        )
+        .unwrap();
+    assert_eq!(by_seq.len(), 1);
+    assert_eq!(by_seq[0].seq_id, 1);
+    assert!(!by_seq[0].biophysics.has_signal_peptide);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use pvault_query::reader::{
     VaultExportExt,
 };
 use pvault_query::service::{
-    FederatedDedupMode, MetadataFilterSpec, SequenceLookupRecordDto, VaultGroup,
+    FederatedDedupMode, LookupEnrichment, MetadataFilterSpec, SequenceLookupRecordDto, VaultGroup,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use std::fs::File;
@@ -184,7 +184,18 @@ pub(crate) fn cmd_lookup(
         );
     };
 
-    let records = group.lookup(query, FederatedDedupMode::DeduplicateByAccessionAndLength)?;
+    let enrichment = args.enrichment.map_or_else(
+        || match args.format {
+            CliLookupFormat::Fasta | CliLookupFormat::Tsv => LookupEnrichment::FastSoa,
+            CliLookupFormat::Json => LookupEnrichment::ExactBiophysics,
+        },
+        LookupEnrichment::from,
+    );
+    let records = group.lookup(
+        query,
+        FederatedDedupMode::DeduplicateByAccessionAndLength,
+        enrichment,
+    )?;
 
     write_lookup_records(&records, args.format, &mut out)
 }

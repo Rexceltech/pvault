@@ -138,15 +138,47 @@ fn test_stage_b_mcp_mutagenesis_span_and_lookup_motif_wire() -> anyhow::Result<(
             .is_err()
     );
 
-    // `pvault_lookup_accession` inline compact motif emits `"span": {"start", "end"}` (`0` legacy start_pos/end_pos)!
-    let lookup_hom0 = server.call_tool(
+    // `pvault_lookup_accession` orthogonal `include`: `["biophysics"]` omits `matched_motifs`,
+    // `["motifs"]` emits compact motifs without `biophysics`, and `["biophysics", "motifs"]` emits both
+    // with `"span": {"start", "end"}` (`0` legacy start_pos/end_pos; `INV-LOOKUP-FASTPATH-1`).
+    let lookup_bio_only = server.call_tool(
         "pvault_lookup_accession",
         &json!({
             "query": "HOM_00",
             "include": ["biophysics"]
         }),
     )?;
+    assert!(lookup_bio_only["matches"][0].get("biophysics").is_some());
+    assert!(
+        lookup_bio_only["matches"][0]
+            .get("matched_motifs")
+            .is_none()
+    );
+
+    let lookup_motifs_only = server.call_tool(
+        "pvault_lookup_accession",
+        &json!({
+            "query": "HOM_00",
+            "include": ["motifs"]
+        }),
+    )?;
+    assert!(lookup_motifs_only["matches"][0].get("biophysics").is_none());
+    assert!(
+        !lookup_motifs_only["matches"][0]["matched_motifs"]
+            .as_array()
+            .expect("HOM_00 motifs standalone")
+            .is_empty()
+    );
+
+    let lookup_hom0 = server.call_tool(
+        "pvault_lookup_accession",
+        &json!({
+            "query": "HOM_00",
+            "include": ["biophysics", "motifs"]
+        }),
+    )?;
     let rec0 = &lookup_hom0["matches"][0];
+    assert!(rec0.get("biophysics").is_some());
     let matched_motifs = rec0["matched_motifs"]
         .as_array()
         .expect("HOM_00 has @kinase_dfg motif");

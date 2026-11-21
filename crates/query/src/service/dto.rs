@@ -284,6 +284,67 @@ impl FederatedDedupMode {
     }
 }
 
+/// Closed 3-variant enrichment policy for sequence lookup (`Option<LookupEnrichment>` is 1 byte;
+/// `INV-LOOKUP-FASTPATH-1`).
+///
+/// Decouples heavy per-row enrichment (exact residue biophysics and the ~1,300-pattern PROSITE
+/// catalog reverse motif scan) from sub-millisecond accession, prefix, stem, and hash lookups.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupEnrichment {
+    /// $O(1)$ Section 6 `SoaBiophysView` + `PVOVF1` quantized biophysics (zero residue scan,
+    /// zero PROSITE motif scan). Falls back to exact residue hydration only when Section 6 is absent.
+    #[default]
+    #[serde(rename = "fast")]
+    FastSoa = 1,
+    /// Exact 19-metric biophysics reusing persisted Section 6 + `PVOVF1` topology (zero Hessa/Lupas/SP/IDR
+    /// recomputation, zero PROSITE motif scan). Guarantees 1:1 parity with `StructureSceneDto.biophysics`.
+    #[serde(rename = "exact")]
+    ExactBiophysics = 2,
+    /// Exact 19-metric biophysics plus full reverse PROSITE catalog motif scan (`matched_motifs`).
+    #[serde(rename = "motifs")]
+    WithMotifs = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<LookupEnrichment>>() == 1);
+
+impl LookupEnrichment {
+    /// Canonical wire string representation (`"fast"`, `"exact"`, `"motifs"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FastSoa => "fast",
+            Self::ExactBiophysics => "exact",
+            Self::WithMotifs => "motifs",
+        }
+    }
+
+    /// Parses a wire enrichment token (`"fast"`, `"exact"`, `"motifs"`, case-insensitive ASCII).
+    #[inline]
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("fast") {
+            Some(Self::FastSoa)
+        } else if trimmed.eq_ignore_ascii_case("exact") {
+            Some(Self::ExactBiophysics)
+        } else if trimmed.eq_ignore_ascii_case("motifs") {
+            Some(Self::WithMotifs)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff this policy requests the reverse PROSITE motif catalog scan.
+    #[inline]
+    #[must_use]
+    pub const fn includes_motifs(self) -> bool {
+        matches!(self, Self::WithMotifs)
+    }
+}
+
 /// Serializable DTO for a looked-up sequence record (`GET /api/v1/lookup`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SequenceLookupRecordDto {

@@ -15,7 +15,7 @@ use pvault_query::dsl::{FilterClusterSortOrder, FilterPageRequest, FilterSortOrd
 use pvault_query::reader::{HomologSearchParams, LookupQuery, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
     ColabFoldSynthesisOptions, FederatedClusterFilterPageRequest, FederatedDedupMode,
-    MetadataFilterSpec,
+    LookupEnrichment, MetadataFilterSpec,
 };
 use std::hint::black_box;
 use std::num::NonZeroU32;
@@ -136,13 +136,18 @@ fn bench_vault_group_lookup(c: &mut Criterion) {
         let grp = common::uniref30_single_group();
         let q = LookupQuery::ExactAccession(&fx.u30_acc);
         let _ = grp
-            .lookup(q, FederatedDedupMode::DeduplicateByAccessionAndLength)
+            .lookup(
+                q,
+                FederatedDedupMode::DeduplicateByAccessionAndLength,
+                LookupEnrichment::FastSoa,
+            )
             .expect("warm u30_only exact lookup");
         b.iter(|| {
             let recs = grp
                 .lookup(
                     black_box(q),
                     FederatedDedupMode::DeduplicateByAccessionAndLength,
+                    LookupEnrichment::FastSoa,
                 )
                 .expect("u30_only exact lookup");
             black_box(recs.len())
@@ -152,13 +157,18 @@ fn bench_vault_group_lookup(c: &mut Criterion) {
         let grp = common::envdb_single_group();
         let q = LookupQuery::ExactAccession(&fx.env_acc);
         let _ = grp
-            .lookup(q, FederatedDedupMode::DeduplicateByAccessionAndLength)
+            .lookup(
+                q,
+                FederatedDedupMode::DeduplicateByAccessionAndLength,
+                LookupEnrichment::FastSoa,
+            )
             .expect("warm envdb_only exact lookup");
         b.iter(|| {
             let recs = grp
                 .lookup(
                     black_box(q),
                     FederatedDedupMode::DeduplicateByAccessionAndLength,
+                    LookupEnrichment::FastSoa,
                 )
                 .expect("envdb_only exact lookup");
             black_box(recs.len())
@@ -168,13 +178,18 @@ fn bench_vault_group_lookup(c: &mut Criterion) {
         let grp = common::u30_envdb_group();
         let q = LookupQuery::ExactAccession(&fx.env_acc);
         let _ = grp
-            .lookup(q, FederatedDedupMode::DeduplicateByAccessionAndLength)
+            .lookup(
+                q,
+                FederatedDedupMode::DeduplicateByAccessionAndLength,
+                LookupEnrichment::FastSoa,
+            )
             .expect("warm group_u30_envdb exact lookup");
         b.iter(|| {
             let recs = grp
                 .lookup(
                     black_box(q),
                     FederatedDedupMode::DeduplicateByAccessionAndLength,
+                    LookupEnrichment::FastSoa,
                 )
                 .expect("group_u30_envdb exact lookup");
             black_box(recs.len())
@@ -192,13 +207,18 @@ fn bench_vault_group_lookup(c: &mut Criterion) {
             limit: lim10,
         };
         let _ = grp
-            .lookup(q, FederatedDedupMode::DeduplicateByAccessionAndLength)
+            .lookup(
+                q,
+                FederatedDedupMode::DeduplicateByAccessionAndLength,
+                LookupEnrichment::FastSoa,
+            )
             .expect("warm u30_only prefix lookup");
         b.iter(|| {
             let recs = grp
                 .lookup(
                     black_box(q),
                     FederatedDedupMode::DeduplicateByAccessionAndLength,
+                    LookupEnrichment::FastSoa,
                 )
                 .expect("u30_only prefix lookup");
             black_box(recs.len())
@@ -211,13 +231,18 @@ fn bench_vault_group_lookup(c: &mut Criterion) {
             limit: lim10,
         };
         let _ = grp
-            .lookup(q, FederatedDedupMode::DeduplicateByAccessionAndLength)
+            .lookup(
+                q,
+                FederatedDedupMode::DeduplicateByAccessionAndLength,
+                LookupEnrichment::FastSoa,
+            )
             .expect("warm envdb_only prefix lookup");
         b.iter(|| {
             let recs = grp
                 .lookup(
                     black_box(q),
                     FederatedDedupMode::DeduplicateByAccessionAndLength,
+                    LookupEnrichment::FastSoa,
                 )
                 .expect("envdb_only prefix lookup");
             black_box(recs.len())
@@ -230,13 +255,18 @@ fn bench_vault_group_lookup(c: &mut Criterion) {
             limit: lim10,
         };
         let _ = grp
-            .lookup(q, FederatedDedupMode::DeduplicateByAccessionAndLength)
+            .lookup(
+                q,
+                FederatedDedupMode::DeduplicateByAccessionAndLength,
+                LookupEnrichment::FastSoa,
+            )
             .expect("warm group_u30_envdb prefix lookup");
         b.iter(|| {
             let recs = grp
                 .lookup(
                     black_box(q),
                     FederatedDedupMode::DeduplicateByAccessionAndLength,
+                    LookupEnrichment::FastSoa,
                 )
                 .expect("group_u30_envdb prefix lookup");
             black_box(recs.len())
@@ -257,6 +287,7 @@ fn bench_vault_group_lookup(c: &mut Criterion) {
                 .lookup(
                     black_box(q),
                     FederatedDedupMode::DeduplicateByAccessionAndLength,
+                    LookupEnrichment::FastSoa,
                 )
                 .expect("u30_only seq_hash lookup");
             black_box(recs.len())
@@ -273,6 +304,7 @@ fn bench_vault_group_lookup(c: &mut Criterion) {
                 .lookup(
                     black_box(q),
                     FederatedDedupMode::DeduplicateByAccessionAndLength,
+                    LookupEnrichment::FastSoa,
                 )
                 .expect("envdb_only seq_hash lookup");
             black_box(recs.len())
@@ -289,6 +321,7 @@ fn bench_vault_group_lookup(c: &mut Criterion) {
                 .lookup(
                     black_box(q),
                     FederatedDedupMode::DeduplicateByAccessionAndLength,
+                    LookupEnrichment::FastSoa,
                 )
                 .expect("group_u30_envdb seq_hash lookup");
             black_box(recs.len())

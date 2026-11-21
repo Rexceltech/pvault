@@ -158,7 +158,10 @@ fn test_vault_service_inspect_overview_filter_and_3d_geometry() -> anyhow::Resul
 fn assert_service_metadata_and_spans(
     service: &VaultService<LocalMmapStorage>,
 ) -> anyhow::Result<()> {
-    let lookup_recs = service.lookup(LookupQuery::ExactAccession("P99901/1-20"))?;
+    let lookup_recs = service.lookup(
+        LookupQuery::ExactAccession("P99901/1-20"),
+        crate::service::LookupEnrichment::FastSoa,
+    )?;
     assert_eq!(lookup_recs.len(), 1);
     assert_eq!(
         lookup_recs[0].taxon_label.as_deref(),
@@ -484,6 +487,98 @@ fn test_inspect_cluster_ranks_high_occupancy_conserved_columns_above_gapped_colu
     assert_eq!(second_last.col_1based, 3);
     assert!((second_last.conservation - 0.667).abs() < 1e-2);
     assert!((second_last.occupancy - 1.0).abs() < 1e-3);
+
+    Ok(())
+}
+
+#[test]
+fn test_lookup_enrichment_policies_and_section6_topology_reuse() -> anyhow::Result<()> {
+    use crate::service::LookupEnrichment;
+    use pvault_core::biophysics::BiophysicsSummaryDto;
+    use pvault_core::types::{PolypeptideSlice, Residue, SequenceTermini};
+
+    assert_eq!(
+        LookupEnrichment::parse_str("fast"),
+        Some(LookupEnrichment::FastSoa)
+    );
+    assert_eq!(
+        LookupEnrichment::parse_str("EXACT"),
+        Some(LookupEnrichment::ExactBiophysics)
+    );
+    assert_eq!(
+        LookupEnrichment::parse_str("Motifs"),
+        Some(LookupEnrichment::WithMotifs)
+    );
+    assert_eq!(LookupEnrichment::parse_str("bogus"), None);
+    assert!(!LookupEnrichment::FastSoa.includes_motifs());
+    assert!(!LookupEnrichment::ExactBiophysics.includes_motifs());
+    assert!(LookupEnrichment::WithMotifs.includes_motifs());
+
+    // Sequence containing @kinase_dfg motif ("VDFG" at pos 10..=17) plus amphipathic/charged flanks
+    let seq_str = "MKKLVVLLADFGVAAKKDEEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQ";
+    let a3m = format!("#KinaseTestFam\n>P12345_KIN\n{seq_str}\n");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    pvault_ingest::parse_a3m_stream(Cursor::new(a3m.as_bytes()), "KinaseTestFam", |c| {
+        writer.add_cluster(c)
+    })?;
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("enrichment_test.pvault");
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(Arc::clone(&reader));
+    let q = LookupQuery::ExactAccession("P12345_KIN");
+
+    let fast_recs = service.lookup(q, LookupEnrichment::FastSoa)?;
+    let exact_recs = service.lookup(q, LookupEnrichment::ExactBiophysics)?;
+    let motif_recs = service.lookup(q, LookupEnrichment::WithMotifs)?;
+    assert_eq!(fast_recs.len(), 1);
+    assert_eq!(exact_recs.len(), 1);
+    assert_eq!(motif_recs.len(), 1);
+
+    // FastSoa and ExactBiophysics execute 0 PROSITE motif scans; WithMotifs populates matched_motifs
+    assert!(fast_recs[0].matched_motifs.is_empty());
+    assert!(exact_recs[0].matched_motifs.is_empty());
+    assert!(!motif_recs[0].matched_motifs.is_empty());
+
+    // Section 6 topology reuse in hydrate_biophysics_for_vault_seq is 100% bit-exact with from_polypeptide
+    let residues: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+    let view = reader.index_view();
+    let termini = view
+        .soa_biophys()
+        .map_or(SequenceTermini::NONE, |s| s.seq_termini(0));
+    let expected_exact =
+        BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::with_termini(&residues, termini));
+    assert_eq!(exact_recs[0].biophysics, expected_exact);
+    assert_eq!(motif_recs[0].biophysics, expected_exact);
+    assert_eq!(
+        fast_recs[0].biophysics.tm_helices,
+        expected_exact.tm_helices
+    );
+    assert_eq!(
+        fast_recs[0].biophysics.has_signal_peptide,
+        expected_exact.has_signal_peptide
+    );
+    assert_eq!(
+        fast_recs[0].biophysics.coiled_coils,
+        expected_exact.coiled_coils
+    );
+    assert_eq!(
+        fast_recs[0].biophysics.longest_idr,
+        expected_exact.longest_idr
+    );
+
+    // Empty-residue slice must never inherit non-zero stored topology
+    let empty_bio = crate::dsl::eval::hydrate_biophysics_for_vault_seq(
+        PolypeptideSlice::with_termini(&[], SequenceTermini::NONE),
+        view.soa_biophys().as_ref(),
+        0,
+        false,
+    );
+    assert_eq!(empty_bio.tm_helices, 0);
+    assert!(!empty_bio.has_signal_peptide);
+    assert_eq!(empty_bio.coiled_coils, 0);
+    assert_eq!(empty_bio.longest_idr, 0);
 
     Ok(())
 }

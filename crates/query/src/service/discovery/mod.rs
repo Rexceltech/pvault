@@ -32,8 +32,9 @@ use crate::reader::{
     build_pooled_epistasis_table,
 };
 use crate::service::{
-    HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec, PrositeSampleHitDto,
-    PrositeSearchDto, SearchResultWithBitmap, SequenceLookupRecordDto, VaultService,
+    HomologClusterHitDto, HomologSearchDto, LookupEnrichment, MetadataFilterSpec,
+    PrositeSampleHitDto, PrositeSearchDto, SearchResultWithBitmap, SequenceLookupRecordDto,
+    VaultService,
 };
 use bytes::Bytes;
 use pvault_core::types::{
@@ -195,6 +196,45 @@ fn extract_pdb_entry_and_chain_id(raw: &str) -> Option<(String, String)> {
     }
 }
 
+struct LookupBiophysHydrationCtx<'a> {
+    soa_opt: Option<pvault_core::biophysics::SoaBiophysView<'a>>,
+    cluster_seq_offsets: &'a [u32],
+    curated_sp: bool,
+    sp_prov: pvault_core::biophysics::SignalPeptideProvenance,
+    enrichment: LookupEnrichment,
+}
+
+impl LookupBiophysHydrationCtx<'_> {
+    #[inline]
+    fn hydrate_for_seq(
+        &self,
+        poly: pvault_core::types::PolypeptideSlice<'_>,
+        seq_idx: usize,
+        seq_len: u16,
+    ) -> pvault_core::biophysics::BiophysicsSummaryDto {
+        let prefer_soa = matches!(self.enrichment, LookupEnrichment::FastSoa)
+            || (poly.residues().is_empty() && seq_len > 0);
+        if prefer_soa
+            && let Some(ref soa) = self.soa_opt
+            && let Some(dto) =
+                pvault_core::biophysics::BiophysicsSummaryDto::from_soa_quantized_with_clusters(
+                    soa,
+                    seq_idx,
+                    seq_len,
+                    self.cluster_seq_offsets,
+                )
+        {
+            return dto.with_sp_provenance(self.sp_prov);
+        }
+        crate::dsl::eval::hydrate_biophysics_for_vault_seq(
+            poly,
+            self.soa_opt.as_ref(),
+            seq_idx,
+            self.curated_sp,
+        )
+    }
+}
+
 impl<S: VaultStorage> VaultService<S> {
     pub(super) fn resolve_p3d_lookup_candidates(
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
@@ -245,11 +285,35 @@ impl<S: VaultStorage> VaultService<S> {
     pub(super) fn load_p3d_chain_lookup_dto(
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         cid: pvault_core::types::P3dChainId,
+        enrichment: LookupEnrichment,
     ) -> Option<SequenceLookupRecordDto> {
         let resolved = p3d.load_chain(cid).ok()?;
         let termini = resolved.termini;
         let poly = pvault_core::types::PolypeptideSlice::with_termini(&resolved.residues, termini);
-        let biophysics = pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(poly);
+        let seq_len = resolved.span.len_u16();
+        let p1d_reader = p3d.companion_p1d();
+        let p1d_view = p1d_reader.index_view();
+        let p1d_matches_full_chain = SeqId::new(cid.get())
+            .and_then(|sid| p1d_view.seq_entry(sid))
+            .is_some_and(|e| usize::from(e.seq_len) == resolved.residues.len());
+        let biophysics = if p1d_matches_full_chain {
+            let curated_sp = p1d_reader.has_curated_signal_peptide();
+            let sp_prov = if curated_sp {
+                pvault_core::biophysics::SignalPeptideProvenance::Curated
+            } else {
+                pvault_core::biophysics::SignalPeptideProvenance::Predicted
+            };
+            let ctx = LookupBiophysHydrationCtx {
+                soa_opt: p1d_view.soa_biophys(),
+                cluster_seq_offsets: p1d_view.clusters().seq_offsets(),
+                curated_sp,
+                sp_prov,
+                enrichment,
+            };
+            ctx.hydrate_for_seq(poly, cid.get() as usize, seq_len)
+        } else {
+            pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(poly)
+        };
         let sequence: String = resolved
             .residues
             .iter()
@@ -259,12 +323,15 @@ impl<S: VaultStorage> VaultService<S> {
         let taxon_label = resolved
             .tax_id
             .map(|tid| p3d.metadata().taxon_display_label(tid));
-        let matched_motifs = crate::prosite::scan_sequence_motifs_in::<Member>(
-            poly,
-            Some(&resolved.states_3di),
-            true,
-        );
-        let seq_len = resolved.span.len_u16();
+        let matched_motifs = if enrichment.includes_motifs() {
+            crate::prosite::scan_sequence_motifs_in::<Member>(
+                poly,
+                Some(&resolved.states_3di),
+                true,
+            )
+        } else {
+            Vec::new()
+        };
         let aligned_span = MemberSpan1::from_raw_1based(1, seq_len);
         let canonical_span =
             (seq_len > 0).then(|| pvault_core::types::CanonicalSpan1::from(resolved.span));
@@ -297,19 +364,34 @@ impl<S: VaultStorage> VaultService<S> {
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         candidate_chain_ids: Vec<pvault_core::types::P3dChainId>,
         limit: usize,
+        enrichment: LookupEnrichment,
     ) -> Vec<SequenceLookupRecordDto> {
         candidate_chain_ids
             .into_iter()
             .take(limit)
-            .filter_map(|cid| Self::load_p3d_chain_lookup_dto(p3d, cid))
+            .filter_map(|cid| Self::load_p3d_chain_lookup_dto(p3d, cid, enrichment))
             .collect()
     }
 
-    /// Executes a sub-millisecond [`LookupQuery`] and maps the records to serializable [`SequenceLookupRecordDto`]s,
-    /// bridging full-length precursor sequence hashes and primary/secondary `UniProt` accession aliases
-    /// across the companion `.p3d` vault when `.pvault` stores domain slices.
-    pub fn lookup(&self, query: LookupQuery<'_>) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
-        let records = self.lookup_pvault_only(query, None)?;
+    /// Executes a sub-millisecond [`LookupQuery`] with explicit [`LookupEnrichment`] and maps the
+    /// records to serializable [`SequenceLookupRecordDto`]s, bridging full-length precursor sequence
+    /// hashes and primary/secondary `UniProt` accession aliases across the companion `.p3d` vault
+    /// when `.pvault` stores domain slices (`INV-LOOKUP-FASTPATH-1`).
+    pub fn lookup(
+        &self,
+        query: LookupQuery<'_>,
+        enrichment: LookupEnrichment,
+    ) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
+        self.lookup_with_vault_tag(query, None, enrichment)
+    }
+
+    pub(super) fn lookup_with_vault_tag(
+        &self,
+        query: LookupQuery<'_>,
+        vault_name: Option<&str>,
+        enrichment: LookupEnrichment,
+    ) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
+        let records = self.lookup_pvault_only(query, vault_name, enrichment)?;
         if !records.is_empty() {
             return Ok(records);
         }
@@ -320,6 +402,7 @@ impl<S: VaultStorage> VaultService<S> {
                     p3d,
                     candidate_chain_ids,
                     limit.get() as usize,
+                    enrichment,
                 ));
             }
         }
@@ -1294,6 +1377,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         query: LookupQuery<'_>,
         vault_name: Option<&str>,
+        enrichment: LookupEnrichment,
     ) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
         let mut records = self.reader.lookup_sequences(query)?;
         if let Some(ref mask) = self.universe_mask {
@@ -1307,49 +1391,44 @@ impl<S: VaultStorage> VaultService<S> {
         {
             self.lookup_pvault_records_via_p3d_aliases(p3d, query, &mut records);
         }
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let view = self.reader.index_view();
-        let soa_opt = view.soa_biophys();
         let curated_sp = self.reader.has_curated_signal_peptide();
         let sp_prov = if curated_sp {
             pvault_core::biophysics::SignalPeptideProvenance::Curated
         } else {
             pvault_core::biophysics::SignalPeptideProvenance::Predicted
         };
+        let bio_ctx = LookupBiophysHydrationCtx {
+            soa_opt: view.soa_biophys(),
+            cluster_seq_offsets: view.clusters().seq_offsets(),
+            curated_sp,
+            sp_prov,
+            enrichment,
+        };
         let meta_index = self.reader.metadata();
         let owned_vault = vault_name.map(str::to_owned);
         Ok(records
             .into_iter()
             .map(|r| {
-                let termini = soa_opt
+                let seq_idx = r.seq_id.get() as usize;
+                let termini = bio_ctx
+                    .soa_opt
                     .as_ref()
                     .map_or(pvault_core::types::SequenceTermini::NONE, |soa| {
-                        soa.seq_termini(r.seq_id.get() as usize)
+                        soa.seq_termini(seq_idx)
                     });
-                let poly =
-                    pvault_core::types::PolypeptideSlice::with_termini(&r.residues, termini);
-                let biophysics = if r.residues.is_empty()
-                    && r.seq_len > 0
-                    && let Some(ref soa) = soa_opt
-                    && let Some(dto) = pvault_core::biophysics::BiophysicsSummaryDto::from_soa_quantized_with_clusters(
-                        soa,
-                        r.seq_id.get() as usize,
-                        r.seq_len,
-                        view.clusters().seq_offsets(),
-                    )
-                {
-                    dto.with_sp_provenance(sp_prov)
-                } else {
-                    crate::dsl::eval::hydrate_biophysics_for_vault_seq(
-                        poly,
-                        soa_opt.as_ref(),
-                        r.seq_id.get() as usize,
-                        curated_sp,
-                    )
-                };
+                let poly = pvault_core::types::PolypeptideSlice::with_termini(&r.residues, termini);
+                let biophysics = bio_ctx.hydrate_for_seq(poly, seq_idx, r.seq_len);
                 let sequence = r.residues_ascii();
-                let matched_motifs =
-                    crate::prosite::scan_sequence_motifs_in::<Member>(poly, None, true);
+                let matched_motifs = if enrichment.includes_motifs() {
+                    crate::prosite::scan_sequence_motifs_in::<Member>(poly, None, true)
+                } else {
+                    Vec::new()
+                };
                 let taxon_label = r.tax_id.map(|tid| meta_index.taxon_display_label(tid));
                 let has_3d = self.has_3d_for_seq(r.seq_id);
                 SequenceLookupRecordDto {

@@ -1945,7 +1945,10 @@ fn test_rpab4_rs21_non_homologous_rejection_at_all_vault_sizes_and_pass3a_isolat
         let has3d_bm = svc.evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?;
         assert_eq!(has3d_bm.iter().collect::<Vec<_>>(), vec![2]);
         for (sid_raw, expected_3d) in [(0u32, false), (1, false), (2, true)] {
-            let rec = &svc.lookup(LookupQuery::BySeqId(SeqId::new(sid_raw).unwrap()))?[0];
+            let rec = &svc.lookup(
+                LookupQuery::BySeqId(SeqId::new(sid_raw).unwrap()),
+                crate::service::LookupEnrichment::FastSoa,
+            )?[0];
             assert_eq!(rec.has_3d, expected_3d);
             let cid = pvault_core::types::ClusterId::new(sid_raw).unwrap();
             assert_eq!(svc.cluster_has_3d(cid), expected_3d);

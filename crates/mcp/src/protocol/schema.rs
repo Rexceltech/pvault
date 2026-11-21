@@ -32,7 +32,7 @@ fn schema_lookup_accession() -> Value {
                     "description": "Lookup mode (default 'exact')."
                 },
                 "limit": { "type": "integer", "description": "Max matches (default 5)." },
-                "include": { "type": "array", "description": "'cluster_delta', 'biophysics'." },
+                "include": { "type": "array", "description": "'cluster_delta', 'biophysics', 'motifs'." },
                 "output_path": { "type": "string", "description": "Export (.tsv, .jsonl, .fasta)." }
             }
         }

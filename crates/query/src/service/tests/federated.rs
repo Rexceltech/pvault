@@ -501,6 +501,7 @@ fn test_cross_vault_dedup_set_and_vault_provenance_policy() -> anyhow::Result<()
             limit: NonZeroU32::new(10).unwrap(),
         },
         FederatedDedupMode::DeduplicateByAccessionAndLength,
+        crate::service::LookupEnrichment::FastSoa,
     )?;
     assert_eq!(single_hits.len(), 1);
     assert_eq!(single_hits[0].vault, None);
@@ -516,6 +517,7 @@ fn test_cross_vault_dedup_set_and_vault_provenance_policy() -> anyhow::Result<()
             limit: NonZeroU32::new(10).unwrap(),
         },
         FederatedDedupMode::DeduplicateByAccessionAndLength,
+        crate::service::LookupEnrichment::FastSoa,
     )?;
     assert_eq!(
         multi_hits.len(),

@@ -281,6 +281,9 @@ impl<S: VaultStorage> VaultService<S> {
     /// with zero unverified accession/length fallbacks.
     #[must_use]
     pub fn has_3d_for_seq(&self, seq_id: SeqId) -> bool {
+        let Some(ref p3d) = self.structure_vault else {
+            return false;
+        };
         if self.reader.seq_entry(seq_id).is_none() {
             return false;
         }
@@ -290,9 +293,6 @@ impl<S: VaultStorage> VaultService<S> {
         {
             return false;
         }
-        let Some(ref p3d) = self.structure_vault else {
-            return false;
-        };
         if self.is_coindexed_p3d() {
             return u64::from(seq_id.get()) < p3d.index_view().header().num_chains;
         }
