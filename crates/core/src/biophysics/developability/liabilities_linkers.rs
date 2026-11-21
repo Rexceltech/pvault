@@ -192,11 +192,12 @@ fn build_linker_audit_entry_resolved_anchors(
     } else {
         spec.base_class.to_owned()
     };
-    let raw_dist_a = anchor_ca_pair.map(|(ca_a, ca_b)| {
+    let raw_dist_a = anchor_ca_pair.and_then(|(ca_a, ca_b)| {
         let dx = ca_b[0] - ca_a[0];
         let dy = ca_b[1] - ca_a[1];
         let dz = ca_b[2] - ca_a[2];
-        (dx * dx + dy * dy + dz * dz).sqrt()
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        dist.is_finite().then_some(dist)
     });
     let end_to_end_distance_a = raw_dist_a.map(round_2dp);
     let (protease_liability, is_geometrically_strained) = match spec.origin {
@@ -377,4 +378,41 @@ pub fn audit_inter_domain_linkers_with_optional_ca(
     scan_inter_domain_linkers_with_anchor_lookup(residues, domain_spans, intent, |a, b| {
         resolve_optional_anchor_pair(ca_coords, a, b)
     })
+}
+
+#[cfg(test)]
+mod non_finite_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_anchor_coords_yield_none_distance_and_unstrained() {
+        let seq: Vec<Residue> = b"AAAAAGGGGSGGGGSAAAAA"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+            .collect();
+        let n = seq.len();
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut coords = vec![[0.0f32, 0.0, 0.0]; n];
+            coords[n - 5] = [bad, 0.0, 0.0];
+            let audited = audit_inter_domain_linkers(
+                &seq,
+                &[],
+                Some(&coords),
+                ConstructCompartmentIntent::Cytosolic,
+            );
+            assert_eq!(
+                audited.len(),
+                1,
+                "expected single engineered (G4S)2 linker match for {bad}"
+            );
+            assert_eq!(
+                audited[0].end_to_end_distance_a, None,
+                "non-finite anchor coord ({bad}) must yield end_to_end_distance_a == None"
+            );
+            assert!(
+                !audited[0].is_geometrically_strained,
+                "non-finite anchor coord ({bad}) must never trigger is_geometrically_strained"
+            );
+        }
+    }
 }
