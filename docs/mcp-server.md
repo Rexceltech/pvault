@@ -7,6 +7,7 @@
 ## 1. Key Design Principles for AI Agents
 
 - **Lean 8-Tool Surface (`< 8,192 B` `tools/list`)**: The entire `tools/list` schema fits under `8 KiB` (`INV-5.1`), minimizing baseline system-prompt token overhead across agent turns.
+- **Session-Level Scientific Guardrails (`initialize.instructions` & `pvault://guides/scientific-accuracy`)**: The `initialize` handshake returns a compact `instructions` block directing agents to read `pvault://guides/scientific-accuracy` before interpreting biophysical pre-screens or Construct Audit verdicts, while encoding key base-rate and scope guardrails (`coiled_coils`, `longest_idr`, `SKIPPED`/`Info`) inline with zero per-call response bloat.
 - **Hard `< 16,384 B` Response Ceiling (`INV-5.1`)**: Every `tools/call` JSON-RPC response from `pvault-mcp` is strictly bounded under `16,384` bytes (`16 KiB`) via 4-stage adaptive compaction so large MSAs, multi-subunit construct audits, or millions of sequence hits never overflow an LLM's context window.
 - **Narrow Inline Defaults vs. Wide File Exports (`SELECT` & `output_path`)**:
   - **Inline previews**: `pvault_lookup_accession` returns full untruncated sequences inline by default (falling back from exact accession to UniProt stem automatically). `pvault_query` returns narrow core projections (~100 B/row, zero `.pvpack` `HeaderPage` decompression) by default when `SELECT` is omitted, and honors explicit `SELECT <cols>` (e.g. `SELECT accession, description, gravy, sequence`) plus opt-in `histograms: true` (default `false`). `pvault_search_homologs` and `pvault_vault_overview` accept an explicit `include` array for richer inline fields.
@@ -84,6 +85,7 @@ To keep the 8-tool `tools/list` schema compact (`< 16 KiB`), `pvault-mcp` expose
 | `pvault://schema/prosite-and-3di` | Authoritative PROSITE/ELM pattern token syntax (`[ABC]`, `{DEF}`, `x(n,m)`, `<`, `>`) and the 20-state Foldseek `3Di` structural alphabet (`A..=T`) mapped to 3D backbone geometry. |
 | `pvault://schema/sort-and-projections` | Valid `ORDER BY` sort keys for `pvault_query` (sequence & `GROUP BY cluster`) and `sort` enums for `pvault_search_homologs`, `SELECT` column projections, opt-in `histograms`, and `.tsv`/`.jsonl`/`.fasta` `output_path` exports. |
 | `pvault://guides/workflows` | Canonical 3-step multi-tool agent recipes chaining `pvault_search_homologs` $\rightarrow$ `@h_xxxx` $\rightarrow$ `pvault_query` $\rightarrow$ `pvault_inspect_cluster` / `pvault_evaluate_construct` / `pvault_materialize_msa`. |
+| `pvault://guides/scientific-accuracy` | **Required agent reading**: compact `< 4,096 B` summary of exactness tiers (deterministic physics vs. WT-template 3D vs. fast CPU pre-screens), headline oracle benchmarks, base-rate/blind-spot rules (`coiled_coils`, `longest_idr`, `tm_helices`, `has_signal_peptide`, 3D vs. apo cofactors, `SAP-8Å`, `DOMAK`, `ΔE`/indels, `N-degron`), and `SKIPPED`/`Info` interpretation semantics. |
 
 ### Parameterized URI Templates (`resources/templates/list`)
 

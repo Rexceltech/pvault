@@ -1136,7 +1136,7 @@ fn test_mcp_jsonrpc_resources_templates_and_schema_reads() -> anyhow::Result<()>
     let list_json: Value = serde_json::from_str(&list_str)?;
     assert_eq!(
         list_json["result"]["resources"].as_array().unwrap().len(),
-        8
+        9
     );
 
     let tmpl_str = server.handle_jsonrpc(JsonRpcRequest {
@@ -1161,6 +1161,7 @@ fn test_mcp_jsonrpc_resources_templates_and_schema_reads() -> anyhow::Result<()>
         "pvault://schema/prosite-and-3di",
         "pvault://schema/sort-and-projections",
         "pvault://guides/workflows",
+        "pvault://guides/scientific-accuracy",
     ] {
         let read_str = server.handle_jsonrpc(JsonRpcRequest {
             jsonrpc: "2.0".to_string(),

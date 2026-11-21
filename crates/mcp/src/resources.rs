@@ -126,6 +126,12 @@ pub fn list_resources_payload() -> Value {
                 "name": "Multi-Tool Agent Playbooks & Handle Chaining",
                 "mimeType": "application/json",
                 "description": "Canonical multi-step recipes chaining pvault_search_homologs -> @h_xxxx -> pvault_query -> pvault_inspect_cluster / pvault_evaluate_construct / pvault_materialize_msa."
+            },
+            {
+                "uri": "pvault://guides/scientific-accuracy",
+                "name": "Scientific Accuracy, Scope & Trade-Offs (Required Reading)",
+                "mimeType": "application/json",
+                "description": "Exactness tiers, headline oracle benchmarks, base-rate/blind-spot rules (coiled_coils, longest_idr, tm_helices, signal peptides, 3D vs apo cofactors, SAP-8A, DOMAK, dE/indels, N-degron), and SKIPPED/Info semantics."
             }
         ]
     })
@@ -182,7 +188,7 @@ pub fn read_resource_payload(raw_uri: &str) -> anyhow::Result<Value> {
         dispatch_guides_resource(rest)?
     } else {
         anyhow::bail!(
-            "Unknown MCP resource URI '{uri}'. Supported prefixes: 'pvault://catalog/presets', 'pvault://catalog/motifs/curated', 'pvault://catalog/motifs/prosite/<page>', 'pvault://catalog/motifs/lookup/<query>', 'pvault://schema/where-dsl', 'pvault://schema/prosite-and-3di', 'pvault://schema/sort-and-projections', 'pvault://guides/workflows'"
+            "Unknown MCP resource URI '{uri}'. Supported prefixes: 'pvault://catalog/presets', 'pvault://catalog/motifs/curated', 'pvault://catalog/motifs/prosite/<page>', 'pvault://catalog/motifs/lookup/<query>', 'pvault://schema/where-dsl', 'pvault://schema/prosite-and-3di', 'pvault://schema/sort-and-projections', 'pvault://guides/workflows', 'pvault://guides/scientific-accuracy'"
         );
     };
 
@@ -255,10 +261,12 @@ fn dispatch_schema_resource(rest: &str) -> anyhow::Result<Value> {
 fn dispatch_guides_resource(rest: &str) -> anyhow::Result<Value> {
     let (path, _) = rest.split_once('?').unwrap_or((rest, ""));
     let trimmed = path.trim().trim_end_matches('/');
-    if trimmed == "workflows" {
-        Ok(read_workflows_guide())
-    } else {
-        anyhow::bail!("Unknown guides resource path '{trimmed}'. Supported: 'workflows'")
+    match trimmed {
+        "workflows" => Ok(read_workflows_guide()),
+        "scientific-accuracy" => Ok(read_scientific_accuracy_guide()),
+        _ => anyhow::bail!(
+            "Unknown guides resource path '{trimmed}'. Supported: 'workflows', 'scientific-accuracy'"
+        ),
     }
 }
 
@@ -733,6 +741,36 @@ fn read_workflows_guide() -> Value {
     })
 }
 
+fn read_scientific_accuracy_guide() -> Value {
+    json!({
+        "exactness_tiers": {
+            "tier1_exact": "Deterministic sequence physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Cys-masked 1D Bjellqvist pI/charge with model pKa), Kabsch-Sander H-bond DSSP (Q3=96.4%), BioLiP2 holo-ligand filter (0.00% artifact contamination).",
+            "tier2_3d_template": "Geometric solvers on matched WT .p3d template (disulfides F1=0.896, Cys/His metal F1=0.793, M-CSA top1=81.8%, AFDB disorder AUC=0.936). No mutant sidechain repacking or refolding; single primary template per chain.",
+            "tier3_cpu_prescreen": "Millisecond zero-GPU sequence/MSA/3Di pre-screens with calibrated FPR guards and explicit accuracy ceilings.",
+            "explicit_skipped": "severity='skipped' means missing template, inapplicable compartment, or insufficient Neff — never a pass or warning."
+        },
+        "dsl_field_caveats": {
+            "coiled_coils": "Dual-window Lupas (1996) MTIDK 28/21-aa (84.0% recall on >=28-aa coils; 88.9% recall & 99.75% NPV for =0 on Swiss-Prot FT COILED; blind-718 MCC=0.354). Because true coils are ~2-5% of proteomes and single-segment FPR is ~6-10%, bare unsorted coiled_coils>=1 yields ~75-85% false alarms: use =0 for globular exclusion, and >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery.",
+            "longest_idr": "Pure SEG-20 low-complexity tract length (CAID2 binary F1=0.094) — flags poly-Q/E/G/S/P repeats, misses ~90% of high-complexity polar/charged IDRs. Use min_plddt on AFDB structures or pvault_evaluate_construct (AFDB 3D AUC=0.936 / 1D TOP-IDP25+SEG-20 F1=0.549) for full disorder.",
+            "tm_helices": "SP-gated Hessa (2007) alpha-TM only (MCC=0.824, 93.5% seg prec). Misses outer-membrane beta-barrel OMPs (1.4%).",
+            "has_signal_peptide": "Curated Swiss-Prot FT SIGNAL on sprot2503; von Heijne Sec/SPI PSSM elsewhere (MCC=0.768, ~9.0% N-term TM1 FPR — pair with tm_helices=0 on unreviewed vaults). Excludes Sec/SPII Lipo & Tat.",
+            "precision_mode": "Default PRECISION QUANTIZED evaluates 9 float columns on 8-bit SoA bins; opt into PRECISION EXACT for exact f32 boundary refinement."
+        },
+        "construct_audit_caveats": {
+            "cofactors_3d_vs_apo": "3D-backed BioLiP2 holo-ligands: 100% prec, 89.1% rec, F1=0.942, 0% FPR. Apo/no-3D sequence-only: 85.7% prec, 1.6% FPR, 9.4% rec (noisy regexes retired) — apo absence never rules out binding.",
+            "sap_8a": "Local hydrophobic patch triage (Info-only; rho=0.213 vs Jain 2017 mAb HIC). Not a standalone mAb HIC/viscosity/developability classifier.",
+            "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.536, 5.7% oversplit FPR); low 26.4% recall on discontinuous/inserted domains.",
+            "evolution_and_indels": "CPU MSA profile triage (ProteinGym subs rho=0.357, indels rho=0.250; >=90% centroid identity gate). Trails GPU PLMs on shallow/orphan families.",
+            "n_degron": "Warning strictly on cleaved cytosolic neo-N-termini; intact Met1 is Info-only (Timms GPS rho=0.076).",
+            "state3di_v2": "SCOPe40 ROC1: Superfamily=0.600, Family=0.807, distant Fold=0.070 (indexed 1.32M-chain Stage-0->3=0.511)."
+        },
+        "interpretation_rules": {
+            "severity": "Info never taints PASS (0 Errors + 0 Warnings = PASS). SKIPPED signals an absent/inapplicable modality.",
+            "intentionally_omitted": "No automated warnings for continuum 3D electrostatics, 3D micro-environment pKa shifts, sequence-only NG/DG/Met-Trp degradation (opt-in @motifs only), or bare KR/RR proteolysis (Furin consensus only under Secreted intent)."
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,7 +788,7 @@ mod tests {
             .as_array()
             .expect("resources array")
             .clone();
-        assert_eq!(resources.len(), 8);
+        assert_eq!(resources.len(), 9);
         for res in &resources {
             let uri = res["uri"].as_str().expect("resource uri");
             assert!(
@@ -802,6 +840,7 @@ mod tests {
             "pvault://schema/prosite-and-3di".to_string(),
             "pvault://schema/sort-and-projections".to_string(),
             "pvault://guides/workflows".to_string(),
+            "pvault://guides/scientific-accuracy".to_string(),
         ];
         for cat in QueryPresetCategory::ALL {
             uris.push(format!("pvault://catalog/presets/{}", cat.as_str()));
@@ -830,6 +869,22 @@ mod tests {
                 encoded.len() <= MAX_MCP_CATALOG_RESOURCE_BYTES,
                 "Resource '{uri}' JSON-RPC frame size {} exceeds {MAX_MCP_CATALOG_RESOURCE_BYTES} B",
                 encoded.len()
+            );
+        }
+
+        // Verify scientific-accuracy guide structure is populated and machine-readable
+        let sci_payload = read_resource_payload("pvault://guides/scientific-accuracy").unwrap();
+        let sci_text = sci_payload["contents"][0]["text"].as_str().unwrap();
+        let sci_doc: Value = serde_json::from_str(sci_text).unwrap();
+        for key in [
+            "exactness_tiers",
+            "dsl_field_caveats",
+            "construct_audit_caveats",
+            "interpretation_rules",
+        ] {
+            assert!(
+                sci_doc.get(key).is_some(),
+                "pvault://guides/scientific-accuracy missing required key '{key}'"
             );
         }
 

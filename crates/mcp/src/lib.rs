@@ -61,6 +61,11 @@ pub enum ArtifactTransport {
     },
 }
 
+/// Compact session-level MCP `initialize.instructions` guidance injected once into client agents.
+/// Directs agents to read `pvault://guides/scientific-accuracy` and encodes the highest-impact
+/// interpretation guardrails inline so clients that skip resource reads still avoid common traps.
+pub const MCP_INITIALIZE_INSTRUCTIONS: &str = "Required reading before interpreting biophysical filters or Construct Audit verdicts: read resource 'pvault://guides/scientific-accuracy' (and 'pvault://schema/where-dsl' for query syntax). Key guardrails: (1) coiled_coils=0 is a high-NPV globular exclusion filter, whereas bare unsorted coiled_coils>=1 across whole vaults has ~6-10% single-segment FPR vs ~2-5% prevalence (use >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery); (2) DSL longest_idr is pure SEG-20 low-complexity only (use min_plddt or pvault_evaluate_construct for full disorder); (3) severity='skipped' means missing/inapplicable modality and severity='info' never fails PASS.";
+
 /// Stateful MCP Server wrapping an `Arc<VaultReader<S>>` (`VaultService<S>`), shared [`pvault_query::service::VaultCatalog`],
 /// and bounded `ResultSetStore`.
 pub struct McpServer<S: VaultStorage> {
@@ -602,7 +607,8 @@ impl<S: VaultStorage> McpServer<S> {
                         "capabilities": {
                             "tools": {},
                             "resources": {}
-                        }
+                        },
+                        "instructions": MCP_INITIALIZE_INSTRUCTIONS
                     }),
                     MAX_MCP_RESPONSE_BYTES,
                 )
@@ -711,6 +717,30 @@ mod tests {
         writer.finish(&vault_path)?;
         let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
         Ok((tmp, McpServer::new(reader)))
+    }
+
+    #[test]
+    fn initialize_returns_compact_scientific_accuracy_instructions() -> anyhow::Result<()> {
+        let (_tmp, mut server) = build_minimal_test_server()?;
+        let resp_str = server.handle_jsonrpc(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(1),
+            method: "initialize".to_string(),
+            params: json!({ "protocolVersion": "2025-03-26" }),
+        })?;
+        assert!(
+            resp_str.len() < 2_048,
+            "initialize frame should stay compact (< 2 KiB), got {} B",
+            resp_str.len()
+        );
+        let parsed: Value = serde_json::from_str(&resp_str)?;
+        let instructions = parsed["result"]["instructions"]
+            .as_str()
+            .expect("initialize.instructions must be present");
+        assert_eq!(instructions, MCP_INITIALIZE_INSTRUCTIONS);
+        assert!(instructions.contains("pvault://guides/scientific-accuracy"));
+        assert!(instructions.len() <= 1_024);
+        Ok(())
     }
 
     #[test]
