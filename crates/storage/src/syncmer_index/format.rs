@@ -307,6 +307,34 @@ impl SyncmerHitWeight {
     pub const fn get(self) -> u8 {
         self.0.get()
     }
+
+    /// Scales this IDF weight (`1..=8`) by `quarter_scale / 4` (`quarter_scale in 1..=4`,
+    /// rounding to nearest with floor `1` and ceiling `8`) so exact seeds retain full IDF weight
+    /// while neighbor seeds receive score-proportional weight inside `PackedSyncmerScore`.
+    #[inline]
+    #[must_use]
+    pub const fn scaled_by_quarter(self, quarter_scale: u8) -> Self {
+        if quarter_scale >= 4 {
+            return self;
+        }
+        let q = if quarter_scale == 0 { 1 } else { quarter_scale };
+        let scaled = ((self.0.get() as u16) * (q as u16) + 2) >> 2;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "self.0 <= 8 and q <= 3 => (8*3 + 2) >> 2 = 6 fits losslessly in u8"
+        )]
+        let clamped = if scaled < 1 {
+            1u8
+        } else if scaled > 8 {
+            8u8
+        } else {
+            scaled as u8
+        };
+        match std::num::NonZeroU8::new(clamped) {
+            Some(nz) => Self(nz),
+            None => Self::UNIT,
+        }
+    }
 }
 
 /// Bit-packed 1-byte Stage-0 shard accumulator entry (`INV-PACKED-SYNCMER-SCORE`):

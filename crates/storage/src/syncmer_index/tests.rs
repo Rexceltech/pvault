@@ -687,3 +687,208 @@ fn test_query_syncmer_shortlist_empty_buckets_returns_authoritative_empty_above_
     assert_eq!(batch, vec![Some(Vec::new()), None, None]);
     assert_eq!(batch, seq);
 }
+
+#[test]
+fn test_scored_syncmer_3di_expansion_recalls_remote_homolog() {
+    use pvault_core::search::{
+        ScoredSyncmerBucket, State3DiNeighborExpansionConfig, SyncmerSeedKind,
+        extract_open_syncmers_3di,
+    };
+    use pvault_core::types::State3Di;
+
+    let query_3di: Vec<State3Di> = [
+        0usize, 4, 6, 7, 12, 14, 16, 18, 1, 3, 5, 8, 10, 13, 15, 17, 2, 6, 12, 7, 4, 17, 16, 18,
+    ]
+    .into_iter()
+    .map(|i| State3Di::ALL[i])
+    .collect();
+    // Remote structural homolog with cross-group high-scoring substitutions (`S12->S6`, `S4->S17`, `S16->S18`)
+    let mut remote_homolog = query_3di.clone();
+    remote_homolog[1] = State3Di::S17;
+    remote_homolog[4] = State3Di::S6;
+    remote_homolog[6] = State3Di::S18;
+    remote_homolog[18] = State3Di::S6;
+    remote_homolog[20] = State3Di::S17;
+
+    let decoys: Vec<Vec<State3Di>> = (0..8)
+        .map(|k| {
+            (0..24)
+                .map(|p| State3Di::ALL[(k * 7 + p * 3) % 20])
+                .collect()
+        })
+        .collect();
+
+    let mut sink = SyncmerIndexSink::new();
+    let mut clusters = Vec::new();
+    let mut bbuf = Vec::new();
+
+    let mut all_seqs: Vec<&[State3Di]> = Vec::new();
+    all_seqs.push(&remote_homolog);
+    for d in &decoys {
+        all_seqs.push(d);
+    }
+    for (cid, seq) in all_seqs.iter().enumerate() {
+        extract_open_syncmers_3di(seq, &mut bbuf);
+        let c_u32 = u32::try_from(cid).expect("u32");
+        let len_u16 = u16::try_from(seq.len()).expect("u16");
+        sink.append_cluster(c_u32, len_u16, &bbuf, None)
+            .expect("append");
+        clusters.push(RawClusterMeta {
+            first_seq_id: c_u32,
+            member_count: 1,
+            centroid_len: len_u16,
+            delta_shard_id: 0,
+            delta_block_len: 0,
+            delta_block_offset: 0,
+            centroid_data_offset: 0,
+        });
+    }
+    let bytes = sink.build_single_shard_in_memory().expect("build");
+    let view = SyncmerIndexView::from_validated(&bytes).expect("view");
+
+    // 1. Exact-only Stage 0 misses the remote homolog (`cid = 0`), while matrix-expanded Stage 0 recalls it!
+    let mut exact_q = Vec::new();
+    extract_open_syncmers_3di(&query_3di, &mut exact_q);
+    let exact_hits = query_syncmer_shortlist_from_buckets(
+        view,
+        &exact_q,
+        query_3di.len(),
+        &clusters,
+        None,
+        None,
+        4,
+    )
+    .expect("exact shortlist");
+    assert!(
+        !exact_hits.contains(&0),
+        "remote homolog should share 0 exact 3Di syncmers in this fixture"
+    );
+
+    let mut spec = State3DiSyncmerQuerySpec::new(&query_3di);
+    spec.shortlist_gate = 4;
+    spec.expansion_cfg = State3DiNeighborExpansionConfig::default();
+    let expanded_hits =
+        query_syncmer_3di_expanded_shortlist(view, &spec, &clusters, None).expect("expanded");
+    assert!(
+        expanded_hits.contains(&0),
+        "matrix-expanded 3Di Stage 0 must recall remote homolog cid=0: {expanded_hits:?}"
+    );
+
+    // 2. Exact-only ScoredSyncmerQuerySpec matches query_syncmer_shortlist_from_buckets bit-for-bit.
+    let scored_exact: Vec<ScoredSyncmerBucket> = exact_q
+        .iter()
+        .map(|&bucket| ScoredSyncmerBucket {
+            bucket,
+            seed_kind: SyncmerSeedKind::Exact,
+        })
+        .collect();
+    let scored_spec = ScoredSyncmerQuerySpec {
+        buckets: &scored_exact,
+        query_len: query_3di.len(),
+        centroid_len_bounds: None,
+        excluded_clusters: None,
+        shortlist_gate: 4,
+        frequency_guard: SyncmerNeighborFrequencyGuard {
+            max_neighbor_postings_words: 0,
+        },
+    };
+    let scored_exact_hits =
+        query_syncmer_shortlist_from_scored_buckets(view, &scored_spec, &clusters, None)
+            .expect("scored exact");
+    assert_eq!(scored_exact_hits, exact_hits);
+}
+
+#[test]
+fn test_scored_syncmer_frequency_guard_post_guard_min_hits_and_weights() {
+    use pvault_core::search::{ScoredSyncmerBucket, SyncmerSeedKind};
+
+    struct LargeVaultProxy<'a> {
+        inner: &'a [RawClusterMeta],
+        virtual_total: usize,
+    }
+    impl SyncmerClusterIndex for LargeVaultProxy<'_> {
+        fn num_clusters(&self) -> usize {
+            self.virtual_total
+        }
+        fn cluster_centroid_len(&self, cid: pvault_core::types::ClusterId) -> Option<u16> {
+            self.inner.cluster_centroid_len(cid)
+        }
+        fn cluster_seq_id_range(
+            &self,
+            cid: pvault_core::types::ClusterId,
+        ) -> core::ops::Range<u32> {
+            self.inner.cluster_seq_id_range(cid)
+        }
+    }
+
+    let mut big_sink = SyncmerIndexSink::new();
+    let b_exact = SyncmerBucketId::new(10).expect("bucket");
+    let b_noisy: Vec<SyncmerBucketId> = (20..35)
+        .map(|i| SyncmerBucketId::new(i).expect("bucket"))
+        .collect();
+    let mut big_clusters = Vec::with_capacity(256);
+    for cid in 0..256usize {
+        let c_u32 = u32::try_from(cid).expect("u32");
+        let mut bs = Vec::new();
+        if cid == 42 {
+            bs.push(b_exact);
+        }
+        if cid < 200 {
+            bs.extend_from_slice(&b_noisy);
+        }
+        big_sink
+            .append_cluster(c_u32, 40, &bs, None)
+            .expect("append");
+        big_clusters.push(RawClusterMeta {
+            first_seq_id: c_u32,
+            member_count: 1,
+            centroid_len: 40,
+            delta_shard_id: 0,
+            delta_block_len: 0,
+            delta_block_offset: 0,
+            centroid_data_offset: 0,
+        });
+    }
+    let big_bytes = big_sink
+        .build_single_shard_in_memory()
+        .expect("build big single shard");
+    let big_view = SyncmerIndexView::from_validated(&big_bytes).expect("big view");
+    let large_proxy = LargeVaultProxy {
+        inner: &big_clusters,
+        virtual_total: 70_000,
+    };
+    let mut mixed = vec![ScoredSyncmerBucket {
+        bucket: b_exact,
+        seed_kind: SyncmerSeedKind::Exact,
+    }];
+    for &b in &b_noisy {
+        mixed.push(ScoredSyncmerBucket {
+            bucket: b,
+            seed_kind: SyncmerSeedKind::NeighborModerate,
+        });
+    }
+    let guard_spec = ScoredSyncmerQuerySpec {
+        buckets: &mixed,
+        query_len: 40,
+        centroid_len_bounds: None,
+        excluded_clusters: None,
+        shortlist_gate: 64,
+        frequency_guard: SyncmerNeighborFrequencyGuard {
+            max_neighbor_postings_words: 10,
+        },
+    };
+    let hits =
+        query_syncmer_shortlist_from_scored_buckets(big_view, &guard_spec, &large_proxy, None)
+            .expect("post-guard shortlist");
+    assert_eq!(
+        hits,
+        vec![42],
+        "pruning noisy neighbors must not starve exact-seed hit cid=42 via min_syncmer_hits=2"
+    );
+
+    let w8 = SyncmerHitWeight::from_postings_len(1, 10_000);
+    assert_eq!(w8.scaled_by_quarter(4).get(), 8);
+    assert_eq!(w8.scaled_by_quarter(3).get(), 6);
+    assert_eq!(w8.scaled_by_quarter(2).get(), 4);
+    assert!(SyncmerHitWeight::UNIT.scaled_by_quarter(1).get() >= 1);
+}

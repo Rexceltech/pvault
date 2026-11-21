@@ -66,12 +66,17 @@ pub const EPISTASIS_DIRICHLET_LAMBDA: f32 = 1.0;
 
 mod contacts_csr;
 mod evaluator;
+mod indel_hmm;
 mod msa_mi;
 mod parsers;
 mod pvep_wire;
 
 pub use self::contacts_csr::*;
 pub use self::evaluator::*;
+pub use self::indel_hmm::{
+    ColumnIndelProfile, HMM_OCC_CONCENTRATION, HMM_OCC_PRIOR_MATCH, HMM_PRIOR_DD, HMM_PRIOR_DM,
+    HMM_PRIOR_II, HMM_PRIOR_IM, HMM_PRIOR_MD, HMM_PRIOR_MI, HMM_PRIOR_MM, HMM_TRANS_DIRICHLET_BETA,
+};
 pub use self::msa_mi::*;
 pub use self::parsers::*;
 pub use self::pvep_wire::*;

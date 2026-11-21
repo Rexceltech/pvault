@@ -7,10 +7,11 @@ use super::format::{
 };
 use crate::format::PinnedIndexView;
 use pvault_core::search::{
-    SYNCMER_BYPASS_QUERY_LEN, SyncmerBucketId, extract_open_syncmers_residues,
+    SYNCMER_BYPASS_QUERY_LEN, ScoredSyncmerBucket, State3DiNeighborExpansionConfig,
+    SyncmerBucketId, expand_3di_open_syncmers_scored, extract_open_syncmers_residues,
     homolog_centroid_len_bounds,
 };
-use pvault_core::types::{ClusterId, RawSyncmerShardMeta, SYNCMER_SHARD_CLUSTERS};
+use pvault_core::types::{ClusterId, RawSyncmerShardMeta, SYNCMER_SHARD_CLUSTERS, State3Di};
 use rayon::prelude::*;
 
 /// Borrowed slice of sorted shard-local cluster IDs (`0..65,536`) paired with its bucket's
@@ -44,32 +45,18 @@ impl<'a> PreslicedShardRuns<'a> {
     }
 }
 
-/// Pre-slices the $M$ deduplicated query syncmer buckets by `shard_id` in $O(M \times \text{num\_shards})$
-/// time into a flat CSR [`PreslicedShardRuns`] table with integer IDF weights.
-fn preslice_bucket_runs_by_shard<'a>(
-    view: SyncmerIndexView<'a>,
-    query_buckets: &[SyncmerBucketId],
+/// Pre-slices the $M$ weighted bucket slices by `shard_id` in $O(M \times \text{num\_shards})$
+/// time into a flat CSR [`PreslicedShardRuns`] table.
+fn preslice_weighted_bucket_slices<'a>(
+    bucket_slices: &[(&'a [u16], SyncmerHitWeight)],
     num_shards: usize,
-    num_clusters: usize,
 ) -> PreslicedShardRuns<'a> {
-    let bucket_slices: Vec<(&'a [u16], SyncmerHitWeight)> = query_buckets
-        .iter()
-        .filter_map(|&b| {
-            let words = view.bucket_words(b);
-            (!words.is_empty()).then(|| {
-                (
-                    words,
-                    SyncmerHitWeight::from_postings_len(words.len(), num_clusters),
-                )
-            })
-        })
-        .collect();
     if bucket_slices.is_empty() {
         return PreslicedShardRuns::default();
     }
 
     let mut shard_offsets = vec![0u32; num_shards + 1];
-    for &(words, _) in &bucket_slices {
+    for &(words, _) in bucket_slices {
         let mut pos = 0usize;
         while let Some((shard_u16, count, payload_pos)) = decode_syncmer_run_header(words, pos) {
             let shard_id = shard_u16 as usize;
@@ -100,7 +87,7 @@ fn preslice_bucket_runs_by_shard<'a>(
         };
         total_runs as usize
     ];
-    for &(words, weight) in &bucket_slices {
+    for &(words, weight) in bucket_slices {
         let mut pos = 0usize;
         while let Some((shard_u16, count, payload_pos)) = decode_syncmer_run_header(words, pos) {
             let shard_id = shard_u16 as usize;
@@ -125,6 +112,82 @@ fn preslice_bucket_runs_by_shard<'a>(
         shard_offsets,
         runs,
     }
+}
+
+/// Pre-slices the $M$ deduplicated query syncmer buckets by `shard_id` in $O(M \times \text{num\_shards})$
+/// time into a flat CSR [`PreslicedShardRuns`] table with integer IDF weights.
+fn preslice_bucket_runs_by_shard<'a>(
+    view: SyncmerIndexView<'a>,
+    query_buckets: &[SyncmerBucketId],
+    num_shards: usize,
+    num_clusters: usize,
+) -> PreslicedShardRuns<'a> {
+    let bucket_slices: Vec<(&'a [u16], SyncmerHitWeight)> = query_buckets
+        .iter()
+        .filter_map(|&b| {
+            let words = view.bucket_words(b);
+            (!words.is_empty()).then(|| {
+                (
+                    words,
+                    SyncmerHitWeight::from_postings_len(words.len(), num_clusters),
+                )
+            })
+        })
+        .collect();
+    preslice_weighted_bucket_slices(&bucket_slices, num_shards)
+}
+
+/// Posting-list frequency guard applied strictly to non-`Exact` matrix-neighbor syncmer buckets
+/// (`INV-3DI-SEED-EXPANSION-BUDGET-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SyncmerNeighborFrequencyGuard {
+    /// Maximum posting-list `u16` word length allowed for a non-`Exact` neighbor bucket.
+    /// Exact query open syncmers are never skipped by this guard.
+    pub max_neighbor_postings_words: usize,
+}
+
+impl SyncmerNeighborFrequencyGuard {
+    /// Corpus-scaled default (`(num_clusters / 256).max(512)`): skips `> ~0.4%` postings on
+    /// 1.30M-chain `.p3d` vaults while preserving full neighbor recall on small test vaults.
+    #[inline]
+    #[must_use]
+    pub const fn default_for_corpus(num_clusters: usize) -> Self {
+        let scaled = num_clusters / 256;
+        Self {
+            max_neighbor_postings_words: if scaled > 512 { scaled } else { 512 },
+        }
+    }
+}
+
+/// Pre-slices scored exact + neighbor buckets by `shard_id`, skipping non-`Exact` buckets whose
+/// posting list exceeds `frequency_guard.max_neighbor_postings_words`, and returns both the CSR
+/// table and the exact count of surviving non-empty buckets (for post-guard `min_syncmer_hits`).
+fn preslice_scored_bucket_runs_by_shard<'a>(
+    view: SyncmerIndexView<'a>,
+    scored_buckets: &[ScoredSyncmerBucket],
+    num_shards: usize,
+    num_clusters: usize,
+    frequency_guard: SyncmerNeighborFrequencyGuard,
+) -> (PreslicedShardRuns<'a>, usize) {
+    let bucket_slices: Vec<(&'a [u16], SyncmerHitWeight)> = scored_buckets
+        .iter()
+        .filter_map(|sb| {
+            let words = view.bucket_words(sb.bucket);
+            if words.is_empty() {
+                return None;
+            }
+            if !sb.seed_kind.is_exact() && words.len() > frequency_guard.max_neighbor_postings_words
+            {
+                return None;
+            }
+            let base_w = SyncmerHitWeight::from_postings_len(words.len(), num_clusters);
+            let weight = base_w.scaled_by_quarter(sb.seed_kind.quarter_scale());
+            Some((words, weight))
+        })
+        .collect();
+    let surviving_buckets = bucket_slices.len();
+    let presliced = preslice_weighted_bucket_slices(&bucket_slices, num_shards);
+    (presliced, surviving_buckets)
 }
 
 /// Outcome of evaluating a 65,536-cluster shard against an optional `candidate_seqs`
@@ -1264,6 +1327,173 @@ pub fn query_syncmer_shortlist_batch<I: SyncmerClusterIndex + ?Sized>(
     results
 }
 
+/// Specification for a scored (exact + matrix-neighbor) Stage-0 syncmer bucket query
+/// (`INV-3DI-SEED-EXPANSION-BUDGET-2`).
+#[derive(Copy, Clone, Debug)]
+pub struct ScoredSyncmerQuerySpec<'a> {
+    pub buckets: &'a [ScoredSyncmerBucket],
+    pub query_len: usize,
+    pub centroid_len_bounds: Option<(u16, u16)>,
+    pub excluded_clusters: Option<&'a roaring::RoaringBitmap>,
+    pub shortlist_gate: usize,
+    pub frequency_guard: SyncmerNeighborFrequencyGuard,
+}
+
+/// Cohesive specification for Stage-0 `Syncmer3DiIndex` search with matrix-guided neighbor
+/// expansion (`INV-3DI-SEED-EXPANSION-ENTROPY-1`, `INV-3DI-SEED-EXPANSION-BUDGET-2`).
+#[derive(Copy, Clone, Debug)]
+pub struct State3DiSyncmerQuerySpec<'a> {
+    pub states_3di: &'a [State3Di],
+    pub centroid_len_bounds: Option<(u16, u16)>,
+    pub excluded_clusters: Option<&'a roaring::RoaringBitmap>,
+    pub shortlist_gate: usize,
+    pub expansion_cfg: State3DiNeighborExpansionConfig,
+    pub frequency_guard: Option<SyncmerNeighborFrequencyGuard>,
+}
+
+impl<'a> State3DiSyncmerQuerySpec<'a> {
+    /// Creates a default matrix-expanded Stage-0 3Di syncmer query specification.
+    #[inline]
+    #[must_use]
+    pub fn new(states_3di: &'a [State3Di]) -> Self {
+        Self {
+            states_3di,
+            centroid_len_bounds: None,
+            excluded_clusters: None,
+            shortlist_gate: SYNCMER_SHORTLIST_GATE,
+            expansion_cfg: State3DiNeighborExpansionConfig::default(),
+            frequency_guard: None,
+        }
+    }
+}
+
+fn execute_presliced_syncmer_shortlist<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    presliced: &PreslicedShardRuns<'_>,
+    query_ctx: &SyncmerShardQueryCtx<'_, I>,
+    shortlist_gate: usize,
+) -> Vec<usize> {
+    let num_shards = view.shards().len();
+    let shards_meta = view.shards();
+    let merged_selector = (0..num_shards)
+        .into_par_iter()
+        .with_min_len(16)
+        .fold(
+            || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
+            |mut out_hits, shard_id| {
+                with_tls_syncmer_scratch(|state| {
+                    evaluate_syncmer_shard(
+                        state,
+                        &mut out_hits,
+                        query_ctx,
+                        shard_id,
+                        shards_meta[shard_id],
+                        presliced.shard_runs(shard_id),
+                    );
+                });
+                out_hits
+            },
+        )
+        .reduce(
+            || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
+            pvault_core::sort::TopKU64Selector::merge,
+        );
+    merged_selector.into_id_sorted_usize_vec()
+}
+
+/// Evaluates Stage-0 `SyncmerIndex` shortlisting from scored exact + matrix-neighbor buckets,
+/// enforcing `spec.frequency_guard` strictly on non-`Exact` buckets and computing `min_syncmer_hits`
+/// on the **post-guard** surviving bucket count (`INV-3DI-SEED-EXPANSION-BUDGET-2`).
+#[must_use]
+pub fn query_syncmer_shortlist_from_scored_buckets<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    spec: &ScoredSyncmerQuerySpec<'_>,
+    index: &I,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> Option<Vec<usize>> {
+    let total_clusters = index.num_clusters();
+    if spec.query_len < SYNCMER_BYPASS_QUERY_LEN || total_clusters <= spec.shortlist_gate {
+        return None;
+    }
+    let num_shards = view.shards().len();
+    if num_shards == 0 {
+        return None;
+    }
+    if spec.buckets.is_empty() {
+        return Some(Vec::new());
+    }
+    let (presliced, surviving_buckets) = preslice_scored_bucket_runs_by_shard(
+        view,
+        spec.buckets,
+        num_shards,
+        total_clusters,
+        spec.frequency_guard,
+    );
+    if presliced.is_empty() || surviving_buckets == 0 {
+        return Some(Vec::new());
+    }
+    let (min_centroid_len, max_centroid_len) = spec
+        .centroid_len_bounds
+        .unwrap_or_else(|| homolog_centroid_len_bounds(spec.query_len));
+    let min_syncmer_hits: u8 = if surviving_buckets >= 12 && total_clusters > SYNCMER_SHARD_CLUSTERS
+    {
+        2
+    } else {
+        1
+    };
+    let query_ctx = SyncmerShardQueryCtx {
+        index,
+        candidate_seqs,
+        excluded_clusters: spec.excluded_clusters,
+        min_syncmer_hits,
+        min_centroid_len,
+        max_centroid_len,
+    };
+    Some(execute_presliced_syncmer_shortlist(
+        view,
+        &presliced,
+        &query_ctx,
+        spec.shortlist_gate,
+    ))
+}
+
+/// Canonical single-source Stage-0 `Syncmer3DiIndex` shortlist entrypoint combining entropy-filtered
+/// matrix-guided neighbor expansion with frequency-guarded scored accumulation
+/// (`INV-3DI-SEED-EXPANSION-ENTROPY-1`, `INV-3DI-SEED-EXPANSION-BUDGET-2`).
+#[must_use]
+pub fn query_syncmer_3di_expanded_shortlist<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    spec: &State3DiSyncmerQuerySpec<'_>,
+    index: &I,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> Option<Vec<usize>> {
+    let total_clusters = index.num_clusters();
+    if spec.states_3di.len() < SYNCMER_BYPASS_QUERY_LEN || total_clusters <= spec.shortlist_gate {
+        return None;
+    }
+    if view.shards().is_empty() {
+        return None;
+    }
+    let mut scored_buckets = Vec::with_capacity(
+        spec.expansion_cfg
+            .max_total_buckets
+            .min(pvault_core::search::MAX_3DI_EXPANDED_SYNCMER_BUCKETS),
+    );
+    expand_3di_open_syncmers_scored(spec.states_3di, spec.expansion_cfg, &mut scored_buckets);
+    let frequency_guard = spec
+        .frequency_guard
+        .unwrap_or_else(|| SyncmerNeighborFrequencyGuard::default_for_corpus(total_clusters));
+    let scored_spec = ScoredSyncmerQuerySpec {
+        buckets: &scored_buckets,
+        query_len: spec.states_3di.len(),
+        centroid_len_bounds: spec.centroid_len_bounds,
+        excluded_clusters: spec.excluded_clusters,
+        shortlist_gate: spec.shortlist_gate,
+        frequency_guard,
+    };
+    query_syncmer_shortlist_from_scored_buckets(view, &scored_spec, index, candidate_seqs)
+}
+
 /// Evaluates Stage-0 `SyncmerIndex` shortlisting from a [`SyncmerBatchQuerySpec`], honoring
 /// explicit `centroid_len_bounds` when set (`INV-MULTIDOMAIN-QUERY-COVERAGE`).
 #[must_use]
@@ -1299,7 +1529,6 @@ pub fn query_syncmer_shortlist_for_spec<I: SyncmerClusterIndex + ?Sized>(
         } else {
             1
         };
-    let shards_meta = view.shards();
     let query_ctx = SyncmerShardQueryCtx {
         index,
         candidate_seqs,
@@ -1309,32 +1538,12 @@ pub fn query_syncmer_shortlist_for_spec<I: SyncmerClusterIndex + ?Sized>(
         max_centroid_len,
     };
 
-    let shortlist_gate = spec.shortlist_gate;
-    let merged_selector = (0..num_shards)
-        .into_par_iter()
-        .with_min_len(16)
-        .fold(
-            || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
-            |mut out_hits, shard_id| {
-                with_tls_syncmer_scratch(|state| {
-                    evaluate_syncmer_shard(
-                        state,
-                        &mut out_hits,
-                        &query_ctx,
-                        shard_id,
-                        shards_meta[shard_id],
-                        presliced.shard_runs(shard_id),
-                    );
-                });
-                out_hits
-            },
-        )
-        .reduce(
-            || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
-            pvault_core::sort::TopKU64Selector::merge,
-        );
-
-    Some(merged_selector.into_id_sorted_usize_vec())
+    Some(execute_presliced_syncmer_shortlist(
+        view,
+        &presliced,
+        &query_ctx,
+        spec.shortlist_gate,
+    ))
 }
 
 /// Evaluates Stage-0 `SyncmerIndex` shortlisting from pre-extracted (or PSSM-expanded / `State3Di`)

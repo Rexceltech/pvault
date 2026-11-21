@@ -11,8 +11,8 @@ use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_5bit_into, unpack_res
 use pvault_core::search::{
     AlignerScratch, Joint3DiAlignment, JointDpScore, PrefilterScore, Query3DiScorer,
     QueryKmerScorer, align_joint_1d_3di_into_scratch, align_joint_1d_3di_scratch_targets,
-    compute_karlin_altschul_stats, extract_open_syncmers_3di, homolog_centroid_len_bounds,
-    score_joint_1d_3di_scratch_targets, with_tls_aligner_scratch,
+    compute_karlin_altschul_stats, homolog_centroid_len_bounds, score_joint_1d_3di_scratch_targets,
+    with_tls_aligner_scratch,
 };
 use pvault_core::simd::prefetch_read_l1;
 use pvault_core::types::{
@@ -28,7 +28,8 @@ use pvault_storage::p3d::format::{
 };
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::syncmer_index::{
-    SYNCMER_SHORTLIST_GATE, SyncmerClusterIndex, query_syncmer_shortlist_from_buckets,
+    SYNCMER_SHORTLIST_GATE, State3DiSyncmerQuerySpec, SyncmerClusterIndex,
+    query_syncmer_3di_expanded_shortlist, query_syncmer_shortlist_from_buckets,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -723,7 +724,6 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
     ) -> Option<Vec<usize>> {
         let chains = ctx.view.chains();
         let soa = ctx.view.soa_3d();
-        let query_len = ctx.prep.query_3di.len();
         let cluster_idx = P3dSourceFilteredClusterIndex {
             chains,
             soa,
@@ -736,16 +736,12 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             && !bypass_3di
             && let Some(syncmer_view) = ctx.view.syncmer_3di_index()
         {
-            let mut query_3di_buckets = Vec::with_capacity(query_len);
-            extract_open_syncmers_3di(&ctx.prep.query_3di, &mut query_3di_buckets);
-            if let Some(hits_3di) = query_syncmer_shortlist_from_buckets(
+            let spec = State3DiSyncmerQuerySpec::new(&ctx.prep.query_3di);
+            if let Some(hits_3di) = query_syncmer_3di_expanded_shortlist(
                 syncmer_view,
-                &query_3di_buckets,
-                query_len,
+                &spec,
                 &cluster_idx,
                 ctx.candidate_chains,
-                None,
-                SYNCMER_SHORTLIST_GATE,
             ) {
                 shortlist.extend(hits_3di);
             }
