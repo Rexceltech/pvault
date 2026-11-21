@@ -12,8 +12,18 @@ use pvault_3d::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_3d::{
     PerResidue3dQuality, compute_experimental_bfactor_z_scores, is_helical_or_sheet_core_with_gaps,
 };
-use pvault_core::types::{ConstructPos1, canonicalize_polymer_gap_runs};
+use pvault_core::types::{ConstructPos1, PolymerGapRun, canonicalize_polymer_gap_runs};
 use pvault_query::service::discovery::PrecomputedCluster3d;
+
+/// Cohesive zero-copy input bundle for [`segment_domains_domak_3d`].
+#[derive(Copy, Clone)]
+pub struct Domak3dInput<'a> {
+    pub atoms: &'a [BackboneResidueAtoms],
+    pub quality: PerResidue3dQuality<'a>,
+    pub gap_runs: &'a [PolymerGapRun],
+    pub atom_to_construct: &'a [Option<usize>],
+    pub construct_len: usize,
+}
 
 const MIN_DOMAK_MAPPED_ATOMS: usize = 220;
 const MIN_DOMAK_GLOBULE_ATOMS: usize = 80;
@@ -40,15 +50,11 @@ struct CandidateDomakCut {
 }
 
 /// Segments a construct into $\ge 2$ ordered 1-based domain spans (`[start_1based, end_1based]`)
-/// via contiguous-plateau DOMAK $C_\alpha$ contact profiling when `.pdom` annotations are absent.
+/// via contiguous-plateau DOMAK $C_\alpha$ contact profiling (`Siddiqui & Barton, 1995`).
 /// Returns `Vec::new()` (abstaining cleanly) whenever `< 2` domains qualify.
 #[must_use]
-pub(super) fn segment_construct_domains_domak_3d(
-    p3d_ctx: &PrecomputedCluster3d,
-    proj: &AtomConstructProjection,
-    construct_len: usize,
-) -> Vec<[u16; 2]> {
-    let mapped = collect_mapped_globular_atoms(p3d_ctx, proj, construct_len);
+pub fn segment_domains_domak_3d(input: &Domak3dInput<'_>) -> Vec<[u16; 2]> {
+    let mapped = collect_mapped_globular_atoms(input);
     let n = mapped.len();
     if n < MIN_DOMAK_MAPPED_ATOMS {
         return Vec::new();
@@ -61,28 +67,42 @@ pub(super) fn segment_construct_domains_domak_3d(
     if cuts.is_empty() {
         return Vec::new();
     }
-    project_domak_cuts_to_construct_domains(&mapped, &coord_8a, &cuts, construct_len)
+    project_domak_cuts_to_construct_domains(&mapped, &coord_8a, &cuts, input.construct_len)
 }
 
-fn collect_mapped_globular_atoms(
+/// Segments a construct into $\ge 2$ ordered 1-based domain spans (`[start_1based, end_1based]`)
+/// via contiguous-plateau DOMAK $C_\alpha$ contact profiling when `.pdom` annotations are absent.
+/// Returns `Vec::new()` (abstaining cleanly) whenever `< 2` domains qualify.
+#[must_use]
+pub(super) fn segment_construct_domains_domak_3d(
     p3d_ctx: &PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     construct_len: usize,
-) -> Vec<MappedGlobularAtom> {
-    let atoms: &[BackboneResidueAtoms] = &p3d_ctx.atoms0;
+) -> Vec<[u16; 2]> {
+    segment_domains_domak_3d(&Domak3dInput {
+        atoms: &p3d_ctx.atoms0,
+        quality: p3d_ctx.quality_track(),
+        gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+        atom_to_construct: &proj.atom_to_construct,
+        construct_len,
+    })
+}
+
+fn collect_mapped_globular_atoms(input: &Domak3dInput<'_>) -> Vec<MappedGlobularAtom> {
+    let atoms: &[BackboneResidueAtoms] = input.atoms;
+    let construct_len = input.construct_len;
     let n_atoms = atoms.len();
     if n_atoms < MIN_DOMAK_MAPPED_ATOMS || construct_len < MIN_DOMAK_MAPPED_ATOMS {
         return Vec::new();
     }
-    let quality = p3d_ctx.quality_track();
+    let quality = input.quality;
     let exp_z = match quality {
         PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
             Some(compute_experimental_bfactor_z_scores(qs, n_atoms))
         }
         PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
     };
-    let canon_gaps =
-        canonicalize_polymer_gap_runs(&p3d_ctx.resolved_3d.ensemble.state0.gap_runs, n_atoms);
+    let canon_gaps = canonicalize_polymer_gap_runs(input.gap_runs, n_atoms);
     let gaps = canon_gaps.as_ref();
 
     let mut out = Vec::with_capacity(n_atoms);
@@ -93,7 +113,7 @@ fn collect_mapped_globular_atoms(
         {
             continue;
         }
-        let Some(c0) = proj.atom_to_construct.get(a_idx).copied().flatten() else {
+        let Some(c0) = input.atom_to_construct.get(a_idx).copied().flatten() else {
             continue;
         };
         if c0 >= construct_len {

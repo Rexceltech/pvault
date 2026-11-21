@@ -26,6 +26,7 @@ mod proptest_metamorphic;
 #[cfg(test)]
 mod tests;
 
+pub use domak_3d::{Domak3dInput, segment_domains_domak_3d};
 pub use dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance,
     ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
