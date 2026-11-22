@@ -674,22 +674,27 @@ fn projection_meets_holo_identity_floor(
 fn collect_sibling_experimental_holo_cids(
     p3d: &pvault_storage::p3d::StructureVaultReader,
     primary_3d: Option<&PrecomputedCluster3d>,
+    afdb_disorder_3d: Option<&PrecomputedCluster3d>,
     construct_len: usize,
 ) -> Vec<P3dChainId> {
-    let Some(p3d_ctx) = primary_3d else {
+    if primary_3d.is_none() && afdb_disorder_3d.is_none() {
         return Vec::new();
-    };
+    }
     let seq_len_u16 = u16::try_from(construct_len).unwrap_or(u16::MAX);
     let p3d_view = p3d.index_view();
-    let is_primary_exp = p3d_ctx
-        .resolved_3d
-        .structure_source
-        .is_some_and(pvault_core::types::StructureSource::is_experimental);
+    let is_primary_exp = primary_3d.is_some_and(|p3d_ctx| {
+        p3d_ctx
+            .resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental)
+    });
     let probes = [
-        p3d_ctx.resolved_3d.secondary_accession.as_deref(),
+        primary_3d.and_then(|p| p.resolved_3d.secondary_accession.as_deref()),
         (!is_primary_exp)
-            .then_some(p3d_ctx.resolved_3d.primary_accession.as_deref())
+            .then(|| primary_3d.and_then(|p| p.resolved_3d.primary_accession.as_deref()))
             .flatten(),
+        afdb_disorder_3d.and_then(|p| p.resolved_3d.secondary_accession.as_deref()),
+        afdb_disorder_3d.and_then(|p| p.resolved_3d.primary_accession.as_deref()),
     ];
     let mut cids = Vec::new();
     for raw_acc in probes.into_iter().flatten() {
@@ -712,6 +717,24 @@ fn collect_sibling_experimental_holo_cids(
     }
     if cids.len() > 1 {
         cids.sort_unstable_by_key(|&cid| p3d_view.chain_priority_key(cid, Some(seq_len_u16)));
+        // Deduplicate homo-oligomer chains sharing the same `PV3DASM2` entry ordinal so an
+        // 8-chain homo-octamer never starves distinct PDB entries required for cross-PDB
+        // monoatomic metal replication (`MAX_HOLO_PROPAGATION_SCAN_HITS = 8`).
+        let mut seen_entries: Vec<u32> = Vec::with_capacity(MAX_HOLO_PROPAGATION_SCAN_HITS);
+        let mut distinct_cids = Vec::with_capacity(MAX_HOLO_PROPAGATION_SCAN_HITS);
+        for cid in cids {
+            if let Some(eid) = p3d_view.assembly_entry_id(cid) {
+                if seen_entries.contains(&eid) {
+                    continue;
+                }
+                seen_entries.push(eid);
+            }
+            distinct_cids.push(cid);
+            if distinct_cids.len() >= MAX_HOLO_PROPAGATION_SCAN_HITS {
+                break;
+            }
+        }
+        return distinct_cids;
     }
     cids.truncate(MAX_HOLO_PROPAGATION_SCAN_HITS);
     cids
@@ -796,22 +819,48 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         construct_residues: &[Residue],
         primary_3d: Option<&PrecomputedCluster3d>,
+        afdb_disorder_3d: Option<&PrecomputedCluster3d>,
         chain_p3d_hits: &[P3dStructuralSearchHitDto],
     ) -> ValidatedHoloCofactorResult {
+        let mut inhibitor_only_direct: Option<ValidatedHoloCofactorResult> = None;
         if let Some(p3d_ctx) = primary_3d
             && !p3d_ctx.resolved_3d.bound_cofactors.is_empty()
         {
             let direct = validate_holo_chain_cofactors(p3d_ctx, construct_residues, false);
             if !direct.verified_cofactors.is_empty() {
-                return direct;
+                let has_bio_cofactor = direct.verified_cofactors.iter().any(|c| {
+                    c.classify_cofactor()
+                        .is_some_and(|cl| cl != CofactorClass::SmallMoleculeLigandOrInhibitor)
+                });
+                if has_bio_cofactor {
+                    return direct;
+                }
+                inhibitor_only_direct = Some(direct);
             }
         }
 
         let Some(p3d) = self.structure_vault() else {
-            return ValidatedHoloCofactorResult {
+            return inhibitor_only_direct.unwrap_or_else(|| ValidatedHoloCofactorResult {
                 cofactor_pocket_mask: vec![false; construct_residues.len()],
                 ..ValidatedHoloCofactorResult::default()
-            };
+            });
+        };
+        let merge_with_direct = |mut prop: ValidatedHoloCofactorResult| {
+            if let Some(ref direct) = inhibitor_only_direct {
+                for &code in &direct.verified_cofactors {
+                    if !prop.verified_cofactors.contains(&code) {
+                        prop.verified_cofactors.push(code);
+                    }
+                }
+                for (dst, &src) in prop
+                    .cofactor_pocket_mask
+                    .iter_mut()
+                    .zip(direct.cofactor_pocket_mask.iter())
+                {
+                    *dst |= src;
+                }
+            }
+            prop
         };
         let is_primary_apo_exp = primary_3d.is_some_and(|p3d_ctx| {
             p3d_ctx
@@ -819,8 +868,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .structure_source
                 .is_some_and(pvault_core::types::StructureSource::is_experimental)
         });
-        let sibling_cids =
-            collect_sibling_experimental_holo_cids(p3d, primary_3d, construct_residues.len());
+        let sibling_cids = collect_sibling_experimental_holo_cids(
+            p3d,
+            primary_3d,
+            afdb_disorder_3d,
+            construct_residues.len(),
+        );
         let mut seen_metal_pdb4s: Vec<(CofactorCode, [u8; 4])> = Vec::new();
         for &cid in &sibling_cids {
             let Some(holo_ctx) = self.load_p3d_chain_as_precomputed(cid) else {
@@ -837,7 +890,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 is_primary_apo_exp,
                 &mut seen_metal_pdb4s,
             ) {
-                return res;
+                return merge_with_direct(res);
             }
         }
 
@@ -876,14 +929,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 is_primary_apo_exp,
                 &mut seen_metal_pdb4s,
             ) {
-                return res;
+                return merge_with_direct(res);
             }
         }
 
-        ValidatedHoloCofactorResult {
+        inhibitor_only_direct.unwrap_or_else(|| ValidatedHoloCofactorResult {
             cofactor_pocket_mask: vec![false; construct_residues.len()],
             ..ValidatedHoloCofactorResult::default()
-        }
+        })
     }
 }
 

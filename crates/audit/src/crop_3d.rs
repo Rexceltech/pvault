@@ -305,19 +305,7 @@ impl Prepared3dDisorderContext {
     }
 
     fn build_reconciled(track: DisorderTemplateTrack<'_>) -> Self {
-        let mut ctx = Self::build(track.disorder_p3d);
-        if ctx.fold_authority == GlobularFoldAuthority::NonGlobularExtended
-            && let Some(primary) = track.primary_for_reconcile
-            && primary
-                .p3d_ctx
-                .resolved_3d
-                .structure_source
-                .is_some_and(pvault_core::types::StructureSource::is_experimental)
-            && classify_3d_fold_authority(primary.p3d_ctx) == GlobularFoldAuthority::GlobularCompact
-        {
-            ctx.fold_authority = GlobularFoldAuthority::GlobularCompact;
-        }
-        ctx
+        Self::build(track.disorder_p3d)
     }
 }
 
@@ -330,28 +318,19 @@ pub(crate) fn classify_3d_fold_authority(
     Prepared3dDisorderContext::build(p3d_ctx).fold_authority
 }
 
-/// Classifies the unified reconciled 3D tertiary packing authority when an experimental primary
-/// template coexists with a parallel AFDB disorder track (`INV-3D-DUAL-TRACK-COFACTOR-PROJECTION-3`).
+/// Classifies the unified 3D tertiary packing authority when an experimental primary
+/// template coexists with a parallel AFDB disorder track (`INV-3D-DUAL-TRACK-DISORDER-2`).
+///
+/// Full-length monomeric AFDB models already restrict compactness evaluation to their
+/// `pLDDT >= 70` structured core, so AFDB returns `NonGlobularExtended` only for genuinely
+/// non-globular / intrinsically disordered chains (preventing amyloid fibrils such as `9IC7_n`
+/// α-synuclein or dimer-swapped fragments such as `3R2P_A` ApoA-I from overriding IDP authority).
 #[must_use]
 pub(crate) fn classify_effective_3d_fold_authority(
     primary: &pvault_query::service::discovery::PrecomputedCluster3d,
     disorder_override: Option<&pvault_query::service::discovery::PrecomputedCluster3d>,
 ) -> GlobularFoldAuthority {
-    let Some(disorder_p3d) = disorder_override else {
-        return classify_3d_fold_authority(primary);
-    };
-    let disorder_auth = classify_3d_fold_authority(disorder_p3d);
-    if disorder_auth == GlobularFoldAuthority::NonGlobularExtended
-        && primary
-            .resolved_3d
-            .structure_source
-            .is_some_and(pvault_core::types::StructureSource::is_experimental)
-        && classify_3d_fold_authority(primary) == GlobularFoldAuthority::GlobularCompact
-    {
-        GlobularFoldAuthority::GlobularCompact
-    } else {
-        disorder_auth
-    }
+    classify_3d_fold_authority(disorder_override.unwrap_or(primary))
 }
 
 #[expect(

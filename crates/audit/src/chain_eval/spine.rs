@@ -1020,6 +1020,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.resolve_validated_chain_holo_cofactors(
                 &chain.residues,
                 pre_resolved_3d.as_deref(),
+                afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref()),
                 structural_hits,
             )
         } else {

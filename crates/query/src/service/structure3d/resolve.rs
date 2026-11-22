@@ -5,7 +5,8 @@ use super::super::dto::ResidueContactQuery;
 use super::super::{P3dJoinEntry, P3dJoinIndex, VaultService};
 use core::num::NonZeroU32;
 use pvault_core::types::{
-    ExperimentalResolution, P3dChainId, Residue, SeqHash64, SeqId, StructureSource,
+    CofactorClass, CofactorCode, ExperimentalResolution, P3dChainId, Residue, SeqHash64, SeqId,
+    StructureSource,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -185,6 +186,74 @@ fn ratio_pct_u8(num: u32, den: u32) -> u8 {
     u8::try_from(((num.saturating_mul(100)) / den).min(100)).unwrap_or(100)
 }
 
+#[inline]
+fn is_nucleoside_cation_support_ligand(code: CofactorCode) -> bool {
+    matches!(
+        code.as_str(),
+        "ATP"
+            | "ADP"
+            | "AMP"
+            | "ANP"
+            | "ACP"
+            | "AGS"
+            | "APC"
+            | "GTP"
+            | "GDP"
+            | "GMP"
+            | "GNP"
+            | "GCP"
+            | "UTP"
+            | "UDP"
+            | "CTP"
+            | "CDP"
+    )
+}
+
+/// Classifies an experimental chain's `PV3DCOF1` ligands into
+/// `(not_physiological_organic_holo, not_any_bio_holo)`.
+///
+/// - `not_physiological_organic_holo == false` when the chain carries a non-glycan, non-inhibitor
+///   physiological cofactor that is not a bare monoatomic cation (e.g., heme, Fe-S cluster,
+///   FAD/FMN/PLP/NAD/CoA/SAM/AKG) or carries a catalytic cation co-bound with a nucleoside
+///   phosphate (`ATP`/`ADP`/`GTP`/`GDP` etc.). Bare monoatomic cations alone never outrank a
+///   better-resolution apo structure, preventing crystallization salt soaks from hijacking apo
+///   proteins.
+/// - `not_any_bio_holo == false` when the chain carries any non-glycan, non-inhibitor biological
+///   cofactor, breaking exact resolution ties (such as apo vs. holo chains of the same PDB entry).
+#[inline]
+fn classify_experimental_holo_priority(is_exp: bool, codes: &[CofactorCode]) -> (bool, bool) {
+    if !is_exp || codes.is_empty() {
+        return (true, true);
+    }
+    let mut has_any_bio = false;
+    let mut has_non_monoatomic_bio = false;
+    let mut has_catalytic_cation = false;
+    let mut has_nucleoside_support = false;
+    for &c in codes {
+        if c.is_covalent_glycan_monosaccharide() {
+            continue;
+        }
+        if is_nucleoside_cation_support_ligand(c) {
+            has_nucleoside_support = true;
+        }
+        let Some(cls) = c.classify_cofactor() else {
+            continue;
+        };
+        if cls == CofactorClass::SmallMoleculeLigandOrInhibitor {
+            continue;
+        }
+        has_any_bio = true;
+        if c.is_catalytic_alkaline_earth_cation() {
+            has_catalytic_cation = true;
+        } else if !c.is_structural_transition_metal() {
+            has_non_monoatomic_bio = true;
+        }
+    }
+    let has_physiological_non_salt =
+        has_non_monoatomic_bio || (has_catalytic_cation && has_nucleoside_support);
+    (!has_physiological_non_salt, !has_any_bio)
+}
+
 /// Deterministic, dimensionally homogeneous lexicographic priority key for 3D structural template
 /// selection across `.p3d` join resolution, construct audits, and Stage-5 structural fallback
 /// (`INV-3D-TEMPLATE-TIER-RANK-1`).
@@ -195,9 +264,16 @@ pub struct TemplateRankKey {
     pub identity_tier: TemplateIdentityTier,
     pub coverage_tier: TemplateCoverageTier,
     pub accuracy_tier: StructuralAccuracyTier,
+    /// `false` (`0`) for experimental holo structures carrying non-salt physiological cofactors
+    /// (heme, Fe-S, organic coenzymes/cosubstrates, or nucleotide-chelated catalytic cations);
+    /// `true` (`1`) for apo crystals, inhibitor-only structures, bare monoatomic cations, or AFDB.
+    pub not_physiological_organic_holo: bool,
     /// Quantized Å resolution (`1..=250` in `HighResExperimental`; `> 250` or `u16::MAX` for
     /// NMR/unannotated in `OtherExperimental`; `u16::MAX` in `Predicted`).
     pub resolution_hundredths_key: u16,
+    /// `false` (`0`) for experimental chains carrying any non-inhibitor biological cofactor,
+    /// breaking exact `(accuracy_tier, resolution_hundredths_key)` ties ahead of apo chains.
+    pub not_any_bio_holo: bool,
     /// Dataset priority (`WwPdb (0) < Scope40 (1) < AfdbSwissProt (2) < ...`).
     pub source_rank: u8,
     /// Higher effective coverage preferred within equal tier & resolution.
@@ -235,6 +311,12 @@ impl TemplateRankKey {
         };
         let (accuracy_tier, resolution_hundredths_key) =
             StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
+        let (not_physiological_organic_holo, not_any_bio_holo) = if is_exp {
+            let cofs = soa.chain_cofactors(c_idx);
+            classify_experimental_holo_priority(true, &cofs)
+        } else {
+            (true, true)
+        };
         let q0 = soa.mean_plddt_q(c_idx);
         let secondary_quality_key = if is_exp {
             if q0 == 0 { u16::MAX } else { u16::from(q0) }
@@ -249,7 +331,9 @@ impl TemplateRankKey {
             identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
             coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
             accuracy_tier,
+            not_physiological_organic_holo,
             resolution_hundredths_key,
+            not_any_bio_holo,
             source_rank: src.priority_rank(),
             neg_cov_pct: core::cmp::Reverse(clamped_cov),
             neg_pct_id_1d: core::cmp::Reverse(clamped_id),
@@ -322,7 +406,9 @@ impl TemplateRankKey {
             identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
             coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
             accuracy_tier,
+            not_physiological_organic_holo: true,
             resolution_hundredths_key,
+            not_any_bio_holo: true,
             source_rank,
             neg_cov_pct: core::cmp::Reverse(clamped_cov),
             neg_pct_id_1d: core::cmp::Reverse(clamped_id),
@@ -353,6 +439,8 @@ impl TemplateRankKey {
         };
         let (accuracy_tier, resolution_hundredths_key) =
             StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
+        let (not_physiological_organic_holo, not_any_bio_holo) =
+            classify_experimental_holo_priority(is_exp, &p3d_ctx.resolved_3d.bound_cofactors);
         let secondary_quality_key = if is_exp {
             quantize_mean_bfactor_half(p3d_ctx.resolved_3d.mean_b_factor)
         } else {
@@ -371,7 +459,9 @@ impl TemplateRankKey {
             identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
             coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
             accuracy_tier,
+            not_physiological_organic_holo,
             resolution_hundredths_key,
+            not_any_bio_holo,
             source_rank: src.priority_rank(),
             neg_cov_pct: core::cmp::Reverse(clamped_cov),
             neg_pct_id_1d: core::cmp::Reverse(clamped_id),

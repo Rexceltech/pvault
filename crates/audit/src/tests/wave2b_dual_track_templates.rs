@@ -653,12 +653,20 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
     });
     assert_eq!(
         out.fold_authority,
-        Some(GlobularFoldAuthority::GlobularCompact)
+        Some(GlobularFoldAuthority::NonGlobularExtended)
     );
-    assert!(!out.crop.topology_spans.iter().any(|sp| {
-        sp.kind == TopologySpanKind::LowComplexityIdr
-            && sp.provenance == Some(DisorderSpanProvenance::Confirmed3d)
-    }));
+    assert_eq!(
+        crate::crop_3d::classify_effective_3d_fold_authority(
+            spine.pre_resolved_3d.as_deref().expect("pdb primary"),
+            spine
+                .core
+                .afdb_disorder_track
+                .as_ref()
+                .map(|t| t.p3d.as_ref()),
+        ),
+        GlobularFoldAuthority::NonGlobularExtended,
+        "AFDB monomeric NonGlobularExtended must remain unified across crop_3d and SERp even when paired with an experimental fibril/co-crystal PDB"
+    );
 }
 
 #[test]

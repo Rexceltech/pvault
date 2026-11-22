@@ -839,3 +839,71 @@ fn resolve_sequence_ensemble_3d_prefers_high_res_mutant_and_nmr_proinsulin_over_
         .unwrap();
     assert_eq!(ens2.primary_accession.as_deref(), Some("AF-P90003-F1"));
 }
+
+#[test]
+fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_metal_ties() {
+    use pvault_core::types::{CofactorCode, P3dChainId};
+    use pvault_storage::p3d::{
+        EnsembleResolutionSource, ResolvedSequenceEnsemble3D, ResolvedStructureEnsemble,
+    };
+
+    let make_ctx = |cid: u32, res_a: f32, cofactors: &[&[u8]]| {
+        let mut ens = ResolvedStructureEnsemble::default();
+        ens.state0.seq_len = 120;
+        let resolved = ResolvedSequenceEnsemble3D {
+            source: EnsembleResolutionSource::LinkedStructureVault {
+                chain_id: P3dChainId::new(cid).unwrap(),
+            },
+            ensemble: ens,
+            primary_accession: Some(format!("1TST_{cid}")),
+            secondary_accession: None,
+            structure_source: Some(StructureSource::WwPdb),
+            resolution_angstroms: Some(res_a),
+            mean_plddt: None,
+            mean_b_factor: Some(20.0),
+            canonical_start_1based: None,
+            canonical_end_1based: None,
+            bound_cofactors: cofactors
+                .iter()
+                .map(|b| CofactorCode::from_ascii_const(b))
+                .collect(),
+            cofactor_contact_positions: Vec::new(),
+        };
+        crate::service::discovery::PrecomputedCluster3d::from_resolved_3d(resolved, None, None)
+    };
+
+    let apo_18 = make_ctx(1, 1.8, &[]);
+    let akg_20 = make_ctx(2, 2.0, &[b"AKG"]);
+    let adp_mg_21 = make_ctx(3, 2.1, &[b"ADP", b"MG"]);
+    let bare_mg_20 = make_ctx(4, 2.0, &[b"MG"]);
+    let bare_mg_18 = make_ctx(5, 1.8, &[b"MG"]);
+    let inhibitor_20 = make_ctx(6, 2.0, &[b"OAS"]);
+
+    let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 95);
+    let k_akg_20 = super::TemplateRankKey::from_precomputed_3d(&akg_20, 100, 95);
+    let k_adp_mg_21 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 100, 95);
+    let k_bare_mg_20 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_20, 100, 95);
+    let k_bare_mg_18 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_18, 100, 95);
+    let k_inhib_20 = super::TemplateRankKey::from_precomputed_3d(&inhibitor_20, 100, 95);
+
+    assert!(
+        k_akg_20 < k_apo_18,
+        "High-res physiological AKG cosubstrate holo (2.0 A) must beat apo (1.8 A)"
+    );
+    assert!(
+        k_adp_mg_21 < k_apo_18,
+        "High-res nucleotide-chelated ADP+MG holo (2.1 A) must beat apo (1.8 A)"
+    );
+    assert!(
+        k_apo_18 < k_bare_mg_20,
+        "Bare monoatomic MG (2.0 A) must NOT outrank better-resolution apo (1.8 A)"
+    );
+    assert!(
+        k_bare_mg_18 < k_apo_18,
+        "Bare biological MG (1.8 A) must break exact same-resolution tie ahead of apo (1.8 A)"
+    );
+    assert!(
+        k_apo_18 < k_inhib_20,
+        "Inhibitor-only OAS crystal (2.0 A) must NOT outrank apo (1.8 A)"
+    );
+}
