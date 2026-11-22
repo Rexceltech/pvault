@@ -16,6 +16,13 @@ use crate::types::Residue;
 /// Maximum terminal window (in residues from N- or C-terminus) inspected for tandem affinity/protease cassettes.
 pub const TERMINAL_CASSETTE_SCAN_WINDOW: usize = 64;
 
+/// Maximum leading post-cleavage residue window inspected for an immediately downstream canonical
+/// protease cleavage site during iterative N-terminal cleavage peeling (`INV-W1A-ITERATIVE-N-PEEL-3`).
+pub const MAX_N_CLEAVAGE_PEEL_WINDOW: usize = 24;
+
+/// Maximum bounded peel iterations (`INV-W1A-ITERATIVE-N-PEEL-3`).
+const MAX_N_CLEAVAGE_PEEL_ITERS: usize = 4;
+
 /// Maximum vector polylinker length tolerated between adjacent recognized terminal cassette elements.
 const MAX_INTRA_CASSETTE_POLYLINKER: usize = 12;
 
@@ -206,8 +213,10 @@ pub enum ExtremeCTagPolicy {
     /// Detect extreme C-terminal `EPEA` as `"C-term C-tag"` (default for engineered constructs).
     #[default]
     Detect = 1,
-    /// Suppress extreme C-terminal `EPEA` on verbatim full-length wild-type vault proteins
-    /// (e.g., human $\alpha$-synuclein `P37840`, whose native C-terminus ends in `EPEA`).
+    /// Suppress extreme C-terminal `EPEA` on verbatim full-length wild-type vault proteins or
+    /// homolog-conserved native C-termini (e.g., human $\alpha$-synuclein `P37840` WT and
+    /// single-point mutants such as `A53T`, whose native C-terminus ends in `EPEA`,
+    /// `INV-W1A-CONSERVED-CTAG-4`).
     SuppressExactWildType = 2,
 }
 
@@ -456,6 +465,102 @@ fn is_flag_embedded_enterokinase(residues: &[Residue], pos: usize) -> bool {
     pos >= 3 && residues[(pos - 3)..pos] == [Residue::D, Residue::Y, Residue::K]
 }
 
+/// Combines an outer and inner N-terminal protease cleavage label into a zero-allocation static
+/// chain description when iterative N-terminal cleavage peeling advances past a double-cleavage
+/// cassette such as `His6-SUMO-TEV-GFP` (`INV-W1A-ITERATIVE-N-PEEL-3`).
+#[inline]
+#[must_use]
+pub fn chained_n_protease_label(outer: &'static str, inner: &'static str) -> &'static str {
+    if outer == inner {
+        return inner;
+    }
+    match (outer, inner) {
+        ("Ulp1 (SUMO GG↓X)", "TEV (ENLYFQ↓X)") => "Ulp1 (SUMO GG↓X) -> TEV (ENLYFQ↓X)",
+        ("Ulp1 (SUMO GG↓X)", "HRV-3C (LEVLFQ↓GP)") => "Ulp1 (SUMO GG↓X) -> HRV-3C (LEVLFQ↓GP)",
+        ("Ulp1 (SUMO GG↓X)", "Thrombin (LVPR↓GS)") => "Ulp1 (SUMO GG↓X) -> Thrombin (LVPR↓GS)",
+        ("Ulp1 (SUMO GG↓X)", "Factor Xa (IEGR↓X)") => "Ulp1 (SUMO GG↓X) -> Factor Xa (IEGR↓X)",
+        ("Ulp1 (SUMO GG↓X)", "Enterokinase (DDDDK↓X)") => {
+            "Ulp1 (SUMO GG↓X) -> Enterokinase (DDDDK↓X)"
+        }
+        ("Ulp1 (SUMO GG↓X)", "WELQut (WELQ↓X)") => "Ulp1 (SUMO GG↓X) -> WELQut (WELQ↓X)",
+        ("Thrombin (LVPR↓GS)", "TEV (ENLYFQ↓X)") => "Thrombin (LVPR↓GS) -> TEV (ENLYFQ↓X)",
+        ("Thrombin (LVPR↓GS)", "HRV-3C (LEVLFQ↓GP)") => {
+            "Thrombin (LVPR↓GS) -> HRV-3C (LEVLFQ↓GP)"
+        }
+        ("TEV (ENLYFQ↓X)", "HRV-3C (LEVLFQ↓GP)") => "TEV (ENLYFQ↓X) -> HRV-3C (LEVLFQ↓GP)",
+        ("HRV-3C (LEVLFQ↓GP)", "TEV (ENLYFQ↓X)") => "HRV-3C (LEVLFQ↓GP) -> TEV (ENLYFQ↓X)",
+        ("Factor Xa (IEGR↓X)", "TEV (ENLYFQ↓X)") => "Factor Xa (IEGR↓X) -> TEV (ENLYFQ↓X)",
+        ("Enterokinase (DDDDK↓X)", "TEV (ENLYFQ↓X)") => {
+            "Enterokinase (DDDDK↓X) -> TEV (ENLYFQ↓X)"
+        }
+        _ => inner,
+    }
+}
+
+/// Iteratively peels immediately downstream canonical site-specific N-terminal proteases
+/// (`TEV`, `HRV-3C`, `Thrombin`, `Factor Xa`, `Enterokinase`, `WELQut`) within the leading
+/// [`MAX_N_CLEAVAGE_PEEL_WINDOW`] (`24 aa`) post-cleavage remainder (`INV-W1A-ITERATIVE-N-PEEL-3`).
+///
+/// Advances strictly while at least [`MIN_MATURE_CORE_LEN`] (`30 aa`) of cargo remains before
+/// `max_end0`, guarding short 4-aa motifs (`Factor Xa`, `WELQut`) to `<= 12 aa` `{G,S,A,T,P}`
+/// linker spacers so native cargo N-termini never falsely peel.
+#[must_use]
+pub fn peel_chained_n_terminal_protease(
+    residues: &[Residue],
+    initial: ProteaseCutHit,
+    max_end0: usize,
+) -> ProteaseCutHit {
+    let effective_max = max_end0.min(residues.len());
+    let mut cur = initial;
+    for _ in 0..MAX_N_CLEAVAGE_PEEL_ITERS {
+        let win_start = cur.motif_recognition_end;
+        if win_start >= effective_max {
+            break;
+        }
+        let win_end = win_start
+            .saturating_add(MAX_N_CLEAVAGE_PEEL_WINDOW)
+            .min(effective_max);
+        let mut next_hit: Option<ProteaseCutHit> = None;
+        for pos in win_start..win_end {
+            let Some(cand) = match_site_specific_protease_at(residues, pos) else {
+                continue;
+            };
+            if cand.motif_recognition_end > effective_max
+                || effective_max.saturating_sub(cand.motif_recognition_end) < MIN_MATURE_CORE_LEN
+                || residues.len().saturating_sub(cand.scissile_cut) < MIN_MATURE_CORE_LEN
+            {
+                continue;
+            }
+            let motif_len = cand.motif_recognition_end.saturating_sub(cand.motif_start);
+            if motif_len <= 4 {
+                let spacer = &residues[win_start..pos];
+                let spacer_is_linker = spacer.len() <= MAX_INTRA_CASSETTE_POLYLINKER
+                    && spacer.iter().all(|&r| {
+                        matches!(
+                            r,
+                            Residue::G | Residue::S | Residue::A | Residue::T | Residue::P
+                        )
+                    });
+                if !spacer_is_linker {
+                    continue;
+                }
+            }
+            next_hit = Some(cand);
+            break;
+        }
+        let Some(inner) = next_hit else {
+            break;
+        };
+        cur = ProteaseCutHit {
+            label: chained_n_protease_label(cur.label, inner.label),
+            motif_start: inner.motif_start,
+            scissile_cut: inner.scissile_cut,
+            motif_recognition_end: inner.motif_recognition_end,
+        };
+    }
+    cur
+}
+
 /// Matches canonical site-specific recombinant N-terminal cleavage proteases (`TEV`, `HRV-3C`,
 /// `Thrombin`, `Factor Xa`, `Enterokinase`, `WELQut`) at `0`-based index `pos` in `residues`,
 /// returning `Some(ProteaseCutHit)` when the recognition motif and `P1'` rule hold.
@@ -667,7 +772,8 @@ fn resolve_n_terminal_cassette(
     let n_scan_end = seq_len.min(TERMINAL_CASSETTE_SCAN_WINDOW);
     let raw_n_cands = collect_window_tag_candidates(residues, 0, n_scan_end, false);
     let mut n_tags = filter_anchored_n_tags(raw_n_cands, anchor_base);
-    let mut n_protease = detect_innermost_n_protease(residues, n_scan_end, anchor_base, &n_tags);
+    let mut n_protease = detect_innermost_n_protease(residues, n_scan_end, anchor_base, &n_tags)
+        .map(|np| peel_chained_n_terminal_protease(residues, np, seq_len));
 
     if let Some(np) = n_protease {
         n_tags.retain(|t| t.end <= np.motif_start || t.start >= np.motif_recognition_end);
@@ -913,5 +1019,46 @@ mod tests {
         assert!(scan.c_protease.is_some());
         assert_eq!(scan.n_synthetic_end, 20);
         assert_eq!(scan.c_synthetic_start, 70);
+    }
+
+    #[test]
+    fn iterative_n_terminal_protease_peel_advances_sumo_ulp1_to_tev_and_guards_short_motifs() {
+        let cargo = "MSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTL";
+        let full_str = format!("MGSSHHHHHHSSGQIGGENLYFQG{cargo}");
+        let residues: Vec<Residue> = full_str.bytes().filter_map(Residue::from_ascii).collect();
+        let ulp1 = ProteaseCutHit {
+            label: "Ulp1 (SUMO GG↓X)",
+            motif_start: 13,
+            scissile_cut: 17,
+            motif_recognition_end: 17,
+        };
+        let peeled = peel_chained_n_terminal_protease(&residues, ulp1, residues.len());
+        assert_eq!(peeled.label, "Ulp1 (SUMO GG↓X) -> TEV (ENLYFQ↓X)");
+        assert_eq!(peeled.scissile_cut, 23);
+        assert_eq!(peeled.motif_recognition_end, 24);
+        assert_eq!(residues[peeled.scissile_cut], Residue::G);
+
+        // Short 4-aa Factor Xa inside non-linker cargo sequence must NOT falsely peel
+        let fx_cargo = format!("MGSSHHHHHHSSGQIGGMKLAIEGR{cargo}");
+        let fx_res: Vec<Residue> = fx_cargo.bytes().filter_map(Residue::from_ascii).collect();
+        let kept = peel_chained_n_terminal_protease(&fx_res, ulp1, fx_res.len());
+        assert_eq!(kept, ulp1);
+
+        // Short 4-aa Factor Xa after pure GS linker DOES peel
+        let fx_linker = format!("MGSSHHHHHHSSGQIGGGGGGIEGR{cargo}");
+        let fxl_res: Vec<Residue> = fx_linker.bytes().filter_map(Residue::from_ascii).collect();
+        let peeled_fx = peel_chained_n_terminal_protease(&fxl_res, ulp1, fxl_res.len());
+        assert_eq!(peeled_fx.label, "Ulp1 (SUMO GG↓X) -> Factor Xa (IEGR↓X)");
+        assert_eq!(peeled_fx.scissile_cut, 25);
+
+        // Tandem N-cassette crossing 64-aa scan boundary peels to innermost TEV
+        let long_prefix = "MHHHHHHGGGGSDYKDDDDKGGGGSDYKDDDDKGGGGSDYKDDDDKGGGGSLVPRGSGGGGSENLYFQG";
+        let tandem = format!("{long_prefix}{cargo}");
+        let t_res: Vec<Residue> = tandem.bytes().filter_map(Residue::from_ascii).collect();
+        let scan = scan_terminal_engineering_cassettes(&t_res, None);
+        let np = scan.n_protease.expect("peeled TEV hit");
+        assert_eq!(np.label, "Thrombin (LVPR↓GS) -> TEV (ENLYFQ↓X)");
+        assert_eq!(np.scissile_cut, long_prefix.len() - 1);
+        assert_eq!(scan.n_synthetic_end, long_prefix.len());
     }
 }

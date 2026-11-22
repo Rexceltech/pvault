@@ -145,6 +145,11 @@ impl PrositeBranch {
                 continue;
             }
             let r = Residue::from_u8(u8::try_from(code).ok()?)?;
+            // `Rolling2MerWindow::push` resets on `Residue::X`, so any token admitting
+            // `Residue::X` cannot belong to a guaranteed contiguous 1D syncmer run.
+            if r == Residue::X {
+                return None;
+            }
             let g = MurphyGroup::from_residue(r);
             match found {
                 None => found = Some(g),
@@ -186,6 +191,9 @@ impl PrositeBranch {
             let Some(r) = u8::try_from(code).ok().and_then(Residue::from_u8) else {
                 return 0;
             };
+            if r == Residue::X {
+                return 0;
+            }
             mask |= 1u8 << (MurphyGroup::from_residue(r) as u8);
         }
         mask

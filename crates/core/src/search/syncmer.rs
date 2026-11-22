@@ -198,6 +198,11 @@ impl Rolling2MerWindow {
 
     #[inline]
     pub fn push(&mut self, res: Residue) -> Option<SyncmerWindowOutcome> {
+        if res == Residue::X {
+            self.bits = 0;
+            self.primed = 0;
+            return None;
+        }
         self.push_group(MurphyGroup::from_residue(res))
     }
 
@@ -674,6 +679,9 @@ pub fn expand_pssm_open_syncmers(
     let mut scored_candidates: Vec<(i16, SyncmerBucketId)> = Vec::new();
 
     for q_start in 0..=(q_len - Rolling2MerWindow::WINDOW) {
+        if query[q_start..q_start + Rolling2MerWindow::WINDOW].contains(&Residue::X) {
+            continue;
+        }
         let mut base_bits21 = 0u32;
         let mut base_grps = [0u8; 7];
         for (offset, slot) in base_grps.iter_mut().enumerate() {
@@ -1433,6 +1441,40 @@ mod tests {
         assert!(
             overlap_expanded > overlap_exact,
             "matrix-guided 3Di expansion must increase homolog overlap ({overlap_expanded} vs {overlap_exact})"
+        );
+    }
+
+    #[test]
+    fn test_residue_x_never_seeds_syncmers_or_pssm_expansion() {
+        let poly_x = vec![Residue::X; 30];
+        let mut out = Vec::new();
+        extract_open_syncmers_residues(&poly_x, &mut out);
+        assert!(
+            out.is_empty(),
+            "30x X must never emit any syncmer buckets: {out:?}"
+        );
+
+        let pssm = QueryPssmProfile::from_query_blosum62_prior(&poly_x);
+        expand_pssm_open_syncmers(
+            &poly_x,
+            &pssm,
+            PssmSyncmerExpansionConfig::default(),
+            &mut out,
+        );
+        assert!(
+            out.is_empty(),
+            "30x X must never emit PSSM-expanded syncmers: {out:?}"
+        );
+
+        // Interleaved X every 6 residues prevents any valid 7-mer window from forming
+        let mut interleaved = vec![Residue::A; 24];
+        interleaved[5] = Residue::X;
+        interleaved[11] = Residue::X;
+        interleaved[17] = Residue::X;
+        extract_open_syncmers_residues(&interleaved, &mut out);
+        assert!(
+            out.is_empty(),
+            "No 7-mer window spanning Residue::X may emit a syncmer: {out:?}"
         );
     }
 }

@@ -526,6 +526,80 @@ fn evaluate_precomputed_rank_key(
     TemplateRankKey::from_precomputed_3d(p3d_ctx, cov.pct_id_1d, cov.effective_cov_pct(is_exp))
 }
 
+/// Rejects poly-`UNK` / heavily masked `.p3d` templates whose active residue sequence has `> 20%`
+/// `Residue::X` (`x_count * 5 > active_len`, or empty, e.g., cryo-EM poly-`UNK` `7VD5_1`,
+/// `INV-W1A-X-GUARD-3LAYER-2`).
+#[inline]
+pub(crate) fn is_poly_unknown_p3d_template(p3d_ctx: &PrecomputedCluster3d) -> bool {
+    let active = p3d_ctx.active_3d_residues();
+    let n = active.len().min(p3d_ctx.atoms0.len());
+    if n == 0 {
+        return true;
+    }
+    let x_count = active[..n].iter().filter(|&&r| r == Residue::X).count();
+    x_count.saturating_mul(5) > n
+}
+
+/// Zero-allocation pre-NeRF `.p3d` packed-sequence check returning `true` when `cid` has `> 20%`
+/// `Residue::X` (`INV-W1A-X-GUARD-3LAYER-2`). Returns `false` if packed residues are unavailable
+/// (deferring to [`is_poly_unknown_p3d_template`] post-load).
+#[inline]
+fn is_poly_unknown_p3d_chain_packed(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    cid: P3dChainId,
+) -> bool {
+    if !p3d.has_packed_residues() {
+        return false;
+    }
+    let Ok((packed, len)) = p3d.chain_residues_packed(cid) else {
+        return false;
+    };
+    let n = usize::from(len);
+    if n == 0 {
+        return true;
+    }
+    let mut x_count = 0usize;
+    let _ = pvault_core::simd::visit_packed_residues_5bit(packed, len, |_idx, res| {
+        if res == Residue::X {
+            x_count += 1;
+        }
+        core::ops::ControlFlow::<()>::Continue(())
+    });
+    x_count.saturating_mul(5) > n
+}
+
+fn filter_non_poly_unknown_holo_hits<'a>(
+    p3d: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    structural_hits: &'a [P3dStructuralSearchHitDto],
+) -> Cow<'a, [P3dStructuralSearchHitDto]> {
+    let Some(p3d) = p3d.filter(|p| p.has_packed_residues()) else {
+        return Cow::Borrowed(structural_hits);
+    };
+    let mut any_rejected = false;
+    for hit in structural_hits {
+        if hit.pct_id_1d >= super::holo_propagate::HOLO_PROPAGATION_MIN_PCT_ID
+            && let Some(cid) = P3dChainId::new(hit.chain_id)
+            && is_poly_unknown_p3d_chain_packed(p3d, cid)
+        {
+            any_rejected = true;
+            break;
+        }
+    }
+    if !any_rejected {
+        return Cow::Borrowed(structural_hits);
+    }
+    let filtered = structural_hits
+        .iter()
+        .filter(|hit| {
+            hit.pct_id_1d < super::holo_propagate::HOLO_PROPAGATION_MIN_PCT_ID
+                || P3dChainId::new(hit.chain_id)
+                    .is_none_or(|cid| !is_poly_unknown_p3d_chain_packed(p3d, cid))
+        })
+        .cloned()
+        .collect();
+    Cow::Owned(filtered)
+}
+
 /// Single-pass construct-to-template Gotoh projection that enforces the construct homology floor
 /// (`>= 50%` coverage, `>= 40%` 1D identity) and computes the exact [`TemplateRankKey`] without
 /// executing a duplicate alignment (`INV-3D-TEMPLATE-TIER-RANK-1`).
@@ -534,6 +608,9 @@ fn evaluate_verified_precomputed_rank_key(
     construct_residues: &[Residue],
     sp_cleavage_pos: usize,
 ) -> Option<TemplateRankKey> {
+    if is_poly_unknown_p3d_template(p3d_ctx) {
+        return None;
+    }
     let proj = AtomConstructProjection::build(p3d_ctx, construct_residues);
     let cov = proj.projected_identity_and_coverage(
         p3d_ctx.active_3d_residues(),
@@ -558,6 +635,9 @@ fn validate_afdb_disorder_candidate(
     loaded: PrecomputedCluster3d,
     construct_residues: &[Residue],
 ) -> Option<AfdbDisorderTrack> {
+    if is_poly_unknown_p3d_template(&loaded) {
+        return None;
+    }
     if loaded
         .resolved_3d
         .structure_source
@@ -685,6 +765,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Some(p3d_cid) = P3dChainId::new(hit.chain_id) else {
                 continue;
             };
+            if self
+                .structure_vault()
+                .is_some_and(|p3d| is_poly_unknown_p3d_chain_packed(p3d, p3d_cid))
+            {
+                continue;
+            }
             let Some(loaded) = self.load_p3d_chain_as_precomputed(p3d_cid) else {
                 continue;
             };
@@ -830,6 +916,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if best_key.is_some_and(|bk| opt_key >= bk) {
                 break;
             }
+            if self
+                .structure_vault()
+                .is_some_and(|p3d| is_poly_unknown_p3d_chain_packed(p3d, cid))
+            {
+                continue;
+            }
             let Some(loaded) = self.load_p3d_chain_as_precomputed(cid) else {
                 continue;
             };
@@ -920,6 +1012,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             AfdbDisorderRankKey::from_p3d_chain_in_view(cid, &p3d_view, construct_len_u16)
         });
         for cid in cids.into_iter().take(MAX_AFDB_DISORDER_CANDIDATE_LOADS) {
+            if is_poly_unknown_p3d_chain_packed(p3d, cid) {
+                continue;
+            }
             let Some(loaded) = self.load_p3d_chain_as_precomputed(cid) else {
                 continue;
             };
@@ -966,13 +1061,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if pin != HeaderTemplatePin::Unpinned
             && let Some(tok) = header_tok
             && let Some(pinned) = self.load_canonical_p3d_chain_as_precomputed(tok)
+            && !is_poly_unknown_p3d_template(&pinned)
             && VaultService::<S>::precomputed_3d_matches_construct_homology(&pinned, residues)
         {
             return self.finish_dual_track_resolution(spec, pinned, None);
         }
 
-        let (mut best_primary, mut best_key, stage5_evaluated) = if let Some(initial) =
-            self.resolve_chain_precomputed_3d(spec.header, residues, spec.target_cid)
+        let (mut best_primary, mut best_key, stage5_evaluated) = if let Some(initial) = self
+            .resolve_chain_precomputed_3d(spec.header, residues, spec.target_cid)
+            .filter(|loaded| !is_poly_unknown_p3d_template(loaded))
         {
             let key = evaluate_precomputed_rank_key(&initial, residues, sp_cleavage_pos);
             (Some(initial), Some(key), false)
@@ -1039,7 +1136,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         exact_member_anchor: Option<ExactMemberAnchor>,
         structural_hits: &[P3dStructuralSearchHitDto],
     ) -> PrecomputedChainSpine {
-        if execution_mode == ChainAuditExecutionMode::NucleotideLikeShortCircuit {
+        if execution_mode.is_short_circuit() {
             return PrecomputedChainSpine::empty_short_circuit(chain.residues.len());
         }
         let chain_slice = chain.as_polypeptide_slice();
@@ -1072,11 +1169,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         };
         let holo = if execution_mode == ChainAuditExecutionMode::FullProtein {
+            let safe_holo_hits = filter_non_poly_unknown_holo_hits(
+                self.structure_vault().map(std::sync::Arc::as_ref),
+                structural_hits,
+            );
             self.resolve_validated_chain_holo_cofactors(
                 &chain.residues,
                 pre_resolved_3d.as_deref(),
                 afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref()),
-                structural_hits,
+                safe_holo_hits.as_ref(),
             )
         } else {
             super::holo_propagate::ValidatedHoloCofactorResult {
@@ -1131,7 +1232,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .get(idx)
                 .copied()
                 .unwrap_or(ChainAuditExecutionMode::FullProtein);
-            if mode == ChainAuditExecutionMode::NucleotideLikeShortCircuit {
+            if mode.is_short_circuit() {
                 target_cids.push(None);
                 spines.push(PrecomputedChainSpine::empty_short_circuit(
                     chain.residues.len(),
@@ -1420,8 +1521,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             };
             let source_cid = resolved.source_cid;
+            if self
+                .structure_vault()
+                .is_some_and(|p3d| is_poly_unknown_p3d_chain_packed(p3d, source_cid))
+            {
+                continue;
+            }
             if let std::collections::btree_map::Entry::Vacant(slot) = loaded_p3d.entry(source_cid)
                 && let Some(p3d_ctx) = self.load_p3d_chain_as_precomputed(source_cid)
+                && !is_poly_unknown_p3d_template(&p3d_ctx)
             {
                 slot.insert(p3d_ctx);
             }

@@ -19,6 +19,10 @@ use crate::types::{
 use core::fmt::Write as _;
 use core::num::NonZeroU32;
 
+// INV-W1A-X-GUARD-3LAYER-2: Residue::X must never score positively against itself in BLOSUM62.
+const _: () =
+    assert!(crate::blosum::BLOSUM62_SCORES[Residue::X.as_usize()][Residue::X.as_usize()] <= 0);
+
 /// Overhang-clipped, query-centric `MMseqs2` / SAM CIGAR alignment record (`INV-CIGAR-MMSEQS-BIJECTION-1`).
 ///
 /// Guarantees by construction:
@@ -224,13 +228,20 @@ impl CentroidAlignment {
     }
 
     /// Computes conserved-core sequence identity (`0..=100`) across aligned columns where the
-    /// centroid has `EntropyBin::Conserved`. Falls back to `self.pct_id` when the
-    /// centroid has zero `EntropyBin::Conserved` aligned columns.
+    /// centroid has `EntropyBin::Conserved`, excluding ambiguous `Residue::X == Residue::X` pairs
+    /// from the match numerator while retaining them in the aligned denominator
+    /// (`INV-W1A-X-GUARD-3LAYER-2`). Falls back to `self.pct_id` when the centroid has zero
+    /// `EntropyBin::Conserved` aligned columns.
     #[must_use]
-    pub fn compute_core_pct_id(&self, centroid_entropy_bins: &[EntropyBin]) -> u8 {
+    pub fn compute_core_pct_id(
+        &self,
+        query: &[Residue],
+        centroid_entropy_bins: &[EntropyBin],
+    ) -> u8 {
         if centroid_entropy_bins.is_empty() {
             return self.pct_id;
         }
+        let mut q_pos = usize::from(self.query_to_centroid.start_pos);
         let mut c_pos = 0usize;
         let mut core_matches = 0usize;
         let mut core_aligned = 0usize;
@@ -239,27 +250,42 @@ impl CentroidAlignment {
             match op {
                 DeltaOp::Match { len } => {
                     let n = usize::from(len.get());
-                    for col in c_pos..c_pos.saturating_add(n) {
-                        if centroid_entropy_bins.get(col).copied() == Some(EntropyBin::Conserved) {
-                            core_matches += 1;
+                    for offset in 0..n {
+                        if centroid_entropy_bins
+                            .get(c_pos.saturating_add(offset))
+                            .copied()
+                            == Some(EntropyBin::Conserved)
+                        {
                             core_aligned += 1;
+                            if query.get(q_pos.saturating_add(offset)).copied() != Some(Residue::X)
+                            {
+                                core_matches += 1;
+                            }
                         }
                     }
+                    q_pos = q_pos.saturating_add(n);
                     c_pos = c_pos.saturating_add(n);
                 }
                 DeltaOp::Substitute { ranks } => {
                     let n = ranks.len();
-                    for col in c_pos..c_pos.saturating_add(n) {
-                        if centroid_entropy_bins.get(col).copied() == Some(EntropyBin::Conserved) {
+                    for offset in 0..n {
+                        if centroid_entropy_bins
+                            .get(c_pos.saturating_add(offset))
+                            .copied()
+                            == Some(EntropyBin::Conserved)
+                        {
                             core_aligned += 1;
                         }
                     }
+                    q_pos = q_pos.saturating_add(n);
                     c_pos = c_pos.saturating_add(n);
                 }
                 DeltaOp::Insert { residues } => {
                     c_pos = c_pos.saturating_add(residues.len());
                 }
-                DeltaOp::Delete { .. } => {}
+                DeltaOp::Delete { len } => {
+                    q_pos = q_pos.saturating_add(usize::from(len.get()));
+                }
             }
         }
 
@@ -267,6 +293,67 @@ impl CentroidAlignment {
             .checked_div(core_aligned)
             .map_or(self.pct_id, |pct| u8::try_from(pct.min(100)).unwrap_or(100))
     }
+}
+
+/// Finalizes a traced [`CentroidAlignment`] from `cols` while preserving lossless
+/// `SequenceDelta` bijection (`Decode(Q, Delta) == C`) and excluding ambiguous `Residue::X == Residue::X`
+/// pairs from `pct_id`, `pct_id_aligned`, `core_pct_id`, and `LocalCigarAlignment::matches_1d`
+/// (`INV-W1A-X-GUARD-3LAYER-2`).
+pub(super) fn finalize_centroid_alignment_from_cols(
+    score: i32,
+    query: &[Residue],
+    centroid: &[Residue],
+    cols: Vec<AlignedCol>,
+    entropy_bins: Option<&[EntropyBin]>,
+) -> CentroidAlignment {
+    let mut non_x_matches = 0usize;
+    let mut x_x_matches = 0usize;
+    let mut aligned_cols = 0usize;
+    for col in &cols {
+        if let AlignedCol::MatchOrSub { ref_aa, target_aa } = *col {
+            aligned_cols += 1;
+            if ref_aa == target_aa {
+                if ref_aa == Residue::X {
+                    x_x_matches += 1;
+                } else {
+                    non_x_matches += 1;
+                }
+            }
+        }
+    }
+    let delta = extract_delta(cols);
+    let pct_id_aligned = (non_x_matches * 100)
+        .checked_div(aligned_cols)
+        .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    let cov_query = (aligned_cols * 100)
+        .checked_div(query.len())
+        .map_or(100, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    let cov_target = (aligned_cols * 100)
+        .checked_div(centroid.len())
+        .map_or(100, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    let mut alignment = LocalCigarAlignment::from_sequence_delta(&delta);
+    if x_x_matches > 0
+        && let Some(ref mut lca) = alignment
+    {
+        let x_u16 = u16::try_from(x_x_matches).unwrap_or(u16::MAX);
+        let ded = x_u16.min(lca.matches_1d);
+        lca.matches_1d -= ded;
+        lca.mismatches_1d = lca.mismatches_1d.saturating_add(ded);
+    }
+    let mut aln = CentroidAlignment {
+        score,
+        pct_id: pct_id_aligned,
+        pct_id_aligned,
+        core_pct_id: pct_id_aligned,
+        cov_query,
+        cov_target,
+        alignment,
+        query_to_centroid: delta,
+    };
+    if let Some(bins) = entropy_bins {
+        aln.core_pct_id = aln.compute_core_pct_id(query, bins);
+    }
+    aln
 }
 
 const MAX_TLS_ROW_CAP: usize = 8_192;
@@ -622,10 +709,11 @@ pub(super) fn step_pass1_row_uniform_gaps(
 ) {
     let centroid_len = centroid.len();
     let q_bias_i32 = i32::from(q.q_bias);
+    let q_is_non_x = q.q_aa != Residue::X.as_usize();
     let mut sub_lut = [0i64; Residue::COUNT];
     for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
         let adj_sub = i32::from(q.scores_q[aa_idx]) + q_bias_i32;
-        *slot = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == aa_idx) << 16) | 1;
+        *slot = (i64::from(adj_sub) << 32) | (i64::from(q_is_non_x && q.q_aa == aa_idx) << 16) | 1;
     }
     let gap_open_packed = i64::from(GAP_OPEN + GAP_EXTEND) << 32;
     let (e_open_packed, e_ext_packed) = if q.is_last_q {
@@ -693,10 +781,11 @@ pub(super) fn step_pass1_row_uniform_gaps_banded(
         return;
     }
     let q_bias_i32 = i32::from(q.q_bias);
+    let q_is_non_x = q.q_aa != Residue::X.as_usize();
     let mut sub_lut = [0i64; Residue::COUNT];
     for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
         let adj_sub = i32::from(q.scores_q[aa_idx]) + q_bias_i32;
-        *slot = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == aa_idx) << 16) | 1;
+        *slot = (i64::from(adj_sub) << 32) | (i64::from(q_is_non_x && q.q_aa == aa_idx) << 16) | 1;
     }
     let gap_open_packed = i64::from(GAP_OPEN + GAP_EXTEND) << 32;
     let (e_open_packed, e_ext_packed) = if q.is_last_q {
@@ -772,6 +861,7 @@ pub(super) fn step_pass1_row_entropy_weighted(
     let mut e_val = NEG_INF_PACKED;
     let mut h_left = state.h_packed[0];
 
+    let q_is_non_x = q.q_aa != Residue::X.as_usize();
     for (c_idx, ((&c_res, h_slot), f_slot)) in centroid[..inner_len]
         .iter()
         .zip(&mut state.h_packed[1..=inner_len])
@@ -784,7 +874,8 @@ pub(super) fn step_pass1_row_entropy_weighted(
             entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
         let col_gap_open_packed = i64::from(col_gap_open + GAP_EXTEND) << 32;
         let e_open_packed = if q.is_last_q { 0 } else { col_gap_open_packed };
-        let sub_and_stats = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == c_aa) << 16) | 1;
+        let sub_and_stats =
+            (i64::from(adj_sub) << 32) | (i64::from(q_is_non_x && q.q_aa == c_aa) << 16) | 1;
         let diag = state.prev_h_diag + sub_and_stats;
 
         let h_up = *h_slot;
@@ -816,7 +907,8 @@ pub(super) fn step_pass1_row_entropy_weighted(
     );
     let col_gap_open_packed = i64::from(col_gap_open + GAP_EXTEND) << 32;
     let e_open_last = if q.is_last_q { 0 } else { col_gap_open_packed };
-    let sub_and_stats = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == c_aa) << 16) | 1;
+    let sub_and_stats =
+        (i64::from(adj_sub) << 32) | (i64::from(q_is_non_x && q.q_aa == c_aa) << 16) | 1;
     let diag = state.prev_h_diag + sub_and_stats;
     let h_up = state.h_packed[col];
 

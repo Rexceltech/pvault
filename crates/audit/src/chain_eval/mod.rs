@@ -101,7 +101,7 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) extra_cofactor_pocket_mask: Option<Vec<bool>>,
 }
 
-/// Per-chain audit execution regime (`INV-AUDIT-SHORT-CIRCUIT-5`).
+/// Per-chain audit execution regime (`INV-AUDIT-SHORT-CIRCUIT-5`, `INV-W1A-X-GUARD-3LAYER-2`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ChainAuditExecutionMode {
     /// Normal protein chain audited across 1D biophysics, homology, 3D, and evolutionary layers.
@@ -112,12 +112,35 @@ pub(crate) enum ChainAuditExecutionMode {
     /// Chain flagged `NUCLEOTIDE_LIKE_SEQUENCE`: short-circuits homology, 3D, motif/cofactor,
     /// and downstream biophysical diagnostics while preserving `InputValidation` diagnostics.
     NucleotideLikeShortCircuit,
+    /// Chain flagged `AMBIGUOUS_RESIDUE_SEQUENCE`: short-circuits homology, 3D, motif/cofactor,
+    /// and downstream biophysical diagnostics while preserving `InputValidation` diagnostics.
+    AmbiguousSequenceShortCircuit,
 }
 
 impl ChainAuditExecutionMode {
     #[inline]
     pub(crate) const fn is_valid_protein(self) -> bool {
-        !matches!(self, Self::NucleotideLikeShortCircuit)
+        matches!(self, Self::FullProtein | Self::ShortPeptide1dOnly)
+    }
+
+    #[inline]
+    pub(crate) const fn is_short_circuit(self) -> bool {
+        matches!(
+            self,
+            Self::NucleotideLikeShortCircuit | Self::AmbiguousSequenceShortCircuit
+        )
+    }
+
+    #[inline]
+    pub(crate) const fn short_circuit_n_degron_reason(self) -> &'static str {
+        match self {
+            Self::AmbiguousSequenceShortCircuit => {
+                "Skipped: sequence contains excessive ambiguous residues (X/B/Z/J/O)."
+            }
+            Self::NucleotideLikeShortCircuit | Self::FullProtein | Self::ShortPeptide1dOnly => {
+                "Skipped: sequence appears to be untranslated nucleotides."
+            }
+        }
     }
 }
 
@@ -186,19 +209,21 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) spine: &'a PrecomputedChainSpine,
 }
 
-/// Builds a consistent short-circuit [`ChainViabilityDto`] for a `NUCLEOTIDE_LIKE_SEQUENCE`
-/// chain with zero `\u0000` NUL bytes, non-misleading N-degron recommendation, and aligned
-/// `expressed_pi == mature_pi == active_pi == 0.0` (`INV-W2A-NUCLEOTIDE-SHORT-CIRCUIT-5`).
-pub(crate) fn build_nucleotide_short_circuit_chain_dto(
+/// Builds a consistent short-circuit [`ChainViabilityDto`] for a `NUCLEOTIDE_LIKE_SEQUENCE` or
+/// `AMBIGUOUS_RESIDUE_SEQUENCE` chain with zero `\u0000` NUL bytes, non-misleading N-degron
+/// recommendation, and aligned `expressed_pi == mature_pi == active_pi == 0.0`
+/// (`INV-W2A-NUCLEOTIDE-SHORT-CIRCUIT-5`, `INV-W1A-X-GUARD-3LAYER-2`).
+pub(crate) fn build_short_circuit_chain_dto(
     idx: usize,
     chain: &ParsedFastaChain,
+    mode: ChainAuditExecutionMode,
 ) -> ChainViabilityDto {
     let empty_poly = PolypeptideSlice::full_length(&[]);
     let mut cleavage_profile = pvault_core::biophysics::evaluate_cleavage_and_mature_profile(
         empty_poly,
         ConstructCompartmentIntent::Cytosolic,
     );
-    "Skipped: sequence appears to be untranslated nucleotides."
+    mode.short_circuit_n_degron_reason()
         .clone_into(&mut cleavage_profile.mature_n_degron.recommendation);
     ChainViabilityDto {
         chain_id: u32::try_from(idx + 1).unwrap_or(1),
@@ -414,18 +439,43 @@ fn evaluate_single_template_3d_surface_and_rescue<S: VaultStorage>(
     );
 }
 
-fn build_cargo_and_expressed_cleavage_options(
-    input: &SingleChainAuditInput<'_>,
+fn peel_large_n_fusion_tag_hit(
+    expressed_residues: &[Residue],
+    hit: pvault_core::biophysics::LargeFusionTagHit,
+) -> pvault_core::biophysics::LargeFusionTagHit {
+    let peeled = pvault_core::biophysics::peel_chained_n_terminal_protease(
+        expressed_residues,
+        pvault_core::biophysics::ProteaseCutHit {
+            label: hit.protease_label,
+            motif_start: hit.scissile_cut,
+            scissile_cut: hit.scissile_cut,
+            motif_recognition_end: hit.motif_recognition_end,
+        },
+        expressed_residues.len(),
+    );
+    pvault_core::biophysics::LargeFusionTagHit {
+        tag_label: hit.tag_label,
+        protease_label: peeled.label,
+        scissile_cut: peeled.scissile_cut,
+        motif_recognition_end: peeled.motif_recognition_end,
+    }
+}
+
+struct ChainCleavageOptionBuildCtx<'a> {
+    input: &'a SingleChainAuditInput<'a>,
     cargo_sp_override: SignalPeptideOverride,
     expressed_sp_override: SignalPeptideOverride,
-    pre_domak_pdom: &PreDomakPdomResult,
-    domain_cover: &[&TransitiveClusterHit],
+    suppress_native_c_tag: bool,
+    pre_domak_pdom: &'a PreDomakPdomResult,
+    domain_cover: &'a [&'a TransitiveClusterHit],
+}
+
+fn build_cargo_and_expressed_cleavage_options(
+    ctx: &ChainCleavageOptionBuildCtx<'_>,
 ) -> (CleavageEvalOptions, CleavageEvalOptions) {
+    let input = ctx.input;
     let expressed_slice = input.expressed_chain.as_polypeptide_slice();
-    let is_exact_verbatim = input
-        .exact_member_anchor
-        .is_some_and(|a| a.match_frame == crate::ExactMemberMatchFrame::FullLengthVerbatim);
-    let cargo_c_tag_policy = if is_exact_verbatim {
+    let cargo_c_tag_policy = if ctx.suppress_native_c_tag {
         ExtremeCTagPolicy::SuppressExactWildType
     } else {
         ExtremeCTagPolicy::Detect
@@ -433,20 +483,28 @@ fn build_cargo_and_expressed_cleavage_options(
     let cargo_end0 = input.builtin_fusion.map_or(expressed_slice.len(), |hit| {
         usize::from(hit.cargo_span_1based.end_1based())
     });
-    let expressed_c_tag_policy = if is_exact_verbatim && cargo_end0 == expressed_slice.len() {
+    let expressed_c_tag_policy = if ctx.suppress_native_c_tag && cargo_end0 == expressed_slice.len()
+    {
         ExtremeCTagPolicy::SuppressExactWildType
     } else {
         ExtremeCTagPolicy::Detect
     };
-    let large_n_fusion_tag = resolve_large_n_fusion_tag(
+    let raw_large_n_fusion_tag = resolve_large_n_fusion_tag(
         input.builtin_fusion,
         expressed_slice,
-        expressed_sp_override,
-        &pre_domak_pdom.spans,
-        domain_cover,
+        ctx.expressed_sp_override,
+        &ctx.pre_domak_pdom.spans,
+        ctx.domain_cover,
     );
+    let large_n_fusion_tag = raw_large_n_fusion_tag.map(|hit| {
+        if input.builtin_fusion.is_some() {
+            hit
+        } else {
+            peel_large_n_fusion_tag_hit(expressed_slice.residues(), hit)
+        }
+    });
     let cargo_cleavage_opts = CleavageEvalOptions {
-        sp_override: cargo_sp_override,
+        sp_override: ctx.cargo_sp_override,
         non_titratable_cys_masked: 0,
         c_tag_policy: cargo_c_tag_policy,
         large_n_fusion_tag: if input.builtin_fusion.is_some() {
@@ -456,7 +514,7 @@ fn build_cargo_and_expressed_cleavage_options(
         },
     };
     let expressed_cleavage_opts = CleavageEvalOptions {
-        sp_override: expressed_sp_override,
+        sp_override: ctx.expressed_sp_override,
         non_titratable_cys_masked: 0,
         c_tag_policy: expressed_c_tag_policy,
         large_n_fusion_tag,
@@ -570,14 +628,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             spine,
             &domain_cover,
         );
+        let is_exact_verbatim = input
+            .exact_member_anchor
+            .is_some_and(|a| a.match_frame == crate::ExactMemberMatchFrame::FullLengthVerbatim);
+        let suppress_native_c_tag = is_exact_verbatim
+            || self.has_conserved_native_cterm_epea(&chain.residues, top_hit, input.forced_cid);
         let (cargo_cleavage_opts, expressed_cleavage_opts) =
-            build_cargo_and_expressed_cleavage_options(
+            build_cargo_and_expressed_cleavage_options(&ChainCleavageOptionBuildCtx {
                 input,
-                effective_cargo_sp_override,
-                effective_expressed_sp_override,
-                &pre_domak_pdom,
-                &domain_cover,
-            );
+                cargo_sp_override: effective_cargo_sp_override,
+                expressed_sp_override: effective_expressed_sp_override,
+                suppress_native_c_tag,
+                pre_domak_pdom: &pre_domak_pdom,
+                domain_cover: &domain_cover,
+            });
 
         let (base_crop, _tm_refuted) = self.resolve_initial_crop_and_tm_refutation(
             cargo_slice,
@@ -696,6 +760,57 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ref_seq
             .as_deref()
             .is_some_and(|r| is_native_cytoplasmic_nterm_aligned(expressed_residues, r))
+    }
+
+    /// Returns `true` when `cargo_residues` ends with extreme C-terminal `EPEA` AND the top
+    /// matched cluster centroid (or `>= 50%` consensus across up to `16` decoded cluster members,
+    /// min `2` flush members) aligns flush to that `EPEA` C-terminus at `>= 75%` identity
+    /// (`INV-W1A-CONSERVED-CTAG-4`).
+    fn has_conserved_native_cterm_epea(
+        self,
+        cargo_residues: &[Residue],
+        top_hit: Option<&TransitiveClusterHit>,
+        forced_cid: Option<ClusterId>,
+    ) -> bool {
+        if !cargo_residues.ends_with(&frames::EXTREME_CTAG_EPEA) {
+            return false;
+        }
+        let cid = top_hit
+            .filter(|h| h.cov_query >= 50 && h.pct_id_aligned >= 30)
+            .map(|h| h.cluster_id)
+            .or(forced_cid);
+        let Some(cid) = cid else {
+            return false;
+        };
+        let reader = self.reader();
+        if let Some(meta) = reader.cluster_meta(cid)
+            && let Some(centroid_sid) = SeqId::new(meta.first_seq_id)
+            && let Ok(centroid_seq) = reader.decode_sequence(centroid_sid)
+            && frames::is_flush_conserved_cterm_epea(cargo_residues, &centroid_seq)
+        {
+            return true;
+        }
+        let range = reader.index_view().cluster_seq_id_range(cid);
+        let mut cluster_cache = None;
+        let mut scratch = Vec::new();
+        let mut decoded = 0usize;
+        let mut flush_matches = 0usize;
+        for raw_sid in range.take(16) {
+            let Some(sid) = SeqId::new(raw_sid) else {
+                continue;
+            };
+            if reader
+                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut scratch)
+                .is_err()
+            {
+                continue;
+            }
+            decoded += 1;
+            if frames::is_flush_conserved_cterm_epea(cargo_residues, &scratch) {
+                flush_matches += 1;
+            }
+        }
+        decoded >= 2 && flush_matches >= 2 && flush_matches.saturating_mul(2) >= decoded
     }
 }
 
