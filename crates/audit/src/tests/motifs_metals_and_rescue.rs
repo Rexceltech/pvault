@@ -870,6 +870,50 @@ fn test_wave6_construct_fitness_abstains_below_90pct_centroid_identity() {
     );
 }
 
+fn build_test_multimer_cytosolic_diags(
+    chain: &ChainViabilityDto,
+) -> Vec<ConstructDiagnosticItemDto> {
+    let clade_outcome = crate::chain_eval::CladeEvalOutcome::NoCluster;
+    let pross_outcome = crate::chain_eval::RescueTrackOutcome::Skipped(
+        crate::surface_and_rescue::ProssRescueAbstention::NoLinked3d,
+    );
+    let serp_outcome = crate::chain_eval::RescueTrackOutcome::Skipped(
+        crate::surface_and_rescue::SerpRescueAbstention::NoLinked3d,
+    );
+    let surface_cys_eval = crate::chain_eval::SurfaceCysEval::from_surface_audit(
+        chain.surface_audit.as_ref(),
+        ConstructCompartmentIntent::Cytosolic,
+        &chain.cofactors,
+    );
+    let linker_eval = crate::chain_eval::LinkerEvalOutcome::from_domains_and_linkers(
+        &chain.domains,
+        chain.inter_domain_linkers.clone(),
+    );
+    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        chain,
+        vault_name: None,
+        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        is_multimer: true,
+        ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
+        biology: derive_test_biology_class(chain),
+        liability_motifs: &[],
+        nglyc_spans: &[],
+        quaternary_interface_mask: &[],
+        post_sp_cys_count: chain.cys_count,
+        clade_outcome: &clade_outcome,
+        pross_outcome: &pross_outcome,
+        serp_outcome: &serp_outcome,
+        surface_cys_eval: &surface_cys_eval,
+        linker_eval: &linker_eval,
+        crop_abstention_reason: None,
+        is_cropped_slice: false,
+        raw_membrane_n_term_topology:
+            pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
+        selenocysteine_positions: &[],
+    })
+}
+
 #[test]
 fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
     // Chain 0: 4 K + 3 D + neutral fillers -> 1D Bjellqvist pI right inside 7.40 ± 0.50 (in_precipitation_zone = true).
@@ -911,36 +955,8 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
         "Must never emit BUFFER_SOLUBILITY_PH74_PASS when in_precipitation_zone is true: {mono_diags:?}"
     );
 
-    let build_multimer_diags = |chain: &ChainViabilityDto| {
-        build_single_chain_diagnostics(&ChainDiagnosticsInput {
-            chain,
-            vault_name: None,
-            execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-            intent: ConstructCompartmentIntent::Cytosolic,
-            is_multimer: true,
-            include_rescue: true,
-            ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
-            liability_motifs: &[],
-            nglyc_spans: &[],
-            quaternary_interface_mask: &[],
-            post_sp_cys_count: chain.cys_count,
-            clade_conservation_status: crate::chain_eval::CladeConservationStatus::NoCluster,
-            pross_abstention: None,
-            serp_abstention: None,
-            fitness_abstained_pct_id: None,
-            fitness_abstained_centroid: None,
-            fitness_abstained_shallow_neff: None,
-            crop_abstention_reason: None,
-            is_cropped_slice: false,
-            raw_membrane_n_term_topology:
-                pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
-            cytoplasmic_nterm_alignment:
-                crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
-            selenocysteine_positions: &[],
-        })
-    };
-    let mut multi_diags = build_multimer_diags(&rep.chains[0]);
-    multi_diags.extend(build_multimer_diags(&rep.chains[1]));
+    let mut multi_diags = build_test_multimer_cytosolic_diags(&rep.chains[0]);
+    multi_diags.extend(build_test_multimer_cytosolic_diags(&rep.chains[1]));
     let mut multi_post_diags = Vec::new();
     crate::AuditSvc::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
         &parsed.chains,

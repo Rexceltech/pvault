@@ -3,14 +3,16 @@
 //! 2. 3D DSSP + Hamelryck (2005) HSE-up + Clade Occupancy Buried Core Deletion Detection
 //! 3. Vault-Aware `'uniref30_2601'` Retry Hint Cleanup (`INV-W3B-VAULT-AWARE-HINT-4`)
 
-use super::super::chain_eval::{ChainAuditExecutionMode, CladeConservationStatus};
-use super::super::diagnostics::{
-    ChainDiagnosticsInput, CytoplasmicNTermAlignment, OrthologComplexContext,
-    build_single_chain_diagnostics,
+use super::super::chain_eval::{
+    ChainAuditExecutionMode, CladeEvalOutcome, LinkerEvalOutcome, RescueTrackOutcome,
+    SurfaceCysEval,
 };
-use super::super::surface_and_rescue::ProssRescueAbstention;
+use super::super::diagnostics::{
+    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
+};
+use super::super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use super::super::*;
-use super::fixtures::make_minimal_chain_dto;
+use super::fixtures::{derive_test_biology_class, make_minimal_chain_dto};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticSeverity, DsspTerminalCutEvidence,
     DsspTerminusCut, MembraneNTermTopology,
@@ -21,37 +23,60 @@ fn parse_res(s: &str) -> Vec<Residue> {
     s.bytes().filter_map(Residue::from_ascii).collect()
 }
 
-fn make_diag_input<'a>(
-    chain: &'a ChainViabilityDto,
-    vault_name: Option<&'a str>,
-    clade_status: CladeConservationStatus,
+fn run_diag_input(
+    chain: &ChainViabilityDto,
+    vault_name: Option<&str>,
+    clade_outcome: &CladeEvalOutcome,
     pross_abstention: Option<ProssRescueAbstention>,
     include_rescue: bool,
-) -> ChainDiagnosticsInput<'a> {
-    ChainDiagnosticsInput {
+) -> Vec<ConstructDiagnosticItemDto> {
+    let pross_outcome = if !include_rescue {
+        RescueTrackOutcome::NotRequested
+    } else if let Some(abs) = pross_abstention {
+        RescueTrackOutcome::Skipped(abs)
+    } else if chain.surface_audit.is_none() {
+        RescueTrackOutcome::Skipped(ProssRescueAbstention::NoLinked3d)
+    } else {
+        RescueTrackOutcome::NoneNeeded
+    };
+    let serp_outcome = if !include_rescue {
+        RescueTrackOutcome::NotRequested
+    } else if chain.surface_audit.is_none() {
+        RescueTrackOutcome::Skipped(SerpRescueAbstention::NoLinked3d)
+    } else {
+        RescueTrackOutcome::NoneNeeded
+    };
+    let surface_cys_eval = SurfaceCysEval::from_surface_audit(
+        chain.surface_audit.as_ref(),
+        ConstructCompartmentIntent::Cytosolic,
+        &chain.cofactors,
+    );
+    let linker_eval = LinkerEvalOutcome::from_domains_and_linkers(
+        &chain.domains,
+        chain.inter_domain_linkers.clone(),
+    );
+    build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
         vault_name,
         execution_mode: ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Cytosolic,
         is_multimer: false,
-        include_rescue,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology: derive_test_biology_class(chain),
         liability_motifs: &[],
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        cytoplasmic_nterm_alignment: CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         quaternary_interface_mask: &[],
         post_sp_cys_count: chain.cys_count,
-        clade_conservation_status: clade_status,
-        pross_abstention,
-        serp_abstention: None,
-        fitness_abstained_pct_id: None,
-        fitness_abstained_centroid: None,
-        fitness_abstained_shallow_neff: None,
+        clade_outcome,
+        pross_outcome: &pross_outcome,
+        serp_outcome: &serp_outcome,
+        surface_cys_eval: &surface_cys_eval,
+        linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
-    }
+    })
 }
 
 #[test]
@@ -60,9 +85,10 @@ fn wave3b_vault_aware_retry_hints_omit_uniref30_when_active_vault_is_uniref30() 
     let mut chain = make_minimal_chain_dto(&residues);
     chain.surface_audit = Some(ChainSurfaceAuditDto::default());
 
-    let shallow_status = CladeConservationStatus::SingletonOrShallow {
-        homolog_count: 1,
-        neff: 1.0,
+    let shallow_status = CladeEvalOutcome::ShallowClade {
+        cluster_homologs: 1,
+        aligned_homologs: 1,
+        aligned_neff: 1.0,
     };
     let shallow_pross = Some(ProssRescueAbstention::ShallowClade {
         clade_neff: 2.1,
@@ -77,13 +103,7 @@ fn wave3b_vault_aware_retry_hints_omit_uniref30_when_active_vault_is_uniref30() 
         Some("UNIREF30_2601"),
         Some("/data/uniref30_2601.pvault"),
     ] {
-        let diags_shallow = build_single_chain_diagnostics(&make_diag_input(
-            &chain,
-            vault,
-            shallow_status,
-            shallow_pross,
-            true,
-        ));
+        let diags_shallow = run_diag_input(&chain, vault, &shallow_status, shallow_pross, true);
         let clade_msg = &diags_shallow
             .iter()
             .find(|d| d.code == "CLADE_CONSERVATION_SKIPPED")
@@ -103,13 +123,13 @@ fn wave3b_vault_aware_retry_hints_omit_uniref30_when_active_vault_is_uniref30() 
             "vault={vault:?} shallow PROSS must omit uniref30_2601 retry hint: {pross_shallow_msg}"
         );
 
-        let diags_orphan = build_single_chain_diagnostics(&make_diag_input(
+        let diags_orphan = run_diag_input(
             &chain,
             vault,
-            CladeConservationStatus::NoCluster,
+            &CladeEvalOutcome::NoCluster,
             orphan_pross,
             true,
-        ));
+        );
         let pross_orphan_msg = &diags_orphan
             .iter()
             .find(|d| d.code == "PROSS_RESCUE_SKIPPED")
@@ -123,13 +143,7 @@ fn wave3b_vault_aware_retry_hints_omit_uniref30_when_active_vault_is_uniref30() 
 
     // 2. Active vault is `sprot2503` or `None`: preserve the `'uniref30_2601'` retry suggestion.
     for vault in [Some("sprot2503"), None] {
-        let diags = build_single_chain_diagnostics(&make_diag_input(
-            &chain,
-            vault,
-            shallow_status,
-            shallow_pross,
-            true,
-        ));
+        let diags = run_diag_input(&chain, vault, &shallow_status, shallow_pross, true);
         assert!(
             diags
                 .iter()
@@ -168,13 +182,13 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
             eval_end_1based: 48,
             full_seq_len: 48,
         });
-    let diags = build_single_chain_diagnostics(&make_diag_input(
+    let diags = run_diag_input(
         &chain,
         Some("sprot2503"),
-        CladeConservationStatus::NoCluster,
+        &CladeEvalOutcome::NoCluster,
         None,
         false,
-    ));
+    );
     let cap_diag = diags
         .iter()
         .find(|d| d.code == "TERMINAL_BOUNDARY_CAP")
@@ -200,15 +214,33 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
 
     // CroppedCore slice (`is_cropped_slice = true`) with severed 3D DSSP element must also
     // NEVER emit a false TERMINAL_BOUNDARY_CAP_PASS (`INV-D1-CLI-CASSETTE-8`).
-    let mut cropped_inp = make_diag_input(
-        &chain,
-        Some("sprot2503"),
-        CladeConservationStatus::NoCluster,
-        None,
-        false,
-    );
-    cropped_inp.is_cropped_slice = true;
-    let cropped_diags = build_single_chain_diagnostics(&cropped_inp);
+    let clade_outcome = CladeEvalOutcome::NoCluster;
+    let pross_off = RescueTrackOutcome::NotRequested;
+    let serp_off = RescueTrackOutcome::NotRequested;
+    let surface_cys_eval = SurfaceCysEval::Skipped;
+    let linker_eval = LinkerEvalOutcome::Unannotated;
+    let cropped_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        chain: &chain,
+        vault_name: Some("sprot2503"),
+        execution_mode: ChainAuditExecutionMode::FullProtein,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        is_multimer: false,
+        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology: derive_test_biology_class(&chain),
+        liability_motifs: &[],
+        nglyc_spans: &[],
+        selenocysteine_positions: &[],
+        raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        quaternary_interface_mask: &[],
+        post_sp_cys_count: chain.cys_count,
+        clade_outcome: &clade_outcome,
+        pross_outcome: &pross_off,
+        serp_outcome: &serp_off,
+        surface_cys_eval: &surface_cys_eval,
+        linker_eval: &linker_eval,
+        crop_abstention_reason: None,
+        is_cropped_slice: true,
+    });
     assert!(
         !cropped_diags
             .iter()

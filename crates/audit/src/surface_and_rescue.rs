@@ -62,6 +62,7 @@ pub(crate) const PROSS_MIN_NEFF: f32 = 5.0;
 /// fallback (`INV-SCI-EXTERNAL-ORACLE-1`, `INV-D2-PROSS-COLLOIDAL-GUARD-6`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum ProssRescueAbstention {
+    NoLinked3d,
     ShallowClade { clade_neff: f32, sampled_rows: u16 },
     OrphanNoCluster,
     ColloidalChargeBlocked,
@@ -74,6 +75,7 @@ pub(crate) enum ProssRescueAbstention {
 pub(crate) enum SerpRescueAbstention {
     NonGlobularFold = 1,
     MembraneIntent = 2,
+    NoLinked3d = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<SerpRescueAbstention>>() == 1);
@@ -711,7 +713,7 @@ pub(super) fn is_single_internal_tm_buried_in_globular_3d(
     (total_neighbors as f32) / (mapped_atoms.len() as f32) >= 14.0
 }
 
-fn build_spine_crop_with_3d_tm_guard(
+pub(crate) fn build_spine_crop_with_3d_tm_guard(
     construct_slice: PolypeptideSlice<'_>,
     anchors: &[ProtectedCoreAnchor],
     atoms_and_gaps: (
@@ -1552,7 +1554,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let (max_mutations, max_patches) = caps;
         let n_degron_audit = evaluate_n_degron_audit(construct_residues);
         let Some(p3d_ctx) = ctx_3d.precomputed_3d else {
-            return (no_3d_rescue_report(n_degron_audit), None, None);
+            return (
+                no_3d_rescue_report(n_degron_audit),
+                Some(ProssRescueAbstention::NoLinked3d),
+                Some(SerpRescueAbstention::NoLinked3d),
+            );
         };
         let active_3d_residues = p3d_ctx.active_3d_residues();
         let atoms0 = &p3d_ctx.atoms0;
@@ -2333,8 +2339,8 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
                         .to_owned(),
                 ),
             },
-            None,
-            None,
+            Some(ProssRescueAbstention::NoLinked3d),
+            Some(SerpRescueAbstention::NoLinked3d),
         );
     };
     let active_3d_residues = p3d_ctx.active_3d_residues();

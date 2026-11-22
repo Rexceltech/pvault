@@ -3,10 +3,12 @@
 //! `Δloop` + N↔C Symmetry), Monomer PDB Novelty Floor & Short-Peptide Guards, and Diagnostic
 //! Hygiene (`INV-1B-1` .. `INV-1B-5`).
 
-use super::super::chain_eval::{ChainAuditExecutionMode, CladeConservationStatus};
+use super::super::chain_eval::{
+    ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, LinkerEvalOutcome,
+    RescueTrackOutcome, ResolvedSignalPeptide, SurfaceCysEval,
+};
 use super::super::diagnostics::{
-    ChainDiagnosticsInput, CytoplasmicNTermAlignment, OrthologComplexContext,
-    build_single_chain_diagnostics,
+    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
 };
 use super::super::dto::{
     ChainSurfaceAuditDto, ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
@@ -207,34 +209,67 @@ fn build_extended_coil_segment(
         .collect()
 }
 
-fn make_chain_diag_input(
+fn run_wave1b_chain_diags(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
-) -> ChainDiagnosticsInput<'_> {
-    ChainDiagnosticsInput {
+    biology: ChainBiologyClass,
+    post_sp_cys_count: u16,
+    include_rescue: bool,
+) -> Vec<ConstructDiagnosticItemDto> {
+    let clade_outcome = CladeEvalOutcome::NoCluster;
+    let (pross_outcome, serp_outcome) = if !include_rescue {
+        (
+            RescueTrackOutcome::NotRequested,
+            RescueTrackOutcome::NotRequested,
+        )
+    } else if chain.surface_audit.is_none() {
+        (
+            RescueTrackOutcome::Skipped(
+                crate::surface_and_rescue::ProssRescueAbstention::NoLinked3d,
+            ),
+            RescueTrackOutcome::Skipped(
+                crate::surface_and_rescue::SerpRescueAbstention::NoLinked3d,
+            ),
+        )
+    } else if let Some(ref r) = chain.construct_rescue {
+        (
+            RescueTrackOutcome::from_proposals(r.pross_rescue_mutations.clone()),
+            RescueTrackOutcome::from_proposals(r.serp_patches.clone()),
+        )
+    } else {
+        (
+            RescueTrackOutcome::NoneNeeded,
+            RescueTrackOutcome::NoneNeeded,
+        )
+    };
+    let surface_cys_eval =
+        SurfaceCysEval::from_surface_audit(chain.surface_audit.as_ref(), intent, &chain.cofactors);
+    let linker_eval = LinkerEvalOutcome::from_domains_and_linkers(
+        &chain.domains,
+        chain.inter_domain_linkers.clone(),
+    );
+    build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
         intent,
         is_multimer: false,
-        include_rescue: false,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology,
         liability_motifs: &[],
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        cytoplasmic_nterm_alignment: CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         quaternary_interface_mask: &[],
-        post_sp_cys_count: chain.cys_count,
-        clade_conservation_status: CladeConservationStatus::NoCluster,
-        pross_abstention: None,
-        serp_abstention: None,
-        fitness_abstained_pct_id: None,
-        fitness_abstained_centroid: None,
-        fitness_abstained_shallow_neff: None,
+        post_sp_cys_count,
+        clade_outcome: &clade_outcome,
+        pross_outcome: &pross_outcome,
+        serp_outcome: &serp_outcome,
+        surface_cys_eval: &surface_cys_eval,
+        linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
-    }
+    })
 }
 
 const REQ1_TWO_DOMAIN_SEQ: &str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQGGGGSGGGGSDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQTLGQHYLAGKD";
@@ -875,6 +910,21 @@ fn wave1b_req3_nan_anchors_and_solvent_exposed_eaaak_symmetry() {
     );
 }
 
+fn run_wave1b_default_diags(
+    ch: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    post_sp_cys_count: u16,
+    rescue_none_needed: bool,
+) -> Vec<ConstructDiagnosticItemDto> {
+    run_wave1b_chain_diags(
+        ch,
+        intent,
+        derive_test_biology_class(ch),
+        post_sp_cys_count,
+        rescue_none_needed,
+    )
+}
+
 #[test]
 fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
     // 1. Random low-TM hits (2J9U TM=0.343, 4V7R TM=0.351, NaN TM) are rejected -> NovelMonomer
@@ -958,10 +1008,12 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
     // 6. Ultra-short seq_len < 6 skips TERMINAL_BOUNDARY_CAP_PASS with TERMINAL_BOUNDARY_CAP_SKIPPED
     for len in [1usize, 5] {
         let ch = make_minimal_chain_dto(&vec![Residue::M; len]);
-        let diags = build_single_chain_diagnostics(&make_chain_diag_input(
+        let diags = run_wave1b_default_diags(
             &ch,
             ConstructCompartmentIntent::Cytosolic,
-        ));
+            ch.cys_count,
+            false,
+        );
         assert!(
             diags
                 .iter()
@@ -975,10 +1027,12 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
         );
     }
     let ch6 = make_minimal_chain_dto(&parse_res("MGGGGG"));
-    let diags6 = build_single_chain_diagnostics(&make_chain_diag_input(
+    let diags6 = run_wave1b_default_diags(
         &ch6,
         ConstructCompartmentIntent::Cytosolic,
-    ));
+        ch6.cys_count,
+        false,
+    );
     assert!(
         !diags6
             .iter()
@@ -1015,14 +1069,22 @@ fn wave1b_req5_gpx1_sp_guard_and_where_filter_empty() -> anyhow::Result<()> {
     );
 
     let mut ch_gpx = make_minimal_chain_dto(&gpx1_native);
-    ch_gpx.has_signal_peptide = true;
-    ch_gpx.signal_peptide_provenance = Some(SignalPeptideProvenance::Predicted);
-    ch_gpx.signal_peptide_cleavage_pos = ConstructPos1::new(20);
+    ch_gpx.has_signal_peptide = false;
+    ch_gpx.signal_peptide_provenance = None;
+    ch_gpx.signal_peptide_cleavage_pos = None;
     ch_gpx.compartment_hints = vec!["Cytoplasm".to_owned()];
 
-    let mut inp_native = make_chain_diag_input(&ch_gpx, ConstructCompartmentIntent::Cytosolic);
-    inp_native.cytoplasmic_nterm_alignment = CytoplasmicNTermAlignment::NativeHomologAligned;
-    let d_native = build_single_chain_diagnostics(&inp_native);
+    let mut bio_suppressed = derive_test_biology_class(&ch_gpx);
+    bio_suppressed.signal_peptide = ResolvedSignalPeptide::SuppressedCytoplasmic {
+        raw_cleavage_pos: ConstructPos1::new(20).expect("20"),
+    };
+    let d_native = run_wave1b_chain_diags(
+        &ch_gpx,
+        ConstructCompartmentIntent::Cytosolic,
+        bio_suppressed,
+        ch_gpx.cys_count,
+        false,
+    );
     assert!(
         !d_native
             .iter()
@@ -1030,8 +1092,16 @@ fn wave1b_req5_gpx1_sp_guard_and_where_filter_empty() -> anyhow::Result<()> {
         "Native cytoplasmic GPX1 must suppress SIGNAL_PEPTIDE_IN_CYTOSOLIC: {d_native:?}"
     );
 
-    let inp_exog = make_chain_diag_input(&ch_gpx, ConstructCompartmentIntent::Cytosolic);
-    let d_exog = build_single_chain_diagnostics(&inp_exog);
+    ch_gpx.has_signal_peptide = true;
+    ch_gpx.signal_peptide_provenance = Some(SignalPeptideProvenance::Predicted);
+    ch_gpx.signal_peptide_cleavage_pos = ConstructPos1::new(20);
+    let d_exog = run_wave1b_chain_diags(
+        &ch_gpx,
+        ConstructCompartmentIntent::Cytosolic,
+        derive_test_biology_class(&ch_gpx),
+        ch_gpx.cys_count,
+        false,
+    );
     assert!(
         d_exog
             .iter()
@@ -1040,12 +1110,16 @@ fn wave1b_req5_gpx1_sp_guard_and_where_filter_empty() -> anyhow::Result<()> {
     );
 
     ch_gpx.signal_peptide_provenance = Some(SignalPeptideProvenance::Curated);
-    let mut inp_cur = make_chain_diag_input(&ch_gpx, ConstructCompartmentIntent::Cytosolic);
-    inp_cur.cytoplasmic_nterm_alignment = CytoplasmicNTermAlignment::NativeHomologAligned;
     assert!(
-        build_single_chain_diagnostics(&inp_cur)
-            .iter()
-            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
+        run_wave1b_chain_diags(
+            &ch_gpx,
+            ConstructCompartmentIntent::Cytosolic,
+            derive_test_biology_class(&ch_gpx),
+            ch_gpx.cys_count,
+            false,
+        )
+        .iter()
+        .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "Curated SP must NEVER be suppressed by the Predicted GPX1 guard"
     );
 
@@ -1087,9 +1161,7 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
         disulfide_pairs_total_count: 2,
         ..ChainSurfaceAuditDto::default()
     });
-    let mut inp_odd = make_chain_diag_input(&ch_cys, ConstructCompartmentIntent::Secreted);
-    inp_odd.post_sp_cys_count = 5;
-    let d_odd = build_single_chain_diagnostics(&inp_odd);
+    let d_odd = run_wave1b_default_diags(&ch_cys, ConstructCompartmentIntent::Secreted, 5, false);
     assert!(d_odd.iter().any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"
         && d.severity == ConstructDiagnosticSeverity::Warning));
     assert!(!d_odd.iter().any(|d| d.code == "SURFACE_3D_AND_CYS_PASS"));
@@ -1099,9 +1171,8 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
         interchain_disulfide_cysteines_count: 1,
         ..ChainSurfaceAuditDto::default()
     });
-    let mut inp_fab_even = make_chain_diag_input(&ch_cys, ConstructCompartmentIntent::Secreted);
-    inp_fab_even.post_sp_cys_count = 3;
-    let d_fab_even = build_single_chain_diagnostics(&inp_fab_even);
+    let d_fab_even =
+        run_wave1b_default_diags(&ch_cys, ConstructCompartmentIntent::Secreted, 3, false);
     assert!(
         !d_fab_even
             .iter()
@@ -1115,9 +1186,8 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
     );
 
     // Case iii: Odd interchain Cys (1) + odd unmodeled tail Cys (1, `post_sp = 2`) -> Warning!
-    let mut inp_fab_odd = make_chain_diag_input(&ch_cys, ConstructCompartmentIntent::Secreted);
-    inp_fab_odd.post_sp_cys_count = 2;
-    let d_fab_odd = build_single_chain_diagnostics(&inp_fab_odd);
+    let d_fab_odd =
+        run_wave1b_default_diags(&ch_cys, ConstructCompartmentIntent::Secreted, 2, false);
     assert!(
         d_fab_odd
             .iter()
@@ -1144,9 +1214,7 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
         exposed_free_cysteines_total_count: 1,
         ..ChainSurfaceAuditDto::default()
     });
-    let mut inp_split = make_chain_diag_input(&ch_cys, ConstructCompartmentIntent::Secreted);
-    inp_split.post_sp_cys_count = 6;
-    let d_split = build_single_chain_diagnostics(&inp_split);
+    let d_split = run_wave1b_default_diags(&ch_cys, ConstructCompartmentIntent::Secreted, 6, false);
     assert!(d_split.iter().any(|d| d.code == "EXPOSED_FREE_CYSTEINE_3D"));
     assert!(
         !d_split
@@ -1164,9 +1232,12 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
         serp_patches: Vec::new(),
         rescue_note: None,
     });
-    let mut inp_resc = make_chain_diag_input(&ch_resc, ConstructCompartmentIntent::Cytosolic);
-    inp_resc.include_rescue = true;
-    let d_resc = build_single_chain_diagnostics(&inp_resc);
+    let d_resc = run_wave1b_default_diags(
+        &ch_resc,
+        ConstructCompartmentIntent::Cytosolic,
+        ch_resc.cys_count,
+        true,
+    );
     assert!(
         d_resc
             .iter()

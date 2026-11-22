@@ -8,7 +8,8 @@
 //! fabricating cross-domain 3D contacts across unmodeled linkers.
 
 use crate::chain_eval::{
-    CachedDomainEvoEntry, PrecomputedChainSpine, compute_domain_cover_windows,
+    CachedDomainEvoEntry, PrecomputedChainSpine, RescueReportMeta, RescueTrackOutcome,
+    compute_domain_cover_windows,
 };
 use crate::crop_3d::{GlobularFoldAuthority, classify_3d_fold_authority};
 use crate::dto::{ChainSurfaceAuditDto, ConstructAuditQuery, ProjectedDomainTemplateDto};
@@ -42,9 +43,10 @@ pub(crate) struct CompositeDomain3dOutcome {
     pub(crate) raw_tail_buried_free_cysteines_count: u16,
     pub(crate) verified_3d_cofactors: Vec<CofactorCode>,
     pub(crate) cofactor_pocket_mask: Vec<bool>,
-    pub(crate) construct_rescue: Option<ConstructRescueReportDto>,
-    pub(crate) pross_abstention: Option<ProssRescueAbstention>,
-    pub(crate) serp_abstention: Option<SerpRescueAbstention>,
+    pub(crate) pross_outcome:
+        RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
+    pub(crate) serp_outcome: RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    pub(crate) rescue_meta: Option<RescueReportMeta>,
 }
 
 pub(crate) struct CompositeDomain3dInput<'a> {
@@ -976,24 +978,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         acc.raw_tail_exposed_free_cysteines
             .sort_unstable_by_key(|c| c.residue_1based);
 
-        let (construct_rescue, pross_abstention, serp_abstention) = if inp.query.include_rescue {
-            let (rep, p_abs, s_abs) =
-                evaluate_composite_multidomain_rescue(&CompositeRescueMergeInput {
-                    construct_residues,
-                    evaluated_domains: &evaluated_domains,
-                    quaternary_interface_mask: &inp.spine.quaternary_interface_mask,
-                    merged_cofactor_pocket_mask: &acc.cofactor_pocket_mask,
-                    full_topo_mask: &full_topo_mask,
-                    merged_metal_positions: &surface_audit.metal_coordinated_residues,
-                    raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,
-                    intent: inp.query.intent,
-                    max_mutations: 8,
-                    max_patches: 4,
-                });
-            (Some(rep), p_abs, s_abs)
-        } else {
-            (None, None, None)
-        };
+        let (pross_outcome, serp_outcome, rescue_meta) = evaluate_composite_rescue_tracks(
+            inp,
+            construct_residues,
+            &evaluated_domains,
+            &acc.cofactor_pocket_mask,
+            acc.raw_non_titratable_cys_masked,
+            &full_topo_mask,
+            &surface_audit,
+        );
 
         Some(CompositeDomain3dOutcome {
             surface_audit,
@@ -1003,11 +996,55 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             raw_tail_buried_free_cysteines_count: acc.raw_tail_buried_free_cysteines_count,
             verified_3d_cofactors: acc.verified_3d_cofactors,
             cofactor_pocket_mask: acc.cofactor_pocket_mask,
-            construct_rescue,
-            pross_abstention,
-            serp_abstention,
+            pross_outcome,
+            serp_outcome,
+            rescue_meta,
         })
     }
+}
+
+type CompositeRescueTrackTriple = (
+    RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
+    RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    Option<RescueReportMeta>,
+);
+
+fn evaluate_composite_rescue_tracks(
+    inp: &CompositeDomain3dInput<'_>,
+    construct_residues: &[Residue],
+    evaluated_domains: &[EvaluatedDomainWindow<'_>],
+    merged_cofactor_pocket_mask: &[bool],
+    raw_non_titratable_cys_masked: u16,
+    full_topo_mask: &[bool],
+    surface_audit: &ChainSurfaceAuditDto,
+) -> CompositeRescueTrackTriple {
+    if !inp.query.include_rescue {
+        return (
+            RescueTrackOutcome::NotRequested,
+            RescueTrackOutcome::NotRequested,
+            None,
+        );
+    }
+    let (rep, p_abs, s_abs) = evaluate_composite_multidomain_rescue(&CompositeRescueMergeInput {
+        construct_residues,
+        evaluated_domains,
+        quaternary_interface_mask: &inp.spine.quaternary_interface_mask,
+        merged_cofactor_pocket_mask,
+        full_topo_mask,
+        merged_metal_positions: &surface_audit.metal_coordinated_residues,
+        raw_non_titratable_cys_masked,
+        intent: inp.query.intent,
+        max_mutations: 8,
+        max_patches: 4,
+    });
+    (
+        RescueTrackOutcome::from_optional_abstention(rep.pross_rescue_mutations, p_abs),
+        RescueTrackOutcome::from_optional_abstention(rep.serp_patches, s_abs),
+        Some(RescueReportMeta {
+            n_degron_audit: rep.n_degron_audit,
+            rescue_note: rep.rescue_note,
+        }),
+    )
 }
 
 #[cfg(test)]

@@ -5,8 +5,8 @@ use super::super::chain_eval::holo_propagate::{
     accept_propagated_holo_candidate, validate_holo_chain_cofactors,
 };
 use super::super::chain_eval::{
-    ChainAuditExecutionMode, CladeConservationStatus, ContextualMotifContext,
-    partition_chain_motifs,
+    ChainAuditExecutionMode, CladeEvalOutcome, ContextualMotifContext, FitnessEvalOutcome,
+    LinkerEvalOutcome, RescueTrackOutcome, SurfaceCysEval, partition_chain_motifs,
 };
 use super::super::crop_3d::{GlobularFoldAuthority, classify_3d_fold_authority};
 use super::super::diagnostics::{
@@ -256,31 +256,42 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         protected_interface_residues_count: 0,
         ..ChainSurfaceAuditDto::default()
     });
+    let clade_outcome = CladeEvalOutcome::Evaluated {
+        aligned_homologs: 50,
+        aligned_neff: 30.0,
+        violations: Vec::new(),
+        fitness: FitnessEvalOutcome::NotApplicable,
+    };
+    let pross_outcome = RescueTrackOutcome::Skipped(ProssRescueAbstention::ColloidalChargeBlocked);
+    let serp_outcome = RescueTrackOutcome::Skipped(SerpRescueAbstention::NonGlobularFold);
+    let surface_cys_eval = SurfaceCysEval::from_surface_audit(
+        chain.surface_audit.as_ref(),
+        ConstructCompartmentIntent::Cytosolic,
+        &chain.cofactors,
+    );
+    let linker_eval = LinkerEvalOutcome::from_domains_and_linkers(
+        &chain.domains,
+        chain.inter_domain_linkers.clone(),
+    );
     let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &chain,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Cytosolic,
         is_multimer: false,
-        include_rescue: true,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology: derive_test_biology_class(&chain),
         liability_motifs: &[],
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        cytoplasmic_nterm_alignment:
-            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         quaternary_interface_mask: &[],
         post_sp_cys_count: chain.cys_count,
-        clade_conservation_status: CladeConservationStatus::Evaluated {
-            homolog_count: 50,
-            neff: 30.0,
-        },
-        pross_abstention: Some(ProssRescueAbstention::ColloidalChargeBlocked),
-        serp_abstention: Some(SerpRescueAbstention::NonGlobularFold),
-        fitness_abstained_pct_id: None,
-        fitness_abstained_centroid: None,
-        fitness_abstained_shallow_neff: None,
+        clade_outcome: &clade_outcome,
+        pross_outcome: &pross_outcome,
+        serp_outcome: &serp_outcome,
+        surface_cys_eval: &surface_cys_eval,
+        linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
     });

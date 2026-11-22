@@ -1163,30 +1163,39 @@ fn run_idr_diags(
     is_cropped: bool,
 ) -> Vec<ConstructDiagnosticItemDto> {
     use super::super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
+    let clade_outcome = crate::chain_eval::CladeEvalOutcome::NoCluster;
+    let pross_off = crate::chain_eval::RescueTrackOutcome::NotRequested;
+    let serp_off = crate::chain_eval::RescueTrackOutcome::NotRequested;
+    let surface_cys_eval = crate::chain_eval::SurfaceCysEval::from_surface_audit(
+        ch.surface_audit.as_ref(),
+        intent,
+        &ch.cofactors,
+    );
+    let linker_eval = crate::chain_eval::LinkerEvalOutcome::from_domains_and_linkers(
+        &ch.domains,
+        ch.inter_domain_linkers.clone(),
+    );
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: ch,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent,
         is_multimer: false,
-        include_rescue: false,
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
+        biology: super::fixtures::derive_test_biology_class(ch),
         liability_motifs: &[],
         nglyc_spans: &[],
         quaternary_interface_mask: &[],
         post_sp_cys_count: 0,
-        clade_conservation_status: crate::chain_eval::CladeConservationStatus::NoCluster,
-        pross_abstention: None,
-        serp_abstention: None,
-        fitness_abstained_pct_id: None,
-        fitness_abstained_centroid: None,
-        fitness_abstained_shallow_neff: None,
+        clade_outcome: &clade_outcome,
+        pross_outcome: &pross_off,
+        serp_outcome: &serp_off,
+        surface_cys_eval: &surface_cys_eval,
+        linker_eval: &linker_eval,
         crop_abstention_reason: abstention,
         is_cropped_slice: is_cropped,
         raw_membrane_n_term_topology:
             pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
-        cytoplasmic_nterm_alignment:
-            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         selenocysteine_positions: &[],
     })
 }
