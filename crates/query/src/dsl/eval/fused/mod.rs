@@ -15,6 +15,7 @@ use roaring::RoaringBitmap;
 
 use crate::dsl::ast::FilterExpr;
 use crate::dsl::eval::context::{DslEval, DslVaultEnv};
+use crate::dsl::eval::sort::{PVOVF1_NON_OVERFLOW_MAX_MW_DA, pvovf1_mw_exact_margin_da};
 use crate::p3d_join::P3dJoinIndex;
 use pvault_storage::backend::VaultStorage;
 
@@ -116,29 +117,47 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             *precomputed_cluster_count = Some(0);
             return Ok(RoaringBitmap::new());
         }
+        self.eval_fused_and_planned(
+            &plan,
+            &view,
+            candidates,
+            or_exclude,
+            precomputed_cluster_count,
+        )
+    }
+
+    fn eval_fused_and_planned(
+        self,
+        plan: &FusedAndPlan<'_>,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        candidates: Option<&RoaringBitmap>,
+        or_exclude: Option<&RoaringBitmap>,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> anyhow::Result<RoaringBitmap> {
         let mut running: Option<RoaringBitmap> = None;
 
-        let (p3d_schedule, has_large_p3d) = self.choose_p3d_pass_schedule(&plan, candidates);
+        let (p3d_schedule, has_large_p3d) = self.choose_p3d_pass_schedule(plan, candidates);
 
-        // Pass 0: Tier-0 Bitmaps, Hoisted Coarse LengthBucket Unions, & Hoisted `.p3d` Pass
-        if !self.run_fused_pass0(&plan, &mut running, candidates, p3d_schedule)?
-            || (matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12)
-                && !self.run_hoisted_p3d_pass(
-                    &plan,
-                    &mut running,
-                    candidates,
-                    or_exclude,
-                    precomputed_cluster_count,
-                ))
-        {
+        if !self.run_fused_pass0_and_hoisted_p3d(
+            plan,
+            &mut running,
+            candidates,
+            or_exclude,
+            p3d_schedule,
+            precomputed_cluster_count,
+        )? {
             *precomputed_cluster_count = Some(0);
             return Ok(RoaringBitmap::new());
         }
 
         let exact_floats = self.float_precision().is_exact();
+        if exact_floats && plan.exact_mw_len_bounds.is_contradictory() {
+            *precomputed_cluster_count = Some(0);
+            return Ok(RoaringBitmap::new());
+        }
         let Some(ran_pvovf1_sentinel_only) = self.try_run_pvovf1_sentinel_only_prefilter(
-            &plan,
-            &view,
+            plan,
+            view,
             &mut running,
             candidates,
             exact_floats,
@@ -153,12 +172,15 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
 
         let skip_pass12_for_centroid_motif =
             running.is_none() && candidates.is_none() && plan.is_pure_centroid_motif_scan();
+        let has_active_pass12_biophys =
+            !active_compiled.is_empty() || plan.termini_filter.is_active();
         let biophys_evaluated_in_pass12 = !skip_pass12_for_centroid_motif
+            && has_active_pass12_biophys
             && plan.can_fuse_exact_biophys_with_pass1_or_pass2(has_large_p3d);
 
         if !skip_pass12_for_centroid_motif
             && !self.run_fused_pass12_stage(
-                &plan,
+                plan,
                 &active_compiled,
                 &mut running,
                 candidates,
@@ -171,7 +193,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         }
 
         if !self.run_fused_pass3_remaining(
-            &plan,
+            plan,
             &mut running,
             Pass3ExecContext {
                 candidates,
@@ -190,6 +212,32 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         Ok(running
             .or_else(|| candidates.cloned())
             .unwrap_or_else(|| self.full_universe_bitmap()))
+    }
+
+    fn run_fused_pass0_and_hoisted_p3d(
+        self,
+        plan: &FusedAndPlan<'_>,
+        running: &mut Option<RoaringBitmap>,
+        candidates: Option<&RoaringBitmap>,
+        or_exclude: Option<&RoaringBitmap>,
+        p3d_schedule: P3dPassSchedule,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> anyhow::Result<bool> {
+        if !self.run_fused_pass0(plan, running, candidates, p3d_schedule)? {
+            return Ok(false);
+        }
+        if matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12)
+            && !self.run_hoisted_p3d_pass(
+                plan,
+                running,
+                candidates,
+                or_exclude,
+                precomputed_cluster_count,
+            )
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn run_fused_pass12_stage(
@@ -257,14 +305,14 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         exact_floats: bool,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> Option<bool> {
-        if !plan.has_pvovf1_sentinel_only() {
+        if !plan.has_pvovf1_sentinel_only_for_precision(exact_floats) {
             return Some(false);
         }
         let Some(ovf) = view.soa_biophys().and_then(|s| s.overflow()) else {
             return Some(false);
         };
         self.apply_pvovf1_sentinel_only_scans(
-            &plan.overflow_entries,
+            plan,
             &ovf,
             running,
             initial_candidates,
@@ -276,7 +324,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
 
     fn apply_pvovf1_sentinel_only_scans(
         &self,
-        entries: &[OverflowPredEntry<'_>],
+        plan: &FusedAndPlan<'_>,
         ovf: &pvault_core::biophysics::BiophysOverflowView<'_>,
         running: &mut Option<RoaringBitmap>,
         initial_candidates: Option<&RoaringBitmap>,
@@ -284,8 +332,21 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         precomputed_cluster_count: &mut Option<u64>,
     ) -> bool {
         let umask = self.universe_mask();
-        for entry in entries {
+        for entry in &plan.overflow_entries {
             if entry.overlap != SentinelOverlap::SentinelOnly {
+                continue;
+            }
+            if exact_floats
+                && matches!(
+                    entry.kind,
+                    OverflowPredKind::Biophys {
+                        metric: BiophysicsMetric::MolecularWeightDa,
+                        ..
+                    }
+                )
+            {
+                // Exact-mode `MolecularWeightDa` sentinel-only scans run below with strict
+                // `PVOVF1_NON_OVERFLOW_MAX_MW_DA` (`655_349.5`) non-overlap verification.
                 continue;
             }
             let cand = running.as_ref().or(initial_candidates);
@@ -295,6 +356,35 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             }
             *precomputed_cluster_count = None;
             *running = Some(matched);
+        }
+        if exact_floats {
+            let (ids, vals) = ovf.mw_da_entries();
+            for &(metric, pred) in &plan.exact_biophys_preds {
+                if metric != BiophysicsMetric::MolecularWeightDa
+                    || pred.cell_overlap(0.0, PVOVF1_NON_OVERFLOW_MAX_MW_DA).0
+                    || !pred
+                        .cell_overlap(PVOVF1_NON_OVERFLOW_MAX_MW_DA, 12_500_000.0)
+                        .0
+                {
+                    continue;
+                }
+                let cand = running.as_ref().or(initial_candidates);
+                let matched = scan_ovf_pairs(ids, vals, cand, umask, |v| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "exact_mw_da <= 12.2M < 2^24 is exactly representable in f32"
+                    )]
+                    let val_f = v as f32;
+                    let margin = pvovf1_mw_exact_margin_da(v);
+                    pred.cell_overlap((val_f - margin).max(0.0), val_f + margin)
+                        .0
+                });
+                if matched.is_empty() {
+                    return false;
+                }
+                *precomputed_cluster_count = None;
+                *running = Some(matched);
+            }
         }
         true
     }
@@ -741,6 +831,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             float_boundary_specs,
             legacy_biophys_sentinels,
             refine_continuous_floats: ctx.widen_floats,
+            exact_mw_len_bounds: ctx
+                .widen_floats
+                .then(|| plan.exact_mw_len_bounds.interval())
+                .flatten(),
         };
         let has_core_pass3a_work = !rem_compiled_biophys.is_empty()
             || rem_termini_filter.is_active()
@@ -903,7 +997,13 @@ fn eval_pvovf1_sentinel_only_entry(
                         reason = "exact_mw_da <= 12.2M < 2^24 is exactly representable in f32"
                     )]
                     let val_f = v as f32;
-                    pred.matches_f32(val_f)
+                    if exact_floats {
+                        let margin = pvovf1_mw_exact_margin_da(v);
+                        pred.cell_overlap((val_f - margin).max(0.0), val_f + margin)
+                            .0
+                    } else {
+                        pred.matches_f32(val_f)
+                    }
                 })
             }
             _ => RoaringBitmap::new(),

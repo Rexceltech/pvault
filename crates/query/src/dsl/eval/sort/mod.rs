@@ -28,6 +28,9 @@ pub(in crate::dsl::eval) use planar_u8::{
     biased_charge_x10, collect_legacy_sentinel_ids, min_possible_unified_rank,
     push_planar_biophys_bitmap_into_u64_selector,
 };
+pub(crate) use seq_len_mw::{
+    PVOVF1_NON_OVERFLOW_MAX_MW_DA, pvovf1_mw_exact_margin_da, resolve_mw_sound_interval_for_seq,
+};
 
 use pvault_core::biophysics::{BiophysicsMetric, CompiledBiophysPredicate, SoaBiophysView};
 use pvault_core::sort::{RankedSeqId, TopKHist256, TopKU64Selector};

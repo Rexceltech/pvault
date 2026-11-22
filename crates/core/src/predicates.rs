@@ -1329,14 +1329,49 @@ impl NumericPredicate<f32> {
         } else {
             deca_ivs
         };
-        let possible = CompiledBiophysPredicate::from_mw_intervals_with_exact(
+        let possible = if superset_deca_ivs.is_empty()
+            && exact_da_ivs.is_empty()
+            && self.cell_overlap(0.0, 12_500_000.0).0
+        {
+            let (p_lo_da, p_hi_da) = self
+                .positive_bounds_f32(0.0, 12_500_000.0)
+                .map_or((0u32, u32::MAX), |(lo, hi)| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "lo and hi are clamped to finite [0.0, 12_500_000.0] before casting to u32"
+                    )]
+                    let lo_u32 = lo.floor().clamp(0.0, 12_500_000.0) as u32;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "lo and hi are clamped to finite [0.0, 12_500_000.0] before casting to u32"
+                    )]
+                    let hi_u32 = hi.ceil().clamp(0.0, 12_500_000.0) as u32;
+                    (lo_u32, hi_u32.max(lo_u32))
+                });
+            let p_lo_deca = u16::try_from(p_lo_da / 10).unwrap_or(u16::MAX);
+            let p_hi_deca = u16::try_from(p_hi_da.div_ceil(10)).unwrap_or(u16::MAX);
+            CompiledBiophysPredicate::from_mw_intervals_with_exact(
+                vec![(p_lo_deca, p_hi_deca.max(p_lo_deca))],
+                vec![(p_lo_da, p_hi_da)],
+                None,
+            )
+        } else {
+            CompiledBiophysPredicate::from_mw_intervals_with_exact(
+                superset_deca_ivs.clone(),
+                exact_da_ivs.clone(),
+                overflow_const_verdict,
+            )
+        };
+        let quantized_with_sentinels = CompiledBiophysPredicate::from_mw_intervals_with_exact(
             superset_deca_ivs,
             exact_da_ivs,
             overflow_const_verdict,
         );
         CompiledBiophysHybrid {
             quantized,
-            quantized_with_sentinels: possible.clone(),
+            quantized_with_sentinels,
             possible,
             definite_lut: [0u64; 4],
             sentinel_overlap,
