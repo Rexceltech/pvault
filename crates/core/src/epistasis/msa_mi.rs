@@ -145,6 +145,67 @@ static BITMASK_MI_LOOKUPS: std::sync::LazyLock<BitmaskMiLookups> = std::sync::La
     }
 });
 
+/// Computes coverage-damped, gap-excluded non-gap Mutual Information (bits, $\ge 0.0$) between two
+/// pre-extracted non-empty bitmask slices (`obs_a`, `obs_b`) using stack-only marginals (`INV-W3A-1`).
+#[must_use]
+pub(super) fn column_pair_damped_mi_bits_prehoisted(
+    obs_a: &[SampledRowBitmask],
+    non_gap_a: SampledRowBitmask,
+    obs_b: &[SampledRowBitmask],
+    non_gap_b: SampledRowBitmask,
+) -> f64 {
+    if obs_a.len() < 2 || obs_b.len() < 2 {
+        return 0.0;
+    }
+    let n_ij = non_gap_a.and_popcnt(non_gap_b);
+    if n_ij == 0 {
+        return 0.0;
+    }
+
+    let luts = &*BITMASK_MI_LOOKUPS;
+    let mut marg_a = [0u32; 20];
+    let mut sum_ca_log2 = 0.0f64;
+    for (ia, &mask_a) in obs_a.iter().enumerate() {
+        let c_a = mask_a.and_popcnt(non_gap_b);
+        marg_a[ia] = c_a;
+        sum_ca_log2 += luts.count_log2_count[c_a as usize];
+    }
+
+    let mut marg_b = [0u32; 20];
+    let mut sum_cb_log2 = 0.0f64;
+    for (ib, &mask_b) in obs_b.iter().enumerate() {
+        let c_b = mask_b.and_popcnt(non_gap_a);
+        marg_b[ib] = c_b;
+        sum_cb_log2 += luts.count_log2_count[c_b as usize];
+    }
+
+    let mut sum_cab_log2 = 0.0f64;
+    for (ia, &mask_a) in obs_a.iter().enumerate() {
+        let mut rem_a = marg_a[ia];
+        if rem_a == 0 {
+            continue;
+        }
+        for (ib, &mask_b) in obs_b.iter().enumerate() {
+            if marg_b[ib] == 0 {
+                continue;
+            }
+            let c_ab = mask_a.and_popcnt(mask_b);
+            if c_ab != 0 {
+                sum_cab_log2 += luts.count_log2_count[c_ab as usize];
+                rem_a -= c_ab;
+                if rem_a == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let n_ij_f = f64::from(n_ij);
+    let mi = luts.log2_count[n_ij as usize] + (sum_cab_log2 - sum_ca_log2 - sum_cb_log2) / n_ij_f;
+    let w_ij = n_ij_f / (n_ij_f + MI_COVERAGE_DAMPING_KAPPA);
+    mi.max(0.0) * w_ij
+}
+
 /// Computes the symmetric $M \times M$ matrix of coverage-damped, gap-excluded non-gap Mutual Information
 /// directly from `1,024`-bit [`SampledRowBitmask`] columns.
 #[must_use]

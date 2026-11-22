@@ -208,28 +208,7 @@ pub(super) fn format_top_defect(
     if let Some(indel) = worst_indel
         && (sites.is_empty() || indel.penalty_bits < best_sub_score)
     {
-        return match indel.kind {
-            IndelDefectKind::Deletion {
-                start_col_1based,
-                end_col_1based,
-            } => {
-                if start_col_1based == end_col_1based {
-                    format!("DEL {start_col_1based} ({:+.2})", indel.penalty_bits)
-                } else {
-                    format!(
-                        "DEL {start_col_1based}..{end_col_1based} ({:+.2})",
-                        indel.penalty_bits
-                    )
-                }
-            }
-            IndelDefectKind::Insertion {
-                after_col_1based,
-                inserted_len,
-            } => format!(
-                "INS {after_col_1based}+{inserted_len} ({:+.2})",
-                indel.penalty_bits
-            ),
-        };
+        return format_indel_defect(indel);
     }
     if sites.is_empty() {
         return "WT".to_string();
@@ -237,13 +216,15 @@ pub(super) fn format_top_defect(
     if let Some((sa, sb, pair_score)) = worst_pair
         && pair_score < worst_single.map_or(0.0, |s| s.indep_delta_e)
     {
+        let pos_a = sa.display_pos_1based();
+        let pos_b = sb.display_pos_1based();
         return format!(
             "{}{}{}+{}{}{} ({pair_score:+.2})",
             sa.wt_aa.to_char(),
-            sa.col_idx + 1,
+            pos_a,
             sa.mut_aa.to_char(),
             sb.wt_aa.to_char(),
-            sb.col_idx + 1,
+            pos_b,
             sb.mut_aa.to_char(),
         );
     }
@@ -251,10 +232,62 @@ pub(super) fn format_top_defect(
         return format!(
             "{}{}{} ({:+.2})",
             single.wt_aa.to_char(),
-            single.col_idx + 1,
+            single.display_pos_1based(),
             single.mut_aa.to_char(),
             single.indep_delta_e,
         );
     }
     "WT".to_string()
+}
+
+fn format_indel_defect(indel: ProjectedIndelDefect) -> String {
+    match indel.kind {
+        IndelDefectKind::Deletion {
+            start_col_1based,
+            end_col_1based,
+            construct_after_pos,
+            construct_before_pos,
+        } => {
+            let del_len = end_col_1based
+                .saturating_sub(start_col_1based)
+                .saturating_add(1);
+            match (construct_after_pos, construct_before_pos) {
+                (Some(after), Some(before)) => format!(
+                    "DEL {}^{} (-{del_len}aa, {:+.2})",
+                    after.get(),
+                    before.get(),
+                    indel.penalty_bits
+                ),
+                (None, Some(before)) => format!(
+                    "DEL N-term<{} (-{del_len}aa, {:+.2})",
+                    before.get(),
+                    indel.penalty_bits
+                ),
+                (Some(after), None) => format!(
+                    "DEL C-term>{} (-{del_len}aa, {:+.2})",
+                    after.get(),
+                    indel.penalty_bits
+                ),
+                (None, None) => {
+                    if start_col_1based == end_col_1based {
+                        format!("DEL {start_col_1based} ({:+.2})", indel.penalty_bits)
+                    } else {
+                        format!(
+                            "DEL {start_col_1based}..{end_col_1based} ({:+.2})",
+                            indel.penalty_bits
+                        )
+                    }
+                }
+            }
+        }
+        IndelDefectKind::Insertion {
+            after_col_1based,
+            after_construct_pos,
+            inserted_len,
+        } => {
+            let anchor =
+                after_construct_pos.map_or(after_col_1based, crate::types::ConstructPos1::get);
+            format!("INS {anchor}+{inserted_len} ({:+.2})", indel.penalty_bits)
+        }
+    }
 }

@@ -1062,6 +1062,8 @@ fn apply_stage2a_trim_skipped_and_info(
             )
             || d.code == "CLADE_CONSERVATION_SKIPPED"
             || d.code == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED"
+            || d.code == "BATCH_RANKING_SKIPPED"
+            || d.code == "DMS_SKIPPED"
     });
     trim_chain_info_round_robin(report, 4, stage0_orig_diag_count);
     update_diagnostics_truncated_count(report, stage0_orig_diag_count);

@@ -426,15 +426,25 @@ fn append_batch_and_dms_audit_text(
     use std::fmt::Write as _;
 
     if let Some(ref lb) = report.batch_leaderboard {
+        let mode_label = lb
+            .first()
+            .map_or("parent_anchored", |row| row.ranking_mode.as_str());
         let _ = writeln!(
             out,
-            "  Batch Construct Leaderboard ({} candidates):",
+            "  Batch Construct Leaderboard ({} candidates, mode={mode_label}):",
             lb.len()
         );
         for row in lb.iter().take(top_k) {
+            let class_clause = if row.is_unaligned_outlier {
+                " [UNALIGNED_OUTLIER]".to_owned()
+            } else {
+                row.effect_class.map_or_else(String::new, |cls| {
+                    format!(" [{}]", mutational_effect_label(cls))
+                })
+            };
             let _ = writeln!(
                 out,
-                "    #{:<3} {:<24} score={:+.3} (indep={:+.3}, epistatic={:+.3}, muts={}, ultra_viol={}, top_defect={})",
+                "    #{:<3} {:<24} score={:+.3}{class_clause} (indep={:+.3}, epistatic={:+.3}, muts={}, ultra_viol={}, top_defect={})",
                 row.rank,
                 row.construct_label,
                 row.composite_score,

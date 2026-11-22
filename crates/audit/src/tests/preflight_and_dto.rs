@@ -477,20 +477,40 @@ fn audit_construct_fails_closed_on_missing_or_empty_clade_and_discovers_batch_se
     q_orphan_dms.dms_span = Some(cspan(1, 4));
     assert!(svc.audit_construct(&q_orphan_dms).is_err());
 
-    // 3. Unmatched orphan construct + batch fails closed
+    // 3. Unmatched orphan construct + batch degrades gracefully with BATCH_RANKING_SKIPPED
+    //    while preserving the full 1D construct audit (`INV-W3A-4`).
     let orphan_seq = "WWWWWWWWWWWWWWWWWWWWWWWW";
     let orphan_batch = [orphan_seq.to_owned()];
     let mut q_orphan_batch = ConstructAuditQuery::new(orphan_seq);
     q_orphan_batch.batch_construct_seqs = Some(&orphan_batch);
-    assert!(svc.audit_construct(&q_orphan_batch).is_err());
+    let rep_orphan_batch = svc
+        .audit_construct(&q_orphan_batch)
+        .expect("orphan construct + batch degrades gracefully");
+    assert!(rep_orphan_batch.batch_leaderboard.is_none());
+    assert!(
+        rep_orphan_batch
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "BATCH_RANKING_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped)
+    );
 
-    // 4. Explicit cluster + empty WHERE bitmap + DMS fails closed
+    // 4. Explicit cluster + empty WHERE bitmap + DMS degrades gracefully with DMS_SKIPPED (`INV-W3A-4`).
     let empty_bm = RoaringBitmap::new();
     let mut q_empty_clade = ConstructAuditQuery::new(&seqs[0]);
     q_empty_clade.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
     q_empty_clade.candidate_seqs = Some(&empty_bm);
     q_empty_clade.dms_span = Some(cspan(1, 4));
-    assert!(svc.audit_construct(&q_empty_clade).is_err());
+    let rep_empty_clade = svc
+        .audit_construct(&q_empty_clade)
+        .expect("empty WHERE clade + DMS degrades gracefully");
+    assert!(rep_empty_clade.dms_window.is_none());
+    assert!(
+        rep_empty_clade
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "DMS_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped)
+    );
 
     // 5. Empty fasta_or_seq + no explicit cluster + homologous batch_construct_seqs[0] auto-discovers cluster 0!
     let batch_candidates = [
@@ -1297,7 +1317,7 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
     let mut q_dms = ConstructAuditQuery::new(seq_str);
     q_dms.vault_name = Some("sprot2503");
     q_dms.dms_span = Some(cspan(1, 5));
-    let err = crate::AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
+    let outcome = crate::AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&seq),
             dms_base: Some(&seq),
@@ -1305,16 +1325,49 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
         Some(&singleton_hoisted),
         Some(&singleton_ch),
         &q_dms,
+        false,
     )
-    .expect_err("singleton cluster DMS must fail closed")
-    .to_string();
+    .expect("singleton cluster DMS must degrade gracefully with DMS_SKIPPED");
+    assert!(outcome.dms_window.is_none());
+    let dms_skip = outcome
+        .skipped_diagnostics
+        .iter()
+        .find(|d| d.code == "DMS_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped)
+        .expect("must emit DMS_SKIPPED on singleton cluster");
     assert!(
-        err.contains("cluster 42")
-            && err.contains("sprot2503")
-            && err.contains("1 homolog")
-            && err.contains("uniref30_2601"),
-        "Actionable singleton DMS error expected, got: {err}"
+        dms_skip.message.contains("cluster 42")
+            && dms_skip.message.contains("sprot2503")
+            && dms_skip.message.contains("1 homolog"),
+        "Actionable singleton DMS_SKIPPED message expected, got: {}",
+        dms_skip.message
     );
+    assert!(
+        dms_skip
+            .remediation
+            .as_deref()
+            .is_some_and(|r| r.contains("uniref30_2601")),
+        "sprot2503 singleton DMS_SKIPPED remediation should suggest uniref30_2601, got: {:?}",
+        dms_skip.remediation
+    );
+
+    // Out-of-bounds centroid-frame dms_span on a cluster-only singleton MUST still fail closed (`Err`)!
+    let oob_start = u16::try_from(singleton_hoisted.centroid_residues.len() + 1).expect("u16");
+    let mut q_oob_centroid = ConstructAuditQuery::new("");
+    q_oob_centroid.vault_name = Some("sprot2503");
+    q_oob_centroid.dms_span = Some(cspan(oob_start, oob_start + 5));
+    let oob_err = crate::AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
+        crate::chain_eval::BatchDmsResidues {
+            batch_ref: None,
+            dms_base: None,
+        },
+        Some(&singleton_hoisted),
+        Some(&singleton_ch),
+        &q_oob_centroid,
+        false,
+    )
+    .expect_err("out-of-bounds centroid dms_span must fail closed even on singleton cluster")
+    .to_string();
+    assert!(oob_err.contains("Invalid scan_mutagenesis_span"));
 
     let tev_f_str = format!("MGSSHHHHHHSSGENLYFQF{seq_str}");
     let tev_f_res: Vec<Residue> = tev_f_str

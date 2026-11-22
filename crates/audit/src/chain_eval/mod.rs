@@ -33,8 +33,8 @@ use super::diagnostics::{
 };
 use super::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, ConstructAuditQuery,
-    ConstructColumnViolationDto, ConstructDomainSpanDto, ConstructTemplateMutationDto,
-    OrthologBackupDto,
+    ConstructColumnViolationDto, ConstructDiagnosticItemDto, ConstructDomainSpanDto,
+    ConstructTemplateMutationDto, OrthologBackupDto,
 };
 use super::linkers_orthologs::{
     BackupOrthologCollection, BackupOrthologQueryCtx, ChainVaultAnnotations,
@@ -45,13 +45,14 @@ use super::linkers_orthologs::{
 use super::surface_and_rescue::PrecomputedChainSpineCore;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions, CleavageMatureProfileDto,
-    ConstructCompartmentIntent, ConstructPreFlightStatus, ExtremeCTagPolicy, FusionTagTerminus,
-    InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, SignalPeptideOverride,
-    SignalPeptideProvenance, SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanKind,
-    compute_soluble_core_crop_with_anchors_and_sp,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
+    ConstructPreFlightStatus, ExtremeCTagPolicy, FusionTagTerminus, InterDomainLinkerAuditDto,
+    IsoelectricBufferAuditDto, SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto,
+    TerminalBoundaryCapAuditDto, TopologySpanKind, compute_soluble_core_crop_with_anchors_and_sp,
 };
 use pvault_core::epistasis::{
-    ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, EpistasisGatingMode,
+    BatchEvalOptions, BatchParentPolicy, ColumnEpistasisReport, ConstructBatchRankEntry,
+    ConstructFitnessSummary, EpistasisGatingMode, MAX_CONSTRUCT_BATCH_SIZE,
 };
 use pvault_core::types::{
     CentroidCol0, ClusterId, CofactorCode, ConstructSpan1, PolypeptideSlice, Residue, SeqId, TaxId,
@@ -1211,46 +1212,209 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             crop_abstention_reason,
         }
     }
+}
 
+/// Cohesive outcome of optional batch construct ranking and windowed DMS evaluation,
+/// carrying explicit `Skipped` diagnostics on graceful orphan/singleton degradation (`INV-W3A-4`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BatchAndDmsEvalOutcome {
+    pub(crate) batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
+    pub(crate) dms_window: Option<WindowedDmsReport>,
+    pub(crate) skipped_diagnostics: Vec<ConstructDiagnosticItemDto>,
+}
+
+fn is_deep_vault_name(vault_name: Option<&str>) -> bool {
+    vault_name.is_some_and(|v| {
+        let lower = v.trim().to_ascii_lowercase();
+        lower.contains("uniref")
+            || lower.contains("env")
+            || lower.contains("mgnify")
+            || lower.contains("bfd")
+    })
+}
+
+fn format_deeper_vault_retry_hint(
+    vault_name: Option<&str>,
+    is_uniref_or_metagenomic: bool,
+) -> String {
+    let vault = vault_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("active vault");
+    if is_uniref_or_metagenomic || is_deep_vault_name(vault_name) {
+        format!(
+            "No deeper homologs exist in '{vault}'; supply an explicit multi-sequence cluster_id if an evolutionary family is known."
+        )
+    } else {
+        "Retry against a deeper vault such as 'uniref30_2601' or supply an explicit multi-sequence cluster_id.".to_owned()
+    }
+}
+
+fn validate_optional_batch_and_dms_inputs(
+    residues: BatchDmsResidues<'_>,
+    hoisted: Option<&HoistedClusterEpistasisTable>,
+    primary_chain: Option<&ChainViabilityDto>,
+    query: &ConstructAuditQuery<'_>,
+) -> anyhow::Result<()> {
+    if let Some(seqs) = query.batch_construct_seqs {
+        if seqs.is_empty() {
+            anyhow::bail!("construct_seqs cannot be empty");
+        }
+        if seqs.len() > MAX_CONSTRUCT_BATCH_SIZE {
+            anyhow::bail!(
+                "construct_seqs batch size {} exceeds maximum allowed ({MAX_CONSTRUCT_BATCH_SIZE})",
+                seqs.len()
+            );
+        }
+        for (idx, raw) in seqs.iter().enumerate() {
+            let _ = pvault_core::epistasis::parse_labeled_construct_sequence(raw.as_ref(), idx)?;
+        }
+    }
+    if let Some(span) = query.dms_span {
+        let width = span.len_u16();
+        if width > MAX_DMS_WINDOW_COLS {
+            anyhow::bail!(
+                "scan_mutagenesis_span width {width} exceeds maximum allowed ({MAX_DMS_WINDOW_COLS} positions)"
+            );
+        }
+        let non_empty_dms_base = residues.dms_base.filter(|r| !r.is_empty());
+        let (frame_len, frame_label) = if let Some(base) = non_empty_dms_base {
+            (base.len(), "construct")
+        } else if let Some(h) = hoisted {
+            (h.centroid_residues.len(), "centroid")
+        } else if let Some(ch) = primary_chain {
+            (ch.seq_len, "centroid")
+        } else {
+            (0, "centroid")
+        };
+        if frame_len > 0 && usize::from(span.end_1based()) > frame_len {
+            anyhow::bail!(
+                "Invalid scan_mutagenesis_span [{}, {}]: must satisfy 1 <= start <= end <= {frame_len} ({frame_label} frame)",
+                span.start_1based(),
+                span.end_1based()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn build_batch_dms_skipped_diagnostics(
+    primary_chain: Option<&ChainViabilityDto>,
+    query: &ConstructAuditQuery<'_>,
+    sampled_rows: u16,
+    is_uniref_or_metagenomic: bool,
+) -> Vec<ConstructDiagnosticItemDto> {
+    let vault = query
+        .vault_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("active vault");
+    let reason = if let Some(cid) = primary_chain.and_then(|c| c.cluster_id) {
+        let homologs = primary_chain.map_or(0, |c| c.homolog_count);
+        let neff = primary_chain.map_or(1.0, |c| c.neff);
+        format!(
+            "matched cluster {cid} in vault '{vault}' is a singleton/empty clade ({homologs} homolog(s), Neff = {neff:.1}, {sampled_rows} sampled row(s))"
+        )
+    } else {
+        format!(
+            "no homologous multi-sequence cluster matched in vault '{vault}' (orphan/de novo sequence)"
+        )
+    };
+    let remediation = format_deeper_vault_retry_hint(query.vault_name, is_uniref_or_metagenomic);
+    let mut skipped = Vec::new();
+    if query.batch_construct_seqs.is_some_and(|s| !s.is_empty()) {
+        let msg = format!("Evolutionary batch construct ranking skipped because {reason}.");
+        let diag = match primary_chain {
+            Some(ch) => ConstructDiagnosticItemDto::for_chain(
+                ch,
+                ConstructDiagnosticSeverity::Skipped,
+                ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                None,
+                "BATCH_RANKING_SKIPPED",
+                msg,
+            ),
+            None => ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Skipped,
+                ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                "BATCH_RANKING_SKIPPED",
+                msg,
+            ),
+        }
+        .with_remediation(remediation.clone());
+        skipped.push(diag);
+    }
+    if let Some(span) = query.dms_span {
+        let msg = format!(
+            "Windowed in-silico DMS ({}..={}) skipped because {reason}.",
+            span.start_1based(),
+            span.end_1based()
+        );
+        let diag = match primary_chain {
+            Some(ch) => ConstructDiagnosticItemDto::for_chain(
+                ch,
+                ConstructDiagnosticSeverity::Skipped,
+                ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                Some(span),
+                "DMS_SKIPPED",
+                msg,
+            ),
+            None => ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Skipped,
+                ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                "DMS_SKIPPED",
+                msg,
+            ),
+        }
+        .with_remediation(remediation);
+        skipped.push(diag);
+    }
+    skipped
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn evaluate_optional_batch_and_dms(
         residues: BatchDmsResidues<'_>,
         hoisted: Option<&HoistedClusterEpistasisTable>,
         primary_chain: Option<&ChainViabilityDto>,
         query: &ConstructAuditQuery<'_>,
-    ) -> anyhow::Result<(
-        Option<Vec<ConstructBatchRankEntry>>,
-        Option<WindowedDmsReport>,
-    )> {
+        is_uniref_or_metagenomic: bool,
+    ) -> anyhow::Result<BatchAndDmsEvalOutcome> {
         if query.batch_construct_seqs.is_none() && query.dms_span.is_none() {
-            return Ok((None, None));
+            return Ok(BatchAndDmsEvalOutcome::default());
         }
+        validate_optional_batch_and_dms_inputs(residues, hoisted, primary_chain, query)?;
+
         let sampled_rows = hoisted.map_or(0, |h| h.sampled_rows);
         let Some(h_table) = hoisted.filter(|h| h.sampled_rows >= 2) else {
-            let vault = query.vault_name.unwrap_or("active vault");
-            if let Some(cid) = primary_chain.and_then(|c| c.cluster_id) {
-                let homologs = primary_chain.map_or(0, |c| c.homolog_count);
-                let neff = primary_chain.map_or(1.0, |c| c.neff);
-                anyhow::bail!(
-                    "Matched cluster {cid} in vault '{vault}' is a singleton/empty clade ({homologs} homolog(s), Neff = {neff:.1}, {sampled_rows} sampled row(s)) and cannot support evolutionary batch/DMS scoring; retry against a deeper vault such as 'uniref30_2601' or supply an explicit multi-sequence cluster_id"
-                );
-            }
-            anyhow::bail!(
-                "No homologous cluster matched in vault '{vault}' for batch/DMS construct evaluation; retry against a deeper vault such as 'uniref30_2601' or supply an explicit cluster_id"
-            );
+            return Ok(BatchAndDmsEvalOutcome {
+                batch_leaderboard: None,
+                dms_window: None,
+                skipped_diagnostics: build_batch_dms_skipped_diagnostics(
+                    primary_chain,
+                    query,
+                    sampled_rows,
+                    is_uniref_or_metagenomic,
+                ),
+            });
         };
         let dms_top_k = query
             .dms_top_k
             .unwrap_or(query.top_k)
             .clamp(1, usize::from(MAX_DMS_WINDOW_COLS) * 19);
-        // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7: when ranking batch candidates alongside a known
-        // primary construct, anchor glocal overhang exclusion on the cargo construct's fixed
-        // aligned centroid envelope (chunk-invariant, preserving full deletion penalties inside).
+        // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7 & INV-W3A-3: when ranking batch candidates alongside a
+        // contextual primary construct, pass `BatchParentPolicy::ContextualParent` and its
+        // clade-validated `aligned_centroid_envelope` so Mode 1 anchors variants while divergent
+        // ortholog panels fall back cleanly to Mode 2 (`effect_class: None`).
         let batch_leaderboard = match query.batch_construct_seqs {
             Some(seqs) if !seqs.is_empty() => {
-                let ref_env = residues
-                    .batch_ref
-                    .and_then(|res| h_table.aligned_centroid_envelope(res));
-                Some(h_table.evaluate_construct_batch_with_reference_envelope(seqs, ref_env)?)
+                let batch_opts = match residues.batch_ref.filter(|r| !r.is_empty()) {
+                    Some(parent) => BatchEvalOptions {
+                        parent_policy: BatchParentPolicy::ContextualParent(parent),
+                        reference_envelope: h_table.aligned_centroid_envelope(parent),
+                    },
+                    None => BatchEvalOptions::default(),
+                };
+                Some(h_table.evaluate_construct_batch_with_options(seqs, batch_opts)?)
             }
             _ => None,
         };
@@ -1266,6 +1430,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )?),
             None => None,
         };
-        Ok((batch_leaderboard, dms_window))
+        Ok(BatchAndDmsEvalOutcome {
+            batch_leaderboard,
+            dms_window,
+            skipped_diagnostics: Vec::new(),
+        })
     }
 }
