@@ -834,3 +834,112 @@ fn test_negated_pass3a_correlated_subset_and_guarded_multi_peel() {
         );
     }
 }
+
+#[test]
+fn test_negated_pass3a_pro_pct_and_pro_count_never_alias_lut_domains() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vpath = tmp.path().join("pro_pct_vs_count.pvault");
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+
+    let long_p11 = format!("{}{}", "P".repeat(11), "A".repeat(239));
+    let long_p0 = "A".repeat(250);
+    let short_p2 = format!("PP{}", "A".repeat(28));
+    let short_p2_split = format!("PAAAP{}", "A".repeat(25));
+    for (idx, seq) in [
+        long_p11.as_str(),
+        long_p0.as_str(),
+        short_p2.as_str(),
+        short_p2_split.as_str(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        push_multi_member_cluster(
+            &mut w,
+            &format!("P{idx}"),
+            "",
+            TaxId::new(9606),
+            &[(&format!("P{idx}"), seq, SequenceTermini::BOTH_INTACT)],
+        );
+    }
+    w.finish(&vpath).expect("finish");
+    let svc = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vpath).expect("open")).expect("reader"),
+    ));
+    let (view, stats) = (svc.reader().index_view(), svc.reader().column_stats());
+
+    // 1. `ProPct <= 5.0` (bits 0..=10) + `ProCount >= 11` (bits 11..=255) must NOT contradict.
+    let pat_p11 = PrositePattern::compile("P-P-P-P-P-P-P-P-P-P-P").expect("compile p11");
+    let outer_le5 = [CompiledBiophysPredicate::from_u8_interval(
+        BiophysicsMetric::ProPct,
+        Some((0, 10)),
+        false,
+    )];
+    let prof_p11 = build_positive_prefilter_profile(
+        NegatedPass3APred::Motif(&pat_p11),
+        &view,
+        stats,
+        false,
+        Pass3AOuterContext {
+            compiled_biophys: &outer_le5,
+            ..Pass3AOuterContext::EMPTY
+        },
+        LARGE_TEST_SNAP,
+    );
+    assert!(!prof_p11.is_positive_impossible);
+
+    // 2. `ProPct >= 5.0` (bits 10..=200) + `motif != 'P-P'` (`ProCount >= 2`) must keep min bin = 2.
+    let pat_p2 = PrositePattern::compile("P-P").expect("compile p2");
+    let outer_ge5 = [CompiledBiophysPredicate::from_u8_interval(
+        BiophysicsMetric::ProPct,
+        Some((10, 200)),
+        false,
+    )];
+    let prof_p2 = build_positive_prefilter_profile(
+        NegatedPass3APred::Motif(&pat_p2),
+        &view,
+        stats,
+        false,
+        Pass3AOuterContext {
+            compiled_biophys: &outer_ge5,
+            ..Pass3AOuterContext::EMPTY
+        },
+        LARGE_TEST_SNAP,
+    );
+    for cp in &prof_p2.compiled_biophys {
+        if cp.metric() == BiophysicsMetric::ProCount {
+            assert_eq!(cp.min_active_u8_bin(), Some(2));
+        }
+    }
+
+    // 3. End-to-end Option-A parity (normal + forced ComplementPositive via tight budget).
+    let (max_total, _) = active_exact_scan_candidate_budgets();
+    for (outer_q, pat) in [
+        ("pro_pct <= 5.0", "P-P-P-P-P-P-P-P-P-P-P"),
+        ("pro_pct >= 5.0", "P-P"),
+    ] {
+        let base = svc
+            .evaluate_filter_expr(&FilterExpr::parse(outer_q).expect("parse"))
+            .expect("base");
+        let pos = svc
+            .evaluate_filter_expr(
+                &FilterExpr::parse(&format!("{outer_q} AND motif = '{pat}'")).expect("parse"),
+            )
+            .expect("pos");
+        let neg_expr =
+            FilterExpr::parse(&format!("{outer_q} AND motif != '{pat}'")).expect("parse");
+        assert_eq!(
+            svc.evaluate_filter_expr(&neg_expr).expect("neg"),
+            &base - &pos
+        );
+
+        let _scope = QueryBudgetScope::enter();
+        let _ = QueryBudgetScope::accumulate_exact_scan_candidates(max_total - 2, 0);
+        let comp = svc.evaluate_filter_expr(&neg_expr).expect("complement");
+        assert_eq!(
+            comp,
+            &base - &pos,
+            "ComplementPositive mismatch for `{outer_q}`"
+        );
+    }
+}

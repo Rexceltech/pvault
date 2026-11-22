@@ -579,11 +579,10 @@ fn normalize_u8_lut_predicate(
     stats: &VaultColumnStats,
 ) -> Result<Option<(CompiledBiophysPredicate, u16)>, ()> {
     let metric = cp.metric();
-    let col_id = cp.soa_column_id();
     let mut outer_lut = [u64::MAX; 4];
     let mut has_outer = false;
     for outer_cp in outer_ctx.compiled_biophys {
-        if outer_cp.soa_column_id() == col_id
+        if outer_cp.metric() == metric
             && let Some(o_lut) = outer_cp.lut256()
         {
             for w in 0..4 {
