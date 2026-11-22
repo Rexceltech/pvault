@@ -706,7 +706,7 @@ fn append_chain_signal_diagnostics(
     let sp_end = match signal_peptide {
         ResolvedSignalPeptide::Active { cleavage_pos, .. } => cleavage_pos,
         ResolvedSignalPeptide::None
-        | ResolvedSignalPeptide::CuratedAbsent
+        | ResolvedSignalPeptide::Absent(_)
         | ResolvedSignalPeptide::ActiveUnlocalizedCurated
         | ResolvedSignalPeptide::SuppressedCytoplasmic { .. } => return,
     };

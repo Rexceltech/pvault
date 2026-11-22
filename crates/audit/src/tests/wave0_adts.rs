@@ -82,7 +82,65 @@ fn wave0_frames_mature_cargo_view_cleavage_and_post_sp() {
 
     let mut zero_len_cp = cp_untagged;
     zero_len_cp.mature_len = 0;
-    assert!(MatureCargoView::from_cleavage_profile(untagged_exp, &zero_len_cp).is_none());
+    zero_len_cp.mature_span = None;
+    let cys_rich = parse_res("MCCCENLYFQGCCCAAACCC");
+    let cys_rich_exp = ExpressedPolypeptide::new(PolypeptideSlice::full_length(&cys_rich));
+    let empty_view = MatureCargoView::from_cleavage_profile(cys_rich_exp, &zero_len_cp);
+    assert!(empty_view.is_none());
+    assert_eq!(
+        crate::chain_eval::count_post_sp_mature_cysteines(
+            empty_view,
+            ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
+        ),
+        0,
+        "mature_len == 0 / mature_span == None must yield 0 post-SP mature cysteines (never raw fallback)"
+    );
+}
+
+#[test]
+fn wave0_biology_sp_provenance_parity_predicted_curated_and_cropped() -> anyhow::Result<()> {
+    // Predicted-negative chain on uncurated vault must preserve `Some(Predicted)` wire provenance
+    // (`INV-SP-VONHEIJNE86-CURATED-1`), while `SuppressedCytoplasmic` yields `None`.
+    let (_tmp, svc) = build_uncurated_gpx1_vault()?;
+    let plain_fasta = ">NON_SP\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let rep_plain = svc.audit_construct(&ConstructAuditQuery::new(plain_fasta))?;
+    assert!(!rep_plain.chains[0].has_signal_peptide);
+    assert_eq!(
+        rep_plain.chains[0].signal_peptide_provenance,
+        Some(SignalPeptideProvenance::Predicted),
+        "Predicted-negative chain on uncurated vault must retain Some(Predicted) provenance"
+    );
+
+    let gpx_fasta = format!(">GPX1_HUMAN\n{GPX1_LIKE_SEQ}");
+    let rep_gpx = svc.audit_construct(&ConstructAuditQuery::new(&gpx_fasta))?;
+    assert!(!rep_gpx.chains[0].has_signal_peptide);
+    assert_eq!(
+        rep_gpx.chains[0].signal_peptide_provenance, None,
+        "SuppressedCytoplasmic must emit None provenance"
+    );
+
+    // Absent(Curated) and cropped-off Active SP preserve their provenance cleanly.
+    let cur_neg =
+        ResolvedSignalPeptide::from_raw_flags(false, None, Some(SignalPeptideProvenance::Curated));
+    assert_eq!(
+        cur_neg,
+        ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Curated)
+    );
+    assert_eq!(cur_neg.provenance(), Some(SignalPeptideProvenance::Curated));
+    let cropped_off = ResolvedSignalPeptide::Active {
+        cleavage_pos: cpos(18),
+        provenance: SignalPeptideProvenance::Predicted,
+    }
+    .for_cropped_span(cspan(19, 100));
+    assert_eq!(
+        cropped_off,
+        ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted)
+    );
+    assert_eq!(
+        cropped_off.provenance(),
+        Some(SignalPeptideProvenance::Predicted)
+    );
+    Ok(())
 }
 
 struct Wave0DiagFixture<'a> {

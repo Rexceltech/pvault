@@ -69,9 +69,10 @@ impl ChainTopologyClass {
 pub(crate) enum ResolvedSignalPeptide {
     #[default]
     None,
-    /// Curated vault negative (`has_signal_peptide == false`, `provenance == Some(Curated)`):
-    /// preserves curated negative provenance on `ChainViabilityDto` while keeping `is_active() == false`.
-    CuratedAbsent,
+    /// Assessed negative signal peptide (`has_signal_peptide == false`, `provenance == Some(p)`):
+    /// preserves symmetric `"curated"` or `"predicted"` provenance on `ChainViabilityDto` across
+    /// all 4 surfaces (`INV-SP-VONHEIJNE86-CURATED-1`) while keeping `is_active() == false`.
+    Absent(SignalPeptideProvenance),
     /// Localized signal peptide active on the expressed construct.
     Active {
         cleavage_pos: ConstructPos1,
@@ -105,7 +106,7 @@ impl ResolvedSignalPeptide {
                 },
             },
             (true, None, Some(SignalPeptideProvenance::Curated)) => Self::ActiveUnlocalizedCurated,
-            (false, None, Some(SignalPeptideProvenance::Curated)) => Self::CuratedAbsent,
+            (false, None, Some(prov)) => Self::Absent(prov),
             _ => Self::None,
         }
     }
@@ -122,7 +123,7 @@ impl ResolvedSignalPeptide {
         match self {
             Self::Active { cleavage_pos, .. } => Some(cleavage_pos),
             Self::None
-            | Self::CuratedAbsent
+            | Self::Absent(_)
             | Self::ActiveUnlocalizedCurated
             | Self::SuppressedCytoplasmic { .. } => None,
         }
@@ -132,10 +133,8 @@ impl ResolvedSignalPeptide {
     #[must_use]
     pub(crate) const fn provenance(self) -> Option<SignalPeptideProvenance> {
         match self {
-            Self::Active { provenance, .. } => Some(provenance),
-            Self::ActiveUnlocalizedCurated | Self::CuratedAbsent => {
-                Some(SignalPeptideProvenance::Curated)
-            }
+            Self::Active { provenance, .. } | Self::Absent(provenance) => Some(provenance),
+            Self::ActiveUnlocalizedCurated => Some(SignalPeptideProvenance::Curated),
             Self::None | Self::SuppressedCytoplasmic { .. } => None,
         }
     }
@@ -156,14 +155,14 @@ impl ResolvedSignalPeptide {
     ) -> SignalPeptideOverride {
         match self {
             Self::SuppressedCytoplasmic { .. } => SignalPeptideOverride::curated_flag(false),
-            Self::None
-            | Self::CuratedAbsent
-            | Self::Active { .. }
-            | Self::ActiveUnlocalizedCurated => raw_override,
+            Self::None | Self::Absent(_) | Self::Active { .. } | Self::ActiveUnlocalizedCurated => {
+                raw_override
+            }
         }
     }
 
-    /// Projects signal-peptide state onto a cropped slice `[crop_span.start..=crop_span.end]`.
+    /// Projects signal-peptide state onto a cropped slice `[crop_span.start..=crop_span.end]`,
+    /// preserving provenance as [`Self::Absent`] when an active SP is cropped off.
     #[must_use]
     pub(crate) const fn for_cropped_span(self, crop_span: ConstructSpan1) -> Self {
         let cs = crop_span.start_1based();
@@ -172,16 +171,28 @@ impl ResolvedSignalPeptide {
             Self::Active {
                 cleavage_pos,
                 provenance,
-            } if cs == 1 && cleavage_pos.get() <= ce => Self::Active {
-                cleavage_pos,
-                provenance,
-            },
-            Self::ActiveUnlocalizedCurated if cs == 1 => Self::ActiveUnlocalizedCurated,
-            Self::CuratedAbsent => Self::CuratedAbsent,
+            } => {
+                if cs == 1 && cleavage_pos.get() <= ce {
+                    Self::Active {
+                        cleavage_pos,
+                        provenance,
+                    }
+                } else {
+                    Self::Absent(provenance)
+                }
+            }
+            Self::ActiveUnlocalizedCurated => {
+                if cs == 1 {
+                    Self::ActiveUnlocalizedCurated
+                } else {
+                    Self::Absent(SignalPeptideProvenance::Curated)
+                }
+            }
+            Self::Absent(prov) => Self::Absent(prov),
             Self::SuppressedCytoplasmic { raw_cleavage_pos } => {
                 Self::SuppressedCytoplasmic { raw_cleavage_pos }
             }
-            Self::None | Self::Active { .. } | Self::ActiveUnlocalizedCurated => Self::None,
+            Self::None => Self::None,
         }
     }
 }

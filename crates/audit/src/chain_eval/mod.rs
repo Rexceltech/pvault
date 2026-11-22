@@ -13,7 +13,8 @@ mod spine;
 pub(crate) use self::biology::{ChainBiologyClass, ChainTopologyClass, ResolvedSignalPeptide};
 #[cfg(test)]
 pub(super) use self::diagnostics_view::{
-    evaluate_mature_buffer_and_boundary_caps_with_crop, filter_liability_motifs_to_bounds,
+    count_post_sp_mature_cysteines, evaluate_mature_buffer_and_boundary_caps_with_crop,
+    filter_liability_motifs_to_bounds,
 };
 #[cfg(test)]
 pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;

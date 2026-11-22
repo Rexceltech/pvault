@@ -1276,21 +1276,14 @@ fn collect_selenocysteine_positions(residues: &[Residue], offset: u16) -> Vec<Co
         .collect()
 }
 
-fn count_post_sp_mature_cysteines(
-    expressed_poly: ExpressedPolypeptide<'_>,
-    cleavage: &CleavageMatureProfileDto,
+pub(crate) fn count_post_sp_mature_cysteines(
+    mature_view: Option<MatureCargoView<'_>>,
     signal_peptide: super::biology::ResolvedSignalPeptide,
 ) -> u16 {
-    let slice = MatureCargoView::from_cleavage_profile(expressed_poly, cleavage).map_or_else(
-        || {
-            let sp_end0 = signal_peptide
-                .cleavage_pos()
-                .map_or(0, |p| usize::from(p.get()))
-                .min(expressed_poly.len());
-            &expressed_poly.residues()[sp_end0..]
-        },
-        |view| view.post_sp_residues(signal_peptide),
-    );
+    let Some(view) = mature_view else {
+        return 0;
+    };
+    let slice = view.post_sp_residues(signal_peptide);
     u16::try_from(slice.iter().filter(|&&r| r == Residue::C).count()).unwrap_or(u16::MAX)
 }
 
@@ -1303,11 +1296,10 @@ fn build_mature_raw_chain_diagnostics(
     quaternary_interface_mask: &[bool],
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> Vec<ConstructDiagnosticItemDto> {
-    let post_sp_cys_count = count_post_sp_mature_cysteines(
-        expressed_poly,
-        &chain_dto.cleavage_profile,
-        evo_meta.biology.signal_peptide,
-    );
+    let mature_view =
+        MatureCargoView::from_cleavage_profile(expressed_poly, &chain_dto.cleavage_profile);
+    let post_sp_cys_count =
+        count_post_sp_mature_cysteines(mature_view, evo_meta.biology.signal_peptide);
     let selenocysteine_positions = collect_selenocysteine_positions(expressed_poly.residues(), 0);
     let surface_cys_eval = SurfaceCysEval::from_surface_audit(
         chain_dto.surface_audit.as_ref(),
@@ -1453,11 +1445,8 @@ fn build_cropped_core_chain_diagnostics(
     let cropped_biology = evo_meta
         .biology
         .for_cropped_slice(cropped_view.tm_helices, rec_span);
-    let post_sp_cys = count_post_sp_mature_cysteines(
-        expressed_poly,
-        &cropped_view.cleavage_profile,
-        cropped_biology.signal_peptide,
-    );
+    let post_sp_cys =
+        count_post_sp_mature_cysteines(cropped_mature_view, cropped_biology.signal_peptide);
     let cropped_sec_positions = collect_selenocysteine_positions(cropped_slice, crop_offset);
     let cropped_clade_outcome = evo_meta.clade_outcome.for_cropped_span(rec_span);
     let cropped_surface_cys_eval = SurfaceCysEval::from_surface_audit(
