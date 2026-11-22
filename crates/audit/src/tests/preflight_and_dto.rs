@@ -1140,6 +1140,7 @@ fn run_audit_polish_chain_diags(
 
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
+        vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Cytosolic,
         is_multimer: false,

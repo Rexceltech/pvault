@@ -539,6 +539,9 @@ fn append_chain_boundary_cap_diagnostic(
         let actionable = cap.has_actionable_snap(tc_s, tc_e);
         let remediation = if actionable {
             format!("Snap construct boundaries to loop-capped range {sn_s}..={sn_e}.")
+        } else if cap.cuts_structured_element {
+            "Extend construct boundaries outward to intact loop/domain boundaries to restore the severed secondary-structure element(s) rather than trimming further into the folded domain."
+                .to_owned()
         } else {
             "Append a short polar loop cap (e.g., Gly-Ser) or fusion tag to shield exposed hydrophobic terminal residues."
                 .to_owned()

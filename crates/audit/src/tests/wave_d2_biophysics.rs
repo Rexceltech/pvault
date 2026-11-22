@@ -258,6 +258,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
     });
     let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &chain,
+        vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Cytosolic,
         is_multimer: false,

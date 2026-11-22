@@ -39,6 +39,7 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_memo_guar
     // 1. Inter-chain-only disulfide under Cytosolic intent emits DISULFIDE_IN_CYTOSOLIC
     let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &chain,
+        vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Cytosolic,
         is_multimer: true,

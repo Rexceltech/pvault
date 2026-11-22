@@ -119,6 +119,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
     };
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
+        vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent,
         is_multimer: false,

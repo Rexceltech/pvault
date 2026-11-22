@@ -1,7 +1,9 @@
 //! Terminal Boundary Secondary-Structure Cap & Reference Truncation Evaluators.
 
 use super::{CleavageMatureProfileDto, MIN_MATURE_CORE_LEN};
-use crate::types::{Canonical, Construct, ConstructSpan1, FrameProjection, Residue};
+use crate::types::{
+    Canonical, Construct, ConstructSpan1, FrameProjection, Residue, SecondaryStructure,
+};
 use serde::{Deserialize, Serialize};
 
 #[repr(u8)]
@@ -23,6 +25,63 @@ enum TerminalCapNoteKind {
     UncleavedSp = 2,
     CProlineOverhang = 3,
     GenericCapOrOverhang = 4,
+    Dssp3dSeveredElement = 5,
+}
+
+/// Verified 3D Kabsch-Sander (1983) DSSP mid-element terminal truncation evidence for one terminus
+/// (`INV-W3B-DSSP-TERMINAL-CUT-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DsspTerminusCut {
+    /// Severed secondary-structure element class (`SecondaryStructure::Helix` or `SecondaryStructure::Sheet`).
+    pub element: SecondaryStructure,
+    /// 1-based full-construct coordinate of the severed terminal residue.
+    pub construct_pos_1based: u16,
+    /// Optional 1-based full-construct inward DSSP coil/turn snap coordinate strictly for a
+    /// dangling `<= 4 aa` stub of an independent adjacent domain (`INV-W3B-DSSP-NO-HALF-FOLD-SNAP-2`);
+    /// `None` whenever the excised flank packs against the retained folded 3D domain.
+    pub inward_loop_snap_1based: Option<u16>,
+}
+
+impl DsspTerminusCut {
+    #[inline]
+    const fn is_structured(self) -> bool {
+        matches!(
+            self.element,
+            SecondaryStructure::Helix | SecondaryStructure::Sheet
+        )
+    }
+
+    #[inline]
+    const fn element_label(self) -> &'static str {
+        match self.element {
+            SecondaryStructure::Helix => "α-helix",
+            SecondaryStructure::Sheet => "β-strand",
+            SecondaryStructure::Turn | SecondaryStructure::Loop => "secondary-structure element",
+        }
+    }
+
+    #[inline]
+    const fn shifted_by(self, offset: u16) -> Self {
+        Self {
+            element: self.element,
+            construct_pos_1based: self.construct_pos_1based.saturating_add(offset),
+            inward_loop_snap_1based: match self.inward_loop_snap_1based {
+                Some(pos) => Some(pos.saturating_add(offset)),
+                None => None,
+            },
+        }
+    }
+}
+
+/// Cohesive 3D Kabsch-Sander DSSP terminal boundary cut evidence applied onto
+/// [`TerminalBoundaryCapAuditDto`] (`INV-W3B-DSSP-TERMINAL-CUT-1`, `INV-W3B-DSSP-NO-HALF-FOLD-SNAP-2`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DsspTerminalCutEvidence {
+    pub n_cut: Option<DsspTerminusCut>,
+    pub c_cut: Option<DsspTerminusCut>,
+    pub eval_start_1based: u16,
+    pub eval_end_1based: u16,
+    pub full_seq_len: u16,
 }
 
 /// N/C-terminal boundary secondary-structure cap & hydrophobic overhang check.
@@ -44,6 +103,10 @@ pub struct TerminalBoundaryCapAuditDto {
     eval_end_1based: u16,
     #[serde(skip)]
     uncleaved_sp_end_core0: Option<u16>,
+    #[serde(skip)]
+    dssp_n_cut: Option<DsspTerminusCut>,
+    #[serde(skip)]
+    dssp_c_cut: Option<DsspTerminusCut>,
 }
 
 impl TerminalBoundaryCapAuditDto {
@@ -53,29 +116,83 @@ impl TerminalBoundaryCapAuditDto {
         self.cuts_structured_element || self.hydrophobic_overhang
     }
 
+    fn format_dssp_3d_boundary_note(
+        &self,
+        eval_s: u16,
+        eval_e: u16,
+        snapped_s: u16,
+        snapped_e: u16,
+    ) -> String {
+        let lead = match (self.dssp_n_cut, self.dssp_c_cut) {
+            (Some(nc), Some(cc)) => format!(
+                "3D Kabsch-Sander DSSP indicates N-terminal boundary (aa {}) severs a {} and C-terminal boundary (aa {}) severs a {}",
+                nc.construct_pos_1based,
+                nc.element_label(),
+                cc.construct_pos_1based,
+                cc.element_label(),
+            ),
+            (Some(nc), None) => format!(
+                "3D Kabsch-Sander DSSP indicates N-terminal boundary (aa {}) severs a {}",
+                nc.construct_pos_1based,
+                nc.element_label(),
+            ),
+            (None, Some(cc)) if self.uncleaved_sp_end_core0.is_some() => format!(
+                "N-terminal boundary retains an uncleaved signal peptide leader and 3D Kabsch-Sander DSSP indicates C-terminal boundary (aa {}) severs a {}",
+                cc.construct_pos_1based,
+                cc.element_label(),
+            ),
+            (None, Some(cc)) => format!(
+                "3D Kabsch-Sander DSSP indicates C-terminal boundary (aa {}) severs a {}",
+                cc.construct_pos_1based,
+                cc.element_label(),
+            ),
+            (None, None) => {
+                "3D Kabsch-Sander DSSP indicates terminal boundary severs a secondary-structure element"
+                    .to_owned()
+            }
+        };
+        if snapped_s != eval_s || snapped_e != eval_e {
+            format!("{lead}; consider snapping crop to aa {snapped_s}..={snapped_e}.")
+        } else {
+            format!(
+                "{lead} of the folded 3D domain; extend construct boundaries outward to intact loop/domain boundaries rather than trimming further into the fold."
+            )
+        }
+    }
+
+    fn format_active_boundary_note(&self, snapped_s: u16, snapped_e: u16) -> Option<String> {
+        let eval_s = self.eval_start_1based.max(1);
+        let eval_e = self.eval_end_1based.max(eval_s);
+        if self.note_kind == TerminalCapNoteKind::Dssp3dSeveredElement {
+            return Some(self.format_dssp_3d_boundary_note(eval_s, eval_e, snapped_s, snapped_e));
+        }
+        let kind = if self.note_kind == TerminalCapNoteKind::None {
+            TerminalCapNoteKind::GenericCapOrOverhang
+        } else {
+            self.note_kind
+        };
+        format_terminal_boundary_note_from_kind(
+            kind,
+            usize::from(eval_s),
+            usize::from(eval_e),
+            usize::from(snapped_s),
+            usize::from(snapped_e),
+        )
+    }
+
     /// Atomically updates `snapped_span` and `boundary_note`
     /// (`INV-BOUNDARY-CAP-UNIFIED-SNAP-1`) so prose and remediation bounds never diverge.
     pub fn retarget_snap_bounds(&mut self, start_1based: u16, end_1based: u16) {
         self.snapped_span = ConstructSpan1::from_raw_1based(start_1based, end_1based);
         if self.has_cap_defect() {
-            let kind = if self.note_kind == TerminalCapNoteKind::None {
-                TerminalCapNoteKind::GenericCapOrOverhang
-            } else {
-                self.note_kind
-            };
-            self.boundary_note = format_terminal_boundary_note_from_kind(
-                kind,
-                usize::from(self.eval_start_1based.max(1)),
-                usize::from(self.eval_end_1based.max(1)),
-                usize::from(start_1based),
-                usize::from(end_1based),
-            );
+            self.boundary_note = self.format_active_boundary_note(start_1based, end_1based);
         }
     }
 
-    /// Atomically shifts `eval_start_1based`, `eval_end_1based`, `snapped_span`, and `boundary_note`
-    /// by `offset` (`0`-based slice start) so cropped-core terminal boundary diagnostics stay
-    /// coordinate-consistent in full-construct space (`INV-BOUNDARY-CAP-UNIFIED-SNAP-1`).
+    /// Atomically shifts `eval_start_1based`, `eval_end_1based`, `snapped_span`, DSSP cut
+    /// coordinates, and `boundary_note` by `offset` (`0`-based slice start) so cropped-core
+    /// terminal boundary diagnostics stay coordinate-consistent in full-construct space
+    /// (`INV-BOUNDARY-CAP-UNIFIED-SNAP-1`).
     pub fn rebase_by_offset(&mut self, offset: u16) {
         if offset == 0 {
             return;
@@ -91,24 +208,93 @@ impl TerminalBoundaryCapAuditDto {
         {
             self.snapped_span = Some(shifted);
         }
+        self.dssp_n_cut = self.dssp_n_cut.map(|c| c.shifted_by(offset));
+        self.dssp_c_cut = self.dssp_c_cut.map(|c| c.shifted_by(offset));
         if self.has_cap_defect() {
-            let kind = if self.note_kind == TerminalCapNoteKind::None {
-                TerminalCapNoteKind::GenericCapOrOverhang
-            } else {
-                self.note_kind
-            };
             let eval_s = self.eval_start_1based.max(1);
             let eval_e = self.eval_end_1based.max(eval_s);
             let snapped_s = self.snapped_span.map_or(eval_s, |s| s.start_1based());
             let snapped_e = self.snapped_span.map_or(eval_e, |s| s.end_1based());
-            self.boundary_note = format_terminal_boundary_note_from_kind(
-                kind,
-                usize::from(eval_s),
-                usize::from(eval_e),
-                usize::from(snapped_s),
-                usize::from(snapped_e),
-            );
+            self.boundary_note = self.format_active_boundary_note(snapped_s, snapped_e);
         }
+    }
+
+    /// Upgrades this terminal boundary cap audit with verified 3D Kabsch-Sander (1983) DSSP
+    /// mid-element cut evidence (`INV-W3B-DSSP-TERMINAL-CUT-1`, `INV-W3B-DSSP-NO-HALF-FOLD-SNAP-2`),
+    /// suppressing destructive 1D hydrophobic inward trims on severed single-domain termini while
+    /// preserving any valid N-terminal uncleaved signal peptide snap.
+    pub fn apply_dssp_3d_terminal_cuts(&mut self, evidence: DsspTerminalCutEvidence) {
+        let n_cut = evidence.n_cut.filter(|c| c.is_structured());
+        let c_cut = evidence.c_cut.filter(|c| c.is_structured());
+        if n_cut.is_none() && c_cut.is_none() {
+            return;
+        }
+        let full_end = evidence
+            .full_seq_len
+            .max(evidence.eval_end_1based)
+            .max(self.eval_end_1based)
+            .max(1);
+        let prev_n = matches!(
+            self.defect_locus,
+            TerminalCapDefectLocus::NTerminus | TerminalCapDefectLocus::BothTermini
+        );
+        let prev_c = matches!(
+            self.defect_locus,
+            TerminalCapDefectLocus::CTerminus | TerminalCapDefectLocus::BothTermini
+        );
+        let has_uncleaved_sp = self.uncleaved_sp_end_core0.is_some();
+
+        let (eval_s_full, snapped_s_full) = if let Some(nc) = n_cut {
+            let es = evidence.eval_start_1based.clamp(1, full_end);
+            let ss = if has_uncleaved_sp {
+                self.snapped_span
+                    .map_or(es, |s| s.start_1based().clamp(es, full_end))
+            } else {
+                nc.inward_loop_snap_1based
+                    .map_or(es, |pos| pos.clamp(es, full_end))
+            };
+            (es, ss)
+        } else if prev_n {
+            let es = self.eval_start_1based.clamp(1, full_end);
+            let ss = self
+                .snapped_span
+                .map_or(es, |s| s.start_1based().clamp(es, full_end));
+            (es, ss)
+        } else {
+            (1, 1)
+        };
+
+        let (eval_e_full, snapped_e_full) = if let Some(cc) = c_cut {
+            let ee = evidence.eval_end_1based.clamp(eval_s_full, full_end);
+            let se = cc
+                .inward_loop_snap_1based
+                .map_or(ee, |pos| pos.clamp(snapped_s_full, ee));
+            (ee, se)
+        } else if prev_c {
+            let ee = self.eval_end_1based.clamp(eval_s_full, full_end);
+            let se = self
+                .snapped_span
+                .map_or(ee, |s| s.end_1based().clamp(snapped_s_full, ee));
+            (ee, se)
+        } else {
+            (full_end, full_end)
+        };
+
+        let n_def = prev_n || n_cut.is_some();
+        let c_def = prev_c || c_cut.is_some();
+        self.cuts_structured_element = true;
+        self.defect_locus = match (n_def, c_def) {
+            (true, true) => TerminalCapDefectLocus::BothTermini,
+            (true, false) => TerminalCapDefectLocus::NTerminus,
+            (false, true) => TerminalCapDefectLocus::CTerminus,
+            (false, false) => TerminalCapDefectLocus::None,
+        };
+        self.dssp_n_cut = n_cut;
+        self.dssp_c_cut = c_cut;
+        self.note_kind = TerminalCapNoteKind::Dssp3dSeveredElement;
+        self.eval_start_1based = eval_s_full;
+        self.eval_end_1based = eval_e_full;
+        self.retarget_snap_bounds(snapped_s_full, snapped_e_full);
     }
 
     /// Returns `true` when `snapped_span` forms a valid, non-noop trim relative to
@@ -247,6 +433,9 @@ fn format_terminal_boundary_note_from_kind(
         }
         TerminalCapNoteKind::GenericCapOrOverhang => {
             "Terminal boundary exposes hydrophobic overhang or cuts secondary-structure cap"
+        }
+        TerminalCapNoteKind::Dssp3dSeveredElement => {
+            "3D Kabsch-Sander DSSP indicates terminal boundary severs a secondary-structure element"
         }
     };
     if snapped_s_1based == eval_s_1based && snapped_e_1based == eval_e_1based {
@@ -525,6 +714,8 @@ pub fn evaluate_terminal_boundary_caps_with_sp(
         eval_start_1based: (s_idx + 1) as u16,
         eval_end_1based: (e_idx + 1) as u16,
         uncleaved_sp_end_core0: uncleaved_sp_end.map(|sp| sp as u16),
+        dssp_n_cut: None,
+        dssp_c_cut: None,
     }
 }
 

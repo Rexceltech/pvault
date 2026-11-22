@@ -444,6 +444,7 @@ pub(crate) enum OrthologComplexContext {
 }
 
 pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
+    pub(super) vault_name: Option<&'a str>,
     pub(super) execution_mode: ChainAuditExecutionMode,
     pub(super) include_rescue: bool,
     pub(super) ortholog_ctx: OrthologComplexContext,
@@ -519,16 +520,15 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             ),
         ));
     } else {
-        append_clade_conservation_status_diagnostic(chain, ctx.clade_conservation_status, out);
+        append_clade_conservation_status_diagnostic(
+            chain,
+            ctx.clade_conservation_status,
+            ctx.vault_name,
+            out,
+        );
     }
     append_epistasis_fitness_abstained_diagnostic(chain, ctx, out);
-    append_pross_rescue_skipped_diagnostic(
-        chain,
-        ctx.include_rescue,
-        ctx.pross_abstention,
-        ctx.serp_abstention,
-        out,
-    );
+    append_pross_rescue_skipped_diagnostic(chain, ctx, out);
     append_serp_rescue_skipped_diagnostic(chain, ctx.include_rescue, ctx.serp_abstention, out);
     append_rescue_none_needed_diagnostic(
         chain,
@@ -540,9 +540,25 @@ pub(super) fn append_chain_evolutionary_diagnostics(
     append_backup_ortholog_diagnostic(chain, ctx.ortholog_ctx, out);
 }
 
+/// Returns `true` when `vault_name` already targets `uniref30_2601` (ignoring whitespace,
+/// directory prefixes, case, and `.pvault` extension; `INV-W3B-VAULT-AWARE-HINT-4`).
+#[inline]
+fn is_uniref30_vault(vault_name: Option<&str>) -> bool {
+    let Some(raw) = vault_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let stem = base
+        .strip_suffix(".pvault")
+        .or_else(|| base.strip_suffix(".PVAULT"))
+        .unwrap_or(base);
+    stem.eq_ignore_ascii_case("uniref30_2601")
+}
+
 fn append_clade_conservation_status_diagnostic(
     chain: &ChainViabilityDto,
     status: crate::chain_eval::CladeConservationStatus,
+    vault_name: Option<&str>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     use crate::chain_eval::CladeConservationStatus;
@@ -585,6 +601,11 @@ fn append_clade_conservation_status_diagnostic(
             homolog_count,
             neff,
         } => {
+            let retry_suffix = if is_uniref30_vault(vault_name) {
+                ""
+            } else {
+                " (retry against a deeper vault such as 'uniref30_2601')"
+            };
             out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Skipped,
@@ -592,7 +613,7 @@ fn append_clade_conservation_status_diagnostic(
                 None,
                 "CLADE_CONSERVATION_SKIPPED",
                 format!(
-                    "Matched cluster is a singleton or shallow clade ({homolog_count} homolog(s), Neff = {neff:.1} <= 1.5); clade column conservation check skipped (retry against a deeper vault such as 'uniref30_2601')."
+                    "Matched cluster is a singleton or shallow clade ({homolog_count} homolog(s), Neff = {neff:.1} <= 1.5); clade column conservation check skipped{retry_suffix}."
                 ),
             ));
         }
@@ -664,19 +685,22 @@ fn append_epistasis_fitness_abstained_diagnostic(
 
 fn append_pross_rescue_skipped_diagnostic(
     chain: &ChainViabilityDto,
-    include_rescue: bool,
-    pross_abstention: Option<crate::surface_and_rescue::ProssRescueAbstention>,
-    serp_abstention: Option<crate::surface_and_rescue::SerpRescueAbstention>,
+    ctx: &EvolutionaryDiagnosticsCtx<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     use crate::surface_and_rescue::{PROSS_MIN_NEFF, ProssRescueAbstention};
 
-    let serp_suffix = if serp_abstention.is_some() {
+    let serp_suffix = if ctx.serp_abstention.is_some() {
         ""
     } else {
         " (3D SERp patch screening preserved)"
     };
-    let msg = if !include_rescue {
+    let retry_clause = if is_uniref30_vault(ctx.vault_name) {
+        ""
+    } else {
+        "; retry against a deeper vault such as 'uniref30_2601'"
+    };
+    let msg = if !ctx.include_rescue {
         Some(
             "Mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
                 .to_owned(),
@@ -687,15 +711,15 @@ fn append_pross_rescue_skipped_diagnostic(
                 .to_owned(),
         )
     } else {
-        match pross_abstention {
+        match ctx.pross_abstention {
             Some(ProssRescueAbstention::ShallowClade {
                 clade_neff,
                 sampled_rows,
             }) => Some(format!(
-                "3D PROSS surface solubilization skipped: primary clade evolutionary depth is too shallow (Neff = {clade_neff:.1} < {PROSS_MIN_NEFF:.1}, {sampled_rows} sampled row(s)); retry against a deeper vault such as 'uniref30_2601'{serp_suffix}."
+                "3D PROSS surface solubilization skipped: primary clade evolutionary depth is too shallow (Neff = {clade_neff:.1} < {PROSS_MIN_NEFF:.1}, {sampled_rows} sampled row(s)){retry_clause}{serp_suffix}."
             )),
             Some(ProssRescueAbstention::OrphanNoCluster) => Some(format!(
-                "3D PROSS surface solubilization skipped: orphan construct has no homologous cluster (Neff = 1.0 < {PROSS_MIN_NEFF:.1}); retry against a deeper vault such as 'uniref30_2601'{serp_suffix}."
+                "3D PROSS surface solubilization skipped: orphan construct has no homologous cluster (Neff = 1.0 < {PROSS_MIN_NEFF:.1}){retry_clause}{serp_suffix}."
             )),
             Some(ProssRescueAbstention::ColloidalChargeBlocked) => Some(format!(
                 "3D PROSS surface solubilization skipped: all candidate mutations moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone (|7.40 - pI| <= 0.50 or |Z| < 1.50){serp_suffix}."

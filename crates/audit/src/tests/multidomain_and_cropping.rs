@@ -1165,6 +1165,7 @@ fn run_idr_diags(
     use super::super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: ch,
+        vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent,
         is_multimer: false,

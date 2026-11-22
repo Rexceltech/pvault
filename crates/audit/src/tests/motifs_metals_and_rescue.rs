@@ -914,6 +914,7 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
     let build_multimer_diags = |chain: &ChainViabilityDto| {
         build_single_chain_diagnostics(&ChainDiagnosticsInput {
             chain,
+            vault_name: None,
             execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
             intent: ConstructCompartmentIntent::Cytosolic,
             is_multimer: true,
