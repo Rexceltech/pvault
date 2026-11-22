@@ -86,7 +86,7 @@ pub enum HandleUniverseScope {
     /// Handle was evaluated against the full unmasked vault (`universe_mask.is_none()`).
     #[default]
     Unmasked = 1,
-    /// Handle was evaluated against a virtual tier-masked vault (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`).
+    /// Handle was evaluated against a virtual tier-masked vault (`pfam_a_seed`, `pfam_a_full`).
     TierMasked = 2,
 }
 

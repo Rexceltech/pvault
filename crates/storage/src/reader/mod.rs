@@ -51,7 +51,7 @@ pub struct VaultReader<S: VaultStorage> {
     cluster_to_family: OnceLock<Box<[Option<FamilyId>]>>,
     cluster_stride_first_seq: OnceLock<Box<[u32]>>,
     cluster_superblocks: OnceLock<Box<[ClusterSuperblockSummary]>>,
-    dom_tier_bitmaps: [OnceLock<Arc<RoaringBitmap>>; 3],
+    dom_tier_bitmaps: [OnceLock<Arc<RoaringBitmap>>; 2],
 }
 
 /// Stride step (`16` clusters = `384 B` of `RawClusterMeta`) for the L3-resident `first_seq_id` stride index.
@@ -268,8 +268,7 @@ impl<S: VaultStorage> VaultReader<S> {
         let dom = self.domain_sidecar()?;
         let slot_idx = match tier {
             PfamTier::Seed => 0,
-            PfamTier::Rp15 => 1,
-            PfamTier::Rp35 => 2,
+            PfamTier::Full => 1,
         };
         Some(Arc::clone(
             self.dom_tier_bitmaps[slot_idx].get_or_init(|| Arc::new(dom.tier_bitmap(tier))),

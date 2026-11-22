@@ -251,7 +251,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     /// Returns `join_idx.acc_matches` restricted to `self.universe_mask` (if any), caching the
     /// intersected bitmap in `self.p3d_universe_acc_cache` so repeated cross-vault `.p3d` queries
-    /// on virtual tier vaults (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`) avoid re-intersecting
+    /// on virtual tier vaults (`pfam_a_seed`, `pfam_a_full`) avoid re-intersecting
     /// the full-vault `acc_matches` on every query.
     #[inline]
     pub(crate) fn p3d_acc_matches_for_universe<'a>(

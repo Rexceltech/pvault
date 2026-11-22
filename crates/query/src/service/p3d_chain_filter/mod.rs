@@ -549,7 +549,7 @@ const fn flip_rewrite_polarity(polarity: RewritePolarity) -> RewritePolarity {
 #[inline]
 fn vault_supports_pfam_tier<S: VaultStorage>(svc: &VaultService<S>) -> bool {
     svc.reader().domain_sidecar().is_some_and(|dom| {
-        [PfamTier::Seed, PfamTier::Rp15, PfamTier::Rp35]
+        [PfamTier::Seed, PfamTier::Full]
             .iter()
             .any(|&tier| dom.tier_bitmap_view(tier).is_some_and(|v| !v.is_empty()))
     })

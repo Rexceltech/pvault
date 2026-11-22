@@ -11,9 +11,10 @@ mod envelope;
 mod views;
 
 pub use crate::pdom::{
-    DomainSidecarView, PdomUpgradeStats, build_dom_sidecar_bytes_with_proteins,
-    extract_uniprot_protein_stem, is_canonical_uniprot_accession, resolve_canonical_protein_stem,
-    upgrade_pdom_sidecar_atomic, write_pdom_sidecar_atomic,
+    CompactStemInterner, DomainSidecarView, PdomSidecarColumns, PdomUpgradeStats,
+    build_dom_sidecar_bytes_with_proteins, extract_uniprot_protein_stem,
+    is_canonical_uniprot_accession, resolve_canonical_protein_stem, upgrade_pdom_sidecar_atomic,
+    write_dom_sidecar_atomic_streaming, write_pdom_sidecar_atomic,
 };
 pub use envelope::{
     BiophysSchemaPolicy, CACHE_LINE_ALIGN, ENT_CHECKPOINT_STRIDE,

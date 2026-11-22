@@ -288,10 +288,8 @@ pub fn find_evicted_source_stubs_in_dir(dir: &Path) -> Vec<PathBuf> {
             "_seq.tsv.gz",
             ".seed",
             ".seed.gz",
-            ".rp15",
-            ".rp15.gz",
-            ".rp35",
-            ".rp35.gz",
+            ".full",
+            ".full.gz",
         ]
         .iter()
         .any(|suf| lower.ends_with(suf));

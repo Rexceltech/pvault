@@ -18,10 +18,10 @@ use self::sinks::{
     AssembledClusterSections, BiophysIndexSink, CentroidArenaSink, ClusterDirSink, SeqDirSink,
 };
 use crate::format::{
-    HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS, HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC,
-    RAW_FOOTER_CRC_BYTES, RawFooter, RawHeader, VAULT_FLAG_CURATED_SIGNAL_PEPTIDE,
-    build_dom_sidecar_bytes_with_proteins, compute_header_crc32c, dom_sidecar_companion_path,
-    pvpack_companion_path,
+    CompactStemInterner, HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS, HEADER_PAGE_BYTES, PAGE_ALIGN,
+    PVAULT_MAGIC, PdomSidecarColumns, RAW_FOOTER_CRC_BYTES, RawFooter, RawHeader,
+    VAULT_FLAG_CURATED_SIGNAL_PEPTIDE, compute_header_crc32c, dom_sidecar_companion_path,
+    pvpack_companion_path, write_dom_sidecar_atomic_streaming,
 };
 use crate::metadata::{
     CsrStringSpool, HeaderPageCodec, MetadataSectionOutput, PreDecomposedMemberMeta,
@@ -336,7 +336,7 @@ impl VaultWriter {
                 centroid_spool_threshold_bytes: CENTROID_SPOOL_THRESHOLD_BYTES,
                 assembled: AssembledClusterSections::new(),
                 family_map: HashMap::default(),
-                protein_stem_map: HashMap::default(),
+                protein_stem_map: CompactStemInterner::new(),
                 current_seq_id: 0,
                 singleton_spool: SingletonSpool::new(),
                 singleton_syncmer_dedup: SingletonSyncmerDedup::Disabled,
@@ -348,6 +348,13 @@ impl VaultWriter {
             ingested_seqs: 0,
             ingested_residues: 0,
         }
+    }
+
+    /// Returns the configured `NVMe` spool directory for temporary ingest spools, if set.
+    #[inline]
+    #[must_use]
+    pub fn spool_dir(&self) -> Option<&Path> {
+        self.spool_dir.as_deref()
     }
 
     #[inline]
@@ -785,6 +792,10 @@ impl VaultWriter {
             state.assembled.meta_builder.set_spool_dir(dir.clone());
             state.spool_dir = Some(dir.clone());
         }
+        // Release per-ingest hash interners before Section 4 finalization and streaming `.pdom`
+        // CSR construction (`INV-PFAM39-RAM-BUDGET-2`).
+        state.protein_stem_map = CompactStemInterner::new();
+        state.family_map = HashMap::default();
 
         let prov_block = self.build_provenance_block()?;
         let tables = self
@@ -1035,15 +1046,15 @@ impl VaultWriter {
             return Ok(());
         }
         let pdom_path = dom_sidecar_companion_path(target_path);
-        let pdom_bytes = build_dom_sidecar_bytes_with_proteins(
-            written_header,
-            &assembled.domain_bounds,
-            &assembled.dom_family_ids,
-            &assembled.tier_masks,
-            &assembled.seq_to_protein_id,
-            assembled.num_proteins,
-        );
-        crate::pdom::write_pdom_sidecar_atomic(&pdom_path, &pdom_bytes)
+        let cols = PdomSidecarColumns {
+            domain_bounds: &assembled.domain_bounds,
+            family_ids: &assembled.dom_family_ids,
+            tier_masks: &assembled.tier_masks,
+            seq_to_protein_id: &assembled.seq_to_protein_id,
+            num_proteins: assembled.num_proteins,
+        };
+        let _stats = write_dom_sidecar_atomic_streaming(&pdom_path, written_header, &cols)?;
+        Ok(())
     }
 
     #[inline]

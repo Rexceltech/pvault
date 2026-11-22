@@ -193,7 +193,7 @@ impl<S: VaultStorage> VaultService<S> {
         self.vault_name.as_deref()
     }
 
-    /// Restricts all queries on this [`VaultService`] to a specific [`PfamTier`] (`seed`, `rp15`, or `rp35`)
+    /// Restricts all queries on this [`VaultService`] to a specific [`PfamTier`] (`seed` or `full`)
     /// using the companion `.pdom` domain sidecar.
     pub fn with_pfam_tier(mut self, tier: PfamTier) -> anyhow::Result<Self> {
         let bm = self.reader.pfam_tier_bitmap(tier).ok_or_else(|| {
@@ -209,7 +209,7 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(self)
     }
 
-    /// Parses a virtual Pfam tier vault alias (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`, with or without `.pvault`)
+    /// Parses a virtual Pfam tier vault alias (`pfam_a_seed`, `pfam_a_full`, with or without `.pvault`)
     /// into its canonical parent vault name (`"pfam_a.pvault"`) and [`PfamTier`].
     #[must_use]
     pub fn parse_pfam_tier_vault_alias(raw_name: &str) -> Option<(&'static str, PfamTier)> {
@@ -219,14 +219,10 @@ impl<S: VaultStorage> VaultService<S> {
             .unwrap_or(raw_name.trim());
         if stem.eq_ignore_ascii_case("pfam_a_seed") || stem.eq_ignore_ascii_case("pfam-a-seed") {
             Some(("pfam_a.pvault", PfamTier::Seed))
-        } else if stem.eq_ignore_ascii_case("pfam_a_rp15")
-            || stem.eq_ignore_ascii_case("pfam-a-rp15")
+        } else if stem.eq_ignore_ascii_case("pfam_a_full")
+            || stem.eq_ignore_ascii_case("pfam-a-full")
         {
-            Some(("pfam_a.pvault", PfamTier::Rp15))
-        } else if stem.eq_ignore_ascii_case("pfam_a_rp35")
-            || stem.eq_ignore_ascii_case("pfam-a-rp35")
-        {
-            Some(("pfam_a.pvault", PfamTier::Rp35))
+            Some(("pfam_a.pvault", PfamTier::Full))
         } else {
             None
         }

@@ -1095,7 +1095,7 @@ fn build_authority_vaults(
         "pfam_auth.pvault",
         &pfam_sto,
         VaultEntityKind::DomainSlice,
-        Some(PfamTier::Rp15),
+        Some(PfamTier::Full),
         pvtax,
         p3d,
     )?;
@@ -1364,7 +1364,7 @@ fn proptest_protein_scope_multivault_boolean_and_optimizer_laws() -> anyhow::Res
         "gravy >= -5.0",
         "arch = 'PF00069'",
         "arch != 'PF00069'",
-        "tier = 'rp15'",
+        "tier = 'full'",
         "description ~= 'Alpha'",
         "description !~= 'Beta'",
         "gene NOT IN ('KIN1', 'CHMA')",

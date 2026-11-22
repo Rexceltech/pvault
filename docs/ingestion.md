@@ -9,7 +9,7 @@
 ### Supported Input Formats
 | Input Format | Flag / Detection | Description |
 | :--- | :--- | :--- |
-| **Stockholm (`.sto`, `.sto.gz`, `.seed.gz`)** | `--input <path>` (`--format stockholm`) | Standard Pfam / Rfam Stockholm alignments (`#=GF AC`, `#=GS ... DE TaxID=...`). Supports comma-separated multi-tier inputs (`Pfam-A.seed.gz,Pfam-A.rp15.gz,Pfam-A.rp35.gz`). |
+| **Stockholm (`.sto`, `.sto.gz`, `.seed.gz`)** | `--input <path>` (`--format stockholm`) | Standard Pfam / Rfam Stockholm alignments (`#=GF AC`, `#=GS ... DE TaxID=...`). Supports comma-separated multi-tier inputs (`Pfam-A.seed.gz,Pfam-A.full.gz`). |
 | **Single `.a3m` or Directory of `.a3m`** | `--input <path>` (`--format a3m`) | Pre-aligned A3M files; converted into referential deltas in a single $O(L)$ linear pass without dynamic programming. |
 | **A3M Tar Archive (`.a3m.tar`, `.a3m.tar.gz`)** | `--input <path>` (`--format a3m-tar`) | Streaming tar archive of `.a3m` alignments. |
 | **MMseqs2 `ffdata` + `ffindex`** | `--input <ffdata> [--ffindex <ffindex>]` | Lock-free positional `pread64` ingestion of MMseqs2/HH-suite alignment databases (`--format ffindex`). |
@@ -22,7 +22,7 @@ pvault ingest \
   --input Pfam-A.seed.gz \
   --output pfam_seed.pvault \
   --source-preset pfam-a \
-  --release "37.0" \
+  --release "39.0" \
   --license cc0-1.0 \
   --source-url "https://ftp.ebi.ac.uk/pub/databases/Pfam/current_release/Pfam-A.seed.gz"
 ```
@@ -80,7 +80,7 @@ pvault merge-3d \
 ```
 
 ### Zero-Copy Domain Sidecar Upgrade (`pvault refresh-pdom`)
-Upgrade or rebuild a companion `<vault>.pdom` (`PVDOM21` normalized `DomainLocusId` CSR) directly from `Section 4` of an existing `.pvault` without re-ingesting `.pvault` or `.pvpack` payloads:
+Upgrade or rebuild a companion `<vault>.pdom` (`PVDOM22` normalized `DomainLocusId` CSR) directly from `Section 4` of an existing `.pvault` without re-ingesting `.pvault` or `.pvpack` payloads:
 
 ```bash
 pvault refresh-pdom pfam_a.pvault \

@@ -189,13 +189,12 @@ fn test_stage_b_mcp_mutagenesis_span_and_lookup_motif_wire() -> anyhow::Result<(
     Ok(())
 }
 
-fn build_pvdom21_mcp_pfam_vault(tmp: &tempfile::TempDir) -> anyhow::Result<std::path::PathBuf> {
+fn build_pvdom22_mcp_pfam_vault(tmp: &tempfile::TempDir) -> anyhow::Result<std::path::PathBuf> {
     use pvault_core::types::{PfamTier, TopologyMode};
     use std::fmt::Write as _;
 
     let mut seed_sto = String::new();
-    let mut rp15_sto = String::new();
-    let mut rp35_sto = String::new();
+    let mut full_sto = String::new();
     let dom_seq = "ACDEFGHIKLMNPQRSTVWY";
     for locus_idx in 0..6u16 {
         let s1 = locus_idx * 25 + 1;
@@ -204,14 +203,10 @@ fn build_pvdom21_mcp_pfam_vault(tmp: &tempfile::TempDir) -> anyhow::Result<std::
             seed_sto,
             "# STOCKHOLM 1.0\n#=GF ID EgfrDom{locus_idx}\n#=GF AC PF80{locus_idx:03}.1\n#=GS EGFR_HUMAN/{s1}-{e1} AC P00533.2\nEGFR_HUMAN/{s1}-{e1} {dom_seq}\n//"
         );
-        let (s_rp, e_rp) = (s1 + 1, e1 + 1);
+        let (s_full, e_full) = (s1 + 1, e1 + 1);
         let _ = writeln!(
-            rp15_sto,
-            "# STOCKHOLM 1.0\n#=GF ID EgfrDom{locus_idx}\n#=GF AC PF80{locus_idx:03}.1\nP00533_HUMAN/{s_rp}-{e_rp} {dom_seq}\n//"
-        );
-        let _ = writeln!(
-            rp35_sto,
-            "# STOCKHOLM 1.0\n#=GF ID EgfrDom{locus_idx}\n#=GF AC PF80{locus_idx:03}.1\nP00533_HUMAN/{s1}-{e1} {dom_seq}\n//"
+            full_sto,
+            "# STOCKHOLM 1.0\n#=GF ID EgfrDom{locus_idx}\n#=GF AC PF80{locus_idx:03}.1\nP00533_HUMAN/{s_full}-{e_full} {dom_seq}\n//"
         );
     }
     for d in 0..140u16 {
@@ -225,11 +220,7 @@ fn build_pvdom21_mcp_pfam_vault(tmp: &tempfile::TempDir) -> anyhow::Result<std::
 
     let pfam_path = tmp.path().join("pfam_a.pvault");
     let mut vw = VaultWriter::new(TopologyMode::Monolithic);
-    for (sto, tier) in [
-        (&seed_sto, PfamTier::Seed),
-        (&rp15_sto, PfamTier::Rp15),
-        (&rp35_sto, PfamTier::Rp35),
-    ] {
+    for (sto, tier) in [(&seed_sto, PfamTier::Seed), (&full_sto, PfamTier::Full)] {
         parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| {
             let tiers = vec![tier as u8; c.members.len()];
             vw.add_cluster_with_tiers(c, &tiers)
@@ -240,7 +231,7 @@ fn build_pvdom21_mcp_pfam_vault(tmp: &tempfile::TempDir) -> anyhow::Result<std::
 }
 
 #[test]
-fn test_mcp_pvdom21_titin_140_domain_csr_pivot_cross_tier_mnemonic_and_canonical_span()
+fn test_mcp_pvdom22_titin_140_domain_csr_pivot_cross_tier_mnemonic_and_canonical_span()
 -> anyhow::Result<()> {
     use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
     use pvault_storage::pdom::upgrade_pdom_sidecar_atomic;
@@ -258,7 +249,7 @@ fn test_mcp_pvdom21_titin_140_domain_csr_pivot_cross_tier_mnemonic_and_canonical
     set_global_uniprot_reference(Some(std::sync::Arc::clone(&ref_tbl)));
 
     let tmp = tempfile::tempdir()?;
-    let pfam_path = build_pvdom21_mcp_pfam_vault(&tmp)?;
+    let pfam_path = build_pvdom22_mcp_pfam_vault(&tmp)?;
     let upgraded_pdom = tmp.path().join("upgraded.pdom");
     let up_stats = upgrade_pdom_sidecar_atomic(&pfam_path, Some(&ref_tbl), Some(&upgraded_pdom))?;
     assert_eq!(up_stats.num_loci, 146);
@@ -268,7 +259,7 @@ fn test_mcp_pvdom21_titin_140_domain_csr_pivot_cross_tier_mnemonic_and_canonical
         .with_default_vault_name("pfam_a")
         .with_named_vault("pfam_a", pvault_query::service::VaultService::new(reader));
 
-    for vault_name in ["pfam_a", "pfam_a_seed", "pfam_a_rp15", "pfam_a_rp35"] {
+    for vault_name in ["pfam_a", "pfam_a_seed", "pfam_a_full"] {
         for query_tok in ["EGFR_HUMAN", "P00533"] {
             let res = server.call_tool(
                 "pvault_lookup_accession",
