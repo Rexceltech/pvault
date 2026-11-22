@@ -155,6 +155,72 @@ impl HoistedColumn3dContacts {
         }
     }
 
+    /// Builds a symmetric, sorted, deduplicated CSR adjacency table together with a parallel
+    /// `edge_weights` vector aligned 1:1 with `neighbors` (deduplicating repeated pairs by keeping
+    /// the maximum finite weight).
+    #[must_use]
+    pub fn from_weighted_symmetric_pairs(
+        c_len: usize,
+        pairs: &[(u16, u16, f32)],
+        cutoff_angstroms: f32,
+    ) -> (Self, Vec<f32>) {
+        let clamped_len = c_len.min(usize::from(u16::MAX));
+        let mut canon_edges: Vec<(u16, u16, f32)> = pairs
+            .iter()
+            .filter_map(|&(a, b, w)| {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                let lo_u = usize::from(lo);
+                let hi_u = usize::from(hi);
+                (hi_u < clamped_len
+                    && hi_u.saturating_sub(lo_u) >= MIN_EPISTASIS_SEQ_SEP
+                    && w.is_finite())
+                .then_some((lo, hi, w))
+            })
+            .collect();
+        canon_edges.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.total_cmp(&a.2))
+        });
+        canon_edges.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+
+        let mut degrees = vec![0u32; clamped_len];
+        for &(i, j, _) in &canon_edges {
+            degrees[usize::from(i)] += 1;
+            degrees[usize::from(j)] += 1;
+        }
+        let mut offsets = Vec::with_capacity(clamped_len + 1);
+        let mut running = 0u32;
+        offsets.push(0);
+        for deg in &mut degrees {
+            let start = running;
+            running += *deg;
+            *deg = start;
+            offsets.push(running);
+        }
+        let mut neighbors = vec![0u16; running as usize];
+        let mut weights = vec![0.0f32; running as usize];
+        for &(i, j, w) in &canon_edges {
+            let pos_i = degrees[usize::from(i)] as usize;
+            degrees[usize::from(i)] += 1;
+            neighbors[pos_i] = j;
+            weights[pos_i] = w;
+
+            let pos_j = degrees[usize::from(j)] as usize;
+            degrees[usize::from(j)] += 1;
+            neighbors[pos_j] = i;
+            weights[pos_j] = w;
+        }
+        (
+            Self {
+                offsets,
+                neighbors,
+                cutoff_angstroms,
+            },
+            weights,
+        )
+    }
+
     /// Fail-closed validation of CSR invariants: `offsets.len() == c_len + 1`, `offsets[0] == 0`,
     /// monotonic `offsets`, `offsets[c_len] == neighbors.len()`, every `neighbor < c_len`, and
     /// strictly ascending per-row neighbors.

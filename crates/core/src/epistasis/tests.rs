@@ -1612,3 +1612,104 @@ fn test_wave3a_batch_positive_anchor_and_all_outlier_batches() {
     assert!(lb_all_out[0].is_unaligned_outlier);
     assert_eq!(lb_all_out[0].effect_class, None);
 }
+
+#[test]
+fn test_wave3a_apc_phase2_ranks_late_window_strong_pair_without_truncation() {
+    let n_rows_u16 = 120u16;
+    let n_rows = usize::from(n_rows_u16);
+    let c_len = 60usize;
+    let centroid = vec![Residue::A; c_len];
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; c_len];
+    let mut delta_e = vec![[0.0f32; 20]; c_len];
+    for col_masks in &mut masks {
+        for r in 0..n_rows {
+            col_masks[Residue::A.as_usize()].set(r);
+            col_masks[NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    // 3 disjoint 5-column cliques (3 * C(5,2) = 30 > 24 positive-MI_APC edges, all |i-j| >= 4).
+    let cliques: [([usize; 5], usize, usize); 3] = [
+        ([0, 4, 8, 12, 16], 0, 20),
+        ([2, 6, 10, 14, 18], 20, 40),
+        ([22, 26, 30, 34, 38], 40, 60),
+    ];
+    for (cols, r_lo, r_hi) in cliques {
+        for c in cols {
+            masks[c] = [SampledRowBitmask::default(); 21];
+            for r in 0..n_rows {
+                masks[c][NON_GAP_BITMASK_SLOT].set(r);
+                let aa = if (r_lo..r_hi).contains(&r) {
+                    Residue::V
+                } else {
+                    Residue::A
+                };
+                masks[c][aa.as_usize()].set(r);
+            }
+            delta_e[c][Residue::V.as_usize()] = (20.0_f32 / 100.0_f32).log2();
+        }
+    }
+    // Orthogonal late-window pair (48, 56): perfect 50/50 parity lockstep A/A vs K/E (~0.84 bits).
+    for &(col, alt) in &[(48usize, Residue::K), (56usize, Residue::E)] {
+        masks[col] = [SampledRowBitmask::default(); 21];
+        for r in 0..n_rows {
+            masks[col][NON_GAP_BITMASK_SLOT].set(r);
+            masks[col][if r % 2 == 0 { Residue::A } else { alt }.as_usize()].set(r);
+        }
+    }
+
+    let report = ColumnEpistasisReport {
+        cluster_id: ClusterId::ZERO,
+        evaluated_seqs: u32::from(n_rows_u16),
+        active_columns: 17,
+        top_couplings: Vec::new(),
+    };
+    let mut table = HoistedClusterEpistasisTable::new(
+        centroid.clone(),
+        n_rows_u16,
+        masks,
+        delta_e,
+        vec![false; c_len],
+        centroid.clone(),
+        report,
+    )
+    .with_effective_neff(120.0);
+    let edge_count = table
+        .apc_coupled_pairs
+        .as_ref()
+        .expect("apc_coupled_pairs")
+        .neighbors
+        .len()
+        / 2;
+    assert!(edge_count > 24, "expected >24 APC edges, got {edge_count}");
+
+    // 1. Weighted-CSR fast path (hoisted `apc_coupled_mi_bits = Some(...)`)
+    let dms_fast = table
+        .scan_windowed_dms(Some(&centroid), 1, 60, 10)
+        .expect("weighted APC windowed DMS");
+    assert!(
+        dms_fast
+            .top_double_mutants
+            .iter()
+            .any(|d| d.mutation_code == "A49K+A57E"),
+        "Weighted APC Phase 2 must select strong late-window pair A49K+A57E; got {:?}",
+        dms_fast.top_double_mutants
+    );
+
+    // 2. Unweighted `.pvep`-deserialized fallback (`apc_coupled_mi_bits = None`)
+    table.apc_coupled_mi_bits.0 = None;
+    let dms_fallback = table
+        .scan_windowed_dms(Some(&centroid), 1, 60, 10)
+        .expect("unweighted APC windowed DMS");
+    assert!(
+        dms_fallback
+            .top_double_mutants
+            .iter()
+            .any(|d| d.mutation_code == "A49K+A57E"),
+        "Unweighted APC Phase 2 fallback must select strong late-window pair A49K+A57E; got {:?}",
+        dms_fallback.top_double_mutants
+    );
+    assert_eq!(
+        dms_fast.top_double_mutants[0].mutation_code,
+        dms_fallback.top_double_mutants[0].mutation_code
+    );
+}

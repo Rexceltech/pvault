@@ -345,18 +345,34 @@ pub fn compute_apc_marginals_from_bitmasks(
 /// symmetric sparse CSR of positive-`MI_APC` (`>= 0.05` bits, `|i - j| >= MIN_EPISTASIS_SEQ_SEP`)
 /// coupled pairs for [`EpistasisGatingMode::ApcBackgroundCorrected`] (Dunn et al. 2008).
 #[must_use]
+pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
+    col_residue_masks: &[[SampledRowBitmask; 21]],
+) -> (Vec<f32>, f32, Option<HoistedColumn3dContacts>) {
+    let (marginals, mean_mi, csr, _) =
+        compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(col_residue_masks);
+    (marginals, mean_mi, csr)
+}
+
+/// Computes per-column APC marginal Mutual Information, the symmetric sparse CSR of positive-`MI_APC`
+/// coupled pairs, and the parallel per-edge `mi_apc_bits` weights aligned 1:1 with `csr.neighbors`.
+#[must_use]
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     reason = "Active column count m <= 256, column indices <= u16::MAX, and MI values fit in f32/f64"
 )]
-pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
+pub(super) fn compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(
     col_residue_masks: &[[SampledRowBitmask; 21]],
-) -> (Vec<f32>, f32, Option<HoistedColumn3dContacts>) {
+) -> (
+    Vec<f32>,
+    f32,
+    Option<HoistedColumn3dContacts>,
+    Option<Vec<f32>>,
+) {
     let c_len = col_residue_masks.len();
     let mut col_apc_marginal = vec![0.0f32; c_len];
     if c_len < 2 {
-        return (col_apc_marginal, 0.0, None);
+        return (col_apc_marginal, 0.0, None, None);
     }
 
     let mut poly_with_entropy: Vec<(usize, f32)> = (0..c_len)
@@ -373,7 +389,7 @@ pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
     let poly_cols: Vec<usize> = poly_with_entropy.into_iter().map(|(c, _)| c).collect();
     let m = poly_cols.len();
     if m < 2 {
-        return (col_apc_marginal, 0.0, None);
+        return (col_apc_marginal, 0.0, None, None);
     }
 
     let mi_matrix = compute_damped_mi_matrix_from_bitmasks(col_residue_masks, &poly_cols);
@@ -394,7 +410,7 @@ pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
     let mean_apc_mi = mean_apc_f64 as f32;
 
     let min_bits_f64 = f64::from(MIN_APC_COUPLED_PAIR_BITS);
-    let mut coupled_pairs: Vec<(u16, u16)> = Vec::new();
+    let mut coupled_pairs: Vec<(u16, u16, f32)> = Vec::new();
     for a in 0..m {
         let col_a = poly_cols[a];
         if col_a > usize::from(u16::MAX) {
@@ -411,17 +427,21 @@ pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
             } else {
                 0.0
             };
-            if raw_mi - apc >= min_bits_f64 {
-                coupled_pairs.push((col_a as u16, col_b as u16));
+            let mi_apc = raw_mi - apc;
+            if mi_apc >= min_bits_f64 {
+                coupled_pairs.push((col_a as u16, col_b as u16, mi_apc as f32));
             }
         }
     }
-    let apc_csr = (!coupled_pairs.is_empty()).then(|| {
-        HoistedColumn3dContacts::from_symmetric_pairs(
+    let (apc_csr, apc_weights) = if coupled_pairs.is_empty() {
+        (None, None)
+    } else {
+        let (csr, weights) = HoistedColumn3dContacts::from_weighted_symmetric_pairs(
             c_len,
             &coupled_pairs,
             MIN_APC_COUPLED_PAIR_BITS,
-        )
-    });
-    (col_apc_marginal, mean_apc_mi, apc_csr)
+        );
+        (Some(csr), Some(weights))
+    };
+    (col_apc_marginal, mean_apc_mi, apc_csr, apc_weights)
 }

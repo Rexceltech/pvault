@@ -8,7 +8,7 @@ use super::indel_hmm::{
 };
 use super::msa_mi::{
     SampledRowBitmask, column_pair_damped_mi_bits_prehoisted,
-    compute_apc_marginals_and_coupled_pairs_from_bitmasks, pairwise_epistatic_log2_bits,
+    compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks, pairwise_epistatic_log2_bits,
 };
 use super::parsers::{format_top_defect, parse_labeled_construct_sequence};
 use super::{
@@ -405,6 +405,19 @@ impl HoistedConstructSuiteReport {
     }
 }
 
+/// Read-only in-memory memoization of per-edge `mi_apc_bits` aligned 1:1 with
+/// `apc_coupled_pairs.neighbors`. Excluded from semantic `PartialEq` so `.pvep` v2
+/// wire round-trips (`None`) compare equal to freshly hoisted tables (`Some(...)`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct ApcEdgeMiCache(pub(super) Option<Vec<f32>>);
+
+impl PartialEq for ApcEdgeMiCache {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// Cache-resident hoisted cluster epistasis and conservation lookup table
 /// (`INV-HOIST-TABLE-CACHE-1` / `INV-EPISTASIS-1024-CONTACT-APC-1`).
 ///
@@ -431,6 +444,9 @@ pub struct HoistedClusterEpistasisTable {
     /// Positive-`MI_APC` (`>= 0.05` bits, `|i - j| >= MIN_EPISTASIS_SEQ_SEP`) coupled-pair CSR
     /// gating sequence-only [`EpistasisGatingMode::ApcBackgroundCorrected`] epistasis.
     pub apc_coupled_pairs: Option<HoistedColumn3dContacts>,
+    /// Hoisted per-edge `mi_apc_bits` aligned 1:1 with `apc_coupled_pairs.neighbors` for $O(1)$
+    /// exact descending Phase 2 window-pair ranking (`None` when loaded from `.pvep` v2 wire).
+    pub(super) apc_coupled_mi_bits: ApcEdgeMiCache,
     pub col_apc_marginal: Vec<f32>,
     pub mean_apc_mi: f32,
 }
@@ -560,8 +576,8 @@ impl HoistedClusterEpistasisTable {
             sampled_rows,
             effective_neff,
         );
-        let (col_apc_marginal, mean_apc_mi, apc_coupled_pairs) =
-            compute_apc_marginals_and_coupled_pairs_from_bitmasks(&col_residue_masks);
+        let (col_apc_marginal, mean_apc_mi, apc_coupled_pairs, apc_coupled_mi_bits) =
+            compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(&col_residue_masks);
         Self {
             cluster_id,
             centroid_residues,
@@ -576,6 +592,7 @@ impl HoistedClusterEpistasisTable {
             gating_mode: EpistasisGatingMode::ApcBackgroundCorrected,
             contacts_3d: None,
             apc_coupled_pairs,
+            apc_coupled_mi_bits: ApcEdgeMiCache(apc_coupled_mi_bits),
             col_apc_marginal,
             mean_apc_mi,
         }
@@ -617,6 +634,7 @@ impl HoistedClusterEpistasisTable {
             .is_some_and(|c| !c.neighbors.is_empty());
         self.gating_mode = if has_3d {
             self.apc_coupled_pairs = None;
+            self.apc_coupled_mi_bits = ApcEdgeMiCache(None);
             EpistasisGatingMode::Contact3dGated
         } else {
             EpistasisGatingMode::ApcBackgroundCorrected
@@ -2467,51 +2485,20 @@ impl HoistedClusterEpistasisTable {
             return pairs;
         };
 
-        let (poly_cols, obs_slab, obs_offsets) =
-            self.hoist_window_polymorphic_bitmasks(&ctx.targets);
-        if poly_cols.len() < 2 {
-            return pairs;
-        }
-
-        // In ApcBackgroundCorrected mode every CSR edge is already certified `mi_apc_bits >= 0.05`,
-        // so capping directly at 24 avoids scanning hundreds of redundant dense window edges.
-        let stop_at_cap = self.gating_mode == EpistasisGatingMode::ApcBackgroundCorrected;
-        let mut extra_pairs: Vec<(usize, usize, f32)> = Vec::new();
-        for (slot_a, &col_a) in poly_cols.iter().enumerate() {
-            let obs_a = &obs_slab[obs_offsets[slot_a]..obs_offsets[slot_a + 1]];
-            let Some(&s_u32) = active_csr.offsets.get(col_a) else {
-                continue;
-            };
-            let Some(&e_u32) = active_csr.offsets.get(col_a + 1) else {
-                continue;
-            };
-            let neighbors = &active_csr.neighbors[s_u32 as usize..e_u32 as usize];
-            for &nb_u16 in neighbors {
-                let col_b = usize::from(nb_u16);
-                if col_b <= col_a {
-                    continue;
-                }
-                let Some(slot_b) = poly_cols.iter().position(|&c| c == col_b) else {
-                    continue;
-                };
-                if pairs.iter().any(|&(x, y, _)| x == col_a && y == col_b) {
-                    continue;
-                }
-                let obs_b = &obs_slab[obs_offsets[slot_b]..obs_offsets[slot_b + 1]];
-                let mi_apc_bits =
-                    self.column_pair_mi_apc_bits_prehoisted(col_a, obs_a, col_b, obs_b);
-                if mi_apc_bits.is_finite() && mi_apc_bits > 0.0 {
-                    if stop_at_cap {
-                        pairs.push((col_a, col_b, mi_apc_bits));
-                        if pairs.len() >= 24 {
-                            return pairs;
-                        }
-                    } else {
-                        extra_pairs.push((col_a, col_b, mi_apc_bits));
-                    }
-                }
-            }
-        }
+        // Evaluate all in-window CSR edges and rank descending by `mi_apc_bits` before capping
+        // at 24 in BOTH Contact3dGated and ApcBackgroundCorrected modes (`INV-W3A-1`), preventing
+        // N-terminal column-order truncation on sequence-only vaults.
+        let mut extra_pairs = if self.gating_mode == EpistasisGatingMode::ApcBackgroundCorrected
+            && let Some(edge_mi) = self
+                .apc_coupled_mi_bits
+                .0
+                .as_deref()
+                .filter(|w| w.len() == active_csr.neighbors.len())
+        {
+            Self::collect_weighted_apc_window_pairs(&ctx.targets, active_csr, edge_mi, &pairs)
+        } else {
+            self.collect_unweighted_csr_window_pairs(&ctx.targets, active_csr, &pairs)
+        };
         if !extra_pairs.is_empty() {
             extra_pairs.sort_unstable_by(|a, b| {
                 b.2.total_cmp(&a.2)
@@ -2528,16 +2515,108 @@ impl HoistedClusterEpistasisTable {
         pairs
     }
 
+    fn collect_weighted_apc_window_pairs(
+        targets: &[DmsWindowTargetSite],
+        active_csr: &HoistedColumn3dContacts,
+        edge_mi: &[f32],
+        existing: &[(usize, usize, f32)],
+    ) -> Vec<(usize, usize, f32)> {
+        let mut win_cols: Vec<usize> = targets.iter().map(|t| t.col_idx).collect();
+        win_cols.sort_unstable();
+        win_cols.dedup();
+        if win_cols.len() < 2 {
+            return Vec::new();
+        }
+        let max_win_col = win_cols[win_cols.len() - 1];
+        let mut extra_pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for &col_a in &win_cols {
+            let Some(&s_u32) = active_csr.offsets.get(col_a) else {
+                continue;
+            };
+            let Some(&e_u32) = active_csr.offsets.get(col_a + 1) else {
+                continue;
+            };
+            let s = s_u32 as usize;
+            let Some(neighbors) = active_csr.neighbors.get(s..e_u32 as usize) else {
+                continue;
+            };
+            let min_col_b = col_a.saturating_add(super::MIN_EPISTASIS_SEQ_SEP);
+            let start_nb = neighbors.partition_point(|&nb| usize::from(nb) < min_col_b);
+            for (rel_idx, &nb_u16) in neighbors[start_nb..].iter().enumerate() {
+                let col_b = usize::from(nb_u16);
+                if col_b > max_win_col {
+                    break;
+                }
+                if win_cols.binary_search(&col_b).is_err()
+                    || existing.iter().any(|&(x, y, _)| x == col_a && y == col_b)
+                {
+                    continue;
+                }
+                let mi_apc_bits = edge_mi[s + start_nb + rel_idx];
+                if mi_apc_bits.is_finite() && mi_apc_bits > 0.0 {
+                    extra_pairs.push((col_a, col_b, mi_apc_bits));
+                }
+            }
+        }
+        extra_pairs
+    }
+
+    fn collect_unweighted_csr_window_pairs(
+        &self,
+        targets: &[DmsWindowTargetSite],
+        active_csr: &HoistedColumn3dContacts,
+        existing: &[(usize, usize, f32)],
+    ) -> Vec<(usize, usize, f32)> {
+        let (poly_entries, obs_slab) = self.hoist_window_polymorphic_bitmasks(targets);
+        if poly_entries.len() < 2 {
+            return Vec::new();
+        }
+        let max_poly_col = poly_entries[poly_entries.len() - 1].0;
+        let mut extra_pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for &(col_a, start_a, end_a) in &poly_entries {
+            let obs_a = &obs_slab[start_a..end_a];
+            let Some(&s_u32) = active_csr.offsets.get(col_a) else {
+                continue;
+            };
+            let Some(&e_u32) = active_csr.offsets.get(col_a + 1) else {
+                continue;
+            };
+            let Some(neighbors) = active_csr.neighbors.get(s_u32 as usize..e_u32 as usize) else {
+                continue;
+            };
+            let min_col_b = col_a.saturating_add(super::MIN_EPISTASIS_SEQ_SEP);
+            let start_nb = neighbors.partition_point(|&nb| usize::from(nb) < min_col_b);
+            for &nb_u16 in &neighbors[start_nb..] {
+                let col_b = usize::from(nb_u16);
+                if col_b > max_poly_col {
+                    break;
+                }
+                let Ok(slot_b) = poly_entries.binary_search_by_key(&col_b, |&(c, _, _)| c) else {
+                    continue;
+                };
+                if existing.iter().any(|&(x, y, _)| x == col_a && y == col_b) {
+                    continue;
+                }
+                let (_, start_b, end_b) = poly_entries[slot_b];
+                let obs_b = &obs_slab[start_b..end_b];
+                let mi_apc_bits =
+                    self.column_pair_mi_apc_bits_prehoisted(col_a, obs_a, col_b, obs_b);
+                if mi_apc_bits.is_finite() && mi_apc_bits > 0.0 {
+                    extra_pairs.push((col_a, col_b, mi_apc_bits));
+                }
+            }
+        }
+        extra_pairs
+    }
+
     fn hoist_window_polymorphic_bitmasks(
         &self,
         targets: &[DmsWindowTargetSite],
-    ) -> (Vec<usize>, Vec<SampledRowBitmask>, Vec<usize>) {
+    ) -> (Vec<(usize, usize, usize)>, Vec<SampledRowBitmask>) {
         // Hoist non-empty residue bitmasks once per polymorphic window column (<= 64 cols)
-        // into a flat 1D CSR slab for sparse adjacency iteration.
-        let mut poly_cols: Vec<usize> = Vec::with_capacity(targets.len());
+        // into a flat 1D slab sorted by descending popcount so `rem_a == 0` short-circuits early.
+        let mut poly_entries: Vec<(usize, usize, usize)> = Vec::with_capacity(targets.len());
         let mut obs_slab: Vec<SampledRowBitmask> = Vec::with_capacity(targets.len() * 8);
-        let mut obs_offsets: Vec<usize> = Vec::with_capacity(targets.len() + 1);
-        obs_offsets.push(0);
         for t in targets {
             let col_idx = t.col_idx;
             if let Some(masks) = self.col_residue_masks.get(col_idx) {
@@ -2547,15 +2626,17 @@ impl HoistedClusterEpistasisTable {
                         obs_slab.push(m);
                     }
                 }
-                if obs_slab.len() - start >= 2 {
-                    poly_cols.push(col_idx);
-                    obs_offsets.push(obs_slab.len());
+                let end = obs_slab.len();
+                if end - start >= 2 {
+                    obs_slab[start..end].sort_unstable_by_key(|m| std::cmp::Reverse(m.popcnt()));
+                    poly_entries.push((col_idx, start, end));
                 } else {
                     obs_slab.truncate(start);
                 }
             }
         }
-        (poly_cols, obs_slab, obs_offsets)
+        poly_entries.sort_unstable_by_key(|&(c, _, _)| c);
+        (poly_entries, obs_slab)
     }
 }
 
