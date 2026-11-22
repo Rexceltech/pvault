@@ -1042,30 +1042,33 @@ fn test_abs_decimal_endpoint_domain_clamping_and_tautologies() {
         );
     }
 
-    // Directed-rounding exactness on non-dyadic decimal endpoints: `f64::from(1.9_f32) < 2.0 - 0.1`
-    // and `f64::from(0.4_f32) > 0.3 + 0.1`, so directed bounds tighten inward by 1 f32 ULP.
-    assert_eq!(
-        optimize_filter_expr(&FilterExpr::parse("ABS(resolution - 2.0) <= 0.1").unwrap()).expr,
-        FilterExpr::Pred(FieldPredicate::Structure3d {
-            metric: Structure3dMetric::Resolution,
-            pred: NumericPredicate::between(
-                1.9_f32.next_up(),
-                2.1_f32,
-                PredicatePolarity::Positive
-            ),
-        })
-    );
-    assert_eq!(
-        optimize_filter_expr(&FilterExpr::parse("ABS(fcr - 0.3) <= 0.1").unwrap()).expr,
-        FilterExpr::Pred(FieldPredicate::Biophysics1d {
-            metric: BiophysicsMetric::FractionChargedResidues,
-            pred: NumericPredicate::between(
-                0.2_f32,
-                0.4_f32.next_down(),
-                PredicatePolarity::Positive
-            ),
-        })
-    );
+    // Single-rounded nearest-f32 decimal endpoints (`INV-DSL-F32-EXACT-ORDER-4`):
+    // non-dyadic decimals like 0.1/0.2/0.3/1.8/5.9/6.3 round cleanly to their nearest f32
+    // without inward ULP shrinking or false Empty collapse.
+    for (abs_q, expected_q) in [
+        ("ABS(fcr - 0.1) <= 0.2", "fcr BETWEEN 0.0 AND 0.3"),
+        ("ABS(gravy - 0.1) <= 0.2", "gravy BETWEEN -0.1 AND 0.3"),
+        ("ABS(resolution - 1.8) = 0.0", "resolution = 1.8"),
+        (
+            "ABS(resolution - 1.5) = 0.3",
+            "resolution = 1.2 OR resolution = 1.8",
+        ),
+        ("ABS(pi - 6.3) <= 0.0", "pi = 6.3"),
+        ("ABS(pi - 6.1) = 0.2", "pi = 5.9 OR pi = 6.3"),
+        ("ABS(pi - 6.1) != 0.2", "NOT (pi = 5.9 OR pi = 6.3)"),
+        ("ABS(fcr - 0.3) = 0.0", "fcr = 0.3"),
+        (
+            "ABS(resolution - 2.0) <= 0.1",
+            "resolution BETWEEN 1.9 AND 2.1",
+        ),
+        ("ABS(fcr - 0.3) <= 0.1", "fcr BETWEEN 0.2 AND 0.4"),
+    ] {
+        assert_eq!(
+            optimize_filter_expr(&FilterExpr::parse(abs_q).unwrap()).expr,
+            optimize_filter_expr(&FilterExpr::parse(expected_q).unwrap()).expr,
+            "nearest-f32 ABS lowering mismatch for `{abs_q}`"
+        );
+    }
 
     let FilterExpr::Pred(FieldPredicate::Structure3d {
         pred: plddt_cross, ..
@@ -1092,53 +1095,19 @@ fn test_abs_decimal_endpoint_domain_clamping_and_tautologies() {
     assert!(bfac_cross.matches_f32(0.5) && !bfac_cross.matches_f32(20.0));
 }
 
-fn two_sum_test(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let v = s - a;
-    let err = (a - (s - v)) + (b - v);
-    (s, err)
-}
-
-/// Exact real-arithmetic evaluation of `|f64::from(x) - c| <op> d` using Knuth `TwoSum`.
-fn exact_real_abs_cmp(x: f32, c: f64, op: &str, d: f64) -> bool {
-    let xf = f64::from(x);
-    let (mut diff_hi, mut diff_lo) = two_sum_test(xf, -c);
-    if diff_hi < 0.0 || (diff_hi == 0.0 && diff_lo < 0.0) {
-        diff_hi = -diff_hi;
-        diff_lo = -diff_lo;
-    }
-    let (cmp_hi, cmp_lo) = two_sum_test(diff_hi, -d);
-    let (tot_hi, tot_lo) = two_sum_test(cmp_hi, cmp_lo + diff_lo);
-    let ord = if tot_hi > 0.0 || (tot_hi == 0.0 && tot_lo > 0.0) {
-        std::cmp::Ordering::Greater
-    } else if tot_hi < 0.0 || (tot_hi == 0.0 && tot_lo < 0.0) {
-        std::cmp::Ordering::Less
-    } else {
-        std::cmp::Ordering::Equal
-    };
-    match op {
-        "<" => ord == std::cmp::Ordering::Less,
-        "<=" => ord != std::cmp::Ordering::Greater,
-        ">" => ord == std::cmp::Ordering::Greater,
-        ">=" => ord != std::cmp::Ordering::Less,
-        "=" => ord == std::cmp::Ordering::Equal,
-        "!=" => ord != std::cmp::Ordering::Equal,
-        _ => unreachable!(),
-    }
-}
-
-fn eval_gravy_expr_oracle(expr: &FilterExpr, x: f32) -> bool {
+fn eval_float_expr_oracle(expr: &FilterExpr, x: f32) -> bool {
     match expr {
         FilterExpr::All => true,
         FilterExpr::Empty => false,
-        FilterExpr::Not(inner) => !eval_gravy_expr_oracle(inner, x),
-        FilterExpr::And(kids) => kids.iter().all(|k| eval_gravy_expr_oracle(k, x)),
-        FilterExpr::Or(kids) => kids.iter().any(|k| eval_gravy_expr_oracle(k, x)),
-        FilterExpr::Pred(FieldPredicate::Biophysics1d {
-            metric: BiophysicsMetric::Gravy,
-            pred,
-        }) => pred.matches_f32(x),
-        other => panic!("unexpected gravy expr: {other:?}"),
+        FilterExpr::Not(inner) => !eval_float_expr_oracle(inner, x),
+        FilterExpr::And(kids) => kids.iter().all(|k| eval_float_expr_oracle(k, x)),
+        FilterExpr::Or(kids) => kids.iter().any(|k| eval_float_expr_oracle(k, x)),
+        FilterExpr::Pred(
+            FieldPredicate::Biophysics1d { pred, .. }
+            | FieldPredicate::Structure3d { pred, .. }
+            | FieldPredicate::ConservedPct(pred),
+        ) => pred.matches_f32(x),
+        other => panic!("unexpected float expr in ABS oracle: {other:?}"),
     }
 }
 
@@ -1148,7 +1117,7 @@ fn build_abs_probe_samples(c64: f64, d64: f64) -> Vec<f32> {
         reason = "sample anchors are clamped to finite f32 neighbors"
     )]
     let (c32, lo_approx, hi_approx) = (
-        c64 as f32,
+        c64.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
         (c64 - d64).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
         (c64 + d64).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32,
     );
@@ -1157,6 +1126,10 @@ fn build_abs_probe_samples(c64: f64, d64: f64) -> Vec<f32> {
         -0.0_f32,
         f32::from_bits(1),
         -f32::from_bits(1),
+        0.5_f32,
+        1.0_f32,
+        100.0_f32,
+        127.5_f32,
         f32::MAX,
         -f32::MAX,
     ];
@@ -1184,13 +1157,16 @@ fn build_abs_probe_samples(c64: f64, d64: f64) -> Vec<f32> {
     samples
 }
 
-fn assert_abs_oracle_for_pair(c64: f64, d64: f64) {
+/// Verifies universal 6-operator trichotomy, complement duality, monotonicity, and sub-ULP center
+/// preservation for `ABS(field - c64) <op> d64` (`INV-DSL-F32-EXACT-ORDER-4`).
+fn assert_abs_duality_for_pair(field: crate::dsl::ast::CanonicalFilterField, c64: f64, d64: f64) {
     use pvault_core::predicates::CompOp;
 
+    let domain = field.capabilities().float_domain;
     let samples = build_abs_probe_samples(c64, d64);
     let lower_op = |op: CompOp| {
         let abs = crate::dsl::ast::AbsPredicate {
-            field: crate::dsl::ast::CanonicalFilterField::Gravy,
+            field,
             window_len: 0,
             target: c64,
             op,
@@ -1209,65 +1185,91 @@ fn assert_abs_oracle_for_pair(c64: f64, d64: f64) {
         lower_op(CompOp::Eq),
         lower_op(CompOp::Ne),
     );
-    for (op_str, expr) in [
-        ("<", &lt_expr),
-        ("<=", &le_expr),
-        (">", &gt_expr),
-        (">=", &ge_expr),
-        ("=", &eq_expr),
-        ("!=", &ne_expr),
-    ] {
-        for &x in &samples {
-            assert_eq!(
-                eval_gravy_expr_oracle(expr, x),
-                exact_real_abs_cmp(x, c64, op_str, d64),
-                "ABS oracle mismatch c={c64:?} d={d64:?} op={op_str} x={x:?} expr={expr:?}"
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c32 checked only when |c64| <= f64::from(f32::MAX)"
+    )]
+    let finite_c32 = (c64.is_finite() && c64.abs() <= f64::from(f32::MAX)).then(|| {
+        let v = c64 as f32;
+        if v == 0.0 { 0.0 } else { v }
+    });
+
+    for &x in &samples {
+        if !domain.contains(x) {
+            continue;
+        }
+        // `resolution` modality tautology is `resolution >= 0.01`; skip sub-0.01 synthetic probes
+        // when comparing against `taut()` on `Resolution`.
+        if field == crate::dsl::ast::CanonicalFilterField::Resolution && x < 0.01 {
+            continue;
+        }
+        let lt = eval_float_expr_oracle(&lt_expr, x);
+        let le = eval_float_expr_oracle(&le_expr, x);
+        let gt = eval_float_expr_oracle(&gt_expr, x);
+        let ge = eval_float_expr_oracle(&ge_expr, x);
+        let eq = eval_float_expr_oracle(&eq_expr, x);
+        let ne = eval_float_expr_oracle(&ne_expr, x);
+
+        assert_eq!(
+            lt || eq,
+            le,
+            "trichotomy (< U =) != <= for {field:?} c={c64:?} d={d64:?} x={x:?} (lt={lt_expr:?}, eq={eq_expr:?}, le={le_expr:?})"
+        );
+        assert!(
+            !(lt && eq),
+            "disjointness (< & =) != empty for {field:?} c={c64:?} d={d64:?} x={x:?}"
+        );
+        assert_ne!(
+            lt, ge,
+            "complement NOT(<) != >= for {field:?} c={c64:?} d={d64:?} x={x:?} (lt={lt_expr:?}, ge={ge_expr:?})"
+        );
+        assert_ne!(
+            le, gt,
+            "complement NOT(<=) != > for {field:?} c={c64:?} d={d64:?} x={x:?} (le={le_expr:?}, gt={gt_expr:?})"
+        );
+        assert_ne!(
+            eq, ne,
+            "complement NOT(=) != != for {field:?} c={c64:?} d={d64:?} x={x:?}"
+        );
+        if lt {
+            assert!(le);
+        }
+        if gt {
+            assert!(ge);
+        }
+        let x_norm = if x == 0.0 { 0.0 } else { x };
+        if let Some(c32) = finite_c32
+            && x_norm.total_cmp(&c32).is_eq()
+            && d64 > 0.0
+        {
+            assert!(
+                lt && le && !eq && !gt && !ge,
+                "center c32={c32:?} must satisfy < and <= (and never =, >, >=) when d={d64:?} > 0 ({field:?})"
             );
         }
-    }
-    for &x in &samples {
-        assert_ne!(
-            eval_gravy_expr_oracle(&lt_expr, x),
-            eval_gravy_expr_oracle(&ge_expr, x)
-        );
-        assert_ne!(
-            eval_gravy_expr_oracle(&le_expr, x),
-            eval_gravy_expr_oracle(&gt_expr, x)
-        );
-        assert_ne!(
-            eval_gravy_expr_oracle(&eq_expr, x),
-            eval_gravy_expr_oracle(&ne_expr, x)
-        );
-        if eval_gravy_expr_oracle(&lt_expr, x) {
-            assert!(eval_gravy_expr_oracle(&le_expr, x));
+        if let Some(c32) = finite_c32
+            && x_norm.total_cmp(&c32).is_eq()
+            && d64 == 0.0
+        {
+            assert!(
+                !lt && le && eq && !ne && !gt && ge,
+                "center c32={c32:?} must satisfy =, <=, >= (and never <, >, !=) when d == 0 ({field:?})"
+            );
         }
     }
 }
 
 #[test]
-fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
+fn test_abs_nearest_f32_duality_sub_ulp_asymmetric_and_domain_clamping() {
+    use crate::dsl::ast::CanonicalFilterField as F;
+
     let min_sub = f64::from(f32::from_bits(1));
     let mid_1 = f64::from(1.0_f32) + 0.5 * (f64::from(1.0_f32.next_up()) - 1.0);
     let mid_5 = f64::from(5.0_f32) + 0.5 * (f64::from(5.0_f32.next_up()) - 5.0);
-    let edge_cs: [f64; 18] = [
-        0.0,
-        min_sub,
-        -min_sub,
-        1e-30,
-        -1e-30,
-        -10.0,
-        0.1,
-        0.3,
-        1.0,
-        2.0,
-        5.0,
-        6.8,
-        80.0,
-        90.0,
-        50000.0,
-        mid_1,
-        mid_5,
-        0.5 * min_sub,
+    let edge_cs: [f64; 22] = [
+        0.0, min_sub, -min_sub, 1e-30, -1e-30, -10.0, -2.0, -1.0, 0.1, 0.3, 0.5, 1.0, 1.5, 1.8,
+        2.0, 5.0, 6.0, 6.1, 6.3, 80.0, mid_1, mid_5,
     ];
 
     for c64 in edge_cs {
@@ -1278,51 +1280,90 @@ fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
         let c32 = c64 as f32;
         let ulp = (f64::from(c32.next_up()) - f64::from(c32)).max(min_sub);
         for d64 in [
+            -1.0,
             0.0,
             0.1 * ulp,
             0.25 * ulp,
             0.5 * ulp,
             0.75 * ulp,
             1.0 * ulp,
+            4e-8,
+            6e-8,
+            1e-7,
+            1e-10,
             0.2,
             0.3,
-            1e-7,
-            10.0 - 0.1 * ulp,
-            10.0 + 0.1 * ulp,
+            10.0,
             1e30,
             f64::from(f32::MAX),
         ] {
-            assert_abs_oracle_for_pair(c64, d64);
+            assert_abs_duality_for_pair(F::Gravy, c64, d64);
+        }
+    }
+
+    // Programmatic overflow and ±f32::MAX boundary pairs
+    for (c64, d64) in [
+        (f64::from(f32::MAX), 0.0),
+        (f64::from(f32::MAX), 1.0),
+        (f64::from(f32::MAX), 1e25),
+        (-f64::from(f32::MAX), 0.0),
+        (-f64::from(f32::MAX), 1e25),
+        (5e38, 3e38),
+        (5e38, 1e38),
+        (5e38, 1e39),
+        (-5e38, 3e38),
+    ] {
+        assert_abs_duality_for_pair(F::Gravy, c64, d64);
+    }
+
+    // Domain-clamped 6-operator duality across all 6 float domains
+    for field in [
+        F::Gravy,      // Unbounded
+        F::Pi,         // NonNegative
+        F::Resolution, // Positive
+        F::Fcr,        // UnitFraction
+        F::Plddt,      // Percentage
+        F::BFactor,    // ExperimentalBFactor
+    ] {
+        for (c64, d64) in [
+            (-5.0, 2.0),
+            (0.0, 0.0),
+            (0.0, 0.5),
+            (0.1, 0.2),
+            (0.5, 0.5),
+            (1.0, 4e-8),
+            (1.0, 6e-8),
+            (6.0, 1e-10),
+            (6.3, 1e-10),
+            (100.0, 1e-7),
+            (127.5, 0.5),
+            (200.0, 50.0),
+        ] {
+            assert_abs_duality_for_pair(field, c64, d64);
         }
     }
 }
 
 #[test]
-fn test_wave2_h2_abs_sub_ulp_bug_regressions_and_adjacent_open_emptiness() {
-    let ulp5 = f64::from(5.0_f32.next_up()) - 5.0;
-    let empty_open_abs = crate::dsl::ast::AbsPredicate {
-        field: crate::dsl::ast::CanonicalFilterField::Gravy,
-        window_len: 0,
-        target: 5.0 + 0.5 * ulp5,
-        op: pvault_core::predicates::CompOp::Lt,
-        tol: 0.5 * ulp5,
-    };
-    assert_eq!(
-        crate::dsl::optimizer::abs::lower_abs_predicate(
-            &empty_open_abs,
-            crate::dsl::OptimizerUniverseScope::VaultSeq,
-        ),
-        FilterExpr::Empty
-    );
-
+fn test_wave2_h2_abs_sub_ulp_bug_regressions_and_asymmetric_collapse() {
+    // Symmetric sub-ULP collapse (`6.0 ± 1e-10`, `5.0 ± 1e-7`):
+    // `<` and `<=` preserve center `c32`, `=` is Empty, `!=` is All, `>` and `>=` exclude `c32`.
     let cys_lt = optimize_filter_expr(&FilterExpr::parse("ABS(cys - 5) < 0.0000001").unwrap()).expr;
     assert_eq!(
         cys_lt,
         optimize_filter_expr(&FilterExpr::parse("cys = 5").unwrap()).expr
     );
     assert_eq!(
+        optimize_filter_expr(&FilterExpr::parse("ABS(cys - 5) <= 0.0000001").unwrap()).expr,
+        optimize_filter_expr(&FilterExpr::parse("cys = 5").unwrap()).expr
+    );
+    assert_eq!(
         optimize_filter_expr(&FilterExpr::parse("ABS(cys - 5) = 0.0000001").unwrap()).expr,
         FilterExpr::Empty
+    );
+    assert_eq!(
+        optimize_filter_expr(&FilterExpr::parse("ABS(cys - 5) != 0.0000001").unwrap()).expr,
+        FilterExpr::All
     );
     let cys_ge_and_eq =
         optimize_filter_expr(&FilterExpr::parse("ABS(cys - 5) >= 0.0000001 AND cys = 5").unwrap())
@@ -1341,10 +1382,68 @@ fn test_wave2_h2_abs_sub_ulp_bug_regressions_and_adjacent_open_emptiness() {
         }),
         "ABS(cys - 5) >= 0.0000001 must NOT match cys = 5: {arms:?}"
     );
+
+    // `6.0 ± 1e-10` symmetric sub-ULP collapse on `pi`
+    assert_eq!(
+        optimize_filter_expr(&FilterExpr::parse("ABS(pi - 6.0) < 1e-10").unwrap()).expr,
+        optimize_filter_expr(&FilterExpr::parse("pi = 6.0").unwrap()).expr
+    );
+    assert_eq!(
+        optimize_filter_expr(&FilterExpr::parse("ABS(pi - 6.0) = 1e-10").unwrap()).expr,
+        FilterExpr::Empty
+    );
+    assert_eq!(
+        optimize_filter_expr(&FilterExpr::parse("ABS(pi - 6.0) != 1e-10").unwrap()).expr,
+        FilterExpr::All
+    );
+}
+
+#[test]
+fn test_abs_asymmetric_power_of_two_ulp_collapse_and_nearest_plddt_endpoints() {
+    // Asymmetric power-of-2 ULP collapse (`2.0 ± 1e-7`, `1.0 ± 4e-8`, `-1.0 ± 4e-8`):
+    // `2.0 - 1e-7 -> 2.0.next_down()`, `2.0 + 1e-7 -> 2.0` (`RightOnly`).
+    // Half-open `(2.0.next_down()..2.0]` folds cleanly to `resolution = 2.0`,
+    // `=` emits only `{2.0.next_down()}`, and `>=` excludes `2.0` while including `2.0.next_down()`.
+    let exact_cfg =
+        crate::dsl::OptimizerConfig::for_vault(false, crate::dsl::ast::FilterFloatPrecision::Exact);
+    let opt_exact = |q: &str| {
+        crate::dsl::optimize_filter_expr_with_config(&FilterExpr::parse(q).unwrap(), exact_cfg).expr
+    };
     assert_eq!(
         optimize_filter_expr(&FilterExpr::parse("ABS(resolution - 2.0) < 0.0000001").unwrap()).expr,
         optimize_filter_expr(&FilterExpr::parse("resolution = 2.0").unwrap()).expr
     );
+    assert_eq!(
+        optimize_filter_expr(&FilterExpr::parse("ABS(resolution - 2.0) = 0.0000001").unwrap()).expr,
+        FilterExpr::Pred(FieldPredicate::Structure3d {
+            metric: Structure3dMetric::Resolution,
+            pred: NumericPredicate::compare(CompOp::Eq, 2.0_f32.next_down()),
+        })
+    );
+    assert_eq!(
+        opt_exact("ABS(gravy - 1.0) < 4e-8"),
+        opt_exact("gravy = 1.0")
+    );
+    assert_eq!(
+        opt_exact("ABS(gravy - 1.0) = 4e-8"),
+        FilterExpr::Pred(FieldPredicate::Biophysics1d {
+            metric: BiophysicsMetric::Gravy,
+            pred: NumericPredicate::compare(CompOp::Eq, 1.0_f32.next_down()),
+        })
+    );
+    assert_eq!(
+        opt_exact("ABS(gravy + 1.0) < 4e-8"),
+        opt_exact("gravy = -1.0")
+    );
+    assert_eq!(
+        opt_exact("ABS(gravy + 1.0) = 4e-8"),
+        FilterExpr::Pred(FieldPredicate::Biophysics1d {
+            metric: BiophysicsMetric::Gravy,
+            pred: NumericPredicate::compare(CompOp::Eq, (-1.0_f32).next_up()),
+        })
+    );
+
+    // Nearest-f32 rounding at pLDDT 80 ± 10: `89.9999999` and `90.0000001` both round to `90.0_f32`.
     let FilterExpr::Pred(FieldPredicate::Structure3d {
         metric: Structure3dMetric::Plddt,
         pred: plddt_le_pred,
@@ -1352,8 +1451,8 @@ fn test_wave2_h2_abs_sub_ulp_bug_regressions_and_adjacent_open_emptiness() {
     else {
         panic!("expected lowered plddt interval for ABS(plddt - 80) <= 9.9999999");
     };
-    assert!(!plddt_le_pred.matches_f32(90.0));
-    assert!(!plddt_le_pred.matches_f32(70.0));
+    assert!(plddt_le_pred.matches_f32(90.0));
+    assert!(plddt_le_pred.matches_f32(70.0));
     assert!(plddt_le_pred.matches_f32(89.0));
 
     let FilterExpr::Pred(FieldPredicate::Structure3d {
@@ -1363,9 +1462,9 @@ fn test_wave2_h2_abs_sub_ulp_bug_regressions_and_adjacent_open_emptiness() {
     else {
         panic!("expected lowered plddt interval for ABS(plddt - 80) < 10.0000001");
     };
-    assert!(plddt_lt_pred.matches_f32(90.0));
-    assert!(plddt_lt_pred.matches_f32(70.0));
-    assert!(!plddt_lt_pred.matches_f32(90.0_f32.next_up()));
+    assert!(!plddt_lt_pred.matches_f32(90.0));
+    assert!(!plddt_lt_pred.matches_f32(70.0));
+    assert!(plddt_lt_pred.matches_f32(89.0));
     assert_eq!(
         optimize_filter_expr(&FilterExpr::parse("ABS(plddt - 80) != 0.0000001").unwrap()).expr,
         FilterExpr::All
@@ -2387,6 +2486,8 @@ fn test_dsl_spot_fixes_non_negative_biophysical_fields_reject_negative_and_plus(
         "mw",
         "aliphatic_index",
         "seq_entropy",
+        "hinge_residues",
+        "hinge_rmsd",
     ];
     for field in non_neg_fields {
         for bad in [
@@ -2414,5 +2515,26 @@ fn test_dsl_spot_fixes_non_negative_biophysical_fields_reject_negative_and_plus(
             FilterExpr::parse(&good)
                 .unwrap_or_else(|e| panic!("`{good}` should parse cleanly: {e}"));
         }
+    }
+
+    // Verify rich field-specific parser error messages driven by `FloatDomainSpec` (`INV-SPOT-1`)
+    for (bad, expected_substr) in [
+        ("plddt = 101.0", "0.0..=100.0"),
+        ("cys_pct = -0.1", "0.0..=100.0"),
+        ("conserved_pct = 120.0", "0.0..=100.0"),
+        ("b_factor = 0.4", "0.5..=127.5 Å²"),
+        ("max_b_factor = 128.0", "0.5..=127.5 Å²"),
+        ("fcr = 1.5", "0.0..=1.0"),
+        ("fcr = -0.1", "0.0..=1.0"),
+        ("resolution = 0.0", "> 0.0"),
+        ("resolution = -1.0", "> 0.0"),
+    ] {
+        let err = FilterExpr::parse(bad)
+            .expect_err(&format!("`{bad}` must be rejected"))
+            .to_string();
+        assert!(
+            err.contains(expected_substr),
+            "expected `{expected_substr}` in error for `{bad}`, got: {err}"
+        );
     }
 }

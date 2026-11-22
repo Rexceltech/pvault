@@ -16,7 +16,7 @@ pub use ast::{
     FieldCapabilities, FieldPredicate, FilterBiophysicsMode, FilterClusterSortOrder,
     FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision, FilterHistogramPolicy,
     FilterPageRequest, FilterRecordProjection, FilterSortChain, FilterSortOrder,
-    FilteredClusterRecordDto, FilteredSeqRecordDto, FloatPrecisionPolicy,
+    FilteredClusterRecordDto, FilteredSeqRecordDto, FloatDomainSpec, FloatPrecisionPolicy,
     MAX_3D_CONSTELLATION_CANDIDATES, MAX_ARCH_STEPS, MAX_CONSTELLATION_CONSTRAINTS,
     MAX_EXACT_DELTA_CANDIDATES, MAX_EXACT_SCAN_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
     MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS, MAX_SORT_WINDOW, MAX_WHERE_LEN,

@@ -1102,6 +1102,115 @@ fn test_67_field_capabilities_cross_subsystem_totality() {
 }
 
 #[test]
+fn test_float_domain_spot_67_field_counts_and_abs_explain_roundtrip_totality() {
+    use crate::dsl::ast::{CanonicalFilterField as F, FilterFloatPrecision, FloatDomainSpec as D};
+    use crate::dsl::optimizer::{
+        OptimizerConfig, OptimizerUniverseScope, optimize_filter_expr_with_config,
+    };
+
+    let mut counts = [0usize; 7];
+    let mut abs_float_fields = Vec::new();
+    let mut abs_int_fields = Vec::new();
+
+    for &field in F::ALL {
+        let dom = field.capabilities().float_domain;
+        let idx = match dom {
+            D::NotFloat => 0,
+            D::Unbounded => 1,
+            D::NonNegative => 2,
+            D::Positive => 3,
+            D::UnitFraction => 4,
+            D::Percentage => 5,
+            D::ExperimentalBFactor => 6,
+        };
+        counts[idx] += 1;
+        if dom.is_float_domain() {
+            assert!(
+                field.supports_abs(),
+                "every float-domain field must support ABS: {field:?}"
+            );
+            abs_float_fields.push(field);
+        } else if field.supports_abs() {
+            abs_int_fields.push(field);
+        }
+    }
+
+    assert_eq!(counts, [37, 7, 10, 1, 1, 9, 2]);
+    assert_eq!(abs_float_fields.len(), 30);
+    assert_eq!(abs_int_fields.len(), 11);
+
+    let ops = ["<=", "<", ">=", ">", "=", "!="];
+    let scopes = [
+        OptimizerConfig::vault_default(),
+        OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized),
+        OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized)
+            .with_scope(OptimizerUniverseScope::ChainScope),
+        OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized)
+            .with_scope(OptimizerUniverseScope::ProteinScope),
+    ];
+
+    for field in abs_float_fields {
+        let subject = if matches!(
+            field,
+            F::NTermGravy | F::CTermGravy | F::NTermCharge | F::CTermCharge
+        ) {
+            format!("{}(15)", field.as_str())
+        } else {
+            field.as_str().to_owned()
+        };
+        for op in ops {
+            for (c, d) in [
+                ("-5.0", "2.0"),
+                ("0.0", "0.0"),
+                ("0.1", "0.2"),
+                ("0.5", "0.5"),
+                ("1.0", "4e-8"),
+                ("1.5", "0.3"),
+                ("6.0", "1e-10"),
+                ("6.1", "0.2"),
+                ("95.0", "10.0"),
+                ("127.5", "5.0"),
+                ("200.0", "50.0"),
+                ("1.0", "1e30"),
+            ] {
+                let q = format!("ABS({subject} - {c}) {op} {d}");
+                let parsed =
+                    FilterExpr::parse(&q).unwrap_or_else(|e| panic!("failed to parse `{q}`: {e}"));
+                for cfg in scopes {
+                    let opt = optimize_filter_expr_with_config(&parsed, cfg);
+                    assert!(
+                        !contains_residual_abs(&opt.expr),
+                        "residual ABS for `{q}` under {:?}",
+                        cfg.scope
+                    );
+                    let formatted = format_filter_expr(&opt.expr);
+                    let reparsed = FilterExpr::parse(&formatted).unwrap_or_else(|e| {
+                        panic!(
+                            "EXPLAIN round-trip re-parse failed for `{q}` ({:?}): `{formatted}` -> {e}",
+                            cfg.scope
+                        )
+                    });
+                    let opt2 = optimize_filter_expr_with_config(&reparsed, cfg);
+                    let formatted2 = format_filter_expr(&opt2.expr);
+                    let reparsed2 = FilterExpr::parse(&formatted2).unwrap_or_else(|e| {
+                        panic!(
+                            "2nd-pass EXPLAIN re-parse failed for `{q}` ({:?}): `{formatted2}` -> {e}",
+                            cfg.scope
+                        )
+                    });
+                    assert_eq!(
+                        optimize_filter_expr_with_config(&reparsed2, cfg).expr,
+                        opt2.expr,
+                        "re-parsed EXPLAIN must stabilize for `{q}` ({:?})",
+                        cfg.scope
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_dsl_spot_fixes_abs_8_non_negative_biophys_roundtrip_and_equiv() -> anyhow::Result<()> {
     use crate::dsl::{
         FilterFloatPrecision, OptimizerConfig, OptimizerUniverseScope,

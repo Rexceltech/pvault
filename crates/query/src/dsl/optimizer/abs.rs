@@ -1,9 +1,11 @@
 //! Context-Aware `ABS(<field> - <target>) <op> <tol>` Lowering (`pvault_query::dsl::optimizer::abs`).
 //!
-//! Moves all Knuth `TwoSum` single-rounding, physical/parser domain clamping, and scope-exact
-//! tautology lowering (`VaultSeq` | `P3dChain` | `ChainScope` | `ProteinScope`) into the algebraic
-//! optimizer driven by [`FieldCapabilities::p3d_presence`] (`INV-DSL-F32-EXACT-ORDER-4`,
-//! `INV-DSL-POSITIVE-ATOMIC-1`, `INV-P3D-HINGE-NULL-PARITY-7`, `INV-P3D-PROTEIN-AUTHORITY-6`).
+//! Moves all nearest-`f32` single-rounding (and integer Knuth `TwoSum`), `FloatDomainSpec` physical
+//! & parser domain clamping (`INV-SPOT-1`), and scope-exact tautology lowering
+//! (`VaultSeq` | `P3dChain` | `ChainScope` | `ProteinScope`) into the algebraic optimizer driven
+//! by [`FieldCapabilities::float_domain`] and [`FieldCapabilities::p3d_presence`]
+//! (`INV-DSL-F32-EXACT-ORDER-4`, `INV-DSL-POSITIVE-ATOMIC-1`, `INV-P3D-HINGE-NULL-PARITY-7`,
+//! `INV-P3D-PROTEIN-AUTHORITY-6`).
 
 use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
 use pvault_core::types::Percentage;
@@ -11,16 +13,10 @@ use pvault_core::types::Percentage;
 use super::OptimizerUniverseScope;
 use crate::dsl::ast::{
     AbsPredicate, BoolPredicate, BoundKind, CanonicalFilterField, CompOp, ConformationFilter,
-    FieldPredicate, FilterExpr, NumericPredicate, P3dPresenceKind, Polarized,
+    FieldPredicate, FilterExpr, FloatDomainSpec, NumericPredicate, P3dPresenceKind, Polarized,
     PositiveNumericPredicate, PredicatePolarity, RangeBound, Structure3dMetric,
     TerminalWindowPredicate,
 };
-
-#[derive(Copy, Clone, Debug, PartialEq)]
-struct AbsFloatDomain {
-    lo: Option<RangeBound<f32>>,
-    hi: Option<RangeBound<f32>>,
-}
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -30,174 +26,54 @@ enum OuterArmVerdict {
     Tautology = 2,
 }
 
-impl AbsFloatDomain {
-    const UNBOUNDED: Self = Self { lo: None, hi: None };
-
-    #[inline]
-    const fn closed(lo: f32, hi: f32) -> Self {
-        Self {
-            lo: Some(RangeBound::included(lo)),
-            hi: Some(RangeBound::included(hi)),
-        }
+/// Classifies an outer left comparison (`x < lo` if `strict`, else `x <= lo`) against both
+/// [`FloatDomainSpec`] bounds and finite `f32` extrema (`INV-SPOT-1`).
+#[inline]
+fn classify_left_arm(domain: FloatDomainSpec, lo: f32, strict: bool) -> OuterArmVerdict {
+    if strict && lo.total_cmp(&-f32::MAX).is_eq() {
+        return OuterArmVerdict::Empty;
     }
-
-    #[inline]
-    const fn closed_lo(lo: f32) -> Self {
-        Self {
-            lo: Some(RangeBound::included(lo)),
-            hi: None,
-        }
+    if let Some(dlo) = domain.lower_bound()
+        && (lo < dlo.value
+            || (lo.total_cmp(&dlo.value).is_eq() && (strict || dlo.kind == BoundKind::Excluded)))
+    {
+        return OuterArmVerdict::Empty;
     }
-
-    #[inline]
-    const fn open_lo(lo: f32) -> Self {
-        Self {
-            lo: Some(RangeBound::excluded(lo)),
-            hi: None,
-        }
+    if !strict && lo.total_cmp(&f32::MAX).is_eq() {
+        return OuterArmVerdict::Tautology;
     }
-
-    #[inline]
-    fn contains(self, v: f32) -> bool {
-        let lo_ok = match self.lo {
-            None => true,
-            Some(RangeBound {
-                value,
-                kind: BoundKind::Included,
-            }) => v >= value,
-            Some(RangeBound {
-                value,
-                kind: BoundKind::Excluded,
-            }) => v > value,
-        };
-        let hi_ok = match self.hi {
-            None => true,
-            Some(RangeBound {
-                value,
-                kind: BoundKind::Included,
-            }) => v <= value,
-            Some(RangeBound {
-                value,
-                kind: BoundKind::Excluded,
-            }) => v < value,
-        };
-        lo_ok && hi_ok
+    if let Some(dhi) = domain.upper_bound()
+        && (lo > dhi.value
+            || (lo.total_cmp(&dhi.value).is_eq() && (!strict || dhi.kind == BoundKind::Excluded)))
+    {
+        return OuterArmVerdict::Tautology;
     }
-
-    #[inline]
-    fn intersect_lo(self, bound: RangeBound<f32>) -> RangeBound<f32> {
-        let Some(dlo) = self.lo else {
-            return bound;
-        };
-        if bound.value < dlo.value {
-            dlo
-        } else if bound.value.total_cmp(&dlo.value).is_eq() {
-            let kind = if bound.kind == BoundKind::Excluded || dlo.kind == BoundKind::Excluded {
-                BoundKind::Excluded
-            } else {
-                BoundKind::Included
-            };
-            RangeBound {
-                value: dlo.value,
-                kind,
-            }
-        } else {
-            bound
-        }
-    }
-
-    #[inline]
-    fn intersect_hi(self, bound: RangeBound<f32>) -> RangeBound<f32> {
-        let Some(dhi) = self.hi else {
-            return bound;
-        };
-        if bound.value > dhi.value {
-            dhi
-        } else if bound.value.total_cmp(&dhi.value).is_eq() {
-            let kind = if bound.kind == BoundKind::Excluded || dhi.kind == BoundKind::Excluded {
-                BoundKind::Excluded
-            } else {
-                BoundKind::Included
-            };
-            RangeBound {
-                value: dhi.value,
-                kind,
-            }
-        } else {
-            bound
-        }
-    }
-
-    /// Classifies an outer left comparison (`x < lo` if `strict`, else `x <= lo`) against both
-    /// domain bounds (`INV-SPOT-1`).
-    #[inline]
-    fn classify_left_arm(self, lo: f32, strict: bool) -> OuterArmVerdict {
-        if let Some(dlo) = self.lo
-            && (lo < dlo.value
-                || (lo.total_cmp(&dlo.value).is_eq()
-                    && (strict || dlo.kind == BoundKind::Excluded)))
-        {
-            return OuterArmVerdict::Empty;
-        }
-        if let Some(dhi) = self.hi
-            && (lo > dhi.value
-                || (lo.total_cmp(&dhi.value).is_eq()
-                    && (!strict || dhi.kind == BoundKind::Excluded)))
-        {
-            return OuterArmVerdict::Tautology;
-        }
-        OuterArmVerdict::Bounded
-    }
-
-    /// Classifies an outer right comparison (`x > hi` if `strict`, else `x >= hi`) against both
-    /// domain bounds (`INV-SPOT-1`).
-    #[inline]
-    fn classify_right_arm(self, hi: f32, strict: bool) -> OuterArmVerdict {
-        if let Some(dhi) = self.hi
-            && (hi > dhi.value
-                || (hi.total_cmp(&dhi.value).is_eq()
-                    && (strict || dhi.kind == BoundKind::Excluded)))
-        {
-            return OuterArmVerdict::Empty;
-        }
-        if let Some(dlo) = self.lo
-            && (hi < dlo.value
-                || (hi.total_cmp(&dlo.value).is_eq()
-                    && (!strict || dlo.kind == BoundKind::Excluded)))
-        {
-            return OuterArmVerdict::Tautology;
-        }
-        OuterArmVerdict::Bounded
-    }
+    OuterArmVerdict::Bounded
 }
 
-const fn abs_float_domain(field: CanonicalFilterField) -> AbsFloatDomain {
-    use CanonicalFilterField as F;
-    match field {
-        F::Plddt
-        | F::MinPlddt
-        | F::HelixPct
-        | F::SheetPct
-        | F::CoilPct
-        | F::CysPct
-        | F::AromaticPct
-        | F::ProPct
-        | F::ConservedPct => AbsFloatDomain::closed(0.0, 100.0),
-        F::Fcr => AbsFloatDomain::closed(0.0, 1.0),
-        F::BFactor | F::MaxBFactor => AbsFloatDomain::closed(0.5, 127.5),
-        F::Resolution => AbsFloatDomain::open_lo(0.0),
-        F::HingeResidues
-        | F::HingeRmsd
-        | F::Cys
-        | F::Pro
-        | F::TrpTyr
-        | F::A280
-        | F::Pi
-        | F::Mw
-        | F::AliphaticIndex
-        | F::SeqEntropy => AbsFloatDomain::closed_lo(0.0),
-        _ => AbsFloatDomain::UNBOUNDED,
+/// Classifies an outer right comparison (`x > hi` if `strict`, else `x >= hi`) against both
+/// [`FloatDomainSpec`] bounds and finite `f32` extrema (`INV-SPOT-1`).
+#[inline]
+fn classify_right_arm(domain: FloatDomainSpec, hi: f32, strict: bool) -> OuterArmVerdict {
+    if strict && hi.total_cmp(&f32::MAX).is_eq() {
+        return OuterArmVerdict::Empty;
     }
+    if let Some(dhi) = domain.upper_bound()
+        && (hi > dhi.value
+            || (hi.total_cmp(&dhi.value).is_eq() && (strict || dhi.kind == BoundKind::Excluded)))
+    {
+        return OuterArmVerdict::Empty;
+    }
+    if !strict && hi.total_cmp(&-f32::MAX).is_eq() {
+        return OuterArmVerdict::Tautology;
+    }
+    if let Some(dlo) = domain.lower_bound()
+        && (hi < dlo.value
+            || (hi.total_cmp(&dlo.value).is_eq() && (!strict || dlo.kind == BoundKind::Excluded)))
+    {
+        return OuterArmVerdict::Tautology;
+    }
+    OuterArmVerdict::Bounded
 }
 
 const fn abs_biophysics_1d_spec(field: CanonicalFilterField) -> Option<BiophysicsMetric> {
@@ -375,21 +251,37 @@ fn normalize_zero_f32(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-/// Exact classification of the real sum `a + b` against the finite IEEE-754 `binary32` lattice
-/// (`INV-DSL-F32-EXACT-ORDER-4`).
+/// Single-rounded nearest-`f32` classification of an `f64` endpoint (`INV-DSL-F32-EXACT-ORDER-4`).
 #[derive(Copy, Clone, Debug, PartialEq)]
-enum SumF32 {
+enum NearestF32 {
     NegOverflow,
-    Exact(f32),
-    /// Strictly `f64::from(floor) < a + b < f64::from(ceil)` for adjacent finite `f32` ULPs.
-    Between {
-        floor: f32,
-        ceil: f32,
-    },
+    Finite(f32),
     PosOverflow,
 }
 
-/// Directed endpoint bound produced by rounding a real `SumF32` inward or outward onto `f32`.
+/// Exact sub-ULP / asymmetric-ULP collapse state of `[c - d, c + d]` relative to `c_f32`
+/// (`INV-DSL-F32-EXACT-ORDER-4`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum FloatWindowCollapse {
+    /// Both `lo < c_f` and `hi > c_f`, or `c_f` overflowed finite `f32`.
+    Neither,
+    /// Both `lo == Finite(c32)` and `hi == Finite(c32)` (symmetric sub-half-ULP tolerance).
+    Both(f32),
+    /// Only `lo == Finite(c32)` while `hi > Finite(c32)` (asymmetric ULP boundary).
+    LeftOnly { c32: f32, hi: NearestF32 },
+    /// Only `hi == Finite(c32)` while `lo < Finite(c32)` (asymmetric ULP boundary).
+    RightOnly { lo: NearestF32, c32: f32 },
+}
+
+/// Cohesive nearest-`f32` window for `ABS(x - c) <op> d` (`d > 0.0`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct FloatAbsWindow {
+    lo: NearestF32,
+    hi: NearestF32,
+    collapse: FloatWindowCollapse,
+}
+
+/// Directed endpoint bound produced by mapping a [`NearestF32`] onto `f32`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 enum DirectedBound {
     AlwaysFalse,
@@ -397,103 +289,157 @@ enum DirectedBound {
     Bound(RangeBound<f32>),
 }
 
-/// Compares the exact finite real sum `s + err` against a finite `target`.
+/// Classifies an `f64` value onto the finite IEEE-754 `binary32` lattice using single-rounded
+/// nearest-`f32` conversion (`-0.0 -> +0.0`, `INV-DSL-F32-EXACT-ORDER-4`).
 #[inline]
-fn cmp_two_sum(s: f64, err: f64, target: f64) -> std::cmp::Ordering {
-    match s.partial_cmp(&target) {
-        Some(std::cmp::Ordering::Equal) => {
-            err.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
-        }
-        Some(ord) => ord,
-        None => std::cmp::Ordering::Equal,
-    }
-}
-
-/// Classifies the exact real sum `a + b` via error-free Knuth `TwoSum` against finite `f32` ULPs
-/// (`INV-DSL-F32-EXACT-ORDER-4`).
-#[inline]
-fn classify_sum_f32(a: f64, b: f64) -> SumF32 {
-    let (s, err) = two_sum_f64(a, b);
-    if !s.is_finite() {
-        return if s.is_sign_positive() {
-            SumF32::PosOverflow
+fn classify_nearest_f32(v: f64) -> NearestF32 {
+    if !v.is_finite() {
+        return if v.is_sign_positive() {
+            NearestF32::PosOverflow
         } else {
-            SumF32::NegOverflow
+            NearestF32::NegOverflow
         };
     }
     let max_f64 = f64::from(f32::MAX);
-    if cmp_two_sum(s, err, max_f64) == std::cmp::Ordering::Greater {
-        return SumF32::PosOverflow;
+    if v > max_f64 {
+        return NearestF32::PosOverflow;
     }
-    if cmp_two_sum(s, err, -max_f64) == std::cmp::Ordering::Less {
-        return SumF32::NegOverflow;
+    if v < -max_f64 {
+        return NearestF32::NegOverflow;
     }
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "|s| <= f64::from(f32::MAX) guarantees finite f32 conversion"
+        reason = "|v| <= f64::from(f32::MAX) guarantees finite f32 conversion"
     )]
-    let f = normalize_zero_f32(s as f32);
-    let vf = f64::from(f);
-    match cmp_two_sum(s, err, vf) {
-        std::cmp::Ordering::Equal => SumF32::Exact(f),
-        std::cmp::Ordering::Greater => SumF32::Between {
-            floor: f,
-            ceil: normalize_zero_f32(f.next_up()),
-        },
-        std::cmp::Ordering::Less => SumF32::Between {
-            floor: normalize_zero_f32(f.next_down()),
-            ceil: f,
-        },
-    }
+    NearestF32::Finite(normalize_zero_f32(v as f32))
 }
 
-/// Returns `true` iff the exact real sum `a + b` overflows the finite `f32` range.
+/// Returns `true` iff the `f64` sum `a + b` overflows the finite `f32` range.
 #[inline]
 pub(crate) fn abs_sum_overflows_f32(a: f64, b: f64) -> bool {
     matches!(
-        classify_sum_f32(a, b),
-        SumF32::NegOverflow | SumF32::PosOverflow
+        classify_nearest_f32(a + b),
+        NearestF32::NegOverflow | NearestF32::PosOverflow
     )
 }
 
-/// Directed lower bound on `f32` `x` satisfying `x > sum` (if `strict`) or `x >= sum`.
+/// Directed lower bound on `f32` `x` satisfying `x > bound` (if `strict`) or `x >= bound`.
 #[inline]
-const fn lower_bound_ge_or_gt(sum: SumF32, strict: bool) -> DirectedBound {
-    match sum {
-        SumF32::NegOverflow => DirectedBound::Unbounded,
-        SumF32::PosOverflow => DirectedBound::AlwaysFalse,
-        SumF32::Exact(v) => DirectedBound::Bound(if strict {
+const fn lower_bound_ge_or_gt(bound: NearestF32, strict: bool) -> DirectedBound {
+    match bound {
+        NearestF32::NegOverflow => DirectedBound::Unbounded,
+        NearestF32::PosOverflow => DirectedBound::AlwaysFalse,
+        NearestF32::Finite(v) => DirectedBound::Bound(if strict {
             RangeBound::excluded(v)
         } else {
             RangeBound::included(v)
         }),
-        SumF32::Between { ceil, .. } => DirectedBound::Bound(RangeBound::included(ceil)),
     }
 }
 
-/// Directed upper bound on `f32` `x` satisfying `x < sum` (if `strict`) or `x <= sum`.
+/// Directed upper bound on `f32` `x` satisfying `x < bound` (if `strict`) or `x <= bound`.
 #[inline]
-const fn upper_bound_le_or_lt(sum: SumF32, strict: bool) -> DirectedBound {
-    match sum {
-        SumF32::PosOverflow => DirectedBound::Unbounded,
-        SumF32::NegOverflow => DirectedBound::AlwaysFalse,
-        SumF32::Exact(v) => DirectedBound::Bound(if strict {
+const fn upper_bound_le_or_lt(bound: NearestF32, strict: bool) -> DirectedBound {
+    match bound {
+        NearestF32::PosOverflow => DirectedBound::Unbounded,
+        NearestF32::NegOverflow => DirectedBound::AlwaysFalse,
+        NearestF32::Finite(v) => DirectedBound::Bound(if strict {
             RangeBound::excluded(v)
         } else {
             RangeBound::included(v)
         }),
-        SumF32::Between { floor, .. } => DirectedBound::Bound(RangeBound::included(floor)),
     }
 }
 
-/// Lowers `ABS(<f32_field> - c) <op> d` using exact Knuth `TwoSum` directed `f32` bounds
-/// intersected with the field's physical/parser domain (`INV-DSL-F32-EXACT-ORDER-4`,
-/// `INV-DSL-POSITIVE-ATOMIC-1`).
+impl FloatAbsWindow {
+    #[inline]
+    fn from_positive_tol(c: f64, d: f64) -> Self {
+        let c_f = classify_nearest_f32(c);
+        let lo = classify_nearest_f32(c - d);
+        let hi = classify_nearest_f32(c + d);
+        let collapse = match c_f {
+            NearestF32::Finite(c32) => {
+                let left_same = matches!(lo, NearestF32::Finite(v) if v.total_cmp(&c32).is_eq());
+                let right_same = matches!(hi, NearestF32::Finite(v) if v.total_cmp(&c32).is_eq());
+                match (left_same, right_same) {
+                    (true, true) => FloatWindowCollapse::Both(c32),
+                    (true, false) => FloatWindowCollapse::LeftOnly { c32, hi },
+                    (false, true) => FloatWindowCollapse::RightOnly { lo, c32 },
+                    (false, false) => FloatWindowCollapse::Neither,
+                }
+            }
+            NearestF32::NegOverflow | NearestF32::PosOverflow => FloatWindowCollapse::Neither,
+        };
+        Self { lo, hi, collapse }
+    }
+
+    #[inline]
+    const fn inner_bounds(self, strict: bool) -> (DirectedBound, DirectedBound) {
+        match self.collapse {
+            FloatWindowCollapse::Both(c32) => (
+                DirectedBound::Bound(RangeBound::included(c32)),
+                DirectedBound::Bound(RangeBound::included(c32)),
+            ),
+            FloatWindowCollapse::LeftOnly { c32, hi } => (
+                DirectedBound::Bound(RangeBound::included(c32)),
+                upper_bound_le_or_lt(hi, strict),
+            ),
+            FloatWindowCollapse::RightOnly { lo, c32 } => (
+                lower_bound_ge_or_gt(lo, strict),
+                DirectedBound::Bound(RangeBound::included(c32)),
+            ),
+            FloatWindowCollapse::Neither => (
+                lower_bound_ge_or_gt(self.lo, strict),
+                upper_bound_le_or_lt(self.hi, strict),
+            ),
+        }
+    }
+
+    #[inline]
+    const fn outer_bounds(self, strict: bool) -> (DirectedBound, DirectedBound) {
+        match self.collapse {
+            FloatWindowCollapse::Both(c32) => (
+                DirectedBound::Bound(RangeBound::excluded(c32)),
+                DirectedBound::Bound(RangeBound::excluded(c32)),
+            ),
+            FloatWindowCollapse::LeftOnly { c32, hi } => (
+                DirectedBound::Bound(RangeBound::excluded(c32)),
+                lower_bound_ge_or_gt(hi, strict),
+            ),
+            FloatWindowCollapse::RightOnly { lo, c32 } => (
+                upper_bound_le_or_lt(lo, strict),
+                DirectedBound::Bound(RangeBound::excluded(c32)),
+            ),
+            FloatWindowCollapse::Neither => (
+                upper_bound_le_or_lt(self.lo, strict),
+                lower_bound_ge_or_gt(self.hi, strict),
+            ),
+        }
+    }
+
+    #[inline]
+    fn eq_endpoints(self, domain: FloatDomainSpec) -> (Option<f32>, Option<f32>) {
+        let in_dom = |nf: NearestF32| match nf {
+            NearestF32::Finite(v) if domain.contains(v) => Some(v),
+            _ => None,
+        };
+        match self.collapse {
+            FloatWindowCollapse::Both(_) => (None, None),
+            FloatWindowCollapse::LeftOnly { hi, .. } => (None, in_dom(hi)),
+            FloatWindowCollapse::RightOnly { lo, .. } => (in_dom(lo), None),
+            FloatWindowCollapse::Neither => (in_dom(self.lo), in_dom(self.hi)),
+        }
+    }
+}
+
+/// Lowers `ABS(<f32_field> - c) <op> d` using single-rounded nearest-`f32` endpoints with exact
+/// sub-ULP center preservation, intersected with [`FieldCapabilities::float_domain`]
+/// (`INV-DSL-F32-EXACT-ORDER-4`, `INV-SPOT-1`, `INV-DSL-POSITIVE-ATOMIC-1`).
 fn lower_abs_float_expr<W>(abs: &AbsPredicate, scope: OptimizerUniverseScope, wrap: W) -> FilterExpr
 where
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    let domain = abs_float_domain(abs.field);
+    let domain = abs.field.capabilities().float_domain;
     let taut = || abs_tautology_expr(abs.field, scope);
     let c = abs.target;
     let d = abs.tol;
@@ -504,40 +450,32 @@ where
             CompOp::Ne => FilterExpr::All,
         };
     }
+    if d == 0.0 {
+        return lower_abs_float_zero_tol(c, abs.op, domain, taut, wrap);
+    }
 
-    let (lo_s, hi_s) = if d == 0.0 {
-        if abs.op == CompOp::Lt {
-            return FilterExpr::Empty;
-        }
-        if abs.op == CompOp::Ge {
-            return taut();
-        }
-        let c_s = classify_sum_f32(c, 0.0);
-        (c_s, c_s)
-    } else {
-        (classify_sum_f32(c, -d), classify_sum_f32(c, d))
-    };
-
+    let window = FloatAbsWindow::from_positive_tol(c, d);
     match abs.op {
         CompOp::Le | CompOp::Lt => {
-            lower_abs_float_inner(lo_s, hi_s, abs.op == CompOp::Lt, domain, taut, wrap)
+            let (lo_b, hi_b) = window.inner_bounds(abs.op == CompOp::Lt);
+            lower_abs_float_inner_bounds(lo_b, hi_b, domain, taut, wrap)
         }
         CompOp::Ge | CompOp::Gt => {
-            lower_abs_float_outer(lo_s, hi_s, abs.op == CompOp::Gt, domain, taut, wrap)
+            let (left_b, right_b) = window.outer_bounds(abs.op == CompOp::Gt);
+            lower_abs_float_outer_bounds(left_b, right_b, domain, taut, wrap)
         }
-        CompOp::Eq => lower_abs_float_eq(lo_s, hi_s, domain, wrap),
-        CompOp::Ne => match lower_abs_float_eq(lo_s, hi_s, domain, wrap) {
+        CompOp::Eq => lower_abs_float_eq(window, domain, wrap),
+        CompOp::Ne => match lower_abs_float_eq(window, domain, wrap) {
             FilterExpr::Empty => FilterExpr::All,
             eq_expr => FilterExpr::Not(Box::new(eq_expr)),
         },
     }
 }
 
-fn lower_abs_float_inner<Taut, W>(
-    lo_s: SumF32,
-    hi_s: SumF32,
-    strict: bool,
-    domain: AbsFloatDomain,
+fn lower_abs_float_zero_tol<Taut, W>(
+    c: f64,
+    op: CompOp,
+    domain: FloatDomainSpec,
     taut: Taut,
     wrap: W,
 ) -> FilterExpr
@@ -545,24 +483,82 @@ where
     Taut: FnOnce() -> FilterExpr,
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    let eff_lo = match lower_bound_ge_or_gt(lo_s, strict) {
+    let c_f = classify_nearest_f32(c);
+    match op {
+        CompOp::Lt => FilterExpr::Empty,
+        CompOp::Ge => taut(),
+        CompOp::Le | CompOp::Eq => match c_f {
+            NearestF32::Finite(c32) if domain.contains(c32) => {
+                FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, c32)))
+            }
+            _ => FilterExpr::Empty,
+        },
+        CompOp::Ne => match c_f {
+            NearestF32::Finite(c32) if domain.contains(c32) => FilterExpr::Not(Box::new(
+                FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, c32))),
+            )),
+            _ => FilterExpr::All,
+        },
+        CompOp::Gt => match c_f {
+            NearestF32::Finite(c32) => lower_abs_float_outer_bounds(
+                DirectedBound::Bound(RangeBound::excluded(c32)),
+                DirectedBound::Bound(RangeBound::excluded(c32)),
+                domain,
+                taut,
+                wrap,
+            ),
+            NearestF32::NegOverflow | NearestF32::PosOverflow => taut(),
+        },
+    }
+}
+
+fn lower_abs_float_inner_bounds<Taut, W>(
+    lo_b: DirectedBound,
+    hi_b: DirectedBound,
+    domain: FloatDomainSpec,
+    taut: Taut,
+    wrap: W,
+) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    let dlo = domain.lower_bound();
+    let dhi = domain.upper_bound();
+    let mut eff_lo = match lo_b {
         DirectedBound::AlwaysFalse => return FilterExpr::Empty,
-        DirectedBound::Unbounded => domain.lo,
+        DirectedBound::Unbounded => dlo,
         DirectedBound::Bound(b) => Some(domain.intersect_lo(b)),
     };
-    let eff_hi = match upper_bound_le_or_lt(hi_s, strict) {
+    let mut eff_hi = match hi_b {
         DirectedBound::AlwaysFalse => return FilterExpr::Empty,
-        DirectedBound::Unbounded => domain.hi,
+        DirectedBound::Unbounded => dhi,
         DirectedBound::Bound(b) => Some(domain.intersect_hi(b)),
     };
 
-    if eff_lo == domain.lo && eff_hi == domain.hi {
+    if dlo.is_none()
+        && eff_lo
+            .is_some_and(|b| b.kind == BoundKind::Included && b.value.total_cmp(&-f32::MAX).is_eq())
+    {
+        eff_lo = None;
+    }
+    if dhi.is_none()
+        && eff_hi
+            .is_some_and(|b| b.kind == BoundKind::Included && b.value.total_cmp(&f32::MAX).is_eq())
+    {
+        eff_hi = None;
+    }
+
+    if eff_lo == dlo && eff_hi == dhi {
         return taut();
     }
 
     match (eff_lo, eff_hi) {
         (None, None) => taut(),
         (Some(lo), None) => {
+            if lo.kind == BoundKind::Excluded && lo.value.total_cmp(&f32::MAX).is_eq() {
+                return FilterExpr::Empty;
+            }
             let op = if lo.kind == BoundKind::Excluded {
                 CompOp::Gt
             } else {
@@ -571,6 +567,9 @@ where
             FilterExpr::Pred(wrap(NumericPredicate::compare(op, lo.value)))
         }
         (None, Some(hi)) => {
+            if hi.kind == BoundKind::Excluded && hi.value.total_cmp(&-f32::MAX).is_eq() {
+                return FilterExpr::Empty;
+            }
             let op = if hi.kind == BoundKind::Excluded {
                 CompOp::Lt
             } else {
@@ -578,48 +577,66 @@ where
             };
             FilterExpr::Pred(wrap(NumericPredicate::compare(op, hi.value)))
         }
-        (Some(lo), Some(hi)) => {
-            let is_empty_open_adjacent = lo.kind == BoundKind::Excluded
-                && hi.kind == BoundKind::Excluded
-                && normalize_zero_f32(lo.value.next_up())
-                    .total_cmp(&hi.value)
-                    .is_eq();
-            if lo.value > hi.value
-                || (lo.value.total_cmp(&hi.value).is_eq()
-                    && (lo.kind == BoundKind::Excluded || hi.kind == BoundKind::Excluded))
-                || is_empty_open_adjacent
-            {
-                return FilterExpr::Empty;
-            }
-            if domain.lo.is_some_and(|dlo| {
-                dlo.kind == BoundKind::Excluded
-                    && lo.value.total_cmp(&dlo.value).is_eq()
-                    && lo.kind == dlo.kind
-            }) {
-                let hi_op = if hi.kind == BoundKind::Excluded {
-                    CompOp::Lt
-                } else {
-                    CompOp::Le
-                };
-                return FilterExpr::Pred(wrap(NumericPredicate::compare(hi_op, hi.value)));
-            }
-            if lo.value.total_cmp(&hi.value).is_eq() {
-                return FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo.value)));
-            }
-            FilterExpr::Pred(wrap(NumericPredicate::interval(
-                lo,
-                hi,
-                PredicatePolarity::Positive,
-            )))
-        }
+        (Some(lo), Some(hi)) => lower_abs_float_bounded_pair(lo, hi, dlo, wrap),
     }
 }
 
-fn lower_abs_float_outer<Taut, W>(
-    lo_s: SumF32,
-    hi_s: SumF32,
-    strict: bool,
-    domain: AbsFloatDomain,
+fn lower_abs_float_bounded_pair<W>(
+    lo: RangeBound<f32>,
+    hi: RangeBound<f32>,
+    dlo: Option<RangeBound<f32>>,
+    wrap: W,
+) -> FilterExpr
+where
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    if lo.value > hi.value
+        || (lo.value.total_cmp(&hi.value).is_eq()
+            && (lo.kind == BoundKind::Excluded || hi.kind == BoundKind::Excluded))
+    {
+        return FilterExpr::Empty;
+    }
+    if lo.value.total_cmp(&hi.value).is_eq() {
+        return FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo.value)));
+    }
+    if normalize_zero_f32(lo.value.next_up())
+        .total_cmp(&hi.value)
+        .is_eq()
+    {
+        match (lo.kind, hi.kind) {
+            (BoundKind::Excluded, BoundKind::Excluded) => return FilterExpr::Empty,
+            (BoundKind::Excluded, BoundKind::Included) => {
+                return FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, hi.value)));
+            }
+            (BoundKind::Included, BoundKind::Excluded) => {
+                return FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo.value)));
+            }
+            (BoundKind::Included, BoundKind::Included) => {}
+        }
+    }
+    if dlo.is_some_and(|dom_lo| {
+        dom_lo.kind == BoundKind::Excluded
+            && lo.value.total_cmp(&dom_lo.value).is_eq()
+            && lo.kind == dom_lo.kind
+    }) {
+        let hi_op = if hi.kind == BoundKind::Excluded {
+            CompOp::Lt
+        } else {
+            CompOp::Le
+        };
+        return FilterExpr::Pred(wrap(NumericPredicate::compare(hi_op, hi.value)));
+    }
+    FilterExpr::Pred(wrap(NumericPredicate::interval(
+        lo,
+        hi,
+        PredicatePolarity::Positive,
+    )))
+}
+
+fn lower_abs_float_outer_bounds<Taut, W>(
+    left_dir: DirectedBound,
+    right_dir: DirectedBound,
+    domain: FloatDomainSpec,
     taut: Taut,
     wrap: W,
 ) -> FilterExpr
@@ -627,19 +644,19 @@ where
     Taut: FnOnce() -> FilterExpr,
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    let (left_v, left_b) = match upper_bound_le_or_lt(lo_s, strict) {
+    let (left_v, left_b) = match left_dir {
         DirectedBound::AlwaysFalse => (OuterArmVerdict::Empty, None),
         DirectedBound::Unbounded => (OuterArmVerdict::Tautology, None),
         DirectedBound::Bound(b) => (
-            domain.classify_left_arm(b.value, b.kind == BoundKind::Excluded),
+            classify_left_arm(domain, b.value, b.kind == BoundKind::Excluded),
             Some(b),
         ),
     };
-    let (right_v, right_b) = match lower_bound_ge_or_gt(hi_s, strict) {
+    let (right_v, right_b) = match right_dir {
         DirectedBound::AlwaysFalse => (OuterArmVerdict::Empty, None),
         DirectedBound::Unbounded => (OuterArmVerdict::Tautology, None),
         DirectedBound::Bound(b) => (
-            domain.classify_right_arm(b.value, b.kind == BoundKind::Excluded),
+            classify_right_arm(domain, b.value, b.kind == BoundKind::Excluded),
             Some(b),
         ),
     };
@@ -695,19 +712,11 @@ where
     }
 }
 
-fn lower_abs_float_eq<W>(lo_s: SumF32, hi_s: SumF32, domain: AbsFloatDomain, wrap: W) -> FilterExpr
+fn lower_abs_float_eq<W>(window: FloatAbsWindow, domain: FloatDomainSpec, wrap: W) -> FilterExpr
 where
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    let lo_opt = match lo_s {
-        SumF32::Exact(v) if domain.contains(v) => Some(v),
-        _ => None,
-    };
-    let hi_opt = match hi_s {
-        SumF32::Exact(v) if domain.contains(v) => Some(v),
-        _ => None,
-    };
-    match (lo_opt, hi_opt) {
+    match window.eq_endpoints(domain) {
         (None, None) => FilterExpr::Empty,
         (Some(v), None) | (None, Some(v)) => {
             FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, v)))

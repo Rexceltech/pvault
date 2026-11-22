@@ -16,9 +16,8 @@ pub use query_stmt::{
 
 use lexer::{SpannedToken, Token, tokenize};
 use predicates::{
-    parse_cluster_id, parse_conformations_f32, parse_f32, parse_non_negative_f32, parse_pct_f32,
-    parse_pe_u8, parse_percentage, parse_positive_f32, parse_seq_id, parse_tax_id, parse_u8,
-    parse_u16, parse_u32, parse_unit_fraction_f32, parse_unsigned_non_negative_f32,
+    parse_cluster_id, parse_conformations_f32, parse_field_f32, parse_pe_u8, parse_percentage,
+    parse_seq_id, parse_tax_id, parse_u8, parse_u16, parse_u32,
 };
 use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
 
@@ -380,36 +379,26 @@ impl<'a> Parser<'a> {
         use BiophysicsMetric as Bm;
         use CanonicalFilterField as F;
 
-        match field {
-            F::Pi => {
-                self.parse_bio_with(raw, Bm::IsoelectricPoint, parse_unsigned_non_negative_f32)
-            }
-            F::Charge => self.parse_bio_with(raw, Bm::NetChargePh74, parse_f32),
-            F::Gravy => self.parse_bio_with(raw, Bm::Gravy, parse_f32),
-            F::Cys => self.parse_bio_with(raw, Bm::CysCount, parse_unsigned_non_negative_f32),
-            F::CysPct => self.parse_bio_with(raw, Bm::CysPct, parse_pct_f32),
-            F::AromaticPct => self.parse_bio_with(raw, Bm::AromaticPct, parse_pct_f32),
-            F::TrpTyr => self.parse_bio_with(raw, Bm::TrpTyrCount, parse_unsigned_non_negative_f32),
-            F::SeqEntropy => {
-                self.parse_bio_with(raw, Bm::ShannonEntropyBits, parse_unsigned_non_negative_f32)
-            }
-            F::Mw => {
-                self.parse_bio_with(raw, Bm::MolecularWeightDa, parse_unsigned_non_negative_f32)
-            }
-            F::AliphaticIndex => {
-                self.parse_bio_with(raw, Bm::AliphaticIndex, parse_unsigned_non_negative_f32)
-            }
-            F::Pro => self.parse_bio_with(raw, Bm::ProCount, parse_unsigned_non_negative_f32),
-            F::ProPct => self.parse_bio_with(raw, Bm::ProPct, parse_pct_f32),
-            F::A280 => {
-                self.parse_bio_with(raw, Bm::Uv280Extinction, parse_unsigned_non_negative_f32)
-            }
-            F::Fcr => {
-                self.parse_bio_with(raw, Bm::FractionChargedResidues, parse_unit_fraction_f32)
-            }
-            F::MaxHydro19 => self.parse_bio_with(raw, Bm::MaxHydropathyWindow19, parse_f32),
+        let metric = match field {
+            F::Pi => Bm::IsoelectricPoint,
+            F::Charge => Bm::NetChargePh74,
+            F::Gravy => Bm::Gravy,
+            F::Cys => Bm::CysCount,
+            F::CysPct => Bm::CysPct,
+            F::AromaticPct => Bm::AromaticPct,
+            F::TrpTyr => Bm::TrpTyrCount,
+            F::SeqEntropy => Bm::ShannonEntropyBits,
+            F::Mw => Bm::MolecularWeightDa,
+            F::AliphaticIndex => Bm::AliphaticIndex,
+            F::Pro => Bm::ProCount,
+            F::ProPct => Bm::ProPct,
+            F::A280 => Bm::Uv280Extinction,
+            F::Fcr => Bm::FractionChargedResidues,
+            F::MaxHydro19 => Bm::MaxHydropathyWindow19,
             _ => unreachable!("parse_biophysics_1d_field called on non-1D-biophysics field"),
-        }
+        };
+        let pred = self.parse_float_predicate(field, raw)?;
+        Ok(FieldPredicate::Biophysics1d { metric, pred })
     }
 
     fn parse_field_expr(
@@ -454,7 +443,9 @@ impl<'a> Parser<'a> {
             F::Arch => return self.parse_domain_arch_expr(raw),
             F::ClusterSize => self.parse_num(raw, parse_u32, FieldPredicate::ClusterSize)?,
             F::CentroidLen => self.parse_num(raw, parse_u16, FieldPredicate::CentroidLen)?,
-            F::ConservedPct => self.parse_num(raw, parse_pct_f32, FieldPredicate::ConservedPct)?,
+            F::ConservedPct => {
+                FieldPredicate::ConservedPct(self.parse_float_predicate(field, raw)?)
+            }
             F::Len => self.parse_num(raw, parse_u16, FieldPredicate::SeqLen)?,
             F::PctId => self.parse_num(raw, parse_percentage, FieldPredicate::PctId)?,
             F::Cov => self.parse_num(raw, parse_percentage, FieldPredicate::Cov)?,
@@ -481,27 +472,25 @@ impl<'a> Parser<'a> {
             F::HasIntactNTerm => self.parse_bool(raw, FieldPredicate::HasIntactNTerm)?,
             F::HasIntactCTerm => self.parse_bool(raw, FieldPredicate::HasIntactCTerm)?,
             F::Motif => self.parse_motif_predicate(raw, false)?,
-            F::NTermGravy => self.parse_term(raw, Tk::NTerm, Tmk::Gravy)?,
-            F::CTermGravy => self.parse_term(raw, Tk::CTerm, Tmk::Gravy)?,
-            F::NTermCharge => self.parse_term(raw, Tk::NTerm, Tmk::NetChargePh74)?,
-            F::CTermCharge => self.parse_term(raw, Tk::CTerm, Tmk::NetChargePh74)?,
-            F::Plddt => self.parse_s3d(raw, Sm::Plddt, parse_pct_f32)?,
-            F::MinPlddt => self.parse_s3d(raw, Sm::MinPlddt, parse_pct_f32)?,
-            F::BFactor => self.parse_s3d(raw, Sm::BFactor, predicates::parse_bfactor_f32)?,
-            F::MaxBFactor => self.parse_s3d(raw, Sm::MaxBFactor, predicates::parse_bfactor_f32)?,
-            F::Resolution => self.parse_s3d(raw, Sm::Resolution, parse_positive_f32)?,
+            F::NTermGravy => self.parse_term(field, raw, Tk::NTerm, Tmk::Gravy)?,
+            F::CTermGravy => self.parse_term(field, raw, Tk::CTerm, Tmk::Gravy)?,
+            F::NTermCharge => self.parse_term(field, raw, Tk::NTerm, Tmk::NetChargePh74)?,
+            F::CTermCharge => self.parse_term(field, raw, Tk::CTerm, Tmk::NetChargePh74)?,
+            F::Plddt => self.parse_s3d_float(field, raw, Sm::Plddt)?,
+            F::MinPlddt => self.parse_s3d_float(field, raw, Sm::MinPlddt)?,
+            F::BFactor => self.parse_s3d_float(field, raw, Sm::BFactor)?,
+            F::MaxBFactor => self.parse_s3d_float(field, raw, Sm::MaxBFactor)?,
+            F::Resolution => self.parse_s3d_float(field, raw, Sm::Resolution)?,
             F::Source => self.parse_structure_source_predicate(raw)?,
             F::License => self.parse_structure_license_predicate(raw)?,
             F::Cofactor => self.parse_structure_cofactor_predicate(raw)?,
             F::Conformations => self.parse_s3d(raw, Sm::Conformations, parse_conformations_f32)?,
-            F::HelixPct => self.parse_s3d(raw, Sm::HelixPct, parse_pct_f32)?,
-            F::SheetPct => self.parse_s3d(raw, Sm::SheetPct, parse_pct_f32)?,
-            F::CoilPct => self.parse_s3d(raw, Sm::CoilPct, parse_pct_f32)?,
+            F::HelixPct => self.parse_s3d_float(field, raw, Sm::HelixPct)?,
+            F::SheetPct => self.parse_s3d_float(field, raw, Sm::SheetPct)?,
+            F::CoilPct => self.parse_s3d_float(field, raw, Sm::CoilPct)?,
             F::Motif3di => self.parse_motif_predicate(raw, true)?,
-            F::HingeResidues => {
-                self.parse_s3d(raw, Sm::HingeResidues, parse_unsigned_non_negative_f32)?
-            }
-            F::HingeRmsd => self.parse_s3d(raw, Sm::HingeRmsd, parse_non_negative_f32)?,
+            F::HingeResidues => self.parse_s3d_float(field, raw, Sm::HingeResidues)?,
+            F::HingeRmsd => self.parse_s3d_float(field, raw, Sm::HingeRmsd)?,
             F::Triad => self.parse_constellation_predicate(raw)?,
         };
         Ok(FilterExpr::Pred(pred))
@@ -562,26 +551,33 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_bio_with<P>(
+    fn parse_float_predicate(
         &mut self,
+        field: CanonicalFilterField,
         field_raw: &'a str,
-        metric: BiophysicsMetric,
-        parser_fn: P,
-    ) -> anyhow::Result<FieldPredicate>
-    where
-        P: Fn(&str, &str, usize) -> anyhow::Result<f32> + Copy,
-    {
-        let pred = self.parse_numeric_predicate(field_raw, parser_fn)?;
-        Ok(FieldPredicate::Biophysics1d { metric, pred })
+    ) -> anyhow::Result<super::ast::NumericPredicate<f32>> {
+        let domain = field.capabilities().float_domain;
+        self.parse_numeric_predicate(field_raw, |f, r, off| parse_field_f32(domain, f, r, off))
     }
 
     fn parse_term(
         &mut self,
+        field: CanonicalFilterField,
         field_raw: &'a str,
         terminus: TerminusKind,
         metric: TerminalMetricKind,
     ) -> anyhow::Result<FieldPredicate> {
-        self.parse_terminal_biophysics_predicate(field_raw, terminus, metric)
+        self.parse_terminal_biophysics_predicate(field, field_raw, terminus, metric)
+    }
+
+    fn parse_s3d_float(
+        &mut self,
+        field: CanonicalFilterField,
+        field_raw: &'a str,
+        metric: Structure3dMetric,
+    ) -> anyhow::Result<FieldPredicate> {
+        let pred = self.parse_float_predicate(field, field_raw)?;
+        Ok(FieldPredicate::Structure3d { metric, pred })
     }
 
     fn parse_s3d<P>(

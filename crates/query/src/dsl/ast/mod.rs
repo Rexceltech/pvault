@@ -32,8 +32,8 @@ pub use expr::{AbsPredicate, FilterExpr, ScopedBitmap};
 pub use fields::{
     ArchPattern, ArchStep, ArchTarget, CanonicalFilterField, ChainAttrResolution,
     DEFAULT_ARCH_MIN_LINKER_GAP, DomainLayerRole, EvalCostTier, ExactLiteral, FieldCapabilities,
-    FieldPredicate, FloatPrecisionPolicy, FusedDescriptionPredicate, MAX_ARCH_STEPS,
-    P3dPresenceKind, PredEvalRoute, StringMatchPredicate, Structure3dMetric,
+    FieldPredicate, FloatDomainSpec, FloatPrecisionPolicy, FusedDescriptionPredicate,
+    MAX_ARCH_STEPS, P3dPresenceKind, PredEvalRoute, StringMatchPredicate, Structure3dMetric,
     TerminalWindowPredicateP3dExt,
 };
 pub use sort::{FilterClusterSortOrder, FilterSortChain, FilterSortOrder, MAX_SORT_CHAIN_KEYS};

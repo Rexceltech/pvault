@@ -14,8 +14,8 @@ use super::Parser;
 use super::lexer::{SpannedToken, Token};
 use crate::dsl::ast::{
     AbsPredicate, ArchPattern, BoolPredicate, BoundKind, CanonicalFilterField, CompOp,
-    ExactLiteral, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity, RangeBound,
-    StringMatchPredicate, TerminalWindowPredicate,
+    ExactLiteral, FieldPredicate, FilterExpr, FloatDomainSpec, NumericPredicate, PredicatePolarity,
+    RangeBound, StringMatchPredicate, TerminalWindowPredicate,
 };
 
 #[inline]
@@ -1504,6 +1504,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_terminal_biophysics_predicate(
         &mut self,
+        field: CanonicalFilterField,
         field_name: &str,
         terminus: TerminusKind,
         metric: TerminalMetricKind,
@@ -1520,7 +1521,9 @@ impl<'a> Parser<'a> {
             DEFAULT_TERMINAL_WINDOW_LEN
         };
 
-        let polarized = self.parse_numeric_predicate(field_name, parse_f32)?;
+        let domain = field.capabilities().float_domain;
+        let polarized = self
+            .parse_numeric_predicate(field_name, |f, r, off| parse_field_f32(domain, f, r, off))?;
         Ok(FieldPredicate::TerminalBiophysics(
             TerminalWindowPredicate::from_polarized(terminus, metric, window_len, polarized),
         ))
@@ -2206,7 +2209,7 @@ pub(super) fn parse_percentage(
     })
 }
 
-pub(super) fn parse_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
+fn parse_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
     let v: f32 = raw.parse::<f32>().map_err(|_| {
         anyhow::anyhow!("Invalid numeric value '{raw}' for field '{field}' at byte offset {offset}")
     })?;
@@ -2230,67 +2233,70 @@ fn parse_f64(field: &str, raw: &str, offset: usize) -> anyhow::Result<f64> {
     Ok(v)
 }
 
-pub(super) fn parse_pct_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
-    let v = parse_f32(field, raw, offset)?;
-    if !(0.0..=100.0).contains(&v) {
-        anyhow::bail!(
-            "Percentage value '{raw}' out of bounds (expected 0.0..=100.0) for field '{field}' at byte offset {offset}"
-        );
-    }
-    Ok(v)
-}
-
-pub(super) fn parse_bfactor_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
-    let v = parse_f32(field, raw, offset)?;
-    if !(0.5..=127.5).contains(&v) {
-        anyhow::bail!(
-            "Experimental B-factor value '{raw}' out of bounds (expected 0.5..=127.5 Å²) for field '{field}' at byte offset {offset}"
-        );
-    }
-    Ok(v)
-}
-
-pub(super) fn parse_positive_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
-    let v = parse_f32(field, raw, offset)?;
-    if v <= 0.0 {
-        anyhow::bail!("Value '{raw}' must be > 0.0 for field '{field}' at byte offset {offset}");
-    }
-    Ok(v)
-}
-
-pub(super) fn parse_non_negative_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
-    let v = parse_f32(field, raw, offset)?;
-    if v < 0.0 {
-        anyhow::bail!("Value '{raw}' must be >= 0.0 for field '{field}' at byte offset {offset}");
-    }
-    Ok(v)
-}
-
-pub(super) fn parse_unit_fraction_f32(
+/// Parses and validates a finite `f32` literal strictly against the canonical
+/// [`FloatDomainSpec`] on [`crate::dsl::ast::FieldCapabilities::float_domain`] (`INV-SPOT-1`).
+pub(super) fn parse_field_f32(
+    domain: FloatDomainSpec,
     field: &str,
     raw: &str,
     offset: usize,
 ) -> anyhow::Result<f32> {
-    let v = parse_f32(field, raw, offset)?;
-    if !(0.0..=1.0).contains(&v) {
-        anyhow::bail!(
-            "Fraction value '{raw}' out of bounds (expected 0.0..=1.0) for field '{field}' at byte offset {offset}"
-        );
+    match domain {
+        FloatDomainSpec::NotFloat => anyhow::bail!(
+            "Internal parser domain error: field '{field}' at byte offset {offset} does not accept floating-point literals"
+        ),
+        FloatDomainSpec::Unbounded => parse_f32(field, raw, offset),
+        FloatDomainSpec::NonNegative => {
+            if raw.starts_with('+') {
+                anyhow::bail!(
+                    "Invalid non-negative value '{raw}' for field '{field}' at byte offset {offset} (leading '+' is not allowed)"
+                );
+            }
+            let v = parse_f32(field, raw, offset)?;
+            if !domain.contains(v) {
+                anyhow::bail!(
+                    "Value '{raw}' must be >= 0.0 for field '{field}' at byte offset {offset}"
+                );
+            }
+            Ok(v)
+        }
+        FloatDomainSpec::Positive => {
+            let v = parse_f32(field, raw, offset)?;
+            if !domain.contains(v) {
+                anyhow::bail!(
+                    "Value '{raw}' must be > 0.0 for field '{field}' at byte offset {offset}"
+                );
+            }
+            Ok(v)
+        }
+        FloatDomainSpec::UnitFraction => {
+            let v = parse_f32(field, raw, offset)?;
+            if !domain.contains(v) {
+                anyhow::bail!(
+                    "Fraction value '{raw}' out of bounds (expected 0.0..=1.0) for field '{field}' at byte offset {offset}"
+                );
+            }
+            Ok(v)
+        }
+        FloatDomainSpec::Percentage => {
+            let v = parse_f32(field, raw, offset)?;
+            if !domain.contains(v) {
+                anyhow::bail!(
+                    "Percentage value '{raw}' out of bounds (expected 0.0..=100.0) for field '{field}' at byte offset {offset}"
+                );
+            }
+            Ok(v)
+        }
+        FloatDomainSpec::ExperimentalBFactor => {
+            let v = parse_f32(field, raw, offset)?;
+            if !domain.contains(v) {
+                anyhow::bail!(
+                    "Experimental B-factor value '{raw}' out of bounds (expected 0.5..=127.5 Å²) for field '{field}' at byte offset {offset}"
+                );
+            }
+            Ok(v)
+        }
     }
-    Ok(v)
-}
-
-pub(super) fn parse_unsigned_non_negative_f32(
-    field: &str,
-    raw: &str,
-    offset: usize,
-) -> anyhow::Result<f32> {
-    if raw.starts_with('+') {
-        anyhow::bail!(
-            "Invalid non-negative value '{raw}' for field '{field}' at byte offset {offset} (leading '+' is not allowed)"
-        );
-    }
-    parse_non_negative_f32(field, raw, offset)
 }
 
 pub(super) fn parse_conformations_f32(

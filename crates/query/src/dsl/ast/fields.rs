@@ -4,8 +4,8 @@ use crate::prosite::PrositePattern;
 use pvault_3d::ConstellationSpec;
 use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
 use pvault_core::predicates::{
-    BoolPredicate, ConformationFilter, NumericPredicate, Polarized, PredicatePolarity,
-    TerminalWindowPredicate,
+    BoolPredicate, BoundKind, ConformationFilter, NumericPredicate, Polarized, PredicatePolarity,
+    RangeBound, TerminalWindowPredicate,
 };
 use pvault_core::types::{
     ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource,
@@ -94,6 +94,149 @@ pub enum FloatPrecisionPolicy {
 
 const _: () = assert!(core::mem::size_of::<Option<FloatPrecisionPolicy>>() == 1);
 
+/// Closed physical & parser `f32` domain specification for every canonical `WHERE` field
+/// (`INV-SPOT-1`, `Option<FloatDomainSpec>` is 1 byte via niche optimization).
+///
+/// Drives **both** parser float-literal validation (`dsl::parser`) and `ABS(<field> - c)`
+/// domain clamping (`dsl::optimizer::abs`) from a single source of truth on [`FieldCapabilities`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FloatDomainSpec {
+    /// Non-float or integer-parsed field (`len`, `pe`, `conformations`, strings, booleans, enums).
+    NotFloat = 1,
+    /// Unbounded finite `f32`: `(-∞, +∞)` (`charge`, `gravy`, `max_hydro_19`, terminal windows).
+    Unbounded = 2,
+    /// Non-negative finite `f32`: `[0.0, +∞)`, rejecting leading `'+'` (`pi`, `mw`, `a280`,
+    /// `aliphatic_index`, `seq_entropy`, `cys`, `pro`, `trp_tyr`, `hinge_residues`, `hinge_rmsd`).
+    NonNegative = 3,
+    /// Strictly positive finite `f32`: `(0.0, +∞)` (`resolution`).
+    Positive = 4,
+    /// Unit fraction finite `f32`: `[0.0, 1.0]` (`fcr`).
+    UnitFraction = 5,
+    /// Percentage finite `f32`: `[0.0, 100.0]` (`conserved_pct`, `cys_pct`, `aromatic_pct`,
+    /// `pro_pct`, `plddt`, `min_plddt`, `helix_pct`, `sheet_pct`, `coil_pct`).
+    Percentage = 6,
+    /// Experimental crystallographic B-factor in Å²: `[0.5, 127.5]` (`b_factor`, `max_b_factor`).
+    ExperimentalBFactor = 7,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FloatDomainSpec>>() == 1);
+
+impl FloatDomainSpec {
+    /// Returns `true` iff this field parses and lowers `NumericPredicate<f32>` literals.
+    #[inline]
+    #[must_use]
+    pub const fn is_float_domain(self) -> bool {
+        !matches!(self, Self::NotFloat)
+    }
+
+    /// Returns the finite lower physical/parser bound, if any.
+    #[inline]
+    #[must_use]
+    pub const fn lower_bound(self) -> Option<RangeBound<f32>> {
+        match self {
+            Self::NotFloat | Self::Unbounded => None,
+            Self::NonNegative | Self::UnitFraction | Self::Percentage => {
+                Some(RangeBound::included(0.0))
+            }
+            Self::Positive => Some(RangeBound::excluded(0.0)),
+            Self::ExperimentalBFactor => Some(RangeBound::included(0.5)),
+        }
+    }
+
+    /// Returns the finite upper physical/parser bound, if any.
+    #[inline]
+    #[must_use]
+    pub const fn upper_bound(self) -> Option<RangeBound<f32>> {
+        match self {
+            Self::NotFloat | Self::Unbounded | Self::NonNegative | Self::Positive => None,
+            Self::UnitFraction => Some(RangeBound::included(1.0)),
+            Self::Percentage => Some(RangeBound::included(100.0)),
+            Self::ExperimentalBFactor => Some(RangeBound::included(127.5)),
+        }
+    }
+
+    /// Returns `true` iff finite `v` lies inside this float domain.
+    #[inline]
+    #[must_use]
+    pub fn contains(self, v: f32) -> bool {
+        if !self.is_float_domain() || !v.is_finite() {
+            return false;
+        }
+        let lo_ok = match self.lower_bound() {
+            None => true,
+            Some(RangeBound {
+                value,
+                kind: BoundKind::Included,
+            }) => v >= value,
+            Some(RangeBound {
+                value,
+                kind: BoundKind::Excluded,
+            }) => v > value,
+        };
+        let hi_ok = match self.upper_bound() {
+            None => true,
+            Some(RangeBound {
+                value,
+                kind: BoundKind::Included,
+            }) => v <= value,
+            Some(RangeBound {
+                value,
+                kind: BoundKind::Excluded,
+            }) => v < value,
+        };
+        lo_ok && hi_ok
+    }
+
+    /// Intersects a candidate lower bound with this domain's lower bound.
+    #[inline]
+    #[must_use]
+    pub fn intersect_lo(self, bound: RangeBound<f32>) -> RangeBound<f32> {
+        let Some(dlo) = self.lower_bound() else {
+            return bound;
+        };
+        if bound.value < dlo.value {
+            dlo
+        } else if bound.value.total_cmp(&dlo.value).is_eq() {
+            let kind = if bound.kind == BoundKind::Excluded || dlo.kind == BoundKind::Excluded {
+                BoundKind::Excluded
+            } else {
+                BoundKind::Included
+            };
+            RangeBound {
+                value: dlo.value,
+                kind,
+            }
+        } else {
+            bound
+        }
+    }
+
+    /// Intersects a candidate upper bound with this domain's upper bound.
+    #[inline]
+    #[must_use]
+    pub fn intersect_hi(self, bound: RangeBound<f32>) -> RangeBound<f32> {
+        let Some(dhi) = self.upper_bound() else {
+            return bound;
+        };
+        if bound.value > dhi.value {
+            dhi
+        } else if bound.value.total_cmp(&dhi.value).is_eq() {
+            let kind = if bound.kind == BoundKind::Excluded || dhi.kind == BoundKind::Excluded {
+                BoundKind::Excluded
+            } else {
+                BoundKind::Included
+            };
+            RangeBound {
+                value: dhi.value,
+                kind,
+            }
+        } else {
+            bound
+        }
+    }
+}
+
 /// Closed orthogonal domain-layer classification inside `FROM structures` `protein(...)`
 /// (`INV-P3D-PROTEIN-AUTHORITY-6`, `Option<DomainLayerRole>` is 1 byte).
 #[repr(u8)]
@@ -117,6 +260,8 @@ pub struct FieldCapabilities {
     pub p3d_presence: P3dPresenceKind,
     pub domain_layer_role: DomainLayerRole,
     pub float_precision_policy: FloatPrecisionPolicy,
+    /// Single source of truth for parser & `ABS` float literal domain bounds (`INV-SPOT-1`).
+    pub float_domain: FloatDomainSpec,
     /// `true` iff `.p3d.p1d` authoritative NCBI taxonomy masks relational fallback (`tax_id`, `clade`, `species`).
     pub tax_authority_bound: bool,
     /// `true` iff persisted and evaluated slice-locally in `.p3djoin` v9 `RawSlice3dSummary`
@@ -126,6 +271,8 @@ pub struct FieldCapabilities {
     /// under `OptimizerUniverseScope::P3dChain` (`INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
     pub p3d_chain_native_total: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<FieldCapabilities>() == 8);
 
 impl FieldCapabilities {
     /// Returns `true` iff this field is unconditionally an orthogonal domain-layer predicate
@@ -168,11 +315,18 @@ impl FieldCapabilities {
         matches!(self.chain_resolution, ChainAttrResolution::ChainNative)
     }
 
+    #[inline]
+    const fn with_float_domain(mut self, float_domain: FloatDomainSpec) -> Self {
+        self.float_domain = float_domain;
+        self
+    }
+
     const TAX_AUTHORITY_DUAL: Self = Self {
         chain_resolution: ChainAttrResolution::MultiValuedExistential,
         p3d_presence: P3dPresenceKind::DualSourceExistential,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        float_domain: FloatDomainSpec::NotFloat,
         tax_authority_bound: true,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -183,6 +337,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::DualSourceExistential,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        float_domain: FloatDomainSpec::NotFloat,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -193,6 +348,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::PeNullable,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        float_domain: FloatDomainSpec::NotFloat,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -203,6 +359,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::RelationalRequired,
         domain_layer_role: DomainLayerRole::WhenExplicitFamilyOnly,
         float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        float_domain: FloatDomainSpec::NotFloat,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -213,6 +370,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::RelationalRequired,
         domain_layer_role: DomainLayerRole::Always,
         float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        float_domain: FloatDomainSpec::NotFloat,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -223,6 +381,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::RelationalRequired,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        float_domain: FloatDomainSpec::NotFloat,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -233,6 +392,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::RelationalRequired,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::ExactInRam,
+        float_domain: FloatDomainSpec::Percentage,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -243,6 +403,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::ChainNativeTotal,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        float_domain: FloatDomainSpec::NotFloat,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: true,
@@ -253,6 +414,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::ChainNativeTotal,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        float_domain: FloatDomainSpec::NotFloat,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -263,6 +425,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::ChainNativeTotal,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::SoaQuantizedByte,
+        float_domain: FloatDomainSpec::Unbounded,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -273,6 +436,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::ChainNativeTotal,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::ClusterApproxMw,
+        float_domain: FloatDomainSpec::NonNegative,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -283,6 +447,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::ChainNativeTotal,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::ExactInRam,
+        float_domain: FloatDomainSpec::Percentage,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -293,6 +458,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::TerminusGuarded,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::ExactInRam,
+        float_domain: FloatDomainSpec::Unbounded,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -303,6 +469,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::ModalityGuarded,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::ExactInRam,
+        float_domain: FloatDomainSpec::Percentage,
         tax_authority_bound: false,
         domain_slice_local: true,
         p3d_chain_native_total: false,
@@ -313,6 +480,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::ModalityGuarded,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::ExactInRam,
+        float_domain: FloatDomainSpec::NonNegative,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -323,6 +491,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::ModalityGuarded,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        float_domain: FloatDomainSpec::NonNegative,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -333,6 +502,7 @@ impl FieldCapabilities {
         p3d_presence: P3dPresenceKind::ConformationsPresence,
         domain_layer_role: DomainLayerRole::Never,
         float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        float_domain: FloatDomainSpec::NotFloat,
         tax_authority_bound: false,
         domain_slice_local: false,
         p3d_chain_native_total: false,
@@ -811,36 +981,35 @@ impl CanonicalFilterField {
             | Self::HasIntactNTerm
             | Self::HasIntactCTerm
             | Self::Motif => FieldCapabilities::CHAIN_NATIVE_INVERTIBLE,
-            Self::Cys
-            | Self::TrpTyr
-            | Self::Pro
-            | Self::Source
-            | Self::License
-            | Self::Cofactor
-            | Self::Motif3di
-            | Self::Triad => FieldCapabilities::CHAIN_NATIVE_NON_FLOAT,
-            Self::Pi
-            | Self::Charge
-            | Self::Gravy
-            | Self::AromaticPct
-            | Self::SeqEntropy
-            | Self::AliphaticIndex
-            | Self::A280
-            | Self::Fcr
-            | Self::MaxHydro19 => FieldCapabilities::CHAIN_NATIVE_SOA_QUANTIZED,
+            Self::Cys | Self::TrpTyr | Self::Pro => FieldCapabilities::CHAIN_NATIVE_NON_FLOAT
+                .with_float_domain(FloatDomainSpec::NonNegative),
+            Self::Source | Self::License | Self::Cofactor | Self::Motif3di | Self::Triad => {
+                FieldCapabilities::CHAIN_NATIVE_NON_FLOAT
+            }
+            Self::Charge | Self::Gravy | Self::MaxHydro19 => {
+                FieldCapabilities::CHAIN_NATIVE_SOA_QUANTIZED
+            }
+            Self::Pi | Self::SeqEntropy | Self::AliphaticIndex | Self::A280 => {
+                FieldCapabilities::CHAIN_NATIVE_SOA_QUANTIZED
+                    .with_float_domain(FloatDomainSpec::NonNegative)
+            }
+            Self::AromaticPct => FieldCapabilities::CHAIN_NATIVE_SOA_QUANTIZED
+                .with_float_domain(FloatDomainSpec::Percentage),
+            Self::Fcr => FieldCapabilities::CHAIN_NATIVE_SOA_QUANTIZED
+                .with_float_domain(FloatDomainSpec::UnitFraction),
             Self::Mw => FieldCapabilities::CHAIN_NATIVE_MW,
             Self::CysPct | Self::ProPct => FieldCapabilities::CHAIN_NATIVE_EXACT_FLOAT,
             Self::NTermGravy | Self::CTermGravy | Self::NTermCharge | Self::CTermCharge => {
                 FieldCapabilities::TERMINUS_GUARDED
             }
-            Self::Plddt
-            | Self::MinPlddt
-            | Self::BFactor
-            | Self::MaxBFactor
-            | Self::HelixPct
-            | Self::SheetPct
-            | Self::CoilPct => FieldCapabilities::MODALITY_GUARDED_SLICE_LOCAL,
-            Self::Resolution | Self::HingeRmsd => FieldCapabilities::MODALITY_GUARDED_FLOAT,
+            Self::Plddt | Self::MinPlddt | Self::HelixPct | Self::SheetPct | Self::CoilPct => {
+                FieldCapabilities::MODALITY_GUARDED_SLICE_LOCAL
+            }
+            Self::BFactor | Self::MaxBFactor => FieldCapabilities::MODALITY_GUARDED_SLICE_LOCAL
+                .with_float_domain(FloatDomainSpec::ExperimentalBFactor),
+            Self::Resolution => FieldCapabilities::MODALITY_GUARDED_FLOAT
+                .with_float_domain(FloatDomainSpec::Positive),
+            Self::HingeRmsd => FieldCapabilities::MODALITY_GUARDED_FLOAT,
             Self::HingeResidues => FieldCapabilities::MODALITY_GUARDED_INT,
             Self::Conformations => FieldCapabilities::CONFORMATIONS_PRESENCE,
         }
