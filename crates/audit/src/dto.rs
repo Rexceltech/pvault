@@ -125,6 +125,10 @@ pub struct ChainSurfaceAuditDto {
     pub metal_coordinated_residues: Vec<ConstructPos1>,
     #[serde(default)]
     pub protected_interface_residues_count: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_accession: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_source: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projected_domains: Vec<ProjectedDomainTemplateDto>,
 }
@@ -298,51 +302,6 @@ impl DiagnosticActionKind {
 
 impl_str_backed_enum_traits!(DiagnosticActionKind);
 
-/// Slice applicability state for chain-scoped diagnostics (`INV-AUDIT-SLICE-ROLLUP-1`).
-///
-/// Niche-optimized (`size_of::<Option<ConstructDiagnosticState>>() == 1`):
-/// - `Both`: applies identically to both `MatureRaw` and `CroppedCore` (or when `crop_applied == false`).
-/// - `RawOnly`: present only on the uncropped `MatureRaw` sequence (removed by `CroppedCore`).
-/// - `CroppedOnly`: emerges only when `CroppedCore` is active (excluded from default `MatureRaw` rollup).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConstructDiagnosticState {
-    Both = 1,
-    RawOnly = 2,
-    CroppedOnly = 3,
-}
-
-const _: () = assert!(core::mem::size_of::<ConstructDiagnosticState>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<ConstructDiagnosticState>>() == 1);
-
-impl ConstructDiagnosticState {
-    /// Returns the canonical lowercase `snake_case` wire string for this diagnostic state.
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Both => "both",
-            Self::RawOnly => "raw_only",
-            Self::CroppedOnly => "cropped_only",
-        }
-    }
-
-    /// Parses a wire string token into a typed [`ConstructDiagnosticState`].
-    #[inline]
-    #[must_use]
-    pub fn from_str_token(raw: &str) -> Option<Self> {
-        match raw {
-            "both" => Some(Self::Both),
-            "raw_only" => Some(Self::RawOnly),
-            "cropped_only" => Some(Self::CroppedOnly),
-            _ => None,
-        }
-    }
-}
-
-impl_str_backed_enum_traits!(ConstructDiagnosticState);
-
 /// Conserved MSA or cofactor-contact column defect detected on a construct chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConstructColumnViolationDto {
@@ -481,7 +440,8 @@ pub struct SharedPdbAssemblyDto {
     pub max_tm_score: f32,
 }
 
-/// Structured table row emitted in [`ConstructAuditReportDto::diagnostics`].
+/// Structured table row emitted in [`ConstructAuditReportDto::diagnostics`] or
+/// [`ConstructAuditReportDto::post_crop_diagnostics`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConstructDiagnosticItemDto {
     pub severity: ConstructDiagnosticSeverity,
@@ -490,8 +450,6 @@ pub struct ConstructDiagnosticItemDto {
     pub chain_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_header: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub construct_state: Option<ConstructDiagnosticState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<ConstructSpan1>,
     pub code: String,
@@ -505,7 +463,7 @@ pub struct ConstructDiagnosticItemDto {
 }
 
 impl ConstructDiagnosticItemDto {
-    /// Constructs a chain-scoped diagnostic row (leave `construct_state` unset prior to two-slice reconciliation).
+    /// Constructs a chain-scoped diagnostic row.
     #[inline]
     #[must_use]
     pub fn for_chain(
@@ -521,7 +479,6 @@ impl ConstructDiagnosticItemDto {
             category,
             chain_id: Some(chain.chain_id),
             chain_header: Some(chain.header.clone()),
-            construct_state: None,
             span,
             code: code.to_owned(),
             message,
@@ -548,7 +505,6 @@ impl ConstructDiagnosticItemDto {
             category,
             chain_id,
             chain_header: Some(header.to_owned()),
-            construct_state: chain_id.map(|_| ConstructDiagnosticState::Both),
             span,
             code: code.to_owned(),
             message,
@@ -558,7 +514,7 @@ impl ConstructDiagnosticItemDto {
         }
     }
 
-    /// Constructs an assembly/report-scoped diagnostic row (`chain_id: None`, `construct_state: None`).
+    /// Constructs an assembly/report-scoped diagnostic row (`chain_id: None`).
     #[inline]
     #[must_use]
     pub fn for_complex(
@@ -572,7 +528,6 @@ impl ConstructDiagnosticItemDto {
             category,
             chain_id: None,
             chain_header: None,
-            construct_state: None,
             span: None,
             code: code.to_owned(),
             message,
@@ -616,21 +571,6 @@ impl ConstructDiagnosticItemDto {
         self
     }
 
-    /// Explicitly stamps [`Self::construct_state`].
-    #[inline]
-    #[must_use]
-    pub const fn with_state(mut self, state: ConstructDiagnosticState) -> Self {
-        self.construct_state = Some(state);
-        self
-    }
-
-    /// Returns `true` when this diagnostic is active under the default `MatureRaw` rollup (`INV-AUDIT-SLICE-ROLLUP-1`).
-    #[inline]
-    #[must_use]
-    pub fn is_active_in_raw_rollup(&self) -> bool {
-        self.construct_state != Some(ConstructDiagnosticState::CroppedOnly)
-    }
-
     /// Parses [`Self::action_kind`] into a typed [`DiagnosticActionKind`] when present.
     #[must_use]
     pub fn action_kind_enum(&self) -> Option<DiagnosticActionKind> {
@@ -661,6 +601,8 @@ pub struct ConstructAuditReportDto {
     pub cofactors: Vec<CofactorAnnotationDto>,
     pub shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     pub diagnostics: Vec<ConstructDiagnosticItemDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_crop_diagnostics: Vec<ConstructDiagnosticItemDto>,
     pub chains: Vec<ChainViabilityDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,

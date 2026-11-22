@@ -6,8 +6,8 @@ use super::{
     CladeConservationStatus, PrecomputedChainSpine,
 };
 use crate::diagnostics::{
-    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
-    reconcile_two_slice_chain_diagnostics,
+    ChainDiagnosticsInput, ChainTwoSliceDiagnostics, OrthologComplexContext,
+    build_single_chain_diagnostics,
 };
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
@@ -87,7 +87,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
     parts: ChainViabilityBuildParts<'_>,
     nglyc_spans: &[ConstructSpan1],
     raw_membrane_n_term_topology: MembraneNTermTopology,
-) -> (ChainViabilityDto, Vec<ConstructDiagnosticItemDto>) {
+) -> (ChainViabilityDto, ChainTwoSliceDiagnostics) {
     let input = parts.input;
     let chain = input.chain;
     let bio = parts.bio;
@@ -437,7 +437,7 @@ fn attach_variants_and_finalize_diagnostics(
         &PrecomputedChainSpine,
         MembraneNTermTopology,
     ),
-) -> Vec<ConstructDiagnosticItemDto> {
+) -> ChainTwoSliceDiagnostics {
     let raw_residues = raw_slice.residues();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
     let cropped_core_surface = merge_raw_tail_cysteines_and_snapshot_core(
@@ -471,7 +471,7 @@ fn attach_variants_and_finalize_diagnostics(
         quaternary_interface_mask,
         raw_membrane_n_term_topology,
     );
-    let cropped_diags_opt = build_cropped_core_chain_diagnostics(
+    let full_post_crop = build_cropped_core_chain_diagnostics(
         chain_dto,
         cropped_core_surface.as_ref(),
         raw_slice,
@@ -479,21 +479,22 @@ fn attach_variants_and_finalize_diagnostics(
         evo_meta,
         nglyc_spans,
         raw_membrane_n_term_topology,
-    );
-    let chain_diags = reconcile_two_slice_chain_diagnostics(raw_diags, cropped_diags_opt);
+    )
+    .unwrap_or_default();
 
-    let c_err = chain_diags
+    let c_err = raw_diags
         .iter()
-        .filter(|d| d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Error)
+        .filter(|d| d.severity == ConstructDiagnosticSeverity::Error)
         .count();
-    let c_warn = chain_diags
+    let c_warn = raw_diags
         .iter()
-        .filter(|d| {
-            d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Warning
-        })
+        .filter(|d| d.severity == ConstructDiagnosticSeverity::Warning)
         .count();
     chain_dto.status = ConstructPreFlightStatus::from_counts(c_err, c_warn);
-    chain_diags
+    ChainTwoSliceDiagnostics {
+        raw: raw_diags,
+        full_post_crop,
+    }
 }
 
 fn collect_selenocysteine_positions(residues: &[Residue], offset: u16) -> Vec<ConstructPos1> {
@@ -770,7 +771,7 @@ fn build_cropped_chain_viability_view(
         signal_peptide_cleavage_pos: cropped_sp,
         topology_spans: cropped_spans,
         rationale: Vec::new(),
-        removed_functional_motifs: Vec::new(),
+        removed_functional_motifs: crop.removed_functional_motifs.clone(),
     };
     let cropped_longest_idr = cropped_crop_dto.max_idr_span_len();
     let mut view = base.clone();

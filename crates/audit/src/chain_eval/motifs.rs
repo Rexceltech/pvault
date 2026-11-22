@@ -903,6 +903,8 @@ mod tests {
             metal_coordinated_cysteines_count: metal_cys,
             metal_coordinated_residues: Vec::new(),
             protected_interface_residues_count: 0,
+            template_accession: None,
+            template_source: None,
             projected_domains: Vec::new(),
         }
     }

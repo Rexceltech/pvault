@@ -560,6 +560,7 @@ pub(super) fn finalize_empty_audit_report(
         cofactors: Vec::new(),
         shared_pdb_assemblies: Vec::new(),
         diagnostics,
+        post_crop_diagnostics: Vec::new(),
         chains: Vec::new(),
         batch_leaderboard: None,
         dms_window: None,
@@ -596,7 +597,7 @@ fn chain_own_raw_status(
     let mut c_err = 0usize;
     let mut c_warn = 0usize;
     for d in diagnostics {
-        if d.is_active_in_raw_rollup() && d.chain_id == Some(chain_id) {
+        if d.chain_id == Some(chain_id) {
             match d.severity {
                 ConstructDiagnosticSeverity::Error => c_err += 1,
                 ConstructDiagnosticSeverity::Warning => c_warn += 1,
@@ -625,8 +626,7 @@ fn chain_inherited_raw_status(
     let mut rep_err = 0usize;
     let mut rep_warn = 0usize;
     for d in diagnostics {
-        if d.is_active_in_raw_rollup()
-            && d.chain_id == Some(rep_id)
+        if d.chain_id == Some(rep_id)
             && d.category != ConstructDiagnosticCategory::InputValidation
             && (superseded_mask & (1u16 << (d.category as u8))) == 0
         {
@@ -640,43 +640,39 @@ fn chain_inherited_raw_status(
     ConstructPreFlightStatus::from_counts(rep_err, rep_warn)
 }
 
-pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
-    report.diagnostics.sort_by(|a, b| {
+fn sort_diagnostic_slice(diags: &mut [ConstructDiagnosticItemDto]) {
+    diags.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
             .then_with(|| a.chain_id.cmp(&b.chain_id))
             .then_with(|| (a.category as u8).cmp(&(b.category as u8)))
-            .then_with(|| a.construct_state.cmp(&b.construct_state))
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.span.cmp(&b.span))
     });
-    report.error_count = report
-        .diagnostics
-        .iter()
-        .filter(|d| d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Error)
-        .count();
-    report.warning_count = report
-        .diagnostics
-        .iter()
-        .filter(|d| {
-            d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Warning
-        })
-        .count();
-    report.info_count = report
-        .diagnostics
-        .iter()
-        .filter(|d| d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Info)
-        .count();
-    report.skipped_count = report
-        .diagnostics
-        .iter()
-        .filter(|d| {
-            d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Skipped
-        })
-        .count();
-    report.pass_count = report
-        .diagnostics
-        .iter()
-        .filter(|d| d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Pass)
-        .count();
+}
+
+pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
+    sort_diagnostic_slice(&mut report.diagnostics);
+    sort_diagnostic_slice(&mut report.post_crop_diagnostics);
+    let mut error_count = 0usize;
+    let mut warning_count = 0usize;
+    let mut info_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut pass_count = 0usize;
+    for d in &report.diagnostics {
+        match d.severity {
+            ConstructDiagnosticSeverity::Error => error_count += 1,
+            ConstructDiagnosticSeverity::Warning => warning_count += 1,
+            ConstructDiagnosticSeverity::Info => info_count += 1,
+            ConstructDiagnosticSeverity::Skipped => skipped_count += 1,
+            ConstructDiagnosticSeverity::Pass => pass_count += 1,
+        }
+    }
+    report.error_count = error_count;
+    report.warning_count = warning_count;
+    report.info_count = info_count;
+    report.skipped_count = skipped_count;
+    report.pass_count = pass_count;
     for chain in &mut report.chains {
         let own_status = chain_own_raw_status(&report.diagnostics, chain.chain_id);
         chain.status = match chain.identical_to_chain_id {

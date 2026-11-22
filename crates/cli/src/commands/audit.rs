@@ -255,12 +255,45 @@ fn map_outcome_label(outcome: pvault_query::service::MapExcisionOutcome) -> &'st
     }
 }
 
+fn append_diagnostic_lines_text(
+    out: &mut String,
+    heading: &str,
+    diags: &[pvault_audit::ConstructDiagnosticItemDto],
+    n_chains: usize,
+) {
+    use std::fmt::Write as _;
+
+    if diags.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "  {heading} ({}):", diags.len());
+    for d in diags {
+        let sev = d.severity.as_str().to_ascii_uppercase();
+        let cat = d.category.as_str();
+        let chain_prefix = if n_chains > 1
+            && let Some(cid) = d.chain_id
+        {
+            let c_hdr = d.chain_header.as_deref().unwrap_or("-");
+            format!("[Chain #{cid}: {c_hdr}] ")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "    [{sev:<7}] ({cat:<9}) {chain_prefix}{}: {}",
+            d.code, d.message
+        );
+        if let Some(ref rem) = d.remediation {
+            let _ = writeln!(out, "              Remediation: {rem}");
+        }
+    }
+}
+
 pub(super) fn format_audit_construct_text(
     args: &crate::AuditArgs,
     resolved_cid: Option<u32>,
     report: &ConstructAuditReportDto,
 ) -> String {
-    use pvault_audit::ConstructDiagnosticState;
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(1536);
@@ -280,38 +313,18 @@ pub(super) fn format_audit_construct_text(
         report.pass_count,
         report.skipped_count
     );
-    if !report.diagnostics.is_empty() {
-        let _ = writeln!(
-            out,
-            "  Pre-Flight Diagnostics ({}):",
-            report.diagnostics.len()
-        );
-        for d in &report.diagnostics {
-            let sev = d.severity.as_str().to_ascii_uppercase();
-            let cat = d.category.as_str();
-            let chain_prefix = if n_chains > 1
-                && let Some(cid) = d.chain_id
-            {
-                let c_hdr = d.chain_header.as_deref().unwrap_or("-");
-                format!("[Chain #{cid}: {c_hdr}] ")
-            } else {
-                String::new()
-            };
-            let state_tag = match d.construct_state {
-                Some(ConstructDiagnosticState::RawOnly) => "[raw_only] ",
-                Some(ConstructDiagnosticState::CroppedOnly) => "[cropped_only] ",
-                Some(ConstructDiagnosticState::Both) | None => "",
-            };
-            let _ = writeln!(
-                out,
-                "    [{sev:<7}] ({cat:<9}) {chain_prefix}{state_tag}{}: {}",
-                d.code, d.message
-            );
-            if let Some(ref rem) = d.remediation {
-                let _ = writeln!(out, "              Remediation: {rem}");
-            }
-        }
-    }
+    append_diagnostic_lines_text(
+        &mut out,
+        "Pre-Flight Diagnostics",
+        &report.diagnostics,
+        n_chains,
+    );
+    append_diagnostic_lines_text(
+        &mut out,
+        "Post-Crop Preview Diagnostics",
+        &report.post_crop_diagnostics,
+        n_chains,
+    );
     append_report_cofactors_text(&mut out, &report.cofactors);
     if !report.shared_pdb_assemblies.is_empty() {
         let _ = writeln!(
@@ -536,6 +549,18 @@ fn append_surface_audit_provenance_text(
 ) {
     use std::fmt::Write as _;
 
+    match (&surf.template_accession, &surf.template_source) {
+        (Some(acc), Some(src)) => {
+            let _ = writeln!(out, "  3D Surface Template: {acc} [{src}]");
+        }
+        (Some(acc), None) => {
+            let _ = writeln!(out, "  3D Surface Template: {acc}");
+        }
+        (None, Some(src)) => {
+            let _ = writeln!(out, "  3D Surface Template: [{src}]");
+        }
+        (None, None) => {}
+    }
     if surf.interchain_disulfide_cysteines_count > 0 {
         let _ = writeln!(
             out,
@@ -811,5 +836,80 @@ fn append_construct_rescue_text(
                 p.trevino_solubility_guarded,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_audit::{ChainSurfaceAuditDto, ConstructDiagnosticItemDto};
+    use pvault_core::biophysics::{
+        ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
+    };
+
+    fn make_minimal_audit_args() -> crate::AuditArgs {
+        crate::AuditArgs {
+            vault: std::path::PathBuf::from("test.pvault"),
+            cluster_id: None,
+            family: None,
+            construct_seq: None,
+            fasta: None,
+            intent: crate::CliCompartmentIntent::Cytosolic,
+            pairing: crate::CliPairingStrategy::Greedy,
+            batch_fasta: None,
+            dms_window: None,
+            max_active_cols: 48,
+            top_k: 16,
+            include_rescue: false,
+            output: None,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn format_audit_text_renders_post_crop_preview_and_3d_template_provenance() {
+        let args = make_minimal_audit_args();
+        let raw_diag = ConstructDiagnosticItemDto::for_complex(
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            "COMPLEX_BUFFER_PH_CONFLICT",
+            "Raw subunit crashes at pH 7.40.".to_owned(),
+        );
+        let post_diag = ConstructDiagnosticItemDto::for_complex(
+            ConstructDiagnosticSeverity::Pass,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            "COMPLEX_BUFFER_PH_PASS",
+            "Cropped subunits safe at pH 7.40.".to_owned(),
+        );
+        let mut report = ConstructAuditReportDto {
+            status: ConstructPreFlightStatus::Warning,
+            warning_count: 1,
+            diagnostics: vec![raw_diag],
+            post_crop_diagnostics: vec![post_diag],
+            ..ConstructAuditReportDto::default()
+        };
+
+        let text_with_post = format_audit_construct_text(&args, None, &report);
+        assert!(text_with_post.contains("Pre-Flight Diagnostics (1):"));
+        assert!(text_with_post.contains("COMPLEX_BUFFER_PH_CONFLICT"));
+        assert!(text_with_post.contains("Post-Crop Preview Diagnostics (1):"));
+        assert!(text_with_post.contains("COMPLEX_BUFFER_PH_PASS"));
+        assert!(!text_with_post.contains("[raw_only]"));
+        assert!(!text_with_post.contains("[cropped_only]"));
+
+        report.post_crop_diagnostics.clear();
+        let text_no_post = format_audit_construct_text(&args, None, &report);
+        assert!(!text_no_post.contains("Post-Crop Preview Diagnostics"));
+
+        let mut surf_out = String::new();
+        append_surface_audit_provenance_text(
+            &mut surf_out,
+            &ChainSurfaceAuditDto {
+                template_accession: Some("AF-P07203-F1".to_owned()),
+                template_source: Some("afdb_swissprot".to_owned()),
+                ..ChainSurfaceAuditDto::default()
+            },
+        );
+        assert!(surf_out.contains("3D Surface Template: AF-P07203-F1 [afdb_swissprot]"));
     }
 }

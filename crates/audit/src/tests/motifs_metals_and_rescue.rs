@@ -938,10 +938,12 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
     };
     let mut multi_diags = build_multimer_diags(&rep.chains[0]);
     multi_diags.extend(build_multimer_diags(&rep.chains[1]));
+    let mut multi_post_diags = Vec::new();
     crate::AuditSvc::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
         &parsed.chains,
         &rep.chains,
         &mut multi_diags,
+        &mut multi_post_diags,
     );
     assert!(
         multi_diags

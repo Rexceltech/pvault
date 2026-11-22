@@ -28,11 +28,11 @@ use self::diagnostics_view::{
 };
 use self::domain_cover::select_non_overlapping_domain_cover;
 use self::motifs::{MotifMergePdomInputs, partition_and_merge_chain_motifs};
-use super::diagnostics::OrthologComplexContext;
+use super::diagnostics::{ChainTwoSliceDiagnostics, OrthologComplexContext};
 use super::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, ConstructAuditQuery,
-    ConstructColumnViolationDto, ConstructDiagnosticItemDto, ConstructDomainSpanDto,
-    ConstructTemplateMutationDto, OrthologBackupDto,
+    ConstructColumnViolationDto, ConstructDomainSpanDto, ConstructTemplateMutationDto,
+    OrthologBackupDto,
 };
 use super::linkers_orthologs::{
     BackupOrthologCollection, BackupOrthologQueryCtx, ChainVaultAnnotations,
@@ -345,7 +345,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         input: &SingleChainAuditInput<'_>,
     ) -> (
         ChainViabilityDto,
-        Vec<ConstructDiagnosticItemDto>,
+        ChainTwoSliceDiagnostics,
         Option<HoistedEpistasisTuple>,
     ) {
         let chain = input.chain;
@@ -431,7 +431,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         state: SingleChainPostCropState,
     ) -> (
         ChainViabilityDto,
-        Vec<ConstructDiagnosticItemDto>,
+        ChainTwoSliceDiagnostics,
         Option<HoistedEpistasisTuple>,
     ) {
         let SingleChainPostCropState {

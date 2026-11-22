@@ -2,8 +2,8 @@
 //! (`pvault_query::service::audit::multimer_novelty`).
 
 use super::dto::{
-    ChainViabilityDto, CofactorAnnotationDto, ConstructDiagnosticItemDto, ConstructDiagnosticState,
-    ConstructNoveltyStatus, PdbSubunitMappingDto, SharedPdbAssemblyDto,
+    ChainViabilityDto, CofactorAnnotationDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus,
+    PdbSubunitMappingDto, SharedPdbAssemblyDto,
 };
 use super::sibling_assembly::{
     EntityCandidateChains, ResolvedAssemblyChain, SiblingMatchContext,
@@ -106,17 +106,14 @@ fn emit_monomer_pairing_skipped(
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) -> ComplexPairingEvaluation {
     if let Some(first) = chains.first() {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain(
-                first,
-                ConstructDiagnosticSeverity::Skipped,
-                ConstructDiagnosticCategory::MultimerCoEvolution,
-                None,
-                "MULTIMER_PAIRING_SKIPPED",
-                "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.".to_owned(),
-            )
-            .with_state(ConstructDiagnosticState::Both),
-        );
+        diagnostics.push(ConstructDiagnosticItemDto::for_chain(
+            first,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::MultimerCoEvolution,
+            None,
+            "MULTIMER_PAIRING_SKIPPED",
+            "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.".to_owned(),
+        ));
     }
     ComplexPairingEvaluation {
         compartment_conflict: false,
@@ -771,6 +768,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         parsed_chains: &[ParsedFastaChain],
         chains: &[ChainViabilityDto],
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        post_crop_diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) {
         let _ = parsed_chains;
         if chains.len() < 2 {
@@ -805,15 +803,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let cropped_diag =
             Self::build_complex_colysis_ph_diagnostic(chains.len(), &cropped_subunits);
 
-        if raw_diag.code == cropped_diag.code
+        let same_pass_or_skipped = matches!(
+            cropped_diag.severity,
+            ConstructDiagnosticSeverity::Pass | ConstructDiagnosticSeverity::Skipped
+        ) && raw_diag.severity == cropped_diag.severity
+            && raw_diag.category == cropped_diag.category
+            && raw_diag.code == cropped_diag.code;
+        let identical = raw_diag.code == cropped_diag.code
             && raw_diag.severity == cropped_diag.severity
             && raw_diag.message == cropped_diag.message
-            && raw_diag.remediation == cropped_diag.remediation
-        {
-            diagnostics.push(raw_diag.with_state(ConstructDiagnosticState::Both));
-        } else {
-            diagnostics.push(raw_diag.with_state(ConstructDiagnosticState::RawOnly));
-            diagnostics.push(cropped_diag.with_state(ConstructDiagnosticState::CroppedOnly));
+            && raw_diag.remediation == cropped_diag.remediation;
+        diagnostics.push(raw_diag);
+        if !identical && !same_pass_or_skipped {
+            post_crop_diagnostics.push(cropped_diag);
         }
     }
 

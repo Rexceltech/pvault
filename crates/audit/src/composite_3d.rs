@@ -428,6 +428,18 @@ impl CompositeSurfaceAccumulator {
         self.metal_coordinated_residues.dedup();
         self.projected_domains
             .sort_unstable_by_key(|d| d.query_span.start_1based());
+        let primary_domain = self.projected_domains.iter().max_by_key(|d| {
+            (
+                d.mapped_residues,
+                d.identity_pct,
+                std::cmp::Reverse(d.query_span.start_1based()),
+            )
+        });
+        let template_accession = primary_domain.and_then(|d| {
+            (d.template_accession != "unknown").then(|| d.template_accession.clone())
+        });
+        let template_source = primary_domain
+            .and_then(|d| (d.template_source != "unknown").then(|| d.template_source.clone()));
         ChainSurfaceAuditDto {
             max_sap_8a: self.max_sap_8a,
             folded_surface_residues_count: self.folded_surface_residues_count,
@@ -440,6 +452,8 @@ impl CompositeSurfaceAccumulator {
             metal_coordinated_cysteines_count: self.metal_coordinated_cysteines_count,
             metal_coordinated_residues: self.metal_coordinated_residues,
             protected_interface_residues_count: self.protected_interface_residues_count,
+            template_accession,
+            template_source,
             projected_domains: self.projected_domains,
         }
     }
@@ -993,5 +1007,63 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             pross_abstention,
             serp_abstention,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_domain(
+        start: u16,
+        end: u16,
+        acc: &str,
+        src: &str,
+        id_pct: u8,
+        mapped: u16,
+    ) -> ProjectedDomainTemplateDto {
+        ProjectedDomainTemplateDto {
+            query_span: ConstructSpan1::from_raw_1based(start, end).expect("span"),
+            template_accession: acc.to_owned(),
+            template_source: src.to_owned(),
+            identity_pct: id_pct,
+            mapped_residues: mapped,
+        }
+    }
+
+    #[test]
+    fn composite_surface_accumulator_selects_primary_template_deterministically() {
+        // Larger mapped_residues wins; tie breaks by higher identity_pct, then lower start_1based.
+        let dom_a = mk_domain(1, 120, "2LZM_A", "pdb100", 92, 110);
+        let dom_b = mk_domain(130, 260, "1EMA_A", "pdb100", 98, 110);
+        let dom_c = mk_domain(270, 340, "AF_DOM3", "afdb_swissprot", 99, 65);
+
+        let mut acc1 = CompositeSurfaceAccumulator::default();
+        acc1.push_window_surface(ChainSurfaceAuditDto::default(), 0, dom_a.clone());
+        acc1.push_window_surface(ChainSurfaceAuditDto::default(), 129, dom_b.clone());
+        acc1.push_window_surface(ChainSurfaceAuditDto::default(), 269, dom_c.clone());
+        let surf1 = acc1.finalize();
+
+        let mut acc2 = CompositeSurfaceAccumulator::default();
+        acc2.push_window_surface(ChainSurfaceAuditDto::default(), 269, dom_c);
+        acc2.push_window_surface(ChainSurfaceAuditDto::default(), 129, dom_b);
+        acc2.push_window_surface(ChainSurfaceAuditDto::default(), 0, dom_a);
+        let surf2 = acc2.finalize();
+
+        assert_eq!(surf1.template_accession.as_deref(), Some("1EMA_A"));
+        assert_eq!(surf1.template_source.as_deref(), Some("pdb100"));
+        assert_eq!(surf2.template_accession, surf1.template_accession);
+        assert_eq!(surf2.template_source, surf1.template_source);
+
+        // Unknown sentinels map cleanly to None (0 B omitted on wire).
+        let mut acc_unk = CompositeSurfaceAccumulator::default();
+        acc_unk.push_window_surface(
+            ChainSurfaceAuditDto::default(),
+            0,
+            mk_domain(1, 80, "unknown", "unknown", 80, 75),
+        );
+        let surf_unk = acc_unk.finalize();
+        assert_eq!(surf_unk.template_accession, None);
+        assert_eq!(surf_unk.template_source, None);
     }
 }

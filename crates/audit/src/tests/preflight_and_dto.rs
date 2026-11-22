@@ -238,7 +238,6 @@ fn construct_audit_domain_adts_preserve_snake_case_wire_representation() {
             category: ConstructDiagnosticCategory::TopologyAndIntent,
             chain_id: Some(1),
             chain_header: Some("chain_A".to_owned()),
-            construct_state: Some(ConstructDiagnosticState::Both),
             span: None,
             code: "TEST".to_owned(),
             message: "test".to_owned(),
