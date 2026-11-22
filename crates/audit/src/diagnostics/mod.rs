@@ -13,7 +13,7 @@ pub(super) use surface_and_evolution::append_novelty_diagnostics;
 use super::chain_eval::{
     ChainAuditExecutionMode, CladeConservationStatus, StructuredLiabilityMotif,
 };
-use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState};
+use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
 use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
@@ -113,70 +113,84 @@ pub(super) fn build_single_chain_diagnostics(
     out
 }
 
-pub(super) fn reconcile_two_slice_chain_diagnostics(
-    mut raw_diags: Vec<ConstructDiagnosticItemDto>,
-    cropped_diags_opt: Option<Vec<ConstructDiagnosticItemDto>>,
+/// Typed two-slice diagnostic result for a single construct chain (`INV-W1C-2`).
+///
+/// Carries `raw` (`MatureRaw`) alongside the **pre-deduplicated** `full_post_crop` (`CroppedCore`)
+/// slice so homomer asymmetric comparison runs prior to wire deduplication.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChainTwoSliceDiagnostics {
+    pub(crate) raw: Vec<ConstructDiagnosticItemDto>,
+    pub(crate) full_post_crop: Vec<ConstructDiagnosticItemDto>,
+}
+
+/// Returns `true` for presence-only `Pass` codes that emit no replacement row when cropping
+/// excises the terminal tag cassette or N-terminal signal peptide (`INV-W1C-2`).
+#[inline]
+fn is_presence_only_pass_code(code: &str) -> bool {
+    matches!(
+        code,
+        "CLEAVABLE_TAG_DETECTED" | "RETAINED_AFFINITY_TAG_DETECTED" | "SIGNAL_PEPTIDE_DETECTED"
+    )
+}
+
+/// Selects one canonical anchor row (preferring the first `Pass` row, else the first row)
+/// from `full_post_crop` so cropped chains resolving raw defects never serialize `0` post-crop rows
+/// (`INV-W1C-2`).
+pub(crate) fn select_canonical_post_crop_anchor(
+    full_post_crop: &[ConstructDiagnosticItemDto],
+) -> Option<ConstructDiagnosticItemDto> {
+    full_post_crop
+        .iter()
+        .find(|d| d.severity == ConstructDiagnosticSeverity::Pass)
+        .or_else(|| full_post_crop.first())
+        .cloned()
+}
+
+/// Deduplicates `full_post_crop` against `raw` (`INV-W1C-2`):
+/// - Retains all `Error`, `Warning`, and `Info` rows active on the cropped slice.
+/// - Retains presence-only `Pass` rows (`CLEAVABLE_TAG_DETECTED`, `RETAINED_AFFINITY_TAG_DETECTED`,
+///   `SIGNAL_PEPTIDE_DETECTED`) whenever present on the cropped slice.
+/// - Omits other `Skipped` and `Pass` rows whose `(severity, category, code)` already exists in
+///   `raw` (eliminating duplicate `INTER_DOMAIN_LINKER_SKIPPED` and redundant unchanged `PASS`/
+///   `SKIPPED` rows).
+/// - Enforces the Mandatory Non-Empty Resolution Anchor when `raw` has any `Error`/`Warning` and
+///   deduplication would otherwise yield `0` rows from a non-empty `full_post_crop`.
+pub(crate) fn dedup_post_crop_against_raw(
+    raw: &[ConstructDiagnosticItemDto],
+    full_post_crop: Vec<ConstructDiagnosticItemDto>,
 ) -> Vec<ConstructDiagnosticItemDto> {
-    let Some(cropped_diags) = cropped_diags_opt else {
-        for d in &mut raw_diags {
-            d.construct_state
-                .get_or_insert(ConstructDiagnosticState::Both);
-        }
-        return raw_diags;
-    };
-
-    let mut used_cropped = vec![false; cropped_diags.len()];
-    let mut out = Vec::with_capacity(raw_diags.len() + cropped_diags.len());
-
-    for mut r in raw_diags {
-        if r.construct_state.is_some() {
-            out.push(r);
-            continue;
-        }
-        let exact_match = cropped_diags.iter().enumerate().position(|(idx, c)| {
-            !used_cropped[idx]
-                && c.construct_state.is_none()
-                && c.code == r.code
-                && c.severity == r.severity
-                && c.span == r.span
-                && c.message == r.message
-                && c.remediation == r.remediation
-        });
-        let matched_idx = exact_match.or_else(|| {
-            matches!(
-                r.severity,
+    if full_post_crop.is_empty() {
+        return Vec::new();
+    }
+    let raw_has_error_or_warning = raw.iter().any(|d| {
+        matches!(
+            d.severity,
+            ConstructDiagnosticSeverity::Error | ConstructDiagnosticSeverity::Warning
+        )
+    });
+    let anchor = raw_has_error_or_warning
+        .then(|| select_canonical_post_crop_anchor(&full_post_crop))
+        .flatten();
+    let mut deduped: Vec<ConstructDiagnosticItemDto> = full_post_crop
+        .into_iter()
+        .filter(|c| {
+            let is_pass_or_skipped = matches!(
+                c.severity,
                 ConstructDiagnosticSeverity::Pass | ConstructDiagnosticSeverity::Skipped
-            )
-            .then(|| {
-                cropped_diags.iter().enumerate().position(|(idx, c)| {
-                    !used_cropped[idx]
-                        && c.construct_state.is_none()
-                        && c.code == r.code
-                        && c.severity == r.severity
-                        && c.message == r.message
-                        && c.remediation == r.remediation
-                })
-            })
-            .flatten()
-        });
-        if let Some(idx) = matched_idx {
-            used_cropped[idx] = true;
-            r.construct_state = Some(ConstructDiagnosticState::Both);
-        } else {
-            r.construct_state = Some(ConstructDiagnosticState::RawOnly);
-        }
-        out.push(r);
+            );
+            if !is_pass_or_skipped || is_presence_only_pass_code(&c.code) {
+                return true;
+            }
+            !raw.iter()
+                .any(|r| r.severity == c.severity && r.category == c.category && r.code == c.code)
+        })
+        .collect();
+    if deduped.is_empty()
+        && let Some(anchor_row) = anchor
+    {
+        deduped.push(anchor_row);
     }
-
-    for (idx, mut c) in cropped_diags.into_iter().enumerate() {
-        if !used_cropped[idx] {
-            c.construct_state
-                .get_or_insert(ConstructDiagnosticState::CroppedOnly);
-            out.push(c);
-        }
-    }
-
-    out
+    deduped
 }
 
 pub(super) fn make_chain_pass_diagnostic(

@@ -439,11 +439,7 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
         ConstructDiagnosticCategory::MultimerCoEvolution
     );
     assert_eq!(skip_diag.chain_id, None);
-    assert!(
-        skip_diag.construct_state.is_none(),
-        "HOMOMER_COEVOLUTION_SKIPPED must omit construct_state like all other invariant chainless for_complex diagnostics, got: {:?}",
-        skip_diag.construct_state
-    );
+    assert!(rep.post_crop_diagnostics.is_empty());
 
     // Requirement 3: O(U) diagnostic deduplication + identical_to_chain_id + Warning status preserved on #2..#6
     assert_eq!(rep.chains[0].identical_to_chain_id, None);
@@ -607,6 +603,7 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
 
     let mut chains = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut post_crop_diagnostics = Vec::new();
     let mut primary_hoisted = None;
     let core_in = crate::AuditCoreInput {
         parsed_chains: &parsed.chains,
@@ -621,6 +618,10 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
         explicit_cid: None,
         seeded_unique_member_sid: None,
     };
+    let mut diag_out = crate::ReportDiagnosticOutputs {
+        diagnostics: &mut diagnostics,
+        post_crop_diagnostics: &mut post_crop_diagnostics,
+    };
     crate::AuditSvc(&svc).evaluate_all_audit_chains(
         &core_in,
         &crate::AuditChainsEvalContext {
@@ -630,12 +631,13 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Homomer,
         },
         &mut chains,
-        &mut diagnostics,
+        &mut diag_out,
         &mut primary_hoisted,
     );
     diagnostics.extend(parsed.diagnostics);
     let mut report = ConstructAuditReportDto {
         diagnostics,
+        post_crop_diagnostics,
         chains,
         ..ConstructAuditReportDto::default()
     };
@@ -674,6 +676,191 @@ fn assert_asymmetric_surface_only(report: &ConstructAuditReportDto, cid: u32) {
             .all(|d| d.category == ConstructDiagnosticCategory::SurfaceAndDisulfide),
         "Asymmetric Chain #{cid} must suppress invariant categories, got: {non_input:?}"
     );
+}
+
+fn wave1c_homomer_test_chain(chain_id: u32, header: &str) -> ChainViabilityDto {
+    ChainViabilityDto {
+        chain_id,
+        identical_to_chain_id: None,
+        header: header.to_owned(),
+        seq_len: 120,
+        ..super::fixtures::make_minimal_chain_dto(&[Residue::A; 120])
+    }
+}
+
+fn wave1c_homomer_test_ctx() -> crate::ChainEquivContext {
+    crate::ChainEquivContext {
+        rep_idx: 0,
+        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+        forced_cid: None,
+        seeded_sid: None,
+        exact_anchor: None,
+        top_cid: None,
+    }
+}
+
+#[test]
+fn wave1c_homomer_asymmetric_post_crop_pass_retained() {
+    use crate::diagnostics::ChainTwoSliceDiagnostics;
+    use crate::{ChainEvalLoopState, ReportDiagnosticOutputs};
+
+    let ch1 = wave1c_homomer_test_chain(1, "SUB_A");
+    let ch2 = wave1c_homomer_test_chain(2, "SUB_B");
+    let ctx = wave1c_homomer_test_ctx();
+    let mk_diag =
+        |ch: &ChainViabilityDto, sev: ConstructDiagnosticSeverity, code: &str, msg: &str| {
+            ConstructDiagnosticItemDto::for_chain(
+                ch,
+                sev,
+                ConstructDiagnosticCategory::SurfaceAndDisulfide,
+                None,
+                code,
+                msg.to_owned(),
+            )
+        };
+
+    // Rep #1 raw Pass -> cropped Warning; Duplicate #2 (asymmetric 3D conformer) raw Pass -> cropped Pass.
+    // Pre-dedup asymmetric comparison must retain #2's post-crop Pass row.
+    let mut state = ChainEvalLoopState::with_capacity(2);
+    let mut chains = Vec::new();
+    let mut raw = Vec::new();
+    let mut post = Vec::new();
+    let mut out = ReportDiagnosticOutputs {
+        diagnostics: &mut raw,
+        post_crop_diagnostics: &mut post,
+    };
+    state.record_evaluated_chain(
+        0,
+        ctx,
+        ch1.clone(),
+        ChainTwoSliceDiagnostics {
+            raw: vec![mk_diag(
+                &ch1,
+                ConstructDiagnosticSeverity::Pass,
+                "SURFACE_3D_AND_CYS_PASS",
+                "Raw pass",
+            )],
+            full_post_crop: vec![mk_diag(
+                &ch1,
+                ConstructDiagnosticSeverity::Warning,
+                "EXPOSED_FREE_CYSTEINE_3D",
+                "Core Cys exposed on rep",
+            )],
+        },
+        &mut chains,
+        &mut out,
+    );
+    state.record_evaluated_chain(
+        1,
+        ctx,
+        ch2.clone(),
+        ChainTwoSliceDiagnostics {
+            raw: vec![mk_diag(
+                &ch2,
+                ConstructDiagnosticSeverity::Pass,
+                "SURFACE_3D_AND_CYS_PASS",
+                "Raw pass",
+            )],
+            full_post_crop: vec![mk_diag(
+                &ch2,
+                ConstructDiagnosticSeverity::Pass,
+                "SURFACE_3D_AND_CYS_PASS",
+                "Core Cys buried on conformer B",
+            )],
+        },
+        &mut chains,
+        &mut out,
+    );
+    assert!(
+        post.iter().any(|d| {
+            d.chain_id == Some(2)
+                && d.code == "SURFACE_3D_AND_CYS_PASS"
+                && d.severity == ConstructDiagnosticSeverity::Pass
+        }),
+        "Asymmetric Chain #2 cropped Pass must NOT be erased before homomer comparison: {post:?}"
+    );
+}
+
+#[test]
+fn wave1c_homomer_asymmetric_duplicate_emits_rep_resolution_anchor() {
+    use crate::diagnostics::ChainTwoSliceDiagnostics;
+    use crate::{ChainEvalLoopState, ReportDiagnosticOutputs};
+
+    let ch1 = wave1c_homomer_test_chain(1, "SUB_A");
+    let ch2 = wave1c_homomer_test_chain(2, "SUB_B");
+    let ctx = wave1c_homomer_test_ctx();
+    let mk_diag =
+        |ch: &ChainViabilityDto, sev: ConstructDiagnosticSeverity, code: &str, msg: &str| {
+            ConstructDiagnosticItemDto::for_chain(
+                ch,
+                sev,
+                ConstructDiagnosticCategory::SurfaceAndDisulfide,
+                None,
+                code,
+                msg.to_owned(),
+            )
+        };
+
+    // Rep #1 is all-Pass in both raw and cropped (0 deduped post-crop rows);
+    // Duplicate #2 has an asymmetric raw Warning that resolves on crop to match Rep #1.
+    // Asymmetric duplicate resolution anchor must emit Rep #1's canonical Pass anchor.
+    let mut state = ChainEvalLoopState::with_capacity(2);
+    let mut chains = Vec::new();
+    let mut raw = Vec::new();
+    let mut post = Vec::new();
+    let mut out = ReportDiagnosticOutputs {
+        diagnostics: &mut raw,
+        post_crop_diagnostics: &mut post,
+    };
+    state.record_evaluated_chain(
+        0,
+        ctx,
+        ch1.clone(),
+        ChainTwoSliceDiagnostics {
+            raw: vec![mk_diag(
+                &ch1,
+                ConstructDiagnosticSeverity::Pass,
+                "SURFACE_3D_AND_CYS_PASS",
+                "Raw pass",
+            )],
+            full_post_crop: vec![mk_diag(
+                &ch1,
+                ConstructDiagnosticSeverity::Pass,
+                "SURFACE_3D_AND_CYS_PASS",
+                "Cropped pass",
+            )],
+        },
+        &mut chains,
+        &mut out,
+    );
+    assert!(
+        out.post_crop_diagnostics.is_empty(),
+        "All-Pass rep starts with 0 deduped post-crop rows"
+    );
+    state.record_evaluated_chain(
+        1,
+        ctx,
+        ch2.clone(),
+        ChainTwoSliceDiagnostics {
+            raw: vec![mk_diag(
+                &ch2,
+                ConstructDiagnosticSeverity::Warning,
+                "EXPOSED_FREE_CYSTEINE_3D",
+                "Asymmetric tail Cys exposed on conformer B",
+            )],
+            full_post_crop: vec![mk_diag(
+                &ch2,
+                ConstructDiagnosticSeverity::Pass,
+                "SURFACE_3D_AND_CYS_PASS",
+                "Cropped pass",
+            )],
+        },
+        &mut chains,
+        &mut out,
+    );
+    assert_eq!(post.len(), 1);
+    assert_eq!(post[0].chain_id, Some(1));
+    assert_eq!(post[0].code, "SURFACE_3D_AND_CYS_PASS");
 }
 
 #[test]

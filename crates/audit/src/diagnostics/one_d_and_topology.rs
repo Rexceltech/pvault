@@ -3,9 +3,7 @@
 
 use super::make_chain_pass_diagnostic;
 use crate::chain_eval::StructuredLiabilityMotif;
-use crate::dto::{
-    ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState, DiagnosticActionKind,
-};
+use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     DisorderSpanProvenance, MembraneNTermTopology, TopologySpanKind,
@@ -310,7 +308,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
         out,
     );
     append_chain_boundary_cap_diagnostic(chain, is_cropped_slice, out);
-    if !is_cropped_slice
+    if is_cropped_slice
         && let Some(first) = chain.soluble_core_crop.removed_functional_motifs.first()
     {
         let (cs, ce) = span_bounds_or_zero(chain.soluble_core_crop.recommended_span);
@@ -342,8 +340,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
             )
             .with_remediation(
                 "Retain the native terminal signaling motif (or co-express modifying enzymes such as NMT for N-myristoylation) if lipid/organelle targeting is required.",
-            )
-            .with_state(ConstructDiagnosticState::CroppedOnly),
+            ),
         );
     }
 }
@@ -1102,17 +1099,14 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
 ) {
     let crop = &chain.soluble_core_crop;
     if let Some(reason) = crop_abstention_reason {
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Skipped,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                crop.longest_idr_span(),
-                "SOLUBLE_CORE_CROP_SKIPPED",
-                reason.to_owned(),
-            )
-            .with_state(ConstructDiagnosticState::Both),
-        );
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::TopologyAndIntent,
+            crop.longest_idr_span(),
+            "SOLUBLE_CORE_CROP_SKIPPED",
+            reason.to_owned(),
+        ));
     }
     if chain.longest_idr >= 50 {
         out.push(build_long_disordered_segment_diagnostic(

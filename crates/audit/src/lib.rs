@@ -32,10 +32,10 @@ pub use dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance,
     ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
     ConstructColumnViolationDto, ConstructDefectKind, ConstructDiagnosticItemDto,
-    ConstructDiagnosticState, ConstructDomainSource, ConstructDomainSpanDto,
-    ConstructNoveltyStatus, ConstructTemplateMutationDto, DEFAULT_MAX_ACTIVE_COLS,
-    DiagnosticActionKind, OrthologBackupDto, PdbSubunitMappingDto, ProjectedDomainTemplateDto,
-    SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
+    ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
+    ConstructTemplateMutationDto, DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto,
+    PdbSubunitMappingDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto,
+    SynthesizedConstructVariantDto,
 };
 pub use fasta_input::{
     MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, TolerantParsedChains, parse_audit_chains_tolerant,
@@ -53,7 +53,10 @@ use chain_eval::{
     AssemblyInterfaceMaskInput, ChainAuditExecutionMode, ComplexStoichiometryKind,
     SingleChainAuditInput,
 };
-use diagnostics::append_novelty_diagnostics;
+use diagnostics::{
+    ChainTwoSliceDiagnostics, append_novelty_diagnostics, dedup_post_crop_against_raw,
+    select_canonical_post_crop_anchor,
+};
 use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort};
 use multimer_novelty::MultimerPairingContext;
 use pvault_core::biophysics::{
@@ -1428,12 +1431,17 @@ struct ComplexEvalInputs<'a> {
     chains: &'a [ChainViabilityDto],
 }
 
+struct ReportDiagnosticOutputs<'a> {
+    diagnostics: &'a mut Vec<ConstructDiagnosticItemDto>,
+    post_crop_diagnostics: &'a mut Vec<ConstructDiagnosticItemDto>,
+}
+
 impl<S: VaultStorage> AuditSvc<'_, S> {
     fn finalize_complex_level_evaluation(
         self,
         ctx: &ComplexEvalInputs<'_>,
         novelty_eval: &mut multimer_novelty::PdbNoveltyEvaluation,
-        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        out: &mut ReportDiagnosticOutputs<'_>,
     ) -> (
         multimer_novelty::ComplexPairingEvaluation,
         Vec<dto::CofactorAnnotationDto>,
@@ -1460,7 +1468,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         Self::evaluate_complex_colysis_ph_diagnostics(
             ctx.audit.parsed_chains,
             valid_dtos,
-            diagnostics,
+            out.diagnostics,
+            out.post_crop_diagnostics,
         );
         let pairing_ctx = MultimerPairingContext {
             vault_name: ctx.audit.query.vault_name,
@@ -1474,16 +1483,18 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             ctx.audit.paired_msa,
             ctx.effective_paired_counts,
             pairing_ctx,
-            diagnostics,
+            out.diagnostics,
         );
-        let cofactors = Self::collect_complex_cofactors(valid_dtos, diagnostics);
-        diagnostics.append(&mut novelty_eval.paralog_competition_diagnostics);
-        diagnostics.append(&mut novelty_eval.monomer_assembly_diagnostics);
+        let cofactors = Self::collect_complex_cofactors(valid_dtos, out.diagnostics);
+        out.diagnostics
+            .append(&mut novelty_eval.paralog_competition_diagnostics);
+        out.diagnostics
+            .append(&mut novelty_eval.monomer_assembly_diagnostics);
         append_novelty_diagnostics(
             novelty_eval.novelty_status,
             &novelty_eval.novelty_note,
             &novelty_eval.shared_pdb_assemblies,
-            diagnostics,
+            out.diagnostics,
         );
         (pairing_eval, cofactors)
     }
@@ -1493,6 +1504,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         input: AuditCoreInput<'_>,
     ) -> anyhow::Result<ConstructAuditReportDto> {
         let mut diagnostics = Vec::new();
+        let mut post_crop_diagnostics = Vec::new();
         let mut chains = Vec::with_capacity(input.parsed_chains.len());
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
 
@@ -1529,6 +1541,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &valid_subset.valid_indices,
             valid_subset.partition(&partition),
         );
+        let mut diag_out = ReportDiagnosticOutputs {
+            diagnostics: &mut diagnostics,
+            post_crop_diagnostics: &mut post_crop_diagnostics,
+        };
         self.evaluate_all_audit_chains(
             &input,
             &AuditChainsEvalContext {
@@ -1538,7 +1554,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 stoichiometry: valid_subset.stoichiometry,
             },
             &mut chains,
-            &mut diagnostics,
+            &mut diag_out,
             &mut primary_hoisted,
         );
 
@@ -1551,7 +1567,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 chains: &chains,
             },
             &mut novelty_eval,
-            &mut diagnostics,
+            &mut diag_out,
         );
 
         let explicit_primary_residues = (!input.query.fasta_or_seq.trim().is_empty()
@@ -1582,6 +1598,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             cofactors,
             shared_pdb_assemblies: novelty_eval.shared_pdb_assemblies,
             diagnostics,
+            post_crop_diagnostics,
             chains,
             batch_leaderboard,
             dms_window,
@@ -1595,7 +1612,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         input: &AuditCoreInput<'_>,
         eval_ctx: &AuditChainsEvalContext<'_>,
         chains: &mut Vec<ChainViabilityDto>,
-        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        diag_out: &mut ReportDiagnosticOutputs<'_>,
         primary_hoisted: &mut Option<HoistedClusterEpistasisTable>,
     ) {
         let n = input.parsed_chains.len();
@@ -1618,7 +1635,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 ctx,
                 eval_ctx.chain_spines,
                 chains,
-                diagnostics,
+                diag_out,
             ) {
                 continue;
             }
@@ -1642,22 +1659,28 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             {
                 *primary_hoisted = Some(h_table);
             }
-            state.record_evaluated_chain(idx, ctx, chain_dto, chain_diags, chains, diagnostics);
+            state.record_evaluated_chain(idx, ctx, chain_dto, chain_diags, chains, diag_out);
         }
     }
 }
 
 struct ChainEvalLoopState {
-    evaluated_diags: Vec<Vec<ConstructDiagnosticItemDto>>,
-    emitted_asym_diags: Vec<Vec<ConstructDiagnosticItemDto>>,
+    evaluated_raw_diags: Vec<Vec<ConstructDiagnosticItemDto>>,
+    evaluated_full_post_crop_diags: Vec<Vec<ConstructDiagnosticItemDto>>,
+    emitted_rep_post_crop: Vec<bool>,
+    emitted_asym_raw_diags: Vec<Vec<ConstructDiagnosticItemDto>>,
+    emitted_asym_post_crop_diags: Vec<Vec<ConstructDiagnosticItemDto>>,
     equiv_contexts: Vec<ChainEquivContext>,
 }
 
 impl ChainEvalLoopState {
     fn with_capacity(n: usize) -> Self {
         Self {
-            evaluated_diags: Vec::with_capacity(n),
-            emitted_asym_diags: Vec::with_capacity(n),
+            evaluated_raw_diags: Vec::with_capacity(n),
+            evaluated_full_post_crop_diags: Vec::with_capacity(n),
+            emitted_rep_post_crop: Vec::with_capacity(n),
+            emitted_asym_raw_diags: Vec::with_capacity(n),
+            emitted_asym_post_crop_diags: Vec::with_capacity(n),
             equiv_contexts: Vec::with_capacity(n),
         }
     }
@@ -1679,9 +1702,37 @@ impl ChainEvalLoopState {
             dto.identical_to_chain_id = Some(chains[rep_idx].chain_id);
         }
         chains.push(dto);
-        self.evaluated_diags.push(Vec::new());
-        self.emitted_asym_diags.push(Vec::new());
+        self.evaluated_raw_diags.push(Vec::new());
+        self.evaluated_full_post_crop_diags.push(Vec::new());
+        self.emitted_rep_post_crop.push(false);
+        self.emitted_asym_raw_diags.push(Vec::new());
+        self.emitted_asym_post_crop_diags.push(Vec::new());
         self.equiv_contexts.push(ctx);
+    }
+
+    fn maybe_emit_rep_resolution_anchor(
+        &mut self,
+        rep_idx: usize,
+        asym_raw: &[ConstructDiagnosticItemDto],
+        asym_post_crop: &[ConstructDiagnosticItemDto],
+        out: &mut ReportDiagnosticOutputs<'_>,
+    ) {
+        if !asym_post_crop.is_empty() || self.emitted_rep_post_crop[rep_idx] {
+            return;
+        }
+        let has_raw_defect = asym_raw.iter().any(|d| {
+            matches!(
+                d.severity,
+                ConstructDiagnosticSeverity::Error | ConstructDiagnosticSeverity::Warning
+            )
+        });
+        if has_raw_defect
+            && let Some(anchor) =
+                select_canonical_post_crop_anchor(&self.evaluated_full_post_crop_diags[rep_idx])
+        {
+            out.post_crop_diagnostics.push(anchor);
+            self.emitted_rep_post_crop[rep_idx] = true;
+        }
     }
 
     fn try_reuse_memoized_chain(
@@ -1691,7 +1742,7 @@ impl ChainEvalLoopState {
         ctx: ChainEquivContext,
         chain_spines: &[chain_eval::PrecomputedChainSpine],
         chains: &mut Vec<ChainViabilityDto>,
-        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        diag_out: &mut ReportDiagnosticOutputs<'_>,
     ) -> bool {
         let Some(rep_idx) = self.canonical_rep_idx(idx, ctx) else {
             return false;
@@ -1704,17 +1755,27 @@ impl ChainEvalLoopState {
         }) else {
             return false;
         };
-        let (cloned, restamped) = clone_memoized_duplicate_chain(
+        let (cloned, restamped_raw, restamped_post) = clone_memoized_duplicate_chain(
             &chains[prev_idx],
             chains[rep_idx].chain_id,
             idx,
             &chain.header,
-            (prev_idx != rep_idx).then_some(self.emitted_asym_diags[prev_idx].as_slice()),
+            (prev_idx != rep_idx).then_some((
+                self.emitted_asym_raw_diags[prev_idx].as_slice(),
+                self.emitted_asym_post_crop_diags[prev_idx].as_slice(),
+            )),
         );
-        diagnostics.extend(restamped.iter().cloned());
+        self.maybe_emit_rep_resolution_anchor(rep_idx, &restamped_raw, &restamped_post, diag_out);
+        diag_out.diagnostics.extend(restamped_raw.iter().cloned());
+        diag_out
+            .post_crop_diagnostics
+            .extend(restamped_post.iter().cloned());
         chains.push(cloned);
-        self.evaluated_diags.push(Vec::new());
-        self.emitted_asym_diags.push(restamped);
+        self.evaluated_raw_diags.push(Vec::new());
+        self.evaluated_full_post_crop_diags.push(Vec::new());
+        self.emitted_rep_post_crop.push(false);
+        self.emitted_asym_raw_diags.push(restamped_raw);
+        self.emitted_asym_post_crop_diags.push(restamped_post);
         self.equiv_contexts.push(ctx);
         true
     }
@@ -1724,24 +1785,43 @@ impl ChainEvalLoopState {
         idx: usize,
         ctx: ChainEquivContext,
         mut chain_dto: ChainViabilityDto,
-        chain_diags: Vec<ConstructDiagnosticItemDto>,
+        chain_diags: ChainTwoSliceDiagnostics,
         chains: &mut Vec<ChainViabilityDto>,
-        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        diag_out: &mut ReportDiagnosticOutputs<'_>,
     ) {
         if let Some(rep_idx) = self.canonical_rep_idx(idx, ctx) {
             chain_dto.identical_to_chain_id = Some(chains[rep_idx].chain_id);
             chain_dto.backup_orthologs.clear();
-            let asym_diags = filter_category_complete_asymmetric_diagnostics(
-                &self.evaluated_diags[rep_idx],
-                chain_diags,
+            let asym_raw = filter_category_complete_asymmetric_diagnostics(
+                &self.evaluated_raw_diags[rep_idx],
+                chain_diags.raw,
             );
-            diagnostics.extend(asym_diags.iter().cloned());
-            self.evaluated_diags.push(Vec::new());
-            self.emitted_asym_diags.push(asym_diags);
+            let asym_post = filter_category_complete_asymmetric_diagnostics(
+                &self.evaluated_full_post_crop_diags[rep_idx],
+                chain_diags.full_post_crop,
+            );
+            self.maybe_emit_rep_resolution_anchor(rep_idx, &asym_raw, &asym_post, diag_out);
+            diag_out.diagnostics.extend(asym_raw.iter().cloned());
+            diag_out
+                .post_crop_diagnostics
+                .extend(asym_post.iter().cloned());
+            self.evaluated_raw_diags.push(Vec::new());
+            self.evaluated_full_post_crop_diags.push(Vec::new());
+            self.emitted_rep_post_crop.push(false);
+            self.emitted_asym_raw_diags.push(asym_raw);
+            self.emitted_asym_post_crop_diags.push(asym_post);
         } else {
-            diagnostics.extend(chain_diags.iter().cloned());
-            self.evaluated_diags.push(chain_diags);
-            self.emitted_asym_diags.push(Vec::new());
+            let dedup_post =
+                dedup_post_crop_against_raw(&chain_diags.raw, chain_diags.full_post_crop.clone());
+            let emitted_any_post = !dedup_post.is_empty();
+            diag_out.diagnostics.extend(chain_diags.raw.iter().cloned());
+            diag_out.post_crop_diagnostics.extend(dedup_post);
+            self.evaluated_raw_diags.push(chain_diags.raw);
+            self.evaluated_full_post_crop_diags
+                .push(chain_diags.full_post_crop);
+            self.emitted_rep_post_crop.push(emitted_any_post);
+            self.emitted_asym_raw_diags.push(Vec::new());
+            self.emitted_asym_post_crop_diags.push(Vec::new());
         }
         chains.push(chain_dto);
         self.equiv_contexts.push(ctx);
@@ -1824,23 +1904,38 @@ fn spines_share_3d_eval_state(
     }
 }
 
+type MemoizedAsymSlices<'a> = (
+    &'a [ConstructDiagnosticItemDto],
+    &'a [ConstructDiagnosticItemDto],
+);
+
 fn clone_memoized_duplicate_chain(
     prev_chain: &ChainViabilityDto,
     rep_chain_id: u32,
     idx: usize,
     header: &str,
-    asym_src: Option<&[ConstructDiagnosticItemDto]>,
-) -> (ChainViabilityDto, Vec<ConstructDiagnosticItemDto>) {
+    asym_src: Option<MemoizedAsymSlices<'_>>,
+) -> (
+    ChainViabilityDto,
+    Vec<ConstructDiagnosticItemDto>,
+    Vec<ConstructDiagnosticItemDto>,
+) {
     let cur_chain_id = u32::try_from(idx + 1).unwrap_or(1);
     let mut cloned = prev_chain.clone();
     cloned.chain_id = cur_chain_id;
     header.clone_into(&mut cloned.header);
     cloned.identical_to_chain_id = Some(rep_chain_id);
     cloned.backup_orthologs.clear();
-    let restamped = asym_src.map_or_else(Vec::new, |diags| {
-        restamp_chain_diagnostics(diags, cur_chain_id, header)
-    });
-    (cloned, restamped)
+    let (restamped_raw, restamped_post) = asym_src.map_or_else(
+        || (Vec::new(), Vec::new()),
+        |(raw, post)| {
+            (
+                restamp_chain_diagnostics(raw, cur_chain_id, header),
+                restamp_chain_diagnostics(post, cur_chain_id, header),
+            )
+        },
+    );
+    (cloned, restamped_raw, restamped_post)
 }
 
 fn restamp_chain_diagnostics(
@@ -1863,7 +1958,6 @@ fn restamp_chain_diagnostics(
 struct NormalizedDiagnosticKey<'a> {
     code: &'a str,
     severity: ConstructDiagnosticSeverity,
-    construct_state: Option<ConstructDiagnosticState>,
     span: Option<ConstructSpan1>,
     message: &'a str,
     remediation: Option<&'a str>,
@@ -1884,7 +1978,6 @@ fn normalized_by_category(
             .push(NormalizedDiagnosticKey {
                 code: &d.code,
                 severity: d.severity,
-                construct_state: d.construct_state,
                 span: d.span,
                 message: &d.message,
                 remediation: d.remediation.as_deref(),

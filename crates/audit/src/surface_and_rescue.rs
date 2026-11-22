@@ -1744,7 +1744,13 @@ fn assemble_chain_3d_surface_and_contacts(
         construct_topo_mask,
         atom_topo_mask,
     } = inputs;
-    let surf = proj.project_surface_summary(s, construct_residues);
+    let mut surf = proj.project_surface_summary(s, construct_residues);
+    surf.template_accession
+        .clone_from(&p3d_ctx.resolved_3d.primary_accession);
+    surf.template_source = p3d_ctx
+        .resolved_3d
+        .structure_source
+        .map(|src| src.as_str().to_owned());
     Chain3dSurfaceAndContacts {
         contact_positions: p3d_ctx.resolved_3d.cofactor_contact_positions.clone(),
         surface_audit: Some(surf),
