@@ -465,6 +465,35 @@ pub fn match_site_specific_protease_at(residues: &[Residue], pos: usize) -> Opti
     match_protease_at(residues, pos, false)
 }
 
+/// Matches all 7 non-Ulp1 canonical fusion-junction proteases (`TEV`, `HRV-3C`, `Thrombin`,
+/// `Factor Xa`, `Enterokinase`, `WELQut`, and `Sortase A`) at `0`-based index `pos` in `residues`.
+#[inline]
+#[must_use]
+pub(crate) fn match_fusion_protease_at(residues: &[Residue], pos: usize) -> Option<ProteaseCutHit> {
+    match_protease_at(residues, pos, false).or_else(|| match_sortase_at(residues, pos))
+}
+
+#[inline]
+fn match_sortase_at(residues: &[Residue], pos: usize) -> Option<ProteaseCutHit> {
+    let rem = &residues[pos..];
+    if rem.len() >= 5
+        && rem[0] == Residue::L
+        && rem[1] == Residue::P
+        && rem[2] != Residue::P
+        && rem[3] == Residue::T
+        && rem[4] == Residue::G
+    {
+        Some(ProteaseCutHit {
+            label: "Sortase A (LPXT↓G)",
+            motif_start: pos,
+            scissile_cut: pos + 4,
+            motif_recognition_end: pos + 5,
+        })
+    } else {
+        None
+    }
+}
+
 fn match_protease_at(
     residues: &[Residue],
     pos: usize,
@@ -535,20 +564,8 @@ fn match_protease_at(
             motif_recognition_end: pos + 4,
         });
     }
-    if allow_sortase
-        && rem.len() >= 5
-        && rem[0] == Residue::L
-        && rem[1] == Residue::P
-        && rem[2] != Residue::P
-        && rem[3] == Residue::T
-        && rem[4] == Residue::G
-    {
-        return Some(ProteaseCutHit {
-            label: "Sortase A (LPXT↓G)",
-            motif_start: pos,
-            scissile_cut: pos + 4,
-            motif_recognition_end: pos + 5,
-        });
+    if allow_sortase && let Some(hit) = match_sortase_at(residues, pos) {
+        return Some(hit);
     }
     None
 }
@@ -740,6 +757,68 @@ fn resolve_c_terminal_cassette(
         c_tags.clear();
     }
     (c_tags, c_protease, c_synthetic_start)
+}
+
+/// Pure affinity/epitope tag-only boundaries (excluding unanchored proteases and without
+/// `MIN_MATURE_CORE_LEN` zero-clamping), used by [`super::fusion_tags`] to separate genuine
+/// biological cargo from opposite-terminus synthetic affinity cassettes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TerminalTagOnlyBounds {
+    pub n_tag_end: usize,
+    pub c_tag_start: usize,
+}
+
+/// Scans terminal affinity/epitope tags (plus up to `MAX_JUNCTION_GS_LINKER` `{G,S}` spacers and
+/// `XhoI` `LE` scars before C-terminal poly-His) without protease absorption or `MIN_MATURE_CORE_LEN`
+/// zero-clamping.
+#[must_use]
+pub(crate) fn scan_terminal_tag_only_bounds(
+    residues: &[Residue],
+    outer_sp_end: Option<u16>,
+) -> TerminalTagOnlyBounds {
+    let seq_len = residues.len();
+    let anchor_base = usize::from(outer_sp_end.unwrap_or(0));
+    let n_scan_end = seq_len.min(TERMINAL_CASSETTE_SCAN_WINDOW);
+    let raw_n = collect_window_tag_candidates(residues, 0, n_scan_end, false);
+    let n_tags = filter_anchored_n_tags(raw_n, anchor_base);
+    let n_tag_end = if let Some(last_end) = n_tags.last().map(|t| t.end) {
+        let mut cursor = last_end;
+        let max_cursor = (last_end + MAX_JUNCTION_GS_LINKER).min(seq_len);
+        while cursor < max_cursor && matches!(residues[cursor], Residue::G | Residue::S) {
+            cursor += 1;
+        }
+        cursor
+    } else {
+        0
+    };
+
+    let c_scan_start = seq_len
+        .saturating_sub(TERMINAL_CASSETTE_SCAN_WINDOW)
+        .max(n_tag_end);
+    let raw_c = collect_window_tag_candidates(residues, c_scan_start, seq_len, true);
+    let c_tags = filter_anchored_c_tags(raw_c, seq_len);
+    let c_tag_start = if let Some(first_c) = c_tags.first() {
+        let mut cursor = first_c.start;
+        if first_c.is_poly_his
+            && cursor >= 2
+            && cursor - 2 >= n_tag_end
+            && residues[(cursor - 2)..cursor] == [Residue::L, Residue::E]
+        {
+            cursor -= 2;
+        }
+        let gs_floor = cursor.saturating_sub(MAX_JUNCTION_GS_LINKER).max(n_tag_end);
+        while cursor > gs_floor && matches!(residues[cursor - 1], Residue::G | Residue::S) {
+            cursor -= 1;
+        }
+        cursor
+    } else {
+        seq_len
+    };
+
+    TerminalTagOnlyBounds {
+        n_tag_end,
+        c_tag_start,
+    }
 }
 
 /// Scans up to `64 aa` at both termini of `residues` for affinity/epitope tags and site-specific
