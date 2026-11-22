@@ -484,7 +484,7 @@ const NEON_MOVEMASK_BIT_WEIGHTS: [u8; 16] =
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline]
 #[must_use]
-unsafe fn neon_movemask_u8(cmp: core::arch::aarch64::uint8x16_t) -> u16 {
+pub(super) unsafe fn neon_movemask_u8(cmp: core::arch::aarch64::uint8x16_t) -> u16 {
     use core::arch::aarch64::{
         vandq_u8, vgetq_lane_u16, vld1q_u8, vpaddq_u8, vreinterpretq_u16_u8,
     };

@@ -22,6 +22,7 @@ pub(crate) mod cigar_encode;
 pub mod colabfold_tsv;
 pub mod fasta_tsv;
 pub mod orphan_headers;
+pub mod pipelined_gzip;
 pub mod quartet_spool;
 pub mod quartet_types;
 pub(crate) mod record_source;
@@ -31,6 +32,10 @@ pub(crate) use a3m::{PendingRawA3mBlock, count_fasta_headers, flush_a3m_batch};
 pub use a3m::{build_cluster_from_a3m_bytes, parse_a3m_stream};
 pub use colabfold_tsv::parse_colabfold_tsv_stream;
 pub use fasta_tsv::parse_fasta_cluster_tsv;
+pub use pipelined_gzip::{
+    PIPELINED_GZIP_CHUNK_BYTES, PIPELINED_GZIP_MAX_BUFFERS, PipelinedGzipReader,
+    open_pipelined_gzip_reader,
+};
 pub use pvault_core::packed::packed_5bit_byte_len;
 pub use quartet_spool::{
     ClusterBucketId, MidBucketRouter, MidBucketSlot, parse_colabfold_tsv_quartet,

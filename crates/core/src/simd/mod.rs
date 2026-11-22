@@ -214,6 +214,7 @@ pub(super) fn max_u16_64_sse2(bins: &[u16; 64]) -> u16 {
 pub mod gaussian_splat;
 pub mod sha256_hw;
 pub mod soa_mask64;
+pub mod stockholm_gap;
 pub mod striped_dp;
 pub mod swar_pack;
 pub mod teddy;
@@ -221,6 +222,7 @@ pub mod teddy;
 pub use self::gaussian_splat::*;
 pub use self::sha256_hw::*;
 pub use self::soa_mask64::*;
+pub use self::stockholm_gap::*;
 pub use self::striped_dp::*;
 pub use self::swar_pack::*;
 pub use self::teddy::*;

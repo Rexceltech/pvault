@@ -5,18 +5,22 @@
     reason = "Criterion benchmark harness for synthetic UniRef30-style ingest and Phase 4 finalization"
 )]
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use pvault_core::types::{FamilyId, TaxId, TopologyMode};
 use pvault_ingest::a3m_ingest::{
-    ColabFoldTsvQuartet, QuartetCorpusLimits, parse_colabfold_tsv_quartet_into_writer_with_limits,
+    BufferedFileStream, ColabFoldTsvQuartet, QuartetCorpusLimits, open_pipelined_gzip_reader,
+    parse_colabfold_tsv_quartet_into_writer_with_limits,
 };
+use pvault_ingest::stockholm::parse_stockholm_stream;
 use pvault_storage::metadata::{
     CsrStringSpool, ExternalRunBudget, FamilyMappingMode, HeaderPageCodec, PreDecomposedMemberMeta,
     StreamingMetadataBuilder,
 };
 use pvault_storage::writer::VaultWriter;
 use std::hint::black_box;
-use std::io::Write as _;
+use std::io::{Cursor, Write as _};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::Path;
 
@@ -154,6 +158,148 @@ fn build_synthetic_uniref30_ffindex_dir(
     Ok(())
 }
 
+fn build_synthetic_gapped_stockholm(
+    num_families: usize,
+    seqs_per_family: usize,
+    aln_cols: usize,
+) -> Vec<u8> {
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let species = ["HUMAN", "MOUSE", "ECOLI", "YEAST", "ARATH", "DANRE"];
+    let mut out = Vec::with_capacity(num_families * seqs_per_family * (aln_cols + 96));
+    let mut row_buf = vec![b'.'; aln_cols];
+
+    for fam in 0..num_families {
+        writeln!(out, "# STOCKHOLM 1.0").expect("write");
+        writeln!(out, "#=GF ID Synth_Fam_{fam:04}").expect("write");
+        writeln!(out, "#=GF AC PF{:05}.12", 10_000 + fam).expect("write");
+        writeln!(
+            out,
+            "#=GF CC See http://pfam.example.org/family/PF{:05}",
+            10_000 + fam
+        )
+        .expect("write");
+
+        for seq in 0..seqs_per_family {
+            let sp = species[(fam + seq) % species.len()];
+            let tid = 9606 + ((fam + seq) % 256);
+            let acc_num = fam * seqs_per_family + seq;
+            let name = format!("A0A{acc_num:07X}_{sp}/12-131");
+            writeln!(out, "#=GS {name} AC A0A{acc_num:07X}.1").expect("write");
+            writeln!(
+                out,
+                "#=GS {name} DE Synthetic domain protein {fam} variant {seq}"
+            )
+            .expect("write");
+            writeln!(out, "#=GS {name} OS Organism_{tid} OX={tid}").expect("write");
+            writeln!(out, "#=GS {name} DR PDB; 1ABC A; 12-131;").expect("write");
+        }
+
+        // Realistic homologous 90%-gapped Pfam alignment: 120 conserved match columns inside a
+        // 1,200-column alignment, ~15% point substitutions, and occasional member insertions.
+        let active_residues = (aln_cols / 10).max(16);
+        for seq in 0..seqs_per_family {
+            let sp = species[(fam + seq) % species.len()];
+            let acc_num = fam * seqs_per_family + seq;
+            let name = format!("A0A{acc_num:07X}_{sp}/12-131");
+            for (c, slot) in row_buf.iter_mut().enumerate() {
+                *slot = if c % 4 == 0 { b'-' } else { b'.' };
+            }
+            for r in 0..active_residues {
+                let col = (r * 9 + 1) % aln_cols;
+                let aa_idx = if (r + seq) % 7 == 0 {
+                    (fam * 13 + seq * 3 + r * 7) % alphabet.len()
+                } else {
+                    (fam * 13 + r * 7) % alphabet.len()
+                };
+                row_buf[col] = alphabet[aa_idx];
+            }
+            if seq % 8 == 3 {
+                row_buf[(seq * 17 + 4) % aln_cols] = b'g';
+            }
+            write!(out, "{name:<28} ").expect("write");
+            out.extend_from_slice(&row_buf);
+            out.push(b'\n');
+        }
+        out.extend_from_slice(b"//\n");
+    }
+    out
+}
+
+struct ArcCursor {
+    data: std::sync::Arc<Vec<u8>>,
+    pos: usize,
+}
+
+impl std::io::Read for ArcCursor {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rem = &self.data[self.pos..];
+        let n = rem.len().min(buf.len());
+        buf[..n].copy_from_slice(&rem[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn bench_stockholm_ingest(c: &mut Criterion) {
+    let raw_sto = build_synthetic_gapped_stockholm(64, 256, 1_200);
+    let gz_tmp = tempfile::tempdir().expect("gz_tmp");
+    let gz_path = gz_tmp.path().join("synth_gapped_pfam.sto.gz");
+    let gz_bytes = {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw_sto).expect("write gz");
+        enc.finish().expect("finish gz")
+    };
+    std::fs::write(&gz_path, &gz_bytes).expect("write gz file");
+
+    let mut group = c.benchmark_group("ingest_stockholm");
+    group.sample_size(10);
+    group.throughput(Throughput::Bytes(raw_sto.len() as u64));
+
+    group.bench_function("ingest_stockholm_gapped_raw", |b| {
+        b.iter(|| {
+            let mut total_members = 0usize;
+            let clusters = parse_stockholm_stream(Cursor::new(black_box(&raw_sto)), |cluster| {
+                total_members += cluster.members.len();
+                Ok(())
+            })
+            .expect("parse_stockholm_stream raw");
+            black_box((clusters, total_members))
+        });
+    });
+
+    group.bench_function("ingest_stockholm_gapped_gz", |b| {
+        b.iter(|| {
+            let reader = BufferedFileStream::open(&gz_path).expect("open gz");
+            let mut total_members = 0usize;
+            let clusters = parse_stockholm_stream(reader, |cluster| {
+                total_members += cluster.members.len();
+                Ok(())
+            })
+            .expect("parse_stockholm_stream gz");
+            black_box((clusters, total_members))
+        });
+    });
+
+    let gz_arc = std::sync::Arc::new(gz_bytes);
+    group.bench_function("ingest_stockholm_gapped_gz_pipelined", |b| {
+        b.iter(|| {
+            let reader = open_pipelined_gzip_reader(ArcCursor {
+                data: std::sync::Arc::clone(&gz_arc),
+                pos: 0,
+            });
+            let mut total_members = 0usize;
+            let clusters = parse_stockholm_stream(reader, |cluster| {
+                total_members += cluster.members.len();
+                Ok(())
+            })
+            .expect("parse_stockholm_stream pipelined gz");
+            black_box((clusters, total_members))
+        });
+    });
+
+    group.finish();
+}
+
 fn bench_ingest(c: &mut Criterion) {
     // 1. Phase 4 Section 4 MetadataIndex external merge + seq_tax + bitmaps + gene index
     let phase4_fx = build_phase4_fixture(8_192);
@@ -221,5 +367,5 @@ fn bench_ingest(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_ingest);
+criterion_group!(benches, bench_ingest, bench_stockholm_ingest);
 criterion_main!(benches);

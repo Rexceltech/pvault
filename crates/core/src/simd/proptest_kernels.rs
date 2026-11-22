@@ -6,6 +6,9 @@ use super::soa_mask64::{
     eval_u16_range_mask64, eval_u32_adj_diff_range_mask64, eval_u32_adj_diff_range_mask64_scalar,
     first_mismatch_offset, minmax_raw_seq_biophys,
 };
+use super::stockholm_gap::{
+    extract_stockholm_non_gap_positions, extract_stockholm_non_gap_positions_scalar,
+};
 use super::striped_dp::{
     JointLocalSwScratch, JointLocalSwSimdParams, NEG_INF_I16, PrecomputedSimdRowI16,
     ScoreOnlySimdRowParams, ScoreOnlySimdRowParamsI16, ScoreOnlySimdRowState,
@@ -419,5 +422,44 @@ proptest! {
             prop_assert_eq!(&out_simd, &out_scalar);
             prop_assert!(out_simd.iter().all(|&b| b < 32));
         }
+    }
+
+    #[test]
+    fn proptest_stockholm_non_gap_simd_vs_scalar_parity(
+        raw_bytes in prop::collection::vec(any::<u8>(), 0..=513),
+        high_gap_idx in prop::collection::vec(0u8..40, 0..=513),
+    ) {
+        let mut c_simd = Vec::new();
+        let mut r_simd = Vec::new();
+        let mut c_ref = Vec::new();
+        let mut r_ref = Vec::new();
+        extract_stockholm_non_gap_positions(&raw_bytes, &mut c_simd, &mut r_simd)
+            .expect("simd extract");
+        extract_stockholm_non_gap_positions_scalar(&raw_bytes, &mut c_ref, &mut r_ref)
+            .expect("scalar extract");
+        prop_assert_eq!(&c_simd, &c_ref);
+        prop_assert_eq!(&r_simd, &r_ref);
+
+        // High-gap (90%+ '.'/'-') Stockholm distribution.
+        let gapped: Vec<u8> = high_gap_idx
+            .into_iter()
+            .map(|v| match v {
+                0..=27 => b'.',
+                28..=36 => b'-',
+                37 => b'A',
+                38 => b'c',
+                _ => b'*',
+            })
+            .collect();
+        c_simd.clear();
+        r_simd.clear();
+        c_ref.clear();
+        r_ref.clear();
+        extract_stockholm_non_gap_positions(&gapped, &mut c_simd, &mut r_simd)
+            .expect("simd extract gapped");
+        extract_stockholm_non_gap_positions_scalar(&gapped, &mut c_ref, &mut r_ref)
+            .expect("scalar extract gapped");
+        prop_assert_eq!(&c_simd, &c_ref);
+        prop_assert_eq!(&r_simd, &r_ref);
     }
 }

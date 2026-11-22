@@ -856,3 +856,66 @@ proptest::proptest! {
         }
     }
 }
+
+#[test]
+fn extract_stockholm_non_gap_positions_matches_scalar_across_all_bytes_and_lengths()
+-> anyhow::Result<()> {
+    // 1. All 256 byte values 0..=255 at every unaligned sub-slice offset 0..33.
+    let all_bytes: Vec<u8> = (0u8..=255).collect();
+    for start in 0..33 {
+        let slice = &all_bytes[start..];
+        let mut c_simd = Vec::new();
+        let mut r_simd = Vec::new();
+        let mut c_ref = Vec::new();
+        let mut r_ref = Vec::new();
+        extract_stockholm_non_gap_positions(slice, &mut c_simd, &mut r_simd)?;
+        extract_stockholm_non_gap_positions_scalar(slice, &mut c_ref, &mut r_ref)?;
+        assert_eq!(c_simd, c_ref, "cols mismatch at start={start}");
+        assert_eq!(r_simd, r_ref, "res mismatch at start={start}");
+    }
+
+    // 2. Every length 0..=257 with mixed '.', '-', uppercase, lowercase, and sentinel bytes.
+    for len in 0usize..=257 {
+        let mut row = Vec::with_capacity(len);
+        for i in 0..len {
+            let b = match i % 11 {
+                0 | 2 | 4 | 6 | 8 | 10 => b'.',
+                1 | 3 | 5 | 7 => b'-',
+                _ => b'A' + u8::try_from(i % 26).expect("i % 26 fits u8"),
+            };
+            row.push(b);
+        }
+        let mut c_simd = vec![999u32];
+        let mut r_simd = vec![Residue::A];
+        let mut c_ref = vec![999u32];
+        let mut r_ref = vec![Residue::A];
+        extract_stockholm_non_gap_positions(&row, &mut c_simd, &mut r_simd)?;
+        extract_stockholm_non_gap_positions_scalar(&row, &mut c_ref, &mut r_ref)?;
+        assert_eq!(c_simd, c_ref, "cols mismatch at len={len}");
+        assert_eq!(r_simd, r_ref, "res mismatch at len={len}");
+    }
+
+    // 3. All-gap and single-residue-at-every-position across 0..=70.
+    let mut row = vec![b'.'; 70];
+    for i in (0..70).step_by(3) {
+        row[i] = b'-';
+    }
+    let mut c_simd = Vec::new();
+    let mut r_simd = Vec::new();
+    extract_stockholm_non_gap_positions(&row, &mut c_simd, &mut r_simd)?;
+    assert!(c_simd.is_empty());
+    assert!(r_simd.is_empty());
+
+    for pos in 0..70 {
+        let saved = row[pos];
+        row[pos] = b'W';
+        c_simd.clear();
+        r_simd.clear();
+        extract_stockholm_non_gap_positions(&row, &mut c_simd, &mut r_simd)?;
+        assert_eq!(c_simd, vec![u32::try_from(pos).expect("fits u32")]);
+        assert_eq!(r_simd, vec![Residue::W]);
+        row[pos] = saved;
+    }
+
+    Ok(())
+}
