@@ -1101,7 +1101,6 @@ fn stream_all_grouped_clusters(
 
     let desc_policy = description_policy_for_select(&stmt.select);
     let cols = select_cols_slice(&stmt.select);
-    let tag_vault = group.targets.len() > 1;
     let mut sink = CliQuerySink::open(args.output.as_deref())?;
 
     if matches!(args.format, CliOutputFormat::Json) {
@@ -1142,10 +1141,8 @@ fn stream_all_grouped_clusters(
                 CLI_STREAM_CHUNK_SIZE as usize,
                 desc_policy,
                 |mut chunk| {
-                    if tag_vault {
-                        for c in &mut chunk {
-                            c.vault = Some(vname.clone());
-                        }
+                    for c in &mut chunk {
+                        c.vault = Some(vname.clone());
                     }
                     if !write_streamed_cluster_chunk(
                         &mut sink, args, group, &chunk, cols, &mut first,
@@ -1315,7 +1312,6 @@ fn stream_ordinal_all_sequences(
         .with_float_precision(fp)
         .with_projection(projection);
     let cols = select_cols_slice(&stmt.select);
-    let tag_vault = group.targets.len() > 1;
     let ordered_vaults: Vec<_> = if is_desc {
         eval.per_vault.iter().rev().collect()
     } else {
@@ -1330,7 +1326,7 @@ fn stream_ordinal_all_sequences(
         }
         let local_skip = remaining_skip;
         remaining_skip = 0;
-        let vault_tag = tag_vault.then_some(vname.as_str());
+        let vault_tag = Some(vname.as_str());
         let keep_going = if is_desc {
             stream_ordinal_bitmap_chunks(
                 report.bitmap.iter().rev(),

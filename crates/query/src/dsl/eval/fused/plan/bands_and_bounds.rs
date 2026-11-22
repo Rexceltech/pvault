@@ -556,13 +556,17 @@ fn push_terminal_window_soa_bounds(
             let Some((q_min, q_max)) = tp.bounds.positive_bounds_f32(abs_min, abs_max) else {
                 return;
             };
+            // Post-H5 terminus-intactness gating omits `Q74_C_TERM` on C-truncated fragments
+            // and `Q74_N_TERM` on N-truncated fragments even when `window_len >= seq_len`,
+            // whereas Section 6 whole-chain `charge_q` unconditionally includes both termini.
+            // Always apply the opposite-terminus shift regardless of `window_len` vs `max_l`
+            // so SoA prefiltering never false-negative prunes short truncated fragments.
             if q_min > abs_min + 0.05 {
-                let opp_min =
-                    if tp.terminus == TerminusKind::NTerm && u16::from(tp.window_len) < max_l {
-                        Q74_C_TERM
-                    } else {
-                        0.0
-                    };
+                let opp_min = if tp.terminus == TerminusKind::NTerm {
+                    Q74_C_TERM
+                } else {
+                    0.0
+                };
                 let safe_min = q_min + opp_min - r_m - 0.51;
                 if safe_min > -63.5 {
                     let pred = NumericPredicate::compare(CompOp::Ge, safe_min);
@@ -570,12 +574,11 @@ fn push_terminal_window_soa_bounds(
                 }
             }
             if q_max < abs_max - 0.05 {
-                let opp_max =
-                    if tp.terminus == TerminusKind::CTerm && u16::from(tp.window_len) < max_l {
-                        Q74_N_TERM
-                    } else {
-                        0.0
-                    };
+                let opp_max = if tp.terminus == TerminusKind::CTerm {
+                    Q74_N_TERM
+                } else {
+                    0.0
+                };
                 let safe_max = q_max + opp_max + r_m + 0.51;
                 if safe_max < 63.0 {
                     let pred = NumericPredicate::compare(CompOp::Le, safe_max);
