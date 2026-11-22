@@ -844,40 +844,47 @@ fn resolve_sequence_ensemble_3d_prefers_high_res_mutant_and_nmr_proinsulin_over_
 fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_metal_ties() {
     use pvault_core::types::{CofactorCode, P3dChainId};
     use pvault_storage::p3d::{
-        EnsembleResolutionSource, ResolvedSequenceEnsemble3D, ResolvedStructureEnsemble,
+        EnsembleResolutionSource, ResolvedSequenceEnsemble3D, StoredEnsemble3D,
     };
 
     let make_ctx = |cid: u32, res_a: f32, cofactors: &[&[u8]]| {
-        let mut ens = ResolvedStructureEnsemble::default();
-        ens.state0.seq_len = 120;
         let resolved = ResolvedSequenceEnsemble3D {
             source: EnsembleResolutionSource::LinkedStructureVault {
                 chain_id: P3dChainId::new(cid).unwrap(),
             },
-            ensemble: ens,
-            primary_accession: Some(format!("1TST_{cid}")),
-            secondary_accession: None,
             structure_source: Some(StructureSource::WwPdb),
-            resolution_angstroms: Some(res_a),
+            license: None,
+            chain_residues: Vec::new(),
+            ensemble: StoredEnsemble3D::default(),
+            states_3di: None,
+            span: None,
+            full_chain_len: Some(120),
+            seqres_n_lead: 0,
+            seqres_c_tail: 0,
             mean_plddt: None,
             mean_b_factor: Some(20.0),
-            canonical_start_1based: None,
-            canonical_end_1based: None,
+            resolution_angstroms: Some(res_a),
+            primary_accession: Some(format!("1TST_{cid}")),
+            secondary_accession: None,
             bound_cofactors: cofactors
                 .iter()
                 .map(|b| CofactorCode::from_ascii_const(b))
                 .collect(),
             cofactor_contact_positions: Vec::new(),
         };
-        crate::service::discovery::PrecomputedCluster3d::from_resolved_3d(resolved, None, None)
+        crate::service::discovery::PrecomputedCluster3d {
+            rep_residues: Vec::new(),
+            resolved_3d: resolved,
+            atoms0: Vec::new(),
+        }
     };
 
     let apo_18 = make_ctx(1, 1.8, &[]);
-    let akg_20 = make_ctx(2, 2.0, &[b"AKG"]);
-    let adp_mg_21 = make_ctx(3, 2.1, &[b"ADP", b"MG"]);
-    let bare_mg_20 = make_ctx(4, 2.0, &[b"MG"]);
-    let bare_mg_18 = make_ctx(5, 1.8, &[b"MG"]);
-    let inhibitor_20 = make_ctx(6, 2.0, &[b"OAS"]);
+    let akg_20 = make_ctx(2, 2.0, &[b"AKG".as_slice()]);
+    let adp_mg_21 = make_ctx(3, 2.1, &[b"ADP".as_slice(), b"MG".as_slice()]);
+    let bare_mg_20 = make_ctx(4, 2.0, &[b"MG".as_slice()]);
+    let bare_mg_18 = make_ctx(5, 1.8, &[b"MG".as_slice()]);
+    let inhibitor_20 = make_ctx(6, 2.0, &[b"OAS".as_slice()]);
 
     let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 95);
     let k_akg_20 = super::TemplateRankKey::from_precomputed_3d(&akg_20, 100, 95);

@@ -803,6 +803,27 @@ pub(crate) fn accept_propagated_holo_candidate(
     Some(propagated)
 }
 
+fn merge_direct_inhibitor_cofactors(
+    mut prop: ValidatedHoloCofactorResult,
+    inhibitor_only_direct: Option<&ValidatedHoloCofactorResult>,
+) -> ValidatedHoloCofactorResult {
+    if let Some(direct) = inhibitor_only_direct {
+        for &code in &direct.verified_cofactors {
+            if !prop.verified_cofactors.contains(&code) {
+                prop.verified_cofactors.push(code);
+            }
+        }
+        for (dst, &src) in prop
+            .cofactor_pocket_mask
+            .iter_mut()
+            .zip(direct.cofactor_pocket_mask.iter())
+        {
+            *dst |= src;
+        }
+    }
+    prop
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Resolves validated 3D biological cofactors and `cofactor_pocket_mask` for a chain.
     ///
@@ -845,23 +866,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ..ValidatedHoloCofactorResult::default()
             });
         };
-        let merge_with_direct = |mut prop: ValidatedHoloCofactorResult| {
-            if let Some(ref direct) = inhibitor_only_direct {
-                for &code in &direct.verified_cofactors {
-                    if !prop.verified_cofactors.contains(&code) {
-                        prop.verified_cofactors.push(code);
-                    }
-                }
-                for (dst, &src) in prop
-                    .cofactor_pocket_mask
-                    .iter_mut()
-                    .zip(direct.cofactor_pocket_mask.iter())
-                {
-                    *dst |= src;
-                }
-            }
-            prop
-        };
         let is_primary_apo_exp = primary_3d.is_some_and(|p3d_ctx| {
             p3d_ctx
                 .resolved_3d
@@ -890,7 +894,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 is_primary_apo_exp,
                 &mut seen_metal_pdb4s,
             ) {
-                return merge_with_direct(res);
+                return merge_direct_inhibitor_cofactors(res, inhibitor_only_direct.as_ref());
             }
         }
 
@@ -929,7 +933,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 is_primary_apo_exp,
                 &mut seen_metal_pdb4s,
             ) {
-                return merge_with_direct(res);
+                return merge_direct_inhibitor_cofactors(res, inhibitor_only_direct.as_ref());
             }
         }
 
