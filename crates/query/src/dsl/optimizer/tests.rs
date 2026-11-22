@@ -726,3 +726,66 @@ fn test_abs_not_pushdown_and_bound_extractor_parity() {
         )
     );
 }
+
+#[test]
+fn test_abs_programmatic_f32_overflow_classification() {
+    use crate::dsl::ast::{AbsPredicate, CanonicalFilterField as F, CompOp};
+
+    let mk_abs = |field, target, tol, op| {
+        FilterExpr::Abs(Box::new(AbsPredicate {
+            field,
+            target,
+            tol,
+            op,
+            window_len: 16,
+        }))
+    };
+
+    // Entire [c - d, c + d] strictly above f32::MAX
+    for (tol, op) in [(0.0, CompOp::Eq), (1.0, CompOp::Le), (1.0, CompOp::Lt)] {
+        assert_eq!(
+            optimize_filter_expr(&mk_abs(F::Gravy, 1e40, tol, op)).expr,
+            FilterExpr::Empty
+        );
+    }
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, 1e40, 1.0, CompOp::Gt)).expr,
+        FilterExpr::All
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Plddt, 1e40, 1.0, CompOp::Ge)).expr,
+        FilterExpr::parse("plddt BETWEEN 0 AND 100").expect("parse")
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, 1e40, 1.0, CompOp::Ne)).expr,
+        FilterExpr::All
+    );
+
+    // Interval strictly spanning all finite f32
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Plddt, 0.0, 1e40, CompOp::Le)).expr,
+        FilterExpr::parse("plddt BETWEEN 0 AND 100").expect("parse")
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Plddt, 0.0, 1e40, CompOp::Gt)).expr,
+        FilterExpr::Empty
+    );
+
+    // One-sided overflow: (-inf, 0.0] and [0.0, +inf)
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, -3e38, 3e38, CompOp::Le)).expr,
+        FilterExpr::parse("gravy <= 0").expect("parse")
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, -3e38, 3e38, CompOp::Gt)).expr,
+        FilterExpr::parse("gravy > 0").expect("parse")
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, 3e38, 3e38, CompOp::Le)).expr,
+        FilterExpr::parse("gravy >= 0").expect("parse")
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, 3e38, 3e38, CompOp::Gt)).expr,
+        FilterExpr::parse("gravy < 0").expect("parse")
+    );
+}

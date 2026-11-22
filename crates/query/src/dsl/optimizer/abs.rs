@@ -405,6 +405,89 @@ pub(crate) fn single_rounded_sum_f32(a: f64, b: f64) -> Option<f32> {
     rounded.is_finite().then(|| normalize_zero_f32(rounded))
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ArmSide {
+    Left = 0,
+    Right = 1,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum SumF32 {
+    NegOverflow,
+    Finite(f32),
+    PosOverflow,
+}
+
+#[inline]
+fn single_rounded_sum_f32_classified(a: f64, b: f64) -> SumF32 {
+    match single_rounded_sum_f32(a, b) {
+        Some(v) => SumF32::Finite(v),
+        None if (a + b).is_sign_positive() => SumF32::PosOverflow,
+        None => SumF32::NegOverflow,
+    }
+}
+
+fn lower_abs_float_arm<Taut, W>(
+    bound: f32,
+    side: ArmSide,
+    strict: bool,
+    domain: AbsFloatDomain,
+    taut: Taut,
+    wrap: W,
+) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    let verdict = match side {
+        ArmSide::Left => domain.classify_left_arm(bound, strict),
+        ArmSide::Right => domain.classify_right_arm(bound, strict),
+    };
+    let op = match (side, strict) {
+        (ArmSide::Left, true) => CompOp::Lt,
+        (ArmSide::Left, false) => CompOp::Le,
+        (ArmSide::Right, true) => CompOp::Gt,
+        (ArmSide::Right, false) => CompOp::Ge,
+    };
+    match verdict {
+        OuterArmVerdict::Empty => FilterExpr::Empty,
+        OuterArmVerdict::Tautology => taut(),
+        OuterArmVerdict::Bounded => FilterExpr::Pred(wrap(NumericPredicate::compare(op, bound))),
+    }
+}
+
+fn lower_abs_float_one_sided<Taut, W>(
+    bound: f32,
+    inner_side: ArmSide,
+    op: CompOp,
+    domain: AbsFloatDomain,
+    taut: Taut,
+    wrap: W,
+) -> FilterExpr
+where
+    Taut: FnOnce() -> FilterExpr,
+    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
+{
+    let outer_side = match inner_side {
+        ArmSide::Left => ArmSide::Right,
+        ArmSide::Right => ArmSide::Left,
+    };
+    match op {
+        CompOp::Le | CompOp::Lt => {
+            lower_abs_float_arm(bound, inner_side, op == CompOp::Lt, domain, taut, wrap)
+        }
+        CompOp::Ge | CompOp::Gt => {
+            lower_abs_float_arm(bound, outer_side, op == CompOp::Gt, domain, taut, wrap)
+        }
+        CompOp::Eq => lower_abs_float_eq(bound, bound, domain, wrap),
+        CompOp::Ne => match lower_abs_float_eq(bound, bound, domain, wrap) {
+            FilterExpr::Empty => FilterExpr::All,
+            eq_expr => FilterExpr::Not(Box::new(eq_expr)),
+        },
+    }
+}
+
 /// Lowers `ABS(<f32_field> - c) <op> d` using `f64`-parsed single-rounded nearest-`f32` endpoints
 /// intersected with the field's physical/parser domain (`INV-DSL-F32-EXACT-ORDER-4`,
 /// `INV-DSL-POSITIVE-ATOMIC-1`).
@@ -424,30 +507,49 @@ where
         };
     }
 
-    let (lo, hi) = if d == 0.0 {
-        let c32 = single_rounded_sum_f32(c, 0.0).unwrap_or(0.0);
-        (c32, c32)
+    let (lo_s, hi_s) = if d == 0.0 {
+        let c_s = single_rounded_sum_f32_classified(c, 0.0);
+        (c_s, c_s)
     } else {
-        let lo = single_rounded_sum_f32(c, -d).unwrap_or(f32::MIN);
-        let hi = single_rounded_sum_f32(c, d).unwrap_or(f32::MAX);
-        (lo, hi)
+        (
+            single_rounded_sum_f32_classified(c, -d),
+            single_rounded_sum_f32_classified(c, d),
+        )
     };
 
-    match abs.op {
-        CompOp::Le | CompOp::Lt => {
-            lower_abs_float_inner(lo, hi, matches!(abs.op, CompOp::Lt), domain, taut, wrap)
-        }
-        CompOp::Ge | CompOp::Gt => {
-            if d == 0.0 && abs.op == CompOp::Ge {
-                return taut();
+    match (lo_s, hi_s) {
+        (SumF32::Finite(lo), SumF32::Finite(hi)) => match abs.op {
+            CompOp::Le | CompOp::Lt => {
+                lower_abs_float_inner(lo, hi, matches!(abs.op, CompOp::Lt), domain, taut, wrap)
             }
-            lower_abs_float_outer(lo, hi, matches!(abs.op, CompOp::Gt), domain, taut, wrap)
-        }
-        CompOp::Eq => lower_abs_float_eq(lo, hi, domain, wrap),
-        CompOp::Ne => match lower_abs_float_eq(lo, hi, domain, wrap) {
-            FilterExpr::Empty => FilterExpr::All,
-            eq_expr => FilterExpr::Not(Box::new(eq_expr)),
+            CompOp::Ge | CompOp::Gt => {
+                if d == 0.0 && abs.op == CompOp::Ge {
+                    return taut();
+                }
+                lower_abs_float_outer(lo, hi, matches!(abs.op, CompOp::Gt), domain, taut, wrap)
+            }
+            CompOp::Eq => lower_abs_float_eq(lo, hi, domain, wrap),
+            CompOp::Ne => match lower_abs_float_eq(lo, hi, domain, wrap) {
+                FilterExpr::Empty => FilterExpr::All,
+                eq_expr => FilterExpr::Not(Box::new(eq_expr)),
+            },
         },
+        (SumF32::PosOverflow, _) | (_, SumF32::NegOverflow) => match abs.op {
+            CompOp::Le | CompOp::Lt | CompOp::Eq => FilterExpr::Empty,
+            CompOp::Ge | CompOp::Gt => taut(),
+            CompOp::Ne => FilterExpr::All,
+        },
+        (SumF32::NegOverflow, SumF32::PosOverflow) => match abs.op {
+            CompOp::Le | CompOp::Lt => taut(),
+            CompOp::Ge | CompOp::Gt | CompOp::Eq => FilterExpr::Empty,
+            CompOp::Ne => FilterExpr::All,
+        },
+        (SumF32::NegOverflow, SumF32::Finite(hi)) => {
+            lower_abs_float_one_sided(hi, ArmSide::Left, abs.op, domain, taut, wrap)
+        }
+        (SumF32::Finite(lo), SumF32::PosOverflow) => {
+            lower_abs_float_one_sided(lo, ArmSide::Right, abs.op, domain, taut, wrap)
+        }
     }
 }
 

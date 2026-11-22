@@ -1222,6 +1222,12 @@ fn test_protein_scope_chimeric_multichain_abs_and_optimizer_invariance() -> anyh
 
     // 1. Chimeric M:1 row-coupling & native positive `pe` (Option A excludes `c_dom_only`):
     assert!(eval_checked("protein(pe = 1 AND len = 62)").is_empty());
+    assert!(eval_checked("protein(ABS(pe - 1) <= 0 AND len = 62)").is_empty());
+    assert!(eval_checked("protein(ABS(pe - 1) <= 0 AND ABS(len - 62) <= 0)").is_empty());
+    assert_eq!(
+        eval_checked("protein(len = 50 AND (ABS(len - 62) <= 0 OR arch = 'PF00069'))"),
+        eval_checked("protein(len = 50 AND (len = 62 OR arch = 'PF00069'))")
+    );
     assert!(eval_checked("protein(pe = 2 AND len = 62)").contains(fx.c_chim));
     assert!(!eval_checked("protein(pe = 1 OR arch = 'PF00069')").contains(fx.c_dom_only));
 

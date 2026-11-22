@@ -93,6 +93,13 @@ fn expr_contains_domain_layer_pred<S: VaultStorage>(
 ) -> bool {
     match expr {
         FilterExpr::Pred(p) => is_domain_layer_pred(ctx, p),
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::ProteinScope,
+            );
+            expr_contains_domain_layer_pred(ctx, &lowered)
+        }
         FilterExpr::Not(inner)
         | FilterExpr::ClustersOf(inner)
         | FilterExpr::Chain(inner)
@@ -100,11 +107,9 @@ fn expr_contains_domain_layer_pred<S: VaultStorage>(
         FilterExpr::And(children) | FilterExpr::Or(children) => children
             .iter()
             .any(|c| expr_contains_domain_layer_pred(ctx, c)),
-        FilterExpr::All
-        | FilterExpr::Empty
-        | FilterExpr::Abs(_)
-        | FilterExpr::Handle(_)
-        | FilterExpr::Bitmap(_) => false,
+        FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
+            false
+        }
     }
 }
 
@@ -115,10 +120,16 @@ fn classify_protein_expr<S: VaultStorage>(
     match expr {
         FilterExpr::All
         | FilterExpr::Empty
-        | FilterExpr::Abs(_)
         | FilterExpr::Handle(_)
         | FilterExpr::Not(_)
         | FilterExpr::Protein(_) => ProteinExprLayer::Mixed,
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::ProteinScope,
+            );
+            classify_protein_expr(ctx, &lowered)
+        }
         FilterExpr::Chain(_) | FilterExpr::Bitmap(_) => ProteinExprLayer::FullLengthCoupled,
         FilterExpr::ClustersOf(inner) => {
             if expr_contains_domain_layer_pred(ctx, inner) {
@@ -164,10 +175,16 @@ fn is_chain_constant_protein_atom<S: VaultStorage>(
     match expr {
         FilterExpr::All
         | FilterExpr::Empty
-        | FilterExpr::Abs(_)
         | FilterExpr::Handle(_)
         | FilterExpr::Not(_)
         | FilterExpr::Protein(_) => true,
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::ProteinScope,
+            );
+            is_chain_constant_protein_atom(ctx, &lowered)
+        }
         FilterExpr::ClustersOf(inner) => expr_contains_domain_layer_pred(ctx, inner),
         FilterExpr::Pred(FieldPredicate::DescriptionFused(_))
         | FilterExpr::And(_)
@@ -185,10 +202,16 @@ fn expr_has_positive_full_length_leaf<S: VaultStorage>(
     match expr {
         FilterExpr::All
         | FilterExpr::Empty
-        | FilterExpr::Abs(_)
         | FilterExpr::Handle(_)
         | FilterExpr::Not(_)
         | FilterExpr::Protein(_) => false,
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::ProteinScope,
+            );
+            expr_has_positive_full_length_leaf(ctx, &lowered)
+        }
         FilterExpr::Chain(_) | FilterExpr::Bitmap(_) => true,
         FilterExpr::ClustersOf(inner) => !expr_contains_domain_layer_pred(ctx, inner),
         FilterExpr::Pred(FieldPredicate::DescriptionFused(fused)) => {
@@ -403,6 +426,13 @@ fn flatten_protein_and_items(children: &[FilterExpr], out: &mut Vec<FilterExpr>)
     for c in children {
         match c {
             FilterExpr::And(nested) => flatten_protein_and_items(nested, out),
+            FilterExpr::Abs(abs) => {
+                let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                    abs,
+                    crate::dsl::OptimizerUniverseScope::ProteinScope,
+                );
+                flatten_protein_and_items(std::slice::from_ref(&lowered), out);
+            }
             FilterExpr::Pred(FieldPredicate::DescriptionFused(fused))
                 if fused.preds.iter().any(|sp| sp.split_negation().1) =>
             {
@@ -577,6 +607,13 @@ impl CoupledMixedNode {
         chain_exprs: &mut Vec<FilterExpr>,
         full_exprs: &mut Vec<FilterExpr>,
     ) -> Self {
+        if let FilterExpr::Abs(abs) = expr {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::ProteinScope,
+            );
+            return Self::from_expr(ctx, &lowered, chain_exprs, full_exprs);
+        }
         if classify_protein_expr(ctx, expr) == ProteinExprLayer::FullLengthCoupled {
             let idx = full_exprs.len();
             full_exprs.push(expr.clone());
