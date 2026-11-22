@@ -230,10 +230,19 @@ impl<R: BufRead> RawStockholmFrameReader<R> {
             }
 
             let avail = self.reader.fill_buf()?;
-            let n = avail.len();
-            self.buf.extend_from_slice(avail);
+            // Bound every refill copied into `self.buf` to `giant_chunk` so callers passing a
+            // contiguous `&[u8]` or `Cursor<Mmap>` over multi-GiB files never bulk-copy the whole
+            // remaining corpus into heap memory when a giant superfamily or EOF tail misses the
+            // direct single-copy path. Chunked streams (<= 4 MiB) always satisfy `n == avail.len()`.
+            let n = avail.len().min(self.cfg.giant_chunk.max(1));
+            self.buf.extend_from_slice(&avail[..n]);
             self.reader.consume(n);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn buffered_len(&self) -> usize {
+        self.buf.len()
     }
 
     fn try_emit_direct_from_fill_buf(

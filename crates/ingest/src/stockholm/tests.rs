@@ -2,7 +2,9 @@ use super::arena::{
     FlatGsTable, REUSABLE_ARENA_CLAMP_BYTES, canonical_domain_instance_key,
     format_stockholm_member_accession,
 };
-use super::framing::{FramingConfig, StockholmBlockBuilder};
+use super::framing::{
+    FramingConfig, RawStockholmFrameReader, StockholmBlockBuilder, StockholmFrameEvent,
+};
 use super::*;
 use std::io::{BufRead, Cursor, Read};
 
@@ -1174,6 +1176,66 @@ fn test_flat_gs_table_and_builder_capacity_clamping() -> anyhow::Result<()> {
     assert!(
         builder.col_arena.capacity() * core::mem::size_of::<u32>() <= REUSABLE_ARENA_CLAMP_BYTES
     );
+    Ok(())
+}
+
+#[test]
+fn test_frame_reader_bounds_buffer_on_large_contiguous_cursor() -> anyhow::Result<()> {
+    use std::fmt::Write as _;
+    // Build a ~24 KiB contiguous single-family corpus (much larger than max_frame + giant_chunk)
+    // followed by a small second family without a trailing `//`, backed by `Cursor<&[u8]>` so
+    // `fill_buf()` always exposes the entire remaining slice.
+    let mut corpus = String::from("# STOCKHOLM 1.0\n#=GF AC PF99991.1\n#=GF ID Giant_Bounded\n");
+    for i in 0..320 {
+        let _ = writeln!(
+            corpus,
+            "SEQ_{i:04}/1-40   ACDEFGHIKLMNPQRSTVWY....ACDEFGHIKLMNPQRSTVWY"
+        );
+    }
+    corpus.push_str("//\n# STOCKHOLM 1.0\n#=GF AC PF99992.1\n#=GF ID Tail_No_Term\n");
+    for i in 0..64 {
+        let _ = writeln!(corpus, "TAIL_{i:03}/1-20   ACDEFGHIKLMNPQRSTVWY");
+    }
+
+    let cfg = FramingConfig {
+        max_frame: 1_024,
+        giant_chunk: 512,
+        min_giant_parallel: 256,
+    };
+    let bound = cfg.max_frame + cfg.giant_chunk;
+    let mut reader = RawStockholmFrameReader::new(Cursor::new(corpus.as_bytes()), cfg);
+    let mut slab = Vec::new();
+    let mut giant_chunks = 0usize;
+    let mut complete_frames = 0usize;
+    while let Some(ev) = reader.next_event(&mut slab)? {
+        assert!(
+            reader.buffered_len() <= bound,
+            "RawStockholmFrameReader buffered {} bytes > bound {} on contiguous Cursor",
+            reader.buffered_len(),
+            bound
+        );
+        match ev {
+            StockholmFrameEvent::GiantBlockChunk { .. } => giant_chunks += 1,
+            StockholmFrameEvent::CompleteFrameSpan { .. } => complete_frames += 1,
+        }
+    }
+    assert!(
+        giant_chunks >= 20,
+        "expected multi-refill giant chunking, got only {giant_chunks} chunks"
+    );
+    assert_eq!(
+        complete_frames, 0,
+        "tail block > max_frame also chunks cleanly"
+    );
+
+    // Verify full parse produces bit-identical output to legacy reference.
+    let expected = legacy_reference::parse_single_tier_parallel_build(corpus.as_bytes())?;
+    let mut actual = Vec::new();
+    parse_stockholm_stream_with_config(Cursor::new(corpus.as_bytes()), cfg, |c| {
+        actual.push(c);
+        Ok(())
+    })?;
+    assert_clusters_bit_identical(&actual, &expected);
     Ok(())
 }
 
