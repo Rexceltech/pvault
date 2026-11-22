@@ -13,9 +13,9 @@ use pvault_core::types::{
 use super::Parser;
 use super::lexer::{SpannedToken, Token};
 use crate::dsl::ast::{
-    AbsPredicate, ArchPattern, BoolPredicate, CanonicalFilterField, CompOp, ExactLiteral,
-    FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity, StringMatchPredicate,
-    TerminalWindowPredicate,
+    AbsPredicate, ArchPattern, BoolPredicate, BoundKind, CanonicalFilterField, CompOp,
+    ExactLiteral, FieldPredicate, FilterExpr, NumericPredicate, PredicatePolarity, RangeBound,
+    StringMatchPredicate, TerminalWindowPredicate,
 };
 
 #[inline]
@@ -76,8 +76,17 @@ impl<'a> Parser<'a> {
             ),
             Some(Token::Ident(s)) if s.eq_ignore_ascii_case("IN") => {
                 match self.tokens.get(look + 1).map(|t| &t.tok) {
-                    Some(Token::Number(_)) => true,
-                    Some(Token::LParen) => self.in_list_all_pure_u32_numbers(look + 2),
+                    Some(Token::Number(_) | Token::LBracket) => true,
+                    Some(Token::LParen) => {
+                        let is_num_interval = matches!(
+                            self.tokens.get(look + 2).map(|t| &t.tok),
+                            Some(Token::Number(_))
+                        ) && matches!(
+                            self.tokens.get(look + 3).map(|t| &t.tok),
+                            Some(Token::DotDot | Token::DotDotEq)
+                        );
+                        is_num_interval || self.in_list_all_pure_u32_numbers(look + 2)
+                    }
                     _ => false,
                 }
             }
@@ -341,6 +350,189 @@ impl<'a> Parser<'a> {
         Ok(NumericPredicate::between(min, max, polarity))
     }
 
+    fn consume_bracketed_interval_separator(
+        &mut self,
+        field_name: &str,
+        open_off: usize,
+    ) -> anyhow::Result<()> {
+        match self.next() {
+            Some(SpannedToken {
+                tok: Token::DotDot, ..
+            }) => Ok(()),
+            Some(SpannedToken {
+                tok: Token::DotDotEq,
+                offset,
+            }) => anyhow::bail!(
+                "Bracketed interval for '{field_name}' at byte offset {offset} must use '..' (not '..='); use ']' for an inclusive upper bound (e.g. '{field_name} IN [lo..hi]' or '{field_name} IN (lo..hi]')"
+            ),
+            Some(SpannedToken {
+                tok: Token::Comma,
+                offset,
+            }) => anyhow::bail!(
+                "Expected '..' in bracketed interval for '{field_name}' at byte offset {offset}, found Comma (for value lists use parentheses: '{field_name} IN (v1, v2)')"
+            ),
+            Some(other) => anyhow::bail!(
+                "Expected '..' in bracketed interval for '{field_name}' at byte offset {}, found {:?}",
+                other.offset,
+                other.tok
+            ),
+            None => anyhow::bail!(
+                "Unclosed interval for '{field_name}' starting at byte offset {open_off} (expected '..' and upper bound)"
+            ),
+        }
+    }
+
+    fn consume_bracketed_interval_close(
+        &mut self,
+        field_name: &str,
+        open_off: usize,
+    ) -> anyhow::Result<BoundKind> {
+        match self.next() {
+            Some(SpannedToken {
+                tok: Token::RParen, ..
+            }) => Ok(BoundKind::Excluded),
+            Some(SpannedToken {
+                tok: Token::RBracket,
+                ..
+            }) => Ok(BoundKind::Included),
+            Some(other) => anyhow::bail!(
+                "Expected closing ')' or ']' in bracketed interval for '{field_name}' at byte offset {}, found {:?}",
+                other.offset,
+                other.tok
+            ),
+            None => anyhow::bail!(
+                "Unclosed interval for '{field_name}' starting at byte offset {open_off} (expected ')' or ']')"
+            ),
+        }
+    }
+
+    fn validate_interval_bounds<T: PartialOrd>(
+        field_name: &str,
+        lo_off: usize,
+        lo: &RangeBound<T>,
+        hi: &RangeBound<T>,
+    ) -> anyhow::Result<()> {
+        match lo.value.partial_cmp(&hi.value) {
+            Some(std::cmp::Ordering::Less) => Ok(()),
+            Some(std::cmp::Ordering::Equal) => {
+                if lo.kind == BoundKind::Excluded || hi.kind == BoundKind::Excluded {
+                    anyhow::bail!(
+                        "Empty degenerate interval for '{field_name}' at byte offset {lo_off}: equal endpoints require closed brackets '[x..x]' (use '=' instead of open/half-open '(x..x)', '(x..x]', or '[x..x)')"
+                    );
+                }
+                Ok(())
+            }
+            Some(std::cmp::Ordering::Greater) | None => anyhow::bail!(
+                "Invalid interval for '{field_name}' at byte offset {lo_off}: lower bound exceeds upper bound"
+            ),
+        }
+    }
+
+    fn parse_bracketed_interval<T, F>(
+        &mut self,
+        field_name: &str,
+        lo_kind: BoundKind,
+        polarity: PredicatePolarity,
+        parse_val: &F,
+    ) -> anyhow::Result<NumericPredicate<T>>
+    where
+        T: PartialOrd + Copy,
+        F: Fn(&str, &str, usize) -> anyhow::Result<T>,
+    {
+        let open_off = self
+            .next()
+            .ok_or_else(|| {
+                anyhow::anyhow!("Expected '(' or '[' to start interval for '{field_name}'")
+            })?
+            .offset;
+
+        let lo_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected lower bound in interval for '{field_name}' starting at byte offset {open_off}"
+            )
+        })?;
+        let Some(lo_str) = token_scalar_str(&lo_sp.tok) else {
+            anyhow::bail!(
+                "Expected numeric lower bound in interval for '{field_name}' at byte offset {}, found {:?}",
+                lo_sp.offset,
+                lo_sp.tok
+            );
+        };
+        let min = parse_val(field_name, lo_str, lo_sp.offset)?;
+
+        self.consume_bracketed_interval_separator(field_name, open_off)?;
+
+        let hi_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected upper bound after '..' in interval for '{field_name}' starting at byte offset {open_off}"
+            )
+        })?;
+        let Some(hi_str) = token_scalar_str(&hi_sp.tok) else {
+            anyhow::bail!(
+                "Expected numeric upper bound in interval for '{field_name}' at byte offset {}, found {:?}",
+                hi_sp.offset,
+                hi_sp.tok
+            );
+        };
+        let max = parse_val(field_name, hi_str, hi_sp.offset)?;
+        let hi_kind = self.consume_bracketed_interval_close(field_name, open_off)?;
+
+        let lo = RangeBound {
+            value: min,
+            kind: lo_kind,
+        };
+        let hi = RangeBound {
+            value: max,
+            kind: hi_kind,
+        };
+        Self::validate_interval_bounds(field_name, lo_sp.offset, &lo, &hi)?;
+        Ok(NumericPredicate::interval(lo, hi, polarity))
+    }
+
+    fn parse_numeric_in_clause<T, F>(
+        &mut self,
+        field_name: &str,
+        in_off: usize,
+        polarity: PredicatePolarity,
+        parse_val: &F,
+    ) -> anyhow::Result<NumericPredicate<T>>
+    where
+        T: PartialOrd + Copy,
+        F: Fn(&str, &str, usize) -> anyhow::Result<T>,
+    {
+        match self.peek().map(|t| &t.tok) {
+            Some(Token::LBracket) => {
+                return self.parse_bracketed_interval(
+                    field_name,
+                    BoundKind::Included,
+                    polarity,
+                    parse_val,
+                );
+            }
+            Some(Token::LParen) => {
+                if matches!(
+                    self.tokens.get(self.idx + 2).map(|t| &t.tok),
+                    Some(Token::DotDot | Token::DotDotEq)
+                ) {
+                    return self.parse_bracketed_interval(
+                        field_name,
+                        BoundKind::Excluded,
+                        polarity,
+                        parse_val,
+                    );
+                }
+                return self.parse_numeric_in_set(field_name, in_off, polarity, parse_val);
+            }
+            _ => {}
+        }
+        let lo_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected range start after 'IN' for '{field_name}' at byte offset {in_off}"
+            )
+        })?;
+        self.parse_dotdot_range(field_name, lo_sp, polarity, parse_val)
+    }
+
     pub(super) fn parse_numeric_predicate<T, F>(
         &mut self,
         field_name: &str,
@@ -356,21 +548,7 @@ impl<'a> Parser<'a> {
         }
 
         if let Some(in_off) = self.consume_ident_eq("IN") {
-            if matches!(
-                self.peek(),
-                Some(SpannedToken {
-                    tok: Token::LParen,
-                    ..
-                })
-            ) {
-                return self.parse_numeric_in_set(field_name, in_off, polarity, &parse_val);
-            }
-            let lo_sp = self.next().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Expected range start after 'IN' for '{field_name}' at byte offset {in_off}"
-                )
-            })?;
-            return self.parse_dotdot_range(field_name, lo_sp, polarity, &parse_val);
+            return self.parse_numeric_in_clause(field_name, in_off, polarity, &parse_val);
         }
 
         if let Some(bet_off) = self.consume_ident_eq("BETWEEN") {
