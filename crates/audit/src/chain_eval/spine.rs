@@ -10,25 +10,35 @@ use crate::sibling_assembly::{
     MIN_QUATERNARY_CA_CONTACTS, QUATERNARY_CA_CONTACT_DIST_A, ResolvedAssemblyChain,
     SubunitEquivalencePartition, has_min_interchain_ca_contacts, transform_backbone_atoms,
 };
-use crate::surface_and_rescue::{PrecomputedChainSpineCore, single_non_signal_tm_span};
+use crate::surface_and_rescue::{
+    AfdbDisorderTrack, DualTrackTemplateResolveSpec, PrecomputedChainSpineCore,
+    ResolvedDualTrackTemplates, SpineCoreBuildSpec, single_non_signal_tm_span,
+};
+use pvault_3d::PerResidue3dQuality;
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, ConstructCompartmentIntent, SignalPeptideOverride, SolubleCoreCropDto,
-    TopologySpanKind, compute_soluble_core_crop_ignoring_tm_with_sp,
+    BiophysicsSummaryDto, CleavageEvalOptions, ConstructCompartmentIntent, SignalPeptideOverride,
+    SolubleCoreCropDto, TopologySpanKind, compute_soluble_core_crop_ignoring_tm_with_sp,
     compute_soluble_core_crop_with_anchors_sp_and_intent, count_tm_helices_19_with_sp,
+    evaluate_cleavage_and_mature_profile_with_options, resolve_signal_peptide_residues,
+    signal_peptide_cleavage_pos,
 };
 use pvault_core::types::{
     ASM_OP_BIOMT_ASSEMBLY1, ClusterId, P3dChainId, PolypeptideSlice, RawAssemblyOp,
-    RawChainAssemblyMeta, Residue, SeqId, TOPOLOGY_TM_SENTINEL, unpack_topology_sp,
-    unpack_topology_tm,
+    RawChainAssemblyMeta, Residue, SeqHash64, SeqId, StructureSource, TOPOLOGY_TM_SENTINEL,
+    unpack_topology_sp, unpack_topology_tm,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::service::VaultService;
 use pvault_query::service::colabfold::ChainClusterHitCsr;
 use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_query::service::structure3d::{AfdbDisorderRankKey, TemplateRankKey};
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
+use pvault_storage::p3d::{
+    AfdbModelSelector, CrossTableJoinKey, LocalP3dMmapStorage, P3dChainSelector,
+    P3dStructuralSearchHitDto, StructureVaultReader,
+};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -217,13 +227,11 @@ fn apply_type1_intent_oriented_crop(
         ConstructCompartmentIntent::Cytosolic => {
             let intra_start_1b = tm1_span.end_1based().saturating_add(1);
             let folded_3d = spine
-                .pre_resolved_3d
-                .as_deref()
-                .zip(spine.core.projection.as_ref())
-                .and_then(|(p3d, proj)| {
+                .core
+                .disorder_track(spine.pre_resolved_3d.as_deref())
+                .and_then(|track| {
                     crate::crop_3d::has_folded_3d_intracellular_core(
-                        p3d,
-                        proj,
+                        track,
                         construct_slice.len(),
                         intra_start_1b,
                         &spine.core.anchors,
@@ -242,15 +250,11 @@ fn apply_type1_intent_oriented_crop(
         spine.core.sp_override,
         intent,
     );
-    if let (Some(p3d), Some(proj)) = (
-        spine.pre_resolved_3d.as_deref(),
-        spine.core.projection.as_ref(),
-    ) {
+    if let Some(track) = spine.core.disorder_track(spine.pre_resolved_3d.as_deref()) {
         crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             crop,
             construct_slice.len(),
-            p3d,
-            proj,
+            track,
             &spine.core.anchors,
             None,
         );
@@ -354,36 +358,280 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         }
     }
+}
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "tm_score in [0.0, 1.0] scaled by 1000 fits cleanly in i32"
-    )]
+const MAX_EXP_PROMOTION_CANDIDATES: usize = 8;
+const MAX_AFDB_DISORDER_CANDIDATE_LOADS: usize = 2;
+
+/// Closed 3-state FASTA header 3D template pinning classification (`INV-3D-TEMPLATE-TIER-RANK-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum HeaderTemplatePin {
+    /// `UniProt` accession/entry or arbitrary construct label; participates in unified tiered ranking.
+    Unpinned = 0,
+    /// Explicit `AlphaFold` selector (e.g., `AF-P01308-F1`).
+    ExplicitAfdb = 1,
+    /// Explicit `.p3d` chain ID (`chain_42`) or 4-character PDB chain (`2KQP_A`, `1BTL_A`).
+    ExplicitChainOrPdb = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<HeaderTemplatePin>>() == 1);
+
+fn is_explicit_pdb_chain_token(tok: &str) -> bool {
+    let trimmed = tok
+        .trim()
+        .strip_prefix("pdb|")
+        .or_else(|| tok.trim().strip_prefix("PDB|"))
+        .unwrap_or_else(|| tok.trim());
+    let base = trimmed.split('/').next().unwrap_or(trimmed);
+    let Some((stem, chain)) = base.split_once('_') else {
+        return false;
+    };
+    let sb = stem.as_bytes();
+    sb.len() == 4
+        && sb[0].is_ascii_digit()
+        && sb[0] != b'0'
+        && sb.iter().all(u8::is_ascii_alphanumeric)
+        && !chain.is_empty()
+        && chain.len() <= 4
+        && chain.as_bytes().iter().all(u8::is_ascii_alphanumeric)
+}
+
+impl HeaderTemplatePin {
+    fn classify(header: &str) -> (Self, Option<&str>) {
+        let Some(tok) = header.split_whitespace().next() else {
+            return (Self::Unpinned, None);
+        };
+        if AfdbModelSelector::parse(tok).is_some() {
+            return (Self::ExplicitAfdb, Some(tok));
+        }
+        if matches!(
+            P3dChainSelector::parse(tok),
+            Some(P3dChainSelector::ByChainId(_))
+        ) || is_explicit_pdb_chain_token(tok)
+        {
+            return (Self::ExplicitChainOrPdb, Some(tok));
+        }
+        (Self::Unpinned, Some(tok))
+    }
+}
+
+/// Resolves the 0-based post-signal-peptide start index (`0` when absent or curated negative)
+/// honoring N-terminal cassette tags such as `13-aa MGSSHHHHHHSSG` ahead of a buried signal
+/// peptide (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-AUDIT-PARITY-3`).
+fn resolve_cassette_aware_sp_cleavage_pos(
+    construct_slice: PolypeptideSlice<'_>,
+    sp_override: SignalPeptideOverride,
+) -> usize {
+    if matches!(
+        sp_override,
+        SignalPeptideOverride::Curated {
+            has_signal_peptide: false,
+            ..
+        }
+    ) || !construct_slice.termini().has_intact_n_term()
+    {
+        return 0;
+    }
+    let resolved_sp = resolve_signal_peptide_residues(construct_slice, sp_override);
+    if resolved_sp.has_signal_peptide && resolved_sp.cleavage_end > 0 {
+        return usize::from(resolved_sp.cleavage_end);
+    }
+    let cleavage = evaluate_cleavage_and_mature_profile_with_options(
+        construct_slice,
+        ConstructCompartmentIntent::Cytosolic,
+        CleavageEvalOptions {
+            sp_override,
+            ..CleavageEvalOptions::default()
+        },
+    );
+    let residues = construct_slice.residues();
+    let Some(core_span) = cleavage.target_core_span else {
+        return 0;
+    };
+    let core_s0 = usize::from(core_span.start_1based().saturating_sub(1));
+    if core_s0 == 0 || core_s0 >= residues.len() {
+        return 0;
+    }
+    let Some(sp_rel) =
+        signal_peptide_cleavage_pos(PolypeptideSlice::full_length(&residues[core_s0..]))
+    else {
+        return 0;
+    };
+    core_s0
+        .saturating_add(usize::from(sp_rel))
+        .min(residues.len())
+}
+
+/// Computes dimensionally homogeneous post-SP effective coverage for a Stage-5 structural hit.
+fn structural_hit_effective_cov_pct(
+    hit: &P3dStructuralSearchHitDto,
+    construct_len: usize,
+    sp_cleavage_pos: usize,
+    is_experimental: bool,
+) -> u8 {
+    let raw_cov = hit.cov_query.min(100);
+    let mature_len = construct_len.saturating_sub(sp_cleavage_pos);
+    if !is_experimental || sp_cleavage_pos == 0 || mature_len == 0 || raw_cov < 50 {
+        return raw_cov;
+    }
+    let q_s = usize::from(hit.query_span.start_1based());
+    let q_e = usize::from(hit.query_span.end_1based());
+    let mat_s = sp_cleavage_pos.saturating_add(1);
+    let mat_e = construct_len;
+    let overlap = if q_e >= mat_s && mat_e >= q_s {
+        q_e.min(mat_e) - q_s.max(mat_s) + 1
+    } else {
+        0
+    };
+    let mature_aligned = overlap.min(hit.aln_len as usize);
+    let mature_cov =
+        u8::try_from(((mature_aligned.saturating_mul(100)) / mature_len).min(100)).unwrap_or(100);
+    raw_cov.max(mature_cov)
+}
+
+fn optimistic_exp_cov_pct(span_len: u16, construct_len: usize, sp_cleavage_pos: usize) -> u8 {
+    if construct_len == 0 {
+        return 0;
+    }
+    let s = usize::from(span_len);
+    let raw = u8::try_from(((s.min(construct_len).saturating_mul(100)) / construct_len).min(100))
+        .unwrap_or(100);
+    let mature_len = construct_len.saturating_sub(sp_cleavage_pos);
+    if sp_cleavage_pos > 0 && mature_len > 0 && raw >= 50 {
+        let mature = u8::try_from(((s.min(mature_len).saturating_mul(100)) / mature_len).min(100))
+            .unwrap_or(100);
+        raw.max(mature)
+    } else {
+        raw
+    }
+}
+
+fn evaluate_precomputed_rank_key(
+    p3d_ctx: &PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    sp_cleavage_pos: usize,
+) -> TemplateRankKey {
+    let proj = AtomConstructProjection::build(p3d_ctx, construct_residues);
+    let cov = proj.projected_identity_and_coverage(
+        p3d_ctx.active_3d_residues(),
+        construct_residues,
+        sp_cleavage_pos,
+    );
+    let is_exp = p3d_ctx
+        .resolved_3d
+        .structure_source
+        .is_some_and(StructureSource::is_experimental);
+    TemplateRankKey::from_precomputed_3d(p3d_ctx, cov.pct_id_1d, cov.effective_cov_pct(is_exp))
+}
+
+fn validate_afdb_disorder_candidate(
+    loaded: PrecomputedCluster3d,
+    construct_residues: &[Residue],
+) -> Option<AfdbDisorderTrack> {
+    if loaded
+        .resolved_3d
+        .structure_source
+        .is_some_and(StructureSource::is_experimental)
+    {
+        return None;
+    }
+    if !matches!(
+        loaded.quality_track(),
+        PerResidue3dQuality::PredictedPlddt(_)
+    ) {
+        return None;
+    }
+    let proj = AtomConstructProjection::build(&loaded, construct_residues);
+    let cov =
+        proj.projected_identity_and_coverage(loaded.active_3d_residues(), construct_residues, 0);
+    if !cov.meets_afdb_disorder_gate(construct_residues.len()) {
+        return None;
+    }
+    Some(AfdbDisorderTrack {
+        p3d: std::sync::Arc::new(loaded),
+        projection: proj,
+    })
+}
+
+fn precomputed_chain_id(p3d_ctx: &PrecomputedCluster3d) -> P3dChainId {
+    let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+        p3d_ctx.resolved_3d.source;
+    chain_id
+}
+
+fn push_accession_probes_for_template<'a>(
+    p3d_ctx: &'a PrecomputedCluster3d,
+    out: &mut Vec<&'a str>,
+) {
+    let mut push = |raw: &'a str| {
+        let t = raw.trim();
+        if !t.is_empty() && !out.iter().any(|ex| ex.eq_ignore_ascii_case(t)) {
+            out.push(t);
+        }
+    };
+    if let Some(sec) = p3d_ctx.resolved_3d.secondary_accession.as_deref() {
+        push(sec);
+    }
+    if let Some(prim) = p3d_ctx.resolved_3d.primary_accession.as_deref() {
+        push(prim);
+        if let Some(af) = AfdbModelSelector::parse(prim) {
+            push(af.ac);
+        }
+    }
+}
+
+fn push_optimistic_exp_candidate(
+    candidates: &mut Vec<(P3dChainId, TemplateRankKey)>,
+    cid: P3dChainId,
+    key: TemplateRankKey,
+) {
+    if let Some(existing) = candidates.iter_mut().find(|(c, _)| *c == cid) {
+        if key < existing.1 {
+            existing.1 = key;
+        }
+    } else {
+        candidates.push((cid, key));
+    }
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_stage5_structural_3d_fallback(
         self,
         chain_residues: &[Residue],
-        structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
+        structural_hits: &[P3dStructuralSearchHitDto],
+        sp_cleavage_pos: usize,
     ) -> Option<PrecomputedCluster3d> {
-        let mut eligible: Vec<&pvault_storage::p3d::P3dStructuralSearchHitDto> = structural_hits
+        let p3d_view = self.structure_vault().map(|p| p.index_view());
+        let mut eligible: Vec<(&P3dStructuralSearchHitDto, TemplateRankKey)> = structural_hits
             .iter()
             .filter(|h| h.pct_id_1d >= 40 && h.cov_query >= 50)
+            .map(|h| {
+                let is_exp = p3d_view
+                    .as_ref()
+                    .and_then(|v| {
+                        P3dChainId::new(h.chain_id)
+                            .and_then(|c| v.soa_3d().source(c.get() as usize))
+                    })
+                    .map_or_else(
+                        || StructureSource::is_experimental_label(&h.source),
+                        StructureSource::is_experimental,
+                    );
+                let eff_cov = structural_hit_effective_cov_pct(
+                    h,
+                    chain_residues.len(),
+                    sp_cleavage_pos,
+                    is_exp,
+                );
+                let key = TemplateRankKey::from_structural_hit(h, p3d_view.as_ref(), eff_cov);
+                (h, key)
+            })
             .collect();
         if eligible.is_empty() {
             return None;
         }
-        eligible.sort_unstable_by_key(|h| {
-            let tm_milli = (h.tm_score.clamp(0.0, 1.0) * 1000.0).round() as i32;
-            (
-                core::cmp::Reverse(h.pct_id_1d),
-                core::cmp::Reverse(h.cov_query),
-                core::cmp::Reverse(pvault_core::types::StructureSource::is_experimental_label(
-                    &h.source,
-                )),
-                core::cmp::Reverse(tm_milli),
-                h.chain_id,
-            )
-        });
-        for hit in eligible {
+        eligible.sort_unstable_by_key(|&(_, key)| key);
+        for (hit, _) in eligible {
             let Some(p3d_cid) = P3dChainId::new(hit.chain_id) else {
                 continue;
             };
@@ -398,6 +646,293 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         None
     }
 
+    fn collect_unpinned_exp_candidates(
+        self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+        incumbent: Option<&PrecomputedCluster3d>,
+        sp_cleavage_pos: usize,
+    ) -> Vec<(P3dChainId, TemplateRankKey)> {
+        let residues = spec.construct_slice.residues();
+        let construct_len = residues.len();
+        let construct_len_u16 = u16::try_from(construct_len).unwrap_or(u16::MAX);
+        let p3d_view = p3d.index_view();
+        let soa = p3d_view.soa_3d();
+        let chains = p3d_view.chains();
+        let incumbent_cid = incumbent.map(precomputed_chain_id);
+        let mut out: Vec<(P3dChainId, TemplateRankKey)> = Vec::new();
+
+        let mut add_exp_cid = |cid: P3dChainId, est_pct_id: u8, explicit_cov: Option<u8>| {
+            if Some(cid) == incumbent_cid {
+                return;
+            }
+            let c_idx = cid.get() as usize;
+            if !soa
+                .source(c_idx)
+                .is_some_and(StructureSource::is_experimental)
+            {
+                return;
+            }
+            let span_len = chains.get(c_idx).map_or(0, |e| e.span_len);
+            let eff_cov = explicit_cov.unwrap_or_else(|| {
+                optimistic_exp_cov_pct(span_len, construct_len, sp_cleavage_pos)
+            });
+            let key = TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, est_pct_id, eff_cov);
+            push_optimistic_exp_candidate(&mut out, cid, key);
+        };
+
+        if let Some(join_idx) = self.p3d_join_bitmaps() {
+            let mut entries = Vec::new();
+            let sids = [
+                spec.exact_member_anchor.map(|a| a.seq_id),
+                spec.target_cid
+                    .and_then(|cid| self.first_3d_seq_in_cluster(cid)),
+            ];
+            for sid in sids.into_iter().flatten() {
+                entries.clear();
+                join_idx.collect_entries_for_seq(sid, &mut entries);
+                for e in &entries {
+                    let est_id = if e.flags.is_near_exact_mutant() {
+                        95
+                    } else {
+                        100
+                    };
+                    let est_cov =
+                        optimistic_exp_cov_pct(e.chain_atom_len, construct_len, sp_cleavage_pos);
+                    add_exp_cid(e.chain_id, est_id, Some(est_cov));
+                }
+            }
+        }
+
+        if let Some(inc) = incumbent {
+            let mut probes = Vec::new();
+            push_accession_probes_for_template(inc, &mut probes);
+            for probe in probes {
+                for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                    add_exp_cid(cid, 100, None);
+                }
+                for cid in p3d.resolve_matching_chain_ids_for_accession(probe, construct_len_u16) {
+                    add_exp_cid(cid, 100, None);
+                }
+            }
+        }
+
+        for hit in spec.structural_hits {
+            if hit.pct_id_1d < 40 || hit.cov_query < 50 {
+                continue;
+            }
+            let Some(cid) = P3dChainId::new(hit.chain_id) else {
+                continue;
+            };
+            if Some(cid) == incumbent_cid {
+                continue;
+            }
+            if !soa
+                .source(cid.get() as usize)
+                .is_some_and(StructureSource::is_experimental)
+            {
+                continue;
+            }
+            let eff_cov =
+                structural_hit_effective_cov_pct(hit, construct_len, sp_cleavage_pos, true);
+            let key = TemplateRankKey::from_structural_hit(hit, Some(&p3d_view), eff_cov);
+            push_optimistic_exp_candidate(&mut out, cid, key);
+        }
+
+        out.sort_unstable_by_key(|&(_, key)| key);
+        out
+    }
+
+    fn resolve_parallel_afdb_disorder_track(
+        self,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+        primary_exp: &PrecomputedCluster3d,
+        cached_predicted: Option<PrecomputedCluster3d>,
+    ) -> Option<AfdbDisorderTrack> {
+        let residues = spec.construct_slice.residues();
+        if let Some(cached) = cached_predicted
+            && let Some(track) = validate_afdb_disorder_candidate(cached, residues)
+        {
+            return Some(track);
+        }
+        let p3d = self.structure_vault()?;
+        let p3d_view = p3d.index_view();
+        let soa = p3d_view.soa_3d();
+        let construct_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+        let mut cids: Vec<P3dChainId> = Vec::new();
+
+        let mut push_pred_cid = |cid: P3dChainId| {
+            if !soa
+                .source(cid.get() as usize)
+                .is_some_and(StructureSource::is_experimental)
+                && !cids.contains(&cid)
+            {
+                cids.push(cid);
+            }
+        };
+
+        for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(residues))) {
+            push_pred_cid(cid);
+        }
+        if let Some(join_idx) = self.p3d_join_bitmaps() {
+            let mut entries = Vec::new();
+            let sids = [
+                spec.exact_member_anchor.map(|a| a.seq_id),
+                spec.target_cid
+                    .and_then(|cid| self.first_3d_seq_in_cluster(cid)),
+            ];
+            for sid in sids.into_iter().flatten() {
+                entries.clear();
+                join_idx.collect_entries_for_seq(sid, &mut entries);
+                for e in &entries {
+                    push_pred_cid(e.chain_id);
+                }
+            }
+        }
+        if let Some(sec) = primary_exp.resolved_3d.secondary_accession.as_deref() {
+            let trimmed = sec.trim();
+            if !trimmed.is_empty() {
+                for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(trimmed)) {
+                    push_pred_cid(cid);
+                }
+                for cid in p3d.resolve_matching_chain_ids_for_accession(trimmed, construct_len_u16)
+                {
+                    push_pred_cid(cid);
+                }
+            }
+        }
+        for hit in spec.structural_hits {
+            if hit.pct_id_1d >= 85
+                && !StructureSource::is_experimental_label(&hit.source)
+                && let Some(cid) = P3dChainId::new(hit.chain_id)
+            {
+                push_pred_cid(cid);
+            }
+        }
+        if cids.is_empty() {
+            return None;
+        }
+        cids.sort_unstable_by_key(|&cid| {
+            AfdbDisorderRankKey::from_p3d_chain_in_view(cid, &p3d_view, construct_len_u16)
+        });
+        for cid in cids.into_iter().take(MAX_AFDB_DISORDER_CANDIDATE_LOADS) {
+            let Some(loaded) = self.load_p3d_chain_as_precomputed(cid) else {
+                continue;
+            };
+            if let Some(track) = validate_afdb_disorder_candidate(loaded, residues) {
+                return Some(track);
+            }
+        }
+        None
+    }
+
+    /// Resolves the primary (experimental-preferred) 3D template and optional parallel AFDB
+    /// disorder track under [`TemplateRankKey`] (`INV-3D-TEMPLATE-TIER-RANK-1`,
+    /// `INV-3D-DUAL-TRACK-DISORDER-2`, `INV-AUDIT-PARITY-3`).
+    pub(crate) fn resolve_primary_and_disorder_3d_templates(
+        self,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+    ) -> ResolvedDualTrackTemplates {
+        let residues = spec.construct_slice.residues();
+        let sp_cleavage_pos =
+            resolve_cassette_aware_sp_cleavage_pos(spec.construct_slice, spec.sp_override);
+        let (pin, header_tok) = HeaderTemplatePin::classify(spec.header);
+
+        if pin != HeaderTemplatePin::Unpinned
+            && let Some(tok) = header_tok
+            && let Some(pinned) = self.load_canonical_p3d_chain_as_precomputed(tok)
+            && VaultService::<S>::precomputed_3d_matches_construct_homology(&pinned, residues)
+        {
+            let afdb_disorder_track = if pinned
+                .resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental)
+            {
+                self.resolve_parallel_afdb_disorder_track(spec, &pinned, None)
+            } else {
+                None
+            };
+            return ResolvedDualTrackTemplates {
+                primary_3d: Some(std::sync::Arc::new(pinned)),
+                afdb_disorder_track,
+            };
+        }
+
+        let initial = self.resolve_chain_precomputed_3d(spec.header, residues, spec.target_cid);
+        let mut best_primary = initial;
+        let mut best_key = best_primary
+            .as_ref()
+            .map(|p| evaluate_precomputed_rank_key(p, residues, sp_cleavage_pos));
+        let mut cached_predicted: Option<PrecomputedCluster3d> = None;
+
+        if let Some(p3d) = self.structure_vault() {
+            let exp_candidates = self.collect_unpinned_exp_candidates(
+                p3d,
+                spec,
+                best_primary.as_ref(),
+                sp_cleavage_pos,
+            );
+            for (cid, opt_key) in exp_candidates
+                .into_iter()
+                .take(MAX_EXP_PROMOTION_CANDIDATES)
+            {
+                if best_key.is_some_and(|bk| opt_key >= bk) {
+                    break;
+                }
+                let Some(loaded) = self.load_p3d_chain_as_precomputed(cid) else {
+                    continue;
+                };
+                if !VaultService::<S>::precomputed_3d_matches_construct_homology(&loaded, residues)
+                {
+                    continue;
+                }
+                let exact_key = evaluate_precomputed_rank_key(&loaded, residues, sp_cleavage_pos);
+                if best_key.is_none_or(|bk| exact_key < bk) {
+                    if cached_predicted.is_none()
+                        && best_primary.as_ref().is_some_and(|prev| {
+                            !prev
+                                .resolved_3d
+                                .structure_source
+                                .is_some_and(StructureSource::is_experimental)
+                        })
+                    {
+                        cached_predicted = best_primary.take();
+                    }
+                    best_primary = Some(loaded);
+                    best_key = Some(exact_key);
+                }
+            }
+        }
+
+        if best_primary.is_none() {
+            best_primary = self.resolve_stage5_structural_3d_fallback(
+                residues,
+                spec.structural_hits,
+                sp_cleavage_pos,
+            );
+        }
+
+        let Some(primary) = best_primary else {
+            return ResolvedDualTrackTemplates {
+                primary_3d: None,
+                afdb_disorder_track: None,
+            };
+        };
+        let afdb_disorder_track = if primary
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental)
+        {
+            self.resolve_parallel_afdb_disorder_track(spec, &primary, cached_predicted)
+        } else {
+            None
+        };
+        ResolvedDualTrackTemplates {
+            primary_3d: Some(std::sync::Arc::new(primary)),
+            afdb_disorder_track,
+        }
+    }
+
     fn build_fresh_chain_spine(
         self,
         chain: &ParsedFastaChain,
@@ -405,20 +940,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         target_cid: Option<ClusterId>,
         top_cluster_hit: Option<&TransitiveClusterHit>,
         exact_member_anchor: Option<ExactMemberAnchor>,
-        structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
+        structural_hits: &[P3dStructuralSearchHitDto],
     ) -> PrecomputedChainSpine {
         if execution_mode == ChainAuditExecutionMode::NucleotideLikeShortCircuit {
             return PrecomputedChainSpine::empty_short_circuit(chain.residues.len());
         }
-        let pre_resolved_3d = if execution_mode == ChainAuditExecutionMode::FullProtein {
-            self.resolve_chain_precomputed_3d(&chain.header, &chain.residues, target_cid)
-                .or_else(|| {
-                    self.resolve_stage5_structural_3d_fallback(&chain.residues, structural_hits)
-                })
-                .map(std::sync::Arc::new)
-        } else {
-            None
-        };
         let chain_slice = chain.as_polypeptide_slice();
         let (sp_override, curated_stored_tm) =
             if execution_mode == ChainAuditExecutionMode::FullProtein {
@@ -430,6 +956,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             } else {
                 (SignalPeptideOverride::Predicted, None)
             };
+        let ResolvedDualTrackTemplates {
+            primary_3d: pre_resolved_3d,
+            afdb_disorder_track,
+        } = if execution_mode == ChainAuditExecutionMode::FullProtein {
+            self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
+                header: &chain.header,
+                construct_slice: chain_slice,
+                sp_override,
+                target_cid,
+                exact_member_anchor,
+                structural_hits,
+            })
+        } else {
+            ResolvedDualTrackTemplates {
+                primary_3d: None,
+                afdb_disorder_track: None,
+            }
+        };
         let holo = if execution_mode == ChainAuditExecutionMode::FullProtein {
             self.resolve_validated_chain_holo_cofactors(
                 &chain.residues,
@@ -444,15 +988,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         };
         // INV-D2-DISULFIDE-METAL-PRECEDENCE-1: pass validated propagated holo metal-Cys indices
-        // into `PrecomputedChainSpineCore::build_with_sp_and_propagated_metal` BEFORE Step 2
+        // into `PrecomputedChainSpineCore::build_with_spec` BEFORE Step 2
         // `sg_disulfide_cys_mask`, `anchors`, and `soluble_core_crop` execute.
-        let core = PrecomputedChainSpineCore::build_with_sp_and_propagated_metal(
-            chain_slice,
-            pre_resolved_3d.as_deref(),
+        let core = PrecomputedChainSpineCore::build_with_spec(SpineCoreBuildSpec {
+            construct_slice: chain_slice,
+            pre_resolved_3d: pre_resolved_3d.as_deref(),
+            afdb_disorder_track,
             sp_override,
-            curated_stored_tm,
-            &holo.propagated_metal_cys_construct_indices,
-        );
+            curated_stored_tm_helices: curated_stored_tm,
+            propagated_metal_cys_construct_indices: &holo.propagated_metal_cys_construct_indices,
+        });
         let matched_motifs = scan_sequence_motifs_with_projected_3di(
             chain_slice,
             pre_resolved_3d.as_deref(),
@@ -608,12 +1153,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let target_cid = target_cids[idx];
         let chain = &parsed_chains[idx];
         let rep_same_target = target_cids[rep_idx] == target_cid;
+        let both_headers_unpinned = HeaderTemplatePin::classify(&chain.header).0
+            == HeaderTemplatePin::Unpinned
+            && HeaderTemplatePin::classify(&parsed_chains[rep_idx].header).0
+                == HeaderTemplatePin::Unpinned;
         let exact_seq_hash_resolved = rep_same_target
+            && both_headers_unpinned
             && spines[rep_idx].pre_resolved_3d.is_some()
             && self.structure_vault().is_some_and(|p3d| {
-                p3d.contains_join(pvault_storage::p3d::CrossTableJoinKey::BySeqHash(
-                    pvault_core::types::SeqHash64::compute(&chain.residues),
-                ))
+                p3d.contains_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                    &chain.residues,
+                )))
             });
         if (rep_same_target && chain.header == parsed_chains[rep_idx].header)
             || exact_seq_hash_resolved

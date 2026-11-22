@@ -10,6 +10,43 @@ use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTabl
 use pvault_query::service::ResidueEvolutionaryPrior;
 use pvault_query::service::discovery::PrecomputedCluster3d;
 
+/// Single-pass construct-frame alignment identity and coverage statistics projected from a 3D
+/// template onto a query construct (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-3D-DUAL-TRACK-DISORDER-2`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProjectedIdentityCoverage {
+    pub(crate) pct_id_1d: u8,
+    pub(crate) raw_cov_pct: u8,
+    pub(crate) mature_cov_pct: u8,
+    pub(crate) aligned_pairs: usize,
+    pub(crate) exact_matches: usize,
+}
+
+impl ProjectedIdentityCoverage {
+    /// Returns effective coverage percentage (`raw_cov_pct.max(mature_cov_pct)` for experimental
+    /// templates so cleaved signal peptides and N-terminal cassettes never demote mature-core
+    /// experimental structures below full-length AFDB predictions; `raw_cov_pct` for predicted models).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn effective_cov_pct(self, is_experimental: bool) -> u8 {
+        if is_experimental && self.mature_cov_pct > self.raw_cov_pct {
+            self.mature_cov_pct
+        } else {
+            self.raw_cov_pct
+        }
+    }
+
+    /// Returns `true` iff a predicted AFDB candidate satisfies the strict dual-track disorder
+    /// admission gate (`aligned_pairs >= 30`, `>= 50%` construct coverage, `>= 85%` projected 1D identity).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn meets_afdb_disorder_gate(self, construct_len: usize) -> bool {
+        construct_len > 0
+            && self.aligned_pairs >= 30
+            && self.aligned_pairs.saturating_mul(2) >= construct_len
+            && self.exact_matches.saturating_mul(100) >= self.aligned_pairs.saturating_mul(85)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AtomConstructProjection {
     pub(crate) atom_to_construct: Vec<Option<usize>>,
@@ -154,6 +191,61 @@ impl AtomConstructProjection {
             {
                 *slot = true;
             }
+        }
+    }
+
+    /// Computes exact aligned 1D identity, raw construct coverage, and dimensionally homogeneous
+    /// post-signal-peptide mature coverage (`[sp_cleavage_pos .. construct_residues.len())`) in a
+    /// single pass (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-3D-DUAL-TRACK-DISORDER-2`).
+    #[must_use]
+    pub(crate) fn projected_identity_and_coverage(
+        &self,
+        active_3d_residues: &[Residue],
+        construct_residues: &[Residue],
+        sp_cleavage_pos: usize,
+    ) -> ProjectedIdentityCoverage {
+        let construct_len = construct_residues.len();
+        if construct_len == 0 || active_3d_residues.is_empty() {
+            return ProjectedIdentityCoverage::default();
+        }
+        let mut aligned_pairs = 0usize;
+        let mut exact_matches = 0usize;
+        let mut mature_aligned = 0usize;
+        for (q_idx, &q_res) in construct_residues.iter().enumerate() {
+            let Some(a_idx) = self.construct_to_atom.get(q_idx).copied().flatten() else {
+                continue;
+            };
+            let Some(&a_res) = active_3d_residues.get(a_idx) else {
+                continue;
+            };
+            aligned_pairs += 1;
+            if q_idx >= sp_cleavage_pos {
+                mature_aligned += 1;
+            }
+            if a_res == q_res {
+                exact_matches += 1;
+            }
+        }
+        let pct_id_1d = exact_matches
+            .saturating_mul(100)
+            .checked_div(aligned_pairs)
+            .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+        let raw_cov_pct =
+            u8::try_from(((aligned_pairs.saturating_mul(100)) / construct_len).min(100))
+                .unwrap_or(100);
+        let mature_len = construct_len.saturating_sub(sp_cleavage_pos);
+        let mature_cov_pct = if sp_cleavage_pos > 0 && mature_len > 0 && raw_cov_pct >= 50 {
+            u8::try_from(((mature_aligned.saturating_mul(100)) / mature_len).min(100))
+                .unwrap_or(100)
+        } else {
+            0
+        };
+        ProjectedIdentityCoverage {
+            pct_id_1d,
+            raw_cov_pct,
+            mature_cov_pct,
+            aligned_pairs,
+            exact_matches,
         }
     }
 

@@ -204,11 +204,50 @@ const APO_METAL_TETRAD_MAX_CB_VARIANCE: f32 = 0.75;
 /// Radical-SAM `[4Fe-4S]` cubane ligands (`radical_sam_cxxxcyyc`).
 const APO_METAL_MONONUCLEAR3_MAX_CB_SQ: f32 = 13.50 * 13.50;
 
+/// Parallel full-length AFDB/predicted 3D disorder authority track populated strictly when the
+/// primary template is experimental (`is_experimental() == true`) and a homologous (`>= 85%` id,
+/// `>= 50%` coverage, `PredictedPlddt`) model exists in `.p3d` (`INV-3D-DUAL-TRACK-DISORDER-2`).
+#[derive(Clone)]
+pub(crate) struct AfdbDisorderTrack {
+    pub(crate) p3d: std::sync::Arc<PrecomputedCluster3d>,
+    pub(crate) projection: AtomConstructProjection,
+}
+
+/// Cohesive parameter descriptor for dual-track primary + parallel AFDB disorder template
+/// resolution shared between `audit_construct` and `evaluate_cluster_3d_surface_and_rescue`
+/// (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-3D-DUAL-TRACK-DISORDER-2`, `INV-AUDIT-PARITY-3`).
+pub(crate) struct DualTrackTemplateResolveSpec<'a> {
+    pub(crate) header: &'a str,
+    pub(crate) construct_slice: PolypeptideSlice<'a>,
+    pub(crate) sp_override: SignalPeptideOverride,
+    pub(crate) target_cid: Option<ClusterId>,
+    pub(crate) exact_member_anchor: Option<crate::ExactMemberAnchor>,
+    pub(crate) structural_hits: &'a [pvault_storage::p3d::P3dStructuralSearchHitDto],
+}
+
+/// Dual-track 3D resolution output separating the primary experimental-preferred structural
+/// template from the optional parallel AFDB pLDDT disorder authority track.
+pub(crate) struct ResolvedDualTrackTemplates {
+    pub(crate) primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
+    pub(crate) afdb_disorder_track: Option<AfdbDisorderTrack>,
+}
+
+/// Cohesive parameter bundle for [`PrecomputedChainSpineCore::build_with_spec`].
+pub(crate) struct SpineCoreBuildSpec<'a> {
+    pub(crate) construct_slice: PolypeptideSlice<'a>,
+    pub(crate) pre_resolved_3d: Option<&'a PrecomputedCluster3d>,
+    pub(crate) afdb_disorder_track: Option<AfdbDisorderTrack>,
+    pub(crate) sp_override: SignalPeptideOverride,
+    pub(crate) curated_stored_tm_helices: Option<u8>,
+    pub(crate) propagated_metal_cys_construct_indices: &'a [usize],
+}
+
 #[derive(Clone)]
 pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) sp_override: SignalPeptideOverride,
     pub(crate) curated_stored_tm_helices: Option<u8>,
     pub(crate) projection: Option<AtomConstructProjection>,
+    pub(crate) afdb_disorder_track: Option<AfdbDisorderTrack>,
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
     pub(crate) motif_binuclear_ligand_mask: Vec<bool>,
@@ -340,11 +379,40 @@ fn collect_3d_spine_metal_and_disulfide_masks(
 }
 
 impl PrecomputedChainSpineCore {
+    /// Returns the active [`crate::crop_3d::DisorderTemplateTrack`] for 3D disorder refutation,
+    /// Type-I intracellular fold checks, `Confirmed3d` disorder synthesis, and 4-layer terminal IDR
+    /// cropping (`INV-3D-DUAL-TRACK-DISORDER-2`, `INV-3D-DUAL-TRACK-COFACTOR-PROJECTION-3`).
+    ///
+    /// Prefers `afdb_disorder_track` when populated (carrying primary experimental template
+    /// reference for cross-frame cofactor protection and reconciled `GlobularFoldAuthority`),
+    /// falling back cleanly to `(primary, self.projection)` when absent.
+    #[must_use]
+    pub(crate) fn disorder_track<'a>(
+        &'a self,
+        primary: Option<&'a PrecomputedCluster3d>,
+    ) -> Option<super::crop_3d::DisorderTemplateTrack<'a>> {
+        if let Some(ref track) = self.afdb_disorder_track {
+            let primary_for_reconcile = primary
+                .zip(self.projection.as_ref())
+                .map(|(p3d_ctx, proj)| super::crop_3d::PrimaryCofactorRef { p3d_ctx, proj });
+            return Some(super::crop_3d::DisorderTemplateTrack {
+                disorder_p3d: track.p3d.as_ref(),
+                disorder_proj: &track.projection,
+                primary_for_reconcile,
+            });
+        }
+        let (p3d_ctx, proj) = primary.zip(self.projection.as_ref())?;
+        Some(super::crop_3d::DisorderTemplateTrack::single_track(
+            p3d_ctx, proj,
+        ))
+    }
+
     pub(crate) fn empty_short_circuit() -> Self {
         Self {
             sp_override: SignalPeptideOverride::Predicted,
             curated_stored_tm_helices: None,
             projection: None,
+            afdb_disorder_track: None,
             owned_atom_seq: None,
             motif_metal_ligand_mask: Vec::new(),
             motif_binuclear_ligand_mask: Vec::new(),
@@ -387,6 +455,7 @@ impl PrecomputedChainSpineCore {
             sp_override,
             curated_stored_tm_helices,
             projection: None,
+            afdb_disorder_track: None,
             owned_atom_seq: None,
             motif_metal_ligand_mask: Vec::new(),
             motif_binuclear_ligand_mask: Vec::new(),
@@ -420,6 +489,25 @@ impl PrecomputedChainSpineCore {
         curated_stored_tm_helices: Option<u8>,
         propagated_metal_cys_construct_indices: &[usize],
     ) -> Self {
+        Self::build_with_spec(SpineCoreBuildSpec {
+            construct_slice,
+            pre_resolved_3d,
+            afdb_disorder_track: None,
+            sp_override,
+            curated_stored_tm_helices,
+            propagated_metal_cys_construct_indices,
+        })
+    }
+
+    pub(crate) fn build_with_spec(spec: SpineCoreBuildSpec<'_>) -> Self {
+        let SpineCoreBuildSpec {
+            construct_slice,
+            pre_resolved_3d,
+            afdb_disorder_track,
+            sp_override,
+            curated_stored_tm_helices,
+            propagated_metal_cys_construct_indices,
+        } = spec;
         let construct_residues = construct_slice.residues();
         let seq_len_u16 = u16::try_from(construct_residues.len()).unwrap_or(u16::MAX);
         let metal_spans =
@@ -464,11 +552,22 @@ impl PrecomputedChainSpineCore {
             &proj,
             sp_override,
         );
+        let disorder_track = if let Some(ref afdb) = afdb_disorder_track {
+            super::crop_3d::DisorderTemplateTrack {
+                disorder_p3d: afdb.p3d.as_ref(),
+                disorder_proj: &afdb.projection,
+                primary_for_reconcile: Some(super::crop_3d::PrimaryCofactorRef {
+                    p3d_ctx,
+                    proj: &proj,
+                }),
+            }
+        } else {
+            super::crop_3d::DisorderTemplateTrack::single_track(p3d_ctx, &proj)
+        };
         super::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             &mut soluble_core_crop,
             construct_residues.len(),
-            p3d_ctx,
-            &proj,
+            disorder_track,
             &anchors,
             None,
         );
@@ -476,6 +575,7 @@ impl PrecomputedChainSpineCore {
             sp_override,
             curated_stored_tm_helices,
             projection: Some(proj),
+            afdb_disorder_track,
             owned_atom_seq,
             motif_metal_ligand_mask,
             motif_binuclear_ligand_mask,
@@ -1317,18 +1417,33 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> PreparedCluster3dConstructAudit {
         let construct_slice =
             self.resolve_cluster_construct_slice(req.cluster_id, req.construct_residues);
-        let Some(p3d_ctx) =
-            self.resolve_chain_precomputed_3d("", req.construct_residues, Some(req.cluster_id))
-        else {
+        let resolved_templates =
+            self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
+                header: "",
+                construct_slice,
+                sp_override: SignalPeptideOverride::Predicted,
+                target_cid: Some(req.cluster_id),
+                exact_member_anchor: None,
+                structural_hits: &[],
+            });
+        let Some(p3d_ctx_arc) = resolved_templates.primary_3d else {
             return build_no_3d_cluster_construct_audit(req, construct_slice);
         };
-        let spine_core = PrecomputedChainSpineCore::build(construct_slice, Some(&p3d_ctx));
+        let p3d_ctx = p3d_ctx_arc.as_ref();
+        let spine_core = PrecomputedChainSpineCore::build_with_spec(SpineCoreBuildSpec {
+            construct_slice,
+            pre_resolved_3d: Some(p3d_ctx),
+            afdb_disorder_track: resolved_templates.afdb_disorder_track,
+            sp_override: SignalPeptideOverride::Predicted,
+            curated_stored_tm_helices: None,
+            propagated_metal_cys_construct_indices: &[],
+        });
         let soluble_core_crop = spine_core.soluble_core_crop.clone();
         let mut cc_mask = vec![false; req.construct_residues.len()];
         soluble_core_crop
             .mark_canonical_coiled_coil_heptad_mask(req.construct_residues, &mut cc_mask);
         let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
-            Some(&p3d_ctx),
+            Some(p3d_ctx),
             construct_slice,
             req.intent,
             &spine_core,
@@ -1336,11 +1451,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &cc_mask,
         );
         let projected_contacts =
-            self.project_cluster_atom_contacts(req, &p3d_ctx, &surf_ctx.contact_positions);
+            self.project_cluster_atom_contacts(req, p3d_ctx, &surf_ctx.contact_positions);
+        let disorder_override = spine_core
+            .afdb_disorder_track
+            .as_ref()
+            .map(|t| t.p3d.as_ref());
         let construct_rescue =
             req.rescue_spec
                 .map(|(clade_profile, hoisted, max_mutations, max_patches)| {
-                    let effective_3d = surf_ctx.surface_audit.is_some().then_some(&p3d_ctx);
+                    let effective_3d = surf_ctx.surface_audit.is_some().then_some(p3d_ctx);
                     Self::evaluate_construct_rescue_report_with_3d(
                         construct_slice,
                         clade_profile,
@@ -1358,15 +1477,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                                 .as_ref()
                                 .map(|s| s.metal_coordinated_residues.as_slice()),
                             intent: req.intent,
-                            fold_authority: effective_3d
-                                .map(crate::crop_3d::classify_3d_fold_authority),
+                            fold_authority: effective_3d.map(|p| {
+                                crate::crop_3d::classify_effective_3d_fold_authority(
+                                    p,
+                                    disorder_override,
+                                )
+                            }),
                             raw_non_titratable_cys_masked: surf_ctx.raw_non_titratable_cys_masked,
                         },
                         (max_mutations, max_patches),
                     )
                 });
         PreparedCluster3dConstructAudit {
-            bound_cofactors: p3d_ctx.resolved_3d.bound_cofactors,
+            bound_cofactors: p3d_ctx.resolved_3d.bound_cofactors.clone(),
             cofactor_contact_positions: projected_contacts,
             surface_audit: surf_ctx.surface_audit,
             construct_rescue,
