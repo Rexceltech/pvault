@@ -595,7 +595,6 @@ fn score_local_sw_joint_i16_avx2(
     } else {
         t3_ptr
     };
-    let (h_ptr, f_ptr) = (h_row_buf.as_mut_ptr(), f_row_buf.as_mut_ptr());
     let mut scalar_best = 0i16;
 
     // SAFETY: `target_feature = "avx2"` is enabled; `h_row_buf` and `f_row_buf` have `t_len + 1`
@@ -636,6 +635,7 @@ fn score_local_sw_joint_i16_avx2(
 
             carry.prev_h_up = v_zero;
             carry.e_prev = v_zero;
+            let (h_ptr, f_ptr) = (h_row_buf.as_mut_ptr(), f_row_buf.as_mut_ptr());
             let (mut last_e, mut last_h, mut c) = (v_zero, v_zero, 0usize);
             while c < simd_end {
                 let ptrs = Avx2TargetPtrs {
@@ -783,7 +783,6 @@ fn score_local_sw_joint_i16_neon(
     } else {
         t3_ptr
     };
-    let (h_ptr, f_ptr) = (h_row_buf.as_mut_ptr(), f_row_buf.as_mut_ptr());
     let mut scalar_best = 0i16;
 
     // SAFETY: `neon` is enabled on `aarch64`; `h_row_buf` and `f_row_buf` have `t_len + 1`
@@ -826,6 +825,7 @@ fn score_local_sw_joint_i16_neon(
             carry.prev_h_diag = 0;
             carry.e_val = 0;
             carry.h_left = 0;
+            let (h_ptr, f_ptr) = (h_row_buf.as_mut_ptr(), f_row_buf.as_mut_ptr());
             let mut c = 0usize;
             while c < simd_end {
                 let mut v_sub = vmovl_s8(vreinterpret_s8_u8(vqtbl2_u8(
@@ -1001,7 +1001,6 @@ fn score_local_sw_joint_i16_wasm_simd128(
         v_max_h: consts.v_zero,
     };
     let mut scalar_best = 0i16;
-    let (h_ptr, f_ptr) = (h_row_buf.as_mut_ptr(), f_row_buf.as_mut_ptr());
     let simd_end = t_len & !7;
 
     for q_idx in 0..q_len {
@@ -1015,6 +1014,7 @@ fn score_local_sw_joint_i16_wasm_simd128(
         carry.prev_h_diag = 0;
         carry.e_val = 0;
         carry.h_left = 0;
+        let (h_ptr, f_ptr) = (h_row_buf.as_mut_ptr(), f_row_buf.as_mut_ptr());
         let mut c = 0usize;
 
         while c < simd_end {
@@ -1357,7 +1357,6 @@ fn fill_local_sw_joint_trace_i16_avx2(
     } else {
         t3_ptr
     };
-    let (h_ptr, f_ptr) = (h_row_buf.as_mut_ptr(), f_row_buf.as_mut_ptr());
     let mut peak_score = 0i16;
     let mut peak = JointLocalSwPeak::default();
 
@@ -1389,6 +1388,7 @@ fn fill_local_sw_joint_trace_i16_avx2(
                 last_h_vec: v_zero,
                 row_max_h: v_zero,
             };
+            let (h_ptr, f_ptr) = (h_row_buf.as_mut_ptr(), f_row_buf.as_mut_ptr());
             let mut c = 0usize;
             while c < simd_end {
                 let ptrs = Avx2TargetPtrs {
