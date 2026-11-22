@@ -19,13 +19,14 @@ use pvault_core::biophysics::{
     TopologySpanKind, compute_soluble_core_crop,
 };
 use pvault_core::types::{
-    CanonicalSpan0, ClusterId, CofactorCode, ExperimentalResolution, PolypeptideSlice, Residue,
-    StructureSource, TaxId, TopologyMode,
+    CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, ExperimentalResolution,
+    ModelAtomSpan1, PolypeptideSlice, Residue, StructureSource, TaxId, TopologyMode,
 };
 use pvault_query::reader::VaultReader;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
-    LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    LocalP3dMmapStorage, P3dChainInput, P3dStructuralSearchHitDto, StructureVaultReader,
+    StructureVaultWriter,
 };
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
@@ -754,4 +755,287 @@ fn dual_track_zero_overhead_on_afdb_primary_and_distant_afdb_abstention() {
         Some("2EXP_A")
     );
     assert!(res_distant.afdb_disorder_track.is_none());
+}
+
+#[derive(Copy, Clone)]
+struct TestStage5HitSpec<'a> {
+    chain_id: u32,
+    acc: &'a str,
+    source: &'a str,
+    resolution: Option<f32>,
+    pct_id_1d: u8,
+    cov_query: u8,
+    q_start_1: u16,
+    q_end_1: u16,
+    span_len: u16,
+    aln_len: u32,
+    tm_score: f32,
+}
+
+fn build_stage5_hit(spec: TestStage5HitSpec<'_>) -> P3dStructuralSearchHitDto {
+    P3dStructuralSearchHitDto {
+        chain_id: spec.chain_id,
+        accession: spec.acc.to_string(),
+        secondary_accession: None,
+        description: String::new(),
+        tax_id: Some(9606),
+        span_len: spec.span_len,
+        mean_plddt: None,
+        mean_b_factor: None,
+        resolution_angstroms: spec.resolution,
+        source: spec.source.to_string(),
+        license: String::new(),
+        alignment_score: 500,
+        bit_score: 150.0,
+        e_value: 1e-20,
+        pct_id_1d: spec.pct_id_1d,
+        pct_id_3di: spec.pct_id_1d,
+        cov_query: spec.cov_query,
+        cov_target: 100,
+        query_span: ConstructSpan1::from_raw_1based(spec.q_start_1, spec.q_end_1)
+            .expect("query_span"),
+        target_span: ModelAtomSpan1::from_raw_1based(1, spec.span_len).expect("target_span"),
+        aln_len: spec.aln_len,
+        matches_1d: u16::try_from(spec.aln_len).unwrap_or(u16::MAX),
+        mismatches_1d: 0,
+        gap_opens: 0,
+        cigar: format!("{}M", spec.aln_len),
+        tm_score: spec.tm_score,
+        superposed_rmsd_angstroms: Some(1.0),
+        lddt: Some(0.9),
+        fold_similarity_class: String::new(),
+    }
+}
+
+fn lookup_p3d_chain_id(svc: &VaultService<LocalMmapStorage>, acc: &str) -> u32 {
+    svc.structure_vault()
+        .expect("p3d")
+        .resolve_join(pvault_storage::p3d::CrossTableJoinKey::ByAccession(acc))
+        .first()
+        .expect("chain_id for accession")
+        .get()
+}
+
+fn build_stage5_fallback_test_hits(
+    svc: &VaultService<LocalMmapStorage>,
+) -> Vec<P3dStructuralSearchHitDto> {
+    vec![
+        build_stage5_hit(TestStage5HitSpec {
+            chain_id: lookup_p3d_chain_id(svc, "1DST_A"),
+            acc: "1DST_A",
+            source: "wwpdb",
+            resolution: Some(1.5),
+            pct_id_1d: 53,
+            cov_query: 100,
+            q_start_1: 1,
+            q_end_1: 120,
+            span_len: 120,
+            aln_len: 120,
+            tm_score: 0.90,
+        }),
+        build_stage5_hit(TestStage5HitSpec {
+            chain_id: lookup_p3d_chain_id(svc, "1PRT_A"),
+            acc: "1PRT_A",
+            source: "wwpdb",
+            resolution: Some(1.5),
+            pct_id_1d: 100,
+            cov_query: 52,
+            q_start_1: 1,
+            q_end_1: 63,
+            span_len: 63,
+            aln_len: 63,
+            tm_score: 0.85,
+        }),
+        build_stage5_hit(TestStage5HitSpec {
+            chain_id: lookup_p3d_chain_id(svc, "AF-STAGE5-F1"),
+            acc: "AF-STAGE5-F1",
+            source: "afdb_swissprot",
+            resolution: None,
+            pct_id_1d: 99,
+            cov_query: 100,
+            q_start_1: 1,
+            q_end_1: 120,
+            span_len: 120,
+            aln_len: 120,
+            tm_score: 0.96,
+        }),
+    ]
+}
+
+#[test]
+fn stage5_fallback_prefers_full_length_afdb_over_distant_or_partial_exp_hit() {
+    let query_str = concat!(
+        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK",
+        "ALPDAQFEVVHSLAKWKRQTLGQHDFSAGEGLYTHMKALRPDEDRLSPLHSVYVDQWDWE"
+    );
+    let query_res = parse_res(query_str);
+    let poly = PolypeptideSlice::full_length(&query_res);
+
+    let mut distant_exp_res = query_res.clone();
+    for slot in &mut distant_exp_res[..56] {
+        *slot = if *slot == Residue::A {
+            Residue::G
+        } else {
+            Residue::A
+        };
+    }
+    let partial_exp_res = query_res[..63].to_vec();
+    let mut afdb_res = query_res.clone();
+    afdb_res[10] = Residue::S;
+
+    let dist_atoms = synthesize_compact_globular_backbone(&distant_exp_res);
+    let part_atoms = synthesize_compact_globular_backbone(&partial_exp_res);
+    let afdb_atoms = synthesize_compact_globular_backbone(&afdb_res);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let svc = build_service(
+        tmp.path(),
+        "UNRELATED",
+        "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+        vec![
+            build_p3d_chain(TestP3dChainSpec {
+                acc: "1DST_A",
+                sec: None,
+                residues: &distant_exp_res,
+                span_start: 0,
+                atoms: &dist_atoms,
+                source: StructureSource::WwPdb,
+                resolution: Some(1.5),
+                quality_q: Vec::new(),
+            }),
+            build_p3d_chain(TestP3dChainSpec {
+                acc: "1PRT_A",
+                sec: None,
+                residues: &partial_exp_res,
+                span_start: 0,
+                atoms: &part_atoms,
+                source: StructureSource::WwPdb,
+                resolution: Some(1.5),
+                quality_q: Vec::new(),
+            }),
+            build_p3d_chain(TestP3dChainSpec {
+                acc: "AF-STAGE5-F1",
+                sec: None,
+                residues: &afdb_res,
+                span_start: 0,
+                atoms: &afdb_atoms,
+                source: StructureSource::AfdbSwissProt,
+                resolution: None,
+                quality_q: vec![92u8; afdb_res.len()],
+            }),
+        ],
+    );
+
+    let hits = build_stage5_fallback_test_hits(&svc);
+    let resolved = crate::AuditSvc(&svc).resolve_primary_and_disorder_3d_templates(
+        &DualTrackTemplateResolveSpec {
+            header: ">NOVEL_STAGE5_QUERY",
+            construct_slice: poly,
+            sp_override: SignalPeptideOverride::Predicted,
+            target_cid: None,
+            exact_member_anchor: None,
+            structural_hits: &hits,
+        },
+    );
+    assert_eq!(
+        resolved
+            .primary_3d
+            .as_ref()
+            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
+        Some("AF-STAGE5-F1")
+    );
+    assert!(resolved.afdb_disorder_track.is_none());
+}
+
+#[test]
+fn stage5_fallback_verifies_exact_post_load_projection_against_inflated_query_span() {
+    let mut query_res = parse_res(INS_HUMAN_110);
+    // Point mutation in mature region so BySeqHash does not match either template directly.
+    query_res[50] = Residue::S;
+    let poly = PolypeptideSlice::full_length(&query_res);
+
+    let gapped_exp_res = parse_res(INS_HUMAN_110)[..61].to_vec();
+    let mature_nmr_res = parse_res(INS_HUMAN_110)[24..].to_vec();
+    let gapped_atoms = synthesize_compact_globular_backbone(&gapped_exp_res);
+    let nmr_atoms = synthesize_compact_globular_backbone(&mature_nmr_res);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let svc = build_service(
+        tmp.path(),
+        "UNRELATED",
+        "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+        vec![
+            build_p3d_chain(TestP3dChainSpec {
+                acc: "1GAP_A",
+                sec: None,
+                residues: &gapped_exp_res,
+                span_start: 0,
+                atoms: &gapped_atoms,
+                source: StructureSource::WwPdb,
+                resolution: Some(1.5),
+                quality_q: Vec::new(),
+            }),
+            build_p3d_chain(TestP3dChainSpec {
+                acc: "2KQP_A",
+                sec: None,
+                residues: &mature_nmr_res,
+                span_start: 24,
+                atoms: &nmr_atoms,
+                source: StructureSource::WwPdb,
+                resolution: None,
+                quality_q: Vec::new(),
+            }),
+        ],
+    );
+
+    // 1GAP_A's inflated query_span (1..=110) with aln_len=61 causes pre-load mature upper bound
+    // 61/86 = 70% (FoldedCoreComplete) at 1.5 A HighResExperimental, beating 2KQP_A pre-load.
+    // Exact post-load AtomConstructProjection measures only 37/86 = 43% mature / 55% raw
+    // (SubstantialDomain), so 2KQP_A (100% mature = FoldedCoreComplete) MUST win.
+    let hits = vec![
+        build_stage5_hit(TestStage5HitSpec {
+            chain_id: lookup_p3d_chain_id(&svc, "1GAP_A"),
+            acc: "1GAP_A",
+            source: "wwpdb",
+            resolution: Some(1.5),
+            pct_id_1d: 98,
+            cov_query: 55,
+            q_start_1: 1,
+            q_end_1: 110,
+            span_len: 61,
+            aln_len: 61,
+            tm_score: 0.90,
+        }),
+        build_stage5_hit(TestStage5HitSpec {
+            chain_id: lookup_p3d_chain_id(&svc, "2KQP_A"),
+            acc: "2KQP_A",
+            source: "wwpdb",
+            resolution: None,
+            pct_id_1d: 98,
+            cov_query: 78,
+            q_start_1: 25,
+            q_end_1: 110,
+            span_len: 86,
+            aln_len: 86,
+            tm_score: 0.92,
+        }),
+    ];
+
+    let resolved = crate::AuditSvc(&svc).resolve_primary_and_disorder_3d_templates(
+        &DualTrackTemplateResolveSpec {
+            header: ">PREPROINSULIN_STAGE5_GAPPED",
+            construct_slice: poly,
+            sp_override: SignalPeptideOverride::Predicted,
+            target_cid: None,
+            exact_member_anchor: None,
+            structural_hits: &hits,
+        },
+    );
+    assert_eq!(
+        resolved
+            .primary_3d
+            .as_ref()
+            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
+        Some("2KQP_A")
+    );
 }

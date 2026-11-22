@@ -45,6 +45,17 @@ impl ProjectedIdentityCoverage {
             && self.aligned_pairs.saturating_mul(2) >= construct_len
             && self.exact_matches.saturating_mul(100) >= self.aligned_pairs.saturating_mul(85)
     }
+
+    /// Returns `true` iff the projected construct-to-template alignment satisfies the minimum
+    /// construct homology floor (`>= 50%` construct coverage and `>= 40%` aligned 1D identity).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn meets_construct_homology(self, construct_len: usize) -> bool {
+        construct_len > 0
+            && self.aligned_pairs > 0
+            && self.aligned_pairs.saturating_mul(2) >= construct_len
+            && self.exact_matches.saturating_mul(5) >= self.aligned_pairs.saturating_mul(2)
+    }
 }
 
 #[derive(Clone)]
