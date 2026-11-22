@@ -757,7 +757,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "precision_mode": "Default PRECISION QUANTIZED evaluates 9 float columns on 8-bit SoA bins; opt into PRECISION EXACT for exact f32 boundary refinement."
         },
         "construct_audit_caveats": {
-            "cofactors_3d_vs_apo": "3D-backed BioLiP2 holo-ligands: 100% prec, 89.1% rec, F1=0.942, 0% FPR. Apo/no-3D sequence-only: 85.7% prec, 1.6% FPR, 9.4% rec (noisy regexes retired) — apo absence never rules out binding.",
+            "cofactors_3d_vs_apo": "3D-backed BioLiP2 holo-ligands: 100% prec, 95.3% rec, F1=0.976, 0% FPR. Apo/no-3D Pfam-HMM + curated PROSITE: 96.0% prec, 37.5% rec, F1=0.539, 1.6% FPR (noisy regexes retired) — apo absence never rules out binding.",
             "sap_8a": "Local hydrophobic patch triage (Info-only; rho=0.213 vs Jain 2017 mAb HIC). Not a standalone mAb HIC/viscosity/developability classifier.",
             "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.536, 5.7% oversplit FPR); low 26.4% recall on discontinuous/inserted domains.",
             "evolution_and_indels": "CPU MSA profile triage (ProteinGym subs rho=0.357, indels rho=0.250; >=90% centroid identity gate). Trails GPU PLMs on shallow/orphan families.",
