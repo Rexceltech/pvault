@@ -1284,6 +1284,7 @@ fn format_filter_expr_in_scope(expr: &FilterExpr, scope: ExplainFormatScope) -> 
         FilterExpr::Handle(h) => format!("@{h}"),
         FilterExpr::Bitmap(bm) => format!("BITMAP(len={})", bm.len()),
         FilterExpr::Pred(p) => format_field_pred(p, scope),
+        FilterExpr::Abs(abs) => format_abs_pred(abs),
         FilterExpr::ClustersOf(inner) => {
             format!("clusters_of({})", format_filter_expr_in_scope(inner, scope))
         }
@@ -1316,6 +1317,29 @@ fn format_filter_expr_in_scope(expr: &FilterExpr, scope: ExplainFormatScope) -> 
             parts.join(" OR ")
         }
     }
+}
+
+fn format_abs_f64_literal(v: f64) -> String {
+    let norm = if v == 0.0 { 0.0 } else { v };
+    format!("{norm:?}")
+}
+
+fn format_abs_pred(abs: &crate::dsl::ast::AbsPredicate) -> String {
+    use crate::dsl::ast::CanonicalFilterField as F;
+    use pvault_core::biophysics::DEFAULT_TERMINAL_WINDOW_LEN;
+
+    let is_term = matches!(
+        abs.field,
+        F::NTermGravy | F::CTermGravy | F::NTermCharge | F::CTermCharge
+    );
+    let field_s = if is_term && abs.window_len != DEFAULT_TERMINAL_WINDOW_LEN {
+        format!("{}({})", abs.field.as_str(), abs.window_len)
+    } else {
+        abs.field.as_str().to_owned()
+    };
+    let target_s = format_abs_f64_literal(abs.target);
+    let tol_s = format_abs_f64_literal(abs.tol);
+    format!("ABS({field_s} - {target_s}) {} {tol_s}", abs.op.as_str())
 }
 
 fn format_numeric_pred<T: DslLiteralDisplay>(field: &str, np: &NumericPredicate<T>) -> String {
@@ -2144,12 +2168,19 @@ mod tests {
         assert_eq!(suf_fmt, "description ENDS_WITH '100%'");
         assert_eq!(FilterExpr::parse(&suf_fmt)?, suf_expr);
 
-        let open_res_fmt = format_filter_expr(&FilterExpr::parse("ABS(resolution - 2.0) < 0.1")?);
-        assert!(open_res_fmt.starts_with("chain("), "{open_res_fmt}");
-        assert!(FilterExpr::parse(&open_res_fmt).is_ok());
+        let open_res_raw = FilterExpr::parse("ABS(resolution - 2.0) < 0.1")?;
+        let open_res_raw_fmt = format_filter_expr(&open_res_raw);
+        assert_eq!(open_res_raw_fmt, "ABS(resolution - 2.0) < 0.1");
+        assert_eq!(FilterExpr::parse(&open_res_raw_fmt)?, open_res_raw);
 
-        let chain_open_fmt =
-            format_filter_expr(&FilterExpr::parse("chain(ABS(resolution - 2.0) < 0.1)")?);
+        let open_res_opt = crate::dsl::optimize_filter_expr(&open_res_raw).expr;
+        let open_res_opt_fmt = format_filter_expr(&open_res_opt);
+        assert!(open_res_opt_fmt.starts_with("chain("), "{open_res_opt_fmt}");
+        assert!(FilterExpr::parse(&open_res_opt_fmt).is_ok());
+
+        let chain_open_raw = FilterExpr::parse("chain(ABS(resolution - 2.0) < 0.1)")?;
+        let chain_open_opt = crate::dsl::optimize_filter_expr(&chain_open_raw).expr;
+        let chain_open_fmt = format_filter_expr(&chain_open_opt);
         assert!(!chain_open_fmt.contains("chain(chain("), "{chain_open_fmt}");
         assert!(FilterExpr::parse(&chain_open_fmt).is_ok());
         Ok(())

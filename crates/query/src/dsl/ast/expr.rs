@@ -1,8 +1,20 @@
 //! Recursive boolean filter AST (`FilterExpr`) and algebraic combinators.
 
+use pvault_core::predicates::CompOp;
 use roaring::RoaringBitmap;
 
-use super::fields::{EvalCostTier, FieldPredicate};
+use super::fields::{CanonicalFilterField, EvalCostTier, FieldPredicate};
+
+/// First-class `ABS(<field> - <target>) <op> <tol>` predicate node preserved verbatim until
+/// scope-aware lowering in `pvault_query::dsl::optimizer::abs`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AbsPredicate {
+    pub field: CanonicalFilterField,
+    pub target: f64,
+    pub tol: f64,
+    pub op: CompOp,
+    pub window_len: u8,
+}
 
 /// Closed Recursive Algebraic Data Type representing a parsed `WHERE` boolean filter expression.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -14,6 +26,9 @@ pub enum FilterExpr {
     Empty,
     /// Atomic field predicate (Tiers 0–3B).
     Pred(FieldPredicate),
+    /// First-class `ABS(<field> - <target>) <op> <tol>` numeric window predicate, lowered in
+    /// `pvault_query::dsl::optimizer::abs` under the active [`crate::dsl::OptimizerUniverseScope`].
+    Abs(Box<AbsPredicate>),
     /// Symbolic MCP session handle reference (`@h_0001`, stored normalized as `"h_0001"`).
     Handle(String),
     /// Resolved in-memory `RoaringBitmap` (substituted from `Handle` or programmatic pre-filtering).
@@ -58,6 +73,7 @@ impl FilterExpr {
                 EvalCostTier::Tier0IndexBitmap
             }
             Self::Pred(p) => p.cost_tier(),
+            Self::Abs(abs) => abs.field.cost_tier(),
             Self::Chain(inner) => inner.max_cost_tier().max(EvalCostTier::Tier3BStructure3D),
             Self::ClustersOf(inner) | Self::Protein(inner) | Self::Not(inner) => {
                 inner.max_cost_tier()
@@ -137,6 +153,7 @@ impl FilterExpr {
             Self::All => Ok(Self::All),
             Self::Empty => Ok(Self::Empty),
             Self::Pred(p) => Ok(Self::Pred(p.clone())),
+            Self::Abs(abs) => Ok(Self::Abs(abs.clone())),
             Self::Bitmap(bm) => Ok(Self::Bitmap(bm.clone())),
             Self::Handle(h) => {
                 let bm = resolver(h)?;

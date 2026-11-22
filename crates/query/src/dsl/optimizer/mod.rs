@@ -10,6 +10,7 @@
 //!   `motif <-> len/cys/trp_tyr/pro`, `is_centroid = true -> pct_id = 100 / cov = 100`, `hinge > 0 -> conformations >= 2`)
 //!   and static contradiction detection (`FilterExpr::Empty`).
 
+pub(crate) mod abs;
 mod conjunction;
 mod disjunction;
 pub(crate) mod domains;
@@ -37,6 +38,9 @@ pub enum OptimizerUniverseScope {
     /// (`FullLengthProtein`-owned chains only, excluding orphans and `DomainSlice`-only chains),
     /// full-length rows may join chimeric `M:1`, and domain-layer fields are orthogonal/multi-valued.
     ProteinScope = 3,
+    /// Strictly inside `chain(...)` where every candidate is a `.p3d` chain (`conformations >= 1`)
+    /// and `has_3d` / relational vault fields are syntactically disallowed (`INV-DSL-SCOPE-STATIC-1`).
+    ChainScope = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<OptimizerUniverseScope>>() == 1);
@@ -93,7 +97,10 @@ impl OptimizerConfig {
 
     #[inline]
     pub(super) const fn is_p3d_chain(self) -> bool {
-        matches!(self.scope, OptimizerUniverseScope::P3dChain)
+        matches!(
+            self.scope,
+            OptimizerUniverseScope::P3dChain | OptimizerUniverseScope::ChainScope
+        )
     }
 
     #[inline]
@@ -187,6 +194,11 @@ pub(super) fn optimize_node(
             }
         }
         FilterExpr::Pred(pred) => optimize_single_pred(pred, cfg, rewrites, out_len_bounds),
+        FilterExpr::Abs(abs) => {
+            bump_rewrite(rewrites);
+            let lowered = abs::lower_abs_predicate(abs, cfg.scope);
+            optimize_node(&lowered, cfg, rewrites, out_len_bounds)
+        }
         FilterExpr::ClustersOf(inner) => {
             let mut inner_bounds = None;
             let opt_inner = optimize_node(inner, cfg, rewrites, &mut inner_bounds);
@@ -205,11 +217,11 @@ pub(super) fn optimize_node(
         FilterExpr::Chain(inner) => {
             // Existential over joined .p3d chains (`INV-DSL-EXISTENTIAL-OPT-1`):
             // never leak inner length/biophys bounds across scope, and `Chain(All)` == `has_3d = true` (NOT `All`).
-            // Inside `chain(...)`, every predicate evaluates 1:1 on a single `.p3d` chain (`P3dChain` scope).
+            // Inside `chain(...)`, every predicate evaluates 1:1 on a single `.p3d` chain (`ChainScope`).
             let mut inner_bounds = None;
             let opt_inner = optimize_node(
                 inner,
-                cfg.with_scope(OptimizerUniverseScope::P3dChain),
+                cfg.with_scope(OptimizerUniverseScope::ChainScope),
                 rewrites,
                 &mut inner_bounds,
             );
@@ -326,6 +338,11 @@ fn optimize_not(
             let mut inner_bounds = None;
             let opt_and = optimize_and(conjuncts, cfg, rewrites, &mut inner_bounds);
             finalize_negated_opt_expr(opt_and, cfg, rewrites, out_len_bounds)
+        }
+        FilterExpr::Abs(abs) => {
+            bump_rewrite(rewrites);
+            let lowered = abs::lower_abs_predicate(abs, cfg.scope);
+            optimize_not(&lowered, cfg, rewrites, out_len_bounds)
         }
         FilterExpr::Pred(p) => {
             if let Some(inv) = try_invert_pred_in_cfg(p, cfg) {

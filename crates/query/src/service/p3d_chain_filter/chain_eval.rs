@@ -152,6 +152,13 @@ pub(super) fn eval_chain_expr<S: VaultStorage>(
             Ok(acc)
         }
         FilterExpr::Pred(pred) => eval_chain_pred(ctx, pred, scope),
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::P3dChain,
+            );
+            eval_chain_expr(ctx, &lowered, scope)
+        }
     }
 }
 

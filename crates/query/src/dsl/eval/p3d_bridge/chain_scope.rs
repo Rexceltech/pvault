@@ -330,9 +330,11 @@ fn resolve_join_chain_scope(
 
 fn expr_contains_constellation(expr: &FilterExpr) -> bool {
     match expr {
-        FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
-            false
-        }
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Abs(_)
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_) => false,
         FilterExpr::Pred(p) => matches!(p, FieldPredicate::StructureConstellation { .. }),
         FilterExpr::ClustersOf(inner)
         | FilterExpr::Chain(inner)
@@ -379,6 +381,13 @@ fn eval_chain_space_expr(
         FilterExpr::And(children) => eval_chain_space_and(ctx, children, scope),
         FilterExpr::Or(children) => eval_chain_space_or(ctx, children, scope),
         FilterExpr::Pred(pred) => eval_chain_space_pred(ctx, pred, scope),
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::optimizer::OptimizerUniverseScope::ChainScope,
+            );
+            eval_chain_space_expr(ctx, &lowered, scope)
+        }
         FilterExpr::ClustersOf(_) => {
             anyhow::bail!("'clusters_of(...)' is not allowed inside 'chain(...)'")
         }

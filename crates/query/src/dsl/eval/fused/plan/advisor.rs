@@ -52,6 +52,13 @@ impl Tier0SubCost {
                 .max()
                 .unwrap_or(Self::PrecomputedBitmapOrId),
             FilterExpr::Pred(pred) => Self::of_pred(pred),
+            FilterExpr::Abs(abs) => {
+                let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                    abs,
+                    crate::dsl::optimizer::OptimizerUniverseScope::VaultSeq,
+                );
+                Self::of_expr(&lowered)
+            }
         }
     }
 

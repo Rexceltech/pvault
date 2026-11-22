@@ -1210,7 +1210,7 @@ fn test_protein_scope_chimeric_multichain_abs_and_optimizer_invariance() -> anyh
     let opt_cfg = crate::dsl::OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized);
     let eval_checked = |q: &str| -> RoaringBitmap {
         let expr = FilterExpr::parse(q).unwrap();
-        let unopt = eval_p3d_chain_filter_expr(&fx.p3d, &services, &expr).unwrap();
+        let unopt = eval_p3d_chain_filter_expr_unoptimized(&fx.p3d, &services, &expr).unwrap();
         let opt = crate::dsl::optimize_filter_expr_with_config(&expr, opt_cfg).expr;
         let after = eval_p3d_chain_filter_expr(&fx.p3d, &services, &opt).unwrap();
         assert_eq!(
@@ -1389,7 +1389,7 @@ fn proptest_protein_scope_multivault_boolean_and_optimizer_laws() -> anyhow::Res
         .run(&(strat.clone(), strat), |(a, b)| {
             let eval_p = |inner: &str| {
                 let e = FilterExpr::parse(&format!("protein({inner})")).unwrap();
-                let unopt = eval_p3d_chain_filter_expr(&fx.p3d, &services, &e).unwrap();
+                let unopt = eval_p3d_chain_filter_expr_unoptimized(&fx.p3d, &services, &e).unwrap();
                 let opt = crate::dsl::optimize_filter_expr_with_config(&e, opt_cfg).expr;
                 let after = eval_p3d_chain_filter_expr(&fx.p3d, &services, &opt).unwrap();
                 prop_assert_eq!(
@@ -1661,7 +1661,7 @@ fn test_chimeric_m1_boolean_polarity_and_optimizer_invariance() -> anyhow::Resul
     let opt_cfg = crate::dsl::OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized);
     let eval_checked = |q: &str| -> RoaringBitmap {
         let expr = FilterExpr::parse(q).unwrap();
-        let unopt = eval_p3d_chain_filter_expr(&p3d, &services, &expr).unwrap();
+        let unopt = eval_p3d_chain_filter_expr_unoptimized(&p3d, &services, &expr).unwrap();
         let opt = crate::dsl::optimize_filter_expr_with_config(&expr, opt_cfg).expr;
         let after = eval_p3d_chain_filter_expr(&p3d, &services, &opt).unwrap();
         assert_eq!(unopt, after, "optimizer drift on chimeric `{q}` -> {opt:?}");
@@ -1757,5 +1757,116 @@ fn test_warm_oncelock_narrow_scope_clipping() -> anyhow::Result<()> {
         warm_then_neg.iter().collect::<Vec<_>>(),
         vec![fx.c_uniref_only]
     );
+    Ok(())
+}
+
+#[test]
+fn test_from_structures_abs_relational_tautologies_exclude_orphans_and_clusters_of_conformations()
+-> anyhow::Result<()> {
+    let fx = build_multi_vault_authority_fixture()?;
+    let services = [&fx.sprot_svc, &fx.pfam_svc, &fx.uniref_svc];
+    let eval_both = |q: &str| -> RoaringBitmap {
+        let expr = FilterExpr::parse(q).unwrap();
+        let opt_bm = eval_p3d_chain_filter_expr(&fx.p3d, &services, &expr).unwrap();
+        let unopt_bm = eval_p3d_chain_filter_expr_unoptimized(&fx.p3d, &services, &expr).unwrap();
+        assert_eq!(opt_bm, unopt_bm, "opt vs unopt drift for `{q}`");
+        opt_bm
+    };
+
+    // Bug #2: Relational ABS tautologies on `FROM structures` MUST strictly exclude `fx.c_orphan`
+    // and match their direct positive presence predicates identically.
+    for (abs_q, direct_q) in [
+        ("ABS(cluster_size - 10) >= 0", "cluster_size >= 0"),
+        ("ABS(cluster_size - 10) > -1", "cluster_size >= 0"),
+        ("ABS(centroid_len - 100) >= 0", "centroid_len >= 0"),
+        ("ABS(pct_id - 50) >= 0", "pct_id >= 0"),
+        ("ABS(cov - 50) >= 0", "cov >= 0"),
+        (
+            "ABS(conserved_pct - 50) >= 0",
+            "conserved_pct BETWEEN 0.0 AND 100.0",
+        ),
+    ] {
+        let abs_bm = eval_both(abs_q);
+        let direct_bm = eval_both(direct_q);
+        assert_eq!(abs_bm, direct_bm, "`{abs_q}` != `{direct_q}`");
+        assert!(
+            !abs_bm.contains(fx.c_orphan),
+            "orphan chain must be excluded by `{abs_q}`"
+        );
+        assert!(!abs_bm.is_empty(), "joined chains must match `{abs_q}`");
+    }
+
+    // 1D-only cluster member parity for `clusters_of(... ABS(conformations - 1) >= 0 ...)`:
+    // Build a 1-cluster vault containing linked chain `c0` (len=40) and unlinked 1D-only sibling
+    // `s1` (len=500, has_3d=false).
+    let tmp = tempfile::tempdir()?;
+    let pvtax = build_synthetic_pvtax(tmp.path())?;
+    let long_seq = "A".repeat(500);
+    let short_seq = "A".repeat(40);
+    let p3d_path = tmp.path().join("clust_conf.p3d");
+    let mut pw = StructureVaultWriter::new();
+    push_fixture_chain(
+        &mut pw,
+        FixtureChainSpec {
+            acc: "AF-P99001-F1",
+            sec: Some("P99001"),
+            seq_str: &short_seq,
+            tax: Some(9606),
+            src: StructureSource::AfdbSwissProt,
+            qual_q: 90,
+            cof: None,
+        },
+    )?;
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let short_aligned = format!("{short_seq}{}", "-".repeat(460));
+    let sto_linked = format!(
+        "# STOCKHOLM 1.0\n#=GF ID ClustTest\n#=GF AC PF88888.1\nsp|P99001|CL0001_HUMAN {short_aligned}\nsp|P99002|CL0002_HUMAN {long_seq}\n//\n"
+    );
+    let svc = build_test_vault_svc(
+        tmp.path(),
+        "clust_conf.pvault",
+        &sto_linked,
+        VaultEntityKind::FullLengthProtein,
+        None,
+        &pvtax,
+        &p3d,
+    )?;
+    let svcs = [&svc];
+    assert_eq!(
+        eval_p3d_chain_filter_expr(&p3d, &svcs, &FilterExpr::parse("cluster_size >= 2")?)?.len(),
+        1,
+        "linked chain must join to the 2-member cluster"
+    );
+
+    // False-positive guard: 1D-only member `CL0001_1D_ONLY` has len=500 but `has_3d=false` (NULL conformations)
+    let fp_abs = eval_p3d_chain_filter_expr(
+        &p3d,
+        &svcs,
+        &FilterExpr::parse("clusters_of(len >= 500 AND ABS(conformations - 1) >= 0)")?,
+    )?;
+    let fp_dir = eval_p3d_chain_filter_expr(
+        &p3d,
+        &svcs,
+        &FilterExpr::parse("clusters_of(len >= 500 AND conformations >= 1)")?,
+    )?;
+    assert!(fp_abs.is_empty());
+    assert_eq!(fp_abs, fp_dir);
+
+    // False-negative guard: `NOT (ABS(conformations - 1) >= 0)` matches 1D-only sibling `CL0001_1D_ONLY`
+    let fn_abs = eval_p3d_chain_filter_expr(
+        &p3d,
+        &svcs,
+        &FilterExpr::parse("clusters_of(NOT (ABS(conformations - 1) >= 0))")?,
+    )?;
+    let fn_dir = eval_p3d_chain_filter_expr(
+        &p3d,
+        &svcs,
+        &FilterExpr::parse("clusters_of(NOT (conformations >= 1))")?,
+    )?;
+    assert_eq!(fn_abs.len(), 1);
+    assert_eq!(fn_abs, fn_dir);
     Ok(())
 }

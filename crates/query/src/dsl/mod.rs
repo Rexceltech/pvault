@@ -8,20 +8,23 @@ pub mod parser;
 pub mod presets;
 
 pub use ast::{
-    ArchPattern, ArchStep, ArchTarget, BoolPredicate, BoundKind, CanonicalFilterField, CompOp,
-    ConformationFilter, ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
+    AbsPredicate, ArchPattern, ArchStep, ArchTarget, BoolPredicate, BoundKind,
+    CanonicalFilterField, ChainAttrResolution, CompOp, ConformationFilter,
+    ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
     DEFAULT_ARCH_MIN_LINKER_GAP, DEFAULT_FILTER_PAGE_LIMIT, DiscreteBounds, DistanceConstraintSpec,
-    EffectiveF32Interval, EvalCostTier, ExactLiteral, ExplainExecutionMode, FieldPredicate,
-    FilterBiophysicsMode, FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr,
-    FilterFloatPrecision, FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection,
-    FilterSortChain, FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
+    DomainLayerRole, EffectiveF32Interval, EvalCostTier, ExactLiteral, ExplainExecutionMode,
+    FieldCapabilities, FieldPredicate, FilterBiophysicsMode, FilterClusterSortOrder,
+    FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision, FilterHistogramPolicy,
+    FilterPageRequest, FilterRecordProjection, FilterSortChain, FilterSortOrder,
+    FilteredClusterRecordDto, FilteredSeqRecordDto, FloatPrecisionPolicy,
     MAX_3D_CONSTELLATION_CANDIDATES, MAX_ARCH_STEPS, MAX_CONSTELLATION_CONSTRAINTS,
     MAX_EXACT_DELTA_CANDIDATES, MAX_EXACT_SCAN_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
     MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS, MAX_SORT_WINDOW, MAX_WHERE_LEN,
     MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, NumericPredicate,
-    Polarized, PositiveCompOp, PositiveNumericPredicate, PredEvalRoute, PredicatePolarity,
-    QueryExplainTargetMode, RangeBound, ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric,
-    TaxonCountDto, TerminalWindowPredicate, TerminalWindowPredicateP3dExt, TerminiFlagsDto,
+    P3dPresenceKind, Polarized, PositiveCompOp, PositiveNumericPredicate, PredEvalRoute,
+    PredicatePolarity, QueryExplainTargetMode, RangeBound, ResidueAtomAnchor, StringMatchPredicate,
+    Structure3dMetric, TaxonCountDto, TerminalWindowPredicate, TerminalWindowPredicateP3dExt,
+    TerminiFlagsDto,
 };
 pub use eval::ClusterCountSource;
 pub use explain::{

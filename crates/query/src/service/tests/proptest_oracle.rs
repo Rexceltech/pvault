@@ -408,6 +408,13 @@ fn eval_expr_row_oracle_with_precision(
             }
             out
         }
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::VaultSeq,
+            );
+            eval_expr_row_oracle_with_precision(&lowered, rows, float_precision)
+        }
         FilterExpr::Not(inner) => {
             let in_bm = eval_expr_row_oracle_with_precision(inner, rows, float_precision);
             full_u() - in_bm
@@ -1802,6 +1809,13 @@ fn eval_termini_expr_oracle(expr: &FilterExpr, rows: &[TerminiOracleRow]) -> Roa
                     out.insert(r.seq_id);
                 }
             }
+        }
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::VaultSeq,
+            );
+            return eval_termini_expr_oracle(&lowered, rows);
         }
         FilterExpr::Not(inner) => {
             let inner_bm = eval_termini_expr_oracle(inner, rows);

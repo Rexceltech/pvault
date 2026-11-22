@@ -28,11 +28,13 @@ pub use dto::{
     FilteredSeqRecordDto, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
     QueryExplainTargetMode, TaxonCountDto, TerminiFlagsDto,
 };
-pub use expr::FilterExpr;
+pub use expr::{AbsPredicate, FilterExpr};
 pub use fields::{
-    ArchPattern, ArchStep, ArchTarget, CanonicalFilterField, DEFAULT_ARCH_MIN_LINKER_GAP,
-    EvalCostTier, ExactLiteral, FieldPredicate, FusedDescriptionPredicate, MAX_ARCH_STEPS,
-    PredEvalRoute, StringMatchPredicate, Structure3dMetric, TerminalWindowPredicateP3dExt,
+    ArchPattern, ArchStep, ArchTarget, CanonicalFilterField, ChainAttrResolution,
+    DEFAULT_ARCH_MIN_LINKER_GAP, DomainLayerRole, EvalCostTier, ExactLiteral, FieldCapabilities,
+    FieldPredicate, FloatPrecisionPolicy, FusedDescriptionPredicate, MAX_ARCH_STEPS,
+    P3dPresenceKind, PredEvalRoute, StringMatchPredicate, Structure3dMetric,
+    TerminalWindowPredicateP3dExt,
 };
 pub use sort::{FilterClusterSortOrder, FilterSortChain, FilterSortOrder, MAX_SORT_CHAIN_KEYS};
 

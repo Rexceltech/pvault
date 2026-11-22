@@ -287,6 +287,13 @@ impl SortDomainBounds {
                     self.tighten_from_conjunct(child, target_col, float_precision);
                 }
             }
+            FilterExpr::Abs(abs) => {
+                let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                    abs,
+                    crate::dsl::optimizer::OptimizerUniverseScope::VaultSeq,
+                );
+                self.tighten_from_conjunct(&lowered, target_col, float_precision);
+            }
             FilterExpr::Pred(FieldPredicate::Biophysics1d { metric, pred }) => {
                 if CompiledBiophysPredicate::u8_column_id(*metric) == target_col {
                     let hybrid = pred.compile_biophys_hybrid(*metric);

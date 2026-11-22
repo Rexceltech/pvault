@@ -100,9 +100,11 @@ fn expr_contains_domain_layer_pred<S: VaultStorage>(
         FilterExpr::And(children) | FilterExpr::Or(children) => children
             .iter()
             .any(|c| expr_contains_domain_layer_pred(ctx, c)),
-        FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
-            false
-        }
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Abs(_)
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_) => false,
     }
 }
 
@@ -113,6 +115,7 @@ fn classify_protein_expr<S: VaultStorage>(
     match expr {
         FilterExpr::All
         | FilterExpr::Empty
+        | FilterExpr::Abs(_)
         | FilterExpr::Handle(_)
         | FilterExpr::Not(_)
         | FilterExpr::Protein(_) => ProteinExprLayer::Mixed,
@@ -161,6 +164,7 @@ fn is_chain_constant_protein_atom<S: VaultStorage>(
     match expr {
         FilterExpr::All
         | FilterExpr::Empty
+        | FilterExpr::Abs(_)
         | FilterExpr::Handle(_)
         | FilterExpr::Not(_)
         | FilterExpr::Protein(_) => true,
@@ -181,6 +185,7 @@ fn expr_has_positive_full_length_leaf<S: VaultStorage>(
     match expr {
         FilterExpr::All
         | FilterExpr::Empty
+        | FilterExpr::Abs(_)
         | FilterExpr::Handle(_)
         | FilterExpr::Not(_)
         | FilterExpr::Protein(_) => false,
@@ -303,6 +308,13 @@ fn eval_protein_scope_expr<S: VaultStorage>(
     match expr {
         FilterExpr::All => Ok(sub_scope.clone()),
         FilterExpr::Empty => Ok(RoaringBitmap::new()),
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::ProteinScope,
+            );
+            eval_protein_scope_expr(ctx, ownership, &lowered, sub_scope)
+        }
         FilterExpr::Handle(h) => {
             anyhow::bail!("Unresolved handle '@{h}' inside protein(...) filter expression")
         }

@@ -328,33 +328,23 @@ fn test_utf8_safe_string_matching_and_lexer_errors() {
 
 #[test]
 fn test_abs_all_six_operators_and_out_of_domain_clamping() {
+    let opt = |q: &str| {
+        let parsed = FilterExpr::parse(q).unwrap();
+        assert!(
+            matches!(parsed, FilterExpr::Abs(_)),
+            "expected first-class FilterExpr::Abs for `{q}`, got {parsed:?}"
+        );
+        optimize_filter_expr(&parsed).expr
+    };
     // 1. Float <=, <, >=, >, =, != and negative/zero tolerances
-    assert_eq!(
-        FilterExpr::parse("ABS(gravy - 0.0) <= -0.5").unwrap(),
-        FilterExpr::Empty
-    );
-    assert_eq!(
-        FilterExpr::parse("ABS(gravy - 0.0) < 0.0").unwrap(),
-        FilterExpr::Empty
-    );
-    assert_eq!(
-        FilterExpr::parse("ABS(gravy - 0.0) >= 0.0").unwrap(),
-        FilterExpr::All
-    );
-    assert_eq!(
-        FilterExpr::parse("ABS(gravy - 0.0) > -1.0").unwrap(),
-        FilterExpr::All
-    );
-    assert_eq!(
-        FilterExpr::parse("ABS(gravy - 0.0) = -1.0").unwrap(),
-        FilterExpr::Empty
-    );
-    assert_eq!(
-        FilterExpr::parse("ABS(gravy - 0.0) != -1.0").unwrap(),
-        FilterExpr::All
-    );
+    assert_eq!(opt("ABS(gravy - 0.0) <= -0.5"), FilterExpr::Empty);
+    assert_eq!(opt("ABS(gravy - 0.0) < 0.0"), FilterExpr::Empty);
+    assert_eq!(opt("ABS(gravy - 0.0) >= 0.0"), FilterExpr::All);
+    assert_eq!(opt("ABS(gravy - 0.0) > -1.0"), FilterExpr::All);
+    assert_eq!(opt("ABS(gravy - 0.0) = -1.0"), FilterExpr::Empty);
+    assert_eq!(opt("ABS(gravy - 0.0) != -1.0"), FilterExpr::All);
     assert!(matches!(
-        FilterExpr::parse("ABS(pi - 7.0) < 0.5").unwrap(),
+        opt("ABS(pi - 7.0) < 0.5"),
         FilterExpr::Pred(FieldPredicate::Biophysics1d {
             metric: BiophysicsMetric::IsoelectricPoint,
             pred: NumericPredicate {
@@ -365,15 +355,15 @@ fn test_abs_all_six_operators_and_out_of_domain_clamping() {
             && hi.kind == crate::dsl::ast::BoundKind::Excluded
     ));
     assert!(matches!(
-        FilterExpr::parse("ABS(pi - 7.0) = 0.5").unwrap(),
+        opt("ABS(pi - 7.0) = 0.5"),
         FilterExpr::Or(children) if children.len() == 2
     ));
     assert!(matches!(
-        FilterExpr::parse("ABS(pi - 7.0) != 0.5").unwrap(),
-        FilterExpr::Not(inner) if matches!(inner.as_ref(), FilterExpr::Or(children) if children.len() == 2)
+        opt("ABS(pi - 7.0) != 0.5"),
+        FilterExpr::And(children) if children.len() == 2
     ));
     assert!(matches!(
-        FilterExpr::parse("ABS(pi - 7.0) = 0.0").unwrap(),
+        opt("ABS(pi - 7.0) = 0.0"),
         FilterExpr::Pred(FieldPredicate::Biophysics1d {
             metric: BiophysicsMetric::IsoelectricPoint,
             pred: NumericPredicate {
@@ -389,9 +379,10 @@ fn test_abs_all_six_operators_and_out_of_domain_clamping() {
 
 #[test]
 fn test_abs_integer_open_intervals_and_out_of_domain_clamping() {
+    let opt = |q: &str| optimize_filter_expr(&FilterExpr::parse(q).unwrap()).expr;
     // Integer strict open intervals, non-integer endpoints, and empty open intervals
     assert_eq!(
-        FilterExpr::parse("ABS(len - 100) < 2").unwrap(),
+        opt("ABS(len - 100) < 2"),
         FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::between(
             99,
             101,
@@ -399,43 +390,22 @@ fn test_abs_integer_open_intervals_and_out_of_domain_clamping() {
         )))
     );
     assert_eq!(
-        FilterExpr::parse("ABS(len - 100) < 1").unwrap(),
+        opt("ABS(len - 100) < 1"),
         FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::between(
             100,
             100,
             PredicatePolarity::Positive
         )))
     );
-    assert_eq!(
-        FilterExpr::parse("ABS(len - 100.5) > 0.2").unwrap(),
-        FilterExpr::All
-    );
-    assert_eq!(
-        FilterExpr::parse("ABS(len - 100.5) = 0.2").unwrap(),
-        FilterExpr::Empty
-    );
-    assert_eq!(
-        FilterExpr::parse("ABS(len - 100.5) != 0.2").unwrap(),
-        FilterExpr::All
-    );
+    assert_eq!(opt("ABS(len - 100.5) > 0.2"), FilterExpr::All);
+    assert_eq!(opt("ABS(len - 100.5) = 0.2"), FilterExpr::Empty);
+    assert_eq!(opt("ABS(len - 100.5) != 0.2"), FilterExpr::All);
 
     // 3. Out-of-domain intervals NEVER collapse onto domain endpoints (optimizer folds post-epsilon)
-    assert_eq!(
-        optimize_filter_expr(&FilterExpr::parse("ABS(pi - 20.0) <= 1.0").unwrap()).expr,
-        FilterExpr::Empty
-    );
-    assert_eq!(
-        optimize_filter_expr(&FilterExpr::parse("ABS(pi - -5.0) <= 1.0").unwrap()).expr,
-        FilterExpr::Empty
-    );
-    assert_eq!(
-        optimize_filter_expr(&FilterExpr::parse("ABS(pi - 20.0) > 1.0").unwrap()).expr,
-        FilterExpr::All
-    );
-    assert_eq!(
-        FilterExpr::parse("ABS(len - 100000) <= 50").unwrap(),
-        FilterExpr::Empty
-    );
+    assert_eq!(opt("ABS(pi - 20.0) <= 1.0"), FilterExpr::Empty);
+    assert_eq!(opt("ABS(pi - -5.0) <= 1.0"), FilterExpr::Empty);
+    assert_eq!(opt("ABS(pi - 20.0) > 1.0"), FilterExpr::All);
+    assert_eq!(opt("ABS(len - 100000) <= 50"), FilterExpr::Empty);
 
     // 4. Overflow rejected and spacing around '-' works
     assert!(FilterExpr::parse("ABS(gravy - 3e38) <= 3e38").is_err());
@@ -445,36 +415,37 @@ fn test_abs_integer_open_intervals_and_out_of_domain_clamping() {
 
 #[test]
 fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
+    let opt = |q: &str| optimize_filter_expr(&FilterExpr::parse(q).unwrap()).expr;
     // Non-total .p3d metrics preserve modality and DSSP-NULL gating instead of folding to FilterExpr::All.
     assert_eq!(
-        FilterExpr::parse("ABS(helix_pct - 50) >= 0").unwrap(),
+        opt("ABS(helix_pct - 50) >= 0"),
         FilterExpr::Pred(FieldPredicate::Structure3d {
             metric: Structure3dMetric::HelixPct,
             pred: NumericPredicate::between(0.0, 100.0, PredicatePolarity::Positive),
         })
     );
     assert_eq!(
-        FilterExpr::parse("ABS(conformations - 2) >= 0").unwrap(),
+        opt("ABS(conformations - 2) >= 0"),
         FilterExpr::Pred(FieldPredicate::Has3d(Polarized::positive(
             ConformationFilter::With3dEnsemble
         )))
     );
     assert!(matches!(
-        FilterExpr::parse("ABS(plddt - 50) >= 0").unwrap(),
+        opt("ABS(plddt - 50) >= 0"),
         FilterExpr::Pred(FieldPredicate::Structure3d {
             metric: Structure3dMetric::Plddt,
             ..
         })
     ));
     assert!(matches!(
-        FilterExpr::parse("ABS(b_factor - 20) >= 0").unwrap(),
+        opt("ABS(b_factor - 20) >= 0"),
         FilterExpr::Pred(FieldPredicate::Structure3d {
             metric: Structure3dMetric::BFactor,
             ..
         })
     ));
     assert_eq!(
-        FilterExpr::parse("ABS(conserved_pct - 50) >= 0").unwrap(),
+        opt("ABS(conserved_pct - 50) >= 0"),
         FilterExpr::Pred(FieldPredicate::ConservedPct(NumericPredicate::between(
             0.0,
             100.0,
@@ -483,39 +454,41 @@ fn test_abs_modality_terminus_pe_and_chain_scope_tautologies() {
     );
     // Terminal biophysics preserves intact terminus check.
     assert_eq!(
-        FilterExpr::parse("ABS(n_term_gravy(20) - 0) >= 0").unwrap(),
+        opt("ABS(n_term_gravy(20) - 0) >= 0"),
         FilterExpr::Pred(FieldPredicate::HasIntactNTerm(BoolPredicate::eq(true)))
     );
     assert_eq!(
-        FilterExpr::parse("ABS(c_term_charge(16) - 0) >= 0").unwrap(),
+        opt("ABS(c_term_charge(16) - 0) >= 0"),
         FilterExpr::Pred(FieldPredicate::HasIntactCTerm(BoolPredicate::eq(true)))
     );
     // `pe` spans `0..=5` (`0` = unannotated / non-UniProt, `1..=5` = UniProt PE levels).
     assert_eq!(
-        FilterExpr::parse("ABS(pe - 3) >= 0").unwrap(),
+        opt("ABS(pe - 3) >= 0"),
         FilterExpr::Pred(FieldPredicate::Pe(NumericPredicate::between(
             0,
             5,
             PredicatePolarity::Positive
         )))
     );
-    // Inside `chain(...)`, `ABS(conformations - 2) >= 0` must NOT synthesize `Has3d` (which is forbidden in chain scope),
-    // and `ABS(helix_pct - 50) >= 0` preserves DSSP presence (`0.0..=100.0`).
+    // Inside `chain(...)`, `ABS(conformations - 2) >= 0` lowers to `All` in `ChainScope` so the
+    // enclosing `Chain(All)` rewrites to `Has3d(Positive(With3dEnsemble))`, NOT `All`!
     assert_eq!(
-        FilterExpr::parse("chain(ABS(conformations - 2) >= 0)").unwrap(),
-        FilterExpr::Chain(Box::new(FilterExpr::All))
+        opt("chain(ABS(conformations - 2) >= 0)"),
+        FilterExpr::Pred(FieldPredicate::Has3d(Polarized::positive(
+            ConformationFilter::With3dEnsemble
+        )))
     );
     assert_eq!(
-        FilterExpr::parse("chain(ABS(helix_pct - 50) >= 0)").unwrap(),
+        opt("chain(ABS(helix_pct - 50) >= 0)"),
         FilterExpr::Chain(Box::new(FilterExpr::Pred(FieldPredicate::Structure3d {
             metric: Structure3dMetric::HelixPct,
             pred: NumericPredicate::between(0.0, 100.0, PredicatePolarity::Positive),
         })))
     );
     // Optimizer rewrites `Chain(All)` to `Has3d(Positive(With3dEnsemble))` at root, NOT `All`!
-    let opt = optimize_filter_expr(&FilterExpr::Chain(Box::new(FilterExpr::All)));
+    let opt_chain_all = optimize_filter_expr(&FilterExpr::Chain(Box::new(FilterExpr::All)));
     assert_eq!(
-        opt.expr,
+        opt_chain_all.expr,
         FilterExpr::Pred(FieldPredicate::Has3d(Polarized::positive(
             ConformationFilter::With3dEnsemble
         )))
@@ -1063,15 +1036,15 @@ fn test_abs_decimal_endpoint_domain_clamping_and_tautologies() {
         ),
     ] {
         assert_eq!(
-            FilterExpr::parse(abs_q).unwrap(),
-            FilterExpr::parse(expected_q).unwrap(),
+            optimize_filter_expr(&FilterExpr::parse(abs_q).unwrap()).expr,
+            optimize_filter_expr(&FilterExpr::parse(expected_q).unwrap()).expr,
             "ABS lowering mismatch for `{abs_q}`"
         );
     }
 
     let FilterExpr::Pred(FieldPredicate::Structure3d {
         pred: plddt_cross, ..
-    }) = FilterExpr::parse("ABS(plddt - 95.0) < 10.0").unwrap()
+    }) = optimize_filter_expr(&FilterExpr::parse("ABS(plddt - 95.0) < 10.0").unwrap()).expr
     else {
         panic!("expected Structure3d interval");
     };
@@ -1079,7 +1052,7 @@ fn test_abs_decimal_endpoint_domain_clamping_and_tautologies() {
 
     let FilterExpr::Pred(FieldPredicate::Structure3d {
         pred: plddt_touch, ..
-    }) = FilterExpr::parse("ABS(plddt - 95.0) < 5.0").unwrap()
+    }) = optimize_filter_expr(&FilterExpr::parse("ABS(plddt - 95.0) < 5.0").unwrap()).expr
     else {
         panic!("expected Structure3d interval");
     };
@@ -1087,7 +1060,7 @@ fn test_abs_decimal_endpoint_domain_clamping_and_tautologies() {
 
     let FilterExpr::Pred(FieldPredicate::Structure3d {
         pred: bfac_cross, ..
-    }) = FilterExpr::parse("ABS(b_factor - 10.0) < 10.0").unwrap()
+    }) = optimize_filter_expr(&FilterExpr::parse("ABS(b_factor - 10.0) < 10.0").unwrap()).expr
     else {
         panic!("expected Structure3d interval");
     };
@@ -1096,8 +1069,6 @@ fn test_abs_decimal_endpoint_domain_clamping_and_tautologies() {
 
 #[test]
 fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
-    use pvault_core::predicates::{BoundKind, PositiveNumericPredicate};
-
     fn eval_gravy_expr(expr: &FilterExpr, x: f32) -> bool {
         match expr {
             FilterExpr::All => true,
@@ -1143,13 +1114,23 @@ fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
             }
         }
 
-        let le_expr = FilterExpr::parse(&format!("ABS(gravy - {c_str}) <= {d_str}")).unwrap();
-        let lt_expr = FilterExpr::parse(&format!("ABS(gravy - {c_str}) < {d_str}")).unwrap();
-        let gt_expr = FilterExpr::parse(&format!("ABS(gravy - {c_str}) > {d_str}")).unwrap();
+        let lower_abs = |q: &str| {
+            let parsed = FilterExpr::parse(q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));
+            let FilterExpr::Abs(abs) = parsed else {
+                panic!("expected FilterExpr::Abs for `{q}`, got {parsed:?}");
+            };
+            crate::dsl::optimizer::abs::lower_abs_predicate(
+                &abs,
+                crate::dsl::OptimizerUniverseScope::VaultSeq,
+            )
+        };
+        let le_expr = lower_abs(&format!("ABS(gravy - {c_str}) <= {d_str}"));
+        let lt_expr = lower_abs(&format!("ABS(gravy - {c_str}) < {d_str}"));
+        let gt_expr = lower_abs(&format!("ABS(gravy - {c_str}) > {d_str}"));
 
         for op in ["<", "<=", ">", ">=", "=", "!="] {
             let q = format!("ABS(gravy - {c_str}) {op} {d_str}");
-            let expr = FilterExpr::parse(&q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));
+            let expr = lower_abs(&q);
             for &x in &samples {
                 let eq_lo = x.total_cmp(&lo).is_eq();
                 let eq_hi = x.total_cmp(&hi).is_eq();
@@ -1173,11 +1154,16 @@ fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
             assert_eq!(!eval_gravy_expr(&le_expr, x), eval_gravy_expr(&gt_expr, x));
         }
     }
+}
+
+#[test]
+fn test_abs_integer_outer_hinge_and_protein_scope_tautology() {
+    use pvault_core::predicates::{BoundKind, PositiveNumericPredicate};
 
     // Positive integer `ABS(len - 100) > 20` lowers strictly to positive comparisons (`<= 79 OR >= 121`),
     // identical to `ABS(len - 100) >= 21`.
-    let gt_expr = FilterExpr::parse("ABS(len - 100) > 20").unwrap();
-    let ge_expr = FilterExpr::parse("ABS(len - 100) >= 21").unwrap();
+    let gt_expr = optimize_filter_expr(&FilterExpr::parse("ABS(len - 100) > 20").unwrap()).expr;
+    let ge_expr = optimize_filter_expr(&FilterExpr::parse("ABS(len - 100) >= 21").unwrap()).expr;
     assert_eq!(gt_expr, ge_expr);
     assert!(
         !matches!(gt_expr, FilterExpr::Not(_)),
@@ -1185,15 +1171,22 @@ fn test_abs_twosum_exact_oracle_and_hinge_protein_tautology() {
     );
 
     // `ABS(hinge_rmsd) >= 0` and `ABS(hinge_residues) >= 0` lower to `conformations >= 2`
-    let hinge_rmsd_taut = FilterExpr::parse("ABS(hinge_rmsd) >= 0").unwrap();
-    let hinge_res_taut = FilterExpr::parse("ABS(hinge_residues) >= 0").unwrap();
+    let hinge_rmsd_taut =
+        optimize_filter_expr(&FilterExpr::parse("ABS(hinge_rmsd) >= 0").unwrap()).expr;
+    let hinge_res_taut =
+        optimize_filter_expr(&FilterExpr::parse("ABS(hinge_residues) >= 0").unwrap()).expr;
     let conf_ge_2 = FilterExpr::parse("conformations >= 2").unwrap();
     assert_eq!(hinge_rmsd_taut, conf_ge_2);
     assert_eq!(hinge_res_taut, conf_ge_2);
 
-    // Under `FilterScope::Protein`, `ABS(gravy) >= 0` lowers to positive `SeqLen >= 0` (never `All`)
+    // Under `OptimizerUniverseScope::ProteinScope`, `protein(ABS(gravy) >= 0)` lowers to positive
+    // `SeqLen >= 0` (never `All`).
     let stmt = QueryStatement::parse("FROM structures WHERE protein(ABS(gravy) >= 0)").unwrap();
-    let FilterExpr::Protein(inner) = stmt.where_expr else {
+    let opt = crate::dsl::optimize_filter_expr_with_config(
+        &stmt.where_expr,
+        crate::dsl::OptimizerConfig::for_p3d_chain(crate::dsl::FilterFloatPrecision::Quantized),
+    );
+    let FilterExpr::Protein(inner) = opt.expr else {
         panic!("expected Protein(...) wrapper");
     };
     assert_eq!(
@@ -1479,4 +1472,184 @@ fn test_sql_comments_lex_ident_wildcards_and_strict_not_syntax() {
         rendered_ne.contains("len != 200"),
         "len != 200 must be preserved: {rendered_ne}"
     );
+}
+
+#[test]
+fn test_field_capabilities_exhaustive_67_fields_and_niche_sizes() {
+    use crate::dsl::ast::{
+        CanonicalFilterField as F, ChainAttrResolution, DomainLayerRole, FloatPrecisionPolicy,
+        P3dPresenceKind,
+    };
+
+    assert_eq!(core::mem::size_of::<Option<ChainAttrResolution>>(), 1);
+    assert_eq!(core::mem::size_of::<Option<P3dPresenceKind>>(), 1);
+    assert_eq!(core::mem::size_of::<Option<FloatPrecisionPolicy>>(), 1);
+    assert_eq!(core::mem::size_of::<Option<DomainLayerRole>>(), 1);
+
+    let mut slice_local = Vec::new();
+    let mut tax_bound = Vec::new();
+    let mut dual_source = Vec::new();
+    let mut relational_only = Vec::new();
+    let mut quantized_soa = Vec::new();
+    let mut abs_count = 0usize;
+
+    for &field in F::ALL {
+        let cap = field.capabilities();
+        if cap.domain_slice_local {
+            slice_local.push(field);
+        }
+        if cap.tax_authority_bound {
+            tax_bound.push(field);
+        }
+        match cap.p3d_presence {
+            P3dPresenceKind::DualSourceExistential => dual_source.push(field),
+            P3dPresenceKind::RelationalRequired => relational_only.push(field),
+            _ => {}
+        }
+        if cap.float_precision_policy == FloatPrecisionPolicy::SoaQuantizedByte {
+            quantized_soa.push(field);
+        }
+        if field.supports_abs() {
+            abs_count += 1;
+        }
+    }
+
+    assert_eq!(
+        slice_local,
+        vec![
+            F::Plddt,
+            F::MinPlddt,
+            F::BFactor,
+            F::MaxBFactor,
+            F::HelixPct,
+            F::SheetPct,
+            F::CoilPct
+        ]
+    );
+    assert_eq!(tax_bound, vec![F::TaxId, F::Clade, F::Species]);
+    assert_eq!(dual_source.len(), 9);
+    assert_eq!(relational_only.len(), 12);
+    assert_eq!(quantized_soa.len(), 9);
+    assert_eq!(abs_count, 41);
+}
+
+#[test]
+fn test_field_capabilities_roles_and_canonical_field_delegation() {
+    use crate::dsl::ast::{
+        CanonicalFilterField as F, ChainAttrResolution, DomainLayerRole, FloatPrecisionPolicy,
+        P3dPresenceKind,
+    };
+
+    assert_eq!(
+        F::Mw.capabilities().float_precision_policy,
+        FloatPrecisionPolicy::ClusterApproxMw
+    );
+    assert_eq!(
+        F::CysPct.capabilities().float_precision_policy,
+        FloatPrecisionPolicy::ExactInRam
+    );
+    assert_eq!(
+        F::ProPct.capabilities().float_precision_policy,
+        FloatPrecisionPolicy::ExactInRam
+    );
+    assert_eq!(
+        F::Arch.capabilities().domain_layer_role,
+        DomainLayerRole::Always
+    );
+    assert_eq!(
+        F::Tier.capabilities().domain_layer_role,
+        DomainLayerRole::Always
+    );
+    assert!(F::Arch.capabilities().is_domain_layer());
+    assert_eq!(
+        F::Family.capabilities().domain_layer_role,
+        DomainLayerRole::WhenExplicitFamilyOnly
+    );
+    assert_eq!(
+        F::FamilyId.capabilities().domain_layer_role,
+        DomainLayerRole::WhenExplicitFamilyOnly
+    );
+    assert!(!F::Family.capabilities().is_domain_layer());
+    assert_eq!(
+        F::Pe.capabilities().chain_resolution,
+        ChainAttrResolution::CuratedSingleValued
+    );
+    assert_eq!(
+        F::Pe.capabilities().p3d_presence,
+        P3dPresenceKind::PeNullable
+    );
+    assert_eq!(
+        F::Conformations.capabilities().p3d_presence,
+        P3dPresenceKind::ConformationsPresence
+    );
+
+    // Verify `FieldPredicate::canonical_field` and `is_p3d_chain_native_total` delegation
+    let len_pred = FilterExpr::parse("len >= 100").unwrap();
+    let FilterExpr::Pred(lp) = len_pred else {
+        panic!("expected Pred");
+    };
+    assert_eq!(lp.canonical_field(), F::Len);
+    assert!(lp.is_p3d_chain_native_total());
+
+    let cs_pred = FilterExpr::parse("cluster_size >= 2").unwrap();
+    let FilterExpr::Pred(cp) = cs_pred else {
+        panic!("expected Pred");
+    };
+    assert_eq!(cp.canonical_field(), F::ClusterSize);
+    assert!(!cp.is_p3d_chain_native_total());
+}
+
+#[test]
+fn test_family_in_mixed_list_and_scientific_literal_lookahead() {
+    // Mixed integer + string `IN (...)` / `NOT IN (...)` must route to `FamilyName` (Bug #7c)
+    let mixed_in = FilterExpr::parse("family IN (1, 'PF00069')").unwrap();
+    assert!(
+        matches!(
+            mixed_in,
+            FilterExpr::Pred(FieldPredicate::FamilyName(
+                crate::dsl::ast::StringMatchPredicate::InSet {
+                    ref values,
+                    polarity: PredicatePolarity::Positive,
+                }
+            )) if values.len() == 2 && values[0].as_str() == "1" && values[1].as_str() == "PF00069"
+        ),
+        "expected FamilyName InSet, got {mixed_in:?}"
+    );
+
+    let mixed_not_in = FilterExpr::parse("family NOT IN (1, 'PF00069')").unwrap();
+    assert!(
+        matches!(
+            mixed_not_in,
+            FilterExpr::Pred(FieldPredicate::FamilyName(
+                crate::dsl::ast::StringMatchPredicate::InSet {
+                    ref values,
+                    polarity: PredicatePolarity::Negated,
+                }
+            )) if values.len() == 2 && values[0].as_str() == "1" && values[1].as_str() == "PF00069"
+        ),
+        "expected negated FamilyName InSet, got {mixed_not_in:?}"
+    );
+
+    // Pure u32 lists still route to `FamilyId`
+    let pure_ids = FilterExpr::parse("family IN (1, 2, 3)").unwrap();
+    assert!(
+        matches!(pure_ids, FilterExpr::Pred(FieldPredicate::FamilyId(_))),
+        "expected FamilyId for pure u32 list, got {pure_ids:?}"
+    );
+
+    // Non-u32 numeric tokens (`1e23`, overflow, float) route cleanly to `FamilyName`
+    for q in [
+        "family = 1e23",
+        "family != 1e23",
+        "family = 99999999999999",
+        "family IN (1, 1e23)",
+    ] {
+        let parsed = FilterExpr::parse(q).unwrap_or_else(|e| panic!("`{q}` should parse: {e}"));
+        assert!(
+            matches!(parsed, FilterExpr::Pred(FieldPredicate::FamilyName(_))),
+            "expected FamilyName fallback for `{q}`, got {parsed:?}"
+        );
+    }
+    assert!(FilterExpr::parse("family IN ()").is_err());
+    assert!(FilterExpr::parse("family IN (1, 'PF00069'").is_err());
 }

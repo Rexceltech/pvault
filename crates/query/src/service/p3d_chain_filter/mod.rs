@@ -224,6 +224,43 @@ pub fn eval_p3d_chain_filter_expr_with_precision<S: VaultStorage>(
     expr: &FilterExpr,
     float_precision: FilterFloatPrecision,
 ) -> anyhow::Result<RoaringBitmap> {
+    let topology = JoinedVaultTopology::from_services(services);
+    if expr_contains_domain_arch(expr)
+        && !topology
+            .relational_services()
+            .iter()
+            .any(|svc| vault_supports_domain_arch(svc))
+    {
+        anyhow::bail!(
+            "Cannot evaluate domain architecture filter on FROM structures: none of the attached vaults have a companion .pdom domain sidecar or Pfam family index."
+        );
+    }
+    let opt_plan = crate::dsl::optimize_filter_expr_with_config(
+        expr,
+        crate::dsl::OptimizerConfig::for_p3d_chain(float_precision),
+    );
+    eval_p3d_chain_filter_expr_inner(p3d, topology, &opt_plan.expr, float_precision)
+}
+
+/// Test-only unoptimized evaluator bypassing [`crate::dsl::optimize_filter_expr_with_config`] so
+/// `FROM structures` / `protein(...)` metamorphic property tests directly verify
+/// `eval_unoptimized(e) == eval_optimized(e)` (`INV-OPT-SEMANTIC-EQUIVALENCE`).
+#[cfg(test)]
+pub(crate) fn eval_p3d_chain_filter_expr_unoptimized<S: VaultStorage>(
+    p3d: &Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    services: &[&VaultService<S>],
+    expr: &FilterExpr,
+) -> anyhow::Result<RoaringBitmap> {
+    let topology = JoinedVaultTopology::from_services(services);
+    eval_p3d_chain_filter_expr_inner(p3d, topology, expr, FilterFloatPrecision::Quantized)
+}
+
+fn eval_p3d_chain_filter_expr_inner<'a, S: VaultStorage>(
+    p3d: &'a Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    topology: JoinedVaultTopology<'a, S>,
+    expr: &FilterExpr,
+    float_precision: FilterFloatPrecision,
+) -> anyhow::Result<RoaringBitmap> {
     let num_chains = u32::try_from(p3d.index_view().header().num_chains).unwrap_or(0);
     let mut u_p3d = RoaringBitmap::new();
     if num_chains > 0 {
@@ -237,7 +274,6 @@ pub fn eval_p3d_chain_filter_expr_with_precision<S: VaultStorage>(
     }
     let coindexed_svc =
         VaultService::new(Arc::clone(p3d.companion_p1d())).with_structure_vault(Arc::clone(p3d));
-    let topology = JoinedVaultTopology::from_services(services);
     let ctx = P3dChainEvalCtx {
         p3d,
         coindexed_svc,
@@ -256,9 +292,11 @@ pub(super) fn child_eval_order_key(expr: &FilterExpr) -> (bool, u8) {
 
 fn expr_contains_constellation(expr: &FilterExpr) -> bool {
     match expr {
-        FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
-            false
-        }
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Abs(_)
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_) => false,
         FilterExpr::Pred(p) => matches!(p, FieldPredicate::StructureConstellation { .. }),
         FilterExpr::ClustersOf(inner)
         | FilterExpr::Chain(inner)
@@ -272,9 +310,11 @@ fn expr_contains_constellation(expr: &FilterExpr) -> bool {
 
 pub(super) fn expr_contains_clade(expr: &FilterExpr) -> bool {
     match expr {
-        FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
-            false
-        }
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Abs(_)
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_) => false,
         FilterExpr::Pred(p) => matches!(p, FieldPredicate::Clade { .. }),
         FilterExpr::ClustersOf(inner)
         | FilterExpr::Chain(inner)
