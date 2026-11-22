@@ -16,12 +16,12 @@ use crate::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };
 use crate::surface_and_rescue::{
-    MsaAtomConservationCtx, PROSS_MIN_NEFF, PrecomputedChainSpineCore, ProssRescueAbstention,
-    SerpRescueAbstention, build_single_sequence_clade_and_hoisted,
+    MsaAtomConservationCtx, PROSS_MIN_NEFF, ProssRescueAbstention, SerpRescueAbstention,
+    build_single_sequence_clade_and_hoisted, build_window_3d_metal_masks_and_atom_seq,
     filter_pross_proposals_colloidal_safe, project_msa_cys_his_freq_to_atoms,
 };
 use pvault_core::biophysics::{
-    CleavageEvalOptions, ConstructCompartmentIntent, SignalPeptideOverride, SolubleCoreCropDto,
+    CleavageEvalOptions, ConstructCompartmentIntent, SolubleCoreCropDto,
     evaluate_cleavage_and_mature_profile_with_options, evaluate_n_degron_audit,
 };
 use pvault_core::types::{CofactorCode, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
@@ -614,7 +614,13 @@ fn evaluate_composite_multidomain_rescue(
                 &dom.per_res,
                 &priors,
             ));
-        } else if has_real_clade && clade_profile.neff >= max_shallow_neff {
+        } else if has_real_clade
+            && match clade_profile.neff.total_cmp(&max_shallow_neff) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => hoisted.sampled_rows > max_shallow_rows,
+                std::cmp::Ordering::Less => false,
+            }
+        {
             max_shallow_neff = clade_profile.neff;
             max_shallow_rows = hoisted.sampled_rows;
         }
@@ -747,14 +753,9 @@ fn evaluate_single_composite_domain_window<'a>(
 
     let propagated_metal_cys = merge_window_holo_cofactors(p3d, win_slice, win_s0, acc);
 
-    let win_spine_core = PrecomputedChainSpineCore::build_with_sp_and_propagated_metal(
-        PolypeptideSlice::full_length(win_slice),
-        Some(p3d),
-        SignalPeptideOverride::Predicted,
-        None,
-        &propagated_metal_cys,
-    );
-    let seq_for_audit = win_spine_core
+    let win_metal_prep =
+        build_window_3d_metal_masks_and_atom_seq(p3d, win_slice, &dom.proj, &propagated_metal_cys);
+    let seq_for_audit = win_metal_prep
         .owned_atom_seq
         .as_deref()
         .unwrap_or(win_slice);
@@ -809,10 +810,10 @@ fn evaluate_single_composite_domain_window<'a>(
         quaternary_interface_mask: Some(&atom_iface_mask),
         topology_exclude_mask: Some(&atom_topo_mask),
         dipole_exclude_mask: Some(&atom_dipole_mask),
-        motif_metal_ligand_mask: (!win_spine_core.motif_metal_ligand_mask.is_empty())
-            .then_some(win_spine_core.motif_metal_ligand_mask.as_slice()),
-        motif_binuclear_ligand_mask: (!win_spine_core.motif_binuclear_ligand_mask.is_empty())
-            .then_some(win_spine_core.motif_binuclear_ligand_mask.as_slice()),
+        motif_metal_ligand_mask: (!win_metal_prep.motif_metal_ligand_mask.is_empty())
+            .then_some(win_metal_prep.motif_metal_ligand_mask.as_slice()),
+        motif_binuclear_ligand_mask: (!win_metal_prep.motif_binuclear_ligand_mask.is_empty())
+            .then_some(win_metal_prep.motif_binuclear_ligand_mask.as_slice()),
         polymer_gap_runs: p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
         coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
         chi_frame: Some(&p3d.resolved_3d.ensemble.state0),
@@ -848,21 +849,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let win_slice = &residues[win_s0..win_e0];
-            let p3d_ref: Option<Domain3dRef<'a>> = if k == 0
+            let admitted_match = if k == 0
                 && let Some(primary) = inp.spine.pre_resolved_3d.as_deref()
-                && evaluate_window_template_admission(primary, win_slice, win_s0, win_e0).is_some()
+                && let Some((proj, provenance)) =
+                    evaluate_window_template_admission(primary, win_slice, win_s0, win_e0)
             {
-                Some(Domain3dRef::Borrowed(primary))
+                Some((Domain3dRef::Borrowed(primary), proj, provenance))
             } else {
                 self.resolve_chain_precomputed_3d("", win_slice, Some(hit.cluster_id))
-                    .map(|p| Domain3dRef::Owned(Box::new(p)))
+                    .and_then(|owned_p3d| {
+                        let (proj, provenance) = evaluate_window_template_admission(
+                            &owned_p3d, win_slice, win_s0, win_e0,
+                        )?;
+                        Some((Domain3dRef::Owned(Box::new(owned_p3d)), proj, provenance))
+                    })
             };
-            let Some(p3d) = p3d_ref else {
-                continue;
-            };
-            let Some((proj, provenance)) =
-                evaluate_window_template_admission(p3d.as_ref(), win_slice, win_s0, win_e0)
-            else {
+            let Some((p3d, proj, provenance)) = admitted_match else {
                 continue;
             };
             let cached_evo = inp

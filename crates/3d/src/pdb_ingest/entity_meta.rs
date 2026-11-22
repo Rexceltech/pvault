@@ -459,8 +459,8 @@ impl ExtractedStructureMeta {
     #[inline]
     fn allow_entry_dbref_fallback(&self) -> bool {
         self.polymer_entity_count() <= 1
-            && self.struct_refs.is_empty()
             && !self.has_explicit_per_chain_dbref()
+            && self.struct_refs.iter().all(|r| r.is_uniprot)
     }
 
     #[must_use]

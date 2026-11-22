@@ -488,6 +488,42 @@ impl PrecomputedChainSpineCore {
     }
 }
 
+pub(crate) struct Window3dMetalMasksAndSeq {
+    pub(crate) owned_atom_seq: Option<Vec<Residue>>,
+    pub(crate) motif_metal_ligand_mask: Vec<bool>,
+    pub(crate) motif_binuclear_ligand_mask: Vec<bool>,
+}
+
+/// Builds overlaid atom residues and 3D holo/apo/Hx3H metal masks directly from an already-aligned
+/// [`AtomConstructProjection`], avoiding redundant DP alignment and discarded 1D/3D crop scans on
+/// composite multi-domain chimera windows (`INV-D3-MULTIDOMAIN-3D-PROJECTION-4`).
+pub(crate) fn build_window_3d_metal_masks_and_atom_seq(
+    p3d_ctx: &PrecomputedCluster3d,
+    win_residues: &[Residue],
+    proj: &AtomConstructProjection,
+    propagated_metal_cys_construct_indices: &[usize],
+) -> Window3dMetalMasksAndSeq {
+    let seq_len_u16 = u16::try_from(win_residues.len()).unwrap_or(u16::MAX);
+    let metal_spans = pvault_core::prosite::extract_curated_structural_metal_clusters(win_residues);
+    let owned_atom_seq =
+        (!proj.is_identity).then(|| build_overlaid_atom_residues(p3d_ctx, proj, win_residues));
+    let seq_for_audit = owned_atom_seq.as_deref().unwrap_or(win_residues);
+    let prep = collect_3d_spine_metal_and_disulfide_masks(
+        p3d_ctx,
+        win_residues,
+        seq_for_audit,
+        &metal_spans,
+        proj,
+        seq_len_u16,
+        propagated_metal_cys_construct_indices,
+    );
+    Window3dMetalMasksAndSeq {
+        owned_atom_seq,
+        motif_metal_ligand_mask: prep.motif_metal_ligand_mask,
+        motif_binuclear_ligand_mask: prep.motif_binuclear_ligand_mask,
+    }
+}
+
 fn build_overlaid_atom_residues(
     p3d_ctx: &PrecomputedCluster3d,
     proj: &AtomConstructProjection,

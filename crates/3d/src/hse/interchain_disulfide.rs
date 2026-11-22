@@ -2,7 +2,7 @@
 //!
 //! Evaluates covalent `Cys A ↔ Cys B` bridges across paired experimental biological-assembly
 //! chains already transformed into a common 3D coordinate frame using Engh & Huber (1991) /
-//! Petersen et al. (1999) `SG–SG` (`[1.60..=2.60] Å`) and `Cβ–Cβ` (`<= 4.50 Å`) covalent bond
+//! Petersen et al. (1999) `SG–SG` (`[1.40..=2.55] Å`) and `Cβ–Cβ` (`<= 4.50 Å`) covalent bond
 //! physics behind a linear `7.50 Å` AABB prefilter.
 
 use super::cys_metal::{DisulfidePairingPass, IndexedCys};

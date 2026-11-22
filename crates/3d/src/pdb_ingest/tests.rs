@@ -1689,3 +1689,55 @@ fn d3_3_multi_entity_legacy_pdb_dbref_isolation() {
         p_a.secondary_entry_code
     );
 }
+
+#[test]
+fn d3_3_single_entity_afdb_fragment_preserves_scalar_ref_align() {
+    // Single-entity AlphaFoldDB/ModelCIF fragment (AF-Q8WZ42-F2) carrying scalar `_struct_ref.*`
+    // (`db_name = UNP`) alongside `_ma_target_ref_db_details.seq_db_align_begin = 201` without
+    // `_struct_ref_seq.pdbx_strand_id` MUST preserve canonical `span_start_1based == 201`.
+    let afdb_frag_cif = br"data_AF-Q8WZ42-F2-model_v4
+_entry.id AF-Q8WZ42-F2-model_v4
+_struct_ref.id 1
+_struct_ref.entity_id 1
+_struct_ref.db_name UNP
+_struct_ref.db_code TITIN_HUMAN
+_struct_ref.pdbx_db_accession Q8WZ42
+_ma_target_ref_db_details.db_name UNP
+_ma_target_ref_db_details.db_code TITIN_HUMAN
+_ma_target_ref_db_details.db_accession Q8WZ42
+_ma_target_ref_db_details.seq_db_align_begin 201
+_ma_target_ref_db_details.seq_db_align_end 202
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 1 ? 0.0 0.0 0.0 92.0 A 1
+ATOM 2 C CA . MET A 1 1 ? 1.4 0.0 0.0 92.0 A 1
+ATOM 3 C C . MET A 1 1 ? 2.0 1.4 0.0 92.0 A 1
+ATOM 4 N N . ALA A 1 2 ? 3.3 1.5 0.0 92.0 A 1
+ATOM 5 C CA . ALA A 1 2 ? 4.0 2.8 0.0 92.0 A 1
+ATOM 6 C C . ALA A 1 2 ? 5.5 2.7 0.0 92.0 A 1
+";
+    let chains = parse_mmcif_bytes(afdb_frag_cif, Some("AF-Q8WZ42-F2-model_v4.cif"))
+        .expect("parse AFDB fragment");
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].primary_accession, "Q8WZ42-F2");
+    assert_eq!(
+        chains[0].models[0].span_start_1based, 201,
+        "Single-entity AFDB fragment with scalar _struct_ref (UNP) must preserve _ma_target_ref_db_details.seq_db_align_begin"
+    );
+    assert!(chains[0].models[0].has_explicit_db_align);
+}
