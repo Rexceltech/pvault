@@ -748,6 +748,7 @@ impl<S: VaultStorage> VaultService<S> {
         let mut sel = TopKU64Selector::with_capacity(eff_k);
         let mut range_a_count = 0usize;
 
+        let mut broke_early = false;
         self.reader
             .try_for_each_matched_multi_cluster(bitmap, |raw_cid, meta| {
                 range_a_count += 1;
@@ -774,6 +775,7 @@ impl<S: VaultStorage> VaultService<S> {
                 };
                 sel.push(primary_rank, raw_cid);
                 if matches!(sort, FilterClusterSortOrder::ClusterIdAsc) && range_a_count >= eff_k {
+                    broke_early = true;
                     return core::ops::ControlFlow::Break(());
                 }
                 core::ops::ControlFlow::Continue(())
@@ -784,21 +786,23 @@ impl<S: VaultStorage> VaultService<S> {
         let view = self.reader.index_view();
         let multi_end = view.header().multi_member_seq_end;
         let num_seqs = view.header().num_seqs;
-        let range_b_count = if multi_end < num_seqs
-            && let Ok(start_u32) = u32::try_from(multi_end)
-            && let Ok(end_u32) = u32::try_from(num_seqs)
-        {
-            bitmap.range_cardinality(start_u32..end_u32)
-        } else {
-            0
-        };
-        let exact_total = u64::try_from(range_a_count)
-            .unwrap_or(u64::MAX)
-            .saturating_add(range_b_count);
+        let exact_total = (!broke_early).then(|| {
+            let range_b_count = if multi_end < num_seqs
+                && let Ok(start_u32) = u32::try_from(multi_end)
+                && let Ok(end_u32) = u32::try_from(num_seqs)
+            {
+                bitmap.range_cardinality(start_u32..end_u32)
+            } else {
+                0
+            };
+            u64::try_from(range_a_count)
+                .unwrap_or(u64::MAX)
+                .saturating_add(range_b_count)
+        });
 
         let winning = sel.into_ranked_page(0, eff_k);
         if winning.is_empty() {
-            return (Vec::new(), Some(exact_total));
+            return (Vec::new(), exact_total);
         }
 
         let num_multi = view.header().num_multi_clusters;
@@ -827,7 +831,7 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             })
             .collect();
-        (keys, Some(exact_total))
+        (keys, exact_total)
     }
 
     fn select_cluster_id_asc_winners(
@@ -1612,7 +1616,14 @@ pub fn execute_vault_group_query_statement<S: VaultStorage>(
             sort: cluster_sort,
             description: page.projection.description,
         };
-        let (summary, clusters) = group.filter_clusters_with_summary(&spec, cluster_page)?;
+        let (summary, mut clusters) = group.filter_clusters_with_summary(&spec, cluster_page)?;
+        if let [(vname, _)] = group.targets.as_slice() {
+            for c in &mut clusters {
+                if c.vault.is_none() {
+                    c.vault = Some(vname.clone());
+                }
+            }
+        }
         return Ok(QueryStatementOutcome::Clusters(Box::new(
             QueryClustersReportDto {
                 target: group.target_label.clone(),
@@ -1640,7 +1651,14 @@ pub fn execute_vault_group_query_statement<S: VaultStorage>(
             plan: Box::new(plan),
         });
     }
-    let summary = group.filter_metadata_with_summary(&spec)?;
+    let mut summary = group.filter_metadata_with_summary(&spec)?;
+    if let [(vname, _)] = group.targets.as_slice() {
+        for r in &mut summary.records {
+            if r.vault.is_none() {
+                r.vault = Some(vname.clone());
+            }
+        }
+    }
     let sequences = stmt
         .select
         .needs_sequence()

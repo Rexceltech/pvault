@@ -2,7 +2,7 @@ use super::*;
 use crate::prosite::{
     extract_curated_structural_metal_clusters, mark_catalytic_and_cofactor_conserved_residues,
 };
-use crate::types::{ClusterBiophysZone, PolypeptideSlice};
+use crate::types::{ClusterBiophysZone, PolypeptideSlice, SequenceTermini};
 
 fn parse_seq(s: &str) -> Vec<Residue> {
     s.bytes().filter_map(Residue::from_ascii).collect()
@@ -547,7 +547,13 @@ fn test_soa_biophys_evaluate_chunk64_masked_parity() {
 fn test_eval_terminal_biophysics_packed_and_subwindow_parity_all_bit_alignments() {
     use crate::packed::pack_residues_5bit;
 
-    let empty = eval_terminal_biophysics_packed(&[], 0, TerminusKind::NTerm, 24);
+    let empty = eval_terminal_biophysics_packed(
+        &[],
+        0,
+        TerminusKind::NTerm,
+        24,
+        SequenceTermini::BOTH_INTACT,
+    );
     assert_eq!(empty, TerminalBiophysMetrics::default());
 
     let mut seq = Vec::with_capacity(140);
@@ -561,8 +567,19 @@ fn test_eval_terminal_biophysics_packed_and_subwindow_parity_all_bit_alignments(
         let packed = pack_residues_5bit(sub_seq);
         for w in [8u8, 9, 13, 16, 19, 24, 31, 32, 47, 64] {
             for terminus in [TerminusKind::NTerm, TerminusKind::CTerm] {
-                let from_packed = eval_terminal_biophysics_packed(&packed, len, terminus, w);
-                let from_res = eval_terminal_biophysics_residues(sub_seq, terminus, w);
+                let from_packed = eval_terminal_biophysics_packed(
+                    &packed,
+                    len,
+                    terminus,
+                    w,
+                    SequenceTermini::BOTH_INTACT,
+                );
+                let from_res = eval_terminal_biophysics_residues(
+                    sub_seq,
+                    terminus,
+                    w,
+                    SequenceTermini::BOTH_INTACT,
+                );
                 assert_eq!(
                     from_packed.gravy.to_bits(),
                     from_res.gravy.to_bits(),
@@ -596,8 +613,14 @@ fn test_eval_terminal_biophysics_packed_and_subwindow_parity_all_bit_alignments(
                         },
                         terminus,
                         w,
+                        SequenceTermini::BOTH_INTACT,
                     );
-                    let expected = eval_terminal_biophysics_residues(slice_res, terminus, w);
+                    let expected = eval_terminal_biophysics_residues(
+                        slice_res,
+                        terminus,
+                        w,
+                        SequenceTermini::BOTH_INTACT,
+                    );
                     assert_eq!(got.gravy.to_bits(), expected.gravy.to_bits());
                     assert_eq!(
                         got.net_charge_ph7.to_bits(),
@@ -616,8 +639,13 @@ fn test_eval_terminal_biophysics_packed_and_subwindow_parity_all_bit_alignments(
     let canon_packed = pack_residues_5bit(&canon_seq);
     let comp = AaComposition::from_residues(&canon_seq);
     for terminus in [TerminusKind::NTerm, TerminusKind::CTerm] {
-        let full_win =
-            eval_terminal_biophysics_packed(&canon_packed, canon_seq.len(), terminus, 64);
+        let full_win = eval_terminal_biophysics_packed(
+            &canon_packed,
+            canon_seq.len(),
+            terminus,
+            64,
+            SequenceTermini::BOTH_INTACT,
+        );
         assert!((full_win.gravy - comp.gravy()).abs() < 1e-6);
         assert!((full_win.net_charge_ph7 - comp.net_charge_ph74()).abs() < 1e-5);
     }

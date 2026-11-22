@@ -1576,35 +1576,10 @@ pub trait TerminalWindowPredicateP3dExt {
 impl TerminalWindowPredicateP3dExt for TerminalWindowPredicate {
     #[inline]
     fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool {
-        self.polarity.apply(match slice {
-            pvault_storage::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
-                let m = pvault_core::biophysics::eval_terminal_biophysics_packed(
-                    packed_5bit,
-                    usize::from(len),
-                    self.terminus,
-                    self.window_len,
-                );
-                self.matches_metrics_positive(m)
-            }
-            pvault_storage::p3d::P3dResidueSlice::SubChainWindow {
-                packed_5bit,
-                chain_len,
-                start_0based,
-                slice_len,
-            } => {
-                let m = pvault_core::biophysics::eval_terminal_biophysics_subwindow(
-                    pvault_core::biophysics::PackedSubwindowSlice {
-                        packed_seq: packed_5bit,
-                        chain_len: usize::from(chain_len),
-                        start_0based: usize::from(start_0based),
-                        slice_len: usize::from(slice_len),
-                    },
-                    self.terminus,
-                    self.window_len,
-                );
-                self.matches_metrics_positive(m)
-            }
-        })
+        self.matches_p3d_residue_slice_with_termini(
+            slice,
+            pvault_core::types::SequenceTermini::BOTH_INTACT,
+        )
     }
 
     #[inline]
@@ -1621,6 +1596,7 @@ impl TerminalWindowPredicateP3dExt for TerminalWindowPredicate {
                         usize::from(len),
                         self.terminus,
                         self.window_len,
+                        termini,
                     );
                     self.matches_metrics_positive(m)
                 }
@@ -1639,6 +1615,7 @@ impl TerminalWindowPredicateP3dExt for TerminalWindowPredicate {
                         },
                         self.terminus,
                         self.window_len,
+                        termini,
                     );
                     self.matches_metrics_positive(m)
                 }

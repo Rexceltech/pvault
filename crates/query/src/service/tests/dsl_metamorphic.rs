@@ -333,12 +333,18 @@ fn arb_query_statement_string() -> impl Strategy<Value = String> {
         " SELECT accession, biophysics, description",
     ]);
     (from, arb_1d_dsl_leaf(), order, lim, prec, sel).prop_map(|(f, w, o, l, p, s)| {
-        let where_clause = if f.contains("structures") || f.contains("p3d") {
+        let is_structures = f.contains("structures") || f.contains("p3d");
+        let where_clause = if is_structures {
             "protein(len >= 50) AND source = 'pdb'".to_owned()
         } else {
             w
         };
-        format!("{f} WHERE {where_clause}{o}{l}{p}{s}")
+        let order_clause = if is_structures && (o.contains("centroid_len") || o.contains("cov")) {
+            " ORDER BY plddt_desc, len_asc"
+        } else {
+            o
+        };
+        format!("{f} WHERE {where_clause}{order_clause}{l}{p}{s}")
     })
 }
 
@@ -1067,6 +1073,354 @@ fn test_zero_epsilon_f32_trichotomy_and_hinge_null_semantics() {
         OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized),
     );
     assert_eq!(contra_opt.expr, FilterExpr::Empty);
+}
+
+fn make_unassigned_singleton_cluster(
+    acc: &str,
+    desc: &str,
+    tax_id: Option<u32>,
+    seq: &str,
+    termini: pvault_core::types::SequenceTermini,
+) -> pvault_storage::writer::IngestCluster {
+    use pvault_core::types::{EntropyBin, Residue, TaxId};
+    use pvault_storage::writer::{IngestCluster, IngestMember};
+
+    let residues: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+    let len = u16::try_from(residues.len()).expect("len fits u16");
+    let member = IngestMember::centroid(
+        acc.to_owned(),
+        desc.to_owned(),
+        tax_id.and_then(TaxId::new),
+        len,
+    )
+    .with_termini(termini);
+    IngestCluster {
+        family_accession: String::new(),
+        family_id_name: String::new(),
+        col_entropy_bins: vec![EntropyBin::Conserved; residues.len()],
+        centroid: residues,
+        members: vec![member],
+    }
+}
+
+fn build_audit_local_vault(
+    dir: &std::path::Path,
+) -> anyhow::Result<(
+    Arc<pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>>,
+    VaultService<pvault_storage::backend::LocalMmapStorage>,
+)> {
+    use pvault_core::types::{SequenceTermini, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+
+    let vpath = dir.join("audit_local.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    for (acc, desc, seq, term) in [
+        (
+            "CC21_TEST",
+            "protein kinase A coiled coil",
+            "LEELKEKLEELKEKLEELKEK",
+            SequenceTermini::BOTH_INTACT,
+        ),
+        (
+            "CC25_TEST",
+            "tyrosinekinase short coil",
+            "LEELKEKLEELKEKLEELKEKAAAA",
+            SequenceTermini::BOTH_INTACT,
+        ),
+        (
+            "CC43_TEST",
+            "double_coil_43",
+            "LEELKEKLEELKEKLEELKEKPLEELKEKLEELKEKLEELKEK",
+            SequenceTermini::BOTH_INTACT,
+        ),
+        (
+            "CC50_TEST",
+            "double_coil_50",
+            "LEELKEKLEELKEKLEELKEKPLEELKEKLEELKEKLEELKEKAAAAAAA",
+            SequenceTermini::BOTH_INTACT,
+        ),
+        (
+            "GLOB25_TEST",
+            "globular_no_spaces",
+            "ACDEFGHIKLMNPQRSTVWYACDEF",
+            SequenceTermini::BOTH_INTACT,
+        ),
+        (
+            "CTRUNC19_TEST",
+            "Short C-truncated (Fragment)",
+            "MAAAAAAAAAAAAAAAAAA",
+            SequenceTermini::INTACT_N,
+        ),
+        (
+            "NTRUNC19_TEST",
+            "Short N-truncated (Fragment)",
+            "AAAAAAAAAAAAAAAAAAA",
+            SequenceTermini::INTACT_C,
+        ),
+        (
+            "NTRUNC19_HIS_TEST",
+            "Short_Ntrunc_His",
+            "HHHHHHAAAAAAAAAAAAA",
+            SequenceTermini::INTACT_C,
+        ),
+    ] {
+        vw.add_cluster(make_unassigned_singleton_cluster(
+            acc,
+            desc,
+            Some(9606),
+            seq,
+            term,
+        ))?;
+    }
+    vw.finish(&vpath)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vpath)?)?);
+    let svc = VaultService::new(Arc::clone(&reader));
+    Ok((reader, svc))
+}
+
+#[test]
+fn test_dsl_audit_h1_coiled_coils_and_h3_vault_family_nullability() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (reader, svc) = build_audit_local_vault(tmp.path())?;
+    let total_seqs = reader.index_view().header().num_seqs;
+    assert_eq!(total_seqs, 8);
+
+    let eval_v = |q: &str| -> RoaringBitmap {
+        svc.evaluate_filter_expr(&FilterExpr::parse(q).expect(q))
+            .expect(q)
+    };
+
+    // --- H1: Coiled-coil lower bound `22*k - 1` ---
+    let cc_zero = eval_v("coiled_coils = 0");
+    let cc_ge1 = eval_v("coiled_coils >= 1");
+    assert_eq!(
+        cc_zero.len() + cc_ge1.len(),
+        total_seqs,
+        "eval(coiled_coils = 0) + eval(coiled_coils >= 1) must partition full vault"
+    );
+    assert!(cc_zero.is_disjoint(&cc_ge1));
+
+    let cc_short_k1 = eval_v("len BETWEEN 21 AND 27 AND coiled_coils >= 1");
+    assert_eq!(
+        cc_short_k1.len(),
+        2,
+        "both 21-aa and 25-aa coiled coils must match under len BETWEEN 21 AND 27 AND coiled_coils >= 1"
+    );
+    let cc_short_k2 = eval_v("len BETWEEN 43 AND 55 AND coiled_coils >= 2");
+    assert_eq!(
+        cc_short_k2.len(),
+        2,
+        "both 43-aa and 50-aa double coiled coils must match under len BETWEEN 43 AND 55 AND coiled_coils >= 2"
+    );
+
+    // --- H3 (VaultSeq): Out-of-band `family_id` nullability ---
+    // FASTA vault has zero family assignments (`family_id == NULL` for all 7 rows).
+    for q in [
+        "family_id NOT BETWEEN 0 AND 4294967294",
+        "family_id NOT BETWEEN 0 AND 4294967295",
+        "family_id != 4294967295 AND family_id NOT BETWEEN 0 AND 4294967294",
+    ] {
+        let parsed = FilterExpr::parse(q)?;
+        let opt = optimize_filter_expr_with_config(
+            &parsed,
+            OptimizerConfig::for_vault(false, FilterFloatPrecision::Quantized),
+        );
+        assert_ne!(
+            opt.expr,
+            FilterExpr::Empty,
+            "`{q}` must never fold to Empty on nullable family_id"
+        );
+        assert_eq!(
+            eval_v(q).len(),
+            total_seqs,
+            "`{q}` must match all unassigned-family rows"
+        );
+    }
+    for contra in [
+        "family_id = 4294967295",
+        "family_id = 0 AND family_id NOT BETWEEN 0 AND 4294967294",
+        "family_id NOT BETWEEN 0 AND 4294967294 AND family_id = 0",
+    ] {
+        let parsed = FilterExpr::parse(contra)?;
+        let opt = optimize_filter_expr_with_config(
+            &parsed,
+            OptimizerConfig::for_vault(false, FilterFloatPrecision::Quantized),
+        );
+        assert_eq!(
+            opt.expr,
+            FilterExpr::Empty,
+            "positive-contradictory `{contra}` must fold to Empty"
+        );
+        assert!(eval_v(contra).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_dsl_audit_h5_termini_and_h7_quoted_whitespace() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_reader, svc) = build_audit_local_vault(tmp.path())?;
+    let eval_v = |q: &str| -> RoaringBitmap {
+        svc.evaluate_filter_expr(&FilterExpr::parse(q).expect(q))
+            .expect(q)
+    };
+
+    // --- H5: Terminus-intactness gating in n_term_charge & c_term_charge on truncated 19-aa fragments ---
+    let ctrunc_bm = eval_v("accession = 'CTRUNC19_TEST'");
+    assert_eq!(ctrunc_bm.len(), 1);
+    assert_eq!(
+        eval_v(
+            "accession = 'CTRUNC19_TEST' AND has_intact_n_term = true AND has_intact_c_term = false"
+        ),
+        ctrunc_bm
+    );
+    assert_eq!(
+        eval_v("accession = 'CTRUNC19_TEST' AND n_term_charge(18) >= 0.5"),
+        ctrunc_bm
+    );
+    assert_eq!(
+        eval_v("accession = 'CTRUNC19_TEST' AND n_term_charge(19) >= 0.5"),
+        ctrunc_bm
+    );
+
+    let ntrunc_bm = eval_v("accession = 'NTRUNC19_TEST'");
+    assert_eq!(ntrunc_bm.len(), 1);
+    assert_eq!(
+        eval_v(
+            "accession = 'NTRUNC19_TEST' AND has_intact_n_term = false AND has_intact_c_term = true"
+        ),
+        ntrunc_bm
+    );
+    assert_eq!(
+        eval_v("accession = 'NTRUNC19_TEST' AND c_term_charge(18) <= -0.9"),
+        ntrunc_bm
+    );
+    assert_eq!(
+        eval_v("accession = 'NTRUNC19_TEST' AND c_term_charge(19) <= -0.9"),
+        ntrunc_bm
+    );
+
+    // SoA prefilter soundness (`push_terminal_window_soa_bounds`) with `len <= 19` in both
+    // `Quantized` and `Exact` precision modes on short truncated fragments where `W >= max_l`.
+    let ntrunc_his_bm = eval_v("accession = 'NTRUNC19_HIS_TEST'");
+    assert_eq!(ntrunc_his_bm.len(), 1);
+    for fp in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+        let eval_fp = |q: &str| -> RoaringBitmap {
+            svc.evaluate_filter_expr_with_precision(&FilterExpr::parse(q).expect(q), fp)
+                .expect(q)
+        };
+        let len_le19 = eval_fp("len <= 19");
+        let nterm_fused = eval_fp("len <= 19 AND n_term_charge(19) >= 0.5");
+        let nterm_unfused = &len_le19 & &eval_fp("n_term_charge(19) >= 0.5");
+        assert_eq!(nterm_fused, nterm_unfused, "NTerm SoA parity ({fp:?})");
+        assert!(
+            ctrunc_bm.is_subset(&nterm_fused),
+            "CTRUNC19_TEST must not be pruned by SoA charge bound ({fp:?})"
+        );
+        let cterm_fused = eval_fp("len <= 19 AND c_term_charge(19) <= -0.75");
+        let cterm_unfused = &len_le19 & &eval_fp("c_term_charge(19) <= -0.75");
+        assert_eq!(cterm_fused, cterm_unfused, "CTerm SoA parity ({fp:?})");
+        assert!(
+            ntrunc_his_bm.is_subset(&cterm_fused),
+            "NTRUNC19_HIS_TEST must not be pruned by SoA charge bound ({fp:?})"
+        );
+    }
+
+    // --- H7: Whitespace preservation in quoted string literals ---
+    let kinase_broad = eval_v("description ~= 'kinase'");
+    let kinase_spaced = eval_v("description ~= ' kinase '");
+    assert_eq!(kinase_broad.len(), 2);
+    assert_eq!(kinase_spaced.len(), 1);
+    assert!(kinase_spaced.is_subset(&kinase_broad));
+    let has_space = eval_v("description ~= ' '");
+    assert!(has_space.contains(kinase_spaced.min().expect("hit")));
+    let no_space = eval_v("accession = 'GLOB25_TEST'");
+    assert!(has_space.is_disjoint(&no_space));
+    Ok(())
+}
+
+#[test]
+fn test_dsl_audit_h3_p3d_orphan_negated_relational() -> anyhow::Result<()> {
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+
+    let tmp = tempfile::tempdir()?;
+    let (reader, _svc) = build_audit_local_vault(tmp.path())?;
+
+    // H3 (P3dChain): Negated relational predicates on FROM structures with orphan chains
+    let p3d_path = tmp.path().join("orphan_h3.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(tmp.path());
+    let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+    let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+    let state0_frame =
+        pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+    for acc in ["ORPHAN_CHAIN_1", "CC21_TEST"] {
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: format!("Chain {acc}"),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(0, 20).expect("span"),
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 90,
+            col1_worst_quality_q: 85,
+            residues: residues.clone(),
+            states_3di: states_3di.clone(),
+            state0_frame: state0_frame.clone(),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+    let svc_joined = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+    svc_joined.rebuild_and_save_p3d_join_sidecar()?;
+    svc_joined.load_prebuilt_p3d_join_sidecar()?;
+    let rel = [&svc_joined];
+    for (neg_between, not_between) in [
+        (
+            "centroid_len NOT BETWEEN 0 AND 65535",
+            "NOT (centroid_len BETWEEN 0 AND 65535)",
+        ),
+        (
+            "cluster_size NOT BETWEEN 1 AND 4294967295",
+            "NOT (cluster_size BETWEEN 1 AND 4294967295)",
+        ),
+        (
+            "cluster_id NOT BETWEEN 0 AND 4294967294",
+            "NOT (cluster_id BETWEEN 0 AND 4294967294)",
+        ),
+        (
+            "seq_id NOT BETWEEN 0 AND 4294967294",
+            "NOT (seq_id BETWEEN 0 AND 4294967294)",
+        ),
+        (
+            "family_id NOT BETWEEN 0 AND 4294967294",
+            "NOT (family_id BETWEEN 0 AND 4294967294)",
+        ),
+        (
+            "conserved_pct NOT BETWEEN 0 AND 100",
+            "NOT (conserved_pct BETWEEN 0 AND 100)",
+        ),
+    ] {
+        let a = eval_p3d_chain_filter_expr(&p3d, &rel, &FilterExpr::parse(neg_between)?)?;
+        let b = eval_p3d_chain_filter_expr(&p3d, &rel, &FilterExpr::parse(not_between)?)?;
+        assert_eq!(a, b, "P3dChain De Morgan mismatch for `{neg_between}`");
+        assert!(
+            !a.is_empty(),
+            "orphan chain must match `{neg_between}` on FROM structures"
+        );
+    }
+    Ok(())
 }
 
 proptest! {

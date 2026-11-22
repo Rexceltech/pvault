@@ -198,16 +198,21 @@ fn test_packed_vs_residues_equivalence_across_tail_remainders() {
             "eval_construct_topology mismatch at len={len}"
         );
 
-        for win in [8u8, 19, 24, 32, 64] {
-            for term in [TerminusKind::NTerm, TerminusKind::CTerm] {
-                let m_res = eval_terminal_biophysics_residues(sub, term, win);
-                let m_pck = eval_terminal_biophysics_packed(&packed, sub.len(), term, win);
-                assert!(
-                    (m_res.gravy - m_pck.gravy).abs() <= 1e-6
-                        && (m_res.net_charge_ph7 - m_pck.net_charge_ph7).abs() <= 1e-5,
-                    "terminal biophysics mismatch at len={len}, win={win}, term={term:?}: {m_res:?} vs {m_pck:?}"
-                );
-            }
+        assert_terminal_packed_parity(sub, &packed, len);
+    }
+}
+
+fn assert_terminal_packed_parity(sub: &[Residue], packed: &[u8], len: usize) {
+    let both = SequenceTermini::BOTH_INTACT;
+    for win in [8u8, 19, 24, 32, 64] {
+        for term in [TerminusKind::NTerm, TerminusKind::CTerm] {
+            let m_res = eval_terminal_biophysics_residues(sub, term, win, both);
+            let m_pck = eval_terminal_biophysics_packed(packed, sub.len(), term, win, both);
+            assert!(
+                (m_res.gravy - m_pck.gravy).abs() <= 1e-6
+                    && (m_res.net_charge_ph7 - m_pck.net_charge_ph7).abs() <= 1e-5,
+                "terminal biophysics mismatch at len={len}, win={win}, term={term:?}: {m_res:?} vs {m_pck:?}"
+            );
         }
     }
 }
@@ -228,8 +233,18 @@ fn test_subwindow_unaligned_bit_shifts_and_truncated_inputs() {
         };
         for term in [TerminusKind::NTerm, TerminusKind::CTerm] {
             for win in [13u8, 24] {
-                let expected = eval_terminal_biophysics_residues(sub_res, term, win);
-                let actual = eval_terminal_biophysics_subwindow(sub_desc, term, win);
+                let expected = eval_terminal_biophysics_residues(
+                    sub_res,
+                    term,
+                    win,
+                    SequenceTermini::BOTH_INTACT,
+                );
+                let actual = eval_terminal_biophysics_subwindow(
+                    sub_desc,
+                    term,
+                    win,
+                    SequenceTermini::BOTH_INTACT,
+                );
                 assert!(
                     (expected.metric_value(TerminalMetricKind::Gravy)
                         - actual.metric_value(TerminalMetricKind::Gravy))
@@ -252,7 +267,13 @@ fn test_subwindow_unaligned_bit_shifts_and_truncated_inputs() {
     let invalid_lane = [0xFFu8; 5];
     assert!(AaComposition::from_packed_5bit(&invalid_lane, 8).is_none());
     assert_eq!(
-        eval_terminal_biophysics_packed(&packed[..2], 20, TerminusKind::NTerm, 24),
+        eval_terminal_biophysics_packed(
+            &packed[..2],
+            20,
+            TerminusKind::NTerm,
+            24,
+            SequenceTermini::BOTH_INTACT,
+        ),
         TerminalBiophysMetrics::default()
     );
     assert_eq!(instability_index_packed_5bit(&packed[..2], 20), 0.0);
@@ -260,6 +281,108 @@ fn test_subwindow_unaligned_bit_shifts_and_truncated_inputs() {
         eval_construct_topology_packed_with_termini(&packed[..2], 40, SequenceTermini::BOTH_INTACT),
         ConstructTopologyMetrics::default()
     );
+}
+
+#[test]
+fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments() {
+    use super::super::{Q74_C_TERM, Q74_N_TERM};
+    // 19 neutral Alanines: sidechain charge is identically 0.0, isolating backbone termini charges.
+    let seq = parse_seq("AAAAAAAAAAAAAAAAAAA");
+    assert_eq!(seq.len(), 19);
+    let packed = pack_residues_5bit(&seq);
+    let sub = PackedSubwindowSlice {
+        packed_seq: &packed,
+        chain_len: seq.len(),
+        start_0based: 0,
+        slice_len: seq.len(),
+    };
+
+    // C-truncated fragment (`has_intact_n_term = true, has_intact_c_term = false`):
+    // `n_term_charge(18)` and `n_term_charge(19)` must both include ONLY `Q74_N_TERM` (+0.5573)
+    // and never inject a phantom C-terminal `-0.9999` charge when W reaches len.
+    let n_only = SequenceTermini::from_flags(true, false);
+    for w in [18u8, 19, 24] {
+        let m_res = eval_terminal_biophysics_residues(&seq, TerminusKind::NTerm, w, n_only);
+        let m_pck =
+            eval_terminal_biophysics_packed(&packed, seq.len(), TerminusKind::NTerm, w, n_only);
+        let m_sub = eval_terminal_biophysics_subwindow(sub, TerminusKind::NTerm, w, n_only);
+        assert!(
+            (m_res.net_charge_ph7 - Q74_N_TERM).abs() < 1e-5,
+            "w={w}: {m_res:?}"
+        );
+        assert_eq!(
+            m_pck.net_charge_ph7.to_bits(),
+            m_res.net_charge_ph7.to_bits()
+        );
+        assert_eq!(
+            m_sub.net_charge_ph7.to_bits(),
+            m_res.net_charge_ph7.to_bits()
+        );
+    }
+
+    // N-truncated fragment (`has_intact_n_term = false, has_intact_c_term = true`):
+    // `c_term_charge(18)` and `c_term_charge(19)` must both include ONLY `Q74_C_TERM` (-0.9999).
+    let c_only = SequenceTermini::from_flags(false, true);
+    for w in [18u8, 19, 24] {
+        let m_res = eval_terminal_biophysics_residues(&seq, TerminusKind::CTerm, w, c_only);
+        let m_pck =
+            eval_terminal_biophysics_packed(&packed, seq.len(), TerminusKind::CTerm, w, c_only);
+        let m_sub = eval_terminal_biophysics_subwindow(sub, TerminusKind::CTerm, w, c_only);
+        assert!(
+            (m_res.net_charge_ph7 - Q74_C_TERM).abs() < 1e-5,
+            "w={w}: {m_res:?}"
+        );
+        assert_eq!(
+            m_pck.net_charge_ph7.to_bits(),
+            m_res.net_charge_ph7.to_bits()
+        );
+        assert_eq!(
+            m_sub.net_charge_ph7.to_bits(),
+            m_res.net_charge_ph7.to_bits()
+        );
+    }
+
+    // Both intact: W = 18 sees only its own terminus, W = 19 spans both termini (`Q74_N_TERM + Q74_C_TERM`).
+    let both = SequenceTermini::BOTH_INTACT;
+    let m18_n = eval_terminal_biophysics_residues(&seq, TerminusKind::NTerm, 18, both);
+    let m19_n = eval_terminal_biophysics_residues(&seq, TerminusKind::NTerm, 19, both);
+    assert!((m18_n.net_charge_ph7 - Q74_N_TERM).abs() < 1e-5);
+    assert!((m19_n.net_charge_ph7 - (Q74_N_TERM + Q74_C_TERM)).abs() < 1e-5);
+
+    // Neither intact: backbone charge is 0.0 for all windows.
+    let none = SequenceTermini::NONE;
+    let m_none = eval_terminal_biophysics_residues(&seq, TerminusKind::NTerm, 19, none);
+    assert!(m_none.net_charge_ph7.abs() < 1e-5);
+}
+
+#[test]
+fn test_min_seq_len_for_coiled_coils_exact_tight_bounds() {
+    use super::topology::{
+        COILED_COIL_MIN_REPEAT_STEP, COILED_COIL_SHORT_WINDOW, count_coiled_coils_28,
+        count_coiled_coils_28_packed, min_seq_len_for_coiled_coils,
+    };
+
+    assert_eq!(COILED_COIL_SHORT_WINDOW, 21);
+    assert_eq!(COILED_COIL_MIN_REPEAT_STEP, 22);
+    assert_eq!(min_seq_len_for_coiled_coils(0), 0);
+    assert_eq!(min_seq_len_for_coiled_coils(1), 21);
+    assert_eq!(min_seq_len_for_coiled_coils(2), 43);
+    assert_eq!(min_seq_len_for_coiled_coils(3), 65);
+    assert_eq!(min_seq_len_for_coiled_coils(255), 5609);
+
+    // 21-aa ideal 3-heptad GCN4-like coiled coil (`L-E-E-L-K-E-K` x 3) must achieve k = 1 at len = 21..=27
+    let cc21 = parse_seq("LEELKEKLEELKEKLEELKEK");
+    assert_eq!(cc21.len(), 21);
+    let cc21_packed = pack_residues_5bit(&cc21);
+    assert_eq!(count_coiled_coils_28(&cc21), 1);
+    assert_eq!(count_coiled_coils_28_packed(&cc21_packed, cc21.len()), 1);
+
+    // 43-aa two 21-aa coiled coils separated by a 1-aa proline breaker (`21 + 1 + 21 = 43`) must achieve k = 2
+    let cc43 = parse_seq("LEELKEKLEELKEKLEELKEKPLEELKEKLEELKEKLEELKEK");
+    assert_eq!(cc43.len(), 43);
+    let cc43_packed = pack_residues_5bit(&cc43);
+    assert_eq!(count_coiled_coils_28(&cc43), 2);
+    assert_eq!(count_coiled_coils_28_packed(&cc43_packed, cc43.len()), 2);
 }
 
 #[test]

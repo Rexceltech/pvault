@@ -798,3 +798,154 @@ fn test_cli_query_federated_all_ordinals_ranked_and_arch() -> anyhow::Result<()>
     assert_eq!(arch_val["records"][0]["vault"].as_str(), Some("pfam_a"));
     Ok(())
 }
+
+#[test]
+fn test_cli_query_single_vault_all_stamps_vault_for_select_vault() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    write_cli_query_fixtures(tmp.path())?;
+
+    let seq_json = tmp.path().join("single_all_seq.json");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot SELECT accession, vault".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            all: true,
+            histograms: false,
+            explain: false,
+            output: Some(seq_json.clone()),
+        },
+        None,
+    )?;
+    let seq_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&seq_json)?)?;
+    assert_eq!(seq_val["records"][0]["vault"].as_str(), Some("sprot"));
+
+    let seq_tsv = tmp.path().join("single_all_seq.tsv");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot SELECT accession, vault".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Tsv,
+            all: true,
+            histograms: false,
+            explain: false,
+            output: Some(seq_tsv.clone()),
+        },
+        None,
+    )?;
+    let seq_tsv_text = std::fs::read_to_string(&seq_tsv)?;
+    assert!(
+        seq_tsv_text
+            .lines()
+            .nth(1)
+            .is_some_and(|l| l.ends_with("\tsprot")),
+        "expected TSV row ending with \\tsprot, got:\n{seq_tsv_text}"
+    );
+
+    let grp_json = tmp.path().join("single_all_grp.json");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot GROUP BY cluster SELECT cluster_id, vault".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Json,
+            all: true,
+            histograms: false,
+            explain: false,
+            output: Some(grp_json.clone()),
+        },
+        None,
+    )?;
+    let grp_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&grp_json)?)?;
+    assert_eq!(grp_val["clusters"][0]["vault"].as_str(), Some("sprot"));
+
+    let grp_tsv = tmp.path().join("single_all_grp.tsv");
+    cmd_query(
+        &QueryArgs {
+            statement: "FROM sprot GROUP BY cluster SELECT cluster_id, vault".to_owned(),
+            vault: Vec::new(),
+            data_dir: Some(tmp.path().to_path_buf()),
+            format: CliOutputFormat::Tsv,
+            all: true,
+            histograms: false,
+            explain: false,
+            output: Some(grp_tsv.clone()),
+        },
+        None,
+    )?;
+    let grp_tsv_text = std::fs::read_to_string(&grp_tsv)?;
+    assert!(
+        grp_tsv_text
+            .lines()
+            .nth(1)
+            .is_some_and(|l| l.ends_with("\tsprot")),
+        "expected grouped TSV row ending with \\tsprot, got:\n{grp_tsv_text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_cli_query_single_vault_ranked_all_stamps_vault_for_select_vault() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    write_cli_query_fixtures(tmp.path())?;
+
+    for (stmt, arr_key, tag) in [
+        (
+            "FROM sprot ORDER BY len_desc SELECT accession, vault",
+            "records",
+            "ranked_seq",
+        ),
+        (
+            "FROM sprot GROUP BY cluster ORDER BY matched_members_desc SELECT cluster_id, vault",
+            "clusters",
+            "ranked_grp",
+        ),
+    ] {
+        let json_out = tmp.path().join(format!("{tag}.json"));
+        cmd_query(
+            &QueryArgs {
+                statement: stmt.to_owned(),
+                vault: Vec::new(),
+                data_dir: Some(tmp.path().to_path_buf()),
+                format: CliOutputFormat::Json,
+                all: true,
+                histograms: false,
+                explain: false,
+                output: Some(json_out.clone()),
+            },
+            None,
+        )?;
+        let val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json_out)?)?;
+        assert_eq!(
+            val[arr_key][0]["vault"].as_str(),
+            Some("sprot"),
+            "JSON `{stmt}` must stamp concrete vault name"
+        );
+
+        let tsv_out = tmp.path().join(format!("{tag}.tsv"));
+        cmd_query(
+            &QueryArgs {
+                statement: stmt.to_owned(),
+                vault: Vec::new(),
+                data_dir: Some(tmp.path().to_path_buf()),
+                format: CliOutputFormat::Tsv,
+                all: true,
+                histograms: false,
+                explain: false,
+                output: Some(tsv_out.clone()),
+            },
+            None,
+        )?;
+        let tsv_text = std::fs::read_to_string(&tsv_out)?;
+        assert!(
+            tsv_text
+                .lines()
+                .nth(1)
+                .is_some_and(|l| l.ends_with("\tsprot")),
+            "TSV `{stmt}` must end with \\tsprot, got:\n{tsv_text}"
+        );
+    }
+    Ok(())
+}

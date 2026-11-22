@@ -1117,7 +1117,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
         let mut label_parts: Vec<String> = Vec::with_capacity(vault_names.len());
         for raw_name in vault_names {
             let resolved = self.resolve_targets(Some(raw_name))?;
-            label_parts.push(resolved.target_label);
+            let mut added_any = false;
             for (vname, svc) in resolved.targets {
                 if !out.iter().any(|(existing, _)| existing == &vname) {
                     if out.len() >= MAX_FEDERATED_VAULTS {
@@ -1126,7 +1126,11 @@ impl<S: VaultStorage> VaultCatalog<S> {
                         );
                     }
                     out.push((vname, svc));
+                    added_any = true;
                 }
+            }
+            if added_any && !label_parts.iter().any(|p| p == &resolved.target_label) {
+                label_parts.push(resolved.target_label);
             }
         }
         Ok(ResolvedVaultTargets::new(label_parts.join(","), out)

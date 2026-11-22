@@ -348,16 +348,21 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let mut family_ids = Vec::new();
         let mut seq_bitmap = RoaringBitmap::new();
 
-        if let Some(fid) = reader.resolve_family_name(name) {
-            family_ids.push(fid.get());
-            if let Some(bm) = reader.bitmap_for_family_arc(fid) {
-                seq_bitmap |= bm.as_ref();
-            } else {
-                seq_bitmap |= self.eval_family_id_predicate(
-                    &NumericPredicate::compare(crate::dsl::ast::CompOp::Eq, fid.get()),
-                    None,
-                );
+        let resolved_fids = meta.resolve_all_family_names(name);
+        if !resolved_fids.is_empty() {
+            for fid in resolved_fids {
+                family_ids.push(fid.get());
+                if let Some(bm) = reader.bitmap_for_family_arc(fid) {
+                    seq_bitmap |= bm.as_ref();
+                } else {
+                    seq_bitmap |= self.eval_family_id_predicate(
+                        &NumericPredicate::compare(crate::dsl::ast::CompOp::Eq, fid.get()),
+                        None,
+                    );
+                }
             }
+            family_ids.sort_unstable();
+            family_ids.dedup();
             if let Some(umask) = self.universe_mask() {
                 seq_bitmap &= umask;
             }

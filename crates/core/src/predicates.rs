@@ -2073,33 +2073,47 @@ impl TerminalWindowPredicate {
     /// Evaluates the inner strictly-positive predicate on a 5-bit packed sequence slice (`0` heap allocations).
     #[inline]
     #[must_use]
-    pub fn matches_packed_positive(&self, packed_seq: &[u8], seq_len: usize) -> bool {
-        let m =
-            eval_terminal_biophysics_packed(packed_seq, seq_len, self.terminus, self.window_len);
+    pub fn matches_packed_positive(
+        &self,
+        packed_seq: &[u8],
+        seq_len: usize,
+        termini: SequenceTermini,
+    ) -> bool {
+        let m = eval_terminal_biophysics_packed(
+            packed_seq,
+            seq_len,
+            self.terminus,
+            self.window_len,
+            termini,
+        );
         self.matches_metrics_positive(m)
     }
 
-    /// Evaluates this predicate directly on a 5-bit packed sequence slice assuming intact terminus.
+    /// Evaluates this predicate directly on a 5-bit packed sequence slice assuming both termini are intact.
     #[inline]
     #[must_use]
     pub fn matches_packed(&self, packed_seq: &[u8], seq_len: usize) -> bool {
-        self.polarity
-            .apply(self.matches_packed_positive(packed_seq, seq_len))
+        self.polarity.apply(self.matches_packed_positive(
+            packed_seq,
+            seq_len,
+            SequenceTermini::BOTH_INTACT,
+        ))
     }
 
     /// Evaluates the inner strictly-positive predicate on an unpacked `&[Residue]` slice.
     #[inline]
     #[must_use]
-    pub fn matches_residues_positive(&self, seq: &[Residue]) -> bool {
-        let m = eval_terminal_biophysics_residues(seq, self.terminus, self.window_len);
+    pub fn matches_residues_positive(&self, seq: &[Residue], termini: SequenceTermini) -> bool {
+        let m = eval_terminal_biophysics_residues(seq, self.terminus, self.window_len, termini);
         self.matches_metrics_positive(m)
     }
 
-    /// Evaluates this predicate on an unpacked `&[Residue]` slice assuming intact terminus.
+    /// Evaluates this predicate on an unpacked `&[Residue]` slice assuming both termini are intact.
     #[inline]
     #[must_use]
     pub fn matches_residues(&self, seq: &[Residue]) -> bool {
-        self.polarity.apply(self.matches_residues_positive(seq))
+        self.polarity
+            .apply(self.matches_residues_positive(seq, SequenceTermini::BOTH_INTACT))
     }
 
     /// Evaluates this predicate directly on a 5-bit packed sequence slice gated by biological
@@ -2114,7 +2128,7 @@ impl TerminalWindowPredicate {
         termini: SequenceTermini,
     ) -> bool {
         let raw_hit = self.terminus.is_intact_in(termini)
-            && self.matches_packed_positive(packed_seq, seq_len);
+            && self.matches_packed_positive(packed_seq, seq_len, termini);
         self.polarity.apply(raw_hit)
     }
 
@@ -2124,7 +2138,8 @@ impl TerminalWindowPredicate {
     #[inline]
     #[must_use]
     pub fn matches_residues_with_termini(&self, seq: &[Residue], termini: SequenceTermini) -> bool {
-        let raw_hit = self.terminus.is_intact_in(termini) && self.matches_residues_positive(seq);
+        let raw_hit =
+            self.terminus.is_intact_in(termini) && self.matches_residues_positive(seq, termini);
         self.polarity.apply(raw_hit)
     }
 }

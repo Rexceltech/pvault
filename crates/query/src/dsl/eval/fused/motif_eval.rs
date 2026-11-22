@@ -1802,7 +1802,7 @@ fn positive_motif_len_bounds(
         if !np.matches_ord(0)
             && let Some(min_k) = (1..=u8::MAX).find(|&k| np.matches_ord(k))
         {
-            min_len = min_len.max(u16::from(min_k).saturating_mul(28));
+            min_len = min_len.max(pvault_core::biophysics::min_seq_len_for_coiled_coils(min_k));
         }
     }
     for &np in longest_idr_preds {

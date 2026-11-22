@@ -1297,3 +1297,179 @@ fn test_federated_fagin_exact_top_tax_ids_superkingdoms_and_skip_histograms() ->
     );
     Ok(())
 }
+
+fn build_h4_l3_test_vaults(
+    dir: &std::path::Path,
+) -> anyhow::Result<(
+    VaultService<pvault_storage::backend::LocalMmapStorage>,
+    VaultService<pvault_storage::backend::LocalMmapStorage>,
+)> {
+    use pvault_core::types::{EntropyBin, Residue, TaxId, TopologyMode};
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+    use std::io::Cursor;
+
+    let unann_path = dir.join("unann.pvault");
+    let mut w1 = VaultWriter::new(TopologyMode::Monolithic);
+    let seq_res: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    for (acc, desc, tid) in [
+        ("UNANN_HUM", "Human test protein", 9606u32),
+        ("UNANN_MUS", "Mouse test protein", 10090u32),
+        ("UNANN_ECO", "Ecoli test protein", 562u32),
+    ] {
+        w1.add_cluster(IngestCluster {
+            family_accession: String::new(),
+            family_id_name: String::new(),
+            col_entropy_bins: vec![EntropyBin::Conserved; seq_res.len()],
+            centroid: seq_res.clone(),
+            members: vec![IngestMember::centroid(
+                acc.to_owned(),
+                desc.to_owned(),
+                TaxId::new(tid),
+                u16::try_from(seq_res.len()).expect("len"),
+            )],
+        })?;
+    }
+    w1.finish(&unann_path)?;
+    let unann_svc = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &unann_path,
+    )?)?));
+
+    let pfam_sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Pkinase_v1\n",
+        "#=GF AC PF00069.1\n",
+        "#=GS P00533/1-20 DE Kinase1 TaxID=9606\n",
+        "#=GS P00534/1-20 DE Kinase2 TaxID=9606\n",
+        "P00533/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "P00534/1-20 ACDEFGHIKLMNPQRSTVWA\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Pkinase_v2\n",
+        "#=GF AC PF00069.2\n",
+        "#=GS P00535/1-20 DE Kinase3 TaxID=10090\n",
+        "#=GS P00536/1-20 DE Kinase4 TaxID=10090\n",
+        "P00535/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "P00536/1-20 ACDEFGHIKLMNPQRSTVWC\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID SH2_dom\n",
+        "#=GF AC PF00017.1\n",
+        "#=GS P00537/1-20 DE SH2_1 TaxID=562\n",
+        "#=GS P00538/1-20 DE SH2_2 TaxID=562\n",
+        "P00537/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "P00538/1-20 ACDEFGHIKLMNPQRSTVWD\n",
+        "//\n",
+    );
+    let pfam_path = dir.join("pfam.pvault");
+    let mut w2 = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| w2.add_cluster(c))?;
+    w2.finish(&pfam_path)?;
+    let pfam_svc = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &pfam_path,
+    )?)?));
+    Ok((unann_svc, pfam_svc))
+}
+
+#[test]
+fn test_dsl_audit_h4_mixed_union_protein_kleene_3vl() -> anyhow::Result<()> {
+    use crate::dsl::{FilterExpr, FilterPageRequest, FilterSortOrder};
+    use crate::service::{MetadataFilterSpec, federated_filter_metadata_with_summary};
+
+    let tmp = tempfile::tempdir()?;
+    let (unann_svc, pfam_svc) = build_h4_l3_test_vaults(tmp.path())?;
+
+    let services = [("unann", unann_svc), ("pfam", pfam_svc)];
+    let q_not_prot = MetadataFilterSpec::new(FilterExpr::parse(
+        "NOT protein(tax_id = 9606 AND arch = 'PF00069')",
+    )?)
+    .with_page(FilterPageRequest::new(0, 50, FilterSortOrder::SeqIdAsc));
+    let q_not_plain = MetadataFilterSpec::new(FilterExpr::parse(
+        "NOT (tax_id = 9606 AND arch = 'PF00069')",
+    )?)
+    .with_page(FilterPageRequest::new(0, 50, FilterSortOrder::SeqIdAsc));
+    let sum_prot = federated_filter_metadata_with_summary(&services, &q_not_prot)?;
+    let sum_plain = federated_filter_metadata_with_summary(&services, &q_not_plain)?;
+    assert_eq!(
+        sum_prot.matched_seq_count, sum_plain.matched_seq_count,
+        "eval(NOT protein(P)) must equal eval(NOT (P)) in mixed-catalog UNION"
+    );
+    let unann_hits: Vec<&str> = sum_prot
+        .records
+        .iter()
+        .filter(|r| r.vault.as_deref() == Some("unann"))
+        .map(|r| r.accession.as_str())
+        .collect();
+    assert_eq!(
+        unann_hits.len(),
+        2,
+        "expected 2 non-human unann hits, got {unann_hits:?}"
+    );
+
+    let q_not_arch = MetadataFilterSpec::new(FilterExpr::parse("NOT protein(arch = 'PF00069')")?)
+        .with_page(FilterPageRequest::new(0, 50, FilterSortOrder::SeqIdAsc));
+    let sum_not_arch = federated_filter_metadata_with_summary(&services, &q_not_arch)?;
+    assert!(
+        !sum_not_arch
+            .records
+            .iter()
+            .any(|r| r.vault.as_deref() == Some("unann")),
+        "unannotated vault must emit 0 hits for NOT protein(arch = 'PF00069')"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_dsl_audit_l3_library_hazards() -> anyhow::Result<()> {
+    use crate::dsl::{FilterClusterSortOrder, FilterExpr};
+    use crate::service::VaultCatalog;
+
+    let tmp = tempfile::tempdir()?;
+    let (unann_svc, pfam_svc) = build_h4_l3_test_vaults(tmp.path())?;
+
+    // L3.1: `ClusterIdAsc` early break returns `None` for exact_total; full scan returns `Some(3)`
+    let all_pfam_bm = pfam_svc.evaluate_filter_expr(&FilterExpr::All)?;
+    let (keys_early, exact_early) = pfam_svc.select_ranked_cluster_top_k_keys_with_count(
+        &all_pfam_bm,
+        1,
+        FilterClusterSortOrder::ClusterIdAsc,
+    );
+    assert_eq!(keys_early.len(), 1);
+    assert_eq!(
+        exact_early, None,
+        "ClusterIdAsc early break must return None instead of truncated count"
+    );
+    let (keys_full, exact_full) = pfam_svc.select_ranked_cluster_top_k_keys_with_count(
+        &all_pfam_bm,
+        10,
+        FilterClusterSortOrder::ClusterIdAsc,
+    );
+    assert_eq!(keys_full.len(), 3);
+    assert_eq!(exact_full, Some(3));
+
+    // L3.2: `resolve_single_arch_family_target` resolves all sibling families for stem `PF00069`
+    let arch_stem_bm = pfam_svc.evaluate_filter_expr(&FilterExpr::parse("arch = 'PF00069'")?)?;
+    let fam_stem_bm = pfam_svc.evaluate_filter_expr(&FilterExpr::parse("family = 'PF00069'")?)?;
+    assert_eq!(
+        arch_stem_bm.len(),
+        4,
+        "arch = 'PF00069' must match all 4 seqs across sibling PF00069.1 and PF00069.2"
+    );
+    assert_eq!(arch_stem_bm, fam_stem_bm);
+
+    // L3.3: `resolve_query_vault_targets` deduplicates label_parts in lockstep with targets
+    let mut catalog = VaultCatalog::new("unann", unann_svc.clone());
+    catalog.insert_named_vault("unann", unann_svc);
+    catalog.insert_named_vault("pfam", pfam_svc);
+    let dup_resolved =
+        catalog.resolve_query_vault_targets(&["unann".to_owned(), "unann".to_owned()])?;
+    assert_eq!(dup_resolved.targets.len(), 1);
+    assert_eq!(dup_resolved.target_label, "unann");
+
+    Ok(())
+}

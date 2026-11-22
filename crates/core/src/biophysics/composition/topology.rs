@@ -41,6 +41,33 @@ pub const SP_UNPACK_WINDOW: usize = 64;
 pub const COILED_COIL_WINDOW: usize = 28;
 /// Canonical 21-residue (`3 × 7` heptad) secondary sliding window width for short 3-heptad coiled coils (Lupas 1996).
 pub const COILED_COIL_SHORT_WINDOW: usize = 21;
+/// Exact minimum residue stride (`22` aa) between consecutive non-overlapping coiled-coil hits
+/// (`win_start > last_end_pos + 1` with minimum window length `COILED_COIL_SHORT_WINDOW = 21`).
+pub const COILED_COIL_MIN_REPEAT_STEP: usize = COILED_COIL_SHORT_WINDOW + 1;
+
+/// Exact tight lower bound on sequence length (`u16`) required for [`count_coiled_coils_28`] /
+/// [`count_coiled_coils_28_packed`] to report at least `count` non-overlapping coiled-coil segments:
+/// `0` for `count == 0`, and `21 + (count - 1) * 22 = 22 * count - 1` for `count >= 1`
+/// (`21` for `1`, `43` for `2`, `65` for `3`, max `5609` for `255`).
+#[inline]
+#[must_use]
+pub const fn min_seq_len_for_coiled_coils(count: u8) -> u16 {
+    if count == 0 {
+        0
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "COILED_COIL_SHORT_WINDOW (21) and COILED_COIL_MIN_REPEAT_STEP (22) fit in u16; max result 21 + 254 * 22 = 5609 <= u16::MAX"
+        )]
+        let short_w = COILED_COIL_SHORT_WINDOW as u16;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "COILED_COIL_MIN_REPEAT_STEP (22) fits in u16"
+        )]
+        let step = COILED_COIL_MIN_REPEAT_STEP as u16;
+        short_w.saturating_add(((count - 1) as u16).saturating_mul(step))
+    }
+}
 
 /// Exact Lupas (1996) *Methods Enzymol.* 266:513–525 `MTIDK` 2.5x core-weighted Q8 log-sum threshold
 /// (`round(40 * 256 * ln(1.41791)) = 3576`) corresponding to Gaussian posterior $P = 0.50$ on a 28-residue window.

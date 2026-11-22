@@ -172,9 +172,9 @@ impl FilterSortOrder {
             "seq_len_desc" | "len_desc" | "length_desc" => Some(Self::SeqLenDesc),
             "centroid_len_asc" => Some(Self::CentroidLenAsc),
             "centroid_len_desc" => Some(Self::CentroidLenDesc),
-            "pct_id_desc" | "pct_id" | "id_pct_desc" => Some(Self::PctIdDesc),
+            "pct_id_desc" | "id_pct_desc" => Some(Self::PctIdDesc),
             "pct_id_asc" | "id_pct_asc" => Some(Self::PctIdAsc),
-            "cov_desc" | "cov" | "coverage_desc" => Some(Self::CovDesc),
+            "cov_desc" | "coverage_desc" => Some(Self::CovDesc),
             "cov_asc" | "coverage_asc" => Some(Self::CovAsc),
             "cluster_size_desc" | "members_desc" | "member_count_desc" => {
                 Some(Self::ClusterSizeDesc)
@@ -240,6 +240,25 @@ impl FilterSortOrder {
                 | Self::HelixPctAsc
                 | Self::SheetPctDesc
                 | Self::SheetPctAsc
+        )
+    }
+
+    /// Returns `true` iff this sort key is valid on standalone `.p3d` structure queries
+    /// (`FROM structures`), rejecting `.pvault` cluster/membership-only keys (`pct_id`, `cov`,
+    /// `cluster_size`, `centroid_len`).
+    #[inline]
+    #[must_use]
+    pub const fn is_supported_for_structures(self) -> bool {
+        !matches!(
+            self,
+            Self::PctIdAsc
+                | Self::PctIdDesc
+                | Self::CovAsc
+                | Self::CovDesc
+                | Self::ClusterSizeAsc
+                | Self::ClusterSizeDesc
+                | Self::CentroidLenAsc
+                | Self::CentroidLenDesc
         )
     }
 

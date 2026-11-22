@@ -280,18 +280,20 @@ pub(crate) fn build_explain_plan_with_mode<S: VaultStorage, E: DslVaultEnv<S> + 
     let optimized_where = format_filter_expr(&opt_plan.expr);
     let inferred_len_bounds = opt_plan.inferred_len_bounds.map(|iv| [iv.min(), iv.max()]);
 
-    let sort_plan = build_sort_plan(
-        spec.page,
-        &opt_plan.expr,
-        target_mode,
-        SortExplainCaps {
-            has_soa_biophys,
-            has_pvovf1,
-            allow_or_top_k_pushdown: true,
-        },
-    );
+    let sort_caps = SortExplainCaps {
+        has_soa_biophys,
+        has_pvovf1,
+        allow_or_top_k_pushdown: true,
+    };
 
     if opt_plan.short_circuited_empty || matches!(opt_plan.expr, FilterExpr::Empty) {
+        let sort_plan = build_sort_plan(
+            spec.page,
+            &opt_plan.expr,
+            target_mode,
+            sort_caps,
+            ExplainEmptyStatus::ShortCircuitedEmpty,
+        );
         return QueryExplainPlanDto {
             vault: vault_label.map(str::to_owned),
             float_precision,
@@ -322,6 +324,13 @@ pub(crate) fn build_explain_plan_with_mode<S: VaultStorage, E: DslVaultEnv<S> + 
         float_precision,
     );
     let short_circuited_empty = fused_and.as_ref().is_some_and(|f| f.is_contradictory);
+    let sort_plan = build_sort_plan(
+        spec.page,
+        &opt_plan.expr,
+        target_mode,
+        sort_caps,
+        ExplainEmptyStatus::from_is_empty(short_circuited_empty),
+    );
 
     QueryExplainPlanDto {
         vault: vault_label.map(str::to_owned),
@@ -377,6 +386,9 @@ pub fn build_p3d_chain_explain_plan(
     );
     let optimized_where = format_filter_expr(&opt_plan.expr);
     let inferred_len_bounds = opt_plan.inferred_len_bounds.map(|iv| [iv.min(), iv.max()]);
+    let is_empty = opt_plan.short_circuited_empty
+        || p3d_num_chains == 0
+        || expr_contradicts_p3d_chain_universe(&opt_plan.expr);
     let sort_plan = build_sort_plan(
         spec.page,
         &opt_plan.expr,
@@ -386,12 +398,10 @@ pub fn build_p3d_chain_explain_plan(
             has_pvovf1,
             allow_or_top_k_pushdown: false,
         },
+        ExplainEmptyStatus::from_is_empty(is_empty),
     );
 
-    if opt_plan.short_circuited_empty
-        || p3d_num_chains == 0
-        || expr_contradicts_p3d_chain_universe(&opt_plan.expr)
-    {
+    if is_empty {
         return QueryExplainPlanDto {
             vault: Some("structures".to_owned()),
             float_precision,
@@ -461,13 +471,37 @@ pub fn build_p3d_chain_explain_plan(
     }
 }
 
+fn is_u16_full_domain_tautology(np: &NumericPredicate<u16>) -> bool {
+    let neg = matches!(np.polarity, PredicatePolarity::Negated);
+    match &np.pred {
+        PositiveNumericPredicate::Compare { op, val } => matches!(
+            (neg, op, *val),
+            (false, PositiveCompOp::Ge, 0)
+                | (false, PositiveCompOp::Le, u16::MAX)
+                | (true, PositiveCompOp::Lt, 0)
+                | (true, PositiveCompOp::Gt, u16::MAX)
+        ),
+        PositiveNumericPredicate::Interval { lo, hi } => {
+            !neg && lo.value == 0
+                && lo.kind == BoundKind::Included
+                && hi.value == u16::MAX
+                && hi.kind == BoundKind::Included
+        }
+        PositiveNumericPredicate::InSet { values } => neg && values.is_empty(),
+    }
+}
+
 fn expr_is_p3d_chain_tautology(expr: &FilterExpr) -> bool {
     match expr {
         FilterExpr::All => true,
         FilterExpr::Pred(FieldPredicate::Has3d(cf)) => {
             cf.effective_filter() == ConformationFilter::With3dEnsemble
         }
+        FilterExpr::Pred(FieldPredicate::SeqLen(np)) => is_u16_full_domain_tautology(np),
+        FilterExpr::Not(inner) => expr_contradicts_p3d_chain_universe(inner),
         FilterExpr::Chain(inner) => expr_is_p3d_chain_tautology(inner),
+        FilterExpr::And(children) => children.iter().all(expr_is_p3d_chain_tautology),
+        FilterExpr::Or(children) => children.iter().any(expr_is_p3d_chain_tautology),
         _ => false,
     }
 }
@@ -835,7 +869,7 @@ fn collect_explain_biophys_1d_preds(
     let (req_n, req_c) = plan.termini_filter.as_reqs();
     if let Some(want_n) = req_n {
         out.push(ExplainBiophysPredDto {
-            metric: "HasIntactNTerm".to_owned(),
+            metric: "has_intact_n_term".to_owned(),
             est_survival_permille: stats.estimate_intact_n_term_survival_permille(want_n),
             active_quantized_bins: 1,
             needs_seq_len: false,
@@ -843,7 +877,7 @@ fn collect_explain_biophys_1d_preds(
     }
     if let Some(want_c) = req_c {
         out.push(ExplainBiophysPredDto {
-            metric: "HasIntactCTerm".to_owned(),
+            metric: "has_intact_c_term".to_owned(),
             est_survival_permille: stats.estimate_intact_c_term_survival_permille(want_c),
             active_quantized_bins: 1,
             needs_seq_len: false,
@@ -1052,11 +1086,47 @@ fn populate_fused_passes(
     passes
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ExplainEmptyStatus {
+    NonEmpty = 1,
+    ShortCircuitedEmpty = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ExplainEmptyStatus>>() == 1);
+
+impl ExplainEmptyStatus {
+    #[inline]
+    const fn from_is_empty(is_empty: bool) -> Self {
+        if is_empty {
+            Self::ShortCircuitedEmpty
+        } else {
+            Self::NonEmpty
+        }
+    }
+
+    #[inline]
+    const fn is_empty(self) -> bool {
+        matches!(self, Self::ShortCircuitedEmpty)
+    }
+}
+
 #[derive(Copy, Clone)]
 struct SortExplainCaps {
     has_soa_biophys: bool,
     has_pvovf1: bool,
     allow_or_top_k_pushdown: bool,
+}
+
+#[inline]
+const fn is_residue_pct_sort(sort: FilterSortOrder) -> bool {
+    matches!(
+        sort,
+        FilterSortOrder::CysPctAsc
+            | FilterSortOrder::CysPctDesc
+            | FilterSortOrder::ProPctAsc
+            | FilterSortOrder::ProPctDesc
+    )
 }
 
 #[inline]
@@ -1087,6 +1157,7 @@ fn build_sort_plan(
     opt_expr: &FilterExpr,
     target_mode: QueryExplainTargetMode,
     caps: SortExplainCaps,
+    empty_status: ExplainEmptyStatus,
 ) -> Option<ExplainSortPlanDto> {
     if let QueryExplainTargetMode::ClustersGrouped(cluster_sort) = target_mode {
         return Some(ExplainSortPlanDto {
@@ -1107,12 +1178,16 @@ fn build_sort_plan(
         format!("raw_u8[{}..={}]", bounds.min_raw_u8, bounds.max_raw_u8)
     });
     let window = page.offset.saturating_add(u64::from(page.limit));
+    let is_empty = empty_status.is_empty() || matches!(opt_expr, FilterExpr::Empty);
     let legacy_capped_bypass = is_overflow_capped_sort(primary) && !caps.has_pvovf1;
+    let bypasses_hist256 =
+        is_residue_pct_sort(primary) || (is_overflow_capped_sort(primary) && caps.has_pvovf1);
     let is_summary_free_export = matches!(
         target_mode,
         QueryExplainTargetMode::SequencesSummaryFreeExport
     );
-    let or_top_k_pushdown_eligible = caps.allow_or_top_k_pushdown
+    let or_top_k_pushdown_eligible = !is_empty
+        && caps.allow_or_top_k_pushdown
         && is_summary_free_export
         && caps.has_soa_biophys
         && !legacy_capped_bypass
@@ -1122,9 +1197,15 @@ fn build_sort_plan(
         && col_opt.is_some()
         && page.limit > 0
         && window <= MAX_SORT_WINDOW;
+    let uses_stratified_hist256 = !is_empty
+        && caps.has_soa_biophys
+        && col_opt.is_some()
+        && sort_chain.len() <= 1
+        && page.limit > 0
+        && !bypasses_hist256;
     Some(ExplainSortPlanDto {
         sort_chain: sort_chain.format_wire(),
-        uses_stratified_hist256: caps.has_soa_biophys && col_opt.is_some(),
+        uses_stratified_hist256,
         or_top_k_pushdown_eligible,
         tightened_sort_bounds,
     })
@@ -1233,6 +1314,9 @@ fn format_dsl_single_quoted(raw: &str) -> String {
 #[inline]
 fn format_dsl_str_list(field: &str, items: &[&str], polarity: PredicatePolarity) -> String {
     let is_neg = matches!(polarity, PredicatePolarity::Negated);
+    if items.is_empty() {
+        return if is_neg { "ALL" } else { "FALSE" }.to_owned();
+    }
     if let [single] = items {
         let op = if is_neg { "!=" } else { "=" };
         return format!("{field} {op} {}", format_dsl_single_quoted(single));
@@ -1275,8 +1359,15 @@ pub fn format_filter_expr(expr: &FilterExpr) -> String {
         FilterExpr::ClustersOf(inner) => format!("clusters_of({})", format_filter_expr(inner)),
         FilterExpr::Chain(inner) => format!("chain({})", format_filter_expr(inner)),
         FilterExpr::Protein(inner) => format!("protein({})", format_filter_expr(inner)),
-        FilterExpr::Not(inner) => format!("NOT ({})", format_filter_expr(inner)),
+        FilterExpr::Not(inner) => match inner.as_ref() {
+            FilterExpr::And(c) if c.is_empty() => "FALSE".to_owned(),
+            FilterExpr::Or(c) if c.is_empty() => "ALL".to_owned(),
+            _ => format!("NOT ({})", format_filter_expr(inner)),
+        },
         FilterExpr::And(children) => {
+            if children.is_empty() {
+                return "ALL".to_owned();
+            }
             let parts: Vec<String> = children
                 .iter()
                 .map(|c| match c {
@@ -1287,6 +1378,9 @@ pub fn format_filter_expr(expr: &FilterExpr) -> String {
             parts.join(" AND ")
         }
         FilterExpr::Or(children) => {
+            if children.is_empty() {
+                return "FALSE".to_owned();
+            }
             let parts: Vec<String> = children
                 .iter()
                 .map(|c| match c {
@@ -1371,6 +1465,9 @@ fn format_polarized_numeric_pred<T: DslLiteralDisplay>(
             }
         }
         PositiveNumericPredicate::InSet { values } => {
+            if values.is_empty() {
+                return if is_neg { "ALL" } else { "FALSE" }.to_owned();
+            }
             let prefix = if is_neg { "NOT " } else { "" };
             let mut out = format!("{field} {prefix}IN (");
             for (idx, v) in values.iter().enumerate() {
@@ -1451,11 +1548,11 @@ fn format_string_pred(field: &str, sp: &StringMatchPredicate) -> String {
             format!("{field} {op} {}", format_dsl_single_quoted(needle))
         }
         StringMatchPredicate::InSet { values, polarity } => {
-            let prefix = if matches!(polarity, PredicatePolarity::Negated) {
-                "NOT "
-            } else {
-                ""
-            };
+            let is_neg = matches!(polarity, PredicatePolarity::Negated);
+            if values.is_empty() {
+                return if is_neg { "ALL" } else { "FALSE" }.to_owned();
+            }
+            let prefix = if is_neg { "NOT " } else { "" };
             let mut out = format!("{field} {prefix}IN (");
             for (idx, v) in values.iter().enumerate() {
                 if idx > 0 {
@@ -1585,7 +1682,9 @@ fn format_tier0_field_pred(pred: &FieldPredicate) -> Option<String> {
             polarity,
         } => {
             let is_neg = matches!(polarity, PredicatePolarity::Negated);
-            if let [single] = selectors.as_slice() {
+            if selectors.is_empty() {
+                if is_neg { "ALL" } else { "FALSE" }.to_owned()
+            } else if let [single] = selectors.as_slice() {
                 let op = if is_neg { "!=" } else { "=" };
                 format!("clade {op} {}", format_clade_selector_literal(single))
             } else {
@@ -2256,5 +2355,222 @@ mod tests {
         assert_eq!(c60, c_bet);
         assert_eq!(c50.len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn test_l1_explain_hist256_accuracy() -> anyhow::Result<()> {
+        let (_vtmp, reader) = create_small_test_vault("explain_l1")?;
+        let svc = VaultService::new(reader);
+
+        // 1. `uses_stratified_hist256`: true on single-key gravy_asc; false on multi-key,
+        // residue-pct (cys_pct/pro_pct), PVOVF1 overflow sort (when has_pvovf1), LIMIT 0, and Empty.
+        let single_gravy =
+            svc.explain_filter_metadata(
+                &MetadataFilterSpec::parse_where(Some("len >= 10"))?
+                    .with_page(FilterPageRequest::new(0, 10, FilterSortOrder::GravyAsc)),
+                Some("test"),
+                None,
+            );
+        assert_eq!(
+            single_gravy
+                .sort_plan
+                .as_ref()
+                .map(|s| s.uses_stratified_hist256),
+            Some(true)
+        );
+
+        let multi_key_chain =
+            crate::dsl::FilterSortChain::parse_str("gravy_asc,len_asc").expect("chain");
+        let multi_key = svc.explain_filter_metadata(
+            &MetadataFilterSpec::parse_where(Some("len >= 10"))?.with_page(
+                FilterPageRequest::new(0, 10, FilterSortOrder::GravyAsc)
+                    .with_sort_chain(multi_key_chain),
+            ),
+            Some("test"),
+            None,
+        );
+        assert_eq!(
+            multi_key
+                .sort_plan
+                .as_ref()
+                .map(|s| s.uses_stratified_hist256),
+            Some(false)
+        );
+
+        let cys_pct_sort =
+            svc.explain_filter_metadata(
+                &MetadataFilterSpec::parse_where(Some("len >= 10"))?
+                    .with_page(FilterPageRequest::new(0, 10, FilterSortOrder::CysPctDesc)),
+                Some("test"),
+                None,
+            );
+        assert_eq!(
+            cys_pct_sort
+                .sort_plan
+                .as_ref()
+                .map(|s| s.uses_stratified_hist256),
+            Some(false)
+        );
+
+        let limit0_sort =
+            svc.explain_filter_metadata(
+                &MetadataFilterSpec::parse_where(Some("len >= 10"))?
+                    .with_page(FilterPageRequest::new(0, 0, FilterSortOrder::GravyAsc)),
+                Some("test"),
+                None,
+            );
+        assert_eq!(
+            limit0_sort
+                .sort_plan
+                .as_ref()
+                .map(|s| s.uses_stratified_hist256),
+            Some(false)
+        );
+
+        let empty_sort = svc.explain_filter_metadata(
+            &MetadataFilterSpec::parse_where(Some("len > 100 AND len < 50"))?
+                .with_page(FilterPageRequest::new(0, 10, FilterSortOrder::GravyAsc)),
+            Some("test"),
+            None,
+        );
+        assert!(empty_sort.short_circuited_empty);
+        assert_eq!(
+            empty_sort
+                .sort_plan
+                .as_ref()
+                .map(|s| s.uses_stratified_hist256),
+            Some(false)
+        );
+
+        // Directly verify PVOVF1 overflow sort bypass on build_sort_plan
+        let pvovf1_plan = build_sort_plan(
+            FilterPageRequest::new(0, 10, FilterSortOrder::CysCountDesc),
+            &FilterExpr::All,
+            QueryExplainTargetMode::SequencesSummaryWithCounts,
+            SortExplainCaps {
+                has_soa_biophys: true,
+                has_pvovf1: true,
+                allow_or_top_k_pushdown: true,
+            },
+            ExplainEmptyStatus::NonEmpty,
+        )
+        .expect("sort plan");
+        assert!(!pvovf1_plan.uses_stratified_hist256);
+        Ok(())
+    }
+
+    #[test]
+    fn test_l1_explain_snake_case_termini_and_and_tautology() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_vtmp, reader) = create_small_test_vault("explain_l1_term")?;
+        let svc = VaultService::new(reader);
+
+        // 2. Canonical snake_case intact-termini names in `pass2_3a_biophys_1d`
+        let term_plan = svc.explain_filter_metadata(
+            &MetadataFilterSpec::parse_where(Some(
+                "has_intact_n_term = true AND has_intact_c_term = true AND len >= 10",
+            ))?,
+            Some("test"),
+            None,
+        );
+        let metrics: Vec<&str> = term_plan
+            .fused_and
+            .as_ref()
+            .expect("fused_and")
+            .passes
+            .pass2_3a_biophys_1d
+            .iter()
+            .map(|p| p.metric.as_str())
+            .collect();
+        assert!(metrics.contains(&"has_intact_n_term"), "got {metrics:?}");
+        assert!(metrics.contains(&"has_intact_c_term"), "got {metrics:?}");
+        assert!(!metrics.contains(&"HasIntactNTerm"));
+        assert!(!metrics.contains(&"HasIntactCTerm"));
+
+        // 3. `expr_is_p3d_chain_tautology` recurses through `And` of tautologies
+        let p3d = build_tiny_test_p3d(dir.path())?;
+        let taut_neg = build_p3d_chain_explain_plan(
+            &p3d,
+            &MetadataFilterSpec::parse_where(Some("NOT (has_3d = true AND chain(len >= 0))"))?,
+            None,
+        );
+        assert!(
+            taut_neg.short_circuited_empty,
+            "NOT (has_3d = true AND chain(len >= 0)) must short-circuit empty on FROM structures"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_l1_explain_empty_ast_formatting_roundtrip() {
+        // 4. Empty-vector AST formatting emits valid, semantically faithful, re-parseable DSL
+        let cases: Vec<(FilterExpr, &str)> = vec![
+            (FilterExpr::Or(vec![]), "FALSE"),
+            (FilterExpr::And(vec![]), "ALL"),
+            (FilterExpr::Not(Box::new(FilterExpr::And(vec![]))), "FALSE"),
+            (FilterExpr::Not(Box::new(FilterExpr::Or(vec![]))), "ALL"),
+            (
+                FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::positive(
+                    PositiveNumericPredicate::InSet { values: vec![] },
+                ))),
+                "FALSE",
+            ),
+            (
+                FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::negated(
+                    PositiveNumericPredicate::InSet { values: vec![] },
+                ))),
+                "ALL",
+            ),
+            (
+                FilterExpr::Pred(FieldPredicate::Gene(StringMatchPredicate::InSet {
+                    values: vec![],
+                    polarity: PredicatePolarity::Positive,
+                })),
+                "FALSE",
+            ),
+            (
+                FilterExpr::Pred(FieldPredicate::Gene(StringMatchPredicate::InSet {
+                    values: vec![],
+                    polarity: PredicatePolarity::Negated,
+                })),
+                "ALL",
+            ),
+            (
+                FilterExpr::Pred(FieldPredicate::Clade {
+                    selectors: vec![],
+                    polarity: PredicatePolarity::Positive,
+                }),
+                "FALSE",
+            ),
+            (
+                FilterExpr::Pred(FieldPredicate::Clade {
+                    selectors: vec![],
+                    polarity: PredicatePolarity::Negated,
+                }),
+                "ALL",
+            ),
+            (
+                FilterExpr::Pred(FieldPredicate::StructureSource {
+                    sources: vec![],
+                    polarity: PredicatePolarity::Positive,
+                }),
+                "FALSE",
+            ),
+            (
+                FilterExpr::Pred(FieldPredicate::StructureSource {
+                    sources: vec![],
+                    polarity: PredicatePolarity::Negated,
+                }),
+                "ALL",
+            ),
+        ];
+        for (ast, expected) in cases {
+            let formatted = format_filter_expr(&ast);
+            assert_eq!(formatted, expected, "unexpected formatting for {ast:?}");
+            assert!(
+                FilterExpr::parse(&formatted).is_ok(),
+                "formatted `{formatted}` must re-parse cleanly"
+            );
+        }
     }
 }

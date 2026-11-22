@@ -246,9 +246,10 @@ pub(crate) fn rewrite_expr_for_unannotated_domain_arch(
         FilterExpr::Chain(inner) => {
             rewrite_scoped_wrapper_for_unannotated_arch(expr, inner, polarity, FilterExpr::Chain)
         }
-        FilterExpr::Protein(inner) => {
-            rewrite_scoped_wrapper_for_unannotated_arch(expr, inner, polarity, FilterExpr::Protein)
-        }
+        // On `.pvault` targets `FilterExpr::Protein(inner)` is an identity wrapper: push
+        // Kleene-3VL rewriting transparently through it so `NOT protein(P)` preserves
+        // `eval(NOT protein(P)) == eval(NOT (P))` in mixed-catalog `UNION`s.
+        FilterExpr::Protein(inner) => rewrite_expr_for_unannotated_domain_arch(inner, polarity),
     }
 }
 
@@ -740,8 +741,13 @@ pub fn federated_materialize_seq_page_from_bitmaps<S: VaultStorage>(
         return Ok(Vec::new());
     }
     if eval.per_vault.len() == 1 {
-        let (_, svc, report) = &eval.per_vault[0];
-        return svc.materialize_filter_page_with_expr(&report.bitmap, page, Some(fallback_expr));
+        let (vname, svc, report) = &eval.per_vault[0];
+        let mut records =
+            svc.materialize_filter_page_with_expr(&report.bitmap, page, Some(fallback_expr))?;
+        for rec in &mut records {
+            rec.vault = Some(vname.clone());
+        }
+        return Ok(records);
     }
     let refs: Vec<VaultBitmapRef<'_, S>> = eval
         .per_vault
@@ -768,13 +774,17 @@ pub fn federated_materialize_cluster_page_from_bitmaps<S: VaultStorage>(
         return Ok(Vec::new());
     }
     if eval.per_vault.len() == 1 {
-        let (_, svc, report) = &eval.per_vault[0];
-        return Ok(svc
+        let (vname, svc, report) = &eval.per_vault[0];
+        let mut clusters = svc
             .materialize_filtered_cluster_page_with_opts(
                 &report.bitmap,
                 cluster_page.to_materialize_opts(),
             )
-            .0);
+            .0;
+        for c in &mut clusters {
+            c.vault = Some(vname.clone());
+        }
+        return Ok(clusters);
     }
     if cluster_page.sort == FilterClusterSortOrder::ClusterIdAsc {
         let per_vault_refs: Vec<(&str, &VaultService<S>, MetadataFilterReport)> = eval

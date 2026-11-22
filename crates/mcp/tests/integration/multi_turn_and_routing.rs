@@ -948,16 +948,16 @@ fn verify_federated_group_mcp_routing<S: pvault_storage::backend::VaultStorage>(
     assert!(fed_meta["length_bucket_histogram"].is_array());
     assert!(fed_meta["top_tax_ids"].is_array());
 
-    // Bug #10: Federated `LIMIT 0` accurately reports `has_more: true` + `next_offset: offset`
-    // while `offset < matched_seq_count`, and `has_more: false` when exhausted or zero-match.
+    // M1: Federated `LIMIT 0` always reports `has_more: false` and omits `next_offset`
+    // (preventing infinite pagination loops when `returned_count == 0`).
     let fed_lim0 = server.call_tool(
         "pvault_query",
         &json!({ "query": "FROM curated WHERE tax_id = 9606 LIMIT 0 OFFSET 2" }),
     )?;
     assert_eq!(fed_lim0["matched_seq_count"].as_u64(), Some(25));
     assert_eq!(fed_lim0["returned_count"].as_u64(), Some(0));
-    assert_eq!(fed_lim0["has_more"].as_bool(), Some(true));
-    assert_eq!(fed_lim0["next_offset"].as_u64(), Some(2));
+    assert_eq!(fed_lim0["has_more"].as_bool(), Some(false));
+    assert!(fed_lim0.get("next_offset").is_none());
 
     let fed_lim0_end = server.call_tool(
         "pvault_query",
@@ -1285,8 +1285,8 @@ fn verify_limit_zero_has_more_single_and_structures<S: pvault_storage::backend::
     let s_all = server.call_tool("pvault_query", &json!({ "query": "FROM default LIMIT 0" }))?;
     assert!(s_all["matched_seq_count"].as_u64().unwrap_or(0) > 0);
     assert_eq!(s_all["returned_count"].as_u64(), Some(0));
-    assert_eq!(s_all["has_more"].as_bool(), Some(true));
-    assert_eq!(s_all["next_offset"].as_u64(), Some(0));
+    assert_eq!(s_all["has_more"].as_bool(), Some(false));
+    assert!(s_all.get("next_offset").is_none());
 
     let s_all_end = server.call_tool(
         "pvault_query",
@@ -1301,8 +1301,8 @@ fn verify_limit_zero_has_more_single_and_structures<S: pvault_storage::backend::
         &json!({ "query": "SELECT accession FROM default LIMIT 0 OFFSET 1" }),
     )?;
     assert_eq!(s_proj["returned_count"].as_u64(), Some(0));
-    assert_eq!(s_proj["has_more"].as_bool(), Some(true));
-    assert_eq!(s_proj["next_offset"].as_u64(), Some(1));
+    assert_eq!(s_proj["has_more"].as_bool(), Some(false));
+    assert!(s_proj.get("next_offset").is_none());
 
     let s_proj_empty = server.call_tool(
         "pvault_query",
@@ -1319,8 +1319,8 @@ fn verify_limit_zero_has_more_single_and_structures<S: pvault_storage::backend::
     )?;
     assert!(c_lim0["matched_cluster_count"].as_u64().unwrap_or(0) > 1);
     assert_eq!(c_lim0["returned_count"].as_u64(), Some(0));
-    assert_eq!(c_lim0["has_more"].as_bool(), Some(true));
-    assert_eq!(c_lim0["next_offset"].as_u64(), Some(1));
+    assert_eq!(c_lim0["has_more"].as_bool(), Some(false));
+    assert!(c_lim0.get("next_offset").is_none());
 
     let c_lim0_end = server.call_tool(
         "pvault_query",
@@ -1336,8 +1336,8 @@ fn verify_limit_zero_has_more_single_and_structures<S: pvault_storage::backend::
     )?;
     assert!(st_lim0["matched_chain_count"].as_u64().unwrap_or(0) > 0);
     assert_eq!(st_lim0["returned_count"].as_u64(), Some(0));
-    assert_eq!(st_lim0["has_more"].as_bool(), Some(true));
-    assert_eq!(st_lim0["next_offset"].as_u64(), Some(0));
+    assert_eq!(st_lim0["has_more"].as_bool(), Some(false));
+    assert!(st_lim0.get("next_offset").is_none());
 
     let st_lim0_end = server.call_tool(
         "pvault_query",
@@ -1345,6 +1345,74 @@ fn verify_limit_zero_has_more_single_and_structures<S: pvault_storage::backend::
     )?;
     assert_eq!(st_lim0_end["has_more"].as_bool(), Some(false));
     assert!(st_lim0_end.get("next_offset").is_none());
+
+    verify_single_vault_select_vault_and_limit_zero_exports(server)
+}
+
+fn verify_single_vault_select_vault_and_limit_zero_exports<
+    S: pvault_storage::backend::VaultStorage,
+>(
+    server: &mut McpServer<S>,
+) -> anyhow::Result<()> {
+    // 5. M3: Single-vault `SELECT ..., vault` stamps concrete vault name across sequences & clusters
+    let s_vault = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default LIMIT 2 SELECT accession, vault" }),
+    )?;
+    let expected_vault = s_vault["vault"].as_str().expect("vault label").to_owned();
+    let s_recs = s_vault["records"].as_array().expect("records array");
+    assert!(!s_recs.is_empty());
+    for rec in s_recs {
+        assert_eq!(rec["vault"].as_str(), Some(expected_vault.as_str()));
+    }
+
+    let c_vault = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default GROUP BY cluster LIMIT 2 SELECT cluster_id, vault, matched_member_count" }),
+    )?;
+    let c_recs = c_vault["clusters"].as_array().expect("clusters array");
+    assert!(!c_recs.is_empty());
+    for rec in c_recs {
+        assert_eq!(rec["vault"].as_str(), Some(expected_vault.as_str()));
+    }
+
+    // 6. M1 & M3: Single-vault export with `LIMIT 0` writes 0 data rows instead of clamping to 1,
+    // and `LIMIT 2 SELECT accession, vault` stamps the concrete vault name in the exported TSV.
+    let tmp_dir = tempfile::tempdir()?;
+    let seq_exp_path = tmp_dir.path().join("limit0_seqs.tsv");
+    let seq_exp = server.call_tool(
+        "pvault_query",
+        &json!({
+            "query": "FROM default LIMIT 0 SELECT accession, vault",
+            "output_path": seq_exp_path.to_string_lossy()
+        }),
+    )?;
+    assert_eq!(seq_exp["exported_rows"].as_u64(), Some(0));
+
+    let cl_exp_path = tmp_dir.path().join("limit0_clusters.tsv");
+    let cl_exp = server.call_tool(
+        "pvault_query",
+        &json!({
+            "query": "FROM default GROUP BY cluster LIMIT 0 SELECT cluster_id, vault",
+            "output_path": cl_exp_path.to_string_lossy()
+        }),
+    )?;
+    assert_eq!(cl_exp["exported_rows"].as_u64(), Some(0));
+
+    let seq_exp2_path = tmp_dir.path().join("limit2_seqs_vault.tsv");
+    let seq_exp2 = server.call_tool(
+        "pvault_query",
+        &json!({
+            "query": "FROM default LIMIT 2 SELECT accession, vault",
+            "output_path": seq_exp2_path.to_string_lossy()
+        }),
+    )?;
+    assert_eq!(seq_exp2["exported_rows"].as_u64(), Some(2));
+    let tsv_text = std::fs::read_to_string(&seq_exp2_path)?;
+    assert!(
+        tsv_text.contains(&format!("\t{expected_vault}")),
+        "exported TSV must contain concrete vault name '{expected_vault}', got:\n{tsv_text}"
+    );
 
     Ok(())
 }

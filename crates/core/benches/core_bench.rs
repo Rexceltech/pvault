@@ -493,7 +493,17 @@ fn bench_biophysics(c: &mut Criterion) {
     });
 
     register_raw_seq_biophys_mixed_bench(&mut group);
+    register_terminal_biophysics_benches(&mut group);
 
+    register_zone_benches(&mut group);
+    register_planar_member_benches(&mut group);
+
+    group.finish();
+}
+
+fn register_terminal_biophysics_benches(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+) {
     group.throughput(Throughput::Elements(1));
     group.bench_function("eval_terminal_biophysics_packed_nt24", |b| {
         let fix = core_fixtures();
@@ -504,6 +514,7 @@ fn bench_biophysics(c: &mut Criterion) {
                 black_box(len),
                 TerminusKind::NTerm,
                 24,
+                pvault_core::types::SequenceTermini::BOTH_INTACT,
             ))
         });
     });
@@ -517,6 +528,7 @@ fn bench_biophysics(c: &mut Criterion) {
                 black_box(len),
                 TerminusKind::CTerm,
                 24,
+                pvault_core::types::SequenceTermini::BOTH_INTACT,
             ))
         });
     });
@@ -533,6 +545,7 @@ fn bench_biophysics(c: &mut Criterion) {
                     usize::from(*len),
                     TerminusKind::NTerm,
                     24,
+                    pvault_core::types::SequenceTermini::BOTH_INTACT,
                 );
                 acc_gravy += m.gravy;
                 acc_charge += m.net_charge_ph7;
@@ -552,6 +565,7 @@ fn bench_biophysics(c: &mut Criterion) {
                     usize::from(*len),
                     TerminusKind::CTerm,
                     24,
+                    pvault_core::types::SequenceTermini::BOTH_INTACT,
                 );
                 acc_gravy += m.gravy;
                 acc_charge += m.net_charge_ph7;
@@ -559,11 +573,6 @@ fn bench_biophysics(c: &mut Criterion) {
             black_box((acc_gravy, acc_charge))
         });
     });
-
-    register_zone_benches(&mut group);
-    register_planar_member_benches(&mut group);
-
-    group.finish();
 }
 
 fn register_raw_seq_biophys_mixed_bench(

@@ -5,6 +5,7 @@ use super::super::{
     Q74_N_TERM, Q74_SEC, Q74_SIDECHAIN_32, Q74_TYR, Residue,
 };
 use crate::packed::packed_5bit_byte_len;
+use crate::types::SequenceTermini;
 use serde::{Deserialize, Serialize};
 
 /// Returns the Henderson-Hasselbalch partial electrostatic charge of `res` at physiological
@@ -107,7 +108,8 @@ impl TerminalBiophysMetrics {
 /// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
 /// over the N-terminal (`0..W`) or C-terminal (`(L - W)..L`) sub-window of a 5-bit packed sequence
 /// (`W = min(window_len as usize, seq_len)`) using bit-shifted 8-residue SWAR unpacking
-/// (`INV-SWAR-TERMINAL-BIOPHYS-2`).
+/// (`INV-SWAR-TERMINAL-BIOPHYS-2`), adding `Q74_N_TERM` / `Q74_C_TERM` strictly when the
+/// corresponding terminus is marked intact in `termini`.
 #[inline]
 #[must_use]
 pub fn eval_terminal_biophysics_packed(
@@ -115,6 +117,7 @@ pub fn eval_terminal_biophysics_packed(
     seq_len: usize,
     terminus: TerminusKind,
     window_len: u8,
+    termini: SequenceTermini,
 ) -> TerminalBiophysMetrics {
     if seq_len == 0 || window_len == 0 || packed_seq.len() < packed_5bit_byte_len(seq_len) {
         return TerminalBiophysMetrics::default();
@@ -125,7 +128,7 @@ pub fn eval_terminal_biophysics_packed(
         TerminusKind::CTerm => seq_len - w_len,
     };
     let acc = accum_terminal_window_packed(packed_seq, rel_start, w_len);
-    finalize_terminal_metrics(acc, w_len, rel_start, seq_len)
+    finalize_terminal_metrics(acc, w_len, rel_start, seq_len, termini)
 }
 
 const TERMINAL_Q74_SCALE: f64 = 8_388_608.0; // 2^23
@@ -315,12 +318,13 @@ fn finalize_terminal_metrics(
     w_len: usize,
     rel_start: usize,
     slice_len: usize,
+    termini: SequenceTermini,
 ) -> TerminalBiophysMetrics {
-    let term_charge = (if rel_start == 0 {
+    let term_charge = (if rel_start == 0 && termini.has_intact_n_term() {
         f64::from(Q74_N_TERM)
     } else {
         0.0
-    }) + (if rel_start + w_len == slice_len {
+    }) + (if rel_start + w_len == slice_len && termini.has_intact_c_term() {
         f64::from(Q74_C_TERM)
     } else {
         0.0
@@ -351,13 +355,15 @@ fn finalize_terminal_metrics(
 
 /// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
 /// over the N- or C-terminal sub-window of a 5-bit packed sub-chain slice (`sub`) using
-/// bit-shifted 8-residue SWAR unpacking (`INV-SWAR-TERMINAL-BIOPHYS-2`).
+/// bit-shifted 8-residue SWAR unpacking (`INV-SWAR-TERMINAL-BIOPHYS-2`), gating `Q74_N_TERM` /
+/// `Q74_C_TERM` on `termini`.
 #[inline]
 #[must_use]
 pub fn eval_terminal_biophysics_subwindow(
     sub: PackedSubwindowSlice<'_>,
     terminus: TerminusKind,
     window_len: u8,
+    termini: SequenceTermini,
 ) -> TerminalBiophysMetrics {
     if sub.slice_len == 0
         || window_len == 0
@@ -373,18 +379,19 @@ pub fn eval_terminal_biophysics_subwindow(
     };
     let abs_start = sub.start_0based + rel_start;
     let acc = accum_terminal_window_packed(sub.packed_seq, abs_start, w_len);
-    finalize_terminal_metrics(acc, w_len, rel_start, sub.slice_len)
+    finalize_terminal_metrics(acc, w_len, rel_start, sub.slice_len, termini)
 }
 
 /// Evaluates exact Kyte-Doolittle `gravy` and physiological `net_charge_ph7` ($\text{pH } 7.4$)
 /// over the N-terminal (`0..W`) or C-terminal (`(L - W)..L`) sub-window of an unpacked `Residue`
-/// slice (`INV-SWAR-TERMINAL-BIOPHYS-2`).
+/// slice (`INV-SWAR-TERMINAL-BIOPHYS-2`), gating `Q74_N_TERM` / `Q74_C_TERM` on `termini`.
 #[inline]
 #[must_use]
 pub fn eval_terminal_biophysics_residues(
     residues: &[Residue],
     terminus: TerminusKind,
     window_len: u8,
+    termini: SequenceTermini,
 ) -> TerminalBiophysMetrics {
     let seq_len = residues.len();
     if seq_len == 0 || window_len == 0 {
@@ -399,5 +406,5 @@ pub fn eval_terminal_biophysics_residues(
     for &r in &residues[rel_start..rel_start + w_len] {
         acc += TERMINAL_BIOPHYS_LUT_32[r.as_usize() & 0x1F];
     }
-    finalize_terminal_metrics(acc, w_len, rel_start, seq_len)
+    finalize_terminal_metrics(acc, w_len, rel_start, seq_len, termini)
 }
