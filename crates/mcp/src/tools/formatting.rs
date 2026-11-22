@@ -396,7 +396,7 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
     let next_end = summary
         .offset
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
-    let has_more = next_end < entry.seq_bitmap.len();
+    let has_more = summary.limit > 0 && next_end < entry.seq_bitmap.len();
 
     let mut out = json!({
         "handle_id": entry.handle_id,

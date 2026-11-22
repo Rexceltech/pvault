@@ -18,7 +18,7 @@ use lexer::{SpannedToken, Token, tokenize};
 use predicates::{
     parse_cluster_id, parse_conformations_f32, parse_f32, parse_non_negative_f32, parse_pct_f32,
     parse_pe_u8, parse_percentage, parse_positive_f32, parse_seq_id, parse_tax_id, parse_u8,
-    parse_u16, parse_u32, parse_unit_fraction_f32,
+    parse_u16, parse_u32, parse_unit_fraction_f32, parse_unsigned_non_negative_f32,
 };
 use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
 
@@ -342,17 +342,27 @@ impl<'a> Parser<'a> {
     ) -> anyhow::Result<FilterExpr> {
         let preset = super::presets::resolve_query_preset(preset_id)
             .map_err(|e| anyhow::anyhow!("{e} at byte offset {offset}"))?;
-        let preset_tokens = tokenize(preset.where_expr)?;
+        let preset_tokens = tokenize(preset.where_expr).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to expand preset '@preset:{}' at byte offset {offset}: {e}",
+                preset.id
+            )
+        })?;
         let mut sub_parser = Parser {
             tokens: &preset_tokens,
             idx: 0,
             node_count: self.node_count,
             scope: self.scope,
         };
-        let expr = sub_parser.parse_expr(depth + 1)?;
+        let expr = sub_parser.parse_expr(depth + 1).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to expand preset '@preset:{}' at byte offset {offset}: {e}",
+                preset.id
+            )
+        })?;
         if let Some(rem) = sub_parser.peek() {
             anyhow::bail!(
-                "Unexpected trailing token {:?} in preset '@preset:{}' at byte offset {}",
+                "Unexpected trailing token {:?} in preset '@preset:{}' at byte offset {offset} (preset offset {})",
                 rem.tok,
                 preset.id,
                 rem.offset
@@ -413,14 +423,16 @@ impl<'a> Parser<'a> {
             F::Pi => self.parse_bio_with(raw, Bm::IsoelectricPoint, parse_f32)?,
             F::Charge => self.parse_bio_with(raw, Bm::NetChargePh74, parse_f32)?,
             F::Gravy => self.parse_bio_with(raw, Bm::Gravy, parse_f32)?,
-            F::Cys => self.parse_bio_with(raw, Bm::CysCount, parse_f32)?,
+            F::Cys => self.parse_bio_with(raw, Bm::CysCount, parse_unsigned_non_negative_f32)?,
             F::CysPct => self.parse_bio_with(raw, Bm::CysPct, parse_pct_f32)?,
             F::AromaticPct => self.parse_bio_with(raw, Bm::AromaticPct, parse_pct_f32)?,
-            F::TrpTyr => self.parse_bio_with(raw, Bm::TrpTyrCount, parse_f32)?,
+            F::TrpTyr => {
+                self.parse_bio_with(raw, Bm::TrpTyrCount, parse_unsigned_non_negative_f32)?
+            }
             F::SeqEntropy => self.parse_bio_with(raw, Bm::ShannonEntropyBits, parse_f32)?,
             F::Mw => self.parse_bio_with(raw, Bm::MolecularWeightDa, parse_f32)?,
             F::AliphaticIndex => self.parse_bio_with(raw, Bm::AliphaticIndex, parse_f32)?,
-            F::Pro => self.parse_bio_with(raw, Bm::ProCount, parse_f32)?,
+            F::Pro => self.parse_bio_with(raw, Bm::ProCount, parse_unsigned_non_negative_f32)?,
             F::ProPct => self.parse_bio_with(raw, Bm::ProPct, parse_pct_f32)?,
             F::A280 => self.parse_bio_with(raw, Bm::Uv280Extinction, parse_f32)?,
             F::Fcr => {
@@ -451,7 +463,9 @@ impl<'a> Parser<'a> {
             F::SheetPct => self.parse_s3d(raw, Sm::SheetPct, parse_pct_f32)?,
             F::CoilPct => self.parse_s3d(raw, Sm::CoilPct, parse_pct_f32)?,
             F::Motif3di => self.parse_motif_predicate(raw, true)?,
-            F::HingeResidues => self.parse_s3d(raw, Sm::HingeResidues, parse_non_negative_f32)?,
+            F::HingeResidues => {
+                self.parse_s3d(raw, Sm::HingeResidues, parse_unsigned_non_negative_f32)?
+            }
             F::HingeRmsd => self.parse_s3d(raw, Sm::HingeRmsd, parse_non_negative_f32)?,
             F::Triad => self.parse_constellation_predicate(raw)?,
         };

@@ -1271,7 +1271,7 @@ fn test_rm80_terminal_biophysics_predicates_and_soa_prefilter_parity() -> anyhow
             {
                 continue;
             }
-            let m = eval_terminal_biophysics_residues(seq, terminus, win_len);
+            let m = eval_terminal_biophysics_residues(seq, terminus, win_len, *termini);
             let val = m.metric_value(metric);
             if val >= min_v - 1e-5 && val <= max_v + 1e-5 {
                 oracle.insert(u32::try_from(idx).unwrap());

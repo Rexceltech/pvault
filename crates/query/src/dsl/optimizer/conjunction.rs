@@ -2,7 +2,8 @@
 
 use crate::prosite::PrositeQueryExt;
 use pvault_core::biophysics::{
-    BiophysicsMetric, CompiledBiophysPredicate, TerminalMetricKind, inferred_len_bounds_for_mw,
+    BiophysicsMetric, CompiledBiophysPredicate, HESSA_TM_MIN_LEN, TerminalMetricKind,
+    inferred_len_bounds_for_mw, min_seq_len_for_coiled_coils,
 };
 use pvault_core::predicates::{CompiledBiophysHybrid, SentinelOverlap};
 use pvault_core::types::{ClusterId, Percentage, SeqId, SeqLenInterval, TaxId};
@@ -72,6 +73,47 @@ fn flatten_and_into(children: &[FilterExpr], out: &mut Vec<FilterExpr>, rewrites
     }
 }
 
+/// Out-of-band nullability state for nullable discrete relational domains whose full integer range
+/// is parseable (such as `family_id: u32`, where `u32::MAX` is a valid literal and cannot serve as
+/// an in-band sentinel).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DomainNullability {
+    /// Unassigned (`NULL`) rows remain satisfiable (no positive predicate absorbed yet).
+    Nullable = 1,
+    /// At least one positive predicate was absorbed, excluding `NULL` rows.
+    NonNull = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<DomainNullability>>() == 1);
+
+/// Closed 2-variant ADT for discrete `u8` topology count fields carrying exact lower bounds on `len`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TopologyCountKind {
+    TmHelices = 1,
+    CoiledCoils = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<TopologyCountKind>>() == 1);
+
+impl TopologyCountKind {
+    #[inline]
+    const fn min_seq_len(self, count: u8) -> u16 {
+        match self {
+            Self::TmHelices => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "HESSA_TM_MIN_LEN (19) fits in u16; max 255 * 19 = 4845 <= u16::MAX"
+                )]
+                let min_tm = HESSA_TM_MIN_LEN as u16;
+                (count as u16).saturating_mul(min_tm)
+            }
+            Self::CoiledCoils => min_seq_len_for_coiled_coils(count),
+        }
+    }
+}
+
 struct AndConjunctionState {
     seq_len_iv: DiscreteInterval<u16>,
     seq_len_pred_count: usize,
@@ -83,6 +125,7 @@ struct AndConjunctionState {
     seq_id_iv: DiscreteInterval<u32>,
     tax_id_iv: DiscreteInterval<u32>,
     family_id_iv: DiscreteInterval<u32>,
+    family_id_nullability: DomainNullability,
     is_centroid_val: Option<bool>,
     reviewed_val: Option<bool>,
     has_3d_val: Option<ConformationFilter>,
@@ -140,6 +183,7 @@ impl AndConjunctionState {
             // remain satisfiable by NULL-taxonomy records while positive predicates tighten `lo >= 1`.
             tax_id_iv: DiscreteInterval::full(0u32, u32::MAX),
             family_id_iv: DiscreteInterval::full(0u32, u32::MAX - 1),
+            family_id_nullability: DomainNullability::Nullable,
             is_centroid_val: None,
             reviewed_val: None,
             has_3d_val: None,
@@ -191,7 +235,7 @@ impl AndConjunctionState {
         pred: FieldPredicate,
         rewrites: &mut u16,
     ) -> bool {
-        if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
+        if (self.cfg.is_protein_scope() || self.cfg.is_p3d_chain()) && is_negated_numeric_pred(np) {
             self.push_unique_pred(pred, rewrites);
             return true;
         }
@@ -305,9 +349,10 @@ impl AndConjunctionState {
         let FieldPredicate::FamilyId(np) = &pred else {
             unreachable!("only FamilyId dispatched here");
         };
-        if self.cfg.is_protein_scope() {
-            // Multi-domain & partial on FullLengthProtein-only chains (`INV-P3D-PROTEIN-AUTHORITY-6`):
-            // keep negated FamilyId verbatim and check single-predicate emptiness strictly on positive leaves.
+        if self.cfg.is_protein_scope() || self.cfg.is_p3d_chain() {
+            // Multi-domain & nullable on `P3dChain` / `FullLengthProtein` scopes: keep negated
+            // `FamilyId` verbatim (orphan/unassigned chains match) and check single-predicate
+            // emptiness strictly on positive leaves.
             if !is_negated_numeric_pred(np) {
                 let mut local = DiscreteInterval::full(0u32, u32::MAX - 1);
                 tighten_interval(&mut local, np);
@@ -319,15 +364,19 @@ impl AndConjunctionState {
             self.push_unique_pred(pred, rewrites);
             return true;
         }
-        let np = np.clone();
-        let mut slot = core::mem::replace(
-            &mut self.family_id_iv,
-            DiscreteInterval::full(0u32, u32::MAX - 1),
-        );
-        let ok =
-            self.absorb_relational_interval((0u32, u32::MAX - 1), &np, &mut slot, pred, rewrites);
-        self.family_id_iv = slot;
-        ok
+        if !is_negated_numeric_pred(np) {
+            self.family_id_nullability = DomainNullability::NonNull;
+        }
+        tighten_interval(&mut self.family_id_iv, np);
+        trim_interval_exclusions(&mut self.family_id_iv);
+        if self.family_id_nullability == DomainNullability::NonNull
+            && self.family_id_iv.is_contradictory()
+        {
+            bump_rewrite(rewrites);
+            return false;
+        }
+        self.kept_exprs.push(FilterExpr::Pred(pred));
+        true
     }
 
     fn absorb_item(&mut self, item: FilterExpr, rewrites: &mut u16) -> bool {
@@ -426,7 +475,9 @@ impl AndConjunctionState {
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::ConservedPct(np) => {
-                if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
+                if (self.cfg.is_protein_scope() || self.cfg.is_p3d_chain())
+                    && is_negated_numeric_pred(np)
+                {
                     self.push_unique_pred(pred, rewrites);
                     return true;
                 }
@@ -497,8 +548,7 @@ impl AndConjunctionState {
     fn absorb_u8_count_mask_pred(
         &mut self,
         np: &NumericPredicate<u8>,
-        is_tm: bool,
-        unit_len: u32,
+        kind: TopologyCountKind,
         rewrites: &mut u16,
     ) -> Option<bool> {
         if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
@@ -513,10 +563,9 @@ impl AndConjunctionState {
             bump_rewrite(rewrites);
             return Some(true);
         }
-        let dst = if is_tm {
-            &mut self.tm_helices_mask
-        } else {
-            &mut self.coiled_coils_mask
+        let dst = match kind {
+            TopologyCountKind::TmHelices => &mut self.tm_helices_mask,
+            TopologyCountKind::CoiledCoils => &mut self.coiled_coils_mask,
         };
         dst.intersect(mask);
         if dst.is_empty() {
@@ -526,9 +575,7 @@ impl AndConjunctionState {
         if let Some(min_k) = dst.min_value()
             && min_k >= 1
         {
-            let req_len =
-                u16::try_from(u32::from(min_k).saturating_mul(unit_len)).unwrap_or(u16::MAX);
-            self.max_motif_min_len = self.max_motif_min_len.max(req_len);
+            self.max_motif_min_len = self.max_motif_min_len.max(kind.min_seq_len(min_k));
         }
         None
     }
@@ -540,7 +587,9 @@ impl AndConjunctionState {
     ) -> bool {
         match &pred {
             FieldPredicate::TmHelices(np) => {
-                if let Some(early) = self.absorb_u8_count_mask_pred(np, true, 19, rewrites) {
+                if let Some(early) =
+                    self.absorb_u8_count_mask_pred(np, TopologyCountKind::TmHelices, rewrites)
+                {
                     return early;
                 }
                 self.push_unique_pred(pred, rewrites);
@@ -606,7 +655,9 @@ impl AndConjunctionState {
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::CoiledCoils(np) => {
-                if let Some(early) = self.absorb_u8_count_mask_pred(np, false, 28, rewrites) {
+                if let Some(early) =
+                    self.absorb_u8_count_mask_pred(np, TopologyCountKind::CoiledCoils, rewrites)
+                {
                     return early;
                 }
                 self.push_unique_pred(pred, rewrites);

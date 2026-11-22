@@ -119,7 +119,7 @@ impl<'a> McpQueryCtx<'a> {
         let inline_limit = stmt
             .limit
             .map_or(MCP_INLINE_DEFAULT_LIMIT, |l| l.min(MCP_INLINE_MAX_LIMIT));
-        let export_limit = stmt.limit.map_or(max_exp, |l| l.clamp(1, max_exp));
+        let export_limit = stmt.limit.map_or(max_exp, |l| l.min(max_exp));
         Self {
             raw_stmt: raw_stmt.trim(),
             stmt,
@@ -404,12 +404,17 @@ impl<S: VaultStorage> McpServer<S> {
         if ctx.stmt.is_grouped_by_cluster() {
             return Self::format_single_vault_inline_clusters(&svc_owned, &entry, ctx);
         }
-        let report = svc_owned.build_filter_report_from_bitmap_with_cluster_count_and_expr(
+        let mut report = svc_owned.build_filter_report_from_bitmap_with_cluster_count_and_expr(
             entry.seq_bitmap.clone(),
             ClusterCountSource::Precomputed(entry.cluster_bitmap.len()),
             page,
             Some(&spec.expr),
         )?;
+        for rec in &mut report.summary.records {
+            if rec.vault.is_none() {
+                rec.vault = Some(concrete_vname.to_owned());
+            }
+        }
         let sort_wire = ctx.stmt.sequence_sort_chain().format_wire();
         let mut out = match &ctx.stmt.select {
             QuerySelectSpec::All => format_filter_metadata_response(
@@ -474,8 +479,13 @@ impl<S: VaultStorage> McpServer<S> {
         }
 
         let export_page = ctx.export_seq_page();
-        let exported_records =
+        let mut exported_records =
             svc.materialize_filtered_seq_page_for_expr(resolved_expr, export_page)?;
+        for rec in &mut exported_records {
+            if rec.vault.is_none() {
+                rec.vault = Some(concrete_vname.to_owned());
+            }
+        }
         let exported_rows = exported_records.len();
         let payload_bytes = serialize_wide_filtered_records(
             svc.reader(),
@@ -503,7 +513,7 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<Value> {
         let cluster_sort = ctx.stmt.cluster_sort_order();
         let desc_policy = inline_description_policy(&ctx.stmt.select);
-        let (clusters, exact_cnt_opt) = svc.materialize_filtered_cluster_page_with_opts(
+        let (mut clusters, exact_cnt_opt) = svc.materialize_filtered_cluster_page_with_opts(
             &entry.seq_bitmap,
             ClusterPageMaterializeOpts::bounded_export(
                 ctx.offset,
@@ -513,6 +523,11 @@ impl<S: VaultStorage> McpServer<S> {
                 desc_policy,
             ),
         );
+        for c in &mut clusters {
+            if c.vault.is_none() {
+                c.vault = Some(entry.vault_name.clone());
+            }
+        }
         let effective_source = exact_cnt_opt.map_or(
             ClusterCountSource::Precomputed(entry.cluster_bitmap.len()),
             ClusterCountSource::Precomputed,
@@ -761,7 +776,7 @@ fn format_projected_single_vault_records<S: VaultStorage>(
     let next_end = summary
         .offset
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
-    let has_more = next_end < entry.seq_bitmap.len();
+    let has_more = summary.limit > 0 && next_end < entry.seq_bitmap.len();
     let mut val = json!({
         "handle_id": entry.handle_id,
         "vault": entry.vault_name,
@@ -804,7 +819,7 @@ fn format_clusters_inline_envelope(
     let next_end = ctx
         .offset
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
-    let has_more = next_end < summary.matched_cluster_count;
+    let has_more = ctx.inline_limit > 0 && next_end < summary.matched_cluster_count;
     let mut out = json!({
         "handle_id": handle_id,
         "vault": vault_label,
@@ -856,7 +871,7 @@ fn format_mcp_structures_inline_envelope(
     let next_end = report
         .offset
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
-    let has_more = next_end < report.matched_chain_count;
+    let has_more = report.limit > 0 && next_end < report.matched_chain_count;
     let mut out = json!({
         "kind": "structures",
         "target": "structures",
@@ -942,7 +957,7 @@ fn format_federated_inline_vault_records<S: VaultStorage>(
     let next_end = summary
         .offset
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
-    let has_more = next_end < summary.matched_seq_count;
+    let has_more = summary.limit > 0 && next_end < summary.matched_seq_count;
     let mut out = json!({
         "handle_id": Value::Null,
         "vault": target_label,

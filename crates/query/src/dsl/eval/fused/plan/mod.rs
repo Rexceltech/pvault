@@ -873,7 +873,10 @@ impl<'a> FusedAndPlan<'a> {
 
         if !np.matches_ord(0)
             && let Some(min_k) = (1..=u8::MAX).find(|&k| np.matches_ord(k))
-            && let Some(iv) = SeqLenInterval::try_new(u16::from(min_k).saturating_mul(28), u16::MAX)
+            && let Some(iv) = SeqLenInterval::try_new(
+                pvault_core::biophysics::min_seq_len_for_coiled_coils(min_k),
+                u16::MAX,
+            )
         {
             self.hoisted_len_bounds.push(iv);
         }

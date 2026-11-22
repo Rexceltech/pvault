@@ -565,6 +565,7 @@ impl QueryStatement {
             Some((raw_items, order_off)) => Some(resolve_raw_order_by_clause(
                 &raw_items,
                 order_off,
+                &from,
                 clauses.group_by,
             )?),
             None => None,
@@ -901,6 +902,12 @@ impl<'a> StmtCursor<'a> {
                 sp.tok
             );
         };
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            anyhow::bail!(
+                "Invalid LIMIT value '{raw}' at byte offset {} (expected unsigned integer 0..=65535 without sign prefix)",
+                sp.offset
+            );
+        }
         raw.parse::<u16>().map_err(|_| {
             anyhow::anyhow!(
                 "Invalid LIMIT value '{raw}' at byte offset {} (expected integer 0..=65535)",
@@ -922,6 +929,12 @@ impl<'a> StmtCursor<'a> {
                 sp.tok
             );
         };
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            anyhow::bail!(
+                "Invalid OFFSET value '{raw}' at byte offset {} (expected non-negative 64-bit integer without sign prefix)",
+                sp.offset
+            );
+        }
         raw.parse::<u64>().map_err(|_| {
             anyhow::anyhow!(
                 "Invalid OFFSET value '{raw}' at byte offset {} (expected non-negative 64-bit integer)",
@@ -1015,10 +1028,12 @@ fn is_structures_target(raw: &str) -> bool {
 }
 
 const VALID_CLUSTER_SORTS_HINT: &str = "cluster_id_asc, matched_members_desc, matched_members_asc, members_desc, centroid_len_desc, centroid_len_asc";
+const VALID_STRUCTURE_SORTS_HINT: &str = "plddt_desc/asc, resolution_asc/desc, hinge_rmsd_desc/asc, helix_pct_desc/asc, sheet_pct_desc/asc, len_asc/desc, or 1D biophysical sort keys (gravy, pi, charge, mw, etc.)";
 
 fn resolve_raw_order_by_clause(
     items: &[RawOrderByItem<'_>],
     order_off: usize,
+    from: &QueryFromTarget,
     group_by: Option<QueryGroupBy>,
 ) -> anyhow::Result<QueryOrderBy> {
     if matches!(group_by, Some(QueryGroupBy::Cluster)) {
@@ -1037,6 +1052,13 @@ fn resolve_raw_order_by_clause(
     let mut keys = Vec::with_capacity(items.len());
     for item in items {
         let order = resolve_order_by_key(item.field, item.dir, item.offset)?;
+        if matches!(from, QueryFromTarget::Structures) && !order.is_supported_for_structures() {
+            anyhow::bail!(
+                "ORDER BY sort key '{}' at byte offset {} is only available on .pvault targets, not FROM structures (valid structure sort keys: {VALID_STRUCTURE_SORTS_HINT})",
+                order.as_str(),
+                item.offset
+            );
+        }
         if keys
             .iter()
             .any(|k: &FilterSortOrder| k.metric_family_id() == order.metric_family_id())
@@ -1065,28 +1087,16 @@ fn resolve_cluster_order_by_key(
     offset: usize,
 ) -> anyhow::Result<FilterClusterSortOrder> {
     let lower = field_tok.to_ascii_lowercase();
-    let combined = match dir_opt {
-        Some(dir) => format!("{lower}_{dir}"),
-        None => lower,
-    };
-    let parsed = match combined.as_str() {
-        "cluster_id_asc" | "cluster_id" => Some(FilterClusterSortOrder::ClusterIdAsc),
-        "matched_members_desc" | "matched_member_count_desc" | "matched_desc" => {
-            Some(FilterClusterSortOrder::MatchedMembersDesc)
-        }
-        "matched_members_asc" | "matched_member_count_asc" | "matched_asc" => {
-            Some(FilterClusterSortOrder::MatchedMembersAsc)
-        }
-        "members_desc" | "member_count_desc" | "cluster_size_desc" => {
-            Some(FilterClusterSortOrder::MembersDesc)
-        }
-        "centroid_len_desc" | "len_desc" | "seq_len_desc" => {
-            Some(FilterClusterSortOrder::CentroidLenDesc)
-        }
-        "centroid_len_asc" | "len_asc" | "seq_len_asc" => {
-            Some(FilterClusterSortOrder::CentroidLenAsc)
-        }
-        _ => None,
+    let parsed = if matches!(
+        lower.as_str(),
+        "" | "default" | "id" | "id_asc" | "id_desc" | "seq_id" | "seq_id_asc" | "seq_id_desc"
+    ) {
+        None
+    } else if let Some(dir) = dir_opt {
+        FilterClusterSortOrder::parse_str(&format!("{lower}_{dir}"))
+    } else {
+        FilterClusterSortOrder::parse_str(&lower)
+            .or_else(|| FilterClusterSortOrder::parse_str(&format!("{lower}_asc")))
     };
     parsed.ok_or_else(|| {
         let shown = dir_opt.map_or_else(

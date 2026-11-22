@@ -1742,3 +1742,204 @@ fn test_symmetric_unquoted_wildcards_and_scientific_prefixed_literals() {
         FilterExpr::parse("mw BETWEEN 100 AND 1000").unwrap()
     );
 }
+
+#[test]
+fn test_dsl_audit_h7_m2_m5_l2_parser_hardening() {
+    use crate::dsl::format_filter_expr;
+
+    // H7: Preserve exact inner whitespace inside explicitly quoted literals
+    let kw_spaced = FilterExpr::parse("description ~= ' kinase '").expect("spaced quoted literal");
+    assert_eq!(
+        kw_spaced,
+        FilterExpr::Pred(FieldPredicate::Description(
+            StringMatchPredicate::Contains {
+                needle: " kinase ".to_owned(),
+                polarity: PredicatePolarity::Positive,
+            }
+        ))
+    );
+    assert_eq!(format_filter_expr(&kw_spaced), "description ~= ' kinase '");
+    assert_eq!(
+        FilterExpr::parse(&format_filter_expr(&kw_spaced)).unwrap(),
+        kw_spaced
+    );
+
+    let single_space = FilterExpr::parse("description ~= ' '").expect("single space literal");
+    assert_eq!(
+        single_space,
+        FilterExpr::Pred(FieldPredicate::Description(
+            StringMatchPredicate::Contains {
+                needle: " ".to_owned(),
+                polarity: PredicatePolarity::Positive,
+            }
+        ))
+    );
+    assert_eq!(format_filter_expr(&single_space), "description ~= ' '");
+    assert_eq!(
+        FilterExpr::parse(&format_filter_expr(&single_space)).unwrap(),
+        single_space
+    );
+    assert!(FilterExpr::parse("description ~= ''").is_err());
+
+    // Structured non-free-text fields must still reject whitespace-only quoted tokens
+    for bad in [
+        "clade = ' '",
+        "source = ' '",
+        "license = ' '",
+        "cofactor = ' '",
+        "tier = ' '",
+        "location = ' '",
+    ] {
+        assert!(
+            FilterExpr::parse(bad).is_err(),
+            "whitespace-only structured value must be rejected: `{bad}`"
+        );
+    }
+
+    // M2: Reject vault/cluster-only ORDER BY keys on FROM structures
+    for bad_sort in [
+        "pct_id_desc",
+        "pct_id_asc",
+        "pct_id",
+        "cov_desc",
+        "cov_asc",
+        "cov",
+        "cluster_size_desc",
+        "cluster_size_asc",
+        "centroid_len_desc",
+        "centroid_len_asc",
+    ] {
+        let q = format!("FROM structures ORDER BY {bad_sort}");
+        let err = QueryStatement::parse(&q)
+            .expect_err(&format!("expected FROM structures to reject `{bad_sort}`"))
+            .to_string();
+        assert!(
+            err.contains("FROM structures"),
+            "error for `{q}` should mention FROM structures: {err}"
+        );
+    }
+    assert!(QueryStatement::parse("FROM structures ORDER BY plddt_desc, len_asc").is_ok());
+}
+
+#[test]
+fn test_dsl_audit_m5_l2_strict_grammar_and_preset_context() {
+    use crate::dsl::{FilterClusterSortOrder, FilterSortOrder, QueryOrderBy};
+
+    // M5.1: Bare ORDER BY defaults uniformly to SQL-standard ASC (including pct_id & cov)
+    assert!(FilterSortOrder::parse_str("pct_id").is_none());
+    assert!(FilterSortOrder::parse_str("cov").is_none());
+    let stmt_pct = QueryStatement::parse("FROM sprot ORDER BY pct_id").unwrap();
+    assert_eq!(
+        stmt_pct.sequence_sort_chain().primary(),
+        FilterSortOrder::PctIdAsc
+    );
+    let stmt_cov = QueryStatement::parse("FROM sprot ORDER BY cov").unwrap();
+    assert_eq!(
+        stmt_cov.sequence_sort_chain().primary(),
+        FilterSortOrder::CovAsc
+    );
+
+    // M5.2: GROUP BY cluster ORDER BY synced with FilterClusterSortOrder::parse_str
+    for (q, expected) in [
+        (
+            "FROM sprot GROUP BY cluster ORDER BY length_desc",
+            FilterClusterSortOrder::CentroidLenDesc,
+        ),
+        (
+            "FROM sprot GROUP BY cluster ORDER BY length_asc",
+            FilterClusterSortOrder::CentroidLenAsc,
+        ),
+        (
+            "FROM sprot GROUP BY cluster ORDER BY length DESC",
+            FilterClusterSortOrder::CentroidLenDesc,
+        ),
+        (
+            "FROM sprot GROUP BY cluster ORDER BY length",
+            FilterClusterSortOrder::CentroidLenAsc,
+        ),
+        (
+            "FROM sprot GROUP BY cluster ORDER BY matched_members",
+            FilterClusterSortOrder::MatchedMembersAsc,
+        ),
+        (
+            "FROM sprot GROUP BY cluster ORDER BY cluster_id",
+            FilterClusterSortOrder::ClusterIdAsc,
+        ),
+    ] {
+        let parsed = QueryStatement::parse(q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));
+        assert_eq!(parsed.order_by, Some(QueryOrderBy::Clusters(expected)));
+    }
+}
+
+#[test]
+fn test_dsl_audit_m5_unsigned_clade_window_and_l2_preset_context() {
+    // M5.3: Reject leading '+' on all unsigned integer clauses/fields & integer-count fields
+    for bad_stmt in [
+        "FROM sprot LIMIT +10",
+        "FROM sprot OFFSET +5",
+        "FROM sprot WHERE len = +100",
+        "FROM sprot WHERE centroid_len = +100",
+        "FROM sprot WHERE longest_idr = +20",
+        "FROM sprot WHERE tax_id = +9606",
+        "FROM sprot WHERE family_id = +10",
+        "FROM sprot WHERE family = +10",
+        "FROM sprot WHERE family >= +10",
+        "FROM sprot WHERE cluster_id = +1",
+        "FROM sprot WHERE cluster_id = cluster_+1",
+        "FROM sprot WHERE seq_id = +1",
+        "FROM sprot WHERE seq_id = seq_+1",
+        "FROM sprot WHERE cluster_size = +5",
+        "FROM sprot WHERE chain_count = +2",
+        "FROM sprot WHERE tm_helices = +1",
+        "FROM sprot WHERE coiled_coils = +1",
+        "FROM sprot WHERE pe = +1",
+        "FROM sprot WHERE pct_id = +50",
+        "FROM sprot WHERE cov = +80",
+        "FROM sprot WHERE conformations = +2",
+        "FROM sprot WHERE cys = +1",
+        "FROM sprot WHERE pro = +1",
+        "FROM sprot WHERE trp_tyr = +1",
+        "FROM sprot WHERE hinge_residues = +1",
+        "FROM sprot WHERE n_term_gravy(+10) > 0",
+        "FROM sprot WHERE ABS(n_term_gravy(+10) - 0.5) <= 0.1",
+    ] {
+        assert!(
+            QueryStatement::parse(bad_stmt).is_err(),
+            "leading '+' must be rejected: `{bad_stmt}`"
+        );
+    }
+
+    // M5.3b: `family 1..5` and `family = 1..5` behave consistently as FamilyId range
+    assert_eq!(
+        FilterExpr::parse("family 1..5").unwrap(),
+        FilterExpr::parse("family = 1..5").unwrap()
+    );
+
+    // M5.4: Reject overflowing/invalid numeric clade strings instead of falling back to ByName
+    for bad_clade in [
+        "clade = '99999999999999999999'",
+        "clade = '4294967296'",
+        "clade = '-5'",
+        "clade = '+9606'",
+        "clade = '0'",
+    ] {
+        assert!(
+            FilterExpr::parse(bad_clade).is_err(),
+            "invalid numeric clade must be rejected: `{bad_clade}`"
+        );
+    }
+
+    // M5.5: Reject quoted terminal window lengths identically in direct and ABS forms
+    assert!(FilterExpr::parse("n_term_gravy('10') > 0").is_err());
+    assert!(FilterExpr::parse("ABS(n_term_gravy('10') - 0.5) <= 0.1").is_err());
+
+    // L2: `@preset:<id>` parse failure wraps preset name and outer byte offset
+    let preset_err = FilterExpr::parse("len >= 50 AND chain(@preset:human_reviewed_druggable_3d)")
+        .expect_err("vault-only preset inside chain(...) must fail")
+        .to_string();
+    assert!(
+        preset_err.contains("@preset:human_reviewed_druggable_3d")
+            && preset_err.contains("at byte offset 20"),
+        "expected preset name and outer byte offset 20 in error, got: {preset_err}"
+    );
+}

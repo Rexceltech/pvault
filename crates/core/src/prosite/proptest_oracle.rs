@@ -907,8 +907,14 @@ proptest! {
 
         let packed_seq = pack_residues_5bit(&seq);
         for (terminus, metric, w, min_val) in pat.synthesized_terminal_bounds() {
-            let actual = eval_terminal_biophysics_packed(&packed_seq, seq.len(), terminus, w)
-                .metric_value(metric);
+            let actual = eval_terminal_biophysics_packed(
+                &packed_seq,
+                seq.len(),
+                terminus,
+                w,
+                crate::types::SequenceTermini::BOTH_INTACT,
+            )
+            .metric_value(metric);
             prop_assert!(
                 actual + 1e-3 >= min_val,
                 "terminal bound {:?} {:?} W={}: actual {} < {} for {}",

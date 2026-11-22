@@ -246,9 +246,10 @@ pub(crate) fn rewrite_expr_for_unannotated_domain_arch(
         FilterExpr::Chain(inner) => {
             rewrite_scoped_wrapper_for_unannotated_arch(expr, inner, polarity, FilterExpr::Chain)
         }
-        FilterExpr::Protein(inner) => {
-            rewrite_scoped_wrapper_for_unannotated_arch(expr, inner, polarity, FilterExpr::Protein)
-        }
+        // On `.pvault` targets `FilterExpr::Protein(inner)` is an identity wrapper: push
+        // Kleene-3VL rewriting transparently through it so `NOT protein(P)` preserves
+        // `eval(NOT protein(P)) == eval(NOT (P))` in mixed-catalog `UNION`s.
+        FilterExpr::Protein(inner) => rewrite_expr_for_unannotated_domain_arch(inner, polarity),
     }
 }
 

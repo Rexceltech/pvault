@@ -40,13 +40,23 @@ fn token_scalar_str<'a>(tok: &'a Token<'a>) -> Option<&'a str> {
 }
 
 #[inline]
+fn is_strict_unsigned_digits(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[inline]
 fn is_pure_u32_number_token(tok: &Token<'_>) -> bool {
     matches!(
         tok,
-        Token::Number(s)
-            if !s.is_empty()
-                && s.bytes().all(|b| b.is_ascii_digit())
-                && s.parse::<u32>().is_ok()
+        Token::Number(s) if is_strict_unsigned_digits(s) && s.parse::<u32>().is_ok()
+    )
+}
+
+#[inline]
+fn is_plus_prefixed_digits_token(tok: &Token<'_>) -> bool {
+    matches!(
+        tok,
+        Token::Number(s) if s.strip_prefix('+').is_some_and(is_strict_unsigned_digits)
     )
 }
 
@@ -62,10 +72,15 @@ impl<'a> Parser<'a> {
             look += 1;
         }
         match self.tokens.get(look).map(|t| &t.tok) {
-            Some(Token::Op(CompOp::Eq | CompOp::Ne)) => self
-                .tokens
-                .get(look + 1)
-                .is_some_and(|t| is_pure_u32_number_token(&t.tok)),
+            Some(Token::Number(_)) => matches!(
+                self.tokens.get(look + 1).map(|t| &t.tok),
+                Some(Token::DotDot | Token::DotDotEq)
+            ),
+            Some(Token::Op(CompOp::Eq | CompOp::Ne)) => {
+                self.tokens.get(look + 1).is_some_and(|t| {
+                    is_pure_u32_number_token(&t.tok) || is_plus_prefixed_digits_token(&t.tok)
+                })
+            }
             Some(Token::Op(_)) => matches!(
                 self.tokens.get(look + 1).map(|t| &t.tok),
                 Some(Token::Number(_))
@@ -1448,6 +1463,52 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_terminal_window_arg(&mut self, field_name: &str, lp_off: usize) -> anyhow::Result<u8> {
+        let win_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected integer window length ({MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN}) inside '{field_name}(...)' at byte offset {lp_off}"
+            )
+        })?;
+        let Token::Number(win_str) = win_sp.tok else {
+            anyhow::bail!(
+                "Expected integer window length ({MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN}) inside '{field_name}(...)' at byte offset {}, found {:?}",
+                win_sp.offset,
+                win_sp.tok
+            );
+        };
+        if !is_strict_unsigned_digits(win_str) {
+            anyhow::bail!(
+                "Invalid window length '{win_str}' for '{field_name}' at byte offset {} (expected unsigned integer in {MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN} without sign prefix)",
+                win_sp.offset
+            );
+        }
+        let w = win_str.parse::<u8>().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid window length '{win_str}' for '{field_name}' at byte offset {} (expected integer in {MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN})",
+                win_sp.offset
+            )
+        })?;
+        if !(MIN_TERMINAL_WINDOW_LEN..=MAX_TERMINAL_WINDOW_LEN).contains(&w) {
+            anyhow::bail!(
+                "Terminal window length {w} out of range for '{field_name}' at byte offset {} (expected {MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN} residues)",
+                win_sp.offset
+            );
+        }
+        match self.next() {
+            Some(SpannedToken {
+                tok: Token::RParen, ..
+            }) => Ok(w),
+            Some(other) => anyhow::bail!(
+                "Expected closing ')' after '{field_name}({w}' at byte offset {}, found {:?}",
+                other.offset,
+                other.tok
+            ),
+            None => anyhow::bail!(
+                "Unclosed '(' for '{field_name}({w}' starting at byte offset {lp_off}"
+            ),
+        }
+    }
+
     pub(super) fn parse_terminal_biophysics_predicate(
         &mut self,
         field_name: &str,
@@ -1461,44 +1522,7 @@ impl<'a> Parser<'a> {
         {
             let lp_off = *lp_off;
             self.next();
-            let win_sp = self.next().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Expected integer window length ({MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN}) inside '{field_name}(...)' at byte offset {lp_off}"
-                )
-            })?;
-            let Some(win_str) = token_scalar_str(&win_sp.tok) else {
-                anyhow::bail!(
-                    "Expected integer window length ({MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN}) inside '{field_name}(...)' at byte offset {}, found {:?}",
-                    win_sp.offset,
-                    win_sp.tok
-                );
-            };
-            let w = win_str.parse::<u8>().map_err(|_| {
-                anyhow::anyhow!(
-                    "Invalid window length '{win_str}' for '{field_name}' at byte offset {} (expected integer in {MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN})",
-                    win_sp.offset
-                )
-            })?;
-            if !(MIN_TERMINAL_WINDOW_LEN..=MAX_TERMINAL_WINDOW_LEN).contains(&w) {
-                anyhow::bail!(
-                    "Terminal window length {w} out of range for '{field_name}' at byte offset {} (expected {MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN} residues)",
-                    win_sp.offset
-                );
-            }
-            match self.next() {
-                Some(SpannedToken {
-                    tok: Token::RParen, ..
-                }) => {}
-                Some(other) => anyhow::bail!(
-                    "Expected closing ')' after '{field_name}({w}' at byte offset {}, found {:?}",
-                    other.offset,
-                    other.tok
-                ),
-                None => anyhow::bail!(
-                    "Unclosed '(' for '{field_name}({w}' starting at byte offset {lp_off}"
-                ),
-            }
-            w
+            self.parse_terminal_window_arg(field_name, lp_off)?
         } else {
             DEFAULT_TERMINAL_WINDOW_LEN
         };
@@ -1695,39 +1719,7 @@ impl<'a> Parser<'a> {
             return Ok(DEFAULT_TERMINAL_WINDOW_LEN);
         }
         let lp_off = self.next().map_or(0, |t| t.offset);
-        let win_sp = self.next().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Expected window length inside '{field_raw}(...)' at byte offset {lp_off}"
-            )
-        })?;
-        let (Token::Number(win_str) | Token::Ident(win_str)) = win_sp.tok else {
-            anyhow::bail!(
-                "Expected integer window length inside '{field_raw}(...)' at byte offset {}",
-                win_sp.offset
-            );
-        };
-        let w = win_str.parse::<u8>().map_err(|_| {
-            anyhow::anyhow!(
-                "Invalid window length '{win_str}' for '{field_raw}' at byte offset {}",
-                win_sp.offset
-            )
-        })?;
-        if !(MIN_TERMINAL_WINDOW_LEN..=MAX_TERMINAL_WINDOW_LEN).contains(&w) {
-            anyhow::bail!(
-                "Terminal window length {w} out of range for '{field_raw}' at byte offset {} (expected {MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN})",
-                win_sp.offset
-            );
-        }
-        if !matches!(
-            self.next(),
-            Some(SpannedToken {
-                tok: Token::RParen,
-                ..
-            })
-        ) {
-            anyhow::bail!("Expected ')' after '{field_raw}({w}' starting at byte offset {lp_off}");
-        }
-        Ok(w)
+        self.parse_terminal_window_arg(field_raw, lp_off)
     }
 
     fn parse_abs_target_value(
@@ -1814,7 +1806,16 @@ fn parse_validated_clade_selector(
 ) -> anyhow::Result<pvault_storage::taxonomy::CladeSelector> {
     let raw = extract_string_token(field_name, sp)?;
     let trimmed = raw.trim();
-    if matches!(sp.tok, Token::Number(_)) || trimmed.parse::<i64>().is_ok() {
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "Empty clade value for field '{field_name}' at byte offset {} (expected a positive NCBI TaxId >= 1 or clade scientific name)",
+            sp.offset
+        );
+    }
+    let unsigned_digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    let looks_numeric_literal =
+        !unsigned_digits.is_empty() && unsigned_digits.bytes().all(|b| b.is_ascii_digit());
+    if matches!(sp.tok, Token::Number(_)) || looks_numeric_literal {
         let tax_id = parse_tax_id(field_name, trimmed, sp.offset)?;
         if tax_id.get() == 0 {
             anyhow::bail!(
@@ -1834,21 +1835,32 @@ fn extract_string_token(field_name: &str, sp: &SpannedToken<'_>) -> anyhow::Resu
             sp.offset
         );
     }
-    let Some(s) = token_scalar_str(&sp.tok) else {
-        anyhow::bail!(
+    match &sp.tok {
+        Token::Quoted(s) => {
+            if s.is_empty() {
+                anyhow::bail!(
+                    "Empty string literal for field '{field_name}' at byte offset {}",
+                    sp.offset
+                );
+            }
+            Ok(s.as_ref().to_owned())
+        }
+        Token::Ident(s) | Token::Number(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!(
+                    "Empty string literal for field '{field_name}' at byte offset {}",
+                    sp.offset
+                );
+            }
+            Ok(trimmed.to_owned())
+        }
+        _ => anyhow::bail!(
             "Expected string or identifier value for field '{field_name}' at byte offset {}, found {:?}",
             sp.offset,
             sp.tok
-        );
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!(
-            "Empty string literal for field '{field_name}' at byte offset {}",
-            sp.offset
-        );
+        ),
     }
-    Ok(trimmed.to_owned())
 }
 
 fn classify_like_pattern(
@@ -2042,6 +2054,11 @@ fn parse_subcellular_location_str(raw: &str, offset: usize) -> anyhow::Result<Su
 }
 
 pub(super) fn parse_u32(field: &str, raw: &str, offset: usize) -> anyhow::Result<u32> {
+    if !is_strict_unsigned_digits(raw) {
+        anyhow::bail!(
+            "Invalid unsigned integer '{raw}' for field '{field}' at byte offset {offset}"
+        );
+    }
     raw.parse::<u32>().map_err(|_| {
         anyhow::anyhow!(
             "Invalid unsigned integer '{raw}' for field '{field}' at byte offset {offset}"
@@ -2050,6 +2067,11 @@ pub(super) fn parse_u32(field: &str, raw: &str, offset: usize) -> anyhow::Result
 }
 
 pub(super) fn parse_u16(field: &str, raw: &str, offset: usize) -> anyhow::Result<u16> {
+    if !is_strict_unsigned_digits(raw) {
+        anyhow::bail!(
+            "Invalid 16-bit integer '{raw}' (0..=65535) for field '{field}' at byte offset {offset}"
+        );
+    }
     raw.parse::<u16>().map_err(|_| {
         anyhow::anyhow!(
             "Invalid 16-bit integer '{raw}' (0..=65535) for field '{field}' at byte offset {offset}"
@@ -2058,6 +2080,11 @@ pub(super) fn parse_u16(field: &str, raw: &str, offset: usize) -> anyhow::Result
 }
 
 pub(super) fn parse_u8(field: &str, raw: &str, offset: usize) -> anyhow::Result<u8> {
+    if !is_strict_unsigned_digits(raw) {
+        anyhow::bail!(
+            "Invalid 8-bit integer '{raw}' (0..=255) for field '{field}' at byte offset {offset}"
+        );
+    }
     raw.parse::<u8>().map_err(|_| {
         anyhow::anyhow!(
             "Invalid 8-bit integer '{raw}' (0..=255) for field '{field}' at byte offset {offset}"
@@ -2066,6 +2093,11 @@ pub(super) fn parse_u8(field: &str, raw: &str, offset: usize) -> anyhow::Result<
 }
 
 pub(super) fn parse_pe_u8(field: &str, raw: &str, offset: usize) -> anyhow::Result<u8> {
+    if !is_strict_unsigned_digits(raw) {
+        anyhow::bail!(
+            "Invalid protein existence level '{raw}' (expected 0..=5) for field '{field}' at byte offset {offset}"
+        );
+    }
     let n = raw.parse::<u8>().map_err(|_| {
         anyhow::anyhow!(
             "Invalid protein existence level '{raw}' (expected 0..=5) for field '{field}' at byte offset {offset}"
@@ -2109,6 +2141,11 @@ pub(super) fn parse_percentage(
     raw: &str,
     offset: usize,
 ) -> anyhow::Result<Percentage> {
+    if !is_strict_unsigned_digits(raw) {
+        anyhow::bail!(
+            "Invalid integer percentage '{raw}' (expected 0..=100) for field '{field}' at byte offset {offset}"
+        );
+    }
     let n: u8 = raw.parse::<u8>().map_err(|_| {
         anyhow::anyhow!(
             "Invalid integer percentage '{raw}' (expected 0..=100) for field '{field}' at byte offset {offset}"
@@ -2195,11 +2232,29 @@ pub(super) fn parse_unit_fraction_f32(
     Ok(v)
 }
 
+pub(super) fn parse_unsigned_non_negative_f32(
+    field: &str,
+    raw: &str,
+    offset: usize,
+) -> anyhow::Result<f32> {
+    if raw.starts_with('+') {
+        anyhow::bail!(
+            "Invalid unsigned count value '{raw}' for field '{field}' at byte offset {offset} (leading '+' is not allowed)"
+        );
+    }
+    parse_non_negative_f32(field, raw, offset)
+}
+
 pub(super) fn parse_conformations_f32(
     field: &str,
     raw: &str,
     offset: usize,
 ) -> anyhow::Result<f32> {
+    if !is_strict_unsigned_digits(raw) {
+        anyhow::bail!(
+            "Invalid conformation count '{raw}' for field '{field}' at byte offset {offset} (expected non-negative integer 0..=65535 without sign prefix)"
+        );
+    }
     let n = raw.parse::<u16>().map_err(|_| {
         anyhow::anyhow!(
             "Invalid conformation count '{raw}' for field '{field}' at byte offset {offset} (expected non-negative integer 0..=65535)"
