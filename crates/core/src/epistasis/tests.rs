@@ -1237,16 +1237,17 @@ fn build_contact_gated_table_from_rows(
         top_couplings: Vec::new(),
     };
     let contacts = HoistedColumn3dContacts::from_symmetric_pairs(m, contact_pairs, 12.0);
-    HoistedClusterEpistasisTable::new(
-        centroid.to_vec(),
-        u16::try_from(n).expect("n u16"),
-        masks,
-        dms,
-        vec![false; m],
-        centroid.to_vec(),
-        report,
-    )
-    .with_effective_neff(100.0)
+    HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.to_vec(),
+        sampled_rows: u16::try_from(n).expect("n u16"),
+        effective_neff: 100.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: vec![false; m],
+        dominant_residues: centroid.to_vec(),
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    })
     .with_contacts_3d(Some(contacts))
 }
 
@@ -1833,16 +1834,17 @@ fn test_wave3a_apc_phase2_ranks_late_window_strong_pair_without_truncation() {
         active_columns: 17,
         top_couplings: Vec::new(),
     };
-    let mut table = HoistedClusterEpistasisTable::new(
-        centroid.clone(),
-        n_rows_u16,
-        masks,
-        delta_e,
-        vec![false; c_len],
-        centroid.clone(),
-        report,
-    )
-    .with_effective_neff(120.0);
+    let mut table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: n_rows_u16,
+        effective_neff: 120.0,
+        col_residue_masks: masks,
+        dms_delta_e: delta_e,
+        ultraconserved_flags: vec![false; c_len],
+        dominant_residues: centroid.clone(),
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
     let edge_count = table
         .apc_coupled_pairs()
         .expect("apc_coupled_pairs")
