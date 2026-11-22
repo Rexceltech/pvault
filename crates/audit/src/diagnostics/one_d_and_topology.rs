@@ -491,11 +491,27 @@ fn append_chain_n_degron_diagnostic(
     }
 }
 
+const MIN_BOUNDARY_CAP_SEQ_LEN: usize = 6;
+
 fn append_chain_boundary_cap_diagnostic(
     chain: &ChainViabilityDto,
     is_cropped_slice: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    if chain.seq_len < MIN_BOUNDARY_CAP_SEQ_LEN {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            None,
+            "TERMINAL_BOUNDARY_CAP_SKIPPED",
+            format!(
+                "Sequence length ({} aa) is below the {MIN_BOUNDARY_CAP_SEQ_LEN}-aa minimum window for N/C-terminal hydrophobic overhang and loop-cap auditing; terminal boundary cap check skipped.",
+                chain.seq_len
+            ),
+        ));
+        return;
+    }
     let cp = &chain.cleavage_profile;
     let cap = &chain.boundary_cap_audit;
     let (cs, ce) = span_bounds_or_zero(chain.soluble_core_crop.recommended_span);
@@ -559,10 +575,11 @@ fn append_chain_boundary_cap_diagnostic(
 pub(super) fn append_chain_signal_and_tm_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    cytoplasmic_nterm_alignment: super::CytoplasmicNTermAlignment,
     quaternary_interface_mask: &[bool],
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    append_chain_signal_diagnostics(chain, intent, out);
+    append_chain_signal_diagnostics(chain, intent, cytoplasmic_nterm_alignment, out);
     append_chain_tm_diagnostics(chain, intent, out);
     let crop = &chain.soluble_core_crop;
     if crop.crop_applied
@@ -633,6 +650,7 @@ fn resolve_signal_peptide_span(chain: &ChainViabilityDto, sp_end: ConstructPos1)
 fn append_chain_signal_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    cytoplasmic_nterm_alignment: super::CytoplasmicNTermAlignment,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     if let Some(sp_end) = chain.signal_peptide_cleavage_pos {
@@ -643,6 +661,20 @@ fn append_chain_signal_diagnostics(
         let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
         match intent {
             ConstructCompartmentIntent::Cytosolic => {
+                // INV-1B-5: suppress false-positive 1D predicted SPs on native cytoplasmic proteins
+                // (e.g., human GPX1 poly-Ala N-terminus on uncurated UniRef30) strictly when
+                // compartment hints confirm cytoplasm without secretory/membrane hints AND query
+                // residues 1..=30 align natively to the matched cytoplasmic homolog's N-terminus.
+                if chain.signal_peptide_provenance
+                    == Some(pvault_core::biophysics::SignalPeptideProvenance::Predicted)
+                    && cytoplasmic_nterm_alignment
+                        == super::CytoplasmicNTermAlignment::NativeHomologAligned
+                    && crate::linkers_orthologs::is_pure_cytoplasm_compartment_hint(
+                        &chain.compartment_hints,
+                    )
+                {
+                    return;
+                }
                 let crop = &chain.soluble_core_crop;
                 let (cs, ce) = span_bounds_or_zero(crop.recommended_span);
                 let remediation = if chain.tm_helices > 0

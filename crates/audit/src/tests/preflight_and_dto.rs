@@ -1149,6 +1149,8 @@ fn run_audit_polish_chain_diags(
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        cytoplasmic_nterm_alignment:
+            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         quaternary_interface_mask: &[],
         post_sp_cys_count: chain.cys_count,
         clade_conservation_status: status,

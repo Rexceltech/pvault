@@ -28,7 +28,9 @@ use self::diagnostics_view::{
 };
 use self::domain_cover::select_non_overlapping_domain_cover;
 use self::motifs::{MotifMergePdomInputs, partition_and_merge_chain_motifs};
-use super::diagnostics::{ChainTwoSliceDiagnostics, OrthologComplexContext};
+use super::diagnostics::{
+    ChainTwoSliceDiagnostics, CytoplasmicNTermAlignment, OrthologComplexContext,
+};
 use super::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, ConstructAuditQuery,
     ConstructColumnViolationDto, ConstructDomainSpanDto, ConstructTemplateMutationDto,
@@ -37,6 +39,8 @@ use super::dto::{
 use super::linkers_orthologs::{
     BackupOrthologCollection, BackupOrthologQueryCtx, ChainVaultAnnotations,
     DomainEvalChainContext, PreDomakPdomResult, detect_deterministic_large_n_fusion_tag,
+    is_authoritative_ig_domain_chain, is_native_cytoplasmic_nterm_aligned,
+    is_pure_cytoplasm_compartment_hint,
 };
 use super::surface_and_rescue::PrecomputedChainSpineCore;
 use pvault_core::biophysics::{
@@ -66,6 +70,7 @@ use std::borrow::Cow;
 pub(crate) enum CladeConservationStatus {
     #[default]
     NoCluster,
+    EmptyWhereFilter,
     UnalignedMismatch {
         aligned_pct_id: f32,
         aligned_cols: usize,
@@ -237,6 +242,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) epistasis_gating_mode: Option<EpistasisGatingMode>,
     pub(super) epistasis: Option<ColumnEpistasisReport>,
     pub(super) cleavage_opts: CleavageEvalOptions,
+    pub(super) cytoplasmic_nterm_alignment: CytoplasmicNTermAlignment,
 }
 
 pub(super) type HoistedEpistasisTuple = (
@@ -339,7 +345,70 @@ fn evaluate_single_template_3d_surface_and_rescue<S: VaultStorage>(
     );
 }
 
+struct ChainNeffAndBufferState {
+    homolog_count: usize,
+    neff: f32,
+    cleavage_profile: CleavageMatureProfileDto,
+    buffer_audit: IsoelectricBufferAuditDto,
+    boundary_cap_audit: TerminalBoundaryCapAuditDto,
+    cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
+    raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology,
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn evaluate_chain_neff_and_buffer_state(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        target_cid: Option<ClusterId>,
+        cleavage_opts: CleavageEvalOptions,
+        evo_crop: &EvaluatedChainEvoCrop3d,
+        bio: &mut BiophysicsSummaryDto,
+    ) -> ChainNeffAndBufferState {
+        let evo_3d = &evo_crop.evo_3d;
+        let soluble_core_crop = &evo_crop.soluble_core_crop;
+        let centroid_residues = evo_crop
+            .hoisted_tuple
+            .as_ref()
+            .map(|(_, _, h)| h.centroid_residues.as_slice());
+        let primary_clade_total_seqs = evo_3d
+            .clade_profile
+            .as_ref()
+            .map(|p| p.total_cluster_seqs as usize);
+        let (homolog_count, neff) = self.compute_chain_homolog_count_and_neff(
+            input.cluster_hits,
+            input.bundle_opt,
+            target_cid,
+            evo_3d.clade_neff,
+            primary_clade_total_seqs,
+            input.query.candidate_seqs,
+        );
+        let (cleavage_profile, buffer_audit, boundary_cap_audit, cropped_buffer_audit) =
+            evaluate_chain_mature_and_cropped_buffers(
+                input.chain.as_polypeptide_slice(),
+                input.query.intent,
+                cleavage_opts,
+                evo_3d,
+                soluble_core_crop,
+                centroid_residues,
+            );
+        bio.longest_idr = soluble_core_crop.max_idr_span_len();
+        let raw_membrane_n_term_topology =
+            pvault_core::biophysics::predict_membrane_n_term_topology(
+                &input.chain.residues,
+                &soluble_core_crop.topology_spans,
+                bio.has_signal_peptide,
+            );
+        ChainNeffAndBufferState {
+            homolog_count,
+            neff,
+            cleavage_profile,
+            buffer_audit,
+            boundary_cap_audit,
+            cropped_buffer_audit,
+            raw_membrane_n_term_topology,
+        }
+    }
+
     pub(super) fn evaluate_single_chain_audit(
         self,
         input: &SingleChainAuditInput<'_>,
@@ -442,46 +511,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cleavage_opts,
             evo_crop,
         } = state;
-        let chain = input.chain;
-        let chain_slice = chain.as_polypeptide_slice();
-        let query = input.query;
+        let buf_state = self.evaluate_chain_neff_and_buffer_state(
+            input,
+            target_cid,
+            cleavage_opts,
+            &evo_crop,
+            &mut bio,
+        );
         let EvaluatedChainEvoCrop3d {
             evo_3d,
             hoisted_tuple,
             soluble_core_crop,
             crop_abstention_reason,
         } = evo_crop;
-        let primary_clade_total_seqs = evo_3d
-            .clade_profile
-            .as_ref()
-            .map(|p| p.total_cluster_seqs as usize);
-        let (homolog_count, neff) = self.compute_chain_homolog_count_and_neff(
-            input.cluster_hits,
-            input.bundle_opt,
-            target_cid,
-            evo_3d.clade_neff,
-            primary_clade_total_seqs,
-            query.candidate_seqs,
-        );
         let centroid_residues = hoisted_tuple
             .as_ref()
             .map(|(_, _, h)| h.centroid_residues.as_slice());
-        let (cleavage_profile, buffer_audit, boundary_cap_audit, cropped_buffer_audit) =
-            evaluate_chain_mature_and_cropped_buffers(
-                chain_slice,
-                query.intent,
-                cleavage_opts,
-                &evo_3d,
-                &soluble_core_crop,
-                centroid_residues,
-            );
-        bio.longest_idr = soluble_core_crop.max_idr_span_len();
-        let raw_membrane_n_term_topology =
-            pvault_core::biophysics::predict_membrane_n_term_topology(
-                &chain.residues,
-                &soluble_core_crop.topology_spans,
-                bio.has_signal_peptide,
-            );
 
         let (domains_and_linkers, motifs) = self.evaluate_chain_domains_and_motifs(
             &ChainDomainMotifEvalInput {
@@ -489,9 +534,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 annotations: &annotations,
                 bio: &bio,
                 soluble_core_crop: &soluble_core_crop,
-                cleavage_profile: &cleavage_profile,
+                cleavage_profile: &buf_state.cleavage_profile,
                 evo_3d: &evo_3d,
-                raw_membrane_n_term_topology,
+                raw_membrane_n_term_topology: buf_state.raw_membrane_n_term_topology,
             },
             pre_domak_pdom,
             raw_cofactor_hints,
@@ -499,27 +544,40 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if domains_and_linkers.pdom_has_outer_membrane_beta_barrel && bio.tm_helices == 0 {
             push_outer_membrane_hint_if_absent(&mut annotations.compartment_hints);
         }
-        let (backup_orthologs, ortholog_ctx) =
-            self.resolve_chain_backup_orthologs_and_ctx(top_hit, chain_slice, &bio, input);
+        let (backup_orthologs, ortholog_ctx) = self.resolve_chain_backup_orthologs_and_ctx(
+            top_hit,
+            input.chain.as_polypeptide_slice(),
+            &bio,
+            input,
+            &domains_and_linkers,
+        );
+        let cytoplasmic_nterm_alignment = self.resolve_cytoplasmic_nterm_alignment(
+            input.query.intent,
+            &bio,
+            &soluble_core_crop,
+            &annotations,
+            &input.chain.residues,
+            centroid_residues,
+        );
         let (epistasis_gating_mode, epistasis) =
             hoisted_tuple.as_ref().map_or((None, None), |(g, r, _)| {
-                (Some(*g), query.include_epistasis.then(|| r.clone()))
+                (Some(*g), input.query.include_epistasis.then(|| r.clone()))
             });
         let (chain_dto, chain_diags) = assemble_and_finalize_chain_viability(
             ChainViabilityBuildParts {
                 input,
                 bio: &bio,
                 annotations,
-                neff,
-                homolog_count,
+                neff: buf_state.neff,
+                homolog_count: buf_state.homolog_count,
                 liability_motifs: motifs.liability_motifs,
                 cofactors: motifs.cofactors,
                 backup_orthologs,
                 ortholog_ctx,
-                cleavage_profile,
-                buffer_audit,
-                cropped_buffer_audit,
-                boundary_cap_audit,
+                cleavage_profile: buf_state.cleavage_profile,
+                buffer_audit: buf_state.buffer_audit,
+                cropped_buffer_audit: buf_state.cropped_buffer_audit,
+                boundary_cap_audit: buf_state.boundary_cap_audit,
                 soluble_core_crop,
                 crop_abstention_reason,
                 centroid_residues,
@@ -530,11 +588,43 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 epistasis_gating_mode,
                 epistasis,
                 cleavage_opts,
+                cytoplasmic_nterm_alignment,
             },
             &motifs.nglyc_spans,
-            raw_membrane_n_term_topology,
+            buf_state.raw_membrane_n_term_topology,
         );
         (chain_dto, chain_diags, hoisted_tuple)
+    }
+
+    fn resolve_cytoplasmic_nterm_alignment(
+        self,
+        intent: pvault_core::biophysics::ConstructCompartmentIntent,
+        bio: &BiophysicsSummaryDto,
+        soluble_core_crop: &SolubleCoreCropDto,
+        annotations: &ChainVaultAnnotations,
+        query_residues: &[Residue],
+        centroid_residues: Option<&[Residue]>,
+    ) -> CytoplasmicNTermAlignment {
+        if intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
+            || bio.signal_peptide_provenance
+                != Some(pvault_core::biophysics::SignalPeptideProvenance::Predicted)
+            || soluble_core_crop.signal_peptide_cleavage_pos.is_none()
+            || !is_pure_cytoplasm_compartment_hint(&annotations.compartment_hints)
+        {
+            return CytoplasmicNTermAlignment::UnverifiedOrExogenous;
+        }
+        let decoded_ref = annotations
+            .matched_seq_id
+            .and_then(SeqId::new)
+            .and_then(|sid| self.reader().decode_sequence(sid).ok());
+        let Some(ref_seq) = decoded_ref.as_deref().or(centroid_residues) else {
+            return CytoplasmicNTermAlignment::UnverifiedOrExogenous;
+        };
+        if is_native_cytoplasmic_nterm_aligned(query_residues, ref_seq) {
+            CytoplasmicNTermAlignment::NativeHomologAligned
+        } else {
+            CytoplasmicNTermAlignment::UnverifiedOrExogenous
+        }
     }
 
     fn evaluate_chain_domains_and_motifs(
@@ -574,7 +664,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         chain_slice: pvault_core::types::PolypeptideSlice<'_>,
         bio: &BiophysicsSummaryDto,
         input: &SingleChainAuditInput<'_>,
+        domains_and_linkers: &super::linkers_orthologs::ChainDomainsAndLinkers,
     ) -> (Vec<OrthologBackupDto>, OrthologComplexContext) {
+        if is_authoritative_ig_domain_chain(
+            domains_and_linkers.pdom_has_ig_domain,
+            &domains_and_linkers.domains,
+            &input.spine.matched_motifs,
+            &input.chain.residues,
+        ) {
+            return (Vec::new(), OrthologComplexContext::MonomerOrHomomer);
+        }
         let BackupOrthologCollection {
             orthologs,
             top_in_paired_species,

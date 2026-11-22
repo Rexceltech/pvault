@@ -21,7 +21,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     if let Some(ref surf) = chain.surface_audit {
-        append_chain_3d_surface_diagnostics(chain, surf, intent, out);
+        append_chain_3d_surface_diagnostics(chain, surf, intent, post_sp_cys_count, out);
         return;
     }
     out.push(ConstructDiagnosticItemDto::for_chain(
@@ -212,10 +212,61 @@ fn append_multidomain_composite_projection_info(
     ));
 }
 
+fn append_unmodeled_odd_cys_secreted_diagnostic(
+    chain: &ChainViabilityDto,
+    surf: &ChainSurfaceAuditDto,
+    intent: ConstructCompartmentIntent,
+    post_sp_cys_count: u16,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) -> bool {
+    if intent != ConstructCompartmentIntent::Secreted {
+        return false;
+    }
+    let total_ss = usize::from(surf.disulfide_pairs_total_count).max(surf.disulfide_pairs.len());
+    let total_exp_free =
+        usize::from(surf.exposed_free_cysteines_total_count).max(surf.exposed_free_cysteines.len());
+    let interchain_ss_cys = usize::from(surf.interchain_disulfide_cysteines_count);
+    let metal_cys = usize::from(surf.metal_coordinated_cysteines_count);
+    let buried_free = usize::from(surf.buried_free_cysteines_count);
+    // Exact handshake-lemma covalent cysteine parity conservation (`INV-1B-5`):
+    // bonded/metal-coordinated cysteines are unavailable for intramolecular disulfide pairing,
+    // while modeled free cysteines and unmodeled cysteines share the remaining pairing pool.
+    let bonded_3d_cys = total_ss
+        .saturating_mul(2)
+        .saturating_add(interchain_ss_cys)
+        .saturating_add(metal_cys);
+    let accounted_3d_cys = bonded_3d_cys
+        .saturating_add(total_exp_free)
+        .saturating_add(buried_free);
+    let post_sp_total = usize::from(post_sp_cys_count);
+    let unmodeled_cys = post_sp_total.saturating_sub(accounted_3d_cys);
+    let unpaired_or_unmodeled_cys = post_sp_total.saturating_sub(bonded_3d_cys);
+    if unmodeled_cys == 0 || unmodeled_cys % 2 == 0 || unpaired_or_unmodeled_cys % 2 == 0 {
+        return false;
+    }
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            None,
+            "ODD_CYSTEINE_COUNT_SECRETED",
+            format!(
+                "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled region(s)) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
+            ),
+        )
+        .with_remediation(
+            "Identify and mutate the unpaired free cysteine to Ser/Ala to prevent intermolecular dimerization.",
+        ),
+    );
+    true
+}
+
 fn append_chain_3d_cys_and_disulfide_diagnostics(
     chain: &ChainViabilityDto,
     surf: &ChainSurfaceAuditDto,
     intent: ConstructCompartmentIntent,
+    post_sp_cys_count: u16,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) -> bool {
     let cys_diag = !surf.exposed_free_cysteines.is_empty()
@@ -277,8 +328,10 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
     if disulfide_cytosolic_warn {
         append_disulfide_in_cytosolic_diagnostic(chain, surf, total_ss, interchain_ss_cys, out);
     }
+    let unmodeled_odd_cys_warn =
+        append_unmodeled_odd_cys_secreted_diagnostic(chain, surf, intent, post_sp_cys_count, out);
     append_multidomain_composite_projection_info(chain, surf, out);
-    cys_diag || disulfide_cytosolic_warn
+    cys_diag || disulfide_cytosolic_warn || unmodeled_odd_cys_warn
 }
 
 /// Exempts soft $d^{10}$ `Zn`/`Cd`/`Cu` and mononuclear `Fe`-thiolate cages from oxidizing
@@ -319,10 +372,11 @@ fn append_chain_3d_surface_diagnostics(
     chain: &ChainViabilityDto,
     surf: &ChainSurfaceAuditDto,
     intent: ConstructCompartmentIntent,
+    post_sp_cys_count: u16,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let any_cys_or_ss_diag =
-        append_chain_3d_cys_and_disulfide_diagnostics(chain, surf, intent, out);
+        append_chain_3d_cys_and_disulfide_diagnostics(chain, surf, intent, post_sp_cys_count, out);
     if !any_cys_or_ss_diag {
         let metal_note = if surf.metal_coordinated_cysteines_count > 0 {
             format!(
@@ -476,6 +530,13 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         out,
     );
     append_serp_rescue_skipped_diagnostic(chain, ctx.include_rescue, ctx.serp_abstention, out);
+    append_rescue_none_needed_diagnostic(
+        chain,
+        ctx.include_rescue,
+        ctx.pross_abstention,
+        ctx.serp_abstention,
+        out,
+    );
     append_backup_ortholog_diagnostic(chain, ctx.ortholog_ctx, out);
 }
 
@@ -534,6 +595,21 @@ fn append_clade_conservation_status_diagnostic(
                     "Matched cluster is a singleton or shallow clade ({homolog_count} homolog(s), Neff = {neff:.1} <= 1.5); clade column conservation check skipped (retry against a deeper vault such as 'uniref30_2601')."
                 ),
             ));
+        }
+        CladeConservationStatus::EmptyWhereFilter => {
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Warning,
+                    cat,
+                    None,
+                    "WHERE_FILTER_EMPTY",
+                    "Supplied WHERE / candidate_seqs filter matched 0 sequences in the active vault; homology search, clade conservation, and epistasis checks were evaluated against an empty candidate set (Neff = 1.0).".to_owned(),
+                )
+                .with_remediation(
+                    "Broaden or remove the WHERE filter predicate so homologous sequences are included in clade conservation and epistasis evaluation.",
+                ),
+            );
         }
         CladeConservationStatus::NoCluster => {
             out.push(ConstructDiagnosticItemDto::for_chain(
@@ -671,11 +747,48 @@ fn append_serp_rescue_skipped_diagnostic(
     ));
 }
 
+fn append_rescue_none_needed_diagnostic(
+    chain: &ChainViabilityDto,
+    include_rescue: bool,
+    pross_abstention: Option<crate::surface_and_rescue::ProssRescueAbstention>,
+    serp_abstention: Option<crate::surface_and_rescue::SerpRescueAbstention>,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    if !include_rescue
+        || chain.surface_audit.is_none()
+        || pross_abstention.is_some()
+        || serp_abstention.is_some()
+    {
+        return;
+    }
+    let is_empty_rescue = chain
+        .construct_rescue
+        .as_ref()
+        .is_some_and(|r| r.pross_rescue_mutations.is_empty() && r.serp_patches.is_empty());
+    if !is_empty_rescue {
+        return;
+    }
+    out.push(make_chain_pass_diagnostic(
+        chain,
+        ConstructDiagnosticCategory::EvolutionaryEpistasis,
+        None,
+        "PROSS_SERP_RESCUE_NONE_NEEDED",
+        "3D PROSS surface solubilization and SERp crystallization-entropy screening completed with 0 qualifying mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks).".to_owned(),
+    ));
+}
+
 fn append_backup_ortholog_diagnostic(
     chain: &ChainViabilityDto,
     ortholog_ctx: OrthologComplexContext,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    if chain
+        .domains
+        .iter()
+        .any(|d| crate::linkers_orthologs::is_ig_pfam_family_name(&d.label))
+    {
+        return;
+    }
     let Some(top_orth) = chain.backup_orthologs.first() else {
         return;
     };

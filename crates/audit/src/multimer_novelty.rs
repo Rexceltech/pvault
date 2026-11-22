@@ -42,6 +42,30 @@ const MAX_P1D_FALLBACK_HITS_PER_CLASS: usize = 24;
 const MAX_P1D_FALLBACK_STEMS_PER_HIT: usize = 128;
 const MAX_P1D_FALLBACK_STEMS_PER_CLASS: usize = 512;
 
+/// Same-fold TM-score floor (`Xu & Zhang, 2010, Bioinformatics 26:889-895`) and minimum alignment
+/// length for promoting a monomer experimental PDB hit to `HomologComplexKnown` (`INV-1B-4`).
+const MONOMER_NOVELTY_MIN_TM_SCORE: f32 = 0.50;
+const MONOMER_NOVELTY_MIN_ALIGNED_LEN: u32 = 30;
+/// High-identity twilight-zone short-alignment branch (`Rost, 1999, Protein Eng. 12:85-94`)
+/// preserving knottins, defensins, and insulin chains (`INV-1B-4`).
+const MONOMER_NOVELTY_SHORT_MIN_ALIGNED_LEN: u32 = 20;
+const MONOMER_NOVELTY_SHORT_MIN_PCT_ID: u8 = 50;
+
+/// Returns `true` iff a monomer experimental PDB hit meets either the `AlreadySolved` identity/coverage
+/// bar (`pct_id >= 85 && cov >= 80`), the `Xu & Zhang (2010)` same-fold structural threshold
+/// (`tm_score >= 0.50 && aln_len >= 30`), or the `Rost (1999)` high-identity short-alignment
+/// threshold (`aln_len >= 20 && pct_id >= 50`).
+#[inline]
+pub(crate) fn passes_monomer_pdb_novelty_floor(hit: &P3dStructuralSearchHitDto) -> bool {
+    let already_solved = hit.pct_id_1d >= 85 && hit.cov_query >= 80;
+    let same_fold_tm = hit.tm_score.is_finite()
+        && hit.tm_score >= MONOMER_NOVELTY_MIN_TM_SCORE
+        && hit.aln_len >= MONOMER_NOVELTY_MIN_ALIGNED_LEN;
+    let high_id_short = hit.aln_len >= MONOMER_NOVELTY_SHORT_MIN_ALIGNED_LEN
+        && hit.pct_id_1d >= MONOMER_NOVELTY_SHORT_MIN_PCT_ID;
+    already_solved || same_fold_tm || high_id_short
+}
+
 pub(super) struct PdbNoveltyEvaluation {
     pub(super) novelty_status: ConstructNoveltyStatus,
     pub(super) novelty_note: String,
@@ -848,6 +872,30 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 monomer_assembly_diagnostics: Vec::new(),
             };
         }
+        let all_short_peptide = valid_indices.iter().all(|&idx| {
+            chain_modes.get(idx).copied()
+                == Some(super::chain_eval::ChainAuditExecutionMode::ShortPeptide1dOnly)
+        });
+        if all_short_peptide {
+            let note = format!(
+                "All {} protein chain(s) are shorter than the {}-aa syncmer seed threshold on a large unfiltered vault; experimental PDB structural novelty search skipped.",
+                valid_indices.len(),
+                pvault_core::search::SYNCMER_BYPASS_QUERY_LEN,
+            );
+            return PdbNoveltyEvaluation {
+                novelty_status: ConstructNoveltyStatus::None,
+                novelty_note: note.clone(),
+                shared_pdb_assemblies: Vec::new(),
+                resolved_assembly_chains: BTreeMap::new(),
+                paralog_competition_diagnostics: Vec::new(),
+                monomer_assembly_diagnostics: vec![ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Skipped,
+                    ConstructDiagnosticCategory::StructuralNovelty,
+                    "PDB_NOVELTY_SKIPPED",
+                    note,
+                )],
+            };
+        }
         if valid_indices.len() == parsed_chains.len() {
             return Self::evaluate_stage5_pdb_novelty(parsed_chains, per_chain_hits, p3d_opt);
         }
@@ -985,6 +1033,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut assemblies = Vec::new();
         let mut top_hit_cid: Option<P3dChainId> = None;
         for hit in hits {
+            if !passes_monomer_pdb_novelty_floor(hit) {
+                continue;
+            }
             let (stem, pdb_chain) =
                 split_colabfold_template_and_chain(hit_raw_accession_source(hit), hit.chain_id);
             let norm_stem =

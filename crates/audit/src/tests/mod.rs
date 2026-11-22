@@ -9,6 +9,7 @@ mod multidomain_and_cropping;
 mod ortholog_ranking_and_polish;
 mod pr3_retirement_and_cofactors;
 mod preflight_and_dto;
+mod wave1b_pdom_novelty_and_hygiene;
 mod wave_c1_quaternary_and_compartments;
 mod wave_d1_remediation;
 mod wave_d2_biophysics;

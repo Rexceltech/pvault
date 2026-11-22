@@ -481,6 +481,8 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        cytoplasmic_nterm_alignment:
+            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         quaternary_interface_mask: &[],
         post_sp_cys_count: 6,
         clade_conservation_status: super::super::chain_eval::CladeConservationStatus::NoCluster,

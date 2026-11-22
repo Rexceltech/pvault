@@ -933,6 +933,8 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
             is_cropped_slice: false,
             raw_membrane_n_term_topology:
                 pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
+            cytoplasmic_nterm_alignment:
+                crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
             selenocysteine_positions: &[],
         })
     };

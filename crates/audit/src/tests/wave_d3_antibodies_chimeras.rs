@@ -48,6 +48,8 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_memo_guar
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        cytoplasmic_nterm_alignment:
+            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         quaternary_interface_mask: &[],
         post_sp_cys_count: chain.cys_count,
         clade_conservation_status: crate::chain_eval::CladeConservationStatus::NoCluster,

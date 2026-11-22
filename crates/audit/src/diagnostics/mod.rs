@@ -31,6 +31,22 @@ use surface_and_evolution::{
     append_chain_surface_and_cys_diagnostics,
 };
 
+/// Closed 1-byte niche verification state for the GPX1 predicted-SP cytosolic guard (`INV-1B-5`).
+///
+/// Defaults to [`Self::UnverifiedOrExogenous`] (fail-closed) so `SIGNAL_PEPTIDE_IN_CYTOSOLIC` is
+/// never suppressed unless native N-terminal (`1..=30`) alignment to a matched cytoplasmic homolog
+/// is explicitly verified.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CytoplasmicNTermAlignment {
+    #[default]
+    UnverifiedOrExogenous = 0,
+    NativeHomologAligned = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<CytoplasmicNTermAlignment>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CytoplasmicNTermAlignment>>() == 1);
+
 pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) chain: &'a ChainViabilityDto,
     pub(super) execution_mode: ChainAuditExecutionMode,
@@ -42,6 +58,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) nglyc_spans: &'a [ConstructSpan1],
     pub(super) selenocysteine_positions: &'a [ConstructPos1],
     pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
+    pub(super) cytoplasmic_nterm_alignment: CytoplasmicNTermAlignment,
     pub(super) quaternary_interface_mask: &'a [bool],
     pub(super) post_sp_cys_count: u16,
     pub(super) clade_conservation_status: CladeConservationStatus,
@@ -71,6 +88,7 @@ pub(super) fn build_single_chain_diagnostics(
     append_chain_signal_and_tm_diagnostics(
         input.chain,
         input.intent,
+        input.cytoplasmic_nterm_alignment,
         input.quaternary_interface_mask,
         &mut out,
     );

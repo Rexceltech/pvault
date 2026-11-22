@@ -128,6 +128,8 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         nglyc_spans,
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+        cytoplasmic_nterm_alignment:
+            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         quaternary_interface_mask,
         post_sp_cys_count: chain.cys_count,
         clade_conservation_status,

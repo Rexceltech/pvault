@@ -6,8 +6,8 @@ use super::{
     CladeConservationStatus, PrecomputedChainSpine,
 };
 use crate::diagnostics::{
-    ChainDiagnosticsInput, ChainTwoSliceDiagnostics, OrthologComplexContext,
-    build_single_chain_diagnostics,
+    ChainDiagnosticsInput, ChainTwoSliceDiagnostics, CytoplasmicNTermAlignment,
+    OrthologComplexContext, build_single_chain_diagnostics,
 };
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
@@ -52,6 +52,7 @@ struct ChainEvoFinalizeMeta<'a> {
     raw_tail_exposed_free_cysteines: &'a [pvault_3d::ExposedFreeCysDto],
     raw_tail_buried_free_cysteines_count: u16,
     liability_motifs: &'a [StructuredLiabilityMotif],
+    cytoplasmic_nterm_alignment: CytoplasmicNTermAlignment,
 }
 
 /// Computes the Hebditch et al. (2017) `Protein-Sol` cytosolic *E. coli* solubility score
@@ -178,6 +179,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             raw_tail_exposed_free_cysteines: &evo_3d.raw_tail_exposed_free_cysteines,
             raw_tail_buried_free_cysteines_count: evo_3d.raw_tail_buried_free_cysteines_count,
             liability_motifs: &liability_motifs_structured,
+            cytoplasmic_nterm_alignment: parts.cytoplasmic_nterm_alignment,
         },
         (nglyc_spans, input.spine, raw_membrane_n_term_topology),
     );
@@ -533,6 +535,14 @@ fn build_mature_raw_chain_diagnostics(
     )
     .unwrap_or(u16::MAX);
     let selenocysteine_positions = collect_selenocysteine_positions(raw_residues, 0);
+    let clade_conservation_status = if query
+        .candidate_seqs
+        .is_some_and(roaring::RoaringBitmap::is_empty)
+    {
+        CladeConservationStatus::EmptyWhereFilter
+    } else {
+        evo_meta.clade_conservation_status
+    };
 
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: chain_dto,
@@ -545,9 +555,10 @@ fn build_mature_raw_chain_diagnostics(
         nglyc_spans,
         selenocysteine_positions: &selenocysteine_positions,
         raw_membrane_n_term_topology,
+        cytoplasmic_nterm_alignment: evo_meta.cytoplasmic_nterm_alignment,
         quaternary_interface_mask,
         post_sp_cys_count,
-        clade_conservation_status: evo_meta.clade_conservation_status,
+        clade_conservation_status,
         pross_abstention: evo_meta.pross_abstention,
         serp_abstention: evo_meta.serp_abstention,
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
@@ -641,6 +652,14 @@ fn build_cropped_core_chain_diagnostics(
     );
     let post_sp_cys = count_cropped_post_sp_cysteines(raw_residues, &cropped_view);
     let cropped_sec_positions = collect_selenocysteine_positions(cropped_slice, crop_offset);
+    let clade_conservation_status = if query
+        .candidate_seqs
+        .is_some_and(roaring::RoaringBitmap::is_empty)
+    {
+        CladeConservationStatus::EmptyWhereFilter
+    } else {
+        evo_meta.clade_conservation_status
+    };
 
     Some(build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &cropped_view,
@@ -653,9 +672,10 @@ fn build_cropped_core_chain_diagnostics(
         nglyc_spans: &cropped_nglyc,
         selenocysteine_positions: &cropped_sec_positions,
         raw_membrane_n_term_topology,
+        cytoplasmic_nterm_alignment: evo_meta.cytoplasmic_nterm_alignment,
         quaternary_interface_mask: &[],
         post_sp_cys_count: post_sp_cys,
-        clade_conservation_status: evo_meta.clade_conservation_status,
+        clade_conservation_status,
         pross_abstention: evo_meta.pross_abstention,
         serp_abstention: evo_meta.serp_abstention,
         fitness_abstained_pct_id: evo_meta.fitness_abstained_pct_id,
