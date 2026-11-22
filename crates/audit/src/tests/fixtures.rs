@@ -127,6 +127,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
 ) -> Vec<ConstructDiagnosticItemDto> {
     let clade_outcome = if chain.homolog_count >= 2 && chain.neff > 1.5 {
         crate::chain_eval::CladeEvalOutcome::Evaluated {
+            cluster_homologs: chain.homolog_count,
             aligned_homologs: chain.homolog_count,
             aligned_neff: chain.neff,
             violations: chain.violations.clone(),

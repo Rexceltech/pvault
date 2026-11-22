@@ -81,6 +81,7 @@ pub(crate) enum CladeEvalOutcome {
         aligned_neff: f32,
     },
     Evaluated {
+        cluster_homologs: usize,
         aligned_homologs: usize,
         aligned_neff: f32,
         violations: Vec<ConstructColumnViolationDto>,
@@ -149,6 +150,7 @@ impl CladeEvalOutcome {
                 fitness
             };
             Self::Evaluated {
+                cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
                 aligned_homologs: stats.aligned_homologs,
                 aligned_neff: stats.aligned_neff,
                 violations,
@@ -157,15 +159,21 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Reconciles `ShallowClade.cluster_homologs` against the chain's vault-wide `homolog_count`
-    /// computed across matched clusters so `CLADE_CONSERVATION_SKIPPED` never contradicts
-    /// `ChainViabilityDto.homolog_count`.
+    /// Reconciles `cluster_homologs` against the chain's vault-wide `homolog_count`
+    /// computed across matched clusters so `CLADE_CONSERVATION_SKIPPED` (including after a
+    /// `CroppedCore` downgrade from low-diversity `Evaluated` to `ShallowClade`) never
+    /// contradicts `ChainViabilityDto.homolog_count`.
     pub(crate) fn reconcile_vault_homolog_count(&mut self, vault_homolog_count: usize) {
-        if let Self::ShallowClade {
-            cluster_homologs, ..
-        } = self
-        {
-            *cluster_homologs = (*cluster_homologs).max(vault_homolog_count);
+        match self {
+            Self::ShallowClade {
+                cluster_homologs, ..
+            }
+            | Self::Evaluated {
+                cluster_homologs, ..
+            } => {
+                *cluster_homologs = (*cluster_homologs).max(vault_homolog_count);
+            }
+            Self::NoCluster | Self::EmptyWhereFilter | Self::UnalignedMismatch { .. } => {}
         }
     }
 
@@ -200,6 +208,7 @@ impl CladeEvalOutcome {
         let ce = span.end_1based();
         match self {
             Self::Evaluated {
+                cluster_homologs,
                 aligned_homologs,
                 aligned_neff,
                 violations,
@@ -217,7 +226,7 @@ impl CladeEvalOutcome {
                     && cropped_violations.is_empty()
                 {
                     Self::ShallowClade {
-                        cluster_homologs: *aligned_homologs,
+                        cluster_homologs: (*cluster_homologs).max(*aligned_homologs),
                         aligned_homologs: *aligned_homologs,
                         aligned_neff: if aligned_neff.is_finite() {
                             *aligned_neff
@@ -227,6 +236,7 @@ impl CladeEvalOutcome {
                     }
                 } else {
                     Self::Evaluated {
+                        cluster_homologs: *cluster_homologs,
                         aligned_homologs: *aligned_homologs,
                         aligned_neff: *aligned_neff,
                         violations: cropped_violations,
@@ -470,15 +480,15 @@ impl LinkerEvalOutcome {
             many => {
                 let mut spans: Vec<ConstructSpan1> = many.iter().map(|d| d.span).collect();
                 spans.sort_unstable_by_key(|s| (s.start_1based(), s.end_1based()));
-                let max_gap_aa = spans
-                    .windows(2)
-                    .map(|pair| {
-                        pair[1]
-                            .start_1based()
-                            .saturating_sub(pair[0].end_1based().saturating_add(1))
-                    })
-                    .max()
-                    .unwrap_or(0);
+                let mut running_max_end = spans[0].end_1based();
+                let mut max_gap_aa = 0u16;
+                for span in &spans[1..] {
+                    let gap = span
+                        .start_1based()
+                        .saturating_sub(running_max_end.saturating_add(1));
+                    max_gap_aa = max_gap_aa.max(gap);
+                    running_max_end = running_max_end.max(span.end_1based());
+                }
                 if max_gap_aa >= Self::MIN_INTER_DOMAIN_GAP_AA {
                     Self::FilteredOut {
                         domain_count: many.len(),

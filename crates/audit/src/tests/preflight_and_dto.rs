@@ -1310,6 +1310,7 @@ fn audit_polish_6_pross_single_source_abstention() {
         &ch_rounded,
         true,
         &CladeEvalOutcome::Evaluated {
+            cluster_homologs: 16,
             aligned_homologs: 16,
             aligned_neff: 4.96,
             violations: Vec::new(),

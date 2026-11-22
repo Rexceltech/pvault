@@ -364,10 +364,26 @@ fn wave0_outcomes_clade_unaligned_mismatch_never_carries_violations() {
             .iter()
             .any(|d| d.code == "CLADE_CONSERVATION_SKIPPED")
     );
+}
 
+#[test]
+fn wave0_outcomes_cropped_low_diversity_preserves_reconciled_cluster_homologs() {
+    let fake_violation = ConstructColumnViolationDto {
+        centroid_col: CentroidCol0::new(11).expect("11"),
+        centroid_col_1based: CentroidCol1::new(12).expect("12"),
+        query_pos_1based: Some(cpos(12)),
+        conserved_residue: "H".to_owned(),
+        actual_residue: Some("A".to_owned()),
+        defect_kind: ConstructDefectKind::Substituted,
+        shannon_entropy_bits: 0.05,
+        clade_occupancy: 0.99,
+        in_cofactor_contact: true,
+        severity_tier: ViolationSeverityTier::UltraconservedError,
+    };
     // Multi-sequence identical-clade (aligned_homologs >= 2, neff <= 1.5): preserves violations
-    // while forcing fitness abstention, and downgrades to ShallowClade if cropped to 0 violations.
-    let low_div_viol = CladeEvalOutcome::from_alignment(
+    // while forcing fitness abstention, reconciles vault homolog count on Evaluated, and carries
+    // that reconciled cluster_homologs across the CroppedCore downgrade to ShallowClade.
+    let mut low_div_viol = CladeEvalOutcome::from_alignment(
         CladeAlignmentStats {
             aligned_cols: 40,
             aligned_pct_id: 97.5,
@@ -375,12 +391,15 @@ fn wave0_outcomes_clade_unaligned_mismatch_never_carries_violations() {
             aligned_homologs: 3,
             aligned_neff: 1.0,
         },
-        vec![ch.violations[0].clone()],
+        vec![fake_violation],
         FitnessEvalOutcome::NotApplicable,
     );
+    low_div_viol.reconcile_vault_homolog_count(23);
     assert!(matches!(
         low_div_viol,
         CladeEvalOutcome::Evaluated {
+            cluster_homologs: 23,
+            aligned_homologs: 3,
             fitness: FitnessEvalOutcome::AbstainedShallowClade { .. },
             ..
         }
@@ -389,6 +408,7 @@ fn wave0_outcomes_clade_unaligned_mismatch_never_carries_violations() {
     assert!(matches!(
         low_div_viol.for_cropped_span(cspan(20, 40)),
         CladeEvalOutcome::ShallowClade {
+            cluster_homologs: 23,
             aligned_homologs: 3,
             ..
         }
@@ -448,6 +468,7 @@ fn wave0_outcomes_shallow_homolog_reconciliation_and_low_coverage_fitness() {
 
     // 2. FitnessEvalOutcome::AbstainedLowCoverage renders cleanly.
     let low_cov = CladeEvalOutcome::Evaluated {
+        cluster_homologs: 40,
         aligned_homologs: 40,
         aligned_neff: 25.0,
         violations: Vec::new(),
@@ -513,6 +534,28 @@ fn wave0_outcomes_linker_filtered_out_and_rescue_nonempty_invariants() {
     assert!(matches!(
         LinkerEvalOutcome::from_domains_and_linkers(&domains_adj, Vec::new()),
         LinkerEvalOutcome::AdjacentOrOverlapping { domain_count: 2 }
+    ));
+    // Nested/encompassing overlapping domains [1..=200, 10..=50, 80..=150] have 0 true union gap.
+    let domains_nested = vec![
+        ConstructDomainSpanDto {
+            span: cspan(80, 150),
+            source: ConstructDomainSource::PfamPdom,
+            label: "InnerB".to_owned(),
+        },
+        ConstructDomainSpanDto {
+            span: cspan(1, 200),
+            source: ConstructDomainSource::PfamPdom,
+            label: "Outer".to_owned(),
+        },
+        ConstructDomainSpanDto {
+            span: cspan(10, 50),
+            source: ConstructDomainSource::PfamPdom,
+            label: "InnerA".to_owned(),
+        },
+    ];
+    assert!(matches!(
+        LinkerEvalOutcome::from_domains_and_linkers(&domains_nested, Vec::new()),
+        LinkerEvalOutcome::AdjacentOrOverlapping { domain_count: 3 }
     ));
 
     let pross_empty: RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention> =
