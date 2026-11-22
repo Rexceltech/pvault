@@ -2537,4 +2537,29 @@ fn test_dsl_spot_fixes_non_negative_biophysical_fields_reject_negative_and_plus(
             "expected `{expected_substr}` in error for `{bad}`, got: {err}"
         );
     }
+
+    // Verify signed-zero canonicalization in public `FloatDomainSpec::intersect_{lo,hi}`
+    let pos_lo = crate::dsl::ast::FloatDomainSpec::Positive
+        .intersect_lo(crate::dsl::ast::RangeBound::included(-0.0));
+    assert_eq!(pos_lo, crate::dsl::ast::RangeBound::excluded(0.0));
+    assert_eq!(pos_lo.value.to_bits(), 0.0_f32.to_bits());
+
+    for dom in [
+        crate::dsl::ast::FloatDomainSpec::NonNegative,
+        crate::dsl::ast::FloatDomainSpec::UnitFraction,
+        crate::dsl::ast::FloatDomainSpec::Percentage,
+    ] {
+        let lo = dom.intersect_lo(crate::dsl::ast::RangeBound::included(-0.0));
+        assert_eq!(lo, crate::dsl::ast::RangeBound::included(0.0));
+        assert_eq!(lo.value.to_bits(), 0.0_f32.to_bits());
+        let lo_ex = dom.intersect_lo(crate::dsl::ast::RangeBound::excluded(-0.0));
+        assert_eq!(lo_ex, crate::dsl::ast::RangeBound::excluded(0.0));
+        assert_eq!(lo_ex.value.to_bits(), 0.0_f32.to_bits());
+    }
+    let hi_neg0 = crate::dsl::ast::FloatDomainSpec::UnitFraction
+        .intersect_hi(crate::dsl::ast::RangeBound::included(-0.0));
+    assert_eq!(hi_neg0, crate::dsl::ast::RangeBound::included(-0.0));
+    let hi_over = crate::dsl::ast::FloatDomainSpec::UnitFraction
+        .intersect_hi(crate::dsl::ast::RangeBound::included(2.0));
+    assert_eq!(hi_over, crate::dsl::ast::RangeBound::included(1.0));
 }

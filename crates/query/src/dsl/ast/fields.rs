@@ -195,9 +195,10 @@ impl FloatDomainSpec {
         let Some(dlo) = self.lower_bound() else {
             return bound;
         };
-        if bound.value < dlo.value {
+        let val = if bound.value == 0.0 { 0.0 } else { bound.value };
+        if val < dlo.value {
             dlo
-        } else if bound.value.total_cmp(&dlo.value).is_eq() {
+        } else if val.total_cmp(&dlo.value).is_eq() {
             let kind = if bound.kind == BoundKind::Excluded || dlo.kind == BoundKind::Excluded {
                 BoundKind::Excluded
             } else {
@@ -219,9 +220,10 @@ impl FloatDomainSpec {
         let Some(dhi) = self.upper_bound() else {
             return bound;
         };
-        if bound.value > dhi.value {
+        let val = if bound.value == 0.0 { 0.0 } else { bound.value };
+        if val > dhi.value {
             dhi
-        } else if bound.value.total_cmp(&dhi.value).is_eq() {
+        } else if val.total_cmp(&dhi.value).is_eq() {
             let kind = if bound.kind == BoundKind::Excluded || dhi.kind == BoundKind::Excluded {
                 BoundKind::Excluded
             } else {
