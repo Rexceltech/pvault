@@ -601,3 +601,89 @@ fn wave2a_nucleotide_like_short_circuit_has_clean_defaults_and_zero_nul_bytes() 
         "Short-circuit report must not emit misleading empty-sequence prose"
     );
 }
+
+#[test]
+fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // 40-aa and 35-aa miniprotein cargos whose C-junction TEV ends strictly inside the 64-aa
+    // N-terminal cassette scan window (`TERMINAL_CASSETTE_SCAN_WINDOW == 64`).
+    let cargo_40 = &CANONICAL_T4L[..40];
+    let cargo_35 = &CANONICAL_T4L[..35];
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID MiniCargo\nMINI_01 {cargo_40}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID MBP_Trap\nMBP_TRAP {CANONICAL_MBP}\n//\n"
+    );
+    let svc = build_service_with_stockholm_and_p3d(tmp.path(), &sto, Vec::new());
+
+    // 1. Target(40 aa)-TEV-MBP (TEV ends at pos 47 <= 64)
+    let short_plain = format!("{cargo_40}ENLYFQG{CANONICAL_MBP}");
+    let rep1 = svc
+        .audit_construct(&ConstructAuditQuery::new(&short_plain))
+        .expect("audit Target(40)-TEV-MBP");
+    let ch1 = &rep1.chains[0];
+    let cp1 = &ch1.cleavage_profile;
+    assert_eq!(ch1.matched_accession.as_deref(), Some("MINI_01"));
+    assert!(
+        cp1.detected_tags.iter().any(|t| t == "C-term MBP"),
+        "Target(40)-TEV-MBP must report C-term MBP: {:?}",
+        cp1.detected_tags
+    );
+    assert_eq!(cp1.cleavage_pos, None);
+    assert_eq!(cp1.c_cleavage_pos.map(ConstructPos1::get), Some(46));
+    assert_eq!(cp1.protease_site.as_deref(), Some("C-term TEV (ENLYFQ↓X)"));
+    assert_eq!(
+        cp1.mature_span.map(|s| (s.start_1based(), s.end_1based())),
+        Some((1, 46))
+    );
+    assert_eq!(
+        cp1.target_core_span
+            .map(|s| (s.start_1based(), s.end_1based())),
+        Some((1, 40))
+    );
+    assert!(cp1.mature_mw_da < 10_000.0 && cp1.expressed_mw_da > 45_000.0);
+    assert_eq!(ch1.buffer_audit.active_pi, cp1.mature_pi);
+
+    // 2. His6(10)-Target(35 aa)-TEV-MBP (TEV ends at pos 52 <= 64)
+    let short_his = format!("MGSSHHHHHH{cargo_35}ENLYFQG{CANONICAL_MBP}");
+    let rep2 = svc
+        .audit_construct(&ConstructAuditQuery::new(&short_his))
+        .expect("audit His6-Target(35)-TEV-MBP");
+    let ch2 = &rep2.chains[0];
+    let cp2 = &ch2.cleavage_profile;
+    assert!(
+        cp2.detected_tags.iter().any(|t| t == "N-term His-tag")
+            && cp2.detected_tags.iter().any(|t| t == "C-term MBP"),
+        "His6-Target(35)-TEV-MBP must retain both N-term His-tag and C-term MBP: {:?}",
+        cp2.detected_tags
+    );
+    assert_eq!(cp2.cleavage_pos, None);
+    assert_eq!(cp2.c_cleavage_pos.map(ConstructPos1::get), Some(51));
+    assert_eq!(cp2.protease_site.as_deref(), Some("C-term TEV (ENLYFQ↓X)"));
+    assert_eq!(
+        cp2.mature_span.map(|s| (s.start_1based(), s.end_1based())),
+        Some((1, 51))
+    );
+    assert!(cp2.mature_mw_da < 10_000.0);
+    assert_eq!(ch2.buffer_audit.active_pi, cp2.mature_pi);
+
+    // 3. His6-3C-Target(35 aa)-TEV-MBP (genuine upstream HRV-3C + C-junction TEV both <= 64!)
+    let short_dual = format!("MGSSHHHHHHLEVLFQGP{cargo_35}ENLYFQG{CANONICAL_MBP}");
+    let rep3 = svc
+        .audit_construct(&ConstructAuditQuery::new(&short_dual))
+        .expect("audit His6-3C-Target(35)-TEV-MBP");
+    let ch3 = &rep3.chains[0];
+    let cp3 = &ch3.cleavage_profile;
+    assert_eq!(cp3.cleavage_pos.map(ConstructPos1::get), Some(16));
+    assert_eq!(cp3.c_cleavage_pos.map(ConstructPos1::get), Some(59));
+    assert_eq!(
+        cp3.protease_site.as_deref(),
+        Some("HRV-3C (LEVLFQ↓GP) + C-term TEV (ENLYFQ↓X)")
+    );
+    assert!(cp3.detected_tags.iter().any(|t| t == "C-term MBP"));
+    assert_eq!(
+        cp3.mature_span.map(|s| (s.start_1based(), s.end_1based())),
+        Some((17, 59))
+    );
+    assert!(cp3.mature_mw_da < 10_000.0);
+    assert_eq!(ch3.buffer_audit.active_pi, cp3.mature_pi);
+}

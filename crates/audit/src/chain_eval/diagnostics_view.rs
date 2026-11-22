@@ -23,9 +23,9 @@ use crate::variants::{VariantSynthesisContext, synthesize_variant_panel_with_con
 use pvault_core::biophysics::{
     AaComposition, BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions,
     CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, FusionTagTerminus, IsoelectricBufferAuditDto, MIN_MATURE_CORE_LEN,
-    MembraneNTermTopology, PROTEIN_SOL_MIN_RESIDUES, SignalPeptideProvenance, SolubleCoreCropDto,
-    TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
+    ConstructPreFlightStatus, ExtremeCTagPolicy, FusionTagTerminus, IsoelectricBufferAuditDto,
+    MIN_MATURE_CORE_LEN, MembraneNTermTopology, PROTEIN_SOL_MIN_RESIDUES, SignalPeptideProvenance,
+    SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
     evaluate_cleavage_and_mature_profile_with_options,
     evaluate_isoelectric_buffer_audit_with_masked_cys, evaluate_n_degron_audit,
     evaluate_target_core_boundary_caps_with_reference_and_sp, protein_sol_scaled_solubility,
@@ -372,6 +372,78 @@ fn compute_molar_extinction_280(comp: &AaComposition, intent: ConstructCompartme
     }
 }
 
+/// Recovers N-terminal cleavage bounds when a short-cargo C-terminal fusion (`cargo_end <= 64`)
+/// caused `pvault-core`'s N-terminal cassette scan (`0..64`) to claim the C-junction protease.
+fn recover_upstream_n_cleavage_for_short_c_fusion(
+    cp: &mut CleavageMatureProfileDto,
+    slice_poly: PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
+    cargo_end0: usize,
+) -> (usize, usize) {
+    let seq_len = slice_poly.len().min(usize::from(u16::MAX));
+    let mut mature_start0 = cp
+        .mature_span
+        .map_or(0, |s| usize::from(s.start_1based() - 1))
+        .min(seq_len);
+    let mut core_start0 = cp
+        .target_core_span
+        .map_or(mature_start0, |s| usize::from(s.start_1based() - 1))
+        .max(mature_start0)
+        .min(seq_len);
+    let collided = cp
+        .cleavage_pos
+        .is_some_and(|p| usize::from(p.get()) > cargo_end0)
+        || mature_start0 >= cargo_end0;
+    if !collided {
+        return (mature_start0, core_start0);
+    }
+    let Some(prefix_poly) = slice_poly.subslice(0..cargo_end0.min(seq_len)) else {
+        cp.cleavage_pos = None;
+        cp.protease_site = None;
+        return (0, 0);
+    };
+    let prefix_cp = evaluate_cleavage_and_mature_profile_with_options(
+        prefix_poly,
+        intent,
+        CleavageEvalOptions {
+            sp_override: cleavage_opts.sp_override,
+            non_titratable_cys_masked: 0,
+            c_tag_policy: ExtremeCTagPolicy::SuppressExactWildType,
+            large_n_fusion_tag: None,
+        },
+    );
+    cp.cleavage_pos = prefix_cp.cleavage_pos;
+    cp.protease_site = prefix_cp.cleavage_pos.and_then(|_| {
+        prefix_cp
+            .protease_site
+            .as_deref()
+            .map(|s| s.split_once(" + C-term ").map_or(s, |(n, _)| n).to_owned())
+    });
+    for tag in prefix_cp.detected_tags {
+        if (tag.starts_with("Signal peptide") || tag.starts_with("N-term "))
+            && !cp.detected_tags.iter().any(|existing| existing == &tag)
+        {
+            let insert_idx = cp
+                .detected_tags
+                .iter()
+                .take_while(|t| t.starts_with("Signal peptide") || t.starts_with("N-term "))
+                .count();
+            cp.detected_tags.insert(insert_idx, tag);
+        }
+    }
+    mature_start0 = prefix_cp
+        .mature_span
+        .map_or(0, |s| usize::from(s.start_1based() - 1))
+        .min(seq_len);
+    core_start0 = prefix_cp
+        .target_core_span
+        .map_or(mature_start0, |s| usize::from(s.start_1based() - 1))
+        .max(mature_start0)
+        .min(seq_len);
+    (mature_start0, core_start0)
+}
+
 /// Applies a verified C-terminal built-in solubility/purification fusion tag (`FusionTagTerminus::CTerm`)
 /// onto `cp` **strictly before** `evaluate_isoelectric_buffer_audit_with_masked_cys` and
 /// `evaluate_target_core_boundary_caps_with_reference_and_sp` execute (`INV-W2A-THREE-PHASE-BIFURCATION-2`,
@@ -382,19 +454,24 @@ fn compute_molar_extinction_280(comp: &AaComposition, intent: ConstructCompartme
 )]
 fn apply_builtin_c_term_fusion_to_cleavage_profile(
     cp: &mut CleavageMatureProfileDto,
-    expressed_residues: &[Residue],
+    slice_poly: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
-    non_titratable_cys_masked: u16,
+    cleavage_opts: CleavageEvalOptions,
     hit: BuiltInFusionTagHit,
 ) {
     if hit.terminus != FusionTagTerminus::CTerm {
         return;
     }
+    let expressed_residues = slice_poly.residues();
     let seq_len = expressed_residues.len().min(usize::from(u16::MAX));
-    let mature_start0 = cp
-        .mature_span
-        .map_or(0, |s| usize::from(s.start_1based() - 1))
-        .min(seq_len);
+    let cargo_end0 = usize::from(hit.cargo_span_1based.end_1based()).min(seq_len);
+    let (mature_start0, raw_core_start0) = recover_upstream_n_cleavage_for_short_c_fusion(
+        cp,
+        slice_poly,
+        intent,
+        cleavage_opts,
+        cargo_end0,
+    );
     let mature_end0 = hit.scissile_cut_0based.min(seq_len);
     if mature_end0 < mature_start0.saturating_add(MIN_MATURE_CORE_LEN) {
         return;
@@ -418,12 +495,8 @@ fn apply_builtin_c_term_fusion_to_cleavage_profile(
     cp.mature_span =
         ConstructSpan1::from_raw_1based((mature_start0 + 1) as u16, mature_end0 as u16);
 
-    let core_start0 = cp
-        .target_core_span
-        .map_or(mature_start0, |s| usize::from(s.start_1based() - 1))
-        .max(mature_start0)
-        .min(mature_end0);
-    let raw_core_end0 = usize::from(hit.cargo_span_1based.end_1based()).min(mature_end0);
+    let core_start0 = raw_core_start0.max(mature_start0).min(mature_end0);
+    let raw_core_end0 = cargo_end0.min(mature_end0);
     let (core_s0, core_e0) = if raw_core_end0 >= core_start0.saturating_add(MIN_MATURE_CORE_LEN) {
         (core_start0, raw_core_end0)
     } else {
@@ -433,7 +506,8 @@ fn apply_builtin_c_term_fusion_to_cleavage_profile(
 
     let mature_slice = &expressed_residues[mature_start0..mature_end0];
     let mature_comp = AaComposition::from_residues(mature_slice);
-    let (mature_titratable, _) = mature_comp.without_titratable_cys(non_titratable_cys_masked);
+    let (mature_titratable, _) =
+        mature_comp.without_titratable_cys(cleavage_opts.non_titratable_cys_masked);
     cp.mature_len = mature_slice.len() as u16;
     cp.mature_mw_da = round_2dp(mature_comp.molecular_weight_da());
     cp.mature_pi = round_2dp(mature_titratable.isoelectric_point());
@@ -689,9 +763,9 @@ fn evaluate_slice_post_cleavage_buffer_audit_with_fusion(
     {
         apply_builtin_c_term_fusion_to_cleavage_profile(
             &mut cleavage_profile,
-            slice_residues,
+            slice_poly,
             intent,
-            cleavage_opts.non_titratable_cys_masked,
+            cleavage_opts,
             hit,
         );
     }
