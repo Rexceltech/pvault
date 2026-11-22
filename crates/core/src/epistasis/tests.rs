@@ -42,8 +42,18 @@ fn test_pvep_wire_roundtrip_and_alignment() {
         }],
     };
 
-    let table = HoistedClusterEpistasisTable::new(centroid, 300, masks, dms, uc, dom, report)
-        .with_contacts_3d(Some(contacts));
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid,
+        sampled_rows: 300,
+        effective_neff: 300.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: uc,
+        dominant_residues: dom,
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    })
+    .with_contacts_3d(Some(contacts));
     assert_eq!(table.gating_mode, EpistasisGatingMode::Contact3dGated);
     let wire = table.encode_wire_bytes();
     let decoded = HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("valid PVEP");
@@ -98,15 +108,17 @@ fn test_1024_row_bitmask_512_site_ranked_cap_and_3d_vs_apc_gating() {
     coords[0] = Some([0.0, 0.0, 0.0]);
     coords[10] = Some([25.0, 0.0, 0.0]);
     let contacts_far = HoistedColumn3dContacts::from_ca_coords(&coords, 12.0);
-    let table_far = HoistedClusterEpistasisTable::new(
-        centroid.clone(),
-        1024,
-        masks.clone(),
-        dms.clone(),
-        uc.clone(),
-        dom.clone(),
-        report.clone(),
-    )
+    let table_far = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 1024,
+        effective_neff: 1024.0,
+        col_residue_masks: masks.clone(),
+        dms_delta_e: dms.clone(),
+        ultraconserved_flags: uc.clone(),
+        dominant_residues: dom.clone(),
+        epistasis_report: report.clone(),
+        apc_init: ApcMiInitMode::DeferUntilGatingResolved,
+    })
     .with_contacts_3d(Some(contacts_far));
     assert_eq!(table_far.gating_mode, EpistasisGatingMode::Contact3dGated);
 
@@ -128,21 +140,33 @@ fn test_1024_row_bitmask_512_site_ranked_cap_and_3d_vs_apc_gating() {
     // 2. When col 0 and col 10 are 6.0 A apart (<= 12 A), Contact3dGated evaluates positive coupling
     coords[10] = Some([6.0, 0.0, 0.0]);
     let contacts_near = HoistedColumn3dContacts::from_ca_coords(&coords, 12.0);
-    let table_near = HoistedClusterEpistasisTable::new(
-        centroid.clone(),
-        1024,
-        masks.clone(),
-        dms.clone(),
-        uc.clone(),
-        dom.clone(),
-        report.clone(),
-    )
+    let table_near = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 1024,
+        effective_neff: 1024.0,
+        col_residue_masks: masks.clone(),
+        dms_delta_e: dms.clone(),
+        ultraconserved_flags: uc.clone(),
+        dominant_residues: dom.clone(),
+        epistasis_report: report.clone(),
+        apc_init: ApcMiInitMode::DeferUntilGatingResolved,
+    })
     .with_contacts_3d(Some(contacts_near));
     let fit_near = table_near.evaluate_construct_residues(&double_mut);
     assert!(fit_near.delta_e_epistatic > 0.1);
 
     // 3. 1D ApcBackgroundCorrected fallback when no 3D contacts are provided
-    let table_apc = HoistedClusterEpistasisTable::new(centroid, 1024, masks, dms, uc, dom, report);
+    let table_apc = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid,
+        sampled_rows: 1024,
+        effective_neff: 1024.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: uc,
+        dominant_residues: dom,
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
     assert_eq!(
         table_apc.gating_mode,
         EpistasisGatingMode::ApcBackgroundCorrected
@@ -196,8 +220,17 @@ fn build_trace_a_test_fixture() -> (HoistedClusterEpistasisTable, Vec<Residue>, 
             distance_angstroms: Some(5.0),
         }],
     };
-    let table =
-        HoistedClusterEpistasisTable::new(centroid.clone(), 256, masks, dms, uc, dom, report);
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 256,
+        effective_neff: 256.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: uc,
+        dominant_residues: dom,
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
     (table, centroid, core)
 }
 
@@ -324,7 +357,17 @@ fn test_cropped_construct_dms_excludes_excised_couplings_and_cluster_only_frame(
             distance_angstroms: Some(5.0),
         }],
     };
-    let table = HoistedClusterEpistasisTable::new(centroid, 256, masks, dms, uc, dom, report);
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid,
+        sampled_rows: 256,
+        effective_neff: 256.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: uc,
+        dominant_residues: dom,
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
     let c_tag_20 = parse("ENLYFQGSGSGSHHHHHHHH");
     let mut trace_a = Vec::with_capacity(80);
     trace_a.extend_from_slice(&core);
@@ -438,8 +481,7 @@ fn test_flat_csr_3d_contacts_bit_exact_and_strictly_sorted() {
     }
 }
 
-#[test]
-fn test_hoisted_wt_epistasis_context_matches_evaluate_construct_residues_exact() {
+fn build_wt_context_test_table() -> HoistedClusterEpistasisTable {
     let cid = ClusterId::new(11).expect("nonzero");
     let centroid = vec![
         Residue::M,
@@ -477,15 +519,28 @@ fn test_hoisted_wt_epistasis_context_matches_evaluate_construct_residues_exact()
         dms[c][Residue::F.as_usize()] = -0.50;
         dms[c][Residue::R.as_usize()] = -0.25;
     }
-    let uc = vec![false; n_cols];
     let dom = centroid.clone();
-    let report = ColumnEpistasisReport {
-        cluster_id: cid,
-        evaluated_seqs: 120,
-        active_columns: 6,
-        top_couplings: Vec::new(),
-    };
-    let table = HoistedClusterEpistasisTable::new(centroid, 120, masks, dms, uc, dom, report);
+    HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid,
+        sampled_rows: 120,
+        effective_neff: 120.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: vec![false; n_cols],
+        dominant_residues: dom,
+        epistasis_report: ColumnEpistasisReport {
+            cluster_id: cid,
+            evaluated_seqs: 120,
+            active_columns: 6,
+            top_couplings: Vec::new(),
+        },
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    })
+}
+
+#[test]
+fn test_hoisted_wt_epistasis_context_matches_evaluate_construct_residues_exact() {
+    let table = build_wt_context_test_table();
 
     // WT already differs from centroid at columns 1 (A->C) and 4 (K->R)
     let wt = vec![
@@ -569,21 +624,22 @@ fn test_pvep_v2_apc_csr_roundtrip_depth_gate_and_fail_closed_validation() {
     };
 
     // 1. ApcBackgroundCorrected round-trip preserves effective_neff and apc_coupled_pairs CSR
-    let table_deep = HoistedClusterEpistasisTable::new(
-        centroid.clone(),
-        100,
-        masks.clone(),
-        dms.clone(),
-        uc.clone(),
-        dom.clone(),
-        report.clone(),
-    )
-    .with_effective_neff(80.0);
+    let table_deep = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 100,
+        effective_neff: 80.0,
+        col_residue_masks: masks.clone(),
+        dms_delta_e: dms.clone(),
+        ultraconserved_flags: uc.clone(),
+        dominant_residues: dom.clone(),
+        epistasis_report: report.clone(),
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
     assert_eq!(
         table_deep.gating_mode,
         EpistasisGatingMode::ApcBackgroundCorrected
     );
-    assert!(table_deep.apc_coupled_pairs.is_some());
+    assert!(table_deep.apc_coupled_pairs().is_some());
     assert!(table_deep.are_columns_coupled_3d(0, 6));
     assert!(!table_deep.are_columns_coupled_3d(0, 5));
     assert!(
@@ -709,16 +765,17 @@ fn test_durbin_hmm_column_indel_profile_closed_form_oracle_and_boundaries() {
     };
 
     // 1. Deep table (Neff = 100.0 => s_eff = 100 / 200 = 0.5)
-    let table = HoistedClusterEpistasisTable::new(
-        centroid.clone(),
-        n_rows,
-        masks.clone(),
-        dms.clone(),
-        uc.clone(),
-        dom.clone(),
-        report.clone(),
-    )
-    .with_effective_neff(100.0);
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: n_rows,
+        effective_neff: 100.0,
+        col_residue_masks: masks.clone(),
+        dms_delta_e: dms.clone(),
+        ultraconserved_flags: uc.clone(),
+        dominant_residues: dom.clone(),
+        epistasis_report: report.clone(),
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
 
     let profs = table.column_indel_profiles();
     assert_eq!(profs.len(), 6);
@@ -763,16 +820,17 @@ fn test_durbin_hmm_column_indel_profile_closed_form_oracle_and_boundaries() {
     );
 
     // 4. Degenerate sampled_rows == 0 & NaN/negative effective_neff fall back cleanly to finite priors
-    let empty_tbl = HoistedClusterEpistasisTable::new(
-        centroid,
-        0,
-        vec![[SampledRowBitmask::default(); 21]; 6],
-        dms,
-        uc,
-        dom,
-        report,
-    )
-    .with_effective_neff(f32::NAN);
+    let empty_tbl = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid,
+        sampled_rows: 0,
+        effective_neff: f32::NAN,
+        col_residue_masks: vec![[SampledRowBitmask::default(); 21]; 6],
+        dms_delta_e: dms,
+        ultraconserved_flags: uc,
+        dominant_residues: dom,
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
     for p in empty_tbl.column_indel_profiles() {
         assert!((p.match_occupancy - HMM_OCC_PRIOR_MATCH).abs() < 1e-6);
         assert!(p.del_open_bits.is_finite() && p.del_open_bits <= 0.0);
@@ -810,21 +868,22 @@ fn build_core_and_loop_hmm_fixture() -> (HoistedClusterEpistasisTable, Vec<Resid
     for (c, &aa) in centroid.iter().enumerate() {
         dms[c][aa.as_usize()] = 0.0;
     }
-    let table = HoistedClusterEpistasisTable::new(
-        centroid.clone(),
-        n_rows,
-        masks,
-        dms,
-        vec![false; n_cols],
-        centroid.clone(),
-        ColumnEpistasisReport {
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: n_rows,
+        effective_neff: 120.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: vec![false; n_cols],
+        dominant_residues: centroid.clone(),
+        epistasis_report: ColumnEpistasisReport {
             cluster_id: cid,
             evaluated_seqs: u32::from(n_rows),
             active_columns: 6,
             top_couplings: Vec::new(),
         },
-    )
-    .with_effective_neff(120.0);
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
     (table, centroid, wt_str)
 }
 
@@ -965,21 +1024,22 @@ fn test_hoisted_wt_epistasis_context_internal_insertion_parity_and_512_fallback(
         dms[c][aa.as_usize()] = 0.0;
         dms[c][Residue::C.as_usize()] = -0.5;
     }
-    let table = HoistedClusterEpistasisTable::new(
-        centroid.clone(),
-        100,
-        masks,
-        dms,
-        vec![false; centroid.len()],
-        centroid.clone(),
-        ColumnEpistasisReport {
+    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 100,
+        effective_neff: 80.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: vec![false; centroid.len()],
+        dominant_residues: centroid.clone(),
+        epistasis_report: ColumnEpistasisReport {
             cluster_id: cid,
             evaluated_seqs: 100,
             active_columns: 0,
             top_couplings: Vec::new(),
         },
-    )
-    .with_effective_neff(80.0);
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
 
     // WT has a 2-aa internal insertion after col 12 and 1 point substitution at col 4
     let mut wt = centroid[..12].to_vec();
@@ -1030,4 +1090,114 @@ fn test_hoisted_wt_epistasis_context_internal_insertion_parity_and_512_fallback(
         "512-site fallback must preserve WT insertion cancellation: got {} vs expected {expected_big}",
         hoisted_big.delta_e_indep
     );
+}
+
+#[test]
+fn test_inv_perf_apc_1_deferred_init_and_bidirectional_bijection() {
+    let cid = ClusterId::new(109).expect("nonzero");
+    let n_cols = 12usize;
+    let centroid = vec![Residue::A; n_cols];
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; n_cols];
+    for r in 0..100 {
+        for (c, &aa) in centroid.iter().enumerate() {
+            let chosen = if r < 50 && (c == 0 || c == 6) {
+                Residue::C
+            } else if c == 2 && r % 2 == 0 {
+                Residue::D
+            } else if c == 9 && r % 3 == 0 {
+                Residue::E
+            } else {
+                aa
+            };
+            masks[c][chosen.as_usize()].set(r);
+            masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    let dms = vec![[-0.5f32; 20]; n_cols];
+    let uc = vec![false; n_cols];
+    let report = ColumnEpistasisReport {
+        cluster_id: cid,
+        evaluated_seqs: 100,
+        active_columns: 2,
+        top_couplings: Vec::new(),
+    };
+
+    // 1. Deferred init starts Uncomputed, materializes on ensure_apc_background_computed()
+    let mut deferred = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 100,
+        effective_neff: 80.0,
+        col_residue_masks: masks.clone(),
+        dms_delta_e: dms.clone(),
+        ultraconserved_flags: uc.clone(),
+        dominant_residues: centroid.clone(),
+        epistasis_report: report.clone(),
+        apc_init: ApcMiInitMode::DeferUntilGatingResolved,
+    });
+    assert_eq!(deferred.apc_background(), &ApcBackgroundState::Uncomputed);
+    // Encoding an unfinalized deep ApcBackgroundCorrected table materializes on-the-fly for WASM
+    let unfinalized_wire = deferred.encode_wire_bytes();
+    let decoded_from_unfinalized =
+        HoistedClusterEpistasisTable::decode_wire_bytes(&unfinalized_wire).expect("valid PVEP");
+    deferred.ensure_apc_background_computed();
+    assert!(matches!(
+        deferred.apc_background(),
+        ApcBackgroundState::Computed { .. }
+    ));
+    assert_eq!(decoded_from_unfinalized, deferred);
+
+    // 2. Contact3dGated clears APC state; transitioning back via with_contacts_3d(None) or empty CSR
+    // immediately materializes exact APC background (Rust/WASM parity).
+    let mut coords: Vec<Option<[f32; 3]>> = vec![Some([50.0, 0.0, 0.0]); n_cols];
+    coords[0] = Some([0.0, 0.0, 0.0]);
+    coords[6] = Some([5.0, 0.0, 0.0]);
+    let contacts = HoistedColumn3dContacts::from_ca_coords(&coords, 12.0);
+    let gated = deferred.clone().with_contacts_3d(Some(contacts));
+    assert_eq!(gated.gating_mode, EpistasisGatingMode::Contact3dGated);
+    assert_eq!(gated.apc_background(), &ApcBackgroundState::Uncomputed);
+    let gated_wire = gated.encode_wire_bytes();
+    let gated_decoded =
+        HoistedClusterEpistasisTable::decode_wire_bytes(&gated_wire).expect("valid 3D PVEP");
+    assert_eq!(gated_decoded, gated);
+
+    let back_none = gated.clone().with_contacts_3d(None);
+    assert_eq!(
+        back_none.gating_mode,
+        EpistasisGatingMode::ApcBackgroundCorrected
+    );
+    assert_eq!(back_none, deferred);
+    assert!(back_none.are_columns_coupled_3d(0, 6));
+
+    let empty_csr = HoistedColumn3dContacts::from_ca_coords(&[None; 12], 12.0);
+    let back_empty = gated.with_contacts_3d(Some(empty_csr));
+    assert_eq!(
+        back_empty.gating_mode,
+        EpistasisGatingMode::ApcBackgroundCorrected
+    );
+    assert!(matches!(
+        back_empty.apc_background(),
+        ApcBackgroundState::Computed { .. }
+    ));
+    assert!(back_empty.are_columns_coupled_3d(0, 6));
+
+    // 3. Shallow (< 64.0) skips APC MI, round-trips cleanly, and raising Neff >= 64.0 materializes it.
+    let shallow = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: centroid.clone(),
+        sampled_rows: 100,
+        effective_neff: 30.0,
+        col_residue_masks: masks,
+        dms_delta_e: dms,
+        ultraconserved_flags: uc,
+        dominant_residues: centroid,
+        epistasis_report: report,
+        apc_init: ApcMiInitMode::ComputeIfDeep,
+    });
+    assert_eq!(shallow.apc_background(), &ApcBackgroundState::Uncomputed);
+    let shallow_wire = shallow.encode_wire_bytes();
+    let shallow_decoded =
+        HoistedClusterEpistasisTable::decode_wire_bytes(&shallow_wire).expect("valid shallow PVEP");
+    assert_eq!(shallow_decoded, shallow);
+
+    let promoted = shallow.with_effective_neff(80.0);
+    assert_eq!(promoted, deferred);
 }

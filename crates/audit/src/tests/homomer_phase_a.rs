@@ -2117,3 +2117,102 @@ fn p3d_v4_asymmetric_multicopy_pairwise_interface_permutation_invariance() {
         "Chain B interface mask must be invariant under [A, B] vs [B, A] FASTA order"
     );
 }
+
+#[test]
+fn sibling_match_context_memoizes_symmetrically_and_preserves_disjoint_span_rejection() {
+    use crate::sibling_assembly::{SiblingMatchContext, chains_belong_to_same_polymer_entity};
+    use pvault_core::types::RawChainAssemblyMeta;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Base sequence (72 aa), a disordered sibling (1-aa N-trim, 71 aa -> same entity),
+    // and a cleaved polyprotein copy with disjoint canonical span_start sharing the same sec_acc.
+    let seq_full = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq_trim = &seq_full[1..];
+    let seq_other = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID SibMemo\nSM_1 {seq_full}\n//\n");
+    let meta = RawChainAssemblyMeta::default();
+
+    let svc = build_vault_and_p3d_service_with_shared_entries(
+        tmp.path(),
+        &sto,
+        &[],
+        vec![
+            (
+                build_wwpdb_chain_with_offset("9MEM_A", Some("P99999"), seq_full, 1, [0.0; 3]),
+                meta,
+                None,
+            ),
+            (
+                build_wwpdb_chain_with_offset(
+                    "9MEM_B",
+                    Some("P99999"),
+                    seq_trim,
+                    2,
+                    [10.0, 0.0, 0.0],
+                ),
+                meta,
+                None,
+            ),
+            (
+                // Same sequence as 9MEM_B, same secondary_accession, but disjoint span_start=200!
+                build_wwpdb_chain_with_offset(
+                    "9MEM_C",
+                    Some("P99999"),
+                    seq_trim,
+                    200,
+                    [20.0, 0.0, 0.0],
+                ),
+                meta,
+                None,
+            ),
+            (
+                build_wwpdb_chain_with_offset(
+                    "9MEM_D",
+                    Some("Q88888"),
+                    seq_other,
+                    1,
+                    [30.0, 0.0, 0.0],
+                ),
+                meta,
+                None,
+            ),
+        ],
+    );
+    let p3d = svc.structure_vault().expect("p3d attached");
+    let cid_a = p3d
+        .resolve_primary_chain_id_for_selector("9MEM_A")
+        .expect("9MEM_A");
+    let cid_b = p3d
+        .resolve_primary_chain_id_for_selector("9MEM_B")
+        .expect("9MEM_B");
+    let cid_c = p3d
+        .resolve_primary_chain_id_for_selector("9MEM_C")
+        .expect("9MEM_C");
+    let cid_d = p3d
+        .resolve_primary_chain_id_for_selector("9MEM_D")
+        .expect("9MEM_D");
+
+    let mut ctx = SiblingMatchContext::default();
+    // Overlapping disordered sibling matches symmetrically and populates memo
+    assert!(chains_belong_to_same_polymer_entity(
+        p3d, cid_a, cid_b, &mut ctx
+    ));
+    assert!(chains_belong_to_same_polymer_entity(
+        p3d, cid_b, cid_a, &mut ctx
+    ));
+    // Cleaved polyprotein with disjoint canonical span MUST STILL BE REJECTED despite identical
+    // sequence hash to cid_b (proving pre-memo disjoint-span guard executes before memo lookup!)
+    assert!(!chains_belong_to_same_polymer_entity(
+        p3d, cid_a, cid_c, &mut ctx
+    ));
+    assert!(!chains_belong_to_same_polymer_entity(
+        p3d, cid_c, cid_a, &mut ctx
+    ));
+    // Non-homologous chain rejected symmetrically (both cold and memo-hit)
+    assert!(!chains_belong_to_same_polymer_entity(
+        p3d, cid_a, cid_d, &mut ctx
+    ));
+    assert!(!chains_belong_to_same_polymer_entity(
+        p3d, cid_d, cid_a, &mut ctx
+    ));
+}

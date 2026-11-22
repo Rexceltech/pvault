@@ -69,6 +69,9 @@ pub struct PooledEpistasisParams<'a> {
     pub min_centroid_pct_id: u8,
     pub max_active_cols: usize,
     pub top_k: usize,
+    /// APC MI initialization policy (defaults to [`pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep`]
+    /// for standalone callers; `VaultService` explicitly opts into `DeferUntilGatingResolved`).
+    pub apc_init: pvault_core::epistasis::ApcMiInitMode,
 }
 
 impl Default for PooledEpistasisParams<'_> {
@@ -81,6 +84,7 @@ impl Default for PooledEpistasisParams<'_> {
             min_centroid_pct_id: POOLED_EPISTASIS_MIN_CENTROID_PCT_ID,
             max_active_cols: 32,
             top_k: 16,
+            apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
         }
     }
 }
@@ -625,22 +629,27 @@ fn summarize_pooled_column(
     }
 }
 
+struct PooledFinalizeSpec<'a> {
+    cluster_id: ClusterId,
+    anchor_residues: &'a [Residue],
+    flat_msa: &'a [u8],
+    n_rows: usize,
+    weights: &'a [f32],
+    max_active_cols: usize,
+    top_k: usize,
+    apc_init: pvault_core::epistasis::ApcMiInitMode,
+}
+
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     reason = "Pooled MSA row count <= 1024 and column length <= 4096 fit cleanly in f32/u16/u32"
 )]
 fn finalize_pooled_profile_and_table(
-    cluster_id: ClusterId,
-    anchor_residues: &[Residue],
-    flat_msa: &[u8],
-    n_rows: usize,
-    weights: &[f32],
-    max_active_cols: usize,
-    top_k: usize,
+    spec: &PooledFinalizeSpec<'_>,
 ) -> (CladeConservationProfile, HoistedClusterEpistasisTable) {
-    let l_cols = anchor_residues.len();
-    let active_weights = &weights[..n_rows];
+    let l_cols = spec.anchor_residues.len();
+    let active_weights = &spec.weights[..spec.n_rows];
     let total_neff: f32 = active_weights.iter().copied().sum::<f32>().max(1.0);
 
     let mut columns = Vec::with_capacity(l_cols);
@@ -649,7 +658,8 @@ fn finalize_pooled_profile_and_table(
     let mut dominant_residues = Vec::with_capacity(l_cols);
     let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; l_cols];
 
-    for (col_idx, (&anchor_aa, col_masks)) in anchor_residues
+    for (col_idx, (&anchor_aa, col_masks)) in spec
+        .anchor_residues
         .iter()
         .zip(col_residue_masks.iter_mut())
         .enumerate()
@@ -657,7 +667,7 @@ fn finalize_pooled_profile_and_table(
         let col_stat = summarize_pooled_column(
             col_idx,
             anchor_aa,
-            flat_msa,
+            spec.flat_msa,
             l_cols,
             active_weights,
             total_neff,
@@ -671,34 +681,37 @@ fn finalize_pooled_profile_and_table(
 
     let neff_per_sqrt_len = total_neff / (l_cols.max(1) as f32).sqrt();
     let clade_profile = CladeConservationProfile {
-        cluster_id,
-        matched_seq_count: n_rows as u32,
-        total_cluster_seqs: n_rows as u32,
+        cluster_id: spec.cluster_id,
+        matched_seq_count: spec.n_rows as u32,
+        total_cluster_seqs: spec.n_rows as u32,
         neff: total_neff,
         neff_per_sqrt_len,
         foldability_tier: FoldabilityTier::from_neff(total_neff),
-        centroid_residues: anchor_residues.to_vec(),
+        centroid_residues: spec.anchor_residues.to_vec(),
         columns,
     };
 
     let epistasis_report: ColumnEpistasisReport = compute_epistasis_report_from_bitmasks(
-        cluster_id,
+        spec.cluster_id,
         &clade_profile,
         &col_residue_masks,
-        n_rows,
-        max_active_cols,
-        top_k,
+        spec.n_rows,
+        spec.max_active_cols,
+        spec.top_k,
     );
-    let hoisted = HoistedClusterEpistasisTable::new(
-        anchor_residues.to_vec(),
-        n_rows as u16,
-        col_residue_masks,
-        dms_delta_e,
-        ultraconserved_flags,
-        dominant_residues,
-        epistasis_report,
-    )
-    .with_effective_neff(total_neff);
+    let hoisted = HoistedClusterEpistasisTable::from_input(
+        pvault_core::epistasis::HoistedEpistasisBuildInput {
+            centroid_residues: spec.anchor_residues.to_vec(),
+            sampled_rows: spec.n_rows as u16,
+            effective_neff: total_neff,
+            col_residue_masks,
+            dms_delta_e,
+            ultraconserved_flags,
+            dominant_residues,
+            epistasis_report,
+            apc_init: spec.apc_init,
+        },
+    );
 
     (clade_profile, hoisted)
 }
@@ -743,15 +756,16 @@ pub fn build_pooled_epistasis_table<S: VaultStorage>(
 
     let weights = compute_ekeberg_sequence_weights(&builder.flat_msa, builder.n_rows, l_cols);
     let report_cid = params.primary_cluster_id.unwrap_or(plans[0].cluster_id);
-    let (clade_profile, hoisted) = finalize_pooled_profile_and_table(
-        report_cid,
+    let (clade_profile, hoisted) = finalize_pooled_profile_and_table(&PooledFinalizeSpec {
+        cluster_id: report_cid,
         anchor_residues,
-        &builder.flat_msa,
-        builder.n_rows,
-        &weights,
-        params.max_active_cols,
-        params.top_k,
-    );
+        flat_msa: &builder.flat_msa,
+        n_rows: builder.n_rows,
+        weights: &weights,
+        max_active_cols: params.max_active_cols,
+        top_k: params.top_k,
+        apc_init: params.apc_init,
+    });
 
     Ok(Some(PooledEpistasisResult {
         clade_profile,

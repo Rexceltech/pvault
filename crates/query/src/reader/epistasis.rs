@@ -153,6 +153,24 @@ pub trait VaultEpistasisExt<S: VaultStorage> {
         max_active_cols: usize,
         top_k: usize,
     ) -> anyhow::Result<HoistedClusterEpistasisTable>;
+
+    /// Builds a cache-resident [`HoistedClusterEpistasisTable`] using explicit [`HoistedTableBuildSpec`]
+    /// (allowing `VaultService` to defer APC MI until 3D contact gating resolves under `INV-PERF-APC-1`).
+    fn build_hoisted_epistasis_table_with_spec(
+        &self,
+        spec: HoistedTableBuildSpec<'_>,
+    ) -> anyhow::Result<HoistedClusterEpistasisTable>;
+}
+
+/// Cohesive build specification for [`VaultEpistasisExt::build_hoisted_epistasis_table_with_spec`].
+pub struct HoistedTableBuildSpec<'a> {
+    pub cluster_id: ClusterId,
+    pub clade_profile: &'a CladeConservationProfile,
+    pub filtered_seqs: Option<&'a RoaringBitmap>,
+    pub epistasis_report: Option<ColumnEpistasisReport>,
+    pub max_active_cols: usize,
+    pub top_k: usize,
+    pub apc_init: pvault_core::epistasis::ApcMiInitMode,
 }
 
 impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
@@ -262,15 +280,15 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         filtered_seqs: Option<&RoaringBitmap>,
         epistasis_report: Option<ColumnEpistasisReport>,
     ) -> anyhow::Result<HoistedClusterEpistasisTable> {
-        build_hoisted_epistasis_table_inner(
-            self,
+        self.build_hoisted_epistasis_table_with_spec(HoistedTableBuildSpec {
             cluster_id,
             clade_profile,
             filtered_seqs,
             epistasis_report,
-            32,
-            16,
-        )
+            max_active_cols: 32,
+            top_k: 16,
+            apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
+        })
     }
 
     fn build_hoisted_epistasis_table_with_dims(
@@ -281,15 +299,22 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         max_active_cols: usize,
         top_k: usize,
     ) -> anyhow::Result<HoistedClusterEpistasisTable> {
-        build_hoisted_epistasis_table_inner(
-            self,
+        self.build_hoisted_epistasis_table_with_spec(HoistedTableBuildSpec {
             cluster_id,
             clade_profile,
             filtered_seqs,
-            None,
+            epistasis_report: None,
             max_active_cols,
             top_k,
-        )
+            apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
+        })
+    }
+
+    fn build_hoisted_epistasis_table_with_spec(
+        &self,
+        spec: HoistedTableBuildSpec<'_>,
+    ) -> anyhow::Result<HoistedClusterEpistasisTable> {
+        build_hoisted_epistasis_table_inner(self, spec)
     }
 }
 
@@ -299,26 +324,24 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
 )]
 fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
     reader: &VaultReader<S>,
-    cluster_id: ClusterId,
-    clade_profile: &CladeConservationProfile,
-    filtered_seqs: Option<&RoaringBitmap>,
-    epistasis_report: Option<ColumnEpistasisReport>,
-    max_active_cols: usize,
-    top_k: usize,
+    spec: HoistedTableBuildSpec<'_>,
 ) -> anyhow::Result<HoistedClusterEpistasisTable> {
-    let profile = reader.unpack_centroid_profile(cluster_id)?;
+    let profile = reader.unpack_centroid_profile(spec.cluster_id)?;
     let c_len = profile.residues.len();
-    let dms_delta_e: Vec<[f32; 20]> = clade_profile
+    let dms_delta_e: Vec<[f32; 20]> = spec
+        .clade_profile
         .columns
         .iter()
         .map(|c| c.dms_delta_e)
         .collect();
-    let ultraconserved_flags: Vec<bool> = clade_profile
+    let ultraconserved_flags: Vec<bool> = spec
+        .clade_profile
         .columns
         .iter()
         .map(super::conservation::ColumnConservationStats::is_ultraconserved)
         .collect();
-    let dominant_residues: Vec<Residue> = clade_profile
+    let dominant_residues: Vec<Residue> = spec
+        .clade_profile
         .columns
         .iter()
         .map(|c| c.dominant_residue)
@@ -327,33 +350,36 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
     let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
     let sampled_rows = populate_sampled_column_bitmasks(
         reader,
-        cluster_id,
+        spec.cluster_id,
         &profile,
-        filtered_seqs,
+        spec.filtered_seqs,
         &mut col_residue_masks,
     );
 
-    let resolved_report = epistasis_report.unwrap_or_else(|| {
+    let resolved_report = spec.epistasis_report.unwrap_or_else(|| {
         compute_epistasis_report_from_bitmasks(
-            cluster_id,
-            clade_profile,
+            spec.cluster_id,
+            spec.clade_profile,
             &col_residue_masks,
             sampled_rows,
-            max_active_cols,
-            top_k,
+            spec.max_active_cols,
+            spec.top_k,
         )
     });
 
-    Ok(HoistedClusterEpistasisTable::new(
-        profile.residues,
-        sampled_rows as u16,
-        col_residue_masks,
-        dms_delta_e,
-        ultraconserved_flags,
-        dominant_residues,
-        resolved_report,
-    )
-    .with_effective_neff(clade_profile.neff))
+    Ok(HoistedClusterEpistasisTable::from_input(
+        pvault_core::epistasis::HoistedEpistasisBuildInput {
+            centroid_residues: profile.residues,
+            sampled_rows: sampled_rows as u16,
+            effective_neff: spec.clade_profile.neff,
+            col_residue_masks,
+            dms_delta_e,
+            ultraconserved_flags,
+            dominant_residues,
+            epistasis_report: resolved_report,
+            apc_init: spec.apc_init,
+        },
+    ))
 }
 
 /// Samples up to [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`) sequence IDs across `seq_range`

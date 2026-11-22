@@ -329,14 +329,23 @@ fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
     }
     let mut pos_check = 0.0f64;
     let mut mean_score = 0.0f64;
+    // Stack-only score-weight histogram over all 256 possible `i8` scores (`INV-PERF-KARLIN-2`).
+    let mut hist = [0.0f64; 256];
+    let mut min_bucket = 255usize;
+    let mut max_bucket = 0usize;
     for r in rows {
         for a in 0..20 {
             let p = f64::from(BLOSUM62_BG_PROBS[a]);
-            let s = f64::from(r[a]);
+            let s_i8 = r[a];
+            let s = f64::from(s_i8);
             mean_score += p * s;
             if s > 0.0 {
                 pos_check += p * s;
             }
+            let bucket = usize::from(s_i8.wrapping_sub(i8::MIN).cast_unsigned());
+            hist[bucket] += p;
+            min_bucket = min_bucket.min(bucket);
+            max_bucket = max_bucket.max(bucket);
         }
     }
     if pos_check <= 0.0 || mean_score >= -1e-6 {
@@ -348,10 +357,17 @@ fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
     for _ in 0..24 {
         let mid = f64::midpoint(lo, hi);
         let mut sum = 0.0f64;
-        for r in rows {
-            for a in 0..20 {
-                sum += f64::from(BLOSUM62_BG_PROBS[a]) * (mid * f64::from(r[a])).exp();
+        for (bucket, &weight) in hist
+            .iter()
+            .enumerate()
+            .take(max_bucket + 1)
+            .skip(min_bucket)
+        {
+            if weight == 0.0 {
+                continue;
             }
+            let s = f64::from(i16::try_from(bucket).unwrap_or(128) - 128);
+            sum += weight * (mid * s).exp();
         }
         if sum * inv_len > 1.0 {
             hi = mid;
@@ -1476,5 +1492,79 @@ mod tests {
         )
         .expect("fallback alignment");
         assert_eq!(fallback_pass1, fallback_aln.score);
+    }
+
+    #[test]
+    fn test_karlin_lambda_histogram_matches_naive_oracle_and_i8_bounds() {
+        use super::{BLOSUM62_BG_PROBS, solve_ungapped_karlin_lambda};
+
+        fn naive_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
+            if rows.is_empty() {
+                return 0.3466;
+            }
+            let mut pos_check = 0.0f64;
+            let mut mean_score = 0.0f64;
+            for r in rows {
+                for a in 0..20 {
+                    let p = f64::from(BLOSUM62_BG_PROBS[a]);
+                    let s = f64::from(r[a]);
+                    mean_score += p * s;
+                    if s > 0.0 {
+                        pos_check += p * s;
+                    }
+                }
+            }
+            if pos_check <= 0.0 || mean_score >= -1e-6 {
+                return 0.3466;
+            }
+            let inv_len = 1.0 / (rows.len() as f64);
+            let mut lo = 0.05f64;
+            let mut hi = 1.50f64;
+            for _ in 0..24 {
+                let mid = f64::midpoint(lo, hi);
+                let mut sum = 0.0f64;
+                for r in rows {
+                    for a in 0..20 {
+                        sum += f64::from(BLOSUM62_BG_PROBS[a]) * (mid * f64::from(r[a])).exp();
+                    }
+                }
+                if sum * inv_len > 1.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            f64::midpoint(lo, hi)
+        }
+
+        // 1. Standard BLOSUM62 prior profile over 200 columns
+        let query: Vec<Residue> = (0..200).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
+        let rows: Vec<[i8; Residue::COUNT]> = query
+            .iter()
+            .map(|&r| BLOSUM62_SCORES[r.as_usize()])
+            .collect();
+        let lam_hist = solve_ungapped_karlin_lambda(&rows);
+        let lam_naive = naive_karlin_lambda(&rows);
+        assert!(
+            (lam_hist - lam_naive).abs() < 1e-12,
+            "histogram lambda {lam_hist} drifted from naive oracle {lam_naive}"
+        );
+
+        // 2. Extreme i8::MIN and i8::MAX boundary scores
+        let mut extreme_rows = vec![[-10i8; Residue::COUNT]; 32];
+        extreme_rows[0][0] = i8::MIN;
+        extreme_rows[1][1] = i8::MAX;
+        extreme_rows[2][2] = 16;
+        let lam_ext_hist = solve_ungapped_karlin_lambda(&extreme_rows);
+        let lam_ext_naive = naive_karlin_lambda(&extreme_rows);
+        assert!(
+            (lam_ext_hist - lam_ext_naive).abs() < 1e-12,
+            "extreme i8 histogram lambda {lam_ext_hist} drifted from naive oracle {lam_ext_naive}"
+        );
+
+        // 3. Degenerate cases (empty and all-negative)
+        assert!((solve_ungapped_karlin_lambda(&[]) - 0.3466).abs() < 1e-12);
+        let all_neg = vec![[-4i8; Residue::COUNT]; 8];
+        assert!((solve_ungapped_karlin_lambda(&all_neg) - 0.3466).abs() < 1e-12);
     }
 }

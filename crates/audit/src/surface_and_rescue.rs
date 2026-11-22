@@ -2086,18 +2086,22 @@ pub(crate) fn build_single_sequence_clade_and_hoisted(
             })
             .collect(),
     };
-    let single_hoisted = pvault_core::epistasis::HoistedClusterEpistasisTable::new(
-        residues.to_vec(),
-        1,
-        Vec::new(),
-        vec![[0.0; 20]; residues.len()],
-        vec![false; residues.len()],
-        residues.to_vec(),
-        pvault_core::epistasis::ColumnEpistasisReport {
-            cluster_id: cid,
-            evaluated_seqs: 1,
-            active_columns: 0,
-            top_couplings: Vec::new(),
+    let single_hoisted = pvault_core::epistasis::HoistedClusterEpistasisTable::from_input(
+        pvault_core::epistasis::HoistedEpistasisBuildInput {
+            centroid_residues: residues.to_vec(),
+            sampled_rows: 1,
+            effective_neff: 1.0,
+            col_residue_masks: Vec::new(),
+            dms_delta_e: vec![[0.0; 20]; residues.len()],
+            ultraconserved_flags: vec![false; residues.len()],
+            dominant_residues: residues.to_vec(),
+            epistasis_report: pvault_core::epistasis::ColumnEpistasisReport {
+                cluster_id: cid,
+                evaluated_seqs: 1,
+                active_columns: 0,
+                top_couplings: Vec::new(),
+            },
+            apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
         },
     );
     (single_clade, single_hoisted)

@@ -2,8 +2,7 @@
 //! and Subunit Sequence Equivalence Partitioning (`pvault_audit::sibling_assembly`).
 
 use pvault_3d::nerf::{BackboneResidueAtoms, dot, sub};
-use pvault_core::search::align_dp::{AlignerScratch, align_query_to_centroid_with_options};
-use pvault_core::search::stats::{CompositionBiasMode, ScoringMode};
+use pvault_core::search::align_dp::{AlignerScratch, align_pass1_stats};
 use pvault_core::types::{P3dChainId, RawAssemblyOp, Residue};
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
@@ -118,12 +117,39 @@ impl SubunitEquivalencePartition {
     }
 }
 
-/// Reusable scratch buffers eliminating per-candidate heap churn during same-stem sibling matching (`INV-1`).
+/// Maximum cached pair evaluations inside [`SiblingMatchContext`] (`INV-PERF-SIBLING-3`).
+const MAX_SIBLING_MEMO_ENTRIES: usize = 4_096;
+
+/// Canonical sequence-entity cache key for symmetric memoization of
+/// `sequences_share_homologous_entity` (`INV-PERF-SIBLING-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SiblingSeqKey {
+    SeqHash { seq_hash64: u64, span_len: u16 },
+    ChainId(P3dChainId),
+}
+
+impl SiblingSeqKey {
+    #[inline]
+    const fn from_entry(cid: P3dChainId, seq_hash64: u64, span_len: u16) -> Self {
+        if seq_hash64 != 0 {
+            Self::SeqHash {
+                seq_hash64,
+                span_len,
+            }
+        } else {
+            Self::ChainId(cid)
+        }
+    }
+}
+
+/// Reusable scratch buffers and bounded symmetric sequence-pair memoization table eliminating
+/// redundant unpack and DP evaluations during same-stem sibling matching (`INV-1`, `INV-PERF-SIBLING-3`).
 #[derive(Default)]
 pub(crate) struct SiblingMatchContext {
     seed_res: Vec<Residue>,
     cand_res: Vec<Residue>,
     aligner_scratch: AlignerScratch,
+    seq_pair_memo: BTreeMap<(SiblingSeqKey, SiblingSeqKey), bool>,
 }
 
 #[inline]
@@ -550,18 +576,14 @@ pub(crate) fn sequences_share_homologous_entity(
     if max_len > MAX_SIBLING_DP_LEN {
         return passes_giant_chain_7mer_identity(canon_a, canon_b);
     }
-    let Some(aln) = align_query_to_centroid_with_options(
-        canon_a,
-        canon_b,
-        90,
-        CompositionBiasMode::Disabled,
-        ScoringMode::StandardBlosum62,
-        None,
-        scratch,
-    ) else {
+    let Some(stats) = align_pass1_stats(canon_a, canon_b, scratch) else {
         return false;
     };
-    aln.pct_id_aligned >= 90 && aln.aligned_cols().saturating_mul(100) >= min_len.saturating_mul(75)
+    let aligned_cols = usize::from(stats.aligned_cols);
+    let pct_id_aligned = (usize::from(stats.matches) * 100)
+        .checked_div(aligned_cols)
+        .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    pct_id_aligned >= 90 && aligned_cols.saturating_mul(100) >= min_len.saturating_mul(75)
 }
 
 fn canonical_spans_disjoint(start_a: u16, len_a: u16, start_b: u16, len_b: u16) -> bool {
@@ -633,12 +655,27 @@ pub(crate) fn chains_belong_to_same_polymer_entity(
     {
         return false;
     }
+    let key_a = SiblingSeqKey::from_entry(cid_a, entry_a.seq_hash64, entry_a.span_len);
+    let key_b = SiblingSeqKey::from_entry(cid_b, entry_b.seq_hash64, entry_b.span_len);
+    let pair_key = if key_a <= key_b {
+        (key_a, key_b)
+    } else {
+        (key_b, key_a)
+    };
+    if let Some(&cached) = ctx.seq_pair_memo.get(&pair_key) {
+        return cached;
+    }
     if !unpack_p3d_chain_into(p3d, cid_a, entry_a.span_len, &mut ctx.seed_res)
         || !unpack_p3d_chain_into(p3d, cid_b, entry_b.span_len, &mut ctx.cand_res)
     {
         return false;
     }
-    sequences_share_homologous_entity(&ctx.seed_res, &ctx.cand_res, &mut ctx.aligner_scratch)
+    let matched =
+        sequences_share_homologous_entity(&ctx.seed_res, &ctx.cand_res, &mut ctx.aligner_scratch);
+    if ctx.seq_pair_memo.len() < MAX_SIBLING_MEMO_ENTRIES {
+        ctx.seq_pair_memo.insert(pair_key, matched);
+    }
+    matched
 }
 
 /// Candidate chain node participating in Stage-5 physical connectivity validation (`INV-2`).

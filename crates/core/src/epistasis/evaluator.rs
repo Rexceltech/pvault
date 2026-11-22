@@ -341,13 +341,57 @@ impl HoistedConstructSuiteReport {
     }
 }
 
+/// Initialization policy governing whether Dunn et al. (2008) APC background marginals and
+/// coupled-pair CSR are computed eagerly during table construction or deferred until 3D contact
+/// gating resolves (`INV-PERF-APC-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ApcMiInitMode {
+    /// Compute APC background immediately iff `effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF`.
+    /// Default for standalone `VaultReader` and public `build_pooled_epistasis_table` callers.
+    #[default]
+    ComputeIfDeep,
+    /// Defer APC MI computation until 3D contact gating completes (`VaultService` orchestration),
+    /// then materialize strictly if `gating_mode == ApcBackgroundCorrected && effective_neff >= 64.0`.
+    DeferUntilGatingResolved,
+}
+
+/// Encapsulated APC background MI marginals and coupled-pair CSR (`INV-PERF-APC-1`).
+///
+/// Canonical bijection invariant:
+/// - `Contact3dGated` or `effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF` (`64.0`) => `Uncomputed`.
+/// - Finalized `ApcBackgroundCorrected` with `effective_neff >= 64.0` => `Computed`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ApcBackgroundState {
+    #[default]
+    Uncomputed,
+    Computed {
+        col_apc_marginal: Vec<f32>,
+        mean_apc_mi: f32,
+        apc_coupled_pairs: Option<HoistedColumn3dContacts>,
+    },
+}
+
+/// Cohesive domain input bundle for constructing a [`HoistedClusterEpistasisTable`].
+#[derive(Clone, Debug)]
+pub struct HoistedEpistasisBuildInput {
+    pub centroid_residues: Vec<Residue>,
+    pub sampled_rows: u16,
+    pub effective_neff: f32,
+    pub col_residue_masks: Vec<[SampledRowBitmask; 21]>,
+    pub dms_delta_e: Vec<[f32; 20]>,
+    pub ultraconserved_flags: Vec<bool>,
+    pub dominant_residues: Vec<Residue>,
+    pub epistasis_report: ColumnEpistasisReport,
+    pub apc_init: ApcMiInitMode,
+}
+
 /// Cache-resident hoisted cluster epistasis and conservation lookup table
 /// (`INV-HOIST-TABLE-CACHE-1` / `INV-EPISTASIS-1024-CONTACT-APC-1`).
 ///
 /// Pre-transposes up to `1,024` sampled MSA rows into a flat `L × 21` array of [`SampledRowBitmask`]
 /// (`2,688 B` per column = `806.4 KiB` for `L = 300`, fitting inside L2 cache) alongside the
 /// per-column Dirichlet log-odds profile (`dms_delta_e`), `RM-19` ultraconserved column flags,
-/// optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, and APC background marginals.
+/// optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, and encapsulated APC background state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoistedClusterEpistasisTable {
     pub cluster_id: ClusterId,
@@ -364,11 +408,8 @@ pub struct HoistedClusterEpistasisTable {
     pub epistasis_report: ColumnEpistasisReport,
     pub gating_mode: EpistasisGatingMode,
     pub contacts_3d: Option<HoistedColumn3dContacts>,
-    /// Positive-`MI_APC` (`>= 0.05` bits, `|i - j| >= MIN_EPISTASIS_SEQ_SEP`) coupled-pair CSR
-    /// gating sequence-only [`EpistasisGatingMode::ApcBackgroundCorrected`] epistasis.
-    pub apc_coupled_pairs: Option<HoistedColumn3dContacts>,
-    pub col_apc_marginal: Vec<f32>,
-    pub mean_apc_mi: f32,
+    /// Encapsulated Dunn et al. (2008) APC background marginals and coupled-pair CSR (`INV-PERF-APC-1`).
+    pub(super) apc_background: ApcBackgroundState,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -409,65 +450,141 @@ struct PreparedDmsWindowContext {
     col_to_construct_pos1: Vec<Option<ConstructPos1>>,
 }
 
+#[inline]
+const fn sanitize_effective_neff(raw: f32) -> f32 {
+    if raw.is_finite() && raw >= 0.0 {
+        raw
+    } else {
+        0.0
+    }
+}
+
 impl HoistedClusterEpistasisTable {
-    /// Constructs a new [`HoistedClusterEpistasisTable`] from precomputed columns, automatically computing
-    /// APC marginals and defaulting to [`EpistasisGatingMode::ApcBackgroundCorrected`] until 3D contacts
-    /// are attached via [`Self::with_contacts_3d`].
+    /// Constructs a new [`HoistedClusterEpistasisTable`] from a cohesive [`HoistedEpistasisBuildInput`],
+    /// computing `col_indel_profile` in a single pass and honoring `input.apc_init` (`INV-PERF-APC-1`).
     #[must_use]
-    pub fn new(
-        centroid_residues: Vec<Residue>,
-        sampled_rows: u16,
-        col_residue_masks: Vec<[SampledRowBitmask; 21]>,
-        dms_delta_e: Vec<[f32; 20]>,
-        ultraconserved_flags: Vec<bool>,
-        dominant_residues: Vec<Residue>,
-        epistasis_report: ColumnEpistasisReport,
-    ) -> Self {
-        let cluster_id = epistasis_report.cluster_id;
-        let effective_neff = f32::from(sampled_rows);
+    pub fn from_input(input: HoistedEpistasisBuildInput) -> Self {
+        let cluster_id = input.epistasis_report.cluster_id;
+        let effective_neff = sanitize_effective_neff(input.effective_neff);
         let col_indel_profile = hoist_column_indel_profiles(
-            &centroid_residues,
-            &col_residue_masks,
-            sampled_rows,
+            &input.centroid_residues,
+            &input.col_residue_masks,
+            input.sampled_rows,
             effective_neff,
         );
-        let (col_apc_marginal, mean_apc_mi, apc_coupled_pairs) =
-            compute_apc_marginals_and_coupled_pairs_from_bitmasks(&col_residue_masks);
+        let apc_background = match input.apc_init {
+            ApcMiInitMode::ComputeIfDeep if effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF => {
+                let (col_apc_marginal, mean_apc_mi, apc_coupled_pairs) =
+                    compute_apc_marginals_and_coupled_pairs_from_bitmasks(&input.col_residue_masks);
+                ApcBackgroundState::Computed {
+                    col_apc_marginal,
+                    mean_apc_mi,
+                    apc_coupled_pairs,
+                }
+            }
+            ApcMiInitMode::ComputeIfDeep | ApcMiInitMode::DeferUntilGatingResolved => {
+                ApcBackgroundState::Uncomputed
+            }
+        };
         Self {
             cluster_id,
-            centroid_residues,
-            sampled_rows,
+            centroid_residues: input.centroid_residues,
+            sampled_rows: input.sampled_rows,
             effective_neff,
-            col_residue_masks,
+            col_residue_masks: input.col_residue_masks,
             col_indel_profile,
-            dms_delta_e,
-            ultraconserved_flags,
-            dominant_residues,
-            epistasis_report,
+            dms_delta_e: input.dms_delta_e,
+            ultraconserved_flags: input.ultraconserved_flags,
+            dominant_residues: input.dominant_residues,
+            epistasis_report: input.epistasis_report,
             gating_mode: EpistasisGatingMode::ApcBackgroundCorrected,
             contacts_3d: None,
-            apc_coupled_pairs,
-            col_apc_marginal,
-            mean_apc_mi,
+            apc_background,
         }
     }
 
-    /// Sets the effective MSA depth (`effective_neff`, clamped to `>= 0.0` when finite, else `0.0`)
-    /// governing the `EVmutation` pairwise depth gate (`effective_neff >= 64.0`) and recomputing
-    /// `col_indel_profile` (`INV-EPISTASIS-HMM-INDEL-1`).
+    /// Returns the encapsulated [`ApcBackgroundState`].
+    #[inline]
+    #[must_use]
+    pub const fn apc_background(&self) -> &ApcBackgroundState {
+        &self.apc_background
+    }
+
+    /// Returns the positive-`MI_APC` coupled-pair CSR when APC background is materialized.
+    #[inline]
+    #[must_use]
+    pub const fn apc_coupled_pairs(&self) -> Option<&HoistedColumn3dContacts> {
+        match &self.apc_background {
+            ApcBackgroundState::Computed {
+                apc_coupled_pairs, ..
+            } => apc_coupled_pairs.as_ref(),
+            ApcBackgroundState::Uncomputed => None,
+        }
+    }
+
+    /// Returns per-column APC marginal MI values (`&[]` when [`ApcBackgroundState::Uncomputed`]).
+    #[inline]
+    #[must_use]
+    pub fn col_apc_marginal(&self) -> &[f32] {
+        match &self.apc_background {
+            ApcBackgroundState::Computed {
+                col_apc_marginal, ..
+            } => col_apc_marginal.as_slice(),
+            ApcBackgroundState::Uncomputed => &[],
+        }
+    }
+
+    /// Returns mean APC mutual information (`0.0` when [`ApcBackgroundState::Uncomputed`]).
+    #[inline]
+    #[must_use]
+    pub const fn mean_apc_mi(&self) -> f32 {
+        match &self.apc_background {
+            ApcBackgroundState::Computed { mean_apc_mi, .. } => *mean_apc_mi,
+            ApcBackgroundState::Uncomputed => 0.0,
+        }
+    }
+
+    /// Clears encapsulated APC background state to [`ApcBackgroundState::Uncomputed`].
+    #[inline]
+    pub fn clear_apc_background(&mut self) {
+        self.apc_background = ApcBackgroundState::Uncomputed;
+    }
+
+    /// Enforces the canonical [`ApcBackgroundState`] bijection (`INV-PERF-APC-1`):
+    /// - Clears APC state to `Uncomputed` if `Contact3dGated` or `effective_neff < 64.0`.
+    /// - Materializes APC marginals and coupled-pair CSR iff `ApcBackgroundCorrected` and
+    ///   `effective_neff >= 64.0` and currently `Uncomputed`.
+    pub fn ensure_apc_background_computed(&mut self) {
+        if self.gating_mode == EpistasisGatingMode::Contact3dGated
+            || self.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF
+        {
+            self.apc_background = ApcBackgroundState::Uncomputed;
+            return;
+        }
+        if matches!(self.apc_background, ApcBackgroundState::Uncomputed) {
+            let (col_apc_marginal, mean_apc_mi, apc_coupled_pairs) =
+                compute_apc_marginals_and_coupled_pairs_from_bitmasks(&self.col_residue_masks);
+            self.apc_background = ApcBackgroundState::Computed {
+                col_apc_marginal,
+                mean_apc_mi,
+                apc_coupled_pairs,
+            };
+        }
+    }
+
+    /// Sets the effective MSA depth (`effective_neff`, clamped to `>= 0.0` when finite, else `0.0`),
+    /// recomputing `col_indel_profile` (`INV-EPISTASIS-HMM-INDEL-1`) and enforcing the bidirectional
+    /// [`ApcBackgroundState`] bijection (`INV-PERF-APC-1`).
     #[must_use]
     pub fn with_effective_neff(mut self, effective_neff: f32) -> Self {
-        self.effective_neff = if effective_neff.is_finite() && effective_neff >= 0.0 {
-            effective_neff
-        } else {
-            0.0
-        };
+        self.effective_neff = sanitize_effective_neff(effective_neff);
         self.col_indel_profile = hoist_column_indel_profiles(
             &self.centroid_residues,
             &self.col_residue_masks,
             self.sampled_rows,
             self.effective_neff,
         );
+        self.ensure_apc_background_computed();
         self
     }
 
@@ -479,20 +596,23 @@ impl HoistedClusterEpistasisTable {
         &self.col_indel_profile
     }
 
-    /// Attaches an optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, upgrading
-    /// `gating_mode` to [`EpistasisGatingMode::Contact3dGated`] when contact edges are present.
+    /// Attaches an optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, enforcing
+    /// the bidirectional [`ApcBackgroundState`] bijection (`INV-PERF-APC-1`):
+    /// - Non-empty 3D contacts upgrade `gating_mode` to `Contact3dGated` and clear APC state.
+    /// - `None` or an empty contact CSR sets `ApcBackgroundCorrected` and immediately materializes
+    ///   APC state when `effective_neff >= 64.0`.
     #[must_use]
     pub fn with_contacts_3d(mut self, contacts_3d: Option<HoistedColumn3dContacts>) -> Self {
         let has_3d = contacts_3d
             .as_ref()
             .is_some_and(|c| !c.neighbors.is_empty());
         self.gating_mode = if has_3d {
-            self.apc_coupled_pairs = None;
             EpistasisGatingMode::Contact3dGated
         } else {
             EpistasisGatingMode::ApcBackgroundCorrected
         };
         self.contacts_3d = contacts_3d;
+        self.ensure_apc_background_computed();
         self
     }
 
@@ -536,8 +656,7 @@ impl HoistedClusterEpistasisTable {
                 .as_ref()
                 .is_some_and(|csr| csr.are_contacting(col_a, col_b)),
             EpistasisGatingMode::ApcBackgroundCorrected => self
-                .apc_coupled_pairs
-                .as_ref()
+                .apc_coupled_pairs()
                 .is_some_and(|csr| csr.are_contacting(col_a, col_b)),
         }
     }
@@ -1499,10 +1618,12 @@ impl HoistedClusterEpistasisTable {
         let corrected_diff = match self.gating_mode {
             EpistasisGatingMode::Contact3dGated => raw_diff,
             EpistasisGatingMode::ApcBackgroundCorrected => {
-                let ma = self.col_apc_marginal.get(col_a).copied().unwrap_or(0.0);
-                let mb = self.col_apc_marginal.get(col_b).copied().unwrap_or(0.0);
-                let apc_bg = if self.mean_apc_mi > 1e-6 {
-                    (ma * mb) / self.mean_apc_mi
+                let col_apc_marginal = self.col_apc_marginal();
+                let mean_apc_mi = self.mean_apc_mi();
+                let ma = col_apc_marginal.get(col_a).copied().unwrap_or(0.0);
+                let mb = col_apc_marginal.get(col_b).copied().unwrap_or(0.0);
+                let apc_bg = if mean_apc_mi > 1e-6 {
+                    (ma * mb) / mean_apc_mi
                 } else {
                     0.0
                 };
@@ -2166,8 +2287,17 @@ mod wave_d2_glocal_tests {
             active_columns: u16::try_from(m).expect("m fits u16"),
             top_couplings: Vec::new(),
         };
-        HoistedClusterEpistasisTable::new(centroid.to_vec(), 64, masks, dms, uc, dom, report)
-            .with_effective_neff(neff)
+        HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+            centroid_residues: centroid.to_vec(),
+            sampled_rows: 64,
+            effective_neff: neff,
+            col_residue_masks: masks,
+            dms_delta_e: dms,
+            ultraconserved_flags: uc,
+            dominant_residues: dom,
+            epistasis_report: report,
+            apc_init: ApcMiInitMode::ComputeIfDeep,
+        })
     }
 
     #[test]

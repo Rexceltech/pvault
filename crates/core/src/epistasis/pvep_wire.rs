@@ -2,15 +2,35 @@
 
 use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
 use super::evaluator::{
-    ColumnEpistasisCoupling, ColumnEpistasisReport, HoistedClusterEpistasisTable,
+    ApcBackgroundState, ColumnEpistasisCoupling, ColumnEpistasisReport,
+    HoistedClusterEpistasisTable,
 };
 use super::indel_hmm::hoist_column_indel_profiles;
-use super::msa_mi::SampledRowBitmask;
+use super::msa_mi::{SampledRowBitmask, compute_apc_marginals_and_coupled_pairs_from_bitmasks};
 use super::{
-    MAX_EPISTASIS_SAMPLED_ROWS, PVEP_HEADER_BYTES, SAMPLED_ROW_BITMASK_WORDS, WIRE_MAGIC_EPISTASIS,
-    WIRE_VERSION_EPISTASIS,
+    MAX_EPISTASIS_SAMPLED_ROWS, MIN_EPISTASIS_PAIRWISE_NEFF, PVEP_HEADER_BYTES,
+    SAMPLED_ROW_BITMASK_WORDS, WIRE_MAGIC_EPISTASIS, WIRE_VERSION_EPISTASIS,
 };
 use crate::types::{CentroidCol0, ClusterId, Residue};
+
+#[derive(Copy, Clone)]
+struct PvepEncodeHeaderFields {
+    sampled_rows: u16,
+    words_per_mask: u16,
+    nnz_masks: u32,
+    n_contacts: u32,
+    mean_apc_mi: f32,
+    cutoff_angstroms: f32,
+}
+
+struct PvepEncodeSections<'a> {
+    sparse_words: &'a [u64],
+    sparse_cols: &'a [u16],
+    sparse_slots: &'a [u8],
+    col_apc_marginal: &'a [f32],
+    contact_offsets: &'a [u32],
+    contact_neighbors: &'a [u16],
+}
 
 impl HoistedClusterEpistasisTable {
     /// Encodes this [`HoistedClusterEpistasisTable`] into the compact, descending-alignment `PVEP`
@@ -28,10 +48,34 @@ impl HoistedClusterEpistasisTable {
         let (sparse_cols, sparse_slots, sparse_words) =
             self.collect_sparse_bitmask_entries(c_len, words_per_mask);
 
+        let fallback_apc = if self.gating_mode == EpistasisGatingMode::ApcBackgroundCorrected
+            && self.effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF
+            && matches!(self.apc_background, ApcBackgroundState::Uncomputed)
+        {
+            Some(compute_apc_marginals_and_coupled_pairs_from_bitmasks(
+                &self.col_residue_masks,
+            ))
+        } else {
+            None
+        };
+        let (col_apc_marginal, mean_apc_mi, apc_csr): (
+            &[f32],
+            f32,
+            Option<&HoistedColumn3dContacts>,
+        ) = if let Some((ref marg, mean, ref csr)) = fallback_apc {
+            (marg.as_slice(), mean, csr.as_ref())
+        } else {
+            (
+                self.col_apc_marginal(),
+                self.mean_apc_mi(),
+                self.apc_coupled_pairs(),
+            )
+        };
+
         let nnz_masks = sparse_cols.len() as u32;
         let active_csr = match self.gating_mode {
             EpistasisGatingMode::Contact3dGated => self.contacts_3d.as_ref(),
-            EpistasisGatingMode::ApcBackgroundCorrected => self.apc_coupled_pairs.as_ref(),
+            EpistasisGatingMode::ApcBackgroundCorrected => apc_csr,
         };
         let (contact_offsets, contact_neighbors, cutoff_angstroms) = match active_csr {
             Some(csr) if csr.offsets.len() == c_len + 1 => (
@@ -60,19 +104,25 @@ impl HoistedClusterEpistasisTable {
         let mut out = Vec::with_capacity(total_bytes);
         self.write_pvep_header(
             &mut out,
-            sampled_rows,
-            words_per_mask as u16,
-            nnz_masks,
-            n_contacts,
-            cutoff_angstroms,
+            PvepEncodeHeaderFields {
+                sampled_rows,
+                words_per_mask: words_per_mask as u16,
+                nnz_masks,
+                n_contacts,
+                mean_apc_mi,
+                cutoff_angstroms,
+            },
         );
         self.write_pvep_aligned_sections(
             &mut out,
-            &sparse_words,
-            &sparse_cols,
-            &sparse_slots,
-            contact_offsets,
-            contact_neighbors,
+            &PvepEncodeSections {
+                sparse_words: &sparse_words,
+                sparse_cols: &sparse_cols,
+                sparse_slots: &sparse_slots,
+                col_apc_marginal,
+                contact_offsets,
+                contact_neighbors,
+            },
         );
         out
     }
@@ -108,31 +158,23 @@ impl HoistedClusterEpistasisTable {
         clippy::cast_possible_truncation,
         reason = "c_len <= 65535 and top_couplings.len() <= 65535 fit in u16"
     )]
-    fn write_pvep_header(
-        &self,
-        out: &mut Vec<u8>,
-        sampled_rows: u16,
-        words_per_mask: u16,
-        nnz_masks: u32,
-        n_contacts: u32,
-        cutoff_angstroms: f32,
-    ) {
+    fn write_pvep_header(&self, out: &mut Vec<u8>, hdr: PvepEncodeHeaderFields) {
         let c_len = self.centroid_residues.len() as u16;
         let n_couplings = self.epistasis_report.top_couplings.len() as u16;
         out.extend_from_slice(&WIRE_MAGIC_EPISTASIS);
         out.push(WIRE_VERSION_EPISTASIS);
         out.push(self.gating_mode as u8);
-        out.extend_from_slice(&sampled_rows.to_le_bytes());
+        out.extend_from_slice(&hdr.sampled_rows.to_le_bytes());
         out.extend_from_slice(&self.cluster_id.get().to_le_bytes());
         out.extend_from_slice(&c_len.to_le_bytes());
-        out.extend_from_slice(&words_per_mask.to_le_bytes());
-        out.extend_from_slice(&nnz_masks.to_le_bytes());
-        out.extend_from_slice(&n_contacts.to_le_bytes());
+        out.extend_from_slice(&hdr.words_per_mask.to_le_bytes());
+        out.extend_from_slice(&hdr.nnz_masks.to_le_bytes());
+        out.extend_from_slice(&hdr.n_contacts.to_le_bytes());
         out.extend_from_slice(&n_couplings.to_le_bytes());
         out.extend_from_slice(&self.epistasis_report.active_columns.to_le_bytes());
         out.extend_from_slice(&self.epistasis_report.evaluated_seqs.to_le_bytes());
-        out.extend_from_slice(&self.mean_apc_mi.to_le_bytes());
-        out.extend_from_slice(&cutoff_angstroms.to_le_bytes());
+        out.extend_from_slice(&hdr.mean_apc_mi.to_le_bytes());
+        out.extend_from_slice(&hdr.cutoff_angstroms.to_le_bytes());
         let neff_clean = if self.effective_neff.is_finite() && self.effective_neff >= 0.0 {
             self.effective_neff
         } else {
@@ -143,19 +185,11 @@ impl HoistedClusterEpistasisTable {
         debug_assert_eq!(out.len(), PVEP_HEADER_BYTES);
     }
 
-    fn write_pvep_aligned_sections(
-        &self,
-        out: &mut Vec<u8>,
-        sparse_words: &[u64],
-        sparse_cols: &[u16],
-        sparse_slots: &[u8],
-        contact_offsets: &[u32],
-        contact_neighbors: &[u16],
-    ) {
+    fn write_pvep_aligned_sections(&self, out: &mut Vec<u8>, sections: &PvepEncodeSections<'_>) {
         let c_len = self.centroid_residues.len();
         let couplings = &self.epistasis_report.top_couplings;
 
-        for &w in sparse_words {
+        for &w in sections.sparse_words {
             out.extend_from_slice(&w.to_le_bytes());
         }
         for col in 0..c_len {
@@ -165,11 +199,11 @@ impl HoistedClusterEpistasisTable {
             }
         }
         for col in 0..c_len {
-            let m = self.col_apc_marginal.get(col).copied().unwrap_or(0.0);
+            let m = sections.col_apc_marginal.get(col).copied().unwrap_or(0.0);
             out.extend_from_slice(&m.to_le_bytes());
         }
-        if contact_offsets.len() == c_len + 1 {
-            for &off in contact_offsets {
+        if sections.contact_offsets.len() == c_len + 1 {
+            for &off in sections.contact_offsets {
                 out.extend_from_slice(&off.to_le_bytes());
             }
         } else {
@@ -182,17 +216,17 @@ impl HoistedClusterEpistasisTable {
             out.extend_from_slice(&c.mi_apc_bits.to_le_bytes());
             out.extend_from_slice(&c.distance_angstroms.unwrap_or(f32::NAN).to_le_bytes());
         }
-        for &col_idx in sparse_cols {
+        for &col_idx in sections.sparse_cols {
             out.extend_from_slice(&col_idx.to_le_bytes());
         }
-        for &nbr in contact_neighbors {
+        for &nbr in sections.contact_neighbors {
             out.extend_from_slice(&nbr.to_le_bytes());
         }
         for c in couplings {
             out.extend_from_slice(&c.col_i.get().to_le_bytes());
             out.extend_from_slice(&c.col_j.get().to_le_bytes());
         }
-        out.extend_from_slice(sparse_slots);
+        out.extend_from_slice(sections.sparse_slots);
         for &r in &self.centroid_residues {
             out.push(r.as_u8());
         }
@@ -256,10 +290,21 @@ impl HoistedClusterEpistasisTable {
             cutoff_angstroms: hdr.cutoff_angstroms,
         };
         csr_table.validate(hdr.c_len)?;
-        let (contacts_3d, apc_coupled_pairs) = match hdr.gating_mode {
-            EpistasisGatingMode::Contact3dGated => (Some(csr_table), None),
+        let (contacts_3d, apc_background) = match hdr.gating_mode {
+            EpistasisGatingMode::Contact3dGated => {
+                (Some(csr_table), ApcBackgroundState::Uncomputed)
+            }
             EpistasisGatingMode::ApcBackgroundCorrected => {
-                (None, (hdr.n_contacts > 0).then_some(csr_table))
+                let apc_state = if hdr.effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF {
+                    ApcBackgroundState::Computed {
+                        col_apc_marginal,
+                        mean_apc_mi: hdr.mean_apc_mi,
+                        apc_coupled_pairs: (hdr.n_contacts > 0).then_some(csr_table),
+                    }
+                } else {
+                    ApcBackgroundState::Uncomputed
+                };
+                (None, apc_state)
             }
         };
 
@@ -288,9 +333,7 @@ impl HoistedClusterEpistasisTable {
             },
             gating_mode: hdr.gating_mode,
             contacts_3d,
-            apc_coupled_pairs,
-            col_apc_marginal,
-            mean_apc_mi: hdr.mean_apc_mi,
+            apc_background,
         })
     }
 }

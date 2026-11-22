@@ -171,23 +171,23 @@ pub fn align_query_to_centroid_with_threshold(
 const MAX_UNBANDED_PASS1_PCT_ID_LEN: usize = 2048;
 const BANDED_PASS1_MARGIN_COLS: usize = 128;
 
-/// Computes exact aligned sequence identity (`0..=100`, integer floor `(matches * 100) / aligned_cols`)
+/// Computes exact aligned match and column counts (`DpPathStats { matches, aligned_cols }`)
 /// between `query` and `target` using 1D-row Pass-1 affine-gap BLOSUM62 Gotoh DP (zero 2D traceback
-/// allocation, reusing `scratch`).
+/// allocation, reusing `scratch`, `INV-PERF-SIBLING-3`).
 ///
 /// - For `max(query.len(), target.len()) <= 2048`, executes full 1D-row Pass-1 Gotoh DP bit-for-bit
-///   matching [`align_query_to_centroid`]'s `pct_id`.
+///   matching [`align_query_to_centroid`]'s `(matches, aligned_cols)`.
 /// - For `max(query.len(), target.len()) > 2048` with `min(query.len(), target.len()) <= u16::MAX`,
 ///   executes banded 1D-row Pass-1 Gotoh DP with half-band `|query.len() - target.len()| + 128`,
 ///   covering full-length constructs and `1.15x` orthologs up to `65,535` aa with `O(L)` memory.
 /// - Returns `None` if either sequence is empty or `min(query.len(), target.len()) > u16::MAX`
 ///   (explicit `DpPathStats` `u16` bitfield overflow guard).
 #[must_use]
-pub fn align_pct_id_pass1(
+pub fn align_pass1_stats(
     query: &[Residue],
     target: &[Residue],
     scratch: &mut AlignerScratch,
-) -> Option<u8> {
+) -> Option<DpPathStats> {
     let q_len = query.len();
     let t_len = target.len();
     if q_len == 0 || t_len == 0 || u16::try_from(q_len.min(t_len)).is_err() {
@@ -199,6 +199,18 @@ pub fn align_pct_id_pass1(
     } else {
         score_and_stats_pass1_banded(query, target, scratch)
     };
+    Some(stats)
+}
+
+/// Computes exact aligned sequence identity (`0..=100`, integer floor `(matches * 100) / aligned_cols`)
+/// between `query` and `target` using [`align_pass1_stats`].
+#[must_use]
+pub fn align_pct_id_pass1(
+    query: &[Residue],
+    target: &[Residue],
+    scratch: &mut AlignerScratch,
+) -> Option<u8> {
+    let stats = align_pass1_stats(query, target, scratch)?;
     let pct_id = (usize::from(stats.matches) * 100)
         .checked_div(usize::from(stats.aligned_cols))
         .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
@@ -516,4 +528,55 @@ fn align_with_trace_into_scratch_with_options(
         aln.core_pct_id = aln.compute_core_pct_id(bins);
     }
     aln
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_aa(s: &str) -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    }
+
+    #[test]
+    fn test_align_pass1_stats_matches_full_traceback_bit_for_bit() {
+        let mut scratch = AlignerScratch::new();
+        let base = parse_aa(
+            "MKVLWALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELKAYKSELEEQLTPVAEETRARLSKELQAAQARLGADMEDVCGRLVQYRGEVQAMLGQSTEELRVRLASHLRKLRKRLLRDADDLQKRLAVYQAGAREGAERGLSAIRERLGPLVEQGRVRAATVGSLAGQPLQERAQAWGERLRARMEEMGSRTRDRLDEVKEQVAEVRAKLEEQAQQIRLQAEAFQARLKSWFEPLVEDMQRQWAGLVEKVQAAVGTSAAPVPSDNH",
+        );
+        // 1. Missing loop deletion (crystal disorder)
+        let mut del_loop = base.clone();
+        del_loop.drain(80..95);
+        // 2. Adversarial scattered 1-aa insertions
+        let mut multi_ins = Vec::new();
+        for (i, &r) in base[..120].iter().enumerate() {
+            multi_ins.push(r);
+            if i % 10 == 4 {
+                multi_ins.push(Residue::G);
+            }
+        }
+        // 3. Paralog (~50% id)
+        let mut paralog = base[..140].to_vec();
+        for i in (0..paralog.len()).step_by(2) {
+            paralog[i] = Residue::ALL[(paralog[i].as_usize() + 5) % 20];
+        }
+
+        for (a, b) in [
+            (&base[..], &del_loop[..]),
+            (&del_loop[..], &base[..]),
+            (&base[..120], &multi_ins[..]),
+            (&base[..140], &paralog[..]),
+        ] {
+            let stats = align_pass1_stats(a, b, &mut scratch).expect("non-empty pass1 stats");
+            let full = align_query_to_centroid(a, b);
+            assert_eq!(usize::from(stats.aligned_cols), full.aligned_cols());
+            let pass1_pct = (usize::from(stats.matches) * 100)
+                .checked_div(usize::from(stats.aligned_cols))
+                .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+            assert_eq!(pass1_pct, full.pct_id_aligned);
+        }
+        assert!(align_pass1_stats(&[], &base, &mut scratch).is_none());
+    }
 }

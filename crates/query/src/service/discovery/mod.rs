@@ -845,16 +845,10 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             top_k
         };
-        let mut hoisted = self.reader.build_hoisted_epistasis_table_with_dims(
-            cluster_id,
-            &clade,
-            filtered_seqs,
-            max_active_cols,
-            candidate_top_k,
-        )?;
 
-        // Shallow-cluster gate: pool homologous match columns directly when `primary_neff < 30.0`
-        // (never pooling deep clusters `>= 30.0`), strictly scoped to `filtered_seqs ∩ universe_mask`.
+        // Shallow-cluster gate (`INV-PERF-APC-1`): attempt pooling BEFORE building the primary
+        // hoisted table so shallow clusters (`neff < 30.0`) do not build & discard a primary table.
+        let mut hoisted_opt: Option<crate::reader::HoistedClusterEpistasisTable> = None;
         if clade.neff < POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD {
             let scoped_filter: Option<RoaringBitmap> = match (filtered_seqs, self.universe_mask()) {
                 (Some(f), Some(u)) => Some(f & u),
@@ -867,6 +861,7 @@ impl<S: VaultStorage> VaultService<S> {
                 filtered_seqs: scoped_filter.as_ref(),
                 max_active_cols,
                 top_k: candidate_top_k,
+                apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
                 ..PooledEpistasisParams::default()
             };
             if let Ok(Some(pooled)) =
@@ -875,9 +870,23 @@ impl<S: VaultStorage> VaultService<S> {
                 && pooled.clade_profile.neff > clade.neff
             {
                 clade = pooled.clade_profile;
-                hoisted = pooled.hoisted;
+                hoisted_opt = Some(pooled.hoisted);
             }
         }
+        let mut hoisted = match hoisted_opt {
+            Some(h) => h,
+            None => self.reader.build_hoisted_epistasis_table_with_spec(
+                crate::reader::HoistedTableBuildSpec {
+                    cluster_id,
+                    clade_profile: &clade,
+                    filtered_seqs,
+                    epistasis_report: None,
+                    max_active_cols,
+                    top_k: candidate_top_k,
+                    apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
+                },
+            )?,
+        };
 
         let ca_coords = precomputed_3d
             .and_then(|p3d_ctx| {
@@ -892,6 +901,7 @@ impl<S: VaultStorage> VaultService<S> {
             Self::annotate_coupling_3d_distances(&mut hoisted.epistasis_report, &ca_coords);
             Self::apply_3d_contact_gating_or_fallback(&mut hoisted, &ca_coords);
         }
+        hoisted.ensure_apc_background_computed();
         hoisted.epistasis_report.top_couplings.truncate(top_k);
         Ok((clade, hoisted))
     }
@@ -923,6 +933,7 @@ impl<S: VaultStorage> VaultService<S> {
             filtered_seqs: scoped_filter.as_ref(),
             max_active_cols,
             top_k: candidate_top_k,
+            apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
             ..PooledEpistasisParams::default()
         };
         let Some(mut pooled) =
@@ -936,6 +947,7 @@ impl<S: VaultStorage> VaultService<S> {
             Self::annotate_coupling_3d_distances(&mut pooled.hoisted.epistasis_report, &ca_coords);
             Self::apply_3d_contact_gating_or_fallback(&mut pooled.hoisted, &ca_coords);
         }
+        pooled.hoisted.ensure_apc_background_computed();
         pooled
             .hoisted
             .epistasis_report
@@ -964,7 +976,7 @@ impl<S: VaultStorage> VaultService<S> {
             hoisted.epistasis_report.top_couplings = gated_couplings;
             hoisted.gating_mode = EpistasisGatingMode::Contact3dGated;
             hoisted.contacts_3d = Some(contacts);
-            hoisted.apc_coupled_pairs = None;
+            hoisted.clear_apc_background();
         }
     }
 
