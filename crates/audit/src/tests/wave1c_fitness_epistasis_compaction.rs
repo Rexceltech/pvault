@@ -501,10 +501,98 @@ fn wave1c_cross_chain_uniform_opt_out_skipped_collapsing_and_count_parity() {
         .collect();
     assert_eq!(nglyc_rows.len(), 1);
     assert_eq!(nglyc_rows[0].chain_id, None);
+    assert_eq!(
+        nglyc_rows[0].category,
+        ConstructDiagnosticCategory::ChemicalLiability
+    );
     assert!(
         diags_cyto
             .iter()
             .any(|d| d.code == "SURFACE_3D_SKIPPED" && d.chain_id == Some(1))
+    );
+}
+
+#[test]
+fn wave1c_end_to_end_two_chain_audit_collapses_opt_out_skipped_with_exact_categories_and_parity() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ins_a = "GIVEQCCTSICSLYQLENYCN";
+    let ins_b = "FVNQHLCGSHLVEALYLVCGERGFFYTPKT";
+    let sto =
+        format!("# STOCKHOLM 1.0\n#=GF ID InsFam\n#=GF AC PF00049.1\nINS_A_REF {ins_a}\n//\n");
+    let svc = open_sto_service(&tmp, "ins_ab.pvault", &sto);
+    let fasta = format!(">INS_A\n{ins_a}\n>INS_B\n{ins_b}");
+
+    // 1. Cytosolic (!include_rescue): collapses PROSS_RESCUE_SKIPPED & SECRETED_NGLYC_SKIPPED
+    //    preserving exact ChemicalLiability category and skipped_count parity.
+    let mut q_cyto = ConstructAuditQuery::new(&fasta);
+    q_cyto.intent = ConstructCompartmentIntent::Cytosolic;
+    let rep_cyto = svc.audit_construct(&q_cyto).expect("cytosolic ins_ab");
+    let cyto_pross: Vec<_> = rep_cyto
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "PROSS_RESCUE_SKIPPED")
+        .collect();
+    assert_eq!(cyto_pross.len(), 1);
+    assert_eq!(cyto_pross[0].chain_id, None);
+    let cyto_nglyc: Vec<_> = rep_cyto
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "SECRETED_NGLYC_SKIPPED")
+        .collect();
+    assert_eq!(cyto_nglyc.len(), 1);
+    assert_eq!(cyto_nglyc[0].chain_id, None);
+    assert_eq!(
+        cyto_nglyc[0].category,
+        ConstructDiagnosticCategory::ChemicalLiability
+    );
+    assert_eq!(
+        rep_cyto.skipped_count,
+        rep_cyto
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == ConstructDiagnosticSeverity::Skipped)
+            .count()
+    );
+
+    // 2. Secreted (!include_rescue): collapses PROSS_RESCUE_SKIPPED,
+    //    CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED, AND N_DEGRON_SKIPPED (which carries nterm_span).
+    let mut q_sec = ConstructAuditQuery::new(&fasta);
+    q_sec.intent = ConstructCompartmentIntent::Secreted;
+    let rep_sec = svc.audit_construct(&q_sec).expect("secreted ins_ab");
+    for (code, expected_cat) in [
+        (
+            "PROSS_RESCUE_SKIPPED",
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+        ),
+        (
+            "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED",
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+        ),
+        (
+            "N_DEGRON_SKIPPED",
+            ConstructDiagnosticCategory::CleavageAndTermini,
+        ),
+    ] {
+        let rows: Vec<_> = rep_sec
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "Secreted 2-chain audit must collapse {code} into 1 complex row: {rows:?}"
+        );
+        assert_eq!(rows[0].chain_id, None);
+        assert_eq!(rows[0].category, expected_cat);
+    }
+    assert_eq!(
+        rep_sec.skipped_count,
+        rep_sec
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == ConstructDiagnosticSeverity::Skipped)
+            .count()
     );
 }
 

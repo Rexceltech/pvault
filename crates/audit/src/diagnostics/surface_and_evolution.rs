@@ -999,13 +999,57 @@ pub(crate) fn append_novelty_diagnostics(
     }
 }
 
+/// Specification for a report-level uniform opt-out `Skipped` diagnostic eligible for
+/// multi-chain collapsing (`INV-W1C-7`).
+struct OptOutSkippedCollapseRule {
+    code: &'static str,
+    enabled: bool,
+    category: ConstructDiagnosticCategory,
+    require_no_span: bool,
+}
+
+impl OptOutSkippedCollapseRule {
+    #[inline]
+    fn matches_chain_row(&self, d: &ConstructDiagnosticItemDto, chain_id: u32) -> bool {
+        d.chain_id == Some(chain_id)
+            && d.severity == ConstructDiagnosticSeverity::Skipped
+            && d.code == self.code
+            && d.action_kind.is_none()
+            && (!self.require_no_span || d.span.is_none())
+    }
+
+    fn format_collapsed_message(
+        &self,
+        unique_chains: usize,
+        intent: ConstructCompartmentIntent,
+    ) -> String {
+        match self.code {
+            "PROSS_RESCUE_SKIPPED" => format!(
+                "All {unique_chains} unique chains: mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
+            ),
+            "SECRETED_NGLYC_SKIPPED" => format!(
+                "All {unique_chains} unique chains: expression intent is '{}' (not Secreted/Membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped.",
+                intent.as_str()
+            ),
+            "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED" => format!(
+                "All {unique_chains} unique chains: expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol solubility prediction skipped.",
+                intent.as_str()
+            ),
+            _ => format!(
+                "All {unique_chains} unique chains: cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Secreted intent."
+            ),
+        }
+    }
+}
+
 /// On multi-chain reports (`>= 2` non-duplicate chains), collapses identical report-level opt-out
 /// `Skipped` diagnostics shared by ALL non-duplicate chains into one concise complex-scoped
 /// (`chain_id: None`) `Skipped` diagnostic (`INV-W1C-7`).
 ///
-/// Strictly gated by report-level opt-out flags so chain-specific abstentions (e.g.,
-/// `PROSS_RESCUE_SKIPPED` when `include_rescue == true` due to `NoLinked3d` vs. `ShallowClade`,
-/// or `CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED` under `Cytosolic` due to `< 20 aa`) are never
+/// Zero-allocation fast exit on single-chain or single-representative homomer reports. Strictly
+/// gated by report-level opt-out flags so chain-specific abstentions (e.g., `PROSS_RESCUE_SKIPPED`
+/// when `include_rescue == true` due to `NoLinked3d` vs. `ShallowClade`, or
+/// `CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED` under `Cytosolic` due to `< 20 aa`) are never
 /// collapsed.
 pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
     chains: &[ChainViabilityDto],
@@ -1013,83 +1057,71 @@ pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
     include_rescue: bool,
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    if chains
+        .iter()
+        .filter(|c| c.identical_to_chain_id.is_none())
+        .take(2)
+        .count()
+        < 2
+    {
+        return;
+    }
     let non_dup_ids: Vec<u32> = chains
         .iter()
         .filter(|c| c.identical_to_chain_id.is_none())
         .map(|c| c.chain_id)
         .collect();
-    if non_dup_ids.len() < 2 {
-        return;
-    }
     let n = non_dup_ids.len();
-    let candidates: [(&str, bool, ConstructDiagnosticCategory, String); 4] = [
-        (
-            "PROSS_RESCUE_SKIPPED",
-            !include_rescue,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            format!(
-                "All {n} unique chains: mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
-            ),
-        ),
-        (
-            "SECRETED_NGLYC_SKIPPED",
-            intent == ConstructCompartmentIntent::Cytosolic,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            format!(
-                "All {n} unique chains: expression intent is '{}' (not Secreted/Membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped.",
-                intent.as_str()
-            ),
-        ),
-        (
-            "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED",
-            matches!(
+    let rules = [
+        OptOutSkippedCollapseRule {
+            code: "PROSS_RESCUE_SKIPPED",
+            enabled: !include_rescue,
+            category: ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            require_no_span: true,
+        },
+        OptOutSkippedCollapseRule {
+            code: "SECRETED_NGLYC_SKIPPED",
+            enabled: intent == ConstructCompartmentIntent::Cytosolic,
+            category: ConstructDiagnosticCategory::ChemicalLiability,
+            require_no_span: true,
+        },
+        OptOutSkippedCollapseRule {
+            code: "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED",
+            enabled: matches!(
                 intent,
                 ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
             ),
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            format!(
-                "All {n} unique chains: expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol solubility prediction skipped.",
-                intent.as_str()
-            ),
-        ),
-        (
-            "N_DEGRON_SKIPPED",
-            intent == ConstructCompartmentIntent::Secreted,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            format!(
-                "All {n} unique chains: cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Secreted intent."
-            ),
-        ),
+            category: ConstructDiagnosticCategory::BufferAndIsoelectric,
+            require_no_span: true,
+        },
+        OptOutSkippedCollapseRule {
+            code: "N_DEGRON_SKIPPED",
+            enabled: intent == ConstructCompartmentIntent::Secreted,
+            category: ConstructDiagnosticCategory::CleavageAndTermini,
+            // Real `N_DEGRON_SKIPPED` rows carry per-chain `nterm_span` (`Some(1..=2)`).
+            require_no_span: false,
+        },
     ];
 
-    for (code, enabled, category, message) in candidates {
-        if !enabled {
+    for rule in &rules {
+        if !rule.enabled {
             continue;
         }
-        let all_chains_present = non_dup_ids.iter().all(|&cid| {
-            diagnostics.iter().any(|d| {
-                d.chain_id == Some(cid)
-                    && d.severity == ConstructDiagnosticSeverity::Skipped
-                    && d.code == code
-                    && d.span.is_none()
-                    && d.action_kind.is_none()
-            })
-        });
+        let all_chains_present = non_dup_ids
+            .iter()
+            .all(|&cid| diagnostics.iter().any(|d| rule.matches_chain_row(d, cid)));
         if !all_chains_present {
             continue;
         }
         diagnostics.retain(|d| {
-            !(d.severity == ConstructDiagnosticSeverity::Skipped
-                && d.code == code
-                && d.span.is_none()
-                && d.action_kind.is_none()
-                && d.chain_id.is_some_and(|cid| non_dup_ids.contains(&cid)))
+            !d.chain_id
+                .is_some_and(|cid| non_dup_ids.contains(&cid) && rule.matches_chain_row(d, cid))
         });
         diagnostics.push(ConstructDiagnosticItemDto::for_complex(
             ConstructDiagnosticSeverity::Skipped,
-            category,
-            code,
-            message,
+            rule.category,
+            rule.code,
+            rule.format_collapsed_message(n, intent),
         ));
     }
 }
