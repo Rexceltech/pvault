@@ -472,6 +472,7 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
 
     let cropped_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &chain,
+        vault_name: None,
         execution_mode: super::super::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Secreted,
         is_multimer: false,

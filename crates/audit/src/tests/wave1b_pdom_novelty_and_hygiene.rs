@@ -213,6 +213,7 @@ fn make_chain_diag_input(
 ) -> ChainDiagnosticsInput<'_> {
     ChainDiagnosticsInput {
         chain,
+        vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
         intent,
         is_multimer: false,

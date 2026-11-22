@@ -49,6 +49,7 @@ const _: () = assert!(core::mem::size_of::<Option<CytoplasmicNTermAlignment>>() 
 
 pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) chain: &'a ChainViabilityDto,
+    pub(super) vault_name: Option<&'a str>,
     pub(super) execution_mode: ChainAuditExecutionMode,
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) is_multimer: bool,
@@ -116,6 +117,7 @@ pub(super) fn build_single_chain_diagnostics(
     append_chain_evolutionary_diagnostics(
         input.chain,
         &EvolutionaryDiagnosticsCtx {
+            vault_name: input.vault_name,
             execution_mode: input.execution_mode,
             include_rescue: input.include_rescue,
             ortholog_ctx: input.ortholog_ctx,

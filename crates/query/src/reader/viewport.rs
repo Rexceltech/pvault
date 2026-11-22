@@ -147,6 +147,69 @@ pub fn project_model_atom_contacts_to_centroid_cols(
     out
 }
 
+/// Minimum aligned residue pairs (`30`) required to trust a `ModelAtom -> CentroidCol` 3D core
+/// burial projection (`INV-W3B-BURIED-CORE-DELETION-3`).
+const MIN_3D_CORE_PROJECTION_ALIGNED_PAIRS: usize = 30;
+
+/// Per-column 3D structural burial state projected from Kabsch-Sander (1983) DSSP, Hamelryck (2005)
+/// `HSE-up`, and per-residue 3D quality (`pLDDT >= 70` / Carugo-Argos B-factor z-score)
+/// (`INV-W3B-BURIED-CORE-DELETION-3`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum Centroid3dCoreState {
+    /// Unmapped, low-confidence (`pLDDT < 70` / high B-factor), or DSSP `Coil`.
+    #[default]
+    None,
+    /// Reliable DSSP `Helix`/`Sheet` with `HSE-up <= 12` (outer face of a folded element).
+    StructuredExposed,
+    /// Reliable DSSP `Helix`/`Sheet` with `HSE-up > 12` (buried hydrophobic core).
+    StructuredBuried,
+}
+
+/// Projects per-atom 3D DSSP + `HSE-up` core states (`len == active_3d_residues.len()`) onto
+/// `0-based` cluster centroid columns via [`FrameProjection<ModelAtom, CentroidCol>`], enforcing
+/// strict length bijection and the `>= 30 aa && >= 40%` 1D identity homology floor
+/// (`INV-W3B-BURIED-CORE-DELETION-3`).
+#[must_use]
+pub fn project_model_atom_core_states_to_centroid_cols(
+    active_3d_residues: &[Residue],
+    centroid_residues: &[Residue],
+    atom_states: &[Centroid3dCoreState],
+) -> Vec<Centroid3dCoreState> {
+    if active_3d_residues.is_empty()
+        || centroid_residues.is_empty()
+        || active_3d_residues.len() != atom_states.len()
+    {
+        return Vec::new();
+    }
+    let proj =
+        FrameProjection::<ModelAtom, CentroidCol>::build(active_3d_residues, centroid_residues);
+    let mut aligned_pairs = 0usize;
+    let mut exact_matches = 0usize;
+    let mut out = vec![Centroid3dCoreState::None; centroid_residues.len()];
+    for (a_idx, &a_res) in active_3d_residues.iter().enumerate() {
+        let Some(c0) = ModelAtomIdx0::try_from_usize(a_idx).and_then(|a| proj.project_0based(a))
+        else {
+            continue;
+        };
+        let c = c0.as_usize();
+        if let Some(&c_res) = centroid_residues.get(c) {
+            aligned_pairs += 1;
+            if a_res == c_res {
+                exact_matches += 1;
+            }
+            if atom_states[a_idx] != Centroid3dCoreState::None {
+                out[c] = atom_states[a_idx];
+            }
+        }
+    }
+    if aligned_pairs < MIN_3D_CORE_PROJECTION_ALIGNED_PAIRS
+        || exact_matches.saturating_mul(5) < aligned_pairs.saturating_mul(2)
+    {
+        return Vec::new();
+    }
+    out
+}
+
 /// Unified domain-envelope alignment and violation report shared by `audit`, MCP, and viewport surfaces.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConstructDomainEvaluation {
@@ -606,6 +669,15 @@ fn project_query_onto_centroid_columns(
     q_to_c: &SequenceDelta,
     cols: CentroidColSpan0,
 ) -> ProjectedQueryColumns {
+    project_query_onto_centroid_columns_with_3d_core(spec, q_to_c, cols, Vec::new)
+}
+
+fn project_query_onto_centroid_columns_with_3d_core(
+    spec: &ConstructViolationEvalSpec<'_>,
+    q_to_c: &SequenceDelta,
+    cols: CentroidColSpan0,
+    buried_core_provider: impl FnOnce() -> Vec<Centroid3dCoreState>,
+) -> ProjectedQueryColumns {
     let query = spec.query;
     let centroid = spec.centroid;
     let c_len = centroid.len();
@@ -668,8 +740,12 @@ fn project_query_onto_centroid_columns(
     }
 
     let envelope = AlignedDomainEnvelope::compute(centroid, &query_at_centroid_col);
-    let (violations, has_unanchored_impossible_site) =
-        collect_construct_violations(&query_at_centroid_col, &envelope, spec);
+    let (violations, has_unanchored_impossible_site) = collect_construct_violations_with_3d_core(
+        &query_at_centroid_col,
+        &envelope,
+        spec,
+        buried_core_provider,
+    );
     let aligned_cols: Vec<u8> = query_at_centroid_col
         .iter()
         .map(|entry| entry.map_or(b'-', |(_, r)| r.to_ascii_upper()))
@@ -984,25 +1060,41 @@ fn has_local_register_coherence(
     aligned_flanks > 0 && positive_flanks >= 2.min(aligned_flanks)
 }
 
-fn build_multi_col_internal_deletion_mask(
+/// Minimum unbroken internal deletion run length (`3 aa`: shortest β-strand segment or ~1 α-helix
+/// turn) required to activate 3D DSSP + HSE-up buried core deletion detection
+/// (`INV-W3B-BURIED-CORE-DELETION-3`).
+const MIN_3D_BURIED_CORE_DEL_RUN_LEN: usize = 3;
+/// Minimum buried, structured, non-gapped core columns inside one unbroken `>= 3 aa` internal
+/// deletion run required to escalate to `UltraconservedError` (`INV-W3B-BURIED-CORE-DELETION-3`).
+const MIN_3D_BURIED_CORE_DEL_COLS: usize = 2;
+/// Minimum evolutionary clade occupancy (`>= 0.85`) proving natural homologs do not delete the
+/// buried core element (`INV-W3B-BURIED-CORE-DELETION-3`).
+const MIN_3D_BURIED_CORE_DEL_OCCUPANCY: f32 = 0.85;
+/// Minimum clade effective depth (`Neff > 1.5`, non-singleton) required before evolutionary
+/// non-gappability can corroborate a 3D buried core deletion.
+const MIN_3D_BURIED_CORE_DEL_NEFF: f32 = 1.5;
+
+#[inline]
+fn passes_3d_core_del_clade_gate(col_stat: &ColumnConservationStats) -> bool {
+    col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
+        && col_stat.occupancy >= MIN_3D_BURIED_CORE_DEL_OCCUPANCY
+}
+
+fn has_candidate_3d_buried_deletion_run(
     c_len: usize,
     prof: &CladeConservationProfile,
     query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
     envelope: &AlignedDomainEnvelope,
-) -> Vec<bool> {
-    let mut mask = vec![false; c_len];
-    let Some((first_c, last_c)) = envelope.anchored_centroid_span else {
-        return mask;
-    };
-    if last_c <= first_c + 3 {
-        return mask;
+) -> bool {
+    if prof.neff <= MIN_3D_BURIED_CORE_DEL_NEFF {
+        return false;
     }
-    // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7: within each unbroken internal deletion run strictly inside
-    // `(first_c + 1)..last_c`, count all deleted columns that satisfy the conserved core gate
-    // (`occupancy >= 0.70 && passes_smoothed_clade_conservation_gate`). An unbroken core deletion
-    // (such as a 15-aa amphipathic alpha-helix deletion) destroys conserved hydrophobic core
-    // columns interleaved every 3-4 residues, so >= 3 conserved columns inside the same unbroken
-    // deletion run escalates those conserved sites to `UltraconservedError`.
+    let Some((first_c, last_c)) = envelope.anchored_centroid_span else {
+        return false;
+    };
+    if last_c <= first_c + MIN_3D_BURIED_CORE_DEL_RUN_LEN {
+        return false;
+    }
     let mut col = first_c + 1;
     while col < last_c {
         if query_at_centroid_col[col].is_some() {
@@ -1013,6 +1105,76 @@ fn build_multi_col_internal_deletion_mask(
         while col < last_c && query_at_centroid_col[col].is_none() {
             col += 1;
         }
+        if col - run_start < MIN_3D_BURIED_CORE_DEL_RUN_LEN {
+            continue;
+        }
+        let non_gapped_count = (run_start..col)
+            .filter(|&c| {
+                c < c_len
+                    && prof
+                        .columns
+                        .get(c)
+                        .is_some_and(passes_3d_core_del_clade_gate)
+            })
+            .count();
+        if non_gapped_count >= MIN_3D_BURIED_CORE_DEL_COLS {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+fn build_multi_col_internal_deletion_mask(
+    c_len: usize,
+    prof: &CladeConservationProfile,
+    query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
+    envelope: &AlignedDomainEnvelope,
+) -> Vec<bool> {
+    build_multi_col_internal_deletion_mask_with_3d(
+        c_len,
+        prof,
+        query_at_centroid_col,
+        envelope,
+        None,
+    )
+}
+
+fn build_multi_col_internal_deletion_mask_with_3d(
+    c_len: usize,
+    prof: &CladeConservationProfile,
+    query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
+    envelope: &AlignedDomainEnvelope,
+    core_states: Option<&[Centroid3dCoreState]>,
+) -> Vec<bool> {
+    let mut mask = vec![false; c_len];
+    let Some((first_c, last_c)) = envelope.anchored_centroid_span else {
+        return mask;
+    };
+    if last_c <= first_c + 3 {
+        return mask;
+    }
+    // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7 & INV-W3B-BURIED-CORE-DELETION-3: within each unbroken
+    // internal deletion run strictly inside `(first_c + 1)..last_c`, escalate either:
+    // (1) `>= 3` conserved core columns (`occupancy >= 0.70 && passes_smoothed_clade_conservation_gate`), or
+    // (2) when the run has `>= 3` residues and `core_states` is active (`neff > 1.5`, non-exempt),
+    //     either `>= 2` buried structured non-gapped core columns (`StructuredBuried`), OR an entire
+    //     deleted structured element segment (`>= 3` non-gapped `Structured*` columns) anchored to
+    //     at least `1` buried hydrophobic core residue (`StructuredBuried`), capturing amphipathic
+    //     α-helix turn deletions even under repeat-induced SW gap shifts.
+    let active_core =
+        core_states.filter(|s| !s.is_empty() && prof.neff > MIN_3D_BURIED_CORE_DEL_NEFF);
+    let mut col = first_c + 1;
+    while col < last_c {
+        if query_at_centroid_col[col].is_some() {
+            col += 1;
+            continue;
+        }
+        let run_start = col;
+        while col < last_c && query_at_centroid_col[col].is_none() {
+            col += 1;
+        }
+        let run_len = col - run_start;
         let conserved_count = (run_start..col)
             .filter(|&c| {
                 prof.columns.get(c).is_some_and(|st| {
@@ -1026,6 +1188,45 @@ fn build_multi_col_internal_deletion_mask(
                     st.occupancy >= 0.70 && passes_smoothed_clade_conservation_gate(st)
                 }) {
                     *slot = true;
+                }
+            }
+        }
+        if run_len >= MIN_3D_BURIED_CORE_DEL_RUN_LEN
+            && let Some(states) = active_core
+        {
+            let mut buried_core_count = 0usize;
+            let mut structured_count = 0usize;
+            for c in run_start..col {
+                if !prof
+                    .columns
+                    .get(c)
+                    .is_some_and(passes_3d_core_del_clade_gate)
+                {
+                    continue;
+                }
+                match states.get(c).copied().unwrap_or(Centroid3dCoreState::None) {
+                    Centroid3dCoreState::StructuredBuried => {
+                        buried_core_count += 1;
+                        structured_count += 1;
+                    }
+                    Centroid3dCoreState::StructuredExposed => {
+                        structured_count += 1;
+                    }
+                    Centroid3dCoreState::None => {}
+                }
+            }
+            if buried_core_count >= MIN_3D_BURIED_CORE_DEL_COLS
+                || (buried_core_count >= 1 && structured_count >= MIN_3D_BURIED_CORE_DEL_RUN_LEN)
+            {
+                for (c, slot) in mask.iter_mut().enumerate().take(col).skip(run_start) {
+                    if states.get(c).copied() == Some(Centroid3dCoreState::StructuredBuried)
+                        && prof
+                            .columns
+                            .get(c)
+                            .is_some_and(passes_3d_core_del_clade_gate)
+                    {
+                        *slot = true;
+                    }
                 }
             }
         }
@@ -1047,10 +1248,20 @@ fn is_anchored_impossible_site(
         })
 }
 
+#[cfg(test)]
 fn collect_construct_violations(
     query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
     envelope: &AlignedDomainEnvelope,
     spec: &ConstructViolationEvalSpec<'_>,
+) -> (Vec<ConstructViolation>, bool) {
+    collect_construct_violations_with_3d_core(query_at_centroid_col, envelope, spec, Vec::new)
+}
+
+fn collect_construct_violations_with_3d_core(
+    query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
+    envelope: &AlignedDomainEnvelope,
+    spec: &ConstructViolationEvalSpec<'_>,
+    buried_core_provider: impl FnOnce() -> Vec<Centroid3dCoreState>,
 ) -> (Vec<ConstructViolation>, bool) {
     let mut violations = Vec::new();
     let Some(prof) = spec.clade_profile else {
@@ -1059,8 +1270,17 @@ fn collect_construct_violations(
     let c_len = spec.centroid.len().min(query_at_centroid_col.len());
     let mut centroid_functional_mask = vec![false; spec.centroid.len()];
     mark_catalytic_and_cofactor_conserved_residues(spec.centroid, &mut centroid_functional_mask);
-    let internal_del_mask =
-        build_multi_col_internal_deletion_mask(c_len, prof, query_at_centroid_col, envelope);
+    let allow_3d_core = !spec.is_exact_vault_member || spec.has_explicit_reference_parent;
+    let lazy_buried_core = (allow_3d_core
+        && has_candidate_3d_buried_deletion_run(c_len, prof, query_at_centroid_col, envelope))
+    .then(buried_core_provider);
+    let internal_del_mask = build_multi_col_internal_deletion_mask_with_3d(
+        c_len,
+        prof,
+        query_at_centroid_col,
+        envelope,
+        lazy_buried_core.as_deref(),
+    );
     let mut has_unanchored_impossible_site = false;
 
     for col_stat in &prof.columns {
@@ -1079,7 +1299,11 @@ fn collect_construct_violations(
         if col_impossible && !spec.has_explicit_reference_parent {
             has_unanchored_impossible_site = true;
         }
-        if !passes_smoothed_clade_conservation_gate(col_stat) && !in_cofactor && !col_impossible {
+        if !passes_smoothed_clade_conservation_gate(col_stat)
+            && !in_cofactor
+            && !col_impossible
+            && !internal_del_mask[c]
+        {
             continue;
         }
         let is_functional_site =
@@ -1227,11 +1451,30 @@ fn compute_pinned_query_span_meta(
 pub fn evaluate_construct_domain_violations(
     spec: &ConstructViolationEvalSpec<'_>,
 ) -> Option<ConstructDomainEvaluation> {
+    evaluate_construct_domain_violations_with_3d_core(spec, Vec::new)
+}
+
+/// Evaluates unified clade-conservation, cofactor-contact, and lazy 3D buried structured core
+/// internal deletion violations (`INV-WAVE3-DOMAIN-ENVELOPE-5`, `INV-W3B-BURIED-CORE-DELETION-3`).
+///
+/// `buried_core_provider` is invoked at most once and strictly when an unbroken internal deletion
+/// run of length `>= 3` inside the aligned domain envelope passes evolutionary non-gappability
+/// (`neff > 1.5`, `>= 2` columns with `non_gap_count >= 5 && occupancy >= 0.85`).
+#[must_use]
+pub fn evaluate_construct_domain_violations_with_3d_core(
+    spec: &ConstructViolationEvalSpec<'_>,
+    buried_core_provider: impl FnOnce() -> Vec<Centroid3dCoreState>,
+) -> Option<ConstructDomainEvaluation> {
     let cols = u16::try_from(spec.centroid.len())
         .ok()
         .and_then(|n| CentroidColSpan0::from_raw(0, n))?;
     let aln = align_query_to_centroid(spec.query, spec.centroid);
-    let proj = project_query_onto_centroid_columns(spec, &aln.query_to_centroid, cols);
+    let proj = project_query_onto_centroid_columns_with_3d_core(
+        spec,
+        &aln.query_to_centroid,
+        cols,
+        buried_core_provider,
+    );
     let pct_id_to_centroid = Percentage::new(aln.pct_id).unwrap_or(Percentage::ZERO);
     let cov_to_centroid = Percentage::new(aln.cov_query).unwrap_or(Percentage::ZERO);
     Some(ConstructDomainEvaluation {
@@ -1583,6 +1826,292 @@ mod wave5_occupancy_tests {
             "explicit parent tier ({:?}) must be at least as strict as auto tier ({:?})",
             exp_col7.severity_tier,
             auto_col7.severity_tier
+        );
+    }
+
+    fn make_hydrophobic_variable_clade(
+        centroid: &[Residue],
+        matched_seqs: u32,
+        del_range: core::ops::Range<usize>,
+        del_non_gap_count: u32,
+        neff: f32,
+    ) -> CladeConservationProfile {
+        let cols: Vec<ColumnConservationStats> = centroid
+            .iter()
+            .enumerate()
+            .map(|(c, &dom)| {
+                let col0 = CentroidCol0::try_from_usize(c).expect("col0");
+                let mut counts = [0u32; Residue::COUNT];
+                if del_range.contains(&c) {
+                    // Hydrophobic core variability (I/V/L/M): dominant freq ~45% < 90%,
+                    // failing passes_smoothed_clade_conservation_gate while keeping high occupancy.
+                    let q1 = (del_non_gap_count * 45) / 100;
+                    let q2 = (del_non_gap_count * 30) / 100;
+                    let q3 = del_non_gap_count.saturating_sub(q1 + q2);
+                    counts[Residue::V.as_usize()] = q1;
+                    counts[Residue::I.as_usize()] = q2;
+                    counts[Residue::L.as_usize()] = q3;
+                    ColumnConservationStats::from_counts(col0, &counts, matched_seqs, Residue::V)
+                } else {
+                    counts[dom.as_usize()] = matched_seqs;
+                    ColumnConservationStats::from_counts(col0, &counts, matched_seqs, dom)
+                }
+            })
+            .collect();
+        CladeConservationProfile {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            total_cluster_seqs: matched_seqs,
+            matched_seq_count: matched_seqs,
+            neff,
+            neff_per_sqrt_len: neff / (centroid.len().max(1) as f32).sqrt(),
+            foldability_tier: crate::reader::FoldabilityTier::ModerateConfidence,
+            centroid_residues: centroid.to_vec(),
+            columns: cols,
+        }
+    }
+
+    #[test]
+    fn wave3b_buried_core_deletion_catches_4aa_and_8aa_in_both_anchor_modes() {
+        let centroid: Vec<Residue> = b"MKTAYIAKQRQISFVKSHVVIYTTGSQLEERLGLIEVQAPILSRVGDGTQ"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let mut q_del8 = centroid[..18].to_vec();
+        q_del8.extend_from_slice(&centroid[26..]);
+        let prof = make_hydrophobic_variable_clade(&centroid, 100, 18..26, 95, 25.0);
+        let mut core_states = vec![Centroid3dCoreState::None; centroid.len()];
+        core_states[18] = Centroid3dCoreState::StructuredBuried;
+        core_states[19] = Centroid3dCoreState::StructuredBuried;
+        core_states[20] = Centroid3dCoreState::StructuredBuried;
+
+        let spec_auto = ConstructViolationEvalSpec {
+            query: &q_del8,
+            centroid: &centroid,
+            clade_profile: Some(&prof),
+            contact_positions: &[],
+            is_exact_vault_member: false,
+            has_explicit_reference_parent: false,
+        };
+        assert!(
+            evaluate_construct_domain_violations(&spec_auto)
+                .expect("eval")
+                .violations
+                .is_empty()
+        );
+        let eval_3d_auto =
+            evaluate_construct_domain_violations_with_3d_core(&spec_auto, || core_states.clone())
+                .expect("eval 3d auto");
+        assert_eq!(eval_3d_auto.violations.len(), 3);
+        assert!(eval_3d_auto.violations.iter().all(|v| {
+            matches!(v.defect, ConstructDefect::Deleted { .. })
+                && v.severity_tier == ViolationSeverityTier::UltraconservedError
+        }));
+        let eval_3d_exp = evaluate_construct_domain_violations_with_3d_core(
+            &ConstructViolationEvalSpec {
+                has_explicit_reference_parent: true,
+                ..spec_auto
+            },
+            || core_states.clone(),
+        )
+        .expect("eval 3d exp");
+        assert!(eval_3d_exp.violations.iter().all(|v| {
+            matches!(v.defect, ConstructDefect::Deleted { .. })
+                && v.severity_tier == ViolationSeverityTier::UltraconservedError
+        }));
+
+        // Amphipathic α-helix turn deletion (`PAAM` -> left-shifted `MPAA`): 1 buried + 2 exposed
+        // structured residues in a 4-aa deletion run must escalate cleanly.
+        let mut amphipathic_states = vec![Centroid3dCoreState::None; centroid.len()];
+        amphipathic_states[19] = Centroid3dCoreState::StructuredBuried;
+        amphipathic_states[20] = Centroid3dCoreState::StructuredExposed;
+        amphipathic_states[21] = Centroid3dCoreState::StructuredExposed;
+        let mut q_del4 = centroid[..18].to_vec();
+        q_del4.extend_from_slice(&centroid[22..]);
+        let eval_del4 = evaluate_construct_domain_violations_with_3d_core(
+            &ConstructViolationEvalSpec {
+                query: &q_del4,
+                ..spec_auto
+            },
+            || amphipathic_states.clone(),
+        )
+        .expect("eval del4");
+        assert_eq!(eval_del4.violations.len(), 1);
+        assert!(
+            eval_del4
+                .violations
+                .iter()
+                .all(|v| v.severity_tier == ViolationSeverityTier::UltraconservedError)
+        );
+    }
+
+    #[test]
+    fn wave3b_buried_core_deletion_abstains_on_loops_and_exposed_helices() {
+        let centroid: Vec<Residue> = b"MKTAYIAKQRQISFVKSHVVIYTTGSQLEERLGLIEVQAPILSRVGDGTQ"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let mut q_del8 = centroid[..18].to_vec();
+        q_del8.extend_from_slice(&centroid[26..]);
+        let prof = make_hydrophobic_variable_clade(&centroid, 100, 18..26, 95, 25.0);
+        let spec_auto = ConstructViolationEvalSpec {
+            query: &q_del8,
+            centroid: &centroid,
+            clade_profile: Some(&prof),
+            contact_positions: &[],
+            is_exact_vault_member: false,
+            has_explicit_reference_parent: false,
+        };
+        assert!(
+            evaluate_construct_domain_violations_with_3d_core(&spec_auto, || {
+                vec![Centroid3dCoreState::None; centroid.len()]
+            })
+            .expect("eval coil")
+            .violations
+            .is_empty()
+        );
+        // Purely solvent-exposed helix/strand (`0` buried residues) must NOT falsely escalate.
+        let mut exposed_only = vec![Centroid3dCoreState::None; centroid.len()];
+        for s in &mut exposed_only[18..26] {
+            *s = Centroid3dCoreState::StructuredExposed;
+        }
+        assert!(
+            evaluate_construct_domain_violations_with_3d_core(&spec_auto, || exposed_only.clone())
+                .expect("eval exposed helix")
+                .violations
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn wave3b_buried_core_deletion_abstains_on_gappy_short_wt_and_non_indel() {
+        use core::cell::Cell;
+
+        let centroid: Vec<Residue> = b"MKTAYIAKQRQISFVKSHVVIYTTGSQLEERLGLIEVQAPILSRVGDGTQ"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let mut q_del8 = centroid[..18].to_vec();
+        q_del8.extend_from_slice(&centroid[26..]);
+        let prof = make_hydrophobic_variable_clade(&centroid, 100, 18..26, 95, 25.0);
+        let mut core_states = vec![Centroid3dCoreState::None; centroid.len()];
+        core_states[18] = Centroid3dCoreState::StructuredBuried;
+        core_states[19] = Centroid3dCoreState::StructuredBuried;
+        core_states[20] = Centroid3dCoreState::StructuredBuried;
+        let spec_auto = ConstructViolationEvalSpec {
+            query: &q_del8,
+            centroid: &centroid,
+            clade_profile: Some(&prof),
+            contact_positions: &[],
+            is_exact_vault_member: false,
+            has_explicit_reference_parent: false,
+        };
+
+        let prof_gappy = make_hydrophobic_variable_clade(&centroid, 100, 18..26, 70, 25.0);
+        let called_gappy = Cell::new(false);
+        assert!(
+            evaluate_construct_domain_violations_with_3d_core(
+                &ConstructViolationEvalSpec {
+                    clade_profile: Some(&prof_gappy),
+                    ..spec_auto
+                },
+                || {
+                    called_gappy.set(true);
+                    core_states.clone()
+                },
+            )
+            .expect("eval gappy")
+            .violations
+            .is_empty()
+        );
+        assert!(!called_gappy.get());
+
+        let mut q_del2 = centroid[..18].to_vec();
+        q_del2.extend_from_slice(&centroid[20..]);
+        let called_del2 = Cell::new(false);
+        assert!(
+            evaluate_construct_domain_violations_with_3d_core(
+                &ConstructViolationEvalSpec {
+                    query: &q_del2,
+                    ..spec_auto
+                },
+                || {
+                    called_del2.set(true);
+                    core_states.clone()
+                },
+            )
+            .expect("eval del2")
+            .violations
+            .is_empty()
+        );
+        assert!(!called_del2.get());
+
+        let called_wt = Cell::new(false);
+        assert!(
+            evaluate_construct_domain_violations_with_3d_core(
+                &ConstructViolationEvalSpec {
+                    is_exact_vault_member: true,
+                    has_explicit_reference_parent: false,
+                    ..spec_auto
+                },
+                || {
+                    called_wt.set(true);
+                    core_states.clone()
+                },
+            )
+            .expect("eval wt")
+            .violations
+            .is_empty()
+        );
+        assert!(!called_wt.get());
+
+        let called_no_indel = Cell::new(false);
+        assert!(
+            evaluate_construct_domain_violations_with_3d_core(
+                &ConstructViolationEvalSpec {
+                    query: &centroid,
+                    ..spec_auto
+                },
+                || {
+                    called_no_indel.set(true);
+                    core_states.clone()
+                },
+            )
+            .expect("eval no indel")
+            .violations
+            .is_empty()
+        );
+        assert!(!called_no_indel.get());
+    }
+
+    #[test]
+    fn wave3b_project_model_atom_core_states_enforces_bijection_and_homology_floor() {
+        let centroid: Vec<Residue> = b"MKTAYIAKQRQISFVKSHVVIYTTGSQLEERLGLIEVQAPILSRVGDGTQ"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let mut core_states = vec![Centroid3dCoreState::None; centroid.len()];
+        core_states[18] = Centroid3dCoreState::StructuredBuried;
+        core_states[19] = Centroid3dCoreState::StructuredExposed;
+        core_states[20] = Centroid3dCoreState::StructuredBuried;
+        assert!(
+            project_model_atom_core_states_to_centroid_cols(
+                &centroid,
+                &centroid,
+                &[Centroid3dCoreState::StructuredBuried; 10]
+            )
+            .is_empty()
+        );
+        assert!(
+            project_model_atom_core_states_to_centroid_cols(
+                &vec![Residue::P; centroid.len()],
+                &centroid,
+                &core_states
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            project_model_atom_core_states_to_centroid_cols(&centroid, &centroid, &core_states),
+            core_states
         );
     }
 }

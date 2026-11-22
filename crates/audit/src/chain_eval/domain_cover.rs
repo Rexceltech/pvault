@@ -9,9 +9,10 @@ use pvault_core::types::{CentroidCol0, ClusterId, ConstructDefect, ConstructPos1
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::{TransitiveClusterHit, spans1_overlap};
 use pvault_query::reader::{
-    CladeConservationProfile, ConstructViolationEvalSpec, HoistedClusterEpistasisTable,
-    VaultViewportExt, ViolationSeverityTier, evaluate_construct_domain_violations,
-    project_model_atom_contacts_to_centroid_cols,
+    Centroid3dCoreState, CladeConservationProfile, ConstructViolationEvalSpec,
+    HoistedClusterEpistasisTable, VaultViewportExt, ViolationSeverityTier,
+    evaluate_construct_domain_violations_with_3d_core,
+    project_model_atom_contacts_to_centroid_cols, project_model_atom_core_states_to_centroid_cols,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
@@ -149,8 +150,54 @@ struct WindowViolationEvalArgs<'a> {
     full_seq_len: usize,
     clade_profile: &'a CladeConservationProfile,
     contact_positions: &'a [CentroidCol0],
+    p3d_opt: Option<&'a PrecomputedCluster3d>,
     is_exact_vault_member: bool,
     has_explicit_reference_parent: bool,
+}
+
+/// Computes per-centroid-column 3D DSSP + `HSE-up` burial states (`Centroid3dCoreState`)
+/// enforcing fail-closed `active_3d_residues.len() == atoms0.len()` bijection
+/// (`INV-W3B-BURIED-CORE-DELETION-3`).
+fn build_buried_structured_core_centroid_states(
+    p3d: &PrecomputedCluster3d,
+    centroid_residues: &[Residue],
+) -> Vec<Centroid3dCoreState> {
+    let atoms0 = &p3d.atoms0;
+    let active_res = p3d.active_3d_residues();
+    if atoms0.is_empty() || active_res.len() != atoms0.len() || centroid_residues.is_empty() {
+        return Vec::new();
+    }
+    let gap_runs = p3d.resolved_3d.ensemble.state0.gap_runs.as_slice();
+    let dssp = pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps(
+        atoms0,
+        Some(active_res),
+        gap_runs,
+    );
+    let (hotspots, _) = pvault_3d::compute_spatial_conservation_and_hse(atoms0, None);
+    let quality = p3d.quality_track();
+    let exp_z = match quality {
+        pvault_3d::PerResidue3dQuality::ExperimentalHalfBFactor(qs) => Some(
+            pvault_3d::compute_experimental_bfactor_z_scores(qs, atoms0.len()),
+        ),
+        pvault_3d::PerResidue3dQuality::Unannotated
+        | pvault_3d::PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
+    let atom_states: Vec<Centroid3dCoreState> = (0..atoms0.len())
+        .map(|a_idx| {
+            if !dssp.is_core(a_idx) || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx) {
+                return Centroid3dCoreState::None;
+            }
+            if hotspots
+                .get(a_idx)
+                .is_some_and(|h| h.hse_up > pvault_3d::SURFACE_LIABILITY_HSE_UP_MAX)
+            {
+                Centroid3dCoreState::StructuredBuried
+            } else {
+                Centroid3dCoreState::StructuredExposed
+            }
+        })
+        .collect();
+    project_model_atom_core_states_to_centroid_cols(active_res, centroid_residues, &atom_states)
 }
 
 struct PrimaryDomainEvoBundle {
@@ -271,6 +318,14 @@ fn build_multidomain_fitness_outcome(
             } else {
                 None
             };
+        } else if unanchored_guard.has_unanchored_ultraconserved_deletion {
+            summary.effect_class = Some(
+                summary
+                    .effect_class
+                    .map_or(MutationalEffectClass::Destabilizing, |ec| {
+                        ec.min(MutationalEffectClass::Destabilizing)
+                    }),
+            );
         }
         FitnessEvalOutcome {
             construct_fitness: Some(summary),
@@ -403,6 +458,59 @@ struct MultidomainWindowEvalInput<'a> {
     has_explicit_reference_parent: bool,
 }
 
+fn resolve_single_chain_fitness_outcome(
+    chain: &ParsedFastaChain,
+    hoisted: &HoistedClusterEpistasisTable,
+    clade_neff: f32,
+    aligned_pct_id: f32,
+    centroid_acc: Option<String>,
+    violations: &[ConstructColumnViolationDto],
+    unanchored_guard: FitnessUnanchoredGuard,
+) -> FitnessEvalOutcome {
+    // `INV-AUDIT-CLADE-VS-PARENT-FITNESS-1`: explicit `cluster_id` / `family_name` selects
+    // evolutionary clade scope without waiving `MIN_PARENT_FITNESS_IDENTITY_PCT` (90.0%).
+    if aligned_pct_id < MIN_PARENT_FITNESS_IDENTITY_PCT {
+        FitnessEvalOutcome {
+            construct_fitness: None,
+            fitness_abstained_pct_id: Some(aligned_pct_id),
+            fitness_abstained_centroid: centroid_acc,
+            fitness_abstained_shallow_neff: None,
+        }
+    } else if clade_neff <= 1.5 {
+        FitnessEvalOutcome {
+            construct_fitness: None,
+            fitness_abstained_pct_id: None,
+            fitness_abstained_centroid: None,
+            fitness_abstained_shallow_neff: Some(clade_neff),
+        }
+    } else {
+        let mut fit = hoisted.evaluate_construct_residues_glocal(&chain.residues);
+        fit.reference_accession = centroid_acc;
+        fit.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
+        let has_core_del = has_ultraconserved_internal_deletion(violations);
+        if !unanchored_guard.has_explicit_reference_parent {
+            fit.effect_class = if unanchored_guard.has_unanchored_impossible_site || has_core_del {
+                Some(MutationalEffectClass::Destabilizing)
+            } else {
+                None
+            };
+        } else if has_core_del {
+            fit.effect_class = Some(
+                fit.effect_class
+                    .map_or(MutationalEffectClass::Destabilizing, |ec| {
+                        ec.min(MutationalEffectClass::Destabilizing)
+                    }),
+            );
+        }
+        FitnessEvalOutcome {
+            construct_fitness: Some(fit),
+            fitness_abstained_pct_id: None,
+            fitness_abstained_centroid: None,
+            fitness_abstained_shallow_neff: None,
+        }
+    }
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn accumulate_multidomain_window(
         self,
@@ -442,6 +550,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 full_seq_len: args.chain.residues.len(),
                 clade_profile: args.clade_profile,
                 contact_positions: &projected_contacts,
+                p3d_opt: args.p3d_opt,
                 is_exact_vault_member: is_exact_member,
                 has_explicit_reference_parent: args.has_explicit_reference_parent,
             });
@@ -639,14 +748,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )
         });
         let (violations, aligned_query_cols, has_unanchored_impossible_site) =
-            Self::collect_chain_column_violations(
-                &hoisted.centroid_residues,
-                &chain.residues,
-                &clade_profile,
-                &projected_contacts,
+            Self::collect_window_column_violations(&WindowViolationEvalArgs {
+                centroid_res: &hoisted.centroid_residues,
+                window_res: &chain.residues,
+                win_s0: 0,
+                full_seq_len: chain.residues.len(),
+                clade_profile: &clade_profile,
+                contact_positions: &projected_contacts,
+                p3d_opt: pre_resolved_3d,
                 is_exact_vault_member,
                 has_explicit_reference_parent,
-            );
+            });
         let aligned_clade_cols = aligned_query_cols
             .as_deref()
             .map_or(0, |cols| cols.iter().filter(|c| c.is_some()).count());
@@ -663,42 +775,31 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             clade_profile.neff,
         );
         let centroid_acc = self.lookup_cluster_centroid_accession(cid);
-        // `INV-AUDIT-CLADE-VS-PARENT-FITNESS-1`: explicit `cluster_id` / `family_name` selects
-        // evolutionary clade scope without waiving `MIN_PARENT_FITNESS_IDENTITY_PCT` (90.0%).
-        let (
-            construct_fitness,
-            fitness_abstained_pct_id,
-            fitness_abstained_centroid,
-            fitness_abstained_shallow_neff,
-        ) = if aligned_pct_id < MIN_PARENT_FITNESS_IDENTITY_PCT {
-            (None, Some(aligned_pct_id), centroid_acc, None)
-        } else if clade_profile.neff <= 1.5 {
-            (None, None, None, Some(clade_profile.neff))
-        } else {
-            let mut fit = hoisted.evaluate_construct_residues_glocal(&chain.residues);
-            fit.reference_accession = centroid_acc;
-            fit.reference_pct_id = (aligned_pct_id * 10.0).round() / 10.0;
-            if !has_explicit_reference_parent {
-                fit.effect_class = if has_unanchored_impossible_site
-                    || has_ultraconserved_internal_deletion(&violations)
-                {
-                    Some(MutationalEffectClass::Destabilizing)
-                } else {
-                    None
-                };
-            }
-            (Some(fit), None, None, None)
-        };
+        let fitness_outcome = resolve_single_chain_fitness_outcome(
+            chain,
+            &hoisted,
+            clade_profile.neff,
+            aligned_pct_id,
+            centroid_acc,
+            &violations,
+            FitnessUnanchoredGuard {
+                has_explicit_reference_parent,
+                has_unanchored_impossible_site,
+                has_unanchored_ultraconserved_deletion: has_ultraconserved_internal_deletion(
+                    &violations,
+                ),
+            },
+        );
         let gating = hoisted.gating_mode;
         let ep_rep = hoisted.epistasis_report.clone();
         let clade_neff = Some(clade_profile.neff);
         (
             ChainEvolutionaryAnd3dExtras {
                 violations,
-                construct_fitness,
-                fitness_abstained_pct_id,
-                fitness_abstained_centroid,
-                fitness_abstained_shallow_neff,
+                construct_fitness: fitness_outcome.construct_fitness,
+                fitness_abstained_pct_id: fitness_outcome.fitness_abstained_pct_id,
+                fitness_abstained_centroid: fitness_outcome.fitness_abstained_centroid,
+                fitness_abstained_shallow_neff: fitness_outcome.fitness_abstained_shallow_neff,
                 clade_conservation_status,
                 clade_neff,
                 clade_profile: Some(clade_profile),
@@ -709,30 +810,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )
     }
 
-    fn collect_chain_column_violations(
-        centroid_res: &[Residue],
-        construct_res: &[Residue],
-        clade_profile: &CladeConservationProfile,
-        contact_positions: &[CentroidCol0],
-        is_exact_vault_member: bool,
-        has_explicit_reference_parent: bool,
-    ) -> (
-        Vec<ConstructColumnViolationDto>,
-        Option<Vec<Option<CentroidCol0>>>,
-        bool,
-    ) {
-        Self::collect_window_column_violations(&WindowViolationEvalArgs {
-            centroid_res,
-            window_res: construct_res,
-            win_s0: 0,
-            full_seq_len: construct_res.len(),
-            clade_profile,
-            contact_positions,
-            is_exact_vault_member,
-            has_explicit_reference_parent,
-        })
-    }
-
     fn collect_window_column_violations(
         args: &WindowViolationEvalArgs<'_>,
     ) -> (
@@ -740,14 +817,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Option<Vec<Option<CentroidCol0>>>,
         bool,
     ) {
-        let Some(eval) = evaluate_construct_domain_violations(&ConstructViolationEvalSpec {
-            query: args.window_res,
-            centroid: args.centroid_res,
-            clade_profile: Some(args.clade_profile),
-            contact_positions: args.contact_positions,
-            is_exact_vault_member: args.is_exact_vault_member,
-            has_explicit_reference_parent: args.has_explicit_reference_parent,
-        }) else {
+        let Some(eval) = evaluate_construct_domain_violations_with_3d_core(
+            &ConstructViolationEvalSpec {
+                query: args.window_res,
+                centroid: args.centroid_res,
+                clade_profile: Some(args.clade_profile),
+                contact_positions: args.contact_positions,
+                is_exact_vault_member: args.is_exact_vault_member,
+                has_explicit_reference_parent: args.has_explicit_reference_parent,
+            },
+            || {
+                args.p3d_opt.map_or_else(Vec::new, |p3d| {
+                    build_buried_structured_core_centroid_states(p3d, args.centroid_res)
+                })
+            },
+        ) else {
             return (Vec::new(), None, false);
         };
         let has_unanchored_impossible_site = eval.has_unanchored_impossible_site;
@@ -795,5 +879,191 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             Some(eval.query_to_centroid_col),
             has_unanchored_impossible_site,
         )
+    }
+}
+
+#[cfg(test)]
+mod wave3b_buried_core_tests {
+    use super::*;
+    use pvault_core::types::{CanonicalSpan0, CentroidCol1, P3dChainId};
+    use std::f32::consts::PI;
+
+    fn make_compact_3d_bundle(seq: &[Residue], plddt: Vec<u8>) -> PrecomputedCluster3d {
+        // Pack an ideal alpha-helix (0..len) surrounded closely by neighboring helix layers
+        // so central residues achieve Hamelryck HSE-up > 12 while remaining DSSP Helix.
+        let deg = PI / 180.0;
+        let n = seq.len();
+        let angles = vec![(-57.0 * deg, -47.0 * deg, PI); n];
+        let mut atoms = pvault_3d::nerf::synthesize_ideal_backbone(seq, &angles);
+        // Fold segments 16..32 and 32..48 alongside segment 0..16 at ~5 Å radial spacing so
+        // central helix residues (4..12) have > 12 upper-hemisphere Ca neighbors within 10 Å.
+        let offsets = [
+            [5.2f32, 0.0, 0.0],
+            [-5.2, 0.0, 0.0],
+            [0.0, 5.2, 0.0],
+            [0.0, -5.2, 0.0],
+        ];
+        for (layer, off) in offsets.iter().enumerate() {
+            let start = (layer + 1) * 16;
+            if start + 16 > n {
+                break;
+            }
+            for k in 0..16 {
+                let ref_at = atoms[k];
+                let dst = &mut atoms[start + k];
+                let shift = [
+                    ref_at.ca[0] + off[0] - dst.ca[0],
+                    ref_at.ca[1] + off[1] - dst.ca[1],
+                    ref_at.ca[2] + off[2] - dst.ca[2],
+                ];
+                for pt in [&mut dst.n, &mut dst.ca, &mut dst.c, &mut dst.o, &mut dst.cb] {
+                    pt[0] += shift[0];
+                    pt[1] += shift[1];
+                    pt[2] += shift[2];
+                }
+            }
+        }
+        let mut frame0 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(seq, &atoms, None)
+            .expect("frame");
+        frame0.quality_q = plddt;
+        PrecomputedCluster3d {
+            rep_residues: seq.to_vec(),
+            resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+                source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                    chain_id: P3dChainId::new(0).expect("cid"),
+                },
+                structure_source: Some(pvault_core::types::StructureSource::AlphaFold3),
+                license: None,
+                chain_residues: seq.to_vec(),
+                ensemble: pvault_storage::p3d::StoredEnsemble3D {
+                    state0: frame0,
+                    variant_deltas: Vec::new(),
+                },
+                states_3di: None,
+                span: CanonicalSpan0::from_raw(0, u16::try_from(n).unwrap_or(u16::MAX)),
+                full_chain_len: u16::try_from(n).ok(),
+                seqres_n_lead: 0,
+                seqres_c_tail: 0,
+                mean_plddt: Some(90),
+                mean_b_factor: None,
+                resolution_angstroms: None,
+                primary_accession: Some("AF-CORE-F1".to_owned()),
+                secondary_accession: None,
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            },
+            atoms0: atoms,
+        }
+    }
+
+    #[test]
+    fn wave3b_buried_core_mask_requires_dssp_hse_plddt_and_strict_bijection() {
+        let seq = vec![Residue::A; 80];
+        let p3d_high = make_compact_3d_bundle(&seq, vec![90u8; 80]);
+        let states_high = build_buried_structured_core_centroid_states(&p3d_high, &seq);
+        assert_eq!(states_high.len(), 80);
+        let buried_central = states_high[2..14]
+            .iter()
+            .filter(|&&s| s == Centroid3dCoreState::StructuredBuried)
+            .count();
+        assert!(
+            buried_central >= 4,
+            "packed central helix must yield >= 4 buried structured core columns, got {buried_central}"
+        );
+
+        // Low pLDDT (< 70) masks out every column (0% FPR on disordered AFDB models).
+        let p3d_low = make_compact_3d_bundle(&seq, vec![55u8; 80]);
+        let states_low = build_buried_structured_core_centroid_states(&p3d_low, &seq);
+        assert!(states_low.iter().all(|&s| s == Centroid3dCoreState::None));
+
+        // Exposed single straight helix (HSE-up <= 12) yields 0 buried columns.
+        let deg = PI / 180.0;
+        let straight_atoms = pvault_3d::nerf::synthesize_ideal_backbone(
+            &seq,
+            &vec![(-57.0 * deg, -47.0 * deg, PI); 80],
+        );
+        let mut p3d_surface = make_compact_3d_bundle(&seq, vec![90u8; 80]);
+        p3d_surface.atoms0 = straight_atoms;
+        let states_surface = build_buried_structured_core_centroid_states(&p3d_surface, &seq);
+        assert!(
+            !states_surface.contains(&Centroid3dCoreState::StructuredBuried),
+            "solvent-exposed helix (HSE-up <= 12) must not be flagged as buried core"
+        );
+        assert!(
+            states_surface.contains(&Centroid3dCoreState::StructuredExposed),
+            "reliable solvent-exposed helix should classify as StructuredExposed"
+        );
+
+        // Partial-chain rep_residues fallback (`chain_residues` empty, `rep_residues.len() > atoms0.len()`)
+        // fails closed with an empty Vec (zero register shift).
+        let mut p3d_mismatch = make_compact_3d_bundle(&seq, vec![90u8; 80]);
+        p3d_mismatch.resolved_3d.chain_residues.clear();
+        p3d_mismatch
+            .rep_residues
+            .extend_from_slice(&[Residue::A; 10]);
+        assert!(
+            build_buried_structured_core_centroid_states(&p3d_mismatch, &seq).is_empty(),
+            "active_3d_residues.len() != atoms0.len() must fail closed"
+        );
+    }
+
+    #[test]
+    fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes() {
+        let viol = ConstructColumnViolationDto {
+            centroid_col: CentroidCol0::new(10).expect("col"),
+            centroid_col_1based: CentroidCol1::new(11).expect("col1"),
+            conserved_residue: "V".to_owned(),
+            shannon_entropy_bits: 1.1,
+            clade_occupancy: 0.95,
+            in_cofactor_contact: false,
+            defect_kind: ConstructDefectKind::Deleted,
+            query_pos_1based: ConstructPos1::new(10),
+            actual_residue: None,
+            severity_tier: ViolationSeverityTier::UltraconservedError,
+        };
+        assert!(has_ultraconserved_internal_deletion(&[viol]));
+
+        let mut neutral_acc = MultiDomainFitnessAccumulator::default();
+        neutral_acc.push(&ConstructFitnessSummary {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            reference_accession: None,
+            reference_pct_id: 96.0,
+        });
+        let unanchored = build_multidomain_fitness_outcome(
+            true,
+            25.0,
+            96.0,
+            Some("P62593".to_owned()),
+            neutral_acc.clone(),
+            FitnessUnanchoredGuard {
+                has_explicit_reference_parent: false,
+                has_unanchored_impossible_site: false,
+                has_unanchored_ultraconserved_deletion: true,
+            },
+        );
+        assert_eq!(
+            unanchored.construct_fitness.and_then(|f| f.effect_class),
+            Some(MutationalEffectClass::Destabilizing)
+        );
+        let anchored = build_multidomain_fitness_outcome(
+            true,
+            25.0,
+            96.0,
+            Some("P62593".to_owned()),
+            neutral_acc,
+            FitnessUnanchoredGuard {
+                has_explicit_reference_parent: true,
+                has_unanchored_impossible_site: false,
+                has_unanchored_ultraconserved_deletion: true,
+            },
+        );
+        assert_eq!(
+            anchored.construct_fitness.and_then(|f| f.effect_class),
+            Some(MutationalEffectClass::Destabilizing)
+        );
     }
 }

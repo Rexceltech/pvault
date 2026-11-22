@@ -67,10 +67,11 @@ pub use tree::{
     sanitize_newick_label,
 };
 pub use viewport::{
-    AlignedDomainEnvelope, ConstructDomainEvaluation, ConstructViolation,
+    AlignedDomainEnvelope, Centroid3dCoreState, ConstructDomainEvaluation, ConstructViolation,
     ConstructViolationEvalSpec, PinnedQuerySpanMeta, VaultViewportExt, ViewportMsaRow,
     ViewportMsaTile, ViewportQuery, ViolationSeverityTier, evaluate_construct_domain_violations,
-    project_model_atom_contacts_to_centroid_cols,
+    evaluate_construct_domain_violations_with_3d_core,
+    project_model_atom_contacts_to_centroid_cols, project_model_atom_core_states_to_centroid_cols,
 };
 
 use crate::colabfold::VaultColabFoldExt;

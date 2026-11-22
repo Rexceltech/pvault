@@ -1291,3 +1291,108 @@ fn signal_peptide_snap_boundary_raw_and_his6_before_sp_ins() {
         "already-cleaved secreted mature chain must not hallucinate a second phantom SP: {cap_sec:?}"
     );
 }
+
+#[test]
+fn wave3b_dssp_3d_terminal_cuts_preserve_sp_suppress_half_fold_snap_and_rebase() {
+    use crate::types::SecondaryStructure;
+    const INS_HUMAN: &str = "MALWMRLLPLLALLALWGPDPAAAFVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRGIVEQCCTSICSLYQLENYCN";
+
+    // 1. Severed half-barrel with 1D hydrophobic overhang at N-term (VV...):
+    //    3D DSSP severed-fold evidence (inward_loop_snap_1based = None) must suppress the
+    //    destructive 1D inward trim and report non-actionable outward-extension guidance.
+    let seq = parse_seq("VVTSGDKQNSTGDKQNSTGDKQNSTGDKQNSTGDKQNSTGDKQNVV");
+    let prof =
+        evaluate_cleavage_and_mature_profile(full(&seq), ConstructCompartmentIntent::Cytosolic);
+    let mut cap = evaluate_target_core_boundary_caps(full(&seq), &prof);
+    assert!(cap.hydrophobic_overhang);
+    assert!(cap.has_actionable_snap(1, 46));
+    cap.apply_dssp_3d_terminal_cuts(DsspTerminalCutEvidence {
+        n_cut: Some(DsspTerminusCut {
+            element: SecondaryStructure::Sheet,
+            construct_pos_1based: 1,
+            inward_loop_snap_1based: None,
+        }),
+        c_cut: Some(DsspTerminusCut {
+            element: SecondaryStructure::Sheet,
+            construct_pos_1based: 46,
+            inward_loop_snap_1based: None,
+        }),
+        eval_start_1based: 1,
+        eval_end_1based: 46,
+        full_seq_len: 46,
+    });
+    assert!(cap.cuts_structured_element);
+    assert_eq!(cap.snapped_span, ConstructSpan1::from_raw_1based(1, 46));
+    assert!(!cap.has_actionable_snap(1, 46));
+    let note = cap.boundary_note.as_deref().expect("DSSP boundary note");
+    assert!(note.contains("β-strand"), "expected β-strand in {note}");
+    assert!(note.contains("aa 1") && note.contains("aa 46"));
+    assert!(note.contains("extend construct boundaries outward"));
+
+    // 2. Rebase by offset shifts both snapped_span and DSSP boundary_note coordinates atomically.
+    let mut single_cut = TerminalBoundaryCapAuditDto::default();
+    single_cut.apply_dssp_3d_terminal_cuts(DsspTerminalCutEvidence {
+        n_cut: None,
+        c_cut: Some(DsspTerminusCut {
+            element: SecondaryStructure::Helix,
+            construct_pos_1based: 40,
+            inward_loop_snap_1based: Some(37),
+        }),
+        eval_start_1based: 1,
+        eval_end_1based: 40,
+        full_seq_len: 40,
+    });
+    assert!(single_cut.has_actionable_snap(1, 40));
+    assert_eq!(
+        single_cut.snapped_span,
+        ConstructSpan1::from_raw_1based(1, 37)
+    );
+    single_cut.rebase_by_offset(10);
+    assert_eq!(
+        single_cut.snapped_span,
+        ConstructSpan1::from_raw_1based(11, 47)
+    );
+    let rebased_note = single_cut.boundary_note.as_deref().expect("rebased note");
+    assert!(
+        rebased_note.contains("α-helix")
+            && rebased_note.contains("aa 50")
+            && rebased_note.contains("11..=47"),
+        "rebased note must remain unified with snapped_span: {rebased_note}"
+    );
+
+    // 3. Uncleaved N-terminal signal peptide + C-terminal DSSP cut preserves SP snap at 25.
+    let ins_raw = parse_seq(INS_HUMAN);
+    let ins_prof =
+        evaluate_cleavage_and_mature_profile(full(&ins_raw), ConstructCompartmentIntent::Cytosolic);
+    let mut ins_cap = evaluate_target_core_boundary_caps(full(&ins_raw), &ins_prof);
+    assert_eq!(
+        ins_cap.snapped_span,
+        ConstructSpan1::from_raw_1based(25, 110)
+    );
+    ins_cap.apply_dssp_3d_terminal_cuts(DsspTerminalCutEvidence {
+        n_cut: None,
+        c_cut: Some(DsspTerminusCut {
+            element: SecondaryStructure::Helix,
+            construct_pos_1based: 110,
+            inward_loop_snap_1based: None,
+        }),
+        eval_start_1based: 1,
+        eval_end_1based: 110,
+        full_seq_len: 110,
+    });
+    assert!(ins_cap.cuts_structured_element);
+    assert_eq!(
+        ins_cap.snapped_span,
+        ConstructSpan1::from_raw_1based(25, 110)
+    );
+    assert!(
+        ins_cap
+            .boundary_note
+            .as_deref()
+            .is_some_and(|n| n.contains("signal peptide")
+                && n.contains("α-helix")
+                && n.contains("25..=110")),
+        "SP + C-term DSSP note mismatch: {:?}",
+        ins_cap.boundary_note
+    );
+}
