@@ -16,12 +16,13 @@ use pvault_storage::MonotonicRunBitmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
-use super::plan::{FloatBoundarySpec, OverflowPredEntry, OverflowPredKind};
+use super::plan::{FloatBoundaryKind, FloatBoundarySpec, OverflowPredEntry, OverflowPredKind};
 use super::{charge_hits_sentinel, refine_mixed_pvovf1_bitmap};
 use crate::dsl::ast::{
     NumericPredicate, PredicatePolarity, TerminalWindowPredicate, TerminalWindowPredicateP3dExt,
 };
 use crate::dsl::eval::context::{DslEval, DslVaultEnv};
+use crate::dsl::eval::sort::resolve_mw_sound_interval_for_seq;
 use crate::p3d_join::P3dJoinIndex;
 use crate::reader::{
     CentroidProfile, ClusterMetaBounds, MemberSimilarityBounds, SoaBiophysScanConfig, SoaScanFlags,
@@ -45,6 +46,7 @@ pub(crate) struct Pass3ARefinementSpec<'a> {
     pub(crate) float_boundary_specs: &'a [FloatBoundarySpec<'a>],
     pub(crate) legacy_biophys_sentinels: &'a [OverflowPredEntry<'a>],
     pub(crate) refine_continuous_floats: bool,
+    pub(crate) exact_mw_len_bounds: Option<SeqLenInterval>,
 }
 
 impl Pass3ARefinementSpec<'_> {
@@ -53,7 +55,17 @@ impl Pass3ARefinementSpec<'_> {
         float_boundary_specs: &[],
         legacy_biophys_sentinels: &[],
         refine_continuous_floats: false,
+        exact_mw_len_bounds: None,
     };
+
+    #[inline]
+    pub(crate) fn has_active_mw_exact_spec(&self) -> bool {
+        self.refine_continuous_floats
+            && self
+                .float_boundary_specs
+                .iter()
+                .any(|s| matches!(s.kind, FloatBoundaryKind::ClusterApproxMw))
+    }
 
     #[inline]
     pub(crate) fn has_active_float_specs(&self) -> bool {
@@ -197,12 +209,25 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         refinement: Pass3ARefinementSpec<'_>,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<RoaringBitmap> {
-        let seq_len_bounds = positive_motif_len_bounds(
+        let motif_len_bounds = positive_motif_len_bounds(
             spec.motif_preds,
             spec.tm_helices_preds,
             spec.coiled_coils_preds,
             spec.longest_idr_preds,
         );
+        let seq_len_bounds = match (motif_len_bounds, refinement.exact_mw_len_bounds) {
+            (Some(a), Some(b)) => {
+                if let Some(merged) = a.intersect(b) {
+                    Some(merged)
+                } else {
+                    *precomputed_cluster_count = Some(0);
+                    return Ok(RoaringBitmap::new());
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         self.eval_exact_member_biophysics_and_motifs_with_len_bounds(
             candidates,
             spec,
@@ -244,7 +269,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let active_base = match self.prefilter_soa_biophys_and_len_bounds(
             candidates,
             spec,
-            !refinement.is_empty(),
+            refinement,
             eff_termini,
             seq_len_bounds,
             precomputed_cluster_count,
@@ -271,12 +296,12 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
 
         let (active_base, decided_non_sentinel) = if spec.motif_preds.is_empty()
             && spec.terminal_preds.is_empty()
-            && let Some(ref soa) = soa_opt
+            && (soa_opt.is_some() || decode_refinement.has_work())
         {
             let (decided, need_decode) = partition_decode_candidates(
                 active_base.as_ref(),
                 &view,
-                soa,
+                soa_opt.as_ref(),
                 spec,
                 decode_refinement,
             );
@@ -399,16 +424,27 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         &self,
         candidates: Option<&'b RoaringBitmap>,
         spec: ExactMemberPass3ASpec<'_>,
-        has_refinement: bool,
+        refinement: Pass3ARefinementSpec<'_>,
         eff_termini: TerminiScanFilter,
         seq_len_bounds: Option<SeqLenInterval>,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> SoaPreGateOutcome<'b> {
         let reader = self.reader();
-        let needs_soa_len_gate = seq_len_bounds
-            .is_some_and(|iv| iv.has_upper_bound() || spec.has_topology_sentinel_preds());
+        let has_refinement = !refinement.is_empty();
+        let has_soa = reader.index_view().soa_biophys().is_some();
+        let needs_soa_len_gate = has_soa
+            && seq_len_bounds.is_some_and(|iv| {
+                iv.has_upper_bound()
+                    || spec.has_topology_sentinel_preds()
+                    || refinement.has_active_mw_exact_spec()
+            });
         let no_post_soa_preds = !spec.has_post_soa_preds() && !has_refinement;
-        if spec.compiled_biophys.is_empty() && !needs_soa_len_gate && !eff_termini.is_active() {
+        if (spec.compiled_biophys.is_empty() && !needs_soa_len_gate && !eff_termini.is_active())
+            || (!has_soa
+                && spec.compiled_biophys.is_empty()
+                && !eff_termini.is_active()
+                && refinement.has_active_mw_exact_spec())
+        {
             let base = if let Some(bm) = candidates {
                 std::borrow::Cow::Borrowed(bm)
             } else {
@@ -712,14 +748,15 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     .is_some_and(|(seq_len, centroid_offset)| {
                         seq_len >= min_positive_len
                             && seq_len <= max_positive_len
-                            && evaluate_centroid_motif_hit(
+                            && scratch.evaluate_centroid_motif_hit(
                                 arena,
-                                centroid_offset,
-                                seq_len,
-                                seq_id,
-                                range_a_ctx.seq_termini(seq_id),
+                                CentroidMotifTarget {
+                                    centroid_data_offset: centroid_offset,
+                                    centroid_len: seq_len,
+                                    seq_id,
+                                    termini: range_a_ctx.seq_termini(seq_id),
+                                },
                                 &range_a_ctx,
-                                &mut scratch.seq_scratch,
                             )
                     })
                 } else {
@@ -889,14 +926,15 @@ impl MemberMotifChunkScratch {
             {
                 return Ok(false);
             }
-            return Ok(evaluate_centroid_motif_hit(
+            return Ok(self.evaluate_centroid_motif_hit(
                 arena,
-                cluster_meta.centroid_data_offset,
-                cluster_meta.centroid_len,
-                seq_id,
-                termini,
+                CentroidMotifTarget {
+                    centroid_data_offset: cluster_meta.centroid_data_offset,
+                    centroid_len: cluster_meta.centroid_len,
+                    seq_id,
+                    termini,
+                },
                 ctx,
-                &mut self.seq_scratch,
             ));
         }
         let Some((entry, role)) = view.resolve_cluster_member(cluster_id, &cluster_meta, seq_id)
@@ -907,14 +945,15 @@ impl MemberMotifChunkScratch {
             return Ok(false);
         }
         match role {
-            ClusterMemberRole::Centroid => Ok(evaluate_centroid_motif_hit(
+            ClusterMemberRole::Centroid => Ok(self.evaluate_centroid_motif_hit(
                 arena,
-                cluster_meta.centroid_data_offset,
-                cluster_meta.centroid_len,
-                seq_id,
-                termini,
+                CentroidMotifTarget {
+                    centroid_data_offset: cluster_meta.centroid_data_offset,
+                    centroid_len: cluster_meta.centroid_len,
+                    seq_id,
+                    termini,
+                },
                 ctx,
-                &mut self.seq_scratch,
             )),
             ClusterMemberRole::DeltaRecord { .. } => {
                 if !ctx.decode_refinement.has_work()
@@ -975,7 +1014,12 @@ impl MemberMotifChunkScratch {
             &mut self.seq_scratch,
         )?;
         if ctx.decode_refinement.has_work()
-            && !eval_exact_biophys_on_residues(&self.seq_scratch, seq_id.get(), ctx)
+            && !eval_exact_biophys_on_residues(
+                &self.seq_scratch,
+                seq_id.get(),
+                ctx,
+                &mut self.cursor_cluster_idx,
+            )
         {
             return Ok(false);
         }
@@ -1165,13 +1209,11 @@ fn run_pass3a_ram_refinements<'a, 'b>(
         active_base = std::borrow::Cow::Owned(owned);
     }
 
-    let active_float_mask = if refinement.has_active_float_specs()
-        && let Some(soa) = soa_opt
-    {
+    let active_float_mask = if refinement.has_active_float_specs() {
         let (next_base, mask) = apply_ram_float_refinement(
             active_base,
             view,
-            soa,
+            soa_opt,
             refinement.float_boundary_specs,
             refinement.refine_continuous_floats,
             precomputed_cluster_count,
@@ -1252,15 +1294,56 @@ fn apply_ram_pct_float_spec<'b>(
     (active_base, any_legacy_255)
 }
 
+fn apply_ram_mw_exact_prefilter<'b>(
+    mut active_base: std::borrow::Cow<'b, RoaringBitmap>,
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    soa_opt: Option<&SoaBiophysView<'_>>,
+    spec: &FloatBoundarySpec<'_>,
+    precomputed_cluster_count: &mut Option<u64>,
+) -> (std::borrow::Cow<'b, RoaringBitmap>, bool) {
+    let mut kept = MonotonicRunBitmap::new();
+    let mut any_ambiguous = false;
+    let mut cluster_cursor = 0usize;
+    let orig_len = active_base.len();
+    for raw_id in active_base.iter() {
+        let (mw_lo, mw_hi) =
+            resolve_mw_sound_interval_for_seq(view, &[], soa_opt, raw_id, &mut cluster_cursor);
+        let mut all_possible = true;
+        let mut all_definite = true;
+        for pred in &spec.preds {
+            let (p, d) = pred.cell_overlap(mw_lo, mw_hi);
+            if !p {
+                all_possible = false;
+                break;
+            }
+            all_definite &= d;
+        }
+        if all_possible {
+            kept.push_monotonic(raw_id);
+            if !all_definite {
+                any_ambiguous = true;
+            }
+        }
+    }
+    let next_bm = kept.into_bitmap();
+    if next_bm.len() != orig_len {
+        *precomputed_cluster_count = None;
+        active_base = std::borrow::Cow::Owned(next_bm);
+    }
+    (active_base, any_ambiguous)
+}
+
 /// Evaluates `CysPct` and `ProPct` exact float boundaries in RAM (zero `.pvpack` I/O for all
 /// `count < 255` rows and all `PVOVF1` `count == 255` rows; NEVER inspects raw clamped `SoA`
-/// percentage bytes when `count == 255`), and under `refine_continuous_floats` (`FilterFloatPrecision::Exact`)
-/// flags all continuous-float boundary bins (including sparse `PVOVF1` `charge`/`a280` sentinel
-/// boundary rows) for exact Pass 3A `.pvpack` verification (`INV-DSL-FLOAT-PRECISION-1`).
+/// percentage bytes when `count == 255`), pre-filters `ClusterApproxMw` (`MolecularWeightDa`)
+/// via sound per-row Dalton intervals (`INV-MW-EXACT-SOUND-BOUNDS-2`) even when `soa_opt.is_none()`,
+/// and under `refine_continuous_floats` (`FilterFloatPrecision::Exact`) flags all continuous-float
+/// boundary bins (including sparse `PVOVF1` `charge`/`a280` sentinel boundary rows) for exact
+/// Pass 3A `.pvpack` verification (`INV-DSL-FLOAT-PRECISION-1`).
 fn apply_ram_float_refinement<'b>(
     mut active_base: std::borrow::Cow<'b, RoaringBitmap>,
     view: &pvault_storage::format::PinnedIndexView<'_>,
-    soa: &SoaBiophysView<'_>,
+    soa_opt: Option<&SoaBiophysView<'_>>,
     specs: &[FloatBoundarySpec<'_>],
     refine_continuous_floats: bool,
     precomputed_cluster_count: &mut Option<u64>,
@@ -1271,30 +1354,60 @@ fn apply_ram_float_refinement<'b>(
         if idx >= 32 {
             break;
         }
-        if matches!(
-            spec.metric,
-            BiophysicsMetric::CysPct | BiophysicsMetric::ProPct
-        ) {
-            let (next_base, any_legacy_255) =
-                apply_ram_pct_float_spec(active_base, view, soa, spec, precomputed_cluster_count);
-            active_base = next_base;
-            if any_legacy_255 {
-                active_mask |= 1u32 << idx;
+        match spec.kind {
+            FloatBoundaryKind::ClusterApproxMw => {
+                if !refine_continuous_floats {
+                    continue;
+                }
+                let (next_base, any_ambiguous) = apply_ram_mw_exact_prefilter(
+                    active_base,
+                    view,
+                    soa_opt,
+                    spec,
+                    precomputed_cluster_count,
+                );
+                active_base = next_base;
+                if active_base.is_empty() {
+                    return (active_base, 0);
+                }
+                if any_ambiguous {
+                    active_mask |= 1u32 << idx;
+                }
             }
-            if active_base.is_empty() {
-                return (active_base, 0);
+            FloatBoundaryKind::QuantizedByteLut { .. } => {
+                let Some(soa) = soa_opt else {
+                    continue;
+                };
+                if matches!(
+                    spec.metric,
+                    BiophysicsMetric::CysPct | BiophysicsMetric::ProPct
+                ) {
+                    let (next_base, any_legacy_255) = apply_ram_pct_float_spec(
+                        active_base,
+                        view,
+                        soa,
+                        spec,
+                        precomputed_cluster_count,
+                    );
+                    active_base = next_base;
+                    if any_legacy_255 {
+                        active_mask |= 1u32 << idx;
+                    }
+                    if active_base.is_empty() {
+                        return (active_base, 0);
+                    }
+                    continue;
+                }
+                if !refine_continuous_floats {
+                    continue;
+                }
+                let mut cursor = 0usize;
+                if active_base.iter().any(|raw_id| {
+                    seq_hits_active_float_boundary(raw_id, view, Some(soa), spec, &mut cursor)
+                }) {
+                    active_mask |= 1u32 << idx;
+                }
             }
-            continue;
-        }
-
-        if !refine_continuous_floats {
-            continue;
-        }
-        if active_base
-            .iter()
-            .any(|raw_id| seq_hits_active_float_boundary(raw_id, soa, spec))
-        {
-            active_mask |= 1u32 << idx;
         }
     }
 
@@ -1372,70 +1485,91 @@ fn seq_hits_legacy_biophys_sentinel(
 #[inline]
 fn seq_hits_active_float_boundary(
     raw_id: u32,
-    soa: &SoaBiophysView<'_>,
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    soa_opt: Option<&SoaBiophysView<'_>>,
     spec: &FloatBoundarySpec<'_>,
+    cluster_cursor: &mut usize,
 ) -> bool {
-    let idx = raw_id as usize;
-    let ovf_opt = soa.overflow();
-    let has_pvovf1 = ovf_opt.is_some();
-    if spec.metric == BiophysicsMetric::CysPct {
-        return !has_pvovf1
-            && soa.column(BiophysicsColumnId::CysCount).get(idx).copied() == Some(u8::MAX);
+    match &spec.kind {
+        FloatBoundaryKind::ClusterApproxMw => {
+            let (mw_lo, mw_hi) =
+                resolve_mw_sound_interval_for_seq(view, &[], soa_opt, raw_id, cluster_cursor);
+            spec.preds.iter().any(|p| !p.cell_overlap(mw_lo, mw_hi).1)
+        }
+        FloatBoundaryKind::QuantizedByteLut { boundary_lut, .. } => {
+            let Some(soa) = soa_opt else {
+                return false;
+            };
+            let idx = raw_id as usize;
+            let ovf_opt = soa.overflow();
+            let has_pvovf1 = ovf_opt.is_some();
+            if spec.metric == BiophysicsMetric::CysPct {
+                return !has_pvovf1
+                    && soa.column(BiophysicsColumnId::CysCount).get(idx).copied() == Some(u8::MAX);
+            }
+            if spec.metric == BiophysicsMetric::ProPct {
+                return !has_pvovf1
+                    && soa.column(BiophysicsColumnId::ProCount).get(idx).copied() == Some(u8::MAX);
+            }
+            let Some(col_id) = soa_col_for_continuous_float(spec.metric) else {
+                return false;
+            };
+            let b = soa.column(col_id).get(idx).copied().unwrap_or(0);
+            if let Some(ref ovf) = ovf_opt
+                && is_pvovf1_authoritative_float_sentinel(spec.metric, b, true)
+            {
+                return match spec.metric {
+                    BiophysicsMetric::Uv280Extinction => {
+                        ovf.lookup_a280_x100(raw_id).is_some_and(|raw| {
+                            let v = f32::from(raw) / 100.0;
+                            spec.preds
+                                .iter()
+                                .any(|p| !p.cell_overlap(v - 0.0051, v + 0.0051).1)
+                        })
+                    }
+                    BiophysicsMetric::NetChargePh74 => {
+                        ovf.lookup_charge_x10(raw_id).is_some_and(|raw| {
+                            #[expect(
+                                clippy::cast_precision_loss,
+                                reason = "|charge_x10| <= 660_000 < 2^24 is exactly representable in f32"
+                            )]
+                            let v = (raw as f32) / 10.0;
+                            spec.preds
+                                .iter()
+                                .any(|p| !p.cell_overlap(v - 0.0501, v + 0.0501).1)
+                        })
+                    }
+                    _ => false,
+                };
+            }
+            FloatBoundarySpec::lut_contains(boundary_lut, b)
+        }
     }
-    if spec.metric == BiophysicsMetric::ProPct {
-        return !has_pvovf1
-            && soa.column(BiophysicsColumnId::ProCount).get(idx).copied() == Some(u8::MAX);
-    }
-    let Some(col_id) = soa_col_for_continuous_float(spec.metric) else {
-        return false;
-    };
-    let b = soa.column(col_id).get(idx).copied().unwrap_or(0);
-    if let Some(ref ovf) = ovf_opt
-        && is_pvovf1_authoritative_float_sentinel(spec.metric, b, true)
-    {
-        return match spec.metric {
-            BiophysicsMetric::Uv280Extinction => ovf.lookup_a280_x100(raw_id).is_some_and(|raw| {
-                let v = f32::from(raw) / 100.0;
-                spec.preds
-                    .iter()
-                    .any(|p| !p.cell_overlap(v - 0.0051, v + 0.0051).1)
-            }),
-            BiophysicsMetric::NetChargePh74 => ovf.lookup_charge_x10(raw_id).is_some_and(|raw| {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "|charge_x10| <= 660_000 < 2^24 is exactly representable in f32"
-                )]
-                let v = (raw as f32) / 10.0;
-                spec.preds
-                    .iter()
-                    .any(|p| !p.cell_overlap(v - 0.0501, v + 0.0501).1)
-            }),
-            _ => false,
-        };
-    }
-    FloatBoundarySpec::lut_contains(&spec.boundary_lut, b)
 }
 
 #[inline]
 fn seq_needs_biophys_decode(
     raw_id: u32,
     view: &pvault_storage::format::PinnedIndexView<'_>,
-    soa: &SoaBiophysView<'_>,
+    soa_opt: Option<&SoaBiophysView<'_>>,
     decode_refinement: ActiveDecodeRefinement<'_>,
+    cluster_cursor: &mut usize,
 ) -> bool {
     if decode_refinement.active_float_mask != 0 {
         for (i, spec) in decode_refinement.float_boundary_specs.iter().enumerate() {
             if i < 32
                 && (decode_refinement.active_float_mask & (1u32 << i)) != 0
-                && seq_hits_active_float_boundary(raw_id, soa, spec)
+                && seq_hits_active_float_boundary(raw_id, view, soa_opt, spec, cluster_cursor)
             {
                 return true;
             }
         }
     }
-    for entry in decode_refinement.legacy_biophys_sentinels {
-        if seq_hits_legacy_biophys_sentinel(raw_id, view, soa, entry) {
-            return true;
+    if let Some(soa) = soa_opt {
+        for entry in decode_refinement.legacy_biophys_sentinels {
+            if seq_hits_legacy_biophys_sentinel(raw_id, view, soa, entry) {
+                return true;
+            }
         }
     }
     false
@@ -1445,11 +1579,16 @@ fn eval_exact_biophys_on_residues(
     residues: &[Residue],
     raw_id: u32,
     ctx: &RangeAMotifEvalCtx<'_>,
+    cluster_cursor: &mut usize,
 ) -> bool {
-    let Some(ref soa) = ctx.soa else {
-        return true;
-    };
-    if !seq_needs_biophys_decode(raw_id, ctx.view, soa, ctx.decode_refinement) {
+    let soa_opt = ctx.soa.as_ref();
+    if !seq_needs_biophys_decode(
+        raw_id,
+        ctx.view,
+        soa_opt,
+        ctx.decode_refinement,
+        cluster_cursor,
+    ) {
         return true;
     }
     let comp = AaComposition::from_residues(residues);
@@ -1479,7 +1618,7 @@ fn eval_exact_biophys_on_residues(
         {
             if i < 32
                 && (ctx.decode_refinement.active_float_mask & (1u32 << i)) != 0
-                && seq_hits_active_float_boundary(raw_id, soa, spec)
+                && seq_hits_active_float_boundary(raw_id, ctx.view, soa_opt, spec, cluster_cursor)
                 && let Some(val) = dto.metric_value(spec.metric)
                 && !spec.preds.iter().all(|p| p.matches_f32(val))
             {
@@ -1487,13 +1626,15 @@ fn eval_exact_biophys_on_residues(
             }
         }
     }
-    for entry in ctx.decode_refinement.legacy_biophys_sentinels {
-        if seq_hits_legacy_biophys_sentinel(raw_id, ctx.view, soa, entry)
-            && let OverflowPredKind::Biophys { metric, pred, .. } = entry.kind
-            && let Some(val) = dto.metric_value(metric)
-            && !pred.matches_f32(val)
-        {
-            return false;
+    if let Some(soa) = soa_opt {
+        for entry in ctx.decode_refinement.legacy_biophys_sentinels {
+            if seq_hits_legacy_biophys_sentinel(raw_id, ctx.view, soa, entry)
+                && let OverflowPredKind::Biophys { metric, pred, .. } = entry.kind
+                && let Some(val) = dto.metric_value(metric)
+                && !pred.matches_f32(val)
+            {
+                return false;
+            }
         }
     }
     true
@@ -1502,7 +1643,7 @@ fn eval_exact_biophys_on_residues(
 fn partition_decode_candidates(
     active_base: &RoaringBitmap,
     view: &pvault_storage::format::PinnedIndexView<'_>,
-    soa: &SoaBiophysView<'_>,
+    soa_opt: Option<&SoaBiophysView<'_>>,
     spec: ExactMemberPass3ASpec<'_>,
     decode_refinement: ActiveDecodeRefinement<'_>,
 ) -> (RoaringBitmap, RoaringBitmap) {
@@ -1511,17 +1652,29 @@ fn partition_decode_candidates(
     let check_tm = !spec.tm_helices_preds.is_empty();
     let check_cc = !spec.coiled_coils_preds.is_empty();
     let check_idr = !spec.longest_idr_preds.is_empty();
-    let top_col = soa.column(BiophysicsColumnId::Topology);
-    let idr_col = soa.column(BiophysicsColumnId::LongestIdr);
+    let top_col = soa_opt.map(|s| s.column(BiophysicsColumnId::Topology));
+    let idr_col = soa_opt.map(|s| s.column(BiophysicsColumnId::LongestIdr));
+    let mut cluster_cursor = 0usize;
     for raw_id in active_base {
         let idx = raw_id as usize;
-        let top_q = top_col.get(idx).copied().unwrap_or(0);
-        let idr_q = idr_col.get(idx).copied().unwrap_or(0);
-        let hits_topo_sentinel = (check_tm && unpack_topology_tm(top_q) == TOPOLOGY_TM_SENTINEL)
-            || (check_cc && unpack_topology_cc(top_q) == TOPOLOGY_CC_SENTINEL)
-            || (check_idr && idr_q == TOPOLOGY_IDR_SENTINEL);
+        let hits_topo_sentinel = match (top_col, idr_col) {
+            (Some(tc), Some(ic)) => {
+                let top_q = tc.get(idx).copied().unwrap_or(0);
+                let idr_q = ic.get(idx).copied().unwrap_or(0);
+                (check_tm && unpack_topology_tm(top_q) == TOPOLOGY_TM_SENTINEL)
+                    || (check_cc && unpack_topology_cc(top_q) == TOPOLOGY_CC_SENTINEL)
+                    || (check_idr && idr_q == TOPOLOGY_IDR_SENTINEL)
+            }
+            _ => false,
+        };
         let hits_biophys_decode = decode_refinement.has_work()
-            && seq_needs_biophys_decode(raw_id, view, soa, decode_refinement);
+            && seq_needs_biophys_decode(
+                raw_id,
+                view,
+                soa_opt,
+                decode_refinement,
+                &mut cluster_cursor,
+            );
         if hits_topo_sentinel || hits_biophys_decode {
             need_decode.push_monotonic(raw_id);
         } else {
@@ -1666,93 +1819,101 @@ fn positive_motif_len_bounds(
     }
 }
 
-#[inline]
-fn evaluate_centroid_motif_hit(
-    arena: &[u8],
+#[derive(Copy, Clone)]
+struct CentroidMotifTarget {
     centroid_data_offset: u64,
     centroid_len: u16,
     seq_id: SeqId,
     termini: SequenceTermini,
-    ctx: &RangeAMotifEvalCtx<'_>,
-    seq_scratch: &mut Vec<Residue>,
-) -> bool {
-    let Ok(off_usize) = usize::try_from(centroid_data_offset) else {
-        return false;
-    };
-    let aa_bytes = packed_5bit_byte_len(centroid_len as usize);
-    arena
-        .get(off_usize..off_usize + aa_bytes)
-        .is_some_and(|aa_slice| {
-            matches_packed_terminal_and_motifs(
-                aa_slice,
-                centroid_len,
-                seq_id,
-                termini,
-                ctx,
-                seq_scratch,
-            )
-        })
 }
 
-#[inline]
-fn matches_packed_terminal_and_motifs(
-    aa_slice: &[u8],
-    len: u16,
-    seq_id: SeqId,
-    termini: SequenceTermini,
-    ctx: &RangeAMotifEvalCtx<'_>,
-    seq_scratch: &mut Vec<Residue>,
-) -> bool {
-    let len_usize = usize::from(len);
-    if ctx.decode_refinement.has_work()
-        && let Some(ref soa) = ctx.soa
-        && seq_needs_biophys_decode(seq_id.get(), ctx.view, soa, ctx.decode_refinement)
-    {
-        if !unpack_residues_5bit_into(aa_slice, len_usize, seq_scratch) {
+impl MemberMotifChunkScratch {
+    #[inline]
+    fn evaluate_centroid_motif_hit(
+        &mut self,
+        arena: &[u8],
+        target: CentroidMotifTarget,
+        ctx: &RangeAMotifEvalCtx<'_>,
+    ) -> bool {
+        let Ok(off_usize) = usize::try_from(target.centroid_data_offset) else {
             return false;
-        }
-        if !eval_exact_biophys_on_residues(seq_scratch, seq_id.get(), ctx) {
-            return false;
-        }
+        };
+        let aa_bytes = packed_5bit_byte_len(target.centroid_len as usize);
+        arena
+            .get(off_usize..off_usize + aa_bytes)
+            .is_some_and(|aa_slice| self.matches_packed_terminal_and_motifs(aa_slice, target, ctx))
     }
-    let sp_override = ctx.sp_override(seq_id);
-    let tm_ok = if ctx.tm_helices_preds.is_empty() {
-        true
-    } else {
-        let tm = pvault_core::biophysics::count_tm_helices_19_packed_with_sp_override(
-            aa_slice,
-            len_usize,
-            termini,
-            sp_override,
-        );
-        ctx.tm_helices_preds.iter().all(|np| np.matches_ord(tm))
-    };
-    let cc_ok = if ctx.coiled_coils_preds.is_empty() {
-        true
-    } else {
-        let cc = pvault_core::biophysics::count_coiled_coils_28_packed(aa_slice, len_usize);
-        ctx.coiled_coils_preds.iter().all(|np| np.matches_ord(cc))
-    };
-    let idr_ok = if ctx.longest_idr_preds.is_empty() {
-        true
-    } else {
-        let idr = pvault_core::biophysics::longest_idr_seg20_packed_with_sp_override(
-            aa_slice,
-            len_usize,
-            termini,
-            sp_override,
-        );
-        ctx.longest_idr_preds.iter().all(|np| np.matches_ord(idr))
-    };
-    tm_ok
-        && cc_ok
-        && idr_ok
-        && ctx
-            .terminal_preds
-            .iter()
-            .all(|tp| tp.matches_packed_with_termini(aa_slice, len_usize, termini))
-        && ctx
-            .motif_preds
-            .iter()
-            .all(|(pat, pol)| pol.apply(pat.is_match_packed_with_termini(aa_slice, len, termini)))
+
+    #[inline]
+    fn matches_packed_terminal_and_motifs(
+        &mut self,
+        aa_slice: &[u8],
+        target: CentroidMotifTarget,
+        ctx: &RangeAMotifEvalCtx<'_>,
+    ) -> bool {
+        let len = target.centroid_len;
+        let len_usize = usize::from(len);
+        let seq_id = target.seq_id;
+        let termini = target.termini;
+        if ctx.decode_refinement.has_work()
+            && seq_needs_biophys_decode(
+                seq_id.get(),
+                ctx.view,
+                ctx.soa.as_ref(),
+                ctx.decode_refinement,
+                &mut self.cursor_cluster_idx,
+            )
+        {
+            if !unpack_residues_5bit_into(aa_slice, len_usize, &mut self.seq_scratch) {
+                return false;
+            }
+            if !eval_exact_biophys_on_residues(
+                &self.seq_scratch,
+                seq_id.get(),
+                ctx,
+                &mut self.cursor_cluster_idx,
+            ) {
+                return false;
+            }
+        }
+        let sp_override = ctx.sp_override(seq_id);
+        let tm_ok = if ctx.tm_helices_preds.is_empty() {
+            true
+        } else {
+            let tm = pvault_core::biophysics::count_tm_helices_19_packed_with_sp_override(
+                aa_slice,
+                len_usize,
+                termini,
+                sp_override,
+            );
+            ctx.tm_helices_preds.iter().all(|np| np.matches_ord(tm))
+        };
+        let cc_ok = if ctx.coiled_coils_preds.is_empty() {
+            true
+        } else {
+            let cc = pvault_core::biophysics::count_coiled_coils_28_packed(aa_slice, len_usize);
+            ctx.coiled_coils_preds.iter().all(|np| np.matches_ord(cc))
+        };
+        let idr_ok = if ctx.longest_idr_preds.is_empty() {
+            true
+        } else {
+            let idr = pvault_core::biophysics::longest_idr_seg20_packed_with_sp_override(
+                aa_slice,
+                len_usize,
+                termini,
+                sp_override,
+            );
+            ctx.longest_idr_preds.iter().all(|np| np.matches_ord(idr))
+        };
+        tm_ok
+            && cc_ok
+            && idr_ok
+            && ctx
+                .terminal_preds
+                .iter()
+                .all(|tp| tp.matches_packed_with_termini(aa_slice, len_usize, termini))
+            && ctx.motif_preds.iter().all(|(pat, pol)| {
+                pol.apply(pat.is_match_packed_with_termini(aa_slice, len, termini))
+            })
+    }
 }

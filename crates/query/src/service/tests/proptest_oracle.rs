@@ -239,6 +239,9 @@ fn eval_biophys_1d_noncircular(
             return pred.matches_f32(f32::from(ctx.exact_longest_idr));
         }
         BiophysicsMetric::MolecularWeightDa => {
+            if ctx.float_precision.is_exact() {
+                return pred.matches_f32(ctx.exact_biophys.mw_da);
+            }
             let exact_round = ctx.exact_biophys.mw_da.round();
             return if ctx.has_pvovf1 {
                 if ctx.mw_deca_da == u16::MAX || exact_round >= 655_350.0 {
@@ -553,8 +556,8 @@ fn cmp_rows_exact(a: &OracleRow, b: &OracleRow, sort: FilterSortOrder) -> Orderi
         FilterSortOrder::TmHelicesDesc => bb.tm_helices.cmp(&ab.tm_helices),
         FilterSortOrder::CoiledCoilsAsc => ab.coiled_coils.cmp(&bb.coiled_coils),
         FilterSortOrder::CoiledCoilsDesc => bb.coiled_coils.cmp(&ab.coiled_coils),
-        FilterSortOrder::MwAsc => a.mw_deca_da.cmp(&b.mw_deca_da),
-        FilterSortOrder::MwDesc => b.mw_deca_da.cmp(&a.mw_deca_da),
+        FilterSortOrder::MwAsc => ab.mw_da.total_cmp(&bb.mw_da),
+        FilterSortOrder::MwDesc => bb.mw_da.total_cmp(&ab.mw_da),
         other => unreachable!("unsupported sort order in Wave 1 oracle: {other:?}"),
     };
     primary.then_with(|| ad.seq_id.cmp(&bd.seq_id))

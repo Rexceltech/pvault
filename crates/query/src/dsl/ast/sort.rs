@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use super::dto::{FilterFloatPrecision, FilteredClusterRecordDto, FilteredSeqRecordDto};
+use super::fields::{CanonicalFilterField, FloatPrecisionPolicy};
 
 /// Closed 52-variant sort order for sequence filter and motif search results
 /// (`Option<FilterSortOrder>` is 1 byte via niche optimization).
@@ -344,35 +345,64 @@ impl FilterSortOrder {
         }
     }
 
-    /// Returns `true` iff this sort key targets one of the quantized continuous-float 1D
-    /// biophysical columns (`gravy`, `pi`, `charge`, `aliphatic_index`, `seq_entropy`, `a280`,
-    /// `aromatic_pct`, `fcr`) that refine via `.pvpack` only under [`FilterFloatPrecision::Exact`]
-    /// (`INV-DSL-FLOAT-PRECISION-1`).
+    /// Maps this sort key to its canonical [`CanonicalFilterField`] so sort precision policies stay
+    /// single-source-of-truth with [`super::fields::FieldCapabilities`] (`INV-DSL-FLOAT-PRECISION-1`).
+    #[inline]
+    #[must_use]
+    pub const fn canonical_field(self) -> CanonicalFilterField {
+        match self {
+            Self::SeqIdAsc | Self::SeqIdDesc => CanonicalFilterField::SeqId,
+            Self::SeqLenAsc | Self::SeqLenDesc => CanonicalFilterField::Len,
+            Self::PctIdDesc | Self::PctIdAsc => CanonicalFilterField::PctId,
+            Self::CovDesc | Self::CovAsc => CanonicalFilterField::Cov,
+            Self::ClusterSizeDesc | Self::ClusterSizeAsc => CanonicalFilterField::ClusterSize,
+            Self::GravyAsc | Self::GravyDesc => CanonicalFilterField::Gravy,
+            Self::PiAsc | Self::PiDesc => CanonicalFilterField::Pi,
+            Self::ChargeAsc | Self::ChargeDesc => CanonicalFilterField::Charge,
+            Self::AliphaticIndexDesc | Self::AliphaticIndexAsc => {
+                CanonicalFilterField::AliphaticIndex
+            }
+            Self::SeqEntropyDesc | Self::SeqEntropyAsc => CanonicalFilterField::SeqEntropy,
+            Self::CysCountAsc | Self::CysCountDesc => CanonicalFilterField::Cys,
+            Self::MwAsc | Self::MwDesc => CanonicalFilterField::Mw,
+            Self::A280Desc | Self::A280Asc => CanonicalFilterField::A280,
+            Self::LongestIdrAsc | Self::LongestIdrDesc => CanonicalFilterField::LongestIdr,
+            Self::TmHelicesAsc | Self::TmHelicesDesc => CanonicalFilterField::TmHelices,
+            Self::CoiledCoilsAsc | Self::CoiledCoilsDesc => CanonicalFilterField::CoiledCoils,
+            Self::CysPctAsc | Self::CysPctDesc => CanonicalFilterField::CysPct,
+            Self::AromaticPctAsc | Self::AromaticPctDesc => CanonicalFilterField::AromaticPct,
+            Self::ProPctAsc | Self::ProPctDesc => CanonicalFilterField::ProPct,
+            Self::FcrAsc | Self::FcrDesc => CanonicalFilterField::Fcr,
+            Self::PlddtDesc | Self::PlddtAsc => CanonicalFilterField::Plddt,
+            Self::ResolutionAsc | Self::ResolutionDesc => CanonicalFilterField::Resolution,
+            Self::HingeRmsdDesc | Self::HingeRmsdAsc => CanonicalFilterField::HingeRmsd,
+            Self::HelixPctDesc | Self::HelixPctAsc => CanonicalFilterField::HelixPct,
+            Self::SheetPctDesc | Self::SheetPctAsc => CanonicalFilterField::SheetPct,
+            Self::CentroidLenAsc | Self::CentroidLenDesc => CanonicalFilterField::CentroidLen,
+        }
+    }
+
+    /// Returns the authoritative [`FloatPrecisionPolicy`] for this sort key from [`CanonicalFilterField`].
+    #[inline]
+    #[must_use]
+    pub const fn float_precision_policy(self) -> FloatPrecisionPolicy {
+        self.canonical_field().capabilities().float_precision_policy
+    }
+
+    /// Returns `true` iff this sort key targets a quantized or cluster-approximate 1D biophysical
+    /// float column (`gravy`, `pi`, `charge`, `aliphatic_index`, `seq_entropy`, `a280`,
+    /// `aromatic_pct`, `fcr`, `mw`) that refines via `.pvpack` under [`FilterFloatPrecision::Exact`]
+    /// (`INV-DSL-FLOAT-PRECISION-1`, `INV-MW-EXACT-PARITY-1`).
     ///
-    /// Note: `mw` (`MwAsc`/`MwDesc`) always sorts on the deterministic RAM `eval_unified_mw_da`
-    /// grid in both modes, and `cys_pct`/`pro_pct` sort in RAM-exact basis points (`0..=10_000`)
-    /// with `PVOVF1`.
+    /// Note: Under [`FilterFloatPrecision::Quantized`], `mw` (`MwAsc`/`MwDesc`) remains on the fast
+    /// deterministic RAM `eval_unified_mw_da` path, and `cys_pct`/`pro_pct` sort in RAM-exact basis
+    /// points (`0..=10_000`) with `PVOVF1` in both modes.
     #[inline]
     #[must_use]
     pub const fn is_quantized_continuous_float(self) -> bool {
         matches!(
-            self,
-            Self::GravyAsc
-                | Self::GravyDesc
-                | Self::PiAsc
-                | Self::PiDesc
-                | Self::ChargeAsc
-                | Self::ChargeDesc
-                | Self::AliphaticIndexDesc
-                | Self::AliphaticIndexAsc
-                | Self::SeqEntropyDesc
-                | Self::SeqEntropyAsc
-                | Self::A280Desc
-                | Self::A280Asc
-                | Self::AromaticPctAsc
-                | Self::AromaticPctDesc
-                | Self::FcrAsc
-                | Self::FcrDesc
+            self.float_precision_policy(),
+            FloatPrecisionPolicy::SoaQuantizedByte | FloatPrecisionPolicy::ClusterApproxMw
         )
     }
 

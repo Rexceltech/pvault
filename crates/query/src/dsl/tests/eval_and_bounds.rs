@@ -1657,17 +1657,21 @@ fn assert_lane2a_hybrid_float_edge_cases(
             None,
         );
     assert_eq!(fused_narrow.float_boundary_specs.len(), 1);
+    let crate::dsl::eval::fused::plan::FloatBoundaryKind::QuantizedByteLut {
+        possible_lut,
+        definite_lut,
+        boundary_lut,
+    } = fused_narrow.float_boundary_specs[0].kind
+    else {
+        panic!("expected QuantizedByteLut for gravy");
+    };
     assert_eq!(
-        fused_narrow.float_boundary_specs[0].boundary_lut,
+        boundary_lut,
         [
-            (fused_narrow.float_boundary_specs[0].possible_lut[0]
-                & !fused_narrow.float_boundary_specs[0].definite_lut[0]),
-            (fused_narrow.float_boundary_specs[0].possible_lut[1]
-                & !fused_narrow.float_boundary_specs[0].definite_lut[1]),
-            (fused_narrow.float_boundary_specs[0].possible_lut[2]
-                & !fused_narrow.float_boundary_specs[0].definite_lut[2]),
-            (fused_narrow.float_boundary_specs[0].possible_lut[3]
-                & !fused_narrow.float_boundary_specs[0].definite_lut[3]),
+            possible_lut[0] & !definite_lut[0],
+            possible_lut[1] & !definite_lut[1],
+            possible_lut[2] & !definite_lut[2],
+            possible_lut[3] & !definite_lut[3],
         ],
         "gravy >= 0.0 AND gravy <= 0.02 boundary_lut must equal possible_lut & !definite_lut"
     );
@@ -2164,4 +2168,280 @@ fn test_zero_family_vault_family_id_negation_parity() {
             .unwrap();
         assert!(hits.is_empty(), "empty vault must return empty for `{q}`");
     }
+}
+
+fn make_divergent_mw_delta_member(
+    acc: &str,
+    cent_len: u16,
+    seq: &str,
+) -> pvault_storage::writer::IngestMember {
+    use pvault_core::types::{DeltaOp, Residue, SequenceDelta, SequenceTermini};
+    use pvault_storage::writer::IngestMember;
+
+    let r: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+    let len = u16::try_from(r.len()).unwrap();
+    let mut m = IngestMember::aligned_member(
+        acc.to_owned(),
+        "divergent mw member".to_owned(),
+        None,
+        len,
+        40,
+        90,
+        SequenceDelta {
+            start_pos: 0,
+            ops: vec![DeltaOp::Delete {
+                len: std::num::NonZeroU16::new(cent_len).unwrap(),
+            }],
+        },
+    )
+    .with_termini(SequenceTermini::BOTH_INTACT);
+    m.n_prefix = r;
+    m
+}
+
+fn add_divergent_mw_singletons(writer: &mut pvault_storage::writer::VaultWriter) {
+    use pvault_core::types::{EntropyBin, Residue};
+    use pvault_storage::writer::{IngestCluster, IngestMember};
+
+    for (idx, (acc, seq)) in [
+        (
+            "SING_IN_43600",
+            format!("{}{}", "D".repeat(375), "G".repeat(8)),
+        ),
+        (
+            "SING_OUT_43400",
+            format!("{}{}", "D".repeat(373), "G".repeat(8)),
+        ),
+        ("SING_SHORT_20", "ACDEFGHIKLMNPQRSTVWY".to_owned()),
+        ("SING_OVF_3600", "Y".repeat(4100)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+        let len = u16::try_from(r.len()).unwrap();
+        writer
+            .add_cluster(IngestCluster {
+                family_accession: format!("PF9910{idx}"),
+                family_id_name: format!("SING_{idx}"),
+                col_entropy_bins: vec![EntropyBin::Conserved; r.len()],
+                centroid: r,
+                members: vec![IngestMember::centroid(
+                    acc.to_owned(),
+                    "s".to_owned(),
+                    None,
+                    len,
+                )],
+            })
+            .unwrap();
+    }
+}
+
+fn build_divergent_cluster_mw_fixture(
+    dir: &std::path::Path,
+) -> (
+    std::sync::Arc<pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>>,
+    std::sync::Arc<pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>>,
+    Vec<f32>,
+) {
+    use pvault_core::biophysics::AaComposition;
+    use pvault_core::types::{EntropyBin, Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+    use std::sync::Arc;
+
+    let to_res = |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+
+    let c0_cent_r = to_res(&"A".repeat(300));
+    let c0_mid_in = format!("{}{}", "D".repeat(370), "G".repeat(10));
+    let c0_mid_out = format!("{}{}", "D".repeat(360), "G".repeat(20));
+    writer
+        .add_cluster(IngestCluster {
+            family_accession: "PF99001".to_owned(),
+            family_id_name: "DIV_MW".to_owned(),
+            col_entropy_bins: vec![EntropyBin::Conserved; c0_cent_r.len()],
+            centroid: c0_cent_r,
+            members: vec![
+                IngestMember::centroid("C0_ALA_CENT".to_owned(), "cent".to_owned(), None, 300),
+                make_divergent_mw_delta_member("C0_GLY_300", 300, &"G".repeat(300)),
+                make_divergent_mw_delta_member("C0_TRP_300", 300, &"W".repeat(300)),
+                make_divergent_mw_delta_member("C0_MID_IN_380", 300, &c0_mid_in),
+                make_divergent_mw_delta_member("C0_MID_OUT_380", 300, &c0_mid_out),
+            ],
+        })
+        .unwrap();
+
+    let c1_cent_r = to_res(&"W".repeat(3600));
+    writer
+        .add_cluster(IngestCluster {
+            family_accession: "PF99002".to_owned(),
+            family_id_name: "OVF_MW".to_owned(),
+            col_entropy_bins: vec![EntropyBin::Conserved; c1_cent_r.len()],
+            centroid: c1_cent_r,
+            members: vec![
+                IngestMember::centroid("C1_TRP_3600".to_owned(), "giant".to_owned(), None, 3600),
+                make_divergent_mw_delta_member("C1_GLY_3600", 3600, &"G".repeat(3600)),
+            ],
+        })
+        .unwrap();
+
+    add_divergent_mw_singletons(&mut writer);
+
+    let pvovf1_path = dir.join("mw_exact_pvovf1.pvault");
+    let legacy_path = dir.join("mw_exact_legacy.pvault");
+    writer.finish(&pvovf1_path).unwrap();
+    pvault_test_utils::extremes_fixture::strip_pvovf1_tail(&pvovf1_path, &legacy_path).unwrap();
+
+    let open = |p: &std::path::Path| {
+        Arc::new(VaultReader::open(LocalMmapStorage::open(p).unwrap()).unwrap())
+    };
+    let (pvovf1_reader, legacy_reader) = (open(&pvovf1_path), open(&legacy_path));
+    assert!(
+        pvovf1_reader
+            .index_view()
+            .soa_biophys()
+            .unwrap()
+            .overflow()
+            .is_some()
+    );
+    assert!(
+        legacy_reader
+            .index_view()
+            .soa_biophys()
+            .unwrap()
+            .overflow()
+            .is_none()
+    );
+
+    let exact_mws: Vec<f32> = (0..pvovf1_reader.metadata().num_seqs())
+        .map(|raw_id| {
+            let sid = pvault_core::types::SeqId::new(raw_id).unwrap();
+            let comp = AaComposition::from_residues(&pvovf1_reader.decode_sequence(sid).unwrap());
+            (comp.molecular_weight_da() * 100.0).round() / 100.0
+        })
+        .collect();
+    (pvovf1_reader, legacy_reader, exact_mws)
+}
+
+fn oracle_matches_mw_expr(expr: &FilterExpr, mw: f32) -> bool {
+    match expr {
+        FilterExpr::Pred(FieldPredicate::Biophysics1d { pred, .. }) => pred.matches_f32(mw),
+        FilterExpr::Not(inner) => !oracle_matches_mw_expr(inner, mw),
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::VaultSeq,
+            );
+            oracle_matches_mw_expr(&lowered, mw)
+        }
+        FilterExpr::And(children) => children.iter().all(|c| oracle_matches_mw_expr(c, mw)),
+        _ => unreachable!("unexpected expr in mw oracle: {expr:?}"),
+    }
+}
+
+#[test]
+fn test_mw_precision_exact_divergent_cluster_negation_abs_fractional_overflow_and_budget() {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+    use pvault_storage::config::{PvaultResourceConfig, QueryBudgetScope};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (pvovf1_reader, legacy_reader, exact_mws) = build_divergent_cluster_mw_fixture(tmp.path());
+    assert_eq!(exact_mws.len(), 11);
+
+    let mid_in_mw = exact_mws[3];
+    let ovf_mw = exact_mws[5];
+    assert!((43_000.0..=44_000.0).contains(&mid_in_mw));
+    assert!(ovf_mw > 655_350.0);
+
+    let exact_queries = [
+        format!("mw BETWEEN {} AND {}", mid_in_mw - 50.0, mid_in_mw + 50.0),
+        format!(
+            "mw NOT BETWEEN {} AND {}",
+            mid_in_mw - 50.0,
+            mid_in_mw + 50.0
+        ),
+        format!(
+            "NOT (mw BETWEEN {} AND {})",
+            mid_in_mw - 50.0,
+            mid_in_mw + 50.0
+        ),
+        format!("mw = {mid_in_mw}"),
+        format!("mw != {mid_in_mw}"),
+        format!("ABS(mw - {mid_in_mw}) < 75.0"),
+        "mw > 655350".to_owned(),
+        "mw > 655349.4".to_owned(),
+        format!("mw BETWEEN {} AND {}", ovf_mw - 0.25, ovf_mw + 0.25),
+        "mw BETWEEN 17000 AND 22000".to_owned(),
+        "mw BETWEEN 50000 AND 60000".to_owned(),
+        "mw BETWEEN 200000 AND 210000".to_owned(),
+    ];
+
+    for (label, reader) in [
+        ("pvovf1", Arc::clone(&pvovf1_reader)),
+        ("legacy", Arc::clone(&legacy_reader)),
+    ] {
+        let env = ReaderOnlyDslEnv(reader);
+        let eval_exact = DslEval::new(
+            &env,
+            crate::dsl::eval::EvalContext::new(FilterFloatPrecision::Exact),
+        );
+        for q in &exact_queries {
+            let expr = FilterExpr::parse(q).unwrap();
+            let actual: Vec<u32> = eval_exact
+                .evaluate_filter_expr(&expr)
+                .unwrap()
+                .iter()
+                .collect();
+            let expected: Vec<u32> = exact_mws
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &mw)| {
+                    oracle_matches_mw_expr(&expr, mw).then_some(u32::try_from(i).unwrap())
+                })
+                .collect();
+            assert_eq!(actual, expected, "{label}: Exact MW mismatch for `{q}`");
+        }
+        let p_bm = eval_exact
+            .evaluate_filter_expr(&FilterExpr::parse(&exact_queries[0]).unwrap())
+            .unwrap();
+        let np_bm = eval_exact
+            .evaluate_filter_expr(&FilterExpr::parse(&exact_queries[1]).unwrap())
+            .unwrap();
+        assert_eq!(p_bm.len() + np_bm.len(), exact_mws.len() as u64);
+        assert!((&p_bm & &np_bm).is_empty());
+    }
+
+    // Quantized mode preserves cluster-approximate member_mw_deca_da; Exact rejects divergent C0_TRP_300
+    let env_q = ReaderOnlyDslEnv(Arc::clone(&pvovf1_reader));
+    let q_bm = DslEval::new(&env_q, crate::dsl::eval::EvalContext::quantized())
+        .evaluate_filter_expr(&FilterExpr::parse("mw BETWEEN 21000 AND 22000").unwrap())
+        .unwrap();
+    assert!(q_bm.contains(2));
+    let exact_bm = DslEval::new(
+        &env_q,
+        crate::dsl::eval::EvalContext::new(FilterFloatPrecision::Exact),
+    )
+    .evaluate_filter_expr(&FilterExpr::parse("mw BETWEEN 21000 AND 22000").unwrap())
+    .unwrap();
+    assert!(!exact_bm.contains(2));
+
+    // Fail-closed QueryBudgetScope check before .pvpack decode
+    let cap = PvaultResourceConfig::global()
+        .query
+        .max_exact_scan_candidates
+        .get()
+        .get() as u64;
+    let _scope = QueryBudgetScope::enter();
+    let _ = QueryBudgetScope::accumulate_exact_scan_candidates(cap, 0);
+    let budget_err = DslEval::new(
+        &env_q,
+        crate::dsl::eval::EvalContext::new(FilterFloatPrecision::Exact),
+    )
+    .evaluate_filter_expr(&FilterExpr::parse(&exact_queries[0]).unwrap())
+    .expect_err("Exact MW filter must fail closed when QueryBudgetScope is exhausted");
+    assert!(format!("{budget_err:#}").contains("budget"));
 }
