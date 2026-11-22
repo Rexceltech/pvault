@@ -56,6 +56,7 @@ fn build_test_dag1_chain_dto_with_motifs(
             // Human DAG1 (Q14118) harbors the canonical Pfam PF01390 SEA domain across aa 550..=670 (G653|S654).
             pdom_sea_spans: &[cspan(550, 670)],
             pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
             raw_membrane_n_term_topology:
                 pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         },
@@ -778,6 +779,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
             metal_coordinated_construct_positions: None,
             intent: ConstructCompartmentIntent::Cytosolic,
             fold_authority: None,
+            antibody_ig_v: false,
             raw_non_titratable_cys_masked: surf_cached.raw_non_titratable_cys_masked,
         },
         (8, 8),
@@ -797,6 +799,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
             metal_coordinated_construct_positions: None,
             intent: ConstructCompartmentIntent::Cytosolic,
             fold_authority: None,
+            antibody_ig_v: false,
             raw_non_titratable_cys_masked: 0,
         },
         (8, 8),

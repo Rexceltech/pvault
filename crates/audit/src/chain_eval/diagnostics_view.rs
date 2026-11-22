@@ -36,7 +36,7 @@ use pvault_core::biophysics::{
     TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
     evaluate_cleavage_and_mature_profile_with_options,
     evaluate_isoelectric_buffer_audit_with_masked_cys, evaluate_n_degron_audit,
-    evaluate_target_core_boundary_caps_with_reference_and_sp, protein_sol_scaled_solubility,
+    evaluate_target_core_boundary_caps_with_reference_and_sp_clamp, protein_sol_scaled_solubility,
 };
 use pvault_core::epistasis::HoistedClusterEpistasisTable;
 use pvault_core::types::{
@@ -101,6 +101,7 @@ fn recover_upstream_n_cleavage_for_short_c_fusion(
             non_titratable_cys_masked: 0,
             c_tag_policy: ExtremeCTagPolicy::SuppressExactWildType,
             large_n_fusion_tag: None,
+            predicted_sp_clamp: cleavage_opts.predicted_sp_clamp,
         },
     );
     cp.cleavage_pos = prefix_cp.cleavage_pos;
@@ -962,11 +963,12 @@ fn evaluate_mature_buffer_and_boundary_caps_with_fusion(
         cleavage_opts,
         builtin_fusion,
     );
-    let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference_and_sp(
+    let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
         construct_slice,
         &cleavage_profile,
         reference_residues,
         cleavage_opts.sp_override,
+        cleavage_opts.predicted_sp_clamp,
     );
     (cleavage_profile, buffer_audit, boundary_cap_audit)
 }
@@ -1080,15 +1082,29 @@ fn evaluate_cropped_core_buffer_audit(
     Some(buf)
 }
 
+pub(super) struct SingleTemplateRescueInput<'a> {
+    pub(super) surf_ctx: Chain3dSurfaceAndContacts,
+    pub(super) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
+    pub(super) antibody_ig_v: bool,
+    pub(super) hoisted_opt: Option<&'a HoistedClusterEpistasisTable>,
+    pub(super) construct_slice: PolypeptideSlice<'a>,
+    pub(super) query: &'a ConstructAuditQuery<'a>,
+    pub(super) spine: &'a PrecomputedChainSpine,
+}
+
 pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
     evo_3d: &mut ChainEvolutionaryAnd3dExtras,
-    surf_ctx: Chain3dSurfaceAndContacts,
-    fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
-    hoisted_opt: Option<&HoistedClusterEpistasisTable>,
-    construct_slice: PolypeptideSlice<'_>,
-    query: &ConstructAuditQuery<'_>,
-    spine: &PrecomputedChainSpine,
+    inp: SingleTemplateRescueInput<'_>,
 ) {
+    let SingleTemplateRescueInput {
+        surf_ctx,
+        fold_authority,
+        antibody_ig_v,
+        hoisted_opt,
+        construct_slice,
+        query,
+        spine,
+    } = inp;
     let residues = construct_slice.residues();
     let effective_3d = surf_ctx
         .surface_audit
@@ -1120,18 +1136,22 @@ pub(super) fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
                     intent: query.intent,
                     fold_authority,
                     raw_non_titratable_cys_masked: surf_ctx.raw_non_titratable_cys_masked,
+                    antibody_ig_v,
                 },
                 (8, 4),
             )
         } else {
             evaluate_standalone_3d_rescue_without_cluster_with_abstention(
-                residues,
-                query.intent,
-                fold_authority,
-                effective_3d,
-                &surf_ctx,
-                quaternary_interface_mask,
-                cofactor_pocket_mask,
+                &crate::surface_and_rescue::StandaloneRescueInput {
+                    construct_residues: residues,
+                    intent: query.intent,
+                    fold_authority,
+                    antibody_ig_v,
+                    precomputed_3d: effective_3d,
+                    surf_ctx: &surf_ctx,
+                    quaternary_interface_mask,
+                    cofactor_pocket_mask,
+                },
             )
         };
         (
@@ -1349,11 +1369,12 @@ fn evaluate_cropped_cleavage_and_dssp_cap(
     );
     let mut cropped_cp =
         evaluate_cleavage_and_mature_profile_with_options(cropped_poly, intent, cropped_opts);
-    let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference_and_sp(
+    let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
         cropped_poly,
         &cropped_cp,
         evo_meta.centroid_residues,
-        evo_meta.cleavage_opts.sp_override,
+        cropped_opts.sp_override,
+        cropped_opts.predicted_sp_clamp,
     );
     if let Some(dssp_ctx) = dssp_boundary_ctx {
         let evidence = dssp_ctx.evaluate_slice_cuts(&DsspSliceBoundarySpec {
@@ -1794,11 +1815,12 @@ mod wave3b_dssp_boundary_tests {
             ConstructCompartmentIntent::Cytosolic,
             CleavageEvalOptions::default(),
         );
-        let mut cap = evaluate_target_core_boundary_caps_with_reference_and_sp(
+        let mut cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
             trunc_chain.as_polypeptide_slice(),
             &cp,
             Some(&tpl_seq),
             pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            pvault_core::biophysics::PredictedSpClampPolicy::Unclamped,
         );
         assert!(
             !cap.cuts_structured_element,

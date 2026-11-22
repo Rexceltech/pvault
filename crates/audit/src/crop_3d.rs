@@ -14,23 +14,28 @@
 //!    `P1'`/`P2'`, and hydrophobic/reactive-Cys C-terminal plugs, recording excised terminal
 //!    signaling motifs in `SolubleCoreCropDto::removed_functional_motifs`.
 
-use super::chain_eval::PrecomputedChainSpine;
+use super::chain_eval::{ChainTopologyClass, PrecomputedChainSpine};
+use super::linkers_orthologs::LabeledDomainSpan;
 use super::projection::AtomConstructProjection;
 use pvault_3d::{
     PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_long_range_ca_contact_mask,
 };
 use pvault_core::biophysics::{
-    CleavageEvalOptions, ConstructCompartmentIntent, DisorderSpanProvenance,
-    IDR_UNION_GAP_BRIDGE_RESIDUES, NDegronStabilityTier, ProtectedCoreAnchor, SolubleCoreCropDto,
+    BiophysicsSummaryDto, CleavageEvalOptions, ConstructCompartmentIntent, CoreAnchorKind,
+    DisorderSpanProvenance, IDR_UNION_GAP_BRIDGE_RESIDUES, MembraneNTermTopology,
+    NDegronStabilityTier, ProtectedCoreAnchor, RemovedFunctionalMotifDto, SolubleCoreCropDto,
     TopologySpanDto, TopologySpanKind, classify_ecoli_exposed_n_terminus,
     classify_eukaryotic_exposed_n_terminus, evaluate_cleavage_and_mature_profile_with_options,
 };
-use pvault_core::types::{CentroidCol0, ConstructSpan1, PolypeptideSlice, Residue};
+use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
 use pvault_query::reader::CladeConservationProfile;
 use std::borrow::Cow;
 
 const MIN_TRIM_PER_TERMINUS_AA: u16 = 15;
 const MIN_FOLDED_CORE_AA: usize = 30;
+const MIN_CLAMPED_PREDICTED_SP_LEN: u16 = 15;
+const MIN_MULTIPASS_SOLUBLE_FRAGMENT_FOLDED_AA: usize = 40;
+const MAX_MULTIPASS_SOLUBLE_FRAGMENT_HYDRO_19: f32 = 1.6;
 const NOMINAL_LOOP_CUSHION_AA: u16 = 6;
 const MIN_LOOP_CUSHION_AA: u16 = 4;
 const MAX_LOOP_CUSHION_AA: u16 = 8;
@@ -40,6 +45,225 @@ const MIN_MSA_ANCHOR_NEFF: f32 = 30.0;
 const MSA_ISLAND_WINDOW: usize = 5;
 const MIN_MSA_ISLAND_OCCUPANCY: f32 = 0.70;
 const MAX_MSA_ISLAND_ENTROPY_BITS: f32 = 1.20;
+
+/// Single-authority outcome of clamping a **predicted** (`SignalPeptideProvenance::Predicted`)
+/// N-terminal signal peptide against `.pdom` domain starts and 3D structural disulfide bridges
+/// (`von Heijne 1986`, `Teufel 2022`, `INV-W1B-SP-CLAMP-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PredictedSpClampOutcome {
+    Unchanged,
+    Clamped {
+        raw_cleavage_pos: ConstructPos1,
+        new_cleavage_pos: ConstructPos1,
+    },
+    RetractedBelowMinLength {
+        raw_cleavage_pos: ConstructPos1,
+    },
+}
+
+/// Computes the domain- and 3D-disulfide-safe clamp outcome for a predicted N-terminal SP
+/// cleavage position (`INV-W1B-SP-CLAMP-1`).
+///
+/// Uses unconditional saturating subtraction over every mature `.pdom` domain start (`start > 1`,
+/// clamping to `start - 1` while skipping `start == 1` precursor-inclusive Pfam / `DomainSlice`
+/// alignments) and every 3D `DisulfideBridge` anchor (`core_start_pos - 3`, leaving `>= 2` mature
+/// residues before the disulfide Cys), retracting the predicted SP when `max_sp_end < 15`.
+#[must_use]
+pub(crate) fn evaluate_predicted_sp_clamp(
+    raw_cleavage_pos: ConstructPos1,
+    pdom_spans: &[LabeledDomainSpan],
+    anchors: &[ProtectedCoreAnchor],
+) -> PredictedSpClampOutcome {
+    let raw_end = raw_cleavage_pos.get();
+    let mut max_sp_end = u16::MAX;
+    for dom in pdom_spans {
+        if dom.span[0] > 1 {
+            max_sp_end = max_sp_end.min(dom.span[0].saturating_sub(1));
+        }
+    }
+    for anchor in anchors {
+        if anchor.kind == CoreAnchorKind::DisulfideBridge {
+            max_sp_end = max_sp_end.min(anchor.core_start_pos().saturating_sub(3));
+        }
+    }
+    if raw_end <= max_sp_end {
+        return PredictedSpClampOutcome::Unchanged;
+    }
+    if max_sp_end < MIN_CLAMPED_PREDICTED_SP_LEN {
+        return PredictedSpClampOutcome::RetractedBelowMinLength { raw_cleavage_pos };
+    }
+    match ConstructPos1::new(max_sp_end) {
+        Some(new_cleavage_pos) => PredictedSpClampOutcome::Clamped {
+            raw_cleavage_pos,
+            new_cleavage_pos,
+        },
+        None => PredictedSpClampOutcome::RetractedBelowMinLength { raw_cleavage_pos },
+    }
+}
+
+/// Reconciles `base_crop` in-place after clamping a predicted N-terminal SP (`INV-W1B-SP-CLAMP-1`),
+/// rebasing SP-driven `recommended_span` starts (including Type-I ectodomain crops) to
+/// `new_cleavage_pos + 1` so domain and disulfide boundaries remain intact.
+pub(crate) fn apply_predicted_sp_clamp_to_crop(
+    crop: &mut SolubleCoreCropDto,
+    clamp: PredictedSpClampOutcome,
+    construct_slice: PolypeptideSlice<'_>,
+) {
+    let seq_len_u16 = u16::try_from(construct_slice.len()).unwrap_or(u16::MAX);
+    if seq_len_u16 == 0 {
+        return;
+    }
+    match clamp {
+        PredictedSpClampOutcome::Unchanged => {}
+        PredictedSpClampOutcome::Clamped {
+            raw_cleavage_pos,
+            new_cleavage_pos,
+        } => {
+            let raw_end = raw_cleavage_pos.get();
+            let new_end = new_cleavage_pos.get();
+            crop.signal_peptide_cleavage_pos = Some(new_cleavage_pos);
+            for sp in &mut crop.topology_spans {
+                if sp.kind == TopologySpanKind::SignalPeptide
+                    && sp.span.start_1based() == 1
+                    && let Some(clamped_sp) = ConstructSpan1::from_raw_1based(1, new_end)
+                {
+                    sp.span = clamped_sp;
+                    sp.peak_score = f32::from(new_end);
+                }
+            }
+            if let Some(rec) = crop.recommended_span
+                && rec.start_1based() == raw_end.saturating_add(1)
+                && let Some(rebased) =
+                    ConstructSpan1::from_raw_1based(new_end.saturating_add(1), rec.end_1based())
+            {
+                crop.recommended_span = Some(rebased);
+                crop.trimmed_n_term_residues = rebased.start_1based().saturating_sub(1);
+                crop.trimmed_c_term_residues = seq_len_u16.saturating_sub(rebased.end_1based());
+                crop.crop_applied =
+                    crop.trimmed_n_term_residues > 0 || crop.trimmed_c_term_residues > 0;
+            }
+            for note in &mut crop.rationale {
+                let raw_tag = format!("(aa 1..{raw_end})");
+                if note.contains(&raw_tag) {
+                    *note = note.replace(
+                        &raw_tag,
+                        &format!("(aa 1..{new_end}, clamped before domain/disulfide)"),
+                    );
+                }
+            }
+            crop.populate_removed_functional_motifs(construct_slice);
+        }
+        PredictedSpClampOutcome::RetractedBelowMinLength { raw_cleavage_pos } => {
+            let raw_end = raw_cleavage_pos.get();
+            crop.signal_peptide_cleavage_pos = None;
+            crop.topology_spans
+                .retain(|s| s.kind != TopologySpanKind::SignalPeptide);
+            if let Some(rec) = crop.recommended_span
+                && rec.start_1based() == raw_end.saturating_add(1)
+                && let Some(rebased) = ConstructSpan1::from_raw_1based(1, rec.end_1based())
+            {
+                crop.recommended_span = Some(rebased);
+                crop.trimmed_n_term_residues = 0;
+                crop.trimmed_c_term_residues = seq_len_u16.saturating_sub(rebased.end_1based());
+                crop.crop_applied = crop.trimmed_c_term_residues > 0;
+            }
+            crop.rationale
+                .retain(|r| !r.starts_with("Trimmed N-terminal secretory signal peptide"));
+            crop.populate_removed_functional_motifs(construct_slice);
+        }
+    }
+}
+
+/// Returns `true` iff an excised terminal signaling motif is compartment-plausible under the
+/// chain's expression intent, signal peptide presence, and membrane topology (`Farazi 2001`,
+/// `von Heijne 1992`, `Xu et al. 2012`; `INV-W1B-MEMBRANE-HYGIENE-4`, `INV-W1B-COFACTOR-MOTIF-7`).
+#[must_use]
+pub(crate) fn is_removed_functional_motif_compartment_plausible(
+    motif: &RemovedFunctionalMotifDto,
+    topology_spans: &[TopologySpanDto],
+    intent: ConstructCompartmentIntent,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+    has_signal_peptide: bool,
+) -> bool {
+    let effective_sp = has_signal_peptide
+        || topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::SignalPeptide);
+    if motif.motif_id == "myristoylation_n_gly" {
+        return raw_membrane_n_term_topology != MembraneNTermTopology::LumenalOrPeriplasmicOutside
+            && intent != ConstructCompartmentIntent::Secreted
+            && !effective_sp;
+    }
+    if motif.motif_id == "nuclear_export_nes" {
+        if intent == ConstructCompartmentIntent::Secreted {
+            return false;
+        }
+        let mut tm_ends: Vec<u16> = topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+            .map(|s| s.span.end_1based())
+            .collect();
+        tm_ends.sort_unstable();
+        if effective_sp {
+            if tm_ends.is_empty() {
+                return false;
+            }
+            let seg_idx = tm_ends
+                .iter()
+                .filter(|&&tm_e| tm_e < motif.span.start_1based())
+                .count();
+            return !seg_idx.is_multiple_of(2);
+        }
+        if !tm_ends.is_empty()
+            && raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
+        {
+            let seg_idx = tm_ends
+                .iter()
+                .filter(|&&tm_e| tm_e < motif.span.start_1based())
+                .count();
+            return match raw_membrane_n_term_topology {
+                MembraneNTermTopology::LumenalOrPeriplasmicOutside => !seg_idx.is_multiple_of(2),
+                MembraneNTermTopology::CytosolicInside => seg_idx.is_multiple_of(2),
+                MembraneNTermTopology::Indeterminate => true,
+            };
+        }
+    }
+    true
+}
+
+/// Filters compartment-implausible excised terminal motifs (`N_out` `myristoylation_n_gly`,
+/// secreted/extracellular `nuclear_export_nes`) out of `crop.removed_functional_motifs`.
+pub(crate) fn filter_compartment_implausible_removed_motifs(
+    crop: &mut SolubleCoreCropDto,
+    intent: ConstructCompartmentIntent,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+    has_signal_peptide: bool,
+) {
+    let spans = &crop.topology_spans;
+    crop.removed_functional_motifs.retain(|m| {
+        is_removed_functional_motif_compartment_plausible(
+            m,
+            spans,
+            intent,
+            raw_membrane_n_term_topology,
+            has_signal_peptide,
+        )
+    });
+}
+
+fn reset_rejected_soluble_core_crop(
+    crop: &mut SolubleCoreCropDto,
+    seq_len_u16: u16,
+    rationale_note: &'static str,
+) {
+    crop.crop_applied = false;
+    crop.recommended_span = ConstructSpan1::from_raw_1based(1, seq_len_u16);
+    crop.trimmed_n_term_residues = 0;
+    crop.trimmed_c_term_residues = 0;
+    crop.rationale.clear();
+    crop.rationale.push(rationale_note.to_owned());
+    crop.removed_functional_motifs.clear();
+}
 
 /// Output of 4-layer 3D/MSA soluble-core cropping and Two-Branch 3D disorder authority.
 pub(super) struct FourLayerCropOutcome {
@@ -51,6 +275,9 @@ pub(super) struct FourLayerCropOutcome {
 pub(super) struct FourLayerCropInput<'a> {
     pub(super) construct_slice: PolypeptideSlice<'a>,
     pub(super) intent: ConstructCompartmentIntent,
+    pub(super) topology_class: ChainTopologyClass,
+    pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
+    pub(super) has_signal_peptide: bool,
     pub(super) base_crop: SolubleCoreCropDto,
     pub(super) spine: &'a PrecomputedChainSpine,
     pub(super) clade_profile: Option<&'a CladeConservationProfile>,
@@ -431,11 +658,17 @@ fn resolve_spine_disorder_track<'a>(
     Some(DisorderTemplateTrack::single_track(primary, proj))
 }
 
+struct Prepared3dCropMasks {
+    disorder_ctx: Prepared3dDisorderContext,
+    confirmed_mask: Vec<bool>,
+    is_3d_structured: Vec<bool>,
+}
+
 fn prepare_3d_refutation_and_confirmed_mask(
     input: &FourLayerCropInput<'_>,
     track: DisorderTemplateTrack<'_>,
     crop: &mut SolubleCoreCropDto,
-) -> (Prepared3dDisorderContext, Vec<bool>) {
+) -> Prepared3dCropMasks {
     let seq_len = input.construct_slice.residues().len();
     let disorder_ctx = Prepared3dDisorderContext::build_reconciled(track);
     let is_3d_structured = build_3d_structured_mask_with_ctx(
@@ -462,7 +695,81 @@ fn prepare_3d_refutation_and_confirmed_mask(
         interchain_3d_mask: Some(&input.spine.interchain_3d_mask),
         is_3d_structured: &is_3d_structured,
     });
-    (disorder_ctx, confirmed_mask)
+    Prepared3dCropMasks {
+        disorder_ctx,
+        confirmed_mask,
+        is_3d_structured,
+    }
+}
+
+/// Evaluates whether a candidate multi-pass TM residual fragment is genuinely soluble and folded
+/// (`gravy < 0.0`, `max_hydro_19 < 1.6`, and `>= 40 aa` folded; `INV-W1B-MULTIPASS-FRAG-3`).
+pub(crate) fn is_multipass_residual_fragment_soluble_core(
+    construct_slice: PolypeptideSlice<'_>,
+    crop: &SolubleCoreCropDto,
+    track_opt: Option<DisorderTemplateTrack<'_>>,
+    is_3d_structured: Option<&[bool]>,
+) -> bool {
+    let Some(rec_span) = crop.recommended_span else {
+        return false;
+    };
+    let seq_len = construct_slice.len();
+    let s0 = usize::from(rec_span.start_1based().saturating_sub(1)).min(seq_len);
+    let e0 = usize::from(rec_span.end_1based()).min(seq_len).max(s0);
+    let frag_len = e0.saturating_sub(s0);
+    if frag_len < MIN_MULTIPASS_SOLUBLE_FRAGMENT_FOLDED_AA {
+        return false;
+    }
+    let Some(frag_slice) = construct_slice.subslice(s0..e0) else {
+        return false;
+    };
+    let frag_bio = BiophysicsSummaryDto::from_polypeptide(frag_slice);
+    if !frag_bio.gravy.is_finite()
+        || !frag_bio.max_hydro_19.is_finite()
+        || frag_bio.gravy >= 0.0
+        || frag_bio.max_hydro_19 >= MAX_MULTIPASS_SOLUBLE_FRAGMENT_HYDRO_19
+    {
+        return false;
+    }
+    let non_idr_count = (rec_span.start_1based()..=rec_span.end_1based())
+        .filter(|&pos| {
+            !crop.topology_spans.iter().any(|s| {
+                s.kind == TopologySpanKind::LowComplexityIdr
+                    && pos >= s.span.start_1based()
+                    && pos <= s.span.end_1based()
+            })
+        })
+        .count();
+    if non_idr_count < MIN_MULTIPASS_SOLUBLE_FRAGMENT_FOLDED_AA {
+        return false;
+    }
+    if let (Some(track), Some(struct_mask)) = (track_opt, is_3d_structured)
+        && !matches!(
+            track.disorder_p3d.quality_track(),
+            PerResidue3dQuality::Unannotated
+        )
+    {
+        let mapped_annotated = (s0..e0)
+            .filter(|&q0| {
+                track
+                    .disorder_proj
+                    .construct_to_atom
+                    .get(q0)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|a_idx| a_idx < track.disorder_p3d.atoms0.len())
+            })
+            .count();
+        if mapped_annotated.saturating_mul(2) >= frag_len {
+            let structured_3d = struct_mask
+                .get(s0..e0)
+                .map_or(0, |sl| sl.iter().filter(|&&b| b).count());
+            if structured_3d < MIN_MULTIPASS_SOLUBLE_FRAGMENT_FOLDED_AA {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn resolve_4layer_3d_soluble_core_crop(
@@ -471,14 +778,38 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     let mut crop = input.base_crop.clone();
     let full_poly = input.construct_slice;
     let residues = full_poly.residues();
+    let seq_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
     let mut fallback_proj = None;
     let track_opt = resolve_spine_disorder_track(input.spine, &mut fallback_proj, residues);
     let prepared =
         track_opt.map(|track| prepare_3d_refutation_and_confirmed_mask(input, track, &mut crop));
-    let confirmed_mask = prepared.as_ref().map(|(_, m)| m.as_slice());
+    let confirmed_mask = prepared.as_ref().map(|p| p.confirmed_mask.as_slice());
+    let fold_authority = prepared.as_ref().map(|p| p.disorder_ctx.fold_authority);
     crop.populate_removed_functional_motifs(full_poly);
 
-    let abstention_reason = if (input.intent != ConstructCompartmentIntent::Membrane
+    // INV-W1B-OMP-BARREL-2: never recommend a "Soluble Core Crop" retaining an outer-membrane
+    // β-barrel under Cytosolic or Secreted intent.
+    if input.topology_class.is_outer_membrane_beta_barrel()
+        && input.intent != ConstructCompartmentIntent::Membrane
+    {
+        if let Some(cm) = confirmed_mask {
+            let _ = apply_confirmed_3d_idr_spans(&mut crop, cm);
+        }
+        reset_rejected_soluble_core_crop(
+            &mut crop,
+            seq_len_u16,
+            "Outer-membrane β-barrel topology (Wimley 2003); soluble-core cropping abstained — use Membrane/detergent refolding intent",
+        );
+        return FourLayerCropOutcome {
+            crop,
+            abstention_reason: Some(Cow::Borrowed(
+                "Outer-membrane β-barrel topology detected (Wimley 2003); soluble-core cropping abstained because the transmembrane β-barrel requires detergent/liposome refolding or Membrane intent.",
+            )),
+            fold_authority,
+        };
+    }
+
+    let mut abstention_reason = if (input.intent != ConstructCompartmentIntent::Membrane
         && crop.contains_transmembrane_helix())
         || residues.len() < 45
     {
@@ -490,8 +821,8 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         &crop,
         confirmed_mask,
     ) {
-        if let (Some(track), Some((disorder_ctx, _))) = (track_opt, prepared.as_ref()) {
-            evaluate_4layer_3d_crop_with_template(input, &mut crop, track, disorder_ctx, &win)
+        if let (Some(track), Some(prep)) = (track_opt, prepared.as_ref()) {
+            evaluate_4layer_3d_crop_with_template(input, &mut crop, track, &prep.disorder_ctx, &win)
         } else {
             (!crop.crop_applied && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
                 "No linked .p3d 3D structure resolved; terminal IDR auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
@@ -505,7 +836,40 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         let _ = apply_confirmed_3d_idr_spans(&mut crop, cm);
     }
 
-    let fold_authority = prepared.as_ref().map(|(ctx, _)| ctx.fold_authority);
+    // INV-W1B-MULTIPASS-FRAG-3: post-4-layer residual fragment solubility gate for multi-pass TM
+    // proteins (`tm_helices >= 2`) under Cytosolic intent.
+    let tm_span_count = crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .count();
+    if input.intent == ConstructCompartmentIntent::Cytosolic
+        && tm_span_count >= 2
+        && crop.crop_applied
+        && !is_multipass_residual_fragment_soluble_core(
+            full_poly,
+            &crop,
+            track_opt,
+            prepared.as_ref().map(|p| p.is_3d_structured.as_slice()),
+        )
+    {
+        reset_rejected_soluble_core_crop(
+            &mut crop,
+            seq_len_u16,
+            "Multi-pass transmembrane residual fragment is not a soluble globular core (requires GRAVY < 0.0, max 19-aa hydropathy < 1.6, and >= 40 aa folded); use Membrane/Detergent intent",
+        );
+        abstention_reason = Some(Cow::Borrowed(
+            "Multi-pass transmembrane residual fragment failed soluble-core hydropathy/folding criteria (GRAVY < 0.0, max 19-aa hydropathy < 1.6, >= 40 aa folded); soluble-core cropping abstained — switch to Membrane intent.",
+        ));
+    }
+
+    filter_compartment_implausible_removed_motifs(
+        &mut crop,
+        input.intent,
+        input.raw_membrane_n_term_topology,
+        input.has_signal_peptide,
+    );
+
     FourLayerCropOutcome {
         crop,
         abstention_reason,

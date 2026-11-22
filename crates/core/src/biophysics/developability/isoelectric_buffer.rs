@@ -22,10 +22,37 @@ pub const PH_GRID_IDX_EPPS_80: usize = 40;
 pub const PH_GRID_IDX_EPPS_85: usize = 50;
 /// Minimum contiguous safe points (`>= 0.40 pH` width) required for a complex co-lysis window.
 pub const MIN_SAFE_PH_WINDOW_POINTS: usize = 9;
+/// Minimum contiguous safe points (`>= 0.20 pH` width, `< 0.40 pH`) required for a narrow complex
+/// co-lysis window (`INV-W1B-BUFFER-ORTHOLOG-8`).
+pub const MIN_NARROW_SAFE_PH_WINDOW_POINTS: usize = 5;
 /// Isoelectric proximity half-width (`|pH - pI| <= 0.50`) triggering precipitation risk.
 pub const ISOELECTRIC_CRASH_PI_MARGIN: f64 = 0.50;
 /// Minimum net electrostatic repulsion (`|Z(pH)| >= 1.50`) required to avoid low-charge aggregation.
 pub const ISOELECTRIC_CRASH_ABS_Z_FLOOR: f64 = 1.50;
+/// Minimum Hebditch et al. (2017) Protein-Sol scaled solubility required for conservative DLVO
+/// low-charge downgrade outside `|7.40 - pI| > 0.50` (`INV-W1B-BUFFER-ORTHOLOG-8`).
+pub const DLVO_LOW_CHARGE_HYDROPHILIC_SOL_FLOOR: f32 = 0.55;
+/// Maximum Kyte-Doolittle GRAVY (strictly `< -0.20`) required for conservative DLVO low-charge
+/// downgrade outside `|7.40 - pI| > 0.50` (`INV-W1B-BUFFER-ORTHOLOG-8`).
+pub const DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING: f32 = -0.20;
+
+/// Closed 1-byte niche classification of pH 7.40 single-chain colloidal buffer risk
+/// (`INV-W1B-BUFFER-ORTHOLOG-8`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Ph74BufferRiskTier {
+    /// Outside precipitation zone (`|7.40 - pI| > 0.50` and `|Z(7.40)| >= 1.50`).
+    Safe = 0,
+    /// Outside `|7.40 - pI| > 0.50` with `|Z(7.40)| < 1.50`, but demonstrably hydrophilic and
+    /// soluble (`protein_sol_score >= 0.55` and `gravy < -0.20`): emit `Info` (`LOW_NET_CHARGE_PH74`).
+    LowChargeHydrophilicInfo = 1,
+    /// Inside `|7.40 - pI| <= 0.50` (always `Warning`) or low net charge without high hydrophilic
+    /// solubility: emit `Warning` (`ISOELECTRIC_CRASH_PH74`).
+    IsoelectricCrashWarning = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Ph74BufferRiskTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Ph74BufferRiskTier>>() == 1);
 
 /// Converts grid index `m` (`0..=50`) into exact IEEE-754 `f64` pH (`(600 + 5 * m) / 100.0`).
 #[inline]
@@ -144,6 +171,36 @@ impl IsoelectricBufferAuditDto {
     #[must_use]
     pub fn crashes_1d_at_ph74(&self) -> bool {
         self.crashes_1d_at_grid(PH_GRID_IDX_HEPES_74)
+    }
+
+    /// Classifies single-chain pH 7.40 colloidal buffer risk under the conservative DLVO
+    /// small-protein policy (`INV-W1B-BUFFER-ORTHOLOG-8`):
+    /// - Inside `|7.40 - pI| <= 0.50`: ALWAYS [`Ph74BufferRiskTier::IsoelectricCrashWarning`].
+    /// - Outside `|7.40 - pI| > 0.50` with `|Z(7.40)| < 1.50`: downgrades to
+    ///   [`Ph74BufferRiskTier::LowChargeHydrophilicInfo`] iff `protein_sol_score >= 0.55` and
+    ///   `gravy < -0.20` (both finite); otherwise stays [`Ph74BufferRiskTier::IsoelectricCrashWarning`].
+    #[inline]
+    #[must_use]
+    pub fn classify_ph74_buffer_risk(
+        &self,
+        protein_sol_score: Option<f32>,
+        gravy: f32,
+    ) -> Ph74BufferRiskTier {
+        if !self.in_precipitation_zone {
+            return Ph74BufferRiskTier::Safe;
+        }
+        if (7.40_f64 - f64::from(self.active_pi)).abs() <= ISOELECTRIC_CRASH_PI_MARGIN {
+            return Ph74BufferRiskTier::IsoelectricCrashWarning;
+        }
+        let hydrophilic_soluble = protein_sol_score
+            .is_some_and(|s| s.is_finite() && s >= DLVO_LOW_CHARGE_HYDROPHILIC_SOL_FLOOR)
+            && gravy.is_finite()
+            && gravy < DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING;
+        if hydrophilic_soluble {
+            Ph74BufferRiskTier::LowChargeHydrophilicInfo
+        } else {
+            Ph74BufferRiskTier::IsoelectricCrashWarning
+        }
     }
 
     /// Recomputes `in_precipitation_zone` (`m = 28`) and crash-checks single-chain Good's alkanesulfonate
@@ -404,9 +461,10 @@ fn evaluate_ph_grid_point(
     clippy::cast_precision_loss,
     reason = "Window width <= 51 fits losslessly in IEEE-754 f64"
 )]
-fn select_best_safe_ph_run(
+fn select_best_safe_ph_run_with_min_points(
     safe_grid: &[bool; PH_GRID_POINTS],
     min_charges: &[f64; PH_GRID_POINTS],
+    min_points: usize,
 ) -> Option<(usize, usize)> {
     let mut best_run: Option<(usize, usize, f64)> = None;
     let mut m = 0usize;
@@ -421,7 +479,7 @@ fn select_best_safe_ph_run(
         }
         let end = m;
         let width = end - start + 1;
-        if width >= MIN_SAFE_PH_WINDOW_POINTS {
+        if width >= min_points {
             let mid_ph = f64::midpoint(ph_at_grid_index(start), ph_at_grid_index(end));
             let peak_z = min_charges[start..=end]
                 .iter()
@@ -437,13 +495,81 @@ fn select_best_safe_ph_run(
     best_run.map(|(s, e, _)| (s, e))
 }
 
-/// Sweeps candidate lysis/purification buffer pH values across `6.00..=8.50` (`0.05` step, 51 stack points)
-/// in exact IEEE-754 `f64` over `[f32; 17]` subunit curves (`subunits.len() >= 2`, `INV-WAVE5-COMPLEX-PH-WINDOW-1`).
-#[must_use]
+/// Additive summary of a narrow (`0.20..0.40 pH`, `5..=8` contiguous grid points) crash-free
+/// complex co-lysis Good's alkanesulfonate window (`INV-W1B-BUFFER-ORTHOLOG-8`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct NarrowSafePhWindowDto {
+    pub ph_min: f32,
+    pub ph_max: f32,
+    pub optimal_ph: f32,
+    pub recommended_buffer: &'static str,
+    pub min_margin_ph: f32,
+    pub min_abs_charge: f32,
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Bounded pH in [6.00, 8.50], margins, and net charges fit finite IEEE-754 f32"
 )]
+fn summarize_safe_ph_run(
+    start: usize,
+    end: usize,
+    min_margins: &[f64; PH_GRID_POINTS],
+    min_charges: &[f64; PH_GRID_POINTS],
+) -> NarrowSafePhWindowDto {
+    let mut opt_m = usize::midpoint(start, end);
+    let mut best_safety = f64::NEG_INFINITY;
+    for idx in start..=end {
+        let ph = ph_at_grid_index(idx);
+        let safety = (min_margins[idx] / ISOELECTRIC_CRASH_PI_MARGIN)
+            .min(min_charges[idx] / ISOELECTRIC_CRASH_ABS_Z_FLOOR)
+            - 0.08_f64 * (ph - 7.40_f64).abs();
+        if safety > best_safety {
+            best_safety = safety;
+            opt_m = idx;
+        }
+    }
+    let ph_min = round_2dp(ph_at_grid_index(start) as f32);
+    let ph_max = round_2dp(ph_at_grid_index(end) as f32);
+    let optimal_ph = round_2dp(ph_at_grid_index(opt_m) as f32);
+    NarrowSafePhWindowDto {
+        ph_min,
+        ph_max,
+        optimal_ph,
+        recommended_buffer: recommend_goods_buffer_for_ph(optimal_ph),
+        min_margin_ph: round_2dp(min_margins[opt_m] as f32),
+        min_abs_charge: round_2dp(min_charges[opt_m] as f32),
+    }
+}
+
+fn sweep_complex_ph_grid(
+    subunits: &[ComplexSubunitTitrationInput],
+    initial_crashed_ph74: usize,
+) -> (
+    [bool; PH_GRID_POINTS],
+    [f64; PH_GRID_POINTS],
+    [f64; PH_GRID_POINTS],
+    usize,
+) {
+    let mut safe_grid = [false; PH_GRID_POINTS];
+    let mut min_margins = [0.0_f64; PH_GRID_POINTS];
+    let mut min_charges = [0.0_f64; PH_GRID_POINTS];
+    let mut min_crashed_subunits = initial_crashed_ph74;
+    for m in 0..PH_GRID_POINTS {
+        let (crashed, margin, abs_z) = evaluate_ph_grid_point(subunits, m);
+        safe_grid[m] = crashed == 0;
+        min_margins[m] = margin;
+        min_charges[m] = abs_z;
+        if m != PH_GRID_IDX_HEPES_74 {
+            min_crashed_subunits = min_crashed_subunits.min(crashed);
+        }
+    }
+    (safe_grid, min_margins, min_charges, min_crashed_subunits)
+}
+
+/// Sweeps candidate lysis/purification buffer pH values across `6.00..=8.50` (`0.05` step, 51 stack points)
+/// in exact IEEE-754 `f64` over `[f32; 17]` subunit curves (`subunits.len() >= 2`, `INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+#[must_use]
 pub fn evaluate_complex_colysis_ph_window(
     subunits: &[ComplexSubunitTitrationInput],
 ) -> ComplexPhWindowEvaluation {
@@ -459,44 +585,20 @@ pub fn evaluate_complex_colysis_ph_window(
         return ComplexPhWindowEvaluation::AllSafeAtPh74;
     }
 
-    let mut safe_grid = [false; PH_GRID_POINTS];
-    let mut min_margins = [0.0_f64; PH_GRID_POINTS];
-    let mut min_charges = [0.0_f64; PH_GRID_POINTS];
-    let mut min_crashed_subunits = crashed_ph74_chains.len();
+    let (safe_grid, min_margins, min_charges, min_crashed_subunits) =
+        sweep_complex_ph_grid(subunits, crashed_ph74_chains.len());
 
-    for m in 0..PH_GRID_POINTS {
-        let (crashed, margin, abs_z) = evaluate_ph_grid_point(subunits, m);
-        safe_grid[m] = crashed == 0;
-        min_margins[m] = margin;
-        min_charges[m] = abs_z;
-        if m != PH_GRID_IDX_HEPES_74 {
-            min_crashed_subunits = min_crashed_subunits.min(crashed);
-        }
-    }
-
-    if let Some((start, end)) = select_best_safe_ph_run(&safe_grid, &min_charges) {
-        let mut opt_m = usize::midpoint(start, end);
-        let mut best_safety = f64::NEG_INFINITY;
-        for idx in start..=end {
-            let ph = ph_at_grid_index(idx);
-            let safety = (min_margins[idx] / ISOELECTRIC_CRASH_PI_MARGIN)
-                .min(min_charges[idx] / ISOELECTRIC_CRASH_ABS_Z_FLOOR)
-                - 0.08_f64 * (ph - 7.40_f64).abs();
-            if safety > best_safety {
-                best_safety = safety;
-                opt_m = idx;
-            }
-        }
-        let ph_min = round_2dp(ph_at_grid_index(start) as f32);
-        let ph_max = round_2dp(ph_at_grid_index(end) as f32);
-        let optimal_ph = round_2dp(ph_at_grid_index(opt_m) as f32);
+    if let Some((start, end)) =
+        select_best_safe_ph_run_with_min_points(&safe_grid, &min_charges, MIN_SAFE_PH_WINDOW_POINTS)
+    {
+        let summary = summarize_safe_ph_run(start, end, &min_margins, &min_charges);
         ComplexPhWindowEvaluation::JointSafeWindow {
-            ph_min,
-            ph_max,
-            optimal_ph,
-            recommended_buffer: recommend_goods_buffer_for_ph(optimal_ph),
-            min_margin_ph: round_2dp(min_margins[opt_m] as f32),
-            min_abs_charge: round_2dp(min_charges[opt_m] as f32),
+            ph_min: summary.ph_min,
+            ph_max: summary.ph_max,
+            optimal_ph: summary.optimal_ph,
+            recommended_buffer: summary.recommended_buffer,
+            min_margin_ph: summary.min_margin_ph,
+            min_abs_charge: summary.min_abs_charge,
             crashed_ph74_chains,
         }
     } else {
@@ -505,4 +607,44 @@ pub fn evaluate_complex_colysis_ph_window(
             crashed_ph74_chains,
         }
     }
+}
+
+/// Additive companion evaluator identifying a working narrow (`0.20..0.40 pH`, `5..=8` contiguous
+/// points) crash-free co-lysis Good's buffer window strictly when `evaluate_complex_colysis_ph_window`
+/// finds `>= 1` pH 7.40 crash, `min_crashed_subunits == 0`, and no `>= 0.40 pH` wide window
+/// (`INV-W1B-BUFFER-ORTHOLOG-8`).
+#[must_use]
+pub fn evaluate_complex_narrow_colysis_ph_window(
+    subunits: &[ComplexSubunitTitrationInput],
+) -> Option<NarrowSafePhWindowDto> {
+    if subunits.len() < 2 {
+        return None;
+    }
+    let crashed_ph74 = subunits.iter().filter(|s| s.crashes_at_ph74()).count();
+    if crashed_ph74 == 0 {
+        return None;
+    }
+    let (safe_grid, min_margins, min_charges, min_crashed_subunits) =
+        sweep_complex_ph_grid(subunits, crashed_ph74);
+    if min_crashed_subunits != 0
+        || select_best_safe_ph_run_with_min_points(
+            &safe_grid,
+            &min_charges,
+            MIN_SAFE_PH_WINDOW_POINTS,
+        )
+        .is_some()
+    {
+        return None;
+    }
+    let (start, end) = select_best_safe_ph_run_with_min_points(
+        &safe_grid,
+        &min_charges,
+        MIN_NARROW_SAFE_PH_WINDOW_POINTS,
+    )?;
+    Some(summarize_safe_ph_run(
+        start,
+        end,
+        &min_margins,
+        &min_charges,
+    ))
 }

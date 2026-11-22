@@ -354,40 +354,52 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
         out,
     );
     append_chain_boundary_cap_diagnostic(chain, is_cropped_slice, out);
-    if is_cropped_slice
-        && let Some(first) = chain.soluble_core_crop.removed_functional_motifs.first()
-    {
-        let (cs, ce) = span_bounds_or_zero(chain.soluble_core_crop.recommended_span);
-        let summary = chain
+    if is_cropped_slice {
+        let plausible_removed: Vec<&pvault_core::biophysics::RemovedFunctionalMotifDto> = chain
             .soluble_core_crop
             .removed_functional_motifs
             .iter()
-            .map(|m| {
-                format!(
-                    "{} [{}..={}]",
-                    m.name,
-                    m.span.start_1based(),
-                    m.span.end_1based()
+            .filter(|m| {
+                crate::crop_3d::is_removed_functional_motif_compartment_plausible(
+                    m,
+                    &chain.soluble_core_crop.topology_spans,
+                    intent,
+                    raw_membrane_n_term_topology,
+                    biology.signal_peptide.is_active(),
                 )
             })
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
-                ConstructDiagnosticCategory::CleavageAndTermini,
-                Some(first.span),
-                "CROP_EXCISES_FUNCTIONAL_MOTIF",
-                format!(
-                    "Cropping to soluble core ({cs}..={ce}) excises {} terminal functional signaling motif(s): {summary}.",
-                    chain.soluble_core_crop.removed_functional_motifs.len(),
+            .collect();
+        if let Some(first) = plausible_removed.first() {
+            let (cs, ce) = span_bounds_or_zero(chain.soluble_core_crop.recommended_span);
+            let summary = plausible_removed
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{} [{}..={}]",
+                        m.name,
+                        m.span.start_1based(),
+                        m.span.end_1based()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Info,
+                    ConstructDiagnosticCategory::CleavageAndTermini,
+                    Some(first.span),
+                    "CROP_EXCISES_FUNCTIONAL_MOTIF",
+                    format!(
+                        "Cropping to soluble core ({cs}..={ce}) excises {} terminal functional signaling motif(s): {summary}.",
+                        plausible_removed.len(),
+                    ),
+                )
+                .with_remediation(
+                    "Retain the native terminal signaling motif (or co-express modifying enzymes such as NMT for N-myristoylation) if lipid/organelle targeting is required.",
                 ),
-            )
-            .with_remediation(
-                "Retain the native terminal signaling motif (or co-express modifying enzymes such as NMT for N-myristoylation) if lipid/organelle targeting is required.",
-            ),
-        );
+            );
+        }
     }
 }
 
@@ -887,6 +899,46 @@ fn append_zero_tm_intent_diagnostics(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cat = ConstructDiagnosticCategory::TopologyAndIntent;
+    if biology.topology.is_outer_membrane_beta_barrel() {
+        match intent {
+            ConstructCompartmentIntent::Cytosolic => out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Warning,
+                    cat,
+                    None,
+                    "OMP_BETA_BARREL_IN_CYTOSOLIC",
+                    "Outer-membrane transmembrane β-barrel topology detected (Wimley 2003; PF01389/CL0193/outer_membrane) under Cytosolic intent; 0 α-helical TM spans does not indicate a soluble cytosolic protein.".to_owned(),
+                )
+                .with_remediation(
+                    "Switch compartment intent to Membrane or refold outer-membrane β-barrel inclusion bodies into detergent micelles / liposomes (never treat the β-barrel as a soluble cytosolic core).",
+                )
+                .with_action(DiagnosticActionKind::SwitchIntent, "membrane"),
+            ),
+            ConstructCompartmentIntent::Membrane => out.push(make_chain_pass_diagnostic(
+                chain,
+                cat,
+                None,
+                "OMP_BETA_BARREL_TOPOLOGY_CONFIRMED",
+                "Outer-membrane transmembrane β-barrel topology confirmed (Wimley 2003; PF01389/CL0193/outer_membrane) for Membrane expression/refolding intent.".to_owned(),
+            )),
+            ConstructCompartmentIntent::Secreted => out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Warning,
+                    cat,
+                    None,
+                    "OMP_BETA_BARREL_IN_SECRETED",
+                    "Outer-membrane transmembrane β-barrel topology detected under Secreted intent; β-barrel domains insert into outer membranes or require detergent/liposome refolding rather than soluble secretion.".to_owned(),
+                )
+                .with_remediation(
+                    "Switch compartment intent to Membrane or express only a verified soluble periplasmic/accessory domain.",
+                )
+                .with_action(DiagnosticActionKind::SwitchIntent, "membrane"),
+            ),
+        }
+        return;
+    }
     match intent {
         ConstructCompartmentIntent::Membrane => out.push(
             ConstructDiagnosticItemDto::for_chain(
@@ -1208,7 +1260,7 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
                 "Consider a solubility fusion tag (His6-SUMO / His6-MBP) if inclusion bodies occur.",
             ),
         );
-    } else if chain.longest_idr < 50 {
+    } else if chain.longest_idr < 50 && intent != ConstructCompartmentIntent::Membrane {
         out.push(make_chain_pass_diagnostic(
             chain,
             ConstructDiagnosticCategory::TopologyAndIntent,
@@ -1323,34 +1375,58 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     } else {
         String::new()
     };
-    if buf.crashes_1d_at_ph74() {
-        let reason = format_ph74_crash_reason(buf.active_pi, buf.net_charge_ph74);
-        let (sev, rem) = resolve_isoelectric_crash_severity_and_remediation(buf, is_multimer);
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
+    match buf.classify_ph74_buffer_risk(chain.protein_sol_score, chain.gravy) {
+        pvault_core::biophysics::Ph74BufferRiskTier::IsoelectricCrashWarning => {
+            let reason = format_ph74_crash_reason(buf.active_pi, buf.net_charge_ph74);
+            let (sev, rem) = resolve_isoelectric_crash_severity_and_remediation(buf, is_multimer);
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    sev,
+                    ConstructDiagnosticCategory::BufferAndIsoelectric,
+                    None,
+                    "ISOELECTRIC_CRASH_PH74",
+                    format!(
+                        "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.2} ({reason}).",
+                        buf.active_pi, buf.net_charge_ph74
+                    ),
+                )
+                .with_remediation(rem),
+            );
+        }
+        pvault_core::biophysics::Ph74BufferRiskTier::LowChargeHydrophilicInfo => {
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Info,
+                    ConstructDiagnosticCategory::BufferAndIsoelectric,
+                    None,
+                    "LOW_NET_CHARGE_PH74",
+                    format!(
+                        "Low net charge at pH 7.40 (Z = {:+.2}, |Z| < 1.50), but active pI = {:.2}{cys_note} clears pH 7.40 by > 0.50 and hydrophilic solubility is high (Protein-Sol = {:.2}, GRAVY = {:+.2}).",
+                        buf.net_charge_ph74,
+                        buf.active_pi,
+                        chain.protein_sol_score.unwrap_or(0.0),
+                        chain.gravy,
+                    ),
+                )
+                .with_remediation(
+                    "Maintain >= 150 mM NaCl in pH 7.40 lysis/SEC buffers (or shift pH away from pI if concentrating above 10 mg/mL).",
+                ),
+            );
+        }
+        pvault_core::biophysics::Ph74BufferRiskTier::Safe => {
+            out.push(make_chain_pass_diagnostic(
                 chain,
-                sev,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
                 None,
-                "ISOELECTRIC_CRASH_PH74",
+                "BUFFER_SOLUBILITY_PH74_PASS",
                 format!(
-                    "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.2} ({reason}).",
+                    "Safe pH 7.40 solubility buffer window: Bjellqvist sequence pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.1} (|pH - pI| > 0.50, |Z| >= 1.5).",
                     buf.active_pi, buf.net_charge_ph74
                 ),
-            )
-            .with_remediation(rem),
-        );
-    } else {
-        out.push(make_chain_pass_diagnostic(
-            chain,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            None,
-            "BUFFER_SOLUBILITY_PH74_PASS",
-            format!(
-                "Safe pH 7.40 solubility buffer window: Bjellqvist sequence pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.1} (|pH - pI| > 0.50, |Z| >= 1.5).",
-                buf.active_pi, buf.net_charge_ph74
-            ),
-        ));
+            ));
+        }
     }
 
     append_cytosolic_protein_sol_diagnostics(chain, intent, out);

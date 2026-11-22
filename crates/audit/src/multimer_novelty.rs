@@ -13,6 +13,7 @@ use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::{
     ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, evaluate_complex_colysis_ph_window,
+    evaluate_complex_narrow_colysis_ph_window,
 };
 use pvault_core::types::{
     ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, P3dChainId, RawAssemblyOp, RawChainAssemblyMeta,
@@ -603,7 +604,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         (p.slab.len(), operon_cnt)
     }
 
-    fn emit_classified_cofactor_diagnostics(
+    pub(crate) fn emit_classified_cofactor_diagnostics(
         all_annotations: &[CofactorAnnotationDto],
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) {
@@ -625,54 +626,51 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ),
             );
         }
-        if !buckets.prosthetic.labels.is_empty() {
-            let prefix = if buckets.prosthetic.verified_3d {
-                "Structurally coordinated prosthetic metal / redox cofactor(s) verified"
-            } else {
-                "Prosthetic metal / redox cofactor candidate(s) detected"
-            };
+        if !buckets.prosthetic.is_empty() {
+            let message = buckets.prosthetic.format_message(
+                "Structurally coordinated prosthetic metal / redox cofactor(s) verified",
+                "Prosthetic metal / redox cofactor candidate(s) detected (1D motif/Pfam, unverified in 3D)",
+            );
             diagnostics.push(
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "COFACTOR_SUPPLEMENTATION_HINT",
-                    format!("{prefix}: {}.", buckets.prosthetic.labels.join(", ")),
+                    message,
                 )
                 .with_remediation(
                     "Supplement expression media and lysis/purification buffers with the required prosthetic metal ions or tight redox cofactors (omit EDTA for metalloproteins).",
                 ),
             );
         }
-        if !buckets.folding.labels.is_empty() {
-            let prefix = if buckets.folding.verified_3d {
-                "3D-verified folding-essential ligand(s)"
-            } else {
-                "Folding-essential ligand candidate(s)"
-            };
+        if !buckets.folding.is_empty() {
+            let message = buckets.folding.format_message(
+                "3D-verified folding-essential ligand(s) detected",
+                "Folding-essential ligand candidate(s) detected (1D motif/Pfam, unverified in 3D)",
+            );
             diagnostics.push(
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "COFACTOR_BUFFER_STABILITY_HINT",
-                    format!("{prefix} detected: {}.", buckets.folding.labels.join(", ")),
+                    message,
                 )
                 .with_remediation(
                     "Include required fold-stabilizing divalent cations (e.g., 1-5 mM Mg2+/Mn2+/Ca2+, omitting EDTA) or tight nucleotide stabilizers (e.g., GDP/GTP) in lysis and purification buffers.",
                 ),
             );
         }
-        if !buckets.substrate.labels.is_empty() {
-            let prefix = if buckets.substrate.verified_3d {
-                "3D-observed reversible catalytic substrate / co-substrate(s)"
-            } else {
-                "Reversible catalytic substrate / co-substrate motif(s)"
-            };
+        if !buckets.substrate.is_empty() {
+            let message = buckets.substrate.format_message(
+                "3D-observed reversible catalytic substrate / co-substrate(s)",
+                "Reversible catalytic substrate / co-substrate motif(s) (unverified in 3D)",
+            );
             diagnostics.push(
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
                     "COFACTOR_SUBSTRATE_NOTE",
-                    format!("{prefix}: {}.", buckets.substrate.labels.join(", ")),
+                    message,
                 )
                 .with_remediation(
                     "Assay and co-crystallization reference only; reversible catalytic substrates do NOT require expression-media supplementation.",
@@ -680,14 +678,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         }
         if buckets.has_only_small_molecule_ligands() {
-            let joined = buckets.small_molecule.labels.join(", ");
-            let message = if buckets.small_molecule.verified_3d {
+            let message = if !buckets.small_molecule.verified_labels.is_empty()
+                && buckets.small_molecule.candidate_labels.is_empty()
+            {
                 format!(
-                    "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {joined}. Pocket residues are protected from surface mutagenesis."
+                    "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {}. Pocket residues are protected from surface mutagenesis.",
+                    buckets.small_molecule.verified_labels.join(", ")
+                )
+            } else if buckets.small_molecule.verified_labels.is_empty() {
+                format!(
+                    "Sequence/annotation small-molecule ligand or enzyme hint(s) without 3D holo verification: {}.",
+                    buckets.small_molecule.candidate_labels.join(", ")
                 )
             } else {
                 format!(
-                    "Sequence/annotation small-molecule ligand or enzyme hint(s) without 3D holo verification: {joined}."
+                    "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {} (pocket residues protected from surface mutagenesis); additional unverified 1D annotation hint(s): {}.",
+                    buckets.small_molecule.verified_labels.join(", "),
+                    buckets.small_molecule.candidate_labels.join(", ")
                 )
             };
             diagnostics.push(
@@ -711,15 +718,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut all_annotations: Vec<CofactorAnnotationDto> = Vec::new();
         for c in chains {
             for ann in &c.cofactors {
-                if let Some(existing) = all_annotations
-                    .iter_mut()
-                    .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
-                {
-                    existing.provenance = existing.provenance.max(ann.provenance);
-                    existing.verified_3d = existing.provenance.is_verified_3d();
-                } else {
-                    all_annotations.push(ann.clone());
-                }
+                super::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical(
+                    &mut all_annotations,
+                    ann.clone(),
+                );
             }
         }
         if all_annotations.is_empty() {
@@ -735,7 +737,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         all_annotations
     }
 
-    fn build_complex_colysis_ph_diagnostic(
+    pub(crate) fn build_complex_colysis_ph_diagnostic(
         chains_len: usize,
         subunits: &[ComplexSubunitTitrationInput],
     ) -> ConstructDiagnosticItemDto {
@@ -770,14 +772,38 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             ComplexPhWindowEvaluation::NoJointSafeWindow {
                 crashed_ph74_chains,
                 min_crashed_subunits,
-            } => (
-                format!(
-                    "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} subunits outside their isoelectric precipitation zones ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
-                    crashed_ph74_chains.len(),
-                ),
-                "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
-                    .to_owned(),
-            ),
+            } => {
+                if min_crashed_subunits == 0
+                    && let Some(narrow) = evaluate_complex_narrow_colysis_ph_window(subunits)
+                {
+                    return ConstructDiagnosticItemDto::for_complex(
+                        ConstructDiagnosticSeverity::Info,
+                        ConstructDiagnosticCategory::BufferAndIsoelectric,
+                        "COMPLEX_BUFFER_PH_NARROW_WINDOW",
+                        format!(
+                            "{}/{chains_len} complex subunit(s) fall inside the pH 7.40 isoelectric precipitation zone, but a working narrow crash-free co-lysis window exists at pH {:.2}..{:.2} (optimal pH {:.2}, {}, min subunit |Z| = {:.2}; 0 simultaneous crashes).",
+                            crashed_ph74_chains.len(),
+                            narrow.ph_min,
+                            narrow.ph_max,
+                            narrow.optimal_ph,
+                            narrow.recommended_buffer,
+                            narrow.min_abs_charge,
+                        ),
+                    )
+                    .with_remediation(format!(
+                        "Co-lyse and purify complex at pH {:.2} using {} (narrow safe window pH {:.2}..{:.2}; maintain tight ±0.10 pH control) with >= 150-300 mM NaCl.",
+                        narrow.optimal_ph, narrow.recommended_buffer, narrow.ph_min, narrow.ph_max,
+                    ));
+                }
+                (
+                    format!(
+                        "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} subunits outside their isoelectric precipitation zones ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
+                        crashed_ph74_chains.len(),
+                    ),
+                    "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
+                        .to_owned(),
+                )
+            }
         };
         ConstructDiagnosticItemDto::for_complex(
             ConstructDiagnosticSeverity::Warning,
@@ -1134,15 +1160,39 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
 #[derive(Default)]
 struct CofactorClassBucket<'a> {
-    labels: Vec<&'a str>,
-    verified_3d: bool,
+    verified_labels: Vec<&'a str>,
+    candidate_labels: Vec<&'a str>,
 }
 
 impl<'a> CofactorClassBucket<'a> {
     #[inline]
     fn push(&mut self, label: &'a str, verified_3d: bool) {
-        self.labels.push(label);
-        self.verified_3d |= verified_3d;
+        if verified_3d {
+            self.verified_labels.push(label);
+        } else {
+            self.candidate_labels.push(label);
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.verified_labels.is_empty() && self.candidate_labels.is_empty()
+    }
+
+    fn format_message(&self, verified_prefix: &str, candidate_prefix: &str) -> String {
+        match (
+            self.verified_labels.is_empty(),
+            self.candidate_labels.is_empty(),
+        ) {
+            (false, true) => format!("{verified_prefix}: {}.", self.verified_labels.join(", ")),
+            (true, false) => format!("{candidate_prefix}: {}.", self.candidate_labels.join(", ")),
+            (false, false) => format!(
+                "{verified_prefix}: {}; additional unverified 1D candidate(s): {}.",
+                self.verified_labels.join(", "),
+                self.candidate_labels.join(", ")
+            ),
+            (true, true) => String::new(),
+        }
     }
 }
 
@@ -1159,10 +1209,10 @@ impl ClassifiedCofactorBuckets<'_> {
     #[inline]
     fn has_only_small_molecule_ligands(&self) -> bool {
         self.fes_labels.is_empty()
-            && self.prosthetic.labels.is_empty()
-            && self.folding.labels.is_empty()
-            && self.substrate.labels.is_empty()
-            && !self.small_molecule.labels.is_empty()
+            && self.prosthetic.is_empty()
+            && self.folding.is_empty()
+            && self.substrate.is_empty()
+            && !self.small_molecule.is_empty()
     }
 }
 

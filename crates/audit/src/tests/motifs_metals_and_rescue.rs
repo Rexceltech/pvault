@@ -916,8 +916,8 @@ fn build_test_multimer_cytosolic_diags(
 
 #[test]
 fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
-    // Chain 0: 4 K + 3 D + neutral fillers -> 1D Bjellqvist pI right inside 7.40 ± 0.50 (in_precipitation_zone = true).
-    let fasta = ">sub_1d_crash\nMDDDKKKKAAGGSSAAGGSSAAGGSSAA\n>sub_acidic\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n";
+    // Chain 0: 4 K + 4 D + 3 H (interleaved to avoid DDDDK enterokinase cleavage) -> 1D Bjellqvist pI ~ 7.04 right inside 7.40 ± 0.50 (in_precipitation_zone = true).
+    let fasta = ">sub_1d_crash\nMDKDKDKDKHHHAAGGSSAAGGSSAAGGSSAA\n>sub_acidic\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n";
     let parsed = parse_audit_chains_tolerant(fasta);
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let rep = svc
@@ -1367,6 +1367,7 @@ fn batch5b_structured_liability_motif_crop_and_protease_span() {
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[cspan(1, 21)],
             pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
             raw_membrane_n_term_topology:
                 pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         },

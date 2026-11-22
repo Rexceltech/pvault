@@ -15,12 +15,13 @@ mod biolip2;
 mod pfam_cofactors;
 pub use self::biolip2::{
     BIOLIP2_ARTIFACT_CODES, BIOLIP2_BIOLOGICAL_RESCUE_CODES, COVALENT_GLYCAN_CCD_CODES,
-    CofactorClass, ENDOGENOUS_SUBSTRATE_CCD_CODES, WATER_AND_UNKNOWN_CCD_CODES,
-    classify_cofactor_hint,
+    CofactorClass, ENDOGENOUS_SUBSTRATE_CCD_CODES, POLYMER_TERMINAL_CAP_CCD_CODES,
+    WATER_AND_UNKNOWN_CCD_CODES, classify_cofactor_hint,
 };
 pub use self::pfam_cofactors::{
-    PFAM_OBLIGATE_COFACTOR_FAMILIES, PFAM_OUTER_MEMBRANE_BETA_BARREL_FAMILIES,
-    PfamObligateCofactor, is_pfam_outer_membrane_beta_barrel, lookup_pfam_obligate_cofactor,
+    PFAM_CYTOCHROME_C_FAMILIES, PFAM_OBLIGATE_COFACTOR_FAMILIES,
+    PFAM_OUTER_MEMBRANE_BETA_BARREL_FAMILIES, PfamObligateCofactor, is_pfam_cytochrome_c_family,
+    is_pfam_outer_membrane_beta_barrel, lookup_pfam_obligate_cofactor,
 };
 
 // Orthogonal 3D Structural Vault (`.p3d`) & Cross-Table Biological Identity Join Types
@@ -581,12 +582,13 @@ impl CofactorCode {
     }
 
     /// Parses a PDB/mmCIF `HETATM` `resName` / `label_comp_id` into a [`CofactorCode`],
-    /// filtering out canonical `BioLiP2` crystallographic water, salts, buffers, detergents, and artifacts.
+    /// filtering out canonical `BioLiP2` crystallographic water, salts, buffers, detergents,
+    /// artifacts, and wwPDB CCD polymer terminal capping groups (`ACE`, `FOR`, `NH2`, `NME`).
     #[inline]
     #[must_use]
     pub fn from_hetatm_comp_id(raw: &str) -> Option<Self> {
         let code = Self::from_ascii_trimmed(raw)?;
-        if code.is_crystallographic_solvent_or_buffer() {
+        if code.is_non_biological_hetatm() {
             None
         } else {
             Some(code)
@@ -607,6 +609,23 @@ impl CofactorCode {
             || WATER_AND_UNKNOWN_CCD_CODES.binary_search(self).is_ok()
     }
 
+    /// Returns `true` if this component code is a wwPDB CCD polymer terminal capping group
+    /// (`ACE`, `FOR`, `NH2`, `NME`; `INV-W1B-COFACTOR-MOTIF-7`).
+    #[inline]
+    #[must_use]
+    pub fn is_polymer_terminal_cap(&self) -> bool {
+        POLYMER_TERMINAL_CAP_CCD_CODES.binary_search(self).is_ok()
+    }
+
+    /// Returns `true` if this component code is excluded from biological cofactors/ligands at
+    /// ingest and runtime (`is_crystallographic_solvent_or_buffer() || is_polymer_terminal_cap()`,
+    /// `INV-W1B-COFACTOR-MOTIF-7`).
+    #[inline]
+    #[must_use]
+    pub fn is_non_biological_hetatm(&self) -> bool {
+        self.is_crystallographic_solvent_or_buffer() || self.is_polymer_terminal_cap()
+    }
+
     /// Returns the trimmed UTF-8 string view of the cofactor code.
     #[inline]
     #[must_use]
@@ -616,11 +635,12 @@ impl CofactorCode {
     }
 
     /// Classifies a non-artifact [`CofactorCode`] into its 4-way [`CofactorClass`], returning `None`
-    /// for every `BioLiP2` crystallographic artifact / solvent / placeholder (`INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
+    /// for every `BioLiP2` crystallographic artifact / solvent / placeholder and polymer terminal
+    /// cap (`ACE`, `FOR`, `NH2`, `NME`; `INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`, `INV-W1B-COFACTOR-MOTIF-7`).
     #[inline]
     #[must_use]
     pub fn classify_cofactor(&self) -> Option<CofactorClass> {
-        if self.is_crystallographic_solvent_or_buffer() {
+        if self.is_non_biological_hetatm() {
             return None;
         }
         if self.is_polynuclear_fe_s_cluster()
