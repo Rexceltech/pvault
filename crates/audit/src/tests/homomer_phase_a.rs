@@ -601,12 +601,12 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
     spines[1].quaternary_interface_mask[14] = true;
     spines[2].quaternary_interface_mask[14] = true;
 
-    let mut chains = Vec::new();
-    let mut diagnostics = Vec::new();
-    let mut post_crop_diagnostics = Vec::new();
-    let mut primary_hoisted = None;
+    let (mut chains, mut diagnostics, mut post_crop_diagnostics, mut primary_hoisted) =
+        (Vec::new(), Vec::new(), Vec::new(), None);
     let core_in = crate::AuditCoreInput {
         parsed_chains: &parsed.chains,
+        eval_chains: &parsed.chains,
+        builtin_fusions: &[],
         chain_modes: &[],
         primary_clusters: &primary_clusters.clusters,
         exact_member_anchors: &primary_clusters.exact_member_anchors,
