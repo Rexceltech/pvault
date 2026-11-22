@@ -855,7 +855,7 @@ fn compute_blosum62_regularized_entropy_bits(col_stat: &ColumnConservationStats,
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ReferenceAnchorMode {
-    ExplicitParent,
+    ExplicitParent { impossible_site: bool },
     AutoMatchedClade { impossible_site: bool },
 }
 
@@ -863,7 +863,7 @@ impl ReferenceAnchorMode {
     #[inline]
     const fn from_flags(has_explicit: bool, impossible_site: bool) -> Self {
         if has_explicit {
-            Self::ExplicitParent
+            Self::ExplicitParent { impossible_site }
         } else {
             Self::AutoMatchedClade { impossible_site }
         }
@@ -885,34 +885,37 @@ fn classify_violation_severity(
     col_stat: &ColumnConservationStats,
     ctx: ViolationSeverityContext,
 ) -> Option<ViolationSeverityTier> {
-    if let ReferenceAnchorMode::AutoMatchedClade { impossible_site } = ctx.anchor_mode {
-        return match defect {
-            ConstructDefect::Deleted { .. } => ctx
-                .in_multi_col_internal_deletion
-                .then_some(ViolationSeverityTier::UltraconservedError),
-            ConstructDefect::Substituted { actual, .. } => {
-                if impossible_site {
-                    Some(if ctx.is_functional_site {
-                        ViolationSeverityTier::UltraconservedError
+    let impossible_site = match ctx.anchor_mode {
+        ReferenceAnchorMode::AutoMatchedClade { impossible_site } => {
+            return match defect {
+                ConstructDefect::Deleted { .. } => ctx
+                    .in_multi_col_internal_deletion
+                    .then_some(ViolationSeverityTier::UltraconservedError),
+                ConstructDefect::Substituted { actual, .. } => {
+                    if impossible_site {
+                        Some(if ctx.is_functional_site {
+                            ViolationSeverityTier::UltraconservedError
+                        } else {
+                            ViolationSeverityTier::ConservativeWarning
+                        })
                     } else {
-                        ViolationSeverityTier::ConservativeWarning
-                    })
-                } else {
-                    let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
-                    if ctx.is_exact_vault_member && s > 0 {
-                        None
-                    } else {
-                        Some(ViolationSeverityTier::CladeDivergenceInfo)
+                        let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
+                        if ctx.is_exact_vault_member && s > 0 {
+                            None
+                        } else {
+                            Some(ViolationSeverityTier::CladeDivergenceInfo)
+                        }
                     }
                 }
-            }
-        };
-    }
+            };
+        }
+        ReferenceAnchorMode::ExplicitParent { impossible_site } => impossible_site,
+    };
 
     let is_ultra = col_stat.is_ultraconserved();
     match defect {
         ConstructDefect::Deleted { .. } => {
-            if ctx.is_functional_site || is_ultra {
+            if ctx.is_functional_site || is_ultra || ctx.in_multi_col_internal_deletion {
                 Some(ViolationSeverityTier::UltraconservedError)
             } else {
                 Some(ViolationSeverityTier::ConservativeWarning)
@@ -929,6 +932,8 @@ fn classify_violation_severity(
                 } else {
                     Some(ViolationSeverityTier::ConservativeWarning)
                 }
+            } else if impossible_site {
+                Some(ViolationSeverityTier::ConservativeWarning)
             } else if ctx.is_exact_vault_member {
                 None
             } else {
@@ -1028,6 +1033,20 @@ fn build_multi_col_internal_deletion_mask(
     mask
 }
 
+#[inline]
+fn is_anchored_impossible_site(
+    c: usize,
+    col_stat: &ColumnConservationStats,
+    neff: f32,
+    query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
+    envelope: &AlignedDomainEnvelope,
+) -> bool {
+    envelope.anchored_col_mask.get(c).copied().unwrap_or(false)
+        && query_at_centroid_col[c].is_some_and(|(_, actual)| {
+            super::conservation::is_single_query_evolutionary_impossibility(col_stat, neff, actual)
+        })
+}
+
 fn collect_construct_violations(
     query_at_centroid_col: &[Option<(QueryCol0, Residue)>],
     envelope: &AlignedDomainEnvelope,
@@ -1055,20 +1074,12 @@ fn collect_construct_violations(
         if !col_coherent {
             continue;
         }
-        let col_unanchored_impossible = !spec.has_explicit_reference_parent
-            && envelope.anchored_col_mask.get(c).copied().unwrap_or(false)
-            && query_at_centroid_col[c].is_some_and(|(_, actual)| {
-                super::conservation::is_single_query_evolutionary_impossibility(
-                    col_stat, prof.neff, actual,
-                )
-            });
-        if col_unanchored_impossible {
+        let col_impossible =
+            is_anchored_impossible_site(c, col_stat, prof.neff, query_at_centroid_col, envelope);
+        if col_impossible && !spec.has_explicit_reference_parent {
             has_unanchored_impossible_site = true;
         }
-        if !passes_smoothed_clade_conservation_gate(col_stat)
-            && !in_cofactor
-            && !col_unanchored_impossible
-        {
+        if !passes_smoothed_clade_conservation_gate(col_stat) && !in_cofactor && !col_impossible {
             continue;
         }
         let is_functional_site =
@@ -1088,7 +1099,7 @@ fn collect_construct_violations(
                 neff: prof.neff,
                 anchor_mode: ReferenceAnchorMode::from_flags(
                     spec.has_explicit_reference_parent,
-                    col_unanchored_impossible,
+                    col_impossible,
                 ),
                 is_functional_site,
                 is_exact_vault_member: spec.is_exact_vault_member,
@@ -1146,14 +1157,9 @@ fn append_extra_cofactor_contact_violations(
         let Some(col_stat) = prof.columns.get(c) else {
             continue;
         };
-        let col_unanchored_impossible = !spec.has_explicit_reference_parent
-            && envelope.anchored_col_mask.get(c).copied().unwrap_or(false)
-            && query_at_centroid_col[c].is_some_and(|(_, actual)| {
-                super::conservation::is_single_query_evolutionary_impossibility(
-                    col_stat, prof.neff, actual,
-                )
-            });
-        if col_unanchored_impossible {
+        let col_impossible =
+            is_anchored_impossible_site(c, col_stat, prof.neff, query_at_centroid_col, envelope);
+        if col_impossible && !spec.has_explicit_reference_parent {
             *has_unanchored_impossible_site = true;
         }
         if let Some(defect) = classify_column_defect(
@@ -1171,7 +1177,7 @@ fn append_extra_cofactor_contact_violations(
                 neff: prof.neff,
                 anchor_mode: ReferenceAnchorMode::from_flags(
                     spec.has_explicit_reference_parent,
-                    col_unanchored_impossible,
+                    col_impossible,
                 ),
                 is_functional_site: true,
                 is_exact_vault_member: spec.is_exact_vault_member,
@@ -1387,6 +1393,196 @@ mod wave5_occupancy_tests {
         assert!(
             !mask[0] && !mask[19],
             "Aligned flanking columns must remain unmarked"
+        );
+    }
+
+    fn make_s86_t14_impossible_col(col_idx: CentroidCol0) -> ColumnConservationStats {
+        let mut counts = [0u32; Residue::COUNT];
+        counts[Residue::S.as_usize()] = 86;
+        counts[Residue::T.as_usize()] = 14;
+        ColumnConservationStats::from_counts(col_idx, &counts, 100, Residue::S)
+    }
+
+    fn assert_explicit_not_weaker(
+        defect: ConstructDefect,
+        dom: Residue,
+        stat: &ColumnConservationStats,
+        base_ctx: ViolationSeverityContext,
+    ) {
+        let impossible = match base_ctx.anchor_mode {
+            ReferenceAnchorMode::ExplicitParent { impossible_site }
+            | ReferenceAnchorMode::AutoMatchedClade { impossible_site } => impossible_site,
+        };
+        let auto_ctx = ViolationSeverityContext {
+            anchor_mode: ReferenceAnchorMode::from_flags(false, impossible),
+            ..base_ctx
+        };
+        let explicit_ctx = ViolationSeverityContext {
+            anchor_mode: ReferenceAnchorMode::from_flags(true, impossible),
+            ..base_ctx
+        };
+        let auto_tier = classify_violation_severity(defect, dom, stat, auto_ctx)
+            .expect("auto tier must emit violation");
+        let explicit_tier = classify_violation_severity(defect, dom, stat, explicit_ctx)
+            .expect("explicit parent tier must never drop violation");
+        assert!(
+            explicit_tier <= auto_tier,
+            "ExplicitParent ({explicit_tier:?}) must be at least as strict as AutoMatchedClade ({auto_tier:?})"
+        );
+    }
+
+    #[test]
+    fn explicit_parent_severity_monotonicity_across_defect_kinds() {
+        let col7 = CentroidCol0::new(7).expect("col7");
+        let stat7 = make_s86_t14_impossible_col(col7);
+        assert!(!passes_smoothed_clade_conservation_gate(&stat7));
+        assert!(
+            super::super::conservation::is_single_query_evolutionary_impossibility(
+                &stat7,
+                120.0,
+                Residue::W
+            )
+        );
+
+        let mut counts_a92_s8 = [0u32; Residue::COUNT];
+        counts_a92_s8[Residue::A.as_usize()] = 92;
+        counts_a92_s8[Residue::S.as_usize()] = 8;
+        let col10 = CentroidCol0::new(10).expect("col10");
+        let stat_del = ColumnConservationStats::from_counts(col10, &counts_a92_s8, 100, Residue::A);
+        assert!(passes_smoothed_clade_conservation_gate(&stat_del));
+        assert!(!stat_del.is_ultraconserved());
+
+        let qpos7 = QueryCol0::new(7).expect("qpos7");
+        let sub_w = ConstructDefect::Substituted {
+            query_pos: qpos7,
+            actual: Residue::W,
+        };
+        let sub_t = ConstructDefect::Substituted {
+            query_pos: qpos7,
+            actual: Residue::T,
+        };
+        let del_7 = ConstructDefect::Deleted {
+            junction_query_pos: Some(qpos7),
+        };
+        let imp_ctx = ViolationSeverityContext {
+            neff: 120.0,
+            anchor_mode: ReferenceAnchorMode::from_flags(false, true),
+            is_functional_site: false,
+            is_exact_vault_member: false,
+            in_multi_col_internal_deletion: false,
+        };
+        assert_explicit_not_weaker(sub_w, Residue::S, &stat7, imp_ctx);
+        assert_explicit_not_weaker(
+            sub_w,
+            Residue::S,
+            &stat7,
+            ViolationSeverityContext {
+                is_functional_site: true,
+                ..imp_ctx
+            },
+        );
+        assert_explicit_not_weaker(sub_t, Residue::S, &stat7, imp_ctx);
+        assert_explicit_not_weaker(
+            sub_t,
+            Residue::S,
+            &stat7,
+            ViolationSeverityContext {
+                is_exact_vault_member: true,
+                ..imp_ctx
+            },
+        );
+        assert_explicit_not_weaker(
+            del_7,
+            Residue::A,
+            &stat_del,
+            ViolationSeverityContext {
+                anchor_mode: ReferenceAnchorMode::from_flags(false, false),
+                in_multi_col_internal_deletion: true,
+                ..imp_ctx
+            },
+        );
+    }
+
+    #[test]
+    fn explicit_parent_never_skips_non_gate_impossible_site_end_to_end() {
+        let col7 = CentroidCol0::new(7).expect("col7");
+        let stat7 = make_s86_t14_impossible_col(col7);
+        let mut centroid = vec![Residue::A; 16];
+        centroid[7] = Residue::S;
+        let mut query = centroid.clone();
+        query[7] = Residue::W;
+
+        let mut counts_a = [0u32; Residue::COUNT];
+        counts_a[Residue::A.as_usize()] = 100;
+        let cols: Vec<ColumnConservationStats> = (0..16u16)
+            .map(|c| {
+                let col0 = CentroidCol0::new(c).expect("col0");
+                if c == 7 {
+                    stat7.clone()
+                } else {
+                    ColumnConservationStats::from_counts(col0, &counts_a, 100, Residue::A)
+                }
+            })
+            .collect();
+        let prof = CladeConservationProfile {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            total_cluster_seqs: 120,
+            matched_seq_count: 120,
+            neff: 120.0,
+            neff_per_sqrt_len: 120.0 / 16.0_f32.sqrt(),
+            foldability_tier: crate::reader::FoldabilityTier::AlphaFold3Ready,
+            centroid_residues: centroid.clone(),
+            columns: cols,
+        };
+        let query_at_col: Vec<Option<(QueryCol0, Residue)>> = query
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| Some((QueryCol0::try_from_usize(i).expect("q"), r)))
+            .collect();
+        let envelope = AlignedDomainEnvelope::compute(&centroid, &query_at_col);
+
+        let (auto_v, auto_unanchored_imp) = collect_construct_violations(
+            &query_at_col,
+            &envelope,
+            &ConstructViolationEvalSpec {
+                query: &query,
+                centroid: &centroid,
+                clade_profile: Some(&prof),
+                contact_positions: &[],
+                is_exact_vault_member: false,
+                has_explicit_reference_parent: false,
+            },
+        );
+        let (exp_v, exp_unanchored_imp) = collect_construct_violations(
+            &query_at_col,
+            &envelope,
+            &ConstructViolationEvalSpec {
+                query: &query,
+                centroid: &centroid,
+                clade_profile: Some(&prof),
+                contact_positions: &[],
+                is_exact_vault_member: false,
+                has_explicit_reference_parent: true,
+            },
+        );
+        assert!(auto_unanchored_imp);
+        assert!(
+            !exp_unanchored_imp,
+            "has_unanchored_impossible_site must remain false when has_explicit_reference_parent == true"
+        );
+        let auto_col7 = auto_v
+            .iter()
+            .find(|v| v.centroid_col == col7)
+            .expect("auto mode must report impossible col 7");
+        let exp_col7 = exp_v
+            .iter()
+            .find(|v| v.centroid_col == col7)
+            .expect("explicit parent mode must NOT skip impossible col 7");
+        assert!(
+            exp_col7.severity_tier <= auto_col7.severity_tier,
+            "explicit parent tier ({:?}) must be at least as strict as auto tier ({:?})",
+            exp_col7.severity_tier,
+            auto_col7.severity_tier
         );
     }
 }

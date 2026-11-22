@@ -1186,3 +1186,108 @@ fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard()
     assert_eq!(c_drop.c_tag_policy, ExtremeCTagPolicy::Detect);
     assert!(c_drop.large_n_fusion_tag.is_none());
 }
+
+#[test]
+fn signal_peptide_snap_boundary_raw_and_his6_before_sp_ins() {
+    // Human preproinsulin (P01308, 110 aa: 24-aa SP 1..=24 + 86-aa proinsulin 25..=110)
+    const INS_HUMAN: &str = "MALWMRLLPLLALLALWGPDPAAAFVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRGIVEQCCTSICSLYQLENYCN";
+    let ins_raw = parse_seq(INS_HUMAN);
+    assert_eq!(ins_raw.len(), 110);
+
+    // 1. Raw SP snaps cleanly past cleavage boundary (1..=24 -> 25..=110)
+    let prof_raw =
+        evaluate_cleavage_and_mature_profile(full(&ins_raw), ConstructCompartmentIntent::Cytosolic);
+    let cap_raw = evaluate_target_core_boundary_caps(full(&ins_raw), &prof_raw);
+    assert!(cap_raw.hydrophobic_overhang);
+    assert_eq!(
+        cap_raw.snapped_span,
+        ConstructSpan1::from_raw_1based(25, 110)
+    );
+
+    // 2. His6_before_SP_INS: 13-aa N-term His-tag (1..=13) + INS (14..=123, SP 14..=37)
+    let his6_before_sp_ins = parse_seq(&format!("MGSSHHHHHHSSG{INS_HUMAN}"));
+    assert_eq!(his6_before_sp_ins.len(), 123);
+    let prof_his_ins = evaluate_cleavage_and_mature_profile(
+        full(&his6_before_sp_ins),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert_eq!(
+        prof_his_ins.target_core_span,
+        ConstructSpan1::from_raw_1based(14, 123)
+    );
+
+    // 2a. Without reference: snaps strictly past SP (38..=123, never 15..=123)
+    let cap_no_ref = evaluate_target_core_boundary_caps(full(&his6_before_sp_ins), &prof_his_ins);
+    assert_eq!(
+        cap_no_ref.snapped_span,
+        ConstructSpan1::from_raw_1based(38, 123)
+    );
+    assert!(
+        cap_no_ref
+            .boundary_note
+            .as_deref()
+            .is_some_and(|n| n.contains("38..=123")),
+        "boundary_note must agree with snapped_span 38..=123: {:?}",
+        cap_no_ref.boundary_note
+    );
+
+    // 2b. With N-terminally extended reference centroid (triggering n_cuts_ref on MALW...):
+    //     MUST preserve uncleaved_sp_end snap at 38..=123 instead of regressing to 15..=123!
+    let extended_ref = parse_seq(&format!("AAAA{INS_HUMAN}"));
+    let cap_with_ref = evaluate_target_core_boundary_caps_with_reference_and_sp(
+        full(&his6_before_sp_ins),
+        &prof_his_ins,
+        Some(&extended_ref),
+        crate::biophysics::SignalPeptideOverride::Predicted,
+    );
+    assert_eq!(
+        cap_with_ref.snapped_span,
+        ConstructSpan1::from_raw_1based(38, 123),
+        "reference truncation refinement must preserve SP snap 38..=123 (never 15..=123): {cap_with_ref:?}"
+    );
+    assert!(
+        cap_with_ref
+            .boundary_note
+            .as_deref()
+            .is_some_and(|n| n.contains("38..=123")),
+        "retargeted boundary_note must report 38..=123: {:?}",
+        cap_with_ref.boundary_note
+    );
+
+    // 2c. Curated full-construct cleavage_end = Some(37) rebases by core_s0=13 -> 38..=123
+    let cap_curated_37 = evaluate_target_core_boundary_caps_with_sp(
+        full(&his6_before_sp_ins),
+        &prof_his_ins,
+        crate::biophysics::SignalPeptideOverride::curated_with_end(true, 37),
+    );
+    assert_eq!(
+        cap_curated_37.snapped_span,
+        ConstructSpan1::from_raw_1based(38, 123)
+    );
+
+    // 3. Curated { has_signal_peptide: true, cleavage_end: None } under Secreted intent
+    //    already strips the native SP (1..=24); core_slice (25..=110) must NOT hallucinate
+    //    a phantom second signal peptide!
+    let curated_unlocalized = crate::biophysics::SignalPeptideOverride::Curated {
+        has_signal_peptide: true,
+        cleavage_end: None,
+    };
+    let prof_sec = evaluate_cleavage_and_mature_profile_with_sp(
+        full(&ins_raw),
+        ConstructCompartmentIntent::Secreted,
+        curated_unlocalized,
+    );
+    assert_eq!(
+        prof_sec.mature_span,
+        ConstructSpan1::from_raw_1based(25, 110)
+    );
+    let cap_sec =
+        evaluate_target_core_boundary_caps_with_sp(full(&ins_raw), &prof_sec, curated_unlocalized);
+    assert!(
+        cap_sec
+            .boundary_note
+            .as_deref()
+            .is_none_or(|n| !n.contains("signal peptide")),
+        "already-cleaved secreted mature chain must not hallucinate a second phantom SP: {cap_sec:?}"
+    );
+}

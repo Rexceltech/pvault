@@ -106,7 +106,7 @@ pub enum NDegronPathway {
 }
 
 /// Host-specific N-terminal stability classification (`tier`, `pathway`, and estimated half-life).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HostNDegronOutcomeDto {
     pub exposed_n_terminus: char,
     pub tier: NDegronStabilityTier,
@@ -114,8 +114,20 @@ pub struct HostNDegronOutcomeDto {
     pub estimated_half_life: &'static str,
 }
 
+impl Default for HostNDegronOutcomeDto {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            exposed_n_terminus: '-',
+            tier: NDegronStabilityTier::default(),
+            pathway: NDegronPathway::default(),
+            estimated_half_life: "",
+        }
+    }
+}
+
 /// Complete side-by-side 1D N-Degron & `MAP` excision audit (`E19`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NDegronAuditDto {
     /// First residue of the evaluated construct (`'M'` if initiator methionine is present).
     pub first_residue: char,
@@ -138,6 +150,24 @@ pub struct NDegronAuditDto {
     pub tev_3c_gly_ser_scar_rescues: bool,
     /// Actionable wet-lab construct design recommendation.
     pub recommendation: String,
+}
+
+impl Default for NDegronAuditDto {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            first_residue: '-',
+            penultimate_residue: '-',
+            map_excision_probability_pct: 0,
+            map_outcome: MapExcisionOutcome::NotMetInitiated,
+            ecoli_direct: HostNDegronOutcomeDto::default(),
+            eukaryotic_direct: HostNDegronOutcomeDto::default(),
+            ecoli_post_sumo_flush: HostNDegronOutcomeDto::default(),
+            eukaryotic_post_sumo_flush: HostNDegronOutcomeDto::default(),
+            tev_3c_gly_ser_scar_rescues: false,
+            recommendation: String::new(),
+        }
+    }
 }
 
 /// Returns `(map_probability_pct, MapExcisionOutcome)` for a penultimate (`P1'`) residue
@@ -636,5 +666,41 @@ mod tests {
             !mi.recommendation
                 .contains("flush SUMO cleavage exposes destabilizing")
         );
+    }
+
+    #[test]
+    fn default_dtos_and_empty_audit_serialize_zero_nul_bytes() {
+        let host = HostNDegronOutcomeDto::default();
+        assert_eq!(host.exposed_n_terminus, '-');
+        assert_eq!(host.estimated_half_life, "");
+
+        let audit_default = NDegronAuditDto::default();
+        assert_eq!(audit_default.first_residue, '-');
+        assert_eq!(audit_default.penultimate_residue, '-');
+        assert_eq!(
+            audit_default.map_outcome,
+            MapExcisionOutcome::NotMetInitiated
+        );
+        for outcome in [
+            audit_default.ecoli_direct,
+            audit_default.eukaryotic_direct,
+            audit_default.ecoli_post_sumo_flush,
+            audit_default.eukaryotic_post_sumo_flush,
+        ] {
+            assert_eq!(outcome.exposed_n_terminus, '-');
+            assert_eq!(outcome.estimated_half_life, "");
+        }
+
+        let empty_audit = evaluate_n_degron_audit(&[]);
+        for json in [
+            serde_json::to_string(&host).expect("serialize HostNDegronOutcomeDto"),
+            serde_json::to_string(&audit_default).expect("serialize NDegronAuditDto::default"),
+            serde_json::to_string(&empty_audit).expect("serialize evaluate_n_degron_audit(&[])"),
+        ] {
+            assert!(
+                !json.contains("\\u0000") && !json.contains('\0'),
+                "serialized N-degron DTO must contain zero NUL bytes: {json}"
+            );
+        }
     }
 }
