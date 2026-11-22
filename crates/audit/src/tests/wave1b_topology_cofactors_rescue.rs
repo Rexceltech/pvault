@@ -405,7 +405,7 @@ fn w1b_req2_ig_v_detection_pross_abstention_shared_serp_colloidal_guard_and_none
         ),
         "Trastuzumab scFv must be detected as Ig-V even when .pdom is absent"
     );
-    // Negative controls: FabI, Ig-binding protein, Fc receptor must NOT trigger Ig-V
+    // Negative controls: FabI, Ig-binding protein, Fc receptor, and UniProt base-36 accessions embedding VHH/SCFV
     let generic_seq = parse_res(&"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV".repeat(4));
     assert!(!is_authoritative_ig_domain_chain_with_cues(
         false,
@@ -416,7 +416,25 @@ fn w1b_req2_ig_v_detection_pross_abstention_shared_serp_colloidal_guard_and_none
             Some("Enoyl-[acyl-carrier-protein] reductase [NADH] FabI"),
             Some("Immunoglobulin G-binding protein G"),
             Some("High affinity immunoglobulin gamma Fc receptor I"),
+            Some("Q9VHH3"),
+            Some(">sp|Q9VHH3|DROS_MEL"),
+            Some("A0A0SCFV1"),
         ],
+    ));
+    // Delimited VHH / scFv tokens must still match
+    assert!(is_authoritative_ig_domain_chain_with_cues(
+        false,
+        &[],
+        &[],
+        &generic_seq,
+        &[Some("anti-GFP-VHH")],
+    ));
+    assert!(is_authoritative_ig_domain_chain_with_cues(
+        false,
+        &[],
+        &[],
+        &generic_seq,
+        &[Some("VHH_nb")],
     ));
 
     // 2. Shared ColloidalChargeGuard applied to SERp blocks basic-construct K->A patch that drops |Z_74| < 1.50
@@ -662,6 +680,37 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
     // Co-bound distinct PdbHolo ligands (HEM + HEC) both preserved
     upsert_cofactor_annotation_canonical(&mut order_a, pdb_hec);
     assert_eq!(order_a.len(), 2);
+
+    // Exact-match provenance upgrade MUST evict lower-provenance peers in the same canonical group
+    // across all insertion permutations (`INV-W1B-COFACTOR-MOTIF-7`).
+    let zn_m1 = CofactorAnnotationDto {
+        label: "Zn2+ / structural metal".to_owned(),
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        provenance: CofactorProvenance::Motif1d,
+        verified_3d: false,
+    };
+    let zn_m2 = CofactorAnnotationDto {
+        label: "Zn2+".to_owned(),
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        provenance: CofactorProvenance::Motif1d,
+        verified_3d: false,
+    };
+    let zn_g3d = CofactorAnnotationDto {
+        label: "Zn2+ / structural metal".to_owned(),
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        provenance: CofactorProvenance::Geometry3d,
+        verified_3d: true,
+    };
+    let mut zn_fwd = Vec::new();
+    for a in [zn_m1.clone(), zn_m2.clone(), zn_g3d.clone()] {
+        upsert_cofactor_annotation_canonical(&mut zn_fwd, a);
+    }
+    let mut zn_rev = Vec::new();
+    for a in [zn_g3d.clone(), zn_m2, zn_m1] {
+        upsert_cofactor_annotation_canonical(&mut zn_rev, a);
+    }
+    assert_eq!(zn_fwd, vec![zn_g3d.clone()]);
+    assert_eq!(zn_rev, vec![zn_g3d]);
 
     // 4. Unverified 1D cofactor bucket MUST NOT claim "verified"
     let mut cof_diags = Vec::new();

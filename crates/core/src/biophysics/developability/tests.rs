@@ -1525,6 +1525,15 @@ fn wave1b_dlvo_conservative_buffer_risk_tiers_and_narrow_colysis_window() {
         near_pi.classify_ph74_buffer_risk(Some(0.90), -1.00),
         Ph74BufferRiskTier::IsoelectricCrashWarning
     );
+    // Non-finite active_pi fails closed to Warning
+    let nan_pi = IsoelectricBufferAuditDto {
+        active_pi: f32::NAN,
+        ..ubq_like
+    };
+    assert_eq!(
+        nan_pi.classify_ph74_buffer_risk(Some(0.90), -1.00),
+        Ph74BufferRiskTier::IsoelectricCrashWarning
+    );
 
     // 2. Hemoglobin-like narrow co-lysis window (HBA pI ~ 8.72, HBB pI ~ 6.75 -> safe 6.00..=6.25/6.30)
     let hba = parse_seq(

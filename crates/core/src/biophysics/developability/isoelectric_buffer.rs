@@ -189,7 +189,9 @@ impl IsoelectricBufferAuditDto {
         if !self.in_precipitation_zone {
             return Ph74BufferRiskTier::Safe;
         }
-        if (7.40_f64 - f64::from(self.active_pi)).abs() <= ISOELECTRIC_CRASH_PI_MARGIN {
+        if !self.active_pi.is_finite()
+            || (7.40_f64 - f64::from(self.active_pi)).abs() <= ISOELECTRIC_CRASH_PI_MARGIN
+        {
             return Ph74BufferRiskTier::IsoelectricCrashWarning;
         }
         let hydrophilic_soluble = protein_sol_score

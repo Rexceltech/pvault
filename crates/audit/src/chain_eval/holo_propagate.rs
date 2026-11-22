@@ -1097,15 +1097,26 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
     cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
     ann: crate::dto::CofactorAnnotationDto,
 ) {
+    let group_opt = canonical_cofactor_chemical_group(&ann.label, ann.cofactor_class);
     if let Some(existing) = cofactors
         .iter_mut()
         .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
     {
-        existing.provenance = existing.provenance.max(ann.provenance);
-        existing.verified_3d = existing.provenance.is_verified_3d();
+        if ann.provenance > existing.provenance {
+            let upgraded = ann.provenance;
+            existing.provenance = upgraded;
+            existing.verified_3d = upgraded.is_verified_3d();
+            if let Some(group) = group_opt {
+                cofactors.retain(|e| {
+                    !(e.provenance < upgraded
+                        && canonical_cofactor_chemical_group(&e.label, e.cofactor_class)
+                            == Some(group))
+                });
+            }
+        }
         return;
     }
-    let Some(group) = canonical_cofactor_chemical_group(&ann.label, ann.cofactor_class) else {
+    let Some(group) = group_opt else {
         cofactors.push(ann);
         return;
     };

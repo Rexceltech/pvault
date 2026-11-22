@@ -895,18 +895,39 @@ fn matches_imgt_fr2_trp41(residues: &[Residue], w: usize) -> bool {
     light_fr2 || heavy_or_igkv2_fr2
 }
 
+#[inline]
+fn contains_ascii_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    if nlen == 0 || nlen > bytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + nlen;
+        let prev_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let next_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
 /// Returns `true` iff `text` (chain header, family name, or matched annotation) carries an
 /// unambiguous engineered-antibody or immunoglobulin variable-domain cue while explicitly
-/// rejecting bare `"fab"`, bare `"immunoglobulin"`, bare `"antibody"`, and `"binding protein"` /
-/// `"receptor"` descriptions (preserving `FabI`, Protein A/G, and Fc receptors under `INV-1B-2`,
+/// rejecting bare `"fab"`, bare `"immunoglobulin"`, bare `"antibody"`, `"binding protein"` /
+/// `"receptor"` descriptions, and embedded base-36 accession substrings like `Q9VHH3`
+/// (preserving `FabI`, Protein A/G, Fc receptors, and *Drosophila* `Q9VHH*` under `INV-1B-2`,
 /// `INV-W1B-IGV-PROSS-5`).
 #[must_use]
 pub(crate) fn has_unambiguous_ig_v_annotation_cue(text: &str) -> bool {
-    const CUES: [&str; 13] = [
-        "scfv",
+    const TOKEN_CUES: [&str; 2] = ["scfv", "vhh"];
+    const PHRASE_CUES: [&str; 11] = [
         "single-chain fv",
         "nanobody",
-        "vhh",
         "heavy chain variable",
         "light chain variable",
         "immunoglobulin heavy",
@@ -921,7 +942,10 @@ pub(crate) fn has_unambiguous_ig_v_annotation_cue(text: &str) -> bool {
     if lower.contains("binding protein") || lower.contains("receptor") {
         return false;
     }
-    CUES.iter().any(|cue| lower.contains(cue))
+    TOKEN_CUES
+        .iter()
+        .any(|cue| contains_ascii_token(&lower, cue))
+        || PHRASE_CUES.iter().any(|cue| lower.contains(cue))
 }
 
 /// Authoritative external-evidence Ig-V / Ig-C1 detector (`INV-1B-2`, `INV-W1B-IGV-PROSS-5`,
