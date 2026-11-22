@@ -314,12 +314,20 @@ proptest! {
             let packed_q = pack_residues_5bit(&query);
             let q_len_u16 = u16::try_from(query.len()).unwrap();
             let self_out = scorer.evaluate_packed_centroid(&packed_q, q_len_u16, 90);
-            prop_assert!(self_out.is_candidate());
-            prop_assert!(self_out.score().best_diagonal_hits >= 1);
+            let x_free_3mers = query.windows(3).filter(|w| !w.contains(&Residue::X)).count();
+            let x_free_5mers = query.windows(5).filter(|w| !w.contains(&Residue::X)).count();
             prop_assert_eq!(
                 self_out.score().exact_3mer_hits,
-                u16::try_from(query.len() - 2).unwrap()
+                u16::try_from(x_free_3mers).unwrap()
             );
+            if x_free_5mers == 0 {
+                prop_assert_eq!(self_out.score().best_diagonal_hits, 0);
+            } else {
+                prop_assert!(self_out.score().best_diagonal_hits >= 1);
+            }
+            if !query.contains(&Residue::X) {
+                prop_assert!(self_out.is_candidate());
+            }
         }
     }
 
@@ -375,7 +383,7 @@ proptest! {
             &mut sync_packed,
         );
         prop_assert_eq!(&sync_unpacked, &sync_packed);
-        if centroid.len() >= 7 {
+        if centroid.windows(7).any(|w| !w.contains(&Residue::X)) {
             prop_assert!(!sync_unpacked.is_empty());
         } else {
             prop_assert!(sync_unpacked.is_empty());

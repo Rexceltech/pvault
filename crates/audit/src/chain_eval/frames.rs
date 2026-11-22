@@ -17,11 +17,51 @@ use pvault_core::biophysics::{
     TopologySpanDto, TopologySpanKind,
 };
 use pvault_core::types::{
-    CentroidCol0, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue, SequenceTermini,
+    CentroidCol, CentroidCol0, Construct, ConstructPos1, ConstructSpan1, FrameProjection,
+    PolypeptideSlice, Pos0, Residue, SequenceTermini,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use std::borrow::Cow;
 use std::ops::Range;
+
+/// Extreme C-terminal 4-aa `CaptureSelect` `C-tag` motif (`EPEA`).
+pub(super) const EXTREME_CTAG_EPEA: [Residue; 4] = [Residue::E, Residue::P, Residue::E, Residue::A];
+
+/// Returns `true` iff `query` ends with `EPEA` AND its last 4 residues align 1-to-1 flush to
+/// `homolog`'s extreme C-terminus with zero overhang and `>= 75%` (`>= 3 / 4`) residue identity
+/// (`INV-W1A-CONSERVED-CTAG-4`).
+#[must_use]
+pub(super) fn is_flush_conserved_cterm_epea(query: &[Residue], homolog: &[Residue]) -> bool {
+    let q_len = query.len();
+    let h_len = homolog.len();
+    if q_len < 4 || h_len < 4 || query[(q_len - 4)..] != EXTREME_CTAG_EPEA {
+        return false;
+    }
+    let h_tail = &homolog[(h_len - 4)..];
+    let tail_matches = EXTREME_CTAG_EPEA
+        .iter()
+        .zip(h_tail)
+        .filter(|&(a, b)| a == b)
+        .count();
+    if tail_matches < 3 {
+        return false;
+    }
+    let proj = FrameProjection::<Construct, CentroidCol>::build(query, homolog);
+    let q_base = q_len - 4;
+    let h_base = h_len - 4;
+    for offset in 0..4 {
+        let Some(q_col) = Pos0::<Construct>::try_from_usize(q_base + offset) else {
+            return false;
+        };
+        let Some(h_col) = proj.project_0based(q_col) else {
+            return false;
+        };
+        if h_col.as_usize() != h_base + offset {
+            return false;
+        }
+    }
+    true
+}
 
 /// Zero-copy typed view of the full submitted expressed construct (`1..=L_exp`, `INV-W0-1`).
 #[derive(Copy, Clone, Debug)]

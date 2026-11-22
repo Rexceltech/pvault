@@ -430,7 +430,10 @@ fn finalize_joint_alignment(
                 matches_3di += 1;
             }
         }
-        if has_1d_seqs && inputs.query_aa[q_u] == inputs.target_aa[t_u] {
+        if has_1d_seqs
+            && inputs.query_aa[q_u] != Residue::X
+            && inputs.query_aa[q_u] == inputs.target_aa[t_u]
+        {
             matches_1d += 1;
         }
     }
@@ -1040,5 +1043,21 @@ mod tests {
             ..simd_params
         };
         assert!(!can_use_joint_local_sw_i16_simd(64, 64, true, &concave));
+    }
+
+    #[test]
+    fn test_joint_3di_1d_alignment_excludes_residue_x_from_1d_identity() {
+        let poly_x = vec![Residue::X; 30];
+        let states = vec![State3Di::S0; 30];
+        let mut scratch = AlignerScratch::new();
+        let aln =
+            align_joint_1d_3di_into_scratch(&poly_x, &states, &poly_x, &states, 1, 2, &mut scratch);
+        assert_eq!(
+            aln.pct_id_1d, 0,
+            "30x X vs 30x X must report 0% 1D identity even when 3Di backbone states match"
+        );
+        if let Some(ref lca) = aln.alignment {
+            assert_eq!(lca.matches_1d, 0);
+        }
     }
 }

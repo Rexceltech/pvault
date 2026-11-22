@@ -12,7 +12,6 @@ use super::{
     unpack_dp_stats, with_tls_aligner_scratch,
 };
 use crate::blosum::BLOSUM62_SCORES;
-use crate::delta::{compute_alignment_stats, extract_delta};
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
 use crate::simd::{
     MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, score_uniform_i16_matrix_simd,
@@ -124,7 +123,7 @@ pub fn align_query_to_centroid_with_seq_options(
         scratch,
     );
     if let Some(bins) = opts.centroid_entropy_bins {
-        aln.core_pct_id = aln.compute_core_pct_id(bins);
+        aln.core_pct_id = aln.compute_core_pct_id(query, bins);
     }
     (aln.pct_id >= opts.min_pct_id && aln.score >= opts.min_score).then_some(aln)
 }
@@ -509,25 +508,7 @@ fn align_with_trace_into_scratch_with_options(
 
     let score = h_row[centroid_len].max(0);
     let cols = traceback_affine_dp(query, centroid, trace, stride);
-    let delta = extract_delta(cols);
-    let (pct_id_aligned, cov_query, cov_target) =
-        compute_alignment_stats(query.len(), centroid.len(), &delta);
-    let alignment = super::LocalCigarAlignment::from_sequence_delta(&delta);
-
-    let mut aln = CentroidAlignment {
-        score,
-        pct_id: pct_id_aligned,
-        pct_id_aligned,
-        core_pct_id: pct_id_aligned,
-        cov_query,
-        cov_target,
-        alignment,
-        query_to_centroid: delta,
-    };
-    if let Some(bins) = entropy_bins {
-        aln.core_pct_id = aln.compute_core_pct_id(bins);
-    }
-    aln
+    super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, entropy_bins)
 }
 
 #[cfg(test)]
@@ -578,5 +559,56 @@ mod tests {
             assert_eq!(pass1_pct, full.pct_id_aligned);
         }
         assert!(align_pass1_stats(&[], &base, &mut scratch).is_none());
+    }
+
+    #[test]
+    fn test_residue_x_never_scores_positive_identity_or_core_pct_id_while_preserving_lossless_delta()
+     {
+        let poly_x = vec![Residue::X; 30];
+        let conserved = vec![EntropyBin::Conserved; 30];
+        let mut scratch = AlignerScratch::new();
+
+        let stats = align_pass1_stats(&poly_x, &poly_x, &mut scratch).expect("pass1 stats");
+        assert_eq!(stats.matches, 0, "Pass-1 DP must not count X == X as match");
+
+        let aln = align_query_to_centroid_with_seq_options(
+            &poly_x,
+            &poly_x,
+            SeqAlignmentOptions {
+                min_pct_id: 0,
+                min_score: i32::MIN,
+                comp_bias: CompositionBiasMode::Disabled,
+                scoring_mode: ScoringMode::EntropyWeightedCore,
+                centroid_entropy_bins: Some(&conserved),
+                precomputed_comp_bias: None,
+            },
+            &mut scratch,
+        )
+        .expect("alignment with min_pct_id=0");
+        assert_eq!(aln.score, 0);
+        assert_eq!(aln.pct_id, 0);
+        assert_eq!(aln.pct_id_aligned, 0);
+        assert_eq!(aln.core_pct_id, 0);
+        if let Some(ref lca) = aln.alignment {
+            assert_eq!(lca.matches_1d, 0);
+        }
+        let decoded = crate::delta::decode_sequence(&poly_x, &aln.query_to_centroid)
+            .expect("lossless delta decode");
+        assert_eq!(decoded, poly_x);
+
+        // Mixed canonical + X sequence: Pass-1 and Pass-2 identity must match bit-for-bit
+        let mut mixed = parse_aa("ACDEFGHIKLMNPQRSTVWYACDEFGHIKL");
+        for slot in mixed.iter_mut().take(15) {
+            *slot = Residue::X;
+        }
+        let mixed_stats = align_pass1_stats(&mixed, &mixed, &mut scratch).expect("mixed pass1");
+        let mixed_aln = align_query_to_centroid(&mixed, &mixed);
+        let pass1_pct = (usize::from(mixed_stats.matches) * 100)
+            .checked_div(usize::from(mixed_stats.aligned_cols))
+            .unwrap_or(0);
+        assert_eq!(mixed_stats.matches, 15);
+        assert_eq!(pass1_pct, usize::from(mixed_aln.pct_id_aligned));
+        assert_eq!(mixed_aln.pct_id_aligned, 50);
+        assert_eq!(mixed_aln.compute_core_pct_id(&mixed, &conserved), 50);
     }
 }

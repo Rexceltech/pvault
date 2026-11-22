@@ -10,6 +10,7 @@ mod ortholog_ranking_and_polish;
 mod pr3_retirement_and_cofactors;
 mod preflight_and_dto;
 mod wave0_adts;
+mod wave1a_hygiene_and_batch;
 mod wave1b_pdom_novelty_and_hygiene;
 mod wave1c_fitness_epistasis_compaction;
 mod wave2a_fusion_cargo_bifurcation;
