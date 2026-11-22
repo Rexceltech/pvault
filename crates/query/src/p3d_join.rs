@@ -2212,6 +2212,54 @@ impl P3dJoinIndex {
         out
     }
 
+    /// Collects **all** certified [`P3dJoinEntry`] records whose `chain_id` belongs to `chain_bm`
+    /// and whose `pvault_seq_id` survives `universe_mask` in a single streaming pass over
+    /// `seq_to_chain`, returned sorted by `(chain_id, chain_start_0based, chain_atom_len, seq_start_0based)`.
+    #[must_use]
+    pub fn collect_entries_for_chains(
+        &self,
+        chain_bm: &RoaringBitmap,
+        universe_mask: Option<&RoaringBitmap>,
+    ) -> Vec<P3dJoinEntry> {
+        let mut out = Vec::new();
+        if chain_bm.is_empty() || self.seq_to_chain.is_empty() {
+            return out;
+        }
+        match self.seq_to_chain.view() {
+            P3dJoinEntriesView::Decoded(entries) => {
+                for &entry in entries {
+                    if chain_bm.contains(entry.chain_id.get())
+                        && universe_mask.is_none_or(|u| u.contains(entry.pvault_seq_id))
+                    {
+                        out.push(entry);
+                    }
+                }
+            }
+            P3dJoinEntriesView::RawChunks(chunks) => {
+                for &chunk in chunks {
+                    let Some(entry) = P3dJoinEntry::from_le_bytes(chunk) else {
+                        continue;
+                    };
+                    if chain_bm.contains(entry.chain_id.get())
+                        && universe_mask.is_none_or(|u| u.contains(entry.pvault_seq_id))
+                    {
+                        out.push(entry);
+                    }
+                }
+            }
+        }
+        out.sort_unstable_by_key(|e| {
+            (
+                e.chain_id.get(),
+                e.chain_start_0based,
+                e.chain_atom_len,
+                e.seq_start_0based,
+                e.pvault_seq_id,
+            )
+        });
+        out
+    }
+
     /// Maps a `RoaringBitmap` of `.p3d` `P3dChainId`s back to **all** joined `.pvault` `SeqId`s
     /// (including `1:N` multi-domain `pfam_a` sibling rows on a single full-length chain!) surviving
     /// `universe_mask` and optional `scope_bm`.

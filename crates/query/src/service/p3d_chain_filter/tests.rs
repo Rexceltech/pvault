@@ -2484,3 +2484,483 @@ fn test_bug9_root_clusters_of_excludes_domain_slice_diffusion_and_preserves_full
     }
     Ok(())
 }
+
+struct ChimericH6Fixture {
+    _tmp: tempfile::TempDir,
+    p3d: Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    sprot_svc: VaultService<LocalMmapStorage>,
+    c_chim: u32,
+    c_orp: u32,
+}
+
+fn build_chimeric_h6_fixture() -> anyhow::Result<ChimericH6Fixture> {
+    let tmp = tempfile::tempdir()?;
+    let pvtax = build_synthetic_pvtax(tmp.path())?;
+    let partner_a = "AAAAAAAAAAAAAAAAWWAA";
+    let partner_b = "AACAHASAAAAAAAAAAAAAAAAAA";
+    let chimeric_seq = format!("{partner_a}{partner_b}");
+    let orphan_seq = "AACAHAAAAAAAAAAAAAAAAAAAA";
+
+    let p3d_path = tmp.path().join("chimeric_h6.p3d");
+    let mut pw = StructureVaultWriter::new();
+    for (acc, sec, seq, start0) in [
+        ("6IIH_A", Some("P10001"), chimeric_seq.as_str(), 0u16),
+        ("7ORP_A", None, orphan_seq, 9u16),
+    ] {
+        let res: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+        let ang = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res.len()];
+        let atoms = synthesize_ideal_backbone(&res, &ang);
+        let frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None)?;
+        let s3di = extract_3di_sequence(&atoms);
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: sec.map(str::to_owned),
+            description: format!("Chimeric test {acc}"),
+            tax_id: TaxId::new(9606),
+            residues: res.clone(),
+            span: CanonicalSpan0::from_raw(start0, u16::try_from(res.len())?).unwrap(),
+            resolution: ExperimentalResolution::from_hundredths(200),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 36,
+            col1_worst_quality_q: 48,
+            states_3di: s3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+    let c_chim = p3d
+        .companion_p1d()
+        .metadata()
+        .lookup_accession("6IIH_A")
+        .expect("6IIH_A")
+        .get();
+    let c_orp = p3d
+        .companion_p1d()
+        .metadata()
+        .lookup_accession("7ORP_A")
+        .expect("7ORP_A")
+        .get();
+
+    let sprot_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID ChimA\n#=GF AC PF91001.1\n",
+            "#=GS sp|P10001|CHIMA_HUMAN DE Partner A GN=CHIMA OS=Homo sapiens OX=9606 PE=1 SV=1\n",
+            "sp|P10001|CHIMA_HUMAN {partner_a}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID ChimB\n#=GF AC PF91002.1\n",
+            "#=GS sp|P10001|CHIMB_HUMAN DE Partner B GN=CHIMB OS=Homo sapiens OX=9606 PE=1 SV=1\n",
+            "sp|P10001|CHIMB_HUMAN {partner_b}\n//\n",
+        ),
+        partner_a = partner_a,
+        partner_b = partner_b,
+    );
+    let sprot_svc = build_test_vault_svc(
+        tmp.path(),
+        "sprot_chim.pvault",
+        &sprot_sto,
+        VaultEntityKind::FullLengthProtein,
+        None,
+        &pvtax,
+        &p3d,
+    )?
+    .with_vault_name("sprot_chim");
+    Ok(ChimericH6Fixture {
+        _tmp: tmp,
+        p3d,
+        sprot_svc,
+        c_chim,
+        c_orp,
+    })
+}
+
+#[test]
+fn test_wave2_h6_chimeric_pdb_full_chain_and_multi_partner_anchored_triads() -> anyhow::Result<()> {
+    let fx = build_chimeric_h6_fixture()?;
+    let (p3d, sprot_svc, c_chim, c_orp) = (&fx.p3d, &fx.sprot_svc, fx.c_chim, fx.c_orp);
+    let services = [sprot_svc];
+
+    let mut u_p3d = RoaringBitmap::new();
+    u_p3d.insert(c_chim);
+    u_p3d.insert(c_orp);
+
+    // 1. Unanchored FROM structures triad scans FullChainAtomWindow (0..45) -> matches Partner B
+    //    `C-H` AND cross-partner `W-C` without primary-entry cropping.
+    let unanch_ch = FilterExpr::parse("triad = 'C-H:1.0..20.0'")?;
+    let bm_ch = eval_p3d_chain_filter_expr(p3d, &services, &unanch_ch)?;
+    assert_eq!(bm_ch, u_p3d, "both 6IIH_A and orphan 7ORP_A contain C-H");
+    let bm_wc = eval_p3d_chain_filter_expr(
+        p3d,
+        &services,
+        &FilterExpr::parse("triad = 'W-C:1.0..45.0'")?,
+    )?;
+    assert_eq!(bm_wc.iter().collect::<Vec<_>>(), vec![c_chim]);
+
+    // 2. Anchored Partner B coordinates (`3C-5H`) match `6IIH_A` even though Partner A is primary;
+    //    orphan `7ORP_A` matches its raw span_start=9 (`12C-14H`).
+    let anch_b = FilterExpr::parse("triad = '3C-5H:1.0..20.0'")?;
+    assert_eq!(
+        eval_p3d_chain_filter_expr(p3d, &services, &anch_b)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![c_chim]
+    );
+    let anch_orp = FilterExpr::parse("triad = '12C-14H:1.0..20.0'")?;
+    assert_eq!(
+        eval_p3d_chain_filter_expr(p3d, &services, &anch_orp)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![c_orp]
+    );
+
+    // 3. Exact Boolean complement parity (`NOT` and `!=`, opt vs unopt)
+    for q in ["triad = 'C-H:1.0..20.0'", "triad = '3C-5H:1.0..20.0'"] {
+        let pos = eval_p3d_chain_filter_expr(p3d, &services, &FilterExpr::parse(q)?)?;
+        let neg_not =
+            eval_p3d_chain_filter_expr(p3d, &services, &FilterExpr::parse(&format!("NOT ({q})"))?)?;
+        let neg_ne = eval_p3d_chain_filter_expr(
+            p3d,
+            &services,
+            &FilterExpr::parse(&q.replace(" = ", " != "))?,
+        )?;
+        assert_eq!(neg_not, neg_ne);
+        assert_eq!(&pos | &neg_not, u_p3d);
+        assert!((&pos & &neg_not).is_empty());
+    }
+
+    // 4. `chain(triad = ...)` on exempt `.pvault` preserves FullChainAtomWindow for unanchored
+    //    AND Boolean Subset Monotonicity for anchored Partner B windows.
+    let seq_a = sprot_svc
+        .reader()
+        .metadata()
+        .lookup_accession("sp|P10001|CHIMA_HUMAN")
+        .expect("CHIMA")
+        .get();
+    let seq_b = sprot_svc
+        .reader()
+        .metadata()
+        .lookup_accession("sp|P10001|CHIMB_HUMAN")
+        .expect("CHIMB")
+        .get();
+    let chain_unanch =
+        sprot_svc.evaluate_filter_expr(&FilterExpr::parse("chain(triad = 'C-H:1.0..20.0')")?)?;
+    assert!(chain_unanch.contains(seq_a) && chain_unanch.contains(seq_b));
+
+    let chain_anch_all =
+        sprot_svc.evaluate_filter_expr(&FilterExpr::parse("chain(triad = '3C-5H:1.0..20.0')")?)?;
+    let acc_a = sprot_svc.evaluate_filter_expr(&FilterExpr::parse("gene = 'CHIMA'")?)?;
+    let conj_a_chain = sprot_svc.evaluate_filter_expr(&FilterExpr::parse(
+        "gene = 'CHIMA' AND chain(triad = '3C-5H:1.0..20.0')",
+    )?)?;
+    assert_eq!(
+        conj_a_chain,
+        &acc_a & &chain_anch_all,
+        "exempt-vault Boolean Subset Monotonicity failed for anchored chain(triad)"
+    );
+    assert!(conj_a_chain.contains(seq_a));
+
+    // 5. Bare `.pvault` `triad = ...` and `protein(triad = ...)` remain strictly ProteinJoinAtomWindow:
+    //    Partner A (`CHIMA`) must NOT falsely match Partner B's `C-H`.
+    let bare_ch = sprot_svc.evaluate_filter_expr(&unanch_ch)?;
+    assert!(!bare_ch.contains(seq_a));
+    assert!(bare_ch.contains(seq_b));
+    let prot_a_ch = eval_p3d_chain_filter_expr(
+        p3d,
+        &services,
+        &FilterExpr::parse("protein(gene = 'CHIMA' AND triad = 'C-H:1.0..20.0')")?,
+    )?;
+    assert!(
+        prot_a_ch.is_empty(),
+        "protein(P10001 AND triad='C-H') must stay scoped to Partner A's ProteinJoinAtomWindow"
+    );
+    Ok(())
+}
+
+fn assert_pvault_rejects_bad_scoped_bitmap(
+    svc: &VaultService<LocalMmapStorage>,
+    other_svc: &VaultService<LocalMmapStorage>,
+    bad_expr: &FilterExpr,
+    label: &str,
+) {
+    use crate::dsl::eval::{DslEval, EvalContext};
+    use crate::dsl::{
+        FilterClusterSortOrder, FilterPageRequest, FilterSortOrder, MetadataFilterSpec,
+    };
+    use crate::service::{
+        FederatedClusterFilterPageRequest, federated_export_filtered_cluster_fasta,
+        federated_export_filtered_fasta, federated_materialize_filtered_cluster_page,
+    };
+
+    assert!(
+        svc.evaluate_filter_expr(bad_expr).is_err(),
+        "{label}: evaluate_filter_expr must fail closed"
+    );
+    assert!(
+        svc.evaluate_filter_expr(&FilterExpr::Not(Box::new(bad_expr.clone())))
+            .is_err(),
+        "{label}: NOT must fail closed"
+    );
+    let len_gt0 = FilterExpr::parse("len > 0").unwrap();
+    assert!(
+        svc.evaluate_filter_expr(&FilterExpr::And(vec![len_gt0.clone(), bad_expr.clone()]))
+            .is_err(),
+        "{label}: AND Pass-0 must fail closed"
+    );
+    let and_empty = FilterExpr::And(vec![FilterExpr::Empty, bad_expr.clone()]);
+    assert!(
+        svc.evaluate_filter_expr(&and_empty).is_err(),
+        "{label}: And([Empty, bad]) must fail closed"
+    );
+    let or_all = FilterExpr::Or(vec![FilterExpr::All, bad_expr.clone()]);
+    assert!(
+        svc.evaluate_filter_expr(&or_all).is_err(),
+        "{label}: Or([All, bad]) must fail closed"
+    );
+
+    let eval = DslEval::new(svc, EvalContext::quantized());
+    let empty_cands = RoaringBitmap::new();
+    assert!(
+        eval.eval_expr_with_candidates(bad_expr, Some(&empty_cands))
+            .is_err(),
+        "{label}: empty candidates must fail closed"
+    );
+    let page0 = FilterPageRequest::new(0, 0, FilterSortOrder::SeqIdAsc);
+    let topk_page = FilterPageRequest::new(0, 1, FilterSortOrder::GravyAsc);
+    let or_topk_expr = FilterExpr::Or(vec![len_gt0, bad_expr.clone()]);
+    assert!(
+        eval.select_sorted_page_raw_ids_for_expr(&and_empty, None, page0)
+            .is_err(),
+        "{label}: select_sorted_page_raw_ids_for_expr LIMIT 0 must fail closed"
+    );
+    assert!(
+        eval.select_sorted_page_raw_ids_for_expr(&or_topk_expr, None, topk_page)
+            .is_err(),
+        "{label}: select_sorted_page_raw_ids_for_expr OR Top-K must fail closed"
+    );
+    assert!(
+        eval.select_sorted_page_multi_ranked_ids_for_expr(&and_empty, None, page0)
+            .is_err(),
+        "{label}: select_sorted_page_multi_ranked_ids_for_expr LIMIT 0 must fail closed"
+    );
+    assert!(
+        svc.materialize_filtered_seq_page_for_expr(&and_empty, page0)
+            .is_err(),
+        "{label}: materialize_filtered_seq_page_for_expr LIMIT 0 must fail closed"
+    );
+    assert!(
+        svc.materialize_filtered_seq_page_for_expr(&or_topk_expr, topk_page)
+            .is_err(),
+        "{label}: materialize_filtered_seq_page_for_expr OR Top-K must fail closed"
+    );
+
+    let spec = MetadataFilterSpec {
+        expr: bad_expr.clone(),
+        page: page0,
+    };
+    let cl_page0 =
+        FederatedClusterFilterPageRequest::new(0, 0, FilterClusterSortOrder::ClusterIdAsc);
+    let single = [("v1", svc.clone())];
+    let multi = [("v1", svc.clone()), ("v2", other_svc.clone())];
+    assert!(
+        federated_export_filtered_fasta(&single, &spec, page0).is_err(),
+        "{label}: single-vault LIMIT 0 federated_export_filtered_fasta must fail closed"
+    );
+    assert!(
+        federated_export_filtered_fasta(&multi, &spec, page0).is_err(),
+        "{label}: multi-vault LIMIT 0 federated_export_filtered_fasta must fail closed"
+    );
+    assert!(
+        federated_materialize_filtered_cluster_page(&single, &spec, cl_page0).is_err(),
+        "{label}: single-vault LIMIT 0 federated_materialize_filtered_cluster_page must fail closed"
+    );
+    assert!(
+        federated_materialize_filtered_cluster_page(&multi, &spec, cl_page0).is_err(),
+        "{label}: multi-vault LIMIT 0 federated_materialize_filtered_cluster_page must fail closed"
+    );
+    assert!(
+        federated_export_filtered_cluster_fasta(&single, &spec, cl_page0).is_err(),
+        "{label}: single-vault LIMIT 0 federated_export_filtered_cluster_fasta must fail closed"
+    );
+    assert!(
+        federated_export_filtered_cluster_fasta(&multi, &spec, cl_page0).is_err(),
+        "{label}: multi-vault LIMIT 0 federated_export_filtered_cluster_fasta must fail closed"
+    );
+}
+
+#[test]
+fn test_wave2_scoped_bitmap_namespace_validation_subscopes_and_k3() -> anyhow::Result<()> {
+    use crate::dsl::ScopedBitmap;
+
+    let fx = build_clusters_semantics_fixture()?;
+    let sprot_named = fx.sprot_svc.clone().with_vault_name("sprot_cl");
+    let uniref_named = fx.uniref_svc.clone().with_vault_name("uniref_cl");
+    let pfam_named = fx.pfam_svc.clone().with_vault_name("pfam_cl");
+    let unnamed_sprot = fx.sprot_svc.clone();
+    let all_svcs = [&sprot_named, &uniref_named, &pfam_named];
+
+    // 1. P3dChains on FROM structures with 0, 1, and 2 attached vaults
+    let mut chain_bm = RoaringBitmap::new();
+    chain_bm.insert(fx.c_long_kin);
+    chain_bm.insert(fx.c_orphan);
+    let p3d_expr = FilterExpr::Bitmap(ScopedBitmap::p3d_chains(chain_bm.clone()));
+    for svcs in [
+        &[][..],
+        &[&sprot_named][..],
+        &[&sprot_named, &uniref_named][..],
+    ] {
+        assert_eq!(
+            eval_p3d_chain_filter_expr(&fx.p3d, svcs, &p3d_expr)?,
+            chain_bm
+        );
+    }
+
+    // 2. P3dChains & wrong-vault VaultSeqs fail closed on every .pvault / summary-free / federated path
+    let mut seq0 = RoaringBitmap::new();
+    seq0.insert(0);
+    let sprot_bm = FilterExpr::Bitmap(ScopedBitmap::vault_seqs(
+        Some(Arc::<str>::from("sprot_cl")),
+        seq0.clone(),
+    ));
+    let uniref_bm = FilterExpr::Bitmap(ScopedBitmap::vault_seqs(
+        Some(Arc::<str>::from("uniref_cl")),
+        seq0.clone(),
+    ));
+    let missing_empty_bm = FilterExpr::Bitmap(ScopedBitmap::vault_seqs(
+        Some(Arc::<str>::from("missing_vault")),
+        RoaringBitmap::new(),
+    ));
+    let unscoped_bm = FilterExpr::Bitmap(ScopedBitmap::vault_seqs(None, seq0.clone()));
+
+    assert_pvault_rejects_bad_scoped_bitmap(&sprot_named, &uniref_named, &p3d_expr, "P3dChains");
+    assert_pvault_rejects_bad_scoped_bitmap(&sprot_named, &uniref_named, &uniref_bm, "WrongVault");
+    assert!(unnamed_sprot.evaluate_filter_expr(&sprot_bm).is_err());
+    assert_eq!(sprot_named.evaluate_filter_expr(&sprot_bm)?, seq0);
+    assert_eq!(sprot_named.evaluate_filter_expr(&unscoped_bm)?, seq0);
+
+    // 3. VaultSeqs { vault: None } on FROM structures: valid iff exactly 1 relational vault attached
+    assert!(eval_p3d_chain_filter_expr::<LocalMmapStorage>(&fx.p3d, &[], &unscoped_bm).is_err());
+    assert!(
+        eval_p3d_chain_filter_expr(&fx.p3d, &[&sprot_named, &uniref_named], &unscoped_bm).is_err()
+    );
+    assert!(!eval_p3d_chain_filter_expr(&fx.p3d, &[&sprot_named], &unscoped_bm)?.is_empty());
+
+    // 4. VaultSeqs { vault: Some("missing_vault") } fails closed on FROM structures even when empty / And([Empty, ...])
+    assert!(eval_p3d_chain_filter_expr(&fx.p3d, &all_svcs, &missing_empty_bm).is_err());
+    assert!(
+        eval_p3d_chain_filter_expr(
+            &fx.p3d,
+            &all_svcs,
+            &FilterExpr::And(vec![FilterExpr::Empty, missing_empty_bm])
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_wave2_scoped_bitmap_protein_and_clusters_of_k3() -> anyhow::Result<()> {
+    use crate::dsl::ScopedBitmap;
+
+    let fx = build_clusters_semantics_fixture()?;
+    let sprot_named = fx.sprot_svc.clone().with_vault_name("sprot_cl");
+    let uniref_named = fx.uniref_svc.clone().with_vault_name("uniref_cl");
+    let pfam_named = fx.pfam_svc.clone().with_vault_name("pfam_cl");
+    let all_svcs = [&sprot_named, &uniref_named, &pfam_named];
+
+    let mut chain_bm = RoaringBitmap::new();
+    chain_bm.insert(fx.c_long_kin);
+    chain_bm.insert(fx.c_orphan);
+    let p3d_expr = FilterExpr::Bitmap(ScopedBitmap::p3d_chains(chain_bm));
+    let mut seq0 = RoaringBitmap::new();
+    seq0.insert(0);
+    let sprot_bm = FilterExpr::Bitmap(ScopedBitmap::vault_seqs(
+        Some(Arc::<str>::from("sprot_cl")),
+        seq0.clone(),
+    ));
+
+    // 5. Multi-vault FROM structures `protein(...)` with P3dChains, DomainSlice-named VaultSeqs,
+    //    and compound OR across two FullLengthProtein vaults
+    let prot_p3d = FilterExpr::Protein(Box::new(p3d_expr.clone()));
+    assert_eq!(
+        eval_p3d_chain_filter_expr(&fx.p3d, &all_svcs, &prot_p3d)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![fx.c_long_kin],
+        "protein(P3dChains) intersects chain_ids with full_length_scope (excluding orphan)"
+    );
+
+    let pfam_seq0 = FilterExpr::Bitmap(ScopedBitmap::vault_seqs(
+        Some(Arc::<str>::from("pfam_cl")),
+        seq0.clone(),
+    ));
+    let prot_dom_and_fl = FilterExpr::Protein(Box::new(FilterExpr::And(vec![
+        pfam_seq0.clone(),
+        FilterExpr::parse("len > 100")?,
+    ])));
+    assert_eq!(
+        eval_p3d_chain_filter_expr(&fx.p3d, &all_svcs, &prot_dom_and_fl)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![fx.c_long_kin]
+    );
+
+    let mut seq1 = RoaringBitmap::new();
+    seq1.insert(1);
+    let sprot_chim_bm = FilterExpr::Bitmap(ScopedBitmap::vault_seqs(
+        Some(Arc::<str>::from("sprot_cl")),
+        seq1,
+    ));
+    let prot_compound_or = FilterExpr::Protein(Box::new(FilterExpr::Or(vec![
+        FilterExpr::parse("gene = 'KIN1'")?,
+        sprot_chim_bm,
+    ])));
+    let prot_or_res = eval_p3d_chain_filter_expr(&fx.p3d, &all_svcs, &prot_compound_or)?;
+    assert!(prot_or_res.contains(fx.c_long_kin));
+    assert!(prot_or_res.contains(fx.c_chim));
+
+    // 6. Multi-vault `clusters_of(...)` K3 semantics & opt == unopt parity
+    let eval_both = |expr: &FilterExpr| -> anyhow::Result<RoaringBitmap> {
+        let opt = eval_p3d_chain_filter_expr(&fx.p3d, &all_svcs, expr)?;
+        let unopt = eval_p3d_chain_filter_expr_unoptimized(&fx.p3d, &all_svcs, expr)?;
+        assert_eq!(opt, unopt, "opt vs unopt drift");
+        Ok(opt)
+    };
+    let cl_p3d_opt = eval_both(&FilterExpr::ClustersOf(Box::new(p3d_expr.clone())))?;
+    assert!(cl_p3d_opt.contains(fx.c_long_kin) && cl_p3d_opt.contains(fx.c_mate));
+
+    let cl_not_p3d_opt = eval_both(&FilterExpr::ClustersOf(Box::new(FilterExpr::Not(
+        Box::new(p3d_expr),
+    ))))?;
+    assert!(cl_not_p3d_opt.contains(fx.c_other));
+
+    let mut all_pfam_seqs = RoaringBitmap::new();
+    all_pfam_seqs.insert_range(0..3);
+    let pfam_all_bm = FilterExpr::Bitmap(ScopedBitmap::vault_seqs(
+        Some(Arc::<str>::from("pfam_cl")),
+        all_pfam_seqs,
+    ));
+    let opt_pfam_not = eval_both(&FilterExpr::ClustersOf(Box::new(FilterExpr::Not(
+        Box::new(pfam_all_bm),
+    ))))?;
+    assert!(!opt_pfam_not.contains(fx.c_other));
+
+    let ecoli_1d = FilterExpr::parse("species = 'ECOLI' AND len = 50")?;
+    let opt_fl_not = eval_both(&FilterExpr::ClustersOf(Box::new(FilterExpr::And(vec![
+        ecoli_1d.clone(),
+        FilterExpr::Not(Box::new(sprot_bm)),
+    ]))))?;
+    assert!(!opt_fl_not.contains(fx.c_other));
+
+    let empty_sprot = FilterExpr::Bitmap(ScopedBitmap::vault_seqs(
+        Some(Arc::<str>::from("sprot_cl")),
+        RoaringBitmap::new(),
+    ));
+    let opt_ef = eval_both(&FilterExpr::ClustersOf(Box::new(FilterExpr::And(vec![
+        ecoli_1d,
+        FilterExpr::Not(Box::new(empty_sprot)),
+    ]))))?;
+    assert!(opt_ef.contains(fx.c_other));
+    Ok(())
+}

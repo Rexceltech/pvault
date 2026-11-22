@@ -22,9 +22,9 @@ pub use ast::{
     MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS, MAX_SORT_WINDOW, MAX_WHERE_LEN,
     MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, NumericPredicate,
     P3dPresenceKind, Polarized, PositiveCompOp, PositiveNumericPredicate, PredEvalRoute,
-    PredicatePolarity, QueryExplainTargetMode, RangeBound, ResidueAtomAnchor, StringMatchPredicate,
-    Structure3dMetric, TaxonCountDto, TerminalWindowPredicate, TerminalWindowPredicateP3dExt,
-    TerminiFlagsDto,
+    PredicatePolarity, QueryExplainTargetMode, RangeBound, ResidueAtomAnchor, ScopedBitmap,
+    StringMatchPredicate, Structure3dMetric, TaxonCountDto, TerminalWindowPredicate,
+    TerminalWindowPredicateP3dExt, TerminiFlagsDto,
 };
 pub use eval::ClusterCountSource;
 pub use explain::{

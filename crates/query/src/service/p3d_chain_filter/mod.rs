@@ -19,7 +19,8 @@ pub use projection::{
     project_service_seq_bitmap_to_chains, resolve_joined_accession_for_chain,
 };
 
-use crate::dsl::{DomainLayerRole, FieldPredicate, FilterExpr, FilterFloatPrecision};
+use crate::dsl::{DomainLayerRole, FieldPredicate, FilterExpr, FilterFloatPrecision, ScopedBitmap};
+use crate::service::catalog::VaultCatalog;
 use crate::service::discovery::federated_filter::{
     RewritePolarity, expr_contains_domain_arch, rewrite_expr_for_unannotated_domain_arch,
     vault_supports_domain_arch,
@@ -207,6 +208,75 @@ fn protein_vault_authority_key<S: VaultStorage>(svc: &VaultService<S>) -> (bool,
     (has_reviewed, has_curated_sp, has_curated_pe)
 }
 
+#[inline]
+pub(super) fn service_matches_vault_name<S: VaultStorage>(
+    svc: &VaultService<S>,
+    target: &str,
+) -> bool {
+    let target_stem = VaultCatalog::<S>::canonical_vault_stem(target);
+    svc.vault_name().is_some_and(|active| {
+        VaultCatalog::<S>::canonical_vault_stem(active).eq_ignore_ascii_case(target_stem)
+    })
+}
+
+pub(super) fn validate_single_scoped_bitmap_for_p3d_chain<S: VaultStorage>(
+    topology: &JoinedVaultTopology<'_, S>,
+    sb: &ScopedBitmap,
+) -> anyhow::Result<()> {
+    match sb {
+        ScopedBitmap::P3dChains { .. } => Ok(()),
+        ScopedBitmap::VaultSeqs {
+            vault: Some(target),
+            ..
+        } => {
+            if topology
+                .relational_services()
+                .iter()
+                .any(|&svc| service_matches_vault_name(svc, target))
+            {
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "Scoped bitmap targets vault '{target}', which is not attached to this FROM structures query"
+                )
+            }
+        }
+        ScopedBitmap::VaultSeqs { vault: None, .. } => match topology.relational_services().len() {
+            1 => Ok(()),
+            0 => anyhow::bail!(
+                "Unscoped VaultSeqs bitmap cannot be evaluated on FROM structures with no attached relational vault (use ScopedBitmap::P3dChains for chain IDs)"
+            ),
+            n => anyhow::bail!(
+                "Ambiguous unscoped VaultSeqs bitmap on FROM structures with {n} attached relational vaults; tag the bitmap with its source vault name"
+            ),
+        },
+    }
+}
+
+pub(super) fn validate_scoped_bitmaps_for_p3d_chain<S: VaultStorage>(
+    topology: &JoinedVaultTopology<'_, S>,
+    expr: &FilterExpr,
+) -> anyhow::Result<()> {
+    match expr {
+        FilterExpr::Bitmap(sb) => validate_single_scoped_bitmap_for_p3d_chain(topology, sb),
+        FilterExpr::ClustersOf(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::Not(inner) => validate_scoped_bitmaps_for_p3d_chain(topology, inner),
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            for c in children {
+                validate_scoped_bitmaps_for_p3d_chain(topology, c)?;
+            }
+            Ok(())
+        }
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Pred(_)
+        | FilterExpr::Abs(_)
+        | FilterExpr::Handle(_) => Ok(()),
+    }
+}
+
 /// Evaluates an un-inverted [`FilterExpr`] over the `.p3d` chain universe $U_{\text{p3d}}$ (`0..num_chains`)
 /// using [`FilterFloatPrecision::Quantized`].
 pub fn eval_p3d_chain_filter_expr<S: VaultStorage>(
@@ -226,6 +296,8 @@ pub fn eval_p3d_chain_filter_expr_with_precision<S: VaultStorage>(
     float_precision: FilterFloatPrecision,
 ) -> anyhow::Result<RoaringBitmap> {
     let topology = JoinedVaultTopology::from_services(services);
+    // Upfront whole-AST `ScopedBitmap` namespace validation before optimization or empty-scope exits (`INV-WAVE2-3`).
+    validate_scoped_bitmaps_for_p3d_chain(&topology, expr)?;
     if expr_contains_domain_arch(expr)
         && !topology
             .relational_services()
@@ -253,6 +325,7 @@ pub(crate) fn eval_p3d_chain_filter_expr_unoptimized<S: VaultStorage>(
     expr: &FilterExpr,
 ) -> anyhow::Result<RoaringBitmap> {
     let topology = JoinedVaultTopology::from_services(services);
+    validate_scoped_bitmaps_for_p3d_chain(&topology, expr)?;
     eval_p3d_chain_filter_expr_inner(p3d, topology, expr, FilterFloatPrecision::Quantized)
 }
 
@@ -621,10 +694,33 @@ fn rewrite_expr_for_unannotated_domain_layer_on_svc<S: VaultStorage>(
             RewritePolarity::Positive => FilterExpr::Empty,
             RewritePolarity::Negated => FilterExpr::All,
         },
-        FilterExpr::Pred(_)
-        | FilterExpr::Abs(_)
-        | FilterExpr::Handle(_)
-        | FilterExpr::Bitmap(_) => match polarity {
+        FilterExpr::Bitmap(sb) => match sb {
+            ScopedBitmap::P3dChains { .. } => match polarity {
+                RewritePolarity::Positive => FilterExpr::Empty,
+                RewritePolarity::Negated => FilterExpr::All,
+            },
+            ScopedBitmap::VaultSeqs {
+                vault: Some(target),
+                seq_ids,
+            } if !service_matches_vault_name(svc, target) => {
+                if seq_ids.is_empty() {
+                    match polarity {
+                        RewritePolarity::Positive => FilterExpr::Empty,
+                        RewritePolarity::Negated => FilterExpr::All,
+                    }
+                } else {
+                    // Unobservable foreign-vault membership on strictly 1D-only (`has_3d = false`)
+                    // rows evaluates as Strong Kleene `K3` Unknown (`Empty` under both polarities,
+                    // preventing false-positive negation leakage, `INV-WAVE2-3`).
+                    FilterExpr::Empty
+                }
+            }
+            ScopedBitmap::VaultSeqs { .. } => match polarity {
+                RewritePolarity::Positive => expr.clone(),
+                RewritePolarity::Negated => FilterExpr::Not(Box::new(expr.clone())),
+            },
+        },
+        FilterExpr::Pred(_) | FilterExpr::Abs(_) | FilterExpr::Handle(_) => match polarity {
             RewritePolarity::Positive => expr.clone(),
             RewritePolarity::Negated => FilterExpr::Not(Box::new(expr.clone())),
         },

@@ -262,6 +262,7 @@ impl<S: VaultStorage> McpServer<S> {
     #[must_use]
     pub fn service(&self) -> VaultService<S> {
         let mut svc = VaultService::new(Arc::clone(&self.reader))
+            .with_vault_name(self.default_vault_name())
             .with_shared_join_cache(Arc::clone(&self.p3d_join_cache))
             .with_domain_vaults(self.domain_vaults.iter().cloned());
         if let Some(ref p3d) = self.p3d_reader {

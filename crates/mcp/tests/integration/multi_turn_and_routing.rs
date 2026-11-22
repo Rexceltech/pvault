@@ -1416,3 +1416,105 @@ fn verify_single_vault_select_vault_and_limit_zero_exports<
 
     Ok(())
 }
+
+#[test]
+fn test_wave2_mcp_default_vault_name_and_structure_vault_handle_resolution() -> anyhow::Result<()> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use std::f32::consts::PI;
+    use std::sync::Arc;
+
+    let seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID CustomDef\n#=GF AC PF92001.1\n\
+         #=GS sp|P99001|CUST_HUMAN DE Custom default protein OS=Homo sapiens OX=9606 PE=1 SV=1\n\
+         sp|P99001|CUST_HUMAN {seq}\n//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("custom_def.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+
+    let p3d_path = tmp.path().join("custom_def.p3d");
+    let res: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+    let ang = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res.len()];
+    let atoms = synthesize_ideal_backbone(&res, &ang);
+    let frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None)?;
+    let s3di = extract_3di_sequence(&atoms);
+    let mut pw = StructureVaultWriter::new();
+    pw.add_chain(P3dChainInput {
+        accession: "AF-P99001-F1".to_owned(),
+        secondary_accession: Some("P99001".to_owned()),
+        description: "Custom default 3D".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: res.clone(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(res.len())?).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 92,
+        col1_worst_quality_q: 88,
+        states_3di: s3di,
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+
+    // 1. Single-vault `with_shared(...).with_structure_vault(...)` preserves default vault_name
+    //    across `McpServer::service()` / `set_default_service` so minted handles resolve cleanly.
+    let mut single_server =
+        McpServer::with_shared(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
+    let single_mint = single_server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE len >= 30" }),
+    )?;
+    let single_h = single_mint["handle_id"]
+        .as_str()
+        .expect("expected minted handle_id")
+        .to_owned();
+    assert_eq!(single_mint["matched_seq_count"].as_u64(), Some(1));
+    let single_reuse = single_server.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM default WHERE @{single_h}") }),
+    )?;
+    assert_eq!(single_reuse["matched_seq_count"].as_u64(), Some(1));
+
+    // 2. Custom `with_default_vault_name("sprot_custom").with_structure_vault(...)` + named vault
+    //    stamps canonical `vault_name` onto both default_service and resolved targets.
+    let mut server = McpServer::with_shared(Arc::clone(&reader))
+        .with_default_vault_name("sprot_custom")
+        .with_structure_vault(Arc::clone(&p3d))
+        .with_named_vault(
+            "sprot_custom",
+            VaultService::new(reader).with_structure_vault(p3d),
+        );
+    let mint = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE len >= 30" }),
+    )?;
+    let handle_id = mint["handle_id"]
+        .as_str()
+        .expect("expected minted handle_id")
+        .to_owned();
+    assert_eq!(mint["vault"].as_str(), Some("sprot_custom"));
+    assert_eq!(mint["matched_seq_count"].as_u64(), Some(1));
+
+    let reuse_def = server.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM default WHERE @{handle_id}") }),
+    )?;
+    assert_eq!(reuse_def["matched_seq_count"].as_u64(), Some(1));
+
+    let reuse_named = server.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM sprot_custom WHERE @{handle_id}") }),
+    )?;
+    assert_eq!(reuse_named["matched_seq_count"].as_u64(), Some(1));
+    Ok(())
+}

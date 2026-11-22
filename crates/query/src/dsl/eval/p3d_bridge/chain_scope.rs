@@ -8,9 +8,7 @@
 use std::sync::Arc;
 
 use pvault_3d::{ConstellationSpec, MAX_3D_CONSTELLATION_CANDIDATES};
-use pvault_core::types::{
-    P3dChainId, PolymerGapRun, Residue, SeqId, StructureSource, VaultEntityKind,
-};
+use pvault_core::types::{P3dChainId, Residue, SeqId, StructureSource, VaultEntityKind};
 use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
 use pvault_storage::metadata::MonotonicRunBitmap;
 use pvault_storage::p3d::{AccessionDomainQuery, LocalP3dMmapStorage, StructureVaultReader};
@@ -25,6 +23,11 @@ use crate::dsl::eval::context::{DslEval, DslVaultEnv};
 use crate::p3d_join::{P3dJoinEntry, P3dJoinIndex};
 
 use super::bitset::{ChainPassBitset, P3dPredicateSplit};
+use super::constellation_window::{
+    BatchChainJoinWindows, ChainConstellationScratch, ChainConstellationTarget,
+    FullChainAtomWindow, ProteinJoinAtomWindow, constellation_has_any_anchored_node,
+    eval_constellation_in_chain_space,
+};
 use super::join_eval::project_chain_bitset_to_seqs;
 use super::{P3dBaseGuarantee, P3dCandidateScope};
 
@@ -38,6 +41,10 @@ struct CoindexedP3dEnv<'a> {
 impl DslVaultEnv<LocalMmapStorage> for CoindexedP3dEnv<'_> {
     fn reader(&self) -> &Arc<VaultReader<LocalMmapStorage>> {
         self.p3d.companion_p1d()
+    }
+
+    fn vault_name(&self) -> Option<&str> {
+        None
     }
 
     fn structure_vault(&self) -> Option<&Arc<StructureVaultReader<LocalP3dMmapStorage>>> {
@@ -111,23 +118,20 @@ impl DslVaultEnv<LocalMmapStorage> for CoindexedP3dEnv<'_> {
         let win_ctx = ConstellationWindowCtx {
             parent_reader_kind: VaultEntityKind::FullLengthProtein,
             join_idx: None,
-            has_explicit_domain: &|_| false,
+            universe_mask: None,
+            exempt_entries: None,
+            explicit_domain_s0: &|_| None,
         };
         eval_chain_constellation_batch(self.p3d, &win_ctx, preds, scope)
     }
 }
 
-#[derive(Copy, Clone, Debug)]
-struct ChainScopeConstellationWindow {
-    atom_start_0based: u16,
-    atom_len: u16,
-    canonical_origin_0based: u16,
-}
-
 struct ConstellationWindowCtx<'a> {
     parent_reader_kind: VaultEntityKind,
     join_idx: Option<&'a P3dJoinIndex>,
-    has_explicit_domain: &'a (dyn Fn(SeqId) -> bool + Sync),
+    universe_mask: Option<&'a RoaringBitmap>,
+    exempt_entries: Option<&'a [P3dJoinEntry]>,
+    explicit_domain_s0: &'a (dyn Fn(SeqId) -> Option<u16> + Sync),
 }
 
 struct ChainScopeCtx<'a> {
@@ -156,13 +160,13 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         }
 
         let reader = self.reader();
-        let has_explicit_domain = |sid: SeqId| {
+        let explicit_domain_s0 = |sid: SeqId| {
             reader
                 .metadata()
                 .get_accession(sid)
                 .ok()
                 .and_then(|acc| AccessionDomainQuery::parse(&acc).domain_range_1based)
-                .is_some()
+                .map(|(s1, _)| s1.get() - 1)
         };
 
         if self.is_coindexed_p3d() {
@@ -182,7 +186,9 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 win_ctx: ConstellationWindowCtx {
                     parent_reader_kind: reader.entity_kind(),
                     join_idx: None,
-                    has_explicit_domain: &has_explicit_domain,
+                    universe_mask: None,
+                    exempt_entries: None,
+                    explicit_domain_s0: &explicit_domain_s0,
                 },
             };
             return eval_chain_space_expr(&ctx, inner, &scope);
@@ -208,7 +214,9 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 win_ctx: ConstellationWindowCtx {
                     parent_reader_kind: reader.entity_kind(),
                     join_idx: Some(join_idx),
-                    has_explicit_domain: &has_explicit_domain,
+                    universe_mask: self.universe_mask(),
+                    exempt_entries: None,
+                    explicit_domain_s0: &explicit_domain_s0,
                 },
             };
             let matched_chains = eval_chain_space_expr(&ctx, inner, &chain_scope)?;
@@ -219,7 +227,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             return Ok(project_chain_bitset_to_seqs(join_idx, &cand_scope, &bs));
         }
 
-        self.eval_chain_scope_exempt(p3d, inner, candidates, num_chains, &has_explicit_domain)
+        self.eval_chain_scope_exempt(p3d, inner, candidates, num_chains, &explicit_domain_s0)
     }
 
     fn eval_chain_scope_exempt(
@@ -228,7 +236,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         inner: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
         num_chains: u32,
-        has_explicit_domain: &(dyn Fn(SeqId) -> bool + Sync),
+        explicit_domain_s0: &(dyn Fn(SeqId) -> Option<u16> + Sync),
     ) -> anyhow::Result<RoaringBitmap> {
         let owned_universe;
         let base = if let Some(b) = candidates {
@@ -243,6 +251,8 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let mut seq_spans: Vec<(u32, usize, usize)> = Vec::new();
         let mut flat_cids: Vec<P3dChainId> = Vec::new();
         let mut chain_scope = RoaringBitmap::new();
+        let needs_anchored = expr_contains_anchored_constellation(inner);
+        let mut exempt_entries: Vec<P3dJoinEntry> = Vec::new();
         for raw_id in base {
             let Some(sid) = SeqId::new(raw_id) else {
                 continue;
@@ -256,10 +266,13 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             );
             if !run_entries.is_empty() {
                 let start = flat_cids.len();
-                for e in &run_entries {
+                for &e in &run_entries {
                     if e.chain_id.get() < num_chains {
                         chain_scope.insert(e.chain_id.get());
                         flat_cids.push(e.chain_id);
+                        if needs_anchored {
+                            exempt_entries.push(e);
+                        }
                     }
                 }
                 let end = flat_cids.len();
@@ -271,6 +284,32 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         if chain_scope.is_empty() {
             return Ok(RoaringBitmap::new());
         }
+        // Preserve Boolean Subset Monotonicity (`eval(A AND chain(triad = T_B)) == eval(A) ∩ eval(chain(triad = T_B))`)
+        // on chimeric chains in exempt vaults: when `candidates` narrowed `base`, collect all
+        // remaining vault sequences joined to `chain_scope` so anchored triads see every partner span.
+        if needs_anchored && candidates.is_some() {
+            let full_u = self.full_universe_bitmap();
+            for raw_id in &full_u {
+                if base.contains(raw_id) {
+                    continue;
+                }
+                let Some(sid) = SeqId::new(raw_id) else {
+                    continue;
+                };
+                self.certify_exempt_p3d_entries_for_seq(
+                    p3d,
+                    sid,
+                    &mut run_entries,
+                    &mut scratch_seq,
+                    &mut scratch_chain,
+                );
+                for &e in &run_entries {
+                    if chain_scope.contains(e.chain_id.get()) {
+                        exempt_entries.push(e);
+                    }
+                }
+            }
+        }
         let coindexed_env = CoindexedP3dEnv { p3d };
         let ctx = ChainScopeCtx {
             p3d,
@@ -278,7 +317,9 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             win_ctx: ConstellationWindowCtx {
                 parent_reader_kind: self.reader().entity_kind(),
                 join_idx: None,
-                has_explicit_domain,
+                universe_mask: self.universe_mask(),
+                exempt_entries: needs_anchored.then_some(exempt_entries.as_slice()),
+                explicit_domain_s0,
             },
         };
         let matched_chains = eval_chain_space_expr(&ctx, inner, &chain_scope)?;
@@ -342,6 +383,27 @@ fn expr_contains_constellation(expr: &FilterExpr) -> bool {
         | FilterExpr::Not(inner) => expr_contains_constellation(inner),
         FilterExpr::And(children) | FilterExpr::Or(children) => {
             children.iter().any(expr_contains_constellation)
+        }
+    }
+}
+
+fn expr_contains_anchored_constellation(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Pred(FieldPredicate::StructureConstellation { spec, .. }) => {
+            constellation_has_any_anchored_node(spec)
+        }
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Abs(_)
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_)
+        | FilterExpr::Pred(_) => false,
+        FilterExpr::ClustersOf(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::Not(inner) => expr_contains_anchored_constellation(inner),
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            children.iter().any(expr_contains_anchored_constellation)
         }
     }
 }
@@ -581,84 +643,61 @@ fn eval_chain_accession_pred(
     }
 }
 
-fn resolve_constellation_window(
+fn collect_batch_join_windows(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     win_ctx: &ConstellationWindowCtx<'_>,
-    cid: P3dChainId,
-    full_len: u16,
-    raw_span_start: u16,
-    is_experimental: bool,
-) -> ChainScopeConstellationWindow {
-    if win_ctx.parent_reader_kind == VaultEntityKind::FullLengthProtein
-        && let Some(join_idx) = win_ctx.join_idx
-        && let Some(e) = join_idx.primary_entry_for_chain(cid)
-        && e.chain_atom_len > 0
-        && usize::from(e.chain_start_0based).saturating_add(usize::from(e.chain_atom_len))
-            <= usize::from(full_len)
-        && let Some(primary_sid) = SeqId::new(e.pvault_seq_id)
-        && !(win_ctx.has_explicit_domain)(primary_sid)
-    {
-        let canonical_origin_0based = if is_experimental || e.seq_start_0based > 0 {
-            e.seq_start_0based
-        } else if e.chain_start_0based == 0 && e.chain_atom_len == full_len {
-            raw_span_start
-        } else {
-            e.seq_start_0based
+    scope: &RoaringBitmap,
+) -> BatchChainJoinWindows {
+    let mut batch = BatchChainJoinWindows::new();
+    let entries_owned;
+    let entries: &[P3dJoinEntry] = if let Some(join_idx) = win_ctx.join_idx {
+        entries_owned = join_idx.collect_entries_for_chains(scope, win_ctx.universe_mask);
+        &entries_owned
+    } else if let Some(exempt) = win_ctx.exempt_entries {
+        exempt
+    } else {
+        return batch;
+    };
+    let view = p3d.index_view();
+    let soa_3d = view.soa_3d();
+    let is_domain_vault = win_ctx.parent_reader_kind == VaultEntityKind::DomainSlice;
+    for &entry in entries {
+        if !scope.contains(entry.chain_id.get()) {
+            continue;
+        }
+        let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
+            continue;
         };
-        if pvault_core::types::CanonicalSpan0::from_raw(canonical_origin_0based, e.chain_atom_len)
-            .is_some()
+        let c_idx = entry.chain_id.get() as usize;
+        let is_experimental = soa_3d
+            .source(c_idx)
+            .is_some_and(StructureSource::is_experimental);
+        let explicit_dom = SeqId::new(entry.pvault_seq_id).and_then(win_ctx.explicit_domain_s0);
+        let dom_s0 = if is_domain_vault {
+            Some(explicit_dom.unwrap_or(0))
+        } else {
+            explicit_dom
+        };
+        let full_win = FullChainAtomWindow {
+            full_len: chain_entry.span_len,
+            raw_span_start: chain_entry.span_start,
+        };
+        if let Some(win) =
+            ProteinJoinAtomWindow::from_join_entry(entry, full_win, is_experimental, dom_s0)
         {
-            return ChainScopeConstellationWindow {
-                atom_start_0based: e.chain_start_0based,
-                atom_len: e.chain_atom_len,
-                canonical_origin_0based,
-            };
+            batch.push(entry.chain_id, win);
         }
     }
-    ChainScopeConstellationWindow {
-        atom_start_0based: 0,
-        atom_len: full_len,
-        canonical_origin_0based: raw_span_start,
-    }
-}
-
-fn slice_gap_runs<'a>(
-    chain_gaps: &'a [PolymerGapRun],
-    full_len: u16,
-    start_0based: u16,
-    eff_len: u16,
-    scratch: &'a mut Vec<PolymerGapRun>,
-) -> &'a [PolymerGapRun] {
-    if chain_gaps.is_empty() {
-        return &[];
-    }
-    let s0 = usize::from(start_0based);
-    if s0 == 0 && eff_len == full_len {
-        return chain_gaps;
-    }
-    scratch.clear();
-    let end = s0.saturating_add(usize::from(eff_len));
-    for g in chain_gaps {
-        let a = usize::from(g.atom_idx);
-        if a > s0
-            && a < end
-            && let Ok(rel) = u16::try_from(a - s0)
-        {
-            scratch.push(PolymerGapRun {
-                atom_idx: rel,
-                missing_residues: g.missing_residues,
-            });
-        }
-    }
-    scratch.as_slice()
+    batch.sort_and_dedup();
+    batch
 }
 
 fn eval_single_chain_constellations(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    win_ctx: &ConstellationWindowCtx<'_>,
+    batch_windows: &BatchChainJoinWindows,
     cid: P3dChainId,
     preds: &[(&ConstellationSpec, PredicatePolarity)],
-    scratch_res: &mut Vec<Residue>,
-    slice_gaps: &mut Vec<PolymerGapRun>,
+    scratch: &mut ChainConstellationScratch,
 ) -> anyhow::Result<bool> {
     let fallback_false = || preds.iter().all(|&(_, pol)| pol.apply(false));
     let view = p3d.index_view();
@@ -668,66 +707,26 @@ fn eval_single_chain_constellations(
     if chain_entry.span_len == 0 {
         return Ok(fallback_false());
     }
-    let soa_3d = view.soa_3d();
-    let c_idx = cid.get() as usize;
-    let chain_gaps = soa_3d.chain_gap_runs(c_idx);
-    let is_experimental = soa_3d
-        .source(c_idx)
-        .is_some_and(StructureSource::is_experimental);
-    let win = resolve_constellation_window(
-        win_ctx,
+    let target = ChainConstellationTarget {
         cid,
-        chain_entry.span_len,
-        chain_entry.span_start,
-        is_experimental,
-    );
-    if !p3d.unpack_chain_residues_window(cid, win.atom_start_0based, win.atom_len, scratch_res)? {
-        return Ok(fallback_false());
-    }
-    let eff_gaps = slice_gap_runs(
-        chain_gaps,
-        chain_entry.span_len,
-        win.atom_start_0based,
-        win.atom_len,
-        slice_gaps,
-    );
-
-    let mut needs_stage2 = false;
-    for &(spec, polarity) in preds {
-        let s1 = spec.matches_stage1_residues_with_gaps(
-            scratch_res,
-            win.canonical_origin_0based,
-            eff_gaps,
-        );
-        match (s1, polarity) {
-            (false, PredicatePolarity::Positive) => return Ok(false),
-            (false, PredicatePolarity::Negated) => {}
-            (true, _) => needs_stage2 = true,
-        }
-    }
-    if !needs_stage2 {
-        return Ok(true);
-    }
-
-    let Ok((state0, _, _)) = p3d.load_state0_frame(cid) else {
-        return Ok(fallback_false());
+        full_win: FullChainAtomWindow {
+            full_len: chain_entry.span_len,
+            raw_span_start: chain_entry.span_start,
+        },
+        chain_gaps: view.soa_3d().chain_gap_runs(cid.get() as usize),
     };
-    let s0 = usize::from(win.atom_start_0based);
+    let joined_windows = batch_windows.windows_for_chain(cid);
+    let mut state0_cache = None;
     for &(spec, polarity) in preds {
-        let s1 = spec.matches_stage1_residues_with_gaps(
-            scratch_res,
-            win.canonical_origin_0based,
-            eff_gaps,
-        );
-        if !s1 {
-            if !polarity.apply(false) {
-                return Ok(false);
-            }
-            continue;
-        }
-        let s2 =
-            spec.matches_stage2_frame(scratch_res, &state0, s0, win.canonical_origin_0based)?;
-        if !polarity.apply(s2) {
+        let matched = eval_constellation_in_chain_space(
+            p3d,
+            target,
+            joined_windows,
+            spec,
+            scratch,
+            &mut state0_cache,
+        )?;
+        if !polarity.apply(matched) {
             return Ok(false);
         }
     }
@@ -749,21 +748,21 @@ fn eval_chain_constellation_batch(
             "3D constellation filter inside chain(...) requires at most {MAX_3D_CONSTELLATION_CANDIDATES} candidate chains (got {cand_count}); narrow the chain(...) scope first with source, resolution, plddt, cofactor, or an outer protein pre-filter"
         );
     }
+    let has_anchored = preds
+        .iter()
+        .any(|&(spec, _)| constellation_has_any_anchored_node(spec));
+    let batch_windows = if has_anchored {
+        collect_batch_join_windows(p3d, win_ctx, scope)
+    } else {
+        BatchChainJoinWindows::new()
+    };
     let raw_ids: Vec<u32> = scope.iter().collect();
     let eval_chunk = |chunk: &[u32]| -> anyhow::Result<Vec<u32>> {
-        let mut scratch_res = Vec::new();
-        let mut slice_gaps = Vec::new();
+        let mut scratch = ChainConstellationScratch::default();
         let mut local = Vec::new();
         for &raw_id in chunk {
             if let Some(cid) = P3dChainId::new(raw_id)
-                && eval_single_chain_constellations(
-                    p3d,
-                    win_ctx,
-                    cid,
-                    preds,
-                    &mut scratch_res,
-                    &mut slice_gaps,
-                )?
+                && eval_single_chain_constellations(p3d, &batch_windows, cid, preds, &mut scratch)?
             {
                 local.push(raw_id);
             }

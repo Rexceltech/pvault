@@ -56,7 +56,7 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     excl_bm.insert(0);
     excl_bm.insert(3);
     let rep_not = service.filter_metadata_with_summary(&MetadataFilterSpec::new(
-        FilterExpr::Bitmap(excl_bm).negated(),
+        FilterExpr::Bitmap(crate::dsl::ScopedBitmap::vault_seqs(None, excl_bm)).negated(),
     ))?;
     assert_eq!(rep_not.bitmap.iter().collect::<Vec<_>>(), vec![1, 2, 4]);
     assert_eq!(rep_not.summary.matched_seq_count, 3);
@@ -65,10 +65,14 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     let mut union_with_oob = RoaringBitmap::new();
     union_with_oob.insert(0);
     union_with_oob.insert(999);
-    let expr_cluster_not_plus_union =
-        FilterExpr::ClustersOf(Box::new(FilterExpr::Bitmap(seed_a2.clone())))
-            .negated()
-            .or(FilterExpr::Bitmap(union_with_oob.clone()));
+    let expr_cluster_not_plus_union = FilterExpr::ClustersOf(Box::new(FilterExpr::Bitmap(
+        crate::dsl::ScopedBitmap::vault_seqs(None, seed_a2.clone()),
+    )))
+    .negated()
+    .or(FilterExpr::Bitmap(crate::dsl::ScopedBitmap::vault_seqs(
+        None,
+        union_with_oob.clone(),
+    )));
     let rep_cluster_not_plus_union = service
         .filter_metadata_with_summary(&MetadataFilterSpec::new(expr_cluster_not_plus_union))?;
     // Cluster 0 (0, 1, 2) excluded leaving (3, 4), then unioned with (0, 999) clamped to 0..5 -> (0, 3, 4)
@@ -80,7 +84,7 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
 
     // 4. Pure bitmap clamped to `0..num_seqs`
     let rep_pure_union = service.filter_metadata_with_summary(&MetadataFilterSpec::new(
-        FilterExpr::Bitmap(union_with_oob),
+        FilterExpr::Bitmap(crate::dsl::ScopedBitmap::vault_seqs(None, union_with_oob)),
     ))?;
     assert_eq!(rep_pure_union.bitmap.iter().collect::<Vec<_>>(), vec![0]);
 
@@ -90,7 +94,7 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     let parsed_where =
         FilterExpr::parse("NOT clusters_of(@h_seed)")?.resolve_handles(&mut |h| {
             assert_eq!(h, "h_seed");
-            Ok(seed_a2.clone())
+            Ok(crate::dsl::ScopedBitmap::vault_seqs(None, seed_a2.clone()))
         })?;
     let prosite_pruned = service.search_prosite_with_bitmap(
         "A-C-D-E",

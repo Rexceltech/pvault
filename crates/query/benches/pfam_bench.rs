@@ -209,10 +209,15 @@ fn seed_rm42_fixture() -> &'static PfamSeedRm42Fixture {
         }
         let bool_expr = FilterExpr::Or(vec![
             FilterExpr::And(vec![
-                FilterExpr::Bitmap(base_bm.clone()),
-                FilterExpr::Not(Box::new(FilterExpr::Bitmap(excl_bm))),
+                FilterExpr::Bitmap(pvault_query::dsl::ScopedBitmap::vault_seqs(
+                    None,
+                    base_bm.clone(),
+                )),
+                FilterExpr::Not(Box::new(FilterExpr::Bitmap(
+                    pvault_query::dsl::ScopedBitmap::vault_seqs(None, excl_bm),
+                ))),
             ]),
-            FilterExpr::Bitmap(union_bm),
+            FilterExpr::Bitmap(pvault_query::dsl::ScopedBitmap::vault_seqs(None, union_bm)),
         ]);
         let bool_spec =
             MetadataFilterSpec::new(bool_expr).with_page(FilterPageRequest::summary_only());

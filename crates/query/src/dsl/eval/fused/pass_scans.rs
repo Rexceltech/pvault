@@ -29,7 +29,8 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let num_seqs = self.reader().metadata().num_seqs();
         for expr in &plan.tier0_exprs {
             if let Some(cur) = running.as_mut() {
-                if let crate::dsl::ast::FilterExpr::Bitmap(bm) = expr {
+                if let crate::dsl::ast::FilterExpr::Bitmap(sb) = expr {
+                    let bm = self.resolve_vault_scoped_bitmap(sb)?;
                     *cur &= bm;
                     Self::clamp_bitmap_to_vault(cur, num_seqs);
                     if cur.is_empty() {
@@ -37,8 +38,9 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     }
                     continue;
                 } else if let crate::dsl::ast::FilterExpr::Not(inner) = expr
-                    && let crate::dsl::ast::FilterExpr::Bitmap(ex_bm) = inner.as_ref()
+                    && let crate::dsl::ast::FilterExpr::Bitmap(ex_sb) = inner.as_ref()
                 {
+                    let ex_bm = self.resolve_vault_scoped_bitmap(ex_sb)?;
                     *cur -= ex_bm;
                     Self::clamp_bitmap_to_vault(cur, num_seqs);
                     if cur.is_empty() {

@@ -592,6 +592,78 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         Ok(self.evaluate_filter_expr_with_cluster_count(expr)?.0)
     }
 
+    /// Validates that every [`FilterExpr::Bitmap`] node in `expr` belongs to this `.pvault`
+    /// service's `SeqId` namespace (`INV-WAVE2-3`), rejecting `.p3d` `P3dChains` bitmaps and
+    /// cross-vault `VaultSeqs` bitmaps upfront before optimization or early exits.
+    pub(crate) fn validate_scoped_bitmaps(self, expr: &FilterExpr) -> anyhow::Result<()> {
+        match expr {
+            FilterExpr::Bitmap(sb) => {
+                let _ = self.resolve_vault_scoped_bitmap(sb)?;
+                Ok(())
+            }
+            FilterExpr::ClustersOf(inner)
+            | FilterExpr::Chain(inner)
+            | FilterExpr::Protein(inner)
+            | FilterExpr::Not(inner) => self.validate_scoped_bitmaps(inner),
+            FilterExpr::And(children) | FilterExpr::Or(children) => {
+                for c in children {
+                    self.validate_scoped_bitmaps(c)?;
+                }
+                Ok(())
+            }
+            FilterExpr::All
+            | FilterExpr::Empty
+            | FilterExpr::Pred(_)
+            | FilterExpr::Abs(_)
+            | FilterExpr::Handle(_) => Ok(()),
+        }
+    }
+
+    /// Validates `sb` against this `.pvault` evaluator's namespace and borrows its `SeqId` bitmap.
+    pub(crate) fn resolve_vault_scoped_bitmap(
+        self,
+        sb: &super::ast::ScopedBitmap,
+    ) -> anyhow::Result<&RoaringBitmap> {
+        match sb {
+            super::ast::ScopedBitmap::P3dChains { .. } => {
+                anyhow::bail!(
+                    "Cannot evaluate a .p3d P3dChains bitmap inside a .pvault sequence query"
+                )
+            }
+            super::ast::ScopedBitmap::VaultSeqs {
+                vault: Some(target),
+                seq_ids,
+            } => {
+                let target_stem = target
+                    .trim()
+                    .strip_suffix(".pvault")
+                    .unwrap_or(target.trim());
+                match self.vault_name() {
+                    Some(active) => {
+                        let active_stem = active
+                            .trim()
+                            .strip_suffix(".pvault")
+                            .unwrap_or(active.trim());
+                        if active_stem.eq_ignore_ascii_case(target_stem) {
+                            Ok(seq_ids.as_ref())
+                        } else {
+                            anyhow::bail!(
+                                "Scoped bitmap for vault '{target}' cannot be evaluated against vault '{active}'"
+                            )
+                        }
+                    }
+                    None => anyhow::bail!(
+                        "Scoped bitmap for vault '{target}' cannot be evaluated against an unnamed VaultService"
+                    ),
+                }
+            }
+            super::ast::ScopedBitmap::VaultSeqs {
+                vault: None,
+                seq_ids,
+            } => Ok(seq_ids.as_ref()),
+        }
+    }
+
     /// Test-only unoptimized evaluator bypassing [`optimize_filter_expr_with_curated_sp`] so
     /// metamorphic property tests directly verify `eval(unoptimized) == eval(optimized)`.
     #[cfg(test)]
@@ -599,6 +671,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         self,
         expr: &FilterExpr,
     ) -> anyhow::Result<RoaringBitmap> {
+        self.validate_scoped_bitmaps(expr)?;
         let _budget_scope = pvault_storage::config::QueryBudgetScope::enter();
         let base_cands = self.universe_mask();
         Ok(self.eval_top_expr_with_cluster_count(expr, base_cands)?.0)
@@ -608,6 +681,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         self,
         expr: &FilterExpr,
     ) -> anyhow::Result<(RoaringBitmap, ClusterCountSource)> {
+        self.validate_scoped_bitmaps(expr)?;
         let _budget_scope = pvault_storage::config::QueryBudgetScope::enter();
         let base_cands = self.universe_mask();
         if !expr_needs_ast_optimizer(expr) {
@@ -707,6 +781,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         expr: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
+        self.validate_scoped_bitmaps(expr)?;
         if let Some(c) = candidates
             && c.is_empty()
         {
@@ -722,7 +797,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             FilterExpr::Handle(h) => anyhow::bail!(
                 "Unresolved MCP handle '@{h}': handle references require a stateful MCP session"
             ),
-            FilterExpr::Bitmap(bm) => {
+            FilterExpr::Bitmap(sb) => {
+                let bm = self.resolve_vault_scoped_bitmap(sb)?;
                 if let Some(c) = candidates {
                     let mut out = c & bm;
                     Self::clamp_bitmap_to_vault(&mut out, num_seqs);
@@ -740,7 +816,8 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             FilterExpr::Chain(inner) => self.eval_chain_scope_expr(inner, candidates),
             FilterExpr::Protein(inner) => self.eval_expr_with_candidates(inner, candidates),
             FilterExpr::Not(inner) => {
-                if let FilterExpr::Bitmap(ex_bm) = inner.as_ref() {
+                if let FilterExpr::Bitmap(ex_sb) = inner.as_ref() {
+                    let ex_bm = self.resolve_vault_scoped_bitmap(ex_sb)?;
                     let mut out = match candidates {
                         Some(c) => c - ex_bm,
                         None => self.full_universe_bitmap() - ex_bm,
@@ -1048,6 +1125,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<sort::RankedMultiKeySeqId>> {
         let eval = self.with_float_precision(page.float_precision);
+        eval.validate_scoped_bitmaps(expr)?;
         let sort_chain = page.effective_sort_chain();
         validate_sort_chain_window(page, sort_chain)?;
         if sort_chain.len() <= 1 {
@@ -1107,6 +1185,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         page: FilterPageRequest,
     ) -> anyhow::Result<O::Output> {
         let eval = self.with_float_precision(page.float_precision);
+        eval.validate_scoped_bitmaps(expr)?;
         let sort_chain = page.effective_sort_chain();
         let window = validate_sort_chain_window(page, sort_chain)?;
         let opt = optimize_filter_expr_with_config(
@@ -1157,11 +1236,12 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         expr: &FilterExpr,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        let eval = self.with_float_precision(page.float_precision);
+        eval.validate_scoped_bitmaps(expr)?;
         validate_sort_chain_window(page, page.effective_sort_chain())?;
         if page.limit == 0 {
             return Ok(Vec::new());
         }
-        let eval = self.with_float_precision(page.float_precision);
         let raw_ids = eval.select_sorted_page_raw_ids_for_expr(expr, eval.universe_mask(), page)?;
         Ok(eval.materialize_filter_page_for_raw_ids(&raw_ids, page))
     }

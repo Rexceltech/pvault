@@ -7,20 +7,26 @@
 use super::projection::{
     project_chain_scope_to_service_seqs, project_service_seq_bitmap_to_chains,
 };
-use super::{P3dChainEvalCtx, ProteinClusterClosure, child_eval_order_key, protein_scope};
+use super::{
+    P3dChainEvalCtx, ProteinClusterClosure, child_eval_order_key, protein_scope,
+    service_matches_vault_name,
+};
 use crate::dsl::eval::p3d_bridge::P3dPredicateSplit;
+use crate::dsl::eval::p3d_bridge::constellation_window::{
+    BatchChainJoinWindows, ChainConstellationScratch, ChainConstellationTarget,
+    FullChainAtomWindow, ProteinJoinAtomWindow, constellation_has_any_anchored_node,
+    eval_constellation_in_chain_space,
+};
 use crate::dsl::{
     ArchPattern, BoolPredicate, ChainAttrResolution, ConstellationSpec, FieldPredicate, FilterExpr,
-    MAX_3D_CONSTELLATION_CANDIDATES, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    MAX_3D_CONSTELLATION_CANDIDATES, NumericPredicate, PredicatePolarity, ScopedBitmap,
+    StringMatchPredicate,
 };
 use crate::service::discovery::federated_filter::vault_supports_domain_arch;
-use crate::service::structure3d::{
-    CanonicalChainWindow, RawChainWindowInput, slice_chain_gap_runs,
-};
 use crate::service::{ConformationFilter, VaultService};
 use pvault_core::predicates::DiscreteBounds;
 use pvault_core::types::{
-    P3dChainId, PolymerGapRun, ProteinExistence, ProteinExistenceLevel, Residue, SeqId,
+    P3dChainId, ProteinExistence, ProteinExistenceLevel, SeqId, VaultEntityKind,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::metadata::{MonotonicRunBitmap, RoaringKeyRange};
@@ -40,19 +46,7 @@ pub(super) fn eval_chain_expr<S: VaultStorage>(
         FilterExpr::Handle(h) => {
             anyhow::bail!("Unresolved handle '@{h}' in .p3d structural filter expression")
         }
-        FilterExpr::Bitmap(bm) => {
-            if scope.is_empty() || bm.is_empty() {
-                return Ok(RoaringBitmap::new());
-            }
-            if ctx.topology.relational_services().is_empty() {
-                return Ok((bm & &ctx.u_p3d) & scope);
-            }
-            let mut projected = RoaringBitmap::new();
-            for &svc in ctx.topology.relational_services() {
-                projected |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, bm);
-            }
-            Ok(&projected & scope)
-        }
+        FilterExpr::Bitmap(sb) => eval_scoped_bitmap_in_chain_space(ctx, sb, scope),
         FilterExpr::ClustersOf(inner) => eval_clusters_of_in_chain_space(ctx, inner, scope),
         FilterExpr::Chain(inner) => eval_chain_expr(ctx, inner, scope),
         FilterExpr::Protein(inner) => {
@@ -89,6 +83,42 @@ pub(super) fn eval_chain_expr<S: VaultStorage>(
                 crate::dsl::OptimizerUniverseScope::P3dChain,
             );
             eval_chain_expr(ctx, &lowered, scope)
+        }
+    }
+}
+
+fn eval_scoped_bitmap_in_chain_space<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    sb: &ScopedBitmap,
+    scope: &RoaringBitmap,
+) -> anyhow::Result<RoaringBitmap> {
+    super::validate_single_scoped_bitmap_for_p3d_chain(&ctx.topology, sb)?;
+    if scope.is_empty() || sb.is_empty() {
+        return Ok(RoaringBitmap::new());
+    }
+    match sb {
+        ScopedBitmap::P3dChains { chain_ids } => Ok((chain_ids.as_ref() & &ctx.u_p3d) & scope),
+        ScopedBitmap::VaultSeqs {
+            vault: Some(target),
+            seq_ids,
+        } => {
+            let mut projected = RoaringBitmap::new();
+            for &svc in ctx.topology.relational_services() {
+                if service_matches_vault_name(svc, target) {
+                    projected |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, seq_ids);
+                }
+            }
+            Ok(&projected & scope)
+        }
+        ScopedBitmap::VaultSeqs {
+            vault: None,
+            seq_ids,
+        } => {
+            let Some(&svc) = ctx.topology.relational_services().first() else {
+                return Ok(RoaringBitmap::new());
+            };
+            let projected = project_service_seq_bitmap_to_chains(svc, ctx.p3d, seq_ids);
+            Ok(&projected & scope)
         }
     }
 }
@@ -695,37 +725,88 @@ fn eval_clade_dual_source<S: VaultStorage>(
     Ok(apply_chain_polarity(scope, pos_chains, is_negated))
 }
 
-fn resolve_canonical_window_for_chain<S: VaultStorage>(
+fn collect_batch_join_windows_for_p3d_chains<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
-    input: RawChainWindowInput<'_>,
-) -> CanonicalChainWindow {
+    scope: &RoaringBitmap,
+) -> BatchChainJoinWindows {
+    let mut batch = BatchChainJoinWindows::new();
+    let view = ctx.p3d.index_view();
+    let soa_3d = view.soa_3d();
     for &svc in ctx
         .topology
         .protein_services()
         .iter()
         .chain(ctx.topology.domain_services().iter())
     {
-        let Some(join_idx) = svc.p3d_join_bitmaps() else {
-            continue;
+        let is_domain_vault = svc.reader().entity_kind() == VaultEntityKind::DomainSlice;
+        let entries = if svc.requires_p3d_join_sidecar() {
+            let Some(join_idx) = svc.p3d_join_bitmaps() else {
+                continue;
+            };
+            join_idx.collect_entries_for_chains(scope, svc.universe_mask())
+        } else {
+            let base = svc.full_universe_bitmap();
+            let mut exempt = Vec::new();
+            let mut run_entries = Vec::new();
+            let mut scratch_seq = Vec::new();
+            let mut scratch_chain = Vec::new();
+            for raw_sid in &base {
+                let Some(sid) = SeqId::new(raw_sid) else {
+                    continue;
+                };
+                svc.certify_exempt_p3d_entries_for_seq(
+                    ctx.p3d,
+                    sid,
+                    &mut run_entries,
+                    &mut scratch_seq,
+                    &mut scratch_chain,
+                );
+                for &e in &run_entries {
+                    if scope.contains(e.chain_id.get()) {
+                        exempt.push(e);
+                    }
+                }
+            }
+            exempt
         };
-        if let Some(win) = svc.resolve_canonical_p3d_chain_window(join_idx, input) {
-            return win;
+        for entry in entries {
+            let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
+                continue;
+            };
+            let c_idx = entry.chain_id.get() as usize;
+            let is_experimental = soa_3d
+                .source(c_idx)
+                .is_some_and(pvault_core::types::StructureSource::is_experimental);
+            let explicit_dom = SeqId::new(entry.pvault_seq_id)
+                .and_then(|sid| svc.explicit_canonical_domain_for_seq(sid))
+                .map(|(s1, _)| s1.get() - 1);
+            let dom_s0 = if is_domain_vault {
+                Some(explicit_dom.unwrap_or(0))
+            } else {
+                explicit_dom
+            };
+            let full_win = FullChainAtomWindow {
+                full_len: chain_entry.span_len,
+                raw_span_start: chain_entry.span_start,
+            };
+            if let Some(win) =
+                ProteinJoinAtomWindow::from_join_entry(entry, full_win, is_experimental, dom_s0)
+            {
+                batch.push(entry.chain_id, win);
+            }
         }
     }
-    CanonicalChainWindow {
-        atom_start_0based: 0,
-        atom_len: input.full_len,
-        canonical_origin_0based: input.raw_span_start,
-    }
+    batch.sort_and_dedup();
+    batch
 }
 
 fn chain_matches_constellation<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
+    batch_windows: &BatchChainJoinWindows,
     cid: P3dChainId,
     spec: &ConstellationSpec,
     polarity: PredicatePolarity,
-    scratch_res: &mut Vec<Residue>,
-    slice_gaps: &mut Vec<PolymerGapRun>,
+    scratch: &mut ChainConstellationScratch,
 ) -> anyhow::Result<bool> {
     let view = ctx.p3d.index_view();
     let Some(chain_entry) = view.chain_entry(cid) else {
@@ -734,54 +815,25 @@ fn chain_matches_constellation<S: VaultStorage>(
     if chain_entry.span_len == 0 {
         return Ok(polarity.apply(false));
     }
-    let soa_3d = view.soa_3d();
-    let c_idx = cid.get() as usize;
-    let chain_gaps = soa_3d.chain_gap_runs(c_idx);
-    let is_experimental = soa_3d
-        .source(c_idx)
-        .is_some_and(pvault_core::types::StructureSource::is_experimental);
-    let win = resolve_canonical_window_for_chain(
-        ctx,
-        RawChainWindowInput {
-            chain_id: cid,
+    let target = ChainConstellationTarget {
+        cid,
+        full_win: FullChainAtomWindow {
             full_len: chain_entry.span_len,
             raw_span_start: chain_entry.span_start,
-            is_experimental,
-            chain_gap_runs: chain_gaps,
         },
-    );
-    let (start_0based, eff_len, span_start_0based) = (
-        win.atom_start_0based,
-        win.atom_len,
-        win.canonical_origin_0based,
-    );
-    if !ctx
-        .p3d
-        .unpack_chain_residues_window(cid, start_0based, eff_len, scratch_res)?
-    {
-        return Ok(polarity.apply(false));
-    }
-    let eff_gaps = slice_chain_gap_runs(
-        chain_gaps,
-        chain_entry.span_len,
-        start_0based,
-        eff_len,
-        slice_gaps,
-    );
-
-    if !spec.matches_stage1_residues_with_gaps(scratch_res, span_start_0based, eff_gaps) {
-        return Ok(polarity.apply(false));
-    }
-    let Ok((state0, _, _)) = ctx.p3d.load_state0_frame(cid) else {
-        return Ok(polarity.apply(false));
+        chain_gaps: view.soa_3d().chain_gap_runs(cid.get() as usize),
     };
-    let s2 = spec.matches_stage2_frame(
-        scratch_res,
-        &state0,
-        usize::from(start_0based),
-        span_start_0based,
+    let joined_windows = batch_windows.windows_for_chain(cid);
+    let mut state0_cache = None;
+    let matched = eval_constellation_in_chain_space(
+        ctx.p3d,
+        target,
+        joined_windows,
+        spec,
+        scratch,
+        &mut state0_cache,
     )?;
-    Ok(polarity.apply(s2))
+    Ok(polarity.apply(matched))
 }
 
 fn eval_constellation_on_chains<S: VaultStorage>(
@@ -799,7 +851,31 @@ fn eval_constellation_on_chains<S: VaultStorage>(
             "3D constellation filter requires at most {MAX_3D_CONSTELLATION_CANDIDATES} candidate chains (got {cand_count}); narrow the search first with a family, taxonomy, motif, or @handle pre-filter"
         );
     }
+    let batch_windows = if constellation_has_any_anchored_node(spec) {
+        collect_batch_join_windows_for_p3d_chains(ctx, scope)
+    } else {
+        BatchChainJoinWindows::new()
+    };
     let raw_ids: Vec<u32> = scope.iter().collect();
+    let eval_chunk = |chunk: &[u32]| -> anyhow::Result<Vec<u32>> {
+        let mut scratch = ChainConstellationScratch::default();
+        let mut local = Vec::new();
+        for &raw_id in chunk {
+            if let Some(cid) = P3dChainId::new(raw_id)
+                && chain_matches_constellation(
+                    ctx,
+                    &batch_windows,
+                    cid,
+                    spec,
+                    polarity,
+                    &mut scratch,
+                )?
+            {
+                local.push(raw_id);
+            }
+        }
+        Ok(local)
+    };
     let matched: Vec<u32> = if raw_ids.len() >= 16 {
         let chunk_len = raw_ids
             .len()
@@ -807,49 +883,13 @@ fn eval_constellation_on_chains<S: VaultStorage>(
             .max(8);
         raw_ids
             .par_chunks(chunk_len)
-            .map(|chunk| -> anyhow::Result<Vec<u32>> {
-                let mut scratch_res = Vec::new();
-                let mut slice_gaps = Vec::new();
-                let mut local = Vec::new();
-                for &raw_id in chunk {
-                    if let Some(cid) = P3dChainId::new(raw_id)
-                        && chain_matches_constellation(
-                            ctx,
-                            cid,
-                            spec,
-                            polarity,
-                            &mut scratch_res,
-                            &mut slice_gaps,
-                        )?
-                    {
-                        local.push(raw_id);
-                    }
-                }
-                Ok(local)
-            })
+            .map(eval_chunk)
             .collect::<anyhow::Result<Vec<_>>>()?
             .into_iter()
             .flatten()
             .collect()
     } else {
-        let mut scratch_res = Vec::new();
-        let mut slice_gaps = Vec::new();
-        let mut local = Vec::new();
-        for &raw_id in &raw_ids {
-            if let Some(cid) = P3dChainId::new(raw_id)
-                && chain_matches_constellation(
-                    ctx,
-                    cid,
-                    spec,
-                    polarity,
-                    &mut scratch_res,
-                    &mut slice_gaps,
-                )?
-            {
-                local.push(raw_id);
-            }
-        }
-        local
+        eval_chunk(&raw_ids)?
     };
     Ok(RoaringBitmap::from_sorted_iter(matched).unwrap_or_default())
 }

@@ -140,6 +140,62 @@ pub enum FilterSortOrder {
 const _: () = assert!(core::mem::size_of::<Option<FilterSortOrder>>() == 1);
 
 impl FilterSortOrder {
+    /// Complete ordered list of all 52 canonical sequence/structure sort keys.
+    pub const ALL: &'static [Self; 52] = &[
+        Self::SeqIdAsc,
+        Self::SeqIdDesc,
+        Self::SeqLenAsc,
+        Self::SeqLenDesc,
+        Self::PctIdDesc,
+        Self::PctIdAsc,
+        Self::CovDesc,
+        Self::CovAsc,
+        Self::ClusterSizeDesc,
+        Self::ClusterSizeAsc,
+        Self::CentroidLenAsc,
+        Self::CentroidLenDesc,
+        Self::GravyAsc,
+        Self::GravyDesc,
+        Self::PiAsc,
+        Self::PiDesc,
+        Self::ChargeAsc,
+        Self::ChargeDesc,
+        Self::AliphaticIndexDesc,
+        Self::AliphaticIndexAsc,
+        Self::SeqEntropyDesc,
+        Self::SeqEntropyAsc,
+        Self::CysCountAsc,
+        Self::CysCountDesc,
+        Self::MwAsc,
+        Self::MwDesc,
+        Self::A280Desc,
+        Self::A280Asc,
+        Self::LongestIdrAsc,
+        Self::LongestIdrDesc,
+        Self::TmHelicesAsc,
+        Self::TmHelicesDesc,
+        Self::CoiledCoilsAsc,
+        Self::CoiledCoilsDesc,
+        Self::CysPctAsc,
+        Self::CysPctDesc,
+        Self::AromaticPctAsc,
+        Self::AromaticPctDesc,
+        Self::ProPctAsc,
+        Self::ProPctDesc,
+        Self::FcrAsc,
+        Self::FcrDesc,
+        Self::PlddtDesc,
+        Self::PlddtAsc,
+        Self::ResolutionAsc,
+        Self::ResolutionDesc,
+        Self::HingeRmsdDesc,
+        Self::HingeRmsdAsc,
+        Self::HelixPctDesc,
+        Self::HelixPctAsc,
+        Self::SheetPctDesc,
+        Self::SheetPctAsc,
+    ];
+
     /// Parses a wire/CLI or SQL-style (`"<field> ASC"` / `"<field> DESC"`) sort identifier (case-insensitive).
     /// Empty string maps to [`Self::SeqIdAsc`].
     #[must_use]
@@ -244,22 +300,16 @@ impl FilterSortOrder {
     }
 
     /// Returns `true` iff this sort key is valid on standalone `.p3d` structure queries
-    /// (`FROM structures`), rejecting `.pvault` cluster/membership-only keys (`pct_id`, `cov`,
-    /// `cluster_size`, `centroid_len`).
+    /// (`FROM structures`), derived directly from [`CanonicalFilterField::capabilities`]
+    /// (`supports_p3d_structures_sort`) plus the ordinal identity tie-breaker (`SeqIdAsc`/`SeqIdDesc`).
     #[inline]
     #[must_use]
     pub const fn is_supported_for_structures(self) -> bool {
-        !matches!(
-            self,
-            Self::PctIdAsc
-                | Self::PctIdDesc
-                | Self::CovAsc
-                | Self::CovDesc
-                | Self::ClusterSizeAsc
-                | Self::ClusterSizeDesc
-                | Self::CentroidLenAsc
-                | Self::CentroidLenDesc
-        )
+        matches!(self, Self::SeqIdAsc | Self::SeqIdDesc)
+            || self
+                .canonical_field()
+                .capabilities()
+                .supports_p3d_structures_sort()
     }
 
     /// Returns `true` iff this sort key sorts by `.p3d` conformational hinge backbone RMSD

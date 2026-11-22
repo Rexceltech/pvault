@@ -393,7 +393,8 @@ fn eval_expr_row_oracle_with_precision(
     match expr {
         FilterExpr::All => full_u(),
         FilterExpr::Empty => RoaringBitmap::new(),
-        FilterExpr::Bitmap(bm) => {
+        FilterExpr::Bitmap(sb) => {
+            let bm = sb.as_roaring();
             let mut out = RoaringBitmap::new();
             for r in rows {
                 if bm.contains(r.dto.seq_id) {
@@ -769,7 +770,7 @@ fn arb_filter_expr_scaled(
             for id in ids {
                 bm.insert(id);
             }
-            FilterExpr::Bitmap(bm)
+            FilterExpr::Bitmap(crate::dsl::ScopedBitmap::vault_seqs(None, bm))
         }),
         8 => arb_field_predicate_scaled(max_cluster_id, max_seq_id).prop_map(FilterExpr::Pred),
     ];

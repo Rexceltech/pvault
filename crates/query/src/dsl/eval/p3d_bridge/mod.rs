@@ -2,6 +2,7 @@
 
 mod bitset;
 mod chain_scope;
+pub(crate) mod constellation_window;
 mod join_eval;
 
 pub(crate) use bitset::P3dPredicateSplit;

@@ -1626,18 +1626,8 @@ impl<'a> Parser<'a> {
                 field_sp.tok
             );
         };
-        let Some(field) = CanonicalFilterField::parse_str(field_raw) else {
-            return Err(super::unknown_field_error(field_raw, field_sp.offset));
-        };
-        self.validate_field_in_scope(field, field_raw, field_sp.offset)?;
-        if !field.supports_abs() {
-            anyhow::bail!(
-                "Field '{field_raw}' at byte offset {} does not support numeric ABS(<field> - <target>) window predicates",
-                field_sp.offset
-            );
-        }
-        let term_win = self.parse_optional_abs_terminal_window(field, field_raw)?;
-        let target = self.parse_abs_target_value(field_raw, abs_offset)?;
+        let (field, field_raw, term_win, target) =
+            self.parse_abs_inner_subject(field_raw, field_sp.offset, abs_offset)?;
         if !matches!(
             self.next(),
             Some(SpannedToken {
@@ -1677,8 +1667,8 @@ impl<'a> Parser<'a> {
         };
         let tol = parse_f64(field_raw, tol_str, tol_sp.offset)?;
         let bounds_overflow = tol >= 0.0
-            && (crate::dsl::optimizer::abs::single_rounded_sum_f32(target, -tol).is_none()
-                || crate::dsl::optimizer::abs::single_rounded_sum_f32(target, tol).is_none());
+            && (crate::dsl::optimizer::abs::abs_sum_overflows_f32(target, -tol)
+                || crate::dsl::optimizer::abs::abs_sum_overflows_f32(target, tol));
         if bounds_overflow {
             anyhow::bail!(
                 "Numeric overflow in 'ABS({field_raw} - {target}) {} {tol}' at byte offset {} (bounds exceed finite f32 range)",
@@ -1693,6 +1683,71 @@ impl<'a> Parser<'a> {
             op,
             window_len: term_win,
         })))
+    }
+
+    fn parse_abs_inner_subject(
+        &mut self,
+        raw_ident: &'a str,
+        field_offset: usize,
+        abs_offset: usize,
+    ) -> anyhow::Result<(CanonicalFilterField, &'a str, u8, f64)> {
+        if let Some(field) = CanonicalFilterField::parse_str(raw_ident) {
+            self.validate_field_in_scope(field, raw_ident, field_offset)?;
+            if !field.supports_abs() {
+                anyhow::bail!(
+                    "Field '{raw_ident}' at byte offset {field_offset} does not support numeric ABS(<field> - <target>) window predicates"
+                );
+            }
+            let term_win = self.parse_optional_abs_terminal_window(field, raw_ident)?;
+            let target = self.parse_abs_target_value(raw_ident, abs_offset)?;
+            return Ok((field, raw_ident, term_win, target));
+        }
+
+        // Unspaced `ABS(<field>-<target>)`, `ABS(<field>--<target>)`, `ABS(<field>- <target>)`,
+        // or `ABS(<field>-<mantissa>e+<exp>)` split strictly inside `ABS(...)` so bare hyphenated
+        // identifiers (`gene = pro-1`, `FROM cov-2`) remain purely lexical.
+        if let Some((prefix, rest)) = raw_ident.split_once('-')
+            && let Some(field) = CanonicalFilterField::parse_str(prefix)
+        {
+            self.validate_field_in_scope(field, prefix, field_offset)?;
+            if !field.supports_abs() {
+                anyhow::bail!(
+                    "Field '{prefix}' at byte offset {field_offset} does not support numeric ABS(<field> - <target>) window predicates"
+                );
+            }
+            let rest_offset = field_offset + prefix.len() + 1;
+            let target = if rest.is_empty() {
+                let num_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected numeric target after '-' inside 'ABS({prefix} - ...)' at byte offset {rest_offset}"
+                    )
+                })?;
+                let (Token::Number(s) | Token::Ident(s)) = num_sp.tok else {
+                    anyhow::bail!(
+                        "Expected numeric target after '-' inside 'ABS({prefix} - ...)' at byte offset {}, found {:?}",
+                        num_sp.offset,
+                        num_sp.tok
+                    );
+                };
+                parse_f64(prefix, s, num_sp.offset)?
+            } else if rest.ends_with(['e', 'E'])
+                && let Some(SpannedToken {
+                    tok: Token::Number(exp),
+                    ..
+                }) = self.peek()
+                && exp.starts_with('+')
+            {
+                let exp_str = *exp;
+                self.next();
+                let joined = format!("{rest}{exp_str}");
+                parse_f64(prefix, &joined, rest_offset)?
+            } else {
+                parse_f64(prefix, rest, rest_offset)?
+            };
+            return Ok((field, prefix, DEFAULT_TERMINAL_WINDOW_LEN, target));
+        }
+
+        Err(super::unknown_field_error(raw_ident, field_offset))
     }
 
     fn parse_optional_abs_terminal_window(

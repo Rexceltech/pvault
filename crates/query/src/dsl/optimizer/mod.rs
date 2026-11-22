@@ -185,12 +185,22 @@ pub(super) fn optimize_node(
         FilterExpr::All => FilterExpr::All,
         FilterExpr::Empty => FilterExpr::Empty,
         FilterExpr::Handle(h) => FilterExpr::Handle(h.clone()),
-        FilterExpr::Bitmap(bm) => {
-            if bm.is_empty() {
+        FilterExpr::Bitmap(sb) => {
+            let safe_to_fold_empty = matches!(
+                (cfg.scope, sb),
+                (
+                    OptimizerUniverseScope::VaultSeq,
+                    super::ast::ScopedBitmap::VaultSeqs { vault: None, .. },
+                ) | (
+                    OptimizerUniverseScope::P3dChain | OptimizerUniverseScope::ChainScope,
+                    super::ast::ScopedBitmap::P3dChains { .. },
+                )
+            );
+            if sb.is_empty() && safe_to_fold_empty {
                 bump_rewrite(rewrites);
                 FilterExpr::Empty
             } else {
-                FilterExpr::Bitmap(bm.clone())
+                FilterExpr::Bitmap(sb.clone())
             }
         }
         FilterExpr::Pred(pred) => optimize_single_pred(pred, cfg, rewrites, out_len_bounds),

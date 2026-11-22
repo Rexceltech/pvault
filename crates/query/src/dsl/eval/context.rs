@@ -17,6 +17,7 @@ use crate::p3d_join::{P3dJoinEntry, P3dJoinIndex};
 /// Narrow read-only execution environment consumed by [`DslEval`] and `dsl::explain`.
 pub(crate) trait DslVaultEnv<S: VaultStorage>: Sync {
     fn reader(&self) -> &Arc<VaultReader<S>>;
+    fn vault_name(&self) -> Option<&str>;
     fn structure_vault(&self) -> Option<&Arc<StructureVaultReader<LocalP3dMmapStorage>>>;
     fn universe_mask(&self) -> Option<&RoaringBitmap>;
     fn universe_mask_len(&self) -> Option<u64>;
@@ -128,6 +129,12 @@ impl<'a, S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
     #[must_use]
     pub(crate) fn reader(self) -> &'a Arc<VaultReader<S>> {
         self.env.reader()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn vault_name(self) -> Option<&'a str> {
+        self.env.vault_name()
     }
 
     #[inline]
@@ -256,6 +263,10 @@ pub(crate) struct ReaderOnlyDslEnv<S: VaultStorage>(pub(crate) Arc<VaultReader<S
 impl<S: VaultStorage> DslVaultEnv<S> for ReaderOnlyDslEnv<S> {
     fn reader(&self) -> &Arc<VaultReader<S>> {
         &self.0
+    }
+
+    fn vault_name(&self) -> Option<&str> {
+        None
     }
 
     fn structure_vault(&self) -> Option<&Arc<StructureVaultReader<LocalP3dMmapStorage>>> {

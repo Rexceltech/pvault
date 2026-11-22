@@ -812,6 +812,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
         }
         let raw_default = default_vault_name.into();
         let canonical_default = Self::canonical_vault_stem(&raw_default).to_owned();
+        let default_service = default_service.with_vault_name(&canonical_default);
         Self {
             default_vault_name: canonical_default,
             default_service,
@@ -850,17 +851,20 @@ impl<S: VaultStorage> VaultCatalog<S> {
         &self.domain_vaults
     }
 
-    /// Sets the default vault name (canonicalized to bare stem, `INV-MCP-CATALOG-CANONICAL-STEM-1`).
+    /// Sets the default vault name (canonicalized to bare stem, `INV-MCP-CATALOG-CANONICAL-STEM-1`)
+    /// and re-stamps `default_service` so [`crate::dsl::ScopedBitmap`] ownership stays synchronized.
     #[inline]
     pub fn set_default_vault_name(&mut self, name: impl Into<String>) {
         let raw = name.into();
         let canonical = Self::canonical_vault_stem(&raw);
         if !canonical.is_empty() {
             canonical.clone_into(&mut self.default_vault_name);
+            self.default_service = self.default_service.clone().with_vault_name(canonical);
         }
     }
 
-    /// Updates the default [`VaultService`], cross-attaching companion `domain_vaults` order-independently.
+    /// Updates the default [`VaultService`], cross-attaching companion `domain_vaults` order-independently
+    /// and stamping `default_vault_name` onto the replaced service.
     pub fn set_default_service(&mut self, service: VaultService<S>) {
         if service.reader().domain_sidecar().is_some() {
             self.register_domain_vault(Arc::clone(service.reader()));
@@ -868,7 +872,9 @@ impl<S: VaultStorage> VaultCatalog<S> {
         for dom in service.domain_vaults() {
             self.register_domain_vault(Arc::clone(dom));
         }
-        self.default_service = service.with_domain_vaults(self.domain_vaults.clone());
+        self.default_service = service
+            .with_domain_vaults(self.domain_vaults.clone())
+            .with_vault_name(&self.default_vault_name);
     }
 
     /// Registers an additional named [`VaultService`] under its canonical bare stem, cross-attaching
@@ -881,9 +887,11 @@ impl<S: VaultStorage> VaultCatalog<S> {
         for dom in service.domain_vaults() {
             self.register_domain_vault(Arc::clone(dom));
         }
-        let enriched = service.with_domain_vaults(self.domain_vaults.clone());
         let raw = name.into();
         let canonical = Self::canonical_vault_stem(&raw).to_owned();
+        let enriched = service
+            .with_domain_vaults(self.domain_vaults.clone())
+            .with_vault_name(&canonical);
         self.named_vaults.insert(canonical, enriched);
     }
 
@@ -990,7 +998,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
                     .then(|| self.default_service.clone())
                 })?;
             if let Ok(tiered) = base_svc.with_pfam_tier(tier) {
-                return Some((stem.to_owned(), tiered));
+                return Some((stem.to_owned(), tiered.with_vault_name(stem)));
             }
         }
         None

@@ -863,6 +863,24 @@ fn assert_capability_matrix_invariants(field: crate::dsl::ast::CanonicalFilterFi
     if cap.tax_authority_bound {
         assert_eq!(cap.p3d_presence, P3dPresenceKind::DualSourceExistential);
     }
+    assert_eq!(
+        cap.is_nullable_in_p3d_chain(),
+        !matches!(
+            cap.p3d_presence,
+            P3dPresenceKind::ChainNativeTotal | P3dPresenceKind::ConformationsPresence
+        ),
+        "is_nullable_in_p3d_chain mismatch for {field:?}"
+    );
+    assert_eq!(
+        cap.is_multi_valued_in_p3d_chain(),
+        cap.chain_resolution == ChainAttrResolution::MultiValuedExistential,
+        "is_multi_valued_in_p3d_chain mismatch for {field:?}"
+    );
+    assert_eq!(
+        cap.supports_p3d_structures_sort(),
+        cap.chain_resolution == ChainAttrResolution::ChainNative,
+        "supports_p3d_structures_sort mismatch for {field:?}"
+    );
 }
 
 fn assert_abs_lowering_totality(field: crate::dsl::ast::CanonicalFilterField) {
@@ -969,64 +987,6 @@ fn assert_abs_lowering_totality(field: crate::dsl::ast::CanonicalFilterField) {
     }
 }
 
-const ALL_SORT_ORDERS: [crate::dsl::ast::FilterSortOrder; 52] = {
-    use crate::dsl::ast::FilterSortOrder as S;
-    [
-        S::SeqIdAsc,
-        S::SeqIdDesc,
-        S::SeqLenAsc,
-        S::SeqLenDesc,
-        S::PctIdDesc,
-        S::PctIdAsc,
-        S::CovDesc,
-        S::CovAsc,
-        S::ClusterSizeDesc,
-        S::ClusterSizeAsc,
-        S::GravyAsc,
-        S::GravyDesc,
-        S::PiAsc,
-        S::PiDesc,
-        S::ChargeAsc,
-        S::ChargeDesc,
-        S::AliphaticIndexDesc,
-        S::AliphaticIndexAsc,
-        S::SeqEntropyDesc,
-        S::SeqEntropyAsc,
-        S::CysCountAsc,
-        S::CysCountDesc,
-        S::MwAsc,
-        S::MwDesc,
-        S::A280Desc,
-        S::A280Asc,
-        S::LongestIdrAsc,
-        S::LongestIdrDesc,
-        S::TmHelicesAsc,
-        S::TmHelicesDesc,
-        S::CoiledCoilsAsc,
-        S::CoiledCoilsDesc,
-        S::CysPctAsc,
-        S::CysPctDesc,
-        S::AromaticPctAsc,
-        S::AromaticPctDesc,
-        S::ProPctAsc,
-        S::ProPctDesc,
-        S::FcrAsc,
-        S::FcrDesc,
-        S::PlddtDesc,
-        S::PlddtAsc,
-        S::ResolutionAsc,
-        S::ResolutionDesc,
-        S::HingeRmsdDesc,
-        S::HingeRmsdAsc,
-        S::HelixPctDesc,
-        S::HelixPctAsc,
-        S::SheetPctDesc,
-        S::SheetPctAsc,
-        S::CentroidLenAsc,
-        S::CentroidLenDesc,
-    ]
-};
-
 fn assert_sort_order_precision_totality(order: crate::dsl::ast::FilterSortOrder) {
     use crate::dsl::ast::{FilterFloatPrecision, FilterSortOrder as S, FloatPrecisionPolicy};
 
@@ -1108,11 +1068,21 @@ fn assert_sort_order_precision_totality(order: crate::dsl::ast::FilterSortOrder)
         !order.requires_exact_float_refinement(FilterFloatPrecision::Quantized),
         "Quantized mode must never require exact refinement for {order:?}"
     );
+    let expected_structures_sort = matches!(order, S::SeqIdAsc | S::SeqIdDesc)
+        || order
+            .canonical_field()
+            .capabilities()
+            .supports_p3d_structures_sort();
+    assert_eq!(
+        order.is_supported_for_structures(),
+        expected_structures_sort,
+        "is_supported_for_structures mismatch for {order:?}"
+    );
 }
 
 #[test]
 fn test_67_field_capabilities_cross_subsystem_totality() {
-    use crate::dsl::ast::CanonicalFilterField as F;
+    use crate::dsl::ast::{CanonicalFilterField as F, FilterSortOrder as S};
 
     assert_eq!(F::ALL.len(), 67);
     for &field in F::ALL {
@@ -1120,8 +1090,13 @@ fn test_67_field_capabilities_cross_subsystem_totality() {
         assert_abs_lowering_totality(field);
     }
 
-    assert_eq!(ALL_SORT_ORDERS.len(), 52);
-    for order in ALL_SORT_ORDERS {
+    assert_eq!(S::ALL.len(), 52);
+    let mut seen_sort_strs = std::collections::HashSet::new();
+    for &order in S::ALL {
+        assert!(
+            seen_sort_strs.insert(order.as_str()),
+            "duplicate FilterSortOrder in S::ALL: {order:?}"
+        );
         assert_sort_order_precision_totality(order);
     }
 }
