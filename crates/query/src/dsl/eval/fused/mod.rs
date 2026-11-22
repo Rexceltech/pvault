@@ -1,6 +1,7 @@
 //! Multi-Predicate Conjunction Planner & Fused Scan Evaluators (`pvault_query::dsl::eval::fused`).
 
 pub(crate) mod motif_eval;
+pub(crate) mod negated_pass3a;
 mod pass_scans;
 pub(crate) mod plan;
 
@@ -20,6 +21,7 @@ use crate::p3d_join::P3dJoinIndex;
 use pvault_storage::backend::VaultStorage;
 
 use self::motif_eval::{ExactMemberPass3ASpec, ExactMotifScanScope, Pass3ARefinementSpec};
+use self::negated_pass3a::Pass3AOuterContext;
 use self::plan::{
     FusedAndPlan, OverflowPredEntry, OverflowPredKind, collect_and_conjuncts,
     estimate_tier0_expr_cardinality,
@@ -85,6 +87,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         or_exclude: Option<&RoaringBitmap>,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<RoaringBitmap> {
+        let candidates = candidates.or(self.universe_mask());
         let mut flat = Vec::with_capacity(children.len());
         collect_and_conjuncts(children, &mut flat);
         if flat.is_empty() {
@@ -170,8 +173,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let widen_floats = exact_floats && !plan.float_boundary_specs.is_empty();
         let active_compiled = plan.active_compiled_biophys(widen_floats, ran_pvovf1_sentinel_only);
 
-        let skip_pass12_for_centroid_motif =
-            running.is_none() && candidates.is_none() && plan.is_pure_centroid_motif_scan();
+        let skip_pass12_for_centroid_motif = self.universe_mask().is_none()
+            && running.is_none()
+            && candidates.is_none()
+            && plan.is_pure_centroid_motif_scan();
         let has_active_pass12_biophys =
             !active_compiled.is_empty() || plan.termini_filter.is_active();
         let biophys_evaluated_in_pass12 = !skip_pass12_for_centroid_motif
@@ -813,29 +818,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         } else {
             (ctx.active_compiled_biophys, plan.termini_filter)
         };
-        let mixed_pvovf1_entries: &[OverflowPredEntry<'_>] =
-            if !ctx.biophys_evaluated_in_pass12 && plan.has_pvovf1_mixed_post_scan() {
-                &plan.overflow_entries
-            } else {
-                &[]
-            };
-        let float_boundary_specs = plan.float_boundary_specs.as_slice();
-        let legacy_biophys_sentinels: &[OverflowPredEntry<'_>] =
-            if plan.has_legacy_biophys_sentinels() {
-                &plan.overflow_entries
-            } else {
-                &[]
-            };
-        let refinement = Pass3ARefinementSpec {
-            mixed_pvovf1_entries,
-            float_boundary_specs,
-            legacy_biophys_sentinels,
-            refine_continuous_floats: ctx.widen_floats,
-            exact_mw_len_bounds: ctx
-                .widen_floats
-                .then(|| plan.exact_mw_len_bounds.interval())
-                .flatten(),
-        };
+        let refinement = build_pass3a_refinement_spec(plan, ctx);
         let has_core_pass3a_work = !rem_compiled_biophys.is_empty()
             || rem_termini_filter.is_active()
             || !plan.exact_motif_preds.is_empty()
@@ -905,6 +888,40 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             *running = Some(next);
         }
         Ok(true)
+    }
+}
+
+fn build_pass3a_refinement_spec<'a>(
+    plan: &'a FusedAndPlan<'a>,
+    ctx: Pass3ExecContext<'a>,
+) -> Pass3ARefinementSpec<'a> {
+    let mixed_pvovf1_entries: &[OverflowPredEntry<'_>] =
+        if !ctx.biophys_evaluated_in_pass12 && plan.has_pvovf1_mixed_post_scan() {
+            &plan.overflow_entries
+        } else {
+            &[]
+        };
+    let legacy_biophys_sentinels: &[OverflowPredEntry<'_>] = if plan.has_legacy_biophys_sentinels()
+    {
+        &plan.overflow_entries
+    } else {
+        &[]
+    };
+    Pass3ARefinementSpec {
+        mixed_pvovf1_entries,
+        float_boundary_specs: plan.float_boundary_specs.as_slice(),
+        legacy_biophys_sentinels,
+        refine_continuous_floats: ctx.widen_floats,
+        exact_mw_len_bounds: ctx
+            .widen_floats
+            .then(|| plan.exact_mw_len_bounds.interval())
+            .flatten(),
+        outer_ctx: Pass3AOuterContext {
+            termini: plan.termini_filter,
+            len_bounds: plan.enforced_len_bounds(),
+            topology_mask: plan.topology_mask,
+            compiled_biophys: ctx.active_compiled_biophys,
+        },
     }
 }
 

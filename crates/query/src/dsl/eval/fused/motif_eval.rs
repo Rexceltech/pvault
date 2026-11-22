@@ -16,6 +16,9 @@ use pvault_storage::MonotonicRunBitmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
+use super::negated_pass3a::{
+    LenPreGateMode, NegatedPass3APeelOutcome, Pass3AOuterContext, RunningBase,
+};
 use super::plan::{FloatBoundaryKind, FloatBoundarySpec, OverflowPredEntry, OverflowPredKind};
 use super::{charge_hits_sentinel, refine_mixed_pvovf1_bitmap};
 use crate::dsl::ast::{
@@ -47,6 +50,7 @@ pub(crate) struct Pass3ARefinementSpec<'a> {
     pub(crate) legacy_biophys_sentinels: &'a [OverflowPredEntry<'a>],
     pub(crate) refine_continuous_floats: bool,
     pub(crate) exact_mw_len_bounds: Option<SeqLenInterval>,
+    pub(crate) outer_ctx: Pass3AOuterContext<'a>,
 }
 
 impl Pass3ARefinementSpec<'_> {
@@ -56,6 +60,7 @@ impl Pass3ARefinementSpec<'_> {
         legacy_biophys_sentinels: &[],
         refine_continuous_floats: false,
         exact_mw_len_bounds: None,
+        outer_ctx: Pass3AOuterContext::EMPTY,
     };
 
     #[inline]
@@ -117,6 +122,17 @@ impl ExactMemberPass3ASpec<'_> {
             || self.has_topology_sentinel_preds()
     }
 
+    #[inline]
+    fn has_negated_motif_or_terminal(&self) -> bool {
+        self.motif_preds
+            .iter()
+            .any(|&(_, pol)| matches!(pol, PredicatePolarity::Negated))
+            || self
+                .terminal_preds
+                .iter()
+                .any(|tp| tp.polarity.is_negated())
+    }
+
     /// Hoists `Section 6` terminus bit-plane requirements implied by positive anchored `PrositeMotif`s
     /// and `TerminalWindowPredicate`s ahead of candidate budget checks (`INV-TERMINUS-PREDICATE-GUARD-1`).
     #[inline]
@@ -147,6 +163,19 @@ impl ExactMemberPass3ASpec<'_> {
         }
         tf
     }
+}
+
+/// Combined sequence-length interval and enforcement mode for Pass 3A pre-gating.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct Pass3ALenGate {
+    pub(super) bounds: Option<SeqLenInterval>,
+    pub(super) mode: LenPreGateMode,
+}
+
+/// Outcome of the cheap SoA/termini/length pre-gate for a guarded positive anti-join peel.
+pub(super) enum PositivePreGateOutcome<'b> {
+    Completed(RoaringBitmap),
+    NeedsDecode(std::borrow::Cow<'b, RoaringBitmap>),
 }
 
 enum SoaPreGateOutcome<'a> {
@@ -228,21 +257,98 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        self.eval_exact_member_biophysics_and_motifs_with_len_bounds(
+        self.eval_exact_member_biophysics_and_motifs_with_len_gate(
             candidates,
             spec,
             refinement,
-            seq_len_bounds,
+            Pass3ALenGate {
+                bounds: seq_len_bounds,
+                mode: LenPreGateMode::UpperOrTopologyOnly,
+            },
             precomputed_cluster_count,
         )
     }
 
-    fn eval_exact_member_biophysics_and_motifs_with_len_bounds(
+    pub(super) fn materialize_unfiltered_base(&self, scope: ExactMotifScanScope) -> RoaringBitmap {
+        if !scope.only_centroids {
+            return self.full_universe_bitmap();
+        }
+        let reader = self.reader();
+        if reader.index_view().soa_biophys().is_some() {
+            reader
+                .filter_by_cluster_zone_and_seq_predicate_opt(
+                    self.universe_mask(),
+                    SoaBiophysScanConfig {
+                        compiled_biophys: &[],
+                        cluster_bounds: ClusterMetaBounds::FULL,
+                        seq_len_bounds: None,
+                        member_bounds: MemberSimilarityBounds::FULL,
+                        termini: TerminiScanFilter::FULL,
+                        flags: SoaScanFlags::INCLUDE_SINGLETONS
+                            .with_flag_if(SoaScanFlags::ONLY_CENTROIDS, true),
+                    },
+                    |_, _| true,
+                    |_, _| true,
+                )
+                .bitmap
+        } else {
+            reader.filter_by_seq_entry_predicate(self.universe_mask(), |_, entry| {
+                entry.local_delta_len == 0
+            })
+        }
+    }
+
+    pub(super) fn prefilter_positive_pregate_only<'b>(
+        &self,
+        candidates: Option<&'b RoaringBitmap>,
+        spec: ExactMemberPass3ASpec<'_>,
+        len_gate: Pass3ALenGate,
+    ) -> anyhow::Result<PositivePreGateOutcome<'b>> {
+        let reader = self.reader();
+        let view = reader.index_view();
+        let total_seqs = view.header().num_seqs;
+        let raw_termini = spec.hoisted_termini_filter();
+        if total_seqs == 0
+            || raw_termini.is_empty()
+            || raw_termini.is_impossible_for_vault(reader.column_stats(), total_seqs)
+        {
+            return Ok(PositivePreGateOutcome::Completed(RoaringBitmap::new()));
+        }
+        let eff_termini = raw_termini.simplify_with_vault_stats(reader.column_stats(), total_seqs);
+        if can_use_unfiltered_centroid_motif_fastpath(
+            &view,
+            candidates,
+            spec,
+            Pass3ARefinementSpec::EMPTY,
+            eff_termini,
+            len_gate,
+        ) {
+            return Ok(PositivePreGateOutcome::Completed(
+                self.eval_unfiltered_centroid_motifs(spec.motif_preds, len_gate.bounds)?,
+            ));
+        }
+        let mut ignored_cluster_count = None;
+        Ok(
+            match self.prefilter_soa_biophys_and_len_bounds(
+                candidates,
+                spec,
+                Pass3ARefinementSpec::EMPTY,
+                eff_termini,
+                len_gate,
+                &mut ignored_cluster_count,
+            ) {
+                SoaPreGateOutcome::Completed(bm) => PositivePreGateOutcome::Completed(bm),
+                SoaPreGateOutcome::Continue(base) => PositivePreGateOutcome::NeedsDecode(base),
+            },
+        )
+    }
+
+    pub(super) fn eval_exact_member_biophysics_and_motifs_with_len_gate(
         &self,
         candidates: Option<&RoaringBitmap>,
         spec: ExactMemberPass3ASpec<'_>,
         refinement: Pass3ARefinementSpec<'_>,
-        seq_len_bounds: Option<SeqLenInterval>,
+        len_gate: Pass3ALenGate,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
@@ -257,21 +363,47 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             return Ok(RoaringBitmap::new());
         }
         let eff_termini = raw_termini.simplify_with_vault_stats(reader.column_stats(), total_seqs);
-        if can_use_unfiltered_centroid_motif_fastpath(
-            &view,
-            candidates,
-            spec,
-            refinement,
-            eff_termini,
-        ) {
-            return self.eval_unfiltered_centroid_motifs(spec.motif_preds, seq_len_bounds);
+        let has_negated_pass3a = spec.has_negated_motif_or_terminal();
+        if !has_negated_pass3a
+            && can_use_unfiltered_centroid_motif_fastpath(
+                &view,
+                candidates,
+                spec,
+                refinement,
+                eff_termini,
+                len_gate,
+            )
+        {
+            return self.eval_unfiltered_centroid_motifs(spec.motif_preds, len_gate.bounds);
         }
+
+        let multi_end_u32 = u32::try_from(view.header().multi_member_seq_end).unwrap_or(u32::MAX);
+        let has_outer_pregate_work = !spec.compiled_biophys.is_empty()
+            || eff_termini.is_active()
+            || soa_len_gate_needed(view.soa_biophys().is_some(), spec, refinement, len_gate)
+            || !refinement.is_empty();
+
+        if has_negated_pass3a && !has_outer_pregate_work {
+            let running_base = match candidates {
+                Some(bm) => RunningBase::Explicit(std::borrow::Cow::Borrowed(bm)),
+                None => RunningBase::UnfilteredUniverse,
+            };
+            return self.finish_after_negated_peel_attempt(
+                running_base,
+                spec,
+                refinement,
+                ActiveDecodeRefinement::EMPTY,
+                len_gate,
+                precomputed_cluster_count,
+            );
+        }
+
         let active_base = match self.prefilter_soa_biophys_and_len_bounds(
             candidates,
             spec,
             refinement,
             eff_termini,
-            seq_len_bounds,
+            len_gate,
             precomputed_cluster_count,
         ) {
             SoaPreGateOutcome::Completed(bm) => return Ok(bm),
@@ -294,6 +426,136 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             return Ok(active_base.into_owned());
         }
 
+        if has_negated_pass3a {
+            return self.finish_after_negated_peel_attempt(
+                RunningBase::Explicit(active_base),
+                spec,
+                refinement,
+                decode_refinement,
+                len_gate,
+                precomputed_cluster_count,
+            );
+        }
+
+        self.finish_pass3a_with_optional_partition(
+            active_base,
+            spec,
+            decode_refinement,
+            multi_end_u32,
+            precomputed_cluster_count,
+        )
+    }
+
+    fn finish_after_negated_peel_attempt(
+        &self,
+        running_base: RunningBase<'_>,
+        spec: ExactMemberPass3ASpec<'_>,
+        refinement: Pass3ARefinementSpec<'_>,
+        decode_refinement: ActiveDecodeRefinement<'_>,
+        len_gate: Pass3ALenGate,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let view = self.reader().index_view();
+        let multi_end_u32 = u32::try_from(view.header().multi_member_seq_end).unwrap_or(u32::MAX);
+        let has_post_peel_decode_work =
+            spec.has_topology_sentinel_preds() || decode_refinement.has_work();
+        match self.try_peel_negated_pass3a(
+            running_base,
+            spec,
+            refinement.outer_ctx,
+            has_post_peel_decode_work,
+            precomputed_cluster_count,
+        )? {
+            NegatedPass3APeelOutcome::Completed(bm) => Ok(bm),
+            NegatedPass3APeelOutcome::ContinueAfterAllPeeled { active_base } => {
+                let peeled_spec = ExactMemberPass3ASpec {
+                    motif_preds: &[],
+                    terminal_preds: &[],
+                    ..spec
+                };
+                self.finish_pass3a_with_optional_partition(
+                    active_base,
+                    peeled_spec,
+                    decode_refinement,
+                    multi_end_u32,
+                    precomputed_cluster_count,
+                )
+            }
+            NegatedPass3APeelOutcome::ContinueInlineUnchanged { running_base } => self
+                .finish_inline_after_negated_plan(
+                    running_base,
+                    spec,
+                    refinement,
+                    decode_refinement,
+                    len_gate,
+                    precomputed_cluster_count,
+                ),
+            NegatedPass3APeelOutcome::ContinueInlineFiltered {
+                running_base,
+                rem_motifs,
+                rem_terminals,
+            } => {
+                let rem_spec = ExactMemberPass3ASpec {
+                    motif_preds: &rem_motifs,
+                    terminal_preds: &rem_terminals,
+                    ..spec
+                };
+                self.finish_inline_after_negated_plan(
+                    running_base,
+                    rem_spec,
+                    refinement,
+                    decode_refinement,
+                    len_gate,
+                    precomputed_cluster_count,
+                )
+            }
+        }
+    }
+
+    fn finish_inline_after_negated_plan(
+        &self,
+        running_base: RunningBase<'_>,
+        spec: ExactMemberPass3ASpec<'_>,
+        refinement: Pass3ARefinementSpec<'_>,
+        decode_refinement: ActiveDecodeRefinement<'_>,
+        len_gate: Pass3ALenGate,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let view = self.reader().index_view();
+        if matches!(running_base, RunningBase::UnfilteredUniverse)
+            && can_use_unfiltered_centroid_motif_fastpath(
+                &view,
+                None,
+                spec,
+                refinement,
+                TerminiScanFilter::FULL,
+                len_gate,
+            )
+        {
+            *precomputed_cluster_count = None;
+            return self.eval_unfiltered_centroid_motifs(spec.motif_preds, len_gate.bounds);
+        }
+        let active_base = running_base.into_cow(self, spec.scope);
+        let multi_end_u32 = u32::try_from(view.header().multi_member_seq_end).unwrap_or(u32::MAX);
+        self.finish_pass3a_with_optional_partition(
+            active_base,
+            spec,
+            decode_refinement,
+            multi_end_u32,
+            precomputed_cluster_count,
+        )
+    }
+
+    fn finish_pass3a_with_optional_partition(
+        &self,
+        active_base: std::borrow::Cow<'_, RoaringBitmap>,
+        spec: ExactMemberPass3ASpec<'_>,
+        decode_refinement: ActiveDecodeRefinement<'_>,
+        multi_end_u32: u32,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let view = self.reader().index_view();
+        let soa_opt = view.soa_biophys();
         let (active_base, decided_non_sentinel) = if spec.motif_preds.is_empty()
             && spec.terminal_preds.is_empty()
             && (soa_opt.is_some() || decode_refinement.has_work())
@@ -319,11 +581,11 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             decided_non_sentinel,
             spec,
             decode_refinement,
-            u32::try_from(view.header().multi_member_seq_end).unwrap_or(u32::MAX),
+            multi_end_u32,
         )
     }
 
-    fn finish_pass3a_decode_stage(
+    pub(super) fn finish_pass3a_decode_stage(
         &self,
         active_base: std::borrow::Cow<'_, RoaringBitmap>,
         decided_non_sentinel: Option<RoaringBitmap>,
@@ -426,18 +688,13 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         spec: ExactMemberPass3ASpec<'_>,
         refinement: Pass3ARefinementSpec<'_>,
         eff_termini: TerminiScanFilter,
-        seq_len_bounds: Option<SeqLenInterval>,
+        len_gate: Pass3ALenGate,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> SoaPreGateOutcome<'b> {
         let reader = self.reader();
         let has_refinement = !refinement.is_empty();
         let has_soa = reader.index_view().soa_biophys().is_some();
-        let needs_soa_len_gate = has_soa
-            && seq_len_bounds.is_some_and(|iv| {
-                iv.has_upper_bound()
-                    || spec.has_topology_sentinel_preds()
-                    || refinement.has_active_mw_exact_spec()
-            });
+        let needs_soa_len_gate = soa_len_gate_needed(has_soa, spec, refinement, len_gate);
         let no_post_soa_preds = !spec.has_post_soa_preds() && !has_refinement;
         if (spec.compiled_biophys.is_empty() && !needs_soa_len_gate && !eff_termini.is_active())
             || (!has_soa
@@ -448,7 +705,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             let base = if let Some(bm) = candidates {
                 std::borrow::Cow::Borrowed(bm)
             } else {
-                std::borrow::Cow::Owned(self.full_universe_bitmap())
+                std::borrow::Cow::Owned(self.materialize_unfiltered_base(spec.scope))
             };
             if no_post_soa_preds {
                 return SoaPreGateOutcome::Completed(base.into_owned());
@@ -458,7 +715,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let cfg = SoaBiophysScanConfig {
             compiled_biophys: spec.compiled_biophys,
             cluster_bounds: ClusterMetaBounds::FULL,
-            seq_len_bounds,
+            seq_len_bounds: len_gate.bounds,
             member_bounds: MemberSimilarityBounds::FULL,
             termini: eff_termini,
             flags: SoaScanFlags::INCLUDE_SINGLETONS
@@ -1058,13 +1315,19 @@ impl MemberMotifChunkScratch {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct ActiveDecodeRefinement<'a> {
+pub(super) struct ActiveDecodeRefinement<'a> {
     float_boundary_specs: &'a [FloatBoundarySpec<'a>],
     active_float_mask: u32,
     legacy_biophys_sentinels: &'a [OverflowPredEntry<'a>],
 }
 
 impl ActiveDecodeRefinement<'_> {
+    pub(super) const EMPTY: Self = Self {
+        float_boundary_specs: &[],
+        active_float_mask: 0,
+        legacy_biophys_sentinels: &[],
+    };
+
     #[inline]
     const fn has_work(&self) -> bool {
         self.active_float_mask != 0 || !self.legacy_biophys_sentinels.is_empty()
@@ -1162,25 +1425,56 @@ fn exact_pct_display_rounded(count: u16, seq_len: u16) -> f32 {
 }
 
 #[inline]
+fn soa_len_gate_needed(
+    has_soa: bool,
+    spec: ExactMemberPass3ASpec<'_>,
+    refinement: Pass3ARefinementSpec<'_>,
+    len_gate: Pass3ALenGate,
+) -> bool {
+    has_soa
+        && len_gate.bounds.is_some_and(|iv| {
+            iv.has_upper_bound()
+                || (len_gate.mode == LenPreGateMode::FullInterval && iv.min() > 1)
+                || spec.has_topology_sentinel_preds()
+                || refinement.has_active_mw_exact_spec()
+        })
+}
+
+#[inline]
 fn can_use_unfiltered_centroid_motif_fastpath(
     view: &pvault_storage::format::PinnedIndexView<'_>,
     candidates: Option<&RoaringBitmap>,
     spec: ExactMemberPass3ASpec<'_>,
     refinement: Pass3ARefinementSpec<'_>,
     eff_termini: TerminiScanFilter,
+    len_gate: Pass3ALenGate,
 ) -> bool {
+    let has_pos_syncmer = spec.motif_preds.iter().any(|&(pat, pol)| {
+        matches!(pol, PredicatePolarity::Positive)
+            && crate::prosite::pattern_uses_syncmer_shortlist_o1(view, pat)
+    });
+    let has_soa = view.soa_biophys().is_some();
+    let blocked_by_full_len_gate = len_gate.mode == LenPreGateMode::FullInterval
+        && has_soa
+        && len_gate
+            .bounds
+            .is_some_and(|iv| iv.min() > 1 || iv.has_upper_bound())
+        && !has_pos_syncmer;
+    let blocked_by_legacy_negated = !has_soa
+        && spec
+            .motif_preds
+            .iter()
+            .any(|&(_, pol)| matches!(pol, PredicatePolarity::Negated));
     !eff_termini.is_active()
+        && !blocked_by_full_len_gate
+        && !blocked_by_legacy_negated
         && candidates.is_none()
         && spec.scope.only_centroids
         && !spec.motif_preds.is_empty()
         && spec.terminal_preds.is_empty()
         && !spec.has_topology_sentinel_preds()
         && refinement.is_empty()
-        && (spec.compiled_biophys.is_empty()
-            || spec.motif_preds.iter().any(|&(pat, pol)| {
-                matches!(pol, PredicatePolarity::Positive)
-                    && crate::prosite::pattern_uses_syncmer_shortlist_o1(view, pat)
-            }))
+        && (spec.compiled_biophys.is_empty() || has_pos_syncmer)
 }
 
 fn run_pass3a_ram_refinements<'a, 'b>(

@@ -138,7 +138,7 @@ pub(crate) fn is_complement_tier0_expr(expr: &FilterExpr) -> bool {
     }
 }
 
-fn is_stats_populated_for_metric(
+pub(in crate::dsl::eval::fused) fn is_stats_populated_for_metric(
     cp: &CompiledBiophysPredicate,
     stats: Option<&VaultColumnStats>,
 ) -> bool {
@@ -711,7 +711,7 @@ pub(super) fn longest_idr_sentinel_status(np: &NumericPredicate<u16>) -> (bool, 
     }
 }
 
-pub(super) fn combine_damped_correlation_groups(
+pub(in crate::dsl::eval::fused) fn combine_damped_correlation_groups(
     groups: &mut [Vec<u16>; CorrelationGroup::COUNT],
 ) -> u16 {
     let mut overall_survival = 1.0_f64;
@@ -744,7 +744,7 @@ pub(super) fn combine_damped_correlation_groups(
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum CorrelationGroup {
+pub(in crate::dsl::eval::fused) enum CorrelationGroup {
     LengthMass = 0,
     HydrophobicityTm = 1,
     Electrostatics = 2,
@@ -758,9 +758,9 @@ pub(super) enum CorrelationGroup {
 const _: () = assert!(core::mem::size_of::<Option<CorrelationGroup>>() == 1);
 
 impl CorrelationGroup {
-    pub(super) const COUNT: usize = 8;
+    pub(in crate::dsl::eval::fused) const COUNT: usize = 8;
 
-    pub(super) const fn of_metric(metric: BiophysicsMetric) -> Self {
+    pub(in crate::dsl::eval::fused) const fn of_metric(metric: BiophysicsMetric) -> Self {
         match metric {
             BiophysicsMetric::MolecularWeightDa => Self::LengthMass,
             BiophysicsMetric::Gravy

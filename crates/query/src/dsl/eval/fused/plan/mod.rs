@@ -9,10 +9,12 @@ mod tests;
 pub(crate) use advisor::{
     Tier0IndexAdvisor, Tier0SubCost, estimate_tier0_expr_cardinality, tier0_sort_key,
 };
-#[cfg(test)]
-pub(crate) use bands_and_bounds::SYNTHETIC_MOTIF_SOA_MAX_SURVIVAL_PERMILLE;
+pub(in crate::dsl::eval::fused) use bands_and_bounds::{
+    CorrelationGroup, combine_damped_correlation_groups, is_stats_populated_for_metric,
+};
 pub(crate) use bands_and_bounds::{
-    TopologyBoundContext, compile_biophys_and_motif_bounds_with_len, is_complement_tier0_expr,
+    SYNTHETIC_MOTIF_SOA_MAX_SURVIVAL_PERMILLE, TopologyBoundContext,
+    compile_biophys_and_motif_bounds_with_len, is_complement_tier0_expr,
     numeric_pred_matches_u16_interval, numeric_pred_matches_u32_interval, p3d_pred_implies_has_3d,
 };
 
@@ -26,10 +28,7 @@ use pvault_core::predicates::{ChargeSentinelSide, SentinelOverlap, is_continuous
 use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry, SeqLenInterval};
 use pvault_storage::format::PinnedIndexView;
 
-use self::bands_and_bounds::{
-    CorrelationGroup, combine_damped_correlation_groups, expr_contains_cold_description,
-    longest_idr_sentinel_status,
-};
+use self::bands_and_bounds::{expr_contains_cold_description, longest_idr_sentinel_status};
 use crate::dsl::ast::{
     CanonicalFilterField, ConformationFilter, DiscreteBounds, EvalCostTier, FieldPredicate,
     FilterExpr, FloatPrecisionPolicy, NumericPredicate, PredicatePolarity, StringMatchPredicate,
@@ -1134,6 +1133,18 @@ impl<'a> FusedAndPlan<'a> {
             || self.min_tm_implied_seq_len > 0
             || !self.pct_id_preds.is_empty()
             || !self.cov_preds.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn enforced_len_bounds(&self) -> Option<SeqLenInterval> {
+        if self.hoisted_len_bounds.is_empty() {
+            return None;
+        }
+        let mut merged = SeqLenInterval::FULL;
+        for &iv in &self.hoisted_len_bounds {
+            merged = merged.intersect(iv)?;
+        }
+        (merged != SeqLenInterval::FULL).then_some(merged)
     }
 
     #[inline]
