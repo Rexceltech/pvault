@@ -12,6 +12,8 @@ pub(super) enum Token<'a> {
     Number(&'a str),
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     Comma,
     Semicolon,
     Bang,
@@ -105,6 +107,8 @@ fn lex_operator_or_punct(rem: &[u8]) -> Option<(Token<'static>, usize)> {
     match rem {
         [b'(', ..] => Some((Token::LParen, 1)),
         [b')', ..] => Some((Token::RParen, 1)),
+        [b'[', ..] => Some((Token::LBracket, 1)),
+        [b']', ..] => Some((Token::RBracket, 1)),
         [b',', ..] => Some((Token::Comma, 1)),
         [b';', ..] => Some((Token::Semicolon, 1)),
         [b'.', b'.', b'=', ..] => Some((Token::DotDotEq, 3)),
@@ -233,16 +237,16 @@ fn lex_number_or_ident<'a>(
     }
 
     // Check for scientific notation exponent (`1e5`, `1e-2`, `-1.5E+3`, `+1e-2`) when NOT
-    // followed by an identifier letter/underscore (so PDB IDs like `1e23_A` stay `Token::Ident`),
-    // while terminating cleanly before an unspaced `/*` block comment (`1e5/*note*/`).
+    // followed by an identifier/accession/glob continuation (so `1e23_A`, `1e2-like`, `1e23.1`,
+    // `1e5*` stay `Token::Ident`), while terminating cleanly before `..`/`..=`, `/*`, or `--`.
     if let Some(exp_end) = try_scan_scientific_exponent(bytes, *pos) {
-        let followed_by_ident = exp_end < len
-            && !starts_block_comment(bytes, exp_end)
-            && (bytes[exp_end].is_ascii_alphabetic() || matches!(bytes[exp_end], b'_' | b'/'));
-        if !followed_by_ident || b == b'-' || b == b'+' {
+        if b == b'-' || b == b'+' || !is_scientific_ident_continuation(bytes, exp_end) {
             *pos = exp_end;
             return Token::Number(&input[start..*pos]);
         }
+        *pos = exp_end;
+        scan_number_ident_tail(bytes, pos);
+        return Token::Ident(&input[start..*pos]);
     }
 
     // If immediately followed by alphabetic/underscore (e.g. `9606_HUMAN` or `3di` or `1e23_A`),
@@ -257,21 +261,45 @@ fn lex_number_or_ident<'a>(
                 && (bytes[*pos] == b'-'
                     || (bytes[*pos] == b'.' && (*pos + 1 >= len || bytes[*pos + 1] != b'.')))));
     if b != b'-' && b != b'+' && is_ec_or_ident_tail {
-        while *pos < len
-            && (bytes[*pos].is_ascii_alphanumeric()
-                || matches!(bytes[*pos], b'_' | b'-' | b'.' | b'/' | b'%' | b'*'))
-        {
-            if bytes[*pos] == b'.' && *pos + 1 < len && bytes[*pos + 1] == b'.' {
-                break;
-            }
-            if starts_block_comment(bytes, *pos) || starts_inline_line_comment(bytes, *pos) {
-                break;
-            }
-            *pos += 1;
-        }
+        scan_number_ident_tail(bytes, pos);
         Token::Ident(&input[start..*pos])
     } else {
         Token::Number(&input[start..*pos])
+    }
+}
+
+/// Returns `true` when an unsigned scientific-notation candidate (ending at `exp_end`) continues
+/// immediately into an unquoted identifier, accession, or glob (e.g. `1e2-like`, `1e23.1`, `1e5*`),
+/// while preserving `..`/`..=` range operators and `/*` / `--` inline comments.
+#[inline]
+fn is_scientific_ident_continuation(bytes: &[u8], exp_end: usize) -> bool {
+    let len = bytes.len();
+    if exp_end >= len
+        || starts_block_comment(bytes, exp_end)
+        || starts_inline_line_comment(bytes, exp_end)
+    {
+        return false;
+    }
+    let next = bytes[exp_end];
+    next.is_ascii_alphabetic()
+        || matches!(next, b'_' | b'/' | b'*' | b'-' | b'%')
+        || (next == b'.' && (exp_end + 1 >= len || bytes[exp_end + 1] != b'.'))
+}
+
+#[inline]
+fn scan_number_ident_tail(bytes: &[u8], pos: &mut usize) {
+    let len = bytes.len();
+    while *pos < len
+        && (bytes[*pos].is_ascii_alphanumeric()
+            || matches!(bytes[*pos], b'_' | b'-' | b'.' | b'/' | b'%' | b'*'))
+    {
+        if bytes[*pos] == b'.' && *pos + 1 < len && bytes[*pos + 1] == b'.' {
+            break;
+        }
+        if starts_block_comment(bytes, *pos) || starts_inline_line_comment(bytes, *pos) {
+            break;
+        }
+        *pos += 1;
     }
 }
 
@@ -324,36 +352,99 @@ fn try_scan_scientific_exponent(bytes: &[u8], pos: usize) -> Option<usize> {
 #[inline]
 fn lex_ident<'a>(input: &'a str, bytes: &[u8], start: usize, pos: &mut usize) -> Token<'a> {
     let len = bytes.len();
-    let b = bytes[start];
     *pos += 1;
-    if b != b'*' {
-        while *pos < len
-            && (bytes[*pos].is_ascii_alphanumeric()
-                || matches!(
-                    bytes[*pos],
-                    b'_' | b'-' | b'.' | b'/' | b'%' | b'~' | b'{' | b'}' | b'*'
-                ))
-        {
-            if bytes[*pos] == b'.' && *pos + 1 < len && bytes[*pos + 1] == b'.' {
-                break;
-            }
-            if bytes[*pos] == b'~' && *pos + 1 < len && bytes[*pos + 1] == b'=' {
-                break;
-            }
-            if starts_block_comment(bytes, *pos) || starts_inline_line_comment(bytes, *pos) {
-                break;
-            }
-            if bytes[*pos] == b'-'
-                && *pos + 1 < len
-                && (bytes[*pos + 1].is_ascii_digit()
-                    || bytes[*pos + 1].is_ascii_whitespace()
-                    || matches!(bytes[*pos + 1], b'-' | b'+'))
-                && crate::dsl::ast::CanonicalFilterField::parse_str(&input[start..*pos]).is_some()
-            {
-                break;
-            }
-            *pos += 1;
+    while *pos < len
+        && (bytes[*pos].is_ascii_alphanumeric()
+            || matches!(
+                bytes[*pos],
+                b'_' | b'-' | b'.' | b'/' | b'%' | b'~' | b'{' | b'}' | b'*'
+            ))
+    {
+        if bytes[*pos] == b'.' && *pos + 1 < len && bytes[*pos + 1] == b'.' {
+            break;
         }
+        if bytes[*pos] == b'~' && *pos + 1 < len && bytes[*pos + 1] == b'=' {
+            break;
+        }
+        if starts_block_comment(bytes, *pos) || starts_inline_line_comment(bytes, *pos) {
+            break;
+        }
+        if bytes[*pos] == b'-'
+            && *pos + 1 < len
+            && (bytes[*pos + 1].is_ascii_digit()
+                || bytes[*pos + 1].is_ascii_whitespace()
+                || matches!(bytes[*pos + 1], b'-' | b'+'))
+            && crate::dsl::ast::CanonicalFilterField::parse_str(&input[start..*pos]).is_some()
+        {
+            break;
+        }
+        *pos += 1;
     }
     Token::Ident(&input[start..*pos])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lexer_brackets_wildcards_and_scientific_disambiguation() {
+        let bracket_toks: Vec<Token<'_>> = tokenize("[a, b]")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.tok)
+            .collect();
+        assert_eq!(
+            bracket_toks,
+            vec![
+                Token::LBracket,
+                Token::Ident("a"),
+                Token::Comma,
+                Token::Ident("b"),
+                Token::RBracket,
+            ]
+        );
+
+        let wild_toks: Vec<Token<'_>> = tokenize("*KINASE *TP53* TP* * */*note*/ *KINASE--note")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.tok)
+            .collect();
+        assert_eq!(
+            wild_toks,
+            vec![
+                Token::Ident("*KINASE"),
+                Token::Ident("*TP53*"),
+                Token::Ident("TP*"),
+                Token::Ident("*"),
+                Token::Ident("*"),
+                Token::Ident("*KINASE"),
+            ]
+        );
+
+        let sci_toks: Vec<Token<'_>> =
+            tokenize("1e2-like 1e+2-like 1e23.1 1e5* 1e23 1.5e-3 1e5..1e6 1e2..=1e3 1e5--note")
+                .unwrap()
+                .into_iter()
+                .map(|t| t.tok)
+                .collect();
+        assert_eq!(
+            sci_toks,
+            vec![
+                Token::Ident("1e2-like"),
+                Token::Ident("1e+2-like"),
+                Token::Ident("1e23.1"),
+                Token::Ident("1e5*"),
+                Token::Number("1e23"),
+                Token::Number("1.5e-3"),
+                Token::Number("1e5"),
+                Token::DotDot,
+                Token::Number("1e6"),
+                Token::Number("1e2"),
+                Token::DotDotEq,
+                Token::Number("1e3"),
+                Token::Number("1e5"),
+            ]
+        );
+    }
 }

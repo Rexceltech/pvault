@@ -1942,3 +1942,226 @@ fn test_accession_stem_isolation_and_literal_ec_dash_monotonicity() {
     assert_eq!(eval("ec = '2.4.1.*'"), vec![0, 1, 2]);
     assert_eq!(eval("ec ^= '2.4.1.'"), vec![0, 1, 2]);
 }
+
+#[test]
+fn test_cytosolic_cys_free_preset_eval_excludes_neutral_pi_zone() {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+    use pvault_core::biophysics::BiophysicsSummaryDto;
+    use pvault_core::types::{EntropyBin, PolypeptideSlice, Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+    use std::sync::Arc;
+
+    // Three Cys-free, soluble (GRAVY < -0.2, max_hydro_19 < 1.2), high-complexity (entropy >= 3.2)
+    // synthetic proteins spanning acidic (pI < 6.5), neutral (6.5 <= pI <= 8.0), and basic (pI > 8.0).
+    let sequences = [
+        ("ACIDIC_1", "DEQNSGTYAPVDENQSKTGPEDQNSTHGAVDEQNSKT"),
+        ("NEUTRAL_1", "DNQSKHGRTYAPVDEQNSKTHGRVDENQSKHGQTAV"),
+        ("BASIC_1", "KRQNSGTYAPVKRQNSTGHAVKRQNSGTYAPVKRQN"),
+    ];
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vault_path = tmp.path().join("cytosolic_pi_zone.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    let mut computed_pis = Vec::new();
+    for (acc, ascii) in sequences {
+        let seq: Vec<Residue> = ascii.bytes().filter_map(Residue::from_ascii).collect();
+        let bio = BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::full_length(&seq));
+        assert_eq!(bio.cys_count, 0, "{acc} must be Cys-free");
+        assert!(bio.gravy < -0.2, "{acc} gravy={} must be < -0.2", bio.gravy);
+        assert!(
+            bio.max_hydro_19 < 1.2,
+            "{acc} max_hydro_19={} must be < 1.2",
+            bio.max_hydro_19
+        );
+        assert!(
+            bio.seq_entropy >= 3.2,
+            "{acc} entropy={} must be >= 3.2",
+            bio.seq_entropy
+        );
+        computed_pis.push(bio.pi);
+        let slen = u16::try_from(seq.len()).unwrap();
+        writer
+            .add_cluster(IngestCluster {
+                family_accession: acc.to_owned(),
+                family_id_name: String::new(),
+                col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+                centroid: seq,
+                members: vec![IngestMember::centroid(
+                    acc.to_owned(),
+                    "synthetic".to_owned(),
+                    None,
+                    slen,
+                )],
+            })
+            .unwrap();
+    }
+    assert!(computed_pis[0] < 6.5, "acidic pI={}", computed_pis[0]);
+    assert!(
+        (6.5..=8.0).contains(&computed_pis[1]),
+        "neutral pI={}",
+        computed_pis[1]
+    );
+    assert!(computed_pis[2] > 8.0, "basic pI={}", computed_pis[2]);
+    writer.finish(&vault_path).unwrap();
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
+    let env = ReaderOnlyDslEnv(reader);
+    let expr = FilterExpr::parse("@preset:cytosolic_cys_free").unwrap();
+    for ctx in [
+        crate::dsl::eval::EvalContext::quantized(),
+        crate::dsl::eval::EvalContext::new(FilterFloatPrecision::Exact),
+    ] {
+        let hits: Vec<u32> = DslEval::new(&env, ctx)
+            .evaluate_filter_expr(&expr)
+            .unwrap()
+            .iter()
+            .collect();
+        assert_eq!(
+            hits,
+            vec![0, 2],
+            "cytosolic_cys_free must accept acidic/basic proteins and exclude neutral pI 6.5..=8.0"
+        );
+    }
+}
+
+fn write_zero_family_fixture_vault(vault_path: &std::path::Path) {
+    use pvault_core::types::{EntropyBin, Residue, TopologyMode};
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    for (idx, ascii) in [
+        "ACDEFGHIKLMNPQRSTVWY",
+        "MNPQRSTVWYACDEFGHIKL",
+        "GHIKLMNPQRSTVWYACDEF",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq: Vec<Residue> = ascii.bytes().filter_map(Residue::from_ascii).collect();
+        let slen = u16::try_from(seq.len()).unwrap();
+        writer
+            .add_cluster(IngestCluster {
+                family_accession: String::new(),
+                family_id_name: String::new(),
+                col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+                centroid: seq,
+                members: vec![IngestMember::centroid(
+                    format!("NOFAM_{idx}"),
+                    "no family".to_owned(),
+                    None,
+                    slen,
+                )],
+            })
+            .unwrap();
+    }
+    writer.finish(vault_path).unwrap();
+}
+
+#[test]
+fn test_zero_family_vault_family_id_negation_parity() {
+    use crate::dsl::eval::DslEval;
+    use crate::dsl::eval::context::ReaderOnlyDslEnv;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::metadata::FamilyMappingMode;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use std::sync::Arc;
+
+    // 1. Non-empty vault with 3 sequences and 0 assigned families (`family_count() == 0`).
+    let tmp = tempfile::tempdir().unwrap();
+    let vault_path = tmp.path().join("zero_families.pvault");
+    write_zero_family_fixture_vault(&vault_path);
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
+    assert_eq!(reader.metadata().num_seqs(), 3);
+    assert_eq!(reader.metadata().family_count(), 0);
+    assert_eq!(
+        reader.metadata().family_mapping_mode(),
+        FamilyMappingMode::GeneralDisjointBitmaps
+    );
+
+    let env = ReaderOnlyDslEnv(reader);
+    let eval = |q: &str| -> Vec<u32> {
+        let expr = FilterExpr::parse(q).unwrap();
+        DslEval::new(&env, crate::dsl::eval::EvalContext::quantized())
+            .evaluate_filter_expr(&expr)
+            .unwrap()
+            .iter()
+            .collect()
+    };
+
+    for pos_q in [
+        "family_id = 0",
+        "family_id = 1",
+        "family_id IN (0, 1, 2)",
+        "family_id BETWEEN 0 AND 5",
+        "family_id >= 0",
+        "seq_id IN (0, 2) AND family_id IN (1, 2)",
+    ] {
+        assert!(
+            eval(pos_q).is_empty(),
+            "expected empty result on zero-family vault for `{pos_q}`"
+        );
+    }
+
+    for (neg_q, not_q, expected) in [
+        ("family_id != 1", "NOT (family_id = 1)", vec![0, 1, 2]),
+        (
+            "family_id NOT IN (1, 2)",
+            "NOT (family_id IN (1, 2))",
+            vec![0, 1, 2],
+        ),
+        (
+            "family_id NOT BETWEEN 1 AND 2",
+            "NOT (family_id BETWEEN 1 AND 2)",
+            vec![0, 1, 2],
+        ),
+        (
+            "seq_id IN (0, 2) AND family_id != 1",
+            "seq_id IN (0, 2) AND NOT (family_id = 1)",
+            vec![0, 2],
+        ),
+        (
+            "seq_id IN (0, 2) AND family_id NOT IN (1, 2)",
+            "seq_id IN (0, 2) AND NOT (family_id IN (1, 2))",
+            vec![0, 2],
+        ),
+        (
+            "seq_id IN (0, 2) AND family_id NOT BETWEEN 0 AND 5",
+            "seq_id IN (0, 2) AND NOT (family_id BETWEEN 0 AND 5)",
+            vec![0, 2],
+        ),
+    ] {
+        let neg_res = eval(neg_q);
+        let not_res = eval(not_q);
+        assert_eq!(neg_res, expected, "unexpected result for `{neg_q}`");
+        assert_eq!(neg_res, not_res, "parity mismatch: `{neg_q}` vs `{not_q}`");
+    }
+
+    // 2. Completely empty vault (0 sequences, 0 families) returns empty for both positive & negated.
+    let empty_path = tmp.path().join("empty_vault.pvault");
+    VaultWriter::new(TopologyMode::Monolithic)
+        .finish(&empty_path)
+        .unwrap();
+    let empty_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&empty_path).unwrap()).unwrap());
+    assert_eq!(empty_reader.metadata().num_seqs(), 0);
+    assert_eq!(empty_reader.metadata().family_count(), 0);
+    let empty_env = ReaderOnlyDslEnv(empty_reader);
+    for q in [
+        "family_id = 1",
+        "family_id != 1",
+        "family_id NOT IN (1, 2)",
+        "NOT (family_id IN (1, 2))",
+    ] {
+        let expr = FilterExpr::parse(q).unwrap();
+        let hits = DslEval::new(&empty_env, crate::dsl::eval::EvalContext::quantized())
+            .evaluate_filter_expr(&expr)
+            .unwrap();
+        assert!(hits.is_empty(), "empty vault must return empty for `{q}`");
+    }
+}

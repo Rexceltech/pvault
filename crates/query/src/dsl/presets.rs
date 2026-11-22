@@ -135,7 +135,7 @@ pub const SCIENTIFIC_QUERY_PLAYBOOK: [QueryPresetEntry; 30] = [
         id: "cytosolic_cys_free",
         category: QueryPresetCategory::ConstructEngineering,
         title: "Cys-Free Soluble Cytosolic Expressors",
-        where_expr: "cys = 0 AND gravy < -0.2 AND max_hydro_19 < 1.2 AND pi IN 5.5..8.2 AND seq_entropy >= 3.2",
+        where_expr: "cys = 0 AND gravy < -0.2 AND max_hydro_19 < 1.2 AND pi NOT IN 6.5..8.0 AND seq_entropy >= 3.2",
         description: "Zero-cysteine, non-transmembrane, high-complexity proteins outside the neutral isoelectric precipitation zone for E. coli cytosolic expression",
         recommended_sort: Some("gravy_asc"),
     },
@@ -594,5 +594,41 @@ mod tests {
                 entry.where_expr
             );
         }
+    }
+
+    #[test]
+    fn test_cytosolic_cys_free_excludes_neutral_pi_precipitation_zone() {
+        let entry = resolve_query_preset("cytosolic_cys_free").unwrap();
+        assert!(
+            entry.where_expr.contains("pi NOT IN 6.5..8.0"),
+            "expected cytosolic_cys_free to exclude neutral pI precipitation zone: {}",
+            entry.where_expr
+        );
+        assert!(
+            !entry.where_expr.contains("pi IN 5.5..8.2"),
+            "legacy inverted pI range must be removed: {}",
+            entry.where_expr
+        );
+        let parsed = FilterExpr::parse(entry.where_expr).unwrap();
+        let FilterExpr::And(clauses) = parsed else {
+            panic!("expected conjunction for cytosolic_cys_free, got {parsed:?}");
+        };
+        let pi_pred = clauses
+            .iter()
+            .find_map(|c| match c {
+                FilterExpr::Pred(crate::dsl::ast::FieldPredicate::Biophysics1d {
+                    metric: pvault_core::biophysics::BiophysicsMetric::IsoelectricPoint,
+                    pred,
+                }) => Some(pred),
+                _ => None,
+            })
+            .expect("cytosolic_cys_free must include an isoelectric point predicate");
+        assert!(pi_pred.matches_f32(4.8));
+        assert!(pi_pred.matches_f32(6.49));
+        assert!(!pi_pred.matches_f32(6.5));
+        assert!(!pi_pred.matches_f32(7.4));
+        assert!(!pi_pred.matches_f32(8.0));
+        assert!(pi_pred.matches_f32(8.01));
+        assert!(pi_pred.matches_f32(9.5));
     }
 }
