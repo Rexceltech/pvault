@@ -790,7 +790,7 @@ impl fmt::Display for FilterSortOrder {
     }
 }
 
-/// Closed 6-variant sort order for cluster-grouped `WHERE` filter results
+/// Closed 8-variant sort order for cluster-grouped `WHERE` filter results
 /// (`Option<FilterClusterSortOrder>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -813,6 +813,12 @@ pub enum FilterClusterSortOrder {
     /// Shortest centroid sequence length first (`centroid_len` Asc, then `ClusterId` Asc).
     #[serde(alias = "seq_len_asc", alias = "len_asc")]
     CentroidLenAsc = 6,
+    /// Descending `ClusterId` order (largest `ClusterId` first, bounded by `MAX_SORT_WINDOW`).
+    #[serde(alias = "id_desc", alias = "seq_id_desc")]
+    ClusterIdDesc = 7,
+    /// Smallest total cluster member count first (`member_count` Asc, then `ClusterId` Asc).
+    #[serde(alias = "cluster_size_asc")]
+    MembersAsc = 8,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<FilterClusterSortOrder>>() == 1);
@@ -823,6 +829,7 @@ impl FilterClusterSortOrder {
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "cluster_id_asc" | "id_asc" | "seq_id_asc" | "default" => Some(Self::ClusterIdAsc),
+            "cluster_id_desc" | "id_desc" | "seq_id_desc" => Some(Self::ClusterIdDesc),
             "matched_members_desc" | "matched_member_count_desc" | "matched_desc" => {
                 Some(Self::MatchedMembersDesc)
             }
@@ -830,6 +837,7 @@ impl FilterClusterSortOrder {
                 Some(Self::MatchedMembersAsc)
             }
             "members_desc" | "cluster_size_desc" | "member_count_desc" => Some(Self::MembersDesc),
+            "members_asc" | "cluster_size_asc" | "member_count_asc" => Some(Self::MembersAsc),
             "centroid_len_desc" | "len_desc" | "seq_len_desc" | "length_desc" => {
                 Some(Self::CentroidLenDesc)
             }
@@ -846,9 +854,11 @@ impl FilterClusterSortOrder {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ClusterIdAsc => "cluster_id_asc",
+            Self::ClusterIdDesc => "cluster_id_desc",
             Self::MatchedMembersDesc => "matched_members_desc",
             Self::MatchedMembersAsc => "matched_members_asc",
             Self::MembersDesc => "members_desc",
+            Self::MembersAsc => "members_asc",
             Self::CentroidLenDesc => "len_desc",
             Self::CentroidLenAsc => "len_asc",
         }
@@ -865,9 +875,11 @@ impl FilterClusterSortOrder {
     ) -> core::cmp::Ordering {
         let primary = match self {
             Self::ClusterIdAsc => a.cluster_id.cmp(&b.cluster_id),
+            Self::ClusterIdDesc => b.cluster_id.cmp(&a.cluster_id),
             Self::MatchedMembersDesc => b.matched_member_count.cmp(&a.matched_member_count),
             Self::MatchedMembersAsc => a.matched_member_count.cmp(&b.matched_member_count),
             Self::MembersDesc => b.member_count.cmp(&a.member_count),
+            Self::MembersAsc => a.member_count.cmp(&b.member_count),
             Self::CentroidLenDesc => b.centroid_len.cmp(&a.centroid_len),
             Self::CentroidLenAsc => a.centroid_len.cmp(&b.centroid_len),
         };

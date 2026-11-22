@@ -301,10 +301,14 @@ fn test_homolog_sort_clusters_permutation_parity_with_ties() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "Exhaustive bitwise parity test across all 6 FilterClusterSortOrder variants on Range A + Range B"
+    reason = "Exhaustive bitwise parity test across all 8 FilterClusterSortOrder variants on Range A + Range B + federated merge"
 )]
-fn test_all_6_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result<()> {
-    use crate::dsl::FilterClusterSortOrder;
+fn test_all_8_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result<()> {
+    use crate::dsl::{FilterClusterSortOrder, MAX_SORT_WINDOW};
+    use crate::service::discovery::{
+        FederatedClusterFilterPageRequest, federated_filter_clusters_with_summary,
+        validate_cluster_sort_window,
+    };
 
     let sto = concat!(
         "# STOCKHOLM 1.0\n",
@@ -359,9 +363,11 @@ fn test_all_6_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow:
 
     let cluster_sorts = [
         FilterClusterSortOrder::ClusterIdAsc,
+        FilterClusterSortOrder::ClusterIdDesc,
         FilterClusterSortOrder::MatchedMembersDesc,
         FilterClusterSortOrder::MatchedMembersAsc,
         FilterClusterSortOrder::MembersDesc,
+        FilterClusterSortOrder::MembersAsc,
         FilterClusterSortOrder::CentroidLenDesc,
         FilterClusterSortOrder::CentroidLenAsc,
     ];
@@ -375,21 +381,7 @@ fn test_all_6_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow:
         );
         for csort in cluster_sorts {
             let mut expected = baseline_all.clone();
-            expected.sort_by(|a, b| {
-                let primary = match csort {
-                    FilterClusterSortOrder::ClusterIdAsc => a.cluster_id.cmp(&b.cluster_id),
-                    FilterClusterSortOrder::MatchedMembersDesc => {
-                        b.matched_member_count.cmp(&a.matched_member_count)
-                    }
-                    FilterClusterSortOrder::MatchedMembersAsc => {
-                        a.matched_member_count.cmp(&b.matched_member_count)
-                    }
-                    FilterClusterSortOrder::MembersDesc => b.member_count.cmp(&a.member_count),
-                    FilterClusterSortOrder::CentroidLenDesc => b.centroid_len.cmp(&a.centroid_len),
-                    FilterClusterSortOrder::CentroidLenAsc => a.centroid_len.cmp(&b.centroid_len),
-                };
-                primary.then_with(|| a.cluster_id.cmp(&b.cluster_id))
-            });
+            expected.sort_by(|a, b| csort.compare_records(a, b));
 
             for &(offset, limit) in &[(0u64, 10u16), (0, 2), (1, 2), (2, 5), (0, 0), (10, 3)] {
                 let actual = service.materialize_filtered_cluster_page(bm, offset, limit, csort);
@@ -409,6 +401,40 @@ fn test_all_6_filter_cluster_sort_orders_bitwise_parity_with_oracle() -> anyhow:
                 );
             }
         }
+    }
+
+    // Federated two-vault merge parity + MAX_SORT_WINDOW guard for ClusterIdDesc & MembersAsc.
+    let services = vec![("vault_a", service.clone()), ("vault_b", service.clone())];
+    let spec = MetadataFilterSpec::new(FilterExpr::parse("tax_id = 9606")?);
+    let (_, fed_base) = federated_filter_clusters_with_summary(
+        &services,
+        &spec,
+        FederatedClusterFilterPageRequest::new(0, 100, FilterClusterSortOrder::ClusterIdAsc),
+    )?;
+    for csort in [
+        FilterClusterSortOrder::ClusterIdDesc,
+        FilterClusterSortOrder::MembersAsc,
+    ] {
+        assert!(validate_cluster_sort_window(MAX_SORT_WINDOW, 1, csort).is_err());
+        let mut expected = fed_base.clone();
+        expected.sort_by(|a, b| csort.compare_records(a, b));
+        let (_, actual) = federated_filter_clusters_with_summary(
+            &services,
+            &spec,
+            FederatedClusterFilterPageRequest::new(1, 5, csort),
+        )?;
+        let actual_keys: Vec<(Option<&str>, u32, u32)> = actual
+            .iter()
+            .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+            .collect();
+        let expected_keys: Vec<(Option<&str>, u32, u32)> = expected[1..6]
+            .iter()
+            .map(|r| (r.vault.as_deref(), r.cluster_id, r.member_count))
+            .collect();
+        assert_eq!(
+            actual_keys, expected_keys,
+            "Federated cluster sort parity mismatch for csort={csort:?}"
+        );
     }
 
     Ok(())

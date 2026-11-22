@@ -19,9 +19,11 @@ use std::sync::OnceLock;
 
 const BENCH_CLUSTER_SORT_ORDERS: &[FilterClusterSortOrder] = &[
     FilterClusterSortOrder::ClusterIdAsc,
+    FilterClusterSortOrder::ClusterIdDesc,
     FilterClusterSortOrder::MatchedMembersDesc,
     FilterClusterSortOrder::MatchedMembersAsc,
     FilterClusterSortOrder::MembersDesc,
+    FilterClusterSortOrder::MembersAsc,
     FilterClusterSortOrder::CentroidLenDesc,
     FilterClusterSortOrder::CentroidLenAsc,
 ];

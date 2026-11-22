@@ -660,9 +660,9 @@ fn read_sort_and_projections_schema() -> Value {
                 "sheet_pct_desc / sheet_pct_asc"
             ],
             "pvault_query_group_by_cluster": [
-                "cluster_id_asc",
+                "cluster_id_asc / cluster_id_desc",
                 "matched_members_desc / matched_members_asc",
-                "members_desc",
+                "members_desc / members_asc",
                 "centroid_len_desc / centroid_len_asc"
             ],
             "pvault_search_homologs_1d": [

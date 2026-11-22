@@ -1052,7 +1052,7 @@ fn is_structures_target(raw: &str) -> bool {
         || raw.eq_ignore_ascii_case("structures.p3d")
 }
 
-const VALID_CLUSTER_SORTS_HINT: &str = "cluster_id_asc, matched_members_desc, matched_members_asc, members_desc, centroid_len_desc, centroid_len_asc";
+const VALID_CLUSTER_SORTS_HINT: &str = "cluster_id_asc, cluster_id_desc, matched_members_desc, matched_members_asc, members_desc, members_asc, centroid_len_desc, centroid_len_asc";
 const VALID_STRUCTURE_SORTS_HINT: &str = "plddt_desc/asc, resolution_asc/desc, hinge_rmsd_desc/asc, helix_pct_desc/asc, sheet_pct_desc/asc, len_asc/desc, or 1D biophysical sort keys (gravy, pi, charge, mw, etc.)";
 
 fn resolve_raw_order_by_clause(

@@ -1556,10 +1556,12 @@ fn test_query_statement_group_by_cluster_grammar_and_rejections() {
         FilterDescriptionPolicy::IncludeDescription
     );
 
-    // All 6 valid cluster sort keys + SQL aliases
+    // All 8 valid cluster sort keys + SQL aliases
     for (clause, expected) in [
         ("cluster_id_asc", FilterClusterSortOrder::ClusterIdAsc),
         ("cluster_id ASC", FilterClusterSortOrder::ClusterIdAsc),
+        ("cluster_id_desc", FilterClusterSortOrder::ClusterIdDesc),
+        ("cluster_id DESC", FilterClusterSortOrder::ClusterIdDesc),
         (
             "matched_members_desc",
             FilterClusterSortOrder::MatchedMembersDesc,
@@ -1575,6 +1577,10 @@ fn test_query_statement_group_by_cluster_grammar_and_rejections() {
         ("matched ASC", FilterClusterSortOrder::MatchedMembersAsc),
         ("members_desc", FilterClusterSortOrder::MembersDesc),
         ("cluster_size DESC", FilterClusterSortOrder::MembersDesc),
+        ("members_asc", FilterClusterSortOrder::MembersAsc),
+        ("members ASC", FilterClusterSortOrder::MembersAsc),
+        ("cluster_size ASC", FilterClusterSortOrder::MembersAsc),
+        ("member_count ASC", FilterClusterSortOrder::MembersAsc),
         ("centroid_len_desc", FilterClusterSortOrder::CentroidLenDesc),
         ("len DESC", FilterClusterSortOrder::CentroidLenDesc),
         ("centroid_len_asc", FilterClusterSortOrder::CentroidLenAsc),
@@ -1592,8 +1598,8 @@ fn test_query_statement_group_by_cluster_grammar_and_rejections() {
         "FROM sprot GROUP BY cluster GROUP BY cluster",
         "FROM sprot GROUP BY cluster ORDER BY gravy DESC",
         "FROM sprot GROUP BY cluster ORDER BY seq_id ASC",
-        "FROM sprot GROUP BY cluster ORDER BY cluster_id DESC",
-        "FROM sprot GROUP BY cluster ORDER BY members ASC",
+        "FROM sprot GROUP BY cluster ORDER BY seq_id DESC",
+        "FROM sprot GROUP BY cluster ORDER BY id DESC",
         "FROM sprot GROUP BY cluster ORDER BY matched_members_desc, members_desc",
         "FROM sprot GROUP BY cluster SELECT accession, gravy",
         "FROM sprot SELECT matched_member_count",
@@ -2201,6 +2207,10 @@ fn test_dsl_audit_m5_l2_strict_grammar_and_preset_context() {
         (
             "FROM sprot GROUP BY cluster ORDER BY cluster_id",
             FilterClusterSortOrder::ClusterIdAsc,
+        ),
+        (
+            "FROM sprot GROUP BY cluster ORDER BY members",
+            FilterClusterSortOrder::MembersAsc,
         ),
     ] {
         let parsed = QueryStatement::parse(q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));

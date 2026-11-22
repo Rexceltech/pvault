@@ -766,7 +766,9 @@ impl<S: VaultStorage> VaultService<S> {
                 range_a_count += 1;
                 let primary_rank = match sort {
                     FilterClusterSortOrder::ClusterIdAsc => raw_cid,
+                    FilterClusterSortOrder::ClusterIdDesc => !raw_cid,
                     FilterClusterSortOrder::MembersDesc => !meta.member_count,
+                    FilterClusterSortOrder::MembersAsc => meta.member_count,
                     FilterClusterSortOrder::CentroidLenDesc => u32::from(!meta.centroid_len),
                     FilterClusterSortOrder::CentroidLenAsc => u32::from(meta.centroid_len),
                     FilterClusterSortOrder::MatchedMembersDesc => {
@@ -917,7 +919,9 @@ impl<S: VaultStorage> VaultService<S> {
             FilterClusterSortOrder::ClusterIdAsc
             | FilterClusterSortOrder::MatchedMembersDesc
             | FilterClusterSortOrder::MembersDesc => window_k.saturating_sub(range_a_len),
-            FilterClusterSortOrder::MatchedMembersAsc => window_k,
+            FilterClusterSortOrder::ClusterIdDesc
+            | FilterClusterSortOrder::MatchedMembersAsc
+            | FilterClusterSortOrder::MembersAsc => window_k,
             FilterClusterSortOrder::CentroidLenDesc | FilterClusterSortOrder::CentroidLenAsc => {
                 usize::MAX
             }
@@ -928,6 +932,22 @@ impl<S: VaultStorage> VaultService<S> {
         let Ok(start_u32) = u32::try_from(multi_end) else {
             return;
         };
+
+        if sort == FilterClusterSortOrder::ClusterIdDesc {
+            let max_valid_u32 = u32::try_from(num_seqs - 1).unwrap_or(u32::MAX);
+            for raw_seq_id in bitmap
+                .range(start_u32..=max_valid_u32)
+                .rev()
+                .take(max_singletons)
+            {
+                let Ok(raw_cid) = u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                else {
+                    continue;
+                };
+                sel.push(!raw_cid, raw_cid);
+            }
+            return;
+        }
 
         let seq_lens = view.seq_lens();
         let resolve_singleton_len = |raw_seq_id: u32| -> Option<u16> {
@@ -977,9 +997,12 @@ impl<S: VaultStorage> VaultService<S> {
                     u32::from(len)
                 }
                 FilterClusterSortOrder::ClusterIdAsc => raw_cid,
+                FilterClusterSortOrder::ClusterIdDesc => !raw_cid,
                 FilterClusterSortOrder::MatchedMembersDesc
                 | FilterClusterSortOrder::MembersDesc => !1u32,
-                FilterClusterSortOrder::MatchedMembersAsc => 1u32,
+                FilterClusterSortOrder::MatchedMembersAsc | FilterClusterSortOrder::MembersAsc => {
+                    1u32
+                }
             };
             sel.push(primary_rank, raw_cid);
         }
