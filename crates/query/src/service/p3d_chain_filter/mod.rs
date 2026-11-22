@@ -19,14 +19,15 @@ pub use projection::{
     project_service_seq_bitmap_to_chains, resolve_joined_accession_for_chain,
 };
 
-use crate::dsl::{FieldPredicate, FilterExpr, FilterFloatPrecision};
-use crate::service::VaultService;
+use crate::dsl::{DomainLayerRole, FieldPredicate, FilterExpr, FilterFloatPrecision};
 use crate::service::discovery::federated_filter::{
     RewritePolarity, expr_contains_domain_arch, rewrite_expr_for_unannotated_domain_arch,
     vault_supports_domain_arch,
 };
-use pvault_core::types::{ProteinExistenceLevel, VaultEntityKind};
+use crate::service::{ConformationFilter, VaultService};
+use pvault_core::types::{PfamTier, ProteinExistenceLevel, VaultEntityKind};
 use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
+use pvault_storage::metadata::FamilyMappingMode;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::taxonomy::TaxPvtaxView;
 use roaring::RoaringBitmap;
@@ -361,4 +362,310 @@ pub(super) fn select_relational_expr_for_svc<'a, S: VaultStorage>(
         return rewritten;
     }
     orig
+}
+
+/// 1-hop `FullLengthProtein` cluster closure for scope-invariant `clusters_of(...)` evaluation on
+/// both root `FROM structures` (`chain_eval.rs`) and Option A `protein(...)` (`protein_scope.rs`).
+pub(super) struct ProteinClusterClosure<'a, S: VaultStorage> {
+    pub(super) closure_chains: RoaringBitmap,
+    svc_closures: Vec<(&'a VaultService<S>, RoaringBitmap)>,
+}
+
+impl<'a, S: VaultStorage> ProteinClusterClosure<'a, S> {
+    pub(super) fn build(ctx: &P3dChainEvalCtx<'a, S>, scope: &RoaringBitmap) -> Self {
+        let protein_svcs = ctx.topology.protein_services();
+        let mut svc_closures = Vec::with_capacity(protein_svcs.len());
+        let mut closure_chains = scope.clone();
+        for &svc in protein_svcs {
+            let scope_seqs =
+                projection::project_chain_scope_to_service_seqs(ctx.p3d, &ctx.u_p3d, svc, scope);
+            if scope_seqs.is_empty() {
+                continue;
+            }
+            let mut closure_seqs = svc.expand_bitmap_to_clusters(&scope_seqs);
+            if let Some(umask) = svc.universe_mask() {
+                closure_seqs &= umask;
+            }
+            if !closure_seqs.is_empty() {
+                closure_chains |=
+                    projection::project_service_seq_bitmap_to_chains(svc, ctx.p3d, &closure_seqs);
+                svc_closures.push((svc, closure_seqs));
+            }
+        }
+        Self {
+            closure_chains,
+            svc_closures,
+        }
+    }
+
+    pub(super) fn expand_seed_chains(
+        ctx: &P3dChainEvalCtx<'_, S>,
+        seed_chains: &RoaringBitmap,
+        expanded: &mut RoaringBitmap,
+    ) {
+        if seed_chains.is_empty() {
+            return;
+        }
+        for &svc in ctx.topology.protein_services() {
+            let seqs = collect_service_seq_ids_for_chains(svc, ctx.p3d, seed_chains, None);
+            if !seqs.is_empty() {
+                let cluster_seqs = svc.expand_bitmap_to_clusters(&seqs);
+                *expanded |=
+                    projection::project_service_seq_bitmap_to_chains(svc, ctx.p3d, &cluster_seqs);
+            }
+        }
+    }
+
+    /// Evaluates strictly 1D-only unlinked (`has_3d = false`) `FullLengthProtein` cluster members
+    /// under Strong Kleene 3-valued logic (`K3`) so unannotated domain-layer predicates (`arch`,
+    /// `tier`, Pfam-only `family`/`family_id`) never leak false-positive negations while
+    /// preserving monotonicity, `protein(...)` idempotence, and `.pdom`-backed 1D seeds.
+    pub(super) fn eval_unlinked_seeds(
+        self,
+        ctx: &P3dChainEvalCtx<'_, S>,
+        inner: &FilterExpr,
+        expanded: &mut RoaringBitmap,
+    ) -> anyhow::Result<()> {
+        let _ = prepare_p3d_relational_arch_rewrite(ctx, inner)?;
+        let has_any_tax =
+            ctx.p3d.metadata().taxonomy().is_some() || ctx.topology.fallback_pvtax().is_some();
+        for (svc, closure_seqs) in self.svc_closures {
+            let eff_expr = rewrite_expr_for_unannotated_domain_layer_on_svc(
+                ctx,
+                svc,
+                inner,
+                RewritePolarity::Positive,
+            );
+            if eff_expr.is_empty() {
+                continue;
+            }
+            let acc_svc = svc.eval_has_3d_filter(None, ConformationFilter::With3dEnsemble);
+            let unlinked_seqs = &closure_seqs - &acc_svc;
+            if unlinked_seqs.is_empty() {
+                continue;
+            }
+            if expr_contains_clade(&eff_expr)
+                && svc.reader().metadata().taxonomy().is_none()
+                && has_any_tax
+            {
+                continue;
+            }
+            let unlinked_seeds = svc.eval_expr_with_candidates_and_precision(
+                &eff_expr,
+                Some(&unlinked_seqs),
+                ctx.float_precision,
+            )?;
+            if !unlinked_seeds.is_empty() {
+                let cluster_seqs = svc.expand_bitmap_to_clusters(&unlinked_seeds);
+                *expanded |=
+                    projection::project_service_seq_bitmap_to_chains(svc, ctx.p3d, &cluster_seqs);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+const fn flip_rewrite_polarity(polarity: RewritePolarity) -> RewritePolarity {
+    match polarity {
+        RewritePolarity::Positive => RewritePolarity::Negated,
+        RewritePolarity::Negated => RewritePolarity::Positive,
+    }
+}
+
+#[inline]
+fn vault_supports_pfam_tier<S: VaultStorage>(svc: &VaultService<S>) -> bool {
+    svc.reader().domain_sidecar().is_some_and(|dom| {
+        [PfamTier::Seed, PfamTier::Rp15, PfamTier::Rp35]
+            .iter()
+            .any(|&tier| dom.tier_bitmap_view(tier).is_some_and(|v| !v.is_empty()))
+    })
+}
+
+#[inline]
+fn is_unannotated_domain_layer_pred_on_svc<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    svc: &VaultService<S>,
+    pred: &FieldPredicate,
+) -> bool {
+    match pred.canonical_field().capabilities().domain_layer_role {
+        DomainLayerRole::Never => false,
+        DomainLayerRole::Always => match pred {
+            FieldPredicate::DomainArch(_) => !vault_supports_domain_arch(svc),
+            FieldPredicate::Tier { .. } => !vault_supports_pfam_tier(svc),
+            _ => false,
+        },
+        DomainLayerRole::WhenExplicitFamilyOnly => {
+            !ctx.topology.domain_services().is_empty()
+                && svc.reader().metadata().family_mapping_mode()
+                    != FamilyMappingMode::ExplicitFamilyNames
+        }
+    }
+}
+
+fn k3_combine_and(children: Vec<FilterExpr>) -> FilterExpr {
+    let mut kept = Vec::with_capacity(children.len());
+    for child in children {
+        if child.is_empty() {
+            return FilterExpr::Empty;
+        }
+        if !child.is_all() {
+            kept.push(child);
+        }
+    }
+    match kept.len() {
+        0 => FilterExpr::All,
+        1 => kept.pop().unwrap_or(FilterExpr::All),
+        _ => FilterExpr::And(kept),
+    }
+}
+
+fn k3_combine_or(children: Vec<FilterExpr>) -> FilterExpr {
+    let mut kept = Vec::with_capacity(children.len());
+    for child in children {
+        if child.is_all() {
+            return FilterExpr::All;
+        }
+        if !child.is_empty() {
+            kept.push(child);
+        }
+    }
+    match kept.len() {
+        0 => FilterExpr::Empty,
+        1 => kept.pop().unwrap_or(FilterExpr::Empty),
+        _ => FilterExpr::Or(kept),
+    }
+}
+
+#[inline]
+fn k3_simplify_not(expr: FilterExpr) -> FilterExpr {
+    match expr {
+        FilterExpr::All => FilterExpr::Empty,
+        FilterExpr::Empty => FilterExpr::All,
+        FilterExpr::Not(inner) => *inner,
+        other => FilterExpr::Not(Box::new(other)),
+    }
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ExistentialK3Wrapper {
+    ClustersOf = 1,
+    Chain = 2,
+}
+
+impl ExistentialK3Wrapper {
+    #[inline]
+    fn wrap(self, inner: FilterExpr) -> FilterExpr {
+        match self {
+            Self::ClustersOf => FilterExpr::ClustersOf(Box::new(inner)),
+            Self::Chain => FilterExpr::Chain(Box::new(inner)),
+        }
+    }
+}
+
+fn rewrite_k3_existential_wrapper<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    svc: &VaultService<S>,
+    inner: &FilterExpr,
+    polarity: RewritePolarity,
+    wrapper: ExistentialK3Wrapper,
+) -> FilterExpr {
+    match polarity {
+        RewritePolarity::Positive => {
+            let l_inner = rewrite_expr_for_unannotated_domain_layer_on_svc(
+                ctx,
+                svc,
+                inner,
+                RewritePolarity::Positive,
+            );
+            if l_inner.is_empty() {
+                FilterExpr::Empty
+            } else {
+                wrapper.wrap(l_inner)
+            }
+        }
+        RewritePolarity::Negated => {
+            let f_inner = rewrite_expr_for_unannotated_domain_layer_on_svc(
+                ctx,
+                svc,
+                inner,
+                RewritePolarity::Negated,
+            );
+            if f_inner.is_all() {
+                FilterExpr::All
+            } else if wrapper == ExistentialK3Wrapper::ClustersOf && f_inner.is_empty() {
+                FilterExpr::Empty
+            } else {
+                FilterExpr::Not(Box::new(wrapper.wrap(k3_simplify_not(f_inner))))
+            }
+        }
+    }
+}
+
+fn rewrite_expr_for_unannotated_domain_layer_on_svc<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    svc: &VaultService<S>,
+    expr: &FilterExpr,
+    polarity: RewritePolarity,
+) -> FilterExpr {
+    match expr {
+        FilterExpr::Pred(pred) if is_unannotated_domain_layer_pred_on_svc(ctx, svc, pred) => {
+            FilterExpr::Empty
+        }
+        FilterExpr::All => match polarity {
+            RewritePolarity::Positive => FilterExpr::All,
+            RewritePolarity::Negated => FilterExpr::Empty,
+        },
+        FilterExpr::Empty => match polarity {
+            RewritePolarity::Positive => FilterExpr::Empty,
+            RewritePolarity::Negated => FilterExpr::All,
+        },
+        FilterExpr::Pred(_)
+        | FilterExpr::Abs(_)
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_) => match polarity {
+            RewritePolarity::Positive => expr.clone(),
+            RewritePolarity::Negated => FilterExpr::Not(Box::new(expr.clone())),
+        },
+        FilterExpr::Not(inner) => rewrite_expr_for_unannotated_domain_layer_on_svc(
+            ctx,
+            svc,
+            inner,
+            flip_rewrite_polarity(polarity),
+        ),
+        FilterExpr::Protein(inner) => {
+            rewrite_expr_for_unannotated_domain_layer_on_svc(ctx, svc, inner, polarity)
+        }
+        FilterExpr::And(children) => {
+            let rewritten = children
+                .iter()
+                .map(|c| rewrite_expr_for_unannotated_domain_layer_on_svc(ctx, svc, c, polarity))
+                .collect();
+            match polarity {
+                RewritePolarity::Positive => k3_combine_and(rewritten),
+                RewritePolarity::Negated => k3_combine_or(rewritten),
+            }
+        }
+        FilterExpr::Or(children) => {
+            let rewritten = children
+                .iter()
+                .map(|c| rewrite_expr_for_unannotated_domain_layer_on_svc(ctx, svc, c, polarity))
+                .collect();
+            match polarity {
+                RewritePolarity::Positive => k3_combine_or(rewritten),
+                RewritePolarity::Negated => k3_combine_and(rewritten),
+            }
+        }
+        FilterExpr::ClustersOf(inner) => rewrite_k3_existential_wrapper(
+            ctx,
+            svc,
+            inner,
+            polarity,
+            ExistentialK3Wrapper::ClustersOf,
+        ),
+        FilterExpr::Chain(inner) => {
+            rewrite_k3_existential_wrapper(ctx, svc, inner, polarity, ExistentialK3Wrapper::Chain)
+        }
+    }
 }

@@ -744,6 +744,48 @@ fn test_dsl_algebra_bug_9_species_mnemonic_unified() {
 }
 
 #[test]
+fn test_from_structures_tax_authority_and_clusters_of_metamorphic_laws() {
+    let fx = &*METAMORPHIC_FIXTURES;
+    let eval_s = |q: &str| {
+        eval_p3d_chain_filter_expr(
+            &fx.p3d_reader,
+            &[&fx.p3d_svc],
+            &FilterExpr::parse(q).expect(q),
+        )
+        .expect(q)
+    };
+    assert!(
+        eval_s("tax_id = 9606 AND species = 'MOUSE'").is_empty(),
+        "FROM structures tax_id = 9606 AND species = 'MOUSE' must be empty"
+    );
+    assert_eq!(
+        eval_s("species != 'HUMAN'"),
+        eval_s("NOT (species = 'HUMAN')"),
+        "FROM structures species inline negation must equal NOT"
+    );
+    let pdb = eval_s("source = 'pdb'");
+    for pred in ["len >= 1000", "species = 'HUMAN' AND len >= 50"] {
+        let p_bm = eval_s(&format!("protein({pred})"));
+        let cl_bm = eval_s(&format!("protein(clusters_of({pred}))"));
+        assert!(
+            p_bm.is_subset(&cl_bm),
+            "FROM structures protein monotonicity violated for `{pred}`"
+        );
+        let root_p = eval_s(pred);
+        let root_cl = eval_s(&format!("clusters_of({pred})"));
+        assert!(
+            root_p.is_subset(&root_cl),
+            "FROM structures root clusters_of monotonicity violated for `{pred}`"
+        );
+        assert_eq!(
+            eval_s(&format!("source = 'pdb' AND clusters_of({pred})")),
+            &root_cl & &pdb,
+            "FROM structures root clusters_of scope invariance violated for `{pred}`"
+        );
+    }
+}
+
+#[test]
 fn test_dsl_algebra_bug_10_string_inset_wildcard_parity() {
     let fx = &*METAMORPHIC_FIXTURES;
     let eval_p3d = |q: &str, fp: FilterFloatPrecision| {
