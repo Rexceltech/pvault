@@ -19,6 +19,7 @@ pub(crate) use bands_and_bounds::{
 use crate::prosite::PrositePattern;
 use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, TerminusKind, TopologyComponentMask,
+    inferred_len_bounds_for_mw,
 };
 use pvault_core::column_stats::{VaultColumnStats, VaultShapePriors};
 use pvault_core::predicates::{ChargeSentinelSide, SentinelOverlap, is_continuous_float_metric};
@@ -30,9 +31,11 @@ use self::bands_and_bounds::{
     longest_idr_sentinel_status,
 };
 use crate::dsl::ast::{
-    ConformationFilter, DiscreteBounds, EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate,
-    PredicatePolarity, StringMatchPredicate, TerminalWindowPredicate,
+    CanonicalFilterField, ConformationFilter, DiscreteBounds, EvalCostTier, FieldPredicate,
+    FilterExpr, FloatPrecisionPolicy, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    TerminalWindowPredicate,
 };
+use crate::dsl::eval::sort::PVOVF1_NON_OVERFLOW_MAX_MW_DA;
 use crate::reader::{ClusterMetaBounds, MemberSimilarityBounds, TerminiScanFilter};
 
 /// Kind of saturation-sentinel predicate tracked for `PVOVF1` RAM evaluation or pre-`PVOVF1`
@@ -61,21 +64,74 @@ pub(crate) struct OverflowPredEntry<'a> {
     pub(crate) resolved_inline_in_soa_with_pvovf1: bool,
 }
 
-/// Combined per-metric boundary-refinement specification for RAM-exact percentage (`CysPct`/`ProPct`)
-/// and `Exact`-mode continuous quantized float columns (`INV-DSL-FLOAT-PRECISION-1`).
+/// Closed discriminant for Pass 3A floating-point boundary refinement (`INV-DSL-FLOAT-PRECISION-1`,
+/// `INV-MW-EXACT-PARITY-1`).
+#[derive(Clone, Debug)]
+pub(crate) enum FloatBoundaryKind {
+    /// 8-bit `SoaBiophysView` continuous float or RAM-exact percentage (`CysPct`/`ProPct`) LUT masks.
+    QuantizedByteLut {
+        possible_lut: [u64; 4],
+        definite_lut: [u64; 4],
+        boundary_lut: [u64; 4],
+    },
+    /// Molecular weight (`mw`, `FloatPrecisionPolicy::ClusterApproxMw`): bounded per-row in RAM via
+    /// sound Dalton intervals (`exact_mw_sound_interval`) and verified against exact `dto.mw_da`.
+    ClusterApproxMw,
+}
+
+/// Combined per-metric boundary-refinement specification for RAM-exact percentage (`CysPct`/`ProPct`),
+/// `Exact`-mode continuous quantized float columns, and `Exact`-mode `MolecularWeightDa`
+/// (`INV-DSL-FLOAT-PRECISION-1`, `INV-MW-EXACT-PARITY-1`).
 #[derive(Clone, Debug)]
 pub(crate) struct FloatBoundarySpec<'a> {
     pub(crate) metric: BiophysicsMetric,
     pub(crate) preds: Vec<&'a NumericPredicate<f32>>,
-    pub(crate) possible_lut: [u64; 4],
-    pub(crate) definite_lut: [u64; 4],
-    pub(crate) boundary_lut: [u64; 4],
+    pub(crate) kind: FloatBoundaryKind,
 }
 
 impl FloatBoundarySpec<'_> {
     #[inline]
     pub(crate) const fn lut_contains(lut: &[u64; 4], idx: u8) -> bool {
         (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0
+    }
+}
+
+/// Closed sequence-length pre-gate derived strictly for `FilterFloatPrecision::Exact` `mw`
+/// predicates via `inferred_len_bounds_for_mw` (`INV-MW-EXACT-NO-ZONE-PRUNE-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ExactMwLenBounds {
+    #[default]
+    Unconstrained,
+    Interval(SeqLenInterval),
+    Contradictory,
+}
+
+impl ExactMwLenBounds {
+    #[inline]
+    pub(crate) const fn is_contradictory(self) -> bool {
+        matches!(self, Self::Contradictory)
+    }
+
+    #[inline]
+    pub(crate) const fn interval(self) -> Option<SeqLenInterval> {
+        match self {
+            Self::Interval(iv) => Some(iv),
+            Self::Unconstrained | Self::Contradictory => None,
+        }
+    }
+
+    #[inline]
+    fn intersect_interval(self, next: Option<SeqLenInterval>) -> Self {
+        let Some(iv) = next else {
+            return Self::Contradictory;
+        };
+        match self {
+            Self::Unconstrained => Self::Interval(iv),
+            Self::Interval(prev) => prev
+                .intersect(iv)
+                .map_or(Self::Contradictory, Self::Interval),
+            Self::Contradictory => Self::Contradictory,
+        }
     }
 }
 
@@ -171,9 +227,10 @@ pub(crate) struct FusedAndPlan<'a> {
 
     pub(crate) exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
     pub(crate) compiled_exact_biophys: Vec<CompiledBiophysPredicate>,
-    pub(crate) compiled_possible_biophys: Vec<CompiledBiophysPredicate>,
+    pub(crate) compiled_possible_biophys: Option<Vec<CompiledBiophysPredicate>>,
     pub(crate) overflow_entries: Vec<OverflowPredEntry<'a>>,
     pub(crate) float_boundary_specs: Vec<FloatBoundarySpec<'a>>,
+    pub(crate) exact_mw_len_bounds: ExactMwLenBounds,
     pub(crate) vault_caps: VaultPlanCapabilities,
     pub(crate) min_tm_implied_seq_len: u16,
     pub(crate) termini_filter: TerminiScanFilter,
@@ -231,9 +288,10 @@ impl<'a> FusedAndPlan<'a> {
             tier3b_other_exprs: Vec::new(),
             exact_biophys_preds: Vec::new(),
             compiled_exact_biophys: Vec::new(),
-            compiled_possible_biophys: Vec::new(),
+            compiled_possible_biophys: None,
             overflow_entries: Vec::new(),
             float_boundary_specs: Vec::new(),
+            exact_mw_len_bounds: ExactMwLenBounds::Unconstrained,
             vault_caps,
             min_tm_implied_seq_len: 0,
             termini_filter: TerminiScanFilter::FULL,
@@ -339,7 +397,7 @@ impl<'a> FusedAndPlan<'a> {
         if !self.float_boundary_specs.is_empty() {
             compiled_possible_user.extend(synthetic_compiled);
             Self::sort_compiled_biophys(&mut compiled_possible_user, stats);
-            self.compiled_possible_biophys = compiled_possible_user;
+            self.compiled_possible_biophys = Some(compiled_possible_user);
         }
         // When `tier0_exprs` contains only complement/negated expressions (`FilterExpr::Not(_)`
         // or negated leaf predicates like `reviewed = false`, `tax_id != ...`) and the plan has
@@ -375,12 +433,77 @@ impl<'a> FusedAndPlan<'a> {
         });
     }
 
+    fn push_mw_exact_boundary_spec(&mut self, np: &'a NumericPredicate<f32>) {
+        if let Some((lo_da, hi_da)) = np.positive_bounds_f32(0.0, f32::MAX) {
+            let (min_l, max_l) = inferred_len_bounds_for_mw(lo_da, hi_da);
+            self.exact_mw_len_bounds = self
+                .exact_mw_len_bounds
+                .intersect_interval(SeqLenInterval::try_new(min_l, max_l));
+        }
+        if let Some(existing) = self
+            .float_boundary_specs
+            .iter_mut()
+            .find(|s| s.metric == BiophysicsMetric::MolecularWeightDa)
+        {
+            existing.preds.push(np);
+        } else {
+            self.float_boundary_specs.push(FloatBoundarySpec {
+                metric: BiophysicsMetric::MolecularWeightDa,
+                preds: vec![np],
+                kind: FloatBoundaryKind::ClusterApproxMw,
+            });
+        }
+    }
+
+    fn push_quantized_byte_boundary_spec(
+        &mut self,
+        metric: BiophysicsMetric,
+        np: &'a NumericPredicate<f32>,
+        p_lut: [u64; 4],
+        d_lut: [u64; 4],
+    ) {
+        if let Some(existing) = self
+            .float_boundary_specs
+            .iter_mut()
+            .find(|s| s.metric == metric)
+        {
+            existing.preds.push(np);
+            if let FloatBoundaryKind::QuantizedByteLut {
+                possible_lut,
+                definite_lut,
+                ..
+            } = &mut existing.kind
+            {
+                for w in 0..4 {
+                    possible_lut[w] &= p_lut[w];
+                    definite_lut[w] &= d_lut[w];
+                }
+            }
+        } else {
+            self.float_boundary_specs.push(FloatBoundarySpec {
+                metric,
+                preds: vec![np],
+                kind: FloatBoundaryKind::QuantizedByteLut {
+                    possible_lut: p_lut,
+                    definite_lut: d_lut,
+                    boundary_lut: [0; 4],
+                },
+            });
+        }
+    }
+
     fn compile_user_biophys_hybrid_specs(
         &mut self,
         compiled_broad: &mut Vec<CompiledBiophysPredicate>,
         compiled_possible_user: &mut Vec<CompiledBiophysPredicate>,
     ) {
-        for &(metric, np) in &self.exact_biophys_preds {
+        let mw_uses_cluster_approx = CanonicalFilterField::Mw
+            .capabilities()
+            .float_precision_policy
+            == FloatPrecisionPolicy::ClusterApproxMw;
+
+        for i in 0..self.exact_biophys_preds.len() {
+            let (metric, np) = self.exact_biophys_preds[i];
             let hybrid = np.compile_biophys_hybrid(metric);
             // `CysPct` and `ProPct` are RAM-exact in BOTH `Quantized` and `Exact` modes, so always
             // widen their `SoaBiophysView` pre-scan to `possible` for `apply_ram_pct_float_spec`.
@@ -389,7 +512,14 @@ impl<'a> FusedAndPlan<'a> {
             } else {
                 compiled_broad.push(hybrid.quantized_with_sentinels.clone());
             }
-            compiled_possible_user.push(hybrid.possible.clone());
+            if metric == BiophysicsMetric::MolecularWeightDa && mw_uses_cluster_approx {
+                // Exclude cluster-approximate `MwDecaIntervals` from `compiled_possible_biophys`
+                // (`INV-MW-EXACT-NO-ZONE-PRUNE-3`) so Range A delta members are never pruned via
+                // `cluster_mean_res_mass_q` or `zone_min_mw`/`zone_max_mw`.
+                self.push_mw_exact_boundary_spec(np);
+            } else {
+                compiled_possible_user.push(hybrid.possible.clone());
+            }
 
             if hybrid.sentinel_overlap != SentinelOverlap::None {
                 self.overflow_entries.push(OverflowPredEntry {
@@ -423,38 +553,27 @@ impl<'a> FusedAndPlan<'a> {
             if is_continuous_float_metric(metric)
                 && let Some(p_lut) = hybrid.possible.lut256()
             {
-                let d_lut = hybrid.definite_lut;
-                if let Some(existing) = self
-                    .float_boundary_specs
-                    .iter_mut()
-                    .find(|s| s.metric == metric)
-                {
-                    existing.preds.push(np);
-                    for w in 0..4 {
-                        existing.possible_lut[w] &= p_lut[w];
-                        existing.definite_lut[w] &= d_lut[w];
-                    }
-                } else {
-                    self.float_boundary_specs.push(FloatBoundarySpec {
-                        metric,
-                        preds: vec![np],
-                        possible_lut: p_lut,
-                        definite_lut: d_lut,
-                        boundary_lut: [0; 4],
-                    });
-                }
+                self.push_quantized_byte_boundary_spec(metric, np, p_lut, hybrid.definite_lut);
             }
         }
 
-        self.float_boundary_specs.retain_mut(|spec| {
-            let mut has_boundary = false;
-            for w in 0..4 {
-                let b = spec.possible_lut[w] & !spec.definite_lut[w];
-                spec.boundary_lut[w] = b;
-                has_boundary |= b != 0;
-            }
-            has_boundary
-        });
+        self.float_boundary_specs
+            .retain_mut(|spec| match &mut spec.kind {
+                FloatBoundaryKind::ClusterApproxMw => true,
+                FloatBoundaryKind::QuantizedByteLut {
+                    possible_lut,
+                    definite_lut,
+                    boundary_lut,
+                } => {
+                    let mut has_boundary = false;
+                    for w in 0..4 {
+                        let b = possible_lut[w] & !definite_lut[w];
+                        boundary_lut[w] = b;
+                        has_boundary |= b != 0;
+                    }
+                    has_boundary
+                }
+            });
     }
 
     fn finalize_cluster_and_len_bounds(
@@ -886,6 +1005,34 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
+    pub(crate) fn has_pvovf1_sentinel_only_for_precision(&self, exact_floats: bool) -> bool {
+        if !self.vault_caps.has_pvovf1 {
+            return false;
+        }
+        if !exact_floats {
+            return self.has_pvovf1_sentinel_only();
+        }
+        let non_mw_sentinel = self.overflow_entries.iter().any(|e| {
+            e.overlap == SentinelOverlap::SentinelOnly
+                && !matches!(
+                    e.kind,
+                    OverflowPredKind::Biophys {
+                        metric: BiophysicsMetric::MolecularWeightDa,
+                        ..
+                    }
+                )
+        });
+        non_mw_sentinel
+            || self.exact_biophys_preds.iter().any(|&(m, pred)| {
+                m == BiophysicsMetric::MolecularWeightDa
+                    && !pred.cell_overlap(0.0, PVOVF1_NON_OVERFLOW_MAX_MW_DA).0
+                    && pred
+                        .cell_overlap(PVOVF1_NON_OVERFLOW_MAX_MW_DA, 12_500_000.0)
+                        .0
+            })
+    }
+
+    #[inline]
     pub(crate) fn has_pvovf1_mixed_post_scan(&self) -> bool {
         self.vault_caps.has_pvovf1
             && self.overflow_entries.iter().any(|e| {
@@ -905,7 +1052,8 @@ impl<'a> FusedAndPlan<'a> {
     /// Returns the active [`CompiledBiophysPredicate`] slice for Pass 1/2 (or Pass 3A pre-gate):
     /// - When `!widen_floats && !strip_pvovf1_sentinel_only`, borrows `&self.compiled_exact_biophys`
     ///   with zero allocation.
-    /// - When `widen_floats`, borrows `&self.compiled_possible_biophys` (when non-empty).
+    /// - When `widen_floats`, borrows `&self.compiled_possible_biophys` whenever present (even when
+    ///   empty because `MolecularWeightDa` was excluded under `INV-MW-EXACT-NO-ZONE-PRUNE-3`).
     /// - When `strip_pvovf1_sentinel_only`, drops compiled predicates whose column was already
     ///   completely resolved by the pre-Pass-1/2 `PVOVF1` `SentinelOnly` direct slice scan.
     #[must_use]
@@ -915,8 +1063,8 @@ impl<'a> FusedAndPlan<'a> {
         strip_pvovf1_sentinel_only: bool,
     ) -> std::borrow::Cow<'_, [CompiledBiophysPredicate]> {
         let base: &[CompiledBiophysPredicate] =
-            if widen_floats && !self.compiled_possible_biophys.is_empty() {
-                &self.compiled_possible_biophys
+            if widen_floats && let Some(ref widened) = self.compiled_possible_biophys {
+                widened.as_slice()
             } else {
                 &self.compiled_exact_biophys
             };

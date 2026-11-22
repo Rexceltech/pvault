@@ -51,10 +51,29 @@ pub const RESIDUE_AVERAGE_MASS_DA: [f32; 20] = [
     163.176,  // Y (19)
 ];
 
-pub(super) const TERMINAL_WATER_MASS_DA: f32 = 18.01528;
+/// Exact IUPAC average mass of terminal water ($\text{H}_2\text{O}$) in Daltons added to non-empty polypeptides.
+pub const TERMINAL_WATER_MASS_DA: f32 = 18.01528;
 pub(super) const NON_CANONICAL_RESIDUE_MASS_DA: f32 = 110.0;
 /// Exact IUPAC average residue mass for Selenocysteine (`U`: `168.05 - 18.015 = 150.035 Da`, rounds to `150.04 Da`).
 pub const SELENOCYSTEINE_RESIDUE_MASS_DA: f32 = 150.035;
+/// Minimum possible IUPAC average residue mass in Daltons across all canonical and non-canonical residues (Glycine `G`).
+pub const MIN_RESIDUE_MASS_DA: f32 = 57.0519;
+/// Maximum possible IUPAC average residue mass in Daltons across all canonical and non-canonical residues (Tryptophan `W`).
+pub const MAX_RESIDUE_MASS_DA: f32 = 186.2132;
+
+const _: () = {
+    let mut i = 0usize;
+    while i < RESIDUE_AVERAGE_MASS_DA.len() {
+        let m = RESIDUE_AVERAGE_MASS_DA[i];
+        assert!(m >= MIN_RESIDUE_MASS_DA);
+        assert!(m <= MAX_RESIDUE_MASS_DA);
+        i += 1;
+    }
+    assert!(NON_CANONICAL_RESIDUE_MASS_DA >= MIN_RESIDUE_MASS_DA);
+    assert!(NON_CANONICAL_RESIDUE_MASS_DA <= MAX_RESIDUE_MASS_DA);
+    assert!(SELENOCYSTEINE_RESIDUE_MASS_DA >= MIN_RESIDUE_MASS_DA);
+    assert!(SELENOCYSTEINE_RESIDUE_MASS_DA <= MAX_RESIDUE_MASS_DA);
+};
 
 /// Directed lower-bound average residue mass in tenths of a Dalton (`floor(mass_da * 10)`) indexed
 /// by `Residue` (`0..26`, `A..=Y` from `RESIDUE_AVERAGE_MASS_DA`, non-canonical `20..26` = `1100`

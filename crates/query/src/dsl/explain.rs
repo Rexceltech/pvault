@@ -935,7 +935,7 @@ fn append_residual_pass3a_preds(
             "="
         };
         if let Some(raw) = resolve_motif_raw_pattern(flat, pat) {
-            out.push(format!("motif {op} '{raw}'"));
+            out.push(format!("motif {op} {}", format_dsl_single_quoted(raw)));
         } else {
             out.push(format!("motif {op} <{} branch(es)>", pat.branches().len()));
         }
@@ -949,7 +949,6 @@ fn append_residual_pass3a_preds(
             ),
             &tp.bounds,
             tp.polarity,
-            false,
         ));
     }
     for e in &plan.tier3a_other_exprs {
@@ -978,7 +977,7 @@ fn populate_fused_passes(
         pass3b_p3d: plan
             .p3d_preds
             .iter()
-            .map(|p| format_field_pred(p, ExplainFormatScope::Root))
+            .map(|p| format_field_pred(p))
             .collect(),
         deferred_post_1d: plan
             .deferred_post_1d_exprs
@@ -1037,7 +1036,9 @@ fn populate_fused_passes(
             "="
         };
         if let Some(raw) = resolve_constellation_raw(flat, spec) {
-            passes.pass3b_p3d.push(format!("triad {op} '{raw}'"));
+            passes
+                .pass3b_p3d
+                .push(format!("triad {op} {}", format_dsl_single_quoted(raw)));
         } else {
             passes.pass3b_p3d.push(format!(
                 "triad {op} <{} constraint(s)>",
@@ -1129,16 +1130,6 @@ fn build_sort_plan(
     })
 }
 
-/// Scope context threaded through [`format_filter_expr`] so non-closed `.p3d` `Interval`
-/// predicates preserve single-chain atomicity at `Root` scope without emitting illegal nested
-/// `chain(chain(...))` inside `Chain` scope (`INV-SPOT-2`, `INV-DSL-CHAIN-SCOPE-1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ExplainFormatScope {
-    Root = 0,
-    Chain = 1,
-}
-
 trait DslLiteralDisplay {
     fn write_dsl_literal(&self, out: &mut String);
 }
@@ -1223,16 +1214,16 @@ impl DslLiteralDisplay for ConformationsLiteral {
 
 #[inline]
 fn format_dsl_single_quoted(raw: &str) -> String {
-    if !raw.contains('\'') {
+    if !raw.contains(['\'', '\\']) {
         return format!("'{raw}'");
     }
     let mut out = String::with_capacity(raw.len() + 4);
     out.push('\'');
     for ch in raw.chars() {
-        if ch == '\'' {
-            out.push_str("''");
-        } else {
-            out.push(ch);
+        match ch {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(ch),
         }
     }
     out.push('\'');
@@ -1274,33 +1265,23 @@ const fn license_kind_dsl_name(lic: pvault_core::types::LicenseKind) -> &'static
 /// Formats a [`FilterExpr`] into a canonical, re-parseable DSL string for `EXPLAIN` (`INV-SPOT-2`).
 #[must_use]
 pub fn format_filter_expr(expr: &FilterExpr) -> String {
-    format_filter_expr_in_scope(expr, ExplainFormatScope::Root)
-}
-
-fn format_filter_expr_in_scope(expr: &FilterExpr, scope: ExplainFormatScope) -> String {
     match expr {
         FilterExpr::All => "ALL".to_owned(),
         FilterExpr::Empty => "FALSE".to_owned(),
         FilterExpr::Handle(h) => format!("@{h}"),
         FilterExpr::Bitmap(bm) => format!("BITMAP(len={})", bm.len()),
-        FilterExpr::Pred(p) => format_field_pred(p, scope),
-        FilterExpr::ClustersOf(inner) => {
-            format!("clusters_of({})", format_filter_expr_in_scope(inner, scope))
-        }
-        FilterExpr::Chain(inner) => format!(
-            "chain({})",
-            format_filter_expr_in_scope(inner, ExplainFormatScope::Chain)
-        ),
-        FilterExpr::Protein(inner) => {
-            format!("protein({})", format_filter_expr_in_scope(inner, scope))
-        }
-        FilterExpr::Not(inner) => format!("NOT ({})", format_filter_expr_in_scope(inner, scope)),
+        FilterExpr::Pred(p) => format_field_pred(p),
+        FilterExpr::Abs(abs) => format_abs_pred(abs),
+        FilterExpr::ClustersOf(inner) => format!("clusters_of({})", format_filter_expr(inner)),
+        FilterExpr::Chain(inner) => format!("chain({})", format_filter_expr(inner)),
+        FilterExpr::Protein(inner) => format!("protein({})", format_filter_expr(inner)),
+        FilterExpr::Not(inner) => format!("NOT ({})", format_filter_expr(inner)),
         FilterExpr::And(children) => {
             let parts: Vec<String> = children
                 .iter()
                 .map(|c| match c {
-                    FilterExpr::Or(_) => format!("({})", format_filter_expr_in_scope(c, scope)),
-                    _ => format_filter_expr_in_scope(c, scope),
+                    FilterExpr::Or(_) => format!("({})", format_filter_expr(c)),
+                    _ => format_filter_expr(c),
                 })
                 .collect();
             parts.join(" AND ")
@@ -1309,8 +1290,8 @@ fn format_filter_expr_in_scope(expr: &FilterExpr, scope: ExplainFormatScope) -> 
             let parts: Vec<String> = children
                 .iter()
                 .map(|c| match c {
-                    FilterExpr::And(_) => format!("({})", format_filter_expr_in_scope(c, scope)),
-                    _ => format_filter_expr_in_scope(c, scope),
+                    FilterExpr::And(_) => format!("({})", format_filter_expr(c)),
+                    _ => format_filter_expr(c),
                 })
                 .collect();
             parts.join(" OR ")
@@ -1318,15 +1299,37 @@ fn format_filter_expr_in_scope(expr: &FilterExpr, scope: ExplainFormatScope) -> 
     }
 }
 
+fn format_abs_f64_literal(v: f64) -> String {
+    let norm = if v == 0.0 { 0.0 } else { v };
+    format!("{norm:?}")
+}
+
+fn format_abs_pred(abs: &crate::dsl::ast::AbsPredicate) -> String {
+    use crate::dsl::ast::CanonicalFilterField as F;
+    use pvault_core::biophysics::DEFAULT_TERMINAL_WINDOW_LEN;
+
+    let is_term = matches!(
+        abs.field,
+        F::NTermGravy | F::CTermGravy | F::NTermCharge | F::CTermCharge
+    );
+    let field_s = if is_term && abs.window_len != DEFAULT_TERMINAL_WINDOW_LEN {
+        format!("{}({})", abs.field.as_str(), abs.window_len)
+    } else {
+        abs.field.as_str().to_owned()
+    };
+    let target_s = format_abs_f64_literal(abs.target);
+    let tol_s = format_abs_f64_literal(abs.tol);
+    format!("ABS({field_s} - {target_s}) {} {tol_s}", abs.op.as_str())
+}
+
 fn format_numeric_pred<T: DslLiteralDisplay>(field: &str, np: &NumericPredicate<T>) -> String {
-    format_polarized_numeric_pred(field, &np.pred, np.polarity, false)
+    format_polarized_numeric_pred(field, &np.pred, np.polarity)
 }
 
 fn format_polarized_numeric_pred<T: DslLiteralDisplay>(
     field: &str,
     pred: &PositiveNumericPredicate<T>,
     polarity: PredicatePolarity,
-    wrap_open_interval_in_chain: bool,
 ) -> String {
     let is_neg = matches!(polarity, PredicatePolarity::Negated);
     match pred {
@@ -1351,29 +1354,19 @@ fn format_polarized_numeric_pred<T: DslLiteralDisplay>(
             lo.value.write_dsl_literal(&mut lo_s);
             let mut hi_s = String::new();
             hi.value.write_dsl_literal(&mut hi_s);
-            if lo.kind == BoundKind::Included && hi.kind == BoundKind::Included {
-                let prefix = if is_neg { "NOT " } else { "" };
-                format!("{field} {prefix}BETWEEN {lo_s} AND {hi_s}")
-            } else {
-                let lo_op = if lo.kind == BoundKind::Included {
-                    ">="
-                } else {
-                    ">"
-                };
-                let hi_op = if hi.kind == BoundKind::Included {
-                    "<="
-                } else {
-                    "<"
-                };
-                if wrap_open_interval_in_chain {
-                    if is_neg {
-                        format!("NOT (chain({field} {lo_op} {lo_s} AND {field} {hi_op} {hi_s}))")
-                    } else {
-                        format!("chain({field} {lo_op} {lo_s} AND {field} {hi_op} {hi_s})")
-                    }
-                } else {
-                    let prefix = if is_neg { "NOT " } else { "" };
-                    format!("{prefix}({field} {lo_op} {lo_s} AND {field} {hi_op} {hi_s})")
+            let prefix = if is_neg { "NOT " } else { "" };
+            match (lo.kind, hi.kind) {
+                (BoundKind::Included, BoundKind::Included) => {
+                    format!("{field} {prefix}BETWEEN {lo_s} AND {hi_s}")
+                }
+                (BoundKind::Excluded, BoundKind::Excluded) => {
+                    format!("{field} {prefix}IN ({lo_s}..{hi_s})")
+                }
+                (BoundKind::Excluded, BoundKind::Included) => {
+                    format!("{field} {prefix}IN ({lo_s}..{hi_s}]")
+                }
+                (BoundKind::Included, BoundKind::Excluded) => {
+                    format!("{field} {prefix}IN [{lo_s}..{hi_s})")
                 }
             }
         }
@@ -1395,10 +1388,8 @@ fn format_polarized_numeric_pred<T: DslLiteralDisplay>(
 fn format_structure3d_pred(
     metric: crate::dsl::ast::Structure3dMetric,
     pred: &NumericPredicate<f32>,
-    scope: ExplainFormatScope,
 ) -> String {
     let field = metric.as_dsl_name();
-    let wrap_chain = scope == ExplainFormatScope::Root;
     if metric == crate::dsl::ast::Structure3dMetric::Conformations {
         let mapped = match &pred.pred {
             PositiveNumericPredicate::Compare { op, val } => PositiveNumericPredicate::Compare {
@@ -1419,9 +1410,9 @@ fn format_structure3d_pred(
                 values: values.iter().copied().map(ConformationsLiteral).collect(),
             },
         };
-        format_polarized_numeric_pred(field, &mapped, pred.polarity, wrap_chain)
+        format_polarized_numeric_pred(field, &mapped, pred.polarity)
     } else {
-        format_polarized_numeric_pred(field, &pred.pred, pred.polarity, wrap_chain)
+        format_polarized_numeric_pred(field, &pred.pred, pred.polarity)
     }
 }
 
@@ -1492,7 +1483,7 @@ fn format_bool_pred(field: &str, bp: BoolPredicate) -> String {
     format!("{field} {op} {}", bp.pred)
 }
 
-fn format_field_pred(pred: &FieldPredicate, scope: ExplainFormatScope) -> String {
+fn format_field_pred(pred: &FieldPredicate) -> String {
     if let Some(s) = format_tier0_field_pred(pred) {
         return s;
     }
@@ -1540,9 +1531,7 @@ fn format_field_pred(pred: &FieldPredicate, scope: ExplainFormatScope) -> String
             };
             format!("motif_3di {op} {}", format_dsl_single_quoted(raw))
         }
-        FieldPredicate::Structure3d { metric, pred } => {
-            format_structure3d_pred(*metric, pred, scope)
-        }
+        FieldPredicate::Structure3d { metric, pred } => format_structure3d_pred(*metric, pred),
         FieldPredicate::StructureConstellation { raw, polarity, .. } => {
             let op = if matches!(polarity, PredicatePolarity::Negated) {
                 "!="
@@ -1568,7 +1557,6 @@ fn format_field_pred(pred: &FieldPredicate, scope: ExplainFormatScope) -> String
             ),
             &tp.bounds,
             tp.polarity,
-            false,
         ),
         FieldPredicate::PrositeMotif { raw, polarity, .. } => {
             let op = if matches!(polarity, PredicatePolarity::Negated) {
@@ -2144,14 +2132,28 @@ mod tests {
         assert_eq!(suf_fmt, "description ENDS_WITH '100%'");
         assert_eq!(FilterExpr::parse(&suf_fmt)?, suf_expr);
 
-        let open_res_fmt = format_filter_expr(&FilterExpr::parse("ABS(resolution - 2.0) < 0.1")?);
-        assert!(open_res_fmt.starts_with("chain("), "{open_res_fmt}");
-        assert!(FilterExpr::parse(&open_res_fmt).is_ok());
+        let open_res_raw = FilterExpr::parse("ABS(resolution - 2.0) < 0.1")?;
+        let open_res_raw_fmt = format_filter_expr(&open_res_raw);
+        assert_eq!(open_res_raw_fmt, "ABS(resolution - 2.0) < 0.1");
+        assert_eq!(FilterExpr::parse(&open_res_raw_fmt)?, open_res_raw);
 
-        let chain_open_fmt =
-            format_filter_expr(&FilterExpr::parse("chain(ABS(resolution - 2.0) < 0.1)")?);
-        assert!(!chain_open_fmt.contains("chain(chain("), "{chain_open_fmt}");
-        assert!(FilterExpr::parse(&chain_open_fmt).is_ok());
+        let open_res_opt = crate::dsl::optimize_filter_expr(&open_res_raw).expr;
+        let open_res_opt_fmt = format_filter_expr(&open_res_opt);
+        assert!(
+            open_res_opt_fmt.starts_with("resolution IN (") && !open_res_opt_fmt.contains("chain("),
+            "expected atomic open IN interval without chain wrapper, got {open_res_opt_fmt}"
+        );
+        assert_eq!(FilterExpr::parse(&open_res_opt_fmt)?, open_res_opt);
+
+        let chain_open_raw = FilterExpr::parse("chain(ABS(resolution - 2.0) < 0.1)")?;
+        let chain_open_opt = crate::dsl::optimize_filter_expr(&chain_open_raw).expr;
+        let chain_open_fmt = format_filter_expr(&chain_open_opt);
+        assert!(
+            chain_open_fmt.starts_with("chain(resolution IN (")
+                && !chain_open_fmt.contains("chain(chain("),
+            "{chain_open_fmt}"
+        );
+        assert_eq!(FilterExpr::parse(&chain_open_fmt)?, chain_open_opt);
         Ok(())
     }
 
@@ -2208,10 +2210,14 @@ mod tests {
 
         let open_res = FilterExpr::parse("ABS(resolution - 2.0) < 0.1")?;
         let open_res_fmt = format_filter_expr(&open_res);
+        let open_res_opt = crate::dsl::optimize_filter_expr(&open_res).expr;
+        let open_res_opt_fmt = format_filter_expr(&open_res_opt);
         let bm_orig = mc_svc.evaluate_filter_expr(&open_res)?;
         let bm_rt = mc_svc.evaluate_filter_expr(&FilterExpr::parse(&open_res_fmt)?)?;
+        let bm_opt_rt = mc_svc.evaluate_filter_expr(&FilterExpr::parse(&open_res_opt_fmt)?)?;
         assert!(bm_orig.is_empty());
         assert_eq!(bm_orig, bm_rt);
+        assert_eq!(bm_orig, bm_opt_rt);
 
         let orphan_p3d = mc_svc.structure_vault().expect("p3d");
         let mut orphan_rel: Vec<&VaultService<pvault_storage::backend::LocalMmapStorage>> =

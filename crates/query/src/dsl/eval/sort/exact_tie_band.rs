@@ -19,6 +19,7 @@ use super::multi_key::{
 };
 use super::p3d_sort::{P3dSortContext, PrecomputedHingeRmsdTable};
 use super::planar_u8::{OverflowSortSpec, biased_charge_x10, exact_residue_pct_bp};
+use super::seq_len_mw::resolve_mw_sound_interval_for_seq;
 use super::{RankedMultiKeySeqId, SortDirection, SortIndexCtx};
 use crate::dsl::ast::{
     FilterExpr, FilterFloatPrecision, FilterPageRequest, FilterSortChain, FilterSortOrder,
@@ -68,6 +69,8 @@ pub(crate) const fn exact_tie_band_rank_bounds(
         | FilterSortOrder::A280Asc
         | FilterSortOrder::A280Desc => 2,
         FilterSortOrder::ChargeAsc | FilterSortOrder::ChargeDesc => 10,
+        // Includes `MwAsc`/`MwDesc`, which encode exact per-row Dalton uncertainty directly in
+        // `[row_lo, row_hi]` (`f32_to_sortable_u32` order-statistic bounds), requiring 0 stride.
         _ => 0,
     };
     (min_r.saturating_sub(stride), max_r.saturating_add(stride))
@@ -189,6 +192,8 @@ fn eval_exact_continuous_float_key(comp: &AaComposition, key: FilterSortOrder) -
             (comp.fraction_charged_residues() * 1000.0).round() / 1000.0,
             true,
         ),
+        FilterSortOrder::MwAsc => ((comp.molecular_weight_da() * 100.0).round() / 100.0, false),
+        FilterSortOrder::MwDesc => ((comp.molecular_weight_da() * 100.0).round() / 100.0, true),
         _ => return None,
     };
     Some(f32_to_sortable_u32(val, desc))
@@ -207,6 +212,26 @@ fn eval_continuous_key_rank_interval(
     cursors: &mut MultiKeyCursors,
     key_idx: usize,
 ) -> (u32, u32) {
+    if matches!(key, FilterSortOrder::MwAsc | FilterSortOrder::MwDesc) {
+        let (mw_lo, mw_hi) = resolve_mw_sound_interval_for_seq(
+            env.ctx.view,
+            env.ctx.stride_first_seq,
+            env.soa.as_ref(),
+            raw_id,
+            &mut cursors.cluster[key_idx],
+        );
+        return if key == FilterSortOrder::MwDesc {
+            (
+                f32_to_sortable_u32(mw_hi, true),
+                f32_to_sortable_u32(mw_lo, true),
+            )
+        } else {
+            (
+                f32_to_sortable_u32(mw_lo, false),
+                f32_to_sortable_u32(mw_hi, false),
+            )
+        };
+    }
     let Some(ref soa) = env.soa else {
         return (0, u32::MAX);
     };
@@ -382,11 +407,11 @@ fn step_a_collect_vault_rank_window<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>
         filter_expr,
         p3d_ctx,
     );
-    let has_legacy_sentinel_interval = env.soa.as_ref().is_some_and(|s| s.overflow().is_none())
-        && OverflowSortSpec::from_filter_sort_order(key_j).is_some();
+    let has_interval_ranks = matches!(key_j, FilterSortOrder::MwAsc | FilterSortOrder::MwDesc)
+        || (env.soa.as_ref().is_some_and(|s| s.overflow().is_none())
+            && OverflowSortSpec::from_filter_sort_order(key_j).is_some());
     let mut sel_lo = MultiKeyTopKSelector::with_capacity(k, false, 0);
-    let mut sel_hi =
-        has_legacy_sentinel_interval.then(|| MultiKeyTopKSelector::with_capacity(k, false, 0));
+    let mut sel_hi = has_interval_ranks.then(|| MultiKeyTopKSelector::with_capacity(k, false, 0));
     let mut state = ExactPrefixEvalState::with_scratch_capacity(0);
 
     for raw_id in bitmap {

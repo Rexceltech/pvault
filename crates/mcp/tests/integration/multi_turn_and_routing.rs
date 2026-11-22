@@ -487,6 +487,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     verify_inspect_and_geometry_turns(&mut server)?;
     verify_materialization_and_lookup_turns(&mut server, &tmp_dir, &handle_2)?;
     verify_search_homologs_3di_where_and_ranked_exports(&mut server, &tmp_dir)?;
+    verify_limit_zero_has_more_single_and_structures(&mut server)?;
 
     // Verify pvault_vault_overview, pvault_synthesize_multimer_msa, and dedicated ASR/epistasis/construct tools
     let notif_outcome = server.dispatch_jsonrpc(JsonRpcRequest {
@@ -947,6 +948,32 @@ fn verify_federated_group_mcp_routing<S: pvault_storage::backend::VaultStorage>(
     assert!(fed_meta["length_bucket_histogram"].is_array());
     assert!(fed_meta["top_tax_ids"].is_array());
 
+    // Bug #10: Federated `LIMIT 0` accurately reports `has_more: true` + `next_offset: offset`
+    // while `offset < matched_seq_count`, and `has_more: false` when exhausted or zero-match.
+    let fed_lim0 = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM curated WHERE tax_id = 9606 LIMIT 0 OFFSET 2" }),
+    )?;
+    assert_eq!(fed_lim0["matched_seq_count"].as_u64(), Some(25));
+    assert_eq!(fed_lim0["returned_count"].as_u64(), Some(0));
+    assert_eq!(fed_lim0["has_more"].as_bool(), Some(true));
+    assert_eq!(fed_lim0["next_offset"].as_u64(), Some(2));
+
+    let fed_lim0_end = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM curated WHERE tax_id = 9606 LIMIT 0 OFFSET 25" }),
+    )?;
+    assert_eq!(fed_lim0_end["has_more"].as_bool(), Some(false));
+    assert!(fed_lim0_end.get("next_offset").is_none());
+
+    let fed_lim0_empty = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM curated WHERE tax_id = 99999999 LIMIT 0" }),
+    )?;
+    assert_eq!(fed_lim0_empty["matched_seq_count"].as_u64(), Some(0));
+    assert_eq!(fed_lim0_empty["has_more"].as_bool(), Some(false));
+    assert!(fed_lim0_empty.get("next_offset").is_none());
+
     let insp_human = server.call_tool(
         "pvault_inspect_cluster",
         &json!({ "family_name": "PF00001", "where": "tax_id = 9606" }),
@@ -1247,6 +1274,77 @@ fn test_mcp_pagination_exhaustion_and_lookup_non_silent_limit_truncation() -> an
     assert_eq!(p_past_end["returned_count"].as_u64(), Some(0));
     assert_eq!(p_past_end["has_more"].as_bool(), Some(false));
     assert!(p_past_end.get("next_offset").is_none());
+
+    Ok(())
+}
+
+fn verify_limit_zero_has_more_single_and_structures<S: pvault_storage::backend::VaultStorage>(
+    server: &mut McpServer<S>,
+) -> anyhow::Result<()> {
+    // 1. Single-vault unprojected (`format_filter_metadata_response`)
+    let s_all = server.call_tool("pvault_query", &json!({ "query": "FROM default LIMIT 0" }))?;
+    assert!(s_all["matched_seq_count"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(s_all["returned_count"].as_u64(), Some(0));
+    assert_eq!(s_all["has_more"].as_bool(), Some(true));
+    assert_eq!(s_all["next_offset"].as_u64(), Some(0));
+
+    let s_all_end = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default LIMIT 0 OFFSET 100" }),
+    )?;
+    assert_eq!(s_all_end["has_more"].as_bool(), Some(false));
+    assert!(s_all_end.get("next_offset").is_none());
+
+    // 2. Single-vault projected (`format_projected_single_vault_records`)
+    let s_proj = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "SELECT accession FROM default LIMIT 0 OFFSET 1" }),
+    )?;
+    assert_eq!(s_proj["returned_count"].as_u64(), Some(0));
+    assert_eq!(s_proj["has_more"].as_bool(), Some(true));
+    assert_eq!(s_proj["next_offset"].as_u64(), Some(1));
+
+    let s_proj_empty = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "SELECT accession FROM default WHERE len > 60000 LIMIT 0" }),
+    )?;
+    assert_eq!(s_proj_empty["matched_seq_count"].as_u64(), Some(0));
+    assert_eq!(s_proj_empty["has_more"].as_bool(), Some(false));
+    assert!(s_proj_empty.get("next_offset").is_none());
+
+    // 3. Cluster-grouped (`format_clusters_inline_envelope`)
+    let c_lim0 = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default GROUP BY cluster LIMIT 0 OFFSET 1" }),
+    )?;
+    assert!(c_lim0["matched_cluster_count"].as_u64().unwrap_or(0) > 1);
+    assert_eq!(c_lim0["returned_count"].as_u64(), Some(0));
+    assert_eq!(c_lim0["has_more"].as_bool(), Some(true));
+    assert_eq!(c_lim0["next_offset"].as_u64(), Some(1));
+
+    let c_lim0_end = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default GROUP BY cluster LIMIT 0 OFFSET 100" }),
+    )?;
+    assert_eq!(c_lim0_end["has_more"].as_bool(), Some(false));
+    assert!(c_lim0_end.get("next_offset").is_none());
+
+    // 4. Structures (`format_mcp_structures_inline_envelope`)
+    let st_lim0 = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM structures LIMIT 0" }),
+    )?;
+    assert!(st_lim0["matched_chain_count"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(st_lim0["returned_count"].as_u64(), Some(0));
+    assert_eq!(st_lim0["has_more"].as_bool(), Some(true));
+    assert_eq!(st_lim0["next_offset"].as_u64(), Some(0));
+
+    let st_lim0_end = server.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM structures LIMIT 0 OFFSET 100" }),
+    )?;
+    assert_eq!(st_lim0_end["has_more"].as_bool(), Some(false));
+    assert!(st_lim0_end.get("next_offset").is_none());
 
     Ok(())
 }

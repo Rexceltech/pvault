@@ -2,7 +2,7 @@
 
 use crate::prosite::PrositePattern;
 use pvault_3d::ConstellationSpec;
-use pvault_core::biophysics::BiophysicsMetric;
+use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
 use pvault_core::predicates::{
     BoolPredicate, ConformationFilter, NumericPredicate, Polarized, PredicatePolarity,
     TerminalWindowPredicate,
@@ -33,6 +33,279 @@ pub enum EvalCostTier {
 }
 
 const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
+
+/// Closed attribute resolution policy for every canonical `WHERE` field evaluated over
+/// `FROM structures` (`INV-P3D-PE-AUTHORITY-5`, `Option<ChainAttrResolution>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ChainAttrResolution {
+    /// Evaluated natively on `.p3d` / `.p3d.p1d` (exact chain-level attribute).
+    ChainNative = 1,
+    /// Single-valued curated protein attribute where highest-authority curated values (`1..=5`)
+    /// mask unannotated sentinels (`0` / `None`) across attached vaults.
+    CuratedSingleValued = 2,
+    /// Multi-valued or source-existential attribute spanning `.p3d.p1d` and/or relational vaults.
+    MultiValuedExistential = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ChainAttrResolution>>() == 1);
+
+/// Closed `.p3d` presence & nullability classification driving context-aware `ABS` tautology
+/// lowering and chain-space semantics (`Option<P3dPresenceKind>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum P3dPresenceKind {
+    /// Total, non-nullable on every `.p3d` chain (`U_p3d`).
+    ChainNativeTotal = 1,
+    /// Strictly relational-only `.pvault` field requiring a joined `.pvault` sequence record on
+    /// `FROM structures` (orphan `.p3d` chains strictly excluded on positive presence).
+    RelationalRequired = 2,
+    /// Nullable on `.p3d` chains depending on structure modality, DSSP availability, or
+    /// multi-conformation presence (`plddt`, `b_factor`, `resolution`, `*_pct`, `hinge_*`).
+    ModalityGuarded = 3,
+    /// Guarded by intact N- or C-terminus status (`n_term_*`, `c_term_*`).
+    TerminusGuarded = 4,
+    /// Spans `0..=5` (`0` = unannotated / non-`UniProt`, `1..=5` = `UniProt` PE levels).
+    PeNullable = 5,
+    /// Total (`>= 1`) strictly inside `chain(...)` (`ChainScope`); requires `has_3d = true` in
+    /// `VaultSeq`, `ProteinScope`, and top-level/clustered `P3dChain`.
+    ConformationsPresence = 6,
+    /// Dual-source `.p3d.p1d` + `.pvault` existential field where orphan `.p3d` chains carrying
+    /// `.p3d.p1d` metadata can satisfy positive predicates.
+    DualSourceExistential = 7,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<P3dPresenceKind>>() == 1);
+
+/// Closed floating-point storage & precision policy (`INV-DSL-FLOAT-PRECISION-1`,
+/// `Option<FloatPrecisionPolicy>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FloatPrecisionPolicy {
+    /// Discrete integer, boolean, enum, string, motif, constellation, or architecture field.
+    NotFloat = 1,
+    /// Floating-point metric evaluated exactly in RAM without an 8-bit quantization split.
+    ExactInRam = 2,
+    /// Continuous 1D biophysical float stored as an 8-bit quantized byte in Section 6 `SoaBiophysView`.
+    SoaQuantizedByte = 3,
+    /// Molecular weight (`mw`): cluster-approximate `mw_da` in quantized mode vs. exact composition MW.
+    ClusterApproxMw = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FloatPrecisionPolicy>>() == 1);
+
+/// Closed orthogonal domain-layer classification inside `FROM structures` `protein(...)`
+/// (`INV-P3D-PROTEIN-AUTHORITY-6`, `Option<DomainLayerRole>` is 1 byte).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DomainLayerRole {
+    /// Never treated as an orthogonal domain-layer predicate inside `protein(...)`.
+    Never = 1,
+    /// Unconditionally orthogonal domain-layer (`arch`, `tier`).
+    Always = 2,
+    /// Domain-layer inside `protein(...)` iff `DomainSlice` vaults are attached and no
+    /// `FullLengthProtein` vault carries `FamilyMappingMode::ExplicitFamilyNames` (`family`, `family_id`).
+    WhenExplicitFamilyOnly = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<DomainLayerRole>>() == 1);
+
+/// Compile-time exhaustive capability descriptor for every [`CanonicalFilterField`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FieldCapabilities {
+    pub chain_resolution: ChainAttrResolution,
+    pub p3d_presence: P3dPresenceKind,
+    pub domain_layer_role: DomainLayerRole,
+    pub float_precision_policy: FloatPrecisionPolicy,
+    /// `true` iff `.p3d.p1d` authoritative NCBI taxonomy masks relational fallback (`tax_id`, `clade`, `species`).
+    pub tax_authority_bound: bool,
+    /// `true` iff persisted and evaluated slice-locally in `.p3djoin` v9 `RawSlice3dSummary`
+    /// (`plddt`, `min_plddt`, `b_factor`, `max_b_factor`, `helix_pct`, `sheet_pct`, `coil_pct`).
+    pub domain_slice_local: bool,
+    /// `true` iff `1:1` chain-native `.p3d`/`.p3d.p1d` total field safe to invert across `NOT`
+    /// under `OptimizerUniverseScope::P3dChain` (`INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
+    pub p3d_chain_native_total: bool,
+}
+
+impl FieldCapabilities {
+    /// Returns `true` iff this field is unconditionally an orthogonal domain-layer predicate
+    /// (`arch`, `tier`).
+    #[inline]
+    #[must_use]
+    pub const fn is_domain_layer(self) -> bool {
+        matches!(self.domain_layer_role, DomainLayerRole::Always)
+    }
+
+    const TAX_AUTHORITY_DUAL: Self = Self {
+        chain_resolution: ChainAttrResolution::MultiValuedExistential,
+        p3d_presence: P3dPresenceKind::DualSourceExistential,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        tax_authority_bound: true,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const DUAL_SOURCE_NON_FLOAT: Self = Self {
+        chain_resolution: ChainAttrResolution::MultiValuedExistential,
+        p3d_presence: P3dPresenceKind::DualSourceExistential,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const CURATED_PE: Self = Self {
+        chain_resolution: ChainAttrResolution::CuratedSingleValued,
+        p3d_presence: P3dPresenceKind::PeNullable,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const RELATIONAL_FAMILY: Self = Self {
+        chain_resolution: ChainAttrResolution::MultiValuedExistential,
+        p3d_presence: P3dPresenceKind::RelationalRequired,
+        domain_layer_role: DomainLayerRole::WhenExplicitFamilyOnly,
+        float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const RELATIONAL_DOMAIN_LAYER: Self = Self {
+        chain_resolution: ChainAttrResolution::MultiValuedExistential,
+        p3d_presence: P3dPresenceKind::RelationalRequired,
+        domain_layer_role: DomainLayerRole::Always,
+        float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const RELATIONAL_NON_FLOAT: Self = Self {
+        chain_resolution: ChainAttrResolution::MultiValuedExistential,
+        p3d_presence: P3dPresenceKind::RelationalRequired,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const RELATIONAL_EXACT_FLOAT: Self = Self {
+        chain_resolution: ChainAttrResolution::MultiValuedExistential,
+        p3d_presence: P3dPresenceKind::RelationalRequired,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::ExactInRam,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const CHAIN_NATIVE_INVERTIBLE: Self = Self {
+        chain_resolution: ChainAttrResolution::ChainNative,
+        p3d_presence: P3dPresenceKind::ChainNativeTotal,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: true,
+    };
+
+    const CHAIN_NATIVE_NON_FLOAT: Self = Self {
+        chain_resolution: ChainAttrResolution::ChainNative,
+        p3d_presence: P3dPresenceKind::ChainNativeTotal,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const CHAIN_NATIVE_SOA_QUANTIZED: Self = Self {
+        chain_resolution: ChainAttrResolution::ChainNative,
+        p3d_presence: P3dPresenceKind::ChainNativeTotal,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::SoaQuantizedByte,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const CHAIN_NATIVE_MW: Self = Self {
+        chain_resolution: ChainAttrResolution::ChainNative,
+        p3d_presence: P3dPresenceKind::ChainNativeTotal,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::ClusterApproxMw,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const CHAIN_NATIVE_EXACT_FLOAT: Self = Self {
+        chain_resolution: ChainAttrResolution::ChainNative,
+        p3d_presence: P3dPresenceKind::ChainNativeTotal,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::ExactInRam,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const TERMINUS_GUARDED: Self = Self {
+        chain_resolution: ChainAttrResolution::ChainNative,
+        p3d_presence: P3dPresenceKind::TerminusGuarded,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::ExactInRam,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const MODALITY_GUARDED_SLICE_LOCAL: Self = Self {
+        chain_resolution: ChainAttrResolution::ChainNative,
+        p3d_presence: P3dPresenceKind::ModalityGuarded,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::ExactInRam,
+        tax_authority_bound: false,
+        domain_slice_local: true,
+        p3d_chain_native_total: false,
+    };
+
+    const MODALITY_GUARDED_FLOAT: Self = Self {
+        chain_resolution: ChainAttrResolution::ChainNative,
+        p3d_presence: P3dPresenceKind::ModalityGuarded,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::ExactInRam,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const MODALITY_GUARDED_INT: Self = Self {
+        chain_resolution: ChainAttrResolution::ChainNative,
+        p3d_presence: P3dPresenceKind::ModalityGuarded,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+
+    const CONFORMATIONS_PRESENCE: Self = Self {
+        chain_resolution: ChainAttrResolution::ChainNative,
+        p3d_presence: P3dPresenceKind::ConformationsPresence,
+        domain_layer_role: DomainLayerRole::Never,
+        float_precision_policy: FloatPrecisionPolicy::NotFloat,
+        tax_authority_bound: false,
+        domain_slice_local: false,
+        p3d_chain_native_total: false,
+    };
+}
 
 /// Closed 67-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
 /// via niche optimization, `INV-DSL-CANONICAL-FIELDS-1`).
@@ -470,6 +743,151 @@ impl CanonicalFilterField {
                 | Self::NTermCharge
                 | Self::CTermCharge
         )
+    }
+
+    /// Returns the compile-time exhaustive [`FieldCapabilities`] descriptor for this field
+    /// (zero `_ =>` wildcard so adding a new canonical field fails compilation until classified).
+    #[inline]
+    #[must_use]
+    pub const fn capabilities(self) -> FieldCapabilities {
+        match self {
+            Self::TaxId | Self::Clade | Self::Species => FieldCapabilities::TAX_AUTHORITY_DUAL,
+            Self::Accession
+            | Self::Gene
+            | Self::Description
+            | Self::Ec
+            | Self::Location
+            | Self::Reviewed => FieldCapabilities::DUAL_SOURCE_NON_FLOAT,
+            Self::Pe => FieldCapabilities::CURATED_PE,
+            Self::Family | Self::FamilyId => FieldCapabilities::RELATIONAL_FAMILY,
+            Self::Tier | Self::Arch => FieldCapabilities::RELATIONAL_DOMAIN_LAYER,
+            Self::ClusterId
+            | Self::SeqId
+            | Self::ClusterSize
+            | Self::CentroidLen
+            | Self::PctId
+            | Self::Cov
+            | Self::IsCentroid => FieldCapabilities::RELATIONAL_NON_FLOAT,
+            Self::ConservedPct => FieldCapabilities::RELATIONAL_EXACT_FLOAT,
+            Self::Len
+            | Self::Has3d
+            | Self::ChainCount
+            | Self::TmHelices
+            | Self::HasSignalPeptide
+            | Self::CoiledCoils
+            | Self::LongestIdr
+            | Self::HasIntactNTerm
+            | Self::HasIntactCTerm
+            | Self::Motif => FieldCapabilities::CHAIN_NATIVE_INVERTIBLE,
+            Self::Cys
+            | Self::TrpTyr
+            | Self::Pro
+            | Self::Source
+            | Self::License
+            | Self::Cofactor
+            | Self::Motif3di
+            | Self::Triad => FieldCapabilities::CHAIN_NATIVE_NON_FLOAT,
+            Self::Pi
+            | Self::Charge
+            | Self::Gravy
+            | Self::AromaticPct
+            | Self::SeqEntropy
+            | Self::AliphaticIndex
+            | Self::A280
+            | Self::Fcr
+            | Self::MaxHydro19 => FieldCapabilities::CHAIN_NATIVE_SOA_QUANTIZED,
+            Self::Mw => FieldCapabilities::CHAIN_NATIVE_MW,
+            Self::CysPct | Self::ProPct => FieldCapabilities::CHAIN_NATIVE_EXACT_FLOAT,
+            Self::NTermGravy | Self::CTermGravy | Self::NTermCharge | Self::CTermCharge => {
+                FieldCapabilities::TERMINUS_GUARDED
+            }
+            Self::Plddt
+            | Self::MinPlddt
+            | Self::BFactor
+            | Self::MaxBFactor
+            | Self::HelixPct
+            | Self::SheetPct
+            | Self::CoilPct => FieldCapabilities::MODALITY_GUARDED_SLICE_LOCAL,
+            Self::Resolution | Self::HingeRmsd => FieldCapabilities::MODALITY_GUARDED_FLOAT,
+            Self::HingeResidues => FieldCapabilities::MODALITY_GUARDED_INT,
+            Self::Conformations => FieldCapabilities::CONFORMATIONS_PRESENCE,
+        }
+    }
+
+    /// Returns `true` iff this field is a numeric metric/count/percentage eligible for
+    /// `ABS(<field> - <target>) <op> <tol>` window predicates (41 supported fields, zero wildcard).
+    #[inline]
+    #[must_use]
+    pub const fn supports_abs(self) -> bool {
+        match self {
+            Self::Pe
+            | Self::ChainCount
+            | Self::ClusterSize
+            | Self::CentroidLen
+            | Self::ConservedPct
+            | Self::Len
+            | Self::PctId
+            | Self::Cov
+            | Self::Pi
+            | Self::Charge
+            | Self::Gravy
+            | Self::Cys
+            | Self::CysPct
+            | Self::AromaticPct
+            | Self::TrpTyr
+            | Self::SeqEntropy
+            | Self::Mw
+            | Self::AliphaticIndex
+            | Self::Pro
+            | Self::ProPct
+            | Self::A280
+            | Self::Fcr
+            | Self::MaxHydro19
+            | Self::TmHelices
+            | Self::CoiledCoils
+            | Self::LongestIdr
+            | Self::NTermGravy
+            | Self::CTermGravy
+            | Self::NTermCharge
+            | Self::CTermCharge
+            | Self::Plddt
+            | Self::MinPlddt
+            | Self::BFactor
+            | Self::MaxBFactor
+            | Self::Resolution
+            | Self::Conformations
+            | Self::HelixPct
+            | Self::SheetPct
+            | Self::CoilPct
+            | Self::HingeResidues
+            | Self::HingeRmsd => true,
+            Self::TaxId
+            | Self::Clade
+            | Self::Species
+            | Self::Family
+            | Self::FamilyId
+            | Self::ClusterId
+            | Self::SeqId
+            | Self::Accession
+            | Self::Gene
+            | Self::Description
+            | Self::Reviewed
+            | Self::Has3d
+            | Self::Tier
+            | Self::Arch
+            | Self::Ec
+            | Self::Location
+            | Self::IsCentroid
+            | Self::HasSignalPeptide
+            | Self::HasIntactNTerm
+            | Self::HasIntactCTerm
+            | Self::Motif
+            | Self::Source
+            | Self::License
+            | Self::Cofactor
+            | Self::Motif3di
+            | Self::Triad => false,
+        }
     }
 }
 
@@ -1538,24 +1956,104 @@ impl FieldPredicate {
         }
     }
 
+    /// Returns the exact [`CanonicalFilterField`] corresponding to this [`FieldPredicate`]
+    /// (zero `_ =>` wildcard so adding a new `FieldPredicate` fails compilation until mapped).
+    #[inline]
+    #[must_use]
+    pub const fn canonical_field(&self) -> CanonicalFilterField {
+        match self {
+            Self::TaxId(_) => CanonicalFilterField::TaxId,
+            Self::Clade { .. } => CanonicalFilterField::Clade,
+            Self::Species(_) => CanonicalFilterField::Species,
+            Self::FamilyId(_) => CanonicalFilterField::FamilyId,
+            Self::FamilyName(_) => CanonicalFilterField::Family,
+            Self::ClusterId(_) => CanonicalFilterField::ClusterId,
+            Self::SeqId(_) => CanonicalFilterField::SeqId,
+            Self::Accession(_) => CanonicalFilterField::Accession,
+            Self::Gene(_) => CanonicalFilterField::Gene,
+            Self::Pe(_) => CanonicalFilterField::Pe,
+            Self::Reviewed(_) => CanonicalFilterField::Reviewed,
+            Self::Has3d(_) => CanonicalFilterField::Has3d,
+            Self::ChainCount(_) => CanonicalFilterField::ChainCount,
+            Self::Tier { .. } => CanonicalFilterField::Tier,
+            Self::Description(_) | Self::DescriptionFused(_) => CanonicalFilterField::Description,
+            Self::DomainArch(_) => CanonicalFilterField::Arch,
+            Self::Ec(_) => CanonicalFilterField::Ec,
+            Self::Location { .. } => CanonicalFilterField::Location,
+            Self::ClusterSize(_) => CanonicalFilterField::ClusterSize,
+            Self::CentroidLen(_) => CanonicalFilterField::CentroidLen,
+            Self::ConservedPct(_) => CanonicalFilterField::ConservedPct,
+            Self::SeqLen(_) => CanonicalFilterField::Len,
+            Self::PctId(_) => CanonicalFilterField::PctId,
+            Self::Cov(_) => CanonicalFilterField::Cov,
+            Self::IsCentroid(_) => CanonicalFilterField::IsCentroid,
+            Self::StructureSource { .. } => CanonicalFilterField::Source,
+            Self::StructureLicense { .. } => CanonicalFilterField::License,
+            Self::StructureCofactor { .. } => CanonicalFilterField::Cofactor,
+            Self::Structure3diMotif { .. } => CanonicalFilterField::Motif3di,
+            Self::Structure3d { metric, .. } => match metric {
+                Structure3dMetric::Plddt => CanonicalFilterField::Plddt,
+                Structure3dMetric::MinPlddt => CanonicalFilterField::MinPlddt,
+                Structure3dMetric::BFactor => CanonicalFilterField::BFactor,
+                Structure3dMetric::MaxBFactor => CanonicalFilterField::MaxBFactor,
+                Structure3dMetric::Resolution => CanonicalFilterField::Resolution,
+                Structure3dMetric::Conformations => CanonicalFilterField::Conformations,
+                Structure3dMetric::HelixPct => CanonicalFilterField::HelixPct,
+                Structure3dMetric::SheetPct => CanonicalFilterField::SheetPct,
+                Structure3dMetric::CoilPct => CanonicalFilterField::CoilPct,
+                Structure3dMetric::HingeResidues => CanonicalFilterField::HingeResidues,
+                Structure3dMetric::HingeRmsd => CanonicalFilterField::HingeRmsd,
+            },
+            Self::StructureConstellation { .. } => CanonicalFilterField::Triad,
+            Self::Biophysics1d { metric, .. } => match metric {
+                BiophysicsMetric::IsoelectricPoint => CanonicalFilterField::Pi,
+                BiophysicsMetric::NetChargePh74 => CanonicalFilterField::Charge,
+                BiophysicsMetric::Gravy => CanonicalFilterField::Gravy,
+                BiophysicsMetric::CysCount => CanonicalFilterField::Cys,
+                BiophysicsMetric::CysPct => CanonicalFilterField::CysPct,
+                BiophysicsMetric::AromaticPct => CanonicalFilterField::AromaticPct,
+                BiophysicsMetric::TrpTyrCount => CanonicalFilterField::TrpTyr,
+                BiophysicsMetric::ShannonEntropyBits => CanonicalFilterField::SeqEntropy,
+                BiophysicsMetric::MolecularWeightDa => CanonicalFilterField::Mw,
+                BiophysicsMetric::AliphaticIndex => CanonicalFilterField::AliphaticIndex,
+                BiophysicsMetric::ProCount => CanonicalFilterField::Pro,
+                BiophysicsMetric::ProPct => CanonicalFilterField::ProPct,
+                BiophysicsMetric::Uv280Extinction => CanonicalFilterField::A280,
+                BiophysicsMetric::FractionChargedResidues => CanonicalFilterField::Fcr,
+                BiophysicsMetric::MaxHydropathyWindow19 => CanonicalFilterField::MaxHydro19,
+                BiophysicsMetric::Topology => CanonicalFilterField::TmHelices,
+                BiophysicsMetric::LongestIdr => CanonicalFilterField::LongestIdr,
+            },
+            Self::TmHelices(_) => CanonicalFilterField::TmHelices,
+            Self::HasSignalPeptide(_) => CanonicalFilterField::HasSignalPeptide,
+            Self::CoiledCoils(_) => CanonicalFilterField::CoiledCoils,
+            Self::LongestIdr(_) => CanonicalFilterField::LongestIdr,
+            Self::HasIntactNTerm(_) => CanonicalFilterField::HasIntactNTerm,
+            Self::HasIntactCTerm(_) => CanonicalFilterField::HasIntactCTerm,
+            Self::TerminalBiophysics(tp) => match (tp.terminus, tp.metric) {
+                (TerminusKind::NTerm, TerminalMetricKind::Gravy) => {
+                    CanonicalFilterField::NTermGravy
+                }
+                (TerminusKind::CTerm, TerminalMetricKind::Gravy) => {
+                    CanonicalFilterField::CTermGravy
+                }
+                (TerminusKind::NTerm, TerminalMetricKind::NetChargePh74) => {
+                    CanonicalFilterField::NTermCharge
+                }
+                (TerminusKind::CTerm, TerminalMetricKind::NetChargePh74) => {
+                    CanonicalFilterField::CTermCharge
+                }
+            },
+            Self::PrositeMotif { .. } => CanonicalFilterField::Motif,
+        }
+    }
+
     /// Returns `true` iff `self` is a `1:1` chain-native `.p3d`/`.p3d.p1d` total field safe to
     /// invert across `NOT` under `OptimizerUniverseScope::P3dChain` (`INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
     #[inline]
     #[must_use]
     pub const fn is_p3d_chain_native_total(&self) -> bool {
-        matches!(
-            self,
-            Self::SeqLen(_)
-                | Self::Has3d(_)
-                | Self::ChainCount(_)
-                | Self::PrositeMotif { .. }
-                | Self::TmHelices(_)
-                | Self::HasSignalPeptide(_)
-                | Self::CoiledCoils(_)
-                | Self::LongestIdr(_)
-                | Self::HasIntactNTerm(_)
-                | Self::HasIntactCTerm(_)
-        )
+        self.canonical_field().capabilities().p3d_chain_native_total
     }
 }
 

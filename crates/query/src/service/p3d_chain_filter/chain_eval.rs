@@ -5,16 +5,12 @@
 //! 3D active-site constellation matching.
 
 use super::projection::{
-    collect_service_seq_ids_for_chains, project_chain_scope_to_service_seqs,
-    project_service_seq_bitmap_to_chains,
+    project_chain_scope_to_service_seqs, project_service_seq_bitmap_to_chains,
 };
-use super::{
-    P3dChainEvalCtx, child_eval_order_key, expr_contains_clade,
-    prepare_p3d_relational_arch_rewrite, protein_scope, select_relational_expr_for_svc,
-};
+use super::{P3dChainEvalCtx, ProteinClusterClosure, child_eval_order_key, protein_scope};
 use crate::dsl::eval::p3d_bridge::P3dPredicateSplit;
 use crate::dsl::{
-    ArchPattern, BoolPredicate, ConstellationSpec, FieldPredicate, FilterExpr,
+    ArchPattern, BoolPredicate, ChainAttrResolution, ConstellationSpec, FieldPredicate, FilterExpr,
     MAX_3D_CONSTELLATION_CANDIDATES, NumericPredicate, PredicatePolarity, StringMatchPredicate,
 };
 use crate::service::discovery::federated_filter::vault_supports_domain_arch;
@@ -27,76 +23,11 @@ use pvault_core::types::{
     P3dChainId, PolymerGapRun, ProteinExistence, ProteinExistenceLevel, Residue, SeqId,
 };
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::metadata::MonotonicRunBitmap;
+use pvault_storage::metadata::{MonotonicRunBitmap, RoaringKeyRange};
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::taxonomy::CladeSelector;
 use rayon::prelude::*;
-use roaring::RoaringBitmap;
-
-/// Closed attribute resolution policy for every [`FieldPredicate`] evaluated over `FROM structures`
-/// (`INV-P3D-PE-AUTHORITY-5`, `Option<ChainAttrResolution>` is 1 byte).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ChainAttrResolution {
-    /// Evaluated natively on `.p3d` / `.p3d.p1d` (exact chain-level attribute).
-    ChainNative = 1,
-    /// Single-valued curated protein attribute: highest-authority curated value (`Some(1..=5)`)
-    /// across attached vaults masks unannotated sentinels (`None` / `0`) in lower-authority vaults.
-    CuratedSingleValued = 2,
-    /// Multi-valued or source-existential attribute merged across `.p3d.p1d` and/or relational vaults.
-    MultiValuedExistential = 3,
-}
-
-const _: () = assert!(core::mem::size_of::<Option<ChainAttrResolution>>() == 1);
-
-impl ChainAttrResolution {
-    #[inline]
-    const fn of(pred: &FieldPredicate) -> Self {
-        match pred {
-            FieldPredicate::Has3d(_)
-            | FieldPredicate::ChainCount(_)
-            | FieldPredicate::StructureSource { .. }
-            | FieldPredicate::StructureLicense { .. }
-            | FieldPredicate::StructureCofactor { .. }
-            | FieldPredicate::Structure3diMotif { .. }
-            | FieldPredicate::Structure3d { .. }
-            | FieldPredicate::StructureConstellation { .. }
-            | FieldPredicate::SeqLen(_)
-            | FieldPredicate::Biophysics1d { .. }
-            | FieldPredicate::TmHelices(_)
-            | FieldPredicate::HasSignalPeptide(_)
-            | FieldPredicate::CoiledCoils(_)
-            | FieldPredicate::LongestIdr(_)
-            | FieldPredicate::HasIntactNTerm(_)
-            | FieldPredicate::HasIntactCTerm(_)
-            | FieldPredicate::TerminalBiophysics(_)
-            | FieldPredicate::PrositeMotif { .. } => Self::ChainNative,
-            FieldPredicate::Pe(_) => Self::CuratedSingleValued,
-            FieldPredicate::Accession(_)
-            | FieldPredicate::Species(_)
-            | FieldPredicate::Description(_)
-            | FieldPredicate::DescriptionFused(_)
-            | FieldPredicate::TaxId(_)
-            | FieldPredicate::Clade { .. }
-            | FieldPredicate::Gene(_)
-            | FieldPredicate::Ec(_)
-            | FieldPredicate::Location { .. }
-            | FieldPredicate::Reviewed(_)
-            | FieldPredicate::SeqId(_)
-            | FieldPredicate::FamilyId(_)
-            | FieldPredicate::FamilyName(_)
-            | FieldPredicate::ClusterId(_)
-            | FieldPredicate::Tier { .. }
-            | FieldPredicate::DomainArch(_)
-            | FieldPredicate::ClusterSize(_)
-            | FieldPredicate::CentroidLen(_)
-            | FieldPredicate::ConservedPct(_)
-            | FieldPredicate::PctId(_)
-            | FieldPredicate::Cov(_)
-            | FieldPredicate::IsCentroid(_) => Self::MultiValuedExistential,
-        }
-    }
-}
+use roaring::{MultiOps, RoaringBitmap};
 
 pub(super) fn eval_chain_expr<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
@@ -152,6 +83,13 @@ pub(super) fn eval_chain_expr<S: VaultStorage>(
             Ok(acc)
         }
         FilterExpr::Pred(pred) => eval_chain_pred(ctx, pred, scope),
+        FilterExpr::Abs(abs) => {
+            let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                abs,
+                crate::dsl::OptimizerUniverseScope::P3dChain,
+            );
+            eval_chain_expr(ctx, &lowered, scope)
+        }
     }
 }
 
@@ -203,72 +141,23 @@ fn eval_clusters_of_in_chain_space<S: VaultStorage>(
     if scope.is_empty() {
         return Ok(RoaringBitmap::new());
     }
-    let rel_svcs = ctx.topology.relational_services();
-    if rel_svcs.is_empty() {
+    // Restrict root `clusters_of(...)` strictly to `FullLengthProtein` cluster partitions,
+    // excluding `DomainSlice` (`pfam_a`) cross-domain diffusion. When zero `FullLengthProtein`
+    // vaults are attached, degrade cleanly to identity expansion (`eval(inner, scope)`).
+    if ctx.topology.protein_services().is_empty() {
         return eval_chain_expr(ctx, inner, scope);
     }
 
-    // Build 1-hop cluster closure of `scope` per service so both domains stay scope-invariant
-    // (`eval(ClustersOf(P), S) == eval(ClustersOf(P), U_p3d) & S`).
-    let mut svc_closures: Vec<(&VaultService<S>, RoaringBitmap)> =
-        Vec::with_capacity(rel_svcs.len());
-    let mut cluster_closure_chains = scope.clone();
-    for &svc in rel_svcs {
-        let scope_seqs = project_chain_scope_to_service_seqs(ctx.p3d, &ctx.u_p3d, svc, scope);
-        if scope_seqs.is_empty() {
-            continue;
-        }
-        let mut closure_seqs = svc.expand_bitmap_to_clusters(&scope_seqs);
-        if let Some(umask) = svc.universe_mask() {
-            closure_seqs &= umask;
-        }
-        if !closure_seqs.is_empty() {
-            cluster_closure_chains |=
-                project_service_seq_bitmap_to_chains(svc, ctx.p3d, &closure_seqs);
-            svc_closures.push((svc, closure_seqs));
-        }
-    }
+    let closure = ProteinClusterClosure::build(ctx, scope);
 
     // Domain 1: Linked & orphan `.p3d` chain seeds evaluated under unified chain-space semantics.
-    let seed_chains = eval_chain_expr(ctx, inner, &cluster_closure_chains)?;
+    let seed_chains = eval_chain_expr(ctx, inner, &closure.closure_chains)?;
     let mut expanded = seed_chains.clone();
-    if !seed_chains.is_empty() {
-        for &svc in rel_svcs {
-            let seqs = collect_service_seq_ids_for_chains(svc, ctx.p3d, &seed_chains, None);
-            if !seqs.is_empty() {
-                let cluster_seqs = svc.expand_bitmap_to_clusters(&seqs);
-                expanded |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &cluster_seqs);
-            }
-        }
-    }
+    ProteinClusterClosure::expand_seed_chains(ctx, &seed_chains, &mut expanded);
 
-    // Domain 2: Strictly 1D-only (unlinked) `.pvault` cluster members (`has_3d = false` only),
-    // preventing both multi-service negation split-brain and protein-space `.p3d` leakage while
-    // ensuring 1D-only seeds are never dropped before cluster expansion.
-    let has_clade = expr_contains_clade(inner);
-    let has_any_tax =
-        ctx.p3d.metadata().taxonomy().is_some() || ctx.topology.fallback_pvtax().is_some();
-    let rewritten_arch = prepare_p3d_relational_arch_rewrite(ctx, inner)?;
-    for (svc, closure_seqs) in svc_closures {
-        let acc_svc = svc.eval_has_3d_filter(None, ConformationFilter::With3dEnsemble);
-        let unlinked_seqs = &closure_seqs - &acc_svc;
-        if unlinked_seqs.is_empty() {
-            continue;
-        }
-        if has_clade && svc.reader().metadata().taxonomy().is_none() && has_any_tax {
-            continue;
-        }
-        let eff_expr = select_relational_expr_for_svc(svc, inner, rewritten_arch.as_ref());
-        let unlinked_seeds = svc.eval_expr_with_candidates_and_precision(
-            eff_expr,
-            Some(&unlinked_seqs),
-            ctx.float_precision,
-        )?;
-        if !unlinked_seeds.is_empty() {
-            let cluster_seqs = svc.expand_bitmap_to_clusters(&unlinked_seeds);
-            expanded |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, &cluster_seqs);
-        }
-    }
+    // Domain 2: Strictly 1D-only (unlinked) `FullLengthProtein` cluster members (`has_3d = false`)
+    // under unified Strong Kleene `K3` unannotated-domain-layer rewriting.
+    closure.eval_unlinked_seeds(ctx, inner, &mut expanded)?;
 
     Ok(&expanded & scope)
 }
@@ -576,7 +465,10 @@ fn eval_dual_source_pred<S: VaultStorage>(
     // Passing `Some(scope)` for both positive and negated predicates is mathematically exact
     // because `scope - (pos & scope) == scope - pos`.
     let p1d_scope = Some(scope);
-    let is_tax_bound = matches!(pos_pred, FieldPredicate::TaxId(_));
+    let is_tax_bound = pos_pred
+        .canonical_field()
+        .capabilities()
+        .tax_authority_bound;
     let pos_expr = FilterExpr::Pred(pos_pred);
     let mut pos_chains = ctx.coindexed_svc.eval_expr_with_candidates_and_precision(
         &pos_expr,
@@ -591,6 +483,7 @@ fn eval_dual_source_pred<S: VaultStorage>(
             ctx.float_precision,
         )?;
     } else if let FilterExpr::Pred(FieldPredicate::Species(ref sp)) = pos_expr {
+        pos_chains |= eval_p1d_species_tax_authority_names(ctx, sp, scope);
         pos_chains |= eval_secondary_accession_species(ctx.p3d, sp, p1d_scope);
     }
     let p1d_meta = ctx.p3d.metadata();
@@ -615,6 +508,114 @@ fn eval_dual_source_pred<S: VaultStorage>(
         pos_chains |= proj;
     }
     Ok(apply_chain_polarity(scope, pos_chains, is_negated))
+}
+
+/// Resolves scientific organism names strictly keyed by `.p3d.p1d`'s own authoritative `tax_id`s
+/// across `pvtax` and attached relational services' organism dictionaries (service-order
+/// permutation-invariant disjunction with zero per-taxon heap allocations).
+fn eval_p1d_species_tax_authority_names<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    pos_sp: &StringMatchPredicate,
+    scope: &RoaringBitmap,
+) -> RoaringBitmap {
+    let p1d_meta = ctx.p3d.metadata();
+    let tax_count = p1d_meta.tax_count();
+    if tax_count == 0 || scope.is_empty() {
+        return RoaringBitmap::new();
+    }
+    let pvtax = p1d_meta
+        .taxonomy()
+        .map(std::sync::Arc::as_ref)
+        .or_else(|| ctx.topology.fallback_pvtax());
+    let rel_svcs = ctx.topology.relational_services();
+    if pvtax.is_none() && rel_svcs.is_empty() {
+        return RoaringBitmap::new();
+    }
+    let kr = RoaringKeyRange::from_bitmap(scope);
+    match pos_sp {
+        StringMatchPredicate::AnyNonEmpty { .. } => RoaringBitmap::new(),
+        StringMatchPredicate::Exact { pattern, .. } => {
+            let trimmed = pattern.trim();
+            if trimmed.is_empty() {
+                RoaringBitmap::new()
+            } else {
+                scan_p1d_tax_authority_names(p1d_meta, pvtax, rel_svcs, kr, |name| {
+                    name.eq_ignore_ascii_case(trimmed)
+                })
+            }
+        }
+        StringMatchPredicate::InSet { values, .. } => {
+            if values.iter().all(|v| v.as_str().trim().is_empty()) {
+                RoaringBitmap::new()
+            } else {
+                scan_p1d_tax_authority_names(p1d_meta, pvtax, rel_svcs, kr, |name| {
+                    values
+                        .iter()
+                        .map(|v| v.as_str().trim())
+                        .any(|t| !t.is_empty() && name.eq_ignore_ascii_case(t))
+                })
+            }
+        }
+        StringMatchPredicate::Prefix { prefix: raw, .. }
+        | StringMatchPredicate::Suffix { suffix: raw, .. }
+        | StringMatchPredicate::Contains { needle: raw, .. } => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return RoaringBitmap::new();
+            }
+            let norm_sp = match pos_sp {
+                StringMatchPredicate::Prefix { .. } => StringMatchPredicate::Prefix {
+                    prefix: trimmed.to_owned(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                StringMatchPredicate::Suffix { .. } => StringMatchPredicate::Suffix {
+                    suffix: trimmed.to_owned(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                _ => StringMatchPredicate::Contains {
+                    needle: trimmed.to_owned(),
+                    polarity: PredicatePolarity::Positive,
+                },
+            };
+            scan_p1d_tax_authority_names(p1d_meta, pvtax, rel_svcs, kr, |name| {
+                norm_sp.matches_str(name)
+            })
+        }
+    }
+}
+
+fn scan_p1d_tax_authority_names<S: VaultStorage>(
+    p1d_meta: &pvault_storage::metadata::index::MetadataIndex,
+    pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+    rel_svcs: &[&VaultService<S>],
+    kr: Option<RoaringKeyRange>,
+    mut matches_name: impl FnMut(&str) -> bool,
+) -> RoaringBitmap {
+    let mut bitmaps = Vec::new();
+    for rank_idx in 0..p1d_meta.tax_count() {
+        let Some((tax_id, _)) = p1d_meta.tax_entry_by_index(rank_idx) else {
+            continue;
+        };
+        if kr.is_some_and(|range| !p1d_meta.tax_bitmap_has_key_range_by_rank(rank_idx, range)) {
+            continue;
+        }
+        let matched = pvtax
+            .and_then(|t| t.scientific_name(tax_id))
+            .is_some_and(&mut matches_name)
+            || rel_svcs.iter().any(|svc| {
+                svc.reader()
+                    .metadata()
+                    .tax_organism_name(tax_id)
+                    .is_some_and(&mut matches_name)
+            });
+        if matched
+            && let Some(bm) = p1d_meta.bitmap_for_tax_rank(rank_idx)
+            && !bm.is_empty()
+        {
+            bitmaps.push(bm);
+        }
+    }
+    bitmaps.into_iter().union()
 }
 
 fn eval_secondary_accession_species(
@@ -994,7 +995,7 @@ fn eval_chain_pred<S: VaultStorage>(
     if scope.is_empty() {
         return Ok(RoaringBitmap::new());
     }
-    match ChainAttrResolution::of(pred) {
+    match pred.canonical_field().capabilities().chain_resolution {
         ChainAttrResolution::ChainNative => eval_chain_native_pred(ctx, pred, scope),
         ChainAttrResolution::CuratedSingleValued => match pred {
             FieldPredicate::Pe(np) => Ok(eval_curated_pe_in_chain_space(ctx, np, scope)),

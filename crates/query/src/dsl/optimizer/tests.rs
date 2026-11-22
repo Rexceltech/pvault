@@ -567,3 +567,225 @@ fn test_wave2_lane2a_optimizer_overflow_float_null_scope_and_option_a() {
             .short_circuited_empty
     );
 }
+
+#[test]
+fn test_abs_scope_aware_lowering_not_pushdown_and_bound_extractor_parity() {
+    use crate::dsl::ast::{
+        CompOp, ConformationFilter, FieldPredicate, FilterFloatPrecision, NumericPredicate,
+        Polarized,
+    };
+    use pvault_core::types::Percentage;
+
+    let vault_cfg = OptimizerConfig::vault_default();
+    let p3d_cfg = OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized);
+    let chain_cfg = p3d_cfg.with_scope(OptimizerUniverseScope::ChainScope);
+    let prot_cfg = p3d_cfg.with_scope(OptimizerUniverseScope::ProteinScope);
+
+    // 1. Relational ABS tautologies: VaultSeq -> All, P3dChain -> non-null relational presence,
+    //    ProteinScope -> SeqLen >= 0.
+    for (q, expected_p3d) in [
+        (
+            "ABS(cluster_size - 10) >= 0",
+            FilterExpr::Pred(FieldPredicate::ClusterSize(NumericPredicate::compare(
+                CompOp::Ge,
+                0,
+            ))),
+        ),
+        (
+            "ABS(cluster_size - 10) > -1",
+            FilterExpr::Pred(FieldPredicate::ClusterSize(NumericPredicate::compare(
+                CompOp::Ge,
+                0,
+            ))),
+        ),
+        (
+            "ABS(centroid_len - 100) >= 0",
+            FilterExpr::Pred(FieldPredicate::CentroidLen(NumericPredicate::compare(
+                CompOp::Ge,
+                0,
+            ))),
+        ),
+        (
+            "ABS(pct_id - 50) >= 0",
+            FilterExpr::Pred(FieldPredicate::PctId(NumericPredicate::compare(
+                CompOp::Ge,
+                Percentage::ZERO,
+            ))),
+        ),
+        (
+            "ABS(cov - 50) >= 0",
+            FilterExpr::Pred(FieldPredicate::Cov(NumericPredicate::compare(
+                CompOp::Ge,
+                Percentage::ZERO,
+            ))),
+        ),
+    ] {
+        let parsed = FilterExpr::parse(q).expect(q);
+        assert_eq!(
+            optimize_filter_expr_with_config(&parsed, vault_cfg).expr,
+            FilterExpr::All
+        );
+        assert_eq!(
+            optimize_filter_expr_with_config(&parsed, p3d_cfg).expr,
+            expected_p3d
+        );
+        assert_eq!(
+            optimize_filter_expr_with_config(&parsed, prot_cfg).expr,
+            FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::compare(
+                CompOp::Ge,
+                0
+            )))
+        );
+    }
+
+    // 2. ConformationsPresence: All strictly inside ChainScope, Has3d(With3dEnsemble) in VaultSeq/P3dChain/ProteinScope
+    let conf_taut = FilterExpr::parse("ABS(conformations - 1) >= 0").expect("conf");
+    let has3d_pos = FilterExpr::Pred(FieldPredicate::Has3d(Polarized::positive(
+        ConformationFilter::With3dEnsemble,
+    )));
+    assert_eq!(
+        optimize_filter_expr_with_config(&conf_taut, chain_cfg).expr,
+        FilterExpr::All
+    );
+    assert_eq!(
+        optimize_filter_expr_with_config(&conf_taut, p3d_cfg).expr,
+        has3d_pos
+    );
+    assert_eq!(
+        optimize_filter_expr_with_config(&conf_taut, vault_cfg).expr,
+        has3d_pos
+    );
+    assert_eq!(
+        optimize_filter_expr_with_config(&conf_taut, prot_cfg).expr,
+        has3d_pos
+    );
+}
+
+#[test]
+fn test_abs_not_pushdown_and_bound_extractor_parity() {
+    use crate::dsl::ast::FilterFloatPrecision;
+    use crate::dsl::eval::sort::SortDomainBounds;
+    use pvault_core::types::{BiophysicsColumnId, SeqLenInterval};
+
+    // 3. `optimize_not` on `Not(Abs)`: full De Morgan + double-negation elimination + inferred_len_bounds
+    let not_ge = optimize_filter_expr(&FilterExpr::parse("NOT (ABS(len - 100) >= 10)").expect("p"));
+    assert_eq!(
+        not_ge.expr,
+        FilterExpr::parse("len BETWEEN 91 AND 109").expect("bet")
+    );
+    assert_eq!(not_ge.inferred_len_bounds, SeqLenInterval::try_new(91, 109));
+
+    let not_ne = optimize_filter_expr(&FilterExpr::parse("NOT (ABS(len - 100) != 10)").expect("p"));
+    assert_eq!(
+        not_ne.expr,
+        FilterExpr::parse("len = 90 OR len = 110").expect("or")
+    );
+    let not_ne_cs =
+        optimize_filter_expr(&FilterExpr::parse("NOT (ABS(cluster_size - 100) != 10)").expect("p"));
+    assert_eq!(
+        not_ne_cs.expr,
+        FilterExpr::parse("cluster_size IN (90, 110)").expect("in")
+    );
+
+    // 4. Post-lowering `mw -> len` propagation & `inferred_len_bounds`
+    let abs_len = optimize_filter_expr(&FilterExpr::parse("ABS(len - 100) <= 10").expect("p"));
+    assert_eq!(
+        abs_len.inferred_len_bounds,
+        SeqLenInterval::try_new(90, 110)
+    );
+    let abs_mw = optimize_filter_expr(&FilterExpr::parse("ABS(mw - 10000) <= 1000").expect("p"));
+    assert!(abs_mw.inferred_len_bounds.is_some());
+
+    // 5. Runtime bound-extractor parity on unoptimized `FilterExpr::Abs` (`INV-EXPLAIN-SINGLE-SOURCE`)
+    let abs_pi = FilterExpr::parse("ABS(pi - 7.0) <= 0.5").expect("abs pi");
+    let bet_pi = FilterExpr::parse("pi BETWEEN 6.5 AND 7.5").expect("bet pi");
+    assert_eq!(
+        SortDomainBounds::for_expr(
+            Some(&abs_pi),
+            BiophysicsColumnId::IsoelectricPoint,
+            FilterFloatPrecision::Quantized,
+        ),
+        SortDomainBounds::for_expr(
+            Some(&bet_pi),
+            BiophysicsColumnId::IsoelectricPoint,
+            FilterFloatPrecision::Quantized,
+        )
+    );
+    let abs_idr = FilterExpr::parse("ABS(longest_idr - 40) <= 10").expect("abs idr");
+    let bet_idr = FilterExpr::parse("longest_idr BETWEEN 30 AND 50").expect("bet idr");
+    assert_eq!(
+        SortDomainBounds::for_expr(
+            Some(&abs_idr),
+            BiophysicsColumnId::LongestIdr,
+            FilterFloatPrecision::Quantized,
+        ),
+        SortDomainBounds::for_expr(
+            Some(&bet_idr),
+            BiophysicsColumnId::LongestIdr,
+            FilterFloatPrecision::Quantized,
+        )
+    );
+}
+
+#[test]
+fn test_abs_programmatic_f32_overflow_classification() {
+    use crate::dsl::ast::{AbsPredicate, CanonicalFilterField as F, CompOp};
+
+    let mk_abs = |field, target, tol, op| {
+        FilterExpr::Abs(Box::new(AbsPredicate {
+            field,
+            target,
+            tol,
+            op,
+            window_len: 16,
+        }))
+    };
+
+    // Entire [c - d, c + d] strictly above f32::MAX
+    for (tol, op) in [(0.0, CompOp::Eq), (1.0, CompOp::Le), (1.0, CompOp::Lt)] {
+        assert_eq!(
+            optimize_filter_expr(&mk_abs(F::Gravy, 1e40, tol, op)).expr,
+            FilterExpr::Empty
+        );
+    }
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, 1e40, 1.0, CompOp::Gt)).expr,
+        FilterExpr::All
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Plddt, 1e40, 1.0, CompOp::Ge)).expr,
+        FilterExpr::parse("plddt BETWEEN 0 AND 100").expect("parse")
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, 1e40, 1.0, CompOp::Ne)).expr,
+        FilterExpr::All
+    );
+
+    // Interval strictly spanning all finite f32
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Plddt, 0.0, 1e40, CompOp::Le)).expr,
+        FilterExpr::parse("plddt BETWEEN 0 AND 100").expect("parse")
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Plddt, 0.0, 1e40, CompOp::Gt)).expr,
+        FilterExpr::Empty
+    );
+
+    // One-sided overflow: (-inf, 0.0] and [0.0, +inf)
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, -3e38, 3e38, CompOp::Le)).expr,
+        FilterExpr::parse("gravy <= 0").expect("parse")
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, -3e38, 3e38, CompOp::Gt)).expr,
+        FilterExpr::parse("gravy > 0").expect("parse")
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, 3e38, 3e38, CompOp::Le)).expr,
+        FilterExpr::parse("gravy >= 0").expect("parse")
+    );
+    assert_eq!(
+        optimize_filter_expr(&mk_abs(F::Gravy, 3e38, 3e38, CompOp::Gt)).expr,
+        FilterExpr::parse("gravy < 0").expect("parse")
+    );
+}

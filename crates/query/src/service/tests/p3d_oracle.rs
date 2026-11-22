@@ -912,3 +912,88 @@ fn test_dsl_hardening_r2_p3d_abs_monotonicity_orphan_explain_and_mixed_catalog_a
         "federated EXPLAIN with 1 .pdom vault must not short-circuit empty"
     );
 }
+
+#[test]
+fn test_bugs_2_4_9_from_structures_abs_relational_tautologies_and_clusters_of_semantics() {
+    let fx = &*P3D_ORACLE_FIXTURE;
+    let both_svcs = [&fx.fl_service, &fx.slice_service];
+    let eval_checked = |svcs: &[&VaultService<LocalMmapStorage>], q: &str| -> RoaringBitmap {
+        let expr = FilterExpr::parse(q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));
+        let opt = eval_p3d_chain_filter_expr(&fx.p3d_reader, svcs, &expr)
+            .unwrap_or_else(|e| panic!("opt eval `{q}`: {e}"));
+        let unopt = crate::service::p3d_chain_filter::eval_p3d_chain_filter_expr_unoptimized(
+            &fx.p3d_reader,
+            svcs,
+            &expr,
+        )
+        .unwrap_or_else(|e| panic!("unopt eval `{q}`: {e}"));
+        assert_eq!(opt, unopt, "opt vs unopt drift for `{q}`");
+        opt
+    };
+
+    let orphan_id = fx
+        .p3d_reader
+        .companion_p1d()
+        .metadata()
+        .lookup_accession("9ORP_A")
+        .expect("9ORP_A")
+        .get();
+
+    // Bug #2: Relational `ABS(...)` tautologies on `FROM structures` strictly exclude orphan chain
+    // `9ORP_A` and match their direct positive presence predicates.
+    for (abs_q, direct_q) in [
+        ("ABS(cluster_size - 1) >= 0", "cluster_size >= 0"),
+        ("ABS(centroid_len - 100) >= 0", "centroid_len >= 0"),
+        ("ABS(pct_id - 50) >= 0", "pct_id >= 0"),
+        ("ABS(cov - 50) >= 0", "cov >= 0"),
+        (
+            "ABS(conserved_pct - 50) >= 0",
+            "conserved_pct BETWEEN 0.0 AND 100.0",
+        ),
+    ] {
+        let abs_bm = eval_checked(&both_svcs, abs_q);
+        let direct_bm = eval_checked(&both_svcs, direct_q);
+        assert_eq!(abs_bm, direct_bm, "`{abs_q}` != `{direct_q}`");
+        assert!(!abs_bm.contains(orphan_id), "orphan leaked into `{abs_q}`");
+        assert_eq!(
+            abs_bm.len(),
+            13,
+            "expected all 13 linked chains for `{abs_q}`"
+        );
+    }
+
+    // Bug #4: `protein(P) ⊆ protein(clusters_of(P))`, Option A orphan exclusion & scope invariance.
+    for pred in [
+        "len >= 1000",
+        "len >= 1000 AND gravy < 5.0",
+        "source = 'afdb' AND len >= 50",
+    ] {
+        let p_bm = eval_checked(&both_svcs, &format!("protein({pred})"));
+        let cl_bm = eval_checked(&both_svcs, &format!("protein(clusters_of({pred}))"));
+        assert!(
+            p_bm.is_subset(&cl_bm),
+            "protein monotonicity failed for `{pred}`"
+        );
+        assert!(!cl_bm.contains(orphan_id));
+        let narrow = eval_checked(
+            &both_svcs,
+            &format!("source = 'pdb' AND protein(clusters_of({pred}))"),
+        );
+        let pdb_bm = eval_checked(&both_svcs, "source = 'pdb'");
+        assert_eq!(
+            narrow,
+            &cl_bm & &pdb_bm,
+            "scope invariance failed for `{pred}`"
+        );
+    }
+
+    // Bug #9: Root `clusters_of(P)` on `DomainSlice`-only catalog acts as exact identity.
+    let slice_only = [&fx.slice_service];
+    for q in ["accession = 'AF-P10000-F1'", "len >= 50"] {
+        assert_eq!(
+            eval_checked(&slice_only, &format!("clusters_of({q})")),
+            eval_checked(&slice_only, q),
+            "DomainSlice-only root clusters_of must act as identity for `{q}`"
+        );
+    }
+}

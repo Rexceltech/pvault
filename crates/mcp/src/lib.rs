@@ -450,9 +450,11 @@ impl<S: VaultStorage> McpServer<S> {
             FilterExpr::And(children) | FilterExpr::Or(children) => children
                 .iter()
                 .find_map(|c| self.find_handle_vault_in_expr(c)),
-            FilterExpr::All | FilterExpr::Empty | FilterExpr::Pred(_) | FilterExpr::Bitmap(_) => {
-                None
-            }
+            FilterExpr::All
+            | FilterExpr::Empty
+            | FilterExpr::Pred(_)
+            | FilterExpr::Abs(_)
+            | FilterExpr::Bitmap(_) => None,
         }
     }
 

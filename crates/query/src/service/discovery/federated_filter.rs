@@ -119,6 +119,7 @@ pub(crate) fn expr_contains_domain_arch(expr: &FilterExpr) -> bool {
         FilterExpr::All
         | FilterExpr::Empty
         | FilterExpr::Pred(_)
+        | FilterExpr::Abs(_)
         | FilterExpr::Handle(_)
         | FilterExpr::Bitmap(_) => false,
         FilterExpr::ClustersOf(inner)
@@ -208,7 +209,10 @@ pub(crate) fn rewrite_expr_for_unannotated_domain_arch(
             RewritePolarity::Positive => FilterExpr::Empty,
             RewritePolarity::Negated => FilterExpr::All,
         },
-        FilterExpr::Pred(_) | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => match polarity {
+        FilterExpr::Pred(_)
+        | FilterExpr::Abs(_)
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_) => match polarity {
             RewritePolarity::Positive => expr.clone(),
             RewritePolarity::Negated => FilterExpr::Not(Box::new(expr.clone())),
         },

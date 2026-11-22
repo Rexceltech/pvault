@@ -73,6 +73,7 @@ pub(super) fn extract_positive_prosite_patterns<'a>(
         | FilterExpr::Chain(_)
         | FilterExpr::Protein(_)
         | FilterExpr::Not(_)
+        | FilterExpr::Abs(_)
         | FilterExpr::Pred(_) => {}
         FilterExpr::And(children) | FilterExpr::Or(children) => {
             for c in children {
@@ -392,7 +393,10 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
         .map(|rec| format_filter_record_inline(reader, rec, summary.sort, &motif_patterns))
         .collect();
     let returned_count = records.len();
-    let has_more = summary.has_more && returned_count > 0;
+    let next_end = summary
+        .offset
+        .saturating_add(u64::try_from(returned_count).unwrap_or(0));
+    let has_more = next_end < entry.seq_bitmap.len();
 
     let mut out = json!({
         "handle_id": entry.handle_id,
@@ -412,11 +416,7 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
         out["top_superkingdoms"] = json!(summary.top_superkingdoms);
     }
     if has_more {
-        out["next_offset"] = json!(
-            summary
-                .offset
-                .saturating_add(u64::try_from(returned_count).unwrap_or(0))
-        );
+        out["next_offset"] = json!(next_end);
     }
     out
 }

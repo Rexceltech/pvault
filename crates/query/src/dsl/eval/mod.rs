@@ -246,6 +246,12 @@ impl FilterExpr {
                     | FieldPredicate::ClusterId(_)
                     | FieldPredicate::SeqId(_)
             ),
+            Self::Abs(abs) => matches!(
+                abs.field,
+                super::ast::CanonicalFilterField::FamilyId
+                    | super::ast::CanonicalFilterField::ClusterId
+                    | super::ast::CanonicalFilterField::SeqId
+            ),
             Self::ClustersOf(inner)
             | Self::Chain(inner)
             | Self::Protein(inner)
@@ -267,6 +273,13 @@ impl FilterExpr {
                 p,
                 FieldPredicate::PrositeMotif { .. } | FieldPredicate::TerminalBiophysics(_)
             ),
+            Self::Abs(abs) => matches!(
+                abs.field,
+                super::ast::CanonicalFilterField::NTermGravy
+                    | super::ast::CanonicalFilterField::CTermGravy
+                    | super::ast::CanonicalFilterField::NTermCharge
+                    | super::ast::CanonicalFilterField::CTermCharge
+            ),
             Self::ClustersOf(inner)
             | Self::Chain(inner)
             | Self::Protein(inner)
@@ -285,6 +298,7 @@ impl FilterExpr {
         match self {
             Self::Empty => true,
             Self::All
+            | Self::Abs(_)
             | Self::Handle(_)
             | Self::Bitmap(_)
             | Self::ClustersOf(_)
@@ -302,7 +316,7 @@ impl FilterExpr {
 
 fn expr_needs_ast_optimizer(expr: &FilterExpr) -> bool {
     match expr {
-        FilterExpr::Pred(_) | FilterExpr::Empty | FilterExpr::All => true,
+        FilterExpr::Pred(_) | FilterExpr::Abs(_) | FilterExpr::Empty | FilterExpr::All => true,
         FilterExpr::Bitmap(_) | FilterExpr::Handle(_) => false,
         FilterExpr::ClustersOf(inner)
         | FilterExpr::Chain(inner)
@@ -361,6 +375,13 @@ fn collect_conjunctive_len_preds(
             for c in children {
                 collect_conjunctive_len_preds(c, is_centroid_only, lo, hi);
             }
+        }
+        FilterExpr::Abs(abs) => {
+            let lowered = super::optimizer::abs::lower_abs_predicate(
+                abs,
+                super::optimizer::OptimizerUniverseScope::VaultSeq,
+            );
+            collect_conjunctive_len_preds(&lowered, is_centroid_only, lo, hi);
         }
         FilterExpr::Pred(FieldPredicate::SeqLen(np)) => {
             tighten_u16_bounds(np, lo, hi);
@@ -478,6 +499,30 @@ pub(crate) fn expr_benefits_from_early_or_complement(expr: &FilterExpr) -> bool 
                 | FieldPredicate::CoiledCoils(_)
                 | FieldPredicate::HasSignalPeptide(_)
         ),
+        FilterExpr::Abs(abs) => {
+            use super::ast::CanonicalFilterField as F;
+            matches!(
+                abs.field,
+                F::NTermGravy
+                    | F::CTermGravy
+                    | F::NTermCharge
+                    | F::CTermCharge
+                    | F::Plddt
+                    | F::MinPlddt
+                    | F::BFactor
+                    | F::MaxBFactor
+                    | F::Resolution
+                    | F::Conformations
+                    | F::HelixPct
+                    | F::SheetPct
+                    | F::CoilPct
+                    | F::HingeResidues
+                    | F::HingeRmsd
+                    | F::LongestIdr
+                    | F::TmHelices
+                    | F::CoiledCoils
+            )
+        }
         FilterExpr::ClustersOf(_) | FilterExpr::Chain(_) | FilterExpr::Protein(_) => true,
         FilterExpr::Not(inner) => expr_benefits_from_early_or_complement(inner),
         FilterExpr::And(children) | FilterExpr::Or(children) => {
@@ -721,6 +766,13 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             }
             FilterExpr::And(children) => self.eval_fused_and(children, candidates),
             FilterExpr::Or(children) => self.eval_or_children(children, candidates, num_seqs),
+            FilterExpr::Abs(abs) => {
+                let lowered = super::optimizer::abs::lower_abs_predicate(
+                    abs,
+                    super::optimizer::OptimizerUniverseScope::VaultSeq,
+                );
+                self.eval_expr_with_candidates(&lowered, candidates)
+            }
             FilterExpr::Pred(pred) => match pred.eval_route() {
                 super::ast::PredEvalRoute::Tier0Direct => {
                     self.eval_tier0_field_predicate(pred, candidates)
@@ -2737,6 +2789,13 @@ pub(crate) fn est_branch_selectivity_permille_with_ctx(
             out
         }
         FilterExpr::And(children) => est_and_branch_selectivity_permille(children, ctx),
+        FilterExpr::Abs(abs) => {
+            let lowered = super::optimizer::abs::lower_abs_predicate(
+                abs,
+                super::optimizer::OptimizerUniverseScope::VaultSeq,
+            );
+            est_branch_selectivity_permille_with_ctx(&lowered, ctx)
+        }
     }
 }
 
@@ -2744,6 +2803,27 @@ pub(crate) fn est_branch_selectivity_permille_with_ctx(
 mod tests {
     use super::*;
     use crate::dsl::ast::MetadataFilterSpec;
+
+    #[test]
+    fn test_extract_conjunctive_seq_len_bounds_abs_parity() {
+        let abs_len = FilterExpr::parse("ABS(len - 200) <= 50").expect("abs len");
+        let bet_len = FilterExpr::parse("len BETWEEN 150 AND 250").expect("bet len");
+        assert_eq!(
+            extract_conjunctive_seq_len_bounds(Some(&abs_len)),
+            extract_conjunctive_seq_len_bounds(Some(&bet_len))
+        );
+        assert_eq!(
+            extract_conjunctive_seq_len_bounds(Some(&abs_len)),
+            SeqLenInterval::try_new(150, 250).expect("iv")
+        );
+
+        let abs_mw = FilterExpr::parse("ABS(mw - 25000) <= 5000").expect("abs mw");
+        let bet_mw = FilterExpr::parse("mw BETWEEN 20000 AND 30000").expect("bet mw");
+        assert_eq!(
+            extract_conjunctive_seq_len_bounds(Some(&abs_mw)),
+            extract_conjunctive_seq_len_bounds(Some(&bet_mw))
+        );
+    }
 
     #[test]
     fn test_extract_conjunctive_seq_len_bounds_disjoint_buckets() {

@@ -478,8 +478,8 @@ fn cmp_exact_f32_field(a: &SortOracleRow, b: &SortOracleRow, sort: FilterSortOrd
         FilterSortOrder::AliphaticIndexDesc => bb.aliphatic_index.total_cmp(&ab.aliphatic_index),
         FilterSortOrder::SeqEntropyAsc => ab.seq_entropy.total_cmp(&bb.seq_entropy),
         FilterSortOrder::SeqEntropyDesc => bb.seq_entropy.total_cmp(&ab.seq_entropy),
-        FilterSortOrder::MwAsc => phase1_unified_mw_da(a).cmp(&phase1_unified_mw_da(b)),
-        FilterSortOrder::MwDesc => phase1_unified_mw_da(b).cmp(&phase1_unified_mw_da(a)),
+        FilterSortOrder::MwAsc => ab.mw_da.total_cmp(&bb.mw_da),
+        FilterSortOrder::MwDesc => bb.mw_da.total_cmp(&ab.mw_da),
         FilterSortOrder::A280Asc => ab.a280.total_cmp(&bb.a280),
         FilterSortOrder::A280Desc => bb.a280.total_cmp(&ab.a280),
         FilterSortOrder::CysPctAsc => {
@@ -1810,4 +1810,268 @@ fn test_dsl_hardening_r2_r1_review_legacy_sentinel_upper_bound_and_cys_pct_or_to
     }
 
     assert_r1_review_a280_asc_and_cys_pct_or_topk(&roster, &cys_svc);
+}
+
+fn build_divergent_mw_sort_vaults(
+    dir: &std::path::Path,
+) -> (
+    VaultService<LocalMmapStorage>,
+    VaultService<LocalMmapStorage>,
+) {
+    use pvault_core::types::{EntropyBin, Residue, SequenceTermini, TopologyMode};
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+
+    let to_res = |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+    let make_delta = |acc: &str, cent_len: u16, seq: &str| {
+        let r = to_res(seq);
+        let len = u16::try_from(r.len()).expect("len");
+        let mut m = IngestMember::aligned_member(
+            acc.to_owned(),
+            "div".to_owned(),
+            None,
+            len,
+            45,
+            95,
+            pvault_core::types::SequenceDelta {
+                start_pos: 0,
+                ops: vec![pvault_core::types::DeltaOp::Delete {
+                    len: std::num::NonZeroU16::new(cent_len).expect("non-zero"),
+                }],
+            },
+        )
+        .with_termini(SequenceTermini::BOTH_INTACT);
+        m.n_prefix = r;
+        m
+    };
+
+    let build_one = |path: &std::path::Path, tag: &str, extra_trp: usize| {
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        let cent = "A".repeat(250);
+        let cent_r = to_res(&cent);
+        let gly_m = "G".repeat(250);
+        let trp_m = format!(
+            "{}{}",
+            "W".repeat(120 + extra_trp),
+            "A".repeat(130 - extra_trp)
+        );
+        let arg_m = format!(
+            "{}{}",
+            "R".repeat(120 + extra_trp),
+            "G".repeat(130 - extra_trp)
+        );
+        let glu_m = format!(
+            "{}{}",
+            "E".repeat(120 + extra_trp),
+            "S".repeat(130 - extra_trp)
+        );
+        writer
+            .add_cluster(IngestCluster {
+                family_accession: format!("PF88{tag}01"),
+                family_id_name: format!("MW_DIV_{tag}"),
+                col_entropy_bins: vec![EntropyBin::Conserved; cent_r.len()],
+                centroid: cent_r,
+                members: vec![
+                    IngestMember::centroid(format!("{tag}_ALA_CENT"), "c".to_owned(), None, 250),
+                    make_delta(&format!("{tag}_GLY_250"), 250, &gly_m),
+                    make_delta(&format!("{tag}_TRP_250"), 250, &trp_m),
+                    make_delta(&format!("{tag}_ARG_250"), 250, &arg_m),
+                    make_delta(&format!("{tag}_GLU_250"), 250, &glu_m),
+                ],
+            })
+            .expect("cluster");
+        for (i, seq) in [
+            ("SING_250_Y", "Y".repeat(250)),
+            ("SING_250_S", "S".repeat(250)),
+            ("SING_300_V", "V".repeat(300)),
+            ("SING_OVF", "W".repeat(3600 + extra_trp)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = to_res(&seq.1);
+            let len = u16::try_from(r.len()).expect("len");
+            writer
+                .add_cluster(IngestCluster {
+                    family_accession: format!("PF88{tag}1{i}"),
+                    family_id_name: format!("S_{tag}_{i}"),
+                    col_entropy_bins: vec![EntropyBin::Conserved; r.len()],
+                    centroid: r,
+                    members: vec![IngestMember::centroid(
+                        format!("{tag}_{}", seq.0),
+                        "s".to_owned(),
+                        None,
+                        len,
+                    )],
+                })
+                .expect("singleton");
+        }
+        writer.finish(path).expect("finish");
+    };
+
+    let p_ovf = dir.join("mw_sort_pvovf1.pvault");
+    let p_leg_raw = dir.join("mw_sort_legacy_raw.pvault");
+    let p_leg = dir.join("mw_sort_legacy.pvault");
+    build_one(&p_ovf, "OVF", 5);
+    build_one(&p_leg_raw, "LEG", 12);
+    pvault_test_utils::extremes_fixture::strip_pvovf1_tail(&p_leg_raw, &p_leg).expect("strip");
+
+    let svc_ovf = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&p_ovf).expect("mmap ovf")).expect("open ovf"),
+    ));
+    let svc_leg = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&p_leg).expect("mmap leg")).expect("open leg"),
+    ));
+    (svc_ovf, svc_leg)
+}
+
+fn assert_single_vault_exact_mw_chains(
+    label: &str,
+    svc: &VaultService<LocalMmapStorage>,
+    chains: &[FilterSortChain],
+) {
+    for &chain in chains {
+        let fetch = |off: u64, lim: u16| {
+            svc.filter_metadata_with_summary(
+                &MetadataFilterSpec::new(FilterExpr::All).with_page(
+                    FilterPageRequest::new(off, lim, chain.primary())
+                        .with_sort_chain(chain)
+                        .with_float_precision(FilterFloatPrecision::Exact),
+                ),
+            )
+            .expect("single exact mw")
+            .summary
+            .records
+        };
+        let p_full = fetch(0, 64);
+        for w in p_full.windows(2) {
+            assert!(
+                chain.compare_records(&w[0], &w[1]) != Ordering::Greater,
+                "{label}: unsorted pair for chain={chain}: {:?} vs {:?}",
+                w[0].biophysics.mw_da,
+                w[1].biophysics.mw_da
+            );
+        }
+        let mut concat: Vec<u32> = fetch(0, 4).iter().map(|r| r.seq_id).collect();
+        concat.extend(fetch(4, 4).iter().map(|r| r.seq_id));
+        let expected: Vec<u32> = p_full.iter().take(8).map(|r| r.seq_id).collect();
+        assert_eq!(
+            concat, expected,
+            "{label}: pagination concat failed for {chain}"
+        );
+    }
+}
+
+fn assert_federated_exact_mw_chains(
+    roster: &[(&str, VaultService<LocalMmapStorage>)],
+    chains: &[FilterSortChain],
+) {
+    for &chain in chains {
+        let fetch = |off: u64, lim: u16| {
+            federated_filter_metadata_with_summary(
+                roster,
+                &MetadataFilterSpec::new(FilterExpr::All).with_page(
+                    FilterPageRequest::new(off, lim, chain.primary())
+                        .with_sort_chain(chain)
+                        .with_float_precision(FilterFloatPrecision::Exact),
+                ),
+            )
+            .expect("fed exact mw")
+            .records
+        };
+        let full = fetch(0, 64);
+        for w in full.windows(2) {
+            assert!(
+                chain.compare_records(&w[0], &w[1]) != Ordering::Greater,
+                "federated unsorted pair for {chain}: ({:?}, {}) vs ({:?}, {})",
+                w[0].vault,
+                w[0].biophysics.mw_da,
+                w[1].vault,
+                w[1].biophysics.mw_da
+            );
+        }
+        let mut concat: Vec<(Option<String>, u32)> = fetch(0, 5)
+            .iter()
+            .map(|r| (r.vault.clone(), r.seq_id))
+            .collect();
+        concat.extend(fetch(5, 5).iter().map(|r| (r.vault.clone(), r.seq_id)));
+        let expected: Vec<(Option<String>, u32)> = full
+            .iter()
+            .take(10)
+            .map(|r| (r.vault.clone(), r.seq_id))
+            .collect();
+        assert_eq!(
+            concat, expected,
+            "federated pagination concat failed for {chain}"
+        );
+    }
+}
+
+#[test]
+fn test_mw_precision_exact_sort_divergent_cluster_single_federated_multikey_structures_and_budget()
+{
+    use pvault_storage::config::{PvaultResourceConfig, QueryBudgetScope};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (svc_ovf, svc_leg) = build_divergent_mw_sort_vaults(tmp.path());
+    let chains = [
+        FilterSortChain::from_single(FilterSortOrder::MwAsc),
+        FilterSortChain::from_single(FilterSortOrder::MwDesc),
+        FilterSortChain::parse_str("len DESC, mw ASC").expect("chain 1"),
+        FilterSortChain::parse_str("mw DESC, pi ASC").expect("chain 2"),
+        FilterSortChain::parse_str("pi ASC, mw DESC").expect("chain 3"),
+    ];
+
+    assert_single_vault_exact_mw_chains("pvovf1", &svc_ovf, &chains);
+    assert_single_vault_exact_mw_chains("legacy", &svc_leg, &chains);
+
+    let roster = [("a_ovf", svc_ovf.clone()), ("b_leg", svc_leg)];
+    assert_federated_exact_mw_chains(&roster, &chains);
+
+    // FROM structures (`select_sorted_p3d_chain_ids`) Exact MW monotonicity & pagination parity
+    let fx = &*SORT_ORACLE_FIXTURE;
+    let p3d = fx.p3d_fl_svc.structure_vault().expect("p3d");
+    let num_chains = u32::try_from(p3d.index_view().header().num_chains).expect("num_chains");
+    let all_chains: RoaringBitmap = (0..num_chains).collect();
+    for &chain in &[
+        FilterSortChain::from_single(FilterSortOrder::MwAsc),
+        FilterSortChain::from_single(FilterSortOrder::MwDesc),
+        FilterSortChain::parse_str("len DESC, mw ASC").expect("p3d chain"),
+    ] {
+        let p3d_page = |off: u64, lim: u16| {
+            crate::service::select_sorted_p3d_chain_ids(
+                p3d,
+                &all_chains,
+                FilterPageRequest::new(off, lim, chain.primary())
+                    .with_sort_chain(chain)
+                    .with_float_precision(FilterFloatPrecision::Exact),
+                chain,
+            )
+            .expect("p3d page")
+        };
+        let mut concat = p3d_page(0, 3);
+        concat.extend(p3d_page(3, 3));
+        assert_eq!(
+            concat,
+            p3d_page(0, 6),
+            "FROM structures pagination concat failed for {chain}"
+        );
+    }
+
+    // Fail-closed QueryBudgetScope check on ORDER BY mw DESC PRECISION EXACT
+    let cap = PvaultResourceConfig::global()
+        .query
+        .max_exact_scan_candidates
+        .get()
+        .get() as u64;
+    let _scope = QueryBudgetScope::enter();
+    let _ = QueryBudgetScope::accumulate_exact_scan_candidates(cap, 0);
+    let err = svc_ovf
+        .filter_metadata_with_summary(
+            &MetadataFilterSpec::new(FilterExpr::All).with_page(
+                FilterPageRequest::new(0, 4, FilterSortOrder::MwDesc)
+                    .with_float_precision(FilterFloatPrecision::Exact),
+            ),
+        )
+        .expect_err("ORDER BY mw DESC PRECISION EXACT must fail closed on budget exhaustion");
+    assert!(format!("{err:#}").contains("budget"));
 }

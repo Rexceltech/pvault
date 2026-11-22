@@ -2,8 +2,8 @@
 //! `LengthBucket`-stratum top-$K$ kernels (`INV-DSL-OVERFLOW-EXACT-2`).
 
 use pvault_core::biophysics::{
-    BiophysOverflowView, MW_OVERFLOW_THRESHOLD_DA, SoaBiophysView, member_mw_deca_da,
-    mw_seq_len_may_overflow,
+    BiophysOverflowView, MAX_RESIDUE_MASS_DA, MIN_RESIDUE_MASS_DA, MW_OVERFLOW_THRESHOLD_DA,
+    SoaBiophysView, TERMINAL_WATER_MASS_DA, member_mw_deca_da, mw_seq_len_may_overflow,
 };
 use pvault_core::simd::{eval_u16_range_mask16_exact, eval_u16_range_mask64_exact};
 use pvault_core::sort::TopKU64Selector;
@@ -22,6 +22,143 @@ use super::{
 /// Minimum possible Dalton molecular weight of any sequence with `mw_seq_len_may_overflow(seq_len)`
 /// (`seq_len >= 3_491`, pure Glycine `>= 57 Da/aa` => `3_491 * 57 = 198_987 Da`).
 const MW_MIN_OVERFLOW_SEQ_LEN_DA: u32 = 198_987;
+
+/// Strict upper bound in Daltons for any sequence absent from `PVOVF1::MwDa` on a `PVOVF1` vault
+/// (`INV-MW-EXACT-SOUND-BOUNDS-2`): `quantize_mw_da(mw_raw) <= 655_349` implies `mw_raw <= 655_349.4375`
+/// and display-rounded `dto.mw_da <= 655_349.44 < 655_349.5`.
+pub(crate) const PVOVF1_NON_OVERFLOW_MAX_MW_DA: f32 = 655_349.5;
+
+/// Sound display-rounding + `quantize_mw_da` margin around a `PVOVF1::MwDa` stored `u32` value
+/// (`0.55 Da` for `stored_da <= 167_772` where `mw * 100 <= 2^24`, `2.5 Da` up to `seq_len = 65_535`).
+#[inline]
+#[must_use]
+pub(crate) const fn pvovf1_mw_exact_margin_da(stored_da: u32) -> f32 {
+    if stored_da <= 167_772 { 0.55 } else { 2.5 }
+}
+
+/// Provenance of a sequence's per-sequence quantized mean residue mass for sound exact-MW bounding
+/// (`INV-MW-EXACT-SOUND-BOUNDS-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MwMassProvenance {
+    /// Verified per-sequence `mean_res_mass_q` (`Range B` singleton from `singleton_mean_res_mass_col`,
+    /// or verified `Range A` cluster centroid where `raw_id == cmeta.first_seq_id && seq_len == cmeta.centroid_len`).
+    PerSequenceMassQ(u8),
+    /// Non-centroid `Range A` delta member or missing per-sequence mass metadata: must use physical
+    /// `[MIN_RESIDUE_MASS_DA, MAX_RESIDUE_MASS_DA]` amino-acid envelope.
+    PhysicalRangeOnly,
+}
+
+/// Resolves [`MwMassProvenance`] for `raw_id` using an amortized monotonic cluster cursor so
+/// non-centroid `Range A` delta members never inherit `cluster_mean_res_mass_q`.
+#[inline]
+#[must_use]
+pub(crate) fn resolve_mw_mass_provenance(
+    view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
+    soa: Option<&SoaBiophysView<'_>>,
+    raw_id: u32,
+    seq_len: u16,
+    cluster_cursor: &mut usize,
+) -> MwMassProvenance {
+    let Some(soa) = soa else {
+        return MwMassProvenance::PhysicalRangeOnly;
+    };
+    let idx = raw_id as usize;
+    let multi_end = soa.multi_member_seq_end();
+    if idx >= multi_end {
+        return soa
+            .singleton_mean_res_mass_col()
+            .get(idx - multi_end)
+            .copied()
+            .map_or(
+                MwMassProvenance::PhysicalRangeOnly,
+                MwMassProvenance::PerSequenceMassQ,
+            );
+    }
+    if let Some((cid, cmeta)) =
+        resolve_multi_cluster_from(view, stride_first_seq, raw_id, cluster_cursor)
+        && raw_id == cmeta.first_seq_id
+        && seq_len == cmeta.centroid_len
+        && let Some(&mass_q) = soa.cluster_mean_res_mass_q().get(cid.get() as usize)
+    {
+        return MwMassProvenance::PerSequenceMassQ(mass_q);
+    }
+    MwMassProvenance::PhysicalRangeOnly
+}
+
+/// Computes a mathematically sound enclosing Dalton interval `[mw_lo, mw_hi]` (`0.0 <= mw_lo <= dto.mw_da <= mw_hi`)
+/// for `raw_id` under `FilterFloatPrecision::Exact` (`INV-MW-EXACT-SOUND-BOUNDS-2`).
+#[inline]
+#[must_use]
+pub(crate) fn exact_mw_sound_interval(
+    raw_id: u32,
+    seq_len: u16,
+    soa: Option<&SoaBiophysView<'_>>,
+    provenance: MwMassProvenance,
+) -> (f32, f32) {
+    if seq_len == 0 {
+        return (0.0, 0.0);
+    }
+    let ovf_opt = soa.and_then(SoaBiophysView::overflow);
+    if mw_seq_len_may_overflow(seq_len)
+        && let Some(ref ovf) = ovf_opt
+        && let Some(stored_da) = ovf.lookup_mw_da(raw_id)
+    {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "exact_mw_da <= 12.2M < 2^24 is exactly representable in f32"
+        )]
+        let val_f = stored_da as f32;
+        let margin = pvovf1_mw_exact_margin_da(stored_da);
+        return ((val_f - margin).max(0.0), val_f + margin);
+    }
+    let (mean_lo, mean_hi) = match provenance {
+        MwMassProvenance::PerSequenceMassQ(q) => {
+            let lo = (57.0_f64 + (f64::from(q) - 0.501).max(0.0) / 1.95).max(57.0);
+            let hi = (57.0_f64 + (f64::from(q) + 0.501) / 1.95).min(186.22);
+            (lo, hi.max(lo))
+        }
+        MwMassProvenance::PhysicalRangeOnly => (
+            f64::from(MIN_RESIDUE_MASS_DA),
+            f64::from(MAX_RESIDUE_MASS_DA),
+        ),
+    };
+    let len_f64 = f64::from(seq_len);
+    let slack = 0.05_f64 + len_f64 * 1e-4;
+    let water = f64::from(TERMINAL_WATER_MASS_DA);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "finite positive Dalton mass <= 12.5M safely narrows from f64 to f32"
+    )]
+    let mw_lo = (water + len_f64 * mean_lo - slack).max(0.0) as f32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "finite positive Dalton mass <= 12.5M safely narrows from f64 to f32"
+    )]
+    let mut mw_hi = (water + len_f64 * mean_hi + slack).max(f64::from(mw_lo)) as f32;
+    if ovf_opt.is_some() && mw_lo <= PVOVF1_NON_OVERFLOW_MAX_MW_DA {
+        mw_hi = mw_hi.min(PVOVF1_NON_OVERFLOW_MAX_MW_DA);
+    }
+    (mw_lo, mw_hi)
+}
+
+/// Resolves `seq_len` and [`MwMassProvenance`] and returns [`exact_mw_sound_interval`] for `raw_id`.
+#[inline]
+#[must_use]
+pub(crate) fn resolve_mw_sound_interval_for_seq(
+    view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
+    soa: Option<&SoaBiophysView<'_>>,
+    raw_id: u32,
+    cluster_cursor: &mut usize,
+) -> (f32, f32) {
+    let Some(&seq_len) = view.seq_lens().get(raw_id as usize) else {
+        return (0.0, f32::MAX);
+    };
+    let prov =
+        resolve_mw_mass_provenance(view, stride_first_seq, soa, raw_id, seq_len, cluster_cursor);
+    exact_mw_sound_interval(raw_id, seq_len, soa, prov)
+}
 
 /// Computes unclamped molecular weight in Daltons (`u32`) from `(seq_len, mean_res_mass_q)`.
 ///

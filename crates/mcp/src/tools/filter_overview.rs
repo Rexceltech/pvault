@@ -758,7 +758,10 @@ fn format_projected_single_vault_records<S: VaultStorage>(
         Some(MCP_INLINE_SELECT_SEQ_MAX_CHARS),
     );
     let returned_count = projected.len();
-    let has_more = summary.has_more && returned_count > 0;
+    let next_end = summary
+        .offset
+        .saturating_add(u64::try_from(returned_count).unwrap_or(0));
+    let has_more = next_end < entry.seq_bitmap.len();
     let mut val = json!({
         "handle_id": entry.handle_id,
         "vault": entry.vault_name,
@@ -777,11 +780,7 @@ fn format_projected_single_vault_records<S: VaultStorage>(
         val["top_superkingdoms"] = json!(summary.top_superkingdoms);
     }
     if has_more {
-        val["next_offset"] = json!(
-            summary
-                .offset
-                .saturating_add(u64::try_from(returned_count).unwrap_or(0))
-        );
+        val["next_offset"] = json!(next_end);
     }
     val
 }
@@ -805,8 +804,7 @@ fn format_clusters_inline_envelope(
     let next_end = ctx
         .offset
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
-    let has_more =
-        ctx.inline_limit > 0 && returned_count > 0 && next_end < summary.matched_cluster_count;
+    let has_more = next_end < summary.matched_cluster_count;
     let mut out = json!({
         "handle_id": handle_id,
         "vault": vault_label,
@@ -855,7 +853,10 @@ fn format_mcp_structures_inline_envelope(
         }
     };
     let returned_count = report.chains.len();
-    let has_more = report.has_more && returned_count > 0;
+    let next_end = report
+        .offset
+        .saturating_add(u64::try_from(returned_count).unwrap_or(0));
+    let has_more = next_end < report.matched_chain_count;
     let mut out = json!({
         "kind": "structures",
         "target": "structures",
@@ -875,11 +876,7 @@ fn format_mcp_structures_inline_envelope(
         out["selected_columns"] = json!(cols);
     }
     if has_more {
-        out["next_offset"] = json!(
-            report
-                .offset
-                .saturating_add(u64::try_from(returned_count).unwrap_or(0))
-        );
+        out["next_offset"] = json!(next_end);
     }
     out
 }
@@ -942,7 +939,10 @@ fn format_federated_inline_vault_records<S: VaultStorage>(
         let cnt = combined_records.len();
         (json!(combined_records), cnt)
     };
-    let has_more = summary.has_more && returned_count > 0;
+    let next_end = summary
+        .offset
+        .saturating_add(u64::try_from(returned_count).unwrap_or(0));
+    let has_more = next_end < summary.matched_seq_count;
     let mut out = json!({
         "handle_id": Value::Null,
         "vault": target_label,
@@ -961,11 +961,7 @@ fn format_federated_inline_vault_records<S: VaultStorage>(
         out["top_superkingdoms"] = json!(summary.top_superkingdoms);
     }
     if has_more {
-        out["next_offset"] = json!(
-            summary
-                .offset
-                .saturating_add(u64::try_from(returned_count).unwrap_or(0))
-        );
+        out["next_offset"] = json!(next_end);
     }
     Ok(out)
 }
@@ -980,7 +976,11 @@ fn expr_contains_session_handle(expr: &FilterExpr) -> bool {
         FilterExpr::And(children) | FilterExpr::Or(children) => {
             children.iter().any(expr_contains_session_handle)
         }
-        FilterExpr::All | FilterExpr::Empty | FilterExpr::Pred(_) | FilterExpr::Bitmap(_) => false,
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Pred(_)
+        | FilterExpr::Abs(_)
+        | FilterExpr::Bitmap(_) => false,
     }
 }
 
