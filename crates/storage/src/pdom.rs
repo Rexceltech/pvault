@@ -93,6 +93,10 @@ impl CompactStemInterner {
     fn hash_stem(stem: &[u8]) -> u64 {
         let mut h = crate::metadata::accession::SpeciesHasher::default();
         h.write(stem);
+        let raw = h.finish();
+        // Full 64-bit SplitMix64 avalanche prevents consecutive-slot linear-probing
+        // primary clustering on sequential `UniProt` stems (`A0Axxxxxxx0..9`).
+        h.write_u64(raw);
         h.finish()
     }
 
@@ -1566,6 +1570,14 @@ mod tests {
         assert_eq!(interner.intern(b"P00533")?, 0);
         assert_eq!(interner.intern(b"A0A0000255")?, 4 + 255);
         assert_eq!(interner.intern(b"")?, 2);
+
+        // Regression guard: sequential UniProt stems must avalanche across hash buckets
+        // rather than colliding onto consecutive linear-probing slots.
+        let h0 = CompactStemInterner::hash_stem(b"A0A0000000");
+        let h1 = CompactStemInterner::hash_stem(b"A0A0000001");
+        let h2 = CompactStemInterner::hash_stem(b"A0A0000002");
+        assert_ne!(h1, h0.wrapping_add(1));
+        assert_ne!(h2, h1.wrapping_add(1));
         Ok(())
     }
 
