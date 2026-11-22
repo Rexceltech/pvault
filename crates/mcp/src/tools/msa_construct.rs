@@ -532,7 +532,9 @@ impl<S: VaultStorage> McpServer<S> {
                             where_bm: None,
                         });
                     }
-                    Err(err) if spec.has_suite_req => return Err(err),
+                    Err(err) if spec.has_suite_req && spec.fasta_or_seq.is_empty() => {
+                        return Err(err);
+                    }
                     Err(_) => {}
                 }
             }

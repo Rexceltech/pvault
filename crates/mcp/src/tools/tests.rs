@@ -1647,3 +1647,63 @@ fn test_mcp_evaluate_construct_omitted_vault_single_pass_default_routing_and_esc
     );
     Ok(())
 }
+
+#[test]
+fn test_mcp_wave3a_multi_vault_orphan_graceful_degradation() -> anyhow::Result<()> {
+    use crate::McpServer;
+    use pvault_core::types::TopologyMode;
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let pfam_only_seq = "HPHWFRKCLVNDYTWQSMPCVGHKLMNPQRTWYCFGHIKLMNPQRSTVWY";
+    let sprot_only_seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let sto_pfam = format!(
+        "# STOCKHOLM 1.0\n#=GF ID PfamOnly\n#=GF AC PF99001.1\nPF_0/1-50 {pfam_only_seq}\n//\n"
+    );
+    let sto_sprot = format!(
+        "# STOCKHOLM 1.0\n#=GF ID SprotDefault\n#=GF AC SP99001\nSP_0/1-50 {sprot_only_seq}\n//\n"
+    );
+    let p_pfam = tmp.path().join("pfam_a.pvault");
+    let p_sprot = tmp.path().join("sprot2503.pvault");
+    let mut w_pf = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_pfam.as_bytes()), |c| w_pf.add_cluster(c))?;
+    w_pf.finish(&p_pfam)?;
+    let mut w_sp = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_sprot.as_bytes()), |c| w_sp.add_cluster(c))?;
+    w_sp.finish(&p_sprot)?;
+    let r_pf = Arc::new(VaultReader::open(LocalMmapStorage::open(&p_pfam)?)?);
+    let r_sp = Arc::new(VaultReader::open(LocalMmapStorage::open(&p_sprot)?)?);
+    let mut mcp = McpServer::with_shared(Arc::clone(&r_sp))
+        .with_default_vault_name("sprot2503")
+        .with_named_vault("sprot2503", VaultService::new(Arc::clone(&r_sp)))
+        .with_named_vault("pfam_a", VaultService::new(Arc::clone(&r_pf)))
+        .with_vault_group("both", vec!["sprot2503".to_owned(), "pfam_a".to_owned()]);
+
+    let orphan_seq = "MQWERTYIPASDFGHKLCVNMQWERTYIPASDFGHKLCVNMQWERTYIPASDFGHKLCVNM";
+    let multi_orphan = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "vault": "both",
+            "construct_seq": orphan_seq,
+            "construct_seqs": [format!("o1:{orphan_seq}")],
+            "scan_mutagenesis_span": [1, 8],
+        }),
+    )?;
+    assert!(multi_orphan.get("batch_leaderboard").is_none());
+    assert!(multi_orphan.get("dms_window").is_none());
+    let diags = multi_orphan["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert!(diags.iter().any(|d| d["code"] == "BATCH_RANKING_SKIPPED"));
+    assert!(diags.iter().any(|d| d["code"] == "DMS_SKIPPED"));
+    let frame = crate::compaction::fit_tool_call_response(json!("w3a-orphan"), multi_orphan)?;
+    assert!(frame.len() < crate::compaction::MAX_MCP_RESPONSE_BYTES);
+    Ok(())
+}

@@ -1518,15 +1518,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     }
 
     fn finalize_optional_primary_batch_and_dms(
+        self,
         input: &AuditCoreInput<'_>,
         primary_hoisted: Option<&HoistedClusterEpistasisTable>,
         primary_chain: Option<&ChainViabilityDto>,
-    ) -> anyhow::Result<(
-        Option<Vec<pvault_core::epistasis::ConstructBatchRankEntry>>,
-        Option<pvault_query::reader::WindowedDmsReport>,
-    )> {
+    ) -> anyhow::Result<chain_eval::BatchAndDmsEvalOutcome> {
         let has_explicit_primary =
             !input.query.fasta_or_seq.trim().is_empty() || input.seeded_unique_member_sid.is_some();
+        let is_uniref_or_metagenomic = self.is_uniref_or_metagenomic_vault(input.query.vault_name);
         Self::evaluate_optional_batch_and_dms(
             BatchDmsResidues {
                 batch_ref: has_explicit_primary
@@ -1539,6 +1538,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             primary_hoisted,
             primary_chain,
             input.query,
+            is_uniref_or_metagenomic,
         )
     }
 
@@ -1619,11 +1619,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut diag_out,
         );
 
-        let (batch_leaderboard, dms_window) = Self::finalize_optional_primary_batch_and_dms(
+        let batch_dms = self.finalize_optional_primary_batch_and_dms(
             &input,
             primary_hoisted.as_ref(),
             chains.first(),
         )?;
+        diagnostics.extend(batch_dms.skipped_diagnostics);
 
         let mut report = ConstructAuditReportDto {
             vault: input.query.vault_name.map(str::to_owned),
@@ -1644,8 +1645,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             diagnostics,
             post_crop_diagnostics,
             chains,
-            batch_leaderboard,
-            dms_window,
+            batch_leaderboard: batch_dms.batch_leaderboard,
+            dms_window: batch_dms.dms_window,
         };
         recompute_report_counts_and_sort(&mut report);
         Ok(report)

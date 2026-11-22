@@ -8,7 +8,7 @@
 use super::msa_mi::SampledRowBitmask;
 use super::{NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS};
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS, PSI_BLAST_DIRICHLET_BETA};
-use crate::types::{CentroidCol, Construct, FrameProjection, Residue};
+use crate::types::{CentroidCol, Construct, ConstructPos1, FrameProjection, Residue};
 
 /// Canonical Durbin et al. (1998) / Plan-7 prior mean for match-state occupancy.
 pub const HMM_OCC_PRIOR_MATCH: f32 = 0.95;
@@ -79,6 +79,7 @@ pub(super) struct IndelRunSpan {
     pub(super) left_col: usize,
     pub(super) right_col: usize,
     pub(super) inserted_len: u16,
+    pub(super) after_construct_pos: Option<ConstructPos1>,
 }
 
 /// Category of an indel defect tracked for `ConstructBatchRankEntry::top_defect`.
@@ -87,9 +88,12 @@ pub(super) enum IndelDefectKind {
     Deletion {
         start_col_1based: u16,
         end_col_1based: u16,
+        construct_after_pos: Option<ConstructPos1>,
+        construct_before_pos: Option<ConstructPos1>,
     },
     Insertion {
         after_col_1based: u16,
+        after_construct_pos: Option<ConstructPos1>,
         inserted_len: u16,
     },
 }
@@ -375,23 +379,52 @@ pub(super) fn score_internal_insertion(
     (open_bits + close_bits + extend_bits - mean_occ * mean_info).min(close_bits)
 }
 
-/// Projects `construct_residues` onto `0..c_len` centroid columns and extracts all internal
-/// construct insertion runs strictly between aligned flanking columns in a single $O(L)$ pass.
+/// Projected column residues, `1-based` construct positions, and internal insertion runs
+/// extracted in a single $O(L)$ pass over a [`FrameProjection<Construct, CentroidCol>`].
+#[derive(Clone, Debug)]
+pub(super) struct ProjectedConstructColumns {
+    pub(super) residues_at_col: Vec<Option<Residue>>,
+    pub(super) construct_pos_at_col: Vec<Option<ConstructPos1>>,
+    pub(super) insertions: Vec<IndelRunSpan>,
+}
+
+/// Converts a `0-based` index inside a stripped construct slice plus its `0-based` cassette offset
+/// into a canonical `1-based` [`ConstructPos1`].
+#[inline]
+#[must_use]
+pub(super) fn construct_pos1_from_offset(
+    construct_offset_0based: usize,
+    q_idx: usize,
+) -> Option<ConstructPos1> {
+    construct_offset_0based
+        .checked_add(q_idx)
+        .and_then(|p0| p0.checked_add(1))
+        .and_then(|p1| u16::try_from(p1).ok())
+        .and_then(ConstructPos1::new)
+}
+
+/// Projects `construct_residues` onto `0..c_len` centroid columns and extracts all `1-based`
+/// construct positions and internal construct insertion runs strictly between aligned flanking
+/// columns in a single $O(L)$ pass (`INV-W3A-2`).
 #[must_use]
 pub(super) fn extract_projected_columns_and_insertions(
     proj: &FrameProjection<Construct, CentroidCol>,
     construct_residues: &[Residue],
     c_len: usize,
-) -> (Vec<Option<Residue>>, Vec<IndelRunSpan>) {
-    let mut construct_at_col: Vec<Option<Residue>> = vec![None; c_len];
+    construct_offset_0based: usize,
+) -> ProjectedConstructColumns {
+    let mut residues_at_col: Vec<Option<Residue>> = vec![None; c_len];
+    let mut construct_pos_at_col: Vec<Option<ConstructPos1>> = vec![None; c_len];
     let mut insertions: Vec<IndelRunSpan> = Vec::new();
     let mut prev_aligned: Option<(usize, usize)> = None;
 
-    for (c_idx, slot) in construct_at_col.iter_mut().enumerate() {
+    for c_idx in 0..c_len {
         if let Some(q_pos) = proj.project_back_raw_0based(c_idx) {
             let q_idx = q_pos.as_usize();
             if let Some(&aa) = construct_residues.get(q_idx) {
-                *slot = Some(aa);
+                residues_at_col[c_idx] = Some(aa);
+                construct_pos_at_col[c_idx] =
+                    construct_pos1_from_offset(construct_offset_0based, q_idx);
                 if let Some((prev_q, prev_c)) = prev_aligned {
                     let gap_q = q_idx.saturating_sub(prev_q + 1);
                     if gap_q > 0 {
@@ -399,6 +432,10 @@ pub(super) fn extract_projected_columns_and_insertions(
                             left_col: prev_c,
                             right_col: c_idx,
                             inserted_len: u16::try_from(gap_q).unwrap_or(u16::MAX),
+                            after_construct_pos: construct_pos1_from_offset(
+                                construct_offset_0based,
+                                prev_q,
+                            ),
                         });
                     }
                 }
@@ -406,5 +443,9 @@ pub(super) fn extract_projected_columns_and_insertions(
             }
         }
     }
-    (construct_at_col, insertions)
+    ProjectedConstructColumns {
+        residues_at_col,
+        construct_pos_at_col,
+        insertions,
+    }
 }

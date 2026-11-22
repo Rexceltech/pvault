@@ -334,6 +334,7 @@ impl HoistedClusterEpistasisTable {
             gating_mode: hdr.gating_mode,
             contacts_3d,
             apc_background,
+            apc_coupled_mi_bits: super::evaluator::ApcEdgeMiCache(None),
         })
     }
 }

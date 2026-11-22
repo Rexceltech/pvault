@@ -64,6 +64,27 @@ pub const MI_COVERAGE_DAMPING_KAPPA: f64 = 10.0;
 /// pairwise epistatic construct fitness scoring (`RM-52`).
 pub const EPISTASIS_DIRICHLET_LAMBDA: f32 = 1.0;
 
+/// Bayesian marginal-support damping pseudocount ($\kappa_{\text{supp}} = 2.0$) applied to
+/// $w_{\text{supp}} = c_{\min} / (c_{\min} + \kappa_{\text{supp}})$ in pairwise epistasis (`INV-W3A-1`).
+pub const EPISTASIS_MARGINAL_SUPPORT_KAPPA: f32 = 2.0;
+
+/// Smooth $C^0$-continuity scale ($\tau_{\text{pmi}} = 0.5$ bits) ramping positive double-mutant
+/// co-enrichment $r_{\text{mut}} = \text{PMI}(a',b') / (\text{PMI}(a',b') + \tau_{\text{pmi}})$ across
+/// $\text{PMI}(a',b') = 0^+$ (`INV-W3A-1`).
+pub const EPISTASIS_PMI_CONTINUITY_TAU: f32 = 0.5;
+
+/// Minimum aligned pairwise identity (`90.0%`, matching `MIN_PARENT_FITNESS_IDENTITY_PCT`)
+/// required for Mode 1 parent-anchored variant panel ranking (`INV-W3A-3`).
+pub const MIN_BATCH_PARENT_IDENTITY_PCT: f32 = 90.0;
+
+/// Minimum aligned clade homology identity (`30.0%`, `UniRef30` / Rost 1999 twilight-zone floor)
+/// required to classify a batch candidate as aligned rather than an unaligned outlier (`INV-W3A-3`).
+pub const MIN_BATCH_CLADE_HOMOLOGY_PCT: f32 = 30.0;
+
+/// Minimum aligned identity to the cluster centroid (`15.0%`, matching `CladeConservationStatus::MIN_ALIGNED_IDENTITY_PCT`)
+/// required for an explicit parent or `aligned_centroid_envelope` to pass clade validity (`INV-W3A-3`).
+pub const MIN_BATCH_PARENT_CLADE_BRIDGE_PCT: f32 = 15.0;
+
 mod contacts_csr;
 mod evaluator;
 mod indel_hmm;

@@ -1201,3 +1201,684 @@ fn test_inv_perf_apc_1_deferred_init_and_bidirectional_bijection() {
     let promoted = shallow.with_effective_neff(80.0);
     assert_eq!(promoted, deferred);
 }
+
+fn parse_test_aa(s: &str) -> Vec<Residue> {
+    s.bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid aa"))
+        .collect()
+}
+
+fn build_contact_gated_table_from_rows(
+    centroid: &[Residue],
+    rows: &[Vec<Residue>],
+    contact_pairs: &[(u16, u16)],
+    dms_override: Option<Vec<[f32; 20]>>,
+) -> HoistedClusterEpistasisTable {
+    let m = centroid.len();
+    let n = rows.len();
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; m];
+    for (r, row) in rows.iter().enumerate() {
+        for (c, &aa) in row.iter().enumerate().take(m) {
+            masks[c][aa.as_usize()].set(r);
+            masks[c][NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    let dms = dms_override.unwrap_or_else(|| {
+        let mut d = vec![[-1.5f32; 20]; m];
+        for (c, &aa) in centroid.iter().enumerate() {
+            d[c][aa.as_usize()] = 0.0;
+        }
+        d
+    });
+    let report = ColumnEpistasisReport {
+        cluster_id: ClusterId::new(101).expect("cid"),
+        evaluated_seqs: u32::try_from(n).expect("n u32"),
+        active_columns: u16::try_from(m).expect("m u16"),
+        top_couplings: Vec::new(),
+    };
+    let contacts = HoistedColumn3dContacts::from_symmetric_pairs(m, contact_pairs, 12.0);
+    HoistedClusterEpistasisTable::new(
+        centroid.to_vec(),
+        u16::try_from(n).expect("n u16"),
+        masks,
+        dms,
+        vec![false; m],
+        centroid.to_vec(),
+        report,
+    )
+    .with_effective_neff(100.0)
+    .with_contacts_3d(Some(contacts))
+}
+
+#[test]
+fn test_wave3a_mutant_background_zero_marginal_support_and_mi_apc_gate() {
+    // 100-row MSA where col 2 is strictly conserved S (like TEM-1 S70) and col 7 is conserved C
+    // with 10% rare A polymorphism, while cols 2 and 7 are in 3D contact (<= 12 A) but uncoupled (MI_APC = 0).
+    let centroid = parse_test_aa("MKSDFGHCKLMNPQRSTVWY");
+    let mut rows = Vec::with_capacity(100);
+    for r in 0..100 {
+        let mut row = centroid.clone();
+        if r < 10 {
+            row[7] = Residue::A;
+        }
+        if r % 2 == 0 {
+            row[12] = Residue::E;
+        }
+        if r % 3 == 0 {
+            row[16] = Residue::K;
+        }
+        rows.push(row);
+    }
+    let mut dms = vec![[-2.0f32; 20]; centroid.len()];
+    for (c, &aa) in centroid.iter().enumerate() {
+        dms[c][aa.as_usize()] = 0.0;
+    }
+    dms[2][Residue::A.as_usize()] = -6.5;
+    dms[7][Residue::A.as_usize()] = -3.0;
+    let table = build_contact_gated_table_from_rows(&centroid, &rows, &[(2, 7)], Some(dms));
+
+    // Unseen mutant background S3A (`c_wt_a('A' at col 2) == 0`): MUST return 0.0, NEVER +0.625 or -0.625!
+    assert_eq!(
+        table.pairwise_site_epistasis(2, Residue::A, Residue::S, 7, Residue::C, Residue::A),
+        0.0
+    );
+    assert_eq!(
+        table.double_mutant_cycle_synergy(2, Residue::A, Residue::S, 7, Residue::C, Residue::A),
+        0.0
+    );
+    assert_eq!(
+        table.pairwise_site_epistasis(7, Residue::C, Residue::A, 2, Residue::S, Residue::A),
+        0.0
+    );
+
+    // Mutant construct `S3A` scanned in DMS window 1..=10:
+    // 1. No single mutant at contacting col 7 may inherit a fabricated -0.625 penalty from unseen S3A.
+    // 2. No double mutant may claim positive synergy on uncoupled (mi_apc_bits == 0.0) contact pair (2, 7).
+    let mut dead_construct = centroid.clone();
+    dead_construct[2] = Residue::A;
+    let dms_rep = table
+        .scan_windowed_dms(Some(&dead_construct), 1, 10, 16)
+        .expect("mutant-background DMS");
+    assert!(
+        dms_rep
+            .top_single_mutants
+            .iter()
+            .all(|m| m.epistatic_penalty.abs() < 1e-6),
+        "Unseen mutant background S3A must not fabricate single-mutant epistatic penalties: {:?}",
+        dms_rep.top_single_mutants
+    );
+    assert!(
+        dms_rep.top_double_mutants.is_empty(),
+        "Uncoupled 3D contact pair (mi_apc_bits == 0) + unseen S3A must yield 0 double-mutant synergy: {:?}",
+        dms_rep.top_double_mutants
+    );
+}
+
+#[test]
+fn test_wave3a_epistasis_counterexample_depleted_incompatible_double() {
+    let centroid = parse_test_aa("MAACDEFGHIKLMNPQRSTV");
+    let mut rows_ce = Vec::with_capacity(100);
+    for r in 0..100 {
+        let mut row = centroid.clone();
+        if r < 50 {
+            row[1] = Residue::A;
+            row[6] = Residue::A;
+        } else if r < 75 {
+            row[1] = Residue::C;
+            row[6] = Residue::E;
+        } else {
+            row[1] = Residue::E;
+            row[6] = Residue::D;
+        }
+        if r % 2 == 0 {
+            row[11] = Residue::K;
+        }
+        if r % 3 == 0 {
+            row[15] = Residue::Q;
+        }
+        rows_ce.push(row);
+    }
+    let table_ce = build_contact_gated_table_from_rows(&centroid, &rows_ce, &[(1, 6)], None);
+    let clash_cd =
+        table_ce.pairwise_site_epistasis(1, Residue::A, Residue::C, 6, Residue::A, Residue::D);
+    let coevolved_ce =
+        table_ce.pairwise_site_epistasis(1, Residue::A, Residue::C, 6, Residue::A, Residue::E);
+    assert!(clash_cd < -0.1, "got {clash_cd}");
+    assert!(coevolved_ce > 0.1, "got {coevolved_ce}");
+    let clash_dc =
+        table_ce.pairwise_site_epistasis(6, Residue::A, Residue::D, 1, Residue::A, Residue::C);
+    assert!((clash_cd - clash_dc).abs() < 1e-6);
+
+    let mut rows_noisy = rows_ce;
+    rows_noisy[99][1] = Residue::C;
+    rows_noisy[99][6] = Residue::D;
+    let table_noisy = build_contact_gated_table_from_rows(&centroid, &rows_noisy, &[(1, 6)], None);
+    assert!(
+        table_noisy.pairwise_site_epistasis(1, Residue::A, Residue::C, 6, Residue::A, Residue::D)
+            <= 0.0
+    );
+    assert_eq!(
+        table_noisy.double_mutant_cycle_synergy(
+            1,
+            Residue::A,
+            Residue::C,
+            6,
+            Residue::A,
+            Residue::D
+        ),
+        0.0
+    );
+    let dms_noisy = table_noisy
+        .scan_windowed_dms(Some(&centroid), 1, 10, 16)
+        .expect("noisy DMS");
+    assert!(
+        !dms_noisy
+            .top_double_mutants
+            .iter()
+            .any(|d| d.mut_i == 'C' && d.mut_j == 'D')
+    );
+}
+
+#[test]
+fn test_wave3a_epistasis_directionality_and_c0_continuity() {
+    let centroid = parse_test_aa("MAACDEFGHIKLMNPQRSTV");
+    let mut rows_asym = Vec::with_capacity(100);
+    for r in 0..100 {
+        let mut row = centroid.clone();
+        if r < 25 {
+            row[1] = Residue::A;
+            row[6] = Residue::A;
+        } else if r < 40 {
+            row[1] = Residue::A;
+            row[6] = Residue::D;
+        } else if r < 55 {
+            row[1] = Residue::C;
+            row[6] = Residue::A;
+        } else {
+            row[1] = Residue::E;
+            row[6] = Residue::E;
+        }
+        rows_asym.push(row);
+    }
+    let table_asym = build_contact_gated_table_from_rows(&centroid, &rows_asym, &[(1, 6)], None);
+    assert!(
+        table_asym.pairwise_site_epistasis(1, Residue::A, Residue::C, 6, Residue::A, Residue::D)
+            < -0.1
+    );
+    assert!(
+        table_asym.pairwise_site_epistasis(1, Residue::C, Residue::A, 6, Residue::D, Residue::A)
+            > 0.1
+    );
+
+    let build_cont_table = |c_ab: usize| -> HoistedClusterEpistasisTable {
+        let mut rows = Vec::with_capacity(100);
+        for r in 0..100 {
+            let mut row = centroid.clone();
+            let (a, b) = if r < c_ab {
+                (Residue::A, Residue::K)
+            } else if r < 50 {
+                (Residue::A, Residue::D)
+            } else if r < 50 + (50 - c_ab) {
+                (Residue::C, Residue::K)
+            } else if r < 80 {
+                (Residue::C, Residue::E)
+            } else {
+                (Residue::E, Residue::D)
+            };
+            row[1] = a;
+            row[6] = b;
+            rows.push(row);
+        }
+        build_contact_gated_table_from_rows(&centroid, &rows, &[(1, 6)], None)
+    };
+    let s24 = build_cont_table(24).pairwise_site_epistasis(
+        1,
+        Residue::C,
+        Residue::A,
+        6,
+        Residue::D,
+        Residue::K,
+    );
+    let s25 = build_cont_table(25).pairwise_site_epistasis(
+        1,
+        Residue::C,
+        Residue::A,
+        6,
+        Residue::D,
+        Residue::K,
+    );
+    let s45 = build_cont_table(45).pairwise_site_epistasis(
+        1,
+        Residue::C,
+        Residue::A,
+        6,
+        Residue::D,
+        Residue::K,
+    );
+    assert!((s25 - s24).abs() < 0.05, "s24={s24}, s25={s25}");
+    assert!(s45 > 0.30, "s45={s45}");
+}
+
+fn build_leader_offset_core_fixture() -> (HoistedClusterEpistasisTable, Vec<Residue>, Vec<Residue>)
+{
+    let n_leader = parse_test_aa("MKVLVAGFLIVSTALGQPNR");
+    let core = parse_test_aa("HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVD");
+    let mut centroid = n_leader;
+    centroid.extend_from_slice(&core);
+    let rows = vec![centroid.clone(); 80];
+    let mut dms = vec![[-1.0f32; 20]; centroid.len()];
+    for (c, &aa) in centroid.iter().enumerate() {
+        dms[c][aa.as_usize()] = 0.0;
+    }
+    dms[20 + 27][Residue::A.as_usize()] = -5.5;
+    let table = build_contact_gated_table_from_rows(&centroid, &rows, &[], Some(dms));
+    (table, centroid, core)
+}
+
+#[test]
+fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
+    let (table, centroid, core) = build_leader_offset_core_fixture();
+    let to_str = |r: &[Residue]| -> String { r.iter().map(|x| x.to_char()).collect() };
+    let env = table.aligned_centroid_envelope(&core);
+
+    let mut bare_mut = core.clone();
+    assert_eq!(bare_mut[27], Residue::S);
+    bare_mut[27] = Residue::A;
+    let lb_bare = table
+        .evaluate_construct_batch_with_options(
+            &[
+                format!("wt:{}", to_str(&core)),
+                format!("s28a:{}", to_str(&bare_mut)),
+            ],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&core),
+                reference_envelope: env,
+            },
+        )
+        .expect("bare batch");
+    let bare_row = lb_bare
+        .iter()
+        .find(|e| e.construct_label == "s28a")
+        .expect("s28a");
+    assert!(bare_row.top_defect.starts_with("S28A "));
+
+    let mut tagged_mut = parse_test_aa("MHHHHHHENLYFQS");
+    tagged_mut.extend_from_slice(&bare_mut);
+    let lb_tagged = table
+        .evaluate_construct_batch_with_options(
+            &[
+                format!("wt:{}", to_str(&core)),
+                format!("tagged_s42a:{}", to_str(&tagged_mut)),
+            ],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&core),
+                reference_envelope: env,
+            },
+        )
+        .expect("tagged batch");
+    let tagged_row = lb_tagged
+        .iter()
+        .find(|e| e.construct_label == "tagged_s42a")
+        .expect("tagged");
+    assert!(tagged_row.top_defect.starts_with("S42A "));
+
+    let mut preproj = vec![None; centroid.len()];
+    for (i, &aa) in bare_mut.iter().enumerate() {
+        preproj[20 + i] = Some(aa);
+    }
+    let scan = table.collect_mutated_sites_with_insertions(&preproj, &[]);
+    let defect = format_top_defect(&scan.sites, scan.worst_single, None, None);
+    assert!(defect.starts_with("S48A "));
+}
+
+#[test]
+fn test_wave3a_format_top_defect_construct_frame_indels() {
+    let (table, _, core) = build_leader_offset_core_fixture();
+    let to_str = |r: &[Residue]| -> String { r.iter().map(|x| x.to_char()).collect() };
+    let env = table.aligned_centroid_envelope(&core);
+
+    let mut ins_core = core[..10].to_vec();
+    ins_core.extend_from_slice(&parse_test_aa("GG"));
+    ins_core.extend_from_slice(&core[10..]);
+    let mut del_core = core.clone();
+    del_core.remove(10);
+    let lb_indels = table
+        .evaluate_construct_batch_with_options(
+            &[
+                format!("wt:{}", to_str(&core)),
+                format!("ins10:{}", to_str(&ins_core)),
+                format!("del10:{}", to_str(&del_core)),
+            ],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&core),
+                reference_envelope: env,
+            },
+        )
+        .expect("indel batch");
+    let ins_row = lb_indels
+        .iter()
+        .find(|e| e.construct_label == "ins10")
+        .expect("ins");
+    assert!(ins_row.top_defect.starts_with("INS 10+2 "));
+    let del_row = lb_indels
+        .iter()
+        .find(|e| e.construct_label == "del10")
+        .expect("del");
+    assert!(del_row.top_defect.starts_with("DEL 10^11 (-1aa,"));
+}
+
+fn build_tem1_batch_fixture() -> (HoistedClusterEpistasisTable, Vec<Residue>, Vec<Residue>) {
+    let wt = parse_test_aa(
+        "HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVDAGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGPKELTAFLHNMGDHVTRLDRWEPELNEAIPNDERDTTMPVAMATTLRKLLTGELLTLASRQQLIDWMEADKVAGPLLRSALPAGWFIADKSGAGERGSRGIIAALGPDGKPSRIVVIYTTGSQATMDERNRQIAEIGASLIKHW",
+    );
+    let gfp = parse_test_aa(
+        "MSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTFSYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITHGMDELYK",
+    );
+    let rows = vec![wt.clone(); 80];
+    let mut dms = vec![[-1.2f32; 20]; wt.len()];
+    for (c, &aa) in wt.iter().enumerate() {
+        dms[c][aa.as_usize()] = 0.0;
+    }
+    dms[5][Residue::I.as_usize()] = 4.0;
+    let table = build_contact_gated_table_from_rows(&wt, &rows, &[], Some(dms));
+    (table, wt, gfp)
+}
+
+fn make_divergent_ortholog(wt: &[Residue], stride: usize, offset: usize) -> Vec<Residue> {
+    let mut s = wt.to_vec();
+    for (i, aa) in s.iter_mut().enumerate() {
+        if i % stride == offset {
+            *aa = if *aa == Residue::A {
+                Residue::L
+            } else {
+                Residue::A
+            };
+        }
+    }
+    s
+}
+
+#[test]
+fn test_wave3a_two_mode_batch_ranking_auto_and_outliers() {
+    let (table, wt, gfp) = build_tem1_batch_fixture();
+    let to_str = |r: &[Residue]| -> String { r.iter().map(|x| x.to_char()).collect() };
+    let mut mut1 = wt.clone();
+    mut1[10] = Residue::W;
+    let mut mut2 = wt.clone();
+    mut2[10] = Residue::W;
+    mut2[20] = Residue::W;
+
+    let lb_m1 = table
+        .evaluate_construct_batch(&[
+            format!("wt:{}", to_str(&wt)),
+            format!("gfp_outlier:{}", to_str(&gfp)),
+            format!("mut1:{}", to_str(&mut1)),
+            format!("mut2:{}", to_str(&mut2)),
+        ])
+        .expect("mode 1");
+    assert_eq!(lb_m1.len(), 4);
+    assert!(
+        lb_m1
+            .iter()
+            .all(|e| e.ranking_mode == BatchRankingMode::ParentAnchored)
+    );
+    assert_eq!(
+        lb_m1[0].effect_class,
+        Some(MutationalEffectClass::NearlyNeutral)
+    );
+    assert_eq!(
+        lb_m1[2].effect_class,
+        Some(MutationalEffectClass::Destabilizing)
+    );
+    assert!(lb_m1[3].is_unaligned_outlier);
+    assert_eq!(lb_m1[3].effect_class, None);
+    assert_eq!(lb_m1[3].top_defect, "UNALIGNED_OUTLIER");
+
+    let lb_m2 = table
+        .evaluate_construct_batch(&[
+            format!("ortho_a:{}", to_str(&make_divergent_ortholog(&wt, 4, 0))),
+            format!("ortho_b:{}", to_str(&make_divergent_ortholog(&wt, 3, 1))),
+            format!("ortho_c:{}", to_str(&make_divergent_ortholog(&wt, 5, 2))),
+            format!("gfp:{}", to_str(&gfp)),
+        ])
+        .expect("mode 2");
+    assert!(
+        lb_m2
+            .iter()
+            .all(|e| e.ranking_mode == BatchRankingMode::DivergentOrtholog)
+    );
+    assert!(lb_m2.iter().all(|e| e.effect_class.is_none()));
+    assert!(lb_m2[1].composite_score.abs() < 1e-5);
+    assert!(lb_m2[0].composite_score > 0.0 && lb_m2[2].composite_score < 0.0);
+    assert!(lb_m2[3].is_unaligned_outlier);
+
+    let lb_first_out = table
+        .evaluate_construct_batch(&[
+            format!("gfp_first:{}", to_str(&gfp)),
+            format!("wt:{}", to_str(&wt)),
+            format!("mut1:{}", to_str(&mut1)),
+        ])
+        .expect("first-is-outlier");
+    assert_eq!(
+        lb_first_out[0].ranking_mode,
+        BatchRankingMode::DivergentOrtholog
+    );
+    assert!(lb_first_out[2].is_unaligned_outlier);
+}
+
+#[test]
+fn test_wave3a_batch_contextual_parent_and_envelope_gate() {
+    let (table, wt, gfp) = build_tem1_batch_fixture();
+    let to_str = |r: &[Residue]| -> String { r.iter().map(|x| x.to_char()).collect() };
+
+    let lb_ctx_div = table
+        .evaluate_construct_batch_with_options(
+            &[
+                format!("ortho_a:{}", to_str(&make_divergent_ortholog(&wt, 4, 0))),
+                format!("ortho_b:{}", to_str(&make_divergent_ortholog(&wt, 3, 1))),
+            ],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&wt),
+                reference_envelope: table.aligned_centroid_envelope(&wt),
+            },
+        )
+        .expect("contextual divergent fallback");
+    assert_eq!(
+        lb_ctx_div[0].ranking_mode,
+        BatchRankingMode::DivergentOrtholog
+    );
+    assert!(lb_ctx_div.iter().all(|e| e.effect_class.is_none()));
+
+    let mut tagged_wt = parse_test_aa("MHHHHHHENLYFQS");
+    tagged_wt.extend_from_slice(&wt);
+    let lb_tag = table
+        .evaluate_construct_batch_with_options(
+            &[format!("tagged_wt:{}", to_str(&tagged_wt))],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&tagged_wt),
+                reference_envelope: table.aligned_centroid_envelope(&tagged_wt),
+            },
+        )
+        .expect("tagged parent parity");
+    assert_eq!(
+        (
+            lb_tag[0].composite_score,
+            lb_tag[0].delta_log_odds,
+            lb_tag[0].epistatic_penalty
+        ),
+        (0.0, 0.0, 0.0)
+    );
+
+    assert_eq!(table.aligned_centroid_envelope(&gfp), None);
+    let lb_bad = table
+        .evaluate_construct_batch_with_options(
+            &[
+                format!("wt:{}", to_str(&wt)),
+                format!("trunc50:{}", to_str(&wt[..50])),
+            ],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&gfp),
+                reference_envelope: Some((0, 49)),
+            },
+        )
+        .expect("clade-invalid parent fallback");
+    let wt_row = lb_bad
+        .iter()
+        .find(|e| e.construct_label == "wt")
+        .expect("wt");
+    let tr_row = lb_bad
+        .iter()
+        .find(|e| e.construct_label == "trunc50")
+        .expect("trunc");
+    assert!(wt_row.composite_score > tr_row.composite_score + 50.0);
+}
+
+#[test]
+fn test_wave3a_batch_positive_anchor_and_all_outlier_batches() {
+    let (table, wt, gfp) = build_tem1_batch_fixture();
+    let to_str = |r: &[Residue]| -> String { r.iter().map(|x| x.to_char()).collect() };
+    let mut pos_parent = wt.clone();
+    pos_parent[5] = Residue::I;
+    let mut mut2 = wt.clone();
+    mut2[10] = Residue::W;
+    mut2[20] = Residue::W;
+
+    let lb_pos = table
+        .evaluate_construct_batch_with_options(
+            &[
+                format!("pos_parent:{}", to_str(&pos_parent)),
+                format!("mut2:{}", to_str(&mut2)),
+                format!("gfp:{}", to_str(&gfp)),
+            ],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&pos_parent),
+                reference_envelope: None,
+            },
+        )
+        .expect("positive parent");
+    let aligned_mut = lb_pos
+        .iter()
+        .find(|e| e.construct_label == "mut2")
+        .expect("mut2");
+    let outlier_gfp = lb_pos
+        .iter()
+        .find(|e| e.construct_label == "gfp")
+        .expect("gfp");
+    assert!(outlier_gfp.composite_score < aligned_mut.composite_score);
+
+    let lb_all_out = table
+        .evaluate_construct_batch_with_options(
+            &[format!("gfp1:{}", to_str(&gfp))],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&pos_parent),
+                reference_envelope: None,
+            },
+        )
+        .expect("100% outlier batch");
+    assert_eq!(
+        lb_all_out[0].ranking_mode,
+        BatchRankingMode::DivergentOrtholog
+    );
+    assert!(lb_all_out[0].is_unaligned_outlier);
+    assert_eq!(lb_all_out[0].effect_class, None);
+}
+
+#[test]
+fn test_wave3a_apc_phase2_ranks_late_window_strong_pair_without_truncation() {
+    let n_rows_u16 = 120u16;
+    let n_rows = usize::from(n_rows_u16);
+    let c_len = 60usize;
+    let centroid = vec![Residue::A; c_len];
+    let mut masks = vec![[SampledRowBitmask::default(); 21]; c_len];
+    let mut delta_e = vec![[0.0f32; 20]; c_len];
+    for col_masks in &mut masks {
+        for r in 0..n_rows {
+            col_masks[Residue::A.as_usize()].set(r);
+            col_masks[NON_GAP_BITMASK_SLOT].set(r);
+        }
+    }
+    // 3 disjoint 5-column cliques (3 * C(5,2) = 30 > 24 positive-MI_APC edges, all |i-j| >= 4).
+    let cliques: [([usize; 5], usize, usize); 3] = [
+        ([0, 4, 8, 12, 16], 0, 20),
+        ([2, 6, 10, 14, 18], 20, 40),
+        ([22, 26, 30, 34, 38], 40, 60),
+    ];
+    for (cols, r_lo, r_hi) in cliques {
+        for c in cols {
+            masks[c] = [SampledRowBitmask::default(); 21];
+            for r in 0..n_rows {
+                masks[c][NON_GAP_BITMASK_SLOT].set(r);
+                let aa = if (r_lo..r_hi).contains(&r) {
+                    Residue::V
+                } else {
+                    Residue::A
+                };
+                masks[c][aa.as_usize()].set(r);
+            }
+            delta_e[c][Residue::V.as_usize()] = (20.0_f32 / 100.0_f32).log2();
+        }
+    }
+    // Orthogonal late-window pair (48, 56): perfect 50/50 parity lockstep A/A vs K/E (~0.84 bits).
+    for &(col, alt) in &[(48usize, Residue::K), (56usize, Residue::E)] {
+        masks[col] = [SampledRowBitmask::default(); 21];
+        for r in 0..n_rows {
+            masks[col][NON_GAP_BITMASK_SLOT].set(r);
+            masks[col][if r % 2 == 0 { Residue::A } else { alt }.as_usize()].set(r);
+        }
+    }
+
+    let report = ColumnEpistasisReport {
+        cluster_id: ClusterId::ZERO,
+        evaluated_seqs: u32::from(n_rows_u16),
+        active_columns: 17,
+        top_couplings: Vec::new(),
+    };
+    let mut table = HoistedClusterEpistasisTable::new(
+        centroid.clone(),
+        n_rows_u16,
+        masks,
+        delta_e,
+        vec![false; c_len],
+        centroid.clone(),
+        report,
+    )
+    .with_effective_neff(120.0);
+    let edge_count = table
+        .apc_coupled_pairs()
+        .expect("apc_coupled_pairs")
+        .neighbors
+        .len()
+        / 2;
+    assert!(edge_count > 24, "expected >24 APC edges, got {edge_count}");
+
+    // 1. Weighted-CSR fast path (hoisted `apc_coupled_mi_bits = Some(...)`)
+    let dms_fast = table
+        .scan_windowed_dms(Some(&centroid), 1, 60, 10)
+        .expect("weighted APC windowed DMS");
+    assert!(
+        dms_fast
+            .top_double_mutants
+            .iter()
+            .any(|d| d.mutation_code == "A49K+A57E"),
+        "Weighted APC Phase 2 must select strong late-window pair A49K+A57E; got {:?}",
+        dms_fast.top_double_mutants
+    );
+
+    // 2. Unweighted `.pvep`-deserialized fallback (`apc_coupled_mi_bits = None`)
+    table.apc_coupled_mi_bits.0 = None;
+    let dms_fallback = table
+        .scan_windowed_dms(Some(&centroid), 1, 60, 10)
+        .expect("unweighted APC windowed DMS");
+    assert!(
+        dms_fallback
+            .top_double_mutants
+            .iter()
+            .any(|d| d.mutation_code == "A49K+A57E"),
+        "Unweighted APC Phase 2 fallback must select strong late-window pair A49K+A57E; got {:?}",
+        dms_fallback.top_double_mutants
+    );
+    assert_eq!(
+        dms_fast.top_double_mutants[0].mutation_code,
+        dms_fallback.top_double_mutants[0].mutation_code
+    );
+}

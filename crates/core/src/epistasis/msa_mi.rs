@@ -145,6 +145,67 @@ static BITMASK_MI_LOOKUPS: std::sync::LazyLock<BitmaskMiLookups> = std::sync::La
     }
 });
 
+/// Computes coverage-damped, gap-excluded non-gap Mutual Information (bits, $\ge 0.0$) between two
+/// pre-extracted non-empty bitmask slices (`obs_a`, `obs_b`) using stack-only marginals (`INV-W3A-1`).
+#[must_use]
+pub(super) fn column_pair_damped_mi_bits_prehoisted(
+    obs_a: &[SampledRowBitmask],
+    non_gap_a: SampledRowBitmask,
+    obs_b: &[SampledRowBitmask],
+    non_gap_b: SampledRowBitmask,
+) -> f64 {
+    if obs_a.len() < 2 || obs_b.len() < 2 {
+        return 0.0;
+    }
+    let n_ij = non_gap_a.and_popcnt(non_gap_b);
+    if n_ij == 0 {
+        return 0.0;
+    }
+
+    let luts = &*BITMASK_MI_LOOKUPS;
+    let mut marg_a = [0u32; 20];
+    let mut sum_ca_log2 = 0.0f64;
+    for (ia, &mask_a) in obs_a.iter().enumerate() {
+        let c_a = mask_a.and_popcnt(non_gap_b);
+        marg_a[ia] = c_a;
+        sum_ca_log2 += luts.count_log2_count[c_a as usize];
+    }
+
+    let mut marg_b = [0u32; 20];
+    let mut sum_cb_log2 = 0.0f64;
+    for (ib, &mask_b) in obs_b.iter().enumerate() {
+        let c_b = mask_b.and_popcnt(non_gap_a);
+        marg_b[ib] = c_b;
+        sum_cb_log2 += luts.count_log2_count[c_b as usize];
+    }
+
+    let mut sum_cab_log2 = 0.0f64;
+    for (ia, &mask_a) in obs_a.iter().enumerate() {
+        let mut rem_a = marg_a[ia];
+        if rem_a == 0 {
+            continue;
+        }
+        for (ib, &mask_b) in obs_b.iter().enumerate() {
+            if marg_b[ib] == 0 {
+                continue;
+            }
+            let c_ab = mask_a.and_popcnt(mask_b);
+            if c_ab != 0 {
+                sum_cab_log2 += luts.count_log2_count[c_ab as usize];
+                rem_a -= c_ab;
+                if rem_a == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let n_ij_f = f64::from(n_ij);
+    let mi = luts.log2_count[n_ij as usize] + (sum_cab_log2 - sum_ca_log2 - sum_cb_log2) / n_ij_f;
+    let w_ij = n_ij_f / (n_ij_f + MI_COVERAGE_DAMPING_KAPPA);
+    mi.max(0.0) * w_ij
+}
+
 /// Computes the symmetric $M \times M$ matrix of coverage-damped, gap-excluded non-gap Mutual Information
 /// directly from `1,024`-bit [`SampledRowBitmask`] columns.
 #[must_use]
@@ -284,18 +345,34 @@ pub fn compute_apc_marginals_from_bitmasks(
 /// symmetric sparse CSR of positive-`MI_APC` (`>= 0.05` bits, `|i - j| >= MIN_EPISTASIS_SEQ_SEP`)
 /// coupled pairs for [`EpistasisGatingMode::ApcBackgroundCorrected`] (Dunn et al. 2008).
 #[must_use]
+pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
+    col_residue_masks: &[[SampledRowBitmask; 21]],
+) -> (Vec<f32>, f32, Option<HoistedColumn3dContacts>) {
+    let (marginals, mean_mi, csr, _) =
+        compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(col_residue_masks);
+    (marginals, mean_mi, csr)
+}
+
+/// Computes per-column APC marginal Mutual Information, the symmetric sparse CSR of positive-`MI_APC`
+/// coupled pairs, and the parallel per-edge `mi_apc_bits` weights aligned 1:1 with `csr.neighbors`.
+#[must_use]
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     reason = "Active column count m <= 256, column indices <= u16::MAX, and MI values fit in f32/f64"
 )]
-pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
+pub(super) fn compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(
     col_residue_masks: &[[SampledRowBitmask; 21]],
-) -> (Vec<f32>, f32, Option<HoistedColumn3dContacts>) {
+) -> (
+    Vec<f32>,
+    f32,
+    Option<HoistedColumn3dContacts>,
+    Option<Vec<f32>>,
+) {
     let c_len = col_residue_masks.len();
     let mut col_apc_marginal = vec![0.0f32; c_len];
     if c_len < 2 {
-        return (col_apc_marginal, 0.0, None);
+        return (col_apc_marginal, 0.0, None, None);
     }
 
     let mut poly_with_entropy: Vec<(usize, f32)> = (0..c_len)
@@ -312,7 +389,7 @@ pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
     let poly_cols: Vec<usize> = poly_with_entropy.into_iter().map(|(c, _)| c).collect();
     let m = poly_cols.len();
     if m < 2 {
-        return (col_apc_marginal, 0.0, None);
+        return (col_apc_marginal, 0.0, None, None);
     }
 
     let mi_matrix = compute_damped_mi_matrix_from_bitmasks(col_residue_masks, &poly_cols);
@@ -333,7 +410,7 @@ pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
     let mean_apc_mi = mean_apc_f64 as f32;
 
     let min_bits_f64 = f64::from(MIN_APC_COUPLED_PAIR_BITS);
-    let mut coupled_pairs: Vec<(u16, u16)> = Vec::new();
+    let mut coupled_pairs: Vec<(u16, u16, f32)> = Vec::new();
     for a in 0..m {
         let col_a = poly_cols[a];
         if col_a > usize::from(u16::MAX) {
@@ -350,17 +427,21 @@ pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
             } else {
                 0.0
             };
-            if raw_mi - apc >= min_bits_f64 {
-                coupled_pairs.push((col_a as u16, col_b as u16));
+            let mi_apc = raw_mi - apc;
+            if mi_apc >= min_bits_f64 {
+                coupled_pairs.push((col_a as u16, col_b as u16, mi_apc as f32));
             }
         }
     }
-    let apc_csr = (!coupled_pairs.is_empty()).then(|| {
-        HoistedColumn3dContacts::from_symmetric_pairs(
+    let (apc_csr, apc_weights) = if coupled_pairs.is_empty() {
+        (None, None)
+    } else {
+        let (csr, weights) = HoistedColumn3dContacts::from_weighted_symmetric_pairs(
             c_len,
             &coupled_pairs,
             MIN_APC_COUPLED_PAIR_BITS,
-        )
-    });
-    (col_apc_marginal, mean_apc_mi, apc_csr)
+        );
+        (Some(csr), Some(weights))
+    };
+    (col_apc_marginal, mean_apc_mi, apc_csr, apc_weights)
 }
