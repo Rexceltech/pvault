@@ -619,7 +619,7 @@ pub enum SidecarKind {
     MsaTopology = 1,
     /// `msa.pack`: Coalesced rANS member delta streams (`PVMSAPK2`).
     MsaDeltaPack = 2,
-    /// `dom.pdom`: Domain boundaries, Pfam family IDs, normalized loci, and tier bitmaps (`PVDOM21\0`).
+    /// `dom.pdom`: Domain boundaries, Pfam family IDs, normalized loci, and tier bitmaps (`PVDOM22\0`).
     DomainTable = 3,
     /// `desc.pdesc`: Prose-only block-Zstd descriptions (`PVDESC20`).
     ProseDescriptions = 4,
@@ -656,7 +656,7 @@ impl SidecarKind {
         match self {
             Self::MsaTopology => *b"PVMSA20\0",
             Self::MsaDeltaPack => *b"PVMSAPK2",
-            Self::DomainTable => *b"PVDOM21\0",
+            Self::DomainTable => PVDOM_SIDECAR_MAGIC,
             Self::ProseDescriptions => *b"PVDESC20",
             Self::P3dJoinTable => *b"PVP3DJN1",
             Self::Structure3d => *b"PV3DSID2",
@@ -681,7 +681,7 @@ impl SidecarKind {
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SidecarHeader {
-    /// 8-byte sidecar magic (`PVMSA20\0`, `PVMSAPK2`, `PVDOM20\0`, `PVDESC20`, `PVP3DJN1`).
+    /// 8-byte sidecar magic (`PVMSA20\0`, `PVMSAPK2`, `PVDOM22\0`, `PVDESC20`, `PVP3DJN1`).
     pub sidecar_magic: [u8; 8],
     /// Numeric `SidecarKind` (`1..=5`).
     pub sidecar_kind: u16,
@@ -1099,12 +1099,8 @@ pub const fn expected_biophys_overflow_byte_len(
 /// retained strictly for fail-closed singleton `.p3d.p1d` inspection under `IgnoreMismatchForMerge`.
 pub const PVSOA20_LEGACY_MAGIC: [u8; 8] = *b"PVSOA20\0";
 
-/// 8-byte magic identifier for the Normalized Locus Domain/Tier Sidecar (`"PVDOM21\0"`, `INV-PDOM-LOCUS-COALESCE-1`).
-pub const PVDOM_SIDECAR_MAGIC: [u8; 8] = *b"PVDOM21\0";
-
-/// Legacy 8-byte magic identifier (`"PVDOM20\0"`), accepted solely as input by the zero-reingest
-/// `upgrade_pdom_sidecar_atomic` (`pvault refresh-pdom`) upgrader.
-pub const PVDOM20_LEGACY_MAGIC: [u8; 8] = *b"PVDOM20\0";
+/// 8-byte magic identifier for the Normalized Locus Domain/Tier Sidecar (`"PVDOM22\0"`, `INV-PDOM-LOCUS-COALESCE-1`).
+pub const PVDOM_SIDECAR_MAGIC: [u8; 8] = *b"PVDOM22\0";
 
 /// Number of `1 B/seq` planar columns in `SoaBiophysView` (`16`).
 pub const BIOPHYS_SOA_COLUMN_COUNT: usize = BiophysicsColumnId::COUNT;
@@ -1207,16 +1203,14 @@ pub struct RawSoaBiophysHeader {
 const _: () = assert!(core::mem::size_of::<RawSoaBiophysHeader>() == 320);
 const _: () = assert!(core::mem::align_of::<RawSoaBiophysHeader>() == 64);
 
-/// Pfam Representative Proteome / Seed tier bitmask flags stored in `dom.pdom` (`INV-P2-PFAM-TIERS`).
+/// Pfam Seed / Full tier bitmask flags stored in `dom.pdom` (`PVDOM22`, `INV-P2-PFAM-TIERS`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PfamTier {
     /// Curated `Pfam-A.seed` representative alignment (`bit 0 = 0x01`).
     Seed = 1,
-    /// `Pfam-A.rp15` (15% co-membership threshold, `bit 1 = 0x02`).
-    Rp15 = 2,
-    /// `Pfam-A.rp35` (35% co-membership threshold, `bit 2 = 0x04`).
-    Rp35 = 4,
+    /// Full `Pfam-A.full` HMM alignment over Swiss-Prot + `UniProtKB` Reference Proteomes (`bit 1 = 0x02`).
+    Full = 2,
 }
 
 impl PfamTier {
@@ -1238,14 +1232,10 @@ impl PfamTier {
         let trimmed = s.trim();
         if trimmed.eq_ignore_ascii_case("seed") || trimmed.eq_ignore_ascii_case("pfam_a_seed") {
             Some(Self::Seed)
-        } else if trimmed.eq_ignore_ascii_case("rp15")
-            || trimmed.eq_ignore_ascii_case("pfam_a_rp15")
+        } else if trimmed.eq_ignore_ascii_case("full")
+            || trimmed.eq_ignore_ascii_case("pfam_a_full")
         {
-            Some(Self::Rp15)
-        } else if trimmed.eq_ignore_ascii_case("rp35")
-            || trimmed.eq_ignore_ascii_case("pfam_a_rp35")
-        {
-            Some(Self::Rp35)
+            Some(Self::Full)
         } else {
             None
         }
@@ -1256,19 +1246,21 @@ impl PfamTier {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Seed => "seed",
-            Self::Rp15 => "rp15",
-            Self::Rp35 => "rp35",
+            Self::Full => "full",
         }
     }
 }
+
+const _: () = assert!(core::mem::size_of::<PfamTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PfamTier>>() == 1);
 
 /// Flag bit in [`RawDomSidecarDirectory::flags`] indicating that 64-byte-aligned trailing
 /// normalized protein-to-locus-to-sequence CSR arrays are present (`INV-PDOM-LOCUS-COALESCE-1`).
 pub const PDOM_FLAG_PROTEIN_CSR: u32 = 1 << 0;
 
-/// Strongly-typed 0-based canonical domain locus ordinal inside `.pdom` (`PVDOM21`,
+/// Strongly-typed 0-based canonical domain locus ordinal inside `.pdom` (`PVDOM22`,
 /// `INV-PDOM-LOCUS-COALESCE-1`), decoupling deduplicated biological domain instances on a parent
-/// protein from `1..=3` multi-tier alignment rows (`Seed`, `Rp15`, `Rp35`).
+/// protein from `1..=2` multi-tier alignment rows (`Seed`, `Full`).
 #[repr(transparent)]
 #[derive(
     Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, bytemuck::Pod, bytemuck::Zeroable,
@@ -1313,13 +1305,13 @@ impl DomainLocusId {
 }
 
 /// 16-byte (`4` records per `64 B` cache line) precomputed canonical domain locus record inside
-/// `.pdom` (`PVDOM21`, `INV-PDOM-LOCUS-COALESCE-1`, `INV-INGEST-OVER-STARTUP`).
+/// `.pdom` (`PVDOM22`, `INV-PDOM-LOCUS-COALESCE-1`, `INV-INGEST-OVER-STARTUP`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawCanonicalDomainLocus {
     /// Pfam `FamilyId` (`0` when unmapped).
     pub family_id: u32,
-    /// Highest-priority representative `SeqId` (`Seed` > `Rp15` > `Rp35` > longest span > lowest `(s, e, seq_id)`).
+    /// Highest-priority representative `SeqId` (`Seed` > `Full` > longest span > lowest `(s, e, seq_id)`).
     pub rep_seq_id: u32,
     /// 1-based inclusive start on the parent canonical polypeptide (`0` iff un-ranged `[0, 0]`).
     pub canonical_start_1based: u16,
@@ -1344,7 +1336,7 @@ impl RawCanonicalDomainLocus {
     }
 }
 
-/// 128-byte (`2 CPU cache lines`) internal directory header inside `dom.pdom` (`PVDOM21`)
+/// 128-byte (`2 CPU cache lines`) internal directory header inside `dom.pdom` (`PVDOM22`)
 /// immediately following [`SidecarHeader`].
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1355,20 +1347,18 @@ pub struct RawDomSidecarDirectory {
     pub family_id_offset: u64,
     pub tier_mask_offset: u64,
     pub seed_bitmap_offset: u64,
-    pub rp15_bitmap_offset: u64,
-    pub rp35_bitmap_offset: u64,
+    pub full_bitmap_offset: u64,
     pub seed_bitmap_len: u32,
-    pub rp15_bitmap_len: u32,
-    pub rp35_bitmap_len: u32,
+    pub full_bitmap_len: u32,
     pub num_proteins: u32,
     pub num_loci: u32,
-    pub reserved_u32: u32,
     pub seq_to_protein_id_offset: u64,
     pub seq_to_locus_id_offset: u64,
     pub protein_locus_offsets_offset: u64,
     pub loci_offset: u64,
     pub locus_seq_offsets_offset: u64,
     pub locus_seq_ids_offset: u64,
+    pub reserved: [u64; 2],
 }
 
 const _: () = assert!(core::mem::size_of::<RawDomSidecarDirectory>() == 128);
@@ -1670,3 +1660,45 @@ pub enum ZoneMatch {
 }
 
 const _: () = assert!(core::mem::size_of::<Option<SectionKind>>() == 1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pfam_tier_two_tier_contract_and_retired_rp_rejection() {
+        assert_eq!(PfamTier::Seed.bit(), 0x01);
+        assert_eq!(PfamTier::Full.bit(), 0x02);
+        assert_eq!(PfamTier::Seed.as_str(), "seed");
+        assert_eq!(PfamTier::Full.as_str(), "full");
+        assert!(PfamTier::Seed.matches_mask(0x03));
+        assert!(PfamTier::Full.matches_mask(0x03));
+        assert!(!PfamTier::Full.matches_mask(0x01));
+
+        assert_eq!(
+            PfamTier::from_str_ignore_ascii_case("seed"),
+            Some(PfamTier::Seed)
+        );
+        assert_eq!(
+            PfamTier::from_str_ignore_ascii_case("PFAM_A_SEED"),
+            Some(PfamTier::Seed)
+        );
+        assert_eq!(
+            PfamTier::from_str_ignore_ascii_case("full"),
+            Some(PfamTier::Full)
+        );
+        assert_eq!(
+            PfamTier::from_str_ignore_ascii_case("pfam_a_full"),
+            Some(PfamTier::Full)
+        );
+        assert_eq!(PfamTier::from_str_ignore_ascii_case("rp15"), None);
+        assert_eq!(PfamTier::from_str_ignore_ascii_case("rp35"), None);
+        assert_eq!(PfamTier::from_str_ignore_ascii_case("pfam_a_rp15"), None);
+        assert_eq!(PfamTier::from_str_ignore_ascii_case("pfam_a_rp35"), None);
+        assert_eq!(PVDOM_SIDECAR_MAGIC, *b"PVDOM22\0");
+        assert_eq!(
+            SidecarKind::DomainTable.expected_magic(),
+            PVDOM_SIDECAR_MAGIC
+        );
+    }
+}

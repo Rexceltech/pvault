@@ -407,7 +407,7 @@ pub fn join_p3d_with_pfam_vaults_filtered(
                 continue;
             }
             let list = family_domains.entry(fam_stem.to_owned()).or_default();
-            // Deduplicate identical (p3d_chain_id, dom_start0, dom_len) across seed and rp35
+            // Deduplicate identical (p3d_chain_id, dom_start0, dom_len) across seed and full
             if !list.iter().any(|existing| {
                 existing.p3d_chain_id == dom.p3d_chain_id
                     && existing.dom_start0 == dom.dom_start0

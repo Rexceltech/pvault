@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn corrupted_provenance_block_fails_crc32c_validation() {
-        let prov = DatasetProvenance::from_preset(ProvenancePreset::PfamA, "37.0");
+        let prov = DatasetProvenance::from_preset(ProvenancePreset::PfamA, "39.0");
         let mut raw = RawProvenanceBlock::encode(&prov).unwrap();
         raw.string_arena[0] ^= 0xFF;
         assert!(ProvenanceView::parse_and_validate(&raw).is_err());
@@ -106,6 +106,10 @@ mod tests {
 
     #[test]
     fn infer_from_filename_recognizes_2025_and_2026_releases() {
+        assert_eq!(
+            ProvenancePreset::infer_from_filename("pfam_a.pvault"),
+            Some((ProvenancePreset::PfamA, "39.0"))
+        );
         assert_eq!(
             ProvenancePreset::infer_from_filename("uniref30_2601.pvault"),
             Some((ProvenancePreset::UniRef30, "2026_01"))

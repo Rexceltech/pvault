@@ -738,7 +738,7 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
     }
 
     /// Stitches all domain bricks sharing a `UniProt` accession stem or unified `.pdom` `ProteinId`,
-    /// pivoting via unmasked Section 4 seed lookup into `.pdom` `PVDOM21` CSR (`INV-PDOM-LOCUS-COALESCE-1`).
+    /// pivoting via unmasked Section 4 seed lookup into `.pdom` `PVDOM22` CSR (`INV-PDOM-LOCUS-COALESCE-1`).
     fn resolve_domain_architecture_masked(
         &self,
         uniprot_stem: &str,
@@ -1634,7 +1634,7 @@ pub enum PdomSeedLookupMode {
     FastPrefixOnly,
 }
 
-/// Resolves all active `.pdom` `PVDOM21` CSR loci sharing the protein containing `seed_seq_id`,
+/// Resolves all active `.pdom` `PVDOM22` CSR loci sharing the protein containing `seed_seq_id`,
 /// returning `None` when the vault has no protein CSR or `seed_seq_id` is unmapped.
 #[must_use]
 pub fn collect_pdom_csr_loci_for_seq_id<S: VaultStorage>(
@@ -1668,7 +1668,7 @@ pub fn collect_pdom_csr_loci_for_seq_id<S: VaultStorage>(
     Some(out)
 }
 
-/// Resolves all active `.pdom` `PVDOM21` CSR loci for a `UniProt` accession/stem probe (with optional
+/// Resolves all active `.pdom` `PVDOM22` CSR loci for a `UniProt` accession/stem probe (with optional
 /// alternate bridged stems), returning `None` when no `.pdom` protein CSR seed resolves.
 #[must_use]
 pub fn collect_pdom_csr_loci_for_stem<S: VaultStorage>(

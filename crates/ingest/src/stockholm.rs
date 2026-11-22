@@ -107,7 +107,7 @@ struct RawStockholmBlock {
     seq_order: Vec<String>,
     aln_len: usize,
     row_offsets: Vec<u32>,
-    col_arena: Vec<u16>,
+    col_arena: Vec<u32>,
     res_arena: Vec<Residue>,
 }
 
@@ -173,7 +173,7 @@ struct StockholmBlockBuilder {
     seq_order: Vec<String>,
     aln_len: usize,
     row_offsets: Vec<u32>,
-    col_arena: Vec<u16>,
+    col_arena: Vec<u32>,
     res_arena: Vec<Residue>,
     interleaved_rows: Option<HashMap<String, Vec<u8>>>,
 }
@@ -236,7 +236,7 @@ impl StockholmBlockBuilder {
             self.seq_order.push(name.to_string());
             for (col, &b) in row_bytes.iter().enumerate() {
                 if b != b'-' && b != b'.' {
-                    self.col_arena.push(u16::try_from(col)?);
+                    self.col_arena.push(u32::try_from(col)?);
                     self.res_arena
                         .push(Residue::from_ascii(b).unwrap_or(Residue::X));
                 }
@@ -270,7 +270,7 @@ impl StockholmBlockBuilder {
                 }
                 for (col, &b) in row.iter().enumerate() {
                     if b != b'-' && b != b'.' {
-                        self.col_arena.push(u16::try_from(col)?);
+                        self.col_arena.push(u32::try_from(col)?);
                         self.res_arena
                             .push(Residue::from_ascii(b).unwrap_or(Residue::X));
                     }
@@ -334,10 +334,7 @@ where
         if trimmed == "//" {
             if let Some(block) = cur.take_block()? {
                 let block_seqs = block.seq_order.len();
-                let block_bytes = ((block.col_arena.len() * 2)
-                    + block.res_arena.len()
-                    + (block.row_offsets.len() * 4)
-                    + (block.seq_order.len() * 32)) as u64;
+                let block_bytes = block_estimated_bytes(&block);
                 if !pending_blocks.is_empty()
                     && (pending_seqs + block_seqs > max_seqs
                         || trigger.should_flush_before_adding(
@@ -472,7 +469,7 @@ fn select_consensus_medoid_index(
     num_seqs: usize,
     aln_len: usize,
     row_offsets: &[u32],
-    col_arena: &[u16],
+    col_arena: &[u32],
     res_arena: &[Residue],
 ) -> usize {
     if num_seqs <= 2 || aln_len == 0 {
@@ -530,9 +527,9 @@ fn select_consensus_medoid_index(
 }
 
 fn encode_stockholm_member_delta(
-    c_cols: &[u16],
+    c_cols: &[u32],
     centroid: &[Residue],
-    m_cols: &[u16],
+    m_cols: &[u32],
     m_res: &[Residue],
     col_counts: &mut [[u32; Residue::COUNT]],
 ) -> anyhow::Result<EncodedMemberDelta> {
@@ -664,16 +661,14 @@ fn resolve_stockholm_termini(
     )
 }
 
-/// Infers [`PfamTier`] from a Stockholm filename (e.g. `Pfam-A.seed.gz`, `Pfam-A.rp15.gz`, `Pfam-A.rp35.gz`).
+/// Infers [`PfamTier`] from a Stockholm filename (e.g. `Pfam-A.seed.gz`, `Pfam-A.full.gz`).
 #[must_use]
 pub fn detect_pfam_tier_from_path(path: &Path) -> Option<PfamTier> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     if name.contains("seed") {
         Some(PfamTier::Seed)
-    } else if name.contains("rp15") {
-        Some(PfamTier::Rp15)
-    } else if name.contains("rp35") {
-        Some(PfamTier::Rp35)
+    } else if name.contains("full") {
+        Some(PfamTier::Full)
     } else {
         None
     }
@@ -754,7 +749,7 @@ fn block_family_key(b: &RawStockholmBlock) -> &str {
 
 #[inline]
 fn block_estimated_bytes(b: &RawStockholmBlock) -> u64 {
-    ((b.col_arena.len() * 2)
+    ((b.col_arena.len() * 4)
         + b.res_arena.len()
         + (b.row_offsets.len() * 4)
         + (b.seq_order.len() * 32)) as u64
@@ -765,7 +760,7 @@ fn map_centroid_columns_to_block(
     centroid_canon_key: &str,
     centroid_len: usize,
     block: &RawStockholmBlock,
-) -> Vec<u16> {
+) -> Vec<u32> {
     if centroid_len == 0 {
         return Vec::new();
     }
@@ -797,19 +792,27 @@ fn map_centroid_columns_to_block(
                 occ[c as usize] += 1;
             }
         }
-        let mut cols_by_occ: Vec<(u32, u16)> = (0..block.aln_len)
-            .filter_map(|c| u16::try_from(c).ok().map(|cu16| (occ[c], cu16)))
+        let mut cols_by_occ: Vec<(u32, u32)> = (0..block.aln_len)
+            .filter_map(|c| u32::try_from(c).ok().map(|cu32| (occ[c], cu32)))
             .collect();
         cols_by_occ.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         cols_by_occ.truncate(centroid_len);
-        let mut chosen: Vec<u16> = cols_by_occ.into_iter().map(|(_, c)| c).collect();
+        let mut chosen: Vec<u32> = cols_by_occ.into_iter().map(|(_, c)| c).collect();
         chosen.sort_unstable();
         chosen
     } else {
         (0..centroid_len)
-            .map(|c| u16::try_from(c).unwrap_or(u16::MAX))
+            .map(|c| u32::try_from(c).unwrap_or(u32::MAX))
             .collect()
     }
+}
+
+/// Controls whether a newly emitted member is indexed in `acc_to_idx` for cross-tier deduplication
+/// (`INV-PFAM39-RAM-BUDGET-2`: only `Seed` primary members need indexing when a `Full` block follows).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MemberDedupMode {
+    IndexForSecondaryMerge,
+    ProbeOnly,
 }
 
 struct MultiTierClusterState {
@@ -843,23 +846,30 @@ impl MultiTierClusterState {
     fn push_or_merge_aligned_member(
         &mut self,
         tier_bit: u8,
-        c_cols: &[u16],
+        c_cols: &[u32],
         raw_name: &str,
         gs: StockholmGsAnnotation,
-        m_cols_res: (&[u16], &[Residue]),
+        m_cols_res: (&[u32], &[Residue]),
+        dedup_mode: MemberDedupMode,
     ) -> anyhow::Result<()> {
-        if let Some(&existing_idx) = self.acc_to_idx.get(raw_name) {
+        if !self.acc_to_idx.is_empty()
+            && let Some(&existing_idx) = self.acc_to_idx.get(raw_name)
+        {
             self.member_tiers[existing_idx] |= tier_bit;
             return Ok(());
         }
         let (m_cols, m_res) = m_cols_res;
         let (acc, desc, tax) = gs.into_resolved_header(raw_name);
-        let canon_key = canonical_domain_instance_key(&acc);
-        if let Some(&existing_idx) = self
-            .acc_to_idx
-            .get(&acc)
-            .or_else(|| self.acc_to_idx.get(&canon_key))
-            .filter(|&&idx| usize::from(self.members[idx].seq_len) == m_res.len())
+        let canon_key = (!self.acc_to_idx.is_empty()
+            || dedup_mode == MemberDedupMode::IndexForSecondaryMerge)
+            .then(|| canonical_domain_instance_key(&acc));
+        if let Some(ref ck) = canon_key
+            && !self.acc_to_idx.is_empty()
+            && let Some(&existing_idx) = self
+                .acc_to_idx
+                .get(&acc)
+                .or_else(|| self.acc_to_idx.get(ck))
+                .filter(|&&idx| usize::from(self.members[idx].seq_len) == m_res.len())
         {
             self.member_tiers[existing_idx] |= tier_bit;
             return Ok(());
@@ -873,7 +883,11 @@ impl MultiTierClusterState {
         )?;
         let m_termini = resolve_stockholm_termini(&acc, &desc);
         let idx = self.members.len();
-        Self::register_member_keys(&mut self.acc_to_idx, raw_name, &acc, canon_key, idx);
+        if dedup_mode == MemberDedupMode::IndexForSecondaryMerge
+            && let Some(ck) = canon_key
+        {
+            Self::register_member_keys(&mut self.acc_to_idx, raw_name, &acc, ck, idx);
+        }
         self.members.push(
             IngestMember::aligned_member(
                 acc,
@@ -893,6 +907,7 @@ impl MultiTierClusterState {
     fn from_primary_block(
         primary_bit: u8,
         primary_block: RawStockholmBlock,
+        dedup_mode: MemberDedupMode,
     ) -> anyhow::Result<Self> {
         let RawStockholmBlock {
             family_ac,
@@ -915,7 +930,7 @@ impl MultiTierClusterState {
         );
         let c_start = row_offsets[medoid_idx] as usize;
         let c_end = row_offsets[medoid_idx + 1] as usize;
-        let c_cols: Vec<u16> = col_arena[c_start..c_end].to_vec();
+        let c_cols: Vec<u32> = col_arena[c_start..c_end].to_vec();
         let centroid: Vec<Residue> = res_arena[c_start..c_end].to_vec();
         let centroid_len = centroid.len();
 
@@ -926,7 +941,12 @@ impl MultiTierClusterState {
 
         let mut members = Vec::with_capacity(num_primary);
         let mut member_tiers = Vec::with_capacity(num_primary);
-        let mut acc_to_idx: HashMap<String, usize> = HashMap::with_capacity(num_primary * 3);
+        let mut acc_to_idx: HashMap<String, usize> =
+            if dedup_mode == MemberDedupMode::IndexForSecondaryMerge {
+                HashMap::with_capacity(num_primary * 3)
+            } else {
+                HashMap::new()
+            };
 
         let centroid_raw_name = std::mem::take(&mut seq_order[medoid_idx]);
         let (centroid_acc, c_desc, c_tax) = gs_descriptions
@@ -935,13 +955,15 @@ impl MultiTierClusterState {
             .into_resolved_header(&centroid_raw_name);
         let centroid_canon_key = canonical_domain_instance_key(&centroid_acc);
         let c_termini = resolve_stockholm_termini(&centroid_acc, &c_desc);
-        Self::register_member_keys(
-            &mut acc_to_idx,
-            &centroid_raw_name,
-            &centroid_acc,
-            centroid_canon_key.clone(),
-            0,
-        );
+        if dedup_mode == MemberDedupMode::IndexForSecondaryMerge {
+            Self::register_member_keys(
+                &mut acc_to_idx,
+                &centroid_raw_name,
+                &centroid_acc,
+                centroid_canon_key.clone(),
+                0,
+            );
+        }
         members.push(
             IngestMember::centroid(centroid_acc, c_desc, c_tax, u16::try_from(centroid_len)?)
                 .with_termini(c_termini),
@@ -971,6 +993,7 @@ impl MultiTierClusterState {
                 &raw_name,
                 gs,
                 (&col_arena[m_start..m_end], &res_arena[m_start..m_end]),
+                dedup_mode,
             )?;
         }
         Ok(state)
@@ -999,6 +1022,8 @@ impl MultiTierClusterState {
             self.centroid.len(),
             &sec_block,
         );
+        self.members.reserve(sec_block.seq_order.len());
+        self.member_tiers.reserve(sec_block.seq_order.len());
         for orig_idx in 0..sec_block.seq_order.len() {
             let raw_name = std::mem::take(&mut sec_block.seq_order[orig_idx]);
             let m_start = sec_block.row_offsets[orig_idx] as usize;
@@ -1016,6 +1041,7 @@ impl MultiTierClusterState {
                     &sec_block.col_arena[m_start..m_end],
                     &sec_block.res_arena[m_start..m_end],
                 ),
+                MemberDedupMode::ProbeOnly,
             )?;
         }
         Ok(())
@@ -1023,31 +1049,36 @@ impl MultiTierClusterState {
 }
 
 fn build_multi_tier_cluster(
-    tiers: [Option<RawStockholmBlock>; 3],
+    tiers: [Option<RawStockholmBlock>; 2],
 ) -> anyhow::Result<(IngestCluster, Vec<u8>)> {
-    const TIER_BITS: [u8; 3] = [
-        PfamTier::Seed as u8,
-        PfamTier::Rp15 as u8,
-        PfamTier::Rp35 as u8,
-    ];
-    let mut iter = tiers
-        .into_iter()
-        .enumerate()
-        .filter_map(|(idx, b)| b.map(|blk| (TIER_BITS[idx], blk)));
-    let (primary_bit, primary_block) = iter
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("Empty multi-tier Stockholm family"))?;
-
-    let mut state = MultiTierClusterState::from_primary_block(primary_bit, primary_block)?;
-    for (tier_bit, sec_block) in iter {
-        state.merge_secondary_block(tier_bit, sec_block)?;
-    }
+    let mut state = match tiers {
+        [Some(seed_block), Some(full_block)] => {
+            let mut st = MultiTierClusterState::from_primary_block(
+                PfamTier::Seed.bit(),
+                seed_block,
+                MemberDedupMode::IndexForSecondaryMerge,
+            )?;
+            st.merge_secondary_block(PfamTier::Full.bit(), full_block)?;
+            st
+        }
+        [Some(seed_block), None] => MultiTierClusterState::from_primary_block(
+            PfamTier::Seed.bit(),
+            seed_block,
+            MemberDedupMode::ProbeOnly,
+        )?,
+        [None, Some(full_block)] => MultiTierClusterState::from_primary_block(
+            PfamTier::Full.bit(),
+            full_block,
+            MemberDedupMode::ProbeOnly,
+        )?,
+        [None, None] => anyhow::bail!("Empty multi-tier Stockholm family"),
+    };
 
     let col_entropy_bins = compute_column_entropy_bins(state.centroid.len(), &state.col_counts);
     let fam_ac = if state.family_ac.is_empty() {
         state.family_id.clone()
     } else {
-        state.family_ac
+        std::mem::take(&mut state.family_ac)
     };
 
     Ok((
@@ -1063,7 +1094,7 @@ fn build_multi_tier_cluster(
 }
 
 fn flush_multi_tier_batch<F>(
-    batch: &mut Vec<[Option<RawStockholmBlock>; 3]>,
+    batch: &mut Vec<[Option<RawStockholmBlock>; 2]>,
     on_cluster: &mut F,
     cluster_count: &mut usize,
 ) -> anyhow::Result<()>
@@ -1085,16 +1116,9 @@ where
     Ok(())
 }
 
-/// Streams and merges up to three Pfam Stockholm tier files (`Seed`, `Rp15`, `Rp35`) per `PFxxxxx`
-/// family using the Seed-First Canonical Centroid Rule (`INV-P2-PFAM-TIERS`), invoking
-/// `on_cluster(cluster, member_tiers)` in parallel Rayon batches.
-///
-/// Order-independent out-of-core join:
-/// - `Seed` (`30,134` families) and `Rp15` (`21,117` families) are spooled into anonymous `O_TMPFILE`
-///   spools with compact in-memory `PFxxxxx -> (offset, byte_len)` indexes (`< 2 MiB` RAM) in parallel
-///   across background threads while `Rp35` (`20,226` families) streams.
-/// - Every `PFxxxxx` block in `Rp35` immediately extracts its matching `Seed` and `Rp15` blocks via
-///   positional `read_exact_at`, followed by draining any remaining families present only in `Rp15` or `Seed`.
+/// Order-independent out-of-core spool for the small `Pfam-A.seed` tier (`~224 MiB` compressed),
+/// indexed in RAM by `PFxxxxx -> (offset, byte_len)` (`< 4 MiB` for `53,275` families) while
+/// `Pfam-A.full.gz` (`38 GiB`) streams one family block at a time (`INV-PFAM39-RAM-BUDGET-2`).
 struct SpoolIndexedStockholmTier {
     file: std::fs::File,
     index: HashMap<String, (u64, u32)>,
@@ -1102,13 +1126,16 @@ struct SpoolIndexedStockholmTier {
 }
 
 impl SpoolIndexedStockholmTier {
-    fn from_reader<R: BufRead>(reader: R) -> anyhow::Result<Self> {
+    fn from_reader_in<R: BufRead>(reader: R, spool_dir: Option<&Path>) -> anyhow::Result<Self> {
         use std::io::{BufWriter, Write};
-        let raw_file = tempfile::tempfile()?;
+        let raw_file = match spool_dir {
+            Some(dir) => tempfile::tempfile_in(dir)?,
+            None => tempfile::tempfile()?,
+        };
         let mut writer = BufWriter::with_capacity(512 * 1024, raw_file);
         let mut offset = 0u64;
-        let mut index = HashMap::with_capacity(32_768);
-        let mut order = Vec::with_capacity(32_768);
+        let mut index = HashMap::with_capacity(65_536);
+        let mut order = Vec::with_capacity(65_536);
         let mut stream = StockholmBlockStream::new(reader);
         let mut scratch = Vec::with_capacity(64 * 1024);
 
@@ -1184,7 +1211,7 @@ fn serialize_raw_block(block: &RawStockholmBlock, out: &mut Vec<u8>) -> anyhow::
     }
     put_u32(out, u32::try_from(block.col_arena.len())?);
     for &col in &block.col_arena {
-        out.extend_from_slice(&col.to_le_bytes());
+        put_u32(out, col);
     }
     for &res in &block.res_arena {
         out.push(res as u8);
@@ -1249,14 +1276,7 @@ fn deserialize_raw_block(bytes: &[u8]) -> anyhow::Result<RawStockholmBlock> {
     let arena_len = take_u32(&mut pos)? as usize;
     let mut col_arena = Vec::with_capacity(arena_len);
     for _ in 0..arena_len {
-        let end = pos
-            .checked_add(2)
-            .ok_or_else(|| anyhow::anyhow!("Truncated spooled Stockholm col_arena"))?;
-        let slice = bytes
-            .get(pos..end)
-            .ok_or_else(|| anyhow::anyhow!("Truncated spooled Stockholm col_arena"))?;
-        pos = end;
-        col_arena.push(u16::from_le_bytes([slice[0], slice[1]]));
+        col_arena.push(take_u32(&mut pos)?);
     }
     let res_end = pos
         .checked_add(arena_len)
@@ -1284,7 +1304,7 @@ fn deserialize_raw_block(bytes: &[u8]) -> anyhow::Result<RawStockholmBlock> {
 struct MultiTierBatchAccumulator {
     trigger: pvault_core::types::resource::DualBatchTrigger,
     max_seqs: usize,
-    ready_batch: Vec<[Option<RawStockholmBlock>; 3]>,
+    ready_batch: Vec<[Option<RawStockholmBlock>; 2]>,
     ready_seqs: usize,
     ready_bytes: u64,
     cluster_count: usize,
@@ -1313,7 +1333,7 @@ impl MultiTierBatchAccumulator {
 
     fn push_group<F>(
         &mut self,
-        group: [Option<RawStockholmBlock>; 3],
+        group: [Option<RawStockholmBlock>; 2],
         on_cluster: &mut F,
     ) -> anyhow::Result<()>
     where
@@ -1357,77 +1377,64 @@ impl MultiTierBatchAccumulator {
     }
 }
 
-pub fn parse_pfam_multi_tier_stockholm<R1, R2, R3, F>(
+/// Streams and merges Pfam 39.0 `Seed` + optional `Full` Stockholm archives per `PFxxxxx` family
+/// using the Seed-First Canonical Centroid Rule (`INV-P2-PFAM-TIERS`, `INV-PFAM39-RAM-BUDGET-2`),
+/// spooling `Seed` into `spool_dir` (when provided) to avoid `/tmp` `tmpfs` RAM usage while
+/// streaming `Full` block-by-block.
+pub fn parse_pfam_multi_tier_stockholm_with_spool_dir<R1, R2, F>(
     seed_reader: R1,
-    rp15_reader: Option<R2>,
-    rp35_reader: Option<R3>,
+    full_reader: Option<R2>,
+    spool_dir: Option<&Path>,
     mut on_cluster: F,
 ) -> anyhow::Result<usize>
 where
-    R1: BufRead + Send,
-    R2: BufRead + Send,
-    R3: BufRead,
+    R1: BufRead,
+    R2: BufRead,
     F: FnMut(IngestCluster, Vec<u8>) -> anyhow::Result<()>,
 {
     let mut batcher = MultiTierBatchAccumulator::new();
 
-    if rp15_reader.is_none() && rp35_reader.is_none() {
-        let mut s0 = StockholmBlockStream::new(seed_reader);
-        while let Some(b0) = s0.next_block()? {
-            batcher.push_group([Some(b0), None, None], &mut on_cluster)?;
+    let Some(r_full) = full_reader else {
+        let mut s_seed = StockholmBlockStream::new(seed_reader);
+        while let Some(b_seed) = s_seed.next_block()? {
+            batcher.push_group([Some(b_seed), None], &mut on_cluster)?;
         }
         return batcher.finish(&mut on_cluster);
-    }
+    };
 
-    let (mut seed_spool, mut rp15_spool) = std::thread::scope(|s| -> anyhow::Result<_> {
-        let h_seed = s.spawn(|| SpoolIndexedStockholmTier::from_reader(seed_reader));
-        let h_rp15 = rp15_reader.map(|r1| s.spawn(|| SpoolIndexedStockholmTier::from_reader(r1)));
-        let seed_res = h_seed
-            .join()
-            .map_err(|_| anyhow::anyhow!("Seed Stockholm spool thread panicked"))??;
-        let rp15_res = match h_rp15 {
-            Some(h) => Some(
-                h.join()
-                    .map_err(|_| anyhow::anyhow!("RP15 Stockholm spool thread panicked"))??,
-            ),
-            None => None,
-        };
-        Ok((seed_res, rp15_res))
-    })?;
-
+    let mut seed_spool = SpoolIndexedStockholmTier::from_reader_in(seed_reader, spool_dir)?;
     let mut scratch = Vec::with_capacity(64 * 1024);
 
-    if let Some(r2) = rp35_reader {
-        let mut s2 = StockholmBlockStream::new(r2);
-        while let Some(b2) = s2.next_block()? {
-            let key = block_family_key(&b2);
-            let b0 = seed_spool.take_block(key, &mut scratch)?;
-            let b1 = match &mut rp15_spool {
-                Some(sp1) => sp1.take_block(key, &mut scratch)?,
-                None => None,
-            };
-            batcher.push_group([b0, b1, Some(b2)], &mut on_cluster)?;
-        }
-    }
-
-    if let Some(mut sp1) = rp15_spool {
-        let keys = std::mem::take(&mut sp1.order);
-        for key in keys {
-            if let Some(b1) = sp1.take_block(&key, &mut scratch)? {
-                let b0 = seed_spool.take_block(&key, &mut scratch)?;
-                batcher.push_group([b0, Some(b1), None], &mut on_cluster)?;
-            }
-        }
+    let mut s_full = StockholmBlockStream::new(r_full);
+    while let Some(b_full) = s_full.next_block()? {
+        let key = block_family_key(&b_full);
+        let b_seed = seed_spool.take_block(key, &mut scratch)?;
+        batcher.push_group([b_seed, Some(b_full)], &mut on_cluster)?;
     }
 
     let seed_keys = std::mem::take(&mut seed_spool.order);
     for key in seed_keys {
-        if let Some(b0) = seed_spool.take_block(&key, &mut scratch)? {
-            batcher.push_group([Some(b0), None, None], &mut on_cluster)?;
+        if let Some(b_seed) = seed_spool.take_block(&key, &mut scratch)? {
+            batcher.push_group([Some(b_seed), None], &mut on_cluster)?;
         }
     }
 
     batcher.finish(&mut on_cluster)
+}
+
+/// Convenience wrapper around [`parse_pfam_multi_tier_stockholm_with_spool_dir`] using the default
+/// temporary spool directory.
+pub fn parse_pfam_multi_tier_stockholm<R1, R2, F>(
+    seed_reader: R1,
+    full_reader: Option<R2>,
+    on_cluster: F,
+) -> anyhow::Result<usize>
+where
+    R1: BufRead,
+    R2: BufRead,
+    F: FnMut(IngestCluster, Vec<u8>) -> anyhow::Result<()>,
+{
+    parse_pfam_multi_tier_stockholm_with_spool_dir(seed_reader, full_reader, None, on_cluster)
 }
 
 #[cfg(test)]
@@ -1436,7 +1443,28 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn test_multi_tier_spooled_stockholm_preserves_mnemonic_tax_ids() -> anyhow::Result<()> {
+    fn test_detect_pfam_tier_from_path_seed_full_and_rejects_retired_rp() {
+        assert_eq!(
+            detect_pfam_tier_from_path(Path::new("/data/Pfam-A.seed.gz")),
+            Some(PfamTier::Seed)
+        );
+        assert_eq!(
+            detect_pfam_tier_from_path(Path::new("/data/Pfam-A.full.gz")),
+            Some(PfamTier::Full)
+        );
+        assert_eq!(
+            detect_pfam_tier_from_path(Path::new("/data/Pfam-A.rp15.gz")),
+            None
+        );
+        assert_eq!(
+            detect_pfam_tier_from_path(Path::new("/data/Pfam-A.rp35.gz")),
+            None
+        );
+    }
+
+    #[test]
+    fn test_multi_tier_spooled_stockholm_preserves_mnemonic_tax_ids_and_dedups_seed_full()
+    -> anyhow::Result<()> {
         let seed_sto = "\
 # STOCKHOLM 1.0
 #=GF ID 7tm_1
@@ -1446,8 +1474,18 @@ mod tests {
 OPRD_MOUSE/66-318 ACDEFGHIKLMNPQRSTVWY
 OPRM_HUMAN/70-322 ACDEFGHIKLMNPQRSTVWY
 //
+# STOCKHOLM 1.0
+#=GF ID SeedOnlyFam
+#=GF AC PF09999.1
+P99999_HUMAN/1-20 ACDEFGHIKLMNPQRSTVWY
+//
 ";
-        let rp15_sto = "\
+        let full_sto = "\
+# STOCKHOLM 1.0
+#=GF ID FullOnlyFam
+#=GF AC PF08888.1
+Q88888/1-20 ACDEFGHIKLMNPQRSTVWY
+//
 # STOCKHOLM 1.0
 #=GF ID 7tm_1
 #=GF AC PF00001.24
@@ -1455,37 +1493,59 @@ OPRM_HUMAN/70-322 ACDEFGHIKLMNPQRSTVWY
 #=GS Q9BXC0_HUMAN/42-298 DE Q9BXC0.1
 OPRD_MOUSE/66-318 ACDEFGHIKLMNPQRSTVWY
 Q9BXC0_HUMAN/42-298 ACDEFGHIKLMNPQRSTVWY
-//
-";
-        let rp35_sto = "\
-# STOCKHOLM 1.0
-#=GF ID 7tm_1
-#=GF AC PF00001.24
 A0A3P6HNI8.1/186-212 ACDEFGHIKLMNPQRSTVWY
 //
 ";
         let mut clusters = Vec::new();
         let count = parse_pfam_multi_tier_stockholm(
             Cursor::new(seed_sto.as_bytes()),
-            Some(Cursor::new(rp15_sto.as_bytes())),
-            Some(Cursor::new(rp35_sto.as_bytes())),
+            Some(Cursor::new(full_sto.as_bytes())),
             |cluster, tiers| {
                 clusters.push((cluster, tiers));
                 Ok(())
             },
         )?;
-        assert_eq!(count, 1);
-        assert_eq!(clusters.len(), 1);
-        let (cluster, _tiers) = &clusters[0];
-        let by_acc: HashMap<&str, Option<TaxId>> = cluster
+        assert_eq!(count, 3);
+        let fam1 = clusters
+            .iter()
+            .find(|(c, _)| c.family_accession == "PF00001")
+            .expect("PF00001");
+        let by_acc: HashMap<&str, (Option<TaxId>, u8)> = fam1
+            .0
             .members
             .iter()
-            .map(|m| (m.accession.as_str(), m.tax_id))
+            .zip(&fam1.1)
+            .map(|(m, &t)| (m.accession.as_str(), (m.tax_id, t)))
             .collect();
-        assert_eq!(by_acc.get("OPRD_MOUSE/66-318"), Some(&TaxId::new(10090)));
-        assert_eq!(by_acc.get("OPRM_HUMAN/70-322"), Some(&TaxId::new(9606)));
-        assert_eq!(by_acc.get("Q9BXC0_HUMAN/42-298"), Some(&TaxId::new(9606)));
-        assert_eq!(by_acc.get("A0A3P6HNI8.1/186-212"), Some(&None));
+        assert_eq!(
+            by_acc.get("OPRD_MOUSE/66-318"),
+            Some(&(
+                TaxId::new(10090),
+                PfamTier::Seed.bit() | PfamTier::Full.bit()
+            ))
+        );
+        assert_eq!(
+            by_acc.get("OPRM_HUMAN/70-322"),
+            Some(&(TaxId::new(9606), PfamTier::Seed.bit()))
+        );
+        assert_eq!(
+            by_acc.get("Q9BXC0_HUMAN/42-298"),
+            Some(&(TaxId::new(9606), PfamTier::Full.bit()))
+        );
+        assert_eq!(
+            by_acc.get("A0A3P6HNI8.1/186-212"),
+            Some(&(None, PfamTier::Full.bit()))
+        );
+        let full_only = clusters
+            .iter()
+            .find(|(c, _)| c.family_accession == "PF08888")
+            .expect("PF08888");
+        assert_eq!(full_only.1, vec![PfamTier::Full.bit()]);
+        let seed_only = clusters
+            .iter()
+            .find(|(c, _)| c.family_accession == "PF09999")
+            .expect("PF09999");
+        assert_eq!(seed_only.1, vec![PfamTier::Seed.bit()]);
         Ok(())
     }
 
@@ -1502,7 +1562,7 @@ EGFR_HUMAN/57-76       ACDEFGHIKLMNPQRSTVWY
 A0A023GPK8_9BACT/12-31 ACDEFGHIKLMNPQRSTVWY
 //
 ";
-        let rp15_sto = "\
+        let full_sto = "\
 # STOCKHOLM 1.0
 #=GF ID Recep_L_domain
 #=GF AC PF01030.25
@@ -1513,8 +1573,7 @@ A0A023GPK8.1/12-32 ACDEFGHIKLMNPQRSTVWY
         let mut clusters = Vec::new();
         parse_pfam_multi_tier_stockholm(
             Cursor::new(seed_sto.as_bytes()),
-            Some(Cursor::new(rp15_sto.as_bytes())),
-            None::<Cursor<&[u8]>>,
+            Some(Cursor::new(full_sto.as_bytes())),
             |cluster, tiers| {
                 clusters.push((cluster, tiers));
                 Ok(())
@@ -1522,10 +1581,10 @@ A0A023GPK8.1/12-32 ACDEFGHIKLMNPQRSTVWY
         )?;
         assert_eq!(clusters.len(), 1);
         let (cluster, tiers) = &clusters[0];
-        // EGFR_HUMAN/57-76 (Seed) + P00533.4/57-76 (Rp15) share identical canonical key `P00533/57-76` -> merged!
-        // A0A023GPK8_9BACT/12-31 (Seed) vs A0A023GPK8.1/12-32 (Rp15) differ in 1-aa end -> 2 rows sharing stem `A0A023GPK8`!
+        // EGFR_HUMAN/57-76 (Seed) + P00533.4/57-76 (Full) share identical canonical key `P00533/57-76` -> merged!
+        // A0A023GPK8_9BACT/12-31 (Seed) vs A0A023GPK8.1/12-32 (Full) differ in 1-aa end -> 2 rows sharing stem `A0A023GPK8`!
         assert_eq!(cluster.members.len(), 3);
-        assert_eq!(tiers[0], (PfamTier::Seed as u8) | (PfamTier::Rp15 as u8));
+        assert_eq!(tiers[0], PfamTier::Seed.bit() | PfamTier::Full.bit());
         assert!(
             cluster.members[0]
                 .accession
@@ -1538,6 +1597,39 @@ A0A023GPK8.1/12-32 ACDEFGHIKLMNPQRSTVWY
         assert_eq!(
             pvault_storage::pdom::extract_uniprot_protein_stem(&cluster.members[1].accession),
             pvault_storage::pdom::extract_uniprot_protein_stem(&cluster.members[2].accession),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_stockholm_wide_alignment_exceeding_u16_max_columns() -> anyhow::Result<()> {
+        let pad_left = ".".repeat(66_000);
+        let pad_right = ".".repeat(4_000);
+        let row_a = format!("{pad_left}ACDEFGHIKL{pad_right}");
+        let row_b = format!("{pad_left}ACDEFGHIKM{pad_right}");
+        let seed_sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID WideFam\n#=GF AC PF77777.1\nP10001/1-10 {row_a}\n//\n"
+        );
+        let full_sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID WideFam\n#=GF AC PF77777.1\nP10001/1-10 {row_a}\nP10002/1-10 {row_b}\n//\n"
+        );
+        let mut clusters = Vec::new();
+        let n = parse_pfam_multi_tier_stockholm(
+            Cursor::new(seed_sto.as_bytes()),
+            Some(Cursor::new(full_sto.as_bytes())),
+            |c, t| {
+                clusters.push((c, t));
+                Ok(())
+            },
+        )?;
+        assert_eq!(n, 1);
+        assert_eq!(clusters[0].0.members.len(), 2);
+        assert_eq!(
+            clusters[0].1,
+            vec![
+                PfamTier::Seed.bit() | PfamTier::Full.bit(),
+                PfamTier::Full.bit()
+            ]
         );
         Ok(())
     }

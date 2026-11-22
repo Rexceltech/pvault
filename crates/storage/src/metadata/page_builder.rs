@@ -1164,7 +1164,7 @@ impl HeaderPageSpooler {
         }
 
         // Phase 2 (`INV-P2-PROSE-DESC`): When zero non-empty prose descriptions exist in the vault
-        // (e.g., `pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`, `pfam_a`), elide `page_offsets` entirely (`0` pages, `0 B`)!
+        // (e.g., `pfam_a_seed`, `pfam_a_full`, `pfam_a`), elide `page_offsets` entirely (`0` pages, `0 B`)!
         if !self.has_non_empty_pages {
             self.page_offsets_spool = None;
             self.page_arena_spool = None;

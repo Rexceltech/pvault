@@ -351,7 +351,7 @@ pub(crate) struct ProvenanceCliOpts {
     /// Upstream dataset preset (`pfam-a`, `uniref30`, `uniprot-swissprot`, `colabfold-envdb`, `wwpdb`, `afdb-v4`, `afdb-v6`, or `custom`)
     #[arg(long)]
     pub(crate) source_preset: Option<String>,
-    /// Upstream dataset release version (e.g. `37.0`, `2023_02`, `2021_08`, `v6`)
+    /// Upstream dataset release version (e.g. `39.0`, `2023_02`, `2021_08`, `v6`)
     #[arg(long)]
     pub(crate) release: Option<String>,
     /// Upstream dataset source URL override
@@ -969,7 +969,7 @@ impl RefreshPdomArgs {
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
     Ingest(IngestArgs),
-    /// Atomically upgrade or rebuild a companion `<vault>.pdom` (`PVDOM21`) normalized domain-locus CSR sidecar without re-ingesting `.pvault`/`.pvpack`
+    /// Atomically upgrade or rebuild a companion `<vault>.pdom` (`PVDOM22`) normalized domain-locus CSR sidecar without re-ingesting `.pvault`/`.pvpack`
     #[command(name = "refresh-pdom", visible_alias = "refresh_pdom")]
     RefreshPdom(RefreshPdomArgs),
     /// Ingest NCBI Taxonomy (`nodes.dmp` + `names.dmp` or `MMseqs2` binary `*_taxonomy`) into a zero-copy `tax.pvtax` side-table

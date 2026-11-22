@@ -215,8 +215,7 @@ pub(super) struct CommitSinkState {
     pub(super) centroid_spool_threshold_bytes: usize,
     pub(super) assembled: AssembledClusterSections,
     pub(super) family_map: HashMap<u64, FamilyId, crate::metadata::accession::SpeciesBuildHasher>,
-    pub(super) protein_stem_map:
-        HashMap<Box<[u8]>, u32, crate::metadata::accession::SpeciesBuildHasher>,
+    pub(super) protein_stem_map: crate::pdom::CompactStemInterner,
     pub(super) current_seq_id: u32,
     pub(super) singleton_spool: SingletonSpool,
     pub(super) singleton_syncmer_dedup: SingletonSyncmerDedup,
@@ -224,17 +223,13 @@ pub(super) struct CommitSinkState {
 
 impl CommitSinkState {
     #[inline]
-    fn resolve_protein_id(&mut self, acc: &str) -> u32 {
+    fn resolve_protein_id(&mut self, acc: &str) -> anyhow::Result<u32> {
         let ref_table = crate::metadata::global_uniprot_reference();
         let stem =
             crate::pdom::resolve_canonical_protein_stem(acc, ref_table.as_deref()).as_bytes();
-        if let Some(&pid) = self.protein_stem_map.get(stem) {
-            return pid;
-        }
-        let pid = self.assembled.num_proteins;
-        self.assembled.num_proteins = self.assembled.num_proteins.saturating_add(1);
-        self.protein_stem_map.insert(stem.into(), pid);
-        pid
+        let pid = self.protein_stem_map.intern(stem)?;
+        self.assembled.num_proteins = u32::try_from(self.protein_stem_map.len())?;
+        Ok(pid)
     }
 
     fn resolve_family_id_by_parts(
@@ -371,7 +366,7 @@ impl CommitSinkState {
             if (tier_mask & 0x01) != 0 {
                 pre.reviewed = true;
             }
-            let pid = self.resolve_protein_id(acc);
+            let pid = self.resolve_protein_id(acc)?;
             self.assembled.tier_masks.push(tier_mask);
             self.assembled
                 .domain_bounds
@@ -472,7 +467,7 @@ impl CommitSinkState {
                 if (t_mask & 0x01) != 0 {
                     pre.reviewed = true;
                 }
-                let pid = self.resolve_protein_id(acc);
+                let pid = self.resolve_protein_id(acc)?;
                 self.assembled.tier_masks.push(t_mask);
                 self.assembled
                     .domain_bounds
@@ -635,7 +630,7 @@ impl CommitSinkState {
             if (rec.tier_mask & 0x01) != 0 {
                 rec.pre.reviewed = true;
             }
-            let pid = self.resolve_protein_id(&rec.acc);
+            let pid = self.resolve_protein_id(&rec.acc)?;
             self.assembled.tier_masks.push(rec.tier_mask);
             self.assembled.domain_bounds.push(extract_domain_bounds(
                 &rec.acc,

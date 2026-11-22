@@ -68,16 +68,13 @@ fn resolve_ingest_paths(args: &IngestArgs) -> anyhow::Result<(Vec<PathBuf>, Path
             }
             ProvenancePreset::PfamA => {
                 let mut pfam_files = Vec::new();
-                for name in ["Pfam-A.seed.gz", "Pfam-A.rp15.gz", "Pfam-A.rp35.gz"] {
+                for name in ["Pfam-A.seed.gz", "Pfam-A.full.gz"] {
                     let p = data_dir.join(name);
                     if p.exists() {
                         pfam_files.push(p);
                     }
                 }
-                let full_p = data_dir.join("Pfam-A.full.gz");
-                if pfam_files.is_empty() && full_p.exists() {
-                    pfam_files.push(full_p);
-                } else if pfam_files.is_empty() {
+                if pfam_files.is_empty() {
                     pfam_files.push(data_dir.join("Pfam-A.seed.gz"));
                 }
                 pfam_files
@@ -199,6 +196,7 @@ pub(crate) fn cmd_ingest(
     let entity_kind = if matches!(
         preflight.source,
         pvault_ingest::IngestSource::StockholmFile { .. }
+            | pvault_ingest::IngestSource::PfamMultiTier { .. }
     ) {
         pvault_core::types::VaultEntityKind::DomainSlice
     } else {
@@ -329,7 +327,7 @@ pub(crate) fn cmd_refresh_pdom(args: &RefreshPdomArgs) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
         println!(
-            "Upgraded companion .pdom sidecar (PVDOM21) for {} -> {} ({:.2} MiB)\n  Sequences: {} | Canonical Proteins: {} | Domain Loci: {}\n  Total Time: {:.2?} (Peak RSS: {:.1} MiB)",
+            "Upgraded companion .pdom sidecar (PVDOM22) for {} -> {} ({:.2} MiB)\n  Sequences: {} | Canonical Proteins: {} | Domain Loci: {}\n  Total Time: {:.2?} (Peak RSS: {:.1} MiB)",
             vault_path.display(),
             stats.output_path.display(),
             (stats.bytes_written as f64) / (1024.0 * 1024.0),

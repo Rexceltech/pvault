@@ -46,7 +46,8 @@ pub use tar::{parse_a3m_tar_stream, parse_mmseqs_ffindex};
 
 use crate::stockholm::{
     IngestCluster, IngestMember, detect_pfam_tier_from_path, extract_tax_id,
-    extract_uniprot_mnemonic_tax_id, parse_pfam_multi_tier_stockholm, parse_stockholm_stream,
+    extract_uniprot_mnemonic_tax_id, parse_pfam_multi_tier_stockholm,
+    parse_pfam_multi_tier_stockholm_with_spool_dir, parse_stockholm_stream,
 };
 use flate2::read::MultiGzDecoder;
 use pvault_core::blosum::decode_sub_rank;
@@ -115,18 +116,17 @@ pub enum IngestSource<'a> {
     },
     /// Streaming single-pass `ColabFold` / `MMseqs2` flat TSV file (`*_db.tsv` or `.tsv.gz`).
     ColabFoldTsv { path: &'a Path },
-    /// Unified multi-tier Pfam (`Pfam-A.seed.gz` + optional `Pfam-A.rp15.gz` + optional `Pfam-A.rp35.gz`).
+    /// Unified 2-tier Pfam (`Pfam-A.seed.gz` + optional `Pfam-A.full.gz`).
     PfamMultiTier {
         seed_path: PathBuf,
-        rp15_path: Option<PathBuf>,
-        rp35_path: Option<PathBuf>,
+        full_path: Option<PathBuf>,
     },
 }
 
 impl<'a> IngestSource<'a> {
-    /// Resolves and validates one or more ingestion input paths (`--input A,B,C`), mapping
-    /// multiple Pfam Stockholm tier files (`Pfam-A.seed.gz`, `Pfam-A.rp15.gz`, `Pfam-A.rp35.gz`)
-    /// into [`IngestSource::PfamMultiTier`].
+    /// Resolves and validates one or more ingestion input paths (`--input A,B`), mapping
+    /// Pfam 39.0 Stockholm tier files (`Pfam-A.seed.gz`, `Pfam-A.full.gz`) into
+    /// [`IngestSource::PfamMultiTier`].
     pub fn resolve_multi(
         inputs: &'a [PathBuf],
         format: IngestFormat,
@@ -142,27 +142,34 @@ impl<'a> IngestSource<'a> {
                         "Multi-file Pfam tier ingestion does not accept --clusters-tsv or --ffindex"
                     );
                 }
+                if many.len() > 2 {
+                    anyhow::bail!(
+                        "Multi-tier Pfam ingestion accepts at most 2 inputs (Pfam-A.seed.gz and Pfam-A.full.gz; legacy rp15/rp35 tiers were retired in Pfam 39.0), got {}",
+                        many.len()
+                    );
+                }
                 let mut seed_path: Option<PathBuf> = None;
-                let mut rp15_path: Option<PathBuf> = None;
-                let mut rp35_path: Option<PathBuf> = None;
+                let mut full_path: Option<PathBuf> = None;
                 for p in many {
                     let name = p
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
+                    if name.contains("rp15") || name.contains("rp35") {
+                        anyhow::bail!(
+                            "Legacy Pfam tier '{}' is retired in Pfam 39.0; supply Pfam-A.seed.gz and/or Pfam-A.full.gz",
+                            p.display()
+                        );
+                    }
                     if name.contains("seed") {
                         seed_path = Some(p.clone());
-                    } else if name.contains("rp15") {
-                        rp15_path = Some(p.clone());
-                    } else if name.contains("rp35") {
-                        rp35_path = Some(p.clone());
+                    } else if name.contains("full") {
+                        full_path = Some(p.clone());
                     } else if seed_path.is_none() {
                         seed_path = Some(p.clone());
-                    } else if rp15_path.is_none() {
-                        rp15_path = Some(p.clone());
-                    } else if rp35_path.is_none() {
-                        rp35_path = Some(p.clone());
+                    } else if full_path.is_none() {
+                        full_path = Some(p.clone());
                     }
                 }
                 let seed_path = seed_path.ok_or_else(|| {
@@ -170,8 +177,7 @@ impl<'a> IngestSource<'a> {
                 })?;
                 Ok(Self::PfamMultiTier {
                     seed_path,
-                    rp15_path,
-                    rp35_path,
+                    full_path,
                 })
             }
         }
@@ -273,18 +279,13 @@ impl<'a> IngestSource<'a> {
                         input.display()
                     )
                 })?;
-            let rp15_path = ["Pfam-A.rp15.gz", "Pfam-A.rp15"]
-                .into_iter()
-                .map(|n| input.join(n))
-                .find(|p| p.is_file());
-            let rp35_path = ["Pfam-A.rp35.gz", "Pfam-A.rp35"]
+            let full_path = ["Pfam-A.full.gz", "Pfam-A.full"]
                 .into_iter()
                 .map(|n| input.join(n))
                 .find(|p| p.is_file());
             return Ok(Self::PfamMultiTier {
                 seed_path,
-                rp15_path,
-                rp35_path,
+                full_path,
             });
         }
 
@@ -319,14 +320,6 @@ impl<'a> IngestSource<'a> {
             || name_lower.ends_with(".stockholm.gz")
             || has_ext_ci(input, "seed")
             || name_lower.ends_with(".seed.gz")
-            || has_ext_ci(input, "rp15")
-            || name_lower.ends_with(".rp15.gz")
-            || has_ext_ci(input, "rp35")
-            || name_lower.ends_with(".rp35.gz")
-            || has_ext_ci(input, "rp55")
-            || name_lower.ends_with(".rp55.gz")
-            || has_ext_ci(input, "rp75")
-            || name_lower.ends_with(".rp75.gz")
             || has_ext_ci(input, "full")
             || name_lower.ends_with(".full.gz")
         {
@@ -363,14 +356,10 @@ impl<'a> IngestSource<'a> {
                 .map_or_else(|| vec![(*path).to_path_buf()], |q| q.component_paths()),
             Self::PfamMultiTier {
                 seed_path,
-                rp15_path,
-                rp35_path,
+                full_path,
             } => {
                 let mut files = vec![seed_path.clone()];
-                if let Some(p) = rp15_path {
-                    files.push(p.clone());
-                }
-                if let Some(p) = rp35_path {
+                if let Some(p) = full_path {
                     files.push(p.clone());
                 }
                 files
@@ -547,17 +536,16 @@ pub fn ingest_from_source_into_writer(
         }
         IngestSource::PfamMultiTier {
             seed_path,
-            rp15_path,
-            rp35_path,
+            full_path,
         } => {
             writer.set_entity_kind(pvault_core::types::VaultEntityKind::DomainSlice);
             let seed_reader = open_buffered_stream(seed_path)?;
-            let rp15_reader = rp15_path.as_deref().map(open_buffered_stream).transpose()?;
-            let rp35_reader = rp35_path.as_deref().map(open_buffered_stream).transpose()?;
-            parse_pfam_multi_tier_stockholm(
+            let full_reader = full_path.as_deref().map(open_buffered_stream).transpose()?;
+            let spool_dir = writer.spool_dir().map(Path::to_path_buf);
+            parse_pfam_multi_tier_stockholm_with_spool_dir(
                 seed_reader,
-                rp15_reader,
-                rp35_reader,
+                full_reader,
+                spool_dir.as_deref(),
                 |cluster, tiers| writer.add_cluster_with_tiers(cluster, &tiers),
             )
         }
@@ -603,19 +591,12 @@ where
         }
         IngestSource::PfamMultiTier {
             seed_path,
-            rp15_path,
-            rp35_path,
+            full_path,
         } => {
             let seed_reader = open_buffered_stream(seed_path)?;
-            let rp15_reader = rp15_path.as_deref().map(open_buffered_stream).transpose()?;
-            let rp35_reader = rp35_path.as_deref().map(open_buffered_stream).transpose()?;
+            let full_reader = full_path.as_deref().map(open_buffered_stream).transpose()?;
             let mut f = on_cluster;
-            parse_pfam_multi_tier_stockholm(
-                seed_reader,
-                rp15_reader,
-                rp35_reader,
-                |cluster, _tiers| f(cluster),
-            )
+            parse_pfam_multi_tier_stockholm(seed_reader, full_reader, |cluster, _tiers| f(cluster))
         }
         IngestSource::A3mFile { path } => {
             let reader = open_buffered_stream(path)?;
@@ -1151,5 +1132,49 @@ mod tests {
             ">tr|Q9ZUU8|Q9ZUU8_ARATH Regulatory subunit Tax=Arabidopsis TaxID=3701 RepID=KINB3_ARATH",
         );
         assert_eq!(non_uniref.tax_id, TaxId::new(3701));
+    }
+
+    #[test]
+    fn test_pfam_resolve_multi_and_evicted_full_stub_detection() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let seed_p = tmp.path().join("Pfam-A.seed.gz");
+        let full_p = tmp.path().join("Pfam-A.full.gz");
+        let rp15_p = tmp.path().join("Pfam-A.rp15.gz");
+        let rp35_p = tmp.path().join("Pfam-A.rp35.gz");
+        std::fs::write(&seed_p, b"")?;
+        std::fs::write(&full_p, b"")?;
+        std::fs::write(&rp15_p, b"")?;
+        std::fs::write(&rp35_p, b"")?;
+
+        // Evicted 0-byte stub detector catches .seed.gz and .full.gz, ignoring retired .rp15/.rp35.
+        let stubs = find_evicted_source_stubs_in_dir(tmp.path());
+        assert_eq!(stubs, vec![full_p.clone(), seed_p.clone()]);
+
+        // Multi-tier resolution accepts seed + full in either order.
+        let inputs_fwd = [seed_p.clone(), full_p.clone()];
+        let src_fwd =
+            IngestSource::resolve_multi(&inputs_fwd, IngestFormat::Stockholm, None, None)?;
+        assert_eq!(
+            src_fwd,
+            IngestSource::PfamMultiTier {
+                seed_path: seed_p.clone(),
+                full_path: Some(full_p.clone()),
+            }
+        );
+        let inputs_rev = [full_p.clone(), seed_p.clone()];
+        let src_rev =
+            IngestSource::resolve_multi(&inputs_rev, IngestFormat::Stockholm, None, None)?;
+        assert_eq!(src_rev, src_fwd);
+
+        // Rejects legacy rp15/rp35 and > 2 inputs cleanly.
+        let bad_rp15 = [seed_p.clone(), rp15_p];
+        assert!(
+            IngestSource::resolve_multi(&bad_rp15, IngestFormat::Stockholm, None, None).is_err()
+        );
+        let bad_three = [seed_p, full_p, rp35_p];
+        assert!(
+            IngestSource::resolve_multi(&bad_three, IngestFormat::Stockholm, None, None).is_err()
+        );
+        Ok(())
     }
 }

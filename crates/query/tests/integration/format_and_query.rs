@@ -681,41 +681,27 @@ fn test_phase2_invariants_singleton_split_soa_5bit_and_prose_desc() {
     assert!(bm2.contains(1));
 }
 
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "End-to-end integration test for unified multi-tier Pfam Stockholm ingest and .pdom sidecar"
-)]
-fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
-    use pvault_core::types::PfamTier;
+fn build_pfam_seed_full_multitier_vault(tmp: &tempfile::TempDir) -> std::path::PathBuf {
     use pvault_ingest::a3m_ingest::{IngestFormat, IngestSource, ingest_from_source_into_writer};
-    use pvault_query::service::{FilterExpr, FilterPageRequest, MetadataFilterSpec, VaultService};
 
-    let tmp = tempfile::tempdir().unwrap();
     let seed_path = tmp.path().join("Pfam-A.seed");
-    let rp15_path = tmp.path().join("Pfam-A.rp15");
-    let rp35_path = tmp.path().join("Pfam-A.rp35");
+    let full_path = tmp.path().join("Pfam-A.full");
 
-    // Family PF00001 present across Seed, Rp15, and Rp35 with overlapping and distinct members;
-    // Family PF00002 has only 1 member in Rp35 AND appears BEFORE PF00001 in Rp35 (testing out-of-order family joining!).
+    // Family PF00001 spans Seed + Full with overlapping and distinct members;
+    // Family PF00002 is Full-only and appears BEFORE PF00001 in Full (out-of-order family join).
     fs::write(
         &seed_path,
         "# STOCKHOLM 1.0\n#=GF AC PF00001.24\nP11111/1-20 ACDEFGHIKLMNPQRSTVWY\nP22222/5-24 ACDEFGHIKLMNPQRSTVWF\n//\n",
     )
     .unwrap();
     fs::write(
-        &rp15_path,
-        "# STOCKHOLM 1.0\n#=GF AC PF00001.24\nP11111/1-20 ACDEFGHIKLMNPQRSTVWY\nP33333/10-29 ACDEFGHIKLMNPQRSTVWW\n//\n",
-    )
-    .unwrap();
-    fs::write(
-        &rp35_path,
+        &full_path,
         "# STOCKHOLM 1.0\n#=GF AC PF00002.10\nQ99999/1-16 MKTLLLTLVVVTIVCL\n//\n\
          # STOCKHOLM 1.0\n#=GF AC PF00001.24\nP11111/1-20 ACDEFGHIKLMNPQRSTVWY\nP33333/10-29 ACDEFGHIKLMNPQRSTVWW\nP44444/2-21 ACDEFGHIKLMNPQRSTVWA\n//\n",
     )
     .unwrap();
 
-    let input_paths = [seed_path, rp15_path, rp35_path];
+    let input_paths = [seed_path, full_path];
     let source =
         IngestSource::resolve_multi(&input_paths, IngestFormat::Stockholm, None, None).unwrap();
 
@@ -725,21 +711,26 @@ fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
 
     let vault_dir = tmp.path().join("pfam_a.pvault");
     writer.finish(&vault_dir).unwrap();
+    vault_dir
+}
 
-    // Verify companion .pdom sidecar exists alongside the vault
+#[test]
+fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
+    use pvault_core::types::PfamTier;
+    use pvault_query::service::{FilterExpr, FilterPageRequest, MetadataFilterSpec, VaultService};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vault_dir = build_pfam_seed_full_multitier_vault(&tmp);
     let dom_path = pvault_storage::format::dom_sidecar_companion_path(&vault_dir);
     assert!(dom_path.is_file());
 
     let shared_reader =
         Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_dir).unwrap()).unwrap());
     let hdr = *shared_reader.index_view().header();
-    // PF00001 has 4 deduplicated members (multi-cluster 0, Range A: seq_ids 0..4)
-    // PF00002 has 1 member (singleton cluster 1, Range B: seq_id 4)
     assert_eq!(hdr.num_clusters, 2);
     assert_eq!(hdr.num_multi_clusters, 1);
     assert_eq!(hdr.multi_member_seq_end, 4);
     assert_eq!(hdr.num_seqs, 5);
-    // Stockholm without #=GS DE has 0 prose descriptions => 0 header page bytes and 0 page_offsets
     assert!(
         shared_reader
             .metadata()
@@ -749,7 +740,7 @@ fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
     assert_eq!(shared_reader.metadata().header_page_dir_count(), 0);
     let dom = shared_reader
         .domain_sidecar()
-        .expect("Expected .pdom sidecar");
+        .expect("Expected PVDOM22 .pdom sidecar");
     assert_eq!(dom.domain_bounds().len(), 5);
     assert_eq!(dom.family_ids().len(), 5);
     assert_eq!(
@@ -774,33 +765,34 @@ fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
             .unwrap()
     };
 
-    // Check tier bitmasks via WHERE clause
-    let seed_bm = eval_where("tier = 'seed'");
-    assert_eq!(seed_bm.len(), 2); // P11111/1-20 and P22222/5-24
+    assert_eq!(eval_where("tier = 'seed'").len(), 2); // P11111/1-20, P22222/5-24
+    assert_eq!(eval_where("tier = 'full'").len(), 4); // P11111, P33333, P44444, Q99999
+    assert_eq!(eval_where("tier IN ('seed', 'full')").len(), 5);
+    assert_eq!(eval_where("tier != 'seed'").len(), 3); // P33333, P44444, Q99999
+    assert!(FilterExpr::parse("tier = 'rp15'").is_err());
+    assert!(FilterExpr::parse("tier = 'rp35'").is_err());
+    assert_eq!(dom.tier_bitmap(PfamTier::Seed).len(), 2);
+    assert_eq!(dom.tier_bitmap(PfamTier::Full).len(), 4);
 
-    let rp15_bm = eval_where("tier = 'rp15'");
-    assert_eq!(rp15_bm.len(), 2); // P11111/1-20 and P33333/10-29
+    // Verify virtual vault aliases (`pfam_a_seed`, `pfam_a_full`) and retirement of legacy rp15/rp35.
+    assert_eq!(
+        VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias("pfam_a_seed"),
+        Some(("pfam_a.pvault", PfamTier::Seed))
+    );
+    assert_eq!(
+        VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias("pfam_a_full"),
+        Some(("pfam_a.pvault", PfamTier::Full))
+    );
+    assert_eq!(
+        VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias("pfam_a_rp15"),
+        None
+    );
+    assert_eq!(
+        VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias("pfam_a_rp35"),
+        None
+    );
 
-    let rp35_bm = eval_where("tier = 'rp35'");
-    assert_eq!(rp35_bm.len(), 4); // P11111, P33333, P44444, and Q99999
-
-    let seed_or_rp15 = eval_where("tier IN ('seed', 'rp15')");
-    assert_eq!(seed_or_rp15.len(), 3); // P11111, P22222, P33333
-
-    let not_seed = eval_where("tier != 'seed'");
-    assert_eq!(not_seed.len(), 3); // P33333, P44444, Q99999
-
-    let dom_view = shared_reader.domain_sidecar().unwrap();
-    assert_eq!(dom_view.tier_bitmap(PfamTier::Seed).len(), 2);
-    assert_eq!(dom_view.tier_bitmap(PfamTier::Rp15).len(), 2);
-    assert_eq!(dom_view.tier_bitmap(PfamTier::Rp35).len(), 4);
-
-    // Verify VaultService virtual vault alias resolution (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`)
-    let (alias_parent, alias_tier) =
-        VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias("pfam_a_seed").unwrap();
-    assert_eq!(alias_parent, "pfam_a.pvault");
-    assert_eq!(alias_tier, PfamTier::Seed);
-    let seed_svc = base_svc.clone().with_pfam_tier(alias_tier).unwrap();
+    let seed_svc = base_svc.clone().with_pfam_tier(PfamTier::Seed).unwrap();
     let seed_report = seed_svc
         .filter_metadata_with_summary(&MetadataFilterSpec {
             expr: FilterExpr::parse("len >= 10").unwrap(),
@@ -809,7 +801,6 @@ fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
         .unwrap();
     assert_eq!(seed_report.summary.matched_seq_count, 2);
 
-    // Verify Range B singleton cluster (ClusterId(1)) reconstructs and exports identically to multi-clusters
     let cid_pf2 = shared_reader
         .resolve_cluster(ClusterSelector::ByFamily("PF00002"))
         .unwrap();
@@ -819,7 +810,6 @@ fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
     assert_eq!(rows_pf2[0].seq_id, SeqId::new(4).unwrap());
     assert_eq!(rows_pf2[0].a3m_ascii, b"MKTLLLTLVVVTIVCL");
 
-    // Verify tampering with dom.pdom dataset_uuid or payload fails CRC32C/FK verification
     drop(seed_svc);
     drop(base_svc);
     drop(shared_reader);

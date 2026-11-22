@@ -17,7 +17,7 @@ fn test_domain_sidecar_random_access_relative_spans_with_and_without_protein_csr
 
     let domain_bounds = [[1u16, 50], [10, 80], [5, 40]];
     let family_ids = [1u32, 2, 1];
-    let tier_masks = [0b111u8, 0b010, 0b001];
+    let tier_masks = [0b11u8, 0b10, 0b01];
     let seq_to_protein_id = [0u32, 0, 1];
     let unaligned_raw = build_dom_sidecar_bytes_with_proteins(
         &parent_header,
@@ -42,7 +42,7 @@ fn test_domain_sidecar_random_access_relative_spans_with_and_without_protein_csr
     let [span0, span1] = view_with_csr.random_access_relative_spans(raw.len());
     let dir = view_with_csr.directory();
     let bitmap_end =
-        usize::try_from(dir.rp35_bitmap_offset).expect("fits") + (dir.rp35_bitmap_len as usize);
+        usize::try_from(dir.full_bitmap_offset).expect("fits") + (dir.full_bitmap_len as usize);
     assert_eq!(span0.start, 192);
     assert_eq!(
         span0.end,

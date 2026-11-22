@@ -1,7 +1,7 @@
 //! Unified Vault Group & Target Catalog Resolution (`pvault_query::service::catalog`).
 //!
 //! Centralizes single-vault vs. multi-vault (`VaultGroup` / `ResolvedVaultTargets`) routing,
-//! virtual Pfam tier aliases (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`), configured group
+//! virtual Pfam tier aliases (`pfam_a_seed`, `pfam_a_full`), configured group
 //! expansion (`VaultGroupSpec`), `"all"` / `"*"` wildcard discovery, comma-separated target lists
 //! (`"v1,v2"`), and `ColabFoldEnvDb` companion auto-discovery (`INV-VAULT-CATALOG-COHESION-5`).
 
@@ -51,7 +51,7 @@ pub enum VaultTargetQuery<'a> {
     Default,
     /// Built-in `"all"` or `"*"` wildcard across all registered vaults.
     AllLoaded,
-    /// Virtual Pfam tier alias (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`).
+    /// Virtual Pfam tier alias (`pfam_a_seed`, `pfam_a_full`).
     PfamTierAlias {
         raw_alias: &'a str,
         parent_vault: &'static str,
@@ -772,7 +772,7 @@ struct AutoDiscoveredClusterHit<S: VaultStorage> {
 /// Shared multi-vault & group resolution catalog (`INV-VAULT-CATALOG-COHESION-5`).
 ///
 /// Consolidates concrete `.pvault` key matching (with or without `.pvault` extension),
-/// virtual Pfam tier aliases (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`), configured group
+/// virtual Pfam tier aliases (`pfam_a_seed`, `pfam_a_full`), configured group
 /// expansion (`VaultGroupSpec`), `"all"` / `"*"` wildcard discovery, comma-separated target lists
 /// (`"v1,v2"`), and `ColabFoldEnvDb` companion auto-discovery (`RM-92`).
 pub struct VaultCatalog<S: VaultStorage> {
@@ -966,7 +966,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
     }
 
     /// Resolves a single concrete named vault (accepting both bare stems and `.pvault`-suffixed
-    /// aliases) or virtual Pfam tier alias (`pfam_a_seed`, `pfam_a_rp15`, `pfam_a_rp35`).
+    /// aliases) or virtual Pfam tier alias (`pfam_a_seed`, `pfam_a_full`).
     #[must_use]
     pub fn resolve_single_named_vault(&self, raw_name: &str) -> Option<(String, VaultService<S>)> {
         let name = raw_name.trim();

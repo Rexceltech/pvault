@@ -2178,7 +2178,7 @@ mod tests {
             "gene = 'TP53' AND gene != 'MDM2' AND gene = '*'",
             "description ~= 'kinase' AND description ~= 'receptor' AND description != 'it''s_fragment'",
             "pe <= 2 AND reviewed = true AND has_3d = true AND chain_count >= 1",
-            "tier IN ('seed', 'rp15') AND tier != 'rp35'",
+            "tier IN ('seed', 'full') AND tier != 'full'",
             "arch = 'SH2~SH3~Pkinase' AND arch != 'WD40'",
             "ec = '2.4.1.-' AND ec ^= '2.4.'",
             "location IN ('cytoplasm', 'nucleus') AND location != 'secreted'",

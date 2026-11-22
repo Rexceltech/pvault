@@ -1070,7 +1070,7 @@ impl<'a> Parser<'a> {
         };
         let val_sp = self.next().ok_or_else(|| {
             anyhow::anyhow!(
-                "Expected Pfam tier value ('seed', 'rp15', or 'rp35') after '{}' for '{field_name}'",
+                "Expected Pfam tier value ('seed' or 'full') after '{}' for '{field_name}'",
                 op.as_str()
             )
         })?;
@@ -2090,7 +2090,7 @@ fn parse_cofactor_code_str(raw: &str, offset: usize) -> anyhow::Result<CofactorC
 fn parse_pfam_tier_str(raw: &str, offset: usize) -> anyhow::Result<PfamTier> {
     PfamTier::from_str_ignore_ascii_case(raw).ok_or_else(|| {
         anyhow::anyhow!(
-            "Unknown Pfam tier '{raw}' at byte offset {offset} (expected 'seed', 'rp15', or 'rp35')"
+            "Unknown Pfam tier '{raw}' at byte offset {offset} (expected 'seed' or 'full')"
         )
     })
 }

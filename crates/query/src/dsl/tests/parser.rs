@@ -975,7 +975,7 @@ fn test_strict_tuple_shorthand_rejection_and_ec_literal_dash() {
         "source = ('pdb', 'afdb')",
         "license = ('cc_by', 'cc0')",
         "cofactor = ('ZN', 'MG')",
-        "tier = ('seed', 'rp15')",
+        "tier = ('seed', 'full')",
         "clade = ('Mammalia', 'Bacteria')",
         "arch = ('PF00069', 'PF07714')",
     ] {

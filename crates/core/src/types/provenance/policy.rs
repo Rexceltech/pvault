@@ -627,7 +627,7 @@ impl ProvenancePreset {
         if lower.contains("pvtax") || lower.contains("taxonomy") || lower.contains("taxdump") {
             Some((Self::NcbiTaxonomy, "2026_01"))
         } else if lower.contains("pfam") {
-            Some((Self::PfamA, "37.0"))
+            Some((Self::PfamA, "39.0"))
         } else if lower.contains("uniref30_2601") {
             Some((Self::UniRef30, "2026_01"))
         } else if lower.contains("uniref30_2302") {

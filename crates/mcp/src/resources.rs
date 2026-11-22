@@ -517,7 +517,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "reviewed", "type": "bool", "ops": "=", "example": "reviewed = true (Swiss-Prot)" },
                 { "name": "has_3d", "type": "bool", "ops": "=", "example": "has_3d = true" },
                 { "name": "chain_count", "type": "u32", "ops": "=, !=, <, <=, >, >=, IN", "example": "chain_count >= 2" },
-                { "name": "tier", "type": "enum", "ops": "=", "example": "tier = 'seed' | 'full'" },
+                { "name": "tier", "type": "enum", "ops": "=, !=, IN", "example": "tier = 'seed' | 'full'" },
                 { "name": "arch", "type": "str", "ops": "=, ~=, ^=, IN (...)", "example": "arch = 'SH2~SH3_1~Pkinase'" },
                 { "name": "ec", "type": "str", "ops": "=, ^=, IN (...)", "example": "ec ^= '2.7.11.'" },
                 { "name": "location", "type": "str", "ops": "=, !=, ~=, IN (...)", "example": "location = 'Cytoplasm'" }
