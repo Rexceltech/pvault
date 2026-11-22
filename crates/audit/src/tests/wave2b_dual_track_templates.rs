@@ -1047,3 +1047,98 @@ fn stage5_fallback_verifies_exact_post_load_projection_against_inflated_query_sp
         Some("2KQP_A")
     );
 }
+
+#[test]
+fn chimeric_by_accession_fusions_do_not_starve_certified_nmr_template_promotion() {
+    let ins_res = parse_res(INS_HUMAN_110);
+    let proins_res = &ins_res[24..110];
+    let poly = PolypeptideSlice::full_length(&ins_res);
+    let afdb_atoms = synthesize_compact_globular_backbone(&ins_res);
+    let nmr_atoms = synthesize_compact_globular_backbone(proins_res);
+
+    // 10 unrelated 120-aa high-res (1.50 A) chimeric fusion chains tagged with secondary
+    // accession "P01308" (more than MAX_EXP_PROMOTION_CANDIDATES = 8). Their optimistic span
+    // coverage is 100% at 1.50 A, so an unpartitioned 8-slot cap would starve NMR 2KQP_A.
+    let chimeric_seq = "KTEWDMQRYN".repeat(12);
+    let chimeric_res = parse_res(&chimeric_seq);
+    let chimeric_atoms = synthesize_compact_globular_backbone(&chimeric_res);
+    let chimeric_accs: Vec<String> = (0..10).map(|i| format!("1CH{i}_A")).collect();
+
+    let mut p3d_chains = vec![
+        build_p3d_chain(TestP3dChainSpec {
+            acc: "AF-P01308-F1",
+            sec: Some("P01308"),
+            residues: &ins_res,
+            span_start: 0,
+            atoms: &afdb_atoms,
+            source: StructureSource::AfdbSwissProt,
+            resolution: None,
+            quality_q: vec![85u8; ins_res.len()],
+        }),
+        build_p3d_chain(TestP3dChainSpec {
+            acc: "2KQP_A",
+            sec: Some("P01308"),
+            residues: proins_res,
+            span_start: 24,
+            atoms: &nmr_atoms,
+            source: StructureSource::WwPdb,
+            resolution: None,
+            quality_q: Vec::new(),
+        }),
+    ];
+    for acc in &chimeric_accs {
+        p3d_chains.push(build_p3d_chain(TestP3dChainSpec {
+            acc,
+            sec: Some("P01308"),
+            residues: &chimeric_res,
+            span_start: 0,
+            atoms: &chimeric_atoms,
+            source: StructureSource::WwPdb,
+            resolution: Some(1.50),
+            quality_q: vec![25u8; chimeric_res.len()],
+        }));
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let svc = build_service(tmp.path(), "P01308", INS_HUMAN_110, p3d_chains);
+    let hits = vec![build_stage5_hit(TestStage5HitSpec {
+        chain_id: lookup_p3d_chain_id(&svc, "2KQP_A"),
+        acc: "2KQP_A",
+        source: "wwpdb",
+        resolution: None,
+        pct_id_1d: 100,
+        cov_query: 78,
+        q_start_1: 25,
+        q_end_1: 110,
+        span_len: 86,
+        aln_len: 86,
+        tm_score: 0.92,
+    })];
+
+    let resolved = crate::AuditSvc(&svc).resolve_primary_and_disorder_3d_templates(
+        &DualTrackTemplateResolveSpec {
+            header: ">INS_HUMAN",
+            construct_slice: poly,
+            sp_override: SignalPeptideOverride::Predicted,
+            target_cid: ClusterId::new(0),
+            exact_member_anchor: None,
+            structural_hits: &hits,
+        },
+    );
+    assert_eq!(
+        resolved
+            .primary_3d
+            .as_ref()
+            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
+        Some("2KQP_A"),
+        "certified Stage-5 NMR template must not be starved by unverified chimeric ByAccession fusions"
+    );
+    assert_eq!(
+        resolved.afdb_disorder_track.as_ref().and_then(|t| t
+            .p3d
+            .resolved_3d
+            .primary_accession
+            .as_deref()),
+        Some("AF-P01308-F1")
+    );
+}

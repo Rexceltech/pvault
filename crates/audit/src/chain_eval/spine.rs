@@ -633,6 +633,13 @@ fn for_each_accession_join_chain(
     }
 }
 
+/// Unpinned experimental template promotion candidates partitioned into certified
+/// (`.p3djoin` / Stage-5 homology-verified) vs. unverified `ByAccession` fallback lists.
+struct PartitionedExpCandidates {
+    certified: Vec<(P3dChainId, TemplateRankKey)>,
+    unverified: Vec<(P3dChainId, TemplateRankKey)>,
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_stage5_structural_3d_fallback(
         self,
@@ -693,6 +700,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         best
     }
 
+    /// Collects unpinned experimental promotion candidates split into:
+    /// 1. `certified`: `.p3djoin`-certified & Stage-5 homology-verified `structural_hits`
+    ///    (guaranteed never to be starved by unverified chimeric `ByAccession` fusions).
+    /// 2. `unverified`: additional `ByAccession` experimental chains not already in `certified`.
     fn collect_unpinned_exp_candidates(
         self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
@@ -700,16 +711,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         incumbent: Option<&PrecomputedCluster3d>,
         structural_hits: &[P3dStructuralSearchHitDto],
         sp_cleavage_pos: usize,
-    ) -> Vec<(P3dChainId, TemplateRankKey)> {
+    ) -> PartitionedExpCandidates {
         let residues = spec.construct_slice.residues();
         let construct_len = residues.len();
         let p3d_view = p3d.index_view();
         let soa = p3d_view.soa_3d();
         let chains = p3d_view.chains();
         let incumbent_cid = incumbent.map(precomputed_chain_id);
-        let mut out: Vec<(P3dChainId, TemplateRankKey)> = Vec::new();
+        let mut certified: Vec<(P3dChainId, TemplateRankKey)> = Vec::new();
+        let mut unverified: Vec<(P3dChainId, TemplateRankKey)> = Vec::new();
 
-        let mut add_exp_cid = |cid: P3dChainId, est_pct_id: u8, explicit_cov: Option<u8>| {
+        let push_exp_cid = |dst: &mut Vec<(P3dChainId, TemplateRankKey)>,
+                            cid: P3dChainId,
+                            est_pct_id: u8,
+                            explicit_cov: Option<u8>| {
             if Some(cid) == incumbent_cid {
                 return;
             }
@@ -725,7 +740,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 optimistic_exp_cov_pct(span_len, construct_len, sp_cleavage_pos)
             });
             let key = TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, est_pct_id, eff_cov);
-            out.push((cid, key));
+            dst.push((cid, key));
         };
 
         if let Some(join_idx) = self.p3d_join_bitmaps() {
@@ -746,17 +761,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     };
                     let est_cov =
                         optimistic_exp_cov_pct(e.chain_atom_len, construct_len, sp_cleavage_pos);
-                    add_exp_cid(e.chain_id, est_id, Some(est_cov));
-                }
-            }
-        }
-
-        if let Some(inc) = incumbent {
-            let mut probes = Vec::new();
-            push_accession_probes_for_template(inc, &mut probes);
-            for probe in probes {
-                for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
-                    add_exp_cid(cid, 100, None);
+                    push_exp_cid(&mut certified, e.chain_id, est_id, Some(est_cov));
                 }
             }
         }
@@ -780,13 +785,73 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let eff_cov =
                 structural_hit_effective_cov_pct(hit, construct_len, sp_cleavage_pos, true);
             let key = TemplateRankKey::from_structural_hit(hit, Some(&p3d_view), eff_cov);
-            out.push((cid, key));
+            certified.push((cid, key));
         }
 
-        out.sort_unstable_by_key(|&(cid, key)| (cid.get(), key));
-        out.dedup_by_key(|(cid, _)| *cid);
-        out.sort_unstable_by_key(|&(_, key)| key);
-        out
+        certified.sort_unstable_by_key(|&(cid, key)| (cid.get(), key));
+        certified.dedup_by_key(|(cid, _)| *cid);
+
+        if let Some(inc) = incumbent {
+            let mut probes = Vec::new();
+            push_accession_probes_for_template(inc, &mut probes);
+            for probe in probes {
+                for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                    if certified
+                        .binary_search_by_key(&cid.get(), |(c, _)| c.get())
+                        .is_err()
+                    {
+                        push_exp_cid(&mut unverified, cid, 100, None);
+                    }
+                }
+            }
+        }
+
+        certified.sort_unstable_by_key(|&(_, key)| key);
+        unverified.sort_unstable_by_key(|&(cid, key)| (cid.get(), key));
+        unverified.dedup_by_key(|(cid, _)| *cid);
+        unverified.sort_unstable_by_key(|&(_, key)| key);
+        PartitionedExpCandidates {
+            certified,
+            unverified,
+        }
+    }
+
+    fn promote_best_experimental_candidate(
+        self,
+        candidates: Vec<(P3dChainId, TemplateRankKey)>,
+        residues: &[Residue],
+        sp_cleavage_pos: usize,
+        best_primary: &mut Option<PrecomputedCluster3d>,
+        best_key: &mut Option<TemplateRankKey>,
+        cached_predicted: &mut Option<PrecomputedCluster3d>,
+    ) {
+        for (cid, opt_key) in candidates.into_iter().take(MAX_EXP_PROMOTION_CANDIDATES) {
+            if best_key.is_some_and(|bk| opt_key >= bk) {
+                break;
+            }
+            let Some(loaded) = self.load_p3d_chain_as_precomputed(cid) else {
+                continue;
+            };
+            let Some(exact_key) =
+                evaluate_verified_precomputed_rank_key(&loaded, residues, sp_cleavage_pos)
+            else {
+                continue;
+            };
+            if best_key.is_none_or(|bk| exact_key < bk) {
+                if cached_predicted.is_none()
+                    && best_primary.as_ref().is_some_and(|prev| {
+                        !prev
+                            .resolved_3d
+                            .structure_source
+                            .is_some_and(StructureSource::is_experimental)
+                    })
+                {
+                    *cached_predicted = best_primary.take();
+                }
+                *best_primary = Some(loaded);
+                *best_key = Some(exact_key);
+            }
+        }
     }
 
     fn resolve_parallel_afdb_disorder_track(
@@ -927,43 +992,32 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             } else {
                 spec.structural_hits
             };
-            let exp_candidates = self.collect_unpinned_exp_candidates(
+            let PartitionedExpCandidates {
+                certified: certified_exp,
+                unverified: unverified_exp,
+            } = self.collect_unpinned_exp_candidates(
                 p3d,
                 spec,
                 best_primary.as_ref(),
                 extra_hits,
                 sp_cleavage_pos,
             );
-            for (cid, opt_key) in exp_candidates
-                .into_iter()
-                .take(MAX_EXP_PROMOTION_CANDIDATES)
-            {
-                if best_key.is_some_and(|bk| opt_key >= bk) {
-                    break;
-                }
-                let Some(loaded) = self.load_p3d_chain_as_precomputed(cid) else {
-                    continue;
-                };
-                let Some(exact_key) =
-                    evaluate_verified_precomputed_rank_key(&loaded, residues, sp_cleavage_pos)
-                else {
-                    continue;
-                };
-                if best_key.is_none_or(|bk| exact_key < bk) {
-                    if cached_predicted.is_none()
-                        && best_primary.as_ref().is_some_and(|prev| {
-                            !prev
-                                .resolved_3d
-                                .structure_source
-                                .is_some_and(StructureSource::is_experimental)
-                        })
-                    {
-                        cached_predicted = best_primary.take();
-                    }
-                    best_primary = Some(loaded);
-                    best_key = Some(exact_key);
-                }
-            }
+            self.promote_best_experimental_candidate(
+                certified_exp,
+                residues,
+                sp_cleavage_pos,
+                &mut best_primary,
+                &mut best_key,
+                &mut cached_predicted,
+            );
+            self.promote_best_experimental_candidate(
+                unverified_exp,
+                residues,
+                sp_cleavage_pos,
+                &mut best_primary,
+                &mut best_key,
+                &mut cached_predicted,
+            );
         }
 
         let Some(primary) = best_primary else {
