@@ -1,6 +1,8 @@
 //! Chain Buffer Audits, 3D Surface/Rescue Finalization, and Cropped-Core Diagnostic Views.
 
-use super::motifs::{StructuredLiabilityMotif, resolve_mature_post_sp_slice_bounds};
+use super::motifs::{
+    PartitionedChainMotifs, StructuredLiabilityMotif, resolve_mature_post_sp_slice_bounds,
+};
 use super::{
     ChainAuditExecutionMode, ChainEvolutionaryAnd3dExtras, ChainViabilityBuildParts,
     CladeConservationStatus, PrecomputedChainSpine,
@@ -12,24 +14,509 @@ use crate::diagnostics::{
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructDiagnosticItemDto,
 };
+use crate::linkers_orthologs::ChainDomainsAndLinkers;
 use crate::surface_and_rescue::{
     Chain3dSurfaceAndContacts, ProssRescueAbstention, RescueEval3dContext, SerpRescueAbstention,
     evaluate_standalone_3d_rescue_without_cluster_with_abstention,
 };
 use crate::variants::{VariantSynthesisContext, synthesize_variant_panel_with_context};
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, CleavageEvalOptions, CleavageMatureProfileDto,
-    ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
-    IsoelectricBufferAuditDto, MembraneNTermTopology, PROTEIN_SOL_MIN_RESIDUES,
-    SignalPeptideProvenance, SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanDto,
-    TopologySpanKind, evaluate_cleavage_and_mature_profile_with_options,
-    evaluate_isoelectric_buffer_audit_with_masked_cys,
+    AaComposition, BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions,
+    CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticSeverity,
+    ConstructPreFlightStatus, ExtremeCTagPolicy, FusionTagTerminus, IsoelectricBufferAuditDto,
+    MIN_MATURE_CORE_LEN, MembraneNTermTopology, PROTEIN_SOL_MIN_RESIDUES, SignalPeptideProvenance,
+    SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
+    evaluate_cleavage_and_mature_profile_with_options,
+    evaluate_isoelectric_buffer_audit_with_masked_cys, evaluate_n_degron_audit,
     evaluate_target_core_boundary_caps_with_reference_and_sp, protein_sol_scaled_solubility,
 };
 use pvault_core::epistasis::HoistedClusterEpistasisTable;
 use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
 use pvault_query::reader::CladeConservationProfile;
 use pvault_storage::backend::VaultStorage;
+use std::borrow::Cow;
+
+/// Unconditionally extracted expressed-frame signal peptide bounds for an N-terminally shifted
+/// fusion construct (`cargo_offset0 > 0`), preserving cassette-masked leaders (`sp_start > 1`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct ExpressedSpContext {
+    pub(super) has_signal_peptide: bool,
+    pub(super) provenance: Option<SignalPeptideProvenance>,
+    pub(super) cleavage_pos: Option<ConstructPos1>,
+    pub(super) topology_span: Option<TopologySpanDto>,
+}
+
+/// Total cargo-to-expressed 1-based coordinate-frame translator and per-residue mask expander
+/// (`INV-W2A-THREE-PHASE-BIFURCATION-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct CargoToExpressedFrame {
+    offset0: u16,
+    expressed_len: usize,
+    is_bifurcated: bool,
+}
+
+impl CargoToExpressedFrame {
+    #[inline]
+    pub(super) fn from_fusion(
+        builtin_fusion: Option<BuiltInFusionTagHit>,
+        expressed_len: usize,
+    ) -> Self {
+        match builtin_fusion {
+            Some(hit) => Self {
+                offset0: hit.cargo_span_1based.start_1based().saturating_sub(1),
+                expressed_len,
+                is_bifurcated: true,
+            },
+            None => Self {
+                offset0: 0,
+                expressed_len,
+                is_bifurcated: false,
+            },
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_shifted(self) -> bool {
+        self.offset0 > 0
+    }
+
+    #[inline]
+    pub(super) const fn is_bifurcated(self) -> bool {
+        self.is_bifurcated
+    }
+
+    #[inline]
+    fn shift_pos(self, pos: ConstructPos1) -> ConstructPos1 {
+        if self.offset0 == 0 {
+            return pos;
+        }
+        pos.get()
+            .checked_add(self.offset0)
+            .and_then(ConstructPos1::new)
+            .unwrap_or(pos)
+    }
+
+    #[inline]
+    fn shift_span(self, span: ConstructSpan1) -> ConstructSpan1 {
+        if self.offset0 == 0 {
+            return span;
+        }
+        span.checked_shift(self.offset0).unwrap_or(span)
+    }
+
+    pub(super) fn expand_bool_mask(self, cargo_mask: &[bool]) -> Cow<'_, [bool]> {
+        if !self.is_bifurcated || (self.offset0 == 0 && cargo_mask.len() == self.expressed_len) {
+            return Cow::Borrowed(cargo_mask);
+        }
+        let mut out = vec![false; self.expressed_len];
+        let s0 = usize::from(self.offset0);
+        for (i, &flag) in cargo_mask.iter().enumerate() {
+            if let Some(slot) = out.get_mut(s0.saturating_add(i)) {
+                *slot = flag;
+            }
+        }
+        Cow::Owned(out)
+    }
+
+    fn expand_aligned_cols(
+        self,
+        cargo_cols: Vec<Option<CentroidCol0>>,
+    ) -> Vec<Option<CentroidCol0>> {
+        if !self.is_bifurcated || (self.offset0 == 0 && cargo_cols.len() == self.expressed_len) {
+            return cargo_cols;
+        }
+        let mut out = vec![None; self.expressed_len];
+        let s0 = usize::from(self.offset0);
+        for (i, col_opt) in cargo_cols.into_iter().enumerate() {
+            if let Some(slot) = out.get_mut(s0.saturating_add(i)) {
+                *slot = col_opt;
+            }
+        }
+        out
+    }
+
+    pub(super) fn rebase_soluble_core_crop(
+        self,
+        crop: &mut SolubleCoreCropDto,
+        expressed_sp: Option<&ExpressedSpContext>,
+    ) {
+        if self.offset0 > 0 {
+            crop.recommended_span = crop.recommended_span.map(|sp| self.shift_span(sp));
+            for ts in &mut crop.topology_spans {
+                ts.span = self.shift_span(ts.span);
+            }
+            for motif in &mut crop.removed_functional_motifs {
+                motif.span = self.shift_span(motif.span);
+            }
+            for rat in &mut crop.rationale {
+                if let Some(shifted) = shift_text_aa_coords(rat, self.offset0) {
+                    *rat = shifted;
+                }
+            }
+            // Cargo SP (if any) is interior to the expressed construct when offset0 > 0; replace
+            // cleanly with the unconditionally extracted expressed N-terminal/cassette-masked SP.
+            crop.topology_spans
+                .retain(|ts| ts.kind != TopologySpanKind::SignalPeptide);
+            crop.signal_peptide_cleavage_pos = None;
+            if let Some(sp_ctx) = expressed_sp {
+                crop.signal_peptide_cleavage_pos = sp_ctx.cleavage_pos;
+                if let Some(sp_span) = sp_ctx.topology_span {
+                    crop.topology_spans.insert(0, sp_span);
+                }
+            }
+        }
+    }
+
+    pub(super) fn rebase_crop_abstention_reason(self, reason: &mut Option<Cow<'static, str>>) {
+        if self.offset0 == 0 {
+            return;
+        }
+        if let Some(cow) = reason.as_mut()
+            && let Some(shifted) = shift_text_aa_coords(cow.as_ref(), self.offset0)
+        {
+            *cow = Cow::Owned(shifted);
+        }
+    }
+
+    pub(super) fn rebase_evo_3d(self, evo_3d: &mut ChainEvolutionaryAnd3dExtras) {
+        if !self.is_bifurcated {
+            return;
+        }
+        if self.offset0 > 0 {
+            for viol in &mut evo_3d.violations {
+                viol.query_pos_1based = viol.query_pos_1based.map(|p| self.shift_pos(p));
+            }
+            if let Some(surf) = evo_3d.surface_audit.as_mut() {
+                self.rebase_surface_audit(surf);
+            }
+            for cys in &mut evo_3d.raw_tail_exposed_free_cysteines {
+                cys.residue_1based = self.shift_pos(cys.residue_1based);
+            }
+            if let Some(rescue) = evo_3d.construct_rescue.as_mut() {
+                self.rebase_construct_rescue(rescue);
+            }
+        }
+        if let Some(cols) = evo_3d.aligned_query_cols.take() {
+            evo_3d.aligned_query_cols = Some(self.expand_aligned_cols(cols));
+        }
+        if let Some(mask) = evo_3d.extra_cofactor_pocket_mask.take() {
+            evo_3d.extra_cofactor_pocket_mask = Some(self.expand_bool_mask(&mask).into_owned());
+        }
+    }
+
+    fn rebase_surface_audit(self, surf: &mut ChainSurfaceAuditDto) {
+        for pair in &mut surf.disulfide_pairs {
+            pair.res_i_1based = self.shift_pos(pair.res_i_1based);
+            pair.res_j_1based = self.shift_pos(pair.res_j_1based);
+        }
+        for cys in &mut surf.exposed_free_cysteines {
+            cys.residue_1based = self.shift_pos(cys.residue_1based);
+        }
+        for pos in &mut surf.metal_coordinated_residues {
+            *pos = self.shift_pos(*pos);
+        }
+        for dom in &mut surf.projected_domains {
+            dom.query_span = self.shift_span(dom.query_span);
+        }
+    }
+
+    fn rebase_construct_rescue(self, rescue: &mut pvault_query::service::ConstructRescueReportDto) {
+        for m in &mut rescue.pross_rescue_mutations {
+            m.position_1based = self.shift_pos(m.position_1based);
+        }
+        for patch in &mut rescue.serp_patches {
+            patch.span = self.shift_span(patch.span);
+            for tok in &mut patch.suggested_substitutions {
+                if let Some(shifted) = shift_substitution_token(tok, self.offset0) {
+                    *tok = shifted;
+                }
+            }
+        }
+    }
+
+    pub(super) fn rebase_domains_and_linkers(self, dl: &mut ChainDomainsAndLinkers) {
+        if self.offset0 == 0 {
+            return;
+        }
+        for dom in &mut dl.domains {
+            dom.span = self.shift_span(dom.span);
+        }
+        for lnk in &mut dl.inter_domain_linkers {
+            lnk.span = self.shift_span(lnk.span);
+        }
+        for m in &mut dl.template_mutations {
+            m.pos_1based = self.shift_pos(m.pos_1based);
+            m.hgvs_short = format!("{}{}{}", m.ref_residue, m.pos_1based.get(), m.alt_residue);
+        }
+    }
+
+    pub(super) fn rebase_motifs(self, motifs: &mut PartitionedChainMotifs) {
+        if self.offset0 == 0 {
+            return;
+        }
+        for m in &mut motifs.liability_motifs {
+            if let Some(old_sp) = m.span {
+                let new_sp = self.shift_span(old_sp);
+                let old_tok = format!("[{}..={}]", old_sp.start_1based(), old_sp.end_1based());
+                let new_tok = format!("[{}..={}]", new_sp.start_1based(), new_sp.end_1based());
+                m.display = m.display.replacen(&old_tok, &new_tok, 1);
+                m.span = Some(new_sp);
+            }
+        }
+        for sp in &mut motifs.nglyc_spans {
+            *sp = self.shift_span(*sp);
+        }
+    }
+}
+
+fn shift_substitution_token(token: &str, offset0: u16) -> Option<String> {
+    if offset0 == 0 {
+        return None;
+    }
+    let trimmed = token.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || !bytes[bytes.len() - 1].is_ascii_alphabetic()
+    {
+        return None;
+    }
+    let pos1 = trimmed[1..bytes.len() - 1].parse::<u16>().ok()?;
+    let shifted = pos1.checked_add(offset0)?;
+    Some(format!(
+        "{}{shifted}{}",
+        char::from(bytes[0]),
+        char::from(bytes[bytes.len() - 1])
+    ))
+}
+
+fn parse_u16_prefix(s: &str) -> Option<(u16, usize)> {
+    let end = s.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 {
+        return None;
+    }
+    let val = s[..end].parse::<u16>().ok()?;
+    Some((val, end))
+}
+
+fn shift_text_aa_coords(text: &str, offset0: u16) -> Option<String> {
+    if offset0 == 0 || (!text.contains("aa ") && !text.contains("micro-snap at ")) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < bytes.len() {
+        let at_word_boundary = i == 0 || matches!(bytes[i - 1], b'(' | b' ' | b',' | b'[');
+        if at_word_boundary
+            && text[i..].starts_with("aa ")
+            && let Some((start_pos, digits_len)) = parse_u16_prefix(&text[i + 3..])
+            && let Some(shifted_start) = start_pos.checked_add(offset0)
+        {
+            out.push_str("aa ");
+            out.push_str(&shifted_start.to_string());
+            let mut next = i + 3 + digits_len;
+            if let Some(sep) = if text[next..].starts_with("..=") {
+                Some("..=")
+            } else if text[next..].starts_with("..") {
+                Some("..")
+            } else {
+                None
+            } && let Some((end_pos, end_digits)) = parse_u16_prefix(&text[next + sep.len()..])
+                && let Some(shifted_end) = end_pos.checked_add(offset0)
+            {
+                out.push_str(sep);
+                out.push_str(&shifted_end.to_string());
+                next += sep.len() + end_digits;
+            }
+            i = next;
+            changed = true;
+            continue;
+        }
+        if text[i..].starts_with("micro-snap at ") {
+            let prefix_len = "micro-snap at ".len();
+            let rest = &text[i + prefix_len..];
+            if let Some(first_b) = rest.as_bytes().first().copied()
+                && first_b.is_ascii_uppercase()
+                && let Some((pos, digits_len)) = parse_u16_prefix(&rest[1..])
+                && let Some(shifted) = pos.checked_add(offset0)
+            {
+                out.push_str("micro-snap at ");
+                out.push(char::from(first_b));
+                out.push_str(&shifted.to_string());
+                i += prefix_len + 1 + digits_len;
+                changed = true;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+#[inline]
+fn round_2dp(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+#[inline]
+fn compute_molar_extinction_280(comp: &AaComposition, intent: ConstructCompartmentIntent) -> u32 {
+    if intent == ConstructCompartmentIntent::Cytosolic {
+        comp.extinction_coeff_280_reduced()
+    } else {
+        comp.extinction_coeff_280_oxidized()
+    }
+}
+
+/// Recovers N-terminal cleavage bounds when a short-cargo C-terminal fusion (`cargo_end <= 64`)
+/// caused `pvault-core`'s N-terminal cassette scan (`0..64`) to claim the C-junction protease.
+fn recover_upstream_n_cleavage_for_short_c_fusion(
+    cp: &mut CleavageMatureProfileDto,
+    slice_poly: PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
+    cargo_end0: usize,
+) -> (usize, usize) {
+    let seq_len = slice_poly.len().min(usize::from(u16::MAX));
+    let mut mature_start0 = cp
+        .mature_span
+        .map_or(0, |s| usize::from(s.start_1based() - 1))
+        .min(seq_len);
+    let mut core_start0 = cp
+        .target_core_span
+        .map_or(mature_start0, |s| usize::from(s.start_1based() - 1))
+        .max(mature_start0)
+        .min(seq_len);
+    let collided = cp
+        .cleavage_pos
+        .is_some_and(|p| usize::from(p.get()) > cargo_end0)
+        || mature_start0 >= cargo_end0;
+    if !collided {
+        return (mature_start0, core_start0);
+    }
+    let Some(prefix_poly) = slice_poly.subslice(0..cargo_end0.min(seq_len)) else {
+        cp.cleavage_pos = None;
+        cp.protease_site = None;
+        return (0, 0);
+    };
+    let prefix_cp = evaluate_cleavage_and_mature_profile_with_options(
+        prefix_poly,
+        intent,
+        CleavageEvalOptions {
+            sp_override: cleavage_opts.sp_override,
+            non_titratable_cys_masked: 0,
+            c_tag_policy: ExtremeCTagPolicy::SuppressExactWildType,
+            large_n_fusion_tag: None,
+        },
+    );
+    cp.cleavage_pos = prefix_cp.cleavage_pos;
+    cp.protease_site = prefix_cp.cleavage_pos.and_then(|_| {
+        prefix_cp
+            .protease_site
+            .as_deref()
+            .map(|s| s.split_once(" + C-term ").map_or(s, |(n, _)| n).to_owned())
+    });
+    for tag in prefix_cp.detected_tags {
+        if (tag.starts_with("Signal peptide") || tag.starts_with("N-term "))
+            && !cp.detected_tags.iter().any(|existing| existing == &tag)
+        {
+            let insert_idx = cp
+                .detected_tags
+                .iter()
+                .take_while(|t| t.starts_with("Signal peptide") || t.starts_with("N-term "))
+                .count();
+            cp.detected_tags.insert(insert_idx, tag);
+        }
+    }
+    mature_start0 = prefix_cp
+        .mature_span
+        .map_or(0, |s| usize::from(s.start_1based() - 1))
+        .min(seq_len);
+    core_start0 = prefix_cp
+        .target_core_span
+        .map_or(mature_start0, |s| usize::from(s.start_1based() - 1))
+        .max(mature_start0)
+        .min(seq_len);
+    (mature_start0, core_start0)
+}
+
+/// Applies a verified C-terminal built-in solubility/purification fusion tag (`FusionTagTerminus::CTerm`)
+/// onto `cp` **strictly before** `evaluate_isoelectric_buffer_audit_with_masked_cys` and
+/// `evaluate_target_core_boundary_caps_with_reference_and_sp` execute (`INV-W2A-THREE-PHASE-BIFURCATION-2`,
+/// `INV-PI-BINARY-CYS-MASK-1`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "seq_len and mature indices are clamped to <= u16::MAX and bounded polypeptide charge fits IEEE-754 f32"
+)]
+fn apply_builtin_c_term_fusion_to_cleavage_profile(
+    cp: &mut CleavageMatureProfileDto,
+    slice_poly: PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
+    hit: BuiltInFusionTagHit,
+) {
+    if hit.terminus != FusionTagTerminus::CTerm {
+        return;
+    }
+    let expressed_residues = slice_poly.residues();
+    let seq_len = expressed_residues.len().min(usize::from(u16::MAX));
+    let cargo_end0 = usize::from(hit.cargo_span_1based.end_1based()).min(seq_len);
+    let (mature_start0, raw_core_start0) = recover_upstream_n_cleavage_for_short_c_fusion(
+        cp,
+        slice_poly,
+        intent,
+        cleavage_opts,
+        cargo_end0,
+    );
+    let mature_end0 = hit.scissile_cut_0based.min(seq_len);
+    if mature_end0 < mature_start0.saturating_add(MIN_MATURE_CORE_LEN) {
+        return;
+    }
+    if !cp.detected_tags.iter().any(|t| t == hit.tag_label) {
+        cp.detected_tags.push(hit.tag_label.to_owned());
+    }
+    cp.protease_site = if cp.cleavage_pos.is_some() {
+        let n_prefix = cp
+            .protease_site
+            .as_deref()
+            .map(|s| s.split_once(" + C-term ").map_or(s, |(n, _)| n));
+        match n_prefix {
+            Some(n) if !n.is_empty() => Some(format!("{n} + C-term {}", hit.protease_label)),
+            _ => Some(format!("C-term {}", hit.protease_label)),
+        }
+    } else {
+        Some(format!("C-term {}", hit.protease_label))
+    };
+    cp.c_cleavage_pos = ConstructPos1::new(mature_end0 as u16);
+    cp.mature_span =
+        ConstructSpan1::from_raw_1based((mature_start0 + 1) as u16, mature_end0 as u16);
+
+    let core_start0 = raw_core_start0.max(mature_start0).min(mature_end0);
+    let raw_core_end0 = cargo_end0.min(mature_end0);
+    let (core_s0, core_e0) = if raw_core_end0 >= core_start0.saturating_add(MIN_MATURE_CORE_LEN) {
+        (core_start0, raw_core_end0)
+    } else {
+        (mature_start0, mature_end0)
+    };
+    cp.target_core_span = ConstructSpan1::from_raw_1based((core_s0 + 1) as u16, core_e0 as u16);
+
+    let mature_slice = &expressed_residues[mature_start0..mature_end0];
+    let mature_comp = AaComposition::from_residues(mature_slice);
+    let (mature_titratable, _) =
+        mature_comp.without_titratable_cys(cleavage_opts.non_titratable_cys_masked);
+    cp.mature_len = mature_slice.len() as u16;
+    cp.mature_mw_da = round_2dp(mature_comp.molecular_weight_da());
+    cp.mature_pi = round_2dp(mature_titratable.isoelectric_point());
+    cp.mature_charge_ph74 = round_2dp(mature_titratable.net_charge_at_ph_f64(7.40) as f32);
+    cp.mature_a280_molar = compute_molar_extinction_280(&mature_comp, intent);
+    cp.neo_n_terminus = mature_slice.first().map_or('-', |r| r.to_char());
+    cp.nt_pyroglutamate_risk = cp.cleavage_pos.is_some() && matches!(cp.neo_n_terminus, 'Q' | 'E');
+    cp.mature_n_degron = evaluate_n_degron_audit(mature_slice);
+}
 
 struct ChainEvoFinalizeMeta<'a> {
     execution_mode: ChainAuditExecutionMode,
@@ -90,7 +577,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> (ChainViabilityDto, ChainTwoSliceDiagnostics) {
     let input = parts.input;
-    let chain = input.chain;
+    let chain = input.expressed_chain;
     let bio = parts.bio;
     let annotations = parts.annotations;
     let evo_3d = parts.evo_3d;
@@ -153,7 +640,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
     let cofactor_pocket_mask = evo_3d
         .extra_cofactor_pocket_mask
         .as_deref()
-        .unwrap_or(&input.spine.cofactor_pocket_mask);
+        .unwrap_or(parts.cofactor_pocket_mask.as_ref());
     let diags = attach_variants_and_finalize_diagnostics(
         &mut dto,
         chain.as_polypeptide_slice(),
@@ -181,7 +668,11 @@ pub(super) fn assemble_and_finalize_chain_viability(
             liability_motifs: &liability_motifs_structured,
             cytoplasmic_nterm_alignment: parts.cytoplasmic_nterm_alignment,
         },
-        (nglyc_spans, input.spine, raw_membrane_n_term_topology),
+        (
+            nglyc_spans,
+            parts.quaternary_interface_mask.as_ref(),
+            raw_membrane_n_term_topology,
+        ),
     );
     (dto, diags)
 }
@@ -211,6 +702,7 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop_and_options(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
@@ -222,8 +714,32 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop_and_options(
     IsoelectricBufferAuditDto,
     TerminalBoundaryCapAuditDto,
 ) {
-    let (cleavage_profile, buffer_audit) =
-        evaluate_slice_post_cleavage_buffer_audit(construct_slice, intent, cleavage_opts);
+    evaluate_mature_buffer_and_boundary_caps_with_fusion(
+        construct_slice,
+        intent,
+        cleavage_opts,
+        None,
+        reference_residues,
+    )
+}
+
+fn evaluate_mature_buffer_and_boundary_caps_with_fusion(
+    construct_slice: PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
+    builtin_fusion: Option<BuiltInFusionTagHit>,
+    reference_residues: Option<&[Residue]>,
+) -> (
+    CleavageMatureProfileDto,
+    IsoelectricBufferAuditDto,
+    TerminalBoundaryCapAuditDto,
+) {
+    let (cleavage_profile, buffer_audit) = evaluate_slice_post_cleavage_buffer_audit_with_fusion(
+        construct_slice,
+        intent,
+        cleavage_opts,
+        builtin_fusion,
+    );
     let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference_and_sp(
         construct_slice,
         &cleavage_profile,
@@ -233,14 +749,26 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop_and_options(
     (cleavage_profile, buffer_audit, boundary_cap_audit)
 }
 
-fn evaluate_slice_post_cleavage_buffer_audit(
+fn evaluate_slice_post_cleavage_buffer_audit_with_fusion(
     slice_poly: pvault_core::types::PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     cleavage_opts: CleavageEvalOptions,
+    builtin_fusion: Option<BuiltInFusionTagHit>,
 ) -> (CleavageMatureProfileDto, IsoelectricBufferAuditDto) {
     let slice_residues = slice_poly.residues();
-    let cleavage_profile =
+    let mut cleavage_profile =
         evaluate_cleavage_and_mature_profile_with_options(slice_poly, intent, cleavage_opts);
+    if let Some(hit) = builtin_fusion
+        && hit.terminus == FusionTagTerminus::CTerm
+    {
+        apply_builtin_c_term_fusion_to_cleavage_profile(
+            &mut cleavage_profile,
+            slice_poly,
+            intent,
+            cleavage_opts,
+            hit,
+        );
+    }
     let mature_slice = match cleavage_profile.mature_span {
         None => &[][..],
         Some(_) if cleavage_profile.mature_len == 0 => &[][..],
@@ -266,6 +794,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     cleavage_opts: CleavageEvalOptions,
+    builtin_fusion: Option<BuiltInFusionTagHit>,
     evo_3d: &ChainEvolutionaryAnd3dExtras,
     soluble_core_crop: &SolubleCoreCropDto,
     centroid_residues: Option<&[Residue]>,
@@ -280,11 +809,11 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
         ..cleavage_opts
     };
     let (cleavage_profile, buffer_audit, boundary_cap_audit) =
-        evaluate_mature_buffer_and_boundary_caps_with_crop_and_options(
+        evaluate_mature_buffer_and_boundary_caps_with_fusion(
             construct_slice,
             intent,
             raw_opts,
-            soluble_core_crop,
+            builtin_fusion,
             centroid_residues,
         );
     let cropped_buffer_audit = evaluate_cropped_core_buffer_audit(
@@ -320,10 +849,11 @@ fn evaluate_cropped_core_buffer_audit(
         .max(s0);
     let cropped_opts =
         cleavage_opts.for_cropped_slice(s0, e0, residues.len(), cropped_non_titratable_cys_masked);
-    let (_, buf) = evaluate_slice_post_cleavage_buffer_audit(
+    let (_, buf) = evaluate_slice_post_cleavage_buffer_audit_with_fusion(
         construct_slice.subslice(s0..e0)?,
         intent,
         cropped_opts,
+        None,
     );
     Some(buf)
 }
@@ -434,14 +964,13 @@ fn attach_variants_and_finalize_diagnostics(
     raw_slice: PolypeptideSlice<'_>,
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
-    (nglyc_spans, spine, raw_membrane_n_term_topology): (
+    (nglyc_spans, quaternary_interface_mask, raw_membrane_n_term_topology): (
         &[ConstructSpan1],
-        &PrecomputedChainSpine,
+        &[bool],
         MembraneNTermTopology,
     ),
 ) -> ChainTwoSliceDiagnostics {
     let raw_residues = raw_slice.residues();
-    let quaternary_interface_mask = &spine.quaternary_interface_mask;
     let cropped_core_surface = merge_raw_tail_cysteines_and_snapshot_core(
         &mut chain_dto.surface_audit,
         evo_meta.raw_tail_exposed_free_cysteines,

@@ -1298,7 +1298,10 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
     q_dms.vault_name = Some("sprot2503");
     q_dms.dms_span = Some(cspan(1, 5));
     let err = crate::AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
-        Some(&seq),
+        crate::chain_eval::BatchDmsResidues {
+            batch_ref: Some(&seq),
+            dms_base: Some(&seq),
+        },
         Some(&singleton_hoisted),
         Some(&singleton_ch),
         &q_dms,

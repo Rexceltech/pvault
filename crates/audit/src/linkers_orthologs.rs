@@ -769,6 +769,23 @@ pub(super) fn detect_deterministic_large_n_fusion_tag(
     None
 }
 
+/// Resolves an N-terminal large solubility/purification fusion tag, preferring Wave 1A's
+/// vault-independent [`pvault_core::biophysics::BuiltInFusionTagHit`] and falling back to
+/// `.pdom`-backed [`detect_deterministic_large_n_fusion_tag`] **strictly** when
+/// `builtin_fusion.is_none()` (`INV-W2A-PRESEARCH-FUSION-1`).
+pub(super) fn resolve_large_n_fusion_tag(
+    builtin_fusion: Option<pvault_core::biophysics::BuiltInFusionTagHit>,
+    construct_slice: pvault_core::types::PolypeptideSlice<'_>,
+    sp_override: pvault_core::biophysics::SignalPeptideOverride,
+    pdom_spans: &[LabeledDomainSpan],
+    domain_cover: &[&TransitiveClusterHit],
+) -> Option<pvault_core::biophysics::LargeFusionTagHit> {
+    if let Some(hit) = builtin_fusion {
+        return hit.to_large_fusion_tag_hit();
+    }
+    detect_deterministic_large_n_fusion_tag(construct_slice, sp_override, pdom_spans, domain_cover)
+}
+
 #[inline]
 fn is_pdom_sea_family_name(name: &str) -> bool {
     let trimmed = name.trim();
