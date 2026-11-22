@@ -126,7 +126,7 @@ fn w1b_req1_predicted_sp_clamp_respects_pdom_and_disulfide_and_retracts_below_15
 
     // LYSC_CHICK-like: predicted SP 1..22 slices 4 aa into PF00062 [19..=130] -> clamped to 18
     assert_eq!(
-        evaluate_predicted_sp_clamp(cpos(22), &domain_pf00062, &disulf_cys24),
+        evaluate_predicted_sp_clamp(cpos(22), 147, &domain_pf00062, &disulf_cys24),
         PredictedSpClampOutcome::Clamped {
             raw_cleavage_pos: cpos(22),
             new_cleavage_pos: cpos(18),
@@ -135,7 +135,7 @@ fn w1b_req1_predicted_sp_clamp_respects_pdom_and_disulfide_and_retracts_below_15
 
     // Without .pdom, Cys24 3D disulfide imposes >=2 aa margin -> max_sp_end = 24 - 3 = 21
     assert_eq!(
-        evaluate_predicted_sp_clamp(cpos(23), &[], &disulf_cys24),
+        evaluate_predicted_sp_clamp(cpos(23), 147, &[], &disulf_cys24),
         PredictedSpClampOutcome::Clamped {
             raw_cleavage_pos: cpos(23),
             new_cleavage_pos: cpos(21),
@@ -148,7 +148,36 @@ fn w1b_req1_predicted_sp_clamp_respects_pdom_and_disulfide_and_retracts_below_15
         family_name: Some("PF_EARLY".to_owned()),
     }];
     assert_eq!(
-        evaluate_predicted_sp_clamp(cpos(20), &early_dom, &[]),
+        evaluate_predicted_sp_clamp(cpos(20), 147, &early_dom, &[]),
+        PredictedSpClampOutcome::RetractedBelowMinLength {
+            raw_cleavage_pos: cpos(20),
+        }
+    );
+
+    // Sub-domain starting at aa 1 (`[1..=120]` in 147 aa chain -> `0 < 15`) and 3D disulfide at
+    // aa <= 2 (`0 < 15`) both retract, while a whole-sequence `[1..=147]` full-precursor envelope
+    // (e.g. `Q14118/1-895` Stockholm record) does not erase a real SP.
+    let nterm_dom = [LabeledDomainSpan {
+        span: [1, 120],
+        family_name: Some("PF_NTERM".to_owned()),
+    }];
+    assert_eq!(
+        evaluate_predicted_sp_clamp(cpos(20), 147, &nterm_dom, &[]),
+        PredictedSpClampOutcome::RetractedBelowMinLength {
+            raw_cleavage_pos: cpos(20),
+        }
+    );
+    let full_precursor_env = [LabeledDomainSpan {
+        span: [1, 147],
+        family_name: Some("PF_FULL".to_owned()),
+    }];
+    assert_eq!(
+        evaluate_predicted_sp_clamp(cpos(20), 147, &full_precursor_env, &[]),
+        PredictedSpClampOutcome::Unchanged
+    );
+    let nterm_disulf = [ProtectedCoreAnchor::disulfide_bridge(2, 50, 147)];
+    assert_eq!(
+        evaluate_predicted_sp_clamp(cpos(20), 147, &[], &nterm_disulf),
         PredictedSpClampOutcome::RetractedBelowMinLength {
             raw_cleavage_pos: cpos(20),
         }
@@ -711,6 +740,66 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
     }
     assert_eq!(zn_fwd, vec![zn_g3d.clone()]);
     assert_eq!(zn_rev, vec![zn_g3d]);
+}
+
+#[test]
+fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
+    // Rule 3 (`INV-W1B-COFACTOR-MOTIF-7`): equal-provenance non-PdbHolo synonyms resolve via
+    // deterministic `(label.len(), label)` total order in both insertion orders, while
+    // heteronuclear `[Mo-3Fe-4S]` stays distinct from homonuclear `[4Fe-4S]`.
+    let heme_short = CofactorAnnotationDto {
+        label: "Heme c".to_owned(),
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        provenance: CofactorProvenance::Motif1d,
+        verified_3d: false,
+    };
+    let heme_long = CofactorAnnotationDto {
+        label: "Cytochrome c Heme-Binding CxxCH".to_owned(),
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        provenance: CofactorProvenance::Motif1d,
+        verified_3d: false,
+    };
+    let mut h_fwd = Vec::new();
+    upsert_cofactor_annotation_canonical(&mut h_fwd, heme_short.clone());
+    upsert_cofactor_annotation_canonical(&mut h_fwd, heme_long.clone());
+    let mut h_rev = Vec::new();
+    upsert_cofactor_annotation_canonical(&mut h_rev, heme_long);
+    upsert_cofactor_annotation_canonical(&mut h_rev, heme_short.clone());
+    assert_eq!(h_fwd, vec![heme_short.clone()]);
+    assert_eq!(h_rev, vec![heme_short]);
+
+    let fes_rad_sam = CofactorAnnotationDto {
+        label: "4Fe-4S cluster (Radical SAM)".to_owned(),
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        provenance: CofactorProvenance::Motif1d,
+        verified_3d: false,
+    };
+    let nifq_mo_fes = CofactorAnnotationDto {
+        label: "NifQ [Mo-3Fe-4S] Cofactor Cluster".to_owned(),
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        provenance: CofactorProvenance::Motif1d,
+        verified_3d: false,
+    };
+    let mut mofes_fwd = Vec::new();
+    upsert_cofactor_annotation_canonical(&mut mofes_fwd, fes_rad_sam.clone());
+    upsert_cofactor_annotation_canonical(&mut mofes_fwd, nifq_mo_fes.clone());
+    let mut mofes_rev = Vec::new();
+    upsert_cofactor_annotation_canonical(&mut mofes_rev, nifq_mo_fes.clone());
+    upsert_cofactor_annotation_canonical(&mut mofes_rev, fes_rad_sam.clone());
+    assert_eq!(mofes_fwd.len(), 2);
+    assert_eq!(mofes_rev.len(), 2);
+    assert!(mofes_fwd.contains(&fes_rad_sam) && mofes_fwd.contains(&nifq_mo_fes));
+    assert!(mofes_rev.contains(&fes_rad_sam) && mofes_rev.contains(&nifq_mo_fes));
+}
+
+#[test]
+fn w1b_req3_unverified_1d_cofactor_wording() {
+    let motif_heme = CofactorAnnotationDto {
+        label: "Heme (b-type)".to_owned(),
+        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+        provenance: CofactorProvenance::Motif1d,
+        verified_3d: false,
+    };
 
     // 4. Unverified 1D cofactor bucket MUST NOT claim "verified"
     let mut cof_diags = Vec::new();

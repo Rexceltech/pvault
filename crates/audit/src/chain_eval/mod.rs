@@ -569,6 +569,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         {
             super::crop_3d::evaluate_predicted_sp_clamp(
                 cleavage_pos,
+                u16::try_from(cargo_slice.len()).unwrap_or(u16::MAX),
                 &pre_domak_pdom.spans,
                 &spine.core.anchors,
             )

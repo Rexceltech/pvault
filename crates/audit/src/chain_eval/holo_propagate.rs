@@ -1032,6 +1032,9 @@ pub(crate) fn canonical_cofactor_chemical_group(
         }
         return None;
     }
+    if lower.contains("mo-3fe-4s") || lower.contains("femo") {
+        return None;
+    }
     if lower.contains("fe-s")
         || lower.contains("4fe-4s")
         || lower.contains("2fe-2s")
@@ -1086,13 +1089,16 @@ pub(crate) fn canonical_cofactor_chemical_group(
 }
 
 /// Permutation-invariant, `PdbHolo`-preserving canonical cofactor upsert (`INV-W1B-COFACTOR-MOTIF-7`):
-/// - Exact `(label, cofactor_class)` duplicates merge by taking the higher provenance.
+/// - Exact `(label, cofactor_class)` duplicates merge by taking the higher provenance (and evicting
+///   strictly lower-provenance peers in the same `CanonicalCofactorGroup`).
 /// - Higher provenance (`PdbHolo > Geometry3d > Motif1d`) removes/supersedes all lower-provenance
 ///   entries in the same `CanonicalCofactorGroup` regardless of insertion order (`Heme (b-type)` +
 ///   `HEM` -> `HEM [PdbHolo]`; `Zn2+` + `ZN` -> `ZN [PdbHolo]`).
-/// - Distinct labels at the same provenance tier (e.g. co-bound `PdbHolo` `HEM`+`HEC` or distinct
-///   1D domain cofactors `FeMo-co / 4Fe-4S cluster` + `NifQ [Mo-3Fe-4S] Cofactor Cluster`) are all
-///   preserved.
+/// - Distinct `PdbHolo` CCD codes within the same group (e.g., co-bound `HEM`+`HEC`, `FAD`+`FMN`,
+///   `SF4`+`FES`) are all preserved (merging strictly on exact `(label, cofactor_class)`).
+/// - Equal-provenance non-`PdbHolo` entries (`Motif1d` vs `Motif1d`, `Geometry3d` vs `Geometry3d`)
+///   sharing the same `Some(CanonicalCofactorGroup)` resolve via deterministic total order
+///   `(label.len(), label.as_str())`.
 pub(crate) fn upsert_cofactor_annotation_canonical(
     cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
     ann: crate::dto::CofactorAnnotationDto,
@@ -1130,6 +1136,17 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
         !(e.provenance < ann.provenance
             && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group))
     });
+    if ann.provenance != crate::dto::CofactorProvenance::PdbHolo
+        && let Some(existing) = cofactors.iter_mut().find(|e| {
+            e.provenance == ann.provenance
+                && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
+        })
+    {
+        if (ann.label.len(), ann.label.as_str()) < (existing.label.len(), existing.label.as_str()) {
+            *existing = ann;
+        }
+        return;
+    }
     cofactors.push(ann);
 }
 

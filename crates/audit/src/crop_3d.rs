@@ -64,22 +64,26 @@ pub(crate) enum PredictedSpClampOutcome {
 /// Computes the domain- and 3D-disulfide-safe clamp outcome for a predicted N-terminal SP
 /// cleavage position (`INV-W1B-SP-CLAMP-1`).
 ///
-/// Uses unconditional saturating subtraction over every mature `.pdom` domain start (`start > 1`,
-/// clamping to `start - 1` while skipping `start == 1` precursor-inclusive Pfam / `DomainSlice`
-/// alignments) and every 3D `DisulfideBridge` anchor (`core_start_pos - 3`, leaving `>= 2` mature
-/// residues before the disulfide Cys), retracting the predicted SP when `max_sp_end < 15`.
+/// Uses saturating subtraction over every proper `.pdom` domain start (`start - 1`, skipping only
+/// whole-sequence `[1..=seq_len]` full-precursor envelopes such as `Q14118/1-895` Stockholm records
+/// that encompass both leader and mature chain, while unconditionally clamping every sub-domain
+/// including N-terminal `[1..=end]` where `end < seq_len`) and every 3D `DisulfideBridge` anchor
+/// (`core_start_pos - 3`, leaving `>= 2` mature residues before the disulfide Cys), retracting
+/// the predicted SP when `max_sp_end < 15`.
 #[must_use]
 pub(crate) fn evaluate_predicted_sp_clamp(
     raw_cleavage_pos: ConstructPos1,
+    seq_len: u16,
     pdom_spans: &[LabeledDomainSpan],
     anchors: &[ProtectedCoreAnchor],
 ) -> PredictedSpClampOutcome {
     let raw_end = raw_cleavage_pos.get();
     let mut max_sp_end = u16::MAX;
     for dom in pdom_spans {
-        if dom.span[0] > 1 {
-            max_sp_end = max_sp_end.min(dom.span[0].saturating_sub(1));
+        if dom.span[0] == 1 && dom.span[1] >= seq_len {
+            continue;
         }
+        max_sp_end = max_sp_end.min(dom.span[0].saturating_sub(1));
     }
     for anchor in anchors {
         if anchor.kind == CoreAnchorKind::DisulfideBridge {
