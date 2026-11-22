@@ -24,23 +24,43 @@ pub const EX_CONFIG_EXIT_CODE: i32 = 78;
 pub enum HostCpuIsaPolicy {
     /// Requires `avx2`, `bmi1`, and `bmi2` in `/proc/cpuinfo` `flags`.
     X86_64V3 = 0,
-    /// Requires `asimd`, `crc32`, and `sha2` in `/proc/cpuinfo` `Features` (AWS Graviton / ARMv8.2+).
+    /// Requires baseline `ARMv8` `asimd`, `crc32`, and `sha2` in `/proc/cpuinfo` `Features`.
     Aarch64Asimd = 1,
+    /// Requires portable `ARMv8.2+` (`neoverse-n1`) `asimd`, `crc32`, `sha2`, `atomics`, `asimddp`, and `aes` in `/proc/cpuinfo` `Features`.
+    Aarch64NeoverseN1 = 2,
+    /// Requires `ARMv9.0-A` (`neoverse-v2` / AWS Graviton4 `r8g`) `asimd`, `crc32`, `sha2`, `atomics`, `asimddp`, `aes`, `sve`, `sve2`, `i8mm`, and `bf16` in `/proc/cpuinfo` `Features`.
+    Aarch64NeoverseV2 = 3,
     /// Other architectures or non-Linux targets.
-    Unchecked = 2,
+    Unchecked = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<HostCpuIsaPolicy>>() == 1);
 
 impl HostCpuIsaPolicy {
-    /// Returns the compile-time target ISA verification policy.
+    /// Returns the compile-time target ISA verification policy coupled to the active target CPU flags.
     #[must_use]
     pub const fn current_target() -> Self {
         #[cfg(target_arch = "x86_64")]
         {
             Self::X86_64V3
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "sve2"))]
+        {
+            Self::Aarch64NeoverseV2
+        }
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "dotprod",
+            not(target_feature = "sve2")
+        ))]
+        {
+            Self::Aarch64NeoverseN1
+        }
+        #[cfg(all(
+            target_arch = "aarch64",
+            not(target_feature = "dotprod"),
+            not(target_feature = "sve2")
+        ))]
         {
             Self::Aarch64Asimd
         }
@@ -69,7 +89,20 @@ pub fn verify_cpuinfo_text(
         HostCpuIsaPolicy::Aarch64Asimd => (
             "Features",
             &["asimd", "crc32", "sha2"],
-            "ARMv8.2+ NEON/CRC32/SHA2",
+            "ARMv8+ NEON/CRC32/SHA2",
+        ),
+        HostCpuIsaPolicy::Aarch64NeoverseN1 => (
+            "Features",
+            &["asimd", "crc32", "sha2", "atomics", "asimddp", "aes"],
+            "ARMv8.2+ Neoverse-N1 (NEON/CRC32/SHA2/LSE/DotProd/AES)",
+        ),
+        HostCpuIsaPolicy::Aarch64NeoverseV2 => (
+            "Features",
+            &[
+                "asimd", "crc32", "sha2", "atomics", "asimddp", "aes", "sve", "sve2", "i8mm",
+                "bf16",
+            ],
+            "ARMv9.0-A Neoverse-V2 / AWS Graviton4 (SVE2/I8MM/BF16)",
         ),
         HostCpuIsaPolicy::Unchecked => return Ok(()),
     };
@@ -346,6 +379,48 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_arm.contains("sha2 missing"), "got: {err_arm}");
+
+        let valid_n1 = "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp asimddp\n";
+        assert!(
+            verify_cpuinfo_text(
+                HostCpuIsaPolicy::Aarch64NeoverseN1,
+                valid_n1,
+                "/proc/cpuinfo",
+                "pvault"
+            )
+            .is_ok()
+        );
+
+        let missing_dotprod = "processor\t: 0\nFeatures\t: fp asimd aes sha2 crc32 atomics\n";
+        let err_n1 = verify_cpuinfo_text(
+            HostCpuIsaPolicy::Aarch64NeoverseN1,
+            missing_dotprod,
+            "/proc/cpuinfo",
+            "pvault",
+        )
+        .unwrap_err();
+        assert!(err_n1.contains("asimddp missing"), "got: {err_n1}");
+
+        let valid_graviton4 = "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics asimddp sve sve2 i8mm bf16\n";
+        assert!(
+            verify_cpuinfo_text(
+                HostCpuIsaPolicy::Aarch64NeoverseV2,
+                valid_graviton4,
+                "/proc/cpuinfo",
+                "pvault-server"
+            )
+            .is_ok()
+        );
+
+        let graviton3_no_sve2 = "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics asimddp sve i8mm bf16\n";
+        let err_v2 = verify_cpuinfo_text(
+            HostCpuIsaPolicy::Aarch64NeoverseV2,
+            graviton3_no_sve2,
+            "/proc/cpuinfo",
+            "pvault-server",
+        )
+        .unwrap_err();
+        assert!(err_v2.contains("sve2 missing"), "got: {err_v2}");
 
         // Foreign-architecture `/proc/cpuinfo` without target label is ignored cleanly.
         assert!(

@@ -3,6 +3,7 @@
 use super::Residue;
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 use super::residue_slice_as_u8;
@@ -91,6 +92,7 @@ pub fn step_score_only_row_uniform_scalar(
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 impl ScoreOnlySimdRowState<'_> {
@@ -123,9 +125,9 @@ impl ScoreOnlySimdRowState<'_> {
 }
 
 /// Evaluates the `0..centroid_inner.len()` main columns of a score-only uniform-gap Gotoh DP row
-/// using `x86_64` `AVX2` (8-lane `i32` + 3-step Kogge-Stone tropical prefix scan), `wasm32` `simd128`
-/// (4-lane `i32` + 2-step Kogge-Stone prefix scan), or [`step_score_only_row_uniform_scalar`]
-/// (`INV-DP-TROPICAL-SCAN-SIMD-1`).
+/// using `x86_64` `AVX2` (8-lane `i32` + 3-step Kogge-Stone tropical prefix scan), `aarch64` `NEON`
+/// (4-lane `i32` + 2-step Kogge-Stone prefix scan), `wasm32` `simd128` (4-lane `i32` + 2-step
+/// Kogge-Stone prefix scan), or [`step_score_only_row_uniform_scalar`] (`INV-DP-TROPICAL-SCAN-SIMD-1`).
 #[inline]
 pub fn step_score_only_row_uniform_simd(
     centroid_inner: &[Residue],
@@ -136,12 +138,17 @@ pub fn step_score_only_row_uniform_simd(
     {
         step_score_only_row_uniform_avx2(centroid_inner, params, state);
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        step_score_only_row_uniform_neon(centroid_inner, params, state);
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         step_score_only_row_uniform_wasm_simd128(centroid_inner, params, state);
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -307,6 +314,95 @@ pub(super) fn step_score_only_row_uniform_avx2(
     state.step_scalar_tail(c, inner_len, centroid_inner, params);
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+pub(super) fn step_score_only_row_uniform_neon(
+    centroid_inner: &[Residue],
+    params: ScoreOnlySimdRowParams<'_>,
+    state: &mut ScoreOnlySimdRowState<'_>,
+) {
+    use core::arch::aarch64::{
+        vaddq_s32, vdupq_n_s32, vextq_s32, vgetq_lane_s32, vld1q_s32, vmaxq_s32, vsetq_lane_s32,
+        vst1q_s32,
+    };
+
+    let inner_len = centroid_inner
+        .len()
+        .min(state.h_row.len().saturating_sub(1))
+        .min(state.f_row.len().saturating_sub(1));
+    if inner_len == 0 {
+        return;
+    }
+
+    let q_bias_i32 = i32::from(params.q_bias);
+    let mut sub_lut = [0i32; 32];
+    for (slot, &s) in sub_lut.iter_mut().zip(params.scores_q) {
+        *slot = i32::from(s) + q_bias_i32;
+    }
+
+    let mut prev_h_diag = state.prev_h_diag;
+    let mut e_val = state.e_val;
+    let mut h_left = state.h_left;
+    let mut c = 0usize;
+
+    if inner_len >= 4 {
+        let f_first = params.gap_open.saturating_add(params.gap_ext);
+        let e_first = params.e_open.saturating_add(params.e_ext);
+        let h_ptr = state.h_row.as_mut_ptr();
+        let f_ptr = state.f_row.as_mut_ptr();
+
+        // SAFETY: `neon` is enabled on `aarch64`, and inside `while c + 4 <= inner_len` with
+        // `inner_len <= min(h_row.len() - 1, f_row.len() - 1)`, `h_ptr` and `f_ptr` each have
+        // at least `c + 5` initialized `i32` elements.
+        unsafe {
+            let v_gap_open = vdupq_n_s32(f_first);
+            let v_gap_ext = vdupq_n_s32(params.gap_ext);
+            let v_e_open = vdupq_n_s32(e_first);
+            let v_e_ext = vdupq_n_s32(params.e_ext);
+            let v_2e_ext = vdupq_n_s32(params.e_ext.saturating_mul(2));
+            let v_neg_inf = vdupq_n_s32(params.neg_inf);
+
+            while c + 4 <= inner_len {
+                let sub_arr = [
+                    sub_lut[centroid_inner[c].as_usize()],
+                    sub_lut[centroid_inner[c + 1].as_usize()],
+                    sub_lut[centroid_inner[c + 2].as_usize()],
+                    sub_lut[centroid_inner[c + 3].as_usize()],
+                ];
+                let v_sub = vld1q_s32(sub_arr.as_ptr());
+                let next_prev_h_diag = *h_ptr.add(c + 4);
+                let h_diag = vsetq_lane_s32::<0>(prev_h_diag, vld1q_s32(h_ptr.add(c)));
+                let h_up = vld1q_s32(h_ptr.add(c + 1));
+                let f_prev = vld1q_s32(f_ptr.add(c + 1));
+
+                let f_curr = vmaxq_s32(vaddq_s32(f_prev, v_gap_ext), vaddq_s32(h_up, v_gap_open));
+                vst1q_s32(f_ptr.add(c + 1), f_curr);
+
+                let v_curr = vmaxq_s32(vaddq_s32(h_diag, v_sub), f_curr);
+                let e_in = select_max_i32(e_val + params.e_ext, h_left + e_first);
+                let v_open = vaddq_s32(v_curr, v_e_open);
+                let a = vextq_s32::<3>(vdupq_n_s32(e_in), v_open);
+
+                let s1 = vmaxq_s32(a, vextq_s32::<3>(v_neg_inf, vaddq_s32(a, v_e_ext)));
+                let e_vec = vmaxq_s32(s1, vextq_s32::<2>(v_neg_inf, vaddq_s32(s1, v_2e_ext)));
+
+                let h_curr = vmaxq_s32(v_curr, e_vec);
+                vst1q_s32(h_ptr.add(c + 1), h_curr);
+
+                e_val = vgetq_lane_s32::<3>(e_vec);
+                h_left = vgetq_lane_s32::<3>(h_curr);
+                prev_h_diag = next_prev_h_diag;
+                c += 4;
+            }
+        }
+    }
+
+    state.prev_h_diag = prev_h_diag;
+    state.e_val = e_val;
+    state.h_left = h_left;
+    state.step_scalar_tail(c, inner_len, centroid_inner, params);
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 #[expect(
@@ -333,8 +429,8 @@ pub(super) fn step_score_only_row_uniform_wasm_simd128(
 
     let q_bias_i32 = i32::from(params.q_bias);
     let mut sub_lut = [0i32; 32];
-    for aa_idx in 0..Residue::COUNT {
-        sub_lut[aa_idx] = i32::from(params.scores_q[aa_idx]) + q_bias_i32;
+    for (slot, &s) in sub_lut.iter_mut().zip(params.scores_q) {
+        *slot = i32::from(s) + q_bias_i32;
     }
 
     let mut prev_h_diag = state.prev_h_diag;
@@ -509,6 +605,7 @@ pub fn step_score_only_row_uniform_i16_scalar(
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 impl ScoreOnlySimdRowStateI16<'_> {
@@ -542,8 +639,8 @@ impl ScoreOnlySimdRowStateI16<'_> {
 
 /// Evaluates the `0..centroid_inner.len()` main columns of a 16-bit `i16` score-only uniform-gap
 /// Gotoh DP row using `x86_64` `AVX2` (16-lane `i16` + 4-step Kogge-Stone tropical prefix scan),
-/// `wasm32` `simd128` (8-lane `i16` + 3-step Kogge-Stone prefix scan), or
-/// [`step_score_only_row_uniform_i16_scalar`] (`INV-SIMD-DP-I16`).
+/// `aarch64` `NEON` (8-lane `i16` + 3-step Kogge-Stone prefix scan), `wasm32` `simd128` (8-lane
+/// `i16` + 3-step Kogge-Stone prefix scan), or [`step_score_only_row_uniform_i16_scalar`] (`INV-SIMD-DP-I16`).
 #[inline]
 pub fn step_score_only_row_uniform_i16_simd(
     centroid_inner: &[Residue],
@@ -554,16 +651,42 @@ pub fn step_score_only_row_uniform_i16_simd(
     {
         step_score_only_row_uniform_i16_avx2(centroid_inner, params, state);
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        step_score_only_row_uniform_i16_neon(centroid_inner, params, state);
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         step_score_only_row_uniform_i16_wasm_simd128(centroid_inner, params, state);
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
         step_score_only_row_uniform_i16_scalar(centroid_inner, params, state);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+pub(super) unsafe fn kogge_stone_e_scan_i16_neon(
+    v_open: core::arch::aarch64::int16x8_t,
+    e_in: i16,
+    v_e_ext: core::arch::aarch64::int16x8_t,
+    v_2e_ext: core::arch::aarch64::int16x8_t,
+    v_4e_ext: core::arch::aarch64::int16x8_t,
+    v_floor: core::arch::aarch64::int16x8_t,
+) -> core::arch::aarch64::int16x8_t {
+    use core::arch::aarch64::{vdupq_n_s16, vextq_s16, vmaxq_s16, vqaddq_s16};
+    // SAFETY: `neon` is enabled on `aarch64`; all operations are pure register-to-register
+    // 8-lane signed saturating `i16` arithmetic.
+    unsafe {
+        let a = vextq_s16::<7>(vdupq_n_s16(e_in), v_open);
+        let s1 = vmaxq_s16(a, vextq_s16::<7>(v_floor, vqaddq_s16(a, v_e_ext)));
+        let s2 = vmaxq_s16(s1, vextq_s16::<6>(v_floor, vqaddq_s16(s1, v_2e_ext)));
+        vmaxq_s16(s2, vextq_s16::<4>(v_floor, vqaddq_s16(s2, v_4e_ext)))
     }
 }
 
@@ -832,6 +955,101 @@ pub(super) fn step_score_only_row_uniform_i16_avx2(
     state.step_scalar_tail(c, inner_len, centroid_inner, params);
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+pub(super) fn step_score_only_row_uniform_i16_neon(
+    centroid_inner: &[Residue],
+    params: ScoreOnlySimdRowParamsI16<'_>,
+    state: &mut ScoreOnlySimdRowStateI16<'_>,
+) {
+    use core::arch::aarch64::{
+        vdupq_n_s16, vgetq_lane_s16, vld1q_s16, vmaxq_s16, vqaddq_s16, vsetq_lane_s16, vst1q_s16,
+    };
+
+    let inner_len = centroid_inner
+        .len()
+        .min(state.h_row.len().saturating_sub(1))
+        .min(state.f_row.len().saturating_sub(1));
+    if inner_len == 0 {
+        return;
+    }
+
+    let q_bias_i16 = i16::from(params.q_bias);
+    let mut sub_lut = [0i16; 32];
+    for (slot, &s) in sub_lut.iter_mut().zip(params.scores_q) {
+        *slot = i16::from(s).saturating_add(q_bias_i16);
+    }
+
+    let mut prev_h_diag = state.prev_h_diag;
+    let mut e_val = state.e_val;
+    let mut h_left = state.h_left;
+    let mut c = 0usize;
+
+    if inner_len >= 8 {
+        let f_first = params.gap_open.saturating_add(params.gap_ext);
+        let e_first = params.e_open.saturating_add(params.e_ext);
+        let h_ptr = state.h_row.as_mut_ptr();
+        let f_ptr = state.f_row.as_mut_ptr();
+
+        // SAFETY: `neon` is enabled on `aarch64`, and inside `while c + 8 <= inner_len` with
+        // `inner_len <= min(h_row.len() - 1, f_row.len() - 1)`, `h_ptr` and `f_ptr` each have
+        // at least `c + 9` initialized `i16` elements.
+        unsafe {
+            let v_gap_open = vdupq_n_s16(f_first);
+            let v_gap_ext = vdupq_n_s16(params.gap_ext);
+            let v_e_open = vdupq_n_s16(e_first);
+            let v_e_ext = vdupq_n_s16(params.e_ext);
+            let v_2e_ext = vdupq_n_s16(params.e_ext.saturating_mul(2));
+            let v_4e_ext = vdupq_n_s16(params.e_ext.saturating_mul(4));
+            let v_neg_inf = vdupq_n_s16(params.neg_inf);
+
+            while c + 8 <= inner_len {
+                let sub_arr = [
+                    sub_lut[centroid_inner[c].as_usize()],
+                    sub_lut[centroid_inner[c + 1].as_usize()],
+                    sub_lut[centroid_inner[c + 2].as_usize()],
+                    sub_lut[centroid_inner[c + 3].as_usize()],
+                    sub_lut[centroid_inner[c + 4].as_usize()],
+                    sub_lut[centroid_inner[c + 5].as_usize()],
+                    sub_lut[centroid_inner[c + 6].as_usize()],
+                    sub_lut[centroid_inner[c + 7].as_usize()],
+                ];
+                let v_sub = vld1q_s16(sub_arr.as_ptr());
+                let next_prev_h_diag = *h_ptr.add(c + 8);
+                let h_diag = vsetq_lane_s16::<0>(prev_h_diag, vld1q_s16(h_ptr.add(c)));
+                let h_up = vld1q_s16(h_ptr.add(c + 1));
+                let f_prev = vld1q_s16(f_ptr.add(c + 1));
+
+                let f_curr = vmaxq_s16(vqaddq_s16(f_prev, v_gap_ext), vqaddq_s16(h_up, v_gap_open));
+                vst1q_s16(f_ptr.add(c + 1), f_curr);
+
+                let v_curr = vmaxq_s16(vqaddq_s16(h_diag, v_sub), f_curr);
+                let e_in = select_max_i16(
+                    e_val.saturating_add(params.e_ext),
+                    h_left.saturating_add(e_first),
+                );
+                let v_open = vqaddq_s16(v_curr, v_e_open);
+                let e_vec = kogge_stone_e_scan_i16_neon(
+                    v_open, e_in, v_e_ext, v_2e_ext, v_4e_ext, v_neg_inf,
+                );
+
+                let h_curr = vmaxq_s16(v_curr, e_vec);
+                vst1q_s16(h_ptr.add(c + 1), h_curr);
+
+                e_val = vgetq_lane_s16::<7>(e_vec);
+                h_left = vgetq_lane_s16::<7>(h_curr);
+                prev_h_diag = next_prev_h_diag;
+                c += 8;
+            }
+        }
+    }
+
+    state.prev_h_diag = prev_h_diag;
+    state.e_val = e_val;
+    state.h_left = h_left;
+    state.step_scalar_tail(c, inner_len, centroid_inner, params);
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 #[expect(
@@ -858,8 +1076,8 @@ pub(super) fn step_score_only_row_uniform_i16_wasm_simd128(
 
     let q_bias_i16 = i16::from(params.q_bias);
     let mut sub_lut = [0i16; 32];
-    for aa_idx in 0..Residue::COUNT {
-        sub_lut[aa_idx] = i16::from(params.scores_q[aa_idx]).saturating_add(q_bias_i16);
+    for (slot, &s) in sub_lut.iter_mut().zip(params.scores_q) {
+        *slot = i16::from(s).saturating_add(q_bias_i16);
     }
 
     let mut prev_h_diag = state.prev_h_diag;
@@ -1139,8 +1357,8 @@ pub fn score_uniform_i16_matrix_scalar(
 }
 
 /// Evaluates the full `rows.len() x centroid.len()` 16-bit `i16` score-only uniform-gap Gotoh
-/// dynamic programming matrix using 2-row register-pipelined 16-lane `AVX2`, 8-lane `wasm32 simd128`,
-/// or [`score_uniform_i16_matrix_scalar`] (`INV-SIMD-DP-I16`).
+/// dynamic programming matrix using 2-row register-pipelined 16-lane `AVX2`, 8-lane `aarch64` `NEON`,
+/// 8-lane `wasm32 simd128`, or [`score_uniform_i16_matrix_scalar`] (`INV-SIMD-DP-I16`).
 #[inline]
 pub fn score_uniform_i16_matrix_simd(
     rows: &[PrecomputedSimdRowI16],
@@ -1162,6 +1380,20 @@ pub fn score_uniform_i16_matrix_simd(
         }
         score_uniform_i16_matrix_scalar(rows, centroid, h_row, f_row)
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if !rows.is_empty()
+            && !centroid.is_empty()
+            && centroid.len() <= MAX_I16_SCORE_ONLY_DP_LEN
+            && h_row.len() >= centroid.len() + 9
+            && f_row.len() >= centroid.len() + 9
+        {
+            // SAFETY: `neon` is enabled on `aarch64` and bounds on `centroid`, `h_row`,
+            // and `f_row` are verified above.
+            return unsafe { score_uniform_i16_matrix_neon(rows, centroid, h_row, f_row) };
+        }
+        score_uniform_i16_matrix_scalar(rows, centroid, h_row, f_row)
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         if !rows.is_empty()
@@ -1178,6 +1410,7 @@ pub fn score_uniform_i16_matrix_simd(
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -1598,6 +1831,193 @@ unsafe fn score_uniform_i16_matrix_avx2(
 
             ctx.step_single_row(row, h0, e_open, e_ext, h_ptr, f_ptr);
             q_idx += 1;
+        }
+    }
+
+    i32::from(h_row[centroid_len]).max(0)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+struct NeonUniformDpCtx<'a> {
+    c_chunks: &'a [core::arch::aarch64::uint8x8_t],
+    v_f_open_last: core::arch::aarch64::int16x8_t,
+    v_f_ext_last: core::arch::aarch64::int16x8_t,
+    v_last_mask: core::arch::aarch64::uint16x8_t,
+    v_neg_inf: core::arch::aarch64::int16x8_t,
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+impl NeonUniformDpCtx<'_> {
+    #[inline]
+    unsafe fn step_row(
+        &self,
+        row: &PrecomputedSimdRowI16,
+        h0: i16,
+        e_open: i16,
+        e_ext: i16,
+        h_ptr: *mut i16,
+        f_ptr: *mut i16,
+    ) {
+        use core::arch::aarch64::{
+            uint8x16x2_t, vbslq_s16, vdupq_n_s16, vgetq_lane_s16, vld1q_s16, vld1q_u8, vmaxq_s16,
+            vmovl_s8, vqaddq_s16, vqtbl2_u8, vreinterpret_s8_u8, vsetq_lane_s16, vst1q_s16,
+        };
+
+        let num_blocks = self.c_chunks.len();
+
+        // SAFETY: `neon` is enabled on `aarch64`; caller guarantees `h_ptr` and `f_ptr` have
+        // `>= centroid_len + 9` elements (`>= num_blocks * 8 + 1`).
+        unsafe {
+            let f_first = row.gap_open.saturating_add(row.gap_ext);
+            let e_first = e_open.saturating_add(e_ext);
+            let lut_tbl = uint8x16x2_t(
+                vld1q_u8(row.lut_lo.as_ptr().cast::<u8>()),
+                vld1q_u8(row.lut_hi.as_ptr().cast::<u8>()),
+            );
+            let v_f_open = vdupq_n_s16(f_first);
+            let v_f_ext = vdupq_n_s16(row.gap_ext);
+            let v_f_open_tail = vbslq_s16(self.v_last_mask, self.v_f_open_last, v_f_open);
+            let v_f_ext_tail = vbslq_s16(self.v_last_mask, self.v_f_ext_last, v_f_ext);
+            let v_e_open = vdupq_n_s16(e_first);
+            let v_e_ext = vdupq_n_s16(e_ext);
+            let v_2e_ext = vdupq_n_s16(e_ext.saturating_mul(2));
+            let v_4e_ext = vdupq_n_s16(e_ext.saturating_mul(4));
+
+            let mut prev_h_diag = *h_ptr;
+            *h_ptr = h0;
+            *f_ptr = NEG_INF_I16;
+
+            let mut e_val = NEG_INF_I16;
+            let mut h_left = h0;
+
+            for (b, &c_bytes) in self.c_chunks.iter().enumerate().take(num_blocks) {
+                let col_offset = b * 8;
+                let (cur_f_open, cur_f_ext) = if b + 1 == num_blocks {
+                    (v_f_open_tail, v_f_ext_tail)
+                } else {
+                    (v_f_open, v_f_ext)
+                };
+
+                let next_prev_h_diag = *h_ptr.add(col_offset + 8);
+                let h_diag = vsetq_lane_s16::<0>(prev_h_diag, vld1q_s16(h_ptr.add(col_offset)));
+                let h_up = vld1q_s16(h_ptr.add(col_offset + 1));
+                let f_prev = vld1q_s16(f_ptr.add(col_offset + 1));
+
+                let v_sub = vmovl_s8(vreinterpret_s8_u8(vqtbl2_u8(lut_tbl, c_bytes)));
+
+                let f_curr = vmaxq_s16(vqaddq_s16(f_prev, cur_f_ext), vqaddq_s16(h_up, cur_f_open));
+                vst1q_s16(f_ptr.add(col_offset + 1), f_curr);
+
+                let v_curr = vmaxq_s16(vqaddq_s16(h_diag, v_sub), f_curr);
+                let e_in =
+                    select_max_i16(e_val.saturating_add(e_ext), h_left.saturating_add(e_first));
+                let v_open = vqaddq_s16(v_curr, v_e_open);
+                let e_vec = kogge_stone_e_scan_i16_neon(
+                    v_open,
+                    e_in,
+                    v_e_ext,
+                    v_2e_ext,
+                    v_4e_ext,
+                    self.v_neg_inf,
+                );
+
+                let h_curr = vmaxq_s16(v_curr, e_vec);
+                vst1q_s16(h_ptr.add(col_offset + 1), h_curr);
+
+                e_val = vgetq_lane_s16::<7>(e_vec);
+                h_left = vgetq_lane_s16::<7>(h_curr);
+                prev_h_diag = next_prev_h_diag;
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "last_lane is masked by & 7 (0..=7) which fits strictly in i16"
+)]
+unsafe fn score_uniform_i16_matrix_neon(
+    rows: &[PrecomputedSimdRowI16],
+    centroid: &[Residue],
+    h_row: &mut [i16],
+    f_row: &mut [i16],
+) -> i32 {
+    use core::arch::aarch64::{vceqq_s16, vdup_n_u8, vdupq_n_s16, vld1_u8, vld1q_s16};
+
+    const GAP_EXT_I16: i16 = -1;
+    const MAX_BLOCKS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 8;
+    const LANE_IDS: [i16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+    let query_len = rows.len();
+    let centroid_len = centroid.len();
+    let free_query_overhang = true;
+    let free_target_overhang = true;
+    if free_target_overhang {
+        h_row[centroid_len] = NEG_INF_I16;
+    }
+
+    let num_blocks = centroid_len.div_ceil(8);
+    let full_blocks = centroid_len / 8;
+    let rem = centroid_len & 7;
+    let c_u8 = residue_slice_as_u8(centroid);
+    let c_ptr = c_u8.as_ptr();
+
+    // SAFETY: `centroid_len <= MAX_I16_SCORE_ONLY_DP_LEN` (`1024`), so `num_blocks <= MAX_BLOCKS` (`128`),
+    // and `neon` is enabled on `aarch64`.
+    unsafe {
+        let mut c_chunks = [vdup_n_u8(0); MAX_BLOCKS];
+        for (b, slot) in c_chunks.iter_mut().enumerate().take(full_blocks) {
+            *slot = vld1_u8(c_ptr.add(b * 8));
+        }
+        if rem != 0 {
+            let mut tail_c = [0u8; 8];
+            tail_c[..rem].copy_from_slice(&c_u8[full_blocks * 8..]);
+            c_chunks[full_blocks] = vld1_u8(tail_c.as_ptr());
+        }
+
+        let last_lane = ((centroid_len - 1) & 7) as i16;
+        let v_last_mask = vceqq_s16(vld1q_s16(LANE_IDS.as_ptr()), vdupq_n_s16(last_lane));
+        let (f_open_last, f_ext_last) = if free_query_overhang {
+            (0i16, 0i16)
+        } else {
+            (GAP_EXT_I16, GAP_EXT_I16)
+        };
+        let ctx = NeonUniformDpCtx {
+            c_chunks: &c_chunks[..num_blocks],
+            v_f_open_last: vdupq_n_s16(f_open_last),
+            v_f_ext_last: vdupq_n_s16(f_ext_last),
+            v_last_mask,
+            v_neg_inf: vdupq_n_s16(NEG_INF_I16),
+        };
+
+        let h_ptr = h_row.as_mut_ptr();
+        let f_ptr = f_row.as_mut_ptr();
+
+        for (q_idx, row) in rows.iter().enumerate() {
+            let is_last_q = q_idx + 1 == query_len;
+            let h0 = if free_query_overhang {
+                if is_last_q { NEG_INF_I16 } else { 0i16 }
+            } else {
+                i16::try_from(q_idx + 1)
+                    .unwrap_or(i16::MAX)
+                    .saturating_mul(GAP_EXT_I16)
+            };
+            let (e_open, e_ext) = if is_last_q {
+                if free_target_overhang {
+                    (0i16, 0i16)
+                } else if free_query_overhang {
+                    (row.gap_open, row.gap_ext)
+                } else {
+                    (GAP_EXT_I16, GAP_EXT_I16)
+                }
+            } else {
+                (row.gap_open, row.gap_ext)
+            };
+
+            ctx.step_row(row, h0, e_open, e_ext, h_ptr, f_ptr);
         }
     }
 
@@ -2161,8 +2581,8 @@ pub fn score_striped_pssm_i16_scalar(profile: &StripedPssmProfileI16, centroid: 
 }
 
 /// Evaluates the column-outer vertical Farrar striped 16-bit `i16` PSSM Gotoh DP recurrence
-/// using 16-lane `x86_64` `AVX2`, `2 x 8`-lane `wasm32` `simd128`, or [`score_striped_pssm_i16_scalar`]
-/// (`INV-WAVE6-STRIPED-PSSM-DP-3`).
+/// using 16-lane `x86_64` `AVX2`, `2 x 8`-lane `aarch64` `NEON`, `2 x 8`-lane `wasm32` `simd128`,
+/// or [`score_striped_pssm_i16_scalar`] (`INV-WAVE6-STRIPED-PSSM-DP-3`).
 #[inline]
 #[must_use]
 pub fn score_striped_pssm_i16_simd(profile: &StripedPssmProfileI16, centroid: &[Residue]) -> i32 {
@@ -2177,6 +2597,14 @@ pub fn score_striped_pssm_i16_simd(profile: &StripedPssmProfileI16, centroid: &[
         }
         score_striped_pssm_i16_scalar(profile, centroid)
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if centroid.len() <= MAX_I16_SCORE_ONLY_DP_LEN {
+            // SAFETY: `neon` is enabled on `aarch64` and `profile.num_segs <= 64`.
+            return unsafe { score_striped_pssm_i16_neon(profile, centroid) };
+        }
+        score_striped_pssm_i16_scalar(profile, centroid)
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         if centroid.len() <= MAX_I16_SCORE_ONLY_DP_LEN {
@@ -2187,6 +2615,7 @@ pub fn score_striped_pssm_i16_simd(profile: &StripedPssmProfileI16, centroid: &[
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -2238,6 +2667,7 @@ unsafe fn horizontal_max_i16_avx2(v: core::arch::x86_64::__m256i) -> i16 {
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 #[derive(Copy, Clone)]
@@ -2414,6 +2844,255 @@ unsafe fn score_striped_pssm_i16_avx2(
             core::ptr::from_mut(&mut last_seg).cast::<__m256i>(),
             v_h[profile.last_q_seg],
         );
+        i32::from(last_seg.0[profile.last_q_lane]).max(0)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[derive(Copy, Clone)]
+struct NeonVecI16Pair {
+    lo: core::arch::aarch64::int16x8_t,
+    hi: core::arch::aarch64::int16x8_t,
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+impl NeonVecI16Pair {
+    #[inline]
+    unsafe fn splat(val: i16) -> Self {
+        // SAFETY: `neon` is enabled on `aarch64`.
+        let v = unsafe { core::arch::aarch64::vdupq_n_s16(val) };
+        Self { lo: v, hi: v }
+    }
+
+    #[inline]
+    unsafe fn load(v: &SimdVecI16) -> Self {
+        use core::arch::aarch64::vld1q_s16;
+        let ptr = v.0.as_ptr();
+        // SAFETY: `v.0` has 16 initialized `i16` elements (`32` bytes), and `neon` is enabled.
+        unsafe {
+            Self {
+                lo: vld1q_s16(ptr),
+                hi: vld1q_s16(ptr.add(8)),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn store(self, out: &mut SimdVecI16) {
+        use core::arch::aarch64::vst1q_s16;
+        let ptr = out.0.as_mut_ptr();
+        // SAFETY: `out.0` has 16 writable `i16` elements (`32` bytes), and `neon` is enabled.
+        unsafe {
+            vst1q_s16(ptr, self.lo);
+            vst1q_s16(ptr.add(8), self.hi);
+        }
+    }
+
+    #[inline]
+    unsafe fn shift_left_1_lane(self, lane0: i16) -> Self {
+        use core::arch::aarch64::{vdupq_n_s16, vextq_s16};
+        // SAFETY: `neon` is enabled on `aarch64`; pure register shifts.
+        unsafe {
+            Self {
+                lo: vextq_s16::<7>(vdupq_n_s16(lane0), self.lo),
+                hi: vextq_s16::<7>(self.lo, self.hi),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn adds(self, rhs: Self) -> Self {
+        use core::arch::aarch64::vqaddq_s16;
+        // SAFETY: `neon` is enabled on `aarch64`.
+        unsafe {
+            Self {
+                lo: vqaddq_s16(self.lo, rhs.lo),
+                hi: vqaddq_s16(self.hi, rhs.hi),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn max(self, rhs: Self) -> Self {
+        use core::arch::aarch64::vmaxq_s16;
+        // SAFETY: `neon` is enabled on `aarch64`.
+        unsafe {
+            Self {
+                lo: vmaxq_s16(self.lo, rhs.lo),
+                hi: vmaxq_s16(self.hi, rhs.hi),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn blend_valid(self, mask: Self, neg_inf: Self) -> Self {
+        use core::arch::aarch64::{vbslq_s16, vreinterpretq_u16_s16};
+        // SAFETY: `neon` is enabled on `aarch64`; `mask` lanes are `-1` (`0xFFFF`) or `0`.
+        unsafe {
+            Self {
+                lo: vbslq_s16(vreinterpretq_u16_s16(mask.lo), self.lo, neg_inf.lo),
+                hi: vbslq_s16(vreinterpretq_u16_s16(mask.hi), self.hi, neg_inf.hi),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn any_lane_gt(self, rhs: Self) -> bool {
+        use core::arch::aarch64::{vcgtq_s16, vmaxvq_u16, vorrq_u16};
+        // SAFETY: `neon` is enabled on `aarch64`.
+        unsafe {
+            let gt = vorrq_u16(vcgtq_s16(self.lo, rhs.lo), vcgtq_s16(self.hi, rhs.hi));
+            vmaxvq_u16(gt) != 0
+        }
+    }
+
+    #[inline]
+    unsafe fn horizontal_max(self) -> i16 {
+        use core::arch::aarch64::{vmaxq_s16, vmaxvq_s16};
+        // SAFETY: `neon` is enabled on `aarch64`.
+        unsafe { vmaxvq_s16(vmaxq_s16(self.lo, self.hi)) }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+unsafe fn eval_striped_col_neon(
+    num_segs: usize,
+    v_h: &mut [NeonVecI16Pair],
+    v_e: &mut [NeonVecI16Pair],
+    p: StripedColStepParams<'_>,
+) {
+    // SAFETY: Caller guarantees all slices have length `>= num_segs` and `neon` is enabled.
+    unsafe {
+        let v_neg_inf = NeonVecI16Pair::splat(NEG_INF_I16);
+        let mut v_diag = v_h[num_segs - 1].shift_left_1_lane(p.h_0_prev);
+        let mut v_f = v_neg_inf.shift_left_1_lane(p.f_init_0);
+
+        for seg in 0..num_segs {
+            let h_prev = v_h[seg];
+            let e_curr = v_e[seg]
+                .adds(NeonVecI16Pair::load(&p.e_ext[seg]))
+                .max(h_prev.adds(NeonVecI16Pair::load(&p.e_open[seg])));
+            v_e[seg] = e_curr;
+            let w_curr = v_diag
+                .adds(NeonVecI16Pair::load(&p.sub_row[seg]))
+                .max(e_curr);
+            let h_curr = w_curr.max(v_f);
+            v_h[seg] = h_curr;
+            v_f = v_f
+                .adds(NeonVecI16Pair::load(&p.nf_ext[seg]))
+                .max(h_curr.adds(NeonVecI16Pair::load(&p.nf_open[seg])));
+            v_diag = h_prev;
+        }
+
+        v_f = v_f.shift_left_1_lane(NEG_INF_I16);
+        let mut seg = 0usize;
+        loop {
+            let old_h = v_h[seg];
+            let thresh = old_h.adds(NeonVecI16Pair::load(&p.nf_open[seg]));
+            v_h[seg] = old_h.max(v_f);
+            v_f = v_f.adds(NeonVecI16Pair::load(&p.nf_ext[seg]));
+            if !v_f.any_lane_gt(thresh) {
+                break;
+            }
+            seg += 1;
+            if seg == num_segs {
+                seg = 0;
+                v_f = v_f.shift_left_1_lane(NEG_INF_I16);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+unsafe fn score_striped_pssm_i16_neon(
+    profile: &StripedPssmProfileI16,
+    centroid: &[Residue],
+) -> i32 {
+    const MAX_SEGS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 16;
+    let centroid_len = centroid.len();
+    let num_segs = profile.num_segs;
+    let free_query_overhang = true;
+    let free_target_overhang = true;
+    let (e_open, e_ext) = profile.select_e_gap_vecs(centroid_len);
+    let h_init = if free_query_overhang {
+        &profile.h_init_free_query
+    } else {
+        &profile.h_init_penalized
+    };
+
+    // SAFETY: `num_segs <= MAX_SEGS` (`64`), and `neon` is enabled on `aarch64`.
+    unsafe {
+        let v_neg_inf = NeonVecI16Pair::splat(NEG_INF_I16);
+        let mut v_h = [v_neg_inf; MAX_SEGS];
+        let mut v_e = [v_neg_inf; MAX_SEGS];
+        for seg in 0..num_segs {
+            v_h[seg] = NeonVecI16Pair::load(&h_init[seg]);
+        }
+        let mut h_0_prev = 0i16;
+
+        for (c_idx, &c_res) in centroid.iter().enumerate() {
+            let is_last_col = c_idx + 1 == centroid_len;
+            let h_0_curr = if free_target_overhang {
+                if is_last_col { NEG_INF_I16 } else { 0i16 }
+            } else {
+                -i16::try_from(c_idx + 1).unwrap_or(i16::MAX)
+            };
+            let aa = c_res.as_usize();
+            let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+
+            if is_last_col && free_query_overhang {
+                let mut v_diag = v_h[num_segs - 1].shift_left_1_lane(h_0_prev);
+                let mut v_max_w = v_neg_inf;
+                for seg in 0..num_segs {
+                    let h_prev = v_h[seg];
+                    let e_curr = v_e[seg]
+                        .adds(NeonVecI16Pair::load(&e_ext[seg]))
+                        .max(h_prev.adds(NeonVecI16Pair::load(&e_open[seg])));
+                    let w_curr = v_diag
+                        .adds(NeonVecI16Pair::load(&sub_row[seg]))
+                        .max(e_curr)
+                        .blend_valid(NeonVecI16Pair::load(&profile.valid_q_mask[seg]), v_neg_inf);
+                    v_max_w = v_max_w.max(w_curr);
+                    v_diag = h_prev;
+                }
+                return i32::from(select_max_i16(v_max_w.horizontal_max(), h_0_curr)).max(0);
+            }
+
+            let (nf_open, nf_ext, col_first_f_open) = if is_last_col {
+                (
+                    &profile.last_col_next_f_open[..num_segs],
+                    &profile.last_col_next_f_ext[..num_segs],
+                    -1i16,
+                )
+            } else {
+                (
+                    &profile.next_f_open[..num_segs],
+                    &profile.next_f_ext[..num_segs],
+                    profile.first_row_f_open,
+                )
+            };
+            let f_init_0 = h_0_curr.saturating_add(col_first_f_open);
+            eval_striped_col_neon(
+                num_segs,
+                &mut v_h[..num_segs],
+                &mut v_e[..num_segs],
+                StripedColStepParams {
+                    sub_row,
+                    e_open,
+                    e_ext,
+                    nf_open,
+                    nf_ext,
+                    h_0_prev,
+                    f_init_0,
+                },
+            );
+            h_0_prev = h_0_curr;
+        }
+
+        let mut last_seg = SimdVecI16::ZERO;
+        v_h[profile.last_q_seg].store(&mut last_seg);
         i32::from(last_seg.0[profile.last_q_lane]).max(0)
     }
 }
@@ -2674,22 +3353,52 @@ unsafe fn score_striped_pssm_i16_wasm_simd128(
 /// Branchless 16-lane `u16` bitmask hit accumulator (`INV-KMER-MULTISCORER-L1-1`).
 ///
 /// Accumulates per-scorer exact 3-mer hit counts across 16 queries simultaneously
-/// using a 256-bit `AVX2` register (`16 x u16`), two 128-bit `wasm32` `simd128` registers
-/// (`2 x 8 x u16`), or a `[u16; 16]` array, eliminating data-dependent branch mispredictions.
+/// using a 256-bit `AVX2` register (`16 x u16`), two 128-bit `aarch64` `NEON` registers
+/// (`2 x 8 x u16`), two 128-bit `wasm32` `simd128` registers (`2 x 8 x u16`), or a `[u16; 16]`
+/// array, eliminating data-dependent branch mispredictions.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct SimdBitmaskCounter16 {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     counts: core::arch::x86_64::__m256i,
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    lo: core::arch::aarch64::uint16x8_t,
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    hi: core::arch::aarch64::uint16x8_t,
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     lo: core::arch::wasm32::v128,
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     hi: core::arch::wasm32::v128,
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     counts: [u16; 16],
 }
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const NEON_BIT_MASKS_LO: [u16; 8] = [
+    1 << 0,
+    1 << 1,
+    1 << 2,
+    1 << 3,
+    1 << 4,
+    1 << 5,
+    1 << 6,
+    1 << 7,
+];
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const NEON_BIT_MASKS_HI: [u16; 8] = [
+    1 << 8,
+    1 << 9,
+    1 << 10,
+    1 << 11,
+    1 << 12,
+    1 << 13,
+    1 << 14,
+    1 << 15,
+];
 
 impl SimdBitmaskCounter16 {
     /// Creates a zero-initialized 16-lane `u16` bitmask hit accumulator.
@@ -2702,6 +3411,12 @@ impl SimdBitmaskCounter16 {
             let counts = unsafe { core::arch::x86_64::_mm256_setzero_si256() };
             Self { counts }
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            // SAFETY: `neon` is enabled on this `aarch64` build.
+            let zero = unsafe { core::arch::aarch64::vdupq_n_u16(0) };
+            Self { lo: zero, hi: zero }
+        }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             let zero = core::arch::wasm32::u16x8_splat(0);
@@ -2709,6 +3424,7 @@ impl SimdBitmaskCounter16 {
         }
         #[cfg(not(any(
             all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "aarch64", target_feature = "neon"),
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
         {
@@ -2716,46 +3432,17 @@ impl SimdBitmaskCounter16 {
         }
     }
 
-    /// Branchlessly tests all 16 bits of `mask` in parallel and increments each lane `s in 0..16`
-    /// where `(mask & (1 << s)) != 0` by `1`.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[inline]
-    pub(crate) fn accumulate_mask(&mut self, mask: u16) {
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        {
-            use core::arch::x86_64::{
-                _mm256_and_si256, _mm256_cmpeq_epi16, _mm256_set1_epi16, _mm256_setr_epi16,
-                _mm256_sub_epi16,
-            };
-            // SAFETY: `target_feature = "avx2"` is enabled on this `x86_64` build; all operations
-            // are pure register-to-register `16 x u16` SIMD arithmetic.
-            unsafe {
-                let bit_masks = _mm256_setr_epi16(
-                    1 << 0,
-                    1 << 1,
-                    1 << 2,
-                    1 << 3,
-                    1 << 4,
-                    1 << 5,
-                    1 << 6,
-                    1 << 7,
-                    1 << 8,
-                    1 << 9,
-                    1 << 10,
-                    1 << 11,
-                    1 << 12,
-                    1 << 13,
-                    1 << 14,
-                    -32768i16,
-                );
-                let v_m = _mm256_set1_epi16(mask.cast_signed());
-                let v_hit = _mm256_cmpeq_epi16(_mm256_and_si256(v_m, bit_masks), bit_masks);
-                self.counts = _mm256_sub_epi16(self.counts, v_hit);
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            use core::arch::wasm32::{u16x8, u16x8_eq, u16x8_splat, u16x8_sub, v128_and};
-            let mask_lo = u16x8(
+    fn accumulate_masks_slice_avx2(&mut self, masks: &[u16]) {
+        use core::arch::x86_64::{
+            _mm256_and_si256, _mm256_cmpeq_epi16, _mm256_set1_epi16, _mm256_setr_epi16,
+            _mm256_sub_epi16,
+        };
+        // SAFETY: `target_feature = "avx2"` is enabled on this `x86_64` build; all operations
+        // are pure register-to-register `16 x u16` SIMD arithmetic.
+        unsafe {
+            let bit_masks = _mm256_setr_epi16(
                 1 << 0,
                 1 << 1,
                 1 << 2,
@@ -2764,8 +3451,6 @@ impl SimdBitmaskCounter16 {
                 1 << 5,
                 1 << 6,
                 1 << 7,
-            );
-            let mask_hi = u16x8(
                 1 << 8,
                 1 << 9,
                 1 << 10,
@@ -2773,22 +3458,93 @@ impl SimdBitmaskCounter16 {
                 1 << 12,
                 1 << 13,
                 1 << 14,
-                1 << 15,
+                -32768i16,
             );
-            let v_m = u16x8_splat(mask);
+            let mut acc = self.counts;
+            for &m in masks {
+                let v_m = _mm256_set1_epi16(m.cast_signed());
+                let v_hit = _mm256_cmpeq_epi16(_mm256_and_si256(v_m, bit_masks), bit_masks);
+                acc = _mm256_sub_epi16(acc, v_hit);
+            }
+            self.counts = acc;
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline]
+    fn accumulate_masks_slice_neon(&mut self, masks: &[u16]) {
+        use core::arch::aarch64::{vdupq_n_u16, vld1q_u16, vsubq_u16, vtstq_u16};
+        // SAFETY: `neon` is enabled on `aarch64`; `NEON_BIT_MASKS_LO`/`HI` are 8-element `[u16; 8]`
+        // arrays and `vtstq_u16` yields `0xFFFF` (`-1` mod 2^16) iff the corresponding bit is set.
+        unsafe {
+            let mask_lo = vld1q_u16(NEON_BIT_MASKS_LO.as_ptr());
+            let mask_hi = vld1q_u16(NEON_BIT_MASKS_HI.as_ptr());
+            let mut lo = self.lo;
+            let mut hi = self.hi;
+            for &m in masks {
+                let v_m = vdupq_n_u16(m);
+                lo = vsubq_u16(lo, vtstq_u16(v_m, mask_lo));
+                hi = vsubq_u16(hi, vtstq_u16(v_m, mask_hi));
+            }
+            self.lo = lo;
+            self.hi = hi;
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    fn accumulate_masks_slice_wasm(&mut self, masks: &[u16]) {
+        use core::arch::wasm32::{u16x8, u16x8_eq, u16x8_splat, u16x8_sub, v128_and};
+        let mask_lo = u16x8(
+            1 << 0,
+            1 << 1,
+            1 << 2,
+            1 << 3,
+            1 << 4,
+            1 << 5,
+            1 << 6,
+            1 << 7,
+        );
+        let mask_hi = u16x8(
+            1 << 8,
+            1 << 9,
+            1 << 10,
+            1 << 11,
+            1 << 12,
+            1 << 13,
+            1 << 14,
+            1 << 15,
+        );
+        let mut lo = self.lo;
+        let mut hi = self.hi;
+        for &m in masks {
+            let v_m = u16x8_splat(m);
             let hit_lo = u16x8_eq(v128_and(v_m, mask_lo), mask_lo);
             let hit_hi = u16x8_eq(v128_and(v_m, mask_hi), mask_hi);
-            self.lo = u16x8_sub(self.lo, hit_lo);
-            self.hi = u16x8_sub(self.hi, hit_hi);
+            lo = u16x8_sub(lo, hit_lo);
+            hi = u16x8_sub(hi, hit_hi);
         }
+        self.lo = lo;
+        self.hi = hi;
+    }
+
+    /// Branchlessly tests all 16 bits of `mask` in parallel and increments each lane `s in 0..16`
+    /// where `(mask & (1 << s)) != 0` by `1`.
+    #[inline]
+    pub(crate) fn accumulate_mask(&mut self, mask: u16) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        self.accumulate_masks_slice_avx2(&[mask]);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        self.accumulate_masks_slice_neon(&[mask]);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        self.accumulate_masks_slice_wasm(&[mask]);
         #[cfg(not(any(
             all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "aarch64", target_feature = "neon"),
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
-        {
-            for (i, slot) in self.counts.iter_mut().enumerate() {
-                *slot = slot.wrapping_add((mask >> i) & 1);
-            }
+        for (i, slot) in self.counts.iter_mut().enumerate() {
+            *slot = slot.wrapping_add((mask >> i) & 1);
         }
     }
 
@@ -2798,84 +3554,18 @@ impl SimdBitmaskCounter16 {
     #[inline]
     pub(crate) fn accumulate_masks_8(&mut self, masks: [u16; 8]) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        {
-            use core::arch::x86_64::{
-                _mm256_and_si256, _mm256_cmpeq_epi16, _mm256_set1_epi16, _mm256_setr_epi16,
-                _mm256_sub_epi16,
-            };
-            // SAFETY: `target_feature = "avx2"` is enabled on this `x86_64` build; all operations
-            // are pure register-to-register `16 x u16` SIMD arithmetic.
-            unsafe {
-                let bit_masks = _mm256_setr_epi16(
-                    1 << 0,
-                    1 << 1,
-                    1 << 2,
-                    1 << 3,
-                    1 << 4,
-                    1 << 5,
-                    1 << 6,
-                    1 << 7,
-                    1 << 8,
-                    1 << 9,
-                    1 << 10,
-                    1 << 11,
-                    1 << 12,
-                    1 << 13,
-                    1 << 14,
-                    -32768i16,
-                );
-                let mut acc = self.counts;
-                for m in masks {
-                    let v_m = _mm256_set1_epi16(m.cast_signed());
-                    let v_hit = _mm256_cmpeq_epi16(_mm256_and_si256(v_m, bit_masks), bit_masks);
-                    acc = _mm256_sub_epi16(acc, v_hit);
-                }
-                self.counts = acc;
-            }
-        }
+        self.accumulate_masks_slice_avx2(&masks);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        self.accumulate_masks_slice_neon(&masks);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            use core::arch::wasm32::{u16x8, u16x8_eq, u16x8_splat, u16x8_sub, v128_and};
-            let mask_lo = u16x8(
-                1 << 0,
-                1 << 1,
-                1 << 2,
-                1 << 3,
-                1 << 4,
-                1 << 5,
-                1 << 6,
-                1 << 7,
-            );
-            let mask_hi = u16x8(
-                1 << 8,
-                1 << 9,
-                1 << 10,
-                1 << 11,
-                1 << 12,
-                1 << 13,
-                1 << 14,
-                1 << 15,
-            );
-            let mut lo = self.lo;
-            let mut hi = self.hi;
-            for m in masks {
-                let v_m = u16x8_splat(m);
-                let hit_lo = u16x8_eq(v128_and(v_m, mask_lo), mask_lo);
-                let hit_hi = u16x8_eq(v128_and(v_m, mask_hi), mask_hi);
-                lo = u16x8_sub(lo, hit_lo);
-                hi = u16x8_sub(hi, hit_hi);
-            }
-            self.lo = lo;
-            self.hi = hi;
-        }
+        self.accumulate_masks_slice_wasm(&masks);
         #[cfg(not(any(
             all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "aarch64", target_feature = "neon"),
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
-        {
-            for m in masks {
-                self.accumulate_mask(m);
-            }
+        for m in masks {
+            self.accumulate_mask(m);
         }
     }
 
@@ -2900,6 +3590,15 @@ impl SimdBitmaskCounter16 {
                 _mm256_storeu_si256(out.as_mut_ptr().cast::<__m256i>(), self.counts);
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use core::arch::aarch64::vst1q_u16;
+            // SAFETY: `out` is a mutable `[u16; 16]` (`32` bytes), so two 128-bit NEON stores at `0` and `8` are in-bounds.
+            unsafe {
+                vst1q_u16(out.as_mut_ptr(), self.lo);
+                vst1q_u16(out.as_mut_ptr().add(8), self.hi);
+            }
+        }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use core::arch::wasm32::{v128, v128_store};
@@ -2911,6 +3610,7 @@ impl SimdBitmaskCounter16 {
         }
         #[cfg(not(any(
             all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "aarch64", target_feature = "neon"),
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
         {

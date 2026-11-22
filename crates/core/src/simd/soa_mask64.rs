@@ -278,8 +278,9 @@ pub const fn first_mismatch_offset_scalar(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// Returns the index of the first differing byte between `a` and `b` (or `a.len().min(b.len())`
-/// if all bytes match) using 32-byte `AVX2` (`_mm256_cmpeq_epi8` + `trailing_zeros`) and 8-byte
-/// `u64` SWAR word comparisons (`(wa ^ wb).trailing_zeros() / 8`).
+/// if all bytes match) using 32-byte `AVX2` (`_mm256_cmpeq_epi8` + `trailing_zeros`), 16-byte
+/// `aarch64` `NEON` (`veorq_u8` + `vmaxvq_u32`), and 8-byte `u64` SWAR word comparisons
+/// (`(wa ^ wb).trailing_zeros() / 8`).
 #[inline]
 #[must_use]
 #[cfg_attr(
@@ -314,6 +315,39 @@ pub fn first_mismatch_offset(a: &[u8], b: &[u8]) -> usize {
         }
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::{
+            veorq_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u32, vreinterpretq_u32_u8,
+            vreinterpretq_u64_u8,
+        };
+        while idx + 16 <= n {
+            // SAFETY: `idx + 16 <= n` guarantees 16 readable bytes at `pa.add(idx)` and `pb.add(idx)`,
+            // and `neon` is enabled on `aarch64`.
+            let mismatch_rel = unsafe {
+                let va = vld1q_u8(pa.add(idx));
+                let vb = vld1q_u8(pb.add(idx));
+                let diff = veorq_u8(va, vb);
+                if vmaxvq_u32(vreinterpretq_u32_u8(diff)) != 0 {
+                    let diff_u64 = vreinterpretq_u64_u8(diff);
+                    let lo = u64::from_le(vgetq_lane_u64::<0>(diff_u64));
+                    if lo != 0 {
+                        Some(lo.trailing_zeros() as usize / 8)
+                    } else {
+                        let hi = u64::from_le(vgetq_lane_u64::<1>(diff_u64));
+                        Some(8 + (hi.trailing_zeros() as usize / 8))
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(rel) = mismatch_rel {
+                return idx + rel;
+            }
+            idx += 16;
+        }
+    }
+
     while idx + 8 <= n {
         // SAFETY: `idx + 8 <= n` guarantees 8 readable bytes at `pa.add(idx)` and `pb.add(idx)`.
         let diff = unsafe {
@@ -340,6 +374,85 @@ pub fn first_mismatch_offset(a: &[u8], b: &[u8]) -> usize {
 // Cross-ISA Cluster Biophysics Envelope Reduction (`minmax_raw_seq_biophys`)
 // ============================================================================
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+fn minmax_raw_seq_biophys_neon(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawSeqBiophys) {
+    use core::arch::aarch64::{
+        vandq_u8, veorq_u8, vld1q_u8, vmaxq_u8, vminq_u8, vqtbl1q_u8, vst1q_u8,
+    };
+
+    const _: () = {
+        assert!(core::mem::size_of::<RawSeqBiophys>() == 14);
+        assert!(core::mem::align_of::<RawSeqBiophys>() == 1);
+        assert!(core::mem::offset_of!(RawSeqBiophys, pi_q) == 0);
+        assert!(core::mem::offset_of!(RawSeqBiophys, gravy_q) == 1);
+        assert!(core::mem::offset_of!(RawSeqBiophys, charge_q) == 2);
+        assert!(core::mem::offset_of!(RawSeqBiophys, entropy_q) == 3);
+        assert!(core::mem::offset_of!(RawSeqBiophys, ai_q) == 4);
+        assert!(core::mem::offset_of!(RawSeqBiophys, cys) == 5);
+        assert!(core::mem::offset_of!(RawSeqBiophys, pro) == 6);
+        assert!(core::mem::offset_of!(RawSeqBiophys, trp_tyr) == 7);
+        assert!(core::mem::offset_of!(RawSeqBiophys, aromatic_pct_q) == 8);
+        assert!(core::mem::offset_of!(RawSeqBiophys, fcr_q) == 9);
+        assert!(core::mem::offset_of!(RawSeqBiophys, a280_q) == 10);
+        assert!(core::mem::offset_of!(RawSeqBiophys, max_hydro_19_q) == 11);
+        assert!(core::mem::offset_of!(RawSeqBiophys, topology_q) == 12);
+        assert!(core::mem::offset_of!(RawSeqBiophys, longest_idr) == 13);
+    };
+
+    // Fan `topology_q` (byte 12) out into spare lanes 14 and 15 so tm (`0x0F`), cc (`0x70`),
+    // and sp (`0x80`) reduce independently alongside all 13 scalar fields in one NEON vector.
+    const SHUF_TOPO: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 12, 12];
+    const MASK_TOPO: [u8; 16] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0xFF, 0x70,
+        0x80,
+    ];
+    // Order-preserving `i8 -> u8` bias (`^ 0x80`) on signed lanes `1 (gravy_q)`, `2 (charge_q)`,
+    // and `11 (max_hydro_19_q)`.
+    const SIGN_FLIP: [u8; 16] = [0, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0];
+
+    let n = members.len();
+    debug_assert!(n >= 2);
+    let base = members.as_ptr().cast::<u8>();
+    let mut min_buf = [0u8; 16];
+    let mut max_buf = [0u8; 16];
+
+    // SAFETY: `n >= 2` guarantees `members` spans `n * 14 >= 28` contiguous initialized bytes.
+    // For every `i in 0..(n - 1)`, `i * 14 + 16 <= (n - 2) * 14 + 16 = n * 14 - 12 < n * 14`,
+    // so every 16-byte `vld1q_u8` read at `base.add(i * 14)` is strictly in-bounds.
+    unsafe {
+        let v_shuf = vld1q_u8(SHUF_TOPO.as_ptr());
+        let v_mask = vld1q_u8(MASK_TOPO.as_ptr());
+        let v_sign = vld1q_u8(SIGN_FLIP.as_ptr());
+
+        let first = veorq_u8(vandq_u8(vqtbl1q_u8(vld1q_u8(base), v_shuf), v_mask), v_sign);
+        let mut v_min = first;
+        let mut v_max = first;
+
+        let mut i = 1usize;
+        while i + 1 < n {
+            let cur = veorq_u8(
+                vandq_u8(vqtbl1q_u8(vld1q_u8(base.add(i * 14)), v_shuf), v_mask),
+                v_sign,
+            );
+            v_min = vminq_u8(v_min, cur);
+            v_max = vmaxq_u8(v_max, cur);
+            i += 1;
+        }
+
+        vst1q_u8(min_buf.as_mut_ptr(), veorq_u8(v_min, v_sign));
+        vst1q_u8(max_buf.as_mut_ptr(), veorq_u8(v_max, v_sign));
+    }
+
+    min_buf[12] |= min_buf[14] | min_buf[15];
+    max_buf[12] |= max_buf[14] | max_buf[15];
+    let min_b: RawSeqBiophys = bytemuck::pod_read_unaligned(&min_buf[..14]);
+    let max_b: RawSeqBiophys = bytemuck::pod_read_unaligned(&max_buf[..14]);
+    let last = members[n - 1];
+    (min_b.min_elem(last), max_b.max_elem(last))
+}
+
 /// Computes the element-wise `(min, max)` envelope across a non-empty slice of [`RawSeqBiophys`] records.
 #[inline]
 #[must_use]
@@ -347,6 +460,10 @@ pub fn minmax_raw_seq_biophys(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawS
     let Some(&first) = members.first() else {
         return (RawSeqBiophys::default(), RawSeqBiophys::default());
     };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if members.len() >= 2 {
+        return minmax_raw_seq_biophys_neon(members);
+    }
     let mut min_b = first;
     let mut max_b = first;
     for &b in &members[1..] {
@@ -354,6 +471,77 @@ pub fn minmax_raw_seq_biophys(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawS
         max_b = max_b.max_elem(b);
     }
     (min_b, max_b)
+}
+
+// ============================================================================
+// Shared `aarch64` NEON Branchless Bitmask Helpers (`INV-SIMD-AARCH64-PARITY`)
+// ============================================================================
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const NEON_MOVEMASK_BIT_WEIGHTS: [u8; 16] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+unsafe fn neon_movemask_u8(cmp: core::arch::aarch64::uint8x16_t) -> u16 {
+    use core::arch::aarch64::{
+        vandq_u8, vgetq_lane_u16, vld1q_u8, vpaddq_u8, vreinterpretq_u16_u8,
+    };
+    const _: () = assert!(cfg!(target_endian = "little"));
+    // SAFETY: `neon` is enabled on `aarch64`, and `NEON_MOVEMASK_BIT_WEIGHTS` has 16 bytes.
+    unsafe {
+        let weights = vld1q_u8(NEON_MOVEMASK_BIT_WEIGHTS.as_ptr());
+        let masked = vandq_u8(cmp, weights);
+        let p1 = vpaddq_u8(masked, masked);
+        let p2 = vpaddq_u8(p1, p1);
+        let p3 = vpaddq_u8(p2, p2);
+        vgetq_lane_u16::<0>(vreinterpretq_u16_u8(p3))
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+unsafe fn neon_movemask64_u8(
+    c0: core::arch::aarch64::uint8x16_t,
+    c1: core::arch::aarch64::uint8x16_t,
+    c2: core::arch::aarch64::uint8x16_t,
+    c3: core::arch::aarch64::uint8x16_t,
+) -> u64 {
+    use core::arch::aarch64::{
+        vandq_u8, vgetq_lane_u64, vld1q_u8, vpaddq_u8, vreinterpretq_u64_u8,
+    };
+    const _: () = assert!(cfg!(target_endian = "little"));
+    // SAFETY: `neon` is enabled on `aarch64`, and `NEON_MOVEMASK_BIT_WEIGHTS` has 16 bytes.
+    unsafe {
+        let weights = vld1q_u8(NEON_MOVEMASK_BIT_WEIGHTS.as_ptr());
+        let m0 = vandq_u8(c0, weights);
+        let m1 = vandq_u8(c1, weights);
+        let m2 = vandq_u8(c2, weights);
+        let m3 = vandq_u8(c3, weights);
+        let p01 = vpaddq_u8(m0, m1);
+        let p23 = vpaddq_u8(m2, m3);
+        let p0123 = vpaddq_u8(p01, p23);
+        let packed = vpaddq_u8(p0123, p0123);
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(packed))
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+unsafe fn neon_movemask_u16(
+    eq0: core::arch::aarch64::uint16x8_t,
+    eq1: core::arch::aarch64::uint16x8_t,
+) -> u16 {
+    use core::arch::aarch64::{vreinterpretq_u8_u16, vuzp1q_u8};
+    // SAFETY: `neon` is enabled on `aarch64`; `vuzp1q_u8` narrows 16 `0x0000`/`0xFFFF` `u16`
+    // comparison lanes to 16 `0x00`/`0xFF` `u8` lanes in a single instruction.
+    unsafe {
+        let narrowed = vuzp1q_u8(vreinterpretq_u8_u16(eq0), vreinterpretq_u8_u16(eq1));
+        neon_movemask_u8(narrowed)
+    }
 }
 
 // ============================================================================
@@ -403,6 +591,57 @@ pub(super) fn eval_u8_range_mask64_exact_avx2(col: &[u8; 64], lo: u8, hi: u8) ->
         let m0 = u64::from(_mm256_movemask_epi8(eq0).cast_unsigned());
         let m1 = u64::from(_mm256_movemask_epi8(eq1).cast_unsigned());
         m0 | (m1 << 32)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+pub(super) fn eval_u8_range_mask64_exact_neon(col: &[u8; 64], lo: u8, hi: u8) -> u64 {
+    use core::arch::aarch64::{vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vsubq_u8};
+    let ptr = col.as_ptr();
+    // SAFETY: `col` is `&[u8; 64]`, guaranteeing four 16-byte readable spans at offsets 0, 16, 32, 48,
+    // and `neon` is enabled on `aarch64`.
+    unsafe {
+        let raw0 = vld1q_u8(ptr);
+        let raw1 = vld1q_u8(ptr.add(16));
+        let raw2 = vld1q_u8(ptr.add(32));
+        let raw3 = vld1q_u8(ptr.add(48));
+        let (c0, c1, c2, c3) = if lo == hi {
+            let v_eq = vdupq_n_u8(lo);
+            (
+                vceqq_u8(raw0, v_eq),
+                vceqq_u8(raw1, v_eq),
+                vceqq_u8(raw2, v_eq),
+                vceqq_u8(raw3, v_eq),
+            )
+        } else if lo == 0 {
+            let v_hi = vdupq_n_u8(hi);
+            (
+                vcleq_u8(raw0, v_hi),
+                vcleq_u8(raw1, v_hi),
+                vcleq_u8(raw2, v_hi),
+                vcleq_u8(raw3, v_hi),
+            )
+        } else if hi == u8::MAX {
+            let v_lo = vdupq_n_u8(lo);
+            (
+                vcgeq_u8(raw0, v_lo),
+                vcgeq_u8(raw1, v_lo),
+                vcgeq_u8(raw2, v_lo),
+                vcgeq_u8(raw3, v_lo),
+            )
+        } else {
+            let v_lo = vdupq_n_u8(lo);
+            let v_span = vdupq_n_u8(hi.wrapping_sub(lo));
+            (
+                vcleq_u8(vsubq_u8(raw0, v_lo), v_span),
+                vcleq_u8(vsubq_u8(raw1, v_lo), v_span),
+                vcleq_u8(vsubq_u8(raw2, v_lo), v_span),
+                vcleq_u8(vsubq_u8(raw3, v_lo), v_span),
+            )
+        };
+        neon_movemask64_u8(c0, c1, c2, c3)
     }
 }
 
@@ -516,6 +755,29 @@ pub fn eval_u8_range_mask16_exact(col: &[u8; 16], lo: u8, hi: u8) -> u16 {
         mask
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::{vceqq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vsubq_u8};
+        // SAFETY: `col` is `&[u8; 16]`, guaranteeing a 16-byte readable span at `col.as_ptr()`,
+        // and `neon` is enabled on `aarch64`.
+        unsafe {
+            let raw = vld1q_u8(col.as_ptr());
+            let cmp = if lo == hi {
+                vceqq_u8(raw, vdupq_n_u8(lo))
+            } else if lo == 0 {
+                vcleq_u8(raw, vdupq_n_u8(hi))
+            } else if hi == u8::MAX {
+                vcgeq_u8(raw, vdupq_n_u8(lo))
+            } else {
+                vcleq_u8(
+                    vsubq_u8(raw, vdupq_n_u8(lo)),
+                    vdupq_n_u8(hi.wrapping_sub(lo)),
+                )
+            };
+            neon_movemask_u8(cmp)
+        }
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use core::arch::wasm32::{
@@ -543,6 +805,7 @@ pub fn eval_u8_range_mask16_exact(col: &[u8; 16], lo: u8, hi: u8) -> u16 {
 
     #[cfg(not(any(
         target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -580,6 +843,11 @@ pub fn eval_u8_range_mask64_exact(col: &[u8; 64], lo: u8, hi: u8) -> u64 {
         eval_u8_range_mask64_exact_avx2(col, lo, hi)
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        eval_u8_range_mask64_exact_neon(col, lo, hi)
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         eval_u8_range_mask64_exact_wasm(col, lo, hi)
@@ -587,6 +855,7 @@ pub fn eval_u8_range_mask64_exact(col: &[u8; 64], lo: u8, hi: u8) -> u64 {
 
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -680,6 +949,119 @@ pub fn eval_u8_range_mask64(col: &[u8], lo: u8, hi: u8) -> u64 {
     mask
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadu_si128 supports arbitrary unaligned byte addresses"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "_mm_movemask_epi8 produces a 16-bit bitmask in [0, 0xFFFF]"
+)]
+fn eval_u16_range_mask16_exact_sse41(slice: &[u16; 16], lo: u16, hi: u16) -> u16 {
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi16, _mm_loadu_si128, _mm_max_epu16, _mm_min_epu16, _mm_movemask_epi8,
+        _mm_packs_epi16, _mm_set1_epi16,
+    };
+    let ptr = slice.as_ptr();
+    // SAFETY: `slice` is `&[u16; 16]`, guaranteeing two 16-byte (`8 x u16`) readable spans at `ptr` and `ptr.add(8)`.
+    let bits = unsafe {
+        let v_lo = _mm_set1_epi16(lo.cast_signed());
+        let v_hi = _mm_set1_epi16(hi.cast_signed());
+        let raw0 = _mm_loadu_si128(ptr.cast::<__m128i>());
+        let raw1 = _mm_loadu_si128(ptr.add(8).cast::<__m128i>());
+        let (eq0, eq1) = if lo == hi {
+            (_mm_cmpeq_epi16(raw0, v_lo), _mm_cmpeq_epi16(raw1, v_lo))
+        } else if lo == 0 {
+            (
+                _mm_cmpeq_epi16(_mm_min_epu16(raw0, v_hi), raw0),
+                _mm_cmpeq_epi16(_mm_min_epu16(raw1, v_hi), raw1),
+            )
+        } else if hi == u16::MAX {
+            (
+                _mm_cmpeq_epi16(_mm_max_epu16(raw0, v_lo), raw0),
+                _mm_cmpeq_epi16(_mm_max_epu16(raw1, v_lo), raw1),
+            )
+        } else {
+            (
+                _mm_cmpeq_epi16(_mm_min_epu16(_mm_max_epu16(raw0, v_lo), v_hi), raw0),
+                _mm_cmpeq_epi16(_mm_min_epu16(_mm_max_epu16(raw1, v_lo), v_hi), raw1),
+            )
+        };
+        _mm_movemask_epi8(_mm_packs_epi16(eq0, eq1)).cast_unsigned()
+    };
+    bits as u16
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+fn eval_u16_range_mask16_exact_neon(slice: &[u16; 16], lo: u16, hi: u16) -> u16 {
+    use core::arch::aarch64::{vceqq_u16, vcgeq_u16, vcleq_u16, vdupq_n_u16, vld1q_u16, vsubq_u16};
+    let ptr = slice.as_ptr();
+    // SAFETY: `slice` is `&[u16; 16]`, guaranteeing two 16-byte (`8 x u16`) readable spans
+    // at `ptr` and `ptr.add(8)`, and `neon` is enabled on `aarch64`.
+    unsafe {
+        let raw0 = vld1q_u16(ptr);
+        let raw1 = vld1q_u16(ptr.add(8));
+        let (eq0, eq1) = if lo == hi {
+            let v_eq = vdupq_n_u16(lo);
+            (vceqq_u16(raw0, v_eq), vceqq_u16(raw1, v_eq))
+        } else if lo == 0 {
+            let v_hi = vdupq_n_u16(hi);
+            (vcleq_u16(raw0, v_hi), vcleq_u16(raw1, v_hi))
+        } else if hi == u16::MAX {
+            let v_lo = vdupq_n_u16(lo);
+            (vcgeq_u16(raw0, v_lo), vcgeq_u16(raw1, v_lo))
+        } else {
+            let v_lo = vdupq_n_u16(lo);
+            let v_span = vdupq_n_u16(hi.wrapping_sub(lo));
+            (
+                vcleq_u16(vsubq_u16(raw0, v_lo), v_span),
+                vcleq_u16(vsubq_u16(raw1, v_lo), v_span),
+            )
+        };
+        neon_movemask_u16(eq0, eq1)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "v128_load supports arbitrary unaligned byte addresses"
+)]
+fn eval_u16_range_mask16_exact_wasm(slice: &[u16; 16], lo: u16, hi: u16) -> u16 {
+    use core::arch::wasm32::{
+        i8x16_bitmask, i8x16_narrow_i16x8, u16x8_eq, u16x8_ge, u16x8_le, u16x8_max, u16x8_min,
+        u16x8_splat, v128, v128_load,
+    };
+    let ptr = slice.as_ptr();
+    let v_lo = u16x8_splat(lo);
+    let v_hi = u16x8_splat(hi);
+    // SAFETY: `slice` is `&[u16; 16]`, guaranteeing two 16-byte (`8 x u16`) readable spans at `ptr` and `ptr.add(8)`.
+    unsafe {
+        let raw0 = v128_load(ptr.cast::<v128>());
+        let raw1 = v128_load(ptr.add(8).cast::<v128>());
+        let (eq0, eq1) = if lo == hi {
+            (u16x8_eq(raw0, v_lo), u16x8_eq(raw1, v_lo))
+        } else if lo == 0 {
+            (u16x8_le(raw0, v_hi), u16x8_le(raw1, v_hi))
+        } else if hi == u16::MAX {
+            (u16x8_ge(raw0, v_lo), u16x8_ge(raw1, v_lo))
+        } else {
+            (
+                u16x8_eq(u16x8_min(u16x8_max(raw0, v_lo), v_hi), raw0),
+                u16x8_eq(u16x8_min(u16x8_max(raw1, v_lo), v_hi), raw1),
+            )
+        };
+        i8x16_bitmask(i8x16_narrow_i16x8(eq0, eq1))
+    }
+}
+
 /// Evaluates a closed `u16` interval `[lo, hi]` (`lo <= hi`) across an exact 16-element slice
 /// `slice: &[u16; 16]`, returning a `u16` bitmask (`bit k == 1` iff `lo <= slice[k] <= hi`,
 /// `INV-SORT-U16-SIMD16-TAIL-14`).
@@ -687,16 +1069,6 @@ pub fn eval_u8_range_mask64(col: &[u8], lo: u8, hi: u8) -> u64 {
 /// Caller precondition: `lo <= hi`.
 #[inline]
 #[must_use]
-#[cfg_attr(
-    any(
-        all(target_arch = "x86_64", target_feature = "sse4.1"),
-        all(target_arch = "wasm32", target_feature = "simd128")
-    ),
-    expect(
-        clippy::cast_ptr_alignment,
-        reason = "_mm_loadu_si128 and v128_load support arbitrary unaligned byte addresses"
-    )
-)]
 pub fn eval_u16_range_mask16_exact(slice: &[u16; 16], lo: u16, hi: u16) -> u16 {
     debug_assert!(lo <= hi);
     if lo == 0 && hi == u16::MAX {
@@ -705,76 +1077,22 @@ pub fn eval_u16_range_mask16_exact(slice: &[u16; 16], lo: u16, hi: u16) -> u16 {
 
     #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
     {
-        use core::arch::x86_64::{
-            __m128i, _mm_cmpeq_epi16, _mm_loadu_si128, _mm_max_epu16, _mm_min_epu16,
-            _mm_movemask_epi8, _mm_packs_epi16, _mm_set1_epi16,
-        };
-        let ptr = slice.as_ptr();
-        // SAFETY: `slice` is `&[u16; 16]`, guaranteeing two 16-byte (`8 x u16`) readable spans at `ptr` and `ptr.add(8)`.
-        let bits = unsafe {
-            let v_lo = _mm_set1_epi16(lo.cast_signed());
-            let v_hi = _mm_set1_epi16(hi.cast_signed());
-            let raw0 = _mm_loadu_si128(ptr.cast::<__m128i>());
-            let raw1 = _mm_loadu_si128(ptr.add(8).cast::<__m128i>());
-            let (eq0, eq1) = if lo == hi {
-                (_mm_cmpeq_epi16(raw0, v_lo), _mm_cmpeq_epi16(raw1, v_lo))
-            } else if lo == 0 {
-                (
-                    _mm_cmpeq_epi16(_mm_min_epu16(raw0, v_hi), raw0),
-                    _mm_cmpeq_epi16(_mm_min_epu16(raw1, v_hi), raw1),
-                )
-            } else if hi == u16::MAX {
-                (
-                    _mm_cmpeq_epi16(_mm_max_epu16(raw0, v_lo), raw0),
-                    _mm_cmpeq_epi16(_mm_max_epu16(raw1, v_lo), raw1),
-                )
-            } else {
-                (
-                    _mm_cmpeq_epi16(_mm_min_epu16(_mm_max_epu16(raw0, v_lo), v_hi), raw0),
-                    _mm_cmpeq_epi16(_mm_min_epu16(_mm_max_epu16(raw1, v_lo), v_hi), raw1),
-                )
-            };
-            _mm_movemask_epi8(_mm_packs_epi16(eq0, eq1)).cast_unsigned()
-        };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "_mm_movemask_epi8 produces a 16-bit bitmask in [0, 0xFFFF]"
-        )]
-        let mask = bits as u16;
-        mask
+        eval_u16_range_mask16_exact_sse41(slice, lo, hi)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        eval_u16_range_mask16_exact_neon(slice, lo, hi)
     }
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        use core::arch::wasm32::{
-            i8x16_bitmask, i8x16_narrow_i16x8, u16x8_eq, u16x8_ge, u16x8_le, u16x8_max, u16x8_min,
-            u16x8_splat, v128, v128_load,
-        };
-        let ptr = slice.as_ptr();
-        let v_lo = u16x8_splat(lo);
-        let v_hi = u16x8_splat(hi);
-        // SAFETY: `slice` is `&[u16; 16]`, guaranteeing two 16-byte (`8 x u16`) readable spans at `ptr` and `ptr.add(8)`.
-        unsafe {
-            let raw0 = v128_load(ptr.cast::<v128>());
-            let raw1 = v128_load(ptr.add(8).cast::<v128>());
-            let (eq0, eq1) = if lo == hi {
-                (u16x8_eq(raw0, v_lo), u16x8_eq(raw1, v_lo))
-            } else if lo == 0 {
-                (u16x8_le(raw0, v_hi), u16x8_le(raw1, v_hi))
-            } else if hi == u16::MAX {
-                (u16x8_ge(raw0, v_lo), u16x8_ge(raw1, v_lo))
-            } else {
-                (
-                    u16x8_eq(u16x8_min(u16x8_max(raw0, v_lo), v_hi), raw0),
-                    u16x8_eq(u16x8_min(u16x8_max(raw1, v_lo), v_hi), raw1),
-                )
-            };
-            i8x16_bitmask(i8x16_narrow_i16x8(eq0, eq1))
-        }
+        eval_u16_range_mask16_exact_wasm(slice, lo, hi)
     }
 
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "sse4.1"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -872,6 +1190,48 @@ pub(super) fn eval_u16_range_mask64_exact_avx2(slice: &[u16; 64], lo: u16, hi: u
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+pub(super) fn eval_u16_range_mask64_exact_neon(slice: &[u16; 64], lo: u16, hi: u16) -> u64 {
+    use core::arch::aarch64::{
+        vceqq_u16, vcgeq_u16, vcleq_u16, vdupq_n_u8, vdupq_n_u16, vld1q_u16, vreinterpretq_u8_u16,
+        vsubq_u16, vuzp1q_u8,
+    };
+    let ptr = slice.as_ptr();
+    // SAFETY: `slice` is `&[u16; 64]`, guaranteeing 64 `u16`s (`8 x 8` NEON vectors) are readable
+    // starting at `ptr`, and `neon` is enabled on `aarch64`.
+    unsafe {
+        let mut narrowed = [vdupq_n_u8(0); 4];
+        let mut g = 0usize;
+        while g < 4 {
+            let base = g * 16;
+            let raw0 = vld1q_u16(ptr.add(base));
+            let raw1 = vld1q_u16(ptr.add(base + 8));
+            let (eq0, eq1) = if lo == hi {
+                let v_eq = vdupq_n_u16(lo);
+                (vceqq_u16(raw0, v_eq), vceqq_u16(raw1, v_eq))
+            } else if lo == 0 {
+                let v_hi = vdupq_n_u16(hi);
+                (vcleq_u16(raw0, v_hi), vcleq_u16(raw1, v_hi))
+            } else if hi == u16::MAX {
+                let v_lo = vdupq_n_u16(lo);
+                (vcgeq_u16(raw0, v_lo), vcgeq_u16(raw1, v_lo))
+            } else {
+                let v_lo = vdupq_n_u16(lo);
+                let v_span = vdupq_n_u16(hi.wrapping_sub(lo));
+                (
+                    vcleq_u16(vsubq_u16(raw0, v_lo), v_span),
+                    vcleq_u16(vsubq_u16(raw1, v_lo), v_span),
+                )
+            };
+            narrowed[g] = vuzp1q_u8(vreinterpretq_u8_u16(eq0), vreinterpretq_u8_u16(eq1));
+            g += 1;
+        }
+        neon_movemask64_u8(narrowed[0], narrowed[1], narrowed[2], narrowed[3])
+    }
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 #[must_use]
@@ -936,6 +1296,11 @@ pub fn eval_u16_range_mask64_exact(slice: &[u16; 64], lo: u16, hi: u16) -> u64 {
         eval_u16_range_mask64_exact_avx2(slice, lo, hi)
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        eval_u16_range_mask64_exact_neon(slice, lo, hi)
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         eval_u16_range_mask64_exact_wasm(slice, lo, hi)
@@ -943,6 +1308,7 @@ pub fn eval_u16_range_mask64_exact(slice: &[u16; 64], lo: u16, hi: u16) -> u64 {
 
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -1136,6 +1502,52 @@ pub(super) fn eval_u32_adj_diff_range_mask64_exact_avx2(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "active_mask shift masked by & 0x0F and vaddvq_u32 over {1,2,4,8} are strictly in 0..=15, fitting losslessly in u8"
+)]
+pub(super) fn eval_u32_adj_diff_range_mask64_exact_neon(
+    offsets: &[u32; 65],
+    lo: u32,
+    hi: u32,
+    active_mask: u64,
+) -> u64 {
+    use core::arch::aarch64::{
+        vaddvq_u32, vandq_u32, vcleq_u32, vdupq_n_u32, vld1q_u32, vsubq_u32,
+    };
+
+    const BIT_WEIGHTS_U32: [u32; 4] = [1, 2, 4, 8];
+    let ptr = offsets.as_ptr();
+    let mut out = 0u64;
+    let mut q = 0usize;
+    // SAFETY: `offsets` is `&[u32; 65]`, so for every `q in 0..16` (`base = q * 4 <= 60`),
+    // `ptr.add(base)` and `ptr.add(base + 1)` each address 4 initialized `u32` lanes,
+    // and `neon` is enabled on `aarch64`.
+    unsafe {
+        let v_lo = vdupq_n_u32(lo);
+        let v_span = vdupq_n_u32(hi.wrapping_sub(lo));
+        let v_bits = vld1q_u32(BIT_WEIGHTS_U32.as_ptr());
+        while q < 16 {
+            let nib_active = ((active_mask >> (q * 4)) as u8) & 0x0F;
+            if nib_active != 0 {
+                let base = q * 4;
+                let v_cur = vld1q_u32(ptr.add(base));
+                let v_next = vld1q_u32(ptr.add(base + 1));
+                let v_diff = vsubq_u32(v_next, v_cur);
+                let v_u = vsubq_u32(v_diff, v_lo);
+                let cmp = vcleq_u32(v_u, v_span);
+                let in_bits = (vaddvq_u32(vandq_u32(cmp, v_bits)) as u8) & nib_active;
+                out |= u64::from(in_bits) << (q * 4);
+            }
+            q += 1;
+        }
+    }
+    out
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 #[must_use]
@@ -1181,6 +1593,8 @@ pub(super) fn eval_u32_adj_diff_range_mask64_exact_wasm(
 ///
 /// - On `x86_64` with `avx2`, evaluates 8 adjacent differences per `__m256i` octet, skipping
 ///   inactive octets where `((active_mask >> (k * 8)) as u8) == 0`.
+/// - On `aarch64` with `neon`, evaluates 4 adjacent differences per `uint32x4_t` nibble, skipping
+///   inactive nibbles.
 /// - On `wasm32` with `simd128`, evaluates 4 adjacent differences per `v128` nibble, skipping
 ///   inactive nibbles.
 #[inline]
@@ -1199,12 +1613,17 @@ pub fn eval_u32_adj_diff_range_mask64(offsets: &[u32], lo: u32, hi: u32, active_
         {
             return eval_u32_adj_diff_range_mask64_exact_avx2(chunk65, lo, hi, active_mask);
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            return eval_u32_adj_diff_range_mask64_exact_neon(chunk65, lo, hi, active_mask);
+        }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             return eval_u32_adj_diff_range_mask64_exact_wasm(chunk65, lo, hi, active_mask);
         }
         #[cfg(not(any(
             all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "aarch64", target_feature = "neon"),
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
         {
@@ -1300,6 +1719,43 @@ pub(super) fn eval_u8_coupled_lut32_ge_mask64_exact_avx2(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+pub(super) fn eval_u8_coupled_lut32_ge_mask64_exact_neon(
+    val_col: &[u8; 64],
+    idx_col: &[u8; 64],
+    lut32: &[u8; 32],
+) -> u64 {
+    use core::arch::aarch64::{uint8x16x2_t, vcgeq_u8, vdupq_n_u8, vld1q_u8, vminq_u8, vqtbl2q_u8};
+    let val_ptr = val_col.as_ptr();
+    let idx_ptr = idx_col.as_ptr();
+    let lut_ptr = lut32.as_ptr();
+    // SAFETY: `val_col` and `idx_col` are `&[u8; 64]` (`4 x 16` bytes each), `lut32` is
+    // `&[u8; 32]` (`2 x 16` bytes), and `neon` is enabled on `aarch64`.
+    unsafe {
+        let tbl = uint8x16x2_t(vld1q_u8(lut_ptr), vld1q_u8(lut_ptr.add(16)));
+        let v_31 = vdupq_n_u8(31);
+        let ge0 = vcgeq_u8(
+            vld1q_u8(val_ptr),
+            vqtbl2q_u8(tbl, vminq_u8(vld1q_u8(idx_ptr), v_31)),
+        );
+        let ge1 = vcgeq_u8(
+            vld1q_u8(val_ptr.add(16)),
+            vqtbl2q_u8(tbl, vminq_u8(vld1q_u8(idx_ptr.add(16)), v_31)),
+        );
+        let ge2 = vcgeq_u8(
+            vld1q_u8(val_ptr.add(32)),
+            vqtbl2q_u8(tbl, vminq_u8(vld1q_u8(idx_ptr.add(32)), v_31)),
+        );
+        let ge3 = vcgeq_u8(
+            vld1q_u8(val_ptr.add(48)),
+            vqtbl2q_u8(tbl, vminq_u8(vld1q_u8(idx_ptr.add(48)), v_31)),
+        );
+        neon_movemask64_u8(ge0, ge1, ge2, ge3)
+    }
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 #[must_use]
@@ -1350,6 +1806,8 @@ pub(super) fn eval_u8_coupled_lut32_ge_mask64_exact_wasm(
 ///   32-entry in-register lookup across 32 lanes simultaneously using two 128-bit-broadcast
 ///   `_mm256_shuffle_epi8` tables (`w + 0x70` sets bit 7 iff `w >= 16`, `(w ^ 0x10) + 0x70`
 ///   sets bit 7 iff `w < 16`).
+/// - On `aarch64` with `neon`, clamps `w = idx.min(31)` via `vminq_u8` and performs a single-instruction
+///   32-entry lookup via `vqtbl2q_u8` followed by `vcgeq_u8` and branchless `vpaddq_u8` movemask.
 /// - On `wasm32` with `simd128`, uses `i8x16_swizzle(lut_lo, w) | i8x16_swizzle(lut_hi, w ^ 0x10)`
 ///   followed by `u8x16_ge` + `u8x16_bitmask`.
 #[inline]
@@ -1364,6 +1822,11 @@ pub fn eval_u8_coupled_lut32_ge_mask64_exact(
         eval_u8_coupled_lut32_ge_mask64_exact_avx2(val_col, idx_col, lut32)
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        eval_u8_coupled_lut32_ge_mask64_exact_neon(val_col, idx_col, lut32)
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         eval_u8_coupled_lut32_ge_mask64_exact_wasm(val_col, idx_col, lut32)
@@ -1371,6 +1834,7 @@ pub fn eval_u8_coupled_lut32_ge_mask64_exact(
 
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {

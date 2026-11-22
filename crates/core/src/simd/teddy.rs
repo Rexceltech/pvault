@@ -1,9 +1,5 @@
 //! Cross-ISA 2-position SIMD Teddy nibble-LUT motif prefilter (`INV-MOTIF-TEDDY-SIMD-3`).
 
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "ssse3"),
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
 use super::residue_slice_as_u8;
 use super::{Residue, packed_8x_5bit_lane_eq_mask, packed_12x_5bit_lane_eq_mask};
 
@@ -17,6 +13,7 @@ use super::{Residue, packed_8x_5bit_lane_eq_mask, packed_12x_5bit_lane_eq_mask};
 /// - High nibbles `2..=15` (`c >= 32`) select `0x00`.
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "ssse3"),
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 pub(super) const TEDDY_HI_MASK_LUT: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];

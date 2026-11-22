@@ -1,11 +1,17 @@
-//! Cross-ISA SIMD (`AVX2` 16-lane `i16`, `wasm32 simd128` 8-lane `i16`, exact `i32` fallback)
-//! Score-Only Local Smith-Waterman Joint `1D (BLOSUM62) + 3Di` Kernel (`INV-JOINT-LOCAL-SW-SIMD-PARITY-1`).
+//! Cross-ISA SIMD (`AVX2` 16-lane `i16`, `aarch64 NEON` 8-lane `i16`, `wasm32 simd128` 8-lane `i16`,
+//! exact `i32` fallback) Score-Only Local Smith-Waterman Joint `1D (BLOSUM62) + 3Di` Kernel
+//! (`INV-JOINT-LOCAL-SW-SIMD-PARITY-1`).
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use super::kogge_stone_e_scan_i16_avx2;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use super::kogge_stone_e_scan_i16_neon;
 use super::select_max_i32;
 use crate::blosum::BLOSUM62_SCORES;
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 use crate::simd::{residue_slice_as_u8, state3di_slice_as_u8};
 use crate::types::{Residue, State3Di};
 
@@ -122,6 +128,18 @@ pub fn score_local_sw_joint_1d_3di_simd(
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     if t_len >= 16 && can_use_joint_local_sw_i16_simd(q_len, t_len, use_1d, params) {
         return score_local_sw_joint_i16_avx2(
+            params,
+            q_len,
+            t_len,
+            use_1d,
+            scratch.h_row_i16,
+            scratch.f_row_i16,
+        );
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if t_len >= 8 && can_use_joint_local_sw_i16_simd(q_len, t_len, use_1d, params) {
+        return score_local_sw_joint_i16_neon(
             params,
             q_len,
             t_len,
@@ -269,6 +287,7 @@ pub fn score_local_sw_joint_i32_scalar(
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 #[inline]
@@ -300,6 +319,7 @@ fn build_row_luts_i8(
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 struct LocalSwTailState<'a> {
@@ -321,6 +341,7 @@ struct LocalSwTailState<'a> {
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 #[inline]
@@ -652,6 +673,202 @@ fn score_local_sw_joint_i16_avx2(
             }
         }
         horizontal_max_i16_avx2(carry.max_h, scalar_best)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+struct NeonLocalSwConsts {
+    gap_first: i16,
+    gap_extend: i16,
+    v_zero: core::arch::aarch64::int16x8_t,
+    v_gap_first: core::arch::aarch64::int16x8_t,
+    v_gap_ext: core::arch::aarch64::int16x8_t,
+    v_2gap_ext: core::arch::aarch64::int16x8_t,
+    v_4gap_ext: core::arch::aarch64::int16x8_t,
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+struct NeonLocalSwCarry {
+    prev_h_diag: i16,
+    e_val: i16,
+    h_left: i16,
+    v_max_h: core::arch::aarch64::int16x8_t,
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+unsafe fn step_neon_local_sw_block8(
+    v_sub: core::arch::aarch64::int16x8_t,
+    h_ptr_c: *mut i16,
+    f_ptr_col: *mut i16,
+    carry: &mut NeonLocalSwCarry,
+    consts: &NeonLocalSwConsts,
+) {
+    use core::arch::aarch64::{
+        vgetq_lane_s16, vld1q_s16, vmaxq_s16, vqaddq_s16, vsetq_lane_s16, vst1q_s16,
+    };
+
+    // SAFETY: `neon` is enabled on `aarch64`; caller guarantees `h_ptr_c` has >= 9 `i16` elements
+    // and `f_ptr_col` has >= 8 `i16` elements.
+    unsafe {
+        let next_prev_h_diag = *h_ptr_c.add(8);
+        let h_diag = vsetq_lane_s16::<0>(carry.prev_h_diag, vld1q_s16(h_ptr_c));
+        let h_up = vld1q_s16(h_ptr_c.add(1));
+        let f_prev = vld1q_s16(f_ptr_col);
+
+        let f_curr = vmaxq_s16(
+            consts.v_zero,
+            vmaxq_s16(
+                vqaddq_s16(f_prev, consts.v_gap_ext),
+                vqaddq_s16(h_up, consts.v_gap_first),
+            ),
+        );
+        vst1q_s16(f_ptr_col, f_curr);
+
+        let diag = vqaddq_s16(h_diag, v_sub);
+        let v_curr = vmaxq_s16(consts.v_zero, vmaxq_s16(diag, f_curr));
+        let e_in = carry
+            .e_val
+            .saturating_add(consts.gap_extend)
+            .max(carry.h_left.saturating_add(consts.gap_first))
+            .max(0);
+        let v_open = vmaxq_s16(consts.v_zero, vqaddq_s16(v_curr, consts.v_gap_first));
+        let e_vec = kogge_stone_e_scan_i16_neon(
+            v_open,
+            e_in,
+            consts.v_gap_ext,
+            consts.v_2gap_ext,
+            consts.v_4gap_ext,
+            consts.v_zero,
+        );
+
+        let h_curr = vmaxq_s16(v_curr, e_vec);
+        vst1q_s16(h_ptr_c.add(1), h_curr);
+        carry.v_max_h = vmaxq_s16(carry.v_max_h, h_curr);
+        carry.e_val = vgetq_lane_s16::<7>(e_vec);
+        carry.h_left = vgetq_lane_s16::<7>(h_curr);
+        carry.prev_h_diag = next_prev_h_diag;
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "can_use_joint_local_sw_i16_simd verified gap_first >= -16384 and gap_extend >= -2048 fit in i16"
+)]
+fn score_local_sw_joint_i16_neon(
+    params: &JointLocalSwSimdParams<'_>,
+    q_len: usize,
+    t_len: usize,
+    use_1d: bool,
+    h_row_buf: &mut Vec<i16>,
+    f_row_buf: &mut Vec<i16>,
+) -> i32 {
+    use core::arch::aarch64::{
+        uint8x16x2_t, vdupq_n_s16, vld1_u8, vld1q_u8, vmaxvq_s16, vmovl_s8, vqaddq_s16, vqtbl2_u8,
+        vreinterpret_s8_u8,
+    };
+
+    let stride = t_len + 1;
+    h_row_buf.clear();
+    h_row_buf.resize(stride, 0);
+    f_row_buf.clear();
+    f_row_buf.resize(stride, 0);
+
+    let (gap_first, gap_extend) = (params.gap_first as i16, params.gap_extend as i16);
+    let simd_end = t_len & !7;
+    let t3_ptr = state3di_slice_as_u8(&params.target_3di[..t_len]).as_ptr();
+    let t1_ptr = if use_1d {
+        residue_slice_as_u8(&params.target_aa[..t_len]).as_ptr()
+    } else {
+        t3_ptr
+    };
+    let (h_ptr, f_ptr) = (h_row_buf.as_mut_ptr(), f_row_buf.as_mut_ptr());
+    let mut scalar_best = 0i16;
+
+    // SAFETY: `neon` is enabled on `aarch64`; `h_row_buf` and `f_row_buf` have `t_len + 1`
+    // initialized `i16` elements, and `c + 8 <= simd_end <= t_len` guarantees all loads/stores are in-bounds.
+    unsafe {
+        let v_zero = vdupq_n_s16(0);
+        let consts = NeonLocalSwConsts {
+            gap_first,
+            gap_extend,
+            v_zero,
+            v_gap_first: vdupq_n_s16(gap_first),
+            v_gap_ext: vdupq_n_s16(gap_extend),
+            v_2gap_ext: vdupq_n_s16(gap_extend * 2),
+            v_4gap_ext: vdupq_n_s16(gap_extend * 4),
+        };
+        let mut carry = NeonLocalSwCarry {
+            prev_h_diag: 0,
+            e_val: 0,
+            h_left: 0,
+            v_max_h: v_zero,
+        };
+
+        for q_idx in 0..q_len {
+            let (lut_3di, lut_1d) = build_row_luts_i8(
+                params.query_3di[q_idx],
+                use_1d.then(|| params.query_aa[q_idx]),
+                params.w_1d,
+                params.w_3di,
+                params.scores_3di,
+            );
+            let lut3_tbl = uint8x16x2_t(
+                vld1q_u8(lut_3di.as_ptr().cast::<u8>()),
+                vld1q_u8(lut_3di.as_ptr().add(16).cast::<u8>()),
+            );
+            let lut1_tbl = uint8x16x2_t(
+                vld1q_u8(lut_1d.as_ptr().cast::<u8>()),
+                vld1q_u8(lut_1d.as_ptr().add(16).cast::<u8>()),
+            );
+
+            carry.prev_h_diag = 0;
+            carry.e_val = 0;
+            carry.h_left = 0;
+            let mut c = 0usize;
+            while c < simd_end {
+                let mut v_sub = vmovl_s8(vreinterpret_s8_u8(vqtbl2_u8(
+                    lut3_tbl,
+                    vld1_u8(t3_ptr.add(c)),
+                )));
+                if use_1d {
+                    let s1 = vmovl_s8(vreinterpret_s8_u8(vqtbl2_u8(
+                        lut1_tbl,
+                        vld1_u8(t1_ptr.add(c)),
+                    )));
+                    v_sub = vqaddq_s16(v_sub, s1);
+                }
+                step_neon_local_sw_block8(
+                    v_sub,
+                    h_ptr.add(c),
+                    f_ptr.add(c + 1),
+                    &mut carry,
+                    &consts,
+                );
+                c += 8;
+            }
+            if c < t_len {
+                let mut tail = LocalSwTailState {
+                    c_start: c,
+                    t_len,
+                    use_1d,
+                    gap_first,
+                    gap_extend,
+                    prev_h_diag: carry.prev_h_diag,
+                    e_val: carry.e_val,
+                    h_left: carry.h_left,
+                    lut_3di: &lut_3di,
+                    lut_1d: &lut_1d,
+                    target_3di: params.target_3di,
+                    target_aa: params.target_aa,
+                    h_row: &mut h_row_buf[..stride],
+                    f_row: &mut f_row_buf[..stride],
+                };
+                step_local_sw_i16_scalar_tail(&mut tail, &mut scalar_best);
+            }
+        }
+        i32::from(scalar_best.max(vmaxvq_s16(carry.v_max_h)))
     }
 }
 

@@ -286,10 +286,6 @@ pub(super) unsafe fn sha256_compress_blocks_x86_shani(state: &mut [u32; 8], bloc
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "sha2,neon")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Unrolled 64-round ARMv8 Cryptography Extension sha2 pipeline keeps message schedule in NEON registers"
-)]
 pub(super) unsafe fn sha256_compress_blocks_aarch64_sha2(state: &mut [u32; 8], blocks: &[u8]) {
     use core::arch::aarch64::{
         vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
