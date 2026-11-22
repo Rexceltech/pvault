@@ -366,129 +366,118 @@ fn normalize_zero_f32(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-/// Computes the exact single-rounded nearest-even `f32` of the real sum `a + b` using Knuth
-/// `TwoSum` to eliminate `f64 -> f32` double-rounding at exact `f32` midpoints, returning `None`
-/// if the rounded value overflows finite `f32` (`INV-DSL-F32-EXACT-ORDER-4`).
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "explicitly testing and returning None if the f64 sum overflows finite f32 range"
-)]
-pub(crate) fn single_rounded_sum_f32(a: f64, b: f64) -> Option<f32> {
-    let (s, err) = two_sum_f64(a, b);
-    if !s.is_finite() {
-        return None;
-    }
-    let f = s as f32;
-    if !f.is_finite() {
-        return None;
-    }
-    let rounded = if err == 0.0 {
-        f
-    } else {
-        let adj = if err > 0.0 {
-            f.next_up()
-        } else {
-            f.next_down()
-        };
-        if adj.is_finite()
-            && (f64::from(f) - s)
-                .abs()
-                .total_cmp(&(f64::from(adj) - s).abs())
-                .is_eq()
-        {
-            adj
-        } else {
-            f
-        }
-    };
-    rounded.is_finite().then(|| normalize_zero_f32(rounded))
-}
-
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ArmSide {
-    Left = 0,
-    Right = 1,
-}
-
+/// Exact classification of the real sum `a + b` against the finite IEEE-754 `binary32` lattice
+/// (`INV-DSL-F32-EXACT-ORDER-4`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 enum SumF32 {
     NegOverflow,
-    Finite(f32),
+    Exact(f32),
+    /// Strictly `f64::from(floor) < a + b < f64::from(ceil)` for adjacent finite `f32` ULPs.
+    Between {
+        floor: f32,
+        ceil: f32,
+    },
     PosOverflow,
 }
 
+/// Directed endpoint bound produced by rounding a real `SumF32` inward or outward onto `f32`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum DirectedBound {
+    AlwaysFalse,
+    Unbounded,
+    Bound(RangeBound<f32>),
+}
+
+/// Compares the exact finite real sum `s + err` against a finite `target`.
 #[inline]
-fn single_rounded_sum_f32_classified(a: f64, b: f64) -> SumF32 {
-    match single_rounded_sum_f32(a, b) {
-        Some(v) => SumF32::Finite(v),
-        None if (a + b).is_sign_positive() => SumF32::PosOverflow,
-        None => SumF32::NegOverflow,
+fn cmp_two_sum(s: f64, err: f64, target: f64) -> std::cmp::Ordering {
+    match s.partial_cmp(&target) {
+        Some(std::cmp::Ordering::Equal) => {
+            err.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+        }
+        Some(ord) => ord,
+        None => std::cmp::Ordering::Equal,
     }
 }
 
-fn lower_abs_float_arm<Taut, W>(
-    bound: f32,
-    side: ArmSide,
-    strict: bool,
-    domain: AbsFloatDomain,
-    taut: Taut,
-    wrap: W,
-) -> FilterExpr
-where
-    Taut: FnOnce() -> FilterExpr,
-    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
-{
-    let verdict = match side {
-        ArmSide::Left => domain.classify_left_arm(bound, strict),
-        ArmSide::Right => domain.classify_right_arm(bound, strict),
-    };
-    let op = match (side, strict) {
-        (ArmSide::Left, true) => CompOp::Lt,
-        (ArmSide::Left, false) => CompOp::Le,
-        (ArmSide::Right, true) => CompOp::Gt,
-        (ArmSide::Right, false) => CompOp::Ge,
-    };
-    match verdict {
-        OuterArmVerdict::Empty => FilterExpr::Empty,
-        OuterArmVerdict::Tautology => taut(),
-        OuterArmVerdict::Bounded => FilterExpr::Pred(wrap(NumericPredicate::compare(op, bound))),
+/// Classifies the exact real sum `a + b` via error-free Knuth `TwoSum` against finite `f32` ULPs
+/// (`INV-DSL-F32-EXACT-ORDER-4`).
+#[inline]
+fn classify_sum_f32(a: f64, b: f64) -> SumF32 {
+    let (s, err) = two_sum_f64(a, b);
+    if !s.is_finite() {
+        return if s.is_sign_positive() {
+            SumF32::PosOverflow
+        } else {
+            SumF32::NegOverflow
+        };
     }
-}
-
-fn lower_abs_float_one_sided<Taut, W>(
-    bound: f32,
-    inner_side: ArmSide,
-    op: CompOp,
-    domain: AbsFloatDomain,
-    taut: Taut,
-    wrap: W,
-) -> FilterExpr
-where
-    Taut: FnOnce() -> FilterExpr,
-    W: Fn(NumericPredicate<f32>) -> FieldPredicate,
-{
-    let outer_side = match inner_side {
-        ArmSide::Left => ArmSide::Right,
-        ArmSide::Right => ArmSide::Left,
-    };
-    match op {
-        CompOp::Le | CompOp::Lt => {
-            lower_abs_float_arm(bound, inner_side, op == CompOp::Lt, domain, taut, wrap)
-        }
-        CompOp::Ge | CompOp::Gt => {
-            lower_abs_float_arm(bound, outer_side, op == CompOp::Gt, domain, taut, wrap)
-        }
-        CompOp::Eq => lower_abs_float_eq(bound, bound, domain, wrap),
-        CompOp::Ne => match lower_abs_float_eq(bound, bound, domain, wrap) {
-            FilterExpr::Empty => FilterExpr::All,
-            eq_expr => FilterExpr::Not(Box::new(eq_expr)),
+    let max_f64 = f64::from(f32::MAX);
+    if cmp_two_sum(s, err, max_f64) == std::cmp::Ordering::Greater {
+        return SumF32::PosOverflow;
+    }
+    if cmp_two_sum(s, err, -max_f64) == std::cmp::Ordering::Less {
+        return SumF32::NegOverflow;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "|s| <= f64::from(f32::MAX) guarantees finite f32 conversion"
+    )]
+    let f = normalize_zero_f32(s as f32);
+    let vf = f64::from(f);
+    match cmp_two_sum(s, err, vf) {
+        std::cmp::Ordering::Equal => SumF32::Exact(f),
+        std::cmp::Ordering::Greater => SumF32::Between {
+            floor: f,
+            ceil: normalize_zero_f32(f.next_up()),
+        },
+        std::cmp::Ordering::Less => SumF32::Between {
+            floor: normalize_zero_f32(f.next_down()),
+            ceil: f,
         },
     }
 }
 
-/// Lowers `ABS(<f32_field> - c) <op> d` using `f64`-parsed single-rounded nearest-`f32` endpoints
+/// Returns `true` iff the exact real sum `a + b` overflows the finite `f32` range.
+#[inline]
+pub(crate) fn abs_sum_overflows_f32(a: f64, b: f64) -> bool {
+    matches!(
+        classify_sum_f32(a, b),
+        SumF32::NegOverflow | SumF32::PosOverflow
+    )
+}
+
+/// Directed lower bound on `f32` `x` satisfying `x > sum` (if `strict`) or `x >= sum`.
+#[inline]
+const fn lower_bound_ge_or_gt(sum: SumF32, strict: bool) -> DirectedBound {
+    match sum {
+        SumF32::NegOverflow => DirectedBound::Unbounded,
+        SumF32::PosOverflow => DirectedBound::AlwaysFalse,
+        SumF32::Exact(v) => DirectedBound::Bound(if strict {
+            RangeBound::excluded(v)
+        } else {
+            RangeBound::included(v)
+        }),
+        SumF32::Between { ceil, .. } => DirectedBound::Bound(RangeBound::included(ceil)),
+    }
+}
+
+/// Directed upper bound on `f32` `x` satisfying `x < sum` (if `strict`) or `x <= sum`.
+#[inline]
+const fn upper_bound_le_or_lt(sum: SumF32, strict: bool) -> DirectedBound {
+    match sum {
+        SumF32::PosOverflow => DirectedBound::Unbounded,
+        SumF32::NegOverflow => DirectedBound::AlwaysFalse,
+        SumF32::Exact(v) => DirectedBound::Bound(if strict {
+            RangeBound::excluded(v)
+        } else {
+            RangeBound::included(v)
+        }),
+        SumF32::Between { floor, .. } => DirectedBound::Bound(RangeBound::included(floor)),
+    }
+}
+
+/// Lowers `ABS(<f32_field> - c) <op> d` using exact Knuth `TwoSum` directed `f32` bounds
 /// intersected with the field's physical/parser domain (`INV-DSL-F32-EXACT-ORDER-4`,
 /// `INV-DSL-POSITIVE-ATOMIC-1`).
 fn lower_abs_float_expr<W>(abs: &AbsPredicate, scope: OptimizerUniverseScope, wrap: W) -> FilterExpr
@@ -508,54 +497,36 @@ where
     }
 
     let (lo_s, hi_s) = if d == 0.0 {
-        let c_s = single_rounded_sum_f32_classified(c, 0.0);
+        if abs.op == CompOp::Lt {
+            return FilterExpr::Empty;
+        }
+        if abs.op == CompOp::Ge {
+            return taut();
+        }
+        let c_s = classify_sum_f32(c, 0.0);
         (c_s, c_s)
     } else {
-        (
-            single_rounded_sum_f32_classified(c, -d),
-            single_rounded_sum_f32_classified(c, d),
-        )
+        (classify_sum_f32(c, -d), classify_sum_f32(c, d))
     };
 
-    match (lo_s, hi_s) {
-        (SumF32::Finite(lo), SumF32::Finite(hi)) => match abs.op {
-            CompOp::Le | CompOp::Lt => {
-                lower_abs_float_inner(lo, hi, matches!(abs.op, CompOp::Lt), domain, taut, wrap)
-            }
-            CompOp::Ge | CompOp::Gt => {
-                if d == 0.0 && abs.op == CompOp::Ge {
-                    return taut();
-                }
-                lower_abs_float_outer(lo, hi, matches!(abs.op, CompOp::Gt), domain, taut, wrap)
-            }
-            CompOp::Eq => lower_abs_float_eq(lo, hi, domain, wrap),
-            CompOp::Ne => match lower_abs_float_eq(lo, hi, domain, wrap) {
-                FilterExpr::Empty => FilterExpr::All,
-                eq_expr => FilterExpr::Not(Box::new(eq_expr)),
-            },
-        },
-        (SumF32::PosOverflow, _) | (_, SumF32::NegOverflow) => match abs.op {
-            CompOp::Le | CompOp::Lt | CompOp::Eq => FilterExpr::Empty,
-            CompOp::Ge | CompOp::Gt => taut(),
-            CompOp::Ne => FilterExpr::All,
-        },
-        (SumF32::NegOverflow, SumF32::PosOverflow) => match abs.op {
-            CompOp::Le | CompOp::Lt => taut(),
-            CompOp::Ge | CompOp::Gt | CompOp::Eq => FilterExpr::Empty,
-            CompOp::Ne => FilterExpr::All,
-        },
-        (SumF32::NegOverflow, SumF32::Finite(hi)) => {
-            lower_abs_float_one_sided(hi, ArmSide::Left, abs.op, domain, taut, wrap)
+    match abs.op {
+        CompOp::Le | CompOp::Lt => {
+            lower_abs_float_inner(lo_s, hi_s, abs.op == CompOp::Lt, domain, taut, wrap)
         }
-        (SumF32::Finite(lo), SumF32::PosOverflow) => {
-            lower_abs_float_one_sided(lo, ArmSide::Right, abs.op, domain, taut, wrap)
+        CompOp::Ge | CompOp::Gt => {
+            lower_abs_float_outer(lo_s, hi_s, abs.op == CompOp::Gt, domain, taut, wrap)
         }
+        CompOp::Eq => lower_abs_float_eq(lo_s, hi_s, domain, wrap),
+        CompOp::Ne => match lower_abs_float_eq(lo_s, hi_s, domain, wrap) {
+            FilterExpr::Empty => FilterExpr::All,
+            eq_expr => FilterExpr::Not(Box::new(eq_expr)),
+        },
     }
 }
 
 fn lower_abs_float_inner<Taut, W>(
-    lo: f32,
-    hi: f32,
+    lo_s: SumF32,
+    hi_s: SumF32,
     strict: bool,
     domain: AbsFloatDomain,
     taut: Taut,
@@ -565,60 +536,79 @@ where
     Taut: FnOnce() -> FilterExpr,
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    if strict && lo >= hi {
-        return FilterExpr::Empty;
-    }
-    let raw_lo = if strict {
-        RangeBound::excluded(lo)
-    } else {
-        RangeBound::included(lo)
+    let eff_lo = match lower_bound_ge_or_gt(lo_s, strict) {
+        DirectedBound::AlwaysFalse => return FilterExpr::Empty,
+        DirectedBound::Unbounded => domain.lo,
+        DirectedBound::Bound(b) => Some(domain.intersect_lo(b)),
     };
-    let raw_hi = if strict {
-        RangeBound::excluded(hi)
-    } else {
-        RangeBound::included(hi)
+    let eff_hi = match upper_bound_le_or_lt(hi_s, strict) {
+        DirectedBound::AlwaysFalse => return FilterExpr::Empty,
+        DirectedBound::Unbounded => domain.hi,
+        DirectedBound::Bound(b) => Some(domain.intersect_hi(b)),
     };
-    let eff_lo = domain.intersect_lo(raw_lo);
-    let eff_hi = domain.intersect_hi(raw_hi);
 
-    if eff_lo.value > eff_hi.value
-        || (eff_lo.value.total_cmp(&eff_hi.value).is_eq()
-            && (eff_lo.kind == BoundKind::Excluded || eff_hi.kind == BoundKind::Excluded))
-    {
-        return FilterExpr::Empty;
-    }
-
-    if domain.lo == Some(eff_lo) && domain.hi == Some(eff_hi) {
+    if eff_lo == domain.lo && eff_hi == domain.hi {
         return taut();
     }
 
-    if domain.lo.is_some_and(|dlo| {
-        dlo.kind == BoundKind::Excluded
-            && eff_lo.value.total_cmp(&dlo.value).is_eq()
-            && eff_lo.kind == dlo.kind
-    }) {
-        let hi_op = if eff_hi.kind == BoundKind::Excluded {
-            CompOp::Lt
-        } else {
-            CompOp::Le
-        };
-        return FilterExpr::Pred(wrap(NumericPredicate::compare(hi_op, eff_hi.value)));
+    match (eff_lo, eff_hi) {
+        (None, None) => taut(),
+        (Some(lo), None) => {
+            let op = if lo.kind == BoundKind::Excluded {
+                CompOp::Gt
+            } else {
+                CompOp::Ge
+            };
+            FilterExpr::Pred(wrap(NumericPredicate::compare(op, lo.value)))
+        }
+        (None, Some(hi)) => {
+            let op = if hi.kind == BoundKind::Excluded {
+                CompOp::Lt
+            } else {
+                CompOp::Le
+            };
+            FilterExpr::Pred(wrap(NumericPredicate::compare(op, hi.value)))
+        }
+        (Some(lo), Some(hi)) => {
+            let is_empty_open_adjacent = lo.kind == BoundKind::Excluded
+                && hi.kind == BoundKind::Excluded
+                && normalize_zero_f32(lo.value.next_up())
+                    .total_cmp(&hi.value)
+                    .is_eq();
+            if lo.value > hi.value
+                || (lo.value.total_cmp(&hi.value).is_eq()
+                    && (lo.kind == BoundKind::Excluded || hi.kind == BoundKind::Excluded))
+                || is_empty_open_adjacent
+            {
+                return FilterExpr::Empty;
+            }
+            if domain.lo.is_some_and(|dlo| {
+                dlo.kind == BoundKind::Excluded
+                    && lo.value.total_cmp(&dlo.value).is_eq()
+                    && lo.kind == dlo.kind
+            }) {
+                let hi_op = if hi.kind == BoundKind::Excluded {
+                    CompOp::Lt
+                } else {
+                    CompOp::Le
+                };
+                return FilterExpr::Pred(wrap(NumericPredicate::compare(hi_op, hi.value)));
+            }
+            if lo.value.total_cmp(&hi.value).is_eq() {
+                return FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo.value)));
+            }
+            FilterExpr::Pred(wrap(NumericPredicate::interval(
+                lo,
+                hi,
+                PredicatePolarity::Positive,
+            )))
+        }
     }
-
-    if eff_lo.value.total_cmp(&eff_hi.value).is_eq() {
-        return FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, eff_lo.value)));
-    }
-
-    FilterExpr::Pred(wrap(NumericPredicate::interval(
-        eff_lo,
-        eff_hi,
-        PredicatePolarity::Positive,
-    )))
 }
 
 fn lower_abs_float_outer<Taut, W>(
-    lo: f32,
-    hi: f32,
+    lo_s: SumF32,
+    hi_s: SumF32,
     strict: bool,
     domain: AbsFloatDomain,
     taut: Taut,
@@ -628,49 +618,95 @@ where
     Taut: FnOnce() -> FilterExpr,
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    let left_v = domain.classify_left_arm(lo, strict);
-    let right_v = domain.classify_right_arm(hi, strict);
-    if left_v == OuterArmVerdict::Tautology
-        || right_v == OuterArmVerdict::Tautology
-        || (!strict
-            && lo >= hi
-            && left_v == OuterArmVerdict::Bounded
-            && right_v == OuterArmVerdict::Bounded)
-    {
+    let (left_v, left_b) = match upper_bound_le_or_lt(lo_s, strict) {
+        DirectedBound::AlwaysFalse => (OuterArmVerdict::Empty, None),
+        DirectedBound::Unbounded => (OuterArmVerdict::Tautology, None),
+        DirectedBound::Bound(b) => (
+            domain.classify_left_arm(b.value, b.kind == BoundKind::Excluded),
+            Some(b),
+        ),
+    };
+    let (right_v, right_b) = match lower_bound_ge_or_gt(hi_s, strict) {
+        DirectedBound::AlwaysFalse => (OuterArmVerdict::Empty, None),
+        DirectedBound::Unbounded => (OuterArmVerdict::Tautology, None),
+        DirectedBound::Bound(b) => (
+            domain.classify_right_arm(b.value, b.kind == BoundKind::Excluded),
+            Some(b),
+        ),
+    };
+    if left_v == OuterArmVerdict::Tautology || right_v == OuterArmVerdict::Tautology {
         return taut();
     }
-    let left_op = if strict { CompOp::Lt } else { CompOp::Le };
-    let right_op = if strict { CompOp::Gt } else { CompOp::Ge };
-    match (left_v, right_v) {
-        (OuterArmVerdict::Empty, OuterArmVerdict::Empty) => FilterExpr::Empty,
-        (OuterArmVerdict::Bounded, OuterArmVerdict::Empty) => {
-            FilterExpr::Pred(wrap(NumericPredicate::compare(left_op, lo)))
+    match (left_v, left_b, right_v, right_b) {
+        (OuterArmVerdict::Empty, _, OuterArmVerdict::Empty, _) => FilterExpr::Empty,
+        (OuterArmVerdict::Bounded, Some(lb), OuterArmVerdict::Empty, _) => {
+            let op = if lb.kind == BoundKind::Excluded {
+                CompOp::Lt
+            } else {
+                CompOp::Le
+            };
+            FilterExpr::Pred(wrap(NumericPredicate::compare(op, lb.value)))
         }
-        (OuterArmVerdict::Empty, OuterArmVerdict::Bounded) => {
-            FilterExpr::Pred(wrap(NumericPredicate::compare(right_op, hi)))
+        (OuterArmVerdict::Empty, _, OuterArmVerdict::Bounded, Some(rb)) => {
+            let op = if rb.kind == BoundKind::Excluded {
+                CompOp::Gt
+            } else {
+                CompOp::Ge
+            };
+            FilterExpr::Pred(wrap(NumericPredicate::compare(op, rb.value)))
         }
-        (OuterArmVerdict::Bounded, OuterArmVerdict::Bounded) => FilterExpr::Or(vec![
-            FilterExpr::Pred(wrap(NumericPredicate::compare(left_op, lo))),
-            FilterExpr::Pred(wrap(NumericPredicate::compare(right_op, hi))),
-        ]),
+        (OuterArmVerdict::Bounded, Some(lb), OuterArmVerdict::Bounded, Some(rb)) => {
+            let covers_all_f32 = lb.value > rb.value
+                || (lb.value.total_cmp(&rb.value).is_eq()
+                    && !(lb.kind == BoundKind::Excluded && rb.kind == BoundKind::Excluded))
+                || (lb.kind == BoundKind::Included
+                    && rb.kind == BoundKind::Included
+                    && normalize_zero_f32(lb.value.next_up())
+                        .total_cmp(&rb.value)
+                        .is_eq());
+            if covers_all_f32 {
+                return taut();
+            }
+            let left_op = if lb.kind == BoundKind::Excluded {
+                CompOp::Lt
+            } else {
+                CompOp::Le
+            };
+            let right_op = if rb.kind == BoundKind::Excluded {
+                CompOp::Gt
+            } else {
+                CompOp::Ge
+            };
+            FilterExpr::Or(vec![
+                FilterExpr::Pred(wrap(NumericPredicate::compare(left_op, lb.value))),
+                FilterExpr::Pred(wrap(NumericPredicate::compare(right_op, rb.value))),
+            ])
+        }
         _ => taut(),
     }
 }
 
-fn lower_abs_float_eq<W>(lo: f32, hi: f32, domain: AbsFloatDomain, wrap: W) -> FilterExpr
+fn lower_abs_float_eq<W>(lo_s: SumF32, hi_s: SumF32, domain: AbsFloatDomain, wrap: W) -> FilterExpr
 where
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    let lo_ok = domain.contains(lo);
-    let hi_ok = domain.contains(hi);
-    match (lo_ok, hi_ok) {
-        (false, false) => FilterExpr::Empty,
-        (true, false) => FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo))),
-        (false, true) => FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, hi))),
-        (true, true) if lo == hi => {
+    let lo_opt = match lo_s {
+        SumF32::Exact(v) if domain.contains(v) => Some(v),
+        _ => None,
+    };
+    let hi_opt = match hi_s {
+        SumF32::Exact(v) if domain.contains(v) => Some(v),
+        _ => None,
+    };
+    match (lo_opt, hi_opt) {
+        (None, None) => FilterExpr::Empty,
+        (Some(v), None) | (None, Some(v)) => {
+            FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, v)))
+        }
+        (Some(lo), Some(hi)) if lo.total_cmp(&hi).is_eq() => {
             FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo)))
         }
-        (true, true) => FilterExpr::Or(vec![
+        (Some(lo), Some(hi)) => FilterExpr::Or(vec![
             FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, lo))),
             FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, hi))),
         ]),

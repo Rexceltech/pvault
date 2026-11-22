@@ -87,8 +87,8 @@ pub(super) fn tokenize(input: &str) -> anyhow::Result<Vec<SpannedToken<'_>>> {
         let tok = match b {
             b'@' => lex_handle(input, bytes, start, &mut pos)?,
             b'\'' | b'"' => lex_quoted(input, bytes, start, &mut pos)?,
-            b'-' | b'+' | b'0'..=b'9' => lex_number_or_ident(input, bytes, start, &mut pos),
-            _ if b.is_ascii_alphabetic() || b == b'_' || b == b'*' => {
+            b'-' | b'+' | b'0'..=b'9' => lex_number_or_ident(input, bytes, start, &mut pos)?,
+            _ if b.is_ascii_alphabetic() || matches!(b, b'_' | b'*' | b'%') => {
                 lex_ident(input, bytes, start, &mut pos)
             }
             _ => {
@@ -142,6 +142,9 @@ fn lex_handle<'a>(
     while *pos < len
         && (bytes[*pos].is_ascii_alphanumeric() || matches!(bytes[*pos], b'_' | b'-' | b':'))
     {
+        if starts_inline_line_comment(bytes, *pos) || starts_block_comment(bytes, *pos) {
+            break;
+        }
         *pos += 1;
     }
     if *pos == h_start {
@@ -170,7 +173,7 @@ fn lex_quoted<'a>(
         let b = bytes[*pos];
         if b == b'\\' && *pos + 1 < len {
             let next_b = bytes[*pos + 1];
-            if matches!(next_b, b'\\' | b'\'' | b'"') {
+            if next_b == b'\\' || next_b == quote {
                 let buf = owned.get_or_insert_with(|| String::with_capacity(len - str_start));
                 buf.push_str(&input[seg_start..*pos]);
                 buf.push(next_b as char);
@@ -206,65 +209,100 @@ fn lex_quoted<'a>(
 }
 
 #[inline]
+fn check_signed_number_trailing_ident(
+    input: &str,
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> anyhow::Result<()> {
+    if end < bytes.len()
+        && !starts_block_comment(bytes, end)
+        && !starts_inline_line_comment(bytes, end)
+        && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'_')
+    {
+        anyhow::bail!(
+            "Unexpected trailing identifier characters after signed numeric literal '{}' at byte offset {start}",
+            &input[start..end]
+        );
+    }
+    Ok(())
+}
+
+#[inline]
 fn lex_number_or_ident<'a>(
     input: &'a str,
     bytes: &[u8],
     start: usize,
     pos: &mut usize,
-) -> Token<'a> {
+) -> anyhow::Result<Token<'a>> {
     let len = bytes.len();
     let b = bytes[start];
-    if (b == b'-' || b == b'+') && (*pos + 1 >= len || !bytes[*pos + 1].is_ascii_digit()) {
+    let is_signed = b == b'-' || b == b'+';
+    if is_signed && (*pos + 1 >= len || !bytes[*pos + 1].is_ascii_digit()) {
         *pos += 1;
-        return if b == b'-' { Token::Minus } else { Token::Plus };
+        return Ok(if b == b'-' { Token::Minus } else { Token::Plus });
     }
     *pos += 1;
     while *pos < len && bytes[*pos].is_ascii_digit() {
         *pos += 1;
     }
-    // Check for decimal fraction (not followed by another '.' which is a range `..`)
+    // Check for decimal fraction (not followed by `..` range or `--` line comment; signed
+    // numbers only accept digits after `.`, while unsigned EC/wildcard tokens also allow `*`/`%`/single `-`).
     let mut had_dot = false;
-    if *pos + 1 < len
-        && bytes[*pos] == b'.'
-        && bytes[*pos + 1] != b'.'
-        && (bytes[*pos + 1].is_ascii_digit() || matches!(bytes[*pos + 1], b'*' | b'-'))
-    {
-        had_dot = true;
-        *pos += 1;
-        while *pos < len && bytes[*pos].is_ascii_digit() {
+    if *pos + 1 < len && bytes[*pos] == b'.' && bytes[*pos + 1] != b'.' {
+        let next = bytes[*pos + 1];
+        let valid_dot = next.is_ascii_digit()
+            || (!is_signed
+                && (matches!(next, b'*' | b'%')
+                    || (next == b'-' && (*pos + 2 >= len || bytes[*pos + 2] != b'-'))));
+        if valid_dot {
+            had_dot = true;
             *pos += 1;
+            while *pos < len && bytes[*pos].is_ascii_digit() {
+                *pos += 1;
+            }
         }
     }
 
     // Check for scientific notation exponent (`1e5`, `1e-2`, `-1.5E+3`, `+1e-2`) when NOT
     // followed by an identifier/accession/glob continuation (so `1e23_A`, `1e2-like`, `1e23.1`,
-    // `1e5*` stay `Token::Ident`), while terminating cleanly before `..`/`..=`, `/*`, or `--`.
+    // `1e5*`, `1e5%` stay `Token::Ident`), while terminating cleanly before `..`/`..=`, `/*`, or `--`.
     if let Some(exp_end) = try_scan_scientific_exponent(bytes, *pos) {
-        if b == b'-' || b == b'+' || !is_scientific_ident_continuation(bytes, exp_end) {
+        if is_signed {
+            check_signed_number_trailing_ident(input, bytes, start, exp_end)?;
             *pos = exp_end;
-            return Token::Number(&input[start..*pos]);
+            return Ok(Token::Number(&input[start..*pos]));
+        }
+        if !is_scientific_ident_continuation(bytes, exp_end) {
+            *pos = exp_end;
+            return Ok(Token::Number(&input[start..*pos]));
         }
         *pos = exp_end;
         scan_number_ident_tail(bytes, pos);
-        return Token::Ident(&input[start..*pos]);
+        return Ok(Token::Ident(&input[start..*pos]));
+    }
+
+    if is_signed {
+        check_signed_number_trailing_ident(input, bytes, start, *pos)?;
+        return Ok(Token::Number(&input[start..*pos]));
     }
 
     // If immediately followed by alphabetic/underscore (e.g. `9606_HUMAN` or `3di` or `1e23_A`),
-    // or a second single '.' / '*' / '-' in an EC number (e.g. `2.4.1.15`, `2.4.1.-`, `2.4.*`),
-    // treat as identifier if it didn't start with a sign, stopping strictly before `/*` or `--` comments.
+    // wildcard (`10*`, `10%`), or a second single '.' / '-' in an EC number (`2.4.1.15`, `2.4.1.-`),
+    // treat as identifier, stopping strictly before `/*` or `--` comments.
     let is_ec_or_ident_tail = *pos < len
         && !starts_block_comment(bytes, *pos)
         && !starts_inline_line_comment(bytes, *pos)
         && (bytes[*pos].is_ascii_alphabetic()
-            || matches!(bytes[*pos], b'_' | b'/' | b'*')
+            || matches!(bytes[*pos], b'_' | b'/' | b'*' | b'%')
             || (had_dot
                 && (bytes[*pos] == b'-'
                     || (bytes[*pos] == b'.' && (*pos + 1 >= len || bytes[*pos + 1] != b'.')))));
-    if b != b'-' && b != b'+' && is_ec_or_ident_tail {
+    if is_ec_or_ident_tail {
         scan_number_ident_tail(bytes, pos);
-        Token::Ident(&input[start..*pos])
+        Ok(Token::Ident(&input[start..*pos]))
     } else {
-        Token::Number(&input[start..*pos])
+        Ok(Token::Number(&input[start..*pos]))
     }
 }
 
@@ -367,15 +405,6 @@ fn lex_ident<'a>(input: &'a str, bytes: &[u8], start: usize, pos: &mut usize) ->
             break;
         }
         if starts_block_comment(bytes, *pos) || starts_inline_line_comment(bytes, *pos) {
-            break;
-        }
-        if bytes[*pos] == b'-'
-            && *pos + 1 < len
-            && (bytes[*pos + 1].is_ascii_digit()
-                || bytes[*pos + 1].is_ascii_whitespace()
-                || matches!(bytes[*pos + 1], b'-' | b'+'))
-            && crate::dsl::ast::CanonicalFilterField::parse_str(&input[start..*pos]).is_some()
-        {
             break;
         }
         *pos += 1;

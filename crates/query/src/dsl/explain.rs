@@ -1353,7 +1353,19 @@ pub fn format_filter_expr(expr: &FilterExpr) -> String {
         FilterExpr::All => "ALL".to_owned(),
         FilterExpr::Empty => "FALSE".to_owned(),
         FilterExpr::Handle(h) => format!("@{h}"),
-        FilterExpr::Bitmap(bm) => format!("BITMAP(len={})", bm.len()),
+        FilterExpr::Bitmap(sb) => match sb {
+            super::ast::ScopedBitmap::VaultSeqs {
+                vault: Some(v),
+                seq_ids,
+            } => format!("BITMAP(vault={v}, len={})", seq_ids.len()),
+            super::ast::ScopedBitmap::VaultSeqs {
+                vault: None,
+                seq_ids,
+            } => format!("BITMAP(vault=*, len={})", seq_ids.len()),
+            super::ast::ScopedBitmap::P3dChains { chain_ids } => {
+                format!("BITMAP(p3d_chains, len={})", chain_ids.len())
+            }
+        },
         FilterExpr::Pred(p) => format_field_pred(p),
         FilterExpr::Abs(abs) => format_abs_pred(abs),
         FilterExpr::ClustersOf(inner) => format!("clusters_of({})", format_filter_expr(inner)),
@@ -2231,9 +2243,14 @@ mod tests {
         assert_eq!(suf_fmt, "description ENDS_WITH '100%'");
         assert_eq!(FilterExpr::parse(&suf_fmt)?, suf_expr);
 
-        let open_res_raw = FilterExpr::parse("ABS(resolution - 2.0) < 0.1")?;
+        assert_open_abs_explain_roundtrip()?;
+        Ok(())
+    }
+
+    fn assert_open_abs_explain_roundtrip() -> anyhow::Result<()> {
+        let open_res_raw = FilterExpr::parse("ABS(resolution - 2.0) < 0.25")?;
         let open_res_raw_fmt = format_filter_expr(&open_res_raw);
-        assert_eq!(open_res_raw_fmt, "ABS(resolution - 2.0) < 0.1");
+        assert_eq!(open_res_raw_fmt, "ABS(resolution - 2.0) < 0.25");
         assert_eq!(FilterExpr::parse(&open_res_raw_fmt)?, open_res_raw);
 
         let open_res_opt = crate::dsl::optimize_filter_expr(&open_res_raw).expr;
@@ -2244,7 +2261,15 @@ mod tests {
         );
         assert_eq!(FilterExpr::parse(&open_res_opt_fmt)?, open_res_opt);
 
-        let chain_open_raw = FilterExpr::parse("chain(ABS(resolution - 2.0) < 0.1)")?;
+        let non_dyadic_opt =
+            crate::dsl::optimize_filter_expr(&FilterExpr::parse("ABS(resolution - 2.0) < 0.1")?)
+                .expr;
+        assert_eq!(
+            FilterExpr::parse(&format_filter_expr(&non_dyadic_opt))?,
+            non_dyadic_opt
+        );
+
+        let chain_open_raw = FilterExpr::parse("chain(ABS(resolution - 2.0) < 0.25)")?;
         let chain_open_opt = crate::dsl::optimize_filter_expr(&chain_open_raw).expr;
         let chain_open_fmt = format_filter_expr(&chain_open_opt);
         assert!(

@@ -365,7 +365,10 @@ impl<S: VaultStorage> McpServer<S> {
                 .handles
                 .get_by_str_for_vault(raw_handle, svc.reader(), Some(concrete_vname))?
                 .ok_or_else(|| anyhow::anyhow!("Unknown ResultSetHandleId: {raw_handle}"))?;
-            Ok(entry.seq_bitmap.clone())
+            Ok(pvault_query::dsl::ScopedBitmap::vault_seqs(
+                Some(std::sync::Arc::from(concrete_vname)),
+                entry.seq_bitmap.clone(),
+            ))
         })?;
 
         if ctx.explain {

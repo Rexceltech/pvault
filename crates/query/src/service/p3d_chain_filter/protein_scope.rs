@@ -13,9 +13,9 @@ use super::projection::{
 use super::{
     P3dChainEvalCtx, ProteinClusterClosure, ProteinOwnership, ProteinOwnershipRef,
     child_eval_order_key, expr_contains_clade, prepare_p3d_relational_arch_rewrite,
-    select_relational_expr_for_svc,
+    select_relational_expr_for_svc, service_matches_vault_name,
 };
-use crate::dsl::{DomainLayerRole, FieldPredicate, FilterExpr};
+use crate::dsl::{DomainLayerRole, FieldPredicate, FilterExpr, ScopedBitmap};
 use crate::service::VaultService;
 use crate::service::discovery::federated_filter::{
     expr_contains_domain_arch, vault_supports_domain_arch,
@@ -87,6 +87,66 @@ fn is_domain_layer_pred<S: VaultStorage>(
     }
 }
 
+#[inline]
+fn is_domain_only_scoped_bitmap<S: VaultStorage>(
+    ctx: &P3dChainEvalCtx<'_, S>,
+    sb: &ScopedBitmap,
+) -> bool {
+    let ScopedBitmap::VaultSeqs {
+        vault: Some(target),
+        ..
+    } = sb
+    else {
+        return false;
+    };
+    !ctx.topology
+        .protein_services()
+        .iter()
+        .any(|&svc| service_matches_vault_name(svc, target))
+        && ctx
+            .topology
+            .domain_services()
+            .iter()
+            .any(|&svc| service_matches_vault_name(svc, target))
+}
+
+fn rewrite_foreign_vault_bitmaps_for_svc<S: VaultStorage>(
+    svc: &VaultService<S>,
+    expr: &FilterExpr,
+) -> FilterExpr {
+    match expr {
+        FilterExpr::Bitmap(ScopedBitmap::VaultSeqs {
+            vault: Some(target),
+            ..
+        }) if !service_matches_vault_name(svc, target) => FilterExpr::Empty,
+        FilterExpr::And(children) => FilterExpr::And(
+            children
+                .iter()
+                .map(|c| rewrite_foreign_vault_bitmaps_for_svc(svc, c))
+                .collect(),
+        ),
+        FilterExpr::Or(children) => FilterExpr::Or(
+            children
+                .iter()
+                .map(|c| rewrite_foreign_vault_bitmaps_for_svc(svc, c))
+                .collect(),
+        ),
+        FilterExpr::Not(inner) => {
+            FilterExpr::Not(Box::new(rewrite_foreign_vault_bitmaps_for_svc(svc, inner)))
+        }
+        FilterExpr::ClustersOf(inner) => {
+            FilterExpr::ClustersOf(Box::new(rewrite_foreign_vault_bitmaps_for_svc(svc, inner)))
+        }
+        FilterExpr::Chain(inner) => {
+            FilterExpr::Chain(Box::new(rewrite_foreign_vault_bitmaps_for_svc(svc, inner)))
+        }
+        FilterExpr::Protein(inner) => {
+            FilterExpr::Protein(Box::new(rewrite_foreign_vault_bitmaps_for_svc(svc, inner)))
+        }
+        other => other.clone(),
+    }
+}
+
 fn classify_protein_expr<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
     expr: &FilterExpr,
@@ -105,7 +165,14 @@ fn classify_protein_expr<S: VaultStorage>(
             );
             classify_protein_expr(ctx, &lowered)
         }
-        FilterExpr::Chain(_) | FilterExpr::Bitmap(_) => ProteinExprLayer::FullLengthCoupled,
+        FilterExpr::Chain(_) => ProteinExprLayer::FullLengthCoupled,
+        FilterExpr::Bitmap(sb) => match sb {
+            ScopedBitmap::P3dChains { .. } => ProteinExprLayer::Mixed,
+            ScopedBitmap::VaultSeqs { .. } if is_domain_only_scoped_bitmap(ctx, sb) => {
+                ProteinExprLayer::DomainOnly
+            }
+            ScopedBitmap::VaultSeqs { .. } => ProteinExprLayer::FullLengthCoupled,
+        },
         FilterExpr::Pred(FieldPredicate::DescriptionFused(fused)) => {
             if fused.preds.iter().all(|sp| !sp.split_negation().1) {
                 ProteinExprLayer::FullLengthCoupled
@@ -154,11 +221,13 @@ fn is_chain_constant_protein_atom<S: VaultStorage>(
             );
             is_chain_constant_protein_atom(ctx, &lowered)
         }
+        FilterExpr::Bitmap(sb) => {
+            matches!(sb, ScopedBitmap::P3dChains { .. }) || is_domain_only_scoped_bitmap(ctx, sb)
+        }
         FilterExpr::Pred(FieldPredicate::DescriptionFused(_))
         | FilterExpr::And(_)
         | FilterExpr::Or(_)
-        | FilterExpr::Chain(_)
-        | FilterExpr::Bitmap(_) => false,
+        | FilterExpr::Chain(_) => false,
         FilterExpr::Pred(p) => is_domain_layer_pred(ctx, p) || p.split_negation().is_some(),
     }
 }
@@ -181,7 +250,10 @@ fn expr_has_positive_full_length_leaf<S: VaultStorage>(
             );
             expr_has_positive_full_length_leaf(ctx, &lowered)
         }
-        FilterExpr::Chain(_) | FilterExpr::Bitmap(_) => true,
+        FilterExpr::Chain(_) => true,
+        FilterExpr::Bitmap(sb) => {
+            matches!(sb, ScopedBitmap::VaultSeqs { .. }) && !is_domain_only_scoped_bitmap(ctx, sb)
+        }
         FilterExpr::Pred(FieldPredicate::DescriptionFused(fused)) => {
             fused.preds.iter().any(|sp| !sp.split_negation().1)
         }
@@ -206,7 +278,8 @@ fn eval_single_full_length_expr_on_svc<S: VaultStorage>(
     if expr_contains_clade(expr) && svc.reader().metadata().taxonomy().is_none() && has_any_tax {
         return Ok(RoaringBitmap::new());
     }
-    svc.eval_expr_with_candidates_and_precision(expr, Some(cand_seqs), ctx.float_precision)
+    let svc_expr = rewrite_foreign_vault_bitmaps_for_svc(svc, expr);
+    svc.eval_expr_with_candidates_and_precision(&svc_expr, Some(cand_seqs), ctx.float_precision)
 }
 
 fn eval_full_length_coupled_in_protein_scope<S: VaultStorage>(
@@ -248,6 +321,22 @@ fn eval_domain_layer_positive_expr<S: VaultStorage>(
 ) -> anyhow::Result<RoaringBitmap> {
     if sub_scope.is_empty() {
         return Ok(RoaringBitmap::new());
+    }
+    if let FilterExpr::Bitmap(ScopedBitmap::VaultSeqs {
+        vault: Some(target),
+        seq_ids,
+    }) = pos_expr
+    {
+        if seq_ids.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
+        let mut out = RoaringBitmap::new();
+        for &svc in ctx.topology.domain_services() {
+            if service_matches_vault_name(svc, target) {
+                out |= project_service_seq_bitmap_to_chains(svc, ctx.p3d, seq_ids);
+            }
+        }
+        return Ok(&out & sub_scope);
     }
     let has_arch = expr_contains_domain_arch(pos_expr);
     let rewritten_arch = prepare_p3d_relational_arch_rewrite(ctx, pos_expr)?;
@@ -308,6 +397,9 @@ fn eval_protein_scope_expr<S: VaultStorage>(
         }
         FilterExpr::Handle(h) => {
             anyhow::bail!("Unresolved handle '@{h}' inside protein(...) filter expression")
+        }
+        FilterExpr::Bitmap(ScopedBitmap::P3dChains { chain_ids }) => {
+            Ok((chain_ids.as_ref() & &ctx.u_p3d) & sub_scope)
         }
         FilterExpr::Protein(inner) => eval_protein_scope_expr(ctx, ownership, inner, sub_scope),
         FilterExpr::ClustersOf(inner) => {

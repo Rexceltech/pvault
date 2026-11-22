@@ -133,6 +133,9 @@ pub struct VaultService<S: VaultStorage> {
     pub(crate) universe_mask: Option<Arc<RoaringBitmap>>,
     /// Cached `universe_mask.len()` computed once at `with_pfam_tier` (`0` Roaring container walks per query).
     pub(crate) universe_mask_len: Option<u64>,
+    /// Optional canonical vault stem name (e.g. `"sprot2503"`, `"pfam_a_seed"`) stamped by
+    /// [`VaultCatalog`] / [`Self::with_vault_name`] to enforce [`ScopedBitmap`] namespace isolation.
+    pub(crate) vault_name: Option<Arc<str>>,
     /// Controls whether `.p3djoin` misses build in-memory (`AllowBuildAndSave`) or require a prebuilt sidecar (`PrebuiltSidecarOnly`).
     pub(crate) p3d_join_policy: P3dJoinLoadPolicy,
 }
@@ -149,6 +152,7 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             p3d_universe_acc_count_cache: Arc::clone(&self.p3d_universe_acc_count_cache),
             universe_mask: self.universe_mask.as_ref().map(Arc::clone),
             universe_mask_len: self.universe_mask_len,
+            vault_name: self.vault_name.as_ref().map(Arc::clone),
             p3d_join_policy: self.p3d_join_policy,
         }
     }
@@ -168,8 +172,25 @@ impl<S: VaultStorage> VaultService<S> {
             p3d_universe_acc_count_cache: Arc::new(OnceLock::new()),
             universe_mask: None,
             universe_mask_len: None,
+            vault_name: None,
             p3d_join_policy: P3dJoinLoadPolicy::AllowBuildAndSave,
         }
+    }
+
+    /// Stamps this [`VaultService`] with its canonical vault stem name (stripping any `.pvault`
+    /// suffix) so [`crate::dsl::ScopedBitmap`] namespace enforcement verifies vault ownership.
+    #[must_use]
+    pub fn with_vault_name(mut self, name: impl AsRef<str>) -> Self {
+        let canonical = VaultCatalog::<S>::canonical_vault_stem(name.as_ref());
+        self.vault_name = (!canonical.is_empty()).then(|| Arc::from(canonical));
+        self
+    }
+
+    /// Returns the stamped canonical vault name for this [`VaultService`], if assigned.
+    #[inline]
+    #[must_use]
+    pub fn vault_name(&self) -> Option<&str> {
+        self.vault_name.as_deref()
     }
 
     /// Restricts all queries on this [`VaultService`] to a specific [`PfamTier`] (`seed`, `rp15`, or `rp35`)

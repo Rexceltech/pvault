@@ -36,6 +36,11 @@ impl<S: VaultStorage> DslVaultEnv<S> for VaultService<S> {
     }
 
     #[inline]
+    fn vault_name(&self) -> Option<&str> {
+        Self::vault_name(self)
+    }
+
+    #[inline]
     fn structure_vault(&self) -> Option<&Arc<StructureVaultReader<LocalP3dMmapStorage>>> {
         Self::structure_vault(self)
     }
@@ -123,6 +128,13 @@ impl<S: VaultStorage> VaultService<S> {
     #[inline]
     pub(crate) fn full_universe_bitmap(&self) -> RoaringBitmap {
         DslEval::new(self, EvalContext::quantized()).full_universe_bitmap()
+    }
+
+    /// Validates that every [`FilterExpr::Bitmap`] node in `expr` belongs to this [`VaultService`]'s
+    /// `.pvault` `SeqId` namespace (`INV-WAVE2-3`).
+    #[inline]
+    pub fn validate_scoped_bitmaps(&self, expr: &FilterExpr) -> anyhow::Result<()> {
+        DslEval::new(self, EvalContext::quantized()).validate_scoped_bitmaps(expr)
     }
 
     /// Evaluates a [`FilterExpr`] with exact member semantics under [`FilterFloatPrecision::Quantized`],

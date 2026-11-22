@@ -740,7 +740,15 @@ impl<'a> StmtCursor<'a> {
             anyhow::anyhow!("Expected vault or 'structures' target after byte offset {ctx_offset}")
         })?;
         let raw = match &sp.tok {
-            Token::Ident(s) => *s,
+            Token::Ident(s) => {
+                if is_reserved_vault_keyword(s) {
+                    anyhow::bail!(
+                        "Reserved keyword '{s}' at byte offset {} cannot be used as an unquoted vault name in FROM clause (quote it as '\"{s}\"' if targeting a literal vault with that name)",
+                        sp.offset
+                    );
+                }
+                *s
+            }
             Token::Quoted(s) => s.as_ref(),
             other => anyhow::bail!(
                 "Expected vault or 'structures' target name at byte offset {}, found {other:?}",
@@ -1018,6 +1026,23 @@ fn validate_select_for_target(
         }
     }
     Ok(())
+}
+
+#[inline]
+fn is_reserved_vault_keyword(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("FROM")
+        || raw.eq_ignore_ascii_case("UNION")
+        || raw.eq_ignore_ascii_case("WHERE")
+        || raw.eq_ignore_ascii_case("GROUP")
+        || raw.eq_ignore_ascii_case("BY")
+        || raw.eq_ignore_ascii_case("ORDER")
+        || raw.eq_ignore_ascii_case("LIMIT")
+        || raw.eq_ignore_ascii_case("OFFSET")
+        || raw.eq_ignore_ascii_case("SELECT")
+        || raw.eq_ignore_ascii_case("PRECISION")
+        || raw.eq_ignore_ascii_case("AND")
+        || raw.eq_ignore_ascii_case("OR")
+        || raw.eq_ignore_ascii_case("NOT")
 }
 
 #[inline]

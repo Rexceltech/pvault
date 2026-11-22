@@ -2361,17 +2361,36 @@ fn test_domain_slice_tag_stripping_multi_domain_envelope_and_constellation_parit
         eval_p3d_chain_filter_expr(&p3d, &[&pfam_svc], &pos_expr)?.contains(0),
         "1M17_A (chain 0) must match canonical 21K-22E under pfam_a"
     );
-    for expr_str in ["triad = 'H-K:1.0..45.0'", "triad = '18H-22E:1.0..45.0'"] {
-        let expr = FilterExpr::parse(expr_str)?;
-        let bm_pfam_only = eval_p3d_chain_filter_expr(&p3d, &[&pfam_svc], &expr)?;
+    // Position-anchored triads evaluate strictly over certified ProteinJoinAtomWindows (stripping
+    // the synthetic GSHMA tag), while unanchored `protein(triad = ...)` / bare `.pvault` triads
+    // also scope strictly to each protein's ProteinJoinAtomWindow.
+    let anchored_tag_expr = FilterExpr::parse("triad = '18H-22E:1.0..45.0'")?;
+    assert!(
+        !eval_p3d_chain_filter_expr(&p3d, &[&pfam_svc], &anchored_tag_expr)?.contains(0),
+        "1M17_A (chain 0) must NOT match anchored synthetic GSHMA His under pfam_a alone"
+    );
+    assert!(
+        !eval_p3d_chain_filter_expr(&p3d, &[&pfam_svc, &sprot_svc], &anchored_tag_expr)?
+            .contains(0),
+        "1M17_A (chain 0) must NOT match anchored synthetic GSHMA His under [pfam_a, sprot]"
+    );
+    let protein_unanchored = FilterExpr::parse("protein(triad = 'H-K:1.0..45.0')")?;
+    assert!(
+        !eval_p3d_chain_filter_expr(&p3d, &[&pfam_svc, &sprot_svc], &protein_unanchored)?
+            .contains(0),
+        "protein(triad = 'H-K:1.0..45.0') must stay cropped to ProteinJoinAtomWindow (no GSHMA His)"
+    );
+    let bare_unanchored = FilterExpr::parse("triad = 'H-K:1.0..45.0'")?;
+    assert!(
+        sprot_svc.evaluate_filter_expr(&bare_unanchored)?.is_empty(),
+        "bare .pvault triad = 'H-K:1.0..45.0' must stay cropped to ProteinJoinAtomWindow"
+    );
+    // Unanchored `FROM structures WHERE triad = ...` evaluates over FullChainAtomWindow (0..full_len)
+    // with zero primary-entry cropping (INV-WAVE2-2), matching identically regardless of attached vaults.
+    for svcs in [&[][..], &[&pfam_svc][..], &[&pfam_svc, &sprot_svc][..]] {
         assert!(
-            !bm_pfam_only.contains(0),
-            "1M17_A (chain 0) must NOT match synthetic GSHMA His under pfam_a alone for `{expr_str}`"
-        );
-        let bm_pfam_then_sprot = eval_p3d_chain_filter_expr(&p3d, &[&pfam_svc, &sprot_svc], &expr)?;
-        assert!(
-            !bm_pfam_then_sprot.contains(0),
-            "1M17_A (chain 0) must NOT match synthetic GSHMA His under [pfam_a, sprot] for `{expr_str}`"
+            eval_p3d_chain_filter_expr(&p3d, svcs, &bare_unanchored)?.contains(0),
+            "unanchored FROM structures triad must scan FullChainAtomWindow consistently"
         );
     }
     Ok(())

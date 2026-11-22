@@ -1,9 +1,72 @@
 //! Recursive boolean filter AST (`FilterExpr`) and algebraic combinators.
 
+use std::sync::Arc;
+
 use pvault_core::predicates::CompOp;
 use roaring::RoaringBitmap;
 
 use super::fields::{CanonicalFilterField, EvalCostTier, FieldPredicate};
+
+/// Explicitly namespaced `RoaringBitmap` payload for [`FilterExpr::Bitmap`] (`INV-WAVE2-3`),
+/// preventing `.pvault` `SeqId` bitmaps from silently aliasing across vaults or against `.p3d`
+/// `P3dChainId` bitmaps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopedBitmap {
+    /// `.pvault` sequence IDs (`SeqId`). When `vault` is `Some(name)`, binds strictly to that
+    /// canonical vault stem; `vault = None` is permitted on single-vault `.pvault` queries and on
+    /// `FROM structures` only when exactly one relational vault is attached.
+    VaultSeqs {
+        vault: Option<Arc<str>>,
+        seq_ids: Arc<RoaringBitmap>,
+    },
+    /// `.p3d` structure chain IDs (`P3dChainId`), valid exclusively in `.p3d` chain space (`FROM structures`).
+    P3dChains { chain_ids: Arc<RoaringBitmap> },
+}
+
+impl ScopedBitmap {
+    /// Constructs a `.pvault` `SeqId`-scoped bitmap with optional canonical vault provenance.
+    #[inline]
+    #[must_use]
+    pub fn vault_seqs(vault: Option<Arc<str>>, seq_ids: impl Into<Arc<RoaringBitmap>>) -> Self {
+        Self::VaultSeqs {
+            vault,
+            seq_ids: seq_ids.into(),
+        }
+    }
+
+    /// Constructs a `.p3d` `P3dChainId`-scoped bitmap for `FROM structures`.
+    #[inline]
+    #[must_use]
+    pub fn p3d_chains(chain_ids: impl Into<Arc<RoaringBitmap>>) -> Self {
+        Self::P3dChains {
+            chain_ids: chain_ids.into(),
+        }
+    }
+
+    /// Returns the cardinality of the underlying bitmap.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.as_roaring().len()
+    }
+
+    /// Returns `true` iff the underlying bitmap is empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.as_roaring().is_empty()
+    }
+
+    /// Borrows the raw underlying `RoaringBitmap` for cardinality estimation or formatting.
+    #[inline]
+    #[must_use]
+    pub fn as_roaring(&self) -> &RoaringBitmap {
+        match self {
+            Self::VaultSeqs { seq_ids, .. } => seq_ids.as_ref(),
+            Self::P3dChains { chain_ids } => chain_ids.as_ref(),
+        }
+    }
+}
 
 /// First-class `ABS(<field> - <target>) <op> <tol>` predicate node preserved verbatim until
 /// scope-aware lowering in `pvault_query::dsl::optimizer::abs`.
@@ -31,8 +94,8 @@ pub enum FilterExpr {
     Abs(Box<AbsPredicate>),
     /// Symbolic MCP session handle reference (`@h_0001`, stored normalized as `"h_0001"`).
     Handle(String),
-    /// Resolved in-memory `RoaringBitmap` (substituted from `Handle` or programmatic pre-filtering).
-    Bitmap(RoaringBitmap),
+    /// Resolved in-memory namespaced `RoaringBitmap` (substituted from `Handle` or programmatic pre-filtering).
+    Bitmap(ScopedBitmap),
     /// Cluster-wide expansion operator `clusters_of(expr)`: expands the inner sequence bitmap
     /// to all complete clusters `[first_seq_id .. first_seq_id + member_count)` containing any match.
     ClustersOf(Box<FilterExpr>),
@@ -147,7 +210,7 @@ impl FilterExpr {
     /// using the supplied `resolver` closure prior to query evaluation.
     pub fn resolve_handles<F>(&self, resolver: &mut F) -> anyhow::Result<Self>
     where
-        F: FnMut(&str) -> anyhow::Result<RoaringBitmap>,
+        F: FnMut(&str) -> anyhow::Result<ScopedBitmap>,
     {
         match self {
             Self::All => Ok(Self::All),

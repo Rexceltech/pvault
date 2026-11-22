@@ -943,12 +943,15 @@ pub fn federated_materialize_filtered_cluster_page<S: VaultStorage, N: AsRef<str
     cluster_page: FederatedClusterFilterPageRequest,
 ) -> anyhow::Result<Vec<FilteredClusterRecordDto>> {
     validate_federated_cluster_sort_window(cluster_page)?;
-    let eff_limit = cluster_page.effective_limit();
-    if services.is_empty() || eff_limit == 0 {
+    if services.is_empty() {
         return Ok(Vec::new());
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
+        svc.validate_scoped_bitmaps(&spec.expr)?;
+        if cluster_page.effective_limit() == 0 {
+            return Ok(Vec::new());
+        }
         let vname_str = vname.as_ref();
         let bitmap = svc.evaluate_filter_expr_with_precision(&spec.expr, spec.float_precision())?;
         let (mut clusters, _) = svc.materialize_filtered_cluster_page_with_opts(
@@ -964,6 +967,10 @@ pub fn federated_materialize_filtered_cluster_page<S: VaultStorage, N: AsRef<str
         anyhow::bail!(
             "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target"
         );
+    }
+    let eff_limit = cluster_page.effective_limit();
+    if eff_limit == 0 {
+        return Ok(Vec::new());
     }
     let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
         services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
@@ -1201,11 +1208,15 @@ pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
     page: FilterPageRequest,
 ) -> anyhow::Result<Vec<u8>> {
     crate::dsl::eval::validate_sort_chain_window(page, page.effective_sort_chain())?;
-    if services.is_empty() || page.limit == 0 {
+    if services.is_empty() {
         return Ok(Vec::new());
     }
     if services.len() == 1 {
         let (vname, svc) = &services[0];
+        svc.validate_scoped_bitmaps(&spec.expr)?;
+        if page.limit == 0 {
+            return Ok(Vec::new());
+        }
         let raw_ids = svc.select_refined_sorted_page_raw_ids_for_expr(
             &spec.expr,
             svc.universe_mask.as_deref(),
@@ -1223,6 +1234,9 @@ pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
         anyhow::bail!(
             "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target"
         );
+    }
+    if page.limit == 0 {
+        return Ok(Vec::new());
     }
 
     let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =

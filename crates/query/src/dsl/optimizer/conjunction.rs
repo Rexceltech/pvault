@@ -227,6 +227,18 @@ impl AndConjunctionState {
         }
     }
 
+    #[inline]
+    const fn skip_negated_fold(&self, field: ast::CanonicalFilterField, is_negated: bool) -> bool {
+        is_negated
+            && (self.cfg.is_protein_scope()
+                || (self.cfg.is_p3d_chain() && field.capabilities().is_nullable_in_p3d_chain()))
+    }
+
+    #[inline]
+    const fn is_non_contracting_in_scope(&self, field: ast::CanonicalFilterField) -> bool {
+        self.cfg.is_p3d_chain() && field.capabilities().is_multi_valued_in_p3d_chain()
+    }
+
     fn absorb_relational_interval<T: DiscreteDomainVal>(
         &mut self,
         full_bounds: (T, T),
@@ -235,11 +247,12 @@ impl AndConjunctionState {
         pred: FieldPredicate,
         rewrites: &mut u16,
     ) -> bool {
-        if (self.cfg.is_protein_scope() || self.cfg.is_p3d_chain()) && is_negated_numeric_pred(np) {
+        let field = pred.canonical_field();
+        if self.skip_negated_fold(field, is_negated_numeric_pred(np)) {
             self.push_unique_pred(pred, rewrites);
             return true;
         }
-        if self.cfg.is_p3d_chain() {
+        if self.is_non_contracting_in_scope(field) {
             // `1:N` relational fields on `FROM structures`: check single-predicate emptiness only,
             // never contracting across distinct conjuncts (`INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
             let mut local = DiscreteInterval::full(full_bounds.0, full_bounds.1);
@@ -272,8 +285,9 @@ impl AndConjunctionState {
                     &mut self.centroid_len_iv,
                     DiscreteInterval::full(0u16, u16::MAX),
                 );
-                if !(self.cfg.is_p3d_chain()
-                    || (self.cfg.is_protein_scope() && is_negated_numeric_pred(&np)))
+                let field = ast::CanonicalFilterField::CentroidLen;
+                if !(self.is_non_contracting_in_scope(field)
+                    || self.skip_negated_fold(field, is_negated_numeric_pred(&np)))
                 {
                     self.centroid_len_pred_count += 1;
                 }
@@ -293,8 +307,9 @@ impl AndConjunctionState {
                     &mut self.cluster_size_iv,
                     DiscreteInterval::full(1u32, u32::MAX),
                 );
-                if !(self.cfg.is_p3d_chain()
-                    || (self.cfg.is_protein_scope() && is_negated_numeric_pred(&np)))
+                let field = ast::CanonicalFilterField::ClusterSize;
+                if !(self.is_non_contracting_in_scope(field)
+                    || self.skip_negated_fold(field, is_negated_numeric_pred(&np)))
                 {
                     self.cluster_size_pred_count += 1;
                 }
@@ -349,11 +364,14 @@ impl AndConjunctionState {
         let FieldPredicate::FamilyId(np) = &pred else {
             unreachable!("only FamilyId dispatched here");
         };
-        if self.cfg.is_protein_scope() || self.cfg.is_p3d_chain() {
+        let field = ast::CanonicalFilterField::FamilyId;
+        if self.cfg.is_protein_scope() || self.is_non_contracting_in_scope(field) {
             // Multi-domain & nullable on `P3dChain` / `FullLengthProtein` scopes: keep negated
             // `FamilyId` verbatim (orphan/unassigned chains match) and check single-predicate
             // emptiness strictly on positive leaves.
-            if !is_negated_numeric_pred(np) {
+            if !self.skip_negated_fold(field, is_negated_numeric_pred(np))
+                && !is_negated_numeric_pred(np)
+            {
                 let mut local = DiscreteInterval::full(0u32, u32::MAX - 1);
                 tighten_interval(&mut local, np);
                 if local.is_contradictory() {
@@ -391,7 +409,9 @@ impl AndConjunctionState {
 
         match &pred {
             FieldPredicate::SeqLen(np) => {
-                if self.cfg.is_protein_scope() && is_negated_numeric_pred(np) {
+                if self
+                    .skip_negated_fold(ast::CanonicalFilterField::Len, is_negated_numeric_pred(np))
+                {
                     self.push_unique_pred(pred, rewrites);
                     return true;
                 }
@@ -412,12 +432,13 @@ impl AndConjunctionState {
             }
             FieldPredicate::TaxId(np) => {
                 let u32_np = map_numeric_to_u32(np, TaxId::get);
-                if self.cfg.is_protein_scope() && is_negated_numeric_pred(&u32_np) {
+                let field = ast::CanonicalFilterField::TaxId;
+                if self.skip_negated_fold(field, is_negated_numeric_pred(&u32_np)) {
                     self.push_unique_pred(pred, rewrites);
                     return true;
                 }
                 let lo = u32::from(!is_negated_numeric_pred(&u32_np));
-                if !is_negated_numeric_pred(&u32_np) && !self.cfg.is_p3d_chain() {
+                if !is_negated_numeric_pred(&u32_np) && !self.is_non_contracting_in_scope(field) {
                     self.tax_id_iv.tighten_lo(1);
                 }
                 let mut slot =
@@ -437,33 +458,52 @@ impl AndConjunctionState {
         true
     }
 
+    fn absorb_scoped_bool_pred(
+        &mut self,
+        field: ast::CanonicalFilterField,
+        bp: ast::BoolPredicate,
+        pred: FieldPredicate,
+        rewrites: &mut u16,
+    ) -> bool {
+        if self.is_non_contracting_in_scope(field) || self.skip_negated_fold(field, bp.is_negated())
+        {
+            self.push_unique_pred(pred, rewrites);
+            return true;
+        }
+        let want = bp.effective_value();
+        let slot = match field {
+            ast::CanonicalFilterField::IsCentroid => &mut self.is_centroid_val,
+            ast::CanonicalFilterField::Reviewed => &mut self.reviewed_val,
+            _ => unreachable!("absorb_scoped_bool_pred only handles IsCentroid and Reviewed"),
+        };
+        if let Some(prev) = *slot {
+            bump_rewrite(rewrites);
+            return prev == want;
+        }
+        *slot = Some(want);
+        self.kept_exprs.push(FilterExpr::Pred(pred));
+        true
+    }
+
     fn absorb_secondary_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) -> bool {
         match &pred {
             FieldPredicate::IsCentroid(bp) => {
-                if self.cfg.is_p3d_chain() || (self.cfg.is_protein_scope() && bp.is_negated()) {
-                    self.push_unique_pred(pred, rewrites);
-                    return true;
-                }
-                let want = bp.effective_value();
-                if let Some(prev) = self.is_centroid_val {
-                    bump_rewrite(rewrites);
-                    return prev == want;
-                }
-                self.is_centroid_val = Some(want);
-                self.kept_exprs.push(FilterExpr::Pred(pred));
+                let bp = *bp;
+                return self.absorb_scoped_bool_pred(
+                    ast::CanonicalFilterField::IsCentroid,
+                    bp,
+                    pred,
+                    rewrites,
+                );
             }
             FieldPredicate::Reviewed(bp) => {
-                if self.cfg.is_p3d_chain() || (self.cfg.is_protein_scope() && bp.is_negated()) {
-                    self.push_unique_pred(pred, rewrites);
-                    return true;
-                }
-                let want = bp.effective_value();
-                if let Some(prev) = self.reviewed_val {
-                    bump_rewrite(rewrites);
-                    return prev == want;
-                }
-                self.reviewed_val = Some(want);
-                self.kept_exprs.push(FilterExpr::Pred(pred));
+                let bp = *bp;
+                return self.absorb_scoped_bool_pred(
+                    ast::CanonicalFilterField::Reviewed,
+                    bp,
+                    pred,
+                    rewrites,
+                );
             }
             FieldPredicate::Has3d(cf) => {
                 let eff = cf.effective_filter();
@@ -475,9 +515,10 @@ impl AndConjunctionState {
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
             FieldPredicate::ConservedPct(np) => {
-                if (self.cfg.is_protein_scope() || self.cfg.is_p3d_chain())
-                    && is_negated_numeric_pred(np)
-                {
+                if self.skip_negated_fold(
+                    ast::CanonicalFilterField::ConservedPct,
+                    is_negated_numeric_pred(np),
+                ) {
                     self.push_unique_pred(pred, rewrites);
                     return true;
                 }

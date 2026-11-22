@@ -98,7 +98,10 @@ impl<S: VaultStorage> McpServer<S> {
                 .handles
                 .get_by_str_for_vault(raw_handle, reader, concrete_vault_opt)?
                 .ok_or_else(|| anyhow::anyhow!("Unknown ResultSetHandleId: {raw_handle}"))?;
-            Ok(entry.seq_bitmap.clone())
+            Ok(pvault_query::dsl::ScopedBitmap::vault_seqs(
+                concrete_vault_opt.map(std::sync::Arc::from),
+                entry.seq_bitmap.clone(),
+            ))
         })?;
         Ok((MetadataFilterSpec::new(resolved), bare_handle))
     }

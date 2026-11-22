@@ -136,6 +136,38 @@ impl FieldCapabilities {
         matches!(self.domain_layer_role, DomainLayerRole::Always)
     }
 
+    /// Returns `true` iff this field can be absent/`NULL` on some `.p3d` chains under
+    /// `FROM structures` (`P3dChain`), so negated predicates (`!=`, `NOT BETWEEN`, `NOT IN`)
+    /// must never fold into contradiction against positive domains.
+    #[inline]
+    #[must_use]
+    pub const fn is_nullable_in_p3d_chain(self) -> bool {
+        !matches!(
+            self.p3d_presence,
+            P3dPresenceKind::ChainNativeTotal | P3dPresenceKind::ConformationsPresence
+        )
+    }
+
+    /// Returns `true` iff this field is `1:N` multi-valued across joined `.pvault` rows on
+    /// `FROM structures` (`P3dChain`), so distinct conjuncts on the same field must not
+    /// contract across one another (`INV-P3D-CHAIN-EXPLAIN-AND-ARCH-5`).
+    #[inline]
+    #[must_use]
+    pub const fn is_multi_valued_in_p3d_chain(self) -> bool {
+        matches!(
+            self.chain_resolution,
+            ChainAttrResolution::MultiValuedExistential
+        )
+    }
+
+    /// Returns `true` iff this field is directly sortable as a chain-native metric on
+    /// `FROM structures` (`ORDER BY`), excluding `.pvault`-only cluster/membership metrics.
+    #[inline]
+    #[must_use]
+    pub const fn supports_p3d_structures_sort(self) -> bool {
+        matches!(self.chain_resolution, ChainAttrResolution::ChainNative)
+    }
+
     const TAX_AUTHORITY_DUAL: Self = Self {
         chain_resolution: ChainAttrResolution::MultiValuedExistential,
         p3d_presence: P3dPresenceKind::DualSourceExistential,

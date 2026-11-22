@@ -740,7 +740,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     #[inline]
-    pub(super) fn explicit_canonical_domain_for_seq(
+    pub(crate) fn explicit_canonical_domain_for_seq(
         &self,
         seq_id: SeqId,
     ) -> Option<(core::num::NonZeroU16, core::num::NonZeroU16)> {
