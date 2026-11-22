@@ -511,3 +511,331 @@ fn pv3dgap1_retains_zero_missing_physical_breaks_and_resolves_explicit_nicked_do
         vec![PolymerGapRun::new(10, 0)]
     );
 }
+
+#[derive(Copy, Clone)]
+struct TestHitSpec<'a> {
+    cid: u32,
+    src: &'a str,
+    pct_id: u8,
+    cov: u8,
+    res: Option<f32>,
+    b_fac: Option<f32>,
+    plddt: Option<u8>,
+    tm: f32,
+}
+
+fn rank_test_hit(spec: TestHitSpec<'_>) -> super::TemplateRankKey {
+    use pvault_core::types::{ConstructSpan1, ModelAtomSpan1};
+    let hit = pvault_storage::p3d::P3dStructuralSearchHitDto {
+        chain_id: spec.cid,
+        accession: format!("HIT_{}", spec.cid),
+        secondary_accession: None,
+        description: String::new(),
+        tax_id: None,
+        span_len: 100,
+        mean_plddt: spec.plddt,
+        mean_b_factor: spec.b_fac,
+        resolution_angstroms: spec.res,
+        source: spec.src.to_owned(),
+        license: String::new(),
+        alignment_score: 100,
+        bit_score: 100.0,
+        e_value: 1e-10,
+        pct_id_1d: spec.pct_id,
+        pct_id_3di: spec.pct_id,
+        cov_query: spec.cov,
+        cov_target: spec.cov,
+        query_span: ConstructSpan1::from_raw_1based(1, 100).unwrap(),
+        target_span: ModelAtomSpan1::from_raw_1based(1, 100).unwrap(),
+        aln_len: 100,
+        matches_1d: u16::from(spec.pct_id),
+        mismatches_1d: u16::from(100 - spec.pct_id),
+        gap_opens: 0,
+        cigar: "100M".to_owned(),
+        tm_score: spec.tm,
+        superposed_rmsd_angstroms: None,
+        lddt: None,
+        fold_similarity_class: "same_fold".to_owned(),
+    };
+    super::TemplateRankKey::from_structural_hit(&hit, None, spec.cov)
+}
+
+#[test]
+fn template_rank_key_coarse_tiers_and_nmr_priority() {
+    use super::{StructuralAccuracyTier, TemplateCoverageTier, TemplateIdentityTier};
+
+    for (pct, tier) in [
+        (100, TemplateIdentityTier::IdenticalOrPointMutant),
+        (95, TemplateIdentityTier::IdenticalOrPointMutant),
+        (94, TemplateIdentityTier::CloseHomolog),
+        (85, TemplateIdentityTier::CloseHomolog),
+        (84, TemplateIdentityTier::ModerateHomolog),
+        (70, TemplateIdentityTier::ModerateHomolog),
+        (69, TemplateIdentityTier::DistantHomolog),
+    ] {
+        assert_eq!(TemplateIdentityTier::from_pct_id(pct), tier);
+    }
+    for (cov, tier) in [
+        (100, TemplateCoverageTier::FoldedCoreComplete),
+        (70, TemplateCoverageTier::FoldedCoreComplete),
+        (69, TemplateCoverageTier::SubstantialDomain),
+        (50, TemplateCoverageTier::SubstantialDomain),
+        (49, TemplateCoverageTier::PartialFragment),
+    ] {
+        assert_eq!(TemplateCoverageTier::from_pct(cov), tier);
+    }
+
+    let k_x18 = rank_test_hit(TestHitSpec {
+        cid: 1,
+        src: "pdb100",
+        pct_id: 99,
+        cov: 90,
+        res: Some(1.80),
+        b_fac: Some(20.0),
+        plddt: None,
+        tm: 0.90,
+    });
+    let k_x24 = rank_test_hit(TestHitSpec {
+        cid: 2,
+        src: "pdb100",
+        pct_id: 100,
+        cov: 95,
+        res: Some(2.40),
+        b_fac: Some(18.0),
+        plddt: None,
+        tm: 0.95,
+    });
+    let k_x30 = rank_test_hit(TestHitSpec {
+        cid: 3,
+        src: "pdb100",
+        pct_id: 100,
+        cov: 95,
+        res: Some(3.00),
+        b_fac: Some(40.0),
+        plddt: None,
+        tm: 0.92,
+    });
+    let k_nmr = rank_test_hit(TestHitSpec {
+        cid: 4,
+        src: "pdb100",
+        pct_id: 99,
+        cov: 78,
+        res: None,
+        b_fac: None,
+        plddt: None,
+        tm: 0.85,
+    });
+    let k_afdb = rank_test_hit(TestHitSpec {
+        cid: 5,
+        src: "afdb_swissprot",
+        pct_id: 100,
+        cov: 100,
+        res: None,
+        b_fac: None,
+        plddt: Some(95),
+        tm: 0.99,
+    });
+
+    assert_eq!(
+        k_x18.accuracy_tier,
+        StructuralAccuracyTier::HighResExperimental
+    );
+    assert_eq!(
+        k_x24.accuracy_tier,
+        StructuralAccuracyTier::HighResExperimental
+    );
+    assert_eq!(
+        k_x30.accuracy_tier,
+        StructuralAccuracyTier::OtherExperimental
+    );
+    assert_eq!(
+        k_nmr.accuracy_tier,
+        StructuralAccuracyTier::OtherExperimental
+    );
+    assert_eq!(k_afdb.accuracy_tier, StructuralAccuracyTier::Predicted);
+    assert!(k_x18 < k_x24 && k_x24 < k_x30 && k_x30 < k_nmr && k_nmr < k_afdb);
+}
+
+#[test]
+fn template_rank_key_modality_pure_quality_and_degenerate_resolutions() {
+    use super::StructuralAccuracyTier;
+
+    let k_ann = rank_test_hit(TestHitSpec {
+        cid: 10,
+        src: "pdb100",
+        pct_id: 100,
+        cov: 90,
+        res: Some(2.00),
+        b_fac: Some(40.0),
+        plddt: None,
+        tm: 0.70,
+    });
+    let k_unann = rank_test_hit(TestHitSpec {
+        cid: 11,
+        src: "pdb100",
+        pct_id: 100,
+        cov: 90,
+        res: Some(2.00),
+        b_fac: None,
+        plddt: None,
+        tm: 0.99,
+    });
+    assert!(k_ann < k_unann);
+
+    for bad_res in [Some(f32::NAN), Some(f32::INFINITY), Some(0.0), Some(-1.5)] {
+        let k = rank_test_hit(TestHitSpec {
+            cid: 20,
+            src: "pdb100",
+            pct_id: 100,
+            cov: 95,
+            res: bad_res,
+            b_fac: None,
+            plddt: None,
+            tm: 0.90,
+        });
+        assert_eq!(k.accuracy_tier, StructuralAccuracyTier::OtherExperimental);
+        assert_eq!(k.resolution_hundredths_key, u16::MAX);
+    }
+}
+
+fn write_tiered_ensemble_pvault(
+    dir: &std::path::Path,
+    seqs: &[Vec<Residue>; 3],
+) -> std::path::PathBuf {
+    let pvault_path = dir.join("tiered.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(dir);
+    for (idx, (fam, acc)) in [("FAM0", "P90001"), ("FAM1", "P90002"), ("FAM2", "P90003")]
+        .into_iter()
+        .enumerate()
+    {
+        let seq = &seqs[idx];
+        vw.add_cluster(IngestCluster {
+            family_accession: fam.to_owned(),
+            family_id_name: fam.to_owned(),
+            centroid: seq.clone(),
+            col_entropy_bins: Vec::new(),
+            members: vec![IngestMember::centroid(
+                acc.to_owned(),
+                fam.to_owned(),
+                TaxId::new(9606),
+                u16::try_from(seq.len()).unwrap(),
+            )],
+        })
+        .unwrap();
+    }
+    vw.finish(&pvault_path).unwrap();
+    pvault_path
+}
+
+fn write_tiered_ensemble_p3d(
+    dir: &std::path::Path,
+    seqs: &[Vec<Residue>; 3],
+) -> std::path::PathBuf {
+    let p3d_path = dir.join("tiered.p3d");
+    let mut seq0_mut = seqs[0].clone();
+    seq0_mut[40] = Residue::W;
+    let mut nmr_chain = make_synthetic_p3d_chain(
+        "2KQP_A",
+        "P90002",
+        &seqs[1][24..110],
+        StructureSource::WwPdb,
+        None,
+        0,
+    );
+    nmr_chain.span = CanonicalSpan0::from_raw(24, 86).unwrap();
+    nmr_chain.col0_quality_q = 0;
+    nmr_chain.col1_worst_quality_q = 0;
+    let mut half_chain = make_synthetic_p3d_chain(
+        "3DOM_A",
+        "P90003",
+        &seqs[2][20..70],
+        StructureSource::WwPdb,
+        Some(1.40),
+        32,
+    );
+    half_chain.span = CanonicalSpan0::from_raw(20, 50).unwrap();
+
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    for ch in [
+        make_synthetic_p3d_chain(
+            "AF-P90001-F1",
+            "P90001",
+            &seqs[0],
+            StructureSource::AfdbSwissProt,
+            None,
+            95,
+        ),
+        make_synthetic_p3d_chain(
+            "1XRY_A",
+            "P90001",
+            &seq0_mut,
+            StructureSource::WwPdb,
+            Some(1.80),
+            36,
+        ),
+        make_synthetic_p3d_chain(
+            "AF-P90002-F1",
+            "P90002",
+            &seqs[1],
+            StructureSource::AfdbSwissProt,
+            None,
+            90,
+        ),
+        nmr_chain,
+        make_synthetic_p3d_chain(
+            "AF-P90003-F1",
+            "P90003",
+            &seqs[2],
+            StructureSource::AfdbSwissProt,
+            None,
+            90,
+        ),
+        half_chain,
+    ] {
+        pw.add_chain(ch).unwrap();
+    }
+    pw.finish(&p3d_path).unwrap();
+    p3d_path
+}
+
+#[test]
+fn resolve_sequence_ensemble_3d_prefers_high_res_mutant_and_nmr_proinsulin_over_afdb() {
+    let dir = tempfile::tempdir().unwrap();
+    let base110: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .cycle()
+        .take(110)
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let seq2: Vec<Residue> = b"KLMNPQRSTVWYACDEFGHI"
+        .iter()
+        .cycle()
+        .take(100)
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let seqs = [base110[..100].to_vec(), base110, seq2];
+    let pv_path = write_tiered_ensemble_pvault(dir.path(), &seqs);
+    let p3d_path = write_tiered_ensemble_p3d(dir.path(), &seqs);
+    let v_reader = Arc::new(
+        VaultReader::open(pvault_storage::backend::LocalMmapStorage::open(&pv_path).unwrap())
+            .unwrap(),
+    );
+    let svc = VaultService::new(v_reader).with_structure_vault(Arc::new(
+        StructureVaultReader::open_path(&p3d_path).unwrap(),
+    ));
+
+    let ens0 = svc
+        .resolve_sequence_ensemble_3d(SeqId::new(0).unwrap(), &seqs[0])
+        .unwrap();
+    assert_eq!(ens0.primary_accession.as_deref(), Some("1XRY_A"));
+
+    let ens1 = svc
+        .resolve_sequence_ensemble_3d(SeqId::new(1).unwrap(), &seqs[1])
+        .unwrap();
+    assert_eq!(ens1.primary_accession.as_deref(), Some("2KQP_A"));
+
+    let ens2 = svc
+        .resolve_sequence_ensemble_3d(SeqId::new(2).unwrap(), &seqs[2])
+        .unwrap();
+    assert_eq!(ens2.primary_accession.as_deref(), Some("AF-P90003-F1"));
+}

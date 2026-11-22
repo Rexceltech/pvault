@@ -1,15 +1,424 @@
 //! `.p3d` / `.p3djoin` / `.pdom` Chain, Accession & Canonical Window Resolution (`pvault_query::service::structure3d::resolve`).
 
+use super::super::discovery::PrecomputedCluster3d;
 use super::super::dto::ResidueContactQuery;
 use super::super::{P3dJoinEntry, P3dJoinIndex, VaultService};
 use core::num::NonZeroU32;
-use pvault_core::types::{ExperimentalResolution, P3dChainId, Residue, SeqHash64, SeqId};
+use pvault_core::types::{
+    ExperimentalResolution, P3dChainId, Residue, SeqHash64, SeqId, StructureSource,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     AccessionDomainQuery, AfdbModelSelector, ChainLookupQuery, CrossTableJoinKey,
-    EnsembleResolutionSource, GeometryCoordError, P3dChainSelector, ResolvedSequenceEnsemble3D,
-    slice_chain_by_canonical_range,
+    EnsembleResolutionSource, GeometryCoordError, P3dChainSelector, P3dPinnedIndexView,
+    P3dStructuralSearchHitDto, ResolvedSequenceEnsemble3D, slice_chain_by_canonical_range,
 };
+
+/// Coarse 1D sequence-identity equivalence tier preventing single-point mutations
+/// (`100%` -> `99%`) or short tags from flipping template selection between AFDB
+/// and experimental PDB structures (`INV-3D-TEMPLATE-TIER-RANK-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TemplateIdentityTier {
+    /// `>= 95%` aligned 1D identity (wild-type, point mutants, and `.p3djoin`-certified entries).
+    IdenticalOrPointMutant = 0,
+    /// `85..95%` aligned 1D identity (close ortholog / engineered variant).
+    CloseHomolog = 1,
+    /// `70..85%` aligned 1D identity (moderate homolog).
+    ModerateHomolog = 2,
+    /// `< 70%` aligned 1D identity (distant homolog).
+    DistantHomolog = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<TemplateIdentityTier>>() == 1);
+
+impl TemplateIdentityTier {
+    /// Classifies an integer percentage identity (`0..=100`) into its coarse equivalence tier.
+    #[inline]
+    #[must_use]
+    pub const fn from_pct_id(pct_id_1d: u8) -> Self {
+        if pct_id_1d >= 95 {
+            Self::IdenticalOrPointMutant
+        } else if pct_id_1d >= 85 {
+            Self::CloseHomolog
+        } else if pct_id_1d >= 70 {
+            Self::ModerateHomolog
+        } else {
+            Self::DistantHomolog
+        }
+    }
+}
+
+/// Folded-core coverage equivalence tier (`INV-3D-TEMPLATE-TIER-RANK-1`).
+///
+/// Groups full-length predictions (`100%`) and folded-core / mature experimental structures
+/// (`>= 70%`, e.g., proinsulin NMR `2KQP` covering `78%` of preproinsulin and `100%` of mature
+/// proinsulin) into the same top bucket so cleaved signal peptides and disordered overhangs do
+/// not demote experimental structures below full-length AFDB models, while keeping single-domain
+/// fragments (`50..70%`) and short peptides (`< 50%`) strictly below full-core templates.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TemplateCoverageTier {
+    /// `>= 70%` effective coverage (full-length or complete folded/mature core).
+    FoldedCoreComplete = 0,
+    /// `50..70%` effective coverage (substantial domain passing the `50%` 3D surface audit floor).
+    SubstantialDomain = 1,
+    /// `< 50%` effective coverage (short peptide co-crystal or partial fragment).
+    PartialFragment = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<TemplateCoverageTier>>() == 1);
+
+impl TemplateCoverageTier {
+    /// Classifies an integer coverage percentage (`0..=100`) into its coarse coverage tier.
+    #[inline]
+    #[must_use]
+    pub const fn from_pct(cov_pct: u8) -> Self {
+        if cov_pct >= 70 {
+            Self::FoldedCoreComplete
+        } else if cov_pct >= 50 {
+            Self::SubstantialDomain
+        } else {
+            Self::PartialFragment
+        }
+    }
+}
+
+/// Experimental vs. predicted structural accuracy tier (`INV-3D-TEMPLATE-TIER-RANK-1`).
+///
+/// Explicitly ranks experimental NMR structures (`resolution == None`, such as `2KQP`) and
+/// `> 2.50 Å` X-ray/Cryo-EM structures in [`Self::OtherExperimental`] ahead of [`Self::Predicted`],
+/// never demoting NMR below AFDB solely because `resolution` is `None`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StructuralAccuracyTier {
+    /// High-resolution experimental X-ray / Cryo-EM (`is_experimental && 0.0 < resolution <= 2.50 Å`).
+    HighResExperimental = 0,
+    /// Other experimental PDB structures (explicitly including NMR `resolution == None` and `> 2.50 Å` X-ray/EM).
+    OtherExperimental = 1,
+    /// Predicted structural models (AFDB / `AlphaFold`, `ESMFold`, Boltz, Custom).
+    Predicted = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<StructuralAccuracyTier>>() == 1);
+
+impl StructuralAccuracyTier {
+    /// Maximum experimental resolution (`2.50 Å = 250` hundredths) qualifying for [`Self::HighResExperimental`].
+    pub const HIGH_RES_MAX_HUNDREDTHS: u16 = 250;
+
+    /// Classifies experimental/predicted origin and quantized resolution hundredths (`0` = unannotated/NMR)
+    /// into `(StructuralAccuracyTier, resolution_hundredths_key)`.
+    #[inline]
+    #[must_use]
+    pub const fn from_experimental_and_hundredths(
+        is_experimental: bool,
+        res_hundredths: u16,
+    ) -> (Self, u16) {
+        if !is_experimental {
+            (Self::Predicted, u16::MAX)
+        } else if res_hundredths > 0 && res_hundredths <= Self::HIGH_RES_MAX_HUNDREDTHS {
+            (Self::HighResExperimental, res_hundredths)
+        } else if res_hundredths > Self::HIGH_RES_MAX_HUNDREDTHS {
+            (Self::OtherExperimental, res_hundredths)
+        } else {
+            (Self::OtherExperimental, u16::MAX)
+        }
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "scaled is checked finite and clamped to [1.0, u16::MAX as f32] before cast to u16"
+)]
+fn quantize_resolution_angstroms(resolution_angstroms: Option<f32>) -> u16 {
+    let Some(r) = resolution_angstroms else {
+        return 0;
+    };
+    if !r.is_finite() || r <= 0.0 {
+        return 0;
+    }
+    let scaled = (r * 100.0).round();
+    if scaled >= f32::from(u16::MAX) {
+        u16::MAX
+    } else {
+        scaled.max(1.0) as u16
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "half_b is checked finite and clamped to [1.0, 255.0] before cast to u16"
+)]
+fn quantize_mean_bfactor_half(mean_b_factor: Option<f32>) -> u16 {
+    let Some(b) = mean_b_factor else {
+        return u16::MAX;
+    };
+    if !b.is_finite() || b <= 0.0 {
+        return u16::MAX;
+    }
+    (b * 2.0).round().clamp(1.0, 255.0) as u16
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped tm_score * 1000.0 is finite in [0.0, 1000.0] before cast to u16"
+)]
+fn quantize_neg_tm_milli(tm_score: f32) -> u16 {
+    if !tm_score.is_finite() {
+        return u16::MAX;
+    }
+    let tm_milli = (tm_score.clamp(0.0, 1.0) * 1000.0).round() as u16;
+    1000u16.saturating_sub(tm_milli)
+}
+
+#[inline]
+fn ratio_pct_u8(num: u32, den: u32) -> u8 {
+    if den == 0 {
+        return 0;
+    }
+    u8::try_from(((num.saturating_mul(100)) / den).min(100)).unwrap_or(100)
+}
+
+/// Deterministic, dimensionally homogeneous lexicographic priority key for 3D structural template
+/// selection across `.p3d` join resolution, construct audits, and Stage-5 structural fallback
+/// (`INV-3D-TEMPLATE-TIER-RANK-1`).
+///
+/// Lower keys compare better.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TemplateRankKey {
+    pub identity_tier: TemplateIdentityTier,
+    pub coverage_tier: TemplateCoverageTier,
+    pub accuracy_tier: StructuralAccuracyTier,
+    /// Quantized Å resolution (`1..=250` in `HighResExperimental`; `> 250` or `u16::MAX` for
+    /// NMR/unannotated in `OtherExperimental`; `u16::MAX` in `Predicted`).
+    pub resolution_hundredths_key: u16,
+    /// Dataset priority (`WwPdb (0) < Scope40 (1) < AfdbSwissProt (2) < ...`).
+    pub source_rank: u8,
+    /// Higher effective coverage preferred within equal tier & resolution.
+    pub neg_cov_pct: core::cmp::Reverse<u8>,
+    /// Higher exact 1D identity preferred within equal tier, resolution & coverage.
+    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
+    /// Modality-pure quality tie-breaker: positive `mean_b_factor_half` (`1..=255`) or `u16::MAX`
+    /// for experimental chains; `100 - mean_plddt` (`0..=100`) or `u16::MAX` for predicted chains.
+    pub secondary_quality_key: u16,
+    /// Dimensionless structural-alignment tie-breaker (`1000 - tm_milli` in `0..=1000` when from
+    /// a structural search hit with finite `tm_score`, or `u16::MAX` otherwise).
+    pub neg_tm_milli: u16,
+    /// Deterministic `P3dChainId` tie-breaker.
+    pub chain_id: u32,
+}
+
+impl TemplateRankKey {
+    /// Constructs a zero-copy `TemplateRankKey` directly from `P3dPinnedIndexView::soa_3d()` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn from_p3d_chain_in_view(
+        cid: P3dChainId,
+        p3d_view: &P3dPinnedIndexView<'_>,
+        pct_id_1d: u8,
+        effective_cov_pct: u8,
+    ) -> Self {
+        let c_idx = cid.get() as usize;
+        let soa = p3d_view.soa_3d();
+        let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
+        let is_exp = src.is_experimental();
+        let res_h = if is_exp {
+            soa.resolution_hundredths_at(c_idx)
+        } else {
+            0
+        };
+        let (accuracy_tier, resolution_hundredths_key) =
+            StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
+        let q0 = soa.mean_plddt_q(c_idx);
+        let secondary_quality_key = if is_exp {
+            if q0 == 0 { u16::MAX } else { u16::from(q0) }
+        } else if q0 <= 100 {
+            u16::from(100 - q0)
+        } else {
+            u16::MAX
+        };
+        let clamped_id = pct_id_1d.min(100);
+        let clamped_cov = effective_cov_pct.min(100);
+        Self {
+            identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
+            coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
+            accuracy_tier,
+            resolution_hundredths_key,
+            source_rank: src.priority_rank(),
+            neg_cov_pct: core::cmp::Reverse(clamped_cov),
+            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
+            secondary_quality_key,
+            neg_tm_milli: u16::MAX,
+            chain_id: cid.get(),
+        }
+    }
+
+    /// Constructs a zero-copy `TemplateRankKey` for a `.p3djoin`-certified entry (`>= 95%` identity).
+    #[inline]
+    #[must_use]
+    pub fn from_p3d_join_entry(
+        entry: P3dJoinEntry,
+        p3d_view: &P3dPinnedIndexView<'_>,
+        target_seq_len: Option<u16>,
+    ) -> Self {
+        let pct_id_1d = if entry.flags.is_near_exact_mutant() {
+            95
+        } else {
+            100
+        };
+        let cov_pct = match target_seq_len {
+            Some(tl) => ratio_pct_u8(u32::from(entry.chain_atom_len), u32::from(tl)),
+            None => 100,
+        };
+        Self::from_p3d_chain_in_view(entry.chain_id, p3d_view, pct_id_1d, cov_pct)
+    }
+
+    /// Constructs a `TemplateRankKey` for a Stage-5 [`P3dStructuralSearchHitDto`], consulting
+    /// `p3d_view` when available for exact modality-pure metadata.
+    #[inline]
+    #[must_use]
+    pub fn from_structural_hit(
+        hit: &P3dStructuralSearchHitDto,
+        p3d_view: Option<&P3dPinnedIndexView<'_>>,
+        effective_cov_pct: u8,
+    ) -> Self {
+        let view_cid = p3d_view
+            .and_then(|v| P3dChainId::new(hit.chain_id).filter(|&c| v.chain_entry(c).is_some()));
+        let clamped_id = hit.pct_id_1d.min(100);
+        let clamped_cov = effective_cov_pct.min(100);
+        let neg_tm_milli = quantize_neg_tm_milli(hit.tm_score);
+        if let (Some(v), Some(cid)) = (p3d_view, view_cid) {
+            let mut key = Self::from_p3d_chain_in_view(cid, v, clamped_id, clamped_cov);
+            key.neg_tm_milli = neg_tm_milli;
+            return key;
+        }
+        let is_exp = StructureSource::is_experimental_label(&hit.source);
+        let source_rank = if is_exp {
+            StructureSource::WwPdb.priority_rank()
+        } else {
+            StructureSource::AfdbSwissProt.priority_rank()
+        };
+        let res_h = if is_exp {
+            quantize_resolution_angstroms(hit.resolution_angstroms)
+        } else {
+            0
+        };
+        let (accuracy_tier, resolution_hundredths_key) =
+            StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
+        let secondary_quality_key = if is_exp {
+            quantize_mean_bfactor_half(hit.mean_b_factor)
+        } else {
+            hit.mean_plddt
+                .filter(|&p| p <= 100)
+                .map_or(u16::MAX, |p| u16::from(100 - p))
+        };
+        Self {
+            identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
+            coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
+            accuracy_tier,
+            resolution_hundredths_key,
+            source_rank,
+            neg_cov_pct: core::cmp::Reverse(clamped_cov),
+            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
+            secondary_quality_key,
+            neg_tm_milli,
+            chain_id: hit.chain_id,
+        }
+    }
+
+    /// Constructs a `TemplateRankKey` from an already-loaded [`PrecomputedCluster3d`] and its
+    /// projected construct `(pct_id_1d, effective_cov_pct)`.
+    #[inline]
+    #[must_use]
+    pub fn from_precomputed_3d(
+        p3d_ctx: &PrecomputedCluster3d,
+        pct_id_1d: u8,
+        effective_cov_pct: u8,
+    ) -> Self {
+        let src = p3d_ctx
+            .resolved_3d
+            .structure_source
+            .unwrap_or(StructureSource::AfdbSwissProt);
+        let is_exp = src.is_experimental();
+        let res_h = if is_exp {
+            quantize_resolution_angstroms(p3d_ctx.resolved_3d.resolution_angstroms)
+        } else {
+            0
+        };
+        let (accuracy_tier, resolution_hundredths_key) =
+            StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
+        let secondary_quality_key = if is_exp {
+            quantize_mean_bfactor_half(p3d_ctx.resolved_3d.mean_b_factor)
+        } else {
+            p3d_ctx
+                .resolved_3d
+                .mean_plddt
+                .filter(|&p| p <= 100)
+                .map_or(u16::MAX, |p| u16::from(100 - p))
+        };
+        let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+            p3d_ctx.resolved_3d.source;
+        let chain_id = chain_id.get();
+        let clamped_id = pct_id_1d.min(100);
+        let clamped_cov = effective_cov_pct.min(100);
+        Self {
+            identity_tier: TemplateIdentityTier::from_pct_id(clamped_id),
+            coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
+            accuracy_tier,
+            resolution_hundredths_key,
+            source_rank: src.priority_rank(),
+            neg_cov_pct: core::cmp::Reverse(clamped_cov),
+            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
+            secondary_quality_key,
+            neg_tm_milli: u16::MAX,
+            chain_id,
+        }
+    }
+}
+
+/// Deterministic $O(1)$ zero-copy metadata rank key for selecting at most one parallel AFDB /
+/// predicted disorder authority chain when the primary template is experimental
+/// (`INV-3D-DUAL-TRACK-DISORDER-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AfdbDisorderRankKey {
+    pub not_afdb_source: bool,
+    pub coverage_tier: TemplateCoverageTier,
+    pub span_len_diff: u16,
+    pub neg_mean_plddt: u8,
+    pub chain_id: u32,
+}
+
+impl AfdbDisorderRankKey {
+    /// Builds an $O(1)$ rank key for a non-experimental `.p3d` chain relative to `construct_len`.
+    #[inline]
+    #[must_use]
+    pub fn from_p3d_chain_in_view(
+        cid: P3dChainId,
+        p3d_view: &P3dPinnedIndexView<'_>,
+        construct_len: u16,
+    ) -> Self {
+        let c_idx = cid.get() as usize;
+        let soa = p3d_view.soa_3d();
+        let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
+        let span_len = p3d_view.chains().get(c_idx).map_or(0, |e| e.span_len);
+        let cov_pct = ratio_pct_u8(u32::from(span_len), u32::from(construct_len));
+        let mean_p = soa.mean_plddt_q(c_idx);
+        let neg_mean_plddt = if mean_p <= 100 { 100 - mean_p } else { 255 };
+        Self {
+            not_afdb_source: !src.is_afdb(),
+            coverage_tier: TemplateCoverageTier::from_pct(cov_pct),
+            span_len_diff: span_len.abs_diff(construct_len),
+            neg_mean_plddt,
+            chain_id: cid.get(),
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RawChainWindowInput<'a> {
@@ -317,8 +726,7 @@ impl<S: VaultStorage> VaultService<S> {
                             );
                             (
                                 u8::from(!covers_pairs),
-                                u8::from(!e.is_exact_1d_equiv()),
-                                p3d_view.chain_priority_key(e.chain_id, target_len),
+                                TemplateRankKey::from_p3d_join_entry(e, &p3d_view, target_len),
                             )
                         });
                     }
@@ -823,6 +1231,32 @@ impl<S: VaultStorage> VaultService<S> {
                 )
             }
         }
+    }
+
+    /// Resolves and loads an explicit `.p3d` chain selector canonically into a
+    /// [`PrecomputedCluster3d`] with reconstructed `State 0` backbone coordinates, enabling
+    /// explicit FASTA header pins (`AF-...`, `2KQP_A`, `chain_N`) to resolve prior to `BySeqHash`
+    /// (`INV-3D-TEMPLATE-TIER-RANK-1`).
+    #[must_use]
+    pub fn load_canonical_p3d_chain_as_precomputed(
+        &self,
+        selector: &str,
+    ) -> Option<PrecomputedCluster3d> {
+        let chain = self
+            .resolve_and_load_p3d_chain_canonical(selector, false)
+            .ok()?;
+        let atoms0 = chain
+            .ensemble
+            .state0
+            .reconstruct_full(&chain.residues)
+            .ok()?;
+        let resolved_3d = Self::into_resolved_sequence_ensemble_3d(chain);
+        let rep_residues = resolved_3d.chain_residues.clone();
+        Some(PrecomputedCluster3d {
+            rep_residues,
+            resolved_3d,
+            atoms0,
+        })
     }
 
     fn resolve_full_length_1d_fallback_for_p3d(&self, trimmed: &str) -> Option<Vec<Residue>> {

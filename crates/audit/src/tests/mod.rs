@@ -11,6 +11,7 @@ mod pr3_retirement_and_cofactors;
 mod preflight_and_dto;
 mod wave1b_pdom_novelty_and_hygiene;
 mod wave2a_fusion_cargo_bifurcation;
+mod wave2b_dual_track_templates;
 mod wave_c1_quaternary_and_compartments;
 mod wave_d1_remediation;
 mod wave_d2_biophysics;
