@@ -125,6 +125,21 @@ pub const WATER_AND_UNKNOWN_CCD_CODES: [CofactorCode; 7] = [
     CofactorCode::from_ascii_const(b"WAT"),
 ];
 
+/// Sorted `.rodata` table of wwPDB CCD polymer terminal capping groups (`ACE` N-terminal acetyl,
+/// `FOR` N-terminal formyl, `NH2` C-terminal amide, `NME` C-terminal N-methylamide; `INV-W1B-COFACTOR-MOTIF-7`).
+///
+/// Kept strictly orthogonal to [`BIOLIP2_ARTIFACT_CODES`] and
+/// [`CofactorCode::is_crystallographic_solvent_or_buffer`] (matching [`COVALENT_GLYCAN_CCD_CODES`])
+/// so Oracle 8 `BioLiP2` artifact auditing remains invariant while ingest (`from_hetatm_comp_id`)
+/// and runtime biological-cofactor boundaries (`is_non_biological_hetatm` / `classify_cofactor`)
+/// exclude terminal caps cleanly without requiring `.p3d` re-ingestion.
+pub const POLYMER_TERMINAL_CAP_CCD_CODES: [CofactorCode; 4] = [
+    CofactorCode::from_ascii_const(b"ACE"),
+    CofactorCode::from_ascii_const(b"FOR"),
+    CofactorCode::from_ascii_const(b"NH2"),
+    CofactorCode::from_ascii_const(b"NME"),
+];
+
 /// Sorted `.rodata` table of canonical covalent post-translational N-/O-glycan monosaccharide CCD
 /// codes (`INV-D2-PDB-HOLO-COORDINATION-4`).
 ///

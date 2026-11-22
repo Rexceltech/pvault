@@ -1,6 +1,9 @@
 //! Sequence Motif Scanning, 3D Structural Refutation, and Contextual Liability Partitioning.
 
-use super::holo_propagate::{annotation_from_cofactor_hint, annotation_from_verified_3d_code};
+use super::holo_propagate::{
+    annotation_from_cofactor_hint, annotation_from_verified_3d_code,
+    upsert_cofactor_annotation_canonical,
+};
 use super::{ChainEvolutionaryAnd3dExtras, PrecomputedChainSpine, SingleChainAuditInput};
 use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorProvenance};
 use crate::projection::AtomConstructProjection;
@@ -68,6 +71,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) verified_3d_cofactors: &'a [CofactorCode],
     pub(crate) pdom_sea_spans: &'a [ConstructSpan1],
     pub(crate) pdom_cofactors: &'a [&'static PfamObligateCofactor],
+    pub(crate) has_cytochrome_c_pdom: bool,
 }
 
 pub(crate) fn scan_sequence_motifs_with_projected_3di(
@@ -138,12 +142,7 @@ fn upsert_cofactor_annotation(
     cofactors: &mut Vec<CofactorAnnotationDto>,
     ann: CofactorAnnotationDto,
 ) {
-    if let Some(existing) = cofactors.iter_mut().find(|e| e.label == ann.label) {
-        existing.provenance = existing.provenance.max(ann.provenance);
-        existing.verified_3d = existing.provenance.is_verified_3d();
-    } else {
-        cofactors.push(ann);
-    }
+    upsert_cofactor_annotation_canonical(cofactors, ann);
 }
 
 /// Minimum verified 3D disulfide bridges on a secreted protein (`has_signal_peptide`) to activate
@@ -212,6 +211,7 @@ struct SpineMotifPartitionSpec<'a> {
     disulfide_bonded_residues: &'a [ConstructPos1],
     pdom_sea_spans: &'a [ConstructSpan1],
     pdom_cofactors: &'a [&'static PfamObligateCofactor],
+    has_cytochrome_c_pdom: bool,
 }
 
 fn has_full_coverage_experimental_pdb(
@@ -275,6 +275,7 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         verified_3d_cofactors: spec.verified_3d_cofactors,
         pdom_sea_spans: spec.pdom_sea_spans,
         pdom_cofactors: spec.pdom_cofactors,
+        has_cytochrome_c_pdom: spec.has_cytochrome_c_pdom,
     };
     let mut out = partition_chain_motifs(&spec.spine.matched_motifs, &ctx);
     for &cf in spec.verified_3d_cofactors {
@@ -289,6 +290,7 @@ pub(super) struct MotifMergePdomInputs<'a> {
     pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
     pub(super) pdom_sea_spans: &'a [ConstructSpan1],
     pub(super) pdom_cofactors: &'a [&'static PfamObligateCofactor],
+    pub(super) has_cytochrome_c_pdom: bool,
 }
 
 pub(super) fn partition_and_merge_chain_motifs(
@@ -337,6 +339,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         disulfide_bonded_residues: &disulfide_bonded_residues,
         pdom_sea_spans: pdom.pdom_sea_spans,
         pdom_cofactors: pdom.pdom_cofactors,
+        has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
     });
     merge_extra_cofactors(
         &mut motifs.cofactors,
@@ -785,28 +788,40 @@ fn collect_cofactor_catalog_motif(
     } else {
         CofactorProvenance::Motif1d
     };
-    // INV-D2-PROSITE-3D-EXCLUSIVITY-3: physical mutual exclusivity on curated PROSITE cofactor
-    // signatures:
-    // (1) `heme_c_cxxch` (`PS00190`) is physically impossible if either Cys (`s` or `s+3`) is
-    //     already locked in a verified 3D covalent disulfide bond.
+    // INV-D2-PROSITE-3D-EXCLUSIVITY-3 & INV-W1B-COFACTOR-MOTIF-7:
+    // (1) `heme_c_cxxch` (`PS00190`, bare 5-aa `CxxCH`) requires corroboration by a Pfam c-type
+    //     cytochrome domain (`PF00034` / `CL0022`) OR a verified 3D holo porphyrin/heme ligand
+    //     (retiring false positives on Cys-rich extracellular domains like `EGFR`), and remains
+    //     mutually exclusive with 3D covalent disulfides on either Cys (`s` or `s+3`).
     // (2) Refute 1D `Motif1d` PROSITE cofactor emission when a full-coverage experimental PDB
     //     structure (`is_experimental()`, `>= 70%` mapped) carries zero matching `BioLiP2`
     //     biological ligand of the same `CofactorClass`.
-    if (m.id == "heme_c_cxxch" || m.secondary_id.as_deref() == Some("PS00190"))
-        && !m.spans.is_empty()
-        && !ctx.disulfide_bonded_residues.is_empty()
-    {
-        let any_unbridged = m.spans.iter().any(|sp| {
-            let c1 = sp.start_1based();
-            let c2 = c1.saturating_add(3);
-            let c1_ss = ConstructPos1::new(c1)
-                .is_some_and(|p| ctx.disulfide_bonded_residues.binary_search(&p).is_ok());
-            let c2_ss = ConstructPos1::new(c2)
-                .is_some_and(|p| ctx.disulfide_bonded_residues.binary_search(&p).is_ok());
-            !c1_ss && !c2_ss
-        });
-        if !any_unbridged {
+    if m.id == "heme_c_cxxch" || m.secondary_id.as_deref() == Some("PS00190") {
+        let has_heme_c_support = ctx.has_cytochrome_c_pdom
+            || ctx
+                .pdom_cofactors
+                .iter()
+                .any(|cf| pvault_core::types::is_pfam_cytochrome_c_family(cf.accession))
+            || ctx
+                .verified_3d_cofactors
+                .iter()
+                .any(CofactorCode::is_porphyrin_heme);
+        if !has_heme_c_support {
             return;
+        }
+        if !m.spans.is_empty() && !ctx.disulfide_bonded_residues.is_empty() {
+            let any_unbridged = m.spans.iter().any(|sp| {
+                let c1 = sp.start_1based();
+                let c2 = c1.saturating_add(3);
+                let c1_ss = ConstructPos1::new(c1)
+                    .is_some_and(|p| ctx.disulfide_bonded_residues.binary_search(&p).is_ok());
+                let c2_ss = ConstructPos1::new(c2)
+                    .is_some_and(|p| ctx.disulfide_bonded_residues.binary_search(&p).is_ok());
+                !c1_ss && !c2_ss
+            });
+            if !any_unbridged {
+                return;
+            }
         }
     }
     let ann = annotation_from_cofactor_hint(&m.name, provenance);
@@ -987,6 +1002,7 @@ mod tests {
                 verified_3d_cofactors: &[],
                 pdom_sea_spans: &[],
                 pdom_cofactors: &[],
+                has_cytochrome_c_pdom: false,
                 raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
             }
         }

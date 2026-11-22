@@ -147,6 +147,7 @@ fn d2_2_and_d2_3_pfam_pdom_cofactor_and_3d_refuted_prosite_exclusivity() {
         verified_3d_cofactors: &[],
         pdom_sea_spans: &[],
         pdom_cofactors: &[rsam],
+        has_cytochrome_c_pdom: true,
     };
     let out = partition_chain_motifs(std::slice::from_ref(&heme_c_motif), &ctx);
     assert!(
@@ -358,6 +359,7 @@ fn d2_8_membrane_nglyc_lumenal_side_and_nilsson_12aa_clearance() {
         verified_3d_cofactors: &[],
         pdom_sea_spans: &[],
         pdom_cofactors: &[],
+        has_cytochrome_c_pdom: false,
     };
     let part = partition_chain_motifs(&[], &ctx_mem);
     assert_eq!(

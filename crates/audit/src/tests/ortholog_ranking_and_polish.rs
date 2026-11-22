@@ -458,6 +458,9 @@ fn partial_trim_stop_reason_transparency_for_non_3d_anchors_and_clean_core_trims
     let clean_out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: slice,
         intent: ConstructCompartmentIntent::Cytosolic,
+        topology_class: crate::chain_eval::biology::ChainTopologyClass::Globular,
+        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+        has_signal_peptide: false,
         base_crop: base_crop.clone(),
         spine: &clean_spine,
         clade_profile: None,
@@ -490,6 +493,9 @@ fn partial_trim_stop_reason_transparency_for_non_3d_anchors_and_clean_core_trims
     let msa_out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: slice,
         intent: ConstructCompartmentIntent::Cytosolic,
+        topology_class: crate::chain_eval::biology::ChainTopologyClass::Globular,
+        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+        has_signal_peptide: false,
         base_crop: base_crop.clone(),
         spine: &clean_spine,
         clade_profile: Some(&clade),
@@ -521,6 +527,9 @@ fn partial_trim_stop_reason_transparency_for_interface_cofactor_coiled_coil_and_
     let iface_out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: slice,
         intent: ConstructCompartmentIntent::Cytosolic,
+        topology_class: crate::chain_eval::biology::ChainTopologyClass::Globular,
+        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+        has_signal_peptide: false,
         base_crop: base_crop.clone(),
         spine: &iface_spine,
         clade_profile: None,
@@ -561,6 +570,9 @@ fn partial_trim_stop_reason_transparency_for_interface_cofactor_coiled_coil_and_
     let cc_out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: slice,
         intent: ConstructCompartmentIntent::Cytosolic,
+        topology_class: crate::chain_eval::biology::ChainTopologyClass::Globular,
+        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+        has_signal_peptide: false,
         base_crop: cc_crop,
         spine: &core_spine,
         clade_profile: None,

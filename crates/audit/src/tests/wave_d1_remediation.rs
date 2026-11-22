@@ -355,6 +355,7 @@ fn d1_5_degenerate_1d_cofactor_regexes_excluded_and_sea_requires_pf01390() {
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[],
             pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
             raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         },
     );
@@ -395,6 +396,7 @@ fn d1_5_degenerate_1d_cofactor_regexes_excluded_and_sea_requires_pf01390() {
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[cspan(40, 54)],
             pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
             raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         },
     );

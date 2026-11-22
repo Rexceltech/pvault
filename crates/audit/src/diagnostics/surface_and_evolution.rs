@@ -749,23 +749,22 @@ fn append_fitness_outcome_diagnostic(
     }
 }
 
-fn append_rescue_track_diagnostics(
-    chain: &ChainViabilityDto,
-    ctx: &EvolutionaryDiagnosticsCtx<'_>,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
-) {
-    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
-    let serp_suffix = if ctx.serp_outcome.is_skipped() {
+fn format_pross_skip_message(
+    pross_outcome: &RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
+    vault_name: Option<&str>,
+    serp_is_skipped: bool,
+) -> Option<String> {
+    let serp_suffix = if serp_is_skipped {
         ""
     } else {
         " (3D SERp patch screening preserved)"
     };
-    let retry_clause = if is_uniref30_vault(ctx.vault_name) {
+    let retry_clause = if is_uniref30_vault(vault_name) {
         ""
     } else {
         "; retry against a deeper vault such as 'uniref30_2601'"
     };
-    let pross_skip_msg = match ctx.pross_outcome {
+    match pross_outcome {
         RescueTrackOutcome::NotRequested => Some(
             "Mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
                 .to_owned(),
@@ -786,9 +785,24 @@ fn append_rescue_track_diagnostics(
         RescueTrackOutcome::Skipped(ProssRescueAbstention::ColloidalChargeBlocked) => Some(format!(
             "3D PROSS surface solubilization skipped: all candidate mutations moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone (|7.40 - pI| <= 0.50 or |Z| < 1.50){serp_suffix}."
         )),
+        RescueTrackOutcome::Skipped(ProssRescueAbstention::AntibodyIgV) => Some(format!(
+            "3D PROSS surface solubilization skipped: immunoglobulin variable domain detected (Goldenzweig et al., 2016 — somatic hypermutation inflates CDR entropy, so unconstrained MSA-entropy PROSS abstains to protect antigen-binding loops){serp_suffix}."
+        )),
         RescueTrackOutcome::NoneNeeded | RescueTrackOutcome::Proposed(_) => None,
-    };
-    if let Some(message) = pross_skip_msg {
+    }
+}
+
+fn append_rescue_track_diagnostics(
+    chain: &ChainViabilityDto,
+    ctx: &EvolutionaryDiagnosticsCtx<'_>,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
+    if let Some(message) = format_pross_skip_message(
+        ctx.pross_outcome,
+        ctx.vault_name,
+        ctx.serp_outcome.is_skipped(),
+    ) {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
@@ -819,25 +833,42 @@ fn append_rescue_track_diagnostics(
                 "3D SERp crystallization patch screening skipped under Membrane expression intent (Derewenda SERp targets soluble globular crystal-contact loops).".to_owned(),
             ));
         }
+        RescueTrackOutcome::Skipped(SerpRescueAbstention::ColloidalChargeBlocked) => {
+            out.push(ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Skipped,
+                cat,
+                None,
+                "SERP_RESCUE_SKIPPED",
+                "3D SERp crystallization patch screening skipped: all candidate patches moved the construct into or deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone (|7.40 - pI| <= 0.50 or |Z| < 1.50).".to_owned(),
+            ));
+        }
         RescueTrackOutcome::NotRequested
         | RescueTrackOutcome::Skipped(SerpRescueAbstention::NoLinked3d)
         | RescueTrackOutcome::NoneNeeded
         | RescueTrackOutcome::Proposed(_) => {}
     }
-    if matches!(
-        (ctx.pross_outcome, ctx.serp_outcome),
-        (
-            RescueTrackOutcome::NoneNeeded,
-            RescueTrackOutcome::NoneNeeded
-        )
-    ) {
-        out.push(make_chain_pass_diagnostic(
-            chain,
-            cat,
-            None,
-            "PROSS_SERP_RESCUE_NONE_NEEDED",
-            "3D PROSS surface solubilization and SERp crystallization-entropy screening completed with 0 qualifying mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks).".to_owned(),
-        ));
+    match (ctx.pross_outcome, ctx.serp_outcome) {
+        (RescueTrackOutcome::NoneNeeded, RescueTrackOutcome::NoneNeeded) => {
+            out.push(make_chain_pass_diagnostic(
+                chain,
+                cat,
+                None,
+                "PROSS_SERP_RESCUE_NONE_NEEDED",
+                "3D PROSS surface solubilization and SERp crystallization-entropy screening completed with 0 qualifying mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks).".to_owned(),
+            ));
+        }
+        (RescueTrackOutcome::NoneNeeded, _) => {
+            out.push(ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Info,
+                cat,
+                None,
+                "PROSS_RESCUE_NONE_NEEDED",
+                "3D PROSS surface solubilization completed with 0 qualifying hydrophobic surface mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks).".to_owned(),
+            ));
+        }
+        _ => {}
     }
 }
 

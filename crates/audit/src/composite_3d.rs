@@ -19,7 +19,8 @@ use crate::projection::{
 use crate::surface_and_rescue::{
     MsaAtomConservationCtx, PROSS_MIN_NEFF, ProssRescueAbstention, SerpRescueAbstention,
     build_single_sequence_clade_and_hoisted, build_window_3d_metal_masks_and_atom_seq,
-    filter_pross_proposals_colloidal_safe, project_msa_cys_his_freq_to_atoms,
+    filter_pross_proposals_colloidal_safe, filter_serp_patches_colloidal_safe,
+    project_msa_cys_his_freq_to_atoms,
 };
 use pvault_core::biophysics::{
     CleavageEvalOptions, ConstructCompartmentIntent, SolubleCoreCropDto,
@@ -57,6 +58,7 @@ pub(crate) struct CompositeDomain3dInput<'a> {
     pub(crate) spine: &'a PrecomputedChainSpine,
     pub(crate) active_crop: &'a SolubleCoreCropDto,
     pub(crate) cleavage_opts: CleavageEvalOptions,
+    pub(crate) antibody_ig_v: bool,
 }
 
 enum Domain3dRef<'a> {
@@ -470,6 +472,7 @@ struct CompositeRescueMergeInput<'a> {
     merged_metal_positions: &'a [ConstructPos1],
     raw_non_titratable_cys_masked: u16,
     intent: ConstructCompartmentIntent,
+    antibody_ig_v: bool,
     max_mutations: usize,
     max_patches: usize,
 }
@@ -477,10 +480,9 @@ struct CompositeRescueMergeInput<'a> {
 fn merge_composite_serp_patches(
     mut all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)>,
     any_globular_domain: bool,
-    intent: ConstructCompartmentIntent,
-    max_patches: usize,
+    inp: &CompositeRescueMergeInput<'_>,
 ) -> (Vec<pvault_3d::SerpPatchDto>, Option<SerpRescueAbstention>) {
-    if intent == ConstructCompartmentIntent::Membrane {
+    if inp.intent == ConstructCompartmentIntent::Membrane {
         return (Vec::new(), Some(SerpRescueAbstention::MembraneIntent));
     }
     if !any_globular_domain {
@@ -490,14 +492,24 @@ fn merge_composite_serp_patches(
         b.0.total_cmp(&a.0)
             .then_with(|| a.1.span.start_1based().cmp(&b.1.span.start_1based()))
     });
-    let mut chosen: Vec<pvault_3d::SerpPatchDto> = Vec::with_capacity(max_patches);
+    let mut non_overlapping: Vec<pvault_3d::SerpPatchDto> =
+        Vec::with_capacity(all_scored_serp.len());
     for (_, patch) in all_scored_serp {
-        if chosen.iter().all(|c| !c.span.overlaps(patch.span)) {
-            chosen.push(patch);
-            if chosen.len() >= max_patches {
-                break;
-            }
+        if non_overlapping.iter().all(|c| !c.span.overlaps(patch.span)) {
+            non_overlapping.push(patch);
         }
+    }
+    let (mut chosen, all_blocked) = filter_serp_patches_colloidal_safe(
+        inp.construct_residues,
+        inp.raw_non_titratable_cys_masked,
+        &non_overlapping,
+        inp.max_patches,
+    );
+    if all_blocked {
+        return (
+            Vec::new(),
+            Some(SerpRescueAbstention::ColloidalChargeBlocked),
+        );
     }
     chosen.sort_by_key(|p| p.span.start_1based());
     (chosen, None)
@@ -508,12 +520,23 @@ fn merge_composite_pross_mutations(
     any_pross_qualified: bool,
     max_shallow_neff: f32,
     max_shallow_rows: u16,
+    serp_abstention: Option<SerpRescueAbstention>,
     inp: &CompositeRescueMergeInput<'_>,
 ) -> (
     Vec<pvault_3d::ProssRescueMutationDto>,
     Option<ProssRescueAbstention>,
     Option<String>,
 ) {
+    if inp.antibody_ig_v {
+        return (
+            Vec::new(),
+            Some(ProssRescueAbstention::AntibodyIgV),
+            Some(
+                "Immunoglobulin variable domain detected (Goldenzweig et al., 2016): somatic hypermutation inflates CDR entropy, so unconstrained MSA-entropy PROSS mutagenesis is skipped to protect antigen-binding loops."
+                    .to_owned(),
+            ),
+        );
+    }
     if !any_pross_qualified {
         return (
             Vec::new(),
@@ -544,7 +567,14 @@ fn merge_composite_pross_mutations(
         }
     }
     if deduped.is_empty() {
-        return (Vec::new(), None, None);
+        return (
+            Vec::new(),
+            None,
+            Some(
+                "3D PROSS surface solubilization completed across projected domains with 0 qualifying hydrophobic surface mutations."
+                    .to_owned(),
+            ),
+        );
     }
     let filtered = filter_pross_proposals_colloidal_safe(
         inp.construct_residues,
@@ -562,7 +592,12 @@ fn merge_composite_pross_mutations(
             )),
         )
     } else {
-        (filtered, None, None)
+        let note = (serp_abstention == Some(SerpRescueAbstention::ColloidalChargeBlocked))
+            .then(|| {
+                "All candidate composite 3D SERp crystallization patches moved the construct into the Bjellqvist pH 7.40 isoelectric precipitation zone; SERp skipped to preserve colloidal stability."
+                    .to_owned()
+            });
+        (filtered, None, note)
     }
 }
 
@@ -642,17 +677,14 @@ fn evaluate_composite_multidomain_rescue(
         }
     }
 
-    let (serp_patches, serp_abstention) = merge_composite_serp_patches(
-        all_scored_serp,
-        any_globular_domain,
-        inp.intent,
-        inp.max_patches,
-    );
+    let (serp_patches, serp_abstention) =
+        merge_composite_serp_patches(all_scored_serp, any_globular_domain, inp);
     let (pross_rescue_mutations, pross_abstention, rescue_note) = merge_composite_pross_mutations(
         all_ranked_pross,
         any_pross_qualified,
         max_shallow_neff,
         max_shallow_rows,
+        serp_abstention,
         inp,
     );
 
@@ -1034,6 +1066,7 @@ fn evaluate_composite_rescue_tracks(
         merged_metal_positions: &surface_audit.metal_coordinated_residues,
         raw_non_titratable_cys_masked,
         intent: inp.query.intent,
+        antibody_ig_v: inp.antibody_ig_v,
         max_mutations: 8,
         max_patches: 4,
     });

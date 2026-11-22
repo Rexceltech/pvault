@@ -1741,3 +1741,74 @@ ATOM 6 C C . ALA A 1 2 ? 5.5 2.7 0.0 92.0 A 1
     );
     assert!(chains[0].models[0].has_explicit_db_align);
 }
+
+#[test]
+fn wave1b_pdb_and_mmcif_ingest_exclude_polymer_terminal_caps_nh2_ace_nme_for() {
+    // mmCIF with NH2, ACE, NME, FOR terminal caps right next to backbone atoms + true ZN ligand.
+    let cif = br"data_1CAP
+_entry.id 1CAP
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . CYS A 1 ? 10.000 10.000 10.000 20.00 1
+ATOM 2 C CA . CYS A 1 ? 11.458 10.000 10.000 20.00 1
+ATOM 3 C C . CYS A 1 ? 12.009 11.420 10.000 20.00 1
+ATOM 4 S SG . CYS A 1 ? 11.500 10.000 11.800 20.00 1
+ATOM 5 N N . CYS A 2 ? 13.330 11.540 10.000 20.00 1
+ATOM 6 C CA . CYS A 2 ? 13.980 12.840 10.000 20.00 1
+ATOM 7 C C . CYS A 2 ? 15.490 12.710 10.000 20.00 1
+ATOM 8 S SG . CYS A 2 ? 12.500 11.000 14.000 20.00 1
+ATOM 9 N N . HIS A 3 ? 16.000 13.500 11.000 20.00 1
+ATOM 10 C CA . HIS A 3 ? 16.500 14.500 12.000 20.00 1
+ATOM 11 C C . HIS A 3 ? 17.500 15.500 12.000 20.00 1
+ATOM 12 N NE2 . HIS A 3 ? 11.500 11.500 14.800 20.00 1
+HETATM 13 N N . NH2 A 101 ? 15.800 12.710 10.000 25.00 1
+HETATM 14 C CH3 . ACE A 102 ? 9.500 10.000 10.000 25.00 1
+HETATM 15 N N . NME A 103 ? 16.000 12.710 10.500 25.00 1
+HETATM 16 C C . FOR A 104 ? 9.800 10.500 10.000 25.00 1
+HETATM 17 ZN ZN . ZN A 105 ? 11.500 10.000 14.000 25.00 1
+";
+    let cif_chains = parse_structure_bytes(cif, Some("1cap.cif")).expect("parse mmCIF");
+    assert_eq!(cif_chains.len(), 1);
+    assert_eq!(
+        cif_chains[0].bound_cofactors,
+        vec![CofactorCode::from_ascii_trimmed("ZN").expect("ZN")],
+        "mmCIF ingest must exclude NH2/ACE/NME/FOR terminal caps while preserving ZN"
+    );
+
+    // PDB with NH2, ACE, NME, FOR terminal caps + true HEM ligand.
+    let pdb = "\
+HEADER    HYDROLASE                               01-JAN-26   1CAP
+ATOM      1  N   CYS A   1      10.000  10.000  10.000  1.00 20.00           N
+ATOM      2  CA  CYS A   1      11.458  10.000  10.000  1.00 20.00           C
+ATOM      3  C   CYS A   1      12.009  11.420  10.000  1.00 20.00           C
+ATOM      4  N   ALA A   2      13.330  11.540  10.000  1.00 20.00           N
+ATOM      5  CA  ALA A   2      13.980  12.840  10.000  1.00 20.00           C
+ATOM      6  C   ALA A   2      15.490  12.710  10.000  1.00 20.00           C
+HETATM    7  N   NH2 A 101      15.800  12.710  10.000  1.00 25.00           N
+HETATM    8  CH3 ACE A 102       9.500  10.000  10.000  1.00 25.00           C
+HETATM    9  N   NME A 103      16.000  12.710  10.500  1.00 25.00           N
+HETATM   10  C   FOR A 104       9.800  10.500  10.000  1.00 25.00           C
+HETATM   11 FE   HEM A 105      12.000  10.000  12.200  1.00 25.00          FE
+END
+";
+    let pdb_chains = parse_structure_bytes(pdb.as_bytes(), Some("1cap.pdb")).expect("parse PDB");
+    assert_eq!(pdb_chains.len(), 1);
+    assert_eq!(
+        pdb_chains[0].bound_cofactors,
+        vec![CofactorCode::from_ascii_trimmed("HEM").expect("HEM")],
+        "PDB ingest must exclude NH2/ACE/NME/FOR terminal caps while preserving HEM"
+    );
+}

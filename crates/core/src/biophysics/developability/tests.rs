@@ -1153,6 +1153,7 @@ fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard()
             scissile_cut: 118,
             motif_recognition_end: 118,
         }),
+        ..CleavageEvalOptions::default()
     };
     let prof_sumo = evaluate_cleavage_and_mature_profile_with_options(
         full(&fusion_seq),
@@ -1394,5 +1395,176 @@ fn wave3b_dssp_3d_terminal_cuts_preserve_sp_suppress_half_fold_snap_and_rebase()
                 && n.contains("25..=110")),
         "SP + C-term DSSP note mismatch: {:?}",
         ins_cap.boundary_note
+    );
+}
+
+#[test]
+fn wave1b_predicted_sp_clamp_and_terminal_caps_rebasing() {
+    use crate::biophysics::SignalPeptideOverride;
+    use crate::types::ConstructPos1;
+    use core::num::NonZeroU16;
+    const INS_HUMAN: &str = "MALWMRLLPLLALLALWGPDPAAAFVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRGIVEQCCTSICSLYQLENYCN";
+    let ins_raw = parse_seq(INS_HUMAN);
+
+    // 1. Clamped predicted SP (max 18):
+    //    - under Secreted intent, signal peptidase cleaves at aa 18 -> mature_span 19..=110;
+    //    - under Cytosolic intent, cleavage_pos is None (uncleaved), while terminal_caps snaps 19..=110.
+    let clamped_policy = PredictedSpClampPolicy::MaxCleavageEnd(NonZeroU16::new(18).expect("18"));
+    let opts_clamped = CleavageEvalOptions {
+        predicted_sp_clamp: clamped_policy,
+        ..CleavageEvalOptions::default()
+    };
+    let prof_clamped_sec = evaluate_cleavage_and_mature_profile_with_options(
+        full(&ins_raw),
+        ConstructCompartmentIntent::Secreted,
+        opts_clamped,
+    );
+    assert_eq!(prof_clamped_sec.cleavage_pos, ConstructPos1::new(18));
+    assert_eq!(
+        prof_clamped_sec.mature_span,
+        ConstructSpan1::from_raw_1based(19, 110)
+    );
+    let prof_clamped_cyto = evaluate_cleavage_and_mature_profile_with_options(
+        full(&ins_raw),
+        ConstructCompartmentIntent::Cytosolic,
+        opts_clamped,
+    );
+    assert_eq!(prof_clamped_cyto.cleavage_pos, None);
+    let cap_clamped = evaluate_target_core_boundary_caps_with_sp_and_clamp(
+        full(&ins_raw),
+        &prof_clamped_cyto,
+        SignalPeptideOverride::Predicted,
+        clamped_policy,
+    );
+    assert_eq!(
+        cap_clamped.snapped_span,
+        ConstructSpan1::from_raw_1based(19, 110),
+        "Clamped SP must propagate through terminal_caps.rs without re-expanding to raw aa 24: {cap_clamped:?}"
+    );
+
+    // 2. Retracted predicted SP suppresses cleavage & boundary cap SP snap entirely
+    let opts_retracted = CleavageEvalOptions {
+        predicted_sp_clamp: PredictedSpClampPolicy::Retracted,
+        ..CleavageEvalOptions::default()
+    };
+    let prof_retracted = evaluate_cleavage_and_mature_profile_with_options(
+        full(&ins_raw),
+        ConstructCompartmentIntent::Cytosolic,
+        opts_retracted,
+    );
+    assert_eq!(prof_retracted.cleavage_pos, None);
+    let cap_retracted = evaluate_target_core_boundary_caps_with_sp_and_clamp(
+        full(&ins_raw),
+        &prof_retracted,
+        SignalPeptideOverride::Predicted,
+        PredictedSpClampPolicy::Retracted,
+    );
+    assert!(
+        cap_retracted
+            .boundary_note
+            .as_deref()
+            .is_none_or(|n| !n.contains("signal peptide")),
+        "Retracted SP must not re-fire in terminal_caps.rs: {cap_retracted:?}"
+    );
+
+    // 3. Rebase_for_core_start with N-term fusion tag shifts MaxCleavageEnd accurately and retracts below 15 aa
+    let wider_policy = PredictedSpClampPolicy::MaxCleavageEnd(NonZeroU16::new(30).expect("30"));
+    assert_eq!(
+        wider_policy.rebase_for_core_start(10, false),
+        PredictedSpClampPolicy::MaxCleavageEnd(NonZeroU16::new(20).expect("20"))
+    );
+    assert_eq!(
+        clamped_policy.rebase_for_core_start(10, false),
+        PredictedSpClampPolicy::Retracted
+    );
+    assert_eq!(
+        clamped_policy.rebase_for_core_start(10, true),
+        PredictedSpClampPolicy::Retracted
+    );
+}
+
+#[test]
+fn wave1b_dlvo_conservative_buffer_risk_tiers_and_narrow_colysis_window() {
+    // 1. Ubiquitin-like: outside |7.40 - pI| > 0.50, |Z| < 1.50, hydrophilic + high Protein-Sol -> Info
+    let ubq_like = IsoelectricBufferAuditDto {
+        in_precipitation_zone: true,
+        active_pi: 6.56,
+        net_charge_ph74: -0.95,
+        ..IsoelectricBufferAuditDto::default()
+    };
+    assert_eq!(
+        ubq_like.classify_ph74_buffer_risk(Some(0.66), -0.49),
+        Ph74BufferRiskTier::LowChargeHydrophilicInfo
+    );
+    // Low Protein-Sol (FLZ1-like) stays Warning
+    assert_eq!(
+        ubq_like.classify_ph74_buffer_risk(Some(0.45), -0.49),
+        Ph74BufferRiskTier::IsoelectricCrashWarning
+    );
+    // Non-hydrophilic GRAVY >= -0.20 stays Warning
+    assert_eq!(
+        ubq_like.classify_ph74_buffer_risk(Some(0.75), -0.15),
+        Ph74BufferRiskTier::IsoelectricCrashWarning
+    );
+    // Missing or NaN Protein-Sol fails closed to Warning
+    assert_eq!(
+        ubq_like.classify_ph74_buffer_risk(None, -0.50),
+        Ph74BufferRiskTier::IsoelectricCrashWarning
+    );
+    assert_eq!(
+        ubq_like.classify_ph74_buffer_risk(Some(f32::NAN), -0.50),
+        Ph74BufferRiskTier::IsoelectricCrashWarning
+    );
+    // Inside |7.40 - pI| <= 0.50 ALWAYS stays Warning even with high Protein-Sol & very negative GRAVY
+    let near_pi = IsoelectricBufferAuditDto {
+        active_pi: 7.10,
+        net_charge_ph74: -0.50,
+        ..ubq_like
+    };
+    assert_eq!(
+        near_pi.classify_ph74_buffer_risk(Some(0.90), -1.00),
+        Ph74BufferRiskTier::IsoelectricCrashWarning
+    );
+    // Non-finite active_pi fails closed to Warning
+    let nan_pi = IsoelectricBufferAuditDto {
+        active_pi: f32::NAN,
+        ..ubq_like
+    };
+    assert_eq!(
+        nan_pi.classify_ph74_buffer_risk(Some(0.90), -1.00),
+        Ph74BufferRiskTier::IsoelectricCrashWarning
+    );
+
+    // 2. Hemoglobin-like narrow co-lysis window (HBA pI ~ 8.72, HBB pI ~ 6.75 -> safe 6.00..=6.25/6.30)
+    let hba = parse_seq(
+        "VLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR",
+    );
+    let hbb = parse_seq(
+        "VHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLGAFSDGLAHLDNLKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH",
+    );
+    let subunits = [
+        ComplexSubunitTitrationInput::from_mature_residues(0, &hba, 0),
+        ComplexSubunitTitrationInput::from_mature_residues(1, &hbb, 0),
+    ];
+    let eval = evaluate_complex_colysis_ph_window(&subunits);
+    assert!(
+        matches!(
+            eval,
+            ComplexPhWindowEvaluation::NoJointSafeWindow {
+                min_crashed_subunits: 0,
+                ..
+            }
+        ),
+        "Hemoglobin alpha+beta must have 0 crashed subunits at best pH without a >=0.40 pH wide window: {eval:?}"
+    );
+    let narrow = evaluate_complex_narrow_colysis_ph_window(&subunits)
+        .expect("Hemoglobin alpha+beta must surface a narrow safe co-lysis window");
+    assert!(
+        narrow.ph_min >= 6.00 && narrow.ph_max <= 6.50,
+        "Unexpected Hemoglobin narrow window bounds: {narrow:?}"
+    );
+    assert!(
+        (narrow.ph_max - narrow.ph_min) >= 0.19,
+        "Narrow window must span >= 0.20 pH: {narrow:?}"
     );
 }

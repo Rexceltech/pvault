@@ -690,3 +690,74 @@ fn test_cofactor_class_four_way_totality_and_hints() {
         CofactorClass::SmallMoleculeLigandOrInhibitor
     );
 }
+
+#[test]
+fn wave1b_polymer_terminal_caps_and_pfam_family_helpers() {
+    // Sortedness invariant for binary_search on POLYMER_TERMINAL_CAP_CCD_CODES
+    assert!(
+        POLYMER_TERMINAL_CAP_CCD_CODES
+            .windows(2)
+            .all(|w| w[0] < w[1])
+    );
+
+    for cap in ["NH2", "ACE", "NME", "FOR"] {
+        let code = CofactorCode::from_ascii_trimmed(cap).expect("valid CCD");
+        assert!(code.is_polymer_terminal_cap(), "{cap} must be terminal cap");
+        assert!(
+            code.is_non_biological_hetatm(),
+            "{cap} must be excluded by is_non_biological_hetatm()"
+        );
+        assert_eq!(
+            CofactorCode::from_hetatm_comp_id(cap),
+            None,
+            "{cap} must be rejected at HETATM ingest"
+        );
+        assert_eq!(
+            code.classify_cofactor(),
+            None,
+            "{cap} must be excluded at runtime classification"
+        );
+    }
+
+    // Oracle 8 BioLiP2 invariance: NH2 and NME are NOT in BioLiP2 ligand_list and MUST stay false
+    // on `is_crystallographic_solvent_or_buffer()` while `ACE`/`FOR` remain true.
+    assert!(
+        !CofactorCode::from_ascii_trimmed("NH2")
+            .expect("NH2")
+            .is_crystallographic_solvent_or_buffer()
+    );
+    assert!(
+        !CofactorCode::from_ascii_trimmed("NME")
+            .expect("NME")
+            .is_crystallographic_solvent_or_buffer()
+    );
+    assert!(
+        CofactorCode::from_ascii_trimmed("ACE")
+            .expect("ACE")
+            .is_crystallographic_solvent_or_buffer()
+    );
+    assert!(
+        CofactorCode::from_ascii_trimmed("FOR")
+            .expect("FOR")
+            .is_crystallographic_solvent_or_buffer()
+    );
+
+    // Biological ligands unaffected
+    for bio in ["HEM", "ZN", "ATP", "FAD"] {
+        let code = CofactorCode::from_ascii_trimmed(bio).expect("valid bio CCD");
+        assert!(!code.is_polymer_terminal_cap());
+        assert!(!code.is_non_biological_hetatm());
+        assert_eq!(CofactorCode::from_hetatm_comp_id(bio), Some(code));
+        assert!(code.classify_cofactor().is_some());
+    }
+
+    // CL0193 OMP beta-barrel clan and Cytochrome c families/clan
+    assert!(is_pfam_outer_membrane_beta_barrel("PF01389"));
+    assert!(is_pfam_outer_membrane_beta_barrel("CL0193"));
+    assert!(!is_pfam_outer_membrane_beta_barrel("PF00062"));
+
+    assert!(is_pfam_cytochrome_c_family("PF00034"));
+    assert!(is_pfam_cytochrome_c_family("CL0022"));
+    assert!(is_pfam_cytochrome_c_family("PF00034.23"));
+    assert!(!is_pfam_cytochrome_c_family("PF01030"));
+}

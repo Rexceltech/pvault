@@ -608,6 +608,7 @@ pub(super) fn scan_and_partition_chain_motifs(
         verified_3d_cofactors: &[],
         pdom_sea_spans: &[],
         pdom_cofactors: &[],
+        has_cytochrome_c_pdom: false,
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
     };
     let mut out = super::super::chain_eval::partition_chain_motifs(&matched_motifs, &ctx);

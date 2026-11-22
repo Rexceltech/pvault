@@ -789,7 +789,7 @@ pub const PFAM_OBLIGATE_COFACTOR_FAMILIES: &[PfamObligateCofactor] = &[
 ];
 
 /// Sorted (by `accession`) `.rodata` table of canonical bacterial/mitochondrial outer-membrane
-/// transmembrane β-barrel Pfam families (`INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`).
+/// transmembrane β-barrel Pfam families (`INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`, `Wimley 2003`).
 pub const PFAM_OUTER_MEMBRANE_BETA_BARREL_FAMILIES: &[(&str, &str)] = &[
     ("PF00267", "Porin_1"),
     ("PF00593", "TonB_dep_Rec"),
@@ -798,6 +798,20 @@ pub const PFAM_OUTER_MEMBRANE_BETA_BARREL_FAMILIES: &[(&str, &str)] = &[
     ("PF01459", "Porin_3"),
     ("PF02530", "Porin_2"),
     ("PF03349", "OMP_b-brl"),
+];
+
+/// Sorted (by `accession`) `.rodata` table of canonical Pfam c-type cytochrome families
+/// (`CL0022` clan, `INV-W1B-COFACTOR-MOTIF-7`) used to gate `PROSITE PS00190` (`heme_c_cxxch`)
+/// against false positives on Cys-rich non-cytochrome extracellular domains (e.g. `EGFR`).
+pub const PFAM_CYTOCHROME_C_FAMILIES: &[(&str, &str)] = &[
+    ("PF00034", "Cytochrom_C"),
+    ("PF01322", "Cytochrom_C2"),
+    ("PF02085", "Cytochrom_C3_2"),
+    ("PF02335", "Cytochrom_C_2"),
+    ("PF09699", "Cytochrom_C554"),
+    ("PF13442", "Cytochrome_CBB3"),
+    ("PF14537", "Cytochrom_C3"),
+    ("PF14715", "Cytochrom_C_3"),
 ];
 
 /// Looks up a Pfam family accession (`PFxxxxx`, optionally with `.version`) or canonical Pfam
@@ -830,7 +844,7 @@ pub fn lookup_pfam_obligate_cofactor(family_name: &str) -> Option<&'static PfamO
 }
 
 /// Returns `true` if `family_name` matches a canonical outer-membrane β-barrel Pfam family
-/// (`INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`).
+/// or Pfam clan `CL0193` (`INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`, `INV-W1B-OMP-BARREL-2`).
 #[must_use]
 pub fn is_pfam_outer_membrane_beta_barrel(family_name: &str) -> bool {
     let trimmed = family_name.trim();
@@ -838,11 +852,31 @@ pub fn is_pfam_outer_membrane_beta_barrel(family_name: &str) -> bool {
         return false;
     }
     let base = trimmed.split('.').next().unwrap_or(trimmed);
+    if base.eq_ignore_ascii_case("CL0193") {
+        return true;
+    }
     PFAM_OUTER_MEMBRANE_BETA_BARREL_FAMILIES
         .iter()
         .any(|&(acc, short_id)| {
             base.eq_ignore_ascii_case(acc) || trimmed.eq_ignore_ascii_case(short_id)
         })
+}
+
+/// Returns `true` if `family_name` matches Pfam clan `CL0022` or a canonical c-type cytochrome
+/// Pfam family (`PF00034` / `Cytochrom_C`, etc.; `INV-W1B-COFACTOR-MOTIF-7`).
+#[must_use]
+pub fn is_pfam_cytochrome_c_family(family_name: &str) -> bool {
+    let trimmed = family_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = trimmed.split('.').next().unwrap_or(trimmed);
+    if base.eq_ignore_ascii_case("CL0022") {
+        return true;
+    }
+    PFAM_CYTOCHROME_C_FAMILIES.iter().any(|&(acc, short_id)| {
+        base.eq_ignore_ascii_case(acc) || trimmed.eq_ignore_ascii_case(short_id)
+    })
 }
 
 #[cfg(test)]

@@ -347,6 +347,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[full_span.expect("valid span")],
             pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
             raw_membrane_n_term_topology:
                 pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         },
@@ -1288,6 +1289,7 @@ fn audit_polish_6_pross_single_source_abstention() {
                 metal_coordinated_construct_positions: None,
                 intent: ConstructCompartmentIntent::Cytosolic,
                 fold_authority: None,
+                antibody_ig_v: false,
                 raw_non_titratable_cys_masked: surf_full.raw_non_titratable_cys_masked,
             },
             (8, 4),

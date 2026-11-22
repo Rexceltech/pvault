@@ -632,7 +632,7 @@ pub(crate) fn filter_biological_cofactors(
     mut bound_cofactors: Vec<pvault_core::types::CofactorCode>,
     mut contact_positions: Vec<u16>,
 ) -> (Vec<pvault_core::types::CofactorCode>, Vec<u16>) {
-    bound_cofactors.retain(|c| !c.is_crystallographic_solvent_or_buffer());
+    bound_cofactors.retain(|c| !c.is_non_biological_hetatm());
     if bound_cofactors.is_empty() {
         contact_positions.clear();
     }

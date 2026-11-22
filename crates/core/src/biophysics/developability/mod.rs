@@ -279,11 +279,93 @@ pub struct LargeFusionTagHit {
     pub motif_recognition_end: usize,
 }
 
+/// Clamp/retraction policy applied strictly to **predicted** (`SignalPeptideOverride::Predicted`)
+/// von Heijne signal peptides so domain/disulfide boundaries (`INV-W1B-SP-CLAMP-1`) propagate
+/// uniformly across cleavage, buffer, and terminal boundary-cap evaluation without fabricating
+/// [`super::SignalPeptideProvenance::Curated`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PredictedSpClampPolicy {
+    /// No domain/disulfide clamp active; use the raw predicted SP cleavage position.
+    #[default]
+    Unclamped,
+    /// Cap predicted SP cleavage end at `<= max_end` (`>= 15` aa).
+    MaxCleavageEnd(core::num::NonZeroU16),
+    /// Predicted SP was retracted (`max_end < 15`) because an annotated domain or 3D disulfide
+    /// bridge starts at/near the N-terminus.
+    Retracted,
+}
+
+impl PredictedSpClampPolicy {
+    /// Applies this policy to a raw predicted SP cleavage end (`0` = absent) when
+    /// `sp_override == SignalPeptideOverride::Predicted`. Curated overrides pass through untouched.
+    #[inline]
+    #[must_use]
+    pub const fn apply_to_cleavage_end(
+        self,
+        sp_override: super::SignalPeptideOverride,
+        raw_cleavage_end: u16,
+    ) -> Option<u16> {
+        if raw_cleavage_end == 0 {
+            return None;
+        }
+        if !matches!(sp_override, super::SignalPeptideOverride::Predicted) {
+            return Some(raw_cleavage_end);
+        }
+        match self {
+            Self::Unclamped => Some(raw_cleavage_end),
+            Self::MaxCleavageEnd(max_end) => {
+                let capped = if raw_cleavage_end <= max_end.get() {
+                    raw_cleavage_end
+                } else {
+                    max_end.get()
+                };
+                if capped > 0 { Some(capped) } else { None }
+            }
+            Self::Retracted => None,
+        }
+    }
+
+    /// Rebases this policy into a shifted `core_slice` coordinate frame starting at `core_s0`
+    /// (`0`-based), mirroring `rebase_sp_override_for_core` in `terminal_caps.rs`.
+    #[inline]
+    #[must_use]
+    pub const fn rebase_for_core_start(self, core_s0: usize, sp_already_stripped: bool) -> Self {
+        if sp_already_stripped {
+            return Self::Retracted;
+        }
+        if core_s0 == 0 {
+            return self;
+        }
+        match self {
+            Self::Unclamped => Self::Unclamped,
+            Self::Retracted => Self::Retracted,
+            Self::MaxCleavageEnd(max_end) => {
+                let rem = (max_end.get() as usize).saturating_sub(core_s0);
+                if rem < 15 {
+                    Self::Retracted
+                } else {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "rem <= max_end.get() <= u16::MAX"
+                    )]
+                    let rem_u16 = rem as u16;
+                    match core::num::NonZeroU16::new(rem_u16) {
+                        Some(nz) => Self::MaxCleavageEnd(nz),
+                        None => Self::Retracted,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Cohesive options descriptor for [`evaluate_cleavage_and_mature_profile_with_options`]
-/// (`INV-SP-CURATED-HYDRATION-PARITY`, `INV-PI-BINARY-CYS-MASK-1`, `INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
+/// (`INV-SP-CURATED-HYDRATION-PARITY`, `INV-PI-BINARY-CYS-MASK-1`, `INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`,
+/// `INV-W1B-SP-CLAMP-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CleavageEvalOptions {
     pub sp_override: super::SignalPeptideOverride,
+    pub predicted_sp_clamp: PredictedSpClampPolicy,
     pub non_titratable_cys_masked: u16,
     pub c_tag_policy: ExtremeCTagPolicy,
     pub large_n_fusion_tag: Option<LargeFusionTagHit>,
@@ -294,6 +376,7 @@ impl Default for CleavageEvalOptions {
     fn default() -> Self {
         Self {
             sp_override: super::SignalPeptideOverride::Predicted,
+            predicted_sp_clamp: PredictedSpClampPolicy::Unclamped,
             non_titratable_cys_masked: 0,
             c_tag_policy: ExtremeCTagPolicy::Detect,
             large_n_fusion_tag: None,
@@ -304,7 +387,8 @@ impl Default for CleavageEvalOptions {
 impl CleavageEvalOptions {
     /// Adapts chain-level [`CleavageEvalOptions`] cleanly to a cropped subslice `crop_s0..crop_e0`
     /// of the raw construct (`raw_len`), preserving `SuppressExactWildType` strictly when the
-    /// cropped slice retains the native C-terminus (`crop_e0 == raw_len`) and rebasing or clearing
+    /// cropped slice retains the native C-terminus (`crop_e0 == raw_len`), preserving
+    /// `predicted_sp_clamp` on C-terminal-only crops (`crop_s0 == 0`), and rebasing or clearing
     /// `large_n_fusion_tag` relative to `crop_s0`.
     #[inline]
     #[must_use]
@@ -336,6 +420,7 @@ impl CleavageEvalOptions {
         });
         Self {
             sp_override: self.sp_override,
+            predicted_sp_clamp: self.predicted_sp_clamp,
             non_titratable_cys_masked: cropped_non_titratable_cys_masked,
             c_tag_policy,
             large_n_fusion_tag,
@@ -360,6 +445,7 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
         intent,
         CleavageEvalOptions {
             sp_override,
+            predicted_sp_clamp: PredictedSpClampPolicy::Unclamped,
             non_titratable_cys_masked,
             c_tag_policy: ExtremeCTagPolicy::Detect,
             large_n_fusion_tag: None,
@@ -491,7 +577,9 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
     let slice = &residues[..seq_len];
     let outer_sp = polypeptide.subslice(0..seq_len).and_then(|sub| {
         let resolved = super::resolve_signal_peptide_residues(sub, options.sp_override);
-        (resolved.cleavage_end > 0).then_some(resolved.cleavage_end)
+        options
+            .predicted_sp_clamp
+            .apply_to_cleavage_end(options.sp_override, resolved.cleavage_end)
     });
     let cassette =
         scan_terminal_engineering_cassettes_with_policy(slice, outer_sp, options.c_tag_policy);

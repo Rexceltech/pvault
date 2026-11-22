@@ -944,6 +944,212 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
+/// Closed 1-byte canonical chemical-species group for permutation-invariant cofactor deduplication
+/// (`INV-W1B-COFACTOR-MOTIF-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CanonicalCofactorGroup {
+    Heme = 1,
+    Zinc = 2,
+    Iron = 3,
+    Copper = 4,
+    Magnesium = 5,
+    Manganese = 6,
+    Calcium = 7,
+    Cobalt = 8,
+    IronSulfur = 9,
+    Flavin = 10,
+    Plp = 11,
+    Thiamine = 12,
+    Biotin = 13,
+    Cobalamin = 14,
+    GuanineNucleotide = 15,
+    AdenineNucleotide = 16,
+    Nad = 17,
+    Sam = 18,
+    Coa = 19,
+}
+
+const _: () = assert!(core::mem::size_of::<CanonicalCofactorGroup>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CanonicalCofactorGroup>>() == 1);
+
+fn canonical_group_from_ccd(code: CofactorCode) -> Option<CanonicalCofactorGroup> {
+    if code.is_porphyrin_heme() {
+        return Some(CanonicalCofactorGroup::Heme);
+    }
+    if code.is_polynuclear_fe_s_cluster() {
+        return Some(CanonicalCofactorGroup::IronSulfur);
+    }
+    match code.as_str() {
+        "ZN" => Some(CanonicalCofactorGroup::Zinc),
+        "FE" | "FE2" => Some(CanonicalCofactorGroup::Iron),
+        "CU" | "CU1" | "CU3" => Some(CanonicalCofactorGroup::Copper),
+        "MG" => Some(CanonicalCofactorGroup::Magnesium),
+        "MN" | "MN3" => Some(CanonicalCofactorGroup::Manganese),
+        "CA" => Some(CanonicalCofactorGroup::Calcium),
+        "CO" | "CO3" => Some(CanonicalCofactorGroup::Cobalt),
+        "FAD" | "FMN" => Some(CanonicalCofactorGroup::Flavin),
+        "PLP" | "PMP" => Some(CanonicalCofactorGroup::Plp),
+        "TPP" | "TDP" => Some(CanonicalCofactorGroup::Thiamine),
+        "BTN" => Some(CanonicalCofactorGroup::Biotin),
+        "B12" | "CNC" | "COB" => Some(CanonicalCofactorGroup::Cobalamin),
+        "GDP" | "GTP" | "GNP" | "GSP" | "GCP" => Some(CanonicalCofactorGroup::GuanineNucleotide),
+        "ATP" | "ADP" | "AMP" | "ANP" | "ACP" | "APC" => {
+            Some(CanonicalCofactorGroup::AdenineNucleotide)
+        }
+        "NAD" | "NAI" | "NAP" | "NDP" => Some(CanonicalCofactorGroup::Nad),
+        "SAM" | "SAH" => Some(CanonicalCofactorGroup::Sam),
+        "COA" | "ACO" => Some(CanonicalCofactorGroup::Coa),
+        _ => None,
+    }
+}
+
+/// Maps unambiguous single-species cofactor CCD codes and text hints to a canonical chemical group
+/// (`INV-W1B-COFACTOR-MOTIF-7`). Returns `None` for multi-metal heteronuclear labels (e.g.
+/// `"Cu2+ / Zn2+"`, `"GDP / GTP / Mg2+"`) and novel small-molecule inhibitors so distinct species
+/// are never collapsed.
+#[must_use]
+pub(crate) fn canonical_cofactor_chemical_group(
+    label: &str,
+    class: CofactorClass,
+) -> Option<CanonicalCofactorGroup> {
+    let trimmed = label.trim();
+    if let Some(code) = CofactorCode::from_ascii_trimmed(trimmed)
+        && let Some(group) = canonical_group_from_ccd(code)
+    {
+        return Some(group);
+    }
+    if class == CofactorClass::SmallMoleculeLigandOrInhibitor {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains('/') {
+        if lower == "zn2+ / structural metal" {
+            return Some(CanonicalCofactorGroup::Zinc);
+        }
+        if lower.contains("gtp") && lower.contains("gdp") && !lower.contains("mg") {
+            return Some(CanonicalCofactorGroup::GuanineNucleotide);
+        }
+        return None;
+    }
+    if lower.contains("mo-3fe-4s") || lower.contains("femo") {
+        return None;
+    }
+    if lower.contains("fe-s")
+        || lower.contains("4fe-4s")
+        || lower.contains("2fe-2s")
+        || lower.contains("3fe-4s")
+        || lower.contains("iron-sulfur")
+        || lower.contains("iron sulfur")
+        || lower.contains("rieske")
+        || lower.contains("radical sam")
+    {
+        Some(CanonicalCofactorGroup::IronSulfur)
+    } else if lower.contains("heme")
+        || lower.contains("haem")
+        || lower.contains("porphyrin")
+        || lower.contains("siroheme")
+        || lower.contains("cytochrome c")
+        || lower.contains("cytochrome p450")
+    {
+        Some(CanonicalCofactorGroup::Heme)
+    } else if lower.contains("zn2+") || lower.contains("zinc") {
+        Some(CanonicalCofactorGroup::Zinc)
+    } else if lower.contains("fe2+") || lower.contains("fe3+") || lower.contains("iron") {
+        Some(CanonicalCofactorGroup::Iron)
+    } else if lower.contains("cu2+") || lower.contains("cu+") || lower.contains("copper") {
+        Some(CanonicalCofactorGroup::Copper)
+    } else if lower.contains("mg2+") || lower.contains("magnesium") {
+        Some(CanonicalCofactorGroup::Magnesium)
+    } else if lower.contains("mn2+") || lower.contains("manganese") {
+        Some(CanonicalCofactorGroup::Manganese)
+    } else if lower.contains("ca2+") || lower.contains("calcium") {
+        Some(CanonicalCofactorGroup::Calcium)
+    } else if lower.contains("co2+") || lower.contains("cobalt") {
+        Some(CanonicalCofactorGroup::Cobalt)
+    } else if lower.contains("flavin") || lower == "fad" || lower == "fmn" {
+        Some(CanonicalCofactorGroup::Flavin)
+    } else if lower.contains("plp") || lower.contains("pyridoxal") {
+        Some(CanonicalCofactorGroup::Plp)
+    } else if lower.contains("thiamine") || lower.contains("tpp") {
+        Some(CanonicalCofactorGroup::Thiamine)
+    } else if lower.contains("biotin") {
+        Some(CanonicalCofactorGroup::Biotin)
+    } else if lower.contains("cobalamin") || lower.contains("b12") {
+        Some(CanonicalCofactorGroup::Cobalamin)
+    } else if lower.contains("nad(p)") || lower.contains("nadp") || lower.contains("nadh") {
+        Some(CanonicalCofactorGroup::Nad)
+    } else if lower.contains("s-adenosyl") {
+        Some(CanonicalCofactorGroup::Sam)
+    } else if lower.contains("coenzyme a") {
+        Some(CanonicalCofactorGroup::Coa)
+    } else {
+        None
+    }
+}
+
+/// Permutation-invariant, `PdbHolo`-preserving canonical cofactor upsert (`INV-W1B-COFACTOR-MOTIF-7`):
+/// - Exact `(label, cofactor_class)` duplicates merge by taking the higher provenance (and evicting
+///   strictly lower-provenance peers in the same `CanonicalCofactorGroup`).
+/// - Higher provenance (`PdbHolo > Geometry3d > Motif1d`) removes/supersedes all lower-provenance
+///   entries in the same `CanonicalCofactorGroup` regardless of insertion order (`Heme (b-type)` +
+///   `HEM` -> `HEM [PdbHolo]`; `Zn2+` + `ZN` -> `ZN [PdbHolo]`).
+/// - Distinct `PdbHolo` CCD codes within the same group (e.g., co-bound `HEM`+`HEC`, `FAD`+`FMN`,
+///   `SF4`+`FES`) are all preserved (merging strictly on exact `(label, cofactor_class)`).
+/// - Equal-provenance non-`PdbHolo` entries (`Motif1d` vs `Motif1d`, `Geometry3d` vs `Geometry3d`)
+///   sharing the same `Some(CanonicalCofactorGroup)` resolve via deterministic total order
+///   `(label.len(), label.as_str())`.
+pub(crate) fn upsert_cofactor_annotation_canonical(
+    cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
+    ann: crate::dto::CofactorAnnotationDto,
+) {
+    let group_opt = canonical_cofactor_chemical_group(&ann.label, ann.cofactor_class);
+    if let Some(existing) = cofactors
+        .iter_mut()
+        .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
+    {
+        if ann.provenance > existing.provenance {
+            let upgraded = ann.provenance;
+            existing.provenance = upgraded;
+            existing.verified_3d = upgraded.is_verified_3d();
+            if let Some(group) = group_opt {
+                cofactors.retain(|e| {
+                    !(e.provenance < upgraded
+                        && canonical_cofactor_chemical_group(&e.label, e.cofactor_class)
+                            == Some(group))
+                });
+            }
+        }
+        return;
+    }
+    let Some(group) = group_opt else {
+        cofactors.push(ann);
+        return;
+    };
+    if cofactors.iter().any(|e| {
+        e.provenance > ann.provenance
+            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
+    }) {
+        return;
+    }
+    cofactors.retain(|e| {
+        !(e.provenance < ann.provenance
+            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group))
+    });
+    if ann.provenance != crate::dto::CofactorProvenance::PdbHolo
+        && let Some(existing) = cofactors.iter_mut().find(|e| {
+            e.provenance == ann.provenance
+                && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
+        })
+    {
+        if (ann.label.len(), ann.label.as_str()) < (existing.label.len(), existing.label.as_str()) {
+            *existing = ann;
+        }
+        return;
+    }
+    cofactors.push(ann);
+}
+
 /// Maps a validated [`CofactorCode`] into a [`crate::dto::CofactorAnnotationDto`]
 /// (`provenance = PdbHolo`, `verified_3d = true`).
 #[inline]
