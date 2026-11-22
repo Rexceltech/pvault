@@ -11,6 +11,7 @@ mod pr3_retirement_and_cofactors;
 mod preflight_and_dto;
 mod wave0_adts;
 mod wave1b_pdom_novelty_and_hygiene;
+mod wave1c_fitness_epistasis_compaction;
 mod wave2a_fusion_cargo_bifurcation;
 mod wave2b_dual_track_templates;
 mod wave3a_epistasis_dms_batch;

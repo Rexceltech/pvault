@@ -955,12 +955,35 @@ struct ViolationSeverityContext {
     in_multi_col_internal_deletion: bool,
 }
 
+/// Maximum empirical and Dirichlet-smoothed column Shannon entropy (`1.20 bits`, equivalent to
+/// `>= 3.12 bits` information content relative to `log2(20) = 4.32 bits`; Schneider & Stephens
+/// 1990; Capra & Singh 2007) required for a structural cofactor-contact or functional-site
+/// annotation to escalate a substitution to [`ViolationSeverityTier::UltraconservedError`]
+/// (`INV-W1C-3`).
+const MAX_FUNCTIONAL_SITE_ESCALATION_ENTROPY_BITS: f32 = 1.20;
+/// Minimum clade column occupancy (`>= 0.85`) required for structural cofactor-contact or
+/// functional-site escalation (`INV-W1C-3`).
+const MIN_FUNCTIONAL_SITE_ESCALATION_OCCUPANCY: f32 = 0.85;
+
+#[inline]
+fn passes_functional_site_conservation_floor(col_stat: &ColumnConservationStats) -> bool {
+    col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
+        && col_stat.shannon_entropy_bits.is_finite()
+        && col_stat.smoothed_entropy_bits.is_finite()
+        && col_stat.occupancy.is_finite()
+        && col_stat.shannon_entropy_bits <= MAX_FUNCTIONAL_SITE_ESCALATION_ENTROPY_BITS
+        && col_stat.smoothed_entropy_bits <= MAX_FUNCTIONAL_SITE_ESCALATION_ENTROPY_BITS
+        && col_stat.occupancy >= MIN_FUNCTIONAL_SITE_ESCALATION_OCCUPANCY
+}
+
 fn classify_violation_severity(
     defect: ConstructDefect,
     dominant_residue: Residue,
     col_stat: &ColumnConservationStats,
     ctx: ViolationSeverityContext,
 ) -> Option<ViolationSeverityTier> {
+    let conserved_functional_site =
+        ctx.is_functional_site && passes_functional_site_conservation_floor(col_stat);
     let impossible_site = match ctx.anchor_mode {
         ReferenceAnchorMode::AutoMatchedClade { impossible_site } => {
             return match defect {
@@ -969,7 +992,7 @@ fn classify_violation_severity(
                     .then_some(ViolationSeverityTier::UltraconservedError),
                 ConstructDefect::Substituted { actual, .. } => {
                     if impossible_site {
-                        Some(if ctx.is_functional_site {
+                        Some(if conserved_functional_site {
                             ViolationSeverityTier::UltraconservedError
                         } else {
                             ViolationSeverityTier::ConservativeWarning
@@ -991,14 +1014,14 @@ fn classify_violation_severity(
     let is_ultra = col_stat.is_ultraconserved();
     match defect {
         ConstructDefect::Deleted { .. } => {
-            if ctx.is_functional_site || is_ultra || ctx.in_multi_col_internal_deletion {
+            if conserved_functional_site || is_ultra || ctx.in_multi_col_internal_deletion {
                 Some(ViolationSeverityTier::UltraconservedError)
             } else {
                 Some(ViolationSeverityTier::ConservativeWarning)
             }
         }
         ConstructDefect::Substituted { actual, .. } => {
-            if ctx.is_functional_site {
+            if conserved_functional_site {
                 return Some(ViolationSeverityTier::UltraconservedError);
             }
             let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
@@ -1299,8 +1322,9 @@ fn collect_construct_violations_with_3d_core(
         if col_impossible && !spec.has_explicit_reference_parent {
             has_unanchored_impossible_site = true;
         }
+        let conserved_cofactor = in_cofactor && passes_functional_site_conservation_floor(col_stat);
         if !passes_smoothed_clade_conservation_gate(col_stat)
-            && !in_cofactor
+            && !conserved_cofactor
             && !col_impossible
             && !internal_del_mask[c]
         {
@@ -1381,6 +1405,9 @@ fn append_extra_cofactor_contact_violations(
         let Some(col_stat) = prof.columns.get(c) else {
             continue;
         };
+        if !passes_functional_site_conservation_floor(col_stat) {
+            continue;
+        }
         let col_impossible =
             is_anchored_impossible_site(c, col_stat, prof.neff, query_at_centroid_col, envelope);
         if col_impossible && !spec.has_explicit_reference_parent {
@@ -2112,6 +2139,199 @@ mod wave5_occupancy_tests {
         assert_eq!(
             project_model_atom_core_states_to_centroid_cols(&centroid, &centroid, &core_states),
             core_states
+        );
+    }
+
+    #[test]
+    fn wave1c_cofactor_contact_conservation_floor_and_monotonicity() {
+        let col5 = CentroidCol0::new(5).expect("col5");
+        let qpos5 = QueryCol0::new(5).expect("qpos5");
+        let sub_a = ConstructDefect::Substituted {
+            actual: Residue::A,
+            query_pos: qpos5,
+        };
+
+        // 1. Conserved catalytic/coordinating site (H=0.00 bits, occ=1.00, non_gap=100 >= 5):
+        //    passes floor and escalates to UltraconservedError under ExplicitParent & impossible Auto.
+        let mut counts_cat = [0u32; Residue::COUNT];
+        counts_cat[Residue::H.as_usize()] = 100;
+        let stat_cat = ColumnConservationStats::from_counts(col5, &counts_cat, 100, Residue::H);
+        assert!(passes_functional_site_conservation_floor(&stat_cat));
+        let cat_ctx = ViolationSeverityContext {
+            neff: 80.0,
+            anchor_mode: ReferenceAnchorMode::from_flags(true, true),
+            is_functional_site: true,
+            is_exact_vault_member: false,
+            in_multi_col_internal_deletion: false,
+        };
+        assert_eq!(
+            classify_violation_severity(sub_a, Residue::H, &stat_cat, cat_ctx),
+            Some(ViolationSeverityTier::UltraconservedError)
+        );
+        assert_explicit_not_weaker(sub_a, Residue::H, &stat_cat, cat_ctx);
+
+        // 2. Hypervariable pocket-rim cofactor contact (H ~ 2.62 bits > 1.20, occ=1.00, non_gap=100):
+        //    fails floor and MUST NOT escalate to UltraconservedError or pass cofactor bypass.
+        let mut counts_var = [0u32; Residue::COUNT];
+        for r in [
+            Residue::S,
+            Residue::K,
+            Residue::T,
+            Residue::N,
+            Residue::Q,
+            Residue::E,
+            Residue::D,
+        ] {
+            counts_var[r.as_usize()] = 14;
+        }
+        counts_var[Residue::S.as_usize()] = 16;
+        let stat_var = ColumnConservationStats::from_counts(col5, &counts_var, 100, Residue::S);
+        assert!(stat_var.shannon_entropy_bits > 2.5);
+        assert!(!passes_functional_site_conservation_floor(&stat_var));
+        let var_ctx = ViolationSeverityContext {
+            neff: 80.0,
+            anchor_mode: ReferenceAnchorMode::from_flags(true, false),
+            is_functional_site: true,
+            is_exact_vault_member: false,
+            in_multi_col_internal_deletion: false,
+        };
+        assert_ne!(
+            classify_violation_severity(
+                ConstructDefect::Substituted {
+                    actual: Residue::K,
+                    query_pos: qpos5,
+                },
+                Residue::S,
+                &stat_var,
+                var_ctx,
+            ),
+            Some(ViolationSeverityTier::UltraconservedError)
+        );
+
+        // 3. Low-occupancy cofactor contact (occ = 0.75 < 0.85) fails floor.
+        let mut counts_low_occ = [0u32; Residue::COUNT];
+        counts_low_occ[Residue::H.as_usize()] = 75;
+        let stat_low_occ =
+            ColumnConservationStats::from_counts(col5, &counts_low_occ, 100, Residue::H);
+        assert!(!passes_functional_site_conservation_floor(&stat_low_occ));
+
+        // 4. Small/shallow cluster (non_gap = 2 < 5, H = 0.00 bits, occ = 1.00): fails floor so
+        //    cofactor contacts cannot bypass CladeEvalOutcome::ShallowClade via sample collapse!
+        let mut counts_tiny = [0u32; Residue::COUNT];
+        counts_tiny[Residue::H.as_usize()] = 2;
+        let stat_tiny = ColumnConservationStats::from_counts(col5, &counts_tiny, 2, Residue::H);
+        assert!(!passes_functional_site_conservation_floor(&stat_tiny));
+        assert_ne!(
+            classify_violation_severity(
+                sub_a,
+                Residue::H,
+                &stat_tiny,
+                ViolationSeverityContext {
+                    neff: 1.4,
+                    anchor_mode: ReferenceAnchorMode::from_flags(true, false),
+                    is_functional_site: true,
+                    is_exact_vault_member: false,
+                    in_multi_col_internal_deletion: false,
+                },
+            ),
+            Some(ViolationSeverityTier::UltraconservedError)
+        );
+    }
+
+    fn build_16col_cofactor_profile(
+        centroid: &[Residue],
+        col5_counts: &[u32; Residue::COUNT],
+        bg_count: u32,
+        matched: u32,
+        neff: f32,
+    ) -> CladeConservationProfile {
+        let mut counts_a = [0u32; Residue::COUNT];
+        counts_a[Residue::A.as_usize()] = bg_count;
+        let columns: Vec<ColumnConservationStats> = (0..16u16)
+            .map(|c| {
+                let col0 = CentroidCol0::new(c).expect("col0");
+                if c == 5 {
+                    ColumnConservationStats::from_counts(col0, col5_counts, matched, Residue::S)
+                } else {
+                    ColumnConservationStats::from_counts(col0, &counts_a, matched, Residue::A)
+                }
+            })
+            .collect();
+        CladeConservationProfile {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            total_cluster_seqs: matched,
+            matched_seq_count: matched,
+            neff,
+            neff_per_sqrt_len: neff / 16.0_f32.sqrt(),
+            foldability_tier: crate::reader::FoldabilityTier::from_neff(neff),
+            centroid_residues: centroid.to_vec(),
+            columns,
+        }
+    }
+
+    #[test]
+    fn wave1c_hypervariable_and_small_clade_cofactor_contacts_emit_zero_violations_end_to_end() {
+        let mut centroid = vec![Residue::A; 16];
+        centroid[5] = Residue::S;
+        let mut query = centroid.clone();
+        query[5] = Residue::K;
+        let query_at_col: Vec<Option<(QueryCol0, Residue)>> = query
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| Some((QueryCol0::try_from_usize(i).expect("q"), r)))
+            .collect();
+        let envelope = AlignedDomainEnvelope::compute(&centroid, &query_at_col);
+        let col5 = CentroidCol0::new(5).expect("col5");
+
+        let mut counts_var = [0u32; Residue::COUNT];
+        for r in [
+            Residue::S,
+            Residue::K,
+            Residue::T,
+            Residue::N,
+            Residue::Q,
+            Residue::E,
+            Residue::D,
+        ] {
+            counts_var[r.as_usize()] = 14;
+        }
+        counts_var[Residue::S.as_usize()] = 16;
+        let prof_var = build_16col_cofactor_profile(&centroid, &counts_var, 100, 100, 80.0);
+        let (viols_var, _) = collect_construct_violations(
+            &query_at_col,
+            &envelope,
+            &ConstructViolationEvalSpec {
+                query: &query,
+                centroid: &centroid,
+                clade_profile: Some(&prof_var),
+                contact_positions: &[col5],
+                is_exact_vault_member: false,
+                has_explicit_reference_parent: true,
+            },
+        );
+        assert!(
+            viols_var.is_empty(),
+            "Hypervariable pocket-rim cofactor contact must emit 0 violations: {viols_var:?}"
+        );
+
+        let mut counts_tiny_s = [0u32; Residue::COUNT];
+        counts_tiny_s[Residue::S.as_usize()] = 2;
+        let prof_tiny = build_16col_cofactor_profile(&centroid, &counts_tiny_s, 2, 2, 1.4);
+        let (viols_tiny, _) = collect_construct_violations(
+            &query_at_col,
+            &envelope,
+            &ConstructViolationEvalSpec {
+                query: &query,
+                centroid: &centroid,
+                clade_profile: Some(&prof_tiny),
+                contact_positions: &[col5],
+                is_exact_vault_member: false,
+                has_explicit_reference_parent: true,
+            },
+        );
+        assert!(
+            viols_tiny.is_empty(),
+            "2-seq shallow cluster cofactor contact must emit 0 violations (never bypass ShallowClade): {viols_tiny:?}"
         );
     }
 }

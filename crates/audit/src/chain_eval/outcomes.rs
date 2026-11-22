@@ -29,13 +29,6 @@ pub(crate) enum FitnessEvalOutcome {
         aligned_pct_id: f32,
         centroid_acc: Option<String>,
     },
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 1 Lane 1C mature-cargo coverage gating variant"
-        )
-    )]
     AbstainedLowCoverage {
         aligned_cov_pct: f32,
         centroid_acc: Option<String>,

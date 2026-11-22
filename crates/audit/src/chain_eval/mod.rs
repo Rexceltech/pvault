@@ -1172,23 +1172,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let raw_contacts = pre_resolved_3d.map_or(&[][..], |p| {
             p.resolved_3d.cofactor_contact_positions.as_slice()
         });
+        let evo_in = domain_cover::CladeEpistasisEvalInput {
+            chain,
+            query,
+            pre_resolved_3d,
+            contact_positions: raw_contacts,
+            cleavage_opts,
+        };
         let (mut evo_3d, hoisted_tuple) =
             if domain_cover.len() > 1 && query.cluster_selector.is_none() {
-                self.resolve_multidomain_clade_and_epistasis(
-                    chain,
-                    domain_cover,
-                    query,
-                    pre_resolved_3d,
-                    raw_contacts,
-                )
+                self.resolve_multidomain_clade_and_epistasis(&evo_in, domain_cover)
             } else {
-                self.resolve_chain_clade_and_epistasis(
-                    chain,
-                    target_cid,
-                    query,
-                    pre_resolved_3d,
-                    raw_contacts,
-                )
+                self.resolve_chain_clade_and_epistasis(&evo_in, target_cid)
             };
         let chain_slice = chain.as_polypeptide_slice();
         let super::crop_3d::FourLayerCropOutcome {
@@ -1442,22 +1437,96 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             _ => None,
         };
-        // INV-DMS-FRAME-PARITY-1: `scan_windowed_dms` operates in the submitted expressed-construct
-        // coordinate frame (`1..=L_exp`), projecting cargo columns via `FrameProjection` while
-        // safely skipping unaligned fusion-tag overhangs.
+        // INV-DMS-FRAME-PARITY-1 & INV-W1C-6: `scan_windowed_dms` operates in the submitted
+        // expressed-construct coordinate frame (`1..=L_exp`), projecting cargo columns via
+        // `FrameProjection` while safely skipping unaligned fusion-tag overhangs and emitting
+        // explicit diagnostics when 0 columns align or 0 active epistatic pairs exist in span.
+        let mut skipped_diagnostics = Vec::new();
         let dms_window = match query.dms_span {
-            Some(span) => Some(h_table.scan_windowed_dms(
-                residues.dms_base,
-                span.start_1based(),
-                span.end_1based(),
-                dms_top_k,
-            )?),
+            Some(span) => {
+                let dms = h_table.scan_windowed_dms(
+                    residues.dms_base,
+                    span.start_1based(),
+                    span.end_1based(),
+                    dms_top_k,
+                )?;
+                append_dms_window_abstention_diagnostics(
+                    primary_chain,
+                    span,
+                    query.include_epistasis,
+                    &dms,
+                    &mut skipped_diagnostics,
+                );
+                Some(dms)
+            }
             None => None,
         };
         Ok(BatchAndDmsEvalOutcome {
             batch_leaderboard,
             dms_window,
-            skipped_diagnostics: Vec::new(),
+            skipped_diagnostics,
         })
+    }
+}
+
+fn append_dms_window_abstention_diagnostics(
+    primary_chain: Option<&ChainViabilityDto>,
+    span: ConstructSpan1,
+    include_epistasis: bool,
+    dms: &WindowedDmsReport,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
+    if dms.window_cols == 0 {
+        let msg = format!(
+            "Windowed in-silico DMS ({}..={}) mapped 0 aligned centroid columns (requested span lies inside an unaligned terminal tag, signal peptide, or insertion); 0 single/double mutants evaluated.",
+            span.start_1based(),
+            span.end_1based()
+        );
+        let diag = match primary_chain {
+            Some(ch) => ConstructDiagnosticItemDto::for_chain(
+                ch,
+                ConstructDiagnosticSeverity::Skipped,
+                cat,
+                Some(span),
+                "DMS_WINDOW_UNALIGNED",
+                msg,
+            ),
+            None => ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Skipped,
+                cat,
+                "DMS_WINDOW_UNALIGNED",
+                msg,
+            ),
+        }
+        .with_remediation(
+            "Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).",
+        );
+        out.push(diag);
+    } else if include_epistasis && dms.evaluated_double_mutants == 0 {
+        let msg = format!(
+            "Windowed in-silico DMS ({}..={}) evaluated {} single mutant(s) across {} aligned column(s), but 0 active epistatic double-mutant pairs fell inside the window (no positively coupled / 3D-contact-gated column pairs in span).",
+            span.start_1based(),
+            span.end_1based(),
+            dms.evaluated_single_mutants,
+            dms.window_cols
+        );
+        let diag = match primary_chain {
+            Some(ch) => ConstructDiagnosticItemDto::for_chain(
+                ch,
+                ConstructDiagnosticSeverity::Info,
+                cat,
+                Some(span),
+                "DMS_EPISTASIS_NO_ACTIVE_PAIRS",
+                msg,
+            ),
+            None => ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Info,
+                cat,
+                "DMS_EPISTASIS_NO_ACTIVE_PAIRS",
+                msg,
+            ),
+        };
+        out.push(diag);
     }
 }

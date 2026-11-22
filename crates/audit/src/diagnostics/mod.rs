@@ -8,7 +8,9 @@ mod one_d_and_topology;
 mod surface_and_evolution;
 
 pub(crate) use surface_and_evolution::OrthologComplexContext;
-pub(super) use surface_and_evolution::append_novelty_diagnostics;
+pub(super) use surface_and_evolution::{
+    append_novelty_diagnostics, collapse_uniform_opt_out_skipped_diagnostics,
+};
 
 use super::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, LinkerEvalOutcome,

@@ -43,7 +43,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         ConstructDiagnosticCategory::SurfaceAndDisulfide,
         None,
         "SURFACE_3D_SKIPPED",
-        "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa) resolved for this chain; 3D cysteine redox and disulfide geometry checks skipped.".to_owned(),
+        "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa, or >= 90% coverage / >= 80% identity / >= 15 aa for experimental PDB templates) resolved for this chain; 3D cysteine redox and disulfide geometry checks skipped.".to_owned(),
     ));
     if chain.cys_count >= 8 && intent == ConstructCompartmentIntent::Cytosolic {
         let (message, remediation) = if chain.cofactors.is_empty() {
@@ -742,7 +742,7 @@ fn append_fitness_outcome_diagnostic(
                 None,
                 "EPISTASIS_FITNESS_SKIPPED",
                 format!(
-                    "Mutational ΔE fitness scoring abstained: aligned coverage to {centroid_label} is {aligned_cov_pct:.1}% (insufficient mature-cargo coverage for whole-construct ΔE scoring)."
+                    "Mutational ΔE fitness scoring abstained: aligned mature-cargo coverage to {centroid_label} is {aligned_cov_pct:.1}% (< 75.0% mature-cargo coverage threshold; partial-domain or chimera alignments are not scored as whole-construct ΔE)."
                 ),
             ));
         }
@@ -996,5 +996,100 @@ pub(crate) fn append_novelty_diagnostics(
             ));
         }
         ConstructNoveltyStatus::None => {}
+    }
+}
+
+/// On multi-chain reports (`>= 2` non-duplicate chains), collapses identical report-level opt-out
+/// `Skipped` diagnostics shared by ALL non-duplicate chains into one concise complex-scoped
+/// (`chain_id: None`) `Skipped` diagnostic (`INV-W1C-7`).
+///
+/// Strictly gated by report-level opt-out flags so chain-specific abstentions (e.g.,
+/// `PROSS_RESCUE_SKIPPED` when `include_rescue == true` due to `NoLinked3d` vs. `ShallowClade`,
+/// or `CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED` under `Cytosolic` due to `< 20 aa`) are never
+/// collapsed.
+pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
+    chains: &[ChainViabilityDto],
+    intent: ConstructCompartmentIntent,
+    include_rescue: bool,
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let non_dup_ids: Vec<u32> = chains
+        .iter()
+        .filter(|c| c.identical_to_chain_id.is_none())
+        .map(|c| c.chain_id)
+        .collect();
+    if non_dup_ids.len() < 2 {
+        return;
+    }
+    let n = non_dup_ids.len();
+    let candidates: [(&str, bool, ConstructDiagnosticCategory, String); 4] = [
+        (
+            "PROSS_RESCUE_SKIPPED",
+            !include_rescue,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            format!(
+                "All {n} unique chains: mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
+            ),
+        ),
+        (
+            "SECRETED_NGLYC_SKIPPED",
+            intent == ConstructCompartmentIntent::Cytosolic,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            format!(
+                "All {n} unique chains: expression intent is '{}' (not Secreted/Membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped.",
+                intent.as_str()
+            ),
+        ),
+        (
+            "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED",
+            matches!(
+                intent,
+                ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+            ),
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            format!(
+                "All {n} unique chains: expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol solubility prediction skipped.",
+                intent.as_str()
+            ),
+        ),
+        (
+            "N_DEGRON_SKIPPED",
+            intent == ConstructCompartmentIntent::Secreted,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            format!(
+                "All {n} unique chains: cytosolic Arg/N-end rule (ClpS/UBR) check skipped under Secreted intent."
+            ),
+        ),
+    ];
+
+    for (code, enabled, category, message) in candidates {
+        if !enabled {
+            continue;
+        }
+        let all_chains_present = non_dup_ids.iter().all(|&cid| {
+            diagnostics.iter().any(|d| {
+                d.chain_id == Some(cid)
+                    && d.severity == ConstructDiagnosticSeverity::Skipped
+                    && d.code == code
+                    && d.span.is_none()
+                    && d.action_kind.is_none()
+            })
+        });
+        if !all_chains_present {
+            continue;
+        }
+        diagnostics.retain(|d| {
+            !(d.severity == ConstructDiagnosticSeverity::Skipped
+                && d.code == code
+                && d.span.is_none()
+                && d.action_kind.is_none()
+                && d.chain_id.is_some_and(|cid| non_dup_ids.contains(&cid)))
+        });
+        diagnostics.push(ConstructDiagnosticItemDto::for_complex(
+            ConstructDiagnosticSeverity::Skipped,
+            category,
+            code,
+            message,
+        ));
     }
 }

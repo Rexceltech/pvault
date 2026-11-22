@@ -4,11 +4,25 @@
 use super::dto::ChainSurfaceAuditDto;
 use pvault_core::types::{
     CentroidCol, CentroidCol0, Construct, ConstructPos0, FrameProjection, ModelAtom, ModelAtomIdx0,
-    Residue,
+    Residue, StructureSource,
 };
 use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_query::service::ResidueEvolutionaryPrior;
 use pvault_query::service::discovery::PrecomputedCluster3d;
+
+/// Minimum mapped construct residues (`30 aa`) required for general/modeled 3D surface auditing
+/// (`INV-AUDIT-HEADER-3D-HOMOLOGY-1`).
+pub(crate) const MIN_SURFACE_3D_MAPPED_RESIDUES: usize = 30;
+/// Lowered mapped-residue floor (`15 aa`) strictly for high-identity (`>= 80%`), high-coverage
+/// (`>= 90%`) experimental PDB structures (e.g., 21-aa mature Insulin A-chain on PDB `1BEN`,
+/// `INV-W1C-5`).
+pub(crate) const MIN_EXPERIMENTAL_HIGH_ID_SURFACE_3D_MAPPED_RESIDUES: usize = 15;
+/// Minimum projected 1D identity (`>= 80%`) for short (`15..30 aa`) experimental PDB 3D surface
+/// projection (`INV-W1C-5`).
+pub(crate) const MIN_EXPERIMENTAL_SHORT_SURFACE_3D_IDENTITY_PCT: usize = 80;
+/// Minimum projected query coverage (`>= 90%`) for short (`15..30 aa`) experimental PDB 3D surface
+/// projection (`INV-W1C-5`).
+pub(crate) const MIN_EXPERIMENTAL_SHORT_SURFACE_3D_COVERAGE_PCT: usize = 90;
 
 /// Single-pass construct-frame alignment identity and coverage statistics projected from a 3D
 /// template onto a query construct (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-3D-DUAL-TRACK-DISORDER-2`).
@@ -258,6 +272,43 @@ impl AtomConstructProjection {
             aligned_pairs,
             exact_matches,
         }
+    }
+
+    /// Returns `true` iff this projection satisfies the dual 3D surface coverage floor
+    /// (`INV-AUDIT-HEADER-3D-HOMOLOGY-1`, `INV-W1C-5`):
+    /// - General / modeled templates: `>= 30` mapped residues AND `>= 50%` construct coverage.
+    /// - Experimental PDB templates (`StructureSource::is_experimental()`): also admits short
+    ///   chains with `>= 15` mapped residues, `>= 80%` projected 1D identity, AND `>= 90%` query
+    ///   coverage using exact integer cross-multiplication.
+    #[must_use]
+    pub(crate) fn has_sufficient_surface_3d_coverage(
+        &self,
+        p3d_ctx: &PrecomputedCluster3d,
+        construct_residues: &[Residue],
+    ) -> bool {
+        let construct_len = construct_residues.len();
+        if construct_len == 0 {
+            return false;
+        }
+        let cov = self.projected_identity_and_coverage(
+            p3d_ctx.active_3d_residues(),
+            construct_residues,
+            0,
+        );
+        let mapped = cov.aligned_pairs;
+        if mapped >= MIN_SURFACE_3D_MAPPED_RESIDUES && mapped.saturating_mul(2) >= construct_len {
+            return true;
+        }
+        let is_experimental = p3d_ctx
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental);
+        is_experimental
+            && mapped >= MIN_EXPERIMENTAL_HIGH_ID_SURFACE_3D_MAPPED_RESIDUES
+            && cov.exact_matches.saturating_mul(100)
+                >= mapped.saturating_mul(MIN_EXPERIMENTAL_SHORT_SURFACE_3D_IDENTITY_PCT)
+            && mapped.saturating_mul(100)
+                >= construct_len.saturating_mul(MIN_EXPERIMENTAL_SHORT_SURFACE_3D_COVERAGE_PCT)
     }
 
     pub(crate) fn project_surface_summary(

@@ -54,7 +54,8 @@ use chain_eval::{
     ComplexStoichiometryKind, SingleChainAuditInput, build_nucleotide_short_circuit_chain_dto,
 };
 use diagnostics::{
-    ChainTwoSliceDiagnostics, append_novelty_diagnostics, dedup_post_crop_against_raw,
+    ChainTwoSliceDiagnostics, append_novelty_diagnostics,
+    collapse_uniform_opt_out_skipped_diagnostics, dedup_post_crop_against_raw,
     select_canonical_post_crop_anchor,
 };
 use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort};
@@ -1625,6 +1626,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             chains.first(),
         )?;
         diagnostics.extend(batch_dms.skipped_diagnostics);
+
+        collapse_uniform_opt_out_skipped_diagnostics(
+            &chains,
+            input.query.intent,
+            input.query.include_rescue,
+            &mut diagnostics,
+        );
 
         let mut report = ConstructAuditReportDto {
             vault: input.query.vault_name.map(str::to_owned),

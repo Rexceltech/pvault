@@ -526,6 +526,8 @@ pub(super) struct McpAuditReportWire {
     pub(super) diagnostics: Vec<ConstructDiagnosticItemDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) post_crop_diagnostics: Vec<ConstructDiagnosticItemDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) skipped_codes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) diagnostics_truncated_count: Option<u16>,
     pub(super) chains: Vec<McpChainViabilityWire>,
@@ -558,6 +560,7 @@ impl From<ConstructAuditReportDto> for McpAuditReportWire {
                 .collect(),
             diagnostics: r.diagnostics,
             post_crop_diagnostics: r.post_crop_diagnostics,
+            skipped_codes: Vec::new(),
             diagnostics_truncated_count: None,
             chains: r
                 .chains
@@ -800,6 +803,43 @@ fn trim_chain_info_round_robin(
     update_diagnostics_truncated_count(report, stage0_orig_diag_count);
 }
 
+/// Critical scientific abstention `Skipped` diagnostic codes that MUST remain full rows in
+/// `diagnostics` during Stage 1 and Stage 2a-i compaction (`INV-W1C-8`, `INV-SCI-EXTERNAL-ORACLE-1`).
+#[inline]
+fn is_critical_skipped_code(code: &str) -> bool {
+    matches!(
+        code,
+        "SURFACE_3D_SKIPPED"
+            | "CLADE_CONSERVATION_SKIPPED"
+            | "EPISTASIS_FITNESS_SKIPPED"
+            | "SHORT_PEPTIDE_HOMOLOGY_SKIPPED"
+            | "BATCH_RANKING_SKIPPED"
+            | "DMS_SKIPPED"
+            | "DMS_WINDOW_UNALIGNED"
+    )
+}
+
+fn push_unique_skipped_code(skipped_codes: &mut Vec<String>, code: &str) {
+    if !skipped_codes.iter().any(|existing| existing == code) {
+        skipped_codes.push(code.to_owned());
+    }
+}
+
+fn compact_diagnostics_recording_skipped(
+    report: &mut McpAuditReportWire,
+    mut keep_pred: impl FnMut(&ConstructDiagnosticItemDto) -> bool,
+) {
+    let mut kept = Vec::with_capacity(report.diagnostics.len());
+    for d in std::mem::take(&mut report.diagnostics) {
+        if keep_pred(&d) {
+            kept.push(d);
+        } else if d.severity == ConstructDiagnosticSeverity::Skipped {
+            push_unique_skipped_code(&mut report.skipped_codes, &d.code);
+        }
+    }
+    report.diagnostics = kept;
+}
+
 fn compact_evaluate_construct_with_limit(
     resp: &mut McpEvaluateConstructResponse,
     req_id: &Value,
@@ -812,7 +852,12 @@ fn compact_evaluate_construct_with_limit(
     }
 
     resp.preview_truncated = true;
-    apply_stage1a_shed_post_crop_curves_and_pass(resp, stage0_orig_diag_count);
+    apply_stage1a_compact_non_critical_skipped(resp, stage0_orig_diag_count);
+    if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
+        return Ok(val);
+    }
+
+    apply_stage1a_shed_pass_diagnostics(resp, stage0_orig_diag_count);
     if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
         return Ok(val);
     }
@@ -884,18 +929,19 @@ fn apply_stage0_wire_hygiene(resp: &mut McpEvaluateConstructResponse) {
     }
 }
 
-/// Stage 1a (`INV-W1C-4`): shed `post_crop_diagnostics` first, strip 17-point titration arrays,
-/// drop empty `epistasis` shells, and drop `Pass`-only rows while keeping all `Skipped`, `Info`,
-/// `Warning`, and `Error` diagnostics intact.
-fn apply_stage1a_shed_post_crop_curves_and_pass(
+/// Stage 1a-i (`INV-W1C-8`): compact non-critical `Skipped` rows into typed `skipped_codes`,
+/// shed `post_crop_diagnostics`, strip 17-point titration curves, and drop empty `epistasis`
+/// shells BEFORE dropping `Pass` rows or stripping `cleavage_profile`, `boundary_cap_audit`,
+/// and `subunit_mappings` — always preserving critical scientific abstentions in `diagnostics`.
+fn apply_stage1a_compact_non_critical_skipped(
     resp: &mut McpEvaluateConstructResponse,
     stage0_orig_diag_count: usize,
 ) {
     let report = &mut resp.report;
     report.post_crop_diagnostics.clear();
-    report
-        .diagnostics
-        .retain(|d| d.severity != ConstructDiagnosticSeverity::Pass);
+    compact_diagnostics_recording_skipped(report, |d| {
+        d.severity != ConstructDiagnosticSeverity::Skipped || is_critical_skipped_code(&d.code)
+    });
     update_diagnostics_truncated_count(report, stage0_orig_diag_count);
     for ch in &mut report.chains {
         if let Some(ref mut buf) = ch.buffer_audit {
@@ -910,6 +956,19 @@ fn apply_stage1a_shed_post_crop_curves_and_pass(
             ch.epistasis = None;
         }
     }
+}
+
+/// Stage 1a-ii (`INV-W1C-8`): drop `Pass`-only rows while keeping critical `Skipped`, `Info`,
+/// `Warning`, `Error`, `cleavage_profile`, `boundary_cap_audit`, and `subunit_mappings` intact.
+fn apply_stage1a_shed_pass_diagnostics(
+    resp: &mut McpEvaluateConstructResponse,
+    stage0_orig_diag_count: usize,
+) {
+    let report = &mut resp.report;
+    report
+        .diagnostics
+        .retain(|d| d.severity != ConstructDiagnosticSeverity::Pass);
+    update_diagnostics_truncated_count(report, stage0_orig_diag_count);
 }
 
 /// Stage 1b (`INV-W1C-4`): compact `shared_pdb_assemblies` (clearing `subunit_mappings` first),
@@ -1052,7 +1111,7 @@ fn apply_stage2a_trim_skipped_and_info(
     }
     resp.truncate_dms_entries(3, 2);
     let report = &mut resp.report;
-    report.diagnostics.retain(|d| {
+    compact_diagnostics_recording_skipped(report, |d| {
         d.chain_id.is_none()
             || matches!(
                 d.severity,
@@ -1060,10 +1119,7 @@ fn apply_stage2a_trim_skipped_and_info(
                     | ConstructDiagnosticSeverity::Warning
                     | ConstructDiagnosticSeverity::Info
             )
-            || d.code == "CLADE_CONSERVATION_SKIPPED"
-            || d.code == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED"
-            || d.code == "BATCH_RANKING_SKIPPED"
-            || d.code == "DMS_SKIPPED"
+            || is_critical_skipped_code(&d.code)
     });
     trim_chain_info_round_robin(report, 4, stage0_orig_diag_count);
     update_diagnostics_truncated_count(report, stage0_orig_diag_count);
@@ -1093,7 +1149,7 @@ fn apply_stage2a_ii_drop_chain_info_and_skipped(
     stage0_orig_diag_count: usize,
 ) {
     let report = &mut resp.report;
-    report.diagnostics.retain(|d| {
+    compact_diagnostics_recording_skipped(report, |d| {
         d.chain_id.is_none()
             || matches!(
                 d.severity,
@@ -1258,7 +1314,7 @@ fn apply_stage4_last_resort_compaction(
         return Ok(val);
     }
 
-    resp.report.diagnostics.retain(|d| {
+    compact_diagnostics_recording_skipped(&mut resp.report, |d| {
         matches!(
             d.severity,
             ConstructDiagnosticSeverity::Error | ConstructDiagnosticSeverity::Warning
@@ -1287,6 +1343,10 @@ fn apply_stage4_last_resort_compaction(
 
     resp.report.diagnostics.clear();
     update_diagnostics_truncated_count(&mut resp.report, stage0_orig_diag_count);
+    if let Some(val) = try_fit_normalized_construct_value(resp, req_id, limit)? {
+        return Ok(val);
+    }
+    resp.report.skipped_codes.clear();
     to_normalized_construct_value(resp)
 }
 
@@ -1416,7 +1476,8 @@ mod tests {
         assert!(stage0_val["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
 
         let orig_cnt = resp.report.diagnostics.len();
-        apply_stage1a_shed_post_crop_curves_and_pass(&mut resp, orig_cnt);
+        apply_stage1a_compact_non_critical_skipped(&mut resp, orig_cnt);
+        apply_stage1a_shed_pass_diagnostics(&mut resp, orig_cnt);
         apply_stage1b_compact_assemblies_and_secondary(&mut resp, orig_cnt);
         let stage1_val = serde_json::to_value(&resp).unwrap();
         assert!(
@@ -1627,7 +1688,8 @@ mod tests {
         };
         let mut resp =
             McpEvaluateConstructResponse::from_report("test".to_owned(), Some(0), report.clone());
-        apply_stage1a_shed_post_crop_curves_and_pass(&mut resp, orig_total);
+        apply_stage1a_compact_non_critical_skipped(&mut resp, orig_total);
+        apply_stage1a_shed_pass_diagnostics(&mut resp, orig_total);
         apply_stage1b_compact_assemblies_and_secondary(&mut resp, orig_total);
         assert_conserved(&resp.report);
         apply_stage2a_trim_skipped_and_info(&mut resp, orig_total);
@@ -1875,7 +1937,8 @@ mod tests {
         );
 
         let orig_cnt = resp.report.diagnostics.len();
-        apply_stage1a_shed_post_crop_curves_and_pass(&mut resp, orig_cnt);
+        apply_stage1a_compact_non_critical_skipped(&mut resp, orig_cnt);
+        apply_stage1a_shed_pass_diagnostics(&mut resp, orig_cnt);
         apply_stage1b_compact_assemblies_and_secondary(&mut resp, orig_cnt);
         let stage1_val = serde_json::to_value(&resp).unwrap();
         assert!(
@@ -2174,7 +2237,8 @@ mod tests {
         }
         let mut resp = McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, rep);
         let orig_cnt = resp.report.diagnostics.len();
-        apply_stage1a_shed_post_crop_curves_and_pass(&mut resp, orig_cnt);
+        apply_stage1a_compact_non_critical_skipped(&mut resp, orig_cnt);
+        apply_stage1a_shed_pass_diagnostics(&mut resp, orig_cnt);
         apply_stage1b_compact_assemblies_and_secondary(&mut resp, orig_cnt);
         let stage1_val = serde_json::to_value(&resp).expect("stage 1 json");
         assert_eq!(
@@ -2479,8 +2543,7 @@ mod tests {
         assert_eq!(asms[0]["max_cov_query"].as_u64(), Some(91));
     }
 
-    #[test]
-    fn wave1c_stage0_count_parity_zero_construct_state_and_stage1a_skipped_retention() {
+    fn make_wave1c_skipped_parity_report() -> ConstructAuditReportDto {
         use ConstructDiagnosticSeverity as Sev;
         use pvault_core::biophysics::ConstructDiagnosticCategory as Cat;
 
@@ -2507,8 +2570,38 @@ mod tests {
             mk_compaction_diag(
                 Some(1),
                 Sev::Skipped,
+                Cat::SurfaceAndDisulfide,
+                "SURFACE_3D_SKIPPED",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Skipped,
                 Cat::EvolutionaryEpistasis,
                 "CLADE_CONSERVATION_SKIPPED",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Skipped,
+                Cat::EvolutionaryEpistasis,
+                "EPISTASIS_FITNESS_SKIPPED",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Skipped,
+                Cat::EvolutionaryEpistasis,
+                "SHORT_PEPTIDE_HOMOLOGY_SKIPPED",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Skipped,
+                Cat::EvolutionaryEpistasis,
+                "PROSS_RESCUE_SKIPPED",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Skipped,
+                Cat::BufferAndIsoelectric,
+                "SECRETED_NGLYC_SKIPPED",
             ),
             mk_compaction_diag(
                 Some(1),
@@ -2526,10 +2619,16 @@ mod tests {
         report.error_count = 1;
         report.warning_count = 1;
         report.info_count = 1;
-        report.skipped_count = 1;
+        report.skipped_count = 6;
         report.pass_count = 1;
+        report
+    }
 
-        // Stage 0 preserves post_crop_diagnostics separately while keeping 1:1 count parity on diagnostics
+    #[test]
+    fn wave1c_stage0_count_parity_zero_construct_state_and_stage1a_skipped_retention() {
+        use ConstructDiagnosticSeverity as Sev;
+
+        let report = make_wave1c_skipped_parity_report();
         let mut resp0 =
             McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, report.clone());
         let val0 = compact_evaluate_construct_for_id(&mut resp0, &json!(501)).expect("stage 0");
@@ -2537,31 +2636,193 @@ mod tests {
         let post0 = val0["post_crop_diagnostics"]
             .as_array()
             .expect("post_crop_diagnostics");
-        assert_eq!(diags0.len(), 5);
+        assert_eq!(diags0.len(), 10);
         assert_eq!(post0.len(), 1);
+        assert!(val0.get("skipped_codes").is_none());
         assert_eq!(val0["warning_count"].as_u64(), Some(1));
         assert!(diags0.iter().all(|d| d.get("construct_state").is_none()));
         assert!(post0.iter().all(|d| d.get("construct_state").is_none()));
 
-        // Stage 1a sheds post_crop_diagnostics and Pass, while keeping Skipped abstention intact!
         let mut resp1 = McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, report);
         let orig_cnt = resp1.report.diagnostics.len();
-        apply_stage1a_shed_post_crop_curves_and_pass(&mut resp1, orig_cnt);
+        apply_stage1a_compact_non_critical_skipped(&mut resp1, orig_cnt);
         assert!(resp1.report.post_crop_diagnostics.is_empty());
+        assert_eq!(
+            resp1.report.skipped_codes,
+            vec![
+                "PROSS_RESCUE_SKIPPED".to_owned(),
+                "SECRETED_NGLYC_SKIPPED".to_owned()
+            ]
+        );
+        for critical in [
+            "SURFACE_3D_SKIPPED",
+            "CLADE_CONSERVATION_SKIPPED",
+            "EPISTASIS_FITNESS_SKIPPED",
+            "SHORT_PEPTIDE_HOMOLOGY_SKIPPED",
+        ] {
+            assert!(
+                resp1.report.diagnostics.iter().any(|d| d.code == critical),
+                "Stage 1a-i must retain critical Skipped abstention {critical}"
+            );
+        }
         assert!(
             resp1
                 .report
                 .diagnostics
                 .iter()
-                .any(|d| d.code == "CLADE_CONSERVATION_SKIPPED"),
-            "Stage 1a must retain Skipped scientific abstention diagnostics"
+                .any(|d| d.severity == Sev::Pass)
         );
+        assert!(resp1.report.chains[0].cleavage_profile.is_some());
+        assert!(resp1.report.chains[0].boundary_cap_audit.is_some());
+        assert_eq!(
+            resp1.report.diagnostics.len()
+                + usize::from(resp1.report.diagnostics_truncated_count.unwrap_or(0)),
+            orig_cnt
+        );
+
+        apply_stage1a_shed_pass_diagnostics(&mut resp1, orig_cnt);
         assert!(
             !resp1
                 .report
                 .diagnostics
                 .iter()
                 .any(|d| d.severity == Sev::Pass)
+        );
+        assert!(
+            resp1
+                .report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "CLADE_CONSERVATION_SKIPPED")
+        );
+        assert_eq!(
+            resp1.report.diagnostics.len()
+                + usize::from(resp1.report.diagnostics_truncated_count.unwrap_or(0)),
+            orig_cnt
+        );
+    }
+
+    fn make_wave1c_two_chain_complex_report() -> ConstructAuditReportDto {
+        use ConstructDiagnosticSeverity as Sev;
+        use pvault_core::biophysics::ConstructDiagnosticCategory as Cat;
+
+        let mut report = make_stage2_test_report();
+        let mut c2 = report.chains[0].clone();
+        c2.chain_id = 2;
+        c2.header = "INS_B".to_owned();
+        report.chains[0].header = "INS_A".to_owned();
+        report.chains.push(c2);
+        report.shared_pdb_assemblies = vec![SharedPdbAssemblyDto {
+            pdb_id: "1BEN".to_owned(),
+            subunit_mappings: vec![
+                PdbSubunitMappingDto {
+                    query_chain_id: 1,
+                    pdb_chain: "A".to_owned(),
+                    template_accession: "1BEN_A".to_owned(),
+                    pct_id_1d: 100,
+                    cov_query: 100,
+                    tm_score: 0.92,
+                },
+                PdbSubunitMappingDto {
+                    query_chain_id: 2,
+                    pdb_chain: "B".to_owned(),
+                    template_accession: "1BEN_B".to_owned(),
+                    pct_id_1d: 100,
+                    cov_query: 100,
+                    tm_score: 0.94,
+                },
+            ],
+            max_pct_id_1d: 100,
+            max_cov_query: 100,
+            max_tm_score: 0.94,
+        }];
+        report.diagnostics = vec![
+            mk_compaction_diag(
+                Some(1),
+                Sev::Pass,
+                Cat::SurfaceAndDisulfide,
+                "SURFACE_3D_AND_CYS_PASS",
+            ),
+            mk_compaction_diag(
+                Some(1),
+                Sev::Skipped,
+                Cat::SurfaceAndDisulfide,
+                "SURFACE_3D_SKIPPED",
+            ),
+        ];
+        for cid in [1u32, 2u32] {
+            for code in [
+                "PROSS_RESCUE_SKIPPED",
+                "SECRETED_NGLYC_SKIPPED",
+                "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED",
+                "N_DEGRON_SKIPPED",
+                "INTER_DOMAIN_LINKER_SKIPPED",
+                "SERP_RESCUE_SKIPPED",
+            ] {
+                let mut d =
+                    mk_compaction_diag(Some(cid), Sev::Skipped, Cat::EvolutionaryEpistasis, code);
+                d.message = format!(
+                    "Verbose non-critical boilerplate opt-out diagnostic {code} for chain {cid} with extensive explanatory prose."
+                );
+                report.diagnostics.push(d);
+            }
+        }
+        report
+    }
+
+    #[test]
+    fn wave1c_two_chain_complex_stage1a_i_compacts_skipped_codes_preserving_pass_and_substructs() {
+        let report = make_wave1c_two_chain_complex_report();
+        let orig_cnt = report.diagnostics.len();
+        let mut resp =
+            McpEvaluateConstructResponse::from_report("sprot2503".to_owned(), None, report);
+        let stage0_len = serde_json::to_string(
+            &ToolEnvelopeMode::TextContentOnly
+                .wrap_tool_payload(
+                    json!(77),
+                    &to_normalized_construct_value(&resp).expect("stage0 val"),
+                )
+                .expect("wrap"),
+        )
+        .expect("ser")
+        .len();
+        let budget = stage0_len.saturating_sub(400);
+        let val =
+            compact_evaluate_construct_with_limit(&mut resp, &json!(77), budget).expect("compact");
+        let codes: Vec<&str> = val["skipped_codes"]
+            .as_array()
+            .expect("skipped_codes array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(codes.contains(&"PROSS_RESCUE_SKIPPED"));
+        assert!(codes.contains(&"SECRETED_NGLYC_SKIPPED"));
+        assert!(!codes.contains(&"SURFACE_3D_SKIPPED"));
+        let diags = val["diagnostics"].as_array().expect("diagnostics");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d["code"].as_str() == Some("SURFACE_3D_SKIPPED"))
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d["code"].as_str() == Some("SURFACE_3D_AND_CYS_PASS"))
+        );
+        assert!(val["chains"][0].get("cleavage_profile").is_some());
+        assert!(val["chains"][0].get("boundary_cap_audit").is_some());
+        assert_eq!(
+            val["shared_pdb_assemblies"][0]["subunit_mappings"]
+                .as_array()
+                .map(Vec::len),
+            Some(2),
+            "subunit_mappings must survive Stage 1a-i compaction"
+        );
+        assert_eq!(
+            diags.len()
+                + usize::try_from(val["diagnostics_truncated_count"].as_u64().unwrap_or(0))
+                    .unwrap_or(0),
+            orig_cnt
         );
     }
 }

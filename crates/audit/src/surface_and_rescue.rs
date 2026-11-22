@@ -178,24 +178,6 @@ pub(crate) struct Chain3dSurfaceAndContacts {
 
 /// Maximum cross-knuckle $d^2(\mathbf{C}_\beta, \mathbf{C}_\beta)$ (`11.50^2 = 132.25 Å^2`) for Stage-2
 /// 3D corroboration of apo-relaxed multi-knuckle `{Cys, His}` metal clusters (`INV-WAVE4-APO-METAL-CYS-MASK-2`).
-/// Minimum mapped construct residues (`30 aa`) and `>= 50%` coverage required for 3D surface audit
-/// (`INV-AUDIT-HEADER-3D-HOMOLOGY-1`).
-const MIN_SURFACE_3D_MAPPED_RESIDUES: usize = 30;
-
-fn has_sufficient_surface_3d_coverage(
-    proj: &AtomConstructProjection,
-    construct_len: usize,
-) -> bool {
-    let mapped_residues = proj
-        .construct_to_atom
-        .iter()
-        .filter(|opt| opt.is_some())
-        .count();
-    construct_len > 0
-        && mapped_residues >= MIN_SURFACE_3D_MAPPED_RESIDUES
-        && mapped_residues.saturating_mul(2) >= construct_len
-}
-
 const APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ: f32 = 11.50 * 11.50;
 /// Maximum pairwise $d^2(\mathbf{C}_\beta, \mathbf{C}_\beta)$ (`22.0^2 = 484.0 Å^2`) across a 4-ligand
 /// mononuclear/cubane tetrad or cross-braced RING finger (`ring_finger_c3hc4`), rejecting unfolded linear rods.
@@ -1725,7 +1707,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .projection
             .clone()
             .unwrap_or_else(|| AtomConstructProjection::build(p3d_ctx, construct_residues));
-        if !has_sufficient_surface_3d_coverage(&proj, construct_residues.len()) {
+        if !proj.has_sufficient_surface_3d_coverage(p3d_ctx, construct_residues) {
             return Chain3dSurfaceAndContacts::default();
         }
         let (construct_topo_mask, construct_dipole_mask) = active_crop
