@@ -13,7 +13,6 @@ pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
 };
 pub(crate) use resolve::filter_biological_cofactors;
-pub(super) use resolve::slice_chain_gap_runs;
 pub use resolve::{
     AfdbDisorderRankKey, StructuralAccuracyTier, TemplateCoverageTier, TemplateIdentityTier,
     TemplateRankKey, order_service_refs_for_accession, order_services_for_accession,
