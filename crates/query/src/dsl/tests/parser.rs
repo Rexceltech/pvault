@@ -1653,3 +1653,92 @@ fn test_family_in_mixed_list_and_scientific_literal_lookahead() {
     assert!(FilterExpr::parse("family IN ()").is_err());
     assert!(FilterExpr::parse("family IN (1, 'PF00069'").is_err());
 }
+
+#[test]
+fn test_symmetric_unquoted_wildcards_and_scientific_prefixed_literals() {
+    // Bug #7a: Leading, surrounding, and trailing unquoted `*` wildcards parse identically to quoted strings
+    for (unquoted, quoted) in [
+        ("gene = *KINASE", "gene = '*KINASE'"),
+        ("gene = *TP53*", "gene = '*TP53*'"),
+        ("gene = TP*", "gene = 'TP*'"),
+        ("gene = *1e5*", "gene = '*1e5*'"),
+        ("gene = *", "gene = '*'"),
+        ("gene = **", "gene = '**'"),
+        ("/*lead*/ gene = *KINASE /*tail*/", "gene = '*KINASE'"),
+        ("gene = */*note*/", "gene = '*'"),
+        ("gene = *KINASE--note", "gene = '*KINASE'"),
+    ] {
+        assert_eq!(
+            FilterExpr::parse(unquoted).unwrap_or_else(|e| panic!("parse `{unquoted}`: {e}")),
+            FilterExpr::parse(quoted).unwrap(),
+            "wildcard parse mismatch for `{unquoted}`"
+        );
+    }
+    assert_eq!(
+        FilterExpr::parse("gene = *KINASE").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Gene(StringMatchPredicate::Suffix {
+            suffix: "KINASE".to_owned(),
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    assert_eq!(
+        FilterExpr::parse("gene = *TP53*").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Gene(StringMatchPredicate::Contains {
+            needle: "TP53".to_owned(),
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+    assert!(QueryStatement::parse("FROM sprot WHERE * SELECT *").is_ok());
+
+    // Bug #7b: Scientific-notation-prefixed unquoted literals parse identically to quoted literals
+    for (unquoted, quoted) in [
+        ("gene = 1e2-like", "gene = '1e2-like'"),
+        ("gene = 1e+2-like", "gene = '1e+2-like'"),
+        ("gene = 1e-2-like", "gene = '1e-2-like'"),
+        ("accession = 1e23.1", "accession = '1e23.1'"),
+        ("gene = 1e5*", "gene = '1e5*'"),
+        ("accession = 1e23", "accession = '1e23'"),
+        ("gene = 1e2-like--note", "gene = '1e2-like'"),
+        ("gene = 1e2-like/*note*/", "gene = '1e2-like'"),
+    ] {
+        assert_eq!(
+            FilterExpr::parse(unquoted).unwrap_or_else(|e| panic!("parse `{unquoted}`: {e}")),
+            FilterExpr::parse(quoted).unwrap(),
+            "scientific-prefixed literal mismatch for `{unquoted}`"
+        );
+    }
+    assert_eq!(
+        FilterExpr::parse("gene = 1e5*").unwrap(),
+        FilterExpr::Pred(FieldPredicate::Gene(StringMatchPredicate::Prefix {
+            prefix: "1e5".to_owned(),
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+
+    // Genuine scientific numeric literals, `..` / `..=` ranges, inline comments, and ABS subtraction stay intact
+    for expr in [
+        "mw = 1e5",
+        "mw = 1e23",
+        "charge = 1.5e-3",
+        "charge = -1.5E+1",
+        "mw IN 1e5..1e6",
+        "mw IN 1e2..=1e3",
+        "mw = 1e5--note",
+        "mw = 1e5/*note*/",
+        "ABS(charge-5.0) <= 1.0",
+        "ABS(len-10) <= 5",
+    ] {
+        assert!(
+            FilterExpr::parse(expr).is_ok(),
+            "genuine numeric/range expression must parse cleanly: `{expr}`"
+        );
+    }
+    assert_eq!(
+        FilterExpr::parse("mw IN 1e5..1e6").unwrap(),
+        FilterExpr::parse("mw BETWEEN 100000 AND 1000000").unwrap()
+    );
+    assert_eq!(
+        FilterExpr::parse("mw IN 1e2..=1e3").unwrap(),
+        FilterExpr::parse("mw BETWEEN 100 AND 1000").unwrap()
+    );
+}

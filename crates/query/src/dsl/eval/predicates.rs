@@ -1366,8 +1366,17 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             meta.family_mapping_mode(),
             FamilyMappingMode::IdentityClusterCentroid | FamilyMappingMode::ExplicitFamilyNames
         );
-        let total_fams =
-            u32::try_from(meta.family_count().max(view.num_clusters())).unwrap_or(u32::MAX);
+        let total_fams = match meta.family_mapping_mode() {
+            FamilyMappingMode::IdentityClusterCentroid => {
+                u32::try_from(view.num_clusters()).unwrap_or(u32::MAX)
+            }
+            FamilyMappingMode::ExplicitFamilyNames => {
+                u32::try_from(meta.family_count().min(view.num_clusters())).unwrap_or(u32::MAX)
+            }
+            FamilyMappingMode::GeneralDisjointBitmaps => {
+                u32::try_from(meta.family_count()).unwrap_or(u32::MAX)
+            }
+        };
         match (&np.pred, np.polarity) {
             (
                 PositiveNumericPredicate::Compare {
@@ -1449,7 +1458,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
         if total_fams == 0 {
-            return RoaringBitmap::new();
+            return self.apply_polarity_bitmap(candidates, RoaringBitmap::new(), np.polarity);
         }
         let reader = self.reader();
         match &np.pred {
@@ -1526,7 +1535,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let reader = self.reader();
         if is_identity_cluster_family {
             let (Some(min_cid), Some(hi_cid)) = (ClusterId::new(min), ClusterId::new(hi)) else {
-                return RoaringBitmap::new();
+                return self.apply_polarity_bitmap(candidates, RoaringBitmap::new(), polarity);
             };
             let view = reader.index_view();
             let seq_start = view.cluster_seq_id_range(min_cid).start;
