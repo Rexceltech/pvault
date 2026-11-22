@@ -1153,6 +1153,8 @@ fn run_idr_diags(
         is_cropped_slice: is_cropped,
         raw_membrane_n_term_topology:
             pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
+        cytoplasmic_nterm_alignment:
+            crate::diagnostics::CytoplasmicNTermAlignment::UnverifiedOrExogenous,
         selenocysteine_positions: &[],
     })
 }
