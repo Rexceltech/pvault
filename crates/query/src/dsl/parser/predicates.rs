@@ -115,7 +115,7 @@ impl<'a> Parser<'a> {
             let Some(item) = self.tokens.get(pos) else {
                 return false;
             };
-            if !is_pure_u32_number_token(&item.tok) {
+            if !(is_pure_u32_number_token(&item.tok) || is_plus_prefixed_digits_token(&item.tok)) {
                 return false;
             }
             pos += 1;

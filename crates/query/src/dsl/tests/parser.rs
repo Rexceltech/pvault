@@ -1884,6 +1884,8 @@ fn test_dsl_audit_m5_unsigned_clade_window_and_l2_preset_context() {
         "FROM sprot WHERE family_id = +10",
         "FROM sprot WHERE family = +10",
         "FROM sprot WHERE family >= +10",
+        "FROM sprot WHERE family IN (+10)",
+        "FROM sprot WHERE family IN (10, +20)",
         "FROM sprot WHERE cluster_id = +1",
         "FROM sprot WHERE cluster_id = cluster_+1",
         "FROM sprot WHERE seq_id = +1",

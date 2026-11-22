@@ -885,3 +885,67 @@ fn test_cli_query_single_vault_all_stamps_vault_for_select_vault() -> anyhow::Re
     );
     Ok(())
 }
+
+#[test]
+fn test_cli_query_single_vault_ranked_all_stamps_vault_for_select_vault() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    write_cli_query_fixtures(tmp.path())?;
+
+    for (stmt, arr_key, tag) in [
+        (
+            "FROM sprot ORDER BY len_desc SELECT accession, vault",
+            "records",
+            "ranked_seq",
+        ),
+        (
+            "FROM sprot GROUP BY cluster ORDER BY matched_members_desc SELECT cluster_id, vault",
+            "clusters",
+            "ranked_grp",
+        ),
+    ] {
+        let json_out = tmp.path().join(format!("{tag}.json"));
+        cmd_query(
+            &QueryArgs {
+                statement: stmt.to_owned(),
+                vault: Vec::new(),
+                data_dir: Some(tmp.path().to_path_buf()),
+                format: CliOutputFormat::Json,
+                all: true,
+                histograms: false,
+                explain: false,
+                output: Some(json_out.clone()),
+            },
+            None,
+        )?;
+        let val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json_out)?)?;
+        assert_eq!(
+            val[arr_key][0]["vault"].as_str(),
+            Some("sprot"),
+            "JSON `{stmt}` must stamp concrete vault name"
+        );
+
+        let tsv_out = tmp.path().join(format!("{tag}.tsv"));
+        cmd_query(
+            &QueryArgs {
+                statement: stmt.to_owned(),
+                vault: Vec::new(),
+                data_dir: Some(tmp.path().to_path_buf()),
+                format: CliOutputFormat::Tsv,
+                all: true,
+                histograms: false,
+                explain: false,
+                output: Some(tsv_out.clone()),
+            },
+            None,
+        )?;
+        let tsv_text = std::fs::read_to_string(&tsv_out)?;
+        assert!(
+            tsv_text
+                .lines()
+                .nth(1)
+                .is_some_and(|l| l.ends_with("\tsprot")),
+            "TSV `{stmt}` must end with \\tsprot, got:\n{tsv_text}"
+        );
+    }
+    Ok(())
+}
