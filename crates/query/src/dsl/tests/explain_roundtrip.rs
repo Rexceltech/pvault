@@ -783,3 +783,345 @@ fn test_explain_multichain_full_length_single_chain_atomicity() -> anyhow::Resul
     }
     Ok(())
 }
+
+fn contains_residual_abs(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Abs(_) => true,
+        FilterExpr::Not(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::ClustersOf(inner) => contains_residual_abs(inner),
+        FilterExpr::And(items) | FilterExpr::Or(items) => items.iter().any(contains_residual_abs),
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Pred(_)
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_) => false,
+    }
+}
+
+fn sample_open_abs_query(field: crate::dsl::ast::CanonicalFilterField) -> String {
+    use crate::dsl::ast::CanonicalFilterField as F;
+    match field {
+        F::NTermGravy | F::CTermGravy | F::NTermCharge | F::CTermCharge => {
+            format!("ABS({}(15) - 0.5) < 0.25", field.as_str())
+        }
+        F::Pe => "ABS(pe - 3) < 2".to_owned(),
+        F::Pi => "ABS(pi - 6.5) < 1.0".to_owned(),
+        F::Charge | F::Gravy | F::MaxHydro19 => {
+            format!("ABS({} - 0.5) < 0.25", field.as_str())
+        }
+        F::SeqEntropy | F::A280 | F::Resolution | F::HingeRmsd => {
+            format!("ABS({} - 2.0) < 0.5", field.as_str())
+        }
+        F::Fcr => "ABS(fcr - 0.3) < 0.1".to_owned(),
+        F::Mw => "ABS(mw - 25000.0) < 500.0".to_owned(),
+        F::Conformations => "ABS(conformations - 4) < 2".to_owned(),
+        F::TmHelices | F::CoiledCoils | F::HingeResidues => {
+            format!("ABS({} - 4) < 2", field.as_str())
+        }
+        _ => format!("ABS({} - 50) < 5", field.as_str()),
+    }
+}
+
+fn assert_capability_matrix_invariants(field: crate::dsl::ast::CanonicalFilterField) {
+    use crate::dsl::ast::{CanonicalFilterField as F, ChainAttrResolution, P3dPresenceKind};
+
+    let cap = field.capabilities();
+    match cap.chain_resolution {
+        ChainAttrResolution::ChainNative => assert!(
+            matches!(
+                cap.p3d_presence,
+                P3dPresenceKind::ChainNativeTotal
+                    | P3dPresenceKind::ModalityGuarded
+                    | P3dPresenceKind::TerminusGuarded
+                    | P3dPresenceKind::ConformationsPresence
+            ),
+            "ChainNative field {field:?} had incompatible p3d_presence {:?}",
+            cap.p3d_presence
+        ),
+        ChainAttrResolution::CuratedSingleValued => {
+            assert_eq!(field, F::Pe);
+            assert_eq!(cap.p3d_presence, P3dPresenceKind::PeNullable);
+        }
+        ChainAttrResolution::MultiValuedExistential => assert!(
+            matches!(
+                cap.p3d_presence,
+                P3dPresenceKind::RelationalRequired | P3dPresenceKind::DualSourceExistential
+            ),
+            "MultiValuedExistential field {field:?} had incompatible p3d_presence {:?}",
+            cap.p3d_presence
+        ),
+    }
+    if cap.p3d_chain_native_total {
+        assert_eq!(cap.chain_resolution, ChainAttrResolution::ChainNative);
+        assert_eq!(cap.p3d_presence, P3dPresenceKind::ChainNativeTotal);
+    }
+    if cap.domain_slice_local {
+        assert_eq!(cap.p3d_presence, P3dPresenceKind::ModalityGuarded);
+    }
+    if cap.tax_authority_bound {
+        assert_eq!(cap.p3d_presence, P3dPresenceKind::DualSourceExistential);
+    }
+}
+
+fn assert_abs_lowering_totality(field: crate::dsl::ast::CanonicalFilterField) {
+    use crate::dsl::ast::{CanonicalFilterField as F, FilterFloatPrecision, P3dPresenceKind};
+    use crate::dsl::optimizer::{
+        OptimizerConfig, OptimizerUniverseScope, optimize_filter_expr_with_config,
+    };
+
+    if !field.supports_abs() {
+        return;
+    }
+
+    let cap = field.capabilities();
+    let taut_q = if matches!(
+        field,
+        F::NTermGravy | F::CTermGravy | F::NTermCharge | F::CTermCharge
+    ) {
+        format!("ABS({}(15) - 0) >= 0", field.as_str())
+    } else {
+        format!("ABS({} - 0) >= 0", field.as_str())
+    };
+    let taut_ast = FilterExpr::parse(&taut_q)
+        .unwrap_or_else(|e| panic!("failed to parse ABS tautology `{taut_q}`: {e}"));
+    assert!(matches!(taut_ast, FilterExpr::Abs(_)));
+
+    for scope in [
+        OptimizerUniverseScope::VaultSeq,
+        OptimizerUniverseScope::P3dChain,
+        OptimizerUniverseScope::ProteinScope,
+        OptimizerUniverseScope::ChainScope,
+    ] {
+        let cfg =
+            OptimizerConfig::for_vault(true, FilterFloatPrecision::Quantized).with_scope(scope);
+        let opt = optimize_filter_expr_with_config(&taut_ast, cfg);
+        assert!(
+            !contains_residual_abs(&opt.expr),
+            "residual FilterExpr::Abs after lowering `{taut_q}` under {scope:?}: {:?}",
+            opt.expr
+        );
+        match cap.p3d_presence {
+            P3dPresenceKind::RelationalRequired
+                if matches!(
+                    scope,
+                    OptimizerUniverseScope::P3dChain | OptimizerUniverseScope::ProteinScope
+                ) =>
+            {
+                assert_ne!(
+                    opt.expr,
+                    FilterExpr::All,
+                    "Bug #2 violation: relational {field:?} ABS tautology lowered to All under {scope:?}"
+                );
+            }
+            P3dPresenceKind::ModalityGuarded
+            | P3dPresenceKind::TerminusGuarded
+            | P3dPresenceKind::PeNullable => {
+                assert_ne!(
+                    opt.expr,
+                    FilterExpr::All,
+                    "nullable {field:?} ABS tautology must never lower to All under {scope:?}"
+                );
+            }
+            P3dPresenceKind::ConformationsPresence => {
+                assert_eq!(
+                    opt.expr == FilterExpr::All,
+                    scope == OptimizerUniverseScope::ChainScope,
+                    "conformations ABS tautology must be All iff ChainScope (scope={scope:?})"
+                );
+            }
+            _ => {}
+        }
+        let formatted = format_filter_expr(&opt.expr);
+        let reparsed = FilterExpr::parse(&formatted).unwrap_or_else(|e| {
+            panic!("EXPLAIN round-trip failed for `{taut_q}` ({scope:?}) -> `{formatted}`: {e}")
+        });
+        assert_eq!(
+            reparsed, opt.expr,
+            "EXPLAIN AST mismatch for `{taut_q}` ({scope:?}) -> `{formatted}`"
+        );
+    }
+
+    let open_q = sample_open_abs_query(field);
+    let open_ast = FilterExpr::parse(&open_q)
+        .unwrap_or_else(|e| panic!("failed to parse open ABS `{open_q}`: {e}"));
+    for scope in [
+        OptimizerUniverseScope::VaultSeq,
+        OptimizerUniverseScope::P3dChain,
+    ] {
+        let cfg =
+            OptimizerConfig::for_vault(true, FilterFloatPrecision::Quantized).with_scope(scope);
+        let opt = optimize_filter_expr_with_config(&open_ast, cfg);
+        assert!(!contains_residual_abs(&opt.expr));
+        let formatted = format_filter_expr(&opt.expr);
+        assert!(
+            !formatted.contains("chain("),
+            "Bug #5 violation: EXPLAIN wrapped open ABS `{open_q}` ({scope:?}) in chain(...): `{formatted}`"
+        );
+        let reparsed = FilterExpr::parse(&formatted).unwrap_or_else(|e| {
+            panic!("EXPLAIN round-trip failed for open ABS `{open_q}` ({scope:?}) -> `{formatted}`: {e}")
+        });
+        assert_eq!(
+            reparsed, opt.expr,
+            "EXPLAIN open ABS mismatch for `{open_q}` ({scope:?}) -> `{formatted}`"
+        );
+    }
+}
+
+const ALL_SORT_ORDERS: [crate::dsl::ast::FilterSortOrder; 52] = {
+    use crate::dsl::ast::FilterSortOrder as S;
+    [
+        S::SeqIdAsc,
+        S::SeqIdDesc,
+        S::SeqLenAsc,
+        S::SeqLenDesc,
+        S::PctIdDesc,
+        S::PctIdAsc,
+        S::CovDesc,
+        S::CovAsc,
+        S::ClusterSizeDesc,
+        S::ClusterSizeAsc,
+        S::GravyAsc,
+        S::GravyDesc,
+        S::PiAsc,
+        S::PiDesc,
+        S::ChargeAsc,
+        S::ChargeDesc,
+        S::AliphaticIndexDesc,
+        S::AliphaticIndexAsc,
+        S::SeqEntropyDesc,
+        S::SeqEntropyAsc,
+        S::CysCountAsc,
+        S::CysCountDesc,
+        S::MwAsc,
+        S::MwDesc,
+        S::A280Desc,
+        S::A280Asc,
+        S::LongestIdrAsc,
+        S::LongestIdrDesc,
+        S::TmHelicesAsc,
+        S::TmHelicesDesc,
+        S::CoiledCoilsAsc,
+        S::CoiledCoilsDesc,
+        S::CysPctAsc,
+        S::CysPctDesc,
+        S::AromaticPctAsc,
+        S::AromaticPctDesc,
+        S::ProPctAsc,
+        S::ProPctDesc,
+        S::FcrAsc,
+        S::FcrDesc,
+        S::PlddtDesc,
+        S::PlddtAsc,
+        S::ResolutionAsc,
+        S::ResolutionDesc,
+        S::HingeRmsdDesc,
+        S::HingeRmsdAsc,
+        S::HelixPctDesc,
+        S::HelixPctAsc,
+        S::SheetPctDesc,
+        S::SheetPctAsc,
+        S::CentroidLenAsc,
+        S::CentroidLenDesc,
+    ]
+};
+
+fn assert_sort_order_precision_totality(order: crate::dsl::ast::FilterSortOrder) {
+    use crate::dsl::ast::{FilterFloatPrecision, FilterSortOrder as S, FloatPrecisionPolicy};
+
+    // Exhaustive match guarantees any newly added FilterSortOrder variant fails compilation here.
+    let _: u8 = match order {
+        S::SeqIdAsc
+        | S::SeqIdDesc
+        | S::SeqLenAsc
+        | S::SeqLenDesc
+        | S::PctIdDesc
+        | S::PctIdAsc
+        | S::CovDesc
+        | S::CovAsc
+        | S::ClusterSizeDesc
+        | S::ClusterSizeAsc
+        | S::GravyAsc
+        | S::GravyDesc
+        | S::PiAsc
+        | S::PiDesc
+        | S::ChargeAsc
+        | S::ChargeDesc
+        | S::AliphaticIndexDesc
+        | S::AliphaticIndexAsc
+        | S::SeqEntropyDesc
+        | S::SeqEntropyAsc
+        | S::CysCountAsc
+        | S::CysCountDesc
+        | S::MwAsc
+        | S::MwDesc
+        | S::A280Desc
+        | S::A280Asc
+        | S::LongestIdrAsc
+        | S::LongestIdrDesc
+        | S::TmHelicesAsc
+        | S::TmHelicesDesc
+        | S::CoiledCoilsAsc
+        | S::CoiledCoilsDesc
+        | S::CysPctAsc
+        | S::CysPctDesc
+        | S::AromaticPctAsc
+        | S::AromaticPctDesc
+        | S::ProPctAsc
+        | S::ProPctDesc
+        | S::FcrAsc
+        | S::FcrDesc
+        | S::PlddtDesc
+        | S::PlddtAsc
+        | S::ResolutionAsc
+        | S::ResolutionDesc
+        | S::HingeRmsdDesc
+        | S::HingeRmsdAsc
+        | S::HelixPctDesc
+        | S::HelixPctAsc
+        | S::SheetPctDesc
+        | S::SheetPctAsc
+        | S::CentroidLenAsc
+        | S::CentroidLenDesc => order.metric_family_id(),
+    };
+
+    assert_eq!(
+        S::parse_str(order.as_str()),
+        Some(order),
+        "sort order round-trip failed for {order:?}"
+    );
+    let policy = order
+        .canonical_field()
+        .capabilities()
+        .float_precision_policy;
+    let expected_exact = matches!(
+        policy,
+        FloatPrecisionPolicy::SoaQuantizedByte | FloatPrecisionPolicy::ClusterApproxMw
+    );
+    assert_eq!(
+        order.requires_exact_float_refinement(FilterFloatPrecision::Exact),
+        expected_exact,
+        "Exact refinement policy mismatch for {order:?} ({policy:?})"
+    );
+    assert!(
+        !order.requires_exact_float_refinement(FilterFloatPrecision::Quantized),
+        "Quantized mode must never require exact refinement for {order:?}"
+    );
+}
+
+#[test]
+fn test_67_field_capabilities_cross_subsystem_totality() {
+    use crate::dsl::ast::CanonicalFilterField as F;
+
+    assert_eq!(F::ALL.len(), 67);
+    for &field in F::ALL {
+        assert_capability_matrix_invariants(field);
+        assert_abs_lowering_totality(field);
+    }
+
+    assert_eq!(ALL_SORT_ORDERS.len(), 52);
+    for order in ALL_SORT_ORDERS {
+        assert_sort_order_precision_totality(order);
+    }
+}
