@@ -565,23 +565,22 @@ fn eval_p1d_species_tax_authority_names<S: VaultStorage>(
     match pos_sp {
         StringMatchPredicate::AnyNonEmpty { .. } => RoaringBitmap::new(),
         StringMatchPredicate::Exact { pattern, .. } => {
-            let trimmed = pattern.trim();
-            if trimmed.is_empty() {
+            if pattern.is_empty() {
                 RoaringBitmap::new()
             } else {
                 scan_p1d_tax_authority_names(p1d_meta, pvtax, rel_svcs, kr, |name| {
-                    name.eq_ignore_ascii_case(trimmed)
+                    name.eq_ignore_ascii_case(pattern)
                 })
             }
         }
         StringMatchPredicate::InSet { values, .. } => {
-            if values.iter().all(|v| v.as_str().trim().is_empty()) {
+            if values.iter().all(|v| v.as_str().is_empty()) {
                 RoaringBitmap::new()
             } else {
                 scan_p1d_tax_authority_names(p1d_meta, pvtax, rel_svcs, kr, |name| {
                     values
                         .iter()
-                        .map(|v| v.as_str().trim())
+                        .map(crate::dsl::ast::ExactLiteral::as_str)
                         .any(|t| !t.is_empty() && name.eq_ignore_ascii_case(t))
                 })
             }
@@ -589,26 +588,11 @@ fn eval_p1d_species_tax_authority_names<S: VaultStorage>(
         StringMatchPredicate::Prefix { prefix: raw, .. }
         | StringMatchPredicate::Suffix { suffix: raw, .. }
         | StringMatchPredicate::Contains { needle: raw, .. } => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if raw.is_empty() {
                 return RoaringBitmap::new();
             }
-            let norm_sp = match pos_sp {
-                StringMatchPredicate::Prefix { .. } => StringMatchPredicate::Prefix {
-                    prefix: trimmed.to_owned(),
-                    polarity: PredicatePolarity::Positive,
-                },
-                StringMatchPredicate::Suffix { .. } => StringMatchPredicate::Suffix {
-                    suffix: trimmed.to_owned(),
-                    polarity: PredicatePolarity::Positive,
-                },
-                _ => StringMatchPredicate::Contains {
-                    needle: trimmed.to_owned(),
-                    polarity: PredicatePolarity::Positive,
-                },
-            };
             scan_p1d_tax_authority_names(p1d_meta, pvtax, rel_svcs, kr, |name| {
-                norm_sp.matches_str(name)
+                pos_sp.matches_str(name)
             })
         }
     }

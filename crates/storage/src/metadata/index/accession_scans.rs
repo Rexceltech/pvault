@@ -846,18 +846,12 @@ impl MetadataIndex {
         if num_seqs == 0 {
             return RoaringBitmap::new();
         }
-        let trimmed = prefix.trim();
-        if trimmed.is_empty() {
-            if let Some(c) = candidates {
-                return c.clone();
-            }
-            let mut all = RoaringBitmap::new();
-            insert_range_non_run(&mut all, 0, num_seqs);
-            return all;
+        if prefix.is_empty() {
+            return RoaringBitmap::new();
         }
         let mut bm = RoaringBitmap::new();
         let mut batch = Vec::new();
-        let upper = trimmed.to_ascii_uppercase();
+        let upper = prefix.to_ascii_uppercase();
         if let Some(rest) = upper.strip_prefix("UNIREF100_") {
             self.collect_exact_accession_prefix_ids(
                 &format!("UniRef100_{rest}"),

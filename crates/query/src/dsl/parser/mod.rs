@@ -372,12 +372,51 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
+    fn parse_biophysics_1d_field(
+        &mut self,
+        field: CanonicalFilterField,
+        raw: &'a str,
+    ) -> anyhow::Result<FieldPredicate> {
+        use BiophysicsMetric as Bm;
+        use CanonicalFilterField as F;
+
+        match field {
+            F::Pi => {
+                self.parse_bio_with(raw, Bm::IsoelectricPoint, parse_unsigned_non_negative_f32)
+            }
+            F::Charge => self.parse_bio_with(raw, Bm::NetChargePh74, parse_f32),
+            F::Gravy => self.parse_bio_with(raw, Bm::Gravy, parse_f32),
+            F::Cys => self.parse_bio_with(raw, Bm::CysCount, parse_unsigned_non_negative_f32),
+            F::CysPct => self.parse_bio_with(raw, Bm::CysPct, parse_pct_f32),
+            F::AromaticPct => self.parse_bio_with(raw, Bm::AromaticPct, parse_pct_f32),
+            F::TrpTyr => self.parse_bio_with(raw, Bm::TrpTyrCount, parse_unsigned_non_negative_f32),
+            F::SeqEntropy => {
+                self.parse_bio_with(raw, Bm::ShannonEntropyBits, parse_unsigned_non_negative_f32)
+            }
+            F::Mw => {
+                self.parse_bio_with(raw, Bm::MolecularWeightDa, parse_unsigned_non_negative_f32)
+            }
+            F::AliphaticIndex => {
+                self.parse_bio_with(raw, Bm::AliphaticIndex, parse_unsigned_non_negative_f32)
+            }
+            F::Pro => self.parse_bio_with(raw, Bm::ProCount, parse_unsigned_non_negative_f32),
+            F::ProPct => self.parse_bio_with(raw, Bm::ProPct, parse_pct_f32),
+            F::A280 => {
+                self.parse_bio_with(raw, Bm::Uv280Extinction, parse_unsigned_non_negative_f32)
+            }
+            F::Fcr => {
+                self.parse_bio_with(raw, Bm::FractionChargedResidues, parse_unit_fraction_f32)
+            }
+            F::MaxHydro19 => self.parse_bio_with(raw, Bm::MaxHydropathyWindow19, parse_f32),
+            _ => unreachable!("parse_biophysics_1d_field called on non-1D-biophysics field"),
+        }
+    }
+
     fn parse_field_expr(
         &mut self,
         raw: &'a str,
         field_offset: usize,
     ) -> anyhow::Result<FilterExpr> {
-        use BiophysicsMetric as Bm;
         use CanonicalFilterField as F;
         use Structure3dMetric as Sm;
         use TerminalMetricKind as Tmk;
@@ -420,25 +459,21 @@ impl<'a> Parser<'a> {
             F::PctId => self.parse_num(raw, parse_percentage, FieldPredicate::PctId)?,
             F::Cov => self.parse_num(raw, parse_percentage, FieldPredicate::Cov)?,
             F::IsCentroid => self.parse_bool(raw, FieldPredicate::IsCentroid)?,
-            F::Pi => self.parse_bio_with(raw, Bm::IsoelectricPoint, parse_f32)?,
-            F::Charge => self.parse_bio_with(raw, Bm::NetChargePh74, parse_f32)?,
-            F::Gravy => self.parse_bio_with(raw, Bm::Gravy, parse_f32)?,
-            F::Cys => self.parse_bio_with(raw, Bm::CysCount, parse_unsigned_non_negative_f32)?,
-            F::CysPct => self.parse_bio_with(raw, Bm::CysPct, parse_pct_f32)?,
-            F::AromaticPct => self.parse_bio_with(raw, Bm::AromaticPct, parse_pct_f32)?,
-            F::TrpTyr => {
-                self.parse_bio_with(raw, Bm::TrpTyrCount, parse_unsigned_non_negative_f32)?
-            }
-            F::SeqEntropy => self.parse_bio_with(raw, Bm::ShannonEntropyBits, parse_f32)?,
-            F::Mw => self.parse_bio_with(raw, Bm::MolecularWeightDa, parse_f32)?,
-            F::AliphaticIndex => self.parse_bio_with(raw, Bm::AliphaticIndex, parse_f32)?,
-            F::Pro => self.parse_bio_with(raw, Bm::ProCount, parse_unsigned_non_negative_f32)?,
-            F::ProPct => self.parse_bio_with(raw, Bm::ProPct, parse_pct_f32)?,
-            F::A280 => self.parse_bio_with(raw, Bm::Uv280Extinction, parse_f32)?,
-            F::Fcr => {
-                self.parse_bio_with(raw, Bm::FractionChargedResidues, parse_unit_fraction_f32)?
-            }
-            F::MaxHydro19 => self.parse_bio_with(raw, Bm::MaxHydropathyWindow19, parse_f32)?,
+            F::Pi
+            | F::Charge
+            | F::Gravy
+            | F::Cys
+            | F::CysPct
+            | F::AromaticPct
+            | F::TrpTyr
+            | F::SeqEntropy
+            | F::Mw
+            | F::AliphaticIndex
+            | F::Pro
+            | F::ProPct
+            | F::A280
+            | F::Fcr
+            | F::MaxHydro19 => self.parse_biophysics_1d_field(field, raw)?,
             F::TmHelices => self.parse_num(raw, parse_u8, FieldPredicate::TmHelices)?,
             F::HasSignalPeptide => self.parse_bool(raw, FieldPredicate::HasSignalPeptide)?,
             F::CoiledCoils => self.parse_num(raw, parse_u8, FieldPredicate::CoiledCoils)?,

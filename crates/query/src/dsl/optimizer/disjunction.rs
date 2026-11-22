@@ -50,8 +50,40 @@ fn contains_scope_operator(expr: &FilterExpr) -> bool {
     }
 }
 
+/// Closed 2-variant phase selector for [`try_factor_common_or_conjuncts`] preventing
+/// post-optimization `mw -> len` synthesis/factoring ping-pong loops (`Option<OrFactorPhase>` == 1 B).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum OrFactorPhase {
+    PreBranchOpt = 1,
+    PostBranchOpt = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<OrFactorPhase>>() == 1);
+
+fn combine_factored_common_and_or(
+    common: &[FilterExpr],
+    stripped_branches: Vec<FilterExpr>,
+    cfg: OptimizerConfig,
+    rewrites: &mut u16,
+    out_len_bounds: &mut Option<SeqLenInterval>,
+) -> FilterExpr {
+    let common_opt = optimize_and(common, cfg, rewrites, out_len_bounds);
+    let or_expr = FilterExpr::Or(stripped_branches);
+    match common_opt {
+        FilterExpr::Empty => FilterExpr::Empty,
+        FilterExpr::All => or_expr,
+        FilterExpr::And(mut items) => {
+            items.push(or_expr);
+            FilterExpr::And(items)
+        }
+        other => FilterExpr::And(vec![other, or_expr]),
+    }
+}
+
 fn try_factor_common_or_conjuncts(
     branches: &[FilterExpr],
+    phase: OrFactorPhase,
     cfg: OptimizerConfig,
     rewrites: &mut u16,
     out_len_bounds: &mut Option<SeqLenInterval>,
@@ -94,13 +126,29 @@ fn try_factor_common_or_conjuncts(
             stripped_branches.push(rem_expr);
         }
     }
+    if phase == OrFactorPhase::PostBranchOpt && stripped_branches.len() > 1 {
+        coalesce_or_branches(&mut stripped_branches, rewrites);
+    }
     if stripped_branches.len() == 1 {
         if let Some(only) = stripped_branches.pop() {
             common.push(only);
         }
-    } else {
-        common.push(FilterExpr::Or(stripped_branches));
+        return Some(optimize_and(&common, cfg, rewrites, out_len_bounds));
     }
+    if phase == OrFactorPhase::PostBranchOpt {
+        // Post-optimization branches were already normalized; do NOT re-enter `optimize_or` on
+        // `stripped_branches`, which would re-synthesize stripped cross-tier bounds (e.g. `mw -> len`)
+        // and recurse infinitely.
+        stripped_branches.sort_by_key(|b| (b.max_cost_tier(), b.contains_prosite_motif()));
+        return Some(combine_factored_common_and_or(
+            &common,
+            stripped_branches,
+            cfg,
+            rewrites,
+            out_len_bounds,
+        ));
+    }
+    common.push(FilterExpr::Or(stripped_branches));
     Some(optimize_and(&common, cfg, rewrites, out_len_bounds))
 }
 
@@ -694,6 +742,46 @@ fn coalesce_or_numeric_intervals(branches: &mut Vec<FilterExpr>, rewrites: &mut 
     }
 }
 
+fn try_hoist_or_seq_len_hull(
+    branches: &mut Vec<FilterExpr>,
+    rewrites: &mut u16,
+    out_len_bounds: &mut Option<SeqLenInterval>,
+) -> Option<FilterExpr> {
+    if !branches
+        .iter()
+        .all(|b| branch_seq_len_interval(b).is_some())
+    {
+        return None;
+    }
+    let mut hull_lo = u16::MAX;
+    let mut hull_hi = 0u16;
+    for iv in branches.iter().filter_map(branch_seq_len_interval) {
+        hull_lo = hull_lo.min(iv.min());
+        hull_hi = hull_hi.max(iv.max());
+    }
+    if (hull_lo > 0 || hull_hi < u16::MAX)
+        && let Some(hull_iv) = SeqLenInterval::try_new(hull_lo, hull_hi)
+    {
+        *out_len_bounds = Some(hull_iv);
+        if branches.iter().any(branch_has_non_seq_len_pred) {
+            bump_rewrite(rewrites);
+            let hull_pred = FilterExpr::Pred(FieldPredicate::SeqLen(interval_to_u16_pred(
+                hull_lo, hull_hi,
+            )));
+            let mut sorted_branches: Vec<FilterExpr> = branches
+                .drain(..)
+                .map(|b| strip_exact_conjunct_if_redundant(b, &hull_pred))
+                .collect();
+            sorted_branches.sort_by_key(|b| (b.max_cost_tier(), b.contains_prosite_motif()));
+            return Some(FilterExpr::And(vec![
+                hull_pred,
+                FilterExpr::Or(sorted_branches),
+            ]));
+        }
+    }
+    None
+}
+
 pub(super) fn optimize_or(
     children: &[FilterExpr],
     cfg: OptimizerConfig,
@@ -709,8 +797,13 @@ pub(super) fn optimize_or(
     // Disabled under `ProteinScope` so OR factoring never alters chain-constant atom boundaries
     // (`INV-P3D-PROTEIN-AUTHORITY-6`).
     if !cfg.is_protein_scope()
-        && let Some(factored) =
-            try_factor_common_or_conjuncts(&flat_raw, cfg, rewrites, out_len_bounds)
+        && let Some(factored) = try_factor_common_or_conjuncts(
+            &flat_raw,
+            OrFactorPhase::PreBranchOpt,
+            cfg,
+            rewrites,
+            out_len_bounds,
+        )
     {
         return factored;
     }
@@ -760,8 +853,13 @@ pub(super) fn optimize_or(
     // Catches conjuncts that became syntactically identical after branch-local normalization
     // (e.g., `has_3d = true` or merged `len BETWEEN lo AND hi`).
     if !cfg.is_protein_scope()
-        && let Some(factored) =
-            try_factor_common_or_conjuncts(&branches, cfg, rewrites, out_len_bounds)
+        && let Some(factored) = try_factor_common_or_conjuncts(
+            &branches,
+            OrFactorPhase::PostBranchOpt,
+            cfg,
+            rewrites,
+            out_len_bounds,
+        )
     {
         return factored;
     }
@@ -780,34 +878,9 @@ pub(super) fn optimize_or(
     // `seq_len` to `[lo_i, hi_i]`, hoist the union hull `[min_i lo_i, max_i hi_i]` into an
     // outer `And` conjunct so `FusedAndPlan` Pass 0/Pass 2 prunes sequences outside the hull once.
     if !cfg.is_protein_scope()
-        && branches
-            .iter()
-            .all(|b| branch_seq_len_interval(b).is_some())
+        && let Some(hoisted) = try_hoist_or_seq_len_hull(&mut branches, rewrites, out_len_bounds)
     {
-        let mut hull_lo = u16::MAX;
-        let mut hull_hi = 0u16;
-        for iv in branches.iter().filter_map(branch_seq_len_interval) {
-            hull_lo = hull_lo.min(iv.min());
-            hull_hi = hull_hi.max(iv.max());
-        }
-        if (hull_lo > 0 || hull_hi < u16::MAX)
-            && let Some(hull_iv) = SeqLenInterval::try_new(hull_lo, hull_hi)
-        {
-            *out_len_bounds = Some(hull_iv);
-            if branches.iter().any(branch_has_non_seq_len_pred) {
-                bump_rewrite(rewrites);
-                let hull_pred = FilterExpr::Pred(FieldPredicate::SeqLen(interval_to_u16_pred(
-                    hull_lo, hull_hi,
-                )));
-                let stripped: Vec<FilterExpr> = branches
-                    .into_iter()
-                    .map(|b| strip_exact_conjunct_if_redundant(b, &hull_pred))
-                    .collect();
-                let mut sorted_branches = stripped;
-                sorted_branches.sort_by_key(|b| (b.max_cost_tier(), b.contains_prosite_motif()));
-                return FilterExpr::And(vec![hull_pred, FilterExpr::Or(sorted_branches)]);
-            }
-        }
+        return hoisted;
     }
 
     // Sort OR branches by ascending `(max_cost_tier, contains_prosite_motif)` so cheaper branches

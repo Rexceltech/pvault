@@ -22,8 +22,8 @@ pub use projection::{
 use crate::dsl::{DomainLayerRole, FieldPredicate, FilterExpr, FilterFloatPrecision, ScopedBitmap};
 use crate::service::catalog::VaultCatalog;
 use crate::service::discovery::federated_filter::{
-    RewritePolarity, expr_contains_domain_arch, rewrite_expr_for_unannotated_domain_arch,
-    vault_supports_domain_arch,
+    ExistentialK3Wrapper, RewritePolarity, expr_contains_domain_arch, k3_simplify_not,
+    rewrite_expr_for_unannotated_domain_arch, vault_supports_domain_arch,
 };
 use crate::service::{ConformationFilter, VaultService};
 use pvault_core::types::{PfamTier, ProteinExistenceLevel, VaultEntityKind};
@@ -607,33 +607,6 @@ fn k3_combine_or(children: Vec<FilterExpr>) -> FilterExpr {
         0 => FilterExpr::Empty,
         1 => kept.pop().unwrap_or(FilterExpr::Empty),
         _ => FilterExpr::Or(kept),
-    }
-}
-
-#[inline]
-fn k3_simplify_not(expr: FilterExpr) -> FilterExpr {
-    match expr {
-        FilterExpr::All => FilterExpr::Empty,
-        FilterExpr::Empty => FilterExpr::All,
-        FilterExpr::Not(inner) => *inner,
-        other => FilterExpr::Not(Box::new(other)),
-    }
-}
-
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ExistentialK3Wrapper {
-    ClustersOf = 1,
-    Chain = 2,
-}
-
-impl ExistentialK3Wrapper {
-    #[inline]
-    fn wrap(self, inner: FilterExpr) -> FilterExpr {
-        match self {
-            Self::ClustersOf => FilterExpr::ClustersOf(Box::new(inner)),
-            Self::Chain => FilterExpr::Chain(Box::new(inner)),
-        }
     }
 }
 

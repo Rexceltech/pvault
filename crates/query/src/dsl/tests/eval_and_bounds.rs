@@ -2445,3 +2445,102 @@ fn test_mw_precision_exact_divergent_cluster_negation_abs_fractional_overflow_an
     .expect_err("Exact MW filter must fail closed when QueryBudgetScope is exhausted");
     assert!(format!("{budget_err:#}").contains("budget"));
 }
+
+#[test]
+fn test_dsl_spot_fixes_literal_whitespace_species_accession_family_and_protein_chain_count()
+-> anyhow::Result<()> {
+    use crate::service::VaultService;
+    use pvault_core::types::{EntropyBin, Residue, TaxId, TopologyMode, VaultEntityKind};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let to_res = |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+    let mut writer =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
+    let seq = to_res("ACDEFGHIKLMNPQRSTVWY");
+    let members_spec = [
+        ("sp|P62970|TRH_MOUSE", "Mus musculus", 10090u32, "PKINASE"),
+        ("sp|Q11111|FLY_MUSCA", "Musca domestica", 7370u32, "FLY1"),
+        ("sp|Q22222|BAN_MUSA", "Musa acuminata", 4641u32, "BAN1"),
+        ("sp|P00533|EGFR_HUMAN", "Homo sapiens", 9606u32, "EGFR"),
+        ("sp|Q33333|VIR_SINGLE", "Viruses", 10239u32, "VIR1"),
+    ];
+    for (idx, (acc, org, tid, gene)) in members_spec.iter().enumerate() {
+        let m = IngestMember::centroid(
+            (*acc).to_owned(),
+            format!("OS={org} OX={tid} GN={gene} PE=1 SV=1"),
+            TaxId::new(*tid),
+            20,
+        );
+        writer.add_cluster(IngestCluster {
+            family_accession: if idx == 0 {
+                "PF00069.25".to_owned()
+            } else {
+                format!("PF9900{idx}.1")
+            },
+            family_id_name: format!("FAM_{idx}"),
+            col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+            centroid: seq.clone(),
+            members: vec![m],
+        })?;
+    }
+    let path = tmp.path().join("ws_spotfix.pvault");
+    writer.finish(&path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&path)?)?);
+    let svc = VaultService::new(reader);
+
+    let eval_ids = |q: &str| -> Vec<u32> {
+        svc.evaluate_filter_expr(&FilterExpr::parse(q).unwrap())
+            .unwrap()
+            .iter()
+            .collect()
+    };
+
+    // 1. Species boundary whitespace: `Mus ` matches ONLY Mus musculus (seq 0), NOT Musca / Musa
+    assert_eq!(eval_ids("species ^= 'Mus '"), vec![0]);
+    assert_eq!(eval_ids("species ^= 'Mus'"), vec![0, 1, 2]);
+    assert_eq!(eval_ids("species = 'HUMAN '"), Vec::<u32>::new());
+    assert_eq!(eval_ids("species IN ('HUMAN ')"), Vec::<u32>::new());
+    assert_eq!(eval_ids("species ^= ' '"), Vec::<u32>::new());
+    assert_eq!(eval_ids("species ENDS_WITH ' '"), Vec::<u32>::new());
+    assert_eq!(eval_ids("species = ' '"), Vec::<u32>::new());
+    // `species ~= ' '` matches strictly multi-word organism names (excluding single-word "Viruses")
+    assert_eq!(eval_ids("species ~= ' '"), vec![0, 1, 2, 3]);
+    assert_eq!(eval_ids("species = '*'"), vec![0, 1, 2, 3, 4]);
+
+    // 2. Accession literal whitespace & monotonicity `=` ⊆ `^=` ⊆ `~=`
+    assert_eq!(eval_ids("accession = 'P62970'"), vec![0]);
+    for q in [
+        "accession = 'P62970 '",
+        "accession IN ('P62970 ')",
+        "accession ^= 'P62970 '",
+        "accession ^= 'sp|P62970 '",
+        "accession ^= ' '",
+        "accession = ' '",
+    ] {
+        assert!(eval_ids(q).is_empty(), "`{q}` must return 0 matches");
+    }
+    assert_eq!(eval_ids("accession = '*'"), vec![0, 1, 2, 3, 4]);
+
+    // 3. Family literal whitespace & stem leakage guard (`PF00069.25 `, `PKINASE `, `' '`)
+    assert_eq!(eval_ids("family = 'PF00069.25'"), vec![0]);
+    assert_eq!(eval_ids("family = 'PKINASE'"), vec![0]);
+    for q in [
+        "family = 'PF00069.25 '",
+        "family IN ('PF00069.25 ')",
+        "family = 'PKINASE '",
+        "family ^= 'PKIN '",
+        "family ^= ' '",
+        "family = ' '",
+    ] {
+        assert!(eval_ids(q).is_empty(), "`{q}` must return 0 matches");
+    }
+    assert_eq!(eval_ids("family = '*'"), vec![0, 1, 2, 3, 4]);
+
+    // 4. `.pvault` `protein(chain_count = 0)` remains satisfiable on has_3d = false sequences
+    assert_eq!(eval_ids("protein(chain_count = 0)"), vec![0, 1, 2, 3, 4]);
+    Ok(())
+}

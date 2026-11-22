@@ -114,6 +114,18 @@ pub(super) trait DiscreteDomainVal: Copy + Ord + Eq {
     fn checked_decrement(self) -> Option<Self>;
 }
 
+impl DiscreteDomainVal for u8 {
+    #[inline]
+    fn checked_increment(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+
+    #[inline]
+    fn checked_decrement(self) -> Option<Self> {
+        self.checked_sub(1)
+    }
+}
+
 impl DiscreteDomainVal for u16 {
     #[inline]
     fn checked_increment(self) -> Option<Self> {
@@ -386,6 +398,49 @@ pub(super) fn check_f32_domain_bounds(
     }
 }
 
+/// Returns `true` iff `np` is a negated discrete interval (`NOT IN (lo..hi)`) whose positive inner
+/// interval contains zero values in `[dom_lo, dom_hi]`, making `np` a discrete domain tautology.
+#[inline]
+pub(super) fn is_negated_empty_discrete_interval<T: DiscreteDomainVal>(
+    np: &NumericPredicate<T>,
+    dom_lo: T,
+    dom_hi: T,
+) -> bool {
+    if !np.is_negated() {
+        return false;
+    }
+    let PositiveNumericPredicate::Interval { lo, hi } = &np.pred else {
+        return false;
+    };
+    resolve_discrete_bounds(*lo, *hi).is_none_or(|(min, max)| min > dom_hi || max < dom_lo)
+}
+
+pub(super) fn map_numeric_to_u8<T: Copy>(
+    np: &NumericPredicate<T>,
+    to_u8: impl Fn(T) -> u8,
+) -> NumericPredicate<u8> {
+    let inner = match &np.pred {
+        PositiveNumericPredicate::Compare { op, val } => PositiveNumericPredicate::Compare {
+            op: *op,
+            val: to_u8(*val),
+        },
+        PositiveNumericPredicate::Interval { lo, hi } => PositiveNumericPredicate::Interval {
+            lo: RangeBound {
+                value: to_u8(lo.value),
+                kind: lo.kind,
+            },
+            hi: RangeBound {
+                value: to_u8(hi.value),
+                kind: hi.kind,
+            },
+        },
+        PositiveNumericPredicate::InSet { values } => PositiveNumericPredicate::InSet {
+            values: values.iter().copied().map(to_u8).collect(),
+        },
+    };
+    NumericPredicate::new(inner, np.polarity)
+}
+
 pub(super) fn map_numeric_to_u32<T: Copy>(
     np: &NumericPredicate<T>,
     to_u32: impl Fn(T) -> u32,
@@ -469,6 +524,15 @@ pub(super) fn update_residue_count_bound(
     min_bound: &mut u16,
     max_bound: &mut u16,
 ) -> DomainVerdict {
+    if np.is_negated() {
+        let pos_only = NumericPredicate::positive(np.pred.clone());
+        if matches!(
+            positive_f32_integer_bounds(&pos_only, 0, u32::from(u16::MAX)),
+            PositiveIntegerBounds::Empty
+        ) {
+            return DomainVerdict::AlwaysTrue;
+        }
+    }
     match positive_f32_integer_bounds(np, 0, u32::from(u16::MAX)) {
         PositiveIntegerBounds::NotApplicable => {}
         PositiveIntegerBounds::Empty => return DomainVerdict::AlwaysFalse,

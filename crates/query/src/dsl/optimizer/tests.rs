@@ -789,3 +789,135 @@ fn test_abs_programmatic_f32_overflow_classification() {
         FilterExpr::parse("gravy < 0").expect("parse")
     );
 }
+
+#[test]
+fn test_dsl_spot_fixes_negated_empty_discrete_intervals_vault_seq() {
+    let vault_cfg = OptimizerConfig::vault_default();
+
+    // All discrete fields & integer-count biophysical fields fold negated empty intervals to All in VaultSeq
+    for q in [
+        "len NOT IN (100..101)",
+        "seq_id NOT IN (5..6)",
+        "cluster_id NOT IN (5..6)",
+        "cluster_size NOT IN (5..6)",
+        "centroid_len NOT IN (5..6)",
+        "tax_id NOT IN (5..6)",
+        "family_id NOT IN (5..6)",
+        "chain_count NOT IN (5..6)",
+        "pe NOT IN (1..2)",
+        "pct_id NOT IN (5..6)",
+        "cov NOT IN (5..6)",
+        "longest_idr NOT IN (5..6)",
+        "tm_helices NOT IN (1..2)",
+        "coiled_coils NOT IN (1..2)",
+        "cys NOT IN (0..1)",
+        "cys NOT IN (300..301)",
+        "pro NOT IN (0..1)",
+        "trp_tyr NOT IN (0..1)",
+    ] {
+        let parsed = FilterExpr::parse(q).expect(q);
+        assert_eq!(
+            optimize_filter_expr_with_config(&parsed, vault_cfg).expr,
+            FilterExpr::All,
+            "VaultSeq must fold `{q}` to All"
+        );
+    }
+
+    // Positive empty discrete intervals fold to Empty
+    for q in [
+        "pe IN (1..2)",
+        "pct_id IN (5..6)",
+        "cov IN (5..6)",
+        "chain_count IN (5..6)",
+        "cys IN (300..301)",
+    ] {
+        let parsed = FilterExpr::parse(q).expect(q);
+        assert_eq!(
+            optimize_filter_expr_with_config(&parsed, vault_cfg).expr,
+            FilterExpr::Empty,
+            "VaultSeq must fold `{q}` to Empty"
+        );
+    }
+
+    // Non-empty sentinel-straddling cys interval `(254..256)` contains integer `255` -> must NOT fold to All
+    let cys_255 = FilterExpr::parse("cys NOT IN (254..256)").expect("parse");
+    assert_ne!(
+        optimize_filter_expr_with_config(&cys_255, vault_cfg).expr,
+        FilterExpr::All
+    );
+}
+
+#[test]
+fn test_dsl_spot_fixes_negated_empty_discrete_intervals_p3d_and_protein_scopes() {
+    let vault_cfg = OptimizerConfig::vault_default();
+    let p3d_cfg = OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized);
+    let chain_cfg = p3d_cfg.with_scope(OptimizerUniverseScope::ChainScope);
+    let prot_cfg = p3d_cfg.with_scope(OptimizerUniverseScope::ProteinScope);
+
+    // P3dChain folds ChainNativeTotal fields (`len`, `chain_count`, `cys`, `pro`, `trp_tyr`),
+    // while preserving nullable relational `.p3d` fields (`seq_id`, `pe`, `tax_id`, `family_id`, etc.)
+    for q in [
+        "len NOT IN (100..101)",
+        "chain_count NOT IN (5..6)",
+        "cys NOT IN (0..1)",
+        "cys NOT IN (300..301)",
+    ] {
+        let parsed = FilterExpr::parse(q).expect(q);
+        assert_eq!(
+            optimize_filter_expr_with_config(&parsed, p3d_cfg).expr,
+            FilterExpr::All,
+            "P3dChain must fold total `{q}` to All"
+        );
+    }
+    for q in ["len NOT IN (100..101)", "cys NOT IN (0..1)"] {
+        let parsed = FilterExpr::parse(q).expect(q);
+        assert_eq!(
+            optimize_filter_expr_with_config(&parsed, chain_cfg).expr,
+            FilterExpr::All,
+            "ChainScope must fold `{q}` to All"
+        );
+    }
+    for q in [
+        "seq_id NOT IN (5..6)",
+        "pe NOT IN (1..2)",
+        "tax_id NOT IN (5..6)",
+        "family_id NOT IN (5..6)",
+        "cluster_size NOT IN (5..6)",
+        "pct_id NOT IN (5..6)",
+        "cov NOT IN (5..6)",
+    ] {
+        let parsed = FilterExpr::parse(q).expect(q);
+        assert_eq!(
+            optimize_filter_expr_with_config(&parsed, p3d_cfg).expr,
+            parsed,
+            "P3dChain must preserve nullable `{q}`"
+        );
+    }
+
+    // ProteinScope strictly preserves negated leaves, and `chain_count = 0` stays satisfiable
+    // in the optimizer across both `.pvault` `protein(chain_count = 0)` and `FROM structures`
+    // `clusters_of(chain_count = 0)` / `clusters_of(chain_count NOT IN [0..0] AND len > 10)`.
+    for q in [
+        "len NOT IN (100..101)",
+        "cys NOT IN (0..1)",
+        "chain_count NOT IN (5..6)",
+        "pe NOT IN (1..2)",
+    ] {
+        let parsed = FilterExpr::parse(q).expect(q);
+        assert_eq!(
+            optimize_filter_expr_with_config(&parsed, prot_cfg).expr,
+            parsed,
+            "ProteinScope must preserve negated `{q}`"
+        );
+    }
+    let prot_cc0 = FilterExpr::parse("protein(chain_count = 0)").expect("parse");
+    assert!(!optimize_filter_expr_with_config(&prot_cc0, vault_cfg).short_circuited_empty);
+    let cl_cc0 = FilterExpr::parse("clusters_of(chain_count = 0)").expect("parse");
+    assert!(!optimize_filter_expr_with_config(&cl_cc0, p3d_cfg).short_circuited_empty);
+    let cl_not0 =
+        FilterExpr::parse("clusters_of(chain_count NOT IN [0..0] AND len > 10)").expect("parse");
+    assert_eq!(
+        optimize_filter_expr_with_config(&cl_not0, p3d_cfg).expr,
+        cl_not0
+    );
+}

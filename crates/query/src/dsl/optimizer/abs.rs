@@ -186,7 +186,16 @@ const fn abs_float_domain(field: CanonicalFilterField) -> AbsFloatDomain {
         F::Fcr => AbsFloatDomain::closed(0.0, 1.0),
         F::BFactor | F::MaxBFactor => AbsFloatDomain::closed(0.5, 127.5),
         F::Resolution => AbsFloatDomain::open_lo(0.0),
-        F::HingeResidues | F::HingeRmsd => AbsFloatDomain::closed_lo(0.0),
+        F::HingeResidues
+        | F::HingeRmsd
+        | F::Cys
+        | F::Pro
+        | F::TrpTyr
+        | F::A280
+        | F::Pi
+        | F::Mw
+        | F::AliphaticIndex
+        | F::SeqEntropy => AbsFloatDomain::closed_lo(0.0),
         _ => AbsFloatDomain::UNBOUNDED,
     }
 }

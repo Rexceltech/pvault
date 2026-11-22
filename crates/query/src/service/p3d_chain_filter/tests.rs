@@ -2964,3 +2964,113 @@ fn test_wave2_scoped_bitmap_protein_and_clusters_of_k3() -> anyhow::Result<()> {
     assert!(opt_ef.contains(fx.c_other));
     Ok(())
 }
+
+#[test]
+fn test_dsl_spot_fixes_clusters_of_chain_count_zero_opt_unopt_parity() -> anyhow::Result<()> {
+    let fx = build_clusters_semantics_fixture()?;
+    let all_svcs = [&fx.sprot_svc, &fx.uniref_svc, &fx.pfam_svc];
+    let eval_both = |q: &str| -> anyhow::Result<RoaringBitmap> {
+        let expr = FilterExpr::parse(q)?;
+        let opt = eval_p3d_chain_filter_expr(&fx.p3d, &all_svcs, &expr)?;
+        let unopt = eval_p3d_chain_filter_expr_unoptimized(&fx.p3d, &all_svcs, &expr)?;
+        assert_eq!(opt, unopt, "opt vs unopt drift for `{q}`");
+        Ok(opt)
+    };
+
+    let cl_cc0 = eval_both("clusters_of(chain_count = 0)")?;
+    assert!(
+        cl_cc0.contains(fx.c_other),
+        "c_other shares its FullLengthProtein cluster with unlinked 1D-only ECOLI sibling (chain_count == 0)"
+    );
+    let cl_not0_ecoli =
+        eval_both("clusters_of(chain_count NOT IN [0..0] AND species = 'ECOLI' AND len = 50)")?;
+    assert!(
+        !cl_not0_ecoli.contains(fx.c_other),
+        "chain_count NOT IN [0..0] must NOT be elided to All inside clusters_of(...)"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_dsl_spot_fixes_p3d_whitespace_species_and_secondary_accession() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let pvtax = build_synthetic_pvtax(tmp.path())?;
+    let p3d_path = tmp.path().join("ws_p3d.p3d");
+    let mut pw = StructureVaultWriter::new();
+    for (acc, sec, tid, seq) in [
+        ("1MUS_A", Some("P00533.2"), 10090u32, "ACDEFGHIKLMNPQRSTVWY"),
+        ("2FLY_A", Some("Q99999.1"), 7370u32, "MNPQRSTVWYACDEFGHIKL"),
+    ] {
+        let res: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+        let ang = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res.len()];
+        let atoms = synthesize_ideal_backbone(&res, &ang);
+        let frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None)?;
+        let s3di = extract_3di_sequence(&atoms);
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: sec.map(str::to_owned),
+            description: format!("Chain {acc}"),
+            tax_id: TaxId::new(tid),
+            residues: res.clone(),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(res.len())?).unwrap(),
+            resolution: ExperimentalResolution::from_hundredths(200),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 36,
+            col1_worst_quality_q: 48,
+            states_3di: s3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+    let c_mus = p3d
+        .companion_p1d()
+        .metadata()
+        .lookup_accession("1MUS_A")
+        .expect("1MUS_A")
+        .get();
+
+    // Attach a relational service carrying organism names for 10090 ("Mus musculus") and 7370 ("Musca domestica")
+    let rel_sto = concat!(
+        "# STOCKHOLM 1.0\n#=GF ID MusFam\n#=GF AC PF88001.1\n",
+        "#=GS sp|P00533|MUS_MOUSE DE Mouse OS=Mus musculus OX=10090 PE=1 SV=1\n",
+        "sp|P00533|MUS_MOUSE ACDEFGHIKLMNPQRSTVWY\n//\n",
+        "# STOCKHOLM 1.0\n#=GF ID FlyFam\n#=GF AC PF88002.1\n",
+        "#=GS sp|Q99999|FLY_MUSCA DE Fly OS=Musca domestica OX=7370 PE=1 SV=1\n",
+        "sp|Q99999|FLY_MUSCA MNPQRSTVWYACDEFGHIKL\n//\n",
+    );
+    let rel_svc = build_test_vault_svc(
+        tmp.path(),
+        "rel_ws.pvault",
+        rel_sto,
+        VaultEntityKind::FullLengthProtein,
+        None,
+        &pvtax,
+        &p3d,
+    )?;
+    let svcs = [&rel_svc];
+    let eval = |q: &str| -> Vec<u32> {
+        eval_p3d_chain_filter_expr(&p3d, &svcs, &FilterExpr::parse(q).unwrap())
+            .unwrap()
+            .iter()
+            .collect()
+    };
+
+    // Species boundary whitespace in FROM structures `.p3d` path
+    assert_eq!(eval("species ^= 'Mus '"), vec![c_mus]);
+    assert_eq!(eval("species ^= ' '"), Vec::<u32>::new());
+    assert_eq!(eval("species ENDS_WITH ' '"), Vec::<u32>::new());
+    assert_eq!(eval("species = ' '"), Vec::<u32>::new());
+    assert_eq!(eval("species ~= ' '").len(), 2);
+    assert_eq!(eval("species = '*'").len(), 2);
+
+    // Secondary-accession stem trailing-whitespace guard on FROM structures
+    assert_eq!(eval("accession = 'P00533.2'"), vec![c_mus]);
+    assert!(eval("accession = 'P00533.2 '").is_empty());
+    assert!(eval("accession ^= 'P00533.2 '").is_empty());
+    assert!(eval("accession ~= 'P00533.2 '").is_empty());
+    Ok(())
+}

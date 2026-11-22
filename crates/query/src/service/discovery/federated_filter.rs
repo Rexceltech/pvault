@@ -166,27 +166,60 @@ fn combine_or(children: Vec<FilterExpr>) -> FilterExpr {
     }
 }
 
+#[inline]
+pub(crate) fn k3_simplify_not(expr: FilterExpr) -> FilterExpr {
+    match expr {
+        FilterExpr::All => FilterExpr::Empty,
+        FilterExpr::Empty => FilterExpr::All,
+        FilterExpr::Not(inner) => *inner,
+        other => FilterExpr::Not(Box::new(other)),
+    }
+}
+
+/// Closed 2-variant ADT for existential scope wrappers rewritten under Strong Kleene `K3`
+/// (`Option<ExistentialK3Wrapper>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExistentialK3Wrapper {
+    ClustersOf = 1,
+    Chain = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ExistentialK3Wrapper>>() == 1);
+
+impl ExistentialK3Wrapper {
+    #[inline]
+    pub(crate) fn wrap(self, inner: FilterExpr) -> FilterExpr {
+        match self {
+            Self::ClustersOf => FilterExpr::ClustersOf(Box::new(inner)),
+            Self::Chain => FilterExpr::Chain(Box::new(inner)),
+        }
+    }
+}
+
 fn rewrite_scoped_wrapper_for_unannotated_arch(
-    orig: &FilterExpr,
     inner: &FilterExpr,
     polarity: RewritePolarity,
-    wrap: fn(Box<FilterExpr>) -> FilterExpr,
+    wrapper: ExistentialK3Wrapper,
 ) -> FilterExpr {
     match polarity {
         RewritePolarity::Positive => {
-            let rewritten =
+            let l_inner =
                 rewrite_expr_for_unannotated_domain_arch(inner, RewritePolarity::Positive);
-            if rewritten.is_empty() {
+            if l_inner.is_empty() {
                 FilterExpr::Empty
             } else {
-                wrap(Box::new(rewritten))
+                wrapper.wrap(l_inner)
             }
         }
         RewritePolarity::Negated => {
-            if expr_contains_domain_arch(inner) {
+            let f_inner = rewrite_expr_for_unannotated_domain_arch(inner, RewritePolarity::Negated);
+            if f_inner.is_all() {
+                FilterExpr::All
+            } else if wrapper == ExistentialK3Wrapper::ClustersOf && f_inner.is_empty() {
                 FilterExpr::Empty
             } else {
-                FilterExpr::Not(Box::new(orig.clone()))
+                FilterExpr::Not(Box::new(wrapper.wrap(k3_simplify_not(f_inner))))
             }
         }
     }
@@ -238,14 +271,15 @@ pub(crate) fn rewrite_expr_for_unannotated_domain_arch(
             }
         }
         FilterExpr::ClustersOf(inner) => rewrite_scoped_wrapper_for_unannotated_arch(
-            expr,
             inner,
             polarity,
-            FilterExpr::ClustersOf,
+            ExistentialK3Wrapper::ClustersOf,
         ),
-        FilterExpr::Chain(inner) => {
-            rewrite_scoped_wrapper_for_unannotated_arch(expr, inner, polarity, FilterExpr::Chain)
-        }
+        FilterExpr::Chain(inner) => rewrite_scoped_wrapper_for_unannotated_arch(
+            inner,
+            polarity,
+            ExistentialK3Wrapper::Chain,
+        ),
         // On `.pvault` targets `FilterExpr::Protein(inner)` is an identity wrapper: push
         // Kleene-3VL rewriting transparently through it so `NOT protein(P)` preserves
         // `eval(NOT protein(P)) == eval(NOT (P))` in mixed-catalog `UNION`s.
@@ -256,6 +290,7 @@ pub(crate) fn rewrite_expr_for_unannotated_domain_arch(
 fn prepare_federated_vault_exprs<S: VaultStorage>(
     svc_refs: &[FederatedVaultServiceRef<'_, S>],
     expr: &FilterExpr,
+    float_precision: crate::dsl::FilterFloatPrecision,
 ) -> anyhow::Result<Option<Vec<FilterExpr>>> {
     if !expr_contains_domain_arch(expr) {
         return Ok(None);
@@ -268,14 +303,18 @@ fn prepare_federated_vault_exprs<S: VaultStorage>(
             "Cannot evaluate domain architecture filter across federated vaults: none of the target vaults have a companion .pdom domain sidecar or Pfam family index."
         );
     }
-    let rewritten = rewrite_expr_for_unannotated_domain_arch(expr, RewritePolarity::Positive);
     let per_vault_exprs = svc_refs
         .iter()
         .map(|(_, svc)| {
             if vault_supports_domain_arch(svc) {
                 expr.clone()
             } else {
-                rewritten.clone()
+                let opt_cfg = crate::dsl::OptimizerConfig::for_vault(
+                    svc.reader().has_curated_signal_peptide(),
+                    float_precision,
+                );
+                let opt_expr = crate::dsl::optimize_filter_expr_with_config(expr, opt_cfg).expr;
+                rewrite_expr_for_unannotated_domain_arch(&opt_expr, RewritePolarity::Positive)
             }
         })
         .collect();
@@ -331,7 +370,8 @@ pub fn federated_filter_metadata_with_summary<S: VaultStorage, N: AsRef<str> + S
 
     let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
         services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
-    let per_vault_exprs = prepare_federated_vault_exprs(&svc_refs, &spec.expr)?;
+    let per_vault_exprs =
+        prepare_federated_vault_exprs(&svc_refs, &spec.expr, spec.float_precision())?;
     let summary_only_page = FilterPageRequest::summary_only()
         .with_sort(sort_chain.primary())
         .with_sort_chain(sort_chain)
@@ -410,7 +450,8 @@ pub fn federated_explain_filter_metadata_with_mode<S: VaultStorage, N: AsRef<str
     }
     let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
         services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
-    let per_vault_exprs = prepare_federated_vault_exprs(&svc_refs, &spec.expr)?;
+    let per_vault_exprs =
+        prepare_federated_vault_exprs(&svc_refs, &spec.expr, spec.float_precision())?;
     let federated_vaults: Vec<crate::dsl::QueryExplainPlanDto> = svc_refs
         .iter()
         .enumerate()
@@ -677,7 +718,8 @@ pub fn federated_evaluate_vault_bitmaps_with_summary<S: VaultStorage, N: AsRef<s
 
     let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
         services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
-    let per_vault_exprs = prepare_federated_vault_exprs(&svc_refs, &spec.expr)?;
+    let per_vault_exprs =
+        prepare_federated_vault_exprs(&svc_refs, &spec.expr, spec.float_precision())?;
     let summary_only_page = FilterPageRequest::summary_only()
         .with_histograms(FilterHistogramPolicy::SkipHistograms)
         .with_float_precision(spec.float_precision());
@@ -862,7 +904,8 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage, N: AsRef<str> + S
 
     let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
         services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
-    let per_vault_exprs = prepare_federated_vault_exprs(&svc_refs, &spec.expr)?;
+    let per_vault_exprs =
+        prepare_federated_vault_exprs(&svc_refs, &spec.expr, spec.float_precision())?;
     let summary_page = FilterPageRequest::summary_only()
         .with_histograms(FilterHistogramPolicy::SkipHistograms)
         .with_float_precision(spec.float_precision());
@@ -974,7 +1017,8 @@ pub fn federated_materialize_filtered_cluster_page<S: VaultStorage, N: AsRef<str
     }
     let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
         services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
-    let per_vault_exprs = prepare_federated_vault_exprs(&svc_refs, &spec.expr)?;
+    let per_vault_exprs =
+        prepare_federated_vault_exprs(&svc_refs, &spec.expr, spec.float_precision())?;
 
     if cluster_page.sort == FilterClusterSortOrder::ClusterIdAsc {
         let per_vault_bm: Vec<(&str, &VaultService<S>, RoaringBitmap)> = svc_refs
@@ -1113,7 +1157,8 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage, N: AsRef<str> + 
     }
     let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
         services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
-    let per_vault_exprs = prepare_federated_vault_exprs(&svc_refs, &spec.expr)?;
+    let per_vault_exprs =
+        prepare_federated_vault_exprs(&svc_refs, &spec.expr, page.float_precision)?;
     let sort_chain = page.effective_sort_chain();
     let primary = sort_chain.primary();
     let is_ordinal = sort_chain.len() == 1
@@ -1241,7 +1286,8 @@ pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
 
     let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
         services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
-    let per_vault_exprs = prepare_federated_vault_exprs(&svc_refs, &spec.expr)?;
+    let per_vault_exprs =
+        prepare_federated_vault_exprs(&svc_refs, &spec.expr, page.float_precision)?;
     let sort_chain = page.effective_sort_chain();
     let primary = sort_chain.primary();
     let is_ordinal = sort_chain.len() == 1
@@ -2304,6 +2350,163 @@ mod tests {
             assert_eq!(paged_recs[1].accession, full_recs[3].accession);
         }
 
+        Ok(())
+    }
+
+    fn build_mixed_arch_test_services(
+        tmp: &tempfile::TempDir,
+    ) -> anyhow::Result<(
+        VaultService<pvault_storage::backend::LocalMmapStorage>,
+        VaultService<pvault_storage::backend::LocalMmapStorage>,
+    )> {
+        use pvault_core::types::{EntropyBin, TaxId, TopologyMode};
+        use pvault_ingest::parse_stockholm_stream;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        let unann_path = tmp.path().join("sprot_unann.pvault");
+        let seq: Vec<Residue> = "ACDEFGHIKLMNPQRSTVWY"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let mut wu = VaultWriter::new(TopologyMode::Monolithic);
+        for acc in ["sp|P10001|U1_HUMAN", "sp|P10002|U2_HUMAN"] {
+            wu.add_cluster(IngestCluster {
+                family_accession: String::new(),
+                family_id_name: String::new(),
+                col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+                centroid: seq.clone(),
+                members: vec![IngestMember::centroid(
+                    acc.to_owned(),
+                    "OS=Homo sapiens OX=9606".to_owned(),
+                    TaxId::new(9606),
+                    20,
+                )],
+            })?;
+        }
+        wu.finish(&unann_path)?;
+        let unann_svc = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+            &unann_path,
+        )?)?));
+        assert!(!vault_supports_domain_arch(&unann_svc));
+
+        let pfam_sto = concat!(
+            "# STOCKHOLM 1.0\n#=GF ID Pkinase\n#=GF AC PF00069.1\n",
+            "#=GS K1/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+            "K1/1-20 ACDEFGHIKLMNPQRSTVWY\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID 7tm_1\n#=GF AC PF00001.1\n",
+            "#=GS G1/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+            "G1/1-20 ACDEFGHIKLMNPQRSTVWY\n//\n",
+        );
+        let ann_path = tmp.path().join("pfam_ann.pvault");
+        let mut wa = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| wa.add_cluster(c))?;
+        wa.finish(&ann_path)?;
+        let ann_svc = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+            &ann_path,
+        )?)?));
+        assert!(vault_supports_domain_arch(&ann_svc));
+        Ok((unann_svc, ann_svc))
+    }
+
+    #[test]
+    fn test_federated_k3_not_clusters_of_and_chain_arch_rewrite_and_explain() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let (unann_svc, ann_svc) = build_mixed_arch_test_services(&tmp)?;
+        let services = [
+            ("sprot_unann", unann_svc.clone()),
+            ("pfam_ann", ann_svc.clone()),
+        ];
+
+        // A. Provably false inner conjunctions simplify to ALL on both vaults (execution + EXPLAIN)
+        for q in [
+            "NOT clusters_of(arch = 'PF00069' AND FALSE)",
+            "NOT clusters_of(arch = 'PF00069' AND len < 10 AND len > 20)",
+        ] {
+            let spec = MetadataFilterSpec::parse_where(Some(q))?;
+            assert_eq!(
+                federated_filter_metadata_with_summary(&services, &spec)?.matched_seq_count,
+                4
+            );
+            let plan = federated_explain_filter_metadata(
+                &services,
+                Some("sprot_unann UNION pfam_ann"),
+                &spec,
+                Some(q),
+            )?;
+            assert!(!plan.short_circuited_empty);
+            assert_eq!(plan.optimized_where, "ALL");
+            assert_eq!(plan.federated_vaults[0].optimized_where, "ALL");
+            assert!(!plan.federated_vaults[0].short_circuited_empty);
+            assert_eq!(plan.federated_vaults[1].optimized_where, "ALL");
+        }
+
+        // B. `NOT clusters_of(arch = 'PF00069' AND len > 65000)` -> `NOT clusters_of(len > 65000)`
+        let q_gt65k = "NOT clusters_of(arch = 'PF00069' AND len > 65000)";
+        let spec_gt65k = MetadataFilterSpec::parse_where(Some(q_gt65k))?;
+        assert_eq!(
+            federated_filter_metadata_with_summary(&services, &spec_gt65k)?.matched_seq_count,
+            4
+        );
+        let plan_gt65k = federated_explain_filter_metadata(
+            &services,
+            Some("sprot_unann UNION pfam_ann"),
+            &spec_gt65k,
+            Some(q_gt65k),
+        )?;
+        assert!(!plan_gt65k.federated_vaults[0].short_circuited_empty);
+        assert_eq!(
+            plan_gt65k.federated_vaults[0].optimized_where,
+            "NOT (clusters_of(len > 65000))"
+        );
+        assert!(FilterExpr::parse(&plan_gt65k.federated_vaults[0].optimized_where).is_ok());
+
+        // C. Genuinely unknown `NOT clusters_of(arch = 'PF00069')` remains Empty on unannotated vault
+        let q_unk = "NOT clusters_of(arch = 'PF00069')";
+        let spec_unk = MetadataFilterSpec::parse_where(Some(q_unk))?;
+        assert_eq!(
+            federated_filter_metadata_with_summary(&services, &spec_unk)?.matched_seq_count,
+            1
+        );
+        let plan_unk = federated_explain_filter_metadata(
+            &services,
+            Some("sprot_unann UNION pfam_ann"),
+            &spec_unk,
+            Some(q_unk),
+        )?;
+        assert!(plan_unk.federated_vaults[0].short_circuited_empty);
+        assert_eq!(plan_unk.federated_vaults[0].optimized_where, "FALSE");
+
+        // D. Programmatic `NOT chain(...)` + fail-closed all-unannotated check
+        let arch_pf = FilterExpr::parse("arch = 'PF00069'")?;
+        let not_chain_false = FilterExpr::Not(Box::new(FilterExpr::Chain(Box::new(
+            FilterExpr::And(vec![arch_pf.clone(), FilterExpr::Empty]),
+        ))));
+        assert_eq!(
+            federated_filter_metadata_with_summary(
+                &services,
+                &MetadataFilterSpec::new(not_chain_false)
+            )?
+            .matched_seq_count,
+            4
+        );
+        let not_chain_unk = FilterExpr::Not(Box::new(FilterExpr::Chain(Box::new(arch_pf))));
+        assert_eq!(
+            federated_filter_metadata_with_summary(
+                &services,
+                &MetadataFilterSpec::new(not_chain_unk)
+            )?
+            .matched_seq_count,
+            4
+        );
+        let all_unann = [("u1", unann_svc.clone()), ("u2", unann_svc)];
+        let spec_false =
+            MetadataFilterSpec::parse_where(Some("NOT clusters_of(arch = 'PF00069' AND FALSE)"))?;
+        assert!(federated_filter_metadata_with_summary(&all_unann, &spec_false).is_err());
         Ok(())
     }
 }

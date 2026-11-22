@@ -811,7 +811,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                     .flatten();
                 let mut norm: Vec<String> = values
                     .iter()
-                    .map(|v| v.trim().to_ascii_uppercase())
+                    .map(|v| v.as_str().to_ascii_uppercase())
                     .collect();
                 norm.sort_unstable();
                 norm.dedup();
@@ -1296,61 +1296,58 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 Self::scan_species_by_rank(meta, kr, |_, _| true)
             }
             StringMatchPredicate::Exact { pattern, .. } => {
-                let trimmed = pattern.trim();
-                if trimmed.is_empty() {
+                if pattern.is_empty() {
                     RoaringBitmap::new()
                 } else {
+                    // Gate `UniProtReferenceTable::lookup_mnemonic_tax_id` (which internally trims)
+                    // so boundary-whitespace literals never match trimmed mnemonics (`INV-SPECIES-MNEMONIC-UNIFIED-8`).
+                    let exact_slice: &[&str] = if pattern.trim() == pattern.as_str() {
+                        &[pattern.as_str()]
+                    } else {
+                        &[]
+                    };
                     Self::scan_species_with_matcher(
                         meta,
                         kr,
-                        Some(&[trimmed]),
-                        trimmed.bytes().all(|b| b.is_ascii_digit()),
-                        |cand| cand.eq_ignore_ascii_case(trimmed),
+                        Some(exact_slice),
+                        pattern.bytes().all(|b| b.is_ascii_digit()),
+                        |cand| cand.eq_ignore_ascii_case(pattern),
                     )
                 }
             }
             StringMatchPredicate::InSet { values, .. } => {
                 let terms: Vec<&str> = values
                     .iter()
-                    .map(|v| v.as_str().trim())
+                    .map(crate::dsl::ast::ExactLiteral::as_str)
                     .filter(|s| !s.is_empty())
                     .collect();
                 if terms.is_empty() {
                     RoaringBitmap::new()
                 } else {
+                    let exact_mnemonic_terms: Vec<&str> =
+                        terms.iter().copied().filter(|t| t.trim() == *t).collect();
                     let match_decimal = terms.iter().any(|t| t.bytes().all(|b| b.is_ascii_digit()));
-                    Self::scan_species_with_matcher(meta, kr, Some(&terms), match_decimal, |cand| {
-                        terms.iter().any(|t| cand.eq_ignore_ascii_case(t))
-                    })
+                    Self::scan_species_with_matcher(
+                        meta,
+                        kr,
+                        Some(&exact_mnemonic_terms),
+                        match_decimal,
+                        |cand| terms.iter().any(|t| cand.eq_ignore_ascii_case(t)),
+                    )
                 }
             }
             StringMatchPredicate::Prefix { prefix: raw, .. }
             | StringMatchPredicate::Suffix { suffix: raw, .. }
             | StringMatchPredicate::Contains { needle: raw, .. } => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    Self::scan_species_by_rank(meta, kr, |_, _| true)
+                if raw.is_empty() {
+                    RoaringBitmap::new()
                 } else {
-                    let norm_sp = match &pos_sp {
-                        StringMatchPredicate::Prefix { .. } => StringMatchPredicate::Prefix {
-                            prefix: trimmed.to_owned(),
-                            polarity: PredicatePolarity::Positive,
-                        },
-                        StringMatchPredicate::Suffix { .. } => StringMatchPredicate::Suffix {
-                            suffix: trimmed.to_owned(),
-                            polarity: PredicatePolarity::Positive,
-                        },
-                        _ => StringMatchPredicate::Contains {
-                            needle: trimmed.to_owned(),
-                            polarity: PredicatePolarity::Positive,
-                        },
-                    };
                     Self::scan_species_with_matcher(
                         meta,
                         kr,
                         None,
-                        trimmed.bytes().all(|b| b.is_ascii_digit()),
-                        |cand| norm_sp.matches_str(cand),
+                        raw.bytes().all(|b| b.is_ascii_digit()),
+                        |cand| pos_sp.matches_str(cand),
                     )
                 }
             }
@@ -1592,8 +1589,9 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         }
         let (pos_bm, polarity) = match sp {
             StringMatchPredicate::Exact { pattern, polarity } => {
-                let bm = reader
-                    .resolve_family_name(pattern)
+                let bm = (pattern.trim() == pattern.as_str())
+                    .then(|| reader.resolve_family_name(pattern))
+                    .flatten()
                     .and_then(|fid| reader.bitmap_for_family_arc(fid));
                 if *polarity == PredicatePolarity::Positive
                     && let Some(c) = candidates
@@ -1611,6 +1609,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             StringMatchPredicate::InSet { values, polarity } => {
                 let mut fids: Vec<FamilyId> = values
                     .iter()
+                    .filter(|v| v.as_str().trim() == v.as_str())
                     .filter_map(|v| reader.resolve_family_name(v))
                     .collect();
                 fids.sort_unstable();
@@ -1684,11 +1683,15 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let mut fids: Vec<FamilyId> = Vec::new();
         match &pos_sp {
             StringMatchPredicate::Exact { pattern, .. } => {
-                fids.extend(meta.resolve_all_family_names(pattern));
+                if pattern.trim() == pattern.as_str() {
+                    fids.extend(meta.resolve_all_family_names(pattern));
+                }
             }
             StringMatchPredicate::InSet { values, .. } => {
                 for v in values {
-                    fids.extend(meta.resolve_all_family_names(v.as_str()));
+                    if v.as_str().trim() == v.as_str() {
+                        fids.extend(meta.resolve_all_family_names(v.as_str()));
+                    }
                 }
             }
             StringMatchPredicate::Prefix { .. }
@@ -2136,10 +2139,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             if let Some(sid) = meta.lookup_accession(pat) {
                 bm.insert(sid.get());
             }
-            // Only invoke stem lookup for bare accession stems (never explicit `/start-end`
-            // domain slices or fully qualified `sp|...|...` pipe-delimited accessions,
-            // `INV-DSL-ACCESSION-STEM-EXACT-8`).
-            if !pat.contains('/') && !pat.contains('|') {
+            // Only invoke stem lookup for trimmed bare accession stems (never explicit `/start-end`
+            // domain slices, fully qualified `sp|...|...` pipe-delimited accessions, or
+            // boundary-whitespace-padded literals, `INV-DSL-ACCESSION-STEM-EXACT-8`).
+            if pat.trim() == pat && !pat.contains('/') && !pat.contains('|') {
                 for (sid, _) in meta.lookup_accession_stem(pat, NonZeroU32::MAX) {
                     bm.insert(sid.get());
                 }
@@ -2414,11 +2417,10 @@ fn find_gene_dict_exact_index(
     meta: &pvault_storage::metadata::MetadataIndex,
     raw: &str,
 ) -> Option<usize> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return None;
     }
-    let upper = trimmed.to_ascii_uppercase();
+    let upper = raw.to_ascii_uppercase();
     let needle = upper.as_bytes();
     let count = meta.gene_count();
     let (mut left, mut right) = (0usize, count);
@@ -2439,11 +2441,10 @@ fn collect_gene_dict_prefix_indices(
     raw_prefix: &str,
     out: &mut Vec<usize>,
 ) {
-    let trimmed = raw_prefix.trim();
-    if trimmed.is_empty() {
+    if raw_prefix.is_empty() {
         return;
     }
-    let upper = trimmed.to_ascii_uppercase();
+    let upper = raw_prefix.to_ascii_uppercase();
     let prefix_bytes = upper.as_bytes();
     let count = meta.gene_count();
     let (mut left, mut right) = (0usize, count);

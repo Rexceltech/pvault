@@ -497,6 +497,13 @@ fn expr_is_p3d_chain_tautology(expr: &FilterExpr) -> bool {
         FilterExpr::Pred(FieldPredicate::Has3d(cf)) => {
             cf.effective_filter() == ConformationFilter::With3dEnsemble
         }
+        FilterExpr::Pred(FieldPredicate::ChainCount(np)) => matches!(
+            np.exact_discrete_bounds(1, u32::MAX),
+            pvault_core::predicates::DiscreteBounds::Interval {
+                min: 1,
+                max: u32::MAX,
+            }
+        ),
         FilterExpr::Pred(FieldPredicate::SeqLen(np)) => is_u16_full_domain_tautology(np),
         FilterExpr::Not(inner) => expr_contradicts_p3d_chain_universe(inner),
         FilterExpr::Chain(inner) => expr_is_p3d_chain_tautology(inner),
@@ -512,6 +519,10 @@ fn expr_contradicts_p3d_chain_universe(expr: &FilterExpr) -> bool {
         FilterExpr::Pred(FieldPredicate::Has3d(cf)) => {
             cf.effective_filter() == ConformationFilter::Without3dEnsemble
         }
+        FilterExpr::Pred(FieldPredicate::ChainCount(np)) => matches!(
+            np.exact_discrete_bounds(1, u32::MAX),
+            pvault_core::predicates::DiscreteBounds::Empty
+        ),
         FilterExpr::Not(inner) => expr_is_p3d_chain_tautology(inner),
         FilterExpr::And(children) => children.iter().any(expr_contradicts_p3d_chain_universe),
         FilterExpr::Or(children) => {
@@ -525,8 +536,9 @@ fn expr_contradicts_p3d_chain_universe(expr: &FilterExpr) -> bool {
 
 /// Static contradiction check inside `FilterExpr::Protein(inner)` (`INV-P3D-PROTEIN-AUTHORITY-6`):
 /// Under Option A (`full_length_scope` = `FullLengthProtein`-owned chains only), every chain in
-/// `full_length_scope` and every joined protein row has `has_3d == true`, so `protein(has_3d = false)`,
-/// `protein(has_3d != true)`, `protein(NOT (has_3d = true))`, and `protein(NOT (chain(ALL)))`
+/// `full_length_scope` and every joined protein row has `has_3d == true` and `chain_count >= 1`,
+/// so `protein(has_3d = false)`, `protein(has_3d != true)`, `protein(NOT (has_3d = true))`,
+/// `protein(chain_count = 0)`, `protein(NOT (chain_count >= 1))`, and `protein(NOT (chain(ALL)))`
 /// are all identically unsatisfiable (`short_circuited_empty == true`).
 fn expr_contradicts_protein_scope(expr: &FilterExpr) -> bool {
     match expr {
@@ -534,6 +546,10 @@ fn expr_contradicts_protein_scope(expr: &FilterExpr) -> bool {
         FilterExpr::Pred(FieldPredicate::Has3d(cf)) => {
             cf.effective_filter() == ConformationFilter::Without3dEnsemble
         }
+        FilterExpr::Pred(FieldPredicate::ChainCount(np)) => matches!(
+            np.exact_discrete_bounds(1, u32::MAX),
+            pvault_core::predicates::DiscreteBounds::Empty
+        ),
         FilterExpr::Not(inner) => expr_is_p3d_chain_tautology(inner),
         FilterExpr::And(children) => children.iter().any(expr_contradicts_protein_scope),
         FilterExpr::Or(children) => {
@@ -2523,6 +2539,62 @@ mod tests {
             taut_neg.short_circuited_empty,
             "NOT (has_3d = true AND chain(len >= 0)) must short-circuit empty on FROM structures"
         );
+
+        // 4. `ChainCount` (`1..=u32::MAX`) contradictions/tautologies on FROM structures vs `.pvault`
+        for empty_q in [
+            "chain_count = 0",
+            "chain_count < 1",
+            "chain_count IN (0..1)",
+            "NOT (chain_count >= 1)",
+            "NOT (chain_count != 0)",
+            "protein(chain_count = 0)",
+            "protein(NOT (chain_count >= 1))",
+        ] {
+            let plan = build_p3d_chain_explain_plan(
+                &p3d,
+                &MetadataFilterSpec::parse_where(Some(empty_q))?,
+                Some(empty_q),
+            );
+            assert!(
+                plan.short_circuited_empty,
+                "FROM structures `{empty_q}` must report short_circuited_empty: true"
+            );
+            assert_eq!(plan.top_level_strategy, ExplainTopLevelStrategy::Empty);
+        }
+        for non_empty_q in [
+            "NOT protein(chain_count >= 1)",
+            "clusters_of(chain_count = 0)",
+        ] {
+            let plan = build_p3d_chain_explain_plan(
+                &p3d,
+                &MetadataFilterSpec::parse_where(Some(non_empty_q))?,
+                Some(non_empty_q),
+            );
+            assert!(
+                !plan.short_circuited_empty,
+                "FROM structures `{non_empty_q}` must NOT report short_circuited_empty: true"
+            );
+        }
+        for vault_non_empty in ["chain_count = 0", "protein(chain_count = 0)"] {
+            let plan = svc.explain_filter_metadata(
+                &MetadataFilterSpec::parse_where(Some(vault_non_empty))?,
+                Some("test"),
+                Some(vault_non_empty),
+            );
+            assert!(
+                !plan.short_circuited_empty,
+                ".pvault `{vault_non_empty}` must remain satisfiable"
+            );
+        }
+        for all_q in ["len NOT IN (100..101)", "cys NOT IN (0..1)"] {
+            let plan = build_p3d_chain_explain_plan(
+                &p3d,
+                &MetadataFilterSpec::parse_where(Some(all_q))?,
+                Some(all_q),
+            );
+            assert_eq!(plan.optimized_where, "ALL");
+            assert!(!plan.short_circuited_empty);
+        }
         Ok(())
     }
 

@@ -594,5 +594,10 @@ fn test_multi_key_ec_and_gene_prefix_bitmap_union_retains_overlapping_seq() -> a
         "SeqId(0) indexed under both BRCA1 and BRCA2 must be retained"
     );
     assert_eq!(gene_hits.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+    // Whitespace-only, empty, and trailing-space accession prefixes must match literally (0 hits)
+    assert!(idx.bitmap_for_accession_prefix(" ", None).is_empty());
+    assert!(idx.bitmap_for_accession_prefix("", None).is_empty());
+    assert!(idx.bitmap_for_accession_prefix("P00533 ", None).is_empty());
     Ok(())
 }

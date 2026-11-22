@@ -1853,17 +1853,39 @@ fn test_family_in_mixed_list_and_scientific_literal_lookahead() {
         "expected FamilyId for pure u32 list, got {pure_ids:?}"
     );
 
-    // Non-u32 numeric tokens (`1e23`, overflow, float) route cleanly to `FamilyName`
+    // Non-unsigned-integer numeric tokens (`1e23`, float, negative) and quoted strings route to `FamilyName`
     for q in [
         "family = 1e23",
         "family != 1e23",
-        "family = 99999999999999",
+        "family = 1.5",
+        "family = -1",
+        "family = '999999999999'",
+        "family IN ('999999999999')",
         "family IN (1, 1e23)",
+        "family = PF00069",
     ] {
         let parsed = FilterExpr::parse(q).unwrap_or_else(|e| panic!("`{q}` should parse: {e}"));
         assert!(
             matches!(parsed, FilterExpr::Pred(FieldPredicate::FamilyName(_))),
             "expected FamilyName fallback for `{q}`, got {parsed:?}"
+        );
+    }
+
+    // Unquoted overflowing unsigned integers route to `FamilyId` and fail with `Invalid unsigned integer`
+    for bad_overflow in [
+        "family = 999999999999",
+        "family != 999999999999",
+        "family >= 999999999999",
+        "family = 99999999999999",
+        "family IN (999999999999)",
+        "family IN (1, 999999999999)",
+    ] {
+        let err = FilterExpr::parse(bad_overflow)
+            .expect_err(&format!("`{bad_overflow}` must reject u32 overflow"))
+            .to_string();
+        assert!(
+            err.contains("Invalid unsigned integer"),
+            "expected `Invalid unsigned integer` for `{bad_overflow}`, got: {err}"
         );
     }
     assert!(FilterExpr::parse("family IN ()").is_err());
@@ -2351,5 +2373,46 @@ fn test_wave2_m4_wildcards_quote_escapes_and_reserved_vault_names() {
             quoted_union.from,
             QueryFromTarget::Vaults(vec!["sprot".to_owned(), lower])
         );
+    }
+}
+
+#[test]
+fn test_dsl_spot_fixes_non_negative_biophysical_fields_reject_negative_and_plus() {
+    let non_neg_fields = [
+        "cys",
+        "pro",
+        "trp_tyr",
+        "a280",
+        "pi",
+        "mw",
+        "aliphatic_index",
+        "seq_entropy",
+    ];
+    for field in non_neg_fields {
+        for bad in [
+            format!("{field} = -0.1"),
+            format!("{field} >= -1.0"),
+            format!("{field} BETWEEN -1.0 AND 3.0"),
+            format!("{field} IN (-1.0, 2.0)"),
+            format!("{field} = +1.0"),
+        ] {
+            let err = FilterExpr::parse(&bad)
+                .expect_err(&format!("`{bad}` must be rejected"))
+                .to_string();
+            assert!(
+                err.contains(">= 0.0") || err.contains("leading '+'"),
+                "expected clear non-negative error for `{bad}`, got: {err}"
+            );
+        }
+        for good in [
+            format!("{field} >= 0"),
+            format!("{field} = 0.0"),
+            format!("{field} BETWEEN 0.0 AND 3.0"),
+            format!("ABS({field} - 1.0) <= 2.0"),
+            format!("ABS({field} + 5.0) <= 2.0"),
+        ] {
+            FilterExpr::parse(&good)
+                .unwrap_or_else(|e| panic!("`{good}` should parse cleanly: {e}"));
+        }
     }
 }

@@ -45,18 +45,12 @@ fn is_strict_unsigned_digits(raw: &str) -> bool {
 }
 
 #[inline]
-fn is_pure_u32_number_token(tok: &Token<'_>) -> bool {
+fn is_unsigned_or_plus_digits_token(tok: &Token<'_>) -> bool {
     matches!(
         tok,
-        Token::Number(s) if is_strict_unsigned_digits(s) && s.parse::<u32>().is_ok()
-    )
-}
-
-#[inline]
-fn is_plus_prefixed_digits_token(tok: &Token<'_>) -> bool {
-    matches!(
-        tok,
-        Token::Number(s) if s.strip_prefix('+').is_some_and(is_strict_unsigned_digits)
+        Token::Number(s)
+            if is_strict_unsigned_digits(s)
+                || s.strip_prefix('+').is_some_and(is_strict_unsigned_digits)
     )
 }
 
@@ -76,11 +70,10 @@ impl<'a> Parser<'a> {
                 self.tokens.get(look + 1).map(|t| &t.tok),
                 Some(Token::DotDot | Token::DotDotEq)
             ),
-            Some(Token::Op(CompOp::Eq | CompOp::Ne)) => {
-                self.tokens.get(look + 1).is_some_and(|t| {
-                    is_pure_u32_number_token(&t.tok) || is_plus_prefixed_digits_token(&t.tok)
-                })
-            }
+            Some(Token::Op(CompOp::Eq | CompOp::Ne)) => self
+                .tokens
+                .get(look + 1)
+                .is_some_and(|t| is_unsigned_or_plus_digits_token(&t.tok)),
             Some(Token::Op(_)) => matches!(
                 self.tokens.get(look + 1).map(|t| &t.tok),
                 Some(Token::Number(_))
@@ -100,7 +93,7 @@ impl<'a> Parser<'a> {
                             self.tokens.get(look + 3).map(|t| &t.tok),
                             Some(Token::DotDot | Token::DotDotEq)
                         );
-                        is_num_interval || self.in_list_all_pure_u32_numbers(look + 2)
+                        is_num_interval || self.in_list_all_unsigned_or_plus_digits(look + 2)
                     }
                     _ => false,
                 }
@@ -109,13 +102,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn in_list_all_pure_u32_numbers(&self, start: usize) -> bool {
+    fn in_list_all_unsigned_or_plus_digits(&self, start: usize) -> bool {
         let mut pos = start;
         loop {
             let Some(item) = self.tokens.get(pos) else {
                 return false;
             };
-            if !(is_pure_u32_number_token(&item.tok) || is_plus_prefixed_digits_token(&item.tok)) {
+            if !is_unsigned_or_plus_digits_token(&item.tok) {
                 return false;
             }
             pos += 1;
@@ -2294,7 +2287,7 @@ pub(super) fn parse_unsigned_non_negative_f32(
 ) -> anyhow::Result<f32> {
     if raw.starts_with('+') {
         anyhow::bail!(
-            "Invalid unsigned count value '{raw}' for field '{field}' at byte offset {offset} (leading '+' is not allowed)"
+            "Invalid non-negative value '{raw}' for field '{field}' at byte offset {offset} (leading '+' is not allowed)"
         );
     }
     parse_non_negative_f32(field, raw, offset)
