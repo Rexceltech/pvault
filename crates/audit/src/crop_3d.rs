@@ -20,10 +20,10 @@ use pvault_3d::{
     PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_long_range_ca_contact_mask,
 };
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, DisorderSpanProvenance, IDR_UNION_GAP_BRIDGE_RESIDUES,
-    NDegronStabilityTier, ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto,
+    CleavageEvalOptions, ConstructCompartmentIntent, DisorderSpanProvenance,
+    IDR_UNION_GAP_BRIDGE_RESIDUES, NDegronStabilityTier, ProtectedCoreAnchor, SolubleCoreCropDto,
     TopologySpanDto, TopologySpanKind, classify_ecoli_exposed_n_terminus,
-    classify_eukaryotic_exposed_n_terminus, evaluate_cleavage_and_mature_profile_with_sp,
+    classify_eukaryotic_exposed_n_terminus, evaluate_cleavage_and_mature_profile_with_options,
 };
 use pvault_core::types::{CentroidCol0, ConstructSpan1, PolypeptideSlice, Residue};
 use pvault_query::reader::CladeConservationProfile;
@@ -55,6 +55,7 @@ pub(super) struct FourLayerCropInput<'a> {
     pub(super) spine: &'a PrecomputedChainSpine,
     pub(super) clade_profile: Option<&'a CladeConservationProfile>,
     pub(super) aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
+    pub(super) cleavage_opts: CleavageEvalOptions,
 }
 
 struct BioTargetWindow {
@@ -393,7 +394,7 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     } else if let Some(win) = resolve_bio_target_window(
         full_poly,
         input.intent,
-        input.spine.core.sp_override,
+        input.cleavage_opts,
         &crop,
         confirmed_mask,
     ) {
@@ -560,7 +561,7 @@ fn evaluate_4layer_3d_crop_with_template(
 fn resolve_bio_target_window(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
-    sp_override: SignalPeptideOverride,
+    cleavage_opts: CleavageEvalOptions,
     crop: &SolubleCoreCropDto,
     confirmed_mask: Option<&[bool]>,
 ) -> Option<BioTargetWindow> {
@@ -570,7 +571,7 @@ fn resolve_bio_target_window(
         return None;
     }
     let cleavage =
-        evaluate_cleavage_and_mature_profile_with_sp(construct_slice, intent, sp_override);
+        evaluate_cleavage_and_mature_profile_with_options(construct_slice, intent, cleavage_opts);
     let rec_start = crop.recommended_span.map_or(1, |s| s.start_1based());
     let rec_end = crop
         .recommended_span

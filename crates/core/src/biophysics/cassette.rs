@@ -198,6 +198,22 @@ const LONG_UNAMBIGUOUS_TAG_MOTIFS: [(&str, &[Residue]); 8] = [
     ("SpyTag", &SPYTAG001_MOTIF),
 ];
 
+/// Closed 2-variant policy controlling extreme C-terminal 4-aa `CaptureSelect` `C-tag` (`EPEA`)
+/// detection (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExtremeCTagPolicy {
+    /// Detect extreme C-terminal `EPEA` as `"C-term C-tag"` (default for engineered constructs).
+    #[default]
+    Detect = 1,
+    /// Suppress extreme C-terminal `EPEA` on verbatim full-length wild-type vault proteins
+    /// (e.g., human $\alpha$-synuclein `P37840`, whose native C-terminus ends in `EPEA`).
+    SuppressExactWildType = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ExtremeCTagPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ExtremeCTagPolicy>>() == 1);
+
 /// Site-specific protease recognition and scissile cleavage descriptor (`0`-based slice offsets).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ProteaseCutHit {
@@ -440,6 +456,15 @@ fn is_flag_embedded_enterokinase(residues: &[Residue], pos: usize) -> bool {
     pos >= 3 && residues[(pos - 3)..pos] == [Residue::D, Residue::Y, Residue::K]
 }
 
+/// Matches canonical site-specific recombinant N-terminal cleavage proteases (`TEV`, `HRV-3C`,
+/// `Thrombin`, `Factor Xa`, `Enterokinase`, `WELQut`) at `0`-based index `pos` in `residues`,
+/// returning `Some(ProteaseCutHit)` when the recognition motif and `P1'` rule hold.
+#[inline]
+#[must_use]
+pub fn match_site_specific_protease_at(residues: &[Residue], pos: usize) -> Option<ProteaseCutHit> {
+    match_protease_at(residues, pos, false)
+}
+
 fn match_protease_at(
     residues: &[Residue],
     pos: usize,
@@ -664,12 +689,15 @@ fn resolve_c_terminal_cassette(
     residues: &[Residue],
     n_synthetic_end: usize,
     n_claimed_end: usize,
+    c_tag_policy: ExtremeCTagPolicy,
 ) -> (Vec<CandidateTagSpan>, Option<ProteaseCutHit>, usize) {
     let seq_len = residues.len();
     let c_scan_start = seq_len
         .saturating_sub(TERMINAL_CASSETTE_SCAN_WINDOW)
         .max(n_claimed_end);
-    let raw_c_cands = collect_window_tag_candidates(residues, c_scan_start, seq_len, true);
+    let allow_extreme_c_tag = c_tag_policy == ExtremeCTagPolicy::Detect;
+    let raw_c_cands =
+        collect_window_tag_candidates(residues, c_scan_start, seq_len, allow_extreme_c_tag);
     let mut c_tags = filter_anchored_c_tags(raw_c_cands, seq_len);
     let min_c_start = n_claimed_end.saturating_add(MIN_MATURE_CORE_LEN);
     c_tags.retain(|t| t.start >= min_c_start);
@@ -716,10 +744,26 @@ fn resolve_c_terminal_cassette(
 
 /// Scans up to `64 aa` at both termini of `residues` for affinity/epitope tags and site-specific
 /// protease cleavage cassettes, supporting optional leading secretory signal-peptide anchoring (`outer_sp_end`).
+#[inline]
 #[must_use]
 pub fn scan_terminal_engineering_cassettes(
     residues: &[Residue],
     outer_sp_end: Option<u16>,
+) -> TerminalCassetteScan {
+    scan_terminal_engineering_cassettes_with_policy(
+        residues,
+        outer_sp_end,
+        ExtremeCTagPolicy::Detect,
+    )
+}
+
+/// Scans terminal engineering cassettes while honoring an explicit [`ExtremeCTagPolicy`]
+/// (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
+#[must_use]
+pub fn scan_terminal_engineering_cassettes_with_policy(
+    residues: &[Residue],
+    outer_sp_end: Option<u16>,
+    c_tag_policy: ExtremeCTagPolicy,
 ) -> TerminalCassetteScan {
     let seq_len = residues.len();
     if seq_len < MIN_MATURE_CORE_LEN {
@@ -731,8 +775,12 @@ pub fn scan_terminal_engineering_cassettes(
 
     let anchor_base = usize::from(outer_sp_end.unwrap_or(0));
     let n_res = resolve_n_terminal_cassette(residues, anchor_base);
-    let (c_tags, c_protease, c_synthetic_start) =
-        resolve_c_terminal_cassette(residues, n_res.synthetic_end, n_res.claimed_end);
+    let (c_tags, c_protease, c_synthetic_start) = resolve_c_terminal_cassette(
+        residues,
+        n_res.synthetic_end,
+        n_res.claimed_end,
+        c_tag_policy,
+    );
 
     let mut detected_tags = Vec::with_capacity(n_res.tags.len() + c_tags.len());
     for t in &n_res.tags {

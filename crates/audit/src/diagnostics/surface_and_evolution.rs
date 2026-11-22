@@ -118,6 +118,100 @@ fn format_free_cys_preview(surf: &ChainSurfaceAuditDto, total_free: usize) -> St
     }
 }
 
+fn append_disulfide_in_cytosolic_diagnostic(
+    chain: &ChainViabilityDto,
+    surf: &ChainSurfaceAuditDto,
+    total_ss: usize,
+    interchain_ss_cys: usize,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let span = surf.disulfide_pairs.first().and_then(|first_pair| {
+        let pair_lo = first_pair.res_i_1based.min(first_pair.res_j_1based);
+        let pair_hi = first_pair.res_i_1based.max(first_pair.res_j_1based);
+        ConstructSpan1::try_new(pair_lo, pair_hi)
+    });
+    let message = if total_ss > 0 {
+        let pairs_str = surf
+            .disulfide_pairs
+            .iter()
+            .map(|p| {
+                format!(
+                    "Cys{}-Cys{} ({:.2} Å)",
+                    p.res_i_1based, p.res_j_1based, p.cb_distance_a
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra_clause = if total_ss > surf.disulfide_pairs.len() {
+            format!(" (+{} more)", total_ss - surf.disulfide_pairs.len())
+        } else {
+            String::new()
+        };
+        let inter_clause = if interchain_ss_cys > 0 {
+            format!(" plus {interchain_ss_cys} inter-chain disulfide-bonded Cys")
+        } else {
+            String::new()
+        };
+        format!(
+            "{total_ss} structural disulfide bridge(s) detected in 3D ({pairs_str}{extra_clause}){inter_clause} under reducing Cytosolic intent; native disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+)."
+        )
+    } else {
+        format!(
+            "{interchain_ss_cys} inter-chain covalent disulfide-bonded cysteine(s) detected in 3D co-complex under reducing Cytosolic intent; inter-chain disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+)."
+        )
+    };
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            span,
+            "DISULFIDE_IN_CYTOSOLIC",
+            message,
+        )
+        .with_remediation(
+            "Express in an oxidizing cytoplasm strain (SHuffle / Origami trxB-/gor-) or switch compartment intent to Secreted.",
+        )
+        .with_action(DiagnosticActionKind::SwitchIntent, "secreted"),
+    );
+}
+
+fn append_multidomain_composite_projection_info(
+    chain: &ChainViabilityDto,
+    surf: &ChainSurfaceAuditDto,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    if surf.projected_domains.len() < 2 {
+        return;
+    }
+    let summary = surf
+        .projected_domains
+        .iter()
+        .map(|d| {
+            format!(
+                "aa {}..={} -> {} ({}, {}% id)",
+                d.query_span.start_1based(),
+                d.query_span.end_1based(),
+                d.template_accession,
+                d.template_source,
+                d.identity_pct
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    out.push(ConstructDiagnosticItemDto::for_chain(
+        chain,
+        ConstructDiagnosticSeverity::Info,
+        ConstructDiagnosticCategory::SurfaceAndDisulfide,
+        None,
+        "MULTIDOMAIN_COMPOSITE_3D_PROJECTION",
+        format!(
+            "Composite per-domain 3D projection evaluated {} independent domain templates ({summary}); cross-domain linker orientation and inter-domain 3D contacts are unmodeled.",
+            surf.projected_domains.len()
+        ),
+    ));
+}
+
 fn append_chain_3d_cys_and_disulfide_diagnostics(
     chain: &ChainViabilityDto,
     surf: &ChainSurfaceAuditDto,
@@ -175,49 +269,15 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
         .iter()
         .any(|cf| is_o2_labile_fes_hint(&cf.label));
     let total_ss = usize::from(surf.disulfide_pairs_total_count).max(surf.disulfide_pairs.len());
-    let disulfide_cytosolic_warn = total_ss > 0
+    let interchain_ss_cys = usize::from(surf.interchain_disulfide_cysteines_count);
+    let disulfide_cytosolic_warn = (total_ss > 0 || interchain_ss_cys > 0)
         && intent == ConstructCompartmentIntent::Cytosolic
         && !has_fes
         && !has_soft_thiolate_metal_cage(chain, surf);
     if disulfide_cytosolic_warn {
-        let span = surf.disulfide_pairs.first().and_then(|first_pair| {
-            let pair_lo = first_pair.res_i_1based.min(first_pair.res_j_1based);
-            let pair_hi = first_pair.res_i_1based.max(first_pair.res_j_1based);
-            ConstructSpan1::try_new(pair_lo, pair_hi)
-        });
-        let pairs_str = surf
-            .disulfide_pairs
-            .iter()
-            .map(|p| {
-                format!(
-                    "Cys{}-Cys{} ({:.2} Å)",
-                    p.res_i_1based, p.res_j_1based, p.cb_distance_a
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let extra_clause = if total_ss > surf.disulfide_pairs.len() {
-            format!(" (+{} more)", total_ss - surf.disulfide_pairs.len())
-        } else {
-            String::new()
-        };
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Warning,
-                ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                span,
-                "DISULFIDE_IN_CYTOSOLIC",
-                format!(
-                    "{total_ss} structural disulfide bridge(s) detected in 3D ({pairs_str}{extra_clause}) under reducing Cytosolic intent; native disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+)."
-                ),
-            )
-            .with_remediation(
-                "Express in an oxidizing cytoplasm strain (SHuffle / Origami trxB-/gor-) or switch compartment intent to Secreted.",
-            )
-            .with_action(DiagnosticActionKind::SwitchIntent, "secreted"),
-        );
+        append_disulfide_in_cytosolic_diagnostic(chain, surf, total_ss, interchain_ss_cys, out);
     }
+    append_multidomain_composite_projection_info(chain, surf, out);
     cys_diag || disulfide_cytosolic_warn
 }
 

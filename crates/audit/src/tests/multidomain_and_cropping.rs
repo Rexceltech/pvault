@@ -443,6 +443,7 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
         metal_coordinated_cysteines_count: 0,
         metal_coordinated_residues: Vec::new(),
         protected_interface_residues_count: 0,
+        ..ChainSurfaceAuditDto::default()
     };
     let mk_mut = |pos: u16, wt: char, tgt: char, dsap: f32| pvault_3d::ProssRescueMutationDto {
         position_1based: cpos(pos),
@@ -1327,6 +1328,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
             core,
             quaternary_interface_mask: vec![false; full_seq.len()],
             interchain_3d_mask: vec![false; full_seq.len()],
+            interchain_disulfide_mask: vec![false; full_seq.len()],
             cofactor_pocket_mask: vec![false; full_seq.len()],
             verified_3d_cofactors: Vec::new(),
         }
@@ -1352,6 +1354,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
         spine: &spine_msa,
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned),
+        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
     });
     assert!(!out_msa.crop.crop_applied);
     let msa_msg = out_msa.abstention_reason.expect("MSA abstention reason");
@@ -1372,6 +1375,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
         spine: &spine_mod,
         clade_profile: None,
         aligned_query_cols: None,
+        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
     });
     assert!(!out_mod.crop.crop_applied);
     let mod_msg = out_mod
@@ -1395,6 +1399,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
         spine: &spine_short,
         clade_profile: None,
         aligned_query_cols: None,
+        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
     });
     assert!(!out_short.crop.crop_applied);
     let short_msg = out_short

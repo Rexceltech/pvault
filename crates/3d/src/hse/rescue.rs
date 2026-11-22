@@ -370,16 +370,18 @@ pub fn detect_serp_crystallization_patches(
     detect_serp_crystallization_patches_with_gaps(atoms, hotspots, priors, quality_track, &[])
 }
 
-/// Polymer-gap-aware variant of [`detect_serp_crystallization_patches`]
-/// (`INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
+/// Polymer-gap-aware canonical scored `SERp` crystallization patch detector
+/// (`INV-D2-SERP-APPLICABILITY-5`, `INV-D3-MULTIDOMAIN-3D-PROJECTION-4`), returning surviving
+/// non-overlapping `(canonical_derewenda_carugo_argos_score, SerpPatchDto)` tuples sorted
+/// descending by score (tie-broken ascending by `span.start_1based()`).
 #[must_use]
-pub fn detect_serp_crystallization_patches_with_gaps(
+pub fn detect_serp_crystallization_patches_scored(
     atoms: &[BackboneResidueAtoms],
     hotspots: &[ResidueSpatialHotspot],
     priors: &[ResidueEvolutionaryPrior],
     quality_track: PerResidue3dQuality<'_>,
     gap_runs: &[PolymerGapRun],
-) -> Vec<SerpPatchDto> {
+) -> Vec<(f32, SerpPatchDto)> {
     let n = atoms.len().min(hotspots.len()).min(priors.len());
     if n < 3 {
         return Vec::new();
@@ -428,15 +430,41 @@ pub fn detect_serp_crystallization_patches_with_gaps(
 
     candidates.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-    let mut chosen: Vec<(usize, usize, SerpPatchDto)> = Vec::new();
-    for (start, end, _, patch) in candidates {
-        if chosen.iter().all(|&(cs, ce, _)| end <= cs || start >= ce) {
-            chosen.push((start, end, patch));
+    let mut chosen: Vec<(usize, usize, f32, SerpPatchDto)> = Vec::new();
+    for (start, end, score, patch) in candidates {
+        if chosen
+            .iter()
+            .all(|&(cs, ce, _, _)| end <= cs || start >= ce)
+        {
+            chosen.push((start, end, score, patch));
             if chosen.len() >= MAX_REPORTED_SERP_PATCHES {
                 break;
             }
         }
     }
-    chosen.sort_by_key(|c| c.0);
-    chosen.into_iter().map(|(_, _, p)| p).collect()
+    chosen.into_iter().map(|(_, _, s, p)| (s, p)).collect()
+}
+
+/// Polymer-gap-aware variant of [`detect_serp_crystallization_patches`]
+/// (`INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
+#[must_use]
+pub fn detect_serp_crystallization_patches_with_gaps(
+    atoms: &[BackboneResidueAtoms],
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+    quality_track: PerResidue3dQuality<'_>,
+    gap_runs: &[PolymerGapRun],
+) -> Vec<SerpPatchDto> {
+    let mut chosen: Vec<SerpPatchDto> = detect_serp_crystallization_patches_scored(
+        atoms,
+        hotspots,
+        priors,
+        quality_track,
+        gap_runs,
+    )
+    .into_iter()
+    .map(|(_, p)| p)
+    .collect();
+    chosen.sort_by_key(|p| p.span.start_1based());
+    chosen
 }

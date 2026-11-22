@@ -71,6 +71,7 @@ fn make_synthetic_chain_dto(
         metal_coordinated_cysteines_count: 0,
         metal_coordinated_residues: Vec::new(),
         protected_interface_residues_count: 0,
+        ..ChainSurfaceAuditDto::default()
     });
     ChainViabilityDto {
         chain_id,

@@ -486,6 +486,7 @@ fn build_spatial_summary_and_hotspots(
         folded_surface_residues_count: sap_out.folded_surface_residues_count,
         disulfide_pairs: cys_audit.disulfide_pairs,
         disulfide_pairs_total_count: cys_audit.disulfide_pairs_total_count,
+        interchain_disulfide_cysteines_count: cys_audit.interchain_disulfide_cysteines_count,
         exposed_free_cysteines: cys_audit.exposed_free_cysteines,
         exposed_free_cysteines_total_count: cys_audit.exposed_free_cysteines_total_count,
         buried_free_cysteines_count: cys_audit.buried_free_cysteines_count,

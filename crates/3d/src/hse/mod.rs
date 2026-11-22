@@ -14,6 +14,7 @@ mod cys_metal_solver;
 mod dto;
 mod exposure;
 mod holo_metal;
+mod interchain_disulfide;
 mod rescue;
 mod sap_electrostatics;
 #[cfg(test)]
@@ -55,9 +56,13 @@ pub use self::holo_metal::{
     build_holo_cofactor_metal_masks, partition_cofactor_contact_clusters,
     partition_metal_positions_into_knuckle_spans,
 };
+pub use self::interchain_disulfide::{
+    InterchainDisulfideChainInput, mark_interchain_3d_disulfide_pair,
+};
 pub use self::rescue::{
-    detect_serp_crystallization_patches, detect_serp_crystallization_patches_with_gaps,
-    propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
+    detect_serp_crystallization_patches, detect_serp_crystallization_patches_scored,
+    detect_serp_crystallization_patches_with_gaps, propose_pross_surface_rescue,
+    propose_pross_surface_rescue_ranked,
 };
 pub use self::sap_electrostatics::{
     SurfaceSapProfile, compute_surface_sap_profile, mark_interchain_3d_interface_pair,

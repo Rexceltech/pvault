@@ -198,6 +198,7 @@ fn merge_extra_cofactors(
 
 struct SpineMotifPartitionSpec<'a> {
     spine: &'a PrecomputedChainSpine,
+    verified_3d_cofactors: &'a [CofactorCode],
     construct_slice: PolypeptideSlice<'a>,
     intent: ConstructCompartmentIntent,
     has_signal_peptide: bool,
@@ -271,12 +272,12 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         metal_coordinated_residues: spec.metal_coordinated_residues,
         disulfide_bonded_residues: spec.disulfide_bonded_residues,
         has_full_cov_exp_pdb,
-        verified_3d_cofactors: &spec.spine.verified_3d_cofactors,
+        verified_3d_cofactors: spec.verified_3d_cofactors,
         pdom_sea_spans: spec.pdom_sea_spans,
         pdom_cofactors: spec.pdom_cofactors,
     };
     let mut out = partition_chain_motifs(&spec.spine.matched_motifs, &ctx);
-    for &cf in &spec.spine.verified_3d_cofactors {
+    for &cf in spec.verified_3d_cofactors {
         if let Some(ann) = annotation_from_verified_3d_code(cf) {
             upsert_cofactor_annotation(&mut out.cofactors, ann);
         }
@@ -315,8 +316,14 @@ pub(super) fn partition_and_merge_chain_motifs(
             v
         });
     disulfide_bonded_residues.shrink_to_fit();
+    let verified_3d_cofactors = if evo_3d.extra_verified_3d_cofactors.is_empty() {
+        input.spine.verified_3d_cofactors.as_slice()
+    } else {
+        evo_3d.extra_verified_3d_cofactors.as_slice()
+    };
     let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
         spine: input.spine,
+        verified_3d_cofactors,
         construct_slice: input.chain.as_polypeptide_slice(),
         intent: input.query.intent,
         has_signal_peptide: bio.has_signal_peptide,
@@ -889,12 +896,14 @@ mod tests {
             folded_surface_residues_count: 100,
             disulfide_pairs: Vec::new(),
             disulfide_pairs_total_count: disulfides,
+            interchain_disulfide_cysteines_count: 0,
             exposed_free_cysteines: Vec::new(),
             exposed_free_cysteines_total_count: 0,
             buried_free_cysteines_count: 0,
             metal_coordinated_cysteines_count: metal_cys,
             metal_coordinated_residues: Vec::new(),
             protected_interface_residues_count: 0,
+            projected_domains: Vec::new(),
         }
     }
 

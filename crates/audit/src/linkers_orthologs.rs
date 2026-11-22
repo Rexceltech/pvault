@@ -462,6 +462,13 @@ fn brick_slice_is_conserved(parent_slice: &[Residue], brick_seq: &[Residue]) -> 
     mapped * 5 >= min_len * 3 && conserved * 2 >= mapped
 }
 
+pub(super) struct PreDomakPdomResult {
+    pub(super) spans: Vec<LabeledDomainSpan>,
+    pub(super) sea_spans: Vec<pvault_core::types::ConstructSpan1>,
+    pub(super) cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
+    pub(super) has_outer_membrane_beta_barrel: bool,
+}
+
 pub(super) struct ChainDomainsAndLinkers {
     pub(super) domains: Vec<ConstructDomainSpanDto>,
     pub(super) pdom_sea_spans: Vec<pvault_core::types::ConstructSpan1>,
@@ -469,6 +476,248 @@ pub(super) struct ChainDomainsAndLinkers {
     pub(super) pdom_has_outer_membrane_beta_barrel: bool,
     pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
     pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
+}
+
+#[inline]
+fn pfam_base_token(name: &str) -> &str {
+    let trimmed = name.trim();
+    trimmed.split(['.', ' ']).next().unwrap_or(trimmed)
+}
+
+#[inline]
+fn is_sumo_rad60_pfam(name: &str) -> bool {
+    let base = pfam_base_token(name);
+    base.eq_ignore_ascii_case("PF11976") || name.trim().eq_ignore_ascii_case("Rad60-SLD")
+}
+
+#[inline]
+fn is_ubiquitin_fold_pfam(name: &str) -> bool {
+    let base = pfam_base_token(name);
+    base.eq_ignore_ascii_case("PF00240") || name.trim().eq_ignore_ascii_case("ubiquitin")
+}
+
+#[inline]
+fn is_mbp_pfam(name: &str) -> bool {
+    let base = pfam_base_token(name);
+    base.eq_ignore_ascii_case("PF01547") || name.trim().eq_ignore_ascii_case("SBP_bac_1")
+}
+
+#[inline]
+fn is_gst_n_pfam(name: &str) -> bool {
+    let base = pfam_base_token(name);
+    base.eq_ignore_ascii_case("PF02798") || name.trim().eq_ignore_ascii_case("GST_N")
+}
+
+#[inline]
+fn is_gst_c_pfam(name: &str) -> bool {
+    let base = pfam_base_token(name);
+    let trimmed = name.trim();
+    base.eq_ignore_ascii_case("PF00043")
+        || base.eq_ignore_ascii_case("PF14497")
+        || trimmed.eq_ignore_ascii_case("GST_C")
+        || trimmed.eq_ignore_ascii_case("GST_C_3")
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum LargeFusionTagKind {
+    SumoRad60,
+    SumoUbiquitinFold,
+    Mbp,
+    Gst,
+}
+
+impl LargeFusionTagKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::SumoRad60 | Self::SumoUbiquitinFold => "N-term SUMO",
+            Self::Mbp => "N-term MBP",
+            Self::Gst => "N-term GST",
+        }
+    }
+}
+
+fn find_ulp1_sumo_cut(
+    residues: &[Residue],
+    dom_end_1b: usize,
+    require_sumo_tail: bool,
+) -> Option<(usize, usize)> {
+    let scan_start = dom_end_1b.saturating_sub(2);
+    let scan_end = dom_end_1b.saturating_add(20).min(residues.len());
+    for pos in scan_start..scan_end {
+        if pos + 2 >= residues.len() {
+            break;
+        }
+        if residues[pos] != Residue::G
+            || residues[pos + 1] != Residue::G
+            || residues[pos + 2] == Residue::P
+        {
+            continue;
+        }
+        if require_sumo_tail {
+            // Canonical SUMO C-terminal tail `[QET][ITVA]GG↓[^P]` (e.g., SMT3 `EQIGG`,
+            // SUMO1 `EQTGG`, SUMO2/3 `QQVGG`) strictly excluding native polyubiquitin `LRLRGG`.
+            if pos < 2
+                || !matches!(residues[pos - 2], Residue::Q | Residue::E | Residue::T)
+                || !matches!(
+                    residues[pos - 1],
+                    Residue::I | Residue::T | Residue::V | Residue::A
+                )
+            {
+                continue;
+            }
+        }
+        return Some((pos + 2, pos + 2));
+    }
+    None
+}
+
+fn find_downstream_protease_cut(
+    residues: &[Residue],
+    scan_start: usize,
+    scan_end: usize,
+    min_scissile_cut: usize,
+) -> Option<pvault_core::biophysics::ProteaseCutHit> {
+    let limit = scan_end.min(residues.len());
+    for pos in scan_start..limit {
+        if let Some(hit) = pvault_core::biophysics::match_site_specific_protease_at(residues, pos)
+            && hit.scissile_cut > min_scissile_cut
+            && hit.motif_recognition_end <= limit
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn has_non_tag_downstream_cargo(
+    seq_len: usize,
+    scissile_cut: usize,
+    tag_dom_end: usize,
+    tag_cover_end: Option<usize>,
+    pdom_spans: &[LabeledDomainSpan],
+    domain_cover: &[&TransitiveClusterHit],
+) -> bool {
+    const MIN_CARGO_AA: usize = 30;
+    if seq_len.saturating_sub(scissile_cut) < MIN_CARGO_AA {
+        return false;
+    }
+    let cover_has_downstream_domain = domain_cover.len() >= 2
+        && domain_cover
+            .iter()
+            .any(|h| usize::from(h.query_span.end_1based()) >= scissile_cut + MIN_CARGO_AA);
+    let pdom_has_downstream_domain = pdom_spans.iter().any(|d| {
+        usize::from(d.span[0]) > tag_dom_end
+            && usize::from(d.span[1]) >= scissile_cut + 25
+            && !d.family_name.as_deref().is_some_and(is_gst_c_pfam)
+    });
+    let extends_past_tag_cluster =
+        tag_cover_end.is_some_and(|ce| seq_len.saturating_sub(ce) >= MIN_CARGO_AA);
+    cover_has_downstream_domain || pdom_has_downstream_domain || extends_past_tag_cluster
+}
+
+/// Deterministic `.pdom`-backed N-terminal large solubility fusion tag detector (`SUMO`, `MBP`,
+/// compound `GST_N`+`GST_C`) gated strictly on N-terminal placement + canonical downstream
+/// protease cleavage + `>= 30 aa` non-tag downstream cargo (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
+pub(super) fn detect_deterministic_large_n_fusion_tag(
+    construct_slice: pvault_core::types::PolypeptideSlice<'_>,
+    sp_override: pvault_core::biophysics::SignalPeptideOverride,
+    pdom_spans: &[LabeledDomainSpan],
+    domain_cover: &[&TransitiveClusterHit],
+) -> Option<pvault_core::biophysics::LargeFusionTagHit> {
+    let residues = construct_slice.residues();
+    if residues.len() < 80 || pdom_spans.is_empty() {
+        return None;
+    }
+    let resolved_sp =
+        pvault_core::biophysics::resolve_signal_peptide_residues(construct_slice, sp_override);
+    let outer_sp = (resolved_sp.cleavage_end > 0).then_some(resolved_sp.cleavage_end);
+    let cassette = pvault_core::biophysics::scan_terminal_engineering_cassettes(residues, outer_sp);
+    let n_cassette_end = cassette
+        .n_synthetic_end
+        .max(usize::from(outer_sp.unwrap_or(0)));
+
+    let mut ordered: Vec<&LabeledDomainSpan> = pdom_spans.iter().collect();
+    ordered.sort_unstable_by_key(|d| d.span);
+
+    for dom in &ordered {
+        let Some(fname) = dom.family_name.as_deref() else {
+            continue;
+        };
+        let dom_start = usize::from(dom.span[0]);
+        let mut tag_dom_end = usize::from(dom.span[1]);
+        let kind = if is_sumo_rad60_pfam(fname) && dom_start <= n_cassette_end + 30 {
+            LargeFusionTagKind::SumoRad60
+        } else if is_ubiquitin_fold_pfam(fname) && dom_start <= n_cassette_end + 30 {
+            LargeFusionTagKind::SumoUbiquitinFold
+        } else if is_mbp_pfam(fname) && dom_start <= n_cassette_end + 45 {
+            LargeFusionTagKind::Mbp
+        } else if is_gst_n_pfam(fname) && dom_start <= n_cassette_end + 25 {
+            if let Some(gst_c) = ordered.iter().find(|other| {
+                other.family_name.as_deref().is_some_and(is_gst_c_pfam)
+                    && usize::from(other.span[0]) >= tag_dom_end
+                    && usize::from(other.span[0]) <= tag_dom_end + 60
+            }) {
+                tag_dom_end = usize::from(gst_c.span[1]);
+            }
+            LargeFusionTagKind::Gst
+        } else {
+            continue;
+        };
+
+        let tag_cover_end = domain_cover
+            .iter()
+            .find(|h| {
+                usize::from(h.query_span.start_1based()) <= tag_dom_end
+                    && usize::from(h.query_span.end_1based()) >= dom_start
+            })
+            .map(|h| usize::from(h.query_span.end_1based()));
+
+        let cut_opt: Option<(&'static str, usize, usize)> = match kind {
+            LargeFusionTagKind::SumoRad60 | LargeFusionTagKind::SumoUbiquitinFold => {
+                let require_tail = kind == LargeFusionTagKind::SumoUbiquitinFold;
+                find_ulp1_sumo_cut(residues, tag_dom_end, require_tail)
+                    .map(|(cut, rec_end)| ("Ulp1 (SUMO GG↓X)", cut, rec_end))
+                    .or_else(|| {
+                        let scan_end = tag_dom_end
+                            .saturating_add(32)
+                            .max(tag_cover_end.unwrap_or(0).saturating_add(32));
+                        find_downstream_protease_cut(residues, tag_dom_end, scan_end, tag_dom_end)
+                            .map(|h| (h.label, h.scissile_cut, h.motif_recognition_end))
+                    })
+            }
+            LargeFusionTagKind::Mbp | LargeFusionTagKind::Gst => {
+                let max_after_dom = if kind == LargeFusionTagKind::Mbp {
+                    115
+                } else {
+                    85
+                };
+                let scan_end = tag_dom_end
+                    .saturating_add(max_after_dom)
+                    .max(tag_cover_end.unwrap_or(0).saturating_add(32));
+                find_downstream_protease_cut(residues, tag_dom_end, scan_end, tag_dom_end)
+                    .map(|h| (h.label, h.scissile_cut, h.motif_recognition_end))
+            }
+        };
+
+        if let Some((protease_label, scissile_cut, motif_recognition_end)) = cut_opt
+            && has_non_tag_downstream_cargo(
+                residues.len(),
+                scissile_cut,
+                tag_dom_end,
+                tag_cover_end,
+                pdom_spans,
+                domain_cover,
+            )
+        {
+            return Some(pvault_core::biophysics::LargeFusionTagHit {
+                tag_label: kind.label(),
+                protease_label,
+                scissile_cut,
+                motif_recognition_end,
+            });
+        }
+    }
+    None
 }
 
 #[inline]
@@ -683,13 +932,77 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             })
     }
 
-    pub(super) fn evaluate_chain_domains_and_linkers(
+    fn collect_high_id_cluster_sibling_stems(
+        self,
+        cluster_id: ClusterId,
+        exclude_sid: Option<SeqId>,
+    ) -> Vec<String> {
+        let view = self.reader().index_view();
+        let meta = self.reader().metadata();
+        let range = view.cluster_seq_id_range(cluster_id);
+        let mut stems = Vec::new();
+        let mut added_members = 0usize;
+        for raw_sid in range.take(32) {
+            let Some(sid) = SeqId::new(raw_sid) else {
+                continue;
+            };
+            if Some(sid) == exclude_sid {
+                continue;
+            }
+            let Some(entry) = view.seq_entry(sid) else {
+                continue;
+            };
+            if entry.pct_id_to_centroid < 90 || entry.cov_to_centroid < 85 {
+                continue;
+            }
+            if let Ok(acc) = meta.get_accession(sid) {
+                push_expanded_query_stems(&mut stems, &acc);
+                added_members += 1;
+                if added_members >= 8 {
+                    break;
+                }
+            }
+        }
+        stems
+    }
+
+    fn resolve_pdom_with_sibling_fallback(
+        self,
+        residues: &[Residue],
+        primary_sids: (Option<SeqId>, Option<SeqId>),
+        candidate_stems: &[String],
+        cluster_id: Option<ClusterId>,
+        spine: &PrecomputedChainSpine,
+    ) -> Vec<LabeledDomainSpan> {
+        let found =
+            self.resolve_and_project_pdom_domains(residues, primary_sids, candidate_stems, spine);
+        if !found.is_empty() {
+            return found;
+        }
+        let Some(cid) = cluster_id.or_else(|| {
+            primary_sids
+                .1
+                .and_then(|sid| self.reader().index_view().cluster_id_for_seq(sid))
+        }) else {
+            return Vec::new();
+        };
+        let sib_stems = self.collect_high_id_cluster_sibling_stems(cid, primary_sids.1);
+        if sib_stems.is_empty() {
+            return Vec::new();
+        }
+        self.resolve_and_project_pdom_domains(residues, primary_sids, &sib_stems, spine)
+    }
+
+    /// Stage 1 (pre-crop / pre-cleavage): resolves pre-DOMAK `.pdom` Pfam domains across the
+    /// primary match and (on multi-domain chimeras) across all `domain_cover` windows, rebasing
+    /// window-local spans by `+ win_s0` (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
+    pub(super) fn resolve_pre_domak_pdom_domains(
         self,
         chain: &ParsedFastaChain,
         ctx: DomainEvalChainContext<'_>,
         spine: &PrecomputedChainSpine,
-        target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
-    ) -> ChainDomainsAndLinkers {
+        domain_cover: &[&TransitiveClusterHit],
+    ) -> PreDomakPdomResult {
         let matched_sid = ctx.matched_seq_id.and_then(SeqId::new);
         let preferred_exact_sid = self.resolve_preferred_exact_chain_sid(
             chain,
@@ -699,14 +1012,79 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
         let candidate_stems =
             self.collect_domain_lookup_stems(chain, ctx, preferred_exact_sid, spine);
-        let pdom_spans = self.resolve_and_project_pdom_domains(
+        let mut pdom_spans = self.resolve_pdom_with_sibling_fallback(
             &chain.residues,
             (preferred_exact_sid, matched_sid),
             &candidate_stems,
+            None,
             spine,
         );
-        let (pdom_sea_spans, pdom_cofactors, pdom_has_outer_membrane_beta_barrel) =
+
+        if domain_cover.len() > 1 {
+            let windows =
+                super::chain_eval::compute_domain_cover_windows(domain_cover, chain.residues.len());
+            for (&hit, &(win_s0, win_e0)) in domain_cover.iter().zip(&windows) {
+                if win_e0 <= win_s0 {
+                    continue;
+                }
+                let win_s1 = u16::try_from(win_s0.saturating_add(1)).unwrap_or(u16::MAX);
+                let win_e1 = u16::try_from(win_e0).unwrap_or(u16::MAX);
+                if pdom_spans
+                    .iter()
+                    .any(|d| d.span[0] <= win_e1 && d.span[1] >= win_s1)
+                {
+                    continue;
+                }
+                let mut win_stems = Vec::new();
+                if let Ok(acc) = self.reader().metadata().get_accession(hit.centroid_seq_id) {
+                    push_expanded_query_stems(&mut win_stems, &acc);
+                }
+                self.expand_stem_bridges_into(&mut win_stems, 0);
+                let win_spans = self.resolve_pdom_with_sibling_fallback(
+                    &chain.residues[win_s0..win_e0],
+                    (None, Some(hit.centroid_seq_id)),
+                    &win_stems,
+                    Some(hit.cluster_id),
+                    spine,
+                );
+                let off_u16 = u16::try_from(win_s0).unwrap_or(u16::MAX);
+                for mut sp in win_spans {
+                    sp.span[0] = sp.span[0].saturating_add(off_u16);
+                    sp.span[1] = sp.span[1].saturating_add(off_u16);
+                    pdom_spans.push(sp);
+                }
+            }
+            pdom_spans =
+                normalize_non_overlapping_labeled_domains(pdom_spans, chain.residues.len());
+        }
+
+        let (sea_spans, cofactors, has_outer_membrane_beta_barrel) =
             extract_pre_domak_pdom_annotations(&pdom_spans);
+        PreDomakPdomResult {
+            spans: pdom_spans,
+            sea_spans,
+            cofactors,
+            has_outer_membrane_beta_barrel,
+        }
+    }
+
+    /// Stage 2 (post-cleavage): runs DOMAK 3D segmentation when `.pdom` has `< 2` domains,
+    /// normalizes domain DTOs, evaluates inter-domain linkers bounded by `target_core_bounds`,
+    /// and computes template point mutations.
+    pub(super) fn finalize_chain_domains_and_linkers(
+        self,
+        chain: &ParsedFastaChain,
+        ctx: DomainEvalChainContext<'_>,
+        spine: &PrecomputedChainSpine,
+        pre_domak: PreDomakPdomResult,
+        target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
+    ) -> ChainDomainsAndLinkers {
+        let PreDomakPdomResult {
+            spans: pdom_spans,
+            sea_spans: pdom_sea_spans,
+            cofactors: pdom_cofactors,
+            has_outer_membrane_beta_barrel: pdom_has_outer_membrane_beta_barrel,
+        } = pre_domak;
         let mut domain_source = (!pdom_spans.is_empty()).then_some(ConstructDomainSource::PfamPdom);
         let mut raw_labeled = pdom_spans;
 

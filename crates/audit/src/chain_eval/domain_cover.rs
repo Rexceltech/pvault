@@ -281,12 +281,24 @@ fn build_multidomain_fitness_outcome(
     }
 }
 
+/// Cached per-domain clade profile, hoisted epistasis table, and window-local aligned columns
+/// reused by composite multi-domain `.p3d` projection with zero duplicate alignment or MSA hoisting
+/// (`INV-D3-MULTIDOMAIN-3D-PROJECTION-4`, `INV-A2-4`).
+pub(crate) struct CachedDomainEvoEntry {
+    pub(crate) window: (usize, usize),
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) clade_profile: CladeConservationProfile,
+    pub(crate) hoisted: HoistedClusterEpistasisTable,
+    pub(crate) aligned_win_cols: Option<Vec<Option<CentroidCol0>>>,
+}
+
 fn finalize_multidomain_evo_extras(
     any_evaluated: bool,
     mut merged_violations: Vec<ConstructColumnViolationDto>,
     fitness: FitnessEvalOutcome,
     clade_conservation_status: super::CladeConservationStatus,
     primary_bundle: Option<PrimaryDomainEvoBundle>,
+    domain_evo_cache: Vec<CachedDomainEvoEntry>,
 ) -> (
     ChainEvolutionaryAnd3dExtras,
     Option<(
@@ -320,6 +332,7 @@ fn finalize_multidomain_evo_extras(
                 clade_neff,
                 clade_profile: Some(primary.clade_profile),
                 aligned_query_cols: primary.aligned_query_cols,
+                domain_evo_cache,
                 ..ChainEvolutionaryAnd3dExtras::default()
             },
             Some((
@@ -337,6 +350,7 @@ fn finalize_multidomain_evo_extras(
                 fitness_abstained_centroid: fitness.fitness_abstained_centroid,
                 fitness_abstained_shallow_neff: fitness.fitness_abstained_shallow_neff,
                 clade_conservation_status,
+                domain_evo_cache,
                 ..ChainEvolutionaryAnd3dExtras::default()
             },
             None,
@@ -374,6 +388,7 @@ struct MultiDomainEvalState {
     max_domain_neff: f32,
     max_domain_matched_seqs: usize,
     primary_bundle: Option<PrimaryDomainEvoBundle>,
+    domain_evo_cache: Vec<CachedDomainEvoEntry>,
 }
 
 struct MultidomainWindowEvalInput<'a> {
@@ -442,6 +457,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         state.total_exact += w_exact;
         state.total_denom += w_denom;
         merge_window_violations(&mut state.merged_violations, win_viols);
+        state.domain_evo_cache.push(CachedDomainEvoEntry {
+            window: (win_s0, win_e0),
+            cluster_id: args.cluster_id,
+            clade_profile: args.clade_profile.clone(),
+            hoisted: args.hoisted.clone(),
+            aligned_win_cols: win_cols_opt.clone(),
+        });
         if args.is_primary {
             state.primary_bundle = Some(PrimaryDomainEvoBundle::from_window(
                 args.clade_profile,
@@ -532,6 +554,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             fitness_outcome,
             clade_conservation_status,
             state.primary_bundle,
+            state.domain_evo_cache,
         )
     }
 

@@ -986,6 +986,8 @@ fn compact_chain_stage1(ch: &mut McpChainViabilityWire, is_single_chain: bool) {
         let cap = if is_single_chain { 2 } else { 1 };
         surf.exposed_free_cysteines.truncate(cap);
         surf.disulfide_pairs.truncate(cap);
+        surf.projected_domains
+            .truncate(if is_single_chain { 4 } else { 2 });
     }
     if let Some(ref mut rescue) = ch.construct_rescue {
         let max_variant_muts = ch
@@ -1028,6 +1030,7 @@ fn compact_duplicate_chain_stage1(ch: &mut McpChainViabilityWire) {
             .max(u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX));
         surf.exposed_free_cysteines.truncate(1);
         surf.disulfide_pairs.truncate(1);
+        surf.projected_domains.clear();
     }
 }
 
@@ -1132,6 +1135,7 @@ fn apply_stage2b_trim_multimer_epistasis_and_warning_remediations(
                 .max(u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX));
             surf.exposed_free_cysteines.clear();
             surf.disulfide_pairs.clear();
+            surf.projected_domains.clear();
         }
     }
 }
@@ -2168,5 +2172,67 @@ mod tests {
             usize::try_from(val16["diagnostics_truncated_count"].as_u64().unwrap_or(0))
                 .expect("u64 fits");
         assert_eq!(retained_16 + truncated_16, stage0_diags_16);
+    }
+
+    #[test]
+    fn d3_7_projected_domains_zero_byte_omission_and_stage1_stage2b_compaction() {
+        let mut rep = make_stage2_test_report();
+        // Single-template chain with empty projected_domains must omit key (0 B)
+        let mut resp0 =
+            McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, rep.clone());
+        let val0 = compact_evaluate_construct_for_id(&mut resp0, &json!(301)).expect("stage 0");
+        assert!(
+            val0["chains"][0]["surface_audit"]
+                .get("projected_domains")
+                .is_none()
+        );
+        assert!(
+            val0["chains"][0]["surface_audit"]
+                .get("interchain_disulfide_cysteines_count")
+                .is_none()
+        );
+
+        // Multi-domain chain with 6 projected_domains + 1 interchain disulfide Cys
+        let domains: Vec<pvault_audit::ProjectedDomainTemplateDto> = (0..6u16)
+            .map(|k| pvault_audit::ProjectedDomainTemplateDto {
+                query_span: pvault_core::types::ConstructSpan1::from_raw_1based(
+                    k * 10 + 1,
+                    (k + 1) * 10,
+                )
+                .expect("span"),
+                template_accession: format!("1DM{k}_A"),
+                template_source: "pdb100".to_owned(),
+                identity_pct: 95,
+                mapped_residues: 10,
+            })
+            .collect();
+        if let Some(ref mut surf) = rep.chains[0].surface_audit {
+            surf.interchain_disulfide_cysteines_count = 1;
+            surf.projected_domains = domains;
+        }
+        let mut resp = McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, rep);
+        let orig_cnt = resp.report.diagnostics.len();
+        apply_stage1_construct_compaction(&mut resp, orig_cnt);
+        let stage1_val = serde_json::to_value(&resp).expect("stage 1 json");
+        assert_eq!(
+            stage1_val["chains"][0]["surface_audit"]["projected_domains"]
+                .as_array()
+                .map(Vec::len),
+            Some(4),
+            "Stage 1 must truncate single-chain projected_domains to 4"
+        );
+        assert_eq!(
+            stage1_val["chains"][0]["surface_audit"]["interchain_disulfide_cysteines_count"],
+            1
+        );
+
+        apply_stage2b_trim_multimer_epistasis_and_warning_remediations(&mut resp, orig_cnt);
+        let stage2b_val = serde_json::to_value(&resp).expect("stage 2b json");
+        assert!(
+            stage2b_val["chains"][0]["surface_audit"]
+                .get("projected_domains")
+                .is_none(),
+            "Stage 2b must clear projected_domains before dropping Warning/Error diagnostics"
+        );
     }
 }

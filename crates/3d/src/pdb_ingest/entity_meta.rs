@@ -219,6 +219,23 @@ pub(super) struct PendingScalarEntitySrc {
 }
 
 #[derive(Default)]
+pub(super) struct PendingScalarStructRef {
+    pub(super) ref_id: String,
+    pub(super) entity_id: String,
+    pub(super) db_name: String,
+    pub(super) db_accession: String,
+    pub(super) db_code: String,
+}
+
+#[derive(Default)]
+pub(super) struct PendingScalarStructRefSeq {
+    pub(super) ref_id: String,
+    pub(super) strand_id: String,
+    pub(super) db_accession: String,
+    pub(super) ref_align: ChainRefAlignment,
+}
+
+#[derive(Default)]
 pub(super) struct ExtractedStructureMeta {
     pub(super) entry_id: String,
     pub(super) db_name: String,
@@ -243,6 +260,8 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) pending_kv_assembly_gen: PendingKvAssemblyGen,
     pub(super) pending_scalar_src_nat: PendingScalarEntitySrc,
     pub(super) pending_scalar_src_gen: PendingScalarEntitySrc,
+    pub(super) pending_scalar_struct_ref: PendingScalarStructRef,
+    pub(super) pending_scalar_struct_ref_seq: PendingScalarStructRefSeq,
 }
 
 #[inline]
@@ -324,6 +343,7 @@ impl ExtractedStructureMeta {
                 self.gene_name = src.gene_name;
             }
         }
+        self.finalize_scalar_struct_refs();
     }
 
     pub(super) fn upsert_entity_mut(&mut self, entity_id: &str) -> &mut PerEntityExtractedMeta {
@@ -367,11 +387,84 @@ impl ExtractedStructureMeta {
         &mut self.chains[last]
     }
 
+    /// Commits any pending scalar `_struct_ref.*` and `_struct_ref_seq.*` key-value blocks
+    /// into `self.struct_refs` and `self.chains` prior to chain resolution
+    /// (`INV-D3-PER-ENTITY-DBREF-ISOLATION-3`).
+    pub(super) fn finalize_scalar_struct_refs(&mut self) {
+        let sref = core::mem::take(&mut self.pending_scalar_struct_ref);
+        let has_sref = !sref.ref_id.is_empty()
+            || !sref.entity_id.is_empty()
+            || !sref.db_name.is_empty()
+            || !sref.db_accession.is_empty()
+            || !sref.db_code.is_empty();
+        if has_sref {
+            let ref_id = if sref.ref_id.is_empty() {
+                "1"
+            } else {
+                sref.ref_id.as_str()
+            };
+            let is_unp = is_uniprot_db_name(&sref.db_name);
+            let sr = self.upsert_struct_ref_mut(ref_id);
+            sr.is_uniprot = is_unp;
+            if !sref.entity_id.is_empty() && sr.entity_id.is_empty() {
+                sr.entity_id = sref.entity_id;
+            }
+            if is_unp {
+                if !sref.db_accession.is_empty() && sr.db_accession.is_empty() {
+                    sr.db_accession = sref.db_accession;
+                }
+                if !sref.db_code.is_empty() && sr.db_code.is_empty() {
+                    sr.db_code = sref.db_code;
+                }
+            }
+        }
+
+        let sseq = core::mem::take(&mut self.pending_scalar_struct_ref_seq);
+        if !sseq.strand_id.is_empty() {
+            let ref_is_unp = if sseq.ref_id.is_empty() {
+                is_uniprot_db_name(&self.db_name)
+            } else {
+                self.struct_refs
+                    .iter()
+                    .find(|r| r.ref_id == sseq.ref_id)
+                    .is_none_or(|r| r.is_uniprot)
+            };
+            let ce = self.upsert_chain_mut(&sseq.strand_id);
+            if ce.ref_id.is_empty() && !sseq.ref_id.is_empty() {
+                ce.ref_id = sseq.ref_id;
+            }
+            if ref_is_unp {
+                if ce.db_accession.is_empty() && !sseq.db_accession.is_empty() {
+                    ce.db_accession = sseq.db_accession.clone();
+                }
+                if ce.db_accession.is_empty()
+                    || sseq.db_accession.is_empty()
+                    || ce.db_accession.eq_ignore_ascii_case(&sseq.db_accession)
+                {
+                    ce.ref_align.merge_earliest(sseq.ref_align);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn has_explicit_per_chain_dbref(&self) -> bool {
+        self.chains.iter().any(|c| {
+            !c.db_accession.is_empty()
+                || !c.ref_id.is_empty()
+                || c.ref_align.uniprot_db_start.is_some()
+        })
+    }
+
+    #[inline]
+    fn allow_entry_dbref_fallback(&self) -> bool {
+        self.polymer_entity_count() <= 1
+            && self.struct_refs.is_empty()
+            && !self.has_explicit_per_chain_dbref()
+    }
+
     #[must_use]
     pub(super) fn resolve_chain_ref_align(&self, chain_label: &str) -> ChainRefAlignment {
-        if self.chains.is_empty() {
-            return self.ref_align;
-        }
         let chain_entry = self
             .chains
             .iter()
@@ -387,7 +480,11 @@ impl ExtractedStructureMeta {
                 return ce.ref_align;
             }
         }
-        self.ref_align
+        if self.allow_entry_dbref_fallback() {
+            self.ref_align
+        } else {
+            ChainRefAlignment::default()
+        }
     }
 
     fn resolve_entity_and_struct_ref<'a>(
@@ -442,15 +539,66 @@ impl ExtractedStructureMeta {
             })
             .flatten()
             .or_else(|| {
-                (self.struct_refs.len() == 1)
-                    .then(|| self.struct_refs.first().filter(|r| r.is_uniprot))
+                (self.struct_refs.len() == 1 && self.polymer_entity_count() <= 1)
+                    .then(|| {
+                        self.struct_refs.first().filter(|r| {
+                            r.is_uniprot && (r.entity_id.is_empty() || r.entity_id == entity_id)
+                        })
+                    })
                     .flatten()
             });
 
-        let valid_unp_struct_ref = struct_ref_by_ref_id
-            .filter(|r| r.is_uniprot)
-            .or(struct_ref_by_entity);
+        let valid_unp_struct_ref = if chain_ref_is_unp {
+            struct_ref_by_ref_id
+                .filter(|r| r.is_uniprot)
+                .or(struct_ref_by_entity)
+        } else {
+            None
+        };
         (chain_ref_is_unp, entity_entry, valid_unp_struct_ref)
+    }
+
+    fn resolve_chain_db_accession_and_code(
+        &self,
+        chain_entry: Option<&PerChainExtractedMeta>,
+        valid_unp_struct_ref: Option<&StructRefExtractedMeta>,
+        chain_ref_is_unp: bool,
+        allow_entry_dbref: bool,
+        builder_sifts_acc: &str,
+    ) -> (String, String) {
+        let db_accession = if !builder_sifts_acc.is_empty() {
+            builder_sifts_acc.to_owned()
+        } else if let Some(ce) = chain_entry
+            && chain_ref_is_unp
+            && !ce.db_accession.is_empty()
+        {
+            ce.db_accession.clone()
+        } else if let Some(sr) = valid_unp_struct_ref
+            && !sr.db_accession.is_empty()
+        {
+            sr.db_accession.clone()
+        } else if allow_entry_dbref {
+            self.db_accession.clone()
+        } else {
+            String::new()
+        };
+
+        let db_code = if let Some(ce) = chain_entry
+            && chain_ref_is_unp
+            && !ce.db_code.is_empty()
+        {
+            ce.db_code.clone()
+        } else if let Some(sr) = valid_unp_struct_ref
+            && !sr.db_code.is_empty()
+        {
+            sr.db_code.clone()
+        } else if allow_entry_dbref {
+            self.db_code.clone()
+        } else {
+            String::new()
+        };
+
+        (db_accession, db_code)
     }
 
     #[must_use]
@@ -474,38 +622,15 @@ impl ExtractedStructureMeta {
             .find(|c| c.chain_label.eq_ignore_ascii_case(chain_label));
         let (chain_ref_is_unp, entity_entry, valid_unp_struct_ref) =
             self.resolve_entity_and_struct_ref(chain_label, chain_entry);
-
-        let db_accession = if !builder_sifts_acc.is_empty() {
-            builder_sifts_acc.to_owned()
-        } else if let Some(ce) = chain_entry
-            && chain_ref_is_unp
-            && !ce.db_accession.is_empty()
-        {
-            ce.db_accession.clone()
-        } else if let Some(sr) = valid_unp_struct_ref
-            && !sr.db_accession.is_empty()
-        {
-            sr.db_accession.clone()
-        } else if scalar_is_unp {
-            self.db_accession.clone()
-        } else {
-            String::new()
-        };
-
-        let db_code = if let Some(ce) = chain_entry
-            && chain_ref_is_unp
-            && !ce.db_code.is_empty()
-        {
-            ce.db_code.clone()
-        } else if let Some(sr) = valid_unp_struct_ref
-            && !sr.db_code.is_empty()
-        {
-            sr.db_code.clone()
-        } else if scalar_is_unp {
-            self.db_code.clone()
-        } else {
-            String::new()
-        };
+        let allow_entry_dbref =
+            chain_ref_is_unp && scalar_is_unp && self.allow_entry_dbref_fallback();
+        let (db_accession, db_code) = self.resolve_chain_db_accession_and_code(
+            chain_entry,
+            valid_unp_struct_ref,
+            chain_ref_is_unp,
+            allow_entry_dbref,
+            builder_sifts_acc,
+        );
 
         let allow_entry_gene_fallback =
             self.scalar_gene_from_ma || self.polymer_entity_count() <= 1;
@@ -531,7 +656,11 @@ impl ExtractedStructureMeta {
             .map(|c| c.full_chain_len)
             .filter(|&n| n > 0)
             .or_else(|| entity_entry.map(|e| e.full_chain_len).filter(|&n| n > 0))
-            .unwrap_or(self.full_chain_len);
+            .unwrap_or(if self.polymer_entity_count() <= 1 {
+                self.full_chain_len
+            } else {
+                0
+            });
 
         Some(Self {
             entry_id: self.entry_id.clone(),
@@ -557,6 +686,8 @@ impl ExtractedStructureMeta {
             pending_kv_assembly_gen: PendingKvAssemblyGen::default(),
             pending_scalar_src_nat: PendingScalarEntitySrc::default(),
             pending_scalar_src_gen: PendingScalarEntitySrc::default(),
+            pending_scalar_struct_ref: PendingScalarStructRef::default(),
+            pending_scalar_struct_ref_seq: PendingScalarStructRefSeq::default(),
         })
     }
 
@@ -619,9 +750,7 @@ impl ExtractedStructureMeta {
             StructureSource::WwPdb
         });
 
-        let effective_db_acc = chain_db_accession
-            .filter(|s| !s.is_empty())
-            .unwrap_or(self.db_accession.as_str());
+        let effective_db_acc = chain_db_accession.unwrap_or(self.db_accession.as_str());
 
         if let Some((af_acc, frag_id)) = af_from_entry {
             let is_explicit_isoform = af_acc.contains('-');

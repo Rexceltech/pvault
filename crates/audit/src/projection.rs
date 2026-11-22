@@ -182,12 +182,15 @@ impl AtomConstructProjection {
                 folded_surface_residues_count: s_construct.folded_surface_residues_count,
                 disulfide_pairs: s_construct.disulfide_pairs,
                 disulfide_pairs_total_count: ss_total,
+                interchain_disulfide_cysteines_count: s_construct
+                    .interchain_disulfide_cysteines_count,
                 exposed_free_cysteines: s_construct.exposed_free_cysteines,
                 exposed_free_cysteines_total_count: cys_total,
                 buried_free_cysteines_count: s_construct.buried_free_cysteines_count,
                 metal_coordinated_cysteines_count,
                 metal_coordinated_residues,
                 protected_interface_residues_count: s_construct.protected_interface_residues_count,
+                projected_domains: Vec::new(),
             };
         }
         self.project_non_identity_surface_summary(s, construct_residues)
@@ -286,12 +289,14 @@ impl AtomConstructProjection {
             folded_surface_residues_count: s.folded_surface_residues_count,
             disulfide_pairs,
             disulfide_pairs_total_count: ss_total,
+            interchain_disulfide_cysteines_count: s.interchain_disulfide_cysteines_count,
             exposed_free_cysteines,
             exposed_free_cysteines_total_count: cys_total,
             buried_free_cysteines_count: s.buried_free_cysteines_count,
             metal_coordinated_cysteines_count,
             metal_coordinated_residues,
             protected_interface_residues_count: s.protected_interface_residues_count,
+            projected_domains: Vec::new(),
         }
     }
 }
@@ -343,6 +348,12 @@ fn normalize_projected_metal_residues(
 pub(crate) struct AtomEvolutionaryPriorInput<'a> {
     pub(crate) active_3d_residues: &'a [Residue],
     pub(crate) construct_residues: &'a [Residue],
+    /// `0`-based offset of `construct_residues` inside the full construct (`0` on single-template
+    /// chains; `win_s0` on composite multi-domain windows, `INV-D3-MULTIDOMAIN-3D-PROJECTION-4`).
+    /// All construct boolean protection masks (`quaternary_interface_mask`, `cofactor_pocket_mask`,
+    /// `construct_topology_exclude_mask`) and `metal_coordinated_construct_positions` are indexed
+    /// uniformly in full-construct coordinates (`full_q = construct_offset0 + q_idx`).
+    pub(crate) construct_offset0: usize,
     pub(crate) clade_profile: &'a CladeConservationProfile,
     pub(crate) hoisted: &'a HoistedClusterEpistasisTable,
     pub(crate) resolved_3d: &'a pvault_storage::p3d::ResolvedSequenceEnsemble3D,
@@ -485,11 +496,11 @@ fn build_q_to_clean_c_col(
 fn is_atom_topology_excluded(
     input: &AtomEvolutionaryPriorInput<'_>,
     atom_idx: usize,
-    q_idx: usize,
+    full_q_idx: usize,
 ) -> bool {
     input
         .construct_topology_exclude_mask
-        .and_then(|m| m.get(q_idx).copied())
+        .and_then(|m| m.get(full_q_idx).copied())
         .unwrap_or(false)
         || input
             .atom_topology_exclude_mask
@@ -501,7 +512,7 @@ fn is_atom_site_protected(
     input: &AtomEvolutionaryPriorInput<'_>,
     col_stat: &pvault_query::reader::ColumnConservationStats,
     atom_idx: usize,
-    q_idx: usize,
+    full_q_idx: usize,
     construct_pos: pvault_core::types::ConstructPos1,
 ) -> bool {
     let in_cofactor = input
@@ -511,13 +522,13 @@ fn is_atom_site_protected(
         .is_ok()
         || input
             .cofactor_pocket_mask
-            .and_then(|m| m.get(q_idx).copied())
+            .and_then(|m| m.get(full_q_idx).copied())
             .unwrap_or(false);
     let in_interface = input
         .quaternary_interface_mask
-        .and_then(|m| m.get(q_idx).copied())
+        .and_then(|m| m.get(full_q_idx).copied())
         .unwrap_or(false);
-    let in_topo_excluded = is_atom_topology_excluded(input, atom_idx, q_idx);
+    let in_topo_excluded = is_atom_topology_excluded(input, atom_idx, full_q_idx);
     let in_metal = input
         .metal_coordinated_construct_positions
         .is_some_and(|positions| positions.binary_search(&construct_pos).is_ok());
@@ -564,12 +575,13 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
         let prior = if let Some((c_col, q_idx)) = col_lookup.resolve(atom_idx)
             && let Some(&wt_residue) = construct_residues.get(q_idx)
             && (!has_explicit_chain_seq || wt_residue == wt_3d_res)
+            && let Some(full_q_idx) = input.construct_offset0.checked_add(q_idx)
             && let Some(construct_pos) =
-                pvault_core::types::ConstructPos1::try_from_usize(q_idx + 1)
+                pvault_core::types::ConstructPos1::try_from_usize(full_q_idx + 1)
         {
             let col_stat = &clade_profile.columns[c_col];
             let is_protected_site =
-                is_atom_site_protected(input, col_stat, atom_idx, q_idx, construct_pos);
+                is_atom_site_protected(input, col_stat, atom_idx, full_q_idx, construct_pos);
             let s3di_idx = states_3di_slice
                 .and_then(|s| s.get(atom_idx))
                 .map(|st| usize::from(st.as_u8()).min(19));
@@ -578,7 +590,7 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
             } else {
                 (clade_profile.neff * col_stat.occupancy).max(1.0)
             };
-            let in_topo_excluded = is_atom_topology_excluded(input, atom_idx, q_idx);
+            let in_topo_excluded = is_atom_topology_excluded(input, atom_idx, full_q_idx);
             let use_3di_blend = input.intent
                 != pvault_core::biophysics::ConstructCompartmentIntent::Membrane
                 && !in_topo_excluded

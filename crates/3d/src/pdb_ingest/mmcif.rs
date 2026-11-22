@@ -873,11 +873,115 @@ fn apply_mmcif_entity_src_kv(key: &str, val: &str, meta: &mut ExtractedStructure
 }
 
 #[inline]
+fn apply_mmcif_struct_ref_kv(key: &str, val: &str, meta: &mut ExtractedStructureMeta) -> bool {
+    match key {
+        "_struct_ref.id" => {
+            if meta.pending_scalar_struct_ref.ref_id.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_struct_ref.ref_id);
+            }
+        }
+        "_struct_ref.entity_id" => {
+            if meta.pending_scalar_struct_ref.entity_id.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_struct_ref.entity_id);
+            }
+        }
+        "_struct_ref.db_name" => {
+            if meta.pending_scalar_struct_ref.db_name.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_struct_ref.db_name);
+            }
+            if meta.db_name.is_empty() {
+                val.clone_into(&mut meta.db_name);
+            }
+        }
+        "_struct_ref.pdbx_db_accession" => {
+            if meta.pending_scalar_struct_ref.db_accession.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_struct_ref.db_accession);
+            }
+            if meta.db_accession.is_empty() {
+                val.clone_into(&mut meta.db_accession);
+            }
+        }
+        "_struct_ref.db_code" => {
+            if meta.pending_scalar_struct_ref.db_code.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_struct_ref.db_code);
+            }
+            if meta.db_code.is_empty() {
+                val.clone_into(&mut meta.db_code);
+            }
+        }
+        "_struct_ref_seq.ref_id" => {
+            if meta.pending_scalar_struct_ref_seq.ref_id.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_struct_ref_seq.ref_id);
+            }
+        }
+        "_struct_ref_seq.pdbx_strand_id" | "_struct_ref_seq.strand_id" => {
+            if meta.pending_scalar_struct_ref_seq.strand_id.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_struct_ref_seq.strand_id);
+            }
+        }
+        "_struct_ref_seq.pdbx_db_accession" => {
+            if meta.pending_scalar_struct_ref_seq.db_accession.is_empty() {
+                val.clone_into(&mut meta.pending_scalar_struct_ref_seq.db_accession);
+            }
+            if meta.db_accession.is_empty() {
+                val.clone_into(&mut meta.db_accession);
+            }
+        }
+        "_struct_ref_seq.seq_db_align_begin" | "_struct_ref_seq.db_align_beg" => {
+            let parsed = val.parse::<u16>().ok().filter(|&v| v > 0);
+            if meta
+                .pending_scalar_struct_ref_seq
+                .ref_align
+                .uniprot_db_start
+                .is_none()
+            {
+                meta.pending_scalar_struct_ref_seq
+                    .ref_align
+                    .uniprot_db_start = parsed;
+            }
+            if meta.ref_align.uniprot_db_start.is_none() {
+                meta.ref_align.uniprot_db_start = parsed;
+            }
+        }
+        "_struct_ref_seq.seq_align_beg" => {
+            let parsed = val.parse::<i32>().ok();
+            if meta
+                .pending_scalar_struct_ref_seq
+                .ref_align
+                .label_poly_pos
+                .is_none()
+            {
+                meta.pending_scalar_struct_ref_seq.ref_align.label_poly_pos = parsed;
+            }
+            if meta.ref_align.label_poly_pos.is_none() {
+                meta.ref_align.label_poly_pos = parsed;
+            }
+        }
+        "_struct_ref_seq.pdbx_auth_seq_align_beg" | "_struct_ref_seq.auth_seq_align_beg" => {
+            let parsed = val.parse::<i32>().ok();
+            if meta
+                .pending_scalar_struct_ref_seq
+                .ref_align
+                .auth_res_seq
+                .is_none()
+            {
+                meta.pending_scalar_struct_ref_seq.ref_align.auth_res_seq = parsed;
+            }
+            if meta.ref_align.auth_res_seq.is_none() {
+                meta.ref_align.auth_res_seq = parsed;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[inline]
 fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructureMeta) {
     let Some(val) = clean_mmcif_val(raw_val) else {
         return;
     };
-    if apply_mmcif_entity_src_kv(key, val, meta) {
+    if apply_mmcif_entity_src_kv(key, val, meta) || apply_mmcif_struct_ref_kv(key, val, meta) {
         return;
     }
     match key {
@@ -888,17 +992,10 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
         "_entity.pdbx_description" | "_struct.title" if meta.title.is_empty() => {
             val.clone_into(&mut meta.title);
         }
-        "_struct_ref.db_name" if meta.db_name.is_empty() => {
-            val.clone_into(&mut meta.db_name);
-        }
-        "_ma_target_ref_db_details.db_accession"
-        | "_struct_ref.pdbx_db_accession"
-        | "_struct_ref_seq.pdbx_db_accession"
-            if meta.db_accession.is_empty() =>
-        {
+        "_ma_target_ref_db_details.db_accession" if meta.db_accession.is_empty() => {
             val.clone_into(&mut meta.db_accession);
         }
-        "_ma_target_ref_db_details.db_code" | "_struct_ref.db_code" if meta.db_code.is_empty() => {
+        "_ma_target_ref_db_details.db_code" if meta.db_code.is_empty() => {
             val.clone_into(&mut meta.db_code);
         }
         "_ma_target_ref_db_details.gene_name" if meta.gene_name.is_empty() => {
@@ -912,21 +1009,12 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
             val.clone_into(&mut meta.organism_scientific);
         }
         "_ma_target_ref_db_details.seq_db_align_begin"
-        | "_struct_ref_seq.seq_db_align_begin"
-        | "_struct_ref_seq.db_align_beg"
             if meta.ref_align.uniprot_db_start.is_none() =>
         {
             meta.ref_align.uniprot_db_start = val.parse::<u16>().ok().filter(|&v| v > 0);
         }
-        "_struct_ref_seq.seq_align_beg" | "_ma_target_ref_db_details.seq_label_begin"
-            if meta.ref_align.label_poly_pos.is_none() =>
-        {
+        "_ma_target_ref_db_details.seq_label_begin" if meta.ref_align.label_poly_pos.is_none() => {
             meta.ref_align.label_poly_pos = val.parse::<i32>().ok();
-        }
-        "_struct_ref_seq.pdbx_auth_seq_align_beg" | "_struct_ref_seq.auth_seq_align_beg"
-            if meta.ref_align.auth_res_seq.is_none() =>
-        {
-            meta.ref_align.auth_res_seq = val.parse::<i32>().ok();
         }
         "_ma_qa_metric_global.metric_value" if meta.global_plddt.is_none() => {
             meta.global_plddt = val.parse::<f32>().ok();
@@ -1461,12 +1549,12 @@ impl MmcifStandardMetaTable {
                 .iter()
                 .find(|r| r.ref_id == ref_id)
                 .is_none_or(|r| r.is_uniprot);
-        if !ref_is_unp {
-            return;
-        }
         let ce = meta.upsert_chain_mut(strand);
         if ce.ref_id.is_empty() && !ref_id.is_empty() {
             ref_id.clone_into(&mut ce.ref_id);
+        }
+        if !ref_is_unp {
+            return;
         }
         if ce.db_accession.is_empty() && !db_acc.is_empty() {
             db_acc.clone_into(&mut ce.db_accession);

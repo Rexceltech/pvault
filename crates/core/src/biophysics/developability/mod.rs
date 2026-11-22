@@ -2,7 +2,8 @@
 //! and Terminal Cap Boundary Evaluators (`pvault_core::biophysics::developability`).
 
 use super::{
-    AaComposition, NDegronAuditDto, evaluate_n_degron_audit, scan_terminal_engineering_cassettes,
+    AaComposition, ExtremeCTagPolicy, NDegronAuditDto, evaluate_n_degron_audit,
+    scan_terminal_engineering_cassettes_with_policy,
 };
 use crate::types::{ConstructPos1, ConstructSpan1};
 use serde::{Deserialize, Serialize};
@@ -263,63 +264,169 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp(
     evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(polypeptide, intent, sp_override, 0)
 }
 
+/// Verified `.pdom`-backed N-terminal large solubility fusion tag (`SUMO`, `MBP`, or `GST`)
+/// paired with its canonical downstream site-specific protease cleavage cut
+/// (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LargeFusionTagHit {
+    /// Canonical tag display label (e.g., `"N-term SUMO"`, `"N-term MBP"`, `"N-term GST"`).
+    pub tag_label: &'static str,
+    /// Canonical protease display label (e.g., `"Ulp1 (SUMO GG↓X)"`, `"TEV (ENLYFQ↓X)"`).
+    pub protease_label: &'static str,
+    /// `0`-based scissile bond index (`residues[..scissile_cut]` is cleaved off; `residues[scissile_cut..]` is mature cargo).
+    pub scissile_cut: usize,
+    /// `0`-based exclusive end of the recognition motif (including `P1'`/`P2'` scars such as `G`/`S`/`GP`/`GS`).
+    pub motif_recognition_end: usize,
+}
+
+/// Cohesive options descriptor for [`evaluate_cleavage_and_mature_profile_with_options`]
+/// (`INV-SP-CURATED-HYDRATION-PARITY`, `INV-PI-BINARY-CYS-MASK-1`, `INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CleavageEvalOptions {
+    pub sp_override: super::SignalPeptideOverride,
+    pub non_titratable_cys_masked: u16,
+    pub c_tag_policy: ExtremeCTagPolicy,
+    pub large_n_fusion_tag: Option<LargeFusionTagHit>,
+}
+
+impl Default for CleavageEvalOptions {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            sp_override: super::SignalPeptideOverride::Predicted,
+            non_titratable_cys_masked: 0,
+            c_tag_policy: ExtremeCTagPolicy::Detect,
+            large_n_fusion_tag: None,
+        }
+    }
+}
+
+impl CleavageEvalOptions {
+    /// Adapts chain-level [`CleavageEvalOptions`] cleanly to a cropped subslice `crop_s0..crop_e0`
+    /// of the raw construct (`raw_len`), preserving `SuppressExactWildType` strictly when the
+    /// cropped slice retains the native C-terminus (`crop_e0 == raw_len`) and rebasing or clearing
+    /// `large_n_fusion_tag` relative to `crop_s0`.
+    #[inline]
+    #[must_use]
+    pub fn for_cropped_slice(
+        self,
+        crop_s0: usize,
+        crop_e0: usize,
+        raw_len: usize,
+        cropped_non_titratable_cys_masked: u16,
+    ) -> Self {
+        let c_tag_policy = if self.c_tag_policy == ExtremeCTagPolicy::SuppressExactWildType
+            && crop_e0 == raw_len
+        {
+            ExtremeCTagPolicy::SuppressExactWildType
+        } else {
+            ExtremeCTagPolicy::Detect
+        };
+        let cropped_len = crop_e0.saturating_sub(crop_s0);
+        let large_n_fusion_tag = self.large_n_fusion_tag.and_then(|hit| {
+            (crop_s0 < hit.scissile_cut && hit.scissile_cut < crop_e0).then(|| LargeFusionTagHit {
+                tag_label: hit.tag_label,
+                protease_label: hit.protease_label,
+                scissile_cut: hit.scissile_cut - crop_s0,
+                motif_recognition_end: hit
+                    .motif_recognition_end
+                    .saturating_sub(crop_s0)
+                    .min(cropped_len),
+            })
+        });
+        Self {
+            sp_override: self.sp_override,
+            non_titratable_cys_masked: cropped_non_titratable_cys_masked,
+            c_tag_policy,
+            large_n_fusion_tag,
+        }
+    }
+}
+
 /// Evaluates [`CleavageMatureProfileDto`] honoring an explicit [`super::SignalPeptideOverride`]
 /// and excluding `non_titratable_cys_masked` verified disulfide-bonded or metal-coordinated
 /// cysteines strictly from Bjellqvist pI and pH 7.40 charge calculations while preserving full
 /// molecular weight and $A_{280}$ extinction (`INV-PI-BINARY-CYS-MASK-1`).
+#[inline]
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Sequence indices/lengths are clamped to <= u16::MAX and bounded polypeptide net charge fits finite IEEE-754 f32"
-)]
 pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     sp_override: super::SignalPeptideOverride,
     non_titratable_cys_masked: u16,
 ) -> CleavageMatureProfileDto {
-    let residues = polypeptide.residues();
-    let seq_len = residues.len().min(usize::from(u16::MAX));
-    if seq_len == 0 {
-        return CleavageMatureProfileDto {
-            neo_n_terminus: '-',
-            mature_n_degron: evaluate_n_degron_audit(&[]),
-            ..CleavageMatureProfileDto::default()
-        };
-    }
+    evaluate_cleavage_and_mature_profile_with_options(
+        polypeptide,
+        intent,
+        CleavageEvalOptions {
+            sp_override,
+            non_titratable_cys_masked,
+            c_tag_policy: ExtremeCTagPolicy::Detect,
+            large_n_fusion_tag: None,
+        },
+    )
+}
 
-    let slice = &residues[..seq_len];
-    let outer_sp = polypeptide.subslice(0..seq_len).and_then(|sub| {
-        let resolved = super::resolve_signal_peptide_residues(sub, sp_override);
-        (resolved.cleavage_end > 0).then_some(resolved.cleavage_end)
-    });
-    let cassette = scan_terminal_engineering_cassettes(slice, outer_sp);
+struct ResolvedCleavageBounds {
+    detected_tags: Vec<String>,
+    protease_site: Option<String>,
+    cleavage_pos_1based: Option<u16>,
+    c_cleavage_pos_1based: Option<u16>,
+    mature_start: usize,
+    mature_end: usize,
+    core_s0: usize,
+    core_e0: usize,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "seq_len is clamped to <= u16::MAX so all cleavage indices fit u16"
+)]
+fn resolve_cleavage_and_core_bounds(
+    seq_len: usize,
+    cassette: super::cassette::TerminalCassetteScan,
+    secreted_sp: Option<u16>,
+    large_n_fusion_tag: Option<LargeFusionTagHit>,
+) -> ResolvedCleavageBounds {
     let mut detected_tags = cassette.detected_tags;
-
-    let secreted_sp = outer_sp.filter(|&sp| {
-        matches!(
-            intent,
-            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
-        ) && seq_len.saturating_sub(usize::from(sp)) >= MIN_MATURE_CORE_LEN
-    });
     if let Some(sp_end) = secreted_sp {
         detected_tags.insert(0, format!("Signal peptide (1..{sp_end})"));
     }
 
-    let (mature_start, cleavage_pos_1based, n_prot_label) = match (cassette.n_protease, secreted_sp)
+    let (mut mature_start, mut cleavage_pos_1based, mut n_prot_label) =
+        match (cassette.n_protease, secreted_sp) {
+            (Some(np), sp_opt) if sp_opt.is_none_or(|sp| np.scissile_cut >= usize::from(sp)) => (
+                np.scissile_cut,
+                Some(np.scissile_cut as u16),
+                Some(np.label),
+            ),
+            (_, Some(sp_end)) => (
+                usize::from(sp_end),
+                Some(sp_end),
+                Some("Signal peptidase I"),
+            ),
+            _ => (0usize, None, None),
+        };
+
+    let mut large_n_core_end = 0usize;
+    if let Some(hit) = large_n_fusion_tag
+        && hit.scissile_cut > 0
+        && seq_len.saturating_sub(hit.scissile_cut) >= MIN_MATURE_CORE_LEN
     {
-        (Some(np), sp_opt) if sp_opt.is_none_or(|sp| np.scissile_cut >= usize::from(sp)) => (
-            np.scissile_cut,
-            Some(np.scissile_cut as u16),
-            Some(np.label),
-        ),
-        (_, Some(sp_end)) => (
-            usize::from(sp_end),
-            Some(sp_end),
-            Some("Signal peptidase I"),
-        ),
-        _ => (0usize, None, None),
-    };
+        if !detected_tags.iter().any(|t| t == hit.tag_label) {
+            let insert_idx = detected_tags
+                .iter()
+                .take_while(|t| t.starts_with("Signal peptide") || t.starts_with("N-term "))
+                .count();
+            detected_tags.insert(insert_idx, hit.tag_label.to_owned());
+        }
+        if hit.scissile_cut >= mature_start {
+            mature_start = hit.scissile_cut;
+            cleavage_pos_1based = Some(hit.scissile_cut as u16);
+            n_prot_label = Some(hit.protease_label);
+        }
+        large_n_core_end = hit.motif_recognition_end.min(seq_len);
+    }
 
     let (mature_end, c_cleavage_pos_1based, c_prot_label) = if let Some(cp) = cassette.c_protease
         && cp.scissile_cut >= mature_start + MIN_MATURE_CORE_LEN
@@ -335,8 +442,10 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
     };
 
     let protease_site = format_combined_protease_site(n_prot_label, c_prot_label);
-
-    let mut core_s0 = cassette.n_synthetic_end.max(mature_start);
+    let mut core_s0 = cassette
+        .n_synthetic_end
+        .max(mature_start)
+        .max(large_n_core_end);
     let mut core_e0 = cassette.c_synthetic_start.min(mature_end);
     let min_core = MIN_MATURE_CORE_LEN.min(mature_end.saturating_sub(mature_start));
     if core_e0.saturating_sub(core_s0) < min_core {
@@ -344,23 +453,85 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
         core_e0 = mature_end;
     }
 
+    ResolvedCleavageBounds {
+        detected_tags,
+        protease_site,
+        cleavage_pos_1based,
+        c_cleavage_pos_1based,
+        mature_start,
+        mature_end,
+        core_s0,
+        core_e0,
+    }
+}
+
+/// Canonical single-source-of-truth cleavage and mature biophysical profile evaluator honoring
+/// [`CleavageEvalOptions`] (signal-peptide override, Bjellqvist non-titratable Cys masking,
+/// exact-wild-type `C-tag` guard, and `.pdom`-verified N-terminal large fusion tag cleavage).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices/lengths are clamped to <= u16::MAX and bounded polypeptide net charge fits finite IEEE-754 f32"
+)]
+pub fn evaluate_cleavage_and_mature_profile_with_options(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    options: CleavageEvalOptions,
+) -> CleavageMatureProfileDto {
+    let residues = polypeptide.residues();
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    if seq_len == 0 {
+        return CleavageMatureProfileDto {
+            neo_n_terminus: '-',
+            mature_n_degron: evaluate_n_degron_audit(&[]),
+            ..CleavageMatureProfileDto::default()
+        };
+    }
+
+    let slice = &residues[..seq_len];
+    let outer_sp = polypeptide.subslice(0..seq_len).and_then(|sub| {
+        let resolved = super::resolve_signal_peptide_residues(sub, options.sp_override);
+        (resolved.cleavage_end > 0).then_some(resolved.cleavage_end)
+    });
+    let cassette =
+        scan_terminal_engineering_cassettes_with_policy(slice, outer_sp, options.c_tag_policy);
+    let secreted_sp = outer_sp.filter(|&sp| {
+        matches!(
+            intent,
+            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+        ) && seq_len.saturating_sub(usize::from(sp)) >= MIN_MATURE_CORE_LEN
+    });
+    let bounds = resolve_cleavage_and_core_bounds(
+        seq_len,
+        cassette,
+        secreted_sp,
+        options.large_n_fusion_tag,
+    );
+
     let expressed_comp = AaComposition::from_residues(slice);
     let (expressed_titratable, _) =
-        expressed_comp.without_titratable_cys(non_titratable_cys_masked);
-    let mature_slice = &slice[mature_start..mature_end];
+        expressed_comp.without_titratable_cys(options.non_titratable_cys_masked);
+    let mature_slice = &slice[bounds.mature_start..bounds.mature_end];
     let mature_comp = AaComposition::from_residues(mature_slice);
-    let (mature_titratable, _) = mature_comp.without_titratable_cys(non_titratable_cys_masked);
+    let (mature_titratable, _) =
+        mature_comp.without_titratable_cys(options.non_titratable_cys_masked);
     let neo_n = mature_slice.first().map_or('-', |r| r.to_char());
-    let was_n_cleaved = cleavage_pos_1based.is_some();
+    let was_n_cleaved = bounds.cleavage_pos_1based.is_some();
     let nt_pyroglutamate_risk = was_n_cleaved && matches!(neo_n, 'Q' | 'E');
 
     CleavageMatureProfileDto {
-        detected_tags,
-        protease_site,
-        cleavage_pos: cleavage_pos_1based.and_then(ConstructPos1::new),
-        c_cleavage_pos: c_cleavage_pos_1based.and_then(ConstructPos1::new),
-        mature_span: ConstructSpan1::from_raw_1based((mature_start + 1) as u16, mature_end as u16),
-        target_core_span: ConstructSpan1::from_raw_1based((core_s0 + 1) as u16, core_e0 as u16),
+        detected_tags: bounds.detected_tags,
+        protease_site: bounds.protease_site,
+        cleavage_pos: bounds.cleavage_pos_1based.and_then(ConstructPos1::new),
+        c_cleavage_pos: bounds.c_cleavage_pos_1based.and_then(ConstructPos1::new),
+        mature_span: ConstructSpan1::from_raw_1based(
+            (bounds.mature_start + 1) as u16,
+            bounds.mature_end as u16,
+        ),
+        target_core_span: ConstructSpan1::from_raw_1based(
+            (bounds.core_s0 + 1) as u16,
+            bounds.core_e0 as u16,
+        ),
         expressed_len: seq_len as u16,
         expressed_mw_da: round_2dp(expressed_comp.molecular_weight_da()),
         expressed_pi: round_2dp(expressed_titratable.isoelectric_point()),

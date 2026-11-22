@@ -1475,3 +1475,217 @@ ATOM 6 C C . ALA A 1 2 ? 5.5 2.7 0.0 20.0 A 1
         mono_chains[0].description
     );
 }
+
+#[test]
+fn d3_3_multi_entity_mmcif_loop_dbref_isolation() {
+    // Multi-entity mmCIF loop_ (1N8Z-like: Fab Light A + Fab Heavy B unmapped; Antigen C -> P04626 span 23)
+    let fab_antigen_loop_cif = br#"data_9FAB
+_entry.id 9FAB
+loop_
+_entity.id
+_entity.pdbx_description
+1 "Antibody light chain"
+2 "Antibody heavy chain"
+3 "Receptor tyrosine-protein kinase erbB-2"
+loop_
+_entity_poly.entity_id
+_entity_poly.pdbx_strand_id
+_entity_poly.pdbx_seq_one_letter_code_can
+1 A MA
+2 B ML
+3 C MV
+loop_
+_struct_ref.id
+_struct_ref.entity_id
+_struct_ref.db_name
+_struct_ref.db_code
+_struct_ref.pdbx_db_accession
+1 1 PDB 9FAB 9FAB
+2 2 PDB 9FAB 9FAB
+3 3 UNP ERBB2_HUMAN P04626
+loop_
+_struct_ref_seq.align_id
+_struct_ref_seq.ref_id
+_struct_ref_seq.pdbx_strand_id
+_struct_ref_seq.seq_align_beg
+_struct_ref_seq.db_align_beg
+1 1 A 1 1
+2 2 B 1 1
+3 3 C 1 23
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 1 ? 0.0 0.0 0.0 20.0 A 1
+ATOM 2 C CA . MET A 1 1 ? 1.4 0.0 0.0 20.0 A 1
+ATOM 3 C C . MET A 1 1 ? 2.0 1.4 0.0 20.0 A 1
+ATOM 4 N N . ALA A 1 2 ? 3.3 1.5 0.0 20.0 A 1
+ATOM 5 C CA . ALA A 1 2 ? 4.0 2.8 0.0 20.0 A 1
+ATOM 6 C C . ALA A 1 2 ? 5.5 2.7 0.0 20.0 A 1
+ATOM 7 N N . MET B 2 1 ? 10.0 0.0 0.0 20.0 B 1
+ATOM 8 C CA . MET B 2 1 ? 11.4 0.0 0.0 20.0 B 1
+ATOM 9 C C . MET B 2 1 ? 12.0 1.4 0.0 20.0 B 1
+ATOM 10 N N . LEU B 2 2 ? 13.3 1.5 0.0 20.0 B 1
+ATOM 11 C CA . LEU B 2 2 ? 14.0 2.8 0.0 20.0 B 1
+ATOM 12 C C . LEU B 2 2 ? 15.5 2.7 0.0 20.0 B 1
+ATOM 13 N N . MET C 3 1 ? 20.0 0.0 0.0 20.0 C 1
+ATOM 14 C CA . MET C 3 1 ? 21.4 0.0 0.0 20.0 C 1
+ATOM 15 C C . MET C 3 1 ? 22.0 1.4 0.0 20.0 C 1
+ATOM 16 N N . VAL C 3 2 ? 23.3 1.5 0.0 20.0 C 1
+ATOM 17 C CA . VAL C 3 2 ? 24.0 2.8 0.0 20.0 C 1
+ATOM 18 C C . VAL C 3 2 ? 25.5 2.7 0.0 20.0 C 1
+"#;
+    let chains = parse_mmcif_bytes(fab_antigen_loop_cif, Some("9fab.cif")).expect("parse 9fab");
+    let ch_a = chains
+        .iter()
+        .find(|c| c.primary_accession == "9FAB_A")
+        .expect("A");
+    let ch_b = chains
+        .iter()
+        .find(|c| c.primary_accession == "9FAB_B")
+        .expect("B");
+    let ch_c = chains
+        .iter()
+        .find(|c| c.primary_accession == "9FAB_C")
+        .expect("C");
+    assert_eq!(ch_c.secondary_entry_code.as_deref(), Some("P04626"));
+    assert_eq!(ch_c.models[0].span_start_1based, 23);
+    assert!(ch_c.models[0].has_explicit_db_align);
+    assert!(
+        ch_a.secondary_entry_code.is_none(),
+        "Unmapped Fab Light A must NOT inherit antigen P04626: {:?}",
+        ch_a.secondary_entry_code
+    );
+    assert!(
+        ch_b.secondary_entry_code.is_none(),
+        "Unmapped Fab Heavy B must NOT inherit antigen P04626: {:?}",
+        ch_b.secondary_entry_code
+    );
+    assert_ne!(ch_a.models[0].span_start_1based, 23);
+    assert_ne!(ch_b.models[0].span_start_1based, 23);
+}
+
+#[test]
+fn d3_3_multi_entity_mmcif_scalar_and_pdb_dbref_isolation() {
+    // 1. Multi-entity mmCIF with single-row scalar _struct_ref / _struct_ref_seq mapped ONLY to entity 2 / chain B
+    let scalar_sref_cif = br#"data_9SSR
+_entry.id 9SSR
+loop_
+_entity.id
+_entity.pdbx_description
+1 "Engineered nanobody"
+2 "Human target antigen"
+loop_
+_entity_poly.entity_id
+_entity_poly.pdbx_strand_id
+_entity_poly.pdbx_seq_one_letter_code_can
+1 A MA
+2 B MV
+_struct_ref.id 1
+_struct_ref.entity_id 2
+_struct_ref.db_name UNP
+_struct_ref.db_code ERBB2_HUMAN
+_struct_ref.pdbx_db_accession P04626
+_struct_ref_seq.ref_id 1
+_struct_ref_seq.pdbx_strand_id B
+_struct_ref_seq.seq_align_beg 1
+_struct_ref_seq.db_align_beg 23
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 1 ? 0.0 0.0 0.0 20.0 A 1
+ATOM 2 C CA . MET A 1 1 ? 1.4 0.0 0.0 20.0 A 1
+ATOM 3 C C . MET A 1 1 ? 2.0 1.4 0.0 20.0 A 1
+ATOM 4 N N . ALA A 1 2 ? 3.3 1.5 0.0 20.0 A 1
+ATOM 5 C CA . ALA A 1 2 ? 4.0 2.8 0.0 20.0 A 1
+ATOM 6 C C . ALA A 1 2 ? 5.5 2.7 0.0 20.0 A 1
+ATOM 7 N N . MET B 2 1 ? 10.0 0.0 0.0 20.0 B 1
+ATOM 8 C CA . MET B 2 1 ? 11.4 0.0 0.0 20.0 B 1
+ATOM 9 C C . MET B 2 1 ? 12.0 1.4 0.0 20.0 B 1
+ATOM 10 N N . VAL B 2 2 ? 13.3 1.5 0.0 20.0 B 1
+ATOM 11 C CA . VAL B 2 2 ? 14.0 2.8 0.0 20.0 B 1
+ATOM 12 C C . VAL B 2 2 ? 15.5 2.7 0.0 20.0 B 1
+"#;
+    let s_chains = parse_mmcif_bytes(scalar_sref_cif, Some("9ssr.cif")).expect("parse 9ssr");
+    let s_a = s_chains
+        .iter()
+        .find(|c| c.primary_accession == "9SSR_A")
+        .expect("A");
+    let s_b = s_chains
+        .iter()
+        .find(|c| c.primary_accession == "9SSR_B")
+        .expect("B");
+    assert_eq!(s_b.secondary_entry_code.as_deref(), Some("P04626"));
+    assert_eq!(s_b.models[0].span_start_1based, 23);
+    assert!(
+        s_a.secondary_entry_code.is_none(),
+        "Scalar _struct_ref on entity 2 must NOT contaminate unmapped entity 1 chain A: {:?}",
+        s_a.secondary_entry_code
+    );
+}
+
+#[test]
+fn d3_3_multi_entity_legacy_pdb_dbref_isolation() {
+    // Legacy PDB multi-chain DBREF isolation (only chain C mapped to UNP P04626)
+    let pdb_multi = concat!(
+        "HEADER    IMMUNE SYSTEM                           01-JAN-26   9PBF              \n",
+        "DBREF  9PBF C    1     2  UNP    P04626   ERBB2_HUMAN     23     24             \n",
+        "ATOM      1  N   MET A   1       0.000   0.000   0.000  1.00 20.00           N  \n",
+        "ATOM      2  CA  MET A   1       1.400   0.000   0.000  1.00 20.00           C  \n",
+        "ATOM      3  C   MET A   1       2.000   1.400   0.000  1.00 20.00           C  \n",
+        "ATOM      4  N   ALA A   2       3.300   1.500   0.000  1.00 20.00           N  \n",
+        "ATOM      5  CA  ALA A   2       4.000   2.800   0.000  1.00 20.00           C  \n",
+        "ATOM      6  C   ALA A   2       5.500   2.700   0.000  1.00 20.00           C  \n",
+        "TER                                                                             \n",
+        "ATOM      7  N   MET C   1      20.000   0.000   0.000  1.00 20.00           N  \n",
+        "ATOM      8  CA  MET C   1      21.400   0.000   0.000  1.00 20.00           C  \n",
+        "ATOM      9  C   MET C   1      22.000   1.400   0.000  1.00 20.00           C  \n",
+        "ATOM     10  N   VAL C   2      23.300   1.500   0.000  1.00 20.00           N  \n",
+        "ATOM     11  CA  VAL C   2      24.000   2.800   0.000  1.00 20.00           C  \n",
+        "ATOM     12  C   VAL C   2      25.500   2.700   0.000  1.00 20.00           C  \n",
+        "END                                                                             \n",
+    );
+    let p_chains = parse_pdb_bytes(pdb_multi.as_bytes(), Some("pdb9pbf.ent")).expect("parse 9pbf");
+    let p_a = p_chains
+        .iter()
+        .find(|c| c.primary_accession == "9PBF_A")
+        .expect("A");
+    let p_c = p_chains
+        .iter()
+        .find(|c| c.primary_accession == "9PBF_C")
+        .expect("C");
+    assert_eq!(p_c.secondary_entry_code.as_deref(), Some("P04626"));
+    assert_eq!(p_c.models[0].span_start_1based, 23);
+    assert!(
+        p_a.secondary_entry_code.is_none(),
+        "Legacy PDB chain A without DBREF must NOT inherit chain C's P04626: {:?}",
+        p_a.secondary_entry_code
+    );
+}

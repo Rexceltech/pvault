@@ -455,6 +455,9 @@ pub struct HseSapInput<'a> {
     pub native_residues: Option<&'a [Residue]>,
     /// Optional clade `{Cys, His}` conservation track gating geometry-only (`Geometry3d`) metal cliques.
     pub msa_metal_ligand_conservation: Option<MsaMetalLigandConservation<'a>>,
+    /// Optional per-atom mask (`0..atoms.len()`) of cysteines verified to form a covalent
+    /// inter-chain disulfide bond on an experimental co-complex (`INV-D3-INTERCHAIN-DISULFIDE-1`).
+    pub interchain_disulfide_mask: Option<&'a [bool]>,
 }
 
 impl<'a> HseSapInput<'a> {
@@ -476,6 +479,7 @@ impl<'a> HseSapInput<'a> {
             chi_frame: None,
             native_residues: None,
             msa_metal_ligand_conservation: None,
+            interchain_disulfide_mask: None,
         }
     }
 
@@ -691,6 +695,8 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     pub disulfide_pairs: Vec<DisulfideCysPairDto<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub disulfide_pairs_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub interchain_disulfide_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exposed_free_cysteines: Vec<ExposedFreeCysDto<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
@@ -724,6 +730,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             folded_surface_residues_count: 0,
             disulfide_pairs: Vec::new(),
             disulfide_pairs_total_count: 0,
+            interchain_disulfide_cysteines_count: 0,
             exposed_free_cysteines: Vec::new(),
             exposed_free_cysteines_total_count: 0,
             buried_free_cysteines_count: 0,
@@ -793,6 +800,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             folded_surface_residues_count: self.folded_surface_residues_count,
             disulfide_pairs,
             disulfide_pairs_total_count: self.disulfide_pairs_total_count,
+            interchain_disulfide_cysteines_count: self.interchain_disulfide_cysteines_count,
             exposed_free_cysteines,
             exposed_free_cysteines_total_count: self.exposed_free_cysteines_total_count,
             buried_free_cysteines_count: self.buried_free_cysteines_count,

@@ -92,6 +92,17 @@ const fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
 
+/// Compact per-domain `.p3d` template provenance for multi-domain chimera composite 3D projection
+/// (`INV-D3-MULTIDOMAIN-3D-PROJECTION-4`). Omitted (`Vec::is_empty`) on single-template chains (`0 B`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectedDomainTemplateDto {
+    pub query_span: ConstructSpan1,
+    pub template_accession: String,
+    pub template_source: String,
+    pub identity_pct: u8,
+    pub mapped_residues: u16,
+}
+
 /// 3D surface hydrophobicity (`max_sap_8a` for ribbon coloring / opt-in PROSS rescue) and
 /// cysteine redox (`Disulfide`, `MetalCoordinated`, `ExposedFreeThiol`) summary for a construct chain.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -102,6 +113,8 @@ pub struct ChainSurfaceAuditDto {
     pub disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub disulfide_pairs_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub interchain_disulfide_cysteines_count: u16,
     pub exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub exposed_free_cysteines_total_count: u16,
@@ -112,6 +125,8 @@ pub struct ChainSurfaceAuditDto {
     pub metal_coordinated_residues: Vec<ConstructPos1>,
     #[serde(default)]
     pub protected_interface_residues_count: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projected_domains: Vec<ProjectedDomainTemplateDto>,
 }
 
 /// Strength-ordered evidence provenance for a [`CofactorAnnotationDto`] (`INV-3`).

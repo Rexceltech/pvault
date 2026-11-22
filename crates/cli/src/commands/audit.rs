@@ -522,8 +522,45 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
         ch.longest_idr,
     );
     append_backup_orthologs_text(out, &ch.backup_orthologs);
+    if let Some(ref surf) = ch.surface_audit {
+        append_surface_audit_provenance_text(out, surf);
+    }
     if let Some(ref rescue) = ch.construct_rescue {
         append_construct_rescue_text(out, rescue);
+    }
+}
+
+fn append_surface_audit_provenance_text(
+    out: &mut String,
+    surf: &pvault_audit::ChainSurfaceAuditDto,
+) {
+    use std::fmt::Write as _;
+
+    if surf.interchain_disulfide_cysteines_count > 0 {
+        let _ = writeln!(
+            out,
+            "  Inter-Chain 3D Disulfide Cysteines: {} (covalent partner-bridged; excluded from free-Cys count)",
+            surf.interchain_disulfide_cysteines_count,
+        );
+    }
+    if !surf.projected_domains.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Composite Multi-Domain 3D Templates ({}):",
+            surf.projected_domains.len()
+        );
+        for dom in &surf.projected_domains {
+            let _ = writeln!(
+                out,
+                "    - {}..={} -> {} [{}] ({}% id, {} mapped aa)",
+                dom.query_span.start_1based(),
+                dom.query_span.end_1based(),
+                dom.template_accession,
+                dom.template_source,
+                dom.identity_pct,
+                dom.mapped_residues,
+            );
+        }
     }
 }
 

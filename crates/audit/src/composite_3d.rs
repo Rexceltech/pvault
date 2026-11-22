@@ -1,0 +1,995 @@
+//! Multi-Domain Chimera Composite Per-Domain `.p3d` Projection (`INV-D3-MULTIDOMAIN-3D-PROJECTION-4`).
+//!
+//! When a construct spans `>= 2` non-overlapping homologous domain windows (`domain_cover.len() > 1`,
+//! e.g., `T4L-GGGGS3-GFP`, `MBP-TEV-GFP`, tandem binders) and no single template covers all
+//! `>= 30 aa` windows at `>= 50%` mapped coverage, evaluates each domain independently on its own
+//! `.p3d` template using that template's own quality track, validated holo-cofactors (`INV-5` /
+//! `INV-D2-PDB-HOLO-COORDINATION-4`), and domain-local MSA conservation (`INV-A2-4`) — never
+//! fabricating cross-domain 3D contacts across unmodeled linkers.
+
+use crate::chain_eval::{
+    CachedDomainEvoEntry, PrecomputedChainSpine, compute_domain_cover_windows,
+};
+use crate::crop_3d::{GlobularFoldAuthority, classify_3d_fold_authority};
+use crate::dto::{ChainSurfaceAuditDto, ConstructAuditQuery, ProjectedDomainTemplateDto};
+use crate::projection::{
+    AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
+};
+use crate::surface_and_rescue::{
+    MsaAtomConservationCtx, PROSS_MIN_NEFF, PrecomputedChainSpineCore, ProssRescueAbstention,
+    SerpRescueAbstention, build_single_sequence_clade_and_hoisted,
+    filter_pross_proposals_colloidal_safe, project_msa_cys_his_freq_to_atoms,
+};
+use pvault_core::biophysics::{
+    CleavageEvalOptions, ConstructCompartmentIntent, SignalPeptideOverride, SolubleCoreCropDto,
+    evaluate_cleavage_and_mature_profile_with_options, evaluate_n_degron_audit,
+};
+use pvault_core::types::{CofactorCode, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
+use pvault_query::reader::search::TransitiveClusterHit;
+use pvault_query::service::ConstructRescueReportDto;
+use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_storage::backend::VaultStorage;
+
+const MIN_COMPOSITE_DOMAIN_LEN: usize = 30;
+const MIN_COMPOSITE_DOMAIN_IDENTITY_PCT: u8 = 40;
+
+/// Unified output of multi-domain chimera composite per-domain `.p3d` projection.
+pub(crate) struct CompositeDomain3dOutcome {
+    pub(crate) surface_audit: ChainSurfaceAuditDto,
+    pub(crate) raw_non_titratable_cys_masked: u16,
+    pub(crate) cropped_non_titratable_cys_masked: u16,
+    pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
+    pub(crate) raw_tail_buried_free_cysteines_count: u16,
+    pub(crate) verified_3d_cofactors: Vec<CofactorCode>,
+    pub(crate) cofactor_pocket_mask: Vec<bool>,
+    pub(crate) construct_rescue: Option<ConstructRescueReportDto>,
+    pub(crate) pross_abstention: Option<ProssRescueAbstention>,
+    pub(crate) serp_abstention: Option<SerpRescueAbstention>,
+}
+
+pub(crate) struct CompositeDomain3dInput<'a> {
+    pub(crate) construct_slice: PolypeptideSlice<'a>,
+    pub(crate) domain_cover: &'a [&'a TransitiveClusterHit],
+    pub(crate) domain_evo_cache: &'a [CachedDomainEvoEntry],
+    pub(crate) query: &'a ConstructAuditQuery<'a>,
+    pub(crate) spine: &'a PrecomputedChainSpine,
+    pub(crate) active_crop: &'a SolubleCoreCropDto,
+    pub(crate) cleavage_opts: CleavageEvalOptions,
+}
+
+enum Domain3dRef<'a> {
+    Borrowed(&'a PrecomputedCluster3d),
+    Owned(Box<PrecomputedCluster3d>),
+}
+
+impl Domain3dRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &PrecomputedCluster3d {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Owned(b) => b.as_ref(),
+        }
+    }
+}
+
+struct AdmittedDomainTemplate<'a> {
+    win_s0: usize,
+    win_e0: usize,
+    p3d: Domain3dRef<'a>,
+    proj: AtomConstructProjection,
+    provenance: ProjectedDomainTemplateDto,
+    cached_evo: Option<&'a CachedDomainEvoEntry>,
+}
+
+struct EvaluatedDomainWindow<'a> {
+    admitted: AdmittedDomainTemplate<'a>,
+    per_res: Vec<pvault_3d::ResidueSpatialHotspot>,
+    atom_topo_mask: Vec<bool>,
+    fold_authority: GlobularFoldAuthority,
+}
+
+#[derive(Copy, Clone)]
+struct ChainSpanBounds {
+    mature_raw: (usize, usize),
+    mature_cropped: Option<(usize, usize)>,
+    target_core: (usize, usize),
+    crop_span: Option<(usize, usize)>,
+}
+
+fn span_to_0based_bounds(span: Option<ConstructSpan1>, seq_len: usize) -> (usize, usize) {
+    let Some(sp) = span else {
+        return (0, seq_len);
+    };
+    let s0 = usize::from(sp.start_1based().saturating_sub(1)).min(seq_len);
+    let e0 = usize::from(sp.end_1based()).min(seq_len).max(s0);
+    if e0 > s0 { (s0, e0) } else { (0, seq_len) }
+}
+
+fn resolve_chain_span_bounds(
+    construct_slice: PolypeptideSlice<'_>,
+    active_crop: &SolubleCoreCropDto,
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
+) -> ChainSpanBounds {
+    let seq_len = construct_slice.len();
+    let raw_clv =
+        evaluate_cleavage_and_mature_profile_with_options(construct_slice, intent, cleavage_opts);
+    let mature_raw = span_to_0based_bounds(raw_clv.mature_span, seq_len);
+    let target_core = span_to_0based_bounds(raw_clv.target_core_span, seq_len);
+
+    let (crop_span, mature_cropped) = if active_crop.crop_applied
+        && let Some(rec) = active_crop.recommended_span
+    {
+        let c_s0 = usize::from(rec.start_1based().saturating_sub(1)).min(seq_len);
+        let c_e0 = usize::from(rec.end_1based()).min(seq_len).max(c_s0);
+        if c_e0 > c_s0
+            && let Some(sub_poly) = construct_slice.subslice(c_s0..c_e0)
+        {
+            let sub_opts = cleavage_opts.for_cropped_slice(c_s0, c_e0, seq_len, 0);
+            let sub_clv =
+                evaluate_cleavage_and_mature_profile_with_options(sub_poly, intent, sub_opts);
+            let (rel_s, rel_e) = span_to_0based_bounds(sub_clv.mature_span, c_e0 - c_s0);
+            (Some((c_s0, c_e0)), Some((c_s0 + rel_s, c_s0 + rel_e)))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    ChainSpanBounds {
+        mature_raw,
+        mature_cropped,
+        target_core,
+        crop_span,
+    }
+}
+
+fn primary_template_covers_all_windows(
+    spine: &PrecomputedChainSpine,
+    windows: &[(usize, usize)],
+) -> bool {
+    let Some(proj) = spine.core.projection.as_ref() else {
+        return false;
+    };
+    if spine.pre_resolved_3d.is_none() {
+        return false;
+    }
+    let mut eligible_windows = 0usize;
+    for &(win_s0, win_e0) in windows {
+        let win_len = win_e0.saturating_sub(win_s0);
+        if win_len < MIN_COMPOSITE_DOMAIN_LEN {
+            continue;
+        }
+        eligible_windows += 1;
+        let mapped = (win_s0..win_e0)
+            .filter(|&q| proj.construct_to_atom.get(q).copied().flatten().is_some())
+            .count();
+        if mapped < MIN_COMPOSITE_DOMAIN_LEN || mapped * 2 < win_len {
+            return false;
+        }
+    }
+    eligible_windows > 0
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "identity_pct is bounded to 0..=100 and mapped_residues <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
+)]
+fn evaluate_window_template_admission(
+    p3d: &PrecomputedCluster3d,
+    win_slice: &[Residue],
+    win_s0: usize,
+    win_e0: usize,
+) -> Option<(AtomConstructProjection, ProjectedDomainTemplateDto)> {
+    let win_len = win_slice.len();
+    if win_len < MIN_COMPOSITE_DOMAIN_LEN {
+        return None;
+    }
+    let proj = AtomConstructProjection::build(p3d, win_slice);
+    let template_res = p3d.active_3d_residues();
+    let mut mapped = 0usize;
+    let mut exact = 0usize;
+    for (q_idx, &q_res) in win_slice.iter().enumerate() {
+        if let Some(a_idx) = proj.construct_to_atom.get(q_idx).copied().flatten()
+            && let Some(&t_res) = template_res.get(a_idx)
+        {
+            mapped += 1;
+            if t_res == q_res {
+                exact += 1;
+            }
+        }
+    }
+    if mapped < MIN_COMPOSITE_DOMAIN_LEN || mapped * 2 < win_len {
+        return None;
+    }
+    let identity_pct = ((exact * 100) / mapped).min(100) as u8;
+    if identity_pct < MIN_COMPOSITE_DOMAIN_IDENTITY_PCT {
+        return None;
+    }
+    let query_span = ConstructSpan1::from_raw_1based(
+        u16::try_from(win_s0.saturating_add(1)).ok()?,
+        u16::try_from(win_e0).ok()?,
+    )?;
+    let template_accession = p3d
+        .resolved_3d
+        .primary_accession
+        .clone()
+        .unwrap_or_else(|| "unknown".to_owned());
+    let template_source = p3d
+        .resolved_3d
+        .structure_source
+        .map_or("unknown", pvault_core::types::StructureSource::as_str)
+        .to_owned();
+    let provenance = ProjectedDomainTemplateDto {
+        query_span,
+        template_accession,
+        template_source,
+        identity_pct,
+        mapped_residues: mapped.min(usize::from(u16::MAX)) as u16,
+    };
+    Some((proj, provenance))
+}
+
+#[inline]
+fn rebase_pos1(pos: ConstructPos1, offset0: usize) -> Option<ConstructPos1> {
+    ConstructPos1::try_from_usize(usize::from(pos.get()).checked_add(offset0)?)
+}
+
+fn count_window_non_titratable_cys_in_bounds(
+    construct_residues: &[Residue],
+    win_s0: usize,
+    win_e0: usize,
+    bounds: (usize, usize),
+    proj: &AtomConstructProjection,
+    per_res: &[pvault_3d::ResidueSpatialHotspot],
+) -> u16 {
+    let lo = win_s0.max(bounds.0);
+    let hi = win_e0.min(bounds.1);
+    if hi <= lo {
+        return 0;
+    }
+    let mut masked = 0u16;
+    for (full_q, &res) in construct_residues.iter().enumerate().take(hi).skip(lo) {
+        if res != Residue::C {
+            continue;
+        }
+        let local_q = full_q - win_s0;
+        if let Some(Some(a_idx)) = proj.construct_to_atom.get(local_q)
+            && let Some(spot) = per_res.get(*a_idx)
+            && matches!(
+                spot.cys_redox_state,
+                Some(
+                    pvault_3d::CysRedoxState::DisulfideBridged
+                        | pvault_3d::CysRedoxState::MetalCoordinated
+                )
+            )
+        {
+            masked = masked.saturating_add(1);
+        }
+    }
+    masked
+}
+
+struct WindowRawTailCysCtx<'a> {
+    construct_residues: &'a [Residue],
+    win_s0: usize,
+    win_e0: usize,
+    bounds: ChainSpanBounds,
+    sp_tm_mask: &'a [bool],
+    quaternary_interface_mask: &'a [bool],
+    proj: &'a AtomConstructProjection,
+    per_res: &'a [pvault_3d::ResidueSpatialHotspot],
+}
+
+fn collect_window_raw_tail_free_cysteines(
+    ctx: &WindowRawTailCysCtx<'_>,
+    out_exposed: &mut Vec<pvault_3d::ExposedFreeCysDto>,
+    out_buried: &mut u16,
+) {
+    let Some((crop_s0, crop_e0)) = ctx.bounds.crop_span else {
+        return;
+    };
+    let lo = ctx.win_s0.max(ctx.bounds.target_core.0);
+    let hi = ctx.win_e0.min(ctx.bounds.target_core.1);
+    if hi <= lo {
+        return;
+    }
+    for (full_q, &res) in ctx.construct_residues.iter().enumerate().take(hi).skip(lo) {
+        if (crop_s0..crop_e0).contains(&full_q)
+            || res != Residue::C
+            || ctx.sp_tm_mask.get(full_q).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        let local_q = full_q - ctx.win_s0;
+        let Some(Some(a_idx)) = ctx.proj.construct_to_atom.get(local_q) else {
+            continue;
+        };
+        let Some(spot) = ctx.per_res.get(*a_idx) else {
+            continue;
+        };
+        if matches!(
+            spot.cys_redox_state,
+            Some(
+                pvault_3d::CysRedoxState::DisulfideBridged
+                    | pvault_3d::CysRedoxState::MetalCoordinated
+            )
+        ) {
+            continue;
+        }
+        let in_iface = ctx
+            .quaternary_interface_mask
+            .get(full_q)
+            .copied()
+            .unwrap_or(false);
+        if !in_iface
+            && spot.hse_up <= pvault_3d::SURFACE_LIABILITY_HSE_UP_MAX
+            && let Some(residue_1based) = ConstructPos1::try_from_usize(full_q + 1)
+        {
+            out_exposed.push(pvault_3d::ExposedFreeCysDto {
+                residue_1based,
+                hse_up: spot.hse_up,
+                coord_8a: spot.coord_8a,
+            });
+        } else {
+            *out_buried = out_buried.saturating_add(1);
+        }
+    }
+}
+
+#[derive(Default)]
+struct CompositeSurfaceAccumulator {
+    max_sap_8a: f32,
+    folded_surface_residues_count: u16,
+    disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
+    disulfide_pairs_total_count: u16,
+    interchain_disulfide_cysteines_count: u16,
+    exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
+    exposed_free_cysteines_total_count: u16,
+    buried_free_cysteines_count: u16,
+    metal_coordinated_cysteines_count: u16,
+    metal_coordinated_residues: Vec<ConstructPos1>,
+    protected_interface_residues_count: u16,
+    projected_domains: Vec<ProjectedDomainTemplateDto>,
+}
+
+impl CompositeSurfaceAccumulator {
+    fn push_window_surface(
+        &mut self,
+        win_surf: ChainSurfaceAuditDto,
+        win_s0: usize,
+        provenance: ProjectedDomainTemplateDto,
+    ) {
+        self.max_sap_8a = self.max_sap_8a.max(win_surf.max_sap_8a);
+        self.folded_surface_residues_count = self
+            .folded_surface_residues_count
+            .saturating_add(win_surf.folded_surface_residues_count);
+        self.disulfide_pairs_total_count = self
+            .disulfide_pairs_total_count
+            .saturating_add(win_surf.disulfide_pairs_total_count);
+        self.interchain_disulfide_cysteines_count = self
+            .interchain_disulfide_cysteines_count
+            .saturating_add(win_surf.interchain_disulfide_cysteines_count);
+        self.exposed_free_cysteines_total_count = self
+            .exposed_free_cysteines_total_count
+            .saturating_add(win_surf.exposed_free_cysteines_total_count);
+        self.buried_free_cysteines_count = self
+            .buried_free_cysteines_count
+            .saturating_add(win_surf.buried_free_cysteines_count);
+        self.metal_coordinated_cysteines_count = self
+            .metal_coordinated_cysteines_count
+            .saturating_add(win_surf.metal_coordinated_cysteines_count);
+        self.protected_interface_residues_count = self
+            .protected_interface_residues_count
+            .saturating_add(win_surf.protected_interface_residues_count);
+
+        for d in win_surf.disulfide_pairs {
+            if let (Some(ri), Some(rj)) = (
+                rebase_pos1(d.res_i_1based, win_s0),
+                rebase_pos1(d.res_j_1based, win_s0),
+            ) {
+                self.disulfide_pairs.push(pvault_3d::DisulfideCysPairDto {
+                    res_i_1based: ri.min(rj),
+                    res_j_1based: ri.max(rj),
+                    cb_distance_a: d.cb_distance_a,
+                    ca_distance_a: d.ca_distance_a,
+                });
+            }
+        }
+        for c in win_surf.exposed_free_cysteines {
+            if let Some(pos) = rebase_pos1(c.residue_1based, win_s0) {
+                self.exposed_free_cysteines
+                    .push(pvault_3d::ExposedFreeCysDto {
+                        residue_1based: pos,
+                        hse_up: c.hse_up,
+                        coord_8a: c.coord_8a,
+                    });
+            }
+        }
+        for p in win_surf.metal_coordinated_residues {
+            if let Some(pos) = rebase_pos1(p, win_s0) {
+                self.metal_coordinated_residues.push(pos);
+            }
+        }
+        self.projected_domains.push(provenance);
+    }
+
+    fn finalize(mut self) -> ChainSurfaceAuditDto {
+        self.disulfide_pairs
+            .sort_unstable_by_key(|p| (p.res_i_1based, p.res_j_1based));
+        self.disulfide_pairs
+            .truncate(pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES);
+        self.exposed_free_cysteines
+            .sort_unstable_by_key(|c| c.residue_1based);
+        self.exposed_free_cysteines
+            .truncate(pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES);
+        self.metal_coordinated_residues.sort_unstable();
+        self.metal_coordinated_residues.dedup();
+        self.projected_domains
+            .sort_unstable_by_key(|d| d.query_span.start_1based());
+        ChainSurfaceAuditDto {
+            max_sap_8a: self.max_sap_8a,
+            folded_surface_residues_count: self.folded_surface_residues_count,
+            disulfide_pairs: self.disulfide_pairs,
+            disulfide_pairs_total_count: self.disulfide_pairs_total_count,
+            interchain_disulfide_cysteines_count: self.interchain_disulfide_cysteines_count,
+            exposed_free_cysteines: self.exposed_free_cysteines,
+            exposed_free_cysteines_total_count: self.exposed_free_cysteines_total_count,
+            buried_free_cysteines_count: self.buried_free_cysteines_count,
+            metal_coordinated_cysteines_count: self.metal_coordinated_cysteines_count,
+            metal_coordinated_residues: self.metal_coordinated_residues,
+            protected_interface_residues_count: self.protected_interface_residues_count,
+            projected_domains: self.projected_domains,
+        }
+    }
+}
+
+struct CompositeRescueMergeInput<'a> {
+    construct_residues: &'a [Residue],
+    evaluated_domains: &'a [EvaluatedDomainWindow<'a>],
+    quaternary_interface_mask: &'a [bool],
+    merged_cofactor_pocket_mask: &'a [bool],
+    full_topo_mask: &'a [bool],
+    merged_metal_positions: &'a [ConstructPos1],
+    raw_non_titratable_cys_masked: u16,
+    intent: ConstructCompartmentIntent,
+    max_mutations: usize,
+    max_patches: usize,
+}
+
+fn merge_composite_serp_patches(
+    mut all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)>,
+    any_globular_domain: bool,
+    intent: ConstructCompartmentIntent,
+    max_patches: usize,
+) -> (Vec<pvault_3d::SerpPatchDto>, Option<SerpRescueAbstention>) {
+    if intent == ConstructCompartmentIntent::Membrane {
+        return (Vec::new(), Some(SerpRescueAbstention::MembraneIntent));
+    }
+    if !any_globular_domain {
+        return (Vec::new(), Some(SerpRescueAbstention::NonGlobularFold));
+    }
+    all_scored_serp.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.span.start_1based().cmp(&b.1.span.start_1based()))
+    });
+    let mut chosen: Vec<pvault_3d::SerpPatchDto> = Vec::with_capacity(max_patches);
+    for (_, patch) in all_scored_serp {
+        if chosen.iter().all(|c| !c.span.overlaps(patch.span)) {
+            chosen.push(patch);
+            if chosen.len() >= max_patches {
+                break;
+            }
+        }
+    }
+    chosen.sort_by_key(|p| p.span.start_1based());
+    (chosen, None)
+}
+
+fn merge_composite_pross_mutations(
+    mut all_ranked_pross: Vec<pvault_3d::ProssRescueMutationDto>,
+    any_pross_qualified: bool,
+    max_shallow_neff: f32,
+    max_shallow_rows: u16,
+    inp: &CompositeRescueMergeInput<'_>,
+) -> (
+    Vec<pvault_3d::ProssRescueMutationDto>,
+    Option<ProssRescueAbstention>,
+    Option<String>,
+) {
+    if !any_pross_qualified {
+        return (
+            Vec::new(),
+            Some(ProssRescueAbstention::ShallowClade {
+                clade_neff: max_shallow_neff.max(1.0),
+                sampled_rows: max_shallow_rows,
+            }),
+            Some(format!(
+                "Clade evolutionary depth across projected domains is too shallow for PROSS PSSM rescue (max Neff = {:.1} < {PROSS_MIN_NEFF:.1}); PROSS mutations skipped.",
+                max_shallow_neff.max(1.0)
+            )),
+        );
+    }
+    all_ranked_pross.sort_by(|a, b| {
+        a.predicted_delta_sap_8a
+            .total_cmp(&b.predicted_delta_sap_8a)
+            .then_with(|| b.pssm_log2_odds.total_cmp(&a.pssm_log2_odds))
+            .then_with(|| a.position_1based.cmp(&b.position_1based))
+    });
+    let mut deduped: Vec<pvault_3d::ProssRescueMutationDto> =
+        Vec::with_capacity(all_ranked_pross.len());
+    for cand in all_ranked_pross {
+        if !deduped
+            .iter()
+            .any(|d| d.position_1based == cand.position_1based)
+        {
+            deduped.push(cand);
+        }
+    }
+    if deduped.is_empty() {
+        return (Vec::new(), None, None);
+    }
+    let filtered = filter_pross_proposals_colloidal_safe(
+        inp.construct_residues,
+        inp.raw_non_titratable_cys_masked,
+        &deduped,
+        inp.max_mutations,
+    );
+    if filtered.is_empty() {
+        (
+            Vec::new(),
+            Some(ProssRescueAbstention::ColloidalChargeBlocked),
+            Some(format!(
+                "All {} ranked composite PROSS candidate mutation(s) moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone; PROSS rescue skipped to preserve colloidal stability.",
+                deduped.len()
+            )),
+        )
+    } else {
+        (filtered, None, None)
+    }
+}
+
+fn evaluate_composite_multidomain_rescue(
+    inp: &CompositeRescueMergeInput<'_>,
+) -> (
+    ConstructRescueReportDto,
+    Option<ProssRescueAbstention>,
+    Option<SerpRescueAbstention>,
+) {
+    let n_degron_audit = evaluate_n_degron_audit(inp.construct_residues);
+    let mut all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)> = Vec::new();
+    let mut any_globular_domain = false;
+    let mut all_ranked_pross: Vec<pvault_3d::ProssRescueMutationDto> = Vec::new();
+    let mut any_pross_qualified = false;
+    let mut max_shallow_neff = 0.0_f32;
+    let mut max_shallow_rows = 0_u16;
+
+    for dom in inp.evaluated_domains {
+        let win_slice = &inp.construct_residues[dom.admitted.win_s0..dom.admitted.win_e0];
+        let p3d = dom.admitted.p3d.as_ref();
+        let active_3d = p3d.active_3d_residues();
+        let atoms0 = &p3d.atoms0;
+
+        let fallback_evo;
+        let (clade_profile, hoisted, has_real_clade) = if let Some(evo) = dom.admitted.cached_evo {
+            (&evo.clade_profile, &evo.hoisted, true)
+        } else {
+            fallback_evo = build_single_sequence_clade_and_hoisted(win_slice);
+            (&fallback_evo.0, &fallback_evo.1, false)
+        };
+
+        let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+            active_3d_residues: &active_3d[..atoms0.len().min(active_3d.len())],
+            construct_residues: win_slice,
+            construct_offset0: dom.admitted.win_s0,
+            clade_profile,
+            hoisted,
+            resolved_3d: &p3d.resolved_3d,
+            projection: Some(&dom.admitted.proj),
+            quaternary_interface_mask: Some(inp.quaternary_interface_mask),
+            cofactor_pocket_mask: Some(inp.merged_cofactor_pocket_mask),
+            construct_topology_exclude_mask: Some(inp.full_topo_mask),
+            atom_topology_exclude_mask: Some(&dom.atom_topo_mask),
+            metal_coordinated_construct_positions: Some(inp.merged_metal_positions),
+            intent: inp.intent,
+        });
+
+        if dom.fold_authority != GlobularFoldAuthority::NonGlobularExtended {
+            any_globular_domain = true;
+            if inp.intent != ConstructCompartmentIntent::Membrane {
+                all_scored_serp.extend(pvault_3d::detect_serp_crystallization_patches_scored(
+                    atoms0,
+                    &dom.per_res,
+                    &priors,
+                    p3d.quality_track(),
+                    &p3d.resolved_3d.ensemble.state0.gap_runs,
+                ));
+            }
+        }
+
+        if has_real_clade && clade_profile.neff >= PROSS_MIN_NEFF && hoisted.sampled_rows >= 2 {
+            any_pross_qualified = true;
+            all_ranked_pross.extend(pvault_3d::propose_pross_surface_rescue_ranked(
+                &dom.per_res,
+                &priors,
+            ));
+        } else if has_real_clade && clade_profile.neff >= max_shallow_neff {
+            max_shallow_neff = clade_profile.neff;
+            max_shallow_rows = hoisted.sampled_rows;
+        }
+    }
+
+    let (serp_patches, serp_abstention) = merge_composite_serp_patches(
+        all_scored_serp,
+        any_globular_domain,
+        inp.intent,
+        inp.max_patches,
+    );
+    let (pross_rescue_mutations, pross_abstention, rescue_note) = merge_composite_pross_mutations(
+        all_ranked_pross,
+        any_pross_qualified,
+        max_shallow_neff,
+        max_shallow_rows,
+        inp,
+    );
+
+    (
+        ConstructRescueReportDto {
+            n_degron_audit,
+            pross_rescue_mutations,
+            serp_patches,
+            rescue_note,
+        },
+        pross_abstention,
+        serp_abstention,
+    )
+}
+
+struct CompositeWindowEvalShared<'a> {
+    construct_residues: &'a [Residue],
+    spine: &'a PrecomputedChainSpine,
+    full_topo_mask: &'a [bool],
+    full_dipole_mask: &'a [bool],
+    full_sp_tm_mask: &'a [bool],
+    bounds: ChainSpanBounds,
+    collect_raw_tail: bool,
+}
+
+struct CompositeWindowAccumulators {
+    verified_3d_cofactors: Vec<CofactorCode>,
+    cofactor_pocket_mask: Vec<bool>,
+    surf_acc: CompositeSurfaceAccumulator,
+    raw_non_titratable_cys_masked: u16,
+    cropped_non_titratable_cys_masked: u16,
+    raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
+    raw_tail_buried_free_cysteines_count: u16,
+}
+
+fn accumulate_window_cys_and_tail(
+    dom: &AdmittedDomainTemplate<'_>,
+    shared: &CompositeWindowEvalShared<'_>,
+    per_res: &[pvault_3d::ResidueSpatialHotspot],
+    acc: &mut CompositeWindowAccumulators,
+) {
+    let win_s0 = dom.win_s0;
+    let win_e0 = dom.win_e0;
+    acc.raw_non_titratable_cys_masked = acc.raw_non_titratable_cys_masked.saturating_add(
+        count_window_non_titratable_cys_in_bounds(
+            shared.construct_residues,
+            win_s0,
+            win_e0,
+            shared.bounds.mature_raw,
+            &dom.proj,
+            per_res,
+        ),
+    );
+    if let Some(c_bounds) = shared.bounds.mature_cropped {
+        acc.cropped_non_titratable_cys_masked = acc
+            .cropped_non_titratable_cys_masked
+            .saturating_add(count_window_non_titratable_cys_in_bounds(
+                shared.construct_residues,
+                win_s0,
+                win_e0,
+                c_bounds,
+                &dom.proj,
+                per_res,
+            ));
+    }
+    if shared.collect_raw_tail {
+        collect_window_raw_tail_free_cysteines(
+            &WindowRawTailCysCtx {
+                construct_residues: shared.construct_residues,
+                win_s0,
+                win_e0,
+                bounds: shared.bounds,
+                sp_tm_mask: shared.full_sp_tm_mask,
+                quaternary_interface_mask: &shared.spine.quaternary_interface_mask,
+                proj: &dom.proj,
+                per_res,
+            },
+            &mut acc.raw_tail_exposed_free_cysteines,
+            &mut acc.raw_tail_buried_free_cysteines_count,
+        );
+    }
+}
+
+fn merge_window_holo_cofactors(
+    p3d: &PrecomputedCluster3d,
+    win_slice: &[Residue],
+    win_s0: usize,
+    acc: &mut CompositeWindowAccumulators,
+) -> Vec<usize> {
+    let holo =
+        crate::chain_eval::holo_propagate::validate_holo_chain_cofactors(p3d, win_slice, false);
+    for code in holo.verified_cofactors {
+        if !acc.verified_3d_cofactors.contains(&code) {
+            acc.verified_3d_cofactors.push(code);
+        }
+    }
+    for (local_q, &in_pocket) in holo.cofactor_pocket_mask.iter().enumerate() {
+        if in_pocket && let Some(slot) = acc.cofactor_pocket_mask.get_mut(win_s0 + local_q) {
+            *slot = true;
+        }
+    }
+    holo.propagated_metal_cys_construct_indices
+}
+
+fn evaluate_single_composite_domain_window<'a>(
+    dom: AdmittedDomainTemplate<'a>,
+    shared: &CompositeWindowEvalShared<'_>,
+    acc: &mut CompositeWindowAccumulators,
+) -> EvaluatedDomainWindow<'a> {
+    let win_s0 = dom.win_s0;
+    let win_e0 = dom.win_e0;
+    let win_slice = &shared.construct_residues[win_s0..win_e0];
+    let p3d = dom.p3d.as_ref();
+
+    let propagated_metal_cys = merge_window_holo_cofactors(p3d, win_slice, win_s0, acc);
+
+    let win_spine_core = PrecomputedChainSpineCore::build_with_sp_and_propagated_metal(
+        PolypeptideSlice::full_length(win_slice),
+        Some(p3d),
+        SignalPeptideOverride::Predicted,
+        None,
+        &propagated_metal_cys,
+    );
+    let seq_for_audit = win_spine_core
+        .owned_atom_seq
+        .as_deref()
+        .unwrap_or(win_slice);
+    let atom_iface_mask = dom.proj.project_construct_mask_to_atoms(
+        shared
+            .spine
+            .quaternary_interface_mask
+            .get(win_s0..win_e0)
+            .unwrap_or(&[]),
+        false,
+    );
+    let atom_ic_ss_mask = dom.proj.project_construct_mask_to_atoms(
+        shared
+            .spine
+            .interchain_disulfide_mask
+            .get(win_s0..win_e0)
+            .unwrap_or(&[]),
+        false,
+    );
+    let atom_topo_mask = dom
+        .proj
+        .project_construct_mask_to_atoms(&shared.full_topo_mask[win_s0..win_e0], true);
+    let atom_dipole_mask = dom
+        .proj
+        .project_construct_mask_to_atoms(&shared.full_dipole_mask[win_s0..win_e0], true);
+
+    let msa_ctx = dom.cached_evo.and_then(|evo| {
+        evo.aligned_win_cols
+            .as_deref()
+            .map(|cols| MsaAtomConservationCtx {
+                clade_profile: &evo.clade_profile,
+                aligned_query_cols: cols,
+            })
+    });
+    let msa_freqs = msa_ctx.and_then(|msa| {
+        project_msa_cys_his_freq_to_atoms(msa, &dom.proj, seq_for_audit, p3d.atoms0.len())
+    });
+    let msa_metal_ligand_conservation = msa_freqs.as_deref().and_then(|freqs| {
+        msa_ctx.map(|msa| pvault_3d::hse::MsaMetalLigandConservation {
+            neff: msa.clade_profile.neff,
+            cys_his_freq_per_atom: freqs,
+        })
+    });
+
+    let (per_res, summary) = pvault_3d::compute_spatial_conservation_hse_sap_in::<
+        pvault_core::types::ModelAtom,
+    >(&pvault_3d::HseSapInput {
+        atoms: &p3d.atoms0,
+        residues: Some(seq_for_audit),
+        col_entropies: None,
+        quality_track: p3d.quality_track(),
+        quaternary_interface_mask: Some(&atom_iface_mask),
+        topology_exclude_mask: Some(&atom_topo_mask),
+        dipole_exclude_mask: Some(&atom_dipole_mask),
+        motif_metal_ligand_mask: (!win_spine_core.motif_metal_ligand_mask.is_empty())
+            .then_some(win_spine_core.motif_metal_ligand_mask.as_slice()),
+        motif_binuclear_ligand_mask: (!win_spine_core.motif_binuclear_ligand_mask.is_empty())
+            .then_some(win_spine_core.motif_binuclear_ligand_mask.as_slice()),
+        polymer_gap_runs: p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
+        coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
+        chi_frame: Some(&p3d.resolved_3d.ensemble.state0),
+        native_residues: (!dom.proj.is_identity).then_some(p3d.active_3d_residues()),
+        msa_metal_ligand_conservation,
+        interchain_disulfide_mask: Some(&atom_ic_ss_mask),
+    });
+
+    accumulate_window_cys_and_tail(&dom, shared, &per_res, acc);
+    let win_surf = dom.proj.project_surface_summary(summary, win_slice);
+    let fold_authority = classify_3d_fold_authority(p3d);
+    acc.surf_acc
+        .push_window_surface(win_surf, win_s0, dom.provenance.clone());
+    EvaluatedDomainWindow {
+        admitted: dom,
+        per_res,
+        atom_topo_mask,
+        fold_authority,
+    }
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn resolve_admitted_composite_domains<'a>(
+        self,
+        inp: &'a CompositeDomain3dInput<'a>,
+        windows: &[(usize, usize)],
+    ) -> Vec<AdmittedDomainTemplate<'a>> {
+        let residues = inp.construct_slice.residues();
+        let mut admitted = Vec::with_capacity(windows.len());
+        for (k, (&hit, &(win_s0, win_e0))) in inp.domain_cover.iter().zip(windows).enumerate() {
+            let win_len = win_e0.saturating_sub(win_s0);
+            if win_len < MIN_COMPOSITE_DOMAIN_LEN {
+                continue;
+            }
+            let win_slice = &residues[win_s0..win_e0];
+            let p3d_ref: Option<Domain3dRef<'a>> = if k == 0
+                && let Some(primary) = inp.spine.pre_resolved_3d.as_deref()
+                && evaluate_window_template_admission(primary, win_slice, win_s0, win_e0).is_some()
+            {
+                Some(Domain3dRef::Borrowed(primary))
+            } else {
+                self.resolve_chain_precomputed_3d("", win_slice, Some(hit.cluster_id))
+                    .map(|p| Domain3dRef::Owned(Box::new(p)))
+            };
+            let Some(p3d) = p3d_ref else {
+                continue;
+            };
+            let Some((proj, provenance)) =
+                evaluate_window_template_admission(p3d.as_ref(), win_slice, win_s0, win_e0)
+            else {
+                continue;
+            };
+            let cached_evo = inp
+                .domain_evo_cache
+                .iter()
+                .find(|e| e.window == (win_s0, win_e0) && e.cluster_id == hit.cluster_id);
+            admitted.push(AdmittedDomainTemplate {
+                win_s0,
+                win_e0,
+                p3d,
+                proj,
+                provenance,
+                cached_evo,
+            });
+        }
+        admitted
+    }
+
+    /// Evaluates composite per-domain `.p3d` projection when `domain_cover.len() > 1` and the
+    /// primary template does not cover all `>= 30 aa` domain windows (`INV-D3-MULTIDOMAIN-3D-PROJECTION-4`).
+    ///
+    /// Returns `None` when single-template evaluation should proceed (single domain, explicit
+    /// cluster selector, primary template covers all domains, `< 2` admitted templates, or
+    /// combined mapped coverage `< 50%` / `< 30 aa`).
+    pub(crate) fn try_evaluate_multidomain_composite_3d(
+        self,
+        inp: &CompositeDomain3dInput<'_>,
+    ) -> Option<CompositeDomain3dOutcome> {
+        if inp.domain_cover.len() < 2 || inp.query.cluster_selector.is_some() {
+            return None;
+        }
+        let construct_residues = inp.construct_slice.residues();
+        let construct_len = construct_residues.len();
+        let windows = compute_domain_cover_windows(inp.domain_cover, construct_len);
+        if primary_template_covers_all_windows(inp.spine, &windows) {
+            return None;
+        }
+
+        let admitted = self.resolve_admitted_composite_domains(inp, &windows);
+        if admitted.len() < 2 {
+            return None;
+        }
+        let total_mapped: usize = admitted
+            .iter()
+            .map(|d| usize::from(d.provenance.mapped_residues))
+            .sum();
+        if total_mapped < MIN_COMPOSITE_DOMAIN_LEN || total_mapped * 2 < construct_len {
+            return None;
+        }
+
+        let (full_topo_mask, full_dipole_mask) = inp
+            .active_crop
+            .build_compartment_surface_and_dipole_masks(construct_len, inp.query.intent);
+        let (full_sp_tm_mask, _) = inp
+            .active_crop
+            .build_surface_and_dipole_exclusion_masks(construct_len);
+        let bounds = resolve_chain_span_bounds(
+            inp.construct_slice,
+            inp.active_crop,
+            inp.query.intent,
+            inp.cleavage_opts,
+        );
+        let shared = CompositeWindowEvalShared {
+            construct_residues,
+            spine: inp.spine,
+            full_topo_mask: &full_topo_mask,
+            full_dipole_mask: &full_dipole_mask,
+            full_sp_tm_mask: &full_sp_tm_mask,
+            bounds,
+            collect_raw_tail: inp.active_crop.crop_applied
+                && inp.query.intent != ConstructCompartmentIntent::Membrane
+                && !inp.active_crop.has_any_transmembrane_span(),
+        };
+
+        let mut cofactor_pocket_mask = inp.spine.cofactor_pocket_mask.clone();
+        if cofactor_pocket_mask.len() < construct_len {
+            cofactor_pocket_mask.resize(construct_len, false);
+        }
+        let mut acc = CompositeWindowAccumulators {
+            verified_3d_cofactors: inp.spine.verified_3d_cofactors.clone(),
+            cofactor_pocket_mask,
+            surf_acc: CompositeSurfaceAccumulator::default(),
+            raw_non_titratable_cys_masked: 0,
+            cropped_non_titratable_cys_masked: 0,
+            raw_tail_exposed_free_cysteines: Vec::new(),
+            raw_tail_buried_free_cysteines_count: 0,
+        };
+
+        let evaluated_domains: Vec<EvaluatedDomainWindow<'_>> = admitted
+            .into_iter()
+            .map(|dom| evaluate_single_composite_domain_window(dom, &shared, &mut acc))
+            .collect();
+
+        let surface_audit = acc.surf_acc.finalize();
+        acc.raw_tail_exposed_free_cysteines
+            .sort_unstable_by_key(|c| c.residue_1based);
+
+        let (construct_rescue, pross_abstention, serp_abstention) = if inp.query.include_rescue {
+            let (rep, p_abs, s_abs) =
+                evaluate_composite_multidomain_rescue(&CompositeRescueMergeInput {
+                    construct_residues,
+                    evaluated_domains: &evaluated_domains,
+                    quaternary_interface_mask: &inp.spine.quaternary_interface_mask,
+                    merged_cofactor_pocket_mask: &acc.cofactor_pocket_mask,
+                    full_topo_mask: &full_topo_mask,
+                    merged_metal_positions: &surface_audit.metal_coordinated_residues,
+                    raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,
+                    intent: inp.query.intent,
+                    max_mutations: 8,
+                    max_patches: 4,
+                });
+            (Some(rep), p_abs, s_abs)
+        } else {
+            (None, None, None)
+        };
+
+        Some(CompositeDomain3dOutcome {
+            surface_audit,
+            raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,
+            cropped_non_titratable_cys_masked: acc.cropped_non_titratable_cys_masked,
+            raw_tail_exposed_free_cysteines: acc.raw_tail_exposed_free_cysteines,
+            raw_tail_buried_free_cysteines_count: acc.raw_tail_buried_free_cysteines_count,
+            verified_3d_cofactors: acc.verified_3d_cofactors,
+            cofactor_pocket_mask: acc.cofactor_pocket_mask,
+            construct_rescue,
+            pross_abstention,
+            serp_abstention,
+        })
+    }
+}

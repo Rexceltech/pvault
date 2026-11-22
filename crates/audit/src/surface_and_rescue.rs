@@ -6,9 +6,10 @@ use super::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto,
-    compute_soluble_core_crop_ignoring_tm_with_sp, compute_soluble_core_crop_with_anchors_and_sp,
-    evaluate_cleavage_and_mature_profile_with_sp,
+    CleavageEvalOptions, ConstructCompartmentIntent, ProtectedCoreAnchor, SignalPeptideOverride,
+    SolubleCoreCropDto, compute_soluble_core_crop_ignoring_tm_with_sp,
+    compute_soluble_core_crop_with_anchors_and_sp,
+    evaluate_cleavage_and_mature_profile_with_options,
 };
 use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, PolypeptideSlice, Residue};
 use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
@@ -109,7 +110,9 @@ pub(crate) struct Chain3dSurfaceEvalInput<'a> {
     pub(crate) spine_core: &'a PrecomputedChainSpineCore,
     pub(crate) active_crop: &'a SolubleCoreCropDto,
     pub(crate) quaternary_interface_mask: &'a [bool],
+    pub(crate) interchain_disulfide_mask: &'a [bool],
     pub(crate) msa_conservation: Option<MsaAtomConservationCtx<'a>>,
+    pub(crate) cleavage_opts: CleavageEvalOptions,
 }
 
 /// Projects clade conditional non-gap `{Cys, His}` frequencies onto `0..atoms_len` for statistically
@@ -117,7 +120,7 @@ pub(crate) struct Chain3dSurfaceEvalInput<'a> {
 /// emitting `f32::NAN` (abstain) on unmapped or low-power columns (`INV-A2-4`).
 ///
 /// Allocates nothing when `neff < 20.0` or when `seq_for_audit` contains zero cysteines.
-fn project_msa_cys_his_freq_to_atoms(
+pub(crate) fn project_msa_cys_his_freq_to_atoms(
     msa: MsaAtomConservationCtx<'_>,
     proj: &AtomConstructProjection,
     seq_for_audit: &[Residue],
@@ -1432,6 +1435,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
             active_3d_residues: &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
             construct_residues,
+            construct_offset0: 0,
             clade_profile,
             hoisted,
             resolved_3d: &p3d_ctx.resolved_3d,
@@ -1530,7 +1534,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             spine_core,
             active_crop,
             quaternary_interface_mask,
+            interchain_disulfide_mask: &[],
             msa_conservation: None,
+            cleavage_opts: CleavageEvalOptions {
+                sp_override: spine_core.sp_override,
+                ..CleavageEvalOptions::default()
+            },
         })
     }
 
@@ -1558,6 +1567,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .build_compartment_surface_and_dipole_masks(construct_residues.len(), intent);
         let atom_interface_mask =
             proj.project_construct_mask_to_atoms(quaternary_interface_mask, false);
+        let atom_interchain_ss_mask = (!eval_in.interchain_disulfide_mask.is_empty()).then(|| {
+            proj.project_construct_mask_to_atoms(eval_in.interchain_disulfide_mask, false)
+        });
         let atom_topo_mask = proj.project_construct_mask_to_atoms(&construct_topo_mask, true);
         let atom_dipole_mask = proj.project_construct_mask_to_atoms(&construct_dipole_mask, true);
 
@@ -1602,45 +1614,68 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             chi_frame: Some(&p3d_ctx.resolved_3d.ensemble.state0),
             native_residues: native_res,
             msa_metal_ligand_conservation,
+            interchain_disulfide_mask: atom_interchain_ss_mask.as_deref(),
         });
-        let sp_override = spine_core.sp_override;
-        let raw_non_titratable_cys_masked = count_non_titratable_cys_in_mature_slice(
-            construct_slice,
-            0,
-            (intent, sp_override),
-            &proj,
-            &per_res,
-        );
-        let cropped_non_titratable_cys_masked = count_non_titratable_cys_in_cropped_slice(
-            construct_slice,
-            active_crop,
-            (intent, sp_override),
-            &proj,
-            &per_res,
-        );
-        let (raw_tail_exposed_free_cysteines, raw_tail_buried_free_cysteines_count) =
-            collect_raw_tail_free_cysteines(
-                construct_slice,
-                (intent, sp_override),
-                active_crop,
-                quaternary_interface_mask,
-                &proj,
-                &per_res,
-            );
-        assemble_chain_3d_surface_and_contacts(SurfaceAssemblyInputs {
+        finalize_cys_tail_and_surface_assembly(
+            eval_in,
             p3d_ctx,
-            construct_residues,
             proj,
             per_res,
-            summary: s,
-            raw_non_titratable_cys_masked,
-            cropped_non_titratable_cys_masked,
-            raw_tail_exposed_free_cysteines,
-            raw_tail_buried_free_cysteines_count,
+            s,
             construct_topo_mask,
             atom_topo_mask,
-        })
+        )
     }
+}
+
+fn finalize_cys_tail_and_surface_assembly(
+    eval_in: &Chain3dSurfaceEvalInput<'_>,
+    p3d_ctx: &PrecomputedCluster3d,
+    proj: AtomConstructProjection,
+    per_res: Vec<pvault_3d::ResidueSpatialHotspot>,
+    summary: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
+    construct_topo_mask: Vec<bool>,
+    atom_topo_mask: Vec<bool>,
+) -> Chain3dSurfaceAndContacts {
+    let raw_non_titratable_cys_masked = count_non_titratable_cys_in_mature_slice(
+        eval_in.construct_slice,
+        0,
+        eval_in.intent,
+        eval_in.cleavage_opts,
+        &proj,
+        &per_res,
+    );
+    let cropped_non_titratable_cys_masked = count_non_titratable_cys_in_cropped_slice(
+        eval_in.construct_slice,
+        eval_in.active_crop,
+        eval_in.intent,
+        eval_in.cleavage_opts,
+        &proj,
+        &per_res,
+    );
+    let (raw_tail_exposed_free_cysteines, raw_tail_buried_free_cysteines_count) =
+        collect_raw_tail_free_cysteines(
+            eval_in.construct_slice,
+            eval_in.intent,
+            eval_in.cleavage_opts,
+            eval_in.active_crop,
+            eval_in.quaternary_interface_mask,
+            &proj,
+            &per_res,
+        );
+    assemble_chain_3d_surface_and_contacts(SurfaceAssemblyInputs {
+        p3d_ctx,
+        construct_residues: eval_in.construct_slice.residues(),
+        proj,
+        per_res,
+        summary,
+        raw_non_titratable_cys_masked,
+        cropped_non_titratable_cys_masked,
+        raw_tail_exposed_free_cysteines,
+        raw_tail_buried_free_cysteines_count,
+        construct_topo_mask,
+        atom_topo_mask,
+    })
 }
 
 struct SurfaceAssemblyInputs<'a> {
@@ -1694,7 +1729,8 @@ fn assemble_chain_3d_surface_and_contacts(
 fn count_non_titratable_cys_in_mature_slice(
     slice_poly: PolypeptideSlice<'_>,
     slice_offset0: usize,
-    (intent, sp_override): (ConstructCompartmentIntent, SignalPeptideOverride),
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
     proj: &AtomConstructProjection,
     per_res: &[pvault_3d::ResidueSpatialHotspot],
 ) -> u16 {
@@ -1702,7 +1738,8 @@ fn count_non_titratable_cys_in_mature_slice(
     if slice_residues.is_empty() || per_res.is_empty() {
         return 0;
     }
-    let cleavage = evaluate_cleavage_and_mature_profile_with_sp(slice_poly, intent, sp_override);
+    let cleavage =
+        evaluate_cleavage_and_mature_profile_with_options(slice_poly, intent, cleavage_opts);
     let m_start = cleavage
         .mature_span
         .map_or(0, |s| usize::from(s.start_1based() - 1))
@@ -1742,7 +1779,8 @@ fn count_non_titratable_cys_in_mature_slice(
 fn count_non_titratable_cys_in_cropped_slice(
     construct_slice: PolypeptideSlice<'_>,
     active_crop: &SolubleCoreCropDto,
-    (intent, sp_override): (ConstructCompartmentIntent, SignalPeptideOverride),
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
     proj: &AtomConstructProjection,
     per_res: &[pvault_3d::ResidueSpatialHotspot],
 ) -> u16 {
@@ -1763,12 +1801,14 @@ fn count_non_titratable_cys_in_cropped_slice(
     let Some(sub_poly) = construct_slice.subslice(s0..e0) else {
         return 0;
     };
-    count_non_titratable_cys_in_mature_slice(sub_poly, s0, (intent, sp_override), proj, per_res)
+    let sub_opts = cleavage_opts.for_cropped_slice(s0, e0, construct_residues.len(), 0);
+    count_non_titratable_cys_in_mature_slice(sub_poly, s0, intent, sub_opts, proj, per_res)
 }
 
 fn collect_raw_tail_free_cysteines(
     construct_slice: PolypeptideSlice<'_>,
-    (intent, sp_override): (ConstructCompartmentIntent, SignalPeptideOverride),
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
     active_crop: &SolubleCoreCropDto,
     quaternary_interface_mask: &[bool],
     proj: &AtomConstructProjection,
@@ -1786,7 +1826,7 @@ fn collect_raw_tail_free_cysteines(
         return (Vec::new(), 0);
     }
     let cleavage =
-        evaluate_cleavage_and_mature_profile_with_sp(construct_slice, intent, sp_override);
+        evaluate_cleavage_and_mature_profile_with_options(construct_slice, intent, cleavage_opts);
     let core_s0 = cleavage
         .target_core_span
         .map_or(0, |s| usize::from(s.start_1based() - 1))
@@ -1853,7 +1893,7 @@ fn collect_raw_tail_free_cysteines(
     (exposed, buried)
 }
 
-pub(super) fn build_single_sequence_clade_and_hoisted(
+pub(crate) fn build_single_sequence_clade_and_hoisted(
     residues: &[Residue],
 ) -> (
     pvault_query::reader::CladeConservationProfile,
@@ -2135,6 +2175,7 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
     let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
         construct_residues,
+        construct_offset0: 0,
         clade_profile: &single_clade,
         hoisted: &single_hoisted,
         resolved_3d: &p3d_ctx.resolved_3d,

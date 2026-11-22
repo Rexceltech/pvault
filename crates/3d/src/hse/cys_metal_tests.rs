@@ -444,3 +444,207 @@ fn test_sg_disulfide_resolves_nan_or_collapsed_cb_without_nan_leak() {
         );
     }
 }
+
+struct SyntheticInterchainDisulfideFixture {
+    seq_a: Vec<Residue>,
+    seq_b: Vec<Residue>,
+    atoms_a: Vec<BackboneResidueAtoms>,
+    atoms_b: Vec<BackboneResidueAtoms>,
+    frame_a: AnchoredTorsionFrame,
+    frame_b: AnchoredTorsionFrame,
+}
+
+fn build_interchain_disulfide_fixture() -> SyntheticInterchainDisulfideFixture {
+    let mut seq_a = vec![Residue::A; 16];
+    let mut seq_b = vec![Residue::A; 16];
+    seq_a[6] = Residue::C;
+    seq_b[9] = Residue::C;
+
+    let mut atoms_a = scaffold_atoms(16);
+    let mut atoms_b: Vec<BackboneResidueAtoms> = scaffold_atoms(16)
+        .into_iter()
+        .map(|mut b| {
+            b.n[1] += 40.0;
+            b.ca[1] += 40.0;
+            b.c[1] += 40.0;
+            b.o[1] += 40.0;
+            b.cb[1] += 40.0;
+            b
+        })
+        .collect();
+
+    let bb_a = BackboneResidueAtoms {
+        n: [-1.458, 0.0, 0.0],
+        ca: [0.0, 0.0, 0.0],
+        c: [0.509, 1.434, 0.0],
+        o: [1.720, 1.650, 0.0],
+        cb: [0.528, -0.774, -1.199],
+    };
+    let chi_a = -1.05_f32;
+    let sg_a = reconstruct_cys_sg(&bb_a, chi_a).expect("reconstruct SG_A");
+    let (bb_b, chi_b) = build_cys_with_target_sg(sg_a, [0.0, 0.0, -1.0], 2.05);
+    atoms_a[6] = bb_a;
+    atoms_b[9] = bb_b;
+
+    let mut chis_a = vec![[f32::NAN; 4]; 16];
+    let mut chis_b = vec![[f32::NAN; 4]; 16];
+    chis_a[6][0] = chi_a;
+    chis_b[9][0] = chi_b;
+    let frame_a = build_frame_with_chis(&seq_a, &atoms_a, &chis_a);
+    let frame_b = build_frame_with_chis(&seq_b, &atoms_b, &chis_b);
+    SyntheticInterchainDisulfideFixture {
+        seq_a,
+        seq_b,
+        atoms_a,
+        atoms_b,
+        frame_a,
+        frame_b,
+    }
+}
+
+#[test]
+fn d3_1_interchain_disulfide_sg_permutation_and_se3_equivariance() {
+    use crate::hse::{InterchainDisulfideChainInput, mark_interchain_3d_disulfide_pair};
+
+    let fx = build_interchain_disulfide_fixture();
+    let in_a = InterchainDisulfideChainInput {
+        atoms: &fx.atoms_a,
+        residues: &fx.seq_a,
+        chi_frame: Some(&fx.frame_a),
+        native_residues: None,
+        exclude_mask: None,
+    };
+    let in_b = InterchainDisulfideChainInput {
+        atoms: &fx.atoms_b,
+        residues: &fx.seq_b,
+        chi_frame: Some(&fx.frame_b),
+        native_residues: None,
+        exclude_mask: None,
+    };
+    let mut mask_a = vec![false; 16];
+    let mut mask_b = vec![false; 16];
+    assert_eq!(
+        mark_interchain_3d_disulfide_pair(&in_a, &in_b, &mut mask_a, &mut mask_b),
+        1
+    );
+    assert!(mask_a[6] && mask_b[9]);
+
+    let mut mask_b2 = vec![false; 16];
+    let mut mask_a2 = vec![false; 16];
+    assert_eq!(
+        mark_interchain_3d_disulfide_pair(&in_b, &in_a, &mut mask_b2, &mut mask_a2),
+        1
+    );
+    assert_eq!(mask_a, mask_a2);
+    assert_eq!(mask_b, mask_b2);
+
+    let rot_z90 = |p: [f32; 3]| [-p[1] + 17.5, p[0] - 23.25, p[2] + 41.0];
+    let rot_chain = |atoms: &[BackboneResidueAtoms]| -> Vec<BackboneResidueAtoms> {
+        atoms
+            .iter()
+            .map(|a| BackboneResidueAtoms {
+                n: rot_z90(a.n),
+                ca: rot_z90(a.ca),
+                c: rot_z90(a.c),
+                o: rot_z90(a.o),
+                cb: rot_z90(a.cb),
+            })
+            .collect()
+    };
+    let rot_a = rot_chain(&fx.atoms_a);
+    let rot_b = rot_chain(&fx.atoms_b);
+    let mut r_ma = vec![false; 16];
+    let mut r_mb = vec![false; 16];
+    assert_eq!(
+        mark_interchain_3d_disulfide_pair(
+            &InterchainDisulfideChainInput {
+                atoms: &rot_a,
+                ..in_a
+            },
+            &InterchainDisulfideChainInput {
+                atoms: &rot_b,
+                ..in_b
+            },
+            &mut r_ma,
+            &mut r_mb,
+        ),
+        1
+    );
+    assert_eq!(r_ma, mask_a);
+    assert_eq!(r_mb, mask_b);
+}
+
+#[test]
+fn d3_1_interchain_disulfide_exclude_mask_mutated_partner_and_audit() {
+    use crate::hse::{InterchainDisulfideChainInput, mark_interchain_3d_disulfide_pair};
+
+    let fx = build_interchain_disulfide_fixture();
+    let in_a = InterchainDisulfideChainInput {
+        atoms: &fx.atoms_a,
+        residues: &fx.seq_a,
+        chi_frame: Some(&fx.frame_a),
+        native_residues: None,
+        exclude_mask: None,
+    };
+    let in_b = InterchainDisulfideChainInput {
+        atoms: &fx.atoms_b,
+        residues: &fx.seq_b,
+        chi_frame: Some(&fx.frame_b),
+        native_residues: None,
+        exclude_mask: None,
+    };
+
+    // 1. exclude_mask on partner chain prevents truncated-partner ghost pairing
+    let mut excl_b = vec![false; 16];
+    excl_b[9] = true;
+    let mut g_ma = vec![false; 16];
+    let mut g_mb = vec![false; 16];
+    assert_eq!(
+        mark_interchain_3d_disulfide_pair(
+            &in_a,
+            &InterchainDisulfideChainInput {
+                exclude_mask: Some(&excl_b),
+                ..in_b
+            },
+            &mut g_ma,
+            &mut g_mb,
+        ),
+        0
+    );
+
+    // 2. Construct-overlaid C->S mutation on partner B prevents ghost pairing
+    let mut seq_b_mut = fx.seq_b.clone();
+    seq_b_mut[9] = Residue::S;
+    let mut m_ma = vec![false; 16];
+    let mut m_mb = vec![false; 16];
+    assert_eq!(
+        mark_interchain_3d_disulfide_pair(
+            &in_a,
+            &InterchainDisulfideChainInput {
+                residues: &seq_b_mut,
+                native_residues: Some(&fx.seq_b),
+                ..in_b
+            },
+            &mut m_ma,
+            &mut m_mb,
+        ),
+        0
+    );
+
+    // 3. audit_3d_cysteines classifies interchain-bridged Cys as DisulfideBridged
+    let mut mask_a = vec![false; 16];
+    mask_a[6] = true;
+    let (spots, sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&fx.seq_a),
+        chi_frame: Some(&fx.frame_a),
+        interchain_disulfide_mask: Some(&mask_a),
+        ..HseSapInput::new(&fx.atoms_a)
+    });
+    assert_eq!(sum.interchain_disulfide_cysteines_count, 1);
+    assert!(sum.exposed_free_cysteines.is_empty());
+    assert_eq!(sum.exposed_free_cysteines_total_count, 0);
+    assert_eq!(
+        spots[6].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+}

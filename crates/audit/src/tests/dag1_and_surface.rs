@@ -598,6 +598,7 @@ fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
     let priors_full = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &fx.partial_seq,
         construct_residues: &fx.dag1,
+        construct_offset0: 0,
         clade_profile: &fx.full_clade,
         hoisted: &fx.full_hoisted,
         resolved_3d: &fx.partial_p3d.resolved_3d,
@@ -667,6 +668,7 @@ fn wave2_partial_p3d_chain_local_span_cropped_construct_rescue_parity() {
     let priors_crop = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &fx.partial_seq,
         construct_residues: &cropped_689,
+        construct_offset0: 0,
         clade_profile: &fx.full_clade,
         hoisted: &fx.full_hoisted,
         resolved_3d: &fx.partial_p3d.resolved_3d,

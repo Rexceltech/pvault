@@ -9,6 +9,7 @@
 //! `INV-AUDIT-PARITY-3`).
 
 mod chain_eval;
+mod composite_3d;
 mod crop_3d;
 mod diagnostics;
 mod domak_3d;
@@ -33,8 +34,8 @@ pub use dto::{
     ConstructColumnViolationDto, ConstructDefectKind, ConstructDiagnosticItemDto,
     ConstructDiagnosticState, ConstructDomainSource, ConstructDomainSpanDto,
     ConstructNoveltyStatus, ConstructTemplateMutationDto, DEFAULT_MAX_ACTIVE_COLS,
-    DiagnosticActionKind, OrthologBackupDto, PdbSubunitMappingDto, SharedPdbAssemblyDto,
-    SynthesizedConstructVariantDto,
+    DiagnosticActionKind, OrthologBackupDto, PdbSubunitMappingDto, ProjectedDomainTemplateDto,
+    SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
 };
 pub use fasta_input::{
     MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, TolerantParsedChains, parse_audit_chains_tolerant,
@@ -310,16 +311,20 @@ impl<S: VaultStorage> core::ops::Deref for AuditSvc<'_, S> {
 }
 
 /// Coordinate-frame relationship between a submitted construct sequence and an exact-member
-/// vault sequence anchor (`INV-D1-EXACT-ANCHOR-4`, `size_of::<Option<...>>() == 1`).
+/// vault sequence anchor (`INV-D1-EXACT-ANCHOR-4`, `INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`,
+/// `size_of::<Option<...>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ExactMemberMatchFrame {
-    /// Construct N-terminus is flush with the matched vault member (raw match, `U -> X` match,
-    /// or C-terminal-only tag strip with `n_synthetic_end == 0`).
-    NTermFlush = 1,
+    /// Submitted sequence matches a vault member verbatim across `1..=L` (allowing `U -> X`
+    /// storage equivalence). Suppresses extreme C-terminal `C-tag` (`EPEA`) false positives.
+    FullLengthVerbatim = 1,
+    /// Construct N-terminus is flush (`n_synthetic_end == 0`), but a synthetic C-terminal cassette
+    /// (`c_synthetic_start < L`, e.g., `GFP-EPEA`) was stripped before matching.
+    CTermCassetteStripped = 2,
     /// Construct carries an N-terminal synthetic tag/protease cassette (`n_synthetic_end > 0`)
     /// stripped prior to matching the native vault member.
-    NTermCassetteShifted = 2,
+    NTermCassetteShifted = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<ExactMemberMatchFrame>() == 1);
@@ -1105,13 +1110,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         residues: &[Residue],
     ) -> Vec<(ExactMemberMatchFrame, Vec<Residue>)> {
         let mut variants: Vec<(ExactMemberMatchFrame, Vec<Residue>)> = Vec::with_capacity(4);
-        variants.push((ExactMemberMatchFrame::NTermFlush, residues.to_vec()));
+        variants.push((ExactMemberMatchFrame::FullLengthVerbatim, residues.to_vec()));
         if residues.contains(&Residue::U) {
             let ux: Vec<Residue> = residues
                 .iter()
                 .map(|&r| if r == Residue::U { Residue::X } else { r })
                 .collect();
-            variants.push((ExactMemberMatchFrame::NTermFlush, ux));
+            variants.push((ExactMemberMatchFrame::FullLengthVerbatim, ux));
         }
         let cassette = pvault_core::biophysics::scan_terminal_engineering_cassettes(residues, None);
         let core_s0 = cassette.n_synthetic_end.min(residues.len());
@@ -1122,7 +1127,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             let frame = if core_s0 > 0 {
                 ExactMemberMatchFrame::NTermCassetteShifted
             } else {
-                ExactMemberMatchFrame::NTermFlush
+                ExactMemberMatchFrame::CTermCassetteStripped
             };
             let core_slice = &residues[core_s0..core_e0];
             variants.push((frame, core_slice.to_vec()));
@@ -1803,6 +1808,7 @@ fn spines_share_3d_eval_state(
 ) -> bool {
     if a.quaternary_interface_mask != b.quaternary_interface_mask
         || a.interchain_3d_mask != b.interchain_3d_mask
+        || a.interchain_disulfide_mask != b.interchain_disulfide_mask
     {
         return false;
     }

@@ -53,6 +53,7 @@ fn d2_1_soft_d10_zn_thiolate_cage_exempts_oxidizing_shuffle_on_disulfide_in_cyto
         metal_coordinated_cysteines_count: 4,
         metal_coordinated_residues: vec![cpos(40), cpos(43), cpos(55), cpos(58)],
         protected_interface_residues_count: 0,
+        ..ChainSurfaceAuditDto::default()
     });
     let diags = build_test_chain_diagnostics(
         &chain,
@@ -253,6 +254,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         metal_coordinated_cysteines_count: 0,
         metal_coordinated_residues: Vec::new(),
         protected_interface_residues_count: 0,
+        ..ChainSurfaceAuditDto::default()
     });
     let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &chain,
@@ -457,6 +459,7 @@ fn d2_r1_soft_thiolate_cage_rejects_cdp_and_accepts_copper_and_fe2() {
             metal_coordinated_cysteines_count: 2,
             metal_coordinated_residues: vec![cpos(40), cpos(43)],
             protected_interface_residues_count: 0,
+            ..ChainSurfaceAuditDto::default()
         });
         chain
     };

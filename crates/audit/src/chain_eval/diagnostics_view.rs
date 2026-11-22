@@ -18,11 +18,11 @@ use crate::surface_and_rescue::{
 };
 use crate::variants::{VariantSynthesisContext, synthesize_variant_panel_with_context};
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
-    ConstructDiagnosticSeverity, ConstructPreFlightStatus, IsoelectricBufferAuditDto,
-    MembraneNTermTopology, PROTEIN_SOL_MIN_RESIDUES, SignalPeptideOverride,
+    BiophysicsSummaryDto, CleavageEvalOptions, CleavageMatureProfileDto,
+    ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
+    IsoelectricBufferAuditDto, MembraneNTermTopology, PROTEIN_SOL_MIN_RESIDUES,
     SignalPeptideProvenance, SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanDto,
-    TopologySpanKind, evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys,
+    TopologySpanKind, evaluate_cleavage_and_mature_profile_with_options,
     evaluate_isoelectric_buffer_audit_with_masked_cys,
     evaluate_target_core_boundary_caps_with_reference_and_sp, protein_sol_scaled_solubility,
 };
@@ -33,7 +33,8 @@ use pvault_storage::backend::VaultStorage;
 
 struct ChainEvoFinalizeMeta<'a> {
     execution_mode: ChainAuditExecutionMode,
-    sp_override: SignalPeptideOverride,
+    cleavage_opts: CleavageEvalOptions,
+    cofactor_pocket_mask: &'a [bool],
     is_multimer: bool,
     ortholog_ctx: OrthologComplexContext,
     crop_abstention_reason: Option<&'a str>,
@@ -148,13 +149,18 @@ pub(super) fn assemble_and_finalize_chain_viability(
         epistasis_gating_mode: parts.epistasis_gating_mode,
         epistasis: parts.epistasis,
     };
+    let cofactor_pocket_mask = evo_3d
+        .extra_cofactor_pocket_mask
+        .as_deref()
+        .unwrap_or(&input.spine.cofactor_pocket_mask);
     let diags = attach_variants_and_finalize_diagnostics(
         &mut dto,
         chain.as_polypeptide_slice(),
         input.query,
         &ChainEvoFinalizeMeta {
             execution_mode: input.execution_mode,
-            sp_override: input.spine.core.sp_override,
+            cleavage_opts: parts.cleavage_opts,
+            cofactor_pocket_mask,
             is_multimer: input.stoichiometry.is_multimer(),
             ortholog_ctx: parts.ortholog_ctx,
             crop_abstention_reason: parts.crop_abstention_reason.as_deref(),
@@ -190,19 +196,23 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop(
     IsoelectricBufferAuditDto,
     TerminalBoundaryCapAuditDto,
 ) {
-    evaluate_mature_buffer_and_boundary_caps_with_crop_and_sp(
+    evaluate_mature_buffer_and_boundary_caps_with_crop_and_options(
         construct_slice,
-        (intent, SignalPeptideOverride::Predicted),
-        non_titratable_cys_masked,
+        intent,
+        CleavageEvalOptions {
+            sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            non_titratable_cys_masked,
+            ..CleavageEvalOptions::default()
+        },
         soluble_core_crop,
         reference_residues,
     )
 }
 
-pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop_and_sp(
+pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop_and_options(
     construct_slice: PolypeptideSlice<'_>,
-    (intent, sp_override): (ConstructCompartmentIntent, SignalPeptideOverride),
-    non_titratable_cys_masked: u16,
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
     _soluble_core_crop: &SolubleCoreCropDto,
     reference_residues: Option<&[Residue]>,
 ) -> (
@@ -210,32 +220,25 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop_and_sp(
     IsoelectricBufferAuditDto,
     TerminalBoundaryCapAuditDto,
 ) {
-    let (cleavage_profile, buffer_audit) = evaluate_slice_post_cleavage_buffer_audit(
-        construct_slice,
-        (intent, sp_override),
-        non_titratable_cys_masked,
-    );
+    let (cleavage_profile, buffer_audit) =
+        evaluate_slice_post_cleavage_buffer_audit(construct_slice, intent, cleavage_opts);
     let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference_and_sp(
         construct_slice,
         &cleavage_profile,
         reference_residues,
-        sp_override,
+        cleavage_opts.sp_override,
     );
     (cleavage_profile, buffer_audit, boundary_cap_audit)
 }
 
 fn evaluate_slice_post_cleavage_buffer_audit(
     slice_poly: pvault_core::types::PolypeptideSlice<'_>,
-    (intent, sp_override): (ConstructCompartmentIntent, SignalPeptideOverride),
-    non_titratable_cys_masked: u16,
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
 ) -> (CleavageMatureProfileDto, IsoelectricBufferAuditDto) {
     let slice_residues = slice_poly.residues();
-    let cleavage_profile = evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
-        slice_poly,
-        intent,
-        sp_override,
-        non_titratable_cys_masked,
-    );
+    let cleavage_profile =
+        evaluate_cleavage_and_mature_profile_with_options(slice_poly, intent, cleavage_opts);
     let mature_slice = match cleavage_profile.mature_span {
         None => &[][..],
         Some(_) if cleavage_profile.mature_len == 0 => &[][..],
@@ -250,14 +253,17 @@ fn evaluate_slice_post_cleavage_buffer_audit(
                 .unwrap_or(slice_residues)
         }
     };
-    let buffer_audit =
-        evaluate_isoelectric_buffer_audit_with_masked_cys(mature_slice, non_titratable_cys_masked);
+    let buffer_audit = evaluate_isoelectric_buffer_audit_with_masked_cys(
+        mature_slice,
+        cleavage_opts.non_titratable_cys_masked,
+    );
     (cleavage_profile, buffer_audit)
 }
 
 pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     construct_slice: PolypeptideSlice<'_>,
-    (intent, sp_override): (ConstructCompartmentIntent, SignalPeptideOverride),
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
     evo_3d: &ChainEvolutionaryAnd3dExtras,
     soluble_core_crop: &SolubleCoreCropDto,
     centroid_residues: Option<&[Residue]>,
@@ -267,17 +273,22 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     TerminalBoundaryCapAuditDto,
     Option<IsoelectricBufferAuditDto>,
 ) {
+    let raw_opts = CleavageEvalOptions {
+        non_titratable_cys_masked: evo_3d.raw_non_titratable_cys_masked,
+        ..cleavage_opts
+    };
     let (cleavage_profile, buffer_audit, boundary_cap_audit) =
-        evaluate_mature_buffer_and_boundary_caps_with_crop_and_sp(
+        evaluate_mature_buffer_and_boundary_caps_with_crop_and_options(
             construct_slice,
-            (intent, sp_override),
-            evo_3d.raw_non_titratable_cys_masked,
+            intent,
+            raw_opts,
             soluble_core_crop,
             centroid_residues,
         );
     let cropped_buffer_audit = evaluate_cropped_core_buffer_audit(
         construct_slice,
-        (intent, sp_override),
+        intent,
+        cleavage_opts,
         soluble_core_crop,
         evo_3d.cropped_non_titratable_cys_masked,
     );
@@ -291,7 +302,8 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
 
 fn evaluate_cropped_core_buffer_audit(
     construct_slice: PolypeptideSlice<'_>,
-    (intent, sp_override): (ConstructCompartmentIntent, SignalPeptideOverride),
+    intent: ConstructCompartmentIntent,
+    cleavage_opts: CleavageEvalOptions,
     soluble_core_crop: &SolubleCoreCropDto,
     cropped_non_titratable_cys_masked: u16,
 ) -> Option<IsoelectricBufferAuditDto> {
@@ -304,10 +316,12 @@ fn evaluate_cropped_core_buffer_audit(
     let e0 = usize::from(rec_span.end_1based())
         .min(residues.len())
         .max(s0);
+    let cropped_opts =
+        cleavage_opts.for_cropped_slice(s0, e0, residues.len(), cropped_non_titratable_cys_masked);
     let (_, buf) = evaluate_slice_post_cleavage_buffer_audit(
         construct_slice.subslice(s0..e0)?,
-        (intent, sp_override),
-        cropped_non_titratable_cys_masked,
+        intent,
+        cropped_opts,
     );
     Some(buf)
 }
@@ -442,7 +456,7 @@ fn attach_variants_and_finalize_diagnostics(
             clade_profile: evo_meta.clade_profile,
             aligned_query_cols: evo_meta.aligned_query_cols,
             quaternary_interface_mask,
-            cofactor_pocket_mask: &spine.cofactor_pocket_mask,
+            cofactor_pocket_mask: evo_meta.cofactor_pocket_mask,
             include_mutagenic_rescue: query.include_rescue,
             raw_non_titratable_cys_masked: evo_meta.raw_non_titratable_cys_masked,
             cropped_non_titratable_cys_masked: evo_meta.cropped_non_titratable_cys_masked,
@@ -573,19 +587,23 @@ fn build_cropped_core_chain_diagnostics(
     let cropped_poly = raw_slice.subslice(crop_s0..crop_e0)?;
     let cropped_slice = cropped_poly.residues();
     let crop_offset = crop_s0 as u16;
-    let cropped_bio =
-        BiophysicsSummaryDto::from_polypeptide_with_sp_override(cropped_poly, evo_meta.sp_override);
-    let mut cropped_cp = evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
+    let cropped_bio = BiophysicsSummaryDto::from_polypeptide_with_sp_override(
         cropped_poly,
-        query.intent,
-        evo_meta.sp_override,
+        evo_meta.cleavage_opts.sp_override,
+    );
+    let cropped_opts = evo_meta.cleavage_opts.for_cropped_slice(
+        crop_s0,
+        crop_e0,
+        raw_residues.len(),
         cropped_buf.non_titratable_cys_masked,
     );
+    let mut cropped_cp =
+        evaluate_cleavage_and_mature_profile_with_options(cropped_poly, query.intent, cropped_opts);
     let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference_and_sp(
         cropped_poly,
         &cropped_cp,
         evo_meta.centroid_residues,
-        evo_meta.sp_override,
+        evo_meta.cleavage_opts.sp_override,
     );
     rebase_cropped_cleavage_and_cap(&mut cropped_cp, &mut cropped_cap, crop_offset);
 

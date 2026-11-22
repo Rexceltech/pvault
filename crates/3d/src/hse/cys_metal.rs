@@ -31,6 +31,7 @@ pub(super) struct CysAuditOutcome {
     pub(super) per_residue_state: Vec<Option<CysRedoxState>>,
     pub(super) disulfide_pairs: Vec<DisulfideCysPairDto<ModelAtom>>,
     pub(super) disulfide_pairs_total_count: u16,
+    pub(super) interchain_disulfide_cysteines_count: u16,
     pub(super) exposed_free_cysteines: Vec<ExposedFreeCysDto<ModelAtom>>,
     pub(super) exposed_free_cysteines_total_count: u16,
     pub(super) buried_free_cysteines_count: u16,
@@ -44,6 +45,7 @@ impl CysAuditOutcome {
             per_residue_state,
             disulfide_pairs: Vec::new(),
             disulfide_pairs_total_count: 0,
+            interchain_disulfide_cysteines_count: 0,
             exposed_free_cysteines: Vec::new(),
             exposed_free_cysteines_total_count: 0,
             buried_free_cysteines_count: 0,
@@ -60,7 +62,7 @@ pub(super) struct IndexedCys {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum DisulfidePairingPass {
+pub(super) enum DisulfidePairingPass {
     /// Pair only cysteines carrying authentic reconstructed `SG` heavy-atom coordinates (`INV-A2-1`, `INV-A2-2`).
     SgVerifiedOnly,
     /// Pair any remaining unassigned cysteines (including `Cβ`-fallback when `chi_slab` is absent).
@@ -507,15 +509,17 @@ fn collect_indexed_cysteines(
 struct PipelineOutcome {
     disulfide_pairs: Vec<DisulfideCysPairDto<ModelAtom>>,
     disulfide_pairs_total_count: u16,
+    interchain_disulfide_cysteines_count: u16,
     metal_cys_count: u16,
     metal_coordinated_atoms: Vec<usize>,
     clique_spans_1based: Vec<[u16; 2]>,
 }
 
-/// Unified Step 1 -> Step 2a (`SG`-verified disulfides) -> Step 3a (4-ligand metal cliques) ->
-/// Step 2b ($C_\beta$-fallback disulfides) -> Step 3b (3-ligand metal cliques) pipeline shared by
-/// both [`audit_3d_cysteines`] and [`detect_3d_metal_and_disulfide_anchor_spans_with_input`]
-/// (`INV-A2-1`, `INV-A2-2`, `INV-A2-3`, `INV-A2-4`).
+/// Unified Step 1 -> Step 1b (verified inter-chain disulfides) -> Step 2a (`SG`-verified disulfides)
+/// -> Step 3a (4-ligand metal cliques) -> Step 2b ($C_\beta$-fallback disulfides) -> Step 3b
+/// (3-ligand metal cliques) pipeline shared by both [`audit_3d_cysteines`] and
+/// [`detect_3d_metal_and_disulfide_anchor_spans_with_input`] (`INV-A2-1`..`INV-A2-4`,
+/// `INV-D3-INTERCHAIN-DISULFIDE-1`).
 fn run_disulfide_and_metal_pipeline(
     input: &HseSapInput<'_>,
     frames: Option<&[ResidueHseFrame]>,
@@ -539,10 +543,25 @@ fn run_disulfide_and_metal_pipeline(
         return PipelineOutcome {
             disulfide_pairs: Vec::new(),
             disulfide_pairs_total_count: 0,
+            interchain_disulfide_cysteines_count: 0,
             metal_cys_count,
             metal_coordinated_atoms,
             clique_spans_1based: Vec::new(),
         };
+    }
+
+    // Step 1b: Reserve verified inter-chain covalent disulfides strictly after Step-1 holo-metal
+    // precedence (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-D3-INTERCHAIN-DISULFIDE-1`).
+    let mut interchain_disulfide_cysteines_count = 0u16;
+    if let Some(ic_mask) = input.interchain_disulfide_mask {
+        for entry in cys_entries {
+            let idx = entry.atom_idx;
+            if per_residue_state[idx].is_none() && ic_mask.get(idx).copied().unwrap_or(false) {
+                per_residue_state[idx] = Some(CysRedoxState::DisulfideBridged);
+                interchain_disulfide_cysteines_count =
+                    interchain_disulfide_cysteines_count.saturating_add(1);
+            }
+        }
     }
 
     let mut disulfide_pairs = Vec::new();
@@ -615,6 +634,7 @@ fn run_disulfide_and_metal_pipeline(
     PipelineOutcome {
         disulfide_pairs,
         disulfide_pairs_total_count,
+        interchain_disulfide_cysteines_count,
         metal_cys_count,
         metal_coordinated_atoms,
         clique_spans_1based,
@@ -854,6 +874,7 @@ pub(super) fn audit_3d_cysteines(
         per_residue_state,
         disulfide_pairs: out.disulfide_pairs,
         disulfide_pairs_total_count: out.disulfide_pairs_total_count,
+        interchain_disulfide_cysteines_count: out.interchain_disulfide_cysteines_count,
         exposed_free_cysteines,
         exposed_free_cysteines_total_count,
         buried_free_cysteines_count,

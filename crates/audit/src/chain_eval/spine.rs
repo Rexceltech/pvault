@@ -41,18 +41,111 @@ pub(crate) struct AssemblyInterfaceMaskInput<'a> {
     pub(crate) per_chain_hits: &'a pvault_query::service::colabfold::ChainStructuralHitCsr,
 }
 
-/// Borrowed coordinates, construct projection, and mutable interface mask for one chain in a 3D contact pair.
+/// Borrowed coordinates, construct projection, and mutable interface + inter-chain disulfide masks
+/// for one chain in a 3D contact pair (`INV-2`, `INV-3`, `INV-D3-INTERCHAIN-DISULFIDE-1`).
 ///
 /// Designed for reuse by both ASU chain pairs and virtual `SE(3)` biological-assembly mates.
 pub(crate) struct InterfaceChainProjection<'a> {
     pub(crate) atoms: &'a [BackboneResidueAtoms],
+    pub(crate) p3d_ctx: &'a PrecomputedCluster3d,
+    pub(crate) construct_residues: &'a [Residue],
     pub(crate) projection: &'a AtomConstructProjection,
     pub(crate) mask: &'a mut [bool],
+    pub(crate) disulfide_mask: &'a mut [bool],
 }
 
-/// Projects inter-chain 3D contacts (`pvault_3d::mark_interchain_3d_interface_pair`) onto both
+fn prepare_interchain_disulfide_buffers<'a>(
+    atoms: &[BackboneResidueAtoms],
+    p3d_ctx: &'a PrecomputedCluster3d,
+    construct_residues: &'a [Residue],
+    proj: &AtomConstructProjection,
+) -> (Cow<'a, [Residue]>, Option<Vec<bool>>) {
+    let active = p3d_ctx.active_3d_residues();
+    let atom_len = atoms.len();
+    let overlaid = if proj.is_identity && construct_residues.len() >= atom_len {
+        Cow::Borrowed(&construct_residues[..atom_len])
+    } else {
+        let mut buf = active[..atom_len.min(active.len())].to_vec();
+        for (a_idx, &opt_q) in proj.atom_to_construct.iter().enumerate() {
+            if let Some(q_idx) = opt_q
+                && let (Some(dst), Some(&src)) = (buf.get_mut(a_idx), construct_residues.get(q_idx))
+            {
+                *dst = src;
+            }
+        }
+        Cow::Owned(buf)
+    };
+    let exclude_mask = (!proj.is_identity || construct_residues.len() < atom_len).then(|| {
+        (0..atom_len)
+            .map(|a| proj.atom_to_construct.get(a).copied().flatten().is_none())
+            .collect()
+    });
+    (overlaid, exclude_mask)
+}
+
+fn project_interchain_3d_disulfide_pair(
+    chain_a: &mut InterfaceChainProjection<'_>,
+    chain_b: &mut InterfaceChainProjection<'_>,
+) {
+    let (res_a, excl_a) = prepare_interchain_disulfide_buffers(
+        chain_a.atoms,
+        chain_a.p3d_ctx,
+        chain_a.construct_residues,
+        chain_a.projection,
+    );
+    let (res_b, excl_b) = prepare_interchain_disulfide_buffers(
+        chain_b.atoms,
+        chain_b.p3d_ctx,
+        chain_b.construct_residues,
+        chain_b.projection,
+    );
+    let in_a = pvault_3d::InterchainDisulfideChainInput {
+        atoms: chain_a.atoms,
+        residues: res_a.as_ref(),
+        chi_frame: Some(&chain_a.p3d_ctx.resolved_3d.ensemble.state0),
+        native_residues: (!chain_a.projection.is_identity)
+            .then_some(chain_a.p3d_ctx.active_3d_residues()),
+        exclude_mask: excl_a.as_deref(),
+    };
+    let in_b = pvault_3d::InterchainDisulfideChainInput {
+        atoms: chain_b.atoms,
+        residues: res_b.as_ref(),
+        chi_frame: Some(&chain_b.p3d_ctx.resolved_3d.ensemble.state0),
+        native_residues: (!chain_b.projection.is_identity)
+            .then_some(chain_b.p3d_ctx.active_3d_residues()),
+        exclude_mask: excl_b.as_deref(),
+    };
+    if chain_a.projection.is_identity && chain_b.projection.is_identity {
+        let _ = pvault_3d::mark_interchain_3d_disulfide_pair(
+            &in_a,
+            &in_b,
+            chain_a.disulfide_mask,
+            chain_b.disulfide_mask,
+        );
+    } else {
+        let mut atom_ss_a = vec![false; chain_a.atoms.len()];
+        let mut atom_ss_b = vec![false; chain_b.atoms.len()];
+        if pvault_3d::mark_interchain_3d_disulfide_pair(
+            &in_a,
+            &in_b,
+            &mut atom_ss_a,
+            &mut atom_ss_b,
+        ) > 0
+        {
+            chain_a
+                .projection
+                .project_atom_mask_to_construct(&atom_ss_a, chain_a.disulfide_mask);
+            chain_b
+                .projection
+                .project_atom_mask_to_construct(&atom_ss_b, chain_b.disulfide_mask);
+        }
+    }
+}
+
+/// Projects inter-chain 3D contacts (`pvault_3d::mark_interchain_3d_interface_pair`) and covalent
+/// inter-chain disulfide bridges (`pvault_3d::mark_interchain_3d_disulfide_pair`) onto both
 /// construct masks strictly when the pair passes the `>= 10` inter-chain $C_\alpha \le 8.0\text{ \AA}$
-/// crystal-packing guard (`INV-2`, `INV-3`).
+/// crystal-packing guard (`INV-2`, `INV-3`, `INV-D3-INTERCHAIN-DISULFIDE-1`).
 pub(crate) fn project_interchain_3d_contact_pair(
     chain_a: &mut InterfaceChainProjection<'_>,
     chain_b: &mut InterfaceChainProjection<'_>,
@@ -88,6 +181,7 @@ pub(crate) fn project_interchain_3d_contact_pair(
             .projection
             .project_atom_mask_to_construct(&atom_mask_b, chain_b.mask);
     }
+    project_interchain_3d_disulfide_pair(chain_a, chain_b);
     true
 }
 
@@ -163,6 +257,47 @@ fn apply_type1_intent_oriented_crop(
     }
 }
 
+type AssemblyChainArg<'a> = (
+    usize,
+    &'a PrecomputedCluster3d,
+    &'a AtomConstructProjection,
+    &'a [BackboneResidueAtoms],
+);
+
+fn project_ordered_assembly_pair(
+    parsed_chains: &[ParsedFastaChain],
+    spines: &mut [PrecomputedChainSpine],
+    a: AssemblyChainArg<'_>,
+    b: AssemblyChainArg<'_>,
+    disulfide_only: bool,
+) -> bool {
+    let ((lo, p3d_lo, proj_lo, atoms_lo), (hi, p3d_hi, proj_hi, atoms_hi)) =
+        if a.0 < b.0 { (a, b) } else { (b, a) };
+    let (left, right) = spines.split_at_mut(hi);
+    let mut ca = InterfaceChainProjection {
+        atoms: atoms_lo,
+        p3d_ctx: p3d_lo,
+        construct_residues: &parsed_chains[lo].residues,
+        projection: proj_lo,
+        mask: &mut left[lo].quaternary_interface_mask,
+        disulfide_mask: &mut left[lo].interchain_disulfide_mask,
+    };
+    let mut cb = InterfaceChainProjection {
+        atoms: atoms_hi,
+        p3d_ctx: p3d_hi,
+        construct_residues: &parsed_chains[hi].residues,
+        projection: proj_hi,
+        mask: &mut right[0].quaternary_interface_mask,
+        disulfide_mask: &mut right[0].interchain_disulfide_mask,
+    };
+    if disulfide_only {
+        project_interchain_3d_disulfide_pair(&mut ca, &mut cb);
+        false
+    } else {
+        project_interchain_3d_contact_pair(&mut ca, &mut cb)
+    }
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_chain_curated_sp_context(
         self,
@@ -188,7 +323,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 })
                 .map(|seq_id| ExactMemberAnchor {
                     seq_id,
-                    match_frame: ExactMemberMatchFrame::NTermFlush,
+                    match_frame: ExactMemberMatchFrame::FullLengthVerbatim,
                 })
         });
         let Some(anchor) = anchor else {
@@ -202,7 +337,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let sp_flag = unpack_topology_sp(raw.topology_q);
         let stored_tm = unpack_topology_tm(raw.topology_q);
         match anchor.match_frame {
-            ExactMemberMatchFrame::NTermFlush => (
+            ExactMemberMatchFrame::FullLengthVerbatim
+            | ExactMemberMatchFrame::CTermCassetteStripped => (
                 SignalPeptideOverride::curated_flag(sp_flag),
                 (stored_tm < TOPOLOGY_TM_SENTINEL).then_some(stored_tm),
             ),
@@ -328,6 +464,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             core,
             quaternary_interface_mask: vec![false; chain.residues.len()],
             interchain_3d_mask: Vec::new(),
+            interchain_disulfide_mask: vec![false; chain.residues.len()],
             cofactor_pocket_mask: holo.cofactor_pocket_mask,
             verified_3d_cofactors: holo.verified_cofactors,
         }
@@ -388,6 +525,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         core: rep.core.clone(),
                         quaternary_interface_mask: vec![false; chain.residues.len()],
                         interchain_3d_mask: Vec::new(),
+                        interchain_disulfide_mask: vec![false; chain.residues.len()],
                         cofactor_pocket_mask: rep.cofactor_pocket_mask.clone(),
                         verified_3d_cofactors: rep.verified_3d_cofactors.clone(),
                     });
@@ -414,6 +552,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
 
         mark_pairwise_interchain_3d_interfaces(
+            parsed_chains,
             &mut spines,
             self.structure_vault().map(std::sync::Arc::as_ref),
         );
@@ -506,8 +645,45 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if asm_input.parsed_chains.len() < 2 || asm_input.shared_pdb_assemblies.is_empty() {
             return mapped_chains;
         }
+        // Prioritize solved co-complex assemblies with the highest minimum subunit coverage so
+        // full-length crystal complexes (e.g., Fab complexes modeling terminal CH1–CL hinge Cys)
+        // are applied ahead of truncated complexes with disordered termini.
+        let mut order: Vec<usize> = (0..asm_input.shared_pdb_assemblies.len()).collect();
+        order.sort_by(|&ia, &ib| {
+            let a = &asm_input.shared_pdb_assemblies[ia];
+            let b = &asm_input.shared_pdb_assemblies[ib];
+            let min_cov_a = a
+                .subunit_mappings
+                .iter()
+                .map(|m| m.cov_query)
+                .min()
+                .unwrap_or(0);
+            let min_cov_b = b
+                .subunit_mappings
+                .iter()
+                .map(|m| m.cov_query)
+                .min()
+                .unwrap_or(0);
+            let sum_cov_a: u32 = a
+                .subunit_mappings
+                .iter()
+                .map(|m| u32::from(m.cov_query))
+                .sum();
+            let sum_cov_b: u32 = b
+                .subunit_mappings
+                .iter()
+                .map(|m| u32::from(m.cov_query))
+                .sum();
+            min_cov_b
+                .cmp(&min_cov_a)
+                .then_with(|| sum_cov_b.cmp(&sum_cov_a))
+                .then_with(|| b.max_pct_id_1d.cmp(&a.max_pct_id_1d))
+                .then_with(|| ia.cmp(&ib))
+        });
+
         let mut applied_assemblies = 0usize;
-        for asm in asm_input.shared_pdb_assemblies {
+        for idx in order {
+            let asm = &asm_input.shared_pdb_assemblies[idx];
             if asm.subunit_mappings.len() < 2 {
                 continue;
             }
@@ -519,12 +695,47 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             {
                 continue;
             }
-            let applied =
-                self.apply_solved_assembly_interfaces(asm_input, asm, spines, &mut mapped_chains);
-            if applied {
-                applied_assemblies += 1;
-                if applied_assemblies >= 2 {
-                    break;
+            if applied_assemblies < 2 {
+                let applied = self.apply_solved_assembly_interfaces(
+                    asm_input,
+                    asm,
+                    spines,
+                    &mut mapped_chains,
+                    false,
+                );
+                if applied {
+                    applied_assemblies += 1;
+                }
+            } else {
+                let min_id = asm
+                    .subunit_mappings
+                    .iter()
+                    .map(|m| m.pct_id_1d)
+                    .min()
+                    .unwrap_or(0);
+                let any_unmarked_cys =
+                    asm_input
+                        .parsed_chains
+                        .iter()
+                        .zip(spines.iter())
+                        .any(|(ch, sp)| {
+                            ch.residues.iter().enumerate().any(|(i, &r)| {
+                                r == Residue::C
+                                    && !sp
+                                        .interchain_disulfide_mask
+                                        .get(i)
+                                        .copied()
+                                        .unwrap_or(false)
+                            })
+                        });
+                if min_id >= 80 && any_unmarked_cys {
+                    let _ = self.apply_solved_assembly_interfaces(
+                        asm_input,
+                        asm,
+                        spines,
+                        &mut mapped_chains,
+                        true,
+                    );
                 }
             }
         }
@@ -537,6 +748,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         asm: &SharedPdbAssemblyDto,
         spines: &mut [PrecomputedChainSpine],
         mapped_chains: &mut [bool],
+        disulfide_only: bool,
     ) -> bool {
         let mut loaded_p3d: BTreeMap<P3dChainId, PrecomputedCluster3d> = BTreeMap::new();
         let mut entries: Vec<(usize, &str, ResolvedAssemblyChain, AtomConstructProjection)> =
@@ -587,31 +799,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut any_contact = false;
         for a in 0..entries.len() {
             for b in (a + 1)..entries.len() {
-                let (ci, chain_i, _, ref proj_i) = entries[a];
-                let (cj, chain_j, _, ref proj_j) = entries[b];
+                let (ci, chain_i, res_i, ref proj_i) = entries[a];
+                let (cj, chain_j, res_j, ref proj_j) = entries[b];
                 if ci == cj || chain_i == chain_j {
                     continue;
                 }
                 let (Some(atoms_i), Some(atoms_j)) = (&entry_atoms[a], &entry_atoms[b]) else {
                     continue;
                 };
-                let (lo, hi, proj_lo, proj_hi, atoms_lo, atoms_hi) = if ci < cj {
-                    (ci, cj, proj_i, proj_j, atoms_i.as_ref(), atoms_j.as_ref())
-                } else {
-                    (cj, ci, proj_j, proj_i, atoms_j.as_ref(), atoms_i.as_ref())
+                let (Some(p3d_i), Some(p3d_j)) = (
+                    loaded_p3d.get(&res_i.source_cid),
+                    loaded_p3d.get(&res_j.source_cid),
+                ) else {
+                    continue;
                 };
-                let (left, right) = spines.split_at_mut(hi);
-                if project_interchain_3d_contact_pair(
-                    &mut InterfaceChainProjection {
-                        atoms: atoms_lo,
-                        projection: proj_lo,
-                        mask: &mut left[lo].quaternary_interface_mask,
-                    },
-                    &mut InterfaceChainProjection {
-                        atoms: atoms_hi,
-                        projection: proj_hi,
-                        mask: &mut right[0].quaternary_interface_mask,
-                    },
+                if project_ordered_assembly_pair(
+                    asm_input.parsed_chains,
+                    spines,
+                    (ci, p3d_i, proj_i, atoms_i.as_ref()),
+                    (cj, p3d_j, proj_j, atoms_j.as_ref()),
+                    disulfide_only,
                 ) {
                     mapped_chains[ci] = true;
                     mapped_chains[cj] = true;
@@ -784,6 +991,7 @@ fn propagate_homotypic_partial_template_masks(
         }
         let mask_len = spines[rep_idx].quaternary_interface_mask.len();
         let mut union_mask = vec![false; mask_len];
+        let mut union_ss_mask = vec![false; mask_len];
         let mut any_set = false;
         for &m in &members {
             if !mapped_chains[m] {
@@ -792,6 +1000,15 @@ fn propagate_homotypic_partial_template_masks(
             for (dst, &src) in union_mask
                 .iter_mut()
                 .zip(&spines[m].quaternary_interface_mask)
+            {
+                if src {
+                    *dst = true;
+                    any_set = true;
+                }
+            }
+            for (dst, &src) in union_ss_mask
+                .iter_mut()
+                .zip(&spines[m].interchain_disulfide_mask)
             {
                 if src {
                     *dst = true;
@@ -810,6 +1027,13 @@ fn propagate_homotypic_partial_template_masks(
                 .quaternary_interface_mask
                 .iter_mut()
                 .zip(&union_mask)
+            {
+                *dst |= src;
+            }
+            for (dst, &src) in spines[u]
+                .interchain_disulfide_mask
+                .iter_mut()
+                .zip(&union_ss_mask)
             {
                 *dst |= src;
             }
@@ -915,13 +1139,19 @@ fn project_shared_entry_pairwise_interfaces(
             let _ = project_interchain_3d_contact_pair(
                 &mut InterfaceChainProjection {
                     atoms: atoms_i.as_ref(),
+                    p3d_ctx: chain_i.p3d_ctx,
+                    construct_residues: chain_i.construct_residues,
                     projection: chain_i.projection,
                     mask: chain_i.mask,
+                    disulfide_mask: chain_i.disulfide_mask,
                 },
                 &mut InterfaceChainProjection {
                     atoms: atoms_j.as_ref(),
+                    p3d_ctx: chain_j.p3d_ctx,
+                    construct_residues: chain_j.construct_residues,
                     projection: chain_j.projection,
                     mask: chain_j.mask,
+                    disulfide_mask: chain_j.disulfide_mask,
                 },
             );
         }
@@ -930,6 +1160,7 @@ fn project_shared_entry_pairwise_interfaces(
 }
 
 fn mark_pairwise_interchain_3d_interfaces(
+    parsed_chains: &[ParsedFastaChain],
     spines: &mut [PrecomputedChainSpine],
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
 ) {
@@ -957,13 +1188,19 @@ fn mark_pairwise_interchain_3d_interfaces(
             }
             let mut iface_i = InterfaceChainProjection {
                 atoms: &p3d_i.atoms0,
+                p3d_ctx: p3d_i.as_ref(),
+                construct_residues: &parsed_chains[i].residues,
                 projection: proj_i,
                 mask: &mut sp_i.quaternary_interface_mask,
+                disulfide_mask: &mut sp_i.interchain_disulfide_mask,
             };
             let mut iface_j = InterfaceChainProjection {
                 atoms: &p3d_j.atoms0,
+                p3d_ctx: p3d_j.as_ref(),
+                construct_residues: &parsed_chains[j].residues,
                 projection: proj_j,
                 mask: &mut sp_j.quaternary_interface_mask,
+                disulfide_mask: &mut sp_j.interchain_disulfide_mask,
             };
             if let Some(p3d) = p3d_opt
                 && let (Some((cid_i, meta_i)), Some((cid_j, meta_j))) = (

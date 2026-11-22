@@ -427,6 +427,7 @@ fn build_disordered_overhang_crop_fixture(
         core,
         quaternary_interface_mask: vec![false; seq_len],
         interchain_3d_mask: vec![false; seq_len],
+        interchain_disulfide_mask: vec![false; seq_len],
         cofactor_pocket_mask: vec![false; seq_len],
         verified_3d_cofactors: Vec::new(),
     };
@@ -461,6 +462,7 @@ fn partial_trim_stop_reason_transparency_for_non_3d_anchors_and_clean_core_trims
         spine: &clean_spine,
         clade_profile: None,
         aligned_query_cols: None,
+        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
     });
     assert!(clean_out.crop.crop_applied);
     assert_eq!(clean_out.crop.rationale.len(), 2);
@@ -492,6 +494,7 @@ fn partial_trim_stop_reason_transparency_for_non_3d_anchors_and_clean_core_trims
         spine: &clean_spine,
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned_cols),
+        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
     });
     assert!(
         msa_out.crop.rationale[0].contains("; halted before conserved MSA island (aa 30..=34)"),
@@ -522,6 +525,7 @@ fn partial_trim_stop_reason_transparency_for_interface_cofactor_coiled_coil_and_
         spine: &iface_spine,
         clade_profile: None,
         aligned_query_cols: None,
+        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
     });
     assert!(
         iface_out.crop.rationale[0].contains("; halted before interchain interface anchor (aa 32)"),
@@ -561,6 +565,7 @@ fn partial_trim_stop_reason_transparency_for_interface_cofactor_coiled_coil_and_
         spine: &core_spine,
         clade_profile: None,
         aligned_query_cols: None,
+        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
     });
     assert!(
         cc_out.crop.rationale[0].contains("; halted before coiled-coil anchor (aa 30..=42)"),

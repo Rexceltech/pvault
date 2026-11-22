@@ -1098,3 +1098,91 @@ fn test_wave_a1_terminal_cap_rebase_by_offset() {
         cap.boundary_note
     );
 }
+
+#[test]
+fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard() {
+    use super::{CleavageEvalOptions, ExtremeCTagPolicy, LargeFusionTagHit};
+
+    // 1. D3.6: SuppressExactWildType suppresses native extreme C-terminal EPEA (alpha-synuclein),
+    //    while Detect still fires on engineered GFP-EPEA.
+    let snca_like = parse_seq(
+        "MDVFMKGLSKAKEGVVAAAEKTKQGVAEAAGKTKEGVLYVGSKTKEGVVHGVATVAEKTKEQVTNVGGAVVTGVTAVAQKTVEGAGSIAAATGFVKKDQLGKNEEGAPQEGILEDMPVDPDNEAYEMPSEEGYQDYEPEA",
+    );
+    let prof_detect = evaluate_cleavage_and_mature_profile_with_options(
+        full(&snca_like),
+        ConstructCompartmentIntent::Cytosolic,
+        CleavageEvalOptions {
+            c_tag_policy: ExtremeCTagPolicy::Detect,
+            ..CleavageEvalOptions::default()
+        },
+    );
+    assert!(
+        prof_detect
+            .detected_tags
+            .iter()
+            .any(|t| t == "C-term C-tag"),
+        "Default Detect policy must detect C-term C-tag on engineered EPEA construct: {:?}",
+        prof_detect.detected_tags
+    );
+    let prof_wt = evaluate_cleavage_and_mature_profile_with_options(
+        full(&snca_like),
+        ConstructCompartmentIntent::Cytosolic,
+        CleavageEvalOptions {
+            c_tag_policy: ExtremeCTagPolicy::SuppressExactWildType,
+            ..CleavageEvalOptions::default()
+        },
+    );
+    assert!(
+        !prof_wt.detected_tags.iter().any(|t| t == "C-term C-tag"),
+        "SuppressExactWildType must suppress native EPEA C-tag: {:?}",
+        prof_wt.detected_tags
+    );
+
+    // 2. D3.5 + for_cropped_slice: large fusion tag cleavage advances mature_span/target_core_span,
+    //    and for_cropped_slice preserves SuppressExactWildType iff crop retains native C-terminus.
+    let fusion_seq = parse_seq(
+        "MGSSHHHHHHSSGLVPRGSHMSDSEVNQEAKPEVKPEVKPETHINLKVSDGSSEIFFKIKKTTPLRRLMEAFAKRQGKEMDSLRFLYDGIRIQADQTPEDLDMEDNDIIEAHREQIGGMNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITKDEAEKLFNQDVDAAVRGILRNAKLKPVYDSLDAVRRAALINMVFQMGETGVAGFTNSLRMLQQKRWDEAAVNLAKSRWYNQTPNRAKRVITTFRTGTWDAYKNL",
+    );
+    let opts = CleavageEvalOptions {
+        sp_override: crate::biophysics::SignalPeptideOverride::Predicted,
+        non_titratable_cys_masked: 0,
+        c_tag_policy: ExtremeCTagPolicy::SuppressExactWildType,
+        large_n_fusion_tag: Some(LargeFusionTagHit {
+            tag_label: "N-term SUMO fusion",
+            protease_label: "Ulp1/SENP1 (SUMO GG↓X)",
+            scissile_cut: 118,
+            motif_recognition_end: 118,
+        }),
+    };
+    let prof_sumo = evaluate_cleavage_and_mature_profile_with_options(
+        full(&fusion_seq),
+        ConstructCompartmentIntent::Cytosolic,
+        opts,
+    );
+    assert!(
+        prof_sumo
+            .detected_tags
+            .iter()
+            .any(|t| t == "N-term SUMO fusion")
+    );
+    assert_eq!(
+        prof_sumo.protease_site.as_deref(),
+        Some("Ulp1/SENP1 (SUMO GG↓X)")
+    );
+    assert_eq!(prof_sumo.cleavage_pos.map(ConstructPos1::get), Some(118));
+    assert_eq!(prof_sumo.mature_span.map(|s| s.start_1based()), Some(119));
+
+    // Cropping N-tail while retaining native C-terminus preserves SuppressExactWildType & rebases cut
+    let c_keep = opts.for_cropped_slice(10, fusion_seq.len(), fusion_seq.len(), 2);
+    assert_eq!(
+        c_keep.c_tag_policy,
+        ExtremeCTagPolicy::SuppressExactWildType
+    );
+    assert_eq!(c_keep.non_titratable_cys_masked, 2);
+    assert_eq!(c_keep.large_n_fusion_tag.map(|h| h.scissile_cut), Some(108));
+
+    // Cropping past scissile cut AND trimming C-terminus clears both large tag and WT C-tag suppression
+    let c_drop = opts.for_cropped_slice(120, fusion_seq.len() - 5, fusion_seq.len(), 0);
+    assert_eq!(c_drop.c_tag_policy, ExtremeCTagPolicy::Detect);
+    assert!(c_drop.large_n_fusion_tag.is_none());
+}

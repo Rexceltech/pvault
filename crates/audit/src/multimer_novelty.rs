@@ -19,7 +19,7 @@ use pvault_core::types::{
     Residue, SeqHash64, SeqId, StructureSource,
 };
 use pvault_query::colabfold::{MultimerPairingSummary, ParsedFastaChain, SynthesizedPairedMsa};
-use pvault_query::reader::StructureVaultSearchExt;
+use pvault_query::reader::{StructureVaultSearchExt, VaultSearchExt};
 use pvault_query::service::colabfold::{
     ChainClusterHitCsr, ChainStructuralHitCsr, hit_raw_accession_source,
     normalize_colabfold_template_id, passes_template_hit_gate, split_colabfold_template_and_chain,
@@ -38,6 +38,9 @@ const MAX_CLUSTER_INTERSECTED_PDBS: usize = 24;
 const MAX_HOMOMER_AUGMENT_PDBS: usize = 8;
 const MAX_AUGMENT_EVAL_CIDS_PER_CLASS: usize = 96;
 const MAX_STEM_ENTITY_EXPANSION_TOP_PDBS: usize = 8;
+const MAX_P1D_FALLBACK_HITS_PER_CLASS: usize = 24;
+const MAX_P1D_FALLBACK_STEMS_PER_HIT: usize = 128;
+const MAX_P1D_FALLBACK_STEMS_PER_CLASS: usize = 512;
 
 pub(super) struct PdbNoveltyEvaluation {
     pub(super) novelty_status: ConstructNoveltyStatus,
@@ -345,9 +348,14 @@ pub(crate) fn classify_chain_conflict_compartment(
             .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
             .count()
     });
-    if chain.has_signal_peptide || non_cxxc_disulfides >= 2 {
+    let interchain_disulfides = chain.surface_audit.as_ref().map_or(0usize, |surf| {
+        usize::from(surf.interchain_disulfide_cysteines_count)
+    });
+    let total_oxidizing_disulfides = non_cxxc_disulfides.saturating_add(interchain_disulfides);
+    if chain.has_signal_peptide || total_oxidizing_disulfides >= 2 {
         ChainConflictCompartment::PureExtracellular
-    } else if !chain.has_signal_peptide && chain.tm_helices == 0 && non_cxxc_disulfides == 0 {
+    } else if !chain.has_signal_peptide && chain.tm_helices == 0 && total_oxidizing_disulfides == 0
+    {
         ChainConflictCompartment::PureIntracellular
     } else {
         ChainConflictCompartment::Abstain
@@ -409,7 +417,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return;
         }
 
-        let class_pdb_maps: Vec<BTreeMap<[u8; 4], P3dChainId>> = classes
+        let mut class_pdb_maps: Vec<BTreeMap<[u8; 4], P3dChainId>> = classes
             .iter()
             .map(|c_indices| {
                 let rep_idx = c_indices[0];
@@ -423,6 +431,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 )
             })
             .collect();
+
+        // INV-D3-P1D-MULTIMER-FALLBACK-2: zero-overhead fast path; fall back to `.p3d.p1d`
+        // sequence homology + `BySeqHash` expansion strictly when `.p3djoin` + direct hits
+        // yield 0 shared experimental PDB stems (e.g., humanized/engineered antibodies or
+        // synthetic binders whose chains do not share a single UniProt cluster).
+        let needs_p1d_fallback = if classes.len() >= 2 {
+            !has_any_shared_pdb_stem(&class_pdb_maps)
+        } else {
+            class_pdb_maps.first().is_some_and(BTreeMap::is_empty)
+        };
+        if needs_p1d_fallback {
+            augment_class_pdb_maps_with_p1d_fallback(p3d, chains, &classes, &mut class_pdb_maps);
+        }
 
         let existing_cids_per_class: Vec<BTreeSet<u32>> = classes
             .iter()
@@ -1571,6 +1592,119 @@ fn collect_class_experimental_pdb_map<S: VaultStorage>(
         .collect()
 }
 
+fn has_any_shared_pdb_stem(class_pdb_maps: &[BTreeMap<[u8; 4], P3dChainId>]) -> bool {
+    let mut seen_once: BTreeSet<[u8; 4]> = BTreeSet::new();
+    for map in class_pdb_maps {
+        for &pdb_id in map.keys() {
+            if !seen_once.insert(pdb_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Collects up to `MAX_P1D_FALLBACK_STEMS_PER_HIT` distinct experimental wwPDB stems from a
+/// `.p3d.p1d` hit and its `INV-P1D-COALIGNED-DEDUP-3` `BySeqHash` identical-sequence siblings,
+/// filtering out AFDB/ESM models before applying the distinct-stem cap.
+fn collect_experimental_stems_for_p1d_hit(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    hit_cid: P3dChainId,
+) -> BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)> {
+    let mut hit_stems: BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)> = BTreeMap::new();
+    let mut consider_cid = |cid: P3dChainId| {
+        let Some(sid) = SeqId::new(cid.get()) else {
+            return;
+        };
+        let Ok(acc) = p3d.metadata().get_accession(sid) else {
+            return;
+        };
+        let Some(pdb_id) = parse_experimental_pdb_id_4(&acc, cid.get()) else {
+            return;
+        };
+        if hit_stems.len() >= MAX_P1D_FALLBACK_STEMS_PER_HIT && !hit_stems.contains_key(&pdb_id) {
+            return;
+        }
+        upsert_class_pdb_rep(p3d, &mut hit_stems, pdb_id, cid, 0);
+    };
+
+    consider_cid(hit_cid);
+    if let Some(entry) = p3d.index_view().chain_entry(hit_cid)
+        && let Some(seq_hash) = SeqHash64::from_raw(entry.seq_hash64)
+    {
+        for sib_cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash)) {
+            if sib_cid != hit_cid {
+                consider_cid(sib_cid);
+            }
+        }
+    }
+    hit_stems
+}
+
+fn augment_class_pdb_maps_with_p1d_fallback(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    chains: &[ParsedFastaChain],
+    classes: &[Vec<usize>],
+    class_pdb_maps: &mut [BTreeMap<[u8; 4], P3dChainId>],
+) {
+    let p1d = p3d.companion_p1d();
+    if p1d.index_view().syncmer_index().is_none() {
+        return;
+    }
+    for (u, c_indices) in classes.iter().enumerate() {
+        let rep_idx = c_indices[0];
+        let mut hits: Vec<_> = p1d
+            .search_homologous_clusters(&chains[rep_idx].residues, 40, None)
+            .into_iter()
+            .filter(|h| h.pct_id_to_query >= 40 && h.cov_query >= 40)
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        hits.sort_unstable_by(|a, b| {
+            b.pct_id_to_query
+                .cmp(&a.pct_id_to_query)
+                .then_with(|| b.cov_query.cmp(&a.cov_query))
+                .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+                .then_with(|| a.centroid_seq_id.cmp(&b.centroid_seq_id))
+        });
+
+        let mut ranked: BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)> = BTreeMap::new();
+        for (&pdb_id, &cid) in &class_pdb_maps[u] {
+            upsert_class_pdb_rep(p3d, &mut ranked, pdb_id, cid, 0);
+        }
+        let mut experimental_hits_used = 0usize;
+        for hit in hits {
+            if experimental_hits_used >= MAX_P1D_FALLBACK_HITS_PER_CLASS
+                || ranked.len() >= MAX_P1D_FALLBACK_STEMS_PER_CLASS
+            {
+                break;
+            }
+            let Some(hit_cid) = P3dChainId::new(hit.centroid_seq_id.get()) else {
+                continue;
+            };
+            let hit_stems = collect_experimental_stems_for_p1d_hit(p3d, hit_cid);
+            if hit_stems.is_empty() {
+                // Skip AFDB/ESM-only hits without consuming the experimental-yielding hit cap.
+                continue;
+            }
+            experimental_hits_used += 1;
+            let hit_rank = u16::try_from(experimental_hits_used).unwrap_or(u16::MAX);
+            for (pdb_id, (_, cid)) in hit_stems {
+                if ranked.len() >= MAX_P1D_FALLBACK_STEMS_PER_CLASS && !ranked.contains_key(&pdb_id)
+                {
+                    break;
+                }
+                upsert_class_pdb_rep(p3d, &mut ranked, pdb_id, cid, hit_rank);
+            }
+        }
+        class_pdb_maps[u] = ranked
+            .into_iter()
+            .map(|(pdb_id, (_, cid))| (pdb_id, cid))
+            .collect();
+    }
+}
+
 fn push_unique_bounded_cid(
     target: &mut Vec<P3dChainId>,
     existing: &BTreeSet<u32>,
@@ -2649,7 +2783,7 @@ fn record_coassembled_distinct_pairs(
             let Some(edge) = entities.get(e).and_then(|ent| ent.class_best.get(&u)) else {
                 return false;
             };
-            if edge.pct_id_1d < 70 || edge.cov_query < 80 {
+            if edge.pct_id_1d < 70 || edge.cov_query < 50 {
                 return false;
             }
             cls.chain_indices.iter().any(|&q_idx| {

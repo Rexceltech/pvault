@@ -1179,6 +1179,7 @@ fn batch5b_membrane_intent_suppresses_soluble_3di_surface_priors() {
     let cyto_priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &seq,
         construct_residues: &seq,
+        construct_offset0: 0,
         clade_profile: &single_clade,
         hoisted: &single_hoisted,
         resolved_3d: &p3d.resolved_3d,
@@ -1200,6 +1201,7 @@ fn batch5b_membrane_intent_suppresses_soluble_3di_surface_priors() {
     let mem_priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &seq,
         construct_residues: &seq,
+        construct_offset0: 0,
         clade_profile: &single_clade,
         hoisted: &single_hoisted,
         resolved_3d: &p3d.resolved_3d,
