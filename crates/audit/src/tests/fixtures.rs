@@ -133,7 +133,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
             violations: chain.violations.clone(),
             fitness: chain.construct_fitness.clone().map_or(
                 crate::chain_eval::FitnessEvalOutcome::NotApplicable,
-                crate::chain_eval::FitnessEvalOutcome::Scored,
+                crate::chain_eval::FitnessEvalOutcome::scored_from_summary,
             ),
         }
     } else if chain.homolog_count > 0 {
@@ -186,7 +186,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent,
-        is_multimer: false,
+        stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(chain),
         liability_motifs,
@@ -199,6 +199,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         pross_outcome: &pross_outcome,
         serp_outcome: &serp_outcome,
         surface_cys_eval: &surface_cys_eval,
+        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,

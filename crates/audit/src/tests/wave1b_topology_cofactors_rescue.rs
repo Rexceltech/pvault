@@ -75,7 +75,7 @@ fn default_diagnostics_input<'a>(
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
         intent,
-        is_multimer: false,
+        stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology,
         liability_motifs: &[],
@@ -88,6 +88,7 @@ fn default_diagnostics_input<'a>(
         pross_outcome,
         serp_outcome,
         surface_cys_eval: &SurfaceCysEval::Skipped,
+        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &LinkerEvalOutcome::Unannotated,
         crop_abstention_reason: None,
         is_cropped_slice: false,
@@ -951,8 +952,11 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
         ComplexSubunitTitrationInput::from_mature_residues(0, &hba, 0),
         ComplexSubunitTitrationInput::from_mature_residues(1, &hbb, 0),
     ];
-    let hb_diag =
-        crate::AuditSvc::<LocalMmapStorage>::build_complex_colysis_ph_diagnostic(2, &hb_subunits);
+    let hb_diag = crate::diagnostics::complex_buffer::build_complex_colysis_ph_diagnostic(
+        2,
+        &hb_subunits,
+        crate::chain_eval::ComplexStoichiometryKind::Heteromer,
+    );
     assert_eq!(hb_diag.code, "COMPLEX_BUFFER_PH_NARROW_WINDOW");
     assert_eq!(hb_diag.severity, ConstructDiagnosticSeverity::Info);
     assert!(

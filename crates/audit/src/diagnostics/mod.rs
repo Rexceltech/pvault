@@ -4,17 +4,21 @@
 //! and PDB novelty audit metrics into structured [`ConstructDiagnosticItemDto`] records with
 //! remediation prose and one-click [`super::dto::DiagnosticActionKind`] payloads.
 
+mod codes;
+pub(crate) mod complex_buffer;
 mod one_d_and_topology;
 mod surface_and_evolution;
 
+pub(crate) use codes::AuditDiagnosticCode;
 pub(crate) use surface_and_evolution::OrthologComplexContext;
 pub(super) use surface_and_evolution::{
     append_novelty_diagnostics, collapse_uniform_opt_out_skipped_diagnostics,
 };
 
 use super::chain_eval::{
-    ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, LinkerEvalOutcome,
-    RescueTrackOutcome, StructuredLiabilityMotif, SurfaceCysEval,
+    ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
+    CropDecision, DomainCompleteness, LinkerEvalOutcome, RescueTrackOutcome,
+    StructuredLiabilityMotif, SurfaceCysEval,
 };
 use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
 use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
@@ -39,7 +43,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) vault_name: Option<&'a str>,
     pub(super) execution_mode: ChainAuditExecutionMode,
     pub(super) intent: ConstructCompartmentIntent,
-    pub(super) is_multimer: bool,
+    pub(super) stoichiometry: ComplexStoichiometryKind,
     pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) biology: ChainBiologyClass,
     pub(super) liability_motifs: &'a [StructuredLiabilityMotif],
@@ -53,6 +57,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
         &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     pub(super) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     pub(super) surface_cys_eval: &'a SurfaceCysEval,
+    pub(super) domain_completeness: DomainCompleteness,
     pub(super) linker_eval: &'a LinkerEvalOutcome,
     pub(super) crop_abstention_reason: Option<&'a str>,
     pub(super) is_cropped_slice: bool,
@@ -61,6 +66,8 @@ pub(super) struct ChainDiagnosticsInput<'a> {
 pub(super) fn build_single_chain_diagnostics(
     input: &ChainDiagnosticsInput<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
+    let crop_decision =
+        CropDecision::from_crop_dto(&input.chain.soluble_core_crop, input.crop_abstention_reason);
     let mut out = Vec::new();
     append_chain_selenocysteine_diagnostic(input.chain, input.selenocysteine_positions, &mut out);
     append_chain_cleavage_tag_diagnostics(input.chain, input.liability_motifs, &mut out);
@@ -83,7 +90,7 @@ pub(super) fn build_single_chain_diagnostics(
     append_chain_disorder_and_gravy_diagnostics(
         input.chain,
         input.intent,
-        input.crop_abstention_reason,
+        &crop_decision,
         input.is_cropped_slice,
         &mut out,
     );
@@ -91,13 +98,14 @@ pub(super) fn build_single_chain_diagnostics(
         input.chain,
         input.intent,
         input.raw_membrane_n_term_topology,
-        input.is_multimer,
+        input.stoichiometry,
         input.nglyc_spans,
         &mut out,
     );
     append_chain_surface_and_cys_diagnostics(
         input.chain,
         input.surface_cys_eval,
+        input.domain_completeness,
         input.intent,
         input.post_sp_cys_count,
         &mut out,
@@ -126,16 +134,6 @@ pub(super) fn build_single_chain_diagnostics(
 pub(crate) struct ChainTwoSliceDiagnostics {
     pub(crate) raw: Vec<ConstructDiagnosticItemDto>,
     pub(crate) full_post_crop: Vec<ConstructDiagnosticItemDto>,
-}
-
-/// Returns `true` for presence-only `Pass` codes that emit no replacement row when cropping
-/// excises the terminal tag cassette or N-terminal signal peptide (`INV-W1C-2`).
-#[inline]
-fn is_presence_only_pass_code(code: &str) -> bool {
-    matches!(
-        code,
-        "CLEAVABLE_TAG_DETECTED" | "RETAINED_AFFINITY_TAG_DETECTED" | "SIGNAL_PEPTIDE_DETECTED"
-    )
 }
 
 /// Selects one canonical anchor row (preferring the first `Pass` row, else the first row)
@@ -183,7 +181,9 @@ pub(crate) fn dedup_post_crop_against_raw(
                 c.severity,
                 ConstructDiagnosticSeverity::Pass | ConstructDiagnosticSeverity::Skipped
             );
-            if !is_pass_or_skipped || is_presence_only_pass_code(&c.code) {
+            let is_presence_only = AuditDiagnosticCode::from_str_token(&c.code)
+                .is_some_and(AuditDiagnosticCode::is_presence_only_pass);
+            if !is_pass_or_skipped || is_presence_only {
                 return true;
             }
             !raw.iter()
@@ -202,11 +202,11 @@ pub(super) fn make_chain_pass_diagnostic(
     chain: &ChainViabilityDto,
     category: ConstructDiagnosticCategory,
     span: Option<ConstructSpan1>,
-    code: &str,
+    code: AuditDiagnosticCode,
     message: String,
 ) -> ConstructDiagnosticItemDto {
     let resolved_span = span.or(chain.cleavage_profile.mature_span);
-    ConstructDiagnosticItemDto::for_chain(
+    ConstructDiagnosticItemDto::for_chain_code(
         chain,
         ConstructDiagnosticSeverity::Pass,
         category,

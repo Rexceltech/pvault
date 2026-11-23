@@ -1427,6 +1427,7 @@ mod tests {
                 cluster_id: pvault_core::types::ClusterId::new(1).unwrap(),
                 evaluated_seqs: 40,
                 active_columns: 12,
+                coordinate_frame: pvault_core::epistasis::EpistasisCoordinateFrame::Centroid,
                 top_couplings: Vec::new(),
             }),
         };

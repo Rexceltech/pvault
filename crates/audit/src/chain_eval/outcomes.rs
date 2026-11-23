@@ -2,8 +2,11 @@
 //!
 //! Replaces flat `Option`/`Vec` bags in `ChainEvolutionaryAnd3dExtras` and `ChainDiagnosticsInput`
 //! with closed, exhaustive ADTs that make contradictory audit states unrepresentable at compile
-//! time (`INV-W0-3`, `INV-W0-4`):
-//! - [`FitnessEvalOutcome`]
+//! time (`INV-W0-3`, `INV-W0-4`, `INV-W3-1`):
+//! - [`CropReason`], [`CropAbstentionReason`], [`CropDecision`]
+//! - [`FitnessVerdict`], [`FitnessEvalOutcome`]
+//! - [`DomainCompleteness`]
+//! - [`DeepCladeEvidence`]
 //! - [`CladeEvalOutcome`]
 //! - [`RescueTrackOutcome`]
 //! - [`SurfaceCysEval`]
@@ -14,17 +17,285 @@ use crate::dto::{
     ConstructDomainSpanDto,
 };
 use crate::multimer_novelty::is_o2_labile_fes_hint;
+use crate::surface_and_rescue::PROSS_MIN_NEFF;
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, InterDomainLinkerAuditDto, NDegronAuditDto,
+    ConstructCompartmentIntent, InterDomainLinkerAuditDto, NDegronAuditDto, SolubleCoreCropDto,
+    TopologySpanKind,
 };
 use pvault_core::epistasis::ConstructFitnessSummary;
 use pvault_core::types::{CofactorClass, ConstructSpan1};
 use pvault_query::service::ConstructRescueReportDto;
 
+/// Closed 1-byte classification of why soluble-core cropping trimmed terminal overhang(s)
+/// (`INV-W3-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CropReason {
+    SignalPeptideOnly = 0,
+    DisorderedOverhang = 1,
+    TransmembraneAnchor = 2,
+    MixedOverhang = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<CropReason>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CropReason>>() == 1);
+
+/// Structured abstention reason payload when soluble-core cropping abstains (`INV-W3-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CropAbstentionReason {
+    Reason {
+        message: String,
+        span: Option<ConstructSpan1>,
+    },
+}
+
+impl CropAbstentionReason {
+    #[inline]
+    #[must_use]
+    pub(crate) fn new(message: impl Into<String>, span: Option<ConstructSpan1>) -> Self {
+        Self::Reason {
+            message: message.into(),
+            span,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_parts(self) -> (String, Option<ConstructSpan1>) {
+        match self {
+            Self::Reason { message, span } => (message, span),
+        }
+    }
+}
+
+/// Exhaustive soluble-core cropping outcome replacing flat `crop_applied: bool` + `Option<&str>`
+/// flags across `chain_eval/` and `diagnostics/` (`INV-W3-1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CropDecision {
+    #[default]
+    NotNeeded,
+    Abstained {
+        reason: String,
+        span: Option<ConstructSpan1>,
+    },
+    Recommended {
+        span: ConstructSpan1,
+        reason: CropReason,
+        preserve_native_sp_in_variant: bool,
+        emit_variant: bool,
+    },
+}
+
+impl CropDecision {
+    /// Builds an [`Self::Abstained`] decision from a structured [`CropAbstentionReason`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn abstained(abstention: CropAbstentionReason) -> Self {
+        let (reason, span) = abstention.into_parts();
+        Self::Abstained { reason, span }
+    }
+
+    /// Derives a closed [`Self`] from the evaluated [`SolubleCoreCropDto`] and optional abstention
+    /// prose. Fails closed to [`Self::NotNeeded`] when `crop.crop_applied` is set without a valid
+    /// `recommended_span`.
+    #[must_use]
+    pub(crate) fn from_crop_dto(
+        crop: &SolubleCoreCropDto,
+        abstention_reason: Option<&str>,
+    ) -> Self {
+        if let Some(reason) = abstention_reason {
+            return Self::abstained(CropAbstentionReason::new(reason, crop.longest_idr_span()));
+        }
+        if crop.crop_applied
+            && let Some(span) = crop.recommended_span
+        {
+            let reason = classify_crop_reason(crop, span);
+            return Self::Recommended {
+                span,
+                reason,
+                preserve_native_sp_in_variant: false,
+                emit_variant: true,
+            };
+        }
+        Self::NotNeeded
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn abstention_reason(&self) -> Option<&str> {
+        match self {
+            Self::Abstained { reason, .. } => Some(reason.as_str()),
+            Self::NotNeeded | Self::Recommended { .. } => None,
+        }
+    }
+}
+
+fn classify_crop_reason(crop: &SolubleCoreCropDto, rec_span: ConstructSpan1) -> CropReason {
+    let rs = rec_span.start_1based();
+    let re = rec_span.end_1based();
+    let mut trims_sp = crop
+        .signal_peptide_cleavage_pos
+        .is_some_and(|sp| sp.get() < rs);
+    let mut trims_tm = false;
+    let mut trims_idr = false;
+    for ts in &crop.topology_spans {
+        let excised = ts.span.end_1based() < rs || ts.span.start_1based() > re;
+        if !excised {
+            continue;
+        }
+        match ts.kind {
+            TopologySpanKind::SignalPeptide => trims_sp = true,
+            TopologySpanKind::TransmembraneHelix => trims_tm = true,
+            TopologySpanKind::LowComplexityIdr => trims_idr = true,
+            TopologySpanKind::CoiledCoil => {}
+        }
+    }
+    match (trims_sp, trims_tm, trims_idr) {
+        (true, false, false) => CropReason::SignalPeptideOnly,
+        (false, true, false) => CropReason::TransmembraneAnchor,
+        (false, false, _) => CropReason::DisorderedOverhang,
+        _ => CropReason::MixedOverhang,
+    }
+}
+
+/// Closed 1-byte severity verdict for scored evolutionary mutational `ΔE` fitness (`INV-W3-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum FitnessVerdict {
+    #[default]
+    NeutralOrBeneficial = 0,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 3 compile-time seam variant; Lane 4A wires calibrated fitness thresholds"
+        )
+    )]
+    DeleteriousInfo = 1,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 3 compile-time seam variant; Lane 4A wires calibrated fitness thresholds"
+        )
+    )]
+    DeleteriousWarning = 2,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 3 compile-time seam variant; Lane 4A wires calibrated fitness thresholds"
+        )
+    )]
+    CatastrophicError = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<FitnessVerdict>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<FitnessVerdict>>() == 1);
+
+impl FitnessVerdict {
+    /// Derives a neutral Wave 3 verdict from `summary` without introducing uncalibrated
+    /// thresholds (Lane 4A wires peer-reviewed severity tiers under `INV-SCI-EXTERNAL-ORACLE-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_summary_neutral(summary: &ConstructFitnessSummary) -> Self {
+        if !summary.delta_e_total.is_finite() {
+            return Self::NeutralOrBeneficial;
+        }
+        Self::NeutralOrBeneficial
+    }
+}
+
+/// Closed outcome for 3D DOMAK native intra-domain contact completeness (`INV-W3-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DomainCompleteness {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 3 compile-time seam variant; Lane 4A wires DOMAK broken-contact audit"
+        )
+    )]
+    Complete,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 3 compile-time seam variant; Lane 4A wires DOMAK broken-contact audit"
+        )
+    )]
+    TruncatedFold {
+        broken_native_contacts: u16,
+        native_intra_contacts: u16,
+        aligned_domain_cov_pct: u8,
+    },
+    #[default]
+    NotApplicable,
+}
+
+const _: () = assert!(core::mem::size_of::<DomainCompleteness>() <= 8);
+
+/// Proof token attesting that clade evolutionary depth meets the uniform floor
+/// (`neff.is_finite() && neff >= PROSS_MIN_NEFF (5.0) && sampled_rows >= 5`) required before
+/// trusting evolutionary rescue / coupling signals (`INV-W3-1`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct DeepCladeEvidence {
+    neff: f32,
+    sampled_rows: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<DeepCladeEvidence>() <= 16);
+
+impl DeepCladeEvidence {
+    /// Minimum sampled homolog rows required alongside `PROSS_MIN_NEFF` (`5.0`).
+    pub(crate) const MIN_SAMPLED_ROWS: usize = 5;
+
+    /// Constructs a [`Self`] proof token strictly when `neff.is_finite() && neff >= 5.0` and
+    /// `sampled_rows >= 5`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn try_new(neff: f32, sampled_rows: usize) -> Option<Self> {
+        if neff.is_finite() && neff >= PROSS_MIN_NEFF && sampled_rows >= Self::MIN_SAMPLED_ROWS {
+            Some(Self { neff, sampled_rows })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 3 proof-token accessor; Lane 4A gates PROSS/SERp/MI_APC uniformly"
+        )
+    )]
+    pub(crate) const fn neff(self) -> f32 {
+        self.neff
+    }
+
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 3 proof-token accessor; Lane 4A gates PROSS/SERp/MI_APC uniformly"
+        )
+    )]
+    pub(crate) const fn sampled_rows(self) -> usize {
+        self.sampled_rows
+    }
+}
+
 /// Exhaustive outcome of evolutionary mutational `ΔE` fitness evaluation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum FitnessEvalOutcome {
-    Scored(ConstructFitnessSummary),
+    Scored {
+        summary: ConstructFitnessSummary,
+        verdict: FitnessVerdict,
+    },
     AbstainedLowIdentity {
         aligned_pct_id: f32,
         centroid_acc: Option<String>,
@@ -41,11 +312,19 @@ pub(crate) enum FitnessEvalOutcome {
 }
 
 impl FitnessEvalOutcome {
+    /// Constructs a [`Self::Scored`] outcome with a neutral Wave 3 [`FitnessVerdict`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn scored_from_summary(summary: ConstructFitnessSummary) -> Self {
+        let verdict = FitnessVerdict::from_summary_neutral(&summary);
+        Self::Scored { summary, verdict }
+    }
+
     #[inline]
     #[must_use]
     pub(crate) const fn scored(&self) -> Option<&ConstructFitnessSummary> {
         match self {
-            Self::Scored(summary) => Some(summary),
+            Self::Scored { summary, .. } => Some(summary),
             Self::AbstainedLowIdentity { .. }
             | Self::AbstainedLowCoverage { .. }
             | Self::AbstainedShallowClade { .. }
@@ -185,6 +464,30 @@ impl CladeEvalOutcome {
     pub(crate) fn scored_fitness(&self) -> Option<&ConstructFitnessSummary> {
         match self {
             Self::Evaluated { fitness, .. } => fitness.scored(),
+            Self::NoCluster
+            | Self::EmptyWhereFilter
+            | Self::UnalignedMismatch { .. }
+            | Self::ShallowClade { .. } => None,
+        }
+    }
+
+    /// Returns a [`DeepCladeEvidence`] proof token when this clade evaluation satisfies the
+    /// uniform evolutionary depth floor (`neff >= 5.0 && aligned_homologs >= 5`).
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 3 proof-token seam; Lane 4A gates PROSS/SERp/MI_APC uniformly"
+        )
+    )]
+    pub(crate) fn deep_clade_evidence(&self) -> Option<DeepCladeEvidence> {
+        match self {
+            Self::Evaluated {
+                aligned_homologs,
+                aligned_neff,
+                ..
+            } => DeepCladeEvidence::try_new(*aligned_neff, *aligned_homologs),
             Self::NoCluster
             | Self::EmptyWhereFilter
             | Self::UnalignedMismatch { .. }

@@ -129,6 +129,8 @@ pub struct ChainSurfaceAuditDto {
     pub template_accession: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_coverage_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projected_domains: Vec<ProjectedDomainTemplateDto>,
 }
@@ -535,6 +537,33 @@ impl ConstructDiagnosticItemDto {
             action_kind: None,
             action_payload: None,
         }
+    }
+
+    /// Constructs a chain-scoped diagnostic row from a closed [`crate::diagnostics::AuditDiagnosticCode`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_chain_code(
+        chain: &ChainViabilityDto,
+        severity: ConstructDiagnosticSeverity,
+        category: ConstructDiagnosticCategory,
+        span: Option<ConstructSpan1>,
+        code: crate::diagnostics::AuditDiagnosticCode,
+        message: String,
+    ) -> Self {
+        Self::for_chain(chain, severity, category, span, code.as_str(), message)
+    }
+
+    /// Constructs an assembly/report-scoped diagnostic row (`chain_id: None`) from a closed
+    /// [`crate::diagnostics::AuditDiagnosticCode`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_complex_code(
+        severity: ConstructDiagnosticSeverity,
+        category: ConstructDiagnosticCategory,
+        code: crate::diagnostics::AuditDiagnosticCode,
+        message: String,
+    ) -> Self {
+        Self::for_complex(severity, category, code.as_str(), message)
     }
 
     /// Attaches optional remediation prose.

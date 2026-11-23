@@ -567,7 +567,7 @@ fn build_multidomain_fitness_outcome(inp: MultiDomainFitnessInput) -> FitnessEva
                     }),
             );
         }
-        FitnessEvalOutcome::Scored(summary)
+        FitnessEvalOutcome::scored_from_summary(summary)
     }
 }
 
@@ -738,7 +738,7 @@ fn resolve_single_chain_fitness_outcome(inp: SingleChainFitnessInput<'_>) -> Fit
                     }),
             );
         }
-        FitnessEvalOutcome::Scored(fit)
+        FitnessEvalOutcome::scored_from_summary(fit)
     }
 }
 

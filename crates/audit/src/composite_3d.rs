@@ -495,6 +495,7 @@ impl CompositeSurfaceAccumulator {
             protected_interface_residues_count: self.protected_interface_residues_count,
             template_accession,
             template_source,
+            template_coverage_pct: None,
             projected_domains: self.projected_domains,
         }
     }

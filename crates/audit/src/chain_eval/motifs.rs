@@ -920,6 +920,7 @@ mod tests {
             protected_interface_residues_count: 0,
             template_accession: None,
             template_source: None,
+            template_coverage_pct: None,
             projected_domains: Vec::new(),
         }
     }

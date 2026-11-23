@@ -29,10 +29,12 @@ pub(super) use self::motifs::{
     scan_sequence_motifs_with_projected_3di,
 };
 #[cfg(test)]
-pub(crate) use self::outcomes::CladeAlignmentStats;
 pub(crate) use self::outcomes::{
-    CladeEvalOutcome, FitnessEvalOutcome, LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome,
-    SurfaceCysEval,
+    CladeAlignmentStats, CropAbstentionReason, CropReason, DeepCladeEvidence,
+};
+pub(crate) use self::outcomes::{
+    CladeEvalOutcome, CropDecision, DomainCompleteness, FitnessEvalOutcome, FitnessVerdict,
+    LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome, SurfaceCysEval,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 
@@ -90,6 +92,7 @@ pub(super) struct ChainEvolutionaryAnd3dExtras {
     pub(super) serp_outcome: RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     pub(super) rescue_meta: Option<RescueReportMeta>,
     pub(super) surface_audit: Option<ChainSurfaceAuditDto>,
+    pub(super) domain_completeness: DomainCompleteness,
     pub(super) raw_non_titratable_cys_masked: u16,
     pub(super) cropped_non_titratable_cys_masked: u16,
     pub(super) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
@@ -171,16 +174,21 @@ impl PrecomputedChainSpine {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum ComplexStoichiometryKind {
-    Monomer,
-    Homomer,
-    Heteromer,
+    #[default]
+    Monomer = 0,
+    Homomer = 1,
+    Heteromer = 2,
 }
+
+const _: () = assert!(core::mem::size_of::<ComplexStoichiometryKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ComplexStoichiometryKind>>() == 1);
 
 impl ComplexStoichiometryKind {
     #[inline]
-    pub(super) const fn is_multimer(self) -> bool {
+    pub(crate) const fn is_multimer(self) -> bool {
         !matches!(self, Self::Monomer)
     }
 

@@ -358,12 +358,29 @@ impl ColumnEpistasisCoupling {
     }
 }
 
+/// Coordinate frame for residue column indices carried in [`ColumnEpistasisReport::top_couplings`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpistasisCoordinateFrame {
+    /// 0-based cluster centroid column coordinates (`CentroidCol0`).
+    #[default]
+    Centroid = 0,
+    /// 0-based query construct residue coordinates projected from centroid columns.
+    Construct = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<EpistasisCoordinateFrame>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EpistasisCoordinateFrame>>() == 1);
+
 /// Co-evolutionary epistasis report ($MI_{ij}^{\text{APC}}$) for a cluster or clade.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColumnEpistasisReport {
     pub cluster_id: ClusterId,
     pub evaluated_seqs: u32,
     pub active_columns: u16,
+    #[serde(default)]
+    pub coordinate_frame: EpistasisCoordinateFrame,
     pub top_couplings: Vec<ColumnEpistasisCoupling>,
 }
 
@@ -3270,6 +3287,7 @@ mod wave_d2_glocal_tests {
             cluster_id: ClusterId::new(1).expect("cid"),
             evaluated_seqs: 64,
             active_columns: u16::try_from(m).expect("m fits u16"),
+            coordinate_frame: EpistasisCoordinateFrame::Centroid,
             top_couplings: Vec::new(),
         };
         HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {

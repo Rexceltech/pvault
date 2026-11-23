@@ -2,7 +2,7 @@
 
 use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
 use super::evaluator::{
-    ApcBackgroundState, ColumnEpistasisCoupling, ColumnEpistasisReport,
+    ApcBackgroundState, ColumnEpistasisCoupling, ColumnEpistasisReport, EpistasisCoordinateFrame,
     HoistedClusterEpistasisTable,
 };
 use super::indel_hmm::hoist_column_indel_profiles;
@@ -329,6 +329,7 @@ impl HoistedClusterEpistasisTable {
                 cluster_id: hdr.cluster_id,
                 evaluated_seqs: hdr.evaluated_seqs,
                 active_columns: hdr.active_columns,
+                coordinate_frame: EpistasisCoordinateFrame::Centroid,
                 top_couplings,
             },
             gating_mode: hdr.gating_mode,

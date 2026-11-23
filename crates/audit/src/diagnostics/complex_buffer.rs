@@ -1,0 +1,199 @@
+//! Complex Co-Lysis pH Buffer Diagnostics (`pvault_audit::diagnostics::complex_buffer`).
+//!
+//! Extracted from `multimer_novelty.rs` to establish a clean, file-disjoint seam for complex
+//! stoichiometry-aware buffer remediation and cross-referenced `AuditDiagnosticCode` emission.
+
+use super::AuditDiagnosticCode;
+use crate::chain_eval::ComplexStoichiometryKind;
+use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
+use pvault_core::biophysics::{
+    ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructDiagnosticCategory,
+    ConstructDiagnosticSeverity, evaluate_complex_colysis_ph_window,
+    evaluate_complex_narrow_colysis_ph_window,
+};
+
+/// Closed 1-byte classification of a multi-subunit complex's co-lysis pH buffer window
+/// (`INV-AUDIT-GOODS-SULFONATE-PH-SOLVER-1`, `INV-W3-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ComplexBufferOutcome {
+    AllSafeAtPh74 = 0,
+    JointSafeWindow = 1,
+    NarrowWindow = 2,
+    NoJointSafeWindow = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<ComplexBufferOutcome>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ComplexBufferOutcome>>() == 1);
+
+impl ComplexBufferOutcome {
+    /// Canonical [`AuditDiagnosticCode`] emitted for this complex buffer outcome.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn code(self) -> AuditDiagnosticCode {
+        match self {
+            Self::AllSafeAtPh74 => AuditDiagnosticCode::ComplexBufferPhPass,
+            Self::JointSafeWindow | Self::NoJointSafeWindow => {
+                AuditDiagnosticCode::ComplexBufferPhConflict
+            }
+            Self::NarrowWindow => AuditDiagnosticCode::ComplexBufferPhNarrowWindow,
+        }
+    }
+}
+
+/// Evaluates the joint co-lysis pH window for a multi-subunit complex and returns the structured
+/// diagnostic row alongside its closed [`ComplexBufferOutcome`].
+#[must_use]
+pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
+    chains_len: usize,
+    subunits: &[ComplexSubunitTitrationInput],
+    _stoichiometry: ComplexStoichiometryKind,
+) -> (ComplexBufferOutcome, ConstructDiagnosticItemDto) {
+    match evaluate_complex_colysis_ph_window(subunits) {
+        ComplexPhWindowEvaluation::AllSafeAtPh74 => {
+            let outcome = ComplexBufferOutcome::AllSafeAtPh74;
+            let diag = ConstructDiagnosticItemDto::for_complex_code(
+                ConstructDiagnosticSeverity::Pass,
+                ConstructDiagnosticCategory::BufferAndIsoelectric,
+                outcome.code(),
+                format!(
+                    "All {chains_len} complex subunits remain outside the pH 7.40 isoelectric precipitation zone (|7.40 - pI| > 0.50 and |Z| >= 1.50; compatible with HEPES pH 7.4 co-lysis)."
+                ),
+            );
+            (outcome, diag)
+        }
+        ComplexPhWindowEvaluation::JointSafeWindow {
+            ph_min,
+            ph_max,
+            optimal_ph,
+            recommended_buffer,
+            min_margin_ph: _,
+            min_abs_charge,
+            crashed_ph74_chains,
+        } => {
+            let outcome = ComplexBufferOutcome::JointSafeWindow;
+            let diag = ConstructDiagnosticItemDto::for_complex_code(
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::BufferAndIsoelectric,
+                outcome.code(),
+                format!(
+                    "{}/{chains_len} complex subunit(s) fall inside the pH 7.40 isoelectric precipitation zone (|pH - pI| <= 0.50 or |Z| < 1.50); joint complex-safe co-lysis window identified at pH {ph_min:.2}..{ph_max:.2} (optimal pH {optimal_ph:.2}, {recommended_buffer}, min subunit |Z| = {min_abs_charge:.2}).",
+                    crashed_ph74_chains.len(),
+                ),
+            )
+            .with_remediation(format!(
+                "Co-lyse and purify complex at pH {optimal_ph:.2} using {recommended_buffer} (safe window pH {ph_min:.2}..{ph_max:.2}) with >= 150-300 mM NaCl."
+            ));
+            (outcome, diag)
+        }
+        ComplexPhWindowEvaluation::NoJointSafeWindow {
+            crashed_ph74_chains,
+            min_crashed_subunits,
+        } => {
+            if min_crashed_subunits == 0
+                && let Some(narrow) = evaluate_complex_narrow_colysis_ph_window(subunits)
+            {
+                let outcome = ComplexBufferOutcome::NarrowWindow;
+                let diag = ConstructDiagnosticItemDto::for_complex_code(
+                    ConstructDiagnosticSeverity::Info,
+                    ConstructDiagnosticCategory::BufferAndIsoelectric,
+                    outcome.code(),
+                    format!(
+                        "{}/{chains_len} complex subunit(s) fall inside the pH 7.40 isoelectric precipitation zone, but a working narrow crash-free co-lysis window exists at pH {:.2}..{:.2} (optimal pH {:.2}, {}, min subunit |Z| = {:.2}; 0 simultaneous crashes).",
+                        crashed_ph74_chains.len(),
+                        narrow.ph_min,
+                        narrow.ph_max,
+                        narrow.optimal_ph,
+                        narrow.recommended_buffer,
+                        narrow.min_abs_charge,
+                    ),
+                )
+                .with_remediation(format!(
+                    "Co-lyse and purify complex at pH {:.2} using {} (narrow safe window pH {:.2}..{:.2}; maintain tight ±0.10 pH control) with >= 150-300 mM NaCl.",
+                    narrow.optimal_ph, narrow.recommended_buffer, narrow.ph_min, narrow.ph_max,
+                ));
+                return (outcome, diag);
+            }
+            let outcome = ComplexBufferOutcome::NoJointSafeWindow;
+            let diag = ConstructDiagnosticItemDto::for_complex_code(
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::BufferAndIsoelectric,
+                outcome.code(),
+                format!(
+                    "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {chains_len} subunits outside their isoelectric precipitation zones ({}/{chains_len} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
+                    crashed_ph74_chains.len(),
+                ),
+            )
+            .with_remediation(
+                "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
+                    .to_owned(),
+            );
+            (outcome, diag)
+        }
+    }
+}
+
+/// Convenience wrapper returning only the formatted [`ConstructDiagnosticItemDto`].
+#[must_use]
+pub(crate) fn build_complex_colysis_ph_diagnostic(
+    chains_len: usize,
+    subunits: &[ComplexSubunitTitrationInput],
+    stoichiometry: ComplexStoichiometryKind,
+) -> ConstructDiagnosticItemDto {
+    build_complex_colysis_ph_diagnostic_with_outcome(chains_len, subunits, stoichiometry).1
+}
+
+/// Evaluates raw and post-crop complex co-lysis pH diagnostics across valid complex subunits.
+pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
+    chains: &[ChainViabilityDto],
+    stoichiometry: ComplexStoichiometryKind,
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    post_crop_diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    if chains.len() < 2 {
+        return;
+    }
+    let raw_subunits: Vec<ComplexSubunitTitrationInput> = chains
+        .iter()
+        .map(|dto| {
+            ComplexSubunitTitrationInput::from_buffer_audit(
+                usize::try_from(dto.chain_id).unwrap_or(0),
+                dto.buffer_audit,
+            )
+        })
+        .collect();
+    let raw_diag = build_complex_colysis_ph_diagnostic(chains.len(), &raw_subunits, stoichiometry);
+
+    let any_cropped = chains.iter().any(|c| c.cropped_buffer_audit.is_some());
+    if !any_cropped {
+        diagnostics.push(raw_diag);
+        return;
+    }
+
+    let cropped_subunits: Vec<ComplexSubunitTitrationInput> = chains
+        .iter()
+        .map(|dto| {
+            ComplexSubunitTitrationInput::from_buffer_audit(
+                usize::try_from(dto.chain_id).unwrap_or(0),
+                dto.cropped_buffer_audit.unwrap_or(dto.buffer_audit),
+            )
+        })
+        .collect();
+    let cropped_diag =
+        build_complex_colysis_ph_diagnostic(chains.len(), &cropped_subunits, stoichiometry);
+
+    let same_pass_or_skipped = matches!(
+        cropped_diag.severity,
+        ConstructDiagnosticSeverity::Pass | ConstructDiagnosticSeverity::Skipped
+    ) && raw_diag.severity == cropped_diag.severity
+        && raw_diag.category == cropped_diag.category
+        && raw_diag.code == cropped_diag.code;
+    let identical = raw_diag.code == cropped_diag.code
+        && raw_diag.severity == cropped_diag.severity
+        && raw_diag.message == cropped_diag.message
+        && raw_diag.remediation == cropped_diag.remediation;
+    diagnostics.push(raw_diag);
+    if !identical && !same_pass_or_skipped {
+        post_crop_diagnostics.push(cropped_diag);
+    }
+}

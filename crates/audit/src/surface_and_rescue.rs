@@ -2098,6 +2098,7 @@ pub(crate) fn build_single_sequence_clade_and_hoisted(
                 cluster_id: cid,
                 evaluated_seqs: 1,
                 active_columns: 0,
+                coordinate_frame: pvault_core::epistasis::EpistasisCoordinateFrame::Centroid,
                 top_couplings: Vec::new(),
             },
             apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,

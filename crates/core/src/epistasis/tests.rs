@@ -33,6 +33,7 @@ fn test_pvep_wire_roundtrip_and_alignment() {
         cluster_id: cid,
         evaluated_seqs: 300,
         active_columns: 5,
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
         top_couplings: vec![ColumnEpistasisCoupling {
             col_i: CentroidCol0::ZERO,
             col_j: CentroidCol0::new(4).unwrap(),
@@ -100,6 +101,7 @@ fn test_1024_row_bitmask_512_site_ranked_cap_and_3d_vs_apc_gating() {
         cluster_id: cid,
         evaluated_seqs: 1024,
         active_columns: 2,
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
         top_couplings: Vec::new(),
     };
 
@@ -212,6 +214,7 @@ fn build_trace_a_test_fixture() -> (HoistedClusterEpistasisTable, Vec<Residue>, 
         cluster_id: cid,
         evaluated_seqs: 256,
         active_columns: 2,
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
         top_couplings: vec![ColumnEpistasisCoupling {
             col_i: CentroidCol0::new(2).unwrap(),
             col_j: CentroidCol0::new(25).unwrap(),
@@ -307,23 +310,15 @@ fn test_trace_a_equal_length_crop_plus_tag_and_construct_native_dms_edge_cases()
     assert!(tag_json["centroid_span"].is_null());
 }
 
-#[test]
-fn test_cropped_construct_dms_excludes_excised_couplings_and_cluster_only_frame() {
-    let parse = |s: &str| -> Vec<Residue> {
-        s.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid aa"))
-            .collect()
-    };
+fn build_cropped_dms_test_table(core: &[Residue]) -> HoistedClusterEpistasisTable {
+    let n_leader: Vec<Residue> = "MKVLVAGFLIVSTALGQPNR"
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid aa"))
+        .collect();
     let cid = ClusterId::new(11).expect("nonzero");
-    let n_leader = parse("MKVLVAGFLIVSTALGQPNR");
-    let motif = parse("ACDEFGHIKLMNPQRSTVWY");
-    let mut core = Vec::with_capacity(60);
-    for _ in 0..3 {
-        core.extend_from_slice(&motif);
-    }
-    let mut centroid = Vec::with_capacity(80);
+    let mut centroid = Vec::with_capacity(n_leader.len() + core.len());
     centroid.extend_from_slice(&n_leader);
-    centroid.extend_from_slice(&core);
+    centroid.extend_from_slice(core);
     let mut masks = vec![[SampledRowBitmask::default(); 21]; centroid.len()];
     for r in 0..256 {
         for (c, &aa) in centroid.iter().enumerate() {
@@ -349,6 +344,7 @@ fn test_cropped_construct_dms_excludes_excised_couplings_and_cluster_only_frame(
         cluster_id: cid,
         evaluated_seqs: 256,
         active_columns: 2,
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
         top_couplings: vec![ColumnEpistasisCoupling {
             col_i: CentroidCol0::new(2).unwrap(),
             col_j: CentroidCol0::new(25).unwrap(),
@@ -357,7 +353,7 @@ fn test_cropped_construct_dms_excludes_excised_couplings_and_cluster_only_frame(
             distance_angstroms: Some(5.0),
         }],
     };
-    let table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+    HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
         centroid_residues: centroid,
         sampled_rows: 256,
         effective_neff: 256.0,
@@ -367,7 +363,22 @@ fn test_cropped_construct_dms_excludes_excised_couplings_and_cluster_only_frame(
         dominant_residues: dom,
         epistasis_report: report,
         apc_init: ApcMiInitMode::ComputeIfDeep,
-    });
+    })
+}
+
+#[test]
+fn test_cropped_construct_dms_excludes_excised_couplings_and_cluster_only_frame() {
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    };
+    let motif = parse("ACDEFGHIKLMNPQRSTVWY");
+    let mut core = Vec::with_capacity(60);
+    for _ in 0..3 {
+        core.extend_from_slice(&motif);
+    }
+    let table = build_cropped_dms_test_table(&core);
     let c_tag_20 = parse("ENLYFQGSGSGSHHHHHHHH");
     let mut trace_a = Vec::with_capacity(80);
     trace_a.extend_from_slice(&core);
@@ -532,6 +543,7 @@ fn build_wt_context_test_table() -> HoistedClusterEpistasisTable {
             cluster_id: cid,
             evaluated_seqs: 120,
             active_columns: 6,
+            coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
             top_couplings: Vec::new(),
         },
         apc_init: ApcMiInitMode::ComputeIfDeep,
@@ -620,6 +632,7 @@ fn test_pvep_v2_apc_csr_roundtrip_depth_gate_and_fail_closed_validation() {
         cluster_id: cid,
         evaluated_seqs: 100,
         active_columns: 2,
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
         top_couplings: Vec::new(),
     };
 
@@ -761,6 +774,7 @@ fn test_durbin_hmm_column_indel_profile_closed_form_oracle_and_boundaries() {
         cluster_id: cid,
         evaluated_seqs: u32::from(n_rows),
         active_columns: 6,
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
         top_couplings: Vec::new(),
     };
 
@@ -880,6 +894,7 @@ fn build_core_and_loop_hmm_fixture() -> (HoistedClusterEpistasisTable, Vec<Resid
             cluster_id: cid,
             evaluated_seqs: u32::from(n_rows),
             active_columns: 6,
+            coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
             top_couplings: Vec::new(),
         },
         apc_init: ApcMiInitMode::ComputeIfDeep,
@@ -1036,6 +1051,7 @@ fn test_hoisted_wt_epistasis_context_internal_insertion_parity_and_512_fallback(
             cluster_id: cid,
             evaluated_seqs: 100,
             active_columns: 0,
+            coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
             top_couplings: Vec::new(),
         },
         apc_init: ApcMiInitMode::ComputeIfDeep,
@@ -1119,6 +1135,7 @@ fn test_inv_perf_apc_1_deferred_init_and_bidirectional_bijection() {
         cluster_id: cid,
         evaluated_seqs: 100,
         active_columns: 2,
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
         top_couplings: Vec::new(),
     };
 
@@ -1234,6 +1251,7 @@ fn build_contact_gated_table_from_rows(
         cluster_id: ClusterId::new(101).expect("cid"),
         evaluated_seqs: u32::try_from(n).expect("n u32"),
         active_columns: u16::try_from(m).expect("m u16"),
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
         top_couplings: Vec::new(),
     };
     let contacts = HoistedColumn3dContacts::from_symmetric_pairs(m, contact_pairs, 12.0);
@@ -1832,6 +1850,7 @@ fn test_wave3a_apc_phase2_ranks_late_window_strong_pair_without_truncation() {
         cluster_id: ClusterId::ZERO,
         evaluated_seqs: u32::from(n_rows_u16),
         active_columns: 17,
+        coordinate_frame: crate::epistasis::EpistasisCoordinateFrame::Centroid,
         top_couplings: Vec::new(),
     };
     let mut table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
@@ -1883,4 +1902,42 @@ fn test_wave3a_apc_phase2_ranks_late_window_strong_pair_without_truncation() {
         dms_fast.top_double_mutants[0].mutation_code,
         dms_fallback.top_double_mutants[0].mutation_code
     );
+}
+
+#[test]
+fn wave3_epistasis_coordinate_frame_serde_and_legacy_default() {
+    assert_eq!(core::mem::size_of::<EpistasisCoordinateFrame>(), 1);
+    assert_eq!(core::mem::size_of::<Option<EpistasisCoordinateFrame>>(), 1);
+    assert_eq!(
+        EpistasisCoordinateFrame::default(),
+        EpistasisCoordinateFrame::Centroid
+    );
+    assert_eq!(
+        serde_json::to_string(&EpistasisCoordinateFrame::Centroid).expect("centroid json"),
+        "\"centroid\""
+    );
+    assert_eq!(
+        serde_json::to_string(&EpistasisCoordinateFrame::Construct).expect("construct json"),
+        "\"construct\""
+    );
+
+    // Legacy JSON without `coordinate_frame` must deserialize cleanly to `Centroid`.
+    let legacy_json =
+        r#"{"cluster_id":1,"evaluated_seqs":12,"active_columns":4,"top_couplings":[]}"#;
+    let parsed: ColumnEpistasisReport =
+        serde_json::from_str(legacy_json).expect("deserialize legacy ColumnEpistasisReport");
+    assert_eq!(parsed.coordinate_frame, EpistasisCoordinateFrame::Centroid);
+
+    let construct_report = ColumnEpistasisReport {
+        cluster_id: ClusterId::new(1).expect("cid"),
+        evaluated_seqs: 12,
+        active_columns: 4,
+        coordinate_frame: EpistasisCoordinateFrame::Construct,
+        top_couplings: Vec::new(),
+    };
+    let encoded = serde_json::to_value(&construct_report).expect("encode construct report");
+    assert_eq!(encoded["coordinate_frame"], "construct");
+    let decoded: ColumnEpistasisReport =
+        serde_json::from_value(encoded).expect("decode construct report");
+    assert_eq!(decoded, construct_report);
 }

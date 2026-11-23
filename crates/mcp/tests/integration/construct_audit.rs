@@ -15,17 +15,24 @@ fn test_wave3_surface_audit_dto_serde_wire_omission() -> anyhow::Result<()> {
     let zero_json = serde_json::to_value(&zero_dto)?;
     assert!(zero_json.get("metal_coordinated_cysteines_count").is_none());
     assert!(zero_json.get("metal_coordinated_residues").is_none());
+    assert!(zero_json.get("template_coverage_pct").is_none());
+    let legacy_roundtrip: ChainSurfaceAuditDto = serde_json::from_value(zero_json)?;
+    assert_eq!(legacy_roundtrip.template_coverage_pct, None);
     let nonzero_dto = ChainSurfaceAuditDto {
         metal_coordinated_cysteines_count: 4,
         metal_coordinated_residues: [3u16, 6, 26, 30]
             .into_iter()
             .filter_map(pvault_core::types::ConstructPos1::new)
             .collect(),
+        template_coverage_pct: Some(84),
         ..Default::default()
     };
     let nonzero_json = serde_json::to_value(&nonzero_dto)?;
     assert_eq!(nonzero_json["metal_coordinated_cysteines_count"], 4);
     assert!(nonzero_json.get("metal_coordinated_residues").is_none());
+    assert_eq!(nonzero_json["template_coverage_pct"], 84);
+    let pop_roundtrip: ChainSurfaceAuditDto = serde_json::from_value(nonzero_json)?;
+    assert_eq!(pop_roundtrip.template_coverage_pct, Some(84));
     Ok(())
 }
 

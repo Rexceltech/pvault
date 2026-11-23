@@ -894,7 +894,7 @@ fn build_test_multimer_cytosolic_diags(
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         intent: ConstructCompartmentIntent::Cytosolic,
-        is_multimer: true,
+        stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Heteromer,
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(chain),
         liability_motifs: &[],
@@ -905,6 +905,7 @@ fn build_test_multimer_cytosolic_diags(
         pross_outcome: &pross_outcome,
         serp_outcome: &serp_outcome,
         surface_cys_eval: &surface_cys_eval,
+        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
@@ -918,7 +919,6 @@ fn build_test_multimer_cytosolic_diags(
 fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
     // Chain 0: 4 K + 4 D + 3 H (interleaved to avoid DDDDK enterokinase cleavage) -> 1D Bjellqvist pI ~ 7.04 right inside 7.40 ± 0.50 (in_precipitation_zone = true).
     let fasta = ">sub_1d_crash\nMDKDKDKDKHHHAAGGSSAAGGSSAAGGSSAA\n>sub_acidic\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n";
-    let parsed = parse_audit_chains_tolerant(fasta);
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let rep = svc
         .audit_construct(&ConstructAuditQuery::new(fasta))
@@ -958,9 +958,9 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
     let mut multi_diags = build_test_multimer_cytosolic_diags(&rep.chains[0]);
     multi_diags.extend(build_test_multimer_cytosolic_diags(&rep.chains[1]));
     let mut multi_post_diags = Vec::new();
-    crate::AuditSvc::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
-        &parsed.chains,
+    crate::diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics(
         &rep.chains,
+        crate::chain_eval::ComplexStoichiometryKind::Heteromer,
         &mut multi_diags,
         &mut multi_post_diags,
     );

@@ -4,12 +4,12 @@ use super::biology::ChainBiologyClass;
 use super::frames::{ExpressedPolypeptide, MatureCargoView};
 use super::motifs::StructuredLiabilityMotif;
 use super::outcomes::{
-    CladeEvalOutcome, LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome, SurfaceCysEval,
-    materialize_construct_rescue_dto,
+    CladeEvalOutcome, DomainCompleteness, LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome,
+    SurfaceCysEval, materialize_construct_rescue_dto,
 };
 use super::{
     ChainAuditExecutionMode, ChainEvolutionaryAnd3dExtras, ChainViabilityBuildParts,
-    PrecomputedChainSpine,
+    ComplexStoichiometryKind, PrecomputedChainSpine,
 };
 use crate::diagnostics::{
     ChainDiagnosticsInput, ChainTwoSliceDiagnostics, OrthologComplexContext,
@@ -213,7 +213,7 @@ struct ChainEvoFinalizeMeta<'a> {
     execution_mode: ChainAuditExecutionMode,
     cleavage_opts: CleavageEvalOptions,
     cofactor_pocket_mask: &'a [bool],
-    is_multimer: bool,
+    stoichiometry: ComplexStoichiometryKind,
     ortholog_ctx: OrthologComplexContext,
     crop_abstention_reason: Option<&'a str>,
     centroid_residues: Option<&'a [Residue]>,
@@ -222,6 +222,7 @@ struct ChainEvoFinalizeMeta<'a> {
     clade_outcome: &'a CladeEvalOutcome,
     pross_outcome: &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    domain_completeness: DomainCompleteness,
     linker_eval: &'a LinkerEvalOutcome,
     raw_non_titratable_cys_masked: u16,
     cropped_non_titratable_cys_masked: u16,
@@ -868,7 +869,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         execution_mode: input.execution_mode,
         cleavage_opts: parts.cleavage_opts,
         cofactor_pocket_mask,
-        is_multimer: input.stoichiometry.is_multimer(),
+        stoichiometry: input.stoichiometry,
         ortholog_ctx: parts.ortholog_ctx,
         crop_abstention_reason: parts.crop_abstention_reason.as_deref(),
         centroid_residues: parts.centroid_residues,
@@ -877,6 +878,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         clade_outcome: &evo_3d.clade_outcome,
         pross_outcome: &evo_3d.pross_outcome,
         serp_outcome: &evo_3d.serp_outcome,
+        domain_completeness: evo_3d.domain_completeness,
         linker_eval: &parts.linker_eval,
         raw_non_titratable_cys_masked: evo_3d.raw_non_titratable_cys_masked,
         cropped_non_titratable_cys_masked: evo_3d.cropped_non_titratable_cys_masked,
@@ -1332,7 +1334,7 @@ fn build_mature_raw_chain_diagnostics(
         vault_name: query.vault_name,
         execution_mode: evo_meta.execution_mode,
         intent: query.intent,
-        is_multimer: evo_meta.is_multimer,
+        stoichiometry: evo_meta.stoichiometry,
         ortholog_ctx: evo_meta.ortholog_ctx,
         biology: evo_meta.biology,
         liability_motifs: evo_meta.liability_motifs,
@@ -1345,6 +1347,7 @@ fn build_mature_raw_chain_diagnostics(
         pross_outcome: evo_meta.pross_outcome,
         serp_outcome: evo_meta.serp_outcome,
         surface_cys_eval: &surface_cys_eval,
+        domain_completeness: evo_meta.domain_completeness,
         linker_eval: evo_meta.linker_eval,
         crop_abstention_reason: evo_meta.crop_abstention_reason,
         is_cropped_slice: false,
@@ -1485,7 +1488,7 @@ fn build_cropped_core_chain_diagnostics(
         vault_name: query.vault_name,
         execution_mode: evo_meta.execution_mode,
         intent: query.intent,
-        is_multimer: evo_meta.is_multimer,
+        stoichiometry: evo_meta.stoichiometry,
         ortholog_ctx: evo_meta.ortholog_ctx,
         biology: cropped_biology,
         liability_motifs: &cropped_motifs,
@@ -1498,6 +1501,7 @@ fn build_cropped_core_chain_diagnostics(
         pross_outcome: evo_meta.pross_outcome,
         serp_outcome: evo_meta.serp_outcome,
         surface_cys_eval: &cropped_surface_cys_eval,
+        domain_completeness: evo_meta.domain_completeness,
         linker_eval: &cropped_linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: true,

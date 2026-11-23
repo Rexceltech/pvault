@@ -346,6 +346,7 @@ impl AtomConstructProjection {
                 protected_interface_residues_count: s_construct.protected_interface_residues_count,
                 template_accession: None,
                 template_source: None,
+                template_coverage_pct: None,
                 projected_domains: Vec::new(),
             };
         }
@@ -454,6 +455,7 @@ impl AtomConstructProjection {
             protected_interface_residues_count: s.protected_interface_residues_count,
             template_accession: None,
             template_source: None,
+            template_coverage_pct: None,
             projected_domains: Vec::new(),
         }
     }

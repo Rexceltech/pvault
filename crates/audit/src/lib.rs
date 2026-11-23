@@ -1878,9 +1878,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .collect::<Vec<_>>()
         });
         let valid_dtos: &[ChainViabilityDto] = valid_dtos_owned.as_deref().unwrap_or(ctx.chains);
-        Self::evaluate_complex_colysis_ph_diagnostics(
-            ctx.audit.parsed_chains,
+        diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics(
             valid_dtos,
+            ctx.valid_subset.stoichiometry,
             out.diagnostics,
             out.post_crop_diagnostics,
         );

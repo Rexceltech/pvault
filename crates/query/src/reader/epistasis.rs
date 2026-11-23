@@ -206,6 +206,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
                 cluster_id,
                 evaluated_seqs: matched_seq_count,
                 active_columns: 0,
+                coordinate_frame: pvault_core::epistasis::EpistasisCoordinateFrame::Centroid,
                 top_couplings: Vec::new(),
             });
         }
@@ -257,6 +258,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             cluster_id,
             evaluated_seqs: rows as u32,
             active_columns: m as u16,
+            coordinate_frame: pvault_core::epistasis::EpistasisCoordinateFrame::Centroid,
             top_couplings: couplings,
         })
     }
@@ -736,6 +738,7 @@ pub(super) fn compute_epistasis_report_from_bitmasks(
             cluster_id,
             evaluated_seqs: sampled_rows as u32,
             active_columns: 0,
+            coordinate_frame: pvault_core::epistasis::EpistasisCoordinateFrame::Centroid,
             top_couplings: Vec::new(),
         };
     }
@@ -747,6 +750,7 @@ pub(super) fn compute_epistasis_report_from_bitmasks(
             cluster_id,
             evaluated_seqs: sampled_rows as u32,
             active_columns: m as u16,
+            coordinate_frame: pvault_core::epistasis::EpistasisCoordinateFrame::Centroid,
             top_couplings: Vec::new(),
         };
     }
@@ -757,6 +761,7 @@ pub(super) fn compute_epistasis_report_from_bitmasks(
         cluster_id,
         evaluated_seqs: sampled_rows as u32,
         active_columns: m as u16,
+        coordinate_frame: pvault_core::epistasis::EpistasisCoordinateFrame::Centroid,
         top_couplings,
     }
 }
@@ -1414,6 +1419,7 @@ mod tests {
             cluster_id: cid,
             evaluated_seqs: u32::try_from(rows)?,
             active_columns: u16::try_from(m)?,
+            coordinate_frame: pvault_core::epistasis::EpistasisCoordinateFrame::Centroid,
             top_couplings: couplings,
         })
     }
