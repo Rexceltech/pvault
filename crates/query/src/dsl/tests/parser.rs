@@ -2733,7 +2733,9 @@ fn assert_like_roundtrip_case(
     let parsed =
         FilterExpr::parse(raw_q).unwrap_or_else(|e| panic!("failed to parse `{raw_q}`: {e}"));
     let actual_pred = match &parsed {
-        FilterExpr::Pred(FieldPredicate::Description(p) | FieldPredicate::Gene(p)) => p,
+        FilterExpr::Pred(
+            FieldPredicate::Description(p) | FieldPredicate::Gene(p) | FieldPredicate::Ec(p),
+        ) => p,
         other => panic!("unexpected AST for `{raw_q}`: {other:?}"),
     };
     assert_eq!(actual_pred, expected_pred, "AST mismatch for `{raw_q}`");
@@ -2841,5 +2843,35 @@ fn test_wave3_like_backslash_escapes_and_abs_exact_lattice() {
         (0.0_f64, 1e-46_f64),
     ] {
         assert_abs_duality_for_pair(crate::dsl::ast::CanonicalFilterField::Gravy, c64, d64);
+    }
+}
+
+#[test]
+fn test_wave3_ec_like_escaped_star_roundtrip() {
+    use crate::dsl::ast::{PredicatePolarity as Pol, StringMatchPredicate as Smp};
+
+    let exact = |s: &str, p: Pol| Smp::Exact {
+        pattern: s.to_owned(),
+        polarity: p,
+    };
+    for (raw_q, expected_pred, expected_fmt) in [
+        ("ec LIKE '\\*'", exact("*", Pol::Positive), "ec LIKE '\\*'"),
+        (
+            "ec NOT LIKE '\\*'",
+            exact("*", Pol::Negated),
+            "ec NOT LIKE '\\*'",
+        ),
+        (
+            "ec LIKE 'foo\\*bar'",
+            exact("foo*bar", Pol::Positive),
+            "ec LIKE 'foo\\*bar'",
+        ),
+        (
+            "ec = '2.4.*'",
+            exact("2.4.*", Pol::Positive),
+            "ec = '2.4.*'",
+        ),
+    ] {
+        assert_like_roundtrip_case(raw_q, &expected_pred, expected_fmt);
     }
 }

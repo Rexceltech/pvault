@@ -1561,8 +1561,10 @@ fn format_dsl_like_literal(raw: &str) -> String {
 fn format_string_pred(field: &str, sp: &StringMatchPredicate) -> String {
     match sp {
         StringMatchPredicate::Exact { pattern, polarity } => {
-            let needs_like_escape =
-                pattern.contains('%') || (field != "ec" && pattern.contains('*'));
+            let needs_like_escape = pattern.contains('%')
+                || (pattern.contains('*')
+                    && !(field == "ec"
+                        && crate::dsl::ast::fields::is_valid_trailing_ec_wildcard_str(pattern)));
             if needs_like_escape {
                 let op = if matches!(polarity, PredicatePolarity::Negated) {
                     "NOT LIKE"
