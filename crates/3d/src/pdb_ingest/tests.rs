@@ -2207,4 +2207,106 @@ ATOM C GLY A 7 5.490 2.710 0.0
     let col = parse_mmcif_bytes(cif_collinear, Some("1col.cif")).expect("parse 1col");
     assert_eq!(col[0].models[0].span_start_1based, 29);
     assert!(col[0].models[0].has_explicit_db_align);
+    assert_eq!(col[0].secondary_entry_code.as_deref(), Some("P07550"));
+}
+
+#[test]
+fn test_struct_ref_seq_before_struct_ref_table_order_invariance() {
+    // Table-order invariance (`INV-S1B-7`): `_struct_ref_seq` BEFORE `_struct_ref` with
+    // leading non-UniProt cloning-tag row (`2 A 1 5 1 5 1COL`) must match `_struct_ref`-first
+    // bit-for-bit without latching `ce.ref_id = "2"` or dropping `P07550` / `ADRB2_HUMAN`.
+    let cif_ref_first = b"\
+data_1COL
+_entry.id 1COL
+loop_
+_struct_ref.id
+_struct_ref.entity_id
+_struct_ref.db_name
+_struct_ref.db_code
+_struct_ref.pdbx_db_accession
+1 1 UNP ADRB2_HUMAN P07550
+2 1 PDB 1COL 1COL
+#
+loop_
+_struct_ref_seq.ref_id
+_struct_ref_seq.pdbx_strand_id
+_struct_ref_seq.seq_align_beg
+_struct_ref_seq.seq_align_end
+_struct_ref_seq.seq_db_align_begin
+_struct_ref_seq.seq_db_align_end
+_struct_ref_seq.pdbx_db_accession
+2 A 1 5 1 5 1COL
+1 A 56 105 79 128 P07550
+1 A 6 55 29 78 P07550
+#
+loop_
+_atom_site.group_PDB
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+ATOM N ALA A 6 0.0 0.0 0.0
+ATOM CA ALA A 6 1.458 0.0 0.0
+ATOM C ALA A 6 2.009 1.420 0.0
+ATOM N GLY A 7 3.330 1.540 0.0
+ATOM CA GLY A 7 3.980 2.840 0.0
+ATOM C GLY A 7 5.490 2.710 0.0
+";
+    let cif_ref_seq_first = b"\
+data_1COL
+_entry.id 1COL
+loop_
+_struct_ref_seq.ref_id
+_struct_ref_seq.pdbx_strand_id
+_struct_ref_seq.seq_align_beg
+_struct_ref_seq.seq_align_end
+_struct_ref_seq.seq_db_align_begin
+_struct_ref_seq.seq_db_align_end
+_struct_ref_seq.pdbx_db_accession
+2 A 1 5 1 5 1COL
+1 A 56 105 79 128 P07550
+1 A 6 55 29 78 P07550
+#
+loop_
+_struct_ref.id
+_struct_ref.entity_id
+_struct_ref.db_name
+_struct_ref.db_code
+_struct_ref.pdbx_db_accession
+1 1 UNP ADRB2_HUMAN P07550
+2 1 PDB 1COL 1COL
+#
+loop_
+_atom_site.group_PDB
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+ATOM N ALA A 6 0.0 0.0 0.0
+ATOM CA ALA A 6 1.458 0.0 0.0
+ATOM C ALA A 6 2.009 1.420 0.0
+ATOM N GLY A 7 3.330 1.540 0.0
+ATOM CA GLY A 7 3.980 2.840 0.0
+ATOM C GLY A 7 5.490 2.710 0.0
+";
+    let col = parse_mmcif_bytes(cif_ref_first, Some("1col.cif")).expect("parse ref first");
+    let col_rev =
+        parse_mmcif_bytes(cif_ref_seq_first, Some("1col.cif")).expect("parse ref_seq first");
+    assert_eq!(col_rev[0].models[0].span_start_1based, 29);
+    assert!(col_rev[0].models[0].has_explicit_db_align);
+    assert_eq!(col_rev[0].secondary_entry_code.as_deref(), Some("P07550"));
+    assert_eq!(
+        col_rev[0].secondary_entry_code, col[0].secondary_entry_code,
+        "_struct_ref_seq before _struct_ref must preserve UniProt accession P07550"
+    );
+    assert_eq!(
+        col_rev[0].description, col[0].description,
+        "_struct_ref_seq before _struct_ref must match description bit-for-bit"
+    );
 }

@@ -14,9 +14,8 @@ use super::chain_builder::{
     ChainModelBuilder, group_builders_into_chains, resolve_or_create_builder_idx,
 };
 use super::entity_meta::{
-    ChainRefAlignment, ExtractedStructureMeta, MaQaMetricDef, MaQaMetricGlobalRow,
-    RawStructRefSeqSegment, count_mmcif_entity_poly_residues, is_plddt_metric_label,
-    is_uniprot_db_name,
+    ExtractedStructureMeta, MaQaMetricDef, MaQaMetricGlobalRow, RawStructRefSeqSegment,
+    count_mmcif_entity_poly_residues, is_plddt_metric_label, is_uniprot_db_name,
 };
 use crate::pdb_residues::{parse_three_letter_residue_bytes, trim_ascii_fast};
 use pvault_core::types::{
@@ -1266,19 +1265,7 @@ impl MmcifStructRefSeqTable {
             .and_then(|v| v.parse::<i32>().ok());
         let auth_seq_align_end = MmcifStandardMetaTable::cell(self.auth_seq_align_end, row)
             .and_then(|v| v.parse::<i32>().ok());
-        let ref_is_unp = ref_id.is_empty()
-            || meta
-                .struct_refs
-                .iter()
-                .find(|r| r.ref_id == ref_id)
-                .is_none_or(|r| r.is_uniprot);
         let ce = meta.upsert_chain_mut(strand);
-        if ref_is_unp && ce.ref_id.is_empty() && !ref_id.is_empty() {
-            ref_id.clone_into(&mut ce.ref_id);
-        }
-        if ref_is_unp && ce.db_accession.is_empty() && !db_acc.is_empty() {
-            db_acc.clone_into(&mut ce.db_accession);
-        }
         ce.raw_ref_segments.push(RawStructRefSeqSegment {
             ref_id: ref_id.to_owned(),
             db_accession: db_acc.to_owned(),
@@ -1289,13 +1276,6 @@ impl MmcifStructRefSeqTable {
             db_align_beg,
             db_align_end,
         });
-        if ref_is_unp && meta.ref_align.uniprot_db_start.is_none() {
-            meta.ref_align.merge_earliest(ChainRefAlignment {
-                label_poly_pos: seq_align_beg,
-                auth_res_seq: auth_seq_align_beg,
-                uniprot_db_start: db_align_beg,
-            });
-        }
     }
 }
 
