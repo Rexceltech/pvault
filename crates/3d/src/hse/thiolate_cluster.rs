@@ -4,7 +4,7 @@
 //! Runs strictly AFTER Steps 1a–3b when `ApoMetalTrilaterationMode::Enabled` and classifies
 //! cysteines inside hyper-dense polynuclear `C-x(0,2)-C` thiolate cages (`>= 6` Cys across `>= 4`
 //! `C-x(0,2)-C` knuckles within `<= 45 aa` at `>= 25%` local Cys density, corroborated as a
-//! compact 3D cluster via `<= 8.50 Å` $C_\beta$ single-linkage) as `MetalCoordinated`, strictly
+//! compact 3D cluster via `<= 10.50 Å` $C_\beta$ single-linkage) as `MetalCoordinated`, strictly
 //! enforcing:
 //! - zero disulfide overlap (both `SG`-verified and $C_\beta$-fallback, within `8.00 Å` $C_\beta$),
 //! - MSA metal-ligand conservation gating when `Neff >= 20`, and
@@ -86,7 +86,7 @@ fn commit_thiolate_cluster_atoms(
     }
 }
 
-/// Promotes every connected 3D single-linkage component (`<= 8.50 Å` $C_\beta$) of size `>= 6`
+/// Promotes every connected 3D single-linkage component (`<= 10.50 Å` $C_\beta$) of size `>= 6`
 /// inside `cage_cys` that has zero disulfide proximity.
 fn promote_compact_3d_cage_components(
     atoms: &[BackboneResidueAtoms],
@@ -135,7 +135,7 @@ fn promote_compact_3d_cage_components(
 
 /// Step 3c: 3D-corroborated polynuclear metallothionein thiolate-cage classifier (`>= 6` Cys
 /// across `>= 4` `C-x(0,2)-C` knuckles within `<= 45 aa` at `>= 25%` local Cys density, forming a
-/// compact `<= 8.50 Å` $C_\beta$ 3D cluster; Blindauer & Leszczyszyn 2010).
+/// compact `<= 10.50 Å` $C_\beta$ 3D cluster; Blindauer & Leszczyszyn 2010).
 pub(super) fn run_dense_metallothionein_thiolate_cage_step(
     input: &HseSapInput<'_>,
     seq: &[Residue],

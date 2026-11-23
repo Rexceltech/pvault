@@ -41,8 +41,12 @@ fn count_knuckle_pairs(cys_positions: &[usize]) -> usize {
 }
 
 /// Detects hyper-dense polynuclear metallothionein-like `C-x(0,2)-C` thiolate cages
-/// (`>= 6` Cys across `>= 3` `C-x(0,2)-C` knuckles within a `<= 45 aa` window at `>= 20%` local Cys
+/// (`>= 6` Cys across `>= 4` `C-x(0,2)-C` knuckles within a `<= 45 aa` window at `>= 25%` local Cys
 /// density; Blindauer & Leszczyszyn 2010), merging overlapping qualifying cages cleanly.
+///
+/// Every candidate cage is strictly knuckle-bounded on both ends (`C-x(0,2)-C`) and scans downward
+/// from the maximal `< 45 aa` reach so adding an unrelated downstream cysteine in a neighboring
+/// domain can neither dilute/erase a valid cage nor contaminate `[start_0based, end_0based_excl)`.
 ///
 /// Downstream 3D callers (`pvault-3d::hse::thiolate_cluster` Step 3c) MUST veto any returned
 /// window that contains or lies within `8.0 Å` $C_\beta$ of an oxidized `DisulfideBridged`
@@ -58,29 +62,46 @@ pub fn detect_dense_cys_thiolate_cages(residues: &[Residue]) -> Vec<DenseCysThio
         return Vec::new();
     }
     let mut raw: Vec<(usize, usize)> = Vec::new();
-    let mut hi_idx = 0usize;
+    let mut max_hi = 0usize;
     for lo_idx in 0..all_cys.len() {
         let start = all_cys[lo_idx];
-        while hi_idx + 1 < all_cys.len() && all_cys[hi_idx + 1] - start < DENSE_CAGE_MAX_WINDOW_AA {
-            hi_idx += 1;
-        }
-        let slice = &all_cys[lo_idx..=hi_idx];
-        let cys_count = slice.len();
-        if cys_count < DENSE_CAGE_MIN_CYS {
+        // Require the cage window to start on a `C-x(0,2)-C` knuckle so isolated upstream thiols
+        // are never pulled into a metallothionein cage.
+        if lo_idx + 1 >= all_cys.len() || all_cys[lo_idx + 1] - start > THIOLATE_KNUCKLE_MAX_DELTA {
             continue;
         }
-        let end_excl = all_cys[hi_idx] + 1;
-        let span_len = end_excl - start;
-        let knuckles = count_knuckle_pairs(slice);
-        if knuckles >= DENSE_CAGE_MIN_KNUCKLES
-            && cys_count.saturating_mul(DENSE_CAGE_DENSITY_DENOM) >= span_len
-        {
-            if let Some(last) = raw.last_mut()
-                && start <= last.1
+        if max_hi < lo_idx {
+            max_hi = lo_idx;
+        }
+        while max_hi + 1 < all_cys.len() && all_cys[max_hi + 1] - start < DENSE_CAGE_MAX_WINDOW_AA {
+            max_hi += 1;
+        }
+        let min_hi = lo_idx + DENSE_CAGE_MIN_CYS - 1;
+        if max_hi < min_hi {
+            continue;
+        }
+        // Scan downward from `max_hi` to the largest knuckle-bounded `hi >= min_hi` meeting the
+        // knuckle and density thresholds, guaranteeing strict monotonicity and cross-domain isolation.
+        for hi in (min_hi..=max_hi).rev() {
+            if all_cys[hi] - all_cys[hi - 1] > THIOLATE_KNUCKLE_MAX_DELTA {
+                continue;
+            }
+            let slice = &all_cys[lo_idx..=hi];
+            let cys_count = slice.len();
+            let end_excl = all_cys[hi] + 1;
+            let span_len = end_excl - start;
+            let knuckles = count_knuckle_pairs(slice);
+            if knuckles >= DENSE_CAGE_MIN_KNUCKLES
+                && cys_count.saturating_mul(DENSE_CAGE_DENSITY_DENOM) >= span_len
             {
-                last.1 = last.1.max(end_excl);
-            } else {
-                raw.push((start, end_excl));
+                if let Some(last) = raw.last_mut()
+                    && start <= last.1
+                {
+                    last.1 = last.1.max(end_excl);
+                } else {
+                    raw.push((start, end_excl));
+                }
+                break;
             }
         }
     }
@@ -123,6 +144,34 @@ mod tests {
         assert_eq!(
             covered_cys, 20,
             "All 20 MT2A metal-thiolate cysteines must be covered across beta/alpha cages"
+        );
+
+        // Monotonicity & cross-domain isolation: appending an isolated downstream Cys 20 aa after
+        // the canonical 9-Cys MT2A beta-domain must neither erase the [4..29) cage nor pull the
+        // isolated Cys into the cage window.
+        let mt2a_beta_solo = parse("MDPNCSCAAGDSCTCAGSCKCKECKCTSCK");
+        let solo_cages = detect_dense_cys_thiolate_cages(&mt2a_beta_solo);
+        assert_eq!(solo_cages.len(), 1);
+        assert_eq!(solo_cages[0].start_0based, 4);
+        assert_eq!(solo_cages[0].end_0based_excl, 29);
+        assert_eq!(solo_cages[0].cys_count, 9);
+
+        let mt2a_beta_fused = parse("MDPNCSCAAGDSCTCAGSCKCKECKCTSCKAAAAAAAAAAAAAAAAAACAAA");
+        let fused_cages = detect_dense_cys_thiolate_cages(&mt2a_beta_fused);
+        assert_eq!(
+            fused_cages, solo_cages,
+            "Isolated downstream Cys 20 aa away must neither erase nor contaminate MT2A beta cage"
+        );
+
+        // Dense 11-Cys MT2A alpha-domain fused to an isolated downstream Cys 16 aa away must also
+        // exclude the downstream Cys from the returned cage span.
+        let mt2a_alpha_fused = parse("KSCCSCCPVGCAKCAQGCICKGASDKCSCCAAAAAAAAAAAAAAAAACAA");
+        let alpha_cages = detect_dense_cys_thiolate_cages(&mt2a_alpha_fused);
+        assert_eq!(alpha_cages.len(), 1);
+        assert_eq!(alpha_cages[0].cys_count, 11);
+        assert!(
+            alpha_cages[0].end_0based_excl <= 32,
+            "Isolated downstream Cys must not contaminate MT2A alpha cage: {alpha_cages:?}"
         );
 
         // Isolated free thiols (2 Cys separated by 40 aa): must return empty.
