@@ -139,23 +139,18 @@ fn test_1024_row_bitmask_512_site_ranked_cap_and_3d_vs_apc_gating() {
     let fit_far = table_far.evaluate_construct_residues(&double_mut);
     assert_eq!(fit_far.delta_e_epistatic.abs(), 0.0);
 
-    // 2. When col 0 and col 10 are 6.0 A apart (<= 12 A), Contact3dGated evaluates positive coupling
+    // 2. Under INV-S3A-1 (retired additive pairwise PMI), Contact3dGated records 3D contacts cleanly
+    // while construct fitness ΔE keeps delta_e_epistatic == 0.0 and delta_e_total == delta_e_indep.
     coords[10] = Some([6.0, 0.0, 0.0]);
     let contacts_near = HoistedColumn3dContacts::from_ca_coords(&coords, 12.0);
-    let table_near = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
-        centroid_residues: centroid.clone(),
-        sampled_rows: 1024,
-        effective_neff: 1024.0,
-        col_residue_masks: masks.clone(),
-        dms_delta_e: dms.clone(),
-        ultraconserved_flags: uc.clone(),
-        dominant_residues: dom.clone(),
-        epistasis_report: report.clone(),
-        apc_init: ApcMiInitMode::DeferUntilGatingResolved,
-    })
-    .with_contacts_3d(Some(contacts_near));
+    let table_near = table_far.with_contacts_3d(Some(contacts_near));
+    assert!(table_near.are_columns_coupled_3d(0, 10));
     let fit_near = table_near.evaluate_construct_residues(&double_mut);
-    assert!(fit_near.delta_e_epistatic > 0.1);
+    assert_eq!(fit_near.delta_e_epistatic.to_bits(), 0.0f32.to_bits());
+    assert_eq!(
+        fit_near.delta_e_total.to_bits(),
+        fit_near.delta_e_indep.to_bits()
+    );
 
     // 3. 1D ApcBackgroundCorrected fallback when no 3D contacts are provided
     let table_apc = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
@@ -652,24 +647,19 @@ fn test_pvep_v2_apc_csr_roundtrip_depth_gate_and_fail_closed_validation() {
         table_deep.gating_mode,
         EpistasisGatingMode::ApcBackgroundCorrected
     );
+    let (a, c) = (Residue::A, Residue::C);
     assert!(table_deep.apc_coupled_pairs().is_some());
-    assert!(table_deep.are_columns_coupled_3d(0, 6));
-    assert!(!table_deep.are_columns_coupled_3d(0, 5));
-    assert!(
-        table_deep
-            .pairwise_site_epistasis(0, Residue::A, Residue::C, 6, Residue::A, Residue::C)
-            .abs()
-            > 0.01
-    );
+    assert!(table_deep.are_columns_coupled_3d(0, 6) && !table_deep.are_columns_coupled_3d(0, 5));
+    assert!(table_deep.double_mutant_cycle_synergy(0, a, c, 6, a, c) > 0.01);
     let wire = table_deep.encode_wire_bytes();
     assert_eq!(wire[4], WIRE_VERSION_EPISTASIS);
     let decoded = HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("valid PVEP v2");
     assert_eq!(decoded, table_deep);
 
-    // 2. Depth gate: effective_neff < 64.0 forces pairwise_site_epistasis == 0.0 identically
+    // 2. Depth gate: effective_neff < 64.0 forces double_mutant_cycle_synergy == 0.0 identically
     let table_shallow = table_deep.clone().with_effective_neff(63.9);
     assert_eq!(
-        table_shallow.pairwise_site_epistasis(0, Residue::A, Residue::C, 6, Residue::A, Residue::C),
+        table_shallow.double_mutant_cycle_synergy(0, a, c, 6, a, c),
         0.0
     );
 
@@ -1296,17 +1286,13 @@ fn test_wave3a_mutant_background_zero_marginal_support_and_mi_apc_gate() {
     dms[7][Residue::A.as_usize()] = -3.0;
     let table = build_contact_gated_table_from_rows(&centroid, &rows, &[(2, 7)], Some(dms));
 
-    // Unseen mutant background S3A (`c_wt_a('A' at col 2) == 0`): MUST return 0.0, NEVER +0.625 or -0.625!
-    assert_eq!(
-        table.pairwise_site_epistasis(2, Residue::A, Residue::S, 7, Residue::C, Residue::A),
-        0.0
-    );
+    // Unseen mutant background S3A (`c_wt_a('A' at col 2) == 0`): MUST return 0.0!
     assert_eq!(
         table.double_mutant_cycle_synergy(2, Residue::A, Residue::S, 7, Residue::C, Residue::A),
         0.0
     );
     assert_eq!(
-        table.pairwise_site_epistasis(7, Residue::C, Residue::A, 2, Residue::S, Residue::A),
+        table.double_mutant_cycle_synergy(7, Residue::C, Residue::A, 2, Residue::S, Residue::A),
         0.0
     );
 
@@ -1359,23 +1345,19 @@ fn test_wave3a_epistasis_counterexample_depleted_incompatible_double() {
     }
     let table_ce = build_contact_gated_table_from_rows(&centroid, &rows_ce, &[(1, 6)], None);
     let clash_cd =
-        table_ce.pairwise_site_epistasis(1, Residue::A, Residue::C, 6, Residue::A, Residue::D);
+        table_ce.double_mutant_cycle_synergy(1, Residue::A, Residue::C, 6, Residue::A, Residue::D);
     let coevolved_ce =
-        table_ce.pairwise_site_epistasis(1, Residue::A, Residue::C, 6, Residue::A, Residue::E);
-    assert!(clash_cd < -0.1, "got {clash_cd}");
+        table_ce.double_mutant_cycle_synergy(1, Residue::A, Residue::C, 6, Residue::A, Residue::E);
+    assert_eq!(clash_cd, 0.0);
     assert!(coevolved_ce > 0.1, "got {coevolved_ce}");
-    let clash_dc =
-        table_ce.pairwise_site_epistasis(6, Residue::A, Residue::D, 1, Residue::A, Residue::C);
-    assert!((clash_cd - clash_dc).abs() < 1e-6);
+    let coevolved_ec =
+        table_ce.double_mutant_cycle_synergy(6, Residue::A, Residue::E, 1, Residue::A, Residue::C);
+    assert!((coevolved_ce - coevolved_ec).abs() < 1e-6);
 
     let mut rows_noisy = rows_ce;
     rows_noisy[99][1] = Residue::C;
     rows_noisy[99][6] = Residue::D;
     let table_noisy = build_contact_gated_table_from_rows(&centroid, &rows_noisy, &[(1, 6)], None);
-    assert!(
-        table_noisy.pairwise_site_epistasis(1, Residue::A, Residue::C, 6, Residue::A, Residue::D)
-            <= 0.0
-    );
     assert_eq!(
         table_noisy.double_mutant_cycle_synergy(
             1,
@@ -1401,34 +1383,6 @@ fn test_wave3a_epistasis_counterexample_depleted_incompatible_double() {
 #[test]
 fn test_wave3a_epistasis_directionality_and_c0_continuity() {
     let centroid = parse_test_aa("MAACDEFGHIKLMNPQRSTV");
-    let mut rows_asym = Vec::with_capacity(100);
-    for r in 0..100 {
-        let mut row = centroid.clone();
-        if r < 25 {
-            row[1] = Residue::A;
-            row[6] = Residue::A;
-        } else if r < 40 {
-            row[1] = Residue::A;
-            row[6] = Residue::D;
-        } else if r < 55 {
-            row[1] = Residue::C;
-            row[6] = Residue::A;
-        } else {
-            row[1] = Residue::E;
-            row[6] = Residue::E;
-        }
-        rows_asym.push(row);
-    }
-    let table_asym = build_contact_gated_table_from_rows(&centroid, &rows_asym, &[(1, 6)], None);
-    assert!(
-        table_asym.pairwise_site_epistasis(1, Residue::A, Residue::C, 6, Residue::A, Residue::D)
-            < -0.1
-    );
-    assert!(
-        table_asym.pairwise_site_epistasis(1, Residue::C, Residue::A, 6, Residue::D, Residue::A)
-            > 0.1
-    );
-
     let build_cont_table = |c_ab: usize| -> HoistedClusterEpistasisTable {
         let mut rows = Vec::with_capacity(100);
         for r in 0..100 {
@@ -1440,9 +1394,9 @@ fn test_wave3a_epistasis_directionality_and_c0_continuity() {
             } else if r < 50 + (50 - c_ab) {
                 (Residue::C, Residue::K)
             } else if r < 80 {
-                (Residue::C, Residue::E)
+                (Residue::C, Residue::D)
             } else {
-                (Residue::E, Residue::D)
+                (Residue::E, Residue::E)
             };
             row[1] = a;
             row[6] = b;
@@ -1450,7 +1404,7 @@ fn test_wave3a_epistasis_directionality_and_c0_continuity() {
         }
         build_contact_gated_table_from_rows(&centroid, &rows, &[(1, 6)], None)
     };
-    let s24 = build_cont_table(24).pairwise_site_epistasis(
+    let s24 = build_cont_table(24).double_mutant_cycle_synergy(
         1,
         Residue::C,
         Residue::A,
@@ -1458,7 +1412,7 @@ fn test_wave3a_epistasis_directionality_and_c0_continuity() {
         Residue::D,
         Residue::K,
     );
-    let s25 = build_cont_table(25).pairwise_site_epistasis(
+    let s25 = build_cont_table(25).double_mutant_cycle_synergy(
         1,
         Residue::C,
         Residue::A,
@@ -1466,7 +1420,7 @@ fn test_wave3a_epistasis_directionality_and_c0_continuity() {
         Residue::D,
         Residue::K,
     );
-    let s45 = build_cont_table(45).pairwise_site_epistasis(
+    let s45 = build_cont_table(45).double_mutant_cycle_synergy(
         1,
         Residue::C,
         Residue::A,
@@ -1546,7 +1500,7 @@ fn test_wave3a_format_top_defect_construct_coords_and_cassette_offset() {
         preproj[20 + i] = Some(aa);
     }
     let scan = table.collect_mutated_sites_with_insertions(&preproj, &[]);
-    let defect = format_top_defect(&scan.sites, scan.worst_single, None, None);
+    let defect = format_top_defect(&scan.sites, scan.worst_single, None);
     assert!(defect.starts_with("S48A "));
 }
 
@@ -1940,4 +1894,215 @@ fn wave3_epistasis_coordinate_frame_serde_and_legacy_default() {
     let decoded: ColumnEpistasisReport =
         serde_json::from_value(encoded).expect("decode construct report");
     assert_eq!(decoded, construct_report);
+}
+
+#[test]
+fn test_s3a_retired_additive_pmi_zero_epistatic_delta_e_on_unobserved_lethal_mutants() {
+    let centroid = parse_test_aa("MAACDEFGHIKLMNPQRSTV");
+    let mut rows = Vec::with_capacity(120);
+    for r in 0..120 {
+        let mut row = centroid.clone();
+        if r < 60 {
+            row[1] = Residue::V;
+            row[6] = Residue::L;
+        }
+        rows.push(row);
+    }
+    let mut dms = vec![[-2.0f32; 20]; centroid.len()];
+    for (c, &aa) in centroid.iter().enumerate() {
+        dms[c][aa.as_usize()] = 0.0;
+    }
+    dms[1][Residue::W.as_usize()] = -7.5;
+    dms[6][Residue::P.as_usize()] = -8.0;
+    let table = build_contact_gated_table_from_rows(&centroid, &rows, &[(1, 6)], Some(dms));
+
+    let mut lethal_double = centroid.clone();
+    lethal_double[1] = Residue::W;
+    lethal_double[6] = Residue::P;
+    let fit = table.evaluate_construct_residues(&lethal_double);
+    assert_eq!(fit.delta_e_epistatic.to_bits(), 0.0f32.to_bits());
+    assert_eq!(fit.delta_e_total.to_bits(), fit.delta_e_indep.to_bits());
+    assert!((fit.delta_e_total - (-15.5)).abs() < 1e-5);
+
+    let wt_ctx = table.prepare_wt_epistasis_context(&centroid);
+    let wt_delta =
+        wt_ctx.evaluate_wt_delta_construct_mutations(&table, &[(1, Residue::W), (6, Residue::P)]);
+    assert_eq!(wt_delta.delta_e_epistatic.to_bits(), 0.0f32.to_bits());
+    assert_eq!(
+        wt_delta.delta_e_total.to_bits(),
+        wt_delta.delta_e_indep.to_bits()
+    );
+    assert!((wt_delta.delta_e_total - (-15.5)).abs() < 1e-5);
+
+    assert_eq!(
+        table.evaluate_single_mutation_epistasis(&lethal_double, 1, Residue::V),
+        0.0
+    );
+    assert!(
+        table
+            .evaluate_all_column_epistasis_for_construct(&lethal_double)
+            .iter()
+            .all(|row| row.iter().all(|&v| v == 0.0))
+    );
+
+    let dms_rep = table
+        .scan_windowed_dms(Some(&lethal_double), 1, 10, 16)
+        .expect("windowed dms");
+    assert!(dms_rep.top_single_mutants.iter().all(|m| {
+        m.epistatic_penalty == 0.0 && m.composite_score.to_bits() == m.delta_log_odds.to_bits()
+    }));
+}
+
+#[test]
+fn test_s3a_non_canonical_residues_abstain_without_tyrosine_aliasing() {
+    let centroid = parse_test_aa("MAACDEFGHIKLMNPQRSTV");
+    let rows = vec![centroid.clone(); 80];
+    let mut dms = vec![[-1.0f32; 20]; centroid.len()];
+    for (c, &aa) in centroid.iter().enumerate() {
+        dms[c][aa.as_usize()] = 0.0;
+        // Extreme Tyrosine (Y = 19) penalty to expose any `.min(19)` aliasing immediately.
+        dms[c][Residue::Y.as_usize()] = -9.5;
+    }
+    let table = build_contact_gated_table_from_rows(&centroid, &rows, &[], Some(dms));
+
+    for non_canon in [
+        Residue::U,
+        Residue::O,
+        Residue::X,
+        Residue::B,
+        Residue::Z,
+        Residue::J,
+    ] {
+        assert_eq!(canonical_aa_index(non_canon), None);
+
+        // 1. One-to-one substitution path
+        let mut seq_1to1 = centroid.clone();
+        seq_1to1[3] = non_canon;
+        let fit_1to1 = table.evaluate_construct_residues(&seq_1to1);
+        assert_eq!(
+            fit_1to1.delta_e_indep, 0.0,
+            "non-canonical {non_canon:?} must abstain with 0.0 delta (not Y=-9.5)"
+        );
+
+        // 2. Preprojected / gapped path
+        let mut preproj: Vec<Option<Residue>> = centroid.iter().copied().map(Some).collect();
+        preproj[3] = Some(non_canon);
+        let fit_preproj = table.evaluate_preprojected_construct(&preproj);
+        assert_eq!(fit_preproj.delta_e_indep, 0.0);
+
+        // 3. HoistedWtEpistasisContext path
+        let wt_ctx = table.prepare_wt_epistasis_context(&centroid);
+        let wt_delta = wt_ctx.evaluate_wt_delta_construct_mutations(&table, &[(3, non_canon)]);
+        assert_eq!(wt_delta.delta_e_indep, 0.0);
+        assert_eq!(wt_delta.delta_e_total, 0.0);
+
+        // 4. Windowed DMS with non-canonical ref residue must use 0.0 baseline (never -(-9.5) = +9.5)
+        let dms_rep = table
+            .scan_windowed_dms(Some(&seq_1to1), 4, 4, 20)
+            .expect("dms with non-canonical ref");
+        let to_wt = dms_rep
+            .top_single_mutants
+            .iter()
+            .find(|m| m.mut_aa == centroid[3].to_char())
+            .expect("wt candidate");
+        assert!(
+            to_wt.delta_log_odds.abs() < 1e-6,
+            "mutating {non_canon:?} -> WT must have 0.0 delta_log_odds, got {}",
+            to_wt.delta_log_odds
+        );
+    }
+}
+
+#[test]
+fn test_s3a_empirical_plan7_insertion_counts_and_pvep_slot21_roundtrip() {
+    let centroid = parse_test_aa("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG");
+    let n_cols = centroid.len();
+    let n_rows = 200u16;
+    let rows = vec![centroid.clone(); usize::from(n_rows)];
+
+    // Both col 10 (core) and col 25 (loop) have 100% match occupancy; only col 25 has MSA insertions!
+    let mut ins_counts = vec![ColumnInsertionCounts::default(); n_cols];
+    ins_counts[25] = ColumnInsertionCounts {
+        ins_open_rows: 100,
+        ins_total_residues: 300, // mean length 3 -> c_II = 200, c_IM = 100
+    };
+    let table = build_contact_gated_table_from_rows(&centroid, &rows, &[], None)
+        .with_contacts_3d(None)
+        .with_effective_neff(100.0)
+        .with_column_insertion_counts(ins_counts);
+
+    let profs = table.column_indel_profiles();
+    // Closed-form Plan-7 oracle at col 25 (s_eff = 0.5, eff_n_m = 100, eff_c_mi = 50):
+    let exp_a_mi_25 = (50.0f64 + 10.0 * 0.015) / 110.0;
+    let exp_open_25 = (exp_a_mi_25 / (1.0 - exp_a_mi_25)).log2().min(0.0);
+    let exp_a_ii_25 = (100.0f64 + 10.0 * 0.50) / 160.0;
+    let exp_ext_25 = exp_a_ii_25.log2();
+    let exp_close_25 = (1.0 - exp_a_ii_25).log2();
+    assert!((f64::from(profs[25].ins_open_bits) - exp_open_25).abs() < 1e-5);
+    assert!((f64::from(profs[25].ins_extend_bits) - exp_ext_25).abs() < 1e-5);
+    assert!((f64::from(profs[25].ins_close_bits) - exp_close_25).abs() < 1e-5);
+
+    // Core col 10 (0 empirical insertions) must penalize insertions far more strongly than loop col 25.
+    let make_ins = |after_col: usize, ins: &str| -> Vec<Residue> {
+        let mut s = centroid[..=after_col].to_vec();
+        s.extend_from_slice(&parse_test_aa(ins));
+        s.extend_from_slice(&centroid[(after_col + 1)..]);
+        s
+    };
+    let core_ins_1 = table.evaluate_construct_residues(&make_ins(10, "G"));
+    let loop_ins_1 = table.evaluate_construct_residues(&make_ins(25, "G"));
+    let loop_ins_3 = table.evaluate_construct_residues(&make_ins(25, "GGG"));
+    assert!(
+        loop_ins_1.delta_e_indep > core_ins_1.delta_e_indep + 5.0,
+        "insertion-tolerant loop ({}) must be >5 bits milder than 100%-occ core ({})",
+        loop_ins_1.delta_e_indep,
+        core_ins_1.delta_e_indep
+    );
+    assert!(loop_ins_1.delta_e_indep < 0.0);
+    assert!(loop_ins_3.delta_e_indep < loop_ins_1.delta_e_indep);
+
+    // `with_effective_neff` must retain empirical `col_ins_counts` and recompute profiles.
+    let shallow = table.clone().with_effective_neff(10.0);
+    assert_eq!(
+        shallow.column_insertion_counts(),
+        table.column_insertion_counts()
+    );
+    assert!(shallow.column_indel_profiles()[10].ins_open_bits > profs[10].ins_open_bits);
+
+    // Bit-exact PVEP v2 `slot = 21` round-trip parity
+    let wire = table.encode_wire_bytes();
+    assert_eq!(wire[4], WIRE_VERSION_EPISTASIS);
+    let decoded = HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("valid PVEP v2");
+    assert_eq!(decoded, table);
+    assert_eq!(decoded.column_insertion_counts()[25].ins_open_rows, 100);
+    assert_eq!(
+        decoded.column_insertion_counts()[25].ins_total_residues,
+        300
+    );
+
+    // Fail-closed validation: corrupting slot 21 entry reserved bits / invalid counts must error.
+    let mut bad_wire = wire.clone();
+    let nnz_masks = u32::from_le_bytes([wire[16], wire[17], wire[18], wire[19]]) as usize;
+    let words_per_mask = u16::from_le_bytes([wire[14], wire[15]]) as usize;
+    // Locate the slot == 21 sparse index in the sparse_slots tail section.
+    let tail_start = wire.len() - n_cols * 3;
+    let slots_start = tail_start - nnz_masks;
+    let slot21_idx = wire[slots_start..tail_start]
+        .iter()
+        .position(|&s| s == PVEP_INS_COUNTS_SLOT)
+        .expect("slot 21 present");
+    let word0_off = PVEP_HEADER_BYTES + slot21_idx * words_per_mask * 8;
+    // Set reserved byte [2] non-zero
+    bad_wire[word0_off + 2] = 1;
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_wire).is_err());
+
+    // Set ins_total_residues < ins_open_rows
+    let mut bad_total = wire.clone();
+    bad_total[word0_off + 4..word0_off + 8].copy_from_slice(&50u32.to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_total).is_err());
+
+    // Set trailing word[1] non-zero
+    let mut bad_trail = wire;
+    bad_trail[word0_off + 8..word0_off + 16].copy_from_slice(&1u64.to_le_bytes());
+    assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_trail).is_err());
 }
