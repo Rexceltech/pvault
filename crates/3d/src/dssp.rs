@@ -313,23 +313,11 @@ fn build_hbond_network(
     reason = "Residue index acc < n <= u32::MAX"
 )]
 #[inline]
-fn has_hbond(
-    acc: usize,
-    don: usize,
-    donor_best: &[[HBondSlot; 2]],
-    acceptor_best: &[[HBondSlot; 2]],
-) -> bool {
+fn has_hbond(acc: usize, don: usize, donor_best: &[[HBondSlot; 2]]) -> bool {
     let acc_u32 = acc as u32;
-    let don_u32 = don as u32;
     let d_slots = &donor_best[don];
-    let in_donor = (d_slots[0].partner == acc_u32 && d_slots[0].energy < HBOND_ENERGY_CUTOFF_KCAL)
-        || (d_slots[1].partner == acc_u32 && d_slots[1].energy < HBOND_ENERGY_CUTOFF_KCAL);
-    if !in_donor {
-        return false;
-    }
-    let a_slots = &acceptor_best[acc];
-    (a_slots[0].partner == don_u32 && a_slots[0].energy < HBOND_ENERGY_CUTOFF_KCAL)
-        || (a_slots[1].partner == don_u32 && a_slots[1].energy < HBOND_ENERGY_CUTOFF_KCAL)
+    (d_slots[0].partner == acc_u32 && d_slots[0].energy < HBOND_ENERGY_CUTOFF_KCAL)
+        || (d_slots[1].partner == acc_u32 && d_slots[1].energy < HBOND_ENERGY_CUTOFF_KCAL)
 }
 
 #[inline]
@@ -344,39 +332,50 @@ fn promote_state(dst: &mut [DsspRawState], idx: usize, cand: DsspRawState) {
     }
 }
 
-fn assign_turns_and_helices(
-    n: usize,
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum HelixSpanPolicy {
+    Unconditional,
+    RequireUnassignedOrSame,
+}
+
+fn assign_helix_pass(
+    stride: usize,
+    helix_state: DsspRawState,
+    policy: HelixSpanPolicy,
     chain_break: &[bool],
     donor_best: &[[HBondSlot; 2]],
-    acceptor_best: &[[HBondSlot; 2]],
     raw_states: &mut [DsspRawState],
 ) {
-    for (stride, helix_state) in [
-        (4usize, DsspRawState::AlphaHelix),
-        (3usize, DsspRawState::Helix310),
-        (5usize, DsspRawState::PiHelix),
-    ] {
-        if n <= stride {
+    let n = raw_states.len();
+    if n <= stride {
+        return;
+    }
+    let mut is_turn = vec![false; n - stride];
+    for (i, turn_slot) in is_turn.iter_mut().enumerate() {
+        if no_chain_break_in(chain_break, i, i + stride) && has_hbond(i, i + stride, donor_best) {
+            *turn_slot = true;
+            for slot_idx in (i + 1)..(i + stride) {
+                promote_state(raw_states, slot_idx, DsspRawState::Turn);
+            }
+        }
+    }
+    // Kabsch & Sander (1983): two consecutive n-turns at i and i+1 define an n-helix over (i+1)..=(i+stride).
+    // For 3_10 (G) and pi (I) helices, enforce the all-or-nothing unassigned/same-helix span check
+    // so 1-2 residue G stubs or 1-4 residue I stubs are never created on alpha-helix/sheet caps (`INV-S1B-5`).
+    for i in 0..is_turn.len().saturating_sub(1) {
+        if !(is_turn[i] && is_turn[i + 1]) {
             continue;
         }
-        let mut is_turn = vec![false; n - stride];
-        for (i, turn_slot) in is_turn.iter_mut().enumerate() {
-            if no_chain_break_in(chain_break, i, i + stride)
-                && has_hbond(i, i + stride, donor_best, acceptor_best)
-            {
-                *turn_slot = true;
-                for slot_idx in (i + 1)..(i + stride) {
-                    promote_state(raw_states, slot_idx, DsspRawState::Turn);
-                }
-            }
+        let span = (i + 1)..=(i + stride);
+        if policy == HelixSpanPolicy::RequireUnassignedOrSame
+            && !raw_states[span.clone()]
+                .iter()
+                .all(|&s| s <= DsspRawState::Turn || s == helix_state)
+        {
+            continue;
         }
-        // Kabsch & Sander (1983): two consecutive n-turns at i and i+1 define an n-helix over (i+1)..=(i+stride).
-        for i in 0..is_turn.len().saturating_sub(1) {
-            if is_turn[i] && is_turn[i + 1] {
-                for slot_idx in (i + 1)..=(i + stride) {
-                    promote_state(raw_states, slot_idx, helix_state);
-                }
-            }
+        for slot_idx in span {
+            promote_state(raw_states, slot_idx, helix_state);
         }
     }
 }
@@ -388,10 +387,9 @@ fn is_beta_bridge_pair(
     n: usize,
     chain_break: &[bool],
     donor_best: &[[HBondSlot; 2]],
-    acceptor_best: &[[HBondSlot; 2]],
 ) -> Option<BetaBridgeKind> {
     // Antiparallel bridge pattern 1: HB(i, j) && HB(j, i) (uses only residues i and j).
-    if has_hbond(i, j, donor_best, acceptor_best) && has_hbond(j, i, donor_best, acceptor_best) {
+    if has_hbond(i, j, donor_best) && has_hbond(j, i, donor_best) {
         return Some(BetaBridgeKind::Antiparallel);
     }
     let i_cont = i > 0 && i + 1 < n && !chain_break[i] && !chain_break[i + 1];
@@ -399,18 +397,14 @@ fn is_beta_bridge_pair(
     // Antiparallel bridge pattern 2: HB(i-1, j+1) && HB(j-1, i+1).
     if i_cont
         && j_cont
-        && has_hbond(i - 1, j + 1, donor_best, acceptor_best)
-        && has_hbond(j - 1, i + 1, donor_best, acceptor_best)
+        && has_hbond(i - 1, j + 1, donor_best)
+        && has_hbond(j - 1, i + 1, donor_best)
     {
         return Some(BetaBridgeKind::Antiparallel);
     }
     // Parallel bridge: (HB(i-1, j) && HB(j, i+1)) || (HB(j-1, i) && HB(i, j+1)).
-    let para_i = i_cont
-        && has_hbond(i - 1, j, donor_best, acceptor_best)
-        && has_hbond(j, i + 1, donor_best, acceptor_best);
-    let para_j = j_cont
-        && has_hbond(j - 1, i, donor_best, acceptor_best)
-        && has_hbond(i, j + 1, donor_best, acceptor_best);
+    let para_i = i_cont && has_hbond(i - 1, j, donor_best) && has_hbond(j, i + 1, donor_best);
+    let para_j = j_cont && has_hbond(j - 1, i, donor_best) && has_hbond(i, j + 1, donor_best);
     (para_i || para_j).then_some(BetaBridgeKind::Parallel)
 }
 
@@ -430,7 +424,8 @@ fn collect_beta_bridges(
     }
     // A bridge (i, j) requires at least one H-bond among {i-1, i, i+1} <-> {j-1, j, j+1};
     // gather unique candidate j >= i + 3 directly from the O(1) top-2 H-bond slots of i-1, i, i+1.
-    let mut cand_js = [0usize; 24];
+    // Exact pigeonhole upper bound: 3 anchors * 4 slots (2 donor + 2 acceptor) * 3 deltas = 36 (`INV-S1B-5`).
+    let mut cand_js = [0usize; 36];
     for i in 0..n {
         let mut cand_len = 0usize;
         let a_lo = i.saturating_sub(1);
@@ -463,8 +458,7 @@ fn collect_beta_bridges(
         }
         cand_js[..cand_len].sort_unstable();
         for &j in &cand_js[..cand_len] {
-            if let Some(kind) = is_beta_bridge_pair(i, j, n, chain_break, donor_best, acceptor_best)
-            {
+            if let Some(kind) = is_beta_bridge_pair(i, j, n, chain_break, donor_best) {
                 bridges.push(BetaBridge {
                     i: i as u32,
                     j: j as u32,
@@ -568,11 +562,13 @@ pub fn compute_dssp_secondary_structure_with_gaps(
     let (donor_best, acceptor_best) = build_hbond_network(atoms, &prep);
 
     let mut raw_states = vec![DsspRawState::Loop; n];
-    assign_turns_and_helices(
-        n,
+    // Canonical Kabsch & Sander (1983) priority: H (4-helix) -> B/E (sheets) -> G (3_10) -> I (pi).
+    assign_helix_pass(
+        4,
+        DsspRawState::AlphaHelix,
+        HelixSpanPolicy::Unconditional,
         &prep.chain_break,
         &donor_best,
-        &acceptor_best,
         &mut raw_states,
     );
     assign_beta_sheets_and_bridges(
@@ -580,6 +576,22 @@ pub fn compute_dssp_secondary_structure_with_gaps(
         &prep.chain_break,
         &donor_best,
         &acceptor_best,
+        &mut raw_states,
+    );
+    assign_helix_pass(
+        3,
+        DsspRawState::Helix310,
+        HelixSpanPolicy::RequireUnassignedOrSame,
+        &prep.chain_break,
+        &donor_best,
+        &mut raw_states,
+    );
+    assign_helix_pass(
+        5,
+        DsspRawState::PiHelix,
+        HelixSpanPolicy::RequireUnassignedOrSame,
+        &prep.chain_break,
+        &donor_best,
         &mut raw_states,
     );
 
@@ -761,6 +773,109 @@ mod tests {
                 .states
                 .iter()
                 .all(|&s| s == SecondaryStructure::Loop)
+        );
+    }
+
+    #[test]
+    fn test_dssp_kabsch_sander_bifurcated_hbond_helix_cap_and_36_bridge_bound() {
+        // 1. Donor-only `has_hbond`: carbonyl acceptor 2 receives 3 valid H-bonds (donors 5, 6, 7),
+        //    so donor 7 is outside acceptor_best[2]'s top-2 slots, yet `has_hbond(2, 7)` must be true!
+        let n = 12;
+        let mut donor_best = vec![[HBondSlot::EMPTY; 2]; n];
+        record_top2_hbond(&mut donor_best[5], 2, -2.8);
+        record_top2_hbond(&mut donor_best[6], 2, -2.5);
+        record_top2_hbond(&mut donor_best[7], 2, -1.6);
+        assert!(has_hbond(2, 5, &donor_best));
+        assert!(has_hbond(2, 6, &donor_best));
+        assert!(
+            has_hbond(2, 7, &donor_best),
+            "3rd donor to bifurcated carbonyl must not be vetoed by acceptor_best top-2"
+        );
+
+        // 2. All-or-nothing unassigned/same check for 3_10 (G) and pi (I) helices:
+        //    Alpha-helix covers 2..=6 (consecutive 4-turns at 1 and 2).
+        //    Overlapping consecutive 3-turns at 5 and 6 target span 6..=8 (overlapping H at 6),
+        //    which must NOT create a 2-residue G stub at 7..=8 (they stay Turn/Loop).
+        //    Meanwhile a standalone 4-residue 3_10 helix (3-turns at 10, 11, 12) assigns 11..=14 cleanly.
+        let n2 = 18;
+        let chain_break = vec![false; n2];
+        let mut d2 = vec![[HBondSlot::EMPTY; 2]; n2];
+        // Alpha-helix: 4-turns at 1->5, 2->6, 3->7 -> H over 2..=6
+        record_top2_hbond(&mut d2[5], 1, -2.2);
+        record_top2_hbond(&mut d2[6], 2, -2.2);
+        record_top2_hbond(&mut d2[7], 3, -2.2);
+        // Overlapping C-cap 3-turns at 5->8 and 6->9 -> candidate G span 6..=8 overlaps H[6]
+        record_top2_hbond(&mut d2[8], 5, -1.8);
+        record_top2_hbond(&mut d2[9], 6, -1.8);
+        // Standalone extended 3_10 helix: 3-turns at 10->13, 11->14, 12->15 -> G over 11..=14
+        record_top2_hbond(&mut d2[13], 10, -1.8);
+        record_top2_hbond(&mut d2[14], 11, -1.8);
+        record_top2_hbond(&mut d2[15], 12, -1.8);
+
+        let mut raw = vec![DsspRawState::Loop; n2];
+        assign_helix_pass(
+            4,
+            DsspRawState::AlphaHelix,
+            HelixSpanPolicy::Unconditional,
+            &chain_break,
+            &d2,
+            &mut raw,
+        );
+        assign_helix_pass(
+            3,
+            DsspRawState::Helix310,
+            HelixSpanPolicy::RequireUnassignedOrSame,
+            &chain_break,
+            &d2,
+            &mut raw,
+        );
+        for &st in &raw[2..=6] {
+            assert_eq!(st, DsspRawState::AlphaHelix);
+        }
+        assert_eq!(raw[7], DsspRawState::Turn, "must not create G stub at 7");
+        assert_eq!(raw[8], DsspRawState::Turn, "must not create G stub at 8");
+        for (offset, &st) in raw[11..=14].iter().enumerate() {
+            let r = 11 + offset;
+            assert_eq!(
+                st,
+                DsspRawState::Helix310,
+                "extended 4-res 3_10 helix must include residue {r}"
+            );
+        }
+
+        // 3. `collect_beta_bridges` 36-candidate pigeonhole bound:
+        //    Fill all 12 H-bond slots of anchors {i-1=4, i=5, i+1=6} with 12 distinct well-separated
+        //    partners (yielding 36 unique candidate j values across delta in {-1, 0, +1}), placing
+        //    the true antiparallel bridge partner (j = 90) in the LAST slot (candidates #34..36).
+        let n3 = 100;
+        let cb3 = vec![false; n3];
+        let mut don3 = vec![[HBondSlot::EMPTY; 2]; n3];
+        let mut acc3 = vec![[HBondSlot::EMPTY; 2]; n3];
+        // Anchor 4: 4 partners (20, 25, 30, 35) -> 12 unique j candidates
+        record_top2_hbond(&mut don3[4], 20, -1.0);
+        record_top2_hbond(&mut don3[4], 25, -1.0);
+        record_top2_hbond(&mut acc3[4], 30, -1.0);
+        record_top2_hbond(&mut acc3[4], 35, -1.0);
+        // Anchor 5: 4 partners (40, 45, 50, 55) -> 12 more unique j candidates (total 24!)
+        record_top2_hbond(&mut don3[5], 40, -1.0);
+        record_top2_hbond(&mut don3[5], 45, -1.0);
+        record_top2_hbond(&mut acc3[5], 50, -1.0);
+        record_top2_hbond(&mut acc3[5], 55, -1.0);
+        // Anchor 6: 3 decoys (60, 65, 70) + true antiparallel pattern-2 bridge via donor 6 -> acc 89
+        // and donor 91 -> acc 4 (Wait: AP2 is HB(i-1=4, j+1=91) && HB(j-1=89, i+1=6) -> don3[6] has 89,
+        // don3[91] has 4!). Put 89 in the very last slot of anchor 6!
+        record_top2_hbond(&mut don3[6], 60, -1.5);
+        record_top2_hbond(&mut don3[6], 89, -1.0);
+        record_top2_hbond(&mut acc3[6], 65, -1.0);
+        record_top2_hbond(&mut acc3[6], 70, -1.0);
+        record_top2_hbond(&mut don3[91], 4, -1.5);
+
+        let bridges = collect_beta_bridges(n3, &cb3, &don3, &acc3);
+        assert!(
+            bridges
+                .iter()
+                .any(|b| b.i == 5 && b.j == 90 && b.kind == BetaBridgeKind::Antiparallel),
+            "36-slot candidate buffer must capture bridge (5, 90) past old 24-slot cap: {bridges:?}"
         );
     }
 }

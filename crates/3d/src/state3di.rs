@@ -10,7 +10,7 @@
 //!   updates preserves exact tie-breaking (lowest partner index `j`).
 //! - Computes an 18-dimensional chiral geometric descriptor (`Chiral3DiDescriptor`: 10 Foldseek tertiary
 //!   features + 8 exact chiral `sin/cos(phi, psi)` backbone torsion components for `i` and `j`) and
-//!   quantizes through a 4D VQ-VAE encoder (`18 -> 16 -> 16 -> 4 -> 20 centroids`).
+//!   quantizes through a 4D VQ-VAE encoder (`18 -> 64 -> 64 -> 4 -> 20 centroids`).
 
 use crate::nerf::{
     BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, cross, dist_sq, dot, normalize, sub,

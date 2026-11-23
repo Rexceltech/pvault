@@ -6,15 +6,221 @@ use super::accumulator::{
     BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ResidueAccumulatorKey,
     ResidueAtomHeader, SeqIdOrigin, hash_hetatm_instance_key, is_coordinating_sidechain_atom_bytes,
     is_hydrogen_atom_bytes, is_primary_hetatm_alt_loc, is_sulfur_sidechain_atom_bytes,
-    normalize_alt_loc_byte,
+    normalize_alt_loc_byte, quantize_occupancy_bps,
 };
 use super::ascii::{parse_f32_fast_bytes, parse_i32_fast_bytes, parse_u16_fast_bytes};
+use super::assembly::{ParsedAssemblyGenRule, ParsedAssemblyOper, Se3Transform};
 use super::chain_builder::{
     ChainModelBuilder, group_builders_into_chains, resolve_or_create_builder_idx,
 };
-use super::entity_meta::{ChainRefAlignment, ExtractedStructureMeta};
+use super::entity_meta::{ChainRefAlignment, ExtractedStructureMeta, RawStructRefSeqSegment};
 use crate::pdb_residues::{parse_three_letter_residue_bytes, trim_ascii_fast};
 use pvault_core::types::{CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, TaxId};
+
+/// Stack-allocated per-chain `TER` terminator tracker within the active `MODEL` (`INV-S1B-7`).
+#[derive(Default)]
+struct PdbChainTerminationSet {
+    terminated_mask: u128,
+    last_polymer_chain: Option<u8>,
+}
+
+impl PdbChainTerminationSet {
+    #[inline]
+    fn reset(&mut self) {
+        self.terminated_mask = 0;
+        self.last_polymer_chain = None;
+    }
+
+    #[inline]
+    fn record_polymer_chain(&mut self, chain_byte: u8) {
+        self.last_polymer_chain = Some(chain_byte);
+    }
+
+    #[inline]
+    fn mark_ter_line(&mut self, line: &str) {
+        let bytes = line.as_bytes();
+        let chain_opt = if bytes.len() > 21 && !bytes[21].is_ascii_whitespace() {
+            Some(bytes[21])
+        } else {
+            self.last_polymer_chain
+        };
+        if let Some(ch) = chain_opt
+            && ch < 128
+        {
+            self.terminated_mask |= 1u128 << ch;
+        }
+    }
+
+    #[inline]
+    fn is_terminated(&self, chain_byte: u8) -> bool {
+        chain_byte < 128 && (self.terminated_mask & (1u128 << chain_byte)) != 0
+    }
+}
+
+/// Pending `DBREF1` record awaiting its immediately paired `DBREF2` continuation line.
+#[derive(Clone, Debug)]
+struct PendingPdbDbref1 {
+    chain_id: String,
+    is_uniprot: bool,
+    auth_seq_beg: Option<i32>,
+    auth_seq_end: Option<i32>,
+    db_code: String,
+}
+
+#[derive(Default)]
+struct PendingBiomtMatrix {
+    op_num: u32,
+    rows: [Option<[f64; 4]>; 3],
+}
+
+/// Streaming parser for legacy `.pdb` `REMARK 350` Biological Assembly 1 (`BIOMOLECULE: 1`,
+/// `APPLY THE FOLLOWING TO CHAINS`, `AND CHAINS`, `BIOMT1`/`BIOMT2`/`BIOMT3`) (`INV-S1B-7`).
+#[derive(Default)]
+struct PdbRemark350State {
+    in_biomolecule_1: bool,
+    active_chains: Vec<String>,
+    group_oper_ids: Vec<String>,
+    pending_biomt: Option<PendingBiomtMatrix>,
+    next_oper_seq: u32,
+}
+
+impl PdbRemark350State {
+    fn commit_pending_biomt(&mut self, meta: &mut ExtractedStructureMeta) {
+        let Some(biomt) = self.pending_biomt.take() else {
+            return;
+        };
+        let (Some(r0), Some(r1), Some(r2)) = (biomt.rows[0], biomt.rows[1], biomt.rows[2]) else {
+            return;
+        };
+        let rot = [
+            r0[0], r0[1], r0[2], r1[0], r1[1], r1[2], r2[0], r2[1], r2[2],
+        ];
+        let trans = [r0[3], r1[3], r2[3]];
+        if let Some(transform) = Se3Transform::from_row_major_f64(rot, trans) {
+            self.next_oper_seq = self.next_oper_seq.saturating_add(1);
+            let op_id = self.next_oper_seq.to_string();
+            meta.assembly_opers.push(ParsedAssemblyOper {
+                id: op_id.clone(),
+                transform,
+            });
+            self.group_oper_ids.push(op_id);
+        }
+    }
+
+    fn flush_active_group(&mut self, meta: &mut ExtractedStructureMeta) {
+        self.commit_pending_biomt(meta);
+        if !self.active_chains.is_empty() && !self.group_oper_ids.is_empty() {
+            meta.assembly1_gen_rules.push(ParsedAssemblyGenRule {
+                oper_expression: self.group_oper_ids.join(","),
+                asym_ids: core::mem::take(&mut self.active_chains),
+            });
+        } else {
+            self.active_chains.clear();
+        }
+        self.group_oper_ids.clear();
+    }
+
+    fn flush(&mut self, meta: &mut ExtractedStructureMeta) {
+        self.flush_active_group(meta);
+        self.in_biomolecule_1 = false;
+    }
+
+    fn feed_line(&mut self, line: &str, meta: &mut ExtractedStructureMeta) {
+        let rest = line.strip_prefix("REMARK 350").unwrap_or("").trim();
+        if let Some(bio_rest) = rest.strip_prefix("BIOMOLECULE:") {
+            self.flush_active_group(meta);
+            let bio_id = bio_rest
+                .trim()
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("");
+            self.in_biomolecule_1 = bio_id == "1";
+            return;
+        }
+        if !self.in_biomolecule_1 {
+            return;
+        }
+        if let Some(chain_list) = rest.strip_prefix("APPLY THE FOLLOWING TO CHAINS:") {
+            self.flush_active_group(meta);
+            append_remark350_chains(chain_list, &mut self.active_chains);
+            return;
+        }
+        if let Some(chain_list) = rest.strip_prefix("AND CHAINS:") {
+            append_remark350_chains(chain_list, &mut self.active_chains);
+            return;
+        }
+        let row_idx = if rest.starts_with("BIOMT1") {
+            0usize
+        } else if rest.starts_with("BIOMT2") {
+            1usize
+        } else if rest.starts_with("BIOMT3") {
+            2usize
+        } else {
+            return;
+        };
+        let Some((op_num, vals)) = parse_biomt_row(line, &rest[6..]) else {
+            return;
+        };
+        let same_op = self
+            .pending_biomt
+            .as_ref()
+            .is_some_and(|p| p.op_num == op_num);
+        if !same_op {
+            self.commit_pending_biomt(meta);
+            self.pending_biomt = Some(PendingBiomtMatrix {
+                op_num,
+                rows: [None; 3],
+            });
+        }
+        if let Some(pending) = self.pending_biomt.as_mut() {
+            pending.rows[row_idx] = Some(vals);
+            if pending.rows.iter().all(Option::is_some) {
+                self.commit_pending_biomt(meta);
+            }
+        }
+    }
+}
+
+fn append_remark350_chains(chain_list: &str, dst: &mut Vec<String>) {
+    for raw in chain_list.split(',') {
+        let ch = raw.trim();
+        if !ch.is_empty() && !dst.iter().any(|existing| existing == ch) {
+            dst.push(ch.to_owned());
+        }
+    }
+}
+
+fn parse_biomt_row(full_line: &str, after_tag: &str) -> Option<(u32, [f64; 4])> {
+    let mut toks = after_tag.split_ascii_whitespace();
+    let op_num = toks.next()?.parse::<u32>().ok()?;
+    let rem: Vec<&str> = toks.collect();
+    if rem.len() >= 4
+        && let (Ok(r0), Ok(r1), Ok(r2), Ok(t)) = (
+            rem[0].parse::<f64>(),
+            rem[1].parse::<f64>(),
+            rem[2].parse::<f64>(),
+            rem[3].parse::<f64>(),
+        )
+    {
+        return Some((op_num, [r0, r1, r2, t]));
+    }
+    // Fixed-width PDB fallback when negative values touch adjacent columns without whitespace.
+    if full_line.is_ascii() && full_line.len() >= 68 {
+        let r0 = full_line[23..33].trim().parse::<f64>().ok()?;
+        let r1 = full_line[33..43].trim().parse::<f64>().ok()?;
+        let r2 = full_line[43..53].trim().parse::<f64>().ok()?;
+        let t = full_line[53..68].trim().parse::<f64>().ok()?;
+        return Some((op_num, [r0, r1, r2, t]));
+    }
+    None
+}
+
+struct ParsedPdbDbref<'a> {
+    chain_id: &'a str,
+    db_acc: &'a str,
+    db_code: &'a str,
+    seg: RawStructRefSeqSegment,
+}
 
 #[inline]
 fn parse_dbref_seq_token(tok: &str) -> Option<i32> {
@@ -33,7 +239,7 @@ fn parse_dbref_seq_token(tok: &str) -> Option<i32> {
     None
 }
 
-fn parse_pdb_dbref_line(line: &str) -> Option<(&str, &str, &str, ChainRefAlignment)> {
+fn parse_pdb_dbref_line(line: &str) -> Option<ParsedPdbDbref<'_>> {
     let bytes = line.as_bytes();
     if bytes.len() >= 60
         && bytes[11] == b' '
@@ -49,20 +255,30 @@ fn parse_pdb_dbref_line(line: &str) -> Option<(&str, &str, &str, ChainRefAlignme
             let chain_raw = line[12..13].trim();
             let chain_id = if chain_raw.is_empty() { "A" } else { chain_raw };
             let auth_seq_beg = parse_i32_fast_bytes(&bytes[14..18]);
+            let auth_seq_end = parse_i32_fast_bytes(&bytes[20..24]);
             let db_acc = line[33..41].trim();
             let db_code = line[42..54].trim();
             let db_beg = parse_u16_fast_bytes(&bytes[55..60]).filter(|&v| v > 0);
+            let db_end = bytes
+                .get(62..67)
+                .and_then(parse_u16_fast_bytes)
+                .filter(|&v| v > 0);
             if !db_acc.is_empty() {
-                return Some((
+                return Some(ParsedPdbDbref {
                     chain_id,
                     db_acc,
                     db_code,
-                    ChainRefAlignment {
-                        label_poly_pos: None,
-                        auth_res_seq: auth_seq_beg,
-                        uniprot_db_start: db_beg,
+                    seg: RawStructRefSeqSegment {
+                        ref_id: String::new(),
+                        db_accession: db_acc.to_owned(),
+                        seq_align_beg: None,
+                        seq_align_end: None,
+                        auth_seq_align_beg: auth_seq_beg,
+                        auth_seq_align_end: auth_seq_end,
+                        db_align_beg: db_beg,
+                        db_align_end: db_end,
                     },
-                ));
+                });
             }
         }
     }
@@ -76,6 +292,7 @@ fn parse_pdb_dbref_line(line: &str) -> Option<(&str, &str, &str, ChainRefAlignme
     })?;
     let chain_id = tokens.get(2).copied()?;
     let auth_seq_beg = tokens.get(3).and_then(|t| parse_dbref_seq_token(t));
+    let auth_seq_end = tokens.get(4).and_then(|t| parse_dbref_seq_token(t));
     let db_acc = tokens.get(db_idx + 1).copied()?;
     let db_code = tokens.get(db_idx + 2).copied().unwrap_or("");
     let db_beg = tokens
@@ -83,25 +300,228 @@ fn parse_pdb_dbref_line(line: &str) -> Option<(&str, &str, &str, ChainRefAlignme
         .and_then(|t| parse_dbref_seq_token(t))
         .and_then(|v| u16::try_from(v).ok())
         .filter(|&v| v > 0);
-    Some((
+    let db_end = tokens
+        .get(db_idx + 4)
+        .and_then(|t| parse_dbref_seq_token(t))
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v > 0);
+    Some(ParsedPdbDbref {
         chain_id,
         db_acc,
         db_code,
-        ChainRefAlignment {
-            label_poly_pos: None,
-            auth_res_seq: auth_seq_beg,
-            uniprot_db_start: db_beg,
+        seg: RawStructRefSeqSegment {
+            ref_id: String::new(),
+            db_accession: db_acc.to_owned(),
+            seq_align_beg: None,
+            seq_align_end: None,
+            auth_seq_align_beg: auth_seq_beg,
+            auth_seq_align_end: auth_seq_end,
+            db_align_beg: db_beg,
+            db_align_end: db_end,
         },
-    ))
+    })
+}
+
+fn parse_pdb_dbref1_line(line: &str) -> Option<PendingPdbDbref1> {
+    let bytes = line.as_bytes();
+    if bytes.len() >= 32
+        && bytes[11] == b' '
+        && bytes[13] == b' '
+        && bytes[25] == b' '
+        && (bytes.len() == 32 || bytes[32] == b' ')
+        && line.is_ascii()
+    {
+        let db_name = trim_ascii_fast(&bytes[26..32]);
+        if !db_name.is_empty() {
+            let chain_raw = line[12..13].trim();
+            let chain_id = if chain_raw.is_empty() { "A" } else { chain_raw };
+            let auth_seq_beg = parse_i32_fast_bytes(&bytes[14..18]);
+            let auth_seq_end = parse_i32_fast_bytes(&bytes[20..24]);
+            let is_uniprot =
+                db_name.eq_ignore_ascii_case(b"UNP") || db_name.eq_ignore_ascii_case(b"SWS");
+            let db_code = line
+                .get(47..line.len().min(67))
+                .map_or("", str::trim)
+                .to_owned();
+            return Some(PendingPdbDbref1 {
+                chain_id: chain_id.to_owned(),
+                is_uniprot,
+                auth_seq_beg,
+                auth_seq_end,
+                db_code,
+            });
+        }
+    }
+    let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+    if tokens.len() < 6 {
+        return None;
+    }
+    let chain_id = tokens[2].to_owned();
+    let auth_seq_beg = parse_dbref_seq_token(tokens[3]);
+    let auth_seq_end = parse_dbref_seq_token(tokens[4]);
+    let is_uniprot = tokens[5].eq_ignore_ascii_case("UNP") || tokens[5].eq_ignore_ascii_case("SWS");
+    let db_code = tokens.get(6).copied().unwrap_or("").to_owned();
+    Some(PendingPdbDbref1 {
+        chain_id,
+        is_uniprot,
+        auth_seq_beg,
+        auth_seq_end,
+        db_code,
+    })
+}
+
+fn parse_pdb_dbref2_line(line: &str) -> Option<(&str, &str, Option<u16>, Option<u16>)> {
+    let bytes = line.as_bytes();
+    if bytes.len() >= 55
+        && bytes[11] == b' '
+        && bytes[13] == b' '
+        && bytes[17] == b' '
+        && bytes[40] == b' '
+        && line.is_ascii()
+    {
+        let chain_raw = line[12..13].trim();
+        let chain_id = if chain_raw.is_empty() { "A" } else { chain_raw };
+        let db_acc = line[18..40].trim();
+        let db_beg = parse_u16_fast_bytes(&bytes[45..55]).filter(|&v| v > 0);
+        let db_end = bytes
+            .get(57..bytes.len().min(67))
+            .and_then(parse_u16_fast_bytes)
+            .filter(|&v| v > 0);
+        if !db_acc.is_empty() {
+            return Some((chain_id, db_acc, db_beg, db_end));
+        }
+    }
+    let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+    if tokens.len() < 5 {
+        return None;
+    }
+    let chain_id = tokens[2];
+    let db_acc = tokens[3];
+    let db_beg = parse_dbref_seq_token(tokens[4])
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let db_end = tokens
+        .get(5)
+        .and_then(|t| parse_dbref_seq_token(t))
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v > 0);
+    Some((chain_id, db_acc, db_beg, db_end))
+}
+
+fn record_pdb_uniprot_dbref(
+    meta: &mut ExtractedStructureMeta,
+    chain_id: &str,
+    db_acc: &str,
+    db_code: &str,
+    seg: RawStructRefSeqSegment,
+) {
+    if meta.db_accession.is_empty() && !db_acc.is_empty() {
+        db_acc.clone_into(&mut meta.db_accession);
+    }
+    if meta.db_code.is_empty() && !db_code.is_empty() {
+        db_code.clone_into(&mut meta.db_code);
+    }
+    meta.ref_align.merge_earliest(ChainRefAlignment {
+        label_poly_pos: None,
+        auth_res_seq: seg.auth_seq_align_beg,
+        uniprot_db_start: seg.db_align_beg,
+    });
+    let chain_entry = meta.upsert_chain_mut(chain_id);
+    if chain_entry.db_accession.is_empty() && !db_acc.is_empty() {
+        db_acc.clone_into(&mut chain_entry.db_accession);
+    }
+    if chain_entry.db_code.is_empty() && !db_code.is_empty() {
+        db_code.clone_into(&mut chain_entry.db_code);
+    }
+    chain_entry.raw_ref_segments.push(seg);
+}
+
+struct PdbStreamState {
+    current_model_num: u16,
+    ter_set: PdbChainTerminationSet,
+    pending_dbref1: Option<PendingPdbDbref1>,
+    remark350: PdbRemark350State,
+}
+
+impl Default for PdbStreamState {
+    fn default() -> Self {
+        Self {
+            current_model_num: 1,
+            ter_set: PdbChainTerminationSet::default(),
+            pending_dbref1: None,
+            remark350: PdbRemark350State::default(),
+        }
+    }
+}
+
+fn apply_pdb_dbref_record(
+    line: &str,
+    meta: &mut ExtractedStructureMeta,
+    state: &mut PdbStreamState,
+) -> bool {
+    if line.starts_with("DBREF ") {
+        if let Some(parsed) = parse_pdb_dbref_line(line) {
+            record_pdb_uniprot_dbref(
+                meta,
+                parsed.chain_id,
+                parsed.db_acc,
+                parsed.db_code,
+                parsed.seg,
+            );
+        }
+        return true;
+    }
+    if line.starts_with("DBREF1") {
+        state.pending_dbref1 = parse_pdb_dbref1_line(line);
+        return true;
+    }
+    if line.starts_with("DBREF2") {
+        if let Some(p1) = state.pending_dbref1.take()
+            && p1.is_uniprot
+            && let Some((chain_id, db_acc, db_beg, db_end)) = parse_pdb_dbref2_line(line)
+            && p1.chain_id.eq_ignore_ascii_case(chain_id)
+        {
+            record_pdb_uniprot_dbref(
+                meta,
+                chain_id,
+                db_acc,
+                &p1.db_code,
+                RawStructRefSeqSegment {
+                    ref_id: String::new(),
+                    db_accession: db_acc.to_owned(),
+                    seq_align_beg: None,
+                    seq_align_end: None,
+                    auth_seq_align_beg: p1.auth_seq_beg,
+                    auth_seq_align_end: p1.auth_seq_end,
+                    db_align_beg: db_beg,
+                    db_align_end: db_end,
+                },
+            );
+        }
+        return true;
+    }
+    false
 }
 
 #[inline]
 fn apply_pdb_metadata_line(
     line: &str,
     meta: &mut ExtractedStructureMeta,
-    current_model_num: &mut u16,
+    state: &mut PdbStreamState,
 ) {
-    if line.starts_with("HEADER") {
+    if !line.starts_with("DBREF2") {
+        state.pending_dbref1 = None;
+    }
+    if apply_pdb_dbref_record(line, meta, state) {
+        return;
+    }
+    if line.starts_with("TER") {
+        state.ter_set.mark_ter_line(line);
+    } else if line.starts_with("ENDMDL") {
+        state.ter_set.reset();
+    } else if line.starts_with("REMARK 350") {
+        state.remark350.feed_line(line, meta);
+    } else if line.starts_with("HEADER") {
         if line.len() >= 66 {
             let id_code = line[62..66].trim();
             if !id_code.is_empty() && id_code != "0000" && meta.entry_id.is_empty() {
@@ -165,31 +585,14 @@ fn apply_pdb_metadata_line(
                 break;
             }
         }
-    } else if line.starts_with("DBREF ") {
-        if let Some((chain_id, db_acc, db_code, align)) = parse_pdb_dbref_line(line) {
-            if meta.db_accession.is_empty() && !db_acc.is_empty() {
-                db_acc.clone_into(&mut meta.db_accession);
-            }
-            if meta.db_code.is_empty() && !db_code.is_empty() {
-                db_code.clone_into(&mut meta.db_code);
-            }
-            meta.ref_align.merge_earliest(align);
-            let chain_entry = meta.upsert_chain_mut(chain_id);
-            if chain_entry.db_accession.is_empty() && !db_acc.is_empty() {
-                db_acc.clone_into(&mut chain_entry.db_accession);
-            }
-            if chain_entry.db_code.is_empty() && !db_code.is_empty() {
-                db_code.clone_into(&mut chain_entry.db_code);
-            }
-            chain_entry.ref_align.merge_earliest(align);
-        }
     } else if line.starts_with("SEQRES") {
         apply_pdb_seqres_line(line, meta);
     } else if let Some(rest) = line.strip_prefix("MODEL ")
         && let Some(tok) = rest.split_ascii_whitespace().next()
         && let Ok(m) = tok.parse::<u16>()
     {
-        *current_model_num = m.max(1);
+        state.current_model_num = m.max(1);
+        state.ter_set.reset();
     }
 }
 
@@ -283,7 +686,7 @@ fn try_push_pdb_non_polymer_hetatm(
 #[inline]
 fn push_pdb_atom_line(
     line: &str,
-    current_model_num: u16,
+    state: &mut PdbStreamState,
     builders: &mut Vec<ChainModelBuilder>,
     hetatm_atoms: &mut Vec<HetatmHeavyAtom>,
 ) {
@@ -299,12 +702,30 @@ fn push_pdb_atom_line(
         return;
     }
 
+    let chain_ch = bytes.get(21).copied().unwrap_or(b'A');
+    let chain_norm = if chain_ch.is_ascii_whitespace() {
+        b'A'
+    } else {
+        chain_ch
+    };
+    let chain_buf = [chain_norm];
+
+    // Free amino acid HETATM ligands appearing after a chain's TER record must never append to
+    // the polymer chain; route directly to non-polymer HETATM extraction (`INV-S1B-7`).
+    if is_hetatm && state.ter_set.is_terminated(chain_norm) {
+        try_push_pdb_non_polymer_hetatm(bytes, alt_loc, state.current_model_num, hetatm_atoms);
+        return;
+    }
+
     let Some(residue) = parse_three_letter_residue_bytes(comp_bytes) else {
         if is_hetatm {
-            try_push_pdb_non_polymer_hetatm(bytes, alt_loc, current_model_num, hetatm_atoms);
+            try_push_pdb_non_polymer_hetatm(bytes, alt_loc, state.current_model_num, hetatm_atoms);
         }
         return;
     };
+    if !is_hetatm {
+        state.ter_set.record_polymer_chain(chain_norm);
+    }
 
     let slot_opt = BackboneAtomSlot::from_atom_name_bytes(atom_name_bytes);
     let chi_slot_opt = if slot_opt.is_none() {
@@ -313,18 +734,12 @@ fn push_pdb_atom_line(
         None
     };
     let is_coord_sc = slot_opt.is_none()
-        && current_model_num == 1
+        && state.current_model_num == 1
         && is_coordinating_sidechain_atom_bytes(atom_name_bytes);
     if slot_opt.is_none() && chi_slot_opt.is_none() && !is_coord_sc {
         return;
     }
 
-    let chain_ch = bytes.get(21).copied().unwrap_or(b'A');
-    let chain_buf = [if chain_ch.is_ascii_whitespace() {
-        b'A'
-    } else {
-        chain_ch
-    }];
     let Some(res_seq) = parse_i32_fast_bytes(&bytes[22..26])
         .or_else(|| crate::pdb_residues::decode_hybrid36_i32(&bytes[22..26]))
     else {
@@ -340,6 +755,14 @@ fn push_pdb_atom_line(
         return;
     };
 
+    let occ_q = if alt_loc == b' ' {
+        0
+    } else {
+        bytes
+            .get(54..60)
+            .and_then(parse_f32_fast_bytes)
+            .map_or(0, quantize_occupancy_bps)
+    };
     let hdr = ResidueAtomHeader {
         key: ResidueAccumulatorKey {
             seq_origin: SeqIdOrigin::AuthorResSeq,
@@ -347,9 +770,10 @@ fn push_pdb_atom_line(
             ins_code,
         },
         alt_loc,
+        occ_q,
         residue,
     };
-    let b_idx = resolve_or_create_builder_idx(builders, &chain_buf, current_model_num);
+    let b_idx = resolve_or_create_builder_idx(builders, &chain_buf, state.current_model_num);
     let builder = &mut builders[b_idx];
     if let Some(slot) = slot_opt {
         let b_factor = if builder.needs_b_factor(hdr, slot) {
@@ -383,15 +807,21 @@ pub fn parse_pdb_bytes(
     let mut meta = ExtractedStructureMeta::default();
     let mut builders: Vec<ChainModelBuilder> = Vec::new();
     let mut hetatm_atoms: Vec<HetatmHeavyAtom> = Vec::new();
-    let mut current_model_num: u16 = 1;
+    let mut state = PdbStreamState::default();
 
     for line in text.lines() {
         if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
-            push_pdb_atom_line(line, current_model_num, &mut builders, &mut hetatm_atoms);
+            if state.pending_dbref1.is_some() {
+                state.pending_dbref1 = None;
+            }
+            push_pdb_atom_line(line, &mut state, &mut builders, &mut hetatm_atoms);
         } else {
-            apply_pdb_metadata_line(line, &mut meta, &mut current_model_num);
+            apply_pdb_metadata_line(line, &mut meta, &mut state);
         }
     }
+
+    state.remark350.flush(&mut meta);
+    meta.finalize_extracted_metadata();
 
     Ok(group_builders_into_chains(
         builders,

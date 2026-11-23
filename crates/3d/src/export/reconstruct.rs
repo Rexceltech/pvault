@@ -128,16 +128,11 @@ pub(super) fn collect_export_residues(
                 let native_res = spec.native_residues[idx0];
                 let chis_opt = if active_res == native_res {
                     valid_chi.and_then(|frame| {
-                        let q_slice = frame.chi_angles(idx0);
-                        if q_slice.is_empty() {
-                            None
-                        } else {
-                            let cnt = q_slice.len().min(4);
-                            for (dst, q) in chi_buf.iter_mut().zip(q_slice.iter().take(cnt)) {
-                                *dst = q.to_radians();
-                            }
-                            Some(&chi_buf[..cnt])
-                        }
+                        crate::sidechain::extract_modeled_chi_radians_into(
+                            frame,
+                            idx0,
+                            &mut chi_buf,
+                        )
                     })
                 } else {
                     None

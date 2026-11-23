@@ -6,7 +6,7 @@ use super::accumulator::{
     BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ResidueAccumulatorKey,
     ResidueAtomHeader, SeqIdOrigin, hash_hetatm_instance_key, is_coordinating_sidechain_atom_bytes,
     is_hydrogen_atom_bytes, is_primary_hetatm_alt_loc, is_sulfur_sidechain_atom_bytes,
-    normalize_alt_loc_byte,
+    normalize_alt_loc_byte, quantize_occupancy_bps,
 };
 use super::ascii::{parse_f32_fast_bytes, parse_i32_fast_bytes, parse_u16_fast_bytes};
 use super::assembly::{ParsedAssemblyGenRule, ParsedAssemblyOper, Se3Transform};
@@ -14,7 +14,8 @@ use super::chain_builder::{
     ChainModelBuilder, group_builders_into_chains, resolve_or_create_builder_idx,
 };
 use super::entity_meta::{
-    ChainRefAlignment, ExtractedStructureMeta, count_mmcif_entity_poly_residues, is_uniprot_db_name,
+    ExtractedStructureMeta, MaQaMetricDef, MaQaMetricGlobalRow, RawStructRefSeqSegment,
+    count_mmcif_entity_poly_residues, is_plddt_metric_label, is_uniprot_db_name,
 };
 use crate::pdb_residues::{parse_three_letter_residue_bytes, trim_ascii_fast};
 use pvault_core::types::{
@@ -51,6 +52,7 @@ struct MmcifAtomSiteColumns {
     cartn_x: Option<u8>,
     cartn_y: Option<u8>,
     cartn_z: Option<u8>,
+    occupancy: Option<u8>,
     b_iso: Option<u8>,
     model_num: Option<u8>,
     sifts_acc: Option<u8>,
@@ -101,6 +103,7 @@ impl MmcifAtomSiteColumns {
             cartn_x: None,
             cartn_y: None,
             cartn_z: None,
+            occupancy: None,
             b_iso: None,
             model_num: None,
             sifts_acc: None,
@@ -141,6 +144,7 @@ impl MmcifAtomSiteColumns {
                 "_atom_site.Cartn_x" => cols.cartn_x = Some(idx),
                 "_atom_site.Cartn_y" => cols.cartn_y = Some(idx),
                 "_atom_site.Cartn_z" => cols.cartn_z = Some(idx),
+                "_atom_site.occupancy" => cols.occupancy = Some(idx),
                 "_atom_site.B_iso_or_equiv" => cols.b_iso = Some(idx),
                 "_atom_site.pdbx_PDB_model_num" => cols.model_num = Some(idx),
                 "_atom_site.pdbx_sifts_xref_db_acc" => cols.sifts_acc = Some(idx),
@@ -160,6 +164,7 @@ impl MmcifAtomSiteColumns {
             cols.cartn_x,
             cols.cartn_y,
             cols.cartn_z,
+            cols.occupancy,
             cols.model_num,
         ];
         cols.max_col_xyz = xyz_indices.into_iter().flatten().max().unwrap_or(0);
@@ -443,6 +448,7 @@ struct MmcifRowResidueKey<'a> {
     auth_seq_tok: &'a [u8],
     raw_ins_code: u8,
     alt_loc: u8,
+    occ_q: u16,
     comp_tok: &'a [u8],
     asym_tok: &'a [u8],
     model_tok: &'a [u8],
@@ -500,6 +506,7 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
                         ins_code: self.eff_ins_code,
                     },
                     alt_loc: key.alt_loc,
+                    occ_q: key.occ_q,
                     residue: res,
                 },
                 self.builder_idx,
@@ -540,6 +547,7 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
                     ins_code: eff_ins_code,
                 },
                 alt_loc: key.alt_loc,
+                occ_q: key.occ_q,
                 residue: parsed_res?,
             },
             b_idx,
@@ -615,6 +623,7 @@ struct MmcifRowDispatchFlags {
     same_res_continuation: bool,
     slot_bit: u8,
     alt_loc: u8,
+    occ_q: u16,
 }
 
 #[inline]
@@ -636,6 +645,7 @@ fn resolve_mmcif_row_residue<'a>(
                     ins_code: cursor.eff_ins_code,
                 },
                 alt_loc: flags.alt_loc,
+                occ_q: flags.occ_q,
                 residue: res,
             },
             cursor.builder_idx,
@@ -656,6 +666,7 @@ fn resolve_mmcif_row_residue<'a>(
         auth_seq_tok,
         raw_ins_code,
         alt_loc: flags.alt_loc,
+        occ_q: flags.occ_q,
         comp_tok,
         asym_tok,
         model_tok,
@@ -755,6 +766,14 @@ fn push_mmcif_atom_row<'a>(
         MmcifAtomKind::HetatmLigand => return,
     };
 
+    let occ_q = if alt_loc == b' ' {
+        0
+    } else {
+        MmcifAtomSiteColumns::tok(cols.occupancy, tokens)
+            .and_then(parse_f32_fast_bytes)
+            .map_or(0, quantize_occupancy_bps)
+    };
+
     let Some((hdr, builder_idx)) = resolve_mmcif_row_residue(
         cols,
         tokens,
@@ -763,6 +782,7 @@ fn push_mmcif_atom_row<'a>(
             same_res_continuation,
             slot_bit,
             alt_loc,
+            occ_q,
         },
         cursor,
         builders,
@@ -909,19 +929,28 @@ fn apply_mmcif_struct_ref_kv(key: &str, val: &str, meta: &mut ExtractedStructure
                 val.clone_into(&mut meta.db_code);
             }
         }
+        _ => return apply_mmcif_struct_ref_seq_kv(key, val, meta),
+    }
+    true
+}
+
+#[inline]
+fn apply_mmcif_struct_ref_seq_kv(key: &str, val: &str, meta: &mut ExtractedStructureMeta) -> bool {
+    let sseq = &mut meta.pending_scalar_struct_ref_seq;
+    match key {
         "_struct_ref_seq.ref_id" => {
-            if meta.pending_scalar_struct_ref_seq.ref_id.is_empty() {
-                val.clone_into(&mut meta.pending_scalar_struct_ref_seq.ref_id);
+            if sseq.seg.ref_id.is_empty() {
+                val.clone_into(&mut sseq.seg.ref_id);
             }
         }
         "_struct_ref_seq.pdbx_strand_id" | "_struct_ref_seq.strand_id" => {
-            if meta.pending_scalar_struct_ref_seq.strand_id.is_empty() {
-                val.clone_into(&mut meta.pending_scalar_struct_ref_seq.strand_id);
+            if sseq.strand_id.is_empty() {
+                val.clone_into(&mut sseq.strand_id);
             }
         }
         "_struct_ref_seq.pdbx_db_accession" => {
-            if meta.pending_scalar_struct_ref_seq.db_accession.is_empty() {
-                val.clone_into(&mut meta.pending_scalar_struct_ref_seq.db_accession);
+            if sseq.seg.db_accession.is_empty() {
+                val.clone_into(&mut sseq.seg.db_accession);
             }
             if meta.db_accession.is_empty() {
                 val.clone_into(&mut meta.db_accession);
@@ -929,46 +958,44 @@ fn apply_mmcif_struct_ref_kv(key: &str, val: &str, meta: &mut ExtractedStructure
         }
         "_struct_ref_seq.seq_db_align_begin" | "_struct_ref_seq.db_align_beg" => {
             let parsed = val.parse::<u16>().ok().filter(|&v| v > 0);
-            if meta
-                .pending_scalar_struct_ref_seq
-                .ref_align
-                .uniprot_db_start
-                .is_none()
-            {
-                meta.pending_scalar_struct_ref_seq
-                    .ref_align
-                    .uniprot_db_start = parsed;
+            if sseq.seg.db_align_beg.is_none() {
+                sseq.seg.db_align_beg = parsed;
             }
             if meta.ref_align.uniprot_db_start.is_none() {
                 meta.ref_align.uniprot_db_start = parsed;
             }
         }
+        "_struct_ref_seq.seq_db_align_end" | "_struct_ref_seq.db_align_end" => {
+            if sseq.seg.db_align_end.is_none() {
+                sseq.seg.db_align_end = val.parse::<u16>().ok().filter(|&v| v > 0);
+            }
+        }
         "_struct_ref_seq.seq_align_beg" => {
             let parsed = val.parse::<i32>().ok();
-            if meta
-                .pending_scalar_struct_ref_seq
-                .ref_align
-                .label_poly_pos
-                .is_none()
-            {
-                meta.pending_scalar_struct_ref_seq.ref_align.label_poly_pos = parsed;
+            if sseq.seg.seq_align_beg.is_none() {
+                sseq.seg.seq_align_beg = parsed;
             }
             if meta.ref_align.label_poly_pos.is_none() {
                 meta.ref_align.label_poly_pos = parsed;
             }
         }
+        "_struct_ref_seq.seq_align_end" => {
+            if sseq.seg.seq_align_end.is_none() {
+                sseq.seg.seq_align_end = val.parse::<i32>().ok();
+            }
+        }
         "_struct_ref_seq.pdbx_auth_seq_align_beg" | "_struct_ref_seq.auth_seq_align_beg" => {
             let parsed = val.parse::<i32>().ok();
-            if meta
-                .pending_scalar_struct_ref_seq
-                .ref_align
-                .auth_res_seq
-                .is_none()
-            {
-                meta.pending_scalar_struct_ref_seq.ref_align.auth_res_seq = parsed;
+            if sseq.seg.auth_seq_align_beg.is_none() {
+                sseq.seg.auth_seq_align_beg = parsed;
             }
             if meta.ref_align.auth_res_seq.is_none() {
                 meta.ref_align.auth_res_seq = parsed;
+            }
+        }
+        "_struct_ref_seq.pdbx_auth_seq_align_end" | "_struct_ref_seq.auth_seq_align_end" => {
+            if sseq.seg.auth_seq_align_end.is_none() {
+                sseq.seg.auth_seq_align_end = val.parse::<i32>().ok();
             }
         }
         _ => return false,
@@ -1016,8 +1043,25 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
         "_ma_target_ref_db_details.seq_label_begin" if meta.ref_align.label_poly_pos.is_none() => {
             meta.ref_align.label_poly_pos = val.parse::<i32>().ok();
         }
-        "_ma_qa_metric_global.metric_value" if meta.global_plddt.is_none() => {
-            meta.global_plddt = val.parse::<f32>().ok();
+        "_ma_qa_metric.id" if meta.pending_scalar_ma_qa_metric.id.is_empty() => {
+            val.clone_into(&mut meta.pending_scalar_ma_qa_metric.id);
+        }
+        "_ma_qa_metric.name" if meta.pending_scalar_ma_qa_metric.name.is_empty() => {
+            val.clone_into(&mut meta.pending_scalar_ma_qa_metric.name);
+        }
+        "_ma_qa_metric.type" if meta.pending_scalar_ma_qa_metric.metric_type.is_empty() => {
+            val.clone_into(&mut meta.pending_scalar_ma_qa_metric.metric_type);
+        }
+        "_ma_qa_metric_global.metric_id"
+            if meta.pending_scalar_ma_qa_global.metric_id.is_empty() =>
+        {
+            val.clone_into(&mut meta.pending_scalar_ma_qa_global.metric_id);
+        }
+        "_ma_qa_metric_global.model_id" if meta.pending_scalar_ma_qa_global.model_id.is_empty() => {
+            val.clone_into(&mut meta.pending_scalar_ma_qa_global.model_id);
+        }
+        "_ma_qa_metric_global.metric_value" if meta.pending_scalar_ma_qa_global.value.is_none() => {
+            meta.pending_scalar_ma_qa_global.value = val.parse::<f32>().ok();
         }
         "_refine.ls_d_res_high" | "_em_3d_reconstruction.resolution"
             if meta.resolution.is_none() =>
@@ -1095,6 +1139,8 @@ enum MmcifMetadataTableKind {
     StructRefSeq = 5,
     StructOperList = 6,
     StructAssemblyGen = 7,
+    MaQaMetric = 8,
+    MaQaMetricGlobal = 9,
 }
 
 impl MmcifMetadataTableKind {
@@ -1116,13 +1162,124 @@ impl MmcifMetadataTableKind {
             Some(Self::StructOperList)
         } else if col_tag.starts_with("_pdbx_struct_assembly_gen.") {
             Some(Self::StructAssemblyGen)
+        } else if col_tag.starts_with("_ma_qa_metric.") {
+            Some(Self::MaQaMetric)
+        } else if col_tag.starts_with("_ma_qa_metric_global.") {
+            Some(Self::MaQaMetricGlobal)
         } else {
             None
         }
     }
 }
 
-/// Column offsets for the 6 standard entity/xref `mmCIF` metadata `loop_` tables.
+/// Dedicated column offsets for `_struct_ref_seq` (`INV-S1B-7`).
+#[derive(Copy, Clone, Debug)]
+struct MmcifStructRefSeqTable {
+    num_cols: u8,
+    ref_id: Option<u8>,
+    strand_id: Option<u8>,
+    db_acc: Option<u8>,
+    seq_align_beg: Option<u8>,
+    seq_align_end: Option<u8>,
+    auth_seq_align_beg: Option<u8>,
+    auth_seq_align_end: Option<u8>,
+    db_align_beg: Option<u8>,
+    db_align_end: Option<u8>,
+}
+
+impl MmcifStructRefSeqTable {
+    fn from_headers(headers: &[&str]) -> Option<Self> {
+        let num_cols = u8::try_from(headers.len()).ok()?;
+        if num_cols == 0 {
+            return None;
+        }
+        let mut t = Self {
+            num_cols,
+            ref_id: None,
+            strand_id: None,
+            db_acc: None,
+            seq_align_beg: None,
+            seq_align_end: None,
+            auth_seq_align_beg: None,
+            auth_seq_align_end: None,
+            db_align_beg: None,
+            db_align_end: None,
+        };
+        for (i, &h) in headers.iter().enumerate() {
+            let idx = u8::try_from(i).ok()?;
+            match h {
+                "_struct_ref_seq.ref_id" => t.ref_id = Some(idx),
+                "_struct_ref_seq.pdbx_strand_id" | "_struct_ref_seq.strand_id"
+                    if t.strand_id.is_none() =>
+                {
+                    t.strand_id = Some(idx);
+                }
+                "_struct_ref_seq.pdbx_db_accession" => t.db_acc = Some(idx),
+                "_struct_ref_seq.seq_align_beg" => t.seq_align_beg = Some(idx),
+                "_struct_ref_seq.seq_align_end" => t.seq_align_end = Some(idx),
+                "_struct_ref_seq.pdbx_auth_seq_align_beg"
+                | "_struct_ref_seq.auth_seq_align_beg"
+                    if t.auth_seq_align_beg.is_none() =>
+                {
+                    t.auth_seq_align_beg = Some(idx);
+                }
+                "_struct_ref_seq.pdbx_auth_seq_align_end"
+                | "_struct_ref_seq.auth_seq_align_end"
+                    if t.auth_seq_align_end.is_none() =>
+                {
+                    t.auth_seq_align_end = Some(idx);
+                }
+                "_struct_ref_seq.seq_db_align_begin" | "_struct_ref_seq.db_align_beg"
+                    if t.db_align_beg.is_none() =>
+                {
+                    t.db_align_beg = Some(idx);
+                }
+                "_struct_ref_seq.seq_db_align_end" | "_struct_ref_seq.db_align_end"
+                    if t.db_align_end.is_none() =>
+                {
+                    t.db_align_end = Some(idx);
+                }
+                _ => {}
+            }
+        }
+        Some(t)
+    }
+
+    fn apply_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        let Some(strand) = MmcifStandardMetaTable::cell(self.strand_id, row) else {
+            return;
+        };
+        let ref_id = MmcifStandardMetaTable::cell(self.ref_id, row).unwrap_or("");
+        let db_acc = MmcifStandardMetaTable::cell(self.db_acc, row).unwrap_or("");
+        let db_align_beg = MmcifStandardMetaTable::cell(self.db_align_beg, row)
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&v| v > 0);
+        let db_align_end = MmcifStandardMetaTable::cell(self.db_align_end, row)
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&v| v > 0);
+        let seq_align_beg = MmcifStandardMetaTable::cell(self.seq_align_beg, row)
+            .and_then(|v| v.parse::<i32>().ok());
+        let seq_align_end = MmcifStandardMetaTable::cell(self.seq_align_end, row)
+            .and_then(|v| v.parse::<i32>().ok());
+        let auth_seq_align_beg = MmcifStandardMetaTable::cell(self.auth_seq_align_beg, row)
+            .and_then(|v| v.parse::<i32>().ok());
+        let auth_seq_align_end = MmcifStandardMetaTable::cell(self.auth_seq_align_end, row)
+            .and_then(|v| v.parse::<i32>().ok());
+        let ce = meta.upsert_chain_mut(strand);
+        ce.raw_ref_segments.push(RawStructRefSeqSegment {
+            ref_id: ref_id.to_owned(),
+            db_accession: db_acc.to_owned(),
+            seq_align_beg,
+            seq_align_end,
+            auth_seq_align_beg,
+            auth_seq_align_end,
+            db_align_beg,
+            db_align_end,
+        });
+    }
+}
+
+/// Column offsets for standard entity/xref/ModelCIF QA `mmCIF` metadata `loop_` tables.
 #[derive(Copy, Clone, Debug)]
 struct MmcifStandardMetaTable {
     kind: MmcifMetadataTableKind,
@@ -1132,8 +1289,6 @@ struct MmcifStandardMetaTable {
     col_c: Option<u8>,
     col_d: Option<u8>,
     col_e: Option<u8>,
-    col_f: Option<u8>,
-    col_g: Option<u8>,
 }
 
 /// Column offsets for `_pdbx_struct_oper_list` (`13` matrix/vector/id columns).
@@ -1266,6 +1421,7 @@ impl MmcifAssemblyGenTable {
 #[derive(Copy, Clone, Debug)]
 enum MmcifMetaLoopTable {
     Standard(MmcifStandardMetaTable),
+    StructRefSeq(MmcifStructRefSeqTable),
     StructOperList(MmcifOperListTable),
     StructAssemblyGen(MmcifAssemblyGenTable),
 }
@@ -1275,6 +1431,7 @@ impl MmcifMetaLoopTable {
     const fn num_cols(&self) -> u8 {
         match self {
             Self::Standard(t) => t.num_cols,
+            Self::StructRefSeq(t) => t.num_cols,
             Self::StructOperList(t) => t.num_cols,
             Self::StructAssemblyGen(t) => t.num_cols,
         }
@@ -1282,6 +1439,9 @@ impl MmcifMetaLoopTable {
 
     fn from_headers(kind: MmcifMetadataTableKind, headers: &[&str]) -> Option<Self> {
         match kind {
+            MmcifMetadataTableKind::StructRefSeq => {
+                MmcifStructRefSeqTable::from_headers(headers).map(Self::StructRefSeq)
+            }
             MmcifMetadataTableKind::StructOperList => {
                 MmcifOperListTable::from_headers(headers).map(Self::StructOperList)
             }
@@ -1295,6 +1455,7 @@ impl MmcifMetaLoopTable {
     fn apply_row(&self, row: &[String], meta: &mut ExtractedStructureMeta) {
         match self {
             Self::Standard(t) => t.apply_row(row, meta),
+            Self::StructRefSeq(t) => t.apply_row(row, meta),
             Self::StructOperList(t) => t.apply_row(row, meta),
             Self::StructAssemblyGen(t) => t.apply_row(row, meta),
         }
@@ -1315,8 +1476,6 @@ impl MmcifStandardMetaTable {
             col_c: None,
             col_d: None,
             col_e: None,
-            col_f: None,
-            col_g: None,
         };
         for (i, &h) in headers.iter().enumerate() {
             let idx = u8::try_from(i).ok()?;
@@ -1326,7 +1485,8 @@ impl MmcifStandardMetaTable {
                 | (MmcifMetadataTableKind::EntitySrcNat, "_entity_src_nat.entity_id")
                 | (MmcifMetadataTableKind::EntitySrcGen, "_entity_src_gen.entity_id")
                 | (MmcifMetadataTableKind::StructRef, "_struct_ref.id")
-                | (MmcifMetadataTableKind::StructRefSeq, "_struct_ref_seq.ref_id") => {
+                | (MmcifMetadataTableKind::MaQaMetric, "_ma_qa_metric.id")
+                | (MmcifMetadataTableKind::MaQaMetricGlobal, "_ma_qa_metric_global.metric_id") => {
                     table.col_a = Some(idx);
                 }
                 (MmcifMetadataTableKind::Entity, "_entity.pdbx_description")
@@ -1336,13 +1496,11 @@ impl MmcifStandardMetaTable {
                     MmcifMetadataTableKind::EntitySrcGen,
                     "_entity_src_gen.pdbx_gene_src_ncbi_taxonomy_id",
                 )
-                | (MmcifMetadataTableKind::StructRef, "_struct_ref.entity_id") => {
+                | (MmcifMetadataTableKind::StructRef, "_struct_ref.entity_id")
+                | (MmcifMetadataTableKind::MaQaMetric, "_ma_qa_metric.name")
+                | (MmcifMetadataTableKind::MaQaMetricGlobal, "_ma_qa_metric_global.model_id") => {
                     table.col_b = Some(idx);
                 }
-                (
-                    MmcifMetadataTableKind::StructRefSeq,
-                    "_struct_ref_seq.pdbx_strand_id" | "_struct_ref_seq.strand_id",
-                ) if table.col_b.is_none() => table.col_b = Some(idx),
                 (
                     MmcifMetadataTableKind::EntitySrcNat,
                     "_entity_src_nat.pdbx_organism_scientific",
@@ -1356,7 +1514,9 @@ impl MmcifStandardMetaTable {
                     "_entity_poly.pdbx_seq_one_letter_code_can",
                 )
                 | (MmcifMetadataTableKind::StructRef, "_struct_ref.db_name")
-                | (MmcifMetadataTableKind::StructRefSeq, "_struct_ref_seq.pdbx_db_accession") => {
+                | (MmcifMetadataTableKind::MaQaMetric, "_ma_qa_metric.type")
+                | (MmcifMetadataTableKind::MaQaMetricGlobal, "_ma_qa_metric_global.metric_value") =>
+                {
                     table.col_c = Some(idx);
                 }
                 (MmcifMetadataTableKind::EntitySrcGen, "_entity_src_gen.pdbx_gene_src_gene")
@@ -1367,23 +1527,9 @@ impl MmcifStandardMetaTable {
                 (
                     MmcifMetadataTableKind::EntitySrcNat,
                     "_entity_src_nat.gene_src_gene" | "_entity_src_nat.pdbx_gene_src_gene",
-                )
-                | (
-                    MmcifMetadataTableKind::StructRefSeq,
-                    "_struct_ref_seq.seq_db_align_begin" | "_struct_ref_seq.db_align_beg",
                 ) if table.col_d.is_none() => table.col_d = Some(idx),
                 (MmcifMetadataTableKind::StructRef, "_struct_ref.pdbx_db_accession") => {
                     table.col_e = Some(idx);
-                }
-                (MmcifMetadataTableKind::StructRefSeq, "_struct_ref_seq.seq_align_beg") => {
-                    table.col_f = Some(idx);
-                }
-                (
-                    MmcifMetadataTableKind::StructRefSeq,
-                    "_struct_ref_seq.pdbx_auth_seq_align_beg"
-                    | "_struct_ref_seq.auth_seq_align_beg",
-                ) if table.col_g.is_none() => {
-                    table.col_g = Some(idx);
                 }
                 _ => {}
             }
@@ -1404,9 +1550,42 @@ impl MmcifStandardMetaTable {
                 self.apply_entity_src_row(row, meta);
             }
             MmcifMetadataTableKind::StructRef => self.apply_struct_ref_row(row, meta),
-            MmcifMetadataTableKind::StructRefSeq => self.apply_struct_ref_seq_row(row, meta),
-            MmcifMetadataTableKind::StructOperList | MmcifMetadataTableKind::StructAssemblyGen => {}
+            MmcifMetadataTableKind::MaQaMetric => self.apply_ma_qa_metric_row(row, meta),
+            MmcifMetadataTableKind::MaQaMetricGlobal => {
+                self.apply_ma_qa_metric_global_row(row, meta);
+            }
+            MmcifMetadataTableKind::StructRefSeq
+            | MmcifMetadataTableKind::StructOperList
+            | MmcifMetadataTableKind::StructAssemblyGen => {}
         }
+    }
+
+    fn apply_ma_qa_metric_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        let Some(id) = Self::cell(self.col_a, row) else {
+            return;
+        };
+        let name = Self::cell(self.col_b, row).unwrap_or("");
+        let mtype = Self::cell(self.col_c, row).unwrap_or("");
+        let is_plddt = is_plddt_metric_label(name) || is_plddt_metric_label(mtype);
+        if !meta.ma_qa_metrics.iter().any(|m| m.id == id) {
+            meta.ma_qa_metrics.push(MaQaMetricDef {
+                id: id.to_owned(),
+                is_plddt,
+            });
+        }
+    }
+
+    fn apply_ma_qa_metric_global_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        let Some(value) = Self::cell(self.col_c, row).and_then(|s| s.parse::<f32>().ok()) else {
+            return;
+        };
+        let metric_id = Self::cell(self.col_a, row).unwrap_or("").to_owned();
+        let model_id = Self::cell(self.col_b, row).unwrap_or("").to_owned();
+        meta.ma_qa_global_rows.push(MaQaMetricGlobalRow {
+            metric_id,
+            model_id,
+            value,
+        });
     }
 
     fn apply_entity_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
@@ -1524,49 +1703,6 @@ impl MmcifStandardMetaTable {
             if !db_code.is_empty() && meta.db_code.is_empty() {
                 db_code.clone_into(&mut meta.db_code);
             }
-        }
-    }
-
-    fn apply_struct_ref_seq_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
-        let Some(strand) = Self::cell(self.col_b, row) else {
-            return;
-        };
-        let ref_id = Self::cell(self.col_a, row).unwrap_or("");
-        let db_acc = Self::cell(self.col_c, row).unwrap_or("");
-        let db_align_beg = Self::cell(self.col_d, row)
-            .and_then(|v| v.parse::<u16>().ok())
-            .filter(|&v| v > 0);
-        let seq_align_beg = Self::cell(self.col_f, row).and_then(|v| v.parse::<i32>().ok());
-        let auth_seq_align_beg = Self::cell(self.col_g, row).and_then(|v| v.parse::<i32>().ok());
-        let cand_align = ChainRefAlignment {
-            label_poly_pos: seq_align_beg,
-            auth_res_seq: auth_seq_align_beg,
-            uniprot_db_start: db_align_beg,
-        };
-        let ref_is_unp = ref_id.is_empty()
-            || meta
-                .struct_refs
-                .iter()
-                .find(|r| r.ref_id == ref_id)
-                .is_none_or(|r| r.is_uniprot);
-        let ce = meta.upsert_chain_mut(strand);
-        if ce.ref_id.is_empty() && !ref_id.is_empty() {
-            ref_id.clone_into(&mut ce.ref_id);
-        }
-        if !ref_is_unp {
-            return;
-        }
-        if ce.db_accession.is_empty() && !db_acc.is_empty() {
-            db_acc.clone_into(&mut ce.db_accession);
-        }
-        if ce.db_accession.is_empty()
-            || db_acc.is_empty()
-            || ce.db_accession.eq_ignore_ascii_case(db_acc)
-        {
-            ce.ref_align.merge_earliest(cand_align);
-        }
-        if meta.ref_align.uniprot_db_start.is_none() {
-            meta.ref_align.merge_earliest(cand_align);
         }
     }
 }
@@ -1988,7 +2124,7 @@ pub fn parse_mmcif_bytes(
             .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
     }
 
-    meta.finalize_scalar_entity_sources();
+    meta.finalize_extracted_metadata();
 
     Ok(group_builders_into_chains(
         builders,
