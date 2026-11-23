@@ -1150,3 +1150,96 @@ fn wave4a_req5_chimera_composite_3d_domains_p1d_fallback_and_full_g4s_linker() {
         ch2.inter_domain_linkers
     );
 }
+
+#[test]
+fn wave4a_req1_band2_rejects_short_motif_overlap_and_never_downgrades_centroid() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // 1. Short semi-global motif overlap guard (`INV-W1C-2` >= 75% pairwise coverage):
+    //    Query (120 aa) has 1 internal deletion + 2 conserved substitutions vs. centroid (121 aa,
+    //    ~97.5% id), while a fuzzy-length decoy member (122 aa) shares ONLY a 20-aa identical motif
+    //    with the query (100% local identity over 20/122 = 16% coverage). Band 2 MUST reject the
+    //    decoy, and `evaluate_construct_relative_to_parent_glocal` must NOT short-circuit to 0 ΔE!
+    let mut cent_bytes = make_diverse_protein(121, 41);
+    cent_bytes[30] = b'W';
+    cent_bytes[31] = b'Y';
+    let cent_str = std::str::from_utf8(&cent_bytes).unwrap();
+
+    // Query deletes position 60 (1 internal indel) and mutates 30 (W->D) & 31 (Y->P).
+    let mut query_bytes = Vec::with_capacity(120);
+    query_bytes.extend_from_slice(&cent_bytes[..60]);
+    query_bytes.extend_from_slice(&cent_bytes[61..]);
+    query_bytes[30] = b'D';
+    query_bytes[31] = b'P';
+    let query_str = std::str::from_utf8(&query_bytes).unwrap();
+
+    // Decoy member (122 aa): completely unrelated except for an exact 20-aa substring copied from query[0..20].
+    let mut decoy_bytes = make_diverse_protein(122, 99);
+    decoy_bytes[100..120].copy_from_slice(&query_bytes[0..20]);
+    let decoy_str = std::str::from_utf8(&decoy_bytes).unwrap();
+
+    // Lower-identity fuzzy member (122 aa, ~91% id with 2 internal indels) must NOT override
+    // the higher-identity ~97.5% centroid either!
+    let mut low_fuzzy_aligned = cent_bytes.clone();
+    low_fuzzy_aligned.push(b'G');
+    for col in [5, 12, 22, 40, 48, 70, 80, 90, 100, 110] {
+        low_fuzzy_aligned[col] = if low_fuzzy_aligned[col] == b'A' {
+            b'V'
+        } else {
+            b'A'
+        };
+    }
+    let low_fuzzy_str = std::str::from_utf8(&low_fuzzy_aligned).unwrap();
+
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID BAND2_GUARD\n#=GF AC PF99201.1\n");
+    let _ = writeln!(sto, "CENT_REF/1-121      {cent_str}-");
+    let _ = writeln!(sto, "MOTIF_DECOY/1-122   {decoy_str}");
+    let _ = writeln!(sto, "LOW_FUZZY/1-122     {low_fuzzy_str}");
+    for i in 0..16usize {
+        let mut mem = cent_bytes.clone();
+        let r = make_diverse_protein(121, 5000 + i);
+        for col in 0..121usize {
+            if col != 30 && col != 31 && (col + i) % 5 == 0 {
+                mem[col] = r[col];
+            }
+        }
+        let _ = writeln!(
+            sto,
+            "CLADE_M{i:02}/1-121      {}-",
+            std::str::from_utf8(&mem).unwrap()
+        );
+    }
+    sto.push_str("//\n");
+
+    let svc = build_service_with_optional_p3d(tmp.path(), &sto, Vec::new());
+    let fasta = format!(">mut_q\n{query_str}");
+    let mut q = ConstructAuditQuery::new(&fasta);
+    q.include_epistasis = true;
+    let rep = svc.audit_construct(&q).expect("band2 guard audit");
+    let fit = rep.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("centroid-anchored fitness scored");
+    assert_eq!(
+        fit.reference_accession.as_deref(),
+        Some("CENT_REF/1-121"),
+        "Band 2 must keep higher-identity CENT_REF rather than downgrading to MOTIF_DECOY or LOW_FUZZY: {fit:?}"
+    );
+    assert!(
+        fit.mutated_positions >= 3 && fit.delta_e_total < -1.0,
+        "Short motif decoy must NEVER zero out real mutations or ΔE: {fit:?}"
+    );
+
+    // Direct core check: `evaluate_construct_relative_to_parent_glocal` never short-circuits a
+    // partial 20-aa motif overlap to ΔE = 0.0 / NearlyNeutral.
+    let cid = ClusterId::new(0).expect("cid0");
+    let (_prof, hoisted) = svc
+        .build_hoisted_epistasis_table_with_clade_and_given_3d(cid, None, 16, 8, None)
+        .expect("hoisted");
+    let partial_fit = hoisted
+        .evaluate_construct_relative_to_parent_glocal(&parse_res(query_str), &parse_res(decoy_str));
+    assert!(
+        partial_fit.delta_e_total != 0.0
+            || partial_fit.effect_class != Some(MutationalEffectClass::NearlyNeutral),
+        "Partial 20-aa motif overlap must NOT short-circuit evaluate_construct_relative_to_parent_glocal to 0 ΔE / NearlyNeutral: {partial_fit:?}"
+    );
+}

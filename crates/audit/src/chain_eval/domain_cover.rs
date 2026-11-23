@@ -13,7 +13,7 @@ use pvault_core::biophysics::{
 };
 use pvault_core::epistasis::{
     ColumnEpistasisReport, ConstructFitnessSummary, EpistasisGatingMode, MutationalEffectClass,
-    compute_pairwise_indel_consistent_identity,
+    PairwiseIndelIdentity, compute_pairwise_indel_consistent_identity,
 };
 use pvault_core::types::{
     CentroidCol0, ClusterId, Construct, ConstructDefect, ConstructPos1, FrameProjection, Residue,
@@ -1345,15 +1345,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         seq_range: std::ops::Range<u32>,
         mature_residues: &[Residue],
-        centroid_pct: f32,
+        centroid_pair: PairwiseIndelIdentity,
         scratch: &mut Vec<Residue>,
     ) -> ClusterParentMatch {
         let reader = self.reader();
         let view = reader.index_view();
         let mature_len = mature_residues.len();
+        let centroid_pct = centroid_pair.pct_id();
         let max_len_diff = (mature_len / 20).max(6);
         let mut cluster_cache = None;
-        let mut best_fuzzy: Option<(f32, SeqId, Vec<Residue>)> = None;
+        let mut best_fuzzy: Option<(f32, u16, SeqId, Vec<Residue>)> = None;
         let mut checked = 0usize;
         for raw_id in seq_range.skip(1) {
             if checked >= MAX_FUZZY_LEN_PARENT_PROBES {
@@ -1377,18 +1378,32 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let pair = compute_pairwise_indel_consistent_identity(mature_residues, scratch);
+            // Enforce symmetric `INV-W1C-2` (`>= 75%` pairwise aligned coverage) so a short
+            // semi-global motif/substring overlap can never hijack parent anchoring.
+            let max_len = mature_len.max(scratch.len());
+            if usize::from(pair.aligned_positions).saturating_mul(4) < max_len.saturating_mul(3) {
+                continue;
+            }
             let pct = pair.pct_id();
             if pct >= MIN_PARENT_FITNESS_IDENTITY_PCT
-                && best_fuzzy.as_ref().is_none_or(|&(prev_pct, prev_sid, _)| {
-                    pct.total_cmp(&prev_pct)
-                        .then_with(|| prev_sid.cmp(&sid))
-                        .is_gt()
-                })
+                && best_fuzzy
+                    .as_ref()
+                    .is_none_or(|&(prev_pct, prev_indels, prev_sid, _)| {
+                        pct.total_cmp(&prev_pct)
+                            .then_with(|| prev_indels.cmp(&pair.internal_indel_positions))
+                            .then_with(|| prev_sid.cmp(&sid))
+                            .is_gt()
+                    })
             {
-                best_fuzzy = Some((pct, sid, scratch.clone()));
+                best_fuzzy = Some((pct, pair.internal_indel_positions, sid, scratch.clone()));
             }
         }
-        if let Some((best_pct, best_sid, best_seq)) = best_fuzzy {
+        if let Some((best_pct, best_indels, best_sid, best_seq)) = best_fuzzy
+            && (centroid_pct < MIN_PARENT_FITNESS_IDENTITY_PCT
+                || best_pct > centroid_pct + 0.05
+                || (best_indels < centroid_pair.internal_indel_positions
+                    && best_pct >= centroid_pct - 0.05))
+        {
             ClusterParentMatch::HighIdentityMember {
                 accession: reader.metadata().get_accession(best_sid).ok(),
                 residues: best_seq,
@@ -1472,8 +1487,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )]
             let best_pct = (best_ex as f32) * 100.0 / (mature_residues.len() as f32);
             if centroid_pct < MIN_PARENT_FITNESS_IDENTITY_PCT
-                || centroid_pair.internal_indel_positions > 0
                 || best_pct > centroid_pct + 0.05
+                || (centroid_pair.internal_indel_positions > 0 && best_pct >= centroid_pct - 0.05)
             {
                 return ClusterParentMatch::HighIdentityMember {
                     accession: reader.metadata().get_accession(best_sid).ok(),
@@ -1493,7 +1508,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pct_id: centroid_pct,
             };
         }
-        self.scan_fuzzy_length_parent_band(seq_range, mature_residues, centroid_pct, &mut scratch)
+        self.scan_fuzzy_length_parent_band(seq_range, mature_residues, centroid_pair, &mut scratch)
     }
 
     pub(super) fn resolve_chain_clade_and_epistasis(

@@ -1324,10 +1324,26 @@ impl HoistedClusterEpistasisTable {
         {
             return ConstructFitnessSummary::default();
         }
+        if construct_residues == parent_residues {
+            return ConstructFitnessSummary {
+                mutated_positions: 0,
+                delta_e_indep: 0.0,
+                delta_e_epistatic: 0.0,
+                delta_e_total: 0.0,
+                effect_class: Some(MutationalEffectClass::NearlyNeutral),
+                reference_accession: None,
+                reference_pct_id: 100.0,
+            };
+        }
         let pair_id =
             compute_pairwise_indel_consistent_identity(construct_residues, parent_residues);
+        if pair_id.alignment_denominator() == 0 {
+            return ConstructFitnessSummary::default();
+        }
         let reference_pct_id = pair_id.pct_id_rounded_1dp();
-        if pair_id.total_mutated_positions == 0 && pair_id.aligned_positions > 0 {
+        let min_len = construct_residues.len().min(parent_residues.len());
+        if pair_id.total_mutated_positions == 0 && usize::from(pair_id.aligned_positions) == min_len
+        {
             return ConstructFitnessSummary {
                 mutated_positions: 0,
                 delta_e_indep: 0.0,
