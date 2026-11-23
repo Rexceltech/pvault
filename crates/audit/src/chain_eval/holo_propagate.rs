@@ -891,7 +891,12 @@ fn experimental_entry_key_for_cid(
     cid: P3dChainId,
     prefer_assembly_fastpath: bool,
 ) -> ExperimentalEntryKey {
-    if prefer_assembly_fastpath && let Some(eid) = p3d_view.assembly_entry_id(cid) {
+    if prefer_assembly_fastpath
+        && p3d_view
+            .chain_assembly_meta(cid)
+            .is_some_and(|m| m.has_assembly1_meta() && m.in_assembly1())
+        && let Some(eid) = p3d_view.assembly_entry_id(cid)
+    {
         return ExperimentalEntryKey::AssemblyEntry(eid);
     }
     if let Some(sid) = SeqId::new(cid.get())

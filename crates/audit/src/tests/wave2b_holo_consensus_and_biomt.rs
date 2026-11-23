@@ -1012,3 +1012,108 @@ fn disconnected_biomt_and_identity_biomt_asu_chains_are_pruned_by_inv2_and_never
     assert_eq!(rep.novelty_status, ConstructNoveltyStatus::NovelComplex);
     assert!(rep.shared_pdb_assemblies.is_empty());
 }
+
+#[test]
+fn unannotated_legacy_pdb_per_chain_eids_collapse_to_single_entry_below_ten() {
+    let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID LegacyConsensusFam\nP9LEG0 {seq}\n//\n");
+    let legacy_op_flags = ASM_OP_ASU_IDENTICAL | ASM_OP_CONFORMER_RMSD_OK;
+
+    // 9 distinct experimental PDB entries (< 10, so consensus MUST stay Inactive):
+    // - Entry 1 (`1LEG`): unannotated legacy PDB (`RawChainAssemblyMeta::EMPTY`) with TWO
+    //   retained chains assigned DISTINCT per-chain `assembly_entry_id`s (`Some(0)` & `Some(1)`),
+    //   where `1LEG_A` binds `HEM` (resolution 1.50 A so it is selected as `primary_3d`).
+    // - Entry 2 (`2LEG`): unannotated legacy PDB (`RawChainAssemblyMeta::EMPTY`) with mixed
+    //   `Some(2)` (`2LEG_A`) and `None` (`2LEG_B`).
+    // - Entries 3..=9 (`3LEG`..`9LEG`): 7 apo experimental monomers.
+    // Without `has_assembly1_meta() && in_assembly1()` gating on the `AssemblyEntry` fast path,
+    // `1LEG` (2 keys) + `2LEG` (2 keys) + 7 = 11 >= 10 would falsely activate the gate and reject
+    // `1LEG_A`'s `HEM` (1/11 < 10%). With the gate, distinct PDB count is 9 < 10, preserving `HEM`.
+    let mut chains = vec![
+        TestP3dEntry {
+            chain: build_synth_p3d_chain(SynthChainSpec {
+                acc: "1LEG_A",
+                sec: Some("P9LEG0"),
+                seq,
+                span_start: 0,
+                source: StructureSource::WwPdb,
+                resolution: Some(1.50),
+                offset: [0.0, 0.0, 0.0],
+                bound_cofactors: vec![CofactorCode::from_ascii_const(b"HEM")],
+                contact_positions: vec![17, 18, 19, 20],
+            }),
+            asm: Some((RawChainAssemblyMeta::EMPTY, Some(0))),
+        },
+        TestP3dEntry {
+            chain: build_synth_p3d_chain(SynthChainSpec {
+                acc: "1LEG_B",
+                sec: Some("P9LEG0"),
+                seq,
+                span_start: 0,
+                source: StructureSource::WwPdb,
+                resolution: Some(1.90),
+                offset: [10.0, 0.0, 0.0],
+                bound_cofactors: Vec::new(),
+                contact_positions: Vec::new(),
+            }),
+            asm: Some((RawChainAssemblyMeta::EMPTY, Some(1))),
+        },
+        TestP3dEntry {
+            chain: build_synth_p3d_chain(SynthChainSpec {
+                acc: "2LEG_A",
+                sec: Some("P9LEG0"),
+                seq,
+                span_start: 0,
+                source: StructureSource::WwPdb,
+                resolution: Some(1.90),
+                offset: [0.0, 0.0, 0.0],
+                bound_cofactors: Vec::new(),
+                contact_positions: Vec::new(),
+            }),
+            asm: Some((RawChainAssemblyMeta::EMPTY, Some(2))),
+        },
+        TestP3dEntry {
+            chain: build_synth_p3d_chain(SynthChainSpec {
+                acc: "2LEG_B",
+                sec: Some("P9LEG0"),
+                seq,
+                span_start: 0,
+                source: StructureSource::WwPdb,
+                resolution: Some(1.90),
+                offset: [10.0, 0.0, 0.0],
+                bound_cofactors: Vec::new(),
+                contact_positions: Vec::new(),
+            }),
+            asm: Some((RawChainAssemblyMeta::EMPTY, None)),
+        },
+    ];
+    for idx in 3..=9u32 {
+        chains.push(plain_exp_entry(
+            &format!("{idx}LEG_A"),
+            Some("P9LEG0"),
+            seq,
+            0,
+            2.00,
+        ));
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let svc = build_service_with_entries(
+        tmp.path(),
+        &sto,
+        &[
+            vec![make_biomt_op(0, "C", [5.5, 0.0, 0.0], legacy_op_flags)],
+            vec![make_biomt_op(1, "D", [5.5, 0.0, 0.0], legacy_op_flags)],
+            vec![make_biomt_op(2, "C", [5.5, 0.0, 0.0], legacy_op_flags)],
+        ],
+        chains,
+    );
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(">LEG\n{seq}\n")))
+        .expect("legacy consensus audit");
+    assert!(
+        rep.cofactors.iter().any(|c| c.label == "HEM"),
+        "9 distinct PDB entries (including unannotated legacy multi-eid entries) must stay < 10 and preserve HEM: {:?}",
+        rep.cofactors
+    );
+}
