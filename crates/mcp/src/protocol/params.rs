@@ -301,7 +301,7 @@ pub enum SearchMode {
     #[default]
     #[serde(alias = "sequence_1d", alias = "homolog")]
     HomologAlign = 1,
-    #[serde(alias = "3di", alias = "structural_3di")]
+    #[serde(rename = "structural_3di", alias = "3di")]
     Structural3Di = 2,
 }
 

@@ -157,7 +157,7 @@
             "description": "Mode.",
             "enum": [
               "homolog_align",
-              "structural3_di"
+              "structural_3di"
             ],
             "type": "string"
           },

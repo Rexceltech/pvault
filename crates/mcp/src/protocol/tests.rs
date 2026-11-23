@@ -33,6 +33,10 @@ fn test_explain_schema_and_param_deserialization_parity() {
         serde_json::from_value(json!({ "query": "MKVLWAALLV", "mode": "homolog_align" }))
             .expect("SearchHomologsParams deserializes without explain");
     assert_eq!(search.query, "MKVLWAALLV");
+    assert_eq!(
+        serde_json::to_value(SearchMode::Structural3Di).expect("serialize SearchMode"),
+        json!("structural_3di")
+    );
 
     let q_params: QueryParams = serde_json::from_value(json!({
         "query": "FROM default WHERE len >= 50",
@@ -113,6 +117,13 @@ fn test_explain_schema_and_param_deserialization_parity() {
         if name == "pvault_materialize_msa" {
             assert!(!props.contains_key("min_pct_id"));
             assert!(!props.contains_key("min_cov"));
+        }
+        if name == "pvault_search_homologs" {
+            assert_eq!(
+                props["mode"]["enum"],
+                json!(["homolog_align", "structural_3di"]),
+                "pvault_search_homologs.mode enum must match SearchMode::as_str()"
+            );
         }
         if name == "pvault_measure_3d_geometry" {
             assert!(!props.contains_key("where"));
