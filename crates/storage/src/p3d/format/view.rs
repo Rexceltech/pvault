@@ -12,10 +12,10 @@ use crate::syncmer_index::SyncmerIndexView;
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::types::{
     P3dChainId, P3dSectionKind, PV3D_SIDECAR_MAGIC, ProvenanceView, RawAssemblyOp,
-    RawChainAssemblyMeta, RawConformationEntry, RawP3dChainEntry, STATE3DI_CHECKPOINT_STRIDE,
-    SidecarHeader, SidecarKind, SoaStructure3dView, StructureSource,
-    expected_legacy_soa_structure3d_byte_len, expected_soa_structure3d_byte_len,
-    is_valid_soa_section4_tail_len,
+    RawChainAssemblyMeta, RawConformationEntry, RawP3dChainEntry, RawRefSeqSegment,
+    RefSegmentTarget, STATE3DI_CHECKPOINT_STRIDE, SidecarHeader, SidecarKind, SoaStructure3dView,
+    StructureSource, expected_legacy_soa_structure3d_byte_len, expected_soa_structure3d_byte_len,
+    is_valid_soa_section4_tail_len, validate_chain_ref_segments_bijection,
 };
 
 /// Maximum number of `.p3d` chains validated via full $O(N_{\text{chains}})$ relational scan
@@ -83,6 +83,7 @@ impl<'a> P3dPinnedIndexView<'a> {
         if !soa_3d.has_cofactor_sub_arena()
             && !soa_3d.has_polymer_gap_sub_arena()
             && !soa_3d.has_assembly_sub_arena()
+            && !soa_3d.has_ref_seq_sub_arena()
         {
             let base_soa_len = if soa_3d.has_explicit_license_column() {
                 expected_soa_len
@@ -288,6 +289,19 @@ impl<'a> P3dPinnedIndexView<'a> {
                     var_conf.parent_conf_id
                 );
             }
+        }
+        let ref_segs = soa_3d.chain_ref_segments(idx);
+        if !ref_segs.is_empty()
+            && !validate_chain_ref_segments_bijection(
+                ref_segs,
+                usize::from(chain.span_len),
+                soa_3d.chain_gap_runs(idx),
+            )
+        {
+            anyhow::bail!(
+                "Chain {idx} has invalid PV3DREF1 segment bijection for span_len {}",
+                chain.span_len
+            );
         }
         Ok(())
     }
@@ -714,12 +728,55 @@ impl<'a> P3dPinnedIndexView<'a> {
         Ok((slice, len))
     }
 
+    /// Returns `true` when Section 4 contains a `PV3DREF1` Segment-Aware Reference Sequence Sub-Arena.
+    #[inline]
+    #[must_use]
+    pub const fn has_ref_seq_sub_arena(&self) -> bool {
+        self.soa_3d.has_ref_seq_sub_arena()
+    }
+
+    /// Returns the zero-copy `PV3DREF1` [`RawRefSeqSegment`] slice for `chain_id` (`&[]` on linear chains).
+    #[inline]
+    #[must_use]
+    pub fn chain_ref_segments(&self, chain_id: P3dChainId) -> &'a [RawRefSeqSegment] {
+        self.soa_3d.chain_ref_segments(chain_id.get() as usize)
+    }
+
+    /// Returns a zero-allocation iterator of sorted `P3dChainId` (`u32`) ordinals referencing `acc`
+    /// in `PV3DREF1`'s reverse accession index ($O(\log M)$).
+    #[inline]
+    pub fn chain_ids_for_ref_accession(&self, acc: &str) -> impl Iterator<Item = u32> + 'a {
+        self.soa_3d.chain_ids_for_ref_accession(acc)
+    }
+
+    /// Returns `true` iff `acc` appears in `PV3DREF1`'s reverse accession index ($O(\log M)$).
+    #[inline]
+    #[must_use]
+    pub fn contains_ref_accession(&self, acc: &str) -> bool {
+        self.soa_3d.contains_ref_accession(acc)
+    }
+
+    /// Returns the target-accession modeled atom count for `chain_id` (`span_len` on linear chains,
+    /// or summed `PV3DREF1` segment lengths matching `target` on chimeric chains).
+    #[inline]
+    #[must_use]
+    pub fn effective_target_atom_len(
+        &self,
+        chain_id: P3dChainId,
+        target: RefSegmentTarget<'_>,
+    ) -> u16 {
+        let c_idx = chain_id.get() as usize;
+        let raw_span_len = self.chains.get(c_idx).map_or(0, |e| e.span_len);
+        self.soa_3d
+            .effective_target_atom_len(c_idx, raw_span_len, target)
+    }
+
     /// Computes the $O(1)$ zero-copy [`ChainPriorityRankKey`] for `cid` directly from this
     /// pre-validated [`P3dPinnedIndexView`] (`INV-P3D-COVERAGE-TIER-PRIORITY`, `INV-P3D-VALIDATED-VIEW-O1`).
     ///
     /// Partitions candidates by [`ChainCoverageTier`] (`FullOrNearFull >= 80%`, `FoldedDomain 33.3%..80% && >= 40 aa`,
-    /// `PeptideFragment < 33.3% || < 40 aa`) before ordering experimental chains (`WwPdb` with lowest resolution,
-    /// then `Scope40`) ahead of predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
+    /// `PeptideFragment < 33.3% || < 40 aa`) before ordering experimental chains (`WwPdb` with lowest resolution)
+    /// ahead of predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
     #[inline]
     #[must_use]
     pub fn chain_priority_key(
@@ -727,12 +784,26 @@ impl<'a> P3dPinnedIndexView<'a> {
         cid: P3dChainId,
         target_seq_len: Option<u16>,
     ) -> ChainPriorityRankKey {
+        self.chain_priority_key_for_target(cid, target_seq_len, RefSegmentTarget::PrimaryAccession)
+    }
+
+    /// Target-accession-aware sibling of [`Self::chain_priority_key`]: evaluates chimeric `PV3DREF1`
+    /// chains by their target-accession modeled atom count (`effective_target_atom_len`) instead of
+    /// total chimeric polymer length (preventing fused partners like T4L from inflating coverage).
+    #[inline]
+    #[must_use]
+    pub fn chain_priority_key_for_target(
+        &self,
+        cid: P3dChainId,
+        target_seq_len: Option<u16>,
+        target: RefSegmentTarget<'_>,
+    ) -> ChainPriorityRankKey {
         let c_idx = cid.get() as usize;
         let src = self
             .soa_3d
             .source(c_idx)
             .unwrap_or(StructureSource::AfdbSwissProt);
-        let span_len = self.chains.get(c_idx).map_or(0, |e| e.span_len);
+        let span_len = self.effective_target_atom_len(cid, target);
         let coverage_tier = ChainCoverageTier::from_lengths(span_len, target_seq_len);
         let exact_len_mismatch = u8::from(target_seq_len.is_some_and(|tl| span_len != tl));
         let (quality_key, secondary_quality_penalty): (u16, u8) = if src.is_experimental() {

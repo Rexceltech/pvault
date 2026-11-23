@@ -3,8 +3,8 @@
 
 use core::num::NonZeroU16;
 use pvault_core::types::{
-    CanonicalSpan0, P3dChainId, PolymerGapRun, Residue, SeqHash64, canonicalize_polymer_gap_runs,
-    polymer_offset_0based_slice, translate_canonical_1based_exact,
+    CanonicalSpan0, P3dChainId, PolymerGapRun, RawRefSeqSegment, Residue, SeqHash64,
+    canonicalize_polymer_gap_runs, polymer_offset_0based_slice, translate_canonical_1based_exact,
     translate_canonical_1based_modeled_subspan,
 };
 
@@ -682,14 +682,43 @@ fn evaluate_homology_diagonal(
     Some((win, matches, coord_drift))
 }
 
-/// Certifies a gap-stepped, N/C-expression-tag-trimmed (`0..=64 aa`) homologous alignment window
-/// between `input.target_seq` and `input.chain_residues` (`100%` identity for predicted chains,
-/// `>= 95%` identity for experimental chains over `>= min(20, min(target_len, chain_len))` modeled
-/// residues), returning `None` on non-homologous secondary-accession collisions (`INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
-#[must_use]
-pub fn certify_homologous_chain_window(
+fn is_better_certified_candidate(
+    cand: (CertifiedChainJoinWindow, usize, i64),
+    prev: (CertifiedChainJoinWindow, usize, i64),
+    has_explicit_domain: bool,
+) -> bool {
+    let cand_full = !cand.0.flags.is_partial_seq_subspan();
+    let prev_full = !prev.0.flags.is_partial_seq_subspan();
+    if has_explicit_domain {
+        (
+            cand_full,
+            core::cmp::Reverse(cand.2),
+            cand.1,
+            core::cmp::Reverse(cand.0.chain_start_0based),
+        ) > (
+            prev_full,
+            core::cmp::Reverse(prev.2),
+            prev.1,
+            core::cmp::Reverse(prev.0.chain_start_0based),
+        )
+    } else {
+        (
+            cand_full,
+            cand.1,
+            core::cmp::Reverse(cand.2),
+            core::cmp::Reverse(cand.0.chain_start_0based),
+        ) > (
+            prev_full,
+            prev.1,
+            core::cmp::Reverse(prev.2),
+            core::cmp::Reverse(prev.0.chain_start_0based),
+        )
+    }
+}
+
+fn certify_homologous_chain_window_scored(
     input: ChainHomologyMatchInput<'_>,
-) -> Option<CertifiedChainJoinWindow> {
+) -> Option<(CertifiedChainJoinWindow, usize, i64)> {
     let target_len = input.target_seq.len();
     let full_len = input.chain_residues.len();
     if target_len == 0 || full_len == 0 {
@@ -708,12 +737,16 @@ pub fn certify_homologous_chain_window(
         && canon_gaps.is_empty()
         && input.chain_residues == input.target_seq
     {
-        return Some(CertifiedChainJoinWindow {
-            seq_start_0based: 0,
-            chain_start_0based: 0,
-            chain_atom_len: u16::try_from(full_len).ok()?,
-            flags: P3dJoinFlags::EXACT_1D_EQUIV,
-        });
+        return Some((
+            CertifiedChainJoinWindow {
+                seq_start_0based: 0,
+                chain_start_0based: 0,
+                chain_atom_len: u16::try_from(full_len).ok()?,
+                flags: P3dJoinFlags::EXACT_1D_EQUIV,
+            },
+            full_len,
+            0,
+        ));
     }
 
     let mut diags = Vec::with_capacity(32);
@@ -723,40 +756,89 @@ pub fn certify_homologous_chain_window(
     for diag in diags {
         if let Some(cand) =
             evaluate_homology_diagonal(&input, &poly_offsets, canon_gaps.as_ref(), diag)
+            && best.is_none_or(|prev| {
+                is_better_certified_candidate(cand, prev, input.explicit_domain_1based.is_some())
+            })
         {
-            let replace = match best {
-                None => true,
-                Some((prev_w, prev_m, prev_d)) => {
-                    let cand_full = !cand.0.flags.is_partial_seq_subspan();
-                    let prev_full = !prev_w.flags.is_partial_seq_subspan();
-                    if input.explicit_domain_1based.is_some() {
-                        (
-                            cand_full,
-                            core::cmp::Reverse(cand.2),
-                            cand.1,
-                            core::cmp::Reverse(cand.0.chain_start_0based),
-                        ) > (
-                            prev_full,
-                            core::cmp::Reverse(prev_d),
-                            prev_m,
-                            core::cmp::Reverse(prev_w.chain_start_0based),
-                        )
-                    } else {
-                        (
-                            cand_full,
-                            cand.1,
-                            core::cmp::Reverse(cand.2),
-                            core::cmp::Reverse(cand.0.chain_start_0based),
-                        ) > (
-                            prev_full,
-                            prev_m,
-                            core::cmp::Reverse(prev_d),
-                            core::cmp::Reverse(prev_w.chain_start_0based),
-                        )
-                    }
-                }
-            };
-            if replace {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+/// Certifies a gap-stepped, N/C-expression-tag-trimmed (`0..=64 aa`) homologous alignment window
+/// between `input.target_seq` and `input.chain_residues` (`100%` identity for predicted chains,
+/// `>= 95%` identity for experimental chains over `>= min(20, min(target_len, chain_len))` modeled
+/// residues), returning `None` on non-homologous secondary-accession collisions (`INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
+#[must_use]
+pub fn certify_homologous_chain_window(
+    input: ChainHomologyMatchInput<'_>,
+) -> Option<CertifiedChainJoinWindow> {
+    certify_homologous_chain_window_scored(input).map(|(w, _, _)| w)
+}
+
+/// Segment-aware sibling of [`certify_homologous_chain_window`]: on chimeric `PV3DREF1` chains,
+/// certifies each candidate segment matching `target_bare_acc` (or all segments when none matches
+/// `target_bare_acc`, e.g. entry-code or hash-only lookup) in its local segment frame so fused
+/// foreign insertions (e.g. T4L inside `2RH1_A`) do not violate `MAX_EXPRESSION_TAG_TRIM_AA`.
+#[must_use]
+pub fn certify_homologous_chain_window_with_segments(
+    input: ChainHomologyMatchInput<'_>,
+    ref_segments: &[RawRefSeqSegment],
+    target_bare_acc: Option<&str>,
+) -> Option<CertifiedChainJoinWindow> {
+    if ref_segments.is_empty() {
+        return certify_homologous_chain_window(input);
+    }
+    let full_len = input.chain_residues.len();
+    if input.target_seq.is_empty() || full_len == 0 {
+        return None;
+    }
+    let canon_gaps = canonicalize_polymer_gap_runs(input.chain_gap_runs, full_len);
+    let target_key = target_bare_acc
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(RawRefSeqSegment::encode_ref_accession);
+    let filter_by_key =
+        target_key.is_some_and(|k| ref_segments.iter().any(|seg| seg.ref_accession == k));
+
+    let mut local_gaps = Vec::new();
+    let mut best: Option<(CertifiedChainJoinWindow, usize, i64)> = None;
+    for seg in ref_segments {
+        if filter_by_key && Some(seg.ref_accession) != target_key {
+            continue;
+        }
+        let seg_start = usize::from(seg.chain_atom_start);
+        let seg_end = usize::from(seg.chain_atom_end);
+        if seg_start >= seg_end || seg_end > full_len {
+            continue;
+        }
+        local_gaps.clear();
+        for g in canon_gaps.as_ref() {
+            let a = usize::from(g.atom_idx);
+            if a > seg_start
+                && a < seg_end
+                && let Ok(rel) = u16::try_from(a - seg_start)
+            {
+                local_gaps.push(PolymerGapRun::new(rel, g.missing_residues));
+            }
+        }
+        let seg_input = ChainHomologyMatchInput {
+            target_seq: input.target_seq,
+            explicit_domain_1based: input.explicit_domain_1based,
+            chain_residues: &input.chain_residues[seg_start..seg_end],
+            chain_span_start_0based: seg.ref_start_1based.saturating_sub(1),
+            chain_gap_runs: &local_gaps,
+            is_experimental: input.is_experimental,
+        };
+        if let Some((mut win, matches, drift)) = certify_homologous_chain_window_scored(seg_input)
+            && let Some(rebased_start) = seg.chain_atom_start.checked_add(win.chain_start_0based)
+        {
+            win.chain_start_0based = rebased_start;
+            let cand = (win, matches, drift);
+            if best.is_none_or(|prev| {
+                is_better_certified_candidate(cand, prev, input.explicit_domain_1based.is_some())
+            }) {
                 best = Some(cand);
             }
         }

@@ -215,7 +215,7 @@ struct DisulfidePairAccum<'a> {
     disulfide_pairs: &'a mut Vec<DisulfideCysPairDto<ModelAtom>>,
     disulfide_pairs_total_count: &'a mut u16,
     max_reported: usize,
-    coord_mode: HseCoordinateMode,
+    coord_mode: HseCoordinateMode<'a>,
 }
 
 fn pair_disulfide_cysteines_pass(
@@ -258,10 +258,15 @@ fn pair_disulfide_cysteines_pass(
             accum.per_residue_state[j] = Some(CysRedoxState::DisulfideBridged);
             *accum.disulfide_pairs_total_count =
                 accum.disulfide_pairs_total_count.saturating_add(1);
-            if accum.disulfide_pairs.len() < accum.max_reported {
+            if accum.disulfide_pairs.len() < accum.max_reported
+                && let (Some(res_i_1based), Some(res_j_1based)) = (
+                    accum.coord_mode.atom_to_pos1_opt(gap_runs, atoms.len(), i),
+                    accum.coord_mode.atom_to_pos1_opt(gap_runs, atoms.len(), j),
+                )
+            {
                 accum.disulfide_pairs.push(DisulfideCysPairDto {
-                    res_i_1based: accum.coord_mode.atom_to_pos1(gap_runs, i),
-                    res_j_1based: accum.coord_mode.atom_to_pos1(gap_runs, j),
+                    res_i_1based,
+                    res_j_1based,
                     cb_distance_a: (cb_dist * 100.0).round() / 100.0,
                     ca_distance_a: (ca_dist * 100.0).round() / 100.0,
                 });
@@ -323,7 +328,7 @@ fn collect_metal_ligand_nodes(
             if !is_cys && !is_his {
                 return false;
             }
-            if is_mask_set(ctx.input.topology_exclude_mask, i) {
+            if !ctx.input.includes_atom(i) || is_mask_set(ctx.input.topology_exclude_mask, i) {
                 return false;
             }
             // Exclude every Step-1 reserved ligand (both Cys and His) and every DisulfideBridged Cys.
@@ -361,7 +366,11 @@ fn collect_indexed_cysteines(
     chi_frame: Option<&AnchoredTorsionFrame>,
 ) -> Vec<IndexedCys> {
     (0..len)
-        .filter(|&i| seq[i] == Residue::C && !is_mask_set(input.topology_exclude_mask, i))
+        .filter(|&i| {
+            seq[i] == Residue::C
+                && input.includes_atom(i)
+                && !is_mask_set(input.topology_exclude_mask, i)
+        })
         .map(|i| IndexedCys {
             atom_idx: i,
             sg: resolve_cys_sg_at(input, chi_frame, i),
@@ -565,6 +574,7 @@ pub fn detect_covalent_sg_disulfide_cys_mask(
     let sg_cys: Vec<IndexedCys> = (0..len)
         .filter(|&i| {
             seq[i] == Residue::C
+                && input.includes_atom(i)
                 && !is_mask_set(input.topology_exclude_mask, i)
                 && !is_mask_set(holo_exclude_mask, i)
         })
@@ -731,7 +741,7 @@ pub(super) fn audit_3d_cysteines(
     let metal_coordinated_residues = out
         .metal_coordinated_atoms
         .into_iter()
-        .map(|idx| input.atom_pos1(idx))
+        .filter_map(|idx| input.atom_pos1_opt(idx))
         .collect();
 
     if cys_entries.is_empty() {
@@ -755,9 +765,11 @@ pub(super) fn audit_3d_cysteines(
             per_residue_state[i] = Some(CysRedoxState::ExposedFreeThiol);
             exposed_free_cysteines_total_count =
                 exposed_free_cysteines_total_count.saturating_add(1);
-            if exposed_free_cysteines.len() < MAX_REPORTED_CYS_AUDIT_ENTRIES {
+            if exposed_free_cysteines.len() < MAX_REPORTED_CYS_AUDIT_ENTRIES
+                && let Some(residue_1based) = input.atom_pos1_opt(i)
+            {
                 exposed_free_cysteines.push(ExposedFreeCysDto {
-                    residue_1based: input.atom_pos1(i),
+                    residue_1based,
                     hse_up: up,
                     coord_8a: frames[i].c8,
                 });

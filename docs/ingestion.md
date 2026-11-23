@@ -106,14 +106,15 @@ pvault ingest-taxonomy \
 
 ## 4. Training the `State3Di-v2` Structural Alphabet (`pvault train-3di`)
 
-Re-train or benchmark the 18-feature chiral 4D VQ-VAE `State3Di-v2` structural alphabet centroids and log-odds substitution matrix against Pfam clan pairs and held-out `SCOPe40` domains:
+Re-train or benchmark the 18-feature chiral 4D VQ-VAE `State3Di-v2` structural alphabet centroids and log-odds substitution matrix against Pfam clan pairs and held-out CATH v4.3.0 (`CC-BY-4.0`) superfamilies:
 
 ```bash
 pvault train-3di \
-  --p3d afdb_swissprot.p3d \
+  --p3d structures.p3d \
   --vault pfam_a.pvault \
   --clans-tsv Pfam-A.clans.tsv.gz \
-  --scope40-p3d scope40.p3d \
+  --cath-list cath-domain-list-v4_3_0.txt \
+  --cath-boundaries cath-domain-boundaries-seqreschopping-v4_3_0.txt \
   --min-plddt 80 \
   --json
 ```

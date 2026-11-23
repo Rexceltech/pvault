@@ -184,15 +184,8 @@ fn all_20_amino_acid_pdb_export_roundtrips_chi_dihedrals_through_pdb_ingest() {
             recov.len(),
             "chi angle count mismatch for {res:?} at idx {idx}"
         );
-        // Selenocysteine (`SEC`) has 1 heavy sidechain torsion (`N-CA-CB-SE`);
-        // all 20 canonical residues roundtrip every `chi_1..chi_k`.
-        let heavy_chi_count = if res == Residue::U { 1 } else { orig.len() };
-        for (chi_k, (a, b)) in orig
-            .iter()
-            .zip(recov.iter())
-            .take(heavy_chi_count)
-            .enumerate()
-        {
+        // All 20 canonical residues + SEC (`Residue::U`, 1 chi dihedral) roundtrip every `chi_1..chi_k`.
+        for (chi_k, (a, b)) in orig.iter().zip(recov.iter()).enumerate() {
             let mut diff_deg = (a.to_radians() - b.to_radians()).to_degrees().abs();
             if diff_deg > 180.0 {
                 diff_deg = (diff_deg - 360.0).abs();

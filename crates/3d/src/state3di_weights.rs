@@ -5,7 +5,7 @@
 //!   (`18 -> 64 -> 64`), a 4D latent projection (`64 -> 4`), and 20 4D codebook centroids
 //!   (`S0..=S19` ordered by `Structural3DiGroup` log-odds equivalence clusters).
 //! - 100% first-party weights trained in pure Rust via `pvault train-3di` on zero-leakage
-//!   CATH v4.3.0 + Pfam-A + Pfam-Clan remote structural homologs (strictly disjoint from `SCOPe40`).
+//!   CATH v4.3.0 + Pfam-A + Pfam-Clan remote structural homologs (strictly disjoint from held-out CATH validation).
 
 /// Number of continuous input features in [`super::state3di::Chiral3DiDescriptor`].
 pub const NUM_3DI_FEATURES: usize = 18;

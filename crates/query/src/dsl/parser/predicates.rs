@@ -2165,14 +2165,15 @@ fn classify_eq_string_literal(
 
 fn parse_structure_source_set(raw: &str, offset: usize) -> anyhow::Result<Vec<StructureSource>> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "pdb" | "pdb100" | "wwpdb" => Ok(vec![StructureSource::WwPdb]),
+        "pdb" | "pdb100" | "wwpdb" | "experimental" | "xray" | "cryoem" | "nmr" => {
+            Ok(vec![StructureSource::WwPdb])
+        }
         "afdb_swissprot" | "swissprot" | "afdb-swissprot" => {
             Ok(vec![StructureSource::AfdbSwissProt])
         }
         "afdb_proteome" | "proteome" | "afdb_ecoli" | "ecoli" | "afdb-proteome" => {
             Ok(vec![StructureSource::AfdbProteome])
         }
-        "scope40" | "scope" | "scop" => Ok(vec![StructureSource::Scope40]),
         "esmatlas" | "esmfold" | "esm" => Ok(vec![StructureSource::EsmFold]),
         "boltz" | "boltz2" | "openfold" | "boltz_openfold" => {
             Ok(vec![StructureSource::BoltzOpenFold])
@@ -2180,9 +2181,6 @@ fn parse_structure_source_set(raw: &str, offset: usize) -> anyhow::Result<Vec<St
         "af3" | "alphafold3" | "alphafold_3" => Ok(vec![StructureSource::AlphaFold3]),
         "custom" => Ok(vec![StructureSource::Custom]),
         // Umbrella sets:
-        "experimental" | "xray" | "cryoem" | "nmr" => {
-            Ok(vec![StructureSource::WwPdb, StructureSource::Scope40])
-        }
         "afdb" | "af2" | "alphafold" => Ok(vec![
             StructureSource::AfdbSwissProt,
             StructureSource::AfdbProteome,
@@ -2195,7 +2193,7 @@ fn parse_structure_source_set(raw: &str, offset: usize) -> anyhow::Result<Vec<St
             StructureSource::AlphaFold3,
         ]),
         _ => anyhow::bail!(
-            "Unknown structure source '{raw}' at byte offset {offset} (expected 'pdb100'/'pdb', 'afdb_swissprot', 'afdb_proteome', 'scope40', 'esmfold'/'esmatlas', 'boltz', 'alphafold3'/'af3', 'custom', or umbrella 'experimental'/'afdb'/'predicted')"
+            "Unknown structure source '{raw}' at byte offset {offset} (expected 'pdb100'/'pdb', 'afdb_swissprot', 'afdb_proteome', 'esmfold'/'esmatlas', 'boltz', 'alphafold3'/'af3', 'custom', or umbrella 'experimental'/'afdb'/'predicted')"
         ),
     }
 }

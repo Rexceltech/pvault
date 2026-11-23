@@ -78,7 +78,7 @@ fn write_header(buf: &mut String) {
 //!   (`18 -> {VQVAE_HIDDEN_DIM} -> {VQVAE_HIDDEN_DIM}`), a {VQVAE_LATENT_DIM}D latent projection (`{VQVAE_HIDDEN_DIM} -> {VQVAE_LATENT_DIM}`), and 20 {VQVAE_LATENT_DIM}D codebook centroids
 //!   (`S0..=S19` ordered by `Structural3DiGroup` log-odds equivalence clusters).
 //! - 100% first-party weights trained in pure Rust via `pvault train-3di` on zero-leakage
-//!   CATH v4.3.0 + Pfam-A + Pfam-Clan remote structural homologs (strictly disjoint from `SCOPe40`).
+//!   CATH v4.3.0 + Pfam-A + Pfam-Clan remote structural homologs (strictly disjoint from held-out CATH validation).
 
 /// Number of continuous input features in [`super::state3di::Chiral3DiDescriptor`].
 pub const NUM_3DI_FEATURES: usize = 18;

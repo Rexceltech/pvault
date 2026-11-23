@@ -707,13 +707,16 @@ fn eval_single_chain_constellations(
     if chain_entry.span_len == 0 {
         return Ok(fallback_false());
     }
+    let c_idx = cid.get() as usize;
+    let soa_3d = view.soa_3d();
     let target = ChainConstellationTarget {
         cid,
         full_win: FullChainAtomWindow {
             full_len: chain_entry.span_len,
             raw_span_start: chain_entry.span_start,
         },
-        chain_gaps: view.soa_3d().chain_gap_runs(cid.get() as usize),
+        chain_gaps: soa_3d.chain_gap_runs(c_idx),
+        ref_segments: soa_3d.chain_ref_segments(c_idx),
     };
     let joined_windows = batch_windows.windows_for_chain(cid);
     let mut state0_cache = None;

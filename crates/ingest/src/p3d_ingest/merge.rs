@@ -144,6 +144,7 @@ fn prepare_multi_conf_merged_chain(
 
     let seqres_full_len = resolved.seqres_full_len;
     let seqres_n_lead = resolved.seqres_n_lead;
+    let ref_segments = resolved.ref_segments;
     Ok(StructureVaultWriter::prepare_chain_input_with_license(
         P3dChainInput {
             accession: resolved.accession,
@@ -164,7 +165,8 @@ fn prepare_multi_conf_merged_chain(
         },
         Some(license),
     )?
-    .with_seqres_metrics(seqres_full_len, seqres_n_lead))
+    .with_seqres_metrics(seqres_full_len, seqres_n_lead)
+    .with_ref_segments(ref_segments))
 }
 
 struct PreMergeChainState<'a> {
@@ -266,6 +268,7 @@ fn build_zero_redecode_merged_chain(
             gap_runs: soa.chain_gap_runs(ctx.c_idx).to_vec(),
             assembly_meta: RawChainAssemblyMeta::EMPTY,
             assembly_entry_id: P3D_NO_ASSEMBLY_ENTRY,
+            ref_segments: soa.chain_ref_segments(ctx.c_idx).to_vec(),
         },
         state0: pvault_storage::p3d::PreparedState0Payload::PreEncodedConfs(pre_encoded_confs),
         num_conformations: u64::from(conf_count),

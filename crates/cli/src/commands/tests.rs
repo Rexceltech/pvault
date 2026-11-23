@@ -30,8 +30,8 @@ fn format_p3d_constituent_sources_renders_each_source_provenance_card() {
             4_363,
         ),
         StructureSourceSummaryDto::from_source(
-            StructureSource::Scope40,
-            LicenseKind::Cc0PublicDomain,
+            StructureSource::EsmFold,
+            LicenseKind::CcBy4Attribution,
             15_177,
         ),
     ];
@@ -53,10 +53,10 @@ fn format_p3d_constituent_sources_renders_each_source_provenance_card() {
         "[3] afdb_proteome: AlphaFold Protein Structure Database Reference Proteomes (EMBL-EBI / Google DeepMind) (release v4, predicted, 4363 chains)"
     ));
     assert!(rendered.contains(
-        "[4] scope40: SCOPe 2.08 Structural Classification of Proteins (UC Berkeley / LBNL) (release 2.08, experimental, 15177 chains)"
+        "[4] esmfold: ESMFold Metagenomic Atlas (Meta AI) (release 2023_02, predicted, 15177 chains)"
     ));
-    assert!(rendered.contains("URL:      https://scop.berkeley.edu/"));
-    assert!(rendered.contains("Chandonia et al. (2022) Nucleic Acids Res. 50:D553-D559"));
+    assert!(rendered.contains("URL:      https://esmatlas.com/"));
+    assert!(rendered.contains("Lin et al. (2023) Science 379:1123-1130"));
 }
 
 fn write_test_cli_vault() -> (tempfile::TempDir, PathBuf) {

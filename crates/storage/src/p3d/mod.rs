@@ -17,14 +17,15 @@ pub use self::format::{
     P3dPinnedIndexView, P3dSourceFilter, P3dStructuralQueryInput, P3dStructuralSearchHitDto,
     P3dVariantInput, RawP3dFooter, RawP3dHeader, ResidueContactMeasurementDto, ResidueContactQuery,
     ResolvedP3dChain, ResolvedSequenceEnsemble3D, StoredEnsemble3D,
-    certify_homologous_chain_window, compute_p3d_header_crc32c, find_best_p3d_in_dir,
-    has_structure_file_extension, resolve_companion_p3d_path,
+    certify_homologous_chain_window, certify_homologous_chain_window_with_segments,
+    compute_p3d_header_crc32c, find_best_p3d_in_dir, has_structure_file_extension,
+    resolve_companion_p3d_path,
 };
 pub use self::geometry::{GeometryReportEvalInput, evaluate_3d_geometry_report_rebased};
 pub use self::reader::{
     P3dChainMetadataSearchSpec, P3dPackedResidueTable, P3dResidueSlice, StructureVaultReader,
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
-    slice_chain_by_canonical_range,
+    slice_chain_by_canonical_range, slice_chain_by_canonical_range_for_target,
 };
 pub use self::writer::{
     P3dChainCommon, PreEncodedConformationFrame, PreparedP3dChain, PreparedState0Payload,

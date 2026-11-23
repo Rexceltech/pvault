@@ -1,8 +1,8 @@
 //! Public Domain ADTs, Biophysical Threshold Constants, Zero-Copy Input Descriptors,
 //! and Wire/JSON Summary DTOs for `pvault_3d::hse`.
 
+pub(super) use super::coord_mode::HseCoordinateMode;
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
-use core::num::NonZeroU16;
 use pvault_core::types::{
     CofactorCode, Construct, ModelAtomPos1, PolymerGapRun, Pos1, Residue, Span1,
 };
@@ -367,44 +367,6 @@ pub fn compute_experimental_bfactor_z_scores(half_bfactors: &[u8], len: usize) -
     z_scores
 }
 
-/// Coordinate-frame projection mode for 1-based residue positions emitted inside
-/// [`SpatialConservationSummaryDto`] (`INV-GEOM-COORD-PROJECTION-1`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum HseCoordinateMode {
-    /// Dense `1..=atoms.len()` `ModelAtomPos1` (`atom_idx0 + 1`), used by `evaluate_construct`
-    /// so downstream construct-to-atom projections never double-step internal polymer gaps.
-    #[default]
-    DenseModelAtom1Based,
-    /// Canonical polymer-rebased 1-based coordinate `origin_0based + polymer_offset_0based(gap_runs, atom_idx0) + 1`,
-    /// used by `Geometry3dReportDto` so all 6 spatial conservation residue lists align with `canonical_span`.
-    PolymerRebased { origin_0based: u16 },
-}
-
-impl HseCoordinateMode {
-    /// Maps a `0-based` `ModelAtomIdx0` (`0..atoms.len()`) into the active 1-based output frame (`>= 1`).
-    #[inline]
-    #[must_use]
-    pub fn atom_to_pos_1based(self, canon_gap_runs: &[PolymerGapRun], atom_idx0: usize) -> u16 {
-        match self {
-            Self::DenseModelAtom1Based => super::saturating_1based_u16(atom_idx0),
-            Self::PolymerRebased { origin_0based } => {
-                let poly_off =
-                    pvault_core::types::polymer_offset_0based_slice(canon_gap_runs, atom_idx0);
-                let poly_u16 = u16::try_from(poly_off).unwrap_or(u16::MAX);
-                origin_0based.saturating_add(poly_u16).saturating_add(1)
-            }
-        }
-    }
-
-    /// Maps `atom_idx0` into a validated non-zero [`ModelAtomPos1`] witness (`>= 1`).
-    #[inline]
-    #[must_use]
-    pub fn atom_to_pos1(self, canon_gap_runs: &[PolymerGapRun], atom_idx0: usize) -> ModelAtomPos1 {
-        let raw = self.atom_to_pos_1based(canon_gap_runs, atom_idx0);
-        Pos1::from_nonzero(NonZeroU16::new(raw).unwrap_or(NonZeroU16::MIN))
-    }
-}
-
 /// Borrowed clade `{Cys, His}` conservation descriptor gating geometry-only (`Geometry3d`)
 /// metal-coordination cliques without penalizing unaligned or low-coverage columns (`INV-A2-4`).
 #[derive(Copy, Clone, Debug)]
@@ -496,7 +458,7 @@ pub struct HseSapInput<'a> {
     pub motif_metal_ligand_mask: Option<&'a [bool]>,
     pub motif_binuclear_ligand_mask: Option<&'a [bool]>,
     pub polymer_gap_runs: &'a [PolymerGapRun],
-    pub coord_mode: HseCoordinateMode,
+    pub coord_mode: HseCoordinateMode<'a>,
     /// Optional `.p3d` torsion frame supplying quantized `chi_slab` for heavy-atom `SG`/`ND1`/`NE2` reconstruction.
     pub chi_frame: Option<&'a AnchoredTorsionFrame>,
     /// Optional native template residues aligned to `chi_frame`; when `Some(native)`, `chi_frame` is only
@@ -537,9 +499,15 @@ impl<'a> HseSapInput<'a> {
 
     #[inline]
     #[must_use]
-    pub(super) fn atom_pos1(&self, atom_idx0: usize) -> ModelAtomPos1 {
+    pub(super) fn includes_atom(&self, atom_idx0: usize) -> bool {
+        self.coord_mode.includes_atom(self.atoms.len(), atom_idx0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn atom_pos1_opt(&self, atom_idx0: usize) -> Option<ModelAtomPos1> {
         self.coord_mode
-            .atom_to_pos1(self.polymer_gap_runs, atom_idx0)
+            .atom_to_pos1_opt(self.polymer_gap_runs, self.atoms.len(), atom_idx0)
     }
 }
 

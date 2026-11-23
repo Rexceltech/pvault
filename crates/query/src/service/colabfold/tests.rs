@@ -64,14 +64,12 @@ fn unique_seq_candidate_buffer_prioritizes_distinct_sequence_hashes() {
 fn p3d_source_filter_accepts_only_experimental_when_configured() {
     use pvault_core::types::StructureSource;
     assert!(StructureSource::WwPdb.is_experimental());
-    assert!(StructureSource::Scope40.is_experimental());
     assert!(!StructureSource::AfdbSwissProt.is_experimental());
     assert!(!StructureSource::AfdbProteome.is_experimental());
     assert!(!StructureSource::EsmFold.is_experimental());
     assert!(!StructureSource::Custom.is_experimental());
 
     assert!(P3dSourceFilter::ExperimentalOnly.accepts(Some(StructureSource::WwPdb)));
-    assert!(P3dSourceFilter::ExperimentalOnly.accepts(Some(StructureSource::Scope40)));
     assert!(!P3dSourceFilter::ExperimentalOnly.accepts(Some(StructureSource::AfdbSwissProt)));
     assert!(P3dSourceFilter::AllSources.accepts(Some(StructureSource::AfdbSwissProt)));
 }

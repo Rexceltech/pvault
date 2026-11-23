@@ -10,11 +10,15 @@ use crate::p3d::format;
 use crate::p3d::format::{
     AccessionDomainQuery, AfdbModelSelector, ChainHomologyMatchInput, ChainLookupQuery,
     CrossTableJoinKey, P3dCanonicalSpan, P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain,
-    certify_homologous_chain_window,
+    certify_homologous_chain_window_with_segments,
 };
 use core::num::NonZeroU32;
 use pvault_core::packed::unpack_residues_5bit_into;
-use pvault_core::types::{P3dChainId, Residue, SeqId, SoaStructure3dView, StructureSource};
+use pvault_core::types::{
+    P3dChainId, RawRefSeqSegment, RefSegmentTarget, Residue, SeqId, SoaStructure3dView,
+    StructureSource, translate_canonical_1based_exact_with_segments,
+    translate_canonical_1based_modeled_subspan_with_segments,
+};
 use std::num::NonZeroU16;
 
 impl<S: VaultStorage> StructureVaultReader<S> {
@@ -30,6 +34,19 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         candidates: &mut [P3dChainId],
         target_seq_len: Option<u16>,
     ) {
+        self.sort_p3d_candidates_by_priority_for_target(
+            candidates,
+            target_seq_len,
+            RefSegmentTarget::PrimaryAccession,
+        );
+    }
+
+    pub(super) fn sort_p3d_candidates_by_priority_for_target(
+        &self,
+        candidates: &mut [P3dChainId],
+        target_seq_len: Option<u16>,
+        target: RefSegmentTarget<'_>,
+    ) {
         if candidates.len() <= 1 {
             return;
         }
@@ -37,13 +54,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let effective_target_len = target_seq_len
             .or_else(|| self.derive_canonical_non_exp_target_len(&view, candidates))
             .or_else(|| {
-                let chains = view.chains();
                 candidates
                     .iter()
-                    .filter_map(|&cid| chains.get(cid.get() as usize).map(|e| e.span_len))
+                    .map(|&cid| view.effective_target_atom_len(cid, target))
                     .max()
             });
-        candidates.sort_by_key(|&cid| view.chain_priority_key(cid, effective_target_len));
+        candidates.sort_by_key(|&cid| {
+            view.chain_priority_key_for_target(cid, effective_target_len, target)
+        });
     }
 
     fn derive_canonical_non_exp_target_len(
@@ -477,39 +495,48 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         chain_id: P3dChainId,
         view: &P3dPinnedIndexView<'_>,
         packed_table: Option<&P3dPackedResidueTable<'_>>,
-        query: (&[Residue], Option<(NonZeroU16, NonZeroU16)>),
+        query: (&[Residue], Option<(NonZeroU16, NonZeroU16)>, Option<&str>),
         chain_res_scratch: &mut Vec<Residue>,
     ) -> anyhow::Result<Option<format::CertifiedChainJoinWindow>> {
         let Some(entry) = view.chain_entry(chain_id) else {
             return Ok(None);
         };
-        let (target_seq, explicit_domain) = query;
+        let (target_seq, explicit_domain, target_bare_acc) = query;
         let soa = view.soa_3d();
         let c_idx = chain_id.get() as usize;
+        let ref_segs = soa.chain_ref_segments(c_idx);
         if let Some(tbl) = packed_table
             && let Ok((packed_5bit, chain_len)) = tbl.chain_residues_packed(chain_id)
             && unpack_residues_5bit_into(packed_5bit, chain_len as usize, chain_res_scratch)
         {
-            return Ok(certify_homologous_chain_window(ChainHomologyMatchInput {
-                target_seq,
-                explicit_domain_1based: explicit_domain,
-                chain_residues: chain_res_scratch,
-                chain_span_start_0based: entry.span_start,
-                chain_gap_runs: soa.chain_gap_runs(c_idx),
-                is_experimental: soa
-                    .source(c_idx)
-                    .is_some_and(StructureSource::is_experimental),
-            }));
+            return Ok(certify_homologous_chain_window_with_segments(
+                ChainHomologyMatchInput {
+                    target_seq,
+                    explicit_domain_1based: explicit_domain,
+                    chain_residues: chain_res_scratch,
+                    chain_span_start_0based: entry.span_start,
+                    chain_gap_runs: soa.chain_gap_runs(c_idx),
+                    is_experimental: soa
+                        .source(c_idx)
+                        .is_some_and(StructureSource::is_experimental),
+                },
+                ref_segs,
+                target_bare_acc,
+            ));
         }
         let resolved = self.load_chain(chain_id)?;
-        Ok(certify_homologous_chain_window(ChainHomologyMatchInput {
-            target_seq,
-            explicit_domain_1based: explicit_domain,
-            chain_residues: &resolved.residues,
-            chain_span_start_0based: entry.span_start,
-            chain_gap_runs: &resolved.ensemble.state0.gap_runs,
-            is_experimental: resolved.source.is_experimental(),
-        }))
+        Ok(certify_homologous_chain_window_with_segments(
+            ChainHomologyMatchInput {
+                target_seq,
+                explicit_domain_1based: explicit_domain,
+                chain_residues: &resolved.residues,
+                chain_span_start_0based: entry.span_start,
+                chain_gap_runs: &resolved.ensemble.state0.gap_runs,
+                is_experimental: resolved.source.is_experimental(),
+            },
+            &resolved.ref_segments,
+            target_bare_acc,
+        ))
     }
 
     /// Resolves a [`ChainLookupQuery`] (`seq_hash`, optional `.pvault` `accession`, and `target_residues`)
@@ -544,9 +571,17 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             return Ok(None);
         }
 
-        self.sort_p3d_candidates_by_priority(&mut candidates, u16::try_from(seq_len).ok());
+        let ref_target = parsed_acc.map_or(RefSegmentTarget::PrimaryAccession, |pa| {
+            RefSegmentTarget::AccessionOrPrimary(pa.bare_accession)
+        });
+        self.sort_p3d_candidates_by_priority_for_target(
+            &mut candidates,
+            u16::try_from(seq_len).ok(),
+            ref_target,
+        );
         let view = self.index_view();
         let explicit_domain = parsed_acc.and_then(|pa| pa.domain_range_1based);
+        let target_bare_acc = parsed_acc.map(|pa| pa.bare_accession);
         let dom_start0 = explicit_domain.map_or(0, |(s1, _)| s1.get() - 1);
         let packed_table = self.packed_residue_table();
         let mut chain_res_scratch = Vec::new();
@@ -558,7 +593,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 chain_id,
                 &view,
                 packed_table.as_ref(),
-                (query.target_residues, explicit_domain),
+                (query.target_residues, explicit_domain, target_bare_acc),
                 &mut chain_res_scratch,
             )?
             else {
@@ -685,16 +720,19 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     .map(|e| e.span_start.saturating_add(e.span_len))
             })
             .max();
+        let ref_target = RefSegmentTarget::AccessionOrPrimary(pa.bare_accession);
         let effective_target_len = target_dom_len
             .or(canonical_tile_len)
             .or(fallback_canon_len)
             .or_else(|| {
                 candidates
                     .iter()
-                    .filter_map(|&cid| chains.get(cid.get() as usize).map(|e| e.span_len))
+                    .map(|&cid| view.effective_target_atom_len(cid, ref_target))
                     .max()
             });
-        candidates.sort_by_key(|&cid| view.chain_priority_key(cid, effective_target_len));
+        candidates.sort_by_key(|&cid| {
+            view.chain_priority_key_for_target(cid, effective_target_len, ref_target)
+        });
         (candidates, tiles)
     }
 
@@ -725,6 +763,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     });
                 }
                 let pa = AccessionDomainQuery::parse(trimmed);
+                let ref_target = RefSegmentTarget::AccessionOrPrimary(pa.bare_accession);
                 let (candidates, tiles) =
                     self.collect_sorted_candidates_for_accession_query(&pa, None);
                 let view = self.index_view();
@@ -741,6 +780,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     let is_exp = soa
                         .source(c_idx)
                         .is_some_and(StructureSource::is_experimental);
+                    let ref_segs = soa.chain_ref_segments(c_idx);
                     let mut eff_start = entry.span_start;
                     let mut eff_len = entry.span_len;
                     let raw_gaps = soa.chain_gap_runs(c_idx);
@@ -755,27 +795,33 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                                 cid,
                                 &view,
                                 packed_table.as_ref(),
-                                (target_seq, None),
+                                (target_seq, None, Some(pa.bare_accession)),
                                 &mut chain_res_scratch,
                             ) else {
                                 continue;
                             };
-                            eff_start = win.seq_start_0based;
-                            eff_len = win.chain_atom_len;
-                            if (win.chain_start_0based, win.chain_atom_len) != (0, entry.span_len) {
-                                slice_gap_runs_into(
-                                    raw_gaps,
-                                    win.chain_start_0based,
-                                    win.chain_atom_len,
-                                    &mut sliced_gaps,
-                                );
-                                eff_gaps = &sliced_gaps;
+                            if ref_segs.is_empty() {
+                                eff_start = win.seq_start_0based;
+                                eff_len = win.chain_atom_len;
+                                if (win.chain_start_0based, win.chain_atom_len)
+                                    != (0, entry.span_len)
+                                {
+                                    slice_gap_runs_into(
+                                        raw_gaps,
+                                        win.chain_start_0based,
+                                        win.chain_atom_len,
+                                        &mut sliced_gaps,
+                                    );
+                                    eff_gaps = &sliced_gaps;
+                                }
                             }
                         }
                     }
 
                     if let Some((s1, e1)) = pa.domain_range_1based
-                        && !raw_span_covers_1based_range(eff_start, eff_len, eff_gaps, s1, e1)
+                        && !raw_span_covers_1based_range_with_segments(
+                            eff_start, eff_len, eff_gaps, ref_segs, ref_target, s1, e1,
+                        )
                     {
                         continue;
                     }
@@ -841,7 +887,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                         cid,
                         &view,
                         packed_table.as_ref(),
-                        (target_seq, None),
+                        (target_seq, None, Some(pa.bare_accession)),
                         &mut chain_res_scratch,
                     )?
                     else {
@@ -850,10 +896,16 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     let Ok(raw) = self.load_chain(cid) else {
                         continue;
                     };
-                    let Some(rebased) = Self::apply_certified_window_to_chain(raw, win, 0) else {
-                        continue;
+                    let candidate_chain = if raw.ref_segments.is_empty() {
+                        let Some(rebased) = Self::apply_certified_window_to_chain(raw, win, 0)
+                        else {
+                            continue;
+                        };
+                        rebased
+                    } else {
+                        raw
                     };
-                    if let Some(accepted) = accept(rebased, true, pa.domain_range_1based) {
+                    if let Some(accepted) = accept(candidate_chain, true, pa.domain_range_1based) {
                         return Ok(accepted);
                     }
                     continue;
@@ -883,17 +935,23 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 }
                 anyhow::bail!("No .p3d chain found for chain_id {}", cid.get());
             }
-            P3dChainSelector::ByAccession(trimmed) => self.try_resolve_accession_candidates_with(
-                trimmed,
-                None,
-                |mut chain, _sifts_rebased, dom_range| {
-                    if let Some((s1, e1)) = dom_range {
-                        slice_chain_by_canonical_range(&mut chain, s1, e1).then_some(chain)
-                    } else {
-                        Some(chain)
-                    }
-                },
-            ),
+            P3dChainSelector::ByAccession(trimmed) => {
+                let target = RefSegmentTarget::AccessionOrPrimary(
+                    AccessionDomainQuery::parse(trimmed).bare_accession,
+                );
+                self.try_resolve_accession_candidates_with(
+                    trimmed,
+                    None,
+                    |mut chain, _sifts_rebased, dom_range| {
+                        if let Some((s1, e1)) = dom_range {
+                            slice_chain_by_canonical_range_for_target(&mut chain, s1, e1, target)
+                                .then_some(chain)
+                        } else {
+                            Some(chain)
+                        }
+                    },
+                )
+            }
         }
     }
 
@@ -966,6 +1024,13 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 // Also check all secondary UniProt entry codes (`CH60_ECOLI`) indexed via `ExplicitFamilyNames` (`O(log N)`)
                 let fam_ids = self.metadata().resolve_all_family_names(acc);
                 append_deduped_family_matches(&mut out, direct_len, fam_ids);
+                for raw_cid in view.chain_ids_for_ref_accession(acc) {
+                    if let Some(cid) = P3dChainId::new(raw_cid)
+                        && !out.contains(&cid)
+                    {
+                        out.push(cid);
+                    }
+                }
                 out
             }
         }
@@ -1000,6 +1065,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 self.metadata().lookup_accession(acc).is_some()
                     || self.metadata().resolve_family_name(acc).is_some()
                     || self.has_pipe_prefixed_accession_match(acc)
+                    || view.contains_ref_accession(acc)
             }
         }
     }
@@ -1085,14 +1151,40 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     continue;
                 };
                 if let Some((s1, e1)) = pa.domain_range_1based {
-                    let gap_runs = view.soa_3d().chain_gap_runs(cid.get() as usize);
+                    let c_idx = cid.get() as usize;
+                    let gap_runs = view.soa_3d().chain_gap_runs(c_idx);
+                    let ref_segs = view.soa_3d().chain_ref_segments(c_idx);
+                    let ref_target = RefSegmentTarget::AccessionOrPrimary(pa.bare_accession);
                     let req_len = usize::from(seq_len);
-                    let valid_domain = chain_span
-                        .translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+                    let valid_domain = if ref_segs.is_empty() {
+                        chain_span
+                            .translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+                            .is_some_and(|r| r.len() == req_len)
+                            || chain_span
+                                .translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
+                                .is_some_and(|r| !r.is_empty() && r.len() <= req_len)
+                    } else {
+                        translate_canonical_1based_exact_with_segments(
+                            entry.span_start,
+                            usize::from(entry.span_len),
+                            gap_runs,
+                            ref_segs,
+                            ref_target,
+                            usize::from(s1.get()),
+                            usize::from(e1.get()),
+                        )
                         .is_some_and(|r| r.len() == req_len)
-                        || chain_span
-                            .translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
-                            .is_some_and(|r| !r.is_empty() && r.len() <= req_len);
+                            || translate_canonical_1based_modeled_subspan_with_segments(
+                                entry.span_start,
+                                usize::from(entry.span_len),
+                                gap_runs,
+                                ref_segs,
+                                ref_target,
+                                usize::from(s1.get()),
+                                usize::from(e1.get()),
+                            )
+                            .is_some_and(|r| !r.is_empty() && r.len() <= req_len)
+                    };
                     if !valid_domain {
                         continue;
                     }
@@ -1154,21 +1246,58 @@ fn append_deduped_family_matches(
     }
 }
 
-/// Slices `chain` to the 1-based inclusive canonical span `s1..=e1` using `chain.span` and
-/// `chain.ensemble.state0.gap_runs`, returning `true` on success.
+/// Slices `chain` to the 1-based inclusive canonical span `s1..=e1` using `chain.span`,
+/// `chain.ensemble.state0.gap_runs`, and `chain.ref_segments` (targeting primary accession on
+/// chimeric chains), returning `true` on success.
 #[inline]
 pub fn slice_chain_by_canonical_range(
     chain: &mut ResolvedP3dChain,
     s1: NonZeroU16,
     e1: NonZeroU16,
 ) -> bool {
+    slice_chain_by_canonical_range_for_target(chain, s1, e1, RefSegmentTarget::PrimaryAccession)
+}
+
+/// Target-accession-aware sibling of [`slice_chain_by_canonical_range`] for chimeric `PV3DREF1` chains.
+#[inline]
+pub fn slice_chain_by_canonical_range_for_target(
+    chain: &mut ResolvedP3dChain,
+    s1: NonZeroU16,
+    e1: NonZeroU16,
+    target: RefSegmentTarget<'_>,
+) -> bool {
     let full_len = chain.span.len();
-    let span = P3dCanonicalSpan::from(chain.span);
     let gap_runs = chain.ensemble.state0.gap_runs.as_slice();
-    let Some(local_range) = span
-        .translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
-        .or_else(|| span.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1))
-    else {
+    let local_range = if chain.ref_segments.is_empty() {
+        let span = P3dCanonicalSpan::from(chain.span);
+        span.translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+            .or_else(|| span.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1))
+    } else {
+        let origin0 = chain.span.start().get();
+        let s1_usize = usize::from(s1.get());
+        let e1_usize = usize::from(e1.get());
+        translate_canonical_1based_exact_with_segments(
+            origin0,
+            full_len,
+            gap_runs,
+            &chain.ref_segments,
+            target,
+            s1_usize,
+            e1_usize,
+        )
+        .or_else(|| {
+            translate_canonical_1based_modeled_subspan_with_segments(
+                origin0,
+                full_len,
+                gap_runs,
+                &chain.ref_segments,
+                target,
+                s1_usize,
+                e1_usize,
+            )
+        })
+    };
+    let Some(local_range) = local_range else {
         return false;
     };
     local_range == (0..full_len) || chain.slice_to_range(local_range)
@@ -1189,6 +1318,44 @@ fn raw_span_covers_1based_range(
                 .translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
                 .is_some()
     })
+}
+
+#[inline]
+fn raw_span_covers_1based_range_with_segments(
+    span_start: u16,
+    span_len: u16,
+    gap_runs: &[pvault_core::types::PolymerGapRun],
+    ref_segments: &[RawRefSeqSegment],
+    target: RefSegmentTarget<'_>,
+    s1: NonZeroU16,
+    e1: NonZeroU16,
+) -> bool {
+    if ref_segments.is_empty() {
+        return raw_span_covers_1based_range(span_start, span_len, gap_runs, s1, e1);
+    }
+    let modeled_len = usize::from(span_len);
+    let s1_usize = usize::from(s1.get());
+    let e1_usize = usize::from(e1.get());
+    translate_canonical_1based_exact_with_segments(
+        span_start,
+        modeled_len,
+        gap_runs,
+        ref_segments,
+        target,
+        s1_usize,
+        e1_usize,
+    )
+    .is_some()
+        || translate_canonical_1based_modeled_subspan_with_segments(
+            span_start,
+            modeled_len,
+            gap_runs,
+            ref_segments,
+            target,
+            s1_usize,
+            e1_usize,
+        )
+        .is_some()
 }
 
 fn slice_gap_runs_into(

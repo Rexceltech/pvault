@@ -16,7 +16,7 @@ use pvault_core::types::{
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     AccessionDomainQuery, ChainHomologyMatchInput, CrossTableJoinKey, P3dCanonicalSpan,
-    certify_homologous_chain_window,
+    certify_homologous_chain_window_with_segments,
 };
 use rayon::prelude::*;
 
@@ -215,7 +215,8 @@ impl<S: VaultStorage> VaultService<S> {
             .soa_3d
             .source(idx)
             .is_some_and(StructureSource::is_experimental)
-            || !cfg.soa_3d.chain_gap_runs(idx).is_empty();
+            || !cfg.soa_3d.chain_gap_runs(idx).is_empty()
+            || !cfg.soa_3d.chain_ref_segments(idx).is_empty();
         if acc.starts_with("sp|") || acc.starts_with("tr|") {
             *saw_pipe_primary = true;
             let pa = pvault_storage::p3d::AccessionDomainQuery::parse(acc);
@@ -301,13 +302,36 @@ impl<S: VaultStorage> VaultService<S> {
                     .soa_3d
                     .source(idx)
                     .is_some_and(StructureSource::is_experimental)
-                    || !cfg.soa_3d.chain_gap_runs(idx).is_empty();
+                    || !cfg.soa_3d.chain_gap_runs(idx).is_empty()
+                    || !cfg.soa_3d.chain_ref_segments(idx).is_empty();
                 bucket_records.push(
                     chain_id,
                     cfg.chains[idx].span_start,
                     span_len,
                     is_experimental,
                     sec,
+                );
+            }
+        }
+        for acc_entry in cfg.soa_3d.ref_seq_sub_arena().acc_index() {
+            let idx = acc_entry.chain_id as usize;
+            let len = acc_entry
+                .ref_accession
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(16);
+            let acc_str = core::str::from_utf8(&acc_entry.ref_accession[..len]).unwrap_or("");
+            if idx < cfg.chains.len()
+                && !acc_str.is_empty()
+                && let Some(chain_id) = P3dChainId::new(acc_entry.chain_id)
+                && let Some(span_len) = NonZeroU16::new(cfg.chains[idx].span_len)
+            {
+                bucket_records.push(
+                    chain_id,
+                    cfg.chains[idx].span_start,
+                    span_len,
+                    true,
+                    acc_str,
                 );
             }
         }
@@ -478,7 +502,8 @@ impl<S: VaultStorage> VaultService<S> {
                     .soa_3d
                     .source(idx)
                     .is_some_and(StructureSource::is_experimental)
-                    || !gap_runs.is_empty();
+                    || !gap_runs.is_empty()
+                    || !cfg.soa_3d.chain_ref_segments(idx).is_empty();
                 let join_probe = P3dChainJoinProbe {
                     target_acc: sec,
                     match_mode: StemMatchMode::StemOrBareAccession,
@@ -632,12 +657,10 @@ impl<S: VaultStorage> VaultService<S> {
             if hash_cids.is_empty() {
                 continue;
             }
-            let explicit_domain = self
-                .reader
-                .metadata()
-                .get_accession(sid)
-                .ok()
-                .and_then(|acc| AccessionDomainQuery::parse(&acc).domain_range_1based);
+            let acc_owned = self.reader.metadata().get_accession(sid).ok();
+            let parsed_acc = acc_owned.as_deref().map(AccessionDomainQuery::parse);
+            let explicit_domain = parsed_acc.and_then(|pa| pa.domain_range_1based);
+            let target_bare_acc = parsed_acc.map(|pa| pa.bare_accession);
             for cid in hash_cids {
                 if matched_pairs
                     .iter()
@@ -659,14 +682,18 @@ impl<S: VaultStorage> VaultService<S> {
                 let is_experimental = soa_3d
                     .source(c_idx)
                     .is_some_and(StructureSource::is_experimental);
-                if let Some(certified) = certify_homologous_chain_window(ChainHomologyMatchInput {
-                    target_seq: &scratch.seq_residues,
-                    explicit_domain_1based: explicit_domain,
-                    chain_residues: &scratch.chain_residues,
-                    chain_span_start_0based: chain.span_start,
-                    chain_gap_runs: gap_runs,
-                    is_experimental,
-                }) {
+                if let Some(certified) = certify_homologous_chain_window_with_segments(
+                    ChainHomologyMatchInput {
+                        target_seq: &scratch.seq_residues,
+                        explicit_domain_1based: explicit_domain,
+                        chain_residues: &scratch.chain_residues,
+                        chain_span_start_0based: chain.span_start,
+                        chain_gap_runs: gap_runs,
+                        is_experimental,
+                    },
+                    soa_3d.chain_ref_segments(c_idx),
+                    target_bare_acc,
+                ) {
                     matched_pairs.push(P3dJoinEntry::from_certified(raw_sid, cid, certified));
                     added = true;
                 }
@@ -721,18 +748,29 @@ impl<S: VaultStorage> VaultService<S> {
             return None;
         }
         let gap_runs = ctx.soa_3d.chain_gap_runs(c_idx);
+        let ref_segs = ctx.soa_3d.chain_ref_segments(c_idx);
         let is_experimental = ctx
             .soa_3d
             .source(c_idx)
             .is_some_and(StructureSource::is_experimental);
-        let certified = certify_homologous_chain_window(ChainHomologyMatchInput {
-            target_seq: &scratch.seq_residues,
-            explicit_domain_1based: cand.state.explicit_domain(),
-            chain_residues: &scratch.chain_residues,
-            chain_span_start_0based: chain.span_start,
-            chain_gap_runs: gap_runs,
-            is_experimental,
-        })?;
+        let acc_owned = (!ref_segs.is_empty())
+            .then(|| self.reader.metadata().get_accession(seq_id).ok())
+            .flatten();
+        let target_bare_acc = acc_owned
+            .as_deref()
+            .map(|a| AccessionDomainQuery::parse(a).bare_accession);
+        let certified = certify_homologous_chain_window_with_segments(
+            ChainHomologyMatchInput {
+                target_seq: &scratch.seq_residues,
+                explicit_domain_1based: cand.state.explicit_domain(),
+                chain_residues: &scratch.chain_residues,
+                chain_span_start_0based: chain.span_start,
+                chain_gap_runs: gap_runs,
+                is_experimental,
+            },
+            ref_segs,
+            target_bare_acc,
+        )?;
         Some(P3dJoinEntry::from_certified(
             cand.pvault_seq_id,
             cand.chain_id,

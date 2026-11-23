@@ -9,6 +9,7 @@
 //! `INV-MORANS-I-FINITE-SYMMETRIC`, `INV-HSE-HEMISPHERE-ORTHONORMAL`).
 
 mod contacts;
+mod coord_mode;
 mod cys_metal;
 mod cys_metal_solver;
 mod dto;
@@ -23,6 +24,7 @@ mod thiolate_cluster;
 mod workbench_profile;
 
 pub use self::contacts::compute_long_range_ca_contact_mask;
+pub use self::coord_mode::HseCoordinateMode;
 pub use self::cys_metal::{
     detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
     detect_3d_metal_and_disulfide_anchor_spans_with_gaps,
@@ -33,12 +35,11 @@ pub use self::dto::{
     DISULFIDE_CB_NERF_MAX_A, DISULFIDE_CB_SHORT_SEP_MAX_A, DISULFIDE_SG_CA_MAX_A,
     DISULFIDE_SG_CB_MAX_A, DISULFIDE_SG_MAX_A, DISULFIDE_SG_MIN_A, DisulfideCysPairDto,
     ExposedFreeCysDto, HOTSPOT_ENTROPY_THRESHOLD_BITS, HOTSPOT_HSE_UP_THRESHOLD, HotspotQuadrant,
-    HotspotQuadrantCounts, HotspotResidueDto, HseCoordinateMode, HseSapInput,
-    MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS, MAX_REPORTED_PROSS_MUTATIONS,
-    MAX_REPORTED_SERP_PATCHES, MSA_METAL_CONSERVATION_MIN_COL_MEFF,
-    MSA_METAL_CONSERVATION_MIN_COL_OCC, MSA_METAL_CONSERVATION_MIN_FREQ,
-    MSA_METAL_CONSERVATION_MIN_NEFF, MsaMetalLigandConservation, PerResidue3dQuality,
-    ProssRescueMutationDto, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
+    HotspotQuadrantCounts, HotspotResidueDto, HseSapInput, MAX_REPORTED_CYS_AUDIT_ENTRIES,
+    MAX_REPORTED_HOTSPOTS, MAX_REPORTED_PROSS_MUTATIONS, MAX_REPORTED_SERP_PATCHES,
+    MSA_METAL_CONSERVATION_MIN_COL_MEFF, MSA_METAL_CONSERVATION_MIN_COL_OCC,
+    MSA_METAL_CONSERVATION_MIN_FREQ, MSA_METAL_CONSERVATION_MIN_NEFF, MsaMetalLigandConservation,
+    PerResidue3dQuality, ProssRescueMutationDto, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
     SAP_8A_PATCH_THRESHOLD, SERP_MAX_EXP_BFACTOR_Z, SERP_MAX_EXP_HALF_BFACTOR, SERP_MIN_PLDDT,
     SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto, SpatialConservationSummaryDto,
     SpatialConservationTier, compute_experimental_bfactor_z_scores,

@@ -761,3 +761,302 @@ fn wave1b_polymer_terminal_caps_and_pfam_family_helpers() {
     assert!(is_pfam_cytochrome_c_family("PF00034.23"));
     assert!(!is_pfam_cytochrome_c_family("PF01030"));
 }
+
+#[repr(C, align(64))]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct Aligned64Block([u8; 64]);
+
+fn build_test_pv3dref1_arena(
+    mut hdr: crate::types::RawRefSeqSegmentSubArenaHeader,
+    cids: &[u32],
+    offs: &[u32],
+    segments: &[crate::types::RawRefSeqSegment],
+    acc_idx: &[crate::types::RawRefAccessionEntry],
+) -> Vec<Aligned64Block> {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&[0u8; 64]);
+    raw.extend_from_slice(bytemuck::cast_slice(cids));
+    while !raw.len().is_multiple_of(64) {
+        raw.push(0);
+    }
+    raw.extend_from_slice(bytemuck::cast_slice(offs));
+    while !raw.len().is_multiple_of(64) {
+        raw.push(0);
+    }
+    raw.extend_from_slice(bytemuck::cast_slice(segments));
+    while !raw.len().is_multiple_of(64) {
+        raw.push(0);
+    }
+    raw.extend_from_slice(bytemuck::cast_slice(acc_idx));
+    while !raw.len().is_multiple_of(64) {
+        raw.push(0);
+    }
+    hdr.padded_byte_len = raw.len() as u64;
+    raw[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+    let n_blocks = raw.len() / 64;
+    let mut aligned = vec![Aligned64Block([0u8; 64]); n_blocks];
+    bytemuck::cast_slice_mut::<Aligned64Block, u8>(&mut aligned).copy_from_slice(&raw);
+    aligned
+}
+
+fn sample_pv3dref1_fixture() -> (
+    crate::types::RawRefSeqSegmentSubArenaHeader,
+    [u32; 1],
+    [u32; 2],
+    [crate::types::RawRefSeqSegment; 3],
+    [crate::types::RawRefAccessionEntry; 2],
+) {
+    use crate::types::{
+        PV3D_REF_SEG_MAGIC, REF_SEG_FLAG_PRIMARY_ACC, RawRefAccessionEntry, RawRefSeqSegment,
+        RawRefSeqSegmentSubArenaHeader,
+    };
+    let p07550 = RawRefSeqSegment::encode_ref_accession("P07550").expect("P07550");
+    let p00720 = RawRefSeqSegment::encode_ref_accession("P00720").expect("P00720");
+    let segs = [
+        RawRefSeqSegment {
+            ref_accession: p07550,
+            chain_atom_start: 0,
+            chain_atom_end: 20,
+            ref_start_1based: 29,
+            ref_end_1based: 48,
+            flags: REF_SEG_FLAG_PRIMARY_ACC,
+            reserved: [0; 7],
+        },
+        RawRefSeqSegment {
+            ref_accession: p00720,
+            chain_atom_start: 20,
+            chain_atom_end: 35,
+            ref_start_1based: 2,
+            ref_end_1based: 16,
+            flags: 0,
+            reserved: [0; 7],
+        },
+        RawRefSeqSegment {
+            ref_accession: p07550,
+            chain_atom_start: 35,
+            chain_atom_end: 50,
+            ref_start_1based: 263,
+            ref_end_1based: 277,
+            flags: REF_SEG_FLAG_PRIMARY_ACC,
+            reserved: [0; 7],
+        },
+    ];
+    let acc_index = [
+        RawRefAccessionEntry {
+            ref_accession: p00720,
+            chain_id: 2,
+            reserved: 0,
+        },
+        RawRefAccessionEntry {
+            ref_accession: p07550,
+            chain_id: 2,
+            reserved: 0,
+        },
+    ];
+    let hdr = RawRefSeqSegmentSubArenaHeader {
+        magic: PV3D_REF_SEG_MAGIC,
+        num_chains: 4,
+        num_ref_chains: 1,
+        total_segments: 3,
+        num_acc_entries: 2,
+        padded_byte_len: 0,
+        flags: 0,
+        reserved: [0; 7],
+    };
+    (hdr, [2u32], [0u32, 3u32], segs, acc_index)
+}
+
+#[test]
+fn scope40_hard_retirement_and_pv3dref1_pod_layout_invariants() {
+    use crate::types::{
+        ProvenancePreset, RawRefAccessionEntry, RawRefSeqSegment, RawRefSeqSegmentSubArenaHeader,
+        StructureSource,
+    };
+    assert_eq!(StructureSource::from_u8(4), None);
+    assert_eq!(StructureSource::ALL.len(), 7);
+    assert!(
+        !StructureSource::ALL
+            .iter()
+            .any(|s| s.as_str().to_ascii_lowercase().contains("scope"))
+    );
+    assert_eq!(ProvenancePreset::parse_cli("scope40"), None);
+    assert_eq!(ProvenancePreset::parse_cli("scop40"), None);
+
+    assert_eq!(core::mem::size_of::<RawRefSeqSegmentSubArenaHeader>(), 64);
+    assert_eq!(core::mem::align_of::<RawRefSeqSegmentSubArenaHeader>(), 64);
+    assert_eq!(core::mem::size_of::<RawRefSeqSegment>(), 32);
+    assert_eq!(core::mem::align_of::<RawRefSeqSegment>(), 32);
+    assert_eq!(core::mem::size_of::<RawRefAccessionEntry>(), 24);
+    assert_eq!(core::mem::align_of::<RawRefAccessionEntry>(), 8);
+}
+
+#[test]
+fn pv3dref1_sub_arena_roundtrip_and_coordinate_translation() {
+    use crate::types::{
+        CanonicalPosError, REF_SEG_FLAG_PRIMARY_ACC, RawRefSeqSegment, RefSegmentTarget,
+        RefSeqSubArenaView, canonical_envelope_1based_with_segments,
+        canonical_pos_1based_for_atom_with_segments, effective_target_atom_len_for_segments,
+        translate_canonical_pos_1based_with_segments,
+    };
+
+    let (valid_hdr, chain_ids, seg_offsets, segs, acc_index) = sample_pv3dref1_fixture();
+    let valid_buf =
+        build_test_pv3dref1_arena(valid_hdr, &chain_ids, &seg_offsets, &segs, &acc_index);
+    let view = RefSeqSubArenaView::from_sub_slice(bytemuck::cast_slice(&valid_buf), 4)
+        .expect("valid PV3DREF1 must parse");
+    assert_eq!(view.chain_ref_segments(2).len(), 3);
+    assert!(view.chain_ref_segments(0).is_empty());
+    assert_eq!(
+        view.chain_ids_for_ref_accession("P07550")
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert_eq!(
+        view.chain_ids_for_ref_accession("P00720")
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert_eq!(
+        effective_target_atom_len_for_segments(
+            view.chain_ref_segments(2),
+            50,
+            RefSegmentTarget::ExactAccession("P07550")
+        ),
+        35
+    );
+    assert_eq!(
+        effective_target_atom_len_for_segments(
+            view.chain_ref_segments(2),
+            50,
+            RefSegmentTarget::ExactAccession("P00720")
+        ),
+        15
+    );
+    assert!(!view.contains_ref_accession("Q99999"));
+
+    let p_target = RefSegmentTarget::ExactAccession("P07550");
+    assert_eq!(
+        canonical_envelope_1based_with_segments(0, 50, &[], &segs, p_target),
+        Some((29, 277))
+    );
+    assert_eq!(
+        translate_canonical_pos_1based_with_segments(0, 50, &[], &segs, p_target, 35),
+        Ok(6)
+    );
+    assert_eq!(
+        translate_canonical_pos_1based_with_segments(0, 50, &[], &segs, p_target, 265),
+        Ok(37)
+    );
+    assert_eq!(
+        translate_canonical_pos_1based_with_segments(0, 50, &[], &segs, p_target, 150),
+        Err(CanonicalPosError::UnmodeledPolymerGap {
+            requested_1based: 150,
+            gap_start_1based: 49,
+            gap_end_1based: 262,
+        })
+    );
+    assert_eq!(
+        canonical_pos_1based_for_atom_with_segments(0, 50, &[], &segs, p_target, 25),
+        None
+    );
+
+    let p07550 = RawRefSeqSegment::encode_ref_accession("P07550").expect("P07550");
+    let tandem = [
+        RawRefSeqSegment {
+            ref_accession: p07550,
+            chain_atom_start: 0,
+            chain_atom_end: 10,
+            ref_start_1based: 10,
+            ref_end_1based: 19,
+            flags: REF_SEG_FLAG_PRIMARY_ACC,
+            reserved: [0; 7],
+        },
+        RawRefSeqSegment {
+            ref_accession: p07550,
+            chain_atom_start: 10,
+            chain_atom_end: 20,
+            ref_start_1based: 15,
+            ref_end_1based: 24,
+            flags: REF_SEG_FLAG_PRIMARY_ACC,
+            reserved: [0; 7],
+        },
+    ];
+    assert_eq!(
+        translate_canonical_pos_1based_with_segments(0, 20, &[], &tandem, p_target, 16),
+        Err(CanonicalPosError::AmbiguousCanonicalPos {
+            requested_1based: 16,
+        })
+    );
+}
+
+#[test]
+fn pv3dref1_corruption_fail_closed_matrix() {
+    use crate::types::{
+        MAX_REF_SEGMENTS_PER_CHAIN, REF_SEG_FLAG_PRIMARY_ACC, RawRefSeqSegment,
+        RawRefSeqSegmentSubArenaHeader, RefSeqSubArenaView,
+    };
+
+    let (valid_hdr, chain_ids, seg_offsets, segs, acc_index) = sample_pv3dref1_fixture();
+    let p07550 = RawRefSeqSegment::encode_ref_accession("P07550").expect("P07550");
+
+    let mut bad_magic = valid_hdr;
+    bad_magic.magic = *b"PV3DREF2";
+    let b = build_test_pv3dref1_arena(bad_magic, &chain_ids, &seg_offsets, &segs, &acc_index);
+    assert!(RefSeqSubArenaView::from_sub_slice(bytemuck::cast_slice(&b), 4).is_none());
+
+    let mut bad_res = valid_hdr;
+    bad_res.reserved[0] = 1;
+    let b = build_test_pv3dref1_arena(bad_res, &chain_ids, &seg_offsets, &segs, &acc_index);
+    assert!(RefSeqSubArenaView::from_sub_slice(bytemuck::cast_slice(&b), 4).is_none());
+
+    let swapped_acc = [acc_index[1], acc_index[0]];
+    let b = build_test_pv3dref1_arena(valid_hdr, &chain_ids, &seg_offsets, &segs, &swapped_acc);
+    assert!(RefSeqSubArenaView::from_sub_slice(bytemuck::cast_slice(&b), 4).is_none());
+
+    let mut no_primary = segs;
+    for s in &mut no_primary {
+        s.flags = 0;
+    }
+    let b = build_test_pv3dref1_arena(valid_hdr, &chain_ids, &seg_offsets, &no_primary, &acc_index);
+    assert!(RefSeqSubArenaView::from_sub_slice(bytemuck::cast_slice(&b), 4).is_none());
+
+    let mut dup_primary = segs;
+    dup_primary[1].flags = REF_SEG_FLAG_PRIMARY_ACC;
+    let b = build_test_pv3dref1_arena(
+        valid_hdr,
+        &chain_ids,
+        &seg_offsets,
+        &dup_primary,
+        &acc_index,
+    );
+    assert!(RefSeqSubArenaView::from_sub_slice(bytemuck::cast_slice(&b), 4).is_none());
+
+    let too_many_n = MAX_REF_SEGMENTS_PER_CHAIN + 1;
+    let too_many_segs: Vec<RawRefSeqSegment> = (0..too_many_n)
+        .map(|i| {
+            let s = u16::try_from(i * 2).expect("u16");
+            RawRefSeqSegment {
+                ref_accession: p07550,
+                chain_atom_start: s,
+                chain_atom_end: s + 2,
+                ref_start_1based: s + 1,
+                ref_end_1based: s + 2,
+                flags: REF_SEG_FLAG_PRIMARY_ACC,
+                reserved: [0; 7],
+            }
+        })
+        .collect();
+    let too_many_hdr = RawRefSeqSegmentSubArenaHeader {
+        total_segments: u32::try_from(too_many_n).expect("u32"),
+        num_acc_entries: 1,
+        ..valid_hdr
+    };
+    let b = build_test_pv3dref1_arena(
+        too_many_hdr,
+        &[2],
+        &[0, u32::try_from(too_many_n).expect("u32")],
+        &too_many_segs,
+        &[acc_index[1]],
+    );
+    assert!(RefSeqSubArenaView::from_sub_slice(bytemuck::cast_slice(&b), 4).is_none());
+}

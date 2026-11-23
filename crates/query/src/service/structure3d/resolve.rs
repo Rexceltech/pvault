@@ -5,15 +5,30 @@ use super::super::dto::ResidueContactQuery;
 use super::super::{P3dJoinEntry, P3dJoinIndex, VaultService};
 use core::num::NonZeroU32;
 use pvault_core::types::{
-    CofactorClass, CofactorCode, ExperimentalResolution, P3dChainId, Residue, SeqHash64, SeqId,
-    StructureSource,
+    CofactorClass, CofactorCode, ExperimentalResolution, P3dChainId, RefSegmentTarget, Residue,
+    SeqHash64, SeqId, StructureSource, VaultEntityKind,
+    translate_canonical_pos_1based_with_segments,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     AccessionDomainQuery, AfdbModelSelector, ChainLookupQuery, CrossTableJoinKey,
     EnsembleResolutionSource, GeometryCoordError, P3dChainSelector, P3dPinnedIndexView,
-    P3dStructuralSearchHitDto, ResolvedSequenceEnsemble3D, slice_chain_by_canonical_range,
+    P3dStructuralSearchHitDto, ResolvedSequenceEnsemble3D,
+    slice_chain_by_canonical_range_for_target,
 };
+
+/// Closed policy governing whether chimeric multi-segment `PV3DREF1` chains are projected down
+/// to a single linear certified window (required by linear-only consumers such as PDB export,
+/// construct audits, `overview`, and `search_3di`) or preserved intact for segment-aware 3D
+/// geometry and constellation measurement (`INV-PV3DREF1-LINEAR-ISOLATION-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChimericResolutionPolicy {
+    LinearSingleSegment = 0,
+    PreserveMultiSegmentChimera = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ChimericResolutionPolicy>>() == 1);
 
 /// Coarse 1D sequence-identity equivalence tier preventing single-point mutations
 /// (`100%` -> `99%`) or short tags from flipping template selection between AFDB
@@ -274,7 +289,7 @@ pub struct TemplateRankKey {
     /// `false` (`0`) for experimental chains carrying any non-inhibitor biological cofactor,
     /// breaking exact `(accuracy_tier, resolution_hundredths_key)` ties ahead of apo chains.
     pub not_any_bio_holo: bool,
-    /// Dataset priority (`WwPdb (0) < Scope40 (1) < AfdbSwissProt (2) < ...`).
+    /// Dataset priority (`WwPdb (0) < AfdbSwissProt (1) < ...`).
     pub source_rank: u8,
     /// Higher effective coverage preferred within equal tier & resolution.
     pub neg_cov_pct: core::cmp::Reverse<u8>,
@@ -351,13 +366,33 @@ impl TemplateRankKey {
         p3d_view: &P3dPinnedIndexView<'_>,
         target_seq_len: Option<u16>,
     ) -> Self {
+        Self::from_p3d_join_entry_with_target(entry, p3d_view, target_seq_len, None)
+    }
+
+    /// Target-accession-aware sibling of [`Self::from_p3d_join_entry`]: when `target` is `Some`
+    /// and the chain carries `PV3DREF1` segments, scores coverage by `effective_target_atom_len`
+    /// (sum of all segments for the target accession, excluding foreign fused partners).
+    #[inline]
+    #[must_use]
+    pub fn from_p3d_join_entry_with_target(
+        entry: P3dJoinEntry,
+        p3d_view: &P3dPinnedIndexView<'_>,
+        target_seq_len: Option<u16>,
+        target: Option<RefSegmentTarget<'_>>,
+    ) -> Self {
         let pct_id_1d = if entry.flags.is_near_exact_mutant() {
             95
         } else {
             100
         };
+        let eff_len = match target {
+            Some(t) if !p3d_view.chain_ref_segments(entry.chain_id).is_empty() => {
+                p3d_view.effective_target_atom_len(entry.chain_id, t)
+            }
+            _ => entry.chain_atom_len,
+        };
         let cov_pct = match target_seq_len {
-            Some(tl) => ratio_pct_u8(u32::from(entry.chain_atom_len), u32::from(tl)),
+            Some(tl) => ratio_pct_u8(u32::from(eff_len), u32::from(tl)),
             None => 100,
         };
         Self::from_p3d_chain_in_view(entry.chain_id, p3d_view, pct_id_1d, cov_pct)
@@ -706,10 +741,20 @@ impl<S: VaultStorage> VaultService<S> {
             }
             let target_len = self.reader.seq_entry(seq_id).map(|e| e.seq_len);
             let p3d_view = p3d.index_view();
+            let acc_owned = (self.reader.entity_kind() == VaultEntityKind::FullLengthProtein)
+                .then(|| self.reader.metadata().get_accession(seq_id).ok())
+                .flatten();
+            let ref_target = acc_owned
+                .as_deref()
+                .map(AccessionDomainQuery::parse)
+                .filter(|pa| pa.domain_range_1based.is_none())
+                .map_or(RefSegmentTarget::PrimaryAccession, |pa| {
+                    RefSegmentTarget::AccessionOrPrimary(pa.bare_accession)
+                });
             let mut best = first;
             let mut best_key = (
                 u8::from(!first.is_exact_1d_equiv()),
-                p3d_view.chain_priority_key(first.chain_id, target_len),
+                p3d_view.chain_priority_key_for_target(first.chain_id, target_len, ref_target),
             );
             let mut idx = start + 1;
             while let Some(cand) = join_idx.seq_to_chain.entry_at(idx) {
@@ -718,7 +763,7 @@ impl<S: VaultStorage> VaultService<S> {
                 }
                 let key = (
                     u8::from(!cand.is_exact_1d_equiv()),
-                    p3d_view.chain_priority_key(cand.chain_id, target_len),
+                    p3d_view.chain_priority_key_for_target(cand.chain_id, target_len, ref_target),
                 );
                 if key < best_key {
                     best = cand;
@@ -776,19 +821,90 @@ impl<S: VaultStorage> VaultService<S> {
 
     /// Resolves the 3D conformational ensemble and precomputed `3Di` state sequence for `seq_id`
     /// exclusively from the attached `.p3d` Structural Vault (`INV-AUTHENTIC-3D-ONLY`, `INV-P3DJOIN-POINT-RESOLVE`).
+    ///
+    /// Strictly enforces [`ChimericResolutionPolicy::LinearSingleSegment`] so linear consumers
+    /// (`export_sequence_pdb`, construct audits, `overview`, `search_3di`) never receive a raw
+    /// multi-segment chimeric chain.
     pub fn resolve_sequence_ensemble_3d(
         &self,
         seq_id: SeqId,
         seq_residues: &[Residue],
     ) -> anyhow::Result<ResolvedSequenceEnsemble3D> {
-        self.resolve_sequence_ensemble_3d_for_contacts(seq_id, seq_residues, &[])
+        self.resolve_sequence_ensemble_3d_with_policy(
+            seq_id,
+            seq_residues,
+            &[],
+            ChimericResolutionPolicy::LinearSingleSegment,
+        )
     }
 
-    pub(super) fn resolve_sequence_ensemble_3d_for_contacts(
+    fn rank_and_load_join_entries(
+        &self,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        ctx: JoinResolutionCtx<'_>,
+        mut run_entries: Vec<P3dJoinEntry>,
+    ) -> Option<ResolvedSequenceEnsemble3D> {
+        if run_entries.is_empty() {
+            return None;
+        }
+        let explicit_dom_s0 = ctx.explicit_domain.map_or(0, |(s1, _)| s1.get() - 1);
+        let target_len = u16::try_from(ctx.seq_residues.len()).ok();
+        let preserve_chimera = matches!(
+            ctx.policy,
+            ChimericResolutionPolicy::PreserveMultiSegmentChimera
+        ) && ctx.explicit_domain.is_none();
+        let acc_owned = preserve_chimera
+            .then(|| self.reader.metadata().get_accession(ctx.seq_id).ok())
+            .flatten();
+        let ref_target = preserve_chimera.then(|| {
+            acc_owned
+                .as_deref()
+                .map_or(RefSegmentTarget::PrimaryAccession, |a| {
+                    RefSegmentTarget::AccessionOrPrimary(
+                        AccessionDomainQuery::parse(a).bare_accession,
+                    )
+                })
+        });
+        if run_entries.len() > 1 {
+            let p3d_view = p3d.index_view();
+            run_entries.sort_by_key(|&e| {
+                let covers_pairs = join_entry_covers_contact_pairs(
+                    &p3d_view,
+                    e,
+                    explicit_dom_s0,
+                    ref_target,
+                    ctx.contact_pairs,
+                );
+                (
+                    u8::from(!covers_pairs),
+                    TemplateRankKey::from_p3d_join_entry_with_target(
+                        e, &p3d_view, target_len, ref_target,
+                    ),
+                )
+            });
+        }
+        for entry in run_entries {
+            let Ok(resolved) = p3d.load_chain(entry.chain_id) else {
+                continue;
+            };
+            if preserve_chimera && !resolved.ref_segments.is_empty() {
+                return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
+            }
+            if let Some(ens) =
+                Self::try_slice_join_entry_chain(entry, resolved, ctx.explicit_domain)
+            {
+                return Some(ens);
+            }
+        }
+        None
+    }
+
+    pub(super) fn resolve_sequence_ensemble_3d_with_policy(
         &self,
         seq_id: SeqId,
         seq_residues: &[Residue],
         contact_pairs: &[ResidueContactQuery],
+        policy: ChimericResolutionPolicy,
     ) -> anyhow::Result<ResolvedSequenceEnsemble3D> {
         let p3d = self.structure_vault.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
@@ -796,40 +912,20 @@ impl<S: VaultStorage> VaultService<S> {
                 seq_id.get()
             )
         })?;
+        let explicit_domain = self.explicit_canonical_domain_for_seq(seq_id);
+        let ctx = JoinResolutionCtx {
+            seq_id,
+            seq_residues,
+            contact_pairs,
+            policy,
+            explicit_domain,
+        };
         if self.requires_p3d_join_sidecar() {
             if let Some(join_idx) = self.p3d_join_bitmaps() {
                 let mut run_entries = Vec::new();
                 join_idx.collect_entries_for_seq(seq_id, &mut run_entries);
-                if !run_entries.is_empty() {
-                    let explicit_domain = self.explicit_canonical_domain_for_seq(seq_id);
-                    let explicit_dom_s0 = explicit_domain.map_or(0, |(s1, _)| s1.get() - 1);
-                    let target_len = u16::try_from(seq_residues.len()).ok();
-                    if run_entries.len() > 1 {
-                        let p3d_view = p3d.index_view();
-                        let soa_3d = p3d_view.soa_3d();
-                        run_entries.sort_by_key(|&e| {
-                            let covers_pairs = join_entry_covers_contact_pairs(
-                                e,
-                                explicit_dom_s0,
-                                soa_3d.chain_gap_runs(e.chain_id.get() as usize),
-                                contact_pairs,
-                            );
-                            (
-                                u8::from(!covers_pairs),
-                                TemplateRankKey::from_p3d_join_entry(e, &p3d_view, target_len),
-                            )
-                        });
-                    }
-                    for entry in run_entries {
-                        let Ok(resolved) = p3d.load_chain(entry.chain_id) else {
-                            continue;
-                        };
-                        if let Some(ens) =
-                            Self::try_slice_join_entry_chain(entry, resolved, explicit_domain)
-                        {
-                            return Ok(ens);
-                        }
-                    }
+                if let Some(ens) = self.rank_and_load_join_entries(p3d, ctx, run_entries) {
+                    return Ok(ens);
                 }
             }
             let acc = self.reader.metadata().get_accession(seq_id).ok();
@@ -844,6 +940,24 @@ impl<S: VaultStorage> VaultService<S> {
             && let Ok(resolved) = p3d.load_chain(chain_id)
         {
             return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
+        }
+        if matches!(
+            policy,
+            ChimericResolutionPolicy::PreserveMultiSegmentChimera
+        ) && explicit_domain.is_none()
+        {
+            let mut run_entries = Vec::new();
+            let mut scratch_chain = Vec::new();
+            self.certify_exempt_p3d_entries_for_seq_with_residues(
+                p3d,
+                seq_id,
+                seq_residues,
+                &mut run_entries,
+                &mut scratch_chain,
+            );
+            if let Some(ens) = self.rank_and_load_join_entries(p3d, ctx, run_entries) {
+                return Ok(ens);
+            }
         }
         let seq_hash = SeqHash64::compute(seq_residues);
         let acc = self.reader.metadata().get_accession(seq_id).ok();
@@ -861,6 +975,15 @@ impl<S: VaultStorage> VaultService<S> {
             seq_id.get()
         )
     }
+}
+
+#[derive(Copy, Clone)]
+struct JoinResolutionCtx<'a> {
+    seq_id: SeqId,
+    seq_residues: &'a [Residue],
+    contact_pairs: &'a [ResidueContactQuery],
+    policy: ChimericResolutionPolicy,
+    explicit_domain: Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
 }
 
 impl<S: VaultStorage> VaultService<S> {
@@ -1252,6 +1375,9 @@ impl<S: VaultStorage> VaultService<S> {
         join_idx: &P3dJoinIndex,
         mut resolved: pvault_storage::p3d::ResolvedP3dChain,
     ) -> pvault_storage::p3d::ResolvedP3dChain {
+        if !resolved.ref_segments.is_empty() {
+            return resolved;
+        }
         let Some(win) = self.resolve_canonical_p3d_chain_window(
             join_idx,
             RawChainWindowInput {
@@ -1303,6 +1429,9 @@ impl<S: VaultStorage> VaultService<S> {
             }
             P3dChainSelector::ByAccession(trimmed) => {
                 let fallback_1d = self.resolve_full_length_1d_fallback_for_p3d(trimmed);
+                let ref_target = RefSegmentTarget::AccessionOrPrimary(
+                    AccessionDomainQuery::parse(trimmed).bare_accession,
+                );
                 p3d.try_resolve_accession_candidates_with(
                     trimmed,
                     fallback_1d.as_deref(),
@@ -1313,7 +1442,10 @@ impl<S: VaultStorage> VaultService<S> {
                             chain
                         };
                         if let Some((s1, e1)) = dom_range {
-                            slice_chain_by_canonical_range(&mut canon, s1, e1).then_some(canon)
+                            slice_chain_by_canonical_range_for_target(
+                                &mut canon, s1, e1, ref_target,
+                            )
+                            .then_some(canon)
                         } else {
                             Some(canon)
                         }
@@ -1414,13 +1546,45 @@ pub(super) fn spans_have_reciprocal_half_overlap(cand_1b: (u16, u16), req_1b: (u
 }
 
 fn join_entry_covers_contact_pairs(
+    p3d_view: &P3dPinnedIndexView<'_>,
     entry: P3dJoinEntry,
     explicit_dom_s0: u16,
-    chain_gaps: &[pvault_core::types::PolymerGapRun],
+    ref_target: Option<RefSegmentTarget<'_>>,
     contact_pairs: &[ResidueContactQuery],
 ) -> bool {
     if contact_pairs.is_empty() {
         return true;
+    }
+    let c_idx = entry.chain_id.get() as usize;
+    let soa_3d = p3d_view.soa_3d();
+    let chain_gaps = soa_3d.chain_gap_runs(c_idx);
+    let ref_segments = soa_3d.chain_ref_segments(c_idx);
+    if let Some(target) = ref_target
+        && !ref_segments.is_empty()
+    {
+        let full_len = p3d_view
+            .chain_entry(entry.chain_id)
+            .map_or(0, |c| usize::from(c.span_len));
+        return contact_pairs.iter().all(|p| {
+            translate_canonical_pos_1based_with_segments(
+                0,
+                full_len,
+                chain_gaps,
+                ref_segments,
+                target,
+                p.r1.get(),
+            )
+            .is_ok()
+                && translate_canonical_pos_1based_with_segments(
+                    0,
+                    full_len,
+                    chain_gaps,
+                    ref_segments,
+                    target,
+                    p.r2.get(),
+                )
+                .is_ok()
+        });
     }
     let atom_len = usize::from(entry.chain_atom_len);
     if atom_len == 0 {

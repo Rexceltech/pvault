@@ -6,7 +6,9 @@ use super::assembly::{
     ParsedAssemblyGenRule, ParsedAssemblyOper, PendingKvAssemblyGen, PendingKvOperList,
 };
 use core::num::NonZeroU16;
-use pvault_core::types::{ExperimentalResolution, Residue, StructureSource, TaxId};
+use pvault_core::types::{
+    ExperimentalResolution, RawRefSeqSegment, Residue, StructureSource, TaxId,
+};
 use std::fmt::Write as _;
 
 /// Niche-optimized 1-based `AlphaFold` fragment identifier (`AF-<ACC>-F<N>-model_v4`).
@@ -212,9 +214,23 @@ pub(super) struct RawStructRefSeqSegment {
     pub(super) db_align_end: Option<u16>,
 }
 
+/// Validated forward `UniProt` `_struct_ref_seq` / `DBREF` segment retained for chimeric
+/// multi-segment projection onto modeled atoms (`PV3DREF1`, `INV-PV3DREF1-BIJECTION-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ParsedUniprotRefSegment {
+    pub(super) ref_accession: [u8; 16],
+    pub(super) seq_align_beg: Option<i32>,
+    pub(super) seq_align_end: Option<i32>,
+    pub(super) auth_seq_align_beg: Option<i32>,
+    pub(super) auth_seq_align_end: Option<i32>,
+    pub(super) db_align_beg: u16,
+    pub(super) db_align_end: u16,
+}
+
 /// Closed 3-variant ADT modeling a polymer chain's wwPDB `_struct_ref_seq` / `DBREF` reference
-/// mapping (`INV-S1B-7`), strictly separating unmapped chains, monotonic single-UniProt spans,
-/// and chimeric/non-monotonic multi-segment constructs (e.g., GPCR-T4L fusion `2RH1_A`).
+/// mapping (`INV-S1B-7`, `INV-PV3DREF1-BIJECTION-2`), strictly separating unmapped chains,
+/// monotonic single-UniProt spans, and chimeric/non-monotonic multi-segment constructs
+/// (e.g., GPCR-T4L fusion `2RH1_A`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum ChainRefSequenceMapping {
     /// No `UniProt` `_struct_ref_seq` / `DBREF` alignment segment recorded for this chain.
@@ -228,8 +244,11 @@ pub(super) enum ChainRefSequenceMapping {
     },
     /// Multi-accession fusion chimera, reversed segment, overlapping/non-monotonic segments, or
     /// offset-shifted multi-segment alignment: explicitly unanchored (`span_start_1based = 0`,
-    /// `has_explicit_db_align = true`) so neither ingest nor SIFTS fabricates a bogus linear span.
-    ChimericMultiRef,
+    /// `has_explicit_db_align = true`) while retaining valid forward 1:1 `UniProt` segments for
+    /// `PV3DREF1` projection.
+    ChimericMultiRef {
+        segments: Vec<ParsedUniprotRefSegment>,
+    },
 }
 
 impl ChainRefSequenceMapping {
@@ -248,7 +267,16 @@ impl ChainRefSequenceMapping {
             Self::SingleMonotonicRef { align, .. } => {
                 align.resolve_span_start_1based(first_modeled_seq, seq_origin)
             }
-            Self::ChimericMultiRef => (0, true),
+            Self::ChimericMultiRef { .. } => (0, true),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn chimeric_segments(&self) -> &[ParsedUniprotRefSegment] {
+        match self {
+            Self::ChimericMultiRef { segments } => segments.as_slice(),
+            Self::Unmapped | Self::SingleMonotonicRef { .. } => &[],
         }
     }
 }
@@ -398,7 +426,9 @@ struct NormalizedUniprotRefSeg {
     poly_beg: Option<i32>,
     poly_end: Option<i32>,
     seq_align_beg: Option<i32>,
+    seq_align_end: Option<i32>,
     auth_seq_align_beg: Option<i32>,
+    auth_seq_align_end: Option<i32>,
     db_align_beg: Option<u16>,
     db_align_end: Option<u16>,
 }
@@ -443,9 +473,45 @@ fn normalize_uniprot_ref_segments(
             poly_beg: seg.seq_align_beg.or(seg.auth_seq_align_beg),
             poly_end: seg.seq_align_end.or(seg.auth_seq_align_end),
             seq_align_beg: seg.seq_align_beg,
+            seq_align_end: seg.seq_align_end,
             auth_seq_align_beg: seg.auth_seq_align_beg,
+            auth_seq_align_end: seg.auth_seq_align_end,
             db_align_beg: seg.db_align_beg,
             db_align_end: seg.db_align_end,
+        });
+    }
+    out
+}
+
+fn collect_chimeric_ref_segments(
+    unp_segs: &[NormalizedUniprotRefSeg],
+) -> Vec<ParsedUniprotRefSegment> {
+    let mut out = Vec::with_capacity(unp_segs.len());
+    for s in unp_segs {
+        let (Some(db_beg), Some(db_end)) = (s.db_align_beg, s.db_align_end) else {
+            continue;
+        };
+        if db_beg == 0 || db_end < db_beg {
+            continue;
+        }
+        let Some(ref_accession) = RawRefSeqSegment::encode_ref_accession(&s.accession) else {
+            continue;
+        };
+        let has_valid_seq =
+            matches!((s.seq_align_beg, s.seq_align_end), (Some(b), Some(e)) if e >= b);
+        let has_valid_auth =
+            matches!((s.auth_seq_align_beg, s.auth_seq_align_end), (Some(b), Some(e)) if e >= b);
+        if !has_valid_seq && !has_valid_auth {
+            continue;
+        }
+        out.push(ParsedUniprotRefSegment {
+            ref_accession,
+            seq_align_beg: s.seq_align_beg,
+            seq_align_end: s.seq_align_end,
+            auth_seq_align_beg: s.auth_seq_align_beg,
+            auth_seq_align_end: s.auth_seq_align_end,
+            db_align_beg: db_beg,
+            db_align_end: db_end,
         });
     }
     out
@@ -463,16 +529,19 @@ struct PrevSegmentBounds {
 fn classify_sorted_uniprot_segments(
     unp_segs: &[NormalizedUniprotRefSeg],
 ) -> ChainRefSequenceMapping {
+    let make_chimeric = || ChainRefSequenceMapping::ChimericMultiRef {
+        segments: collect_chimeric_ref_segments(unp_segs),
+    };
     for s in unp_segs {
         if let (Some(pb), Some(pe)) = (s.poly_beg, s.poly_end)
             && pe < pb
         {
-            return ChainRefSequenceMapping::ChimericMultiRef;
+            return make_chimeric();
         }
         if let (Some(db), Some(de)) = (s.db_align_beg, s.db_align_end)
             && de < db
         {
-            return ChainRefSequenceMapping::ChimericMultiRef;
+            return make_chimeric();
         }
     }
 
@@ -485,7 +554,7 @@ fn classify_sorted_uniprot_segments(
         match primary_acc {
             None => primary_acc = Some(s.accession.as_str()),
             Some(prev) if !prev.eq_ignore_ascii_case(&s.accession) => {
-                return ChainRefSequenceMapping::ChimericMultiRef;
+                return make_chimeric();
             }
             Some(_) => {}
         }
@@ -513,7 +582,7 @@ fn classify_sorted_uniprot_segments(
     let mut prev_opt: Option<PrevSegmentBounds> = None;
     for s in unp_segs {
         let (Some(pb), Some(db)) = (s.poly_beg, s.db_align_beg) else {
-            return ChainRefSequenceMapping::ChimericMultiRef;
+            return make_chimeric();
         };
         let shift = i64::from(db) - i64::from(pb);
         if let Some(prev) = prev_opt
@@ -523,7 +592,7 @@ fn classify_sorted_uniprot_segments(
                 || prev.poly_end.is_some_and(|pe| pb <= pe)
                 || prev.db_end.is_some_and(|de| db <= de))
         {
-            return ChainRefSequenceMapping::ChimericMultiRef;
+            return make_chimeric();
         }
         merged.merge_earliest(ChainRefAlignment {
             label_poly_pos: s.seq_align_beg,
@@ -845,7 +914,7 @@ impl ExtractedStructureMeta {
         if let Some(ce) = chain_entry
             && matches!(
                 ce.ref_mapping,
-                ChainRefSequenceMapping::ChimericMultiRef
+                ChainRefSequenceMapping::ChimericMultiRef { .. }
                     | ChainRefSequenceMapping::SingleMonotonicRef { .. }
             )
         {
@@ -1027,9 +1096,8 @@ impl ExtractedStructureMeta {
         let tax_id = entity_entry.and_then(|e| e.tax_id).or(self.tax_id);
         let ref_align = match self.resolve_chain_ref_mapping(chain_label) {
             ChainRefSequenceMapping::SingleMonotonicRef { align, .. } => align,
-            ChainRefSequenceMapping::Unmapped | ChainRefSequenceMapping::ChimericMultiRef => {
-                ChainRefAlignment::default()
-            }
+            ChainRefSequenceMapping::Unmapped
+            | ChainRefSequenceMapping::ChimericMultiRef { .. } => ChainRefAlignment::default(),
         };
         let full_chain_len = chain_entry
             .map(|c| c.full_chain_len)

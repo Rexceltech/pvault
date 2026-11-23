@@ -161,7 +161,7 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
 }
 
 #[test]
-fn test_compact_vault_overview_with_all_8_structure_sources_respects_inv_5_1() {
+fn test_compact_vault_overview_with_all_structure_sources_respects_inv_5_1() {
     use pvault_core::types::{
         DatasetProvenance, ProvenancePreset, SectionKind, StructureSource,
         StructureSourceSummaryDto,
@@ -251,7 +251,8 @@ fn test_compact_vault_overview_with_all_8_structure_sources_respects_inv_5_1() {
     let arr = compacted["structure_sources"]
         .as_array()
         .expect("sources array");
-    assert_eq!(arr.len(), 8);
+    assert_eq!(arr.len(), StructureSource::ALL.len());
+    assert_eq!(arr.len(), 7);
     for item in arr {
         assert!(item.get("source_id").is_some());
         assert!(item.get("chain_count").is_some());

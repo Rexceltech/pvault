@@ -8,9 +8,11 @@
 //!   canonical `UniProt` residue origin (used for anchored `ConstellationSpec`s across all joined
 //!   partner spans of chimeric chains, and for bare `.pvault` / `protein(...)` evaluation).
 
-use pvault_3d::ConstellationSpec;
 use pvault_3d::nerf::AnchoredTorsionFrame;
-use pvault_core::types::{CanonicalSpan0, P3dChainId, PolymerGapRun, Residue};
+use pvault_3d::{ConstellationEvalFrame, ConstellationSpec};
+use pvault_core::types::{
+    CanonicalSpan0, P3dChainId, PolymerGapRun, RawRefSeqSegment, RefSegmentTarget, Residue,
+};
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 
 use crate::p3d_join::P3dJoinEntry;
@@ -115,6 +117,7 @@ pub(crate) struct ChainConstellationTarget<'a> {
     pub(crate) cid: P3dChainId,
     pub(crate) full_win: FullChainAtomWindow,
     pub(crate) chain_gaps: &'a [PolymerGapRun],
+    pub(crate) ref_segments: &'a [RawRefSeqSegment],
 }
 
 /// Reusable per-worker scratch buffers and lazily decoded `state0` frame cache for a single chain.
@@ -254,10 +257,58 @@ pub(crate) fn eval_constellation_on_protein_window(
     )
 }
 
+fn eval_constellation_on_chimeric_ref_segments(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    target: ChainConstellationTarget<'_>,
+    spec: &ConstellationSpec,
+    scratch: &mut ChainConstellationScratch,
+    state0_cache: &mut Option<AnchoredTorsionFrame>,
+) -> anyhow::Result<bool> {
+    if target.full_win.full_len == 0 || target.ref_segments.is_empty() {
+        return Ok(false);
+    }
+    if !p3d.unpack_chain_residues_window(
+        target.cid,
+        0,
+        target.full_win.full_len,
+        &mut scratch.residues,
+    )? {
+        return Ok(false);
+    }
+    for (i, seg) in target.ref_segments.iter().enumerate() {
+        if target.ref_segments[..i]
+            .iter()
+            .any(|prev| prev.ref_accession == seg.ref_accession)
+        {
+            continue;
+        }
+        let acc_str = seg.ref_accession_str();
+        if acc_str.is_empty() {
+            continue;
+        }
+        let eval_frame = ConstellationEvalFrame::RefSegments {
+            ref_segments: target.ref_segments,
+            target: RefSegmentTarget::ExactAccession(acc_str),
+        };
+        if !spec.matches_stage1_in_frame(&scratch.residues, eval_frame, target.chain_gaps) {
+            continue;
+        }
+        let Some(state0) = load_state0_cached(p3d, target.cid, state0_cache) else {
+            return Ok(false);
+        };
+        if spec.matches_stage2_frame_in_frame(&scratch.residues, state0, 0, eval_frame)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Evaluates a positive `ConstellationSpec` in chain space (`FROM structures` or `chain(...)`):
-/// - Unanchored specs ALWAYS evaluate on [`FullChainAtomWindow`] (zero join cropping).
-/// - Anchored specs evaluate across all joined [`ProteinJoinAtomWindow`]s attached to `target.cid`,
-///   falling back to [`FullChainAtomWindow`] when the chain is orphan (`joined_windows.is_empty()`).
+/// - Chimeric `PV3DREF1` chains ALWAYS evaluate per distinct `ref_accession` in their authentic
+///   multi-segment coordinate frame (never shadowed by single-segment `joined_windows`).
+/// - Unanchored specs on linear chains ALWAYS evaluate on [`FullChainAtomWindow`] (zero join cropping).
+/// - Anchored specs on linear chains evaluate across all joined [`ProteinJoinAtomWindow`]s attached
+///   to `target.cid`, falling back to [`FullChainAtomWindow`] when the chain is orphan.
 pub(crate) fn eval_constellation_in_chain_space(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     target: ChainConstellationTarget<'_>,
@@ -266,6 +317,15 @@ pub(crate) fn eval_constellation_in_chain_space(
     scratch: &mut ChainConstellationScratch,
     state0_cache: &mut Option<AnchoredTorsionFrame>,
 ) -> anyhow::Result<bool> {
+    if !target.ref_segments.is_empty() {
+        return eval_constellation_on_chimeric_ref_segments(
+            p3d,
+            target,
+            spec,
+            scratch,
+            state0_cache,
+        );
+    }
     if !constellation_has_any_anchored_node(spec) || joined_windows.is_empty() {
         return eval_constellation_on_full_chain_window(p3d, target, spec, scratch, state0_cache);
     }

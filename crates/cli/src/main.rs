@@ -428,8 +428,6 @@ pub(crate) enum CliStructureSource {
     AfdbSwissProt,
     #[value(name = "afdb-proteome", alias = "afdb_proteome")]
     AfdbProteome,
-    #[value(name = "scope40", alias = "scope")]
-    Scope40,
     #[value(name = "esmatlas", alias = "esmfold")]
     Esmatlas,
     #[value(name = "boltz", alias = "boltz1", alias = "boltz2")]
@@ -447,7 +445,6 @@ impl CliStructureSource {
             Self::Pdb => Some(StructureSource::WwPdb),
             Self::AfdbSwissProt => Some(StructureSource::AfdbSwissProt),
             Self::AfdbProteome => Some(StructureSource::AfdbProteome),
-            Self::Scope40 => Some(StructureSource::Scope40),
             Self::Esmatlas => Some(StructureSource::EsmFold),
             Self::Boltz => Some(StructureSource::BoltzOpenFold),
             Self::Af3 => Some(StructureSource::AlphaFold3),
@@ -464,7 +461,7 @@ pub(crate) struct Ingest3dArgs {
     /// Output `.p3d` 3D Structure & Conformation Vault file path
     #[arg(short, long)]
     pub(crate) output: PathBuf,
-    /// Structure source override (`auto`, `pdb`, `afdb-swissprot`, `afdb-proteome`, `scope40`, `esmatlas`, `boltz`, `af3`, or `custom`)
+    /// Structure source override (`auto`, `pdb`, `afdb-swissprot`, `afdb-proteome`, `esmatlas`, `boltz`, `af3`, or `custom`)
     #[arg(long, value_enum, default_value_t = CliStructureSource::Auto)]
     pub(crate) source: CliStructureSource,
     /// Optional single-character chain ID filter (e.g. `A`)
@@ -502,7 +499,7 @@ pub(crate) struct Merge3dArgs {
     /// Recompute `State3DiArena` (Section 3) and `Syncmer3DiIndex` (Section 6) from reconstructed `State 0` `NeRF` backbones without raw mmCIF re-ingest
     #[arg(long)]
     pub(crate) recompute_3di: bool,
-    /// Optional structure source to exclude from the first input vault during zero-redecode merge (`pdb`, `afdb-swissprot`, `afdb-proteome`, `scope40`, `esmatlas`, `boltz`, `af3`, or `custom`)
+    /// Optional structure source to exclude from the first input vault during zero-redecode merge (`pdb`, `afdb-swissprot`, `afdb-proteome`, `esmatlas`, `boltz`, `af3`, or `custom`)
     #[arg(long, value_enum)]
     pub(crate) exclude_source: Option<CliStructureSource>,
     /// Optional EBI SIFTS `pdb_chain_uniprot.tsv[.gz]` path to backfill missing per-chain `UniProt` accessions and 1-based domain starts
@@ -881,15 +878,9 @@ pub(crate) struct Train3diArgs {
     /// Optional CATH v4.3.0 `cath-domain-boundaries-seqreschopping-v4_3_0.txt` path (required when `--cath-list` is set)
     #[arg(long)]
     pub(crate) cath_boundaries: Option<PathBuf>,
-    /// Optional `SCOPe` `dir.cla.scope.2.08-stable.txt` strict zero-leakage exclusion list (`INV-3DI-TRAIN-ZERO-LEAKAGE-1`)
-    #[arg(long)]
-    pub(crate) exclude_scope40: Option<PathBuf>,
     /// Percentage (`0..=50`, default `10`) of multi-S35 CATH H-superfamilies reserved for held-out validation
     #[arg(long, default_value_t = 10)]
     pub(crate) cath_val_pct: u8,
-    /// Optional post-selection diagnostic `SCOPe40` `.p3d` vault path (NEVER used for seed/model selection)
-    #[arg(long)]
-    pub(crate) scope40_p3d: Option<PathBuf>,
     /// Minimum chain mean `pLDDT` (`0..=100`) for predicted training structure selection
     #[arg(long, default_value_t = 80)]
     pub(crate) min_plddt: u8,
@@ -899,9 +890,6 @@ pub(crate) struct Train3diArgs {
     /// Number of parallel deterministic RNG seeds (`1..=32`) for VQ-VAE training
     #[arg(long, default_value_t = 12)]
     pub(crate) seeds: usize,
-    /// Maximum `SCOPe40` diagnostic queries to evaluate (`1..=15177`)
-    #[arg(long, default_value_t = 2048)]
-    pub(crate) scope40_queries: usize,
     /// Optional path to `crates/3d/src/state3di_weights.rs` to atomically write trained weights
     #[arg(long)]
     pub(crate) write_weights: Option<PathBuf>,

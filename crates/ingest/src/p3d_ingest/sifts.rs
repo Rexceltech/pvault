@@ -201,10 +201,11 @@ impl SiftsCrossRefTable {
             {
                 chain.secondary_accession = Some(unp.uniprot_accession.to_string());
             }
-            let allow_span_override = prov.map_or_else(
-                || chain.span.start().get() == 0,
-                |p| !p.has_explicit_db_align,
-            );
+            let allow_span_override = chain.ref_segments.is_empty()
+                && prov.map_or_else(
+                    || chain.span.start().get() == 0,
+                    |p| !p.has_explicit_db_align,
+                );
             if allow_span_override && let Some(sp_beg) = unp.span_start_1based {
                 let delta_lead = prov
                     .and_then(|p| {

@@ -490,9 +490,10 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
 #[test]
 fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 1. Verify production submodule line budgets (strictly <= 900 lines each)
-    let prod_files: [(&str, &str); 12] = [
+    let prod_files: [(&str, &str); 13] = [
         ("mod.rs", include_str!("mod.rs")),
         ("contacts.rs", include_str!("contacts.rs")),
+        ("coord_mode.rs", include_str!("coord_mode.rs")),
         ("dto.rs", include_str!("dto.rs")),
         ("exposure.rs", include_str!("exposure.rs")),
         ("holo_metal.rs", include_str!("holo_metal.rs")),
@@ -1500,4 +1501,107 @@ fn test_wave_d2_tight_backbone_disulfide_cutoff_and_serp_plddt_and_adjacency_gua
         patches_adj.is_empty(),
         "SERp window overlapping or immediately adjacent (+-1) to a disulfide bond must be rejected: {patches_adj:?}"
     );
+}
+
+#[test]
+fn hse_ref_segment_rebased_excludes_foreign_fusion_atoms_and_guards_empty_target() {
+    use crate::hse::HseCoordinateMode;
+    use pvault_core::types::{REF_SEG_FLAG_PRIMARY_ACC, RawRefSeqSegment, RefSegmentTarget};
+
+    // 10 target P07550 residues (ALA, pos 100..=109) + 10 foreign P00720 fusion residues (CYS + hydrophobic ILE/PHE/VAL)
+    let mut seq = vec![Residue::A; 10];
+    seq.extend_from_slice(&[
+        Residue::C,
+        Residue::I,
+        Residue::F,
+        Residue::V,
+        Residue::W,
+        Residue::I,
+        Residue::F,
+        Residue::V,
+        Residue::L,
+        Residue::C,
+    ]);
+    let mut atoms = synthesize_ideal_backbone(
+        &seq,
+        &vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); seq.len()],
+    );
+    // Arrange target atoms in a line and foreign atoms nearby so foreign atoms are exposed
+    for (i, a) in atoms.iter_mut().enumerate() {
+        #[expect(clippy::cast_precision_loss, reason = "i < 20 fits exactly in f32")]
+        let x = (i as f32) * 3.8;
+        a.ca = [x, 0.0, 0.0];
+        a.cb = [x, 1.5, 0.0];
+    }
+    let entropies = vec![0.4f32; seq.len()];
+    let segs = [
+        RawRefSeqSegment {
+            ref_accession: RawRefSeqSegment::encode_ref_accession("P07550").expect("P07550"),
+            chain_atom_start: 0,
+            chain_atom_end: 10,
+            ref_start_1based: 100,
+            ref_end_1based: 109,
+            flags: REF_SEG_FLAG_PRIMARY_ACC,
+            reserved: [0; 7],
+        },
+        RawRefSeqSegment {
+            ref_accession: RawRefSeqSegment::encode_ref_accession("P00720").expect("P00720"),
+            chain_atom_start: 10,
+            chain_atom_end: 20,
+            ref_start_1based: 2,
+            ref_end_1based: 11,
+            flags: 0,
+            reserved: [0; 7],
+        },
+    ];
+
+    let (_spots, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        col_entropies: Some(&entropies),
+        coord_mode: HseCoordinateMode::RefSegmentRebased {
+            ref_segments: &segs,
+            target: RefSegmentTarget::ExactAccession("P07550"),
+        },
+        ..HseSapInput::new(&atoms)
+    });
+
+    // Foreign CYS residues (indices 10 & 19 in P00720) must be completely excluded!
+    assert!(
+        summary.exposed_free_cysteines.is_empty(),
+        "Foreign fusion free CYS must not leak into target summary: {:?}",
+        summary.exposed_free_cysteines
+    );
+    assert_eq!(summary.exposed_free_cysteines_total_count, 0);
+    assert_eq!(summary.buried_free_cysteines_count, 0);
+    // Total quadrant count must strictly equal the 10 target P07550 atoms, never 20
+    let total_quads = summary.quadrant_counts.surface_hotspot
+        + summary.quadrant_counts.buried_core
+        + summary.quadrant_counts.surface_mutable
+        + summary.quadrant_counts.buried_variable;
+    assert_eq!(total_quads, 10);
+    // Every emitted hotspot must lie strictly within canonical 100..=109
+    for h in &summary.top_surface_hotspots {
+        assert!(
+            (100..=109).contains(&h.residue_num.get()),
+            "Hotspot {} outside P07550 canonical range 100..=109",
+            h.residue_num.get()
+        );
+    }
+
+    // Empty target match (included_count == 0) must return finite zeros and zero NaNs!
+    let (_empty_spots, empty_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        col_entropies: Some(&entropies),
+        coord_mode: HseCoordinateMode::RefSegmentRebased {
+            ref_segments: &segs,
+            target: RefSegmentTarget::ExactAccession("NO_SUCH_ACC"),
+        },
+        ..HseSapInput::new(&atoms)
+    });
+    assert!(empty_sum.mean_hse_up.is_finite() && empty_sum.mean_hse_up == 0.0);
+    assert!(empty_sum.mean_coord_8a.is_finite() && empty_sum.mean_coord_8a == 0.0);
+    assert!(empty_sum.max_sap_8a.is_finite() && empty_sum.max_sap_8a == 0.0);
+    assert!(empty_sum.morans_i_8a.is_none());
+    assert!(empty_sum.top_surface_hotspots.is_empty());
+    assert!(empty_sum.exposed_free_cysteines.is_empty());
 }

@@ -453,13 +453,12 @@ fn test_resolve_and_load_matching_chain_strips_expression_tags_and_rejects_colli
 }
 
 #[test]
-fn test_p3d_v4_plain_omits_assembly_sub_arena_and_rejects_v3() {
-    use crate::format::IntegrityPolicy;
-    use crate::p3d::format::{P3D_HEADER_OFFSET, P3D_VERSION, P3dPinnedIndexView};
+fn test_p3d_v5_plain_omits_optional_sub_arenas_and_rejects_stale_v4_and_v3() {
+    use crate::p3d::format::{P3D_HEADER_OFFSET, P3D_VERSION};
 
     let dir = tempfile::tempdir().expect("tempdir");
-    // Vault with no assembly metadata omits PV3DASM2 (0 B overhead)
-    let plain_path = dir.path().join("plain_v4.p3d");
+    // Vault with no assembly or chimeric segment metadata omits PV3DASM2 and PV3DREF1 (0 B overhead)
+    let plain_path = dir.path().join("plain_v5.p3d");
     let seq_a: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[i % 20]).collect();
     let mut plain_writer = StructureVaultWriter::new();
     plain_writer
@@ -468,19 +467,30 @@ fn test_p3d_v4_plain_omits_assembly_sub_arena_and_rejects_v3() {
     plain_writer.finish(&plain_path).expect("finish plain");
     let plain_reader = StructureVaultReader::open_path(&plain_path).expect("open plain");
     assert_eq!(plain_reader.index_view().header().version, P3D_VERSION);
-    assert_eq!(P3D_VERSION, 4);
+    assert_eq!(P3D_VERSION, 5);
     assert!(!plain_reader.index_view().soa_3d().has_assembly_sub_arena());
+    assert!(!plain_reader.index_view().soa_3d().has_ref_seq_sub_arena());
     let cid0 = P3dChainId::new(0).expect("cid0");
     assert!(plain_reader.chain_assembly_meta(cid0).is_none());
     assert!(plain_reader.assembly_ops_for_chain(cid0).is_empty());
+    assert!(plain_reader.chain_ref_segments(cid0).is_empty());
 
-    // Reject legacy version == 3 cleanly
-    let mut v3_bytes = std::fs::read(&plain_path).expect("read plain bytes");
-    v3_bytes[P3D_HEADER_OFFSET + 8] = 3;
-    assert!(
-        P3dPinnedIndexView::parse_and_validate(&v3_bytes, IntegrityPolicy::HeaderOnlyFastOpen)
-            .is_err()
-    );
+    // Reject stale v4 and v3 headers cleanly with an actionable re-ingest hint via page-aligned mmap
+    let plain_bytes = std::fs::read(&plain_path).expect("read plain bytes");
+    for stale_ver in [3u8, 4u8] {
+        let mut stale_bytes = plain_bytes.clone();
+        stale_bytes[P3D_HEADER_OFFSET + 8] = stale_ver;
+        let stale_path = dir.path().join(format!("stale_v{stale_ver}.p3d"));
+        std::fs::write(&stale_path, &stale_bytes).expect("write stale p3d");
+        let err = StructureVaultReader::open_path(&stale_path)
+            .err()
+            .expect("stale p3d version must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("v5") && msg.contains("ingest-3d"),
+            "stale v{stale_ver} error must include actionable v5 re-ingest hint, got: {msg}"
+        );
+    }
 }
 
 #[test]
@@ -768,4 +778,145 @@ fn test_p3d_state0_seqres_roundtrip_slice_zeroing_and_corrupt_fail_closed() {
     assert_eq!(loaded_bad.seqres_full_len, 0);
     assert_eq!(loaded_bad.seqres_n_lead, 0);
     assert_eq!(loaded_bad.seqres_c_tail, 0);
+}
+
+fn make_test_chimeric_ref_segments() -> Vec<pvault_core::types::RawRefSeqSegment> {
+    use pvault_core::types::{REF_SEG_FLAG_PRIMARY_ACC, RawRefSeqSegment};
+    vec![
+        RawRefSeqSegment {
+            ref_accession: RawRefSeqSegment::encode_ref_accession("P07550").expect("P07550"),
+            chain_atom_start: 0,
+            chain_atom_end: 10,
+            ref_start_1based: 29,
+            ref_end_1based: 38,
+            flags: REF_SEG_FLAG_PRIMARY_ACC,
+            reserved: [0; 7],
+        },
+        RawRefSeqSegment {
+            ref_accession: RawRefSeqSegment::encode_ref_accession("P00720").expect("P00720"),
+            chain_atom_start: 10,
+            chain_atom_end: 20,
+            ref_start_1based: 2,
+            ref_end_1based: 11,
+            flags: 0,
+            reserved: [0; 7],
+        },
+        RawRefSeqSegment {
+            ref_accession: RawRefSeqSegment::encode_ref_accession("P07550").expect("P07550"),
+            chain_atom_start: 20,
+            chain_atom_end: 30,
+            ref_start_1based: 263,
+            ref_end_1based: 272,
+            flags: REF_SEG_FLAG_PRIMARY_ACC,
+            reserved: [0; 7],
+        },
+    ]
+}
+
+#[test]
+fn test_p3d_v5_ref_segments_roundtrip_slice_clipping_and_origin_rebase() {
+    use pvault_core::types::{
+        REF_SEG_FLAG_PRIMARY_ACC, RefSegmentTarget, effective_target_atom_len_for_segments,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seq: Vec<Residue> = (0..30usize).map(|i| Residue::ALL[i % 20]).collect();
+    let chain = StructureVaultWriter::prepare_chain_input(make_ideal_test_chain(
+        "2RH1_A",
+        Some("P07550"),
+        0,
+        seq,
+        2.4,
+    ))
+    .expect("prepare chimeric")
+    .with_ref_segments(make_test_chimeric_ref_segments());
+
+    let p3d_path = dir.path().join("chimeric_v5.p3d");
+    let mut writer = StructureVaultWriter::new();
+    writer.add_prepared_chain(chain).expect("add chimeric");
+    writer.finish(&p3d_path).expect("finish");
+
+    let reader = StructureVaultReader::open_path(&p3d_path).expect("open");
+    assert!(reader.index_view().soa_3d().has_ref_seq_sub_arena());
+    let cid0 = P3dChainId::new(0).expect("cid0");
+    let segs = reader.chain_ref_segments(cid0);
+    assert_eq!(segs.len(), 3);
+    let sub = reader.index_view().soa_3d().ref_seq_sub_arena();
+    assert_eq!(
+        sub.chain_ids_for_ref_accession("P07550")
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    assert_eq!(
+        effective_target_atom_len_for_segments(
+            segs,
+            30,
+            RefSegmentTarget::ExactAccession("P07550")
+        ),
+        20
+    );
+    assert_eq!(
+        sub.chain_ids_for_ref_accession("P00720")
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+    assert_eq!(
+        effective_target_atom_len_for_segments(
+            segs,
+            30,
+            RefSegmentTarget::ExactAccession("P00720")
+        ),
+        10
+    );
+
+    // Slice 5..25 spans all 3 segments and must rebase chain_atom_* & ref_* accurately
+    let mut loaded = reader
+        .resolve_and_load_chain_by_selector("2RH1_A")
+        .expect("load 2RH1_A");
+    assert_eq!(loaded.ref_segments.len(), 3);
+    assert!(loaded.slice_to_range(5..25));
+    assert_eq!(loaded.ref_segments.len(), 3);
+    assert_eq!(
+        (
+            loaded.ref_segments[0].chain_atom_start,
+            loaded.ref_segments[0].chain_atom_end,
+            loaded.ref_segments[0].ref_start_1based,
+            loaded.ref_segments[0].ref_end_1based
+        ),
+        (0, 5, 34, 38)
+    );
+    assert_eq!(
+        (
+            loaded.ref_segments[1].chain_atom_start,
+            loaded.ref_segments[1].chain_atom_end,
+            loaded.ref_segments[1].ref_start_1based,
+            loaded.ref_segments[1].ref_end_1based
+        ),
+        (5, 15, 2, 11)
+    );
+    assert_eq!(
+        (
+            loaded.ref_segments[2].chain_atom_start,
+            loaded.ref_segments[2].chain_atom_end,
+            loaded.ref_segments[2].ref_start_1based,
+            loaded.ref_segments[2].ref_end_1based
+        ),
+        (15, 20, 263, 267)
+    );
+
+    // Slice strictly inside P00720 fusion (atoms 7..13 of sliced chain -> orig 12..18 -> ref 4..9)
+    let mut single_seg = loaded.clone();
+    assert!(single_seg.slice_to_range(7..13));
+    assert_eq!(single_seg.ref_segments.len(), 1);
+    assert_eq!(single_seg.ref_segments[0].ref_accession_str(), "P00720");
+    assert_ne!(
+        single_seg.ref_segments[0].flags & REF_SEG_FLAG_PRIMARY_ACC,
+        0
+    );
+    assert_eq!(single_seg.span.start().get(), 3);
+
+    // set_canonical_origin_0based must clear ref_segments cleanly
+    assert!(loaded.set_canonical_origin_0based(100));
+    assert!(loaded.ref_segments.is_empty());
+    assert_eq!(loaded.span.start().get(), 100);
 }

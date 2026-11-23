@@ -1,4 +1,4 @@
-//! Zero-Leakage `SCOPe40` Exclusion Filtering, `CATH` v4.3.0 H-Superfamily `SEQRES` Domain
+//! Zero-Leakage Held-Out Exclusion Filtering, `CATH` v4.3.0 H-Superfamily `SEQRES` Domain
 //! Joining, Held-Out `S35`-Deduplicated Validation Panel, and Altschul-Gish Gumbel EVD
 //! Calibration (`pvault_3d_train::cath`).
 
@@ -111,42 +111,11 @@ pub struct JoinedCathDomain {
 /// Zero-leakage exclusion telemetry recorded in [`super::Train3diReport`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZeroLeakageStats {
-    pub excluded_scope40_pdb_ids: usize,
-    pub excluded_scope40_uniprot_acs: usize,
-    pub excluded_p3d_chains_by_source: usize,
     pub excluded_p3d_chains_by_pdb: usize,
     pub excluded_p3d_chains_by_uniprot: usize,
     pub excluded_p3d_chains_by_seq_hash: usize,
     pub excluded_cath_val_chains: usize,
     pub excluded_domain_slices_by_seq_hash: usize,
-}
-
-/// Extracts a 4-character ASCII-lowercased PDB ID from a `SCOPe` SID (e.g., `"d1dlwa_"` -> `*b"1dlw"`).
-#[inline]
-#[must_use]
-pub fn extract_pdb4_from_scope_sid(raw: &str) -> Option<[u8; 4]> {
-    let tok = raw
-        .split_whitespace()
-        .next()
-        .unwrap_or(raw)
-        .rsplit('|')
-        .next()
-        .unwrap_or(raw)
-        .trim();
-    let bytes = tok.as_bytes();
-    if bytes.len() >= 5
-        && (bytes[0] == b'd' || bytes[0] == b'D' || bytes[0] == b'g' || bytes[0] == b'G')
-        && bytes[1].is_ascii_digit()
-        && bytes[2..5].iter().all(u8::is_ascii_alphanumeric)
-    {
-        return Some([
-            bytes[1].to_ascii_lowercase(),
-            bytes[2].to_ascii_lowercase(),
-            bytes[3].to_ascii_lowercase(),
-            bytes[4].to_ascii_lowercase(),
-        ]);
-    }
-    None
 }
 
 /// Extracts a 4-character ASCII-lowercased PDB ID from a `.p3d` experimental accession (`"1OAI_A"` -> `*b"1oai"`).
@@ -174,16 +143,15 @@ pub fn extract_pdb4_from_p3d_acc(raw: &str) -> Option<[u8; 4]> {
 /// Aggressively strips `sp|`/`tr|` prefixes, trailing `|ENTRY`, `/range`, `.version`, isoform
 /// `-<N>`, and AFDB fragment tile `-F<M>` suffixes to a canonical uppercase bare `UniProt` AC stem.
 ///
-/// Strictly reserved for exclusion sets (`Scope40ExclusionFilter` / `TrainingExclusionSet`) so no
-/// isoform or AFDB fragment tile of an excluded protein can leak into training.
+/// Strictly reserved for [`TrainingExclusionSet`] so no isoform or AFDB fragment tile of a
+/// held-out validation protein can leak into training.
 #[must_use]
 pub fn normalize_uniprot_ac_for_exclusion(raw: &str) -> Option<String> {
     let tok = raw.split_whitespace().next().unwrap_or(raw).trim();
     if tok.is_empty() {
         return None;
     }
-    // Reject PDB_CHAIN accessions, SCOPe SIDs, and SCOPe sccs strings (e.g. a.1.1.1)
-    if extract_pdb4_from_p3d_acc(tok).is_some() || extract_pdb4_from_scope_sid(tok).is_some() {
+    if extract_pdb4_from_p3d_acc(tok).is_some() {
         return None;
     }
     let inner = if let Some(rest) = tok.strip_prefix("sp|").or_else(|| tok.strip_prefix("tr|")) {
@@ -239,173 +207,20 @@ pub fn positive_pfam_probe_stems(raw: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Parses all unique 4-character ASCII-lowercased PDB IDs from `dir.cla.scope.2.08-stable.txt`.
-pub fn parse_scope40_pdb_exclusions(path: &Path) -> anyhow::Result<HashSet<[u8; 4]>> {
-    let file = File::open(path)?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
-    let mut pdb4s = HashSet::with_capacity(110_000);
-    for line_res in reader.lines() {
-        let line = line_res?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut cols = trimmed.split('\t');
-        let sid = cols.next().unwrap_or("");
-        if let Some(pdb_col) = cols.next().map(str::trim) {
-            let b = pdb_col.as_bytes();
-            if b.len() == 4 && b.iter().all(u8::is_ascii_alphanumeric) {
-                pdb4s.insert([
-                    b[0].to_ascii_lowercase(),
-                    b[1].to_ascii_lowercase(),
-                    b[2].to_ascii_lowercase(),
-                    b[3].to_ascii_lowercase(),
-                ]);
-                continue;
-            }
-        }
-        if let Some(p4) = extract_pdb4_from_scope_sid(sid) {
-            pdb4s.insert(p4);
-        }
-    }
-    Ok(pdb4s)
-}
-
-/// Strict zero-leakage filter blocking `SCOPe40` chains, PDB4 IDs, SIFTS `UniProt` stems (including
-/// isoforms & AFDB tiles via the Exclusion Normalizer), and `SeqHash64` matches (`INV-3DI-TRAIN-ZERO-LEAKAGE-1`).
-#[derive(Clone, Debug, Default)]
-pub struct Scope40ExclusionFilter {
-    pub excluded_pdb4: HashSet<[u8; 4]>,
-    pub excluded_uniprot_acs: HashSet<String>,
-    pub excluded_seq_hashes: HashSet<SeqHash64>,
-}
-
-/// Reason a `.p3d` chain was rejected by [`Scope40ExclusionFilter`] or [`TrainingExclusionSet`].
+/// Reason a `.p3d` chain was rejected by [`TrainingExclusionSet`].
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChainExclusionReason {
-    Scope40Source = 1,
     ExcludedPdb4 = 2,
     ExcludedUniProtAc = 3,
     ExcludedSeqHash = 4,
     HeldOutCathValChain = 5,
 }
 
-impl Scope40ExclusionFilter {
-    /// Builds the two-pass `SCOPe40` exclusion filter from optional `--exclude-scope40` plus
-    /// unconditional inspection of `StructureSource::Scope40` and matching experimental `.p3d` chains.
-    pub fn build(
-        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-        scope40_cla_path: Option<&Path>,
-    ) -> anyhow::Result<Self> {
-        let mut excluded_pdb4 = match scope40_cla_path {
-            Some(path) => parse_scope40_pdb_exclusions(path)?,
-            None => HashSet::new(),
-        };
-        let mut excluded_seq_hashes = HashSet::new();
-        let mut excluded_uniprot_acs = HashSet::new();
-
-        let view = p3d.index_view();
-        let chains = view.chains();
-        let soa = view.soa_3d();
-        let meta = p3d.metadata();
-
-        // Pass A: unconditionally collect all StructureSource::Scope40 SeqHash64s + SID pdb4s
-        for (idx, entry) in chains.iter().enumerate() {
-            if soa.source(idx) != Some(StructureSource::Scope40) {
-                continue;
-            }
-            if let Some(sh) = entry.seq_hash() {
-                excluded_seq_hashes.insert(sh);
-            }
-            if let Ok(idx_u32) = u32::try_from(idx)
-                && let Some(sid) = SeqId::new(idx_u32)
-                && let Ok(acc) = meta.get_accession(sid)
-                && let Some(p4) = extract_pdb4_from_scope_sid(&acc)
-            {
-                excluded_pdb4.insert(p4);
-            }
-        }
-
-        // Pass B: harvest SeqHash64 + Exclusion-Normalized UniProt stems from all matching chains
-        for (idx, entry) in chains.iter().enumerate() {
-            let Ok(idx_u32) = u32::try_from(idx) else {
-                continue;
-            };
-            let (Some(cid), Some(sid)) = (P3dChainId::new(idx_u32), SeqId::new(idx_u32)) else {
-                continue;
-            };
-            let is_scope_src = soa.source(idx) == Some(StructureSource::Scope40);
-            let acc = meta.get_accession(sid).unwrap_or_default();
-            let matches_pdb = extract_pdb4_from_p3d_acc(&acc)
-                .or_else(|| extract_pdb4_from_scope_sid(&acc))
-                .is_some_and(|p4| excluded_pdb4.contains(&p4));
-            if !is_scope_src && !matches_pdb {
-                continue;
-            }
-            if let Some(sh) = entry.seq_hash() {
-                excluded_seq_hashes.insert(sh);
-            }
-            if let Some(ac) = normalize_uniprot_ac_for_exclusion(&acc) {
-                excluded_uniprot_acs.insert(ac);
-            }
-            if let Some(sec) = p3d.secondary_accession(cid)
-                && let Some(ac) = normalize_uniprot_ac_for_exclusion(sec)
-            {
-                excluded_uniprot_acs.insert(ac);
-            }
-        }
-
-        Ok(Self {
-            excluded_pdb4,
-            excluded_uniprot_acs,
-            excluded_seq_hashes,
-        })
-    }
-
-    /// Evaluates whether a `.p3d` chain is excluded under `INV-3DI-TRAIN-ZERO-LEAKAGE-1`.
-    #[must_use]
-    pub fn check_chain(
-        &self,
-        source: StructureSource,
-        primary_acc: &str,
-        secondary_acc: Option<&str>,
-        seq_hash: Option<SeqHash64>,
-    ) -> Option<ChainExclusionReason> {
-        if source == StructureSource::Scope40 {
-            return Some(ChainExclusionReason::Scope40Source);
-        }
-        if let Some(p4) = extract_pdb4_from_p3d_acc(primary_acc)
-            .or_else(|| extract_pdb4_from_scope_sid(primary_acc))
-            && self.excluded_pdb4.contains(&p4)
-        {
-            return Some(ChainExclusionReason::ExcludedPdb4);
-        }
-        if let Some(sh) = seq_hash
-            && self.excluded_seq_hashes.contains(&sh)
-        {
-            return Some(ChainExclusionReason::ExcludedSeqHash);
-        }
-        if let Some(ac) = normalize_uniprot_ac_for_exclusion(primary_acc)
-            && self.excluded_uniprot_acs.contains(&ac)
-        {
-            return Some(ChainExclusionReason::ExcludedUniProtAc);
-        }
-        if let Some(sec) = secondary_acc
-            && let Some(ac) = normalize_uniprot_ac_for_exclusion(sec)
-            && self.excluded_uniprot_acs.contains(&ac)
-        {
-            return Some(ChainExclusionReason::ExcludedUniProtAc);
-        }
-        None
-    }
-}
-
-/// Complete training exclusion set unioning [`Scope40ExclusionFilter`] with **100% of raw held-out
-/// CATH validation domains** (strictly prior to S35 deduplication and panel capping).
+/// Complete training exclusion set capturing **100% of raw held-out CATH validation domains**
+/// (strictly prior to S35 deduplication and panel capping).
 #[derive(Clone, Debug, Default)]
 pub struct TrainingExclusionSet {
-    pub scope40: Scope40ExclusionFilter,
     pub held_out_val_chains: HashSet<P3dChainId>,
     pub excluded_pdb4: HashSet<[u8; 4]>,
     pub excluded_uniprot_acs: HashSet<String>,
@@ -413,21 +228,6 @@ pub struct TrainingExclusionSet {
 }
 
 impl TrainingExclusionSet {
-    /// Initializes from [`Scope40ExclusionFilter`] alone (before CATH validation domains are added).
-    #[must_use]
-    pub fn from_scope40(scope40: Scope40ExclusionFilter) -> Self {
-        let excluded_pdb4 = scope40.excluded_pdb4.clone();
-        let excluded_uniprot_acs = scope40.excluded_uniprot_acs.clone();
-        let excluded_seq_hashes = scope40.excluded_seq_hashes.clone();
-        Self {
-            scope40,
-            held_out_val_chains: HashSet::new(),
-            excluded_pdb4,
-            excluded_uniprot_acs,
-            excluded_seq_hashes,
-        }
-    }
-
     /// Registers **100% of raw joined CATH domains** belonging to held-out validation superfamilies
     /// strictly before S35 deduplication or `<= 2_048` panel capping, capturing `p3d_chain_id`,
     /// `pdb4`, Exclusion-Normalized `UniProt` stems, full-chain `SeqHash64`, and sliced domain `SeqHash64`.
@@ -487,19 +287,15 @@ impl TrainingExclusionSet {
     pub fn check_chain(
         &self,
         cid: P3dChainId,
-        source: StructureSource,
+        _source: StructureSource,
         primary_acc: &str,
         secondary_acc: Option<&str>,
         seq_hash: Option<SeqHash64>,
     ) -> Option<ChainExclusionReason> {
-        if source == StructureSource::Scope40 {
-            return Some(ChainExclusionReason::Scope40Source);
-        }
         if self.held_out_val_chains.contains(&cid) {
             return Some(ChainExclusionReason::HeldOutCathValChain);
         }
         if let Some(p4) = extract_pdb4_from_p3d_acc(primary_acc)
-            .or_else(|| extract_pdb4_from_scope_sid(primary_acc))
             && self.excluded_pdb4.contains(&p4)
         {
             return Some(ChainExclusionReason::ExcludedPdb4);
@@ -709,21 +505,16 @@ pub fn project_cath_seqres_domain_slice(
     Some((dom_start0, dom_len))
 }
 
-/// Joins CATH v4.3.0 domain specifications against experimental `WwPdb` chains in `.p3d`, strictly
-/// excluding every chain rejected by `scope40_filter` (`INV-3DI-TRAIN-ZERO-LEAKAGE-1`).
+/// Joins CATH v4.3.0 domain specifications against experimental `WwPdb` chains in `.p3d`
+/// (`INV-3DI-TRAIN-ZERO-LEAKAGE-1`).
 pub fn join_p3d_with_cath(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     specs: &[CathDomainSpec],
-    scope40_filter: &Scope40ExclusionFilter,
-    stats: &mut ZeroLeakageStats,
 ) -> HashMap<CathSuperfamilyKey, Vec<JoinedCathDomain>> {
     // Index CATH specs by exact ([pdb4_lower; 4], exact_case_chain_byte)
     let mut by_pdb_chain: HashMap<([u8; 4], u8), Vec<&CathDomainSpec>> =
         HashMap::with_capacity(specs.len() / 2);
     for spec in specs {
-        if scope40_filter.excluded_pdb4.contains(&spec.pdb4_lower) {
-            continue;
-        }
         by_pdb_chain
             .entry((spec.pdb4_lower, spec.chain_byte))
             .or_default()
@@ -753,19 +544,6 @@ pub fn join_p3d_with_cath(
         let Ok(acc) = meta.get_accession(sid) else {
             continue;
         };
-        let sec = p3d.secondary_accession(cid);
-        if let Some(reason) = scope40_filter.check_chain(src, &acc, sec, entry.seq_hash()) {
-            match reason {
-                ChainExclusionReason::Scope40Source => stats.excluded_p3d_chains_by_source += 1,
-                ChainExclusionReason::ExcludedPdb4 => stats.excluded_p3d_chains_by_pdb += 1,
-                ChainExclusionReason::ExcludedUniProtAc => {
-                    stats.excluded_p3d_chains_by_uniprot += 1;
-                }
-                ChainExclusionReason::ExcludedSeqHash => stats.excluded_p3d_chains_by_seq_hash += 1,
-                ChainExclusionReason::HeldOutCathValChain => stats.excluded_cath_val_chains += 1,
-            }
-            continue;
-        }
 
         let Some((pdb_part, chain_part)) = acc.split_once('_') else {
             continue;

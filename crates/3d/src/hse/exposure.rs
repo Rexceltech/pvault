@@ -204,6 +204,7 @@ pub(super) struct EntropyMappingBuffer {
     pub(super) var_sum: f32,
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn init_entropy_mapping(
     n: usize,
@@ -431,32 +432,34 @@ fn build_spatial_summary_and_hotspots(
     let mut max_sap_8a = 0.0f32;
     let mut sum_coord_8a = 0u32;
     let mut sum_hse_up = 0u32;
+    let mut included_count = 0u32;
 
     for (i, frame) in frames.iter().enumerate() {
         let residue_idx = u16::try_from(i).unwrap_or(u16::MAX);
-        let residue_pos1 = input.atom_pos1(i);
         let (up, down, c8) = (frame.up, frame.down, frame.c8);
         let (h_8a, h_1d, is_mapped) = resolve_residue_entropies(map_buf, i);
         let quadrant = HotspotQuadrant::classify_pooled(h_8a, h_1d, c8, up);
-        record_hotspot_quadrant_and_candidate(
-            quadrant,
-            is_mapped,
-            ResidueHotspotMetrics {
-                residue_num: residue_pos1,
-                hse_up: up,
-                coord_8a: c8,
-                shannon_entropy_bits: h_1d,
-                contact_entropy_8a: h_8a,
-            },
-            &mut quadrant_counts,
-            &mut surface_hotspot_candidates,
-        );
-
         let sap_val = (sap_out.sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
-        update_max_sap_center(input, i, up, sap_val, &mut max_sap_8a);
 
-        sum_coord_8a += u32::from(c8);
-        sum_hse_up += u32::from(up);
+        if let Some(residue_pos1) = input.atom_pos1_opt(i) {
+            record_hotspot_quadrant_and_candidate(
+                quadrant,
+                is_mapped,
+                ResidueHotspotMetrics {
+                    residue_num: residue_pos1,
+                    hse_up: up,
+                    coord_8a: c8,
+                    shannon_entropy_bits: h_1d,
+                    contact_entropy_8a: h_8a,
+                },
+                &mut quadrant_counts,
+                &mut surface_hotspot_candidates,
+            );
+            update_max_sap_center(input, i, up, sap_val, &mut max_sap_8a);
+            sum_coord_8a += u32::from(c8);
+            sum_hse_up += u32::from(up);
+            included_count += 1;
+        }
 
         residues.push(ResidueSpatialHotspot {
             residue_idx,
@@ -474,12 +477,20 @@ fn build_spatial_summary_and_hotspots(
 
     finalize_sorted_hotspots(&mut surface_hotspot_candidates);
 
-    let inv_n = 1.0 / (n as f32);
+    let (mean_coord_8a, mean_hse_up) = if included_count > 0 {
+        let inv_n = 1.0 / (included_count as f32);
+        (
+            ((sum_coord_8a as f32) * inv_n * 100.0).round() / 100.0,
+            ((sum_hse_up as f32) * inv_n * 100.0).round() / 100.0,
+        )
+    } else {
+        (0.0, 0.0)
+    };
     let summary = SpatialConservationSummaryDto {
         morans_i_8a: morans_i_8a.map(|v| (v * 1000.0).round() / 1000.0),
         spatial_tier,
-        mean_coord_8a: ((sum_coord_8a as f32) * inv_n * 100.0).round() / 100.0,
-        mean_hse_up: ((sum_hse_up as f32) * inv_n * 100.0).round() / 100.0,
+        mean_coord_8a,
+        mean_hse_up,
         quadrant_counts,
         top_surface_hotspots: surface_hotspot_candidates,
         max_sap_8a,
@@ -566,7 +577,13 @@ pub fn compute_spatial_conservation_hse_sap_in<S>(
     let input = &canon_input;
 
     let mut frames = build_hse_frames(atoms);
-    let mut map_buf = init_entropy_mapping(n, input.col_entropies);
+    let ref_segment_mask: Option<Vec<bool>> = matches!(
+        input.coord_mode,
+        super::dto::HseCoordinateMode::RefSegmentRebased { .. }
+    )
+    .then(|| (0..n).map(|i| input.includes_atom(i)).collect());
+    let mut map_buf =
+        init_entropy_mapping_with_mask(n, input.col_entropies, ref_segment_mask.as_deref());
 
     let (moran_num, moran_w_sum) = if map_buf.mapped_count == 0 {
         accumulate_hse_and_coord_8a_unmapped(&mut frames);

@@ -491,6 +491,7 @@ pub(super) fn apply_motif_metal_ligand_mask(
     metal_coordinated_atoms.dedup();
     for i in 0..len.min(mask.len()) {
         if !mask[i]
+            || !input.includes_atom(i)
             || is_mask_set(input.topology_exclude_mask, i)
             || !matches!(seq[i], Residue::C | Residue::H)
             || per_residue_state[i].is_some()

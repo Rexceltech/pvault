@@ -1221,7 +1221,7 @@ pub enum Structure3dColumnId {
     MeanPlddt = 0,
     /// State 0 minimum residue pLDDT confidence score (`0..=100`).
     MinPlddt = 1,
-    /// `StructureSource` (`0 = WwPdb`, `1 = AfdbSwissProt`, `2 = EsmFold`, `3 = AfdbProteome`, `4 = Scope40`, ...).
+    /// `StructureSource` (`0 = WwPdb`, `1 = AfdbSwissProt`, `2 = EsmFold`, `3 = AfdbProteome`, ...).
     SourceKind = 2,
     /// State 0 quantized $\alpha$-helix percentage (`round(helix_pct * 2.0)` in `0..=200`, `0.5%` steps).
     HelixPct = 3,
@@ -1628,8 +1628,10 @@ impl RawConformationEntry {
     }
 }
 
+mod ref_segments;
 mod soa_view;
 
+pub use self::ref_segments::*;
 pub use self::soa_view::*;
 
 #[cfg(test)]

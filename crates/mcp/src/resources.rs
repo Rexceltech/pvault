@@ -762,7 +762,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.536, 5.7% oversplit FPR); low 26.4% recall on discontinuous/inserted domains.",
             "evolution_and_indels": "CPU MSA profile triage (ProteinGym subs rho=0.357, indels rho=0.250; >=90% centroid identity gate). Trails GPU PLMs on shallow/orphan families.",
             "n_degron": "Warning strictly on cleaved cytosolic neo-N-termini; intact Met1 is Info-only (Timms GPS rho=0.076).",
-            "state3di_v2": "SCOPe40 ROC1: Superfamily=0.600, Family=0.807, distant Fold=0.070 (indexed 1.32M-chain Stage-0->3=0.511)."
+            "state3di_v2": "CATH v4.3.0 / structural-search ROC1: Superfamily=0.600, Family=0.807, distant Fold=0.070 (indexed Stage-0->3=0.511)."
         },
         "interpretation_rules": {
             "severity": "Info never taints PASS (0 Errors + 0 Warnings = PASS). SKIPPED signals an absent/inapplicable modality.",

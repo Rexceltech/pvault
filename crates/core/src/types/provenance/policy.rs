@@ -604,9 +604,7 @@ impl ProvenancePreset {
             "colabfold-envdb" | "colabfold_envdb" | "envdb" | "mgnify" => {
                 Some(Self::ColabFoldEnvDb)
             }
-            "pdb" | "wwpdb" | "pdb100" | "pdb70" | "pdb-cc0" | "scope40" | "scope" => {
-                Some(Self::WwPdb)
-            }
+            "pdb" | "wwpdb" | "pdb100" | "pdb70" | "pdb-cc0" => Some(Self::WwPdb),
             "afdb-v4" => Some(Self::AlphaFoldDbV4),
             "afdb" | "afdb-v6" | "alphafold" | "afdb-cc-by-4.0" => Some(Self::AlphaFoldDbV6),
             "structures" | "unified-3d" | "unified_3d" | "structures-3d" => {
@@ -656,8 +654,6 @@ impl ProvenancePreset {
             } else {
                 Some((Self::AlphaFoldDbV6, "v6"))
             }
-        } else if lower.contains("scope40") || lower.contains("scope") {
-            Some((Self::WwPdb, "2.08"))
         } else if lower.contains("pdb100_230517") {
             Some((Self::WwPdb, "230517"))
         } else if lower.contains("pdb100") || lower.contains("pdb70") {
@@ -683,9 +679,7 @@ impl ProvenancePreset {
             Self::AlphaFoldDbV4 | Self::AlphaFoldDbV6 => {
                 "AlphaFold Protein Structure Database (EMBL-EBI / Google DeepMind)"
             }
-            Self::UnifiedStructures3d => {
-                "Unified 3D Structure Vault (wwPDB / AlphaFold DB / SCOPe)"
-            }
+            Self::UnifiedStructures3d => "Unified 3D Structure Vault (wwPDB / AlphaFold DB)",
             Self::NcbiTaxonomy => "NCBI Taxonomy (National Center for Biotechnology Information)",
             Self::Custom => "Custom Biological Vault",
         }

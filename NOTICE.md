@@ -50,3 +50,8 @@ All third-party Rust dependencies linked into `pvault` are licensed under FSF-ce
 7. **PROSITE (`SIB Swiss Institute of Bioinformatics`) — `CC-BY 4.0`:**
    - Sigrist, C. J. A. et al. *New and continuing developments at PROSITE.* Nucleic Acids Research (2013).
    - License: [Creative Commons Attribution 4.0 International (`CC-BY 4.0`)](https://creativecommons.org/licenses/by/4.0/).
+8. **BioLiP2 / `kad-ecoli/mmCIF2BioLiP` Non-Biological Artifact Ligand Filter (`BSD-2-Clause`):**
+   - Incorporates the 463-code non-biological crystallization/solvent artifact exclusion table in `crates/core/src/types/raw_p3d/biolip2.rs`, derived from `kad-ecoli/mmCIF2BioLiP` (`artifact_list`).
+   - Copyright (c) 2022–2024, Chengxin Zhang & Yang Zhang Lab (`kad-ecoli/mmCIF2BioLiP`), licensed under the **BSD 2-Clause License** (`SPDX-License-Identifier: BSD-2-Clause`).
+   - Zhang, C., Zhang, X., Freddolino, P. L. & Zhang, Y. *BioLiP2: an updated structure database for biologically relevant ligand–protein interactions.* Nucleic Acids Research 52(D1), D404–D412 (2024).
+   - Source: <https://github.com/kad-ecoli/mmCIF2BioLiP> (`BSD-2-Clause`: redistribution and use in source and binary forms, with or without modification, are permitted provided that the above copyright notice, this list of conditions, and the standard BSD 2-Clause disclaimer are retained).

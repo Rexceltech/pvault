@@ -200,7 +200,7 @@ impl ChiMask {
     pub const fn for_residue(res: Residue) -> Self {
         let count = match res {
             Residue::A | Residue::G => 0,
-            Residue::C | Residue::S | Residue::T | Residue::V => 1,
+            Residue::C | Residue::S | Residue::T | Residue::U | Residue::V => 1,
             Residue::D
             | Residue::F
             | Residue::H
@@ -212,9 +212,6 @@ impl ChiMask {
             | Residue::Y
             | Residue::B
             | Residue::J
-            // Wave S4 `.p3d` v4 cleanup: SEC (`U`) has 1 authentic χ1 dihedral (`N-CA-CB-SE`),
-            // kept at 2 on `.p3d` v3 to preserve existing on-disk `chi_slab` byte stride (`INV-S1B-1`).
-            | Residue::U
             | Residue::X => 2,
             Residue::E | Residue::M | Residue::Q | Residue::Z => 3,
             Residue::K | Residue::R | Residue::O => 4,

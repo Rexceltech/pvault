@@ -33,15 +33,18 @@ use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, CanonicalSpan0, CofactorCode,
     DatasetProvenance, ExperimentalResolution, LicenseKind, MAX_ASSEMBLY1_OPS_PER_ENTRY,
     P3D_NO_ASSEMBLY_ENTRY, P3D_SELF_SOURCE_CHAIN_ID, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
-    PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC,
-    PolymerGapRun, RawAssemblyOp, RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta,
-    RawCofactorSubArenaHeader, RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats,
-    RawPolymerGapSubArenaHeader, RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys,
-    RawSoaStructure3dHeader, Residue, STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64,
-    SequenceTermini, ShardId, SidecarHeader, SidecarKind, State3Di, Structure3dColumnId,
-    StructureSource, TaxId, TopologyMode, VaultEntityKind, aligned_p3d_u8_col_byte_len,
-    aligned_p3d_u16_col_byte_len, expected_assembly_sub_arena_layout,
-    expected_soa_structure3d_byte_len,
+    PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_REF_SEG_MAGIC,
+    PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun, REF_SEG_FLAG_ALL_KNOWN, RawAssemblyOp,
+    RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
+    RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats, RawPolymerGapSubArenaHeader,
+    RawProvenanceBlock, RawRefAccessionEntry, RawRefSeqSegment, RawRefSeqSegmentSubArenaHeader,
+    RawSectionDescriptor, RawSeqBiophys, RawSoaStructure3dHeader, Residue,
+    STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, SequenceTermini, ShardId, SidecarHeader,
+    SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
+    VaultEntityKind, aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len,
+    elect_primary_ref_accession_flags, expected_assembly_sub_arena_layout,
+    expected_ref_seq_sub_arena_layout, expected_soa_structure3d_byte_len,
+    validate_chain_ref_segments_bijection,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -221,6 +224,8 @@ pub struct P3dChainCommon {
     pub gap_runs: Vec<PolymerGapRun>,
     pub assembly_meta: RawChainAssemblyMeta,
     pub assembly_entry_id: u32,
+    /// Optional piecewise-affine `PV3DREF1` canonical reference segments for chimeric chains.
+    pub ref_segments: Vec<RawRefSeqSegment>,
 }
 
 impl P3dChainCommon {
@@ -318,6 +323,14 @@ impl PreparedP3dChain {
     pub const fn with_assembly_entry(mut self, meta: RawChainAssemblyMeta, entry_id: u32) -> Self {
         self.common.assembly_meta = meta;
         self.common.assembly_entry_id = entry_id;
+        self
+    }
+
+    /// Attaches piecewise-affine `PV3DREF1` reference sequence segments for a chimeric chain.
+    #[inline]
+    #[must_use]
+    pub fn with_ref_segments(mut self, ref_segments: Vec<RawRefSeqSegment>) -> Self {
+        self.common.ref_segments = ref_segments;
         self
     }
 
@@ -912,6 +925,7 @@ impl StructureVaultWriter {
                 gap_runs,
                 assembly_meta: RawChainAssemblyMeta::EMPTY,
                 assembly_entry_id: P3D_NO_ASSEMBLY_ENTRY,
+                ref_segments: Vec::new(),
             },
             state0,
             num_conformations,
@@ -1275,16 +1289,103 @@ impl StructureVaultWriter {
         Ok(Some(buf))
     }
 
+    fn build_ref_seq_sub_arena(chains: &[StagedP3dChain]) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut ref_chain_ids: Vec<u32> = Vec::new();
+        let mut ref_seg_offsets: Vec<u32> = vec![0];
+        let mut segments_flat: Vec<RawRefSeqSegment> = Vec::new();
+        let mut acc_index: Vec<RawRefAccessionEntry> = Vec::new();
+
+        for (c_idx, chain) in chains.iter().enumerate() {
+            if chain.ref_segments.is_empty() {
+                continue;
+            }
+            let max_atom = usize::from(chain.span.len_u16());
+            let canon_gaps =
+                pvault_core::types::canonicalize_polymer_gap_runs(&chain.gap_runs, max_atom);
+            let mut segs = chain.ref_segments.clone();
+            for seg in &segs {
+                anyhow::ensure!(
+                    (seg.flags & !REF_SEG_FLAG_ALL_KNOWN) == 0 && seg.reserved == [0; 7],
+                    "Chain {c_idx} ('{}') has unknown PV3DREF1 segment flags or non-zero reserved bytes",
+                    chain.accession
+                );
+            }
+            if !segs.iter().any(RawRefSeqSegment::is_primary_accession) {
+                elect_primary_ref_accession_flags(&mut segs);
+            }
+            anyhow::ensure!(
+                validate_chain_ref_segments_bijection(&segs, max_atom, canon_gaps.as_ref()),
+                "Chain {c_idx} ('{}') failed PV3DREF1 segment bijection validation for span_len {max_atom}",
+                chain.accession
+            );
+            let c_u32 = u32::try_from(c_idx)?;
+            ref_chain_ids.push(c_u32);
+            for (i, seg) in segs.iter().enumerate() {
+                if !segs[..i]
+                    .iter()
+                    .any(|prev| prev.ref_accession == seg.ref_accession)
+                {
+                    acc_index.push(RawRefAccessionEntry {
+                        ref_accession: seg.ref_accession,
+                        chain_id: c_u32,
+                        reserved: 0,
+                    });
+                }
+            }
+            segments_flat.extend_from_slice(&segs);
+            ref_seg_offsets.push(u32::try_from(segments_flat.len())?);
+        }
+
+        if ref_chain_ids.is_empty() {
+            return Ok(None);
+        }
+
+        acc_index.sort_unstable();
+        acc_index.dedup();
+
+        let layout = expected_ref_seq_sub_arena_layout(
+            ref_chain_ids.len(),
+            segments_flat.len(),
+            acc_index.len(),
+        )
+        .ok_or_else(|| anyhow::anyhow!("PV3DREF1 sub-arena layout overflow"))?;
+        let hdr = RawRefSeqSegmentSubArenaHeader {
+            magic: PV3D_REF_SEG_MAGIC,
+            num_chains: u32::try_from(chains.len())?,
+            num_ref_chains: u32::try_from(ref_chain_ids.len())?,
+            total_segments: u32::try_from(segments_flat.len())?,
+            num_acc_entries: u32::try_from(acc_index.len())?,
+            padded_byte_len: layout.padded_byte_len as u64,
+            flags: 0,
+            reserved: [0; 7],
+        };
+
+        let mut buf = vec![0u8; layout.padded_byte_len];
+        buf[..core::mem::size_of::<RawRefSeqSegmentSubArenaHeader>()]
+            .copy_from_slice(bytemuck::bytes_of(&hdr));
+        buf[layout.chain_ids_start..layout.chain_ids_end]
+            .copy_from_slice(bytemuck::cast_slice(&ref_chain_ids));
+        buf[layout.offsets_start..layout.offsets_end]
+            .copy_from_slice(bytemuck::cast_slice(&ref_seg_offsets));
+        buf[layout.segments_start..layout.segments_end]
+            .copy_from_slice(bytemuck::cast_slice(&segments_flat));
+        buf[layout.acc_index_start..layout.acc_index_end]
+            .copy_from_slice(bytemuck::cast_slice(&acc_index));
+        Ok(Some(buf))
+    }
+
     fn init_soa_3d_arena(
         num_chains: usize,
         cofactor_sub_arena: Option<&[u8]>,
         gap_sub_arena: Option<&[u8]>,
         assembly_sub_arena: Option<&[u8]>,
+        ref_seq_sub_arena: Option<&[u8]>,
     ) -> anyhow::Result<Soa3dArenaBuilder> {
         let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
         let cof_len = cofactor_sub_arena.map_or(0, <[u8]>::len);
         let gap_len = gap_sub_arena.map_or(0, <[u8]>::len);
         let asm_len = assembly_sub_arena.map_or(0, <[u8]>::len);
+        let ref_len = ref_seq_sub_arena.map_or(0, <[u8]>::len);
         let (cofactor_arena_offset, cofactor_index_byte_len) = match cofactor_sub_arena {
             Some(cof_bytes) => (
                 u32::try_from(expected_soa_len)?,
@@ -1312,7 +1413,7 @@ impl StructureVaultWriter {
         let license_col_offset = u32::try_from(
             base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 2 * u16_col_bytes,
         )?;
-        let total_soa_len = expected_soa_len + cof_len + gap_len + asm_len;
+        let total_soa_len = expected_soa_len + cof_len + gap_len + asm_len + ref_len;
         let mut buf = vec![0u8; total_soa_len];
         let soa_hdr = RawSoaStructure3dHeader {
             magic: PV3D_SOA_MAGIC,
@@ -1336,6 +1437,10 @@ impl StructureVaultWriter {
         if let Some(asm_bytes) = assembly_sub_arena {
             let asm_start = expected_soa_len + cof_len + gap_len;
             buf[asm_start..asm_start + asm_len].copy_from_slice(asm_bytes);
+        }
+        if let Some(ref_bytes) = ref_seq_sub_arena {
+            let ref_start = expected_soa_len + cof_len + gap_len + asm_len;
+            buf[ref_start..ref_start + ref_len].copy_from_slice(ref_bytes);
         }
         Ok(Soa3dArenaBuilder {
             buf,
@@ -1389,11 +1494,13 @@ impl StructureVaultWriter {
         let gap_sub_arena = Self::build_gap_sub_arena(&self.chains)?;
         let assembly_sub_arena =
             Self::build_assembly_sub_arena(&self.chains, &self.assembly_arena)?;
+        let ref_seq_sub_arena = Self::build_ref_seq_sub_arena(&self.chains)?;
         let mut soa_builder = Self::init_soa_3d_arena(
             num_chains,
             cofactor_sub_arena.as_deref(),
             gap_sub_arena.as_deref(),
             assembly_sub_arena.as_deref(),
+            ref_seq_sub_arena.as_deref(),
         )?;
 
         self.pre_sort_spool.flush_for_random_read()?;

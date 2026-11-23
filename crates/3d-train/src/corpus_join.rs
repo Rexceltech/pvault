@@ -159,7 +159,6 @@ fn collect_stem_matches_for_chain(
 }
 
 struct AtomicExclusionCounters {
-    source: AtomicUsize,
     pdb: AtomicUsize,
     uniprot: AtomicUsize,
     seq_hash: AtomicUsize,
@@ -169,7 +168,6 @@ struct AtomicExclusionCounters {
 impl AtomicExclusionCounters {
     const fn new() -> Self {
         Self {
-            source: AtomicUsize::new(0),
             pdb: AtomicUsize::new(0),
             uniprot: AtomicUsize::new(0),
             seq_hash: AtomicUsize::new(0),
@@ -179,9 +177,6 @@ impl AtomicExclusionCounters {
 
     fn record(&self, reason: ChainExclusionReason) {
         match reason {
-            ChainExclusionReason::Scope40Source => {
-                self.source.fetch_add(1, Ordering::Relaxed);
-            }
             ChainExclusionReason::ExcludedPdb4 => {
                 self.pdb.fetch_add(1, Ordering::Relaxed);
             }
@@ -198,7 +193,6 @@ impl AtomicExclusionCounters {
     }
 
     fn merge_into(&self, stats: &mut ZeroLeakageStats) {
-        stats.excluded_p3d_chains_by_source += self.source.load(Ordering::Relaxed);
         stats.excluded_p3d_chains_by_pdb += self.pdb.load(Ordering::Relaxed);
         stats.excluded_p3d_chains_by_uniprot += self.uniprot.load(Ordering::Relaxed);
         stats.excluded_p3d_chains_by_seq_hash += self.seq_hash.load(Ordering::Relaxed);

@@ -1068,7 +1068,7 @@ pub fn extract_3di_sequence_with_gaps(
 }
 
 /// Extracts the legacy 3-feature hand-crafted grid (`2 curvature x 5 direction x 2 distance = 20 states`)
-/// for a protein's `BackboneResidueAtoms` (used for baseline comparison in `train-3di` / `SCOPe40` benchmarks).
+/// for a protein's `BackboneResidueAtoms` (used for baseline comparison in `train-3di` / CATH benchmarks).
 #[must_use]
 pub fn extract_legacy_grid_3di_sequence(atoms: &[BackboneResidueAtoms]) -> Vec<State3Di> {
     let n = atoms.len();

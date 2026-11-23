@@ -4,19 +4,49 @@ use super::super::VaultService;
 use super::super::dto::{
     Geometry3dQuery, Geometry3dReportDto, MAX_CONTACT_PAIRS, ResidueContactQuery,
 };
+use super::resolve::ChimericResolutionPolicy;
 use crate::reader::conservation::VaultConservationExt;
+use pvault_3d::ConstellationEvalFrame;
 use pvault_3d::export::{ExportTempFactorTrack, PdbExportSpec, format_pdb_with_provenance};
 use pvault_core::types::{
-    CentroidCol, DatasetProvenance, FrameProjection, ModelAtom, ModelAtomIdx0, Residue, SeqId,
-    StructureSource,
+    CentroidCol, DatasetProvenance, FrameProjection, ModelAtom, ModelAtomIdx0, RefSegmentTarget,
+    Residue, SeqId, StructureSource, VaultEntityKind,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
-    AfdbModelSelector, GeometryCoordError, GeometryReportEvalInput,
-    evaluate_3d_geometry_report_rebased,
+    AccessionDomainQuery, AfdbModelSelector, EnsembleResolutionSource, GeometryCoordError,
+    GeometryReportEvalInput, P3dChainSelector, evaluate_3d_geometry_report_rebased,
 };
 
 impl<S: VaultStorage> VaultService<S> {
+    fn project_column_entropies_for_seq(
+        &self,
+        seq_id: SeqId,
+        active_residues: &[Residue],
+    ) -> Option<Vec<f32>> {
+        let max_entropy_bits = 20.0f32.log2();
+        let cid = self.reader.index_view().cluster_id_for_seq(seq_id)?;
+        let prof = self
+            .reader
+            .compute_filtered_column_profile(cid, None)
+            .ok()?;
+        let centroid_prof = self.reader.unpack_centroid_profile(cid).ok()?;
+        let proj = FrameProjection::<ModelAtom, CentroidCol>::build(
+            active_residues,
+            &centroid_prof.residues,
+        );
+        Some(
+            (0..active_residues.len())
+                .map(|a_idx| {
+                    ModelAtomIdx0::try_from_usize(a_idx)
+                        .and_then(|a0| proj.project_0based(a0))
+                        .and_then(|c0| prof.columns.get(c0.as_usize()))
+                        .map_or(max_entropy_bits, |c| c.shannon_entropy_bits)
+                })
+                .collect(),
+        )
+    }
+
     /// Evaluates local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$), structural `3Di`
     /// state prefixes, conformational hinge RMSD, and 3D spatial conservation pooling (`RM-44`,
     /// `INV-GEOM-COORD-PROJECTION-1`).
@@ -25,10 +55,20 @@ impl<S: VaultStorage> VaultService<S> {
         query: &Geometry3dQuery,
     ) -> anyhow::Result<Geometry3dReportDto> {
         let seq_residues = self.reader.decode_sequence(query.seq_id)?;
-        let resolved_3d = self.resolve_sequence_ensemble_3d_for_contacts(
+        let explicit_domain = self.explicit_canonical_domain_for_seq(query.seq_id);
+        let preserve_chimera = (self.reader.entity_kind() == VaultEntityKind::FullLengthProtein
+            || self.is_coindexed_p3d())
+            && explicit_domain.is_none();
+        let policy = if preserve_chimera {
+            ChimericResolutionPolicy::PreserveMultiSegmentChimera
+        } else {
+            ChimericResolutionPolicy::LinearSingleSegment
+        };
+        let resolved_3d = self.resolve_sequence_ensemble_3d_with_policy(
             query.seq_id,
             &seq_residues,
             &query.contact_pairs,
+            policy,
         )?;
         let accession = self
             .reader
@@ -42,37 +82,26 @@ impl<S: VaultStorage> VaultService<S> {
             } else {
                 &seq_residues
             };
-
-        let max_entropy_bits = 20.0f32.log2();
-        let col_entropies: Option<Vec<f32>> = self
-            .reader
-            .index_view()
-            .cluster_id_for_seq(query.seq_id)
-            .and_then(|cid| {
-                let prof = self
-                    .reader
-                    .compute_filtered_column_profile(cid, None)
-                    .ok()?;
-                let centroid_prof = self.reader.unpack_centroid_profile(cid).ok()?;
-                let proj = FrameProjection::<ModelAtom, CentroidCol>::build(
-                    active_residues,
-                    &centroid_prof.residues,
-                );
-                let projected: Vec<f32> = (0..active_residues.len())
-                    .map(|a_idx| {
-                        ModelAtomIdx0::try_from_usize(a_idx)
-                            .and_then(|a0| proj.project_0based(a0))
-                            .and_then(|c0| prof.columns.get(c0.as_usize()))
-                            .map_or(max_entropy_bits, |c| c.shannon_entropy_bits)
-                    })
-                    .collect();
-                Some(projected)
-            });
+        let col_entropies = self.project_column_entropies_for_seq(query.seq_id, active_residues);
 
         let origin_0based = resolved_3d.span.map_or(0, |s| s.start().get());
+        let EnsembleResolutionSource::LinkedStructureVault { chain_id } = resolved_3d.source;
+        let ref_segments = if preserve_chimera
+            && let Some(p3d) = self.structure_vault.as_deref()
+            && p3d
+                .index_view()
+                .chain_entry(chain_id)
+                .is_some_and(|e| usize::from(e.span_len) == active_residues.len())
+        {
+            p3d.chain_ref_segments(chain_id)
+        } else {
+            &[]
+        };
+        let bare_acc = AccessionDomainQuery::parse(&accession).bare_accession;
+        let ref_segment_target = RefSegmentTarget::AccessionOrPrimary(bare_acc);
         let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: query.seq_id.get(),
-            accession,
+            accession: accession.clone(),
             origin_0based,
             seq_residues: active_residues,
             ensemble: &resolved_3d.ensemble,
@@ -81,18 +110,28 @@ impl<S: VaultStorage> VaultService<S> {
             col_entropies: col_entropies.as_deref(),
             bound_cofactors: &resolved_3d.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved_3d.cofactor_contact_positions,
+            ref_segments,
+            ref_segment_target,
         })?;
         if let Some(ref spec) = query.constellation {
-            let ranked = if spec.matches_stage1_residues_with_gaps(
+            let eval_frame = if ref_segments.is_empty() {
+                ConstellationEvalFrame::Linear { origin_0based }
+            } else {
+                ConstellationEvalFrame::RefSegments {
+                    ref_segments,
+                    target: ref_segment_target,
+                }
+            };
+            let ranked = if spec.matches_stage1_in_frame(
                 active_residues,
-                origin_0based,
+                eval_frame,
                 &report.polymer_gap_runs,
             ) {
-                spec.evaluate_stage2_frame_ranked(
+                spec.evaluate_stage2_frame_ranked_in_frame(
                     active_residues,
                     &resolved_3d.ensemble.state0,
                     0,
-                    origin_0based,
+                    eval_frame,
                     col_entropies.as_deref(),
                     pvault_3d::MAX_RANKED_CONSTELLATION_TOP_K,
                 )?
@@ -165,6 +204,12 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> anyhow::Result<Geometry3dReportDto> {
         let resolved = self.resolve_and_load_p3d_chain_canonical(selector, false)?;
         let origin_0based = resolved.span.start().get();
+        let ref_segment_target = match P3dChainSelector::parse(selector) {
+            Some(P3dChainSelector::ByAccession(raw)) => RefSegmentTarget::AccessionOrPrimary(
+                AccessionDomainQuery::parse(raw).bare_accession,
+            ),
+            _ => RefSegmentTarget::PrimaryAccession,
+        };
         let (bound_cofactors, cofactor_contact_positions) =
             super::resolve::filter_biological_cofactors(
                 resolved.bound_cofactors,
@@ -181,21 +226,31 @@ impl<S: VaultStorage> VaultService<S> {
             col_entropies: None,
             bound_cofactors: &bound_cofactors,
             raw_cofactor_contacts_0based: &cofactor_contact_positions,
+            ref_segments: &resolved.ref_segments,
+            ref_segment_target,
         })?;
         if let Some(spec) = constellation {
-            let ranked = if spec.matches_stage1_residues_with_gaps(
+            let eval_frame = if resolved.ref_segments.is_empty() {
+                ConstellationEvalFrame::Linear { origin_0based }
+            } else {
+                ConstellationEvalFrame::RefSegments {
+                    ref_segments: &resolved.ref_segments,
+                    target: ref_segment_target,
+                }
+            };
+            let ranked = if spec.matches_stage1_in_frame(
                 &resolved.residues,
-                origin_0based,
+                eval_frame,
                 &report.polymer_gap_runs,
             ) {
                 let atoms = resolved
                     .ensemble
                     .state0
                     .reconstruct_full(&resolved.residues)?;
-                spec.evaluate_stage2_match_ranked_with_gaps(
+                spec.evaluate_stage2_match_ranked_in_frame(
                     &resolved.residues,
                     &atoms,
-                    origin_0based,
+                    eval_frame,
                     &report.polymer_gap_runs,
                     None,
                     pvault_3d::MAX_RANKED_CONSTELLATION_TOP_K,

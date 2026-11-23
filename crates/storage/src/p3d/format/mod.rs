@@ -6,8 +6,8 @@ mod view;
 pub use selectors::{
     AccessionDomainQuery, AfdbModelSelector, CertifiedChainJoinWindow, ChainHomologyMatchInput,
     ChainLookupQuery, MAX_EXPRESSION_TAG_TRIM_AA, P3dCanonicalSpan, P3dChainSelector, P3dJoinFlags,
-    certify_homologous_chain_window, find_best_p3d_in_dir, has_structure_file_extension,
-    resolve_companion_p3d_path,
+    certify_homologous_chain_window, certify_homologous_chain_window_with_segments,
+    find_best_p3d_in_dir, has_structure_file_extension, resolve_companion_p3d_path,
 };
 pub use view::{MAX_FAST_OPEN_FULL_VALIDATE_CHAINS, P3dPinnedIndexView};
 
@@ -23,9 +23,10 @@ pub use pvault_core::types::RawP3dColumnStats;
 use pvault_core::types::{
     Canonical, CanonicalPos1, CanonicalSpan0, CanonicalSpan1, CofactorCode, ConformationStateRole,
     ConstructSpan1, ExperimentalResolution, LicenseKind, ModelAtomSpan1, P3dChainId,
-    P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PolymerGapRun, RawSectionDescriptor, Residue,
-    SeqHash64, SequenceTermini, SidecarHeader, State3Di, StructureSource, TaxId,
-    UNANNOTATED_PLDDT_SENTINEL, dequantize_experimental_bfactor_half,
+    P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PolymerGapRun, RawRefSeqSegment, RawSectionDescriptor,
+    Residue, SeqHash64, SequenceTermini, SidecarHeader, State3Di, StructureSource, TaxId,
+    UNANNOTATED_PLDDT_SENTINEL, canonicalize_polymer_gap_runs,
+    dequantize_experimental_bfactor_half, elect_primary_ref_accession_flags, polymer_sep_slice,
 };
 use serde::{Deserialize, Serialize};
 
@@ -128,6 +129,9 @@ pub enum GeometryCoordError {
         gap_start_1based: u16,
         gap_end_1based: u16,
     },
+    /// Requested 1-based canonical residue position maps ambiguously to multiple overlapping
+    /// segments in a chimeric or tandem-repeat chain (`INV-PV3DREF1-COORD-SAFETY-4`).
+    AmbiguousCanonicalPos { requested_1based: u16 },
     /// Requested 1-based residue pair contains an invalid `0` coordinate.
     InvalidPairBounds { r1_1based: u16, r2_1based: u16 },
     /// Invalid or empty `.p3d` chain selector syntax.
@@ -152,6 +156,10 @@ impl core::fmt::Display for GeometryCoordError {
             } => write!(
                 f,
                 "1-based canonical residue {requested_1based} lies inside unmodeled polymer gap {gap_start_1based}..={gap_end_1based}"
+            ),
+            Self::AmbiguousCanonicalPos { requested_1based } => write!(
+                f,
+                "1-based canonical residue {requested_1based} maps ambiguously to multiple modeled segments in a chimeric or tandem-repeat chain"
             ),
             Self::InvalidPairBounds {
                 r1_1based,
@@ -284,8 +292,8 @@ impl Serialize for Geometry3dReportDto {
 /// 8-byte magic signature identifying a `.p3d` v2.0 (`PVAULT32`) Columnar 3D Structural Sidecar (`INV-P3-SOA-3D`).
 pub const P3D_MAGIC: [u8; 8] = *b"PVAULT32";
 
-/// Current `.p3d` binary format version (`4`: multi-anchor `AnchoredTorsionFrame` v3 + `PV3DGAP1` + `PV3DASM2` Entry-Level Biological Assembly 1 sub-arena).
-pub const P3D_VERSION: u8 = 4;
+/// Current `.p3d` binary format version (`5`: `SEC` `ChiMask = 1` + `PV3DREF1` segment-aware reference sequence sub-arena + `AnchoredTorsionFrame` v3 + `PV3DGAP1` + `PV3DASM2`).
+pub const P3D_VERSION: u8 = 5;
 
 /// Byte offset inside Section 0 (`32 KiB`) where `RawP3dHeader` starts immediately after the 64-byte `SidecarHeader`.
 pub const P3D_HEADER_OFFSET: usize = core::mem::size_of::<SidecarHeader>();
@@ -403,10 +411,10 @@ const _: () = assert!(core::mem::size_of::<Option<EnsembleResolutionSource>>() =
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum P3dSourceFilter {
-    /// Include all `.p3d` conformations (`WwPdb`, `Scope40`, `AfdbSwissProt`, `AfdbProteome`, etc.).
+    /// Include all `.p3d` conformations (`WwPdb`, `AfdbSwissProt`, `AfdbProteome`, etc.).
     #[default]
     AllSources = 0,
-    /// Restrict strictly to experimental structural biology entries (`StructureSource::WwPdb` and `StructureSource::Scope40`).
+    /// Restrict strictly to experimental structural biology entries (`StructureSource::WwPdb`).
     ExperimentalOnly = 1,
 }
 
@@ -504,6 +512,41 @@ pub struct ResolvedP3dChain {
     pub ensemble: StoredEnsemble3D,
     pub bound_cofactors: Vec<CofactorCode>,
     pub cofactor_contact_positions: Vec<u16>,
+    /// Optional piecewise-affine `PV3DREF1` canonical reference segments for chimeric chains
+    /// (empty for the ~99.5% of single-monotonic-reference chains).
+    pub ref_segments: Vec<RawRefSeqSegment>,
+}
+
+fn clip_ref_segments_to_range(
+    ref_segments: &[RawRefSeqSegment],
+    pre_gaps: &[PolymerGapRun],
+    range: &core::ops::Range<usize>,
+) -> Option<Vec<RawRefSeqSegment>> {
+    let mut clipped = Vec::new();
+    for seg in ref_segments {
+        let seg_s = usize::from(seg.chain_atom_start);
+        let seg_e = usize::from(seg.chain_atom_end);
+        let ov_s = seg_s.max(range.start);
+        let ov_e = seg_e.min(range.end);
+        if ov_s >= ov_e {
+            continue;
+        }
+        let delta_start = u16::try_from(polymer_sep_slice(pre_gaps, seg_s, ov_s)).ok()?;
+        let new_ref_start = seg.ref_start_1based.checked_add(delta_start)?;
+        let span_poly = u16::try_from(polymer_sep_slice(pre_gaps, ov_s, ov_e - 1)).ok()?;
+        let new_ref_end = new_ref_start.checked_add(span_poly)?;
+        clipped.push(RawRefSeqSegment {
+            ref_accession: seg.ref_accession,
+            chain_atom_start: u16::try_from(ov_s - range.start).ok()?,
+            chain_atom_end: u16::try_from(ov_e - range.start).ok()?,
+            ref_start_1based: new_ref_start,
+            ref_end_1based: new_ref_end,
+            flags: 0,
+            reserved: [0; 7],
+        });
+    }
+    elect_primary_ref_accession_flags(&mut clipped);
+    Some(clipped)
 }
 
 impl ResolvedP3dChain {
@@ -528,15 +571,37 @@ impl ResolvedP3dChain {
         let Ok(len_u16) = u16::try_from(slice_len) else {
             return false;
         };
-        let start_offset_u32 = self.ensemble.state0.polymer_offset_0based(range.start);
-        let Ok(start_offset_u16) = u16::try_from(start_offset_u32) else {
-            return false;
-        };
-        let Some(start_pos) = self.span.start().get().checked_add(start_offset_u16) else {
-            return false;
-        };
-        let Some(new_span) = CanonicalSpan0::from_raw(start_pos, len_u16) else {
-            return false;
+        let (new_span, clipped_ref_segments) = if self.ref_segments.is_empty() {
+            let start_offset_u32 = self.ensemble.state0.polymer_offset_0based(range.start);
+            let Ok(start_offset_u16) = u16::try_from(start_offset_u32) else {
+                return false;
+            };
+            let Some(start_pos) = self.span.start().get().checked_add(start_offset_u16) else {
+                return false;
+            };
+            let Some(span) = CanonicalSpan0::from_raw(start_pos, len_u16) else {
+                return false;
+            };
+            (span, None)
+        } else {
+            let pre_gaps = canonicalize_polymer_gap_runs(&self.ensemble.state0.gap_runs, full_len);
+            let Some(clipped) =
+                clip_ref_segments_to_range(&self.ref_segments, pre_gaps.as_ref(), &range)
+            else {
+                return false;
+            };
+            let span_start0 = if clipped.len() == 1
+                && clipped[0].chain_atom_start == 0
+                && usize::from(clipped[0].chain_atom_end) == slice_len
+            {
+                clipped[0].ref_start_1based.saturating_sub(1)
+            } else {
+                0
+            };
+            let Some(span) = CanonicalSpan0::from_raw(span_start0, len_u16) else {
+                return false;
+            };
+            (span, Some(clipped))
         };
         self.termini = self
             .termini
@@ -551,6 +616,9 @@ impl ResolvedP3dChain {
             self.seqres_full_len = 0;
         }
         self.span = new_span;
+        if let Some(clipped) = clipped_ref_segments {
+            self.ref_segments = clipped;
+        }
         self.residues = sliced_residues;
         if self.states_3di.len() >= range.end {
             self.states_3di = self.states_3di[range.clone()].to_vec();
@@ -565,36 +633,7 @@ impl ResolvedP3dChain {
             .map(|pos| pos - start_u16)
             .collect();
         self.ensemble.state0 = sliced_state0;
-        if !self.ensemble.state0.quality_q.is_empty() {
-            let is_exp = self.source.is_experimental();
-            let (dom_plddt, dom_bfactor) =
-                recompute_quality_scalars_from_slice(&self.ensemble.state0.quality_q, is_exp);
-            self.mean_plddt = dom_plddt;
-            self.mean_b_factor = dom_bfactor;
-            if is_exp {
-                let raw_b: Vec<f32> = self
-                    .ensemble
-                    .state0
-                    .quality_q
-                    .iter()
-                    .map(|&q| dequantize_experimental_bfactor_half(q).unwrap_or(0.0))
-                    .collect();
-                let qq = quantize_chain_quality(&raw_b, None, true);
-                self.col0_quality_q = qq.col0_mean_q;
-                self.col1_worst_quality_q = qq.col1_worst_q;
-            } else {
-                self.col0_quality_q = dom_plddt.unwrap_or(UNANNOTATED_PLDDT_SENTINEL);
-                self.col1_worst_quality_q = self
-                    .ensemble
-                    .state0
-                    .quality_q
-                    .iter()
-                    .copied()
-                    .filter(|&q| q <= 100)
-                    .min()
-                    .unwrap_or(UNANNOTATED_PLDDT_SENTINEL);
-            }
-        }
+        self.recompute_sliced_quality();
         self.ensemble.variant_deltas.clear();
         self.state_roles.truncate(1);
         if let Some(first_role) = self.state_roles.first_mut() {
@@ -605,14 +644,50 @@ impl ResolvedP3dChain {
         true
     }
 
-    /// Rebases `self.span` onto `origin_0based` (preserving `self.span.len()`) so expression-tag-trimmed
-    /// chains report tag-free canonical coordinates (`INV-GEOM-COORD-PROJECTION-1`).
+    fn recompute_sliced_quality(&mut self) {
+        if self.ensemble.state0.quality_q.is_empty() {
+            return;
+        }
+        let is_exp = self.source.is_experimental();
+        let (dom_plddt, dom_bfactor) =
+            recompute_quality_scalars_from_slice(&self.ensemble.state0.quality_q, is_exp);
+        self.mean_plddt = dom_plddt;
+        self.mean_b_factor = dom_bfactor;
+        if is_exp {
+            let raw_b: Vec<f32> = self
+                .ensemble
+                .state0
+                .quality_q
+                .iter()
+                .map(|&q| dequantize_experimental_bfactor_half(q).unwrap_or(0.0))
+                .collect();
+            let qq = quantize_chain_quality(&raw_b, None, true);
+            self.col0_quality_q = qq.col0_mean_q;
+            self.col1_worst_quality_q = qq.col1_worst_q;
+        } else {
+            self.col0_quality_q = dom_plddt.unwrap_or(UNANNOTATED_PLDDT_SENTINEL);
+            self.col1_worst_quality_q = self
+                .ensemble
+                .state0
+                .quality_q
+                .iter()
+                .copied()
+                .filter(|&q| q <= 100)
+                .min()
+                .unwrap_or(UNANNOTATED_PLDDT_SENTINEL);
+        }
+    }
+
+    /// Rebases `self.span` onto `origin_0based` (preserving `self.span.len()`) and clears any
+    /// multi-segment `PV3DREF1` mapping so single-segment linear slices report tag-free canonical
+    /// coordinates (`INV-GEOM-COORD-PROJECTION-1`).
     #[inline]
     pub fn set_canonical_origin_0based(&mut self, origin_0based: u16) -> bool {
         let Some(new_span) = CanonicalSpan0::from_raw(origin_0based, self.span.len_u16()) else {
             return false;
         };
         self.span = new_span;
+        self.ref_segments.clear();
         true
     }
 
@@ -717,7 +792,7 @@ impl ChainCoverageTier {
 pub struct ChainPriorityRankKey {
     /// Coverage tier relative to the target/reference sequence length (`FullOrNearFull < FoldedDomain < PeptideFragment`).
     pub coverage_tier: ChainCoverageTier,
-    /// Source priority (`WwPdb (0) < Scope40 (1) < AfdbSwissProt (2) < AfdbProteome (3) < ...`).
+    /// Source priority (`WwPdb (0) < AfdbSwissProt (1) < AfdbProteome (2) < ...`).
     pub source_rank: u8,
     /// `0` when `span_len == ref_len`, `1` otherwise.
     pub exact_len_mismatch: u8,

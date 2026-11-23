@@ -6,12 +6,16 @@ use super::accumulator::{
     ResidueAtomAccumulator, ResidueAtomHeader, SeqIdOrigin,
 };
 use super::assembly::{ChainAssemblyInputSnapshot, resolve_entry_assembly1_info};
-use super::entity_meta::{ChainRefSequenceMapping, ExtractedStructureMeta};
+use super::entity_meta::{
+    ChainRefSequenceMapping, ExtractedStructureMeta, ParsedUniprotRefSegment,
+};
 use super::{ParsedConformationModel, ParsedStructureChain};
 use crate::math::dist_sq;
 use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, PolymerGapRun};
 use pvault_core::types::{
-    COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, MAX_COFACTORS_PER_CHAIN, Residue,
+    COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, MAX_COFACTORS_PER_CHAIN,
+    MAX_REF_SEGMENTS_PER_CHAIN, RawRefSeqSegment, Residue, elect_primary_ref_accession_flags,
+    polymer_sep_slice, validate_chain_ref_segments_bijection,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -48,6 +52,7 @@ pub(super) struct FinalizedChainModel {
     pub(super) model: ParsedConformationModel,
     pub(super) bound_cofactors: Vec<CofactorCode>,
     pub(super) cofactor_contact_positions: Vec<u16>,
+    pub(super) ref_segments: Vec<RawRefSeqSegment>,
 }
 
 #[inline]
@@ -317,6 +322,158 @@ fn compute_chain_cofactor_contacts(
     (bound_cofactors, contact_positions)
 }
 
+fn resolve_segment_poly_bounds(
+    seg: &ParsedUniprotRefSegment,
+    seq_origin: SeqIdOrigin,
+) -> Option<(i32, i32)> {
+    let (pb, pe) = match seq_origin {
+        SeqIdOrigin::LabelPolySeq => (seg.seq_align_beg?, seg.seq_align_end?),
+        SeqIdOrigin::AuthorResSeq => (
+            seg.auth_seq_align_beg.or(seg.seq_align_beg)?,
+            seg.auth_seq_align_end.or(seg.seq_align_end)?,
+        ),
+    };
+    if pe < pb || seg.db_align_beg == 0 || seg.db_align_end < seg.db_align_beg {
+        return None;
+    }
+    let poly_len = i64::from(pe) - i64::from(pb);
+    let db_len = i64::from(seg.db_align_end) - i64::from(seg.db_align_beg);
+    (poly_len == db_len).then_some((pb, pe))
+}
+
+fn push_projected_ref_segment_run(
+    out: &mut Vec<RawRefSeqSegment>,
+    seg: &ParsedUniprotRefSegment,
+    poly_beg: i32,
+    run_start_pos: usize,
+    run_end_excl: usize,
+    run_start_res_seq: i32,
+    gap_runs: &[PolymerGapRun],
+) -> bool {
+    if run_start_pos >= run_end_excl || out.len() >= MAX_REF_SEGMENTS_PER_CHAIN {
+        return false;
+    }
+    let (Ok(atom_start), Ok(atom_end)) =
+        (u16::try_from(run_start_pos), u16::try_from(run_end_excl))
+    else {
+        return false;
+    };
+    let delta_beg = i64::from(run_start_res_seq) - i64::from(poly_beg);
+    let ref_start_i64 = i64::from(seg.db_align_beg) + delta_beg;
+    let poly_span = polymer_sep_slice(gap_runs, run_start_pos, run_end_excl - 1);
+    let ref_end_i64 = ref_start_i64 + i64::try_from(poly_span).unwrap_or(i64::MAX);
+    let (Ok(ref_start), Ok(ref_end)) = (u16::try_from(ref_start_i64), u16::try_from(ref_end_i64))
+    else {
+        return false;
+    };
+    if ref_start == 0 || ref_end < ref_start || ref_end > seg.db_align_end {
+        return false;
+    }
+    out.push(RawRefSeqSegment {
+        ref_accession: seg.ref_accession,
+        chain_atom_start: atom_start,
+        chain_atom_end: atom_end,
+        ref_start_1based: ref_start,
+        ref_end_1based: ref_end,
+        flags: 0,
+        reserved: [0; 7],
+    });
+    true
+}
+
+/// Projects validated chimeric `UniProt` `_struct_ref_seq` / `DBREF` segments onto exact modeled
+/// `ModelAtomIdx0` intervals, splitting legacy `.pdb` `AuthorResSeq` intact-bond numbering skips
+/// so every emitted [`RawRefSeqSegment`] strictly obeys `INV-PV3DREF1-BIJECTION-2`.
+fn project_chimeric_ref_segments(
+    accumulators: &[ResidueAtomAccumulator],
+    valid_indices: &[usize],
+    gap_runs: &[PolymerGapRun],
+    ref_mapping: &ChainRefSequenceMapping,
+) -> Vec<RawRefSeqSegment> {
+    let raw_segs = ref_mapping.chimeric_segments();
+    if raw_segs.is_empty()
+        || valid_indices.is_empty()
+        || valid_indices.len() > usize::from(u16::MAX)
+    {
+        return Vec::new();
+    }
+    let seq_origin = accumulators[valid_indices[0]].seq_origin;
+    let resolved_segs: Vec<(&ParsedUniprotRefSegment, i32, i32)> = raw_segs
+        .iter()
+        .filter_map(|seg| {
+            let (pb, pe) = resolve_segment_poly_bounds(seg, seq_origin)?;
+            Some((seg, pb, pe))
+        })
+        .collect();
+    if resolved_segs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    // Single-pass scan in modeled atom order so legacy PDB non-monotonic AuthorResSeq
+    // fusion numbering (e.g. 2RH1: 29..230 -> 1002..1161 -> 263..342) projects faithfully.
+    let mut active: Option<(usize, usize, i32)> = None;
+    for (pos, &acc_idx) in valid_indices.iter().enumerate() {
+        let acc = &accumulators[acc_idx];
+        let matched = if acc.seq_origin == seq_origin {
+            let mut hit: Option<usize> = None;
+            for (s_idx, &(_, pb, pe)) in resolved_segs.iter().enumerate() {
+                if acc.res_seq >= pb && acc.res_seq <= pe {
+                    if hit.is_some() {
+                        return Vec::new();
+                    }
+                    hit = Some(s_idx);
+                }
+            }
+            hit
+        } else {
+            None
+        };
+
+        if let Some((cur_s_idx, rs_pos, rs_seq)) = active {
+            let still_same_run = matched == Some(cur_s_idx) && {
+                let expected_sep = i64::from(acc.res_seq) - i64::from(rs_seq);
+                let actual_sep =
+                    i64::try_from(polymer_sep_slice(gap_runs, rs_pos, pos)).unwrap_or(i64::MAX);
+                expected_sep == actual_sep
+            };
+            if !still_same_run {
+                let (seg, pb, _) = resolved_segs[cur_s_idx];
+                if !push_projected_ref_segment_run(&mut out, seg, pb, rs_pos, pos, rs_seq, gap_runs)
+                {
+                    return Vec::new();
+                }
+                active = matched.map(|s_idx| (s_idx, pos, acc.res_seq));
+            }
+        } else if let Some(s_idx) = matched {
+            active = Some((s_idx, pos, acc.res_seq));
+        }
+    }
+    if let Some((cur_s_idx, rs_pos, rs_seq)) = active {
+        let (seg, pb, _) = resolved_segs[cur_s_idx];
+        if !push_projected_ref_segment_run(
+            &mut out,
+            seg,
+            pb,
+            rs_pos,
+            valid_indices.len(),
+            rs_seq,
+            gap_runs,
+        ) {
+            return Vec::new();
+        }
+    }
+
+    if out.is_empty() || out.len() > MAX_REF_SEGMENTS_PER_CHAIN {
+        return Vec::new();
+    }
+    elect_primary_ref_accession_flags(&mut out);
+    if !validate_chain_ref_segments_bijection(&out, valid_indices.len(), gap_runs) {
+        return Vec::new();
+    }
+    out
+}
+
 fn extract_polymer_gap_runs(
     accumulators: &[ResidueAtomAccumulator],
     valid_indices: &[usize],
@@ -517,6 +674,16 @@ impl ChainModelBuilder {
         let seq_origin = first_acc.seq_origin;
         let (span_start_1based, has_explicit_db_align) =
             ref_mapping.resolve_span_start_1based(first_res_seq, seq_origin);
+        let ref_segments = if self.model_num == 1 {
+            project_chimeric_ref_segments(
+                &self.accumulators,
+                &valid_indices,
+                &gap_runs,
+                ref_mapping,
+            )
+        } else {
+            Vec::new()
+        };
 
         Some(FinalizedChainModel {
             chain_label: self.chain_label,
@@ -538,6 +705,7 @@ impl ChainModelBuilder {
             },
             bound_cofactors,
             cofactor_contact_positions,
+            ref_segments,
         })
     }
 }
@@ -582,6 +750,56 @@ struct ChainModelsAccum {
     models: Vec<ParsedConformationModel>,
     bound_cofactors: Vec<CofactorCode>,
     cofactor_contact_positions: Vec<u16>,
+    ref_segments: Vec<RawRefSeqSegment>,
+}
+
+fn finalize_parsed_structure_chain(
+    entry: ChainModelsAccum,
+    assembly1: super::assembly::ParsedChainAssembly1Info,
+    meta: &ExtractedStructureMeta,
+    file_name_hint: Option<&str>,
+    num_chains: usize,
+) -> ParsedStructureChain {
+    let chain_meta_owned = meta.resolve_for_chain(&entry.chain_label, &entry.sifts_accession);
+    let chain_meta = chain_meta_owned.as_ref().unwrap_or(meta);
+    let description = chain_meta.format_description();
+    let primary_seg_acc = entry
+        .ref_segments
+        .iter()
+        .find(|s| s.is_primary_accession())
+        .map(RawRefSeqSegment::ref_accession_str)
+        .filter(|s| !s.is_empty());
+    let effective_db_acc = primary_seg_acc.unwrap_or(&chain_meta.db_accession);
+    let (primary_accession, secondary_entry_code, fragment_id, source) = chain_meta
+        .resolve_identifiers(
+            file_name_hint,
+            &entry.chain_label,
+            num_chains,
+            Some(effective_db_acc),
+        );
+    let (seqres_full_len, seqres_n_lead) = derive_chain_seqres_metrics(
+        &entry.models[0],
+        chain_meta.full_chain_len,
+        meta.seqres_residues_for_chain(&entry.chain_label),
+    );
+    ParsedStructureChain {
+        primary_accession,
+        secondary_entry_code,
+        fragment_id,
+        chain_label: entry.chain_label,
+        description,
+        tax_id: chain_meta.tax_id,
+        source,
+        resolution: chain_meta.resolution,
+        models: entry.models,
+        bound_cofactors: entry.bound_cofactors,
+        cofactor_contact_positions: entry.cofactor_contact_positions,
+        full_chain_len: chain_meta.full_chain_len,
+        seqres_full_len,
+        seqres_n_lead,
+        assembly1,
+        ref_segments: entry.ref_segments,
+    }
 }
 
 pub(super) fn group_builders_into_chains(
@@ -627,6 +845,7 @@ pub(super) fn group_builders_into_chains(
                 models: vec![fin.model],
                 bound_cofactors: fin.bound_cofactors,
                 cofactor_contact_positions: fin.cofactor_contact_positions,
+                ref_segments: fin.ref_segments,
             });
         }
     }
@@ -651,40 +870,11 @@ pub(super) fn group_builders_into_chains(
     let assembly_infos = resolve_entry_assembly1_info(&snapshots, &oper_list, &gen_rules);
 
     let num_chains = models_by_chain.len();
-    let mut out = Vec::with_capacity(num_chains);
-    for (entry, assembly1) in models_by_chain.into_iter().zip(assembly_infos) {
-        let chain_meta_owned = meta.resolve_for_chain(&entry.chain_label, &entry.sifts_accession);
-        let chain_meta = chain_meta_owned.as_ref().unwrap_or(meta);
-        let description = chain_meta.format_description();
-        let (primary_accession, secondary_entry_code, fragment_id, source) = chain_meta
-            .resolve_identifiers(
-                file_name_hint,
-                &entry.chain_label,
-                num_chains,
-                Some(&chain_meta.db_accession),
-            );
-        let (seqres_full_len, seqres_n_lead) = derive_chain_seqres_metrics(
-            &entry.models[0],
-            chain_meta.full_chain_len,
-            meta.seqres_residues_for_chain(&entry.chain_label),
-        );
-        out.push(ParsedStructureChain {
-            primary_accession,
-            secondary_entry_code,
-            fragment_id,
-            chain_label: entry.chain_label,
-            description,
-            tax_id: chain_meta.tax_id,
-            source,
-            resolution: chain_meta.resolution,
-            models: entry.models,
-            bound_cofactors: entry.bound_cofactors,
-            cofactor_contact_positions: entry.cofactor_contact_positions,
-            full_chain_len: chain_meta.full_chain_len,
-            seqres_full_len,
-            seqres_n_lead,
-            assembly1,
-        });
-    }
-    out
+    models_by_chain
+        .into_iter()
+        .zip(assembly_infos)
+        .map(|(entry, assembly1)| {
+            finalize_parsed_structure_chain(entry, assembly1, meta, file_name_hint, num_chains)
+        })
+        .collect()
 }

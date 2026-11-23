@@ -395,8 +395,6 @@ pub enum StructureSource {
     EsmFold = 2,
     /// `AlphaFold` Protein Structure Database reference proteome (`afdb_proteome`, `CC-BY-4.0`).
     AfdbProteome = 3,
-    /// `SCOPe` 40% Astral structural domain classification (`scope40`, `CC-BY-4.0`).
-    Scope40 = 4,
     /// `Boltz-1` / `OpenFold` permissive predicted structure (`boltz`, `MIT` / `Apache-2.0`).
     BoltzOpenFold = 5,
     /// `AlphaFold 3` predicted structure (`alphafold3`, `Non-Commercial`).
@@ -407,12 +405,11 @@ pub enum StructureSource {
 
 impl StructureSource {
     /// All canonical `StructureSource` variants in deterministic order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::WwPdb,
         Self::AfdbSwissProt,
         Self::EsmFold,
         Self::AfdbProteome,
-        Self::Scope40,
         Self::BoltzOpenFold,
         Self::AlphaFold3,
         Self::Custom,
@@ -426,7 +423,6 @@ impl StructureSource {
             1 => Some(Self::AfdbSwissProt),
             2 => Some(Self::EsmFold),
             3 => Some(Self::AfdbProteome),
-            4 => Some(Self::Scope40),
             5 => Some(Self::BoltzOpenFold),
             6 => Some(Self::AlphaFold3),
             254 => Some(Self::Custom),
@@ -449,22 +445,21 @@ impl StructureSource {
             Self::AfdbSwissProt => "afdb_swissprot",
             Self::EsmFold => "esmfold",
             Self::AfdbProteome => "afdb_proteome",
-            Self::Scope40 => "scope40",
             Self::BoltzOpenFold => "boltz",
             Self::AlphaFold3 => "alphafold3",
             Self::Custom => "custom",
         }
     }
 
-    /// Returns `true` if the structure originates from experimental crystallography/cryo-EM/NMR (`WwPdb` or `Scope40`).
+    /// Returns `true` if the structure originates from experimental crystallography/cryo-EM/NMR (`WwPdb`).
     #[inline]
     #[must_use]
     pub const fn is_experimental(self) -> bool {
-        matches!(self, Self::WwPdb | Self::Scope40)
+        matches!(self, Self::WwPdb)
     }
 
     /// Returns `true` if a serialized DTO `source` string label denotes an experimental structure
-    /// (`"pdb100"`, `"wwpdb"`, `"pdb"`, `"scope40"`, `"scop"`, `"experimental"`).
+    /// (`"pdb100"`, `"wwpdb"`, `"pdb"`, `"experimental"`).
     #[inline]
     #[must_use]
     pub fn is_experimental_label(label: &str) -> bool {
@@ -472,8 +467,6 @@ impl StructureSource {
         s.eq_ignore_ascii_case("pdb100")
             || s.eq_ignore_ascii_case("wwpdb")
             || s.eq_ignore_ascii_case("pdb")
-            || s.eq_ignore_ascii_case("scope40")
-            || s.eq_ignore_ascii_case("scop")
             || s.eq_ignore_ascii_case("experimental")
     }
 
@@ -490,7 +483,7 @@ impl StructureSource {
     pub const fn default_license_kind(self) -> crate::types::LicenseKind {
         match self {
             Self::WwPdb => crate::types::LicenseKind::Cc0PublicDomain,
-            Self::AfdbSwissProt | Self::AfdbProteome | Self::Scope40 | Self::EsmFold => {
+            Self::AfdbSwissProt | Self::AfdbProteome | Self::EsmFold => {
                 crate::types::LicenseKind::CcBy4Attribution
             }
             Self::BoltzOpenFold => crate::types::LicenseKind::PermissiveOpenSource,
@@ -505,13 +498,12 @@ impl StructureSource {
     pub const fn priority_rank(self) -> u8 {
         match self {
             Self::WwPdb => 0,
-            Self::Scope40 => 1,
-            Self::AfdbSwissProt => 2,
-            Self::AfdbProteome => 3,
-            Self::AlphaFold3 => 4,
-            Self::BoltzOpenFold => 5,
-            Self::EsmFold => 6,
-            Self::Custom => 7,
+            Self::AfdbSwissProt => 1,
+            Self::AfdbProteome => 2,
+            Self::AlphaFold3 => 3,
+            Self::BoltzOpenFold => 4,
+            Self::EsmFold => 5,
+            Self::Custom => 6,
         }
     }
 
@@ -527,9 +519,6 @@ impl StructureSource {
             Self::AfdbProteome => {
                 "AlphaFold Protein Structure Database Reference Proteomes (EMBL-EBI / Google DeepMind)"
             }
-            Self::Scope40 => {
-                "SCOPe 2.08 Structural Classification of Proteins (UC Berkeley / LBNL)"
-            }
             Self::EsmFold => "ESMFold Metagenomic Atlas (Meta AI)",
             Self::BoltzOpenFold => "Boltz-1 / OpenFold Biomolecular Structure Prediction",
             Self::AlphaFold3 => "AlphaFold 3 Predicted Structure (Google DeepMind)",
@@ -544,7 +533,6 @@ impl StructureSource {
         match self {
             Self::WwPdb => "https://www.wwpdb.org/",
             Self::AfdbSwissProt | Self::AfdbProteome => "https://alphafold.ebi.ac.uk/",
-            Self::Scope40 => "https://scop.berkeley.edu/",
             Self::EsmFold => "https://esmatlas.com/",
             Self::BoltzOpenFold => "https://github.com/jwohlwend/boltz",
             Self::AlphaFold3 => "https://alphafoldserver.com/",
@@ -561,7 +549,6 @@ impl StructureSource {
             Self::AfdbSwissProt | Self::AfdbProteome => {
                 "Jumper et al. (2021) Nature 596:583-589; Varadi et al. (2024) NAR 52:D368-D375"
             }
-            Self::Scope40 => "Chandonia et al. (2022) Nucleic Acids Res. 50:D553-D559",
             Self::EsmFold => "Lin et al. (2023) Science 379:1123-1130",
             Self::BoltzOpenFold => {
                 "Wohlwend et al. (2024) bioRxiv; Ahdritz et al. (2024) Nat. Methods"
@@ -578,7 +565,6 @@ impl StructureSource {
         match self {
             Self::WwPdb => "pdb100",
             Self::AfdbSwissProt | Self::AfdbProteome => "v4",
-            Self::Scope40 => "2.08",
             Self::EsmFold => "2023_02",
             Self::BoltzOpenFold | Self::AlphaFold3 | Self::Custom => "1.0",
         }

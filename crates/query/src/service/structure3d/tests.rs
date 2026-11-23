@@ -926,3 +926,503 @@ fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_meta
         "Inhibitor-only OAS crystal (2.0 A) must NOT outrank apo (1.8 A)"
     );
 }
+
+fn translate_backbone(atoms: &mut [pvault_3d::nerf::BackboneResidueAtoms], delta: [f32; 3]) {
+    for a in atoms {
+        for p in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            p[0] += delta[0];
+            p[1] += delta[1];
+            p[2] += delta[2];
+        }
+    }
+}
+
+fn append_mmcif_backbone_rows(
+    cif: &mut String,
+    atom_id: &mut u32,
+    residues: &[Residue],
+    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    label_seq_start: usize,
+    auth_seq_start: i32,
+    bfactor: f32,
+) {
+    use core::fmt::Write as _;
+    for (i, (&res, bb)) in residues.iter().zip(atoms.iter()).enumerate() {
+        let comp = match res {
+            Residue::D => "ASP",
+            Residue::N => "ASN",
+            Residue::G => "GLY",
+            Residue::C => "CYS",
+            _ => "ALA",
+        };
+        let lseq = label_seq_start + i;
+        let aseq = auth_seq_start + i32::try_from(i).expect("i32");
+        for (sym, name, p) in [
+            ("N", "N", bb.n),
+            ("C", "CA", bb.ca),
+            ("C", "C", bb.c),
+            ("O", "O", bb.o),
+            ("C", "CB", bb.cb),
+        ] {
+            let _ = writeln!(
+                cif,
+                "ATOM {atom_id} {sym} {name} . {comp} A 1 {lseq} ? {:.4} {:.4} {:.4} {bfactor:.2} A {aseq} 1",
+                p[0], p[1], p[2]
+            );
+            *atom_id += 1;
+        }
+    }
+}
+
+fn write_synthetic_2rh1_mmcif(path: &std::path::Path) {
+    // ADRB2 (P07550) 29..=230 (202 aa, Asp113 at local idx 84)
+    // + T4L (P00720) 2..=161 (160 aa, shifted +60 A away so naive linear atom 264 is >60 A from Asp113)
+    // + ADRB2 (P07550) 263..=342 (80 aa, Asn293 at local idx 30 placed at exact 15.38 A CA-CA from Asp113)
+    let mut seg1_res = vec![Residue::A; 202];
+    seg1_res[84] = Residue::D; // Canonical P07550 Asp113
+    let seg2_res = vec![Residue::A; 160]; // Foreign T4L (P00720)
+    let mut seg3_res = vec![Residue::A; 80];
+    seg3_res[30] = Residue::N; // Canonical P07550 Asn293
+
+    let helix = (-1.05f32, -0.78f32, core::f32::consts::PI);
+    let strand = (-2.10f32, 2.25f32, core::f32::consts::PI);
+    let mut seg1_atoms = synthesize_ideal_backbone(&seg1_res, &vec![helix; seg1_res.len()]);
+    let asp113_ca = seg1_atoms[84].ca;
+    translate_backbone(
+        &mut seg1_atoms,
+        [-asp113_ca[0], -asp113_ca[1], -asp113_ca[2]],
+    );
+
+    let mut seg2_atoms = synthesize_ideal_backbone(&seg2_res, &vec![strand; seg2_res.len()]);
+    let t4l_origin = seg2_atoms[0].ca;
+    translate_backbone(
+        &mut seg2_atoms,
+        [60.0 - t4l_origin[0], 60.0 - t4l_origin[1], -t4l_origin[2]],
+    );
+
+    let mut seg3_atoms = synthesize_ideal_backbone(&seg3_res, &vec![helix; seg3_res.len()]);
+    let asn293_ca = seg3_atoms[30].ca;
+    translate_backbone(
+        &mut seg3_atoms,
+        [15.38 - asn293_ca[0], -asn293_ca[1], -asn293_ca[2]],
+    );
+
+    let mut cif = String::from(
+        "data_2RH1\n_entry.id 2RH1\n_refine.ls_d_res_high 2.40\n\
+loop_\n_struct_ref.id\n_struct_ref.entity_id\n_struct_ref.db_name\n_struct_ref.db_code\n_struct_ref.pdbx_db_accession\n\
+1 1 UNP ADRB2_HUMAN P07550\n\
+2 1 UNP LYS_BPT4 P00720\n\
+loop_\n_struct_ref_seq.align_id\n_struct_ref_seq.ref_id\n_struct_ref_seq.pdbx_strand_id\n_struct_ref_seq.seq_align_beg\n_struct_ref_seq.seq_align_end\n_struct_ref_seq.db_align_beg\n_struct_ref_seq.db_align_end\n\
+1 1 A 1 202 29 230\n\
+2 2 A 203 362 2 161\n\
+3 1 A 363 442 263 342\n\
+loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_entity_id\n_atom_site.label_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.B_iso_or_equiv\n_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n_atom_site.pdbx_PDB_model_num\n",
+    );
+    let mut atom_id = 1u32;
+    append_mmcif_backbone_rows(&mut cif, &mut atom_id, &seg1_res, &seg1_atoms, 1, 29, 25.0);
+    append_mmcif_backbone_rows(
+        &mut cif,
+        &mut atom_id,
+        &seg2_res,
+        &seg2_atoms,
+        203,
+        1002,
+        25.0,
+    );
+    append_mmcif_backbone_rows(
+        &mut cif,
+        &mut atom_id,
+        &seg3_res,
+        &seg3_atoms,
+        363,
+        263,
+        25.0,
+    );
+    std::fs::write(path, cif).expect("write 2RH1 mmcif");
+}
+
+fn write_synthetic_epitope_fusion_mmcif(path: &std::path::Path) {
+    // High-res (1.50 A) short epitope fusion: only 20 aa of P07550 (29..=48) fused to 200 aa of Q9CRIR (1..=200)
+    // Total chain span_len = 220 aa, but P07550 effective target_atom_len = 20 aa! Must NEVER outrank 2RH1_A or AFDB.
+    let seg1_res = vec![Residue::A; 20];
+    let seg2_res = vec![Residue::A; 200];
+    let helix = (-1.05f32, -0.78f32, core::f32::consts::PI);
+    let seg1_atoms = synthesize_ideal_backbone(&seg1_res, &vec![helix; seg1_res.len()]);
+    let mut seg2_atoms = synthesize_ideal_backbone(&seg2_res, &vec![helix; seg2_res.len()]);
+    translate_backbone(&mut seg2_atoms, [40.0, 0.0, 0.0]);
+
+    let mut cif = String::from(
+        "data_9EPI\n_entry.id 9EPI\n_refine.ls_d_res_high 1.50\n\
+loop_\n_struct_ref.id\n_struct_ref.entity_id\n_struct_ref.db_name\n_struct_ref.db_code\n_struct_ref.pdbx_db_accession\n\
+1 1 UNP ADRB2_HUMAN P07550\n\
+2 1 UNP CARRIER_SYN Q9CRIR\n\
+loop_\n_struct_ref_seq.align_id\n_struct_ref_seq.ref_id\n_struct_ref_seq.pdbx_strand_id\n_struct_ref_seq.seq_align_beg\n_struct_ref_seq.seq_align_end\n_struct_ref_seq.db_align_beg\n_struct_ref_seq.db_align_end\n\
+1 1 A 1 20 29 48\n\
+2 2 A 21 220 1 200\n\
+loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_entity_id\n_atom_site.label_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.B_iso_or_equiv\n_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n_atom_site.pdbx_PDB_model_num\n",
+    );
+    let mut atom_id = 1u32;
+    append_mmcif_backbone_rows(&mut cif, &mut atom_id, &seg1_res, &seg1_atoms, 1, 29, 15.0);
+    append_mmcif_backbone_rows(&mut cif, &mut atom_id, &seg2_res, &seg2_atoms, 21, 1, 15.0);
+    std::fs::write(path, cif).expect("write 9EPI mmcif");
+}
+
+fn write_synthetic_afdb_p07550_mmcif(path: &std::path::Path) {
+    // Full-length 413-aa AFDB model for P07550 (Asp113 and Asn293 placed 15.60 A apart)
+    let mut seq = vec![Residue::A; 413];
+    seq[112] = Residue::D;
+    seq[292] = Residue::N;
+    let helix = (-1.05f32, -0.78f32, core::f32::consts::PI);
+    let mut atoms = synthesize_ideal_backbone(&seq, &vec![helix; seq.len()]);
+    // Place Asp113 at origin and Asn293 at (15.60, 0, 0) via segment translation on the C-half
+    let d113 = atoms[112].ca;
+    translate_backbone(&mut atoms[..250], [-d113[0], -d113[1], -d113[2]]);
+    let n293 = atoms[292].ca;
+    translate_backbone(&mut atoms[250..], [15.60 - n293[0], -n293[1], -n293[2]]);
+
+    let mut cif = String::from(
+        "data_AF-P07550-F1-model_v4\n_entry.id AF-P07550-F1\n\
+loop_\n_struct_ref.id\n_struct_ref.entity_id\n_struct_ref.db_name\n_struct_ref.db_code\n_struct_ref.pdbx_db_accession\n\
+1 1 UNP ADRB2_HUMAN P07550\n\
+loop_\n_struct_ref_seq.align_id\n_struct_ref_seq.ref_id\n_struct_ref_seq.pdbx_strand_id\n_struct_ref_seq.seq_align_beg\n_struct_ref_seq.seq_align_end\n_struct_ref_seq.db_align_beg\n_struct_ref_seq.db_align_end\n\
+1 1 A 1 413 1 413\n\
+loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_entity_id\n_atom_site.label_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.B_iso_or_equiv\n_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n_atom_site.pdbx_PDB_model_num\n",
+    );
+    let mut atom_id = 1u32;
+    append_mmcif_backbone_rows(&mut cif, &mut atom_id, &seq, &atoms, 1, 1, 92.0);
+    std::fs::write(path, cif).expect("write AFDB P07550 mmcif");
+}
+
+fn build_s4a_chimeric_p3d_readers(
+    dir: &std::path::Path,
+) -> (Arc<StructureVaultReader>, Arc<StructureVaultReader>) {
+    use pvault_ingest::p3d_ingest::{P3dIngestOptions, ingest_3d_path, merge_p3d_vaults};
+    use pvault_storage::p3d::format::P3D_VERSION;
+
+    let pdb_dir = dir.join("wwpdb");
+    let afdb_dir = dir.join("afdb");
+    std::fs::create_dir_all(&pdb_dir).expect("mkdir wwpdb");
+    std::fs::create_dir_all(&afdb_dir).expect("mkdir afdb");
+
+    write_synthetic_2rh1_mmcif(&pdb_dir.join("2rh1.cif"));
+    write_synthetic_epitope_fusion_mmcif(&pdb_dir.join("9epi.cif"));
+    write_synthetic_afdb_p07550_mmcif(&afdb_dir.join("AF-P07550-F1-model_v4.cif"));
+
+    // Synthetic SIFTS TSV attempting to stamp 2RH1_A with span_start=29; merge-3d MUST preserve PV3DREF1 & keep span_start=0!
+    let sifts_path = dir.join("pdb_chain_uniprot.tsv");
+    std::fs::write(
+        &sifts_path,
+        "# SIFTS test\nPDB\tCHAIN\tSP_PRIMARY\tRES_BEG\tRES_END\tPDB_BEG\tPDB_END\tSP_BEG\tSP_END\n2rh1\tA\tP07550\t1\t442\t29\t342\t29\t342\n",
+    )
+    .expect("write sifts");
+
+    let wwpdb_p3d = dir.join("wwpdb.p3d");
+    let afdb_p3d = dir.join("afdb.p3d");
+    let merged_p3d = dir.join("merged_v5.p3d");
+    ingest_3d_path(
+        &pdb_dir,
+        &wwpdb_p3d,
+        &P3dIngestOptions {
+            source_override: Some(StructureSource::WwPdb),
+            ..P3dIngestOptions::default()
+        },
+    )
+    .expect("ingest wwpdb");
+    ingest_3d_path(
+        &afdb_dir,
+        &afdb_p3d,
+        &P3dIngestOptions {
+            source_override: Some(StructureSource::AfdbSwissProt),
+            ..P3dIngestOptions::default()
+        },
+    )
+    .expect("ingest afdb");
+
+    let merge_stats = merge_p3d_vaults(
+        &[wwpdb_p3d.clone(), afdb_p3d],
+        &merged_p3d,
+        &P3dIngestOptions {
+            sifts_uniprot_tsv: Some(sifts_path),
+            ..P3dIngestOptions::default()
+        },
+    )
+    .expect("merge p3d v5");
+    assert_eq!(merge_stats.num_chains, 3);
+
+    let merged_reader =
+        Arc::new(StructureVaultReader::open_path(&merged_p3d).expect("open merged"));
+    assert_eq!(merged_reader.index_view().header().version, P3D_VERSION);
+    assert!(merged_reader.index_view().soa_3d().has_ref_seq_sub_arena());
+    let wwpdb_reader = Arc::new(StructureVaultReader::open_path(&wwpdb_p3d).expect("open wwpdb"));
+    (merged_reader, wwpdb_reader)
+}
+
+fn assert_standalone_2rh1_chimeric_geometry(
+    p3d_reader: &StructureVaultReader,
+    p3d_only_wwpdb: &StructureVaultReader,
+) {
+    use pvault_core::types::{CanonicalSpan1, RefSegmentTarget};
+    use pvault_storage::p3d::{
+        GeometryCoordError, GeometryReportEvalInput, ResidueContactQuery,
+        evaluate_3d_geometry_report_rebased,
+    };
+
+    let c_2rh1 = p3d_reader
+        .resolve_and_load_chain_by_selector("2RH1_A")
+        .expect("load 2RH1_A");
+    assert_eq!(c_2rh1.ref_segments.len(), 3);
+    assert_eq!(
+        c_2rh1.span.start().get(),
+        0,
+        "merge-3d --sifts-uniprot MUST keep chimeric span_start == 0"
+    );
+
+    let q_113_293 = ResidueContactQuery::from_1based(113, 293).expect("113-293");
+    let q_113_245 = ResidueContactQuery::from_1based(113, 245).expect("113-245");
+    let q_10_20 = ResidueContactQuery::from_1based(10, 20).expect("10-20");
+
+    let rep_2rh1 = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+        seq_id: c_2rh1.chain_id.get(),
+        accession: c_2rh1.accession.clone(),
+        origin_0based: c_2rh1.span.start().get(),
+        seq_residues: &c_2rh1.residues,
+        ensemble: &c_2rh1.ensemble,
+        precomputed_3di: Some(&c_2rh1.states_3di),
+        contact_pairs: &[q_113_293],
+        col_entropies: None,
+        bound_cofactors: &c_2rh1.bound_cofactors,
+        raw_cofactor_contacts_0based: &c_2rh1.cofactor_contact_positions,
+        ref_segments: &c_2rh1.ref_segments,
+        ref_segment_target: RefSegmentTarget::PrimaryAccession,
+    })
+    .expect("measure 2RH1_A Asp113-Asn293");
+    assert_eq!(
+        rep_2rh1.canonical_span,
+        CanonicalSpan1::from_raw_1based(29, 342),
+        "2RH1_A canonical_span must be 29..=342, never fabricating > 413"
+    );
+    let ca_dist = rep_2rh1.pair_distances[0].ca_ca_angstroms;
+    assert!(
+        (ca_dist - 15.38).abs() < 0.15,
+        "2RH1_A Asp113-Asn293 must measure true ADRB2 distance ~15.38 A (NOT ~50+ A into T4L), got {ca_dist:.2} A"
+    );
+
+    let err_245 = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+        seq_id: c_2rh1.chain_id.get(),
+        accession: c_2rh1.accession.clone(),
+        origin_0based: c_2rh1.span.start().get(),
+        seq_residues: &c_2rh1.residues,
+        ensemble: &c_2rh1.ensemble,
+        precomputed_3di: Some(&c_2rh1.states_3di),
+        contact_pairs: &[q_113_245],
+        col_entropies: None,
+        bound_cofactors: &c_2rh1.bound_cofactors,
+        raw_cofactor_contacts_0based: &c_2rh1.cofactor_contact_positions,
+        ref_segments: &c_2rh1.ref_segments,
+        ref_segment_target: RefSegmentTarget::PrimaryAccession,
+    })
+    .expect_err("Excised ICL3 residue 245 must fail closed");
+    assert_eq!(
+        err_245.downcast_ref::<GeometryCoordError>(),
+        Some(&GeometryCoordError::UnmodeledPolymerGap {
+            requested_1based: 245,
+            gap_start_1based: 231,
+            gap_end_1based: 262,
+        }),
+        "Excised ICL3 residue 245 must return UnmodeledPolymerGap 231..=262"
+    );
+
+    let c_t4l = p3d_reader
+        .resolve_and_load_chain_by_selector("P00720")
+        .expect("resolve P00720 via PV3DREF1 reverse acc_index");
+    let rep_t4l = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+        seq_id: c_t4l.chain_id.get(),
+        accession: "P00720".to_owned(),
+        origin_0based: c_t4l.span.start().get(),
+        seq_residues: &c_t4l.residues,
+        ensemble: &c_t4l.ensemble,
+        precomputed_3di: Some(&c_t4l.states_3di),
+        contact_pairs: &[q_10_20],
+        col_entropies: None,
+        bound_cofactors: &c_t4l.bound_cofactors,
+        raw_cofactor_contacts_0based: &c_t4l.cofactor_contact_positions,
+        ref_segments: &c_t4l.ref_segments,
+        ref_segment_target: RefSegmentTarget::AccessionOrPrimary("P00720"),
+    })
+    .expect("measure P00720");
+    assert_eq!(
+        rep_t4l.canonical_span,
+        CanonicalSpan1::from_raw_1based(2, 161),
+        "P00720 reverse lookup must project T4L span 2..=161"
+    );
+    assert!(rep_t4l.pair_distances[0].ca_ca_angstroms.is_finite());
+
+    let best_wwpdb = p3d_only_wwpdb
+        .resolve_and_load_chain_by_selector("P07550")
+        .expect("resolve P07550 in wwpdb-only p3d");
+    assert_eq!(
+        best_wwpdb.accession, "2RH1_A",
+        "High-res 20aa epitope fusion 9EPI_A (220aa total) MUST NOT hijack P07550 ranking over 2RH1_A (282aa target)"
+    );
+}
+
+fn assert_joined_chimeric_constellations_and_linear_isolation(
+    svc_wwpdb: &VaultService<pvault_storage::backend::LocalMmapStorage>,
+    adrb2_full: &[Residue],
+) {
+    // Linear-consumer isolation: default `resolve_sequence_ensemble_3d` and `export_sequence_pdb`
+    // MUST NOT leak T4L fusion atoms (202-aa single monotonic ADRB2 segment only!).
+    let linear_res = svc_wwpdb
+        .resolve_sequence_ensemble_3d(SeqId::new(0).expect("seq0"), adrb2_full)
+        .expect("linear resolve");
+    assert!(
+        linear_res.chain_residues.len() <= 202,
+        "Linear consumer resolve_sequence_ensemble_3d must isolate chimeric T4L fusion (got {} residues, expected <= 202)",
+        linear_res.chain_residues.len()
+    );
+    let pdb_export = svc_wwpdb
+        .export_sequence_pdb(SeqId::new(0).expect("seq0"), 0)
+        .expect("export_sequence_pdb");
+    assert!(pdb_export.contains("ATOM"));
+
+    // Constellation search parity across bare `WHERE triad = ...`, `measure_3d_constellation_batch`,
+    // and `WHERE chain(triad = ...)` on the chimeric 2RH1_A chain!
+    let expr_bare =
+        crate::dsl::FilterExpr::parse("triad = '113D-293N:14.0..17.0'").expect("parse bare triad");
+    let bm_bare = svc_wwpdb
+        .evaluate_filter_expr(&expr_bare)
+        .expect("eval bare triad");
+    assert!(bm_bare.contains(0));
+    assert!(!bm_bare.contains(1));
+
+    let expr_chain = crate::dsl::FilterExpr::parse("chain(triad = '113D-293N:14.0..17.0')")
+        .expect("parse chain triad");
+    let bm_chain = svc_wwpdb
+        .evaluate_filter_expr(&expr_chain)
+        .expect("eval chain triad");
+    assert!(bm_chain.contains(0));
+
+    let batch_ok = svc_wwpdb
+        .measure_3d_constellation_batch("113D-293N:14.0..17.0", None, 10)
+        .expect("batch triad");
+    assert_eq!(batch_ok.dto.hits.len(), 1);
+    assert_eq!(batch_ok.dto.hits[0].seq_id, 0);
+
+    // Excised ICL3 245-anchored constellation MUST NOT match!
+    let expr_gap =
+        crate::dsl::FilterExpr::parse("triad = '113D-245A:0.0..50.0'").expect("parse gap triad");
+    let bm_gap = svc_wwpdb
+        .evaluate_filter_expr(&expr_gap)
+        .expect("eval gap triad");
+    assert!(!bm_gap.contains(0));
+}
+
+#[test]
+fn wave_s4a_2rh1_chimeric_end_to_end_merge_3d_ranking_constellation_and_linear_isolation() {
+    use pvault_core::types::{CanonicalSpan1, VaultEntityKind};
+    use pvault_storage::p3d::{GeometryCoordError, ResidueContactQuery};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (p3d_reader, p3d_only_wwpdb) = build_s4a_chimeric_p3d_readers(dir.path());
+    assert_standalone_2rh1_chimeric_geometry(&p3d_reader, &p3d_only_wwpdb);
+
+    // Full-length .pvault (P07550 413aa + P00720 164aa) with .p3djoin attached
+    let pvault_path = dir.path().join("sprot_chimera.pvault");
+    let mut adrb2_full = vec![Residue::A; 413];
+    adrb2_full[112] = Residue::D;
+    adrb2_full[292] = Residue::N;
+    let t4l_full = vec![Residue::A; 164];
+    let mut v_writer = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein)
+        .with_spool_dir(dir.path());
+    v_writer
+        .add_cluster(IngestCluster {
+            family_accession: "sp|P07550|ADRB2_HUMAN".to_owned(),
+            family_id_name: String::new(),
+            centroid: adrb2_full.clone(),
+            col_entropy_bins: Vec::new(),
+            members: vec![IngestMember::centroid(
+                "sp|P07550|ADRB2_HUMAN".to_owned(),
+                "Beta-2 adrenergic receptor OS=Homo sapiens OX=9606 GN=ADRB2".to_owned(),
+                TaxId::new(9606),
+                u16::try_from(adrb2_full.len()).expect("u16"),
+            )],
+        })
+        .expect("add P07550");
+    v_writer
+        .add_cluster(IngestCluster {
+            family_accession: "sp|P00720|LYS_BPT4".to_owned(),
+            family_id_name: String::new(),
+            centroid: t4l_full.clone(),
+            col_entropy_bins: Vec::new(),
+            members: vec![IngestMember::centroid(
+                "sp|P00720|LYS_BPT4".to_owned(),
+                "Endolysin OS=Escherichia phage T4".to_owned(),
+                TaxId::new(10665),
+                u16::try_from(t4l_full.len()).expect("u16"),
+            )],
+        })
+        .expect("add P00720");
+    v_writer.finish(&pvault_path).expect("finish pvault");
+
+    let v_reader = Arc::new(
+        VaultReader::open(
+            pvault_storage::backend::LocalMmapStorage::open(&pvault_path).expect("open pvault"),
+        )
+        .expect("reader"),
+    );
+
+    let q_113_293 = ResidueContactQuery::from_1based(113, 293).expect("113-293");
+    let q_113_245 = ResidueContactQuery::from_1based(113, 245).expect("113-245");
+    let q_10_20 = ResidueContactQuery::from_1based(10, 20).expect("10-20");
+
+    let svc_wwpdb =
+        VaultService::new(Arc::clone(&v_reader)).with_structure_vault(Arc::clone(&p3d_only_wwpdb));
+    let geom_p07550 = svc_wwpdb
+        .measure_3d_by_accession("P07550", vec![q_113_293])
+        .expect("measure P07550 via p3djoin");
+    assert_eq!(
+        geom_p07550.canonical_span,
+        CanonicalSpan1::from_raw_1based(29, 342)
+    );
+    let ca_joined = geom_p07550.pair_distances[0].ca_ca_angstroms;
+    assert!((ca_joined - 15.38).abs() < 0.15);
+    let err_joined_245 = svc_wwpdb
+        .measure_3d_by_accession("P07550", vec![q_113_245])
+        .expect_err("Excised ICL3 245 via p3djoin must fail closed");
+    assert_eq!(
+        err_joined_245.downcast_ref::<GeometryCoordError>(),
+        Some(&GeometryCoordError::UnmodeledPolymerGap {
+            requested_1based: 245,
+            gap_start_1based: 231,
+            gap_end_1based: 262,
+        })
+    );
+    let geom_p00720 = svc_wwpdb
+        .measure_3d_by_accession("P00720", vec![q_10_20])
+        .expect("measure P00720 via p3djoin");
+    assert_eq!(
+        geom_p00720.canonical_span,
+        CanonicalSpan1::from_raw_1based(2, 161)
+    );
+    assert!(geom_p00720.pair_distances[0].ca_ca_angstroms.is_finite());
+
+    // Co-resident ranking parity (standalone .p3d vs .p3djoin) + epitope anti-hijack
+    let svc_merged =
+        VaultService::new(Arc::clone(&v_reader)).with_structure_vault(Arc::clone(&p3d_reader));
+    let best_merged_standalone = p3d_reader
+        .resolve_and_load_chain_by_selector("P07550")
+        .expect("standalone merged P07550");
+    let best_merged_join = svc_merged
+        .resolve_p3d_chain_for_seq(SeqId::new(0).expect("seq0"))
+        .expect("p3djoin merged P07550");
+    let best_join_acc = p3d_reader
+        .metadata()
+        .get_accession(SeqId::new(best_merged_join.chain_id.get()).expect("cid"))
+        .expect("acc");
+    assert_ne!(best_merged_standalone.accession, "9EPI_A");
+    assert_ne!(best_join_acc, "9EPI_A");
+    assert_eq!(best_merged_standalone.accession, best_join_acc);
+
+    assert_joined_chimeric_constellations_and_linear_isolation(&svc_wwpdb, &adrb2_full);
+}

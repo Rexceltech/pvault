@@ -46,8 +46,8 @@ pub use quality::{
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, PolymerGapRun};
 use crate::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::types::{
-    CofactorCode, ExperimentalResolution, Residue, State3Di, StructureSource, TaxId,
-    decode_modality_scalar_quality,
+    CofactorCode, ExperimentalResolution, RawRefSeqSegment, Residue, State3Di, StructureSource,
+    TaxId, decode_modality_scalar_quality,
 };
 
 /// Hard upper bound (`4 MiB`) on raw inline `.pdb` / `.cif` coordinate text accepted by
@@ -246,6 +246,9 @@ pub struct ParsedStructureChain {
     pub seqres_n_lead: u16,
     /// Biological Assembly 1 symmetry operators, entity stoichiometry, and `label_asym_id` metadata (`PV3DASM1`).
     pub assembly1: ParsedChainAssembly1Info,
+    /// Piecewise-affine `UniProt` reference segments for chimeric multi-segment chains (`PV3DREF1`;
+    /// empty for single-accession monotonic chains and unmapped chains).
+    pub ref_segments: Vec<RawRefSeqSegment>,
 }
 
 /// Auto-detects [`StructureInputFormat`] (`mmCIF` vs `LegacyPdb`) and parses all polypeptide chains

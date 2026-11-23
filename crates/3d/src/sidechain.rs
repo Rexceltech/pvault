@@ -776,11 +776,7 @@ pub fn reconstruct_residue_heavy_atoms(
     let modal = dunbrack_modal_chis(res);
     let mut chis = modal;
     if let Some(src) = chis_opt {
-        let need = if res == Residue::U {
-            1
-        } else {
-            ChiMask::for_residue(res).count()
-        };
+        let need = ChiMask::for_residue(res).count();
         if src.len() >= need {
             for (dst, &val) in chis.iter_mut().zip(src.iter().take(need)) {
                 if val.is_finite() {

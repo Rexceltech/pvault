@@ -3,7 +3,7 @@
 mod join;
 mod search;
 
-pub use join::slice_chain_by_canonical_range;
+pub use join::{slice_chain_by_canonical_range, slice_chain_by_canonical_range_for_target};
 pub use search::P3dChainMetadataSearchSpec;
 
 pub use super::geometry::{evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy};
@@ -29,8 +29,8 @@ use pvault_core::packed::{
 use pvault_core::types::{
     ByteExtent, ClusterId, CofactorCode, ConformationStateRole, DatasetProvenance, P3dChainId,
     ProvenanceView, RawAssemblyOp, RawChainAssemblyMeta, RawConformationEntry, RawP3dChainEntry,
-    Residue, SectionKind, SeqId, State3Di, StructureSource, StructureSourceSummaryDto,
-    decode_modality_scalar_quality,
+    RawRefSeqSegment, RefSegmentTarget, Residue, SectionKind, SeqId, State3Di, StructureSource,
+    StructureSourceSummaryDto, decode_modality_scalar_quality,
 };
 use roaring::RoaringBitmap;
 use std::num::NonZeroU16;
@@ -322,13 +322,13 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .get_or_init(|| self.index_view().soa_3d().summarize_sources())
     }
 
-    /// Returns `true` if this `.p3d` vault contains at least one experimental (`pdb100` / `wwpdb` / `scope40`) chain.
+    /// Returns `true` if this `.p3d` vault contains at least one experimental (`pdb100` / `wwpdb`) chain.
     #[inline]
     #[must_use]
     pub fn has_experimental_structures(&self) -> bool {
-        self.source_breakdown().iter().any(|s| {
-            s.chain_count > 0 && matches!(s.source_id.as_str(), "pdb100" | "wwpdb" | "scope40")
-        })
+        self.source_breakdown()
+            .iter()
+            .any(|s| s.chain_count > 0 && matches!(s.source_id.as_str(), "pdb100" | "wwpdb"))
     }
 
     /// Returns `P3dSourceFilter::ExperimentalOnly` when this `.p3d` vault contains experimental structures,
@@ -506,12 +506,26 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .assembly_ops_for_chain(chain_id)
     }
 
+    /// Returns `true` when Section 4 contains a `PV3DREF1` Segment-Aware Reference Sequence Sub-Arena.
+    #[inline]
+    #[must_use]
+    pub fn has_ref_seq_sub_arena(&self) -> bool {
+        self.index_view().has_ref_seq_sub_arena()
+    }
+
+    /// Returns the zero-copy `PV3DREF1` [`RawRefSeqSegment`] slice for `chain_id` (`&[]` on linear chains).
+    #[inline]
+    #[must_use]
+    pub fn chain_ref_segments(&self, chain_id: P3dChainId) -> &[RawRefSeqSegment] {
+        P3dPinnedIndexView::from_validated(self.storage.index_bytes()).chain_ref_segments(chain_id)
+    }
+
     /// Computes the $O(1)$ zero-copy [`ChainPriorityRankKey`] for `cid` using Section 1 (`ChainJoinDir`)
     /// and Section 4 (`SoaStructure3dView`) (`INV-P3D-COVERAGE-TIER-PRIORITY`).
     ///
     /// Partitions candidates by [`ChainCoverageTier`] (`FullOrNearFull >= 80%`, `FoldedDomain 33.3%..80% && >= 40 aa`,
-    /// `PeptideFragment < 33.3% || < 40 aa`) before ordering experimental chains (`WwPdb` with lowest resolution,
-    /// then `Scope40`) ahead of predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
+    /// `PeptideFragment < 33.3% || < 40 aa`) before ordering experimental chains (`WwPdb` with lowest resolution)
+    /// ahead of predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
     #[inline]
     #[must_use]
     pub fn chain_priority_key(
@@ -520,6 +534,19 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         target_seq_len: Option<u16>,
     ) -> ChainPriorityRankKey {
         self.index_view().chain_priority_key(cid, target_seq_len)
+    }
+
+    /// Target-accession-aware sibling of [`Self::chain_priority_key`].
+    #[inline]
+    #[must_use]
+    pub fn chain_priority_key_for_target(
+        &self,
+        cid: P3dChainId,
+        target_seq_len: Option<u16>,
+        target: RefSegmentTarget<'_>,
+    ) -> ChainPriorityRankKey {
+        self.index_view()
+            .chain_priority_key_for_target(cid, target_seq_len, target)
     }
 }
 
@@ -851,6 +878,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             ensemble,
             bound_cofactors,
             cofactor_contact_positions,
+            ref_segments: soa.chain_ref_segments(c_idx).to_vec(),
         })
     }
 

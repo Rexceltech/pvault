@@ -1,13 +1,12 @@
 //! Pure-Rust `State3Di-v2` 18-Feature Chiral VQ-VAE Trainer, Zero-Leakage `CATH` + `Pfam-Clan`
 //! Cross-Vault 3D Correspondence Refiner, Empirical $21 \times 21$ Log-Odds Substitution Matrix
-//! Compiler, Held-Out `CATH` Validation Panel, and `SCOPe40` Diagnostic Benchmark (`pvault_3d_train`).
+//! Compiler, and Held-Out `CATH` Validation Panel (`pvault_3d_train`).
 //!
 //! Architecture & Invariants:
-//! - `INV-3DI-TRAIN-ZERO-LEAKAGE-1`: Strictly excludes all `SCOPe40` chains, PDB4 IDs (from
-//!   `--exclude-scope40` and unconditional `StructureSource::Scope40` primary SIDs), Exclusion-Normalized
-//!   bare `UniProt` AC stems (blocking isoforms & AFDB tiles), full-chain `SeqHash64`s, and sliced
-//!   domain `SeqHash64`s — and populates `TrainingExclusionSet` from 100% of raw held-out CATH
-//!   validation domains strictly prior to S35 deduplication, panel capping, and Pfam/Clan joining.
+//! - `INV-3DI-TRAIN-ZERO-LEAKAGE-1`: Populates `TrainingExclusionSet` from 100% of raw held-out
+//!   CATH validation domains (PDB4 IDs, Exclusion-Normalized bare `UniProt` AC stems blocking
+//!   isoforms & AFDB tiles, full-chain `SeqHash64`s, and sliced domain `SeqHash64`s) strictly
+//!   prior to S35 deduplication, panel capping, and Pfam/Clan joining.
 //! - `INV-3DI-TRAIN-MEM-6`: Samples candidate domain pairs from lightweight join metadata before
 //!   materializing `BackboneResidueAtoms`, streams pairs in bounded chunks (`<= 2,048`) with sorted
 //!   `.p3d.pack` `ByteExtent` prefetching, and pre-extracts model-independent 18D descriptors on the
@@ -26,18 +25,16 @@
 pub mod cath;
 pub mod codegen;
 pub mod corpus_join;
-pub mod scope40;
 pub mod vqvae;
 
 pub use self::cath::{
     CathDomainSpec, CathS35ClusterId, CathSuperfamilyKey, CathValidationPanel,
-    CathValidationReport, ChainExclusionReason, JoinedCathDomain, Scope40ExclusionFilter,
-    TrainingExclusionSet, ZeroLeakageStats, calibrate_gumbel_evd_params,
-    compute_cath_tie_averaged_roc1, evaluate_cath_validation_panel, extract_pdb4_from_p3d_acc,
-    extract_pdb4_from_scope_sid, join_p3d_with_cath, normalize_uniprot_ac_for_exclusion,
-    parse_cath_boundaries_seqreschopping, parse_cath_domain_specs, parse_scope40_pdb_exclusions,
-    positive_pfam_probe_stems, project_cath_seqres_domain_slice, sample_cath_cross_s35_pairs,
-    split_cath_train_and_validation,
+    CathValidationReport, ChainExclusionReason, JoinedCathDomain, TrainingExclusionSet,
+    ZeroLeakageStats, calibrate_gumbel_evd_params, compute_cath_tie_averaged_roc1,
+    evaluate_cath_validation_panel, extract_pdb4_from_p3d_acc, join_p3d_with_cath,
+    normalize_uniprot_ac_for_exclusion, parse_cath_boundaries_seqreschopping,
+    parse_cath_domain_specs, positive_pfam_probe_stems, project_cath_seqres_domain_slice,
+    sample_cath_cross_s35_pairs, split_cath_train_and_validation,
 };
 pub use self::codegen::{
     atomic_write_file, format_foldseek_3di_scores_const, format_state3di_weights_rs,
@@ -48,9 +45,6 @@ pub use self::corpus_join::{
     extract_homologous_descriptor_corpus_filtered, join_p3d_with_pfam_vaults,
     join_p3d_with_pfam_vaults_filtered, load_pfam_clans_tsv, refine_3d_correspondence,
     sample_candidate_domain_pairs, sample_combined_remote_domain_pairs,
-};
-pub use self::scope40::{
-    ScopClassification, Scope40BenchmarkReport, Scope40ModelSpec, evaluate_scope40_model,
 };
 pub use self::vqvae::{
     VqVaeTrainHyperparams, Z_CLAMP, compile_substitution_matrix_and_order_groups,
@@ -184,13 +178,10 @@ pub struct Train3diConfig<'a> {
     pub clans_tsv_path: Option<&'a Path>,
     pub cath_list_path: Option<&'a Path>,
     pub cath_boundaries_path: Option<&'a Path>,
-    pub exclude_scope40_path: Option<&'a Path>,
     pub cath_val_fraction_pct: u8,
-    pub scope40_p3d_path: Option<&'a Path>,
     pub min_plddt: u8,
     pub max_domain_pairs: usize,
     pub num_seeds: usize,
-    pub scope40_max_queries: usize,
     pub write_weights_rs: Option<&'a Path>,
     pub write_blosum_rs: Option<&'a Path>,
 }
@@ -220,8 +211,6 @@ pub struct Train3diReport {
     pub min_centroid_occupancy_pct: f64,
     pub max_centroid_occupancy_pct: f64,
     pub cath_validation: Option<CathValidationReport>,
-    pub legacy_scope40: Option<Scope40BenchmarkReport>,
-    pub trained_scope40: Option<Scope40BenchmarkReport>,
     pub substitution_matrix: [[i8; 21]; 21],
     pub wrote_weights_path: Option<String>,
     pub wrote_blosum_path: Option<String>,
@@ -280,42 +269,7 @@ pub(crate) struct TrainedSeedCandidate {
     pub(crate) loss: f64,
 }
 
-const fn build_legacy_3feat_grid_matrix() -> [[i8; 21]; 21] {
-    let mut mat = [[0i8; 21]; 21];
-    let mut a = 0usize;
-    while a < 20 {
-        let (ca, da, dsa) = (a / 10, (a % 10) / 2, a % 2);
-        let mut b = 0usize;
-        while b < 20 {
-            let (cb, db, dsb) = (b / 10, (b % 10) / 2, b % 2);
-            let dir_diff = da.abs_diff(db);
-            let same_dist = dsa == dsb;
-            mat[a][b] = if a == b {
-                6
-            } else if ca == cb {
-                match (dir_diff, same_dist) {
-                    (0, _) => 3,
-                    (1, true) => 2,
-                    (1, false) => 1,
-                    (2, true) => -1,
-                    (2, false) => -2,
-                    _ => -3,
-                }
-            } else {
-                match (dir_diff, same_dist) {
-                    (0, true) => -2,
-                    (0, false) | (1, _) => -3,
-                    _ => -5,
-                }
-            };
-            b += 1;
-        }
-        a += 1;
-    }
-    mat
-}
-
-/// Selects the winning VQ-VAE seed strictly without consulting `SCOPe40`:
+/// Selects the winning VQ-VAE seed strictly on held-out CATH validation / training metrics:
 /// 1. Disqualifies any seed violating finiteness or the Karlin-Altschul logarithmic-regime
 ///    precondition (`expected_bg_score < 0.0 && max_diag > 0`) **before** EVD calibration.
 /// 2. Evaluates surviving seeds on the held-out `S35`-deduplicated [`CathValidationPanel`] (when
@@ -418,17 +372,12 @@ fn prepare_cath_and_exclusion_sources(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     cfg: &Train3diConfig<'_>,
 ) -> anyhow::Result<PreparedTrainingSources> {
-    let scope40_filter = Scope40ExclusionFilter::build(p3d, cfg.exclude_scope40_path)?;
-    let mut zero_leakage = ZeroLeakageStats {
-        excluded_scope40_pdb_ids: scope40_filter.excluded_pdb4.len(),
-        excluded_scope40_uniprot_acs: scope40_filter.excluded_uniprot_acs.len(),
-        ..ZeroLeakageStats::default()
-    };
+    let zero_leakage = ZeroLeakageStats::default();
 
     let (train_cath, raw_val_domains) =
         if let (Some(list_p), Some(bounds_p)) = (cfg.cath_list_path, cfg.cath_boundaries_path) {
             let specs = parse_cath_domain_specs(list_p, bounds_p)?;
-            let joined = join_p3d_with_cath(p3d, &specs, &scope40_filter, &mut zero_leakage);
+            let joined = join_p3d_with_cath(p3d, &specs);
             split_cath_train_and_validation(joined, cfg.cath_val_fraction_pct)
         } else {
             (HashMap::new(), Vec::new())
@@ -436,7 +385,7 @@ fn prepare_cath_and_exclusion_sources(
 
     // INV-3DI-TRAIN-ZERO-LEAKAGE-1: register 100% of raw held-out CATH domains BEFORE
     // S35 deduplication, panel capping, and Pfam/Clan vault joining!
-    let mut exclusions = TrainingExclusionSet::from_scope40(scope40_filter);
+    let mut exclusions = TrainingExclusionSet::default();
     exclusions.add_raw_held_out_cath_domains(p3d, &raw_val_domains);
 
     let cath_val_panel = CathValidationPanel::build(p3d, &raw_val_domains);
@@ -452,36 +401,6 @@ fn prepare_cath_and_exclusion_sources(
         cath_pairs,
         cath_val_panel,
     })
-}
-
-fn evaluate_post_selection_scope40_diagnostics(
-    scope40_p3d_path: Option<&Path>,
-    winner: &TrainedSeedCandidate,
-    max_queries: usize,
-) -> anyhow::Result<(
-    Option<Scope40BenchmarkReport>,
-    Option<Scope40BenchmarkReport>,
-)> {
-    let Some(sp) = scope40_p3d_path else {
-        return Ok((None, None));
-    };
-    let sr = StructureVaultReader::open_path(sp)?;
-    let legacy_mat = build_legacy_3feat_grid_matrix();
-    let legacy = evaluate_scope40_model(
-        &sr,
-        "legacy_3feat_grid",
-        Scope40ModelSpec::Legacy3FeatGrid,
-        &legacy_mat,
-        max_queries,
-    )?;
-    let trained = evaluate_scope40_model(
-        &sr,
-        &format!("state3di_v2_seed_{}", winner.seed_idx),
-        Scope40ModelSpec::VqVae(&winner.codebook.weights),
-        &winner.codebook.substitution_matrix,
-        max_queries,
-    )?;
-    Ok((Some(legacy), Some(trained)))
 }
 
 struct OriginPairCounts {
@@ -527,7 +446,7 @@ fn write_trained_artifacts(
 }
 
 /// End-to-end execution of the zero-leakage `State3Di-v2` training, substitution matrix
-/// compilation, held-out `CATH` validation selection, and optional diagnostic `SCOPe40` report.
+/// compilation, and held-out `CATH` validation selection.
 pub fn run_train_3di_pipeline(cfg: &Train3diConfig<'_>) -> anyhow::Result<Train3diReport> {
     let p3d = StructureVaultReader::open_path(cfg.p3d_path)?;
     let mut prep = prepare_cath_and_exclusion_sources(&p3d, cfg)?;
@@ -586,11 +505,6 @@ pub fn run_train_3di_pipeline(cfg: &Train3diConfig<'_>) -> anyhow::Result<Train3
 
     let (winner, cath_validation) =
         select_winning_seed_candidate(&trained_candidates, prep.cath_val_panel.as_ref())?;
-    let (legacy_scope40, trained_scope40) = evaluate_post_selection_scope40_diagnostics(
-        cfg.scope40_p3d_path,
-        &winner,
-        cfg.scope40_max_queries,
-    )?;
     let (wrote_weights_path, wrote_blosum_path) = write_trained_artifacts(cfg, &winner.codebook)?;
     let (matrix_min_score, matrix_max_score, matrix_mean_diag) =
         summarize_matrix_bounds(&winner.codebook.substitution_matrix);
@@ -619,8 +533,6 @@ pub fn run_train_3di_pipeline(cfg: &Train3diConfig<'_>) -> anyhow::Result<Train3
         min_centroid_occupancy_pct: (winner.codebook.min_occupancy_pct * 100.0).round() / 100.0,
         max_centroid_occupancy_pct: (winner.codebook.max_occupancy_pct * 100.0).round() / 100.0,
         cath_validation,
-        legacy_scope40,
-        trained_scope40,
         substitution_matrix: winner.codebook.substitution_matrix,
         wrote_weights_path,
         wrote_blosum_path,
@@ -643,21 +555,6 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn test_scop_classification_parse_and_hierarchy() {
-        let s1 = ScopClassification::parse("a.1.1.1").expect("valid sccs");
-        let s2 = ScopClassification::parse("d1dlwa_ a.1.1.2 (A:)").expect("valid header sccs");
-        let s3 = ScopClassification::parse("a.1.2.1").expect("valid fold homolog");
-        let s4 = ScopClassification::parse("b.1.1.1").expect("different class");
-
-        assert!(!s1.same_family(s2));
-        assert!(s1.same_superfamily(s2));
-        assert!(s1.same_fold(s2));
-        assert!(!s1.same_superfamily(s3));
-        assert!(s1.same_fold(s3));
-        assert!(!s1.same_fold(s4));
-    }
-
-    #[test]
     fn test_split_accession_normalizers_exclusion_vs_positive_pfam_probe() {
         // Exclusion Normalizer aggressively collapses sp|/tr|, isoforms, and AFDB tiles
         assert_eq!(
@@ -677,7 +574,6 @@ mod tests {
             Some("P0A6F5".to_owned())
         );
         assert_eq!(normalize_uniprot_ac_for_exclusion("1OAI_A"), None);
-        assert_eq!(normalize_uniprot_ac_for_exclusion("d1dlwa_"), None);
         assert_eq!(normalize_uniprot_ac_for_exclusion("a.1.1.1"), None);
 
         // Positive Pfam Probe Normalizer strips sp|/tr| envelopes ONLY, keeping -<N> and -F<M> intact!
@@ -801,21 +697,14 @@ mod tests {
         let seq0 = seq_for(0, 60);
         let specs = [
             TestChainSpec {
-                acc: "d1dlwa_",
-                sec: Some("a.1.1.1"),
-                src: StructureSource::Scope40,
-                res_ang: Some(1.8),
-                seq: seq0.clone(),
-            },
-            TestChainSpec {
                 acc: "1DLW_A",
                 sec: Some("P99999"),
                 src: StructureSource::WwPdb,
                 res_ang: Some(1.5),
-                seq: seq_for(1, 80),
+                seq: seq0.clone(),
             },
             TestChainSpec {
-                acc: "sp|P99999|SCOP_HUMAN",
+                acc: "sp|P99999|VAL_HUMAN",
                 sec: None,
                 src: StructureSource::AfdbSwissProt,
                 res_ang: None,
@@ -858,67 +747,40 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_leakage_exclusion_closes_scope40_afdb_isoforms_tiles_and_pre_dedup_cath_val() {
+    fn test_zero_leakage_exclusion_closes_afdb_isoforms_tiles_and_pre_dedup_cath_val() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (p3d_path, seq0) = build_zero_leakage_fixture_p3d(dir.path());
         let reader = StructureVaultReader::open_path(&p3d_path).expect("open p3d");
-        // Omit --exclude-scope40: unconditional SID extraction from d1dlwa_ must still exclude 1DLW_A + P99999 isoforms/tiles!
-        let filter = Scope40ExclusionFilter::build(&reader, None).expect("filter");
-        assert!(filter.excluded_pdb4.contains(b"1dlw"));
-        assert!(filter.excluded_uniprot_acs.contains("P99999"));
-        assert!(
-            filter
-                .excluded_seq_hashes
-                .contains(&SeqHash64::compute(&seq0))
-        );
-
         let view = reader.index_view();
         let chains = view.chains();
         let soa = view.soa_3d();
         let meta = reader.metadata();
+        let mut val_cid: Option<P3dChainId> = None;
         let mut clean_cid: Option<P3dChainId> = None;
-        for (idx, chain) in chains.iter().enumerate() {
+        for idx in 0..chains.len() {
             let cid = P3dChainId::new(u32::try_from(idx).expect("u32")).expect("cid");
             let sid = SeqId::new(cid.get()).expect("sid");
             let acc = meta.get_accession(sid).expect("acc");
-            let sec = reader.secondary_accession(cid);
-            let res =
-                filter.check_chain(soa.source(idx).expect("src"), &acc, sec, chain.seq_hash());
-            if acc.contains("Q77777") {
-                assert_eq!(res, None, "clean chain {acc} must NOT be excluded");
+            if acc == "1DLW_A" {
+                val_cid = Some(cid);
+            } else if acc.contains("Q77777") {
                 clean_cid = Some(cid);
-            } else {
-                assert!(
-                    res.is_some(),
-                    "chain {idx} ({acc}) must be strictly excluded"
-                );
             }
         }
-        // Also explicitly verify SeqHash64 exclusion catches an unrelated AFDB accession with seq0
-        assert_eq!(
-            filter.check_chain(
-                StructureSource::AfdbSwissProt,
-                "sp|Q88888|DUP_HUMAN",
-                None,
-                Some(SeqHash64::compute(&seq0)),
-            ),
-            Some(ChainExclusionReason::ExcludedSeqHash)
-        );
-        let cid6 = clean_cid.expect("clean chain Q77777 present");
+        let cid_val = val_cid.expect("1DLW_A present");
+        let cid_clean = clean_cid.expect("clean chain Q77777 present");
 
-        // Now add chain 6 as a raw held-out CATH validation domain slice [10..60) and confirm
-        // TrainingExclusionSet excludes both chain 6, its UniProt Q77777, and its sliced SeqHash64!
-        let mut train_excl = TrainingExclusionSet::from_scope40(filter);
+        let mut train_excl = TrainingExclusionSet::default();
         train_excl.add_raw_held_out_cath_domains(
             &reader,
             &[JoinedCathDomain {
                 slice: JoinedDomainSlice {
-                    p3d_chain_id: cid6,
-                    dom_start0: 10,
+                    p3d_chain_id: cid_val,
+                    dom_start0: 5,
                     dom_len: 50,
-                    priority_key: view.chain_priority_key(cid6, Some(50)),
+                    priority_key: view.chain_priority_key(cid_val, Some(50)),
                 },
-                pdb4_lower: *b"9cln",
+                pdb4_lower: *b"1dlw",
                 h_key: CathSuperfamilyKey {
                     class: 1,
                     arch: 10,
@@ -926,15 +788,49 @@ mod tests {
                     homol: 10,
                 },
                 s35: CathS35ClusterId(1),
-                resolution_hundredths: 180,
+                resolution_hundredths: 150,
             }],
         );
-        assert!(train_excl.excluded_uniprot_acs.contains("Q77777"));
-        let res6 = reader.unpack_chain_residues(cid6).expect("res6");
-        assert!(train_excl.is_slice_hash_excluded(SeqHash64::compute(&res6[10..60])));
+        assert!(train_excl.excluded_pdb4.contains(b"1dlw"));
+        assert!(train_excl.excluded_uniprot_acs.contains("P99999"));
+        assert!(
+            train_excl
+                .excluded_seq_hashes
+                .contains(&SeqHash64::compute(&seq0))
+        );
+        let res_val = reader.unpack_chain_residues(cid_val).expect("res_val");
+        assert!(train_excl.is_slice_hash_excluded(SeqHash64::compute(&res_val[5..55])));
+
+        for (idx, chain) in chains.iter().enumerate() {
+            let cid = P3dChainId::new(u32::try_from(idx).expect("u32")).expect("cid");
+            let sid = SeqId::new(cid.get()).expect("sid");
+            let acc = meta.get_accession(sid).expect("acc");
+            let sec = reader.secondary_accession(cid);
+            let res = train_excl.check_chain(
+                cid,
+                soa.source(idx).expect("src"),
+                &acc,
+                sec,
+                chain.seq_hash(),
+            );
+            if cid == cid_clean {
+                assert_eq!(res, None, "clean chain {acc} must NOT be excluded");
+            } else {
+                assert!(
+                    res.is_some(),
+                    "chain {idx} ({acc}) must be strictly excluded"
+                );
+            }
+        }
         assert_eq!(
-            train_excl.check_chain(cid6, StructureSource::AfdbSwissProt, "Q77777-2", None, None),
-            Some(ChainExclusionReason::HeldOutCathValChain)
+            train_excl.check_chain(
+                cid_clean,
+                StructureSource::AfdbSwissProt,
+                "sp|Q88888|DUP_HUMAN",
+                None,
+                Some(SeqHash64::compute(&seq0)),
+            ),
+            Some(ChainExclusionReason::ExcludedSeqHash)
         );
     }
 

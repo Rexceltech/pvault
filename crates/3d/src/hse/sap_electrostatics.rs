@@ -96,7 +96,14 @@ pub(super) fn compute_sap_surface_only(
 ) -> SapSurfaceOutcome {
     let n = frames.len();
     let protected_interface_residues_count = input.quaternary_interface_mask.map_or(0u16, |m| {
-        u16::try_from(m.iter().take(n).filter(|&&b| b).count()).unwrap_or(u16::MAX)
+        u16::try_from(
+            m.iter()
+                .take(n)
+                .enumerate()
+                .filter(|&(i, &b)| b && input.includes_atom(i))
+                .count(),
+        )
+        .unwrap_or(u16::MAX)
     });
     let Some(seq) = input.residues.filter(|s| !s.is_empty() && n > 0) else {
         return SapSurfaceOutcome {
@@ -119,7 +126,8 @@ pub(super) fn compute_sap_surface_only(
     };
 
     for i in 0..len {
-        let is_topo_excluded = is_mask_set(input.topology_exclude_mask, i);
+        let is_included = input.includes_atom(i);
+        let is_topo_excluded = !is_included || is_mask_set(input.topology_exclude_mask, i);
         let is_interface = is_mask_set(input.quaternary_interface_mask, i);
         let is_metal_cys = has_metal_cys && cys_states[i] == Some(CysRedoxState::MetalCoordinated);
         let is_dipole_excluded = is_topo_excluded || is_mask_set(input.dipole_exclude_mask, i);

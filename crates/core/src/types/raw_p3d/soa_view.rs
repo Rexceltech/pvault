@@ -2,10 +2,12 @@
 
 use super::{
     CofactorCode, ExperimentalResolution, MAX_ASSEMBLY1_OPS_PER_ENTRY, P3D_NO_ASSEMBLY_ENTRY,
-    PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun,
-    RawAssemblyOp, RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
-    RawP3dColumnStats, RawPolymerGapSubArenaHeader, RawSoaStructure3dHeader, Structure3dColumnId,
-    aligned_p3d_u8_col_byte_len, decode_predicted_plddt_q, dequantize_experimental_bfactor_half,
+    PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_REF_SEG_MAGIC, PV3D_SOA_MAGIC,
+    PolymerGapRun, RawAssemblyOp, RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta,
+    RawCofactorSubArenaHeader, RawP3dColumnStats, RawPolymerGapSubArenaHeader, RawRefSeqSegment,
+    RawRefSeqSegmentSubArenaHeader, RawSoaStructure3dHeader, RefSegmentTarget, RefSeqSubArenaView,
+    Structure3dColumnId, aligned_p3d_u8_col_byte_len, decode_predicted_plddt_q,
+    dequantize_experimental_bfactor_half, effective_target_atom_len_for_segments,
     expected_assembly_sub_arena_layout, expected_legacy_soa_structure3d_byte_len,
     expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len,
 };
@@ -1107,6 +1109,7 @@ struct ParsedOptionalSubArenas<'a> {
     cofactors: CofactorSubArenaView<'a>,
     polymer_gaps: PolymerGapSubArenaView<'a>,
     assembly: AssemblySubArenaView<'a>,
+    ref_segments: RefSeqSubArenaView<'a>,
     tail_offset: usize,
 }
 
@@ -1122,6 +1125,7 @@ pub struct SoaStructure3dView<'a> {
     pub(super) cofactors: CofactorSubArenaView<'a>,
     polymer_gaps: PolymerGapSubArenaView<'a>,
     assembly: AssemblySubArenaView<'a>,
+    ref_segments: RefSeqSubArenaView<'a>,
     column_stats: Option<&'a crate::column_stats::P3dColumnStats>,
 }
 
@@ -1140,6 +1144,7 @@ impl<'a> SoaStructure3dView<'a> {
             cofactors: CofactorSubArenaView::empty(),
             polymer_gaps: PolymerGapSubArenaView::empty(),
             assembly: AssemblySubArenaView::empty(),
+            ref_segments: RefSeqSubArenaView::empty(),
             column_stats: None,
         }
     }
@@ -1257,8 +1262,46 @@ impl<'a> SoaStructure3dView<'a> {
             cofactors: sub_arenas.cofactors,
             polymer_gaps: sub_arenas.polymer_gaps,
             assembly: sub_arenas.assembly,
+            ref_segments: sub_arenas.ref_segments,
             column_stats,
         })
+    }
+
+    fn parse_ref_seq_sub_arena(
+        section_bytes: &'a [u8],
+        after_asm: usize,
+        expected_num_chains: usize,
+        full_sub_arena_validation: bool,
+    ) -> Option<(RefSeqSubArenaView<'a>, usize)> {
+        let Some(magic_probe) = section_bytes.get(after_asm..after_asm.checked_add(8)?) else {
+            return Some((RefSeqSubArenaView::empty(), after_asm));
+        };
+        if magic_probe != PV3D_REF_SEG_MAGIC {
+            // Fail closed on unknown `PV3DREF*` versions before falling through to `RawP3dColumnStats`.
+            if magic_probe.starts_with(b"PV3DREF") {
+                return None;
+            }
+            return Some((RefSeqSubArenaView::empty(), after_asm));
+        }
+        if !after_asm.is_multiple_of(64) {
+            return None;
+        }
+        let hdr_size = core::mem::size_of::<RawRefSeqSegmentSubArenaHeader>();
+        let hdr_end = after_asm.checked_add(hdr_size)?;
+        let ref_hdr: &RawRefSeqSegmentSubArenaHeader =
+            bytemuck::try_from_bytes(section_bytes.get(after_asm..hdr_end)?).ok()?;
+        let ref_len = usize::try_from(ref_hdr.padded_byte_len).ok()?;
+        if ref_len < hdr_size || !ref_len.is_multiple_of(64) {
+            return None;
+        }
+        let ref_end = after_asm.checked_add(ref_len)?;
+        let sub_slice = section_bytes.get(after_asm..ref_end)?;
+        let view = if full_sub_arena_validation {
+            RefSeqSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+        } else {
+            RefSeqSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+        };
+        Some((view, ref_end))
     }
 
     fn parse_assembly_sub_arena(
@@ -1358,9 +1401,16 @@ impl<'a> SoaStructure3dView<'a> {
             (PolymerGapSubArenaView::default(), after_cofactor)
         };
 
-        let (assembly, tail_offset) = Self::parse_assembly_sub_arena(
+        let (assembly, after_asm) = Self::parse_assembly_sub_arena(
             section_bytes,
             after_gap,
+            expected_num_chains,
+            full_sub_arena_validation,
+        )?;
+
+        let (ref_segments, tail_offset) = Self::parse_ref_seq_sub_arena(
+            section_bytes,
+            after_asm,
             expected_num_chains,
             full_sub_arena_validation,
         )?;
@@ -1369,8 +1419,62 @@ impl<'a> SoaStructure3dView<'a> {
             cofactors,
             polymer_gaps,
             assembly,
+            ref_segments,
             tail_offset,
         })
+    }
+
+    /// Returns `true` when Section 4 contains a `PV3DREF1` Segment-Aware Reference Sequence Sub-Arena.
+    #[inline]
+    #[must_use]
+    pub const fn has_ref_seq_sub_arena(&self) -> bool {
+        self.ref_segments.present
+    }
+
+    /// Returns the zero-copy [`RefSeqSubArenaView`] for Section 4 (`PV3DREF1`).
+    #[inline]
+    #[must_use]
+    pub const fn ref_seq_sub_arena(&self) -> RefSeqSubArenaView<'a> {
+        self.ref_segments
+    }
+
+    /// Looks up the zero-copy [`RawRefSeqSegment`] slice for `chain_idx` in $O(\log K)$ time
+    /// (`&[]` for non-chimeric chains).
+    #[inline]
+    #[must_use]
+    pub fn chain_ref_segments(&self, chain_idx: usize) -> &'a [RawRefSeqSegment] {
+        self.ref_segments.chain_ref_segments(chain_idx)
+    }
+
+    /// Returns a zero-allocation iterator of sorted `P3dChainId` (`u32`) ordinals referencing `acc`
+    /// inside `PV3DREF1` (`O(log M)`).
+    #[inline]
+    pub fn chain_ids_for_ref_accession(&self, acc: &str) -> impl Iterator<Item = u32> + 'a {
+        self.ref_segments.chain_ids_for_ref_accession(acc)
+    }
+
+    /// Returns `true` iff `acc` appears in `PV3DREF1`'s sorted reverse accession index (`O(log M)`).
+    #[inline]
+    #[must_use]
+    pub fn contains_ref_accession(&self, acc: &str) -> bool {
+        self.ref_segments.contains_ref_accession(acc)
+    }
+
+    /// Returns the target-accession modeled atom count for `chain_idx` (`raw_span_len` on linear
+    /// chains, or summed `PV3DREF1` segment lengths matching `target` on chimeric chains).
+    #[inline]
+    #[must_use]
+    pub fn effective_target_atom_len(
+        &self,
+        chain_idx: usize,
+        raw_span_len: u16,
+        target: RefSegmentTarget<'_>,
+    ) -> u16 {
+        effective_target_atom_len_for_segments(
+            self.chain_ref_segments(chain_idx),
+            raw_span_len,
+            target,
+        )
     }
 
     /// Returns the zero-copy persisted [`crate::column_stats::P3dColumnStats`] if present in

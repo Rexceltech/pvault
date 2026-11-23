@@ -347,12 +347,9 @@ fn print_train_3di_report(
     peak_rss: f64,
 ) {
     println!(
-        "State3Di-v2 Training Complete in {:.2?} (Peak RSS: {:.1} MiB)\n  Zero-Leakage Exclusions:   scope40_pdb4={}, scope40_uniprot={}, by_src={}, by_pdb={}, by_uniprot={}, by_seqhash={}, cath_val_chains={}, slices_by_hash={}\n  Joined CATH Train:         {} superfamilies ({} domains); Pfam: {} families (Clans: {}, Domains: {})\n  Domain Pairs Sampled:      {} (CATH={}, Clans={}, Within={}; Refined 3D: {})\n  Homologous Residue Pairs:  {}\n  Winning Seed Index:        {} (VQ-VAE Loss: {:.4}, MI: {:.4} bits, E[S]: {:.4}, Range: {}..={}, MeanDiag: {:.2})\n  Centroid Occupancy Range:  {:.2}% .. {:.2}%",
+        "State3Di-v2 Training Complete in {:.2?} (Peak RSS: {:.1} MiB)\n  Zero-Leakage Exclusions:   by_pdb={}, by_uniprot={}, by_seqhash={}, cath_val_chains={}, slices_by_hash={}\n  Joined CATH Train:         {} superfamilies ({} domains); Pfam: {} families (Clans: {}, Domains: {})\n  Domain Pairs Sampled:      {} (CATH={}, Clans={}, Within={}; Refined 3D: {})\n  Homologous Residue Pairs:  {}\n  Winning Seed Index:        {} (VQ-VAE Loss: {:.4}, MI: {:.4} bits, E[S]: {:.4}, Range: {}..={}, MeanDiag: {:.2})\n  Centroid Occupancy Range:  {:.2}% .. {:.2}%",
         elapsed,
         peak_rss,
-        report.zero_leakage.excluded_scope40_pdb_ids,
-        report.zero_leakage.excluded_scope40_uniprot_acs,
-        report.zero_leakage.excluded_p3d_chains_by_source,
         report.zero_leakage.excluded_p3d_chains_by_pdb,
         report.zero_leakage.excluded_p3d_chains_by_uniprot,
         report.zero_leakage.excluded_p3d_chains_by_seq_hash,
@@ -392,26 +389,6 @@ fn print_train_3di_report(
             cv.k_pure_3di,
         );
     }
-    if let Some(ref leg) = report.legacy_scope40 {
-        println!(
-            "  SCOPe40 Legacy Grid:       Family={:.4}, Superfamily={:.4}, Fold={:.4}, Composite={:.4} (Queries={})",
-            leg.family_auc_1st_fp,
-            leg.superfamily_auc_1st_fp,
-            leg.fold_auc_1st_fp,
-            leg.weighted_composite_auc,
-            leg.evaluated_queries,
-        );
-    }
-    if let Some(ref tr) = report.trained_scope40 {
-        println!(
-            "  SCOPe40 State3Di-v2:       Family={:.4}, Superfamily={:.4}, Fold={:.4}, Composite={:.4} (Queries={})",
-            tr.family_auc_1st_fp,
-            tr.superfamily_auc_1st_fp,
-            tr.fold_auc_1st_fp,
-            tr.weighted_composite_auc,
-            tr.evaluated_queries,
-        );
-    }
     if let Some(ref wp) = report.wrote_weights_path {
         println!("  Wrote VQ-VAE Weights:      {wp}");
     }
@@ -436,13 +413,10 @@ pub(crate) fn cmd_train_3di(args: &Train3diArgs) -> anyhow::Result<()> {
         clans_tsv_path: args.clans_tsv.as_deref(),
         cath_list_path: args.cath_list.as_deref(),
         cath_boundaries_path: args.cath_boundaries.as_deref(),
-        exclude_scope40_path: args.exclude_scope40.as_deref(),
         cath_val_fraction_pct: args.cath_val_pct,
-        scope40_p3d_path: args.scope40_p3d.as_deref(),
         min_plddt: args.min_plddt,
         max_domain_pairs: args.max_domain_pairs,
         num_seeds: args.seeds,
-        scope40_max_queries: args.scope40_queries,
         write_weights_rs: args.write_weights.as_deref(),
         write_blosum_rs: args.write_blosum.as_deref(),
     };

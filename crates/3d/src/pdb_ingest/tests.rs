@@ -2310,3 +2310,200 @@ ATOM C GLY A 7 5.490 2.710 0.0
         "_struct_ref_seq before _struct_ref must match description bit-for-bit"
     );
 }
+
+fn build_sec_test_mmcif(
+    seq: &[Residue],
+    atoms: &[crate::nerf::BackboneResidueAtoms],
+    se_pos: [f32; 3],
+) -> String {
+    let mut cif = String::from(
+        "data_9SEC\n_entry.id 9SEC\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_entity_id\n_atom_site.label_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.B_iso_or_equiv\n_atom_site.auth_asym_id\n_atom_site.pdbx_PDB_model_num\n",
+    );
+    let mut atom_id = 1u32;
+    for (i, (&res, bb)) in seq.iter().zip(atoms.iter()).enumerate() {
+        let comp = match res {
+            Residue::G => "GLY",
+            Residue::U => "SEC",
+            _ => "ALA",
+        };
+        let group = if res == Residue::U { "HETATM" } else { "ATOM" };
+        let seq_id = i + 1;
+        for (sym, name, p) in [
+            ("N", "N", bb.n),
+            ("C", "CA", bb.ca),
+            ("C", "C", bb.c),
+            ("O", "O", bb.o),
+        ] {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                cif,
+                "{group} {atom_id} {sym} {name} . {comp} A 1 {seq_id} ? {:.4} {:.4} {:.4} 18.0 A 1",
+                p[0], p[1], p[2]
+            );
+            atom_id += 1;
+        }
+        if res != Residue::G {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                cif,
+                "{group} {atom_id} C CB . {comp} A 1 {seq_id} ? {:.4} {:.4} {:.4} 18.0 A 1",
+                bb.cb[0], bb.cb[1], bb.cb[2]
+            );
+            atom_id += 1;
+        }
+        if res == Residue::U {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                cif,
+                "HETATM {atom_id} SE SE . SEC A 1 {seq_id} ? {:.4} {:.4} {:.4} 18.0 A 1",
+                se_pos[0], se_pos[1], se_pos[2]
+            );
+            atom_id += 1;
+        }
+    }
+    cif
+}
+
+#[test]
+fn selenocysteine_sec_chimask_1_ingest_nerf_and_sidechain_roundtrip() {
+    use crate::nerf::{AnchoredTorsionFrame, ChiMask, dihedral_angle, synthesize_ideal_backbone};
+    use crate::sidechain::reconstruct_residue_heavy_atoms;
+
+    // 1. Verify ChiMask::for_residue(Residue::U) == 1 (chi1 CB-SE only, zero wasted chi2 byte)
+    assert_eq!(ChiMask::for_residue(Residue::U).count(), 1);
+    assert_eq!(ChiMask::for_residue(Residue::U).0, 0b0001);
+
+    // 2. Synthesize a 5-residue peptide with SEC (Residue::U) at index 2 and exact chi1 = -65.0 deg
+    let seq = [Residue::A, Residue::G, Residue::U, Residue::A, Residue::G];
+    let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); seq.len()];
+    let atoms = synthesize_ideal_backbone(&seq, &angles);
+    let target_chi1_rad = -65.0f32.to_radians();
+    let sec_ref =
+        reconstruct_residue_heavy_atoms(Residue::U, 2, &atoms[2], Some(&[target_chi1_rad]));
+    let se_atom = sec_ref
+        .atoms
+        .iter()
+        .find(|a| a.cif_name == "SE")
+        .expect("SEC heavy reconstruction must emit SE atom");
+    let true_chi1_rad = dihedral_angle(atoms[2].n, atoms[2].ca, atoms[2].cb, se_atom.pos);
+    let cif = build_sec_test_mmcif(&seq, &atoms, se_atom.pos);
+
+    let parsed = parse_mmcif_bytes(cif.as_bytes(), Some("9sec.cif")).expect("parse 9SEC");
+    assert_eq!(parsed.len(), 1);
+    let model = &parsed[0].models[0];
+    assert_eq!(model.residues, seq);
+    let sidechains = &model.chi_radians_per_res;
+    assert!(sidechains[2][0].is_finite(), "SEC chi1 must be finite");
+    assert!(
+        (sidechains[2][1] - core::f32::consts::FRAC_PI_3).abs() < 1e-6,
+        "SEC unused chi2 slot remains default sentinel (not extracted)"
+    );
+
+    let frame =
+        AnchoredTorsionFrame::from_cartesian(&model.residues, &model.atoms, Some(sidechains))
+            .expect("encode SEC frame");
+    // Only SEC has chis in [A, G, U, A, G] -> chi_slab MUST be exactly 1 byte!
+    assert_eq!(
+        frame.chi_slab.len(),
+        1,
+        "SEC must persist strictly 1 chi byte in .p3d v5 (zero wasted chi2 byte)"
+    );
+
+    let chis_q = frame.chi_angles(2);
+    assert_eq!(chis_q.len(), 1);
+    let mut err_deg = (chis_q[0].to_radians() - true_chi1_rad).to_degrees().abs();
+    if err_deg > 180.0 {
+        err_deg = 360.0 - err_deg;
+    }
+    assert!(
+        err_deg < 1.5,
+        "SEC quantized chi1 round-trip error {err_deg:.3} deg must be within 8-bit quantization tolerance"
+    );
+
+    // Exact unquantized sidechain reconstruction round-trip must be < 0.05 deg
+    let exact_rec =
+        reconstruct_residue_heavy_atoms(Residue::U, 2, &model.atoms[2], Some(&[sidechains[2][0]]));
+    let rec_se = exact_rec
+        .atoms
+        .iter()
+        .find(|a| a.cif_name == "SE")
+        .expect("reconstructed SE");
+    let rec_chi1 = dihedral_angle(
+        model.atoms[2].n,
+        model.atoms[2].ca,
+        model.atoms[2].cb,
+        rec_se.pos,
+    );
+    let mut exact_err_deg = (rec_chi1 - true_chi1_rad).to_degrees().abs();
+    if exact_err_deg > 180.0 {
+        exact_err_deg = 360.0 - exact_err_deg;
+    }
+    assert!(
+        exact_err_deg < 0.05,
+        "SEC unquantized NeRF sidechain round-trip error {exact_err_deg:.4} deg must be < 0.05 deg"
+    );
+}
+
+#[test]
+fn legacy_pdb_dbref_chimeric_multi_segment_projection() {
+    use crate::nerf::synthesize_ideal_backbone;
+    use pvault_core::types::REF_SEG_FLAG_PRIMARY_ACC;
+
+    let seq = [Residue::A; 9];
+    let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); seq.len()];
+    let atoms = synthesize_ideal_backbone(&seq, &angles);
+    let auth_resseqs = [29i32, 30, 31, 1002, 1003, 1004, 263, 264, 265];
+
+    let mut pdb = String::from(
+        "HEADER    CHIMERIC RECEPTOR                       01-JAN-26   9CHM\n\
+DBREF  9CHM A   29    31  UNP    P07550   ADRB2_HUMAN     29     31\n\
+DBREF  9CHM A 1002  1004  UNP    P00720   LYS_BPT4         2      4\n\
+DBREF  9CHM A  263   265  UNP    P07550   ADRB2_HUMAN    263    265\n",
+    );
+    let mut serial = 1u32;
+    for (bb, &resseq) in atoms.iter().zip(auth_resseqs.iter()) {
+        for (name, elem, p) in [
+            (" N  ", "N", bb.n),
+            (" CA ", "C", bb.ca),
+            (" C  ", "C", bb.c),
+            (" O  ", "O", bb.o),
+        ] {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                pdb,
+                "ATOM  {serial:5} {name} ALA A{resseq:4}    {:8.3}{:8.3}{:8.3}  1.00 20.00          {elem:>2}",
+                p[0], p[1], p[2]
+            );
+            serial += 1;
+        }
+    }
+    pdb.push_str("END\n");
+
+    let chains = parse_pdb_bytes(pdb.as_bytes(), Some("9chm.pdb")).expect("parse 9CHM");
+    assert_eq!(chains.len(), 1);
+    let ch = &chains[0];
+    assert_eq!(ch.secondary_entry_code.as_deref(), Some("P07550"));
+    let segs = &ch.ref_segments;
+    assert_eq!(
+        segs.len(),
+        3,
+        "expected 3 bijective chimeric DBREF segments"
+    );
+    assert_eq!(segs[0].ref_accession_str(), "P07550");
+    assert_eq!((segs[0].chain_atom_start, segs[0].chain_atom_end), (0, 3));
+    assert_eq!((segs[0].ref_start_1based, segs[0].ref_end_1based), (29, 31));
+    assert_ne!(segs[0].flags & REF_SEG_FLAG_PRIMARY_ACC, 0);
+
+    assert_eq!(segs[1].ref_accession_str(), "P00720");
+    assert_eq!((segs[1].chain_atom_start, segs[1].chain_atom_end), (3, 6));
+    assert_eq!((segs[1].ref_start_1based, segs[1].ref_end_1based), (2, 4));
+    assert_eq!(segs[1].flags & REF_SEG_FLAG_PRIMARY_ACC, 0);
+
+    assert_eq!(segs[2].ref_accession_str(), "P07550");
+    assert_eq!((segs[2].chain_atom_start, segs[2].chain_atom_end), (6, 9));
+    assert_eq!(
+        (segs[2].ref_start_1based, segs[2].ref_end_1based),
+        (263, 265)
+    );
+    assert_ne!(segs[2].flags & REF_SEG_FLAG_PRIMARY_ACC, 0);
+}
