@@ -434,6 +434,7 @@ struct HoloValidationFilter<'a> {
 /// 3D spatial contact clustering ($d_{C_\beta} \le 10.5\text{ \AA}$), Pearson HSAB & Harding
 /// coordination-sphere geometry, template `SG-SG` disulfide exclusion, and the query-side
 /// pseudoenzyme conservation guard (`INV-5`, `INV-D2-PDB-HOLO-COORDINATION-4`).
+#[cfg(test)]
 pub(crate) fn validate_holo_chain_cofactors(
     holo_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
