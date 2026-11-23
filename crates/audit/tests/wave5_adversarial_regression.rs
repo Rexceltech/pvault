@@ -351,10 +351,18 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
             .as_ref()
             .and_then(|s| s.template_accession.clone());
         if let Some(cid) = base_cid {
-            assert_eq!(ch.cluster_id, cid, "{name}: cluster_id parity");
+            assert_eq!(ch.cluster_id, Some(cid), "{name}: cluster_id parity");
             assert_eq!(tpl, base_tpl, "{name}: template_accession parity");
         } else {
-            base_cid = Some(ch.cluster_id);
+            let cid = ch
+                .cluster_id
+                .expect("WT baseline must resolve synthetic GFP_FAM cluster");
+            assert_eq!(
+                tpl.as_deref(),
+                Some("1GFL_A"),
+                "WT baseline must resolve synthetic 1GFL_A template"
+            );
+            base_cid = Some(cid);
             base_tpl = tpl;
         }
         assert!(
