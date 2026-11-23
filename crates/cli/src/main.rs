@@ -742,9 +742,6 @@ pub(crate) struct SearchScoringArgs {
     /// Disable local sliding-window (`W=20`) amino acid compositional bias correction
     #[arg(long)]
     pub(crate) no_comp_bias: bool,
-    /// Use entropy-weighted structural core scoring from 2-bit `EntropyBin` profiles
-    #[arg(long)]
-    pub(crate) entropy_weighted: bool,
     /// Enable two-pass profile-guided (PSSM) remote homolog expansion
     #[arg(long)]
     pub(crate) two_pass: bool,

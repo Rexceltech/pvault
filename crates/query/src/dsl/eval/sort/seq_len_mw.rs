@@ -2,8 +2,9 @@
 //! `LengthBucket`-stratum top-$K$ kernels (`INV-DSL-OVERFLOW-EXACT-2`).
 
 use pvault_core::biophysics::{
-    BiophysOverflowView, MAX_RESIDUE_MASS_DA, MIN_RESIDUE_MASS_DA, MW_OVERFLOW_THRESHOLD_DA,
-    SoaBiophysView, TERMINAL_WATER_MASS_DA, member_mw_deca_da, mw_seq_len_may_overflow,
+    BiophysOverflowView, MAX_RESIDUE_MASS_DA, MIN_RESIDUE_MASS_DA, MW_OVERFLOW_MIN_EXACT_DA,
+    MW_OVERFLOW_THRESHOLD_DA, SoaBiophysView, TERMINAL_WATER_MASS_DA, member_mw_deca_da,
+    mw_seq_len_may_overflow,
 };
 use pvault_core::simd::{eval_u16_range_mask16_exact, eval_u16_range_mask64_exact};
 use pvault_core::sort::TopKU64Selector;
@@ -20,8 +21,8 @@ use super::{
 };
 
 /// Minimum possible Dalton molecular weight of any sequence with `mw_seq_len_may_overflow(seq_len)`
-/// (`seq_len >= 3_491`, pure Glycine `>= 57 Da/aa` => `3_491 * 57 = 198_987 Da`).
-const MW_MIN_OVERFLOW_SEQ_LEN_DA: u32 = 198_987;
+/// (`seq_len >= 2_762`, pure Glycine `>= 57 Da/aa` => `157_434 Da`, `INV-PYL-MW-SOUNDNESS-7`).
+const MW_MIN_OVERFLOW_SEQ_LEN_DA: u32 = MW_OVERFLOW_MIN_EXACT_DA;
 
 /// Strict upper bound in Daltons for any sequence absent from `PVOVF1::MwDa` on a `PVOVF1` vault
 /// (`INV-MW-EXACT-SOUND-BOUNDS-2`): `quantize_mw_da(mw_raw) <= 655_349` implies `mw_raw <= 655_349.4375`
@@ -106,7 +107,7 @@ pub(crate) fn exact_mw_sound_interval(
     {
         #[expect(
             clippy::cast_precision_loss,
-            reason = "exact_mw_da <= 12.2M < 2^24 is exactly representable in f32"
+            reason = "exact_mw_da <= MAX_SEQ_MW_DA (16.0M) < 2^24 is exactly representable in f32"
         )]
         let val_f = stored_da as f32;
         let margin = pvovf1_mw_exact_margin_da(stored_da);
@@ -115,7 +116,12 @@ pub(crate) fn exact_mw_sound_interval(
     let (mean_lo, mean_hi) = match provenance {
         MwMassProvenance::PerSequenceMassQ(q) => {
             let lo = (57.0_f64 + (f64::from(q) - 0.501).max(0.0) / 1.95).max(57.0);
-            let hi = (57.0_f64 + (f64::from(q) + 0.501) / 1.95).min(186.22);
+            let max_res = f64::from(MAX_RESIDUE_MASS_DA);
+            let hi = if q == u8::MAX {
+                max_res
+            } else {
+                (57.0_f64 + (f64::from(q) + 0.501) / 1.95).min(max_res)
+            };
             (lo, hi.max(lo))
         }
         MwMassProvenance::PhysicalRangeOnly => (
@@ -128,12 +134,12 @@ pub(crate) fn exact_mw_sound_interval(
     let water = f64::from(TERMINAL_WATER_MASS_DA);
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "finite positive Dalton mass <= 12.5M safely narrows from f64 to f32"
+        reason = "finite positive Dalton mass <= MAX_SEQ_MW_DA (16.0M) safely narrows from f64 to f32"
     )]
     let mw_lo = (water + len_f64 * mean_lo - slack).max(0.0) as f32;
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "finite positive Dalton mass <= 12.5M safely narrows from f64 to f32"
+        reason = "finite positive Dalton mass <= MAX_SEQ_MW_DA (16.0M) safely narrows from f64 to f32"
     )]
     let mut mw_hi = (water + len_f64 * mean_hi + slack).max(f64::from(mw_lo)) as f32;
     if ovf_opt.is_some() && mw_lo <= PVOVF1_NON_OVERFLOW_MAX_MW_DA {

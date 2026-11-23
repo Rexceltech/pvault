@@ -69,10 +69,7 @@ fn build_homolog_search_params(params: &SearchHomologsParams) -> QueryHomologSea
         Some("none" | "off" | "disabled") => CompositionBiasMode::Disabled,
         _ => CompositionBiasMode::LocalSlidingWindow20,
     };
-    let scoring_mode = match params.scoring_mode.as_deref() {
-        Some("entropy_weighted" | "catalytic_core") => ScoringMode::EntropyWeightedCore,
-        _ => ScoringMode::StandardBlosum62,
-    };
+    let scoring_mode = ScoringMode::StandardBlosum62;
     let pass_mode = HomologSearchPassMode::from_wire_param(
         params.two_pass,
         None,

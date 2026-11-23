@@ -5,15 +5,11 @@ use super::{
     AlignerScratch, CentroidAlignment, NEG_INF, ScoreOnlyRowState, TRACE_EXTEND_F,
     TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
     align_query_to_centroid_with_options, empty_centroid_alignment, init_score_only_first_row,
-    init_score_only_first_row_i16, init_trace_first_row, step_pass1_row_score_only_entropy,
-    step_pass1_row_score_only_uniform, step_trace_row_entropy_weighted,
+    init_score_only_first_row_i16, init_trace_first_row, step_pass1_row_score_only_uniform,
     step_trace_row_uniform_gaps, traceback_affine_dp,
 };
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
-use crate::search::stats::{
-    CompositionBiasMode, ScoringMode, compute_local_composition_bias,
-    rescale_score_to_blosum62_half_bits,
-};
+use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
 use crate::simd::{
     MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedPssmProfileI16,
     score_striped_pssm_i16_simd, score_uniform_i16_matrix_simd,
@@ -178,32 +174,48 @@ impl ProjectedSeedMsa {
     }
 
     /// Computes normalized Henikoff & Henikoff (1994) position-based sequence weights scaled by
-    /// `1 + 0.25 * ilog2(member_count)` (`INV-PSSM-HENIKOFF-1`).
+    /// `1 + 0.25 * ilog2(member_count)` (`INV-PSSM-HENIKOFF-1`) alongside per-seed mean canonical
+    /// column diversity $\bar{R}_s$ (Altschul et al. 1997 / Schäffer et al. 2001) in $O(L \cdot S)$
+    /// (`INV-PSSM-NEFF-LINEAR-2`).
     ///
-    /// Index `0` is the query sequence; indices `1..=seeds.len()` correspond to `seeds`.
+    /// Index `0` of `weights` is the query sequence; indices `1..=seeds.len()` correspond to `seeds`.
+    /// `seed_mean_diversity` has length `seeds.len()`.
     #[expect(
         clippy::cast_precision_loss,
         reason = "Sequence and column counts are <= 4096 and fit exactly in f32 mantissa"
     )]
-    fn compute_sequence_weights(
+    fn compute_sequence_weights_and_diversity(
         &self,
         query: &[Residue],
         seeds: &[PssmSeedCentroid<'_>],
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, Vec<f32>) {
         let q_len = query.len();
         let n_seqs = seeds.len() + 1;
         let mut henikoff_accum = vec![0.0f32; n_seqs];
         let mut aligned_cols = vec![0u32; n_seqs];
+        let mut col_canon_diversity = vec![0u8; q_len];
 
         for (qi, &q_res) in query.iter().enumerate() {
             let mut c_col = [0u16; Residue::COUNT];
             let q_aa = q_res.as_usize();
             c_col[q_aa] = 1;
+            let mut canon_mask = if q_aa < 20 { 1u32 << q_aa } else { 0u32 };
             for s_idx in 0..seeds.len() {
                 let aa = self.aligned_aa[s_idx * q_len + qi];
-                if (aa as usize) < Residue::COUNT {
-                    c_col[aa as usize] = c_col[aa as usize].saturating_add(1);
+                let aa_u = aa as usize;
+                if aa_u < Residue::COUNT {
+                    c_col[aa_u] = c_col[aa_u].saturating_add(1);
+                    if aa_u < 20 {
+                        canon_mask |= 1u32 << aa_u;
+                    }
                 }
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "canon_mask has at most 20 bits set, so count_ones() <= 20 fits in u8"
+            )]
+            {
+                col_canon_diversity[qi] = canon_mask.count_ones() as u8;
             }
             let r_col: u16 = c_col.iter().map(|&c| u16::from(c > 0)).sum();
             if r_col == 0 {
@@ -252,7 +264,25 @@ impl ProjectedSeedMsa {
                 *w_slot *= scale;
             }
         }
-        weights
+
+        // Per-seed mean canonical column diversity across each seed's aligned canonical columns.
+        let mut seed_mean_diversity = vec![1.0f32; seeds.len()];
+        for (s_idx, mean_slot) in seed_mean_diversity.iter_mut().enumerate() {
+            let row = &self.aligned_aa[s_idx * q_len..(s_idx + 1) * q_len];
+            let mut sum_r = 0u32;
+            let mut cnt_r = 0u32;
+            for (&aa, &r_col) in row.iter().zip(&col_canon_diversity) {
+                if aa < 20 && r_col > 0 {
+                    sum_r += u32::from(r_col);
+                    cnt_r += 1;
+                }
+            }
+            if cnt_r > 0 {
+                *mean_slot = (sum_r as f32) / (cnt_r as f32);
+            }
+        }
+
+        (weights, seed_mean_diversity)
     }
 
     #[expect(
@@ -478,26 +508,19 @@ impl QueryPssmProfile {
     }
 
     /// Rescales a PSSM alignment score back to standard BLOSUM62 half-bit units using the
-    /// profile's ungapped Karlin-Altschul $\lambda_{\text{PSSM}} / \lambda_{\text{B62}}$ ratio
-    /// and any active [`ScoringMode::EntropyWeightedCore`] column weights (`1D-12`).
+    /// profile's ungapped Karlin-Altschul $\lambda_{\text{PSSM}} / \lambda_{\text{B62}}$ ratio (`1D-12`).
     #[inline]
     #[must_use]
-    pub fn rescale_score_to_half_bits(
-        &self,
-        raw_score: i32,
-        scoring_mode: ScoringMode,
-        centroid_entropy_bins: Option<&[EntropyBin]>,
-    ) -> i32 {
+    pub fn rescale_score_to_half_bits(&self, raw_score: i32) -> i32 {
         if raw_score <= 0 {
             return 0;
         }
-        let pssm_scaled = if self.score_scale_q10 == 1024 {
+        if self.score_scale_q10 == 1024 {
             raw_score
         } else {
             let num = i64::from(raw_score) * i64::from(self.score_scale_q10) + 512;
             i32::try_from((num >> 10).max(1)).unwrap_or(raw_score)
-        };
-        rescale_score_to_blosum62_half_bits(pssm_scaled, scoring_mode, centroid_entropy_bins)
+        }
     }
 
     /// Returns the number of query columns in the profile.
@@ -669,7 +692,7 @@ impl QueryPssmProfile {
         if total_weight <= 0.0 || eff_obs <= 0.0 {
             return BLOSUM62_SCORES[q_res.as_usize()];
         }
-        let alpha = (eff_obs - 1.0).max(1.0);
+        let alpha = (eff_obs - 1.0).max(0.0);
         let inv_alpha_beta = 1.0 / (alpha + BETA_PSEUDOCOUNT);
 
         let mut f_obs = [0.0f32; 20];
@@ -745,7 +768,8 @@ impl QueryPssmProfile {
         }
 
         let msa = ProjectedSeedMsa::from_seeds(q_len, seeds);
-        let seq_weights = msa.compute_sequence_weights(query, seeds);
+        let (seq_weights, seed_mean_diversity) =
+            msa.compute_sequence_weights_and_diversity(query, seeds);
         let col_gaps = msa.derive_col_gap_penalties(q_len, seeds.len());
 
         let mut rows = Vec::with_capacity(q_len);
@@ -756,13 +780,25 @@ impl QueryPssmProfile {
             }
             let mut col_weights = [0.0f32; Residue::COUNT];
             col_weights[q_res.as_usize()] += seq_weights[0];
+            let mut div_weight_sum = 0.0f32;
+            let mut div_weighted_r = 0.0f32;
             for s_idx in 0..seeds.len() {
                 let aa = msa.aligned_aa[s_idx * q_len + qi];
                 if (aa as usize) < Residue::COUNT {
-                    col_weights[aa as usize] += seq_weights[s_idx + 1];
+                    let w = seq_weights[s_idx + 1];
+                    col_weights[aa as usize] += w;
+                    div_weighted_r += w * seed_mean_diversity[s_idx];
+                    div_weight_sum += w;
                 }
             }
-            let eff_obs = 2.0 + f32::from(msa.match_sub_count[qi]) * 1.5;
+            // Altschul et al. (1997) / Schäffer et al. (2001) PSI-BLAST independent-observation
+            // count N_c (alpha = N_c - 1) computed from Henikoff-weighted participating-seed mean
+            // distinct residue types per column (prevents redundant clones from swamping beta = 10).
+            let eff_obs = if div_weight_sum > 0.0 {
+                (div_weighted_r / div_weight_sum).max(1.0)
+            } else {
+                1.0
+            };
             rows.push(Self::column_from_weighted_counts(
                 q_res,
                 &col_weights,
@@ -857,10 +893,7 @@ pub fn align_pssm_to_centroid_with_score_floor(
         },
     };
 
-    let entropy_bins = match opts.scoring_mode {
-        ScoringMode::EntropyWeightedCore => opts.centroid_entropy_bins,
-        ScoringMode::StandardBlosum62 => None,
-    };
+    let ScoringMode::StandardBlosum62 = opts.scoring_mode;
 
     let effective_min_score = if opts.min_pct_id > 0 {
         min_score.max(1)
@@ -868,14 +901,8 @@ pub fn align_pssm_to_centroid_with_score_floor(
         min_score
     };
     if effective_min_score > i32::MIN {
-        let end_score = score_pass1_pssm_with_options(
-            query,
-            pssm,
-            centroid,
-            resolved_bias,
-            entropy_bins,
-            scratch,
-        );
+        let end_score =
+            score_pass1_pssm_with_options(query, pssm, centroid, resolved_bias, scratch);
         if end_score < effective_min_score {
             return None;
         }
@@ -886,7 +913,6 @@ pub fn align_pssm_to_centroid_with_score_floor(
         pssm,
         centroid,
         resolved_bias,
-        entropy_bins,
         scratch,
     );
     if let Some(bins) = opts.centroid_entropy_bins {
@@ -1009,13 +1035,11 @@ fn score_pass1_pssm_with_options(
     pssm: &QueryPssmProfile,
     centroid: &[Residue],
     precomputed_comp_bias: Option<&[i8]>,
-    entropy_bins: Option<&[EntropyBin]>,
     scratch: &mut AlignerScratch,
 ) -> i32 {
     let query_len = query.len();
     let centroid_len = centroid.len();
-    if entropy_bins.is_none()
-        && query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN
+    if query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN
         && let Some(score) =
             score_pass1_pssm_uniform_i16(query, pssm, centroid, precomputed_comp_bias, scratch)
     {
@@ -1055,11 +1079,7 @@ fn score_pass1_pssm_with_options(
             h_row,
             f_row,
         };
-        if let Some(bins) = entropy_bins {
-            step_pass1_row_score_only_entropy(centroid, bins, row_q, row_state);
-        } else {
-            step_pass1_row_score_only_uniform(centroid, row_q, row_state);
-        }
+        step_pass1_row_score_only_uniform(centroid, row_q, row_state);
     }
 
     h_row[centroid_len].max(0)
@@ -1071,7 +1091,6 @@ fn align_pssm_with_trace_into_scratch_with_options(
     pssm: &QueryPssmProfile,
     centroid: &[Residue],
     precomputed_comp_bias: Option<&[i8]>,
-    entropy_bins: Option<&[EntropyBin]>,
     scratch: &mut AlignerScratch,
 ) -> CentroidAlignment {
     let query_len = query.len();
@@ -1122,16 +1141,12 @@ fn align_pssm_with_trace_into_scratch_with_options(
             f_row,
             row_trace,
         };
-        if let Some(bins) = entropy_bins {
-            step_trace_row_entropy_weighted(centroid, bins, row_q, row_state);
-        } else {
-            step_trace_row_uniform_gaps(centroid, row_q, row_state);
-        }
+        step_trace_row_uniform_gaps(centroid, row_q, row_state);
     }
 
     let score = h_row[centroid_len].max(0);
     let cols = traceback_affine_dp(query, centroid, trace, stride);
-    super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, entropy_bins)
+    super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, None)
 }
 
 #[inline]
@@ -1319,7 +1334,7 @@ mod tests {
         // Verify Pass-1 score-only DP and Pass-2 full-traceback DP agree bit-for-bit under position-specific gaps.
         let mut scratch = AlignerScratch::new();
         let pass1_score =
-            score_pass1_pssm_with_options(&query, &pssm, &loop_del_seq, None, None, &mut scratch);
+            score_pass1_pssm_with_options(&query, &pssm, &loop_del_seq, None, &mut scratch);
         let aln = align_pssm_to_centroid_with_score_floor(
             &query,
             &pssm,
@@ -1377,13 +1392,12 @@ mod tests {
 
         let mut scratch = AlignerScratch::new();
         let pass1_unbiased =
-            score_pass1_pssm_with_options(&query, &pssm, &target, Some(&[]), None, &mut scratch);
+            score_pass1_pssm_with_options(&query, &pssm, &target, Some(&[]), &mut scratch);
         let pass1_biased = score_pass1_pssm_with_options(
             &query,
             &pssm,
             &target,
             Some(pssm.local_comp_bias()),
-            None,
             &mut scratch,
         );
         // Fast path via simd_rows_* must never initialize OnceLock striped caches.
@@ -1450,7 +1464,6 @@ mod tests {
             &extreme_pssm,
             &extreme_query,
             Some(extreme_pssm.local_comp_bias()),
-            None,
             &mut scratch,
         );
         assert!(extreme_pssm.striped_local_bias.get().is_some());
@@ -1564,7 +1577,7 @@ mod tests {
             PssmAlignmentOptions {
                 min_pct_id: 0,
                 comp_bias: CompositionBiasMode::Disabled,
-                scoring_mode: ScoringMode::EntropyWeightedCore,
+                scoring_mode: ScoringMode::StandardBlosum62,
                 centroid_entropy_bins: Some(&conserved),
             },
             i32::MIN,
@@ -1582,5 +1595,100 @@ mod tests {
         let decoded = crate::delta::decode_sequence(&poly_x, &aln.query_to_centroid)
             .expect("lossless delta decode");
         assert_eq!(decoded, poly_x);
+    }
+
+    #[test]
+    fn altschul_1997_eff_obs_prevents_100_clone_overfitting_vs_20_diverse_homologs() {
+        // 20-aa query with conserved catalytic Asp ('D') at column 5.
+        let query = [
+            Residue::M,
+            Residue::K,
+            Residue::V,
+            Residue::L,
+            Residue::I,
+            Residue::D,
+            Residue::A,
+            Residue::G,
+            Residue::S,
+            Residue::T,
+            Residue::F,
+            Residue::Y,
+            Residue::W,
+            Residue::E,
+            Residue::Q,
+            Residue::N,
+            Residue::R,
+            Residue::H,
+            Residue::P,
+            Residue::C,
+        ];
+        let prior = QueryPssmProfile::from_query_blosum62_prior(&query);
+
+        // 1. 100 identical clones of query -> N_c = 1.0 -> alpha = 0.0 -> collapses to BLOSUM62 prior
+        //    (zero overfitting on conserved column 5 or any other column).
+        let self_aln = align_query_to_centroid(&query, &query);
+        let clone_seeds: Vec<PssmSeedCentroid<'_>> = (0..100)
+            .map(|_| PssmSeedCentroid {
+                residues: &query,
+                query_to_centroid: &self_aln.query_to_centroid,
+                pct_id_aligned: 100,
+                member_count: 1,
+            })
+            .collect();
+        let pssm_100_clones = QueryPssmProfile::from_seed_centroids(&query, &clone_seeds);
+        let d_idx = Residue::D.as_usize();
+        let e_idx = Residue::E.as_usize();
+        assert!(
+            (pssm_100_clones.row(5)[d_idx] - prior.row(5)[d_idx]).abs() <= 1,
+            "100 identical clones must collapse to BLOSUM62 prior at col 5: got {} vs prior {}",
+            pssm_100_clones.row(5)[d_idx],
+            prior.row(5)[d_idx]
+        );
+        assert!(
+            (pssm_100_clones.row(5)[e_idx] - prior.row(5)[e_idx]).abs() <= 1,
+            "100 identical clones must not crush conservative D->E prior: got {} vs prior {}",
+            pssm_100_clones.row(5)[e_idx],
+            prior.row(5)[e_idx]
+        );
+
+        // 2. 20 genuinely diverse homologs (100% conserved 'D' at col 5, high diversity across other columns):
+        //    mean distinct AAs per column N_c >> 1 -> alpha = N_c - 1 >> 1 -> strong empirical enrichment of 'D'
+        //    and stronger penalty against non-D than the 100-clone PSSM.
+        let mut diverse_seqs: Vec<Vec<Residue>> = Vec::with_capacity(20);
+        let mut diverse_alns = Vec::with_capacity(20);
+        for h in 0..20usize {
+            let mut s = query.to_vec();
+            for (pos, slot) in s.iter_mut().enumerate() {
+                if pos != 5 && pos % 2 == 0 {
+                    *slot = Residue::ALL[(pos + h) % 20];
+                }
+            }
+            let aln = align_query_to_centroid(&query, &s);
+            diverse_seqs.push(s);
+            diverse_alns.push(aln);
+        }
+        let diverse_seeds: Vec<PssmSeedCentroid<'_>> = diverse_seqs
+            .iter()
+            .zip(&diverse_alns)
+            .map(|(s, a)| PssmSeedCentroid {
+                residues: s,
+                query_to_centroid: &a.query_to_centroid,
+                pct_id_aligned: a.pct_id_aligned,
+                member_count: 1,
+            })
+            .collect();
+        let pssm_20_diverse = QueryPssmProfile::from_seed_centroids(&query, &diverse_seeds);
+        assert!(
+            pssm_20_diverse.row(5)[d_idx] > pssm_100_clones.row(5)[d_idx],
+            "20 diverse homologs conserving D at col 5 ({}) must score higher than 100 identical clones ({})",
+            pssm_20_diverse.row(5)[d_idx],
+            pssm_100_clones.row(5)[d_idx]
+        );
+        assert!(
+            pssm_20_diverse.row(5)[e_idx] <= pssm_100_clones.row(5)[e_idx],
+            "20 diverse homologs conserving D must penalize D->E ({}) at least as strongly as 100 clones ({})",
+            pssm_20_diverse.row(5)[e_idx],
+            pssm_100_clones.row(5)[e_idx]
+        );
     }
 }

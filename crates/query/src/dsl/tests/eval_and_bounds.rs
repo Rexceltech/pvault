@@ -2544,3 +2544,111 @@ fn test_dsl_spot_fixes_literal_whitespace_species_accession_family_and_protein_c
     assert_eq!(eval_ids("protein(chain_count = 0)"), vec![0, 1, 2, 3, 4]);
     Ok(())
 }
+
+#[test]
+fn test_pyrrolysine_mw_and_a280_dsl_soundness() -> anyhow::Result<()> {
+    use crate::dsl::eval::sort::resolve_mw_sound_interval_for_seq;
+    use crate::dsl::eval::{DslEval, EvalContext};
+    use crate::dsl::optimizer::{OptimizerConfig, optimize_filter_expr_with_config};
+    use crate::dsl::{FilterExpr, FilterFloatPrecision};
+    use pvault_core::biophysics::{BiophysicsSummaryDto, MAX_SEQ_MW_DA};
+    use pvault_core::types::{EntropyBin, PolypeptideSlice, Residue, TaxId, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    let mut seq_yo99 = vec![Residue::Y];
+    seq_yo99.extend(std::iter::repeat_n(Residue::O, 99));
+    let specs = [
+        ("PYL_100", vec![Residue::O; 100]),
+        ("Y_PYL_99", seq_yo99),
+        ("PYL_3000", vec![Residue::O; 3_000]),
+        ("ALA_100", vec![Residue::A; 100]),
+    ];
+    let mut exact_dtos = Vec::with_capacity(specs.len());
+    for (idx, (acc, seq)) in specs.iter().enumerate() {
+        exact_dtos.push(BiophysicsSummaryDto::from_polypeptide(
+            PolypeptideSlice::full_length(seq),
+        ));
+        let m = IngestMember::centroid(
+            (*acc).to_owned(),
+            format!("desc {acc}"),
+            TaxId::new(9606),
+            u16::try_from(seq.len()).expect("len fits u16"),
+        );
+        writer.add_cluster(IngestCluster {
+            family_accession: format!("PF9800{idx}.1"),
+            family_id_name: format!("PYLFAM_{idx}"),
+            col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+            centroid: seq.clone(),
+            members: vec![m],
+        })?;
+    }
+
+    let path = tmp.path().join("pyrrolysine_soundness.pvault");
+    writer.finish(&path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&path)?)?);
+    let view = reader.index_view();
+    let soa = view.soa_biophys().expect("soa_biophys");
+
+    // 1. Saturated mean_res_mass_q == 255 on O_100 must yield a sound Dalton interval enclosing dto.mw_da
+    assert_eq!(soa.mean_res_mass_q_at(0, &[]), u8::MAX);
+    let mut cursor = 0usize;
+    let (lo_da, hi_da) = resolve_mw_sound_interval_for_seq(&view, &[], Some(&soa), 0, &mut cursor);
+    assert!(
+        lo_da <= exact_dtos[0].mw_da && exact_dtos[0].mw_da <= hi_da,
+        "sound interval [{lo_da}, {hi_da}] must enclose O_100 exact mw_da={}",
+        exact_dtos[0].mw_da
+    );
+
+    // 2. O_3000 (> 655_350 Da at len=3000 < old 3491) must be captured in PVOVF1::MwDa
+    let ovf = soa.overflow().expect("PVOVF1 overflow table");
+    let exact_o3000_ovf = ovf.lookup_mw_da(2).expect("O_3000 must be in PVOVF1::MwDa");
+    assert!((f64::from(exact_o3000_ovf) - f64::from(exact_dtos[2].mw_da)).abs() <= 1.0);
+
+    let env = crate::dsl::eval::context::ReaderOnlyDslEnv(Arc::clone(&reader));
+    for precision in [FilterFloatPrecision::Quantized, FilterFloatPrecision::Exact] {
+        let opt_cfg = OptimizerConfig::for_vault(true, precision);
+        let eval_raw_and_opt = |q: &str| -> Vec<u32> {
+            let expr = FilterExpr::parse(q).expect(q);
+            let opt = optimize_filter_expr_with_config(&expr, opt_cfg);
+            let run = |e: &FilterExpr| -> Vec<u32> {
+                DslEval::new(&env, EvalContext::quantized())
+                    .with_float_precision(precision)
+                    .evaluate_filter_expr(e)
+                    .expect(q)
+                    .iter()
+                    .collect()
+            };
+            let raw_ids = run(&expr);
+            assert_eq!(
+                run(&opt.expr),
+                raw_ids,
+                "divergence on '{q}' ({precision:?})"
+            );
+            raw_ids
+        };
+        let expected_mw_23_24k = match precision {
+            // Quantized `mean_res_mass_q` saturates at 187.77 Da/aa (`100 * 187.77 = 18.8 kDa`);
+            // Exact mode widens `q == 255` to `MAX_RESIDUE_MASS_DA` (237.298 Da) and finds O_100 & Y+O_99.
+            FilterFloatPrecision::Quantized => Vec::new(),
+            FilterFloatPrecision::Exact => vec![0, 1],
+        };
+        assert_eq!(
+            eval_raw_and_opt("mw >= 23000 AND mw <= 24000"),
+            expected_mw_23_24k
+        );
+        assert_eq!(eval_raw_and_opt("mw >= 700000"), vec![2]);
+        assert_eq!(
+            eval_raw_and_opt("len <= 100 AND a280 < 0.070 AND motif = 'Y'"),
+            vec![1]
+        );
+        let high_mw = FilterExpr::parse("mw > 13000000").expect("parse");
+        let opt_high = optimize_filter_expr_with_config(&high_mw, opt_cfg);
+        assert!(!opt_high.short_circuited_empty && MAX_SEQ_MW_DA > 13_000_000.0);
+    }
+    Ok(())
+}

@@ -1719,6 +1719,62 @@ pub fn count_coiled_coils_28_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
     state.count
 }
 
+/// Minimum number of canonical residues (`>= 50%` of the 20-aa `SEG` window) required for
+/// `SEG-20` complexity evaluation so unknown `X_20` or sparse boundary windows abstain cleanly.
+pub(crate) const SEG20_MIN_CANONICAL_RESIDUES: u8 = 10;
+
+/// Exact Q10 low-complexity trigger thresholds `round(n * 1024 * (log2(n) - 2.20))` indexed by
+/// canonical residue count `n_canon in 0..=20` inside a 20-residue `SEG` window (`i32::MAX` for
+/// `n_canon < 10`, preserving `table[20] == SEG20_LOW_COMPLEXITY_SUM_Q10 == 43_457`).
+pub(crate) const SEG20_LOW_COMPLEXITY_THRESHOLD_Q10: [i32; 21] = [
+    i32::MAX,
+    i32::MAX,
+    i32::MAX,
+    i32::MAX,
+    i32::MAX,
+    i32::MAX,
+    i32::MAX,
+    i32::MAX,
+    i32::MAX,
+    i32::MAX,
+    11_489,
+    14_186,
+    17_018,
+    19_974,
+    23_043,
+    26_218,
+    29_491,
+    32_857,
+    36_310,
+    39_844,
+    SEG20_LOW_COMPLEXITY_SUM_Q10,
+];
+
+/// Precomputed `log2(n_canon)` for `n_canon in 0..=20` (`0.0` for `n <= 1`).
+pub(crate) const SEG20_LOG2_N: [f32; 21] = [
+    0.0,
+    0.0,
+    1.0,
+    1.584_962_5,
+    2.0,
+    2.321_928,
+    2.584_962_5,
+    2.807_355,
+    3.0,
+    3.169_925,
+    core::f32::consts::LOG2_10,
+    3.459_431_6,
+    3.584_962_5,
+    3.700_439_7,
+    3.807_355,
+    3.906_890_6,
+    4.0,
+    4.087_463,
+    4.169_925,
+    4.247_927_5,
+    4.321_928,
+];
+
 /// Precomputed Q10 incremental Shannon entropy deltas `round(1024 * ((c + 1) * log2(c + 1) - c * log2(c)))`
 /// for $c \in 0..=20$ inside a 20-residue Wootton-Federhen `SEG` sliding window (`42 bytes`).
 pub const SEG20_ENTROPY_DELTA_Q10: [i16; 21] = [
@@ -1732,6 +1788,7 @@ struct SegIdrRingState {
     counts: [u8; 20],
     ring_pos: usize,
     win_len: u8,
+    n_canon: u8,
     seq_pos: usize,
     sum_q10: i32,
     active_span_start: usize,
@@ -1747,6 +1804,7 @@ impl SegIdrRingState {
             counts: [0u8; 20],
             ring_pos: 0,
             win_len: 0,
+            n_canon: 0,
             seq_pos: 0,
             sum_q10: 0,
             active_span_start: 0,
@@ -1782,13 +1840,14 @@ impl SegIdrRingState {
                 let c_in = usize::from(self.counts[in_idx]).min(SEG_IDR_WINDOW);
                 self.sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
                 self.counts[in_idx] += 1;
+                self.n_canon += 1;
             }
             self.ring[self.ring_pos] = code & 0x1F;
             self.ring_pos += 1;
             self.win_len += 1;
             if usize::from(self.win_len) == SEG_IDR_WINDOW {
                 self.ring_pos = 0;
-                if self.sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
+                if self.sum_q10 >= SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[usize::from(self.n_canon)] {
                     self.record_low_complexity_window();
                 }
             }
@@ -1804,14 +1863,16 @@ impl SegIdrRingState {
                     let c_out = usize::from(self.counts[out_idx]);
                     self.counts[out_idx] = self.counts[out_idx].saturating_sub(1);
                     self.sum_q10 -= i32::from(SEG20_ENTROPY_DELTA_Q10[c_out.saturating_sub(1)]);
+                    self.n_canon = self.n_canon.saturating_sub(1);
                 }
                 if in_idx < 20 {
                     let c_in = usize::from(self.counts[in_idx]).min(SEG_IDR_WINDOW);
                     self.sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
                     self.counts[in_idx] += 1;
+                    self.n_canon += 1;
                 }
             }
-            if self.sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
+            if self.sum_q10 >= SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[usize::from(self.n_canon)] {
                 self.record_low_complexity_window();
             }
         }

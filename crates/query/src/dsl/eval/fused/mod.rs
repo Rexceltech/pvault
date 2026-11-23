@@ -368,7 +368,10 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 if metric != BiophysicsMetric::MolecularWeightDa
                     || pred.cell_overlap(0.0, PVOVF1_NON_OVERFLOW_MAX_MW_DA).0
                     || !pred
-                        .cell_overlap(PVOVF1_NON_OVERFLOW_MAX_MW_DA, 12_500_000.0)
+                        .cell_overlap(
+                            PVOVF1_NON_OVERFLOW_MAX_MW_DA,
+                            pvault_core::biophysics::MAX_SEQ_MW_DA,
+                        )
                         .0
                 {
                     continue;
@@ -377,7 +380,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
                 let matched = scan_ovf_pairs(ids, vals, cand, umask, |v| {
                     #[expect(
                         clippy::cast_precision_loss,
-                        reason = "exact_mw_da <= 12.2M < 2^24 is exactly representable in f32"
+                        reason = "exact_mw_da <= MAX_SEQ_MW_DA (16.0M) < 2^24 is exactly representable in f32"
                     )]
                     let val_f = v as f32;
                     let margin = pvovf1_mw_exact_margin_da(v);
@@ -1011,7 +1014,7 @@ fn eval_pvovf1_sentinel_only_entry(
                 scan_ovf_pairs(ids, vals, cand, umask, |v| {
                     #[expect(
                         clippy::cast_precision_loss,
-                        reason = "exact_mw_da <= 12.2M < 2^24 is exactly representable in f32"
+                        reason = "exact_mw_da <= MAX_SEQ_MW_DA (16.0M) < 2^24 is exactly representable in f32"
                     )]
                     let val_f = v as f32;
                     if exact_floats {

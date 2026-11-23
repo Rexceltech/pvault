@@ -2,8 +2,9 @@
 
 use crate::prosite::PrositeQueryExt;
 use pvault_core::biophysics::{
-    BiophysicsMetric, CompiledBiophysPredicate, HESSA_TM_MIN_LEN, TerminalMetricKind,
-    inferred_len_bounds_for_mw, min_seq_len_for_coiled_coils,
+    BiophysicsMetric, CompiledBiophysPredicate, HESSA_TM_MIN_LEN, MAX_RESIDUE_MASS_DA,
+    MAX_SEQ_MW_DA, TERMINAL_WATER_MASS_DA, TerminalMetricKind, inferred_len_bounds_for_mw,
+    min_seq_len_for_coiled_coils,
 };
 use pvault_core::predicates::{CompiledBiophysHybrid, DiscreteBounds, SentinelOverlap};
 use pvault_core::types::{ClusterId, Percentage, SeqId, SeqLenInterval, TaxId};
@@ -1219,7 +1220,7 @@ impl AndConjunctionState {
             BiophysicsMetric::MolecularWeightDa,
             np,
             0.0,
-            12_500_000.0,
+            MAX_SEQ_MW_DA,
         );
         if matches!(verdict, DomainVerdict::AlwaysFalse) {
             return DomainVerdict::AlwaysFalse;
@@ -1440,7 +1441,8 @@ impl AndConjunctionState {
         };
         let a280_floor = if b.min_trp_tyr >= 1 || b.min_cys >= 2 {
             let min_ext = f64::from(b.min_trp_tyr) * 1490.0 + f64::from(b.min_cys / 2) * 125.0;
-            let max_mw = 18.02 + 187.8 * max_len_f;
+            let max_mw =
+                f64::from(TERMINAL_WATER_MASS_DA) + f64::from(MAX_RESIDUE_MASS_DA) * max_len_f;
             Self::conservative_display_floor_3dp(min_ext / max_mw)
         } else {
             0.0

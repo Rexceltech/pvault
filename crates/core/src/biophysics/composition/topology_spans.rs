@@ -5,7 +5,8 @@ use super::super::{KYTE_DOOLITTLE_TENTHS_32, Residue};
 use super::topology::{
     ActiveCoiledCoilWindow, COILED_COIL_SHORT_WINDOW, COILED_COIL_STUTTER_HYSTERESIS_Q8,
     COILED_COIL_WINDOW, CoiledCoilDualWindowStepper, SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10,
-    SEG20_LOW_COMPLEXITY_SUM_Q10, visit_hessa_tm_spans_residues,
+    SEG20_LOG2_N, SEG20_LOW_COMPLEXITY_THRESHOLD_Q10, SEG20_MIN_CANONICAL_RESIDUES,
+    visit_hessa_tm_spans_residues,
 };
 use crate::types::ConstructSpan1;
 use serde::{Deserialize, Serialize};
@@ -153,12 +154,54 @@ pub(super) struct MatureChainIdrScanCtx<'a> {
     pub(super) metal_exclusions: &'a [ResidueSpan1Based],
 }
 
+/// Direction for combining `peak_score` when coalescing adjacent topology windows of the same unit.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SpanPeakAggregation {
+    /// Higher values indicate stronger signal (e.g., `TOP-IDP25` propensity, Lupas coiled-coil score).
+    Maximize,
+    /// Lower values indicate stronger signal (e.g., `SEG-20` Shannon entropy in bits).
+    Minimize,
+}
+
+/// Physical unit provenance for `TopologySpanKind::LowComplexityIdr` `peak_score` during
+/// span coalescing (`INV-SEG20-UNIT-AND-X-PURITY-5`), preventing cross-unit numeric comparisons.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IdrScoreUnit {
+    Seg20EntropyBits,
+    TopIdp25Propensity,
+}
+
+/// Typed 1D intrinsic-disorder window score preserving exact physical units.
+#[derive(Copy, Clone, Debug)]
+enum IdrWindowScore {
+    Seg20MinEntropyBits(f32),
+    TopIdp25MaxPropensity(f32),
+}
+
+impl IdrWindowScore {
+    #[inline]
+    const fn unit(self) -> IdrScoreUnit {
+        match self {
+            Self::Seg20MinEntropyBits(_) => IdrScoreUnit::Seg20EntropyBits,
+            Self::TopIdp25MaxPropensity(_) => IdrScoreUnit::TopIdp25Propensity,
+        }
+    }
+
+    #[inline]
+    const fn value(self) -> f32 {
+        match self {
+            Self::Seg20MinEntropyBits(v) | Self::TopIdp25MaxPropensity(v) => v,
+        }
+    }
+}
+
 fn push_or_merge_topology_span_with_gap(
     spans: &mut Vec<TopologySpanDto>,
     kind: TopologySpanKind,
     window: ResidueSpan1Based,
     score: f32,
     max_gap: u16,
+    agg: SpanPeakAggregation,
 ) {
     if let Some(last) = spans.iter_mut().rev().find(|s| s.kind == kind)
         && window.start_pos
@@ -168,12 +211,16 @@ fn push_or_merge_topology_span_with_gap(
                 .saturating_add(max_gap.saturating_add(1))
     {
         if let Some(merged) = ConstructSpan1::from_raw_1based(
-            last.span.start_1based(),
+            last.span.start_1based().min(window.start_pos),
             last.span.end_1based().max(window.end_pos),
         ) {
             last.span = merged;
         }
-        if score > last.peak_score {
+        let replace = match agg {
+            SpanPeakAggregation::Maximize => score > last.peak_score,
+            SpanPeakAggregation::Minimize => score < last.peak_score,
+        };
+        if replace {
             last.peak_score = score;
         }
         return;
@@ -344,18 +391,29 @@ impl CoiledCoilSpanTracker {
                 last.heptad_stutters = Some(last.heptad_stutters.unwrap_or(0).saturating_add(1));
                 self.active_phase = best_phase;
             }
+            let old_start = last.span.start_1based();
+            let new_start = old_start.min(window.start_pos);
             let prev_end_idx = usize::from(last.span.end_1based());
             let new_end = last.span.end_1based().max(window.end_pos);
-            if let Some(merged) = ConstructSpan1::from_raw_1based(last.span.start_1based(), new_end)
-            {
+            if let Some(merged) = ConstructSpan1::from_raw_1based(new_start, new_end) {
                 last.span = merged;
             }
-            self.core_counts.accumulate_range(
-                residues,
-                prev_end_idx,
-                usize::from(new_end),
-                self.active_phase,
-            );
+            if new_start < old_start {
+                self.core_counts.accumulate_range(
+                    residues,
+                    usize::from(new_start.saturating_sub(1)),
+                    usize::from(old_start.saturating_sub(1)),
+                    self.active_phase,
+                );
+            }
+            if usize::from(new_end) > prev_end_idx {
+                self.core_counts.accumulate_range(
+                    residues,
+                    prev_end_idx,
+                    usize::from(new_end),
+                    self.active_phase,
+                );
+            }
             if score > last.peak_score {
                 last.peak_score = score;
             }
@@ -442,10 +500,21 @@ const IDR_PROPENSITY_WINDOW: usize = 25;
 const IDR_PROPENSITY_THRESHOLD: i32 = 28;
 const IDR_MAX_ORDER_RESIDUES: i32 = 5;
 const IDR_GAP_BRIDGE_RESIDUES: u16 = 5;
-/// Maximum 20-residue Kyte-Doolittle sum (in tenths, `< +1.00` mean KD) permitted for a `SEG20`
-/// low-complexity window to qualify as a polar/non-hydrophobic IDR rather than a hydrophobic
-/// homopolymer (`LLLLLLLL...`).
-const SEG20_MAX_HYDROPHOBIC_KD_TENTHS: i32 = 200;
+/// Per-canonical-residue Kyte-Doolittle tenths ceiling (`< +1.00` mean KD over canonical residues,
+/// matching `200` at `n_canon == 20`) preventing hydrophobic homopolymers (`LLLL...`, `L_10 X_10`)
+/// from being misclassified as polar `SEG20` low-complexity IDRs.
+const SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON: i32 = 10;
+
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "sum_q10 <= 117_300 and n_canon in 10..=20 are exact in IEEE-754 f32"
+)]
+fn seg20_canonical_entropy_bits(sum_q10: i32, n_canon: u8) -> f32 {
+    let n_u = usize::from(n_canon);
+    let h_bits = (SEG20_LOG2_N[n_u] - (sum_q10 as f32) / (f32::from(n_canon) * 1024.0)).max(0.0);
+    (h_bits * 100.0).round() / 100.0
+}
 
 #[inline]
 const fn is_order_promoting_code(code: usize) -> i32 {
@@ -458,8 +527,7 @@ const fn is_order_promoting_code(code: usize) -> i32 {
 
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "ctx.seq_len_u16: u16 bounds 1-based positions i + 1 <= u16::MAX, and sum_q10 <= 20 * 5_865 = 117_300 < 2^24 is exact in IEEE-754 f32"
+    reason = "ctx.seq_len_u16: u16 bounds 1-based positions i + 1 <= u16::MAX"
 )]
 pub(super) fn append_seg_idr_topology_spans(
     ctx: &MatureChainIdrScanCtx<'_>,
@@ -471,6 +539,7 @@ pub(super) fn append_seg_idr_topology_spans(
         return;
     }
     let mut counts = [0u8; 20];
+    let mut n_canon = 0u8;
     let mut sum_q10 = 0i32;
     let mut kd_sum = 0i32;
     for &r in &ctx.residues[mature_start..mature_start + SEG_IDR_WINDOW] {
@@ -480,11 +549,13 @@ pub(super) fn append_seg_idr_topology_spans(
             let c = usize::from(counts[idx]).min(SEG_IDR_WINDOW);
             sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c]);
             counts[idx] += 1;
+            n_canon += 1;
         }
     }
     let mut raw_seg = Vec::new();
-    if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 && kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS {
-        let h_bits = (4.321_928 - (sum_q10 as f32) / (20.0 * 1024.0)).max(0.0);
+    if sum_q10 >= SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[usize::from(n_canon)]
+        && kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON * i32::from(n_canon)
+    {
         push_or_merge_topology_span_with_gap(
             &mut raw_seg,
             TopologySpanKind::LowComplexityIdr,
@@ -492,8 +563,9 @@ pub(super) fn append_seg_idr_topology_spans(
                 (mature_start + 1) as u16,
                 (mature_start + SEG_IDR_WINDOW) as u16,
             ),
-            (h_bits * 100.0).round() / 100.0,
+            seg20_canonical_entropy_bits(sum_q10, n_canon),
             0,
+            SpanPeakAggregation::Minimize,
         );
     }
     for i in (mature_start + SEG_IDR_WINDOW)..seq_len {
@@ -506,30 +578,36 @@ pub(super) fn append_seg_idr_topology_spans(
                 let c_out = usize::from(counts[out_idx]);
                 counts[out_idx] = counts[out_idx].saturating_sub(1);
                 sum_q10 -= i32::from(SEG20_ENTROPY_DELTA_Q10[c_out.saturating_sub(1)]);
+                n_canon = n_canon.saturating_sub(1);
             }
             if in_idx < 20 {
                 let c_in = usize::from(counts[in_idx]).min(SEG_IDR_WINDOW);
                 sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
                 counts[in_idx] += 1;
+                n_canon += 1;
             }
         }
-        if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 && kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS {
-            let h_bits = (4.321_928 - (sum_q10 as f32) / (20.0 * 1024.0)).max(0.0);
+        if sum_q10 >= SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[usize::from(n_canon)]
+            && kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON * i32::from(n_canon)
+        {
             push_or_merge_topology_span_with_gap(
                 &mut raw_seg,
                 TopologySpanKind::LowComplexityIdr,
                 ResidueSpan1Based::new((i + 2 - SEG_IDR_WINDOW) as u16, (i + 1) as u16),
-                (h_bits * 100.0).round() / 100.0,
+                seg20_canonical_entropy_bits(sum_q10, n_canon),
                 0,
+                SpanPeakAggregation::Minimize,
             );
         }
     }
+    let mut units = vec![IdrScoreUnit::Seg20EntropyBits; spans.len()];
     for span in raw_seg {
         push_clipped_idr_span(
             spans,
+            &mut units,
             ctx.metal_exclusions,
             ResidueSpan1Based::from_span1(span.span),
-            span.peak_score,
+            IdrWindowScore::Seg20MinEntropyBits(span.peak_score),
         );
     }
 }
@@ -566,6 +644,7 @@ pub(super) fn append_idr_propensity_topology_spans(
             ),
             ((prop_sum as f32) / (IDR_PROPENSITY_WINDOW as f32) * 100.0).round() / 100.0,
             IDR_GAP_BRIDGE_RESIDUES,
+            SpanPeakAggregation::Maximize,
         );
     }
     for i in (mature_start + IDR_PROPENSITY_WINDOW)..seq_len {
@@ -581,15 +660,21 @@ pub(super) fn append_idr_propensity_topology_spans(
                 ResidueSpan1Based::new((i + 2 - IDR_PROPENSITY_WINDOW) as u16, (i + 1) as u16),
                 ((prop_sum as f32) / (IDR_PROPENSITY_WINDOW as f32) * 100.0).round() / 100.0,
                 IDR_GAP_BRIDGE_RESIDUES,
+                SpanPeakAggregation::Maximize,
             );
         }
     }
+    // Pre-existing Fallback1d IDR spans in `spans` came from `append_seg_idr_topology_spans`
+    // (`Seg20EntropyBits`); mutable per-span tracking guarantees deterministic first-promotion
+    // to `TopIdp25Propensity` and strict `max` aggregation on any subsequent TOP-IDP25 merge.
+    let mut units = vec![IdrScoreUnit::Seg20EntropyBits; spans.len()];
     for span in raw_idr {
         push_clipped_idr_span(
             spans,
+            &mut units,
             ctx.metal_exclusions,
             ResidueSpan1Based::from_span1(span.span),
-            span.peak_score,
+            IdrWindowScore::TopIdp25MaxPropensity(span.peak_score),
         );
     }
 }
@@ -642,9 +727,10 @@ pub(super) fn trim_coiled_coil_terminal_pg_overhangs(
 
 fn push_clipped_idr_span(
     spans: &mut Vec<TopologySpanDto>,
+    units: &mut Vec<IdrScoreUnit>,
     extra_idr_exclusions: &[ResidueSpan1Based],
     candidate: ResidueSpan1Based,
-    score: f32,
+    score: IdrWindowScore,
 ) {
     const MIN_IDR_SPAN_LEN_U16: u16 = 20;
 
@@ -693,21 +779,24 @@ fn push_clipped_idr_span(
 
     for frag in fragments {
         if frag.len() >= MIN_IDR_SPAN_LEN_U16 {
-            insert_or_bridge_idr_fragment(spans, &exclusions, frag, score);
+            insert_or_bridge_idr_fragment(spans, units, &exclusions, frag, score);
         }
     }
 }
 
 fn insert_or_bridge_idr_fragment(
     spans: &mut Vec<TopologySpanDto>,
+    units: &mut Vec<IdrScoreUnit>,
     exclusions: &[ResidueSpan1Based],
     frag: ResidueSpan1Based,
-    score: f32,
+    score: IdrWindowScore,
 ) {
-    for existing in spans.iter_mut().filter(|s| {
-        s.kind == TopologySpanKind::LowComplexityIdr
-            && s.provenance == Some(DisorderSpanProvenance::Fallback1d)
-    }) {
+    for (existing, unit_slot) in spans.iter_mut().zip(units.iter_mut()) {
+        if existing.kind != TopologySpanKind::LowComplexityIdr
+            || existing.provenance != Some(DisorderSpanProvenance::Fallback1d)
+        {
+            continue;
+        }
         if frag.start_pos
             <= existing
                 .span
@@ -724,8 +813,31 @@ fn insert_or_bridge_idr_fragment(
                 && let Some(merged_span) = merged.to_span1()
             {
                 existing.span = merged_span;
-                if score > existing.peak_score {
-                    existing.peak_score = score;
+                match (*unit_slot, score) {
+                    (IdrScoreUnit::Seg20EntropyBits, IdrWindowScore::Seg20MinEntropyBits(bits)) => {
+                        if bits < existing.peak_score {
+                            existing.peak_score = bits;
+                        }
+                    }
+                    (
+                        IdrScoreUnit::TopIdp25Propensity,
+                        IdrWindowScore::TopIdp25MaxPropensity(prop),
+                    ) => {
+                        if prop > existing.peak_score {
+                            existing.peak_score = prop;
+                        }
+                    }
+                    (
+                        IdrScoreUnit::Seg20EntropyBits,
+                        IdrWindowScore::TopIdp25MaxPropensity(prop),
+                    ) => {
+                        // Deterministic unit promotion without cross-unit numeric comparison.
+                        existing.peak_score = prop;
+                        *unit_slot = IdrScoreUnit::TopIdp25Propensity;
+                    }
+                    (IdrScoreUnit::TopIdp25Propensity, IdrWindowScore::Seg20MinEntropyBits(_)) => {
+                        // Preserve existing TOP-IDP25 propensity unit without cross-unit comparison.
+                    }
                 }
                 return;
             }
@@ -735,11 +847,12 @@ fn insert_or_bridge_idr_fragment(
         spans.push(TopologySpanDto {
             kind: TopologySpanKind::LowComplexityIdr,
             span,
-            peak_score: score,
+            peak_score: score.value(),
             provenance: Some(DisorderSpanProvenance::Fallback1d),
             oligomer_state: None,
             heptad_stutters: None,
         });
+        units.push(score.unit());
     }
 }
 
@@ -748,11 +861,11 @@ fn insert_or_bridge_idr_fragment(
 /// (Campen et al. 2008) sliding-window evaluators (`INV-IDR-PROPENSITY-SEPARATION-1`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct IdrComponentProfile {
-    /// Merged `SEG-20` non-hydrophobic low-complexity spans (`1`-based closed).
+    /// Merged `SEG-20` non-hydrophobic low-complexity spans (`1`-based closed; `peak_score` = min entropy in bits).
     pub seg20_spans: Vec<TopologySpanDto>,
-    /// Merged `TOP-IDP25` disorder-propensity spans (`1`-based closed).
+    /// Merged `TOP-IDP25` disorder-propensity spans (`1`-based closed; `peak_score` = max mean propensity).
     pub top_idp25_spans: Vec<TopologySpanDto>,
-    /// Per-residue maximum `SEG-20` entropy deficit (`(4.321928 - H_20).max(0.0)` over non-hydrophobic windows, `0.0` outside mature chain).
+    /// Per-residue maximum `SEG-20` canonical entropy deficit (`log2(n_canon) - H(n_canon)` over non-hydrophobic windows with `n_canon >= 10`, `0.0` outside mature chain or on `X`-dominated windows).
     pub seg20_score: Vec<f32>,
     /// Per-residue maximum `TOP-IDP25` mean window propensity (`prop_sum / 25.0`, clamped to `[-6.0, 4.0]`, `0.0` outside mature chain).
     pub top_idp25_score: Vec<f32>,
@@ -760,7 +873,7 @@ pub struct IdrComponentProfile {
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "sum_q10 <= 117_300 and window counts <= 25 are exact in IEEE-754 f32"
+    reason = "sum_q10 <= 117_300 and n_canon in 10..=20 are exact in IEEE-754 f32"
 )]
 fn fill_seg20_continuous_scores(residues: &[Residue], mature_start: usize, out: &mut [f32]) {
     let seq_len = residues.len().min(out.len());
@@ -768,6 +881,7 @@ fn fill_seg20_continuous_scores(residues: &[Residue], mature_start: usize, out: 
         return;
     }
     let mut counts = [0u8; 20];
+    let mut n_canon = 0u8;
     let mut sum_q10 = 0i32;
     let mut kd_sum = 0i32;
     for &r in &residues[mature_start..mature_start + SEG_IDR_WINDOW] {
@@ -777,24 +891,29 @@ fn fill_seg20_continuous_scores(residues: &[Residue], mature_start: usize, out: 
             let c = usize::from(counts[idx]).min(SEG_IDR_WINDOW);
             sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c]);
             counts[idx] += 1;
+            n_canon += 1;
         }
     }
-    let record_window = |win_start: usize, win_end: usize, s_q10: i32, kd: i32, dst: &mut [f32]| {
-        if kd >= SEG20_MAX_HYDROPHOBIC_KD_TENTHS {
-            return;
-        }
-        let deficit = ((s_q10 as f32) / (20.0 * 1024.0)).max(0.0);
-        for slot in &mut dst[win_start..win_end] {
-            if deficit > *slot {
-                *slot = deficit;
+    let record_window =
+        |win_start: usize, win_end: usize, s_q10: i32, kd: i32, canon: u8, dst: &mut [f32]| {
+            if canon < SEG20_MIN_CANONICAL_RESIDUES
+                || kd >= SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON * i32::from(canon)
+            {
+                return;
             }
-        }
-    };
+            let deficit = ((s_q10 as f32) / (f32::from(canon) * 1024.0)).max(0.0);
+            for slot in &mut dst[win_start..win_end] {
+                if deficit > *slot {
+                    *slot = deficit;
+                }
+            }
+        };
     record_window(
         mature_start,
         mature_start + SEG_IDR_WINDOW,
         sum_q10,
         kd_sum,
+        n_canon,
         out,
     );
     for i in (mature_start + SEG_IDR_WINDOW)..seq_len {
@@ -807,14 +926,16 @@ fn fill_seg20_continuous_scores(residues: &[Residue], mature_start: usize, out: 
                 let c_out = usize::from(counts[out_idx]);
                 counts[out_idx] = counts[out_idx].saturating_sub(1);
                 sum_q10 -= i32::from(SEG20_ENTROPY_DELTA_Q10[c_out.saturating_sub(1)]);
+                n_canon = n_canon.saturating_sub(1);
             }
             if in_idx < 20 {
                 let c_in = usize::from(counts[in_idx]).min(SEG_IDR_WINDOW);
                 sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
                 counts[in_idx] += 1;
+                n_canon += 1;
             }
         }
-        record_window(i + 1 - SEG_IDR_WINDOW, i + 1, sum_q10, kd_sum, out);
+        record_window(i + 1 - SEG_IDR_WINDOW, i + 1, sum_q10, kd_sum, n_canon, out);
     }
 }
 

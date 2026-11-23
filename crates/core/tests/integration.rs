@@ -529,7 +529,7 @@ fn test_evalue_comp_bias_and_entropy_core() {
         &c,
         0,
         CompositionBiasMode::Disabled,
-        ScoringMode::EntropyWeightedCore,
+        ScoringMode::StandardBlosum62,
         Some(&bins),
         &mut scratch,
     )
