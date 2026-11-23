@@ -261,6 +261,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         cluster_homologs: 50,
         aligned_homologs: 50,
         aligned_neff: 30.0,
+        aligned_pct_id: 95.0,
         violations: Vec::new(),
         fitness: FitnessEvalOutcome::NotApplicable,
     };

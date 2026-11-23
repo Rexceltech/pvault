@@ -6,6 +6,7 @@
 //! $C_\alpha$ contact prefix sums over `PerResidue3dQuality::is_globular_structured_at` atoms
 //! mapped via [`AtomConstructProjection`].
 
+use super::chain_eval::DomainCompleteness;
 use super::projection::AtomConstructProjection;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::nerf::{BackboneResidueAtoms, dist_sq};
@@ -36,6 +37,17 @@ const DOMAK_NEAR_PEAK_FRAC: f64 = 0.98;
 const DOMAK_CORE_MIN_COORD_8A: u16 = 6;
 const MIN_LINKER_CONNECTOR_AA: u16 = 4;
 const MAX_LINKER_CONNECTOR_AA: u16 = 60;
+
+// Siddiqui & Barton (1995) DOMAK broken-core-contact domain-bisection thresholds (`INV-W4A-5`, `INV-W4A-6`).
+const MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS: usize = 35;
+const MIN_COMPLETENESS_RETAINED_ATOMS: usize = 20;
+const MIN_COMPLETENESS_MISSING_ATOMS: usize = 15;
+const MIN_DOMAIN_RETAINED_ATOMS: usize = 15;
+const MAX_TRUNCATED_DOMAIN_COV_PCT: u8 = 85;
+const MIN_DOMAIN_NATIVE_INTRA_CONTACTS: u32 = 25;
+const MIN_BROKEN_NATIVE_CONTACTS: u32 = 15;
+const MIN_BROKEN_RETAINED_CONTACT_FRAC: f64 = 0.20;
+const MIN_BROKEN_INTRA_CONTACT_FRAC: f64 = 0.12;
 
 #[derive(Copy, Clone)]
 struct MappedGlobularAtom {
@@ -94,6 +106,258 @@ pub(super) fn segment_construct_domains_domak_3d(
     let active_res = p3d_ctx.active_3d_residues();
     let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
     segment_domains_domak_3d(&Domak3dInput {
+        atoms: &p3d_ctx.atoms0,
+        residues,
+        quality: p3d_ctx.quality_track(),
+        gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+        atom_to_construct: &proj.atom_to_construct,
+        construct_len,
+    })
+}
+
+#[derive(Copy, Clone)]
+struct TemplateGlobularAtom {
+    ca: [f32; 3],
+    template_pos1: ConstructPos1,
+    ss: SecondaryStructure,
+    retained: bool,
+}
+
+impl TemplateGlobularAtom {
+    #[inline]
+    const fn to_mapped(self) -> MappedGlobularAtom {
+        MappedGlobularAtom {
+            ca: self.ca,
+            construct_pos1: self.template_pos1,
+            ss: self.ss,
+        }
+    }
+}
+
+fn collect_template_globular_atoms(
+    input: &Domak3dInput<'_>,
+) -> (Vec<TemplateGlobularAtom>, usize, usize) {
+    let atoms = input.atoms;
+    let n_atoms = atoms.len();
+    if n_atoms < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS || input.construct_len == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let quality = input.quality;
+    let exp_z = match quality {
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            Some(compute_experimental_bfactor_z_scores(qs, n_atoms))
+        }
+        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
+
+    // Zero-contact O(N_atoms) fast pre-scan: exit before running DSSP or contact discovery on
+    // intact monomers (`missing < 15`) or unmodeled/tiny fragments (`INV-W4A-5`).
+    let mut retained_count = 0usize;
+    let mut missing_count = 0usize;
+    for (a_idx, atom) in atoms.iter().enumerate() {
+        if !atom.ca.iter().all(|c| c.is_finite())
+            || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
+        {
+            continue;
+        }
+        let is_ret = input
+            .atom_to_construct
+            .get(a_idx)
+            .copied()
+            .flatten()
+            .is_some_and(|c0| c0 < input.construct_len);
+        if is_ret {
+            retained_count += 1;
+        } else {
+            missing_count += 1;
+        }
+    }
+    let total_glob = retained_count + missing_count;
+    if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
+        || retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
+        || missing_count < MIN_COMPLETENESS_MISSING_ATOMS
+    {
+        return (Vec::new(), retained_count, missing_count);
+    }
+
+    let canon_gaps = canonicalize_polymer_gap_runs(input.gap_runs, n_atoms);
+    let dssp =
+        compute_dssp_secondary_structure_with_gaps(atoms, input.residues, canon_gaps.as_ref());
+    let mut out = Vec::with_capacity(total_glob);
+    for (a_idx, atom) in atoms.iter().enumerate() {
+        if !atom.ca.iter().all(|c| c.is_finite())
+            || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
+        {
+            continue;
+        }
+        let Some(tpos1) = ConstructPos1::try_from_usize(a_idx + 1) else {
+            continue;
+        };
+        let retained = input
+            .atom_to_construct
+            .get(a_idx)
+            .copied()
+            .flatten()
+            .is_some_and(|c0| c0 < input.construct_len);
+        let ss = dssp
+            .states
+            .get(a_idx)
+            .copied()
+            .unwrap_or(SecondaryStructure::Loop);
+        out.push(TemplateGlobularAtom {
+            ca: atom.ca,
+            template_pos1: tpos1,
+            ss,
+            retained,
+        });
+    }
+    (out, retained_count, missing_count)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "aligned_domain_cov_pct is clamped to 0..=100; contact counts are clamped via u16::try_from"
+)]
+fn evaluate_single_template_domain_truncation(
+    dom_atoms: &[TemplateGlobularAtom],
+    dom_lo: usize,
+    dom_hi: usize,
+    contact_pairs: &[(usize, usize)],
+) -> Option<DomainCompleteness> {
+    let dom_len = dom_hi.saturating_sub(dom_lo);
+    if dom_len < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS {
+        return None;
+    }
+    let retained_n = dom_atoms[dom_lo..dom_hi]
+        .iter()
+        .filter(|a| a.retained)
+        .count();
+    let missing_n = dom_len.saturating_sub(retained_n);
+    if retained_n < MIN_DOMAIN_RETAINED_ATOMS || missing_n < MIN_COMPLETENESS_MISSING_ATOMS {
+        return None;
+    }
+    let cov_pct = ((retained_n.saturating_mul(100)) / dom_len.max(1)).min(100) as u8;
+    if cov_pct > MAX_TRUNCATED_DOMAIN_COV_PCT {
+        return None;
+    }
+
+    let mut intra_rr = 0u32;
+    let mut intra_mm = 0u32;
+    let mut broken_rm = 0u32;
+    for &(i, j) in contact_pairs {
+        if i < dom_lo || j >= dom_hi {
+            continue;
+        }
+        match (dom_atoms[i].retained, dom_atoms[j].retained) {
+            (true, true) => intra_rr = intra_rr.saturating_add(1),
+            (false, false) => intra_mm = intra_mm.saturating_add(1),
+            _ => broken_rm = broken_rm.saturating_add(1),
+        }
+    }
+    let native_intra = intra_rr.saturating_add(intra_mm).saturating_add(broken_rm);
+    if native_intra < MIN_DOMAIN_NATIVE_INTRA_CONTACTS || broken_rm < MIN_BROKEN_NATIVE_CONTACTS {
+        return None;
+    }
+    let eff_rm = f64::from(broken_rm.max(1));
+    let split_value = (f64::from(intra_rr) * f64::from(intra_mm)) / (eff_rm * eff_rm);
+    if split_value >= DOMAK_MIN_SPLIT_SCORE {
+        return None;
+    }
+    let retained_denom = f64::from(intra_rr.saturating_add(broken_rm).max(1));
+    let broken_ret_frac = f64::from(broken_rm) / retained_denom;
+    let broken_intra_frac = f64::from(broken_rm) / f64::from(native_intra.max(1));
+    if broken_ret_frac < MIN_BROKEN_RETAINED_CONTACT_FRAC
+        || broken_intra_frac < MIN_BROKEN_INTRA_CONTACT_FRAC
+    {
+        return None;
+    }
+    Some(DomainCompleteness::TruncatedFold {
+        broken_native_contacts: u16::try_from(broken_rm).unwrap_or(u16::MAX),
+        native_intra_contacts: u16::try_from(native_intra).unwrap_or(u16::MAX),
+        aligned_domain_cov_pct: cov_pct,
+    })
+}
+
+/// Evaluates 3D DOMAK intra-domain $C_\alpha \le 8.0\text{ \AA}$ contact completeness
+/// (`Siddiqui & Barton 1995`; `INV-W4A-5`, `INV-W4A-6`), distinguishing a true hydrophobic-core
+/// bisection (e.g., half-GFP or half-Ubiquitin) from an intact domain, an autonomous multi-domain
+/// crop (`SV >= 50.0`), or a disordered tail trim.
+#[must_use]
+pub(crate) fn evaluate_domain_completeness_domak_3d(
+    input: &Domak3dInput<'_>,
+) -> DomainCompleteness {
+    let (dom_atoms, retained_count, missing_count) = collect_template_globular_atoms(input);
+    let total_glob = retained_count + missing_count;
+    if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
+        || retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
+    {
+        return DomainCompleteness::NotApplicable;
+    }
+    if missing_count < MIN_COMPLETENESS_MISSING_ATOMS || dom_atoms.is_empty() {
+        return DomainCompleteness::Complete;
+    }
+
+    let mapped: Vec<MappedGlobularAtom> = dom_atoms
+        .iter()
+        .copied()
+        .map(TemplateGlobularAtom::to_mapped)
+        .collect();
+    let (_, contact_pairs) = compute_domak_contact_pairs_and_coord(&mapped);
+    if contact_pairs.is_empty() {
+        return DomainCompleteness::Complete;
+    }
+
+    // Segment the full template into autonomous contiguous DOMAK domains before testing each
+    // domain's `(R_d, M_d)` bipartition so clean single-domain crops of multi-domain templates
+    // never false-positive (`INV-W4A-6`).
+    let cuts = if mapped.len() >= MIN_DOMAK_MAPPED_ATOMS {
+        select_recursive_domak_cuts(&mapped, &contact_pairs)
+    } else {
+        Vec::new()
+    };
+
+    let mut worst: Option<DomainCompleteness> = None;
+    let mut seg_start = 0usize;
+    for &cut in cuts.iter().chain(std::iter::once(&dom_atoms.len())) {
+        if let Some(trunc) =
+            evaluate_single_template_domain_truncation(&dom_atoms, seg_start, cut, &contact_pairs)
+        {
+            let replace = match (worst, trunc) {
+                (None, _) => true,
+                (
+                    Some(DomainCompleteness::TruncatedFold {
+                        broken_native_contacts: prev_b,
+                        aligned_domain_cov_pct: prev_cov,
+                        ..
+                    }),
+                    DomainCompleteness::TruncatedFold {
+                        broken_native_contacts: cur_b,
+                        aligned_domain_cov_pct: cur_cov,
+                        ..
+                    },
+                ) => cur_b > prev_b || (cur_b == prev_b && cur_cov < prev_cov),
+                _ => false,
+            };
+            if replace {
+                worst = Some(trunc);
+            }
+        }
+        seg_start = cut;
+    }
+    worst.unwrap_or(DomainCompleteness::Complete)
+}
+
+/// Evaluates [`DomainCompleteness`] on a resolved [`PrecomputedCluster3d`] template and its
+/// [`AtomConstructProjection`] (`INV-W4A-5`, `INV-W4A-6`).
+#[must_use]
+pub(crate) fn evaluate_construct_domain_completeness_domak_3d(
+    p3d_ctx: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    construct_len: usize,
+) -> DomainCompleteness {
+    let active_res = p3d_ctx.active_3d_residues();
+    let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
+    evaluate_domain_completeness_domak_3d(&Domak3dInput {
         atoms: &p3d_ctx.atoms0,
         residues,
         quality: p3d_ctx.quality_track(),

@@ -2,16 +2,23 @@
 
 use super::ChainEvolutionaryAnd3dExtras;
 use super::frames::{ExpressedPolypeptide, MatureCargoView};
-use super::outcomes::{CladeAlignmentStats, CladeEvalOutcome, FitnessEvalOutcome};
+use super::outcomes::{
+    CladeAlignmentStats, CladeEvalOutcome, DeepCladeEvidence, FitnessEvalOutcome,
+};
 use crate::dto::{ConstructAuditQuery, ConstructColumnViolationDto, ConstructDefectKind};
+use crate::surface_and_rescue::PROSS_MIN_NEFF;
 use pvault_core::biophysics::{
     CleavageEvalOptions, ConstructCompartmentIntent,
     evaluate_cleavage_and_mature_profile_with_options,
 };
 use pvault_core::epistasis::{
     ColumnEpistasisReport, ConstructFitnessSummary, EpistasisGatingMode, MutationalEffectClass,
+    compute_pairwise_indel_consistent_identity,
 };
-use pvault_core::types::{CentroidCol0, ClusterId, ConstructDefect, ConstructPos1, Residue};
+use pvault_core::types::{
+    CentroidCol0, ClusterId, Construct, ConstructDefect, ConstructPos1, FrameProjection, Residue,
+    SeqId,
+};
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::{TransitiveClusterHit, spans1_overlap};
 use pvault_query::reader::{
@@ -27,6 +34,17 @@ const MIN_PARENT_FITNESS_IDENTITY_PCT: f32 = 90.0;
 /// Minimum scored mature-cargo query coverage (`75.0%`; Hopf et al. 2017) required for
 /// whole-construct mutational ΔE fitness scoring (`INV-W1C-2`).
 const MIN_PARENT_FITNESS_COVERAGE_PCT: f32 = 75.0;
+/// Band-1 exact-length cluster member probe cap (`INV-W4A-2`).
+const MAX_EXACT_LEN_PARENT_PROBES: usize = 64;
+/// Band-2 fuzzy-length (`1..=max(6, L/20)`) cluster member probe cap (`INV-W4A-2`).
+const MAX_FUZZY_LEN_PARENT_PROBES: usize = 32;
+/// Minimum parent-relative differential log-odds drop (`<= -4.0` bits, `>= 16-fold` probability
+/// collapse) required alongside `aa_freq < 0.01` and `StructuredBuried` 3D state for unanchored
+/// radical buried-core substitution escalation (`INV-W4A-3`).
+const RADICAL_BURIED_CORE_DELTA_E_MAX: f32 = -4.0;
+const RADICAL_BURIED_CORE_MAX_AA_FREQ: f32 = 0.01;
+const RADICAL_BURIED_CORE_MIN_OCCUPANCY: f32 = 0.70;
+const RADICAL_BURIED_CORE_MIN_NON_GAP_COUNT: u32 = 5;
 const MAX_AUDITED_DOMAIN_HITS: usize = 8;
 /// Minimum uncovered interval length (`45 aa`; canonical autonomous globular fold minimum,
 /// Wheelan et al. 2000; Finn et al. 2011) eligible for Pass-2 multi-domain cover search
@@ -43,9 +61,175 @@ const MIN_SEQ_LEN_FOR_PASS2_DOMAIN_COVER: usize = 100;
 pub(super) struct CladeEpistasisEvalInput<'a> {
     pub(super) chain: &'a ParsedFastaChain,
     pub(super) query: &'a ConstructAuditQuery<'a>,
+    pub(super) exact_member_anchor: Option<crate::ExactMemberAnchor>,
     pub(super) pre_resolved_3d: Option<&'a PrecomputedCluster3d>,
     pub(super) contact_positions: &'a [u16],
     pub(super) cleavage_opts: CleavageEvalOptions,
+}
+
+/// Result of prioritized exact-first bounded cluster parent lookup (`INV-W4A-2`).
+enum ClusterParentMatch {
+    ExactMember {
+        accession: Option<String>,
+    },
+    HighIdentityMember {
+        accession: Option<String>,
+        residues: Vec<Residue>,
+        pct_id: f32,
+    },
+    CentroidOnly {
+        pct_id: f32,
+    },
+}
+
+enum ExactLengthBandScan {
+    ExactMatch { accession: Option<String> },
+    BestHighIdentity(Option<(usize, SeqId, Vec<Residue>)>),
+}
+
+impl ClusterParentMatch {
+    #[inline]
+    const fn is_exact(&self) -> bool {
+        matches!(self, Self::ExactMember { .. })
+    }
+}
+
+/// Applies the uniform `DeepCladeEvidence` gate (`INV-W4A-7`) and projects `top_couplings` onto
+/// `1-based` construct coordinates whenever `aligned_query_cols` is present (`INV-W4A-8`).
+fn finalize_chain_epistasis_report(
+    clade_profile: &CladeConservationProfile,
+    hoisted: &HoistedClusterEpistasisTable,
+    aligned_query_cols: Option<&[Option<CentroidCol0>]>,
+) -> ColumnEpistasisReport {
+    let mut report = hoisted.epistasis_report.clone();
+    if DeepCladeEvidence::try_new(clade_profile.neff, usize::from(hoisted.sampled_rows)).is_none() {
+        report.top_couplings.clear();
+    }
+    if let Some(cols) = aligned_query_cols {
+        report.project_to_construct_1based(hoisted.centroid_residues.len(), cols, 0)
+    } else {
+        report
+    }
+}
+
+/// Checks local 3-of-5 column alignment register coherence around centroid column `c` (`INV-W4A-3`).
+fn has_local_centroid_register_coherence(
+    c: usize,
+    c_len: usize,
+    proj: &FrameProjection<Construct, pvault_core::types::CentroidCol>,
+) -> bool {
+    if proj.is_one_to_one() {
+        return c < c_len;
+    }
+    let Some(center_q) = proj
+        .project_back_raw_0based(c)
+        .map(pvault_core::types::Pos0::as_usize)
+    else {
+        return false;
+    };
+    let lo = c.saturating_sub(2);
+    let hi = (c + 2).min(c_len.saturating_sub(1));
+    let mut coherent = 0usize;
+    for k in lo..=hi {
+        if let Some(qk) = proj
+            .project_back_raw_0based(k)
+            .map(pvault_core::types::Pos0::as_usize)
+            && qk.abs_diff(center_q) == k.abs_diff(c)
+        {
+            coherent += 1;
+        }
+    }
+    coherent >= 3
+}
+
+struct RadicalBuriedCoreCheck<'a> {
+    mature_residues: &'a [Residue],
+    parent_residues: &'a [Residue],
+    clade_profile: &'a CladeConservationProfile,
+    hoisted: &'a HoistedClusterEpistasisTable,
+    p3d_opt: Option<&'a PrecomputedCluster3d>,
+}
+
+/// Detects parent-relative radical substitutions at buried 3D structured core sites
+/// (`Centroid3dCoreState::StructuredBuried`, `aa_freq[mut] < 0.01`, parent-relative differential
+/// log-odds `dms_delta_e[c][mut] - dms_delta_e[c][parent] <= -4.0`, `non_gap_count >= 5`,
+/// `occupancy >= 0.70`, `neff >= 5.0`, local 3-of-5 register coherence; `INV-W4A-3`).
+fn has_parent_relative_radical_buried_core_mutation(inp: &RadicalBuriedCoreCheck<'_>) -> bool {
+    let Some(p3d) = inp.p3d_opt else {
+        return false;
+    };
+    if !inp.clade_profile.neff.is_finite()
+        || inp.clade_profile.neff < PROSS_MIN_NEFF
+        || inp.mature_residues.is_empty()
+        || inp.mature_residues == inp.parent_residues
+    {
+        return false;
+    }
+    let centroid = &inp.hoisted.centroid_residues;
+    let c_len = centroid.len().min(inp.hoisted.dms_delta_e.len());
+    if c_len == 0 {
+        return false;
+    }
+    let buried_states = build_buried_structured_core_centroid_states(p3d, centroid);
+    if !buried_states.contains(&Centroid3dCoreState::StructuredBuried) {
+        return false;
+    }
+    let mut_proj = FrameProjection::<Construct, pvault_core::types::CentroidCol>::build(
+        inp.mature_residues,
+        centroid,
+    );
+    let parent_is_centroid = inp.parent_residues == centroid.as_slice();
+    let parent_proj = (!parent_is_centroid).then(|| {
+        FrameProjection::<Construct, pvault_core::types::CentroidCol>::build(
+            inp.parent_residues,
+            centroid,
+        )
+    });
+    for col_stat in &inp.clade_profile.columns {
+        let c = col_stat.col_idx.as_usize();
+        if c >= c_len
+            || buried_states.get(c).copied() != Some(Centroid3dCoreState::StructuredBuried)
+            || col_stat.non_gap_count < RADICAL_BURIED_CORE_MIN_NON_GAP_COUNT
+            || col_stat.occupancy < RADICAL_BURIED_CORE_MIN_OCCUPANCY
+            || !has_local_centroid_register_coherence(c, c_len, &mut_proj)
+        {
+            continue;
+        }
+        let Some(mut_aa) = mut_proj
+            .project_back_raw_0based(c)
+            .and_then(|q| inp.mature_residues.get(q.as_usize()).copied())
+        else {
+            continue;
+        };
+        if !mut_aa.is_canonical() {
+            continue;
+        }
+        let parent_aa = if let Some(ref pproj) = parent_proj {
+            let Some(pa) = pproj
+                .project_back_raw_0based(c)
+                .and_then(|q| inp.parent_residues.get(q.as_usize()).copied())
+            else {
+                continue;
+            };
+            pa
+        } else {
+            centroid[c]
+        };
+        if !parent_aa.is_canonical() || mut_aa == parent_aa {
+            continue;
+        }
+        let mut_idx = mut_aa.as_usize();
+        let parent_idx = parent_aa.as_usize();
+        if col_stat.aa_frequencies[mut_idx] >= RADICAL_BURIED_CORE_MAX_AA_FREQ {
+            continue;
+        }
+        let diff_delta_e =
+            inp.hoisted.dms_delta_e[c][mut_idx] - inp.hoisted.dms_delta_e[c][parent_idx];
+        if diff_delta_e.is_finite() && diff_delta_e <= RADICAL_BURIED_CORE_DELTA_E_MAX {
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_mature_cargo_view_for_fitness(
@@ -550,23 +734,7 @@ fn build_multidomain_fitness_outcome(inp: MultiDomainFitnessInput) -> FitnessEva
         let mut summary = inp.acc_fitness.summary;
         summary.reference_accession = inp.primary_centroid_acc;
         summary.reference_pct_id = (inp.aligned_pct_id * 10.0).round() / 10.0;
-        if !inp.unanchored_guard.has_explicit_reference_parent {
-            summary.effect_class = if inp.unanchored_guard.has_unanchored_impossible_site
-                || inp.unanchored_guard.has_unanchored_ultraconserved_deletion
-            {
-                Some(MutationalEffectClass::Destabilizing)
-            } else {
-                None
-            };
-        } else if inp.unanchored_guard.has_unanchored_ultraconserved_deletion {
-            summary.effect_class = Some(
-                summary
-                    .effect_class
-                    .map_or(MutationalEffectClass::Destabilizing, |ec| {
-                        ec.min(MutationalEffectClass::Destabilizing)
-                    }),
-            );
-        }
+        apply_fitness_effect_class_lockstep(&mut summary, inp.unanchored_guard, false);
         FitnessEvalOutcome::scored_from_summary(summary)
     }
 }
@@ -641,11 +809,14 @@ impl PrimaryDomainEvoBundle {
         win_s0: usize,
         full_len: usize,
     ) -> Self {
+        let aligned_query_cols = expand_window_cols_to_construct(win_cols_opt, win_s0, full_len);
+        let epistasis_report =
+            finalize_chain_epistasis_report(clade_profile, hoisted, aligned_query_cols.as_deref());
         Self {
             clade_profile: clade_profile.clone(),
-            aligned_query_cols: expand_window_cols_to_construct(win_cols_opt, win_s0, full_len),
+            aligned_query_cols,
             gating_mode: hoisted.gating_mode,
-            epistasis_report: hoisted.epistasis_report.clone(),
+            epistasis_report,
             hoisted: hoisted.clone(),
         }
     }
@@ -684,62 +855,126 @@ struct MultidomainWindowEvalInput<'a> {
 struct SingleChainFitnessInput<'a> {
     mature_view: Option<MatureCargoView<'a>>,
     mature_aligned_cols: usize,
+    clade_profile: &'a CladeConservationProfile,
     hoisted: &'a HoistedClusterEpistasisTable,
-    clade_neff: f32,
-    aligned_pct_id: f32,
+    p3d_opt: Option<&'a PrecomputedCluster3d>,
+    parent_match: &'a ClusterParentMatch,
     centroid_acc: Option<String>,
     violations: &'a [ConstructColumnViolationDto],
     unanchored_guard: FitnessUnanchoredGuard,
+}
+
+fn apply_fitness_effect_class_lockstep(
+    fit: &mut ConstructFitnessSummary,
+    guard: FitnessUnanchoredGuard,
+    has_radical_buried_core: bool,
+) {
+    if guard.has_unanchored_ultraconserved_deletion || guard.has_unanchored_impossible_site {
+        fit.effect_class = Some(MutationalEffectClass::Destabilizing);
+    } else if !guard.has_explicit_reference_parent {
+        fit.effect_class = if fit.delta_e_total < -1.0 && has_radical_buried_core {
+            Some(MutationalEffectClass::Destabilizing)
+        } else {
+            None
+        };
+    }
 }
 
 fn resolve_single_chain_fitness_outcome(inp: SingleChainFitnessInput<'_>) -> FitnessEvalOutcome {
     let Some(mature) = inp.mature_view else {
         return FitnessEvalOutcome::NotApplicable;
     };
+    let clade_neff = inp.clade_profile.neff;
     let aligned_cov_pct = aligned_coverage_pct(inp.mature_aligned_cols, mature.len());
-    // `INV-AUDIT-CLADE-VS-PARENT-FITNESS-1` & `INV-W1C-2`: explicit `cluster_id` / `family_name`
-    // selects evolutionary clade scope without waiving `MIN_PARENT_FITNESS_IDENTITY_PCT` (90.0%)
-    // or `MIN_PARENT_FITNESS_COVERAGE_PCT` (75.0%), with deterministic abstention precedence
-    // `AbstainedLowIdentity -> AbstainedShallowClade -> AbstainedLowCoverage`.
-    if inp.aligned_pct_id < MIN_PARENT_FITNESS_IDENTITY_PCT {
-        FitnessEvalOutcome::AbstainedLowIdentity {
-            aligned_pct_id: inp.aligned_pct_id,
-            centroid_acc: inp.centroid_acc,
+    let has_core_del = has_ultraconserved_internal_deletion(inp.violations);
+
+    // Fast path for exact WT cluster members (`INV-W4A-2`, `INV-W4A-3`): zero mutations,
+    // ΔE = 0.0, 100.0% identity, `NearlyNeutral`, strictly preserving 0% WT FPR.
+    if let ClusterParentMatch::ExactMember { accession } = inp.parent_match {
+        if clade_neff <= 1.5 {
+            return FitnessEvalOutcome::AbstainedShallowClade { neff: clade_neff };
         }
-    } else if inp.clade_neff <= 1.5 {
-        FitnessEvalOutcome::AbstainedShallowClade {
-            neff: inp.clade_neff,
+        if aligned_cov_pct < MIN_PARENT_FITNESS_COVERAGE_PCT {
+            return FitnessEvalOutcome::AbstainedLowCoverage {
+                aligned_cov_pct,
+                centroid_acc: accession.clone().or(inp.centroid_acc),
+            };
         }
-    } else if aligned_cov_pct < MIN_PARENT_FITNESS_COVERAGE_PCT {
-        FitnessEvalOutcome::AbstainedLowCoverage {
-            aligned_cov_pct,
-            centroid_acc: inp.centroid_acc,
-        }
-    } else {
-        // `INV-W1C-1`: score strictly on tag-stripped `MatureCargoView` residues, never raw tags.
-        let mut fit = inp
-            .hoisted
-            .evaluate_construct_residues_glocal(mature.residues());
-        fit.reference_accession = inp.centroid_acc;
-        fit.reference_pct_id = (inp.aligned_pct_id * 10.0).round() / 10.0;
-        let has_core_del = has_ultraconserved_internal_deletion(inp.violations);
-        if !inp.unanchored_guard.has_explicit_reference_parent {
-            fit.effect_class =
-                if inp.unanchored_guard.has_unanchored_impossible_site || has_core_del {
-                    Some(MutationalEffectClass::Destabilizing)
-                } else {
-                    None
-                };
-        } else if has_core_del {
-            fit.effect_class = Some(
-                fit.effect_class
-                    .map_or(MutationalEffectClass::Destabilizing, |ec| {
-                        ec.min(MutationalEffectClass::Destabilizing)
-                    }),
-            );
-        }
-        FitnessEvalOutcome::scored_from_summary(fit)
+        return FitnessEvalOutcome::scored_from_summary(ConstructFitnessSummary {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            reference_accession: accession.clone().or(inp.centroid_acc),
+            reference_pct_id: 100.0,
+        });
     }
+
+    let (parent_residues, ref_acc, effective_pct_id, use_parent_member) = match inp.parent_match {
+        ClusterParentMatch::HighIdentityMember {
+            accession,
+            residues,
+            pct_id,
+        } => (
+            residues.as_slice(),
+            accession.clone().or(inp.centroid_acc),
+            *pct_id,
+            true,
+        ),
+        ClusterParentMatch::CentroidOnly { pct_id } => (
+            inp.hoisted.centroid_residues.as_slice(),
+            inp.centroid_acc,
+            *pct_id,
+            false,
+        ),
+        ClusterParentMatch::ExactMember { .. } => unreachable!("handled above"),
+    };
+
+    // `INV-AUDIT-CLADE-VS-PARENT-FITNESS-1`, `INV-W1C-2`, & `INV-W4A-1`:
+    // deterministic abstention precedence `AbstainedLowIdentity -> AbstainedShallowClade -> AbstainedLowCoverage`
+    // checked BEFORE invoking glocal fitness DP so abstaining queries perform zero redundant DP.
+    if effective_pct_id < MIN_PARENT_FITNESS_IDENTITY_PCT {
+        return FitnessEvalOutcome::AbstainedLowIdentity {
+            aligned_pct_id: effective_pct_id,
+            centroid_acc: ref_acc,
+        };
+    }
+    if clade_neff <= 1.5 {
+        return FitnessEvalOutcome::AbstainedShallowClade { neff: clade_neff };
+    }
+    if aligned_cov_pct < MIN_PARENT_FITNESS_COVERAGE_PCT {
+        return FitnessEvalOutcome::AbstainedLowCoverage {
+            aligned_cov_pct,
+            centroid_acc: ref_acc,
+        };
+    }
+
+    let mut fit = if use_parent_member {
+        inp.hoisted
+            .evaluate_construct_relative_to_parent_glocal(mature.residues(), parent_residues)
+    } else {
+        inp.hoisted
+            .evaluate_construct_residues_glocal(mature.residues())
+    };
+    fit.reference_accession = ref_acc;
+    let has_radical_core = !inp.unanchored_guard.has_explicit_reference_parent
+        && !inp.unanchored_guard.has_unanchored_impossible_site
+        && !has_core_del
+        && fit.delta_e_total < -1.0
+        && has_parent_relative_radical_buried_core_mutation(&RadicalBuriedCoreCheck {
+            mature_residues: mature.residues(),
+            parent_residues,
+            clade_profile: inp.clade_profile,
+            hoisted: inp.hoisted,
+            p3d_opt: inp.p3d_opt,
+        });
+    let effective_guard = FitnessUnanchoredGuard {
+        has_unanchored_ultraconserved_deletion: has_core_del,
+        ..inp.unanchored_guard
+    };
+    apply_fitness_effect_class_lockstep(&mut fit, effective_guard, has_radical_core);
+    FitnessEvalOutcome::scored_from_summary(fit)
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -984,6 +1219,8 @@ struct SingleChainCladeOutcomeInput<'a> {
     mature_view: Option<MatureCargoView<'a>>,
     hoisted: &'a HoistedClusterEpistasisTable,
     clade_profile: &'a CladeConservationProfile,
+    p3d_opt: Option<&'a PrecomputedCluster3d>,
+    parent_match: &'a ClusterParentMatch,
     aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
     centroid_acc: Option<String>,
     unanchored_guard: FitnessUnanchoredGuard,
@@ -1006,32 +1243,19 @@ fn build_single_chain_clade_outcome(
         inp.aligned_query_cols,
     );
     let aligned_pct_id = aligned_identity_pct_from_counts(exact_cnt, denom_cnt);
-    let (mature_aligned_cols, fitness_aligned_pct_id) =
-        if let Some((mat_s0, mat_e0)) = mature_bounds_0based(inp.mature_view) {
-            let mat_res = &inp.chain.residues[mat_s0..mat_e0];
-            let mat_cols = inp
-                .aligned_query_cols
-                .and_then(|cols| cols.get(mat_s0..mat_e0));
-            let mat_aligned =
-                count_aligned_cols_in_mature_span(inp.aligned_query_cols, 0, (mat_s0, mat_e0));
-            let (m_exact, m_denom) = compute_window_aligned_identity_counts(
-                mat_res,
-                &inp.hoisted.centroid_residues,
-                mat_cols,
-            );
-            (
-                mat_aligned,
-                aligned_identity_pct_from_counts(m_exact, m_denom),
-            )
-        } else {
-            (0, aligned_pct_id)
-        };
+    let mature_aligned_cols = if let Some((mat_s0, mat_e0)) = mature_bounds_0based(inp.mature_view)
+    {
+        count_aligned_cols_in_mature_span(inp.aligned_query_cols, 0, (mat_s0, mat_e0))
+    } else {
+        0
+    };
     let fitness_outcome = resolve_single_chain_fitness_outcome(SingleChainFitnessInput {
         mature_view: inp.mature_view,
         mature_aligned_cols,
+        clade_profile: inp.clade_profile,
         hoisted: inp.hoisted,
-        clade_neff: inp.clade_profile.neff,
-        aligned_pct_id: fitness_aligned_pct_id,
+        p3d_opt: inp.p3d_opt,
+        parent_match: inp.parent_match,
         centroid_acc: inp.centroid_acc,
         violations: &violations,
         unanchored_guard: inp.unanchored_guard,
@@ -1061,6 +1285,215 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             },
             ..ChainEvolutionaryAnd3dExtras::default()
         }
+    }
+
+    fn scan_exact_length_parent_band(
+        self,
+        seq_range: std::ops::Range<u32>,
+        mature_residues: &[Residue],
+        scratch: &mut Vec<Residue>,
+    ) -> ExactLengthBandScan {
+        let reader = self.reader();
+        let view = reader.index_view();
+        let mature_len = mature_residues.len();
+        let mut cluster_cache = None;
+        let mut best: Option<(usize, SeqId, Vec<Residue>)> = None;
+        let mut checked = 0usize;
+        for raw_id in seq_range.skip(1) {
+            if checked >= MAX_EXACT_LEN_PARENT_PROBES {
+                break;
+            }
+            let Some(sid) = SeqId::new(raw_id) else {
+                continue;
+            };
+            if view
+                .seq_entry(sid)
+                .is_none_or(|e| usize::from(e.seq_len) != mature_len)
+            {
+                continue;
+            }
+            checked += 1;
+            if reader
+                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, scratch)
+                .is_err()
+                || scratch.len() != mature_len
+            {
+                continue;
+            }
+            if scratch.as_slice() == mature_residues {
+                return ExactLengthBandScan::ExactMatch {
+                    accession: reader.metadata().get_accession(sid).ok(),
+                };
+            }
+            let exact = mature_residues
+                .iter()
+                .zip(scratch.iter())
+                .filter(|&(a, b)| a == b)
+                .count();
+            if exact.saturating_mul(100) >= mature_len.saturating_mul(90)
+                && best.as_ref().is_none_or(|&(prev_ex, prev_sid, _)| {
+                    exact > prev_ex || (exact == prev_ex && sid < prev_sid)
+                })
+            {
+                best = Some((exact, sid, scratch.clone()));
+            }
+        }
+        ExactLengthBandScan::BestHighIdentity(best)
+    }
+
+    fn scan_fuzzy_length_parent_band(
+        self,
+        seq_range: std::ops::Range<u32>,
+        mature_residues: &[Residue],
+        centroid_pct: f32,
+        scratch: &mut Vec<Residue>,
+    ) -> ClusterParentMatch {
+        let reader = self.reader();
+        let view = reader.index_view();
+        let mature_len = mature_residues.len();
+        let max_len_diff = (mature_len / 20).max(6);
+        let mut cluster_cache = None;
+        let mut best_fuzzy: Option<(f32, SeqId, Vec<Residue>)> = None;
+        let mut checked = 0usize;
+        for raw_id in seq_range.skip(1) {
+            if checked >= MAX_FUZZY_LEN_PARENT_PROBES {
+                break;
+            }
+            let Some(sid) = SeqId::new(raw_id) else {
+                continue;
+            };
+            let Some(e_len) = view.seq_entry(sid).map(|e| usize::from(e.seq_len)) else {
+                continue;
+            };
+            let diff = e_len.abs_diff(mature_len);
+            if diff == 0 || diff > max_len_diff {
+                continue;
+            }
+            checked += 1;
+            if reader
+                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, scratch)
+                .is_err()
+            {
+                continue;
+            }
+            let pair = compute_pairwise_indel_consistent_identity(mature_residues, scratch);
+            let pct = pair.pct_id();
+            if pct >= MIN_PARENT_FITNESS_IDENTITY_PCT
+                && best_fuzzy.as_ref().is_none_or(|&(prev_pct, prev_sid, _)| {
+                    pct.total_cmp(&prev_pct)
+                        .then_with(|| prev_sid.cmp(&sid))
+                        .is_gt()
+                })
+            {
+                best_fuzzy = Some((pct, sid, scratch.clone()));
+            }
+        }
+        if let Some((best_pct, best_sid, best_seq)) = best_fuzzy {
+            ClusterParentMatch::HighIdentityMember {
+                accession: reader.metadata().get_accession(best_sid).ok(),
+                residues: best_seq,
+                pct_id: best_pct,
+            }
+        } else {
+            ClusterParentMatch::CentroidOnly {
+                pct_id: centroid_pct,
+            }
+        }
+    }
+
+    /// Prioritized exact-first bounded cluster parent lookup (`INV-W4A-2`):
+    /// 1. $O(1)$ centroid exact check and pre-resolved `exact_member_anchor` check (`0` scans).
+    /// 2. Band 1: exact-length members (`member_len == mature_len`, cap `64` decodes) with immediate
+    ///    early exit on exact match while tracking highest `>= 90.0%`-id member.
+    /// 3. Band 2: fuzzy-length members (`1 <= |member_len - mature_len| <= max(6, L/20)`, cap `32`
+    ///    decodes) ONLY when Band 1 found neither an exact nor `>= 90.0%`-id member AND the
+    ///    centroid has `< 90.0%` indel-consistent identity or internal indels.
+    fn resolve_cluster_parent_match(
+        self,
+        cid: ClusterId,
+        centroid: &[Residue],
+        mature_residues: &[Residue],
+        full_residues: &[Residue],
+        exact_member_anchor: Option<crate::ExactMemberAnchor>,
+    ) -> ClusterParentMatch {
+        if mature_residues.is_empty() {
+            return ClusterParentMatch::CentroidOnly { pct_id: 0.0 };
+        }
+        if mature_residues == centroid {
+            return ClusterParentMatch::ExactMember {
+                accession: self.lookup_cluster_centroid_accession(cid),
+            };
+        }
+        let reader = self.reader();
+        let Some(meta) = reader.index_view().cluster_meta(cid) else {
+            let pct_id =
+                compute_pairwise_indel_consistent_identity(mature_residues, centroid).pct_id();
+            return ClusterParentMatch::CentroidOnly { pct_id };
+        };
+        let seq_range = meta.seq_id_range();
+        let mut scratch = Vec::new();
+        if let Some(anchor) = exact_member_anchor
+            && seq_range.contains(&anchor.seq_id.get())
+        {
+            let full_verbatim = anchor.match_frame
+                == crate::ExactMemberMatchFrame::FullLengthVerbatim
+                && mature_residues.len() == full_residues.len();
+            let mut anchor_cache = None;
+            if full_verbatim
+                || (reader
+                    .decode_sequence_with_cluster_cache(
+                        anchor.seq_id,
+                        &mut anchor_cache,
+                        &mut scratch,
+                    )
+                    .is_ok()
+                    && scratch == mature_residues)
+            {
+                return ClusterParentMatch::ExactMember {
+                    accession: reader.metadata().get_accession(anchor.seq_id).ok(),
+                };
+            }
+        }
+
+        // Run Band-1 exact-length scan BEFORE pairwise centroid DP so exact WT members found in
+        // Band 1 pay zero Smith-Waterman alignment overhead.
+        let band1 =
+            self.scan_exact_length_parent_band(seq_range.clone(), mature_residues, &mut scratch);
+        if let ExactLengthBandScan::ExactMatch { accession } = band1 {
+            return ClusterParentMatch::ExactMember { accession };
+        }
+
+        let centroid_pair = compute_pairwise_indel_consistent_identity(mature_residues, centroid);
+        let centroid_pct = centroid_pair.pct_id();
+        if let ExactLengthBandScan::BestHighIdentity(Some((best_ex, best_sid, best_seq))) = band1 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "construct mature length <= 16,384 fits losslessly in f32 mantissa"
+            )]
+            let best_pct = (best_ex as f32) * 100.0 / (mature_residues.len() as f32);
+            if centroid_pct < MIN_PARENT_FITNESS_IDENTITY_PCT
+                || centroid_pair.internal_indel_positions > 0
+                || best_pct > centroid_pct + 0.05
+            {
+                return ClusterParentMatch::HighIdentityMember {
+                    accession: reader.metadata().get_accession(best_sid).ok(),
+                    residues: best_seq,
+                    pct_id: best_pct,
+                };
+            }
+            return ClusterParentMatch::CentroidOnly {
+                pct_id: centroid_pct,
+            };
+        }
+
+        if centroid_pct >= MIN_PARENT_FITNESS_IDENTITY_PCT
+            && centroid_pair.internal_indel_positions == 0
+        {
+            return ClusterParentMatch::CentroidOnly {
+                pct_id: centroid_pct,
+            };
+        }
+        self.scan_fuzzy_length_parent_band(seq_range, mature_residues, centroid_pct, &mut scratch)
     }
 
     pub(super) fn resolve_chain_clade_and_epistasis(
@@ -1098,9 +1531,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         else {
             return (Self::no_cluster_extras(is_empty_where), None);
         };
-        let is_exact_vault_member =
-            self.reader()
-                .is_exact_cluster_member(cid, &hoisted.centroid_residues, &chain.residues);
+        let mature_view =
+            resolve_mature_cargo_view_for_fitness(chain, query.intent, eval_in.cleavage_opts);
+        let mature_slice = mature_view.map_or(chain.residues.as_slice(), MatureCargoView::residues);
+        let parent_match = self.resolve_cluster_parent_match(
+            cid,
+            &hoisted.centroid_residues,
+            mature_slice,
+            &chain.residues,
+            eval_in.exact_member_anchor,
+        );
+        let is_exact_vault_member = parent_match.is_exact()
+            || (mature_slice.len() != chain.residues.len()
+                && self.reader().is_exact_cluster_member(
+                    cid,
+                    &hoisted.centroid_residues,
+                    &chain.residues,
+                ));
         // INV-D1-DMS-PARENT-1: only an explicit `--cluster-id` / `--family` reference parent
         // promotes clade divergence to `ULTRACONSERVED_VIOLATION` (`Error`).
         let has_explicit_reference_parent = query.cluster_selector.is_some();
@@ -1130,14 +1577,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &violations,
             ),
         };
-        let mature_view =
-            resolve_mature_cargo_view_for_fitness(chain, query.intent, eval_in.cleavage_opts);
         let clade_outcome = build_single_chain_clade_outcome(
             SingleChainCladeOutcomeInput {
                 chain,
                 mature_view,
                 hoisted: &hoisted,
                 clade_profile: &clade_profile,
+                p3d_opt: pre_resolved_3d,
+                parent_match: &parent_match,
                 aligned_query_cols: aligned_query_cols.as_deref(),
                 centroid_acc: self.lookup_cluster_centroid_accession(cid),
                 unanchored_guard,
@@ -1146,7 +1593,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             violations,
         );
         let gating = hoisted.gating_mode;
-        let ep_rep = hoisted.epistasis_report.clone();
+        let ep_rep = finalize_chain_epistasis_report(
+            &clade_profile,
+            &hoisted,
+            aligned_query_cols.as_deref(),
+        );
         let clade_neff = Some(clade_profile.neff);
         (
             ChainEvolutionaryAnd3dExtras {

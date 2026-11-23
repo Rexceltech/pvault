@@ -750,10 +750,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
         &fx.partial_p3d.resolved_3d.ensemble.state0.quality_q,
         len,
     );
-    assert!(
-        z_vec.iter().any(|&z| z > 1.5),
-        "Experimental crystal loop must carry positive Carugo-Argos B'-factor z-score"
-    );
+    assert!(z_vec.iter().any(|&z| z > 1.5));
     let orphan_audit = evaluate_standalone_3d_rescue_without_cluster(
         &fx.dag1,
         ConstructCompartmentIntent::Cytosolic,
@@ -762,7 +759,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
         &[],
         &[],
     );
-    assert!(!orphan_audit.serp_patches.is_empty());
+    assert!(orphan_audit.serp_patches.is_empty());
 
     let via_cached = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
         dag1_slice,
@@ -804,6 +801,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
         },
         (8, 8),
     );
+    assert!(!via_cached.serp_patches.is_empty());
     assert_eq!(via_cached.serp_patches, via_uncached.serp_patches);
     assert_eq!(
         via_cached.pross_rescue_mutations,

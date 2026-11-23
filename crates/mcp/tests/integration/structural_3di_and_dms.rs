@@ -779,22 +779,24 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
             .any(|v| v["label"].as_str() == Some("Mg2+"))
     );
 
-    // 2. Unanchored parity (`< 90%` centroid identity abstains `construct_fitness` & keeps `apc_background_corrected` gating)
-    assert!(
-        chain0["construct_fitness"].is_null(),
-        "divergent (<90% id) unanchored singleton seed must abstain construct_fitness: {chain0}"
+    // 2. Exact-member parent anchoring (`INV-W4A-2`): exact cluster member anchors to itself
+    //    with 0 mutations, ΔE = 0.0, 100% identity, and `nearly_neutral` even when centroid is < 90% id.
+    let fit = &chain0["construct_fitness"];
+    assert_eq!(
+        fit["mutated_positions"], 0,
+        "exact member fitness: {chain0}"
     );
+    assert_eq!(fit["reference_pct_id"], 100.0);
+    assert_eq!(fit["delta_e_total"], 0.0);
+    assert_eq!(fit["effect_class"], "nearly_neutral");
     assert_eq!(chain0["epistasis_gating_mode"], "apc_background_corrected");
     assert!(
-        sc["diagnostics"]
+        !sc["diagnostics"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["code"] == "fitness_abstained_divergent_parent"
-                || d["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("abstained"))),
-        "expected fitness abstention diagnostic in {:?}",
+            .any(|d| d["code"] == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
+        "exact WT member must never emit destabilizing warning: {:?}",
         sc["diagnostics"]
     );
 

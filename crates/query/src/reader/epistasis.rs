@@ -863,8 +863,12 @@ fn select_top_apc_couplings_from_mi_matrix(
         .filter_map(|(score_rank, ab_packed)| {
             let a = (ab_packed >> 16) as usize;
             let b = (ab_packed & 0xFFFF) as usize;
-            let col_i = CentroidCol0::try_from_usize(ranked_cols[a])?;
-            let col_j = CentroidCol0::try_from_usize(ranked_cols[b])?;
+            let col_i = pvault_core::epistasis::EpistasisColIndex::from_centroid_col0(
+                CentroidCol0::try_from_usize(ranked_cols[a])?,
+            );
+            let col_j = pvault_core::epistasis::EpistasisColIndex::from_centroid_col0(
+                CentroidCol0::try_from_usize(ranked_cols[b])?,
+            );
             let mi_apc_bits = f32::from_bits(!((score_rank >> 32) as u32));
             let raw_mi_bits = f32::from_bits(!((score_rank & 0xFFFF_FFFF) as u32));
             Some(ColumnEpistasisCoupling {
@@ -979,7 +983,7 @@ mod tests {
             "Genuinely co-varying synthetic pair must still emit positive top_couplings"
         );
         assert_eq!(
-            (pos_couplings[0].col_i.get(), pos_couplings[0].col_j.get()),
+            (pos_couplings[0].col_i.raw(), pos_couplings[0].col_j.raw()),
             (0, 1)
         );
         assert!(

@@ -3,8 +3,9 @@
 
 use super::{AuditDiagnosticCode, make_chain_pass_diagnostic};
 use crate::chain_eval::{
-    ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, DomainCompleteness,
-    FitnessEvalOutcome, FitnessVerdict, RescueTrackOutcome, SurfaceCysEval,
+    ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, DeepCladeEvidence,
+    DomainCompleteness, FitnessEvalOutcome, FitnessVerdict, RescueTrackOutcome, ShallowCladeReason,
+    SurfaceCysEval,
 };
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructColumnViolationDto, ConstructDefectKind,
@@ -17,6 +18,35 @@ use pvault_core::biophysics::{
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 use pvault_query::reader::ViolationSeverityTier;
 
+fn append_truncated_globular_domain_diagnostic(
+    chain: &ChainViabilityDto,
+    domain_completeness: DomainCompleteness,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    if let DomainCompleteness::TruncatedFold {
+        broken_native_contacts,
+        native_intra_contacts,
+        aligned_domain_cov_pct,
+    } = domain_completeness
+    {
+        out.push(
+            ConstructDiagnosticItemDto::for_chain_code(
+                chain,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::SurfaceAndDisulfide,
+                None,
+                AuditDiagnosticCode::TruncatedGlobularDomain,
+                format!(
+                    "Construct truncates a contiguous 3D globular domain ({aligned_domain_cov_pct}% domain coverage, severing {broken_native_contacts}/{native_intra_contacts} native Cα <= 8.0 Å intra-domain core contacts; Siddiqui & Barton 1995 DOMAK SV < 50.0)."
+                ),
+            )
+            .with_remediation(
+                "Extend construct termini to encompass the full intact globular domain boundary rather than bisecting its hydrophobic core.",
+            ),
+        );
+    }
+}
+
 pub(super) fn append_chain_surface_and_cys_diagnostics(
     chain: &ChainViabilityDto,
     surface_cys_eval: &SurfaceCysEval,
@@ -25,16 +55,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
     post_sp_cys_count: u16,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    // Wave 3 compile-time exhaustiveness seam; Lane 4A emits DOMAK broken-contact diagnostics here.
-    match domain_completeness {
-        DomainCompleteness::NotApplicable
-        | DomainCompleteness::Complete
-        | DomainCompleteness::TruncatedFold {
-            broken_native_contacts: _,
-            native_intra_contacts: _,
-            aligned_domain_cov_pct: _,
-        } => {}
-    }
+    append_truncated_globular_domain_diagnostic(chain, domain_completeness, out);
     match surface_cys_eval {
         SurfaceCysEval::Audited { .. } => {
             append_chain_3d_surface_diagnostics(
@@ -470,6 +491,7 @@ pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
     pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) biology: ChainBiologyClass,
     pub(super) clade_outcome: &'a CladeEvalOutcome,
+    pub(super) domain_completeness: DomainCompleteness,
     pub(super) pross_outcome:
         &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     pub(super) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
@@ -525,12 +547,19 @@ fn append_clade_violations_diagnostic(
     );
 }
 
-fn append_shallow_clade_diagnostics(
-    chain: &ChainViabilityDto,
-    vault_name: Option<&str>,
+#[derive(Copy, Clone)]
+struct ShallowCladeDiagInfo {
     cluster_homologs: usize,
     aligned_homologs: usize,
     aligned_neff: f32,
+    aligned_pct_id: f32,
+    reason: ShallowCladeReason,
+}
+
+fn append_shallow_clade_diagnostics(
+    chain: &ChainViabilityDto,
+    vault_name: Option<&str>,
+    info: ShallowCladeDiagInfo,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let retry_suffix = if is_uniref30_vault(vault_name) {
@@ -538,14 +567,30 @@ fn append_shallow_clade_diagnostics(
     } else {
         " (retry against a deeper vault such as 'uniref30_2601')"
     };
-    let msg = if cluster_homologs > aligned_homologs {
-        format!(
-            "Primary clade MSA is too shallow for column conservation ({aligned_homologs} aligned homolog(s), aligned Neff = {aligned_neff:.1} <= 1.5, out of {cluster_homologs} matched cluster/vault homolog(s)); clade column conservation check skipped{retry_suffix}."
-        )
-    } else {
-        format!(
-            "Matched cluster is a singleton or shallow clade ({aligned_homologs} aligned homolog(s), aligned Neff = {aligned_neff:.1} <= 1.5); clade column conservation check skipped{retry_suffix}."
-        )
+    let msg = match info.reason {
+        ShallowCladeReason::SingletonOrLowNeff => {
+            if info.cluster_homologs > info.aligned_homologs {
+                format!(
+                    "Primary clade MSA is too shallow for column conservation ({} aligned homolog(s), aligned Neff = {:.1} <= 1.5, out of {} matched cluster/vault homolog(s)); clade column conservation check skipped{retry_suffix}.",
+                    info.aligned_homologs, info.aligned_neff, info.cluster_homologs
+                )
+            } else {
+                format!(
+                    "Matched cluster is a singleton or shallow clade ({} aligned homolog(s), aligned Neff = {:.1} <= 1.5); clade column conservation check skipped{retry_suffix}.",
+                    info.aligned_homologs, info.aligned_neff
+                )
+            }
+        }
+        ShallowCladeReason::TwilightZoneShallowClade => {
+            let min_rows = DeepCladeEvidence::MIN_SAMPLED_ROWS;
+            format!(
+                "Low-identity twilight-zone clade match ({:.1}% identity < {:.1}% threshold) lacks deep evolutionary support ({} aligned homolog(s), aligned Neff = {:.1}; requires Neff >= {PROSS_MIN_NEFF:.1} and >= {min_rows} homologs); clade column conservation check skipped{retry_suffix}.",
+                info.aligned_pct_id,
+                CladeEvalOutcome::TWILIGHT_ZONE_DEEP_CLADE_ID_PCT,
+                info.aligned_homologs,
+                info.aligned_neff,
+            )
+        }
     };
     out.push(ConstructDiagnosticItemDto::for_chain_code(
         chain,
@@ -555,7 +600,13 @@ fn append_shallow_clade_diagnostics(
         AuditDiagnosticCode::CladeConservationSkipped,
         msg,
     ));
-    append_shallow_clade_fitness_skipped(chain, aligned_neff, out);
+    append_shallow_clade_fitness_skipped(
+        chain,
+        info.aligned_neff,
+        info.aligned_pct_id,
+        info.reason,
+        out,
+    );
 }
 
 fn append_no_cluster_diagnostic(
@@ -601,12 +652,27 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             fitness,
             ..
         } => {
-            if violations.is_empty() {
-                let delta_str = fitness
-                    .scored()
-                    .or(chain.construct_fitness.as_ref())
-                    .map(|f| format!(", ΔE = {:+.2}", f.delta_e_total))
-                    .unwrap_or_default();
+            let fitness_destabilizing = matches!(
+                fitness,
+                FitnessEvalOutcome::Scored {
+                    verdict: FitnessVerdict::DeleteriousWarning,
+                    ..
+                }
+            );
+            let fold_truncated = matches!(
+                ctx.domain_completeness,
+                DomainCompleteness::TruncatedFold { .. }
+            );
+            if violations.is_empty() && !fitness_destabilizing && !fold_truncated {
+                let delta_str = match fitness {
+                    FitnessEvalOutcome::Scored {
+                        summary,
+                        verdict: FitnessVerdict::NeutralOrBeneficial,
+                    } if summary.delta_e_total.is_finite() && summary.delta_e_total >= -1.0 => {
+                        format!(", ΔE = {:+.2}", summary.delta_e_total)
+                    }
+                    _ => String::new(),
+                };
                 out.push(make_chain_pass_diagnostic(
                     chain,
                     cat,
@@ -617,7 +683,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
                         chain.homolog_count, chain.neff
                     ),
                 ));
-            } else {
+            } else if !violations.is_empty() {
                 append_clade_violations_diagnostic(chain, violations, out);
             }
             append_fitness_outcome_diagnostic(chain, fitness, out);
@@ -642,13 +708,19 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             cluster_homologs,
             aligned_homologs,
             aligned_neff,
+            aligned_pct_id,
+            reason,
         } => {
             append_shallow_clade_diagnostics(
                 chain,
                 ctx.vault_name,
-                *cluster_homologs,
-                *aligned_homologs,
-                *aligned_neff,
+                ShallowCladeDiagInfo {
+                    cluster_homologs: *cluster_homologs,
+                    aligned_homologs: *aligned_homologs,
+                    aligned_neff: *aligned_neff,
+                    aligned_pct_id: *aligned_pct_id,
+                    reason: *reason,
+                },
                 out,
             );
         }
@@ -693,17 +765,25 @@ fn is_uniref30_vault(vault_name: Option<&str>) -> bool {
 fn append_shallow_clade_fitness_skipped(
     chain: &ChainViabilityDto,
     neff: f32,
+    aligned_pct_id: f32,
+    reason: ShallowCladeReason,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let msg = match reason {
+        ShallowCladeReason::SingletonOrLowNeff => format!(
+            "Mutational ΔE fitness scoring abstained: effective MSA depth Neff = {neff:.1} (<= 1.5 singleton clade threshold; evolutionary epistasis requires homologous sequence depth)."
+        ),
+        ShallowCladeReason::TwilightZoneShallowClade => format!(
+            "Mutational ΔE fitness scoring abstained: low-identity twilight-zone clade match ({aligned_pct_id:.1}% identity < 90.0% parent-reference threshold, aligned Neff = {neff:.1} < {PROSS_MIN_NEFF:.1})."
+        ),
+    };
     out.push(ConstructDiagnosticItemDto::for_chain_code(
         chain,
         ConstructDiagnosticSeverity::Skipped,
         ConstructDiagnosticCategory::EvolutionaryEpistasis,
         None,
         AuditDiagnosticCode::EpistasisFitnessSkipped,
-        format!(
-            "Mutational ΔE fitness scoring abstained: effective MSA depth Neff = {neff:.1} (<= 1.5 singleton clade threshold; evolutionary epistasis requires homologous sequence depth)."
-        ),
+        msg,
     ));
 }
 
@@ -721,20 +801,46 @@ fn append_fitness_outcome_diagnostic(
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
     match fitness {
-        FitnessEvalOutcome::Scored {
-            summary: _,
-            verdict,
-        } => match verdict {
-            FitnessVerdict::NeutralOrBeneficial
-            | FitnessVerdict::DeleteriousInfo
-            | FitnessVerdict::DeleteriousWarning
-            | FitnessVerdict::CatastrophicError => {
-                // Wave 3 compile-time exhaustiveness seam; Lane 4A emits calibrated fitness diagnostics.
+        FitnessEvalOutcome::Scored { summary, verdict } => match verdict {
+            FitnessVerdict::NeutralOrBeneficial | FitnessVerdict::DeleteriousInfo => {}
+            FitnessVerdict::DeleteriousWarning => {
+                let ref_label = format_centroid_label(summary.reference_accession.as_deref());
+                let score_clause =
+                    if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
+                        format!("ΔE = {:+.2} < -1.0", summary.delta_e_total)
+                    } else {
+                        format!(
+                            "ΔE = {:+.2}, ultraconserved site/deletion defect",
+                            summary.delta_e_total
+                        )
+                    };
+                out.push(
+                    ConstructDiagnosticItemDto::for_chain_code(
+                        chain,
+                        ConstructDiagnosticSeverity::Warning,
+                        cat,
+                        None,
+                        AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+                        format!(
+                            "Parent-anchored evolutionary fitness is destabilizing ({score_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; Hopf et al., 2017).",
+                            summary.mutated_positions, summary.reference_pct_id
+                        ),
+                    )
+                    .with_remediation(
+                        "Revert strongly negative evolutionary substitutions at ultraconserved or buried 3D core sites (inspect violations[] or run windowed in-silico DMS to identify stabilizing reversions).",
+                    ),
+                );
             }
         },
         FitnessEvalOutcome::NotApplicable => {}
         FitnessEvalOutcome::AbstainedShallowClade { neff } => {
-            append_shallow_clade_fitness_skipped(chain, *neff, out);
+            append_shallow_clade_fitness_skipped(
+                chain,
+                *neff,
+                0.0,
+                ShallowCladeReason::SingletonOrLowNeff,
+                out,
+            );
         }
         FitnessEvalOutcome::AbstainedLowIdentity {
             aligned_pct_id,
@@ -814,6 +920,41 @@ fn format_pross_skip_message(
     }
 }
 
+fn format_serp_skip_message(
+    serp_outcome: &RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    vault_name: Option<&str>,
+) -> Option<String> {
+    let retry_clause = if is_uniref30_vault(vault_name) {
+        ""
+    } else {
+        "; retry against a deeper vault such as 'uniref30_2601'"
+    };
+    match serp_outcome {
+        RescueTrackOutcome::Skipped(SerpRescueAbstention::NonGlobularFold) => Some(
+            "3D SERp crystallization patch screening skipped: 3D fold authority classified this chain as non-globular / intrinsically disordered (Goldschmidt et al., 2007 applicability domain requires a compact globular fold with patch pLDDT >= 70).".to_owned(),
+        ),
+        RescueTrackOutcome::Skipped(SerpRescueAbstention::MembraneIntent) => Some(
+            "3D SERp crystallization patch screening skipped under Membrane expression intent (Derewenda SERp targets soluble globular crystal-contact loops).".to_owned(),
+        ),
+        RescueTrackOutcome::Skipped(SerpRescueAbstention::ColloidalChargeBlocked) => Some(
+            "3D SERp crystallization patch screening skipped: all candidate patches moved the construct into or deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone (|7.40 - pI| <= 0.50 or |Z| < 1.50).".to_owned(),
+        ),
+        RescueTrackOutcome::Skipped(SerpRescueAbstention::ShallowClade {
+            clade_neff,
+            sampled_rows,
+        }) => Some(format!(
+            "3D SERp crystallization patch screening skipped: primary clade evolutionary depth is too shallow (Neff = {clade_neff:.1} < {PROSS_MIN_NEFF:.1}, {sampled_rows} sampled row(s); Goldschmidt et al., 2007 requires evolutionary conservation alongside surface entropy{retry_clause})."
+        )),
+        RescueTrackOutcome::Skipped(SerpRescueAbstention::OrphanNoCluster) => Some(format!(
+            "3D SERp crystallization patch screening skipped: orphan construct has no homologous cluster (Neff = 1.0 < {PROSS_MIN_NEFF:.1}; Goldschmidt et al., 2007 requires evolutionary conservation alongside surface entropy{retry_clause})."
+        )),
+        RescueTrackOutcome::NotRequested
+        | RescueTrackOutcome::Skipped(SerpRescueAbstention::NoLinked3d)
+        | RescueTrackOutcome::NoneNeeded
+        | RescueTrackOutcome::Proposed(_) => None,
+    }
+}
+
 fn append_rescue_track_diagnostics(
     chain: &ChainViabilityDto,
     ctx: &EvolutionaryDiagnosticsCtx<'_>,
@@ -834,41 +975,15 @@ fn append_rescue_track_diagnostics(
             message,
         ));
     }
-    match ctx.serp_outcome {
-        RescueTrackOutcome::Skipped(SerpRescueAbstention::NonGlobularFold) => {
-            out.push(ConstructDiagnosticItemDto::for_chain_code(
-                chain,
-                ConstructDiagnosticSeverity::Skipped,
-                cat,
-                None,
-                AuditDiagnosticCode::SerpRescueSkipped,
-                "3D SERp crystallization patch screening skipped: 3D fold authority classified this chain as non-globular / intrinsically disordered (Goldschmidt et al., 2007 applicability domain requires a compact globular fold with patch pLDDT >= 70).".to_owned(),
-            ));
-        }
-        RescueTrackOutcome::Skipped(SerpRescueAbstention::MembraneIntent) => {
-            out.push(ConstructDiagnosticItemDto::for_chain_code(
-                chain,
-                ConstructDiagnosticSeverity::Skipped,
-                cat,
-                None,
-                AuditDiagnosticCode::SerpRescueSkipped,
-                "3D SERp crystallization patch screening skipped under Membrane expression intent (Derewenda SERp targets soluble globular crystal-contact loops).".to_owned(),
-            ));
-        }
-        RescueTrackOutcome::Skipped(SerpRescueAbstention::ColloidalChargeBlocked) => {
-            out.push(ConstructDiagnosticItemDto::for_chain_code(
-                chain,
-                ConstructDiagnosticSeverity::Skipped,
-                cat,
-                None,
-                AuditDiagnosticCode::SerpRescueSkipped,
-                "3D SERp crystallization patch screening skipped: all candidate patches moved the construct into or deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone (|7.40 - pI| <= 0.50 or |Z| < 1.50).".to_owned(),
-            ));
-        }
-        RescueTrackOutcome::NotRequested
-        | RescueTrackOutcome::Skipped(SerpRescueAbstention::NoLinked3d)
-        | RescueTrackOutcome::NoneNeeded
-        | RescueTrackOutcome::Proposed(_) => {}
+    if let Some(message) = format_serp_skip_message(ctx.serp_outcome, ctx.vault_name) {
+        out.push(ConstructDiagnosticItemDto::for_chain_code(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            cat,
+            None,
+            AuditDiagnosticCode::SerpRescueSkipped,
+            message,
+        ));
     }
     match (ctx.pross_outcome, ctx.serp_outcome) {
         (RescueTrackOutcome::NoneNeeded, RescueTrackOutcome::NoneNeeded) => {

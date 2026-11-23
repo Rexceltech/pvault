@@ -29,12 +29,11 @@ pub(super) use self::motifs::{
     scan_sequence_motifs_with_projected_3di,
 };
 #[cfg(test)]
+pub(crate) use self::outcomes::{CladeAlignmentStats, CropAbstentionReason, CropReason};
 pub(crate) use self::outcomes::{
-    CladeAlignmentStats, CropAbstentionReason, CropReason, DeepCladeEvidence,
-};
-pub(crate) use self::outcomes::{
-    CladeEvalOutcome, CropDecision, DomainCompleteness, FitnessEvalOutcome, FitnessVerdict,
-    LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome, SurfaceCysEval,
+    CladeEvalOutcome, CropDecision, DeepCladeEvidence, DomainCompleteness, FitnessEvalOutcome,
+    FitnessVerdict, LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome, ShallowCladeReason,
+    SurfaceCysEval,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 
@@ -325,6 +324,64 @@ pub(super) struct EvaluatedChainEvoCrop3d {
     pub(super) crop_abstention_reason: Option<Cow<'static, str>>,
 }
 
+fn populate_domains_and_linkers_from_composite_3d(
+    cargo_residues: &[Residue],
+    projected_domains: &[super::dto::ProjectedDomainTemplateDto],
+    intent: ConstructCompartmentIntent,
+    target_core_bounds: Option<ConstructSpan1>,
+    out: &mut super::linkers_orthologs::ChainDomainsAndLinkers,
+) {
+    let mut sorted: Vec<&super::dto::ProjectedDomainTemplateDto> =
+        projected_domains.iter().collect();
+    sorted.sort_unstable_by_key(|d| (d.query_span.start_1based(), d.query_span.end_1based()));
+
+    let mut non_overlapping: Vec<&super::dto::ProjectedDomainTemplateDto> =
+        Vec::with_capacity(sorted.len());
+    for dom in sorted {
+        let overlaps_prev = non_overlapping
+            .last()
+            .is_some_and(|prev| dom.query_span.start_1based() <= prev.query_span.end_1based());
+        if !overlaps_prev {
+            non_overlapping.push(dom);
+        }
+    }
+    if non_overlapping.len() < 2 {
+        return;
+    }
+
+    let domains: Vec<ConstructDomainSpanDto> = non_overlapping
+        .iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let label = if d.template_accession.is_empty() || d.template_accession == "unknown" {
+                format!("Domain {}", idx + 1)
+            } else {
+                format!("Domain {} ({})", idx + 1, d.template_accession)
+            };
+            ConstructDomainSpanDto {
+                span: d.query_span,
+                source: super::dto::ConstructDomainSource::Domak3d,
+                label,
+            }
+        })
+        .collect();
+    let spans: Vec<ConstructSpan1> = domains.iter().map(|d| d.span).collect();
+    let mut linkers = super::linkers_orthologs::evaluate_3d_anchored_inter_domain_linkers(
+        cargo_residues,
+        &spans,
+        None,
+        intent,
+    );
+    if let Some(core) = target_core_bounds {
+        linkers.retain(|lnk| {
+            lnk.span.start_1based() >= core.start_1based()
+                && lnk.span.end_1based() <= core.end_1based()
+        });
+    }
+    out.domains = domains;
+    out.inter_domain_linkers = linkers;
+}
+
 fn push_outer_membrane_hint_if_absent(compartment_hints: &mut Vec<String>) {
     if !ChainTopologyClass::has_outer_membrane_hint(compartment_hints) {
         compartment_hints.push("outer_membrane".to_owned());
@@ -393,6 +450,7 @@ fn apply_composite_domain_3d_outcome(
     composite: crate::composite_3d::CompositeDomain3dOutcome,
 ) {
     evo_3d.surface_audit = Some(composite.surface_audit);
+    evo_3d.domain_completeness = composite.domain_completeness;
     evo_3d.raw_non_titratable_cys_masked = composite.raw_non_titratable_cys_masked;
     evo_3d.cropped_non_titratable_cys_masked = composite.cropped_non_titratable_cys_masked;
     evo_3d.raw_tail_exposed_free_cysteines = composite.raw_tail_exposed_free_cysteines;
@@ -455,6 +513,7 @@ fn evaluate_single_template_3d_surface_and_rescue<S: VaultStorage>(
             cleavage_opts,
         },
     );
+    evo_3d.domain_completeness = surf_ctx.domain_completeness;
     finalize_chain_evo_3d_surface_and_rescue::<S>(
         evo_3d,
         SingleTemplateRescueInput {
@@ -1313,10 +1372,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &domains_and_linkers.domains,
             domains_and_linkers.inter_domain_linkers,
         );
-        let (epistasis_gating_mode, epistasis) =
-            hoisted_tuple.as_ref().map_or((None, None), |(g, r, _)| {
-                (Some(*g), input.query.include_epistasis.then(|| r.clone()))
-            });
+        let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
+            hoisted_tuple.as_ref(),
+            input.query.include_epistasis,
+            frame.is_bifurcated(),
+            input.builtin_fusion,
+        );
         let (chain_dto, chain_diags) = assemble_and_finalize_chain_viability(
             ChainViabilityBuildParts {
                 input,
@@ -1354,6 +1415,30 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
+fn project_chain_epistasis_for_frame(
+    hoisted_tuple: Option<&HoistedEpistasisTuple>,
+    include_epistasis: bool,
+    is_bifurcated: bool,
+    builtin_fusion: Option<BuiltInFusionTagHit>,
+) -> (
+    Option<pvault_core::epistasis::EpistasisGatingMode>,
+    Option<pvault_core::epistasis::ColumnEpistasisReport>,
+) {
+    let cargo_offset0 = builtin_fusion.map_or(0usize, |hit| {
+        usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
+    });
+    hoisted_tuple.map_or((None, None), |(g, r, _)| {
+        let rep = include_epistasis.then(|| {
+            let mut cloned = r.clone();
+            if is_bifurcated && cargo_offset0 > 0 {
+                cloned.shift_construct_positions(cargo_offset0);
+            }
+            cloned
+        });
+        (Some(*g), rep)
+    })
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn evaluate_chain_domains_and_motifs(
         self,
@@ -1364,13 +1449,29 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         super::linkers_orthologs::ChainDomainsAndLinkers,
         motifs::PartitionedChainMotifs,
     ) {
-        let domains_and_linkers = self.finalize_chain_domains_and_linkers(
+        let mut domains_and_linkers = self.finalize_chain_domains_and_linkers(
             args.input.chain,
             DomainEvalChainContext::from_audit(args.input, args.annotations),
             args.input.spine,
             pre_domak_pdom,
             args.cleavage_profile.target_core_span,
         );
+        // INV-W4A-9: When `.pdom` and single-template DOMAK yield `< 2` domains on a multi-domain
+        // chimera whose composite 3D projection resolved `>= 2` non-overlapping 3D-mapped domains,
+        // populate `domains[]` and re-evaluate cargo-frame `inter_domain_linkers` strictly prior
+        // to bifurcated fusion rebasing (passing `None` for single-template 3D coordinates).
+        if domains_and_linkers.domains.len() < 2
+            && let Some(surf) = args.evo_3d.surface_audit.as_ref()
+            && surf.projected_domains.len() >= 2
+        {
+            populate_domains_and_linkers_from_composite_3d(
+                &args.input.chain.residues,
+                &surf.projected_domains,
+                args.input.query.intent,
+                args.cleavage_profile.target_core_span,
+                &mut domains_and_linkers,
+            );
+        }
         let motifs = partition_and_merge_chain_motifs(
             args.input,
             args.bio,
@@ -1482,6 +1583,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let evo_in = domain_cover::CladeEpistasisEvalInput {
             chain,
             query,
+            exact_member_anchor: input.exact_member_anchor,
             pre_resolved_3d,
             contact_positions: raw_contacts,
             cleavage_opts,

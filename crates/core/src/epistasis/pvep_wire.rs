@@ -223,8 +223,8 @@ impl HoistedClusterEpistasisTable {
             out.extend_from_slice(&nbr.to_le_bytes());
         }
         for c in couplings {
-            out.extend_from_slice(&c.col_i.get().to_le_bytes());
-            out.extend_from_slice(&c.col_j.get().to_le_bytes());
+            out.extend_from_slice(&c.col_i.raw().to_le_bytes());
+            out.extend_from_slice(&c.col_j.raw().to_le_bytes());
         }
         out.extend_from_slice(sections.sparse_slots);
         for &r in &self.centroid_residues {
@@ -544,10 +544,14 @@ fn decode_pvep_couplings(
         let dist = read_f32_le(bytes, f_base + 8);
         let raw_i = read_u16_le(bytes, c_base);
         let raw_j = read_u16_le(bytes, c_base + 2);
-        let col_i = CentroidCol0::new(raw_i)
-            .ok_or_else(|| anyhow::anyhow!("PVEP coupling col_i {raw_i} exceeds Pos0::MAX_RAW"))?;
-        let col_j = CentroidCol0::new(raw_j)
-            .ok_or_else(|| anyhow::anyhow!("PVEP coupling col_j {raw_j} exceeds Pos0::MAX_RAW"))?;
+        let col_i =
+            super::EpistasisColIndex::from_centroid_col0(CentroidCol0::new(raw_i).ok_or_else(
+                || anyhow::anyhow!("PVEP coupling col_i {raw_i} exceeds Pos0::MAX_RAW"),
+            )?);
+        let col_j =
+            super::EpistasisColIndex::from_centroid_col0(CentroidCol0::new(raw_j).ok_or_else(
+                || anyhow::anyhow!("PVEP coupling col_j {raw_j} exceeds Pos0::MAX_RAW"),
+            )?);
         top_couplings.push(ColumnEpistasisCoupling {
             col_i,
             col_j,

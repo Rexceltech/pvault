@@ -71,17 +71,16 @@ pub(crate) enum ProssRescueAbstention {
 }
 
 /// Single-source-of-truth abstention state recorded by the 3D `SERp` crystallization patch evaluator
-/// (`INV-D2-SERP-APPLICABILITY-5`, `INV-W1B-COLLOIDAL-SHARED-6`, Goldschmidt et al. 2007).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// (`INV-D2-SERP-APPLICABILITY-5`, `INV-W1B-COLLOIDAL-SHARED-6`, `INV-W4A-7`, Goldschmidt et al. 2007).
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum SerpRescueAbstention {
-    NonGlobularFold = 1,
-    MembraneIntent = 2,
-    NoLinked3d = 3,
-    ColloidalChargeBlocked = 4,
+    NonGlobularFold,
+    MembraneIntent,
+    NoLinked3d,
+    ColloidalChargeBlocked,
+    ShallowClade { clade_neff: f32, sampled_rows: u16 },
+    OrphanNoCluster,
 }
-
-const _: () = assert!(core::mem::size_of::<Option<SerpRescueAbstention>>() == 1);
 
 pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) precomputed_3d: Option<&'a PrecomputedCluster3d>,
@@ -170,6 +169,7 @@ pub(crate) fn project_msa_cys_his_freq_to_atoms(
 pub(crate) struct Chain3dSurfaceAndContacts {
     pub(crate) contact_positions: Vec<u16>,
     pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
+    pub(crate) domain_completeness: crate::chain_eval::DomainCompleteness,
     pub(crate) raw_non_titratable_cys_masked: u16,
     pub(crate) cropped_non_titratable_cys_masked: u16,
     pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
@@ -1612,6 +1612,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
                 construct_residues,
                 raw_non_titratable_cys_masked: masked_cys,
+                clade_neff: clade_profile.neff,
+                sampled_rows: hoisted.sampled_rows,
                 intent: ctx_3d.intent,
                 fold_authority: ctx_3d.fold_authority,
                 max_patches,
@@ -1821,10 +1823,37 @@ fn finalize_cys_tail_and_surface_assembly(
             &proj,
             &per_res,
         );
+    let construct_len = eval_in.construct_slice.len();
+    let mut domain_completeness = crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(
+        p3d_ctx,
+        &proj,
+        construct_len,
+    );
+    // Split-PDB fragment guard (`INV-W4A-5`): if primary experimental crystal structure is a
+    // fragment (e.g., split-GFP 1..117), verify completeness against the already-resolved parallel
+    // full-length AFDB disorder track at zero extra `.p3d` lookup cost.
+    if !matches!(
+        domain_completeness,
+        crate::chain_eval::DomainCompleteness::TruncatedFold { .. }
+    ) && let Some(afdb) = eval_in.spine_core.afdb_disorder_track.as_ref()
+    {
+        let afdb_comp = crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(
+            afdb.p3d.as_ref(),
+            &afdb.projection,
+            construct_len,
+        );
+        if matches!(
+            afdb_comp,
+            crate::chain_eval::DomainCompleteness::TruncatedFold { .. }
+        ) {
+            domain_completeness = afdb_comp;
+        }
+    }
     assemble_chain_3d_surface_and_contacts(SurfaceAssemblyInputs {
         p3d_ctx,
         construct_residues: eval_in.construct_slice.residues(),
         proj,
+        domain_completeness,
         per_res,
         summary,
         raw_non_titratable_cys_masked,
@@ -1840,6 +1869,7 @@ struct SurfaceAssemblyInputs<'a> {
     p3d_ctx: &'a PrecomputedCluster3d,
     construct_residues: &'a [Residue],
     proj: AtomConstructProjection,
+    domain_completeness: crate::chain_eval::DomainCompleteness,
     per_res: Vec<pvault_3d::ResidueSpatialHotspot>,
     summary: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
     raw_non_titratable_cys_masked: u16,
@@ -1857,6 +1887,7 @@ fn assemble_chain_3d_surface_and_contacts(
         p3d_ctx,
         construct_residues,
         proj,
+        domain_completeness,
         per_res,
         summary: s,
         raw_non_titratable_cys_masked,
@@ -1876,6 +1907,7 @@ fn assemble_chain_3d_surface_and_contacts(
     Chain3dSurfaceAndContacts {
         contact_positions: p3d_ctx.resolved_3d.cofactor_contact_positions.clone(),
         surface_audit: Some(surf),
+        domain_completeness,
         raw_non_titratable_cys_masked,
         cropped_non_titratable_cys_masked,
         raw_tail_exposed_free_cysteines,
@@ -2294,6 +2326,8 @@ struct SerpGuardEvalInput<'a> {
     gap_runs: &'a [pvault_3d::PolymerGapRun],
     construct_residues: &'a [Residue],
     raw_non_titratable_cys_masked: u16,
+    clade_neff: f32,
+    sampled_rows: u16,
     intent: ConstructCompartmentIntent,
     fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
     max_patches: usize,
@@ -2307,6 +2341,17 @@ fn evaluate_serp_with_applicability_guard(
     }
     if inp.fold_authority == Some(crate::crop_3d::GlobularFoldAuthority::NonGlobularExtended) {
         return (Vec::new(), Some(SerpRescueAbstention::NonGlobularFold));
+    }
+    if crate::chain_eval::DeepCladeEvidence::try_new(inp.clade_neff, usize::from(inp.sampled_rows))
+        .is_none()
+    {
+        return (
+            Vec::new(),
+            Some(SerpRescueAbstention::ShallowClade {
+                clade_neff: inp.clade_neff,
+                sampled_rows: inp.sampled_rows,
+            }),
+        );
     }
     let raw_patches = pvault_3d::detect_serp_crystallization_patches_with_gaps(
         inp.atoms0,
@@ -2352,7 +2397,9 @@ fn format_serp_companion_clause(serp_abstention: Option<SerpRescueAbstention>) -
         Some(
             SerpRescueAbstention::NonGlobularFold
             | SerpRescueAbstention::MembraneIntent
-            | SerpRescueAbstention::NoLinked3d,
+            | SerpRescueAbstention::NoLinked3d
+            | SerpRescueAbstention::ShallowClade { .. }
+            | SerpRescueAbstention::OrphanNoCluster,
         ) => "",
     }
 }
@@ -2375,7 +2422,9 @@ fn evaluate_pross_with_depth_gate(
             Some(note),
         );
     }
-    if inp.clade_neff >= PROSS_MIN_NEFF && inp.sampled_rows >= 2 {
+    if crate::chain_eval::DeepCladeEvidence::try_new(inp.clade_neff, usize::from(inp.sampled_rows))
+        .is_some()
+    {
         let ranked = pvault_3d::propose_pross_surface_rescue_ranked(inp.hse_sap_slice, inp.priors);
         if ranked.is_empty() {
             let note = format!(
@@ -2464,7 +2513,11 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
     Option<SerpRescueAbstention>,
 ) {
     let n_degron_audit = evaluate_n_degron_audit(inp.construct_residues);
-    let (Some(p3d_ctx), Some(hse_sap_slice)) = (
+    // Orphan constructs without a matched homologous cluster abstain from SERp under `INV-W4A-7`,
+    // so quaternary/cofactor rescue masks are retained on `StandaloneRescueInput` for caller
+    // parity without invoking orphan SERp mutagenesis.
+    let _ = (inp.quaternary_interface_mask, inp.cofactor_pocket_mask);
+    let (Some(_p3d_ctx), Some(_hse_sap_slice)) = (
         inp.precomputed_3d,
         inp.surf_ctx.cached_active_hse.as_deref(),
     ) else {
@@ -2482,42 +2535,16 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
             Some(SerpRescueAbstention::NoLinked3d),
         );
     };
-    let active_3d_residues = p3d_ctx.active_3d_residues();
-    let atoms0 = &p3d_ctx.atoms0;
-    let (single_clade, single_hoisted) =
-        build_single_sequence_clade_and_hoisted(inp.construct_residues);
-    let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
-        active_3d_residues: &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
-        construct_residues: inp.construct_residues,
-        construct_offset0: 0,
-        clade_profile: &single_clade,
-        hoisted: &single_hoisted,
-        resolved_3d: &p3d_ctx.resolved_3d,
-        projection: inp.surf_ctx.projection.as_ref(),
-        quaternary_interface_mask: Some(inp.quaternary_interface_mask),
-        cofactor_pocket_mask: Some(inp.cofactor_pocket_mask),
-        construct_topology_exclude_mask: Some(&inp.surf_ctx.construct_topo_mask),
-        atom_topology_exclude_mask: Some(&inp.surf_ctx.atom_topo_mask),
-        metal_coordinated_construct_positions: inp
-            .surf_ctx
-            .surface_audit
-            .as_ref()
-            .map(|s| s.metal_coordinated_residues.as_slice()),
-        intent: inp.intent,
-    });
-    let (serp_patches, serp_abstention) =
-        evaluate_serp_with_applicability_guard(&SerpGuardEvalInput {
-            atoms0,
-            hse_sap_slice,
-            priors: &priors,
-            quality_track: p3d_ctx.quality_track(),
-            gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-            construct_residues: inp.construct_residues,
-            raw_non_titratable_cys_masked: inp.surf_ctx.raw_non_titratable_cys_masked,
-            intent: inp.intent,
-            fold_authority: inp.fold_authority,
-            max_patches: 4,
-        });
+    let (serp_patches, serp_abstention) = if inp.intent == ConstructCompartmentIntent::Membrane {
+        (Vec::new(), Some(SerpRescueAbstention::MembraneIntent))
+    } else if inp.fold_authority == Some(crate::crop_3d::GlobularFoldAuthority::NonGlobularExtended)
+    {
+        (Vec::new(), Some(SerpRescueAbstention::NonGlobularFold))
+    } else {
+        // Uniform `DeepCladeEvidence` gate (`INV-W4A-7`): orphan constructs have Neff = 1.0, so
+        // Goldschmidt et al. (2007) SERp abstains cleanly instead of proposing pseudocount mutations.
+        (Vec::new(), Some(SerpRescueAbstention::OrphanNoCluster))
+    };
     let pross_abstention = if inp.antibody_ig_v {
         ProssRescueAbstention::AntibodyIgV
     } else {
@@ -2533,9 +2560,7 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
     } else if serp_abstention == Some(SerpRescueAbstention::NonGlobularFold) {
         "De novo / orphan non-globular target (Neff = 1.0 < 5.0): 3D PROSS and SERp rescue skipped (non-globular fold authority).".to_owned()
     } else {
-        format!(
-            "De novo / orphan target (Neff = 1.0 < 5.0): 3D PROSS surface solubilization skipped (requires homologous MSA depth; retry against 'uniref30_2601'){serp_clause}."
-        )
+        "De novo / orphan target (Neff = 1.0 < 5.0): 3D PROSS surface solubilization and SERp patch screening skipped (requires homologous MSA depth; retry against 'uniref30_2601').".to_owned()
     };
     (
         ConstructRescueReportDto {

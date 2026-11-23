@@ -376,7 +376,7 @@ fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
         ..ConstructFitnessSummary::default()
     };
     assert_eq!(
-        FitnessVerdict::from_summary_neutral(&nan_summary),
+        FitnessVerdict::from_evaluated_summary(&nan_summary),
         FitnessVerdict::NeutralOrBeneficial
     );
     let scored = FitnessEvalOutcome::scored_from_summary(ConstructFitnessSummary::default());
@@ -393,10 +393,27 @@ fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
             FitnessVerdict::NeutralOrBeneficial,
             FitnessVerdict::DeleteriousInfo,
             FitnessVerdict::DeleteriousWarning,
-            FitnessVerdict::CatastrophicError,
         ]
         .len(),
-        4
+        3
+    );
+    let dele_info = ConstructFitnessSummary {
+        delta_e_total: -3.5,
+        effect_class: None,
+        ..ConstructFitnessSummary::default()
+    };
+    assert_eq!(
+        FitnessVerdict::from_evaluated_summary(&dele_info),
+        FitnessVerdict::DeleteriousInfo
+    );
+    let dele_warn = ConstructFitnessSummary {
+        delta_e_total: -3.5,
+        effect_class: Some(pvault_core::epistasis::MutationalEffectClass::Destabilizing),
+        ..ConstructFitnessSummary::default()
+    };
+    assert_eq!(
+        FitnessVerdict::from_evaluated_summary(&dele_warn),
+        FitnessVerdict::DeleteriousWarning
     );
 
     assert_eq!(

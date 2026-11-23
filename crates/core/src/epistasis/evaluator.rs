@@ -330,31 +330,115 @@ impl WindowedDmsReport {
     }
 }
 
-/// Single APC-corrected mutual information co-evolutionary coupling pair `(col_i, col_j)` (`0-based` [`CentroidCol0`]).
+/// Frame-tagged residue coordinate carried in [`ColumnEpistasisCoupling`] (`2 bytes`,
+/// `#[serde(transparent)]`).
+///
+/// Interpreted strictly according to [`ColumnEpistasisReport::coordinate_frame`]:
+/// - [`EpistasisCoordinateFrame::Centroid`]: `0-based` cluster centroid column (`CentroidCol0`, `0..M`).
+/// - [`EpistasisCoordinateFrame::Construct`]: `1-based` construct residue position (`ConstructPos1`, `1..=L`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EpistasisColIndex(u16);
+
+const _: () = assert!(core::mem::size_of::<EpistasisColIndex>() == 2);
+
+impl EpistasisColIndex {
+    /// Wraps a `0-based` cluster centroid column (`CentroidCol0`) for `Centroid`-frame reports.
+    #[inline]
+    #[must_use]
+    pub const fn from_centroid_col0(col: CentroidCol0) -> Self {
+        Self(col.get())
+    }
+
+    /// Wraps a `1-based` construct residue position (`ConstructPos1`) for `Construct`-frame reports.
+    #[inline]
+    #[must_use]
+    pub const fn from_construct_pos1(pos: ConstructPos1) -> Self {
+        Self(pos.get())
+    }
+
+    /// Raw underlying `u16` coordinate integer (0-based in `Centroid` frame, 1-based in `Construct` frame).
+    #[inline]
+    #[must_use]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    /// Raw coordinate as `usize`.
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Returns `Some(CentroidCol0)` strictly when `frame == EpistasisCoordinateFrame::Centroid`.
+    #[inline]
+    #[must_use]
+    pub const fn as_centroid_col0(self, frame: EpistasisCoordinateFrame) -> Option<CentroidCol0> {
+        match frame {
+            EpistasisCoordinateFrame::Centroid => CentroidCol0::new(self.0),
+            EpistasisCoordinateFrame::Construct => None,
+        }
+    }
+
+    /// Returns `Some(ConstructPos1)` strictly when `frame == EpistasisCoordinateFrame::Construct`.
+    #[inline]
+    #[must_use]
+    pub const fn as_construct_pos1(self, frame: EpistasisCoordinateFrame) -> Option<ConstructPos1> {
+        match frame {
+            EpistasisCoordinateFrame::Construct => ConstructPos1::new(self.0),
+            EpistasisCoordinateFrame::Centroid => None,
+        }
+    }
+}
+
+/// Single APC-corrected mutual information co-evolutionary coupling pair `(col_i, col_j)`.
+///
+/// Coordinates are interpreted according to [`ColumnEpistasisReport::coordinate_frame`]:
+/// `0-based` [`CentroidCol0`] in `Centroid` frame, or `1-based` [`ConstructPos1`] in `Construct` frame.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColumnEpistasisCoupling {
-    /// `0-based` cluster centroid column `i` (`0..M`).
-    pub col_i: CentroidCol0,
-    /// `0-based` cluster centroid column `j` (`0..M`).
-    pub col_j: CentroidCol0,
+    /// Coordinate `i` (`0-based` centroid column in `Centroid` frame, `1-based` construct residue in `Construct` frame).
+    pub col_i: EpistasisColIndex,
+    /// Coordinate `j` (`0-based` centroid column in `Centroid` frame, `1-based` construct residue in `Construct` frame).
+    pub col_j: EpistasisColIndex,
     pub raw_mi_bits: f32,
     pub mi_apc_bits: f32,
     pub distance_angstroms: Option<f32>,
 }
 
 impl ColumnEpistasisCoupling {
-    /// Explicit `1-based` centroid column `i` (`1..=M`).
+    /// Explicit `1-based` coordinate `i` (`col_i + 1` in `Centroid` frame; `col_i` in `Construct` frame).
     #[inline]
     #[must_use]
-    pub const fn col_i_1based(self) -> u16 {
-        self.col_i.to_1based().get()
+    pub const fn pos_i_1based(self, frame: EpistasisCoordinateFrame) -> Option<u16> {
+        match frame {
+            EpistasisCoordinateFrame::Centroid => match self.col_i.as_centroid_col0(frame) {
+                Some(c) => Some(c.to_1based().get()),
+                None => None,
+            },
+            EpistasisCoordinateFrame::Construct => match self.col_i.as_construct_pos1(frame) {
+                Some(p) => Some(p.get()),
+                None => None,
+            },
+        }
     }
 
-    /// Explicit `1-based` centroid column `j` (`1..=M`).
+    /// Explicit `1-based` coordinate `j` (`col_j + 1` in `Centroid` frame; `col_j` in `Construct` frame).
     #[inline]
     #[must_use]
-    pub const fn col_j_1based(self) -> u16 {
-        self.col_j.to_1based().get()
+    pub const fn pos_j_1based(self, frame: EpistasisCoordinateFrame) -> Option<u16> {
+        match frame {
+            EpistasisCoordinateFrame::Centroid => match self.col_j.as_centroid_col0(frame) {
+                Some(c) => Some(c.to_1based().get()),
+                None => None,
+            },
+            EpistasisCoordinateFrame::Construct => match self.col_j.as_construct_pos1(frame) {
+                Some(p) => Some(p.get()),
+                None => None,
+            },
+        }
     }
 }
 
@@ -363,10 +447,10 @@ impl ColumnEpistasisCoupling {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EpistasisCoordinateFrame {
-    /// 0-based cluster centroid column coordinates (`CentroidCol0`).
+    /// `0-based` cluster centroid column coordinates (`CentroidCol0`, `0..M`).
     #[default]
     Centroid = 0,
-    /// 0-based query construct residue coordinates projected from centroid columns.
+    /// `1-based` query construct residue coordinates (`ConstructPos1`, `1..=L_construct`).
     Construct = 1,
 }
 
@@ -382,6 +466,109 @@ pub struct ColumnEpistasisReport {
     #[serde(default)]
     pub coordinate_frame: EpistasisCoordinateFrame,
     pub top_couplings: Vec<ColumnEpistasisCoupling>,
+}
+
+impl ColumnEpistasisReport {
+    /// Projects `Centroid`-frame `top_couplings` onto `1-based` construct residue coordinates
+    /// (`1..=L_construct`) using `aligned_query_cols` (`query_idx -> Option<CentroidCol0>`) and
+    /// `expressed_offset0` (`0` for non-fusion chains; cargo start offset for bifurcated fusions).
+    ///
+    /// Drops any coupling pair where either centroid column is unmapped in the construct,
+    /// canonicalizes `col_i < col_j`, and sets `coordinate_frame = EpistasisCoordinateFrame::Construct`
+    /// (`INV-W4A-8`).
+    #[must_use]
+    pub fn project_to_construct_1based(
+        &self,
+        centroid_len: usize,
+        aligned_query_cols: &[Option<CentroidCol0>],
+        expressed_offset0: usize,
+    ) -> Self {
+        let mut projected = self.clone();
+        if projected.coordinate_frame != EpistasisCoordinateFrame::Centroid {
+            return projected;
+        }
+        projected.coordinate_frame = EpistasisCoordinateFrame::Construct;
+        if projected.top_couplings.is_empty() || centroid_len == 0 || aligned_query_cols.is_empty()
+        {
+            projected.top_couplings.clear();
+            return projected;
+        }
+        let mut col_to_pos1: Vec<Option<ConstructPos1>> = vec![None; centroid_len];
+        for (q_idx, &opt_col) in aligned_query_cols.iter().enumerate() {
+            if let Some(col) = opt_col
+                && let Some(slot) = col_to_pos1.get_mut(col.as_usize())
+                && slot.is_none()
+            {
+                *slot = construct_pos1_from_offset(expressed_offset0, q_idx);
+            }
+        }
+        let mut mapped: Vec<ColumnEpistasisCoupling> =
+            Vec::with_capacity(projected.top_couplings.len());
+        for c in &projected.top_couplings {
+            let Some(ci) = c.col_i.as_centroid_col0(EpistasisCoordinateFrame::Centroid) else {
+                continue;
+            };
+            let Some(cj) = c.col_j.as_centroid_col0(EpistasisCoordinateFrame::Centroid) else {
+                continue;
+            };
+            let Some(pi) = col_to_pos1.get(ci.as_usize()).copied().flatten() else {
+                continue;
+            };
+            let Some(pj) = col_to_pos1.get(cj.as_usize()).copied().flatten() else {
+                continue;
+            };
+            if pi == pj {
+                continue;
+            }
+            let (lo, hi) = if pi < pj { (pi, pj) } else { (pj, pi) };
+            mapped.push(ColumnEpistasisCoupling {
+                col_i: EpistasisColIndex::from_construct_pos1(lo),
+                col_j: EpistasisColIndex::from_construct_pos1(hi),
+                raw_mi_bits: c.raw_mi_bits,
+                mi_apc_bits: c.mi_apc_bits,
+                distance_angstroms: c.distance_angstroms,
+            });
+        }
+        projected.top_couplings = mapped;
+        projected
+    }
+
+    /// Shifts `Construct`-frame `1-based` coupling coordinates forward by `offset0` (e.g., cargo-to-expressed
+    /// N-terminal fusion rebasing), dropping any pair that would exceed `u16::MAX` (`INV-W4A-8`).
+    pub fn shift_construct_positions(&mut self, offset0: usize) {
+        if self.coordinate_frame != EpistasisCoordinateFrame::Construct || offset0 == 0 {
+            return;
+        }
+        self.top_couplings.retain_mut(|c| {
+            let Some(pi) = c
+                .col_i
+                .as_construct_pos1(EpistasisCoordinateFrame::Construct)
+            else {
+                return false;
+            };
+            let Some(pj) = c
+                .col_j
+                .as_construct_pos1(EpistasisCoordinateFrame::Construct)
+            else {
+                return false;
+            };
+            let Some(new_i) = usize::from(pi.get())
+                .checked_add(offset0)
+                .and_then(ConstructPos1::try_from_usize)
+            else {
+                return false;
+            };
+            let Some(new_j) = usize::from(pj.get())
+                .checked_add(offset0)
+                .and_then(ConstructPos1::try_from_usize)
+            else {
+                return false;
+            };
+            c.col_i = EpistasisColIndex::from_construct_pos1(new_i);
+            c.col_j = EpistasisColIndex::from_construct_pos1(new_j);
+            true
+        });
+    }
 }
 
 /// Unified request parameters for evaluating a single construct, a batch of candidate
@@ -531,6 +718,7 @@ impl ProjectedMutatedSite {
 pub(super) struct MutatedSitesScan {
     pub(super) sites: Vec<ProjectedMutatedSite>,
     pub(super) total_mutated_positions: u16,
+    pub(super) internal_indel_positions: u16,
     pub(super) aligned_positions: u16,
     pub(super) exact_matches: u16,
     pub(super) delta_e_indep: f32,
@@ -539,14 +727,140 @@ pub(super) struct MutatedSitesScan {
     pub(super) worst_indel: Option<ProjectedIndelDefect>,
 }
 
+/// Exact indel-consistent pairwise sequence identity & mutation counts (`INV-W4A-1`).
+///
+/// Upholds the exact algebraic conservation law:
+/// `exact_matches + total_mutated_positions == alignment_denominator`, where
+/// `alignment_denominator == aligned_positions + internal_indel_positions`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PairwiseIndelIdentity {
+    pub exact_matches: u16,
+    pub aligned_positions: u16,
+    pub internal_indel_positions: u16,
+    pub total_mutated_positions: u16,
+}
+
+impl PairwiseIndelIdentity {
+    /// Indel-consistent alignment denominator (`aligned_positions + internal_indel_positions`).
+    #[inline]
+    #[must_use]
+    pub const fn alignment_denominator(self) -> u16 {
+        self.aligned_positions
+            .saturating_add(self.internal_indel_positions)
+    }
+
+    /// Indel-consistent pairwise identity percentage rounded to 1 decimal place (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    pub fn pct_id_rounded_1dp(self) -> f32 {
+        let denom = self.alignment_denominator();
+        if denom == 0 {
+            0.0
+        } else {
+            ((f32::from(self.exact_matches) * 100.0 / f32::from(denom)) * 10.0).round() / 10.0
+        }
+    }
+
+    /// Unrounded indel-consistent pairwise identity percentage (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    pub fn pct_id(self) -> f32 {
+        let denom = self.alignment_denominator();
+        if denom == 0 {
+            0.0
+        } else {
+            f32::from(self.exact_matches) * 100.0 / f32::from(denom)
+        }
+    }
+}
+
+/// Computes exact indel-consistent glocal pairwise identity and mutation counts between `query`
+/// and `reference` via [`FrameProjection`], counting only internal deletions/insertions strictly
+/// between the first and last aligned columns (`INV-W4A-1`).
+#[must_use]
+pub fn compute_pairwise_indel_consistent_identity(
+    query: &[Residue],
+    reference: &[Residue],
+) -> PairwiseIndelIdentity {
+    if query.is_empty() || reference.is_empty() {
+        return PairwiseIndelIdentity::default();
+    }
+    let proj = FrameProjection::<Construct, Construct>::build(query, reference);
+    if proj.is_exact_sequence_identity() {
+        let n = u16::try_from(query.len()).unwrap_or(u16::MAX);
+        return PairwiseIndelIdentity {
+            exact_matches: n,
+            aligned_positions: n,
+            internal_indel_positions: 0,
+            total_mutated_positions: 0,
+        };
+    }
+    if proj.is_one_to_one() {
+        let n = query.len().min(reference.len());
+        let mut exact = 0u16;
+        for (&a, &b) in query.iter().zip(reference.iter()).take(n) {
+            if a == b {
+                exact = exact.saturating_add(1);
+            }
+        }
+        let aligned = u16::try_from(n).unwrap_or(u16::MAX);
+        return PairwiseIndelIdentity {
+            exact_matches: exact,
+            aligned_positions: aligned,
+            internal_indel_positions: 0,
+            total_mutated_positions: aligned.saturating_sub(exact),
+        };
+    }
+    let mut exact = 0u16;
+    let mut aligned = 0u16;
+    let mut internal_indels = 0u16;
+    let mut prev: Option<(usize, usize)> = None;
+    for (r_idx, &ref_aa) in reference.iter().enumerate() {
+        let Some(q_pos) = proj.project_back_raw_0based(r_idx) else {
+            continue;
+        };
+        let q_idx = q_pos.as_usize();
+        let Some(&q_aa) = query.get(q_idx) else {
+            continue;
+        };
+        aligned = aligned.saturating_add(1);
+        if q_aa == ref_aa {
+            exact = exact.saturating_add(1);
+        }
+        if let Some((prev_q, prev_r)) = prev {
+            let del_gap = r_idx.saturating_sub(prev_r + 1);
+            let ins_gap = q_idx.saturating_sub(prev_q + 1);
+            internal_indels = internal_indels
+                .saturating_add(u16::try_from(del_gap).unwrap_or(u16::MAX))
+                .saturating_add(u16::try_from(ins_gap).unwrap_or(u16::MAX));
+        }
+        prev = Some((q_idx, r_idx));
+    }
+    let subs = aligned.saturating_sub(exact);
+    PairwiseIndelIdentity {
+        exact_matches: exact,
+        aligned_positions: aligned,
+        internal_indel_positions: internal_indels,
+        total_mutated_positions: subs.saturating_add(internal_indels),
+    }
+}
+
 impl MutatedSitesScan {
     #[inline]
     #[must_use]
+    fn alignment_denominator(&self) -> u16 {
+        self.aligned_positions
+            .saturating_add(self.internal_indel_positions)
+    }
+
+    #[inline]
+    #[must_use]
     fn aligned_pct_id(&self) -> f32 {
-        if self.aligned_positions == 0 {
+        let denom = self.alignment_denominator();
+        if denom == 0 {
             0.0
         } else {
-            f32::from(self.exact_matches) * 100.0 / f32::from(self.aligned_positions)
+            f32::from(self.exact_matches) * 100.0 / f32::from(denom)
         }
     }
 }
@@ -992,15 +1306,64 @@ impl HoistedClusterEpistasisTable {
         self.finalize_construct_fitness_summary(&scan)
     }
 
+    /// Evaluates `construct_residues` anchored relative to a high-identity cluster member
+    /// `parent_residues` using the additive Potts/EVmutation state function
+    /// $\Delta E(\sigma_{\text{mut}} \mid \sigma_{\text{parent}}) = E(\sigma_{\text{mut}}) - E(\sigma_{\text{parent}})$
+    /// (`Hopf et al. 2017`; `INV-W4A-1`, `INV-W4A-3`), with zero MSA re-hoisting.
+    #[must_use]
+    pub fn evaluate_construct_relative_to_parent_glocal(
+        &self,
+        construct_residues: &[Residue],
+        parent_residues: &[Residue],
+    ) -> ConstructFitnessSummary {
+        let c_len = self.centroid_residues.len();
+        if c_len == 0
+            || construct_residues.is_empty()
+            || parent_residues.is_empty()
+            || self.dms_delta_e.len() != c_len
+        {
+            return ConstructFitnessSummary::default();
+        }
+        let pair_id =
+            compute_pairwise_indel_consistent_identity(construct_residues, parent_residues);
+        let reference_pct_id = pair_id.pct_id_rounded_1dp();
+        if pair_id.total_mutated_positions == 0 && pair_id.aligned_positions > 0 {
+            return ConstructFitnessSummary {
+                mutated_positions: 0,
+                delta_e_indep: 0.0,
+                delta_e_epistatic: 0.0,
+                delta_e_total: 0.0,
+                effect_class: Some(MutationalEffectClass::NearlyNeutral),
+                reference_accession: None,
+                reference_pct_id,
+            };
+        }
+        let mut_fit = self.evaluate_construct_residues_glocal(construct_residues);
+        let parent_fit = self.evaluate_construct_residues_glocal(parent_residues);
+        let delta_e_indep = mut_fit.delta_e_indep - parent_fit.delta_e_indep;
+        let delta_e_epistatic = mut_fit.delta_e_epistatic - parent_fit.delta_e_epistatic;
+        let delta_e_total = delta_e_indep + delta_e_epistatic;
+        ConstructFitnessSummary {
+            mutated_positions: pair_id.total_mutated_positions,
+            delta_e_indep,
+            delta_e_epistatic,
+            delta_e_total,
+            effect_class: (pair_id.alignment_denominator() > 0)
+                .then(|| MutationalEffectClass::from_delta_e(delta_e_total)),
+            reference_accession: None,
+            reference_pct_id,
+        }
+    }
+
     fn finalize_construct_fitness_summary(
         &self,
         scan: &MutatedSitesScan,
     ) -> ConstructFitnessSummary {
-        let reference_pct_id = if scan.aligned_positions == 0 {
+        let alignment_denom = scan.alignment_denominator();
+        let reference_pct_id = if alignment_denom == 0 {
             0.0
         } else {
-            ((f32::from(scan.exact_matches) * 100.0 / f32::from(scan.aligned_positions)) * 10.0)
-                .round()
+            ((f32::from(scan.exact_matches) * 100.0 / f32::from(alignment_denom)) * 10.0).round()
                 / 10.0
         };
         if scan.total_mutated_positions == 0 && scan.delta_e_indep == 0.0 {
@@ -1530,6 +1893,7 @@ impl HoistedClusterEpistasisTable {
                 MutatedSitesScan {
                     sites: Vec::new(),
                     total_mutated_positions: 0,
+                    internal_indel_positions: 0,
                     aligned_positions: exact_len,
                     exact_matches: exact_len,
                     delta_e_indep: 0.0,
@@ -1576,6 +1940,7 @@ impl HoistedClusterEpistasisTable {
             return MutatedSitesScan {
                 sites: Vec::new(),
                 total_mutated_positions: 0,
+                internal_indel_positions: 0,
                 aligned_positions: exact_len,
                 exact_matches: exact_len,
                 delta_e_indep: 0.0,
@@ -1665,6 +2030,7 @@ impl HoistedClusterEpistasisTable {
         MutatedSitesScan {
             sites,
             total_mutated_positions,
+            internal_indel_positions: 0,
             aligned_positions,
             exact_matches,
             delta_e_indep,
@@ -1765,6 +2131,7 @@ impl HoistedClusterEpistasisTable {
         MutatedSitesScan {
             sites,
             total_mutated_positions,
+            internal_indel_positions: 0,
             aligned_positions,
             exact_matches,
             delta_e_indep,
@@ -1833,6 +2200,8 @@ impl HoistedClusterEpistasisTable {
                 && scored_end < last
             {
                 let run_len = u16::try_from(scored_end - scored_start + 1).unwrap_or(u16::MAX);
+                scan.internal_indel_positions =
+                    scan.internal_indel_positions.saturating_add(run_len);
                 scan.total_mutated_positions = scan.total_mutated_positions.saturating_add(run_len);
                 for del_col in scored_start..=scored_end {
                     if self
@@ -1891,6 +2260,9 @@ impl HoistedClusterEpistasisTable {
                 span,
             );
             scan.delta_e_indep += penalty;
+            scan.internal_indel_positions = scan
+                .internal_indel_positions
+                .saturating_add(span.inserted_len);
             scan.total_mutated_positions = scan
                 .total_mutated_positions
                 .saturating_add(span.inserted_len);
@@ -2598,12 +2970,20 @@ impl HoistedClusterEpistasisTable {
         ctx: &PreparedDmsWindowContext,
     ) -> Vec<(usize, usize, f32)> {
         let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+        let frame = self.epistasis_report.coordinate_frame;
         for c in &self.epistasis_report.top_couplings {
             if !c.mi_apc_bits.is_finite() || c.mi_apc_bits <= 0.0 {
                 continue;
             }
-            let ci = c.col_i.as_usize();
-            let cj = c.col_j.as_usize();
+            let Some((ci0, cj0)) = c
+                .col_i
+                .as_centroid_col0(frame)
+                .zip(c.col_j.as_centroid_col0(frame))
+            else {
+                continue;
+            };
+            let ci = ci0.as_usize();
+            let cj = cj0.as_usize();
             let (lo, hi) = if ci <= cj { (ci, cj) } else { (cj, ci) };
             let in_window = ctx
                 .targets

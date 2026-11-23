@@ -530,6 +530,7 @@ fn wave0_outcomes_shallow_homolog_reconciliation_and_low_coverage_fitness() {
         cluster_homologs: 40,
         aligned_homologs: 40,
         aligned_neff: 25.0,
+        aligned_pct_id: 95.0,
         violations: Vec::new(),
         fitness: FitnessEvalOutcome::AbstainedLowCoverage {
             aligned_cov_pct: 42.5,

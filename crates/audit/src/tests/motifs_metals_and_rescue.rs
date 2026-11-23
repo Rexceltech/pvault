@@ -684,8 +684,12 @@ fn wave5_contact_3d_gating_enforces_seq_sep_and_falls_back_when_zero_couplings_p
 
     // Case 1: Only local (0, 2) and distant (0, 10) couplings -> 0 pass 3D contact gate -> must preserve APC fallback!
     let mk_pair = |i: u16, j: u16, d: f32| pvault_core::epistasis::ColumnEpistasisCoupling {
-        col_i: CentroidCol0::new(i).expect("col_i"),
-        col_j: CentroidCol0::new(j).expect("col_j"),
+        col_i: pvault_core::epistasis::EpistasisColIndex::from_centroid_col0(
+            CentroidCol0::new(i).expect("col_i"),
+        ),
+        col_j: pvault_core::epistasis::EpistasisColIndex::from_centroid_col0(
+            CentroidCol0::new(j).expect("col_j"),
+        ),
         raw_mi_bits: 0.45,
         mi_apc_bits: 0.32,
         distance_angstroms: Some(d),
@@ -715,8 +719,8 @@ fn wave5_contact_3d_gating_enforces_seq_sep_and_falls_back_when_zero_couplings_p
         pvault_core::epistasis::EpistasisGatingMode::Contact3dGated
     );
     assert_eq!(hoisted.epistasis_report.top_couplings.len(), 1);
-    assert_eq!(hoisted.epistasis_report.top_couplings[0].col_i.get(), 0);
-    assert_eq!(hoisted.epistasis_report.top_couplings[0].col_j.get(), 5);
+    assert_eq!(hoisted.epistasis_report.top_couplings[0].col_i.raw(), 0);
+    assert_eq!(hoisted.epistasis_report.top_couplings[0].col_j.raw(), 5);
 }
 
 #[test]

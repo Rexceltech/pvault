@@ -90,6 +90,8 @@ fn wave3b_vault_aware_retry_hints_omit_uniref30_when_active_vault_is_uniref30() 
         cluster_homologs: 1,
         aligned_homologs: 1,
         aligned_neff: 1.0,
+        aligned_pct_id: 95.0,
+        reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
     };
     let shallow_pross = Some(ProssRescueAbstention::ShallowClade {
         clade_neff: 2.1,

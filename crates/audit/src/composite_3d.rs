@@ -8,8 +8,8 @@
 //! fabricating cross-domain 3D contacts across unmodeled linkers.
 
 use crate::chain_eval::{
-    CachedDomainEvoEntry, PrecomputedChainSpine, RescueReportMeta, RescueTrackOutcome,
-    compute_domain_cover_windows,
+    CachedDomainEvoEntry, DeepCladeEvidence, DomainCompleteness, PrecomputedChainSpine,
+    RescueReportMeta, RescueTrackOutcome, compute_domain_cover_windows,
 };
 use crate::crop_3d::{GlobularFoldAuthority, classify_effective_3d_fold_authority};
 use crate::dto::{ChainSurfaceAuditDto, ConstructAuditQuery, ProjectedDomainTemplateDto};
@@ -40,6 +40,7 @@ const MIN_COMPOSITE_DOMAIN_IDENTITY_PCT: u8 = 40;
 /// Unified output of multi-domain chimera composite per-domain `.p3d` projection.
 pub(crate) struct CompositeDomain3dOutcome {
     pub(crate) surface_audit: ChainSurfaceAuditDto,
+    pub(crate) domain_completeness: DomainCompleteness,
     pub(crate) raw_non_titratable_cys_masked: u16,
     pub(crate) cropped_non_titratable_cys_masked: u16,
     pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
@@ -231,6 +232,8 @@ fn evaluate_window_template_admission(
     let template_res = p3d.active_3d_residues();
     let mut mapped = 0usize;
     let mut exact = 0usize;
+    let mut first_mapped_q: Option<usize> = None;
+    let mut last_mapped_q: Option<usize> = None;
     for (q_idx, &q_res) in win_slice.iter().enumerate() {
         if let Some(a_idx) = proj.construct_to_atom.get(q_idx).copied().flatten()
             && let Some(&t_res) = template_res.get(a_idx)
@@ -239,6 +242,8 @@ fn evaluate_window_template_admission(
             if t_res == q_res {
                 exact += 1;
             }
+            first_mapped_q.get_or_insert(q_idx);
+            last_mapped_q = Some(q_idx);
         }
     }
     if mapped < MIN_COMPOSITE_DOMAIN_LEN || mapped * 2 < win_len {
@@ -248,10 +253,19 @@ fn evaluate_window_template_admission(
     if identity_pct < MIN_COMPOSITE_DOMAIN_IDENTITY_PCT {
         return None;
     }
-    let query_span = ConstructSpan1::from_raw_1based(
-        u16::try_from(win_s0.saturating_add(1)).ok()?,
-        u16::try_from(win_e0).ok()?,
-    )?;
+    // Tight 3D-mapped construct residue bounds (`INV-W4A-9`): exclude `±4 aa` window flank slack
+    // so inter-domain `(G4S)n` linkers are never truncated or erased.
+    let (span_s1, span_e1) = match first_mapped_q.zip(last_mapped_q) {
+        Some((fq, lq)) => (
+            u16::try_from(win_s0.saturating_add(fq).saturating_add(1)).ok()?,
+            u16::try_from(win_s0.saturating_add(lq).saturating_add(1)).ok()?,
+        ),
+        None => (
+            u16::try_from(win_s0.saturating_add(1)).ok()?,
+            u16::try_from(win_e0).ok()?,
+        ),
+    };
+    let query_span = ConstructSpan1::from_raw_1based(span_s1, span_e1)?;
     let template_accession = p3d
         .resolved_3d
         .primary_accession
@@ -515,16 +529,36 @@ struct CompositeRescueMergeInput<'a> {
     max_patches: usize,
 }
 
+#[derive(Copy, Clone)]
+struct CompositeSerpDepthSummary {
+    any_globular_domain: bool,
+    any_globular_deep_clade: bool,
+    any_real_clade: bool,
+    max_shallow_neff: f32,
+    max_shallow_rows: u16,
+}
+
 fn merge_composite_serp_patches(
     mut all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)>,
-    any_globular_domain: bool,
+    depth: CompositeSerpDepthSummary,
     inp: &CompositeRescueMergeInput<'_>,
 ) -> (Vec<pvault_3d::SerpPatchDto>, Option<SerpRescueAbstention>) {
     if inp.intent == ConstructCompartmentIntent::Membrane {
         return (Vec::new(), Some(SerpRescueAbstention::MembraneIntent));
     }
-    if !any_globular_domain {
+    if !depth.any_globular_domain {
         return (Vec::new(), Some(SerpRescueAbstention::NonGlobularFold));
+    }
+    if !depth.any_globular_deep_clade {
+        let abstention = if depth.any_real_clade {
+            SerpRescueAbstention::ShallowClade {
+                clade_neff: depth.max_shallow_neff.max(1.0),
+                sampled_rows: depth.max_shallow_rows,
+            }
+        } else {
+            SerpRescueAbstention::OrphanNoCluster
+        };
+        return (Vec::new(), Some(abstention));
     }
     all_scored_serp.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
@@ -639,6 +673,107 @@ fn merge_composite_pross_mutations(
     }
 }
 
+struct CompositeDomainRescueAccumulator {
+    all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)>,
+    all_ranked_pross: Vec<pvault_3d::ProssRescueMutationDto>,
+    serp_depth: CompositeSerpDepthSummary,
+    any_pross_qualified: bool,
+}
+
+impl Default for CompositeDomainRescueAccumulator {
+    fn default() -> Self {
+        Self {
+            all_scored_serp: Vec::new(),
+            all_ranked_pross: Vec::new(),
+            serp_depth: CompositeSerpDepthSummary {
+                any_globular_domain: false,
+                any_globular_deep_clade: false,
+                any_real_clade: false,
+                max_shallow_neff: 0.0,
+                max_shallow_rows: 0,
+            },
+            any_pross_qualified: false,
+        }
+    }
+}
+
+fn accumulate_single_domain_rescue_tracks(
+    dom: &EvaluatedDomainWindow<'_>,
+    inp: &CompositeRescueMergeInput<'_>,
+    acc: &mut CompositeDomainRescueAccumulator,
+) {
+    let win_slice = &inp.construct_residues[dom.admitted.win_s0..dom.admitted.win_e0];
+    let p3d = dom.admitted.p3d.as_ref();
+    let active_3d = p3d.active_3d_residues();
+    let atoms0 = &p3d.atoms0;
+
+    let fallback_evo;
+    let (clade_profile, hoisted, has_real_clade) = if let Some(evo) = dom.admitted.cached_evo {
+        acc.serp_depth.any_real_clade = true;
+        (&evo.clade_profile, &evo.hoisted, true)
+    } else {
+        fallback_evo = build_single_sequence_clade_and_hoisted(win_slice);
+        (&fallback_evo.0, &fallback_evo.1, false)
+    };
+    let deep_clade = has_real_clade
+        && DeepCladeEvidence::try_new(clade_profile.neff, usize::from(hoisted.sampled_rows))
+            .is_some();
+
+    let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+        active_3d_residues: &active_3d[..atoms0.len().min(active_3d.len())],
+        construct_residues: win_slice,
+        construct_offset0: dom.admitted.win_s0,
+        clade_profile,
+        hoisted,
+        resolved_3d: &p3d.resolved_3d,
+        projection: Some(&dom.admitted.proj),
+        quaternary_interface_mask: Some(inp.quaternary_interface_mask),
+        cofactor_pocket_mask: Some(inp.merged_cofactor_pocket_mask),
+        construct_topology_exclude_mask: Some(inp.full_topo_mask),
+        atom_topology_exclude_mask: Some(&dom.atom_topo_mask),
+        metal_coordinated_construct_positions: Some(inp.merged_metal_positions),
+        intent: inp.intent,
+    });
+
+    if dom.fold_authority != GlobularFoldAuthority::NonGlobularExtended {
+        acc.serp_depth.any_globular_domain = true;
+        if deep_clade {
+            acc.serp_depth.any_globular_deep_clade = true;
+            if inp.intent != ConstructCompartmentIntent::Membrane {
+                acc.all_scored_serp
+                    .extend(pvault_3d::detect_serp_crystallization_patches_scored(
+                        atoms0,
+                        &dom.per_res,
+                        &priors,
+                        p3d.quality_track(),
+                        &p3d.resolved_3d.ensemble.state0.gap_runs,
+                    ));
+            }
+        }
+    }
+
+    if deep_clade {
+        acc.any_pross_qualified = true;
+        acc.all_ranked_pross
+            .extend(pvault_3d::propose_pross_surface_rescue_ranked(
+                &dom.per_res,
+                &priors,
+            ));
+    } else if has_real_clade
+        && match clade_profile
+            .neff
+            .total_cmp(&acc.serp_depth.max_shallow_neff)
+        {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => hoisted.sampled_rows > acc.serp_depth.max_shallow_rows,
+            std::cmp::Ordering::Less => false,
+        }
+    {
+        acc.serp_depth.max_shallow_neff = clade_profile.neff;
+        acc.serp_depth.max_shallow_rows = hoisted.sampled_rows;
+    }
+}
+
 fn evaluate_composite_multidomain_rescue(
     inp: &CompositeRescueMergeInput<'_>,
 ) -> (
@@ -647,81 +782,18 @@ fn evaluate_composite_multidomain_rescue(
     Option<SerpRescueAbstention>,
 ) {
     let n_degron_audit = evaluate_n_degron_audit(inp.construct_residues);
-    let mut all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)> = Vec::new();
-    let mut any_globular_domain = false;
-    let mut all_ranked_pross: Vec<pvault_3d::ProssRescueMutationDto> = Vec::new();
-    let mut any_pross_qualified = false;
-    let mut max_shallow_neff = 0.0_f32;
-    let mut max_shallow_rows = 0_u16;
-
+    let mut acc = CompositeDomainRescueAccumulator::default();
     for dom in inp.evaluated_domains {
-        let win_slice = &inp.construct_residues[dom.admitted.win_s0..dom.admitted.win_e0];
-        let p3d = dom.admitted.p3d.as_ref();
-        let active_3d = p3d.active_3d_residues();
-        let atoms0 = &p3d.atoms0;
-
-        let fallback_evo;
-        let (clade_profile, hoisted, has_real_clade) = if let Some(evo) = dom.admitted.cached_evo {
-            (&evo.clade_profile, &evo.hoisted, true)
-        } else {
-            fallback_evo = build_single_sequence_clade_and_hoisted(win_slice);
-            (&fallback_evo.0, &fallback_evo.1, false)
-        };
-
-        let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
-            active_3d_residues: &active_3d[..atoms0.len().min(active_3d.len())],
-            construct_residues: win_slice,
-            construct_offset0: dom.admitted.win_s0,
-            clade_profile,
-            hoisted,
-            resolved_3d: &p3d.resolved_3d,
-            projection: Some(&dom.admitted.proj),
-            quaternary_interface_mask: Some(inp.quaternary_interface_mask),
-            cofactor_pocket_mask: Some(inp.merged_cofactor_pocket_mask),
-            construct_topology_exclude_mask: Some(inp.full_topo_mask),
-            atom_topology_exclude_mask: Some(&dom.atom_topo_mask),
-            metal_coordinated_construct_positions: Some(inp.merged_metal_positions),
-            intent: inp.intent,
-        });
-
-        if dom.fold_authority != GlobularFoldAuthority::NonGlobularExtended {
-            any_globular_domain = true;
-            if inp.intent != ConstructCompartmentIntent::Membrane {
-                all_scored_serp.extend(pvault_3d::detect_serp_crystallization_patches_scored(
-                    atoms0,
-                    &dom.per_res,
-                    &priors,
-                    p3d.quality_track(),
-                    &p3d.resolved_3d.ensemble.state0.gap_runs,
-                ));
-            }
-        }
-
-        if has_real_clade && clade_profile.neff >= PROSS_MIN_NEFF && hoisted.sampled_rows >= 2 {
-            any_pross_qualified = true;
-            all_ranked_pross.extend(pvault_3d::propose_pross_surface_rescue_ranked(
-                &dom.per_res,
-                &priors,
-            ));
-        } else if has_real_clade
-            && match clade_profile.neff.total_cmp(&max_shallow_neff) {
-                std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => hoisted.sampled_rows > max_shallow_rows,
-                std::cmp::Ordering::Less => false,
-            }
-        {
-            max_shallow_neff = clade_profile.neff;
-            max_shallow_rows = hoisted.sampled_rows;
-        }
+        accumulate_single_domain_rescue_tracks(dom, inp, &mut acc);
     }
 
     let (serp_patches, serp_abstention) =
-        merge_composite_serp_patches(all_scored_serp, any_globular_domain, inp);
+        merge_composite_serp_patches(acc.all_scored_serp, acc.serp_depth, inp);
     let (pross_rescue_mutations, pross_abstention, rescue_note) = merge_composite_pross_mutations(
-        all_ranked_pross,
-        any_pross_qualified,
-        max_shallow_neff,
-        max_shallow_rows,
+        acc.all_ranked_pross,
+        acc.any_pross_qualified,
+        acc.serp_depth.max_shallow_neff,
+        acc.serp_depth.max_shallow_rows,
         serp_abstention,
         inp,
     );
@@ -752,10 +824,45 @@ struct CompositeWindowAccumulators {
     verified_3d_cofactors: Vec<CofactorCode>,
     cofactor_pocket_mask: Vec<bool>,
     surf_acc: CompositeSurfaceAccumulator,
+    domain_completeness: DomainCompleteness,
     raw_non_titratable_cys_masked: u16,
     cropped_non_titratable_cys_masked: u16,
     raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     raw_tail_buried_free_cysteines_count: u16,
+}
+
+fn merge_domain_completeness(
+    cur: DomainCompleteness,
+    incoming: DomainCompleteness,
+) -> DomainCompleteness {
+    match (cur, incoming) {
+        (
+            DomainCompleteness::TruncatedFold {
+                broken_native_contacts: cb,
+                aligned_domain_cov_pct: cc,
+                ..
+            },
+            DomainCompleteness::TruncatedFold {
+                broken_native_contacts: ib,
+                aligned_domain_cov_pct: ic,
+                ..
+            },
+        ) => {
+            if ib > cb || (ib == cb && ic < cc) {
+                incoming
+            } else {
+                cur
+            }
+        }
+        (trunc @ DomainCompleteness::TruncatedFold { .. }, _)
+        | (_, trunc @ DomainCompleteness::TruncatedFold { .. }) => trunc,
+        (DomainCompleteness::Complete, _) | (_, DomainCompleteness::Complete) => {
+            DomainCompleteness::Complete
+        }
+        (DomainCompleteness::NotApplicable, DomainCompleteness::NotApplicable) => {
+            DomainCompleteness::NotApplicable
+        }
+    }
 }
 
 fn accumulate_window_cys_and_tail(
@@ -806,7 +913,70 @@ fn accumulate_window_cys_and_tail(
     }
 }
 
+fn evaluate_window_domain_completeness(
+    p3d: &PrecomputedCluster3d,
+    afdb_disorder: Option<&PrecomputedCluster3d>,
+    proj: &AtomConstructProjection,
+    win_slice: &[Residue],
+) -> DomainCompleteness {
+    let mut win_comp = crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(
+        p3d,
+        proj,
+        win_slice.len(),
+    );
+    if !matches!(win_comp, DomainCompleteness::TruncatedFold { .. })
+        && let Some(afdb) = afdb_disorder
+    {
+        let afdb_proj = AtomConstructProjection::build(afdb, win_slice);
+        let afdb_comp = crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(
+            afdb,
+            &afdb_proj,
+            win_slice.len(),
+        );
+        win_comp = merge_domain_completeness(win_comp, afdb_comp);
+    }
+    win_comp
+}
+
+type AdmittedWindowMatch<'a> = (
+    Domain3dRef<'a>,
+    Option<Domain3dRef<'a>>,
+    AtomConstructProjection,
+    ProjectedDomainTemplateDto,
+);
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn resolve_window_dual_track_match<'a>(
+        self,
+        win_slice: &[Residue],
+        win_s0: usize,
+        win_e0: usize,
+        target_cid: Option<pvault_core::types::ClusterId>,
+        structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
+    ) -> Option<AdmittedWindowMatch<'a>> {
+        let resolved =
+            self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
+                header: "",
+                construct_slice: PolypeptideSlice::cropped(win_slice),
+                sp_override: SignalPeptideOverride::curated_flag(false),
+                target_cid,
+                exact_member_anchor: None,
+                structural_hits,
+            });
+        let arc_p3d = resolved.primary_3d?;
+        let (proj, provenance) =
+            evaluate_window_template_admission(&arc_p3d, win_slice, win_s0, win_e0)?;
+        let afdb_disorder_3d = resolved
+            .afdb_disorder_track
+            .map(|t| Domain3dRef::Shared(t.p3d));
+        Some((
+            Domain3dRef::Shared(arc_p3d),
+            afdb_disorder_3d,
+            proj,
+            provenance,
+        ))
+    }
+
     fn merge_window_holo_cofactors(
         self,
         p3d: &PrecomputedCluster3d,
@@ -923,6 +1093,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         });
 
         accumulate_window_cys_and_tail(&dom, shared, &per_res, acc);
+        let win_comp =
+            evaluate_window_domain_completeness(p3d, afdb_disorder, &dom.proj, win_slice);
+        acc.domain_completeness = merge_domain_completeness(acc.domain_completeness, win_comp);
         let win_surf = dom.proj.project_surface_summary(summary, win_slice);
         let fold_authority = classify_effective_3d_fold_authority(p3d, afdb_disorder);
         acc.surf_acc
@@ -952,30 +1125,32 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             // exact `A-linker-B` vs. `B-linker-A` permutation invariance, domain-frame
             // `INV-3D-TEMPLATE-TIER-RANK-1` tiering, and `INV-3D-DUAL-TRACK-DISORDER-2`
             // parallel AFDB disorder authority (`INV-W2A-COMPOSITE-3D-DUALTRACK-3`).
-            let resolved =
-                self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
-                    header: "",
-                    construct_slice: PolypeptideSlice::cropped(win_slice),
-                    sp_override: SignalPeptideOverride::curated_flag(false),
-                    target_cid: Some(hit.cluster_id),
-                    exact_member_anchor: None,
-                    structural_hits: &[],
-                });
-            let admitted_match = if let Some(arc_p3d) = resolved.primary_3d {
-                evaluate_window_template_admission(&arc_p3d, win_slice, win_s0, win_e0).map(
-                    |(proj, provenance)| {
-                        let afdb_disorder_3d = resolved
-                            .afdb_disorder_track
-                            .map(|t| Domain3dRef::Shared(t.p3d));
-                        (
-                            Domain3dRef::Shared(arc_p3d),
-                            afdb_disorder_3d,
-                            proj,
-                            provenance,
-                        )
+            let mut admitted_match = self.resolve_window_dual_track_match(
+                win_slice,
+                win_s0,
+                win_e0,
+                Some(hit.cluster_id),
+                &[],
+            );
+            // Bounded `.p3d.p1d` structural fallback (`INV-W4A-9`): when a Pass-2 domain cluster
+            // lacks a direct `.p3djoin` link or fails admission (e.g., polyubiquitin tandem-repeat
+            // centroid vs. 76-aa Ubq), query `.p3d` sequence search once for this window.
+            if admitted_match.is_none()
+                && self.structure_vault().is_some()
+                && let Ok(p1d_hits) = self.search_3di_homologs(
+                    pvault_storage::p3d::P3dStructuralQueryInput::BySequenceOnly {
+                        residues: win_slice,
                     },
+                    0,
+                    std::num::NonZeroU32::MIN.saturating_add(7),
                 )
-            } else if let Some(primary) = inp.spine.pre_resolved_3d.as_deref()
+                && !p1d_hits.is_empty()
+            {
+                admitted_match = self
+                    .resolve_window_dual_track_match(win_slice, win_s0, win_e0, None, &p1d_hits);
+            }
+            if admitted_match.is_none()
+                && let Some(primary) = inp.spine.pre_resolved_3d.as_deref()
                 && !is_poly_unknown_template(primary)
                 && let Some((proj, provenance)) =
                     evaluate_window_template_admission(primary, win_slice, win_s0, win_e0)
@@ -986,15 +1161,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .afdb_disorder_track
                     .as_ref()
                     .and_then(|t| validate_window_fallback_afdb_disorder(t, win_slice));
-                Some((
+                admitted_match = Some((
                     Domain3dRef::Borrowed(primary),
                     afdb_disorder_3d,
                     proj,
                     provenance,
-                ))
-            } else {
-                None
-            };
+                ));
+            }
             let Some((p3d, afdb_disorder_3d, proj, provenance)) = admitted_match else {
                 continue;
             };
@@ -1077,6 +1250,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             verified_3d_cofactors: Vec::new(),
             cofactor_pocket_mask: vec![false; construct_len],
             surf_acc: CompositeSurfaceAccumulator::default(),
+            domain_completeness: DomainCompleteness::NotApplicable,
             raw_non_titratable_cys_masked: 0,
             cropped_non_titratable_cys_masked: 0,
             raw_tail_exposed_free_cysteines: Vec::new(),
@@ -1106,6 +1280,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         Some(CompositeDomain3dOutcome {
             surface_audit,
+            domain_completeness: acc.domain_completeness,
             raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,
             cropped_non_titratable_cys_masked: acc.cropped_non_titratable_cys_masked,
             raw_tail_exposed_free_cysteines: acc.raw_tail_exposed_free_cysteines,

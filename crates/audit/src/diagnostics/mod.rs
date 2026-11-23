@@ -118,6 +118,7 @@ pub(super) fn build_single_chain_diagnostics(
             ortholog_ctx: input.ortholog_ctx,
             biology: input.biology,
             clade_outcome: input.clade_outcome,
+            domain_completeness: input.domain_completeness,
             pross_outcome: input.pross_outcome,
             serp_outcome: input.serp_outcome,
         },

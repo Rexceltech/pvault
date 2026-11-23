@@ -965,11 +965,17 @@ impl<S: VaultStorage> VaultService<S> {
         if contacts.neighbors.is_empty() {
             return;
         }
+        let frame = hoisted.epistasis_report.coordinate_frame;
         let gated_couplings: Vec<_> = hoisted
             .epistasis_report
             .top_couplings
             .iter()
-            .filter(|c| contacts.are_contacting(c.col_i.as_usize(), c.col_j.as_usize()))
+            .filter(|c| {
+                c.col_i
+                    .as_centroid_col0(frame)
+                    .zip(c.col_j.as_centroid_col0(frame))
+                    .is_some_and(|(ci, cj)| contacts.are_contacting(ci.as_usize(), cj.as_usize()))
+            })
             .copied()
             .collect();
         if hoisted.epistasis_report.top_couplings.is_empty() || !gated_couplings.is_empty() {
@@ -1161,9 +1167,17 @@ impl<S: VaultStorage> VaultService<S> {
         report: &mut ColumnEpistasisReport,
         ca_coords: &[Option<[f32; 3]>],
     ) {
+        let frame = report.coordinate_frame;
         for c in &mut report.top_couplings {
-            let ci = c.col_i.as_usize();
-            let cj = c.col_j.as_usize();
+            let Some((ci0, cj0)) = c
+                .col_i
+                .as_centroid_col0(frame)
+                .zip(c.col_j.as_centroid_col0(frame))
+            else {
+                continue;
+            };
+            let ci = ci0.as_usize();
+            let cj = cj0.as_usize();
             if let (Some(Some(ai)), Some(Some(aj))) = (ca_coords.get(ci), ca_coords.get(cj)) {
                 let dx = ai[0] - aj[0];
                 let dy = ai[1] - aj[1];

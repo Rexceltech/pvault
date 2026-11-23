@@ -259,11 +259,11 @@ fn test_storage_discovery_and_epistasis_asr_invariants() {
     let epi = reader.compute_column_epistasis(cid0, None, 12, 8).unwrap();
     assert!(!epi.top_couplings.is_empty());
     assert_eq!(
-        (epi.top_couplings[0].col_i, epi.top_couplings[0].col_j),
         (
-            CentroidCol0::new(0).unwrap(),
-            CentroidCol0::new(11).unwrap()
-        )
+            epi.top_couplings[0].col_i.raw(),
+            epi.top_couplings[0].col_j.raw()
+        ),
+        (0, 11)
     );
     let bad_construct: Vec<Residue> = b"GGGGGGGGGGGG"
         .iter()

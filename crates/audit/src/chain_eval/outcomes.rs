@@ -183,72 +183,67 @@ fn classify_crop_reason(crop: &SolubleCoreCropDto, rec_span: ConstructSpan1) -> 
     }
 }
 
-/// Closed 1-byte severity verdict for scored evolutionary mutational `ΔE` fitness (`INV-W3-1`).
+/// Closed 1-byte severity verdict for scored evolutionary mutational `ΔE` fitness
+/// (`INV-W3-1`, `INV-W4A-3`, Hopf et al. 2017).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum FitnessVerdict {
+    /// Finite `delta_e_total >= -1.0` without buried-core/ultraconserved deletion, or non-finite sentinel.
     #[default]
     NeutralOrBeneficial = 0,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 3 compile-time seam variant; Lane 4A wires calibrated fitness thresholds"
-        )
-    )]
+    /// Negative `delta_e_total < -1.0` without verified parent-anchored destructive evidence
+    /// (natural ortholog conservative drift; lockstep `effect_class == None`, 0 warnings).
     DeleteriousInfo = 1,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 3 compile-time seam variant; Lane 4A wires calibrated fitness thresholds"
-        )
-    )]
+    /// Destabilizing mutational fitness under verified parent anchoring or ultraconserved/buried-core
+    /// defect (`effect_class == Some(MutationalEffectClass::Destabilizing)`); emits
+    /// `EVOLUTIONARY_FITNESS_DESTABILIZING` (`Warning`).
     DeleteriousWarning = 2,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 3 compile-time seam variant; Lane 4A wires calibrated fitness thresholds"
-        )
-    )]
-    CatastrophicError = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<FitnessVerdict>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<FitnessVerdict>>() == 1);
 
 impl FitnessVerdict {
-    /// Derives a neutral Wave 3 verdict from `summary` without introducing uncalibrated
-    /// thresholds (Lane 4A wires peer-reviewed severity tiers under `INV-SCI-EXTERNAL-ORACLE-1`).
+    /// Derives the lockstep [`Self`] verdict from a finalized [`ConstructFitnessSummary`]
+    /// (`INV-W4A-3`).
     #[inline]
     #[must_use]
-    pub(crate) const fn from_summary_neutral(summary: &ConstructFitnessSummary) -> Self {
+    pub(crate) fn from_evaluated_summary(summary: &ConstructFitnessSummary) -> Self {
         if !summary.delta_e_total.is_finite() {
             return Self::NeutralOrBeneficial;
         }
-        Self::NeutralOrBeneficial
+        if summary.effect_class
+            == Some(pvault_core::epistasis::MutationalEffectClass::Destabilizing)
+        {
+            Self::DeleteriousWarning
+        } else if summary.delta_e_total < -1.0 {
+            Self::DeleteriousInfo
+        } else {
+            Self::NeutralOrBeneficial
+        }
     }
 }
 
-/// Closed outcome for 3D DOMAK native intra-domain contact completeness (`INV-W3-1`).
+/// Closed 1-byte discriminator explaining why a clade evaluation abstained into
+/// [`CladeEvalOutcome::ShallowClade`] (`INV-W4A-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ShallowCladeReason {
+    /// Singleton or low-diversity clade (`aligned_homologs < 2`, non-finite `Neff`, or `Neff <= 1.5`).
+    #[default]
+    SingletonOrLowNeff = 0,
+    /// Low-identity twilight-zone hit (`aligned_pct_id < 40.0%`; Rost 1999 / Sander & Schneider 1991)
+    /// lacking uniform deep clade support (`aligned_neff < 5.0 || aligned_homologs < 5`).
+    TwilightZoneShallowClade = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<ShallowCladeReason>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ShallowCladeReason>>() == 1);
+
+/// Closed outcome for 3D DOMAK native intra-domain contact completeness (`INV-W3-1`, `INV-W4A-6`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DomainCompleteness {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 3 compile-time seam variant; Lane 4A wires DOMAK broken-contact audit"
-        )
-    )]
     Complete,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 3 compile-time seam variant; Lane 4A wires DOMAK broken-contact audit"
-        )
-    )]
     TruncatedFold {
         broken_native_contacts: u16,
         native_intra_contacts: u16,
@@ -262,7 +257,7 @@ const _: () = assert!(core::mem::size_of::<DomainCompleteness>() <= 8);
 
 /// Proof token attesting that clade evolutionary depth meets the uniform floor
 /// (`neff.is_finite() && neff >= PROSS_MIN_NEFF (5.0) && sampled_rows >= 5`) required before
-/// trusting evolutionary rescue / coupling signals (`INV-W3-1`).
+/// trusting evolutionary rescue / coupling signals (`INV-W3-1`, `INV-W4A-7`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct DeepCladeEvidence {
     neff: f32,
@@ -287,28 +282,16 @@ impl DeepCladeEvidence {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 3 proof-token accessor; Lane 4A gates PROSS/SERp/MI_APC uniformly"
-        )
-    )]
     pub(crate) const fn neff(self) -> f32 {
         self.neff
     }
 
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 3 proof-token accessor; Lane 4A gates PROSS/SERp/MI_APC uniformly"
-        )
-    )]
     pub(crate) const fn sampled_rows(self) -> usize {
         self.sampled_rows
     }
@@ -337,11 +320,11 @@ pub(crate) enum FitnessEvalOutcome {
 }
 
 impl FitnessEvalOutcome {
-    /// Constructs a [`Self::Scored`] outcome with a neutral Wave 3 [`FitnessVerdict`].
+    /// Constructs a [`Self::Scored`] outcome with its calibrated [`FitnessVerdict`] (`INV-W4A-3`).
     #[inline]
     #[must_use]
-    pub(crate) const fn scored_from_summary(summary: ConstructFitnessSummary) -> Self {
-        let verdict = FitnessVerdict::from_summary_neutral(&summary);
+    pub(crate) fn scored_from_summary(summary: ConstructFitnessSummary) -> Self {
+        let verdict = FitnessVerdict::from_evaluated_summary(&summary);
         Self::Scored { summary, verdict }
     }
 
@@ -359,7 +342,7 @@ impl FitnessEvalOutcome {
 }
 
 /// Fail-closed, mutually exclusive clade conservation & epistasis outcome (`INV-W0-3`,
-/// `INV-SCI-EXTERNAL-ORACLE-1`).
+/// `INV-W4A-7`, `INV-SCI-EXTERNAL-ORACLE-1`).
 ///
 /// Violations and scored fitness can exist strictly under [`Self::Evaluated`], making
 /// `UnalignedMismatch` + `ULTRACONSERVED_VIOLATION` unrepresentable at compile time.
@@ -376,11 +359,14 @@ pub(crate) enum CladeEvalOutcome {
         cluster_homologs: usize,
         aligned_homologs: usize,
         aligned_neff: f32,
+        aligned_pct_id: f32,
+        reason: ShallowCladeReason,
     },
     Evaluated {
         cluster_homologs: usize,
         aligned_homologs: usize,
         aligned_neff: f32,
+        aligned_pct_id: f32,
         violations: Vec<ConstructColumnViolationDto>,
         fitness: FitnessEvalOutcome,
     },
@@ -398,15 +384,41 @@ pub(crate) struct CladeAlignmentStats {
 
 impl CladeEvalOutcome {
     pub(crate) const MIN_ALIGNED_IDENTITY_PCT: f32 = 15.0;
+    /// Safe structural homology floor (`40.0%`; Rost 1999 twilight zone / Sander & Schneider 1991)
+    /// below which zero-violation clade conservation requires [`DeepCladeEvidence`]
+    /// (`neff >= 5.0 && aligned_homologs >= 5`, `INV-W4A-7`).
+    pub(crate) const TWILIGHT_ZONE_DEEP_CLADE_ID_PCT: f32 = 40.0;
+
+    /// Evaluates whether a zero-violation clade fails closed into [`Self::ShallowClade`] and
+    /// returns the exact [`ShallowCladeReason`]. Shared identically by [`Self::from_alignment`]
+    /// and [`Self::for_cropped_span`] (`INV-W4A-7`).
+    #[inline]
+    #[must_use]
+    fn classify_zero_violation_shallow_reason(
+        aligned_homologs: usize,
+        aligned_neff: f32,
+        aligned_pct_id: f32,
+    ) -> Option<ShallowCladeReason> {
+        if aligned_homologs < 2 || !aligned_neff.is_finite() || aligned_neff <= 1.5 {
+            Some(ShallowCladeReason::SingletonOrLowNeff)
+        } else if aligned_pct_id < Self::TWILIGHT_ZONE_DEEP_CLADE_ID_PCT
+            && DeepCladeEvidence::try_new(aligned_neff, aligned_homologs).is_none()
+        {
+            Some(ShallowCladeReason::TwilightZoneShallowClade)
+        } else {
+            None
+        }
+    }
 
     /// Builds [`Self`] from alignment statistics, discarding any raw violations or fitness
     /// whenever the chain fails the `15.0%` identity / non-empty alignment gate (`UnalignedMismatch`)
     /// or is a singleton (`aligned_homologs < 2`).
     ///
-    /// For multi-sequence low-diversity clusters (`aligned_homologs >= 2`, `aligned_neff <= 1.5`),
+    /// For multi-sequence low-diversity (`aligned_neff <= 1.5`) or low-identity twilight-zone
+    /// shallow clades (`aligned_pct_id < 40.0%` and `DeepCladeEvidence::try_new == None`),
     /// zero-violation queries fail closed into [`Self::ShallowClade`] (never emitting a false-green
     /// `CLADE_CONSERVATION_PASS`), while explicit conserved-column violations stay [`Self::Evaluated`]
-    /// with `fitness` forced to [`FitnessEvalOutcome::AbstainedShallowClade`].
+    /// with `fitness` forced to [`FitnessEvalOutcome::AbstainedShallowClade`] when `neff <= 1.5`.
     #[must_use]
     pub(crate) fn from_alignment(
         stats: CladeAlignmentStats,
@@ -425,10 +437,7 @@ impl CladeEvalOutcome {
                     0.0
                 },
             }
-        } else if stats.aligned_homologs < 2
-            || !stats.aligned_neff.is_finite()
-            || (stats.aligned_neff <= 1.5 && violations.is_empty())
-        {
+        } else if stats.aligned_homologs < 2 || !stats.aligned_neff.is_finite() {
             Self::ShallowClade {
                 cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
                 aligned_homologs: stats.aligned_homologs,
@@ -437,6 +446,22 @@ impl CladeEvalOutcome {
                 } else {
                     1.0
                 },
+                aligned_pct_id: stats.aligned_pct_id,
+                reason: ShallowCladeReason::SingletonOrLowNeff,
+            }
+        } else if violations.is_empty()
+            && let Some(reason) = Self::classify_zero_violation_shallow_reason(
+                stats.aligned_homologs,
+                stats.aligned_neff,
+                stats.aligned_pct_id,
+            )
+        {
+            Self::ShallowClade {
+                cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
+                aligned_homologs: stats.aligned_homologs,
+                aligned_neff: stats.aligned_neff,
+                aligned_pct_id: stats.aligned_pct_id,
+                reason,
             }
         } else {
             let effective_fitness = if stats.aligned_neff <= 1.5 {
@@ -450,6 +475,7 @@ impl CladeEvalOutcome {
                 cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
                 aligned_homologs: stats.aligned_homologs,
                 aligned_neff: stats.aligned_neff,
+                aligned_pct_id: stats.aligned_pct_id,
                 violations,
                 fitness: effective_fitness,
             }
@@ -498,14 +524,8 @@ impl CladeEvalOutcome {
 
     /// Returns a [`DeepCladeEvidence`] proof token when this clade evaluation satisfies the
     /// uniform evolutionary depth floor (`neff >= 5.0 && aligned_homologs >= 5`).
+    #[cfg(test)]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 3 proof-token seam; Lane 4A gates PROSS/SERp/MI_APC uniformly"
-        )
-    )]
     pub(crate) fn deep_clade_evidence(&self) -> Option<DeepCladeEvidence> {
         match self {
             Self::Evaluated {
@@ -521,8 +541,10 @@ impl CladeEvalOutcome {
     }
 
     /// Projects [`Self`] onto a `CroppedCore` span, filtering `Evaluated.violations` to `span`.
-    /// If cropping removes all violations from a low-diversity (`aligned_neff <= 1.5`) cluster,
-    /// degrades to [`Self::ShallowClade`] so `CroppedCore` never emits a false-green PASS.
+    /// If cropping removes all violations from a low-diversity (`aligned_neff <= 1.5`) or
+    /// twilight-zone shallow (`aligned_pct_id < 40.0%`, `DeepCladeEvidence == None`) cluster,
+    /// degrades to [`Self::ShallowClade`] so `CroppedCore` never emits a false-green PASS
+    /// (`INV-W4A-7`).
     #[must_use]
     pub(crate) fn for_cropped_span(&self, span: ConstructSpan1) -> Self {
         let cs = span.start_1based();
@@ -532,6 +554,7 @@ impl CladeEvalOutcome {
                 cluster_homologs,
                 aligned_homologs,
                 aligned_neff,
+                aligned_pct_id,
                 violations,
                 fitness,
             } => {
@@ -543,8 +566,12 @@ impl CladeEvalOutcome {
                     })
                     .cloned()
                     .collect();
-                if (!aligned_neff.is_finite() || *aligned_neff <= 1.5)
-                    && cropped_violations.is_empty()
+                if cropped_violations.is_empty()
+                    && let Some(reason) = Self::classify_zero_violation_shallow_reason(
+                        *aligned_homologs,
+                        *aligned_neff,
+                        *aligned_pct_id,
+                    )
                 {
                     Self::ShallowClade {
                         cluster_homologs: (*cluster_homologs).max(*aligned_homologs),
@@ -554,12 +581,15 @@ impl CladeEvalOutcome {
                         } else {
                             1.0
                         },
+                        aligned_pct_id: *aligned_pct_id,
+                        reason,
                     }
                 } else {
                     Self::Evaluated {
                         cluster_homologs: *cluster_homologs,
                         aligned_homologs: *aligned_homologs,
                         aligned_neff: *aligned_neff,
+                        aligned_pct_id: *aligned_pct_id,
                         violations: cropped_violations,
                         fitness: fitness.clone(),
                     }

@@ -21,6 +21,7 @@ mod wave2b_holo_consensus_and_biomt;
 mod wave3_adts;
 mod wave3a_epistasis_dms_batch;
 mod wave3b_dssp_truncation_indels;
+mod wave4a_verdicts_and_depth;
 mod wave_c1_quaternary_and_compartments;
 mod wave_d1_remediation;
 mod wave_d2_biophysics;

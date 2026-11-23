@@ -130,6 +130,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
             cluster_homologs: chain.homolog_count,
             aligned_homologs: chain.homolog_count,
             aligned_neff: chain.neff,
+            aligned_pct_id: 95.0,
             violations: chain.violations.clone(),
             fitness: chain.construct_fitness.clone().map_or(
                 crate::chain_eval::FitnessEvalOutcome::NotApplicable,
@@ -141,6 +142,8 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
             cluster_homologs: chain.homolog_count,
             aligned_homologs: chain.homolog_count,
             aligned_neff: chain.neff,
+            aligned_pct_id: 95.0,
+            reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
         }
     } else {
         crate::chain_eval::CladeEvalOutcome::NoCluster
