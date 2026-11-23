@@ -988,7 +988,7 @@ struct BlockedProteaseCandidate {
 impl BlockedProteaseCandidate {
     fn to_status(self) -> Option<ProteaseSiteStatus> {
         let s1 = u16::try_from(self.motif_start.saturating_add(1)).ok()?;
-        let e1 = u16::try_from(self.motif_end).ok()?;
+        let e1 = u16::try_from(self.motif_start.saturating_add(self.core_len)).ok()?;
         let motif_span = ConstructSpan1::from_raw_1based(s1, e1)?;
         Some(ProteaseSiteStatus::Blocked {
             label: self.label,

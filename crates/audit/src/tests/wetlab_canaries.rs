@@ -205,17 +205,28 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
     );
     assert_eq!(cp.blocked_protease_sites.len(), 1);
     assert_eq!(cp.blocked_protease_sites[0].p1_prime, Residue::P);
+    assert_eq!(
+        cp.blocked_protease_sites[0].motif_span,
+        cspan(14, 19),
+        "TEV recognition core ENLYFQ must span 14..=19 (P1' Pro is pos 20)"
+    );
     let diag = rep_blocked
         .diagnostics
         .iter()
         .find(|d| d.code == AuditDiagnosticCode::BlockedProteaseCleavageSite)
         .expect("must emit BLOCKED_PROTEASE_CLEAVAGE_SITE");
     assert_eq!(diag.severity, ConstructDiagnosticSeverity::Warning);
+    assert_eq!(diag.span, Some(cspan(14, 19)));
     assert!(
-        diag.remediation
-            .as_deref()
-            .is_some_and(|r| r.contains("P1'") || r.contains("Pro") || r.contains("spacer")),
-        "Remediation must provide P1'-Pro spacer guidance: {:?}",
+        diag.message.contains("position 20"),
+        "Diagnostic message must report exact P1' Pro position 20 (not P2' 21): {}",
+        diag.message
+    );
+    assert!(
+        diag.remediation.as_deref().is_some_and(
+            |r| r.contains("position 20") && (r.contains("P1'") || r.contains("spacer"))
+        ),
+        "Remediation must provide exact P1'-Pro position 20 spacer guidance: {:?}",
         diag.remediation
     );
     assert!(
@@ -310,18 +321,28 @@ fn canary_p2_8_flag_tag_atomic_span_excludes_enterokinase_and_preserves_target_n
     let rep_ek = svc
         .audit_construct(&ConstructAuditQuery::new(&ek_blocked_fasta))
         .expect("audit EK blocked");
-    assert!(
-        !rep_ek.chains[0]
+    assert_eq!(
+        rep_ek.chains[0]
             .cleavage_profile
             .blocked_protease_sites
-            .is_empty(),
+            .len(),
+        1,
         "Standalone MDDDDK|P must emit blocked Enterokinase site"
     );
+    assert_eq!(
+        rep_ek.chains[0].cleavage_profile.blocked_protease_sites[0].motif_span,
+        cspan(2, 6),
+        "Enterokinase core DDDDK must span 2..=6 (P1' Pro is pos 7)"
+    );
+    let ek_diag = rep_ek
+        .diagnostics
+        .iter()
+        .find(|d| d.code == AuditDiagnosticCode::BlockedProteaseCleavageSite)
+        .expect("MDDDDK|P must emit BLOCKED_PROTEASE_CLEAVAGE_SITE");
     assert!(
-        rep_ek
-            .diagnostics
-            .iter()
-            .any(|d| d.code == AuditDiagnosticCode::BlockedProteaseCleavageSite)
+        ek_diag.message.contains("position 7"),
+        "Enterokinase blocked message must report exact P1' Pro position 7: {}",
+        ek_diag.message
     );
 }
 

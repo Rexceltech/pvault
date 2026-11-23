@@ -531,7 +531,7 @@ fn collect_blocked_protease_sites(
     let mut blocked_protease_sites = Vec::new();
     if let Some((label, motif_span, p1_prime)) = n_protease.blocked() {
         let superseded = cleavage_pos_1based
-            .is_some_and(|cut| usize::from(cut) >= usize::from(motif_span.end_1based()));
+            .is_some_and(|cut| usize::from(cut) > usize::from(motif_span.end_1based()));
         if !superseded {
             blocked_protease_sites.push(BlockedProteaseSiteDto {
                 label: label.to_owned(),

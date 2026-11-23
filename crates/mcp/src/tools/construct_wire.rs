@@ -929,12 +929,18 @@ fn compact_diagnostics_recording_skipped(
     report.diagnostics = kept;
 }
 
-/// Extracts all chain IDs attached to complex-level `report.cofactors` at Stage 0 BEFORE Stage
-/// 2a-i truncates `report.cofactors` to 2 entries or Stage 2c clears it (`INV-SEAM-7`).
-fn collect_stage0_cofactor_chain_ids(report: &McpAuditReportWire) -> BTreeSet<u32> {
+/// Extracts chain IDs attached to warning-bearing O2-labile Fe-S cofactors in complex-level
+/// `report.cofactors` at Stage 0 BEFORE Stage 2a-i truncates `report.cofactors` to 2 entries or
+/// Stage 2c clears it (`INV-SEAM-7`). Benign non-warning cofactors (`Zn2+`, `Mg2+`, etc.) are
+/// intentionally excluded so they do not bloat `pinned_floor`.
+fn collect_stage0_warning_cofactor_chain_ids(report: &McpAuditReportWire) -> BTreeSet<u32> {
     let mut ids = BTreeSet::new();
     for cf in &report.cofactors {
-        ids.extend(cf.chain_ids.iter().copied());
+        if cf.cofactor_class == pvault_audit::CofactorClass::ProstheticMetalOrRedox
+            && pvault_audit::is_o2_labile_fes_hint(&cf.label)
+        {
+            ids.extend(cf.chain_ids.iter().copied());
+        }
     }
     ids
 }
@@ -945,7 +951,7 @@ fn compact_evaluate_construct_with_limit(
     max_bytes: usize,
 ) -> anyhow::Result<Value> {
     let stage0_orig_diag_count = resp.report.diagnostics.len();
-    let stage0_cofactor_chain_ids = collect_stage0_cofactor_chain_ids(&resp.report);
+    let stage0_cofactor_chain_ids = collect_stage0_warning_cofactor_chain_ids(&resp.report);
     apply_stage0_wire_hygiene(resp);
     if let Some(val) = try_fit_normalized_construct_value(resp, req_id, max_bytes)? {
         return Ok(val);
@@ -1436,14 +1442,14 @@ fn apply_stage3a_tighten_diagnostic_prose(resp: &mut McpEvaluateConstructRespons
 }
 
 /// Collects every `chain_id` referenced by retained `Error`/`Warning` diagnostics (`d.chain_id`
-/// and `d.chain_ids`) plus Stage-0 complex cofactor `chain_ids` whenever cofactor annotations or
-/// cofactor warnings are active (`INV-SEAM-7`).
+/// and `d.chain_ids`) plus Stage-0 warning-bearing complex cofactor `chain_ids` (O2-labile Fe-S
+/// clusters) whenever `FE_S_CLUSTER_O2_LABILE_WARN` is active (`INV-SEAM-7`).
 fn collect_referenced_chain_ids(
     report: &McpAuditReportWire,
-    stage0_cofactor_chain_ids: &BTreeSet<u32>,
+    stage0_warning_cofactor_chain_ids: &BTreeSet<u32>,
 ) -> BTreeSet<u32> {
     let mut referenced = BTreeSet::new();
-    let mut has_cofactor_warning = !report.cofactors.is_empty();
+    let mut has_fes_warning = false;
     for d in &report.diagnostics {
         if matches!(
             d.severity,
@@ -1453,20 +1459,13 @@ fn collect_referenced_chain_ids(
                 referenced.insert(cid);
             }
             referenced.extend(d.chain_ids.iter().copied());
-            if matches!(
-                d.code,
-                AuditDiagnosticCode::FeSClusterO2LabileWarn
-                    | AuditDiagnosticCode::CofactorSupplementationHint
-                    | AuditDiagnosticCode::CofactorBufferStabilityHint
-                    | AuditDiagnosticCode::CofactorSubstrateNote
-                    | AuditDiagnosticCode::CofactorSmallMoleculeLigandNote
-            ) {
-                has_cofactor_warning = true;
+            if d.code == AuditDiagnosticCode::FeSClusterO2LabileWarn {
+                has_fes_warning = true;
             }
         }
     }
-    if has_cofactor_warning {
-        referenced.extend(stage0_cofactor_chain_ids.iter().copied());
+    if has_fes_warning {
+        referenced.extend(stage0_warning_cofactor_chain_ids.iter().copied());
     }
     referenced
 }
@@ -1586,6 +1585,14 @@ fn apply_stage4_last_resort_compaction(
         return Ok(val);
     }
 
+    for diag_cap in [16usize, 8, 4, 2] {
+        compact_diagnostics_pinned_round_robin(&mut resp.report.diagnostics, diag_cap);
+        update_diagnostics_truncated_count(&mut resp.report, stage0_orig_diag_count);
+        if let Some(val) = try_fit_normalized_construct_value(resp, req_id, limit)? {
+            return Ok(val);
+        }
+    }
+
     if resp.report.chains.len() > 1 {
         resp.chain_count.get_or_insert(resp.report.chains.len());
         for max_chains in [8usize, 4, 2, 1] {
@@ -1595,14 +1602,6 @@ fn apply_stage4_last_resort_compaction(
                     return Ok(val);
                 }
             }
-        }
-    }
-
-    for diag_cap in [16usize, 8, 4, 2] {
-        compact_diagnostics_pinned_round_robin(&mut resp.report.diagnostics, diag_cap);
-        update_diagnostics_truncated_count(&mut resp.report, stage0_orig_diag_count);
-        if let Some(val) = try_fit_normalized_construct_value(resp, req_id, limit)? {
-            return Ok(val);
         }
     }
 
@@ -3453,35 +3452,37 @@ mod tests {
         let tpl = rep.chains[0].clone();
         rep.chains.clear();
         rep.diagnostics.clear();
-        for c_idx in 1..=16u32 {
+        for c_idx in 1..=24u32 {
             let mut ch = tpl.clone();
             ch.chain_id = c_idx;
             ch.header = format!("HETERO_UNIQUE_SUBUNIT_{c_idx:02}_LONG_COMPLEX_HEADER");
+            if c_idx > 16 {
+                ch.status = ConstructPreFlightStatus::Pass;
+            }
             rep.chains.push(ch);
-            for (code, cat) in [
-                (
-                    AuditDiagnosticCode::ExposedFreeCysteine3d,
-                    Cat::SurfaceAndDisulfide,
-                ),
-                (
-                    AuditDiagnosticCode::IsoelectricCrashPh74,
-                    Cat::BufferAndIsoelectric,
-                ),
-                (
-                    AuditDiagnosticCode::LongDisorderedSegment,
-                    Cat::TopologyAndIntent,
-                ),
-            ] {
-                let mut d = mk_compaction_diag(Some(c_idx), Sev::Warning, cat, code);
-                d.message = format!(
-                    "Chain #{c_idx} exhibits actionable wet-lab developability hazard {} requiring pre-expression remediation.",
-                    code.as_str()
-                );
-                d.remediation = Some(
-                    "Apply recommended solubility or buffer remediation protocol prior to expression."
-                        .to_owned(),
-                );
-                rep.diagnostics.push(d);
+            if c_idx <= 16 {
+                for (code, cat) in [
+                    (
+                        AuditDiagnosticCode::ExposedFreeCysteine3d,
+                        Cat::SurfaceAndDisulfide,
+                    ),
+                    (
+                        AuditDiagnosticCode::IsoelectricCrashPh74,
+                        Cat::BufferAndIsoelectric,
+                    ),
+                    (
+                        AuditDiagnosticCode::LongDisorderedSegment,
+                        Cat::TopologyAndIntent,
+                    ),
+                ] {
+                    let mut d = mk_compaction_diag(Some(c_idx), Sev::Warning, cat, code);
+                    d.message = format!(
+                        "Chain #{c_idx} exhibits actionable wet-lab developability hazard {} requiring pre-expression remediation.",
+                        code.as_str()
+                    );
+                    d.remediation = Some("Apply recommended solubility or buffer remediation protocol prior to expression.".to_owned());
+                    rep.diagnostics.push(d);
+                }
             }
         }
         let compartment_msg = "Compartment mismatch across chains (intracellular: chains #1, #2, #3, #4, #5, #6, #7, #8 (+2 more) vs. secreted/extracellular: chains #11, #12, #13, #14, #15, #16); verify biological co-localization.";
@@ -3514,10 +3515,10 @@ mod tests {
             .wrap_tool_payload(json!(1699), &val)
             .unwrap();
         assert!(serde_json::to_string(&frame).unwrap().len() < MAX_MCP_RESPONSE_BYTES);
-        assert_eq!(val["chain_count"].as_u64(), Some(16));
+        assert_eq!(val["chain_count"].as_u64(), Some(24));
         assert!(
-            val["chains"].as_array().expect("chains").len() < 16,
-            "Unique 16-chain heteromer must exercise Stage 3b/4 chain truncation"
+            val["chains"].as_array().expect("chains").len() < 24,
+            "Unique 24-chain heteromer must exercise Stage 3b/4 chain truncation"
         );
         let diags = val["diagnostics"].as_array().expect("diagnostics");
         let comp_diag = diags
@@ -3625,16 +3626,24 @@ mod tests {
         }
 
         let mut resp = McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, rep);
-        // Tight budget forces Stage 2a-i/2a-iii/3b chain compaction while keeping all pinned chains
-        let val = compact_evaluate_construct_with_limit(&mut resp, &json!(707), 8_192)
+        // Verify Stage 0 caches ONLY warning-bearing O2-labile Fe-S cofactor chain IDs (#5),
+        // never benign Zn2+ (#1) or Mg2+ (#2).
+        assert_eq!(
+            collect_stage0_warning_cofactor_chain_ids(&resp.report),
+            BTreeSet::from([5u32]),
+            "Stage 0 must cache strictly warning-bearing Fe-S cofactor chain_ids"
+        );
+        // Tight budget forces Stage 2a-i/2a-iii/3b chain compaction past max_chains=8 down to
+        // pinned_floor (5 unique slots covering chains {3,4,5,14(+15),16}), evicting benign #1/#2.
+        let val = compact_evaluate_construct_with_limit(&mut resp, &json!(707), 5_800)
             .expect("Stage-0/3b compaction succeeds");
         let frame = ToolEnvelopeMode::TextContentOnly
             .wrap_tool_payload(json!(707), &val)
             .unwrap();
         let bytes = serde_json::to_string(&frame).unwrap().len();
         assert!(
-            bytes < 8_192,
-            "Expected compacted frame < 8192 B, got {bytes}"
+            bytes < 5_800,
+            "Expected compacted frame < 5800 B, got {bytes}"
         );
 
         let chains = val["chains"].as_array().expect("chains array");
@@ -3666,5 +3675,73 @@ mod tests {
                 "INV-SEAM-7: referenced chain #{required} must NOT be evicted by unreferenced Warning chains! retained={retained_ids:?}"
             );
         }
+        assert!(
+            !retained_ids.contains(&1) && !retained_ids.contains(&2),
+            "Benign Zn2+/Mg2+ cofactors must NOT over-pin unreferenced chains #1/#2 into pinned_floor: retained={retained_ids:?}"
+        );
+    }
+
+    #[test]
+    fn inv_seam_7_stage4_compacts_diagnostics_before_truncating_pinned_chains() {
+        use AuditDiagnosticCode as Code;
+        use ConstructDiagnosticSeverity as Sev;
+        use pvault_core::biophysics::ConstructDiagnosticCategory as Cat;
+        let mut rep = make_d1_7_rescue_base_report();
+        let tpl = rep.chains[0].clone();
+        rep.chains.clear();
+        rep.cofactors.clear();
+        rep.diagnostics.clear();
+        rep.status = ConstructPreFlightStatus::Warning;
+        rep.novelty_status = ConstructNoveltyStatus::NovelComplex;
+        // 10 distinct pinned chains (each referenced by 3 verbose Warning diagnostics = 30 total)
+        for cid in 1..=10u32 {
+            let mut ch = tpl.clone();
+            ch.chain_id = cid;
+            ch.header = format!("PINNED_{cid:02}");
+            ch.status = ConstructPreFlightStatus::Warning;
+            rep.chains.push(ch);
+            for k in 0..3u32 {
+                let mut d = mk_compaction_diag(
+                    Some(cid),
+                    Sev::Warning,
+                    Cat::BufferAndIsoelectric,
+                    Code::IsoelectricCrashPh74,
+                );
+                d.message = format!(
+                    "Chain #{cid} verbose warning #{k}: isoelectric crash near physiological pH 7.40 requiring buffer shift."
+                );
+                d.remediation = Some(format!(
+                    "Shift buffer pH away from pI for chain #{cid} diagnostic #{k}."
+                ));
+                rep.diagnostics.push(d);
+            }
+        }
+        let mut resp = McpEvaluateConstructResponse::from_report("sprot".to_owned(), None, rep);
+        // Tight budget where 10 pinned chains + 30 diagnostics force Stage 4, while 10 pinned
+        // chains + compacted diagnostics (<= 16 or <= 8) fit without dropping any pinned chain.
+        let val = compact_evaluate_construct_with_limit(&mut resp, &json!(708), 9_000)
+            .expect("Stage-4 compaction succeeds");
+        let frame = ToolEnvelopeMode::TextContentOnly
+            .wrap_tool_payload(json!(708), &val)
+            .unwrap();
+        let bytes = serde_json::to_string(&frame).unwrap().len();
+        assert!(
+            bytes < 9_000,
+            "Compacted payload must stay < 9000 B, got {bytes}"
+        );
+        let chains = val["chains"].as_array().expect("chains array");
+        assert_eq!(
+            chains.len(),
+            10,
+            "INV-SEAM-7: Stage 4 MUST compact diagnostics BEFORE truncating any of the 10 pinned chains! got {} chains, {} diagnostics",
+            chains.len(),
+            val["diagnostics"].as_array().map_or(0, Vec::len)
+        );
+        let diags = val["diagnostics"].as_array().expect("diagnostics array");
+        assert!(
+            diags.len() <= 16,
+            "Stage 4 must have compacted the 30 diagnostics (got {})",
+            diags.len()
+        );
     }
 }

@@ -43,6 +43,7 @@ pub use dto::{
 pub use fasta_input::{
     MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, TolerantParsedChains, parse_audit_chains_tolerant,
 };
+pub use multimer_novelty::is_o2_labile_fes_hint;
 pub use pvault_core::types::CofactorClass;
 pub use surface_and_rescue::{
     Cluster3dConstructEvalRequest, ClusterRescueEvalSpec, PreparedCluster3dConstructAudit,

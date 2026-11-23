@@ -1226,8 +1226,11 @@ fn partition_cofactor_buckets(
     b
 }
 
+/// Returns `true` when a cofactor label denotes an O2-labile Fe-S cluster that triggers
+/// `FE_S_CLUSTER_O2_LABILE_WARN` (`INV-SEAM-7` single source of truth).
 #[inline]
-pub(crate) fn is_o2_labile_fes_hint(raw: &str) -> bool {
+#[must_use]
+pub fn is_o2_labile_fes_hint(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.contains("radical sam")
         || lower.contains("4fe-4s")
