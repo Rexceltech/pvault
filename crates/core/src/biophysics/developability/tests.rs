@@ -1568,3 +1568,95 @@ fn wave1b_dlvo_conservative_buffer_risk_tiers_and_narrow_colysis_window() {
         "Narrow window must span >= 0.20 pH: {narrow:?}"
     );
 }
+
+#[test]
+fn wave4b_seg_applicability_gate_poly_gln_and_uninitiated_q_pyroglutamate() {
+    // 1. Wootton-Federhen (1993) SEG applicability gate for Protein-Sol:
+    //    Extreme homopolymers (A*200, C*80, Q*200) abstain via SkippedLowComplexity (H < 0.50 bits).
+    for (label, seq_str) in [
+        ("A200", "A".repeat(200)),
+        ("C80", "C".repeat(80)),
+        ("Q200", "Q".repeat(200)),
+    ] {
+        let res = parse_seq(&seq_str);
+        assert!(
+            is_extreme_low_complexity_homopolymer(&res),
+            "{label} must trigger SEG low-complexity homopolymer guard"
+        );
+        match evaluate_protein_sol_with_seg_gate(&res) {
+            ProteinSolEvalOutcome::SkippedLowComplexity {
+                shannon_entropy_bits,
+            } => {
+                assert!(
+                    shannon_entropy_bits < SEG_APPLICABILITY_MIN_ENTROPY_BITS,
+                    "{label} entropy {shannon_entropy_bits} must be < {SEG_APPLICABILITY_MIN_ENTROPY_BITS}"
+                );
+            }
+            other => panic!("{label} expected SkippedLowComplexity, got {other:?}"),
+        }
+    }
+
+    // 2. X*40 (non-canonical residues): canonical count < 21 -> SkippedTooShort (not SkippedLowComplexity).
+    let x40 = parse_seq(&"X".repeat(40));
+    assert!(!is_extreme_low_complexity_homopolymer(&x40));
+    assert_eq!(
+        evaluate_protein_sol_with_seg_gate(&x40),
+        ProteinSolEvalOutcome::SkippedTooShort { canonical_len: 0 }
+    );
+
+    // 3. Natural globular proteins (P61626 lysozyme-like, Ubiquitin-like) score normally.
+    let ubq =
+        parse_seq("MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG");
+    assert!(!is_extreme_low_complexity_homopolymer(&ubq));
+    match evaluate_protein_sol_with_seg_gate(&ubq) {
+        ProteinSolEvalOutcome::Scored(score) => {
+            assert!(
+                (0.0..=1.0).contains(&score),
+                "Ubiquitin Protein-Sol score out of range: {score}"
+            );
+        }
+        other => panic!("Ubiquitin expected Scored, got {other:?}"),
+    }
+
+    // 4. Poly-glutamine amyloid tract threshold (Perutz et al. 1994: >= 36 contiguous Q).
+    let q35 = parse_seq(&"Q".repeat(35));
+    let q36 = parse_seq(&"Q".repeat(36));
+    let flanked_q38 = parse_seq(&format!("MKKK{}GGG", "Q".repeat(38)));
+    assert_eq!(find_longest_poly_gln_tract(&q35), None);
+    assert_eq!(
+        find_longest_poly_gln_tract(&q36),
+        ConstructSpan1::from_raw_1based(1, 36)
+    );
+    assert_eq!(
+        find_longest_poly_gln_tract(&flanked_q38),
+        ConstructSpan1::from_raw_1based(5, 42)
+    );
+
+    // 5. Uninitiated intact-N-terminus ^Q sets nt_pyroglutamate_risk == true,
+    //    whereas Met1-initiated MQ... and cropped DomainSlice ^Q stay false.
+    let q200 = parse_seq(&"Q".repeat(200));
+    let prof_q200 =
+        evaluate_cleavage_and_mature_profile(full(&q200), ConstructCompartmentIntent::Cytosolic);
+    assert_eq!(prof_q200.neo_n_terminus, 'Q');
+    assert!(
+        prof_q200.nt_pyroglutamate_risk,
+        "Uninitiated full-length ^Q construct must set nt_pyroglutamate_risk == true"
+    );
+
+    let mq_seq = parse_seq("MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQ");
+    let prof_mq =
+        evaluate_cleavage_and_mature_profile(full(&mq_seq), ConstructCompartmentIntent::Cytosolic);
+    assert!(
+        !prof_mq.nt_pyroglutamate_risk,
+        "Met1-initiated MQ... must not flag N-terminal pyroglutamate without cleavage"
+    );
+
+    let cropped_q = evaluate_cleavage_and_mature_profile(
+        PolypeptideSlice::cropped(&q200),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert!(
+        !cropped_q.nt_pyroglutamate_risk,
+        "Cropped DomainSlice lacking intact N-terminus must not flag nt_pyroglutamate_risk"
+    );
+}

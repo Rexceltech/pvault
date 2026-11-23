@@ -453,6 +453,7 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
         header: "DAG1_30_718",
         raw_residues: &cropped_689,
         raw_termini: pvault_core::types::PolypeptideSlice::cropped(&cropped_689).termini(),
+        intent: ConstructCompartmentIntent::Cytosolic,
         soluble_core_crop: &crop_dto,
         surface_audit: Some(&surf),
         construct_rescue: None,

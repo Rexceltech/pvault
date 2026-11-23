@@ -399,6 +399,7 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         header: "TPS11_LIKE",
         raw_residues: &seq,
         raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        intent: ConstructCompartmentIntent::Cytosolic,
         soluble_core_crop: &crop,
         surface_audit: Some(&surf),
         construct_rescue: None,
@@ -602,7 +603,10 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
     );
     assert_eq!(nov_hetero.shared_pdb_assemblies.len(), 1);
     assert_eq!(nov_hetero.shared_pdb_assemblies[0].pdb_id, "3PDI");
+}
 
+#[test]
+fn wave5_colysis_ph_demotes_chain_isoelectric_crash_with_typed_cross_ref() {
     // Co-lysis pH evaluation on multi-chain audit demotes per-chain ISOELECTRIC_CRASH_PH74 to Info
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let fasta_ph = concat!(
@@ -626,13 +630,24 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         .filter(|d| d.code == "ISOELECTRIC_CRASH_PH74")
         .collect();
     assert!(!demoted_info.is_empty(), "expected demoted Info row");
+    let complex_buf_code = rep_ph
+        .diagnostics
+        .iter()
+        .find_map(|d| {
+            d.code
+                .starts_with("COMPLEX_BUFFER_PH_")
+                .then_some(d.code.as_str())
+        })
+        .expect("expected complex buffer pH diagnostic");
+    let expected_ref =
+        format!("Superseded by complex co-lysis pH directive (see {complex_buf_code})");
     for d in demoted_info {
         assert_eq!(d.severity, ConstructDiagnosticSeverity::Info);
         assert!(
-            d.remediation.as_deref().is_some_and(|r| r.contains(
-                "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT)"
-            )),
-            "Demoted multimer pI Info row must cross-reference COMPLEX_BUFFER_PH_CONFLICT: {d:?}"
+            d.remediation
+                .as_deref()
+                .is_some_and(|r| r.contains(&expected_ref)),
+            "{d:?}"
         );
     }
 }
@@ -916,6 +931,7 @@ fn build_test_multimer_cytosolic_diags(
         raw_membrane_n_term_topology:
             pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
         selenocysteine_positions: &[],
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
 }
 
@@ -1298,6 +1314,7 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         header: "SINGLETON",
         raw_residues: &seq,
         raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        intent: ConstructCompartmentIntent::Cytosolic,
         soluble_core_crop: &crop,
         surface_audit: Some(&surf),
         construct_rescue: None,
@@ -1323,6 +1340,7 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         header: "UNALIGNED_POS5",
         raw_residues: &seq,
         raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        intent: ConstructCompartmentIntent::Cytosolic,
         soluble_core_crop: &crop,
         surface_audit: Some(&surf),
         construct_rescue: None,

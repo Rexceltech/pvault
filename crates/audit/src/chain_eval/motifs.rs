@@ -10,7 +10,7 @@ use crate::projection::AtomConstructProjection;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
     MembraneNTermTopology, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
-    is_within_tm_clearance_1based,
+    is_extreme_low_complexity_homopolymer, is_within_tm_clearance_1based,
 };
 use pvault_core::types::{
     CofactorCode, ConstructPos1, ConstructSpan1, PfamObligateCofactor, PolypeptideSlice, Residue,
@@ -404,6 +404,43 @@ pub(super) fn resolve_mature_post_sp_slice_bounds(
     (s0, e0)
 }
 
+/// Single-source-of-truth ER-lumenal / extracellular sidedness predicate for full-length
+/// 1-based residue positions against sorted full-length `TransmembraneHelix` spans
+/// (`INV-W4B-SECRETED-SIDEDNESS-3`).
+///
+/// Explicitly returns `false` for intramembrane positions inside any `TransmembraneHelix` span
+/// (`tm_s <= pos_1based <= tm_e`), and alternates parity across TM crossings anchored to
+/// `raw_membrane_n_term_topology` (returns `true` conservatively when `Indeterminate` or `tm_spans`
+/// is empty).
+#[inline]
+#[must_use]
+pub(super) fn is_position_lumenal_extracellular(
+    pos_1based: u16,
+    sorted_tm_spans: &[(u16, u16)],
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+) -> bool {
+    if sorted_tm_spans
+        .iter()
+        .any(|&(tm_s, tm_e)| pos_1based >= tm_s && pos_1based <= tm_e)
+    {
+        return false;
+    }
+    if sorted_tm_spans.is_empty()
+        || raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate
+    {
+        return true;
+    }
+    let seg_idx = sorted_tm_spans
+        .iter()
+        .filter(|&&(_, tm_e)| tm_e < pos_1based)
+        .count();
+    match raw_membrane_n_term_topology {
+        MembraneNTermTopology::LumenalOrPeriplasmicOutside => seg_idx.is_multiple_of(2),
+        MembraneNTermTopology::CytosolicInside => !seg_idx.is_multiple_of(2),
+        MembraneNTermTopology::Indeterminate => true,
+    }
+}
+
 fn scan_unconditional_nglyc_spans(
     residues: &[Residue],
     topology_spans: &[TopologySpanDto],
@@ -420,8 +457,10 @@ fn scan_unconditional_nglyc_spans(
         .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
         .collect();
     tm_spans.sort_unstable();
-    let enforce_lumenal_side = intent == ConstructCompartmentIntent::Membrane
-        && !tm_spans.is_empty()
+    let enforce_lumenal_side = matches!(
+        intent,
+        ConstructCompartmentIntent::Membrane | ConstructCompartmentIntent::Secreted
+    ) && !tm_spans.is_empty()
         && raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate;
 
     let mut spans = Vec::new();
@@ -444,19 +483,14 @@ fn scan_unconditional_nglyc_spans(
             if in_sp || is_within_tm_clearance_1based(start_1based, topology_spans) {
                 continue;
             }
-            if enforce_lumenal_side {
-                let seg_idx = tm_spans
-                    .iter()
-                    .filter(|&&(_, tm_e)| tm_e < start_1based)
-                    .count();
-                let is_lumenal = match raw_membrane_n_term_topology {
-                    MembraneNTermTopology::LumenalOrPeriplasmicOutside => seg_idx.is_multiple_of(2),
-                    MembraneNTermTopology::CytosolicInside => !seg_idx.is_multiple_of(2),
-                    MembraneNTermTopology::Indeterminate => true,
-                };
-                if !is_lumenal {
-                    continue;
-                }
+            if enforce_lumenal_side
+                && !is_position_lumenal_extracellular(
+                    start_1based,
+                    &tm_spans,
+                    raw_membrane_n_term_topology,
+                )
+            {
+                continue;
             }
             spans.push(cand_span);
         }
@@ -594,6 +628,20 @@ fn append_curated_liability_motifs(
     }
 }
 
+/// Returns the tag-invariant cargo residue slice (`target_core_bounds`, else `mature_span`, else
+/// full `construct_slice`) used for Wootton–Federhen SEG low-complexity cofactor gating
+/// (`INV-W4B-SEG-GATE-5`).
+#[inline]
+fn resolve_seg_cargo_slice<'a>(ctx: &ContextualMotifContext<'a>) -> &'a [Residue] {
+    let residues = ctx.construct_slice.residues();
+    let Some(span) = ctx.target_core_bounds.or(ctx.mature_span) else {
+        return residues;
+    };
+    let s0 = usize::from(span.start_1based().saturating_sub(1)).min(residues.len());
+    let e0 = usize::from(span.end_1based()).min(residues.len()).max(s0);
+    if e0 > s0 { &residues[s0..e0] } else { residues }
+}
+
 pub(crate) fn partition_chain_motifs(
     matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
     ctx: &ContextualMotifContext<'_>,
@@ -602,6 +650,8 @@ pub(crate) fn partition_chain_motifs(
     let mut liability_motifs = Vec::new();
     let mut cofactors = Vec::new();
     let residues = ctx.construct_slice.residues();
+    let seg_low_complexity_cargo =
+        is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
     let nglyc_spans = scan_unconditional_nglyc_spans(
         residues,
         ctx.topology_spans,
@@ -617,6 +667,7 @@ pub(crate) fn partition_chain_motifs(
         collect_matched_catalog_motif(
             m,
             ctx,
+            seg_low_complexity_cargo,
             &mut dssp_states,
             &mut ploop_spans,
             &mut liability_motifs,
@@ -660,6 +711,9 @@ pub(crate) fn partition_chain_motifs(
             let provenance = if overlaps_metal_geom {
                 CofactorProvenance::Geometry3d
             } else {
+                if seg_low_complexity_cargo {
+                    continue;
+                }
                 CofactorProvenance::Motif1d
             };
             upsert_cofactor_annotation(
@@ -686,6 +740,7 @@ pub(crate) fn partition_chain_motifs(
 fn collect_matched_catalog_motif(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
     ctx: &ContextualMotifContext<'_>,
+    seg_low_complexity_cargo: bool,
     dssp_states: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
     ploop_spans: &mut Vec<[u16; 2]>,
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
@@ -735,13 +790,14 @@ fn collect_matched_catalog_motif(
         m.category,
         pvault_query::prosite::MotifCategory::CofactorMetal
     ) {
-        collect_cofactor_catalog_motif(m, ctx, cofactors);
+        collect_cofactor_catalog_motif(m, ctx, seg_low_complexity_cargo, cofactors);
     }
 }
 
 fn collect_cofactor_catalog_motif(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
     ctx: &ContextualMotifContext<'_>,
+    seg_low_complexity_cargo: bool,
     cofactors: &mut Vec<CofactorAnnotationDto>,
 ) {
     // INV-D1-COFACTOR-SEA-5: exclude the 5 degenerate non-PROSITE 1D cofactor regexes from
@@ -788,6 +844,13 @@ fn collect_cofactor_catalog_motif(
     } else {
         CofactorProvenance::Motif1d
     };
+    // INV-W4B-SEG-GATE-5: extreme low-complexity/homopolymer cargo (Wootton & Federhen 1993
+    // Shannon entropy < 0.50 bits, e.g. C*80 / His6-TEV-C*80) falls outside the globular-proteome
+    // applicability domain of 1D PROSITE cofactor regexes; abstain from uncorroborated Motif1d
+    // emissions while preserving verified 3D Geometry3d/PdbHolo cofactors.
+    if provenance == CofactorProvenance::Motif1d && seg_low_complexity_cargo {
+        return;
+    }
     // INV-D2-PROSITE-3D-EXCLUSIVITY-3 & INV-W1B-COFACTOR-MOTIF-7:
     // (1) `heme_c_cxxch` (`PS00190`, bare 5-aa `CxxCH`) requires corroboration by a Pfam c-type
     //     cytochrome domain (`PF00034` / `CL0022`) OR a verified 3D holo porphyrin/heme ligand

@@ -1,7 +1,7 @@
 //! Zero-Allocation `.rodata` Named Motif Catalog (`@<motif>`, `INV-NAMED-MOTIF-CATALOG`).
 //!
 //! Provides $O(1)$ / $O(\log N)$ lookup and substring/fuzzy search across:
-//! - [`CURATED_MOTIFS`]: `91` curated biological, construct-liability, protease-cleavage,
+//! - [`CURATED_MOTIFS`]: `90` curated biological, construct-liability, protease-cleavage,
 //!   trafficking, `SLiM`, and 3Di structural motifs across 7 domain categories.
 //! - [`PROSITE_MOTIFS`]: all `1,304` `<= 64`-position official `ExPASy` `prosite.dat` `TYPE=PATTERN`
 //!   motifs, addressable by `@PSxxxxx` accession or `@<PROSITE_ID>`.
@@ -1218,7 +1218,7 @@ fn sort_matched_catalog_hits<S>(hits: &mut [MatchedCatalogMotifDto<S>]) {
 }
 
 /// Scans a [`crate::types::PolypeptideSlice`] and optional Foldseek `State3Di` structural sequence
-/// (`states_3di`) against the entire pre-compiled `1,395`-entry motif catalog (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`,
+/// (`states_3di`) against the entire pre-compiled `1,394`-entry motif catalog (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`,
 /// `INV-TERMINUS-QUERY-PRE-POLARITY-3`, `INV-MOTIF-CATALOG-PAIR-SIG-5`), suppressing N/C-terminal
 /// anchored catalog motifs (`<...`, `...>`, `^...`, `...$`) when the corresponding biological
 /// terminus is not intact in `slice.termini()`.
@@ -1981,7 +1981,7 @@ pub fn extract_curated_structural_metal_clusters(
 /// Detects the canonical `PF08892` `NifQ` `[Mo-3Fe-4S]` cluster-binding motif
 /// (`C-[DE]-x-[DE]-x-H-x(3,5)-C-x(13,24)-C` with $\ge 2$ molybdate-coordinating basic `R/K`
 /// residues in the C-terminal loop; Hernandez et al., *PNAS* 2008) without altering the
-/// fixed 92-entry `CURATED_MOTIFS` table (`INV-NAMED-MOTIF-CATALOG`).
+/// fixed 90-entry `CURATED_MOTIFS` table (`INV-NAMED-MOTIF-CATALOG`).
 fn append_nifq_mofes_raw_candidates(residues: &[Residue], out: &mut Vec<RawMetalCandidateSpan>) {
     let n = residues.len();
     if n < 24 {

@@ -179,6 +179,7 @@ fn run_wave0_diags(f: &Wave0DiagFixture<'_>) -> Vec<ConstructDiagnosticItemDto> 
         linker_eval: f.linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
 }
 

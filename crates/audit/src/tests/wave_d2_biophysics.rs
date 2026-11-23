@@ -298,6 +298,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         linker_eval: &linker_eval,
         crop_abstention_reason: None,
         is_cropped_slice: false,
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     assert!(
         diags.iter().any(|d| d.code == "SERP_RESCUE_SKIPPED"

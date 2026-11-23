@@ -114,8 +114,10 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
         "Misordered tag before SP must NOT emit Pass SIGNAL_PEPTIDE_DETECTED"
     );
 
-    // SP + MultiPassTM + C-His6 under Membrane intent trims the cleavable SP (1..=16) while
-    // preserving ALL 3 transmembrane helices + C-His6 (17..=104) and TERMINAL_BOUNDARY_CAP_PASS.
+    // SP + MultiPassTM + C-His6 under Membrane intent retains the required native SP (1..=16)
+    // alongside ALL 3 transmembrane helices + C-His6 (`INV-W4B-CROP-INTENT-1`: SP-only trim is
+    // `CropDecision::NotNeeded` under `Membrane` intent, so `crop_applied == false` and raw
+    // `recommended_span == 1..=103`).
     let multipass_tm_fasta = ">sp_multipass_chis\nMKTIIALSYIFCLVFAKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLEHHHHHH";
     let mut q_mem = ConstructAuditQuery::new(multipass_tm_fasta);
     q_mem.intent = ConstructCompartmentIntent::Membrane;
@@ -123,9 +125,12 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
         .audit_construct(&q_mem)
         .expect("SP + MultiPassTM + C-His6 Membrane audit");
     let mem_crop = &rep_mem.chains[0].soluble_core_crop;
-    assert!(mem_crop.crop_applied);
+    assert!(
+        !mem_crop.crop_applied,
+        "Membrane SP-only trim must resolve to CropDecision::NotNeeded (crop_applied == false): {mem_crop:?}"
+    );
     let rec_span = mem_crop.recommended_span.expect("recommended span");
-    assert_eq!(rec_span.start_1based(), 17);
+    assert_eq!(rec_span.start_1based(), 1);
     assert_eq!(rec_span.end_1based(), 103);
     for tm in mem_crop
         .topology_spans
@@ -141,20 +146,20 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
         );
     }
     assert!(
-        rep_mem
+        !rep_mem
             .diagnostics
             .iter()
-            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED"),
-        "Raw construct with crop_applied == true must emit TERMINAL_BOUNDARY_CAP_SKIPPED: {:?}",
+            .any(|d| d.code == "SOLUBLE_CORE_CROP_AVAILABLE"),
+        "Membrane SP-only construct must never emit SOLUBLE_CORE_CROP_AVAILABLE: {:?}",
         rep_mem.diagnostics
     );
     assert!(
         rep_mem
-            .post_crop_diagnostics
+            .diagnostics
             .iter()
             .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
-        "Membrane multi-pass TM construct must preserve TERMINAL_BOUNDARY_CAP_PASS on cropped core: {:?}",
-        rep_mem.post_crop_diagnostics
+        "Membrane multi-pass TM construct must emit TERMINAL_BOUNDARY_CAP_PASS: {:?}",
+        rep_mem.diagnostics
     );
 }
 
@@ -483,16 +488,23 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
         Some(&surf),
         Some(&rescue),
     );
-    let aggr = panel
+    // Under `INV-W4B-VARIANT-COMPOSE-2`, both PROSS tiers compose onto the recommended crop
+    // (11..=40); because only 1 valid mutation (L11K) survives in-span, `pross_conservative`
+    // carries it and `pross_aggressive` is deduplicated instead of duplicating identical output.
+    let cons = panel
         .iter()
-        .find(|v| v.variant_id == "pross_aggressive")
-        .expect("pross_aggressive must be synthesized");
-    assert_eq!(aggr.sequence.len(), 30);
-    assert_eq!(aggr.crop_span, cspan(11, 40));
-    assert_eq!(aggr.mutations_applied, vec!["L11K".to_owned()]);
-    assert_eq!(aggr.sequence.as_bytes()[10], b'K');
-    assert!((aggr.predicted_delta_sap_8a - (-0.75)).abs() < 1e-5);
-    assert_eq!(aggr.remaining_exposed_free_cys, 1);
+        .find(|v| v.variant_id == "pross_conservative")
+        .expect("pross_conservative must be synthesized on cropped span");
+    assert_eq!(cons.sequence.len(), 30);
+    assert_eq!(cons.crop_span, cspan(11, 40));
+    assert_eq!(cons.mutations_applied, vec!["L11K".to_owned()]);
+    assert_eq!(cons.sequence.as_bytes()[10], b'K');
+    assert!((cons.predicted_delta_sap_8a - (-0.75)).abs() < 1e-5);
+    assert_eq!(cons.remaining_exposed_free_cys, 1);
+    assert!(
+        !panel.iter().any(|v| v.variant_id == "pross_aggressive"),
+        "pross_aggressive must be deduplicated when <= 3 mutations survive in-span"
+    );
 }
 
 #[test]
@@ -1198,6 +1210,7 @@ fn run_idr_diags(
         raw_membrane_n_term_topology:
             pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
         selenocysteine_positions: &[],
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
 }
 

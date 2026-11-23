@@ -4,6 +4,45 @@ use super::{AaComposition, ConstructCompartmentIntent, round_2dp};
 use crate::types::{ConstructSpan1, Residue};
 use serde::{Deserialize, Serialize};
 
+/// Pathological poly-glutamine polar-zipper amyloidogenesis threshold (`>= 36` consecutive `Q`,
+/// Perutz et al. 1994 *PNAS* 91:5355; Scherzinger et al. 1997 *Cell* 90:549; `INV-W4B-SEG-GATE-5`).
+pub const POLY_GLN_AMYLOID_THRESHOLD_AA: u16 = 36;
+
+/// Returns the 1-based closed [`ConstructSpan1`] of the longest contiguous poly-glutamine (`Q`)
+/// tract of length `>= POLY_GLN_AMYLOID_THRESHOLD_AA` (`36 aa`), breaking ties by earliest start,
+/// in a single $O(L)$ zero-allocation pass (`INV-W4B-SEG-GATE-5`).
+#[must_use]
+pub fn find_longest_poly_gln_tract(residues: &[Residue]) -> Option<ConstructSpan1> {
+    let threshold = usize::from(POLY_GLN_AMYLOID_THRESHOLD_AA);
+    if residues.len() < threshold {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    let mut run_start: Option<usize> = None;
+    for (idx, &res) in residues.iter().enumerate() {
+        if res == Residue::Q {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else if let Some(s) = run_start.take() {
+            let len = idx - s;
+            if len >= threshold && best.is_none_or(|(_, blen)| len > blen) {
+                best = Some((s, len));
+            }
+        }
+    }
+    if let Some(s) = run_start {
+        let len = residues.len() - s;
+        if len >= threshold && best.is_none_or(|(_, blen)| len > blen) {
+            best = Some((s, len));
+        }
+    }
+    let (s0, len) = best?;
+    let start_1b = u16::try_from(s0.saturating_add(1)).ok()?;
+    let end_1b = u16::try_from(s0.saturating_add(len)).ok()?;
+    ConstructSpan1::from_raw_1based(start_1b, end_1b)
+}
+
 /// Multi-domain fusion linker geometry, protease susceptibility, and 3D Euclidean strain audit (`RM-116`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterDomainLinkerAuditDto {
