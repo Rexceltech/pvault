@@ -213,7 +213,7 @@ pub(crate) fn validate_ranked_all_window(
 ) -> anyhow::Result<()> {
     if matched_count > MAX_SORT_WINDOW {
         anyhow::bail!(
-            "--all with ranked ORDER BY '{sort_label}' matched {matched_count} {entity_plural}, exceeding MAX_SORT_WINDOW ({MAX_SORT_WINDOW}); refine your WHERE predicate, add LIMIT, or use an ordinal sort (seq_id_asc / seq_id_desc / cluster_id_asc) for unbounded streaming"
+            "--all with ranked ORDER BY '{sort_label}' matched {matched_count} {entity_plural}, exceeding MAX_SORT_WINDOW ({MAX_SORT_WINDOW}); refine your WHERE predicate, add LIMIT, or use an ordinal sort (seq_id_asc / seq_id_desc / cluster_id_asc / cluster_id_desc) for unbounded streaming"
         );
     }
     Ok(())
@@ -1122,9 +1122,15 @@ fn stream_all_grouped_clusters(
 
     let mut first = true;
     if stmt.is_ordinal_sort() {
+        let is_desc = cluster_sort == pvault_query::dsl::FilterClusterSortOrder::ClusterIdDesc;
+        let ordered_vaults: Vec<_> = if is_desc {
+            eval.per_vault.iter().rev().collect()
+        } else {
+            eval.per_vault.iter().collect()
+        };
         let mut remaining_skip = offset;
         let mut broken = false;
-        for (vname, svc, report) in &eval.per_vault {
+        for (vname, svc, report) in ordered_vaults {
             if broken {
                 break;
             }
@@ -1135,10 +1141,11 @@ fn stream_all_grouped_clusters(
             }
             let local_skip = remaining_skip;
             remaining_skip = 0;
-            svc.for_each_matched_cluster_chunk(
+            svc.for_each_matched_cluster_chunk_with_order(
                 &report.bitmap,
                 local_skip,
                 CLI_STREAM_CHUNK_SIZE as usize,
+                cluster_sort,
                 desc_policy,
                 |mut chunk| {
                     for c in &mut chunk {

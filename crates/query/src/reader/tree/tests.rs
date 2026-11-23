@@ -112,7 +112,7 @@ fn test_nj_and_upgma_tree_invariants_and_partition_completeness() {
 
     // 4. Ancestral Sequence Reconstruction on NJ tree root and internal clades
     let asr_root = nj_tree
-        .reconstruct_ancestral_node(root_id, AsrSubstitutionModel::Blosum62Empirical)
+        .reconstruct_ancestral_node(root_id, AsrSubstitutionModel::LgEmpirical)
         .unwrap();
     assert_eq!(asr_root.columns.len(), 12);
     assert_eq!(asr_root.ancestral_fasta_sequence.len(), 12);
@@ -144,7 +144,7 @@ fn test_asr_descendants_epistasis_and_constraints() {
         TreeNodeId::ROOT_ZERO,
     ] {
         let asr_desc = nj_tree
-            .reconstruct_ancestral_node(child_nid, AsrSubstitutionModel::Blosum62Empirical)
+            .reconstruct_ancestral_node(child_nid, AsrSubstitutionModel::LgEmpirical)
             .unwrap();
         assert_eq!(asr_desc.columns.len(), 12);
         assert_eq!(asr_desc.ancestral_fasta_sequence.len(), 12);

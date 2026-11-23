@@ -1331,23 +1331,24 @@ impl NumericPredicate<f32> {
         };
         let possible = if superset_deca_ivs.is_empty()
             && exact_da_ivs.is_empty()
-            && self.cell_overlap(0.0, 12_500_000.0).0
+            && self.cell_overlap(0.0, crate::biophysics::MAX_SEQ_MW_DA).0
         {
+            let max_mw = crate::biophysics::MAX_SEQ_MW_DA;
             let (p_lo_da, p_hi_da) = self
-                .positive_bounds_f32(0.0, 12_500_000.0)
+                .positive_bounds_f32(0.0, max_mw)
                 .map_or((0u32, u32::MAX), |(lo, hi)| {
                     #[expect(
                         clippy::cast_possible_truncation,
                         clippy::cast_sign_loss,
-                        reason = "lo and hi are clamped to finite [0.0, 12_500_000.0] before casting to u32"
+                        reason = "lo and hi are clamped to finite [0.0, MAX_SEQ_MW_DA] (<= 16.0M < u32::MAX) before casting to u32"
                     )]
-                    let lo_u32 = lo.floor().clamp(0.0, 12_500_000.0) as u32;
+                    let lo_u32 = lo.floor().clamp(0.0, max_mw) as u32;
                     #[expect(
                         clippy::cast_possible_truncation,
                         clippy::cast_sign_loss,
-                        reason = "lo and hi are clamped to finite [0.0, 12_500_000.0] before casting to u32"
+                        reason = "lo and hi are clamped to finite [0.0, MAX_SEQ_MW_DA] (<= 16.0M < u32::MAX) before casting to u32"
                     )]
-                    let hi_u32 = hi.ceil().clamp(0.0, 12_500_000.0) as u32;
+                    let hi_u32 = hi.ceil().clamp(0.0, max_mw) as u32;
                     (lo_u32, hi_u32.max(lo_u32))
                 });
             let p_lo_deca = u16::try_from(p_lo_da / 10).unwrap_or(u16::MAX);

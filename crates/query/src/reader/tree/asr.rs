@@ -1,9 +1,9 @@
 //! 2-Pass Felsenstein Marginal Empirical Bayesian Ancestral Sequence Reconstruction (`ASR`)
+//! with True Site-Level Yang (1994, 1995) Discrete `Gamma_4` Rate Integration
 //! and Fitch Indel Parsimony (`pvault_query::reader::tree::asr`).
 
 use crate::reader::tree::{PhylogeneticTree, TreeNode, TreeNodeId, TreeNodeKind};
 use pvault_codec::delta_codec::CENTROID_GAP_BYTE;
-use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use pvault_core::types::{CentroidCol0, Residue};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -12,15 +12,13 @@ use std::sync::LazyLock;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AsrSubstitutionModel {
-    /// Empirical BLOSUM62 log-odds scaled transition probabilities along branch lengths.
+    /// Le & Gascuel (2008) empirical maximum-likelihood amino acid replacement matrix (`LG`).
     #[default]
-    #[serde(
-        rename = "blosum62",
-        alias = "blosum62_empirical",
-        alias = "blosum-62",
-        alias = "blosum_62"
-    )]
-    Blosum62Empirical = 1,
+    #[serde(rename = "lg", alias = "lg08", alias = "lg_empirical")]
+    LgEmpirical = 1,
+    /// Whelan & Goldman (2001) empirical maximum-likelihood amino acid replacement matrix (`WAG`).
+    #[serde(rename = "wag", alias = "wag01", alias = "wag_empirical")]
+    WagEmpirical = 2,
     /// Uniform Jukes-Cantor 20-state transition model.
     #[serde(
         rename = "jukes_cantor",
@@ -28,64 +26,16 @@ pub enum AsrSubstitutionModel {
         alias = "jc",
         alias = "uniform"
     )]
-    UniformJukesCantor = 2,
-    /// Le & Gascuel (2008) empirical maximum-likelihood amino acid replacement matrix (`LG`).
-    #[serde(rename = "lg", alias = "lg08", alias = "lg_empirical")]
-    LgEmpirical = 3,
-    /// Whelan & Goldman (2001) empirical maximum-likelihood amino acid replacement matrix (`WAG`).
-    #[serde(rename = "wag", alias = "wag01", alias = "wag_empirical")]
-    WagEmpirical = 4,
+    UniformJukesCantor = 3,
 }
 
 impl AsrSubstitutionModel {
-    #[inline]
-    #[must_use]
-    pub fn parse(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
-            Some(s)
-                if s.eq_ignore_ascii_case("jukes-cantor")
-                    || s.eq_ignore_ascii_case("jukes_cantor")
-                    || s.eq_ignore_ascii_case("jc")
-                    || s.eq_ignore_ascii_case("uniform") =>
-            {
-                Self::UniformJukesCantor
-            }
-            Some(s)
-                if s.eq_ignore_ascii_case("lg")
-                    || s.eq_ignore_ascii_case("lg08")
-                    || s.eq_ignore_ascii_case("lg_empirical") =>
-            {
-                Self::LgEmpirical
-            }
-            Some(s)
-                if s.eq_ignore_ascii_case("wag")
-                    || s.eq_ignore_ascii_case("wag01")
-                    || s.eq_ignore_ascii_case("wag_empirical") =>
-            {
-                Self::WagEmpirical
-            }
-            _ => Self::Blosum62Empirical,
-        }
-    }
-
     /// Fallibly parses a substitution model string, rejecting unknown models
-    /// with an explicit error listing the supported models (`"blosum62"`, `"lg"`, `"wag"`, and `"jukes-cantor"`).
+    /// with an explicit error listing the supported models (`"lg"`, `"wag"`, and `"jukes-cantor"`).
     pub fn try_parse(raw: &str) -> anyhow::Result<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("blosum62")
-            || trimmed.eq_ignore_ascii_case("blosum-62")
-            || trimmed.eq_ignore_ascii_case("blosum_62")
-            || trimmed.eq_ignore_ascii_case("blosum62_empirical")
-        {
-            Ok(Self::Blosum62Empirical)
-        } else if trimmed.eq_ignore_ascii_case("jukes-cantor")
-            || trimmed.eq_ignore_ascii_case("jukes_cantor")
-            || trimmed.eq_ignore_ascii_case("jc")
-            || trimmed.eq_ignore_ascii_case("uniform")
-        {
-            Ok(Self::UniformJukesCantor)
-        } else if trimmed.eq_ignore_ascii_case("lg")
+            || trimmed.eq_ignore_ascii_case("lg")
             || trimmed.eq_ignore_ascii_case("lg08")
             || trimmed.eq_ignore_ascii_case("lg_empirical")
         {
@@ -95,19 +45,25 @@ impl AsrSubstitutionModel {
             || trimmed.eq_ignore_ascii_case("wag_empirical")
         {
             Ok(Self::WagEmpirical)
+        } else if trimmed.eq_ignore_ascii_case("jukes-cantor")
+            || trimmed.eq_ignore_ascii_case("jukes_cantor")
+            || trimmed.eq_ignore_ascii_case("jc")
+            || trimmed.eq_ignore_ascii_case("uniform")
+        {
+            Ok(Self::UniformJukesCantor)
         } else {
             anyhow::bail!(
-                "Invalid ASR substitution model '{trimmed}': supported models are 'blosum62', 'lg', 'wag', and 'jukes-cantor'"
+                "Invalid ASR substitution model '{trimmed}': supported models are 'lg', 'wag', and 'jukes-cantor'"
             )
         }
     }
 
     /// Fallibly parses an optional substitution model string, defaulting `None` or empty strings
-    /// to [`Self::Blosum62Empirical`].
+    /// to [`Self::LgEmpirical`].
     pub fn try_parse_opt(raw: Option<&str>) -> anyhow::Result<Self> {
         match raw {
             Some(s) => Self::try_parse(s),
-            None => Ok(Self::Blosum62Empirical),
+            None => Ok(Self::LgEmpirical),
         }
     }
 
@@ -115,10 +71,9 @@ impl AsrSubstitutionModel {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Blosum62Empirical => "blosum62",
-            Self::UniformJukesCantor => "jukes_cantor",
             Self::LgEmpirical => "lg",
             Self::WagEmpirical => "wag",
+            Self::UniformJukesCantor => "jukes_cantor",
         }
     }
 }
@@ -199,9 +154,11 @@ pub struct AncestralNodeReconstruction {
 enum AsrLeafColumnState {
     /// Deleted/gap column (`0b01`): uniform likelihood `1.0` across all 20 states; row-stochastic sum is `1.0`.
     Gap,
-    /// Observed residue (`0b10`): likelihood `1.0` at `idx20` and `1e-6` elsewhere; row-stochastic sum is `(1.0 - 1e-6) * P[a][idx20] + 1e-6`.
+    /// Observed canonical residue (`0b10`, `idx20 < 20`): likelihood `1.0` at `idx20` and `1e-6` elsewhere;
+    /// row-stochastic sum is `(1.0 - 1e-6) * P[a][idx20] + 1e-6`.
     Observed { idx20: u8 },
-    /// Unrecognized non-gap byte (`0b10`): uniform likelihood `0.05` across all 20 states; row-stochastic sum is `0.05`.
+    /// Extended/ambiguous (`B, Z, J, U, O, X`) or unrecognized non-gap byte (`0b10`):
+    /// uniform likelihood `0.05` across all 20 canonical states; row-stochastic sum is `0.05`.
     Uniform,
 }
 
@@ -230,6 +187,52 @@ impl AsrLeafColumnState {
     }
 }
 
+/// Sanitizes a tree edge branch length entering ASR without distorting short branches (`t = 0.0` preserved).
+#[inline]
+fn sanitize_asr_branch_len(raw: f32) -> f32 {
+    if raw.is_nan() {
+        0.05
+    } else {
+        raw.clamp(0.0, 10.0)
+    }
+}
+
+/// Rescales a 20-state likelihood vector so its maximum entry is `1.0`, returning `ln(max_val)`.
+///
+/// Uses direct division on subnormal positive `f32` values (`0.0 < max_val < f32::MIN_POSITIVE`)
+/// so `1.0 / max_val` never overflows to `f32::INFINITY` and injects `0.0 * Inf = NaN`.
+/// If `!max_val.is_finite() || max_val <= 0.0`, resets to uniform `1.0` with a `-700.0` log penalty.
+#[inline]
+fn normalize_likelihood_vec20(vec20: &mut [f32]) -> f64 {
+    let mut max_val = 0.0_f32;
+    for val in vec20.iter_mut() {
+        let clamped = if val.is_finite() && *val > 0.0 {
+            *val
+        } else {
+            0.0
+        };
+        *val = clamped;
+        if clamped > max_val {
+            max_val = clamped;
+        }
+    }
+    if !max_val.is_finite() || max_val <= 0.0 {
+        vec20.fill(1.0);
+        return -700.0;
+    }
+    if max_val >= f32::MIN_POSITIVE {
+        let inv_max = 1.0 / max_val;
+        for val in vec20.iter_mut() {
+            *val *= inv_max;
+        }
+    } else {
+        for val in vec20.iter_mut() {
+            *val /= max_val;
+        }
+    }
+    f64::from(max_val).ln()
+}
+
 #[inline]
 fn transpose_20x20(m: &[[f32; 20]; 20]) -> [[f32; 20]; 20] {
     let mut t = [[0.0_f32; 20]; 20];
@@ -241,29 +244,15 @@ fn transpose_20x20(m: &[[f32; 20]; 20]) -> [[f32; 20]; 20] {
     t
 }
 
-/// Single directed parent-to-child step along the root-to-target ancestor chain.
-struct AsrDownwardStep {
-    child_idx: usize,
-    sibling_idx: Option<usize>,
-    trans_child: [[f32; 20]; 20],
-    trans_sib_t: [[f32; 20]; 20],
-}
-
-/// Directed ancestor path from `root_id` to `target_idx` exploiting tree $d$-separation.
-enum AsrAncestorPath {
-    /// Target is the tree root itself; downward messages are identically `1.0` (`O(1)` resolution).
-    RootTarget,
-    /// Ordered top-down steps from `root_id` down to `target_idx`.
-    DescendantPath(Vec<AsrDownwardStep>),
-}
-
+/// Builds a transposed single-rate branch transition matrix `P(effective_t)^T`, applying
+/// symmetric `1e-6` leaf-observation smoothing when `is_leaf` is true.
 #[inline]
 fn build_transposed_branch_matrix(
     model: AsrSubstitutionModel,
-    branch_len: f32,
+    effective_branch_len: f32,
     is_leaf: bool,
 ) -> [[f32; 20]; 20] {
-    let mut mat_t = transpose_20x20(&build_asr_gamma4_transition_matrix(model, branch_len));
+    let mut mat_t = transpose_20x20(&build_asr_transition_matrix(model, effective_branch_len));
     if is_leaf {
         for row in &mut mat_t {
             for p in row.iter_mut() {
@@ -274,108 +263,131 @@ fn build_transposed_branch_matrix(
     mat_t
 }
 
+/// Topology-only directed edge along the root-to-target ancestor chain (rate-independent).
+#[derive(Copy, Clone)]
+struct AncestorEdge {
+    child_idx: usize,
+    sibling_idx: Option<usize>,
+    child_branch_len: f32,
+    sib_branch_len: f32,
+    sib_is_leaf: bool,
+}
+
+fn collect_ancestor_edges(
+    nodes: &[TreeNode],
+    root_idx: usize,
+    target_idx: usize,
+) -> Vec<AncestorEdge> {
+    if target_idx == root_idx {
+        return Vec::new();
+    }
+    let mut chain = Vec::new();
+    let mut cur = target_idx;
+    let mut guard = 0usize;
+    while cur != root_idx && guard < nodes.len() {
+        let Some(parent_id) = nodes.get(cur).and_then(|n| n.parent) else {
+            break;
+        };
+        let parent_idx = parent_id.as_usize();
+        let Some(parent_node) = nodes.get(parent_idx) else {
+            break;
+        };
+        let lc = parent_node.left_child.map(TreeNodeId::as_usize);
+        let rc = parent_node.right_child.map(TreeNodeId::as_usize);
+        let sibling_idx = if lc == Some(cur) {
+            rc
+        } else if rc == Some(cur) {
+            lc
+        } else {
+            None
+        };
+        let child_branch_len = nodes
+            .get(cur)
+            .map_or(0.05, |n| sanitize_asr_branch_len(n.branch_length));
+        let (sib_branch_len, sib_is_leaf) =
+            sibling_idx
+                .and_then(|s| nodes.get(s))
+                .map_or((0.05, false), |n| {
+                    (
+                        sanitize_asr_branch_len(n.branch_length),
+                        matches!(n.kind, TreeNodeKind::Leaf(_)),
+                    )
+                });
+        chain.push(AncestorEdge {
+            child_idx: cur,
+            sibling_idx,
+            child_branch_len,
+            sib_branch_len,
+            sib_is_leaf,
+        });
+        cur = parent_idx;
+        guard += 1;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Single directed parent-to-child step along the root-to-target ancestor chain for a fixed rate category.
+struct AsrDownwardStep {
+    sibling_idx: Option<usize>,
+    trans_child: [[f32; 20]; 20],
+    trans_sib_t: [[f32; 20]; 20],
+}
+
+/// Directed ancestor path from `root_id` to `target_idx` exploiting tree $d$-separation
+/// for a single discrete `Gamma_4` rate category.
+enum AsrAncestorPath {
+    /// Target is the tree root itself; downward messages equal the stationary prior $\pi$ (`O(1)` resolution).
+    RootTarget,
+    /// Ordered top-down steps from `root_id` down to `target_idx`.
+    DescendantPath(Vec<AsrDownwardStep>),
+}
+
 impl AsrAncestorPath {
-    fn build(
-        nodes: &[TreeNode],
-        root_idx: usize,
-        target_idx: usize,
-        model: AsrSubstitutionModel,
-    ) -> Self {
-        if target_idx == root_idx {
+    fn from_edges(edges: &[AncestorEdge], model: AsrSubstitutionModel, rate: f32) -> Self {
+        if edges.is_empty() {
             return Self::RootTarget;
         }
-        let mut chain = Vec::new();
-        let mut cur = target_idx;
-        let mut guard = 0usize;
-        while cur != root_idx && guard < nodes.len() {
-            let Some(parent_id) = nodes.get(cur).and_then(|n| n.parent) else {
-                break;
-            };
-            let parent_idx = parent_id.as_usize();
-            let Some(parent_node) = nodes.get(parent_idx) else {
-                break;
-            };
-            let lc = parent_node.left_child.map(TreeNodeId::as_usize);
-            let rc = parent_node.right_child.map(TreeNodeId::as_usize);
-            let sibling_idx = if lc == Some(cur) {
-                rc
-            } else if rc == Some(cur) {
-                lc
-            } else {
-                None
-            };
-            let t_child = nodes
-                .get(cur)
-                .map_or(0.05, |n| n.branch_length.clamp(1e-4, 5.0));
-            let (t_sib, sib_is_leaf) =
-                sibling_idx
-                    .and_then(|s| nodes.get(s))
-                    .map_or((0.05, false), |n| {
-                        (
-                            n.branch_length.clamp(1e-4, 5.0),
-                            matches!(n.kind, TreeNodeKind::Leaf(_)),
-                        )
-                    });
-            chain.push(AsrDownwardStep {
-                child_idx: cur,
-                sibling_idx,
-                trans_child: build_asr_gamma4_transition_matrix(model, t_child),
-                trans_sib_t: build_transposed_branch_matrix(model, t_sib, sib_is_leaf),
-            });
-            cur = parent_idx;
-            guard += 1;
-        }
-        chain.reverse();
-        if chain.is_empty() {
-            Self::RootTarget
-        } else {
-            Self::DescendantPath(chain)
-        }
+        let steps = edges
+            .iter()
+            .map(|edge| AsrDownwardStep {
+                sibling_idx: edge.sibling_idx,
+                trans_child: build_asr_transition_matrix(model, edge.child_branch_len * rate),
+                trans_sib_t: build_transposed_branch_matrix(
+                    model,
+                    edge.sib_branch_len * rate,
+                    edge.sib_is_leaf,
+                ),
+            })
+            .collect();
+        Self::DescendantPath(steps)
     }
 
+    /// Computes `(down_vec, down_log_scale)` for column `col` under the active rate category.
+    ///
+    /// Because `cur_down` is initialized at the root to stationary prior `pi[a]` and propagated
+    /// forward through `P^(k)(t)`, it represents the joint outside message scaled by
+    /// `exp(-down_log_scale)`.
     #[inline]
-    fn resolve_column(
+    fn resolve_column_downward(
         &self,
         tree: &PhylogeneticTree,
         col: usize,
-        root_idx: usize,
-        model: AsrSubstitutionModel,
-        up_slab: &[f32],
-        indel_slab: &[u8],
-    ) -> (bool, [f32; 20]) {
-        let c_len = tree.centroid_len as usize;
-        let root_bits = indel_slab[root_idx * c_len + col];
-        let mut cur_indel = if root_bits == 0b11 {
-            if tree.column_non_gap_occupancy(col) >= 0.50 {
-                0b10
-            } else {
-                0b01
-            }
-        } else if (root_bits & 0b10) != 0 {
-            0b10
-        } else {
-            0b01
-        };
-        let priors = model_stationary_probs(model);
-        let mut cur_down = [0.0_f32; 20];
-        for a in 0..20 {
-            cur_down[a] = priors[a].max(1e-4);
-        }
+        priors: &[f32; 20],
+        ws: &AsrGammaWorkspace,
+    ) -> ([f32; 20], f64) {
+        let mut cur_down = *priors;
+        let mut down_log_scale = 0.0_f64;
 
         if let Self::DescendantPath(steps) = self {
+            let c_len = tree.centroid_len as usize;
             for step in steps {
-                let child_bits = indel_slab[step.child_idx * c_len + col];
-                cur_indel = if (child_bits & cur_indel) != 0 {
-                    cur_indel
-                } else if (child_bits & 0b10) != 0 {
-                    0b10
-                } else {
-                    0b01
-                };
-
                 // Stage 1: Factor sibling upward contribution + parent downward weight in O(20^2)
                 let sib_contrib = match step.sibling_idx {
-                    Some(sib) => tree.child_upward_vector(sib, col, &step.trans_sib_t, up_slab),
+                    Some(sib) => {
+                        down_log_scale += ws.subtree_log_scale[sib * c_len + col];
+                        tree.child_upward_vector(sib, col, &step.trans_sib_t, &ws.up_slab)
+                    }
                     None => [1.0_f32; 20],
                 };
                 let mut parent_weight = [0.0_f32; 20];
@@ -390,26 +402,81 @@ impl AsrAncestorPath {
                         *slot += pw * t_val;
                     }
                 }
-                let mut max_d = 0.0_f32;
-                for slot in &mut next_down {
-                    let val = slot.max(1e-30);
-                    *slot = val;
-                    if val > max_d {
-                        max_d = val;
-                    }
-                }
-                if max_d > 0.0 {
-                    let inv_max_d = 1.0 / max_d;
-                    for val in &mut next_down {
-                        *val *= inv_max_d;
-                    }
-                }
+                down_log_scale += normalize_likelihood_vec20(&mut next_down);
                 cur_down = next_down;
             }
         }
 
-        ((cur_indel & 0b10) != 0, cur_down)
+        (cur_down, down_log_scale)
     }
+}
+
+/// Per-column running log-sum-exp marginal posterior accumulator across the 4 discrete `Gamma_4` categories.
+#[derive(Clone, Copy)]
+struct ColumnGammaAccumulator {
+    unnorm_post: [f64; 20],
+    max_log_scale: f64,
+}
+
+impl ColumnGammaAccumulator {
+    const EMPTY: Self = Self {
+        unnorm_post: [0.0; 20],
+        max_log_scale: f64::NEG_INFINITY,
+    };
+
+    #[inline]
+    fn accumulate(&mut self, up_col: &[f32], down_col: &[f32; 20], log_scale: f64) {
+        if !log_scale.is_finite() {
+            return;
+        }
+        let mut joint = [0.0_f64; 20];
+        for a in 0..20 {
+            joint[a] = f64::from(up_col[a]) * f64::from(down_col[a]);
+        }
+        if !self.max_log_scale.is_finite() {
+            self.unnorm_post = joint;
+            self.max_log_scale = log_scale;
+            return;
+        }
+        if log_scale > self.max_log_scale {
+            let scale_prev = (self.max_log_scale - log_scale).exp();
+            for (acc, &j) in self.unnorm_post.iter_mut().zip(&joint) {
+                *acc = (*acc * scale_prev) + j;
+            }
+            self.max_log_scale = log_scale;
+        } else {
+            let scale_cur = (log_scale - self.max_log_scale).exp();
+            for (acc, &j) in self.unnorm_post.iter_mut().zip(&joint) {
+                *acc += j * scale_cur;
+            }
+        }
+    }
+}
+
+/// Single-allocation flat reusable buffers shared across all 4 site-level `Gamma_4` rate passes.
+struct AsrGammaWorkspace {
+    up_slab: Vec<f32>,
+    subtree_log_scale: Vec<f64>,
+    accumulators: Vec<ColumnGammaAccumulator>,
+}
+
+impl AsrGammaWorkspace {
+    fn new(num_nodes: usize, c_len: usize) -> Self {
+        Self {
+            up_slab: vec![0.0_f32; num_nodes * c_len * 20],
+            subtree_log_scale: vec![0.0_f64; num_nodes * c_len],
+            accumulators: vec![ColumnGammaAccumulator::EMPTY; c_len],
+        }
+    }
+}
+
+/// Cohesive pass specification for a single rate category upward Felsenstein sweep.
+struct UpwardRatePassSpec<'a> {
+    postorder: &'a [usize],
+    target_idx: usize,
+    model: AsrSubstitutionModel,
+    rate: f32,
+    active_cols: &'a [bool],
 }
 
 impl PhylogeneticTree {
@@ -453,8 +520,10 @@ impl PhylogeneticTree {
         if byte == CENTROID_GAP_BYTE {
             AsrLeafColumnState::Gap
         } else if let Some(res) = Residue::from_u8(byte) {
-            AsrLeafColumnState::Observed {
-                idx20: res.as_u8().min(19),
+            if res.as_u8() < 20 {
+                AsrLeafColumnState::Observed { idx20: res.as_u8() }
+            } else {
+                AsrLeafColumnState::Uniform
             }
         } else {
             AsrLeafColumnState::Uniform
@@ -493,13 +562,19 @@ impl TransposedMatrixCache {
     }
 
     #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.next_slot = 0;
+    }
+
+    #[inline]
     fn get_or_build(
         &mut self,
         model: AsrSubstitutionModel,
-        branch_len: f32,
+        effective_branch_len: f32,
         is_leaf: bool,
     ) -> [[f32; 20]; 20] {
-        let branch_bits = branch_len.to_bits();
+        let branch_bits = effective_branch_len.to_bits();
         for entry in &self.entries[..self.len] {
             if entry.branch_bits == branch_bits && entry.is_leaf == is_leaf {
                 return entry.mat_t;
@@ -514,7 +589,7 @@ impl TransposedMatrixCache {
             self.next_slot = (self.next_slot + 1) & 7;
             s
         };
-        let mat_t = build_transposed_branch_matrix(model, branch_len, is_leaf);
+        let mat_t = build_transposed_branch_matrix(model, effective_branch_len, is_leaf);
         self.entries[slot] = TransposedMatrixCacheEntry {
             branch_bits,
             is_leaf,
@@ -553,29 +628,92 @@ impl PhylogeneticTree {
         }
     }
 
-    fn compute_upward_felsenstein_slabs(
+    /// Runs Fitch (1971) binary presence/absence indel parsimony once across the tree and
+    /// resolves which centroid columns are present at `target_idx`.
+    fn compute_target_column_presence(
         &self,
         postorder: &[usize],
-        target_idx: usize,
-        model: AsrSubstitutionModel,
-    ) -> (Vec<f32>, Vec<u8>) {
+        root_idx: usize,
+        ancestor_edges: &[AncestorEdge],
+    ) -> Vec<bool> {
         let num_nodes = self.nodes.len();
         let c_len = self.centroid_len as usize;
-        let mut up_slab = vec![0.0_f32; num_nodes * c_len * 20];
         let mut indel_slab = vec![0_u8; num_nodes * c_len];
-        let mut mat_cache = TransposedMatrixCache::new();
 
         for &u in postorder {
             let node = &self.nodes[u];
             match node.kind {
                 TreeNodeKind::Leaf(_) => {
                     for c in 0..c_len {
-                        let state = self.leaf_column_state(u, c);
-                        indel_slab[u * c_len + c] = state.indel_bits();
-                        if u == target_idx {
+                        indel_slab[u * c_len + c] = self.leaf_column_state(u, c).indel_bits();
+                    }
+                }
+                TreeNodeKind::Internal { .. } => {
+                    let lc = node.left_child.map(TreeNodeId::as_usize);
+                    let rc = node.right_child.map(TreeNodeId::as_usize);
+                    for c in 0..c_len {
+                        let s_l = lc.map_or(0b10, |l| indel_slab[l * c_len + c]);
+                        let s_r = rc.map_or(0b10, |r| indel_slab[r * c_len + c]);
+                        let inter = s_l & s_r;
+                        indel_slab[u * c_len + c] = if inter != 0 { inter } else { s_l | s_r };
+                    }
+                }
+            }
+        }
+
+        let mut is_present = vec![false; c_len];
+        for (c, present_slot) in is_present.iter_mut().enumerate() {
+            let root_bits = indel_slab[root_idx * c_len + c];
+            let mut cur_indel = if root_bits == 0b11 {
+                if self.column_non_gap_occupancy(c) >= 0.50 {
+                    0b10
+                } else {
+                    0b01
+                }
+            } else if (root_bits & 0b10) != 0 {
+                0b10
+            } else {
+                0b01
+            };
+            for edge in ancestor_edges {
+                let child_bits = indel_slab[edge.child_idx * c_len + c];
+                cur_indel = if (child_bits & cur_indel) != 0 {
+                    cur_indel
+                } else if (child_bits & 0b10) != 0 {
+                    0b10
+                } else {
+                    0b01
+                };
+            }
+            *present_slot = (cur_indel & 0b10) != 0;
+        }
+        is_present
+    }
+
+    /// Runs a single Felsenstein upward pruning pass for one discrete `Gamma_4` rate category `spec.rate`,
+    /// reusing `ws.up_slab` and `ws.subtree_log_scale` in place and skipping inactive columns.
+    fn compute_upward_felsenstein_pass(
+        &self,
+        spec: &UpwardRatePassSpec<'_>,
+        mat_cache: &mut TransposedMatrixCache,
+        ws: &mut AsrGammaWorkspace,
+    ) {
+        let c_len = self.centroid_len as usize;
+        mat_cache.clear();
+
+        for &u in spec.postorder {
+            let node = &self.nodes[u];
+            match node.kind {
+                TreeNodeKind::Leaf(_) => {
+                    if u == spec.target_idx {
+                        for (c, &is_active) in spec.active_cols.iter().enumerate() {
+                            if !is_active {
+                                continue;
+                            }
+                            let state = self.leaf_column_state(u, c);
                             let base = (u * c_len + c) * 20;
                             for a in 0..20 {
-                                up_slab[base + a] = state.leaf_likelihood(a);
+                                ws.up_slab[base + a] = state.leaf_likelihood(a);
                             }
                         }
                     }
@@ -587,7 +725,7 @@ impl PhylogeneticTree {
                         lc.and_then(|i| self.nodes.get(i))
                             .map_or((0.05, false), |n| {
                                 (
-                                    n.branch_length.clamp(1e-4, 5.0),
+                                    sanitize_asr_branch_len(n.branch_length),
                                     matches!(n.kind, TreeNodeKind::Leaf(_)),
                                 )
                             });
@@ -595,50 +733,39 @@ impl PhylogeneticTree {
                         rc.and_then(|i| self.nodes.get(i))
                             .map_or((0.05, false), |n| {
                                 (
-                                    n.branch_length.clamp(1e-4, 5.0),
+                                    sanitize_asr_branch_len(n.branch_length),
                                     matches!(n.kind, TreeNodeKind::Leaf(_)),
                                 )
                             });
-                    let trans_l_t = mat_cache.get_or_build(model, t_l, is_leaf_l);
-                    let trans_r_t = mat_cache.get_or_build(model, t_r, is_leaf_r);
+                    let trans_l_t = mat_cache.get_or_build(spec.model, t_l * spec.rate, is_leaf_l);
+                    let trans_r_t = mat_cache.get_or_build(spec.model, t_r * spec.rate, is_leaf_r);
 
-                    for c in 0..c_len {
-                        let s_l = lc.map_or(0b10, |l| indel_slab[l * c_len + c]);
-                        let s_r = rc.map_or(0b10, |r| indel_slab[r * c_len + c]);
-                        let inter = s_l & s_r;
-                        indel_slab[u * c_len + c] = if inter != 0 { inter } else { s_l | s_r };
-
+                    for (c, &is_active) in spec.active_cols.iter().enumerate() {
+                        if !is_active {
+                            continue;
+                        }
                         let l_vec = match lc {
-                            Some(l) => self.child_upward_vector(l, c, &trans_l_t, &up_slab),
+                            Some(l) => self.child_upward_vector(l, c, &trans_l_t, &ws.up_slab),
                             None => [1.0_f32; 20],
                         };
                         let r_vec = match rc {
-                            Some(r) => self.child_upward_vector(r, c, &trans_r_t, &up_slab),
+                            Some(r) => self.child_upward_vector(r, c, &trans_r_t, &ws.up_slab),
                             None => [1.0_f32; 20],
                         };
 
                         let base_u = (u * c_len + c) * 20;
-                        let up_slice = &mut up_slab[base_u..base_u + 20];
-                        let mut max_val = 0.0_f32;
+                        let up_slice = &mut ws.up_slab[base_u..base_u + 20];
                         for ((slot, &lv), &rv) in up_slice.iter_mut().zip(&l_vec).zip(&r_vec) {
-                            let prod = (lv * rv).max(1e-30);
-                            *slot = prod;
-                            if prod > max_val {
-                                max_val = prod;
-                            }
+                            *slot = lv * rv;
                         }
-                        if max_val > 0.0 {
-                            let inv_max = 1.0 / max_val;
-                            for slot in up_slice {
-                                *slot *= inv_max;
-                            }
-                        }
+                        let local_log_scale = normalize_likelihood_vec20(up_slice);
+                        let l_scale = lc.map_or(0.0, |l| ws.subtree_log_scale[l * c_len + c]);
+                        let r_scale = rc.map_or(0.0, |r| ws.subtree_log_scale[r * c_len + c]);
+                        ws.subtree_log_scale[u * c_len + c] = l_scale + r_scale + local_log_scale;
                     }
                 }
             }
         }
-
-        (up_slab, indel_slab)
     }
 
     fn collect_postorder_indices(&self, root_idx: usize) -> Vec<usize> {
@@ -663,8 +790,75 @@ impl PhylogeneticTree {
         postorder
     }
 
+    /// Computes the posterior probability distribution `P(r_k | D_c)` over the 4 Yang (1994)
+    /// discrete `Gamma_4` (`alpha = 1.0`) rate categories at centroid column `col`.
+    pub fn site_gamma4_category_posteriors(
+        &self,
+        col: CentroidCol0,
+        model: AsrSubstitutionModel,
+    ) -> anyhow::Result<[f32; 4]> {
+        let c = col.as_usize();
+        let c_len = self.centroid_len as usize;
+        if c >= c_len || self.sampled_leaf_count == 0 || self.nodes.is_empty() {
+            anyhow::bail!("Centroid column {c} out of bounds for tree (centroid_len={c_len})");
+        }
+        let root_idx = self.root.unwrap_or(TreeNodeId::ROOT_ZERO).as_usize();
+        let postorder = self.collect_postorder_indices(root_idx);
+        let mut active_cols = vec![false; c_len];
+        active_cols[c] = true;
+        let mut ws = AsrGammaWorkspace::new(self.nodes.len(), c_len);
+        let mut mat_cache = TransposedMatrixCache::new();
+        let priors = model_stationary_probs(model);
+        let mut log_liks = [f64::NEG_INFINITY; 4];
+
+        for (k, &rate) in GAMMA4_ALPHA1_RATES.iter().enumerate() {
+            let spec = UpwardRatePassSpec {
+                postorder: &postorder,
+                target_idx: root_idx,
+                model,
+                rate,
+                active_cols: &active_cols,
+            };
+            self.compute_upward_felsenstein_pass(&spec, &mut mat_cache, &mut ws);
+            let base = (root_idx * c_len + c) * 20;
+            let site_sum: f64 = priors
+                .iter()
+                .zip(&ws.up_slab[base..base + 20])
+                .map(|(&p, &u)| f64::from(p) * f64::from(u))
+                .sum();
+            if site_sum > 0.0 && site_sum.is_finite() {
+                log_liks[k] = ws.subtree_log_scale[root_idx * c_len + c] + site_sum.ln();
+            }
+        }
+
+        let max_ll = log_liks.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if !max_ll.is_finite() {
+            return Ok([0.25_f32; 4]);
+        }
+        let mut weights = [0.0_f64; 4];
+        let mut total = 0.0_f64;
+        for (slot, &ll) in weights.iter_mut().zip(&log_liks) {
+            let w = (ll - max_ll).exp();
+            *slot = w;
+            total += w;
+        }
+        if total <= 0.0 || !total.is_finite() {
+            return Ok([0.25_f32; 4]);
+        }
+        let mut out = [0.0_f32; 4];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Normalized Gamma_4 posterior weights in [0.0, 1.0] fit in f32"
+        )]
+        for (dst, &w) in out.iter_mut().zip(&weights) {
+            *dst = (w / total) as f32;
+        }
+        Ok(out)
+    }
+
     /// Reconstructs the ancestral sequence at `node_id` using 2-pass Felsenstein marginal empirical
-    /// Bayesian pruning + Fitch indel state parsimony over `self.leaf_projection_slab`.
+    /// Bayesian pruning integrated at the site level over Yang (1994, 1995) discrete `Gamma_4`
+    /// (`alpha = 1.0`) plus Fitch indel state parsimony over `self.leaf_projection_slab`.
     pub fn reconstruct_ancestral_node(
         &self,
         node_id: TreeNodeId,
@@ -693,84 +887,131 @@ impl PhylogeneticTree {
 
         let root_idx = self.root.unwrap_or(node_id).as_usize();
         let postorder = self.collect_postorder_indices(root_idx);
-        let (up_slab, indel_slab) =
-            self.compute_upward_felsenstein_slabs(&postorder, target_idx, model);
-        let ancestor_path = AsrAncestorPath::build(&self.nodes, root_idx, target_idx, model);
+        let ancestor_edges = collect_ancestor_edges(&self.nodes, root_idx, target_idx);
+        let is_present = self.compute_target_column_presence(&postorder, root_idx, &ancestor_edges);
 
-        let mut columns = Vec::with_capacity(c_len);
-        let mut fasta = String::with_capacity(c_len);
-        let mut prob_sum = 0.0_f32;
-        let mut active_cols = 0_u32;
-        let mut ambiguous_count = 0_u16;
+        let mut ws = AsrGammaWorkspace::new(self.nodes.len(), c_len);
+        let mut mat_cache = TransposedMatrixCache::new();
+        let priors = model_stationary_probs(model);
 
-        for c in 0..c_len {
-            let Some(col) = CentroidCol0::try_from_usize(c) else {
-                continue;
+        for &rate in &GAMMA4_ALPHA1_RATES {
+            let spec = UpwardRatePassSpec {
+                postorder: &postorder,
+                target_idx,
+                model,
+                rate,
+                active_cols: &is_present,
             };
-            let (is_present, target_down) =
-                ancestor_path.resolve_column(self, c, root_idx, model, &up_slab, &indel_slab);
-            if !is_present {
-                columns.push(AncestralColumnCall {
-                    col,
-                    residue: None,
-                    posterior_prob: 1.0,
-                    alt_residue: None,
-                    alt_posterior_prob: 0.0,
-                    ambiguity: AncestralAmbiguity::Confident,
-                });
-                continue;
-            }
+            self.compute_upward_felsenstein_pass(&spec, &mut mat_cache, &mut ws);
+            let ancestor_path = AsrAncestorPath::from_edges(&ancestor_edges, model, rate);
 
-            let base = (target_idx * c_len + c) * 20;
-            let call = classify_posterior_column(col, &up_slab[base..base + 20], &target_down);
-            if call.ambiguity == AncestralAmbiguity::Ambiguous {
-                ambiguous_count = ambiguous_count.saturating_add(1);
+            for (c, &present) in is_present.iter().enumerate() {
+                if !present {
+                    continue;
+                }
+                let (target_down, down_log_scale) =
+                    ancestor_path.resolve_column_downward(self, c, &priors, &ws);
+                let total_log_scale = ws.subtree_log_scale[target_idx * c_len + c] + down_log_scale;
+                let base = (target_idx * c_len + c) * 20;
+                ws.accumulators[c].accumulate(
+                    &ws.up_slab[base..base + 20],
+                    &target_down,
+                    total_log_scale,
+                );
             }
-            if let Some(res) = call.residue {
-                fasta.push(res.to_char());
-            }
-            prob_sum += call.posterior_prob;
-            active_cols += 1;
-            columns.push(call);
         }
 
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "active_cols <= centroid_len <= 65535 fits exactly in f32 mantissa"
-        )]
-        let mean_posterior_prob = if active_cols > 0 {
-            (prob_sum / (active_cols as f32)).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-
-        Ok(AncestralNodeReconstruction {
+        Ok(finalize_ancestral_reconstruction(
             node_id,
             model,
-            ancestral_fasta_sequence: fasta,
-            mean_posterior_prob,
-            ambiguous_column_count: ambiguous_count,
-            columns,
-        })
+            &is_present,
+            &ws.accumulators,
+        ))
+    }
+}
+
+fn finalize_ancestral_reconstruction(
+    node_id: TreeNodeId,
+    model: AsrSubstitutionModel,
+    is_present: &[bool],
+    accumulators: &[ColumnGammaAccumulator],
+) -> AncestralNodeReconstruction {
+    let c_len = is_present.len();
+    let mut columns = Vec::with_capacity(c_len);
+    let mut fasta = String::with_capacity(c_len);
+    let mut prob_sum = 0.0_f32;
+    let mut active_cols = 0_u32;
+    let mut ambiguous_count = 0_u16;
+
+    for (c, (&present, acc)) in is_present.iter().zip(accumulators).enumerate() {
+        let Some(col) = CentroidCol0::try_from_usize(c) else {
+            continue;
+        };
+        if !present {
+            columns.push(AncestralColumnCall {
+                col,
+                residue: None,
+                posterior_prob: 1.0,
+                alt_residue: None,
+                alt_posterior_prob: 0.0,
+                ambiguity: AncestralAmbiguity::Confident,
+            });
+            continue;
+        }
+
+        let call = classify_posterior_column(col, &acc.unnorm_post);
+        if call.ambiguity == AncestralAmbiguity::Ambiguous {
+            ambiguous_count = ambiguous_count.saturating_add(1);
+        }
+        if let Some(res) = call.residue {
+            fasta.push(res.to_char());
+        }
+        prob_sum += call.posterior_prob;
+        active_cols += 1;
+        columns.push(call);
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "active_cols <= centroid_len <= 65535 fits exactly in f32 mantissa"
+    )]
+    let mean_posterior_prob = if active_cols > 0 {
+        (prob_sum / (active_cols as f32)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    AncestralNodeReconstruction {
+        node_id,
+        model,
+        ancestral_fasta_sequence: fasta,
+        mean_posterior_prob,
+        ambiguous_column_count: ambiguous_count,
+        columns,
     }
 }
 
 #[inline]
-fn classify_posterior_column(
-    col: CentroidCol0,
-    up_col: &[f32],
-    down_col: &[f32; 20],
-) -> AncestralColumnCall {
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Normalized posterior probabilities in [0.0, 1.0] fit in f32"
+)]
+fn classify_posterior_column(col: CentroidCol0, unnorm_post: &[f64; 20]) -> AncestralColumnCall {
     let mut post = [0.0_f32; 20];
-    let mut sum = 0.0_f32;
-    for a in 0..20 {
-        let p = up_col[a] * down_col[a];
-        post[a] = p;
-        sum += p;
-    }
-    if sum > 0.0 {
-        for p in &mut post {
-            *p /= sum;
+    let sum: f64 = unnorm_post
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .sum();
+    if sum > 0.0 && sum.is_finite() {
+        let inv_sum = 1.0 / sum;
+        for (dst, &p) in post.iter_mut().zip(unnorm_post) {
+            let norm = if p.is_finite() && p > 0.0 {
+                p * inv_sum
+            } else {
+                0.0
+            };
+            *dst = norm as f32;
         }
     } else {
         post.fill(0.05);
@@ -812,70 +1053,102 @@ const PAML_TO_RESIDUE: [usize; 20] = [
     0, 14, 11, 2, 1, 13, 3, 5, 6, 7, 9, 8, 10, 4, 12, 15, 16, 18, 19, 17,
 ];
 
-/// Le & Gascuel (2008) `LG` lower-triangular exchangeability matrix (190 entries in PAML order).
+/// Verbatim published Le & Gascuel (2008, *MBE* 25:1307-1320) PAML `lg.dat` lower-triangular
+/// exchangeability matrix (190 entries in PAML order `A R N D C Q E G H I L K M F P S T W Y V`).
+#[rustfmt::skip]
 const LG_EXCHANGEABILITIES_PAML: [f64; 190] = [
-    0.425_093, 0.276_818, 0.751_878, 0.395_144, 0.123_954, 5.076_149, 2.489_084, 0.534_551,
-    0.528_768, 0.062_556, 0.969_894, 2.807_908, 1.695_752, 0.523_386, 0.084_808, 1.038_545,
-    0.363_970, 0.541_712, 5.243_870, 0.003_499, 4.128_591, 0.573_302, 0.316_954, 1.437_645,
-    0.844_926, 0.563_304, 0.267_959, 0.348_847, 0.108_882, 2.426_655, 4.268_426, 0.990_012,
-    0.640_993, 1.298_663, 0.927_114, 3.908_722, 0.570_068, 0.479_636, 0.142_635, 0.126_901,
-    0.072_854, 0.195_502, 0.064_139, 0.044_265, 0.010_690, 0.108_882, 0.395_337, 0.130_037,
-    0.029_890, 0.594_007, 0.076_701, 0.266_639, 0.301_848, 0.068_427, 10.649_107, 0.535_797,
-    6.326_067, 2.145_078, 0.282_959, 0.013_266, 3.234_294, 1.807_177, 0.296_636, 0.697_264,
-    0.159_069, 0.137_500, 0.893_680, 1.105_251, 0.479_855, 0.890_192, 1.672_569, 0.858_151,
-    0.113_633, 0.630_634, 4.257_466, 4.773_765, 0.332_783, 0.023_731, 0.024_592, 0.894_197,
-    0.098_852, 0.071_774, 0.183_552, 0.089_525, 1.112_727, 0.682_139, 2.597_105, 2.020_366,
-    0.024_268, 1.798_853, 0.695_128, 0.331_284, 0.161_787, 0.394_456, 0.075_382, 0.624_294,
-    0.419_409, 0.196_645, 0.508_851, 0.078_281, 0.390_322, 0.094_464, 0.182_287, 0.296_501,
-    0.346_317, 4.727_182, 0.857_928, 4.008_358, 2.139_501, 1.184_541, 2.550_201, 0.972_372,
-    1.223_828, 0.084_235, 0.332_533, 1.018_879, 0.195_251, 0.099_921, 0.611_973, 0.049_906,
-    2.188_158, 0.423_881, 0.114_153, 0.362_559, 0.584_262, 1.148_480, 0.758_478, 0.290_084,
-    1.368_160, 1.915_368, 1.261_775, 0.539_543, 0.306_674, 1.272_717, 0.358_858, 1.816_831,
-    6.472_279, 0.111_660, 0.248_838, 0.187_066, 0.023_918, 0.670_128, 0.236_199, 0.077_852,
-    0.373_918, 0.597_054, 0.126_466, 0.619_632, 0.049_906, 0.427_036, 2.457_121, 0.095_131,
-    0.248_771, 0.089_613, 0.195_081, 0.262_969, 0.314_440, 0.135_107, 0.566_559, 0.291_148,
-    0.119_013, 0.083_688, 0.152_391, 5.306_834, 1.225_913, 0.400_547, 0.131_532, 0.196_979,
-    0.249_060, 3.151_815, 2.541_793, 0.170_435, 0.091_329, 0.037_967, 1.959_291, 0.210_332,
-    0.245_034, 0.076_220, 0.119_512, 10.641_783, 1.702_745, 0.185_202, 1.898_718, 0.654_683,
-    0.296_501, 1.526_557, 0.219_061, 1.381_770, 0.189_510, 0.245_841,
+    // Row 1 (R vs A)
+    0.425_093,
+    // Row 2 (N vs AR)
+    0.276_818, 0.751_878,
+    // Row 3 (D vs ARN)
+    0.395_144, 0.123_954, 5.076_149,
+    // Row 4 (C vs ARND)
+    2.489_084, 0.534_551, 0.528_768, 0.062_556,
+    // Row 5 (Q vs ARNDC)
+    0.969_894, 2.807_908, 1.695_752, 0.523_386, 0.084_808,
+    // Row 6 (E vs ARNDCQ)
+    1.038_545, 0.363_970, 0.541_712, 5.243_870, 0.003_499, 4.128_591,
+    // Row 7 (G vs ARNDCQE)
+    2.066_040, 0.390_192, 1.437_645, 0.844_926, 0.569_265, 0.267_959, 0.348_847,
+    // Row 8 (H vs ARNDCQEG)
+    0.358_858, 2.426_601, 4.509_238, 0.927_114, 0.640_543, 4.813_505, 0.423_881, 0.311_484,
+    // Row 9 (I vs ARNDCQEGH)
+    0.149_830, 0.126_991, 0.191_503, 0.010_690, 0.320_627, 0.072_854, 0.044_265, 0.008_705, 0.108_882,
+    // Row 10 (L vs ARNDCQEGHI)
+    0.395_337, 0.301_848, 0.068_427, 0.015_076, 0.594_007, 0.582_457, 0.069_673, 0.044_261, 0.366_317, 4.145_067,
+    // Row 11 (K vs ARNDCQEGHIL)
+    0.536_518, 6.326_067, 2.145_078, 0.282_959, 0.013_266, 3.234_294, 1.807_177, 0.296_636, 0.697_264, 0.159_069, 0.137_500,
+    // Row 12 (M vs ARNDCQEGHILK)
+    1.124_035, 0.484_133, 0.371_004, 0.025_548, 0.893_680, 1.672_569, 0.173_735, 0.139_538, 0.442_472, 4.273_607, 6.312_358, 0.656_604,
+    // Row 13 (F vs ARNDCQEGHILKM)
+    0.253_701, 0.052_722, 0.089_525, 0.017_416, 1.105_251, 0.035_855, 0.018_811, 0.089_586, 0.682_139, 1.112_727, 2.592_692, 0.023_918, 1.798_853,
+    // Row 14 (P vs ARNDCQEGHILKMF)
+    1.177_651, 0.332_533, 0.161_787, 0.394_456, 0.075_382, 0.624_294, 0.419_409, 0.196_961, 0.508_851, 0.078_281, 0.249_060, 0.390_322, 0.099_849, 0.094_464,
+    // Row 15 (S vs ARNDCQEGHILKMFP)
+    4.727_182, 0.858_151, 4.008_358, 1.240_275, 2.784_478, 1.223_828, 0.611_973, 1.739_990, 0.990_012, 0.064_105, 0.182_287, 0.748_683, 0.346_960, 0.361_819, 1.338_132,
+    // Row 16 (T vs ARNDCQEGHILKMFPS)
+    2.139_501, 0.578_987, 2.000_679, 0.425_860, 1.143_480, 1.080_136, 0.604_545, 0.129_836, 0.584_262, 1.033_739, 0.302_936, 1.136_863, 2.020_366, 0.165_001, 0.571_468, 6.472_279,
+    // Row 17 (W vs ARNDCQEGHILKMFPST)
+    0.180_717, 0.593_607, 0.045_376, 0.029_890, 0.670_128, 0.236_199, 0.077_852, 0.268_491, 0.597_054, 0.111_660, 0.619_632, 0.049_906, 0.696_175, 2.457_121, 0.095_131, 0.248_862, 0.140_825,
+    // Row 18 (Y vs ARNDCQEGHILKMFPSTW)
+    0.218_959, 0.314_440, 0.612_025, 0.135_107, 1.165_532, 0.257_336, 0.120_037, 0.054_679, 5.306_834, 0.232_523, 0.299_648, 0.131_932, 0.481_306, 7.803_902, 0.089_613, 0.400_547, 0.245_841, 3.151_815,
+    // Row 19 (V vs ARNDCQEGHILKMFPSTWY)
+    2.547_870, 0.170_887, 0.083_688, 0.037_967, 1.959_291, 0.210_332, 0.245_034, 0.076_701, 0.119_013, 10.649_107, 1.702_745, 0.185_202, 1.898_718, 0.654_683, 0.296_501, 0.098_369, 2.188_158, 0.189_510, 0.249_313,
 ];
 
-/// Le & Gascuel (2008) `LG` stationary amino acid frequencies (PAML order).
+/// Verbatim published Le & Gascuel (2008) PAML `lg.dat` stationary amino acid frequencies (PAML order).
 const LG_FREQS_PAML: [f64; 20] = [
     0.079_066, 0.055_941, 0.041_977, 0.053_052, 0.012_937, 0.040_767, 0.071_586, 0.057_337,
     0.022_355, 0.062_157, 0.099_081, 0.064_600, 0.022_951, 0.042_302, 0.044_040, 0.061_197,
     0.053_287, 0.012_066, 0.034_155, 0.069_147,
 ];
 
-/// Whelan & Goldman (2001) `WAG` lower-triangular exchangeability matrix (190 entries in PAML order).
+/// Verbatim published Whelan & Goldman (2001, *MBE* 18:691-699) PAML `wag.dat` lower-triangular
+/// exchangeability matrix (190 entries in PAML order `A R N D C Q E G H I L K M F P S T W Y V`).
+#[rustfmt::skip]
 const WAG_EXCHANGEABILITIES_PAML: [f64; 190] = [
-    0.551_571, 0.509_848, 0.635_346, 0.738_998, 0.147_304, 5.429_420, 1.027_040, 0.528_191,
-    0.264_250, 0.030_295, 0.927_568, 3.035_500, 1.543_640, 0.616_783, 0.098_818, 1.582_850,
-    0.439_157, 0.947_198, 6.174_160, 0.011_665, 5.469_470, 1.416_720, 0.584_665, 1.458_100,
-    0.865_584, 0.165_001, 0.305_674, 0.316_974, 0.890_432, 3.151_890, 0.933_372, 0.423_984,
-    0.103_754, 1.529_850, 0.804_571, 4.294_110, 0.682_355, 0.727_642, 0.196_123, 0.171_329,
-    0.039_437, 0.314_730, 0.243_570, 0.079_991, 0.130_450, 0.187_247, 0.384_287, 0.251_249,
-    0.086_978, 0.302_936, 0.215_737, 0.497_709, 0.137_465, 0.499_462, 8.591_490, 0.906_265,
-    2.584_430, 3.212_730, 0.857_928, 0.170_891, 3.899_900, 2.584_850, 0.371_005, 0.893_496,
-    0.323_832, 0.257_555, 0.854_021, 0.930_676, 0.781_230, 1.190_630, 1.391_980, 0.679_371,
-    0.294_959, 0.795_384, 4.854_020, 6.710_060, 0.211_484, 0.122_164, 0.192_100, 0.397_915,
-    0.398_020, 0.154_263, 0.085_137, 0.056_728, 2.115_170, 1.163_920, 0.193_335, 3.974_230,
-    0.934_276, 1.443_270, 0.679_489, 0.554_413, 0.415_849, 0.556_896, 0.232_939, 0.977_870,
-    0.642_738, 0.515_706, 0.683_162, 0.174_100, 0.193_124, 0.049_865, 0.113_917, 0.141_222,
-    0.499_295, 4.378_020, 1.438_550, 0.740_169, 3.805_550, 1.071_760, 1.953_290, 1.033_730,
-    1.407_600, 0.185_862, 0.545_931, 1.143_400, 0.320_043, 0.190_599, 0.749_822, 0.131_606,
-    2.000_010, 0.381_252, 0.160_136, 0.384_807, 0.525_758, 1.412_270, 0.885_319, 0.106_801,
-    1.512_670, 1.473_420, 1.098_810, 0.188_221, 0.355_649, 2.121_110, 0.380_007, 1.386_970,
-    6.454_280, 0.114_153, 0.512_984, 0.088_836, 0.065_493, 0.717_070, 0.214_935, 0.133_262,
-    0.336_983, 0.249_410, 0.371_866, 0.710_068, 0.116_623, 0.795_122, 1.594_990, 0.139_405,
-    0.523_742, 0.113_614, 0.243_570, 0.383_095, 0.543_833, 0.228_925, 0.240_955, 0.191_158,
-    0.108_555, 0.219_433, 0.398_618, 3.916_950, 1.545_210, 0.428_437, 0.301_548, 0.312_984,
-    0.249_410, 1.966_630, 2.008_840, 0.198_221, 0.291_148, 0.171_329, 1.959_290, 0.334_644,
-    0.398_618, 0.138_198, 0.251_249, 7.821_300, 2.058_450, 0.301_548, 1.500_440, 0.782_814,
-    0.584_262, 1.386_970, 0.314_440, 0.795_384, 0.365_369, 0.315_054,
+    // Row 1 (R vs A)
+    0.551_571,
+    // Row 2 (N vs AR)
+    0.509_848, 0.635_346,
+    // Row 3 (D vs ARN)
+    0.738_998, 0.147_304, 5.429_420,
+    // Row 4 (C vs ARND)
+    1.027_040, 0.528_191, 0.265_256, 0.030_294_9,
+    // Row 5 (Q vs ARNDC)
+    0.908_598, 3.035_500, 1.543_640, 0.616_783, 0.098_817_9,
+    // Row 6 (E vs ARNDCQ)
+    1.582_850, 0.439_157, 0.947_198, 6.174_160, 0.021_352, 5.469_470,
+    // Row 7 (G vs ARNDCQE)
+    1.416_720, 0.584_665, 1.125_560, 0.865_584, 0.306_674, 0.330_052, 0.567_717,
+    // Row 8 (H vs ARNDCQEG)
+    0.316_954, 2.137_150, 3.956_290, 0.930_676, 0.248_972, 4.294_110, 0.570_025, 0.249_410,
+    // Row 9 (I vs ARNDCQEGH)
+    0.193_335, 0.186_979, 0.554_236, 0.039_437, 0.170_135, 0.113_917, 0.127_395, 0.030_450_1, 0.138_190,
+    // Row 10 (L vs ARNDCQEGHI)
+    0.397_915, 0.497_671, 0.131_528, 0.084_804_7, 0.384_287, 0.869_489, 0.154_263, 0.061_303_7, 0.499_462, 3.170_970,
+    // Row 11 (K vs ARNDCQEGHIL)
+    0.906_265, 5.351_420, 3.012_010, 0.479_855, 0.074_033_9, 3.894_900, 2.584_430, 0.373_558, 0.890_432, 0.323_832, 0.257_555,
+    // Row 12 (M vs ARNDCQEGHILK)
+    0.893_496, 0.683_162, 0.198_221, 0.103_754, 0.390_482, 1.545_260, 0.315_124, 0.174_100, 0.404_141, 4.257_460, 4.854_020, 0.934_276,
+    // Row 13 (F vs ARNDCQEGHILKM)
+    0.210_494, 0.102_711, 0.096_162_1, 0.046_730_4, 0.398_020, 0.099_920_8, 0.081_133_9, 0.049_931, 0.679_371, 1.059_470, 2.115_170, 0.088_836, 1.190_630,
+    // Row 14 (P vs ARNDCQEGHILKMF)
+    1.438_550, 0.679_489, 0.195_081, 0.423_984, 0.109_404, 0.933_372, 0.682_355, 0.243_570, 0.696_198, 0.099_928_8, 0.415_844, 0.556_896, 0.171_329, 0.161_444,
+    // Row 15 (S vs ARNDCQEGHILKMFP)
+    3.370_790, 1.224_190, 3.974_230, 1.071_760, 1.407_660, 1.028_870, 0.704_939, 1.341_820, 0.740_169, 0.319_440, 0.344_739, 0.967_130, 0.493_905, 0.545_931, 1.613_280,
+    // Row 16 (T vs ARNDCQEGHILKMFPS)
+    2.121_110, 0.554_413, 2.030_060, 0.374_866, 0.512_984, 0.857_928, 0.822_765, 0.225_833, 0.473_307, 1.458_160, 0.326_622, 1.386_980, 1.516_120, 0.171_903, 0.795_384, 4.378_020,
+    // Row 17 (W vs ARNDCQEGHILKMFPST)
+    0.113_133, 1.163_920, 0.071_916_7, 0.129_767, 0.717_070, 0.215_737, 0.156_557, 0.336_983, 0.262_569, 0.212_483, 0.665_309, 0.137_505, 0.515_706, 1.529_640, 0.139_405, 0.523_742, 0.110_864,
+    // Row 18 (Y vs ARNDCQEGHILKMFPSTW)
+    0.240_735, 0.381_533, 1.086_000, 0.325_711, 0.543_833, 0.227_710, 0.196_303, 0.103_604, 3.873_440, 0.420_170, 0.398_618, 0.133_264, 0.428_437, 6.454_280, 0.216_046, 0.786_993, 0.291_148, 2.485_390,
+    // Row 19 (V vs ARNDCQEGHILKMFPSTWY)
+    2.006_010, 0.251_849, 0.196_246, 0.152_335, 1.002_140, 0.301_281, 0.588_731, 0.187_247, 0.118_358, 7.821_300, 1.800_340, 0.305_434, 2.058_450, 0.649_892, 0.314_887, 0.232_739, 1.388_230, 0.365_369, 0.314_730,
 ];
 
-/// Whelan & Goldman (2001) `WAG` stationary amino acid frequencies (PAML order).
+/// Verbatim published Whelan & Goldman (2001) PAML `wag.dat` stationary amino acid frequencies (PAML order).
 const WAG_FREQS_PAML: [f64; 20] = [
     0.086_627_9,
     0.043_972_0,
@@ -891,7 +1164,7 @@ const WAG_FREQS_PAML: [f64; 20] = [
     0.062_028_6,
     0.019_502_7,
     0.038_431_9,
-    0.045_763_4,
+    0.045_763_1,
     0.069_517_9,
     0.061_012_7,
     0.014_385_9,
@@ -899,18 +1172,19 @@ const WAG_FREQS_PAML: [f64; 20] = [
     0.070_895_6,
 ];
 
-/// Yang (1994) 4-category discrete Gamma (`Gamma_4`, shape `alpha = 1.0`) rate multipliers (mean `1.0`).
-const GAMMA4_ALPHA1_RATES: [f32; 4] = [0.136_953_78, 0.476_751_86, 1.000_000_0, 2.386_294_4];
+/// Yang (1994) 4-category discrete Gamma (`Gamma_4`, shape `alpha = 1.0`) equal-probability
+/// conditional mean rate multipliers (analytic mean identically `1.0`).
+pub const GAMMA4_ALPHA1_RATES: [f32; 4] = [0.136_953_78, 0.476_751_86, 1.000_000_0, 2.386_294_4];
 
-/// Precomputed spectral decomposition of a reversible $20 \times 20$ amino acid rate generator `Q`.
+/// Precomputed `f64` spectral decomposition of a reversible $20 \times 20$ amino acid rate generator `Q`.
 ///
 /// Symmetrizes `Q` via `A = Pi^{1/2} Q Pi^{-1/2} = U Lambda U^T`
 /// and stores `L_{ak} = pi_a^{-1/2} U_{ak}` and `R_{kb} = U_{bk} pi_b^{1/2}` so that
-/// `P(t) = exp(t Q) = L diag(exp(lambda_k t)) R`.
+/// `P(t) = exp(t Q) = L diag(exp(lambda_k t)) R` without short-branch `f32` cancellation error.
 struct ReversibleSpectralModel {
-    eigenvalues: [f32; 20],
-    left_by_mode: [[f32; 20]; 20],
-    right_by_mode: [[f32; 20]; 20],
+    eigenvalues: [f64; 20],
+    left_by_mode: [[f64; 20]; 20],
+    right_by_mode: [[f64; 20]; 20],
     stationary_probs: [f32; 20],
     stationary_probs_f64: [f64; 20],
     rate_matrix_q: [[f64; 20]; 20],
@@ -1001,7 +1275,7 @@ fn jacobi_eigen_symmetric_20x20(mut sym_mat: [[f64; 20]; 20]) -> ([f64; 20], [[f
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Normalized stationary probabilities and spectral modes fit in f32"
+    reason = "Normalized stationary probabilities in (0.0, 1.0) fit in f32"
 )]
 fn build_reversible_spectral_model(
     exchangeabilities: &[[f64; 20]; 20],
@@ -1063,19 +1337,15 @@ fn build_reversible_spectral_model(
         }
     }
 
-    let (eigenvalues_f64, u) = jacobi_eigen_symmetric_20x20(sym_a);
-    let mut eigenvalues = [0.0_f32; 20];
-    let mut left_by_mode = [[0.0_f32; 20]; 20];
-    let mut right_by_mode = [[0.0_f32; 20]; 20];
+    let (eigenvalues, u) = jacobi_eigen_symmetric_20x20(sym_a);
+    let mut left_by_mode = [[0.0_f64; 20]; 20];
+    let mut right_by_mode = [[0.0_f64; 20]; 20];
     let mut stationary_probs = [0.0_f32; 20];
-    for k in 0..20 {
-        eigenvalues[k] = eigenvalues_f64[k] as f32;
-    }
     for a in 0..20 {
         stationary_probs[a] = pi[a] as f32;
         for k in 0..20 {
-            left_by_mode[k][a] = (inv_sqrt_pi[a] * u[a][k]) as f32;
-            right_by_mode[k][a] = (u[a][k] * sqrt_pi[a]) as f32;
+            left_by_mode[k][a] = inv_sqrt_pi[a] * u[a][k];
+            right_by_mode[k][a] = u[a][k] * sqrt_pi[a];
         }
     }
 
@@ -1112,20 +1382,6 @@ fn unpack_paml_lower_triangle_model(
     build_reversible_spectral_model(&exch, &pi)
 }
 
-static BLOSUM62_SPECTRAL: LazyLock<ReversibleSpectralModel> = LazyLock::new(|| {
-    let mut exch = [[0.0_f64; 20]; 20];
-    let mut pi = [0.0_f64; 20];
-    for a in 0..20 {
-        pi[a] = f64::from(BLOSUM62_BG_PROBS[a].max(1e-4));
-        for b in 0..20 {
-            if a != b {
-                exch[a][b] = (0.3176 * f64::from(BLOSUM62_SCORES[a][b])).exp();
-            }
-        }
-    }
-    build_reversible_spectral_model(&exch, &pi)
-});
-
 static LG_SPECTRAL: LazyLock<ReversibleSpectralModel> =
     LazyLock::new(|| unpack_paml_lower_triangle_model(&LG_EXCHANGEABILITIES_PAML, &LG_FREQS_PAML));
 
@@ -1136,10 +1392,9 @@ static WAG_SPECTRAL: LazyLock<ReversibleSpectralModel> = LazyLock::new(|| {
 #[inline]
 fn model_stationary_probs(model: AsrSubstitutionModel) -> [f32; 20] {
     match model {
-        AsrSubstitutionModel::UniformJukesCantor => [0.05_f32; 20],
-        AsrSubstitutionModel::Blosum62Empirical => BLOSUM62_SPECTRAL.stationary_probs,
         AsrSubstitutionModel::LgEmpirical => LG_SPECTRAL.stationary_probs,
         AsrSubstitutionModel::WagEmpirical => WAG_SPECTRAL.stationary_probs,
+        AsrSubstitutionModel::UniformJukesCantor => [0.05_f32; 20],
     }
 }
 
@@ -1150,6 +1405,13 @@ pub fn asr_rate_matrix_and_stationary_probs(
     model: AsrSubstitutionModel,
 ) -> ([[f64; 20]; 20], [f64; 20]) {
     match model {
+        AsrSubstitutionModel::LgEmpirical => {
+            (LG_SPECTRAL.rate_matrix_q, LG_SPECTRAL.stationary_probs_f64)
+        }
+        AsrSubstitutionModel::WagEmpirical => (
+            WAG_SPECTRAL.rate_matrix_q,
+            WAG_SPECTRAL.stationary_probs_f64,
+        ),
         AsrSubstitutionModel::UniformJukesCantor => {
             let mut q = [[0.0_f64; 20]; 20];
             for (a, row) in q.iter_mut().enumerate() {
@@ -1159,69 +1421,76 @@ pub fn asr_rate_matrix_and_stationary_probs(
             }
             (q, [0.05_f64; 20])
         }
-        AsrSubstitutionModel::Blosum62Empirical => (
-            BLOSUM62_SPECTRAL.rate_matrix_q,
-            BLOSUM62_SPECTRAL.stationary_probs_f64,
-        ),
-        AsrSubstitutionModel::LgEmpirical => {
-            (LG_SPECTRAL.rate_matrix_q, LG_SPECTRAL.stationary_probs_f64)
-        }
-        AsrSubstitutionModel::WagEmpirical => (
-            WAG_SPECTRAL.rate_matrix_q,
-            WAG_SPECTRAL.stationary_probs_f64,
-        ),
     }
 }
 
 /// Computes the exact single-rate continuous-time Markov transition matrix `P(t) = exp(t Q)`.
+///
+/// Effective branch length `branch_len` is clamped to `[0.0, 25.0]` (`NaN` / `<= 0.0` maps to
+/// exact identity `I`), preserving short rate-scaled branches (`t * r_1`) without lower-floor
+/// distortion and long rate-scaled branches (`t * r_4 <= 25.0`) without premature truncation.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Normalized Markov transition probabilities in [0.0, 1.0] fit in f32"
+)]
 pub fn build_asr_transition_matrix(
     model: AsrSubstitutionModel,
     branch_len: f32,
 ) -> [[f32; 20]; 20] {
-    let t = branch_len.max(0.0).clamp(1e-4, 10.0);
+    let t = if branch_len.is_nan() || branch_len <= 0.0 {
+        0.0_f64
+    } else {
+        f64::from(branch_len.min(25.0))
+    };
     let mut mat = [[0.0_f32; 20]; 20];
+    if t == 0.0 {
+        for (a, row) in mat.iter_mut().enumerate() {
+            row[a] = 1.0;
+        }
+        return mat;
+    }
+
     match model {
         AsrSubstitutionModel::UniformJukesCantor => {
             let exp_term = (-20.0 * t / 19.0).exp();
-            let stay_prob = (1.0 / 20.0) + (19.0 / 20.0) * exp_term;
-            let off_prob = ((1.0 / 20.0) - (1.0 / 20.0) * exp_term).max(0.0);
+            let stay_prob = ((1.0 / 20.0) + (19.0 / 20.0) * exp_term) as f32;
+            let off_prob = (((1.0 / 20.0) - (1.0 / 20.0) * exp_term).max(0.0)) as f32;
             for (a, row) in mat.iter_mut().enumerate() {
                 for (b, slot) in row.iter_mut().enumerate() {
                     *slot = if a == b { stay_prob } else { off_prob };
                 }
             }
         }
-        AsrSubstitutionModel::Blosum62Empirical
-        | AsrSubstitutionModel::LgEmpirical
-        | AsrSubstitutionModel::WagEmpirical => {
+        AsrSubstitutionModel::LgEmpirical | AsrSubstitutionModel::WagEmpirical => {
             let spec = match model {
                 AsrSubstitutionModel::LgEmpirical => &*LG_SPECTRAL,
                 AsrSubstitutionModel::WagEmpirical => &*WAG_SPECTRAL,
-                _ => &*BLOSUM62_SPECTRAL,
+                AsrSubstitutionModel::UniformJukesCantor => unreachable!(),
             };
+            let mut mat_f64 = [[0.0_f64; 20]; 20];
             for k in 0..20 {
                 let exp_lk = (spec.eigenvalues[k] * t).exp();
                 let left_k = &spec.left_by_mode[k];
                 let right_k = &spec.right_by_mode[k];
-                for (out_row, &l_ak) in mat.iter_mut().zip(left_k.iter()) {
+                for (out_row, &l_ak) in mat_f64.iter_mut().zip(left_k.iter()) {
                     let w = l_ak * exp_lk;
                     for (slot, &r_kb) in out_row.iter_mut().zip(right_k.iter()) {
                         *slot += w * r_kb;
                     }
                 }
             }
-            for out_row in &mut mat {
-                let mut row_sum = 0.0_f32;
-                for val in out_row.iter_mut() {
+            for (out_row, f64_row) in mat.iter_mut().zip(&mut mat_f64) {
+                let mut row_sum = 0.0_f64;
+                for val in f64_row.iter_mut() {
                     let clamped = val.max(0.0);
                     *val = clamped;
                     row_sum += clamped;
                 }
                 if row_sum > 0.0 {
                     let inv_sum = 1.0 / row_sum;
-                    for val in out_row.iter_mut() {
-                        *val *= inv_sum;
+                    for (dst, &val) in out_row.iter_mut().zip(f64_row.iter()) {
+                        *dst = (val * inv_sum) as f32;
                     }
                 } else {
                     *out_row = spec.stationary_probs;
@@ -1232,35 +1501,156 @@ pub fn build_asr_transition_matrix(
     mat
 }
 
-/// Computes the 4-category discrete Gamma (`Gamma_4`, Yang 1994, `alpha = 1.0`) branch transition matrix
-/// `P_bar(t) = (1/4) sum_{k=1}^4 exp(r_k t Q)`.
-#[must_use]
-pub fn build_asr_gamma4_transition_matrix(
-    model: AsrSubstitutionModel,
-    branch_len: f32,
-) -> [[f32; 20]; 20] {
-    let t = branch_len.max(0.0).clamp(1e-4, 10.0);
-    let mut avg = [[0.0_f32; 20]; 20];
-    for &rate in &GAMMA4_ALPHA1_RATES {
-        let cat = build_asr_transition_matrix(model, t * rate);
-        for (out_row, cat_row) in avg.iter_mut().zip(&cat) {
-            for (slot, &val) in out_row.iter_mut().zip(cat_row) {
-                *slot += 0.25 * val;
-            }
-        }
-    }
-    avg
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        AsrSubstitutionModel, TransposedMatrixCache, asr_rate_matrix_and_stationary_probs,
-        build_asr_transition_matrix, build_transposed_branch_matrix, model_stationary_probs,
+        AsrSubstitutionModel, GAMMA4_ALPHA1_RATES, LG_EXCHANGEABILITIES_PAML, LG_FREQS_PAML,
+        PAML_TO_RESIDUE, TransposedMatrixCache, WAG_EXCHANGEABILITIES_PAML, WAG_FREQS_PAML,
+        asr_rate_matrix_and_stationary_probs, build_asr_transition_matrix,
+        build_transposed_branch_matrix, model_stationary_probs,
     };
+    use crate::reader::tree::{
+        EvolutionaryDistanceMetric, PhylogeneticTree, TreeAlgorithm, TreeLeafMeta, TreeNode,
+        TreeNodeId, TreeNodeKind,
+    };
+    use pvault_core::blosum::BLOSUM62_SCORES;
+    use pvault_core::types::{ClusterId, Percentage, Residue};
+
+    fn unpack_paml_sym(tri: &[f64; 190]) -> [[f64; 20]; 20] {
+        let mut mat = [[0.0_f64; 20]; 20];
+        let mut idx = 0usize;
+        for r in 1..20 {
+            let (upper, lower) = mat.split_at_mut(r);
+            for (c, upper_row) in upper.iter_mut().enumerate() {
+                let s = tri[idx];
+                lower[0][c] = s;
+                upper_row[r] = s;
+                idx += 1;
+            }
+        }
+        mat
+    }
+
+    fn pearson_r(xs: &[f64], ys: &[f64]) -> f64 {
+        #[expect(clippy::cast_precision_loss, reason = "sample size <= 190")]
+        let n = xs.len() as f64;
+        let mx = xs.iter().sum::<f64>() / n;
+        let my = ys.iter().sum::<f64>() / n;
+        let num: f64 = xs.iter().zip(ys).map(|(&x, &y)| (x - mx) * (y - my)).sum();
+        let dx = xs.iter().map(|&x| (x - mx).powi(2)).sum::<f64>().sqrt();
+        let dy = ys.iter().map(|&y| (y - my).powi(2)).sum::<f64>().sqrt();
+        num / (dx * dy)
+    }
 
     #[test]
-    fn test_asr_substitution_model_parse_and_try_parse_unification() {
+    fn test_p0_1_canonical_lg_and_wag_exchangeabilities_blosum62_correlation_and_spot_checks() {
+        let lg_f_sum: f64 = LG_FREQS_PAML.iter().sum();
+        let wag_f_sum: f64 = WAG_FREQS_PAML.iter().sum();
+        assert!(
+            (lg_f_sum - 1.0).abs() < 1e-5,
+            "LG_FREQS_PAML sum drifted: {lg_f_sum}"
+        );
+        assert!(
+            (wag_f_sum - 1.0).abs() < 1e-5,
+            "WAG_FREQS_PAML sum drifted: {wag_f_sum}"
+        );
+
+        // Zero unexpected verbatim duplicates across published LG and WAG tables
+        let dup_count = LG_EXCHANGEABILITIES_PAML
+            .iter()
+            .zip(&WAG_EXCHANGEABILITIES_PAML)
+            .filter(|&(&a, &b)| (a - b).abs() < 1e-9)
+            .count();
+        assert_eq!(
+            dup_count, 0,
+            "LG and WAG exchangeability tables must not share verbatim cross-contaminated entries"
+        );
+
+        let lg = unpack_paml_sym(&LG_EXCHANGEABILITIES_PAML);
+        let wag = unpack_paml_sym(&WAG_EXCHANGEABILITIES_PAML);
+        // PAML indices: A=0, R=1, N=2, D=3, C=4, Q=5, E=6, G=7, H=8, I=9, L=10, K=11, M=12, F=13, P=14, S=15, T=16, W=17, Y=18, V=19
+        assert!((lg[18][13] - 7.803_902).abs() < 1e-6); // Y<->F
+        assert!((lg[19][9] - 10.649_107).abs() < 1e-6); // V<->I
+        assert!((lg[17][0] - 0.180_717).abs() < 1e-6); // W<->A
+        assert!((lg[12][10] - 6.312_358).abs() < 1e-6); // M<->L
+        assert!((lg[6][3] - 5.243_870).abs() < 1e-6); // E<->D
+        assert!((lg[11][1] - 6.326_067).abs() < 1e-6); // K<->R
+        assert!((lg[16][15] - 6.472_279).abs() < 1e-6); // T<->S
+        assert!((lg[19][8] - 0.119_013).abs() < 1e-6); // V<->H
+
+        assert!((wag[18][13] - 6.454_280).abs() < 1e-6); // Y<->F
+        assert!((wag[19][9] - 7.821_300).abs() < 1e-6); // V<->I
+        assert!((wag[17][0] - 0.113_133).abs() < 1e-6); // W<->A
+        assert!((wag[12][10] - 4.854_020).abs() < 1e-6); // M<->L
+        assert!((wag[6][3] - 6.174_160).abs() < 1e-6); // E<->D
+        assert!((wag[11][1] - 5.351_420).abs() < 1e-6); // K<->R
+        assert!((wag[16][15] - 4.378_020).abs() < 1e-6); // T<->S
+        assert!((wag[19][8] - 0.118_358).abs() < 1e-6); // V<->H
+
+        for (label, mat) in [("LG", &lg), ("WAG", &wag)] {
+            let mut all_ln_s = Vec::with_capacity(190);
+            let mut all_b62 = Vec::with_capacity(190);
+            for r in 1..20 {
+                let res_r = PAML_TO_RESIDUE[r];
+                for c in 0..r {
+                    let res_c = PAML_TO_RESIDUE[c];
+                    all_ln_s.push(mat[r][c].ln());
+                    all_b62.push(f64::from(BLOSUM62_SCORES[res_r][res_c]));
+                }
+            }
+            let r_global = pearson_r(&all_ln_s, &all_b62);
+            assert!(
+                r_global > 0.85,
+                "{label} global Pearson r(ln S, BLOSUM62) = {r_global:.4} must exceed 0.85"
+            );
+
+            // Every full row (A..V) must correlate positively (> 0.65) with BLOSUM62
+            for r in 0..20 {
+                let res_r = PAML_TO_RESIDUE[r];
+                let mut row_ln_s = Vec::with_capacity(19);
+                let mut row_b62 = Vec::with_capacity(19);
+                for c in 0..20 {
+                    if c == r {
+                        continue;
+                    }
+                    let res_c = PAML_TO_RESIDUE[c];
+                    row_ln_s.push(mat[r][c].ln());
+                    row_b62.push(f64::from(BLOSUM62_SCORES[res_r][res_c]));
+                }
+                let r_row = pearson_r(&row_ln_s, &row_b62);
+                assert!(
+                    r_row > 0.65,
+                    "{label} PAML row {r} Pearson r(ln S, BLOSUM62) = {r_row:.4} must be strongly positive"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_asr_substitution_model_try_parse_default_lg_and_blosum62_retirement() {
+        assert_eq!(
+            AsrSubstitutionModel::default(),
+            AsrSubstitutionModel::LgEmpirical
+        );
+        assert_eq!(
+            AsrSubstitutionModel::try_parse_opt(None).unwrap(),
+            AsrSubstitutionModel::LgEmpirical
+        );
+
+        for valid_lg in ["", "lg", "LG", "lg08", "lg_empirical", " lg "] {
+            assert_eq!(
+                AsrSubstitutionModel::try_parse(valid_lg).unwrap(),
+                AsrSubstitutionModel::LgEmpirical
+            );
+        }
+
+        for valid_wag in ["wag", "WAG", "wag01", "wag_empirical"] {
+            assert_eq!(
+                AsrSubstitutionModel::try_parse(valid_wag).unwrap(),
+                AsrSubstitutionModel::WagEmpirical
+            );
+        }
+
         for valid_jc in [
             "jukes-cantor",
             "JUKES-CANTOR",
@@ -1270,79 +1660,34 @@ mod tests {
             " jukes-cantor ",
         ] {
             assert_eq!(
-                AsrSubstitutionModel::parse(Some(valid_jc)),
-                AsrSubstitutionModel::UniformJukesCantor
-            );
-            assert_eq!(
                 AsrSubstitutionModel::try_parse(valid_jc).unwrap(),
                 AsrSubstitutionModel::UniformJukesCantor
             );
         }
 
-        for valid_b62 in [
-            "",
+        for invalid in [
             "blosum62",
             "BLOSUM62",
             "blosum-62",
             "blosum_62",
-            "blosum62_empirical",
+            "jtt",
+            "dayhoff",
+            "pam250",
+            "invalid_model",
         ] {
-            assert_eq!(
-                AsrSubstitutionModel::parse(Some(valid_b62)),
-                AsrSubstitutionModel::Blosum62Empirical
-            );
-            assert_eq!(
-                AsrSubstitutionModel::try_parse(valid_b62).unwrap(),
-                AsrSubstitutionModel::Blosum62Empirical
-            );
-        }
-
-        for valid_lg in ["lg", "LG", "lg08", "lg_empirical"] {
-            assert_eq!(
-                AsrSubstitutionModel::parse(Some(valid_lg)),
-                AsrSubstitutionModel::LgEmpirical
-            );
-            assert_eq!(
-                AsrSubstitutionModel::try_parse(valid_lg).unwrap(),
-                AsrSubstitutionModel::LgEmpirical
-            );
-        }
-
-        for valid_wag in ["wag", "WAG", "wag01", "wag_empirical"] {
-            assert_eq!(
-                AsrSubstitutionModel::parse(Some(valid_wag)),
-                AsrSubstitutionModel::WagEmpirical
-            );
-            assert_eq!(
-                AsrSubstitutionModel::try_parse(valid_wag).unwrap(),
-                AsrSubstitutionModel::WagEmpirical
-            );
-        }
-
-        assert_eq!(
-            AsrSubstitutionModel::try_parse_opt(None).unwrap(),
-            AsrSubstitutionModel::Blosum62Empirical
-        );
-
-        for invalid in ["jtt", "JTT", "dayhoff", "pam250", "invalid_model"] {
-            assert_ne!(
-                AsrSubstitutionModel::parse(Some(invalid)),
-                AsrSubstitutionModel::LgEmpirical
-            );
             let err = AsrSubstitutionModel::try_parse(invalid)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("blosum62"), "unexpected error: {err}");
-            assert!(err.contains("lg"), "unexpected error: {err}");
-            assert!(err.contains("wag"), "unexpected error: {err}");
-            assert!(err.contains("jukes-cantor"), "unexpected error: {err}");
+            assert!(!err.contains("blosum62") || err.contains(&format!("'{invalid}'")));
+            assert!(err.contains("'lg'"), "unexpected error: {err}");
+            assert!(err.contains("'wag'"), "unexpected error: {err}");
+            assert!(err.contains("'jukes-cantor'"), "unexpected error: {err}");
         }
     }
 
     #[test]
-    fn test_asr_transition_matrix_stochasticity_detailed_balance_and_semigroup() {
+    fn test_asr_transition_matrix_stochasticity_detailed_balance_semigroup_and_clamping() {
         for model in [
-            AsrSubstitutionModel::Blosum62Empirical,
             AsrSubstitutionModel::LgEmpirical,
             AsrSubstitutionModel::WagEmpirical,
             AsrSubstitutionModel::UniformJukesCantor,
@@ -1366,42 +1711,68 @@ mod tests {
                 }
             }
 
-            let p_04 = build_asr_transition_matrix(model, 0.4);
-            let p_06 = build_asr_transition_matrix(model, 0.6);
-            let p_10 = build_asr_transition_matrix(model, 1.0);
-            let pi = model_stationary_probs(model);
-
-            for mat in [&p_04, &p_06, &p_10] {
-                for (a, row) in mat.iter().enumerate() {
-                    let row_sum: f32 = row.iter().sum();
-                    assert!(
-                        (row_sum - 1.0).abs() < 1e-5,
-                        "model {model:?} row {a} sum {row_sum} != 1.0"
-                    );
-                    for (b, &p_ab) in row.iter().enumerate() {
-                        assert!(p_ab >= 0.0, "negative probability {p_ab}");
-                        let lhs = pi[a] * p_ab;
-                        let rhs = pi[b] * mat[b][a];
-                        assert!(
-                            (lhs - rhs).abs() < 1e-5,
-                            "detailed balance violated for {model:?} ({a},{b}): {lhs} vs {rhs}"
-                        );
-                    }
+            // Exact identity at t = 0.0
+            let p_zero = build_asr_transition_matrix(model, 0.0);
+            for (a, row) in p_zero.iter().enumerate() {
+                for (b, &val) in row.iter().enumerate() {
+                    let expected = if a == b { 1.0 } else { 0.0 };
+                    assert!((val - expected).abs() < 1e-7);
                 }
             }
 
-            // Chapman-Kolmogorov semigroup identity: P(0.4) * P(0.6) == P(1.0)
-            for a in 0..20 {
-                for b in 0..20 {
-                    let mut prod = 0.0_f32;
-                    for k in 0..20 {
-                        prod += p_04[a][k] * p_06[k][b];
+            // Short rate-scaled branch (t_base = 1e-4, t * r_1 = 1.3695e-5) must NOT clamp up to 1e-4
+            let t_tiny = 1e-4_f32 * GAMMA4_ALPHA1_RATES[0];
+            let p_tiny = build_asr_transition_matrix(model, t_tiny);
+            let p_1e4 = build_asr_transition_matrix(model, 1e-4);
+            let diag_diff_tiny: f32 = (0..20).map(|a| 1.0 - p_tiny[a][a]).sum();
+            let diag_diff_1e4: f32 = (0..20).map(|a| 1.0 - p_1e4[a][a]).sum();
+            let ratio = diag_diff_tiny / diag_diff_1e4;
+            assert!(
+                (ratio - GAMMA4_ALPHA1_RATES[0]).abs() < 0.01,
+                "{model:?} tiny branch scaling distorted: ratio={ratio} vs expected {}",
+                GAMMA4_ALPHA1_RATES[0]
+            );
+
+            // Long rate-scaled branch (t = 10.0 * r_4 = 23.86 < 25.0) must NOT truncate at 10.0
+            let p_10 = build_asr_transition_matrix(model, 10.0);
+            let p_20 = build_asr_transition_matrix(model, 20.0);
+            let pi = model_stationary_probs(model);
+            let l1_10: f32 = (0..20).map(|b| (p_10[0][b] - pi[b]).abs()).sum();
+            let l1_20: f32 = (0..20).map(|b| (p_20[0][b] - pi[b]).abs()).sum();
+            assert!(
+                l1_20 < l1_10,
+                "{model:?} t=20.0 must be strictly closer to stationary pi than t=10.0 ({l1_20} vs {l1_10})"
+            );
+
+            // Chapman-Kolmogorov semigroup identity for EVERY Gamma_4 rate category
+            for &rate in &GAMMA4_ALPHA1_RATES {
+                let p_a = build_asr_transition_matrix(model, 0.4 * rate);
+                let p_b = build_asr_transition_matrix(model, 0.6 * rate);
+                let p_ab = build_asr_transition_matrix(model, 1.0 * rate);
+                for mat in [&p_a, &p_b, &p_ab] {
+                    for (a, row) in mat.iter().enumerate() {
+                        let row_sum: f32 = row.iter().sum();
+                        assert!((row_sum - 1.0).abs() < 1e-5);
+                        for (b, &p_val) in row.iter().enumerate() {
+                            assert!(p_val >= 0.0);
+                            let lhs = pi[a] * p_val;
+                            let rhs = pi[b] * mat[b][a];
+                            assert!((lhs - rhs).abs() < 1e-5);
+                        }
                     }
-                    let direct = p_10[a][b];
-                    assert!(
-                        (prod - direct).abs() < 1e-5,
-                        "Chapman-Kolmogorov violated for {model:?} ({a},{b}): {prod} vs {direct}"
-                    );
+                }
+                for a in 0..20 {
+                    for b in 0..20 {
+                        let mut prod = 0.0_f32;
+                        for k in 0..20 {
+                            prod += p_a[a][k] * p_b[k][b];
+                        }
+                        assert!(
+                            (prod - p_ab[a][b]).abs() < 1e-5,
+                            "Chapman-Kolmogorov violated for {model:?} rate={rate} ({a},{b}): {prod} vs {}",
+                            p_ab[a][b]
+                        );
+                    }
                 }
             }
         }
@@ -1427,5 +1798,138 @@ mod tests {
             "leaf regularization and 1-ULP branch difference must not collide in TransposedMatrixCache"
         );
         assert_eq!(mat_b, expected_b);
+    }
+
+    fn build_zero_branch_clade_chain(
+        nodes: &mut Vec<TreeNode>,
+        leaf_start: u16,
+        count: u16,
+    ) -> u16 {
+        let mut cur = leaf_start;
+        for step in 1..count {
+            let next_leaf = leaf_start + step;
+            let parent_idx = u16::try_from(nodes.len()).unwrap();
+            let p_id = TreeNodeId::new(parent_idx).unwrap();
+            nodes[usize::from(cur)].parent = Some(p_id);
+            nodes[usize::from(next_leaf)].parent = Some(p_id);
+            nodes.push(TreeNode {
+                node_id: p_id,
+                parent: None,
+                left_child: TreeNodeId::new(cur),
+                right_child: TreeNodeId::new(next_leaf),
+                branch_length: 0.0,
+                distance_from_root: 0.0,
+                leaf_span_start: leaf_start,
+                leaf_span_len: step + 1,
+                represented_seq_count: u32::from(step + 1),
+                kind: TreeNodeKind::Internal {
+                    dominant_tax_id: None,
+                    dominant_taxon_label: String::new(),
+                    mean_pct_id: Percentage::FULL,
+                },
+            });
+            cur = parent_idx;
+        }
+        cur
+    }
+
+    #[test]
+    fn test_subnormal_zero_branch_conflicting_clades_no_nan_or_uniform_collapse() {
+        // 7 'A' leaves vs 7 'C' leaves across zero-length internal branches induce
+        // max_val = (1e-6)^7 = 1e-42_f32 (< f32::MIN_POSITIVE, subnormal f32).
+        // Rescaling must use direct division (never 1.0 / subnormal = Inf -> 0 * Inf = NaN)
+        // so A/C dominate cleanly rather than collapsing to uniform 0.05.
+        let mut nodes = Vec::with_capacity(27);
+        for i in 0..14_u16 {
+            nodes.push(TreeNode {
+                node_id: TreeNodeId::new(i).unwrap(),
+                parent: None,
+                left_child: None,
+                right_child: None,
+                branch_length: 0.0,
+                distance_from_root: 0.0,
+                leaf_span_start: i,
+                leaf_span_len: 1,
+                represented_seq_count: 1,
+                kind: TreeNodeKind::Leaf(TreeLeafMeta {
+                    seq_id: None,
+                    accession: format!("L{i}"),
+                    description: None,
+                    tax_id: None,
+                    taxon_label: format!("L{i}"),
+                    pct_id_to_centroid: Percentage::FULL,
+                    cov_to_centroid: Percentage::FULL,
+                    seq_len: 1,
+                    is_centroid: false,
+                    is_pinned_construct: false,
+                    selected_col_residue: None,
+                }),
+            });
+        }
+        let clade_a = build_zero_branch_clade_chain(&mut nodes, 0, 7);
+        let clade_c = build_zero_branch_clade_chain(&mut nodes, 7, 7);
+        let root_idx = u16::try_from(nodes.len()).unwrap();
+        let root_id = TreeNodeId::new(root_idx).unwrap();
+        nodes[usize::from(clade_a)].parent = Some(root_id);
+        nodes[usize::from(clade_c)].parent = Some(root_id);
+        nodes.push(TreeNode {
+            node_id: root_id,
+            parent: None,
+            left_child: TreeNodeId::new(clade_a),
+            right_child: TreeNodeId::new(clade_c),
+            branch_length: 0.0,
+            distance_from_root: 0.0,
+            leaf_span_start: 0,
+            leaf_span_len: 14,
+            represented_seq_count: 14,
+            kind: TreeNodeKind::Internal {
+                dominant_tax_id: None,
+                dominant_taxon_label: String::new(),
+                mean_pct_id: Percentage::FULL,
+            },
+        });
+
+        let mut slab = vec![Residue::A.as_u8(); 7];
+        slab.extend(std::iter::repeat_n(Residue::C.as_u8(), 7));
+        let tree = PhylogeneticTree {
+            cluster_id: ClusterId::new(0).unwrap(),
+            algorithm: TreeAlgorithm::NeighborJoining,
+            metric: EvolutionaryDistanceMetric::KimuraProtein,
+            total_active_seqs: 14,
+            sampled_leaf_count: 14,
+            centroid_len: 1,
+            root: Some(root_id),
+            nodes,
+            postorder_leaves: (0..14).map(|i| TreeNodeId::new(i).unwrap()).collect(),
+            leaf_member_offsets: (0..=14).collect(),
+            leaf_member_seq_ids: (0..14).collect(),
+            newick: String::new(),
+            leaf_projection_slab: slab,
+            centroid_residues: vec![Residue::A],
+        };
+
+        for target in [root_id, TreeNodeId::new(clade_a).unwrap()] {
+            let asr = tree
+                .reconstruct_ancestral_node(target, AsrSubstitutionModel::LgEmpirical)
+                .unwrap();
+            let col0 = &asr.columns[0];
+            assert!(col0.posterior_prob.is_finite());
+            assert!(
+                matches!(col0.residue, Some(Residue::A | Residue::C)),
+                "expected A or C to dominate subnormal zero-branch split, got {:?}",
+                col0.residue
+            );
+            assert!(
+                col0.posterior_prob > 0.40,
+                "subnormal zero-branch split must not collapse to uniform 0.05 (got {})",
+                col0.posterior_prob
+            );
+            assert!(
+                col0.posterior_prob + col0.alt_posterior_prob > 0.99,
+                "A and C must hold >99% combined posterior mass (got {} + {})",
+                col0.posterior_prob,
+                col0.alt_posterior_prob
+            );
+        }
     }
 }

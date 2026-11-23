@@ -12,6 +12,7 @@ mod tests;
 
 pub use self::asr::{
     AncestralAmbiguity, AncestralColumnCall, AncestralNodeReconstruction, AsrSubstitutionModel,
+    GAMMA4_ALPHA1_RATES,
 };
 pub use self::newick::sanitize_newick_label;
 

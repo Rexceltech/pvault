@@ -255,6 +255,31 @@ fn test_front_load_diverse_projected_indices_demotes_redundant_50pct_fragment() 
 }
 
 #[test]
+fn test_front_load_diverse_preserves_orthogonal_domains_sharing_17aa_linker_and_dot_gaps() {
+    // 200-aa two-domain query:
+    // - domA covers [0..100] (100 non-gap cols), sharing a 17-aa identical linker [83..100] with domB
+    // - domB covers [83..183] (100 non-gap cols), using '.' dot-gaps outside its domain
+    // - dup_domA is an exact copy of domA (100/100 = 100% -> Tier 3)
+    // Under Steinegger et al. (2019) min(non_gap_a, non_gap_b) = 100 denominator,
+    // domA vs domB identity is 17/100 = 17% (< 80% -> BOTH remain Tier 1!).
+    let mut dom_a = vec![b'-'; 200];
+    dom_a[..83].fill(b'A');
+    dom_a[83..100].fill(b'G'); // 17-aa shared linker
+
+    let mut dom_b = vec![b'.'; 200];
+    dom_b[83..100].fill(b'G'); // 17-aa shared linker
+    dom_b[100..183].fill(b'W');
+
+    let rows: [&[u8]; 3] = [&dom_a, &dom_a, &dom_b];
+    let ordered = super::front_load_diverse_projected_indices(200, |i| rows[i], vec![0, 1, 2]);
+    assert_eq!(
+        ordered,
+        vec![0, 2, 1],
+        "Orthogonal-domain homolog domB sharing only a 17-aa linker (17/100=17%) with dot-gaps must stay Tier 1 ahead of duplicate domA"
+    );
+}
+
+#[test]
 fn test_two_domain_500aa_query_retains_100aa_secondary_domain_homologs() -> anyhow::Result<()> {
     use super::{MultiClusterMsaQuery, VaultColabFoldExt};
     use pvault_core::types::{Residue, TopologyMode};

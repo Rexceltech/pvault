@@ -198,6 +198,94 @@ impl ChainRefAlignment {
     }
 }
 
+/// Raw single `_struct_ref_seq` / `DBREF` / `DBREF1+2` alignment segment captured per chain prior
+/// to canonical sorting and chimeric classification (`INV-S1B-7`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RawStructRefSeqSegment {
+    pub(super) ref_id: String,
+    pub(super) db_accession: String,
+    pub(super) seq_align_beg: Option<i32>,
+    pub(super) seq_align_end: Option<i32>,
+    pub(super) auth_seq_align_beg: Option<i32>,
+    pub(super) auth_seq_align_end: Option<i32>,
+    pub(super) db_align_beg: Option<u16>,
+    pub(super) db_align_end: Option<u16>,
+}
+
+/// Closed 3-variant ADT modeling a polymer chain's wwPDB `_struct_ref_seq` / `DBREF` reference
+/// mapping (`INV-S1B-7`), strictly separating unmapped chains, monotonic single-UniProt spans,
+/// and chimeric/non-monotonic multi-segment constructs (e.g., GPCR-T4L fusion `2RH1_A`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum ChainRefSequenceMapping {
+    /// No `UniProt` `_struct_ref_seq` / `DBREF` alignment segment recorded for this chain.
+    #[default]
+    Unmapped,
+    /// Single `UniProt` accession with strictly monotonic, non-overlapping, affine-consistent
+    /// alignment segment(s) (`db_beg - poly_beg` invariant across all segments).
+    SingleMonotonicRef {
+        accession: String,
+        align: ChainRefAlignment,
+    },
+    /// Multi-accession fusion chimera, reversed segment, overlapping/non-monotonic segments, or
+    /// offset-shifted multi-segment alignment: explicitly unanchored (`span_start_1based = 0`,
+    /// `has_explicit_db_align = true`) so neither ingest nor SIFTS fabricates a bogus linear span.
+    ChimericMultiRef,
+}
+
+impl ChainRefSequenceMapping {
+    #[inline]
+    #[must_use]
+    pub(super) fn resolve_span_start_1based(
+        &self,
+        first_modeled_seq: i32,
+        seq_origin: SeqIdOrigin,
+    ) -> (u16, bool) {
+        match self {
+            Self::Unmapped => {
+                let fallback = u16::try_from(first_modeled_seq.max(1)).unwrap_or(1);
+                (fallback, false)
+            }
+            Self::SingleMonotonicRef { align, .. } => {
+                align.resolve_span_start_1based(first_modeled_seq, seq_origin)
+            }
+            Self::ChimericMultiRef => (0, true),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct MaQaMetricDef {
+    pub(super) id: String,
+    pub(super) is_plddt: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PendingScalarMaQaMetric {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) metric_type: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MaQaMetricGlobalRow {
+    pub(super) metric_id: String,
+    pub(super) model_id: String,
+    pub(super) value: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PendingScalarMaQaMetricGlobal {
+    pub(super) metric_id: String,
+    pub(super) model_id: String,
+    pub(super) value: Option<f32>,
+}
+
+#[inline]
+#[must_use]
+pub(super) fn is_plddt_metric_label(label: &str) -> bool {
+    label.to_ascii_lowercase().contains("plddt")
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct PerChainExtractedMeta {
     pub(super) chain_label: String,
@@ -205,7 +293,8 @@ pub(super) struct PerChainExtractedMeta {
     pub(super) ref_id: String,
     pub(super) db_accession: String,
     pub(super) db_code: String,
-    pub(super) ref_align: ChainRefAlignment,
+    pub(super) raw_ref_segments: Vec<RawStructRefSeqSegment>,
+    pub(super) ref_mapping: ChainRefSequenceMapping,
     pub(super) full_chain_len: u32,
     pub(super) seqres_residues: Vec<Residue>,
 }
@@ -229,10 +318,8 @@ pub(super) struct PendingScalarStructRef {
 
 #[derive(Default)]
 pub(super) struct PendingScalarStructRefSeq {
-    pub(super) ref_id: String,
     pub(super) strand_id: String,
-    pub(super) db_accession: String,
-    pub(super) ref_align: ChainRefAlignment,
+    pub(super) seg: RawStructRefSeqSegment,
 }
 
 #[derive(Default)]
@@ -254,6 +341,8 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) entities: Vec<PerEntityExtractedMeta>,
     pub(super) struct_refs: Vec<StructRefExtractedMeta>,
     pub(super) chains: Vec<PerChainExtractedMeta>,
+    pub(super) ma_qa_metrics: Vec<MaQaMetricDef>,
+    pub(super) ma_qa_global_rows: Vec<MaQaMetricGlobalRow>,
     pub(super) assembly_opers: Vec<ParsedAssemblyOper>,
     pub(super) assembly1_gen_rules: Vec<ParsedAssemblyGenRule>,
     pub(super) pending_kv_oper: PendingKvOperList,
@@ -262,6 +351,8 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) pending_scalar_src_gen: PendingScalarEntitySrc,
     pub(super) pending_scalar_struct_ref: PendingScalarStructRef,
     pub(super) pending_scalar_struct_ref_seq: PendingScalarStructRefSeq,
+    pub(super) pending_scalar_ma_qa_metric: PendingScalarMaQaMetric,
+    pub(super) pending_scalar_ma_qa_global: PendingScalarMaQaMetricGlobal,
 }
 
 #[inline]
@@ -299,6 +390,205 @@ fn strip_structure_extensions(file_name: &str) -> &str {
         .unwrap_or(no_gz)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NormalizedUniprotRefSeg {
+    ref_id: String,
+    accession: String,
+    acc_upper: String,
+    poly_beg: Option<i32>,
+    poly_end: Option<i32>,
+    seq_align_beg: Option<i32>,
+    auth_seq_align_beg: Option<i32>,
+    db_align_beg: Option<u16>,
+    db_align_end: Option<u16>,
+}
+
+struct ClassifiedChainRef {
+    mapping: ChainRefSequenceMapping,
+    canonical_unp_ref_id: Option<String>,
+    canonical_unp_accession: Option<String>,
+}
+
+fn normalize_uniprot_ref_segments(
+    segments: &[RawStructRefSeqSegment],
+    struct_refs: &[StructRefExtractedMeta],
+    scalar_db_name: &str,
+) -> Vec<NormalizedUniprotRefSeg> {
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let sref = (!seg.ref_id.is_empty())
+            .then(|| struct_refs.iter().find(|r| r.ref_id == seg.ref_id))
+            .flatten();
+        let ref_is_unp = if let Some(sr) = sref {
+            sr.is_uniprot
+        } else if seg.ref_id.is_empty() {
+            is_uniprot_db_name(scalar_db_name)
+        } else {
+            true
+        };
+        if !ref_is_unp {
+            continue;
+        }
+        let acc = if !seg.db_accession.is_empty() {
+            seg.db_accession.as_str()
+        } else if let Some(sr) = sref {
+            sr.db_accession.as_str()
+        } else {
+            ""
+        };
+        out.push(NormalizedUniprotRefSeg {
+            ref_id: seg.ref_id.clone(),
+            accession: acc.to_owned(),
+            acc_upper: acc.to_ascii_uppercase(),
+            poly_beg: seg.seq_align_beg.or(seg.auth_seq_align_beg),
+            poly_end: seg.seq_align_end.or(seg.auth_seq_align_end),
+            seq_align_beg: seg.seq_align_beg,
+            auth_seq_align_beg: seg.auth_seq_align_beg,
+            db_align_beg: seg.db_align_beg,
+            db_align_end: seg.db_align_end,
+        });
+    }
+    out
+}
+
+#[derive(Copy, Clone)]
+struct PrevSegmentBounds {
+    poly_beg: i32,
+    poly_end: Option<i32>,
+    db_beg: u16,
+    db_end: Option<u16>,
+    shift: i64,
+}
+
+fn classify_sorted_uniprot_segments(
+    unp_segs: &[NormalizedUniprotRefSeg],
+) -> ChainRefSequenceMapping {
+    for s in unp_segs {
+        if let (Some(pb), Some(pe)) = (s.poly_beg, s.poly_end)
+            && pe < pb
+        {
+            return ChainRefSequenceMapping::ChimericMultiRef;
+        }
+        if let (Some(db), Some(de)) = (s.db_align_beg, s.db_align_end)
+            && de < db
+        {
+            return ChainRefSequenceMapping::ChimericMultiRef;
+        }
+    }
+
+    // Reject chains mapping to >= 2 distinct non-empty UniProt accessions (e.g. 2RH1_A ADRB2-T4L)
+    let mut primary_acc: Option<&str> = None;
+    for s in unp_segs {
+        if s.acc_upper.is_empty() {
+            continue;
+        }
+        match primary_acc {
+            None => primary_acc = Some(s.accession.as_str()),
+            Some(prev) if !prev.eq_ignore_ascii_case(&s.accession) => {
+                return ChainRefSequenceMapping::ChimericMultiRef;
+            }
+            Some(_) => {}
+        }
+    }
+
+    if unp_segs.len() == 1 {
+        let s = &unp_segs[0];
+        return if s.db_align_beg.is_some() {
+            ChainRefSequenceMapping::SingleMonotonicRef {
+                accession: primary_acc.unwrap_or("").to_owned(),
+                align: ChainRefAlignment {
+                    label_poly_pos: s.seq_align_beg,
+                    auth_res_seq: s.auth_seq_align_beg,
+                    uniprot_db_start: s.db_align_beg,
+                },
+            }
+        } else {
+            ChainRefSequenceMapping::Unmapped
+        };
+    }
+
+    // Multiple distinct UniProt segments on the same chain: require complete bounds,
+    // strict non-overlapping monotonicity, and invariant affine shift (`db_beg - poly_beg`).
+    let mut merged = ChainRefAlignment::default();
+    let mut prev_opt: Option<PrevSegmentBounds> = None;
+    for s in unp_segs {
+        let (Some(pb), Some(db)) = (s.poly_beg, s.db_align_beg) else {
+            return ChainRefSequenceMapping::ChimericMultiRef;
+        };
+        let shift = i64::from(db) - i64::from(pb);
+        if let Some(prev) = prev_opt
+            && (pb <= prev.poly_beg
+                || db <= prev.db_beg
+                || shift != prev.shift
+                || prev.poly_end.is_some_and(|pe| pb <= pe)
+                || prev.db_end.is_some_and(|de| db <= de))
+        {
+            return ChainRefSequenceMapping::ChimericMultiRef;
+        }
+        merged.merge_earliest(ChainRefAlignment {
+            label_poly_pos: s.seq_align_beg,
+            auth_res_seq: s.auth_seq_align_beg,
+            uniprot_db_start: s.db_align_beg,
+        });
+        prev_opt = Some(PrevSegmentBounds {
+            poly_beg: pb,
+            poly_end: s.poly_end,
+            db_beg: db,
+            db_end: s.db_align_end,
+            shift,
+        });
+    }
+    ChainRefSequenceMapping::SingleMonotonicRef {
+        accession: primary_acc.unwrap_or("").to_owned(),
+        align: merged,
+    }
+}
+
+fn classify_chain_ref_segments(
+    segments: &[RawStructRefSeqSegment],
+    struct_refs: &[StructRefExtractedMeta],
+    scalar_db_name: &str,
+) -> ClassifiedChainRef {
+    let mut unp_segs = normalize_uniprot_ref_segments(segments, struct_refs, scalar_db_name);
+    if unp_segs.is_empty() {
+        return ClassifiedChainRef {
+            mapping: ChainRefSequenceMapping::Unmapped,
+            canonical_unp_ref_id: None,
+            canonical_unp_accession: None,
+        };
+    }
+    unp_segs.sort_by(|a, b| {
+        a.poly_beg
+            .cmp(&b.poly_beg)
+            .then_with(|| a.db_align_beg.cmp(&b.db_align_beg))
+            .then_with(|| a.poly_end.cmp(&b.poly_end))
+            .then_with(|| a.db_align_end.cmp(&b.db_align_end))
+            .then_with(|| a.acc_upper.cmp(&b.acc_upper))
+            .then_with(|| a.ref_id.cmp(&b.ref_id))
+    });
+    let canonical_unp_ref_id = unp_segs
+        .iter()
+        .find(|s| !s.ref_id.is_empty())
+        .map(|s| s.ref_id.clone());
+    let canonical_unp_accession = unp_segs
+        .iter()
+        .find(|s| !s.accession.is_empty())
+        .map(|s| s.accession.clone());
+    unp_segs.dedup_by(|a, b| {
+        a.acc_upper == b.acc_upper
+            && a.poly_beg == b.poly_beg
+            && a.poly_end == b.poly_end
+            && a.db_align_beg == b.db_align_beg
+            && a.db_align_end == b.db_align_end
+    });
+    let mapping = classify_sorted_uniprot_segments(&unp_segs);
+    ClassifiedChainRef {
+        mapping,
+        canonical_unp_ref_id,
+        canonical_unp_accession,
+    }
+}
+
 impl ExtractedStructureMeta {
     /// Counts distinct polymer entities (`!strand_ids.is_empty() || full_chain_len > 0`),
     /// falling back to `entities.len()` only when no `_entity_poly` rows were present
@@ -317,10 +607,10 @@ impl ExtractedStructureMeta {
         }
     }
 
-    /// Commits any pending scalar `_entity_src_{nat,gen}` blocks to their target `entity_id`
-    /// (or to entry-level `meta.gene_name` strictly for single-polymer-entity entries,
-    /// `INV-PDB-ENTITY-GENE-ISOLATION-10`).
-    pub(super) fn finalize_scalar_entity_sources(&mut self) {
+    /// Commits pending scalar blocks, resolves `ModelCIF` `_ma_qa_metric_global` pLDDT once, and
+    /// classifies every chain's `_struct_ref_seq` / `DBREF` segments into [`ChainRefSequenceMapping`]
+    /// (`INV-PDB-ENTITY-GENE-ISOLATION-10`, `INV-S1B-7`).
+    pub(super) fn finalize_extracted_metadata(&mut self) {
         let nat = core::mem::take(&mut self.pending_scalar_src_nat);
         let gen_src = core::mem::take(&mut self.pending_scalar_src_gen);
         let allow_entry_gene_fallback = self.polymer_entity_count() <= 1;
@@ -344,6 +634,110 @@ impl ExtractedStructureMeta {
             }
         }
         self.finalize_scalar_struct_refs();
+        self.finalize_ma_qa_global_plddt();
+        self.finalize_chain_ref_mappings();
+    }
+
+    fn finalize_ma_qa_global_plddt(&mut self) {
+        let pending_def = core::mem::take(&mut self.pending_scalar_ma_qa_metric);
+        if !pending_def.id.is_empty()
+            || !pending_def.name.is_empty()
+            || !pending_def.metric_type.is_empty()
+        {
+            let id = if pending_def.id.is_empty() {
+                "1".to_owned()
+            } else {
+                pending_def.id
+            };
+            let is_plddt = is_plddt_metric_label(&pending_def.name)
+                || is_plddt_metric_label(&pending_def.metric_type);
+            if !self.ma_qa_metrics.iter().any(|m| m.id == id) {
+                self.ma_qa_metrics.push(MaQaMetricDef { id, is_plddt });
+            }
+        }
+        let pending_glob = core::mem::take(&mut self.pending_scalar_ma_qa_global);
+        if let Some(val) = pending_glob.value {
+            self.ma_qa_global_rows.push(MaQaMetricGlobalRow {
+                metric_id: pending_glob.metric_id,
+                model_id: pending_glob.model_id,
+                value: val,
+            });
+        }
+        if self.global_plddt.is_some() || self.ma_qa_global_rows.is_empty() {
+            return;
+        }
+        let selected = if self.ma_qa_metrics.is_empty() {
+            self.ma_qa_global_rows
+                .iter()
+                .find(|r| {
+                    (r.model_id.is_empty() || r.model_id == "1")
+                        && r.value.is_finite()
+                        && r.value >= 0.0
+                })
+                .map(|r| r.value)
+        } else {
+            self.ma_qa_global_rows
+                .iter()
+                .find(|r| {
+                    (r.model_id.is_empty() || r.model_id == "1")
+                        && r.value.is_finite()
+                        && r.value >= 0.0
+                        && if r.metric_id.is_empty() && self.ma_qa_metrics.len() == 1 {
+                            self.ma_qa_metrics[0].is_plddt
+                        } else {
+                            self.ma_qa_metrics
+                                .iter()
+                                .any(|m| m.id == r.metric_id && m.is_plddt)
+                        }
+                })
+                .map(|r| r.value)
+        };
+        if let Some(raw_v) = selected {
+            // Single-source canonical [0.0, 100.0] scaling for `_ma_qa_metric_global` (`INV-S1B-7`).
+            let scaled = if raw_v > 0.0 && raw_v <= 1.0 {
+                raw_v * 100.0
+            } else {
+                raw_v
+            };
+            self.global_plddt = Some(scaled.clamp(0.0, 100.0));
+        }
+    }
+
+    fn finalize_chain_ref_mappings(&mut self) {
+        let struct_refs = &self.struct_refs;
+        let scalar_db_name = self.db_name.as_str();
+        let mut single_unp_align_candidate = ChainRefAlignment::default();
+        for ce in &mut self.chains {
+            let classified =
+                classify_chain_ref_segments(&ce.raw_ref_segments, struct_refs, scalar_db_name);
+            ce.ref_mapping = classified.mapping;
+            if let Some(unp_ref_id) = classified.canonical_unp_ref_id {
+                ce.ref_id = unp_ref_id;
+            } else if !ce.raw_ref_segments.is_empty() && ce.ref_id.is_empty() {
+                // Chain only has non-UniProt `_struct_ref_seq` rows (e.g., PDB-only synthetic
+                // chain): attach its canonically earliest non-empty `ref_id` so
+                // `chain_ref_is_unp == false` blocks entry-level UniProt fallback, while keeping
+                // `ce.db_accession` empty.
+                if let Some(non_unp_ref_id) = ce
+                    .raw_ref_segments
+                    .iter()
+                    .map(|s| s.ref_id.as_str())
+                    .filter(|id| !id.is_empty())
+                    .min()
+                {
+                    non_unp_ref_id.clone_into(&mut ce.ref_id);
+                }
+            }
+            if let Some(unp_acc) = classified.canonical_unp_accession {
+                ce.db_accession = unp_acc;
+            }
+            if let ChainRefSequenceMapping::SingleMonotonicRef { align, .. } = ce.ref_mapping {
+                single_unp_align_candidate.merge_earliest(align);
+            }
+        }
+        if self.ref_align.uniprot_db_start.is_none() {
+            self.ref_align.merge_earliest(single_unp_align_candidate);
+        }
     }
 
     pub(super) fn upsert_entity_mut(&mut self, entity_id: &str) -> &mut PerEntityExtractedMeta {
@@ -421,29 +815,8 @@ impl ExtractedStructureMeta {
 
         let sseq = core::mem::take(&mut self.pending_scalar_struct_ref_seq);
         if !sseq.strand_id.is_empty() {
-            let ref_is_unp = if sseq.ref_id.is_empty() {
-                is_uniprot_db_name(&self.db_name)
-            } else {
-                self.struct_refs
-                    .iter()
-                    .find(|r| r.ref_id == sseq.ref_id)
-                    .is_none_or(|r| r.is_uniprot)
-            };
             let ce = self.upsert_chain_mut(&sseq.strand_id);
-            if ce.ref_id.is_empty() && !sseq.ref_id.is_empty() {
-                ce.ref_id = sseq.ref_id;
-            }
-            if ref_is_unp {
-                if ce.db_accession.is_empty() && !sseq.db_accession.is_empty() {
-                    ce.db_accession = sseq.db_accession.clone();
-                }
-                if ce.db_accession.is_empty()
-                    || sseq.db_accession.is_empty()
-                    || ce.db_accession.eq_ignore_ascii_case(&sseq.db_accession)
-                {
-                    ce.ref_align.merge_earliest(sseq.ref_align);
-                }
-            }
+            ce.raw_ref_segments.push(sseq.seg);
         }
     }
 
@@ -452,7 +825,7 @@ impl ExtractedStructureMeta {
         self.chains.iter().any(|c| {
             !c.db_accession.is_empty()
                 || !c.ref_id.is_empty()
-                || c.ref_align.uniprot_db_start.is_some()
+                || !matches!(c.ref_mapping, ChainRefSequenceMapping::Unmapped)
         })
     }
 
@@ -464,26 +837,27 @@ impl ExtractedStructureMeta {
     }
 
     #[must_use]
-    pub(super) fn resolve_chain_ref_align(&self, chain_label: &str) -> ChainRefAlignment {
+    pub(super) fn resolve_chain_ref_mapping(&self, chain_label: &str) -> ChainRefSequenceMapping {
         let chain_entry = self
             .chains
             .iter()
             .find(|c| c.chain_label.eq_ignore_ascii_case(chain_label));
-        if let Some(ce) = chain_entry {
-            let ref_valid = ce.ref_id.is_empty()
-                || self
-                    .struct_refs
-                    .iter()
-                    .find(|r| r.ref_id == ce.ref_id)
-                    .is_none_or(|r| r.is_uniprot);
-            if ref_valid && ce.ref_align.uniprot_db_start.is_some() {
-                return ce.ref_align;
-            }
+        if let Some(ce) = chain_entry
+            && matches!(
+                ce.ref_mapping,
+                ChainRefSequenceMapping::ChimericMultiRef
+                    | ChainRefSequenceMapping::SingleMonotonicRef { .. }
+            )
+        {
+            return ce.ref_mapping.clone();
         }
-        if self.allow_entry_dbref_fallback() {
-            self.ref_align
+        if self.allow_entry_dbref_fallback() && self.ref_align.uniprot_db_start.is_some() {
+            ChainRefSequenceMapping::SingleMonotonicRef {
+                accession: self.db_accession.clone(),
+                align: self.ref_align,
+            }
         } else {
-            ChainRefAlignment::default()
+            ChainRefSequenceMapping::Unmapped
         }
     }
 
@@ -651,7 +1025,12 @@ impl ExtractedStructureMeta {
             .unwrap_or(&self.title)
             .to_owned();
         let tax_id = entity_entry.and_then(|e| e.tax_id).or(self.tax_id);
-        let ref_align = self.resolve_chain_ref_align(chain_label);
+        let ref_align = match self.resolve_chain_ref_mapping(chain_label) {
+            ChainRefSequenceMapping::SingleMonotonicRef { align, .. } => align,
+            ChainRefSequenceMapping::Unmapped | ChainRefSequenceMapping::ChimericMultiRef => {
+                ChainRefAlignment::default()
+            }
+        };
         let full_chain_len = chain_entry
             .map(|c| c.full_chain_len)
             .filter(|&n| n > 0)
@@ -677,17 +1056,7 @@ impl ExtractedStructureMeta {
             global_plddt: self.global_plddt,
             ref_align,
             full_chain_len,
-            entities: Vec::new(),
-            struct_refs: Vec::new(),
-            chains: Vec::new(),
-            assembly_opers: Vec::new(),
-            assembly1_gen_rules: Vec::new(),
-            pending_kv_oper: PendingKvOperList::default(),
-            pending_kv_assembly_gen: PendingKvAssemblyGen::default(),
-            pending_scalar_src_nat: PendingScalarEntitySrc::default(),
-            pending_scalar_src_gen: PendingScalarEntitySrc::default(),
-            pending_scalar_struct_ref: PendingScalarStructRef::default(),
-            pending_scalar_struct_ref_seq: PendingScalarStructRefSeq::default(),
+            ..Self::default()
         })
     }
 

@@ -17,9 +17,9 @@ use pvault_core::packed::{
 };
 use pvault_core::prosite::{PrositePattern, scan_sequence_motifs};
 use pvault_core::search::{
-    AlignerScratch, CompositionBiasMode, QueryKmerScorer, QueryPssmProfile, ScoringMode,
-    align_joint_1d_3di_into_scratch, align_query_to_centroid, align_query_to_centroid_with_options,
-    align_query_to_centroid_with_threshold, score_joint_1d_3di_into_scratch,
+    AlignerScratch, QueryKmerScorer, QueryPssmProfile, align_joint_1d_3di_into_scratch,
+    align_query_to_centroid, align_query_to_centroid_with_threshold,
+    score_joint_1d_3di_into_scratch,
 };
 use pvault_core::simd::{
     count_pairwise_mismatches_and_shared, eval_u8_range_mask64, extend_residues_ascii_upper,
@@ -380,7 +380,7 @@ fn bench_sw_dp_and_delta(
         });
     });
 
-    register_entropy_and_joint_dp_benches(group);
+    register_joint_dp_benches(group);
 
     group.bench_function("compose_delta_single_member", |b| {
         let fix = core_fixtures();
@@ -397,27 +397,9 @@ fn bench_sw_dp_and_delta(
     });
 }
 
-fn register_entropy_and_joint_dp_benches(
+fn register_joint_dp_benches(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
 ) {
-    group.bench_function("sw_dp_entropy_weighted_384aa", |b| {
-        let fix = core_fixtures();
-        let mut scratch = AlignerScratch::new();
-        b.iter(|| {
-            let aln = align_query_to_centroid_with_options(
-                black_box(&fix.homolog_query),
-                black_box(&fix.centroid_residues),
-                60,
-                CompositionBiasMode::LocalSlidingWindow20,
-                ScoringMode::EntropyWeightedCore,
-                Some(black_box(&fix.entropy_bins)),
-                &mut scratch,
-            )
-            .expect("entropy-weighted alignment");
-            black_box(aln.score)
-        });
-    });
-
     group.bench_function("joint_1d_3di_score_and_trace_384aa", |b| {
         let fix = core_fixtures();
         let q_3di: Vec<State3Di> = (0..fix.homolog_query.len())

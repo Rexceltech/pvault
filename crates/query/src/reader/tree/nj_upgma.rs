@@ -194,7 +194,7 @@ impl<'a> BionjSolver<'a> {
         clippy::cast_possible_truncation,
         reason = "f64 BIONJ branch and variance reduction narrowed to f32 slab entries"
     )]
-    fn step_bionj_merge(&mut self) {
+    fn step_bionj_merge(&mut self) -> (f64, f32) {
         self.refresh_row_sums();
         let r = self.active.len() as f64;
         let (idx_u, idx_v) = self.find_best_pair();
@@ -236,6 +236,7 @@ impl<'a> BionjSolver<'a> {
         self.active.remove(idx_v);
         self.active[idx_u] = w;
 
+        let mut min_v_wk = f32::INFINITY;
         for &k in &self.active {
             if k == w {
                 continue;
@@ -248,16 +249,21 @@ impl<'a> BionjSolver<'a> {
             self.dist_slab[w * self.max_nodes + k] = d_wk;
             self.dist_slab[k * self.max_nodes + w] = d_wk;
 
+            // Exact Gascuel (1997, MBE 14:685, Eq. 10) variance reduction incorporating
+            // 2 * lambda * (1 - lambda) * Cov(D_uk, D_vk) = lambda * (1 - lambda) * (V_uk + V_vk - V_uv):
             let v_uk = f64::from(self.var_slab[u * self.max_nodes + k]);
             let v_vk = f64::from(self.var_slab[v * self.max_nodes + k]);
-            let v_wk = (lambda * lambda * v_uk + (1.0 - lambda) * (1.0 - lambda) * v_vk
-                - lambda * (1.0 - lambda) * v_uv)
+            let v_wk = (lambda * v_uk + (1.0 - lambda) * v_vk - lambda * (1.0 - lambda) * v_uv)
                 .max(0.0) as f32;
             self.var_slab[w * self.max_nodes + k] = v_wk;
             self.var_slab[k * self.max_nodes + w] = v_wk;
+            if v_wk < min_v_wk {
+                min_v_wk = v_wk;
+            }
         }
         self.active
             .sort_by(|&a, &b| self.keys[a].cmp(&self.keys[b]));
+        (lambda, min_v_wk)
     }
 }
 
@@ -458,7 +464,7 @@ pub fn assemble_neighbor_joining(
 
     let mut solver = BionjSolver::new(nodes, dist_slab, total_leaves, max_nodes);
     while solver.active.len() > 3 {
-        solver.step_bionj_merge();
+        let _ = solver.step_bionj_merge();
     }
 
     let (_unrooted_count, adj) = build_unrooted_star_graph(&mut solver);
@@ -839,6 +845,160 @@ fn populate_distances_from_root(root: TreeNodeId, nodes: &mut [TreeNode]) {
             let ru = r.as_usize();
             nodes[ru].distance_from_root = base_dist + nodes[ru].branch_length;
             stack.push(r);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::tree::TreeLeafMeta;
+    use pvault_core::types::SeqId;
+
+    fn build_additive_distance_matrix(edges: &[(usize, usize, f32)], n_leaves: usize) -> Vec<f32> {
+        let max_nodes = 2 * n_leaves - 1;
+        let n_graph = edges
+            .iter()
+            .map(|&(u, v, _)| u.max(v) + 1)
+            .max()
+            .unwrap_or(n_leaves);
+        let mut adj = vec![Vec::new(); n_graph];
+        for &(u, v, w) in edges {
+            adj[u].push((v, w));
+            adj[v].push((u, w));
+        }
+        let mut slab = vec![0.0_f32; max_nodes * max_nodes];
+        let mut dist = vec![-1.0_f32; n_graph];
+        let mut stack = Vec::with_capacity(n_graph);
+        for src in 0..n_leaves {
+            dist.fill(-1.0);
+            dist[src] = 0.0;
+            stack.push(src);
+            while let Some(u) = stack.pop() {
+                for &(v, w) in &adj[u] {
+                    if dist[v] < 0.0 {
+                        dist[v] = dist[u] + w;
+                        stack.push(v);
+                    }
+                }
+            }
+            for dst in 0..n_leaves {
+                slab[src * max_nodes + dst] = dist[dst];
+            }
+        }
+        slab
+    }
+
+    fn make_leaf_nodes(n_leaves: usize) -> Vec<TreeNode> {
+        let mut nodes = Vec::with_capacity(2 * n_leaves - 1);
+        for i in 0..n_leaves {
+            let id_u16 = u16::try_from(i).unwrap();
+            let id_u32 = u32::try_from(i).unwrap();
+            nodes.push(TreeNode {
+                node_id: TreeNodeId::new(id_u16).unwrap(),
+                parent: None,
+                left_child: None,
+                right_child: None,
+                branch_length: 0.0,
+                distance_from_root: 0.0,
+                leaf_span_start: id_u16,
+                leaf_span_len: 1,
+                represented_seq_count: 1,
+                kind: TreeNodeKind::Leaf(TreeLeafMeta {
+                    seq_id: SeqId::new(id_u32),
+                    accession: format!("T{i:02}"),
+                    description: None,
+                    tax_id: None,
+                    taxon_label: format!("T{i:02}"),
+                    pct_id_to_centroid: Percentage::FULL,
+                    cov_to_centroid: Percentage::FULL,
+                    seq_len: 100,
+                    is_centroid: false,
+                    is_pinned_construct: false,
+                    selected_col_residue: None,
+                }),
+            });
+        }
+        nodes
+    }
+
+    #[test]
+    fn test_p0_3_bionj_eq10_variance_non_collapse_and_lambda_convergence_16_leaves() {
+        // 1. 16-leaf asymmetric caterpillar tree (edge = 0.1):
+        // Under exact Gascuel (1997, Eq. 10), variances converge cleanly to ~0.2618 (never collapsing
+        // to 0.0) and lambda converges smoothly to golden-ratio conjugate ~0.618 (never slamming to 0.0).
+        let mut cat_edges = vec![(0, 16, 0.1_f32), (1, 16, 0.1_f32)];
+        for i in 2..15 {
+            cat_edges.push((16 + i - 2, 16 + i - 1, 0.1_f32));
+            cat_edges.push((i, 16 + i - 1, 0.1_f32));
+        }
+        cat_edges.push((15, 29, 0.1_f32));
+
+        let n_leaves = 16usize;
+        let max_nodes = 2 * n_leaves - 1;
+        let mut cat_nodes = make_leaf_nodes(n_leaves);
+        let mut cat_slab = build_additive_distance_matrix(&cat_edges, n_leaves);
+        let mut cat_solver = BionjSolver::new(&mut cat_nodes, &mut cat_slab, n_leaves, max_nodes);
+        let mut cat_lambdas = Vec::new();
+        let mut cat_min_vars = Vec::new();
+        while cat_solver.active.len() > 3 {
+            let (lam, min_v) = cat_solver.step_bionj_merge();
+            cat_lambdas.push(lam);
+            cat_min_vars.push(min_v);
+        }
+        assert_eq!(cat_lambdas.len(), 13);
+        for (step, &min_v) in cat_min_vars.iter().enumerate() {
+            assert!(
+                min_v >= 0.24,
+                "Caterpillar BIONJ variance collapsed at step {step}: min_v={min_v}"
+            );
+        }
+        for (step, &lam) in cat_lambdas.iter().enumerate() {
+            assert!(
+                lam > 0.35 && lam < 0.65,
+                "Caterpillar BIONJ lambda slammed to extreme at step {step}: lambda={lam}"
+            );
+        }
+        // Final merges must converge smoothly toward golden-ratio conjugate 0.618034 (or its symmetric 1 - 0.618034)
+        let last_lam = *cat_lambdas.last().unwrap();
+        let last_sym = last_lam.max(1.0 - last_lam);
+        assert!(
+            (last_sym - 0.618_034).abs() < 0.01,
+            "Caterpillar BIONJ lambda did not converge to ~0.618: got {last_lam}"
+        );
+
+        // 2. 16-leaf balanced additive binary tree (edge = 0.1):
+        // Variances must remain strictly bounded away from 0.0 (>= 0.29) with symmetric lambda == 0.5.
+        let mut bal_edges = Vec::new();
+        for i in 0..8 {
+            bal_edges.push((2 * i, 16 + i, 0.1_f32));
+            bal_edges.push((2 * i + 1, 16 + i, 0.1_f32));
+        }
+        for i in 0..4 {
+            bal_edges.push((16 + 2 * i, 24 + i, 0.1_f32));
+            bal_edges.push((16 + 2 * i + 1, 24 + i, 0.1_f32));
+        }
+        for i in 0..2 {
+            bal_edges.push((24 + 2 * i, 28 + i, 0.1_f32));
+            bal_edges.push((24 + 2 * i + 1, 28 + i, 0.1_f32));
+        }
+        bal_edges.push((28, 29, 0.1_f32));
+
+        let mut bal_nodes = make_leaf_nodes(n_leaves);
+        let mut bal_slab = build_additive_distance_matrix(&bal_edges, n_leaves);
+        let mut bal_solver = BionjSolver::new(&mut bal_nodes, &mut bal_slab, n_leaves, max_nodes);
+        while bal_solver.active.len() > 3 {
+            let (lam, min_v) = bal_solver.step_bionj_merge();
+            assert!(
+                min_v >= 0.25,
+                "Balanced 16-leaf BIONJ variance collapsed: min_v={min_v}"
+            );
+            // Exact Gascuel Eq. 7 lambda stays tightly centered around 0.5 (in [0.44, 0.50] across
+            // TaxonIntrinsicKey-ordered cherry merges, never slamming to 0.0 or 1.0).
+            assert!(
+                (0.40..=0.60).contains(&lam),
+                "Balanced 16-leaf BIONJ lambda drifted outside [0.40, 0.60]: {lam}"
+            );
         }
     }
 }

@@ -333,22 +333,26 @@ fn scan_composition_short_le19(residues: &[Residue]) -> CompositionHydroScan {
         }
     }
     let sec_count = bins[Residue::U.as_usize()];
-    let non_canonical = bins[20] + bins[21] + bins[22] + bins[24] + bins[25];
+    let pyl_count = bins[Residue::O.as_usize()];
+    let non_canonical = bins[20] + bins[21] + bins[22] + bins[25];
     #[expect(
         clippy::cast_possible_truncation,
         reason = "residues.len() <= 19 fits in u32"
     )]
-    let canon_len = (residues.len() as u32) - u32::from(sec_count) - u32::from(non_canonical);
+    let canon_len = (residues.len() as u32)
+        - u32::from(sec_count)
+        - u32::from(pyl_count)
+        - u32::from(non_canonical);
     let mut counts = [0u16; 20];
     counts.copy_from_slice(&bins[..20]);
     #[expect(
         clippy::cast_precision_loss,
-        reason = "window_sum and canon_len * 10 <= 855 are exact in f32"
+        reason = "window_sum in [-855, 855] and residues.len() * 10 <= 190 are exact in f32"
     )]
-    let max_hydro_19 = if canon_len == 0 {
+    let max_hydro_19 = if residues.is_empty() {
         0.0
     } else {
-        (window_sum as f32) / ((canon_len * 10) as f32)
+        (window_sum as f32) / ((residues.len() * 10) as f32)
     };
     let tm_gate = if residues.len() == 19
         && hessa_floor_sum + HESSA_LEN_CORR_FLOOR_MCAL[0] <= HESSA_TM_INIT_THRESHOLD_MCAL
@@ -361,6 +365,7 @@ fn scan_composition_short_le19(residues: &[Residue]) -> CompositionHydroScan {
         comp: AaComposition {
             counts,
             sec_count,
+            pyl_count,
             non_canonical,
         },
         canon_len,
@@ -441,23 +446,23 @@ pub(super) fn scan_composition_hydro_and_tm_gate(residues: &[Residue]) -> Compos
         }
     }
     let sec_count = bins[Residue::U.as_usize()];
-    let non_canonical = bins[20] + bins[21] + bins[22] + bins[24] + bins[25];
+    let pyl_count = bins[Residue::O.as_usize()];
+    let non_canonical = bins[20] + bins[21] + bins[22] + bins[25];
     #[expect(
         clippy::cast_possible_truncation,
         reason = "residues.len() < u16::MAX fits in u32"
     )]
-    let canon_len = (residues.len() as u32) - u32::from(sec_count) - u32::from(non_canonical);
+    let canon_len = (residues.len() as u32)
+        - u32::from(sec_count)
+        - u32::from(pyl_count)
+        - u32::from(non_canonical);
     let mut counts = [0u16; 20];
     counts.copy_from_slice(&bins[..20]);
     #[expect(
         clippy::cast_precision_loss,
         reason = "max_sum_19 in [-855, 855] is exact in f32"
     )]
-    let max_hydro_19 = if non_canonical == 0 && sec_count == 0 {
-        (max_sum_19 as f32) / 190.0
-    } else {
-        max_hydropathy_window_19(residues)
-    };
+    let max_hydro_19 = (max_sum_19 as f32) / 190.0;
     let tm_gate =
         if min_shifted_diff <= HESSA_TM_INIT_THRESHOLD_MCAL - HESSA_SHIFTED_FLOOR_OFFSET_MIN_MCAL {
             HessaTmGate::MayHaveTm
@@ -468,6 +473,7 @@ pub(super) fn scan_composition_hydro_and_tm_gate(residues: &[Residue]) -> Compos
         comp: AaComposition {
             counts,
             sec_count,
+            pyl_count,
             non_canonical,
         },
         canon_len,
@@ -788,7 +794,10 @@ impl RawSeqBiophys {
         let comp = scan.comp;
         let canon_len = scan.canon_len;
         let max_hydro_19 = scan.max_hydro_19;
-        let total_len = canon_len + u32::from(comp.sec_count) + u32::from(comp.non_canonical);
+        let total_len = canon_len
+            + u32::from(comp.sec_count)
+            + u32::from(comp.pyl_count)
+            + u32::from(comp.non_canonical);
         let exact_cys = comp.cys_count();
         let exact_pro = comp.pro_count();
         let exact_trp_tyr = comp.trp_tyr_count();

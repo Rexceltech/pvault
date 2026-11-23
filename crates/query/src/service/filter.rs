@@ -616,7 +616,32 @@ impl<S: VaultStorage> VaultService<S> {
         offset: u64,
         chunk_size: usize,
         description: FilterDescriptionPolicy,
-        mut on_chunk: F,
+        on_chunk: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<core::ops::ControlFlow<()>>,
+    {
+        self.for_each_matched_cluster_chunk_with_order(
+            bitmap,
+            offset,
+            chunk_size,
+            FilterClusterSortOrder::ClusterIdAsc,
+            description,
+            on_chunk,
+        )
+    }
+
+    /// Streams all matched clusters in monotonic ordinal order (`ClusterIdAsc` or `ClusterIdDesc`)
+    /// in bounded `chunk_size` batches with zero `MAX_SORT_WINDOW` ceiling
+    /// (`INV-TRACK2-ZERO-COPY-STREAM-1`).
+    pub fn for_each_matched_cluster_chunk_with_order<F>(
+        &self,
+        bitmap: &RoaringBitmap,
+        offset: u64,
+        chunk_size: usize,
+        sort: FilterClusterSortOrder,
+        description: FilterDescriptionPolicy,
+        on_chunk: F,
     ) -> anyhow::Result<()>
     where
         F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<core::ops::ControlFlow<()>>,
@@ -624,6 +649,36 @@ impl<S: VaultStorage> VaultService<S> {
         if bitmap.is_empty() || chunk_size == 0 {
             return Ok(());
         }
+        if sort == FilterClusterSortOrder::ClusterIdDesc {
+            self.for_each_matched_cluster_chunk_desc(
+                bitmap,
+                offset,
+                chunk_size,
+                description,
+                on_chunk,
+            )
+        } else {
+            self.for_each_matched_cluster_chunk_asc(
+                bitmap,
+                offset,
+                chunk_size,
+                description,
+                on_chunk,
+            )
+        }
+    }
+
+    fn for_each_matched_cluster_chunk_asc<F>(
+        &self,
+        bitmap: &RoaringBitmap,
+        offset: u64,
+        chunk_size: usize,
+        description: FilterDescriptionPolicy,
+        mut on_chunk: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<core::ops::ControlFlow<()>>,
+    {
         let mut seen = 0u64;
         let mut pending: Vec<(u32, u32)> = Vec::with_capacity(chunk_size);
         let mut callback_err: Option<anyhow::Error> = None;
@@ -699,6 +754,97 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(())
     }
 
+    fn for_each_matched_cluster_chunk_desc<F>(
+        &self,
+        bitmap: &RoaringBitmap,
+        offset: u64,
+        chunk_size: usize,
+        description: FilterDescriptionPolicy,
+        mut on_chunk: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(Vec<FilteredClusterRecordDto>) -> anyhow::Result<core::ops::ControlFlow<()>>,
+    {
+        let mut pending: Vec<(u32, u32)> = Vec::with_capacity(chunk_size);
+        let view = self.reader.index_view();
+        let multi_end = view.header().multi_member_seq_end;
+        let num_multi = view.header().num_multi_clusters;
+        let num_seqs = view.header().num_seqs;
+
+        let mut remaining_skip = offset;
+        if multi_end < num_seqs
+            && let Ok(start_u32) = u32::try_from(multi_end)
+        {
+            let max_valid_u32 = u32::try_from(num_seqs - 1).unwrap_or(u32::MAX);
+            if start_u32 <= max_valid_u32 {
+                let range_b_count = bitmap.range_cardinality(start_u32..=max_valid_u32);
+                if remaining_skip >= range_b_count {
+                    remaining_skip = remaining_skip.saturating_sub(range_b_count);
+                } else if let Some(seek_hi) =
+                    range_b_desc_start_seq_id(bitmap, start_u32, max_valid_u32, remaining_skip)
+                {
+                    remaining_skip = 0;
+                    for raw_seq_id in bitmap.range(start_u32..=seek_hi).rev() {
+                        let Ok(raw_cid) =
+                            u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                        else {
+                            continue;
+                        };
+                        pending.push((raw_cid, 1));
+                        if pending.len() >= chunk_size {
+                            let batch =
+                                self.materialize_cluster_records_for_pairs(&pending, description);
+                            pending.clear();
+                            if on_chunk(batch)?.is_break() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut seen_a = 0u64;
+        let mut callback_err: Option<anyhow::Error> = None;
+        let mut stopped = false;
+        self.try_for_each_matched_multi_cluster_rev(bitmap, |raw_cid, meta| {
+            if seen_a >= remaining_skip {
+                let end = meta.first_seq_id.saturating_add(meta.member_count);
+                let matched_cnt = u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                    .unwrap_or(meta.member_count);
+                pending.push((raw_cid, matched_cnt));
+            }
+            seen_a = seen_a.saturating_add(1);
+            if pending.len() >= chunk_size {
+                let batch = self.materialize_cluster_records_for_pairs(&pending, description);
+                pending.clear();
+                match on_chunk(batch) {
+                    Ok(core::ops::ControlFlow::Continue(())) => {}
+                    Ok(core::ops::ControlFlow::Break(())) => {
+                        stopped = true;
+                        return core::ops::ControlFlow::Break(());
+                    }
+                    Err(e) => {
+                        callback_err = Some(e);
+                        return core::ops::ControlFlow::Break(());
+                    }
+                }
+            }
+            core::ops::ControlFlow::Continue(())
+        });
+        if let Some(err) = callback_err {
+            return Err(err);
+        }
+        if stopped {
+            return Ok(());
+        }
+        if !pending.is_empty() {
+            let batch = self.materialize_cluster_records_for_pairs(&pending, description);
+            let _ = on_chunk(batch)?;
+        }
+        Ok(())
+    }
+
     fn select_filtered_cluster_page_winners_with_count(
         &self,
         bitmap: &RoaringBitmap,
@@ -710,6 +856,12 @@ impl<S: VaultStorage> VaultService<S> {
         let clamped_limit = usize::from(opts.limit.min(opts.max_limit));
         if clamped_limit == 0 {
             return (Vec::new(), None);
+        }
+        if opts.sort == FilterClusterSortOrder::ClusterIdDesc {
+            return (
+                self.select_cluster_id_desc_winners(bitmap, opts.offset, clamped_limit),
+                None,
+            );
         }
         let Ok(offset_usize) = usize::try_from(opts.offset) else {
             return (Vec::new(), None);
@@ -898,6 +1050,100 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         pairs
+    }
+
+    fn select_cluster_id_desc_winners(
+        &self,
+        bitmap: &RoaringBitmap,
+        offset: u64,
+        clamped_limit: usize,
+    ) -> Vec<(u32, u32)> {
+        let mut pairs = Vec::with_capacity(clamped_limit);
+        let view = self.reader.index_view();
+        let multi_end = view.header().multi_member_seq_end;
+        let num_multi = view.header().num_multi_clusters;
+        let num_seqs = view.header().num_seqs;
+
+        let mut remaining_skip = offset;
+        if multi_end < num_seqs
+            && let Ok(start_u32) = u32::try_from(multi_end)
+        {
+            let max_valid_u32 = u32::try_from(num_seqs - 1).unwrap_or(u32::MAX);
+            if start_u32 <= max_valid_u32 {
+                let range_b_count = bitmap.range_cardinality(start_u32..=max_valid_u32);
+                if remaining_skip >= range_b_count {
+                    remaining_skip = remaining_skip.saturating_sub(range_b_count);
+                } else if let Some(seek_hi) =
+                    range_b_desc_start_seq_id(bitmap, start_u32, max_valid_u32, remaining_skip)
+                {
+                    remaining_skip = 0;
+                    for raw_seq_id in bitmap.range(start_u32..=seek_hi).rev().take(clamped_limit) {
+                        let Ok(raw_cid) =
+                            u32::try_from(num_multi + (u64::from(raw_seq_id) - multi_end))
+                        else {
+                            continue;
+                        };
+                        pairs.push((raw_cid, 1));
+                    }
+                    if pairs.len() >= clamped_limit {
+                        return pairs;
+                    }
+                }
+            }
+        }
+
+        let mut seen_a = 0u64;
+        self.try_for_each_matched_multi_cluster_rev(bitmap, |raw_cid, meta| {
+            if seen_a >= remaining_skip {
+                let end = meta.first_seq_id.saturating_add(meta.member_count);
+                let matched_cnt = u32::try_from(bitmap.range_cardinality(meta.first_seq_id..end))
+                    .unwrap_or(meta.member_count);
+                pairs.push((raw_cid, matched_cnt));
+            }
+            seen_a = seen_a.saturating_add(1);
+            if pairs.len() >= clamped_limit {
+                core::ops::ControlFlow::Break(())
+            } else {
+                core::ops::ControlFlow::Continue(())
+            }
+        });
+        pairs
+    }
+
+    fn try_for_each_matched_multi_cluster_rev<F>(&self, seed_members: &RoaringBitmap, mut f: F)
+    where
+        F: FnMut(u32, pvault_core::types::RawClusterMeta) -> core::ops::ControlFlow<()>,
+    {
+        if seed_members.is_empty() {
+            return;
+        }
+        let view = self.reader.index_view();
+        let clusters = view.clusters();
+        let multi_end = view.header().multi_member_seq_end;
+        if clusters.is_empty() || multi_end == 0 {
+            return;
+        }
+        let mut cursor_end = u32::try_from(multi_end).unwrap_or(u32::MAX);
+        let mut hi_c = clusters.len();
+        while cursor_end > 0 && hi_c > 0 {
+            let Some(raw_seq_id) = seed_members.range(0..cursor_end).next_back() else {
+                break;
+            };
+            let Some(c) = find_cluster_containing_seq_rev(clusters, hi_c, raw_seq_id) else {
+                break;
+            };
+            let Some(meta) = clusters.get(c) else {
+                break;
+            };
+            let Ok(raw_cid) = u32::try_from(c) else {
+                break;
+            };
+            if f(raw_cid, meta).is_break() {
+                break;
+            }
+            hi_c = c;
+            cursor_end = meta.first_seq_id;
+        }
     }
 
     fn append_ranked_singleton_candidates(
@@ -1710,4 +1956,65 @@ pub fn execute_vault_group_query_statement<S: VaultStorage>(
             histograms_included,
         },
     )))
+}
+
+/// Computes the inclusive upper `SeqId` bound in Range B (`start_u32..=max_valid_u32`) for
+/// reverse-ordinal `ClusterIdDesc` skipping `offset` Range B singletons in $O(\text{containers})$
+/// time via `RoaringBitmap::rank` + `RoaringBitmap::select`.
+#[inline]
+fn range_b_desc_start_seq_id(
+    bitmap: &RoaringBitmap,
+    start_u32: u32,
+    max_valid_u32: u32,
+    offset: u64,
+) -> Option<u32> {
+    if offset == 0 {
+        return Some(max_valid_u32);
+    }
+    let total_le_max = bitmap.rank(max_valid_u32);
+    let target_rank = total_le_max.checked_sub(1)?.checked_sub(offset)?;
+    let rank_u32 = u32::try_from(target_rank).ok()?;
+    let seq_id = bitmap.select(rank_u32)?;
+    (seq_id >= start_u32 && seq_id <= max_valid_u32).then_some(seq_id)
+}
+
+/// Finds the unique Range A multi-member cluster `c < hi_c` whose `seq_id_range` contains
+/// `raw_seq_id` using backward exponential gallop + binary search ($O(\log \Delta c)$).
+#[inline]
+fn find_cluster_containing_seq_rev(
+    clusters: pvault_storage::format::ClusterDirView<'_>,
+    hi_c: usize,
+    raw_seq_id: u32,
+) -> Option<usize> {
+    let last = hi_c.checked_sub(1)?;
+    if let Some(r) = clusters.seq_id_range(last)
+        && raw_seq_id >= r.start
+    {
+        return (raw_seq_id < r.end).then_some(last);
+    }
+    let mut hi = last;
+    let mut step = 1usize;
+    let mut lo = last.saturating_sub(step);
+    while lo > 0
+        && clusters
+            .seq_id_range(lo)
+            .is_some_and(|r| raw_seq_id < r.start)
+    {
+        hi = lo;
+        step = step.saturating_mul(2);
+        lo = hi.saturating_sub(step);
+    }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if clusters
+            .seq_id_range(mid)
+            .is_some_and(|r| r.start <= raw_seq_id)
+        {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let r = clusters.seq_id_range(lo)?;
+    (r.start <= raw_seq_id && raw_seq_id < r.end).then_some(lo)
 }

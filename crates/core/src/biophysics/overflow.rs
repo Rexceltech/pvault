@@ -15,13 +15,29 @@ pub const MAX_FULL_VALIDATE_OVERFLOW_ENTRIES: usize = 65_536;
 /// a sequence's exact unclamped molecular weight (`INV-OVF-MW-SENTINEL-COMPLETENESS-3`).
 pub const MW_OVERFLOW_THRESHOLD_DA: u32 = 655_350;
 
+/// Minimum sequence length at which exact molecular weight can reach `MW_OVERFLOW_THRESHOLD_DA`
+/// (`655,350 Da`) under `MAX_RESIDUE_MASS_DA` (`Pyrrolysine = 237.298 Da`:
+/// `ceil((655_350 - 18.01528) / 237.298) = 2_762`, `INV-OVF-MW-SENTINEL-COMPLETENESS-3`,
+/// `INV-PYL-MW-SOUNDNESS-7`).
+pub const MW_OVERFLOW_MIN_SEQ_LEN: u16 = 2_762;
+
+const _: () = {
+    let below = super::TERMINAL_WATER_MASS_DA
+        + ((MW_OVERFLOW_MIN_SEQ_LEN - 1) as f32) * super::MAX_RESIDUE_MASS_DA;
+    let at = super::TERMINAL_WATER_MASS_DA
+        + (MW_OVERFLOW_MIN_SEQ_LEN as f32) * super::MAX_RESIDUE_MASS_DA;
+    assert!(below < 655_350.0_f32);
+    assert!(at >= 655_350.0_f32);
+    assert!(super::member_mw_deca_da(MW_OVERFLOW_MIN_SEQ_LEN - 1, u8::MAX) < u16::MAX);
+};
+
 /// Returns `true` iff a sequence of length `seq_len` can possibly satisfy either
 /// `member_mw_deca_da(seq_len, any_cluster_mass_q) == u16::MAX` or `exact_mw_da >= 655_350`
-/// (`seq_len >= 3_491`, `INV-OVF-MW-SENTINEL-COMPLETENESS-3`).
+/// (`seq_len >= 2_762`, `INV-OVF-MW-SENTINEL-COMPLETENESS-3`, `INV-PYL-MW-SOUNDNESS-7`).
 #[inline]
 #[must_use]
 pub const fn mw_seq_len_may_overflow(seq_len: u16) -> bool {
-    super::member_mw_deca_da(seq_len, u8::MAX) == u16::MAX
+    seq_len >= MW_OVERFLOW_MIN_SEQ_LEN
 }
 
 /// Quantizes `a280` (`L g^-1 cm^-1`) into `0.01`-step `u16` (`0..=655.35`), guarding `NaN`/`Inf`/`<= 0.0` to `0`.

@@ -1029,7 +1029,10 @@ impl<'a> FusedAndPlan<'a> {
                 m == BiophysicsMetric::MolecularWeightDa
                     && !pred.cell_overlap(0.0, PVOVF1_NON_OVERFLOW_MAX_MW_DA).0
                     && pred
-                        .cell_overlap(PVOVF1_NON_OVERFLOW_MAX_MW_DA, 12_500_000.0)
+                        .cell_overlap(
+                            PVOVF1_NON_OVERFLOW_MAX_MW_DA,
+                            pvault_core::biophysics::MAX_SEQ_MW_DA,
+                        )
                         .0
             })
     }

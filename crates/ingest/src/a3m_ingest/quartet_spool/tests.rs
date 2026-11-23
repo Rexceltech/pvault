@@ -728,3 +728,247 @@ fn verify_rm125_bucketed_vs_direct_parity() {
         "All 4 (Fragment)/subrange/orphan-(Fragment) records must have SP=false"
     );
 }
+
+static GLOBAL_UNIPROT_REF_INGEST_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct GlobalUniprotRefTestGuard;
+
+impl Drop for GlobalUniprotRefTestGuard {
+    fn drop(&mut self) {
+        pvault_storage::metadata::set_global_uniprot_reference(None);
+    }
+}
+
+const GPX1_HUMAN_SPROT_DAT: &str = "\
+ID   GPX1_HUMAN              Reviewed;         203 AA.
+AC   P07203; E9PAS1; Q7Z5H1; Q9BW12;
+OX   NCBI_TaxID=9606;
+PE   1: Evidence at protein level;
+SQ   SEQUENCE   203 AA;  22088 MW;  5DB11579C66FE8E5 CRC64;
+     MCAARLAAAA AAAQSVYAFS ARPLAGGEPV SLGSLRGKVL LIENVASLUG TTVRDYTQMN
+     ELQRRLGPRG LVVLGFPCNQ FGHQENAKNE EILNSLKYVR PGGGFEPNFM LFEKCEVNGA
+     GAHPLFAFLR EALPAPSDDA TALMTDPKLI TWSPVCRNDV AWNFEKFLVG PDGVPLRRYS
+     RRFQTIDIEP DIEALLSQGP SCA
+//
+";
+
+const GPX1_HUMAN_MASKED_SEQ: &str = "MCAARLAAAAAAAQSVYAFSARPLAGGEPVSLGSLRGKVLLIENVASLXGTTVRDYTQMNELQRRLGPRGLVVLGFPCNQFGHQENAKNEEILNSLKYVRPGGGFEPNFMLFEKCEVNGAGAHPLFAFLREALPAPSDDATALMTDPKLITWSPVCRNDVAWNFEKFLVGPDGVPLRRYSRRFQTIDIEPDIEALLSQGPSCA";
+
+fn install_gpx1_uniprot_ref() -> anyhow::Result<GlobalUniprotRefTestGuard> {
+    use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
+    use std::sync::Arc;
+
+    let mut ref_table = UniProtReferenceTable::new();
+    ref_table.parse_sprot_dat_reader(GPX1_HUMAN_SPROT_DAT.as_bytes())?;
+    set_global_uniprot_reference(Some(Arc::new(ref_table)));
+    Ok(GlobalUniprotRefTestGuard)
+}
+
+fn assert_gpx1_vault_restored(
+    label: &str,
+    vault_path: &Path,
+    masked_biophys: pvault_core::types::RawSeqBiophys,
+) -> anyhow::Result<()> {
+    use pvault_core::types::SeqId;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(vault_path)?)?;
+    let sid = (0..2u32)
+        .filter_map(SeqId::new)
+        .find(|&id| {
+            reader
+                .metadata()
+                .get_accession(id)
+                .is_ok_and(|acc| acc.contains("P07203"))
+        })
+        .expect("P07203 normalized from GPX1_HUMAN");
+    let seq = reader.decode_sequence(sid)?;
+    assert_eq!(seq.len(), 203, "{label}: GPX1 length");
+    assert_eq!(
+        seq[48],
+        Residue::U,
+        "{label}: GPX1 pos 49 (idx 48) must be restored from X to Selenocysteine (U)"
+    );
+    let comp = pvault_core::biophysics::AaComposition::from_residues(&seq);
+    let mw_da = comp.molecular_weight_da();
+    let charge = comp.net_charge_ph74();
+    assert!(
+        (mw_da - 22_088.17).abs() < 0.25,
+        "{label}: expected GPX1 mw_da ≈ 22088.17, got {mw_da}"
+    );
+    assert!(
+        (charge - (-2.49)).abs() < 0.05,
+        "{label}: expected GPX1 net_charge_ph74 ≈ -2.49, got {charge}"
+    );
+    let expected_biophys = pvault_core::types::RawSeqBiophys::from_polypeptide(
+        pvault_core::types::PolypeptideSlice::full_length(&seq),
+    );
+    let stored_biophys = reader
+        .soa_biophys()
+        .expect("soa_biophys")
+        .raw_seq_biophys(sid.get() as usize);
+    assert_eq!(
+        stored_biophys, expected_biophys,
+        "{label}: persisted RawSeqBiophys must reflect restored U49 before 5-bit packing"
+    );
+    assert_ne!(
+        stored_biophys.charge_q, masked_biophys.charge_q,
+        "{label}: restored U49 (pKa=5.20) charge_q must differ from masked X49"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_p06_gpx1_human_selenocysteine_restoration_across_quartet_modes() -> anyhow::Result<()> {
+    use pvault_core::types::TopologyMode;
+
+    let _lock = GLOBAL_UNIPROT_REF_INGEST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = install_gpx1_uniprot_ref()?;
+
+    let masked_residues: Vec<Residue> = GPX1_HUMAN_MASKED_SEQ
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let masked_biophys = pvault_core::types::RawSeqBiophys::from_polypeptide(
+        pvault_core::types::PolypeptideSlice::full_length(&masked_residues),
+    );
+    let dummy_seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+
+    let dir = tempfile::tempdir()?;
+    // Out-of-order headers (mid 2 header precedes mid 1 header) exercise post-drain InMemory & DiskSpool.
+    let seq_tsv = dir.path().join("gpx1.seq.tsv");
+    let hdr_tsv = dir.path().join("gpx1.hdr.tsv");
+    let aln_tsv = dir.path().join("gpx1.aln.tsv");
+    std::fs::write(
+        &seq_tsv,
+        format!("1\t{GPX1_HUMAN_MASKED_SEQ}\n2\t{dummy_seq}\n"),
+    )?;
+    std::fs::write(
+        &hdr_tsv,
+        "2\tDUMMY_SEQ Dummy\n1\tGPX1_HUMAN Glutathione peroxidase 1\n",
+    )?;
+    std::fs::write(&aln_tsv, "1\t1\t0\t202\t203M\n2\t2\t0\t59\t60M\n")?;
+    let tsv_quartet = ColabFoldTsvQuartet {
+        seq: seq_tsv,
+        header: hdr_tsv,
+        aln: aln_tsv,
+    };
+
+    for (label, limits) in [
+        (
+            "in_memory",
+            QuartetCorpusLimits {
+                max_in_memory_arena_bytes: 64 * 1024 * 1024,
+                max_dense_mem_id: 1_024,
+            },
+        ),
+        (
+            "disk_spool",
+            QuartetCorpusLimits {
+                max_in_memory_arena_bytes: 0,
+                max_dense_mem_id: 0,
+            },
+        ),
+    ] {
+        let out_path = dir.path().join(format!("gpx1_{label}.pvault"));
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_colabfold_tsv_quartet_into_writer_with_limits(
+            &tsv_quartet,
+            dir.path(),
+            limits,
+            &mut writer,
+        )?;
+        writer.finish(&out_path)?;
+        assert_gpx1_vault_restored(label, &out_path, masked_biophys)?;
+    }
+
+    // DirectFfindexMmap mode (ffindex .ffdata + .ffindex companion files auto-discovered)
+    let ff_seq = dir.path().join("gpx1_ff.seq");
+    let ff_hdr = dir.path().join("gpx1_ff.hdr");
+    let ff_aln = dir.path().join("gpx1_ff.aln");
+    let seq_rec = format!("{GPX1_HUMAN_MASKED_SEQ}\n\0");
+    let hdr_rec = "sp|P07203|GPX1_HUMAN Glutathione peroxidase 1\n\0";
+    let aln_rec = "1\t0\t202\t203M\n\0";
+    std::fs::write(&ff_seq, &seq_rec)?;
+    std::fs::write(
+        dir.path().join("gpx1_ff.seq.index"),
+        format!("1\t0\t{}\n", seq_rec.len()),
+    )?;
+    std::fs::write(&ff_hdr, hdr_rec)?;
+    std::fs::write(
+        dir.path().join("gpx1_ff.hdr.index"),
+        format!("1\t0\t{}\n", hdr_rec.len()),
+    )?;
+    std::fs::write(&ff_aln, aln_rec)?;
+    std::fs::write(
+        dir.path().join("gpx1_ff.aln.index"),
+        format!("1\t0\t{}\n", aln_rec.len()),
+    )?;
+    let ff_quartet = ColabFoldTsvQuartet {
+        seq: ff_seq,
+        header: ff_hdr,
+        aln: ff_aln,
+    };
+    let ff_out = dir.path().join("gpx1_ffindex.pvault");
+    let mut ff_writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_colabfold_tsv_quartet_into_writer_with_limits(
+        &ff_quartet,
+        dir.path(),
+        QuartetCorpusLimits {
+            max_in_memory_arena_bytes: 64 * 1024 * 1024,
+            max_dense_mem_id: 1_024,
+        },
+        &mut ff_writer,
+    )?;
+    ff_writer.finish(&ff_out)?;
+    assert_gpx1_vault_restored("direct_ffindex", &ff_out, masked_biophys)
+}
+
+#[test]
+fn test_p06_gpx1_human_selenocysteine_restoration_in_a3m_centroid_and_member() -> anyhow::Result<()>
+{
+    use pvault_core::types::{SeqId, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let _lock = GLOBAL_UNIPROT_REF_INGEST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = install_gpx1_uniprot_ref()?;
+
+    let dir = tempfile::tempdir()?;
+    let gpx1_with_c49 = GPX1_HUMAN_MASKED_SEQ.replacen('X', "C", 1);
+    let mut gpx1_a3m_member = String::new();
+    gpx1_a3m_member.push_str(&GPX1_HUMAN_MASKED_SEQ[..48]);
+    gpx1_a3m_member.push_str("-x");
+    gpx1_a3m_member.push_str(&GPX1_HUMAN_MASKED_SEQ[49..]);
+
+    let a3m_str =
+        format!(">sp|P07203|GPX1_HUMAN\n{GPX1_HUMAN_MASKED_SEQ}\n>U49C_REF\n{gpx1_with_c49}\n");
+    let a3m_cluster =
+        crate::a3m_ingest::build_cluster_from_a3m_bytes(a3m_str.as_bytes(), "GPX1_A3M")?
+            .expect("a3m cluster");
+    assert_eq!(a3m_cluster.centroid[48], Residue::U);
+
+    let a3m_member_str =
+        format!(">REF_C49\n{gpx1_with_c49}\n>sp|P07203|GPX1_HUMAN\n{gpx1_a3m_member}\n");
+    let a3m_out = dir.path().join("gpx1_a3m_member.pvault");
+    let mut a3m_writer = VaultWriter::new(TopologyMode::Monolithic);
+    let a3m_mem_cluster =
+        crate::a3m_ingest::build_cluster_from_a3m_bytes(a3m_member_str.as_bytes(), "GPX1_MEM")?
+            .expect("a3m member cluster");
+    a3m_writer.add_cluster(a3m_mem_cluster)?;
+    a3m_writer.finish(&a3m_out)?;
+    let a3m_reader = VaultReader::open(LocalMmapStorage::open(&a3m_out)?)?;
+    let mem_seq = a3m_reader.decode_sequence(SeqId::new(1).unwrap())?;
+    assert_eq!(mem_seq.len(), 203);
+    assert_eq!(
+        mem_seq[48],
+        Residue::U,
+        "A3M lowercase insertion 'x' at GPX1 pos 49 must restore to Residue::U"
+    );
+    Ok(())
+}

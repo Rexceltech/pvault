@@ -883,3 +883,94 @@ fn gapped_pdb_and_mmcif_exports_match_across_scopes_and_threading() {
         }
     }
 }
+
+#[test]
+fn export_filters_default_unmodeled_chi_sentinel_to_dunbrack_modal_rotamers() {
+    let seq = [Residue::K, Residue::R, Residue::E, Residue::Q];
+    let angles = [(-1.05, -0.78, std::f32::consts::PI); 4];
+    let atoms = synthesize_ideal_backbone(&seq, &angles);
+    // `from_cartesian(..., None)` fills `chi_slab` with `DEFAULT_UNMODELED_CHI_Q` (+60 deg)
+    let sentinel_frame =
+        AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None).expect("sentinel frame");
+    let recon_atoms = sentinel_frame.reconstruct_full(&seq).expect("reconstruct");
+
+    let exported_with_sentinel = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Pdb,
+        atom_scope: ExportAtomScope::AllAtom,
+        b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+        sequence_mode: ExportSequenceMode::Native,
+        start_1based: 1,
+        end_1based: seq.len(),
+        include_provenance: false,
+        accession: "SENTINEL_TEST",
+        title: "Sentinel fallback test",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 1,
+        native_residues: &seq,
+        backbone_atoms: &recon_atoms,
+        chi_frame: Some(&sentinel_frame),
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: None,
+        global_lddt: None,
+        target_aligned_ascii: None,
+        target_label: None,
+        provenance: None,
+    });
+    let exported_modal = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Pdb,
+        atom_scope: ExportAtomScope::AllAtom,
+        b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+        sequence_mode: ExportSequenceMode::Native,
+        start_1based: 1,
+        end_1based: seq.len(),
+        include_provenance: false,
+        accession: "SENTINEL_TEST",
+        title: "Sentinel fallback test",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 1,
+        native_residues: &seq,
+        backbone_atoms: &recon_atoms,
+        chi_frame: None,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: None,
+        global_lddt: None,
+        target_aligned_ascii: None,
+        target_label: None,
+        provenance: None,
+    });
+    assert_eq!(
+        exported_with_sentinel.content, exported_modal.content,
+        "format_structure_export must fall back to Dunbrack modal rotamers for DEFAULT_UNMODELED_CHI_Q"
+    );
+
+    // Also verify `format_pdb_with_provenance` produces identical coordinates to modal fallback
+    let prov_pdb = format_pdb_with_provenance(&PdbExportSpec {
+        accession: "SENTINEL_TEST",
+        description: "Sentinel provenance test",
+        residues: &seq,
+        frame: &sentinel_frame,
+        span_start_1based: 1,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        provenance: None,
+    })
+    .expect("format_pdb_with_provenance");
+    let prov_atoms: Vec<&str> = prov_pdb
+        .lines()
+        .filter(|l| l.starts_with("ATOM  "))
+        .map(|l| &l[12..54])
+        .collect();
+    let modal_atoms: Vec<&str> = exported_modal
+        .content
+        .lines()
+        .filter(|l| l.starts_with("ATOM  "))
+        .map(|l| &l[12..54])
+        .collect();
+    assert_eq!(
+        prov_atoms, modal_atoms,
+        "format_pdb_with_provenance must match Dunbrack modal fallback for DEFAULT_UNMODELED_CHI_Q"
+    );
+}

@@ -53,16 +53,18 @@ fn test_biophysics_basic_peptides() {
 #[test]
 fn test_inferred_len_bounds_for_mw() {
     let (min_l, max_l) = inferred_len_bounds_for_mw(10_000.0, 20_000.0);
-    // 10 kDa / 186.21 Da ~ 53.6 -> min_l <= 53
-    // 20 kDa / 57.05 Da ~ 350.2 -> max_l >= 351
-    assert!((50..=54).contains(&min_l), "min_l = {min_l}");
+    // 10 kDa / 237.5 Da (Pyrrolysine upper bound) ~ 42.1 -> min_l <= 42
+    // 20 kDa / 57.05 Da (Glycine lower bound) ~ 350.2 -> max_l >= 351
+    assert!((39..=42).contains(&min_l), "min_l = {min_l}");
     assert!((350..=355).contains(&max_l), "max_l = {max_l}");
 
-    // Pure Glycine chain of length 100 and pure Tryptophan chain of length 100
+    // Pure Glycine, Tryptophan, and Pyrrolysine chains of length 100
     let gly_100 = AaComposition::from_residues(&parse_seq(&"G".repeat(100)));
     let trp_100 = AaComposition::from_residues(&parse_seq(&"W".repeat(100)));
+    let pyl_100 = AaComposition::from_residues(&parse_seq(&"O".repeat(100)));
     let mw_gly = gly_100.molecular_weight_da();
     let mw_trp = trp_100.molecular_weight_da();
+    let mw_pyl = pyl_100.molecular_weight_da();
     let (g_min, g_max) = inferred_len_bounds_for_mw(mw_gly, mw_gly);
     assert!(
         g_min <= 100 && 100 <= g_max,
@@ -72,6 +74,11 @@ fn test_inferred_len_bounds_for_mw() {
     assert!(
         w_min <= 100 && 100 <= w_max,
         "trp bounds: ({w_min}, {w_max})"
+    );
+    let (o_min, o_max) = inferred_len_bounds_for_mw(mw_pyl, mw_pyl);
+    assert!(
+        o_min <= 100 && 100 <= o_max,
+        "pyl bounds: ({o_min}, {o_max}) for mw_pyl={mw_pyl}"
     );
 
     // Impossible negative or inverted bounds
@@ -344,26 +351,65 @@ fn test_compiled_biophys_zone_and_member_consistency() {
 #[test]
 fn test_canonical_and_non_canonical_sliding_window_parity() {
     let canonical = parse_seq("MKTIIALSYIFCLVFADYKDDDDKACDEFGHIKLMNPQRSTVWY");
-    let with_x_early = parse_seq("MKTIIXALSYIFCLVFADYKDDDDKACDEFGHIKLMNPQRSTVWY");
+    // Replacing hydrophobic I (+4.5) inside the peak with X (0.0) strictly dilutes max_hydro_19
+    let with_x_in_peak = parse_seq("MKTIIALSYXFCLVFADYKDDDDKACDEFGHIKLMNPQRSTVWY");
     let with_x_late = parse_seq("MKTIIALSYIFCLVFADYKDDDDKXACDEFGHIKLMNPQRSTVWY");
+
+    let profile_max = |seq: &[Residue]| -> f32 {
+        compute_hydropathy_window_19_profile(seq)
+            .into_iter()
+            .fold(f32::NEG_INFINITY, f32::max)
+    };
     assert!(
-        (max_hydropathy_window_19(&canonical) - max_hydropathy_window_19(&with_x_early)).abs()
-            < 1e-6
+        (max_hydropathy_window_19(&canonical) - profile_max(&canonical)).abs() < 1e-6,
+        "canonical max_hydro_19 must match hydropathy profile peak"
+    );
+    assert!(
+        (max_hydropathy_window_19(&with_x_in_peak) - profile_max(&with_x_in_peak)).abs() < 1e-6,
+        "with_x_in_peak must score X as 0.0 in place matching hydropathy_window_19_at"
+    );
+    assert!(
+        max_hydropathy_window_19(&with_x_in_peak) < max_hydropathy_window_19(&canonical),
+        "replacing hydrophobic I (+4.5) with X (0.0) in the peak must dilute rather than splice around it"
     );
     assert!(
         (max_hydropathy_window_19(&canonical) - max_hydropathy_window_19(&with_x_late)).abs()
             < 1e-6
     );
+
+    // Disjoint hydrophobic runs separated by 15 unknown X residues must NOT splice into +4.50
+    let disjoint_i_x_i = parse_seq("IIIIIIIIIXXXXXXXXXXXXXXXIIIIIIIIII");
+    let h_disjoint = max_hydropathy_window_19(&disjoint_i_x_i);
+    let expected_disjoint = (10.0 * 4.5_f32) / 19.0;
+    assert!(
+        (h_disjoint - expected_disjoint).abs() < 1e-5,
+        "I_9 X_15 I_10 must score {expected_disjoint:.6}, not +4.50 (got {h_disjoint})"
+    );
+    assert!(
+        (h_disjoint - profile_max(&disjoint_i_x_i)).abs() < 1e-6,
+        "disjoint I_9 X_15 I_10 must match compute_hydropathy_window_19_profile peak"
+    );
+
     let b_canon =
         RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(&canonical));
-    let b_early =
-        RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(&with_x_early));
+    let b_peak = RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(
+        &with_x_in_peak,
+    ));
     let b_late =
         RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(&with_x_late));
-    assert_eq!(b_canon.max_hydro_19_q, b_early.max_hydro_19_q);
+    assert!(b_peak.max_hydro_19_q < b_canon.max_hydro_19_q);
     assert_eq!(b_canon.max_hydro_19_q, b_late.max_hydro_19_q);
-    assert_eq!(b_canon.pi_q, b_early.pi_q);
-    assert_eq!(b_canon.gravy_q, b_early.gravy_q);
+    assert_eq!(b_canon.pi_q, b_late.pi_q);
+    assert_eq!(b_canon.gravy_q, b_late.gravy_q);
+
+    // Fused RawSeqBiophys path must also agree with standalone max_hydropathy_window_19 on I_9 X_15 I_10
+    let b_disjoint = RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(
+        &disjoint_i_x_i,
+    ));
+    assert_eq!(
+        b_disjoint.max_hydro_19_q,
+        crate::biophysics::quantize_hydropathy_i8(h_disjoint)
+    );
 }
 
 #[test]
@@ -1866,8 +1912,8 @@ fn test_pvovf1_single_pass_capture_all_nine_sentinels() {
         MW_OVERFLOW_THRESHOLD_DA, SignalPeptideOverride, mw_seq_len_may_overflow,
     };
 
-    assert!(!mw_seq_len_may_overflow(3_490));
-    assert!(mw_seq_len_may_overflow(3_491));
+    assert!(!mw_seq_len_may_overflow(2_761));
+    assert!(mw_seq_len_may_overflow(2_762));
 
     // 1. Cys, Pro, Trp/Tyr + A280, LongestIdr
     let cys_seq = parse_seq(&"C".repeat(300));
@@ -2664,5 +2710,154 @@ fn test_biophysics_summary_dto_from_polypeptide_with_stored_topology() {
     assert_eq!(
         stored_dto.signal_peptide_provenance,
         Some(SignalPeptideProvenance::Curated)
+    );
+}
+
+#[test]
+fn test_pyrrolysine_mw_packed_bounds_and_pvovf1() {
+    let pyl_100 = vec![Residue::O; 100];
+    let comp = AaComposition::from_residues(&pyl_100);
+    assert_eq!(comp.pyl_count(), 100);
+    assert_eq!(comp.total_len(), 100);
+    let expected_mw = TERMINAL_WATER_MASS_DA + 100.0 * PYRROLYSINE_RESIDUE_MASS_DA;
+    assert!(
+        (comp.molecular_weight_da() - expected_mw).abs() < 0.05,
+        "O_100 mw_da={} != expected {expected_mw}",
+        comp.molecular_weight_da()
+    );
+    let packed = crate::packed::pack_residues_5bit(&pyl_100);
+    let from_packed = AaComposition::from_packed_5bit(&packed, 100).expect("packed");
+    assert_eq!(from_packed, comp);
+    let (lo_t, hi_t) = comp.residue_mass_tenths_bounds();
+    assert_eq!(lo_t, 100 * 2_372);
+    assert_eq!(hi_t, 100 * 2_373);
+
+    // O_3000 has exact MW ~ 711,912 Da > 655,350 Da despite len=3000 < old 3491 threshold
+    let pyl_3000 = vec![Residue::O; 3_000];
+    let (_raw, ovf) =
+        RawSeqBiophys::from_polypeptide_with_overflow(PolypeptideSlice::full_length(&pyl_3000));
+    let exact_ovf_mw = ovf
+        .expect("O_3000 must emit PVOVF1::MwDa")
+        .mw_da()
+        .expect("mw_da");
+    let expected_3000 = TERMINAL_WATER_MASS_DA + 3_000.0 * PYRROLYSINE_RESIDUE_MASS_DA;
+    assert!(
+        (f64::from(exact_ovf_mw) - f64::from(expected_3000)).abs() <= 1.0,
+        "O_3000 PVOVF1 mw_da={exact_ovf_mw} != {expected_3000}"
+    );
+}
+
+#[test]
+fn test_instability_index_without_replacement_exact_homopolymer_parity() {
+    for &res in &Residue::ALL[..20] {
+        for len in [2_usize, 5, 20, 100] {
+            let seq = vec![res; len];
+            let exact = instability_index_residues(&seq);
+            let mean_field = AaComposition::from_residues(&seq).instability_index();
+            assert!(
+                (exact - mean_field).abs() < 1e-3,
+                "homopolymer {res:?}x{len}: exact={exact} vs without-replacement mean_field={mean_field}"
+            );
+        }
+    }
+    // Single residue has 0 dipeptides -> 0.0
+    assert_eq!(
+        AaComposition::from_residues(&[Residue::A]).instability_index(),
+        0.0
+    );
+}
+
+#[test]
+fn test_coiled_coil_21_to_28_transition_after_proline_preserves_prefix_and_harbury() {
+    // Proline breaker at 1-based pos 5 (`GGGGP`), followed by a 6-aa prefix (`KELEEK`, pos 6..=11)
+    // and 4 canonical heptads (`LKELEEK` * 4, pos 12..=39). At pos 32, the 21-aa window `12..=32`
+    // triggers FIRST (only 27 residues since Proline), then at pos 33 the first Proline-free
+    // 28-aa window `6..=33` opens with `window.start_pos (6) < last.span.start_1based() (12)`.
+    // `CoiledCoilSpanTracker::emit_active` must extend the span start back to pos 6 (not drop
+    // those 6 N-terminal heptad residues) and accumulate Harbury core counts across the prefix.
+    let seq = parse_seq(&format!("GGGGPKELEEK{}GGGGGG", "LKELEEK".repeat(4)));
+    let crop = compute_soluble_core_crop(full(&seq));
+    let cc_spans: Vec<_> = crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
+        .collect();
+    assert_eq!(cc_spans.len(), 1, "expected 1 merged coiled-coil rod");
+    let cc = cc_spans[0];
+    assert_eq!(
+        cc.span.start_1based(),
+        6,
+        "21->28 aa merge after Proline must preserve N-terminal heptad prefix back to pos 6 (got {}..={})",
+        cc.span.start_1based(),
+        cc.span.end_1based()
+    );
+    assert!(
+        cc.span.end_1based() >= 39,
+        "merged coiled-coil span must extend across the full heptad run (got end={})",
+        cc.span.end_1based()
+    );
+    assert!(
+        cc.oligomer_state.is_some(),
+        "merged coiled-coil span must retain Harbury oligomerization classification"
+    );
+}
+
+#[test]
+fn test_seg20_unknown_x_and_min_bits_peak_and_top_idp_unit_separation() {
+    // 1. Pure X_20 and X_30 must NEVER trigger SEG-20 low-complexity IDR and must score 0.0 continuous deficit
+    let x_only = parse_seq(&"X".repeat(30));
+    assert_eq!(longest_idr_seg20(full(&x_only)), 0);
+    let x_prof = eval_idr_component_profile(full(&x_only));
+    assert!(
+        x_prof.seg20_score.iter().all(|&s| s == 0.0),
+        "pure X_30 must have zero SEG-20 continuous deficit scores"
+    );
+    assert!(x_prof.seg20_spans.is_empty());
+
+    // 2. Q_10 X_10 (10 canonical Qs >= SEG20_MIN_CANONICAL_RESIDUES, H_canon = 0.0 bits) MUST trigger SEG-20
+    let q10_x10 = parse_seq("QQQQQQQQQQXXXXXXXXXX");
+    assert_eq!(
+        longest_idr_seg20(full(&q10_x10)),
+        20,
+        "Q_10 X_10 (10 canonical Qs, H=0.0 bits) must be detected as low-complexity IDR"
+    );
+    let q_prof = eval_idr_component_profile(full(&q10_x10));
+    let expected_deficit = 10.0_f32.log2();
+    assert!(
+        (q_prof.seg20_score[0] - expected_deficit).abs() < 0.02,
+        "Q_10 X_10 continuous SEG-20 deficit must equal log2(10)={expected_deficit:.4} (got {})",
+        q_prof.seg20_score[0]
+    );
+
+    // 3. Hydrophobic L_10 X_10 (10 canonical Ls, KD = +3.8) must remain rejected by proportional KD guard
+    //    in both SEG-20 topology spans and continuous SEG-20 disorder scores
+    let l10_x10 = parse_seq("LLLLLLLLLLXXXXXXXXXX");
+    let l_prof = eval_idr_component_profile(full(&l10_x10));
+    assert!(
+        l_prof.seg20_spans.is_empty(),
+        "hydrophobic L_10 X_10 must be rejected by the proportional KD hydrophobic guard in SEG-20 spans"
+    );
+    assert!(
+        l_prof.seg20_score.iter().all(|&s| s == 0.0),
+        "hydrophobic L_10 X_10 must have 0.0 continuous SEG-20 disorder score"
+    );
+
+    // 4. Pure SEG-20 poly-Q span flanked by globular sequence must report minimum Shannon bits (0.0),
+    //    NOT maximum bits (~2.19)
+    let globular = "MKVIFLKDWCEYGHNPQRST";
+    let poly_q_with_flanks = parse_seq(&format!("{globular}{}{globular}", "Q".repeat(28)));
+    let crop = compute_soluble_core_crop(full(&poly_q_with_flanks));
+    let idr_spans: Vec<_> = crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+        .collect();
+    assert!(!idr_spans.is_empty(), "expected IDR span for poly-Q tract");
+    let seg_prof = eval_idr_component_profile(full(&poly_q_with_flanks));
+    assert!(!seg_prof.seg20_spans.is_empty());
+    assert!(
+        seg_prof.seg20_spans[0].peak_score < 0.05,
+        "SEG-20 poly-Q span peak_score must reflect minimum Shannon entropy (~0.0 bits), got {}",
+        seg_prof.seg20_spans[0].peak_score
     );
 }

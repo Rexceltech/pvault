@@ -82,11 +82,6 @@ fn schema_search_homologs() -> Value {
                     "enum": ["local_sliding_window", "none"],
                     "description": "Bias."
                 },
-                "scoring_mode": {
-                    "type": "string",
-                    "enum": ["blosum62", "entropy_weighted"],
-                    "description": "Matrix."
-                },
                 "two_pass": { "type": "boolean", "description": "Two-pass." },
                 "limit": { "type": "integer", "description": "Max (1..=32)." },
                 "sort": { "type": "string", "description": "1D: score|pct_id|cov|members_desc; 3Di: structural_score|tm_score|lddt|bit_score_desc|evalue_asc." },
@@ -117,7 +112,7 @@ fn schema_inspect_cluster() -> Value {
                 },
                 "asr_model": {
                     "type": "string",
-                    "enum": ["blosum62", "jukes-cantor"],
+                    "enum": ["lg", "wag", "jukes-cantor"],
                     "description": "ASR."
                 },
                 "sdp_rules": { "type": "string", "description": "SDP e.g. '42=C,88=H'." },

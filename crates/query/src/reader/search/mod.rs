@@ -13,7 +13,7 @@ pub use crate::reader::lookup::{
 };
 
 use crate::prosite::PrositePattern;
-use pvault_core::packed::{packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into};
+use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
     ScoringMode, compute_local_composition_bias, homolog_centroid_len_bounds,
@@ -446,23 +446,13 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     }
 
     #[inline]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "c_idx fits in u32 ClusterId"
-    )]
     pub(super) fn unpack_centroid_entropy(
         &self,
-        c_idx: usize,
-        len: usize,
+        _c_idx: usize,
+        _len: usize,
     ) -> Option<Vec<EntropyBin>> {
-        if !matches!(self.params.scoring_mode, ScoringMode::EntropyWeightedCore) {
-            return None;
-        }
-        let cid = ClusterId::new(c_idx as u32)?;
-        self.reader
-            .index_view()
-            .centroid_entropy_slice(cid)
-            .map(|es| unpack_entropy_2bit(es, len))
+        let ScoringMode::StandardBlosum62 = self.params.scoring_mode;
+        None
     }
 
     #[inline]

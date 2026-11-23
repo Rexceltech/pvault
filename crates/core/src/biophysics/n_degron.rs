@@ -2,10 +2,13 @@
 //!
 //! Models co-translational N-terminal `Met1` excision by Methionine Aminopeptidase (`MAP`,
 //! Hirel et al., *PNAS* 1989) alongside bacterial (*E. coli* `ClpS`/`ClpAP`/`Aat`, Tobias et al.,
-//! *Science* 1991) and eukaryotic (`UBR1/2` `Arg/N-degron`, `NatA/B/C` `Ac/N-degron`, `GID4`
-//! `Pro/N-degron`, and `CRL2^{ZYG11B/ZER1}` `Gly/N-degron`, Varshavsky *PNAS* 2019 & *Annu. Rev.
-//! Biochem.* 2024) proteolytic stability tiers across both direct `Met1`-initiated expression and
-//! post-tag protease cleavage (`SUMO` flush cleavage vs. `TEV`/`HRV-3C` `Gly-Ser` scar rescue).
+//! *Science* 1991) and eukaryotic (`UBR1/2` `Arg/N-degron`, `ADO` $\text{O}_2$/NO Cys oxidation +
+//! `ATE1` arginylation, `NTAN1`/`NTAQ1` N-terminal amidases, `NatA/B/C` `Ac/N-degron`, `GID4`
+//! `Pro/N-degron` at `P1' = Pro` and `P2' = Pro`, and `CRL2^{ZYG11B/ZER1}` `Gly/N-degron`,
+//! Chen et al. *Science* 2017; Masson et al. *Science* 2019; Varshavsky *PNAS* 2019 & 2024)
+//! proteolytic stability tiers across both direct `Met1`-initiated expression and post-tag protease
+//! cleavage (`SUMO` flush cleavage vs. `TEV` `ENLYFQ↓G/S` scar rescue; noting that `HRV-3C`
+//! `LEVLFQ↓GP` leaves a `Gly-Pro` scar which is itself a eukaryotic `GID4 Pro/N-degron`).
 
 use crate::types::Residue;
 use serde::{Deserialize, Serialize};
@@ -39,8 +42,8 @@ pub enum NDegronStabilityTier {
     ContextDependentAcOrGastc,
     /// `GID4` `Pro/N-degron` (`P1' = Pro` or `P2' = Pro` gluconeogenic/CSR target).
     Gid4ProlineDegron,
-    /// Tertiary destabilizing residue (`Asn`, `Gln`, or oxidized `Cys`), deamidated by `NTAN1`/`NTAQ1`
-    /// into secondary `Asp`/`Glu` ($t_{1/2} \approx 10\text{--}30\text{ min}$).
+    /// Tertiary destabilizing residue (`Asn`, `Gln` via `NTAN1`/`NTAQ1` amidases; or N-terminal
+    /// `Cys` via `ADO` $\text{O}_2$/NO oxidation + `ATE1` arginylation, $t_{1/2} \approx 10\text{--}60\text{ min}$).
     DestabilizingTertiary,
     /// Secondary destabilizing residue (`Asp`, `Glu` in eukaryotes; `Arg`, `Lys` in *E. coli* via `Aat`
     /// Leu/Phe-transferase; arginylated by `ATE1` in eukaryotes, $t_{1/2} \approx 3\text{--}15\text{ min}$).
@@ -93,13 +96,16 @@ pub enum NDegronPathway {
     EukUbrType1Basic,
     /// Eukaryotic `UBR1`/`UBR2` Type-2 bulky hydrophobic pocket (`L, F, W, Y, I` or unacetylated `Met-Φ`).
     EukUbrType2Hydrophobic,
-    /// Eukaryotic `ATE1` arginyl-tRNA-protein transferase on `D, E` (and oxidized `C`).
+    /// Eukaryotic `ATE1` arginyl-tRNA-protein transferase on `D, E`.
     EukAte1Secondary,
-    /// Eukaryotic `NTAN1`/`NTAQ1` N-terminal amidases converting `N, Q` to `D, E`.
+    /// Eukaryotic `NTAN1`/`NTAQ1` N-terminal amidases converting `N, Q` to `D, E` prior to `ATE1`.
     EukNtAmidaseTertiary,
+    /// Eukaryotic `ADO` ($\text{O}_2$/NO cysteamine dioxygenase) oxidizing N-terminal `C` to
+    /// Cys-sulfinic acid prior to `ATE1` arginylation (Masson et al., *Science* 2019).
+    EukAdoCysOxidationTertiary,
     /// Eukaryotic `NatA`/`NatB`/`NatC` `Ac/N-degron` (`Doa10`/`MARCH6` E3 ligase when N-terminus is unstructured).
     EukAcNDegron,
-    /// Eukaryotic `CTL-H`/`GID4` `Pro/N-degron` E3 ligase recognizing N-terminal `Pro`.
+    /// Eukaryotic `CTL-H`/`GID4` `Pro/N-degron` E3 ligase recognizing `P1' = Pro` or `P2' = Pro`.
     EukGid4Proline,
     /// Eukaryotic `CRL2^{ZYG11B/ZER1}` `Gly/N-degron` recognizing exposed unacetylated N-terminal `Gly`.
     EukCrl2Glycine,
@@ -145,8 +151,11 @@ pub struct NDegronAuditDto {
     pub ecoli_post_sumo_flush: HostNDegronOutcomeDto,
     /// Predicted eukaryotic stability after flush tag cleavage (`SUMO` + `Ulp1`/`SENP`).
     pub eukaryotic_post_sumo_flush: HostNDegronOutcomeDto,
-    /// `true` if switching from flush cleavage (`SUMO`) or direct expression to a `TEV`/`HRV-3C`
-    /// protease site (`P1' = Gly` or `Ser` scar) rescues a destabilizing N-terminus.
+    /// `true` if switching from flush cleavage (`SUMO`) or direct expression to a `TEV` protease
+    /// site (`ENLYFQ↓G/S`, or a 2-aa `Gly-Ser` spacer when `P1' = Pro`) rescues a destabilizing
+    /// N-terminus. Note: `HRV-3C` (`LEVLFQ↓GP`) leaves a `Gly-Pro` (`P2' = Pro`) scar which is
+    /// itself a eukaryotic `GID4 Pro/N-degron` and must NOT be used for eukaryotic rescue.
+    /// (Field name retained for cross-surface JSON/TS contract compatibility.)
     pub tev_3c_gly_ser_scar_rescues: bool,
     /// Actionable wet-lab construct design recommendation.
     pub recommendation: String,
@@ -219,11 +228,16 @@ pub const fn classify_ecoli_exposed_n_terminus(exposed: Residue) -> HostNDegronO
     }
 }
 
-/// Evaluates eukaryotic (`UBR1/2`, `ATE1`, `NTAN1/NTAQ1`, `GID4`, `CRL2`, `NatA/C`) stability when
-/// `exposed` is the neo-N-terminal residue (e.g., after `MAP` cleavage or flush `SUMO` cleavage).
+/// Evaluates eukaryotic (`UBR1/2`, `ATE1`, `NTAN1/NTAQ1`, `ADO`, `GID4`, `CRL2`, `NatA/C`)
+/// stability when `exposed` is the mature position-1 (`P1'`) neo-N-terminal residue and
+/// `mature_p2` is the optional mature position-2 (`P2'`) residue (Chen et al., *Science* 2017;
+/// Masson et al., *Science* 2019; Varshavsky, *PNAS* 2024).
 #[inline]
 #[must_use]
-pub const fn classify_eukaryotic_exposed_n_terminus(exposed: Residue) -> HostNDegronOutcomeDto {
+pub const fn classify_eukaryotic_exposed_n_terminus_with_p2(
+    exposed: Residue,
+    mature_p2: Option<Residue>,
+) -> HostNDegronOutcomeDto {
     let ch = exposed.to_char();
     match exposed {
         Residue::R | Residue::K | Residue::H => HostNDegronOutcomeDto {
@@ -244,17 +258,29 @@ pub const fn classify_eukaryotic_exposed_n_terminus(exposed: Residue) -> HostNDe
             pathway: NDegronPathway::EukAte1Secondary,
             estimated_half_life: "3-45 min",
         },
-        Residue::N | Residue::Q | Residue::C => HostNDegronOutcomeDto {
+        Residue::N | Residue::Q => HostNDegronOutcomeDto {
             exposed_n_terminus: ch,
             tier: NDegronStabilityTier::DestabilizingTertiary,
             pathway: NDegronPathway::EukNtAmidaseTertiary,
             estimated_half_life: "10-60 min",
         },
+        Residue::C => HostNDegronOutcomeDto {
+            exposed_n_terminus: ch,
+            tier: NDegronStabilityTier::DestabilizingTertiary,
+            pathway: NDegronPathway::EukAdoCysOxidationTertiary,
+            estimated_half_life: "10-60 min (ADO/ATE1)",
+        },
         Residue::P => HostNDegronOutcomeDto {
             exposed_n_terminus: ch,
             tier: NDegronStabilityTier::Gid4ProlineDegron,
             pathway: NDegronPathway::EukGid4Proline,
-            estimated_half_life: "15-120 min (GID4)",
+            estimated_half_life: "15-120 min (GID4 P1'=Pro)",
+        },
+        _ if matches!(mature_p2, Some(Residue::P)) => HostNDegronOutcomeDto {
+            exposed_n_terminus: ch,
+            tier: NDegronStabilityTier::Gid4ProlineDegron,
+            pathway: NDegronPathway::EukGid4Proline,
+            estimated_half_life: "15-120 min (GID4 P2'=Pro)",
         },
         Residue::G => HostNDegronOutcomeDto {
             exposed_n_terminus: ch,
@@ -275,6 +301,14 @@ pub const fn classify_eukaryotic_exposed_n_terminus(exposed: Residue) -> HostNDe
             estimated_half_life: "> 20 h",
         },
     }
+}
+
+/// Evaluates eukaryotic (`UBR1/2`, `ATE1`, `NTAN1/NTAQ1`, `ADO`, `GID4`, `CRL2`, `NatA/C`)
+/// stability from a single exposed position-1 residue without `P2'` context.
+#[inline]
+#[must_use]
+pub const fn classify_eukaryotic_exposed_n_terminus(exposed: Residue) -> HostNDegronOutcomeDto {
+    classify_eukaryotic_exposed_n_terminus_with_p2(exposed, None)
 }
 
 fn evaluate_single_residue_n_degron(r0: Residue) -> NDegronAuditDto {
@@ -340,11 +374,12 @@ pub fn evaluate_n_degron_audit(residues: &[Residue]) -> NDegronAuditDto {
     let second_ch = r1.to_char();
 
     if r0 == Residue::M {
+        let mature_p2 = residues.get(2).copied();
         let (map_prob, map_outcome) = map_excision_for_penultimate(r1);
         let (ecoli_direct, euk_direct) = match map_outcome {
             MapExcisionOutcome::Cleaved | MapExcisionOutcome::Partial => (
                 classify_ecoli_exposed_n_terminus(r1),
-                classify_eukaryotic_exposed_n_terminus(r1),
+                classify_eukaryotic_exposed_n_terminus_with_p2(r1, mature_p2),
             ),
             MapExcisionOutcome::Retained | MapExcisionOutcome::NotMetInitiated => {
                 // When Met1 is retained in E. coli, N-terminal Met shields P1' from ClpS.
@@ -380,7 +415,7 @@ pub fn evaluate_n_degron_audit(residues: &[Residue]) -> NDegronAuditDto {
 
         // If expressed as a SUMO fusion where Met1 is omitted or cleaved flush at P1' (`r1`):
         let ecoli_sumo = classify_ecoli_exposed_n_terminus(r1);
-        let euk_sumo = classify_eukaryotic_exposed_n_terminus(r1);
+        let euk_sumo = classify_eukaryotic_exposed_n_terminus_with_p2(r1, mature_p2);
         let scar_rescues = ecoli_sumo.tier.is_destabilizing()
             || euk_sumo.tier.is_destabilizing()
             || euk_direct.tier.is_destabilizing();
@@ -400,9 +435,9 @@ pub fn evaluate_n_degron_audit(residues: &[Residue]) -> NDegronAuditDto {
         audit.recommendation = format_n_degron_recommendation(&audit, true);
         audit
     } else {
-        // Construct does not start with Met1 (e.g., cropped domain starting at residue `r0`).
+        // Construct does not start with Met1 (e.g., cropped domain or post-protease neo-N-terminus).
         let ecoli_flush = classify_ecoli_exposed_n_terminus(r0);
-        let euk_flush = classify_eukaryotic_exposed_n_terminus(r0);
+        let euk_flush = classify_eukaryotic_exposed_n_terminus_with_p2(r0, Some(r1));
         let scar_rescues = ecoli_flush.tier.is_destabilizing() || euk_flush.tier.is_destabilizing();
         let mut audit = NDegronAuditDto {
             first_residue: first_ch,
@@ -423,94 +458,116 @@ pub fn evaluate_n_degron_audit(residues: &[Residue]) -> NDegronAuditDto {
 
 fn format_n_degron_recommendation(audit: &NDegronAuditDto, met_initiated: bool) -> String {
     if !met_initiated {
-        let ch = audit.first_residue;
-        if audit.ecoli_post_sumo_flush.tier.is_destabilizing()
-            || audit.eukaryotic_post_sumo_flush.tier.is_destabilizing()
-        {
-            return format!(
-                "Mature N-terminus '{ch}' is a destabilizing N-degron (E. coli: {}, Euk: {}); avoid flush SUMO cleavage—use a TEV/3C protease site leaving a stabilizing Gly-Ser N-terminal scar or prepend Met-Gly/Ala.",
-                audit.ecoli_post_sumo_flush.estimated_half_life,
-                audit.eukaryotic_post_sumo_flush.estimated_half_life
-            );
-        }
-        return format!(
-            "Mature N-terminus '{ch}' is proteolytically stable after tag cleavage (E. coli: {}, Euk: {}); prepend Met1 for untagged translation.",
-            audit.ecoli_direct.estimated_half_life, audit.eukaryotic_direct.estimated_half_life
-        );
+        return format_non_met_n_degron_recommendation(audit);
     }
-
-    let p1_ch = audit.penultimate_residue;
-    let map_prob = audit.map_excision_probability_pct;
     match audit.map_outcome {
         MapExcisionOutcome::Cleaved | MapExcisionOutcome::Partial => {
-            let ecoli_destab = audit.ecoli_direct.tier.is_destabilizing();
-            let euk_destab = audit.eukaryotic_direct.tier.is_destabilizing();
-            if audit.eukaryotic_direct.tier == NDegronStabilityTier::Gid4ProlineDegron {
-                format!(
-                    "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing N-terminal Pro (stable in E. coli, GID4 Pro/N-degron target in eukaryotes)."
-                )
-            } else if ecoli_destab && euk_destab {
-                format!(
-                    "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing destabilizing '{p1_ch}' in both E. coli ({}) and eukaryotes ({}); use TEV/3C (Gly-Ser scar) or insert Ala/Gly at position 2.",
-                    audit.ecoli_direct.estimated_half_life,
-                    audit.eukaryotic_direct.estimated_half_life
-                )
-            } else if euk_destab {
-                format!(
-                    "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing N-terminal '{p1_ch}' (stable in E. coli: {}, destabilizing in eukaryotes: {}); consider TEV/3C (Gly-Ser scar) or position-2 Ala/Gly for eukaryotic expression.",
-                    audit.ecoli_direct.estimated_half_life,
-                    audit.eukaryotic_direct.estimated_half_life
-                )
-            } else if ecoli_destab {
-                format!(
-                    "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing N-terminal '{p1_ch}' (destabilizing in E. coli: {}, stable in eukaryotes: {}); consider TEV/3C (Gly-Ser scar) for bacterial expression.",
-                    audit.ecoli_direct.estimated_half_life,
-                    audit.eukaryotic_direct.estimated_half_life
-                )
-            } else {
-                format!(
-                    "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing stabilizing '{p1_ch}' in both E. coli ({}) and eukaryotes ({}).",
-                    audit.ecoli_direct.estimated_half_life,
-                    audit.eukaryotic_direct.estimated_half_life
-                )
-            }
+            format_map_cleaved_recommendation(audit)
         }
         MapExcisionOutcome::Retained | MapExcisionOutcome::NotMetInitiated => {
-            let euk_direct_destab = audit.eukaryotic_direct.tier.is_destabilizing();
-            let ecoli_flush_destab = audit.ecoli_post_sumo_flush.tier.is_destabilizing();
-            let euk_flush_destab = audit.eukaryotic_post_sumo_flush.tier.is_destabilizing();
-            if euk_direct_destab && ecoli_flush_destab {
-                format!(
-                    "MAP retains Met1 ({map_prob}% cleavage) before bulky/hydrophobic P1'='{p1_ch}': Met-'{p1_ch}' triggers eukaryotic UBR/NatC degradation ({}) and flush SUMO cleavage exposes destabilizing '{p1_ch}' (E. coli: {}, Euk: {}); use TEV/3C (Gly-Ser scar) or insert Ala/Ser at position 2.",
-                    audit.eukaryotic_direct.estimated_half_life,
-                    audit.ecoli_post_sumo_flush.estimated_half_life,
-                    audit.eukaryotic_post_sumo_flush.estimated_half_life
-                )
-            } else if euk_direct_destab {
-                format!(
-                    "MAP retains Met1 ({map_prob}% cleavage) before bulky/hydrophobic P1'='{p1_ch}': Met-'{p1_ch}' triggers eukaryotic UBR/NatC degradation ({}; stable in E. coli: {}); insert Ala/Ser at position 2 or use TEV/3C (Gly-Ser scar) for eukaryotic expression.",
-                    audit.eukaryotic_direct.estimated_half_life,
-                    audit.ecoli_direct.estimated_half_life
-                )
-            } else if ecoli_flush_destab {
-                format!(
-                    "MAP retains Met1 ({map_prob}% cleavage) before P1'='{p1_ch}' (direct expression stable — E. coli: {}, Euk: {}), but flush SUMO cleavage would expose destabilizing '{p1_ch}' (E. coli: {}, Euk: {}); prefer TEV/3C (Gly-Ser scar) if affinity-tagged.",
-                    audit.ecoli_direct.estimated_half_life,
-                    audit.eukaryotic_direct.estimated_half_life,
-                    audit.ecoli_post_sumo_flush.estimated_half_life,
-                    audit.eukaryotic_post_sumo_flush.estimated_half_life
-                )
-            } else if euk_flush_destab {
-                format!(
-                    "MAP retains Met1 ({map_prob}% cleavage) before P1'='{p1_ch}' (stable for direct expression), but flush SUMO cleavage would expose destabilizing '{p1_ch}' in eukaryotes ({}); prefer TEV/3C (Gly-Ser scar) if affinity-tagged.",
-                    audit.eukaryotic_post_sumo_flush.estimated_half_life
-                )
-            } else {
-                format!(
-                    "MAP retains Met1 ({map_prob}% cleavage) before P1'='{p1_ch}'; N-terminus is stable across hosts."
-                )
-            }
+            format_map_retained_recommendation(audit)
         }
+    }
+}
+
+fn format_non_met_n_degron_recommendation(audit: &NDegronAuditDto) -> String {
+    let ch = audit.first_residue;
+    if audit.eukaryotic_post_sumo_flush.tier == NDegronStabilityTier::Gid4ProlineDegron {
+        if ch == 'P' {
+            return "Mature N-terminus 'P' is a eukaryotic GID4 Pro/N-degron (stable in E. coli); avoid flush SUMO or single-residue scars (which leave P2'=Pro)—use a TEV site with a 2-aa Gly-Ser spacer (ENLYFQ|GS) or prepend Met-Ala-Ala (avoid HRV-3C, which leaves a Gly-Pro GID4 degron).".to_owned();
+        }
+        return format!(
+            "Mature N-terminus '{ch}-P' (P2'=Pro) is a eukaryotic GID4 Pro/N-degron (stable in E. coli); use a TEV protease site (ENLYFQ|G or ENLYFQ|S) to shift Pro to P3' or prepend Met-Ala (avoid HRV-3C, which leaves a Gly-Pro GID4 degron)."
+        );
+    }
+    if audit.ecoli_post_sumo_flush.tier.is_destabilizing()
+        || audit.eukaryotic_post_sumo_flush.tier.is_destabilizing()
+    {
+        return format!(
+            "Mature N-terminus '{ch}' is a destabilizing N-degron (E. coli: {}, Euk: {}); avoid flush SUMO cleavage—use a TEV protease site (ENLYFQ|G or ENLYFQ|S) leaving a stabilizing Gly/Ser scar or prepend Met-Gly/Ala (avoid HRV-3C in eukaryotes, as its Gly-Pro scar is a GID4 Pro/N-degron).",
+            audit.ecoli_post_sumo_flush.estimated_half_life,
+            audit.eukaryotic_post_sumo_flush.estimated_half_life
+        );
+    }
+    format!(
+        "Mature N-terminus '{ch}' is proteolytically stable after tag cleavage (E. coli: {}, Euk: {}); prepend Met1 for untagged translation.",
+        audit.ecoli_direct.estimated_half_life, audit.eukaryotic_direct.estimated_half_life
+    )
+}
+
+fn format_map_cleaved_recommendation(audit: &NDegronAuditDto) -> String {
+    let p1_ch = audit.penultimate_residue;
+    let map_prob = audit.map_excision_probability_pct;
+    let ecoli_destab = audit.ecoli_direct.tier.is_destabilizing();
+    let euk_destab = audit.eukaryotic_direct.tier.is_destabilizing();
+    if audit.eukaryotic_direct.tier == NDegronStabilityTier::Gid4ProlineDegron {
+        if p1_ch == 'P' {
+            format!(
+                "MAP excises Met1 ({map_prob}%) before P1'='P', exposing N-terminal Pro (stable in E. coli, GID4 Pro/N-degron target in eukaryotes); for eukaryotic rescue use a TEV site with a 2-aa Gly-Ser spacer (ENLYFQ|GS) or insert Ala-Ala (a 1-aa scar leaves P2'=Pro, and HRV-3C leaves Gly-Pro)."
+            )
+        } else {
+            format!(
+                "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}' with P2'=Pro, exposing Nt-'{p1_ch}'-Pro (stable in E. coli, GID4 Pro/N-degron target in eukaryotes); for eukaryotic rescue use TEV (ENLYFQ|G or ENLYFQ|S) to shift Pro to P3' or insert Ala at position 2 (avoid HRV-3C, which leaves Gly-Pro)."
+            )
+        }
+    } else if ecoli_destab && euk_destab {
+        format!(
+            "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing destabilizing '{p1_ch}' in both E. coli ({}) and eukaryotes ({}); use TEV (ENLYFQ|G/S scar) or insert Ala/Gly at position 2 (avoid HRV-3C in eukaryotes, as its Gly-Pro scar is a GID4 Pro/N-degron).",
+            audit.ecoli_direct.estimated_half_life, audit.eukaryotic_direct.estimated_half_life
+        )
+    } else if euk_destab {
+        format!(
+            "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing N-terminal '{p1_ch}' (stable in E. coli: {}, destabilizing in eukaryotes: {}); consider TEV (ENLYFQ|G/S scar) or position-2 Ala/Gly for eukaryotic expression (avoid HRV-3C, whose Gly-Pro scar is a GID4 Pro/N-degron).",
+            audit.ecoli_direct.estimated_half_life, audit.eukaryotic_direct.estimated_half_life
+        )
+    } else if ecoli_destab {
+        format!(
+            "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing N-terminal '{p1_ch}' (destabilizing in E. coli: {}, stable in eukaryotes: {}); consider TEV (ENLYFQ|G/S scar) for bacterial expression.",
+            audit.ecoli_direct.estimated_half_life, audit.eukaryotic_direct.estimated_half_life
+        )
+    } else {
+        format!(
+            "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing stabilizing '{p1_ch}' in both E. coli ({}) and eukaryotes ({}).",
+            audit.ecoli_direct.estimated_half_life, audit.eukaryotic_direct.estimated_half_life
+        )
+    }
+}
+
+fn format_map_retained_recommendation(audit: &NDegronAuditDto) -> String {
+    let p1_ch = audit.penultimate_residue;
+    let map_prob = audit.map_excision_probability_pct;
+    let euk_direct_destab = audit.eukaryotic_direct.tier.is_destabilizing();
+    let ecoli_flush_destab = audit.ecoli_post_sumo_flush.tier.is_destabilizing();
+    let euk_flush_destab = audit.eukaryotic_post_sumo_flush.tier.is_destabilizing();
+    if euk_direct_destab && ecoli_flush_destab {
+        format!(
+            "MAP retains Met1 ({map_prob}% cleavage) before bulky/hydrophobic P1'='{p1_ch}': Met-'{p1_ch}' triggers eukaryotic UBR/NatC degradation ({}) and flush SUMO cleavage exposes destabilizing '{p1_ch}' (E. coli: {}, Euk: {}); use TEV (ENLYFQ|G/S scar) or insert Ala/Ser at position 2 (avoid HRV-3C in eukaryotes, as its Gly-Pro scar is a GID4 Pro/N-degron).",
+            audit.eukaryotic_direct.estimated_half_life,
+            audit.ecoli_post_sumo_flush.estimated_half_life,
+            audit.eukaryotic_post_sumo_flush.estimated_half_life
+        )
+    } else if euk_direct_destab {
+        format!(
+            "MAP retains Met1 ({map_prob}% cleavage) before bulky/hydrophobic P1'='{p1_ch}': Met-'{p1_ch}' triggers eukaryotic UBR/NatC degradation ({}; stable in E. coli: {}); insert Ala/Ser at position 2 or use TEV (ENLYFQ|G/S scar) for eukaryotic expression (avoid HRV-3C, whose Gly-Pro scar is a GID4 Pro/N-degron).",
+            audit.eukaryotic_direct.estimated_half_life, audit.ecoli_direct.estimated_half_life
+        )
+    } else if ecoli_flush_destab {
+        format!(
+            "MAP retains Met1 ({map_prob}% cleavage) before P1'='{p1_ch}' (direct expression stable — E. coli: {}, Euk: {}), but flush SUMO cleavage would expose destabilizing '{p1_ch}' (E. coli: {}, Euk: {}); prefer TEV (ENLYFQ|G/S scar) if affinity-tagged (avoid HRV-3C in eukaryotes, as its Gly-Pro scar is a GID4 Pro/N-degron).",
+            audit.ecoli_direct.estimated_half_life,
+            audit.eukaryotic_direct.estimated_half_life,
+            audit.ecoli_post_sumo_flush.estimated_half_life,
+            audit.eukaryotic_post_sumo_flush.estimated_half_life
+        )
+    } else if euk_flush_destab {
+        format!(
+            "MAP retains Met1 ({map_prob}% cleavage) before P1'='{p1_ch}' (stable for direct expression), but flush SUMO cleavage would expose destabilizing '{p1_ch}' in eukaryotes ({}); prefer TEV (ENLYFQ|G/S scar) if affinity-tagged (avoid HRV-3C, whose Gly-Pro scar is a GID4 Pro/N-degron).",
+            audit.eukaryotic_post_sumo_flush.estimated_half_life
+        )
+    } else {
+        format!(
+            "MAP retains Met1 ({map_prob}% cleavage) before P1'='{p1_ch}'; N-terminus is stable across hosts."
+        )
     }
 }
 
@@ -610,7 +667,7 @@ mod tests {
         assert_eq!(single_r.map_outcome, MapExcisionOutcome::NotMetInitiated);
         assert!(single_r.tev_3c_gly_ser_scar_rescues);
 
-        // Met-Cys: MAP cleaved (85%), stable in E. coli, tertiary destabilizing in eukaryotes
+        // Met-Cys: MAP cleaved (85%), stable in E. coli, tertiary ADO Cys-oxidation + ATE1 in eukaryotes
         let mc = evaluate_n_degron_audit(&[Residue::M, Residue::C, Residue::A, Residue::L]);
         assert_eq!(mc.map_outcome, MapExcisionOutcome::Cleaved);
         assert_eq!(mc.map_excision_probability_pct, 85);
@@ -619,6 +676,10 @@ mod tests {
             mc.eukaryotic_direct.tier,
             NDegronStabilityTier::DestabilizingTertiary
         );
+        assert_eq!(
+            mc.eukaryotic_direct.pathway,
+            NDegronPathway::EukAdoCysOxidationTertiary
+        );
         assert!(mc.tev_3c_gly_ser_scar_rescues);
         assert!(
             mc.recommendation.contains("destabilizing in eukaryotes"),
@@ -626,6 +687,71 @@ mod tests {
             mc.recommendation
         );
         assert!(!mc.recommendation.contains("stabilizing 'C' in both"));
+        assert!(!mc.recommendation.contains("TEV/3C"));
+
+        // Asn / Gln use NTAN1/NTAQ1 amidase pathway (distinct from ADO Cys oxidation)
+        let mn = evaluate_n_degron_audit(&[Residue::N, Residue::A, Residue::L]);
+        assert_eq!(
+            mn.eukaryotic_direct.pathway,
+            NDegronPathway::EukNtAmidaseTertiary
+        );
+        let mq = evaluate_n_degron_audit(&[Residue::Q, Residue::A, Residue::L]);
+        assert_eq!(
+            mq.eukaryotic_direct.pathway,
+            NDegronPathway::EukNtAmidaseTertiary
+        );
+
+        // P2'=Pro GID4 Pro/N-degron after MAP excision (Met-Ser-Pro -> Nt-Ser-Pro)
+        for p1 in [Residue::G, Residue::A, Residue::S, Residue::T, Residue::V] {
+            let m_x_p = evaluate_n_degron_audit(&[Residue::M, p1, Residue::P, Residue::A]);
+            assert_eq!(
+                m_x_p.eukaryotic_direct.tier,
+                NDegronStabilityTier::Gid4ProlineDegron,
+                "Met-{p1:?}-Pro must classify as GID4 Pro/N-degron",
+            );
+            assert_eq!(
+                m_x_p.eukaryotic_direct.pathway,
+                NDegronPathway::EukGid4Proline
+            );
+            assert_eq!(
+                m_x_p.eukaryotic_post_sumo_flush.tier,
+                NDegronStabilityTier::Gid4ProlineDegron
+            );
+            assert!(m_x_p.tev_3c_gly_ser_scar_rescues);
+            assert!(!m_x_p.recommendation.contains("TEV/3C"));
+        }
+
+        // Post-HRV-3C neo-N-terminus (LEVLFQ↓GP -> Gly-Pro-Ala) is itself a GID4 Pro/N-degron!
+        let gp_scar = evaluate_n_degron_audit(&[Residue::G, Residue::P, Residue::A, Residue::L]);
+        assert_eq!(gp_scar.map_outcome, MapExcisionOutcome::NotMetInitiated);
+        assert_eq!(gp_scar.ecoli_direct.tier, NDegronStabilityTier::Stabilizing);
+        assert_eq!(
+            gp_scar.eukaryotic_direct.tier,
+            NDegronStabilityTier::Gid4ProlineDegron
+        );
+        assert_eq!(
+            gp_scar.eukaryotic_direct.pathway,
+            NDegronPathway::EukGid4Proline
+        );
+        assert!(!gp_scar.recommendation.contains("TEV/3C"));
+
+        // Precedence: Met-Cys-Pro -> exposed Nt-Cys (ADO/ATE1 tertiary) takes precedence over P2'=Pro
+        let mcp = evaluate_n_degron_audit(&[Residue::M, Residue::C, Residue::P, Residue::A]);
+        assert_eq!(
+            mcp.eukaryotic_direct.tier,
+            NDegronStabilityTier::DestabilizingTertiary
+        );
+        assert_eq!(
+            mcp.eukaryotic_direct.pathway,
+            NDegronPathway::EukAdoCysOxidationTertiary
+        );
+
+        // 2-aa Met-Ser has no residues[2], so it must NOT trigger GID4 P2'=Pro
+        let ms_short = evaluate_n_degron_audit(&[Residue::M, Residue::S]);
+        assert_eq!(
+            ms_short.eukaryotic_direct.tier,
+            NDegronStabilityTier::ContextDependentAcOrGastc
+        );
     }
 
     #[test]

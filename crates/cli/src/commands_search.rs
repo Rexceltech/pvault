@@ -265,11 +265,7 @@ fn run_search_sequence(
         } else {
             CompositionBiasMode::LocalSlidingWindow20
         },
-        scoring_mode: if args.scoring.entropy_weighted {
-            ScoringMode::EntropyWeightedCore
-        } else {
-            ScoringMode::StandardBlosum62
-        },
+        scoring_mode: ScoringMode::StandardBlosum62,
         pass_mode: if args.scoring.two_pass {
             HomologSearchPassMode::TwoPassForced
         } else {
@@ -564,7 +560,6 @@ mod tests {
             max_eval: None,
             scoring: SearchScoringArgs {
                 no_comp_bias: false,
-                entropy_weighted: false,
                 two_pass: false,
             },
             where_clause: None,
@@ -665,7 +660,6 @@ mod tests {
             max_eval: None,
             scoring: SearchScoringArgs {
                 no_comp_bias: false,
-                entropy_weighted: false,
                 two_pass: false,
             },
             where_clause: None,

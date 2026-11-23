@@ -632,75 +632,8 @@ pub(super) fn step_pass1_row_score_only_uniform(
     simd_state.h_row[col] = select_max_i32(v_curr, e_curr);
 }
 
-/// Evaluates a single Pass-1 row of 32-bit `i32` score-only Gotoh DP cells when per-column
-/// `entropy_bins` are active (`INV-DP-SCORE-GATE-1`).
-#[inline]
-pub(super) fn step_pass1_row_score_only_entropy(
-    centroid: &[Residue],
-    bins: &[EntropyBin],
-    q: TraceRowQuery<'_>,
-    mut state: ScoreOnlyRowState<'_>,
-) {
-    let centroid_len = centroid.len();
-    let inner_len = centroid_len.saturating_sub(1);
-    let q_gap_delta = q.q_gap_open - GAP_OPEN;
-    let e_ext = if q.is_last_q { 0 } else { q.q_gap_ext };
-    let mut e_val = NEG_INF;
-    let mut h_left = state.h_row[0];
-
-    for (c_idx, ((&c_res, h_slot), f_slot)) in centroid[..inner_len]
-        .iter()
-        .zip(&mut state.h_row[1..=inner_len])
-        .zip(&mut state.f_row[1..=inner_len])
-        .enumerate()
-    {
-        let c_bin = bins.get(c_idx).copied();
-        let c_aa = c_res.as_usize();
-        let (sub_score, base_col_gap_open) =
-            entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
-        let col_gap_open = base_col_gap_open + q_gap_delta + q.q_gap_ext;
-        let e_open = if q.is_last_q { 0 } else { col_gap_open };
-
-        let h_up = *h_slot;
-        let f_curr = select_max_i32(*f_slot + q.q_gap_ext, h_up + col_gap_open);
-        *f_slot = f_curr;
-
-        let e_curr = select_max_i32(e_val + e_ext, h_left + e_open);
-        e_val = e_curr;
-
-        let diag = state.prev_h_diag + sub_score;
-        state.prev_h_diag = h_up;
-
-        let v_curr = select_max_i32(diag, f_curr);
-        let h_curr = select_max_i32(v_curr, e_curr);
-        *h_slot = h_curr;
-        h_left = h_curr;
-    }
-
-    let col = centroid_len;
-    let c_idx = col - 1;
-    let c_aa = centroid[c_idx].as_usize();
-    let (sub_score, base_col_gap_open) = entropy_adjusted_sub_and_gap(
-        i32::from(q.scores_q[c_aa]),
-        q.q_bias,
-        bins.get(c_idx).copied(),
-    );
-    let col_gap_open = base_col_gap_open + q_gap_delta;
-    let (e_open, e_ext_last) = last_col_e_gap_params(col_gap_open, q.q_gap_ext, q.is_last_q);
-
-    let h_up = state.h_row[col];
-    let f_curr = select_max_i32(state.f_row[col], h_up);
-    state.f_row[col] = f_curr;
-
-    let e_curr = select_max_i32(e_val + e_ext_last, h_left + e_open);
-    let diag = state.prev_h_diag + sub_score;
-    let v_curr = select_max_i32(diag, f_curr);
-    state.h_row[col] = select_max_i32(v_curr, e_curr);
-}
-
 /// Evaluates a single Pass-1 row of packed `(score << 32) | (matches << 16) | aligned_cols`
-/// affine Gotoh DP cells when `entropy_bins` is `None`, hoisting all gap penalties out of the
-/// `0..(centroid.len() - 1)` main loop.
+/// affine Gotoh DP cells, hoisting all gap penalties out of the `0..(centroid.len() - 1)` main loop.
 #[inline]
 pub(super) fn step_pass1_row_uniform_gaps(
     centroid: &[Residue],
@@ -845,86 +778,8 @@ pub(super) fn step_pass1_row_uniform_gaps_banded(
     }
 }
 
-/// Evaluates a single Pass-1 row of packed `(score << 32) | (matches << 16) | aligned_cols`
-/// affine Gotoh DP cells when per-column `entropy_bins` are active, peeling the terminal column
-/// `col = centroid_len` out of the `0..inner_len` main loop.
-#[inline]
-pub(super) fn step_pass1_row_entropy_weighted(
-    centroid: &[Residue],
-    bins: &[EntropyBin],
-    q: Pass1RowQuery<'_>,
-    mut state: Pass1RowState<'_>,
-) {
-    let centroid_len = centroid.len();
-    let inner_len = centroid_len.saturating_sub(1);
-    let e_ext_packed = if q.is_last_q { 0 } else { GAP_EXTEND_PACKED };
-    let mut e_val = NEG_INF_PACKED;
-    let mut h_left = state.h_packed[0];
-
-    let q_is_non_x = q.q_aa != Residue::X.as_usize();
-    for (c_idx, ((&c_res, h_slot), f_slot)) in centroid[..inner_len]
-        .iter()
-        .zip(&mut state.h_packed[1..=inner_len])
-        .zip(&mut state.f_packed[1..=inner_len])
-        .enumerate()
-    {
-        let c_bin = bins.get(c_idx).copied();
-        let c_aa = c_res.as_usize();
-        let (adj_sub, col_gap_open) =
-            entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
-        let col_gap_open_packed = i64::from(col_gap_open + GAP_EXTEND) << 32;
-        let e_open_packed = if q.is_last_q { 0 } else { col_gap_open_packed };
-        let sub_and_stats =
-            (i64::from(adj_sub) << 32) | (i64::from(q_is_non_x && q.q_aa == c_aa) << 16) | 1;
-        let diag = state.prev_h_diag + sub_and_stats;
-
-        let h_up = *h_slot;
-        state.prev_h_diag = h_up;
-
-        let f_from_m = h_up + col_gap_open_packed;
-        let f_from_f = *f_slot + GAP_EXTEND_PACKED;
-        let f_curr = select_ge_packed(f_from_f, f_from_m);
-        *f_slot = f_curr;
-
-        let e_from_m = h_left + e_open_packed;
-        let e_from_e = e_val + e_ext_packed;
-        let e_curr = select_ge_packed(e_from_e, e_from_m);
-        e_val = e_curr;
-
-        let best_gap = select_ge_packed(f_curr, e_curr);
-        let h_curr = select_ge_packed(diag, best_gap);
-        *h_slot = h_curr;
-        h_left = h_curr;
-    }
-
-    let col = centroid_len;
-    let c_idx = col - 1;
-    let c_aa = centroid[c_idx].as_usize();
-    let (adj_sub, col_gap_open) = entropy_adjusted_sub_and_gap(
-        i32::from(q.scores_q[c_aa]),
-        q.q_bias,
-        bins.get(c_idx).copied(),
-    );
-    let col_gap_open_packed = i64::from(col_gap_open + GAP_EXTEND) << 32;
-    let e_open_last = if q.is_last_q { 0 } else { col_gap_open_packed };
-    let sub_and_stats =
-        (i64::from(adj_sub) << 32) | (i64::from(q_is_non_x && q.q_aa == c_aa) << 16) | 1;
-    let diag = state.prev_h_diag + sub_and_stats;
-    let h_up = state.h_packed[col];
-
-    let f_curr = select_ge_packed(state.f_packed[col], h_up);
-    state.f_packed[col] = f_curr;
-
-    let e_from_m = h_left + e_open_last;
-    let e_from_e = e_val + e_ext_packed;
-    let e_curr = select_ge_packed(e_from_e, e_from_m);
-
-    let best_gap = select_ge_packed(f_curr, e_curr);
-    state.h_packed[col] = select_ge_packed(diag, best_gap);
-}
-
-/// Evaluates a single Pass-2 row of Gotoh DP cells and direction trace bytes when `entropy_bins`
-/// is `None`, hoisting `sub_lut` and terminal overhang parameters out of the `0..(centroid.len() - 1)` loop.
+/// Evaluates a single Pass-2 row of Gotoh DP cells and direction trace bytes,
+/// hoisting `sub_lut` and terminal overhang parameters out of the `0..(centroid.len() - 1)` loop.
 #[inline]
 pub(super) fn step_trace_row_uniform_gaps(
     centroid: &[Residue],
@@ -999,91 +854,6 @@ pub(super) fn step_trace_row_uniform_gaps(
     state.row_trace[col] = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
 }
 
-/// Evaluates a single Pass-2 row of Gotoh DP cells and direction trace bytes when per-column
-/// `entropy_bins` are active, peeling the terminal column `col = centroid_len` out of the
-/// `0..inner_len` main loop.
-#[inline]
-pub(super) fn step_trace_row_entropy_weighted(
-    centroid: &[Residue],
-    bins: &[EntropyBin],
-    q: TraceRowQuery<'_>,
-    mut state: TraceRowState<'_>,
-) {
-    let centroid_len = centroid.len();
-    let inner_len = centroid_len.saturating_sub(1);
-    let q_gap_delta = q.q_gap_open - GAP_OPEN;
-    let e_ext = if q.is_last_q { 0 } else { q.q_gap_ext };
-    let mut e_val = NEG_INF;
-    let mut h_left = state.h_row[0];
-
-    for (c_idx, (((&c_res, h_slot), f_slot), t_slot)) in centroid[..inner_len]
-        .iter()
-        .zip(&mut state.h_row[1..=inner_len])
-        .zip(&mut state.f_row[1..=inner_len])
-        .zip(&mut state.row_trace[1..=inner_len])
-        .enumerate()
-    {
-        let c_bin = bins.get(c_idx).copied();
-        let c_aa = c_res.as_usize();
-        let (sub_score, base_col_gap_open) =
-            entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
-        let col_gap_open = base_col_gap_open + q_gap_delta + q.q_gap_ext;
-        let e_open = if q.is_last_q { 0 } else { col_gap_open };
-
-        let h_up = *h_slot;
-        let f_from_m = h_up + col_gap_open;
-        let f_from_f = *f_slot + q.q_gap_ext;
-        let ext_f = f_from_f >= f_from_m;
-        let f_curr = select_max_i32(f_from_f, f_from_m);
-        *f_slot = f_curr;
-
-        let e_from_m = h_left + e_open;
-        let e_from_e = e_val + e_ext;
-        let ext_e = e_from_e >= e_from_m;
-        let e_curr = select_max_i32(e_from_e, e_from_m);
-        e_val = e_curr;
-
-        let diag = state.prev_h_diag + sub_score;
-        state.prev_h_diag = h_up;
-
-        let best_gap = select_max_i32(f_curr, e_curr);
-        let h_curr = select_max_i32(diag, best_gap);
-        *h_slot = h_curr;
-        h_left = h_curr;
-
-        *t_slot = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
-    }
-
-    let col = centroid_len;
-    let c_idx = col - 1;
-    let c_aa = centroid[c_idx].as_usize();
-    let (sub_score, base_col_gap_open) = entropy_adjusted_sub_and_gap(
-        i32::from(q.scores_q[c_aa]),
-        q.q_bias,
-        bins.get(c_idx).copied(),
-    );
-    let col_gap_open = base_col_gap_open + q_gap_delta;
-    let (e_open, e_ext_last) = last_col_e_gap_params(col_gap_open, q.q_gap_ext, q.is_last_q);
-
-    let h_up = state.h_row[col];
-    let f_from_m = h_up;
-    let f_from_f = state.f_row[col];
-    let ext_f = f_from_f >= f_from_m;
-    let f_curr = select_max_i32(f_from_f, f_from_m);
-    state.f_row[col] = f_curr;
-
-    let e_from_m = h_left + e_open;
-    let e_from_e = e_val + e_ext_last;
-    let ext_e = e_from_e >= e_from_m;
-    let e_curr = select_max_i32(e_from_e, e_from_m);
-
-    let diag = state.prev_h_diag + sub_score;
-    let best_gap = select_max_i32(f_curr, e_curr);
-    state.h_row[col] = select_max_i32(diag, best_gap);
-
-    state.row_trace[col] = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
-}
-
 #[inline]
 pub(super) fn empty_centroid_alignment(
     query: &[Residue],
@@ -1109,21 +879,6 @@ pub(super) fn empty_centroid_alignment(
     }
 }
 
-#[inline]
-pub(super) const fn entropy_adjusted_sub_and_gap(
-    base_sub: i32,
-    bias_delta: i8,
-    bin: Option<EntropyBin>,
-) -> (i32, i32) {
-    let biased = base_sub + (bias_delta as i32);
-    match bin {
-        Some(EntropyBin::Conserved) => (biased * 2, GAP_OPEN - 3),
-        Some(EntropyBin::Low) => (biased + (biased / 2), GAP_OPEN),
-        Some(EntropyBin::High) => (biased, GAP_OPEN + 3),
-        Some(EntropyBin::Medium) | None => (biased, GAP_OPEN),
-    }
-}
-
 /// Packed direction trace bitflags per DP matrix cell `(q_idx, c_idx)`.
 ///
 /// - Bits `0..2` (`TRACE_PREDECESSOR_MASK = 0b0011`): `H` predecessor state (`0 = MatchOrSub`, `1 = DeleteFromQuery`, `2 = InsertInCentroid`).
@@ -1144,19 +899,6 @@ pub(super) enum DpTraceState {
     MatchOrSub = 0,
     DeleteFromQuery = 1,
     InsertInCentroid = 2,
-}
-
-#[inline]
-pub(super) const fn last_col_e_gap_params(
-    col_gap_open: i32,
-    col_gap_ext: i32,
-    is_last_q: bool,
-) -> (i32, i32) {
-    if is_last_q {
-        (0, 0)
-    } else {
-        (col_gap_open + col_gap_ext, col_gap_ext)
-    }
 }
 
 #[inline]
@@ -1445,7 +1187,7 @@ mod tests {
             &target,
             50,
             CompositionBiasMode::LocalSlidingWindow20,
-            ScoringMode::EntropyWeightedCore,
+            ScoringMode::StandardBlosum62,
             Some(&ent_bins),
             &mut scratch,
         )
@@ -1458,7 +1200,7 @@ mod tests {
                 min_pct_id: 50,
                 min_score: ref_seq_aln.score,
                 comp_bias: CompositionBiasMode::LocalSlidingWindow20,
-                scoring_mode: ScoringMode::EntropyWeightedCore,
+                scoring_mode: ScoringMode::StandardBlosum62,
                 centroid_entropy_bins: Some(&ent_bins),
                 precomputed_comp_bias: Some(&comp_bias),
             },
@@ -1474,7 +1216,7 @@ mod tests {
                 min_pct_id: 50,
                 min_score: ref_seq_aln.score + 1,
                 comp_bias: CompositionBiasMode::LocalSlidingWindow20,
-                scoring_mode: ScoringMode::EntropyWeightedCore,
+                scoring_mode: ScoringMode::StandardBlosum62,
                 centroid_entropy_bins: Some(&ent_bins),
                 precomputed_comp_bias: Some(&comp_bias),
             },
@@ -1492,7 +1234,7 @@ mod tests {
         let pssm_opts = PssmAlignmentOptions {
             min_pct_id: 50,
             comp_bias: CompositionBiasMode::LocalSlidingWindow20,
-            scoring_mode: ScoringMode::EntropyWeightedCore,
+            scoring_mode: ScoringMode::StandardBlosum62,
             centroid_entropy_bins: Some(&ent_bins),
         };
         let ref_pssm_aln =

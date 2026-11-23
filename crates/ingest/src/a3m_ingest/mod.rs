@@ -928,6 +928,43 @@ pub(crate) fn resolve_full_length_termini(
     )
 }
 
+/// Fast-path restoration of canonical `Swiss-Prot` Selenocysteine (`U`) and Pyrrolysine (`O`)
+/// residues at masked `Residue::X` positions via the active global `UniProtReferenceTable`
+/// (`INV-UNIPROT-SEC-PYL-RESTORE-8`). Skips all lock/hash lookups when `residues` contains no `X`.
+#[inline]
+pub(crate) fn restore_special_residues_from_global_ref(
+    accession: &str,
+    description: &str,
+    residues: &mut [Residue],
+) -> usize {
+    if !residues.contains(&Residue::X) {
+        return 0;
+    }
+    let Some(ref_table) = pvault_storage::metadata::global_uniprot_reference() else {
+        return 0;
+    };
+    ref_table.restore_special_residues_in_place(accession, description, residues)
+}
+
+/// Case-preserving `.a3m` ASCII fast-path counterpart of [`restore_special_residues_from_global_ref`]
+/// (`INV-UNIPROT-SEC-PYL-RESTORE-8`). Returns `None` with zero allocation unless `slices` contains
+/// an `'X'`/`'x'` at a canonical `Swiss-Prot` `U`/`O` site with exact matching ungapped length.
+#[inline]
+pub(crate) fn restore_special_residues_a3m_from_global_ref(
+    accession: &str,
+    description: &str,
+    slices: &[&[u8]],
+) -> Option<Vec<u8>> {
+    if !slices
+        .iter()
+        .any(|s| s.iter().any(|&b| b == b'X' || b == b'x'))
+    {
+        return None;
+    }
+    let ref_table = pvault_storage::metadata::global_uniprot_reference()?;
+    ref_table.restore_special_residues_a3m_slices(accession, description, slices)
+}
+
 impl ClusterProfileAccumulator {
     pub(crate) fn new(
         centroid: Vec<Residue>,

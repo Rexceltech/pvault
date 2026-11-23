@@ -461,31 +461,12 @@ pub fn federated_explain_filter_metadata_with_mode<S: VaultStorage, N: AsRef<str
             svc.explain_filter_metadata_with_mode(&v_spec, Some(vname), raw_where, target_mode)
         })
         .collect();
+    let raw_str = raw_where
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| crate::dsl::format_filter_expr(&spec.expr), str::to_owned);
     if federated_vaults.is_empty() {
-        let raw_str = raw_where
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| crate::dsl::format_filter_expr(&spec.expr), str::to_owned);
-        return Ok(crate::dsl::QueryExplainPlanDto {
-            vault: target_label.map(str::to_owned),
-            float_precision: spec.float_precision(),
-            num_seqs: 0,
-            num_clusters: 0,
-            p3d_num_chains: 0,
-            raw_where: raw_str,
-            optimized_where: crate::dsl::format_filter_expr(&spec.expr),
-            short_circuited_empty: true,
-            applied_rewrites: 0,
-            inferred_len_bounds: None,
-            top_level_strategy: crate::dsl::ExplainTopLevelStrategy::Empty,
-            fused_and: None,
-            or_branches: Vec::new(),
-            sort_plan: None,
-            federated_vaults,
-            truncated: false,
-            total_or_branches: None,
-            total_federated_vaults: None,
-        });
+        return Ok(empty_federated_explain_plan(target_label, spec, raw_str));
     }
 
     let num_seqs: u64 = federated_vaults.iter().map(|v| v.num_seqs).sum();
@@ -496,15 +477,12 @@ pub fn federated_explain_filter_metadata_with_mode<S: VaultStorage, N: AsRef<str
         .max()
         .unwrap_or(0);
     let short_circuited_empty = federated_vaults.iter().all(|v| v.short_circuited_empty);
-    let rep = federated_vaults
-        .iter()
-        .find(|v| !v.short_circuited_empty)
-        .unwrap_or(&federated_vaults[0]);
-    let top_level_strategy = if short_circuited_empty {
-        crate::dsl::ExplainTopLevelStrategy::Empty
-    } else {
-        rep.top_level_strategy
-    };
+    let summary = summarize_federated_explain_strategy(
+        &svc_refs,
+        spec,
+        &federated_vaults,
+        short_circuited_empty,
+    );
     let sort_plan = aggregate_federated_sort_plan(&federated_vaults);
 
     Ok(crate::dsl::QueryExplainPlanDto {
@@ -513,12 +491,12 @@ pub fn federated_explain_filter_metadata_with_mode<S: VaultStorage, N: AsRef<str
         num_seqs,
         num_clusters,
         p3d_num_chains,
-        raw_where: rep.raw_where.clone(),
-        optimized_where: rep.optimized_where.clone(),
+        raw_where: raw_str,
+        optimized_where: summary.optimized_where,
         short_circuited_empty,
-        applied_rewrites: rep.applied_rewrites,
-        inferred_len_bounds: rep.inferred_len_bounds,
-        top_level_strategy,
+        applied_rewrites: summary.applied_rewrites,
+        inferred_len_bounds: summary.inferred_len_bounds,
+        top_level_strategy: summary.top_level_strategy,
         fused_and: None,
         or_branches: Vec::new(),
         sort_plan,
@@ -527,6 +505,89 @@ pub fn federated_explain_filter_metadata_with_mode<S: VaultStorage, N: AsRef<str
         total_or_branches: None,
         total_federated_vaults: None,
     })
+}
+
+struct FederatedExplainSummary {
+    top_level_strategy: crate::dsl::ExplainTopLevelStrategy,
+    optimized_where: String,
+    applied_rewrites: u16,
+    inferred_len_bounds: Option<[u16; 2]>,
+}
+
+fn empty_federated_explain_plan(
+    target_label: Option<&str>,
+    spec: &MetadataFilterSpec,
+    raw_where: String,
+) -> crate::dsl::QueryExplainPlanDto {
+    crate::dsl::QueryExplainPlanDto {
+        vault: target_label.map(str::to_owned),
+        float_precision: spec.float_precision(),
+        num_seqs: 0,
+        num_clusters: 0,
+        p3d_num_chains: 0,
+        raw_where,
+        optimized_where: crate::dsl::format_filter_expr(&spec.expr),
+        short_circuited_empty: true,
+        applied_rewrites: 0,
+        inferred_len_bounds: None,
+        top_level_strategy: crate::dsl::ExplainTopLevelStrategy::Empty,
+        fused_and: None,
+        or_branches: Vec::new(),
+        sort_plan: None,
+        federated_vaults: Vec::new(),
+        truncated: false,
+        total_or_branches: None,
+        total_federated_vaults: None,
+    }
+}
+
+fn summarize_federated_explain_strategy<S: VaultStorage>(
+    svc_refs: &[FederatedVaultServiceRef<'_, S>],
+    spec: &MetadataFilterSpec,
+    federated_vaults: &[crate::dsl::QueryExplainPlanDto],
+    short_circuited_empty: bool,
+) -> FederatedExplainSummary {
+    let first = &federated_vaults[0];
+    let homogeneous = federated_vaults.iter().all(|v| {
+        v.short_circuited_empty == first.short_circuited_empty
+            && v.optimized_where == first.optimized_where
+            && v.top_level_strategy == first.top_level_strategy
+            && v.applied_rewrites == first.applied_rewrites
+            && v.inferred_len_bounds == first.inferred_len_bounds
+    });
+    if homogeneous {
+        let top_level_strategy = if short_circuited_empty {
+            crate::dsl::ExplainTopLevelStrategy::Empty
+        } else {
+            first.top_level_strategy
+        };
+        return FederatedExplainSummary {
+            top_level_strategy,
+            optimized_where: first.optimized_where.clone(),
+            applied_rewrites: first.applied_rewrites,
+            inferred_len_bounds: first.inferred_len_bounds,
+        };
+    }
+    let any_curated_sp = svc_refs
+        .iter()
+        .any(|(_, s)| s.reader().has_curated_signal_peptide());
+    let global_opt = crate::dsl::optimize_filter_expr_with_config(
+        &spec.expr,
+        crate::dsl::OptimizerConfig::for_vault(any_curated_sp, spec.float_precision()),
+    );
+    let top_level_strategy = if short_circuited_empty {
+        crate::dsl::ExplainTopLevelStrategy::Empty
+    } else {
+        crate::dsl::ExplainTopLevelStrategy::FederatedHeterogeneous
+    };
+    FederatedExplainSummary {
+        top_level_strategy,
+        optimized_where: crate::dsl::format_filter_expr(&global_opt.expr),
+        applied_rewrites: global_opt.applied_rewrites,
+        inferred_len_bounds: global_opt
+            .inferred_len_bounds
+            .map(|iv| [iv.min(), iv.max()]),
+    }
 }
 
 fn aggregate_federated_sort_plan(
@@ -611,9 +672,9 @@ pub fn validate_cluster_sort_window(
     sort: FilterClusterSortOrder,
 ) -> anyhow::Result<()> {
     let window = offset.saturating_add(u64::from(limit));
-    if sort != FilterClusterSortOrder::ClusterIdAsc && window > MAX_SORT_WINDOW {
+    if !sort.is_ordinal() && window > MAX_SORT_WINDOW {
         anyhow::bail!(
-            "Cluster sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use cluster_id_asc for deep pagination",
+            "Cluster sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use cluster_id_asc or cluster_id_desc for deep pagination",
             offset,
             limit,
             window,
@@ -828,7 +889,7 @@ pub fn federated_materialize_cluster_page_from_bitmaps<S: VaultStorage>(
         }
         return Ok(clusters);
     }
-    if cluster_page.sort == FilterClusterSortOrder::ClusterIdAsc {
+    if cluster_page.sort.is_ordinal() {
         let per_vault_refs: Vec<(&str, &VaultService<S>, MetadataFilterReport)> = eval
             .per_vault
             .iter()
@@ -838,6 +899,7 @@ pub fn federated_materialize_cluster_page_from_bitmaps<S: VaultStorage>(
             &per_vault_refs,
             cluster_page.offset,
             usize::from(eff_limit),
+            cluster_page.sort,
             cluster_page.description,
         ));
     }
@@ -919,19 +981,17 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage, N: AsRef<str> + S
                     v_expr,
                     spec.float_precision(),
                 )?;
-            let (top_k_keys, exact_cnt_opt) = if eff_limit > 0
-                && cluster_page.sort != FilterClusterSortOrder::ClusterIdAsc
-                && !bitmap.is_empty()
-            {
-                let (keys, cnt_opt) = svc.select_ranked_cluster_top_k_keys_with_count(
-                    &bitmap,
-                    window_k,
-                    cluster_page.sort,
-                );
-                (keys.into_iter().map(|k| (v_rank, k)).collect(), cnt_opt)
-            } else {
-                (Vec::new(), None)
-            };
+            let (top_k_keys, exact_cnt_opt) =
+                if eff_limit > 0 && !cluster_page.sort.is_ordinal() && !bitmap.is_empty() {
+                    let (keys, cnt_opt) = svc.select_ranked_cluster_top_k_keys_with_count(
+                        &bitmap,
+                        window_k,
+                        cluster_page.sort,
+                    );
+                    (keys.into_iter().map(|k| (v_rank, k)).collect(), cnt_opt)
+                } else {
+                    (Vec::new(), None)
+                };
             let effective_source =
                 exact_cnt_opt.map_or(cluster_count_source, ClusterCountSource::Precomputed);
             let report = svc.build_filter_report_from_bitmap_with_cluster_count(
@@ -961,11 +1021,12 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage, N: AsRef<str> + S
     );
     let clusters = if eff_limit == 0 {
         Vec::new()
-    } else if cluster_page.sort == FilterClusterSortOrder::ClusterIdAsc {
+    } else if cluster_page.sort.is_ordinal() {
         materialize_ordinal_cluster_page(
             &per_vault,
             cluster_page.offset,
             usize::from(eff_limit),
+            cluster_page.sort,
             cluster_page.description,
         )
     } else {
@@ -1020,7 +1081,7 @@ pub fn federated_materialize_filtered_cluster_page<S: VaultStorage, N: AsRef<str
     let per_vault_exprs =
         prepare_federated_vault_exprs(&svc_refs, &spec.expr, spec.float_precision())?;
 
-    if cluster_page.sort == FilterClusterSortOrder::ClusterIdAsc {
+    if cluster_page.sort.is_ordinal() {
         let per_vault_bm: Vec<(&str, &VaultService<S>, RoaringBitmap)> = svc_refs
             .par_iter()
             .enumerate()
@@ -1034,6 +1095,7 @@ pub fn federated_materialize_filtered_cluster_page<S: VaultStorage, N: AsRef<str
             &per_vault_bm,
             cluster_page.offset,
             usize::from(eff_limit),
+            cluster_page.sort,
             cluster_page.description,
         ));
     }
@@ -2071,12 +2133,19 @@ fn materialize_ordinal_cluster_page<S: VaultStorage>(
     per_vault: &[(&str, &VaultService<S>, MetadataFilterReport)],
     offset: u64,
     clamped_limit: usize,
+    sort: FilterClusterSortOrder,
     description: FilterDescriptionPolicy,
 ) -> Vec<FilteredClusterRecordDto> {
+    let is_desc = sort == FilterClusterSortOrder::ClusterIdDesc;
+    let ordered: Vec<_> = if is_desc {
+        per_vault.iter().rev().collect()
+    } else {
+        per_vault.iter().collect()
+    };
     let mut remaining_skip = offset;
     let mut remaining_take = clamped_limit;
     let mut out = Vec::with_capacity(clamped_limit);
-    for (vname, svc, report) in per_vault {
+    for (vname, svc, report) in ordered {
         if remaining_take == 0 {
             break;
         }
@@ -2093,7 +2162,7 @@ fn materialize_ordinal_cluster_page<S: VaultStorage>(
                 remaining_skip,
                 local_limit,
                 local_limit,
-                FilterClusterSortOrder::ClusterIdAsc,
+                sort,
                 description,
             ),
         );
@@ -2111,12 +2180,19 @@ fn materialize_ordinal_cluster_page_from_bitmaps<S: VaultStorage>(
     per_vault: &[(&str, &VaultService<S>, RoaringBitmap)],
     offset: u64,
     clamped_limit: usize,
+    sort: FilterClusterSortOrder,
     description: FilterDescriptionPolicy,
 ) -> Vec<FilteredClusterRecordDto> {
+    let is_desc = sort == FilterClusterSortOrder::ClusterIdDesc;
+    let ordered: Vec<_> = if is_desc {
+        per_vault.iter().rev().collect()
+    } else {
+        per_vault.iter().collect()
+    };
     let mut remaining_skip = offset;
     let mut remaining_take = clamped_limit;
     let mut out = Vec::with_capacity(clamped_limit);
-    for (vname, svc, bm) in per_vault {
+    for (vname, svc, bm) in ordered {
         if remaining_take == 0 {
             break;
         }
@@ -2136,7 +2212,7 @@ fn materialize_ordinal_cluster_page_from_bitmaps<S: VaultStorage>(
                 remaining_skip,
                 local_limit,
                 local_limit,
-                FilterClusterSortOrder::ClusterIdAsc,
+                sort,
                 description,
             ),
         );

@@ -690,8 +690,8 @@ pub(crate) struct AsrArgs {
     /// Optional internal or leaf `TreeNodeId` (defaults to the root node)
     #[arg(long)]
     pub(crate) node: Option<u16>,
-    /// Substitution rate model (`blosum62` or `jukes-cantor`)
-    #[arg(long, default_value = "blosum62")]
+    /// Substitution rate model (`lg`, `wag`, or `jukes-cantor`)
+    #[arg(long, default_value = "lg")]
     pub(crate) model: String,
     /// Phylogenetic tree algorithm (`nj` or `upgma`)
     #[arg(long, default_value = "nj")]
@@ -742,9 +742,6 @@ pub(crate) struct SearchScoringArgs {
     /// Disable local sliding-window (`W=20`) amino acid compositional bias correction
     #[arg(long)]
     pub(crate) no_comp_bias: bool,
-    /// Use entropy-weighted structural core scoring from 2-bit `EntropyBin` profiles
-    #[arg(long)]
-    pub(crate) entropy_weighted: bool,
     /// Enable two-pass profile-guided (PSSM) remote homolog expansion
     #[arg(long)]
     pub(crate) two_pass: bool,

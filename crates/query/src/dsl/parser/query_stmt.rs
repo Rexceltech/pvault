@@ -507,12 +507,12 @@ impl QueryStatement {
     }
 
     /// Returns `true` iff the statement uses an ordinal sort suitable for unbounded monotonic
-    /// streaming (`SeqIdAsc`/`SeqIdDesc` ungrouped, or `ClusterIdAsc` under `GROUP BY cluster`).
+    /// streaming (`SeqIdAsc`/`SeqIdDesc` ungrouped, or `ClusterIdAsc`/`ClusterIdDesc` under `GROUP BY cluster`).
     #[inline]
     #[must_use]
     pub fn is_ordinal_sort(&self) -> bool {
         if self.is_grouped_by_cluster() {
-            self.cluster_sort_order() == FilterClusterSortOrder::ClusterIdAsc
+            self.cluster_sort_order().is_ordinal()
         } else {
             let chain = self.sequence_sort_chain();
             chain.len() <= 1
@@ -749,7 +749,7 @@ impl<'a> StmtCursor<'a> {
                 }
                 *s
             }
-            Token::Quoted(s) => s.as_ref(),
+            Token::Quoted(q) => q.as_str(),
             other => anyhow::bail!(
                 "Expected vault or 'structures' target name at byte offset {}, found {other:?}",
                 sp.offset
@@ -820,7 +820,7 @@ impl<'a> StmtCursor<'a> {
         })?;
         let raw = match &sp.tok {
             Token::Ident(s) => *s,
-            Token::Quoted(s) => s.as_ref(),
+            Token::Quoted(q) => q.as_str(),
             other => anyhow::bail!(
                 "Expected 'QUANTIZED' or 'EXACT' for PRECISION at byte offset {}, found {other:?}",
                 sp.offset

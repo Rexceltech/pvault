@@ -1,9 +1,9 @@
 //! Context-Aware `ABS(<field> - <target>) <op> <tol>` Lowering (`pvault_query::dsl::optimizer::abs`).
 //!
-//! Moves all nearest-`f32` single-rounding (and integer Knuth `TwoSum`), `FloatDomainSpec` physical
-//! & parser domain clamping (`INV-SPOT-1`), and scope-exact tautology lowering
-//! (`VaultSeq` | `P3dChain` | `ChainScope` | `ProteinScope`) into the algebraic optimizer driven
-//! by [`FieldCapabilities::float_domain`] and [`FieldCapabilities::p3d_presence`]
+//! Moves all exact `f64`/Knuth `TwoSum` directed-rounding onto the finite `f32` (and integer)
+//! lattice, `FloatDomainSpec` physical & parser domain clamping (`INV-SPOT-1`), and scope-exact
+//! tautology lowering (`VaultSeq` | `P3dChain` | `ChainScope` | `ProteinScope`) into the algebraic
+//! optimizer driven by [`FieldCapabilities::float_domain`] and [`FieldCapabilities::p3d_presence`]
 //! (`INV-DSL-F32-EXACT-ORDER-4`, `INV-DSL-POSITIVE-ATOMIC-1`, `INV-P3D-HINGE-NULL-PARITY-7`,
 //! `INV-P3D-PROTEIN-AUTHORITY-6`).
 
@@ -251,37 +251,28 @@ fn normalize_zero_f32(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-/// Single-rounded nearest-`f32` classification of an `f64` endpoint (`INV-DSL-F32-EXACT-ORDER-4`).
+/// Exact position of a real value `r = a + b` (`TwoSum` exact) on the finite IEEE-754 `binary32`
+/// lattice with `-0.0` normalized to `+0.0` (`INV-DSL-F32-EXACT-ORDER-4`).
 #[derive(Copy, Clone, Debug, PartialEq)]
-enum NearestF32 {
-    NegOverflow,
-    Finite(f32),
-    PosOverflow,
+enum LatticePos {
+    /// Strictly below `-f32::MAX`.
+    BelowNegMax,
+    /// Exactly equal to a finite `f32` value (`-0.0` normalized to `+0.0`).
+    Exact(f32),
+    /// Strictly between consecutive finite `f32` lattice points (`lo < r < hi`, `hi == lo.next_up()`).
+    Between { lo: f32, hi: f32 },
+    /// Strictly above `+f32::MAX`.
+    AbovePosMax,
 }
 
-/// Exact sub-ULP / asymmetric-ULP collapse state of `[c - d, c + d]` relative to `c_f32`
-/// (`INV-DSL-F32-EXACT-ORDER-4`).
+/// Exact directed-rounding window for `ABS(x - c) <op> d` (`d > 0.0`) on the finite `f32` lattice.
 #[derive(Copy, Clone, Debug, PartialEq)]
-enum FloatWindowCollapse {
-    /// Both `lo < c_f` and `hi > c_f`, or `c_f` overflowed finite `f32`.
-    Neither,
-    /// Both `lo == Finite(c32)` and `hi == Finite(c32)` (symmetric sub-half-ULP tolerance).
-    Both(f32),
-    /// Only `lo == Finite(c32)` while `hi > Finite(c32)` (asymmetric ULP boundary).
-    LeftOnly { c32: f32, hi: NearestF32 },
-    /// Only `hi == Finite(c32)` while `lo < Finite(c32)` (asymmetric ULP boundary).
-    RightOnly { lo: NearestF32, c32: f32 },
+struct ExactFloatAbsWindow {
+    lo: LatticePos,
+    hi: LatticePos,
 }
 
-/// Cohesive nearest-`f32` window for `ABS(x - c) <op> d` (`d > 0.0`).
-#[derive(Copy, Clone, Debug, PartialEq)]
-struct FloatAbsWindow {
-    lo: NearestF32,
-    hi: NearestF32,
-    collapse: FloatWindowCollapse,
-}
-
-/// Directed endpoint bound produced by mapping a [`NearestF32`] onto `f32`.
+/// Directed endpoint bound produced by projecting a [`LatticePos`] onto finite `f32`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 enum DirectedBound {
     AlwaysFalse,
@@ -289,151 +280,144 @@ enum DirectedBound {
     Bound(RangeBound<f32>),
 }
 
-/// Classifies an `f64` value onto the finite IEEE-754 `binary32` lattice using single-rounded
-/// nearest-`f32` conversion (`-0.0 -> +0.0`, `INV-DSL-F32-EXACT-ORDER-4`).
+/// Classifies the exact real sum `a + b` (via error-free Knuth `TwoSum`) onto the finite IEEE-754
+/// `binary32` lattice (`-0.0 -> +0.0`, `INV-DSL-F32-EXACT-ORDER-4`).
 #[inline]
-fn classify_nearest_f32(v: f64) -> NearestF32 {
-    if !v.is_finite() {
-        return if v.is_sign_positive() {
-            NearestF32::PosOverflow
+fn classify_two_sum_f32(lhs: f64, rhs: f64) -> LatticePos {
+    let (sum, err) = two_sum_f64(lhs, rhs);
+    if !sum.is_finite() {
+        return if sum.is_sign_positive() {
+            LatticePos::AbovePosMax
         } else {
-            NearestF32::NegOverflow
+            LatticePos::BelowNegMax
         };
     }
-    let max_f64 = f64::from(f32::MAX);
-    if v > max_f64 {
-        return NearestF32::PosOverflow;
+    let max32 = f64::from(f32::MAX);
+    if sum > max32 || (sum.total_cmp(&max32).is_eq() && err > 0.0) {
+        return LatticePos::AbovePosMax;
     }
-    if v < -max_f64 {
-        return NearestF32::NegOverflow;
+    if sum < -max32 || (sum.total_cmp(&-max32).is_eq() && err < 0.0) {
+        return LatticePos::BelowNegMax;
     }
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "|v| <= f64::from(f32::MAX) guarantees finite f32 conversion"
+        reason = "|sum| <= f64::from(f32::MAX) guarantees finite f32 conversion"
     )]
-    NearestF32::Finite(normalize_zero_f32(v as f32))
+    let nearest = normalize_zero_f32(sum as f32);
+    let nearest_f64 = f64::from(nearest);
+    // Because `sum = rn64(lhs + rhs)` is round-to-nearest `f64` and `nearest_f64` is an exact
+    // `f64`, `sum < nearest_f64 => sum + err < nearest_f64` and `sum > nearest_f64 => sum + err > nearest_f64`;
+    // only equality inspects `err`.
+    let ord = if sum < nearest_f64 {
+        core::cmp::Ordering::Less
+    } else if sum > nearest_f64 {
+        core::cmp::Ordering::Greater
+    } else if err < 0.0 {
+        core::cmp::Ordering::Less
+    } else if err > 0.0 {
+        core::cmp::Ordering::Greater
+    } else {
+        core::cmp::Ordering::Equal
+    };
+    match ord {
+        core::cmp::Ordering::Equal => LatticePos::Exact(nearest),
+        core::cmp::Ordering::Greater => LatticePos::Between {
+            lo: nearest,
+            hi: normalize_zero_f32(nearest.next_up()),
+        },
+        core::cmp::Ordering::Less => LatticePos::Between {
+            lo: normalize_zero_f32(nearest.next_down()),
+            hi: nearest,
+        },
+    }
 }
 
-/// Returns `true` iff the `f64` sum `a + b` overflows the finite `f32` range.
+/// Returns `true` iff a single `f64` value exceeds the finite `f32` range (`|v| > f32::MAX`).
+#[inline]
+pub(crate) fn abs_value_overflows_f32(v: f64) -> bool {
+    !v.is_finite() || v.abs() > f64::from(f32::MAX)
+}
+
+/// Returns `true` iff the exact real sum `a + b` overflows the finite `f32` range.
 #[inline]
 pub(crate) fn abs_sum_overflows_f32(a: f64, b: f64) -> bool {
     matches!(
-        classify_nearest_f32(a + b),
-        NearestF32::NegOverflow | NearestF32::PosOverflow
+        classify_two_sum_f32(a, b),
+        LatticePos::BelowNegMax | LatticePos::AbovePosMax
     )
 }
 
-/// Directed lower bound on `f32` `x` satisfying `x > bound` (if `strict`) or `x >= bound`.
-#[inline]
-const fn lower_bound_ge_or_gt(bound: NearestF32, strict: bool) -> DirectedBound {
-    match bound {
-        NearestF32::NegOverflow => DirectedBound::Unbounded,
-        NearestF32::PosOverflow => DirectedBound::AlwaysFalse,
-        NearestF32::Finite(v) => DirectedBound::Bound(if strict {
-            RangeBound::excluded(v)
-        } else {
-            RangeBound::included(v)
-        }),
+impl LatticePos {
+    /// Directed lower bound on finite `f32` `x` satisfying `x > r` (if `strict`) or `x >= r`.
+    #[inline]
+    const fn ge_or_gt(self, strict: bool) -> DirectedBound {
+        match self {
+            Self::BelowNegMax => DirectedBound::Unbounded,
+            Self::AbovePosMax => DirectedBound::AlwaysFalse,
+            Self::Exact(v) => DirectedBound::Bound(if strict {
+                RangeBound::excluded(v)
+            } else {
+                RangeBound::included(v)
+            }),
+            Self::Between { hi, .. } => DirectedBound::Bound(RangeBound::included(hi)),
+        }
+    }
+
+    /// Directed upper bound on finite `f32` `x` satisfying `x < r` (if `strict`) or `x <= r`.
+    #[inline]
+    const fn le_or_lt(self, strict: bool) -> DirectedBound {
+        match self {
+            Self::AbovePosMax => DirectedBound::Unbounded,
+            Self::BelowNegMax => DirectedBound::AlwaysFalse,
+            Self::Exact(v) => DirectedBound::Bound(if strict {
+                RangeBound::excluded(v)
+            } else {
+                RangeBound::included(v)
+            }),
+            Self::Between { lo, .. } => DirectedBound::Bound(RangeBound::included(lo)),
+        }
+    }
+
+    /// Returns `Some(v)` iff this lattice position is an exact finite `f32` inside `domain`.
+    #[inline]
+    fn exact_in_domain(self, domain: FloatDomainSpec) -> Option<f32> {
+        match self {
+            Self::Exact(v) if domain.contains(v) => Some(v),
+            _ => None,
+        }
     }
 }
 
-/// Directed upper bound on `f32` `x` satisfying `x < bound` (if `strict`) or `x <= bound`.
-#[inline]
-const fn upper_bound_le_or_lt(bound: NearestF32, strict: bool) -> DirectedBound {
-    match bound {
-        NearestF32::PosOverflow => DirectedBound::Unbounded,
-        NearestF32::NegOverflow => DirectedBound::AlwaysFalse,
-        NearestF32::Finite(v) => DirectedBound::Bound(if strict {
-            RangeBound::excluded(v)
-        } else {
-            RangeBound::included(v)
-        }),
-    }
-}
-
-impl FloatAbsWindow {
+impl ExactFloatAbsWindow {
     #[inline]
     fn from_positive_tol(c: f64, d: f64) -> Self {
-        let c_f = classify_nearest_f32(c);
-        let lo = classify_nearest_f32(c - d);
-        let hi = classify_nearest_f32(c + d);
-        let collapse = match c_f {
-            NearestF32::Finite(c32) => {
-                let left_same = matches!(lo, NearestF32::Finite(v) if v.total_cmp(&c32).is_eq());
-                let right_same = matches!(hi, NearestF32::Finite(v) if v.total_cmp(&c32).is_eq());
-                match (left_same, right_same) {
-                    (true, true) => FloatWindowCollapse::Both(c32),
-                    (true, false) => FloatWindowCollapse::LeftOnly { c32, hi },
-                    (false, true) => FloatWindowCollapse::RightOnly { lo, c32 },
-                    (false, false) => FloatWindowCollapse::Neither,
-                }
-            }
-            NearestF32::NegOverflow | NearestF32::PosOverflow => FloatWindowCollapse::Neither,
-        };
-        Self { lo, hi, collapse }
+        Self {
+            lo: classify_two_sum_f32(c, -d),
+            hi: classify_two_sum_f32(c, d),
+        }
     }
 
     #[inline]
     const fn inner_bounds(self, strict: bool) -> (DirectedBound, DirectedBound) {
-        match self.collapse {
-            FloatWindowCollapse::Both(c32) => (
-                DirectedBound::Bound(RangeBound::included(c32)),
-                DirectedBound::Bound(RangeBound::included(c32)),
-            ),
-            FloatWindowCollapse::LeftOnly { c32, hi } => (
-                DirectedBound::Bound(RangeBound::included(c32)),
-                upper_bound_le_or_lt(hi, strict),
-            ),
-            FloatWindowCollapse::RightOnly { lo, c32 } => (
-                lower_bound_ge_or_gt(lo, strict),
-                DirectedBound::Bound(RangeBound::included(c32)),
-            ),
-            FloatWindowCollapse::Neither => (
-                lower_bound_ge_or_gt(self.lo, strict),
-                upper_bound_le_or_lt(self.hi, strict),
-            ),
-        }
+        (self.lo.ge_or_gt(strict), self.hi.le_or_lt(strict))
     }
 
     #[inline]
     const fn outer_bounds(self, strict: bool) -> (DirectedBound, DirectedBound) {
-        match self.collapse {
-            FloatWindowCollapse::Both(c32) => (
-                DirectedBound::Bound(RangeBound::excluded(c32)),
-                DirectedBound::Bound(RangeBound::excluded(c32)),
-            ),
-            FloatWindowCollapse::LeftOnly { c32, hi } => (
-                DirectedBound::Bound(RangeBound::excluded(c32)),
-                lower_bound_ge_or_gt(hi, strict),
-            ),
-            FloatWindowCollapse::RightOnly { lo, c32 } => (
-                upper_bound_le_or_lt(lo, strict),
-                DirectedBound::Bound(RangeBound::excluded(c32)),
-            ),
-            FloatWindowCollapse::Neither => (
-                upper_bound_le_or_lt(self.lo, strict),
-                lower_bound_ge_or_gt(self.hi, strict),
-            ),
-        }
+        (self.lo.le_or_lt(strict), self.hi.ge_or_gt(strict))
     }
 
     #[inline]
     fn eq_endpoints(self, domain: FloatDomainSpec) -> (Option<f32>, Option<f32>) {
-        let in_dom = |nf: NearestF32| match nf {
-            NearestF32::Finite(v) if domain.contains(v) => Some(v),
-            _ => None,
-        };
-        match self.collapse {
-            FloatWindowCollapse::Both(_) => (None, None),
-            FloatWindowCollapse::LeftOnly { hi, .. } => (None, in_dom(hi)),
-            FloatWindowCollapse::RightOnly { lo, .. } => (in_dom(lo), None),
-            FloatWindowCollapse::Neither => (in_dom(self.lo), in_dom(self.hi)),
-        }
+        (
+            self.lo.exact_in_domain(domain),
+            self.hi.exact_in_domain(domain),
+        )
     }
 }
 
-/// Lowers `ABS(<f32_field> - c) <op> d` using single-rounded nearest-`f32` endpoints with exact
-/// sub-ULP center preservation, intersected with [`FieldCapabilities::float_domain`]
+/// Lowers `ABS(<f32_field> - c) <op> d` using exact `f64`/Knuth `TwoSum` directed rounding onto
+/// the finite `f32` lattice, intersected with [`FieldCapabilities::float_domain`]
 /// (`INV-DSL-F32-EXACT-ORDER-4`, `INV-SPOT-1`, `INV-DSL-POSITIVE-ATOMIC-1`).
 fn lower_abs_float_expr<W>(abs: &AbsPredicate, scope: OptimizerUniverseScope, wrap: W) -> FilterExpr
 where
@@ -454,7 +438,7 @@ where
         return lower_abs_float_zero_tol(c, abs.op, domain, taut, wrap);
     }
 
-    let window = FloatAbsWindow::from_positive_tol(c, d);
+    let window = ExactFloatAbsWindow::from_positive_tol(c, d);
     match abs.op {
         CompOp::Le | CompOp::Lt => {
             let (lo_b, hi_b) = window.inner_bounds(abs.op == CompOp::Lt);
@@ -483,31 +467,31 @@ where
     Taut: FnOnce() -> FilterExpr,
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {
-    let c_f = classify_nearest_f32(c);
+    let c_pos = classify_two_sum_f32(c, 0.0);
     match op {
         CompOp::Lt => FilterExpr::Empty,
         CompOp::Ge => taut(),
-        CompOp::Le | CompOp::Eq => match c_f {
-            NearestF32::Finite(c32) if domain.contains(c32) => {
-                FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, c32)))
-            }
-            _ => FilterExpr::Empty,
+        CompOp::Le | CompOp::Eq => match c_pos.exact_in_domain(domain) {
+            Some(c32) => FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, c32))),
+            None => FilterExpr::Empty,
         },
-        CompOp::Ne => match c_f {
-            NearestF32::Finite(c32) if domain.contains(c32) => FilterExpr::Not(Box::new(
-                FilterExpr::Pred(wrap(NumericPredicate::compare(CompOp::Eq, c32))),
-            )),
-            _ => FilterExpr::All,
+        CompOp::Ne => match c_pos.exact_in_domain(domain) {
+            Some(c32) => FilterExpr::Not(Box::new(FilterExpr::Pred(wrap(
+                NumericPredicate::compare(CompOp::Eq, c32),
+            )))),
+            None => FilterExpr::All,
         },
-        CompOp::Gt => match c_f {
-            NearestF32::Finite(c32) => lower_abs_float_outer_bounds(
+        CompOp::Gt => match c_pos {
+            LatticePos::Exact(c32) => lower_abs_float_outer_bounds(
                 DirectedBound::Bound(RangeBound::excluded(c32)),
                 DirectedBound::Bound(RangeBound::excluded(c32)),
                 domain,
                 taut,
                 wrap,
             ),
-            NearestF32::NegOverflow | NearestF32::PosOverflow => taut(),
+            LatticePos::BelowNegMax | LatticePos::Between { .. } | LatticePos::AbovePosMax => {
+                taut()
+            }
         },
     }
 }
@@ -712,7 +696,11 @@ where
     }
 }
 
-fn lower_abs_float_eq<W>(window: FloatAbsWindow, domain: FloatDomainSpec, wrap: W) -> FilterExpr
+fn lower_abs_float_eq<W>(
+    window: ExactFloatAbsWindow,
+    domain: FloatDomainSpec,
+    wrap: W,
+) -> FilterExpr
 where
     W: Fn(NumericPredicate<f32>) -> FieldPredicate,
 {

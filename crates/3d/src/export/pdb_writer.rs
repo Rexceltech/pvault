@@ -7,7 +7,9 @@ use super::{
     sanitize_mmcif_entry_id, sanitize_structure_header_text,
 };
 use crate::pdb_residues::{encode_hybrid36_i32_4, encode_hybrid36_u32_5, residue_to_three_letter};
-use crate::sidechain::{PlacedHeavyAtom, reconstruct_residue_heavy_atoms};
+use crate::sidechain::{
+    PlacedHeavyAtom, extract_modeled_chi_radians_into, reconstruct_residue_heavy_atoms,
+};
 use pvault_core::types::DatasetProvenance;
 use std::fmt::Write as _;
 
@@ -46,16 +48,7 @@ pub fn format_pdb_with_provenance(spec: &PdbExportSpec<'_>) -> anyhow::Result<St
         let res_seq = base_seq.saturating_add(poly_off);
         let col_u16 = u16::try_from(idx).unwrap_or(u16::MAX);
 
-        let q_slice = spec.frame.chi_angles(idx);
-        let chis_opt = if q_slice.is_empty() {
-            None
-        } else {
-            let cnt = q_slice.len().min(4);
-            for (dst, q) in chi_buf.iter_mut().zip(q_slice.iter().take(cnt)) {
-                *dst = q.to_radians();
-            }
-            Some(&chi_buf[..cnt])
-        };
+        let chis_opt = extract_modeled_chi_radians_into(spec.frame, idx, &mut chi_buf);
 
         let res_atoms = reconstruct_residue_heavy_atoms(res, col_u16, bb, chis_opt);
         for atom in res_atoms.atom_slice() {

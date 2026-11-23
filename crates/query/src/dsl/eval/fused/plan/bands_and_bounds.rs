@@ -4,8 +4,9 @@ use crate::prosite::{
     MotifCompositionBounds, MotifTopologyImplication, PrositePattern, PrositeQueryExt,
 };
 use pvault_core::biophysics::{
-    BiophysicsMetric, CompiledBiophysPredicate, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind,
-    TerminusKind, TopologyComponentMask, member_cys_pct_q, quantize_u8_sign_preserving,
+    BiophysicsMetric, CompiledBiophysPredicate, MAX_RESIDUE_MASS_DA, Q74_C_TERM, Q74_N_TERM,
+    TERMINAL_WATER_MASS_DA, TerminalMetricKind, TerminusKind, TopologyComponentMask,
+    member_cys_pct_q, quantize_u8_sign_preserving,
 };
 use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::types::BiophysicsColumnId;
@@ -495,7 +496,7 @@ fn push_terminal_window_soa_bounds(
     compiled: &mut Vec<CompiledBiophysPredicate>,
     emission: TerminalSoaEmission<'_>,
 ) {
-    if tp.polarity.is_negated() {
+    if tp.polarity.is_negated() || max_l == 0 {
         return;
     }
     let mut emit = |cp: CompiledBiophysPredicate| match emission {
@@ -513,40 +514,27 @@ fn push_terminal_window_soa_bounds(
             let Some((g_min, g_max)) = tp.bounds.positive_bounds_f32(-4.5, 4.5) else {
                 return;
             };
-            if g_min > -4.45 {
-                let num_min = w_m * g_min - 4.5 * r_m;
-                let whole_min_opt = if num_min >= 0.0 {
-                    Some(num_min / max_l_f32)
-                } else if g_min > 0.0 {
-                    let min_w_canon = ((w_m * g_min) / 4.5).ceil().max(1.0);
-                    Some(num_min / (min_w_canon + r_m))
-                } else {
-                    None
-                };
-                if let Some(whole_min) = whole_min_opt {
-                    let safe_min = whole_min - 0.05;
-                    if safe_min > -4.45 {
-                        let pred = NumericPredicate::compare(CompOp::Ge, safe_min);
-                        emit(pred.compile_biophys_predicate(BiophysicsMetric::Gravy));
-                    }
+            // Sound canonical-denominator extrema (`INV-TERMINAL-SOA-SOUNDNESS`):
+            // For any canonical counts `w_c in [1, w_m]` and `r_c in [0, r_m]`,
+            // `(w_c * g_min - 4.5 * r_c) / (w_c + r_c) = g_min - ((g_min + 4.5) * r_c) / (w_c + r_c)`
+            // is strictly increasing in `w_c` and decreasing in `r_c`, attaining its global minimum
+            // at `(w_c = 1, r_c = r_m)`. When `g_min < 0` (or `g_min == 0 && r_m > 0`), an `X`-rich
+            // or all-`X` window can satisfy `term_gravy >= g_min` while whole-chain `gravy == -4.5`.
+            if g_min > 0.0 || (g_min == 0.0 && r_m == 0.0) {
+                let whole_min = (g_min - 4.5 * r_m) / (1.0 + r_m);
+                let safe_min = whole_min - 0.05;
+                if safe_min > -4.45 {
+                    let pred = NumericPredicate::compare(CompOp::Ge, safe_min);
+                    emit(pred.compile_biophys_predicate(BiophysicsMetric::Gravy));
                 }
             }
-            if g_max < 4.45 {
-                let num_max = w_m * g_max + 4.5 * r_m;
-                let whole_max_opt = if num_max <= 0.0 {
-                    Some(num_max / max_l_f32)
-                } else if g_max < 0.0 {
-                    let min_w_canon = ((w_m * (-g_max)) / 4.5).ceil().max(1.0);
-                    Some(num_max / (min_w_canon + r_m))
-                } else {
-                    None
-                };
-                if let Some(whole_max) = whole_max_opt {
-                    let safe_max = whole_max + 0.05;
-                    if safe_max < 4.45 {
-                        let pred = NumericPredicate::compare(CompOp::Le, safe_max);
-                        emit(pred.compile_biophys_predicate(BiophysicsMetric::Gravy));
-                    }
+            // Symmetric global maximum over `w_c in [1, w_m]`, `r_c in [0, r_m]` at `(w_c = 1, r_c = r_m)`.
+            if g_max < 0.0 || (g_max == 0.0 && r_m == 0.0) {
+                let whole_max = (g_max + 4.5 * r_m) / (1.0 + r_m);
+                let safe_max = whole_max + 0.05;
+                if safe_max < 4.45 {
+                    let pred = NumericPredicate::compare(CompOp::Le, safe_max);
+                    emit(pred.compile_biophys_predicate(BiophysicsMetric::Gravy));
                 }
             }
         }
@@ -658,7 +646,7 @@ fn push_length_normalized_motif_bounds(
     if bounds.min_trp_tyr > 0 || bounds.min_cys >= 2 {
         let min_ext =
             f32::from(bounds.min_trp_tyr) * 1_490.0 + f32::from(bounds.min_cys / 2) * 125.0;
-        let max_mw = max_l_f32 * 186.213 + 18.015_24;
+        let max_mw = max_l_f32 * MAX_RESIDUE_MASS_DA + TERMINAL_WATER_MASS_DA;
         let q = quantize_u8_sign_preserving(min_ext / max_mw, 50.0, 255);
         push_synthetic_motif_pred(
             compiled,

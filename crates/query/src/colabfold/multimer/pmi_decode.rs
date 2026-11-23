@@ -531,21 +531,27 @@ pub(super) fn extract_reference_column_residues(
     }
 }
 
+/// Maximum number of unordered chain-pair PMI blocks retained per multimer
+/// (`C(8, 2) = 28`, covering 100% of all chain pairs up to `MAX_COLABFOLD_CHAINS = 8`).
+const MAX_PMI_CHAIN_PAIRS: usize = 28;
+
 /// Lightweight inter-chain co-evolutionary Pointwise Mutual Information (`PMI` + `APC`) model
-/// trained on unambiguous/operon seed rows across conserved anchor columns (`INV-MULTIMER-FLAT-CSR-3`).
+/// trained on unambiguous/operon seed rows across conserved anchor columns (`INV-MULTIMER-FLAT-CSR-3`,
+/// `INV-MUL-PMI-ZERO-FLOOR-ALLPAIRS-7`).
 pub(super) struct InterChainPmiModel {
     /// Global column indices (`0..total_q_len`) of selected anchor positions per chain.
     chain_anchor_cols: Vec<Vec<usize>>,
-    /// Adjacent chain pair `(m, m + 1)` anchor-pair APC-corrected PMI weights and marginal log-odds tables.
-    pair_blocks: Vec<AdjacentChainPmiBlock>,
+    /// Unordered chain pair `(m1, m2)` (`0 <= m1 < m2 < num_chains`) anchor-pair leave-pair-out
+    /// APC-corrected PMI weights and marginal log-odds tables.
+    pair_blocks: Vec<ChainPairPmiBlock>,
 }
 
-struct AdjacentChainPmiBlock {
+struct ChainPairPmiBlock {
     cols_left: Vec<usize>,
     cols_right: Vec<usize>,
     /// Flat `cols_left.len() * cols_right.len() * 400` log-odds PMI matrix indexed by `((i * n_r + j) * 20 + a) * 20 + b`.
     pmi_lut: Vec<f32>,
-    /// APC-corrected pair coupling weight `MI_APC(i, j)` per `(i, j)` anchor pair.
+    /// Leave-pair-out APC-corrected pair coupling weight `max(0, MI(i, j) - APC_excl(i, j))` per `(i, j)` anchor pair.
     pair_weights: Vec<f32>,
 }
 
@@ -570,15 +576,23 @@ impl InterChainPmiModel {
             col_offset += c_len;
         }
 
-        let mut pair_blocks = Vec::with_capacity(chains.len().saturating_sub(1));
-        for m in 0..chains.len().saturating_sub(1) {
-            pair_blocks.push(Self::build_adjacent_block(
-                &matrix,
-                n_rows,
-                total_q_len,
-                &chain_anchor_cols[m],
-                &chain_anchor_cols[m + 1],
-            ));
+        let num_chains = chains.len();
+        let total_pairs = num_chains.saturating_mul(num_chains.saturating_sub(1)) / 2;
+        let mut pair_blocks = Vec::with_capacity(total_pairs.min(MAX_PMI_CHAIN_PAIRS));
+        'outer: for sep in 1..num_chains {
+            for m1 in 0..(num_chains - sep) {
+                if pair_blocks.len() >= MAX_PMI_CHAIN_PAIRS {
+                    break 'outer;
+                }
+                let m2 = m1 + sep;
+                pair_blocks.push(Self::build_chain_pair_block(
+                    &matrix,
+                    n_rows,
+                    total_q_len,
+                    &chain_anchor_cols[m1],
+                    &chain_anchor_cols[m2],
+                ));
+            }
         }
 
         Self {
@@ -587,17 +601,25 @@ impl InterChainPmiModel {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn pair_block_weights(&self) -> Vec<&[f32]> {
+        self.pair_blocks
+            .iter()
+            .map(|b| b.pair_weights.as_slice())
+            .collect()
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         reason = "Anchor counts <= 16 and row counts <= 16,384 fit in f32"
     )]
-    fn build_adjacent_block(
+    fn build_chain_pair_block(
         matrix: &[u8],
         n_rows: usize,
         stride: usize,
         cols_left: &[usize],
         cols_right: &[usize],
-    ) -> AdjacentChainPmiBlock {
+    ) -> ChainPairPmiBlock {
         let n_l = cols_left.len();
         let n_r = cols_right.len();
         let n_pairs = n_l * n_r;
@@ -627,17 +649,23 @@ impl InterChainPmiModel {
                 if valid_n < 4 {
                     continue;
                 }
-                let denom = (valid_n as f32) + 4.0;
+                let n_f = valid_n as f32;
+                let inv_n = 1.0 / n_f;
+                let denom = n_f + 4.0;
                 let mut mi_sum = 0.0f32;
                 for a in 0..20 {
                     let p_a = (f32::from(counts_l[a]) + 0.2) / denom;
+                    let emp_a = f32::from(counts_l[a]);
                     for b in 0..20 {
                         let p_b = (f32::from(counts_r[b]) + 0.2) / denom;
-                        let p_ab = (f32::from(joint[a * 20 + b]) + 0.01) / denom;
+                        let j_ab = joint[a * 20 + b];
+                        let p_ab = (f32::from(j_ab) + 0.01) / denom;
                         let pmi = (p_ab / (p_a * p_b)).log2().clamp(-2.0, 2.0);
                         pmi_lut[lut_base + a * 20 + b] = pmi;
-                        if joint[a * 20 + b] > 0 {
-                            mi_sum += p_ab * pmi;
+                        if j_ab > 0 {
+                            let emp_ab = f32::from(j_ab);
+                            let emp_b = f32::from(counts_r[b]);
+                            mi_sum += (emp_ab * inv_n) * ((emp_ab * n_f) / (emp_a * emp_b)).log2();
                         }
                     }
                 }
@@ -645,48 +673,8 @@ impl InterChainPmiModel {
             }
         }
 
-        // Average Product Correction (Dunn et al., 2008): MI_APC(i, j) = MI(i, j) - (MI(i, .) * MI(., j)) / MI(., .)
-        let mut mean_l = vec![0.0f32; n_l];
-        let mut mean_r = vec![0.0f32; n_r];
-        let mut total_mi = 0.0f32;
-        for i in 0..n_l {
-            for j in 0..n_r {
-                let v = raw_mi[i * n_r + j];
-                mean_l[i] += v;
-                mean_r[j] += v;
-                total_mi += v;
-            }
-        }
-        if n_r > 0 {
-            for v in &mut mean_l {
-                *v /= n_r as f32;
-            }
-        }
-        if n_l > 0 {
-            for v in &mut mean_r {
-                *v /= n_l as f32;
-            }
-        }
-        let global_mean = if n_pairs > 0 {
-            total_mi / (n_pairs as f32)
-        } else {
-            0.0
-        };
-
-        let mut pair_weights = vec![0.0f32; n_pairs];
-        for (i, &ml) in mean_l.iter().enumerate() {
-            for (j, &mr) in mean_r.iter().enumerate() {
-                let idx = i * n_r + j;
-                let apc = if global_mean > 1e-6 {
-                    (ml * mr) / global_mean
-                } else {
-                    0.0
-                };
-                pair_weights[idx] = (raw_mi[idx] - apc).max(0.05);
-            }
-        }
-
-        AdjacentChainPmiBlock {
+        let pair_weights = compute_leave_pair_out_apc_weights(&raw_mi, n_l, n_r);
+        ChainPairPmiBlock {
             cols_left: cols_left.to_vec(),
             cols_right: cols_right.to_vec(),
             pmi_lut,
@@ -712,6 +700,9 @@ impl InterChainPmiModel {
                     }
                     let pair_idx = i * n_r + j;
                     let w = block.pair_weights[pair_idx];
+                    if w <= 0.0 {
+                        continue;
+                    }
                     let pmi = block.pmi_lut[pair_idx * 400 + a * 20 + b];
                     total_score += w * pmi;
                     total_weight += w;
@@ -724,6 +715,62 @@ impl InterChainPmiModel {
             0.0
         }
     }
+}
+
+/// Computes leave-pair-out rectangular Average Product Correction (`INV-MUL-PMI-ZERO-FLOOR-ALLPAIRS-7`,
+/// Dunn et al. 2008): excludes `(i, j)` from its own row, column, and off-cross global means so
+/// isolated true contacts are never self-annihilated while uniform/rank-1 phylogenetic background
+/// `M_{i,j} = u_i v_j` cancels to exact `0.0` with zero artificial floor.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Anchor counts n_l, n_r <= 16 fit exactly in f32 mantissa"
+)]
+pub(super) fn compute_leave_pair_out_apc_weights(
+    raw_mi: &[f32],
+    n_l: usize,
+    n_r: usize,
+) -> Vec<f32> {
+    let n_pairs = n_l * n_r;
+    if n_pairs == 0 {
+        return Vec::new();
+    }
+    if n_l < 2 || n_r < 2 {
+        return raw_mi.iter().map(|&v| v.max(0.0)).collect();
+    }
+
+    let mut row_sums = vec![0.0f32; n_l];
+    let mut col_sums = vec![0.0f32; n_r];
+    let mut total_sum = 0.0f32;
+    for i in 0..n_l {
+        for j in 0..n_r {
+            let v = raw_mi[i * n_r + j];
+            row_sums[i] += v;
+            col_sums[j] += v;
+            total_sum += v;
+        }
+    }
+
+    let inv_nr_excl = 1.0 / ((n_r - 1) as f32);
+    let inv_nl_excl = 1.0 / ((n_l - 1) as f32);
+    let inv_global_excl = inv_nl_excl * inv_nr_excl;
+    let mut pair_weights = vec![0.0f32; n_pairs];
+
+    for (i, &r_sum) in row_sums.iter().enumerate() {
+        for (j, &c_sum) in col_sums.iter().enumerate() {
+            let idx = i * n_r + j;
+            let m_ij = raw_mi[idx];
+            let m_l_excl = (r_sum - m_ij).max(0.0) * inv_nr_excl;
+            let m_r_excl = (c_sum - m_ij).max(0.0) * inv_nl_excl;
+            let global_excl = (total_sum - r_sum - c_sum + m_ij).max(0.0) * inv_global_excl;
+            let apc = if global_excl > 1e-6 {
+                (m_l_excl * m_r_excl) / global_excl
+            } else {
+                0.0
+            };
+            pair_weights[idx] = (m_ij - apc).max(0.0);
+        }
+    }
+    pair_weights
 }
 
 #[expect(

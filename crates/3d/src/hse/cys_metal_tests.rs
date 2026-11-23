@@ -647,4 +647,43 @@ fn d3_1_interchain_disulfide_exclude_mask_mutated_partner_and_audit() {
         spots[6].cys_redox_state,
         Some(CysRedoxState::DisulfideBridged)
     );
+
+    // 4. Verified inter-chain disulfide Cys B7 must win over proximity-based holo-metal claiming
+    //    (e.g., hexameric Zn-insulin 3W7Y where Zn near His B10 also touches Cys B7), preserving
+    //    B7 <-> A7 covalent symmetry while still reserving His B10 as metal-coordinated (`INV-S1B-3`).
+    let mut seq_b = fx.seq_b.clone();
+    seq_b[12] = Residue::H; // His B10-like Zn ligand nearby
+    let mut ic_mask_b = vec![false; 16];
+    ic_mask_b[9] = true; // Cys B7 verified inter-chain disulfide partner of Cys A7
+    let mut holo_metal_mask_b = vec![false; 16];
+    holo_metal_mask_b[9] = true; // Spurious Zn proximity hit on Cys B7
+    holo_metal_mask_b[12] = true; // True Zn ligand His B10
+
+    let (spots_b, sum_b) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq_b),
+        chi_frame: Some(&fx.frame_b),
+        interchain_disulfide_mask: Some(&ic_mask_b),
+        motif_metal_ligand_mask: Some(&holo_metal_mask_b),
+        ..HseSapInput::new(&fx.atoms_b)
+    });
+    assert_eq!(
+        spots_b[9].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged),
+        "Verified inter-chain disulfide Cys B7 must remain DisulfideBridged, not MetalCoordinated"
+    );
+    assert_eq!(sum_b.interchain_disulfide_cysteines_count, 1);
+    assert_eq!(sum_b.metal_coordinated_cysteines_count, 0);
+    let metal_pos_1based: Vec<u16> = sum_b
+        .metal_coordinated_residues
+        .iter()
+        .map(|p| p.get())
+        .collect();
+    assert!(
+        !metal_pos_1based.contains(&10),
+        "Inter-chain disulfide Cys B7 (1-based pos 10) must not be claimed into metal_coordinated_residues: {metal_pos_1based:?}"
+    );
+    assert!(
+        metal_pos_1based.contains(&13),
+        "Adjacent Zn ligand His (1-based pos 13) must remain protected in metal_coordinated_residues: {metal_pos_1based:?}"
+    );
 }

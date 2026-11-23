@@ -479,6 +479,7 @@ pub(super) fn apply_motif_metal_ligand_mask(
         if !mask[i]
             || is_mask_set(input.topology_exclude_mask, i)
             || !matches!(seq[i], Residue::C | Residue::H)
+            || per_residue_state[i].is_some()
         {
             continue;
         }

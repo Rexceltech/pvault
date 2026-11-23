@@ -145,6 +145,7 @@ pub(super) struct ResidueAccumulatorKey {
 pub(super) struct ResidueAtomHeader {
     pub(super) key: ResidueAccumulatorKey,
     pub(super) alt_loc: u8,
+    pub(super) occ_q: u16,
     pub(super) residue: Residue,
 }
 
@@ -164,6 +165,44 @@ pub(super) const fn normalize_alt_loc_byte(altloc: &[u8]) -> u8 {
 #[inline]
 const fn is_preferred_primary_alt_loc(alt: u8) -> bool {
     matches!(alt, b'A' | b'1')
+}
+
+/// Quantizes crystallographic occupancy (`[0.0, 1.0]`) into deterministic basis points (`0..=10_000`),
+/// mapping non-finite, `<= 0.0`, or unannotated values to `0` (`INV-S1B-7`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped value in [0.0, 10_000.0] fits losslessly in u16"
+)]
+pub(super) fn quantize_occupancy_bps(occ: f32) -> u16 {
+    if occ.is_finite() && occ > 0.0 {
+        (occ.clamp(0.0, 1.0) * 10_000.0).round() as u16
+    } else {
+        0
+    }
+}
+
+/// Pure lexicographic total-order rank key for non-blank `altLoc` conformer selection (`INV-S1B-7`):
+/// `(occ_q, is_preferred_primary, Reverse(alt_loc))` — higher key strictly wins.
+#[inline]
+const fn alt_loc_rank_key(alt_loc: u8, occ_q: u16) -> (u16, bool, core::cmp::Reverse<u8>) {
+    (
+        occ_q,
+        is_preferred_primary_alt_loc(alt_loc),
+        core::cmp::Reverse(alt_loc),
+    )
+}
+
+#[inline]
+fn should_upgrade_alt_loc(
+    locked_alt: u8,
+    locked_occ_q: u16,
+    cand_alt: u8,
+    cand_occ_q: u16,
+) -> bool {
+    alt_loc_rank_key(cand_alt, cand_occ_q) > alt_loc_rank_key(locked_alt, locked_occ_q)
 }
 
 /// Returns `true` if `bytes` is a sulfur sidechain heavy atom name (`SG` in Cys, `SD` in Met).
@@ -288,6 +327,7 @@ pub struct ResidueAtomAccumulator {
     pub sidechain_is_sulfur_mask: u8,
     pub present_mask: u8,
     pub locked_alt_loc: u8,
+    pub locked_alt_occ_q: u16,
     pub backbone_nonblank_mask: u8,
     pub chi_nonblank_mask: u8,
     pub sidechain_nonblank_mask: u8,
@@ -322,6 +362,7 @@ impl ResidueAtomAccumulator {
             sidechain_is_sulfur_mask: 0,
             present_mask: 0,
             locked_alt_loc: b' ',
+            locked_alt_occ_q: 0,
             backbone_nonblank_mask: 0,
             chi_nonblank_mask: 0,
             sidechain_nonblank_mask: 0,
@@ -342,24 +383,35 @@ impl ResidueAtomAccumulator {
         }
     }
 
-    /// Evaluates per-residue `altLoc` conformer compatibility and upgrades a secondary-locked
-    /// residue (e.g. `'B'` seen before `'A'`) to preferred primary (`'A'` or `'1'`) while retaining
-    /// any shared blank `' '` atoms (`INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+    /// Evaluates per-residue `altLoc` conformer compatibility under the strict total-order key
+    /// `(occ_q, is_preferred_primary, Reverse(alt_loc))`, upgrading conformers atomically
+    /// (including `self.residue` for microheterogeneity sites) while retaining shared blank `' '`
+    /// atoms (`INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`, `INV-S1B-7`).
     #[inline]
-    fn accept_or_upgrade_alt_loc(&mut self, alt_loc: u8) -> bool {
+    fn accept_or_upgrade_alt_loc(
+        &mut self,
+        alt_loc: u8,
+        occ_q: u16,
+        residue_opt: Option<Residue>,
+    ) -> bool {
         if alt_loc == b' ' {
             return true;
         }
         if self.locked_alt_loc == b' ' {
             self.locked_alt_loc = alt_loc;
+            self.locked_alt_occ_q = occ_q;
+            if let Some(res) = residue_opt {
+                self.residue = res;
+            }
             return true;
         }
         if self.locked_alt_loc == alt_loc {
+            if occ_q > self.locked_alt_occ_q {
+                self.locked_alt_occ_q = occ_q;
+            }
             return true;
         }
-        if is_preferred_primary_alt_loc(alt_loc)
-            && !is_preferred_primary_alt_loc(self.locked_alt_loc)
-        {
+        if should_upgrade_alt_loc(self.locked_alt_loc, self.locked_alt_occ_q, alt_loc, occ_q) {
             self.present_mask &= !self.backbone_nonblank_mask;
             if (self.backbone_nonblank_mask & BackboneAtomSlot::Ca.bit()) != 0 {
                 self.ca_b_factor = 0.0;
@@ -390,6 +442,10 @@ impl ResidueAtomAccumulator {
                 self.sidechain_nonblank_mask = 0;
             }
             self.locked_alt_loc = alt_loc;
+            self.locked_alt_occ_q = occ_q;
+            if let Some(res) = residue_opt {
+                self.residue = res;
+            }
             return true;
         }
         false
@@ -397,18 +453,17 @@ impl ResidueAtomAccumulator {
 
     #[inline]
     #[must_use]
-    pub(super) const fn will_accept_backbone_slot(
+    pub(super) fn will_accept_backbone_slot(
         &self,
         alt_loc: u8,
+        occ_q: u16,
         slot: BackboneAtomSlot,
     ) -> bool {
         let bit = slot.bit();
         if alt_loc == b' ' || self.locked_alt_loc == b' ' || self.locked_alt_loc == alt_loc {
             return (self.present_mask & bit) == 0;
         }
-        if is_preferred_primary_alt_loc(alt_loc)
-            && !is_preferred_primary_alt_loc(self.locked_alt_loc)
-        {
+        if should_upgrade_alt_loc(self.locked_alt_loc, self.locked_alt_occ_q, alt_loc, occ_q) {
             return ((self.present_mask & !self.backbone_nonblank_mask) & bit) == 0;
         }
         false
@@ -416,7 +471,7 @@ impl ResidueAtomAccumulator {
 
     #[inline]
     pub fn record_atom(&mut self, slot: BackboneAtomSlot, xyz: [f32; 3], b_factor: f32) {
-        self.record_atom_with_alt(b' ', slot, xyz, b_factor);
+        self.record_atom_with_alt_occ_res(b' ', 0, None, slot, xyz, b_factor);
     }
 
     #[inline]
@@ -427,12 +482,25 @@ impl ResidueAtomAccumulator {
         xyz: [f32; 3],
         b_factor: f32,
     ) {
-        if !self.accept_or_upgrade_alt_loc(alt_loc) {
+        self.record_atom_with_alt_occ_res(alt_loc, 0, None, slot, xyz, b_factor);
+    }
+
+    #[inline]
+    pub(super) fn record_atom_with_alt_occ_res(
+        &mut self,
+        alt_loc: u8,
+        occ_q: u16,
+        residue: Option<Residue>,
+        slot: BackboneAtomSlot,
+        xyz: [f32; 3],
+        b_factor: f32,
+    ) {
+        if !self.accept_or_upgrade_alt_loc(alt_loc, occ_q, residue) {
             return;
         }
         let bit = slot.bit();
         // Keep the first compatible occurrence (e.g. "O" over "OXT"), ensuring CA B-factor / pLDDT
-        // extraction is invariant to atom row order while upgrading 'B' -> 'A' deterministically.
+        // extraction is invariant to atom row order while upgrading conformers deterministically.
         if (self.present_mask & bit) == 0 {
             self.coords[slot as usize] = xyz;
             self.present_mask |= bit;
@@ -451,12 +519,24 @@ impl ResidueAtomAccumulator {
 
     #[inline]
     pub fn record_chi_atom(&mut self, slot: ChiAtomSlot, xyz: [f32; 3]) {
-        self.record_chi_atom_with_alt(b' ', slot, xyz);
+        self.record_chi_atom_with_alt_occ_res(b' ', 0, None, slot, xyz);
     }
 
     #[inline]
     pub fn record_chi_atom_with_alt(&mut self, alt_loc: u8, slot: ChiAtomSlot, xyz: [f32; 3]) {
-        if !self.accept_or_upgrade_alt_loc(alt_loc) {
+        self.record_chi_atom_with_alt_occ_res(alt_loc, 0, None, slot, xyz);
+    }
+
+    #[inline]
+    pub(super) fn record_chi_atom_with_alt_occ_res(
+        &mut self,
+        alt_loc: u8,
+        occ_q: u16,
+        residue: Option<Residue>,
+        slot: ChiAtomSlot,
+        xyz: [f32; 3],
+    ) {
+        if !self.accept_or_upgrade_alt_loc(alt_loc, occ_q, residue) {
             return;
         }
         // In wwPDB CCD, `SE` is the delta selenium in Selenomethionine (`MSE` -> `Residue::M`)
@@ -478,12 +558,12 @@ impl ResidueAtomAccumulator {
 
     #[inline]
     pub fn record_sidechain_atom(&mut self, xyz: [f32; 3]) {
-        self.record_sidechain_atom_with_alt_and_sulfur(b' ', xyz, false);
+        self.record_sidechain_atom_with_alt_occ_res(b' ', 0, None, xyz, false);
     }
 
     #[inline]
     pub fn record_sidechain_atom_with_alt(&mut self, alt_loc: u8, xyz: [f32; 3]) {
-        self.record_sidechain_atom_with_alt_and_sulfur(alt_loc, xyz, false);
+        self.record_sidechain_atom_with_alt_occ_res(alt_loc, 0, None, xyz, false);
     }
 
     #[inline]
@@ -493,7 +573,19 @@ impl ResidueAtomAccumulator {
         xyz: [f32; 3],
         is_sulfur: bool,
     ) {
-        if !self.accept_or_upgrade_alt_loc(alt_loc) {
+        self.record_sidechain_atom_with_alt_occ_res(alt_loc, 0, None, xyz, is_sulfur);
+    }
+
+    #[inline]
+    pub(super) fn record_sidechain_atom_with_alt_occ_res(
+        &mut self,
+        alt_loc: u8,
+        occ_q: u16,
+        residue: Option<Residue>,
+        xyz: [f32; 3],
+        is_sulfur: bool,
+    ) {
+        if !self.accept_or_upgrade_alt_loc(alt_loc, occ_q, residue) {
             return;
         }
         let idx = self.sidechain_count as usize;
