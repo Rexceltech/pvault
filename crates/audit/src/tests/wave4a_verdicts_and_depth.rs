@@ -207,6 +207,7 @@ fn run_diags_with_completeness(
         domain_completeness,
         linker_eval: &linker_eval,
         crop_abstention_reason: None,
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
         is_cropped_slice: false,
     })
 }
