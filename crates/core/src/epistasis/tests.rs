@@ -2106,3 +2106,106 @@ fn test_s3a_empirical_plan7_insertion_counts_and_pvep_slot21_roundtrip() {
     bad_trail[word0_off + 8..word0_off + 16].copy_from_slice(&1u64.to_le_bytes());
     assert!(HoistedClusterEpistasisTable::decode_wire_bytes(&bad_trail).is_err());
 }
+
+#[test]
+fn test_p0_3_windowed_dms_double_mutants_strictly_inside_window() {
+    let centroid = parse_test_aa("MAACDEFGHIKLMNPQRSTV");
+    let mut rows = Vec::with_capacity(120);
+    for r in 0..120 {
+        let mut row = centroid.clone();
+        if r % 2 == 0 {
+            // In-window pair (0, 5) — both inside 1-based window [1..=7]
+            row[0] = Residue::V;
+            row[5] = Residue::Y;
+            // Cross-boundary pair (1, 14) — col 1 inside [1..=7], col 14 strictly OUTSIDE [1..=7]
+            row[1] = Residue::K;
+            row[14] = Residue::D;
+        }
+        rows.push(row);
+    }
+    let table = build_contact_gated_table_from_rows(&centroid, &rows, &[(0, 5), (1, 14)], None);
+    let dms = table
+        .scan_windowed_dms(Some(&centroid), 1, 7, 20)
+        .expect("windowed dms [1..=7]");
+    assert!(
+        !dms.top_double_mutants.is_empty(),
+        "expected in-window coupled pair (1, 6) to produce double mutants"
+    );
+    for dm in &dms.top_double_mutants {
+        let p1 = dm.centroid_col_i.get();
+        let p2 = dm.centroid_col_j.get();
+        assert!(
+            (1..=7).contains(&p1) && (1..=7).contains(&p2),
+            "P0-3 invariant violated: double mutant {} leaked outside window [1..=7] ({p1}, {p2})",
+            dm.mutation_code
+        );
+    }
+}
+
+#[test]
+fn test_p2_3_parent_anchored_batch_mutated_sites_and_nucleotide_like_defect() {
+    let centroid = parse_test_aa("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG");
+    // WT parent diverges from centroid at 4 positions (5, 10, 20, 30) — still >90% identical.
+    let mut wt_parent = centroid.clone();
+    wt_parent[5] = Residue::V;
+    wt_parent[10] = Residue::K;
+    wt_parent[20] = Residue::K;
+    wt_parent[30] = Residue::D;
+
+    let mut single_mut = wt_parent.clone();
+    single_mut[15] = Residue::W;
+
+    let to_str =
+        |s: &[Residue]| -> String { s.iter().map(|r| char::from(r.to_ascii_upper())).collect() };
+    let wt_str = to_str(&wt_parent);
+    let single_str = to_str(&single_mut);
+    let m_dna_str = "MATGCGTACGTACGTTAGCTAGCTAGCATGCGTACGTACGTTAGCTAGCT";
+
+    let rows = vec![centroid.clone(); 100];
+    let table = build_contact_gated_table_from_rows(&centroid, &rows, &[], None);
+    let candidates = vec![
+        format!("wt_parent:{wt_str}"),
+        format!("single_mut:{single_str}"),
+        format!("m_dna_bad:{m_dna_str}"),
+    ];
+    let lb = table
+        .evaluate_construct_batch_with_options(
+            &candidates,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ContextualParent(&wt_parent),
+                reference_envelope: None,
+            },
+        )
+        .expect("rank batch with parent");
+
+    let wt_row = lb
+        .iter()
+        .find(|r| r.construct_label == "wt_parent")
+        .expect("wt_parent row");
+    assert_eq!(wt_row.ranking_mode, BatchRankingMode::ParentAnchored);
+    assert_eq!(
+        wt_row.mutated_sites, 0,
+        "P2-3: WT parent in ParentAnchored mode must report 0 parent-relative mutated_sites (not centroid diffs)"
+    );
+    assert!(wt_row.composite_score.abs() < 1e-4);
+
+    let single_row = lb
+        .iter()
+        .find(|r| r.construct_label == "single_mut")
+        .expect("single_mut row");
+    assert_eq!(
+        single_row.mutated_sites, 1,
+        "P2-3: single point mutant relative to WT parent must report mutated_sites == 1"
+    );
+
+    let dna_row = lb
+        .iter()
+        .find(|r| r.construct_label == "m_dna_bad")
+        .expect("m_dna_bad row");
+    assert_eq!(
+        dna_row.top_defect.as_str(),
+        "NUCLEOTIDE_LIKE",
+        "P2-3: M-prefixed DNA batch candidate must be flagged NUCLEOTIDE_LIKE"
+    );
+    assert!(dna_row.is_unaligned_outlier);
+}

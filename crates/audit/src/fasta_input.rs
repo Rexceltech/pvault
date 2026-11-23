@@ -215,10 +215,6 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
     raw_records
 }
 
-/// Minimum sequence length (`15`) required before applying the information-theoretic nucleotide
-/// classifier (`INV-W1A-NT-INFO-1`).
-const MIN_NUCLEOTIDE_DETECT_LEN: usize = 15;
-
 /// Minimum canonical amino-acid count required when a chain of length `>= 15` contains ambiguous
 /// `X/B/Z/J/O` residues (`INV-W1A-X-GUARD-3LAYER-2`).
 const MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS: usize = 15;
@@ -322,96 +318,9 @@ impl ParsedChainAnomalyStats {
     }
 }
 
-/// Information-theoretic nucleotide-vs-protein detector (`INV-W1A-NT-INFO-1`).
-///
-/// Requires ALL five conditions simultaneously:
-/// 1. `residues.len() >= 15`.
-/// 2. Leading residue is not initiator Methionine `M`.
-/// 3. `{A, C, G, T, U, N}` purity is `100%` for `15 <= len < 30` and `>= 98%` for `len >= 30`.
-/// 4. 4-state canonical base Shannon entropy (`{A, C, G, T∪U}`) satisfies `H > 1.0` bit
-///    (mathematically rejecting all homopolymers `H = 0` and 2-letter repeats `H <= 1.0`).
-/// 5. Positive Neyman-Pearson log-likelihood ratio `sum log2(p_NT(x) / p_AA(x)) > 0`
-///    against Swiss-Prot / Robinson-Robinson background amino-acid frequencies (`BLOSUM62_BG_PROBS`).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Residue counts are bounded by MAX_AUDIT_RESIDUES (16,384) and fit exactly in f64 mantissa"
-)]
-fn evaluate_nucleotide_like_sequence(residues: &[Residue]) -> Option<(usize, f64, f64)> {
-    let len = residues.len();
-    if len < MIN_NUCLEOTIDE_DETECT_LEN || residues.first().copied() == Some(Residue::M) {
-        return None;
-    }
-    let mut a_cnt = 0usize;
-    let mut c_cnt = 0usize;
-    let mut g_cnt = 0usize;
-    let mut t_cnt = 0usize;
-    let mut u_cnt = 0usize;
-    let mut n_cnt = 0usize;
-    for &res in residues {
-        match res {
-            Residue::A => a_cnt += 1,
-            Residue::C => c_cnt += 1,
-            Residue::G => g_cnt += 1,
-            Residue::T => t_cnt += 1,
-            Residue::U => u_cnt += 1,
-            Residue::N => n_cnt += 1,
-            _ => {}
-        }
-    }
-    let nt_count = a_cnt + c_cnt + g_cnt + t_cnt + u_cnt + n_cnt;
-    let purity_ok = if len < 30 {
-        nt_count == len
-    } else {
-        nt_count.saturating_mul(100) >= len.saturating_mul(98)
-    };
-    if !purity_ok {
-        return None;
-    }
-
-    let canon_counts = [a_cnt, c_cnt, g_cnt, t_cnt + u_cnt];
-    let canon_total: usize = canon_counts.iter().sum();
-    if canon_total == 0 {
-        return None;
-    }
-    let inv_canon = 1.0 / (canon_total as f64);
-    let mut entropy_bits = 0.0f64;
-    for cnt in canon_counts {
-        if cnt > 0 {
-            let p = (cnt as f64) * inv_canon;
-            entropy_bits -= p * p.log2();
-        }
-    }
-    if entropy_bits <= 1.0 {
-        return None;
-    }
-
-    let is_rna = u_cnt > t_cnt;
-    let mut llr_bits = 0.0f64;
-    for &res in residues {
-        let p_nt: f64 = match res {
-            Residue::A | Residue::C | Residue::G => 0.2475,
-            Residue::T => {
-                if is_rna {
-                    5e-5
-                } else {
-                    0.2475
-                }
-            }
-            Residue::U => {
-                if is_rna {
-                    0.2475
-                } else {
-                    5e-5
-                }
-            }
-            Residue::N => 0.009,
-            _ => 5e-5,
-        };
-        let p_aa = f64::from(pvault_core::blosum::BLOSUM62_BG_PROBS[res.as_usize()]).max(1e-6);
-        llr_bits += (p_nt / p_aa).log2();
-    }
-    (llr_bits > 0.0).then_some((nt_count, entropy_bits, llr_bits))
-}
+/// Minimum residue length (`10 aa`) for globular protein folding, topology, hydropathy, and
+/// isoelectric buffer auditing (`INV-P2-7-ULTRA-SHORT-PEPTIDE`).
+pub(crate) const MIN_PROTEIN_AUDIT_PEPTIDE_LEN: usize = 10;
 
 fn append_parsed_chain_anomaly_diagnostics(
     chain_id_1based: u32,
@@ -505,7 +414,45 @@ fn append_parsed_chain_sequence_anomalies(
             ),
         );
     }
-    if let Some((nt_count, entropy_bits, llr_bits)) = evaluate_nucleotide_like_sequence(residues) {
+    append_short_peptide_and_nucleotide_anomalies(
+        chain_id_1based,
+        hdr,
+        residues,
+        is_excessively_ambiguous,
+        diagnostics,
+    );
+}
+
+fn append_short_peptide_and_nucleotide_anomalies(
+    chain_id_1based: u32,
+    hdr: &str,
+    residues: &[Residue],
+    is_excessively_ambiguous: bool,
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let residues_len = residues.len();
+    if !is_excessively_ambiguous && (1..MIN_PROTEIN_AUDIT_PEPTIDE_LEN).contains(&residues_len) {
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                Some(chain_id_1based),
+                hdr,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::InputValidation,
+                pvault_core::types::ConstructSpan1::from_raw_1based(
+                    1,
+                    u16::try_from(residues_len).unwrap_or(u16::MAX),
+                ),
+                AuditDiagnosticCode::TooShortPeptide,
+                format!(
+                    "Chain '{hdr}' is an ultra-short peptide ({residues_len} aa < {MIN_PROTEIN_AUDIT_PEPTIDE_LEN} aa minimum); globular folding, topology, hydropathy, isoelectric buffer, and homology audits skipped."
+                ),
+            )
+            .with_remediation(
+                "Supply the full-length protein or a construct of at least 10 residues to evaluate globular biophysics, expression topology, and homology.",
+            ),
+        );
+    }
+    if let Some(ev) = pvault_core::biophysics::evaluate_nucleotide_like_sequence(residues) {
         diagnostics.push(
             ConstructDiagnosticItemDto::for_chain_header(
                 Some(chain_id_1based),
@@ -518,7 +465,8 @@ fn append_parsed_chain_sequence_anomalies(
                 ),
                 AuditDiagnosticCode::NucleotideLikeSequence,
                 format!(
-                    "Chain '{hdr}' appears to be an untranslated DNA/RNA sequence ({nt_count}/{residues_len} A/C/G/T/U/N bases, H = {entropy_bits:.2} bits, NT-vs-AA LLR = +{llr_bits:.1} bits)."
+                    "Chain '{hdr}' appears to be an untranslated DNA/RNA sequence ({}/{residues_len} A/C/G/T/U/N bases, H = {:.2} bits, NT-vs-AA LLR = +{:.1} bits).",
+                    ev.nt_count, ev.entropy_bits, ev.llr_bits
                 ),
             )
             .with_remediation(

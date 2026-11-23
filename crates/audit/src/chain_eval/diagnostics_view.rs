@@ -419,11 +419,103 @@ fn has_post_snap_tertiary_packing(
     false
 }
 
+/// Closed 1-byte classification of a candidate 3D DSSP terminal boundary cut relative to
+/// chimeric `PV3DREF1` segments and verified intact biological termini (`INV-P1-3-TERMINUS-RELATION`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TemplateTerminusRelation {
+    /// Template continues within the same canonical protein past the query terminus (genuine
+    /// intra-domain truncation candidate).
+    IntraDomainTruncation = 1,
+    /// Adjacent template atom (or terminus atom itself) exits the query-aligned `PV3DREF1`
+    /// `ref_accession` into a heterologous fusion partner or unannotated linker/chaperone overhang.
+    HeterologousFusionSegment = 2,
+    /// Query terminus aligns flush (`<= 2` residues remaining, `>= 80%` terminal 8-aa anchor
+    /// identity) to a verified intact native terminus (`afdb_disorder_3d` or `PVSOA21` intact vault
+    /// reference), confirming the template overhang is an engineered/chaperone extension.
+    FullLengthWildTypeTerminus = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<TemplateTerminusRelation>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TemplateTerminusRelation>>() == 1);
+
+/// Classifies a chimeric `PV3DREF1` template boundary (`INV-P1-3-TERMINUS-RELATION`).
+/// Returns `None` on linear templates (`ref_segments.is_empty()`).
+fn classify_chimeric_terminus_relation(
+    ref_segments: &[pvault_core::types::RawRefSeqSegment],
+    term_atom: usize,
+    adj_atom: usize,
+) -> Option<TemplateTerminusRelation> {
+    if ref_segments.is_empty() {
+        return None;
+    }
+    let find_seg = |atom_idx: usize| {
+        ref_segments.iter().find(|seg| {
+            atom_idx >= usize::from(seg.chain_atom_start)
+                && atom_idx < usize::from(seg.chain_atom_end)
+        })
+    };
+    let Some(term_seg) = find_seg(term_atom) else {
+        return Some(TemplateTerminusRelation::HeterologousFusionSegment);
+    };
+    let Some(adj_seg) = find_seg(adj_atom) else {
+        return Some(TemplateTerminusRelation::HeterologousFusionSegment);
+    };
+    if adj_seg.ref_accession == term_seg.ref_accession {
+        Some(TemplateTerminusRelation::IntraDomainTruncation)
+    } else {
+        Some(TemplateTerminusRelation::HeterologousFusionSegment)
+    }
+}
+
+/// Checks whether a query core's N- or C-terminus aligns flush (`0..=2` residues from the native
+/// terminus, `>= 80%` identity over the terminal 8-residue anchor window) against a verified
+/// intact full-length native reference sequence (`INV-P1-3-TERMINUS-RELATION`).
+fn query_terminus_matches_intact_native_ref(
+    query_core: &[Residue],
+    ref_seq: &[Residue],
+    is_c_term: bool,
+) -> bool {
+    const ANCHOR_WIN: usize = 8;
+    const MAX_TERMINAL_SLACK: usize = 2;
+    if query_core.len() < ANCHOR_WIN || ref_seq.len() < ANCHOR_WIN {
+        return false;
+    }
+    let q_win = if is_c_term {
+        &query_core[query_core.len() - ANCHOR_WIN..]
+    } else {
+        &query_core[..ANCHOR_WIN]
+    };
+    for slack in 0..=MAX_TERMINAL_SLACK {
+        if ref_seq.len() < ANCHOR_WIN + slack {
+            break;
+        }
+        let r_win = if is_c_term {
+            let end = ref_seq.len() - slack;
+            &ref_seq[end - ANCHOR_WIN..end]
+        } else {
+            &ref_seq[slack..slack + ANCHOR_WIN]
+        };
+        let exact = q_win
+            .iter()
+            .zip(r_win.iter())
+            .filter(|&(a, b)| a == b)
+            .count();
+        if exact.saturating_mul(5) >= ANCHOR_WIN.saturating_mul(4) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Hoisted per-chain 3D Kabsch-Sander DSSP terminal boundary cut context shared across raw and
-/// `CroppedCore` slices (`INV-W3B-DSSP-TERMINAL-CUT-1`, `INV-W3B-DSSP-NO-HALF-FOLD-SNAP-2`).
+/// `CroppedCore` slices (`INV-W3B-DSSP-TERMINAL-CUT-1`, `INV-W3B-DSSP-NO-HALF-FOLD-SNAP-2`,
+/// `INV-P1-3-TERMINUS-RELATION`).
 pub(crate) struct DsspChainBoundaryCtx<'a> {
     p3d: &'a PrecomputedCluster3d,
     proj: &'a crate::projection::AtomConstructProjection,
+    afdb_ref: Option<&'a PrecomputedCluster3d>,
+    vault_ref: Option<(&'a [Residue], pvault_core::types::SequenceTermini)>,
     cargo_offset0: usize,
     cargo_len: usize,
     is_exact_member: bool,
@@ -464,6 +556,7 @@ impl<'a> DsspChainBoundaryCtx<'a> {
     fn try_build(
         input: &'a super::SingleChainAuditInput<'a>,
         raw_core_bounds: (usize, usize),
+        vault_ref: Option<(&'a [Residue], pvault_core::types::SequenceTermini)>,
     ) -> Option<Self> {
         let p3d = input.spine.pre_resolved_3d.as_deref()?;
         let proj = input.spine.core.projection.as_ref()?;
@@ -491,9 +584,17 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             }
             PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
         };
+        let afdb_ref = input
+            .spine
+            .core
+            .afdb_disorder_track
+            .as_ref()
+            .map(|t| t.p3d.as_ref());
         Some(Self {
             p3d,
             proj,
+            afdb_ref,
+            vault_ref,
             cargo_offset0,
             cargo_len: cargo_residues.len(),
             is_exact_member: input.exact_member_anchor.is_some(),
@@ -504,6 +605,67 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             exp_z,
             dssp_cache: None,
         })
+    }
+
+    fn classify_terminus_relation(
+        &self,
+        is_c_term: bool,
+        bio_uncropped: bool,
+        query_core: &[Residue],
+        term_atom: usize,
+        adj_atom: usize,
+    ) -> TemplateTerminusRelation {
+        if let Some(TemplateTerminusRelation::HeterologousFusionSegment) =
+            classify_chimeric_terminus_relation(
+                &self.p3d.resolved_3d.ref_segments,
+                term_atom,
+                adj_atom,
+            )
+        {
+            return TemplateTerminusRelation::HeterologousFusionSegment;
+        }
+        if bio_uncropped {
+            if let Some(afdb) = self.afdb_ref {
+                let intact_flag = if is_c_term {
+                    afdb.resolved_3d.termini.has_intact_c_term()
+                } else {
+                    afdb.resolved_3d.termini.has_intact_n_term()
+                };
+                let span_intact = match (afdb.resolved_3d.span, afdb.resolved_3d.full_chain_len) {
+                    (Some(sp), Some(full_len)) if full_len > 0 => {
+                        if is_c_term {
+                            sp.start().get().saturating_add(sp.len_u16()) == full_len
+                        } else {
+                            sp.start().get() == 0
+                        }
+                    }
+                    _ => false,
+                };
+                if intact_flag
+                    && span_intact
+                    && query_terminus_matches_intact_native_ref(
+                        query_core,
+                        afdb.active_3d_residues(),
+                        is_c_term,
+                    )
+                {
+                    return TemplateTerminusRelation::FullLengthWildTypeTerminus;
+                }
+            }
+            if let Some((ref_seq, termini)) = self.vault_ref {
+                let intact_flag = if is_c_term {
+                    termini.has_intact_c_term()
+                } else {
+                    termini.has_intact_n_term()
+                };
+                if intact_flag
+                    && query_terminus_matches_intact_native_ref(query_core, ref_seq, is_c_term)
+                {
+                    return TemplateTerminusRelation::FullLengthWildTypeTerminus;
+                }
+            }
+        }
+        TemplateTerminusRelation::IntraDomainTruncation
     }
 
     fn candidate_n_cut_atom(&self, core_n_cargo0: usize) -> Option<usize> {
@@ -698,15 +860,12 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         }
     }
 
-    fn evaluate_slice_cuts(&mut self, spec: &DsspSliceBoundarySpec<'_>) -> DsspTerminalCutEvidence {
-        let (local_core_s0, local_core_e0) =
-            resolve_target_core_bounds_0based(spec.slice_len, spec.slice_cleavage);
-        let core_len = local_core_e0.saturating_sub(local_core_s0);
-        if core_len < MIN_MATURE_CORE_LEN {
-            return DsspTerminalCutEvidence::default();
-        }
-        let eval_core_s0 = spec.slice_offset0.saturating_add(local_core_s0);
-        let eval_core_e0 = spec.slice_offset0.saturating_add(local_core_e0);
+    fn resolve_slice_cut_candidates(
+        &self,
+        spec: &DsspSliceBoundarySpec<'_>,
+        eval_core_bounds: (usize, usize),
+    ) -> (Option<usize>, Option<usize>, Option<usize>, Option<usize>) {
+        let (eval_core_s0, eval_core_e0) = eval_core_bounds;
         let bio_n_uncropped =
             spec.raw_slice.termini().has_intact_n_term() && eval_core_s0 <= self.raw_core_s0;
         let bio_c_uncropped =
@@ -723,12 +882,49 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             .checked_sub(1)
             .and_then(|e| e.checked_sub(self.cargo_offset0))
             .filter(|&i| i < self.cargo_len);
+        let eval_core_slice = spec
+            .raw_slice
+            .residues()
+            .get(eval_core_s0..eval_core_e0)
+            .unwrap_or(&[]);
         let n_cand = (!n_exempt)
             .then(|| core_n_cargo0.and_then(|n0| self.candidate_n_cut_atom(n0)))
-            .flatten();
+            .flatten()
+            .filter(|&ref_n0| {
+                self.classify_terminus_relation(
+                    false,
+                    bio_n_uncropped,
+                    eval_core_slice,
+                    ref_n0,
+                    ref_n0 - 1,
+                ) == TemplateTerminusRelation::IntraDomainTruncation
+            });
         let c_cand = (!c_exempt)
             .then(|| core_c_cargo0.and_then(|c0| self.candidate_c_cut_atom(c0)))
-            .flatten();
+            .flatten()
+            .filter(|&ref_c0| {
+                self.classify_terminus_relation(
+                    true,
+                    bio_c_uncropped,
+                    eval_core_slice,
+                    ref_c0,
+                    ref_c0 + 1,
+                ) == TemplateTerminusRelation::IntraDomainTruncation
+            });
+        (core_n_cargo0, core_c_cargo0, n_cand, c_cand)
+    }
+
+    fn evaluate_slice_cuts(&mut self, spec: &DsspSliceBoundarySpec<'_>) -> DsspTerminalCutEvidence {
+        let (local_core_s0, local_core_e0) =
+            resolve_target_core_bounds_0based(spec.slice_len, spec.slice_cleavage);
+        let core_len = local_core_e0.saturating_sub(local_core_s0);
+        if core_len < MIN_MATURE_CORE_LEN {
+            return DsspTerminalCutEvidence::default();
+        }
+        let eval_core_s0 = spec.slice_offset0.saturating_add(local_core_s0);
+        let eval_core_e0 = spec.slice_offset0.saturating_add(local_core_e0);
+        let (core_n_cargo0, core_c_cargo0, n_cand, c_cand) =
+            self.resolve_slice_cut_candidates(spec, (eval_core_s0, eval_core_e0));
         if n_cand.is_none() && c_cand.is_none() {
             return DsspTerminalCutEvidence::default();
         }
@@ -789,10 +985,11 @@ fn build_dssp_ctx_and_upgrade_raw_boundary_caps<'a>(
     input: &'a super::SingleChainAuditInput<'a>,
     raw_slice: PolypeptideSlice<'_>,
     cleavage_profile: &CleavageMatureProfileDto,
+    vault_ref: Option<(&'a [Residue], pvault_core::types::SequenceTermini)>,
     boundary_cap_audit: &mut TerminalBoundaryCapAuditDto,
 ) -> Option<DsspChainBoundaryCtx<'a>> {
     let raw_core_bounds = resolve_target_core_bounds_0based(raw_slice.len(), cleavage_profile);
-    let mut ctx = DsspChainBoundaryCtx::try_build(input, raw_core_bounds)?;
+    let mut ctx = DsspChainBoundaryCtx::try_build(input, raw_core_bounds, vault_ref)?;
     let evidence = ctx.evaluate_slice_cuts(&DsspSliceBoundarySpec {
         raw_slice,
         slice_offset0: 0,
@@ -886,6 +1083,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         input,
         raw_slice,
         &parts.cleavage_profile,
+        parts.intact_vault_ref,
         &mut boundary_cap_audit,
     );
     let mature_view =
@@ -1928,6 +2126,8 @@ mod wave3b_dssp_boundary_tests {
                 states_3di: None,
                 span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).unwrap_or(u16::MAX)),
                 full_chain_len: u16::try_from(seq.len()).ok(),
+                termini: SequenceTermini::BOTH_INTACT,
+                ref_segments: Vec::new(),
                 seqres_n_lead: 0,
                 seqres_c_tail: 0,
                 mean_plddt: Some(90),
@@ -2036,7 +2236,7 @@ mod wave3b_dssp_boundary_tests {
             !cap.cuts_structured_element,
             "1D propensity heuristic misses polar helix cut"
         );
-        let mut ctx = DsspChainBoundaryCtx::try_build(&input, (0, trunc_seq.len()))
+        let mut ctx = DsspChainBoundaryCtx::try_build(&input, (0, trunc_seq.len()), None)
             .expect("valid DSSP boundary ctx");
         let ev = ctx.evaluate_slice_cuts(&DsspSliceBoundarySpec {
             raw_slice: trunc_chain.as_polypeptide_slice(),
@@ -2070,7 +2270,7 @@ mod wave3b_dssp_boundary_tests {
         let spine_low = make_spine_with_p3d(p3d_low, &trunc_seq);
         let input_low = make_monomer_audit_input(&trunc_chain, &trunc_chain, &q, &spine_low);
         let mut ctx_low =
-            DsspChainBoundaryCtx::try_build(&input_low, (0, trunc_seq.len())).expect("ctx");
+            DsspChainBoundaryCtx::try_build(&input_low, (0, trunc_seq.len()), None).expect("ctx");
         let ev_low = ctx_low.evaluate_slice_cuts(&DsspSliceBoundarySpec {
             raw_slice: trunc_chain.as_polypeptide_slice(),
             slice_offset0: 0,
@@ -2088,7 +2288,7 @@ mod wave3b_dssp_boundary_tests {
         let spine_gap = make_spine_with_p3d(p3d_gap, &trunc_seq);
         let input_gap = make_monomer_audit_input(&trunc_chain, &trunc_chain, &q, &spine_gap);
         let mut ctx_gap =
-            DsspChainBoundaryCtx::try_build(&input_gap, (0, trunc_seq.len())).expect("ctx");
+            DsspChainBoundaryCtx::try_build(&input_gap, (0, trunc_seq.len()), None).expect("ctx");
         let ev_gap = ctx_gap.evaluate_slice_cuts(&DsspSliceBoundarySpec {
             raw_slice: trunc_chain.as_polypeptide_slice(),
             slice_offset0: 0,
@@ -2104,7 +2304,7 @@ mod wave3b_dssp_boundary_tests {
         let spine_mm = make_spine_with_p3d(p3d_mismatch, &trunc_seq);
         let input_mm = make_monomer_audit_input(&trunc_chain, &trunc_chain, &q, &spine_mm);
         assert!(
-            DsspChainBoundaryCtx::try_build(&input_mm, (0, trunc_seq.len())).is_none(),
+            DsspChainBoundaryCtx::try_build(&input_mm, (0, trunc_seq.len()), None).is_none(),
             "active_3d_residues.len() != atoms0.len() must fail closed"
         );
 
@@ -2115,7 +2315,7 @@ mod wave3b_dssp_boundary_tests {
         let input_rel =
             make_monomer_audit_input(&unrelated_chain, &unrelated_chain, &q, &spine_rel);
         assert!(
-            DsspChainBoundaryCtx::try_build(&input_rel, (0, 40)).is_none(),
+            DsspChainBoundaryCtx::try_build(&input_rel, (0, 40), None).is_none(),
             "< 40% identity template must abstain cleanly"
         );
     }
@@ -2139,7 +2339,8 @@ mod wave3b_dssp_boundary_tests {
             ConstructCompartmentIntent::Cytosolic,
             CleavageEvalOptions::default(),
         );
-        let mut ctx = DsspChainBoundaryCtx::try_build(&input, (0, dom1_crop.len())).expect("ctx");
+        let mut ctx =
+            DsspChainBoundaryCtx::try_build(&input, (0, dom1_crop.len()), None).expect("ctx");
         let ev = ctx.evaluate_slice_cuts(&DsspSliceBoundarySpec {
             raw_slice: dom1_chain.as_polypeptide_slice(),
             slice_offset0: 0,
@@ -2183,8 +2384,8 @@ mod wave3b_dssp_boundary_tests {
             seq_id: pvault_core::types::SeqId::new(1).expect("sid"),
             match_frame: crate::ExactMemberMatchFrame::NTermCassetteShifted,
         });
-        let mut ctx_wt =
-            DsspChainBoundaryCtx::try_build(&input_wt, (20, expressed_wt.len())).expect("wt ctx");
+        let mut ctx_wt = DsspChainBoundaryCtx::try_build(&input_wt, (20, expressed_wt.len()), None)
+            .expect("wt ctx");
         let cropped_cp = CleavageMatureProfileDto {
             target_core_span: ConstructSpan1::from_raw_1based(1, 40),
             ..CleavageMatureProfileDto::default()
@@ -2231,7 +2432,7 @@ mod wave3b_dssp_boundary_tests {
             seq_id: pvault_core::types::SeqId::new(1).expect("sid"),
             match_frame: crate::ExactMemberMatchFrame::CTermCassetteStripped,
         });
-        let mut ctx_cf = DsspChainBoundaryCtx::try_build(&input_cf, (0, 40)).expect("cf ctx");
+        let mut ctx_cf = DsspChainBoundaryCtx::try_build(&input_cf, (0, 40), None).expect("cf ctx");
         let cropped_cf_cp = CleavageMatureProfileDto {
             target_core_span: ConstructSpan1::from_raw_1based(1, 35),
             ..CleavageMatureProfileDto::default()
@@ -2278,8 +2479,8 @@ mod wave3b_dssp_boundary_tests {
             ConstructCompartmentIntent::Cytosolic,
             CleavageEvalOptions::default(),
         );
-        let mut ctx_stub =
-            DsspChainBoundaryCtx::try_build(&input_stub, (0, stub_seq.len())).expect("stub ctx");
+        let mut ctx_stub = DsspChainBoundaryCtx::try_build(&input_stub, (0, stub_seq.len()), None)
+            .expect("stub ctx");
         let ev_stub = ctx_stub.evaluate_slice_cuts(&DsspSliceBoundarySpec {
             raw_slice: stub_chain.as_polypeptide_slice(),
             slice_offset0: 0,
@@ -2332,7 +2533,8 @@ mod wave3b_dssp_boundary_tests {
             CleavageEvalOptions::default(),
         );
         let mut ctx_packed =
-            DsspChainBoundaryCtx::try_build(&input_packed, (0, partial_seq.len())).expect("ctx");
+            DsspChainBoundaryCtx::try_build(&input_packed, (0, partial_seq.len()), None)
+                .expect("ctx");
         let ev_packed = ctx_packed.evaluate_slice_cuts(&DsspSliceBoundarySpec {
             raw_slice: partial_chain.as_polypeptide_slice(),
             slice_offset0: 0,

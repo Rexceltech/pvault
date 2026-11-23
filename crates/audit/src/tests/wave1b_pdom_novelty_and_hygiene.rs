@@ -18,7 +18,7 @@ use super::super::linkers_orthologs::{
     has_imgt_v_domain_framework_triad, is_authoritative_ig_domain_chain, is_ig_pfam_family_name,
     is_native_cytoplasmic_nterm_aligned, is_pure_cytoplasm_compartment_hint, is_uniparc_accession,
 };
-use super::super::multimer_novelty::passes_monomer_pdb_novelty_floor;
+use super::super::multimer::passes_monomer_pdb_novelty_floor;
 use super::super::*;
 use super::fixtures::*;
 use pvault_3d::nerf::BackboneResidueAtoms;

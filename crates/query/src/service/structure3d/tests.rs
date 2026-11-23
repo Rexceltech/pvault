@@ -871,6 +871,8 @@ fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_meta
             states_3di: None,
             span: None,
             full_chain_len: Some(120),
+            termini: pvault_core::types::SequenceTermini::NONE,
+            ref_segments: Vec::new(),
             seqres_n_lead: 0,
             seqres_c_tail: 0,
             mean_plddt: None,

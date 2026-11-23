@@ -332,19 +332,19 @@ where
 
     let mut idx = 4usize;
     while idx + 5 <= n.saturating_sub(4) {
-        let mut matched: Option<(&str, usize)> = None;
+        let mut matched: Option<(&str, &[Residue], usize)> = None;
         for (cls, motif) in SYNTHETIC_LINKER_MOTIFS {
             if residues[idx..].starts_with(motif) {
                 let mut end_idx = idx + motif.len();
                 while end_idx + motif.len() <= n && residues[end_idx..].starts_with(motif) {
                     end_idx += motif.len();
                 }
-                matched = Some((cls, end_idx));
+                matched = Some((cls, motif, end_idx));
                 break;
             }
         }
-        if let Some((cls, mut end_idx)) = matched {
-            while end_idx < n.saturating_sub(2)
+        if let Some((cls, motif, mut end_idx)) = matched {
+            while end_idx < n.saturating_sub(4)
                 && matches!(
                     residues[end_idx],
                     Residue::R | Residue::K | Residue::G | Residue::S
@@ -353,9 +353,21 @@ where
             {
                 end_idx += 1;
             }
+            // INV-P2-6-LINKER-DOMAIN-GUARD: when no >= 2 domain architecture is annotated,
+            // reject terminal-flush or pure synthetic repeat constructs (e.g., `M(GGGGS)x20`)
+            // by requiring >= 4 non-repeat flanking residues on BOTH termini, linker length <= 60,
+            // and < 70% total repeat coverage.
+            let span_len = end_idx.saturating_sub(idx);
+            let valid_unannotated_flanks = domain_spans.len() >= 2
+                || (end_idx <= n.saturating_sub(4)
+                    && span_len <= 60
+                    && span_len.saturating_mul(10) < n.saturating_mul(7)
+                    && !residues[..idx].windows(motif.len()).any(|w| w == motif)
+                    && !residues[end_idx..].windows(motif.len()).any(|w| w == motif));
             let start_1 = u16::try_from(idx + 1).unwrap_or(u16::MAX);
             let end_1 = u16::try_from(end_idx).unwrap_or(u16::MAX);
-            if let Some(cand_span) = ConstructSpan1::from_raw_1based(start_1, end_1)
+            if valid_unannotated_flanks
+                && let Some(cand_span) = ConstructSpan1::from_raw_1based(start_1, end_1)
                 && !results.iter().any(|r| r.span.overlaps(cand_span))
             {
                 let anchor_a = idx.saturating_sub(1);

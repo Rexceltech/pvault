@@ -1383,11 +1383,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             && self.structure_vault().is_some_and(|p3d| {
                 let packed_table = p3d.packed_residue_table();
                 spec.structural_hits.iter().any(|h| {
-                    crate::multimer_novelty::is_solved_experimental_hit(
-                        p3d,
-                        packed_table.as_ref(),
-                        h,
-                    )
+                    crate::multimer::is_solved_experimental_hit(p3d, packed_table.as_ref(), h)
                 })
             })
         {
@@ -1432,7 +1428,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let chain_modes: Vec<ChainAuditExecutionMode> =
             input.prepared.iter().map(|p| p.execution_mode).collect();
         let multimer_has_shared_exact = n > 1
-            && crate::multimer_novelty::multimer_hits_already_have_exact_shared_stem(
+            && crate::multimer::multimer_hits_already_have_exact_shared_stem(
                 p3d,
                 input.cargo_chains,
                 &chain_modes,

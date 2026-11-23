@@ -16,7 +16,7 @@ use crate::dto::{
     ChainSurfaceAuditDto, CofactorAnnotationDto, ConstructColumnViolationDto,
     ConstructDomainSpanDto,
 };
-use crate::multimer_novelty::is_o2_labile_fes_hint;
+use crate::multimer::is_o2_labile_fes_hint;
 use crate::surface_and_rescue::{CLADE_MIN_NEFF, MIN_PROSS_MSA_NEFF};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, InterDomainLinkerAuditDto, NDegronAuditDto, SolubleCoreCropDto,
@@ -348,20 +348,123 @@ impl SolubleCropAbstentionReason {
     }
 }
 
+/// Closed provenance of the evolutionary reference sequence used for mutational `ΔE` fitness
+/// scoring and coverage/identity abstention diagnostics (`INV-P0-2-FITNESS-LOCKSTEP-SORT`,
+/// `INV-P2-1-ANCHOR-TRUTHFULNESS`).
+///
+/// Strictly separates the cluster centroid accession (the MSA coordinate frame against which
+/// `aligned_cov_pct` is measured) from any matched cluster member accession, and distinguishes
+/// explicit/parent-anchored evaluations from auto-matched clade evaluations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReferenceAnchor {
+    /// Explicit `--cluster-id` / `--family` cluster centroid.
+    ExplicitClusterCentroid { centroid_acc: Option<String> },
+    /// Auto-matched clade cluster centroid (unanchored query).
+    AutoClusterCentroid { centroid_acc: Option<String> },
+    /// Matched exact or high-identity member inside a cluster whose centroid may be distinct.
+    MatchedClusterMember {
+        member_acc: Option<String>,
+        centroid_acc: Option<String>,
+        explicit_cluster: bool,
+    },
+}
+
+impl ReferenceAnchor {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_parent_anchored(&self) -> bool {
+        match self {
+            Self::ExplicitClusterCentroid { .. } => true,
+            Self::AutoClusterCentroid { .. } => false,
+            Self::MatchedClusterMember {
+                explicit_cluster, ..
+            } => *explicit_cluster,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn centroid_accession(&self) -> Option<&str> {
+        match self {
+            Self::ExplicitClusterCentroid { centroid_acc }
+            | Self::AutoClusterCentroid { centroid_acc }
+            | Self::MatchedClusterMember { centroid_acc, .. } => {
+                centroid_acc.as_deref().filter(|s| !s.is_empty())
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn format_score_reference_label(&self) -> String {
+        match self {
+            Self::ExplicitClusterCentroid { centroid_acc }
+            | Self::AutoClusterCentroid { centroid_acc } => {
+                format_acc_label("cluster centroid", centroid_acc.as_deref())
+            }
+            Self::MatchedClusterMember {
+                member_acc,
+                centroid_acc,
+                ..
+            } => {
+                if let Some(m) = member_acc.as_deref().filter(|s| !s.is_empty()) {
+                    let is_same_as_centroid = centroid_acc
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(m));
+                    if is_same_as_centroid {
+                        format!("cluster centroid '{m}'")
+                    } else {
+                        format!("matched cluster member '{m}'")
+                    }
+                } else {
+                    format_acc_label("cluster centroid", centroid_acc.as_deref())
+                }
+            }
+        }
+    }
+
+    /// Formats the cluster-centroid MSA reference label for `AbstainedLowCoverage` (`INV-P2-1-ANCHOR-TRUTHFULNESS`).
+    /// Never mislabels a non-centroid matched member as the cluster centroid.
+    #[inline]
+    #[must_use]
+    pub(crate) fn format_coverage_centroid_label(&self) -> String {
+        let centroid_label = format_acc_label("cluster centroid", self.centroid_accession());
+        match self {
+            Self::MatchedClusterMember {
+                member_acc: Some(m),
+                ..
+            } if !m.is_empty()
+                && !self
+                    .centroid_accession()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(m)) =>
+            {
+                format!("{centroid_label} (matched member '{m}')")
+            }
+            _ => centroid_label,
+        }
+    }
+}
+
+fn format_acc_label(noun: &str, acc: Option<&str>) -> String {
+    acc.filter(|s| !s.is_empty())
+        .map_or_else(|| noun.to_owned(), |a| format!("{noun} '{a}'"))
+}
+
 /// Exhaustive outcome of evolutionary mutational `ΔE` fitness evaluation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum FitnessEvalOutcome {
     Scored {
         summary: ConstructFitnessSummary,
         verdict: FitnessVerdict,
+        reference: ReferenceAnchor,
     },
     AbstainedLowIdentity {
         aligned_pct_id: f32,
-        centroid_acc: Option<String>,
+        reference: ReferenceAnchor,
     },
     AbstainedLowCoverage {
         aligned_cov_pct: f32,
-        centroid_acc: Option<String>,
+        reference: ReferenceAnchor,
     },
     AbstainedShallowClade {
         neff: f32,
@@ -371,12 +474,30 @@ pub(crate) enum FitnessEvalOutcome {
 }
 
 impl FitnessEvalOutcome {
-    /// Constructs a [`Self::Scored`] outcome with its calibrated [`FitnessVerdict`] (`INV-W4A-3`).
+    /// Constructs a [`Self::Scored`] outcome with its calibrated [`FitnessVerdict`] (`INV-W4A-3`)
+    /// and explicit [`ReferenceAnchor`] provenance (`INV-P0-2-FITNESS-LOCKSTEP-SORT`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn scored_from_summary_with_anchor(
+        summary: ConstructFitnessSummary,
+        reference: ReferenceAnchor,
+    ) -> Self {
+        let verdict = FitnessVerdict::from_evaluated_summary(&summary);
+        Self::Scored {
+            summary,
+            verdict,
+            reference,
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn scored_from_summary(summary: ConstructFitnessSummary) -> Self {
-        let verdict = FitnessVerdict::from_evaluated_summary(&summary);
-        Self::Scored { summary, verdict }
+        let reference = ReferenceAnchor::ExplicitClusterCentroid {
+            centroid_acc: summary.reference_accession.clone(),
+        };
+        Self::scored_from_summary_with_anchor(summary, reference)
     }
 
     #[inline]

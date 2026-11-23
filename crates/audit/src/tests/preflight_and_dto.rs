@@ -270,7 +270,7 @@ fn construct_audit_domain_adts_preserve_snake_case_wire_representation() {
 
 fn eval_single_hit_novelty(
     hit: P3dStructuralSearchHitDto,
-) -> crate::multimer_novelty::PdbNoveltyEvaluation {
+) -> crate::multimer::PdbNoveltyEvaluation {
     let mut csr = pvault_query::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(1);
     csr.push_chain_hits(vec![hit]);
     crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(

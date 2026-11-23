@@ -536,7 +536,9 @@ fn wave0_outcomes_shallow_homolog_reconciliation_and_low_coverage_fitness() {
         violations: Vec::new(),
         fitness: FitnessEvalOutcome::AbstainedLowCoverage {
             aligned_cov_pct: 42.5,
-            centroid_acc: Some("P04637".to_owned()),
+            reference: crate::chain_eval::ReferenceAnchor::AutoClusterCentroid {
+                centroid_acc: Some("P04637".to_owned()),
+            },
         },
     };
     let d_low_cov = run_wave0_diags(&Wave0DiagFixture {

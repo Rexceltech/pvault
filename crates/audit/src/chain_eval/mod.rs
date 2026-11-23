@@ -29,7 +29,9 @@ pub(super) use self::motifs::{
     scan_sequence_motifs_with_projected_3di,
 };
 #[cfg(test)]
-pub(crate) use self::outcomes::{CladeAlignmentStats, CropAbstentionReason, CropReason};
+pub(crate) use self::outcomes::{
+    CladeAlignmentStats, CropAbstentionReason, CropReason, ReferenceAnchor,
+};
 pub(crate) use self::outcomes::{
     CladeEvalOutcome, CropDecision, DeepCladeEvidence, DomainCompleteness, FitnessEvalOutcome,
     FitnessVerdict, InterchainDisulfideCoverage, LinkerEvalOutcome, ProssDeepCladeEvidence,
@@ -114,6 +116,10 @@ pub(crate) enum ChainAuditExecutionMode {
     /// Chain `< SYNCMER_BYPASS_QUERY_LEN` (`16 aa`) on a large unfiltered vault: runs fast $O(L)$
     /// 1D biophysics/cleavage/buffer/N-degron checks and skips homology/3D search cleanly.
     ShortPeptide1dOnly,
+    /// Chain `< MIN_PROTEIN_AUDIT_PEPTIDE_LEN` (`10 aa`, e.g., single-residue `"M"`): flagged
+    /// `TOO_SHORT_PEPTIDE` and short-circuits globular biophysics, topology, hydropathy, buffer/pI,
+    /// homology, and 3D pipelines cleanly (`INV-P2-7-ULTRA-SHORT-PEPTIDE`).
+    TooShortPeptideShortCircuit,
     /// Chain flagged `NUCLEOTIDE_LIKE_SEQUENCE`: short-circuits homology, 3D, motif/cofactor,
     /// and downstream biophysical diagnostics while preserving `InputValidation` diagnostics.
     NucleotideLikeShortCircuit,
@@ -132,8 +138,23 @@ impl ChainAuditExecutionMode {
     pub(crate) const fn is_short_circuit(self) -> bool {
         matches!(
             self,
-            Self::NucleotideLikeShortCircuit | Self::AmbiguousSequenceShortCircuit
+            Self::TooShortPeptideShortCircuit
+                | Self::NucleotideLikeShortCircuit
+                | Self::AmbiguousSequenceShortCircuit
         )
+    }
+
+    /// Monotonic precedence rank for short-circuit conflict resolution (`INV-P2-7-ULTRA-SHORT-PEPTIDE`):
+    /// `AmbiguousSequenceShortCircuit > NucleotideLikeShortCircuit > TooShortPeptideShortCircuit > ShortPeptide1dOnly > FullProtein`.
+    #[inline]
+    pub(crate) const fn precedence_rank(self) -> u8 {
+        match self {
+            Self::FullProtein => 0,
+            Self::ShortPeptide1dOnly => 1,
+            Self::TooShortPeptideShortCircuit => 2,
+            Self::NucleotideLikeShortCircuit => 3,
+            Self::AmbiguousSequenceShortCircuit => 4,
+        }
     }
 
     #[inline]
@@ -141,6 +162,9 @@ impl ChainAuditExecutionMode {
         match self {
             Self::AmbiguousSequenceShortCircuit => {
                 "Skipped: sequence contains excessive ambiguous residues (X/B/Z/J/O)."
+            }
+            Self::TooShortPeptideShortCircuit => {
+                "Skipped: ultra-short peptide (< 10 aa) is below the minimum polypeptide length for globular protein auditing."
             }
             Self::NucleotideLikeShortCircuit | Self::FullProtein | Self::ShortPeptide1dOnly => {
                 "Skipped: sequence appears to be untranslated nucleotides."
@@ -261,7 +285,11 @@ pub(crate) fn build_short_circuit_chain_dto(
         aliphatic_index: 0.0,
         net_charge_ph74: 0.0,
         protein_sol_score: None,
-        status: ConstructPreFlightStatus::Error,
+        status: if mode == ChainAuditExecutionMode::TooShortPeptideShortCircuit {
+            ConstructPreFlightStatus::Warning
+        } else {
+            ConstructPreFlightStatus::Error
+        },
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
@@ -304,6 +332,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) soluble_core_crop: SolubleCoreCropDto,
     pub(super) crop_abstention_reason: Option<Cow<'static, str>>,
     pub(super) centroid_residues: Option<&'a [Residue]>,
+    pub(super) intact_vault_ref: Option<(&'a [Residue], pvault_core::types::SequenceTermini)>,
     pub(super) domains: Vec<ConstructDomainSpanDto>,
     pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
     pub(super) linker_eval: LinkerEvalOutcome,
@@ -1362,65 +1391,91 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )
     }
 
+    fn resolve_intact_vault_reference_member(
+        self,
+        annotations: &ChainVaultAnnotations,
+        centroid_residues: Option<&[Residue]>,
+    ) -> (
+        pvault_core::types::SequenceTermini,
+        Option<(Vec<Residue>, pvault_core::types::SequenceTermini)>,
+    ) {
+        let centroid_termini = annotations
+            .cluster_id
+            .and_then(ClusterId::new)
+            .map_or(pvault_core::types::SequenceTermini::NONE, |cid| {
+                self.reader().cluster_centroid_termini(cid)
+            });
+        if centroid_residues.is_some()
+            && centroid_termini.has_intact_n_term()
+            && centroid_termini.has_intact_c_term()
+        {
+            return (centroid_termini, None);
+        }
+        let matched = annotations
+            .matched_seq_id
+            .and_then(SeqId::new)
+            .and_then(|sid| {
+                let termini = self.reader().seq_termini_at(sid);
+                if !termini.has_intact_n_term() && !termini.has_intact_c_term() {
+                    return None;
+                }
+                let seq = self.reader().decode_sequence(sid).ok()?;
+                Some((seq, termini))
+            });
+        (centroid_termini, matched)
+    }
+
     fn assemble_final_expressed_chain(
         self,
         input: &SingleChainAuditInput<'_>,
         top_hit: Option<&TransitiveClusterHit>,
-        assembly: FinalExpressedChainAssembly,
+        mut assembly: FinalExpressedChainAssembly,
     ) -> (
         ChainViabilityDto,
         ChainTwoSliceDiagnostics,
         Option<HoistedEpistasisTuple>,
     ) {
-        let FinalExpressedChainAssembly {
-            frame,
-            resolved_sp,
-            bio,
-            mut annotations,
-            expressed_cleavage_opts,
-            raw_membrane_n_term_topology,
-            domains_state,
-            buf_state,
-            evo_crop,
-        } = assembly;
-        let EvaluatedChainEvoCrop3d {
-            mut evo_3d,
-            hoisted_tuple,
-            soluble_core_crop,
-            crop_abstention_reason,
-        } = evo_crop;
-        if frame.is_bifurcated()
-            && let Some(meta) = evo_3d.rescue_meta.as_mut()
+        if assembly.frame.is_bifurcated()
+            && let Some(meta) = assembly.evo_crop.evo_3d.rescue_meta.as_mut()
         {
-            meta.n_degron_audit = buf_state.cleavage_profile.mature_n_degron.clone();
+            meta.n_degron_audit = assembly.buf_state.cleavage_profile.mature_n_degron.clone();
         }
-        let centroid_residues = hoisted_tuple
+        let centroid_residues = assembly
+            .evo_crop
+            .hoisted_tuple
             .as_ref()
             .map(|(_, _, h)| h.centroid_residues.as_slice());
+        let (centroid_termini, matched_member_ref) =
+            self.resolve_intact_vault_reference_member(&assembly.annotations, centroid_residues);
+        let intact_vault_ref = select_intact_vault_ref(
+            centroid_residues,
+            centroid_termini,
+            matched_member_ref.as_ref(),
+        );
         let (domains_and_linkers, motifs, backup_orthologs, ortholog_ctx, antibody_ig_v) = self
             .resolve_domains_motifs_and_orthologs_phase_c(
-                domains_state,
+                assembly.domains_state,
                 &ChainDomainMotifEvalInput {
                     input,
-                    annotations: &annotations,
-                    bio: &bio,
-                    soluble_core_crop: &soluble_core_crop,
-                    cleavage_profile: &buf_state.cleavage_profile,
-                    evo_3d: &evo_3d,
-                    raw_membrane_n_term_topology,
+                    annotations: &assembly.annotations,
+                    bio: &assembly.bio,
+                    soluble_core_crop: &assembly.evo_crop.soluble_core_crop,
+                    cleavage_profile: &assembly.buf_state.cleavage_profile,
+                    evo_3d: &assembly.evo_crop.evo_3d,
+                    raw_membrane_n_term_topology: assembly.raw_membrane_n_term_topology,
                 },
                 top_hit,
             );
-        if domains_and_linkers.pdom_has_outer_membrane_beta_barrel && bio.tm_helices == 0 {
-            push_outer_membrane_hint_if_absent(&mut annotations.compartment_hints);
+        if domains_and_linkers.pdom_has_outer_membrane_beta_barrel && assembly.bio.tm_helices == 0 {
+            push_outer_membrane_hint_if_absent(&mut assembly.annotations.compartment_hints);
         }
         let biology = ChainBiologyClass {
             topology: ChainTopologyClass::classify(
-                bio.tm_helices,
+                assembly.bio.tm_helices,
                 domains_and_linkers.pdom_has_outer_membrane_beta_barrel,
-                &annotations.compartment_hints,
+                &assembly.annotations.compartment_hints,
             ),
-            signal_peptide: resolved_sp,
+            signal_peptide: assembly.resolved_sp,
             antibody_ig_v,
         };
         let linker_eval = LinkerEvalOutcome::from_domains_and_linkers(
@@ -1428,46 +1483,65 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             domains_and_linkers.inter_domain_linkers,
         );
         let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
-            hoisted_tuple.as_ref(),
+            assembly.evo_crop.hoisted_tuple.as_ref(),
             input.query.include_epistasis,
-            frame.is_bifurcated(),
+            assembly.frame.is_bifurcated(),
             input.builtin_fusion,
         );
         let (chain_dto, chain_diags) = assemble_and_finalize_chain_viability(
             ChainViabilityBuildParts {
                 input,
-                bio: &bio,
-                annotations,
-                neff: buf_state.neff,
-                homolog_count: buf_state.homolog_count,
+                bio: &assembly.bio,
+                annotations: assembly.annotations,
+                neff: assembly.buf_state.neff,
+                homolog_count: assembly.buf_state.homolog_count,
                 liability_motifs: motifs.liability_motifs,
                 cofactors: motifs.cofactors,
                 backup_orthologs,
                 ortholog_ctx,
-                cleavage_profile: buf_state.cleavage_profile,
-                buffer_audit: buf_state.buffer_audit,
-                cropped_buffer_audit: buf_state.cropped_buffer_audit,
-                boundary_cap_audit: buf_state.boundary_cap_audit,
-                soluble_core_crop,
-                crop_abstention_reason,
+                cleavage_profile: assembly.buf_state.cleavage_profile,
+                buffer_audit: assembly.buf_state.buffer_audit,
+                cropped_buffer_audit: assembly.buf_state.cropped_buffer_audit,
+                boundary_cap_audit: assembly.buf_state.boundary_cap_audit,
+                soluble_core_crop: assembly.evo_crop.soluble_core_crop,
+                crop_abstention_reason: assembly.evo_crop.crop_abstention_reason,
                 centroid_residues,
+                intact_vault_ref,
                 domains: domains_and_linkers.domains,
                 template_mutations: domains_and_linkers.template_mutations,
                 linker_eval,
-                evo_3d,
+                evo_3d: assembly.evo_crop.evo_3d,
                 epistasis_gating_mode,
                 epistasis,
-                cleavage_opts: expressed_cleavage_opts,
+                cleavage_opts: assembly.expressed_cleavage_opts,
                 biology,
-                quaternary_interface_mask: frame
+                quaternary_interface_mask: assembly
+                    .frame
                     .expand_frame_mask(input.spine.quaternary_interface_mask.as_ref()),
-                cofactor_pocket_mask: frame
+                cofactor_pocket_mask: assembly
+                    .frame
                     .expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref()),
             },
             &motifs.nglyc_spans,
-            raw_membrane_n_term_topology,
+            assembly.raw_membrane_n_term_topology,
         );
-        (chain_dto, chain_diags, hoisted_tuple)
+        (chain_dto, chain_diags, assembly.evo_crop.hoisted_tuple)
+    }
+}
+
+fn select_intact_vault_ref<'a>(
+    centroid_residues: Option<&'a [Residue]>,
+    centroid_termini: pvault_core::types::SequenceTermini,
+    matched_member_ref: Option<&'a (Vec<Residue>, pvault_core::types::SequenceTermini)>,
+) -> Option<(&'a [Residue], pvault_core::types::SequenceTermini)> {
+    if let Some((seq, termini)) = matched_member_ref {
+        Some((seq.as_slice(), *termini))
+    } else if let Some(cent) = centroid_residues
+        && (centroid_termini.has_intact_n_term() || centroid_termini.has_intact_c_term())
+    {
+        Some((cent, centroid_termini))
+    } else {
+        None
     }
 }
 

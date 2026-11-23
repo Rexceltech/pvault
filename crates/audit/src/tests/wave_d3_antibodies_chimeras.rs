@@ -6,7 +6,7 @@ use super::super::diagnostics::{
     ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
 };
 use super::super::linkers_orthologs::{LabeledDomainSpan, detect_deterministic_large_n_fusion_tag};
-use super::super::multimer_novelty::classify_chain_conflict_compartment;
+use super::super::multimer::classify_chain_conflict_compartment;
 use super::super::projection::{
     AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };

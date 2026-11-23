@@ -18,7 +18,7 @@ use super::frames::{
 };
 use crate::projection::AtomConstructProjection;
 use pvault_core::types::{
-    CofactorClass, CofactorCode, P3dChainId, Residue, SeqId, StructureSource,
+    CofactorClass, CofactorCode, P3dChainId, RawRefSeqSegment, Residue, SeqId, StructureSource,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
@@ -29,8 +29,8 @@ use pvault_storage::p3d::P3dStructuralSearchHitDto;
 pub(crate) const HOLO_PROPAGATION_MIN_PCT_ID: u8 = 85;
 
 /// Maximum number of `>= 85%`-id experimental PDB hits scanned per chain when searching for a
-/// biological holo structure.
-pub(crate) const MAX_HOLO_PROPAGATION_SCAN_HITS: usize = 8;
+/// biological holo structure (`>= HOLO_CONSENSUS_MIN_EXP_ENTRIES`, `INV-P1-1-HOLO-PRECISION`).
+pub(crate) const MAX_HOLO_PROPAGATION_SCAN_HITS: usize = 12;
 
 /// Minimum number of distinct domain-covering experimental PDB entries required before activating
 /// the cross-PDB experimental holo consensus gate (`INV-W2B-HOLO-CONSENSUS-1`).
@@ -106,6 +106,7 @@ const COMPACT_METAL_SHELL_CB_MAX_SQ: f32 = 10.50 * 10.50;
 
 #[derive(Default)]
 struct ClusterResidueProfile {
+    template_cluster_size: usize,
     template_transition_donors: usize,
     query_transition_donors: usize,
     template_soft_ch_donors: usize,
@@ -122,6 +123,65 @@ struct ClusterResidueProfile {
     query_heme_axials: usize,
     mapped_count: usize,
     exact_query_matches: usize,
+    has_pocket_gtpase_motif: bool,
+}
+
+/// Checks whether a canonical `GTPase` pocket motif overlaps within `±3` query residues of any
+/// mapped contact atom in the 3D spatial cluster (`INV-P1-1-HOLO-PRECISION`):
+/// - Canonical PROSITE `PS00017` Walker-A / P-loop: `[AG]-x(4)-G-K-[ST]` (Walker et al. 1982; Saraste et al. 1990)
+/// - Canonical PROSITE `PS00227` + `FtsZ` Tubulin GTP loop: `[SAG]-G-G-T-G-[STA]-G`
+/// - Pocket-localized G4 guanine-specificity motif: `[NT]-K-x-D`
+fn cluster_has_pocket_localized_gtpase_motif(
+    construct_residues: &[Residue],
+    mapped_query_indices: &[usize],
+) -> bool {
+    if construct_residues.len() < 4 || mapped_query_indices.is_empty() {
+        return false;
+    }
+    let overlaps_cluster = |motif_start: usize, motif_end_excl: usize| -> bool {
+        let lo = motif_start.saturating_sub(3);
+        let hi = motif_end_excl.saturating_add(3);
+        mapped_query_indices.iter().any(|&q| q >= lo && q < hi)
+    };
+    let n = construct_residues.len();
+    for i in 0..n {
+        // Walker-A / P-loop (PS00017): [AG]-x(4)-G-K-[ST]
+        if i + 8 <= n
+            && matches!(construct_residues[i], Residue::A | Residue::G)
+            && construct_residues[i + 5] == Residue::G
+            && construct_residues[i + 6] == Residue::K
+            && matches!(construct_residues[i + 7], Residue::S | Residue::T)
+            && overlaps_cluster(i, i + 8)
+        {
+            return true;
+        }
+        // Tubulin / FtsZ GTP-binding loop (PS00227 + FtsZ): [SAG]-G-G-T-G-[STA]-G
+        if i + 7 <= n
+            && matches!(construct_residues[i], Residue::S | Residue::A | Residue::G)
+            && construct_residues[i + 1] == Residue::G
+            && construct_residues[i + 2] == Residue::G
+            && construct_residues[i + 3] == Residue::T
+            && construct_residues[i + 4] == Residue::G
+            && matches!(
+                construct_residues[i + 5],
+                Residue::S | Residue::T | Residue::A
+            )
+            && construct_residues[i + 6] == Residue::G
+            && overlaps_cluster(i, i + 7)
+        {
+            return true;
+        }
+        // Pocket-localized G4 guanine-specificity motif: [NT]-K-x-D
+        if i + 4 <= n
+            && matches!(construct_residues[i], Residue::N | Residue::T)
+            && construct_residues[i + 1] == Residue::K
+            && construct_residues[i + 3] == Residue::D
+            && overlaps_cluster(i, i + 4)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_compact_3donor_shell(
@@ -162,8 +222,12 @@ fn evaluate_cluster_profile(
     construct_residues: &[Residue],
     proj: &AtomConstructProjection,
 ) -> ClusterResidueProfile {
-    let mut prof = ClusterResidueProfile::default();
+    let mut prof = ClusterResidueProfile {
+        template_cluster_size: cluster_atoms.len(),
+        ..ClusterResidueProfile::default()
+    };
     let mut query_transition_atoms: Vec<usize> = Vec::with_capacity(cluster_atoms.len());
+    let mut mapped_query_indices: Vec<usize> = Vec::with_capacity(cluster_atoms.len());
     for &a_idx in cluster_atoms {
         let Some(&t_res) = template_residues.get(a_idx) else {
             continue;
@@ -197,6 +261,7 @@ fn evaluate_cluster_profile(
             && let Some(&q_res) = construct_residues.get(q_idx)
         {
             prof.mapped_count += 1;
+            mapped_query_indices.push(q_idx);
             if q_res == t_res {
                 prof.exact_query_matches += 1;
             }
@@ -228,13 +293,21 @@ fn evaluate_cluster_profile(
         }
     }
     prof.has_compact_transition_shell = has_compact_3donor_shell(atoms0, &query_transition_atoms);
+    prof.has_pocket_gtpase_motif =
+        cluster_has_pocket_localized_gtpase_motif(construct_residues, &mapped_query_indices);
     prof
 }
 
 impl ClusterResidueProfile {
     #[inline]
+    const fn passes_template_pocket_coverage(&self) -> bool {
+        self.mapped_count.saturating_mul(2) >= self.template_cluster_size
+    }
+
+    #[inline]
     const fn passes_organic_pocket_identity(&self) -> bool {
         self.mapped_count >= 2
+            && self.passes_template_pocket_coverage()
             && self.exact_query_matches.saturating_mul(10) >= self.mapped_count.saturating_mul(7)
     }
 
@@ -261,7 +334,11 @@ impl ClusterResidueProfile {
 
     #[inline]
     const fn passes_heme(&self) -> bool {
-        self.query_heme_axials >= 1 && self.mapped_count >= 1
+        self.passes_template_pocket_coverage()
+            && ((self.query_heme_axials >= 2 && self.mapped_count >= 2)
+                || (self.query_heme_axials >= 1
+                    && self.mapped_count >= 3
+                    && self.passes_organic_pocket_identity()))
     }
 
     #[inline]
@@ -354,9 +431,12 @@ fn evaluate_cofactors_against_clusters(
             continue;
         }
         let emit_code = !is_propagated_template || is_propagatable_cofactor_class(code);
+        let is_gtp_initiator_guarded = code.as_str() == "GTP";
         let mut matched_any = false;
         for (idx, prof) in profiles.iter().enumerate() {
-            if prof.passes_organic_pocket_identity() {
+            if prof.passes_organic_pocket_identity()
+                && (!is_gtp_initiator_guarded || prof.has_pocket_gtpase_motif)
+            {
                 cluster_has_validated_organic[idx] = true;
                 if emit_code {
                     validated_cluster_flags[idx] = true;
@@ -454,20 +534,12 @@ pub(crate) fn validate_holo_chain_cofactors(
     )
 }
 
-fn validate_holo_chain_cofactors_filtered(
-    holo_ctx: &PrecomputedCluster3d,
-    construct_residues: &[Residue],
+fn collect_filtered_bio_cofactors(
+    bound_cofactors: &[CofactorCode],
     is_propagated_template: bool,
     filter: HoloValidationFilter<'_>,
-) -> ValidatedHoloCofactorResult {
-    let mut out = ValidatedHoloCofactorResult {
-        verified_cofactors: Vec::new(),
-        cofactor_pocket_mask: vec![false; construct_residues.len()],
-        propagated_metal_cys_construct_indices: Vec::new(),
-    };
-    let bio_cofactors: Vec<CofactorCode> = holo_ctx
-        .resolved_3d
-        .bound_cofactors
+) -> Vec<CofactorCode> {
+    bound_cofactors
         .iter()
         .copied()
         .filter(|c| {
@@ -482,7 +554,25 @@ fn validate_holo_chain_cofactors_filtered(
                             && !is_propagatable_cofactor_class(*c))
                 })
         })
-        .collect();
+        .collect()
+}
+
+fn validate_holo_chain_cofactors_filtered(
+    holo_ctx: &PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    is_propagated_template: bool,
+    filter: HoloValidationFilter<'_>,
+) -> ValidatedHoloCofactorResult {
+    let mut out = ValidatedHoloCofactorResult {
+        verified_cofactors: Vec::new(),
+        cofactor_pocket_mask: vec![false; construct_residues.len()],
+        propagated_metal_cys_construct_indices: Vec::new(),
+    };
+    let bio_cofactors = collect_filtered_bio_cofactors(
+        &holo_ctx.resolved_3d.bound_cofactors,
+        is_propagated_template,
+        filter,
+    );
     if bio_cofactors.is_empty() {
         return out;
     }
@@ -494,10 +584,24 @@ fn validate_holo_chain_cofactors_filtered(
         holo_ctx,
         construct_residues,
     );
-    let clusters = pvault_3d::partition_cofactor_contact_clusters(
+    let mut clusters = pvault_3d::partition_cofactor_contact_clusters(
         atoms0,
         &holo_ctx.resolved_3d.cofactor_contact_positions,
     );
+    if !holo_ctx.resolved_3d.ref_segments.is_empty()
+        && let Some(target_acc) = elect_query_aligned_ref_accession(
+            &holo_ctx.resolved_3d.ref_segments,
+            &proj,
+            atoms0.len(),
+        )
+    {
+        filter_clusters_to_ref_accession(
+            &mut clusters,
+            &holo_ctx.resolved_3d.ref_segments,
+            &target_acc,
+            atoms0.len(),
+        );
+    }
     if clusters.is_empty() {
         if !is_propagated_template && proj.is_identity {
             for code in bio_cofactors {
@@ -666,6 +770,106 @@ fn collect_propagated_metal_cys_indices(
     indices
 }
 
+/// Elects the query-aligned target `ref_accession` on a chimeric `PV3DREF1` template by summing
+/// mapped-atom counts **grouped by `ref_accession`** across all segments sharing that accession,
+/// breaking ties deterministically by `(total_mapped_atoms DESC, has_primary_flag DESC,
+/// ref_accession ASC)` (`INV-P1-1-HOLO-PRECISION`).
+fn elect_query_aligned_ref_accession(
+    segments: &[RawRefSeqSegment],
+    proj: &AtomConstructProjection,
+    atoms_len: usize,
+) -> Option<[u8; 16]> {
+    if segments.is_empty() {
+        return None;
+    }
+    let mut grouped: Vec<([u8; 16], usize, bool)> = Vec::new();
+    for seg in segments {
+        let s = usize::from(seg.chain_atom_start).min(atoms_len);
+        let e = usize::from(seg.chain_atom_end).min(atoms_len);
+        if e <= s {
+            continue;
+        }
+        let mapped = (s..e)
+            .filter(|&a| proj.atom_to_construct_usize(a).is_some())
+            .count();
+        let is_prim = seg.is_primary_accession();
+        if let Some(slot) = grouped
+            .iter_mut()
+            .find(|(acc, _, _)| *acc == seg.ref_accession)
+        {
+            slot.1 = slot.1.saturating_add(mapped);
+            slot.2 |= is_prim;
+        } else {
+            grouped.push((seg.ref_accession, mapped, is_prim));
+        }
+    }
+    grouped
+        .into_iter()
+        .filter(|&(_, mapped, _)| mapped > 0)
+        .min_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        })
+        .map(|(acc, _, _)| acc)
+}
+
+/// Retains only 3D spatial contact clusters whose atoms lie predominantly (`>= 50%`) within the
+/// union of `[chain_atom_start, chain_atom_end)` ranges sharing `target_acc`
+/// (`INV-P1-1-HOLO-PRECISION`).
+fn filter_clusters_to_ref_accession(
+    clusters: &mut Vec<Vec<usize>>,
+    segments: &[RawRefSeqSegment],
+    target_acc: &[u8; 16],
+    atoms_len: usize,
+) {
+    clusters.retain(|cl| {
+        if cl.is_empty() {
+            return false;
+        }
+        let in_target = cl
+            .iter()
+            .filter(|&&a| {
+                a < atoms_len
+                    && segments.iter().any(|seg| {
+                        &seg.ref_accession == target_acc
+                            && a >= usize::from(seg.chain_atom_start)
+                            && a < usize::from(seg.chain_atom_end)
+                    })
+            })
+            .count();
+        in_target.saturating_mul(2) >= cl.len()
+    });
+}
+
+/// Computes the exact 0-based `CanonicalDomainSpan` union across ALL `PV3DREF1` segments sharing
+/// `target_acc` (1-based closed `[ref_start_1based, ref_end_1based]` -> 0-based `(start, len)`,
+/// `INV-P1-1-HOLO-PRECISION`).
+fn canonical_domain_span_from_ref_segments_union(
+    segments: &[RawRefSeqSegment],
+    target_acc: &[u8; 16],
+) -> Option<CanonicalDomainSpan> {
+    let mut min_start1 = u16::MAX;
+    let mut max_end1 = 0u16;
+    let mut matched = false;
+    for seg in segments {
+        if &seg.ref_accession == target_acc
+            && seg.ref_start_1based >= 1
+            && seg.ref_end_1based >= seg.ref_start_1based
+        {
+            min_start1 = min_start1.min(seg.ref_start_1based);
+            max_end1 = max_end1.max(seg.ref_end_1based);
+            matched = true;
+        }
+    }
+    if !matched {
+        return None;
+    }
+    let start = min_start1.saturating_sub(1);
+    let len = max_end1.saturating_sub(start);
+    (len > 0).then_some(CanonicalDomainSpan { start, len })
+}
+
 /// Zero-copy canonical `UniProt` domain span `(span_start, span_len)` used for asymmetric
 /// queried-span consensus denominator scoping (`INV-W2B-HOLO-CONSENSUS-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -690,6 +894,31 @@ impl CanonicalDomainSpan {
         }
     }
 
+    /// Chimeric `PV3DREF1`-aware post-load domain span: unions all segments sharing the
+    /// query-aligned target `ref_accession` (`INV-P1-1-HOLO-PRECISION`).
+    pub(crate) fn from_precomputed_for_query(
+        ctx: &PrecomputedCluster3d,
+        construct_residues: &[Residue],
+    ) -> Self {
+        if !ctx.resolved_3d.ref_segments.is_empty() {
+            let proj = AtomConstructProjection::<pvault_core::types::Construct>::build(
+                ctx,
+                construct_residues,
+            );
+            if let Some(target_acc) = elect_query_aligned_ref_accession(
+                &ctx.resolved_3d.ref_segments,
+                &proj,
+                ctx.atoms0.len(),
+            ) && let Some(span) = canonical_domain_span_from_ref_segments_union(
+                &ctx.resolved_3d.ref_segments,
+                &target_acc,
+            ) {
+                return span;
+            }
+        }
+        Self::from_precomputed(ctx)
+    }
+
     #[inline]
     fn from_p3d_chain(
         p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
@@ -701,6 +930,27 @@ impl CanonicalDomainSpan {
                 start: e.span_start,
                 len: e.span_len,
             })
+    }
+
+    /// Zero-copy pre-load `PV3DREF1` `ref_accession`-union domain span matched against
+    /// `consensus_cache.probes` (`INV-P1-1-HOLO-PRECISION`).
+    fn from_p3d_chain_for_probes(
+        p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
+        cid: P3dChainId,
+        probes: &[String],
+    ) -> Self {
+        let segs = p3d_view.chain_ref_segments(cid);
+        if !segs.is_empty() {
+            for probe in probes {
+                if let Some(encoded) = RawRefSeqSegment::encode_ref_accession(probe)
+                    && let Some(span) =
+                        canonical_domain_span_from_ref_segments_union(segs, &encoded)
+                {
+                    return span;
+                }
+            }
+        }
+        Self::from_p3d_chain(p3d_view, cid)
     }
 
     /// Asymmetric queried-span coverage predicate (`INV-W2B-HOLO-CONSENSUS-1`): returns `true`
@@ -747,6 +997,9 @@ impl ConsensusCofactorKey {
     pub(crate) fn from_code(code: CofactorCode) -> Option<Self> {
         if code.is_porphyrin_heme() {
             return Some(Self::Group(CanonicalCofactorGroup::Heme));
+        }
+        if canonical_group_from_ccd(code) == Some(CanonicalCofactorGroup::GuanineNucleotide) {
+            return Some(Self::Group(CanonicalCofactorGroup::GuanineNucleotide));
         }
         if !code.is_covalent_glycan_monosaccharide()
             && code.classify_cofactor() == Some(CofactorClass::ReversibleCatalyticSubstrate)
@@ -982,7 +1235,7 @@ impl AccessionHoloConsensusCache {
         let prefer_assembly_fastpath = !has_excluded_non_asm1;
         let mut records = Vec::with_capacity(cids.len());
         for cid in cids {
-            let span = CanonicalDomainSpan::from_p3d_chain(&p3d_view, cid);
+            let span = CanonicalDomainSpan::from_p3d_chain_for_probes(&p3d_view, cid, &self.probes);
             if span.len == 0 {
                 continue;
             }
@@ -1210,7 +1463,8 @@ fn collect_sibling_experimental_holo_cids(
         if is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid) {
             continue;
         }
-        let cid_span = CanonicalDomainSpan::from_p3d_chain(&p3d_view, cid);
+        let cid_span =
+            CanonicalDomainSpan::from_p3d_chain_for_probes(&p3d_view, cid, &consensus_cache.probes);
         if has_candidate_propagatable_cofactor_with_consensus(p3d, cid, cid_span, consensus_cache) {
             cids.push(cid);
         }
@@ -1379,8 +1633,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if !is_exp || is_unmodeled_or_low_complexity_p3d_chain_packed(ctx.p3d, cid) {
                 continue;
             }
-            let cid_span = CanonicalDomainSpan::from_p3d_chain(&p3d_view, cid);
-            let same_acc = consensus_cache.matches_probe(ctx.p3d.secondary_accession(cid));
+            let cid_span = CanonicalDomainSpan::from_p3d_chain_for_probes(
+                &p3d_view,
+                cid,
+                &consensus_cache.probes,
+            );
+            let same_acc = consensus_cache.matches_probe(ctx.p3d.secondary_accession(cid))
+                || p3d_view
+                    .chain_ref_segments(cid)
+                    .iter()
+                    .any(|seg| consensus_cache.matches_probe(Some(seg.ref_accession_str())));
             let query_span = if same_acc {
                 cid_span
             } else {
@@ -1403,9 +1665,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             {
                 continue;
             }
+            let post_span = if same_acc {
+                CanonicalDomainSpan::from_precomputed_for_query(&holo_ctx, ctx.construct_residues)
+            } else {
+                query_span
+            };
             let cons_opt = consensus_cache.consensus_for_bound_cofactors(
                 ctx.p3d,
-                query_span,
+                post_span,
                 &holo_ctx.resolved_3d.bound_cofactors,
             );
             if let Some(res) = accept_propagated_holo_candidate_with_consensus(
@@ -1445,7 +1712,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             let cons_opt = consensus_cache.consensus_for_bound_cofactors(
                 p3d,
-                CanonicalDomainSpan::from_precomputed(&holo_ctx),
+                CanonicalDomainSpan::from_precomputed_for_query(&holo_ctx, construct_residues),
                 &holo_ctx.resolved_3d.bound_cofactors,
             );
             if let Some(res) = accept_propagated_holo_candidate_with_consensus(
@@ -1498,7 +1765,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let direct_cons = p3d_opt.and_then(|p3d| {
                 consensus_cache.consensus_for_bound_cofactors(
                     p3d,
-                    CanonicalDomainSpan::from_precomputed(p3d_ctx),
+                    CanonicalDomainSpan::from_precomputed_for_query(p3d_ctx, construct_residues),
                     &p3d_ctx.resolved_3d.bound_cofactors,
                 )
             });
@@ -1555,7 +1822,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let homolog_ctx = HomologHoloScanCtx {
             p3d,
             construct_residues,
-            primary_span: primary_3d.map(CanonicalDomainSpan::from_precomputed),
+            primary_span: primary_3d
+                .map(|p| CanonicalDomainSpan::from_precomputed_for_query(p, construct_residues)),
             is_primary_apo_exp,
             sibling_cids: &sibling_cids,
             chain_p3d_hits,

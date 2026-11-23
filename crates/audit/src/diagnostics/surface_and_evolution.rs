@@ -517,18 +517,44 @@ pub(super) struct EvolutionaryDiagnosticsCtx<'a> {
     pub(super) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
 }
 
+fn cmp_violation_priority(
+    a: &ConstructColumnViolationDto,
+    b: &ConstructColumnViolationDto,
+) -> std::cmp::Ordering {
+    let a_h = if a.shannon_entropy_bits.is_finite() {
+        a.shannon_entropy_bits
+    } else {
+        f32::INFINITY
+    };
+    let b_h = if b.shannon_entropy_bits.is_finite() {
+        b.shannon_entropy_bits
+    } else {
+        f32::INFINITY
+    };
+    a.severity_tier
+        .cmp(&b.severity_tier)
+        .then_with(|| a_h.total_cmp(&b_h))
+        .then_with(|| (!a.in_cofactor_contact).cmp(&(!b.in_cofactor_contact)))
+        .then_with(|| {
+            a.query_pos_1based
+                .map_or(u16::MAX, ConstructPos1::get)
+                .cmp(&b.query_pos_1based.map_or(u16::MAX, ConstructPos1::get))
+        })
+        .then_with(|| a.centroid_col_1based.cmp(&b.centroid_col_1based))
+}
+
 fn append_clade_violations_diagnostic(
     chain: &ChainViabilityDto,
     violations: &[ConstructColumnViolationDto],
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    let Some(min_tier) = violations.iter().map(|v| v.severity_tier).min() else {
+    let Some(top_v) = violations
+        .iter()
+        .min_by(|a, b| cmp_violation_priority(a, b))
+    else {
         return;
     };
-    let top_v = violations
-        .iter()
-        .find(|v| v.severity_tier == min_tier)
-        .unwrap_or(&violations[0]);
+    let min_tier = top_v.severity_tier;
     let span = top_v
         .query_pos_1based
         .or_else(|| (chain.seq_len > 0).then(|| ConstructPos1::new(1)).flatten())
@@ -660,6 +686,52 @@ fn append_no_cluster_diagnostic(
     }
 }
 
+fn append_evaluated_clade_diagnostics(
+    chain: &ChainViabilityDto,
+    violations: &[ConstructColumnViolationDto],
+    fitness: &FitnessEvalOutcome,
+    domain_completeness: DomainCompleteness,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
+    let fitness_destabilizing = matches!(
+        fitness,
+        FitnessEvalOutcome::Scored {
+            verdict: FitnessVerdict::DeleteriousWarning,
+            ..
+        }
+    );
+    let fold_truncated = matches!(
+        domain_completeness,
+        DomainCompleteness::TruncatedFold { .. }
+    );
+    if violations.is_empty() && !fitness_destabilizing && !fold_truncated {
+        let delta_str = match fitness {
+            FitnessEvalOutcome::Scored {
+                summary,
+                verdict: FitnessVerdict::NeutralOrBeneficial,
+                ..
+            } if summary.delta_e_total.is_finite() && summary.delta_e_total >= -1.0 => {
+                format!(", ΔE = {:+.2}", summary.delta_e_total)
+            }
+            _ => String::new(),
+        };
+        out.push(make_chain_pass_diagnostic(
+            chain,
+            cat,
+            None,
+            AuditDiagnosticCode::CladeConservationPass,
+            format!(
+                "0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {:.1}{delta_str}).",
+                chain.homolog_count, chain.neff
+            ),
+        ));
+    } else if !violations.is_empty() {
+        append_clade_violations_diagnostic(chain, violations, out);
+    }
+    append_fitness_outcome_diagnostic(chain, fitness, out);
+}
+
 pub(super) fn append_chain_evolutionary_diagnostics(
     chain: &ChainViabilityDto,
     ctx: &EvolutionaryDiagnosticsCtx<'_>,
@@ -672,41 +744,13 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             fitness,
             ..
         } => {
-            let fitness_destabilizing = matches!(
+            append_evaluated_clade_diagnostics(
+                chain,
+                violations,
                 fitness,
-                FitnessEvalOutcome::Scored {
-                    verdict: FitnessVerdict::DeleteriousWarning,
-                    ..
-                }
-            );
-            let fold_truncated = matches!(
                 ctx.domain_completeness,
-                DomainCompleteness::TruncatedFold { .. }
+                out,
             );
-            if violations.is_empty() && !fitness_destabilizing && !fold_truncated {
-                let delta_str = match fitness {
-                    FitnessEvalOutcome::Scored {
-                        summary,
-                        verdict: FitnessVerdict::NeutralOrBeneficial,
-                    } if summary.delta_e_total.is_finite() && summary.delta_e_total >= -1.0 => {
-                        format!(", ΔE = {:+.2}", summary.delta_e_total)
-                    }
-                    _ => String::new(),
-                };
-                out.push(make_chain_pass_diagnostic(
-                    chain,
-                    cat,
-                    None,
-                    AuditDiagnosticCode::CladeConservationPass,
-                    format!(
-                        "0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {:.1}{delta_str}).",
-                        chain.homolog_count, chain.neff
-                    ),
-                ));
-            } else if !violations.is_empty() {
-                append_clade_violations_diagnostic(chain, violations, out);
-            }
-            append_fitness_outcome_diagnostic(chain, fitness, out);
         }
         CladeEvalOutcome::UnalignedMismatch {
             aligned_cols,
@@ -807,13 +851,6 @@ fn append_shallow_clade_fitness_skipped(
     ));
 }
 
-fn format_centroid_label(centroid_acc: Option<&str>) -> String {
-    centroid_acc.filter(|s| !s.is_empty()).map_or_else(
-        || "cluster centroid".to_owned(),
-        |acc| format!("cluster centroid '{acc}'"),
-    )
-}
-
 fn append_fitness_outcome_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
@@ -821,10 +858,19 @@ fn append_fitness_outcome_diagnostic(
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
     match fitness {
-        FitnessEvalOutcome::Scored { summary, verdict } => match verdict {
+        FitnessEvalOutcome::Scored {
+            summary,
+            verdict,
+            reference,
+        } => match verdict {
             FitnessVerdict::NeutralOrBeneficial | FitnessVerdict::DeleteriousInfo => {}
             FitnessVerdict::DeleteriousWarning => {
-                let ref_label = format_centroid_label(summary.reference_accession.as_deref());
+                let ref_label = reference.format_score_reference_label();
+                let anchor_prefix = if reference.is_parent_anchored() {
+                    "Parent-anchored"
+                } else {
+                    "Clade-referenced"
+                };
                 let score_clause =
                     if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
                         format!("ΔE = {:+.2} < -1.0", summary.delta_e_total)
@@ -842,7 +888,7 @@ fn append_fitness_outcome_diagnostic(
                         None,
                         AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
                         format!(
-                            "Parent-anchored evolutionary fitness is destabilizing ({score_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; Hopf et al., 2017).",
+                            "{anchor_prefix} evolutionary fitness is destabilizing ({score_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; Hopf et al., 2017).",
                             summary.mutated_positions, summary.reference_pct_id
                         ),
                     )
@@ -864,9 +910,9 @@ fn append_fitness_outcome_diagnostic(
         }
         FitnessEvalOutcome::AbstainedLowIdentity {
             aligned_pct_id,
-            centroid_acc,
+            reference,
         } => {
-            let centroid_label = format_centroid_label(centroid_acc.as_deref());
+            let ref_label = reference.format_score_reference_label();
             out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Skipped,
@@ -874,15 +920,15 @@ fn append_fitness_outcome_diagnostic(
                 None,
                 AuditDiagnosticCode::EpistasisFitnessSkipped,
                 format!(
-                    "Mutational ΔE fitness scoring abstained: aligned identity to {centroid_label} is {aligned_pct_id:.1}% (< 90.0% parent-reference threshold; natural ortholog divergence is not scored as engineered point mutations)."
+                    "Mutational ΔE fitness scoring abstained: aligned identity to {ref_label} is {aligned_pct_id:.1}% (< 90.0% parent-reference threshold; natural ortholog divergence is not scored as engineered point mutations)."
                 ),
             ));
         }
         FitnessEvalOutcome::AbstainedLowCoverage {
             aligned_cov_pct,
-            centroid_acc,
+            reference,
         } => {
-            let centroid_label = format_centroid_label(centroid_acc.as_deref());
+            let centroid_label = reference.format_coverage_centroid_label();
             out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Skipped,

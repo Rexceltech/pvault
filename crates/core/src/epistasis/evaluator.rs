@@ -1585,9 +1585,14 @@ impl HoistedClusterEpistasisTable {
             ));
         }
 
-        let (ranking_mode, anchor) =
+        let (ranking_mode, anchor, parent_at_col) =
             resolve_batch_mode_and_anchor(&raw_candidates, effective_policy, parent_ref);
-        let mut entries = build_ranked_batch_entries(raw_candidates, ranking_mode, anchor);
+        let mut entries = build_ranked_batch_entries(
+            raw_candidates,
+            ranking_mode,
+            anchor,
+            parent_at_col.as_deref(),
+        );
         entries.sort_by(|a, b| {
             a.is_unaligned_outlier
                 .cmp(&b.is_unaligned_outlier)
@@ -1661,6 +1666,8 @@ impl HoistedClusterEpistasisTable {
         min_aligned_cols: u16,
         validated_parent: Option<&EvaluatedBatchParent>,
     ) -> EvaluatedBatchCandidate {
+        let is_nucleotide_like =
+            crate::biophysics::evaluate_nucleotide_like_sequence(residues).is_some();
         let (scored_slice, cassette_offset) =
             strip_non_homologous_terminal_cassette(residues, &self.centroid_residues);
         let (scan, at_col) =
@@ -1668,10 +1675,13 @@ impl HoistedClusterEpistasisTable {
         let clade_pct_id = scan.aligned_pct_id();
         let parent_pct_id = validated_parent
             .map(|parent| aligned_column_pairwise_identity_pct(&at_col, &parent.at_col));
-        let is_unaligned_outlier = scan.aligned_positions < min_aligned_cols
+        let is_unaligned_outlier = is_nucleotide_like
+            || scan.aligned_positions < min_aligned_cols
             || (clade_pct_id < MIN_BATCH_CLADE_HOMOLOGY_PCT
                 && parent_pct_id.is_none_or(|p| p < MIN_BATCH_CLADE_HOMOLOGY_PCT));
-        let top_defect = if is_unaligned_outlier {
+        let top_defect = if is_nucleotide_like {
+            "NUCLEOTIDE_LIKE".to_string()
+        } else if is_unaligned_outlier {
             "UNALIGNED_OUTLIER".to_string()
         } else {
             format_top_defect(&scan.sites, scan.worst_single, scan.worst_indel)
@@ -2798,10 +2808,9 @@ impl HoistedClusterEpistasisTable {
             let ci = ci0.as_usize();
             let cj = cj0.as_usize();
             let (lo, hi) = if ci <= cj { (ci, cj) } else { (cj, ci) };
-            let in_window = ctx
-                .targets
-                .iter()
-                .any(|t| t.col_idx == lo || t.col_idx == hi);
+            let lo_in_window = ctx.targets.iter().any(|t| t.col_idx == lo);
+            let hi_in_window = ctx.targets.iter().any(|t| t.col_idx == hi);
+            let in_window = lo_in_window && hi_in_window;
             let both_present_in_base = ctx.base_at_col.get(lo).copied().flatten().is_some()
                 && ctx.base_at_col.get(hi).copied().flatten().is_some();
             if in_window
@@ -3184,28 +3193,56 @@ fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<f32> 
     }
 }
 
+fn count_parent_relative_mutated_sites(
+    cand_at_col: &[Option<Residue>],
+    parent_at_col: &[Option<Residue>],
+) -> u16 {
+    let mut diffs = 0usize;
+    let common_len = cand_at_col.len().min(parent_at_col.len());
+    for c in 0..common_len {
+        if cand_at_col[c] != parent_at_col[c]
+            && (cand_at_col[c].is_some() || parent_at_col[c].is_some())
+        {
+            diffs += 1;
+        }
+    }
+    diffs += cand_at_col[common_len..]
+        .iter()
+        .filter(|r| r.is_some())
+        .count();
+    diffs += parent_at_col[common_len..]
+        .iter()
+        .filter(|r| r.is_some())
+        .count();
+    u16::try_from(diffs).unwrap_or(u16::MAX)
+}
+
 fn resolve_batch_mode_and_anchor(
     candidates: &[EvaluatedBatchCandidate],
     policy: BatchParentPolicy<'_>,
     validated_parent: Option<&EvaluatedBatchParent>,
-) -> (BatchRankingMode, Option<f32>) {
+) -> (BatchRankingMode, Option<f32>, Option<Vec<Option<Residue>>>) {
     let aligned_count = candidates
         .iter()
         .filter(|c| !c.is_unaligned_outlier)
         .count();
     if aligned_count == 0 {
         return match (policy, validated_parent) {
-            (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => {
-                (BatchRankingMode::ParentAnchored, Some(parent.raw_indep))
-            }
-            _ => (BatchRankingMode::DivergentOrtholog, None),
+            (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => (
+                BatchRankingMode::ParentAnchored,
+                Some(parent.raw_indep),
+                Some(parent.at_col.clone()),
+            ),
+            _ => (BatchRankingMode::DivergentOrtholog, None, None),
         };
     }
 
     match (policy, validated_parent) {
-        (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => {
-            (BatchRankingMode::ParentAnchored, Some(parent.raw_indep))
-        }
+        (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => (
+            BatchRankingMode::ParentAnchored,
+            Some(parent.raw_indep),
+            Some(parent.at_col.clone()),
+        ),
         (BatchParentPolicy::ContextualParent(_), Some(parent)) => {
             let all_near_parent = candidates
                 .iter()
@@ -3215,11 +3252,16 @@ fn resolve_batch_mode_and_anchor(
                         >= MIN_BATCH_PARENT_IDENTITY_PCT
                 });
             if all_near_parent {
-                (BatchRankingMode::ParentAnchored, Some(parent.raw_indep))
+                (
+                    BatchRankingMode::ParentAnchored,
+                    Some(parent.raw_indep),
+                    Some(parent.at_col.clone()),
+                )
             } else {
                 (
                     BatchRankingMode::DivergentOrtholog,
                     aligned_median_anchor(candidates),
+                    None,
                 )
             }
         }
@@ -3235,12 +3277,17 @@ fn resolve_batch_mode_and_anchor(
                                 >= MIN_BATCH_PARENT_IDENTITY_PCT
                         });
                 if all_near_first {
-                    return (BatchRankingMode::ParentAnchored, Some(first.raw_indep));
+                    return (
+                        BatchRankingMode::ParentAnchored,
+                        Some(first.raw_indep),
+                        Some(first.at_col.clone()),
+                    );
                 }
             }
             (
                 BatchRankingMode::DivergentOrtholog,
                 aligned_median_anchor(candidates),
+                None,
             )
         }
     }
@@ -3250,6 +3297,7 @@ fn build_ranked_batch_entries(
     candidates: Vec<EvaluatedBatchCandidate>,
     ranking_mode: BatchRankingMode,
     anchor: Option<f32>,
+    parent_at_col: Option<&[Option<Residue>]>,
 ) -> Vec<ConstructBatchRankEntry> {
     let positive_outlier_anchor = anchor.filter(|&ai| ai > 0.0);
     candidates
@@ -3269,11 +3317,19 @@ fn build_ranked_batch_entries(
                 };
                 (indep, cls)
             };
+            let mutated_sites = if !cand.is_unaligned_outlier
+                && ranking_mode == BatchRankingMode::ParentAnchored
+                && let Some(p_cols) = parent_at_col
+            {
+                count_parent_relative_mutated_sites(&cand.at_col, p_cols)
+            } else {
+                cand.mutated_sites
+            };
             ConstructBatchRankEntry {
                 rank: 0,
                 construct_idx: cand.construct_idx,
                 construct_label: cand.construct_label,
-                mutated_sites: cand.mutated_sites,
+                mutated_sites,
                 composite_score: delta_log_odds,
                 delta_log_odds,
                 epistatic_penalty: 0.0,

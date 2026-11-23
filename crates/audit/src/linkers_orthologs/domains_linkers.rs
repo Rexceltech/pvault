@@ -1686,6 +1686,16 @@ pub(crate) fn evaluate_3d_anchored_inter_domain_linkers(
     };
     let mut linkers =
         audit_inter_domain_linkers_with_optional_ca(residues, domain_slice, ca_slice, intent);
+    // INV-P2-6-LINKER-DOMAIN-GUARD: when `< 2` domains are resolved, retain fallback synthetic
+    // linkers only when flanked by `>= 20 aa` on BOTH sides (two distinct unannotated domains),
+    // preventing pure synthetic repeats or short terminal tags from emitting `INTER_DOMAIN_LINKER_PASS`.
+    if domain_slice.is_empty() {
+        let seq_len = residues.len();
+        linkers.retain(|lnk| {
+            usize::from(lnk.span.start_1based().saturating_sub(1)) >= 20
+                && seq_len.saturating_sub(usize::from(lnk.span.end_1based())) >= 20
+        });
+    }
 
     let Some(ref b) = backbone else {
         return linkers;

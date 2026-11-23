@@ -1765,3 +1765,93 @@ fn wave5a_empty_and_invalid_construct_seqs_rejected_before_target_resolution() -
     );
     Ok(())
 }
+
+#[test]
+fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_compacted()
+-> anyhow::Result<()> {
+    use crate::compaction::fit_tool_call_response;
+    use serde_json::json;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let (_tmp, base_mcp) = build_rm43_mcp_test_server()?;
+    let sink_calls = Arc::new(AtomicUsize::new(0));
+    let sink_payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_cl = Arc::clone(&sink_calls);
+    let payloads_cl = Arc::clone(&sink_payloads);
+    let mut mcp = base_mcp.with_artifact_sink(Arc::new(move |bytes: Vec<u8>| {
+        let idx = calls_cl.fetch_add(1, Ordering::SeqCst);
+        payloads_cl.lock().expect("lock payloads").push(bytes);
+        format!("/result/download/ticket_{idx}")
+    }));
+    mcp.set_artifact_base_origin(Some("https://pvault.example.com".to_owned()));
+
+    // 1. Small uncompacted call without output_path: zero sink overhead and no download_url.
+    let small_payload = mcp.tool_evaluate_construct_for_id(
+        &json!({
+            "cluster_id": 0,
+            "construct_seq": "ACDEFGHIKLMNPQRSTVWY",
+        }),
+        &json!("small-1"),
+    )?;
+    assert_eq!(
+        sink_calls.load(Ordering::SeqCst),
+        0,
+        "Small uncompacted remote HTTP payload must incur 0 sink calls"
+    );
+    assert!(
+        small_payload.get("download_url").is_none() || small_payload["download_url"].is_null(),
+        "Small uncompacted payload must not mint download_url: {small_payload}"
+    );
+    let small_frame = fit_tool_call_response(json!("small-1"), small_payload)?;
+    assert!(small_frame.len() < MAX_MCP_RESPONSE_BYTES);
+
+    // 2. Large compacted batch + DMS + rescue call without output_path over remote HTTP:
+    //    auto-mints `download_url` + `exported_bytes` from pre-compaction full JSON while
+    //    keeping the MCP frame strictly `< 16,384 B` (`INV-5.1`).
+    let batch_64: Vec<String> = (0..64)
+        .map(|i| format!("cand_{i:03}:VLDEFGHIKLMNPQRSTVWY"))
+        .collect();
+    let large_payload = mcp.tool_evaluate_construct_for_id(
+        &json!({
+            "cluster_id": 0,
+            "construct_seq": "MWDEFGHIKLMNPQRSTVWY",
+            "construct_seqs": batch_64,
+            "scan_mutagenesis_span": [1, 20],
+            "include_epistasis": true,
+            "include_rescue": true,
+        }),
+        &json!("large-1"),
+    )?;
+    assert_eq!(
+        sink_calls.load(Ordering::SeqCst),
+        1,
+        "Compacted remote HTTP payload must invoke sink exactly once"
+    );
+    assert_eq!(
+        large_payload["download_url"].as_str(),
+        Some("https://pvault.example.com/result/download/ticket_0"),
+        "Compacted remote HTTP payload must expose full download_url"
+    );
+    assert!(
+        large_payload["exported_bytes"].as_u64().unwrap_or(0) > 4_096,
+        "Compacted remote HTTP payload must report exported_bytes"
+    );
+    let large_frame = fit_tool_call_response(json!("large-1"), large_payload)?;
+    assert!(
+        large_frame.len() < MAX_MCP_RESPONSE_BYTES,
+        "Compacted remote HTTP frame ({} B) must remain < {MAX_MCP_RESPONSE_BYTES} B",
+        large_frame.len()
+    );
+
+    let captured = sink_payloads.lock().expect("lock payloads");
+    let full_json: serde_json::Value = serde_json::from_slice(&captured[0])?;
+    assert_eq!(
+        full_json["batch_leaderboard"].as_array().map(Vec::len),
+        Some(64),
+        "Auto-minted download_url artifact must retain all 64 uncompacted batch candidates"
+    );
+    Ok(())
+}

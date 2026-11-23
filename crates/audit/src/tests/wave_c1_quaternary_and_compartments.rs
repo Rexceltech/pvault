@@ -2,7 +2,7 @@
 //! assembly intersection, cluster-level `Swiss-Prot` compartment consensus hydration (`>= 40%`
 //! identity gate), and first-principles biophysical compartment fallback.
 
-use super::super::multimer_novelty::{
+use super::super::multimer::{
     ChainConflictCompartment, classify_chain_conflict_compartment,
     has_multimer_compartment_conflict,
 };

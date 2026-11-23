@@ -903,6 +903,13 @@ pub struct ResolvedSequenceEnsemble3D {
     pub states_3di: Option<Vec<State3Di>>,
     pub span: Option<CanonicalSpan0>,
     pub full_chain_len: Option<u16>,
+    /// Authoritative biological terminus intactness propagated from `ResolvedP3dChain::termini`
+    /// (`.p3d.p1d` `PVSOA21` / `resolve_p3d_chain_termini`, strictly rejecting AFDB multi-window
+    /// tiles and Swiss-Prot fragments; `INV-P1-3-TERMINUS-RELATION`).
+    pub termini: SequenceTermini,
+    /// Optional piecewise-affine `PV3DREF1` canonical reference segments (`Vec::new()`, `0 B` heap
+    /// allocation on linear chains; `INV-P1-1-HOLO-PRECISION`, `INV-P1-3-TERMINUS-RELATION`).
+    pub ref_segments: Vec<RawRefSeqSegment>,
     /// Crystallized construct N-terminal unmodeled `SEQRES` overhang (`0` when unannotated / predicted / sub-sliced).
     pub seqres_n_lead: u16,
     /// Crystallized construct C-terminal unmodeled `SEQRES` overhang (`0` when unannotated / predicted / sub-sliced).

@@ -104,14 +104,17 @@ fn wave1a_req1_information_theoretic_nucleotide_detector() {
         "50-bp DNA with 1 N must be flagged NUCLEOTIDE_LIKE_SEQUENCE"
     );
 
-    // True negatives: homopolymers, 2-letter repeats, poly-Asn, P04002 antifreeze, Met-initiated
-    // Ala/Gly/Thr/Cys proteins (both < 30 aa and >= 30 aa), and < 15-bp strings.
+    // True negatives: homopolymers, 2-letter repeats, poly-Asn, P04002 antifreeze, short (< 30 aa)
+    // Met-initiated Ala/Gly/Thr/Cys peptides, genuine long Met-initiated proteins with non-NT AAs,
+    // and < 15-bp strings.
+    // True positive (`INV-P1-6-M-PREFIX-NT`): long (>= 30 aa) Met-prefixed balanced DNA (`M` + 100% ACGT).
     let poly_c = "C".repeat(100);
     let poly_g = "G".repeat(100);
     let repeat_ag = "AG".repeat(50);
     let poly_n = "N".repeat(50);
     let met_short = "MAAAGTGCAATAAAGTGCAAT";
-    let met_long = format!("M{}", "AGTGCAATCCG".repeat(6));
+    let met_long_protein = format!("M{}", "AGTGCAATCSG".repeat(6));
+    let met_long_dna = format!("M{}", "AGTGCAATCCG".repeat(6));
 
     assert!(
         !has_nt_error(&format!(">poly_c\n{poly_c}")),
@@ -135,11 +138,15 @@ fn wave1a_req1_information_theoretic_nucleotide_detector() {
     );
     assert!(
         !has_nt_error(&format!(">met_short\n{met_short}")),
-        "Met-initiated short Ala/Gly/Thr protein must NOT be flagged as DNA"
+        "Met-initiated short (< 30 aa) Ala/Gly/Thr peptide must NOT be flagged as DNA"
     );
     assert!(
-        !has_nt_error(&format!(">met_long\n{met_long}")),
-        "Met-initiated long Ala/Gly/Thr protein must NOT be flagged as DNA"
+        !has_nt_error(&format!(">met_long_protein\n{met_long_protein}")),
+        "Met-initiated long protein with non-NT Ser residues (< 98% ACGT) must NOT be flagged as DNA"
+    );
+    assert!(
+        has_nt_error(&format!(">met_long_dna\n{met_long_dna}")),
+        "Met-prefixed long (>= 30 aa) balanced ACGT DNA must be flagged NUCLEOTIDE_LIKE_SEQUENCE (P1-6)"
     );
     assert!(
         !has_nt_error(">short_14\nATGGCCATTGTAAT"),

@@ -16,7 +16,7 @@ mod domak_3d;
 mod dto;
 mod fasta_input;
 mod linkers_orthologs;
-mod multimer_novelty;
+mod multimer;
 mod projection;
 mod sibling_assembly;
 mod surface_and_rescue;
@@ -43,7 +43,7 @@ pub use dto::{
 pub use fasta_input::{
     MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, TolerantParsedChains, parse_audit_chains_tolerant,
 };
-pub use multimer_novelty::is_o2_labile_fes_hint;
+pub use multimer::is_o2_labile_fes_hint;
 pub use pvault_core::types::CofactorClass;
 pub use surface_and_rescue::{
     Cluster3dConstructEvalRequest, ClusterRescueEvalSpec, PreparedCluster3dConstructAudit,
@@ -67,7 +67,7 @@ use diagnostics::{
     dedup_post_crop_against_raw,
 };
 use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort};
-use multimer_novelty::MultimerPairingContext;
+use multimer::MultimerPairingContext;
 use pvault_core::biophysics::{
     BuiltInFusionTagHit, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus, ExtremeCTagPolicy, MIN_MATURE_CORE_LEN, SignalPeptideOverride,
@@ -740,11 +740,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut modes = vec![ChainAuditExecutionMode::FullProtein; parsed.chains.len()];
         for diag in &parsed.diagnostics {
             let short_circuit_mode = match diag.code {
+                AuditDiagnosticCode::AmbiguousResidueSequence => {
+                    Some(ChainAuditExecutionMode::AmbiguousSequenceShortCircuit)
+                }
                 AuditDiagnosticCode::NucleotideLikeSequence => {
                     Some(ChainAuditExecutionMode::NucleotideLikeShortCircuit)
                 }
-                AuditDiagnosticCode::AmbiguousResidueSequence => {
-                    Some(ChainAuditExecutionMode::AmbiguousSequenceShortCircuit)
+                AuditDiagnosticCode::TooShortPeptide => {
+                    Some(ChainAuditExecutionMode::TooShortPeptideShortCircuit)
                 }
                 _ => None,
             };
@@ -752,6 +755,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 && let Some(cid_1based) = diag.chain_id
                 && let Some(idx) = usize::try_from(cid_1based.saturating_sub(1)).ok()
                 && let Some(slot) = modes.get_mut(idx)
+                && sc_mode.precedence_rank() > slot.precedence_rank()
             {
                 *slot = sc_mode;
             }
@@ -2037,15 +2041,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     fn finalize_complex_level_evaluation(
         self,
         ctx: &ComplexEvalInputs<'_>,
-        novelty_eval: &mut multimer_novelty::PdbNoveltyEvaluation,
+        novelty_eval: &mut multimer::PdbNoveltyEvaluation,
         out: &mut ReportDiagnosticOutputs<'_>,
     ) -> (
-        multimer_novelty::ComplexPairingEvaluation,
+        multimer::ComplexPairingEvaluation,
         Vec<dto::CofactorAnnotationDto>,
     ) {
         if ctx.valid_subset.valid_indices.is_empty() {
             return (
-                multimer_novelty::ComplexPairingEvaluation {
+                multimer::ComplexPairingEvaluation {
                     compartment_conflict: false,
                     compartment_summary: String::new(),
                     paired_species_count: 0,
@@ -2169,7 +2173,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         eval_partition: &SubunitEquivalencePartition,
         chain_modes: &[ChainAuditExecutionMode],
     ) -> (
-        multimer_novelty::PdbNoveltyEvaluation,
+        multimer::PdbNoveltyEvaluation,
         Vec<chain_eval::PrecomputedChainSpine>,
     ) {
         // INV-W4C-TEMPLATE-CATALOG-3 & INV-SEAM-5 (Phase A -> Phase B -> Stage-5 Novelty -> Phase C):

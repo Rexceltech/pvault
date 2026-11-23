@@ -439,6 +439,21 @@ impl<S: VaultStorage> McpServer<S> {
             resp.exported_bytes = Some(exported_bytes);
             resp.download_url = download_url;
             resp.truncate_dms_for_inline(inline_top_k);
+        } else if self.is_remote_http_transport() {
+            // INV-P0-4-REMOTE-MCP-DOWNLOAD-URL: when remote HTTP MCP omits `output_path`,
+            // preserve zero overhead on small uncompacted payloads, and auto-mint a `download_url`
+            // from the full pre-compaction JSON whenever Stage 0 strips sequences/headers or
+            // Stages 1-4 compact fields/diagnostics/chains to fit `< 16,384 B` (`INV-5.1`).
+            if !resp.has_stage0_strippable_payload()
+                && let Some(uncompacted) = resp.try_fit_uncompacted_for_id(req_id)?
+            {
+                return Ok(uncompacted);
+            }
+            let full_bytes = serde_json::to_vec_pretty(&resp)?;
+            let exported_bytes = full_bytes.len();
+            let (_written_path, download_url) = self.write_or_sink_artifact(None, full_bytes)?;
+            resp.exported_bytes = Some(exported_bytes);
+            resp.download_url = download_url;
         }
 
         compact_evaluate_construct_for_id(&mut resp, req_id)

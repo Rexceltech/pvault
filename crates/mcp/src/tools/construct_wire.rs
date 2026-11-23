@@ -75,6 +75,43 @@ impl McpEvaluateConstructResponse {
         self.truncate_dms_entries(inline_top_k, inline_top_k);
     }
 
+    /// Returns `true` iff Stage-0 wire hygiene will strip any variant `sequence`/`fasta_snippet`,
+    /// `backup_ortholog` `sequence`, or truncate any chain/diagnostic header (`> 80` chars)
+    /// (`INV-P0-4-REMOTE-MCP-DOWNLOAD-URL`).
+    #[must_use]
+    pub(super) fn has_stage0_strippable_payload(&self) -> bool {
+        let chain_stripped = self.report.chains.iter().any(|ch| {
+            ch.header.chars().count() > 80
+                || ch
+                    .recommended_variants
+                    .iter()
+                    .any(|v| v.sequence.is_some() || v.fasta_snippet.is_some())
+                || ch.backup_orthologs.iter().any(|o| o.sequence.is_some())
+        });
+        if chain_stripped {
+            return true;
+        }
+        self.report
+            .diagnostics
+            .iter()
+            .chain(self.report.post_crop_diagnostics.iter())
+            .any(|d| {
+                d.chain_header
+                    .as_deref()
+                    .is_some_and(|h| h.chars().count() > 80)
+            })
+    }
+
+    /// Attempts to fit the unmutated response directly within `MAX_MCP_RESPONSE_BYTES` (`< 16,384 B`).
+    /// Used on remote HTTP MCP when `output_path` is omitted and Stage 0 strips nothing so small
+    /// uncompacted responses incur zero extra serialization or artifact sink overhead.
+    pub(super) fn try_fit_uncompacted_for_id(
+        &self,
+        req_id: &Value,
+    ) -> anyhow::Result<Option<Value>> {
+        try_fit_normalized_construct_value(self, req_id, MAX_MCP_RESPONSE_BYTES)
+    }
+
     pub(super) fn truncate_dms_entries(&mut self, max_singles: usize, max_doubles: usize) {
         if let Some(ref mut dms) = self.report.dms_window {
             let before_singles = dms.top_single_mutants.len();

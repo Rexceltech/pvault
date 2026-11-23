@@ -991,19 +991,17 @@ fn classify_violation_severity(
                     .in_multi_col_internal_deletion
                     .then_some(ViolationSeverityTier::UltraconservedError),
                 ConstructDefect::Substituted { actual, .. } => {
-                    if impossible_site {
-                        Some(if conserved_functional_site {
-                            ViolationSeverityTier::UltraconservedError
-                        } else {
-                            ViolationSeverityTier::ConservativeWarning
-                        })
+                    let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
+                    if impossible_site && conserved_functional_site {
+                        Some(ViolationSeverityTier::UltraconservedError)
+                    } else if impossible_site && s <= 0 {
+                        Some(ViolationSeverityTier::ConservativeWarning)
+                    } else if impossible_site {
+                        Some(ViolationSeverityTier::CladeDivergenceInfo)
+                    } else if ctx.is_exact_vault_member && s > 0 {
+                        None
                     } else {
-                        let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
-                        if ctx.is_exact_vault_member && s > 0 {
-                            None
-                        } else {
-                            Some(ViolationSeverityTier::CladeDivergenceInfo)
-                        }
+                        Some(ViolationSeverityTier::CladeDivergenceInfo)
                     }
                 }
             };
@@ -1317,12 +1315,20 @@ fn collect_construct_violations_with_3d_core(
         if !col_coherent {
             continue;
         }
+        let is_functional_site =
+            in_cofactor || centroid_functional_mask.get(c).copied().unwrap_or(false);
+        let conserved_cofactor = in_cofactor && passes_functional_site_conservation_floor(col_stat);
         let col_impossible =
             is_anchored_impossible_site(c, col_stat, prof.neff, query_at_centroid_col, envelope);
-        if col_impossible && !spec.has_explicit_reference_parent {
+        let is_unanchored_nonconservative_or_functional_impossible = col_impossible
+            && !spec.has_explicit_reference_parent
+            && (is_functional_site
+                || query_at_centroid_col[c].is_none_or(|(_, actual)| {
+                    BLOSUM62_SCORES[actual.as_usize()][col_stat.dominant_residue.as_usize()] <= 0
+                }));
+        if is_unanchored_nonconservative_or_functional_impossible {
             has_unanchored_impossible_site = true;
         }
-        let conserved_cofactor = in_cofactor && passes_functional_site_conservation_floor(col_stat);
         if !passes_smoothed_clade_conservation_gate(col_stat)
             && !conserved_cofactor
             && !col_impossible
@@ -1330,8 +1336,6 @@ fn collect_construct_violations_with_3d_core(
         {
             continue;
         }
-        let is_functional_site =
-            in_cofactor || centroid_functional_mask.get(c).copied().unwrap_or(false);
         if let Some(defect) = classify_column_defect(
             c,
             c_len,
@@ -1375,11 +1379,33 @@ fn collect_construct_violations_with_3d_core(
         &mut has_unanchored_impossible_site,
     );
 
-    violations.sort_by_key(|v| {
-        let is_cofactor = spec.contact_positions.contains(&v.centroid_col);
-        (v.severity_tier, !is_cofactor, v.centroid_col)
-    });
+    sort_viewport_violations_by_priority(&mut violations, spec.contact_positions);
     (violations, has_unanchored_impossible_site)
+}
+
+fn sort_viewport_violations_by_priority(
+    violations: &mut [ConstructViolation],
+    contact_positions: &[CentroidCol0],
+) {
+    violations.sort_by(|a, b| {
+        let a_cof = contact_positions.contains(&a.centroid_col);
+        let b_cof = contact_positions.contains(&b.centroid_col);
+        let a_h = if a.shannon_entropy_bits.is_finite() {
+            a.shannon_entropy_bits
+        } else {
+            f32::INFINITY
+        };
+        let b_h = if b.shannon_entropy_bits.is_finite() {
+            b.shannon_entropy_bits
+        } else {
+            f32::INFINITY
+        };
+        a.severity_tier
+            .cmp(&b.severity_tier)
+            .then_with(|| a_h.total_cmp(&b_h))
+            .then_with(|| (!a_cof).cmp(&(!b_cof)))
+            .then_with(|| a.centroid_col.cmp(&b.centroid_col))
+    });
 }
 
 fn append_extra_cofactor_contact_violations(

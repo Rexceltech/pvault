@@ -341,6 +341,10 @@ pub enum CoreAnchorKind {
     /// 3D-confirmed folded globular core span protected from false 1D IDR overlap without
     /// fabricating a metal-coordination rationale (`INV-S3B-COMPARTMENT-TOPOLOGY-3`).
     Folded3dCore = 4,
+    /// Speculative 3D apo pocket/motif anchor (`HxxxH` / non-metal cofactor pocket) protected from
+    /// terminal IDR cropping without fabricating a structural metal-coordination rationale
+    /// (`INV-P2-2-METAL-ANCHOR-TRUTHFULNESS`).
+    PutativePocketAnchor = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<CoreAnchorKind>() == 1);
@@ -401,6 +405,21 @@ impl ProtectedCoreAnchor {
     #[must_use]
     pub const fn folded_3d_core(start_pos: u16, end_pos: u16, seq_len: u16) -> Self {
         Self::expanded(CoreAnchorKind::Folded3dCore, start_pos, end_pos, 0, seq_len)
+    }
+
+    /// Expands a speculative apo pocket/motif anchor `[start_pos, end_pos]` by a `±6 aa` cap
+    /// without emitting a structural metal-coordination retention rationale
+    /// (`INV-P2-2-METAL-ANCHOR-TRUTHFULNESS`).
+    #[inline]
+    #[must_use]
+    pub const fn putative_pocket(start_pos: u16, end_pos: u16, seq_len: u16) -> Self {
+        Self::expanded(
+            CoreAnchorKind::PutativePocketAnchor,
+            start_pos,
+            end_pos,
+            6,
+            seq_len,
+        )
     }
 
     /// Expands a 3D structural disulfide bridge `[res_i, res_j]` by a `±2 aa` structural cap.
@@ -1255,17 +1274,21 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
 
     let CoreCropWindowState {
         crop_bounds,
-        rationale,
+        mut rationale,
         ..
     } = state;
     let start_pos = crop_bounds.start_pos;
     let end_pos = crop_bounds.end_pos;
     let trimmed_n = start_pos.saturating_sub(1);
     let trimmed_c = seq_len.saturating_sub(end_pos);
+    let crop_applied = trimmed_n > 0 || trimmed_c > 0;
+    if !crop_applied {
+        rationale.retain(|r| !r.starts_with("Retained intact structural metal-coordination core"));
+    }
 
     let mut dto = SolubleCoreCropDto {
         recommended_span: crop_bounds.to_span1(),
-        crop_applied: trimmed_n > 0 || trimmed_c > 0,
+        crop_applied,
         trimmed_n_term_residues: trimmed_n,
         trimmed_c_term_residues: trimmed_c,
         signal_peptide_cleavage_pos: eval.sp_cleave.and_then(ConstructPos1::new),

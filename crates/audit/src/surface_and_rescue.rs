@@ -372,12 +372,17 @@ fn collect_3d_spine_metal_and_disulfide_masks(
         },
     );
     if !refutation_only {
+        let is_exp_non_metal = p3d_ctx
+            .resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental);
         corroborate_3d_hx3h_metal_spans(
             construct_residues,
             seq_for_audit,
             proj,
             (atoms0, gap_runs),
             seq_len_u16,
+            is_exp_non_metal,
             &mut Hx3hCorroborationOut {
                 sg_disulfide_cys_mask: &sg_disulfide_cys_mask,
                 motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
@@ -794,6 +799,7 @@ fn corroborate_3d_hx3h_metal_spans(
         &[pvault_3d::PolymerGapRun],
     ),
     seq_len_u16: u16,
+    is_exp_non_metal: bool,
     out: &mut Hx3hCorroborationOut<'_>,
 ) {
     let unmapped_mask = unmapped_atom_exclude_mask(proj, atoms0.len(), construct_residues.len());
@@ -842,19 +848,20 @@ fn corroborate_3d_hx3h_metal_spans(
         }
         let e_1b = s_1b.saturating_add(4);
         out.verified_3d_hx3h_spans.push([s_1b, e_1b]);
+        let make_anchor = |s: u16, e: u16| {
+            if is_exp_non_metal {
+                ProtectedCoreAnchor::putative_pocket(s, e, seq_len_u16)
+            } else {
+                ProtectedCoreAnchor::metal_cluster(s, e, seq_len_u16)
+            }
+        };
         let anchor_s = s_1b.min(t_1b);
         let anchor_e = e_1b.max(t_1b);
         if anchor_e.saturating_sub(anchor_s) <= 25 {
-            out.anchors.push(ProtectedCoreAnchor::metal_cluster(
-                anchor_s,
-                anchor_e,
-                seq_len_u16,
-            ));
+            out.anchors.push(make_anchor(anchor_s, anchor_e));
         } else {
-            out.anchors
-                .push(ProtectedCoreAnchor::metal_cluster(s_1b, e_1b, seq_len_u16));
-            out.anchors
-                .push(ProtectedCoreAnchor::metal_cluster(t_1b, t_1b, seq_len_u16));
+            out.anchors.push(make_anchor(s_1b, e_1b));
+            out.anchors.push(make_anchor(t_1b, t_1b));
         }
     }
 }

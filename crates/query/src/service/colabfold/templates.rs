@@ -211,18 +211,48 @@ impl ColabFoldTemplateSearchSeed {
     }
 }
 
+/// Length-normalized Karlin–Altschul (1990) pairwise bit-score significance floor for
+/// $E_{\text{pair}} = q_{\text{len,est}} \cdot t_{\text{len}} \cdot 2^{-B} \le 10^{-4}$
+/// (`log2(10^4) = 13.287712`, floored at `25.0` bits; `INV-P0-1-TEMPLATE-SIG`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Estimated query/target lengths are bounded by u32 and fit cleanly in f64 mantissa"
+)]
+pub fn min_template_hit_bit_score(h: &P3dStructuralSearchHitDto) -> f64 {
+    let aln_len = u64::from(h.aln_len.max(1));
+    let cov_q = u64::from(h.cov_query.max(1));
+    let q_len_est = aln_len.saturating_mul(100).div_ceil(cov_q).max(aln_len);
+    let t_len = u64::from(h.span_len.max(1));
+    let search_area = (q_len_est as f64) * (t_len as f64);
+    (search_area.log2() + 13.287_712_379_549_45_f64).max(25.0)
+}
+
 #[inline]
 #[must_use]
 pub fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
-    let meets_global_cov =
-        h.cov_query >= 20 && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 25.0);
+    if !h.bit_score.is_finite() {
+        return false;
+    }
+    let min_bits = min_template_hit_bit_score(h);
+    if f64::from(h.bit_score) < min_bits {
+        return false;
+    }
+    let meets_global_cov = h.cov_query >= 20
+        && h.aln_len >= 20
+        && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 40.0);
     // Local SW cleanly clips intrinsically disordered flanks and unaligned domains instead of
     // stretching across full-length multidomain queries; admit statistically significant local
-    // interaction domains (`aln_len >= 30`, `bit_score >= 30.0` -> pairwise P < 1e-5) covering
-    // either `>= 70%` of the solved PDB fragment or `>= 25%` 1D identity across the aligned domain.
+    // interaction domains (`aln_len >= 30`, `bit_score >= 30.0`) covering either `>= 70%` of the
+    // solved PDB fragment or `>= 25%` 1D identity across the aligned domain.
     let meets_local_domain =
         h.aln_len >= 30 && h.bit_score >= 30.0 && (h.cov_target >= 70 || h.pct_id_1d >= 25);
-    meets_global_cov || meets_local_domain
+    // Rost (1999) high-identity short-peptide branch + `>= 15 aa` solved PDB peptide parity.
+    let meets_short_high_id = ((h.aln_len >= 20 && h.pct_id_1d >= 50)
+        || (h.aln_len >= 15 && h.cov_query >= 90 && h.pct_id_1d >= 80))
+        && h.bit_score >= 25.0;
+    meets_global_cov || meets_local_domain || meets_short_high_id
 }
 
 #[inline]

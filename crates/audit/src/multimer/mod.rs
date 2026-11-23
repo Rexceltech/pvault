@@ -1,0 +1,82 @@
+//! Multimer Taxonomic/Operon Pairing, Compartment Co-Localization, Template Augmentation,
+//! & Stage-5 PDB Novelty (`pvault_audit::multimer`).
+
+mod complex_novelty;
+mod pairing_and_cofactors;
+mod templates;
+
+pub use pairing_and_cofactors::is_o2_labile_fes_hint;
+#[cfg(test)]
+pub(crate) use pairing_and_cofactors::{
+    ChainConflictCompartment, classify_chain_conflict_compartment,
+    has_multimer_compartment_conflict,
+};
+pub(crate) use templates::{
+    is_solved_experimental_hit, multimer_hits_already_have_exact_shared_stem,
+};
+
+use super::dto::{ConstructDiagnosticItemDto, ConstructNoveltyStatus, SharedPdbAssemblyDto};
+use super::sibling_assembly::ResolvedAssemblyChain;
+use pvault_storage::p3d::P3dStructuralSearchHitDto;
+use std::collections::BTreeMap;
+
+pub(super) const MAX_HOMOMER_EXPANSION_STEMS: usize = 16;
+pub(super) const MAX_STEM_PREFIX_CHAINS: u32 = 64;
+pub(super) const MAX_CLUSTERS_PER_CLASS_FOR_PDB_JOIN: usize = 16;
+pub(super) const MAX_CLUSTER_INTERSECTED_PDBS: usize = 24;
+pub(super) const MAX_HOMOMER_AUGMENT_PDBS: usize = 8;
+pub(super) const MAX_AUGMENT_EVAL_CIDS_PER_CLASS: usize = 96;
+pub(super) const MAX_STEM_ENTITY_EXPANSION_TOP_PDBS: usize = 8;
+pub(super) const MAX_P1D_FALLBACK_HITS_PER_CLASS: usize = 24;
+pub(super) const MAX_P1D_FALLBACK_STEMS_PER_HIT: usize = 128;
+pub(super) const MAX_P1D_FALLBACK_STEMS_PER_CLASS: usize = 512;
+pub(super) const MAX_CATALOG_STEMS_FOR_NOVELTY: usize = 6;
+
+/// Same-fold TM-score floor (`Xu & Zhang, 2010, Bioinformatics 26:889-895`) and minimum alignment
+/// length for promoting a monomer experimental PDB hit to `HomologComplexKnown` (`INV-1B-4`).
+const MONOMER_NOVELTY_MIN_TM_SCORE: f32 = 0.50;
+const MONOMER_NOVELTY_MIN_ALIGNED_LEN: u32 = 30;
+/// High-identity twilight-zone short-alignment branch (`Rost, 1999, Protein Eng. 12:85-94`)
+/// preserving knottins, defensins, and insulin chains (`INV-1B-4`).
+const MONOMER_NOVELTY_SHORT_MIN_ALIGNED_LEN: u32 = 20;
+const MONOMER_NOVELTY_SHORT_MIN_PCT_ID: u8 = 50;
+
+/// Returns `true` iff a monomer experimental PDB hit meets either the `AlreadySolved` identity/coverage
+/// bar (`pct_id >= 85 && cov >= 80`), the `Xu & Zhang (2010)` same-fold structural threshold
+/// (`tm_score >= 0.50 && aln_len >= 30`), or the `Rost (1999)` high-identity short-alignment
+/// threshold (`aln_len >= 20 && pct_id >= 50`).
+#[inline]
+pub(crate) fn passes_monomer_pdb_novelty_floor(hit: &P3dStructuralSearchHitDto) -> bool {
+    let already_solved = hit.pct_id_1d >= 85 && hit.cov_query >= 80;
+    let same_fold_tm = hit.tm_score.is_finite()
+        && hit.tm_score >= MONOMER_NOVELTY_MIN_TM_SCORE
+        && hit.aln_len >= MONOMER_NOVELTY_MIN_ALIGNED_LEN;
+    let high_id_short = hit.aln_len >= MONOMER_NOVELTY_SHORT_MIN_ALIGNED_LEN
+        && hit.pct_id_1d >= MONOMER_NOVELTY_SHORT_MIN_PCT_ID;
+    already_solved || same_fold_tm || high_id_short
+}
+
+pub(super) struct PdbNoveltyEvaluation {
+    pub(super) novelty_status: ConstructNoveltyStatus,
+    pub(super) novelty_note: String,
+    pub(super) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
+    pub(super) resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
+    pub(super) paralog_competition_diagnostics: Vec<ConstructDiagnosticItemDto>,
+    pub(super) monomer_assembly_diagnostics: Vec<ConstructDiagnosticItemDto>,
+}
+
+pub(super) struct ComplexPairingEvaluation {
+    pub(super) compartment_conflict: bool,
+    pub(super) compartment_summary: String,
+    pub(super) paired_species_count: usize,
+    pub(super) operon_pair_count: usize,
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct MultimerPairingContext<'a> {
+    pub(super) vault_name: Option<&'a str>,
+    pub(super) is_uniref_vault: bool,
+    pub(super) has_paralog_competition: bool,
+    pub(super) unique_subunit_count: usize,
+    pub(super) total_chain_count: usize,
+}

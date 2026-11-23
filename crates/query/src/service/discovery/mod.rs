@@ -1010,6 +1010,8 @@ impl<S: VaultStorage> VaultService<S> {
             states_3di: Some(chain.states_3di),
             span: Some(chain.span),
             full_chain_len: Some(chain.full_chain_len),
+            termini: chain.termini,
+            ref_segments: chain.ref_segments,
             seqres_n_lead: chain.seqres_n_lead,
             seqres_c_tail: chain.seqres_c_tail,
             mean_plddt: chain.mean_plddt,
