@@ -72,12 +72,13 @@ fn run_sprot_live_assertions(svc: &VaultService<LocalMmapStorage>) {
         eval_live(svc, "NOT (tax_id IN 1..10000)")
     );
 
-    // QueryStatement unquoted clause keyword RHS (`gene = limit LIMIT 5`)
-    let stmt = QueryStatement::parse("FROM sprot2503 WHERE gene = limit LIMIT 5")
-        .expect("unquoted keyword value must parse");
+    // QueryStatement quoted clause keyword RHS (`gene = 'limit' LIMIT 5`); unquoted rejected
+    assert!(QueryStatement::parse("FROM sprot2503 WHERE gene = limit LIMIT 5").is_err());
+    let stmt = QueryStatement::parse("FROM sprot2503 WHERE gene = 'limit' LIMIT 5")
+        .expect("quoted keyword value must parse");
     let _ = svc
         .evaluate_filter_expr(&stmt.where_expr)
-        .expect("gene = limit eval");
+        .expect("gene = 'limit' eval");
 
     // Set-algebra invariance & monotonic gravy_asc pagination (Quantized default)
     let g_only = eval_live(svc, "gravy > 0.123");

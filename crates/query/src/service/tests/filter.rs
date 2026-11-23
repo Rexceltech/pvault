@@ -2514,3 +2514,259 @@ fn test_section6_single_authority_exact_hydration_curated_uncurated_overflow_and
     }
     Ok(())
 }
+
+fn build_wave3_x_rich_vault() -> anyhow::Result<(
+    tempfile::TempDir,
+    Arc<VaultReader<LocalMmapStorage>>,
+    VaultService<LocalMmapStorage>,
+)> {
+    let seq_i_19x_5r = format!("I{}RRRRR", "X".repeat(19));
+    let seq_r_19x_5i = format!("R{}IIIII", "X".repeat(19));
+    let seq_20x_5r = format!("{}RRRRR", "X".repeat(20));
+    let seq_20x_5i = format!("{}IIIII", "X".repeat(20));
+    let seq_r_19x = format!("R{}", "X".repeat(19));
+    let seq_i_19x = format!("I{}", "X".repeat(19));
+    let seq_5r_19x_i = format!("RRRRR{}I", "X".repeat(19));
+    let seq_5i_19x_r = format!("IIIII{}R", "X".repeat(19));
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n\
+         #=GF AC PF90001.1\n\
+         #=GS X1_HUMAN/1-25 AC P90001\n\
+         #=GS X2_HUMAN/1-25 AC P90002\n\
+         X1_HUMAN/1-25 {seq_i_19x_5r}\n\
+         X2_HUMAN/1-25 {seq_r_19x_5i}\n\
+         //\n\
+         #=GF AC PF90002.1\n\
+         #=GS X3_HUMAN/1-25 AC P90003\n\
+         #=GS X4_HUMAN/1-25 AC P90004\n\
+         X3_HUMAN/1-25 {seq_20x_5r}\n\
+         X4_HUMAN/1-25 {seq_20x_5i}\n\
+         //\n\
+         #=GF AC PF90003.1\n\
+         #=GS X5_HUMAN/1-20 AC P90005\n\
+         X5_HUMAN/1-20 {seq_r_19x}\n\
+         //\n\
+         #=GF AC PF90004.1\n\
+         #=GS X6_HUMAN/1-20 AC P90006\n\
+         X6_HUMAN/1-20 {seq_i_19x}\n\
+         //\n\
+         #=GF AC PF90005.1\n\
+         #=GS X7_HUMAN/1-25 AC P90007\n\
+         X7_HUMAN/1-25 {seq_5r_19x_i}\n\
+         //\n\
+         #=GF AC PF90006.1\n\
+         #=GS X8_HUMAN/1-25 AC P90008\n\
+         X8_HUMAN/1-25 {seq_5i_19x_r}\n\
+         //\n"
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("wave3_x_rich_terminal.pvault");
+    writer.finish(&vault_path)?;
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(Arc::clone(&reader));
+    Ok((tmp, reader, service))
+}
+
+fn assert_terminal_gravy_oracle(
+    service: &VaultService<LocalMmapStorage>,
+    decoded: &[(
+        Vec<pvault_core::types::Residue>,
+        pvault_core::types::SequenceTermini,
+    )],
+    q: &str,
+    terminus: pvault_core::biophysics::TerminusKind,
+    bounds: (f32, f32),
+    max_l: usize,
+) -> anyhow::Result<()> {
+    use crate::dsl::FilterExpr;
+    use pvault_core::biophysics::{TerminalMetricKind, eval_terminal_biophysics_residues};
+
+    let mut oracle = roaring::RoaringBitmap::new();
+    for (idx, (seq, termini)) in decoded.iter().enumerate() {
+        if !terminus.is_intact_in(*termini) || seq.len() > max_l {
+            continue;
+        }
+        let val = eval_terminal_biophysics_residues(seq, terminus, 20, *termini)
+            .metric_value(TerminalMetricKind::Gravy);
+        if val >= bounds.0 && val <= bounds.1 {
+            oracle.insert(u32::try_from(idx).unwrap());
+        }
+    }
+    let actual = service.evaluate_filter_expr(&FilterExpr::parse(q)?)?;
+    assert_eq!(
+        actual, oracle,
+        "X-rich terminal GRAVY SoA mismatch for `{q}`"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_wave3_terminal_gravy_x_rich_soa_soundness() -> anyhow::Result<()> {
+    use pvault_core::biophysics::TerminusKind as Tk;
+
+    let (_tmp, reader, service) = build_wave3_x_rich_vault()?;
+    let decoded: Vec<_> = (0..reader.metadata().num_seqs())
+        .map(|raw_id| {
+            let sid = pvault_core::types::SeqId::new(raw_id).unwrap();
+            (
+                reader.decode_sequence(sid).unwrap(),
+                reader.seq_termini_at(sid),
+            )
+        })
+        .collect();
+
+    let inf = f32::INFINITY;
+    let ninf = f32::NEG_INFINITY;
+    for (q, tk, bounds, max_l) in [
+        (
+            "len <= 30 AND n_term_gravy(20) >= 0.2",
+            Tk::NTerm,
+            (0.2, inf),
+            30,
+        ),
+        (
+            "len <= 30 AND n_term_gravy(20) <= -0.2",
+            Tk::NTerm,
+            (ninf, -0.2),
+            30,
+        ),
+        (
+            "len <= 30 AND n_term_gravy(20) >= 0.0",
+            Tk::NTerm,
+            (0.0, inf),
+            30,
+        ),
+        (
+            "len <= 30 AND n_term_gravy(20) <= 0.0",
+            Tk::NTerm,
+            (ninf, 0.0),
+            30,
+        ),
+        (
+            "len <= 20 AND n_term_gravy(20) >= -0.5",
+            Tk::NTerm,
+            (-0.5, inf),
+            20,
+        ),
+        (
+            "len <= 20 AND n_term_gravy(20) <= 0.5",
+            Tk::NTerm,
+            (ninf, 0.5),
+            20,
+        ),
+        (
+            "len <= 30 AND c_term_gravy(20) >= 0.2",
+            Tk::CTerm,
+            (0.2, inf),
+            30,
+        ),
+        (
+            "len <= 30 AND c_term_gravy(20) <= -0.2",
+            Tk::CTerm,
+            (ninf, -0.2),
+            30,
+        ),
+        (
+            "len <= 30 AND n_term_gravy(20) >= 3.0",
+            Tk::NTerm,
+            (3.0, inf),
+            30,
+        ),
+    ] {
+        assert_terminal_gravy_oracle(&service, &decoded, q, tk, bounds, max_l)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_wave3_cluster_id_desc_reverse_ordinal_and_streaming() -> anyhow::Result<()> {
+    use crate::dsl::{FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr};
+    use crate::service::discovery::validate_cluster_sort_window;
+
+    let (_tmp, _reader, service) = build_wave3_x_rich_vault()?;
+    assert!(
+        validate_cluster_sort_window(100_000, 50, FilterClusterSortOrder::ClusterIdDesc).is_ok()
+    );
+
+    let all_bm = service.evaluate_filter_expr(&FilterExpr::All)?;
+    let asc = service.materialize_filtered_cluster_page(
+        &all_bm,
+        0,
+        100,
+        FilterClusterSortOrder::ClusterIdAsc,
+    );
+    let expected_desc: Vec<(u32, u32)> = asc
+        .iter()
+        .rev()
+        .map(|c| (c.cluster_id, c.matched_member_count))
+        .collect();
+    assert_eq!(expected_desc.len(), 6);
+
+    for offset in 0..=7u64 {
+        for limit in [0u16, 1, 2, 3, 5, 10] {
+            let page = service.materialize_filtered_cluster_page(
+                &all_bm,
+                offset,
+                limit,
+                FilterClusterSortOrder::ClusterIdDesc,
+            );
+            let actual: Vec<(u32, u32)> = page
+                .iter()
+                .map(|c| (c.cluster_id, c.matched_member_count))
+                .collect();
+            let start = usize::try_from(offset).unwrap().min(expected_desc.len());
+            let end = start
+                .saturating_add(usize::from(limit))
+                .min(expected_desc.len());
+            assert_eq!(
+                actual,
+                expected_desc[start..end],
+                "cluster_id_desc page mismatch at offset={offset}, limit={limit}"
+            );
+        }
+    }
+
+    for offset in 0..=6u64 {
+        let mut streamed = Vec::new();
+        service.for_each_matched_cluster_chunk_with_order(
+            &all_bm,
+            offset,
+            2,
+            FilterClusterSortOrder::ClusterIdDesc,
+            FilterDescriptionPolicy::SkipDescription,
+            |chunk| {
+                streamed.extend(
+                    chunk
+                        .into_iter()
+                        .map(|c| (c.cluster_id, c.matched_member_count)),
+                );
+                Ok(core::ops::ControlFlow::Continue(()))
+            },
+        )?;
+        let start = usize::try_from(offset).unwrap().min(expected_desc.len());
+        assert_eq!(
+            streamed,
+            expected_desc[start..],
+            "cluster_id_desc reverse stream mismatch at offset={offset}"
+        );
+    }
+
+    let mut aborted = Vec::new();
+    service.for_each_matched_cluster_chunk_with_order(
+        &all_bm,
+        0,
+        2,
+        FilterClusterSortOrder::ClusterIdDesc,
+        FilterDescriptionPolicy::SkipDescription,
+        |chunk| {
+            aborted.extend(chunk.into_iter().map(|c| c.cluster_id));
+            Ok(core::ops::ControlFlow::Break(()))
+        },
+    )?;
+    assert_eq!(aborted, vec![expected_desc[0].0, expected_desc[1].0]);
+    Ok(())
+}

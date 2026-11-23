@@ -813,7 +813,7 @@ pub enum FilterClusterSortOrder {
     /// Shortest centroid sequence length first (`centroid_len` Asc, then `ClusterId` Asc).
     #[serde(alias = "seq_len_asc", alias = "len_asc")]
     CentroidLenAsc = 6,
-    /// Descending `ClusterId` order (largest `ClusterId` first, bounded by `MAX_SORT_WINDOW`).
+    /// Descending `ClusterId` order (unbounded reverse-ordinal sort matching `seq_id_desc`).
     #[serde(alias = "id_desc", alias = "seq_id_desc")]
     ClusterIdDesc = 7,
     /// Smallest total cluster member count first (`member_count` Asc, then `ClusterId` Asc).
@@ -846,6 +846,15 @@ impl FilterClusterSortOrder {
             }
             _ => None,
         }
+    }
+
+    /// Returns `true` iff this cluster sort is an unbounded ordinal sort (`cluster_id_asc` or
+    /// `cluster_id_desc`), permitting deep pagination beyond `MAX_SORT_WINDOW` and monotonic
+    /// single-vault / reverse-vault federated streaming.
+    #[inline]
+    #[must_use]
+    pub const fn is_ordinal(self) -> bool {
+        matches!(self, Self::ClusterIdAsc | Self::ClusterIdDesc)
     }
 
     /// Returns the canonical wire string identifier for this cluster sort order.

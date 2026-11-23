@@ -377,15 +377,26 @@ fn assert_dsl_hardening_r2_wildcards_query_stmt_and_prosite_modes(fx: &Metamorph
         assert_eq!(&star | &ne_star, fx.extremes_u);
     }
 
-    // 5. Unquoted clause keywords as RHS values in QueryStatement
+    // 5. Quoted clause keywords as RHS values succeed; unquoted reserved keywords are rejected
     for q in [
+        "FROM sprot2503 WHERE gene = 'limit' LIMIT 5",
+        "FROM sprot2503 WHERE gene = 'order' ORDER BY len_asc LIMIT 5",
+        "FROM sprot2503 WHERE gene = 'precision' PRECISION EXACT LIMIT 5",
+        "FROM sprot2503 WHERE gene = 'select' SELECT accession, len",
+    ] {
+        let stmt = QueryStatement::parse(q).unwrap_or_else(|e| panic!("failed `{q}`: {e}"));
+        assert_eq!(stmt.limit.or(Some(5)), Some(5));
+    }
+    for bad in [
         "FROM sprot2503 WHERE gene = limit LIMIT 5",
         "FROM sprot2503 WHERE gene = order ORDER BY len_asc LIMIT 5",
         "FROM sprot2503 WHERE gene = precision PRECISION EXACT LIMIT 5",
         "FROM sprot2503 WHERE gene = select SELECT accession, len",
     ] {
-        let stmt = QueryStatement::parse(q).unwrap_or_else(|e| panic!("failed `{q}`: {e}"));
-        assert_eq!(stmt.limit.or(Some(5)), Some(5));
+        assert!(
+            QueryStatement::parse(bad).is_err(),
+            "unquoted reserved keyword RHS must be rejected: `{bad}`"
+        );
     }
 
     // 6. PrositeScanMode::default() == DeepClusterMembers & strict centroid-only CentroidFast

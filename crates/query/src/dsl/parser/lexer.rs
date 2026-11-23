@@ -4,10 +4,27 @@ use std::borrow::Cow;
 
 use crate::dsl::ast::{CompOp, MAX_WHERE_LEN};
 
+/// Quoted string literal retaining both the standard unescaped `value` and the zero-copy source
+/// `raw_inner` slice inside the opening/closing `quote` delimiters so `LIKE` / `NOT LIKE` can
+/// distinguish `\%`, `\*`, `\\`, and `\\%` without ambiguity.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct QuotedLiteral<'a> {
+    pub(super) value: Cow<'a, str>,
+    pub(super) raw_inner: &'a str,
+    pub(super) quote: u8,
+}
+
+impl QuotedLiteral<'_> {
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        self.value.as_ref()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Token<'a> {
     Ident(&'a str),
-    Quoted(Cow<'a, str>),
+    Quoted(QuotedLiteral<'a>),
     Handle(&'a str),
     Number(&'a str),
     LParen,
@@ -192,15 +209,20 @@ fn lex_quoted<'a>(
                 seg_start = *pos;
                 continue;
             }
+            let raw_inner = &input[str_start..*pos];
             let content = match owned {
                 Some(mut buf) => {
                     buf.push_str(&input[seg_start..*pos]);
                     Cow::Owned(buf)
                 }
-                None => Cow::Borrowed(&input[str_start..*pos]),
+                None => Cow::Borrowed(raw_inner),
             };
             *pos += 1;
-            return Ok(Token::Quoted(content));
+            return Ok(Token::Quoted(QuotedLiteral {
+                value: content,
+                raw_inner,
+                quote,
+            }));
         }
         *pos += 1;
     }
