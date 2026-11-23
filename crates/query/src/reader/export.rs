@@ -1144,8 +1144,15 @@ fn export_query_projected_slab<S: VaultStorage>(
                     SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
                 let seq_len = reader.seq_entry(seq_id).map_or(0, |e| e.seq_len);
                 let seq_start = slab.buf.len();
-                let (_, row_span) =
+                let (_, raw_row_span) =
                     reader.project_member_to_query_a3m_into(&tctx, seq_id, cols, &mut slab.buf)?;
+                let effective_window_len = cols.map_or(query.len(), QueryColSpan0::len);
+                let row_span = crate::colabfold::clip_a3m_terminal_target_overhangs_in_place(
+                    &mut slab.buf,
+                    seq_start,
+                    effective_window_len,
+                    raw_row_span,
+                );
                 let seq_len_written = slab.buf.len() - seq_start;
                 let header_start = slab.buf.len();
                 write_member_a3m_header_with_span_into(
@@ -1222,7 +1229,11 @@ where
             seq.iter()
                 .copied()
                 .filter(|b| !b.is_ascii_lowercase())
-                .take(ref_cols_len),
+                .take(ref_cols_len)
+                .map(|b| {
+                    let up = b.to_ascii_uppercase();
+                    if up == b'.' { b'-' } else { up }
+                }),
         );
         let written = match_cols_flat.len().saturating_sub(start_len);
         if written < ref_cols_len {
@@ -1241,13 +1252,16 @@ fn hhfilter_select_indices<'a, I>(
 where
     I: Iterator<Item = &'a [u8]>,
 {
+    if max_depth == 0 {
+        return Vec::new();
+    }
     let Some((ref_cols_len, match_cols_flat)) = extract_flat_match_columns(num_rows, seq_iter)
     else {
         return Vec::new();
     };
 
     let mut accepted_indices: Vec<usize> = Vec::with_capacity(max_depth);
-    let mut rejected_indices: Vec<(u8, usize)> = Vec::new();
+    let mut rejected_indices: Vec<usize> = Vec::new();
     accepted_indices.push(0);
 
     for idx in 1..num_rows {
@@ -1255,29 +1269,43 @@ where
             break;
         }
         let cand_cols = &match_cols_flat[idx * ref_cols_len..(idx + 1) * ref_cols_len];
-        let mut max_sim = 0u8;
         let mut too_similar = false;
         for &acc_idx in &accepted_indices {
             let acc_cols = &match_cols_flat[acc_idx * ref_cols_len..(acc_idx + 1) * ref_cols_len];
-            let sim = pvault_core::simd::a3m_match_identity_pct(cand_cols, acc_cols);
-            if sim > max_sim {
-                max_sim = sim;
-            }
-            if sim > max_seq_identity {
+            if pvault_core::simd::a3m_match_identity_pct(cand_cols, acc_cols) > max_seq_identity {
                 too_similar = true;
                 break;
             }
         }
         if too_similar {
-            rejected_indices.push((max_sim, idx));
+            rejected_indices.push(idx);
         } else {
             accepted_indices.push(idx);
         }
     }
 
     if accepted_indices.len() < max_depth && !rejected_indices.is_empty() {
-        rejected_indices.sort_unstable_by_key(|&(sim, idx)| (sim, idx));
-        for (_, idx) in rejected_indices {
+        let mut scored_rejected: Vec<(u8, usize)> = rejected_indices
+            .into_iter()
+            .map(|idx| {
+                let cand_cols = &match_cols_flat[idx * ref_cols_len..(idx + 1) * ref_cols_len];
+                let mut exact_max_sim = 0u8;
+                for &acc_idx in &accepted_indices {
+                    let acc_cols =
+                        &match_cols_flat[acc_idx * ref_cols_len..(acc_idx + 1) * ref_cols_len];
+                    let sim = pvault_core::simd::a3m_match_identity_pct(cand_cols, acc_cols);
+                    if sim > exact_max_sim {
+                        exact_max_sim = sim;
+                        if exact_max_sim == 100 {
+                            break;
+                        }
+                    }
+                }
+                (exact_max_sim, idx)
+            })
+            .collect();
+        scored_rejected.sort_unstable_by_key(|&(sim, idx)| (sim, idx));
+        for (_, idx) in scored_rejected {
             if accepted_indices.len() >= max_depth {
                 break;
             }
@@ -1939,5 +1967,95 @@ mod tests {
             assert_eq!(sub_rows, rows_from_exported_slab(&sub_slab));
             assert!(sub_rows.len() <= 3);
         }
+    }
+
+    #[test]
+    fn test_hhfilter_backfill_ranks_by_true_max_similarity_across_accepted() {
+        // 100-col alignment, max_seq_identity = 80, max_depth = 3:
+        // Row 0 (accepted): all 'A' (100 A's)
+        // Row 1 (accepted): 80 A's + 20 C's (80% id to Row 0 <= 80% -> accepted!)
+        // Row 2 (rejected): 81 A's + 19 C's (81% id to Row 0 > 80%, AND 99% id to Row 1!)
+        // Row 3 (rejected): 85 A's + 15 W's (85% id to Row 0 > 80%, AND 80% id to Row 1 -> true max = 85%!)
+        // Old early-break backfill scored Row 2 as 81% vs Row 3 as 85% and wrongly chose the 99% duplicate Row 2.
+        // True max-sim backfill must rank Row 3 (85%) ahead of Row 2 (99%).
+        let row0 = vec![b'A'; 100];
+        let mut row1 = vec![b'A'; 100];
+        row1[80..].fill(b'C');
+        let mut row2 = vec![b'A'; 100];
+        row2[81..].fill(b'C');
+        let mut row3 = vec![b'A'; 100];
+        row3[85..].fill(b'W');
+
+        let seqs: [&[u8]; 4] = [&row0, &row1, &row2, &row3];
+        let selected = hhfilter_select_indices(4, seqs.into_iter(), 80, 3);
+        assert_eq!(
+            selected,
+            vec![0, 1, 3],
+            "Backfill must select Row 3 (true max_sim=85%) over Row 2 (true max_sim=99%)"
+        );
+    }
+
+    #[test]
+    fn test_export_query_projected_clips_terminal_target_overhangs_and_preserves_span_bijection()
+    -> anyhow::Result<()> {
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+
+        // Centroid is 28 aa; member M1 has a 4-aa leading insertion and 3-aa trailing insertion relative to centroid.
+        // Query has a 6-aa unaligned N-terminal tag (`WWWWWW`) + centroid core (`q_start = 6 > 0`) + 6-aa C-terminal tag (`YYYYYY`).
+        let core = "ACDEFGHIKLMNPQRSTVWYACDEFGHI";
+        let query_str = format!("WWWWWW{core}YYYYYY");
+        let a3m = format!(">C0\n{core}\n>M1\nmmmm{core}kkk\n");
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("overhang_clip.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        let cluster =
+            pvault_ingest::a3m_ingest::build_cluster_from_a3m_bytes(a3m.as_bytes(), "OverhangFam")?
+                .expect("cluster");
+        writer.add_cluster(cluster)?;
+        writer.finish(&path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&path)?)?;
+        let q_res: Vec<Residue> = query_str.bytes().filter_map(Residue::from_ascii).collect();
+        let query = MsaExportQuery {
+            cluster_id: ClusterId::new(0).unwrap(),
+            mode: MsaProjectionMode::QueryProjected {
+                query: &q_res,
+                cols: None,
+            },
+            header_format: MsaHeaderFormat::Accession,
+            ..Default::default()
+        };
+        let rows = reader.export_cluster_a3m(&query)?;
+        let m1_row = rows
+            .iter()
+            .find(|r| r.header.starts_with("M1"))
+            .expect("M1 row");
+        // Leading `mmmm` and trailing `kkk` terminal target overhangs must be clipped!
+        assert!(
+            !m1_row.a3m_ascii.iter().any(u8::is_ascii_lowercase),
+            "Terminal lowercase target overhangs must be clipped in QueryProjected export, got '{}'",
+            String::from_utf8_lossy(&m1_row.a3m_ascii)
+        );
+        // Verify INV-A3M-SPAN-BIJECTION-1: header `/start-end` matches exact non-gap residue count
+        let (_, range_str) = m1_row
+            .header
+            .rsplit_once('/')
+            .expect("header has /start-end");
+        let (s_str, e_str) = range_str.split_once('-').expect("range has -");
+        let s: usize = s_str.parse()?;
+        let e: usize = e_str.parse()?;
+        let non_gap = m1_row
+            .a3m_ascii
+            .iter()
+            .filter(|&&b| b != b'-' && b != b'.')
+            .count();
+        assert_eq!(e - s + 1, non_gap);
+        assert_eq!(
+            s, 5,
+            "Rebased member start must advance by 4 clipped leading residues (1 + 4 = 5)"
+        );
+        Ok(())
     }
 }

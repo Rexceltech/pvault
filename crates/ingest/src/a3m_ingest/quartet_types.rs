@@ -1314,6 +1314,27 @@ impl CompactIdIndex {
         }
     }
 
+    pub(crate) fn for_each_entry(&self, mut f: impl FnMut(MemberSeqId, usize)) {
+        match self {
+            Self::Dense { slots, .. } => {
+                for (idx, &slot_opt) in slots.iter().enumerate() {
+                    if let Some(slot) = slot_opt
+                        && let Ok(mid_u32) = u32::try_from(idx)
+                    {
+                        f(MemberSeqId(mid_u32), slot.into_index());
+                    }
+                }
+            }
+            Self::Sparse { table, .. } => {
+                for &(mid, slot_opt) in table {
+                    if let Some(slot) = slot_opt {
+                        f(mid, slot.into_index());
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn sorted_entries(&self) -> Vec<(u32, usize)> {
         match self {
             Self::Dense { slots, count } => {

@@ -14,7 +14,10 @@ use super::quartet_types::{
     decode_unified_spool_record, decode_unified_spool_record_full,
     decode_unified_spool_record_window, map_readonly_optional, trim_ffindex_record_bytes,
 };
-use super::{BorrowedHeaderView, has_ext_ci, parse_fasta_header_view};
+use super::{
+    BorrowedHeaderView, has_ext_ci, parse_fasta_header_view,
+    restore_special_residues_from_global_ref,
+};
 use core::num::NonZeroU16;
 use pvault_core::biophysics::SeqBiophysOverflow;
 use pvault_core::types::{RawSeqBiophys, Residue, SequenceTermini, TaxId, VaultEntityKind};
@@ -184,8 +187,50 @@ impl InMemoryQuartetCorpus {
             if exceeded_limits {
                 return Ok(None);
             }
+            corpus.restore_special_residues_from_global_ref();
             Ok(Some(corpus))
         })
+    }
+
+    /// Post-drain `U`/`O` restoration pass (`INV-UNIPROT-SEC-PYL-RESTORE-8`): runs strictly after
+    /// `hdr_cursor.drain_remaining(...)` so out-of-order headers are never silently missed.
+    /// Fast-path returns immediately in $O(1)$ when no `UniProtReferenceTable` with `U`/`O` sites is active.
+    fn restore_special_residues_from_global_ref(&mut self) {
+        let Some(ref_table) = pvault_storage::metadata::global_uniprot_reference() else {
+            return;
+        };
+        if !ref_table.has_special_residues() {
+            return;
+        }
+        let hdr_arena = &self.hdr_arena;
+        let hdr_spans = &self.hdr_spans;
+        let hdr_index = &self.hdr_index;
+        let seq_spans = &self.seq_spans;
+        let seq_arena = &mut self.seq_arena;
+        self.seq_index.for_each_entry(|mid, seq_slot| {
+            let Some(sp) = seq_spans.get(seq_slot) else {
+                return;
+            };
+            let s = usize::try_from(sp.offset).unwrap_or(usize::MAX);
+            let e = s.saturating_add(usize::from(sp.len.get()));
+            let Some(slice) = seq_arena.get_mut(s..e) else {
+                return;
+            };
+            if !slice.contains(&Residue::X) {
+                return;
+            }
+            if let Some(hdr_slot) = hdr_index.get(mid)
+                && let Some(h) = hdr_spans.get(hdr_slot)
+                && h.acc_len > 0
+            {
+                let as_ = usize::try_from(h.acc_start).unwrap_or(0);
+                let ae = as_ + usize::from(h.acc_len);
+                let de = ae + usize::from(h.desc_len);
+                let acc = hdr_arena.get(as_..ae).unwrap_or("");
+                let desc = hdr_arena.get(ae..de).unwrap_or("");
+                ref_table.restore_special_residues_in_place(acc, desc, slice);
+            }
+        });
     }
 }
 
@@ -557,6 +602,21 @@ impl BatchRecordSource<'_> {
                     corpus.record_oversize_once(mid);
                     return Ok(None);
                 }
+                if seq_out.contains(&Residue::X)
+                    && let Some(ref_table) = pvault_storage::metadata::global_uniprot_reference()
+                    && ref_table.has_special_residues()
+                    && let Some(hdr_span) = corpus.hdr_dir.get(mid)
+                    && let Some(hdr_str) = corpus.raw_hdr_str(hdr_span)
+                {
+                    let view = parse_fasta_header_view(hdr_str);
+                    if !view.accession.is_empty() {
+                        ref_table.restore_special_residues_in_place(
+                            view.accession,
+                            view.description,
+                            seq_out,
+                        );
+                    }
+                }
                 Ok(Some(seq_out.as_slice()))
             }
             Self::BucketArena { arena, .. } => {
@@ -646,6 +706,7 @@ impl BatchRecordSource<'_> {
                     return Ok(None);
                 };
                 let decoded = decode_unified_spool_record_full(raw, seq_out)?;
+                let is_orphan = decoded.header.is_none();
                 let view = Self::resolve_bucket_header_view(
                     decoded.orig_mid,
                     decoded.header,
@@ -653,6 +714,13 @@ impl BatchRecordSource<'_> {
                     hdr_scratch,
                     fallback_acc,
                 )?;
+                if is_orphan {
+                    restore_special_residues_from_global_ref(
+                        view.accession,
+                        view.description,
+                        seq_out,
+                    );
+                }
                 Ok(Some((seq_out.as_slice(), view)))
             }
         }
@@ -703,6 +771,7 @@ impl BatchRecordSource<'_> {
                 return Ok(None);
             };
             let decoded = decode_unified_spool_record_full(raw, seq_out)?;
+            let is_orphan = decoded.header.is_none();
             let view = Self::resolve_bucket_header_view(
                 decoded.orig_mid,
                 decoded.header,
@@ -710,22 +779,28 @@ impl BatchRecordSource<'_> {
                 &mut hdr.header_bytes,
                 &mut hdr.fallback_acc,
             )?;
+            let restored = if is_orphan {
+                restore_special_residues_from_global_ref(view.accession, view.description, seq_out)
+            } else {
+                0
+            };
             let seq = seq_out.as_slice();
             let termini = if decoded.biophys_meta.has_resolved_termini() {
                 decoded.biophys_meta.termini()
             } else {
                 resolve_quartet_termini(view.accession, view.description)
             };
+            let precomputed = (restored == 0).then_some(SpoolPrecomputedBiophys {
+                biophys: decoded.full_biophys,
+                meta: decoded.biophys_meta,
+            });
             let (biophys, biophys_overflow) = select_full_chain_biophys(
                 seq,
                 termini,
                 curated_sp_mode,
                 view.accession,
                 view.description,
-                Some(SpoolPrecomputedBiophys {
-                    biophys: decoded.full_biophys,
-                    meta: decoded.biophys_meta,
-                }),
+                precomputed,
             );
             return Ok(Some(ResolvedCentroidRecord {
                 seq,
@@ -781,10 +856,38 @@ impl BatchRecordSource<'_> {
         let cigar_bytes = &cigar_arena[c_off..c_end];
         let t_s = usize::from(row.t_start);
         let t_e = usize::from(row.t_end);
-        if let Self::BucketArena { arena, .. } = self {
+        if let Self::BucketArena {
+            arena,
+            orphan_headers,
+            ..
+        } = self
+        {
             let Some(raw) = arena.get_raw_record(row.mid) else {
                 return Ok(None);
             };
+            let has_inline_acc = raw.len() >= 18 && u16::from_le_bytes([raw[12], raw[13]]) > 0;
+            if !has_inline_acc
+                && pvault_storage::metadata::global_uniprot_reference()
+                    .is_some_and(|rt| rt.has_special_residues())
+            {
+                let decoded = decode_unified_spool_record_full(raw, seq_out)?;
+                if t_e >= seq_out.len() {
+                    return Ok(None);
+                }
+                if seq_out[t_s..=t_e].contains(&Residue::X) {
+                    let mut hdr_scratch = Vec::new();
+                    if let Some(orphan) =
+                        orphan_headers.resolve_borrowed(decoded.orig_mid, &mut hdr_scratch)?
+                    {
+                        restore_special_residues_from_global_ref(
+                            orphan.accession,
+                            orphan.description,
+                            seq_out,
+                        );
+                    }
+                }
+                return Ok(Some((&seq_out[t_s..=t_e], cigar_bytes)));
+            }
             let Some((window_slice, _)) =
                 decode_unified_spool_record_window(raw, t_s, t_e, seq_out)?
             else {
@@ -799,6 +902,78 @@ impl BatchRecordSource<'_> {
             return Ok(None);
         }
         Ok(Some((&m_seq[t_s..=t_e], cigar_bytes)))
+    }
+
+    #[inline]
+    fn resolve_bucket_member_slice_and_biophys<'src, 'seq, 'hr, 'c>(
+        arena: &'src BucketRecordArena,
+        orphan_headers: &'src OrphanHeaderStore,
+        curated_sp_mode: CuratedSignalPeptideMode,
+        row: &CompactCigarRow,
+        cigar_bytes: &'c [u8],
+        seq_out: &'seq mut Vec<Residue>,
+        hdr: &'hr mut HeaderResolveScratch,
+    ) -> anyhow::Result<Option<ResolvedMemberRecord<'seq, 'hr, 'c>>>
+    where
+        'src: 'seq + 'hr,
+    {
+        let t_s = usize::from(row.t_start);
+        let t_e = usize::from(row.t_end);
+        let Some(raw) = arena.get_raw_record(row.mid) else {
+            return Ok(None);
+        };
+        if raw.len() < 18 {
+            return Ok(None);
+        }
+        let raw_seq_len = usize::from(u16::from_le_bytes([raw[16], raw[17]]));
+        if t_e >= raw_seq_len || t_s > t_e {
+            return Ok(None);
+        }
+        let decoded = decode_unified_spool_record_full(raw, seq_out)?;
+        if t_e >= seq_out.len() {
+            return Ok(None);
+        }
+        let is_orphan = decoded.header.is_none();
+        let view = Self::resolve_bucket_header_view(
+            decoded.orig_mid,
+            decoded.header,
+            orphan_headers,
+            &mut hdr.header_bytes,
+            &mut hdr.fallback_acc,
+        )?;
+        let restored = if is_orphan {
+            restore_special_residues_from_global_ref(view.accession, view.description, seq_out)
+        } else {
+            0
+        };
+        let full_seq = seq_out.as_slice();
+        let termini = if decoded.biophys_meta.has_resolved_termini() {
+            decoded.biophys_meta.termini()
+        } else {
+            resolve_quartet_termini(view.accession, view.description)
+        };
+        let precomputed = (restored == 0).then_some(SpoolPrecomputedBiophys {
+            biophys: decoded.full_biophys,
+            meta: decoded.biophys_meta,
+        });
+        let (biophys, biophys_overflow) = select_full_chain_biophys(
+            full_seq,
+            termini,
+            curated_sp_mode,
+            view.accession,
+            view.description,
+            precomputed,
+        );
+        Ok(Some(ResolvedMemberRecord {
+            full_seq,
+            t_start: row.t_start,
+            t_end: row.t_end,
+            cigar_bytes,
+            view,
+            termini,
+            biophys,
+            biophys_overflow,
+        }))
     }
 
     #[inline]
@@ -820,63 +995,24 @@ impl BatchRecordSource<'_> {
         let c_off = row.cigar_offset as usize;
         let c_end = c_off + usize::from(row.cigar_len.get());
         let cigar_bytes = &cigar_arena[c_off..c_end];
-        let t_s = usize::from(row.t_start);
-        let t_e = usize::from(row.t_end);
         if let Self::BucketArena {
             arena,
             orphan_headers,
             ..
         } = self
         {
-            let Some(raw) = arena.get_raw_record(row.mid) else {
-                return Ok(None);
-            };
-            if raw.len() < 18 {
-                return Ok(None);
-            }
-            let raw_seq_len = usize::from(u16::from_le_bytes([raw[16], raw[17]]));
-            if t_e >= raw_seq_len || t_s > t_e {
-                return Ok(None);
-            }
-            let decoded = decode_unified_spool_record_full(raw, seq_out)?;
-            let full_seq = seq_out.as_slice();
-            if t_e >= full_seq.len() {
-                return Ok(None);
-            }
-            let view = Self::resolve_bucket_header_view(
-                decoded.orig_mid,
-                decoded.header,
+            return Self::resolve_bucket_member_slice_and_biophys(
+                arena,
                 orphan_headers,
-                &mut hdr.header_bytes,
-                &mut hdr.fallback_acc,
-            )?;
-            let termini = if decoded.biophys_meta.has_resolved_termini() {
-                decoded.biophys_meta.termini()
-            } else {
-                resolve_quartet_termini(view.accession, view.description)
-            };
-            let (biophys, biophys_overflow) = select_full_chain_biophys(
-                full_seq,
-                termini,
                 curated_sp_mode,
-                view.accession,
-                view.description,
-                Some(SpoolPrecomputedBiophys {
-                    biophys: decoded.full_biophys,
-                    meta: decoded.biophys_meta,
-                }),
-            );
-            return Ok(Some(ResolvedMemberRecord {
-                full_seq,
-                t_start: row.t_start,
-                t_end: row.t_end,
+                row,
                 cigar_bytes,
-                view,
-                termini,
-                biophys,
-                biophys_overflow,
-            }));
+                seq_out,
+                hdr,
+            );
         }
+        let t_s = usize::from(row.t_start);
+        let t_e = usize::from(row.t_end);
         let Some((m_seq, m_view)) = self.resolve_seq_and_header_borrowed(
             row.mid,
             seq_out,
@@ -946,6 +1082,7 @@ impl BatchRecordSource<'_> {
         {
             let view = parse_fasta_header_view(hdr_str);
             if !view.accession.is_empty() {
+                restore_special_residues_from_global_ref(view.accession, view.description, seq_out);
                 return Some((
                     seq_out.as_slice(),
                     BorrowedHeaderView {

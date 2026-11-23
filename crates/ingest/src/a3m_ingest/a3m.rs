@@ -2,7 +2,8 @@
 
 use super::{
     ClusterProfileAccumulator, PARALLEL_BLOCK_BATCH, PARALLEL_BYTE_BUDGET, PARALLEL_SEQ_BATCH,
-    ParsedFastaHeader, parse_fasta_header, strip_nul_and_outer_whitespace, trim_ascii_slice,
+    ParsedFastaHeader, parse_fasta_header, restore_special_residues_a3m_from_global_ref,
+    restore_special_residues_from_global_ref, strip_nul_and_outer_whitespace, trim_ascii_slice,
 };
 use crate::stockholm::IngestCluster;
 use core::num::NonZeroU16;
@@ -77,6 +78,7 @@ struct ParsedCentroidMaster {
 
 fn parse_centroid_master_cols(
     centroid_acc: &str,
+    centroid_desc: &str,
     centroid_slices: &[&[u8]],
     default_family: &str,
 ) -> anyhow::Result<ParsedCentroidMaster> {
@@ -114,6 +116,18 @@ fn parse_centroid_master_cols(
             }
         }
     }
+    if restore_special_residues_from_global_ref(centroid_acc, centroid_desc, &mut centroid) > 0 {
+        for (dst, &res) in centroid_upper.iter_mut().zip(centroid.iter()) {
+            *dst = res.to_ascii_upper();
+        }
+        for mc in &mut master_cols {
+            if let MasterCentroidCol::CentroidResidue { c_idx, ref_aa } = mc
+                && let Some(&res) = centroid.get(*c_idx)
+            {
+                *ref_aa = res;
+            }
+        }
+    }
     Ok(ParsedCentroidMaster {
         centroid,
         centroid_upper,
@@ -146,7 +160,12 @@ pub fn build_cluster_from_a3m_bytes(
         centroid_upper,
         master_cols,
         has_centroid_gaps,
-    } = parse_centroid_master_cols(&centroid_hdr.accession, centroid_slices, default_family)?;
+    } = parse_centroid_master_cols(
+        &centroid_hdr.accession,
+        &centroid_hdr.description,
+        centroid_slices,
+        default_family,
+    )?;
 
     let centroid_len = centroid.len();
     if centroid_len == 0 {
@@ -170,44 +189,15 @@ pub fn build_cluster_from_a3m_bytes(
     )?;
 
     for (m_hdr, m_slices) in records_iter {
-        let centroid_ref = &acc.centroid;
-        acc.col_counts
-            .ensure_capacity_for_next_member(acc.members.len());
-        let encoded = match (has_centroid_gaps, &mut acc.col_counts) {
-            (true, super::AdaptiveColumnCounts::U16(c)) => encode_member_delta_gapped_master(
-                &master_cols,
-                &m_slices,
-                &m_hdr.accession,
-                default_family,
-                centroid_len,
-                c.as_mut_slice(),
-            )?,
-            (true, super::AdaptiveColumnCounts::U32(c)) => encode_member_delta_gapped_master(
-                &master_cols,
-                &m_slices,
-                &m_hdr.accession,
-                default_family,
-                centroid_len,
-                c.as_mut_slice(),
-            )?,
-            (false, super::AdaptiveColumnCounts::U16(c)) => encode_member_delta_gapless_centroid(
-                centroid_ref,
-                &centroid_upper,
-                &m_slices,
-                &m_hdr.accession,
-                default_family,
-                c.as_mut_slice(),
-            )?,
-            (false, super::AdaptiveColumnCounts::U32(c)) => encode_member_delta_gapless_centroid(
-                centroid_ref,
-                &centroid_upper,
-                &m_slices,
-                &m_hdr.accession,
-                default_family,
-                c.as_mut_slice(),
-            )?,
-        };
-        acc.push_encoded_member(m_hdr.accession, m_hdr.description, m_hdr.tax_id, encoded);
+        encode_a3m_member_into_accumulator(
+            &mut acc,
+            &centroid_upper,
+            &master_cols,
+            has_centroid_gaps,
+            m_hdr,
+            &m_slices,
+            default_family,
+        )?;
     }
 
     let resolved_id = if !family_id.is_empty() {
@@ -224,6 +214,69 @@ pub fn build_cluster_from_a3m_bytes(
     };
 
     Ok(Some(acc.into_cluster(resolved_ac, resolved_id)))
+}
+
+fn encode_a3m_member_into_accumulator(
+    acc: &mut ClusterProfileAccumulator,
+    centroid_upper: &[u8],
+    master_cols: &[MasterCentroidCol],
+    has_centroid_gaps: bool,
+    m_hdr: ParsedFastaHeader,
+    m_slices: &[&[u8]],
+    default_family: &str,
+) -> anyhow::Result<()> {
+    let centroid_len = acc.centroid.len();
+    acc.col_counts
+        .ensure_capacity_for_next_member(acc.members.len());
+    let patched_member = restore_special_residues_a3m_from_global_ref(
+        &m_hdr.accession,
+        &m_hdr.description,
+        m_slices,
+    );
+    let patched_single: [&[u8]; 1];
+    let member_slices: &[&[u8]] = if let Some(ref patched) = patched_member {
+        patched_single = [patched.as_slice()];
+        &patched_single
+    } else {
+        m_slices
+    };
+    let centroid_ref = &acc.centroid;
+    let encoded = match (has_centroid_gaps, &mut acc.col_counts) {
+        (true, super::AdaptiveColumnCounts::U16(c)) => encode_member_delta_gapped_master(
+            master_cols,
+            member_slices,
+            &m_hdr.accession,
+            default_family,
+            centroid_len,
+            c.as_mut_slice(),
+        )?,
+        (true, super::AdaptiveColumnCounts::U32(c)) => encode_member_delta_gapped_master(
+            master_cols,
+            member_slices,
+            &m_hdr.accession,
+            default_family,
+            centroid_len,
+            c.as_mut_slice(),
+        )?,
+        (false, super::AdaptiveColumnCounts::U16(c)) => encode_member_delta_gapless_centroid(
+            centroid_ref,
+            centroid_upper,
+            member_slices,
+            &m_hdr.accession,
+            default_family,
+            c.as_mut_slice(),
+        )?,
+        (false, super::AdaptiveColumnCounts::U32(c)) => encode_member_delta_gapless_centroid(
+            centroid_ref,
+            centroid_upper,
+            member_slices,
+            &m_hdr.accession,
+            default_family,
+            c.as_mut_slice(),
+        )?,
+    };
+    acc.push_encoded_member(m_hdr.accession, m_hdr.description, m_hdr.tax_id, encoded);
+    Ok(())
 }
 
 #[inline]

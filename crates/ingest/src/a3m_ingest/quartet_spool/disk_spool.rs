@@ -694,6 +694,15 @@ fn encode_staged_pass2_row(
     let hdr_ref = if row.has_hdr {
         let acc = &staged_bytes[row.acc_start as usize..row.acc_end as usize];
         let desc = &staged_bytes[row.desc_start as usize..row.desc_end as usize];
+        if row_seq_scratch.contains(&Residue::X) {
+            let acc_str = simdutf8::basic::from_utf8(acc).unwrap_or("");
+            let desc_str = simdutf8::basic::from_utf8(desc).unwrap_or("");
+            super::super::restore_special_residues_from_global_ref(
+                acc_str,
+                desc_str,
+                row_seq_scratch,
+            );
+        }
         Some((acc, desc, row.tax_id))
     } else {
         None

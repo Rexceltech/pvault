@@ -13,76 +13,315 @@ use pvault_core::types::{ClusterId, RawClusterMeta, SeqId, SequenceDelta, TaxId}
 use pvault_storage::backend::VaultStorage;
 use std::collections::HashMap;
 
+/// Default maximum chromosomal accession serial gap (`<= 20`, Ovchinnikov et al. 2014, *eLife* 3:e02030)
+/// used when evaluating prokaryotic operon proximity under `ParalogPairingStrategy::BestIdentity`.
+pub(super) const DEFAULT_OPERON_MAX_RANK_DELTA: u32 = 20;
+
+/// Upper bound (`2^56`) on raw serial values inside `AccessionSerial` so namespace tags in bits
+/// `56..64` of `AccessionSerial::to_encoded_u64` never collide across namespaces.
+const MAX_ACCESSION_SERIAL_EXCLUSIVE: u64 = 1u64 << 56;
+
+/// Maximum per-chain deduplicated candidates retained within a single operon anchor window
+/// (preserving minimum-serial and maximum-serial endpoints alongside top-`pct_id` bridges).
+const MAX_OPERON_WINDOW_CANDS_PER_CHAIN: usize = 8;
+
+/// Hard per-anchor MRV search node budget preventing $O(8^M)$ blowup up to `MAX_PAIRING_CHAINS = 16`.
+const MAX_OPERON_SEARCH_NODES: usize = 4_096;
+
+/// Hard per-species retained candidate operon tuple pool bound (`INV-MUL-OPERON-PERMUTATION-INVARIANT-6`).
+const MAX_OPERON_CANDIDATE_TUPLES: usize = 64;
+
+/// Disjoint protein accession serial namespaces encoding the official `UniProtKB` accession
+/// regular-expression grammar alongside RefSeq/GenBank numeric serials and Section 4 fallback ranks
+/// (`INV-MUL-UNIPROT-GRAMMAR-ADT-5`).
+///
+/// Non-zero `u8` discriminants (`1..=5`) give `Option<AccessionSerialNamespace>` a 1-byte niche
+/// representation, keeping `ChainTaxCandidate` at exactly 24 bytes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub(super) enum AccessionSerialNamespace {
+    /// 6-character `UniProtKB` `[OPQ][0-9][A-Z0-9]{3}[0-9]` (`P12345`, `Q9Y6K9`, `O00123`).
+    UniProt6Opq = 1,
+    /// 6-character `UniProtKB` `[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]` (`A0A000`, `B0ZZZ9`).
+    UniProt6Standard = 2,
+    /// 10-character `UniProtKB`/`TrEMBL` `[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){2}` (`A0A023GPI8`).
+    UniProt10Trembl = 3,
+    /// Numeric, `RefSeq` (`WP_`/`NP_`/`YP_`/`XP_`/`ZP_`/`AP_`/`UPI`), or `GenBank` trailing-digit (`>= 3`) serial.
+    NumericSerial = 4,
+    /// Section 4 sorted `accession_rank` fallback when the accession string has no parseable biological serial.
+    FallbackRank = 5,
+}
+
+/// Namespace-tagged chromosomal/operon accession serial (`INV-MUL-UNIPROT-GRAMMAR-ADT-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct AccessionSerial {
+    pub(super) namespace: AccessionSerialNamespace,
+    pub(super) serial: u64,
+}
+
+impl AccessionSerial {
+    #[inline]
+    #[must_use]
+    pub(super) const fn new(namespace: AccessionSerialNamespace, serial: u64) -> Option<Self> {
+        if serial < MAX_ACCESSION_SERIAL_EXCLUSIVE {
+            Some(Self { namespace, serial })
+        } else {
+            None
+        }
+    }
+
+    /// Returns the exact serial distance iff `self` and `other` belong to the same
+    /// [`AccessionSerialNamespace`], or `None` across disjoint namespaces.
+    #[inline]
+    #[must_use]
+    pub(super) const fn distance(self, other: Self) -> Option<u64> {
+        if self.namespace as u8 == other.namespace as u8 {
+            Some(self.serial.abs_diff(other.serial))
+        } else {
+            None
+        }
+    }
+
+    /// Encodes this [`AccessionSerial`] as a `u64` compatible with legacy callers of
+    /// [`extract_accession_numeric_id`] / [`resolve_operon_numeric_id`]:
+    /// - `UniProt6Opq`, `UniProt6Standard`, and `UniProt10Trembl` pack `(namespace as u64) << 56 | serial`,
+    ///   preserving exact `abs_diff == 1` within each grammar while separating distinct grammars by `>= 2^56 - 2^45`.
+    /// - `NumericSerial` and `FallbackRank` preserve exact raw integer values (`< 2^56`).
+    #[inline]
+    #[must_use]
+    pub(super) const fn to_encoded_u64(self) -> u64 {
+        match self.namespace {
+            AccessionSerialNamespace::UniProt6Opq
+            | AccessionSerialNamespace::UniProt6Standard
+            | AccessionSerialNamespace::UniProt10Trembl => {
+                ((self.namespace as u64) << 56) | self.serial
+            }
+            AccessionSerialNamespace::NumericSerial | AccessionSerialNamespace::FallbackRank => {
+                self.serial
+            }
+        }
+    }
+}
+
 /// Candidate homolog metadata gathered before rANS decoding during multimer pairing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) struct ChainTaxCandidate {
     pub(super) seq_id: SeqId,
     pub(super) cluster_id: ClusterId,
     pub(super) pct_id: u8,
-    pub(super) has_operon_id: bool,
+    pub(super) operon_ns: Option<AccessionSerialNamespace>,
     pub(super) acc_rank: u64,
 }
 
-#[inline]
-fn decode_uniprot_mixed_radix_stem(s: &str) -> Option<u64> {
-    let bytes = s.as_bytes();
-    if bytes.len() == 10
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[9].is_ascii_digit()
-        && bytes.iter().all(u8::is_ascii_alphanumeric)
-    {
-        let mut val = u64::from(bytes[0].to_ascii_uppercase() - b'A');
-        for &b in &bytes[1..9] {
-            let d = match b {
-                b'0'..=b'9' => u64::from(b - b'0'),
-                b'A'..=b'Z' => u64::from(b - b'A' + 10),
-                b'a'..=b'z' => u64::from(b - b'a' + 10),
-                _ => return None,
-            };
-            val = val.checked_mul(36)?.checked_add(d)?;
+impl ChainTaxCandidate {
+    #[inline]
+    pub(super) const fn with_fallback_rank(
+        seq_id: SeqId,
+        cluster_id: ClusterId,
+        pct_id: u8,
+        raw_rank: Option<u32>,
+    ) -> Self {
+        match raw_rank {
+            Some(r) => Self {
+                seq_id,
+                cluster_id,
+                pct_id,
+                operon_ns: Some(AccessionSerialNamespace::FallbackRank),
+                acc_rank: r as u64,
+            },
+            None => Self {
+                seq_id,
+                cluster_id,
+                pct_id,
+                operon_ns: None,
+                acc_rank: 0,
+            },
         }
-        let last_digit = u64::from(bytes[9] - b'0');
-        return val.checked_mul(10)?.checked_add(last_digit);
     }
 
-    if bytes.len() == 6
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[5].is_ascii_digit()
-        && bytes.iter().all(u8::is_ascii_alphanumeric)
-    {
-        let lead = u64::from(bytes[0].to_ascii_uppercase() - b'A');
-        if bytes[1..6].iter().all(u8::is_ascii_digit) {
-            let num = s[1..6].parse::<u64>().ok()?;
-            return Some(lead * 100_000 + num);
+    #[inline]
+    pub(super) const fn operon_serial(&self) -> Option<AccessionSerial> {
+        match self.operon_ns {
+            Some(namespace) => AccessionSerial::new(namespace, self.acc_rank),
+            None => None,
         }
-        let mut val = lead;
-        for &b in &bytes[1..5] {
-            let d = match b {
-                b'0'..=b'9' => u64::from(b - b'0'),
-                b'A'..=b'Z' => u64::from(b - b'A' + 10),
-                b'a'..=b'z' => u64::from(b - b'a' + 10),
-                _ => return None,
+    }
+}
+
+#[inline]
+const fn digit_base10(b: u8) -> Option<u64> {
+    if b.is_ascii_digit() {
+        Some((b - b'0') as u64)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn alpha_base26(b: u8) -> Option<u64> {
+    match b {
+        b'A'..=b'Z' => Some((b - b'A') as u64),
+        b'a'..=b'z' => Some((b - b'a') as u64),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn alnum_base36(b: u8) -> Option<u64> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u64),
+        b'A'..=b'Z' => Some((b - b'A' + 10) as u64),
+        b'a'..=b'z' => Some((b - b'a' + 10) as u64),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn uniprot_opq_lead(b: u8) -> Option<u64> {
+    match b.to_ascii_uppercase() {
+        b'O' => Some(0),
+        b'P' => Some(1),
+        b'Q' => Some(2),
+        _ => None,
+    }
+}
+
+/// Maps `[A-NR-Z]` to dense `0..23` (`A..=N -> 0..=13`, `R..=Z -> 14..=22`) so `N9ZZZ9 -> R0A000`
+/// has exact `abs_diff == 1` across the skipped `[OPQ]` range.
+#[inline]
+const fn uniprot_anrz_lead(b: u8) -> Option<u64> {
+    match b.to_ascii_uppercase() {
+        b'A'..=b'N' => Some((b.to_ascii_uppercase() - b'A') as u64),
+        b'R'..=b'Z' => Some((b.to_ascii_uppercase() - b'R' + 14) as u64),
+        _ => None,
+    }
+}
+
+/// Decodes a 4-character `[A-Z][A-Z0-9]{2}[0-9]` `UniProt` quartet block (`radix 26 * 36 * 36 * 10 = 336_960`).
+#[inline]
+const fn decode_uniprot_quartet(b0: u8, b1: u8, b2: u8, b3: u8) -> Option<u64> {
+    let (Some(a0), Some(a1), Some(a2), Some(d3)) = (
+        alpha_base26(b0),
+        alnum_base36(b1),
+        alnum_base36(b2),
+        digit_base10(b3),
+    ) else {
+        return None;
+    };
+    Some(((a0 * 36 + a1) * 36 + a2) * 10 + d3)
+}
+
+#[inline]
+const fn decode_uniprot_mixed_radix_stem(s: &str) -> Option<AccessionSerial> {
+    let b = s.as_bytes();
+    if b.len() == 6 {
+        // Grammar A: `[OPQ][0-9][A-Z0-9]{3}[0-9]`
+        if let Some(lead) = uniprot_opq_lead(b[0]) {
+            let (Some(d1), Some(c2), Some(c3), Some(c4), Some(d5)) = (
+                digit_base10(b[1]),
+                alnum_base36(b[2]),
+                alnum_base36(b[3]),
+                alnum_base36(b[4]),
+                digit_base10(b[5]),
+            ) else {
+                return None;
             };
-            val = val.checked_mul(36)?.checked_add(d)?;
+            let val = ((((lead * 10 + d1) * 36 + c2) * 36 + c3) * 36 + c4) * 10 + d5;
+            return AccessionSerial::new(AccessionSerialNamespace::UniProt6Opq, val);
         }
-        let last_digit = u64::from(bytes[5] - b'0');
-        return val.checked_mul(10)?.checked_add(last_digit);
+        // Grammar B: `[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]`
+        if let (Some(lead), Some(d1), Some(q)) = (
+            uniprot_anrz_lead(b[0]),
+            digit_base10(b[1]),
+            decode_uniprot_quartet(b[2], b[3], b[4], b[5]),
+        ) {
+            let val = (lead * 10 + d1) * 336_960 + q;
+            return AccessionSerial::new(AccessionSerialNamespace::UniProt6Standard, val);
+        }
+        return None;
+    }
+
+    if b.len() == 10 {
+        // Grammar C: `[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){2}`
+        if let (Some(lead), Some(d1), Some(q1), Some(q2)) = (
+            uniprot_anrz_lead(b[0]),
+            digit_base10(b[1]),
+            decode_uniprot_quartet(b[2], b[3], b[4], b[5]),
+            decode_uniprot_quartet(b[6], b[7], b[8], b[9]),
+        ) {
+            let val = ((lead * 10 + d1) * 336_960 + q1) * 336_960 + q2;
+            return AccessionSerial::new(AccessionSerialNamespace::UniProt10Trembl, val);
+        }
     }
     None
 }
 
-/// Extracts a chromosomal/operon serial integer from a raw protein accession (`MUL-2`).
+#[inline]
+fn is_known_pipe_db_tag(tok: &str) -> bool {
+    matches!(tok.len(), 2 | 3)
+        && (tok.eq_ignore_ascii_case("sp")
+            || tok.eq_ignore_ascii_case("tr")
+            || tok.eq_ignore_ascii_case("gb")
+            || tok.eq_ignore_ascii_case("ref")
+            || tok.eq_ignore_ascii_case("emb")
+            || tok.eq_ignore_ascii_case("dbj")
+            || tok.eq_ignore_ascii_case("pir")
+            || tok.eq_ignore_ascii_case("prf")
+            || tok.eq_ignore_ascii_case("tpg")
+            || tok.eq_ignore_ascii_case("tpe")
+            || tok.eq_ignore_ascii_case("tpd"))
+}
+
+/// Extracts the primary accession token from pipe-delimited FASTA headers (`sp|<ACC>|<ID>`,
+/// `tr|<ACC>|<ID>`, `gb|AAA12345.1|`, `gi|12345|gb|AAA12345.1|`, `ref|WP_012345678.1|`).
+fn extract_pipe_accession_token(raw: &str) -> &str {
+    let trimmed = raw.trim_end_matches('|');
+    if !trimmed.contains('|') {
+        return trimmed;
+    }
+    let mut best_after_tag: Option<&str> = None;
+    let mut last_non_empty: Option<&str> = None;
+    let mut prev_is_tag = false;
+    for tok in trimmed.split('|') {
+        if prev_is_tag && !tok.is_empty() {
+            best_after_tag = Some(tok);
+            prev_is_tag = false;
+        } else {
+            prev_is_tag = is_known_pipe_db_tag(tok);
+        }
+        if !tok.is_empty() {
+            last_non_empty = Some(tok);
+        }
+    }
+    best_after_tag.or(last_non_empty).unwrap_or(trimmed)
+}
+
+#[inline]
+fn strip_isoform_suffix(s: &str) -> &str {
+    if let Some((head, iso)) = s.rsplit_once('-')
+        && !head.is_empty()
+        && !iso.is_empty()
+        && iso.bytes().all(|b| b.is_ascii_digit())
+    {
+        return head;
+    }
+    s
+}
+
+/// Extracts a namespace-tagged chromosomal/operon serial ([`AccessionSerial`]) from a raw protein
+/// accession (`INV-MUL-UNIPROT-GRAMMAR-ADT-5`, `MUL-2`).
 ///
-/// 1. Strips `/start-end` domain coordinates and `.version` suffixes first.
-/// 2. Strips `sp|<ACC>|<ID>` / `tr|<ACC>|<ID>` pipes and known database prefixes (`UniRef100_`,
-///    `UniRef90_`, `UniRef50_`, `WP_`, `NP_`, `YP_`, `XP_`, `ZP_`, `AP_`, `UPI`) before stripping
-///    `_SPECIES` mnemonics.
-/// 3. Decodes 10-character and 6-character `UniProt` accession stems using **`UniProt` mixed-radix**
-///    (`prefix_base36 * 10 + terminal_digit_base10`, or base-10 when the 5-char suffix of a 6-char
-///    accession is purely numeric), guaranteeing exact $\Delta = 1$ across consecutive accessions
-///    (`A0A023GPI8` $\to$ `A0A023GPI9` $\to$ `A0A023GPJ0` and `P12349` $\to$ `P12350`).
+/// 1. Strips `/start-end` domain coordinates, pipe-delimited database wrappers (`sp|`, `tr|`, `gb|`,
+///    `ref|`, `emb|`, `dbj|`, including trailing pipes such as `gb|AAA12345.1|`), and `.version` suffixes.
+/// 2. Strips known database prefixes (`UniRef100_`, `UniRef90_`, `UniRef50_`, `WP_`, `NP_`, `YP_`,
+///    `XP_`, `ZP_`, `AP_`, `UPI`), `_SPECIES` / `_<suffix>` tags (never treating bare `_<digits>`
+///    suffixes like `P12345_1` vs `Q99999_2` as standalone serials), and `UniProt` isoform suffixes (`-1`, `-2`).
+/// 3. Decodes official `UniProtKB` 6-character (`[OPQ][0-9][A-Z0-9]{3}[0-9]`,
+///    `[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]`) and 10-character
+///    (`[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){2}`) stems via exact positional mixed-radix so rollovers
+///    (`A0A023ZZZ9 -> A0A024A000`, `P00099 -> P000A0`, `B0ZZZ9 -> B1A000`) yield exact `abs_diff == 1`.
 #[must_use]
-pub fn extract_accession_numeric_id(accession: &str) -> Option<u64> {
+pub(super) fn extract_accession_serial(accession: &str) -> Option<AccessionSerial> {
     let mut s = accession.trim().split_ascii_whitespace().next()?;
     if s.is_empty() {
         return None;
@@ -91,20 +330,12 @@ pub fn extract_accession_numeric_id(accession: &str) -> Option<u64> {
     if let Some((head, _)) = s.split_once('/') {
         s = head;
     }
+    s = extract_pipe_accession_token(s);
     if let Some((head, ver)) = s.rsplit_once('.')
         && !ver.is_empty()
         && ver.bytes().all(|b| b.is_ascii_digit())
     {
         s = head;
-    }
-
-    if (s.len() > 3) && (s[..3].eq_ignore_ascii_case("sp|") || s[..3].eq_ignore_ascii_case("tr|")) {
-        let rest = &s[3..];
-        s = rest.split_once('|').map_or(rest, |(acc, _)| acc);
-    } else if let Some((_, after_pipe)) = s.rsplit_once('|')
-        && !after_pipe.is_empty()
-    {
-        s = after_pipe;
     }
 
     for prefix in [
@@ -125,25 +356,25 @@ pub fn extract_accession_numeric_id(accession: &str) -> Option<u64> {
         }
     }
 
-    if let Some((head, tail)) = s.rsplit_once('_') {
-        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-            return tail.parse::<u64>().ok();
-        }
-        if !head.is_empty() {
-            s = head;
-        }
+    s = strip_isoform_suffix(s);
+    if let Some((head, _tail)) = s.rsplit_once('_')
+        && !head.is_empty()
+    {
+        s = head;
     }
+    s = strip_isoform_suffix(s);
 
     if s.is_empty() {
         return None;
     }
 
     if s.bytes().all(|b| b.is_ascii_digit()) {
-        return s.parse::<u64>().ok();
+        let val = s.parse::<u64>().ok()?;
+        return AccessionSerial::new(AccessionSerialNamespace::NumericSerial, val);
     }
 
-    if let Some(uniprot_id) = decode_uniprot_mixed_radix_stem(s) {
-        return Some(uniprot_id);
+    if let Some(uniprot_serial) = decode_uniprot_mixed_radix_stem(s) {
+        return Some(uniprot_serial);
     }
 
     let bytes = s.as_bytes();
@@ -153,9 +384,34 @@ pub fn extract_accession_numeric_id(accession: &str) -> Option<u64> {
         .map_or(0, |idx| idx + 1);
     let digit_slice = &s[digit_start..];
     if digit_slice.len() >= 3 {
-        return digit_slice.parse::<u64>().ok();
+        let val = digit_slice.parse::<u64>().ok()?;
+        return AccessionSerial::new(AccessionSerialNamespace::NumericSerial, val);
     }
     None
+}
+
+/// Resolves the namespace-tagged operon proximity key ([`AccessionSerial`]) for a sequence (`MUL-1`),
+/// prioritizing [`extract_accession_serial`] and falling back to `FallbackRank(accession_rank)` only
+/// when the accession string contains no parseable biological serial.
+#[inline]
+#[must_use]
+pub(super) fn resolve_operon_serial(
+    accession_rank: Option<u32>,
+    accession: &str,
+) -> Option<AccessionSerial> {
+    if let Some(serial) = extract_accession_serial(accession) {
+        return Some(serial);
+    }
+    accession_rank
+        .and_then(|r| AccessionSerial::new(AccessionSerialNamespace::FallbackRank, u64::from(r)))
+}
+
+/// Extracts a chromosomal/operon serial integer from a raw protein accession (`MUL-2`), delegating
+/// to [`extract_accession_serial`] and [`AccessionSerial::to_encoded_u64`].
+#[inline]
+#[must_use]
+pub fn extract_accession_numeric_id(accession: &str) -> Option<u64> {
+    extract_accession_serial(accession).map(AccessionSerial::to_encoded_u64)
 }
 
 /// Resolves the numeric operon proximity key for a sequence (`MUL-1`), prioritizing
@@ -164,10 +420,7 @@ pub fn extract_accession_numeric_id(accession: &str) -> Option<u64> {
 #[inline]
 #[must_use]
 pub fn resolve_operon_numeric_id(accession_rank: Option<u32>, accession: &str) -> Option<u64> {
-    if let Some(serial) = extract_accession_numeric_id(accession) {
-        return Some(serial);
-    }
-    accession_rank.map(u64::from)
+    resolve_operon_serial(accession_rank, accession).map(AccessionSerial::to_encoded_u64)
 }
 
 /// Shared per-chain input descriptor consumed identically by pre-flight `audit_construct`
@@ -641,27 +894,23 @@ fn resolve_hit_seed_credit_candidate(
     if let Some(ex_sid) = header_exact_sid
         && meta.seq_id_range().contains(&ex_sid.get())
     {
-        let raw_rank = meta_index.accession_rank(ex_sid);
-        return Some(ChainTaxCandidate {
-            seq_id: ex_sid,
+        return Some(ChainTaxCandidate::with_fallback_rank(
+            ex_sid,
             cluster_id,
-            pct_id: 100,
-            has_operon_id: raw_rank.is_some(),
-            acc_rank: u64::from(raw_rank.unwrap_or(0)),
-        });
+            100,
+            meta_index.accession_rank(ex_sid),
+        ));
     }
     if hit_qid >= 95
         && hit_qcov >= 80
         && let Some(cent_sid) = SeqId::new(meta.first_seq_id)
     {
-        let raw_rank = meta_index.accession_rank(cent_sid);
-        return Some(ChainTaxCandidate {
-            seq_id: cent_sid,
+        return Some(ChainTaxCandidate::with_fallback_rank(
+            cent_sid,
             cluster_id,
-            pct_id: u8::try_from(hit_qid.min(100)).unwrap_or(100),
-            has_operon_id: raw_rank.is_some(),
-            acc_rank: u64::from(raw_rank.unwrap_or(0)),
-        });
+            u8::try_from(hit_qid.min(100)).unwrap_or(100),
+            meta_index.accession_rank(cent_sid),
+        ));
     }
     None
 }
@@ -778,13 +1027,12 @@ fn build_chain_tax_csr_from_input(
             buckets.record(
                 taxon_kind,
                 is_primary,
-                ChainTaxCandidate {
+                ChainTaxCandidate::with_fallback_rank(
                     seq_id,
-                    cluster_id: hit.cluster_id,
-                    pct_id: composite_qid,
-                    has_operon_id: raw_rank.is_some(),
-                    acc_rank: u64::from(raw_rank.unwrap_or(0)),
-                },
+                    hit.cluster_id,
+                    composite_qid,
+                    raw_rank,
+                ),
             );
         }
     }
@@ -806,37 +1054,81 @@ fn build_chain_tax_csr_from_input(
 }
 
 #[inline]
-fn resolve_candidate_operon_id(
+const fn operon_max_rank_delta_for_strategy(strategy: ParalogPairingStrategy) -> u32 {
+    match strategy {
+        ParalogPairingStrategy::OperonProximity { max_rank_delta } => max_rank_delta.get(),
+        ParalogPairingStrategy::BestIdentity => DEFAULT_OPERON_MAX_RANK_DELTA,
+    }
+}
+
+#[inline]
+fn resolve_candidate_operon_serial(
     meta_index: &pvault_storage::metadata::MetadataIndex,
     cand: ChainTaxCandidate,
-) -> Option<u64> {
-    let raw_rank = cand
-        .has_operon_id
+) -> Option<AccessionSerial> {
+    let raw_rank = (cand.operon_ns == Some(AccessionSerialNamespace::FallbackRank))
         .then(|| u32::try_from(cand.acc_rank).ok())
         .flatten();
     meta_index
         .get_accession(cand.seq_id)
         .ok()
-        .and_then(|acc| resolve_operon_numeric_id(raw_rank, &acc))
+        .and_then(|acc| resolve_operon_serial(raw_rank, &acc))
 }
 
 #[inline]
-fn resolve_optional_operon_rank(
+fn resolve_optional_operon_serial(
     cand: ChainTaxCandidate,
     lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
-) -> Option<u64> {
+) -> Option<AccessionSerial> {
     match lazy_meta {
-        Some(meta) => resolve_candidate_operon_id(meta, cand),
-        None => cand.has_operon_id.then_some(cand.acc_rank),
+        Some(meta) => resolve_candidate_operon_serial(meta, cand),
+        None => cand.operon_serial(),
     }
 }
 
+/// Chain-order-invariant consecutive-sorted-gap predicate on stack-buffered serials
+/// (`INV-MUL-OPERON-PERMUTATION-INVARIANT-6`): returns `true` iff `serials.len() >= 2`,
+/// all entries share one [`AccessionSerialNamespace`], and consecutive ascending sorted
+/// serial gaps are each `<= max_rank_delta`.
 #[inline]
-fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate]) -> bool {
-    tuple.len() >= 2
-        && tuple.windows(2).all(|w| {
-            w[0].has_operon_id && w[1].has_operon_id && w[0].acc_rank.abs_diff(w[1].acc_rank) <= 10
-        })
+fn serials_are_operon_proximal(serials: &[AccessionSerial], max_rank_delta: u32) -> bool {
+    let n = serials.len();
+    if !(2..=MAX_PAIRING_CHAINS).contains(&n) {
+        return false;
+    }
+    let ns = serials[0].namespace;
+    let mut ranks = [0u64; MAX_PAIRING_CHAINS];
+    for (idx, &s) in serials.iter().enumerate() {
+        if s.namespace != ns {
+            return false;
+        }
+        ranks[idx] = s.serial;
+    }
+    let active = &mut ranks[..n];
+    active.sort_unstable();
+    let max_delta_u64 = u64::from(max_rank_delta);
+    active
+        .windows(2)
+        .all(|w| w[1].saturating_sub(w[0]) <= max_delta_u64)
+}
+
+#[inline]
+pub(super) fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate], max_rank_delta: u32) -> bool {
+    let n = tuple.len();
+    if !(2..=MAX_PAIRING_CHAINS).contains(&n) {
+        return false;
+    }
+    let mut serials = [AccessionSerial {
+        namespace: AccessionSerialNamespace::FallbackRank,
+        serial: 0,
+    }; MAX_PAIRING_CHAINS];
+    for (idx, &cand) in tuple.iter().enumerate() {
+        let Some(s) = cand.operon_serial() else {
+            return false;
+        };
+        serials[idx] = s;
+    }
+    serials_are_operon_proximal(&serials[..n], max_rank_delta)
 }
 
 fn is_tuple_operon_proximal_for_strategy(
@@ -844,26 +1136,25 @@ fn is_tuple_operon_proximal_for_strategy(
     strategy: ParalogPairingStrategy,
     meta_index: &pvault_storage::metadata::MetadataIndex,
 ) -> bool {
+    let max_delta = operon_max_rank_delta_for_strategy(strategy);
     if matches!(strategy, ParalogPairingStrategy::OperonProximity { .. }) {
-        return is_tuple_operon_proximal(tuple);
+        return is_tuple_operon_proximal(tuple, max_delta);
     }
-    if tuple.len() < 2 {
+    let n = tuple.len();
+    if !(2..=MAX_PAIRING_CHAINS).contains(&n) {
         return false;
     }
-    let mut prev = resolve_candidate_operon_id(meta_index, tuple[0]);
-    for &cand in &tuple[1..] {
-        let Some(p_rank) = prev else {
+    let mut serials = [AccessionSerial {
+        namespace: AccessionSerialNamespace::FallbackRank,
+        serial: 0,
+    }; MAX_PAIRING_CHAINS];
+    for (idx, &cand) in tuple.iter().enumerate() {
+        let Some(s) = resolve_candidate_operon_serial(meta_index, cand) else {
             return false;
         };
-        let Some(c_rank) = resolve_candidate_operon_id(meta_index, cand) else {
-            return false;
-        };
-        if p_rank.abs_diff(c_rank) > 10 {
-            return false;
-        }
-        prev = Some(c_rank);
+        serials[idx] = s;
     }
-    true
+    serials_are_operon_proximal(&serials[..n], max_delta)
 }
 
 /// Computes [`MultimerPairingWithTaxa`] (summary counts + sorted deduplicated species-rank paired [`TaxId`]s)
@@ -1019,13 +1310,13 @@ pub(super) fn intersect_species_paralog_tuples(
                 dst.clear();
                 dst.reserve(src.len());
                 for &cand in src {
-                    let resolved = resolve_candidate_operon_id(meta_index, cand);
-                    let (acc_rank, has_operon_id) = match resolved {
-                        Some(r) => (r, true),
-                        None => (cand.acc_rank, false),
+                    let resolved = resolve_candidate_operon_serial(meta_index, cand);
+                    let (operon_ns, acc_rank) = match resolved {
+                        Some(s) => (Some(s.namespace), s.serial),
+                        None => (None, 0),
                     };
                     dst.push(ChainTaxCandidate {
-                        has_operon_id,
+                        operon_ns,
                         acc_rank,
                         ..cand
                     });
@@ -1105,6 +1396,350 @@ pub(super) fn append_species_paralog_candidates(
     }
 }
 
+#[derive(Copy, Clone)]
+struct PooledOperonEntry {
+    serial: AccessionSerial,
+    chain_idx: usize,
+    canonical_rank: usize,
+    cand: ChainTaxCandidate,
+}
+
+#[derive(Copy, Clone)]
+struct RankedOperonTuple {
+    span_diameter: u64,
+    sum_pct: u32,
+    sorted_seq_ids: [u32; MAX_PAIRING_CHAINS],
+    canonical_chain_seq_ids: [u32; MAX_PAIRING_CHAINS],
+    tuple: [ChainTaxCandidate; MAX_PAIRING_CHAINS],
+}
+
+impl RankedOperonTuple {
+    #[inline]
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        self.span_diameter
+            .cmp(&other.span_diameter)
+            .then_with(|| other.sum_pct.cmp(&self.sum_pct))
+            .then_with(|| self.sorted_seq_ids.cmp(&other.sorted_seq_ids))
+            .then_with(|| {
+                self.canonical_chain_seq_ids
+                    .cmp(&other.canonical_chain_seq_ids)
+            })
+    }
+}
+
+struct OperonCandidatePool {
+    items: Vec<RankedOperonTuple>,
+}
+
+impl OperonCandidatePool {
+    fn new() -> Self {
+        Self {
+            items: Vec::with_capacity(MAX_OPERON_CANDIDATE_TUPLES),
+        }
+    }
+
+    #[inline]
+    fn worst_span_if_full(&self) -> Option<u64> {
+        (self.items.len() >= MAX_OPERON_CANDIDATE_TUPLES)
+            .then(|| self.items.last().map_or(u64::MAX, |t| t.span_diameter))
+    }
+
+    fn insert(&mut self, cand: &RankedOperonTuple) {
+        if self
+            .items
+            .iter()
+            .any(|existing| existing.canonical_chain_seq_ids == cand.canonical_chain_seq_ids)
+        {
+            return;
+        }
+        let pos = self
+            .items
+            .binary_search_by(|existing| existing.cmp_key(cand))
+            .unwrap_or_else(|p| p);
+        if pos >= MAX_OPERON_CANDIDATE_TUPLES {
+            return;
+        }
+        if self.items.len() == MAX_OPERON_CANDIDATE_TUPLES {
+            self.items.pop();
+        }
+        self.items.insert(pos, *cand);
+    }
+}
+
+fn dedup_operon_chain_lists(chain_lists: &[&[ChainTaxCandidate]]) -> Vec<Vec<ChainTaxCandidate>> {
+    chain_lists
+        .iter()
+        .map(|&list| {
+            let mut valid: Vec<ChainTaxCandidate> = list
+                .iter()
+                .copied()
+                .filter(|c| c.operon_serial().is_some())
+                .collect();
+            valid.sort_unstable_by(|a, b| {
+                a.seq_id
+                    .get()
+                    .cmp(&b.seq_id.get())
+                    .then_with(|| b.pct_id.cmp(&a.pct_id))
+                    .then_with(|| a.operon_ns.cmp(&b.operon_ns))
+                    .then_with(|| a.acc_rank.cmp(&b.acc_rank))
+            });
+            valid.dedup_by_key(|c| c.seq_id);
+            valid
+        })
+        .collect()
+}
+
+/// Computes a collision-free intrinsic chain ordering over each chain's complete deduplicated
+/// ascending-`SeqId` candidate list (`INV-MUL-OPERON-PERMUTATION-INVARIANT-6`).
+fn compute_canonical_chain_ranks(
+    deduped: &[Vec<ChainTaxCandidate>],
+) -> [usize; MAX_PAIRING_CHAINS] {
+    let num_chains = deduped.len();
+    let mut order: [usize; MAX_PAIRING_CHAINS] = core::array::from_fn(|i| i);
+    order[..num_chains].sort_by(|&a, &b| {
+        let la = &deduped[a];
+        let lb = &deduped[b];
+        for (ca, cb) in la.iter().zip(lb.iter()) {
+            let ord = ca
+                .seq_id
+                .get()
+                .cmp(&cb.seq_id.get())
+                .then_with(|| ca.pct_id.cmp(&cb.pct_id));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        la.len().cmp(&lb.len())
+    });
+    let mut canonical_rank = [0usize; MAX_PAIRING_CHAINS];
+    for (rank, &chain_idx) in order[..num_chains].iter().enumerate() {
+        canonical_rank[chain_idx] = rank;
+    }
+    canonical_rank
+}
+
+fn cap_window_chain_candidates(cands: &mut Vec<ChainTaxCandidate>) {
+    if cands.len() > MAX_OPERON_WINDOW_CANDS_PER_CHAIN {
+        let last_idx = cands.len() - 1;
+        let first = cands[0];
+        let last = cands[last_idx];
+        let mid = &mut cands[1..last_idx];
+        mid.sort_unstable_by(|a, b| {
+            b.pct_id
+                .cmp(&a.pct_id)
+                .then_with(|| a.acc_rank.cmp(&b.acc_rank))
+                .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
+        });
+        let keep_mid = MAX_OPERON_WINDOW_CANDS_PER_CHAIN - 2;
+        let mut retained = Vec::with_capacity(MAX_OPERON_WINDOW_CANDS_PER_CHAIN);
+        retained.push(first);
+        retained.extend_from_slice(&mid[..keep_mid]);
+        retained.push(last);
+        *cands = retained;
+    }
+    cands.sort_unstable_by(|a, b| {
+        b.pct_id
+            .cmp(&a.pct_id)
+            .then_with(|| a.acc_rank.cmp(&b.acc_rank))
+            .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
+    });
+}
+
+struct OperonWindowSearch<'a> {
+    num_chains: usize,
+    max_delta_u64: u64,
+    first_seed: ChainTaxCandidate,
+    canonical_rank: [usize; MAX_PAIRING_CHAINS],
+    window_cands: &'a [Vec<ChainTaxCandidate>; MAX_PAIRING_CHAINS],
+    assigned: [Option<ChainTaxCandidate>; MAX_PAIRING_CHAINS],
+    nodes_visited: usize,
+    pool: &'a mut OperonCandidatePool,
+}
+
+impl OperonWindowSearch<'_> {
+    fn search(&mut self, assigned_count: usize) {
+        if self.nodes_visited >= MAX_OPERON_SEARCH_NODES {
+            return;
+        }
+        self.nodes_visited += 1;
+
+        let mut ranks = [0u64; MAX_PAIRING_CHAINS];
+        let mut r_len = 0usize;
+        for cand in self.assigned[..self.num_chains].iter().flatten() {
+            ranks[r_len] = cand.acc_rank;
+            r_len += 1;
+        }
+        ranks[..r_len].sort_unstable();
+        let cur_span = ranks[r_len - 1].saturating_sub(ranks[0]);
+        if let Some(worst_span) = self.pool.worst_span_if_full()
+            && cur_span > worst_span
+        {
+            return;
+        }
+
+        let rem = self.num_chains - assigned_count;
+        let mut required_bridges = 0usize;
+        for w in ranks[..r_len].windows(2) {
+            let gap = w[1].saturating_sub(w[0]);
+            if gap > self.max_delta_u64 {
+                let bridges = usize::try_from((gap - 1) / self.max_delta_u64).unwrap_or(usize::MAX);
+                required_bridges = required_bridges.saturating_add(bridges);
+                if required_bridges > rem {
+                    return;
+                }
+            }
+        }
+
+        if assigned_count == self.num_chains {
+            self.record_complete_tuple(cur_span);
+            return;
+        }
+
+        let Some(chosen_chain) = self.select_mrv_chain() else {
+            return;
+        };
+        let cands = &self.window_cands[chosen_chain];
+        for &cand in cands {
+            if self.nodes_visited >= MAX_OPERON_SEARCH_NODES {
+                break;
+            }
+            if self.is_seq_id_assigned(cand.seq_id) {
+                continue;
+            }
+            self.assigned[chosen_chain] = Some(cand);
+            self.search(assigned_count + 1);
+            self.assigned[chosen_chain] = None;
+        }
+    }
+
+    #[inline]
+    fn is_seq_id_assigned(&self, seq_id: SeqId) -> bool {
+        self.assigned[..self.num_chains]
+            .iter()
+            .flatten()
+            .any(|c| c.seq_id == seq_id)
+    }
+
+    fn select_mrv_chain(&self) -> Option<usize> {
+        let mut best_chain: Option<usize> = None;
+        let mut best_key = (usize::MAX, usize::MAX);
+        for c in 0..self.num_chains {
+            if self.assigned[c].is_some() {
+                continue;
+            }
+            let eligible = self.window_cands[c]
+                .iter()
+                .filter(|cand| !self.is_seq_id_assigned(cand.seq_id))
+                .count();
+            if eligible == 0 {
+                return None;
+            }
+            let key = (eligible, self.canonical_rank[c]);
+            if key < best_key {
+                best_key = key;
+                best_chain = Some(c);
+            }
+        }
+        best_chain
+    }
+
+    fn record_complete_tuple(&mut self, span_diameter: u64) {
+        let mut tuple = [self.first_seed; MAX_PAIRING_CHAINS];
+        let mut sorted_seq_ids = [u32::MAX; MAX_PAIRING_CHAINS];
+        let mut canonical_chain_seq_ids = [u32::MAX; MAX_PAIRING_CHAINS];
+        let mut sum_pct = 0u32;
+        for c in 0..self.num_chains {
+            let Some(cand) = self.assigned[c] else {
+                return;
+            };
+            tuple[c] = cand;
+            let raw_id = cand.seq_id.get();
+            sorted_seq_ids[c] = raw_id;
+            canonical_chain_seq_ids[self.canonical_rank[c]] = raw_id;
+            sum_pct += u32::from(cand.pct_id);
+        }
+        sorted_seq_ids[..self.num_chains].sort_unstable();
+        self.pool.insert(&RankedOperonTuple {
+            span_diameter,
+            sum_pct,
+            sorted_seq_ids,
+            canonical_chain_seq_ids,
+            tuple,
+        });
+    }
+}
+
+fn search_operon_component(
+    comp: &[PooledOperonEntry],
+    num_chains: usize,
+    max_delta_u64: u64,
+    first_seed: ChainTaxCandidate,
+    canonical_rank: [usize; MAX_PAIRING_CHAINS],
+    pool: &mut OperonCandidatePool,
+) {
+    let full_mask: u16 = if num_chains >= 16 {
+        u16::MAX
+    } else {
+        (1u16 << num_chains) - 1
+    };
+    let max_span = u64::try_from(num_chains.saturating_sub(1))
+        .unwrap_or(0)
+        .saturating_mul(max_delta_u64);
+    let mut window_cands: [Vec<ChainTaxCandidate>; MAX_PAIRING_CHAINS] =
+        core::array::from_fn(|_| Vec::new());
+
+    for start in 0..comp.len() {
+        let anchor = comp[start];
+        let min_serial = anchor.serial.serial;
+        let max_serial = min_serial.saturating_add(max_span);
+
+        let mut end = start;
+        let mut mask = 1u16 << anchor.chain_idx;
+        while end + 1 < comp.len() && comp[end + 1].serial.serial <= max_serial {
+            end += 1;
+            mask |= 1u16 << comp[end].chain_idx;
+        }
+        if mask != full_mask {
+            if end + 1 == comp.len() {
+                break;
+            }
+            continue;
+        }
+
+        for list in &mut window_cands[..num_chains] {
+            list.clear();
+        }
+        window_cands[anchor.chain_idx].push(anchor.cand);
+        for entry in &comp[start..=end] {
+            if entry.chain_idx != anchor.chain_idx && entry.cand.seq_id != anchor.cand.seq_id {
+                window_cands[entry.chain_idx].push(entry.cand);
+            }
+        }
+        if window_cands[..num_chains].iter().any(Vec::is_empty) {
+            continue;
+        }
+        for (c, list) in window_cands[..num_chains].iter_mut().enumerate() {
+            if c != anchor.chain_idx {
+                cap_window_chain_candidates(list);
+            }
+        }
+
+        let mut assigned = [None; MAX_PAIRING_CHAINS];
+        assigned[anchor.chain_idx] = Some(anchor.cand);
+        let mut searcher = OperonWindowSearch {
+            num_chains,
+            max_delta_u64,
+            first_seed,
+            canonical_rank,
+            window_cands: &window_cands,
+            assigned,
+            nodes_visited: 0,
+            pool,
+        };
+        searcher.search(1);
+    }
+}
+
 fn extract_disjoint_operon_tuples(
     tax_id: TaxId,
     chain_lists: &[&[ChainTaxCandidate]],
@@ -1112,71 +1747,88 @@ fn extract_disjoint_operon_tuples(
     first_seed: ChainTaxCandidate,
     winning: &mut WinningParalogSet,
 ) -> usize {
-    let max_delta_u64 = u64::from(max_delta);
     let num_chains = chain_lists.len();
+    if !(2..=MAX_PAIRING_CHAINS).contains(&num_chains) || max_delta == 0 {
+        return 0;
+    }
+    let max_delta_u64 = u64::from(max_delta);
     let n_chains_u32 = u32::try_from(num_chains).unwrap_or(1).max(1);
-    let mut candidates: Vec<(u64, u32, [ChainTaxCandidate; MAX_PAIRING_CHAINS])> = Vec::new();
-    let mut current = [first_seed; MAX_PAIRING_CHAINS];
+    let deduped = dedup_operon_chain_lists(chain_lists);
+    if deduped.iter().any(Vec::is_empty) {
+        return 0;
+    }
+    let canonical_rank = compute_canonical_chain_ranks(&deduped);
 
-    for &seed in chain_lists[0] {
-        if !seed.has_operon_id {
-            continue;
-        }
-        current[0] = seed;
-        let mut total_rank_span = 0u64;
-        let mut sum_pct = u32::from(seed.pct_id);
-        let mut prev_rank = seed.acc_rank;
-        let mut valid = true;
-
-        for (chain_idx, &next_list) in chain_lists[1..].iter().enumerate() {
-            let next_cand = next_list
-                .iter()
-                .copied()
-                .filter(|c| {
-                    !current[..=chain_idx]
-                        .iter()
-                        .any(|assigned| assigned.seq_id == c.seq_id)
-                })
-                .filter(|c| c.has_operon_id && c.acc_rank.abs_diff(prev_rank) <= max_delta_u64)
-                .min_by(|a, b| {
-                    a.acc_rank
-                        .abs_diff(prev_rank)
-                        .cmp(&b.acc_rank.abs_diff(prev_rank))
-                        .then_with(|| b.pct_id.cmp(&a.pct_id))
-                        .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
+    let total_entries: usize = deduped.iter().map(Vec::len).sum();
+    let mut pooled = Vec::with_capacity(total_entries);
+    for (chain_idx, list) in deduped.iter().enumerate() {
+        let c_rank = canonical_rank[chain_idx];
+        for &cand in list {
+            if let Some(serial) = cand.operon_serial() {
+                pooled.push(PooledOperonEntry {
+                    serial,
+                    chain_idx,
+                    canonical_rank: c_rank,
+                    cand,
                 });
-            if let Some(c) = next_cand {
-                total_rank_span = total_rank_span.saturating_add(c.acc_rank.abs_diff(prev_rank));
-                sum_pct += u32::from(c.pct_id);
-                prev_rank = c.acc_rank;
-                current[chain_idx + 1] = c;
+            }
+        }
+    }
+    pooled.sort_unstable_by(|a, b| {
+        a.serial
+            .namespace
+            .cmp(&b.serial.namespace)
+            .then_with(|| a.serial.serial.cmp(&b.serial.serial))
+            .then_with(|| a.cand.seq_id.get().cmp(&b.cand.seq_id.get()))
+            .then_with(|| b.cand.pct_id.cmp(&a.cand.pct_id))
+            .then_with(|| a.canonical_rank.cmp(&b.canonical_rank))
+    });
+
+    let full_mask: u16 = if num_chains >= 16 {
+        u16::MAX
+    } else {
+        (1u16 << num_chains) - 1
+    };
+    let mut pool = OperonCandidatePool::new();
+    let mut comp_start = 0usize;
+    while comp_start < pooled.len() {
+        let mut comp_end = comp_start;
+        let mut comp_mask = 1u16 << pooled[comp_start].chain_idx;
+        while comp_end + 1 < pooled.len() {
+            let prev = pooled[comp_end].serial;
+            let next = pooled[comp_end + 1].serial;
+            if prev.namespace == next.namespace
+                && next.serial.saturating_sub(prev.serial) <= max_delta_u64
+            {
+                comp_end += 1;
+                comp_mask |= 1u16 << pooled[comp_end].chain_idx;
             } else {
-                valid = false;
                 break;
             }
         }
-
-        if valid {
-            candidates.push((total_rank_span, sum_pct, current));
+        if comp_mask == full_mask {
+            search_operon_component(
+                &pooled[comp_start..=comp_end],
+                num_chains,
+                max_delta_u64,
+                first_seed,
+                canonical_rank,
+                &mut pool,
+            );
         }
+        comp_start = comp_end + 1;
     }
-
-    candidates.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2[0].seq_id.get().cmp(&b.2[0].seq_id.get()))
-    });
 
     let mut used_seq_ids: Vec<SeqId> =
         Vec::with_capacity(MAX_OPERON_TUPLES_PER_SPECIES * num_chains);
     let mut emitted = 0usize;
-    for (_, sum_pct, tup) in candidates {
-        let active = &tup[..num_chains];
+    for item in pool.items {
+        let active = &item.tuple[..num_chains];
         if active.iter().any(|c| used_seq_ids.contains(&c.seq_id)) {
             continue;
         }
         used_seq_ids.extend(active.iter().map(|c| c.seq_id));
-        let mean_pct = u8::try_from(sum_pct / n_chains_u32).unwrap_or(100);
+        let mean_pct = u8::try_from(item.sum_pct / n_chains_u32).unwrap_or(100);
         winning.push_tuple(tax_id, mean_pct, active);
         emitted += 1;
         if emitted >= MAX_OPERON_TUPLES_PER_SPECIES {
@@ -1339,7 +1991,7 @@ fn select_chain_best_identity_candidate(
     if tie_count <= 1 {
         return first_at_max;
     }
-    let Some(pr) = prev_cand.and_then(|pc| resolve_optional_operon_rank(pc, lazy_meta)) else {
+    let Some(pr) = prev_cand.and_then(|pc| resolve_optional_operon_serial(pc, lazy_meta)) else {
         return first_at_max;
     };
 
@@ -1352,10 +2004,12 @@ fn select_chain_best_identity_candidate(
                     .any(|assigned| assigned.seq_id == c.seq_id)
         })
         .min_by(|&a, &b| {
-            let dist_a =
-                resolve_optional_operon_rank(a, lazy_meta).map_or(u64::MAX, |r| r.abs_diff(pr));
-            let dist_b =
-                resolve_optional_operon_rank(b, lazy_meta).map_or(u64::MAX, |r| r.abs_diff(pr));
+            let dist_a = resolve_optional_operon_serial(a, lazy_meta)
+                .and_then(|s| s.distance(pr))
+                .unwrap_or(u64::MAX);
+            let dist_b = resolve_optional_operon_serial(b, lazy_meta)
+                .and_then(|s| s.distance(pr))
+                .unwrap_or(u64::MAX);
             dist_a
                 .cmp(&dist_b)
                 .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))

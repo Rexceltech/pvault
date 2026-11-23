@@ -21,7 +21,8 @@ use flate2::read::MultiGzDecoder;
 use pvault_core::sha256::Sha256Hasher;
 use pvault_core::types::{
     CanonicalSpan0, EcNumber, GeneSymbol, OwnedInputArtifact, PolymerGapRun, ProteinExistence,
-    SequenceTermini, Sha256Digest, StructureSource, SubcellularLocationSet, TaxId, VaultEntityKind,
+    Residue, SequenceTermini, Sha256Digest, StructureSource, SubcellularLocationSet, TaxId,
+    VaultEntityKind,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -157,6 +158,60 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
+/// Restorable rare genetically-encoded amino acid recorded from `uniprot_sprot.dat` `SQ` blocks
+/// (`INV-UNIPROT-SEC-PYL-RESTORE-8`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SpecialResidueKind {
+    /// Selenocysteine (`U`, 21st genetically encoded amino acid).
+    Selenocysteine = 0,
+    /// Pyrrolysine (`O`, 22nd genetically encoded amino acid).
+    Pyrrolysine = 1,
+}
+
+impl SpecialResidueKind {
+    #[inline]
+    #[must_use]
+    pub const fn into_residue(self) -> Residue {
+        match self {
+            Self::Selenocysteine => Residue::U,
+            Self::Pyrrolysine => Residue::O,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_ascii_upper(self) -> u8 {
+        match self {
+            Self::Selenocysteine => b'U',
+            Self::Pyrrolysine => b'O',
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_ascii_lower(self) -> u8 {
+        match self {
+            Self::Selenocysteine => b'u',
+            Self::Pyrrolysine => b'o',
+        }
+    }
+}
+
+/// 0-based position and exact identity of a `U`/`O` residue inside a canonical `Swiss-Prot` sequence.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SpecialResidueSite {
+    pub pos: u16,
+    pub residue: SpecialResidueKind,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct SpecialResidueSpan {
+    seq_len: u16,
+    start: u32,
+    len: u16,
+}
+
 /// In-memory reference lookup table populated from `speclist.txt` and `uniprot_sprot.dat[.gz]`.
 #[derive(Debug, Default)]
 pub struct UniProtReferenceTable {
@@ -164,6 +219,11 @@ pub struct UniProtReferenceTable {
     records: Vec<UniProtRefRecord>,
     by_acc: HashMap<EntryKey16, u32, SpeciesBuildHasher>,
     by_entry: HashMap<EntryKey16, u32, SpeciesBuildHasher>,
+    /// Flat 1D CSR payload of canonical `Swiss-Prot` Selenocysteine (`U`) & Pyrrolysine (`O`) sites
+    /// (`< 64 KiB` RAM across all of `Swiss-Prot`, zero per-entry heap `Vec`s).
+    special_sites_data: Vec<SpecialResidueSite>,
+    /// Sparse `record_idx -> SpecialResidueSpan` index populated strictly for entries with `U`/`O`.
+    special_sites_by_rec: HashMap<u32, SpecialResidueSpan, SpeciesBuildHasher>,
     artifacts: Vec<OwnedInputArtifact>,
 }
 
@@ -250,6 +310,18 @@ impl UniProtReferenceTable {
     #[must_use]
     pub fn record_count(&self) -> usize {
         self.records.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_special_residues(&self) -> bool {
+        !self.special_sites_by_rec.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn special_residue_entry_count(&self) -> usize {
+        self.special_sites_by_rec.len()
     }
 
     #[inline]
@@ -394,25 +466,27 @@ impl UniProtReferenceTable {
         }
     }
 
+    #[inline]
+    #[must_use]
+    fn lookup_index_by_token(&self, token: &str) -> Option<u32> {
+        let key = EntryKey16::from_ascii_str(token)?;
+        self.by_acc
+            .get(&key)
+            .or_else(|| self.by_entry.get(&key))
+            .copied()
+    }
+
     /// Looks up a [`UniProtRefRecord`] by exact primary/secondary accession (`"Q9ZV48"`) or
     /// entry name (`"TPS11_ARATH"`).
     #[inline]
     #[must_use]
     pub fn lookup_by_token(&self, token: &str) -> Option<&UniProtRefRecord> {
-        let key = EntryKey16::from_ascii_str(token)?;
-        let idx = self
-            .by_acc
-            .get(&key)
-            .or_else(|| self.by_entry.get(&key))
-            .copied()?;
+        let idx = self.lookup_index_by_token(token)?;
         self.records.get(idx as usize)
     }
 
-    /// Resolves a sequence's [`UniProtRefRecord`] from its header `accession` (`sp|Q9ZV48|TPS11_ARATH`,
-    /// `UniRef100_Q9ZV48`, `Q9ZV48_ARATH/1-120`, or bare `TPS11_ARATH`) and optional `description`
-    /// (`RepID=TPS11_ARATH`).
     #[must_use]
-    pub fn lookup_member(&self, accession: &str, description: &str) -> Option<&UniProtRefRecord> {
+    fn lookup_member_index(&self, accession: &str, description: &str) -> Option<u32> {
         if self.records.is_empty() {
             return None;
         }
@@ -428,14 +502,14 @@ impl UniProtReferenceTable {
         {
             if let Some((acc_part, entry_part)) = after_db.split_once('|') {
                 let acc_clean = acc_part.split('.').next().unwrap_or(acc_part);
-                if let Some(rec) = self.lookup_by_token(acc_clean) {
-                    return Some(rec);
+                if let Some(idx) = self.lookup_index_by_token(acc_clean) {
+                    return Some(idx);
                 }
-                if let Some(rec) = self.lookup_by_token(entry_part) {
-                    return Some(rec);
+                if let Some(idx) = self.lookup_index_by_token(entry_part) {
+                    return Some(idx);
                 }
-            } else if let Some(rec) = self.lookup_by_token(after_db) {
-                return Some(rec);
+            } else if let Some(idx) = self.lookup_index_by_token(after_db) {
+                return Some(idx);
             }
         }
 
@@ -446,27 +520,178 @@ impl UniProtReferenceTable {
             .or_else(|| base_no_ver.strip_prefix("UniRef50_"))
             .unwrap_or(base_no_ver);
 
-        if let Some(rec) = self.lookup_by_token(uniref_stripped) {
-            return Some(rec);
+        if let Some(idx) = self.lookup_index_by_token(uniref_stripped) {
+            return Some(idx);
         }
 
         // 3. `<ACC>_<SPECIES>` (e.g. Pfam `Q9ZV48_ARATH` where `<ACC>` is the primary accession)
         if let Some((stem, _)) = uniref_stripped.rsplit_once('_')
-            && let Some(rec) = self.lookup_by_token(stem)
+            && let Some(idx) = self.lookup_index_by_token(stem)
         {
-            return Some(rec);
+            return Some(idx);
         }
 
         // 4. Fallback: `RepID=<ENTRY>` in UniRef description
         if let Some(rep_pos) = description.find("RepID=") {
             let after = &description[rep_pos + 6..];
             let rep_tok = after.split_whitespace().next().unwrap_or(after);
-            if let Some(rec) = self.lookup_by_token(rep_tok) {
-                return Some(rec);
+            if let Some(idx) = self.lookup_index_by_token(rep_tok) {
+                return Some(idx);
             }
         }
 
         None
+    }
+
+    /// Resolves a sequence's [`UniProtRefRecord`] from its header `accession` (`sp|Q9ZV48|TPS11_ARATH`,
+    /// `UniRef100_Q9ZV48`, `Q9ZV48_ARATH/1-120`, or bare `TPS11_ARATH`) and optional `description`
+    /// (`RepID=TPS11_ARATH`).
+    #[must_use]
+    pub fn lookup_member(&self, accession: &str, description: &str) -> Option<&UniProtRefRecord> {
+        let idx = self.lookup_member_index(accession, description)?;
+        self.records.get(idx as usize)
+    }
+
+    /// Resolves the canonical `(seq_len, &[SpecialResidueSite])` slice for a full-length sequence,
+    /// failing closed on non-canonical splice isoforms (`-<N>`, `N >= 2`), shifted `/start-end`
+    /// domain slices (`start != 1`), or entries lacking `U`/`O` sites (`INV-UNIPROT-SEC-PYL-RESTORE-8`).
+    #[must_use]
+    pub fn lookup_canonical_special_sites(
+        &self,
+        accession: &str,
+        description: &str,
+    ) -> Option<(u16, &[SpecialResidueSite])> {
+        if self.special_sites_by_rec.is_empty() {
+            return None;
+        }
+        let trimmed = accession.trim();
+        let (base_bytes, range_opt) = strip_canonical_accession_range_bytes(trimmed.as_bytes());
+        if range_opt.is_some_and(|r| r.start != 1) {
+            return None;
+        }
+        let base = &trimmed[..base_bytes.len()];
+        let lookup_acc: Cow<'_, str> = match inspect_uniprot_isoform_suffix(base) {
+            IsoformCheck::NonCanonical => return None,
+            IsoformCheck::CanonicalIsoform1(stripped) => Cow::Owned(stripped),
+            IsoformCheck::None => Cow::Borrowed(base),
+        };
+        let rec_idx = self.lookup_member_index(&lookup_acc, description)?;
+        let span = self.special_sites_by_rec.get(&rec_idx)?;
+        let start = span.start as usize;
+        let end = start.checked_add(usize::from(span.len))?;
+        let sites = self.special_sites_data.get(start..end)?;
+        Some((span.seq_len, sites))
+    }
+
+    /// Restores canonical `Swiss-Prot` Selenocysteine (`U`) and Pyrrolysine (`O`) residues at masked
+    /// `Residue::X` positions in `residues` when `(accession, description)` resolves to a reviewed
+    /// canonical entry with exact matching `seq_len` (`INV-UNIPROT-SEC-PYL-RESTORE-8`).
+    ///
+    /// Fast-path: returns `0` immediately in $O(1)$ when `special_sites_by_rec` is empty or
+    /// `residues` contains no `Residue::X`.
+    #[inline]
+    pub fn restore_special_residues_in_place(
+        &self,
+        accession: &str,
+        description: &str,
+        residues: &mut [Residue],
+    ) -> usize {
+        if self.special_sites_by_rec.is_empty() || !residues.contains(&Residue::X) {
+            return 0;
+        }
+        let Some((expected_len, sites)) =
+            self.lookup_canonical_special_sites(accession, description)
+        else {
+            return 0;
+        };
+        if residues.len() != usize::from(expected_len) {
+            return 0;
+        }
+        let mut restored = 0usize;
+        for &site in sites {
+            if let Some(slot) = residues.get_mut(usize::from(site.pos))
+                && *slot == Residue::X
+            {
+                *slot = site.residue.into_residue();
+                restored += 1;
+            }
+        }
+        restored
+    }
+
+    /// Case-preserving `.a3m` ASCII restoration helper (`INV-UNIPROT-SEC-PYL-RESTORE-8`):
+    /// returns `Some(patched_bytes)` iff `slices` contains an `'X'`/`'x'` at a canonical `U`/`O`
+    /// non-gap residue index (`A..=Z | a..=z`, ignoring gaps `'-'`, `'.'`, whitespace) and the total
+    /// non-gap residue count equals `expected_len`. Preserves uppercase match (`X -> U/O`) and
+    /// lowercase insertion (`x -> u/o`) casing identically.
+    #[must_use]
+    pub fn restore_special_residues_a3m_slices(
+        &self,
+        accession: &str,
+        description: &str,
+        slices: &[&[u8]],
+    ) -> Option<Vec<u8>> {
+        if self.special_sites_by_rec.is_empty()
+            || !slices
+                .iter()
+                .any(|s| s.iter().any(|&b| b == b'X' || b == b'x'))
+        {
+            return None;
+        }
+        let (expected_len, sites) = self.lookup_canonical_special_sites(accession, description)?;
+        let expected_usize = usize::from(expected_len);
+
+        let mut total_bytes = 0usize;
+        let mut res_count = 0usize;
+        let mut site_idx = 0usize;
+        let mut any_match = false;
+        for &slice in slices {
+            total_bytes += slice.len();
+            for &b in slice {
+                if b.is_ascii_alphabetic() {
+                    if site_idx < sites.len() && usize::from(sites[site_idx].pos) == res_count {
+                        if b == b'X' || b == b'x' {
+                            any_match = true;
+                        }
+                        site_idx += 1;
+                    }
+                    res_count += 1;
+                }
+            }
+        }
+        if res_count != expected_usize || !any_match {
+            return None;
+        }
+
+        let mut patched = Vec::with_capacity(total_bytes);
+        let mut res_pos = 0usize;
+        let mut patch_idx = 0usize;
+        for &slice in slices {
+            for &b in slice {
+                if b.is_ascii_alphabetic() {
+                    let out_b = if patch_idx < sites.len()
+                        && usize::from(sites[patch_idx].pos) == res_pos
+                    {
+                        let kind = sites[patch_idx].residue;
+                        patch_idx += 1;
+                        if b == b'X' {
+                            kind.to_ascii_upper()
+                        } else if b == b'x' {
+                            kind.to_ascii_lower()
+                        } else {
+                            b
+                        }
+                    } else {
+                        b
+                    };
+                    patched.push(out_b);
+                    res_pos += 1;
+                } else {
+                    patched.push(b);
+                }
+            }
+        }
+        Some(patched)
     }
 
     /// Resolves the [`UniProtRefRecord`] for a `.p3d` structural chain, probing
@@ -606,6 +831,87 @@ pub fn enrich_member_header_in_place(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum IsoformCheck {
+    None,
+    CanonicalIsoform1(String),
+    NonCanonical,
+}
+
+#[inline]
+fn classify_token_isoform(tok: &str) -> Option<(&str, u32)> {
+    let clean = tok.split('.').next().unwrap_or(tok);
+    let (head, iso_str) = clean.rsplit_once('-')?;
+    if head.is_empty() || iso_str.is_empty() || !iso_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let iso_num = iso_str.parse::<u32>().ok()?;
+    Some((head, iso_num))
+}
+
+/// Inspects a range-stripped accession token for an explicit `UniProt` splice isoform suffix (`-<N>`).
+/// Returns [`IsoformCheck::NonCanonical`] for `N >= 2` (or `0`) so `U`/`O` restoration fails closed
+/// instead of falling back to canonical `entry_name`, and [`IsoformCheck::CanonicalIsoform1`] with
+/// `-1` stripped for explicit canonical isoform 1 (`P07203-1`, `sp|P07203-1|GPX1_HUMAN`).
+fn inspect_uniprot_isoform_suffix(base: &str) -> IsoformCheck {
+    if let Some(prefix) = base
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("sp|") || p.eq_ignore_ascii_case("tr|"))
+    {
+        let after = &base[3..];
+        let (acc_part, rest) = after
+            .split_once('|')
+            .map_or((after, None), |(a, r)| (a, Some(r)));
+        if let Some((head, iso_num)) = classify_token_isoform(acc_part) {
+            if iso_num == 1 {
+                let stripped = match rest {
+                    Some(entry) => format!("{prefix}{head}|{entry}"),
+                    None => format!("{prefix}{head}"),
+                };
+                return IsoformCheck::CanonicalIsoform1(stripped);
+            }
+            return IsoformCheck::NonCanonical;
+        }
+        return IsoformCheck::None;
+    }
+
+    let (uniref_prefix, body) = if let Some(rest) = base.strip_prefix("UniRef100_") {
+        ("UniRef100_", rest)
+    } else if let Some(rest) = base.strip_prefix("UniRef90_") {
+        ("UniRef90_", rest)
+    } else if let Some(rest) = base.strip_prefix("UniRef50_") {
+        ("UniRef50_", rest)
+    } else {
+        ("", base)
+    };
+
+    if let Some((head, iso_num)) = classify_token_isoform(body) {
+        return if iso_num == 1 {
+            IsoformCheck::CanonicalIsoform1(format!("{uniref_prefix}{head}"))
+        } else {
+            IsoformCheck::NonCanonical
+        };
+    }
+    if let Some((stem, sp)) = body.rsplit_once('_')
+        && let Some((head, iso_num)) = classify_token_isoform(stem)
+    {
+        return if iso_num == 1 {
+            IsoformCheck::CanonicalIsoform1(format!("{uniref_prefix}{head}_{sp}"))
+        } else {
+            IsoformCheck::NonCanonical
+        };
+    }
+    IsoformCheck::None
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum SprotParserSection {
+    #[default]
+    Header,
+    SubcellularLocation,
+    Sequence,
+}
+
 #[derive(Default)]
 struct SprotEntryBuilder {
     entry_name: Option<EntryKey16>,
@@ -621,7 +927,9 @@ struct SprotEntryBuilder {
     is_fragment: bool,
     has_curated_signal_peptide: bool,
     curated_signal_peptide_end: u16,
-    in_subcellular_location: bool,
+    section: SprotParserSection,
+    sq_pos: u32,
+    special_residues: Vec<SpecialResidueSite>,
 }
 
 impl SprotEntryBuilder {
@@ -644,7 +952,9 @@ impl SprotEntryBuilder {
         self.is_fragment = false;
         self.has_curated_signal_peptide = false;
         self.curated_signal_peptide_end = 0;
-        self.in_subcellular_location = false;
+        self.section = SprotParserSection::Header;
+        self.sq_pos = 0;
+        self.special_residues.clear();
     }
 
     fn feed_line(&mut self, line: &str) {
@@ -653,37 +963,21 @@ impl SprotEntryBuilder {
         }
         let tag = &line.as_bytes()[..5];
         let body = &line[5..];
+        if tag == b"     " {
+            if self.section == SprotParserSection::Sequence {
+                self.feed_sq_sequence_line(body);
+            }
+            return;
+        }
+        if tag == b"CC   " {
+            self.feed_cc_line(body);
+            return;
+        }
+        self.section = SprotParserSection::Header;
         match tag {
-            b"ID   " => {
-                self.in_subcellular_location = false;
-                if self.entry_name.is_none()
-                    && let Some(first_tok) = body.split_ascii_whitespace().next()
-                {
-                    let clean = first_tok.trim_end_matches(';');
-                    self.entry_name = EntryKey16::from_ascii_str(clean);
-                }
-                if self.seq_len_aa == 0 {
-                    self.seq_len_aa = parse_id_line_seq_len_aa(body);
-                }
-            }
-            b"AC   " => {
-                self.in_subcellular_location = false;
-                for raw_tok in body.split(';') {
-                    let tok = raw_tok.trim();
-                    if tok.is_empty() {
-                        continue;
-                    }
-                    if let Some(key) = EntryKey16::from_ascii_str(tok) {
-                        if self.primary_acc.is_none() {
-                            self.primary_acc = Some(key);
-                        } else {
-                            self.secondary_accs.push(key);
-                        }
-                    }
-                }
-            }
+            b"ID   " => self.feed_id_line(body),
+            b"AC   " => self.feed_ac_line(body),
             b"DE   " => {
-                self.in_subcellular_location = false;
                 if self.ec.is_none() {
                     self.ec = EcNumber::extract_from_description(body);
                 }
@@ -692,7 +986,6 @@ impl SprotEntryBuilder {
                 }
             }
             b"GN   " => {
-                self.in_subcellular_location = false;
                 if self.gene_symbol.is_none()
                     && let Some(sym) = extract_gn_field_token(body, "Name=")
                 {
@@ -703,22 +996,8 @@ impl SprotEntryBuilder {
                         .or_else(|| extract_gn_field_token(body, "ORFNames="));
                 }
             }
-            b"OX   " => {
-                self.in_subcellular_location = false;
-                if self.tax_id.is_none()
-                    && let Some(pos) = body.find("NCBI_TaxID=")
-                {
-                    let after = &body[pos + 11..];
-                    let digits_len = after.bytes().take_while(u8::is_ascii_digit).count();
-                    if digits_len > 0
-                        && let Ok(raw_tid) = after[..digits_len].parse::<u32>()
-                    {
-                        self.tax_id = TaxId::new(raw_tid);
-                    }
-                }
-            }
+            b"OX   " => self.feed_ox_line(body),
             b"PE   " => {
-                self.in_subcellular_location = false;
                 if self.pe == ProteinExistence::Unknown
                     && let Some(&first_b) = body.trim_start().as_bytes().first()
                     && first_b.is_ascii_digit()
@@ -727,13 +1006,77 @@ impl SprotEntryBuilder {
                     self.pe = pe;
                 }
             }
-            b"CC   " => self.feed_cc_line(body),
-            b"FT   " => {
-                self.in_subcellular_location = false;
-                self.feed_ft_line(body);
+            b"FT   " => self.feed_ft_line(body),
+            b"SQ   " => {
+                self.section = SprotParserSection::Sequence;
+                self.sq_pos = 0;
+                self.special_residues.clear();
             }
-            _ => {
-                self.in_subcellular_location = false;
+            _ => {}
+        }
+    }
+
+    fn feed_id_line(&mut self, body: &str) {
+        if self.entry_name.is_none()
+            && let Some(first_tok) = body.split_ascii_whitespace().next()
+        {
+            let clean = first_tok.trim_end_matches(';');
+            self.entry_name = EntryKey16::from_ascii_str(clean);
+        }
+        if self.seq_len_aa == 0 {
+            self.seq_len_aa = parse_id_line_seq_len_aa(body);
+        }
+    }
+
+    fn feed_ac_line(&mut self, body: &str) {
+        for raw_tok in body.split(';') {
+            let tok = raw_tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(key) = EntryKey16::from_ascii_str(tok) {
+                if self.primary_acc.is_none() {
+                    self.primary_acc = Some(key);
+                } else {
+                    self.secondary_accs.push(key);
+                }
+            }
+        }
+    }
+
+    fn feed_ox_line(&mut self, body: &str) {
+        if self.tax_id.is_none()
+            && let Some(pos) = body.find("NCBI_TaxID=")
+        {
+            let after = &body[pos + 11..];
+            let digits_len = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_len > 0
+                && let Ok(raw_tid) = after[..digits_len].parse::<u32>()
+            {
+                self.tax_id = TaxId::new(raw_tid);
+            }
+        }
+    }
+
+    #[inline]
+    fn feed_sq_sequence_line(&mut self, body: &str) {
+        for &b in body.as_bytes() {
+            if b.is_ascii_alphabetic() {
+                let up = b.to_ascii_uppercase();
+                let kind = if up == b'U' {
+                    Some(SpecialResidueKind::Selenocysteine)
+                } else if up == b'O' {
+                    Some(SpecialResidueKind::Pyrrolysine)
+                } else {
+                    None
+                };
+                if let Some(residue) = kind
+                    && let Ok(pos) = u16::try_from(self.sq_pos)
+                {
+                    self.special_residues
+                        .push(SpecialResidueSite { pos, residue });
+                }
+                self.sq_pos = self.sq_pos.saturating_add(1);
             }
         }
     }
@@ -742,15 +1085,19 @@ impl SprotEntryBuilder {
         let cc_trimmed = body.trim_start();
         if let Some(topic_rest) = cc_trimmed.strip_prefix("-!- ") {
             if let Some(loc_rest) = topic_rest.strip_prefix("SUBCELLULAR LOCATION:") {
-                self.in_subcellular_location = !loc_rest.contains("Note=");
+                self.section = if loc_rest.contains("Note=") {
+                    SprotParserSection::Header
+                } else {
+                    SprotParserSection::SubcellularLocation
+                };
                 self.locations.add_from_uniprot_cc_line(loc_rest);
             } else {
-                self.in_subcellular_location = false;
+                self.section = SprotParserSection::Header;
             }
-        } else if self.in_subcellular_location {
+        } else if self.section == SprotParserSection::SubcellularLocation {
             self.locations.add_from_uniprot_cc_line(cc_trimmed);
             if cc_trimmed.contains("Note=") {
-                self.in_subcellular_location = false;
+                self.section = SprotParserSection::Header;
             }
         }
     }
@@ -800,6 +1147,25 @@ impl SprotEntryBuilder {
             table.by_entry.insert(entry_name, idx);
             for &sec in &self.secondary_accs {
                 table.by_acc.entry(sec).or_insert(idx);
+            }
+            if !self.special_residues.is_empty()
+                && self.sq_pos > 0
+                && (self.seq_len_aa == 0 || self.sq_pos == self.seq_len_aa)
+                && let Ok(seq_len) = u16::try_from(self.sq_pos)
+                && let Ok(start) = u32::try_from(table.special_sites_data.len())
+                && let Ok(len) = u16::try_from(self.special_residues.len())
+            {
+                table
+                    .special_sites_data
+                    .extend_from_slice(&self.special_residues);
+                table.special_sites_by_rec.insert(
+                    idx,
+                    SpecialResidueSpan {
+                        seq_len,
+                        start,
+                        len,
+                    },
+                );
             }
         }
         self.reset();
@@ -1340,6 +1706,122 @@ FT                   /note=\"Helical\"
                 cleavage_end: None,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_sprot_sq_special_residue_restoration_isoform_and_a3m_guards() -> anyhow::Result<()> {
+        let dat = "\
+ID   GPX1_HUMAN              Reviewed;         203 AA.
+AC   P07203; E9PAS1;
+OX   NCBI_TaxID=9606;
+PE   1: Evidence at protein level;
+SQ   SEQUENCE   203 AA;  22088 MW;  5DB11579C66FE8E5 CRC64;
+     MCAARLAAAA AAAQSVYAFS ARPLAGGEPV SLGSLRGKVL LIENVASLUG TTVRDYTQMN
+     ELQRRLGPRG LVVLGFPCNQ FGHQENAKNE EILNSLKYVR PGGGFEPNFM LFEKCEVNGA
+     GAHPLFAFLR EALPAPSDDA TALMTDPKLI TWSPVCRNDV AWNFEKFLVG PDGVPLRRYS
+     RRFQTIDIEP DIEALLSQGP SCA
+//
+ID   MTMB1_METBA             Reviewed;          10 AA.
+AC   Q9P999;
+OX   NCBI_TaxID=2208;
+SQ   SEQUENCE   10 AA;  1200 MW;  0000000000000000 CRC64;
+     ACDOEFGHIK
+//
+ID   BADLEN_HUMAN            Reviewed;          20 AA.
+AC   Q9BAD1;
+OX   NCBI_TaxID=9606;
+SQ   SEQUENCE   20 AA;  2000 MW;  0000000000000000 CRC64;
+     ACDUFGHIKL
+//
+";
+        let mut table = UniProtReferenceTable::new();
+        table.parse_sprot_dat_reader(dat.as_bytes())?;
+
+        // BADLEN_HUMAN has ID seq_len_aa=20 != SQ len=10 -> must fail closed (not recorded!)
+        assert!(table.has_special_residues());
+        assert_eq!(table.special_residue_entry_count(), 2);
+
+        let canonical_gpx1 = "MCAARLAAAAAAAQSVYAFSARPLAGGEPVSLGSLRGKVLLIENVASLUGTTVRDYTQMNELQRRLGPRGLVVLGFPCNQFGHQENAKNEEILNSLKYVRPGGGFEPNFMLFEKCEVNGAGAHPLFAFLREALPAPSDDATALMTDPKLITWSPVCRNDVAWNFEKFLVGPDGVPLRRYSRRFQTIDIEPDIEALLSQGPSCA";
+        assert_eq!(canonical_gpx1.len(), 203);
+        let mut masked_gpx1: Vec<Residue> = canonical_gpx1
+            .bytes()
+            .map(|b| {
+                if b == b'U' {
+                    Residue::X
+                } else {
+                    Residue::from_ascii(b).unwrap()
+                }
+            })
+            .collect();
+        assert_eq!(masked_gpx1[48], Residue::X);
+
+        // 1. Canonical primary accession, entry name, and explicit `-1` isoform restore X49 -> U49
+        let mut seq_a = masked_gpx1.clone();
+        assert_eq!(
+            table.restore_special_residues_in_place("sp|P07203|GPX1_HUMAN", "", &mut seq_a),
+            1
+        );
+        assert_eq!(seq_a[48], Residue::U);
+
+        let mut seq_iso1 = masked_gpx1.clone();
+        assert_eq!(
+            table.restore_special_residues_in_place("sp|P07203-1|GPX1_HUMAN", "", &mut seq_iso1),
+            1
+        );
+        assert_eq!(seq_iso1[48], Residue::U);
+
+        // 2. Non-canonical splice isoform (`-2`) MUST fail closed even with matching length and entry_name fallback!
+        let mut seq_iso2 = masked_gpx1.clone();
+        assert_eq!(
+            table.restore_special_residues_in_place("sp|P07203-2|GPX1_HUMAN", "", &mut seq_iso2),
+            0
+        );
+        assert_eq!(seq_iso2[48], Residue::X);
+
+        // 3. Shifted domain slice (`/2-203`) and wrong-length sequence fail closed
+        let mut seq_shifted = masked_gpx1.clone();
+        assert_eq!(
+            table.restore_special_residues_in_place("P07203_HUMAN/2-203", "", &mut seq_shifted),
+            0
+        );
+        assert_eq!(seq_shifted[48], Residue::X);
+        masked_gpx1.pop();
+        assert_eq!(
+            table.restore_special_residues_in_place("P07203", "", &mut masked_gpx1),
+            0
+        );
+
+        // 4. Non-X canonical residue (engineered U49C mutant) must NEVER be overwritten
+        let mut mutant_c49 = seq_a.clone();
+        mutant_c49[48] = Residue::C;
+        assert_eq!(
+            table.restore_special_residues_in_place("P07203", "", &mut mutant_c49),
+            0
+        );
+        assert_eq!(mutant_c49[48], Residue::C);
+
+        // 5. Pyrrolysine (`O`) restoration + case-preserving `.a3m` member restoration (gaps + lowercase `x -> o`)
+        let mut pyl: Vec<Residue> = b"ACDXEFGHIK"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).unwrap())
+            .collect();
+        assert_eq!(
+            table.restore_special_residues_in_place("Q9P999", "", &mut pyl),
+            1
+        );
+        assert_eq!(pyl[3], Residue::O);
+
+        let a3m_lower = table
+            .restore_special_residues_a3m_slices("Q9P999", "", &[b"--ACDx", b"-EFGHIK"])
+            .expect("lowercase x at pos 3 must restore to lowercase o");
+        assert_eq!(a3m_lower, b"--ACDo-EFGHIK");
+
+        let a3m_upper = table
+            .restore_special_residues_a3m_slices("Q9P999", "", &[b"ACD-XEFGHIK"])
+            .expect("uppercase X at pos 3 must restore to uppercase O");
+        assert_eq!(a3m_upper, b"ACD-OEFGHIK");
+
         Ok(())
     }
 }

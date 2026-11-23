@@ -260,6 +260,11 @@ impl ColabFoldTsvState {
                         self.cur_cluster_id
                     );
                 }
+                super::restore_special_residues_from_global_ref(
+                    &hdr.accession,
+                    &hdr.description,
+                    &mut residues,
+                );
                 byte_len += hdr.accession.len() + hdr.description.len() + residues.len();
                 members.push((hdr, residues));
             }
