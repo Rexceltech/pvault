@@ -16,8 +16,8 @@ use pvault_core::biophysics::{
     evaluate_complex_narrow_colysis_ph_window,
 };
 use pvault_core::types::{
-    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, P3dChainId, RawAssemblyOp, RawChainAssemblyMeta,
-    Residue, SeqHash64, SeqId, StructureSource,
+    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, MAX_ASSEMBLY1_OPS_PER_ENTRY, P3dChainId,
+    RawAssemblyOp, RawChainAssemblyMeta, Residue, SeqHash64, SeqId, StructureSource,
 };
 use pvault_query::colabfold::{MultimerPairingSummary, ParsedFastaChain, SynthesizedPairedMsa};
 use pvault_query::reader::{StructureVaultSearchExt, VaultSearchExt};
@@ -2193,6 +2193,70 @@ fn collect_entity_stored_seeds(
         .collect()
 }
 
+#[inline]
+const fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+/// Bitwise $SE(3)$ operator identity key (`-0.0` canonicalized to `+0.0`) preventing both
+/// 4-byte `mate_chain_label` truncation collisions (`AAA#2`/`AAA#3`) and duplicate-op ghost
+/// chains prior to materialization (`INV-W2B-BIOMT-STOICH-RANK-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalSe3OpKey {
+    source_chain_id: u32,
+    rot_bits: [u32; 9],
+    trans_bits: [u32; 3],
+}
+
+impl CanonicalSe3OpKey {
+    #[inline]
+    const fn from_op(op: &RawAssemblyOp) -> Self {
+        Self {
+            source_chain_id: op.source_chain_id,
+            rot_bits: [
+                canonical_f32_bits(op.rot_3x3[0]),
+                canonical_f32_bits(op.rot_3x3[1]),
+                canonical_f32_bits(op.rot_3x3[2]),
+                canonical_f32_bits(op.rot_3x3[3]),
+                canonical_f32_bits(op.rot_3x3[4]),
+                canonical_f32_bits(op.rot_3x3[5]),
+                canonical_f32_bits(op.rot_3x3[6]),
+                canonical_f32_bits(op.rot_3x3[7]),
+                canonical_f32_bits(op.rot_3x3[8]),
+            ],
+            trans_bits: [
+                canonical_f32_bits(op.trans[0]),
+                canonical_f32_bits(op.trans[1]),
+                canonical_f32_bits(op.trans[2]),
+            ],
+        }
+    }
+}
+
+#[inline]
+fn is_valid_biomt_assembly1_op(op: &RawAssemblyOp) -> bool {
+    (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0 && op.is_valid_proper_se3()
+}
+
+fn stem_has_valid_biomt_assembly1_ops(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    merged: &[StemPolymerEntity],
+) -> bool {
+    merged.iter().any(|ent| {
+        ent.pdb_chains.values().any(|rec| {
+            rec.resolved.is_some_and(|rc| {
+                rc.se3_op.is_none()
+                    && p3d.assembly_entry_id(rc.source_cid).is_some_and(|eid| {
+                        p3d.assembly_ops_for_entry(eid)
+                            .iter()
+                            .take(MAX_ASSEMBLY1_OPS_PER_ENTRY)
+                            .any(is_valid_biomt_assembly1_op)
+                    })
+            })
+        })
+    })
+}
+
 fn bucket_entry_assembly1_ops_by_entity(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     entry_id: u32,
@@ -2200,9 +2264,12 @@ fn bucket_entry_assembly1_ops_by_entity(
     entity_cids: &[BTreeSet<P3dChainId>],
     match_ctx: &mut SiblingMatchContext,
 ) -> Vec<Vec<AdmittedAssemblyOp>> {
+    let ops = p3d.assembly_ops_for_entry(entry_id);
+    let capped_len = ops.len().min(MAX_ASSEMBLY1_OPS_PER_ENTRY);
     let mut buckets: Vec<Vec<AdmittedAssemblyOp>> = vec![Vec::new(); all_seeds.len()];
-    for (op_idx, op) in p3d.assembly_ops_for_entry(entry_id).iter().enumerate() {
-        if (op.flags & ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3() {
+    let mut seen_keys: Vec<(usize, CanonicalSe3OpKey)> = Vec::with_capacity(capped_len);
+    for (op_idx, op) in ops.iter().take(MAX_ASSEMBLY1_OPS_PER_ENTRY).enumerate() {
+        if !is_valid_biomt_assembly1_op(op) {
             continue;
         }
         let Some(op_src_cid) = P3dChainId::new(op.source_chain_id) else {
@@ -2219,6 +2286,11 @@ fn bucket_entry_assembly1_ops_by_entity(
                 })
             });
         if let Some(target_ent) = matched_ent {
+            let dedup_key = (target_ent, CanonicalSe3OpKey::from_op(op));
+            if seen_keys.contains(&dedup_key) {
+                continue;
+            }
+            seen_keys.push(dedup_key);
             buckets[target_ent].push(AdmittedAssemblyOp {
                 op_idx,
                 source_cid: op_src_cid,
@@ -2249,7 +2321,8 @@ fn rebuild_stem_entities_in_single_assembly1_frame(
             let eid = p3d.assembly_entry_id(*cid)?;
             p3d.assembly_ops_for_entry(eid)
                 .iter()
-                .any(|op| (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0 && op.is_valid_proper_se3())
+                .take(MAX_ASSEMBLY1_OPS_PER_ENTRY)
+                .any(is_valid_biomt_assembly1_op)
                 .then_some(eid)
         })
     });
@@ -2422,7 +2495,7 @@ fn canonicalize_and_optionally_expand_stem_entities(
         || merged.len() >= 2
         || merged.first().is_some_and(|e| e.class_best.len() >= 2);
     if should_expand_ops {
-        if stem_has_assembly1_meta {
+        if stem_has_assembly1_meta || stem_has_valid_biomt_assembly1_ops(p3d, &merged) {
             rebuild_stem_entities_in_single_assembly1_frame(p3d, pdb_id, &mut merged, match_ctx);
         } else {
             for ent in &mut merged {
@@ -2553,6 +2626,69 @@ struct BipartiteAssembliesOutcome {
     paralog_competition_diagnostics: Vec<ConstructDiagnosticItemDto>,
 }
 
+struct RankedSharedAssembly {
+    dto: SharedPdbAssemblyDto,
+    min_id: u8,
+    min_cov: u8,
+    direct_asu_mapped_chains: usize,
+}
+
+fn record_resolved_mappings_and_count_direct_asu(
+    pdb_id: &str,
+    entities: &[StemPolymerEntity],
+    mappings: &[PdbSubunitMappingDto],
+    resolved_chains: &mut BTreeMap<(String, String), ResolvedAssemblyChain>,
+) -> usize {
+    let mut direct_asu_mapped_chains = 0usize;
+    for mapping in mappings {
+        let resolved_opt = entities.iter().find_map(|ent| {
+            ent.pdb_chains
+                .get(&mapping.pdb_chain)
+                .and_then(|r| r.resolved)
+        });
+        if let Some(rc) = resolved_opt {
+            resolved_chains.insert((pdb_id.to_owned(), mapping.pdb_chain.clone()), rc);
+            if rc.is_direct_asu_chain() {
+                direct_asu_mapped_chains += 1;
+            }
+        } else {
+            direct_asu_mapped_chains += 1;
+        }
+    }
+    direct_asu_mapped_chains
+}
+
+fn build_ranked_shared_assembly(
+    pdb_id: String,
+    entities: &[StemPolymerEntity],
+    mappings: Vec<PdbSubunitMappingDto>,
+    resolved_chains: &mut BTreeMap<(String, String), ResolvedAssemblyChain>,
+) -> RankedSharedAssembly {
+    let direct_asu_mapped_chains = record_resolved_mappings_and_count_direct_asu(
+        &pdb_id,
+        entities,
+        &mappings,
+        resolved_chains,
+    );
+    let min_id = mappings.iter().map(|m| m.pct_id_1d).min().unwrap_or(0);
+    let min_cov = mappings.iter().map(|m| m.cov_query).min().unwrap_or(0);
+    let max_pct_id_1d = mappings.iter().map(|m| m.pct_id_1d).max().unwrap_or(0);
+    let max_cov_query = mappings.iter().map(|m| m.cov_query).max().unwrap_or(0);
+    let max_tm_score = mappings.iter().map(|m| m.tm_score).fold(0.0_f32, f32::max);
+    RankedSharedAssembly {
+        dto: SharedPdbAssemblyDto {
+            pdb_id,
+            subunit_mappings: mappings,
+            max_pct_id_1d,
+            max_cov_query,
+            max_tm_score,
+        },
+        min_id,
+        min_cov,
+        direct_asu_mapped_chains,
+    }
+}
+
 fn collect_bipartite_shared_pdb_assemblies(
     parsed_chains: &[ParsedFastaChain],
     per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
@@ -2571,7 +2707,7 @@ fn collect_bipartite_shared_pdb_assemblies(
 
     let mut match_ctx = SiblingMatchContext::default();
     let mut atoms_cache: BTreeMap<P3dChainId, Option<Vec<BackboneResidueAtoms>>> = BTreeMap::new();
-    let mut shared = Vec::new();
+    let mut ranked_shared: Vec<RankedSharedAssembly> = Vec::new();
     let mut resolved_chains: BTreeMap<(String, String), ResolvedAssemblyChain> = BTreeMap::new();
     let mut paralog_witnesses: BTreeMap<(usize, usize), ParalogWitness> = BTreeMap::new();
     let mut coassembled_distinct_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -2622,31 +2758,18 @@ fn collect_bipartite_shared_pdb_assemblies(
             &mut paralog_witnesses,
         );
         if is_multichain {
-            for ent in &entities {
-                for (pdb_chain, rec) in &ent.pdb_chains {
-                    if let Some(rc) = rec.resolved
-                        && mappings.iter().any(|m| m.pdb_chain == *pdb_chain)
-                    {
-                        resolved_chains.insert((pdb_id.clone(), pdb_chain.clone()), rc);
-                    }
-                }
-            }
-            let max_pct_id_1d = mappings.iter().map(|m| m.pct_id_1d).max().unwrap_or(0);
-            let max_cov_query = mappings.iter().map(|m| m.cov_query).max().unwrap_or(0);
-            let max_tm_score = mappings.iter().map(|m| m.tm_score).fold(0.0_f32, f32::max);
-            shared.push(SharedPdbAssemblyDto {
+            ranked_shared.push(build_ranked_shared_assembly(
                 pdb_id,
-                subunit_mappings: mappings,
-                max_pct_id_1d,
-                max_cov_query,
-                max_tm_score,
-            });
+                &entities,
+                mappings,
+                &mut resolved_chains,
+            ));
         }
     }
 
     paralog_witnesses.retain(|pair, _| !coassembled_distinct_pairs.contains(pair));
 
-    sort_and_truncate_shared_assemblies(&mut shared);
+    let shared = sort_and_truncate_shared_assemblies(ranked_shared);
     let kept_stems: BTreeSet<&str> = shared.iter().map(|a| a.pdb_id.as_str()).collect();
     resolved_chains.retain(|(pdb_id, _), _| kept_stems.contains(pdb_id.as_str()));
 
@@ -2663,33 +2786,24 @@ fn collect_bipartite_shared_pdb_assemblies(
     }
 }
 
-fn sort_and_truncate_shared_assemblies(shared: &mut Vec<SharedPdbAssemblyDto>) {
-    let min_id = |asm: &SharedPdbAssemblyDto| {
-        asm.subunit_mappings
-            .iter()
-            .map(|m| m.pct_id_1d)
-            .min()
-            .unwrap_or(0)
-    };
-    let min_cov = |asm: &SharedPdbAssemblyDto| {
-        asm.subunit_mappings
-            .iter()
-            .map(|m| m.cov_query)
-            .min()
-            .unwrap_or(0)
-    };
-    shared.sort_by(|a, b| {
-        b.subunit_mappings
+fn sort_and_truncate_shared_assemblies(
+    mut ranked: Vec<RankedSharedAssembly>,
+) -> Vec<SharedPdbAssemblyDto> {
+    ranked.sort_by(|a, b| {
+        b.dto
+            .subunit_mappings
             .len()
-            .cmp(&a.subunit_mappings.len())
-            .then_with(|| min_id(b).cmp(&min_id(a)))
-            .then_with(|| min_cov(b).cmp(&min_cov(a)))
-            .then_with(|| b.max_pct_id_1d.cmp(&a.max_pct_id_1d))
-            .then_with(|| b.max_cov_query.cmp(&a.max_cov_query))
-            .then_with(|| b.max_tm_score.total_cmp(&a.max_tm_score))
-            .then_with(|| a.pdb_id.cmp(&b.pdb_id))
+            .cmp(&a.dto.subunit_mappings.len())
+            .then_with(|| b.min_id.cmp(&a.min_id))
+            .then_with(|| b.min_cov.cmp(&a.min_cov))
+            .then_with(|| b.direct_asu_mapped_chains.cmp(&a.direct_asu_mapped_chains))
+            .then_with(|| b.dto.max_pct_id_1d.cmp(&a.dto.max_pct_id_1d))
+            .then_with(|| b.dto.max_cov_query.cmp(&a.dto.max_cov_query))
+            .then_with(|| b.dto.max_tm_score.total_cmp(&a.dto.max_tm_score))
+            .then_with(|| a.dto.pdb_id.cmp(&b.dto.pdb_id))
     });
-    shared.truncate(8);
+    ranked.truncate(8);
+    ranked.into_iter().map(|r| r.dto).collect()
 }
 
 fn compute_class_entity_weight(
