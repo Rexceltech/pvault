@@ -12,6 +12,10 @@
 //!   models (such as AFDB), keeping `cofactor_pocket_mask` strictly separate from
 //!   `quaternary_interface_mask`.
 
+use super::frames::{
+    is_low_complexity_sequence, is_unmodeled_or_low_complexity_p3d_chain_packed,
+    is_unmodeled_or_low_complexity_p3d_template,
+};
 use crate::projection::AtomConstructProjection;
 use pvault_core::types::{
     CofactorClass, CofactorCode, P3dChainId, Residue, SeqId, StructureSource,
@@ -1195,6 +1199,9 @@ fn collect_sibling_experimental_holo_cids(
     exp_cids.dedup();
     let mut cids = Vec::new();
     for cid in exp_cids {
+        if is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid) {
+            continue;
+        }
         let cid_span = CanonicalDomainSpan::from_p3d_chain(&p3d_view, cid);
         if has_candidate_propagatable_cofactor_with_consensus(p3d, cid, cid_span, consensus_cache) {
             cids.push(cid);
@@ -1361,7 +1368,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .soa_3d()
                 .source(cid.get() as usize)
                 .is_some_and(StructureSource::is_experimental);
-            if !is_exp {
+            if !is_exp || is_unmodeled_or_low_complexity_p3d_chain_packed(ctx.p3d, cid) {
                 continue;
             }
             let cid_span = CanonicalDomainSpan::from_p3d_chain(&p3d_view, cid);
@@ -1383,7 +1390,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Some(holo_ctx) = self.load_p3d_chain_as_precomputed(cid) else {
                 continue;
             };
-            if holo_ctx.resolved_3d.bound_cofactors.is_empty() {
+            if holo_ctx.resolved_3d.bound_cofactors.is_empty()
+                || is_unmodeled_or_low_complexity_p3d_template(&holo_ctx)
+            {
                 continue;
             }
             let cons_opt = consensus_cache.consensus_for_bound_cofactors(
@@ -1414,10 +1423,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
     ) -> Option<ValidatedHoloCofactorResult> {
         for &cid in sibling_cids {
+            if is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid) {
+                continue;
+            }
             let Some(holo_ctx) = self.load_p3d_chain_as_precomputed(cid) else {
                 continue;
             };
             if holo_ctx.resolved_3d.bound_cofactors.is_empty()
+                || is_unmodeled_or_low_complexity_p3d_template(&holo_ctx)
                 || !projection_meets_holo_identity_floor(&holo_ctx, construct_residues)
             {
                 continue;
@@ -1461,11 +1474,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         afdb_disorder_3d: Option<&PrecomputedCluster3d>,
         chain_p3d_hits: &[P3dStructuralSearchHitDto],
     ) -> ValidatedHoloCofactorResult {
+        if is_low_complexity_sequence(construct_residues) {
+            return ValidatedHoloCofactorResult {
+                cofactor_pocket_mask: vec![false; construct_residues.len()],
+                ..ValidatedHoloCofactorResult::default()
+            };
+        }
         let mut consensus_cache = AccessionHoloConsensusCache::new(primary_3d, afdb_disorder_3d);
         let p3d_opt = self.structure_vault().map(std::sync::Arc::as_ref);
         let mut inhibitor_only_direct: Option<ValidatedHoloCofactorResult> = None;
         if let Some(p3d_ctx) = primary_3d
             && !p3d_ctx.resolved_3d.bound_cofactors.is_empty()
+            && !is_unmodeled_or_low_complexity_p3d_template(p3d_ctx)
         {
             let direct_cons = p3d_opt.and_then(|p3d| {
                 consensus_cache.consensus_for_bound_cofactors(

@@ -567,7 +567,7 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         fold_similarity_class: "same_fold".to_owned(),
     };
     let parsed_ab = parse_audit_chains_tolerant(
-        ">chain_A\nMDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\n>chain_B\nMHHHHHHKRDEDKRDEDKRDEDKRDEDHHHHHH\n",
+        ">chain_A\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ\n>chain_B\nMHHHHHHKRDEDKRDEDKRDEDKRDEDHHHHHH\n",
     );
     // Both distinct paralogs hit ONLY monomer chain 3ZF8_A -> must NOT masquerade as a co-complex!
     let mut csr_mono =

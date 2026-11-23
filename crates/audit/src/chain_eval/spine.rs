@@ -1,5 +1,11 @@
 //! Precomputed Per-Chain 3D Spines, Guarded Quaternary Interface Masks, and Homolog TM Refutation.
 
+use super::frames::{
+    CassetteStripKind, ResolvedChainTemplateEntry, ResolvedTemplateCatalog,
+    TemplateCatalogBuildInput, clone_dual_track, expand_bool_mask_at_offset,
+    is_low_complexity_sequence, is_unmodeled_or_low_complexity_p3d_chain_packed,
+    is_unmodeled_or_low_complexity_p3d_template, shift_usize_indices_at_offset,
+};
 use super::motifs::scan_sequence_motifs_with_projected_3di;
 use super::{ChainAuditExecutionMode, PrecomputedChainSpine};
 use crate::ExactMemberAnchor;
@@ -31,7 +37,7 @@ use pvault_core::types::{
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::service::VaultService;
-use pvault_query::service::colabfold::ChainClusterHitCsr;
+use pvault_query::service::colabfold::{ChainClusterHitCsr, ChainStructuralHitCsr};
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::structure3d::{AfdbDisorderRankKey, TemplateRankKey};
 use pvault_storage::backend::VaultStorage;
@@ -42,13 +48,51 @@ use pvault_storage::p3d::{
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-/// Cohesive inputs for Stage-5 solved-assembly quaternary interface masking (`INV-3`).
+/// Maximum experimental `.p3d` chains retained per chain inside [`ResolvedTemplateCatalog`]
+/// (`primary_exp_cid` unconditionally reserved in slot 0, `INV-W4C-TEMPLATE-CATALOG-3`).
+const MAX_CATALOG_EXP_CIDS_PER_CHAIN: usize = 16;
+
+/// Cohesive inputs for Stage-5 solved-assembly quaternary interface masking (`INV-3`,
+/// `INV-W4C-CARGO-NORM-1`, `INV-W4C-TEMPLATE-CATALOG-3`).
 pub(crate) struct AssemblyInterfaceMaskInput<'a> {
     pub(crate) parsed_chains: &'a [ParsedFastaChain],
+    pub(crate) cargo_chains: &'a [ParsedFastaChain],
+    pub(crate) cargo_offsets_in_eval: &'a [u16],
+    pub(crate) cassette_strip_kinds: &'a [CassetteStripKind],
     pub(crate) shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
     pub(crate) resolved_assembly_chains: &'a BTreeMap<(String, String), ResolvedAssemblyChain>,
     pub(crate) partition: &'a SubunitEquivalencePartition,
-    pub(crate) per_chain_hits: &'a pvault_query::service::colabfold::ChainStructuralHitCsr,
+    pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
+    pub(crate) template_catalog: Option<&'a ResolvedTemplateCatalog>,
+}
+
+/// Cargo-frame and eval-frame curated signal-peptide / TM overrides resolved for one chain
+/// (`INV-W4C-CARGO-NORM-1`, `INV-D1-EXACT-ANCHOR-4`).
+#[derive(Copy, Clone, Debug)]
+struct ChainCuratedSpResolution {
+    cargo_sp_override: SignalPeptideOverride,
+    eval_sp_override: SignalPeptideOverride,
+    eval_curated_stored_tm: Option<u8>,
+}
+
+/// Cohesive parameter bundle for [`AuditSvc::build_fresh_catalog_entry`].
+struct FreshCatalogEntrySpec<'a> {
+    cargo_chain: &'a ParsedFastaChain,
+    sp_res: ChainCuratedSpResolution,
+    target_cid: Option<ClusterId>,
+    exact_anchor: Option<ExactMemberAnchor>,
+    structural_hits: &'a [P3dStructuralSearchHitDto],
+    is_monomer: bool,
+    multimer_has_shared_exact: bool,
+}
+
+/// Deterministic quality rank key for experimental `.p3d` chains inside [`ResolvedTemplateCatalog`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CatalogExpChainRank {
+    inv_in_assembly1: core::cmp::Reverse<bool>,
+    inv_span_len: core::cmp::Reverse<u16>,
+    resolution_nulls_last: u16,
+    chain_id: u32,
 }
 
 /// Borrowed coordinates, construct projection, and mutable interface + inter-chain disulfide masks
@@ -304,44 +348,65 @@ fn project_ordered_assembly_pair(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    fn resolve_chain_curated_sp_context(
+    /// Separately resolves the strictly cargo-invariant `cargo_sp_override` (used by Phase A 3D
+    /// template ranking on `cargo_chain`, independent of `cassette_strip_kind`) and the per-chain
+    /// eval-frame `(eval_sp_override, eval_curated_stored_tm)` honoring `cassette_strip_kind` and
+    /// `INV-D1-EXACT-ANCHOR-4` (`INV-W4C-CARGO-NORM-1`).
+    fn resolve_cargo_and_eval_curated_sp_context(
         self,
-        chain_residues: &[Residue],
+        cargo_residues: &[Residue],
         top_hit: Option<&TransitiveClusterHit>,
         exact_member_anchor: Option<ExactMemberAnchor>,
-    ) -> (SignalPeptideOverride, Option<u8>) {
+        cassette_strip_kind: CassetteStripKind,
+    ) -> ChainCuratedSpResolution {
         if !self.reader().has_curated_signal_peptide() {
-            return (SignalPeptideOverride::Predicted, None);
+            return ChainCuratedSpResolution {
+                cargo_sp_override: SignalPeptideOverride::Predicted,
+                eval_sp_override: SignalPeptideOverride::Predicted,
+                eval_curated_stored_tm: None,
+            };
         }
         let anchor = exact_member_anchor.or_else(|| {
             top_hit
                 .filter(|h| {
                     h.pct_id_aligned == 100
                         && h.cov_query == 100
-                        && usize::from(h.centroid_len) == chain_residues.len()
+                        && usize::from(h.centroid_len) == cargo_residues.len()
                 })
                 .map(|h| h.centroid_seq_id)
                 .filter(|&sid| {
                     self.reader()
                         .decode_sequence(sid)
-                        .is_ok_and(|seq| seq == chain_residues)
+                        .is_ok_and(|seq| seq == cargo_residues)
                 })
                 .map(|seq_id| ExactMemberAnchor {
                     seq_id,
-                    match_frame: ExactMemberMatchFrame::FullLengthVerbatim,
+                    match_frame: cassette_strip_kind
+                        .compose_exact_match_frame(ExactMemberMatchFrame::FullLengthVerbatim),
                 })
         });
         let Some(anchor) = anchor else {
-            return (SignalPeptideOverride::Predicted, None);
+            return ChainCuratedSpResolution {
+                cargo_sp_override: SignalPeptideOverride::Predicted,
+                eval_sp_override: SignalPeptideOverride::Predicted,
+                eval_curated_stored_tm: None,
+            };
         };
         let view = self.reader().index_view();
         let Some(soa) = view.soa_biophys() else {
-            return (SignalPeptideOverride::Predicted, None);
+            return ChainCuratedSpResolution {
+                cargo_sp_override: SignalPeptideOverride::Predicted,
+                eval_sp_override: SignalPeptideOverride::Predicted,
+                eval_curated_stored_tm: None,
+            };
         };
         let raw = soa.raw_seq_biophys(anchor.seq_id.get() as usize);
         let sp_flag = unpack_topology_sp(raw.topology_q);
         let stored_tm = unpack_topology_tm(raw.topology_q);
-        match anchor.match_frame {
+        // Cargo-frame SP override is strictly cargo-invariant because `cargo_chain` begins at
+        // native cargo residue 1 regardless of any stripped N-terminal cassette.
+        let cargo_sp_override = SignalPeptideOverride::curated_flag(sp_flag);
+        let (eval_sp_override, eval_curated_stored_tm) = match anchor.match_frame {
             ExactMemberMatchFrame::FullLengthVerbatim
             | ExactMemberMatchFrame::CTermCassetteStripped => (
                 SignalPeptideOverride::curated_flag(sp_flag),
@@ -357,6 +422,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     (SignalPeptideOverride::curated_flag(false), None)
                 }
             }
+        };
+        ChainCuratedSpResolution {
+            cargo_sp_override,
+            eval_sp_override,
+            eval_curated_stored_tm,
         }
     }
 }
@@ -526,48 +596,6 @@ fn evaluate_precomputed_rank_key(
     TemplateRankKey::from_precomputed_3d(p3d_ctx, cov.pct_id_1d, cov.effective_cov_pct(is_exp))
 }
 
-/// Rejects poly-`UNK` / heavily masked `.p3d` templates whose active residue sequence has `> 20%`
-/// `Residue::X` (`x_count * 5 > active_len`, or empty, e.g., cryo-EM poly-`UNK` `7VD5_1`,
-/// `INV-W1A-X-GUARD-3LAYER-2`).
-#[inline]
-pub(crate) fn is_poly_unknown_p3d_template(p3d_ctx: &PrecomputedCluster3d) -> bool {
-    let active = p3d_ctx.active_3d_residues();
-    let n = active.len().min(p3d_ctx.atoms0.len());
-    if n == 0 {
-        return true;
-    }
-    let x_count = active[..n].iter().filter(|&&r| r == Residue::X).count();
-    x_count.saturating_mul(5) > n
-}
-
-/// Zero-allocation pre-NeRF `.p3d` packed-sequence check returning `true` when `cid` has `> 20%`
-/// `Residue::X` (`INV-W1A-X-GUARD-3LAYER-2`). Returns `false` if packed residues are unavailable
-/// (deferring to [`is_poly_unknown_p3d_template`] post-load).
-#[inline]
-fn is_poly_unknown_p3d_chain_packed(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    cid: P3dChainId,
-) -> bool {
-    if !p3d.has_packed_residues() {
-        return false;
-    }
-    let Ok((packed, len)) = p3d.chain_residues_packed(cid) else {
-        return false;
-    };
-    let n = usize::from(len);
-    if n == 0 {
-        return true;
-    }
-    let mut x_count = 0usize;
-    let _ = pvault_core::simd::visit_packed_residues_5bit(packed, len, |_idx, res| {
-        if res == Residue::X {
-            x_count += 1;
-        }
-        core::ops::ControlFlow::<()>::Continue(())
-    });
-    x_count.saturating_mul(5) > n
-}
-
 fn filter_non_poly_unknown_holo_hits<'a>(
     p3d: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     structural_hits: &'a [P3dStructuralSearchHitDto],
@@ -579,7 +607,7 @@ fn filter_non_poly_unknown_holo_hits<'a>(
     for hit in structural_hits {
         if hit.pct_id_1d >= super::holo_propagate::HOLO_PROPAGATION_MIN_PCT_ID
             && let Some(cid) = P3dChainId::new(hit.chain_id)
-            && is_poly_unknown_p3d_chain_packed(p3d, cid)
+            && is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid)
         {
             any_rejected = true;
             break;
@@ -593,7 +621,7 @@ fn filter_non_poly_unknown_holo_hits<'a>(
         .filter(|hit| {
             hit.pct_id_1d < super::holo_propagate::HOLO_PROPAGATION_MIN_PCT_ID
                 || P3dChainId::new(hit.chain_id)
-                    .is_none_or(|cid| !is_poly_unknown_p3d_chain_packed(p3d, cid))
+                    .is_none_or(|cid| !is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid))
         })
         .cloned()
         .collect();
@@ -608,7 +636,7 @@ fn evaluate_verified_precomputed_rank_key(
     construct_residues: &[Residue],
     sp_cleavage_pos: usize,
 ) -> Option<TemplateRankKey> {
-    if is_poly_unknown_p3d_template(p3d_ctx) {
+    if is_unmodeled_or_low_complexity_p3d_template(p3d_ctx) {
         return None;
     }
     let proj = AtomConstructProjection::build(p3d_ctx, construct_residues);
@@ -635,7 +663,7 @@ fn validate_afdb_disorder_candidate(
     loaded: PrecomputedCluster3d,
     construct_residues: &[Residue],
 ) -> Option<AfdbDisorderTrack> {
-    if is_poly_unknown_p3d_template(&loaded) {
+    if is_unmodeled_or_low_complexity_p3d_template(&loaded) {
         return None;
     }
     if loaded
@@ -714,6 +742,19 @@ fn for_each_accession_join_chain(
     }
 }
 
+struct FreshChainSpineBuildSpec<'a> {
+    eval_chain: &'a ParsedFastaChain,
+    cargo_chain: &'a ParsedFastaChain,
+    cargo_offset_in_eval: u16,
+    cassette_strip_kind: CassetteStripKind,
+    execution_mode: ChainAuditExecutionMode,
+    target_cid: Option<ClusterId>,
+    top_cluster_hit: Option<&'a TransitiveClusterHit>,
+    exact_member_anchor: Option<ExactMemberAnchor>,
+    structural_hits: &'a [P3dStructuralSearchHitDto],
+    catalog_entry: Option<&'a ResolvedChainTemplateEntry>,
+}
+
 /// Unpinned experimental template promotion candidates partitioned into certified
 /// (`.p3djoin` / Stage-5 homology-verified) vs. unverified `ByAccession` fallback lists.
 struct PartitionedExpCandidates {
@@ -767,7 +808,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
             if self
                 .structure_vault()
-                .is_some_and(|p3d| is_poly_unknown_p3d_chain_packed(p3d, p3d_cid))
+                .is_some_and(|p3d| is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, p3d_cid))
             {
                 continue;
             }
@@ -918,7 +959,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             if self
                 .structure_vault()
-                .is_some_and(|p3d| is_poly_unknown_p3d_chain_packed(p3d, cid))
+                .is_some_and(|p3d| is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid))
             {
                 continue;
             }
@@ -1012,7 +1053,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             AfdbDisorderRankKey::from_p3d_chain_in_view(cid, &p3d_view, construct_len_u16)
         });
         for cid in cids.into_iter().take(MAX_AFDB_DISORDER_CANDIDATE_LOADS) {
-            if is_poly_unknown_p3d_chain_packed(p3d, cid) {
+            if is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid) {
                 continue;
             }
             let Some(loaded) = self.load_p3d_chain_as_precomputed(cid) else {
@@ -1054,6 +1095,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spec: &DualTrackTemplateResolveSpec<'_>,
     ) -> ResolvedDualTrackTemplates {
         let residues = spec.construct_slice.residues();
+        if is_low_complexity_sequence(residues) {
+            return ResolvedDualTrackTemplates {
+                primary_3d: None,
+                afdb_disorder_track: None,
+            };
+        }
         let sp_cleavage_pos =
             resolve_cassette_aware_sp_cleavage_pos(spec.construct_slice, spec.sp_override);
         let (pin, header_tok) = HeaderTemplatePin::classify(spec.header);
@@ -1061,7 +1108,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if pin != HeaderTemplatePin::Unpinned
             && let Some(tok) = header_tok
             && let Some(pinned) = self.load_canonical_p3d_chain_as_precomputed(tok)
-            && !is_poly_unknown_p3d_template(&pinned)
+            && !is_unmodeled_or_low_complexity_p3d_template(&pinned)
             && VaultService::<S>::precomputed_3d_matches_construct_homology(&pinned, residues)
         {
             return self.finish_dual_track_resolution(spec, pinned, None);
@@ -1069,7 +1116,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         let (mut best_primary, mut best_key, stage5_evaluated) = if let Some(initial) = self
             .resolve_chain_precomputed_3d(spec.header, residues, spec.target_cid)
-            .filter(|loaded| !is_poly_unknown_p3d_template(loaded))
+            .filter(|loaded| !is_unmodeled_or_low_complexity_p3d_template(loaded))
         {
             let key = evaluate_precomputed_rank_key(&initial, residues, sp_cleavage_pos);
             (Some(initial), Some(key), false)
@@ -1127,65 +1174,410 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self.finish_dual_track_resolution(spec, primary, cached_predicted)
     }
 
-    fn build_fresh_chain_spine(
+    fn collect_catalog_experimental_cids(
         self,
-        chain: &ParsedFastaChain,
-        execution_mode: ChainAuditExecutionMode,
+        cargo_residues: &[Residue],
         target_cid: Option<ClusterId>,
-        top_cluster_hit: Option<&TransitiveClusterHit>,
         exact_member_anchor: Option<ExactMemberAnchor>,
-        structural_hits: &[P3dStructuralSearchHitDto],
-    ) -> PrecomputedChainSpine {
-        if execution_mode.is_short_circuit() {
-            return PrecomputedChainSpine::empty_short_circuit(chain.residues.len());
-        }
-        let chain_slice = chain.as_polypeptide_slice();
-        let (sp_override, curated_stored_tm) =
-            if execution_mode == ChainAuditExecutionMode::FullProtein {
-                self.resolve_chain_curated_sp_context(
-                    &chain.residues,
-                    top_cluster_hit,
-                    exact_member_anchor,
-                )
-            } else {
-                (SignalPeptideOverride::Predicted, None)
-            };
-        let ResolvedDualTrackTemplates {
-            primary_3d: pre_resolved_3d,
-            afdb_disorder_track,
-        } = if execution_mode == ChainAuditExecutionMode::FullProtein {
-            self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
-                header: &chain.header,
-                construct_slice: chain_slice,
-                sp_override,
-                target_cid,
-                exact_member_anchor,
-                structural_hits,
-            })
-        } else {
-            ResolvedDualTrackTemplates {
-                primary_3d: None,
-                afdb_disorder_track: None,
-            }
+        primary_exp_cid: Option<P3dChainId>,
+    ) -> Vec<P3dChainId> {
+        let Some(p3d) = self.structure_vault() else {
+            return primary_exp_cid.into_iter().collect();
         };
-        let holo = if execution_mode == ChainAuditExecutionMode::FullProtein {
-            let safe_holo_hits = filter_non_poly_unknown_holo_hits(
-                self.structure_vault().map(std::sync::Arc::as_ref),
-                structural_hits,
+        if is_low_complexity_sequence(cargo_residues) {
+            return Vec::new();
+        }
+        let view = p3d.index_view();
+        let soa = view.soa_3d();
+        let chains = view.chains();
+        let mut ranked: Vec<(CatalogExpChainRank, P3dChainId)> = Vec::new();
+        let mut push_if_exp = |cid: P3dChainId| {
+            if Some(cid) == primary_exp_cid {
+                return;
+            }
+            let c_idx = cid.get() as usize;
+            if !soa
+                .source(c_idx)
+                .is_some_and(StructureSource::is_experimental)
+            {
+                return;
+            }
+            let in_asm1 = soa
+                .chain_assembly_meta(c_idx)
+                .is_some_and(RawChainAssemblyMeta::in_assembly1);
+            let span_len = chains.get(c_idx).map_or(0, |c| c.span_len);
+            let res_nulls_last = soa.resolution(c_idx).map_or(
+                u16::MAX,
+                pvault_core::types::ExperimentalResolution::hundredths,
             );
-            self.resolve_validated_chain_holo_cofactors(
-                &chain.residues,
-                pre_resolved_3d.as_deref(),
-                afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref()),
-                safe_holo_hits.as_ref(),
+            ranked.push((
+                CatalogExpChainRank {
+                    inv_in_assembly1: core::cmp::Reverse(in_asm1),
+                    inv_span_len: core::cmp::Reverse(span_len),
+                    resolution_nulls_last: res_nulls_last,
+                    chain_id: cid.get(),
+                },
+                cid,
+            ));
+        };
+
+        for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+            cargo_residues,
+        ))) {
+            push_if_exp(cid);
+        }
+        if let Some(join_idx) = self.p3d_join_bitmaps() {
+            let mut entries = Vec::new();
+            let sids = [
+                exact_member_anchor.map(|a| a.seq_id),
+                target_cid.and_then(|cid| self.first_3d_seq_in_cluster(cid)),
+            ];
+            for sid in sids.into_iter().flatten() {
+                entries.clear();
+                join_idx.collect_entries_for_seq(sid, &mut entries);
+                for e in &entries {
+                    push_if_exp(e.chain_id);
+                }
+            }
+        }
+        ranked.sort_unstable_by_key(|&(rank, cid)| (cid.get(), rank));
+        ranked.dedup_by_key(|(_, cid)| *cid);
+        ranked.sort_unstable_by_key(|&(rank, _)| rank);
+
+        let mut out = Vec::with_capacity(MAX_CATALOG_EXP_CIDS_PER_CHAIN);
+        if let Some(prim) = primary_exp_cid
+            && !is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, prim)
+        {
+            out.push(prim);
+        }
+        for (_, cid) in ranked {
+            if out.len() >= MAX_CATALOG_EXP_CIDS_PER_CHAIN {
+                break;
+            }
+            if !is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid) {
+                out.push(cid);
+            }
+        }
+        out
+    }
+
+    fn resolve_catalog_reuse_decision(
+        self,
+        reuse_cache: &mut crate::CrossHeaderReuseCache,
+        cargo_chains: &[ParsedFastaChain],
+        entries: &[Option<ResolvedChainTemplateEntry>],
+        keys: &[(Option<ClusterId>, SignalPeptideOverride)],
+        rep_idx: usize,
+        idx: usize,
+    ) -> (Option<usize>, bool) {
+        if rep_idx >= idx {
+            return (None, false);
+        }
+        let key = keys[idx];
+        let rep_same_key = keys[rep_idx] == key;
+        let both_unpinned = HeaderTemplatePin::classify(&cargo_chains[idx].header).0
+            == HeaderTemplatePin::Unpinned
+            && HeaderTemplatePin::classify(&cargo_chains[rep_idx].header).0
+                == HeaderTemplatePin::Unpinned;
+        let exact_seq_hash_resolved = rep_same_key
+            && both_unpinned
+            && entries
+                .get(rep_idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| e.dual_track.primary_3d.is_some())
+            && self.structure_vault().is_some_and(|p3d| {
+                p3d.contains_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                    &cargo_chains[idx].residues,
+                )))
+            });
+        if (rep_same_key && cargo_chains[idx].header == cargo_chains[rep_idx].header)
+            || exact_seq_hash_resolved
+        {
+            return (Some(rep_idx), false);
+        }
+        match reuse_cache.check_unpinned_reuse(self, cargo_chains, rep_idx, idx) {
+            crate::CrossHeaderReuseState::ReuseUnpinned(donor) if keys[donor] == key => {
+                (Some(donor), false)
+            }
+            crate::CrossHeaderReuseState::FreshUnpinned => (None, true),
+            crate::CrossHeaderReuseState::ReuseUnpinned(_)
+            | crate::CrossHeaderReuseState::Pinned => (None, false),
+        }
+    }
+
+    fn build_fresh_catalog_entry(
+        self,
+        spec: &FreshCatalogEntrySpec<'_>,
+    ) -> ResolvedChainTemplateEntry {
+        let dual_track =
+            self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
+                header: &spec.cargo_chain.header,
+                construct_slice: spec.cargo_chain.as_polypeptide_slice(),
+                sp_override: spec.sp_res.cargo_sp_override,
+                target_cid: spec.target_cid,
+                exact_member_anchor: spec.exact_anchor,
+                structural_hits: spec.structural_hits,
+            });
+        let primary_exp_cid = dual_track
+            .primary_3d
+            .as_deref()
+            .filter(|p| {
+                p.resolved_3d
+                    .structure_source
+                    .is_some_and(StructureSource::is_experimental)
+            })
+            .map(precomputed_chain_id);
+        let experimental_cids = if let Some(prim) = primary_exp_cid
+            && (spec.is_monomer
+                || (spec.multimer_has_shared_exact
+                    && spec
+                        .structural_hits
+                        .iter()
+                        .any(|h| h.chain_id == prim.get())))
+        {
+            vec![prim]
+        } else if spec.is_monomer
+            && self.structure_vault().is_some_and(|p3d| {
+                let packed_table = p3d.packed_residue_table();
+                spec.structural_hits.iter().any(|h| {
+                    crate::multimer_novelty::is_solved_experimental_hit(
+                        p3d,
+                        packed_table.as_ref(),
+                        h,
+                    )
+                })
+            })
+        {
+            Vec::new()
+        } else if !spec.is_monomer && spec.multimer_has_shared_exact {
+            primary_exp_cid.into_iter().collect()
+        } else {
+            self.collect_catalog_experimental_cids(
+                &spec.cargo_chain.residues,
+                spec.target_cid,
+                spec.exact_anchor,
+                primary_exp_cid,
+            )
+        };
+        ResolvedChainTemplateEntry {
+            dual_track,
+            primary_exp_cid,
+            experimental_cids,
+            eval_sp_override: spec.sp_res.eval_sp_override,
+            eval_curated_stored_tm: spec.sp_res.eval_curated_stored_tm,
+        }
+    }
+
+    /// Resolves per-chain primary/disorder 3D templates and bounded experimental `.p3d` candidate
+    /// lists once per unique `cargo_chain` (Phase A, `INV-W4C-TEMPLATE-CATALOG-3`,
+    /// `INV-W4C-CARGO-NORM-1`), separating cargo-invariant `cargo_sp_override` from per-chain
+    /// eval-frame `(eval_sp_override, eval_curated_stored_tm)`.
+    pub(crate) fn resolve_chain_template_catalog(
+        self,
+        input: &TemplateCatalogBuildInput<'_>,
+    ) -> ResolvedTemplateCatalog {
+        let n = input.cargo_chains.len();
+        let mut entries: Vec<Option<ResolvedChainTemplateEntry>> = Vec::with_capacity(n);
+        let Some(p3d) = self.structure_vault() else {
+            entries.resize_with(n, || None);
+            return ResolvedTemplateCatalog { entries };
+        };
+        if n == 0 {
+            return ResolvedTemplateCatalog { entries };
+        }
+        let multimer_has_shared_exact = n > 1
+            && crate::multimer_novelty::multimer_hits_already_have_exact_shared_stem(
+                p3d,
+                input.cargo_chains,
+                input.chain_modes,
+                input.per_chain_hits,
+            );
+        let cargo_partition = SubunitEquivalencePartition::from_parsed_chains(input.cargo_chains);
+        let mut chain_keys: Vec<(Option<ClusterId>, SignalPeptideOverride)> = Vec::with_capacity(n);
+        let mut reuse_cache = crate::CrossHeaderReuseCache::new(n);
+
+        for (idx, cargo_chain) in input.cargo_chains.iter().enumerate() {
+            let mode = input
+                .chain_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(ChainAuditExecutionMode::FullProtein);
+            if mode != ChainAuditExecutionMode::FullProtein {
+                chain_keys.push((None, SignalPeptideOverride::Predicted));
+                entries.push(None);
+                continue;
+            }
+            let forced_cid = (idx == 0).then_some(input.explicit_cid).flatten();
+            let target_cid = forced_cid.or_else(|| {
+                input
+                    .primary_clusters
+                    .hits_for_chain(idx)
+                    .first()
+                    .map(|h| h.cluster_id)
+            });
+            let strip_kind = input
+                .cassette_strip_kinds
+                .get(idx)
+                .copied()
+                .unwrap_or(CassetteStripKind::None);
+            let exact_anchor = input.exact_member_anchors.get(idx).copied().flatten();
+            let sp_res = self.resolve_cargo_and_eval_curated_sp_context(
+                &cargo_chain.residues,
+                input.primary_clusters.hits_for_chain(idx).first(),
+                exact_anchor,
+                strip_kind,
+            );
+            chain_keys.push((target_cid, sp_res.cargo_sp_override));
+
+            let rep_idx = cargo_partition.chain_to_rep_idx[idx];
+            let (reuse_donor, record_unpinned) = self.resolve_catalog_reuse_decision(
+                &mut reuse_cache,
+                input.cargo_chains,
+                &entries,
+                &chain_keys,
+                rep_idx,
+                idx,
+            );
+            if let Some(donor) = reuse_donor
+                && let Some(donor_entry) = entries[donor].as_ref()
+            {
+                entries.push(Some(ResolvedChainTemplateEntry {
+                    dual_track: clone_dual_track(&donor_entry.dual_track),
+                    primary_exp_cid: donor_entry.primary_exp_cid,
+                    experimental_cids: donor_entry.experimental_cids.clone(),
+                    eval_sp_override: sp_res.eval_sp_override,
+                    eval_curated_stored_tm: sp_res.eval_curated_stored_tm,
+                }));
+                continue;
+            }
+            entries.push(Some(self.build_fresh_catalog_entry(
+                &FreshCatalogEntrySpec {
+                    cargo_chain,
+                    sp_res,
+                    target_cid,
+                    exact_anchor,
+                    structural_hits: input.per_chain_hits.hits_for_chain(idx),
+                    is_monomer: n == 1,
+                    multimer_has_shared_exact,
+                },
+            )));
+            if record_unpinned {
+                reuse_cache.record_unpinned_donor(rep_idx, idx);
+            }
+        }
+        ResolvedTemplateCatalog { entries }
+    }
+
+    fn resolve_spine_templates_and_sp(
+        self,
+        spec: &FreshChainSpineBuildSpec<'_>,
+    ) -> (
+        SignalPeptideOverride,
+        Option<u8>,
+        Option<std::sync::Arc<PrecomputedCluster3d>>,
+        Option<AfdbDisorderTrack>,
+    ) {
+        if spec.execution_mode != ChainAuditExecutionMode::FullProtein {
+            return (SignalPeptideOverride::Predicted, None, None, None);
+        }
+        if let Some(entry) = spec.catalog_entry {
+            return (
+                entry.eval_sp_override,
+                entry.eval_curated_stored_tm,
+                entry.dual_track.primary_3d.clone(),
+                entry.dual_track.afdb_disorder_track.clone(),
+            );
+        }
+        let sp_res = self.resolve_cargo_and_eval_curated_sp_context(
+            &spec.cargo_chain.residues,
+            spec.top_cluster_hit,
+            spec.exact_member_anchor,
+            spec.cassette_strip_kind,
+        );
+        let dual = self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
+            header: &spec.cargo_chain.header,
+            construct_slice: spec.cargo_chain.as_polypeptide_slice(),
+            sp_override: sp_res.cargo_sp_override,
+            target_cid: spec.target_cid,
+            exact_member_anchor: spec.exact_member_anchor,
+            structural_hits: spec.structural_hits,
+        });
+        (
+            sp_res.eval_sp_override,
+            sp_res.eval_curated_stored_tm,
+            dual.primary_3d,
+            dual.afdb_disorder_track,
+        )
+    }
+
+    fn resolve_spine_holo_in_eval_frame(
+        self,
+        spec: &FreshChainSpineBuildSpec<'_>,
+        pre_resolved_3d: Option<&PrecomputedCluster3d>,
+        afdb_p3d: Option<&PrecomputedCluster3d>,
+        cargo_offset0: usize,
+        eval_len: usize,
+        needs_rebase: bool,
+    ) -> (Vec<bool>, Vec<pvault_core::types::CofactorCode>, Vec<usize>) {
+        if spec.execution_mode != ChainAuditExecutionMode::FullProtein {
+            return (vec![false; eval_len], Vec::new(), Vec::new());
+        }
+        let safe_holo_hits = filter_non_poly_unknown_holo_hits(
+            self.structure_vault().map(std::sync::Arc::as_ref),
+            spec.structural_hits,
+        );
+        let holo = self.resolve_validated_chain_holo_cofactors(
+            &spec.cargo_chain.residues,
+            pre_resolved_3d,
+            afdb_p3d,
+            safe_holo_hits.as_ref(),
+        );
+        let pocket = if needs_rebase {
+            expand_bool_mask_at_offset(&holo.cofactor_pocket_mask, cargo_offset0, eval_len)
+        } else {
+            holo.cofactor_pocket_mask
+        };
+        let metal_cys = if needs_rebase {
+            shift_usize_indices_at_offset(
+                &holo.propagated_metal_cys_construct_indices,
+                cargo_offset0,
+                eval_len,
             )
         } else {
-            super::holo_propagate::ValidatedHoloCofactorResult {
-                cofactor_pocket_mask: vec![false; chain.residues.len()],
-                verified_cofactors: Vec::new(),
-                propagated_metal_cys_construct_indices: Vec::new(),
-            }
+            holo.propagated_metal_cys_construct_indices
         };
+        (pocket, holo.verified_cofactors, metal_cys)
+    }
+
+    fn build_fresh_chain_spine(self, spec: &FreshChainSpineBuildSpec<'_>) -> PrecomputedChainSpine {
+        let chain = spec.eval_chain;
+        let eval_len = chain.residues.len();
+        if spec.execution_mode.is_short_circuit() {
+            return PrecomputedChainSpine::empty_short_circuit(eval_len);
+        }
+        let cargo_offset0 = usize::from(spec.cargo_offset_in_eval);
+        let (eval_sp_override, eval_curated_stored_tm, pre_resolved_3d, raw_afdb_track) =
+            self.resolve_spine_templates_and_sp(spec);
+        let needs_rebase = cargo_offset0 > 0 || spec.cargo_chain.residues.len() != eval_len;
+        let afdb_disorder_track = raw_afdb_track.map(|mut track| {
+            if needs_rebase {
+                track.projection = track
+                    .projection
+                    .rebase_into_eval_frame(cargo_offset0, eval_len);
+            }
+            track
+        });
+        let (cofactor_pocket_mask, verified_3d_cofactors, eval_metal_cys_indices) = self
+            .resolve_spine_holo_in_eval_frame(
+                spec,
+                pre_resolved_3d.as_deref(),
+                afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref()),
+                cargo_offset0,
+                eval_len,
+                needs_rebase,
+            );
+
+        let chain_slice = chain.as_polypeptide_slice();
         // INV-D2-DISULFIDE-METAL-PRECEDENCE-1: pass validated propagated holo metal-Cys indices
         // into `PrecomputedChainSpineCore::build_with_spec` BEFORE Step 2
         // `sg_disulfide_cys_mask`, `anchors`, and `soluble_core_crop` execute.
@@ -1193,9 +1585,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             construct_slice: chain_slice,
             pre_resolved_3d: pre_resolved_3d.as_deref(),
             afdb_disorder_track,
-            sp_override,
-            curated_stored_tm_helices: curated_stored_tm,
-            propagated_metal_cys_construct_indices: &holo.propagated_metal_cys_construct_indices,
+            sp_override: eval_sp_override,
+            curated_stored_tm_helices: eval_curated_stored_tm,
+            propagated_metal_cys_construct_indices: &eval_metal_cys_indices,
         });
         let matched_motifs = scan_sequence_motifs_with_projected_3di(
             chain_slice,
@@ -1206,11 +1598,89 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             matched_motifs,
             pre_resolved_3d,
             core,
-            quaternary_interface_mask: vec![false; chain.residues.len()],
+            quaternary_interface_mask: vec![false; eval_len],
             interchain_3d_mask: Vec::new(),
-            interchain_disulfide_mask: vec![false; chain.residues.len()],
-            cofactor_pocket_mask: holo.cofactor_pocket_mask,
-            verified_3d_cofactors: holo.verified_cofactors,
+            interchain_disulfide_mask: vec![false; eval_len],
+            cofactor_pocket_mask,
+            verified_3d_cofactors,
+        }
+    }
+
+    fn clone_reusable_chain_spine(
+        rep: &PrecomputedChainSpine,
+        eval_len: usize,
+    ) -> PrecomputedChainSpine {
+        PrecomputedChainSpine {
+            matched_motifs: rep.matched_motifs.clone(),
+            pre_resolved_3d: rep.pre_resolved_3d.clone(),
+            core: rep.core.clone(),
+            quaternary_interface_mask: vec![false; eval_len],
+            interchain_3d_mask: Vec::new(),
+            interchain_disulfide_mask: vec![false; eval_len],
+            cofactor_pocket_mask: rep.cofactor_pocket_mask.clone(),
+            verified_3d_cofactors: rep.verified_3d_cofactors.clone(),
+        }
+    }
+
+    fn can_reuse_donor_spine(
+        asm_input: &AssemblyInterfaceMaskInput<'_>,
+        chain_modes: &[ChainAuditExecutionMode],
+        donor: usize,
+        mode: ChainAuditExecutionMode,
+        strip_kind: CassetteStripKind,
+        cargo_offset: u16,
+    ) -> bool {
+        chain_modes
+            .get(donor)
+            .copied()
+            .unwrap_or(ChainAuditExecutionMode::FullProtein)
+            == mode
+            && asm_input
+                .cassette_strip_kinds
+                .get(donor)
+                .copied()
+                .unwrap_or(CassetteStripKind::None)
+                == strip_kind
+            && asm_input
+                .cargo_offsets_in_eval
+                .get(donor)
+                .copied()
+                .unwrap_or(0)
+                == cargo_offset
+    }
+
+    fn finalize_spine_quaternary_and_coiled_coil_masks(
+        self,
+        asm_input: &AssemblyInterfaceMaskInput<'_>,
+        chain_modes: &[ChainAuditExecutionMode],
+        spines: &mut [PrecomputedChainSpine],
+    ) {
+        let parsed_chains = asm_input.parsed_chains;
+        mark_pairwise_interchain_3d_interfaces(
+            parsed_chains,
+            spines,
+            self.structure_vault().map(std::sync::Arc::as_ref),
+        );
+        let mapped_chains = self.mark_solved_assembly_interchain_3d_interfaces(asm_input, spines);
+        propagate_homotypic_partial_template_masks(asm_input.partition, &mapped_chains, spines);
+
+        for (idx, (sp, chain)) in spines.iter_mut().zip(parsed_chains).enumerate() {
+            if !chain_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(ChainAuditExecutionMode::FullProtein)
+                .is_valid_protein()
+            {
+                continue;
+            }
+            sp.interchain_3d_mask
+                .clone_from(&sp.quaternary_interface_mask);
+            sp.core
+                .soluble_core_crop
+                .mark_canonical_coiled_coil_heptad_mask(
+                    &chain.residues,
+                    &mut sp.quaternary_interface_mask,
+                );
         }
     }
 
@@ -1248,6 +1718,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             });
             target_cids.push(target_cid);
 
+            let strip_kind = asm_input
+                .cassette_strip_kinds
+                .get(idx)
+                .copied()
+                .unwrap_or(CassetteStripKind::None);
+            let cargo_offset = asm_input
+                .cargo_offsets_in_eval
+                .get(idx)
+                .copied()
+                .unwrap_or(0);
+
             let record_unpinned_for_rep = match self.resolve_spine_reuse_decision(
                 &mut reuse_cache,
                 asm_input,
@@ -1256,23 +1737,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 idx,
             ) {
                 SpineReuseDecision::Reuse(donor)
-                    if chain_modes
-                        .get(donor)
-                        .copied()
-                        .unwrap_or(ChainAuditExecutionMode::FullProtein)
-                        == mode =>
+                    if Self::can_reuse_donor_spine(
+                        asm_input,
+                        chain_modes,
+                        donor,
+                        mode,
+                        strip_kind,
+                        cargo_offset,
+                    ) =>
                 {
-                    let rep = &spines[donor];
-                    spines.push(PrecomputedChainSpine {
-                        matched_motifs: rep.matched_motifs.clone(),
-                        pre_resolved_3d: rep.pre_resolved_3d.clone(),
-                        core: rep.core.clone(),
-                        quaternary_interface_mask: vec![false; chain.residues.len()],
-                        interchain_3d_mask: Vec::new(),
-                        interchain_disulfide_mask: vec![false; chain.residues.len()],
-                        cofactor_pocket_mask: rep.cofactor_pocket_mask.clone(),
-                        verified_3d_cofactors: rep.verified_3d_cofactors.clone(),
-                    });
+                    spines.push(Self::clone_reusable_chain_spine(
+                        &spines[donor],
+                        chain.residues.len(),
+                    ));
                     continue;
                 }
                 SpineReuseDecision::Reuse(_) => None,
@@ -1281,51 +1758,30 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 } => record_unpinned_for_rep,
             };
 
-            let spine = self.build_fresh_chain_spine(
-                chain,
-                mode,
+            let cargo_chain = asm_input.cargo_chains.get(idx).unwrap_or(chain);
+            let catalog_entry = asm_input
+                .template_catalog
+                .and_then(|cat| cat.entries.get(idx))
+                .and_then(Option::as_ref);
+            let spine = self.build_fresh_chain_spine(&FreshChainSpineBuildSpec {
+                eval_chain: chain,
+                cargo_chain,
+                cargo_offset_in_eval: cargo_offset,
+                cassette_strip_kind: strip_kind,
+                execution_mode: mode,
                 target_cid,
-                primary_clusters.hits_for_chain(idx).first(),
-                exact_member_anchors.get(idx).copied().flatten(),
-                asm_input.per_chain_hits.hits_for_chain(idx),
-            );
+                top_cluster_hit: primary_clusters.hits_for_chain(idx).first(),
+                exact_member_anchor: exact_member_anchors.get(idx).copied().flatten(),
+                structural_hits: asm_input.per_chain_hits.hits_for_chain(idx),
+                catalog_entry,
+            });
             spines.push(spine);
             if let Some(rep_idx) = record_unpinned_for_rep {
                 reuse_cache.record_unpinned_donor(rep_idx, idx);
             }
         }
 
-        mark_pairwise_interchain_3d_interfaces(
-            parsed_chains,
-            &mut spines,
-            self.structure_vault().map(std::sync::Arc::as_ref),
-        );
-        let mapped_chains =
-            self.mark_solved_assembly_interchain_3d_interfaces(asm_input, &mut spines);
-        propagate_homotypic_partial_template_masks(
-            asm_input.partition,
-            &mapped_chains,
-            &mut spines,
-        );
-
-        for (idx, (sp, chain)) in spines.iter_mut().zip(parsed_chains).enumerate() {
-            if !chain_modes
-                .get(idx)
-                .copied()
-                .unwrap_or(ChainAuditExecutionMode::FullProtein)
-                .is_valid_protein()
-            {
-                continue;
-            }
-            sp.interchain_3d_mask
-                .clone_from(&sp.quaternary_interface_mask);
-            sp.core
-                .soluble_core_crop
-                .mark_canonical_coiled_coil_heptad_mask(
-                    &chain.residues,
-                    &mut sp.quaternary_interface_mask,
-                );
-        }
+        self.finalize_spine_quaternary_and_coiled_coil_masks(asm_input, chain_modes, &mut spines);
         spines
     }
 
@@ -1523,13 +1979,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let source_cid = resolved.source_cid;
             if self
                 .structure_vault()
-                .is_some_and(|p3d| is_poly_unknown_p3d_chain_packed(p3d, source_cid))
+                .is_some_and(|p3d| is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, source_cid))
             {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(slot) = loaded_p3d.entry(source_cid)
                 && let Some(p3d_ctx) = self.load_p3d_chain_as_precomputed(source_cid)
-                && !is_poly_unknown_p3d_template(&p3d_ctx)
+                && !is_unmodeled_or_low_complexity_p3d_template(&p3d_ctx)
             {
                 slot.insert(p3d_ctx);
             }

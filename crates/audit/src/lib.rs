@@ -49,12 +49,17 @@ pub use variants::{
     synthesize_variant_panel_with_context,
 };
 
+use chain_eval::frames::{
+    CassetteStripKind, EXTREME_CTAG_EPEA, NormalizedChain, TemplateCatalogBuildInput,
+    is_flush_conserved_cterm_epea, is_low_complexity_sequence,
+    normalize_sequence_for_batch_seeding, peel_builtin_n_fusion_hit,
+};
 use chain_eval::{
     AssemblyInterfaceMaskInput, BatchDmsResidues, ChainAuditExecutionMode,
     ComplexStoichiometryKind, SingleChainAuditInput, build_short_circuit_chain_dto,
 };
 use diagnostics::{
-    ChainTwoSliceDiagnostics, append_novelty_diagnostics,
+    AuditDiagnosticCode, ChainTwoSliceDiagnostics, append_novelty_diagnostics,
     collapse_uniform_opt_out_skipped_diagnostics, dedup_post_crop_against_raw,
     select_canonical_post_crop_anchor,
 };
@@ -62,11 +67,20 @@ use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort}
 use multimer_novelty::MultimerPairingContext;
 use pvault_core::biophysics::{
     BuiltInFusionTagHit, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, FusionTagTerminus, ProteaseCutHit, SignalPeptideOverride,
-    detect_builtin_fusion_tag, peel_chained_n_terminal_protease,
+    ConstructPreFlightStatus, ExtremeCTagPolicy, MIN_MATURE_CORE_LEN, SignalPeptideOverride,
+    detect_builtin_fusion_tag, scan_terminal_engineering_cassettes,
+    scan_terminal_engineering_cassettes_with_policy, signal_peptide_cleavage_pos,
+};
+use pvault_core::epistasis::{
+    BatchRankingMode, ColumnIndelProfile, ConstructBatchRankEntry, HMM_PRIOR_II, HMM_PRIOR_IM,
+    HMM_PRIOR_MI, HMM_TRANS_DIRICHLET_BETA, MIN_BATCH_PARENT_CLADE_BRIDGE_PCT,
+    NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS, SampledRowBitmask,
 };
 use pvault_core::search::HomologSearchPassMode;
-use pvault_core::types::{ClusterId, ConstructSpan1, Residue, SeqId, TaxId};
+use pvault_core::types::{
+    CentroidCol, ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameProjection, Residue,
+    SeqId, TaxId,
+};
 use pvault_query::colabfold::{
     ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, MultimerChainTaxInput,
     MultimerPairingSummary, MultimerPairingWithTaxa, ParalogPairingStrategy, ParsedFastaChain,
@@ -526,110 +540,50 @@ struct ChainAuditSearchOutcome {
     exact_member_anchors: Vec<Option<ExactMemberAnchor>>,
 }
 
-/// Pre-search expressed-vs-cargo bifurcation plan produced by running Wave 1A's vault-independent
-/// [`detect_builtin_fusion_tag`] on every valid protein chain ahead of homolog search
-/// (`INV-W2A-PRESEARCH-FUSION-1`).
-struct PreSearchBifurcationSet {
+/// Unified pre-search chain normalization set (`INV-W4C-CARGO-NORM-1`) separating `eval_chains`
+/// (bifurcated strictly on built-in large fusions for `chain_eval/diagnostics_view.rs` parity)
+/// from `cargo_chains` (both large fusions and canonical small terminal cassettes stripped for
+/// cluster search, Stage-5 PDB novelty, 3D template selection, and holo cofactor invariance).
+struct NormalizedChainSet {
     eval_chains: Vec<ParsedFastaChain>,
+    cargo_chains: Vec<ParsedFastaChain>,
+    cargo_offsets_in_eval: Vec<u16>,
+    cassette_strip_kinds: Vec<CassetteStripKind>,
     builtin_fusions: Vec<Option<BuiltInFusionTagHit>>,
 }
 
-impl PreSearchBifurcationSet {
-    fn from_chains(
-        parsed_chains: &[ParsedFastaChain],
-        chain_modes: &[ChainAuditExecutionMode],
-    ) -> anyhow::Result<Self> {
-        let mut eval_chains = Vec::with_capacity(parsed_chains.len());
-        let mut builtin_fusions = Vec::with_capacity(parsed_chains.len());
-        for (idx, chain) in parsed_chains.iter().enumerate() {
-            if chain.residues.is_empty() {
-                anyhow::bail!("Query sequence cannot be empty");
-            }
-            if chain.residues.len() > MAX_AUDIT_RESIDUES {
-                anyhow::bail!(
-                    "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
-                    chain.residues.len()
-                );
-            }
-            let mode = chain_modes
-                .get(idx)
-                .copied()
-                .unwrap_or(ChainAuditExecutionMode::FullProtein);
-            let detected = if mode.is_valid_protein() {
-                detect_builtin_fusion_tag(
-                    chain.as_polypeptide_slice(),
-                    SignalPeptideOverride::Predicted,
-                )
-                .map(|hit| peel_builtin_n_fusion_hit(&chain.residues, hit))
-            } else {
-                None
-            };
-            if let Some(hit) = detected {
-                let s0 = usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1));
-                let e0 = usize::from(hit.cargo_span_1based.end_1based()).min(chain.residues.len());
-                if e0 > s0
-                    && let Some(cargo_poly) = chain.as_polypeptide_slice().subslice(s0..e0)
-                {
-                    eval_chains.push(ParsedFastaChain {
-                        chain_id: chain.chain_id,
-                        header: chain.header.clone(),
-                        raw_header: chain.raw_header.clone(),
-                        residues: cargo_poly.residues().to_vec(),
-                        termini: cargo_poly.termini(),
-                    });
-                    builtin_fusions.push(Some(hit));
-                    continue;
-                }
-            }
-            eval_chains.push(chain.clone());
-            builtin_fusions.push(None);
+impl NormalizedChainSet {
+    fn from_normalized(items: Vec<NormalizedChain>) -> Self {
+        let cap = items.len();
+        let mut eval_chains = Vec::with_capacity(cap);
+        let mut cargo_chains = Vec::with_capacity(cap);
+        let mut cargo_offsets_in_eval = Vec::with_capacity(cap);
+        let mut cassette_strip_kinds = Vec::with_capacity(cap);
+        let mut builtin_fusions = Vec::with_capacity(cap);
+        for item in items {
+            eval_chains.push(item.eval_chain);
+            cargo_chains.push(item.cargo_chain);
+            cargo_offsets_in_eval.push(item.cargo_offset_in_eval);
+            cassette_strip_kinds.push(item.cassette_strip_kind);
+            builtin_fusions.push(item.builtin_fusion);
         }
-        Ok(Self {
+        Self {
             eval_chains,
+            cargo_chains,
+            cargo_offsets_in_eval,
+            cassette_strip_kinds,
             builtin_fusions,
-        })
+        }
     }
-}
-
-/// Iteratively peels any immediately downstream canonical N-terminal protease (e.g., `TEV`
-/// following `SUMO` `Ulp1` in `His6-SUMO-TEV-GFP`) ahead of cargo slicing so both homolog search
-/// and cleavage/N-degron diagnostics observe the innermost cleaved N-terminus
-/// (`INV-W1A-ITERATIVE-N-PEEL-3`).
-fn peel_builtin_n_fusion_hit(
-    residues: &[Residue],
-    mut hit: BuiltInFusionTagHit,
-) -> BuiltInFusionTagHit {
-    if hit.terminus != FusionTagTerminus::NTerm {
-        return hit;
-    }
-    let cargo_e0 = usize::from(hit.cargo_span_1based.end_1based()).min(residues.len());
-    let peeled = peel_chained_n_terminal_protease(
-        residues,
-        ProteaseCutHit {
-            label: hit.protease_label,
-            motif_start: hit.scissile_cut_0based,
-            scissile_cut: hit.scissile_cut_0based,
-            motif_recognition_end: hit.motif_recognition_end_0based,
-        },
-        cargo_e0,
-    );
-    if peeled.motif_recognition_end > hit.motif_recognition_end_0based
-        && let Ok(new_s1) = u16::try_from(peeled.motif_recognition_end.saturating_add(1))
-        && let Ok(new_e1) = u16::try_from(cargo_e0)
-        && let Some(new_span) = ConstructSpan1::from_raw_1based(new_s1, new_e1)
-    {
-        hit.protease_label = peeled.label;
-        hit.scissile_cut_0based = peeled.scissile_cut;
-        hit.motif_recognition_end_0based = peeled.motif_recognition_end;
-        hit.cargo_span_1based = new_span;
-    }
-    hit
 }
 
 #[derive(Copy, Clone)]
 pub(crate) struct AuditCoreInput<'a> {
     pub(crate) parsed_chains: &'a [ParsedFastaChain],
     pub(crate) eval_chains: &'a [ParsedFastaChain],
+    pub(crate) cargo_chains: &'a [ParsedFastaChain],
+    pub(crate) cargo_offsets_in_eval: &'a [u16],
+    pub(crate) cassette_strip_kinds: &'a [CassetteStripKind],
     pub(crate) builtin_fusions: &'a [Option<BuiltInFusionTagHit>],
     pub(crate) chain_modes: &'a [ChainAuditExecutionMode],
     pub(crate) primary_clusters: &'a ChainClusterHitCsr,
@@ -766,10 +720,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             seeded_unique_member_sid,
             effective_query.candidate_seqs,
         );
-        let bifurcation = PreSearchBifurcationSet::from_chains(&parsed.chains, &chain_modes)?;
+        let normalized = self.normalize_chains_for_search(
+            &parsed.chains,
+            &chain_modes,
+            explicit_cid,
+            effective_query.candidate_seqs,
+        )?;
 
-        let search_outcome = self.search_audit_chain_clusters(
-            &bifurcation.eval_chains,
+        let search_outcome = self.search_audit_chain_clusters_normalized(
+            &normalized,
             &chain_modes,
             explicit_cid,
             seeded_unique_member_sid,
@@ -779,12 +738,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let primary_clusters = search_outcome.clusters;
         let exact_member_anchors = search_outcome.exact_member_anchors;
         let per_chain_hits = self.collect_audit_p3d_novelty_hits(
-            &bifurcation.eval_chains,
+            &normalized.cargo_chains,
             &chain_modes,
             &primary_clusters,
         );
         let paired_with_taxa = self.compute_audit_multimer_pairing(
-            &bifurcation.eval_chains,
+            &normalized.cargo_chains,
             &chain_modes,
             &primary_clusters,
             effective_query.pairing_strategy,
@@ -792,8 +751,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         let mut report = self.build_construct_audit_report_core(AuditCoreInput {
             parsed_chains: &parsed.chains,
-            eval_chains: &bifurcation.eval_chains,
-            builtin_fusions: &bifurcation.builtin_fusions,
+            eval_chains: &normalized.eval_chains,
+            cargo_chains: &normalized.cargo_chains,
+            cargo_offsets_in_eval: &normalized.cargo_offsets_in_eval,
+            cassette_strip_kinds: &normalized.cassette_strip_kinds,
+            builtin_fusions: &normalized.builtin_fusions,
             chain_modes: &chain_modes,
             primary_clusters: &primary_clusters,
             exact_member_anchors: &exact_member_anchors,
@@ -858,6 +820,213 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         modes
     }
 
+    fn is_native_conserved_cterm_epea_pre_search(
+        self,
+        cand_with_epea: &[Residue],
+        forced_cid: Option<ClusterId>,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> bool {
+        if !cand_with_epea.ends_with(&EXTREME_CTAG_EPEA) {
+            return false;
+        }
+        let reader = self.reader();
+        if reader
+            .find_exact_centroid_seq_id(cand_with_epea, candidate_seqs)
+            .is_some()
+            || reader
+                .find_exact_member_in_compact_vault(cand_with_epea, candidate_seqs)
+                .is_some()
+        {
+            return true;
+        }
+        let cid = forced_cid.or_else(|| {
+            reader
+                .search_audit_homologous_clusters(
+                    cand_with_epea,
+                    None,
+                    HomologSearchPassMode::SinglePassFast,
+                    candidate_seqs,
+                )
+                .into_iter()
+                .find(|h| h.cov_query >= 50 && h.pct_id_aligned >= 30)
+                .map(|h| h.cluster_id)
+        });
+        let Some(cid) = cid else {
+            return false;
+        };
+        if let Some(meta) = reader.cluster_meta(cid)
+            && let Some(centroid_sid) = SeqId::new(meta.first_seq_id)
+            && let Ok(centroid_seq) = reader.decode_sequence(centroid_sid)
+            && is_flush_conserved_cterm_epea(cand_with_epea, &centroid_seq)
+        {
+            return true;
+        }
+        let range = reader.index_view().cluster_seq_id_range(cid);
+        let mut cluster_cache = None;
+        let mut scratch = Vec::new();
+        let mut decoded = 0usize;
+        let mut flush_matches = 0usize;
+        for raw_sid in range.take(16) {
+            let Some(sid) = SeqId::new(raw_sid) else {
+                continue;
+            };
+            if reader
+                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut scratch)
+                .is_err()
+            {
+                continue;
+            }
+            decoded += 1;
+            if is_flush_conserved_cterm_epea(cand_with_epea, &scratch) {
+                flush_matches += 1;
+            }
+        }
+        decoded >= 2 && flush_matches >= 2 && flush_matches.saturating_mul(2) >= decoded
+    }
+
+    fn resolve_builtin_fusion_eval_chain(
+        chain: &ParsedFastaChain,
+    ) -> (ParsedFastaChain, Option<BuiltInFusionTagHit>) {
+        let Some(hit) = detect_builtin_fusion_tag(
+            chain.as_polypeptide_slice(),
+            SignalPeptideOverride::Predicted,
+        )
+        .map(|raw_hit| peel_builtin_n_fusion_hit(&chain.residues, raw_hit)) else {
+            return (chain.clone(), None);
+        };
+        let s0 = usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1));
+        let e0 = usize::from(hit.cargo_span_1based.end_1based()).min(chain.residues.len());
+        if e0 > s0
+            && let Some(cargo_poly) = chain.as_polypeptide_slice().subslice(s0..e0)
+        {
+            (
+                ParsedFastaChain {
+                    chain_id: chain.chain_id,
+                    header: chain.header.clone(),
+                    raw_header: chain.raw_header.clone(),
+                    residues: cargo_poly.residues().to_vec(),
+                    termini: cargo_poly.termini(),
+                },
+                Some(hit),
+            )
+        } else {
+            (chain.clone(), None)
+        }
+    }
+
+    fn normalize_single_chain_for_search(
+        self,
+        chain: &ParsedFastaChain,
+        mode: ChainAuditExecutionMode,
+        forced_cid: Option<ClusterId>,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<NormalizedChain> {
+        if chain.residues.is_empty() {
+            anyhow::bail!("Query sequence cannot be empty");
+        }
+        if chain.residues.len() > MAX_AUDIT_RESIDUES {
+            anyhow::bail!(
+                "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
+                chain.residues.len()
+            );
+        }
+        if !mode.is_valid_protein() {
+            return Ok(NormalizedChain {
+                eval_chain: chain.clone(),
+                cargo_chain: chain.clone(),
+                cargo_offset_in_eval: 0,
+                cassette_strip_kind: CassetteStripKind::None,
+                builtin_fusion: None,
+            });
+        }
+        let (eval_chain, builtin_fusion) = Self::resolve_builtin_fusion_eval_chain(chain);
+        let eval_len = eval_chain.residues.len();
+        let outer_sp = eval_chain
+            .termini
+            .has_intact_n_term()
+            .then(|| signal_peptide_cleavage_pos(eval_chain.as_polypeptide_slice()))
+            .flatten();
+        let has_terminal_epea = eval_chain.residues.ends_with(&EXTREME_CTAG_EPEA);
+        let scan_with_epea = scan_terminal_engineering_cassettes_with_policy(
+            &eval_chain.residues,
+            outer_sp,
+            ExtremeCTagPolicy::Detect,
+        );
+        let n_s0 = scan_with_epea.n_synthetic_end.min(eval_len);
+        let c_e0_with_epea = scan_with_epea.c_synthetic_start.min(eval_len).max(n_s0);
+        let c_e0 = if has_terminal_epea && scan_with_epea.c_protease.is_none() {
+            let scan_no_epea = scan_terminal_engineering_cassettes_with_policy(
+                &eval_chain.residues,
+                outer_sp,
+                ExtremeCTagPolicy::SuppressExactWildType,
+            );
+            let c_e0_no_epea = scan_no_epea.c_synthetic_start.min(eval_len).max(n_s0);
+            if c_e0_with_epea < c_e0_no_epea
+                && self.is_native_conserved_cterm_epea_pre_search(
+                    &eval_chain.residues[n_s0..c_e0_no_epea],
+                    forced_cid,
+                    candidate_seqs,
+                )
+            {
+                c_e0_no_epea
+            } else {
+                c_e0_with_epea
+            }
+        } else {
+            c_e0_with_epea
+        };
+        let can_strip =
+            (n_s0 > 0 || c_e0 < eval_len) && c_e0.saturating_sub(n_s0) >= MIN_MATURE_CORE_LEN;
+        let (cargo_residues, cargo_offset_in_eval, cassette_strip_kind) = if can_strip {
+            (
+                eval_chain.residues[n_s0..c_e0].to_vec(),
+                u16::try_from(n_s0).unwrap_or(u16::MAX),
+                CassetteStripKind::from_flags(n_s0 > 0, c_e0 < eval_len),
+            )
+        } else {
+            (eval_chain.residues.clone(), 0, CassetteStripKind::None)
+        };
+        let cargo_chain = ParsedFastaChain {
+            chain_id: chain.chain_id,
+            header: chain.header.clone(),
+            raw_header: chain.raw_header.clone(),
+            residues: cargo_residues,
+            termini: chain.termini,
+        };
+        Ok(NormalizedChain {
+            eval_chain,
+            cargo_chain,
+            cargo_offset_in_eval,
+            cassette_strip_kind,
+            builtin_fusion,
+        })
+    }
+
+    fn normalize_chains_for_search(
+        self,
+        parsed_chains: &[ParsedFastaChain],
+        chain_modes: &[ChainAuditExecutionMode],
+        explicit_cid: Option<ClusterId>,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<NormalizedChainSet> {
+        let mut items = Vec::with_capacity(parsed_chains.len());
+        let is_monomer = parsed_chains.len() == 1;
+        for (idx, chain) in parsed_chains.iter().enumerate() {
+            let mode = chain_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(ChainAuditExecutionMode::FullProtein);
+            let forced_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
+            items.push(self.normalize_single_chain_for_search(
+                chain,
+                mode,
+                forced_cid,
+                candidate_seqs,
+            )?);
+        }
+        Ok(NormalizedChainSet::from_normalized(items))
+    }
+
     fn select_modal_batch_cluster_and_seed(
         self,
         sampled: &[ParsedBatchCandidate],
@@ -867,8 +1036,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let mut votes: std::collections::BTreeMap<ClusterId, ModalClusterVote> =
                 std::collections::BTreeMap::new();
             for (cand_idx, cand) in sampled.iter().enumerate() {
+                let norm_res = normalize_sequence_for_batch_seeding(&cand.residues);
                 let hits = self.reader().search_audit_homologous_clusters(
-                    &cand.residues,
+                    norm_res,
                     None,
                     pass_mode,
                     query.candidate_seqs,
@@ -1117,6 +1287,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self.build_construct_audit_report_core(AuditCoreInput {
             parsed_chains: &audit_ctx.parsed_chains,
             eval_chains: &audit_ctx.parsed_chains,
+            cargo_chains: &audit_ctx.parsed_chains,
+            cargo_offsets_in_eval: &[],
+            cassette_strip_kinds: &[],
             builtin_fusions: &[],
             chain_modes: &[],
             primary_clusters: &audit_ctx.primary_clusters,
@@ -1238,7 +1411,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .get(idx)
                 .copied()
                 .unwrap_or(ChainAuditExecutionMode::FullProtein);
-            if mode != ChainAuditExecutionMode::FullProtein {
+            if mode != ChainAuditExecutionMode::FullProtein
+                || is_low_complexity_sequence(&chain.residues)
+            {
                 per_chain_hits.push_chain_hits(Vec::new());
                 continue;
             }
@@ -1679,6 +1854,134 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         }
     }
 
+    fn search_audit_chain_clusters_normalized(
+        self,
+        normalized: &NormalizedChainSet,
+        chain_modes: &[ChainAuditExecutionMode],
+        explicit_cid: Option<ClusterId>,
+        seeded_unique_member_sid: Option<SeqId>,
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<ChainAuditSearchOutcome> {
+        let n = normalized.cargo_chains.len();
+        let mut clusters = ChainClusterHitCsr::with_chain_capacity(n);
+        let mut exact_member_anchors: Vec<Option<ExactMemberAnchor>> = Vec::with_capacity(n);
+        let cargo_partition =
+            SubunitEquivalencePartition::from_parsed_chains(&normalized.cargo_chains);
+        let mut raw_hits_by_chain: Vec<Vec<pvault_query::reader::TransitiveClusterHit>> =
+            Vec::with_capacity(n);
+        let mut raw_anchors_by_chain: Vec<Option<ExactMemberAnchor>> = Vec::with_capacity(n);
+        let mut chain_search_keys: Vec<(Option<ClusterId>, Option<ClusterId>)> =
+            Vec::with_capacity(n);
+        let is_monomer = n == 1;
+        for (idx, cargo_chain) in normalized.cargo_chains.iter().enumerate() {
+            if cargo_chain.residues.is_empty() {
+                anyhow::bail!("Query sequence cannot be empty");
+            }
+            if cargo_chain.residues.len() > MAX_AUDIT_RESIDUES {
+                anyhow::bail!(
+                    "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
+                    cargo_chain.residues.len()
+                );
+            }
+            let mode = chain_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(ChainAuditExecutionMode::FullProtein);
+            if mode != ChainAuditExecutionMode::FullProtein {
+                chain_search_keys.push((None, None));
+                raw_hits_by_chain.push(Vec::new());
+                raw_anchors_by_chain.push(None);
+                clusters.push_chain_hits(Vec::new());
+                exact_member_anchors.push(None);
+                continue;
+            }
+            let search_key = self.resolve_chain_search_key(
+                idx,
+                is_monomer,
+                cargo_chain,
+                explicit_cid,
+                seeded_unique_member_sid,
+            );
+            chain_search_keys.push(search_key);
+
+            let rep_idx = cargo_partition.chain_to_rep_idx[idx];
+            let (raw_hits, raw_anchor) =
+                if rep_idx < idx && chain_search_keys[rep_idx] == search_key {
+                    (
+                        raw_hits_by_chain[rep_idx].clone(),
+                        raw_anchors_by_chain[rep_idx],
+                    )
+                } else {
+                    self.search_single_audit_chain_clusters(
+                        &cargo_chain.residues,
+                        search_key.0,
+                        search_key.1,
+                        pass_mode,
+                        candidate_seqs,
+                    )
+                };
+            let offset = normalized
+                .cargo_offsets_in_eval
+                .get(idx)
+                .copied()
+                .unwrap_or(0);
+            let eval_len = normalized
+                .eval_chains
+                .get(idx)
+                .map_or(cargo_chain.residues.len(), |c| c.residues.len());
+            let strip_kind = normalized
+                .cassette_strip_kinds
+                .get(idx)
+                .copied()
+                .unwrap_or(CassetteStripKind::None);
+            let rebased_hits = rebase_cargo_hits_to_eval_frame(&raw_hits, offset, eval_len);
+            let stamped_anchor = raw_anchor.map(|a| ExactMemberAnchor {
+                seq_id: a.seq_id,
+                match_frame: strip_kind.compose_exact_match_frame(a.match_frame),
+            });
+            raw_hits_by_chain.push(raw_hits);
+            raw_anchors_by_chain.push(raw_anchor);
+            clusters.push_chain_hits(rebased_hits);
+            exact_member_anchors.push(stamped_anchor);
+        }
+        Ok(ChainAuditSearchOutcome {
+            clusters,
+            exact_member_anchors,
+        })
+    }
+
+    fn resolve_chain_search_key(
+        self,
+        idx: usize,
+        is_monomer: bool,
+        chain: &ParsedFastaChain,
+        explicit_cid: Option<ClusterId>,
+        seeded_unique_member_sid: Option<SeqId>,
+    ) -> (Option<ClusterId>, Option<ClusterId>) {
+        let is_unanchored_unique_seed =
+            idx == 0 && is_monomer && explicit_cid.is_none() && seeded_unique_member_sid.is_some();
+        let mut header_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
+        if header_cid.is_none()
+            && !is_unanchored_unique_seed
+            && let Some(sid) =
+                lookup_header_accession_seq_id(self.reader().metadata(), &chain.header)
+            && self.is_header_sid_homologous_to_construct(sid, &chain.residues, None)
+        {
+            header_cid = self.reader().index_view().cluster_id_for_seq(sid);
+        }
+        let search_forced_cid = if is_monomer { header_cid } else { None };
+        let promote_primary_cid = if is_unanchored_unique_seed {
+            seeded_unique_member_sid
+                .and_then(|sid| self.reader().index_view().cluster_id_for_seq(sid))
+        } else if !is_monomer {
+            header_cid
+        } else {
+            None
+        };
+        (search_forced_cid, promote_primary_cid)
+    }
+
     fn search_audit_chain_clusters(
         self,
         parsed_chains: &[ParsedFastaChain],
@@ -1715,29 +2018,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 exact_member_anchors.push(None);
                 continue;
             }
-            let is_unanchored_unique_seed = idx == 0
-                && is_monomer
-                && explicit_cid.is_none()
-                && seeded_unique_member_sid.is_some();
-            let mut header_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
-            if header_cid.is_none()
-                && !is_unanchored_unique_seed
-                && let Some(sid) =
-                    lookup_header_accession_seq_id(self.reader().metadata(), &chain.header)
-                && self.is_header_sid_homologous_to_construct(sid, &chain.residues, None)
-            {
-                header_cid = self.reader().index_view().cluster_id_for_seq(sid);
-            }
-            let search_forced_cid = if is_monomer { header_cid } else { None };
-            let promote_primary_cid = if is_unanchored_unique_seed {
-                seeded_unique_member_sid
-                    .and_then(|sid| self.reader().index_view().cluster_id_for_seq(sid))
-            } else if !is_monomer {
-                header_cid
-            } else {
-                None
-            };
-            let search_key = (search_forced_cid, promote_primary_cid);
+            let search_key = self.resolve_chain_search_key(
+                idx,
+                is_monomer,
+                chain,
+                explicit_cid,
+                seeded_unique_member_sid,
+            );
             chain_search_keys.push(search_key);
 
             let rep_idx = partition.chain_to_rep_idx[idx];
@@ -1749,8 +2036,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
             let (matched, exact_anchor) = self.search_single_audit_chain_clusters(
                 &chain.residues,
-                search_forced_cid,
-                promote_primary_cid,
+                search_key.0,
+                search_key.1,
                 pass_mode,
                 candidate_seqs,
             );
@@ -1920,12 +2207,19 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     ) -> anyhow::Result<chain_eval::BatchAndDmsEvalOutcome> {
         let has_explicit_primary =
             !input.query.fasta_or_seq.trim().is_empty() || input.seeded_unique_member_sid.is_some();
+        let explicit_primary_cargo = has_explicit_primary
+            .then(|| {
+                input
+                    .cargo_chains
+                    .first()
+                    .or_else(|| input.eval_chains.first())
+                    .map(|c| c.residues.as_slice())
+            })
+            .flatten();
         let is_uniref_or_metagenomic = self.is_uniref_or_metagenomic_vault(input.query.vault_name);
-        Self::evaluate_optional_batch_and_dms(
+        let mut outcome = Self::evaluate_optional_batch_and_dms(
             BatchDmsResidues {
-                batch_ref: has_explicit_primary
-                    .then(|| input.eval_chains.first().map(|c| c.residues.as_slice()))
-                    .flatten(),
+                batch_ref: explicit_primary_cargo,
                 dms_base: has_explicit_primary
                     .then(|| input.parsed_chains.first().map(|c| c.residues.as_slice()))
                     .flatten(),
@@ -1934,7 +2228,104 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             primary_chain,
             input.query,
             is_uniref_or_metagenomic,
-        )
+        )?;
+        if let Some(ref mut entries) = outcome.batch_leaderboard {
+            if let (Some(h_table), Some(seqs)) = (primary_hoisted, input.query.batch_construct_seqs)
+            {
+                reanchor_parent_anchored_top_defects(
+                    h_table,
+                    explicit_primary_cargo,
+                    seqs,
+                    entries,
+                );
+            }
+            let outlier_count = entries.iter().filter(|e| e.is_unaligned_outlier).count();
+            if outlier_count >= 2 && outlier_count.saturating_mul(2) >= entries.len() {
+                outcome.skipped_diagnostics.push(
+                    ConstructDiagnosticItemDto::for_complex_code(
+                        ConstructDiagnosticSeverity::Warning,
+                        ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                        AuditDiagnosticCode::BatchHeterogeneousFamiliesWarn,
+                        format!(
+                            "Batch ranking (`construct_seqs`) flagged {outlier_count}/{} entries as unaligned outliers; `construct_seqs` ranks single-family variant panels against the seeded cluster rather than heterogeneous multi-family protein panels.",
+                            entries.len()
+                        ),
+                    )
+                    .with_remediation(
+                        "Evaluate unrelated protein families via separate `audit_construct` calls or restrict `construct_seqs` to variants of a single homologous family.",
+                    ),
+                );
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn resolve_catalog_novelty_and_spines(
+        self,
+        input: &AuditCoreInput<'_>,
+        eval_partition: &SubunitEquivalencePartition,
+    ) -> (
+        multimer_novelty::PdbNoveltyEvaluation,
+        Vec<chain_eval::PrecomputedChainSpine>,
+    ) {
+        // INV-W4C-TEMPLATE-CATALOG-3 (Phase A -> Phase B -> Stage-5 Novelty -> Phase C):
+        // Resolve primary/disorder 3D templates and experimental candidate `.p3d` chain IDs once
+        // on `cargo_chains`, union them into the Stage-5 novelty hit pool, evaluate novelty on
+        // `cargo_chains`, then hand the pre-resolved catalog directly to `precompute_chain_spines`.
+        let template_catalog = self.resolve_chain_template_catalog(&TemplateCatalogBuildInput {
+            cargo_chains: input.cargo_chains,
+            cassette_strip_kinds: input.cassette_strip_kinds,
+            chain_modes: input.chain_modes,
+            primary_clusters: input.primary_clusters,
+            exact_member_anchors: input.exact_member_anchors,
+            per_chain_hits: input.per_chain_hits,
+            explicit_cid: input.explicit_cid,
+        });
+        let has_catalog_exp = template_catalog
+            .entries
+            .iter()
+            .flatten()
+            .any(|e| !e.experimental_cids.is_empty());
+        let effective_hits: std::borrow::Cow<'_, ChainStructuralHitCsr> = if has_catalog_exp
+            && let Some(p3d) = self.structure_vault()
+            && let Some(merged) = Self::union_resolved_template_catalog_into_novelty_hits(
+                p3d,
+                input.cargo_chains,
+                input.chain_modes,
+                &template_catalog,
+                input.per_chain_hits,
+            ) {
+            std::borrow::Cow::Owned(merged)
+        } else {
+            std::borrow::Cow::Borrowed(input.per_chain_hits)
+        };
+
+        // INV-3 & INV-AUDIT-SHORT-CIRCUIT-5: Stage-5 PDB novelty runs BEFORE spine masking over
+        // strictly valid protein chains while preserving original 1-based `chain_id` indices.
+        let novelty_eval = Self::evaluate_stage5_pdb_novelty_for_valid_chains(
+            input.cargo_chains,
+            effective_hits.as_ref(),
+            self.structure_vault().map(std::sync::Arc::as_ref),
+            input.chain_modes,
+        );
+        let chain_spines = self.precompute_chain_spines(
+            &AssemblyInterfaceMaskInput {
+                parsed_chains: input.eval_chains,
+                cargo_chains: input.cargo_chains,
+                cargo_offsets_in_eval: input.cargo_offsets_in_eval,
+                cassette_strip_kinds: input.cassette_strip_kinds,
+                shared_pdb_assemblies: &novelty_eval.shared_pdb_assemblies,
+                resolved_assembly_chains: &novelty_eval.resolved_assembly_chains,
+                partition: eval_partition,
+                per_chain_hits: effective_hits.as_ref(),
+                template_catalog: Some(&template_catalog),
+            },
+            input.primary_clusters,
+            input.exact_member_anchors,
+            input.explicit_cid,
+            input.chain_modes,
+        );
+        (novelty_eval, chain_spines)
     }
 
     pub(crate) fn build_construct_audit_report_core(
@@ -1946,10 +2337,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut chains = Vec::with_capacity(input.parsed_chains.len());
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
 
-        // INV-W2A-PARTITION-SEPARATION-4: `eval_partition` (cargo-frame) governs 3D spine reuse,
-        // Stage-5 PDB novelty, stoichiometry, and multimer pairing, while `expressed_partition`
-        // governs per-chain `ChainViabilityDto` memoization so fused and untagged copies never
-        // cross-contaminate `seq_len`, `cleavage_profile`, or shifted coordinates.
+        // INV-W2A-PARTITION-SEPARATION-4 & INV-W4C-CARGO-NORM-1: `eval_partition` (on
+        // `eval_chains`) governs `PrecomputedChainSpine` reuse so heterogeneously tagged copies
+        // never cross-contaminate mismatched-length masks, while `expressed_partition` governs
+        // per-chain `ChainViabilityDto` memoization.
         let eval_partition = SubunitEquivalencePartition::from_parsed_chains(input.eval_chains);
         let expressed_partition =
             SubunitEquivalencePartition::from_parsed_chains(input.parsed_chains);
@@ -1959,27 +2350,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &eval_partition,
         );
 
-        // INV-3 & INV-AUDIT-SHORT-CIRCUIT-5: Stage-5 PDB novelty runs BEFORE spine masking over
-        // strictly valid protein chains while preserving original 1-based `chain_id` indices.
-        let mut novelty_eval = Self::evaluate_stage5_pdb_novelty_for_valid_chains(
-            input.eval_chains,
-            input.per_chain_hits,
-            self.structure_vault().map(std::sync::Arc::as_ref),
-            input.chain_modes,
-        );
-        let chain_spines = self.precompute_chain_spines(
-            &AssemblyInterfaceMaskInput {
-                parsed_chains: input.eval_chains,
-                shared_pdb_assemblies: &novelty_eval.shared_pdb_assemblies,
-                resolved_assembly_chains: &novelty_eval.resolved_assembly_chains,
-                partition: &eval_partition,
-                per_chain_hits: input.per_chain_hits,
-            },
-            input.primary_clusters,
-            input.exact_member_anchors,
-            input.explicit_cid,
-            input.chain_modes,
-        );
+        let (mut novelty_eval, chain_spines) =
+            self.resolve_catalog_novelty_and_spines(&input, &eval_partition);
         let (effective_paired_counts, paired_tax_ids) = self.resolve_effective_pairing_and_taxa(
             &input,
             &valid_subset.valid_indices,
@@ -2465,4 +2837,523 @@ fn filter_category_complete_asymmetric_diagnostics(
                 && (differing_cats & (1u16 << (d.category as u8))) != 0
         })
         .collect()
+}
+
+/// Shifts every `cargo_chain`-frame [`pvault_query::reader::TransitiveClusterHit`]'s `query_span`
+/// and `query_to_centroid.start_pos` by `+cargo_offset_in_eval` into `eval_chain` coordinates
+/// (`INV-W4C-CARGO-NORM-1`).
+fn rebase_cargo_hits_to_eval_frame(
+    raw_hits: &[pvault_query::reader::TransitiveClusterHit],
+    cargo_offset_in_eval: u16,
+    eval_len: usize,
+) -> Vec<pvault_query::reader::TransitiveClusterHit> {
+    if cargo_offset_in_eval == 0 {
+        return raw_hits.to_vec();
+    }
+    let mut out = Vec::with_capacity(raw_hits.len());
+    for hit in raw_hits {
+        let mut shifted = hit.clone();
+        if let (Some(new_s1), Some(new_e1), Some(new_start)) = (
+            hit.query_span
+                .start_1based()
+                .checked_add(cargo_offset_in_eval),
+            hit.query_span
+                .end_1based()
+                .checked_add(cargo_offset_in_eval),
+            hit.query_to_centroid
+                .start_pos
+                .checked_add(cargo_offset_in_eval),
+        ) && usize::from(new_e1) <= eval_len
+            && let Some(new_span) = ConstructSpan1::from_raw_1based(new_s1, new_e1)
+        {
+            shifted.query_span = new_span;
+            shifted.query_to_centroid.start_pos = new_start;
+            out.push(shifted);
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+struct BatchSeqProjection {
+    at_col: Vec<Option<Residue>>,
+    pos_at_col: Vec<Option<ConstructPos1>>,
+    insertions: Vec<(usize, usize, u16, Option<ConstructPos1>)>,
+    insertions_by_span: std::collections::BTreeMap<(usize, usize), u16>,
+    aligned_positions: u16,
+    exact_matches: u16,
+}
+
+impl BatchSeqProjection {
+    #[inline]
+    fn aligned_pct_id(&self) -> f32 {
+        if self.aligned_positions == 0 {
+            0.0
+        } else {
+            f32::from(self.exact_matches) * 100.0 / f32::from(self.aligned_positions)
+        }
+    }
+}
+
+fn prefix_matches_terminus_local(
+    overhang: &[Residue],
+    centroid: &[Residue],
+    is_n_term: bool,
+) -> bool {
+    let ov_len = overhang.len();
+    if ov_len == 0 || centroid.len() < ov_len {
+        return false;
+    }
+    let cent_slice = if is_n_term {
+        &centroid[..ov_len]
+    } else {
+        &centroid[centroid.len() - ov_len..]
+    };
+    let exact = overhang
+        .iter()
+        .zip(cent_slice.iter())
+        .filter(|&(a, b)| a == b)
+        .count();
+    exact.saturating_mul(5) >= ov_len.saturating_mul(3)
+}
+
+/// Exact parity with `pvault_core::epistasis::evaluator::strip_non_homologous_terminal_cassette`
+/// (`INV-W4C-BATCH-PARENT-DEFECT-2`).
+fn strip_non_homologous_terminal_cassette_local<'a>(
+    residues: &'a [Residue],
+    centroid: &[Residue],
+) -> (&'a [Residue], usize) {
+    const MIN_CORE_AFTER_STRIP: usize = 15;
+    if residues.len() <= MIN_CORE_AFTER_STRIP || centroid.is_empty() {
+        return (residues, 0);
+    }
+    let cassette = scan_terminal_engineering_cassettes(residues, None);
+    let mut s0 = cassette.n_synthetic_end.min(residues.len());
+    let mut e0 = cassette.c_synthetic_start.min(residues.len()).max(s0);
+    if s0 == 0 && e0 == residues.len() {
+        return (residues, 0);
+    }
+    if s0 > 0 && prefix_matches_terminus_local(&residues[..s0], centroid, true) {
+        s0 = 0;
+    }
+    if e0 < residues.len() && prefix_matches_terminus_local(&residues[e0..], centroid, false) {
+        e0 = residues.len();
+    }
+    if e0.saturating_sub(s0) >= MIN_CORE_AFTER_STRIP && (s0 > 0 || e0 < residues.len()) {
+        (&residues[s0..e0], s0)
+    } else {
+        (residues, 0)
+    }
+}
+
+#[inline]
+fn batch_construct_pos1_from_offset(offset0: usize, q_idx: usize) -> Option<ConstructPos1> {
+    offset0
+        .checked_add(q_idx)
+        .and_then(|p0| p0.checked_add(1))
+        .and_then(|p1| u16::try_from(p1).ok())
+        .and_then(ConstructPos1::new)
+}
+
+fn project_batch_seq_onto_centroid(
+    h_table: &HoistedClusterEpistasisTable,
+    raw_residues: &[Residue],
+) -> BatchSeqProjection {
+    let centroid = &h_table.centroid_residues;
+    let c_len = centroid.len();
+    let (scored_slice, cassette_offset) =
+        strip_non_homologous_terminal_cassette_local(raw_residues, centroid);
+    let proj = FrameProjection::<Construct, CentroidCol>::build(scored_slice, centroid);
+    let mut at_col = vec![None; c_len];
+    let mut pos_at_col = vec![None; c_len];
+    let mut insertions = Vec::new();
+    let mut insertions_by_span = std::collections::BTreeMap::new();
+    let mut aligned_positions = 0u16;
+    let mut exact_matches = 0u16;
+
+    if proj.is_one_to_one() {
+        let n = c_len.min(scored_slice.len());
+        for c_idx in 0..n {
+            let aa = scored_slice[c_idx];
+            at_col[c_idx] = Some(aa);
+            pos_at_col[c_idx] = batch_construct_pos1_from_offset(cassette_offset, c_idx);
+            aligned_positions = aligned_positions.saturating_add(1);
+            if aa == centroid[c_idx] {
+                exact_matches = exact_matches.saturating_add(1);
+            }
+        }
+    } else {
+        let mut prev_aligned: Option<(usize, usize)> = None;
+        for c_idx in 0..c_len {
+            if let Some(q_pos) = proj.project_back_raw_0based(c_idx) {
+                let q_idx = q_pos.as_usize();
+                if let Some(&aa) = scored_slice.get(q_idx) {
+                    at_col[c_idx] = Some(aa);
+                    pos_at_col[c_idx] = batch_construct_pos1_from_offset(cassette_offset, q_idx);
+                    aligned_positions = aligned_positions.saturating_add(1);
+                    if aa == centroid[c_idx] {
+                        exact_matches = exact_matches.saturating_add(1);
+                    }
+                    if let Some((prev_q, prev_c)) = prev_aligned {
+                        let gap_q = q_idx.saturating_sub(prev_q + 1);
+                        if gap_q > 0 {
+                            let ins_len = u16::try_from(gap_q).unwrap_or(u16::MAX);
+                            let after_pos =
+                                batch_construct_pos1_from_offset(cassette_offset, prev_q);
+                            insertions.push((prev_c, c_idx, ins_len, after_pos));
+                            insertions_by_span.insert((prev_c, c_idx), ins_len);
+                        }
+                    }
+                    prev_aligned = Some((q_idx, c_idx));
+                }
+            }
+        }
+    }
+    BatchSeqProjection {
+        at_col,
+        pos_at_col,
+        insertions,
+        insertions_by_span,
+        aligned_positions,
+        exact_matches,
+    }
+}
+
+fn score_parent_relative_deletion_run(
+    profiles: &[ColumnIndelProfile],
+    start_col: usize,
+    end_col_inclusive: usize,
+) -> f32 {
+    if start_col > end_col_inclusive || end_col_inclusive >= profiles.len() {
+        return 0.0;
+    }
+    let mut penalty = profiles[start_col].del_open_bits;
+    for prof in &profiles[(start_col + 1)..=end_col_inclusive] {
+        penalty += prof.del_extend_bits;
+    }
+    if end_col_inclusive + 1 < profiles.len() {
+        penalty += profiles[end_col_inclusive + 1].del_close_bits;
+    }
+    for prof in &profiles[start_col..=end_col_inclusive] {
+        penalty -= prof.match_occupancy * prof.match_info_bits;
+    }
+    penalty.min(0.0)
+}
+
+#[inline]
+fn batch_valid_rows_mask(sampled_rows: u16) -> SampledRowBitmask {
+    let mut words = [0u64; SAMPLED_ROW_BITMASK_WORDS];
+    let n = usize::from(sampled_rows).min(SAMPLED_ROW_BITMASK_WORDS * 64);
+    let full_words = n >> 6;
+    let rem_bits = n & 63;
+    for slot in words.iter_mut().take(full_words) {
+        *slot = u64::MAX;
+    }
+    if full_words < SAMPLED_ROW_BITMASK_WORDS && rem_bits > 0 {
+        words[full_words] = (1u64 << rem_bits) - 1;
+    }
+    SampledRowBitmask(words)
+}
+
+#[inline]
+fn batch_mask_and(a: SampledRowBitmask, b: SampledRowBitmask) -> SampledRowBitmask {
+    let mut out = [0u64; SAMPLED_ROW_BITMASK_WORDS];
+    for ((dst, &lhs), &rhs) in out.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
+        *dst = lhs & rhs;
+    }
+    SampledRowBitmask(out)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Masked row counts <= 1024 fit losslessly in f32 mantissa"
+)]
+fn score_parent_relative_insertion_full(
+    h_table: &HoistedClusterEpistasisTable,
+    left_col: usize,
+    right_col: usize,
+    inserted_len: u16,
+) -> f32 {
+    let profiles = h_table.column_indel_profiles();
+    if inserted_len == 0 || left_col >= right_col || right_col >= profiles.len() {
+        return 0.0;
+    }
+    let sampled_rows = h_table.sampled_rows;
+    let f_cont = if right_col == left_col + 1 {
+        profiles[right_col].junction_co_occ
+    } else if sampled_rows > 0 {
+        let valid_mask = batch_valid_rows_mask(sampled_rows);
+        let masks = h_table.column_residue_masks();
+        let left_m = masks
+            .get(left_col)
+            .map_or_else(SampledRowBitmask::default, |m| {
+                batch_mask_and(m[NON_GAP_BITMASK_SLOT], valid_mask)
+            });
+        let right_m = masks
+            .get(right_col)
+            .map_or_else(SampledRowBitmask::default, |m| {
+                batch_mask_and(m[NON_GAP_BITMASK_SLOT], valid_mask)
+            });
+        (left_m.and_popcnt(right_m) as f32) / f32::from(sampled_rows)
+    } else {
+        1.0
+    };
+    let f_gap = (1.0 - f_cont).clamp(0.0, 1.0);
+    let n_eff = if sampled_rows == 0
+        || !h_table.effective_neff.is_finite()
+        || h_table.effective_neff <= 0.0
+    {
+        0.0
+    } else {
+        h_table.effective_neff.min(f32::from(sampled_rows))
+    };
+    let denom = n_eff + HMM_TRANS_DIRICHLET_BETA;
+    let a_mi = (n_eff * f_gap + HMM_TRANS_DIRICHLET_BETA * HMM_PRIOR_MI) / denom;
+    let a_mm_ins = (1.0 - a_mi).max(1e-12);
+    let open_bits = (a_mi.max(1e-12) / a_mm_ins).log2().min(0.0);
+    let close_bits = HMM_PRIOR_IM.log2();
+    let extend_bits = f32::from(inserted_len - 1) * HMM_PRIOR_II.log2();
+    let left_p = profiles[left_col];
+    let right_p = profiles[right_col];
+    let mean_occ = f32::midpoint(left_p.match_occupancy, right_p.match_occupancy);
+    let mean_info = f32::midpoint(left_p.match_info_bits, right_p.match_info_bits);
+    (open_bits + close_bits + extend_bits - mean_occ * mean_info).min(close_bits)
+}
+
+fn format_parent_relative_deletion(
+    start_col: usize,
+    end_col: usize,
+    cand_pos_at_col: &[Option<ConstructPos1>],
+    penalty_bits: f32,
+) -> (u16, String) {
+    let start_col_1based = u16::try_from(start_col.saturating_add(1)).unwrap_or(u16::MAX);
+    let end_col_1based = u16::try_from(end_col.saturating_add(1)).unwrap_or(u16::MAX);
+    let del_len = end_col_1based
+        .saturating_sub(start_col_1based)
+        .saturating_add(1);
+    let construct_after_pos = cand_pos_at_col[..start_col]
+        .iter()
+        .rev()
+        .flatten()
+        .copied()
+        .next();
+    let construct_before_pos = cand_pos_at_col
+        .get(end_col + 1..)
+        .into_iter()
+        .flat_map(|slice| slice.iter().flatten().copied())
+        .next();
+    let anchor_pos = construct_after_pos
+        .or(construct_before_pos)
+        .map_or(start_col_1based, ConstructPos1::get);
+    let formatted = match (construct_after_pos, construct_before_pos) {
+        (Some(after), Some(before)) => {
+            format!(
+                "DEL {}^{} (-{del_len}aa, {penalty_bits:+.2})",
+                after.get(),
+                before.get()
+            )
+        }
+        (None, Some(before)) => {
+            format!(
+                "DEL N-term<{} (-{del_len}aa, {penalty_bits:+.2})",
+                before.get()
+            )
+        }
+        (Some(after), None) => {
+            format!(
+                "DEL C-term>{} (-{del_len}aa, {penalty_bits:+.2})",
+                after.get()
+            )
+        }
+        (None, None) => {
+            if start_col_1based == end_col_1based {
+                format!("DEL {start_col_1based} ({penalty_bits:+.2})")
+            } else {
+                format!("DEL {start_col_1based}..{end_col_1based} ({penalty_bits:+.2})")
+            }
+        }
+    };
+    (anchor_pos, formatted)
+}
+
+fn find_worst_parent_relative_indel(
+    h_table: &HoistedClusterEpistasisTable,
+    parent: &BatchSeqProjection,
+    cand: &BatchSeqProjection,
+) -> Option<(f32, usize, u16, String)> {
+    let profiles = h_table.column_indel_profiles();
+    let c_len = parent
+        .at_col
+        .len()
+        .min(cand.at_col.len())
+        .min(profiles.len());
+    let mut best: Option<(f32, usize, u16, String)> = None;
+    let mut consider = |penalty: f32, col: usize, pos: u16, label: String| {
+        let better = best.as_ref().is_none_or(|b| {
+            penalty
+                .total_cmp(&b.0)
+                .then_with(|| (col, pos).cmp(&(b.1, b.2)))
+                .is_lt()
+        });
+        if better {
+            best = Some((penalty, col, pos, label));
+        }
+    };
+
+    let mut col = 0usize;
+    while col < c_len {
+        if parent.at_col[col].is_some() && cand.at_col[col].is_none() {
+            let run_start = col;
+            while col + 1 < c_len
+                && parent.at_col[col + 1].is_some()
+                && cand.at_col[col + 1].is_none()
+            {
+                col += 1;
+            }
+            let penalty = score_parent_relative_deletion_run(profiles, run_start, col);
+            let (anchor_pos, label) =
+                format_parent_relative_deletion(run_start, col, &cand.pos_at_col, penalty);
+            consider(penalty, run_start, anchor_pos, label);
+        }
+        col += 1;
+    }
+
+    for &(left_col, right_col, cand_ins_len, after_pos) in &cand.insertions {
+        let parent_ins_len = parent
+            .insertions_by_span
+            .get(&(left_col, right_col))
+            .copied()
+            .unwrap_or(0);
+        if cand_ins_len <= parent_ins_len {
+            continue;
+        }
+        let extra_len = cand_ins_len - parent_ins_len;
+        let penalty = if parent_ins_len == 0 {
+            score_parent_relative_insertion_full(h_table, left_col, right_col, cand_ins_len)
+        } else {
+            f32::from(extra_len) * HMM_PRIOR_II.log2()
+        };
+        let fallback_col1 = u16::try_from(left_col.saturating_add(1)).unwrap_or(u16::MAX);
+        let anchor = after_pos.map_or(fallback_col1, ConstructPos1::get);
+        let label = format!("INS {anchor}+{extra_len} ({penalty:+.2})");
+        consider(penalty, left_col, anchor, label);
+    }
+    best
+}
+
+fn compute_parent_relative_top_defect(
+    h_table: &HoistedClusterEpistasisTable,
+    parent: &BatchSeqProjection,
+    cand: &BatchSeqProjection,
+) -> String {
+    let c_len = parent
+        .at_col
+        .len()
+        .min(cand.at_col.len())
+        .min(h_table.dms_delta_e.len());
+    let mut worst_sub: Option<(f32, usize, u16, Residue, Residue)> = None;
+    for col_idx in 0..c_len {
+        let (Some(p_aa), Some(c_aa)) = (parent.at_col[col_idx], cand.at_col[col_idx]) else {
+            continue;
+        };
+        if p_aa == c_aa {
+            continue;
+        }
+        let p_score = h_table.dms_delta_e[col_idx]
+            .get(p_aa.as_usize())
+            .copied()
+            .unwrap_or(0.0);
+        let c_score = h_table.dms_delta_e[col_idx]
+            .get(c_aa.as_usize())
+            .copied()
+            .unwrap_or(0.0);
+        let rel_delta = c_score - p_score;
+        let display_pos1 = cand.pos_at_col[col_idx].map_or_else(
+            || u16::try_from(col_idx.saturating_add(1)).unwrap_or(u16::MAX),
+            ConstructPos1::get,
+        );
+        if worst_sub.is_none_or(|w| {
+            rel_delta
+                .total_cmp(&w.0)
+                .then_with(|| (col_idx, display_pos1).cmp(&(w.1, w.2)))
+                .is_lt()
+        }) {
+            worst_sub = Some((rel_delta, col_idx, display_pos1, p_aa, c_aa));
+        }
+    }
+
+    let worst_indel = find_worst_parent_relative_indel(h_table, parent, cand);
+    if let Some((indel_penalty, _, _, indel_label)) = worst_indel
+        && worst_sub.is_none_or(|(sub_delta, _, _, _, _)| indel_penalty < sub_delta)
+    {
+        return indel_label;
+    }
+    if let Some((rel_delta, _, pos1, p_aa, c_aa)) = worst_sub {
+        return format!(
+            "{}{pos1}{} ({rel_delta:+.2})",
+            p_aa.to_char(),
+            c_aa.to_char()
+        );
+    }
+    "WT".to_string()
+}
+
+fn resolve_authoritative_batch_parent(
+    h_table: &HoistedClusterEpistasisTable,
+    explicit_primary_cargo: Option<&[Residue]>,
+    batch_seqs: &[String],
+) -> Option<BatchSeqProjection> {
+    let c_len = h_table.centroid_residues.len();
+    if c_len == 0 {
+        return None;
+    }
+    let min_aligned_cols = u16::try_from((c_len / 4).clamp(1, 20)).unwrap_or(20);
+    if let Some(explicit_res) = explicit_primary_cargo {
+        let proj = project_batch_seq_onto_centroid(h_table, explicit_res);
+        if proj.aligned_positions >= min_aligned_cols
+            && proj.aligned_pct_id() >= MIN_BATCH_PARENT_CLADE_BRIDGE_PCT
+        {
+            return Some(proj);
+        }
+    }
+    let first_raw = batch_seqs.first()?;
+    let (_, first_res) = parse_labeled_construct_sequence(first_raw, 0).ok()?;
+    let proj = project_batch_seq_onto_centroid(h_table, &first_res);
+    (proj.aligned_positions > 0).then_some(proj)
+}
+
+/// Re-anchors `top_defect` on every non-outlier [`BatchRankingMode::ParentAnchored`] batch entry
+/// strictly relative to the single authoritative parent construct (`INV-W4C-BATCH-PARENT-DEFECT-2`),
+/// preventing constant centroid overhangs shared with WT from drowning out true point mutations.
+fn reanchor_parent_anchored_top_defects(
+    h_table: &HoistedClusterEpistasisTable,
+    explicit_primary_cargo: Option<&[Residue]>,
+    batch_seqs: &[String],
+    entries: &mut [ConstructBatchRankEntry],
+) {
+    if !entries
+        .iter()
+        .any(|e| !e.is_unaligned_outlier && e.ranking_mode == BatchRankingMode::ParentAnchored)
+    {
+        return;
+    }
+    let Some(parent) =
+        resolve_authoritative_batch_parent(h_table, explicit_primary_cargo, batch_seqs)
+    else {
+        return;
+    };
+    for entry in entries {
+        if entry.is_unaligned_outlier || entry.ranking_mode != BatchRankingMode::ParentAnchored {
+            continue;
+        }
+        let idx = usize::from(entry.construct_idx);
+        let Some(raw_seq) = batch_seqs.get(idx) else {
+            continue;
+        };
+        let Ok((_, cand_res)) = parse_labeled_construct_sequence(raw_seq, idx) else {
+            continue;
+        };
+        let cand = project_batch_seq_onto_centroid(h_table, &cand_res);
+        entry.top_defect = compute_parent_relative_top_defect(h_table, &parent, &cand);
+    }
 }

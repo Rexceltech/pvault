@@ -6,32 +6,408 @@
 //! total cargo-to-expressed 1-based coordinate rebasing (`CargoToExpressedFrame`) for N- and
 //! C-terminal built-in fusion constructs (`INV-W2A-THREE-PHASE-BIFURCATION-2`, `INV-W0-1`).
 
+use super::ChainAuditExecutionMode;
 use super::ChainEvolutionaryAnd3dExtras;
 use super::biology::ResolvedSignalPeptide;
 use super::motifs::PartitionedChainMotifs;
 use super::outcomes::{CladeEvalOutcome, RescueTrackOutcome};
+use crate::ExactMemberAnchor;
+use crate::ExactMemberMatchFrame;
 use crate::dto::ChainSurfaceAuditDto;
 use crate::linkers_orthologs::ChainDomainsAndLinkers;
+use crate::surface_and_rescue::ResolvedDualTrackTemplates;
 use pvault_core::biophysics::{
-    BuiltInFusionTagHit, CleavageMatureProfileDto, SignalPeptideProvenance, SolubleCoreCropDto,
-    TopologySpanDto, TopologySpanKind,
+    BuiltInFusionTagHit, CleavageMatureProfileDto, ExtremeCTagPolicy, FusionTagTerminus,
+    MIN_MATURE_CORE_LEN, ProteaseCutHit, SignalPeptideOverride, SignalPeptideProvenance,
+    SolubleCoreCropDto, TopologySpanDto, TopologySpanKind, detect_builtin_fusion_tag,
+    peel_chained_n_terminal_protease, scan_terminal_engineering_cassettes_with_policy,
+    signal_peptide_cleavage_pos,
 };
 use pvault_core::types::{
-    CentroidCol, CentroidCol0, Construct, ConstructPos1, ConstructSpan1, FrameProjection,
-    PolypeptideSlice, Pos0, Residue, SequenceTermini,
+    CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1,
+    FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SequenceTermini,
 };
 use pvault_query::colabfold::ParsedFastaChain;
+use pvault_query::service::colabfold::{ChainClusterHitCsr, ChainStructuralHitCsr};
+use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_storage::p3d::{LocalP3dMmapStorage, P3dPackedResidueTable, StructureVaultReader};
 use std::borrow::Cow;
 use std::ops::Range;
 
+/// Wootton & Federhen (1993) Shannon sequence entropy threshold (bits) below which a protein
+/// query or `.p3d` template is rejected as a zero-complexity homopolymer / cryo-EM poly-`ALA`
+/// backbone-only trace (`INV-W4C-POLYALA-ENTROPY-4`).
+pub(crate) const LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS: f64 = 0.5;
+
+/// Computes exact Wootton & Federhen (1993) Shannon sequence entropy (in bits, `f64`) from a
+/// stack-allocated 26-symbol [`Residue`] count histogram (`INV-W4C-POLYALA-ENTROPY-4`).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Construct and template lengths are bounded by <= u16::MAX (65_535), fitting losslessly in f64 mantissa"
+)]
+pub(crate) fn shannon_entropy_bits_from_counts(
+    counts: &[u32; Residue::COUNT],
+    total: usize,
+) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let inv_n = 1.0_f64 / (total as f64);
+    let mut entropy = 0.0_f64;
+    for &c in counts {
+        if c > 0 {
+            let p = f64::from(c) * inv_n;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy.max(0.0)
+}
+
+/// Computes Wootton & Federhen (1993) Shannon sequence entropy (in bits, `f64`) over `residues`
+/// in a single $O(N)$ pass with zero heap allocations (`INV-W4C-POLYALA-ENTROPY-4`).
+#[must_use]
+pub(crate) fn shannon_sequence_entropy_bits(residues: &[Residue]) -> f64 {
+    if residues.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; Residue::COUNT];
+    for &r in residues {
+        let idx = r.as_usize();
+        if let Some(slot) = counts.get_mut(idx) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    shannon_entropy_bits_from_counts(&counts, residues.len())
+}
+
+/// Returns `true` iff `residues` is empty or has Wootton & Federhen (1993) Shannon entropy
+/// `< 0.5` bits (`INV-W4C-POLYALA-ENTROPY-4`).
+#[inline]
+#[must_use]
+pub(crate) fn is_low_complexity_sequence(residues: &[Residue]) -> bool {
+    residues.is_empty()
+        || shannon_sequence_entropy_bits(residues) < LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS
+}
+
+/// Returns `true` iff `counts` (total length `n > 0`) violates either the `> 20%` `Residue::X`
+/// unmodeled-sidechain guard (`INV-W1A-X-GUARD-3LAYER-2`) or the Wootton & Federhen (1993)
+/// low-complexity guard $H(\mathbf{p}) < 0.5$ bits (`INV-W4C-POLYALA-ENTROPY-4`).
+///
+/// Exact Schur-concavity fast path: for any discrete distribution with maximum symbol probability
+/// `p_max <= 0.88`, binary entropy satisfies `H(p) >= H2(p_max) >= H2(0.88) ~= 0.52936 > 0.5` bits
+/// unconditionally, avoiding all `f64::log2` evaluations on normal proteins with zero approximation.
+#[inline]
+#[must_use]
+fn counts_are_unmodeled_or_low_complexity(counts: &[u32; Residue::COUNT], n: usize) -> bool {
+    let x_count = counts[Residue::X.as_usize()] as usize;
+    if x_count.saturating_mul(5) > n {
+        return true;
+    }
+    let max_count = counts.iter().copied().max().unwrap_or(0) as usize;
+    if max_count.saturating_mul(100) <= n.saturating_mul(88) {
+        return false;
+    }
+    shannon_entropy_bits_from_counts(counts, n) < LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS
+}
+
+/// Combined unmodeled-sidechain (`> 20%` `Residue::X`, `INV-W1A-X-GUARD-3LAYER-2`) and
+/// Wootton & Federhen (1993) low-complexity poly-`ALA` trace (`H < 0.5` bits,
+/// `INV-W4C-POLYALA-ENTROPY-4`) predicate over a residue slice in a single $O(N)$ pass.
+#[must_use]
+pub(crate) fn is_unmodeled_or_low_complexity_residues(residues: &[Residue]) -> bool {
+    let n = residues.len();
+    if n == 0 {
+        return true;
+    }
+    let mut counts = [0u32; Residue::COUNT];
+    for &r in residues {
+        let idx = r.as_usize();
+        if let Some(slot) = counts.get_mut(idx) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    counts_are_unmodeled_or_low_complexity(&counts, n)
+}
+
+/// Rejects unmodeled poly-`UNK` (`> 20%` `Residue::X`, `INV-W1A-X-GUARD-3LAYER-2`) and
+/// zero-complexity cryo-EM poly-`ALA` backbone traces (`H < 0.5` bits,
+/// `INV-W4C-POLYALA-ENTROPY-4`) post-load.
+#[inline]
+#[must_use]
+pub(crate) fn is_unmodeled_or_low_complexity_p3d_template(p3d_ctx: &PrecomputedCluster3d) -> bool {
+    let active = p3d_ctx.active_3d_residues();
+    let n = active.len().min(p3d_ctx.atoms0.len());
+    is_unmodeled_or_low_complexity_residues(&active[..n])
+}
+
+/// Zero-allocation pre-NeRF `.p3d` packed-sequence check using a pre-hoisted
+/// [`P3dPackedResidueTable`] to avoid repeated section-header validation inside hot loops
+/// (`INV-W1A-X-GUARD-3LAYER-2`, `INV-W4C-POLYALA-ENTROPY-4`).
+#[inline]
+#[must_use]
+pub(crate) fn is_unmodeled_or_low_complexity_p3d_chain_with_table(
+    packed_table: Option<&P3dPackedResidueTable<'_>>,
+    cid: P3dChainId,
+) -> bool {
+    let Some(table) = packed_table else {
+        return false;
+    };
+    let Ok((packed, len)) = table.chain_residues_packed(cid) else {
+        return false;
+    };
+    let n = usize::from(len);
+    if n == 0 {
+        return true;
+    }
+    let mut counts = [0u32; Residue::COUNT];
+    let _ = pvault_core::simd::visit_packed_residues_5bit(packed, len, |_idx, res| {
+        let idx = res.as_usize();
+        if let Some(slot) = counts.get_mut(idx) {
+            *slot = slot.saturating_add(1);
+        }
+        core::ops::ControlFlow::<()>::Continue(())
+    });
+    counts_are_unmodeled_or_low_complexity(&counts, n)
+}
+
+/// Zero-allocation pre-NeRF `.p3d` packed-sequence check returning `true` when `cid` has
+/// `> 20%` `Residue::X` (`INV-W1A-X-GUARD-3LAYER-2`) OR Wootton & Federhen (1993) Shannon
+/// entropy `< 0.5` bits (`INV-W4C-POLYALA-ENTROPY-4`). Returns `false` if packed residues are
+/// unavailable (deferring to [`is_unmodeled_or_low_complexity_p3d_template`] post-load).
+#[inline]
+#[must_use]
+pub(crate) fn is_unmodeled_or_low_complexity_p3d_chain_packed(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    cid: P3dChainId,
+) -> bool {
+    let table = p3d.packed_residue_table();
+    is_unmodeled_or_low_complexity_p3d_chain_with_table(table.as_ref(), cid)
+}
+
+/// Closed 1-byte classification of small terminal cassette stripping between `eval_chain` and
+/// `cargo_chain` (`INV-W4C-CARGO-NORM-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum CassetteStripKind {
+    #[default]
+    None = 0,
+    NTermOnly = 1,
+    CTermOnly = 2,
+    BothTermini = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<CassetteStripKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CassetteStripKind>>() == 1);
+
+impl CassetteStripKind {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_flags(stripped_n: bool, stripped_c: bool) -> Self {
+        match (stripped_n, stripped_c) {
+            (false, false) => Self::None,
+            (true, false) => Self::NTermOnly,
+            (false, true) => Self::CTermOnly,
+            (true, true) => Self::BothTermini,
+        }
+    }
+
+    /// Composes a cargo-frame [`ExactMemberMatchFrame`] into the containing `eval_chain` frame so
+    /// N-terminal small-cassette stripping preserves `INV-D1-EXACT-ANCHOR-4` and C-terminal
+    /// stripping preserves engineered `C-tag` (`EPEA`) detection in `chain_eval/mod.rs`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn compose_exact_match_frame(
+        self,
+        probe_frame: ExactMemberMatchFrame,
+    ) -> ExactMemberMatchFrame {
+        match self {
+            Self::None => probe_frame,
+            Self::NTermOnly | Self::BothTermini => ExactMemberMatchFrame::NTermCassetteShifted,
+            Self::CTermOnly => match probe_frame {
+                ExactMemberMatchFrame::NTermCassetteShifted => {
+                    ExactMemberMatchFrame::NTermCassetteShifted
+                }
+                ExactMemberMatchFrame::FullLengthVerbatim
+                | ExactMemberMatchFrame::CTermCassetteStripped => {
+                    ExactMemberMatchFrame::CTermCassetteStripped
+                }
+            },
+        }
+    }
+}
+
+/// Unified pre-search normalized chain pairing `eval_chain` (bifurcated only on built-in large
+/// fusions for exact `diagnostics_view.rs` compatibility) with `cargo_chain` (both large fusions
+/// and canonical small terminal cassettes stripped for cluster/novelty/3D template invariance,
+/// `INV-W4C-CARGO-NORM-1`).
+#[derive(Clone, Debug)]
+pub(crate) struct NormalizedChain {
+    pub(crate) eval_chain: ParsedFastaChain,
+    pub(crate) cargo_chain: ParsedFastaChain,
+    pub(crate) cargo_offset_in_eval: u16,
+    pub(crate) cassette_strip_kind: CassetteStripKind,
+    pub(crate) builtin_fusion: Option<BuiltInFusionTagHit>,
+}
+
+/// Clones a [`ResolvedDualTrackTemplates`] (`Arc::clone` on `primary_3d` + `Clone` on
+/// `afdb_disorder_track`) without modifying out-of-scope `surface_and_rescue.rs`.
+#[must_use]
+pub(crate) fn clone_dual_track(src: &ResolvedDualTrackTemplates) -> ResolvedDualTrackTemplates {
+    ResolvedDualTrackTemplates {
+        primary_3d: src.primary_3d.clone(),
+        afdb_disorder_track: src.afdb_disorder_track.clone(),
+    }
+}
+
+/// Pre-resolved per-chain 3D template entry produced once in Phase A (`resolve_chain_template_catalog`)
+/// and shared across Stage-5 PDB novelty (`multimer_novelty.rs`) and spine construction (`spine.rs`)
+/// with zero duplicate `NeRF` decodes (`INV-W4C-TEMPLATE-CATALOG-3`).
+pub(crate) struct ResolvedChainTemplateEntry {
+    pub(crate) dual_track: ResolvedDualTrackTemplates,
+    pub(crate) primary_exp_cid: Option<P3dChainId>,
+    pub(crate) experimental_cids: Vec<P3dChainId>,
+    pub(crate) eval_sp_override: SignalPeptideOverride,
+    pub(crate) eval_curated_stored_tm: Option<u8>,
+}
+
+/// Single-pass per-chain resolved 3D template catalog shared between `surface_audit` and
+/// `shared_pdb_assemblies` novelty (`INV-W4C-TEMPLATE-CATALOG-3`).
+#[derive(Default)]
+pub(crate) struct ResolvedTemplateCatalog {
+    pub(crate) entries: Vec<Option<ResolvedChainTemplateEntry>>,
+}
+
+/// Cohesive inputs for Phase A single-pass [`ResolvedTemplateCatalog`] construction
+/// (`INV-W4C-TEMPLATE-CATALOG-3`).
+pub(crate) struct TemplateCatalogBuildInput<'a> {
+    pub(crate) cargo_chains: &'a [ParsedFastaChain],
+    pub(crate) cassette_strip_kinds: &'a [CassetteStripKind],
+    pub(crate) chain_modes: &'a [ChainAuditExecutionMode],
+    pub(crate) primary_clusters: &'a ChainClusterHitCsr,
+    pub(crate) exact_member_anchors: &'a [Option<ExactMemberAnchor>],
+    pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
+    pub(crate) explicit_cid: Option<ClusterId>,
+}
+
+/// Expands a cargo-frame boolean mask into a containing `eval_chain` mask of length `eval_len` at
+/// 0-based start offset `offset0`.
+#[must_use]
+pub(crate) fn expand_bool_mask_at_offset(
+    cargo_mask: &[bool],
+    offset0: usize,
+    eval_len: usize,
+) -> Vec<bool> {
+    if offset0 == 0 && cargo_mask.len() == eval_len {
+        return cargo_mask.to_vec();
+    }
+    let mut out = vec![false; eval_len];
+    for (i, &flag) in cargo_mask.iter().enumerate() {
+        if flag && let Some(dst) = offset0.checked_add(i).and_then(|pos| out.get_mut(pos)) {
+            *dst = true;
+        }
+    }
+    out
+}
+
+/// Shifts 0-based cargo-frame residue indices by `+offset0` into `0..eval_len`.
+#[must_use]
+pub(crate) fn shift_usize_indices_at_offset(
+    indices: &[usize],
+    offset0: usize,
+    eval_len: usize,
+) -> Vec<usize> {
+    if offset0 == 0 {
+        return indices.iter().copied().filter(|&i| i < eval_len).collect();
+    }
+    indices
+        .iter()
+        .filter_map(|&i| {
+            let shifted = i.checked_add(offset0)?;
+            (shifted < eval_len).then_some(shifted)
+        })
+        .collect()
+}
+
+/// Iteratively peels any immediately downstream canonical N-terminal protease (e.g., `TEV`
+/// following `SUMO` `Ulp1` in `His6-SUMO-TEV-GFP`) ahead of cargo slicing so both homolog search
+/// and cleavage/N-degron diagnostics observe the innermost cleaved N-terminus
+/// (`INV-W1A-ITERATIVE-N-PEEL-3`).
+#[must_use]
+pub(crate) fn peel_builtin_n_fusion_hit(
+    residues: &[Residue],
+    mut hit: BuiltInFusionTagHit,
+) -> BuiltInFusionTagHit {
+    if hit.terminus != FusionTagTerminus::NTerm {
+        return hit;
+    }
+    let cargo_e0 = usize::from(hit.cargo_span_1based.end_1based()).min(residues.len());
+    let peeled = peel_chained_n_terminal_protease(
+        residues,
+        ProteaseCutHit {
+            label: hit.protease_label,
+            motif_start: hit.scissile_cut_0based,
+            scissile_cut: hit.scissile_cut_0based,
+            motif_recognition_end: hit.motif_recognition_end_0based,
+        },
+        cargo_e0,
+    );
+    if peeled.motif_recognition_end > hit.motif_recognition_end_0based
+        && let Ok(new_s1) = u16::try_from(peeled.motif_recognition_end.saturating_add(1))
+        && let Ok(new_e1) = u16::try_from(cargo_e0)
+        && let Some(new_span) = ConstructSpan1::from_raw_1based(new_s1, new_e1)
+    {
+        hit.protease_label = peeled.label;
+        hit.scissile_cut_0based = peeled.scissile_cut;
+        hit.motif_recognition_end_0based = peeled.motif_recognition_end;
+        hit.cargo_span_1based = new_span;
+    }
+    hit
+}
+
+/// Vault-independent cargo subslice extractor for cold modal batch seeding
+/// (`INV-W4C-BATCH-PARENT-DEFECT-2`), stripping both built-in large fusion tags and canonical small
+/// terminal affinity/protease cassettes (excluding ambiguous standalone `EPEA`) while preserving
+/// `>= MIN_MATURE_CORE_LEN` (`30 aa`).
+#[must_use]
+pub(crate) fn normalize_sequence_for_batch_seeding(residues: &[Residue]) -> &[Residue] {
+    if residues.len() < MIN_MATURE_CORE_LEN {
+        return residues;
+    }
+    let poly = PolypeptideSlice::full_length(residues);
+    let mut sub = residues;
+    if let Some(hit) = detect_builtin_fusion_tag(poly, SignalPeptideOverride::Predicted)
+        .map(|h| peel_builtin_n_fusion_hit(residues, h))
+    {
+        let s0 = usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1));
+        let e0 = usize::from(hit.cargo_span_1based.end_1based()).min(residues.len());
+        if e0.saturating_sub(s0) >= MIN_MATURE_CORE_LEN {
+            sub = &residues[s0..e0];
+        }
+    }
+    let outer_sp = signal_peptide_cleavage_pos(PolypeptideSlice::full_length(sub));
+    let scan = scan_terminal_engineering_cassettes_with_policy(
+        sub,
+        outer_sp,
+        ExtremeCTagPolicy::SuppressExactWildType,
+    );
+    let s0 = scan.n_synthetic_end.min(sub.len());
+    let e0 = scan.c_synthetic_start.min(sub.len()).max(s0);
+    if e0.saturating_sub(s0) >= MIN_MATURE_CORE_LEN {
+        &sub[s0..e0]
+    } else {
+        sub
+    }
+}
+
 /// Extreme C-terminal 4-aa `CaptureSelect` `C-tag` motif (`EPEA`).
-pub(super) const EXTREME_CTAG_EPEA: [Residue; 4] = [Residue::E, Residue::P, Residue::E, Residue::A];
+pub(crate) const EXTREME_CTAG_EPEA: [Residue; 4] = [Residue::E, Residue::P, Residue::E, Residue::A];
 
 /// Returns `true` iff `query` ends with `EPEA` AND its last 4 residues align 1-to-1 flush to
 /// `homolog`'s extreme C-terminus with zero overhang and `>= 75%` (`>= 3 / 4`) residue identity
 /// (`INV-W1A-CONSERVED-CTAG-4`).
 #[must_use]
-pub(super) fn is_flush_conserved_cterm_epea(query: &[Residue], homolog: &[Residue]) -> bool {
+pub(crate) fn is_flush_conserved_cterm_epea(query: &[Residue], homolog: &[Residue]) -> bool {
     let q_len = query.len();
     let h_len = homolog.len();
     if q_len < 4 || h_len < 4 || query[(q_len - 4)..] != EXTREME_CTAG_EPEA {
