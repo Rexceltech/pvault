@@ -1,24 +1,21 @@
 //! Vault Header Annotation, `.pdom` Inter-Domain Linker, Clade $N_{\text{eff}}$, & Soluble Backup Ortholog Resolution
 //! (`pvault_query::service::audit::linkers_orthologs`).
 
-use super::chain_eval::PrecomputedChainSpine;
-use super::domak_3d::segment_construct_domains_domak_3d;
-use super::dto::{
-    ConstructDomainSource, ConstructDomainSpanDto, ConstructTemplateMutationDto, OrthologBackupDto,
-};
-use super::projection::AtomConstructProjection;
+use crate::chain_eval::PrecomputedChainSpine;
+use crate::domak_3d::segment_construct_domains_domak_3d;
+use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto, ConstructTemplateMutationDto};
+use crate::projection::AtomConstructProjection;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::nerf::dist_sq;
 use pvault_core::biophysics::{
-    AaComposition, BiophysicsSummaryDto, ConstructCompartmentIntent, InterDomainLinkerAuditDto,
+    AaComposition, ConstructCompartmentIntent, InterDomainLinkerAuditDto,
     audit_inter_domain_linkers_with_optional_ca,
 };
 use pvault_core::blosum::BLOSUM62_SCORES;
-use pvault_core::search::align_dp::{AlignerScratch, align_pct_id_pass1};
 use pvault_core::types::{
     Canonical, CanonicalPos1, ClusterId, Construct, ConstructSpan1, EcNumber, FamilyId,
     FrameProjection, Member, MemberPos0, PolymerGapRun, Residue, SecondaryStructure, SeqId,
-    SequenceTermini, SubcellularLocation, TaxId, canonicalize_polymer_gap_runs, polymer_sep_slice,
+    SubcellularLocation, canonicalize_polymer_gap_runs, polymer_sep_slice,
 };
 use pvault_query::colabfold::{
     MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle,
@@ -38,15 +35,15 @@ use pvault_storage::pdom::{extract_uniprot_protein_stem, is_canonical_uniprot_ac
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
 
-pub(super) struct ChainVaultAnnotations {
-    pub(super) matched_accession: Option<String>,
-    pub(super) matched_seq_id: Option<u32>,
-    pub(super) cluster_id: Option<u32>,
-    pub(super) family_name: Option<String>,
-    pub(super) compartment_hints: Vec<String>,
+pub(crate) struct ChainVaultAnnotations {
+    pub(crate) matched_accession: Option<String>,
+    pub(crate) matched_seq_id: Option<u32>,
+    pub(crate) cluster_id: Option<u32>,
+    pub(crate) family_name: Option<String>,
+    pub(crate) compartment_hints: Vec<String>,
 }
 
-pub(super) fn extract_chain_header_annotations(
+pub(crate) fn extract_chain_header_annotations(
     chain: &ParsedFastaChain,
     compartment_hints: &mut Vec<String>,
     cofactor_hints: &mut Vec<String>,
@@ -89,9 +86,9 @@ struct ResolvedDomainRecord {
 }
 
 #[derive(Clone)]
-pub(super) struct LabeledDomainSpan {
-    pub(super) span: [u16; 2],
-    pub(super) family_name: Option<String>,
+pub(crate) struct LabeledDomainSpan {
+    pub(crate) span: [u16; 2],
+    pub(crate) family_name: Option<String>,
 }
 
 fn resolve_family_name_in_reader<S: VaultStorage>(
@@ -509,24 +506,24 @@ fn brick_slice_is_conserved(parent_slice: &[Residue], brick_seq: &[Residue]) -> 
     mapped * 5 >= min_len * 3 && conserved * 2 >= mapped
 }
 
-pub(super) struct PreDomakPdomResult {
-    pub(super) spans: Vec<LabeledDomainSpan>,
-    pub(super) sea_spans: Vec<pvault_core::types::ConstructSpan1>,
-    pub(super) cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
-    pub(super) has_outer_membrane_beta_barrel: bool,
-    pub(super) has_ig_domain: bool,
-    pub(super) has_cytochrome_c_domain: bool,
+pub(crate) struct PreDomakPdomResult {
+    pub(crate) spans: Vec<LabeledDomainSpan>,
+    pub(crate) sea_spans: Vec<pvault_core::types::ConstructSpan1>,
+    pub(crate) cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
+    pub(crate) has_outer_membrane_beta_barrel: bool,
+    pub(crate) has_ig_domain: bool,
+    pub(crate) has_cytochrome_c_domain: bool,
 }
 
-pub(super) struct ChainDomainsAndLinkers {
-    pub(super) domains: Vec<ConstructDomainSpanDto>,
-    pub(super) pdom_sea_spans: Vec<pvault_core::types::ConstructSpan1>,
-    pub(super) pdom_cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
-    pub(super) pdom_has_outer_membrane_beta_barrel: bool,
-    pub(super) pdom_has_ig_domain: bool,
-    pub(super) pdom_has_cytochrome_c_domain: bool,
-    pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
-    pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
+pub(crate) struct ChainDomainsAndLinkers {
+    pub(crate) domains: Vec<ConstructDomainSpanDto>,
+    pub(crate) pdom_sea_spans: Vec<pvault_core::types::ConstructSpan1>,
+    pub(crate) pdom_cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
+    pub(crate) pdom_has_outer_membrane_beta_barrel: bool,
+    pub(crate) pdom_has_ig_domain: bool,
+    pub(crate) pdom_has_cytochrome_c_domain: bool,
+    pub(crate) template_mutations: Vec<ConstructTemplateMutationDto>,
+    pub(crate) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
 }
 
 #[inline]
@@ -669,7 +666,7 @@ fn has_non_tag_downstream_cargo(
 /// Deterministic `.pdom`-backed N-terminal large solubility fusion tag detector (`SUMO`, `MBP`,
 /// compound `GST_N`+`GST_C`) gated strictly on N-terminal placement + canonical downstream
 /// protease cleavage + `>= 30 aa` non-tag downstream cargo (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
-pub(super) fn detect_deterministic_large_n_fusion_tag(
+pub(crate) fn detect_deterministic_large_n_fusion_tag(
     construct_slice: pvault_core::types::PolypeptideSlice<'_>,
     sp_override: pvault_core::biophysics::SignalPeptideOverride,
     pdom_spans: &[LabeledDomainSpan],
@@ -775,7 +772,7 @@ pub(super) fn detect_deterministic_large_n_fusion_tag(
 /// vault-independent [`pvault_core::biophysics::BuiltInFusionTagHit`] and falling back to
 /// `.pdom`-backed [`detect_deterministic_large_n_fusion_tag`] **strictly** when
 /// `builtin_fusion.is_none()` (`INV-W2A-PRESEARCH-FUSION-1`).
-pub(super) fn resolve_large_n_fusion_tag(
+pub(crate) fn resolve_large_n_fusion_tag(
     builtin_fusion: Option<pvault_core::biophysics::BuiltInFusionTagHit>,
     construct_slice: pvault_core::types::PolypeptideSlice<'_>,
     sp_override: pvault_core::biophysics::SignalPeptideOverride,
@@ -1115,7 +1112,7 @@ fn extract_pre_domak_pdom_annotations(pdom_spans: &[LabeledDomainSpan]) -> PreDo
     }
 }
 
-pub(super) fn normalize_non_overlapping_labeled_domains(
+pub(crate) fn normalize_non_overlapping_labeled_domains(
     raw_spans: Vec<LabeledDomainSpan>,
     seq_len: usize,
 ) -> Vec<LabeledDomainSpan> {
@@ -1181,18 +1178,18 @@ const MIN_TEMPLATE_IDENTITY_PCT: usize = 90;
 const MAX_TEMPLATE_SUBSTITUTIONS: usize = 8;
 
 #[derive(Copy, Clone)]
-pub(super) struct DomainEvalChainContext<'a> {
-    pub(super) matched_seq_id: Option<u32>,
-    pub(super) matched_accession: Option<&'a str>,
-    pub(super) seeded_unique_member_sid: Option<SeqId>,
-    pub(super) exact_member_sid: Option<SeqId>,
-    pub(super) intent: ConstructCompartmentIntent,
-    pub(super) cluster_hits: &'a [TransitiveClusterHit],
+pub(crate) struct DomainEvalChainContext<'a> {
+    pub(crate) matched_seq_id: Option<u32>,
+    pub(crate) matched_accession: Option<&'a str>,
+    pub(crate) seeded_unique_member_sid: Option<SeqId>,
+    pub(crate) exact_member_sid: Option<SeqId>,
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) cluster_hits: &'a [TransitiveClusterHit],
 }
 
 impl<'a> DomainEvalChainContext<'a> {
-    pub(super) fn from_audit(
-        input: &super::chain_eval::SingleChainAuditInput<'a>,
+    pub(crate) fn from_audit(
+        input: &crate::chain_eval::SingleChainAuditInput<'a>,
         annotations: &'a ChainVaultAnnotations,
     ) -> Self {
         Self {
@@ -1673,7 +1670,7 @@ struct DomainProjectionSpec<'a> {
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    pub(super) fn is_header_sid_homologous_to_construct(
+    pub(crate) fn is_header_sid_homologous_to_construct(
         self,
         sid: SeqId,
         construct_residues: &[Residue],
@@ -1908,7 +1905,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Stage 1 (pre-crop / pre-cleavage): resolves pre-DOMAK `.pdom` Pfam domains across the
     /// primary match and (on multi-domain chimeras) across all `domain_cover` windows, rebasing
     /// window-local spans by `+ win_s0` (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
-    pub(super) fn resolve_pre_domak_pdom_domains(
+    pub(crate) fn resolve_pre_domak_pdom_domains(
         self,
         chain: &ParsedFastaChain,
         ctx: DomainEvalChainContext<'_>,
@@ -1939,7 +1936,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         if domain_cover.len() > 1 {
             let windows =
-                super::chain_eval::compute_domain_cover_windows(domain_cover, chain.residues.len());
+                crate::chain_eval::compute_domain_cover_windows(domain_cover, chain.residues.len());
             for (&hit, &(win_s0, win_e0)) in domain_cover.iter().zip(&windows) {
                 if win_e0 <= win_s0 {
                     continue;
@@ -1989,7 +1986,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Stage 2 (post-cleavage): runs DOMAK 3D segmentation when `.pdom` has `< 2` domains,
     /// normalizes domain DTOs, evaluates inter-domain linkers bounded by `target_core_bounds`,
     /// and computes template point mutations.
-    pub(super) fn finalize_chain_domains_and_linkers(
+    pub(crate) fn finalize_chain_domains_and_linkers(
         self,
         chain: &ParsedFastaChain,
         ctx: DomainEvalChainContext<'_>,
@@ -2069,7 +2066,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     /// Computes exact point substitutions relative to `matched_seq_id` under `INV-SCHEMATIC-3`:
     /// identity >= 90%, <= 8 substitutions, and zero internal indels in the aligned core.
-    pub(super) fn evaluate_chain_template_mutations(
+    pub(crate) fn evaluate_chain_template_mutations(
         self,
         construct_residues: &[Residue],
         matched_seq_id: Option<u32>,
@@ -2576,7 +2573,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         member_spans
     }
 
-    pub(super) fn resolve_chain_vault_annotations(
+    pub(crate) fn resolve_chain_vault_annotations(
         self,
         chain: &ParsedFastaChain,
         top_hit: Option<&TransitiveClusterHit>,
@@ -2654,160 +2651,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
-    fn prescan_cluster_backup_orthologs(
-        self,
-        cluster_id: ClusterId,
-        q_mature_len: u32,
-        paired_tax_ids: &[TaxId],
-    ) -> Vec<BackupOrthologPrescanEntry> {
-        const MAX_SIGNAL_PEPTIDE_HEADROOM_AA: u64 = 48;
-        let view = self.reader().index_view();
-        let meta = self.reader().metadata();
-        let range = view.cluster_seq_id_range(cluster_id);
-        if range.is_empty() || q_mature_len == 0 {
-            return Vec::new();
-        }
-        let q_mat_u64 = u64::from(q_mature_len);
-        let min_raw_x100 = q_mat_u64 * 85;
-        let max_raw_x100 = q_mat_u64 * 115 + MAX_SIGNAL_PEPTIDE_HEADROOM_AA * 100;
-        let first_raw_sid = range.start;
-        let mut prescan = Vec::with_capacity(96);
-        for raw_sid in range.take(96) {
-            let Some(sid) = SeqId::new(raw_sid) else {
-                continue;
-            };
-            if is_excluded_ortholog_taxonomy(meta, sid) {
-                continue;
-            }
-            let termini = self.reader().seq_termini_at(sid);
-            if !termini.is_both_intact() {
-                continue;
-            }
-            let Some(entry) = view.seq_entry(sid) else {
-                continue;
-            };
-            let cand_len_x100 = u64::from(entry.seq_len) * 100;
-            if cand_len_x100 < min_raw_x100 || cand_len_x100 > max_raw_x100 {
-                continue;
-            }
-            let (pct_id_to_centroid, cov_to_centroid) = if raw_sid == first_raw_sid {
-                (100u8, 100u8)
-            } else {
-                (entry.pct_id_to_centroid, entry.cov_to_centroid)
-            };
-            if cov_to_centroid < 80 {
-                continue;
-            }
-            let in_paired_species = !paired_tax_ids.is_empty()
-                && meta
-                    .species_tax_id_for_seq(sid)
-                    .is_some_and(|tid| paired_tax_ids.binary_search(&tid).is_ok());
-            prescan.push(BackupOrthologPrescanEntry {
-                sid,
-                termini,
-                pct_id_to_centroid,
-                in_paired_species,
-            });
-        }
-        if !paired_tax_ids.is_empty() {
-            prescan.sort_by_key(|c| !c.in_paired_species);
-        }
-        prescan
-    }
-
-    pub(super) fn collect_cluster_backup_orthologs(
-        self,
-        top_hit: &TransitiveClusterHit,
-        query_slice: pvault_core::types::PolypeptideSlice<'_>,
-        ctx: BackupOrthologQueryCtx<'_>,
-    ) -> BackupOrthologCollection {
-        let query_residues = query_slice.residues();
-        if top_hit.cov_query < 80
-            || query_residues.is_empty()
-            || self.reader().entity_kind() != pvault_core::types::VaultEntityKind::FullLengthProtein
-        {
-            return BackupOrthologCollection::default();
-        }
-        let q_mature_len = ctx.q_mature_len;
-        if q_mature_len == 0 {
-            return BackupOrthologCollection::default();
-        }
-        let prescan = self.prescan_cluster_backup_orthologs(
-            top_hit.cluster_id,
-            q_mature_len,
-            ctx.paired_tax_ids,
-        );
-        if prescan.is_empty() {
-            return BackupOrthologCollection::default();
-        }
-        let meta = self.reader().metadata();
-        let mut cluster_cache = None;
-        let mut seq_scratch = Vec::new();
-        let mut align_scratch = AlignerScratch::new();
-        let mut raw_candidates = Vec::new();
-        let mut decoded_count = 0usize;
-        for cand in prescan {
-            if decoded_count >= 24 {
-                break;
-            }
-            if self
-                .reader()
-                .decode_sequence_with_cluster_cache(cand.sid, &mut cluster_cache, &mut seq_scratch)
-                .is_err()
-            {
-                continue;
-            }
-            decoded_count += 1;
-            if seq_scratch == query_residues {
-                continue;
-            }
-            let cand_poly =
-                pvault_core::types::PolypeptideSlice::with_termini(&seq_scratch, cand.termini);
-            let cand_sp_len = pvault_core::biophysics::resolve_signal_peptide_residues(
-                cand_poly,
-                pvault_core::biophysics::SignalPeptideOverride::Predicted,
-            )
-            .cleavage_end;
-            let cand_mature_len = u32::try_from(seq_scratch.len())
-                .unwrap_or(u32::MAX)
-                .saturating_sub(u32::from(cand_sp_len));
-            if !is_within_ortholog_mature_length_window(cand_mature_len, q_mature_len) {
-                continue;
-            }
-            let bio = BiophysicsSummaryDto::from_polypeptide(cand_poly);
-            if is_non_improving_backup_ortholog(ctx.q_bio, &bio) {
-                continue;
-            }
-            let pct_id_to_query =
-                align_pct_id_pass1(query_residues, &seq_scratch, &mut align_scratch);
-            let sequence: String = seq_scratch
-                .iter()
-                .map(|r| char::from(r.to_ascii_upper()))
-                .collect();
-            raw_candidates.push(BackupOrthologCandidate {
-                sid: cand.sid,
-                pct_id_to_centroid: cand.pct_id_to_centroid,
-                pct_id_to_query,
-                in_paired_species: cand.in_paired_species,
-                len_diff: cand_mature_len.abs_diff(q_mature_len),
-                bio,
-                sequence,
-            });
-        }
-        let q_gravy = ctx.q_bio.gravy;
-        raw_candidates.sort_by(|a, b| compare_backup_ortholog_candidates(q_gravy, a, b));
-        let top_in_paired_species = raw_candidates.first().is_some_and(|c| c.in_paired_species);
-        BackupOrthologCollection {
-            orthologs: format_top_backup_orthologs(meta, raw_candidates),
-            top_in_paired_species,
-        }
-    }
-
     #[expect(
         clippy::cast_precision_loss,
         reason = "MSA cluster and row counts are bounded by 16_384, well within f32 exact mantissa"
     )]
-    pub(super) fn compute_chain_homolog_count_and_neff(
+    pub(crate) fn compute_chain_homolog_count_and_neff(
         self,
         cluster_hits: &[TransitiveClusterHit],
         bundle_opt: Option<&SynthesizedMsaBundle>,
@@ -2890,182 +2738,4 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let raw = sum_neff.clamp(1.0, (total_members as f32).max(1.0));
         (total_members, (raw * 10.0).round() / 10.0)
     }
-}
-
-/// NCBI `TaxID` for `"synthetic construct"` excluded from backup ortholog recommendations
-/// (`INV-W1B-BUFFER-ORTHOLOG-8`).
-pub(crate) const TAX_ID_SYNTHETIC_CONSTRUCT: u32 = 32630;
-/// NCBI `TaxID` for `"unidentified"` excluded from backup ortholog recommendations
-/// (`INV-W1B-BUFFER-ORTHOLOG-8`).
-pub(crate) const TAX_ID_UNIDENTIFIED: u32 = 32644;
-
-#[inline]
-#[must_use]
-pub(crate) const fn is_excluded_ortholog_tax_id(tax_id: u32) -> bool {
-    matches!(tax_id, TAX_ID_SYNTHETIC_CONSTRUCT | TAX_ID_UNIDENTIFIED)
-}
-
-#[inline]
-#[must_use]
-pub(crate) const fn is_within_ortholog_mature_length_window(
-    cand_mature_len: u32,
-    query_mature_len: u32,
-) -> bool {
-    if query_mature_len == 0 {
-        return false;
-    }
-    let c100 = (cand_mature_len as u64) * 100;
-    let q = query_mature_len as u64;
-    c100 >= q * 85 && c100 <= q * 115
-}
-
-fn is_excluded_ortholog_taxonomy(
-    meta: &pvault_storage::metadata::MetadataIndex,
-    sid: SeqId,
-) -> bool {
-    if let Some(tid) = meta.seq_tax_id(sid)
-        && is_excluded_ortholog_tax_id(tid.get())
-    {
-        return true;
-    }
-    if let Some(stid) = meta.species_tax_id_for_seq(sid)
-        && is_excluded_ortholog_tax_id(stid.get())
-    {
-        return true;
-    }
-    if meta.seq_tax_id(sid).is_none()
-        && let Ok((_, desc)) = meta.get_header(sid)
-        && let Some(os) = extract_bracket_tag(&desc, "OS=")
-    {
-        let lower = os.to_ascii_lowercase();
-        if lower.contains("synthetic construct") || lower == "unidentified" {
-            return true;
-        }
-    }
-    false
-}
-
-#[derive(Copy, Clone)]
-pub(super) struct BackupOrthologQueryCtx<'a> {
-    pub(super) q_bio: &'a BiophysicsSummaryDto,
-    pub(super) q_mature_len: u32,
-    pub(super) paired_tax_ids: &'a [TaxId],
-}
-
-#[derive(Default)]
-pub(super) struct BackupOrthologCollection {
-    pub(super) orthologs: Vec<OrthologBackupDto>,
-    pub(super) top_in_paired_species: bool,
-}
-
-#[derive(Copy, Clone)]
-struct BackupOrthologPrescanEntry {
-    sid: SeqId,
-    termini: SequenceTermini,
-    pct_id_to_centroid: u8,
-    in_paired_species: bool,
-}
-
-pub(crate) struct BackupOrthologCandidate {
-    pub(crate) sid: SeqId,
-    pub(crate) pct_id_to_centroid: u8,
-    pub(crate) pct_id_to_query: Option<u8>,
-    pub(crate) in_paired_species: bool,
-    pub(crate) len_diff: u32,
-    pub(crate) bio: BiophysicsSummaryDto,
-    pub(crate) sequence: String,
-}
-
-const CONSERVED_ORTHOLOG_MIN_PCT_ID: u8 = 50;
-
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "Kyte-Doolittle GRAVY lies in [-4.5, +4.5], so (q_gravy - cand_gravy + 1e-5).clamp(0.0, 9.0) * 10.0 lies in [0.0, 90.0] <= u8::MAX"
-)]
-fn gravy_improvement_step_0p10(q_gravy: f32, cand_gravy: f32) -> u8 {
-    ((q_gravy - cand_gravy + 1e-5).clamp(0.0, 9.0) * 10.0).floor() as u8
-}
-
-pub(crate) fn compare_backup_ortholog_candidates(
-    q_gravy: f32,
-    a: &BackupOrthologCandidate,
-    b: &BackupOrthologCandidate,
-) -> core::cmp::Ordering {
-    let a_id = a.pct_id_to_query.unwrap_or(0);
-    let b_id = b.pct_id_to_query.unwrap_or(0);
-    let a_conserved = a_id >= CONSERVED_ORTHOLOG_MIN_PCT_ID;
-    let b_conserved = b_id >= CONSERVED_ORTHOLOG_MIN_PCT_ID;
-    let a_gravy_step = gravy_improvement_step_0p10(q_gravy, a.bio.gravy);
-    let b_gravy_step = gravy_improvement_step_0p10(q_gravy, b.bio.gravy);
-
-    a.bio
-        .tm_helices
-        .cmp(&b.bio.tm_helices)
-        .then_with(|| b.in_paired_species.cmp(&a.in_paired_species))
-        .then_with(|| b_conserved.cmp(&a_conserved))
-        .then_with(|| a.bio.cys_count.cmp(&b.bio.cys_count))
-        .then_with(|| b_gravy_step.cmp(&a_gravy_step))
-        .then_with(|| b_id.cmp(&a_id))
-        .then_with(|| a.bio.gravy.total_cmp(&b.bio.gravy))
-        .then_with(|| a.len_diff.cmp(&b.len_diff))
-        .then_with(|| b.pct_id_to_centroid.cmp(&a.pct_id_to_centroid))
-        .then_with(|| a.sid.cmp(&b.sid))
-}
-
-const GRAVY_EPS: f32 = 1e-5;
-
-#[inline]
-pub(crate) fn is_non_improving_backup_ortholog(
-    q_bio: &BiophysicsSummaryDto,
-    cand_bio: &BiophysicsSummaryDto,
-) -> bool {
-    if !q_bio.gravy.is_finite() || !cand_bio.gravy.is_finite() {
-        return true;
-    }
-    if cand_bio.tm_helices > 0 || cand_bio.gravy > 0.15 + GRAVY_EPS {
-        return true;
-    }
-    if cand_bio.cys_count > q_bio.cys_count || cand_bio.gravy > q_bio.gravy + 0.05 + GRAVY_EPS {
-        return true;
-    }
-    let strictly_improves = q_bio.tm_helices > 0
-        || cand_bio.cys_count < q_bio.cys_count
-        || cand_bio.gravy <= q_bio.gravy - 0.05 + GRAVY_EPS;
-    !strictly_improves
-}
-
-fn format_top_backup_orthologs(
-    meta: &pvault_storage::metadata::MetadataIndex,
-    raw_candidates: Vec<BackupOrthologCandidate>,
-) -> Vec<OrthologBackupDto> {
-    raw_candidates
-        .into_iter()
-        .take(3)
-        .map(|cand| {
-            let raw_sid = cand.sid.get();
-            let (accession, desc) = meta
-                .get_header(cand.sid)
-                .unwrap_or_else(|_| (format!("seq_{raw_sid}"), String::new()));
-            let taxon_label = meta
-                .seq_tax_id(cand.sid)
-                .map(|tid| meta.taxon_display_label(tid))
-                .or_else(|| extract_bracket_tag(&desc, "OS="))
-                .unwrap_or_else(|| "Homolog".to_owned());
-            OrthologBackupDto {
-                seq_id: raw_sid,
-                accession,
-                taxon_label,
-                seq_len: cand.sequence.len(),
-                pct_id_to_centroid: cand.pct_id_to_centroid,
-                pct_id_to_query: cand.pct_id_to_query,
-                tm_helices: cand.bio.tm_helices,
-                gravy: cand.bio.gravy,
-                cys_count: cand.bio.cys_count,
-                aliphatic_index: cand.bio.aliphatic_index,
-                sequence: cand.sequence,
-            }
-        })
-        .collect()
 }

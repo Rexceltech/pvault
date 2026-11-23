@@ -543,6 +543,93 @@ fn phase_a_distinct_paralogs_same_cluster_remain_uncollapsed_and_emit_competitio
     );
 }
 
+fn build_phase_a_asymmetric_test_report(
+    svc: &VaultService<LocalMmapStorage>,
+    fasta: &str,
+    parsed: TolerantParsedChains,
+) -> ConstructAuditReportDto {
+    let mut query = ConstructAuditQuery::new(fasta);
+    query.intent = ConstructCompartmentIntent::Cytosolic;
+    let primary_clusters = crate::AuditSvc(svc)
+        .search_audit_chain_clusters(
+            &parsed.chains,
+            &[],
+            None,
+            None,
+            query.pass_mode,
+            query.candidate_seqs,
+        )
+        .expect("clusters");
+    let partition =
+        crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&parsed.chains);
+    let empty_hits = pvault_query::service::colabfold::ChainStructuralHitCsr::default();
+    let mut spines = crate::AuditSvc(svc).precompute_chain_spines(
+        &crate::chain_eval::AssemblyInterfaceMaskInput {
+            parsed_chains: &parsed.chains,
+            cargo_chains: &parsed.chains,
+            cargo_offsets_in_eval: &[],
+            cassette_strip_kinds: &[],
+            shared_pdb_assemblies: &[],
+            resolved_assembly_chains: &std::collections::BTreeMap::new(),
+            partition: &partition,
+            per_chain_hits: &empty_hits,
+            template_catalog: None,
+        },
+        &primary_clusters.clusters,
+        &primary_clusters.exact_member_anchors,
+        None,
+        &[],
+    );
+    spines[1].quaternary_interface_mask[14] = true;
+    spines[2].quaternary_interface_mask[14] = true;
+
+    let (mut chains, mut diagnostics, mut post_crop_diagnostics, mut primary_hoisted) =
+        (Vec::new(), Vec::new(), Vec::new(), None);
+    let core_in = crate::AuditCoreInput {
+        parsed_chains: &parsed.chains,
+        eval_chains: &parsed.chains,
+        cargo_chains: &parsed.chains,
+        cargo_offsets_in_eval: &[],
+        cassette_strip_kinds: &[],
+        builtin_fusions: &[],
+        chain_modes: &[],
+        primary_clusters: &primary_clusters.clusters,
+        exact_member_anchors: &primary_clusters.exact_member_anchors,
+        primary_bundles: &[],
+        per_chain_hits: &empty_hits,
+        paired_msa: None,
+        precomputed_paired: None,
+        query: &query,
+        explicit_cid: None,
+        seeded_unique_member_sid: None,
+    };
+    let mut diag_out = crate::ReportDiagnosticOutputs {
+        diagnostics: &mut diagnostics,
+        post_crop_diagnostics: &mut post_crop_diagnostics,
+    };
+    crate::AuditSvc(svc).evaluate_all_audit_chains(
+        &core_in,
+        &crate::AuditChainsEvalContext {
+            partition: &partition,
+            chain_spines: &spines,
+            paired_tax_ids: &[],
+            stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Homomer,
+        },
+        &mut chains,
+        &mut diag_out,
+        &mut primary_hoisted,
+    );
+    diagnostics.extend(parsed.diagnostics);
+    let mut report = ConstructAuditReportDto {
+        diagnostics,
+        post_crop_diagnostics,
+        chains,
+        ..ConstructAuditReportDto::default()
+    };
+    crate::fasta_input::recompute_report_counts_and_sort(&mut report);
+    report
+}
+
 #[test]
 fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isolation() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -567,81 +654,7 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
             .any(|d| d.chain_id == Some(1) && d.code == "NON_IUPAC_CHARACTERS_STRIPPED")
     );
 
-    let mut query = ConstructAuditQuery::new(&fasta);
-    // Cytosolic intent avoids signal-peptide Warning so Chain #1's only Warning is InputValidation
-    // and Chain #1 vs #2 differ cleanly in SurfaceAndDisulfide (Cys15 exposed Info vs masked Pass).
-    query.intent = ConstructCompartmentIntent::Cytosolic;
-    let primary_clusters = crate::AuditSvc(&svc)
-        .search_audit_chain_clusters(
-            &parsed.chains,
-            &[],
-            None,
-            None,
-            query.pass_mode,
-            query.candidate_seqs,
-        )
-        .expect("clusters");
-    let partition =
-        crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&parsed.chains);
-    let empty_hits = pvault_query::service::colabfold::ChainStructuralHitCsr::default();
-    let mut spines = crate::AuditSvc(&svc).precompute_chain_spines(
-        &crate::chain_eval::AssemblyInterfaceMaskInput {
-            parsed_chains: &parsed.chains,
-            shared_pdb_assemblies: &[],
-            resolved_assembly_chains: &std::collections::BTreeMap::new(),
-            partition: &partition,
-            per_chain_hits: &empty_hits,
-        },
-        &primary_clusters.clusters,
-        &primary_clusters.exact_member_anchors,
-        None,
-        &[],
-    );
-    // Inject an asymmetric quaternary interface mask covering Cys15 (index 14) on Chains #2 and #3 ONLY!
-    spines[1].quaternary_interface_mask[14] = true;
-    spines[2].quaternary_interface_mask[14] = true;
-
-    let (mut chains, mut diagnostics, mut post_crop_diagnostics, mut primary_hoisted) =
-        (Vec::new(), Vec::new(), Vec::new(), None);
-    let core_in = crate::AuditCoreInput {
-        parsed_chains: &parsed.chains,
-        eval_chains: &parsed.chains,
-        builtin_fusions: &[],
-        chain_modes: &[],
-        primary_clusters: &primary_clusters.clusters,
-        exact_member_anchors: &primary_clusters.exact_member_anchors,
-        primary_bundles: &[],
-        per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr::default(),
-        paired_msa: None,
-        precomputed_paired: None,
-        query: &query,
-        explicit_cid: None,
-        seeded_unique_member_sid: None,
-    };
-    let mut diag_out = crate::ReportDiagnosticOutputs {
-        diagnostics: &mut diagnostics,
-        post_crop_diagnostics: &mut post_crop_diagnostics,
-    };
-    crate::AuditSvc(&svc).evaluate_all_audit_chains(
-        &core_in,
-        &crate::AuditChainsEvalContext {
-            partition: &partition,
-            chain_spines: &spines,
-            paired_tax_ids: &[],
-            stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Homomer,
-        },
-        &mut chains,
-        &mut diag_out,
-        &mut primary_hoisted,
-    );
-    diagnostics.extend(parsed.diagnostics);
-    let mut report = ConstructAuditReportDto {
-        diagnostics,
-        post_crop_diagnostics,
-        chains,
-        ..ConstructAuditReportDto::default()
-    };
-    crate::fasta_input::recompute_report_counts_and_sort(&mut report);
+    let report = build_phase_a_asymmetric_test_report(&svc, &fasta, parsed);
 
     assert_eq!(report.chains[0].identical_to_chain_id, None);
     assert_eq!(report.chains[1].identical_to_chain_id, Some(1));
@@ -1000,10 +1013,14 @@ fn eval_test_spines(
     let spines = crate::AuditSvc(svc).precompute_chain_spines(
         &crate::chain_eval::AssemblyInterfaceMaskInput {
             parsed_chains: &parsed.chains,
+            cargo_chains: &parsed.chains,
+            cargo_offsets_in_eval: &[],
+            cassette_strip_kinds: &[],
             shared_pdb_assemblies: &[],
             resolved_assembly_chains: &std::collections::BTreeMap::new(),
             partition: &partition,
             per_chain_hits: &empty_hits,
+            template_catalog: None,
         },
         &primary_clusters.clusters,
         &primary_clusters.exact_member_anchors,

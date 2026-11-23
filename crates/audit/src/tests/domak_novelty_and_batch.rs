@@ -658,14 +658,20 @@ fn batch4_multimer_already_solved_requires_all_subunits() {
             chain_id: 1,
             header: "Q1".to_owned(),
             raw_header: "Q1".to_owned(),
-            residues: vec![Residue::A; 60],
+            residues: "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK"
+                .bytes()
+                .filter_map(Residue::from_ascii)
+                .collect(),
             termini: pvault_core::types::SequenceTermini::default(),
         },
         ParsedFastaChain {
             chain_id: 2,
             header: "Q2".to_owned(),
             raw_header: "Q2".to_owned(),
-            residues: vec![Residue::C; 60],
+            residues: "MVHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPK"
+                .bytes()
+                .filter_map(Residue::from_ascii)
+                .collect(),
             termini: pvault_core::types::SequenceTermini::default(),
         },
     ];

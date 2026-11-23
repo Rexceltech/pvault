@@ -311,11 +311,68 @@ impl AtomConstructProjection {
                 >= construct_len.saturating_mul(MIN_EXPERIMENTAL_SHORT_SURFACE_3D_COVERAGE_PCT)
     }
 
+    /// Rebases a cargo-frame [`AtomConstructProjection`] into a containing `eval_chain` frame of
+    /// length `eval_len` at 0-based offset `cargo_offset_in_eval` in $O(L)$ with zero Gotoh
+    /// re-alignment (`INV-W4C-CARGO-NORM-1`).
+    #[must_use]
+    pub(crate) fn rebase_into_eval_frame(
+        &self,
+        cargo_offset_in_eval: usize,
+        eval_len: usize,
+    ) -> Self {
+        let atom_to_construct: Vec<Option<usize>> = self
+            .atom_to_construct
+            .iter()
+            .map(|&opt_q| {
+                opt_q
+                    .and_then(|q| q.checked_add(cargo_offset_in_eval))
+                    .filter(|&eq| eq < eval_len)
+            })
+            .collect();
+        let mut construct_to_atom = vec![None; eval_len];
+        for (q_idx, &opt_a) in self.construct_to_atom.iter().enumerate() {
+            if let Some(eq) = q_idx.checked_add(cargo_offset_in_eval)
+                && eq < eval_len
+            {
+                construct_to_atom[eq] = opt_a;
+            }
+        }
+        Self {
+            atom_to_construct,
+            construct_to_atom,
+            is_identity: false,
+        }
+    }
+
+    /// Computes exact integer template coverage percentage (`0..=100`) of `construct_len`
+    /// construct residues aligned onto modeled 3D template atoms (`None` when `construct_len == 0`).
+    #[must_use]
+    pub(crate) fn template_coverage_pct(&self, construct_len: usize) -> Option<u8> {
+        if construct_len == 0 {
+            return None;
+        }
+        if self.is_identity {
+            return Some(100);
+        }
+        let mapped = self
+            .construct_to_atom
+            .iter()
+            .take(construct_len)
+            .filter(|opt| opt.is_some())
+            .count();
+        let pct = mapped
+            .saturating_mul(100)
+            .checked_div(construct_len)
+            .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+        Some(pct)
+    }
+
     pub(crate) fn project_surface_summary(
         &self,
         s: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
         construct_residues: &[Residue],
     ) -> ChainSurfaceAuditDto {
+        let template_coverage_pct = self.template_coverage_pct(construct_residues.len());
         if self.is_identity {
             let s_construct = s.filter_map_positions(|a_pos1| {
                 pvault_core::types::ConstructPos1::new(a_pos1.get())
@@ -346,11 +403,11 @@ impl AtomConstructProjection {
                 protected_interface_residues_count: s_construct.protected_interface_residues_count,
                 template_accession: None,
                 template_source: None,
-                template_coverage_pct: None,
+                template_coverage_pct,
                 projected_domains: Vec::new(),
             };
         }
-        self.project_non_identity_surface_summary(s, construct_residues)
+        self.project_non_identity_surface_summary(s, construct_residues, template_coverage_pct)
     }
 
     fn map_atom_pos_to_construct(
@@ -415,6 +472,7 @@ impl AtomConstructProjection {
         &self,
         s: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
         construct_residues: &[Residue],
+        template_coverage_pct: Option<u8>,
     ) -> ChainSurfaceAuditDto {
         let c_len = construct_residues.len();
         let raw_ss_len = s.disulfide_pairs.len();
@@ -455,7 +513,7 @@ impl AtomConstructProjection {
             protected_interface_residues_count: s.protected_interface_residues_count,
             template_accession: None,
             template_source: None,
-            template_coverage_pct: None,
+            template_coverage_pct,
             projected_domains: Vec::new(),
         }
     }
