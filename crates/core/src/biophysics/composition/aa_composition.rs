@@ -5,9 +5,10 @@ use super::super::{
     BiophysicsSummaryDto, C_LOG2_C_LUT, C_LOG2_C_LUT_LEN, GURUPRASAD_DIWV_1990,
     KYTE_DOOLITTLE_TENTHS, KYTE_DOOLITTLE_TENTHS_32, KYTE_DOOLITTLE_TM_WINDOW,
     NON_CANONICAL_RESIDUE_MASS_DA, PKA_ARG, PKA_ASP, PKA_C_TERM, PKA_CYS, PKA_GLU, PKA_HIS,
-    PKA_LYS, PKA_N_TERM, PKA_SEC, PKA_TYR, Q74_ARG, Q74_ASP, Q74_C_TERM, Q74_CYS, Q74_GLU, Q74_HIS,
-    Q74_LYS, Q74_N_TERM, Q74_SEC, Q74_TYR, RESIDUE_AVERAGE_MASS_DA, Residue,
-    SELENOCYSTEINE_RESIDUE_MASS_DA, TERMINAL_WATER_MASS_DA, packed_8x_5bit_has_lane_eq,
+    PKA_LYS, PKA_N_TERM, PKA_SEC, PKA_TYR, PYRROLYSINE_RESIDUE_MASS_DA, Q74_ARG, Q74_ASP,
+    Q74_C_TERM, Q74_CYS, Q74_GLU, Q74_HIS, Q74_LYS, Q74_N_TERM, Q74_SEC, Q74_TYR,
+    RESIDUE_AVERAGE_MASS_DA, Residue, SELENOCYSTEINE_RESIDUE_MASS_DA, TERMINAL_WATER_MASS_DA,
+    packed_8x_5bit_has_lane_eq,
 };
 use super::terminal::{unpack_tail_w40, visit_packed_5bit_codes};
 use super::topology::ConstructTopologyMetrics;
@@ -28,12 +29,14 @@ fn accum_packed_w40_bins(bins: &mut [u16; 32], w: u64) {
     bins[((w >> 35) & 0x1F) as usize] += 1;
 }
 
-/// Stack-allocated (`44 bytes`), zero-heap-allocation amino acid composition vector tracking
-/// canonical 20 AAs, Selenocysteine (`U`), and generic non-canonical/ambiguous codes (`B, Z, J, O, X`).
+/// Stack-allocated (`46 bytes`), zero-heap-allocation amino acid composition vector tracking
+/// canonical 20 AAs, Selenocysteine (`U`), Pyrrolysine (`O`), and generic non-canonical/ambiguous
+/// codes (`B, Z, J, X`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AaComposition {
     pub(in crate::biophysics) counts: [u16; 20],
     pub(in crate::biophysics) sec_count: u16,
+    pub(in crate::biophysics) pyl_count: u16,
     pub(in crate::biophysics) non_canonical: u16,
 }
 
@@ -41,6 +44,7 @@ impl AaComposition {
     pub const EMPTY: Self = Self {
         counts: [0; 20],
         sec_count: 0,
+        pyl_count: 0,
         non_canonical: 0,
     };
 
@@ -51,6 +55,7 @@ impl AaComposition {
         Self {
             counts,
             sec_count: 0,
+            pyl_count: 0,
             non_canonical,
         }
     }
@@ -67,6 +72,25 @@ impl AaComposition {
         Self {
             counts,
             sec_count,
+            pyl_count: 0,
+            non_canonical,
+        }
+    }
+
+    /// Constructs an [`AaComposition`] directly from canonical 20-AA counts, Selenocysteine (`U`) count,
+    /// Pyrrolysine (`O`) count, and generic non-canonical count.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw_parts_with_sec_pyl(
+        counts: [u16; 20],
+        sec_count: u16,
+        pyl_count: u16,
+        non_canonical: u16,
+    ) -> Self {
+        Self {
+            counts,
+            sec_count,
+            pyl_count,
             non_canonical,
         }
     }
@@ -90,10 +114,12 @@ impl AaComposition {
         let mut counts = [0u16; 20];
         counts.copy_from_slice(&bins[..20]);
         let sec_count = bins[Residue::U.as_usize()];
-        let non_canonical = bins[20] + bins[21] + bins[22] + bins[24] + bins[25];
+        let pyl_count = bins[Residue::O.as_usize()];
+        let non_canonical = bins[20] + bins[21] + bins[22] + bins[25];
         Self {
             counts,
             sec_count,
+            pyl_count,
             non_canonical,
         }
     }
@@ -193,7 +219,9 @@ impl AaComposition {
         }
         let clamped_sec = u16::try_from(bins[Residue::U.as_usize()]).unwrap_or(u16::MAX);
         self.sec_count = self.sec_count.saturating_add(clamped_sec);
-        let non_canon_add = bins[20] + bins[21] + bins[22] + bins[24] + bins[25];
+        let clamped_pyl = u16::try_from(bins[Residue::O.as_usize()]).unwrap_or(u16::MAX);
+        self.pyl_count = self.pyl_count.saturating_add(clamped_pyl);
+        let non_canon_add = bins[20] + bins[21] + bins[22] + bins[25];
         let clamped_nc = u16::try_from(non_canon_add).unwrap_or(u16::MAX);
         self.non_canonical = self.non_canonical.saturating_add(clamped_nc);
     }
@@ -206,6 +234,8 @@ impl AaComposition {
             self.counts[idx] = self.counts[idx].saturating_add(1);
         } else if r == Residue::U {
             self.sec_count = self.sec_count.saturating_add(1);
+        } else if r == Residue::O {
+            self.pyl_count = self.pyl_count.saturating_add(1);
         } else {
             self.non_canonical = self.non_canonical.saturating_add(1);
         }
@@ -219,6 +249,8 @@ impl AaComposition {
             self.counts[idx] = self.counts[idx].saturating_sub(1);
         } else if r == Residue::U {
             self.sec_count = self.sec_count.saturating_sub(1);
+        } else if r == Residue::O {
+            self.pyl_count = self.pyl_count.saturating_sub(1);
         } else {
             self.non_canonical = self.non_canonical.saturating_sub(1);
         }
@@ -260,17 +292,28 @@ impl AaComposition {
         self.sec_count
     }
 
-    /// Returns the total sequence length (`canonical + sec_count + non_canonical`).
+    /// Returns the Pyrrolysine (`O`) residue count.
+    #[inline]
+    #[must_use]
+    pub const fn pyl_count(&self) -> u16 {
+        self.pyl_count
+    }
+
+    /// Returns the total sequence length (`canonical + sec_count + pyl_count + non_canonical`).
     #[inline]
     #[must_use]
     pub fn total_len(&self) -> u32 {
-        self.canonical_len() + u32::from(self.sec_count) + u32::from(self.non_canonical)
+        self.canonical_len()
+            + u32::from(self.sec_count)
+            + u32::from(self.pyl_count)
+            + u32::from(self.non_canonical)
     }
 
-    /// Computes the order-free bag-of-words mean-field approximation to the Guruprasad, Reddy &
-    /// Pandit (1990) dipeptide instability index,
-    /// `(10 / L) * sum_{a, b} (counts[a] * counts[b] / L) * DIWV[a][b]`,
-    /// when only amino acid composition counts (`AaComposition`) are available (`0.0` when `L < 2`).
+    /// Computes the exact order-free permutation-expectation mean-field Guruprasad, Reddy &
+    /// Pandit (1990) dipeptide instability index over the $L - 1$ adjacent slots of a uniform
+    /// random permutation:
+    /// `(10 / L) * [sum_{a != b} (c_a * c_b / L) * DIWV[a][b] + sum_a (c_a * (c_a - 1) / L) * DIWV[a][a]]`
+    /// (`0.0` when `L < 2`), matching sequential [`instability_index_residues`] identically on homopolymers.
     ///
     /// For the exact sequential Guruprasad (1990) dipeptide sum `(10 / L) * sum_{i=0..L-2} DIWV[s_i][s_{i+1}]`
     /// when the ordered sequence is available, use [`instability_index_residues`] or [`instability_index_packed_5bit`].
@@ -292,8 +335,9 @@ impl AaComposition {
             let row = &GURUPRASAD_DIWV_1990[a];
             let mut inner = 0.0f32;
             for (b, &cnt_b) in self.counts.iter().enumerate() {
-                if cnt_b != 0 {
-                    inner += f32::from(cnt_b) * row[b];
+                let eff_b = if b == a { cnt_b - 1 } else { cnt_b };
+                if eff_b != 0 {
+                    inner += f32::from(eff_b) * row[b];
                 }
             }
             weighted_sum += fa * (inner / len_f);
@@ -760,10 +804,12 @@ impl AaComposition {
     #[must_use]
     pub fn residue_mass_tenths_bounds(&self) -> (u32, u32) {
         let non_canon_mass = u32::from(self.non_canonical).saturating_mul(1100);
-        let mut floor_sum =
-            non_canon_mass.saturating_add(u32::from(self.sec_count).saturating_mul(1500));
-        let mut ceil_sum =
-            non_canon_mass.saturating_add(u32::from(self.sec_count).saturating_mul(1501));
+        let mut floor_sum = non_canon_mass
+            .saturating_add(u32::from(self.sec_count).saturating_mul(1500))
+            .saturating_add(u32::from(self.pyl_count).saturating_mul(2372));
+        let mut ceil_sum = non_canon_mass
+            .saturating_add(u32::from(self.sec_count).saturating_mul(1501))
+            .saturating_add(u32::from(self.pyl_count).saturating_mul(2373));
         for (i, &cnt) in self.counts.iter().enumerate() {
             if cnt != 0 {
                 let c = u32::from(cnt);
@@ -779,8 +825,8 @@ impl AaComposition {
     }
 
     /// Computes molecular weight in Daltons (`mw_da`) using standard IUPAC average isotopic
-    /// residue masses (including exact Selenocysteine `150.035 Da`) plus terminal water
-    /// ($18.01528\text{ Da}$) when `total_len() > 0`.
+    /// residue masses (including exact Selenocysteine `150.035 Da` and Pyrrolysine `237.298 Da`)
+    /// plus terminal water ($18.01528\text{ Da}$) when `total_len() > 0`.
     #[inline]
     #[must_use]
     pub fn molecular_weight_da(&self) -> f32 {
@@ -794,6 +840,7 @@ impl AaComposition {
         }
         let mut mass = TERMINAL_WATER_MASS_DA
             + f32::from(self.sec_count) * SELENOCYSTEINE_RESIDUE_MASS_DA
+            + f32::from(self.pyl_count) * PYRROLYSINE_RESIDUE_MASS_DA
             + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
         for (i, &cnt) in self.counts.iter().enumerate() {
             mass += f32::from(cnt) * RESIDUE_AVERAGE_MASS_DA[i];
@@ -946,6 +993,7 @@ impl AaComposition {
         let mut sum_c_log2_c = 0.0_f32;
         let mut mass = TERMINAL_WATER_MASS_DA
             + f32::from(self.sec_count) * SELENOCYSTEINE_RESIDUE_MASS_DA
+            + f32::from(self.pyl_count) * PYRROLYSINE_RESIDUE_MASS_DA
             + f32::from(self.non_canonical) * NON_CANONICAL_RESIDUE_MASS_DA;
         for i in 0..20 {
             let cnt = self.counts[i];
@@ -999,101 +1047,43 @@ impl AaComposition {
     }
 }
 
-#[inline]
-fn finalize_hydropathy_window_19(canon_len: u32, window_sum: i32, max_sum_19: i32) -> f32 {
-    if canon_len == 0 {
-        return 0.0;
-    }
-    #[expect(clippy::cast_precision_loss, reason = "sums in [-855, 855] < 2^24")]
-    if canon_len < 19 {
-        (window_sum as f32) / ((canon_len * 10) as f32)
-    } else {
-        (max_sum_19 as f32) / KD19_WINDOW_TENTHS_DENOM
-    }
-}
-
 /// Computes the Kyte & Doolittle (1982) peak 19-residue sliding-window average hydropathy
-/// over canonical residues ($W = \min(19, L_{\text{canon}})$) in a single $O(L)$ pass (`0` heap allocations).
+/// ($W = \min(19, L)$) in a single branchless $O(L)$ pass (`0` heap allocations), scoring
+/// non-canonical residues (`X`, `B`, `Z`, `J`, `U`, `O`) as `0.0` in place to match
+/// [`hydropathy_window_19_at`] and [`compute_hydropathy_window_19_profile`] bit-for-bit
+/// (`INV-KD19-INPLACE-PARITY-6`).
 #[inline]
 #[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "sum_tenths in [-855, 855] is exact in IEEE-754 f32"
+)]
 pub fn max_hydropathy_window_19(residues: &[Residue]) -> f32 {
-    let mut canon_len = 0u32;
+    let n = residues.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n < KYTE_DOOLITTLE_TM_WINDOW {
+        let mut window_sum = 0i32;
+        for &r in residues {
+            window_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F]);
+        }
+        return (window_sum as f32) / window_tenths_denom(n);
+    }
+    let (head, tail) = residues.split_at(KYTE_DOOLITTLE_TM_WINDOW);
     let mut window_sum = 0i32;
-    let mut max_sum_19 = i32::MIN;
-
-    // Fast path: direct lookback `residues[i - 19]` while all encountered residues are canonical (`idx < 20`).
-    let init_limit = residues.len().min(19);
-    let mut idx_pos = 0usize;
-    while idx_pos < init_limit {
-        let r_idx = residues[idx_pos].as_usize();
-        if r_idx >= 20 {
-            break;
-        }
-        window_sum += i32::from(KYTE_DOOLITTLE_TENTHS[r_idx]);
-        canon_len += 1;
-        idx_pos += 1;
+    for &r in head {
+        window_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F]);
     }
-
-    if idx_pos == init_limit {
-        if canon_len == 19 {
+    let mut max_sum_19 = window_sum;
+    for (&r_in, &r_out) in tail.iter().zip(residues) {
+        window_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[r_in.as_usize() & 0x1F])
+            - i32::from(KYTE_DOOLITTLE_TENTHS_32[r_out.as_usize() & 0x1F]);
+        if window_sum > max_sum_19 {
             max_sum_19 = window_sum;
-            while idx_pos < residues.len() {
-                let in_idx = residues[idx_pos].as_usize();
-                if in_idx >= 20 {
-                    break;
-                }
-                let out_idx = residues[idx_pos - 19].as_usize();
-                window_sum += i32::from(KYTE_DOOLITTLE_TENTHS[in_idx])
-                    - i32::from(KYTE_DOOLITTLE_TENTHS[out_idx]);
-                if window_sum > max_sum_19 {
-                    max_sum_19 = window_sum;
-                }
-                canon_len += 1;
-                idx_pos += 1;
-            }
-        }
-        if idx_pos == residues.len() {
-            return finalize_hydropathy_window_19(canon_len, window_sum, max_sum_19);
         }
     }
-
-    // Fallback path when a non-canonical residue (`idx >= 20`) is encountered at `idx_pos`:
-    // seed the 19-entry circular ring buffer from the preceding canonical prefix and finish.
-    let mut ring = [0i16; 19];
-    let seed_start = idx_pos.saturating_sub(19);
-    for (slot, &r) in ring.iter_mut().zip(&residues[seed_start..idx_pos]) {
-        *slot = KYTE_DOOLITTLE_TENTHS[r.as_usize()];
-    }
-    let mut ring_pos = if canon_len < 19 { idx_pos } else { 0 };
-
-    for &r in &residues[idx_pos..] {
-        let idx = r.as_usize();
-        if idx < 20 {
-            let kd10 = KYTE_DOOLITTLE_TENTHS[idx];
-            if canon_len < 19 {
-                ring[ring_pos] = kd10;
-                window_sum += i32::from(kd10);
-                ring_pos += 1;
-                if ring_pos == 19 {
-                    ring_pos = 0;
-                    max_sum_19 = window_sum;
-                }
-            } else {
-                window_sum += i32::from(kd10) - i32::from(ring[ring_pos]);
-                ring[ring_pos] = kd10;
-                ring_pos += 1;
-                if ring_pos == 19 {
-                    ring_pos = 0;
-                }
-                if window_sum > max_sum_19 {
-                    max_sum_19 = window_sum;
-                }
-            }
-            canon_len += 1;
-        }
-    }
-
-    finalize_hydropathy_window_19(canon_len, window_sum, max_sum_19)
+    (max_sum_19 as f32) / KD19_WINDOW_TENTHS_DENOM
 }
 
 /// Computes the Guruprasad, Reddy & Pandit (1990) dipeptide instability index
@@ -1223,16 +1213,16 @@ pub fn compute_hydropathy_window_19_profile(residues: &[Residue]) -> Vec<f32> {
 /// molecular weight interval `[min_da, max_da]` in Daltons (`INV-OPT-DOMAIN-BOUNDS`).
 ///
 /// Uses the extremum residue masses ($m_{\text{Gly}} = 57.0\text{ Da}$,
-/// $m_{\text{Trp}} = 187.8\text{ Da}$) plus terminal water ($18.01528\text{ Da}$),
+/// $m_{\text{Pyl}} = 237.5\text{ Da}$) plus terminal water ($18.01528\text{ Da}$),
 /// scale-safe quantization slack $\epsilon(W) = \max(10.0\text{ Da}, 10^{-4}\cdot |W|)$,
-/// and a $\pm 1$ residue integer rounding margin.
+/// and a $\pm 1$ residue integer rounding margin (`INV-PYL-MW-SOUNDNESS-7`).
 ///
 /// Returns `(min_len, max_len)` with `min_len > max_len` (e.g., `(1, 0)`) when the interval
 /// is provably unsatisfiable for any protein sequence in `0..=u16::MAX`.
 #[must_use]
 pub fn inferred_len_bounds_for_mw(min_da: f32, max_da: f32) -> (u16, u16) {
     const MIN_RES_MASS: f32 = 57.0; // Glycine quantized floor
-    const MAX_RES_MASS: f32 = 187.8; // Tryptophan quantized ceiling
+    const MAX_RES_MASS: f32 = 237.5; // Pyrrolysine (237.298 Da) ceiling
     if min_da.is_nan() || max_da.is_nan() || min_da > max_da {
         return (1, 0);
     }

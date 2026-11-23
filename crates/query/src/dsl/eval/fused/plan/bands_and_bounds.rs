@@ -4,8 +4,9 @@ use crate::prosite::{
     MotifCompositionBounds, MotifTopologyImplication, PrositePattern, PrositeQueryExt,
 };
 use pvault_core::biophysics::{
-    BiophysicsMetric, CompiledBiophysPredicate, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind,
-    TerminusKind, TopologyComponentMask, member_cys_pct_q, quantize_u8_sign_preserving,
+    BiophysicsMetric, CompiledBiophysPredicate, MAX_RESIDUE_MASS_DA, Q74_C_TERM, Q74_N_TERM,
+    TERMINAL_WATER_MASS_DA, TerminalMetricKind, TerminusKind, TopologyComponentMask,
+    member_cys_pct_q, quantize_u8_sign_preserving,
 };
 use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::types::BiophysicsColumnId;
@@ -645,7 +646,7 @@ fn push_length_normalized_motif_bounds(
     if bounds.min_trp_tyr > 0 || bounds.min_cys >= 2 {
         let min_ext =
             f32::from(bounds.min_trp_tyr) * 1_490.0 + f32::from(bounds.min_cys / 2) * 125.0;
-        let max_mw = max_l_f32 * 186.213 + 18.015_24;
+        let max_mw = max_l_f32 * MAX_RESIDUE_MASS_DA + TERMINAL_WATER_MASS_DA;
         let q = quantize_u8_sign_preserving(min_ext / max_mw, 50.0, 255);
         push_synthetic_motif_pred(
             compiled,

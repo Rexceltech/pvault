@@ -15,10 +15,10 @@ use pvault_core::search::{
     AlignerScratch, CompositionBiasMode, JointDpScore, QueryPssmProfile, ScoringMode,
     SeqAlignmentOptions, align_joint_1d_3di_into_scratch, align_query_to_centroid_with_seq_options,
     compute_karlin_altschul_stats, compute_karlin_altschul_stats_with_num_seqs,
-    compute_local_composition_bias, rescale_score_to_blosum62_half_bits,
+    compute_local_composition_bias, min_raw_score_for_e_value_with_num_seqs,
     score_joint_1d_3di_into_scratch,
 };
-use pvault_core::types::{EntropyBin, PolypeptideSlice, Residue, SequenceTermini, State3Di};
+use pvault_core::types::{PolypeptideSlice, Residue, SequenceTermini, State3Di};
 
 fn parse_seq(ascii: &[u8]) -> Vec<Residue> {
     ascii
@@ -307,30 +307,40 @@ fn blast_11_1_gap_penalty_and_four_terminus_free_overhangs() {
     );
 }
 
-/// Golden Oracle `1D-12`, `1D-13`, `1D-14`: Entropy-weighted & PSSM score rescaling,
-/// sequence-count effective search space $N_{\text{db}}' = \max(1, N_{\text{db}} - N_{\text{seqs}} \cdot \ell)$,
-/// and radius-10 (`|W(i)| <= 21` excluding center $j = i$) `LocalSlidingWindow20` bias.
+/// Golden Oracle `1D-12`, `1D-13`, `1D-14`: PSSM score rescaling,
+/// Altschul (1997, 2001) database-wide effective search space $N_{\text{db}}' = \max(1, N_{\text{db}} - N_{\text{seqs}} \cdot \ell)$,
+/// target-length invariance, exact inverse score floor, and radius-10 `LocalSlidingWindow20` bias.
 #[test]
 fn karlin_altschul_rescaling_search_space_and_local_bias_window() {
-    // 1D-12: Rescaling entropy-weighted scores (2.0x conserved column multiplier) prevents E-value inflation
-    let bins = vec![EntropyBin::Conserved; 32]; // 2.0x
-    let rescaled =
-        rescale_score_to_blosum62_half_bits(188, ScoringMode::EntropyWeightedCore, Some(&bins));
-    assert_eq!(rescaled, 94);
-
+    // 1D-12: PSSM rescaling preserves BLOSUM62 half-bit calibration on the prior profile
     let seq = parse_seq(b"ACDEFGHIKLMNPQRSTVWY");
     let pssm = QueryPssmProfile::from_query_blosum62_prior(&seq);
-    assert_eq!(
-        pssm.rescale_score_to_half_bits(100, ScoringMode::StandardBlosum62, None),
-        100
-    );
+    assert_eq!(pssm.rescale_score_to_half_bits(100), 100);
 
-    // 1D-13: Monotonicity of E-value with respect to score S and sequence-count edge correction
+    // 1D-13: Monotonicity of E-value with respect to score S, sequence-count edge correction,
+    // strict target-length invariance, and exact inverse min_raw_score_for_e_value_with_num_seqs.
     let stats_1seq = compute_karlin_altschul_stats_with_num_seqs(120, 200, 200, 100_000, 1);
     let stats_200seqs = compute_karlin_altschul_stats_with_num_seqs(120, 200, 200, 100_000, 200);
     assert!(
         stats_200seqs.e_value <= stats_1seq.e_value,
         "subtracting N_seqs * l edge effects shrinks effective search space"
+    );
+    let stats_target_50 = compute_karlin_altschul_stats_with_num_seqs(120, 200, 50, 100_000, 200);
+    let stats_target_5000 =
+        compute_karlin_altschul_stats_with_num_seqs(120, 200, 5_000, 100_000, 200);
+    assert_eq!(
+        stats_target_50.e_value.to_bits(),
+        stats_target_5000.e_value.to_bits(),
+        "database E-value must be strictly invariant to single-target length n"
+    );
+    let min_s = min_raw_score_for_e_value_with_num_seqs(200, 200, 100_000, 200, 1.0e-5);
+    assert!(
+        compute_karlin_altschul_stats_with_num_seqs(min_s, 200, 200, 100_000, 200).e_value
+            <= 1.0e-5
+    );
+    assert!(
+        compute_karlin_altschul_stats_with_num_seqs(min_s - 1, 200, 200, 100_000, 200).e_value
+            > 1.0e-5
     );
     let stats_higher_s = compute_karlin_altschul_stats(140, 200, 200, 100_000);
     assert!(stats_higher_s.bit_score > stats_1seq.bit_score);
@@ -834,4 +844,24 @@ fn differential_joint_1d_3di_dp_property_tests() {
             &mut scratch,
         );
     }
+}
+
+/// Pure-3Di alignment (`w_1d = 0`, empty 1D sequences) must NEVER fabricate `pct_id_1d`
+/// by copying `pct_id_3di`.
+#[test]
+fn pure_3di_alignment_reports_zero_pct_id_1d() {
+    let mut scratch = AlignerScratch::default();
+    let states: Vec<State3Di> = (0..24)
+        .map(|i| State3Di::from_u8(u8::try_from(i % 20).unwrap()).unwrap())
+        .collect();
+    let aln = align_joint_1d_3di_into_scratch(&[], &states, &[], &states, 0, 2, &mut scratch);
+    assert!(
+        aln.alignment.is_some(),
+        "pure-3Di identical states must align"
+    );
+    assert_eq!(aln.pct_id_3di, 100);
+    assert_eq!(
+        aln.pct_id_1d, 0,
+        "pure-3Di alignment without 1D sequences must report pct_id_1d == 0"
+    );
 }

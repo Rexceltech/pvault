@@ -371,7 +371,6 @@ pub fn align_joint_1d_3di_with_scores_into_scratch(
         target_3di,
         query_len,
         target_len,
-        use_1d,
         w_3di: weights.w_3di,
     };
     finalize_joint_alignment(peak.score, aligned_pairs, clipped_cigar, &inputs)
@@ -403,7 +402,6 @@ struct JointAlignSummaryInputs<'a> {
     target_3di: &'a [State3Di],
     query_len: usize,
     target_len: usize,
-    use_1d: bool,
     w_3di: i32,
 }
 
@@ -452,11 +450,7 @@ fn finalize_joint_alignment(
     } else {
         raw_pct_1d
     };
-    let pct_id_1d = if inputs.use_1d || has_1d_seqs {
-        raw_pct_1d
-    } else {
-        pct_id_3di
-    };
+    let pct_id_1d = raw_pct_1d;
     let cov_query = (aligned_cols * 100)
         .checked_div(inputs.query_len)
         .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));

@@ -27,7 +27,6 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "max_e_value",
             "dedup_by_protein",
             "comp_bias",
-            "scoring_mode",
             "two_pass",
             "limit",
             "sort",

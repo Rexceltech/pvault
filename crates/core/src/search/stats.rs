@@ -1,7 +1,7 @@
 //! Karlin-Altschul Statistical Significance & Compositional Bias (`pvault_core::search::stats`).
 
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
-use crate::types::{EntropyBin, Residue};
+use crate::types::Residue;
 
 const fn compute_blosum62_bg_expected_scores() -> [f32; 20] {
     let mut out = [0.0f32; 20];
@@ -46,11 +46,9 @@ const _: () = assert!(core::mem::size_of::<Option<CompositionBiasMode>>() == 1);
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ScoringMode {
-    /// Uniform position-independent BLOSUM62 (`-11/-1` affine gaps).
+    /// Uniform position-independent BLOSUM62 (`-11/-1` affine gaps) or calibrated PSI-BLAST PSSM.
     #[default]
     StandardBlosum62 = 1,
-    /// Entropy-weighted structural core alignment using 2-bit packed `EntropyBin` profiles.
-    EntropyWeightedCore = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ScoringMode>>() == 1);
@@ -473,8 +471,117 @@ pub fn compute_local_pairwise_karlin_altschul_stats(
     }
 }
 
+/// Solves the Altschul et al. (1997, 2001) / NCBI BLAST database-wide self-consistent edge-effect
+/// equation $H \ell = \ln\!\big(K (m - \ell)(N_{\text{db}} - N_{\text{seqs}} \ell)\big)$ on
+/// $\ell \in [0, L_{\max}]$, where $L_{\max}$ is the smaller root of
+/// $(m - \ell)(N_{\text{db}} - N_{\text{seqs}} \ell) = \max(m, N_{\text{db}})$, returning the
+/// effective database search space $S_{\text{eff}} = (m - \ell)(N_{\text{db}} - N_{\text{seqs}} \ell)
+/// \ge \max(m, N_{\text{db}}) \ge 1.0$ (`INV-KA-DB-TARGET-INVARIANCE-1`).
+#[inline]
+#[must_use]
+fn altschul_2001_effective_db_search_space(
+    m: f64,
+    n_db: f64,
+    n_seqs: f64,
+    k_param: f64,
+    h_param: f64,
+) -> f64 {
+    let raw_space = (m * n_db).max(1.0);
+    if !(k_param.is_finite() && k_param > 0.0 && h_param.is_finite() && h_param > 0.0) {
+        return raw_space;
+    }
+    let kmndb = k_param * m * n_db;
+    if !(kmndb.is_finite() && kmndb > 1.0) {
+        return raw_space;
+    }
+    let s_min = m.max(n_db).max(1.0);
+    let c = (m * n_db - s_min).max(0.0);
+    if c <= 0.0 {
+        return s_min;
+    }
+    let b = m * n_seqs + n_db;
+    let diff = m * n_seqs - n_db;
+    let disc = diff * diff + 4.0 * n_seqs * s_min;
+    // Citardauq formula avoids catastrophic cancellation in (b - sqrt(disc)) / (2 * n_seqs).
+    let l_max = (2.0 * c) / (b + disc.sqrt());
+    if !(l_max.is_finite() && l_max > 0.0) {
+        return s_min;
+    }
+    let k_smin = k_param * s_min;
+    if k_smin > 0.0 && h_param * l_max <= k_smin.ln() {
+        return s_min;
+    }
+
+    let mut lo = 0.0f64;
+    let mut hi = l_max;
+    let init = kmndb.ln() / h_param;
+    let mut edge_l = if init > 0.0 && init < l_max {
+        init
+    } else {
+        0.5 * l_max
+    };
+    for _ in 0..24 {
+        let eff_m = m - edge_l;
+        let eff_ndb = n_db - n_seqs * edge_l;
+        let prod = k_param * eff_m * eff_ndb;
+        if !(prod.is_finite() && prod > 0.0) {
+            hi = edge_l;
+            edge_l = f64::midpoint(lo, hi);
+            continue;
+        }
+        let residual = h_param * edge_l - prod.ln();
+        if residual < 0.0 {
+            lo = edge_l;
+        } else {
+            hi = edge_l;
+        }
+        let deriv = h_param + 1.0 / eff_m + n_seqs / eff_ndb;
+        let newton = edge_l - residual / deriv;
+        let next = if newton > lo && newton < hi {
+            newton
+        } else {
+            f64::midpoint(lo, hi)
+        };
+        if (next - edge_l).abs() <= 1e-12 * l_max.max(1.0) {
+            edge_l = next;
+            break;
+        }
+        edge_l = next;
+    }
+    ((m - edge_l) * (n_db - n_seqs * edge_l)).max(s_min)
+}
+
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "db_total_residues and db_num_seqs are continuous statistical search space sizes in Karlin-Altschul E-value calculation"
+)]
+fn resolve_db_effective_search_space(
+    query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+    db_num_seqs: u64,
+    params: KarlinAltschulParams,
+) -> f64 {
+    let m = f64::from(query_len.max(1));
+    let (n_db, n_seqs) = if db_total_residues == 0 {
+        (f64::from(target_len.max(1)), (db_num_seqs.max(1)) as f64)
+    } else if db_num_seqs > 0 {
+        (db_total_residues as f64, db_num_seqs as f64)
+    } else {
+        let n = f64::from(target_len.max(1));
+        let n_db = (db_total_residues as f64).max(n);
+        (n_db, (n_db / n).max(1.0))
+    };
+    altschul_2001_effective_db_search_space(m, n_db, n_seqs, params.k, params.h)
+}
+
 /// Computes Karlin-Altschul `bit_score` and database-wide length-corrected `e_value` using explicit
-/// [`KarlinAltschulParams`] and database residue / sequence counts.
+/// [`KarlinAltschulParams`] and database residue / sequence counts (`INV-KA-DB-TARGET-INVARIANCE-1`).
+///
+/// Whenever `db_total_residues > 0 && db_num_seqs > 0`, the returned `e_value` is strictly invariant
+/// to single-target length `target_len`.
 #[inline]
 #[must_use]
 #[expect(
@@ -489,32 +596,19 @@ pub fn compute_karlin_altschul_stats_with_params(
     db_num_seqs: u64,
     params: KarlinAltschulParams,
 ) -> KarlinAltschulStats {
-    let m = f64::from(query_len.max(1));
-    let n = f64::from(target_len.max(1));
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "db_total_residues and db_num_seqs are continuous statistical search space sizes in Karlin-Altschul E-value calculation"
-    )]
-    let (n_db, n_seqs_raw) = (
-        (db_total_residues as f64).max(n),
-        if db_num_seqs == 0 {
-            (db_total_residues as f64).max(n) / n.max(1.0)
-        } else {
-            db_num_seqs as f64
-        },
+    let eff_space = resolve_db_effective_search_space(
+        query_len,
+        target_len,
+        db_total_residues,
+        db_num_seqs,
+        params,
     );
-
-    let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
-    let edge_l = ((params.k * m * n).ln() / params.h).clamp(0.0, max_edge);
-    let m_eff = (m - edge_l).max(1.0);
-    let n_seqs = n_seqs_raw.min(n_db / n.max(1.0)).max(1.0);
-    let n_db_eff = (n_db - n_seqs * edge_l).max(1.0);
 
     let clamped_raw = f64::from(raw_score.max(0));
     let bit_score_f64 =
         ((params.lambda * clamped_raw - params.k.ln()) / core::f64::consts::LN_2).max(0.0);
     let bit_score = bit_score_f64 as f32;
-    let e_value = (m_eff * n_db_eff * (-bit_score_f64).exp2()).clamp(0.0, 1.0e300);
+    let e_value = (eff_space * (-bit_score_f64).exp2()).clamp(0.0, 1.0e300);
 
     KarlinAltschulStats {
         raw_score,
@@ -523,48 +617,9 @@ pub fn compute_karlin_altschul_stats_with_params(
     }
 }
 
-/// Rescales an alignment score back to standard BLOSUM62 half-bit scale when
-/// [`ScoringMode::EntropyWeightedCore`] is active so Karlin-Altschul $E$-values and bit-scores
-/// are not artificially inflated by $1.5\times\text{–}2.0\times$ column multipliers (`1D-12`).
-#[inline]
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "Alignment scores and centroid column lengths are bounded well within f64/i32 precision"
-)]
-pub fn rescale_score_to_blosum62_half_bits(
-    raw_score: i32,
-    scoring_mode: ScoringMode,
-    centroid_entropy_bins: Option<&[EntropyBin]>,
-) -> i32 {
-    if raw_score <= 0 || scoring_mode != ScoringMode::EntropyWeightedCore {
-        return raw_score.max(0);
-    }
-    let Some(bins) = centroid_entropy_bins else {
-        return raw_score;
-    };
-    if bins.is_empty() {
-        return raw_score;
-    }
-    let mut half_unit_sum = 0u64;
-    for &b in bins {
-        half_unit_sum += match b {
-            EntropyBin::Conserved => 4,
-            EntropyBin::Low => 3,
-            EntropyBin::Medium | EntropyBin::High => 2,
-        };
-    }
-    let base_sum = (bins.len() as u64) * 2;
-    if half_unit_sum <= base_sum {
-        return raw_score;
-    }
-    (((f64::from(raw_score) * (base_sum as f64)) / (half_unit_sum as f64)).round() as i32).max(1)
-}
-
 /// Computes Karlin-Altschul `bit_score` and length-corrected `e_value` using gapped BLOSUM62 (`-11/-1`)
 /// parameters ($\lambda = 0.267, K = 0.041, H = 0.140$) and explicit database sequence count $N_{\text{seqs}}$
-/// so $N_{\text{db}}' = \max(1.0, N_{\text{db}} - N_{\text{seqs}} \cdot \ell)$ (`1D-13`).
+/// (`1D-13`, `INV-KA-DB-TARGET-INVARIANCE-1`).
 #[inline]
 #[must_use]
 pub fn compute_karlin_altschul_stats_with_num_seqs(
@@ -605,12 +660,11 @@ pub fn compute_karlin_altschul_stats(
 
 /// Computes the smallest integer alignment score `raw_score >= 1` whose Karlin-Altschul
 /// E-value (`compute_karlin_altschul_stats_with_num_seqs(raw_score, query_len, target_len, db_total_residues, db_num_seqs).e_value`)
-/// is `<= max_e_value` (`INV-DP-SCORE-GATE-1`, `1D-13`).
+/// is `<= max_e_value` (`INV-DP-SCORE-GATE-1`, `INV-KA-DB-TARGET-INVARIANCE-1`, `1D-13`).
 #[inline]
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     reason = "Analytic Karlin-Altschul inverse is clamped to [1, 100_000] and verified directly against compute_karlin_altschul_stats_with_num_seqs"
 )]
 pub fn min_raw_score_for_e_value_with_num_seqs(
@@ -620,9 +674,7 @@ pub fn min_raw_score_for_e_value_with_num_seqs(
     db_num_seqs: u64,
     max_e_value: f64,
 ) -> i32 {
-    const LAMBDA: f64 = 0.267;
-    const K: f64 = 0.041;
-    const H: f64 = 0.140;
+    let params = KarlinAltschulParams::BLOSUM62_GAPPED;
 
     if max_e_value <= 0.0 || max_e_value.is_nan() {
         return i32::MAX;
@@ -640,26 +692,20 @@ pub fn min_raw_score_for_e_value_with_num_seqs(
         return 1;
     }
 
-    let m = f64::from(query_len.max(1));
-    let n = f64::from(target_len.max(1));
-    let n_db = (db_total_residues as f64).max(n);
-    let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
-    let edge_l = ((K * m * n).ln() / H).clamp(0.0, max_edge);
-    let m_eff = (m - edge_l).max(1.0);
-    let n_seqs_raw = if db_num_seqs == 0 {
-        n_db / n.max(1.0)
-    } else {
-        db_num_seqs as f64
-    };
-    let n_seqs = n_seqs_raw.min(n_db / n.max(1.0)).max(1.0);
-    let n_db_eff = (n_db - n_seqs * edge_l).max(1.0);
+    let eff_space = resolve_db_effective_search_space(
+        query_len,
+        target_len,
+        db_total_residues,
+        db_num_seqs,
+        params,
+    );
 
-    let ratio = (m_eff * n_db_eff) / max_e_value;
+    let ratio = eff_space / max_e_value;
     if ratio <= 1.0 {
         return 1;
     }
     let req_bits = ratio.log2();
-    let approx = ((req_bits * core::f64::consts::LN_2 + K.ln()) / LAMBDA).floor();
+    let approx = ((req_bits * core::f64::consts::LN_2 + params.k.ln()) / params.lambda).floor();
     let mut score = approx.clamp(1.0, 100_000.0) as i32;
 
     while score > 1
@@ -826,16 +872,90 @@ mod tests {
     }
 
     #[test]
-    fn pairwise_edge_correction_is_independent_of_db_total_residues() {
-        // When n_db scales by 1000x for fixed (query_len, target_len), pairwise edge_l = ln(K * m * n) / H
-        // depends only on m and n, so e_value must scale linearly by exactly 1000x.
-        let s1 = compute_karlin_altschul_stats(80, 120, 150, 100_000);
-        let s2 = compute_karlin_altschul_stats(80, 120, 150, 100_000_000);
-        let ratio = s2.e_value / s1.e_value;
+    fn db_edge_correction_ncbi_blast_parity_target_invariance_and_exact_inverse() {
+        use super::{
+            compute_karlin_altschul_stats_with_num_seqs, min_raw_score_for_e_value_with_num_seqs,
+        };
+
+        // 1. Strict invariance to single-target length n when db_total_residues > 0 && db_num_seqs > 0
+        //    (eliminating the legacy ~3.9x target-length error and non-monotone inversion).
+        let n_db = 200_000_000u64;
+        let n_seqs = 570_000u64; // Swiss-Prot scale (~351 aa mean length)
+        let ref_stats = compute_karlin_altschul_stats_with_num_seqs(120, 300, 300, n_db, n_seqs);
+        for &t_len in &[25u16, 50, 100, 300, 1000, 5000] {
+            let st = compute_karlin_altschul_stats_with_num_seqs(120, 300, t_len, n_db, n_seqs);
+            assert_eq!(
+                st.e_value.to_bits(),
+                ref_stats.e_value.to_bits(),
+                "DB E-value must be strictly invariant to target_len={t_len}"
+            );
+            assert_eq!(st.bit_score.to_bits(), ref_stats.bit_score.to_bits());
+        }
+
+        // 2. Quantitative Altschul et al. (2001) / NCBI BLAST fixed-point parity:
+        //    m = 300, N_db = 1e8, N_seqs = 300_000, BLOSUM62 gapped (lambda=0.267, K=0.041, H=0.140).
+        //    Exact fixed point H * l = ln(K * (300 - l) * (1e8 - 300_000 * l)) solves to l* ≈ 140.82,
+        //    S_eff = (300 - l*)(1e8 - 300_000*l*) ≈ 9.19e9, bit_score(S=120) = (0.267*120 - ln(0.041))/ln(2) ≈ 50.831,
+        //    E = S_eff * 2^(-bit_score) ≈ 4.59e-6.
+        let blast_ref =
+            compute_karlin_altschul_stats_with_num_seqs(120, 300, 50, 100_000_000, 300_000);
+        let expected_bits = (0.267_f64 * 120.0 - 0.041_f64.ln()) / core::f64::consts::LN_2;
+        assert!((f64::from(blast_ref.bit_score) - expected_bits).abs() < 1e-4);
+        let eff_space = blast_ref.e_value * expected_bits.exp2();
         assert!(
-            (ratio - 1000.0).abs() < 1e-9,
-            "Expected exact 1000x E-value scaling when n_db increases 1000x with fixed pairwise (m, n), got ratio={ratio}"
+            (eff_space - 9.19e9).abs() / 9.19e9 < 0.01,
+            "Expected Altschul (2001) effective DB search space ~9.19e9, got {eff_space:.4e}"
         );
+
+        // 3. Monotonicity across short-query floor (m=1..120 -> S_eff = N_db) and interior root (m >= 120):
+        //    never collapses to tiny S_eff and never dips with increasing query_len.
+        let mut prev_e = 0.0f64;
+        for q_len in [1u16, 10, 20, 50, 100, 120, 150, 250, 500, 1000] {
+            let st = compute_karlin_altschul_stats_with_num_seqs(120, q_len, 200, n_db, n_seqs);
+            assert!(
+                st.e_value >= prev_e,
+                "DB E-value must be monotonically non-decreasing in query_len={q_len}: {} < {prev_e}",
+                st.e_value
+            );
+            prev_e = st.e_value;
+        }
+        // Short query m = 20 against Swiss-Prot must clamp to S_eff == N_db (2e8), NOT collapse.
+        let short_q = compute_karlin_altschul_stats_with_num_seqs(120, 20, 200, n_db, n_seqs);
+        let short_eff = short_q.e_value * expected_bits.exp2();
+        assert!(
+            (short_eff - (n_db as f64)).abs() / (n_db as f64) < 1e-9,
+            "Short query must floor at S_eff == N_db ({n_db}), got {short_eff:.4e}"
+        );
+
+        // 4. Exact integer inverse verification for min_raw_score_for_e_value_with_num_seqs across regimes
+        //    including pathological db_num_seqs > db_total_residues.
+        for &(q_len, t_len, db_res, db_seqs) in &[
+            (20u16, 50u16, 200_000_000u64, 570_000u64),
+            (300, 50, 100_000_000, 300_000),
+            (300, 4000, 100_000_000, 300_000),
+            (50, 50, 100, 200), // pathological db_num_seqs > db_total_residues
+        ] {
+            for &max_ev in &[10.0f64, 1e-2, 1e-6, 1e-20] {
+                let floor =
+                    min_raw_score_for_e_value_with_num_seqs(q_len, t_len, db_res, db_seqs, max_ev);
+                let at_floor = compute_karlin_altschul_stats_with_num_seqs(
+                    floor, q_len, t_len, db_res, db_seqs,
+                )
+                .e_value;
+                assert!(at_floor <= max_ev, "at_floor={at_floor} > {max_ev}");
+                if floor > 1 {
+                    let below = compute_karlin_altschul_stats_with_num_seqs(
+                        floor - 1,
+                        q_len,
+                        t_len,
+                        db_res,
+                        db_seqs,
+                    )
+                    .e_value;
+                    assert!(below > max_ev, "below={below} <= {max_ev}");
+                }
+            }
+        }
     }
 
     #[test]

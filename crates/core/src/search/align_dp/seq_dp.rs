@@ -5,11 +5,9 @@ use super::{
     GAP_OPEN_I16, NEG_INF, NEG_INF_PACKED, Pass1RowQuery, Pass1RowState, ScoreOnlyRowState,
     TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
     empty_centroid_alignment, init_pass1_first_row, init_score_only_first_row,
-    init_score_only_first_row_i16, init_trace_first_row, step_pass1_row_entropy_weighted,
-    step_pass1_row_score_only_entropy, step_pass1_row_score_only_uniform,
-    step_pass1_row_uniform_gaps, step_pass1_row_uniform_gaps_banded,
-    step_trace_row_entropy_weighted, step_trace_row_uniform_gaps, traceback_affine_dp,
-    unpack_dp_stats, with_tls_aligner_scratch,
+    init_score_only_first_row_i16, init_trace_first_row, step_pass1_row_score_only_uniform,
+    step_pass1_row_uniform_gaps, step_pass1_row_uniform_gaps_banded, step_trace_row_uniform_gaps,
+    traceback_affine_dp, unpack_dp_stats, with_tls_aligner_scratch,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
@@ -83,19 +81,11 @@ pub fn align_query_to_centroid_with_seq_options(
         }
     }
 
-    let entropy_bins = match opts.scoring_mode {
-        ScoringMode::EntropyWeightedCore => opts.centroid_entropy_bins,
-        ScoringMode::StandardBlosum62 => None,
-    };
+    let ScoringMode::StandardBlosum62 = opts.scoring_mode;
 
     if opts.min_score > i32::MIN {
-        let end_score = score_pass1_seq_with_options(
-            query,
-            centroid,
-            opts.precomputed_comp_bias,
-            entropy_bins,
-            scratch,
-        );
+        let end_score =
+            score_pass1_seq_with_options(query, centroid, opts.precomputed_comp_bias, scratch);
         if end_score < opts.min_score {
             return None;
         }
@@ -104,7 +94,6 @@ pub fn align_query_to_centroid_with_seq_options(
             query,
             centroid,
             opts.precomputed_comp_bias,
-            entropy_bins,
             scratch,
         );
         let pct_id = (usize::from(end_stats.matches) * 100)
@@ -119,7 +108,6 @@ pub fn align_query_to_centroid_with_seq_options(
         query,
         centroid,
         opts.precomputed_comp_bias,
-        entropy_bins,
         scratch,
     );
     if let Some(bins) = opts.centroid_entropy_bins {
@@ -194,7 +182,7 @@ pub fn align_pass1_stats(
     }
     scratch.comp_bias.clear();
     let stats = if q_len.max(t_len) <= MAX_UNBANDED_PASS1_PCT_ID_LEN {
-        score_and_stats_pass1_with_options(query, target, None, None, scratch)
+        score_and_stats_pass1_with_options(query, target, None, scratch)
     } else {
         score_and_stats_pass1_banded(query, target, scratch)
     };
@@ -282,7 +270,7 @@ pub fn align_query_to_centroid(query: &[Residue], centroid: &[Residue]) -> Centr
     }
     with_tls_aligner_scratch(|scratch| {
         scratch.comp_bias.clear();
-        align_with_trace_into_scratch_with_options(query, centroid, None, None, scratch)
+        align_with_trace_into_scratch_with_options(query, centroid, None, scratch)
     })
 }
 
@@ -334,13 +322,11 @@ fn score_pass1_seq_with_options(
     query: &[Residue],
     centroid: &[Residue],
     precomputed_comp_bias: Option<&[i8]>,
-    entropy_bins: Option<&[EntropyBin]>,
     scratch: &mut AlignerScratch,
 ) -> i32 {
     let query_len = query.len();
     let centroid_len = centroid.len();
-    if entropy_bins.is_none()
-        && query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN
+    if query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN
         && let Some(score) =
             score_pass1_seq_uniform_i16(query, centroid, precomputed_comp_bias, scratch)
     {
@@ -379,11 +365,7 @@ fn score_pass1_seq_with_options(
             h_row,
             f_row,
         };
-        if let Some(bins) = entropy_bins {
-            step_pass1_row_score_only_entropy(centroid, bins, row_q, row_state);
-        } else {
-            step_pass1_row_score_only_uniform(centroid, row_q, row_state);
-        }
+        step_pass1_row_score_only_uniform(centroid, row_q, row_state);
     }
 
     h_row[centroid_len].max(0)
@@ -394,7 +376,6 @@ fn score_and_stats_pass1_with_options(
     query: &[Residue],
     centroid: &[Residue],
     precomputed_comp_bias: Option<&[i8]>,
-    entropy_bins: Option<&[EntropyBin]>,
     scratch: &mut AlignerScratch,
 ) -> DpPathStats {
     let query_len = query.len();
@@ -434,11 +415,7 @@ fn score_and_stats_pass1_with_options(
             h_packed,
             f_packed,
         };
-        if let Some(bins) = entropy_bins {
-            step_pass1_row_entropy_weighted(centroid, bins, row_q, row_state);
-        } else {
-            step_pass1_row_uniform_gaps(centroid, row_q, row_state);
-        }
+        step_pass1_row_uniform_gaps(centroid, row_q, row_state);
     }
 
     unpack_dp_stats(h_packed[centroid_len])
@@ -449,7 +426,6 @@ fn align_with_trace_into_scratch_with_options(
     query: &[Residue],
     centroid: &[Residue],
     precomputed_comp_bias: Option<&[i8]>,
-    entropy_bins: Option<&[EntropyBin]>,
     scratch: &mut AlignerScratch,
 ) -> CentroidAlignment {
     let query_len = query.len();
@@ -499,16 +475,12 @@ fn align_with_trace_into_scratch_with_options(
             f_row,
             row_trace,
         };
-        if let Some(bins) = entropy_bins {
-            step_trace_row_entropy_weighted(centroid, bins, row_q, row_state);
-        } else {
-            step_trace_row_uniform_gaps(centroid, row_q, row_state);
-        }
+        step_trace_row_uniform_gaps(centroid, row_q, row_state);
     }
 
     let score = h_row[centroid_len].max(0);
     let cols = traceback_affine_dp(query, centroid, trace, stride);
-    super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, entropy_bins)
+    super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, None)
 }
 
 #[cfg(test)]
@@ -578,7 +550,7 @@ mod tests {
                 min_pct_id: 0,
                 min_score: i32::MIN,
                 comp_bias: CompositionBiasMode::Disabled,
-                scoring_mode: ScoringMode::EntropyWeightedCore,
+                scoring_mode: ScoringMode::StandardBlosum62,
                 centroid_entropy_bins: Some(&conserved),
                 precomputed_comp_bias: None,
             },

@@ -195,16 +195,16 @@ pub(super) enum CompiledBiophysRepr {
     },
 }
 
-/// Lower bound on exact molecular weight in Daltons for any sequence with `seq_len >= 3,491`
-/// (`3,491 * 57.0 Da = 198,987 Da`, Glycine floor, `INV-DSL-OVF-MW-TWOWAY-3`).
-pub const MW_OVERFLOW_MIN_EXACT_DA: u32 = 198_987;
+/// Lower bound on exact molecular weight in Daltons for any sequence with `seq_len >= 2,762`
+/// (`2,762 * 57.0 Da = 157,434 Da`, Glycine floor, `INV-DSL-OVF-MW-TWOWAY-3`, `INV-PYL-MW-SOUNDNESS-7`).
+pub const MW_OVERFLOW_MIN_EXACT_DA: u32 = 157_434;
 
-/// Minimum `member_mw_deca_da` possible for any cluster containing a sequence of length `>= 3,491`
-/// (`floor(3,491 * 57.0 / 10) = 19,898`, `INV-DSL-OVF-MW-TWOWAY-3`).
-pub(super) const MW_OVERFLOW_MIN_ZONE_DECA: u16 = 19_898;
+/// Minimum `member_mw_deca_da` possible for any cluster containing a sequence of length `>= 2,762`
+/// (`floor(2,762 * 57.0 / 10) = 15,743`, `INV-DSL-OVF-MW-TWOWAY-3`, `INV-PYL-MW-SOUNDNESS-7`).
+pub(super) const MW_OVERFLOW_MIN_ZONE_DECA: u16 = 15_743;
 
-/// Returns `Some(true)` if `exact_da_ivs` covers all `198_987..=u32::MAX`, `Some(false)` if
-/// `exact_da_ivs` has zero overlap with `198_987..=u32::MAX`, or `None` if mixed across it.
+/// Returns `Some(true)` if `exact_da_ivs` covers all `157_434..=u32::MAX`, `Some(false)` if
+/// `exact_da_ivs` has zero overlap with `157_434..=u32::MAX`, or `None` if mixed across it.
 #[must_use]
 pub fn mw_overflow_const_verdict(exact_da_ivs: &[(u32, u32)]) -> Option<bool> {
     let mut any_hit = false;

@@ -14,7 +14,7 @@ use pvault_core::search::{
     PssmSeedCentroid, QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN,
     SeqAlignmentOptions, align_pssm_to_scratch_target_with_score_floor,
     align_query_to_scratch_target_with_score_floor, compute_karlin_altschul_stats_with_num_seqs,
-    homolog_centroid_len_bounds, rescale_score_to_blosum62_half_bits, with_tls_aligner_scratch,
+    homolog_centroid_len_bounds, with_tls_aligner_scratch,
 };
 use pvault_core::types::{ClusterId, EntropyBin, RawClusterMeta, Residue, SeqId};
 use pvault_storage::backend::VaultStorage;
@@ -129,8 +129,8 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         {
             return None;
         }
-        let scaled_score =
-            rescale_score_to_blosum62_half_bits(aln.score, self.params.scoring_mode, ent_bins);
+        let _ = ent_bins;
+        let scaled_score = aln.score.max(0);
         let ka = compute_karlin_altschul_stats_with_num_seqs(
             scaled_score,
             self.full_query_len_u16,
@@ -222,8 +222,8 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         if !passes_global_cov && !is_domain_unit_candidate {
             return None;
         }
-        let scaled_score =
-            pssm.rescale_score_to_half_bits(aln.score, self.params.scoring_mode, ent_bins);
+        let _ = ent_bins;
+        let scaled_score = pssm.rescale_score_to_half_bits(aln.score);
         let ka = compute_karlin_altschul_stats_with_num_seqs(
             scaled_score,
             self.full_query_len_u16,

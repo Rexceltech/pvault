@@ -56,10 +56,16 @@ pub const TERMINAL_WATER_MASS_DA: f32 = 18.01528;
 pub(super) const NON_CANONICAL_RESIDUE_MASS_DA: f32 = 110.0;
 /// Exact IUPAC average residue mass for Selenocysteine (`U`: `168.05 - 18.015 = 150.035 Da`, rounds to `150.04 Da`).
 pub const SELENOCYSTEINE_RESIDUE_MASS_DA: f32 = 150.035;
+/// Exact IUPAC average residue mass for Pyrrolysine (`O`: `255.313 - 18.015 = 237.298 Da`).
+pub const PYRROLYSINE_RESIDUE_MASS_DA: f32 = 237.298;
 /// Minimum possible IUPAC average residue mass in Daltons across all canonical and non-canonical residues (Glycine `G`).
 pub const MIN_RESIDUE_MASS_DA: f32 = 57.0519;
-/// Maximum possible IUPAC average residue mass in Daltons across all canonical and non-canonical residues (Tryptophan `W`).
-pub const MAX_RESIDUE_MASS_DA: f32 = 186.2132;
+/// Maximum possible IUPAC average residue mass in Daltons across all canonical and non-canonical residues (Pyrrolysine `O`).
+pub const MAX_RESIDUE_MASS_DA: f32 = PYRROLYSINE_RESIDUE_MASS_DA;
+/// Conservative upper bound in Daltons on any valid sequence up to `u16::MAX` (`65,535` aa),
+/// strictly `>= TERMINAL_WATER_MASS_DA + (u16::MAX as f32) * MAX_RESIDUE_MASS_DA` (`15,551,342.45 Da`)
+/// and `< 2^24` (`16,777,216.0`, exact in IEEE-754 `f32`, `INV-PYL-MW-SOUNDNESS-7`).
+pub const MAX_SEQ_MW_DA: f32 = 16_000_000.0;
 
 const _: () = {
     let mut i = 0usize;
@@ -73,6 +79,10 @@ const _: () = {
     assert!(NON_CANONICAL_RESIDUE_MASS_DA <= MAX_RESIDUE_MASS_DA);
     assert!(SELENOCYSTEINE_RESIDUE_MASS_DA >= MIN_RESIDUE_MASS_DA);
     assert!(SELENOCYSTEINE_RESIDUE_MASS_DA <= MAX_RESIDUE_MASS_DA);
+    assert!(PYRROLYSINE_RESIDUE_MASS_DA >= MIN_RESIDUE_MASS_DA);
+    assert!(PYRROLYSINE_RESIDUE_MASS_DA <= MAX_RESIDUE_MASS_DA);
+    assert!(MAX_SEQ_MW_DA >= TERMINAL_WATER_MASS_DA + 65_535.0_f32 * MAX_RESIDUE_MASS_DA);
+    assert!(MAX_SEQ_MW_DA < 16_777_216.0_f32);
 };
 
 /// Directed lower-bound average residue mass in tenths of a Dalton (`floor(mass_da * 10)`) indexed
@@ -135,7 +145,7 @@ pub const RESIDUE_MASS_TENTHS_CEIL: [u32; Residue::COUNT] = [
     1100, // Z
     1100, // J
     1501, // U (150.035 Da exact Selenocysteine residue mass)
-    1100, // O
+    2373, // O (237.298 Da exact Pyrrolysine residue mass)
     1100, // X
 ];
 
@@ -750,7 +760,7 @@ impl BiophysicsSummaryDto {
         {
             #[expect(
                 clippy::cast_precision_loss,
-                reason = "exact_mw for MAX_SEQ_LEN <= 65,535 is <= 12.2M Da < 2^24 (exact in f32)"
+                reason = "exact_mw for MAX_SEQ_LEN <= 65,535 is <= MAX_SEQ_MW_DA (16.0M Da) < 2^24 (exact in f32)"
             )]
             {
                 self.mw_da = exact_mw as f32;

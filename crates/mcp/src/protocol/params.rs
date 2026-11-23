@@ -395,8 +395,6 @@ pub struct SearchHomologsParams {
     #[serde(default)]
     pub comp_bias: Option<String>,
     #[serde(default)]
-    pub scoring_mode: Option<String>,
-    #[serde(default)]
     pub two_pass: Option<bool>,
     #[serde(default)]
     pub limit: Option<std::num::NonZeroU32>,
