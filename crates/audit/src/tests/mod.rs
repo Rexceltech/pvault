@@ -15,6 +15,7 @@ mod wave1b_pdom_novelty_and_hygiene;
 mod wave1b_topology_cofactors_rescue;
 mod wave1c_fitness_epistasis_compaction;
 mod wave2a_fusion_cargo_bifurcation;
+mod wave2a_multidomain_cover;
 mod wave2b_dual_track_templates;
 mod wave3a_epistasis_dms_batch;
 mod wave3b_dssp_truncation_indels;

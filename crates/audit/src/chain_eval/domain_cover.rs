@@ -28,6 +28,16 @@ const MIN_PARENT_FITNESS_IDENTITY_PCT: f32 = 90.0;
 /// whole-construct mutational ΔE fitness scoring (`INV-W1C-2`).
 const MIN_PARENT_FITNESS_COVERAGE_PCT: f32 = 75.0;
 const MAX_AUDITED_DOMAIN_HITS: usize = 8;
+/// Minimum uncovered interval length (`45 aa`; canonical autonomous globular fold minimum,
+/// Wheelan et al. 2000; Finn et al. 2011) eligible for Pass-2 multi-domain cover search
+/// (`INV-W2A-COVER-INTERVALS-1`).
+const MIN_UNCOVERED_DOMAIN_SEGMENT_LEN: usize = 45;
+/// Maximum number of uncovered segments searched during Pass-2 multi-domain cover enrichment
+/// (`INV-W2A-PASS2-BOUNDED-2`).
+const MAX_PASS2_UNCOVERED_SEGMENTS: usize = 2;
+/// Minimum cargo sequence length (`100 aa`) required before Pass-2 multi-domain cover search
+/// can activate (`INV-W2A-PASS2-BOUNDED-2`).
+const MIN_SEQ_LEN_FOR_PASS2_DOMAIN_COVER: usize = 100;
 
 /// Cohesive parameter bundle for single-chain and multi-domain clade/epistasis evaluation.
 pub(super) struct CladeEpistasisEvalInput<'a> {
@@ -117,6 +127,162 @@ pub(super) fn select_non_overlapping_domain_cover(
         }
     }
     cover
+}
+
+/// Pure $O(K \log K)$ interval complement computing 0-based half-open uncovered gaps `[s0, e0)`
+/// inside `0..seq_len` relative to a non-overlapping domain cover (`Chvátal 1979`;
+/// `Finn et al. 2011`; `INV-W2A-COVER-INTERVALS-1`).
+///
+/// Uses a zero-allocation $O(1)$ fast path for single-domain covered monomers.
+pub(super) fn find_uncovered_domain_segments(
+    cover: &[&TransitiveClusterHit],
+    seq_len: usize,
+    min_segment_len: usize,
+    max_segments: usize,
+) -> Vec<(usize, usize)> {
+    if seq_len == 0 || max_segments == 0 || min_segment_len > seq_len {
+        return Vec::new();
+    }
+    let min_gap = min_segment_len.max(1);
+    if cover.is_empty() {
+        return if seq_len >= min_gap {
+            vec![(0, seq_len)]
+        } else {
+            Vec::new()
+        };
+    }
+    if cover.len() == 1 {
+        let s0 = usize::from(cover[0].query_span.start_1based().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(cover[0].query_span.end_1based())
+            .min(seq_len)
+            .max(s0);
+        let left_len = s0;
+        let right_len = seq_len.saturating_sub(e0);
+        if left_len < min_gap && right_len < min_gap {
+            return Vec::new();
+        }
+        let mut gaps = Vec::with_capacity(2);
+        if left_len >= min_gap {
+            gaps.push((0, s0));
+        }
+        if right_len >= min_gap {
+            gaps.push((e0, seq_len));
+        }
+        gaps.sort_unstable_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
+        gaps.truncate(max_segments);
+        return gaps;
+    }
+
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(cover.len());
+    for hit in cover {
+        let s0 = usize::from(hit.query_span.start_1based().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(hit.query_span.end_1based())
+            .min(seq_len)
+            .max(s0);
+        if e0 > s0 {
+            intervals.push((s0, e0));
+        }
+    }
+    if intervals.is_empty() {
+        return if seq_len >= min_gap {
+            vec![(0, seq_len)]
+        } else {
+            Vec::new()
+        };
+    }
+    intervals.sort_unstable_by_key(|&(s0, e0)| (s0, e0));
+
+    let mut gaps: Vec<(usize, usize)> = Vec::with_capacity(intervals.len() + 1);
+    let mut cursor = 0usize;
+    for (s0, e0) in intervals {
+        if s0 > cursor && s0 - cursor >= min_gap {
+            gaps.push((cursor, s0));
+        }
+        cursor = cursor.max(e0);
+    }
+    if seq_len > cursor && seq_len - cursor >= min_gap {
+        gaps.push((cursor, seq_len));
+    }
+    gaps.sort_unstable_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
+    gaps.truncate(max_segments);
+    gaps
+}
+
+/// Computes Pass-1 non-overlapping cover indices and uncovered domain segments in a single entry
+/// point, short-circuiting with zero heap allocations on covered monomers
+/// (`INV-W2A-COVER-INTERVALS-1`, `INV-W2A-PASS2-BOUNDED-2`).
+fn collect_pass1_cover_indices_and_uncovered(
+    cluster_hits: &[TransitiveClusterHit],
+    seq_len: usize,
+) -> Option<crate::Pass1CoverUncoveredPlan> {
+    let first = cluster_hits.first()?;
+    if seq_len < MIN_SEQ_LEN_FOR_PASS2_DOMAIN_COVER {
+        return None;
+    }
+    // Exact zero-allocation O(1) monomer fast path: `cover[0] == cluster_hits[0]` always holds,
+    // so if `[s0, e0)` leaves `< MIN_UNCOVERED_DOMAIN_SEGMENT_LEN` on both flanks, the union of
+    // any non-overlapping cover provably leaves zero qualifying uncovered gaps.
+    let first_s0 = usize::from(first.query_span.start_1based().saturating_sub(1)).min(seq_len);
+    let first_e0 = usize::from(first.query_span.end_1based())
+        .min(seq_len)
+        .max(first_s0);
+    if first_s0 < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
+        && seq_len.saturating_sub(first_e0) < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
+    {
+        return None;
+    }
+
+    let mut cover_indices = Vec::with_capacity(cluster_hits.len().min(MAX_AUDITED_DOMAIN_HITS));
+    let mut cover_refs = Vec::with_capacity(cluster_hits.len().min(MAX_AUDITED_DOMAIN_HITS));
+    cover_indices.push(0);
+    cover_refs.push(first);
+    for (idx, hit) in cluster_hits.iter().enumerate().skip(1) {
+        if cover_refs.len() >= MAX_AUDITED_DOMAIN_HITS {
+            break;
+        }
+        if hit.query_span.len() < 15 {
+            continue;
+        }
+        let cand_span = hit.query_span;
+        if !cover_refs
+            .iter()
+            .any(|c| spans1_overlap(c.query_span, cand_span, 10))
+        {
+            cover_indices.push(idx);
+            cover_refs.push(hit);
+        }
+    }
+    let uncovered_segments = find_uncovered_domain_segments(
+        &cover_refs,
+        seq_len,
+        MIN_UNCOVERED_DOMAIN_SEGMENT_LEN,
+        MAX_PASS2_UNCOVERED_SEGMENTS,
+    );
+    (!uncovered_segments.is_empty()).then_some(crate::Pass1CoverUncoveredPlan {
+        cover_indices,
+        uncovered_segments,
+    })
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn find_uncovered_domain_segments(
+        cover: &[&TransitiveClusterHit],
+        seq_len: usize,
+        min_segment_len: usize,
+        max_segments: usize,
+    ) -> Vec<(usize, usize)> {
+        find_uncovered_domain_segments(cover, seq_len, min_segment_len, max_segments)
+    }
+
+    #[must_use]
+    pub(crate) fn pass1_cover_indices_and_uncovered_segments(
+        cluster_hits: &[TransitiveClusterHit],
+        seq_len: usize,
+    ) -> Option<crate::Pass1CoverUncoveredPlan> {
+        collect_pass1_cover_indices_and_uncovered(cluster_hits, seq_len)
+    }
 }
 
 const MAX_DOMAIN_WINDOW_FLANK_SLACK: usize = 4;

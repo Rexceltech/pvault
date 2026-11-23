@@ -343,6 +343,184 @@ pub(crate) struct ExactMemberAnchor {
     pub(crate) match_frame: ExactMemberMatchFrame,
 }
 
+/// Cohesive Pass-1 domain-cover indices and complementary uncovered 0-based `[s0, e0)` segments
+/// produced when Pass-2 multi-domain enrichment is warranted (`INV-W2A-COVER-INTERVALS-1`).
+pub(crate) struct Pass1CoverUncoveredPlan {
+    pub(crate) cover_indices: Vec<usize>,
+    pub(crate) uncovered_segments: Vec<(usize, usize)>,
+}
+
+/// Maximum surviving Pass-2 cluster hits retained per uncovered domain segment
+/// (`INV-W2A-PASS2-BOUNDED-2`).
+const PASS2_MAX_HITS_PER_SEGMENT: usize = 8;
+/// Minimum alignment length and query-span width (`30 aa`, matching `MIN_COMPOSITE_DOMAIN_LEN`)
+/// required to admit a Pass-2 domain hit.
+const PASS2_MIN_DOMAIN_ALN_LEN: u32 = 30;
+/// Minimum aligned sequence identity (`25%`) required to admit a Pass-2 domain hit.
+const PASS2_MIN_DOMAIN_PCT_ID: u8 = 25;
+/// Minimum calibrated Karlin-Altschul bit-score (`30.0 bits`) required to admit a Pass-2 domain hit.
+const PASS2_MIN_DOMAIN_BIT_SCORE: f32 = 30.0;
+/// Maximum full-construct Karlin-Altschul E-value (`1e-3`, matching `MULTIDOMAIN_UNIT_MAX_E_VALUE`)
+/// required to admit a Pass-2 domain hit.
+const PASS2_MAX_DOMAIN_E_VALUE: f64 = 1.0e-3;
+/// Minimum target centroid coverage (`50%`) for a globular domain hit unless the aligned span
+/// itself covers at least `PASS2_MIN_DOMAIN_CROP_ALIGNED_COLS` (`45 aa`).
+const PASS2_MIN_DOMAIN_TARGET_COV: u8 = 50;
+const PASS2_MIN_DOMAIN_CROP_ALIGNED_COLS: usize = 45;
+
+/// Query-length-only Karlin-Altschul $E$-value rescaling from an already-calibrated `bit_score`
+/// $S'$ (`Karlin & Altschul 1990`; `Altschul et al. 1997`), preserving `1D-12`
+/// $\lambda_{\text{PSSM}}/\lambda_{\text{B62}}$ calibration for Pass-2/Pass-3 PSSM hits while
+/// adjusting the edge-corrected search space $m_{\text{eff}}(m_{\text{full}}, n)\cdot
+/// N_{\text{db,eff}}(m_{\text{full}}, n)$ to full construct length.
+#[must_use]
+pub(crate) fn rescale_pass2_e_value_for_full_query_len(
+    bit_score: f32,
+    full_query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+    db_num_seqs: u64,
+) -> f64 {
+    if !bit_score.is_finite() || bit_score < 0.0 {
+        return f64::INFINITY;
+    }
+    let params = pvault_core::search::KarlinAltschulParams::BLOSUM62_GAPPED;
+    let m = f64::from(full_query_len.max(1));
+    let n = f64::from(target_len.max(1));
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "db_total_residues and db_num_seqs are continuous Karlin-Altschul search space sizes matching pvault_core::search::stats"
+    )]
+    let (n_db, n_seqs_raw) = (
+        (db_total_residues as f64).max(n),
+        if db_num_seqs == 0 {
+            (db_total_residues as f64).max(n) / n.max(1.0)
+        } else {
+            db_num_seqs as f64
+        },
+    );
+    let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
+    let edge_l = ((params.k * m * n).ln() / params.h).clamp(0.0, max_edge);
+    let m_eff = (m - edge_l).max(1.0);
+    let n_seqs = n_seqs_raw.min(n_db / n.max(1.0)).max(1.0);
+    let n_db_eff = (n_db - n_seqs * edge_l).max(1.0);
+    (m_eff * n_db_eff * (-f64::from(bit_score)).exp2()).clamp(0.0, 1.0e300)
+}
+
+/// Rebases a Pass-2 sub-segment hit into full cargo-frame coordinates, rescales strictly
+/// query-length-dependent Karlin-Altschul `e_value` + `cov_query` / `pct_id_to_query`, and
+/// enforces the non-trivial globular domain admission gate (`INV-W2A-PASS2-BOUNDED-2`).
+pub(crate) fn rebase_and_gate_pass2_hit(
+    mut sh: pvault_query::reader::TransitiveClusterHit,
+    seg_s0: usize,
+    full_len: usize,
+    db_space: (u64, u64),
+) -> Option<pvault_query::reader::TransitiveClusterHit> {
+    if full_len == 0
+        || sh.aln_len < PASS2_MIN_DOMAIN_ALN_LEN
+        || sh.query_span.len() < PASS2_MIN_DOMAIN_ALN_LEN as usize
+        || sh.pct_id_aligned < PASS2_MIN_DOMAIN_PCT_ID
+        || !sh.bit_score.is_finite()
+        || sh.bit_score < PASS2_MIN_DOMAIN_BIT_SCORE
+    {
+        return None;
+    }
+    let aligned_cols = usize::from(sh.matches_1d).saturating_add(usize::from(sh.mismatches_1d));
+    if sh.cov_target < PASS2_MIN_DOMAIN_TARGET_COV
+        && aligned_cols < PASS2_MIN_DOMAIN_CROP_ALIGNED_COLS
+    {
+        return None;
+    }
+    let off_u16 = u16::try_from(seg_s0).ok()?;
+    let new_s1 = sh.query_span.start_1based().checked_add(off_u16)?;
+    let new_e1 = sh.query_span.end_1based().checked_add(off_u16)?;
+    if usize::from(new_e1) > full_len {
+        return None;
+    }
+    let rebased_span = ConstructSpan1::from_raw_1based(new_s1, new_e1)?;
+    let new_delta_start = sh.query_to_centroid.start_pos.checked_add(off_u16)?;
+    let full_len_u16 = u16::try_from(full_len).unwrap_or(u16::MAX);
+    let e_value_full = rescale_pass2_e_value_for_full_query_len(
+        sh.bit_score,
+        full_len_u16,
+        sh.centroid_len,
+        db_space.0,
+        db_space.1,
+    );
+    if !e_value_full.is_finite() || e_value_full > PASS2_MAX_DOMAIN_E_VALUE {
+        return None;
+    }
+    sh.query_span = rebased_span;
+    sh.query_to_centroid.start_pos = new_delta_start;
+    sh.e_value = e_value_full;
+    sh.cov_query = u8::try_from(((aligned_cols * 100) / full_len).min(100)).unwrap_or(100);
+    sh.pct_id_to_query =
+        u8::try_from(((usize::from(sh.pct_id_aligned) * usize::from(sh.cov_query)) / 100).min(100))
+            .unwrap_or(sh.pct_id_aligned);
+    Some(sh)
+}
+
+fn overlaps_pass1_cover_or_accepted(
+    cand: &pvault_query::reader::TransitiveClusterHit,
+    pass1_cover_spans: &[(ClusterId, ConstructSpan1)],
+    accepted_pass2: &[pvault_query::reader::TransitiveClusterHit],
+) -> bool {
+    let cand_span = cand.query_span;
+    if pass1_cover_spans
+        .iter()
+        .any(|&(_, cov_span)| pvault_query::reader::search::spans1_overlap(cov_span, cand_span, 10))
+    {
+        return true;
+    }
+    accepted_pass2.iter().any(|eh| {
+        eh.cluster_id == cand.cluster_id
+            && pvault_query::reader::search::spans1_overlap(eh.query_span, cand_span, 10)
+    })
+}
+
+/// Merges accepted Pass-2 hits immediately behind Pass-1 cover leaders (preserving `matched[0]`
+/// unconditionally at index `0`) and evicts any rejected non-cover Pass-1 entry superseded by an
+/// accepted Pass-2 `(cluster_id, overlapping query_span)` hit (`INV-W2A-PASS2-BOUNDED-2`).
+pub(crate) fn merge_pass2_domain_hits(
+    matched: &mut Vec<pvault_query::reader::TransitiveClusterHit>,
+    cover_indices: &[usize],
+    accepted_pass2: Vec<pvault_query::reader::TransitiveClusterHit>,
+) {
+    if accepted_pass2.is_empty() || matched.is_empty() {
+        return;
+    }
+    let old = std::mem::take(matched);
+    let mut is_cover = vec![false; old.len()];
+    for &idx in cover_indices {
+        if let Some(slot) = is_cover.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    let pass2_keys: Vec<(ClusterId, ConstructSpan1)> = accepted_pass2
+        .iter()
+        .map(|h| (h.cluster_id, h.query_span))
+        .collect();
+    let mut cover_leaders = Vec::with_capacity(cover_indices.len());
+    let mut remaining_pass1 = Vec::with_capacity(old.len().saturating_sub(cover_indices.len()));
+    for (idx, hit) in old.into_iter().enumerate() {
+        if is_cover[idx] {
+            cover_leaders.push(hit);
+        } else {
+            let superseded = pass2_keys.iter().any(|&(cid, sp)| {
+                cid == hit.cluster_id
+                    && pvault_query::reader::search::spans1_overlap(sp, hit.query_span, 10)
+            });
+            if !superseded {
+                remaining_pass1.push(hit);
+            }
+        }
+    }
+    matched.reserve(cover_leaders.len() + accepted_pass2.len() + remaining_pass1.len());
+    matched.extend(cover_leaders);
+    matched.extend(accepted_pass2);
+    matched.extend(remaining_pass1);
+}
+
 struct ChainAuditSearchOutcome {
     clusters: ChainClusterHitCsr,
     exact_member_anchors: Vec<Option<ExactMemberAnchor>>,
@@ -1432,8 +1610,73 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 matched.insert(0, exact_hit);
             }
         }
+        if search_forced_cid.is_none() {
+            self.enrich_uncovered_domain_segments_pass2(
+                residues,
+                pass_mode,
+                candidate_seqs,
+                &mut matched,
+            );
+        }
         matched.truncate(512);
         (matched, exact_anchor)
+    }
+
+    /// Bounded Pass-2 sub-segment cluster search over uncovered `>= 45 aa` domain gaps left by
+    /// Pass-1 non-overlapping cover (`INV-W2A-COVER-INTERVALS-1`, `INV-W2A-PASS2-BOUNDED-2`).
+    fn enrich_uncovered_domain_segments_pass2(
+        self,
+        residues: &[Residue],
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+        matched: &mut Vec<pvault_query::reader::TransitiveClusterHit>,
+    ) {
+        let Some(Pass1CoverUncoveredPlan {
+            cover_indices,
+            uncovered_segments: uncovered,
+        }) = Self::pass1_cover_indices_and_uncovered_segments(matched, residues.len())
+        else {
+            return;
+        };
+        let view = self.reader().index_view();
+        let db_num_seqs = (view.num_clusters() as u64).max(1);
+        let actual_residues = (view.centroid_arena().len() as u64).saturating_mul(8) / 5;
+        let db_space = (actual_residues.max(db_num_seqs), db_num_seqs);
+
+        let pass1_cover_spans: Vec<(ClusterId, ConstructSpan1)> = cover_indices
+            .iter()
+            .map(|&idx| (matched[idx].cluster_id, matched[idx].query_span))
+            .collect();
+        let mut accepted_pass2: Vec<pvault_query::reader::TransitiveClusterHit> = Vec::new();
+        for (seg_s0, seg_e0) in uncovered {
+            let Some(seg) = residues.get(seg_s0..seg_e0) else {
+                continue;
+            };
+            let seg_hits = self.reader().search_audit_homologous_clusters(
+                seg,
+                None,
+                pass_mode,
+                candidate_seqs,
+            );
+            let mut seg_kept = 0usize;
+            for sh in seg_hits {
+                if seg_kept >= PASS2_MAX_HITS_PER_SEGMENT {
+                    break;
+                }
+                let Some(rebased) = rebase_and_gate_pass2_hit(sh, seg_s0, residues.len(), db_space)
+                else {
+                    continue;
+                };
+                if overlaps_pass1_cover_or_accepted(&rebased, &pass1_cover_spans, &accepted_pass2) {
+                    continue;
+                }
+                accepted_pass2.push(rebased);
+                seg_kept += 1;
+            }
+        }
+        if !accepted_pass2.is_empty() {
+            merge_pass2_domain_hits(matched, &cover_indices, accepted_pass2);
+        }
     }
 
     fn search_audit_chain_clusters(

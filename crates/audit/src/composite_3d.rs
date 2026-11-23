@@ -11,22 +11,24 @@ use crate::chain_eval::{
     CachedDomainEvoEntry, PrecomputedChainSpine, RescueReportMeta, RescueTrackOutcome,
     compute_domain_cover_windows,
 };
-use crate::crop_3d::{GlobularFoldAuthority, classify_3d_fold_authority};
+use crate::crop_3d::{GlobularFoldAuthority, classify_effective_3d_fold_authority};
 use crate::dto::{ChainSurfaceAuditDto, ConstructAuditQuery, ProjectedDomainTemplateDto};
 use crate::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };
 use crate::surface_and_rescue::{
-    MsaAtomConservationCtx, PROSS_MIN_NEFF, ProssRescueAbstention, SerpRescueAbstention,
-    build_single_sequence_clade_and_hoisted, build_window_3d_metal_masks_and_atom_seq,
-    filter_pross_proposals_colloidal_safe, filter_serp_patches_colloidal_safe,
-    project_msa_cys_his_freq_to_atoms,
+    AfdbDisorderTrack, DualTrackTemplateResolveSpec, MsaAtomConservationCtx, PROSS_MIN_NEFF,
+    ProssRescueAbstention, SerpRescueAbstention, build_single_sequence_clade_and_hoisted,
+    build_window_3d_metal_masks_and_atom_seq, filter_pross_proposals_colloidal_safe,
+    filter_serp_patches_colloidal_safe, project_msa_cys_his_freq_to_atoms,
 };
 use pvault_core::biophysics::{
-    CleavageEvalOptions, ConstructCompartmentIntent, SolubleCoreCropDto,
+    CleavageEvalOptions, ConstructCompartmentIntent, SignalPeptideOverride, SolubleCoreCropDto,
     evaluate_cleavage_and_mature_profile_with_options, evaluate_n_degron_audit,
 };
-use pvault_core::types::{CofactorCode, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
+use pvault_core::types::{
+    CofactorCode, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue, StructureSource,
+};
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::service::ConstructRescueReportDto;
 use pvault_query::service::discovery::PrecomputedCluster3d;
@@ -63,7 +65,7 @@ pub(crate) struct CompositeDomain3dInput<'a> {
 
 enum Domain3dRef<'a> {
     Borrowed(&'a PrecomputedCluster3d),
-    Owned(Box<PrecomputedCluster3d>),
+    Shared(std::sync::Arc<PrecomputedCluster3d>),
 }
 
 impl Domain3dRef<'_> {
@@ -71,7 +73,7 @@ impl Domain3dRef<'_> {
     fn as_ref(&self) -> &PrecomputedCluster3d {
         match self {
             Self::Borrowed(r) => r,
-            Self::Owned(b) => b.as_ref(),
+            Self::Shared(arc) => arc.as_ref(),
         }
     }
 }
@@ -80,9 +82,44 @@ struct AdmittedDomainTemplate<'a> {
     win_s0: usize,
     win_e0: usize,
     p3d: Domain3dRef<'a>,
+    afdb_disorder_3d: Option<Domain3dRef<'a>>,
     proj: AtomConstructProjection,
     provenance: ProjectedDomainTemplateDto,
     cached_evo: Option<&'a CachedDomainEvoEntry>,
+}
+
+#[inline]
+fn is_poly_unknown_template(p3d: &PrecomputedCluster3d) -> bool {
+    let active = p3d.active_3d_residues();
+    let n = active.len().min(p3d.atoms0.len());
+    if n == 0 {
+        return true;
+    }
+    let x_count = active[..n].iter().filter(|&&r| r == Residue::X).count();
+    x_count.saturating_mul(5) > n
+}
+
+fn validate_window_fallback_afdb_disorder<'a>(
+    track: &'a AfdbDisorderTrack,
+    win_slice: &[Residue],
+) -> Option<Domain3dRef<'a>> {
+    let afdb = track.p3d.as_ref();
+    if is_poly_unknown_template(afdb)
+        || afdb
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental)
+        || !matches!(
+            afdb.quality_track(),
+            pvault_3d::PerResidue3dQuality::PredictedPlddt(_)
+        )
+    {
+        return None;
+    }
+    let proj = AtomConstructProjection::build(afdb, win_slice);
+    let cov = proj.projected_identity_and_coverage(afdb.active_3d_residues(), win_slice, 0);
+    cov.meets_afdb_disorder_gate(win_slice.len())
+        .then_some(Domain3dRef::Borrowed(afdb))
 }
 
 struct EvaluatedDomainWindow<'a> {
@@ -768,122 +805,135 @@ fn accumulate_window_cys_and_tail(
     }
 }
 
-fn merge_window_holo_cofactors(
-    p3d: &PrecomputedCluster3d,
-    win_slice: &[Residue],
-    win_s0: usize,
-    acc: &mut CompositeWindowAccumulators,
-) -> Vec<usize> {
-    let holo =
-        crate::chain_eval::holo_propagate::validate_holo_chain_cofactors(p3d, win_slice, false);
-    for code in holo.verified_cofactors {
-        if !acc.verified_3d_cofactors.contains(&code) {
-            acc.verified_3d_cofactors.push(code);
-        }
-    }
-    for (local_q, &in_pocket) in holo.cofactor_pocket_mask.iter().enumerate() {
-        if in_pocket && let Some(slot) = acc.cofactor_pocket_mask.get_mut(win_s0 + local_q) {
-            *slot = true;
-        }
-    }
-    holo.propagated_metal_cys_construct_indices
-}
-
-fn evaluate_single_composite_domain_window<'a>(
-    dom: AdmittedDomainTemplate<'a>,
-    shared: &CompositeWindowEvalShared<'_>,
-    acc: &mut CompositeWindowAccumulators,
-) -> EvaluatedDomainWindow<'a> {
-    let win_s0 = dom.win_s0;
-    let win_e0 = dom.win_e0;
-    let win_slice = &shared.construct_residues[win_s0..win_e0];
-    let p3d = dom.p3d.as_ref();
-
-    let propagated_metal_cys = merge_window_holo_cofactors(p3d, win_slice, win_s0, acc);
-
-    let win_metal_prep =
-        build_window_3d_metal_masks_and_atom_seq(p3d, win_slice, &dom.proj, &propagated_metal_cys);
-    let seq_for_audit = win_metal_prep
-        .owned_atom_seq
-        .as_deref()
-        .unwrap_or(win_slice);
-    let atom_iface_mask = dom.proj.project_construct_mask_to_atoms(
-        shared
-            .spine
-            .quaternary_interface_mask
-            .get(win_s0..win_e0)
-            .unwrap_or(&[]),
-        false,
-    );
-    let atom_ic_ss_mask = dom.proj.project_construct_mask_to_atoms(
-        shared
-            .spine
-            .interchain_disulfide_mask
-            .get(win_s0..win_e0)
-            .unwrap_or(&[]),
-        false,
-    );
-    let atom_topo_mask = dom
-        .proj
-        .project_construct_mask_to_atoms(&shared.full_topo_mask[win_s0..win_e0], true);
-    let atom_dipole_mask = dom
-        .proj
-        .project_construct_mask_to_atoms(&shared.full_dipole_mask[win_s0..win_e0], true);
-
-    let msa_ctx = dom.cached_evo.and_then(|evo| {
-        evo.aligned_win_cols
-            .as_deref()
-            .map(|cols| MsaAtomConservationCtx {
-                clade_profile: &evo.clade_profile,
-                aligned_query_cols: cols,
-            })
-    });
-    let msa_freqs = msa_ctx.and_then(|msa| {
-        project_msa_cys_his_freq_to_atoms(msa, &dom.proj, seq_for_audit, p3d.atoms0.len())
-    });
-    let msa_metal_ligand_conservation = msa_freqs.as_deref().and_then(|freqs| {
-        msa_ctx.map(|msa| pvault_3d::hse::MsaMetalLigandConservation {
-            neff: msa.clade_profile.neff,
-            cys_his_freq_per_atom: freqs,
-        })
-    });
-
-    let (per_res, summary) = pvault_3d::compute_spatial_conservation_hse_sap_in::<
-        pvault_core::types::ModelAtom,
-    >(&pvault_3d::HseSapInput {
-        atoms: &p3d.atoms0,
-        residues: Some(seq_for_audit),
-        col_entropies: None,
-        quality_track: p3d.quality_track(),
-        quaternary_interface_mask: Some(&atom_iface_mask),
-        topology_exclude_mask: Some(&atom_topo_mask),
-        dipole_exclude_mask: Some(&atom_dipole_mask),
-        motif_metal_ligand_mask: (!win_metal_prep.motif_metal_ligand_mask.is_empty())
-            .then_some(win_metal_prep.motif_metal_ligand_mask.as_slice()),
-        motif_binuclear_ligand_mask: (!win_metal_prep.motif_binuclear_ligand_mask.is_empty())
-            .then_some(win_metal_prep.motif_binuclear_ligand_mask.as_slice()),
-        polymer_gap_runs: p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
-        coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
-        chi_frame: Some(&p3d.resolved_3d.ensemble.state0),
-        native_residues: (!dom.proj.is_identity).then_some(p3d.active_3d_residues()),
-        msa_metal_ligand_conservation,
-        interchain_disulfide_mask: Some(&atom_ic_ss_mask),
-    });
-
-    accumulate_window_cys_and_tail(&dom, shared, &per_res, acc);
-    let win_surf = dom.proj.project_surface_summary(summary, win_slice);
-    let fold_authority = classify_3d_fold_authority(p3d);
-    acc.surf_acc
-        .push_window_surface(win_surf, win_s0, dom.provenance.clone());
-    EvaluatedDomainWindow {
-        admitted: dom,
-        per_res,
-        atom_topo_mask,
-        fold_authority,
-    }
-}
-
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn merge_window_holo_cofactors(
+        self,
+        p3d: &PrecomputedCluster3d,
+        afdb_disorder_3d: Option<&PrecomputedCluster3d>,
+        win_slice: &[Residue],
+        win_s0: usize,
+        acc: &mut CompositeWindowAccumulators,
+    ) -> Vec<usize> {
+        let holo = self.resolve_validated_chain_holo_cofactors(
+            win_slice,
+            Some(p3d),
+            afdb_disorder_3d,
+            &[],
+        );
+        for code in holo.verified_cofactors {
+            if !acc.verified_3d_cofactors.contains(&code) {
+                acc.verified_3d_cofactors.push(code);
+            }
+        }
+        for (local_q, &in_pocket) in holo.cofactor_pocket_mask.iter().enumerate() {
+            if in_pocket && let Some(slot) = acc.cofactor_pocket_mask.get_mut(win_s0 + local_q) {
+                *slot = true;
+            }
+        }
+        holo.propagated_metal_cys_construct_indices
+    }
+
+    fn evaluate_single_composite_domain_window<'a>(
+        self,
+        dom: AdmittedDomainTemplate<'a>,
+        shared: &CompositeWindowEvalShared<'_>,
+        acc: &mut CompositeWindowAccumulators,
+    ) -> EvaluatedDomainWindow<'a> {
+        let win_s0 = dom.win_s0;
+        let win_e0 = dom.win_e0;
+        let win_slice = &shared.construct_residues[win_s0..win_e0];
+        let p3d = dom.p3d.as_ref();
+        let afdb_disorder = dom.afdb_disorder_3d.as_ref().map(Domain3dRef::as_ref);
+
+        let propagated_metal_cys =
+            self.merge_window_holo_cofactors(p3d, afdb_disorder, win_slice, win_s0, acc);
+
+        let win_metal_prep = build_window_3d_metal_masks_and_atom_seq(
+            p3d,
+            win_slice,
+            &dom.proj,
+            &propagated_metal_cys,
+        );
+        let seq_for_audit = win_metal_prep
+            .owned_atom_seq
+            .as_deref()
+            .unwrap_or(win_slice);
+        let atom_iface_mask = dom.proj.project_construct_mask_to_atoms(
+            shared
+                .spine
+                .quaternary_interface_mask
+                .get(win_s0..win_e0)
+                .unwrap_or(&[]),
+            false,
+        );
+        let atom_ic_ss_mask = dom.proj.project_construct_mask_to_atoms(
+            shared
+                .spine
+                .interchain_disulfide_mask
+                .get(win_s0..win_e0)
+                .unwrap_or(&[]),
+            false,
+        );
+        let atom_topo_mask = dom
+            .proj
+            .project_construct_mask_to_atoms(&shared.full_topo_mask[win_s0..win_e0], true);
+        let atom_dipole_mask = dom
+            .proj
+            .project_construct_mask_to_atoms(&shared.full_dipole_mask[win_s0..win_e0], true);
+
+        let msa_ctx = dom.cached_evo.and_then(|evo| {
+            evo.aligned_win_cols
+                .as_deref()
+                .map(|cols| MsaAtomConservationCtx {
+                    clade_profile: &evo.clade_profile,
+                    aligned_query_cols: cols,
+                })
+        });
+        let msa_freqs = msa_ctx.and_then(|msa| {
+            project_msa_cys_his_freq_to_atoms(msa, &dom.proj, seq_for_audit, p3d.atoms0.len())
+        });
+        let msa_metal_ligand_conservation = msa_freqs.as_deref().and_then(|freqs| {
+            msa_ctx.map(|msa| pvault_3d::hse::MsaMetalLigandConservation {
+                neff: msa.clade_profile.neff,
+                cys_his_freq_per_atom: freqs,
+            })
+        });
+
+        let (per_res, summary) = pvault_3d::compute_spatial_conservation_hse_sap_in::<
+            pvault_core::types::ModelAtom,
+        >(&pvault_3d::HseSapInput {
+            atoms: &p3d.atoms0,
+            residues: Some(seq_for_audit),
+            col_entropies: None,
+            quality_track: p3d.quality_track(),
+            quaternary_interface_mask: Some(&atom_iface_mask),
+            topology_exclude_mask: Some(&atom_topo_mask),
+            dipole_exclude_mask: Some(&atom_dipole_mask),
+            motif_metal_ligand_mask: (!win_metal_prep.motif_metal_ligand_mask.is_empty())
+                .then_some(win_metal_prep.motif_metal_ligand_mask.as_slice()),
+            motif_binuclear_ligand_mask: (!win_metal_prep.motif_binuclear_ligand_mask.is_empty())
+                .then_some(win_metal_prep.motif_binuclear_ligand_mask.as_slice()),
+            polymer_gap_runs: p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
+            coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
+            chi_frame: Some(&p3d.resolved_3d.ensemble.state0),
+            native_residues: (!dom.proj.is_identity).then_some(p3d.active_3d_residues()),
+            msa_metal_ligand_conservation,
+            interchain_disulfide_mask: Some(&atom_ic_ss_mask),
+        });
+
+        accumulate_window_cys_and_tail(&dom, shared, &per_res, acc);
+        let win_surf = dom.proj.project_surface_summary(summary, win_slice);
+        let fold_authority = classify_effective_3d_fold_authority(p3d, afdb_disorder);
+        acc.surf_acc
+            .push_window_surface(win_surf, win_s0, dom.provenance.clone());
+        EvaluatedDomainWindow {
+            admitted: dom,
+            per_res,
+            atom_topo_mask,
+            fold_authority,
+        }
+    }
+
     fn resolve_admitted_composite_domains<'a>(
         self,
         inp: &'a CompositeDomain3dInput<'a>,
@@ -891,28 +941,60 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> Vec<AdmittedDomainTemplate<'a>> {
         let residues = inp.construct_slice.residues();
         let mut admitted = Vec::with_capacity(windows.len());
-        for (k, (&hit, &(win_s0, win_e0))) in inp.domain_cover.iter().zip(windows).enumerate() {
+        for (&hit, &(win_s0, win_e0)) in inp.domain_cover.iter().zip(windows) {
             let win_len = win_e0.saturating_sub(win_s0);
             if win_len < MIN_COMPOSITE_DOMAIN_LEN {
                 continue;
             }
             let win_slice = &residues[win_s0..win_e0];
-            let admitted_match = if k == 0
-                && let Some(primary) = inp.spine.pre_resolved_3d.as_deref()
+            // Uniform domain-frame dual-track resolution across all `k >= 0` windows ensures
+            // exact `A-linker-B` vs. `B-linker-A` permutation invariance, domain-frame
+            // `INV-3D-TEMPLATE-TIER-RANK-1` tiering, and `INV-3D-DUAL-TRACK-DISORDER-2`
+            // parallel AFDB disorder authority (`INV-W2A-COMPOSITE-3D-DUALTRACK-3`).
+            let resolved =
+                self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
+                    header: "",
+                    construct_slice: PolypeptideSlice::cropped(win_slice),
+                    sp_override: SignalPeptideOverride::curated_flag(false),
+                    target_cid: Some(hit.cluster_id),
+                    exact_member_anchor: None,
+                    structural_hits: &[],
+                });
+            let admitted_match = if let Some(arc_p3d) = resolved.primary_3d {
+                evaluate_window_template_admission(&arc_p3d, win_slice, win_s0, win_e0).map(
+                    |(proj, provenance)| {
+                        let afdb_disorder_3d = resolved
+                            .afdb_disorder_track
+                            .map(|t| Domain3dRef::Shared(t.p3d));
+                        (
+                            Domain3dRef::Shared(arc_p3d),
+                            afdb_disorder_3d,
+                            proj,
+                            provenance,
+                        )
+                    },
+                )
+            } else if let Some(primary) = inp.spine.pre_resolved_3d.as_deref()
+                && !is_poly_unknown_template(primary)
                 && let Some((proj, provenance)) =
                     evaluate_window_template_admission(primary, win_slice, win_s0, win_e0)
             {
-                Some((Domain3dRef::Borrowed(primary), proj, provenance))
+                let afdb_disorder_3d = inp
+                    .spine
+                    .core
+                    .afdb_disorder_track
+                    .as_ref()
+                    .and_then(|t| validate_window_fallback_afdb_disorder(t, win_slice));
+                Some((
+                    Domain3dRef::Borrowed(primary),
+                    afdb_disorder_3d,
+                    proj,
+                    provenance,
+                ))
             } else {
-                self.resolve_chain_precomputed_3d("", win_slice, Some(hit.cluster_id))
-                    .and_then(|owned_p3d| {
-                        let (proj, provenance) = evaluate_window_template_admission(
-                            &owned_p3d, win_slice, win_s0, win_e0,
-                        )?;
-                        Some((Domain3dRef::Owned(Box::new(owned_p3d)), proj, provenance))
-                    })
+                None
             };
-            let Some((p3d, proj, provenance)) = admitted_match else {
+            let Some((p3d, afdb_disorder_3d, proj, provenance)) = admitted_match else {
                 continue;
             };
             let cached_evo = inp
@@ -923,6 +1005,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 win_s0,
                 win_e0,
                 p3d,
+                afdb_disorder_3d,
                 proj,
                 provenance,
                 cached_evo,
@@ -987,13 +1070,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 && !inp.active_crop.has_any_transmembrane_span(),
         };
 
-        let mut cofactor_pocket_mask = inp.spine.cofactor_pocket_mask.clone();
-        if cofactor_pocket_mask.len() < construct_len {
-            cofactor_pocket_mask.resize(construct_len, false);
-        }
+        // Initialize cofactor/pocket accumulators strictly empty so superseded full-construct
+        // spine templates never leak into composite outcomes (`INV-W2A-COMPOSITE-3D-DUALTRACK-3`).
         let mut acc = CompositeWindowAccumulators {
-            verified_3d_cofactors: inp.spine.verified_3d_cofactors.clone(),
-            cofactor_pocket_mask,
+            verified_3d_cofactors: Vec::new(),
+            cofactor_pocket_mask: vec![false; construct_len],
             surf_acc: CompositeSurfaceAccumulator::default(),
             raw_non_titratable_cys_masked: 0,
             cropped_non_titratable_cys_masked: 0,
@@ -1003,9 +1084,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         let evaluated_domains: Vec<EvaluatedDomainWindow<'_>> = admitted
             .into_iter()
-            .map(|dom| evaluate_single_composite_domain_window(dom, &shared, &mut acc))
+            .map(|dom| self.evaluate_single_composite_domain_window(dom, &shared, &mut acc))
             .collect();
 
+        acc.verified_3d_cofactors.sort_unstable();
+        acc.verified_3d_cofactors.dedup();
         let surface_audit = acc.surf_acc.finalize();
         acc.raw_tail_exposed_free_cysteines
             .sort_unstable_by_key(|c| c.residue_1based);
