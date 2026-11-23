@@ -259,7 +259,7 @@ fn wave6_domak_2_and_3_globule_segmentation_and_unannotated_abstention() {
     let skip_diag = rep_rod
         .diagnostics
         .iter()
-        .find(|d| d.code == "INTER_DOMAIN_LINKER_SKIPPED")
+        .find(|d| d.code.as_str() == "INTER_DOMAIN_LINKER_SKIPPED")
         .expect("INTER_DOMAIN_LINKER_SKIPPED");
     assert!(
         skip_diag
@@ -382,7 +382,7 @@ fn assert_homodimer_preserves_copy_multiplicity(
         !rep_hom
             .diagnostics
             .iter()
-            .any(|d| d.code == "PARALOGOUS_SUBUNIT_COMPETITION"),
+            .any(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION"),
         "Solved homodimer must NEVER emit PARALOGOUS_SUBUNIT_COMPETITION"
     );
 
@@ -450,7 +450,7 @@ fn wave6_p3d_seqhash64_homodimer_vs_heteroparalog_permutation_invariance() {
     let comp_fwd: Vec<_> = rep_fwd
         .diagnostics
         .iter()
-        .filter(|d| d.code == "PARALOGOUS_SUBUNIT_COMPETITION")
+        .filter(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION")
         .collect();
     assert_eq!(comp_fwd.len(), 1);
     assert!(comp_fwd[0].message.contains("Chain #1"));
@@ -469,7 +469,7 @@ fn wave6_p3d_seqhash64_homodimer_vs_heteroparalog_permutation_invariance() {
         cf_viab
             .diagnostics
             .iter()
-            .any(|d| d.code == "PARALOGOUS_SUBUNIT_COMPETITION")
+            .any(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION")
     );
 }
 
@@ -512,7 +512,7 @@ fn wave6_uniprot_header_lookup_sv_glued_suffix_ox_species_credit_and_uniref_pros
         !rep_pair
             .diagnostics
             .iter()
-            .any(|d| d.code == "MULTIMER_ZERO_PAIRED_SPECIES")
+            .any(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
     );
 
     // 2. Add mismatched 3rd chain (`OX=562` vs `TaxID=9606`, <95% identity mutated) so 3-chain intersection is 0 on `uniref30_2601.pvault`
@@ -529,7 +529,7 @@ fn wave6_uniprot_header_lookup_sv_glued_suffix_ox_species_credit_and_uniref_pros
     let zero_diag = rep_3
         .diagnostics
         .iter()
-        .find(|d| d.code == "MULTIMER_ZERO_PAIRED_SPECIES")
+        .find(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
         .expect("MULTIMER_ZERO_PAIRED_SPECIES");
     let rem = zero_diag.remediation.as_deref().unwrap_or("");
     assert!(

@@ -30,7 +30,7 @@ use pvault_query::service::ConstructRescueReportDto;
 /// (`INV-W3-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum CropReason {
+pub enum CropReason {
     SignalPeptideOnly = 0,
     DisorderedOverhang = 1,
     TransmembraneAnchor = 2,
@@ -71,7 +71,7 @@ impl CropAbstentionReason {
 /// Exhaustive soluble-core cropping outcome replacing flat `crop_applied: bool` + `Option<&str>`
 /// flags across `chain_eval/` and `diagnostics/` (`INV-W3-1`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CropDecision {
+pub enum CropDecision {
     #[default]
     NotNeeded,
     Abstained {

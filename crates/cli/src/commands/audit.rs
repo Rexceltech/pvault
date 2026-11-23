@@ -288,7 +288,8 @@ fn append_diagnostic_lines_text(
         let _ = writeln!(
             out,
             "    [{sev:<7}] ({cat:<9}) {chain_prefix}{}: {}",
-            d.code, d.message
+            d.code.as_str(),
+            d.message
         );
         if let Some(ref rem) = d.remediation {
             let _ = writeln!(out, "              Remediation: {rem}");
@@ -570,15 +571,20 @@ fn append_surface_audit_provenance_text(
     let cov_suffix = surf
         .template_coverage_pct
         .map_or_else(String::new, |cov| format!(" ({cov}% cov)"));
-    match (&surf.template_accession, &surf.template_source) {
+    match (&surf.template_accession, surf.template_source) {
         (Some(acc), Some(src)) => {
-            let _ = writeln!(out, "  3D Surface Template: {acc} [{src}]{cov_suffix}");
+            let src_label = src.as_str();
+            let _ = writeln!(
+                out,
+                "  3D Surface Template: {acc} [{src_label}]{cov_suffix}"
+            );
         }
         (Some(acc), None) => {
             let _ = writeln!(out, "  3D Surface Template: {acc}{cov_suffix}");
         }
         (None, Some(src)) => {
-            let _ = writeln!(out, "  3D Surface Template: [{src}]{cov_suffix}");
+            let src_label = src.as_str();
+            let _ = writeln!(out, "  3D Surface Template: [{src_label}]{cov_suffix}");
         }
         (None, None) if !cov_suffix.is_empty() => {
             let _ = writeln!(out, "  3D Surface Template:{cov_suffix}");
@@ -605,7 +611,8 @@ fn append_surface_audit_provenance_text(
                 dom.query_span.start_1based(),
                 dom.query_span.end_1based(),
                 dom.template_accession,
-                dom.template_source,
+                dom.template_source
+                    .map_or("unknown", pvault_core::types::StructureSource::as_str),
                 dom.identity_pct,
                 dom.mapped_residues,
             );
@@ -706,13 +713,21 @@ fn append_cleavage_profile_text(
 ) {
     use std::fmt::Write as _;
 
-    if cp.detected_tags.is_empty() && cp.protease_site.is_none() {
+    if cp.detected_tags.is_empty()
+        && cp.protease_site.is_none()
+        && cp.blocked_protease_sites.is_empty()
+    {
         return;
     }
     let tag_str = if cp.detected_tags.is_empty() {
         "none".to_owned()
     } else {
-        cp.detected_tags.join(" + ")
+        cp.detected_tags
+            .iter()
+            .copied()
+            .map(pvault_core::biophysics::DetectedTerminalTagDto::display_string)
+            .collect::<Vec<_>>()
+            .join(" + ")
     };
     let (m_s, m_e) = cp
         .mature_span
@@ -724,6 +739,25 @@ fn append_cleavage_profile_text(
         let _ = writeln!(
             out,
             "  Cleavage & Tags: tags=[{tag_str}] protease={ps} mature={m_s}..={m_e} target_core={c_s}..={c_e}"
+        );
+    } else if !cp.blocked_protease_sites.is_empty() {
+        let blocked_str = cp
+            .blocked_protease_sites
+            .iter()
+            .map(|b| {
+                format!(
+                    "{} ({}..={}, P1'={})",
+                    b.label,
+                    b.motif_span.start_1based(),
+                    b.motif_span.end_1based(),
+                    b.p1_prime.to_char()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "  Cleavage & Tags: tags=[{tag_str}] blocked_protease=[{blocked_str}] (uncleaved; mature=1..={m_e}, target_core={c_s}..={c_e})"
         );
     } else {
         let _ = writeln!(
@@ -866,10 +900,11 @@ fn append_construct_rescue_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvault_audit::{ChainSurfaceAuditDto, ConstructDiagnosticItemDto};
+    use pvault_audit::{AuditDiagnosticCode, ChainSurfaceAuditDto, ConstructDiagnosticItemDto};
     use pvault_core::biophysics::{
         ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
     };
+    use pvault_core::types::StructureSource;
 
     fn make_minimal_audit_args() -> crate::AuditArgs {
         crate::AuditArgs {
@@ -896,13 +931,13 @@ mod tests {
         let raw_diag = ConstructDiagnosticItemDto::for_complex(
             ConstructDiagnosticSeverity::Warning,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            "COMPLEX_BUFFER_PH_CONFLICT",
+            AuditDiagnosticCode::ComplexBufferPhConflict,
             "Raw subunit crashes at pH 7.40.".to_owned(),
         );
         let post_diag = ConstructDiagnosticItemDto::for_complex(
             ConstructDiagnosticSeverity::Pass,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            "COMPLEX_BUFFER_PH_PASS",
+            AuditDiagnosticCode::ComplexBufferPhPass,
             "Cropped subunits safe at pH 7.40.".to_owned(),
         );
         let mut report = ConstructAuditReportDto {
@@ -930,7 +965,7 @@ mod tests {
             &mut surf_out,
             &ChainSurfaceAuditDto {
                 template_accession: Some("AF-P07203-F1".to_owned()),
-                template_source: Some("afdb_swissprot".to_owned()),
+                template_source: Some(StructureSource::AfdbSwissProt),
                 ..ChainSurfaceAuditDto::default()
             },
         );
@@ -941,7 +976,7 @@ mod tests {
             &mut surf_cov_out,
             &ChainSurfaceAuditDto {
                 template_accession: Some("1N8Z_A".to_owned()),
-                template_source: Some("pdb100".to_owned()),
+                template_source: Some(StructureSource::WwPdb),
                 template_coverage_pct: Some(84),
                 ..ChainSurfaceAuditDto::default()
             },
@@ -1008,7 +1043,7 @@ mod tests {
             construct_fitness: None,
             surface_audit: Some(ChainSurfaceAuditDto {
                 template_accession: Some("2SRC_A".to_owned()),
-                template_source: Some("pdb_xray".to_owned()),
+                template_source: Some(StructureSource::WwPdb),
                 template_coverage_pct: Some(72),
                 ..ChainSurfaceAuditDto::default()
             }),
@@ -1036,25 +1071,25 @@ mod tests {
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Warning,
                     ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                    "EVOLUTIONARY_FITNESS_DESTABILIZING",
+                    AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
                     "Severely destabilizing ΔE.".to_owned(),
                 ),
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Warning,
                     ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                    "TRUNCATED_GLOBULAR_DOMAIN",
+                    AuditDiagnosticCode::TruncatedGlobularDomain,
                     "Missing core domain.".to_owned(),
                 ),
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Warning,
                     ConstructDiagnosticCategory::ChemicalLiability,
-                    "POLY_GLN_AMYLOID_RISK",
+                    AuditDiagnosticCode::PolyGlnAmyloidRisk,
                     "Poly-Q tract >= 36 Q.".to_owned(),
                 ),
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Warning,
                     ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                    "BATCH_HETEROGENEOUS_FAMILIES_WARN",
+                    AuditDiagnosticCode::BatchHeterogeneousFamiliesWarn,
                     "Batch contains unrelated families.".to_owned(),
                 ),
             ],
@@ -1068,7 +1103,7 @@ mod tests {
             "Expected epistasis frame=construct in CLI output: {text}"
         );
         assert!(
-            text.contains("3D Surface Template: 2SRC_A [pdb_xray] (72% cov)"),
+            text.contains("3D Surface Template: 2SRC_A [pdb100] (72% cov)"),
             "Expected template_coverage_pct in CLI output: {text}"
         );
         for code in [

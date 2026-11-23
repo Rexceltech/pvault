@@ -19,7 +19,7 @@ fn parse_audit_chains_tolerant_flags_empty_and_nucleotide_input() {
     let empty_rep = parse_audit_chains_tolerant("   ");
     assert!(empty_rep.chains.is_empty());
     assert_eq!(empty_rep.diagnostics.len(), 1);
-    assert_eq!(empty_rep.diagnostics[0].code, "EMPTY_SEQUENCE");
+    assert_eq!(empty_rep.diagnostics[0].code.as_str(), "EMPTY_SEQUENCE");
     assert_eq!(
         empty_rep.diagnostics[0].severity,
         ConstructDiagnosticSeverity::Error
@@ -31,7 +31,7 @@ fn parse_audit_chains_tolerant_flags_empty_and_nucleotide_input() {
         dna_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "NUCLEOTIDE_LIKE_SEQUENCE"
+            .any(|d| d.code.as_str() == "NUCLEOTIDE_LIKE_SEQUENCE"
                 && d.severity == ConstructDiagnosticSeverity::Error)
     );
 }
@@ -141,15 +141,29 @@ fn skipped_diagnostics_and_rm116_variant_panel_synthesized_correctly() {
         &[],
         &[],
     );
-    assert!(diags.iter().any(|d| d.code == "INTER_DOMAIN_LINKER_SKIPPED"
-        && d.severity == ConstructDiagnosticSeverity::Skipped));
-    assert!(diags.iter().any(|d| d.code == "SECRETED_NGLYC_SKIPPED"
-        && d.severity == ConstructDiagnosticSeverity::Skipped));
-    assert!(diags.iter().any(|d| d.code == "CLADE_CONSERVATION_SKIPPED"
-        && d.severity == ConstructDiagnosticSeverity::Skipped));
     assert!(
-        diags.iter().any(|d| d.code == "PROSS_RESCUE_SKIPPED"
-            && d.severity == ConstructDiagnosticSeverity::Skipped)
+        diags
+            .iter()
+            .any(|d| d.code.as_str() == "INTER_DOMAIN_LINKER_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code.as_str() == "SECRETED_NGLYC_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code.as_str() == "CLADE_CONSERVATION_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped)
     );
     assert!(!diags.iter().any(|d| matches!(
         d.code.as_str(),
@@ -237,16 +251,20 @@ fn construct_audit_domain_adts_preserve_snake_case_wire_representation() {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::TopologyAndIntent,
             chain_id: Some(1),
+            chain_ids: Vec::new(),
             chain_header: Some("chain_A".to_owned()),
             span: None,
-            code: "TEST".to_owned(),
+            code: crate::AuditDiagnosticCode::SignalPeptideDetected,
             message: "test".to_owned(),
             remediation: None,
-            action_kind: Some(action.into()),
+            action_kind: Some(action),
             action_payload: None,
         };
-        assert_eq!(diag.action_kind.as_deref(), Some(expected));
-        assert_eq!(diag.action_kind_enum(), Some(action));
+        assert_eq!(
+            diag.action_kind.map(DiagnosticActionKind::as_str),
+            Some(expected)
+        );
+        assert_eq!(diag.action_kind, Some(action));
     }
 }
 
@@ -380,7 +398,11 @@ fn audit_construct_explicit_invalid_input_does_not_substitute_centroid_while_emp
             rep.chains.is_empty(),
             "must not substitute cluster centroid for {invalid_raw:?}"
         );
-        assert!(rep.diagnostics.iter().any(|d| d.code == "EMPTY_SEQUENCE"));
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.code.as_str() == "EMPTY_SEQUENCE")
+        );
 
         let mut q_invalid_dms = ConstructAuditQuery::new(invalid_raw);
         q_invalid_dms.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
@@ -492,7 +514,7 @@ fn audit_construct_fails_closed_on_missing_or_empty_clade_and_discovers_batch_se
         rep_orphan_batch
             .diagnostics
             .iter()
-            .any(|d| d.code == "BATCH_RANKING_SKIPPED"
+            .any(|d| d.code.as_str() == "BATCH_RANKING_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped)
     );
 
@@ -510,7 +532,8 @@ fn audit_construct_fails_closed_on_missing_or_empty_clade_and_discovers_batch_se
         rep_empty_clade
             .diagnostics
             .iter()
-            .any(|d| d.code == "DMS_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped)
+            .any(|d| d.code.as_str() == "DMS_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped)
     );
 
     // 5. Empty fasta_or_seq + no explicit cluster + homologous batch_construct_seqs[0] auto-discovers cluster 0!
@@ -552,7 +575,7 @@ fn req5_inter_domain_linker_3_branches_and_json_wire_cleanup() {
     );
     let m0 = &d0
         .iter()
-        .find(|d| d.code == "INTER_DOMAIN_LINKER_SKIPPED")
+        .find(|d| d.code.as_str() == "INTER_DOMAIN_LINKER_SKIPPED")
         .expect("branch 0")
         .message;
     assert!(
@@ -575,7 +598,7 @@ fn req5_inter_domain_linker_3_branches_and_json_wire_cleanup() {
     );
     let m1 = &d1
         .iter()
-        .find(|d| d.code == "INTER_DOMAIN_LINKER_SKIPPED")
+        .find(|d| d.code.as_str() == "INTER_DOMAIN_LINKER_SKIPPED")
         .expect("branch 1")
         .message;
     assert!(
@@ -598,7 +621,7 @@ fn req5_inter_domain_linker_3_branches_and_json_wire_cleanup() {
     );
     let m2 = &d2
         .iter()
-        .find(|d| d.code == "INTER_DOMAIN_LINKER_SKIPPED")
+        .find(|d| d.code.as_str() == "INTER_DOMAIN_LINKER_SKIPPED")
         .expect("branch 2")
         .message;
     assert!(
@@ -717,7 +740,7 @@ fn test_escaped_whitespace_bare_cr_and_fasta_colon_separator_diagnostics() {
         let rep = parse_audit_chains_tolerant(raw);
         assert!(rep.chains.is_empty(), "raw={raw:?} must yield 0 chains");
         assert_eq!(rep.diagnostics.len(), 1);
-        assert_eq!(rep.diagnostics[0].code, "EMPTY_SEQUENCE");
+        assert_eq!(rep.diagnostics[0].code.as_str(), "EMPTY_SEQUENCE");
     }
 
     // 2. Bare literal `\r` FASTA separator normalizes to `\n` without losing the sequence body.
@@ -734,7 +757,7 @@ fn test_escaped_whitespace_bare_cr_and_fasta_colon_separator_diagnostics() {
     assert_eq!(mixed.chains[0].residues.len(), 40);
     assert!(
         mixed.diagnostics.iter().any(|d| {
-            d.code == "FASTA_COLON_SEPARATOR_IGNORED"
+            d.code.as_str() == "FASTA_COLON_SEPARATOR_IGNORED"
                 && d.severity == ConstructDiagnosticSeverity::Warning
                 && d.category == ConstructDiagnosticCategory::InputValidation
                 && d.message.contains("raw non-FASTA mode")
@@ -746,7 +769,7 @@ fn test_escaped_whitespace_bare_cr_and_fasta_colon_separator_diagnostics() {
         !mixed
             .diagnostics
             .iter()
-            .any(|d| d.code == "NON_IUPAC_CHARACTERS_STRIPPED"),
+            .any(|d| d.code.as_str() == "NON_IUPAC_CHARACTERS_STRIPPED"),
         "colon must not be double-counted as generic NON_IUPAC_CHARACTERS_STRIPPED"
     );
 
@@ -832,7 +855,8 @@ fn test_nucleotide_like_chain_short_circuits_monomer_and_preserves_multimer_sibl
         !dna_plus_one
             .diagnostics
             .iter()
-            .any(|d| d.code == "MULTIMER_ZERO_PAIRED_SPECIES" || d.code == "COMPLEX_BUFFER_PH_PASS"),
+            .any(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES"
+                || d.code.as_str() == "COMPLEX_BUFFER_PH_PASS"),
         "single valid protein + DNA must not emit multimer pairing/colysis diagnostics: {:?}",
         dna_plus_one.diagnostics
     );
@@ -845,7 +869,7 @@ fn test_nucleotide_like_chain_short_circuits_monomer_and_preserves_multimer_sibl
         dna_plus_homo
             .diagnostics
             .iter()
-            .any(|d| d.code == "HOMOMER_COEVOLUTION_SKIPPED"),
+            .any(|d| d.code.as_str() == "HOMOMER_COEVOLUTION_SKIPPED"),
         "DNA + homodimer must classify valid protein subset as Homomer: {:?}",
         dna_plus_homo.diagnostics
     );
@@ -940,7 +964,7 @@ fn assert_mixed_dna_stage5_pdb_novelty_preserves_chain_ids(dna: &str, prot_a: &s
     let paralog_diag = nov_paralog
         .paralog_competition_diagnostics
         .iter()
-        .find(|d| d.code == "PARALOGOUS_SUBUNIT_COMPETITION")
+        .find(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION")
         .expect(
             "competing non-identical paralogs on 9XYZ_A must emit PARALOGOUS_SUBUNIT_COMPETITION",
         );
@@ -1031,7 +1055,7 @@ fn test_short_peptide_skips_homology_on_large_unfiltered_vault_preserving_1d_and
     assert!(
         mix.diagnostics.iter().any(|d| {
             d.chain_id == Some(1)
-                && d.code == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED"
+                && d.code.as_str() == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped
                 && d.category == ConstructDiagnosticCategory::EvolutionaryEpistasis
         }),
@@ -1056,7 +1080,7 @@ fn test_short_peptide_skips_homology_on_large_unfiltered_vault_preserving_1d_and
         !seeded_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED")
+            .any(|d| d.code.as_str() == "SHORT_PEPTIDE_HOMOLOGY_SKIPPED")
     );
     Ok(())
 }
@@ -1080,7 +1104,7 @@ fn test_protein_sol_cytosolic_intent_gating_short_skip_and_two_slice_reconciliat
     );
     assert!(
         short_diags.iter().any(|d| {
-            d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
+            d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped
         }),
         "Short (<20 aa) Cytosolic chain must emit CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED: {short_diags:?}"
@@ -1100,7 +1124,7 @@ fn test_protein_sol_cytosolic_intent_gating_short_skip_and_two_slice_reconciliat
         let diags = build_test_chain_diagnostics(&sol_ch, intent, false, &[], &[]);
         assert!(
             diags.iter().any(|d| {
-                d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
+                d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
                     && d.severity == ConstructDiagnosticSeverity::Skipped
             }),
             "Non-Cytosolic intent {intent:?} must skip Protein-Sol: {diags:?}"
@@ -1118,7 +1142,7 @@ fn test_protein_sol_cytosolic_intent_gating_short_skip_and_two_slice_reconciliat
     );
     assert!(
         pass_diags.iter().any(|d| {
-            d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS"
+            d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS"
                 && d.severity == ConstructDiagnosticSeverity::Pass
         }),
         "High Protein-Sol (>= 0.45) must emit PASS: {pass_diags:?}"
@@ -1140,7 +1164,7 @@ fn test_protein_sol_cytosolic_intent_gating_short_skip_and_two_slice_reconciliat
     );
     assert!(
         low_diags.iter().any(|d| {
-            d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_LOW"
+            d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_LOW"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Low Protein-Sol (< 0.35) must emit Warning: {low_diags:?}"
@@ -1200,7 +1224,7 @@ fn run_audit_polish_chain_diags(
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome,
         pross_outcome: &pross_outcome,
@@ -1208,7 +1232,8 @@ fn run_audit_polish_chain_diags(
         surface_cys_eval: &surface_cys_eval,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
@@ -1250,13 +1275,15 @@ fn audit_polish_6_clade_conservation_fail_closed() {
         let diags = run_audit_polish_chain_diags(&ch, false, &status, None);
         assert!(
             diags.iter().any(|d| {
-                d.code == "CLADE_CONSERVATION_SKIPPED"
+                d.code.as_str() == "CLADE_CONSERVATION_SKIPPED"
                     && d.severity == ConstructDiagnosticSeverity::Skipped
             }),
             "{label}: expected CLADE_CONSERVATION_SKIPPED: {diags:?}"
         );
         assert!(
-            !diags.iter().any(|d| d.code == "CLADE_CONSERVATION_PASS"),
+            !diags
+                .iter()
+                .any(|d| d.code.as_str() == "CLADE_CONSERVATION_PASS"),
             "{label}: must NOT emit CLADE_CONSERVATION_PASS: {diags:?}"
         );
     }
@@ -1288,8 +1315,8 @@ fn audit_polish_6_pross_single_source_abstention() {
                 projection: surf_full.projection.as_ref(),
                 quaternary_interface_mask: None,
                 cofactor_pocket_mask: None,
-                construct_topology_exclude_mask: Some(&surf_full.construct_topo_mask),
-                atom_topology_exclude_mask: Some(&surf_full.atom_topo_mask),
+                construct_topology_exclude_mask: Some(surf_full.construct_topo_mask.as_ref()),
+                atom_topology_exclude_mask: Some(surf_full.atom_topo_mask.as_ref()),
                 metal_coordinated_construct_positions: None,
                 intent: ConstructCompartmentIntent::Cytosolic,
                 fold_authority: None,
@@ -1327,7 +1354,7 @@ fn audit_polish_6_pross_single_source_abstention() {
     );
     assert!(
         pross_skip_diags.iter().any(|d| {
-            d.code == "PROSS_RESCUE_SKIPPED"
+            d.code.as_str() == "PROSS_RESCUE_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped
                 && d.message.contains("uniref30_2601")
         }),
@@ -1370,7 +1397,9 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
     let dms_skip = outcome
         .skipped_diagnostics
         .iter()
-        .find(|d| d.code == "DMS_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped)
+        .find(|d| {
+            d.code.as_str() == "DMS_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped
+        })
         .expect("must emit DMS_SKIPPED on singleton cluster");
     assert!(
         dms_skip.message.contains("cluster 42")
@@ -1406,9 +1435,12 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
     .expect_err("out-of-bounds centroid dms_span must fail closed even on singleton cluster")
     .to_string();
     assert!(oob_err.contains("Invalid scan_mutagenesis_span"));
+}
 
-    let tev_f_str = format!("MGSSHHHHHHSSGENLYFQF{seq_str}");
-    let tev_f_res: Vec<Residue> = tev_f_str
+#[test]
+fn audit_polish_6_protease_n_degron_remediation() {
+    let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQ";
+    let tev_f_res: Vec<Residue> = format!("MGSSHHHHHHSSGENLYFQF{seq_str}")
         .bytes()
         .map(|b| Residue::from_ascii(b).expect("aa"))
         .collect();
@@ -1431,15 +1463,15 @@ fn audit_polish_6_singleton_dms_and_protease_n_degron_remediation() {
     );
     let nd_diag = tev_diags
         .iter()
-        .find(|d| d.code == "N_DEGRON_HALF_LIFE_RISK")
+        .find(|d| d.code == AuditDiagnosticCode::NDegronHalfLifeRisk)
         .expect("His6-TEV-F must emit N_DEGRON_HALF_LIFE_RISK");
     let rem = nd_diag.remediation.as_deref().unwrap_or("");
     assert!(
         rem.contains("Gly, Ser, or Ala spacer") && rem.contains("TEV"),
-        "Detected TEV site remediation should recommend P1' spacer after TEV, got: {rem}"
+        "{rem}"
     );
     assert!(
         !rem.contains("avoid flush SUMO") && !rem.contains("use a TEV/3C protease site"),
-        "Detected TEV site must NOT tell user to avoid SUMO / use TEV/3C: {rem}"
+        "{rem}"
     );
 }

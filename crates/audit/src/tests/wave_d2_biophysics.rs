@@ -63,7 +63,9 @@ fn d2_1_soft_d10_zn_thiolate_cage_exempts_oxidizing_shuffle_on_disulfide_in_cyto
         &[],
     );
     assert!(
-        !diags.iter().any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"),
+        !diags
+            .iter()
+            .any(|d| d.code.as_str() == "DISULFIDE_IN_CYTOSOLIC"),
         "Soft d10 Zn-thiolate cage must suppress oxidizing SHuffle/Origami DISULFIDE_IN_CYTOSOLIC warning: {diags:?}"
     );
     // Negative control: without metal-coordinated thiolates, DISULFIDE_IN_CYTOSOLIC DOES emit
@@ -81,7 +83,7 @@ fn d2_1_soft_d10_zn_thiolate_cage_exempts_oxidizing_shuffle_on_disulfide_in_cyto
     assert!(
         diags_plain
             .iter()
-            .any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"),
+            .any(|d| d.code.as_str() == "DISULFIDE_IN_CYTOSOLIC"),
         "Non-metal disulfide under Cytosolic intent must emit DISULFIDE_IN_CYTOSOLIC: {diags_plain:?}"
     );
 }
@@ -288,7 +290,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,
         pross_outcome: &pross_outcome,
@@ -296,19 +298,24 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         surface_cys_eval: &surface_cys_eval,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     assert!(
-        diags.iter().any(|d| d.code == "SERP_RESCUE_SKIPPED"
-            && d.severity == ConstructDiagnosticSeverity::Skipped),
+        diags
+            .iter()
+            .any(|d| d.code.as_str() == "SERP_RESCUE_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped),
         "Non-globular SERp abstention must emit SERP_RESCUE_SKIPPED: {diags:?}"
     );
     assert!(
-        diags.iter().any(|d| d.code == "PROSS_RESCUE_SKIPPED"
-            && d.severity == ConstructDiagnosticSeverity::Skipped
-            && d.message.contains("isoelectric precipitation")),
+        diags
+            .iter()
+            .any(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped
+                && d.message.contains("isoelectric precipitation")),
         "Colloidal-blocked PROSS must emit coherent PROSS_RESCUE_SKIPPED: {diags:?}"
     );
 }
@@ -441,7 +448,7 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
     );
     let ortho_diag = diags
         .iter()
-        .find(|d| d.code == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
+        .find(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
         .expect("SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE must emit");
     assert!(
         ortho_diag.message.contains("beta-barrel") || ortho_diag.message.contains("β-barrel"),
@@ -463,6 +470,8 @@ fn d2_r1_soft_thiolate_cage_rejects_cdp_and_accepts_copper_and_fe2() {
             cofactor_class,
             provenance: CofactorProvenance::PdbHolo,
             verified_3d: true,
+
+            chain_ids: Vec::new(),
         }];
         chain.surface_audit = Some(ChainSurfaceAuditDto {
             max_sap_8a: 0.3,
@@ -498,7 +507,9 @@ fn d2_r1_soft_thiolate_cage_rejects_cdp_and_accepts_copper_and_fe2() {
             &[],
         );
         assert!(
-            diags.iter().any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"),
+            diags
+                .iter()
+                .any(|d| d.code.as_str() == "DISULFIDE_IN_CYTOSOLIC"),
             "Non-metal cofactor {label} must NOT suppress DISULFIDE_IN_CYTOSOLIC: {diags:?}"
         );
     }
@@ -513,7 +524,9 @@ fn d2_r1_soft_thiolate_cage_rejects_cdp_and_accepts_copper_and_fe2() {
             &[],
         );
         assert!(
-            !diags.iter().any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"),
+            !diags
+                .iter()
+                .any(|d| d.code.as_str() == "DISULFIDE_IN_CYTOSOLIC"),
             "Soft thiolate/Fe cofactor {label} with >=2 metal Cys must exempt DISULFIDE_IN_CYTOSOLIC: {diags:?}"
         );
     }

@@ -2,8 +2,9 @@
 //! and Terminal Cap Boundary Evaluators (`pvault_core::biophysics::developability`).
 
 use super::{
-    AaComposition, ExtremeCTagPolicy, NDegronAuditDto, evaluate_n_degron_audit,
-    scan_terminal_engineering_cassettes_with_policy,
+    AaComposition, BlockedProteaseSiteDto, DetectedTerminalTagDto, ExtremeCTagPolicy,
+    LocalizedSignalPeptide, NDegronAuditDto, TagTerminus, TerminalTagKind, evaluate_n_degron_audit,
+    localize_tag_aware_signal_peptide,
 };
 use crate::types::{ConstructPos1, ConstructSpan1};
 use serde::{Deserialize, Serialize};
@@ -176,7 +177,9 @@ impl ConstructDiagnosticCategory {
 /// Pre-cleavage (tagged/expressed) vs. post-cleavage (mature) biophysical and N-degron dual audit.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct CleavageMatureProfileDto {
-    pub detected_tags: Vec<String>,
+    pub detected_tags: Vec<DetectedTerminalTagDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protease_site: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,8 +272,10 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp(
 /// (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LargeFusionTagHit {
-    /// Canonical tag display label (e.g., `"N-term SUMO"`, `"N-term MBP"`, `"N-term GST"`).
-    pub tag_label: &'static str,
+    /// Closed tag kind (e.g., `TerminalTagKind::Sumo`, `TerminalTagKind::Mbp`, `TerminalTagKind::Gst`).
+    pub kind: TerminalTagKind,
+    /// Expressed-construct 1-based span of the fusion domain (`1..=end`).
+    pub tag_span: ConstructSpan1,
     /// Canonical protease display label (e.g., `"Ulp1 (SUMO GG↓X)"`, `"TEV (ENLYFQ↓X)"`).
     pub protease_label: &'static str,
     /// `0`-based scissile bond index (`residues[..scissile_cut]` is cleaved off; `residues[scissile_cut..]` is mature cargo).
@@ -408,14 +413,30 @@ impl CleavageEvalOptions {
         };
         let cropped_len = crop_e0.saturating_sub(crop_s0);
         let large_n_fusion_tag = self.large_n_fusion_tag.and_then(|hit| {
-            (crop_s0 < hit.scissile_cut && hit.scissile_cut < crop_e0).then(|| LargeFusionTagHit {
-                tag_label: hit.tag_label,
-                protease_label: hit.protease_label,
-                scissile_cut: hit.scissile_cut - crop_s0,
-                motif_recognition_end: hit
-                    .motif_recognition_end
-                    .saturating_sub(crop_s0)
-                    .min(cropped_len),
+            (crop_s0 < hit.scissile_cut && hit.scissile_cut < crop_e0).then(|| {
+                let rebased_s1 = hit
+                    .tag_span
+                    .start_1based()
+                    .saturating_sub(u16::try_from(crop_s0).unwrap_or(u16::MAX))
+                    .max(1);
+                let rebased_e1 = hit
+                    .tag_span
+                    .end_1based()
+                    .saturating_sub(u16::try_from(crop_s0).unwrap_or(u16::MAX))
+                    .min(u16::try_from(cropped_len).unwrap_or(u16::MAX))
+                    .max(rebased_s1);
+                let tag_span =
+                    ConstructSpan1::from_raw_1based(rebased_s1, rebased_e1).unwrap_or(hit.tag_span);
+                LargeFusionTagHit {
+                    kind: hit.kind,
+                    tag_span,
+                    protease_label: hit.protease_label,
+                    scissile_cut: hit.scissile_cut - crop_s0,
+                    motif_recognition_end: hit
+                        .motif_recognition_end
+                        .saturating_sub(crop_s0)
+                        .min(cropped_len),
+                }
             })
         });
         Self {
@@ -454,7 +475,8 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
 }
 
 struct ResolvedCleavageBounds {
-    detected_tags: Vec<String>,
+    detected_tags: Vec<DetectedTerminalTagDto>,
+    blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
     protease_site: Option<String>,
     cleavage_pos_1based: Option<u16>,
     c_cleavage_pos_1based: Option<u16>,
@@ -464,6 +486,72 @@ struct ResolvedCleavageBounds {
     core_e0: usize,
 }
 
+fn insert_localized_sp_tag(
+    detected_tags: &mut Vec<DetectedTerminalTagDto>,
+    secreted_localized_sp: LocalizedSignalPeptide,
+) -> Option<u16> {
+    match secreted_localized_sp {
+        LocalizedSignalPeptide::NativeLeading { span } => {
+            detected_tags.insert(
+                0,
+                DetectedTerminalTagDto {
+                    kind: TerminalTagKind::SignalPeptide,
+                    terminus: TagTerminus::NTerm,
+                    span,
+                },
+            );
+            Some(span.end_1based())
+        }
+        LocalizedSignalPeptide::MisorderedBehindTag { sp_span, .. } => {
+            // Insert non-overlapping SP strictly after leading N-terminal affinity tags without
+            // claiming Signal Peptidase I cleavage (`INV-SEAM-4`).
+            let insert_idx = detected_tags
+                .iter()
+                .take_while(|t| t.terminus == TagTerminus::NTerm)
+                .count();
+            detected_tags.insert(
+                insert_idx,
+                DetectedTerminalTagDto {
+                    kind: TerminalTagKind::SignalPeptide,
+                    terminus: TagTerminus::NTerm,
+                    span: sp_span,
+                },
+            );
+            None
+        }
+        LocalizedSignalPeptide::Absent => None,
+    }
+}
+
+fn collect_blocked_protease_sites(
+    n_protease: super::cassette::ProteaseSiteStatus,
+    c_protease: super::cassette::ProteaseSiteStatus,
+    cleavage_pos_1based: Option<u16>,
+) -> Vec<BlockedProteaseSiteDto> {
+    let mut blocked_protease_sites = Vec::new();
+    if let Some((label, motif_span, p1_prime)) = n_protease.blocked() {
+        let superseded = cleavage_pos_1based
+            .is_some_and(|cut| usize::from(cut) >= usize::from(motif_span.end_1based()));
+        if !superseded {
+            blocked_protease_sites.push(BlockedProteaseSiteDto {
+                label: label.to_owned(),
+                terminus: TagTerminus::NTerm,
+                motif_span,
+                p1_prime,
+            });
+        }
+    }
+    if let Some((label, motif_span, p1_prime)) = c_protease.blocked() {
+        blocked_protease_sites.push(BlockedProteaseSiteDto {
+            label: label.to_owned(),
+            terminus: TagTerminus::CTerm,
+            motif_span,
+            p1_prime,
+        });
+    }
+    blocked_protease_sites
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "seq_len is clamped to <= u16::MAX so all cleavage indices fit u16"
@@ -471,16 +559,14 @@ struct ResolvedCleavageBounds {
 fn resolve_cleavage_and_core_bounds(
     seq_len: usize,
     cassette: super::cassette::TerminalCassetteScan,
-    secreted_sp: Option<u16>,
+    secreted_localized_sp: LocalizedSignalPeptide,
     large_n_fusion_tag: Option<LargeFusionTagHit>,
 ) -> ResolvedCleavageBounds {
     let mut detected_tags = cassette.detected_tags;
-    if let Some(sp_end) = secreted_sp {
-        detected_tags.insert(0, format!("Signal peptide (1..{sp_end})"));
-    }
+    let native_secreted_sp = insert_localized_sp_tag(&mut detected_tags, secreted_localized_sp);
 
     let (mut mature_start, mut cleavage_pos_1based, mut n_prot_label) =
-        match (cassette.n_protease, secreted_sp) {
+        match (cassette.n_protease.cleavable(), native_secreted_sp) {
             (Some(np), sp_opt) if sp_opt.is_none_or(|sp| np.scissile_cut >= usize::from(sp)) => (
                 np.scissile_cut,
                 Some(np.scissile_cut as u16),
@@ -499,12 +585,22 @@ fn resolve_cleavage_and_core_bounds(
         && hit.scissile_cut > 0
         && seq_len.saturating_sub(hit.scissile_cut) >= MIN_MATURE_CORE_LEN
     {
-        if !detected_tags.iter().any(|t| t == hit.tag_label) {
+        if !detected_tags
+            .iter()
+            .any(|t| t.terminus == TagTerminus::NTerm && t.kind == hit.kind)
+        {
             let insert_idx = detected_tags
                 .iter()
-                .take_while(|t| t.starts_with("Signal peptide") || t.starts_with("N-term "))
+                .take_while(|t| t.terminus == TagTerminus::NTerm)
                 .count();
-            detected_tags.insert(insert_idx, hit.tag_label.to_owned());
+            detected_tags.insert(
+                insert_idx,
+                DetectedTerminalTagDto {
+                    kind: hit.kind,
+                    terminus: TagTerminus::NTerm,
+                    span: hit.tag_span,
+                },
+            );
         }
         if hit.scissile_cut >= mature_start {
             mature_start = hit.scissile_cut;
@@ -514,7 +610,8 @@ fn resolve_cleavage_and_core_bounds(
         large_n_core_end = hit.motif_recognition_end.min(seq_len);
     }
 
-    let (mature_end, c_cleavage_pos_1based, c_prot_label) = if let Some(cp) = cassette.c_protease
+    let (mature_end, c_cleavage_pos_1based, c_prot_label) = if let Some(cp) =
+        cassette.c_protease.cleavable()
         && cp.scissile_cut >= mature_start + MIN_MATURE_CORE_LEN
         && cp.scissile_cut < seq_len
     {
@@ -526,6 +623,11 @@ fn resolve_cleavage_and_core_bounds(
     } else {
         (seq_len, None, None)
     };
+    let blocked_protease_sites = collect_blocked_protease_sites(
+        cassette.n_protease,
+        cassette.c_protease,
+        cleavage_pos_1based,
+    );
 
     let protease_site = format_combined_protease_site(n_prot_label, c_prot_label);
     let mut core_s0 = cassette
@@ -541,6 +643,7 @@ fn resolve_cleavage_and_core_bounds(
 
     ResolvedCleavageBounds {
         detected_tags,
+        blocked_protease_sites,
         protease_site,
         cleavage_pos_1based,
         c_cleavage_pos_1based,
@@ -575,24 +678,30 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
     }
 
     let slice = &residues[..seq_len];
-    let outer_sp = polypeptide.subslice(0..seq_len).and_then(|sub| {
-        let resolved = super::resolve_signal_peptide_residues(sub, options.sp_override);
-        options
-            .predicted_sp_clamp
-            .apply_to_cleavage_end(options.sp_override, resolved.cleavage_end)
-    });
-    let cassette =
-        scan_terminal_engineering_cassettes_with_policy(slice, outer_sp, options.c_tag_policy);
-    let secreted_sp = outer_sp.filter(|&sp| {
-        matches!(
-            intent,
-            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
-        ) && seq_len.saturating_sub(usize::from(sp)) >= MIN_MATURE_CORE_LEN
-    });
+    let clamped_poly = polypeptide
+        .subslice(0..seq_len)
+        .unwrap_or_else(|| crate::types::PolypeptideSlice::cropped(slice));
+    let (localized_sp, cassette) = localize_tag_aware_signal_peptide(
+        clamped_poly,
+        options.sp_override,
+        options.predicted_sp_clamp,
+        options.c_tag_policy,
+    );
+    let secreted_localized_sp = if matches!(
+        intent,
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+    ) && localized_sp
+        .cleavage_end()
+        .is_some_and(|sp| seq_len.saturating_sub(usize::from(sp)) >= MIN_MATURE_CORE_LEN)
+    {
+        localized_sp
+    } else {
+        LocalizedSignalPeptide::Absent
+    };
     let bounds = resolve_cleavage_and_core_bounds(
         seq_len,
         cassette,
-        secreted_sp,
+        secreted_localized_sp,
         options.large_n_fusion_tag,
     );
 
@@ -610,6 +719,7 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
 
     CleavageMatureProfileDto {
         detected_tags: bounds.detected_tags,
+        blocked_protease_sites: bounds.blocked_protease_sites,
         protease_site: bounds.protease_site,
         cleavage_pos: bounds.cleavage_pos_1based.and_then(ConstructPos1::new),
         c_cleavage_pos: bounds.c_cleavage_pos_1based.and_then(ConstructPos1::new),

@@ -17,7 +17,7 @@ use crate::surface_and_rescue::{
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
 };
-use pvault_core::types::{ConstructPos1, ConstructSpan1};
+use pvault_core::types::{ConstructPos1, ConstructSpan1, StructureSource};
 use pvault_query::reader::ViolationSeverityTier;
 
 fn append_truncated_globular_domain_diagnostic(
@@ -32,7 +32,7 @@ fn append_truncated_globular_domain_diagnostic(
     } = domain_completeness
     {
         out.push(
-            ConstructDiagnosticItemDto::for_chain_code(
+            ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -71,7 +71,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         }
         SurfaceCysEval::Skipped => {}
     }
-    out.push(ConstructDiagnosticItemDto::for_chain_code(
+    out.push(ConstructDiagnosticItemDto::for_chain(
         chain,
         ConstructDiagnosticSeverity::Skipped,
         ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -102,7 +102,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             )
         };
         out.push(
-            ConstructDiagnosticItemDto::for_chain_code(
+            ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Info,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -114,7 +114,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         );
     } else if post_sp_cys_count % 2 == 1 && intent == ConstructCompartmentIntent::Secreted {
         out.push(
-            ConstructDiagnosticItemDto::for_chain_code(
+            ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -210,7 +210,7 @@ fn append_disulfide_in_cytosolic_diagnostic(
         )
     };
     out.push(
-        ConstructDiagnosticItemDto::for_chain_code(
+        ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Warning,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -242,13 +242,13 @@ fn append_multidomain_composite_projection_info(
                 d.query_span.start_1based(),
                 d.query_span.end_1based(),
                 d.template_accession,
-                d.template_source,
+                d.template_source.map_or("unknown", StructureSource::as_str),
                 d.identity_pct
             )
         })
         .collect::<Vec<_>>()
         .join("; ");
-    out.push(ConstructDiagnosticItemDto::for_chain_code(
+    out.push(ConstructDiagnosticItemDto::for_chain(
         chain,
         ConstructDiagnosticSeverity::Info,
         ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -298,7 +298,7 @@ fn append_unmodeled_odd_cys_secreted_diagnostic(
         return false;
     }
     out.push(
-        ConstructDiagnosticItemDto::for_chain_code(
+        ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Warning,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -343,7 +343,7 @@ fn append_exposed_free_cys_diagnostic(
         )
     };
     out.push(
-        ConstructDiagnosticItemDto::for_chain_code(
+        ConstructDiagnosticItemDto::for_chain(
             chain,
             severity,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -439,7 +439,7 @@ fn append_chain_3d_surface_diagnostics(
             && total_ss == 0
             && interchain_ss_cys == 0
         {
-            out.push(ConstructDiagnosticItemDto::for_chain_code(
+            out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Skipped,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -555,7 +555,7 @@ fn append_clade_violations_diagnostic(
     };
     let detail = format_top_violation_detail(top_v, violations.len());
     out.push(
-        ConstructDiagnosticItemDto::for_chain_code(
+        ConstructDiagnosticItemDto::for_chain(
             chain,
             sev,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
@@ -612,7 +612,7 @@ fn append_shallow_clade_diagnostics(
             )
         }
     };
-    out.push(ConstructDiagnosticItemDto::for_chain_code(
+    out.push(ConstructDiagnosticItemDto::for_chain(
         chain,
         ConstructDiagnosticSeverity::Skipped,
         ConstructDiagnosticCategory::EvolutionaryEpistasis,
@@ -636,7 +636,7 @@ fn append_no_cluster_diagnostic(
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
     if execution_mode == ChainAuditExecutionMode::ShortPeptide1dOnly && chain.homolog_count == 0 {
-        out.push(ConstructDiagnosticItemDto::for_chain_code(
+        out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
             cat,
@@ -649,7 +649,7 @@ fn append_no_cluster_diagnostic(
             ),
         ));
     } else {
-        out.push(ConstructDiagnosticItemDto::for_chain_code(
+        out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
             cat,
@@ -712,7 +712,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             aligned_cols,
             aligned_pct_id,
         } => {
-            out.push(ConstructDiagnosticItemDto::for_chain_code(
+            out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Skipped,
                 cat,
@@ -746,7 +746,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         }
         CladeEvalOutcome::EmptyWhereFilter => {
             out.push(
-                ConstructDiagnosticItemDto::for_chain_code(
+                ConstructDiagnosticItemDto::for_chain(
                     chain,
                     ConstructDiagnosticSeverity::Warning,
                     cat,
@@ -797,7 +797,7 @@ fn append_shallow_clade_fitness_skipped(
             "Mutational ΔE fitness scoring abstained: low-identity twilight-zone clade match ({aligned_pct_id:.1}% identity < 90.0% parent-reference threshold, aligned Neff = {neff:.1} < {CLADE_MIN_NEFF:.1})."
         ),
     };
-    out.push(ConstructDiagnosticItemDto::for_chain_code(
+    out.push(ConstructDiagnosticItemDto::for_chain(
         chain,
         ConstructDiagnosticSeverity::Skipped,
         ConstructDiagnosticCategory::EvolutionaryEpistasis,
@@ -835,7 +835,7 @@ fn append_fitness_outcome_diagnostic(
                         )
                     };
                 out.push(
-                    ConstructDiagnosticItemDto::for_chain_code(
+                    ConstructDiagnosticItemDto::for_chain(
                         chain,
                         ConstructDiagnosticSeverity::Warning,
                         cat,
@@ -867,7 +867,7 @@ fn append_fitness_outcome_diagnostic(
             centroid_acc,
         } => {
             let centroid_label = format_centroid_label(centroid_acc.as_deref());
-            out.push(ConstructDiagnosticItemDto::for_chain_code(
+            out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Skipped,
                 cat,
@@ -883,7 +883,7 @@ fn append_fitness_outcome_diagnostic(
             centroid_acc,
         } => {
             let centroid_label = format_centroid_label(centroid_acc.as_deref());
-            out.push(ConstructDiagnosticItemDto::for_chain_code(
+            out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Skipped,
                 cat,
@@ -986,7 +986,7 @@ fn append_rescue_track_diagnostics(
         ctx.vault_name,
         ctx.serp_outcome.is_skipped(),
     ) {
-        out.push(ConstructDiagnosticItemDto::for_chain_code(
+        out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
             cat,
@@ -996,7 +996,7 @@ fn append_rescue_track_diagnostics(
         ));
     }
     if let Some(message) = format_serp_skip_message(ctx.serp_outcome, ctx.vault_name) {
-        out.push(ConstructDiagnosticItemDto::for_chain_code(
+        out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
             cat,
@@ -1016,7 +1016,7 @@ fn append_rescue_track_diagnostics(
             ));
         }
         (RescueTrackOutcome::NoneNeeded, _) => {
-            out.push(ConstructDiagnosticItemDto::for_chain_code(
+            out.push(ConstructDiagnosticItemDto::for_chain(
                 chain,
                 ConstructDiagnosticSeverity::Info,
                 cat,
@@ -1113,7 +1113,7 @@ fn append_backup_ortholog_diagnostic(
         }
     };
     out.push(
-        ConstructDiagnosticItemDto::for_chain_code(
+        ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Info,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
@@ -1141,11 +1141,9 @@ pub(crate) fn append_novelty_diagnostics(
             let rem = top_pdb.as_ref().map(|id| {
                 format!("Inspect existing experimental PDB structure {id} before de novo folding.")
             });
-            let kind = top_pdb
-                .as_ref()
-                .map(|_| DiagnosticActionKind::OpenPdb.into());
+            let kind = top_pdb.as_ref().map(|_| DiagnosticActionKind::OpenPdb);
             diagnostics.push(
-                ConstructDiagnosticItemDto::for_complex_code(
+                ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::StructuralNovelty,
                     AuditDiagnosticCode::PdbAlreadySolved,
@@ -1161,11 +1159,9 @@ pub(crate) fn append_novelty_diagnostics(
                     "Use homologous experimental PDB template {id} to guide domain boundaries and interface geometry."
                 )
             });
-            let kind = top_pdb
-                .as_ref()
-                .map(|_| DiagnosticActionKind::OpenPdb.into());
+            let kind = top_pdb.as_ref().map(|_| DiagnosticActionKind::OpenPdb);
             diagnostics.push(
-                ConstructDiagnosticItemDto::for_complex_code(
+                ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::StructuralNovelty,
                     AuditDiagnosticCode::PdbHomologTemplateAvailable,
@@ -1176,7 +1172,7 @@ pub(crate) fn append_novelty_diagnostics(
             );
         }
         ConstructNoveltyStatus::NovelMonomer | ConstructNoveltyStatus::NovelComplex => {
-            diagnostics.push(ConstructDiagnosticItemDto::for_complex_code(
+            diagnostics.push(ConstructDiagnosticItemDto::for_complex(
                 ConstructDiagnosticSeverity::Pass,
                 ConstructDiagnosticCategory::StructuralNovelty,
                 AuditDiagnosticCode::PdbNovelTargetPass,
@@ -1201,7 +1197,7 @@ impl OptOutSkippedCollapseRule {
     fn matches_chain_row(&self, d: &ConstructDiagnosticItemDto, chain_id: u32) -> bool {
         d.chain_id == Some(chain_id)
             && d.severity == ConstructDiagnosticSeverity::Skipped
-            && d.code == self.code.as_str()
+            && d.code == self.code
             && d.action_kind.is_none()
             && (!self.require_no_span || d.span.is_none())
     }
@@ -1305,7 +1301,7 @@ pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
             !d.chain_id
                 .is_some_and(|cid| non_dup_ids.contains(&cid) && rule.matches_chain_row(d, cid))
         });
-        diagnostics.push(ConstructDiagnosticItemDto::for_complex_code(
+        diagnostics.push(ConstructDiagnosticItemDto::for_complex(
             ConstructDiagnosticSeverity::Skipped,
             rule.category,
             rule.code,

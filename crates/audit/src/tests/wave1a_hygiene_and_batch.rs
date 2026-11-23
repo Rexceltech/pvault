@@ -81,7 +81,7 @@ fn wave1a_req1_information_theoretic_nucleotide_detector() {
             .diagnostics
             .iter()
             .any(|d| {
-                d.code == "NUCLEOTIDE_LIKE_SEQUENCE"
+                d.code.as_str() == "NUCLEOTIDE_LIKE_SEQUENCE"
                     && d.severity == ConstructDiagnosticSeverity::Error
             })
     };
@@ -184,7 +184,7 @@ fn wave1a_req2_three_layer_x_unk_guard_blocks_poly_unk_and_cofactor_hallucinatio
         x_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "AMBIGUOUS_RESIDUE_SEQUENCE"
+            .any(|d| d.code.as_str() == "AMBIGUOUS_RESIDUE_SEQUENCE"
                 && d.severity == ConstructDiagnosticSeverity::Error),
         "30x X must emit AMBIGUOUS_RESIDUE_SEQUENCE Error: {:?}",
         x_rep.diagnostics
@@ -213,7 +213,7 @@ fn wave1a_req2_three_layer_x_unk_guard_blocks_poly_unk_and_cofactor_hallucinatio
         p_err
             .diagnostics
             .iter()
-            .any(|d| d.code == "AMBIGUOUS_RESIDUE_SEQUENCE"
+            .any(|d| d.code.as_str() == "AMBIGUOUS_RESIDUE_SEQUENCE"
                 && d.severity == ConstructDiagnosticSeverity::Error),
         "14 canonical + 1 X (len=15) must emit AMBIGUOUS_RESIDUE_SEQUENCE Error"
     );
@@ -223,12 +223,12 @@ fn wave1a_req2_three_layer_x_unk_guard_blocks_poly_unk_and_cofactor_hallucinatio
         p_warn
             .diagnostics
             .iter()
-            .any(|d| d.code == "AMBIGUOUS_RESIDUE_DETECTED"
+            .any(|d| d.code.as_str() == "AMBIGUOUS_RESIDUE_DETECTED"
                 && d.severity == ConstructDiagnosticSeverity::Warning)
             && !p_warn
                 .diagnostics
                 .iter()
-                .any(|d| d.code == "AMBIGUOUS_RESIDUE_SEQUENCE"),
+                .any(|d| d.code.as_str() == "AMBIGUOUS_RESIDUE_SEQUENCE"),
         "15 canonical + 1 X (len=16) must stay Warning AMBIGUOUS_RESIDUE_DETECTED"
     );
 
@@ -287,8 +287,13 @@ fn wave1a_req3_iterative_n_terminal_cleavage_peel_his6_sumo_tev_gfp() {
 
     assert_eq!(ch.matched_accession.as_deref(), Some("P42212"));
     assert!(
-        cp.detected_tags.iter().any(|t| t == "N-term His-tag")
-            && cp.detected_tags.iter().any(|t| t == "N-term SUMO"),
+        cp.detected_tags
+            .iter()
+            .any(|t| t.display_string() == "N-term His-tag")
+            && cp
+                .detected_tags
+                .iter()
+                .any(|t| t.display_string() == "N-term SUMO"),
         "Both N-term His-tag and N-term SUMO must be recorded: {:?}",
         cp.detected_tags
     );
@@ -312,14 +317,14 @@ fn wave1a_req3_iterative_n_terminal_cleavage_peel_his6_sumo_tev_gfp() {
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.code == "NEO_NTERM_PYROGLUTAMATE"),
+            .any(|d| d.code.as_str() == "NEO_NTERM_PYROGLUTAMATE"),
         "Must not emit false NEO_NTERM_PYROGLUTAMATE on E119: {:?}",
         rep.diagnostics.iter().map(|d| &d.code).collect::<Vec<_>>()
     );
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.code == "N_DEGRON_HALF_LIFE_RISK"
+            .any(|d| d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Warning),
         "Must not emit false N_DEGRON_HALF_LIFE_RISK Warning on EN: {:?}",
         rep.diagnostics
@@ -375,7 +380,7 @@ fn wave1a_req4_conserved_cterm_ctag_guard_syua_wt_a53t_vs_engineered_gfp_epea() 
             .cleavage_profile
             .detected_tags
             .iter()
-            .any(|t| t == "C-term C-tag"),
+            .any(|t| t.display_string() == "C-term C-tag"),
         "SYUA WT on diverged ortholog centroid must suppress C-term C-tag: {:?}",
         rep_wt.chains[0].cleavage_profile.detected_tags
     );
@@ -389,7 +394,7 @@ fn wave1a_req4_conserved_cterm_ctag_guard_syua_wt_a53t_vs_engineered_gfp_epea() 
             .cleavage_profile
             .detected_tags
             .iter()
-            .any(|t| t == "C-term C-tag"),
+            .any(|t| t.display_string() == "C-term C-tag"),
         "SYUA A53T must suppress C-term C-tag: {:?}",
         rep_a53t.chains[0].cleavage_profile.detected_tags
     );
@@ -403,7 +408,7 @@ fn wave1a_req4_conserved_cterm_ctag_guard_syua_wt_a53t_vs_engineered_gfp_epea() 
             .cleavage_profile
             .detected_tags
             .iter()
-            .any(|t| t == "C-term C-tag"),
+            .any(|t| t.display_string() == "C-term C-tag"),
         "Engineered GFP-EPEA must still detect C-term C-tag: {:?}",
         rep_gfp.chains[0].cleavage_profile.detected_tags
     );
@@ -428,7 +433,7 @@ fn wave1a_req4_conserved_cterm_ctag_guard_syua_wt_a53t_vs_engineered_gfp_epea() 
             .cleavage_profile
             .detected_tags
             .iter()
-            .any(|t| t == "C-term C-tag"),
+            .any(|t| t.display_string() == "C-term C-tag"),
         "Majority EPEA cluster members must suppress C-term C-tag even when centroid is C-extended: {:?}",
         rep_ext.chains[0].cleavage_profile.detected_tags
     );
@@ -506,7 +511,7 @@ fn wave1a_req6_parser_hygiene_unicode_scalar_count_and_non_colliding_empty_recor
     let stripped_diag = parsed_uni
         .diagnostics
         .iter()
-        .find(|d| d.code == "NON_IUPAC_CHARACTERS_STRIPPED")
+        .find(|d| d.code.as_str() == "NON_IUPAC_CHARACTERS_STRIPPED")
         .expect("NON_IUPAC_CHARACTERS_STRIPPED diagnostic");
     assert!(
         stripped_diag
@@ -524,7 +529,7 @@ fn wave1a_req6_parser_hygiene_unicode_scalar_count_and_non_colliding_empty_recor
     let empty_diag = parsed_mixed
         .diagnostics
         .iter()
-        .find(|d| d.code == "EMPTY_SEQUENCE")
+        .find(|d| d.code.as_str() == "EMPTY_SEQUENCE")
         .expect("EMPTY_SEQUENCE diagnostic");
     assert_eq!(empty_diag.chain_id, None);
     assert_eq!(empty_diag.chain_header.as_deref(), Some("empty_first"));

@@ -1,7 +1,7 @@
 //! Precomputed Per-Chain 3D Spines, Guarded Quaternary Interface Masks, and Homolog TM Refutation.
 
 use super::frames::{
-    CassetteStripKind, ResolvedChainTemplateEntry, ResolvedTemplateCatalog,
+    CassetteStripKind, PreparedChain, ResolvedChainTemplateEntry, ResolvedTemplateCatalog,
     TemplateCatalogBuildInput, clone_dual_track, expand_bool_mask_at_offset,
     is_low_complexity_sequence, is_unmodeled_or_low_complexity_p3d_chain_packed,
     is_unmodeled_or_low_complexity_p3d_template, shift_usize_indices_at_offset,
@@ -30,9 +30,9 @@ use pvault_core::biophysics::{
     signal_peptide_cleavage_pos,
 };
 use pvault_core::types::{
-    ASM_OP_BIOMT_ASSEMBLY1, ClusterId, P3dChainId, PolypeptideSlice, RawAssemblyOp,
-    RawChainAssemblyMeta, Residue, SeqHash64, SeqId, StructureSource, TOPOLOGY_TM_SENTINEL,
-    unpack_topology_sp, unpack_topology_tm,
+    ASM_OP_BIOMT_ASSEMBLY1, ClusterId, Construct, FrameMask, FrameMaskRef, ModelAtom, P3dChainId,
+    PolypeptideSlice, RawAssemblyOp, RawChainAssemblyMeta, Residue, SeqHash64, SeqId,
+    StructureSource, TOPOLOGY_TM_SENTINEL, unpack_topology_sp, unpack_topology_tm,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::TransitiveClusterHit;
@@ -53,12 +53,9 @@ use std::collections::BTreeMap;
 const MAX_CATALOG_EXP_CIDS_PER_CHAIN: usize = 16;
 
 /// Cohesive inputs for Stage-5 solved-assembly quaternary interface masking (`INV-3`,
-/// `INV-W4C-CARGO-NORM-1`, `INV-W4C-TEMPLATE-CATALOG-3`).
+/// `INV-W4C-CARGO-NORM-1`, `INV-W4C-TEMPLATE-CATALOG-3`, `INV-SEAM-5`).
 pub(crate) struct AssemblyInterfaceMaskInput<'a> {
-    pub(crate) parsed_chains: &'a [ParsedFastaChain],
-    pub(crate) cargo_chains: &'a [ParsedFastaChain],
-    pub(crate) cargo_offsets_in_eval: &'a [u16],
-    pub(crate) cassette_strip_kinds: &'a [CassetteStripKind],
+    pub(crate) prepared: &'a [PreparedChain],
     pub(crate) shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
     pub(crate) resolved_assembly_chains: &'a BTreeMap<(String, String), ResolvedAssemblyChain>,
     pub(crate) partition: &'a SubunitEquivalencePartition,
@@ -78,6 +75,7 @@ struct ChainCuratedSpResolution {
 /// Cohesive parameter bundle for [`AuditSvc::build_fresh_catalog_entry`].
 struct FreshCatalogEntrySpec<'a> {
     cargo_chain: &'a ParsedFastaChain,
+    header_override: Option<&'a str>,
     sp_res: ChainCuratedSpResolution,
     target_cid: Option<ClusterId>,
     exact_anchor: Option<ExactMemberAnchor>,
@@ -104,8 +102,8 @@ pub(crate) struct InterfaceChainProjection<'a> {
     pub(crate) p3d_ctx: &'a PrecomputedCluster3d,
     pub(crate) construct_residues: &'a [Residue],
     pub(crate) projection: &'a AtomConstructProjection,
-    pub(crate) mask: &'a mut [bool],
-    pub(crate) disulfide_mask: &'a mut [bool],
+    pub(crate) mask: &'a mut FrameMask<Construct>,
+    pub(crate) disulfide_mask: &'a mut FrameMask<Construct>,
 }
 
 fn prepare_interchain_disulfide_buffers<'a>(
@@ -121,8 +119,9 @@ fn prepare_interchain_disulfide_buffers<'a>(
     } else {
         let mut buf = active[..atom_len.min(active.len())].to_vec();
         for (a_idx, &opt_q) in proj.atom_to_construct.iter().enumerate() {
-            if let Some(q_idx) = opt_q
-                && let (Some(dst), Some(&src)) = (buf.get_mut(a_idx), construct_residues.get(q_idx))
+            if let Some(q0) = opt_q
+                && let (Some(dst), Some(&src)) =
+                    (buf.get_mut(a_idx), construct_residues.get(q0.as_usize()))
             {
                 *dst = src;
             }
@@ -131,7 +130,7 @@ fn prepare_interchain_disulfide_buffers<'a>(
     };
     let exclude_mask = (!proj.is_identity || construct_residues.len() < atom_len).then(|| {
         (0..atom_len)
-            .map(|a| proj.atom_to_construct.get(a).copied().flatten().is_none())
+            .map(|a| proj.atom_to_construct_usize(a).is_none())
             .collect()
     });
     (overlaid, exclude_mask)
@@ -173,8 +172,8 @@ fn project_interchain_3d_disulfide_pair(
         let _ = pvault_3d::mark_interchain_3d_disulfide_pair(
             &in_a,
             &in_b,
-            chain_a.disulfide_mask,
-            chain_b.disulfide_mask,
+            chain_a.disulfide_mask.as_bool_mut_slice(),
+            chain_b.disulfide_mask.as_bool_mut_slice(),
         );
     } else {
         let mut atom_ss_a = vec![false; chain_a.atoms.len()];
@@ -186,12 +185,14 @@ fn project_interchain_3d_disulfide_pair(
             &mut atom_ss_b,
         ) > 0
         {
-            chain_a
-                .projection
-                .project_atom_mask_to_construct(&atom_ss_a, chain_a.disulfide_mask);
-            chain_b
-                .projection
-                .project_atom_mask_to_construct(&atom_ss_b, chain_b.disulfide_mask);
+            chain_a.projection.project_atom_mask_to_construct(
+                FrameMaskRef::<ModelAtom>::new(&atom_ss_a),
+                chain_a.disulfide_mask,
+            );
+            chain_b.projection.project_atom_mask_to_construct(
+                FrameMaskRef::<ModelAtom>::new(&atom_ss_b),
+                chain_b.disulfide_mask,
+            );
         }
     }
 }
@@ -215,9 +216,9 @@ pub(crate) fn project_interchain_3d_contact_pair(
     if chain_a.projection.is_identity && chain_b.projection.is_identity {
         pvault_3d::mark_interchain_3d_interface_pair(
             chain_a.atoms,
-            chain_a.mask,
+            chain_a.mask.as_bool_mut_slice(),
             chain_b.atoms,
-            chain_b.mask,
+            chain_b.mask.as_bool_mut_slice(),
         );
     } else {
         let mut atom_mask_a = vec![false; chain_a.atoms.len()];
@@ -228,23 +229,17 @@ pub(crate) fn project_interchain_3d_contact_pair(
             chain_b.atoms,
             &mut atom_mask_b,
         );
-        chain_a
-            .projection
-            .project_atom_mask_to_construct(&atom_mask_a, chain_a.mask);
-        chain_b
-            .projection
-            .project_atom_mask_to_construct(&atom_mask_b, chain_b.mask);
+        chain_a.projection.project_atom_mask_to_construct(
+            FrameMaskRef::<ModelAtom>::new(&atom_mask_a),
+            chain_a.mask,
+        );
+        chain_b.projection.project_atom_mask_to_construct(
+            FrameMaskRef::<ModelAtom>::new(&atom_mask_b),
+            chain_b.mask,
+        );
     }
     project_interchain_3d_disulfide_pair(chain_a, chain_b);
     true
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpineReuseDecision {
-    Reuse(usize),
-    ComputeFresh {
-        record_unpinned_for_rep: Option<usize>,
-    },
 }
 
 /// Applies intent-oriented Type-I (`SP + 1 TM`) soluble core cropping
@@ -362,7 +357,7 @@ type AssemblyChainArg<'a> = (
 );
 
 fn project_ordered_assembly_pair(
-    parsed_chains: &[ParsedFastaChain],
+    prepared: &[PreparedChain],
     spines: &mut [PrecomputedChainSpine],
     a: AssemblyChainArg<'_>,
     b: AssemblyChainArg<'_>,
@@ -374,7 +369,7 @@ fn project_ordered_assembly_pair(
     let mut ca = InterfaceChainProjection {
         atoms: atoms_lo,
         p3d_ctx: p3d_lo,
-        construct_residues: &parsed_chains[lo].residues,
+        construct_residues: &prepared[lo].eval_chain.residues,
         projection: proj_lo,
         mask: &mut left[lo].quaternary_interface_mask,
         disulfide_mask: &mut left[lo].interchain_disulfide_mask,
@@ -382,7 +377,7 @@ fn project_ordered_assembly_pair(
     let mut cb = InterfaceChainProjection {
         atoms: atoms_hi,
         p3d_ctx: p3d_hi,
-        construct_residues: &parsed_chains[hi].residues,
+        construct_residues: &prepared[hi].eval_chain.residues,
         projection: proj_hi,
         mask: &mut right[0].quaternary_interface_mask,
         disulfide_mask: &mut right[0].interchain_disulfide_mask,
@@ -631,7 +626,7 @@ fn evaluate_precomputed_rank_key(
     construct_residues: &[Residue],
     sp_cleavage_pos: usize,
 ) -> TemplateRankKey {
-    let proj = AtomConstructProjection::build(p3d_ctx, construct_residues);
+    let proj = AtomConstructProjection::<Construct>::build(p3d_ctx, construct_residues);
     let cov = proj.projected_identity_and_coverage(
         p3d_ctx.active_3d_residues(),
         construct_residues,
@@ -687,7 +682,7 @@ fn evaluate_verified_precomputed_rank_key(
     if is_unmodeled_or_low_complexity_p3d_template(p3d_ctx) {
         return None;
     }
-    let proj = AtomConstructProjection::build(p3d_ctx, construct_residues);
+    let proj = AtomConstructProjection::<Construct>::build(p3d_ctx, construct_residues);
     let cov = proj.projected_identity_and_coverage(
         p3d_ctx.active_3d_residues(),
         construct_residues,
@@ -793,6 +788,7 @@ fn for_each_accession_join_chain(
 struct FreshChainSpineBuildSpec<'a> {
     eval_chain: &'a ParsedFastaChain,
     cargo_chain: &'a ParsedFastaChain,
+    header_agnostic: bool,
     cargo_offset_in_eval: u16,
     cassette_strip_kind: CassetteStripKind,
     execution_mode: ChainAuditExecutionMode,
@@ -1309,48 +1305,47 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         out
     }
 
-    fn resolve_catalog_reuse_decision(
+    fn collect_pooled_class_pinned_exp_cids(
         self,
-        reuse_cache: &mut crate::CrossHeaderReuseCache,
-        cargo_chains: &[ParsedFastaChain],
-        entries: &[Option<ResolvedChainTemplateEntry>],
-        keys: &[(Option<ClusterId>, SignalPeptideOverride)],
-        rep_idx: usize,
-        idx: usize,
-    ) -> (Option<usize>, bool) {
-        if rep_idx >= idx {
-            return (None, false);
-        }
-        let key = keys[idx];
-        let rep_same_key = keys[rep_idx] == key;
-        let both_unpinned = HeaderTemplatePin::classify(&cargo_chains[idx].header).0
-            == HeaderTemplatePin::Unpinned
-            && HeaderTemplatePin::classify(&cargo_chains[rep_idx].header).0
-                == HeaderTemplatePin::Unpinned;
-        let exact_seq_hash_resolved = rep_same_key
-            && both_unpinned
-            && entries
-                .get(rep_idx)
-                .and_then(Option::as_ref)
-                .is_some_and(|e| e.dual_track.primary_3d.is_some())
-            && self.structure_vault().is_some_and(|p3d| {
-                p3d.contains_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-                    &cargo_chains[idx].residues,
-                )))
-            });
-        if (rep_same_key && cargo_chains[idx].header == cargo_chains[rep_idx].header)
-            || exact_seq_hash_resolved
-        {
-            return (Some(rep_idx), false);
-        }
-        match reuse_cache.check_unpinned_reuse(self, cargo_chains, rep_idx, idx) {
-            crate::CrossHeaderReuseState::ReuseUnpinned(donor) if keys[donor] == key => {
-                (Some(donor), false)
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        members: &[usize],
+        prepared: &[PreparedChain],
+        cargo_residues: &[Residue],
+    ) -> Vec<P3dChainId> {
+        let mut pooled: Vec<P3dChainId> = Vec::new();
+        for &m in members {
+            let (pin, tok_opt) = HeaderTemplatePin::classify(&prepared[m].cargo_chain.header);
+            if pin != HeaderTemplatePin::ExplicitChainOrPdb {
+                continue;
             }
-            crate::CrossHeaderReuseState::FreshUnpinned => (None, true),
-            crate::CrossHeaderReuseState::ReuseUnpinned(_)
-            | crate::CrossHeaderReuseState::Pinned => (None, false),
+            let Some(tok) = tok_opt else {
+                continue;
+            };
+            let Some(cid) = p3d.resolve_primary_chain_id_for_selector(tok) else {
+                continue;
+            };
+            if is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid) {
+                continue;
+            }
+            let Some(loaded) = self.load_p3d_chain_as_precomputed(cid) else {
+                continue;
+            };
+            if loaded
+                .resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental)
+                && !is_unmodeled_or_low_complexity_p3d_template(&loaded)
+                && VaultService::<S>::precomputed_3d_matches_construct_homology(
+                    &loaded,
+                    cargo_residues,
+                )
+            {
+                pooled.push(cid);
+            }
         }
+        pooled.sort_unstable_by_key(|c| c.get());
+        pooled.dedup();
+        pooled
     }
 
     fn build_fresh_catalog_entry(
@@ -1359,7 +1354,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> ResolvedChainTemplateEntry {
         let dual_track =
             self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
-                header: &spec.cargo_chain.header,
+                header: spec.header_override.unwrap_or(&spec.cargo_chain.header),
                 construct_slice: spec.cargo_chain.as_polypeptide_slice(),
                 sp_override: spec.sp_res.cargo_sp_override,
                 target_cid: spec.target_cid,
@@ -1417,101 +1412,108 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 
     /// Resolves per-chain primary/disorder 3D templates and bounded experimental `.p3d` candidate
-    /// lists once per unique `cargo_chain` (Phase A, `INV-W4C-TEMPLATE-CATALOG-3`,
-    /// `INV-W4C-CARGO-NORM-1`), separating cargo-invariant `cargo_sp_override` from per-chain
-    /// eval-frame `(eval_sp_override, eval_curated_stored_tm)`.
+    /// lists once per `cargo_partition` equivalence class (Phase A, `INV-W4C-TEMPLATE-CATALOG-3`,
+    /// `INV-W4C-CARGO-NORM-1`, `INV-SEAM-5`), resolving multi-copy classes header-agnostically
+    /// while pooling explicit pinned PDB hints across all members and separating cargo-invariant
+    /// `cargo_sp_override` from per-chain eval-frame `(eval_sp_override, eval_curated_stored_tm)`.
     pub(crate) fn resolve_chain_template_catalog(
         self,
         input: &TemplateCatalogBuildInput<'_>,
     ) -> ResolvedTemplateCatalog {
-        let n = input.cargo_chains.len();
-        let mut entries: Vec<Option<ResolvedChainTemplateEntry>> = Vec::with_capacity(n);
+        let n = input.prepared.len();
+        let mut entries: Vec<Option<ResolvedChainTemplateEntry>> = (0..n).map(|_| None).collect();
         let Some(p3d) = self.structure_vault() else {
-            entries.resize_with(n, || None);
             return ResolvedTemplateCatalog { entries };
         };
         if n == 0 {
             return ResolvedTemplateCatalog { entries };
         }
+        let is_monomer = n == 1;
+        let chain_modes: Vec<ChainAuditExecutionMode> =
+            input.prepared.iter().map(|p| p.execution_mode).collect();
         let multimer_has_shared_exact = n > 1
             && crate::multimer_novelty::multimer_hits_already_have_exact_shared_stem(
                 p3d,
                 input.cargo_chains,
-                input.chain_modes,
+                &chain_modes,
                 input.per_chain_hits,
             );
-        let cargo_partition = SubunitEquivalencePartition::from_parsed_chains(input.cargo_chains);
-        let mut chain_keys: Vec<(Option<ClusterId>, SignalPeptideOverride)> = Vec::with_capacity(n);
-        let mut reuse_cache = crate::CrossHeaderReuseCache::new(n);
 
-        for (idx, cargo_chain) in input.cargo_chains.iter().enumerate() {
-            let mode = input
-                .chain_modes
-                .get(idx)
+        for class in input.cargo_partition.classes() {
+            let active_members: Vec<usize> = class
+                .member_indices
+                .iter()
                 .copied()
-                .unwrap_or(ChainAuditExecutionMode::FullProtein);
-            if mode != ChainAuditExecutionMode::FullProtein {
-                chain_keys.push((None, SignalPeptideOverride::Predicted));
-                entries.push(None);
+                .filter(|&m| {
+                    input.prepared[m].execution_mode == ChainAuditExecutionMode::FullProtein
+                })
+                .collect();
+            let Some(&rep_idx) = active_members.first() else {
                 continue;
-            }
-            let forced_cid = (idx == 0).then_some(input.explicit_cid).flatten();
+            };
+            let is_multi_copy = class.is_multi_copy();
+            let rep_prep = &input.prepared[rep_idx];
+            let forced_cid = (rep_idx == 0 && is_monomer)
+                .then_some(input.explicit_cid)
+                .flatten();
             let target_cid = forced_cid.or_else(|| {
                 input
                     .primary_clusters
-                    .hits_for_chain(idx)
+                    .hits_for_chain(rep_idx)
                     .first()
                     .map(|h| h.cluster_id)
             });
-            let strip_kind = input
-                .cassette_strip_kinds
-                .get(idx)
-                .copied()
-                .unwrap_or(CassetteStripKind::None);
-            let exact_anchor = input.exact_member_anchors.get(idx).copied().flatten();
-            let sp_res = self.resolve_cargo_and_eval_curated_sp_context(
-                &cargo_chain.residues,
-                input.primary_clusters.hits_for_chain(idx).first(),
-                exact_anchor,
-                strip_kind,
+            let rep_anchor = input.exact_member_anchors.get(rep_idx).copied().flatten();
+            let rep_sp_res = self.resolve_cargo_and_eval_curated_sp_context(
+                &rep_prep.cargo_chain.residues,
+                input.primary_clusters.hits_for_chain(rep_idx).first(),
+                rep_anchor,
+                rep_prep.cassette_strip_kind,
             );
-            chain_keys.push((target_cid, sp_res.cargo_sp_override));
-
-            let rep_idx = cargo_partition.chain_to_rep_idx[idx];
-            let (reuse_donor, record_unpinned) = self.resolve_catalog_reuse_decision(
-                &mut reuse_cache,
-                input.cargo_chains,
-                &entries,
-                &chain_keys,
-                rep_idx,
-                idx,
-            );
-            if let Some(donor) = reuse_donor
-                && let Some(donor_entry) = entries[donor].as_ref()
-            {
-                entries.push(Some(ResolvedChainTemplateEntry {
-                    dual_track: clone_dual_track(&donor_entry.dual_track),
-                    primary_exp_cid: donor_entry.primary_exp_cid,
-                    experimental_cids: donor_entry.experimental_cids.clone(),
-                    eval_sp_override: sp_res.eval_sp_override,
-                    eval_curated_stored_tm: sp_res.eval_curated_stored_tm,
-                }));
-                continue;
+            let mut rep_entry = self.build_fresh_catalog_entry(&FreshCatalogEntrySpec {
+                cargo_chain: &rep_prep.cargo_chain,
+                header_override: is_multi_copy.then_some(""),
+                sp_res: rep_sp_res,
+                target_cid,
+                exact_anchor: rep_anchor,
+                structural_hits: input.per_chain_hits.hits_for_chain(rep_idx),
+                is_monomer,
+                multimer_has_shared_exact,
+            });
+            if is_multi_copy {
+                let pooled_pinned = self.collect_pooled_class_pinned_exp_cids(
+                    p3d,
+                    &active_members,
+                    input.prepared,
+                    &rep_prep.cargo_chain.residues,
+                );
+                for cid in pooled_pinned {
+                    if rep_entry.experimental_cids.len() >= MAX_CATALOG_EXP_CIDS_PER_CHAIN {
+                        break;
+                    }
+                    if !rep_entry.experimental_cids.contains(&cid) {
+                        rep_entry.experimental_cids.push(cid);
+                    }
+                }
             }
-            entries.push(Some(self.build_fresh_catalog_entry(
-                &FreshCatalogEntrySpec {
-                    cargo_chain,
-                    sp_res,
-                    target_cid,
-                    exact_anchor,
-                    structural_hits: input.per_chain_hits.hits_for_chain(idx),
-                    is_monomer: n == 1,
-                    multimer_has_shared_exact,
-                },
-            )));
-            if record_unpinned {
-                reuse_cache.record_unpinned_donor(rep_idx, idx);
+            for &m in active_members.iter().skip(1) {
+                let m_prep = &input.prepared[m];
+                let m_anchor = input.exact_member_anchors.get(m).copied().flatten();
+                let m_sp_res = self.resolve_cargo_and_eval_curated_sp_context(
+                    &m_prep.cargo_chain.residues,
+                    input.primary_clusters.hits_for_chain(m).first(),
+                    m_anchor,
+                    m_prep.cassette_strip_kind,
+                );
+                entries[m] = Some(ResolvedChainTemplateEntry {
+                    dual_track: clone_dual_track(&rep_entry.dual_track),
+                    primary_exp_cid: rep_entry.primary_exp_cid,
+                    experimental_cids: rep_entry.experimental_cids.clone(),
+                    eval_sp_override: m_sp_res.eval_sp_override,
+                    eval_curated_stored_tm: m_sp_res.eval_curated_stored_tm,
+                });
             }
+            entries[rep_idx] = Some(rep_entry);
         }
         ResolvedTemplateCatalog { entries }
     }
@@ -1543,7 +1545,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             spec.cassette_strip_kind,
         );
         let dual = self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
-            header: &spec.cargo_chain.header,
+            header: if spec.header_agnostic {
+                ""
+            } else {
+                &spec.cargo_chain.header
+            },
             construct_slice: spec.cargo_chain.as_polypeptide_slice(),
             sp_override: sp_res.cargo_sp_override,
             target_cid: spec.target_cid,
@@ -1566,9 +1572,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         cargo_offset0: usize,
         eval_len: usize,
         needs_rebase: bool,
-    ) -> (Vec<bool>, Vec<pvault_core::types::CofactorCode>, Vec<usize>) {
+    ) -> (
+        FrameMask<Construct>,
+        Vec<pvault_core::types::CofactorCode>,
+        Vec<usize>,
+    ) {
         if spec.execution_mode != ChainAuditExecutionMode::FullProtein {
-            return (vec![false; eval_len], Vec::new(), Vec::new());
+            return (FrameMask::falses(eval_len), Vec::new(), Vec::new());
         }
         let safe_holo_hits = filter_non_poly_unknown_holo_hits(
             self.structure_vault().map(std::sync::Arc::as_ref),
@@ -1581,9 +1591,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             safe_holo_hits.as_ref(),
         );
         let pocket = if needs_rebase {
-            expand_bool_mask_at_offset(&holo.cofactor_pocket_mask, cargo_offset0, eval_len)
+            FrameMask::from_vec(expand_bool_mask_at_offset(
+                &holo.cofactor_pocket_mask,
+                cargo_offset0,
+                eval_len,
+            ))
         } else {
-            holo.cofactor_pocket_mask
+            FrameMask::from_vec(holo.cofactor_pocket_mask)
         };
         let metal_cys = if needs_rebase {
             shift_usize_indices_at_offset(
@@ -1646,9 +1660,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             matched_motifs,
             pre_resolved_3d,
             core,
-            quaternary_interface_mask: vec![false; eval_len],
-            interchain_3d_mask: Vec::new(),
-            interchain_disulfide_mask: vec![false; eval_len],
+            quaternary_interface_mask: FrameMask::falses(eval_len),
+            interchain_3d_mask: FrameMask::falses(0),
+            interchain_disulfide_mask: FrameMask::falses(eval_len),
             cofactor_pocket_mask,
             verified_3d_cofactors,
             has_shared_3d_co_complex: false,
@@ -1663,64 +1677,30 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             matched_motifs: rep.matched_motifs.clone(),
             pre_resolved_3d: rep.pre_resolved_3d.clone(),
             core: rep.core.clone(),
-            quaternary_interface_mask: vec![false; eval_len],
-            interchain_3d_mask: Vec::new(),
-            interchain_disulfide_mask: vec![false; eval_len],
+            quaternary_interface_mask: FrameMask::falses(eval_len),
+            interchain_3d_mask: FrameMask::falses(0),
+            interchain_disulfide_mask: FrameMask::falses(eval_len),
             cofactor_pocket_mask: rep.cofactor_pocket_mask.clone(),
             verified_3d_cofactors: rep.verified_3d_cofactors.clone(),
             has_shared_3d_co_complex: false,
         }
     }
 
-    fn can_reuse_donor_spine(
-        asm_input: &AssemblyInterfaceMaskInput<'_>,
-        chain_modes: &[ChainAuditExecutionMode],
-        donor: usize,
-        mode: ChainAuditExecutionMode,
-        strip_kind: CassetteStripKind,
-        cargo_offset: u16,
-    ) -> bool {
-        chain_modes
-            .get(donor)
-            .copied()
-            .unwrap_or(ChainAuditExecutionMode::FullProtein)
-            == mode
-            && asm_input
-                .cassette_strip_kinds
-                .get(donor)
-                .copied()
-                .unwrap_or(CassetteStripKind::None)
-                == strip_kind
-            && asm_input
-                .cargo_offsets_in_eval
-                .get(donor)
-                .copied()
-                .unwrap_or(0)
-                == cargo_offset
-    }
-
     fn finalize_spine_quaternary_and_coiled_coil_masks(
         self,
         asm_input: &AssemblyInterfaceMaskInput<'_>,
-        chain_modes: &[ChainAuditExecutionMode],
         spines: &mut [PrecomputedChainSpine],
     ) {
-        let parsed_chains = asm_input.parsed_chains;
         mark_pairwise_interchain_3d_interfaces(
-            parsed_chains,
+            asm_input.prepared,
             spines,
             self.structure_vault().map(std::sync::Arc::as_ref),
         );
-        let mapped_chains = self.mark_solved_assembly_interchain_3d_interfaces(asm_input, spines);
-        propagate_homotypic_partial_template_masks(asm_input.partition, &mapped_chains, spines);
+        self.mark_solved_assembly_interchain_3d_interfaces(asm_input, spines);
+        propagate_homotypic_partial_template_masks(asm_input.partition, spines);
 
-        for (idx, (sp, chain)) in spines.iter_mut().zip(parsed_chains).enumerate() {
-            if !chain_modes
-                .get(idx)
-                .copied()
-                .unwrap_or(ChainAuditExecutionMode::FullProtein)
-                .is_valid_protein()
-            {
+        for (sp, prep) in spines.iter_mut().zip(asm_input.prepared) {
+            if !prep.execution_mode.is_valid_protein() {
                 continue;
             }
             sp.interchain_3d_mask
@@ -1728,8 +1708,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             sp.core
                 .soluble_core_crop
                 .mark_canonical_coiled_coil_heptad_mask(
-                    &chain.residues,
-                    &mut sp.quaternary_interface_mask,
+                    &prep.eval_chain.residues,
+                    sp.quaternary_interface_mask.as_bool_mut_slice(),
                 );
         }
     }
@@ -1740,165 +1720,91 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         primary_clusters: &ChainClusterHitCsr,
         exact_member_anchors: &[Option<ExactMemberAnchor>],
         explicit_cid: Option<ClusterId>,
-        chain_modes: &[ChainAuditExecutionMode],
     ) -> Vec<PrecomputedChainSpine> {
-        let parsed_chains = asm_input.parsed_chains;
-        let mut spines: Vec<PrecomputedChainSpine> = Vec::with_capacity(parsed_chains.len());
-        let mut target_cids: Vec<Option<ClusterId>> = Vec::with_capacity(parsed_chains.len());
-        let mut reuse_cache = crate::CrossHeaderReuseCache::new(parsed_chains.len());
+        #[derive(Copy, Clone, PartialEq, Eq)]
+        struct SpineClassKey {
+            execution_mode: ChainAuditExecutionMode,
+            cassette_strip_kind: CassetteStripKind,
+            cargo_offset_in_eval: u16,
+            target_cid: Option<ClusterId>,
+        }
 
-        for (idx, chain) in parsed_chains.iter().enumerate() {
-            let mode = chain_modes
-                .get(idx)
-                .copied()
-                .unwrap_or(ChainAuditExecutionMode::FullProtein);
-            if mode.is_short_circuit() {
-                target_cids.push(None);
-                spines.push(PrecomputedChainSpine::empty_short_circuit(
-                    chain.residues.len(),
-                ));
-                continue;
-            }
-            let forced_cid = (idx == 0).then_some(explicit_cid).flatten();
-            let target_cid = forced_cid.or_else(|| {
-                primary_clusters
-                    .hits_for_chain(idx)
-                    .first()
-                    .map(|h| h.cluster_id)
-            });
-            target_cids.push(target_cid);
+        let n = asm_input.prepared.len();
+        let is_monomer = n == 1;
+        let mut spine_slots: Vec<Option<PrecomputedChainSpine>> = (0..n).map(|_| None).collect();
 
-            let strip_kind = asm_input
-                .cassette_strip_kinds
-                .get(idx)
-                .copied()
-                .unwrap_or(CassetteStripKind::None);
-            let cargo_offset = asm_input
-                .cargo_offsets_in_eval
-                .get(idx)
-                .copied()
-                .unwrap_or(0);
-
-            let record_unpinned_for_rep = match self.resolve_spine_reuse_decision(
-                &mut reuse_cache,
-                asm_input,
-                &spines,
-                &target_cids,
-                idx,
-            ) {
-                SpineReuseDecision::Reuse(donor)
-                    if Self::can_reuse_donor_spine(
-                        asm_input,
-                        chain_modes,
-                        donor,
-                        mode,
-                        strip_kind,
-                        cargo_offset,
-                    ) =>
-                {
-                    spines.push(Self::clone_reusable_chain_spine(
-                        &spines[donor],
-                        chain.residues.len(),
-                    ));
+        for class in asm_input.partition.classes() {
+            let mut class_built: Vec<(SpineClassKey, usize)> = Vec::new();
+            for &idx in &class.member_indices {
+                let prep = &asm_input.prepared[idx];
+                let eval_len = prep.eval_chain.residues.len();
+                if prep.execution_mode.is_short_circuit() {
+                    spine_slots[idx] = Some(PrecomputedChainSpine::empty_short_circuit(eval_len));
                     continue;
                 }
-                SpineReuseDecision::Reuse(_) => None,
-                SpineReuseDecision::ComputeFresh {
-                    record_unpinned_for_rep,
-                } => record_unpinned_for_rep,
-            };
-
-            let cargo_chain = asm_input.cargo_chains.get(idx).unwrap_or(chain);
-            let catalog_entry = asm_input
-                .template_catalog
-                .and_then(|cat| cat.entries.get(idx))
-                .and_then(Option::as_ref);
-            let spine = self.build_fresh_chain_spine(&FreshChainSpineBuildSpec {
-                eval_chain: chain,
-                cargo_chain,
-                cargo_offset_in_eval: cargo_offset,
-                cassette_strip_kind: strip_kind,
-                execution_mode: mode,
-                target_cid,
-                top_cluster_hit: primary_clusters.hits_for_chain(idx).first(),
-                exact_member_anchor: exact_member_anchors.get(idx).copied().flatten(),
-                structural_hits: asm_input.per_chain_hits.hits_for_chain(idx),
-                catalog_entry,
-            });
-            spines.push(spine);
-            if let Some(rep_idx) = record_unpinned_for_rep {
-                reuse_cache.record_unpinned_donor(rep_idx, idx);
+                let forced_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
+                let target_cid = forced_cid.or_else(|| {
+                    primary_clusters
+                        .hits_for_chain(idx)
+                        .first()
+                        .map(|h| h.cluster_id)
+                });
+                let key = SpineClassKey {
+                    execution_mode: prep.execution_mode,
+                    cassette_strip_kind: prep.cassette_strip_kind,
+                    cargo_offset_in_eval: prep.cargo_offset_in_eval,
+                    target_cid,
+                };
+                if let Some(&(_, donor_idx)) = class_built.iter().find(|&&(k, _)| k == key)
+                    && let Some(donor) = spine_slots[donor_idx].as_ref()
+                {
+                    spine_slots[idx] = Some(Self::clone_reusable_chain_spine(donor, eval_len));
+                    continue;
+                }
+                let catalog_entry = asm_input
+                    .template_catalog
+                    .and_then(|cat| cat.entries.get(idx))
+                    .and_then(Option::as_ref);
+                let spine = self.build_fresh_chain_spine(&FreshChainSpineBuildSpec {
+                    eval_chain: &prep.eval_chain,
+                    cargo_chain: &prep.cargo_chain,
+                    header_agnostic: class.is_multi_copy(),
+                    cargo_offset_in_eval: prep.cargo_offset_in_eval,
+                    cassette_strip_kind: prep.cassette_strip_kind,
+                    execution_mode: prep.execution_mode,
+                    target_cid,
+                    top_cluster_hit: primary_clusters.hits_for_chain(idx).first(),
+                    exact_member_anchor: exact_member_anchors.get(idx).copied().flatten(),
+                    structural_hits: asm_input.per_chain_hits.hits_for_chain(idx),
+                    catalog_entry,
+                });
+                spine_slots[idx] = Some(spine);
+                class_built.push((key, idx));
             }
         }
 
-        self.finalize_spine_quaternary_and_coiled_coil_masks(asm_input, chain_modes, &mut spines);
+        let mut spines: Vec<PrecomputedChainSpine> = spine_slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                s.unwrap_or_else(|| {
+                    PrecomputedChainSpine::empty_short_circuit(
+                        asm_input.prepared[i].eval_chain.residues.len(),
+                    )
+                })
+            })
+            .collect();
+        self.finalize_spine_quaternary_and_coiled_coil_masks(asm_input, &mut spines);
         spines
-    }
-
-    fn resolve_spine_reuse_decision(
-        self,
-        reuse_cache: &mut crate::CrossHeaderReuseCache,
-        asm_input: &AssemblyInterfaceMaskInput<'_>,
-        spines: &[PrecomputedChainSpine],
-        target_cids: &[Option<ClusterId>],
-        idx: usize,
-    ) -> SpineReuseDecision {
-        let rep_idx = asm_input
-            .partition
-            .chain_to_rep_idx
-            .get(idx)
-            .copied()
-            .unwrap_or(idx);
-        if rep_idx >= idx {
-            return SpineReuseDecision::ComputeFresh {
-                record_unpinned_for_rep: None,
-            };
-        }
-        let parsed_chains = asm_input.parsed_chains;
-        let target_cid = target_cids[idx];
-        let chain = &parsed_chains[idx];
-        let rep_same_target = target_cids[rep_idx] == target_cid;
-        let both_headers_unpinned = HeaderTemplatePin::classify(&chain.header).0
-            == HeaderTemplatePin::Unpinned
-            && HeaderTemplatePin::classify(&parsed_chains[rep_idx].header).0
-                == HeaderTemplatePin::Unpinned;
-        let exact_seq_hash_resolved = rep_same_target
-            && both_headers_unpinned
-            && spines[rep_idx].pre_resolved_3d.is_some()
-            && self.structure_vault().is_some_and(|p3d| {
-                p3d.contains_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-                    &chain.residues,
-                )))
-            });
-        if (rep_same_target && chain.header == parsed_chains[rep_idx].header)
-            || exact_seq_hash_resolved
-        {
-            return SpineReuseDecision::Reuse(rep_idx);
-        }
-        match reuse_cache.check_unpinned_reuse(self, parsed_chains, rep_idx, idx) {
-            crate::CrossHeaderReuseState::ReuseUnpinned(donor)
-                if target_cids[donor] == target_cid =>
-            {
-                SpineReuseDecision::Reuse(donor)
-            }
-            crate::CrossHeaderReuseState::FreshUnpinned => SpineReuseDecision::ComputeFresh {
-                record_unpinned_for_rep: Some(rep_idx),
-            },
-            crate::CrossHeaderReuseState::ReuseUnpinned(_)
-            | crate::CrossHeaderReuseState::Pinned => SpineReuseDecision::ComputeFresh {
-                record_unpinned_for_rep: None,
-            },
-        }
     }
 
     fn mark_solved_assembly_interchain_3d_interfaces(
         self,
         asm_input: &AssemblyInterfaceMaskInput<'_>,
         spines: &mut [PrecomputedChainSpine],
-    ) -> Vec<bool> {
-        let mut mapped_chains = vec![false; spines.len()];
-        if asm_input.parsed_chains.len() < 2 || asm_input.shared_pdb_assemblies.is_empty() {
-            return mapped_chains;
+    ) {
+        if asm_input.prepared.len() < 2 || asm_input.shared_pdb_assemblies.is_empty() {
+            return;
         }
         // Prioritize solved co-complex assemblies with the highest minimum subunit coverage so
         // full-length crystal complexes (e.g., Fab complexes modeling terminal CH1–CL hinge Cys)
@@ -1951,13 +1857,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             if applied_assemblies < 2 {
-                let applied = self.apply_solved_assembly_interfaces(
-                    asm_input,
-                    asm,
-                    spines,
-                    &mut mapped_chains,
-                    false,
-                );
+                let applied = self.apply_solved_assembly_interfaces(asm_input, asm, spines, false);
                 if applied {
                     applied_assemblies += 1;
                 }
@@ -1969,32 +1869,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .min()
                     .unwrap_or(0);
                 let any_unmarked_cys =
-                    asm_input
-                        .parsed_chains
-                        .iter()
-                        .zip(spines.iter())
-                        .any(|(ch, sp)| {
-                            ch.residues.iter().enumerate().any(|(i, &r)| {
-                                r == Residue::C
-                                    && !sp
-                                        .interchain_disulfide_mask
-                                        .get(i)
-                                        .copied()
-                                        .unwrap_or(false)
-                            })
-                        });
+                    asm_input.prepared.iter().zip(spines.iter()).any(|(p, sp)| {
+                        p.eval_chain.residues.iter().enumerate().any(|(i, &r)| {
+                            r == Residue::C
+                                && !sp
+                                    .interchain_disulfide_mask
+                                    .as_bool_slice()
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(false)
+                        })
+                    });
                 if min_id >= 80 && any_unmarked_cys {
-                    let _ = self.apply_solved_assembly_interfaces(
-                        asm_input,
-                        asm,
-                        spines,
-                        &mut mapped_chains,
-                        true,
-                    );
+                    let _ = self.apply_solved_assembly_interfaces(asm_input, asm, spines, true);
                 }
             }
         }
-        mapped_chains
     }
 
     fn apply_solved_assembly_interfaces(
@@ -2002,7 +1892,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         asm_input: &AssemblyInterfaceMaskInput<'_>,
         asm: &SharedPdbAssemblyDto,
         spines: &mut [PrecomputedChainSpine],
-        mapped_chains: &mut [bool],
         disulfide_only: bool,
     ) -> bool {
         let mut loaded_p3d: BTreeMap<P3dChainId, PrecomputedCluster3d> = BTreeMap::new();
@@ -2017,7 +1906,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             else {
                 continue;
             };
-            if q_idx >= asm_input.parsed_chains.len() || q_idx >= spines.len() {
+            if q_idx >= asm_input.prepared.len() || q_idx >= spines.len() {
                 continue;
             }
             let Some(&resolved) = asm_input
@@ -2042,8 +1931,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Some(p3d_ctx) = loaded_p3d.get(&source_cid) else {
                 continue;
             };
-            let proj =
-                AtomConstructProjection::build(p3d_ctx, &asm_input.parsed_chains[q_idx].residues);
+            let proj = AtomConstructProjection::build(
+                p3d_ctx,
+                &asm_input.prepared[q_idx].eval_chain.residues,
+            );
             entries.push((q_idx, mapping.pdb_chain.as_str(), resolved, proj));
         }
 
@@ -2078,14 +1969,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 spines[ci].has_shared_3d_co_complex = true;
                 spines[cj].has_shared_3d_co_complex = true;
                 if project_ordered_assembly_pair(
-                    asm_input.parsed_chains,
+                    asm_input.prepared,
                     spines,
                     (ci, p3d_i, proj_i, atoms_i.as_ref()),
                     (cj, p3d_j, proj_j, atoms_j.as_ref()),
                     disulfide_only,
                 ) {
-                    mapped_chains[ci] = true;
-                    mapped_chains[cj] = true;
                     any_contact = true;
                 }
             }
@@ -2298,44 +2187,37 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
+/// Unconditionally unions quaternary interface masks, inter-chain disulfide masks, and
+/// `has_shared_3d_co_complex` across EVERY member of every multi-copy equivalence class in
+/// `partition` (`INV-SEAM-5`, `INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`), guaranteeing exact
+/// symmetry even when crystal ASU subunits differ by a few unmodeled loop residues.
 fn propagate_homotypic_partial_template_masks(
     partition: &SubunitEquivalencePartition,
-    mapped_chains: &[bool],
     spines: &mut [PrecomputedChainSpine],
 ) {
-    for &rep_idx in &partition.unique_rep_indices {
-        let members: Vec<usize> = partition
-            .chain_to_rep_idx
+    for class in partition.classes() {
+        let members: Vec<usize> = class
+            .member_indices
             .iter()
-            .enumerate()
-            .filter_map(|(i, &r)| (r == rep_idx && i < spines.len()).then_some(i))
+            .copied()
+            .filter(|&i| i < spines.len())
             .collect();
         if members.len() < 2 {
             continue;
         }
-        // Propagate `has_shared_3d_co_complex` unconditionally across homotypic copies BEFORE
-        // the `mapped_count`/`!any_set` early exits so pairwise-evaluated or 0-contact co-complex
-        // chains stay 100% symmetric (`INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
         if members.iter().any(|&m| spines[m].has_shared_3d_co_complex) {
             for &m in &members {
                 spines[m].has_shared_3d_co_complex = true;
             }
         }
-        let mapped_count = members.iter().filter(|&&i| mapped_chains[i]).count();
-        if mapped_count == 0 || mapped_count == members.len() {
-            continue;
-        }
-        let mask_len = spines[rep_idx].quaternary_interface_mask.len();
+        let mask_len = spines[members[0]].quaternary_interface_mask.len();
         let mut union_mask = vec![false; mask_len];
         let mut union_ss_mask = vec![false; mask_len];
         let mut any_set = false;
         for &m in &members {
-            if !mapped_chains[m] {
-                continue;
-            }
             for (dst, &src) in union_mask
                 .iter_mut()
-                .zip(&spines[m].quaternary_interface_mask)
+                .zip(spines[m].quaternary_interface_mask.as_bool_slice())
             {
                 if src {
                     *dst = true;
@@ -2344,7 +2226,7 @@ fn propagate_homotypic_partial_template_masks(
             }
             for (dst, &src) in union_ss_mask
                 .iter_mut()
-                .zip(&spines[m].interchain_disulfide_mask)
+                .zip(spines[m].interchain_disulfide_mask.as_bool_slice())
             {
                 if src {
                     *dst = true;
@@ -2355,23 +2237,22 @@ fn propagate_homotypic_partial_template_masks(
         if !any_set {
             continue;
         }
-        for &u in &members {
-            if mapped_chains[u] {
-                continue;
-            }
-            for (dst, &src) in spines[u]
+        for &m in &members {
+            for (dst, &src) in spines[m]
                 .quaternary_interface_mask
+                .as_bool_mut_slice()
                 .iter_mut()
                 .zip(&union_mask)
             {
-                *dst |= src;
+                *dst = src;
             }
-            for (dst, &src) in spines[u]
+            for (dst, &src) in spines[m]
                 .interchain_disulfide_mask
+                .as_bool_mut_slice()
                 .iter_mut()
                 .zip(&union_ss_mask)
             {
-                *dst |= src;
+                *dst = src;
             }
         }
     }
@@ -2496,7 +2377,7 @@ fn project_shared_entry_pairwise_interfaces(
 }
 
 fn mark_pairwise_interchain_3d_interfaces(
-    parsed_chains: &[ParsedFastaChain],
+    prepared: &[PreparedChain],
     spines: &mut [PrecomputedChainSpine],
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
 ) {
@@ -2525,7 +2406,7 @@ fn mark_pairwise_interchain_3d_interfaces(
             let mut iface_i = InterfaceChainProjection {
                 atoms: &p3d_i.atoms0,
                 p3d_ctx: p3d_i.as_ref(),
-                construct_residues: &parsed_chains[i].residues,
+                construct_residues: &prepared[i].eval_chain.residues,
                 projection: proj_i,
                 mask: &mut sp_i.quaternary_interface_mask,
                 disulfide_mask: &mut sp_i.interchain_disulfide_mask,
@@ -2533,7 +2414,7 @@ fn mark_pairwise_interchain_3d_interfaces(
             let mut iface_j = InterfaceChainProjection {
                 atoms: &p3d_j.atoms0,
                 p3d_ctx: p3d_j.as_ref(),
-                construct_residues: &parsed_chains[j].residues,
+                construct_residues: &prepared[j].eval_chain.residues,
                 projection: proj_j,
                 mask: &mut sp_j.quaternary_interface_mask,
                 disulfide_mask: &mut sp_j.interchain_disulfide_mask,

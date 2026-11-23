@@ -14,8 +14,8 @@
 //! 3. `>= 30 aa` of cassette-free non-tag biological cargo remaining after cleavage.
 
 use super::cassette::{
-    ProteaseCutHit, match_fusion_protease_at, scan_terminal_engineering_cassettes,
-    scan_terminal_tag_only_bounds,
+    ProteaseCutHit, TagTerminus, TerminalTagKind, match_fusion_protease_at,
+    scan_terminal_engineering_cassettes, scan_terminal_tag_only_bounds,
 };
 use super::composition::{SignalPeptideOverride, resolve_signal_peptide_residues};
 use super::developability::LargeFusionTagHit;
@@ -91,6 +91,42 @@ impl BuiltInFusionTagKind {
             (FusionTagTerminus::CTerm, Self::SpyCatcher) => "C-term SpyCatcher",
         }
     }
+    /// Converts this fusion partner into its closed [`TerminalTagKind`].
+    #[inline]
+    #[must_use]
+    pub const fn to_terminal_tag_kind(self) -> TerminalTagKind {
+        match self {
+            Self::Mbp => TerminalTagKind::Mbp,
+            Self::Sumo => TerminalTagKind::Sumo,
+            Self::Gst => TerminalTagKind::Gst,
+            Self::TrxA => TerminalTagKind::TrxA,
+            Self::NusA => TerminalTagKind::NusA,
+            Self::Gb1 => TerminalTagKind::Gb1,
+            Self::Zz => TerminalTagKind::Zz,
+            Self::DsbA => TerminalTagKind::DsbA,
+            Self::DsbC => TerminalTagKind::DsbC,
+            Self::HaloTag => TerminalTagKind::HaloTag,
+            Self::Snap => TerminalTagKind::Snap,
+            Self::SpyCatcher => TerminalTagKind::SpyCatcher,
+        }
+    }
+}
+
+impl From<BuiltInFusionTagKind> for TerminalTagKind {
+    #[inline]
+    fn from(kind: BuiltInFusionTagKind) -> Self {
+        kind.to_terminal_tag_kind()
+    }
+}
+
+impl From<FusionTagTerminus> for TagTerminus {
+    #[inline]
+    fn from(terminus: FusionTagTerminus) -> Self {
+        match terminus {
+            FusionTagTerminus::NTerm => Self::NTerm,
+            FusionTagTerminus::CTerm => Self::CTerm,
+        }
+    }
 }
 
 /// Terminal placement of a detected built-in solubility/purification fusion partner.
@@ -127,7 +163,8 @@ impl BuiltInFusionTagHit {
     pub const fn to_large_fusion_tag_hit(self) -> Option<LargeFusionTagHit> {
         match self.terminus {
             FusionTagTerminus::NTerm => Some(LargeFusionTagHit {
-                tag_label: self.tag_label,
+                kind: self.kind.to_terminal_tag_kind(),
+                tag_span: self.tag_span_1based,
                 protease_label: self.protease_label,
                 scissile_cut: self.scissile_cut_0based,
                 motif_recognition_end: self.motif_recognition_end_0based,
@@ -427,8 +464,8 @@ fn compute_fusion_anchors(
     let has_n_tag = cassette
         .detected_tags
         .iter()
-        .any(|t| t.starts_with("N-term "));
-    let n_protease_anchored = cassette.n_protease.is_some_and(|np| {
+        .any(|t| t.terminus == TagTerminus::NTerm);
+    let n_protease_anchored = cassette.n_protease.cleavable().is_some_and(|np| {
         if has_n_tag {
             np.motif_start <= tag_only.n_tag_end.saturating_add(12)
         } else {
@@ -445,8 +482,8 @@ fn compute_fusion_anchors(
     let has_c_tag = cassette
         .detected_tags
         .iter()
-        .any(|t| t.starts_with("C-term "));
-    let c_protease_anchored = cassette.c_protease.is_some_and(|cp| {
+        .any(|t| t.terminus == TagTerminus::CTerm);
+    let c_protease_anchored = cassette.c_protease.cleavable().is_some_and(|cp| {
         if has_c_tag {
             cp.motif_recognition_end.saturating_add(12) >= tag_only.c_tag_start
         } else {
@@ -1152,7 +1189,8 @@ mod tests {
         let large = hit
             .to_large_fusion_tag_hit()
             .expect("NTerm hit must convert to LargeFusionTagHit");
-        assert_eq!(large.tag_label, "N-term MBP");
+        assert_eq!(large.kind, crate::biophysics::TerminalTagKind::Mbp);
+        assert_eq!(large.tag_span, hit.tag_span_1based);
         assert_eq!(large.scissile_cut, hit.scissile_cut_0based);
         assert_eq!(
             large.motif_recognition_end,

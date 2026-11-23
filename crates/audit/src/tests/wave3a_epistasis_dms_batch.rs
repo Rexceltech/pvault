@@ -37,7 +37,7 @@ fn test_wave3a_orphan_graceful_degradation_preserves_1d_audit_and_vault_aware_hi
     let batch_skip = rep_u
         .diagnostics
         .iter()
-        .find(|d| d.code == "BATCH_RANKING_SKIPPED")
+        .find(|d| d.code.as_str() == "BATCH_RANKING_SKIPPED")
         .expect("must emit BATCH_RANKING_SKIPPED");
     assert_eq!(batch_skip.severity, ConstructDiagnosticSeverity::Skipped);
     assert_eq!(
@@ -57,7 +57,7 @@ fn test_wave3a_orphan_graceful_degradation_preserves_1d_audit_and_vault_aware_hi
     let dms_skip = rep_u
         .diagnostics
         .iter()
-        .find(|d| d.code == "DMS_SKIPPED")
+        .find(|d| d.code.as_str() == "DMS_SKIPPED")
         .expect("must emit DMS_SKIPPED");
     assert_eq!(dms_skip.severity, ConstructDiagnosticSeverity::Skipped);
     assert_eq!(dms_skip.span, Some(cspan(1, 10)));
@@ -72,7 +72,7 @@ fn test_wave3a_orphan_graceful_degradation_preserves_1d_audit_and_vault_aware_hi
     let sprot_rem = rep_s
         .diagnostics
         .iter()
-        .find(|d| d.code == "DMS_SKIPPED")
+        .find(|d| d.code.as_str() == "DMS_SKIPPED")
         .and_then(|d| d.remediation.as_deref())
         .unwrap_or("");
     assert!(
@@ -130,7 +130,7 @@ fn test_wave3a_unnamed_uniref_vault_suppresses_uniref_retry_hint() {
     let dms_skip = rep
         .diagnostics
         .iter()
-        .find(|d| d.code == "DMS_SKIPPED")
+        .find(|d| d.code.as_str() == "DMS_SKIPPED")
         .expect("DMS_SKIPPED");
     let rem = dms_skip.remediation.as_deref().unwrap_or("");
     assert!(

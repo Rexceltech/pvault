@@ -1,5 +1,6 @@
 //! Tolerant Multi-Chain FASTA & Raw-Sequence Parser (`pvault_query::service::audit::fasta_input`).
 
+use super::diagnostics::AuditDiagnosticCode;
 use super::dto::{ConstructAuditReportDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
@@ -48,7 +49,7 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Error,
                     ConstructDiagnosticCategory::InputValidation,
-                    "EMPTY_SEQUENCE",
+                    AuditDiagnosticCode::EmptySequence,
                     "No amino acid sequence provided for construct audit.".to_owned(),
                 )
                 .with_remediation(
@@ -121,7 +122,7 @@ fn append_truncation_and_duplicate_diagnostics(
             ConstructDiagnosticItemDto::for_complex(
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
-                "AUDIT_INPUT_TRUNCATED_WARN",
+                AuditDiagnosticCode::AuditInputTruncatedWarn,
                 format!(
                     "Audit input exceeded ceiling ({raw_chain_count} chain(s) submitted; capped at {MAX_AUDIT_CHAINS} chains and {MAX_AUDIT_RESIDUES} total aa)."
                 ),
@@ -145,7 +146,7 @@ fn append_truncation_and_duplicate_diagnostics(
                 ConstructDiagnosticSeverity::Info,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
-                "DUPLICATE_CHAIN_SEQUENCE",
+                AuditDiagnosticCode::DuplicateChainSequence,
                 format!(
                     "Chain #{cj_id} ('{}') is sequence-identical to Chain #{rep_id} ('{}'); auditing as homo-oligomeric subunit stoichiometry (monomer diagnostics inherited from Chain #{rep_id}).",
                     cj.header,
@@ -443,7 +444,7 @@ fn append_parsed_chain_sequence_anomalies(
                 ConstructDiagnosticSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
                 pos_span,
-                "INTERNAL_STOP_CODON",
+                AuditDiagnosticCode::InternalStopCodon,
                 format!(
                     "Detected {} internal stop codon ('*') in chain '{hdr}' at residue position(s) {positions}; stripped '*' to continue evaluating downstream sequence.",
                     stats.internal_stop_count
@@ -470,7 +471,7 @@ fn append_parsed_chain_sequence_anomalies(
                     1,
                     u16::try_from(residues_len).unwrap_or(u16::MAX),
                 ),
-                "AMBIGUOUS_RESIDUE_SEQUENCE",
+                AuditDiagnosticCode::AmbiguousResidueSequence,
                 format!(
                     "Chain '{hdr}' contains excessive ambiguous IUPAC residues ({}/{residues_len} {letters}; {} canonical amino acid(s)) and cannot be reliably audited for homology or 3D structure.",
                     stats.ambiguous_count, stats.canonical_20_count
@@ -492,7 +493,7 @@ fn append_parsed_chain_sequence_anomalies(
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 pos_span,
-                "AMBIGUOUS_RESIDUE_DETECTED",
+                AuditDiagnosticCode::AmbiguousResidueDetected,
                 format!(
                     "Detected {} ambiguous IUPAC residue(s) ({letters}) in chain '{hdr}' (first at position {}); preserved in-place for coordinate alignment, which reduces biophysical and homology accuracy.",
                     stats.ambiguous_count,
@@ -515,7 +516,7 @@ fn append_parsed_chain_sequence_anomalies(
                     1,
                     u16::try_from(residues_len).unwrap_or(u16::MAX),
                 ),
-                "NUCLEOTIDE_LIKE_SEQUENCE",
+                AuditDiagnosticCode::NucleotideLikeSequence,
                 format!(
                     "Chain '{hdr}' appears to be an untranslated DNA/RNA sequence ({nt_count}/{residues_len} A/C/G/T/U/N bases, H = {entropy_bits:.2} bits, NT-vs-AA LLR = +{llr_bits:.1} bits)."
                 ),
@@ -541,7 +542,7 @@ fn append_parsed_chain_formatting_anomalies(
                 ConstructDiagnosticSeverity::Info,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
-                "ALIGNMENT_GAPS_STRIPPED",
+                AuditDiagnosticCode::AlignmentGapsStripped,
                 format!(
                     "Stripped {} alignment gap character(s) ('-'/'.') from chain '{hdr}' prior to construct evaluation.",
                     stats.gap_chars
@@ -557,7 +558,7 @@ fn append_parsed_chain_formatting_anomalies(
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
-                "FASTA_COLON_SEPARATOR_IGNORED",
+                AuditDiagnosticCode::FastaColonSeparatorIgnored,
                 format!(
                     "Ignored {} ':' character(s) inside FASTA chain '{hdr}'; ':' only splits chains in raw non-FASTA mode, so flanking residues were concatenated into one chain.",
                     stats.fasta_colon_chars
@@ -576,7 +577,7 @@ fn append_parsed_chain_formatting_anomalies(
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
-                "NON_IUPAC_CHARACTERS_STRIPPED",
+                AuditDiagnosticCode::NonIupacCharactersStripped,
                 format!(
                     "Ignored {} non-canonical character(s) in chain '{hdr}'.",
                     stats.invalid_chars
@@ -659,7 +660,7 @@ fn parse_single_audit_chain_record(
                 ConstructDiagnosticSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
-                "EMPTY_SEQUENCE",
+                AuditDiagnosticCode::EmptySequence,
                 empty_msg,
             )
             .with_remediation("Provide at least one valid amino acid residue."),

@@ -198,7 +198,7 @@ fn run_diags_with_completeness(
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome,
         pross_outcome,
@@ -206,7 +206,8 @@ fn run_diags_with_completeness(
         surface_cys_eval: &surface_cys_eval,
         domain_completeness,
         linker_eval: &linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
         is_cropped_slice: false,
     })
@@ -278,7 +279,7 @@ fn wave4a_req1_band1_parent_anchor_destabilizing_verdict_and_zero_wt_fp() {
         !rep_wt
             .diagnostics
             .iter()
-            .any(|d| d.code == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
+            .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
         "Exact WT member must never trigger EVOLUTIONARY_FITNESS_DESTABILIZING: {:?}",
         rep_wt.diagnostics
     );
@@ -310,7 +311,7 @@ fn wave4a_req1_band1_parent_anchor_destabilizing_verdict_and_zero_wt_fp() {
     );
     assert!(
         rep_dest.diagnostics.iter().any(|d| {
-            d.code == "EVOLUTIONARY_FITNESS_DESTABILIZING"
+            d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Expected EVOLUTIONARY_FITNESS_DESTABILIZING warning: {:?}",
@@ -320,7 +321,7 @@ fn wave4a_req1_band1_parent_anchor_destabilizing_verdict_and_zero_wt_fp() {
         !rep_dest
             .diagnostics
             .iter()
-            .any(|d| d.code == "CLADE_CONSERVATION_PASS"),
+            .any(|d| d.code.as_str() == "CLADE_CONSERVATION_PASS"),
         "Destabilizing mutant must NEVER emit CLADE_CONSERVATION_PASS: {:?}",
         rep_dest.diagnostics
     );
@@ -406,7 +407,7 @@ fn wave4a_req1_radical_buried_core_3d_escalation_and_unmutated_parent_guard() {
         !rep_benign
             .diagnostics
             .iter()
-            .any(|d| d.code == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
+            .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
         "Unmutated buried site (construct==parent!=centroid) must not false-positive: {:?}",
         rep_benign.diagnostics
     );
@@ -421,7 +422,7 @@ fn wave4a_req1_radical_buried_core_3d_escalation_and_unmutated_parent_guard() {
         .expect("radical core audit");
     assert!(
         rep_rad.diagnostics.iter().any(|d| {
-            d.code == "EVOLUTIONARY_FITNESS_DESTABILIZING"
+            d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Radical buried-core substitution (I->D) must escalate at Neff >= 5: {:?}",
@@ -464,12 +465,12 @@ fn wave4a_req1_natural_ortholog_drift_omits_negative_delta_e_in_pass() {
     assert!(
         !drift_diags
             .iter()
-            .any(|d| d.code == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
+            .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
         "Natural ortholog drift (`DeleteriousInfo`) must not warn: {drift_diags:?}"
     );
     let pass_diag = drift_diags
         .iter()
-        .find(|d| d.code == "CLADE_CONSERVATION_PASS")
+        .find(|d| d.code.as_str() == "CLADE_CONSERVATION_PASS")
         .expect("clean natural ortholog emits CLADE_CONSERVATION_PASS");
     assert!(
         !pass_diag.message.contains("ΔE = -"),
@@ -571,7 +572,7 @@ fn wave4a_req1_src_human_splice_indel_and_inv_w4a_1_conservation() {
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.code == "EVOLUTIONARY_FITNESS_DESTABILIZING")
+            .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING")
     );
 }
 
@@ -625,13 +626,15 @@ fn wave4a_req2_domak_3d_bisected_globular_domain_and_controls() {
     );
     assert!(
         diags.iter().any(|d| {
-            d.code == "TRUNCATED_GLOBULAR_DOMAIN"
+            d.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Expected TRUNCATED_GLOBULAR_DOMAIN warning: {diags:?}"
     );
     assert!(
-        !diags.iter().any(|d| d.code == "CLADE_CONSERVATION_PASS"),
+        !diags
+            .iter()
+            .any(|d| d.code.as_str() == "CLADE_CONSERVATION_PASS"),
         "TruncatedFold must suppress CLADE_CONSERVATION_PASS: {diags:?}"
     );
 
@@ -769,8 +772,8 @@ fn wave4a_req3_uniform_deep_clade_gate_serp_mi_apc_and_twilight_zone() {
                 projection: surf.projection.as_ref(),
                 quaternary_interface_mask: None,
                 cofactor_pocket_mask: None,
-                construct_topology_exclude_mask: Some(&surf.construct_topo_mask),
-                atom_topology_exclude_mask: Some(&surf.atom_topo_mask),
+                construct_topology_exclude_mask: Some(surf.construct_topo_mask.as_ref()),
+                atom_topology_exclude_mask: Some(surf.atom_topo_mask.as_ref()),
                 metal_coordinated_construct_positions: None,
                 intent: ConstructCompartmentIntent::Cytosolic,
                 fold_authority: None,
@@ -815,7 +818,7 @@ fn wave4a_req3_uniform_deep_clade_gate_serp_mi_apc_and_twilight_zone() {
     );
     let serp_sprot_msg = &diags_sprot
         .iter()
-        .find(|d| d.code == "SERP_RESCUE_SKIPPED")
+        .find(|d| d.code.as_str() == "SERP_RESCUE_SKIPPED")
         .expect("SERP_RESCUE_SKIPPED on sprot2503")
         .message;
     assert!(serp_sprot_msg.contains("uniref30_2601"));
@@ -830,7 +833,7 @@ fn wave4a_req3_uniform_deep_clade_gate_serp_mi_apc_and_twilight_zone() {
     );
     let serp_u30_msg = &diags_u30
         .iter()
-        .find(|d| d.code == "SERP_RESCUE_SKIPPED")
+        .find(|d| d.code.as_str() == "SERP_RESCUE_SKIPPED")
         .expect("SERP_RESCUE_SKIPPED on uniref30_2601")
         .message;
     assert!(
@@ -876,11 +879,11 @@ fn wave4a_req3_twilight_zone_and_shallow_mi_apc_gate() {
     assert!(
         !twilight_diags
             .iter()
-            .any(|d| d.code == "CLADE_CONSERVATION_PASS")
+            .any(|d| d.code.as_str() == "CLADE_CONSERVATION_PASS")
     );
     let clade_skip = twilight_diags
         .iter()
-        .find(|d| d.code == "CLADE_CONSERVATION_SKIPPED")
+        .find(|d| d.code.as_str() == "CLADE_CONSERVATION_SKIPPED")
         .expect("CLADE_CONSERVATION_SKIPPED");
     assert!(
         !clade_skip.message.contains("<= 1.5"),
@@ -891,7 +894,7 @@ fn wave4a_req3_twilight_zone_and_shallow_mi_apc_gate() {
     assert!(
         twilight_diags
             .iter()
-            .any(|d| d.code == "EPISTASIS_FITNESS_SKIPPED")
+            .any(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
     );
 
     // CroppedCore parity: an Evaluated twilight-zone clade that drops its only violation on crop

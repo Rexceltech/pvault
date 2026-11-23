@@ -575,11 +575,13 @@ enum LargeFusionTagKind {
 }
 
 impl LargeFusionTagKind {
-    const fn label(self) -> &'static str {
+    const fn to_terminal_tag_kind(self) -> pvault_core::biophysics::TerminalTagKind {
         match self {
-            Self::SumoRad60 | Self::SumoUbiquitinFold => "N-term SUMO",
-            Self::Mbp => "N-term MBP",
-            Self::Gst => "N-term GST",
+            Self::SumoRad60 | Self::SumoUbiquitinFold => {
+                pvault_core::biophysics::TerminalTagKind::Sumo
+            }
+            Self::Mbp => pvault_core::biophysics::TerminalTagKind::Mbp,
+            Self::Gst => pvault_core::biophysics::TerminalTagKind::Gst,
         }
     }
 }
@@ -756,9 +758,14 @@ pub(crate) fn detect_deterministic_large_n_fusion_tag(
                 pdom_spans,
                 domain_cover,
             )
+            && let Some(tag_span) = ConstructSpan1::from_raw_1based(
+                dom.span[0],
+                u16::try_from(tag_dom_end).unwrap_or(u16::MAX),
+            )
         {
             return Some(pvault_core::biophysics::LargeFusionTagHit {
-                tag_label: kind.label(),
+                kind: kind.to_terminal_tag_kind(),
+                tag_span,
                 protease_label,
                 scissile_cut,
                 motif_recognition_end,
@@ -1247,6 +1254,7 @@ pub(crate) struct DomainEvalChainContext<'a> {
     pub(crate) exact_member_sid: Option<SeqId>,
     pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) cluster_hits: &'a [TransitiveClusterHit],
+    pub(crate) header_agnostic: bool,
 }
 
 impl<'a> DomainEvalChainContext<'a> {
@@ -1263,6 +1271,7 @@ impl<'a> DomainEvalChainContext<'a> {
             exact_member_sid: input.exact_member_anchor.map(|a| a.seq_id),
             intent: input.query.intent,
             cluster_hits: input.cluster_hits,
+            header_agnostic: input.is_multi_copy_expressed_class,
         }
     }
 }
@@ -1403,7 +1412,7 @@ impl<'a> ProjectedDsspBackbone<'a> {
         let mut ca = vec![None; n];
         let mut atom_idx = vec![None; n];
         for q0 in 0..n {
-            if let Some(a_idx) = proj.construct_to_atom.get(q0).copied().flatten()
+            if let Some(a_idx) = proj.construct_to_atom_usize(q0)
                 && let Some(atom) = p3d.atoms0.get(a_idx)
                 && atom.ca.iter().all(|v| v.is_finite())
             {
@@ -1657,10 +1666,7 @@ pub(crate) fn evaluate_3d_anchored_inter_domain_linkers(
         p3d_and_proj.map(|(p3d, proj)| {
             (0..residues.len())
                 .map(|q_idx| {
-                    proj.construct_to_atom
-                        .get(q_idx)
-                        .copied()
-                        .flatten()
+                    proj.construct_to_atom_usize(q_idx)
                         .and_then(|a_idx| p3d.atoms0.get(a_idx))
                         .map(|a| a.ca)
                 })
@@ -1786,6 +1792,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         seeded_unique_member_sid: Option<SeqId>,
         exact_member_sid: Option<SeqId>,
         matched_sid: Option<SeqId>,
+        header_agnostic: bool,
     ) -> Option<SeqId> {
         let umask = self.universe_mask();
         let in_mask = |sid: SeqId| umask.is_none_or(|u| u.contains(sid.get()));
@@ -1794,6 +1801,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         if let Some(sid) = exact_member_sid.filter(|&sid| in_mask(sid)) {
             return Some(sid);
+        }
+        if header_agnostic {
+            return None;
         }
         let verify = |sid: SeqId| {
             in_mask(sid)
@@ -1989,6 +1999,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             ctx.seeded_unique_member_sid,
             ctx.exact_member_sid,
             matched_sid,
+            ctx.header_agnostic,
         );
         let candidate_stems =
             self.collect_domain_lookup_stems(chain, ctx, preferred_exact_sid, spine);
@@ -2235,8 +2246,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         });
         let p3d_prim_acc = non_exp_3d.and_then(|p| p.resolved_3d.primary_accession.as_deref());
         let p3d_sec_acc = non_exp_3d.and_then(|p| p.resolved_3d.secondary_accession.as_deref());
-        let raw_hdr_ac = extract_canonical_query_accession(&chain.header);
-        let raw_hdr_tok = chain.header.split_whitespace().next();
+        let raw_hdr_ac = (!ctx.header_agnostic)
+            .then(|| extract_canonical_query_accession(&chain.header))
+            .flatten();
+        let raw_hdr_tok = (!ctx.header_agnostic)
+            .then(|| chain.header.split_whitespace().next())
+            .flatten();
 
         for raw in [
             preferred_hdr_acc.as_deref(),
@@ -2643,23 +2658,39 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         member_spans
     }
+}
 
+#[derive(Copy, Clone)]
+pub(crate) struct VaultAnnotationLookupSpec<'a> {
+    pub(crate) chain: &'a ParsedFastaChain,
+    pub(crate) top_hit: Option<&'a TransitiveClusterHit>,
+    pub(crate) forced_cid: Option<ClusterId>,
+    pub(crate) seeded_unique_member_sid: Option<SeqId>,
+    pub(crate) exact_member_sid: Option<SeqId>,
+    pub(crate) header_agnostic: bool,
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn resolve_chain_vault_annotations(
         self,
-        chain: &ParsedFastaChain,
-        top_hit: Option<&TransitiveClusterHit>,
-        forced_cid: Option<ClusterId>,
-        seeded_unique_member_sid: Option<SeqId>,
-        exact_member_sid: Option<SeqId>,
+        spec: &VaultAnnotationLookupSpec<'_>,
         cofactor_hints: &mut Vec<String>,
     ) -> ChainVaultAnnotations {
+        let chain = spec.chain;
+        let top_hit = spec.top_hit;
+        let forced_cid = spec.forced_cid;
+        let seeded_unique_member_sid = spec.seeded_unique_member_sid;
+        let exact_member_sid = spec.exact_member_sid;
+        let header_agnostic = spec.header_agnostic;
         let meta = self.reader().metadata();
         let mut matched_accession = None;
         let mut matched_seq_id = None;
         let mut cluster_id = None;
         let mut family_name = None;
         let mut compartment_hints = Vec::new();
-        extract_chain_header_annotations(chain, &mut compartment_hints, cofactor_hints);
+        if !header_agnostic {
+            extract_chain_header_annotations(chain, &mut compartment_hints, cofactor_hints);
+        }
 
         if let Some(hit) = top_hit {
             let index_view = self.reader().index_view();
@@ -2670,7 +2701,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
                 })
                 .or_else(|| {
-                    lookup_header_accession_seq_id(meta, &chain.header)
+                    (!header_agnostic)
+                        .then(|| lookup_header_accession_seq_id(meta, &chain.header))
+                        .flatten()
                         .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
                 })
                 .unwrap_or(hit.centroid_seq_id);

@@ -11,7 +11,10 @@ use pvault_core::biophysics::{
     compute_soluble_core_crop_with_anchors_and_sp,
     evaluate_cleavage_and_mature_profile_with_options,
 };
-use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, PolypeptideSlice, Residue};
+use pvault_core::types::{
+    CentroidCol0, ClusterId, CofactorCode, Construct, FrameMask, FrameMaskRef, ModelAtom,
+    PolypeptideSlice, Residue,
+};
 use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::{ConstructRescueReportDto, evaluate_n_degron_audit};
@@ -90,10 +93,10 @@ pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) precomputed_3d: Option<&'a PrecomputedCluster3d>,
     pub(crate) cached_active_hse: Option<&'a [pvault_3d::ResidueSpatialHotspot]>,
     pub(crate) projection: Option<&'a AtomConstructProjection>,
-    pub(crate) quaternary_interface_mask: Option<&'a [bool]>,
-    pub(crate) cofactor_pocket_mask: Option<&'a [bool]>,
-    pub(crate) construct_topology_exclude_mask: Option<&'a [bool]>,
-    pub(crate) atom_topology_exclude_mask: Option<&'a [bool]>,
+    pub(crate) quaternary_interface_mask: Option<FrameMaskRef<'a, Construct>>,
+    pub(crate) cofactor_pocket_mask: Option<FrameMaskRef<'a, Construct>>,
+    pub(crate) construct_topology_exclude_mask: Option<FrameMaskRef<'a, Construct>>,
+    pub(crate) atom_topology_exclude_mask: Option<FrameMaskRef<'a, ModelAtom>>,
     pub(crate) metal_coordinated_construct_positions:
         Option<&'a [pvault_core::types::ConstructPos1]>,
     pub(crate) intent: ConstructCompartmentIntent,
@@ -118,8 +121,8 @@ pub(crate) struct Chain3dSurfaceEvalInput<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) spine_core: &'a PrecomputedChainSpineCore,
     pub(crate) active_crop: &'a SolubleCoreCropDto,
-    pub(crate) quaternary_interface_mask: &'a [bool],
-    pub(crate) interchain_disulfide_mask: &'a [bool],
+    pub(crate) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
+    pub(crate) interchain_disulfide_mask: FrameMaskRef<'a, Construct>,
     pub(crate) msa_conservation: Option<MsaAtomConservationCtx<'a>>,
     pub(crate) cleavage_opts: CleavageEvalOptions,
 }
@@ -149,7 +152,7 @@ pub(crate) fn project_msa_cys_his_freq_to_atoms(
         if !matches!(seq_for_audit[a_idx], Residue::C | Residue::H) {
             continue;
         }
-        let Some(q_idx) = proj.atom_to_construct.get(a_idx).copied().flatten() else {
+        let Some(q_idx) = proj.atom_to_construct_usize(a_idx) else {
             continue;
         };
         let Some(c0) = msa.aligned_query_cols.get(q_idx).copied().flatten() else {
@@ -179,8 +182,8 @@ pub(crate) struct Chain3dSurfaceAndContacts {
     pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub(crate) raw_tail_buried_free_cysteines_count: u16,
     pub(crate) cached_active_hse: Option<Vec<pvault_3d::ResidueSpatialHotspot>>,
-    pub(crate) construct_topo_mask: Vec<bool>,
-    pub(crate) atom_topo_mask: Vec<bool>,
+    pub(crate) construct_topo_mask: FrameMask<Construct>,
+    pub(crate) atom_topo_mask: FrameMask<ModelAtom>,
     pub(crate) projection: Option<AtomConstructProjection>,
 }
 
@@ -273,7 +276,7 @@ fn apply_propagated_metal_cys_to_masks(
     let mut prop_q_positions_1b: Vec<u16> =
         Vec::with_capacity(propagated_metal_cys_construct_indices.len());
     for &q_idx in propagated_metal_cys_construct_indices {
-        if let Some(a_idx) = proj.construct_to_atom.get(q_idx).copied().flatten() {
+        if let Some(a_idx) = proj.construct_to_atom_usize(q_idx) {
             if let Some(slot) = motif_metal_ligand_mask.get_mut(a_idx) {
                 *slot = true;
             }
@@ -655,9 +658,11 @@ fn build_overlaid_atom_residues(
     let active_full = p3d_ctx.active_3d_residues();
     let mut overlaid = active_full[..p3d_ctx.atoms0.len().min(active_full.len())].to_vec();
     for (a_idx, &opt_q) in proj.atom_to_construct.iter().enumerate() {
-        if let Some(q_idx) = opt_q
-            && let (Some(dst), Some(&src)) =
-                (overlaid.get_mut(a_idx), construct_residues.get(q_idx))
+        if let Some(q0) = opt_q
+            && let (Some(dst), Some(&src)) = (
+                overlaid.get_mut(a_idx),
+                construct_residues.get(q0.as_usize()),
+            )
         {
             *dst = src;
         }
@@ -703,11 +708,7 @@ pub(super) fn is_single_internal_tm_buried_in_globular_3d(
     let span_len = usize::from(tm_e.saturating_sub(tm_s)) + 1;
     let mut mapped_atoms = Vec::with_capacity(span_len);
     for pos_1b in tm_s..=tm_e {
-        if let Some(a_idx) = proj
-            .construct_to_atom
-            .get(usize::from(pos_1b.saturating_sub(1)))
-            .copied()
-            .flatten()
+        if let Some(a_idx) = proj.construct_to_atom_usize(usize::from(pos_1b.saturating_sub(1)))
             && a_idx < atoms.len()
         {
             mapped_atoms.push(a_idx);
@@ -779,7 +780,7 @@ fn unmapped_atom_exclude_mask(
 ) -> Option<Vec<bool>> {
     (!proj.is_identity || construct_len < atom_len).then(|| {
         (0..atom_len)
-            .map(|a| proj.atom_to_construct.get(a).copied().flatten().is_none())
+            .map(|a| proj.atom_to_construct_usize(a).is_none())
             .collect()
     })
 }
@@ -801,8 +802,8 @@ fn corroborate_3d_hx3h_metal_spans(
             continue;
         }
         let (Some(a_h0), Some(a_h4)) = (
-            proj.construct_to_atom.get(q_h0).copied().flatten(),
-            proj.construct_to_atom.get(q_h0 + 4).copied().flatten(),
+            proj.construct_to_atom_usize(q_h0),
+            proj.construct_to_atom_usize(q_h0 + 4),
         ) else {
             continue;
         };
@@ -829,10 +830,7 @@ fn corroborate_3d_hx3h_metal_spans(
         }
         let (Ok(s_1b), Some(t_1b)) = (
             u16::try_from(q_h0 + 1),
-            proj.atom_to_construct
-                .get(a_third)
-                .copied()
-                .flatten()
+            proj.atom_to_construct_usize(a_third)
                 .and_then(|q| u16::try_from(q + 1).ok()),
         ) else {
             continue;
@@ -883,11 +881,7 @@ fn map_construct_positions_to_atoms(
     positions
         .iter()
         .filter_map(|&pos| {
-            let a = proj
-                .construct_to_atom
-                .get(usize::from(pos.saturating_sub(1)))
-                .copied()
-                .flatten()?;
+            let a = proj.construct_to_atom_usize(usize::from(pos.saturating_sub(1)))?;
             (a < atoms_len).then_some((pos, a))
         })
         .collect()
@@ -1297,7 +1291,7 @@ fn corroborate_3d_holo_cofactor_metal_masks(
         if let Some(bslot) = out.motif_binuclear_ligand_mask.get_mut(a_idx) {
             *bslot = true;
         }
-        if let Some(q_idx) = proj.atom_to_construct.get(a_idx).copied().flatten()
+        if let Some(q_idx) = proj.atom_to_construct_usize(a_idx)
             && let Ok(pos_1b) = u16::try_from(q_idx.saturating_add(1))
         {
             mapped_construct_pos_1based.push(pos_1b);
@@ -1339,11 +1333,7 @@ fn append_3d_holo_metal_and_disulfide_anchors(
             },
         );
     let map_atom_1based = |a_pos: u16| -> Option<u16> {
-        let q_idx = proj
-            .atom_to_construct
-            .get(usize::from(a_pos.saturating_sub(1)))
-            .copied()
-            .flatten()?;
+        let q_idx = proj.atom_to_construct_usize(usize::from(a_pos.saturating_sub(1)))?;
         u16::try_from(q_idx.saturating_add(1)).ok()
     };
     for [a_s, a_e] in holo_metal_spans {
@@ -1500,10 +1490,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                             precomputed_3d: effective_3d,
                             cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
                             projection: surf_ctx.projection.as_ref(),
-                            quaternary_interface_mask: Some(&cc_mask),
+                            quaternary_interface_mask: Some(FrameMaskRef::new(&cc_mask)),
                             cofactor_pocket_mask: None,
-                            construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
-                            atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
+                            construct_topology_exclude_mask: Some(
+                                surf_ctx.construct_topo_mask.as_ref(),
+                            ),
+                            atom_topology_exclude_mask: Some(surf_ctx.atom_topo_mask.as_ref()),
                             metal_coordinated_construct_positions: surf_ctx
                                 .surface_audit
                                 .as_ref()
@@ -1617,13 +1609,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     Some(p3d_ctx),
                     construct_slice,
                     ctx_3d.intent,
-                    ctx_3d.quaternary_interface_mask.unwrap_or(&[]),
+                    ctx_3d
+                        .quaternary_interface_mask
+                        .map_or(&[], FrameMaskRef::as_bool_slice),
                 );
                 (
                     fallback_surf.cached_active_hse.as_deref().unwrap_or(&[]),
                     fallback_surf.projection.as_ref(),
-                    Some(fallback_surf.construct_topo_mask.as_slice()),
-                    Some(fallback_surf.atom_topo_mask.as_slice()),
+                    Some(fallback_surf.construct_topo_mask.as_ref()),
+                    Some(fallback_surf.atom_topo_mask.as_ref()),
                     fallback_surf
                         .surface_audit
                         .as_ref()
@@ -1736,8 +1730,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             intent,
             spine_core,
             active_crop,
-            quaternary_interface_mask,
-            interchain_disulfide_mask: &[],
+            quaternary_interface_mask: FrameMaskRef::new(quaternary_interface_mask),
+            interchain_disulfide_mask: FrameMaskRef::new(&[]),
             msa_conservation: None,
             cleavage_opts: CleavageEvalOptions {
                 sp_override: spine_core.sp_override,
@@ -1766,15 +1760,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if !proj.has_sufficient_surface_3d_coverage(p3d_ctx, construct_residues) {
             return Chain3dSurfaceAndContacts::default();
         }
-        let (construct_topo_mask, construct_dipole_mask) = active_crop
+        let (construct_topo_vec, construct_dipole_vec) = active_crop
             .build_compartment_surface_and_dipole_masks(construct_residues.len(), intent);
+        let construct_topo_mask = FrameMask::<Construct>::from_vec(construct_topo_vec);
+        let construct_dipole_mask = FrameMask::<Construct>::from_vec(construct_dipole_vec);
         let atom_interface_mask =
             proj.project_construct_mask_to_atoms(quaternary_interface_mask, false);
         let atom_interchain_ss_mask = (!eval_in.interchain_disulfide_mask.is_empty()).then(|| {
             proj.project_construct_mask_to_atoms(eval_in.interchain_disulfide_mask, false)
         });
-        let atom_topo_mask = proj.project_construct_mask_to_atoms(&construct_topo_mask, true);
-        let atom_dipole_mask = proj.project_construct_mask_to_atoms(&construct_dipole_mask, true);
+        let atom_topo_mask =
+            proj.project_construct_mask_to_atoms(construct_topo_mask.as_ref(), true);
+        let atom_dipole_mask =
+            proj.project_construct_mask_to_atoms(construct_dipole_mask.as_ref(), true);
 
         let seq_for_audit: &[Residue] = spine_core
             .owned_atom_seq
@@ -1814,9 +1812,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             residues: Some(seq_for_audit),
             col_entropies: None,
             quality_track: p3d_ctx.quality_track(),
-            quaternary_interface_mask: Some(&atom_interface_mask),
-            topology_exclude_mask: Some(&atom_topo_mask),
-            dipole_exclude_mask: Some(&atom_dipole_mask),
+            quaternary_interface_mask: Some(atom_interface_mask.as_bool_slice()),
+            topology_exclude_mask: Some(atom_topo_mask.as_bool_slice()),
+            dipole_exclude_mask: Some(atom_dipole_mask.as_bool_slice()),
             motif_metal_ligand_mask: motif_metal_mask,
             motif_binuclear_ligand_mask: motif_binuclear_mask,
             polymer_gap_runs: gap_runs,
@@ -1824,7 +1822,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             chi_frame: Some(&p3d_ctx.resolved_3d.ensemble.state0),
             native_residues: native_res,
             msa_metal_ligand_conservation,
-            interchain_disulfide_mask: atom_interchain_ss_mask.as_deref(),
+            interchain_disulfide_mask: atom_interchain_ss_mask
+                .as_ref()
+                .map(FrameMask::as_bool_slice),
             apo_metal_trilateration_mode: apo_mode,
         });
         finalize_cys_tail_and_surface_assembly(
@@ -1845,8 +1845,8 @@ fn finalize_cys_tail_and_surface_assembly(
     proj: AtomConstructProjection,
     per_res: Vec<pvault_3d::ResidueSpatialHotspot>,
     summary: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
-    construct_topo_mask: Vec<bool>,
-    atom_topo_mask: Vec<bool>,
+    construct_topo_mask: FrameMask<Construct>,
+    atom_topo_mask: FrameMask<ModelAtom>,
 ) -> Chain3dSurfaceAndContacts {
     let raw_non_titratable_cys_masked = count_non_titratable_cys_in_mature_slice(
         eval_in.construct_slice,
@@ -1870,7 +1870,7 @@ fn finalize_cys_tail_and_surface_assembly(
             eval_in.intent,
             eval_in.cleavage_opts,
             eval_in.active_crop,
-            eval_in.quaternary_interface_mask,
+            eval_in.quaternary_interface_mask.as_bool_slice(),
             &proj,
             &per_res,
         );
@@ -1927,8 +1927,8 @@ struct SurfaceAssemblyInputs<'a> {
     cropped_non_titratable_cys_masked: u16,
     raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     raw_tail_buried_free_cysteines_count: u16,
-    construct_topo_mask: Vec<bool>,
-    atom_topo_mask: Vec<bool>,
+    construct_topo_mask: FrameMask<Construct>,
+    atom_topo_mask: FrameMask<ModelAtom>,
 }
 
 fn assemble_chain_3d_surface_and_contacts(
@@ -1951,10 +1951,7 @@ fn assemble_chain_3d_surface_and_contacts(
     let mut surf = proj.project_surface_summary(s, construct_residues);
     surf.template_accession
         .clone_from(&p3d_ctx.resolved_3d.primary_accession);
-    surf.template_source = p3d_ctx
-        .resolved_3d
-        .structure_source
-        .map(|src| src.as_str().to_owned());
+    surf.template_source = p3d_ctx.resolved_3d.structure_source;
     Chain3dSurfaceAndContacts {
         contact_positions: p3d_ctx.resolved_3d.cofactor_contact_positions.clone(),
         surface_audit: Some(surf),
@@ -2007,8 +2004,8 @@ fn count_non_titratable_cys_in_mature_slice(
             continue;
         }
         let full_q = slice_offset0 + rel_q;
-        if let Some(Some(a_idx)) = proj.construct_to_atom.get(full_q)
-            && let Some(spot) = per_res.get(*a_idx)
+        if let Some(a_idx) = proj.construct_to_atom_usize(full_q)
+            && let Some(spot) = per_res.get(a_idx)
             && matches!(
                 spot.cys_redox_state,
                 Some(
@@ -2104,10 +2101,10 @@ fn collect_raw_tail_free_cysteines(
         {
             continue;
         }
-        let Some(Some(a_idx)) = proj.construct_to_atom.get(q_idx) else {
+        let Some(a_idx) = proj.construct_to_atom_usize(q_idx) else {
             continue;
         };
-        let Some(spot) = per_res.get(*a_idx) else {
+        let Some(spot) = per_res.get(a_idx) else {
             continue;
         };
         if matches!(
@@ -2693,11 +2690,7 @@ mod tests {
     #[test]
     fn test_msa_cys_his_conservation_monotonicity_and_multidomain_coverage() {
         let seq = [Residue::C, Residue::C, Residue::H, Residue::A];
-        let proj = AtomConstructProjection {
-            atom_to_construct: vec![Some(0), Some(1), Some(2), Some(3)],
-            construct_to_atom: vec![Some(0), Some(1), Some(2), Some(3)],
-            is_identity: true,
-        };
+        let proj = AtomConstructProjection::<pvault_core::types::Construct>::identity(4);
         let aligned: Vec<Option<CentroidCol0>> = (0..4).map(CentroidCol0::new).collect();
 
         // 1. Adding conserved Cys homologs across non_gap_count (4 -> 5) and occupancy (0.45 -> 0.55)

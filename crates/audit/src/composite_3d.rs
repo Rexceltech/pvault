@@ -27,7 +27,8 @@ use pvault_core::biophysics::{
     evaluate_cleavage_and_mature_profile_with_options, evaluate_n_degron_audit,
 };
 use pvault_core::types::{
-    CofactorCode, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue, StructureSource,
+    CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask, FrameMaskRef, ModelAtom,
+    PolypeptideSlice, Residue, StructureSource,
 };
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::service::ConstructRescueReportDto;
@@ -46,7 +47,7 @@ pub(crate) struct CompositeDomain3dOutcome {
     pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub(crate) raw_tail_buried_free_cysteines_count: u16,
     pub(crate) verified_3d_cofactors: Vec<CofactorCode>,
-    pub(crate) cofactor_pocket_mask: Vec<bool>,
+    pub(crate) cofactor_pocket_mask: FrameMask<Construct>,
     pub(crate) pross_outcome:
         RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     pub(crate) serp_outcome: RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
@@ -117,7 +118,7 @@ fn validate_window_fallback_afdb_disorder<'a>(
     {
         return None;
     }
-    let proj = AtomConstructProjection::build(afdb, win_slice);
+    let proj = AtomConstructProjection::<pvault_core::types::Construct>::build(afdb, win_slice);
     let cov = proj.projected_identity_and_coverage(afdb.active_3d_residues(), win_slice, 0);
     cov.meets_afdb_disorder_gate(win_slice.len())
         .then_some(Domain3dRef::Borrowed(afdb))
@@ -126,7 +127,7 @@ fn validate_window_fallback_afdb_disorder<'a>(
 struct EvaluatedDomainWindow<'a> {
     admitted: AdmittedDomainTemplate<'a>,
     per_res: Vec<pvault_3d::ResidueSpatialHotspot>,
-    atom_topo_mask: Vec<bool>,
+    atom_topo_mask: FrameMask<ModelAtom>,
     fold_authority: GlobularFoldAuthority,
 }
 
@@ -205,7 +206,7 @@ fn primary_template_covers_all_windows(
         }
         eligible_windows += 1;
         let mapped = (win_s0..win_e0)
-            .filter(|&q| proj.construct_to_atom.get(q).copied().flatten().is_some())
+            .filter(|&q| proj.construct_to_atom_usize(q).is_some())
             .count();
         if mapped < MIN_COMPOSITE_DOMAIN_LEN || mapped * 2 < win_len {
             return false;
@@ -235,7 +236,7 @@ fn evaluate_window_template_admission(
     let mut first_mapped_q: Option<usize> = None;
     let mut last_mapped_q: Option<usize> = None;
     for (q_idx, &q_res) in win_slice.iter().enumerate() {
-        if let Some(a_idx) = proj.construct_to_atom.get(q_idx).copied().flatten()
+        if let Some(a_idx) = proj.construct_to_atom_usize(q_idx)
             && let Some(&t_res) = template_res.get(a_idx)
         {
             mapped += 1;
@@ -271,11 +272,7 @@ fn evaluate_window_template_admission(
         .primary_accession
         .clone()
         .unwrap_or_else(|| "unknown".to_owned());
-    let template_source = p3d
-        .resolved_3d
-        .structure_source
-        .map_or("unknown", pvault_core::types::StructureSource::as_str)
-        .to_owned();
+    let template_source = p3d.resolved_3d.structure_source;
     let provenance = ProjectedDomainTemplateDto {
         query_span,
         template_accession,
@@ -310,8 +307,8 @@ fn count_window_non_titratable_cys_in_bounds(
             continue;
         }
         let local_q = full_q - win_s0;
-        if let Some(Some(a_idx)) = proj.construct_to_atom.get(local_q)
-            && let Some(spot) = per_res.get(*a_idx)
+        if let Some(a_idx) = proj.construct_to_atom_usize(local_q)
+            && let Some(spot) = per_res.get(a_idx)
             && matches!(
                 spot.cys_redox_state,
                 Some(
@@ -358,10 +355,10 @@ fn collect_window_raw_tail_free_cysteines(
             continue;
         }
         let local_q = full_q - ctx.win_s0;
-        let Some(Some(a_idx)) = ctx.proj.construct_to_atom.get(local_q) else {
+        let Some(a_idx) = ctx.proj.construct_to_atom_usize(local_q) else {
             continue;
         };
-        let Some(spot) = ctx.per_res.get(*a_idx) else {
+        let Some(spot) = ctx.per_res.get(a_idx) else {
             continue;
         };
         if matches!(
@@ -493,8 +490,7 @@ impl CompositeSurfaceAccumulator {
         let template_accession = primary_domain.and_then(|d| {
             (d.template_accession != "unknown").then(|| d.template_accession.clone())
         });
-        let template_source = primary_domain
-            .and_then(|d| (d.template_source != "unknown").then(|| d.template_source.clone()));
+        let template_source = primary_domain.and_then(|d| d.template_source);
         ChainSurfaceAuditDto {
             max_sap_8a: self.max_sap_8a,
             folded_surface_residues_count: self.folded_surface_residues_count,
@@ -518,9 +514,9 @@ impl CompositeSurfaceAccumulator {
 struct CompositeRescueMergeInput<'a> {
     construct_residues: &'a [Residue],
     evaluated_domains: &'a [EvaluatedDomainWindow<'a>],
-    quaternary_interface_mask: &'a [bool],
-    merged_cofactor_pocket_mask: &'a [bool],
-    full_topo_mask: &'a [bool],
+    quaternary_interface_mask: FrameMaskRef<'a, Construct>,
+    merged_cofactor_pocket_mask: FrameMaskRef<'a, Construct>,
+    full_topo_mask: FrameMaskRef<'a, Construct>,
     merged_metal_positions: &'a [ConstructPos1],
     raw_non_titratable_cys_masked: u16,
     intent: ConstructCompartmentIntent,
@@ -752,7 +748,7 @@ fn accumulate_single_domain_rescue_tracks(
         quaternary_interface_mask: Some(inp.quaternary_interface_mask),
         cofactor_pocket_mask: Some(inp.merged_cofactor_pocket_mask),
         construct_topology_exclude_mask: Some(inp.full_topo_mask),
-        atom_topology_exclude_mask: Some(&dom.atom_topo_mask),
+        atom_topology_exclude_mask: Some(dom.atom_topo_mask.as_ref()),
         metal_coordinated_construct_positions: Some(inp.merged_metal_positions),
     });
 
@@ -927,7 +923,7 @@ fn accumulate_window_cys_and_tail(
                 win_e0,
                 bounds: shared.bounds,
                 sp_tm_mask: shared.full_sp_tm_mask,
-                quaternary_interface_mask: &shared.spine.quaternary_interface_mask,
+                quaternary_interface_mask: shared.spine.quaternary_interface_mask.as_bool_slice(),
                 proj: &dom.proj,
                 per_res,
             },
@@ -1027,7 +1023,48 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         holo.propagated_metal_cys_construct_indices
     }
+}
 
+struct ProjectedWindowAtomMasks {
+    iface: FrameMask<pvault_core::types::ModelAtom>,
+    ic_ss: FrameMask<pvault_core::types::ModelAtom>,
+    topo: FrameMask<pvault_core::types::ModelAtom>,
+    dipole: FrameMask<pvault_core::types::ModelAtom>,
+}
+
+fn project_window_atom_masks(
+    proj: &AtomConstructProjection,
+    shared: &CompositeWindowEvalShared<'_>,
+    win_s0: usize,
+    win_e0: usize,
+) -> ProjectedWindowAtomMasks {
+    let iface_slice = shared
+        .spine
+        .quaternary_interface_mask
+        .as_bool_slice()
+        .get(win_s0..win_e0)
+        .unwrap_or(&[]);
+    let ic_ss_slice = shared
+        .spine
+        .interchain_disulfide_mask
+        .as_bool_slice()
+        .get(win_s0..win_e0)
+        .unwrap_or(&[]);
+    ProjectedWindowAtomMasks {
+        iface: proj.project_construct_mask_to_atoms(FrameMaskRef::new(iface_slice), false),
+        ic_ss: proj.project_construct_mask_to_atoms(FrameMaskRef::new(ic_ss_slice), false),
+        topo: proj.project_construct_mask_to_atoms(
+            FrameMaskRef::new(&shared.full_topo_mask[win_s0..win_e0]),
+            true,
+        ),
+        dipole: proj.project_construct_mask_to_atoms(
+            FrameMaskRef::new(&shared.full_dipole_mask[win_s0..win_e0]),
+            true,
+        ),
+    }
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn evaluate_single_composite_domain_window<'a>(
         self,
         dom: AdmittedDomainTemplate<'a>,
@@ -1053,28 +1090,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .owned_atom_seq
             .as_deref()
             .unwrap_or(win_slice);
-        let atom_iface_mask = dom.proj.project_construct_mask_to_atoms(
-            shared
-                .spine
-                .quaternary_interface_mask
-                .get(win_s0..win_e0)
-                .unwrap_or(&[]),
-            false,
+        let atom_masks = project_window_atom_masks(&dom.proj, shared, win_s0, win_e0);
+        let (atom_iface_mask, atom_ic_ss_mask, atom_topo_mask, atom_dipole_mask) = (
+            atom_masks.iface,
+            atom_masks.ic_ss,
+            atom_masks.topo,
+            atom_masks.dipole,
         );
-        let atom_ic_ss_mask = dom.proj.project_construct_mask_to_atoms(
-            shared
-                .spine
-                .interchain_disulfide_mask
-                .get(win_s0..win_e0)
-                .unwrap_or(&[]),
-            false,
-        );
-        let atom_topo_mask = dom
-            .proj
-            .project_construct_mask_to_atoms(&shared.full_topo_mask[win_s0..win_e0], true);
-        let atom_dipole_mask = dom
-            .proj
-            .project_construct_mask_to_atoms(&shared.full_dipole_mask[win_s0..win_e0], true);
 
         let msa_ctx = dom.cached_evo.and_then(|evo| {
             evo.aligned_win_cols
@@ -1107,9 +1129,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             residues: Some(seq_for_audit),
             col_entropies: None,
             quality_track: p3d.quality_track(),
-            quaternary_interface_mask: Some(&atom_iface_mask),
-            topology_exclude_mask: Some(&atom_topo_mask),
-            dipole_exclude_mask: Some(&atom_dipole_mask),
+            quaternary_interface_mask: Some(atom_iface_mask.as_bool_slice()),
+            topology_exclude_mask: Some(atom_topo_mask.as_bool_slice()),
+            dipole_exclude_mask: Some(atom_dipole_mask.as_bool_slice()),
             motif_metal_ligand_mask: (!win_metal_prep.motif_metal_ligand_mask.is_empty())
                 .then_some(win_metal_prep.motif_metal_ligand_mask.as_slice()),
             motif_binuclear_ligand_mask: (!win_metal_prep.motif_binuclear_ligand_mask.is_empty())
@@ -1119,7 +1141,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             chi_frame: Some(&p3d.resolved_3d.ensemble.state0),
             native_residues: (!dom.proj.is_identity).then_some(p3d.active_3d_residues()),
             msa_metal_ligand_conservation,
-            interchain_disulfide_mask: Some(&atom_ic_ss_mask),
+            interchain_disulfide_mask: Some(atom_ic_ss_mask.as_bool_slice()),
             apo_metal_trilateration_mode: apo_mode,
         });
 
@@ -1317,7 +1339,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             raw_tail_exposed_free_cysteines: acc.raw_tail_exposed_free_cysteines,
             raw_tail_buried_free_cysteines_count: acc.raw_tail_buried_free_cysteines_count,
             verified_3d_cofactors: acc.verified_3d_cofactors,
-            cofactor_pocket_mask: acc.cofactor_pocket_mask,
+            cofactor_pocket_mask: FrameMask::from_vec(acc.cofactor_pocket_mask),
             pross_outcome,
             serp_outcome,
             rescue_meta,
@@ -1350,9 +1372,9 @@ fn evaluate_composite_rescue_tracks(
     let (rep, p_abs, s_abs) = evaluate_composite_multidomain_rescue(&CompositeRescueMergeInput {
         construct_residues,
         evaluated_domains,
-        quaternary_interface_mask: &inp.spine.quaternary_interface_mask,
-        merged_cofactor_pocket_mask,
-        full_topo_mask,
+        quaternary_interface_mask: inp.spine.quaternary_interface_mask.as_ref(),
+        merged_cofactor_pocket_mask: FrameMaskRef::new(merged_cofactor_pocket_mask),
+        full_topo_mask: FrameMaskRef::new(full_topo_mask),
         merged_metal_positions: &surface_audit.metal_coordinated_residues,
         raw_non_titratable_cys_masked,
         intent: inp.query.intent,
@@ -1378,14 +1400,14 @@ mod tests {
         start: u16,
         end: u16,
         acc: &str,
-        src: &str,
+        src: Option<StructureSource>,
         id_pct: u8,
         mapped: u16,
     ) -> ProjectedDomainTemplateDto {
         ProjectedDomainTemplateDto {
             query_span: ConstructSpan1::from_raw_1based(start, end).expect("span"),
             template_accession: acc.to_owned(),
-            template_source: src.to_owned(),
+            template_source: src,
             identity_pct: id_pct,
             mapped_residues: mapped,
         }
@@ -1394,9 +1416,16 @@ mod tests {
     #[test]
     fn composite_surface_accumulator_selects_primary_template_deterministically() {
         // Larger mapped_residues wins; tie breaks by higher identity_pct, then lower start_1based.
-        let dom_a = mk_domain(1, 120, "2LZM_A", "pdb100", 92, 110);
-        let dom_b = mk_domain(130, 260, "1EMA_A", "pdb100", 98, 110);
-        let dom_c = mk_domain(270, 340, "AF_DOM3", "afdb_swissprot", 99, 65);
+        let dom_a = mk_domain(1, 120, "2LZM_A", Some(StructureSource::WwPdb), 92, 110);
+        let dom_b = mk_domain(130, 260, "1EMA_A", Some(StructureSource::WwPdb), 98, 110);
+        let dom_c = mk_domain(
+            270,
+            340,
+            "AF_DOM3",
+            Some(StructureSource::AfdbSwissProt),
+            99,
+            65,
+        );
 
         let mut acc1 = CompositeSurfaceAccumulator::default();
         acc1.push_window_surface(ChainSurfaceAuditDto::default(), 0, dom_a.clone());
@@ -1411,7 +1440,7 @@ mod tests {
         let surf2 = acc2.finalize();
 
         assert_eq!(surf1.template_accession.as_deref(), Some("1EMA_A"));
-        assert_eq!(surf1.template_source.as_deref(), Some("pdb100"));
+        assert_eq!(surf1.template_source, Some(StructureSource::WwPdb));
         assert_eq!(surf2.template_accession, surf1.template_accession);
         assert_eq!(surf2.template_source, surf1.template_source);
 
@@ -1420,7 +1449,7 @@ mod tests {
         acc_unk.push_window_surface(
             ChainSurfaceAuditDto::default(),
             0,
-            mk_domain(1, 80, "unknown", "unknown", 80, 75),
+            mk_domain(1, 80, "unknown", None, 80, 75),
         );
         let surf_unk = acc_unk.finalize();
         assert_eq!(surf_unk.template_accession, None);

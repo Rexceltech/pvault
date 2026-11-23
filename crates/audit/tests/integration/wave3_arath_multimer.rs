@@ -286,19 +286,19 @@ fn wave3_arath_6chain_multimer_lca_pairing_parity_and_permutation_invariance() {
         !rep_std
             .diagnostics
             .iter()
-            .any(|d| d.code == "MULTIMER_ZERO_PAIRED_SPECIES")
+            .any(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
     );
     assert!(
         rep_std
             .diagnostics
             .iter()
-            .any(|d| d.code == "MULTIMER_SPECIES_PAIRING")
+            .any(|d| d.code.as_str() == "MULTIMER_SPECIES_PAIRING")
     );
     assert!(
         !rep_std
             .diagnostics
             .iter()
-            .any(|d| d.code == "LONG_DISORDERED_SEGMENT"
+            .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT"
                 && d.severity == pvault_core::biophysics::ConstructDiagnosticSeverity::Warning)
     );
 
@@ -396,7 +396,7 @@ fn wave3_broad_lca_rejection_and_partial_subcomplex_diagnostic() {
     let zero_diag = rep
         .diagnostics
         .iter()
-        .find(|d| d.code == "MULTIMER_ZERO_PAIRED_SPECIES")
+        .find(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
         .expect("MULTIMER_ZERO_PAIRED_SPECIES");
     assert!(
         zero_diag
@@ -627,7 +627,7 @@ fn wave3_live_longest_idr_subtracts_gcn4_tpm1_and_poly_ile_tm() {
         assert!(
             !rep.diagnostics
                 .iter()
-                .any(|d| d.code == "LONG_DISORDERED_SEGMENT"),
+                .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT"),
             "{label} must not emit LONG_DISORDERED_SEGMENT"
         );
     }

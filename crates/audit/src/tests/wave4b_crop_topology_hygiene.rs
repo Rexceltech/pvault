@@ -108,10 +108,10 @@ fn make_spine(
         matched_motifs: Vec::new(),
         pre_resolved_3d,
         core,
-        quaternary_interface_mask: vec![false; len],
-        interchain_3d_mask: vec![false; len],
-        interchain_disulfide_mask: vec![false; len],
-        cofactor_pocket_mask: vec![false; len],
+        quaternary_interface_mask: pvault_core::types::FrameMask::falses(len),
+        interchain_3d_mask: pvault_core::types::FrameMask::falses(len),
+        interchain_disulfide_mask: pvault_core::types::FrameMask::falses(len),
+        cofactor_pocket_mask: pvault_core::types::FrameMask::falses(len),
         verified_3d_cofactors: Vec::new(),
         has_shared_3d_co_complex: false,
     }
@@ -183,7 +183,7 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.code == "SOLUBLE_CORE_CROP_AVAILABLE"),
+            .any(|d| d.code.as_str() == "SOLUBLE_CORE_CROP_AVAILABLE"),
         "INS_HUMAN secreted must never emit SOLUBLE_CORE_CROP_AVAILABLE: {:?}",
         rep.diagnostics
             .iter()
@@ -207,7 +207,7 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.code == "POSITIVE_GRAVY_HYDROPHOBIC"),
+            .any(|d| d.code.as_str() == "POSITIVE_GRAVY_HYDROPHOBIC"),
         "INS_HUMAN secreted mature proinsulin GRAVY is negative so POSITIVE_GRAVY_HYDROPHOBIC must not fire: {:?}",
         rep.diagnostics
     );
@@ -228,7 +228,7 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
         lysc_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "SOLUBLE_CORE_CROP_AVAILABLE"),
+            .any(|d| d.code.as_str() == "SOLUBLE_CORE_CROP_AVAILABLE"),
         "LYSC_HUMAN cytosolic must emit SOLUBLE_CORE_CROP_AVAILABLE"
     );
     assert!(
@@ -262,7 +262,7 @@ fn wave4b_1_secreted_high_gravy_uses_secretory_remediation_never_cytosolic_sumo(
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade,
         pross_outcome: &pross,
@@ -270,7 +270,8 @@ fn wave4b_1_secreted_high_gravy_uses_secretory_remediation_never_cytosolic_sumo(
         surface_cys_eval: &surface_cys,
         domain_completeness: DomainCompleteness::NotApplicable,
         linker_eval: &linkers,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         one_d_ctx: OneDDiagnosticsContext {
             mature_post_sp_gravy: Some(0.62),
             ..OneDDiagnosticsContext::default()
@@ -279,7 +280,7 @@ fn wave4b_1_secreted_high_gravy_uses_secretory_remediation_never_cytosolic_sumo(
     });
     let gravy_diag = diags
         .iter()
-        .find(|d| d.code == "POSITIVE_GRAVY_HYDROPHOBIC")
+        .find(|d| d.code.as_str() == "POSITIVE_GRAVY_HYDROPHOBIC")
         .expect("mature secreted GRAVY 0.62 must emit POSITIVE_GRAVY_HYDROPHOBIC");
     let rem = gravy_diag.remediation.as_deref().unwrap_or("");
     assert!(
@@ -501,7 +502,13 @@ fn assert_variant_remapped_slice(
         .unwrap_or_else(|| panic!("expected variant {variant_id}"));
     assert_eq!(var.crop_span, expected_span);
     assert_eq!(var.sequence.len(), expected_len);
-    assert_eq!(var.mutations_applied, expected_muts);
+    assert_eq!(
+        var.mutations_applied
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        expected_muts
+    );
     for &(idx0, byte) in expected_bytes {
         assert_eq!(var.sequence.as_bytes()[idx0], byte);
     }
@@ -569,6 +576,8 @@ fn wave4b_2_rescue_variants_compose_onto_recommended_crop_with_remapped_coords_a
     );
 
     let (clade, aligned_cols) = make_unconserved_cys_clade(&full_seq);
+    let crop_decision =
+        resolve_intent_crop_decision(&crop, ConstructCompartmentIntent::Cytosolic, None, None);
     let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
         header: "SRC_LIKE",
         raw_residues: &full_seq,
@@ -579,11 +588,12 @@ fn wave4b_2_rescue_variants_compose_onto_recommended_crop_with_remapped_coords_a
         construct_rescue: Some(&rescue),
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned_cols),
-        quaternary_interface_mask: &[],
-        cofactor_pocket_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        crop_decision: &crop_decision,
     });
 
     assert_variant_remapped_slice(&panel, "wt_cropped_core", cspan(79, 198), 120, &[], &[]);
@@ -592,7 +602,7 @@ fn wave4b_2_rescue_variants_compose_onto_recommended_crop_with_remapped_coords_a
         "cys_scrubbed",
         cspan(79, 198),
         120,
-        &["C3S", "C24S"],
+        &["C81S", "C102S"],
         &[(2, b'S'), (23, b'S')],
     );
     assert_variant_remapped_slice(
@@ -600,7 +610,7 @@ fn wave4b_2_rescue_variants_compose_onto_recommended_crop_with_remapped_coords_a
         "pross_conservative",
         cspan(79, 198),
         120,
-        &["F6Y", "F27Y"],
+        &["F84Y", "F105Y"],
         &[(5, b'Y'), (26, b'Y')],
     );
     assert!(
@@ -612,7 +622,7 @@ fn wave4b_2_rescue_variants_compose_onto_recommended_crop_with_remapped_coords_a
         "serp_crystallography",
         cspan(79, 198),
         120,
-        &["E43A", "K45A"],
+        &["E121A", "K123A"],
         &[(42, b'A'), (44, b'A')],
     );
 }
@@ -643,6 +653,8 @@ fn wave4b_2_pross_aggressive_emits_distinct_panel_when_gt3_mutations_survive_cro
         ],
         Vec::new(),
     );
+    let crop_decision =
+        resolve_intent_crop_decision(&crop, ConstructCompartmentIntent::Cytosolic, None, None);
     let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
         header: "PROSS_GT3",
         raw_residues: &full_seq,
@@ -653,18 +665,19 @@ fn wave4b_2_pross_aggressive_emits_distinct_panel_when_gt3_mutations_survive_cro
         construct_rescue: Some(&rescue),
         clade_profile: None,
         aligned_query_cols: None,
-        quaternary_interface_mask: &[],
-        cofactor_pocket_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        crop_decision: &crop_decision,
     });
     assert_variant_remapped_slice(
         &panel,
         "pross_conservative",
         cspan(21, 80),
         60,
-        &["F3Y", "F11Y", "F17Y"],
+        &["F23Y", "F31Y", "F37Y"],
         &[(2, b'Y'), (10, b'Y'), (16, b'Y')],
     );
     assert_variant_remapped_slice(
@@ -672,7 +685,7 @@ fn wave4b_2_pross_aggressive_emits_distinct_panel_when_gt3_mutations_survive_cro
         "pross_aggressive",
         cspan(21, 80),
         60,
-        &["F3Y", "F11Y", "F17Y", "F24Y"],
+        &["F23Y", "F31Y", "F37Y", "F44Y"],
         &[(2, b'Y'), (10, b'Y'), (16, b'Y'), (23, b'Y')],
     );
 }
@@ -694,6 +707,8 @@ fn wave4b_2_adrb2_membrane_tail_crop_emits_wt_cropped_core_and_egfr_sp_is_never_
     crop_mem.trimmed_c_term_residues = 25;
     crop_mem.topology_spans = vec![topo_span(TopologySpanKind::TransmembraneHelix, 44, 65, 2.7)];
 
+    let crop_mem_decision =
+        resolve_intent_crop_decision(&crop_mem, ConstructCompartmentIntent::Membrane, None, None);
     let panel_mem = synthesize_variant_panel_with_context(&VariantSynthesisContext {
         header: "ADRB2_LIKE",
         raw_residues: &seq_mem,
@@ -704,11 +719,12 @@ fn wave4b_2_adrb2_membrane_tail_crop_emits_wt_cropped_core_and_egfr_sp_is_never_
         construct_rescue: None,
         clade_profile: None,
         aligned_query_cols: None,
-        quaternary_interface_mask: &[],
-        cofactor_pocket_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
         include_mutagenic_rescue: false,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        crop_decision: &crop_mem_decision,
     });
     let wt_crop_mem = panel_mem
         .iter()
@@ -716,7 +732,10 @@ fn wave4b_2_adrb2_membrane_tail_crop_emits_wt_cropped_core_and_egfr_sp_is_never_
         .expect("ADRB2 membrane tail-crop must emit wt_cropped_core retaining TM bundle");
     assert_eq!(wt_crop_mem.crop_span, cspan(24, 120));
     assert_eq!(wt_crop_mem.sequence.len(), 97);
+}
 
+#[test]
+fn wave4b_2_egfr_secreted_ectodomain_crop_preserves_native_sp_and_never_mutates_sp() {
     // B. EGFR-like Type I TM secreted ectodomain crop preserves native SP (1..=24) in variant
     //    sequence (1..=100) while NEVER mutating residues inside SP 1..=24.
     let egfr_seq = parse_res(&format!(
@@ -746,6 +765,8 @@ fn wave4b_2_adrb2_membrane_tail_crop_emits_wt_cropped_core_and_egfr_sp_is_never_
         ],
         Vec::new(),
     );
+    let egfr_crop_decision =
+        resolve_intent_crop_decision(&egfr_crop, ConstructCompartmentIntent::Secreted, None, None);
     let egfr_panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
         header: "EGFR_LIKE",
         raw_residues: &egfr_seq,
@@ -756,11 +777,12 @@ fn wave4b_2_adrb2_membrane_tail_crop_emits_wt_cropped_core_and_egfr_sp_is_never_
         construct_rescue: Some(&egfr_rescue),
         clade_profile: None,
         aligned_query_cols: None,
-        quaternary_interface_mask: &[],
-        cofactor_pocket_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        crop_decision: &egfr_crop_decision,
     });
     let egfr_wt = egfr_panel
         .iter()
@@ -778,7 +800,11 @@ fn wave4b_2_adrb2_membrane_tail_crop_emits_wt_cropped_core_and_egfr_sp_is_never_
         .expect("EGFR pross_conservative");
     assert_eq!(egfr_pross.crop_span, cspan(1, 100));
     assert_eq!(
-        egfr_pross.mutations_applied,
+        egfr_pross
+            .mutations_applied
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
         vec!["F30Y"],
         "SP mutation M5L must be rejected while mature ectodomain F30Y is kept"
     );
@@ -813,6 +839,8 @@ fn wave4b_2_cropped_serp_colloidal_guard_blocks_precipitation_inducing_patch() {
         Vec::new(),
         vec![make_serp_patch(30, 32, "EEE", &["E30A", "E31A"])],
     );
+    let crop_decision =
+        resolve_intent_crop_decision(&crop, ConstructCompartmentIntent::Cytosolic, None, None);
     let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
         header: "SERP_COLLOIDAL_GUARD",
         raw_residues: &full_seq,
@@ -823,11 +851,12 @@ fn wave4b_2_cropped_serp_colloidal_guard_blocks_precipitation_inducing_patch() {
         construct_rescue: Some(&rescue),
         clade_profile: None,
         aligned_query_cols: None,
-        quaternary_interface_mask: &[],
-        cofactor_pocket_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+        crop_decision: &crop_decision,
     });
     assert!(
         !panel.iter().any(|v| v.variant_id == "serp_crystallography"),
@@ -908,7 +937,7 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"),
+            .any(|d| d.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"),
         "Type I TM Secreted chain with 4 ectodomain Cys + 3 cytoplasmic Cys must NOT emit ODD_CYSTEINE_COUNT_SECRETED: {:?}",
         rep.diagnostics
     );
@@ -926,7 +955,7 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
         rep_odd
             .diagnostics
             .iter()
-            .any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"),
+            .any(|d| d.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"),
         "Type I TM Secreted chain with 5 ectodomain Cys (odd) MUST emit ODD_CYSTEINE_COUNT_SECRETED"
     );
 }
@@ -952,10 +981,11 @@ fn wave4b_4_homomer_buffer_remediation_never_advises_splitting_subcomplexes() {
         .collect();
     let mut homomer_diags: Vec<ConstructDiagnosticItemDto> = vec![ConstructDiagnosticItemDto {
         chain_id: Some(1),
+        chain_ids: Vec::new(),
         chain_header: Some("FLAT_UBQ_1".to_owned()),
         severity: ConstructDiagnosticSeverity::Warning,
         category: ConstructDiagnosticCategory::BufferAndIsoelectric,
-        code: "ISOELECTRIC_CRASH_PH74".to_owned(),
+        code: crate::AuditDiagnosticCode::IsoelectricCrashPh74,
         message: "Isoelectric precipitation risk".to_owned(),
         remediation: Some(
             "Avoid pH 7.4 lysis/purification; use the complex-wide safe co-lysis pH window (see COMPLEX_BUFFER_PH_CONFLICT)."
@@ -974,7 +1004,7 @@ fn wave4b_4_homomer_buffer_remediation_never_advises_splitting_subcomplexes() {
     );
     let conflict = homomer_diags
         .iter()
-        .find(|d| d.code == "COMPLEX_BUFFER_PH_CONFLICT")
+        .find(|d| d.code.as_str() == "COMPLEX_BUFFER_PH_CONFLICT")
         .expect("flat 16x homomer emits COMPLEX_BUFFER_PH_CONFLICT");
     let rem = conflict.remediation.as_deref().unwrap_or("");
     assert!(
@@ -1000,7 +1030,7 @@ fn wave4b_4_hba_hbb_typed_narrow_window_cross_reference() {
         hb_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "COMPLEX_BUFFER_PH_NARROW_WINDOW"),
+            .any(|d| d.code.as_str() == "COMPLEX_BUFFER_PH_NARROW_WINDOW"),
         "HBA+HBB must emit COMPLEX_BUFFER_PH_NARROW_WINDOW: {:?}",
         hb_rep
             .diagnostics
@@ -1011,7 +1041,7 @@ fn wave4b_4_hba_hbb_typed_narrow_window_cross_reference() {
     for iso in hb_rep
         .diagnostics
         .iter()
-        .filter(|d| d.code == "ISOELECTRIC_CRASH_PH74")
+        .filter(|d| d.code.as_str() == "ISOELECTRIC_CRASH_PH74")
     {
         let r = iso.remediation.as_deref().unwrap_or("");
         assert!(
@@ -1028,10 +1058,11 @@ fn wave4b_4_hba_hbb_typed_narrow_window_cross_reference() {
 
     let mut synth_diags = vec![ConstructDiagnosticItemDto {
         chain_id: Some(1),
+        chain_ids: Vec::new(),
         chain_header: Some("HBB_HUMAN".to_owned()),
         severity: ConstructDiagnosticSeverity::Warning,
         category: ConstructDiagnosticCategory::BufferAndIsoelectric,
-        code: "ISOELECTRIC_CRASH_PH74".to_owned(),
+        code: crate::AuditDiagnosticCode::IsoelectricCrashPh74,
         message: "Isoelectric risk".to_owned(),
         remediation: Some(
             "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT). Monomer note: Shift buffer pH."
@@ -1093,12 +1124,12 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
         assert!(
             !rep.diagnostics
                 .iter()
-                .any(|d| d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS"),
+                .any(|d| d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS"),
             "{name} must never emit CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS"
         );
         assert!(
             rep.diagnostics.iter().any(|d| {
-                d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
+                d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
                     && d.severity == ConstructDiagnosticSeverity::Skipped
                     && d.message.contains("entropy")
             }),
@@ -1114,7 +1145,7 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
             assert!(
                 !rep.diagnostics
                     .iter()
-                    .any(|d| d.code == "FE_S_CLUSTER_O2_LABILE_WARN"),
+                    .any(|d| d.code.as_str() == "FE_S_CLUSTER_O2_LABILE_WARN"),
                 "{name} must never emit FE_S_CLUSTER_O2_LABILE_WARN"
             );
         }
@@ -1126,13 +1157,13 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
             assert!(
                 rep.diagnostics
                     .iter()
-                    .any(|d| d.code == "NEO_NTERM_PYROGLUTAMATE"),
+                    .any(|d| d.code.as_str() == "NEO_NTERM_PYROGLUTAMATE"),
                 "Q*200 must emit NEO_NTERM_PYROGLUTAMATE consistent with cleavage_profile"
             );
             let poly_q = rep
                 .diagnostics
                 .iter()
-                .find(|d| d.code == "POLY_GLN_AMYLOID_RISK")
+                .find(|d| d.code.as_str() == "POLY_GLN_AMYLOID_RISK")
                 .expect("Q*200 must emit POLY_GLN_AMYLOID_RISK");
             assert_eq!(poly_q.severity, ConstructDiagnosticSeverity::Warning);
             assert_eq!(poly_q.span, Some(cspan(1, 200)));
@@ -1153,7 +1184,7 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
     let poly_q_diag = rep_tq
         .diagnostics
         .iter()
-        .find(|d| d.code == "POLY_GLN_AMYLOID_RISK")
+        .find(|d| d.code.as_str() == "POLY_GLN_AMYLOID_RISK")
         .expect("HIS_TEV_Q40 must emit POLY_GLN_AMYLOID_RISK");
     assert_eq!(
         poly_q_diag.span,
@@ -1196,6 +1227,12 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
     let serp = RescueTrackOutcome::NotRequested;
     let surface_cys = SurfaceCysEval::Skipped;
     let linkers = LinkerEvalOutcome::Unannotated;
+    let crop_decision = resolve_intent_crop_decision(
+        &chain.soluble_core_crop,
+        ConstructCompartmentIntent::Secreted,
+        None,
+        None,
+    );
     let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain: &chain,
         vault_name: None,
@@ -1208,7 +1245,7 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: 0,
         clade_outcome: &clade,
         pross_outcome: &pross,
@@ -1216,13 +1253,14 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
         surface_cys_eval: &surface_cys,
         domain_completeness: DomainCompleteness::NotApplicable,
         linker_eval: &linkers,
-        crop_abstention_reason: None,
+        crop_decision: &crop_decision,
+        raw_has_native_leading_sp: true,
         one_d_ctx: OneDDiagnosticsContext::default(),
         is_cropped_slice: false,
     });
     let idr_diag = diags
         .iter()
-        .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("LONG_DISORDERED_SEGMENT diagnostic");
     assert_eq!(
         idr_diag.action_payload.as_deref(),
@@ -1271,7 +1309,7 @@ fn wave4b_r1_tag_internal_idr_and_x40_canonical_length() {
     let skip_diag = ambig_rep
         .diagnostics
         .iter()
-        .find(|d| d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED")
+        .find(|d| d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED")
         .expect("16-canon+5X must emit CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED");
     assert!(
         skip_diag.message.contains("(16 aa)"),

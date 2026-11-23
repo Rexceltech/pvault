@@ -260,7 +260,7 @@ fn run_wave1b_chain_diags(
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count,
         clade_outcome: &clade_outcome,
         pross_outcome: &pross_outcome,
@@ -268,7 +268,8 @@ fn run_wave1b_chain_diags(
         surface_cys_eval: &surface_cys_eval,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
@@ -603,7 +604,7 @@ fn wave1b_req2_end_to_end_ig_veto_preserves_fabi_orthologs() -> anyhow::Result<(
         !rep_vh
             .diagnostics
             .iter()
-            .any(|d| d.code == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
+            .any(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
         "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE must be suppressed on VH"
     );
 
@@ -618,7 +619,7 @@ fn wave1b_req2_end_to_end_ig_veto_preserves_fabi_orthologs() -> anyhow::Result<(
         rep_fabi
             .diagnostics
             .iter()
-            .any(|d| d.code == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
+            .any(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
         "Non-Ig FabI enzyme must preserve SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"
     );
     Ok(())
@@ -775,13 +776,13 @@ fn wave1b_req3_polymer_gap_delta_loop_and_non_monotone() {
     p3d_dloop.resolved_3d.ensemble.state0.gap_runs = vec![PolymerGapRun::new(24, 15)];
     let mut c2a = vec![None; seq_dloop.len()];
     let mut a2c = vec![None; 48];
-    for i in 0..24 {
-        c2a[i] = Some(i);
-        a2c[i] = Some(i);
+    for i in 0..24u16 {
+        c2a[usize::from(i)] = pvault_core::types::ModelAtomIdx0::new(i);
+        a2c[usize::from(i)] = pvault_core::types::ConstructPos0::new(i);
     }
-    for i in 0..24 {
-        c2a[32 + i] = Some(24 + i);
-        a2c[24 + i] = Some(32 + i);
+    for i in 0..24u16 {
+        c2a[usize::from(32 + i)] = pvault_core::types::ModelAtomIdx0::new(24 + i);
+        a2c[usize::from(24 + i)] = pvault_core::types::ConstructPos0::new(32 + i);
     }
     let proj_dloop = crate::projection::AtomConstructProjection {
         atom_to_construct: a2c,
@@ -811,8 +812,8 @@ fn wave1b_req3_polymer_gap_delta_loop_and_non_monotone() {
 
     // 5. Non-monotone projection (`atom_b <= atom_a`) and NaN anchor coords abstain safely without panic
     let mut proj_rev = proj_dloop.clone();
-    proj_rev.construct_to_atom[23] = Some(40);
-    proj_rev.construct_to_atom[32] = Some(10);
+    proj_rev.construct_to_atom[23] = pvault_core::types::ModelAtomIdx0::new(40);
+    proj_rev.construct_to_atom[32] = pvault_core::types::ModelAtomIdx0::new(10);
     let linkers_rev = evaluate_3d_anchored_inter_domain_linkers(
         &seq_dloop,
         &spans_dloop,
@@ -1001,7 +1002,7 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
         eval_skip
             .monomer_assembly_diagnostics
             .iter()
-            .any(|d| d.code == "PDB_NOVELTY_SKIPPED"
+            .any(|d| d.code.as_str() == "PDB_NOVELTY_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped),
         "All-ShortPeptide1dOnly must emit PDB_NOVELTY_SKIPPED: {:?}",
         eval_skip.monomer_assembly_diagnostics
@@ -1017,15 +1018,16 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
             false,
         );
         assert!(
-            diags
-                .iter()
-                .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED"
-                    && d.severity == ConstructDiagnosticSeverity::Skipped),
-            "seq_len={len} must emit TERMINAL_BOUNDARY_CAP_SKIPPED: {diags:?}"
+            diags.iter().any(
+                |d| d.code == AuditDiagnosticCode::TerminalBoundaryCapSkipped
+                    && d.severity == ConstructDiagnosticSeverity::Skipped
+            ),
+            "seq_len={len}: {diags:?}"
         );
         assert!(
-            !diags.iter().any(|d| d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
-            "seq_len={len} must never emit TERMINAL_BOUNDARY_CAP_PASS"
+            !diags
+                .iter()
+                .any(|d| d.code == AuditDiagnosticCode::TerminalBoundaryCapPass)
         );
     }
     let ch6 = make_minimal_chain_dto(&parse_res("MGGGGG"));
@@ -1038,8 +1040,7 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
     assert!(
         !diags6
             .iter()
-            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED"),
-        "seq_len=6 must be evaluated normally"
+            .any(|d| d.code == AuditDiagnosticCode::TerminalBoundaryCapSkipped)
     );
 }
 
@@ -1090,7 +1091,7 @@ fn wave1b_req5_gpx1_sp_guard_and_where_filter_empty() -> anyhow::Result<()> {
     assert!(
         !d_native
             .iter()
-            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
+            .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "Native cytoplasmic GPX1 must suppress SIGNAL_PEPTIDE_IN_CYTOSOLIC: {d_native:?}"
     );
 
@@ -1107,7 +1108,7 @@ fn wave1b_req5_gpx1_sp_guard_and_where_filter_empty() -> anyhow::Result<()> {
     assert!(
         d_exog
             .iter()
-            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
+            .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "Unverified/exogenous N-term must RETAIN SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
 
@@ -1121,7 +1122,7 @@ fn wave1b_req5_gpx1_sp_guard_and_where_filter_empty() -> anyhow::Result<()> {
             false,
         )
         .iter()
-        .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
+        .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "Curated SP must NEVER be suppressed by the Predicted GPX1 guard"
     );
 
@@ -1135,7 +1136,7 @@ fn wave1b_req5_gpx1_sp_guard_and_where_filter_empty() -> anyhow::Result<()> {
     let rep_empty = svc.audit_construct(&q_empty)?;
     assert!(
         rep_empty.diagnostics.iter().any(|d| {
-            d.code == "WHERE_FILTER_EMPTY"
+            d.code.as_str() == "WHERE_FILTER_EMPTY"
                 && d.severity == ConstructDiagnosticSeverity::Warning
                 && d.category == ConstructDiagnosticCategory::EvolutionaryEpistasis
         }),
@@ -1146,7 +1147,7 @@ fn wave1b_req5_gpx1_sp_guard_and_where_filter_empty() -> anyhow::Result<()> {
         !rep_empty
             .diagnostics
             .iter()
-            .any(|d| d.code == "CLADE_CONSERVATION_SKIPPED"),
+            .any(|d| d.code.as_str() == "CLADE_CONSERVATION_SKIPPED"),
         "Empty WHERE filter must not masquerade as orphan CLADE_CONSERVATION_SKIPPED"
     );
     Ok(())
@@ -1164,9 +1165,17 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
         ..ChainSurfaceAuditDto::default()
     });
     let d_odd = run_wave1b_default_diags(&ch_cys, ConstructCompartmentIntent::Secreted, 5, false);
-    assert!(d_odd.iter().any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"
-        && d.severity == ConstructDiagnosticSeverity::Warning));
-    assert!(!d_odd.iter().any(|d| d.code == "SURFACE_3D_AND_CYS_PASS"));
+    assert!(
+        d_odd
+            .iter()
+            .any(|d| d.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"
+                && d.severity == ConstructDiagnosticSeverity::Warning)
+    );
+    assert!(
+        !d_odd
+            .iter()
+            .any(|d| d.code.as_str() == "SURFACE_3D_AND_CYS_PASS")
+    );
 
     // Case ii: Odd interchain Cys (1) + even unmodeled disulfide pair (2, `post_sp = 3`) -> PASS!
     ch_cys.surface_audit = Some(ChainSurfaceAuditDto {
@@ -1178,13 +1187,13 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
     assert!(
         !d_fab_even
             .iter()
-            .any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"),
+            .any(|d| d.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"),
         "Even unmodeled Cys (2) with 1 interchain SS must NOT falsely warn: {d_fab_even:?}"
     );
     assert!(
         d_fab_even
             .iter()
-            .any(|d| d.code == "SURFACE_3D_AND_CYS_PASS")
+            .any(|d| d.code.as_str() == "SURFACE_3D_AND_CYS_PASS")
     );
 
     // Case iii: Odd interchain Cys (1) + odd unmodeled tail Cys (1, `post_sp = 2`) -> Warning!
@@ -1193,14 +1202,14 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
     assert!(
         d_fab_odd
             .iter()
-            .any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"
+            .any(|d| d.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"
                 && d.severity == ConstructDiagnosticSeverity::Warning),
         "1 interchain SS + 1 unmodeled tail Cys must warn: {d_fab_odd:?}"
     );
     assert!(
         !d_fab_odd
             .iter()
-            .any(|d| d.code == "SURFACE_3D_AND_CYS_PASS")
+            .any(|d| d.code.as_str() == "SURFACE_3D_AND_CYS_PASS")
     );
 
     // Case iv: Split disulfide across missing-density loop (`post_sp = 6`: 2 modeled pairs [4] +
@@ -1217,11 +1226,15 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
         ..ChainSurfaceAuditDto::default()
     });
     let d_split = run_wave1b_default_diags(&ch_cys, ConstructCompartmentIntent::Secreted, 6, false);
-    assert!(d_split.iter().any(|d| d.code == "EXPOSED_FREE_CYSTEINE_3D"));
+    assert!(
+        d_split
+            .iter()
+            .any(|d| d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D")
+    );
     assert!(
         !d_split
             .iter()
-            .any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"),
+            .any(|d| d.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"),
         "Split disulfide with even total unpaired+unmodeled (2) must NOT emit ODD_CYSTEINE_COUNT_SECRETED: {d_split:?}"
     );
 
@@ -1243,7 +1256,7 @@ fn wave1b_req5_unmodeled_cys_handshake_parity_and_rescue_none_needed() {
     assert!(
         d_resc
             .iter()
-            .any(|d| d.code == "PROSS_SERP_RESCUE_NONE_NEEDED"
+            .any(|d| d.code.as_str() == "PROSS_SERP_RESCUE_NONE_NEEDED"
                 && d.severity == ConstructDiagnosticSeverity::Pass),
         "Empty construct_rescue with no abstentions must emit PROSS_SERP_RESCUE_NONE_NEEDED: {d_resc:?}"
     );

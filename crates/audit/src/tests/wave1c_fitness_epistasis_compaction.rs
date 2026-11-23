@@ -115,7 +115,7 @@ fn wave1c_mature_cargo_fitness_strips_his6_tev_tag_and_abstains_on_partial_chime
     let skip_diag = rep_chim
         .diagnostics
         .iter()
-        .find(|d| d.code == "EPISTASIS_FITNESS_SKIPPED")
+        .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("Partial-coverage chimera must emit EPISTASIS_FITNESS_SKIPPED");
     assert!(
         skip_diag.message.contains("75.0%") && skip_diag.message.contains("SYUA_HUMAN"),
@@ -154,7 +154,7 @@ fn wave1c_multidomain_fitness_mixed_deep_plus_singleton_abstains_low_cov_and_iso
     let mixed_skip = rep_mixed
         .diagnostics
         .iter()
-        .find(|d| d.code == "EPISTASIS_FITNESS_SKIPPED")
+        .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("Mixed deep+singleton chimera must emit EPISTASIS_FITNESS_SKIPPED");
     assert!(
         mixed_skip.message.contains("75.0%"),
@@ -175,7 +175,7 @@ fn wave1c_multidomain_fitness_mixed_deep_plus_singleton_abstains_low_cov_and_iso
     let shallow_skip = rep_shallow
         .diagnostics
         .iter()
-        .find(|d| d.code == "EPISTASIS_FITNESS_SKIPPED")
+        .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("All-shallow chimera must emit EPISTASIS_FITNESS_SKIPPED");
     assert!(
         shallow_skip.message.contains("Neff =") && !shallow_skip.message.contains("75.0%"),
@@ -290,7 +290,7 @@ fn wave1c_experimental_pdb_15aa_surface_floor_admits_insulin_a_and_rejects_model
         !rep_exp
             .diagnostics
             .iter()
-            .any(|d| d.code == "SURFACE_3D_SKIPPED"),
+            .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED"),
         "21-aa experimental high-ID template must not emit SURFACE_3D_SKIPPED"
     );
 
@@ -309,7 +309,7 @@ fn wave1c_experimental_pdb_15aa_surface_floor_admits_insulin_a_and_rejects_model
         rep_afdb
             .diagnostics
             .iter()
-            .any(|d| d.code == "SURFACE_3D_SKIPPED")
+            .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
     );
 
     // 3. Experimental PDB at 76% identity (16/21 < 80%): MUST skip!
@@ -327,7 +327,7 @@ fn wave1c_experimental_pdb_15aa_surface_floor_admits_insulin_a_and_rejects_model
         rep_low_id
             .diagnostics
             .iter()
-            .any(|d| d.code == "SURFACE_3D_SKIPPED")
+            .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
     );
 
     // 4. Experimental PDB at < 90% coverage (21 mapped / 25 query = 84% < 90%): MUST skip!
@@ -341,7 +341,7 @@ fn wave1c_experimental_pdb_15aa_surface_floor_admits_insulin_a_and_rejects_model
         rep_low_cov
             .diagnostics
             .iter()
-            .any(|d| d.code == "SURFACE_3D_SKIPPED")
+            .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
     );
 }
 
@@ -372,7 +372,7 @@ fn wave1c_experimental_pdb_below_15aa_still_abstains_with_surface_3d_skipped() {
         rep14
             .diagnostics
             .iter()
-            .any(|d| d.code == "SURFACE_3D_SKIPPED")
+            .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
     );
 }
 
@@ -402,7 +402,7 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
     let unaligned_diag = rep_tag
         .diagnostics
         .iter()
-        .find(|d| d.code == "DMS_WINDOW_UNALIGNED")
+        .find(|d| d.code.as_str() == "DMS_WINDOW_UNALIGNED")
         .expect("Tag-only 0-col DMS window must emit DMS_WINDOW_UNALIGNED");
     assert_eq!(
         unaligned_diag.severity,
@@ -421,7 +421,7 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
     let no_pairs_diag = rep_core
         .diagnostics
         .iter()
-        .find(|d| d.code == "DMS_EPISTASIS_NO_ACTIVE_PAIRS")
+        .find(|d| d.code.as_str() == "DMS_EPISTASIS_NO_ACTIVE_PAIRS")
         .expect("0-double-mutant DMS window under include_epistasis=true must emit DMS_EPISTASIS_NO_ACTIVE_PAIRS");
     assert_eq!(no_pairs_diag.severity, ConstructDiagnosticSeverity::Info);
 }
@@ -429,7 +429,7 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
 fn mk_chain_skipped(
     chain: &ChainViabilityDto,
     cat: ConstructDiagnosticCategory,
-    code: &str,
+    code: crate::AuditDiagnosticCode,
     msg: &str,
 ) -> ConstructDiagnosticItemDto {
     ConstructDiagnosticItemDto::for_chain(
@@ -454,31 +454,31 @@ fn wave1c_cross_chain_uniform_opt_out_skipped_collapsing_and_count_parity() {
         mk_chain_skipped(
             &c1,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            "PROSS_RESCUE_SKIPPED",
+            crate::AuditDiagnosticCode::ProssRescueSkipped,
             "not requested",
         ),
         mk_chain_skipped(
             &c2,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            "PROSS_RESCUE_SKIPPED",
+            crate::AuditDiagnosticCode::ProssRescueSkipped,
             "not requested",
         ),
         mk_chain_skipped(
             &c1,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            "SECRETED_NGLYC_SKIPPED",
+            crate::AuditDiagnosticCode::SecretedNglycSkipped,
             "cytosolic (0 motifs)",
         ),
         mk_chain_skipped(
             &c2,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            "SECRETED_NGLYC_SKIPPED",
+            crate::AuditDiagnosticCode::SecretedNglycSkipped,
             "cytosolic (1 motif)",
         ),
         mk_chain_skipped(
             &c1,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            "SURFACE_3D_SKIPPED",
+            crate::AuditDiagnosticCode::Surface3dSkipped,
             "no 3d",
         ),
     ];
@@ -490,14 +490,14 @@ fn wave1c_cross_chain_uniform_opt_out_skipped_collapsing_and_count_parity() {
     );
     let pross_rows: Vec<_> = diags_cyto
         .iter()
-        .filter(|d| d.code == "PROSS_RESCUE_SKIPPED")
+        .filter(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED")
         .collect();
     assert_eq!(pross_rows.len(), 1);
     assert_eq!(pross_rows[0].chain_id, None);
     assert!(pross_rows[0].message.contains("All 2 unique chains"));
     let nglyc_rows: Vec<_> = diags_cyto
         .iter()
-        .filter(|d| d.code == "SECRETED_NGLYC_SKIPPED")
+        .filter(|d| d.code.as_str() == "SECRETED_NGLYC_SKIPPED")
         .collect();
     assert_eq!(nglyc_rows.len(), 1);
     assert_eq!(nglyc_rows[0].chain_id, None);
@@ -508,7 +508,7 @@ fn wave1c_cross_chain_uniform_opt_out_skipped_collapsing_and_count_parity() {
     assert!(
         diags_cyto
             .iter()
-            .any(|d| d.code == "SURFACE_3D_SKIPPED" && d.chain_id == Some(1))
+            .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED" && d.chain_id == Some(1))
     );
 }
 
@@ -530,14 +530,14 @@ fn wave1c_end_to_end_two_chain_audit_collapses_opt_out_skipped_with_exact_catego
     let cyto_pross: Vec<_> = rep_cyto
         .diagnostics
         .iter()
-        .filter(|d| d.code == "PROSS_RESCUE_SKIPPED")
+        .filter(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED")
         .collect();
     assert_eq!(cyto_pross.len(), 1);
     assert_eq!(cyto_pross[0].chain_id, None);
     let cyto_nglyc: Vec<_> = rep_cyto
         .diagnostics
         .iter()
-        .filter(|d| d.code == "SECRETED_NGLYC_SKIPPED")
+        .filter(|d| d.code.as_str() == "SECRETED_NGLYC_SKIPPED")
         .collect();
     assert_eq!(cyto_nglyc.len(), 1);
     assert_eq!(cyto_nglyc[0].chain_id, None);
@@ -576,7 +576,7 @@ fn wave1c_end_to_end_two_chain_audit_collapses_opt_out_skipped_with_exact_catego
         let rows: Vec<_> = rep_sec
             .diagnostics
             .iter()
-            .filter(|d| d.code == code)
+            .filter(|d| d.code.as_str() == code)
             .collect();
         assert_eq!(
             rows.len(),
@@ -607,13 +607,13 @@ fn wave1c_cross_chain_opt_out_collapsing_respects_include_rescue_and_secreted_in
         mk_chain_skipped(
             &c1,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            "PROSS_RESCUE_SKIPPED",
+            crate::AuditDiagnosticCode::ProssRescueSkipped,
             "No linked .p3d",
         ),
         mk_chain_skipped(
             &c2,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            "PROSS_RESCUE_SKIPPED",
+            crate::AuditDiagnosticCode::ProssRescueSkipped,
             "Shallow clade Neff = 1.0",
         ),
     ];
@@ -626,7 +626,7 @@ fn wave1c_cross_chain_opt_out_collapsing_respects_include_rescue_and_secreted_in
     assert_eq!(
         diags_rescue
             .iter()
-            .filter(|d| d.code == "PROSS_RESCUE_SKIPPED")
+            .filter(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED")
             .count(),
         2
     );
@@ -636,25 +636,25 @@ fn wave1c_cross_chain_opt_out_collapsing_respects_include_rescue_and_secreted_in
         mk_chain_skipped(
             &c1,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED",
+            crate::AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
             "secreted",
         ),
         mk_chain_skipped(
             &c2,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED",
+            crate::AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
             "secreted",
         ),
         mk_chain_skipped(
             &c1,
             ConstructDiagnosticCategory::CleavageAndTermini,
-            "N_DEGRON_SKIPPED",
+            crate::AuditDiagnosticCode::NDegronSkipped,
             "secreted",
         ),
         mk_chain_skipped(
             &c2,
             ConstructDiagnosticCategory::CleavageAndTermini,
-            "N_DEGRON_SKIPPED",
+            crate::AuditDiagnosticCode::NDegronSkipped,
             "secreted",
         ),
     ];

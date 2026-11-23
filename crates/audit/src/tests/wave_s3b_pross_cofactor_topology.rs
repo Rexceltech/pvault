@@ -256,7 +256,9 @@ fn s3b_domak_long_coil_connector_and_multimer_0_disulfide_abstention() {
         let z = (fi / 30.0).floor() * 3.8;
         atoms.push(place_atom_with_cb([x, y, z]));
     }
-    let atom_to_construct: Vec<Option<usize>> = (0..atoms.len()).map(Some).collect();
+    let atom_to_construct: Vec<Option<pvault_core::types::ConstructPos0>> = (0..atoms.len())
+        .map(pvault_core::types::ConstructPos0::try_from_usize)
+        .collect();
     let doms = segment_domains_domak_3d(&Domak3dInput {
         atoms: &atoms,
         residues: None,
@@ -321,6 +323,8 @@ fn s3b_domak_long_coil_connector_and_multimer_0_disulfide_abstention() {
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::PdbHolo,
         verified_3d: true,
+
+        chain_ids: Vec::new(),
     };
     assert_eq!(cpos(1).get(), 1);
 }

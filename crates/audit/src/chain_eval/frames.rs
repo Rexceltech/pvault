@@ -24,8 +24,8 @@ use pvault_core::biophysics::{
     signal_peptide_cleavage_pos,
 };
 use pvault_core::types::{
-    CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1,
-    FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SequenceTermini,
+    CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameMask,
+    FrameMaskRef, FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SequenceTermini,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::service::colabfold::{ChainClusterHitCsr, ChainStructuralHitCsr};
@@ -237,17 +237,40 @@ impl CassetteStripKind {
     }
 }
 
-/// Unified pre-search normalized chain pairing `eval_chain` (bifurcated only on built-in large
-/// fusions for exact `diagnostics_view.rs` compatibility) with `cargo_chain` (both large fusions
-/// and canonical small terminal cassettes stripped for cluster/novelty/3D template invariance,
+/// Cohesive pre-search prepared chain uniting `expressed_chain` (`1..=L_exp`), `eval_chain`
+/// (bifurcated only on built-in large fusions for exact `diagnostics_view.rs` compatibility), and
+/// `cargo_chain` (both large fusions and canonical small terminal cassettes stripped for
+/// cluster/novelty/3D template invariance) alongside its execution regime (`INV-SEAM-5`,
 /// `INV-W4C-CARGO-NORM-1`).
 #[derive(Clone, Debug)]
-pub(crate) struct NormalizedChain {
+pub(crate) struct PreparedChain {
+    pub(crate) expressed_chain: ParsedFastaChain,
     pub(crate) eval_chain: ParsedFastaChain,
     pub(crate) cargo_chain: ParsedFastaChain,
     pub(crate) cargo_offset_in_eval: u16,
     pub(crate) cassette_strip_kind: CassetteStripKind,
     pub(crate) builtin_fusion: Option<BuiltInFusionTagHit>,
+    pub(crate) execution_mode: ChainAuditExecutionMode,
+}
+
+impl PreparedChain {
+    /// Builds an un-bifurcated [`PreparedChain`] from a raw [`ParsedFastaChain`] (used by
+    /// `build_complex_viability_report_with_options` and short-circuit paths).
+    #[must_use]
+    pub(crate) fn from_raw(
+        chain: ParsedFastaChain,
+        execution_mode: ChainAuditExecutionMode,
+    ) -> Self {
+        Self {
+            expressed_chain: chain.clone(),
+            eval_chain: chain.clone(),
+            cargo_chain: chain,
+            cargo_offset_in_eval: 0,
+            cassette_strip_kind: CassetteStripKind::None,
+            builtin_fusion: None,
+            execution_mode,
+        }
+    }
 }
 
 /// Clones a [`ResolvedDualTrackTemplates`] (`Arc::clone` on `primary_3d` + `Clone` on
@@ -279,11 +302,11 @@ pub(crate) struct ResolvedTemplateCatalog {
 }
 
 /// Cohesive inputs for Phase A single-pass [`ResolvedTemplateCatalog`] construction
-/// (`INV-W4C-TEMPLATE-CATALOG-3`).
+/// (`INV-W4C-TEMPLATE-CATALOG-3`, `INV-SEAM-5`).
 pub(crate) struct TemplateCatalogBuildInput<'a> {
+    pub(crate) prepared: &'a [PreparedChain],
     pub(crate) cargo_chains: &'a [ParsedFastaChain],
-    pub(crate) cassette_strip_kinds: &'a [CassetteStripKind],
-    pub(crate) chain_modes: &'a [ChainAuditExecutionMode],
+    pub(crate) cargo_partition: &'a crate::sibling_assembly::SubunitEquivalencePartition,
     pub(crate) primary_clusters: &'a ChainClusterHitCsr,
     pub(crate) exact_member_anchors: &'a [Option<ExactMemberAnchor>],
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
@@ -639,7 +662,7 @@ impl CargoToExpressedFrame {
     }
 
     #[inline]
-    fn shift_pos(self, pos: ConstructPos1) -> ConstructPos1 {
+    pub(super) fn shift_pos(self, pos: ConstructPos1) -> ConstructPos1 {
         if self.offset0 == 0 {
             return pos;
         }
@@ -650,11 +673,18 @@ impl CargoToExpressedFrame {
     }
 
     #[inline]
-    fn shift_span(self, span: ConstructSpan1) -> ConstructSpan1 {
+    pub(super) fn shift_span(self, span: ConstructSpan1) -> ConstructSpan1 {
         if self.offset0 == 0 {
             return span;
         }
         span.checked_shift(self.offset0).unwrap_or(span)
+    }
+
+    pub(super) fn expand_frame_mask(
+        self,
+        cargo_mask: FrameMaskRef<'_, Construct>,
+    ) -> Cow<'_, [bool]> {
+        self.expand_bool_mask(cargo_mask.as_bool_slice())
     }
 
     pub(super) fn expand_bool_mask(self, cargo_mask: &[bool]) -> Cow<'_, [bool]> {
@@ -706,16 +736,32 @@ impl CargoToExpressedFrame {
                     *rat = shifted;
                 }
             }
-            // Cargo SP (if any) is interior to the expressed construct when offset0 > 0; replace
-            // cleanly with the unconditionally extracted expressed N-terminal/cassette-masked SP.
-            crop.topology_spans
-                .retain(|ts| ts.kind != TopologySpanKind::SignalPeptide);
-            crop.signal_peptide_cleavage_pos = None;
-            if let Some(sp_ctx) = expressed_sp {
+            if let Some(sp_ctx) = expressed_sp
+                && sp_ctx.has_signal_peptide
+            {
+                crop.topology_spans.retain(|ts| {
+                    if ts.kind == TopologySpanKind::SignalPeptide {
+                        return false;
+                    }
+                    if ts.kind == TopologySpanKind::TransmembraneHelix
+                        && let Some(sp_ts) = sp_ctx.topology_span
+                    {
+                        let overlaps = ts.span.start_1based() <= sp_ts.span.end_1based()
+                            && sp_ts.span.start_1based() <= ts.span.end_1based();
+                        return !overlaps;
+                    }
+                    true
+                });
                 crop.signal_peptide_cleavage_pos = sp_ctx.cleavage_pos;
                 if let Some(sp_span) = sp_ctx.topology_span {
                     crop.topology_spans.insert(0, sp_span);
                 }
+            } else {
+                // Preserve any shifted cargo SignalPeptide span (at sp_start == offset0 + 1 > 1)
+                // so `TerminalArchitecture` emits `MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE` (`P0-5`)
+                // on N-terminal fusion constructs such as `MBP-TEV-SP-Cargo`.
+                crop.signal_peptide_cleavage_pos =
+                    crop.signal_peptide_cleavage_pos.map(|p| self.shift_pos(p));
             }
         }
     }
@@ -770,7 +816,9 @@ impl CargoToExpressedFrame {
             evo_3d.aligned_query_cols = Some(self.expand_aligned_cols(cols));
         }
         if let Some(mask) = evo_3d.extra_cofactor_pocket_mask.take() {
-            evo_3d.extra_cofactor_pocket_mask = Some(self.expand_bool_mask(&mask).into_owned());
+            evo_3d.extra_cofactor_pocket_mask = Some(FrameMask::from_vec(
+                self.expand_frame_mask(mask.as_ref()).into_owned(),
+            ));
         }
     }
 

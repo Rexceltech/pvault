@@ -82,7 +82,7 @@ fn default_diagnostics_input<'a>(
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: 0,
         clade_outcome: &CladeEvalOutcome::NoCluster,
         pross_outcome,
@@ -90,7 +90,8 @@ fn default_diagnostics_input<'a>(
         surface_cys_eval: &SurfaceCysEval::Skipped,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &LinkerEvalOutcome::Unannotated,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     }
@@ -110,10 +111,10 @@ fn build_empty_spine(poly: PolypeptideSlice<'_>) -> PrecomputedChainSpine {
         matched_motifs: Vec::new(),
         pre_resolved_3d: None,
         core,
-        quaternary_interface_mask: vec![false; len],
-        interchain_3d_mask: vec![false; len],
-        interchain_disulfide_mask: vec![false; len],
-        cofactor_pocket_mask: vec![false; len],
+        quaternary_interface_mask: pvault_core::types::FrameMask::falses(len),
+        interchain_3d_mask: pvault_core::types::FrameMask::falses(len),
+        interchain_disulfide_mask: pvault_core::types::FrameMask::falses(len),
+        cofactor_pocket_mask: pvault_core::types::FrameMask::falses(len),
         verified_3d_cofactors: Vec::new(),
         has_shared_3d_co_complex: false,
     }
@@ -248,7 +249,7 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning_and_crop_block() {
     ));
     assert!(
         diags.iter().any(|d| {
-            d.code == "OMP_BETA_BARREL_IN_CYTOSOLIC"
+            d.code.as_str() == "OMP_BETA_BARREL_IN_CYTOSOLIC"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "OMP beta-barrel under Cytosolic intent must emit Warning OMP_BETA_BARREL_IN_CYTOSOLIC: {diags:?}"
@@ -256,7 +257,7 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning_and_crop_block() {
     assert!(
         !diags
             .iter()
-            .any(|d| d.code == "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS"),
+            .any(|d| d.code.as_str() == "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS"),
         "OMP beta-barrel must NEVER emit CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS: {diags:?}"
     );
 
@@ -386,12 +387,13 @@ fn w1b_req1_membrane_intent_skips_globular_pass_and_n_out_myristoylation() {
     assert!(
         !diags
             .iter()
-            .any(|d| d.code == "GLOBULAR_ORDER_AND_HYDROPATHY_PASS"),
+            .any(|d| d.code.as_str() == "GLOBULAR_ORDER_AND_HYDROPATHY_PASS"),
         "Membrane intent must NOT emit GLOBULAR_ORDER_AND_HYDROPATHY_PASS: {diags:?}"
     );
     assert!(
         !diags.iter().any(|d| {
-            d.code == "CROP_EXCISES_FUNCTIONAL_MOTIF" && d.message.contains("myristoylation_n_gly")
+            d.code.as_str() == "CROP_EXCISES_FUNCTIONAL_MOTIF"
+                && d.message.contains("myristoylation_n_gly")
         }),
         "N_out Membrane protein must suppress cytosolic myristoylation_n_gly crop warning: {diags:?}"
     );
@@ -513,7 +515,7 @@ fn w1b_req2_pross_ig_v_serp_colloidal_and_none_needed_diagnostics() {
     ));
     assert!(
         diags_ig.iter().any(|d| {
-            d.code == "PROSS_RESCUE_SKIPPED"
+            d.code.as_str() == "PROSS_RESCUE_SKIPPED"
                 && d.message.contains("somatic hypermutation")
                 && d.message.contains("CDR")
         }),
@@ -521,7 +523,7 @@ fn w1b_req2_pross_ig_v_serp_colloidal_and_none_needed_diagnostics() {
     );
     assert!(
         diags_ig.iter().any(|d| {
-            d.code == "SERP_RESCUE_SKIPPED"
+            d.code.as_str() == "SERP_RESCUE_SKIPPED"
                 && d.message.contains("pH 7.40 isoelectric precipitation zone")
         }),
         "SERp colloidal charge block must emit SERP_RESCUE_SKIPPED: {diags_ig:?}"
@@ -538,7 +540,7 @@ fn w1b_req2_pross_ig_v_serp_colloidal_and_none_needed_diagnostics() {
     ));
     assert!(
         diags_both_none.iter().any(|d| {
-            d.code == "PROSS_SERP_RESCUE_NONE_NEEDED"
+            d.code.as_str() == "PROSS_SERP_RESCUE_NONE_NEEDED"
                 && d.severity == ConstructDiagnosticSeverity::Pass
         }),
         "Both PROSS & SERp NoneNeeded must emit Pass PROSS_SERP_RESCUE_NONE_NEEDED: {diags_both_none:?}"
@@ -552,7 +554,8 @@ fn w1b_req2_pross_ig_v_serp_colloidal_and_none_needed_diagnostics() {
     ));
     assert!(
         diags_pross_only_none.iter().any(|d| {
-            d.code == "PROSS_RESCUE_NONE_NEEDED" && d.severity == ConstructDiagnosticSeverity::Info
+            d.code.as_str() == "PROSS_RESCUE_NONE_NEEDED"
+                && d.severity == ConstructDiagnosticSeverity::Info
         }),
         "PROSS NoneNeeded (while SERp is Skipped/Proposed, e.g. CAH2 H94A) must emit explicit Info PROSS_RESCUE_NONE_NEEDED: {diags_pross_only_none:?}"
     );
@@ -688,18 +691,24 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::Motif1d,
         verified_3d: false,
+
+        chain_ids: Vec::new(),
     };
     let pdb_hem = CofactorAnnotationDto {
         label: "HEM".to_owned(),
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::PdbHolo,
         verified_3d: true,
+
+        chain_ids: Vec::new(),
     };
     let pdb_hec = CofactorAnnotationDto {
         label: "HEC".to_owned(),
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::PdbHolo,
         verified_3d: true,
+
+        chain_ids: Vec::new(),
     };
     let mut order_a = Vec::new();
     upsert_cofactor_annotation_canonical(&mut order_a, motif_heme.clone());
@@ -722,18 +731,24 @@ fn w1b_req3_canonical_cofactor_dedup_verified_wording_and_crm1_nes_gating() {
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::Motif1d,
         verified_3d: false,
+
+        chain_ids: Vec::new(),
     };
     let zn_m2 = CofactorAnnotationDto {
         label: "Zn2+".to_owned(),
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::Motif1d,
         verified_3d: false,
+
+        chain_ids: Vec::new(),
     };
     let zn_g3d = CofactorAnnotationDto {
         label: "Zn2+ / structural metal".to_owned(),
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::Geometry3d,
         verified_3d: true,
+
+        chain_ids: Vec::new(),
     };
     let mut zn_fwd = Vec::new();
     for a in [zn_m1.clone(), zn_m2.clone(), zn_g3d.clone()] {
@@ -757,12 +772,16 @@ fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::Motif1d,
         verified_3d: false,
+
+        chain_ids: Vec::new(),
     };
     let heme_long = CofactorAnnotationDto {
         label: "Cytochrome c Heme-Binding CxxCH".to_owned(),
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::Motif1d,
         verified_3d: false,
+
+        chain_ids: Vec::new(),
     };
     let mut h_fwd = Vec::new();
     upsert_cofactor_annotation_canonical(&mut h_fwd, heme_short.clone());
@@ -778,12 +797,16 @@ fn w1b_req3_rule3_equal_provenance_dedup_and_heteronuclear_mofes() {
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::Motif1d,
         verified_3d: false,
+
+        chain_ids: Vec::new(),
     };
     let nifq_mo_fes = CofactorAnnotationDto {
         label: "NifQ [Mo-3Fe-4S] Cofactor Cluster".to_owned(),
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::Motif1d,
         verified_3d: false,
+
+        chain_ids: Vec::new(),
     };
     let mut mofes_fwd = Vec::new();
     upsert_cofactor_annotation_canonical(&mut mofes_fwd, fes_rad_sam.clone());
@@ -804,6 +827,8 @@ fn w1b_req3_unverified_1d_cofactor_wording() {
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::Motif1d,
         verified_3d: false,
+
+        chain_ids: Vec::new(),
     };
 
     // 4. Unverified 1D cofactor bucket MUST NOT claim "verified"
@@ -919,12 +944,15 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
     ));
     assert!(
         diags_ubq.iter().any(|d| {
-            d.code == "LOW_NET_CHARGE_PH74" && d.severity == ConstructDiagnosticSeverity::Info
+            d.code.as_str() == "LOW_NET_CHARGE_PH74"
+                && d.severity == ConstructDiagnosticSeverity::Info
         }),
         "Hydrophilic high-solubility low-charge chain must emit Info LOW_NET_CHARGE_PH74: {diags_ubq:?}"
     );
     assert!(
-        !diags_ubq.iter().any(|d| d.code == "ISOELECTRIC_CRASH_PH74"),
+        !diags_ubq
+            .iter()
+            .any(|d| d.code.as_str() == "ISOELECTRIC_CRASH_PH74"),
         "Ubiquitin-like chain must not emit Warning ISOELECTRIC_CRASH_PH74: {diags_ubq:?}"
     );
 
@@ -940,7 +968,8 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
     ));
     assert!(
         diags_flz1.iter().any(|d| {
-            d.code == "ISOELECTRIC_CRASH_PH74" && d.severity == ConstructDiagnosticSeverity::Warning
+            d.code.as_str() == "ISOELECTRIC_CRASH_PH74"
+                && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Poorly soluble low-charge chain must remain Warning ISOELECTRIC_CRASH_PH74: {diags_flz1:?}"
     );
@@ -961,7 +990,7 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
         &hb_subunits,
         crate::chain_eval::ComplexStoichiometryKind::Heteromer,
     );
-    assert_eq!(hb_diag.code, "COMPLEX_BUFFER_PH_NARROW_WINDOW");
+    assert_eq!(hb_diag.code.as_str(), "COMPLEX_BUFFER_PH_NARROW_WINDOW");
     assert_eq!(hb_diag.severity, ConstructDiagnosticSeverity::Info);
     assert!(
         hb_diag

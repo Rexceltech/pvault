@@ -365,7 +365,7 @@ fn test_p3djoin_v10_rescues_truncated_heteromer_and_identifies_cluster_compartme
     let conflict_diag = report
         .diagnostics
         .iter()
-        .find(|d| d.code == "MULTIMER_COMPARTMENT_CONFLICT")
+        .find(|d| d.code.as_str() == "MULTIMER_COMPARTMENT_CONFLICT")
         .expect("MULTIMER_COMPARTMENT_CONFLICT diagnostic");
     assert!(
         conflict_diag.message.contains("intracellular: chain #1"),
@@ -423,7 +423,7 @@ fn wave5a_self_attributing_complex_diagnostics_embed_sorted_capped_chain_ids() {
         &twelve_subunits,
         ComplexStoichiometryKind::Heteromer,
     );
-    assert_eq!(diag_12.code, "COMPLEX_BUFFER_PH_CONFLICT");
+    assert_eq!(diag_12.code.as_str(), "COMPLEX_BUFFER_PH_CONFLICT");
     assert!(
         diag_12
             .message
@@ -462,7 +462,7 @@ fn wave5a_self_attributing_complex_diagnostics_embed_sorted_capped_chain_ids() {
         &narrow_subunits,
         ComplexStoichiometryKind::Heteromer,
     );
-    assert_eq!(narrow_diag.code, "COMPLEX_BUFFER_PH_NARROW_WINDOW");
+    assert_eq!(narrow_diag.code.as_str(), "COMPLEX_BUFFER_PH_NARROW_WINDOW");
     assert!(
         narrow_diag.message.contains("chain #2"),
         "Expected offending chain #2 in COMPLEX_BUFFER_PH_NARROW_WINDOW: {}",
@@ -480,7 +480,7 @@ fn wave5a_self_attributing_complex_diagnostics_embed_sorted_capped_chain_ids() {
         &no_win_subunits,
         ComplexStoichiometryKind::Heteromer,
     );
-    assert_eq!(no_win_diag.code, "COMPLEX_BUFFER_PH_CONFLICT");
+    assert_eq!(no_win_diag.code.as_str(), "COMPLEX_BUFFER_PH_CONFLICT");
     assert!(
         no_win_diag
             .message

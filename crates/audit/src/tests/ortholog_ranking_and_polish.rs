@@ -200,7 +200,7 @@ fn vault_ortholog_pipeline_rejects_non_improving_wt_scores_indel_query_id_and_su
         !rep_empty
             .diagnostics
             .iter()
-            .any(|d| d.code == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
+            .any(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
         "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE must be suppressed when backup_orthologs is empty"
     );
 
@@ -245,7 +245,7 @@ fn vault_ortholog_pipeline_rejects_non_improving_wt_scores_indel_query_id_and_su
     let rescue_diag = rep_indel
         .diagnostics
         .iter()
-        .find(|d| d.code == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
+        .find(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
         .expect("SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE");
     assert!(
         rescue_diag.message.contains(&format!("{qid}% query id")),
@@ -363,7 +363,7 @@ fn heteromer_strain_normalized_paired_species_boost_and_interface_caution() {
     let diag_a = rep
         .diagnostics
         .iter()
-        .find(|d| d.chain_id == Some(1) && d.code == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
+        .find(|d| d.chain_id == Some(1) && d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
         .expect("Chain A rescue diagnostic");
     assert!(
         diag_a.message.contains("co-evolving paired-species taxon")
@@ -389,7 +389,7 @@ fn heteromer_strain_normalized_paired_species_boost_and_interface_caution() {
     let hom_diag = hom_rep
         .diagnostics
         .iter()
-        .find(|d| d.code == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
+        .find(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
         .expect("Homomer rescue diagnostic");
     assert!(
         !hom_diag.message.contains("heteromer"),
@@ -425,10 +425,10 @@ fn build_disordered_overhang_crop_fixture(
         matched_motifs: Vec::new(),
         pre_resolved_3d: Some(Arc::new(p3d)),
         core,
-        quaternary_interface_mask: vec![false; seq_len],
-        interchain_3d_mask: vec![false; seq_len],
-        interchain_disulfide_mask: vec![false; seq_len],
-        cofactor_pocket_mask: vec![false; seq_len],
+        quaternary_interface_mask: pvault_core::types::FrameMask::falses(seq_len),
+        interchain_3d_mask: pvault_core::types::FrameMask::falses(seq_len),
+        interchain_disulfide_mask: pvault_core::types::FrameMask::falses(seq_len),
+        cofactor_pocket_mask: pvault_core::types::FrameMask::falses(seq_len),
         verified_3d_cofactors: Vec::new(),
         has_shared_3d_co_complex: false,
     };
@@ -525,8 +525,8 @@ fn partial_trim_stop_reason_transparency_for_interface_cofactor_coiled_coil_and_
 
     // 3. N-term halted by single-residue interchain interface anchor (aa 32) & C-term halted by cofactor pocket (aa 130 -> ±2 = 128..=132)
     let (_, _, mut iface_spine) = build_disordered_overhang_crop_fixture(seq_len, 60, 110);
-    iface_spine.quaternary_interface_mask[31] = true; // aa 32
-    iface_spine.cofactor_pocket_mask[129] = true; // aa 130 (±2 -> 128..=132)
+    iface_spine.quaternary_interface_mask.as_bool_mut_slice()[31] = true; // aa 32
+    iface_spine.cofactor_pocket_mask.as_bool_mut_slice()[129] = true; // aa 130 (±2 -> 128..=132)
     let iface_out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: slice,
         intent: ConstructCompartmentIntent::Cytosolic,

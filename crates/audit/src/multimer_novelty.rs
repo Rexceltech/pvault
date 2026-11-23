@@ -6,6 +6,7 @@ use super::chain_eval::frames::{
     is_unmodeled_or_low_complexity_p3d_chain_packed,
     is_unmodeled_or_low_complexity_p3d_chain_with_table,
 };
+use super::diagnostics::AuditDiagnosticCode;
 use super::dto::{
     ChainViabilityDto, CofactorAnnotationDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus,
     PdbSubunitMappingDto, SharedPdbAssemblyDto,
@@ -115,7 +116,7 @@ fn emit_homomer_coevolution_skipped(
     diagnostics.push(ConstructDiagnosticItemDto::for_complex(
         ConstructDiagnosticSeverity::Skipped,
         ConstructDiagnosticCategory::MultimerCoEvolution,
-        "HOMOMER_COEVOLUTION_SKIPPED",
+        AuditDiagnosticCode::HomomerCoevolutionSkipped,
         format!(
             "All {total_chain_count} chains share an identical subunit sequence (homo-oligomer); cross-family taxonomic species pairing and operon co-evolution checks do not apply."
         ),
@@ -138,7 +139,7 @@ fn emit_monomer_pairing_skipped(
             ConstructDiagnosticSeverity::Skipped,
             ConstructDiagnosticCategory::MultimerCoEvolution,
             None,
-            "MULTIMER_PAIRING_SKIPPED",
+            AuditDiagnosticCode::MultimerPairingSkipped,
             "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.".to_owned(),
         ));
     }
@@ -228,7 +229,9 @@ fn format_zero_paired_species_prose(
     (message, remediation)
 }
 
-fn format_multimer_compartment_conflict_message(chains: &[ChainViabilityDto]) -> Option<String> {
+fn format_multimer_compartment_conflict_message(
+    chains: &[ChainViabilityDto],
+) -> Option<(String, Vec<u32>)> {
     let mut intra_ids = Vec::new();
     let mut extra_ids = Vec::new();
     for chain in chains {
@@ -243,8 +246,15 @@ fn format_multimer_compartment_conflict_message(chains: &[ChainViabilityDto]) ->
     }
     let intra_label = super::diagnostics::complex_buffer::format_offending_chain_ids(&intra_ids);
     let extra_label = super::diagnostics::complex_buffer::format_offending_chain_ids(&extra_ids);
-    Some(format!(
-        "Compartment mismatch across chains (intracellular: {intra_label} vs. secreted/extracellular: {extra_label}); verify biological co-localization."
+    let mut chain_ids = intra_ids;
+    chain_ids.extend(extra_ids);
+    chain_ids.sort_unstable();
+    chain_ids.dedup();
+    Some((
+        format!(
+            "Compartment mismatch across chains (intracellular: {intra_label} vs. secreted/extracellular: {extra_label}); verify biological co-localization."
+        ),
+        chain_ids,
     ))
 }
 
@@ -256,14 +266,15 @@ fn emit_multimer_pairing_and_compartment_outcome(
 ) -> ComplexPairingEvaluation {
     let paired_species_count = summary.paired_species_count;
     let operon_pair_count = summary.operon_pair_count;
-    if let Some(msg) = format_multimer_compartment_conflict_message(chains) {
+    if let Some((msg, chain_ids)) = format_multimer_compartment_conflict_message(chains) {
         diagnostics.push(
             ConstructDiagnosticItemDto::for_complex(
                 ConstructDiagnosticSeverity::Error,
                 ConstructDiagnosticCategory::MultimerCoEvolution,
-                "MULTIMER_COMPARTMENT_CONFLICT",
+                AuditDiagnosticCode::MultimerCompartmentConflict,
                 msg.clone(),
             )
+            .with_chain_ids(chain_ids)
             .with_remediation(
                 "Verify that all chains co-localize in the same subcellular compartment or crop extracellular chains to interacting cytosolic domains.",
             ),
@@ -289,7 +300,7 @@ fn emit_multimer_pairing_and_compartment_outcome(
             ConstructDiagnosticItemDto::for_complex(
                 severity,
                 ConstructDiagnosticCategory::MultimerCoEvolution,
-                "MULTIMER_ZERO_PAIRED_SPECIES",
+                AuditDiagnosticCode::MultimerZeroPairedSpecies,
                 msg.clone(),
             )
             .with_remediation(remediation),
@@ -314,7 +325,7 @@ fn emit_multimer_pairing_and_compartment_outcome(
     diagnostics.push(ConstructDiagnosticItemDto::for_complex(
         ConstructDiagnosticSeverity::Pass,
         ConstructDiagnosticCategory::MultimerCoEvolution,
-        "MULTIMER_SPECIES_PAIRING",
+        AuditDiagnosticCode::MultimerSpeciesPairing,
         msg.clone(),
     ));
     ComplexPairingEvaluation {
@@ -667,12 +678,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Warning,
                     ConstructDiagnosticCategory::ChemicalLiability,
-                    "FE_S_CLUSTER_O2_LABILE_WARN",
+                    AuditDiagnosticCode::FeSClusterO2LabileWarn,
                     format!(
                         "O2-labile iron-sulfur / Radical SAM prosthetic cofactor(s) detected: {}.",
                         buckets.fes_labels.join(", ")
                     ),
                 )
+                .with_chain_ids(buckets.fes_chain_ids.clone())
                 .with_remediation(
                     "Supplement expression media with Fe2+/S2- (ferric ammonium citrate + L-cysteine), co-express isc/suf Fe-S assembly operons, and purify under reducing/anaerobic conditions (never use oxidizing SHuffle/Origami strains).",
                 ),
@@ -687,9 +699,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
-                    "COFACTOR_SUPPLEMENTATION_HINT",
+                    AuditDiagnosticCode::CofactorSupplementationHint,
                     message,
                 )
+                .with_chain_ids(buckets.prosthetic.chain_ids.clone())
                 .with_remediation(
                     "Supplement expression media and lysis/purification buffers with the required prosthetic metal ions or tight redox cofactors (omit EDTA for metalloproteins).",
                 ),
@@ -704,9 +717,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
-                    "COFACTOR_BUFFER_STABILITY_HINT",
+                    AuditDiagnosticCode::CofactorBufferStabilityHint,
                     message,
                 )
+                .with_chain_ids(buckets.folding.chain_ids.clone())
                 .with_remediation(
                     "Include required fold-stabilizing divalent cations (e.g., 1-5 mM Mg2+/Mn2+/Ca2+, omitting EDTA) or tight nucleotide stabilizers (e.g., GDP/GTP) in lysis and purification buffers.",
                 ),
@@ -721,45 +735,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Info,
                     ConstructDiagnosticCategory::ChemicalLiability,
-                    "COFACTOR_SUBSTRATE_NOTE",
+                    AuditDiagnosticCode::CofactorSubstrateNote,
                     message,
                 )
+                .with_chain_ids(buckets.substrate.chain_ids.clone())
                 .with_remediation(
                     "Assay and co-crystallization reference only; reversible catalytic substrates do NOT require expression-media supplementation.",
                 ),
             );
         }
         if buckets.has_only_small_molecule_ligands() {
-            let message = if !buckets.small_molecule.verified_labels.is_empty()
-                && buckets.small_molecule.candidate_labels.is_empty()
-            {
-                format!(
-                    "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {}. Pocket residues are protected from surface mutagenesis.",
-                    buckets.small_molecule.verified_labels.join(", ")
-                )
-            } else if buckets.small_molecule.verified_labels.is_empty() {
-                format!(
-                    "Sequence/annotation small-molecule ligand or enzyme hint(s) without 3D holo verification: {}.",
-                    buckets.small_molecule.candidate_labels.join(", ")
-                )
-            } else {
-                format!(
-                    "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {} (pocket residues protected from surface mutagenesis); additional unverified 1D annotation hint(s): {}.",
-                    buckets.small_molecule.verified_labels.join(", "),
-                    buckets.small_molecule.candidate_labels.join(", ")
-                )
-            };
-            diagnostics.push(
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Info,
-                    ConstructDiagnosticCategory::ChemicalLiability,
-                    "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE",
-                    message,
-                )
-                .with_remediation(
-                    "Reference only; non-cofactor small-molecule ligands, synthetic inhibitors, or sequence enzyme annotations do NOT require expression-media supplementation.",
-                ),
-            );
+            emit_small_molecule_ligand_diagnostic(&buckets.small_molecule, diagnostics);
         }
     }
 
@@ -770,9 +756,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut all_annotations: Vec<CofactorAnnotationDto> = Vec::new();
         for c in chains {
             for ann in &c.cofactors {
+                let mut attributed = ann.clone();
+                attributed.chain_ids = vec![c.chain_id];
                 super::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical(
                     &mut all_annotations,
-                    ann.clone(),
+                    attributed,
                 );
             }
         }
@@ -780,7 +768,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             diagnostics.push(ConstructDiagnosticItemDto::for_complex(
                 ConstructDiagnosticSeverity::Skipped,
                 ConstructDiagnosticCategory::ChemicalLiability,
-                "COFACTOR_CHECK_SKIPPED",
+                AuditDiagnosticCode::CofactorCheckSkipped,
                 "No BioLiP2-filtered 3D holo ligand or sequence/UniProt metal/cofactor motif detected; cofactor supplementation check skipped (apo-compatible unless an unmodeled ligand is required).".to_owned(),
             ));
             return all_annotations;
@@ -837,7 +825,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 monomer_assembly_diagnostics: vec![ConstructDiagnosticItemDto::for_complex(
                     ConstructDiagnosticSeverity::Skipped,
                     ConstructDiagnosticCategory::StructuralNovelty,
-                    "PDB_NOVELTY_SKIPPED",
+                    AuditDiagnosticCode::PdbNoveltySkipped,
                     note,
                 )],
             };
@@ -1102,16 +1090,27 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 struct CofactorClassBucket<'a> {
     verified_labels: Vec<&'a str>,
     candidate_labels: Vec<&'a str>,
+    chain_ids: Vec<u32>,
+}
+
+fn extend_unique_sorted_chain_ids(dst: &mut Vec<u32>, src: &[u32]) {
+    if src.is_empty() {
+        return;
+    }
+    dst.extend(src.iter().copied().filter(|&id| id > 0));
+    dst.sort_unstable();
+    dst.dedup();
 }
 
 impl<'a> CofactorClassBucket<'a> {
     #[inline]
-    fn push(&mut self, label: &'a str, verified_3d: bool) {
+    fn push(&mut self, label: &'a str, verified_3d: bool, chain_ids: &[u32]) {
         if verified_3d {
             self.verified_labels.push(label);
         } else {
             self.candidate_labels.push(label);
         }
+        extend_unique_sorted_chain_ids(&mut self.chain_ids, chain_ids);
     }
 
     #[inline]
@@ -1139,6 +1138,7 @@ impl<'a> CofactorClassBucket<'a> {
 #[derive(Default)]
 struct ClassifiedCofactorBuckets<'a> {
     fes_labels: Vec<&'a str>,
+    fes_chain_ids: Vec<u32>,
     prosthetic: CofactorClassBucket<'a>,
     folding: CofactorClassBucket<'a>,
     substrate: CofactorClassBucket<'a>,
@@ -1156,6 +1156,43 @@ impl ClassifiedCofactorBuckets<'_> {
     }
 }
 
+fn emit_small_molecule_ligand_diagnostic(
+    small_molecule: &CofactorClassBucket<'_>,
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let message = if !small_molecule.verified_labels.is_empty()
+        && small_molecule.candidate_labels.is_empty()
+    {
+        format!(
+            "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {}. Pocket residues are protected from surface mutagenesis.",
+            small_molecule.verified_labels.join(", ")
+        )
+    } else if small_molecule.verified_labels.is_empty() {
+        format!(
+            "Sequence/annotation small-molecule ligand or enzyme hint(s) without 3D holo verification: {}.",
+            small_molecule.candidate_labels.join(", ")
+        )
+    } else {
+        format!(
+            "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {} (pocket residues protected from surface mutagenesis); additional unverified 1D annotation hint(s): {}.",
+            small_molecule.verified_labels.join(", "),
+            small_molecule.candidate_labels.join(", ")
+        )
+    };
+    diagnostics.push(
+        ConstructDiagnosticItemDto::for_complex(
+            ConstructDiagnosticSeverity::Info,
+            ConstructDiagnosticCategory::ChemicalLiability,
+            AuditDiagnosticCode::CofactorSmallMoleculeLigandNote,
+            message,
+        )
+        .with_chain_ids(small_molecule.chain_ids.clone())
+        .with_remediation(
+            "Reference only; non-cofactor small-molecule ligands, synthetic inhibitors, or sequence enzyme annotations do NOT require expression-media supplementation.",
+        ),
+    );
+}
+
 fn partition_cofactor_buckets(
     all_annotations: &[CofactorAnnotationDto],
 ) -> ClassifiedCofactorBuckets<'_> {
@@ -1167,18 +1204,22 @@ fn partition_cofactor_buckets(
             CofactorClass::ProstheticMetalOrRedox => {
                 if is_o2_labile_fes_hint(&ann.label) {
                     b.fes_labels.push(&ann.label);
+                    extend_unique_sorted_chain_ids(&mut b.fes_chain_ids, &ann.chain_ids);
                 } else {
-                    b.prosthetic.push(&ann.label, ann.verified_3d);
+                    b.prosthetic
+                        .push(&ann.label, ann.verified_3d, &ann.chain_ids);
                 }
             }
             CofactorClass::FoldingEssentialLigand => {
-                b.folding.push(&ann.label, ann.verified_3d);
+                b.folding.push(&ann.label, ann.verified_3d, &ann.chain_ids);
             }
             CofactorClass::ReversibleCatalyticSubstrate => {
-                b.substrate.push(&ann.label, ann.verified_3d);
+                b.substrate
+                    .push(&ann.label, ann.verified_3d, &ann.chain_ids);
             }
             CofactorClass::SmallMoleculeLigandOrInhibitor => {
-                b.small_molecule.push(&ann.label, ann.verified_3d);
+                b.small_molecule
+                    .push(&ann.label, ann.verified_3d, &ann.chain_ids);
             }
         }
     }
@@ -1327,7 +1368,7 @@ fn build_monomer_native_homooligomer_diagnostic(
     let mut diag = ConstructDiagnosticItemDto::for_complex(
         ConstructDiagnosticSeverity::Info,
         ConstructDiagnosticCategory::StructuralNovelty,
-        "PDB_NATIVE_HOMOOLIGOMER_INFO",
+        AuditDiagnosticCode::PdbNativeHomooligomerInfo,
         message,
     )
     .with_remediation(remediation);
@@ -3513,15 +3554,35 @@ fn build_paralog_competition_diagnostics(
         } else {
             "shared polymer entity"
         };
+        let mut paralog_chain_ids: Vec<u32> = Vec::new();
+        if let Some(cls_a) = classes.get(u_a) {
+            paralog_chain_ids.extend(
+                cls_a
+                    .chain_indices
+                    .iter()
+                    .map(|&ci| resolve_orig_chain_id(orig_chain_ids, ci)),
+            );
+        }
+        if let Some(cls_b) = classes.get(u_b) {
+            paralog_chain_ids.extend(
+                cls_b
+                    .chain_indices
+                    .iter()
+                    .map(|&ci| resolve_orig_chain_id(orig_chain_ids, ci)),
+            );
+        }
+        paralog_chain_ids.sort_unstable();
+        paralog_chain_ids.dedup();
         let diag = ConstructDiagnosticItemDto::for_complex(
             ConstructDiagnosticSeverity::Warning,
             ConstructDiagnosticCategory::StructuralNovelty,
-            "PARALOGOUS_SUBUNIT_COMPETITION",
+            AuditDiagnosticCode::ParalogousSubunitCompetition,
             format!(
                 "Non-identical paralogous subunits Chain #{id_lo} ('{hdr_lo}') and Chain #{id_hi} ('{hdr_hi}') compete for the same PDB polymer entity {}_{} ({copy_noun}); subunits may represent mutually exclusive alternative isoforms rather than a simultaneous stoichiometric assembly.",
                 wit.pdb_id, wit.pdb_chain
             ),
         )
+        .with_chain_ids(paralog_chain_ids)
         .with_remediation(
             "Verify whether competing paralogs co-assemble simultaneously or partition them into separate isoform-specific sub-complex audits.",
         );

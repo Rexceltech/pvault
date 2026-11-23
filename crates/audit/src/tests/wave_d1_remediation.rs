@@ -57,7 +57,7 @@ fn d1_1_dms_window_and_batch_fasta_never_escalate_unanchored_wt_clade_divergence
         !rep_dms
             .diagnostics
             .iter()
-            .any(|d| d.code == "ULTRACONSERVED_VIOLATION"),
+            .any(|d| d.code.as_str() == "ULTRACONSERVED_VIOLATION"),
         "Unanchored dms_span must not emit ULTRACONSERVED_VIOLATION"
     );
 
@@ -93,7 +93,7 @@ fn d1_2_internal_stop_ambiguous_residues_and_alignment_gaps_diagnostics() {
     let stop_diag = parsed
         .diagnostics
         .iter()
-        .find(|d| d.code == "INTERNAL_STOP_CODON")
+        .find(|d| d.code.as_str() == "INTERNAL_STOP_CODON")
         .expect("internal stop codon diagnostic");
     assert_eq!(stop_diag.severity, ConstructDiagnosticSeverity::Error);
     assert_eq!(stop_diag.span, Some(cspan(3, 3)));
@@ -101,7 +101,7 @@ fn d1_2_internal_stop_ambiguous_residues_and_alignment_gaps_diagnostics() {
     let amb_diag = parsed
         .diagnostics
         .iter()
-        .find(|d| d.code == "AMBIGUOUS_RESIDUE_DETECTED")
+        .find(|d| d.code.as_str() == "AMBIGUOUS_RESIDUE_DETECTED")
         .expect("ambiguous residue diagnostic");
     assert_eq!(amb_diag.severity, ConstructDiagnosticSeverity::Warning);
     assert_eq!(amb_diag.span, Some(cspan(4, 4)));
@@ -114,7 +114,7 @@ fn d1_2_internal_stop_ambiguous_residues_and_alignment_gaps_diagnostics() {
     let gap_diag = parsed
         .diagnostics
         .iter()
-        .find(|d| d.code == "ALIGNMENT_GAPS_STRIPPED")
+        .find(|d| d.code.as_str() == "ALIGNMENT_GAPS_STRIPPED")
         .expect("alignment gaps diagnostic");
     assert_eq!(gap_diag.severity, ConstructDiagnosticSeverity::Info);
 
@@ -125,7 +125,7 @@ fn d1_2_internal_stop_ambiguous_residues_and_alignment_gaps_diagnostics() {
         !trailing_only
             .diagnostics
             .iter()
-            .any(|d| d.code == "INTERNAL_STOP_CODON")
+            .any(|d| d.code.as_str() == "INTERNAL_STOP_CODON")
     );
 
     // Only stops/gaps -> EMPTY_SEQUENCE Error, no panic
@@ -135,7 +135,8 @@ fn d1_2_internal_stop_ambiguous_residues_and_alignment_gaps_diagnostics() {
         all_empty
             .diagnostics
             .iter()
-            .any(|d| d.code == "EMPTY_SEQUENCE" && d.severity == ConstructDiagnosticSeverity::Error)
+            .any(|d| d.code.as_str() == "EMPTY_SEQUENCE"
+                && d.severity == ConstructDiagnosticSeverity::Error)
     );
 }
 
@@ -290,7 +291,7 @@ fn d1_4_exact_member_anchoring_u_to_x_and_his_tev_curated_sp_frame_safety() -> a
         rep_tagged
             .diagnostics
             .iter()
-            .any(|d| d.code == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
+            .any(|d| d.code.as_str() == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
         "NTermCassetteShifted frame must preserve MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE: {:?}",
         rep_tagged
             .diagnostics
@@ -489,7 +490,7 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: 6,
         clade_outcome: &clade_outcome,
         pross_outcome: &pross_off,
@@ -497,14 +498,16 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         surface_cys_eval: &surface_cys_eval,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         is_cropped_slice: true,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     assert!(
         !cropped_diags
             .iter()
-            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP" || d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
+            .any(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP"
+                || d.code.as_str() == "TERMINAL_BOUNDARY_CAP_PASS"),
         "Auto-cropped slice with cap defect must omit TERMINAL_BOUNDARY_CAP and NEVER emit false TERMINAL_BOUNDARY_CAP_PASS: {:?}",
         cropped_diags
             .iter()

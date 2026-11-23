@@ -3,8 +3,8 @@
 
 use super::dto::ChainSurfaceAuditDto;
 use pvault_core::types::{
-    CentroidCol, CentroidCol0, Construct, ConstructPos0, FrameProjection, ModelAtom, ModelAtomIdx0,
-    Residue, StructureSource,
+    CentroidCol, CentroidCol0, Construct, ConstructPos0, FrameMask, FrameMaskRef, FrameProjection,
+    ModelAtom, ModelAtomIdx0, Pos0, Residue, StructureSource,
 };
 use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_query::service::ResidueEvolutionaryPrior;
@@ -73,13 +73,16 @@ impl ProjectedIdentityCoverage {
 }
 
 #[derive(Clone)]
-pub(crate) struct AtomConstructProjection {
-    pub(crate) atom_to_construct: Vec<Option<usize>>,
-    pub(crate) construct_to_atom: Vec<Option<usize>>,
+pub(crate) struct AtomConstructProjection<F = Construct> {
+    pub(crate) atom_to_construct: Vec<Option<Pos0<F>>>,
+    pub(crate) construct_to_atom: Vec<Option<ModelAtomIdx0>>,
     pub(crate) is_identity: bool,
 }
 
-impl AtomConstructProjection {
+const _: () = assert!(core::mem::size_of::<Option<ConstructPos0>>() == 2);
+const _: () = assert!(core::mem::size_of::<Option<ModelAtomIdx0>>() == 2);
+
+impl<F> AtomConstructProjection<F> {
     pub(crate) fn build(p3d_ctx: &PrecomputedCluster3d, construct_residues: &[Residue]) -> Self {
         let atoms_len = p3d_ctx.atoms0.len();
         let active_full = p3d_ctx.active_3d_residues();
@@ -110,23 +113,20 @@ impl AtomConstructProjection {
                 return gapped_proj;
             }
         }
-        let proj = FrameProjection::<ModelAtom, Construct>::build(active_seq, construct_residues);
+        let proj = FrameProjection::<ModelAtom, F>::build(active_seq, construct_residues);
         let is_identity = atoms_len == active_seq.len()
             && atoms_len == construct_len
             && proj.is_exact_sequence_identity();
         let atom_to_construct = (0..atoms_len)
             .map(|a_idx| {
-                ModelAtomIdx0::try_from_usize(a_idx)
-                    .and_then(|a0| proj.project_0based(a0))
-                    .map(ConstructPos0::as_usize)
+                ModelAtomIdx0::try_from_usize(a_idx).and_then(|a0| proj.project_0based(a0))
             })
             .collect();
         let construct_to_atom = (0..construct_len)
             .map(|q_idx| {
-                ConstructPos0::try_from_usize(q_idx)
+                Pos0::<F>::try_from_usize(q_idx)
                     .and_then(|q0| proj.project_back_0based(q0))
-                    .map(ModelAtomIdx0::as_usize)
-                    .filter(|&a| a < atoms_len)
+                    .filter(|a| a.as_usize() < atoms_len)
             })
             .collect();
         Self {
@@ -134,6 +134,12 @@ impl AtomConstructProjection {
             construct_to_atom,
             is_identity,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn identity(len: usize) -> Self {
+        Self::from_offset(len, len, 0, 0, len)
     }
 
     fn from_offset(
@@ -148,9 +154,15 @@ impl AtomConstructProjection {
         for k in 0..span_len {
             let a_idx = atom_offset + k;
             let q_idx = construct_offset + k;
-            if a_idx < atoms_len && q_idx < construct_len {
-                atom_to_construct[a_idx] = Some(q_idx);
-                construct_to_atom[q_idx] = Some(a_idx);
+            if a_idx < atoms_len
+                && q_idx < construct_len
+                && let (Some(q0), Some(a0)) = (
+                    Pos0::<F>::try_from_usize(q_idx),
+                    ModelAtomIdx0::try_from_usize(a_idx),
+                )
+            {
+                atom_to_construct[a_idx] = Some(q0);
+                construct_to_atom[q_idx] = Some(a0);
             }
         }
         Self {
@@ -179,8 +191,10 @@ impl AtomConstructProjection {
             if construct_residues.get(q_idx).copied() != Some(res) {
                 return None;
             }
-            atom_to_construct[a_idx] = Some(q_idx);
-            construct_to_atom[q_idx] = Some(a_idx);
+            let q0 = Pos0::<F>::try_from_usize(q_idx)?;
+            let a0 = ModelAtomIdx0::try_from_usize(a_idx)?;
+            atom_to_construct[a_idx] = Some(q0);
+            construct_to_atom[q_idx] = Some(a0);
         }
         Some(Self {
             atom_to_construct,
@@ -189,32 +203,47 @@ impl AtomConstructProjection {
         })
     }
 
+    #[inline]
+    #[must_use]
+    pub(crate) fn atom_to_construct_usize(&self, a_idx: usize) -> Option<usize> {
+        self.atom_to_construct
+            .get(a_idx)
+            .copied()
+            .flatten()
+            .map(Pos0::as_usize)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn construct_to_atom_usize(&self, q_idx: usize) -> Option<usize> {
+        self.construct_to_atom
+            .get(q_idx)
+            .copied()
+            .flatten()
+            .map(ModelAtomIdx0::as_usize)
+    }
+
     pub(crate) fn project_construct_mask_to_atoms(
         &self,
-        construct_mask: &[bool],
+        construct_mask: FrameMaskRef<'_, F>,
         unmapped_default: bool,
-    ) -> Vec<bool> {
-        self.atom_to_construct
+    ) -> FrameMask<ModelAtom> {
+        let raw: Vec<bool> = self
+            .atom_to_construct
             .iter()
-            .map(|&opt_q| {
-                opt_q.map_or(unmapped_default, |q_idx| {
-                    construct_mask.get(q_idx).copied().unwrap_or(false)
-                })
-            })
-            .collect()
+            .map(|&opt_q| opt_q.map_or(unmapped_default, |q0| construct_mask.get(q0)))
+            .collect();
+        FrameMask::from_vec(raw)
     }
 
     pub(crate) fn project_atom_mask_to_construct(
         &self,
-        atom_mask: &[bool],
-        construct_mask: &mut [bool],
+        atom_mask: FrameMaskRef<'_, ModelAtom>,
+        construct_mask: &mut FrameMask<F>,
     ) {
-        for (a_idx, &flag) in atom_mask.iter().enumerate() {
-            if flag
-                && let Some(Some(q_idx)) = self.atom_to_construct.get(a_idx)
-                && let Some(slot) = construct_mask.get_mut(*q_idx)
-            {
-                *slot = true;
+        for (a_idx, &flag) in atom_mask.as_bool_slice().iter().enumerate() {
+            if flag && let Some(Some(q0)) = self.atom_to_construct.get(a_idx) {
+                construct_mask.set(*q0, true);
             }
         }
     }
@@ -237,7 +266,7 @@ impl AtomConstructProjection {
         let mut exact_matches = 0usize;
         let mut mature_aligned = 0usize;
         for (q_idx, &q_res) in construct_residues.iter().enumerate() {
-            let Some(a_idx) = self.construct_to_atom.get(q_idx).copied().flatten() else {
+            let Some(a_idx) = self.construct_to_atom_usize(q_idx) else {
                 continue;
             };
             let Some(&a_res) = active_3d_residues.get(a_idx) else {
@@ -311,22 +340,23 @@ impl AtomConstructProjection {
                 >= construct_len.saturating_mul(MIN_EXPERIMENTAL_SHORT_SURFACE_3D_COVERAGE_PCT)
     }
 
-    /// Rebases a cargo-frame [`AtomConstructProjection`] into a containing `eval_chain` frame of
-    /// length `eval_len` at 0-based offset `cargo_offset_in_eval` in $O(L)$ with zero Gotoh
-    /// re-alignment (`INV-W4C-CARGO-NORM-1`).
+    /// Rebases a frame-`F` [`AtomConstructProjection`] into a containing `eval_chain` [`Construct`]
+    /// frame of length `eval_len` at 0-based offset `cargo_offset_in_eval` in $O(L)$ with zero
+    /// Gotoh re-alignment (`INV-W4C-CARGO-NORM-1`, `INV-SEAM-2`).
     #[must_use]
     pub(crate) fn rebase_into_eval_frame(
         &self,
         cargo_offset_in_eval: usize,
         eval_len: usize,
-    ) -> Self {
-        let atom_to_construct: Vec<Option<usize>> = self
+    ) -> AtomConstructProjection<Construct> {
+        let atom_to_construct: Vec<Option<ConstructPos0>> = self
             .atom_to_construct
             .iter()
             .map(|&opt_q| {
                 opt_q
-                    .and_then(|q| q.checked_add(cargo_offset_in_eval))
+                    .and_then(|q| q.as_usize().checked_add(cargo_offset_in_eval))
                     .filter(|&eq| eq < eval_len)
+                    .and_then(ConstructPos0::try_from_usize)
             })
             .collect();
         let mut construct_to_atom = vec![None; eval_len];
@@ -337,7 +367,7 @@ impl AtomConstructProjection {
                 construct_to_atom[eq] = opt_a;
             }
         }
-        Self {
+        AtomConstructProjection {
             atom_to_construct,
             construct_to_atom,
             is_identity: false,
@@ -416,7 +446,7 @@ impl AtomConstructProjection {
         construct_len: usize,
     ) -> Option<(usize, pvault_core::types::ConstructPos1)> {
         let a_idx = pos_1based.to_0based().as_usize();
-        let q_idx = (*self.atom_to_construct.get(a_idx)?)?;
+        let q_idx = self.atom_to_construct_usize(a_idx)?;
         if q_idx >= construct_len || q_idx >= usize::from(u16::MAX) {
             return None;
         }
@@ -576,10 +606,10 @@ pub(crate) struct AtomEvolutionaryPriorInput<'a> {
     pub(crate) hoisted: &'a HoistedClusterEpistasisTable,
     pub(crate) resolved_3d: &'a pvault_storage::p3d::ResolvedSequenceEnsemble3D,
     pub(crate) projection: Option<&'a AtomConstructProjection>,
-    pub(crate) quaternary_interface_mask: Option<&'a [bool]>,
-    pub(crate) cofactor_pocket_mask: Option<&'a [bool]>,
-    pub(crate) construct_topology_exclude_mask: Option<&'a [bool]>,
-    pub(crate) atom_topology_exclude_mask: Option<&'a [bool]>,
+    pub(crate) quaternary_interface_mask: Option<FrameMaskRef<'a, Construct>>,
+    pub(crate) cofactor_pocket_mask: Option<FrameMaskRef<'a, Construct>>,
+    pub(crate) construct_topology_exclude_mask: Option<FrameMaskRef<'a, Construct>>,
+    pub(crate) atom_topology_exclude_mask: Option<FrameMaskRef<'a, ModelAtom>>,
     pub(crate) metal_coordinated_construct_positions:
         Option<&'a [pvault_core::types::ConstructPos1]>,
 }
@@ -651,7 +681,7 @@ struct AtomPriorColLookup<'a> {
 impl AtomPriorColLookup<'_> {
     fn resolve(&self, atom_idx: usize) -> Option<(usize, usize)> {
         if let Some(proj) = self.projection {
-            let q_idx = (*proj.atom_to_construct.get(atom_idx)?)?;
+            let q_idx = proj.atom_to_construct_usize(atom_idx)?;
             let c_col = (*self.q_to_clean_c_col.get(q_idx)?)?;
             return Some((c_col, q_idx));
         }
@@ -690,14 +720,14 @@ fn is_atom_topology_excluded(
     atom_idx: usize,
     full_q_idx: usize,
 ) -> bool {
-    input
-        .construct_topology_exclude_mask
-        .and_then(|m| m.get(full_q_idx).copied())
-        .unwrap_or(false)
-        || input
-            .atom_topology_exclude_mask
-            .and_then(|m| m.get(atom_idx).copied())
-            .unwrap_or(false)
+    let construct_hit = ConstructPos0::try_from_usize(full_q_idx).is_some_and(|q0| {
+        input
+            .construct_topology_exclude_mask
+            .is_some_and(|m| m.get(q0))
+    });
+    let atom_hit = ModelAtomIdx0::try_from_usize(atom_idx)
+        .is_some_and(|a0| input.atom_topology_exclude_mask.is_some_and(|m| m.get(a0)));
+    construct_hit || atom_hit
 }
 
 fn is_atom_site_protected(
@@ -707,19 +737,15 @@ fn is_atom_site_protected(
     full_q_idx: usize,
     construct_pos: pvault_core::types::ConstructPos1,
 ) -> bool {
+    let q0_opt = ConstructPos0::try_from_usize(full_q_idx);
     let in_cofactor = input
         .resolved_3d
         .cofactor_contact_positions
         .binary_search(&u16::try_from(atom_idx).unwrap_or(u16::MAX))
         .is_ok()
-        || input
-            .cofactor_pocket_mask
-            .and_then(|m| m.get(full_q_idx).copied())
-            .unwrap_or(false);
-    let in_interface = input
-        .quaternary_interface_mask
-        .and_then(|m| m.get(full_q_idx).copied())
-        .unwrap_or(false);
+        || q0_opt.is_some_and(|q0| input.cofactor_pocket_mask.is_some_and(|m| m.get(q0)));
+    let in_interface =
+        q0_opt.is_some_and(|q0| input.quaternary_interface_mask.is_some_and(|m| m.get(q0)));
     let in_topo_excluded = is_atom_topology_excluded(input, atom_idx, full_q_idx);
     let in_metal = input
         .metal_coordinated_construct_positions

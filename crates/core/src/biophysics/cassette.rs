@@ -10,8 +10,12 @@
 //!    cassette-free target insert used for soluble-core cropping, boundary-cap checks, and
 //!    target-domain chemical/linker/motif liability gating.
 
-use super::developability::MIN_MATURE_CORE_LEN;
-use crate::types::Residue;
+use super::composition::{
+    SignalPeptideOverride, resolve_signal_peptide_residues, signal_peptide_cleavage_pos_raw,
+};
+use super::developability::{MIN_MATURE_CORE_LEN, PredictedSpClampPolicy};
+use crate::types::{ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
+use serde::{Deserialize, Serialize};
 
 /// Maximum terminal window (in residues from N- or C-terminus) inspected for tandem affinity/protease cassettes.
 pub const TERMINAL_CASSETTE_SCAN_WINDOW: usize = 64;
@@ -194,15 +198,260 @@ const ENTEROKINASE_CORE: [Residue; 5] =
     [Residue::D, Residue::D, Residue::D, Residue::D, Residue::K];
 const WELQUT_CORE: [Residue; 4] = [Residue::W, Residue::E, Residue::L, Residue::Q];
 
-const LONG_UNAMBIGUOUS_TAG_MOTIFS: [(&str, &[Residue]); 8] = [
-    ("3xFLAG", &THREE_X_FLAG_MOTIF),
-    ("FLAG", &FLAG_TAG_MOTIF),
-    ("Myc", &MYC_TAG_MOTIF),
-    ("HA", &HA_TAG_MOTIF),
-    ("AviTag", &AVITAG_MOTIF),
-    ("SpyTag", &SPYTAG003_MOTIF),
-    ("SpyTag", &SPYTAG002_MOTIF),
-    ("SpyTag", &SPYTAG001_MOTIF),
+/// Closed 1-byte terminal placement tag for [`DetectedTerminalTagDto`] and [`BlockedProteaseSiteDto`]
+/// (`size_of::<Option<TagTerminus>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagTerminus {
+    NTerm = 1,
+    CTerm = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TagTerminus>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TagTerminus>>() == 1);
+
+impl TagTerminus {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NTerm => "n_term",
+            Self::CTerm => "c_term",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn display_prefix(self) -> &'static str {
+        match self {
+            Self::NTerm => "N-term",
+            Self::CTerm => "C-term",
+        }
+    }
+}
+
+/// Closed 1-byte classification of terminal affinity/epitope tags, secretory signal peptides, and
+/// large solubility/purification fusion partners (`size_of::<Option<TerminalTagKind>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalTagKind {
+    HisTag = 1,
+    StrepTagIi = 2,
+    TwinStrep = 3,
+    Flag = 4,
+    ThreeXFlag = 5,
+    Myc = 6,
+    Ha = 7,
+    AviTag = 8,
+    SpyTag = 9,
+    CTag = 10,
+    SignalPeptide = 11,
+    Mbp = 12,
+    Sumo = 13,
+    Gst = 14,
+    TrxA = 15,
+    NusA = 16,
+    Gb1 = 17,
+    Zz = 18,
+    DsbA = 19,
+    DsbC = 20,
+    HaloTag = 21,
+    Snap = 22,
+    SpyCatcher = 23,
+}
+
+const _: () = assert!(core::mem::size_of::<TerminalTagKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TerminalTagKind>>() == 1);
+
+impl TerminalTagKind {
+    /// Human-readable canonical display label for diagnostic prose and CLI summaries.
+    #[inline]
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::HisTag => "His-tag",
+            Self::StrepTagIi => "Strep-tag II",
+            Self::TwinStrep => "Twin-Strep",
+            Self::Flag => "FLAG",
+            Self::ThreeXFlag => "3xFLAG",
+            Self::Myc => "Myc",
+            Self::Ha => "HA",
+            Self::AviTag => "AviTag",
+            Self::SpyTag => "SpyTag",
+            Self::CTag => "C-tag",
+            Self::SignalPeptide => "Signal peptide",
+            Self::Mbp => "MBP",
+            Self::Sumo => "SUMO",
+            Self::Gst => "GST",
+            Self::TrxA => "TrxA",
+            Self::NusA => "NusA",
+            Self::Gb1 => "GB1",
+            Self::Zz => "ZZ",
+            Self::DsbA => "DsbA",
+            Self::DsbC => "DsbC",
+            Self::HaloTag => "HaloTag",
+            Self::Snap => "SNAP",
+            Self::SpyCatcher => "SpyCatcher",
+        }
+    }
+
+    /// Returns `true` iff this tag is a short synthetic affinity/epitope tag (excluding signal
+    /// peptides and large solubility fusion partners).
+    #[inline]
+    #[must_use]
+    pub const fn is_affinity_or_epitope_tag(self) -> bool {
+        matches!(
+            self,
+            Self::HisTag
+                | Self::StrepTagIi
+                | Self::TwinStrep
+                | Self::Flag
+                | Self::ThreeXFlag
+                | Self::Myc
+                | Self::Ha
+                | Self::AviTag
+                | Self::SpyTag
+                | Self::CTag
+        )
+    }
+}
+
+/// Structured terminal affinity/fusion/signal-peptide tag span in expressed-construct 1-based
+/// coordinates (`INV-SEAM-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DetectedTerminalTagDto {
+    pub kind: TerminalTagKind,
+    pub terminus: TagTerminus,
+    pub span: ConstructSpan1,
+}
+
+impl DetectedTerminalTagDto {
+    /// Formats a human-readable display string (e.g., `"N-term His-tag"`, `"Signal peptide (1..18)"`).
+    #[must_use]
+    pub fn display_string(self) -> String {
+        if self.kind == TerminalTagKind::SignalPeptide {
+            format!(
+                "Signal peptide ({}..{})",
+                self.span.start_1based(),
+                self.span.end_1based()
+            )
+        } else {
+            format!(
+                "{} {}",
+                self.terminus.display_prefix(),
+                self.kind.display_label()
+            )
+        }
+    }
+}
+
+/// Structured sterically blocked site-specific protease motif (`P1' == Pro`, `INV-SEAM-4`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlockedProteaseSiteDto {
+    pub label: String,
+    pub terminus: TagTerminus,
+    pub motif_span: ConstructSpan1,
+    pub p1_prime: Residue,
+}
+
+/// Closed 3-state site-specific protease scan status at one construct terminus (`INV-SEAM-4`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ProteaseSiteStatus {
+    #[default]
+    None,
+    Cleavable(ProteaseCutHit),
+    Blocked {
+        label: &'static str,
+        motif_span: ConstructSpan1,
+        p1_prime: Residue,
+    },
+}
+
+impl ProteaseSiteStatus {
+    #[inline]
+    #[must_use]
+    pub const fn cleavable(self) -> Option<ProteaseCutHit> {
+        match self {
+            Self::Cleavable(hit) => Some(hit),
+            Self::None | Self::Blocked { .. } => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn blocked(self) -> Option<(&'static str, ConstructSpan1, Residue)> {
+        match self {
+            Self::Blocked {
+                label,
+                motif_span,
+                p1_prime,
+            } => Some((label, motif_span, p1_prime)),
+            Self::None | Self::Cleavable(_) => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_cleavable(self) -> bool {
+        matches!(self, Self::Cleavable(_))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_blocked(self) -> bool {
+        matches!(self, Self::Blocked { .. })
+    }
+}
+
+/// Single-source tag-aware N-terminal signal-peptide localization shared across `soluble_crop.rs`
+/// and `developability/mod.rs` (`INV-SEAM-4`, guaranteeing `pvault-audit` and `workbench-wasm` parity).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LocalizedSignalPeptide {
+    #[default]
+    Absent,
+    /// Native leading secretory signal peptide starting at residue 1 (`1..=sp_end`).
+    NativeLeading { span: ConstructSpan1 },
+    /// Secretory signal peptide displaced behind an N-terminal affinity tag cassette
+    /// (`sp_span.start_1based() == tag_end.get() + 1 > 1`).
+    MisorderedBehindTag {
+        tag_end: ConstructPos1,
+        sp_span: ConstructSpan1,
+    },
+}
+
+impl LocalizedSignalPeptide {
+    #[inline]
+    #[must_use]
+    pub const fn span(self) -> Option<ConstructSpan1> {
+        match self {
+            Self::Absent => None,
+            Self::NativeLeading { span } | Self::MisorderedBehindTag { sp_span: span, .. } => {
+                Some(span)
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn cleavage_end(self) -> Option<u16> {
+        match self.span() {
+            Some(span) => Some(span.end_1based()),
+            None => None,
+        }
+    }
+}
+
+const LONG_UNAMBIGUOUS_TAG_MOTIFS: [(TerminalTagKind, &[Residue]); 8] = [
+    (TerminalTagKind::ThreeXFlag, &THREE_X_FLAG_MOTIF),
+    (TerminalTagKind::Flag, &FLAG_TAG_MOTIF),
+    (TerminalTagKind::Myc, &MYC_TAG_MOTIF),
+    (TerminalTagKind::Ha, &HA_TAG_MOTIF),
+    (TerminalTagKind::AviTag, &AVITAG_MOTIF),
+    (TerminalTagKind::SpyTag, &SPYTAG003_MOTIF),
+    (TerminalTagKind::SpyTag, &SPYTAG002_MOTIF),
+    (TerminalTagKind::SpyTag, &SPYTAG001_MOTIF),
 ];
 
 /// Closed 2-variant policy controlling extreme C-terminal 4-aa `CaptureSelect` `C-tag` (`EPEA`)
@@ -239,12 +488,12 @@ pub struct ProteaseCutHit {
 /// Deterministic N- and C-terminal engineering cassette scan result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TerminalCassetteScan {
-    /// Detected affinity/epitope tags in N-to-C order (`"N-term ..."`, `"C-term ..."`).
-    pub detected_tags: Vec<String>,
-    /// Innermost N-terminal site-specific protease cleavage hit, if any.
-    pub n_protease: Option<ProteaseCutHit>,
-    /// Innermost C-terminal site-specific protease cleavage hit, if any.
-    pub c_protease: Option<ProteaseCutHit>,
+    /// Detected affinity/epitope tags in N-to-C order with exact expressed-construct coordinates.
+    pub detected_tags: Vec<DetectedTerminalTagDto>,
+    /// Innermost N-terminal site-specific protease status (`None`, `Cleavable`, or `Blocked`).
+    pub n_protease: ProteaseSiteStatus,
+    /// Innermost C-terminal site-specific protease status (`None`, `Cleavable`, or `Blocked`).
+    pub c_protease: ProteaseSiteStatus,
     /// `0`-based start of the biological target core (`0` when no synthetic N-cassette is present).
     pub n_synthetic_end: usize,
     /// `0`-based exclusive end of the biological target core (`residues.len()` when no synthetic C-cassette is present).
@@ -253,10 +502,62 @@ pub struct TerminalCassetteScan {
 
 #[derive(Copy, Clone)]
 struct CandidateTagSpan {
-    label: &'static str,
+    kind: TerminalTagKind,
     start: usize,
     end: usize,
     is_poly_his: bool,
+}
+
+impl CandidateTagSpan {
+    fn to_detected_dto(self, terminus: TagTerminus) -> Option<DetectedTerminalTagDto> {
+        let s1 = u16::try_from(self.start.saturating_add(1)).ok()?;
+        let e1 = u16::try_from(self.end).ok()?;
+        let span = ConstructSpan1::from_raw_1based(s1, e1)?;
+        Some(DetectedTerminalTagDto {
+            kind: self.kind,
+            terminus,
+            span,
+        })
+    }
+}
+
+/// Uniform `>= 2`-residue `{G, S}` N-terminal junction spacer trimmer (`INV-SEAM-3`).
+///
+/// Advances past `2..=MAX_JUNCTION_GS_LINKER` consecutive `{G, S}` residues immediately after an
+/// uncleaved N-terminal tag while preserving `>= min_remaining` downstream residues and NEVER
+/// stripping an isolated single target-protein `G` or `S` (e.g., `MDYKDDDDK` + `SKGEELFT...`).
+#[inline]
+fn trim_n_junction_gs_spacer(residues: &[Residue], tag_end: usize, min_remaining: usize) -> usize {
+    let seq_len = residues.len();
+    let max_end = tag_end
+        .saturating_add(MAX_JUNCTION_GS_LINKER)
+        .min(seq_len.saturating_sub(min_remaining));
+    let mut cursor = tag_end;
+    while cursor < max_end && matches!(residues[cursor], Residue::G | Residue::S) {
+        cursor += 1;
+    }
+    if cursor.saturating_sub(tag_end) >= 2 {
+        cursor
+    } else {
+        tag_end
+    }
+}
+
+/// Uniform `>= 2`-residue `{G, S}` C-terminal junction spacer trimmer (`INV-SEAM-3`).
+#[inline]
+fn trim_c_junction_gs_spacer(residues: &[Residue], tag_start: usize, min_floor: usize) -> usize {
+    let gs_floor = tag_start
+        .saturating_sub(MAX_JUNCTION_GS_LINKER)
+        .max(min_floor);
+    let mut cursor = tag_start;
+    while cursor > gs_floor && matches!(residues[cursor - 1], Residue::G | Residue::S) {
+        cursor -= 1;
+    }
+    if tag_start.saturating_sub(cursor) >= 2 {
+        cursor
+    } else {
+        tag_start
+    }
 }
 
 #[inline]
@@ -300,7 +601,7 @@ fn collect_strep_tag_candidates(
                         i
                     };
                 cands.push(CandidateTagSpan {
-                    label: "Twin-Strep",
+                    kind: TerminalTagKind::TwinStrep,
                     start: win_start + tag_start_rel,
                     end: win_start + twin_end_rel,
                     is_poly_his: false,
@@ -325,7 +626,7 @@ fn collect_strep_tag_candidates(
             let abs_e = win_start + pos + STREP_II_MOTIF.len();
             if !overlaps_any(cands, abs_s, abs_e) {
                 cands.push(CandidateTagSpan {
-                    label: "Strep-tag II",
+                    kind: TerminalTagKind::StrepTagIi,
                     start: abs_s,
                     end: abs_e,
                     is_poly_his: false,
@@ -346,14 +647,14 @@ fn collect_window_tag_candidates(
     collect_strep_tag_candidates(win, win_start, &mut cands);
 
     // 3. Long unambiguous tags (3xFLAG before FLAG, Myc, HA, AviTag, SpyTag003/002/001)
-    for (label, pat) in LONG_UNAMBIGUOUS_TAG_MOTIFS {
+    for (kind, pat) in LONG_UNAMBIGUOUS_TAG_MOTIFS {
         for pos in 0..win.len() {
             if matches_prefix(&win[pos..], pat) {
                 let abs_s = win_start + pos;
                 let abs_e = abs_s + pat.len();
                 if !overlaps_any(&cands, abs_s, abs_e) {
                     cands.push(CandidateTagSpan {
-                        label,
+                        kind,
                         start: abs_s,
                         end: abs_e,
                         is_poly_his: false,
@@ -377,7 +678,7 @@ fn collect_window_tag_candidates(
                 let abs_e = win_start + h_idx;
                 if !overlaps_any(&cands, abs_s, abs_e) {
                     cands.push(CandidateTagSpan {
-                        label: "His-tag",
+                        kind: TerminalTagKind::HisTag,
                         start: abs_s,
                         end: abs_e,
                         is_poly_his: true,
@@ -399,7 +700,7 @@ fn collect_window_tag_candidates(
         let abs_e = residues.len();
         if !overlaps_any(&cands, abs_s, abs_e) {
             cands.push(CandidateTagSpan {
-                label: "C-tag",
+                kind: TerminalTagKind::CTag,
                 start: abs_s,
                 end: abs_e,
                 is_poly_his: false,
@@ -675,49 +976,154 @@ fn match_protease_at(
     None
 }
 
+#[derive(Copy, Clone)]
+struct BlockedProteaseCandidate {
+    label: &'static str,
+    motif_start: usize,
+    core_len: usize,
+    motif_end: usize,
+    p1_prime: Residue,
+}
+
+impl BlockedProteaseCandidate {
+    fn to_status(self) -> Option<ProteaseSiteStatus> {
+        let s1 = u16::try_from(self.motif_start.saturating_add(1)).ok()?;
+        let e1 = u16::try_from(self.motif_end).ok()?;
+        let motif_span = ConstructSpan1::from_raw_1based(s1, e1)?;
+        Some(ProteaseSiteStatus::Blocked {
+            label: self.label,
+            motif_span,
+            p1_prime: self.p1_prime,
+        })
+    }
+}
+
+/// Matches strictly canonical `P1' == Pro` steric protease blocks (`ENLYFQ|P`, `IEGR|P`, `IDGR|P`,
+/// `DDDDK|P` outside `FLAG`, `WELQ|P`) at `0`-based index `pos` (`INV-SEAM-4`).
+fn match_blocked_protease_at(
+    residues: &[Residue],
+    pos: usize,
+    allow_welqut: bool,
+) -> Option<BlockedProteaseCandidate> {
+    let rem = &residues[pos..];
+    if matches_prefix(rem, &TEV_CORE) && rem.get(6) == Some(&Residue::P) {
+        return Some(BlockedProteaseCandidate {
+            label: "TEV (ENLYFQ↓X)",
+            motif_start: pos,
+            core_len: 6,
+            motif_end: pos + 7,
+            p1_prime: Residue::P,
+        });
+    }
+    if rem.len() >= 5
+        && rem[0] == Residue::I
+        && matches!(rem[1], Residue::E | Residue::D)
+        && rem[2] == Residue::G
+        && rem[3] == Residue::R
+        && rem[4] == Residue::P
+    {
+        return Some(BlockedProteaseCandidate {
+            label: "Factor Xa (IEGR↓X)",
+            motif_start: pos,
+            core_len: 4,
+            motif_end: pos + 5,
+            p1_prime: Residue::P,
+        });
+    }
+    if matches_prefix(rem, &ENTEROKINASE_CORE)
+        && !is_flag_embedded_enterokinase(residues, pos)
+        && rem.get(5) == Some(&Residue::P)
+    {
+        return Some(BlockedProteaseCandidate {
+            label: "Enterokinase (DDDDK↓X)",
+            motif_start: pos,
+            core_len: 5,
+            motif_end: pos + 6,
+            p1_prime: Residue::P,
+        });
+    }
+    if allow_welqut && matches_prefix(rem, &WELQUT_CORE) && rem.get(4) == Some(&Residue::P) {
+        return Some(BlockedProteaseCandidate {
+            label: "WELQut (WELQ↓X)",
+            motif_start: pos,
+            core_len: 4,
+            motif_end: pos + 5,
+            p1_prime: Residue::P,
+        });
+    }
+    None
+}
+
+fn is_n_short_protease_anchored(
+    residues: &[Residue],
+    pos: usize,
+    label: &str,
+    anchor_base: usize,
+    n_tags: &[CandidateTagSpan],
+) -> bool {
+    let preceded_by_tag = n_tags
+        .iter()
+        .any(|t| t.end <= pos && (pos - t.end) <= MAX_INTRA_CASSETTE_POLYLINKER);
+    let max_lead = if label.starts_with("WELQut") { 4 } else { 6 };
+    let lead_clean = pos <= max_lead
+        && residues[..pos]
+            .iter()
+            .all(|&r| matches!(r, Residue::M | Residue::G | Residue::S | Residue::A));
+    let sp_anchored = anchor_base > 0 && pos >= anchor_base && pos <= anchor_base + max_lead;
+    preceded_by_tag || lead_clean || sp_anchored
+}
+
 fn detect_innermost_n_protease(
     residues: &[Residue],
     scan_end: usize,
     anchor_base: usize,
     n_tags: &[CandidateTagSpan],
-) -> Option<ProteaseCutHit> {
+) -> ProteaseSiteStatus {
     let seq_len = residues.len();
-    let mut best: Option<ProteaseCutHit> = None;
+    let mut best_cleavable: Option<ProteaseCutHit> = None;
+    let mut best_blocked: Option<BlockedProteaseCandidate> = None;
     for pos in 0..scan_end {
-        let Some(hit) = match_protease_at(residues, pos, false) else {
-            continue;
-        };
-        if hit.motif_recognition_end > scan_end
-            || seq_len.saturating_sub(hit.scissile_cut) < MIN_MATURE_CORE_LEN
-        {
+        if let Some(hit) = match_protease_at(residues, pos, false) {
+            if hit.motif_recognition_end > scan_end
+                || seq_len.saturating_sub(hit.scissile_cut) < MIN_MATURE_CORE_LEN
+            {
+                continue;
+            }
+            let motif_len = hit.motif_recognition_end - hit.motif_start;
+            let allowed = if motif_len <= 5 {
+                is_n_short_protease_anchored(residues, pos, hit.label, anchor_base, n_tags)
+            } else {
+                true
+            };
+            if allowed {
+                best_cleavable = Some(hit);
+            }
             continue;
         }
-        let preceded_by_tag = n_tags
-            .iter()
-            .any(|t| t.end <= pos && (pos - t.end) <= MAX_INTRA_CASSETTE_POLYLINKER);
-        let motif_len = hit.motif_recognition_end - hit.motif_start;
-        let is_short_4_or_5 = motif_len <= 5;
-        let allowed = if is_short_4_or_5 {
-            let max_lead = if hit.label.starts_with("WELQut") {
-                4
+        if let Some(blk) = match_blocked_protease_at(residues, pos, true) {
+            if blk.motif_end > scan_end
+                || seq_len.saturating_sub(blk.motif_start + blk.core_len) < MIN_MATURE_CORE_LEN
+                || overlaps_any(n_tags, blk.motif_start, blk.motif_end)
+            {
+                continue;
+            }
+            let allowed = if blk.core_len <= 5 {
+                is_n_short_protease_anchored(residues, pos, blk.label, anchor_base, n_tags)
             } else {
-                6
+                true
             };
-            let lead_clean = pos <= max_lead
-                && residues[..pos]
-                    .iter()
-                    .all(|&r| matches!(r, Residue::M | Residue::G | Residue::S | Residue::A));
-            let sp_anchored =
-                anchor_base > 0 && pos >= anchor_base && pos <= anchor_base + max_lead;
-            preceded_by_tag || lead_clean || sp_anchored
-        } else {
-            true
-        };
-        if allowed {
-            best = Some(hit);
+            if allowed {
+                best_blocked = Some(blk);
+            }
         }
     }
-    best
+    if let Some(hit) = best_cleavable {
+        ProteaseSiteStatus::Cleavable(hit)
+    } else if let Some(blk) = best_blocked {
+        blk.to_status().unwrap_or(ProteaseSiteStatus::None)
+    } else {
+        ProteaseSiteStatus::None
+    }
 }
 
 fn detect_innermost_c_protease(
@@ -725,39 +1131,60 @@ fn detect_innermost_c_protease(
     c_scan_start: usize,
     min_start: usize,
     c_tags: &[CandidateTagSpan],
-) -> Option<ProteaseCutHit> {
+) -> ProteaseSiteStatus {
     let seq_len = residues.len();
+    let mut first_blocked: Option<BlockedProteaseCandidate> = None;
     for pos in c_scan_start.max(min_start)..seq_len {
-        let Some(hit) = match_protease_at(residues, pos, true) else {
-            continue;
-        };
-        if hit.motif_start < min_start {
+        if let Some(hit) = match_protease_at(residues, pos, true) {
+            if hit.motif_start < min_start {
+                continue;
+            }
+            let followed_by_tag = c_tags.iter().any(|t| {
+                t.start >= hit.scissile_cut
+                    && t.start <= hit.motif_recognition_end + MAX_INTRA_CASSETTE_POLYLINKER
+            });
+            let motif_len = hit.motif_recognition_end - hit.motif_start;
+            let allowed = if hit.label.starts_with("Sortase") {
+                let near_cterm = seq_len.saturating_sub(hit.motif_start) <= 12;
+                let in_sortase_zone = seq_len.saturating_sub(hit.motif_start) <= 24;
+                in_sortase_zone && (near_cterm || followed_by_tag)
+            } else if motif_len <= 5 {
+                followed_by_tag
+            } else {
+                seq_len.saturating_sub(hit.motif_recognition_end) <= 12 || followed_by_tag
+            };
+            if allowed {
+                return ProteaseSiteStatus::Cleavable(hit);
+            }
             continue;
         }
-        let followed_by_tag = c_tags.iter().any(|t| {
-            t.start >= hit.scissile_cut
-                && t.start <= hit.motif_recognition_end + MAX_INTRA_CASSETTE_POLYLINKER
-        });
-        let motif_len = hit.motif_recognition_end - hit.motif_start;
-        let allowed = if hit.label.starts_with("Sortase") {
-            let near_cterm = seq_len.saturating_sub(hit.motif_start) <= 12;
-            let in_sortase_zone = seq_len.saturating_sub(hit.motif_start) <= 24;
-            in_sortase_zone && (near_cterm || followed_by_tag)
-        } else if motif_len <= 5 {
-            followed_by_tag
-        } else {
-            seq_len.saturating_sub(hit.motif_recognition_end) <= 12 || followed_by_tag
-        };
-        if allowed {
-            return Some(hit);
+        if first_blocked.is_none()
+            && let Some(blk) = match_blocked_protease_at(residues, pos, false)
+            && blk.motif_start >= min_start
+            && !overlaps_any(c_tags, blk.motif_start, blk.motif_end)
+        {
+            let scissile_cut = blk.motif_start + blk.core_len;
+            let followed_by_tag = c_tags.iter().any(|t| {
+                t.start >= scissile_cut && t.start <= blk.motif_end + MAX_INTRA_CASSETTE_POLYLINKER
+            });
+            let allowed = if blk.core_len <= 5 {
+                followed_by_tag
+            } else {
+                seq_len.saturating_sub(blk.motif_end) <= 12 || followed_by_tag
+            };
+            if allowed {
+                first_blocked = Some(blk);
+            }
         }
     }
-    None
+    first_blocked
+        .and_then(BlockedProteaseCandidate::to_status)
+        .unwrap_or(ProteaseSiteStatus::None)
 }
 
 struct NTerminalCassetteResolution {
     tags: Vec<CandidateTagSpan>,
-    protease: Option<ProteaseCutHit>,
+    protease: ProteaseSiteStatus,
     synthetic_end: usize,
     /// Furthest N-terminal index claimed by detected N-terminal cassette elements even when
     /// `synthetic_end` is clamped to `0` on bare tag-only sequences (`INV-D1-CLI-CASSETTE-8`).
@@ -772,33 +1199,30 @@ fn resolve_n_terminal_cassette(
     let n_scan_end = seq_len.min(TERMINAL_CASSETTE_SCAN_WINDOW);
     let raw_n_cands = collect_window_tag_candidates(residues, 0, n_scan_end, false);
     let mut n_tags = filter_anchored_n_tags(raw_n_cands, anchor_base);
-    let mut n_protease = detect_innermost_n_protease(residues, n_scan_end, anchor_base, &n_tags)
-        .map(|np| peel_chained_n_terminal_protease(residues, np, seq_len));
+    let mut n_protease =
+        match detect_innermost_n_protease(residues, n_scan_end, anchor_base, &n_tags) {
+            ProteaseSiteStatus::Cleavable(np) => ProteaseSiteStatus::Cleavable(
+                peel_chained_n_terminal_protease(residues, np, seq_len),
+            ),
+            other => other,
+        };
 
-    if let Some(np) = n_protease {
+    if let Some(np) = n_protease.cleavable() {
         n_tags.retain(|t| t.end <= np.motif_start || t.start >= np.motif_recognition_end);
     }
 
     let last_n_tag_end = n_tags.last().map_or(0, |t| t.end);
-    let mut n_synthetic_end = match n_protease {
+    let mut n_synthetic_end = match n_protease.cleavable() {
         Some(np) if np.motif_recognition_end >= last_n_tag_end => np.motif_recognition_end,
         _ if last_n_tag_end > 0 => {
-            let mut cursor = last_n_tag_end;
-            while cursor < last_n_tag_end + MAX_JUNCTION_GS_LINKER
-                && cursor < seq_len
-                && seq_len.saturating_sub(cursor + 1) >= MIN_MATURE_CORE_LEN
-                && matches!(residues[cursor], Residue::G | Residue::S)
-            {
-                cursor += 1;
-            }
-            cursor
+            trim_n_junction_gs_spacer(residues, last_n_tag_end, MIN_MATURE_CORE_LEN)
         }
         _ => 0,
     };
     let n_claimed_end = n_synthetic_end;
     if seq_len.saturating_sub(n_synthetic_end) < MIN_MATURE_CORE_LEN {
         n_synthetic_end = 0;
-        n_protease = None;
+        n_protease = ProteaseSiteStatus::None;
     }
     NTerminalCassetteResolution {
         tags: n_tags,
@@ -813,7 +1237,7 @@ fn resolve_c_terminal_cassette(
     n_synthetic_end: usize,
     n_claimed_end: usize,
     c_tag_policy: ExtremeCTagPolicy,
-) -> (Vec<CandidateTagSpan>, Option<ProteaseCutHit>, usize) {
+) -> (Vec<CandidateTagSpan>, ProteaseSiteStatus, usize) {
     let seq_len = residues.len();
     let c_scan_start = seq_len
         .saturating_sub(TERMINAL_CASSETTE_SCAN_WINDOW)
@@ -825,12 +1249,12 @@ fn resolve_c_terminal_cassette(
     let min_c_start = n_claimed_end.saturating_add(MIN_MATURE_CORE_LEN);
     c_tags.retain(|t| t.start >= min_c_start);
     let mut c_protease = detect_innermost_c_protease(residues, c_scan_start, min_c_start, &c_tags);
-    if let Some(cp) = c_protease {
+    if let Some(cp) = c_protease.cleavable() {
         c_tags.retain(|t| t.end <= cp.motif_start || t.start >= cp.scissile_cut);
     }
 
     let first_c_tag_start = c_tags.first().map_or(seq_len, |t| t.start);
-    let raw_c_start = c_protease.map_or(first_c_tag_start, |cp| {
+    let raw_c_start = c_protease.cleavable().map_or(first_c_tag_start, |cp| {
         cp.motif_start.min(first_c_tag_start)
     });
     let mut c_synthetic_start = if raw_c_start < seq_len {
@@ -845,21 +1269,14 @@ fn resolve_c_terminal_cassette(
         {
             cursor -= 2;
         }
-        let gs_floor = cursor.saturating_sub(MAX_JUNCTION_GS_LINKER);
-        while cursor > gs_floor
-            && cursor > min_c_start
-            && matches!(residues[cursor - 1], Residue::G | Residue::S)
-        {
-            cursor -= 1;
-        }
-        cursor
+        trim_c_junction_gs_spacer(residues, cursor, min_c_start)
     } else {
         seq_len
     };
 
     if c_synthetic_start.saturating_sub(n_synthetic_end) < MIN_MATURE_CORE_LEN {
         c_synthetic_start = seq_len;
-        c_protease = None;
+        c_protease = ProteaseSiteStatus::None;
         c_tags.clear();
     }
     (c_tags, c_protease, c_synthetic_start)
@@ -874,9 +1291,9 @@ pub(crate) struct TerminalTagOnlyBounds {
     pub c_tag_start: usize,
 }
 
-/// Scans terminal affinity/epitope tags (plus up to `MAX_JUNCTION_GS_LINKER` `{G,S}` spacers and
+/// Scans terminal affinity/epitope tags (plus `2..=MAX_JUNCTION_GS_LINKER` `{G,S}` spacers and
 /// `XhoI` `LE` scars before C-terminal poly-His) without protease absorption or `MIN_MATURE_CORE_LEN`
-/// zero-clamping.
+/// zero-clamping (`INV-SEAM-3`).
 #[must_use]
 pub(crate) fn scan_terminal_tag_only_bounds(
     residues: &[Residue],
@@ -887,16 +1304,9 @@ pub(crate) fn scan_terminal_tag_only_bounds(
     let n_scan_end = seq_len.min(TERMINAL_CASSETTE_SCAN_WINDOW);
     let raw_n = collect_window_tag_candidates(residues, 0, n_scan_end, false);
     let n_tags = filter_anchored_n_tags(raw_n, anchor_base);
-    let n_tag_end = if let Some(last_end) = n_tags.last().map(|t| t.end) {
-        let mut cursor = last_end;
-        let max_cursor = (last_end + MAX_JUNCTION_GS_LINKER).min(seq_len);
-        while cursor < max_cursor && matches!(residues[cursor], Residue::G | Residue::S) {
-            cursor += 1;
-        }
-        cursor
-    } else {
-        0
-    };
+    let n_tag_end = n_tags
+        .last()
+        .map_or(0, |t| trim_n_junction_gs_spacer(residues, t.end, 0));
 
     let c_scan_start = seq_len
         .saturating_sub(TERMINAL_CASSETTE_SCAN_WINDOW)
@@ -912,11 +1322,7 @@ pub(crate) fn scan_terminal_tag_only_bounds(
         {
             cursor -= 2;
         }
-        let gs_floor = cursor.saturating_sub(MAX_JUNCTION_GS_LINKER).max(n_tag_end);
-        while cursor > gs_floor && matches!(residues[cursor - 1], Residue::G | Residue::S) {
-            cursor -= 1;
-        }
-        cursor
+        trim_c_junction_gs_spacer(residues, cursor, n_tag_end)
     } else {
         seq_len
     };
@@ -925,6 +1331,102 @@ pub(crate) fn scan_terminal_tag_only_bounds(
         n_tag_end,
         c_tag_start,
     }
+}
+
+/// Single-source tag-aware N-terminal signal-peptide localization + terminal engineering cassette
+/// scan shared across [`super::composition::compute_soluble_core_crop_with_anchors_and_sp`] and
+/// [`super::developability::evaluate_cleavage_and_mature_profile_with_options`] (`INV-SEAM-4`).
+#[must_use]
+pub fn localize_tag_aware_signal_peptide(
+    slice: PolypeptideSlice<'_>,
+    sp_override: SignalPeptideOverride,
+    sp_clamp: PredictedSpClampPolicy,
+    c_tag_policy: ExtremeCTagPolicy,
+) -> (LocalizedSignalPeptide, TerminalCassetteScan) {
+    let residues = slice.residues();
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    if seq_len == 0 {
+        return (
+            LocalizedSignalPeptide::Absent,
+            TerminalCassetteScan::default(),
+        );
+    }
+    let clamped_slice = &residues[..seq_len];
+    let outer_sp = slice.subslice(0..seq_len).and_then(|sub| {
+        let resolved = resolve_signal_peptide_residues(sub, sp_override);
+        sp_clamp.apply_to_cleavage_end(sp_override, resolved.cleavage_end)
+    });
+
+    let tag_first =
+        scan_terminal_engineering_cassettes_with_policy(clamped_slice, None, c_tag_policy);
+    let n_tag_core_s0 = tag_first.n_synthetic_end.min(seq_len);
+    let has_leading_n_tag = n_tag_core_s0 > 0
+        && tag_first
+            .detected_tags
+            .iter()
+            .any(|t| t.terminus == TagTerminus::NTerm && t.kind.is_affinity_or_epitope_tag());
+
+    if has_leading_n_tag
+        && slice.termini().has_intact_n_term()
+        && !matches!(
+            sp_override,
+            SignalPeptideOverride::Curated {
+                has_signal_peptide: false,
+                ..
+            }
+        )
+    {
+        let post_tag_sp_end = match sp_override {
+            SignalPeptideOverride::Curated {
+                has_signal_peptide: true,
+                cleavage_end: Some(ce),
+            } if usize::from(ce.get()) > n_tag_core_s0 => Some(ce.get()),
+            _ => signal_peptide_cleavage_pos_raw(&clamped_slice[n_tag_core_s0..]).and_then(|rel| {
+                let full_end =
+                    u16::try_from(n_tag_core_s0.saturating_add(usize::from(rel))).ok()?;
+                sp_clamp
+                    .apply_to_cleavage_end(sp_override, full_end)
+                    .filter(|&clamped| usize::from(clamped) > n_tag_core_s0)
+            }),
+        };
+        if let Some(sp_end) = post_tag_sp_end
+            && let Some(tag_end) = ConstructPos1::try_from_usize(n_tag_core_s0)
+            && let Some(sp_span) =
+                ConstructSpan1::from_raw_1based(tag_end.get().saturating_add(1), sp_end)
+        {
+            return (
+                LocalizedSignalPeptide::MisorderedBehindTag { tag_end, sp_span },
+                tag_first,
+            );
+        }
+        // An N-terminal affinity tag (e.g., `MHHHHHH`) preceding a cytosolic protein without a
+        // post-tag SP must not fabricate a `NativeLeading` SP unless explicitly curated positive.
+        if !matches!(
+            sp_override,
+            SignalPeptideOverride::Curated {
+                has_signal_peptide: true,
+                ..
+            }
+        ) {
+            return (LocalizedSignalPeptide::Absent, tag_first);
+        }
+    }
+
+    if let Some(sp_end) = outer_sp
+        && let Some(sp_span) = ConstructSpan1::from_raw_1based(1, sp_end)
+    {
+        let cassette = scan_terminal_engineering_cassettes_with_policy(
+            clamped_slice,
+            Some(sp_end),
+            c_tag_policy,
+        );
+        return (
+            LocalizedSignalPeptide::NativeLeading { span: sp_span },
+            cassette,
+        );
+    }
+
+    (LocalizedSignalPeptide::Absent, tag_first)
 }
 
 /// Scans up to `64 aa` at both termini of `residues` for affinity/epitope tags and site-specific
@@ -969,10 +1471,14 @@ pub fn scan_terminal_engineering_cassettes_with_policy(
 
     let mut detected_tags = Vec::with_capacity(n_res.tags.len() + c_tags.len());
     for t in &n_res.tags {
-        detected_tags.push(format!("N-term {}", t.label));
+        if let Some(dto) = t.to_detected_dto(TagTerminus::NTerm) {
+            detected_tags.push(dto);
+        }
     }
     for t in &c_tags {
-        detected_tags.push(format!("C-term {}", t.label));
+        if let Some(dto) = t.to_detected_dto(TagTerminus::CTerm) {
+            detected_tags.push(dto);
+        }
     }
 
     TerminalCassetteScan {
@@ -995,9 +1501,11 @@ mod tests {
             .filter_map(|&b| Residue::from_ascii(b))
             .collect();
         let scan = scan_terminal_engineering_cassettes(&bare, None);
-        assert_eq!(scan.detected_tags, vec!["N-term His-tag"]);
-        assert_eq!(scan.n_protease, None);
-        assert_eq!(scan.c_protease, None);
+        assert_eq!(scan.detected_tags.len(), 1);
+        assert_eq!(scan.detected_tags[0].kind, TerminalTagKind::HisTag);
+        assert_eq!(scan.detected_tags[0].terminus, TagTerminus::NTerm);
+        assert_eq!(scan.n_protease, ProteaseSiteStatus::None);
+        assert_eq!(scan.c_protease, ProteaseSiteStatus::None);
         assert_eq!(scan.n_synthetic_end, 0);
         assert_eq!(scan.c_synthetic_start, bare.len());
     }
@@ -1012,11 +1520,17 @@ mod tests {
         let residues: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
         let scan = scan_terminal_engineering_cassettes(&residues, None);
         assert_eq!(
-            scan.detected_tags,
-            vec!["N-term His-tag", "C-term Strep-tag II"]
+            scan.detected_tags
+                .iter()
+                .map(|t| (t.terminus, t.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                (TagTerminus::NTerm, TerminalTagKind::HisTag),
+                (TagTerminus::CTerm, TerminalTagKind::StrepTagIi),
+            ]
         );
-        assert!(scan.n_protease.is_some());
-        assert!(scan.c_protease.is_some());
+        assert!(scan.n_protease.is_cleavable());
+        assert!(scan.c_protease.is_cleavable());
         assert_eq!(scan.n_synthetic_end, 20);
         assert_eq!(scan.c_synthetic_start, 70);
     }
@@ -1056,7 +1570,7 @@ mod tests {
         let tandem = format!("{long_prefix}{cargo}");
         let t_res: Vec<Residue> = tandem.bytes().filter_map(Residue::from_ascii).collect();
         let scan = scan_terminal_engineering_cassettes(&t_res, None);
-        let np = scan.n_protease.expect("peeled TEV hit");
+        let np = scan.n_protease.cleavable().expect("peeled TEV hit");
         assert_eq!(np.label, "Thrombin (LVPR↓GS) -> TEV (ENLYFQ↓X)");
         assert_eq!(np.scissile_cut, long_prefix.len() - 1);
         assert_eq!(scan.n_synthetic_end, long_prefix.len());

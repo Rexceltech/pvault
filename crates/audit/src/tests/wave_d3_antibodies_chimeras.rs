@@ -2,7 +2,6 @@
 //! Multi-Domain Chimera Offset/Rescue Parity, Large Fusion Tags, and Exact-WT `C-tag` Guard
 //! (`INV-D3-INTERCHAIN-DISULFIDE-1` .. `INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`).
 
-use super::super::chain_eval::PrecomputedChainSpine;
 use super::super::diagnostics::{
     ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
 };
@@ -11,7 +10,6 @@ use super::super::multimer_novelty::classify_chain_conflict_compartment;
 use super::super::projection::{
     AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };
-use super::super::surface_and_rescue::PrecomputedChainSpineCore;
 use super::super::*;
 use super::fixtures::*;
 use pvault_core::biophysics::{
@@ -61,7 +59,7 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_memo_guar
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,
         pross_outcome: &pross_off,
@@ -69,13 +67,14 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_memo_guar
         surface_cys_eval: &surface_cys_eval,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     let ss_diag = diags
         .iter()
-        .find(|d| d.code == "DISULFIDE_IN_CYTOSOLIC")
+        .find(|d| d.code.as_str() == "DISULFIDE_IN_CYTOSOLIC")
         .expect("inter-chain disulfide under Cytosolic intent must emit DISULFIDE_IN_CYTOSOLIC");
     assert_eq!(ss_diag.severity, ConstructDiagnosticSeverity::Warning);
     assert!(
@@ -97,38 +96,20 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_memo_guar
 }
 
 #[test]
-fn d3_1_asymmetric_homomer_interchain_disulfide_memo_guard() {
+fn d3_1_asymmetric_homomer_interchain_disulfide_mask_union_symmetry() {
     let seq_len = 64;
-    let mut spine_a = PrecomputedChainSpine {
-        matched_motifs: Vec::new(),
-        pre_resolved_3d: None,
-        core: PrecomputedChainSpineCore::empty_short_circuit(),
-        quaternary_interface_mask: vec![false; seq_len],
-        interchain_3d_mask: Vec::new(),
-        interchain_disulfide_mask: vec![false; seq_len],
-        cofactor_pocket_mask: vec![false; seq_len],
-        verified_3d_cofactors: Vec::new(),
-        has_shared_3d_co_complex: false,
-    };
-    let mut spine_b = PrecomputedChainSpine {
-        matched_motifs: Vec::new(),
-        pre_resolved_3d: None,
-        core: PrecomputedChainSpineCore::empty_short_circuit(),
-        quaternary_interface_mask: vec![false; seq_len],
-        interchain_3d_mask: Vec::new(),
-        interchain_disulfide_mask: vec![false; seq_len],
-        cofactor_pocket_mask: vec![false; seq_len],
-        verified_3d_cofactors: Vec::new(),
-        has_shared_3d_co_complex: false,
-    };
-    assert!(spines_share_3d_eval_state(&spine_a, &spine_b));
-    spine_b.interchain_disulfide_mask[10] = true;
-    assert!(
-        !spines_share_3d_eval_state(&spine_a, &spine_b),
-        "Asymmetric interchain_disulfide_mask must prevent homomer memoization sharing"
+    let mut mask_a =
+        pvault_core::types::FrameMask::<pvault_core::types::Construct>::falses(seq_len);
+    let mut mask_b =
+        pvault_core::types::FrameMask::<pvault_core::types::Construct>::falses(seq_len);
+    mask_b.as_bool_mut_slice()[10] = true;
+    assert_ne!(mask_a, mask_b);
+    mask_a.union_assign(mask_b.as_ref());
+    assert_eq!(
+        mask_a, mask_b,
+        "Unconditional class mask union must propagate asymmetric interchain_disulfide_mask across homomer copies"
     );
-    spine_a.interchain_disulfide_mask[10] = true;
-    assert!(spines_share_3d_eval_state(&spine_a, &spine_b));
+    assert!(mask_a.as_bool_slice()[10]);
 }
 
 #[test]
@@ -163,9 +144,9 @@ fn d3_4_domain2_offset_protection_and_composite_info_diagnostic() {
         hoisted: &hoisted,
         resolved_3d: &p3d.resolved_3d,
         projection: None,
-        quaternary_interface_mask: Some(&full_iface),
-        cofactor_pocket_mask: Some(&full_pocket),
-        construct_topology_exclude_mask: Some(&full_topo),
+        quaternary_interface_mask: Some(pvault_core::types::FrameMaskRef::new(&full_iface)),
+        cofactor_pocket_mask: Some(pvault_core::types::FrameMaskRef::new(&full_pocket)),
+        construct_topology_exclude_mask: Some(pvault_core::types::FrameMaskRef::new(&full_topo)),
         atom_topology_exclude_mask: None,
         metal_coordinated_construct_positions: Some(&metal_pos),
     });
@@ -199,14 +180,14 @@ fn d3_4_domain2_offset_protection_and_composite_info_diagnostic() {
             ProjectedDomainTemplateDto {
                 query_span: cspan(1, 20),
                 template_accession: "2LZM_A".to_owned(),
-                template_source: "pdb100".to_owned(),
+                template_source: Some(pvault_core::types::StructureSource::WwPdb),
                 identity_pct: 99,
                 mapped_residues: 20,
             },
             ProjectedDomainTemplateDto {
                 query_span: cspan(21, 40),
                 template_accession: "1EMA_A".to_owned(),
-                template_source: "pdb100".to_owned(),
+                template_source: Some(pvault_core::types::StructureSource::WwPdb),
                 identity_pct: 98,
                 mapped_residues: 20,
             },
@@ -223,7 +204,7 @@ fn d3_4_domain2_offset_protection_and_composite_info_diagnostic() {
     assert!(
         diags
             .iter()
-            .any(|d| d.code == "MULTIDOMAIN_COMPOSITE_3D_PROJECTION"
+            .any(|d| d.code.as_str() == "MULTIDOMAIN_COMPOSITE_3D_PROJECTION"
                 && d.severity == ConstructDiagnosticSeverity::Info
                 && d.message.contains("2LZM_A")
                 && d.message.contains("1EMA_A")),
@@ -259,7 +240,10 @@ fn d3_5_deterministic_large_n_fusion_tag_detection_and_zero_native_fp() {
         &[],
     )
     .expect("His6-SUMO-T4L must be detected");
-    assert_eq!(sumo_hit.tag_label, "N-term SUMO");
+    assert_eq!(
+        sumo_hit.kind,
+        pvault_core::biophysics::TerminalTagKind::Sumo
+    );
     assert_eq!(sumo_hit.scissile_cut, sumo_prefix.len());
 
     // 2. Positive: MBP-TEV-cargo (PF01547 + ENLYFQG + >=30 aa cargo)
@@ -285,7 +269,7 @@ fn d3_5_deterministic_large_n_fusion_tag_detection_and_zero_native_fp() {
         &[],
     )
     .expect("MBP-TEV-cargo must be detected");
-    assert_eq!(mbp_hit.tag_label, "N-term MBP");
+    assert_eq!(mbp_hit.kind, pvault_core::biophysics::TerminalTagKind::Mbp);
     assert_eq!(mbp_hit.protease_label, "TEV (ENLYFQ↓X)");
     assert_eq!(mbp_hit.scissile_cut, 371);
 
@@ -316,7 +300,7 @@ fn d3_5_deterministic_large_n_fusion_tag_detection_and_zero_native_fp() {
         &[],
     )
     .expect("GST-3C-cargo must be detected");
-    assert_eq!(gst_hit.tag_label, "N-term GST");
+    assert_eq!(gst_hit.kind, pvault_core::biophysics::TerminalTagKind::Gst);
     assert_eq!(gst_hit.protease_label, "HRV-3C (LEVLFQ↓GP)");
 }
 

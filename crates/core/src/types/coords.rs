@@ -52,6 +52,14 @@ pub struct Member;
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QueryCol;
 
+/// Domain 7: Post-fusion / cassette-normalized biological cargo coordinate frame (`1..=L_cargo`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Cargo;
+
+/// Domain 8: Recommended / cloneable cropped construct variant coordinate frame (`1..=L_crop`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Cropped;
+
 /// Zero-cost `0-based` coordinate in space `S` (`0..=65,534`, `u16::MAX` reserved as compiler niche).
 #[repr(transparent)]
 pub struct Pos0<S>(NonMaxU16, PhantomData<fn() -> S>);
@@ -317,6 +325,10 @@ pub type MemberPos0 = Pos0<Member>;
 pub type MemberPos1 = Pos1<Member>;
 pub type QueryCol0 = Pos0<QueryCol>;
 pub type QueryCol1 = Pos1<QueryCol>;
+pub type CargoPos0 = Pos0<Cargo>;
+pub type CargoPos1 = Pos1<Cargo>;
+pub type CroppedPos0 = Pos0<Cropped>;
+pub type CroppedPos1 = Pos1<Cropped>;
 
 /// Canonical domain-specific `0-based` half-open span aliases (`[start, start + len)`, `4 B`).
 pub type CanonicalSpan0 = Span0<Canonical>;
@@ -325,6 +337,8 @@ pub type ModelAtomSpan0 = Span0<ModelAtom>;
 pub type CentroidColSpan0 = Span0<CentroidCol>;
 pub type MemberSpan0 = Span0<Member>;
 pub type QueryColSpan0 = Span0<QueryCol>;
+pub type CargoSpan0 = Span0<Cargo>;
+pub type CroppedSpan0 = Span0<Cropped>;
 
 /// Canonical domain-specific `1-based` closed span aliases (`[start, end]`, `4 B`).
 pub type CanonicalSpan1 = Span1<Canonical>;
@@ -333,6 +347,256 @@ pub type ModelAtomSpan1 = Span1<ModelAtom>;
 pub type CentroidColSpan1 = Span1<CentroidCol>;
 pub type MemberSpan1 = Span1<Member>;
 pub type QueryColSpan1 = Span1<QueryCol>;
+pub type CargoSpan1 = Span1<Cargo>;
+pub type CroppedSpan1 = Span1<Cropped>;
+
+/// Zero-cost borrowed per-residue boolean mask tagged with coordinate frame `F` (`INV-SEAM-2`).
+pub struct FrameMaskRef<'a, F> {
+    bits: &'a [bool],
+    _frame: PhantomData<fn() -> F>,
+}
+
+impl<F> Copy for FrameMaskRef<'_, F> {}
+
+impl<F> Clone for FrameMaskRef<'_, F> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F> Default for FrameMaskRef<'_, F> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<F> PartialEq for FrameMaskRef<'_, F> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.bits == other.bits
+    }
+}
+
+impl<F> Eq for FrameMaskRef<'_, F> {}
+
+impl<F> fmt::Debug for FrameMaskRef<'_, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameMaskRef")
+            .field("len", &self.bits.len())
+            .field("set_count", &self.count_ones())
+            .finish()
+    }
+}
+
+impl<'a, F> FrameMaskRef<'a, F> {
+    /// Empty borrowed mask in frame `F`.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            bits: &[],
+            _frame: PhantomData,
+        }
+    }
+
+    /// Wraps a raw boolean slice known to be indexed in coordinate frame `F`.
+    #[inline]
+    #[must_use]
+    pub const fn new(bits: &'a [bool]) -> Self {
+        Self {
+            bits,
+            _frame: PhantomData,
+        }
+    }
+
+    /// Length of the mask in residues.
+    #[inline]
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.bits.len()
+    }
+
+    /// Returns `true` iff the mask has zero length.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.bits.is_empty()
+    }
+
+    /// Reads the flag at `0-based` frame coordinate `pos`, returning `false` when out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn get(self, pos: Pos0<F>) -> bool {
+        self.bits.get(pos.as_usize()).copied().unwrap_or(false)
+    }
+
+    /// Reads the flag at `1-based` frame coordinate `pos`, returning `false` when out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn get1(self, pos: Pos1<F>) -> bool {
+        self.get(pos.to_0based())
+    }
+
+    /// Returns the number of `true` flags in this mask.
+    #[inline]
+    #[must_use]
+    pub fn count_ones(self) -> usize {
+        self.bits.iter().filter(|&&b| b).count()
+    }
+
+    /// Exposes the underlying raw boolean slice at FFI / low-level kernel boundaries.
+    #[inline]
+    #[must_use]
+    pub const fn as_bool_slice(self) -> &'a [bool] {
+        self.bits
+    }
+}
+
+/// Zero-cost owned per-residue boolean mask tagged with coordinate frame `F` (`INV-SEAM-2`).
+pub struct FrameMask<F> {
+    bits: Vec<bool>,
+    _frame: PhantomData<fn() -> F>,
+}
+
+impl<F> Clone for FrameMask<F> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            bits: self.bits.clone(),
+            _frame: PhantomData,
+        }
+    }
+}
+
+impl<F> Default for FrameMask<F> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            bits: Vec::new(),
+            _frame: PhantomData,
+        }
+    }
+}
+
+impl<F> PartialEq for FrameMask<F> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.bits == other.bits
+    }
+}
+
+impl<F> Eq for FrameMask<F> {}
+
+impl<F> fmt::Debug for FrameMask<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameMask")
+            .field("len", &self.bits.len())
+            .field("set_count", &self.as_ref().count_ones())
+            .finish()
+    }
+}
+
+impl<F> FrameMask<F> {
+    /// Allocates an all-`false` mask of `len` residues in frame `F`.
+    #[inline]
+    #[must_use]
+    pub fn falses(len: usize) -> Self {
+        Self {
+            bits: vec![false; len],
+            _frame: PhantomData,
+        }
+    }
+
+    /// Wraps an owned `Vec<bool>` known to be indexed in coordinate frame `F`.
+    #[inline]
+    #[must_use]
+    pub const fn from_vec(bits: Vec<bool>) -> Self {
+        Self {
+            bits,
+            _frame: PhantomData,
+        }
+    }
+
+    /// Borrows this mask as a `Copy` [`FrameMaskRef<'_, F>`].
+    #[inline]
+    #[must_use]
+    pub fn as_ref(&self) -> FrameMaskRef<'_, F> {
+        FrameMaskRef::new(&self.bits)
+    }
+
+    /// Length of the mask in residues.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.bits.len()
+    }
+
+    /// Returns `true` iff the mask has zero length.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.bits.is_empty()
+    }
+
+    /// Reads the flag at `0-based` frame coordinate `pos`, returning `false` when out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, pos: Pos0<F>) -> bool {
+        self.as_ref().get(pos)
+    }
+
+    /// Reads the flag at `1-based` frame coordinate `pos`, returning `false` when out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn get1(&self, pos: Pos1<F>) -> bool {
+        self.as_ref().get1(pos)
+    }
+
+    /// Sets the flag at `0-based` frame coordinate `pos` if in bounds.
+    #[inline]
+    pub fn set(&mut self, pos: Pos0<F>, val: bool) {
+        if let Some(slot) = self.bits.get_mut(pos.as_usize()) {
+            *slot = val;
+        }
+    }
+
+    /// Sets the flag at `1-based` frame coordinate `pos` if in bounds.
+    #[inline]
+    pub fn set1(&mut self, pos: Pos1<F>, val: bool) {
+        self.set(pos.to_0based(), val);
+    }
+
+    /// Bitwise OR-assigns `other` into `self` across the overlapping prefix in frame `F`.
+    #[inline]
+    pub fn union_assign(&mut self, other: FrameMaskRef<'_, F>) {
+        for (dst, &src) in self.bits.iter_mut().zip(other.bits.iter()) {
+            *dst |= src;
+        }
+    }
+
+    /// Exposes the underlying raw boolean slice at FFI / low-level kernel boundaries.
+    #[inline]
+    #[must_use]
+    pub fn as_bool_slice(&self) -> &[bool] {
+        &self.bits
+    }
+
+    /// Exposes a mutable raw boolean slice at low-level kernel boundaries.
+    #[inline]
+    #[must_use]
+    pub fn as_bool_mut_slice(&mut self) -> &mut [bool] {
+        &mut self.bits
+    }
+
+    /// Consumes `self` and returns the inner `Vec<bool>`.
+    #[inline]
+    #[must_use]
+    pub fn into_vec(self) -> Vec<bool> {
+        self.bits
+    }
+}
 
 /// Zero-allocation polypeptide sequence slice paired with explicit biological N/C-terminus
 /// intactness provenance (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).

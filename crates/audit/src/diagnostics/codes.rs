@@ -1,120 +1,125 @@
 //! Closed Compile-Time Diagnostic Code Registry (`pvault_audit::diagnostics::codes`).
 //!
-//! Replaces raw `&str` diagnostic codes across `pvault-audit` with a single 1-byte `#[repr(u8)]`
-//! closed enum (`INV-W3-1`) preserving exact wire JSON `code` strings while eliminating dangling
-//! cross-references and string-matched post-crop deduplication.
+//! Replaces raw `&str` diagnostic codes across `pvault-audit`, MCP, CLI, REST/Web, and Python SDK
+//! with a single 1-byte `#[repr(u8)]` closed enum (`INV-W3-1`, `INV-SEAM-1`) preserving exact wire
+//! JSON `code` strings while eliminating dangling cross-references and string-matched post-crop
+//! deduplication.
 //!
 //! Variants and [`AuditDiagnosticCode::WIRE_NAMES`] are ordered in exact lexicographical ASCII
 //! byte order so `as_str` is an $O(1)$ table lookup and `from_str_token` is an $O(\log N)$ binary
 //! search with zero heap allocations.
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 /// Closed 1-byte registry covering every diagnostic code emitted in `pvault-audit`.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum AuditDiagnosticCode {
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AuditDiagnosticCode {
     AlignmentGapsStripped = 0,
     AmbiguousResidueDetected = 1,
     AmbiguousResidueSequence = 2,
     AuditInputTruncatedWarn = 3,
     BatchHeterogeneousFamiliesWarn = 4,
     BatchRankingSkipped = 5,
-    BufferSolubilityPh74Pass = 6,
-    CladeConservationPass = 7,
-    CladeConservationSkipped = 8,
-    CleavableTagDetected = 9,
-    CofactorBufferStabilityHint = 10,
-    CofactorCheckSkipped = 11,
-    CofactorSmallMoleculeLigandNote = 12,
-    CofactorSubstrateNote = 13,
-    CofactorSupplementationHint = 14,
-    ComplexBufferPhConflict = 15,
-    ComplexBufferPhNarrowWindow = 16,
-    ComplexBufferPhPass = 17,
-    ConservedCladeDivergenceInfo = 18,
-    ConservedColumnViolation = 19,
-    CropDisruptsOligomerInterface = 20,
-    CropExcisesFunctionalMotif = 21,
-    Cysteine1dCountPass = 22,
-    CysteineRedoxRisk = 23,
-    CytosolicExpressionSolubilityLow = 24,
-    CytosolicExpressionSolubilityModerate = 25,
-    CytosolicExpressionSolubilityPass = 26,
-    CytosolicExpressionSolubilitySkipped = 27,
-    CytosolicSolubleTopologyPass = 28,
-    DisulfideInCytosolic = 29,
-    DmsEpistasisNoActivePairs = 30,
-    DmsSkipped = 31,
-    DmsWindowUnaligned = 32,
-    DuplicateChainSequence = 33,
-    EmptySequence = 34,
-    EndogenousProteaseCleavageSite = 35,
-    EpistasisFitnessSkipped = 36,
-    EvolutionaryFitnessDestabilizing = 37,
-    ExposedFreeCysteine3d = 38,
-    FastaColonSeparatorIgnored = 39,
-    FeSClusterO2LabileWarn = 40,
-    GlobularOrderAndHydropathyPass = 41,
-    HomomerCoevolutionSkipped = 42,
-    InternalStopCodon = 43,
-    InterDomainLinkerLiability = 44,
-    InterDomainLinkerPass = 45,
-    InterDomainLinkerSkipped = 46,
-    IsoelectricCrashPh74 = 47,
-    LongDisorderedSegment = 48,
-    LowNetChargePh74 = 49,
-    MisorderedTagBeforeSignalPeptide = 50,
-    MissingInitiatorMet = 51,
-    MultidomainComposite3dProjection = 52,
-    MultimerCompartmentConflict = 53,
-    MultimerPairingSkipped = 54,
-    MultimerSpeciesPairing = 55,
-    MultimerZeroPairedSpecies = 56,
-    NeoNtermPyroglutamate = 57,
-    NonIupacCharactersStripped = 58,
-    NoTmInMembraneIntent = 59,
-    NucleotideLikeSequence = 60,
-    NDegronHalfLifeRisk = 61,
-    NDegronSkipped = 62,
-    NTermHalfLifePass = 63,
-    OddCysteineCountSecreted = 64,
-    OmpBetaBarrelInCytosolic = 65,
-    OmpBetaBarrelInSecreted = 66,
-    OmpBetaBarrelTopologyConfirmed = 67,
-    ParalogousSubunitCompetition = 68,
-    PdbAlreadySolved = 69,
-    PdbHomologTemplateAvailable = 70,
-    PdbNativeHomooligomerInfo = 71,
-    PdbNoveltySkipped = 72,
-    PdbNovelTargetPass = 73,
-    PolyGlnAmyloidRisk = 74,
-    PositiveGravyHydrophobic = 75,
-    ProssRescueNoneNeeded = 76,
-    ProssRescueSkipped = 77,
-    ProssSerpRescueNoneNeeded = 78,
-    RetainedAffinityTagDetected = 79,
-    SecretedEctodomainTopologyPass = 80,
-    SecretedNglycPass = 81,
-    SecretedNglycSkipped = 82,
-    SecretedNGlycosylation = 83,
-    SelenocysteineUgaStopRisk = 84,
-    SerpRescueSkipped = 85,
-    ShortPeptideHomologySkipped = 86,
-    SignalPeptideDetected = 87,
-    SignalPeptideInCytosolic = 88,
-    SolubleCoreCropAvailable = 89,
-    SolubleCoreCropSkipped = 90,
-    SolubleOrthologRescueAvailable = 91,
-    Surface3dAndCysPass = 92,
-    Surface3dSkipped = 93,
-    TerminalBoundaryCap = 94,
-    TerminalBoundaryCapPass = 95,
-    TerminalBoundaryCapSkipped = 96,
-    TmAnchorInSecreted = 97,
-    TmInCytosolic = 98,
-    TmTopologyConfirmed = 99,
-    TruncatedGlobularDomain = 100,
-    UltraconservedViolation = 101,
-    WhereFilterEmpty = 102,
+    BlockedProteaseCleavageSite = 6,
+    BufferSolubilityPh74Pass = 7,
+    CladeConservationPass = 8,
+    CladeConservationSkipped = 9,
+    CleavableTagDetected = 10,
+    CofactorBufferStabilityHint = 11,
+    CofactorCheckSkipped = 12,
+    CofactorSmallMoleculeLigandNote = 13,
+    CofactorSubstrateNote = 14,
+    CofactorSupplementationHint = 15,
+    ComplexBufferPhConflict = 16,
+    ComplexBufferPhNarrowWindow = 17,
+    ComplexBufferPhPass = 18,
+    ConservedCladeDivergenceInfo = 19,
+    ConservedColumnViolation = 20,
+    CropDisruptsOligomerInterface = 21,
+    CropExcisesFunctionalMotif = 22,
+    Cysteine1dCountPass = 23,
+    CysteineRedoxRisk = 24,
+    CytosolicExpressionSolubilityLow = 25,
+    CytosolicExpressionSolubilityModerate = 26,
+    CytosolicExpressionSolubilityPass = 27,
+    CytosolicExpressionSolubilitySkipped = 28,
+    CytosolicSolubleTopologyPass = 29,
+    DisulfideInCytosolic = 30,
+    DmsEpistasisNoActivePairs = 31,
+    DmsSkipped = 32,
+    DmsWindowUnaligned = 33,
+    DuplicateChainSequence = 34,
+    EmptySequence = 35,
+    EndogenousProteaseCleavageSite = 36,
+    EpistasisFitnessSkipped = 37,
+    EvolutionaryFitnessDestabilizing = 38,
+    ExposedFreeCysteine3d = 39,
+    FastaColonSeparatorIgnored = 40,
+    FeSClusterO2LabileWarn = 41,
+    GlobularOrderAndHydropathyPass = 42,
+    HomomerCoevolutionSkipped = 43,
+    InternalStopCodon = 44,
+    InterDomainLinkerLiability = 45,
+    InterDomainLinkerPass = 46,
+    InterDomainLinkerSkipped = 47,
+    IsoelectricCrashPh74 = 48,
+    LongDisorderedSegment = 49,
+    LowNetChargePh74 = 50,
+    MisorderedTagBeforeSignalPeptide = 51,
+    MissingInitiatorMet = 52,
+    MissingSignalPeptideInSecreted = 53,
+    MultidomainComposite3dProjection = 54,
+    MultimerCompartmentConflict = 55,
+    MultimerPairingSkipped = 56,
+    MultimerSpeciesPairing = 57,
+    MultimerZeroPairedSpecies = 58,
+    NeoNtermPyroglutamate = 59,
+    NonIupacCharactersStripped = 60,
+    NoTmInMembraneIntent = 61,
+    NucleotideLikeSequence = 62,
+    NDegronHalfLifeRisk = 63,
+    NDegronSkipped = 64,
+    NTermHalfLifePass = 65,
+    OddCysteineCountSecreted = 66,
+    OmpBetaBarrelInCytosolic = 67,
+    OmpBetaBarrelInSecreted = 68,
+    OmpBetaBarrelTopologyConfirmed = 69,
+    ParalogousSubunitCompetition = 70,
+    PdbAlreadySolved = 71,
+    PdbHomologTemplateAvailable = 72,
+    PdbNativeHomooligomerInfo = 73,
+    PdbNoveltySkipped = 74,
+    PdbNovelTargetPass = 75,
+    PolyGlnAmyloidRisk = 76,
+    PositiveGravyHydrophobic = 77,
+    ProssRescueNoneNeeded = 78,
+    ProssRescueSkipped = 79,
+    ProssSerpRescueNoneNeeded = 80,
+    RetainedAffinityTagDetected = 81,
+    SecretedEctodomainTopologyPass = 82,
+    SecretedNglycPass = 83,
+    SecretedNglycSkipped = 84,
+    SecretedNGlycosylation = 85,
+    SelenocysteineUgaStopRisk = 86,
+    SerpRescueSkipped = 87,
+    ShortPeptideHomologySkipped = 88,
+    SignalPeptideDetected = 89,
+    SignalPeptideInCytosolic = 90,
+    SolubleCoreCropAvailable = 91,
+    SolubleCoreCropSkipped = 92,
+    SolubleOrthologRescueAvailable = 93,
+    Surface3dAndCysPass = 94,
+    Surface3dSkipped = 95,
+    TerminalBoundaryCap = 96,
+    TerminalBoundaryCapPass = 97,
+    TerminalBoundaryCapSkipped = 98,
+    TmAnchorInSecreted = 99,
+    TmInCytosolic = 100,
+    TmTopologyConfirmed = 101,
+    TruncatedGlobularDomain = 102,
+    UltraconservedViolation = 103,
+    WhereFilterEmpty = 104,
 }
 
 const _: () = assert!(core::mem::size_of::<AuditDiagnosticCode>() == 1);
@@ -123,13 +128,14 @@ const _: () = assert!(core::mem::size_of::<Option<AuditDiagnosticCode>>() == 1);
 impl AuditDiagnosticCode {
     /// Complete ordered table of every [`AuditDiagnosticCode`] variant aligned 1-to-1 with its
     /// `#[repr(u8)]` discriminant and [`Self::WIRE_NAMES`].
-    pub(crate) const ALL: [Self; 103] = [
+    pub const ALL: [Self; 105] = [
         Self::AlignmentGapsStripped,
         Self::AmbiguousResidueDetected,
         Self::AmbiguousResidueSequence,
         Self::AuditInputTruncatedWarn,
         Self::BatchHeterogeneousFamiliesWarn,
         Self::BatchRankingSkipped,
+        Self::BlockedProteaseCleavageSite,
         Self::BufferSolubilityPh74Pass,
         Self::CladeConservationPass,
         Self::CladeConservationSkipped,
@@ -176,6 +182,7 @@ impl AuditDiagnosticCode {
         Self::LowNetChargePh74,
         Self::MisorderedTagBeforeSignalPeptide,
         Self::MissingInitiatorMet,
+        Self::MissingSignalPeptideInSecreted,
         Self::MultidomainComposite3dProjection,
         Self::MultimerCompartmentConflict,
         Self::MultimerPairingSkipped,
@@ -230,13 +237,14 @@ impl AuditDiagnosticCode {
     ];
 
     /// Strictly sorted canonical wire JSON `code` strings indexed by `AuditDiagnosticCode as usize`.
-    pub(crate) const WIRE_NAMES: [&'static str; 103] = [
+    pub const WIRE_NAMES: [&'static str; 105] = [
         "ALIGNMENT_GAPS_STRIPPED",
         "AMBIGUOUS_RESIDUE_DETECTED",
         "AMBIGUOUS_RESIDUE_SEQUENCE",
         "AUDIT_INPUT_TRUNCATED_WARN",
         "BATCH_HETEROGENEOUS_FAMILIES_WARN",
         "BATCH_RANKING_SKIPPED",
+        "BLOCKED_PROTEASE_CLEAVAGE_SITE",
         "BUFFER_SOLUBILITY_PH74_PASS",
         "CLADE_CONSERVATION_PASS",
         "CLADE_CONSERVATION_SKIPPED",
@@ -283,6 +291,7 @@ impl AuditDiagnosticCode {
         "LOW_NET_CHARGE_PH74",
         "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE",
         "MISSING_INITIATOR_MET",
+        "MISSING_SIGNAL_PEPTIDE_IN_SECRETED",
         "MULTIDOMAIN_COMPOSITE_3D_PROJECTION",
         "MULTIMER_COMPARTMENT_CONFLICT",
         "MULTIMER_PAIRING_SKIPPED",
@@ -339,7 +348,7 @@ impl AuditDiagnosticCode {
     /// Canonical wire JSON `code` string for this diagnostic variant ($O(1)$ table lookup).
     #[inline]
     #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         Self::WIRE_NAMES[self as usize]
     }
 
@@ -347,7 +356,7 @@ impl AuditDiagnosticCode {
     /// ($O(\log N)$ zero-allocation binary search over [`Self::WIRE_NAMES`]).
     #[inline]
     #[must_use]
-    pub(crate) fn from_str_token(raw: &str) -> Option<Self> {
+    pub fn from_str_token(raw: &str) -> Option<Self> {
         Self::WIRE_NAMES
             .binary_search(&raw)
             .ok()
@@ -358,12 +367,54 @@ impl AuditDiagnosticCode {
     /// excises the terminal tag cassette or N-terminal signal peptide (`INV-W1C-2`).
     #[inline]
     #[must_use]
-    pub(crate) const fn is_presence_only_pass(self) -> bool {
+    pub const fn is_presence_only_pass(self) -> bool {
         matches!(
             self,
             Self::CleavableTagDetected
                 | Self::RetainedAffinityTagDetected
                 | Self::SignalPeptideDetected
         )
+    }
+}
+
+impl std::fmt::Display for AuditDiagnosticCode {
+    #[inline]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for AuditDiagnosticCode {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Serialize for AuditDiagnosticCode {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AuditDiagnosticCode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CodeVisitor;
+
+        impl serde::de::Visitor<'_> for CodeVisitor {
+            type Value = AuditDiagnosticCode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a canonical SCREAMING_SNAKE_CASE AuditDiagnosticCode token")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                AuditDiagnosticCode::from_str_token(v)
+                    .ok_or_else(|| E::unknown_variant(v, &AuditDiagnosticCode::WIRE_NAMES))
+            }
+        }
+
+        deserializer.deserialize_str(CodeVisitor)
     }
 }

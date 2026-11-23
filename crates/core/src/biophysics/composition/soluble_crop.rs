@@ -2,13 +2,14 @@
 //! (`INV-WAVE4-CORE-ANCHOR-UNION-1`), and compartment-aware 3D surface/dipole exclusion masks.
 
 use super::super::Residue;
-use super::super::cassette::scan_terminal_engineering_cassettes;
+use super::super::cassette::{
+    ExtremeCTagPolicy, LocalizedSignalPeptide, localize_tag_aware_signal_peptide,
+};
 use super::super::developability::{
-    ConstructCompartmentIntent, MIN_MATURE_CORE_LEN, mark_coiled_coil_heptad_core_mask,
+    ConstructCompartmentIntent, MIN_MATURE_CORE_LEN, PredictedSpClampPolicy,
+    mark_coiled_coil_heptad_core_mask,
 };
-use super::topology::{
-    SignalPeptideOverride, resolve_signal_peptide_residues, signal_peptide_cleavage_pos_raw,
-};
+use super::topology::SignalPeptideOverride;
 use super::topology_spans::{
     CoiledCoilOligomerState, IDR_UNION_GAP_BRIDGE_RESIDUES, MatureChainIdrScanCtx,
     ResidueSpan1Based, TopologySpanDto, TopologySpanKind, append_coiled_coil_topology_spans,
@@ -1021,42 +1022,33 @@ struct CassetteTopologyEvaluation {
 fn resolve_cassette_signal_peptide(
     core_slice: &[Residue],
     core_s0: usize,
-    core_start_1based: u16,
-    outer_sp: Option<u16>,
-    has_intact_n_term: bool,
-    sp_override: SignalPeptideOverride,
+    localized_sp: LocalizedSignalPeptide,
 ) -> (Option<u16>, Option<ResidueSpan1Based>, usize) {
-    if let Some(sp_outer) = outer_sp {
-        let mature_rel = usize::from(sp_outer)
-            .saturating_sub(core_s0)
-            .min(core_slice.len());
-        return (
-            Some(sp_outer),
-            Some(ResidueSpan1Based::new(1, sp_outer)),
-            mature_rel,
-        );
-    }
-    if matches!(
-        sp_override,
-        SignalPeptideOverride::Curated {
-            has_signal_peptide: false,
-            ..
+    match localized_sp {
+        LocalizedSignalPeptide::NativeLeading { span } => {
+            let sp_end = span.end_1based();
+            let mature_rel = usize::from(sp_end)
+                .saturating_sub(core_s0)
+                .min(core_slice.len());
+            (
+                Some(sp_end),
+                Some(ResidueSpan1Based::new(1, sp_end)),
+                mature_rel,
+            )
         }
-    ) {
-        return (None, None, 0);
+        LocalizedSignalPeptide::MisorderedBehindTag { sp_span, .. } => {
+            let sp_end = sp_span.end_1based();
+            let mature_rel = usize::from(sp_end)
+                .saturating_sub(core_s0)
+                .min(core_slice.len());
+            (
+                Some(sp_end),
+                Some(ResidueSpan1Based::new(sp_span.start_1based(), sp_end)),
+                mature_rel,
+            )
+        }
+        LocalizedSignalPeptide::Absent => (None, None, 0),
     }
-    if has_intact_n_term
-        && core_s0 > 0
-        && let Some(sp_rel) = signal_peptide_cleavage_pos_raw(core_slice)
-        && let Ok(sp_full_u16) = u16::try_from(core_s0 + usize::from(sp_rel))
-    {
-        return (
-            Some(sp_full_u16),
-            Some(ResidueSpan1Based::new(core_start_1based, sp_full_u16)),
-            usize::from(sp_rel).min(core_slice.len()),
-        );
-    }
-    (None, None, 0)
 }
 
 #[expect(
@@ -1071,14 +1063,8 @@ fn evaluate_cassette_core_topology(
     let core_offset_u16 = core_s0 as u16;
     let core_len_u16 = core_slice.len() as u16;
     let core_bounds = ResidueSpan1Based::new(core_offset_u16 + 1, core_offset_u16 + core_len_u16);
-    let (sp_cleave, sp_span, mature_start_rel) = resolve_cassette_signal_peptide(
-        core_slice,
-        core_s0,
-        core_bounds.start_pos,
-        params.outer_sp,
-        params.slice.termini().has_intact_n_term(),
-        params.sp_override,
-    );
+    let (sp_cleave, sp_span, mature_start_rel) =
+        resolve_cassette_signal_peptide(core_slice, core_s0, params.localized_sp);
     let sp_end = sp_cleave.unwrap_or(0);
 
     let mut spans: Vec<TopologySpanDto> = Vec::new();
@@ -1155,7 +1141,7 @@ struct CassetteCropParams<'a> {
     slice: crate::types::PolypeptideSlice<'a>,
     core_s0: usize,
     core_e0: usize,
-    outer_sp: Option<u16>,
+    localized_sp: LocalizedSignalPeptide,
     sp_override: SignalPeptideOverride,
     explicit_anchors: &'a [ProtectedCoreAnchor],
     tm_policy: TmCropPolicy,
@@ -1169,7 +1155,8 @@ impl CassetteCropParams<'_> {
         seq_len: u16,
     ) {
         if state.crop_bounds.start_pos == core_bounds.start_pos {
-            if let Some(sp_outer) = self.outer_sp {
+            if let LocalizedSignalPeptide::NativeLeading { span } = self.localized_sp {
+                let sp_outer = span.end_1based();
                 let post_sp_start = sp_outer.saturating_add(1);
                 if state
                     .crop_bounds
@@ -1404,9 +1391,13 @@ fn compute_soluble_core_crop_impl(
         };
     }
 
-    let resolved_sp = resolve_signal_peptide_residues(slice, sp_override);
-    let sp_cleave = (resolved_sp.cleavage_end > 0).then_some(resolved_sp.cleavage_end);
-    let cassette = scan_terminal_engineering_cassettes(residues, sp_cleave);
+    let (localized_sp, cassette) = localize_tag_aware_signal_peptide(
+        slice,
+        sp_override,
+        PredictedSpClampPolicy::Unclamped,
+        ExtremeCTagPolicy::Detect,
+    );
+    let sp_cleave = localized_sp.cleavage_end();
     let core_s0 = cassette.n_synthetic_end.min(seq_len_usize);
     let core_e0 = cassette.c_synthetic_start.min(seq_len_usize).max(core_s0);
     if (core_s0 > 0 || core_e0 < seq_len_usize) && (core_e0 - core_s0) >= MIN_MATURE_CORE_LEN {
@@ -1414,7 +1405,7 @@ fn compute_soluble_core_crop_impl(
             slice,
             core_s0,
             core_e0,
-            outer_sp: sp_cleave,
+            localized_sp,
             sp_override,
             explicit_anchors,
             tm_policy,
@@ -1638,14 +1629,12 @@ mod tests {
         let full: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
         let core_s0 = 250usize;
         let core_slice = &full[core_s0..];
-        let (sp_cleave, sp_span, mature_rel) = resolve_cassette_signal_peptide(
-            core_slice,
-            core_s0,
-            251,
-            None,
-            true,
-            SignalPeptideOverride::Predicted,
-        );
+        let localized_sp = LocalizedSignalPeptide::MisorderedBehindTag {
+            tag_end: ConstructPos1::new(250).expect("pos"),
+            sp_span: ConstructSpan1::from_raw_1based(251, 266).expect("span"),
+        };
+        let (sp_cleave, sp_span, mature_rel) =
+            resolve_cassette_signal_peptide(core_slice, core_s0, localized_sp);
         assert_eq!(sp_cleave, Some(266));
         assert_eq!(sp_span, Some(ResidueSpan1Based::new(251, 266)));
         assert_eq!(mature_rel, 16);
@@ -1654,7 +1643,7 @@ mod tests {
             slice: crate::types::PolypeptideSlice::full_length(&full),
             core_s0,
             core_e0: full.len(),
-            outer_sp: None,
+            localized_sp,
             sp_override: SignalPeptideOverride::Predicted,
             explicit_anchors: &[],
             tm_policy: TmCropPolicy::ExciseTmForSolubleCore,

@@ -1,14 +1,18 @@
 //! `RM-116` Synthesized Construct Variant Panel Compiler
 //! (`pvault_query::service::audit::variants`).
 
+use super::chain_eval::CropDecision;
 use super::crop_3d::{crop_decision_variant_span, resolve_intent_crop_decision};
 #[cfg(test)]
 use super::dto::ChainViabilityDto;
-use super::dto::{ChainSurfaceAuditDto, SynthesizedConstructVariantDto};
+use super::dto::{ChainSurfaceAuditDto, SynthesizedConstructVariantDto, VariantMutationDto};
 use pvault_core::biophysics::{
     AaComposition, BiophysicsSummaryDto, ConstructCompartmentIntent, SolubleCoreCropDto,
 };
-use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, Residue, SequenceTermini};
+use pvault_core::types::{
+    CentroidCol0, Construct, ConstructPos0, ConstructPos1, ConstructSpan1, CroppedPos0,
+    FrameMaskRef, Residue, SequenceTermini,
+};
 use pvault_query::reader::CladeConservationProfile;
 use pvault_query::service::ConstructRescueReportDto;
 
@@ -27,22 +31,24 @@ pub(super) fn synthesize_chain_variant_panel(
 }
 
 /// Shared borrowed context for conservation-, metal-, and interface-gated construct variant
-/// synthesis (`INV-WAVE3-MUTABILITY-GATE-2`).
+/// synthesis (`INV-WAVE3-MUTABILITY-GATE-2`, `INV-SEAM-6`).
 pub struct VariantSynthesisContext<'a> {
     pub header: &'a str,
     pub raw_residues: &'a [Residue],
     pub raw_termini: SequenceTermini,
     pub intent: ConstructCompartmentIntent,
     pub soluble_core_crop: &'a SolubleCoreCropDto,
+    /// Single-source pre-resolved [`CropDecision`] shared with diagnostics (`INV-SEAM-6`).
+    pub crop_decision: &'a CropDecision,
     pub surface_audit: Option<&'a ChainSurfaceAuditDto>,
     pub construct_rescue: Option<&'a ConstructRescueReportDto>,
     pub clade_profile: Option<&'a CladeConservationProfile>,
     pub aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
-    pub quaternary_interface_mask: &'a [bool],
+    pub quaternary_interface_mask: FrameMaskRef<'a, Construct>,
     /// Non-metal biological cofactor pocket residues (`PV3DCOF1` / `pdb100`-propagated) protected
     /// from mutagenic rescue (`PROSS`/`cys_scrubbed`) without inflating monomeric
     /// `protected_interface_residues_count`.
-    pub cofactor_pocket_mask: &'a [bool],
+    pub cofactor_pocket_mask: FrameMaskRef<'a, Construct>,
     /// When `false` (`ConstructAuditQuery.include_rescue == false`), only the non-mutating
     /// `wt_cropped_core` variant is emitted (`INV-WAVE5-OPTION-A-RESCUE-OPTIN-6`).
     pub include_mutagenic_rescue: bool,
@@ -55,7 +61,7 @@ pub struct VariantSynthesisContext<'a> {
 }
 
 /// Resolved variant composition frame derived once from [`crate::chain_eval::CropDecision`]
-/// (`INV-W4B-VARIANT-COMPOSE-2`).
+/// (`INV-W4B-VARIANT-COMPOSE-2`, `INV-SEAM-6`).
 ///
 /// - `span` is the cloneable variant sequence span (`1..=rec_end` when `preserves_native_sp` is
 ///   `true`, otherwise `rec_span` or `full_span`).
@@ -78,14 +84,14 @@ impl VariantBaseSpan {
         full_span: ConstructSpan1,
         full_poly: pvault_core::types::PolypeptideSlice<'_>,
     ) -> Self {
-        let decision = resolve_intent_crop_decision(ctx.soluble_core_crop, ctx.intent, None, None);
+        let decision = ctx.crop_decision;
         let raw_len = ctx.raw_residues.len();
-        if let Some(variant_span) = crop_decision_variant_span(&decision)
-            && let crate::chain_eval::CropDecision::Recommended {
+        if let Some(variant_span) = crop_decision_variant_span(decision)
+            && let CropDecision::Recommended {
                 span: mature_span,
                 preserve_native_sp_in_variant,
                 ..
-            } = decision
+            } = *decision
         {
             let is_trimmed =
                 variant_span.start_1based() > 1 || usize::from(variant_span.end_1based()) < raw_len;
@@ -121,6 +127,14 @@ impl VariantBaseSpan {
         let e0 = usize::from(span.end_1based()).min(raw_len).max(s0);
         (s0, e0)
     }
+
+    /// Converts an expressed-construct 1-based position inside `span` into a typed 0-based
+    /// [`CroppedPos0`] index into the cropped variant sequence slice (`INV-SEAM-6`).
+    #[inline]
+    fn to_cropped_pos0(span: ConstructSpan1, expressed_pos: ConstructPos1) -> Option<CroppedPos0> {
+        let rel0 = expressed_pos.get().checked_sub(span.start_1based())?;
+        CroppedPos0::try_from_usize(usize::from(rel0))
+    }
 }
 
 fn collect_gated_cys_scrub_candidates(
@@ -133,16 +147,13 @@ fn collect_gated_cys_scrub_candidates(
         if cys.hse_up > 6 || !allowed_span.contains(cys.residue_1based) {
             continue;
         }
-        let idx0 = cys.residue_1based.to_0based().as_usize();
+        let pos0: ConstructPos0 = cys.residue_1based.to_0based();
+        let idx0 = pos0.as_usize();
         if idx0 >= ctx.raw_residues.len() || ctx.raw_residues[idx0] != Residue::C {
             continue;
         }
-        if ctx
-            .quaternary_interface_mask
-            .get(idx0)
-            .copied()
-            .unwrap_or(false)
-            || ctx.cofactor_pocket_mask.get(idx0).copied().unwrap_or(false)
+        if ctx.quaternary_interface_mask.get(pos0)
+            || ctx.cofactor_pocket_mask.get(pos0)
             || surf
                 .metal_coordinated_residues
                 .binary_search(&cys.residue_1based)
@@ -189,18 +200,25 @@ pub fn synthesize_variant_panel_from_components(
     surface_audit: Option<&ChainSurfaceAuditDto>,
     construct_rescue: Option<&ConstructRescueReportDto>,
 ) -> Vec<SynthesizedConstructVariantDto> {
+    let decision = resolve_intent_crop_decision(
+        soluble_core_crop,
+        ConstructCompartmentIntent::Cytosolic,
+        None,
+        None,
+    );
     synthesize_variant_panel_with_context(&VariantSynthesisContext {
         header,
         raw_residues,
         raw_termini: SequenceTermini::BOTH_INTACT,
         intent: ConstructCompartmentIntent::Cytosolic,
         soluble_core_crop,
+        crop_decision: &decision,
         surface_audit,
         construct_rescue,
         clade_profile: None,
         aligned_query_cols: None,
-        quaternary_interface_mask: &[],
-        cofactor_pocket_mask: &[],
+        quaternary_interface_mask: FrameMaskRef::empty(),
+        cofactor_pocket_mask: FrameMaskRef::empty(),
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
@@ -343,19 +361,22 @@ fn append_cys_scrubbed_variant(
     }
     let (s0, e0) = VariantBaseSpan::slice_range_0based(base.span, ctx.raw_residues.len());
     let mut mutated = ctx.raw_residues[s0..e0].to_vec();
-    let span_start1 = base.span.start_1based();
-    let mut mut_labels = Vec::with_capacity(chosen_positions.len());
-    for pos in chosen_positions {
-        let Some(local_pos1) = pos.get().checked_sub(span_start1).map(|d| d + 1) else {
+    let mut muts = Vec::with_capacity(chosen_positions.len());
+    for expressed_pos in chosen_positions {
+        let Some(cropped_pos0) = VariantBaseSpan::to_cropped_pos0(base.span, expressed_pos) else {
             continue;
         };
-        let local_idx0 = usize::from(local_pos1 - 1);
+        let local_idx0 = cropped_pos0.as_usize();
         if local_idx0 < mutated.len() && mutated[local_idx0] == Residue::C {
             mutated[local_idx0] = Residue::S;
-            mut_labels.push(format!("C{local_pos1}S"));
+            muts.push(VariantMutationDto {
+                expressed_pos,
+                wt: Residue::C,
+                alt: Residue::S,
+            });
         }
     }
-    if mut_labels.is_empty() {
+    if muts.is_empty() {
         return;
     }
     let rem_exposed = count_remaining_exposed_cys_in_span(ctx.surface_audit, base.span, &mutated);
@@ -375,10 +396,10 @@ fn append_cys_scrubbed_variant(
         label: "Free-Cys Scrubbed",
         rationale: format!(
             "Replaces {} hyper-exposed unconserved unpaired Cys (HSE-up <= 6, Cys freq < 50%, cap 4) with isosteric Ser while preserving conserved/interface/metal/disulfide Cys.{span_suffix}",
-            mut_labels.len()
+            muts.len()
         ),
         crop_span: base.span,
-        mutations_applied: mut_labels,
+        mutations_applied: muts,
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_exposed,
         non_titratable_cys_masked: base.non_titratable_cys_masked,
@@ -588,24 +609,23 @@ fn append_serp_variant(
     };
 
     let (s0, e0) = VariantBaseSpan::slice_range_0based(base.span, ctx.raw_residues.len());
-    let span_start1 = base.span.start_1based();
     let mut serp_seq = ctx.raw_residues[s0..e0].to_vec();
     let mut serp_muts = Vec::with_capacity(chosen_patch.suggested_substitutions.len());
     for token in &chosen_patch.suggested_substitutions {
-        let Some((wt_res, pos1, tgt_res)) = parse_serp_sub_token(token) else {
+        let Some((wt_res, expressed_pos, tgt_res)) = parse_serp_sub_token(token) else {
             continue;
         };
-        let Some(local_pos1) = pos1.get().checked_sub(span_start1).map(|d| d + 1) else {
+        let Some(cropped_pos0) = VariantBaseSpan::to_cropped_pos0(base.span, expressed_pos) else {
             continue;
         };
-        let local_idx0 = usize::from(local_pos1 - 1);
+        let local_idx0 = cropped_pos0.as_usize();
         if local_idx0 < serp_seq.len() && serp_seq[local_idx0] == wt_res {
             serp_seq[local_idx0] = tgt_res;
-            serp_muts.push(format!(
-                "{}{local_pos1}{}",
-                wt_res.to_char(),
-                tgt_res.to_char()
-            ));
+            serp_muts.push(VariantMutationDto {
+                expressed_pos,
+                wt: wt_res,
+                alt: tgt_res,
+            });
         }
     }
     if !serp_muts.is_empty() {
@@ -641,7 +661,7 @@ fn apply_pross_mutations_in_span(
     raw_residues: &[Residue],
     muts: &[pvault_3d::ProssRescueMutationDto],
     span: ConstructSpan1,
-) -> (Vec<Residue>, Vec<String>, f32) {
+) -> (Vec<Residue>, Vec<VariantMutationDto>, f32) {
     if raw_residues.is_empty() {
         return (Vec::new(), Vec::new(), 0.0);
     }
@@ -656,8 +676,10 @@ fn apply_pross_mutations_in_span(
         if !span.contains(m.position_1based) {
             continue;
         }
-        let local_pos1 = m.position_1based.get() - s1 + 1;
-        let local_idx0 = usize::from(local_pos1 - 1);
+        let Some(cropped_pos0) = VariantBaseSpan::to_cropped_pos0(span, m.position_1based) else {
+            continue;
+        };
+        let local_idx0 = cropped_pos0.as_usize();
         let (Ok(wt_b), Ok(tgt_b)) = (u8::try_from(m.wt_aa), u8::try_from(m.target_aa)) else {
             continue;
         };
@@ -668,11 +690,11 @@ fn apply_pross_mutations_in_span(
             && tgt_res != wt_res
         {
             seq[local_idx0] = tgt_res;
-            applied.push(format!(
-                "{}{local_pos1}{}",
-                wt_res.to_char(),
-                tgt_res.to_char()
-            ));
+            applied.push(VariantMutationDto {
+                expressed_pos: m.position_1based,
+                wt: wt_res,
+                alt: tgt_res,
+            });
             delta_sap += m.predicted_delta_sap_8a;
         }
     }
@@ -686,7 +708,7 @@ struct VariantEntrySpec<'a> {
     label: &'a str,
     rationale: String,
     crop_span: ConstructSpan1,
-    mutations_applied: Vec<String>,
+    mutations_applied: Vec<VariantMutationDto>,
     predicted_delta_sap_8a: f32,
     remaining_exposed_free_cys: usize,
     non_titratable_cys_masked: u16,
@@ -711,18 +733,22 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         .collect();
     let mutation_count = u16::try_from(spec.mutations_applied.len()).unwrap_or(u16::MAX);
     let delta_gravy = ((bio.gravy - spec.wt_gravy) * 1000.0).round() / 1000.0;
+    let muts_str = if spec.mutations_applied.is_empty() {
+        "none".to_owned()
+    } else {
+        spec.mutations_applied
+            .iter()
+            .copied()
+            .map(VariantMutationDto::to_hgvs_short)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let fasta_snippet = format!(
-        ">{}_{} span={}..={} muts={}\n{}",
+        ">{}_{} span={}..={} muts={muts_str}\n{sequence}",
         spec.header,
         spec.variant_id,
         spec.crop_span.start_1based(),
         spec.crop_span.end_1based(),
-        if spec.mutations_applied.is_empty() {
-            "none".to_owned()
-        } else {
-            spec.mutations_applied.join(",")
-        },
-        sequence
     );
     SynthesizedConstructVariantDto {
         variant_id: spec.variant_id.to_owned(),

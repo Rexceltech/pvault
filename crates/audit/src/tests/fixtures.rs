@@ -184,6 +184,8 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         &chain.domains,
         chain.inter_domain_linkers.clone(),
     );
+    let crop_decision =
+        crate::crop_3d::resolve_intent_crop_decision(&chain.soluble_core_crop, intent, None, None);
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
         vault_name: None,
@@ -196,7 +198,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         nglyc_spans,
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask,
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::new(quaternary_interface_mask),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,
         pross_outcome: &pross_outcome,
@@ -204,7 +206,8 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
         surface_cys_eval: &surface_cys_eval,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crop_decision,
+        raw_has_native_leading_sp: chain.has_signal_peptide,
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })

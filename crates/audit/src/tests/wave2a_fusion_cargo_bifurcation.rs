@@ -193,8 +193,10 @@ fn assert_translated_rescue_surface_and_variants(
                 "Variant '{}' must NEVER mutate any residue inside cleaved MBP tag",
                 var.variant_id
             );
-            for tok in &var.mutations_applied {
-                let (wt, pos1, tgt) = parse_mutation_token_1based(tok).expect("valid mut token");
+            for m in &var.mutations_applied {
+                let pos1 = m.expressed_pos.get();
+                let wt = m.wt.to_ascii_upper();
+                let tgt = m.alt.to_ascii_upper();
                 assert!(pos1 > cargo_offset0);
                 assert_eq!(expressed_bytes[usize::from(pos1 - 1)], wt);
                 assert_eq!(var.sequence.as_bytes()[usize::from(pos1 - 1)], tgt);
@@ -255,12 +257,12 @@ fn wave2a_his6_mbp_tev_gfp_bifurcates_without_pdom_and_translates_all_coords() {
         ch.cleavage_profile
             .detected_tags
             .iter()
-            .any(|t| t == "N-term His-tag")
+            .any(|t| t.display_string() == "N-term His-tag")
             && ch
                 .cleavage_profile
                 .detected_tags
                 .iter()
-                .any(|t| t == "N-term MBP"),
+                .any(|t| t.display_string() == "N-term MBP"),
         "Must detect N-term His-tag + N-term MBP without .pdom: {:?}",
         ch.cleavage_profile.detected_tags
     );
@@ -336,12 +338,12 @@ fn wave2a_his6_sumo_ulp1_and_c_term_target_tev_mbp_bifurcate_cleanly() {
             .cleavage_profile
             .detected_tags
             .iter()
-            .any(|t| t == "N-term His-tag")
+            .any(|t| t.display_string() == "N-term His-tag")
             && sumo_ch
                 .cleavage_profile
                 .detected_tags
                 .iter()
-                .any(|t| t == "N-term SUMO")
+                .any(|t| t.display_string() == "N-term SUMO")
     );
     assert_eq!(
         sumo_ch.cleavage_profile.protease_site.as_deref(),
@@ -366,7 +368,9 @@ fn wave2a_his6_sumo_ulp1_and_c_term_target_tev_mbp_bifurcate_cleanly() {
     let cp = &cterm_ch.cleavage_profile;
     assert_eq!(cterm_ch.matched_accession.as_deref(), Some("P00720"));
     assert!(
-        cp.detected_tags.iter().any(|t| t == "C-term MBP"),
+        cp.detected_tags
+            .iter()
+            .any(|t| t.display_string() == "C-term MBP"),
         "C-term fusion must report C-term MBP: {:?}",
         cp.detected_tags
     );
@@ -436,7 +440,7 @@ fn wave2a_non_fusion_controls_are_never_falsely_stripped() {
             .cleavage_profile
             .detected_tags
             .iter()
-            .any(|t| t.contains("MBP")),
+            .any(|t| t.display_string().contains("MBP")),
         "Standalone native MBP must NOT be flagged as fusion tag"
     );
 
@@ -450,7 +454,7 @@ fn wave2a_non_fusion_controls_are_never_falsely_stripped() {
             .cleavage_profile
             .detected_tags
             .iter()
-            .any(|t| t.contains("MBP")),
+            .any(|t| t.display_string().contains("MBP")),
         "Uncleaved MBP-linker-GFP without protease site must NOT be stripped"
     );
 
@@ -496,7 +500,7 @@ fn wave2a_exogenous_sp_guards_and_windowed_dms_expressed_frame_parity() {
         sec_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
+            .any(|d| d.code.as_str() == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
         "His6-SP-MBP-TEV-GFP under Secreted intent must emit MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE: {:?}",
         sec_rep
             .diagnostics
@@ -516,14 +520,14 @@ fn wave2a_exogenous_sp_guards_and_windowed_dms_expressed_frame_parity() {
         cyto_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
+            .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "SP-MBP-TEV-GFP under Cytosolic intent must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
     assert!(
         !cyto_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS"),
+            .any(|d| d.code.as_str() == "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS"),
         "SP-MBP-TEV-GFP must NOT simultaneously emit CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS"
     );
 
@@ -577,7 +581,7 @@ fn wave2a_nucleotide_like_short_circuit_has_clean_defaults_and_zero_nul_bytes() 
         report
             .diagnostics
             .iter()
-            .any(|d| d.code == "NUCLEOTIDE_LIKE_SEQUENCE"
+            .any(|d| d.code.as_str() == "NUCLEOTIDE_LIKE_SEQUENCE"
                 && d.severity == ConstructDiagnosticSeverity::Error)
     );
 
@@ -627,7 +631,9 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
     let cp1 = &ch1.cleavage_profile;
     assert_eq!(ch1.matched_accession.as_deref(), Some("MINI_01"));
     assert!(
-        cp1.detected_tags.iter().any(|t| t == "C-term MBP"),
+        cp1.detected_tags
+            .iter()
+            .any(|t| t.display_string() == "C-term MBP"),
         "Target(40)-TEV-MBP must report C-term MBP: {:?}",
         cp1.detected_tags
     );
@@ -654,8 +660,13 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
     let ch2 = &rep2.chains[0];
     let cp2 = &ch2.cleavage_profile;
     assert!(
-        cp2.detected_tags.iter().any(|t| t == "N-term His-tag")
-            && cp2.detected_tags.iter().any(|t| t == "C-term MBP"),
+        cp2.detected_tags
+            .iter()
+            .any(|t| t.display_string() == "N-term His-tag")
+            && cp2
+                .detected_tags
+                .iter()
+                .any(|t| t.display_string() == "C-term MBP"),
         "His6-Target(35)-TEV-MBP must retain both N-term His-tag and C-term MBP: {:?}",
         cp2.detected_tags
     );
@@ -682,7 +693,11 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         cp3.protease_site.as_deref(),
         Some("HRV-3C (LEVLFQ↓GP) + C-term TEV (ENLYFQ↓X)")
     );
-    assert!(cp3.detected_tags.iter().any(|t| t == "C-term MBP"));
+    assert!(
+        cp3.detected_tags
+            .iter()
+            .any(|t| t.display_string() == "C-term MBP")
+    );
     assert_eq!(
         cp3.mature_span.map(|s| (s.start_1based(), s.end_1based())),
         Some((17, 59))

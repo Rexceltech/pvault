@@ -371,7 +371,8 @@ fn post_sp_mature_coverage_dimensional_homogeneity_and_redundant_wwpdb_presort()
     let tag_only_seq = construct_res[..65].to_vec();
     let tag_atoms = synthesize_compact_globular_backbone(&tag_only_seq);
     let tag_p3d = build_synthetic_precomputed_3d(&tag_only_seq, tag_atoms, None);
-    let proj = AtomConstructProjection::build(&tag_p3d, &construct_res);
+    let proj =
+        AtomConstructProjection::<pvault_core::types::Construct>::build(&tag_p3d, &construct_res);
     let cov =
         proj.projected_identity_and_coverage(tag_p3d.active_3d_residues(), &construct_res, 65);
     assert!(cov.raw_cov_pct >= 50);
@@ -498,13 +499,15 @@ fn explicit_header_pins_precede_byseqhash_and_preserve_multichain_permutation_in
         tpl_of(&format!(">2NMR_A\n{wt_str}")),
         vec![Some("2NMR_A".to_owned())]
     );
+    // Multi-copy identical homomer classes resolve header-agnostically per SubunitEquivalenceClass
+    // (INV-SEAM-5 / P0-6) so both copies pick the canonical experimental template 1PIN_A in both orders!
     assert_eq!(
         tpl_of(&format!(">AF-P88888-F1\n{wt_str}\n>WT\n{wt_str}")),
-        vec![Some("AF-P88888-F1".to_owned()), Some("1PIN_A".to_owned())]
+        vec![Some("1PIN_A".to_owned()), Some("1PIN_A".to_owned())]
     );
     assert_eq!(
         tpl_of(&format!(">WT\n{wt_str}\n>AF-P88888-F1\n{wt_str}")),
-        vec![Some("1PIN_A".to_owned()), Some("AF-P88888-F1".to_owned())]
+        vec![Some("1PIN_A".to_owned()), Some("1PIN_A".to_owned())]
     );
 }
 
@@ -585,7 +588,11 @@ fn dual_track_experimental_pdb_disulfides_with_parallel_afdb_plddt_tail_cropping
     let surf = ch.surface_audit.as_ref().expect("surface audit");
 
     assert_eq!(surf.template_accession.as_deref(), Some("4COR_A"));
-    assert_eq!(surf.template_source.as_deref(), Some("pdb100"));
+    assert_eq!(
+        surf.template_source
+            .map(pvault_core::types::StructureSource::as_str),
+        Some("pdb100")
+    );
     assert_eq!(surf.disulfide_pairs_total_count, 3);
     assert!(ch.soluble_core_crop.crop_applied);
     assert!(ch.soluble_core_crop.trimmed_n_term_residues >= 15);
@@ -636,10 +643,10 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
         matched_motifs: Vec::new(),
         pre_resolved_3d: Some(Arc::new(pdb_primary)),
         core,
-        quaternary_interface_mask: vec![false; res.len()],
-        interchain_3d_mask: vec![false; res.len()],
-        interchain_disulfide_mask: vec![false; res.len()],
-        cofactor_pocket_mask: vec![false; res.len()],
+        quaternary_interface_mask: pvault_core::types::FrameMask::falses(res.len()),
+        interchain_3d_mask: pvault_core::types::FrameMask::falses(res.len()),
+        interchain_disulfide_mask: pvault_core::types::FrameMask::falses(res.len()),
+        cofactor_pocket_mask: pvault_core::types::FrameMask::falses(res.len()),
         verified_3d_cofactors: Vec::new(),
         has_shared_3d_co_complex: false,
     };

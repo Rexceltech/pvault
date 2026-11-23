@@ -29,3 +29,4 @@ mod wave_d1_remediation;
 mod wave_d2_biophysics;
 mod wave_d3_antibodies_chimeras;
 mod wave_s3b_pross_cofactor_topology;
+mod wetlab_canaries;

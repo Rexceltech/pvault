@@ -368,7 +368,7 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
         assert!(
             !rep.diagnostics
                 .iter()
-                .any(|d| d.code == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
+                .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
             "{name}: WT must never emit EVOLUTIONARY_FITNESS_DESTABILIZING"
         );
     }
@@ -388,7 +388,8 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
     assert_ne!(sab_rep.status, ConstructPreFlightStatus::Pass);
     assert!(
         sab_rep.diagnostics.iter().any(|d| {
-            d.code == "EVOLUTIONARY_FITNESS_DESTABILIZING" || d.code == "ULTRACONSERVED_VIOLATION"
+            d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"
+                || d.code.as_str() == "ULTRACONSERVED_VIOLATION"
         }),
         "Sabotaged core mutant must emit fitness/conservation violation: {:?}",
         sab_rep
@@ -474,7 +475,7 @@ fn wave5_crosslane_domak_bisection_vs_intact_globular_domain() {
         !full_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "TRUNCATED_GLOBULAR_DOMAIN"),
+            .any(|d| d.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN"),
         "Intact globular domain must not emit TRUNCATED_GLOBULAR_DOMAIN"
     );
 
@@ -501,7 +502,7 @@ fn wave5_crosslane_domak_bisection_vs_intact_globular_domain() {
         half_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "TRUNCATED_GLOBULAR_DOMAIN"),
+            .any(|d| d.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN"),
         "50%-bisected globular domain must emit TRUNCATED_GLOBULAR_DOMAIN: {:?}",
         half_rep
             .diagnostics
@@ -627,13 +628,13 @@ fn wave5_crosslane_seg_homopolymers_polyq_and_polyala_guard() {
         q50_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED")
+            .any(|d| d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED")
     );
     assert!(
         q50_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "POLY_GLN_AMYLOID_RISK")
+            .any(|d| d.code.as_str() == "POLY_GLN_AMYLOID_RISK")
     );
 
     let tagged_q50 = format!("{HIS6_TEV_PREFIX}{q50}");
@@ -645,7 +646,7 @@ fn wave5_crosslane_seg_homopolymers_polyq_and_polyala_guard() {
     let poly_q_diag = tq50_rep
         .diagnostics
         .iter()
-        .find(|d| d.code == "POLY_GLN_AMYLOID_RISK")
+        .find(|d| d.code.as_str() == "POLY_GLN_AMYLOID_RISK")
         .expect("tagged Q50 POLY_GLN_AMYLOID_RISK");
     let expected_start = u16::try_from(HIS6_TEV_PREFIX.len() + 1).expect("u16");
     let expected_end = u16::try_from(HIS6_TEV_PREFIX.len() + 50).expect("u16");
@@ -676,7 +677,7 @@ fn wave5_crosslane_seg_homopolymers_polyq_and_polyala_guard() {
         assert!(
             rep.diagnostics
                 .iter()
-                .any(|d| d.code == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"),
+                .any(|d| d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"),
             "{name}: must emit CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
         );
         assert!(
@@ -811,7 +812,7 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
     let conflict = hom_rep
         .diagnostics
         .iter()
-        .find(|d| d.code == "COMPLEX_BUFFER_PH_CONFLICT")
+        .find(|d| d.code.as_str() == "COMPLEX_BUFFER_PH_CONFLICT")
         .expect("12x flat homomer must emit COMPLEX_BUFFER_PH_CONFLICT");
     let rem = conflict.remediation.as_deref().unwrap_or("");
     assert!(
@@ -840,7 +841,7 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
     assert_eq!(mixed_rep.status, ConstructPreFlightStatus::Error);
     assert!(
         mixed_rep.diagnostics.iter().any(|d| {
-            d.code == "MULTIMER_COMPARTMENT_CONFLICT"
+            d.code.as_str() == "MULTIMER_COMPARTMENT_CONFLICT"
                 && d.severity == ConstructDiagnosticSeverity::Error
         }),
         "11 cytosolic + 1 secreted chain must emit MULTIMER_COMPARTMENT_CONFLICT at Error severity"

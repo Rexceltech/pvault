@@ -193,7 +193,7 @@ fn evaluate_cluster_profile(
         if is_manganese_strong_donor(t_res) {
             prof.template_mn_strong_donors += 1;
         }
-        if let Some(q_idx) = proj.atom_to_construct.get(a_idx).copied().flatten()
+        if let Some(q_idx) = proj.atom_to_construct_usize(a_idx)
             && let Some(&q_res) = construct_residues.get(q_idx)
         {
             prof.mapped_count += 1;
@@ -490,7 +490,10 @@ fn validate_holo_chain_cofactors_filtered(
     let atoms0 = &holo_ctx.atoms0;
     let active_template = holo_ctx.active_3d_residues();
     let template_slice = &active_template[..atoms0.len().min(active_template.len())];
-    let proj = AtomConstructProjection::build(holo_ctx, construct_residues);
+    let proj = AtomConstructProjection::<pvault_core::types::Construct>::build(
+        holo_ctx,
+        construct_residues,
+    );
     let clusters = pvault_3d::partition_cofactor_contact_clusters(
         atoms0,
         &holo_ctx.resolved_3d.cofactor_contact_positions,
@@ -581,7 +584,7 @@ fn collect_validated_pocket_and_metal_contacts(
             continue;
         }
         for &a_idx in cl {
-            if let Some(q_idx) = proj.atom_to_construct.get(a_idx).copied().flatten()
+            if let Some(q_idx) = proj.atom_to_construct_usize(a_idx)
                 && let Some(slot) = cofactor_pocket_mask.get_mut(q_idx)
             {
                 *slot = true;
@@ -652,7 +655,7 @@ fn collect_propagated_metal_cys_indices(
         {
             continue;
         }
-        if let Some(q_idx) = inp.proj.atom_to_construct.get(a_idx).copied().flatten()
+        if let Some(q_idx) = inp.proj.atom_to_construct_usize(a_idx)
             && inp.construct_residues.get(q_idx) == Some(&Residue::C)
         {
             indices.push(q_idx);
@@ -1151,11 +1154,14 @@ fn projection_meets_holo_identity_floor(
 ) -> bool {
     let active = holo_ctx.active_3d_residues();
     let template_slice = &active[..holo_ctx.atoms0.len().min(active.len())];
-    let proj = AtomConstructProjection::build(holo_ctx, construct_residues);
+    let proj = AtomConstructProjection::<pvault_core::types::Construct>::build(
+        holo_ctx,
+        construct_residues,
+    );
     let mut aligned = 0usize;
     let mut exact = 0usize;
     for (a_idx, &t_res) in template_slice.iter().enumerate() {
-        if let Some(q_idx) = proj.atom_to_construct.get(a_idx).copied().flatten()
+        if let Some(q_idx) = proj.atom_to_construct_usize(a_idx)
             && let Some(&q_res) = construct_residues.get(q_idx)
         {
             aligned += 1;
@@ -1724,20 +1730,43 @@ pub(crate) fn canonical_cofactor_chemical_group(
 /// - Equal-provenance non-`PdbHolo` entries (`Motif1d` vs `Motif1d`, `Geometry3d` vs `Geometry3d`)
 ///   sharing the same `Some(CanonicalCofactorGroup)` resolve via deterministic total order
 ///   `(label.len(), label.as_str())`.
+fn merge_chain_ids_sorted(dst: &mut Vec<u32>, src: &[u32]) {
+    if src.is_empty() {
+        return;
+    }
+    dst.extend(src.iter().copied().filter(|&id| id > 0));
+    dst.sort_unstable();
+    dst.dedup();
+}
+
 pub(crate) fn upsert_cofactor_annotation_canonical(
     cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
-    ann: crate::dto::CofactorAnnotationDto,
+    mut ann: crate::dto::CofactorAnnotationDto,
 ) {
+    ann.chain_ids.retain(|&id| id > 0);
+    ann.chain_ids.sort_unstable();
+    ann.chain_ids.dedup();
     let group_opt = canonical_cofactor_chemical_group(&ann.label, ann.cofactor_class);
-    if let Some(existing) = cofactors
-        .iter_mut()
-        .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
+    if let Some(existing_idx) = cofactors
+        .iter()
+        .position(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
     {
-        if ann.provenance > existing.provenance {
+        merge_chain_ids_sorted(&mut cofactors[existing_idx].chain_ids, &ann.chain_ids);
+        if ann.provenance > cofactors[existing_idx].provenance {
             let upgraded = ann.provenance;
-            existing.provenance = upgraded;
-            existing.verified_3d = upgraded.is_verified_3d();
+            cofactors[existing_idx].provenance = upgraded;
+            cofactors[existing_idx].verified_3d = upgraded.is_verified_3d();
             if let Some(group) = group_opt {
+                let mut absorbed_ids = Vec::new();
+                for e in cofactors.iter() {
+                    if e.provenance < upgraded
+                        && canonical_cofactor_chemical_group(&e.label, e.cofactor_class)
+                            == Some(group)
+                    {
+                        absorbed_ids.extend_from_slice(&e.chain_ids);
+                    }
+                }
+                merge_chain_ids_sorted(&mut cofactors[existing_idx].chain_ids, &absorbed_ids);
                 cofactors.retain(|e| {
                     !(e.provenance < upgraded
                         && canonical_cofactor_chemical_group(&e.label, e.cofactor_class)
@@ -1751,12 +1780,27 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
         cofactors.push(ann);
         return;
     };
-    if cofactors.iter().any(|e| {
-        e.provenance > ann.provenance
+    let mut had_higher = false;
+    for e in cofactors.iter_mut() {
+        if e.provenance > ann.provenance
             && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
-    }) {
+        {
+            merge_chain_ids_sorted(&mut e.chain_ids, &ann.chain_ids);
+            had_higher = true;
+        }
+    }
+    if had_higher {
         return;
     }
+    let mut absorbed_ids = Vec::new();
+    for e in cofactors.iter() {
+        if e.provenance < ann.provenance
+            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
+        {
+            absorbed_ids.extend_from_slice(&e.chain_ids);
+        }
+    }
+    merge_chain_ids_sorted(&mut ann.chain_ids, &absorbed_ids);
     cofactors.retain(|e| {
         !(e.provenance < ann.provenance
             && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group))
@@ -1768,7 +1812,10 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
         })
     {
         if (ann.label.len(), ann.label.as_str()) < (existing.label.len(), existing.label.as_str()) {
+            merge_chain_ids_sorted(&mut ann.chain_ids, &existing.chain_ids);
             *existing = ann;
+        } else {
+            merge_chain_ids_sorted(&mut existing.chain_ids, &ann.chain_ids);
         }
         return;
     }
@@ -1789,6 +1836,7 @@ pub(crate) fn annotation_from_verified_3d_code(
         cofactor_class,
         provenance,
         verified_3d: provenance.is_verified_3d(),
+        chain_ids: Vec::new(),
     })
 }
 
@@ -1806,5 +1854,6 @@ pub(crate) fn annotation_from_cofactor_hint(
         cofactor_class,
         provenance,
         verified_3d: provenance.is_verified_3d(),
+        chain_ids: Vec::new(),
     }
 }

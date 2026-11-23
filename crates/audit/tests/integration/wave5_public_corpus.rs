@@ -173,9 +173,9 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
         !rep_nif
             .diagnostics
             .iter()
-            .any(|d| d.code == "TM_IN_CYTOSOLIC"
-                || d.code == "ULTRACONSERVED_VIOLATION"
-                || d.code == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
+            .any(|d| d.code.as_str() == "TM_IN_CYTOSOLIC"
+                || d.code.as_str() == "ULTRACONSERVED_VIOLATION"
+                || d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
         "Unexpected false-positive rule on cytosolic nifABDENQ: {:?}",
         rep_nif.diagnostics
     );
@@ -183,7 +183,7 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     // INV-D2-PFAM-COFACTOR-2) and NifQ ([Mo-3Fe-4S]).
     assert!(
         rep_nif.diagnostics.iter().any(|d| {
-            d.code == "FE_S_CLUSTER_O2_LABILE_WARN"
+            d.code.as_str() == "FE_S_CLUSTER_O2_LABILE_WARN"
                 && d.severity == ConstructDiagnosticSeverity::Warning
                 && d.message.contains("NifQ [Mo-3Fe-4S]")
         }),

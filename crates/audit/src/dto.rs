@@ -1,6 +1,7 @@
 //! Canonical Construct Audit DTOs, Closed String-Backed Enums, and Query Specification
 //! (`pvault_query::service::audit::dto`).
 
+use crate::diagnostics::AuditDiagnosticCode;
 use pvault_core::biophysics::{
     CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, ConstructPreFlightStatus, InterDomainLinkerAuditDto,
@@ -8,7 +9,8 @@ use pvault_core::biophysics::{
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    CentroidCol0, CentroidCol1, CofactorClass, ConstructPos1, ConstructSpan1,
+    CentroidCol0, CentroidCol1, CofactorClass, ConstructPos1, ConstructSpan1, Residue,
+    StructureSource,
 };
 use pvault_query::colabfold::ParalogPairingStrategy;
 use pvault_query::reader::{
@@ -18,6 +20,90 @@ use pvault_query::reader::{
 use pvault_query::service::ConstructRescueReportDto;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+
+/// Canonical zero-allocation lowercase wire serde codec for `Option<StructureSource>` mapping
+/// every [`StructureSource::ALL`] variant 1-to-1 with [`StructureSource::as_str`] (`INV-SEAM-1`).
+pub mod opt_structure_source_wire {
+    use pvault_core::types::StructureSource;
+    use serde::{Deserializer, Serializer};
+
+    /// Parses a canonical lowercase wire token into a [`StructureSource`].
+    #[inline]
+    #[must_use]
+    pub fn parse_wire_token(raw: &str) -> Option<StructureSource> {
+        StructureSource::ALL
+            .into_iter()
+            .find(|src| src.as_str() == raw)
+    }
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<StructureSource>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(src) => serializer.serialize_some(src.as_str()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<StructureSource>, D::Error> {
+        struct OptVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for OptVisitor {
+            type Value = Option<StructureSource>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("null or a canonical lowercase StructureSource token")
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                deserializer.deserialize_str(StrVisitor).map(Some)
+            }
+        }
+
+        struct StrVisitor;
+
+        impl serde::de::Visitor<'_> for StrVisitor {
+            type Value = StructureSource;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a canonical lowercase StructureSource token")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                parse_wire_token(v).ok_or_else(|| {
+                    E::unknown_variant(
+                        v,
+                        &[
+                            "pdb100",
+                            "afdb_swissprot",
+                            "esmfold",
+                            "afdb_proteome",
+                            "boltz",
+                            "alphafold3",
+                            "custom",
+                        ],
+                    )
+                })
+            }
+        }
+
+        deserializer.deserialize_option(OptVisitor)
+    }
+}
 
 macro_rules! impl_str_backed_enum_traits {
     ($ty:ty) => {
@@ -98,7 +184,12 @@ const fn is_zero_u16(v: &u16) -> bool {
 pub struct ProjectedDomainTemplateDto {
     pub query_span: ConstructSpan1,
     pub template_accession: String,
-    pub template_source: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_structure_source_wire"
+    )]
+    pub template_source: Option<StructureSource>,
     pub identity_pct: u8,
     pub mapped_residues: u16,
 }
@@ -127,8 +218,12 @@ pub struct ChainSurfaceAuditDto {
     pub protected_interface_residues_count: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_accession: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub template_source: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_structure_source_wire"
+    )]
+    pub template_source: Option<StructureSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_coverage_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -184,6 +279,48 @@ pub struct CofactorAnnotationDto {
     pub cofactor_class: CofactorClass,
     pub provenance: CofactorProvenance,
     pub verified_3d: bool,
+    /// Sorted ascending, deduplicated 1-based chain IDs carrying this cofactor on complex-level
+    /// [`ConstructAuditReportDto::cofactors`]; omitted (`0 B`) on per-chain [`ChainViabilityDto::cofactors`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_ids: Vec<u32>,
+}
+
+/// Typed point substitution applied to a synthesized construct variant, strictly anchored in
+/// **full expressed-construct 1-based coordinates** (`ConstructPos1`, `INV-SEAM-1`, `INV-SEAM-6`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct VariantMutationDto {
+    pub expressed_pos: ConstructPos1,
+    pub wt: Residue,
+    pub alt: Residue,
+}
+
+const _: () = assert!(core::mem::size_of::<VariantMutationDto>() == 4);
+
+impl VariantMutationDto {
+    /// Formats this substitution in compact canonical short notation (e.g., `"C42S"`, `"E183A"`)
+    /// using full expressed-construct 1-based numbering.
+    #[inline]
+    #[must_use]
+    pub fn to_hgvs_short(self) -> String {
+        format!(
+            "{}{}{}",
+            self.wt.to_char(),
+            self.expressed_pos.get(),
+            self.alt.to_char()
+        )
+    }
+}
+
+impl std::fmt::Display for VariantMutationDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}{}{}",
+            self.wt.to_char(),
+            self.expressed_pos.get(),
+            self.alt.to_char()
+        )
+    }
 }
 
 /// Ready-to-order synthesized construct variant generated by the `RM-116` Variant Panel Compiler.
@@ -193,7 +330,7 @@ pub struct SynthesizedConstructVariantDto {
     pub label: String,
     pub rationale: String,
     pub crop_span: ConstructSpan1,
-    pub mutations_applied: Vec<String>,
+    pub mutations_applied: Vec<VariantMutationDto>,
     pub mutation_count: u16,
     pub predicted_delta_sap_8a: f32,
     pub mw_da: f32,
@@ -453,14 +590,18 @@ pub struct ConstructDiagnosticItemDto {
     pub chain_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_header: Option<String>,
+    /// Sorted ascending, deduplicated 1-based chain IDs referenced by multi-chain complex
+    /// diagnostics (`INV-SEAM-7`); omitted (`0 B`) on single-chain diagnostics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_ids: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<ConstructSpan1>,
-    pub code: String,
+    pub code: AuditDiagnosticCode,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action_kind: Option<String>,
+    pub action_kind: Option<DiagnosticActionKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_payload: Option<String>,
 }
@@ -474,7 +615,7 @@ impl ConstructDiagnosticItemDto {
         severity: ConstructDiagnosticSeverity,
         category: ConstructDiagnosticCategory,
         span: Option<ConstructSpan1>,
-        code: &str,
+        code: AuditDiagnosticCode,
         message: String,
     ) -> Self {
         Self {
@@ -482,8 +623,9 @@ impl ConstructDiagnosticItemDto {
             category,
             chain_id: Some(chain.chain_id),
             chain_header: Some(chain.header.clone()),
+            chain_ids: Vec::new(),
             span,
-            code: code.to_owned(),
+            code,
             message,
             remediation: None,
             action_kind: None,
@@ -500,7 +642,7 @@ impl ConstructDiagnosticItemDto {
         severity: ConstructDiagnosticSeverity,
         category: ConstructDiagnosticCategory,
         span: Option<ConstructSpan1>,
-        code: &str,
+        code: AuditDiagnosticCode,
         message: String,
     ) -> Self {
         Self {
@@ -508,8 +650,9 @@ impl ConstructDiagnosticItemDto {
             category,
             chain_id,
             chain_header: Some(header.to_owned()),
+            chain_ids: Vec::new(),
             span,
-            code: code.to_owned(),
+            code,
             message,
             remediation: None,
             action_kind: None,
@@ -523,7 +666,7 @@ impl ConstructDiagnosticItemDto {
     pub fn for_complex(
         severity: ConstructDiagnosticSeverity,
         category: ConstructDiagnosticCategory,
-        code: &str,
+        code: AuditDiagnosticCode,
         message: String,
     ) -> Self {
         Self {
@@ -531,8 +674,9 @@ impl ConstructDiagnosticItemDto {
             category,
             chain_id: None,
             chain_header: None,
+            chain_ids: Vec::new(),
             span: None,
-            code: code.to_owned(),
+            code,
             message,
             remediation: None,
             action_kind: None,
@@ -540,31 +684,16 @@ impl ConstructDiagnosticItemDto {
         }
     }
 
-    /// Constructs a chain-scoped diagnostic row from a closed [`crate::diagnostics::AuditDiagnosticCode`].
+    /// Attaches normalized (non-zero, ascending, deduplicated) 1-based chain IDs referenced by
+    /// this complex diagnostic (`INV-SEAM-7`).
     #[inline]
     #[must_use]
-    pub(crate) fn for_chain_code(
-        chain: &ChainViabilityDto,
-        severity: ConstructDiagnosticSeverity,
-        category: ConstructDiagnosticCategory,
-        span: Option<ConstructSpan1>,
-        code: crate::diagnostics::AuditDiagnosticCode,
-        message: String,
-    ) -> Self {
-        Self::for_chain(chain, severity, category, span, code.as_str(), message)
-    }
-
-    /// Constructs an assembly/report-scoped diagnostic row (`chain_id: None`) from a closed
-    /// [`crate::diagnostics::AuditDiagnosticCode`].
-    #[inline]
-    #[must_use]
-    pub(crate) fn for_complex_code(
-        severity: ConstructDiagnosticSeverity,
-        category: ConstructDiagnosticCategory,
-        code: crate::diagnostics::AuditDiagnosticCode,
-        message: String,
-    ) -> Self {
-        Self::for_complex(severity, category, code.as_str(), message)
+    pub fn with_chain_ids(mut self, mut chain_ids: Vec<u32>) -> Self {
+        chain_ids.retain(|&id| id > 0);
+        chain_ids.sort_unstable();
+        chain_ids.dedup();
+        self.chain_ids = chain_ids;
+        self
     }
 
     /// Attaches optional remediation prose.
@@ -587,7 +716,7 @@ impl ConstructDiagnosticItemDto {
     #[inline]
     #[must_use]
     pub fn with_action(mut self, kind: DiagnosticActionKind, payload: impl Into<String>) -> Self {
-        self.action_kind = Some(kind.into());
+        self.action_kind = Some(kind);
         self.action_payload = Some(payload.into());
         self
     }
@@ -595,18 +724,14 @@ impl ConstructDiagnosticItemDto {
     /// Attaches an optional action kind and payload pair.
     #[inline]
     #[must_use]
-    pub fn with_opt_action(mut self, kind: Option<String>, payload: Option<String>) -> Self {
+    pub fn with_opt_action(
+        mut self,
+        kind: Option<DiagnosticActionKind>,
+        payload: Option<String>,
+    ) -> Self {
         self.action_kind = kind;
         self.action_payload = payload;
         self
-    }
-
-    /// Parses [`Self::action_kind`] into a typed [`DiagnosticActionKind`] when present.
-    #[must_use]
-    pub fn action_kind_enum(&self) -> Option<DiagnosticActionKind> {
-        self.action_kind
-            .as_deref()
-            .and_then(DiagnosticActionKind::from_str_token)
     }
 }
 

@@ -555,10 +555,10 @@ fn rebase_sp_override_and_clamp_for_core(
     if core_s0 == 0 {
         return (sp_override, sp_clamp);
     }
-    let stripped_upstream_sp = cleavage
-        .detected_tags
-        .iter()
-        .any(|t| t.starts_with("Signal peptide"));
+    let stripped_upstream_sp = cleavage.detected_tags.iter().any(|t| {
+        t.kind == super::super::TerminalTagKind::SignalPeptide
+            && usize::from(t.span.end_1based()) <= core_s0
+    });
     let raw_outer_sp =
         super::super::resolve_signal_peptide_residues(polypeptide, sp_override).cleavage_end;
     let outer_sp_end = sp_clamp

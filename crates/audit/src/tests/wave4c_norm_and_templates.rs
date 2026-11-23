@@ -257,7 +257,7 @@ fn assert_native_syua_epea_preserved(svc: &VaultService<LocalMmapStorage>) {
             !ch.cleavage_profile
                 .detected_tags
                 .iter()
-                .any(|t| t.contains("C-tag")),
+                .any(|t| t.display_string().contains("C-tag")),
             "native {name} must suppress false C-tag detection (got {:?})",
             ch.cleavage_profile.detected_tags
         );
@@ -363,7 +363,7 @@ fn wave4c_req1_gfp_six_variant_cargo_invariance_and_native_epea_guard() {
                 ch.cleavage_profile
                     .detected_tags
                     .iter()
-                    .any(|t| t.contains("C-tag")),
+                    .any(|t| t.display_string().contains("C-tag")),
                 "engineered GFP_EPEA must retain C-tag detection in cleavage_profile (got {:?})",
                 ch.cleavage_profile.detected_tags
             );
@@ -425,14 +425,16 @@ fn wave4c_req1_mixed_tag_sp_permutation_invariance() {
         rep_ab
             .diagnostics
             .iter()
-            .any(|d| d.chain_id == Some(2) && d.code == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
+            .any(|d| d.chain_id == Some(2)
+                && d.code.as_str() == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
         "TAG_SP at chain 2 must emit MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"
     );
     assert!(
         rep_ba
             .diagnostics
             .iter()
-            .any(|d| d.chain_id == Some(1) && d.code == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
+            .any(|d| d.chain_id == Some(1)
+                && d.code.as_str() == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"),
         "TAG_SP at chain 1 must emit MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"
     );
 }
@@ -589,7 +591,7 @@ fn wave4c_req1_heterogeneous_batch_warning_threshold() {
     let rep_hetero = svc.audit_construct(&q_hetero).expect("hetero audit");
     assert!(
         rep_hetero.diagnostics.iter().any(|d| {
-            d.code == "BATCH_HETEROGENEOUS_FAMILIES_WARN"
+            d.code.as_str() == "BATCH_HETEROGENEOUS_FAMILIES_WARN"
                 && d.severity == ConstructDiagnosticSeverity::Warning
                 && d.chain_id.is_none()
         }),
@@ -610,7 +612,7 @@ fn wave4c_req1_heterogeneous_batch_warning_threshold() {
         !rep_hom
             .diagnostics
             .iter()
-            .any(|d| d.code == "BATCH_HETEROGENEOUS_FAMILIES_WARN"),
+            .any(|d| d.code.as_str() == "BATCH_HETEROGENEOUS_FAMILIES_WARN"),
         "1/3 outlier batch must NOT emit BATCH_HETEROGENEOUS_FAMILIES_WARN"
     );
 }
@@ -663,15 +665,20 @@ fn wave4c_req2_unified_template_catalog_monomer_multimer_and_coverage_pct() {
         .get();
     let mut stale_hits_mono = ChainStructuralHitCsr::with_chain_capacity(1);
     stale_hits_mono.push_chain_hits(vec![mk_homolog_hit(cid_3vs2, "3VS2_A", 62, 90, 110, 0.80)]);
+    let prepared_mono: Vec<_> = parsed_mono
+        .chains
+        .iter()
+        .cloned()
+        .map(|c| {
+            crate::chain_eval::frames::PreparedChain::from_raw(
+                c,
+                crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            )
+        })
+        .collect();
     let rep_mono = crate::AuditSvc(&svc_mono)
-        .build_construct_audit_report_core(crate::AuditCoreInput {
-            parsed_chains: &parsed_mono.chains,
-            eval_chains: &parsed_mono.chains,
-            cargo_chains: &parsed_mono.chains,
-            cargo_offsets_in_eval: &[0],
-            cassette_strip_kinds: &[crate::chain_eval::frames::CassetteStripKind::None],
-            builtin_fusions: &[None],
-            chain_modes: &[crate::chain_eval::ChainAuditExecutionMode::FullProtein],
+        .build_construct_audit_report_core(crate::AuditCoreRequest {
+            prepared: &prepared_mono,
             primary_clusters: &search_mono.clusters,
             exact_member_anchors: &search_mono.exact_member_anchors,
             primary_bundles: &[],
@@ -785,22 +792,20 @@ fn wave4c_req2_unified_template_catalog_multimer_1n8z_permutation_invariance() {
         let mut stale = ChainStructuralHitCsr::with_chain_capacity(2);
         stale.push_chain_hits(vec![hit0]);
         stale.push_chain_hits(vec![hit1]);
-        let modes = [
-            crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-            crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        ];
+        let prepared: Vec<_> = parsed
+            .chains
+            .iter()
+            .cloned()
+            .map(|c| {
+                crate::chain_eval::frames::PreparedChain::from_raw(
+                    c,
+                    crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+                )
+            })
+            .collect();
         let rep = crate::AuditSvc(&svc_multi)
-            .build_construct_audit_report_core(crate::AuditCoreInput {
-                parsed_chains: &parsed.chains,
-                eval_chains: &parsed.chains,
-                cargo_chains: &parsed.chains,
-                cargo_offsets_in_eval: &[0, 0],
-                cassette_strip_kinds: &[
-                    crate::chain_eval::frames::CassetteStripKind::None,
-                    crate::chain_eval::frames::CassetteStripKind::None,
-                ],
-                builtin_fusions: &[None, None],
-                chain_modes: &modes,
+            .build_construct_audit_report_core(crate::AuditCoreRequest {
+                prepared: &prepared,
                 primary_clusters: &search.clusters,
                 exact_member_anchors: &search.exact_member_anchors,
                 primary_bundles: &[],
@@ -971,7 +976,8 @@ fn wave4c_req3_poly_ala_cryo_em_guard_and_true_negatives() {
         !rep_a200
             .diagnostics
             .iter()
-            .any(|d| d.code == "PDB_ALREADY_SOLVED" || d.code == "TERMINAL_BOUNDARY_CAP"),
+            .any(|d| d.code.as_str() == "PDB_ALREADY_SOLVED"
+                || d.code.as_str() == "TERMINAL_BOUNDARY_CAP"),
         "A*200 must emit neither PDB_ALREADY_SOLVED nor TERMINAL_BOUNDARY_CAP (got {:?})",
         rep_a200
             .diagnostics
@@ -997,6 +1003,56 @@ fn wave4c_req3_poly_ala_cryo_em_guard_and_true_negatives() {
         rep_afp.novelty_status,
         ConstructNoveltyStatus::AlreadySolved
     );
+}
+
+fn resolve_catalog_primary_accs(
+    svc: &VaultService<LocalMmapStorage>,
+    fasta: &str,
+    cid_1aaa: u32,
+) -> Vec<Option<String>> {
+    let parsed = parse_audit_chains_tolerant(fasta);
+    let prepared: Vec<_> = parsed
+        .chains
+        .iter()
+        .cloned()
+        .map(|c| {
+            crate::chain_eval::frames::PreparedChain::from_raw(
+                c,
+                crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            )
+        })
+        .collect();
+    let cargo_chains: Vec<_> = prepared.iter().map(|p| p.cargo_chain.clone()).collect();
+    let cargo_partition =
+        crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&cargo_chains);
+    let q = ConstructAuditQuery::new(fasta);
+    let search = crate::AuditSvc(svc)
+        .search_audit_chain_clusters(&cargo_chains, &[], None, None, q.pass_mode, None)
+        .expect("search");
+    let mut hits = ChainStructuralHitCsr::with_chain_capacity(cargo_chains.len());
+    for _ in 0..cargo_chains.len() {
+        hits.push_chain_hits(vec![mk_homolog_hit(cid_1aaa, "1AAA_A", 99, 100, 120, 0.98)]);
+    }
+    let catalog = crate::AuditSvc(svc).resolve_chain_template_catalog(
+        &crate::chain_eval::frames::TemplateCatalogBuildInput {
+            prepared: &prepared,
+            cargo_chains: &cargo_chains,
+            cargo_partition: &cargo_partition,
+            primary_clusters: &search.clusters,
+            exact_member_anchors: &search.exact_member_anchors,
+            per_chain_hits: &hits,
+            explicit_cid: None,
+        },
+    );
+    catalog
+        .entries
+        .iter()
+        .map(|e| {
+            e.as_ref()
+                .and_then(|entry| entry.dual_track.primary_3d.as_deref())
+                .and_then(|p| p.resolved_3d.primary_accession.clone())
+        })
+        .collect()
 }
 
 #[test]
@@ -1026,52 +1082,32 @@ fn wave4c_r1_cross_header_catalog_reuse_preserves_accession_resolution() {
         ),
     ];
     let svc = build_service_with_sto_and_p3d(tmp.path(), &sto, p3d_chains);
-    let fasta = format!(">CustomQuery\n{q_seq}\n>P99999\n{q_seq}\n");
-    let parsed = parse_audit_chains_tolerant(&fasta);
-    let q = ConstructAuditQuery::new(&fasta);
-    let search = crate::AuditSvc(&svc)
-        .search_audit_chain_clusters(&parsed.chains, &[], None, None, q.pass_mode, None)
-        .expect("search");
     let cid_1aaa = svc
         .structure_vault()
         .expect("p3d")
         .resolve_primary_chain_id_for_selector("1AAA_A")
         .expect("1AAA_A")
         .get();
-    let mut hits = ChainStructuralHitCsr::with_chain_capacity(2);
-    hits.push_chain_hits(vec![mk_homolog_hit(cid_1aaa, "1AAA_A", 99, 100, 120, 0.98)]);
-    hits.push_chain_hits(vec![mk_homolog_hit(cid_1aaa, "1AAA_A", 99, 100, 120, 0.98)]);
-    let modes = [
-        crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-    ];
-    let catalog = crate::AuditSvc(&svc).resolve_chain_template_catalog(
-        &crate::chain_eval::frames::TemplateCatalogBuildInput {
-            cargo_chains: &parsed.chains,
-            cassette_strip_kinds: &[
-                crate::chain_eval::frames::CassetteStripKind::None,
-                crate::chain_eval::frames::CassetteStripKind::None,
-            ],
-            chain_modes: &modes,
-            primary_clusters: &search.clusters,
-            exact_member_anchors: &search.exact_member_anchors,
-            per_chain_hits: &hits,
-            explicit_cid: None,
-        },
-    );
-    let acc0 = catalog.entries[0]
-        .as_ref()
-        .and_then(|e| e.dual_track.primary_3d.as_deref())
-        .and_then(|p| p.resolved_3d.primary_accession.as_deref());
-    let acc1 = catalog.entries[1]
-        .as_ref()
-        .and_then(|e| e.dual_track.primary_3d.as_deref())
-        .and_then(|p| p.resolved_3d.primary_accession.as_deref());
-    assert_eq!(acc0, Some("1AAA_A"));
+
+    // 1. Single-copy class preserves explicit UniProt accession header promotion (>P99999 -> 2BBB_A).
+    let mono_accs = resolve_catalog_primary_accs(&svc, &format!(">P99999\n{q_seq}\n"), cid_1aaa);
     assert_eq!(
-        acc1,
-        Some("2BBB_A"),
-        "Chain 2 with UniProt accession header >P99999 must resolve 2BBB_A instead of cloning Chain 1"
+        mono_accs,
+        vec![Some("2BBB_A".to_owned())],
+        "Single-copy chain with UniProt accession header >P99999 must preserve 2BBB_A resolution"
+    );
+
+    // 2. Multi-copy homomer class [>CustomQuery, >P99999] evaluates header-agnostically per
+    //    SubunitEquivalenceClass (INV-SEAM-5 / P0-6) so both identical copies share one template!
+    let hom_accs = resolve_catalog_primary_accs(
+        &svc,
+        &format!(">CustomQuery\n{q_seq}\n>P99999\n{q_seq}\n"),
+        cid_1aaa,
+    );
+    assert_eq!(
+        hom_accs,
+        vec![Some("1AAA_A".to_owned()), Some("1AAA_A".to_owned())],
+        "Identical multi-copy homomer chains must share one header-agnostic canonical template (INV-SEAM-5)"
     );
 }
 
@@ -1148,22 +1184,20 @@ fn wave4c_r1_heteromer_separate_monomer_hits_still_discovers_cocomplex_1n8z() {
     monomer_only_hits.push_chain_hits(vec![mk_homolog_hit(
         cid_2mon, "2MON_A", 100, 100, 110, 0.99,
     )]);
-    let modes = [
-        crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-    ];
+    let prepared: Vec<_> = parsed
+        .chains
+        .iter()
+        .cloned()
+        .map(|c| {
+            crate::chain_eval::frames::PreparedChain::from_raw(
+                c,
+                crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            )
+        })
+        .collect();
     let rep = crate::AuditSvc(&svc)
-        .build_construct_audit_report_core(crate::AuditCoreInput {
-            parsed_chains: &parsed.chains,
-            eval_chains: &parsed.chains,
-            cargo_chains: &parsed.chains,
-            cargo_offsets_in_eval: &[0, 0],
-            cassette_strip_kinds: &[
-                crate::chain_eval::frames::CassetteStripKind::None,
-                crate::chain_eval::frames::CassetteStripKind::None,
-            ],
-            builtin_fusions: &[None, None],
-            chain_modes: &modes,
+        .build_construct_audit_report_core(crate::AuditCoreRequest {
+            prepared: &prepared,
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
             primary_bundles: &[],
@@ -1290,15 +1324,20 @@ fn wave4c_r1_afdb_primary_monomer_with_homolog_hit_promotes_catalog_pdb() {
         .expect("search");
     let mut stale_hits = ChainStructuralHitCsr::with_chain_capacity(1);
     stale_hits.push_chain_hits(vec![mk_homolog_hit(cid_3vs2, "3VS2_A", 62, 90, 110, 0.80)]);
+    let prepared: Vec<_> = parsed
+        .chains
+        .iter()
+        .cloned()
+        .map(|c| {
+            crate::chain_eval::frames::PreparedChain::from_raw(
+                c,
+                crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            )
+        })
+        .collect();
     let rep = crate::AuditSvc(&svc)
-        .build_construct_audit_report_core(crate::AuditCoreInput {
-            parsed_chains: &parsed.chains,
-            eval_chains: &parsed.chains,
-            cargo_chains: &parsed.chains,
-            cargo_offsets_in_eval: &[0],
-            cassette_strip_kinds: &[crate::chain_eval::frames::CassetteStripKind::None],
-            builtin_fusions: &[None],
-            chain_modes: &[crate::chain_eval::ChainAuditExecutionMode::FullProtein],
+        .build_construct_audit_report_core(crate::AuditCoreRequest {
+            prepared: &prepared,
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
             primary_bundles: &[],
@@ -1436,22 +1475,20 @@ fn wave4c_r2_homodimer_and_close_paralog_monomer_hit_still_discover_dimers() {
             118,
             0.99,
         )]);
-        let modes = [
-            crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-            crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        ];
+        let prepared: Vec<_> = parsed
+            .chains
+            .iter()
+            .cloned()
+            .map(|c| {
+                crate::chain_eval::frames::PreparedChain::from_raw(
+                    c,
+                    crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+                )
+            })
+            .collect();
         let rep = crate::AuditSvc(&svc)
-            .build_construct_audit_report_core(crate::AuditCoreInput {
-                parsed_chains: &parsed.chains,
-                eval_chains: &parsed.chains,
-                cargo_chains: &parsed.chains,
-                cargo_offsets_in_eval: &[0, 0],
-                cassette_strip_kinds: &[
-                    crate::chain_eval::frames::CassetteStripKind::None,
-                    crate::chain_eval::frames::CassetteStripKind::None,
-                ],
-                builtin_fusions: &[None, None],
-                chain_modes: &modes,
+            .build_construct_audit_report_core(crate::AuditCoreRequest {
+                prepared: &prepared,
                 primary_clusters: &search.clusters,
                 exact_member_anchors: &search.exact_member_anchors,
                 primary_bundles: &[],
@@ -1490,20 +1527,20 @@ fn run_core_audit_with_hits(
     let search = crate::AuditSvc(svc)
         .search_audit_chain_clusters(&parsed.chains, &[], None, None, q.pass_mode, None)
         .expect("search");
-    let n = parsed.chains.len();
-    let offsets = vec![0u16; n];
-    let strips = vec![crate::chain_eval::frames::CassetteStripKind::None; n];
-    let fusions = vec![None; n];
-    let modes = vec![crate::chain_eval::ChainAuditExecutionMode::FullProtein; n];
+    let prepared: Vec<_> = parsed
+        .chains
+        .iter()
+        .cloned()
+        .map(|c| {
+            crate::chain_eval::frames::PreparedChain::from_raw(
+                c,
+                crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            )
+        })
+        .collect();
     crate::AuditSvc(svc)
-        .build_construct_audit_report_core(crate::AuditCoreInput {
-            parsed_chains: &parsed.chains,
-            eval_chains: &parsed.chains,
-            cargo_chains: &parsed.chains,
-            cargo_offsets_in_eval: &offsets,
-            cassette_strip_kinds: &strips,
-            builtin_fusions: &fusions,
-            chain_modes: &modes,
+        .build_construct_audit_report_core(crate::AuditCoreRequest {
+            prepared: &prepared,
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
             primary_bundles: &[],

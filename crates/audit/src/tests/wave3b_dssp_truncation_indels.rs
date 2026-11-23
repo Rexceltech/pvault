@@ -67,7 +67,7 @@ fn run_diag_input(
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome,
         pross_outcome: &pross_outcome,
@@ -75,7 +75,8 @@ fn run_diag_input(
         surface_cys_eval: &surface_cys_eval,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
@@ -110,7 +111,7 @@ fn wave3b_vault_aware_retry_hints_omit_uniref30_when_active_vault_is_uniref30() 
         let diags_shallow = run_diag_input(&chain, vault, &shallow_status, shallow_pross, true);
         let clade_msg = &diags_shallow
             .iter()
-            .find(|d| d.code == "CLADE_CONSERVATION_SKIPPED")
+            .find(|d| d.code.as_str() == "CLADE_CONSERVATION_SKIPPED")
             .expect("CLADE_CONSERVATION_SKIPPED")
             .message;
         assert!(
@@ -119,7 +120,7 @@ fn wave3b_vault_aware_retry_hints_omit_uniref30_when_active_vault_is_uniref30() 
         );
         let pross_shallow_msg = &diags_shallow
             .iter()
-            .find(|d| d.code == "PROSS_RESCUE_SKIPPED")
+            .find(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED")
             .expect("PROSS_RESCUE_SKIPPED")
             .message;
         assert!(
@@ -136,7 +137,7 @@ fn wave3b_vault_aware_retry_hints_omit_uniref30_when_active_vault_is_uniref30() 
         );
         let pross_orphan_msg = &diags_orphan
             .iter()
-            .find(|d| d.code == "PROSS_RESCUE_SKIPPED")
+            .find(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED")
             .expect("PROSS_RESCUE_SKIPPED orphan")
             .message;
         assert!(
@@ -151,14 +152,14 @@ fn wave3b_vault_aware_retry_hints_omit_uniref30_when_active_vault_is_uniref30() 
         assert!(
             diags
                 .iter()
-                .find(|d| d.code == "CLADE_CONSERVATION_SKIPPED")
+                .find(|d| d.code.as_str() == "CLADE_CONSERVATION_SKIPPED")
                 .is_some_and(|d| d.message.contains("uniref30_2601")),
             "vault={vault:?} must retain uniref30_2601 clade retry hint"
         );
         assert!(
             diags
                 .iter()
-                .find(|d| d.code == "PROSS_RESCUE_SKIPPED")
+                .find(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED")
                 .is_some_and(|d| d.message.contains("uniref30_2601")),
             "vault={vault:?} must retain uniref30_2601 PROSS retry hint"
         );
@@ -195,7 +196,7 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
     );
     let cap_diag = diags
         .iter()
-        .find(|d| d.code == "TERMINAL_BOUNDARY_CAP")
+        .find(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP")
         .expect("TERMINAL_BOUNDARY_CAP Warning must fire");
     assert_eq!(cap_diag.severity, ConstructDiagnosticSeverity::Warning);
     assert!(cap_diag.message.contains("β-strand"));
@@ -212,7 +213,9 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
         cap_diag.remediation
     );
     assert!(
-        !diags.iter().any(|d| d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
+        !diags
+            .iter()
+            .any(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP_PASS"),
         "severed fold must never emit TERMINAL_BOUNDARY_CAP_PASS"
     );
 
@@ -235,7 +238,7 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,
         pross_outcome: &pross_off,
@@ -243,14 +246,15 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
         surface_cys_eval: &surface_cys_eval,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         is_cropped_slice: true,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     assert!(
         !cropped_diags
             .iter()
-            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
+            .any(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP_PASS"),
         "CroppedCore with cuts_structured_element == true must never emit TERMINAL_BOUNDARY_CAP_PASS"
     );
 }

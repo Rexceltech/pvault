@@ -167,7 +167,7 @@ fn phase_a_disordered_homodimer_sibling_expansion_and_interface_sap_masking() {
         !mono_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "SURFACE_HYDROPHOBIC_PATCH_SAP")
+            .any(|d| d.code.as_str() == "SURFACE_HYDROPHOBIC_PATCH_SAP")
     );
 
     let dimer_fasta = format!(">H1\n{seq_full}\n>H2\n{seq_full}\n");
@@ -208,7 +208,7 @@ fn phase_a_disordered_homodimer_sibling_expansion_and_interface_sap_masking() {
         !dimer_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "SURFACE_HYDROPHOBIC_PATCH_SAP")
+            .any(|d| d.code.as_str() == "SURFACE_HYDROPHOBIC_PATCH_SAP")
     );
 }
 
@@ -333,7 +333,7 @@ fn phase_a_alpha2_beta2_bridged_tetramer_pairing_and_cleaved_polyprotein_separat
     let pair_diag = rep
         .diagnostics
         .iter()
-        .find(|d| d.code == "MULTIMER_SPECIES_PAIRING")
+        .find(|d| d.code.as_str() == "MULTIMER_SPECIES_PAIRING")
         .expect("MULTIMER_SPECIES_PAIRING");
     assert!(
         pair_diag
@@ -421,7 +421,7 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.code == "SURFACE_HYDROPHOBIC_PATCH_SAP")
+            .any(|d| d.code.as_str() == "SURFACE_HYDROPHOBIC_PATCH_SAP")
     );
 
     // Requirement 2: pure homomer skips pairing completely and emits HOMOMER_COEVOLUTION_SKIPPED
@@ -431,7 +431,7 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
     let skip_diag = rep
         .diagnostics
         .iter()
-        .find(|d| d.code == "HOMOMER_COEVOLUTION_SKIPPED")
+        .find(|d| d.code.as_str() == "HOMOMER_COEVOLUTION_SKIPPED")
         .expect("HOMOMER_COEVOLUTION_SKIPPED");
     assert_eq!(skip_diag.severity, ConstructDiagnosticSeverity::Skipped);
     assert_eq!(
@@ -460,7 +460,9 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
         let non_dup_diags: Vec<_> = rep
             .diagnostics
             .iter()
-            .filter(|d| d.chain_id == Some(ch.chain_id) && d.code != "DUPLICATE_CHAIN_SEQUENCE")
+            .filter(|d| {
+                d.chain_id == Some(ch.chain_id) && d.code.as_str() != "DUPLICATE_CHAIN_SEQUENCE"
+            })
             .collect();
         assert!(
             non_dup_diags.is_empty(),
@@ -471,7 +473,7 @@ fn phase_a_alpha6_homomer_partial_template_mask_propagation_coevolution_skip_and
     let dup_diags: Vec<_> = rep
         .diagnostics
         .iter()
-        .filter(|d| d.code == "DUPLICATE_CHAIN_SEQUENCE")
+        .filter(|d| d.code.as_str() == "DUPLICATE_CHAIN_SEQUENCE")
         .collect();
     assert_eq!(dup_diags.len(), 5);
     assert!(
@@ -521,7 +523,7 @@ fn phase_a_distinct_paralogs_same_cluster_remain_uncollapsed_and_emit_competitio
         !rep_pair
             .diagnostics
             .iter()
-            .any(|d| d.code == "HOMOMER_COEVOLUTION_SKIPPED")
+            .any(|d| d.code.as_str() == "HOMOMER_COEVOLUTION_SKIPPED")
     );
     assert_eq!(rep_pair.chains[0].identical_to_chain_id, None);
     assert_eq!(rep_pair.chains[1].identical_to_chain_id, None);
@@ -538,18 +540,29 @@ fn phase_a_distinct_paralogs_same_cluster_remain_uncollapsed_and_emit_competitio
         rep_tri
             .diagnostics
             .iter()
-            .any(|d| d.code == "PARALOGOUS_SUBUNIT_COMPETITION"),
+            .any(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION"),
         "Disordered same-entity copies must still trigger PARALOGOUS_SUBUNIT_COMPETITION for distinct paralogs"
     );
 }
 
-fn build_phase_a_asymmetric_test_report(
+fn build_phase_a_homomer_class_test_report(
     svc: &VaultService<LocalMmapStorage>,
     fasta: &str,
     parsed: TolerantParsedChains,
 ) -> ConstructAuditReportDto {
     let mut query = ConstructAuditQuery::new(fasta);
     query.intent = ConstructCompartmentIntent::Cytosolic;
+    let prepared: Vec<_> = parsed
+        .chains
+        .iter()
+        .cloned()
+        .map(|c| {
+            crate::chain_eval::frames::PreparedChain::from_raw(
+                c,
+                crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            )
+        })
+        .collect();
     let primary_clusters = crate::AuditSvc(svc)
         .search_audit_chain_clusters(
             &parsed.chains,
@@ -565,10 +578,7 @@ fn build_phase_a_asymmetric_test_report(
     let empty_hits = pvault_query::service::colabfold::ChainStructuralHitCsr::default();
     let mut spines = crate::AuditSvc(svc).precompute_chain_spines(
         &crate::chain_eval::AssemblyInterfaceMaskInput {
-            parsed_chains: &parsed.chains,
-            cargo_chains: &parsed.chains,
-            cargo_offsets_in_eval: &[],
-            cassette_strip_kinds: &[],
+            prepared: &prepared,
             shared_pdb_assemblies: &[],
             resolved_assembly_chains: &std::collections::BTreeMap::new(),
             partition: &partition,
@@ -578,21 +588,16 @@ fn build_phase_a_asymmetric_test_report(
         &primary_clusters.clusters,
         &primary_clusters.exact_member_anchors,
         None,
-        &[],
     );
-    spines[1].quaternary_interface_mask[14] = true;
-    spines[2].quaternary_interface_mask[14] = true;
+    // Simulate symmetric class-level mask unioning across all 3 identical copies (INV-SEAM-5).
+    for sp in &mut spines {
+        sp.quaternary_interface_mask.as_bool_mut_slice()[14] = true;
+    }
 
     let (mut chains, mut diagnostics, mut post_crop_diagnostics, mut primary_hoisted) =
         (Vec::new(), Vec::new(), Vec::new(), None);
-    let core_in = crate::AuditCoreInput {
-        parsed_chains: &parsed.chains,
-        eval_chains: &parsed.chains,
-        cargo_chains: &parsed.chains,
-        cargo_offsets_in_eval: &[],
-        cassette_strip_kinds: &[],
-        builtin_fusions: &[],
-        chain_modes: &[],
+    let core_in = crate::AuditCoreRequest {
+        prepared: &prepared,
         primary_clusters: &primary_clusters.clusters,
         exact_member_anchors: &primary_clusters.exact_member_anchors,
         primary_bundles: &[],
@@ -633,9 +638,9 @@ fn build_phase_a_asymmetric_test_report(
 #[test]
 fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isolation() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    // Exposed free Cys at pos 15 (1-based) on a clean helix; Chain #1 unmasked,
-    // Chain #2 and Chain #3 have Cys15 masked in asymmetric interface,
-    // AND Chain #1 has a dirty InputValidation character ('7') triggering NON_IUPAC_CHARACTERS_STRIPPED.
+    // Exposed free Cys at pos 15 (1-based) on a clean helix; under INV-SEAM-5 (P0-6), all 3
+    // identical copies share the unioned interface mask AND evaluate once per equivalence class,
+    // while Chain #1's dirty InputValidation character ('7') MUST NOT contaminate #2 or #3!
     let seq_clean = "MKTAYIAKQRQISFCKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
     let seq_dirty = "MKTAYIAKQRQISFCKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS7";
     let sto = format!("# STOCKHOLM 1.0\n#=GF ID AsymFam\nASYM1 {seq_clean}\n//\n");
@@ -651,10 +656,10 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
         parsed
             .diagnostics
             .iter()
-            .any(|d| d.chain_id == Some(1) && d.code == "NON_IUPAC_CHARACTERS_STRIPPED")
+            .any(|d| d.chain_id == Some(1) && d.code.as_str() == "NON_IUPAC_CHARACTERS_STRIPPED")
     );
 
-    let report = build_phase_a_asymmetric_test_report(&svc, &fasta, parsed);
+    let report = build_phase_a_homomer_class_test_report(&svc, &fasta, parsed);
 
     assert_eq!(report.chains[0].identical_to_chain_id, None);
     assert_eq!(report.chains[1].identical_to_chain_id, Some(1));
@@ -665,215 +670,41 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
     assert_eq!(report.chains[0].status, ConstructPreFlightStatus::Warning);
     assert_eq!(report.chains[1].status, ConstructPreFlightStatus::Pass);
     assert_eq!(report.chains[2].status, ConstructPreFlightStatus::Pass);
-    // Chain #2 and memoized Chain #3 emit ONLY SurfaceAndDisulfide (differing category), zero 1D/buffer/epistasis dupes!
+    // Identical class copies #2 and #3 receive identical surface_audit and emit zero duplicate non-input diagnostics.
+    assert_eq!(
+        report.chains[0].surface_audit,
+        report.chains[1].surface_audit
+    );
+    assert_eq!(
+        report.chains[0].surface_audit,
+        report.chains[2].surface_audit
+    );
     for cid in [2u32, 3u32] {
-        assert_asymmetric_surface_only(&report, cid);
-    }
-}
-
-fn assert_asymmetric_surface_only(report: &ConstructAuditReportDto, cid: u32) {
-    let non_input: Vec<_> = report
-        .diagnostics
-        .iter()
-        .filter(|d| {
-            d.chain_id == Some(cid) && d.category != ConstructDiagnosticCategory::InputValidation
-        })
-        .collect();
-    assert!(
-        !non_input.is_empty(),
-        "Asymmetric Chain #{cid} must emit SurfaceAndDisulfide"
-    );
-    assert!(
-        non_input
+        let non_input_count = report
+            .diagnostics
             .iter()
-            .all(|d| d.category == ConstructDiagnosticCategory::SurfaceAndDisulfide),
-        "Asymmetric Chain #{cid} must suppress invariant categories, got: {non_input:?}"
-    );
-}
-
-fn wave1c_homomer_test_chain(chain_id: u32, header: &str) -> ChainViabilityDto {
-    ChainViabilityDto {
-        chain_id,
-        identical_to_chain_id: None,
-        header: header.to_owned(),
-        seq_len: 120,
-        ..super::fixtures::make_minimal_chain_dto(&[Residue::A; 120])
-    }
-}
-
-fn wave1c_homomer_test_ctx() -> crate::ChainEquivContext {
-    crate::ChainEquivContext {
-        rep_idx: 0,
-        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        forced_cid: None,
-        seeded_sid: None,
-        exact_anchor: None,
-        top_cid: None,
+            .filter(|d| {
+                d.chain_id == Some(cid)
+                    && d.category != ConstructDiagnosticCategory::InputValidation
+            })
+            .count();
+        assert_eq!(
+            non_input_count, 0,
+            "Homomer duplicate Chain #{cid} must inherit representative class evaluation with 0 duplicate non-input diagnostics"
+        );
     }
 }
 
 #[test]
-fn wave1c_homomer_asymmetric_post_crop_pass_retained() {
-    use crate::diagnostics::ChainTwoSliceDiagnostics;
-    use crate::{ChainEvalLoopState, ReportDiagnosticOutputs};
-
-    let ch1 = wave1c_homomer_test_chain(1, "SUB_A");
-    let ch2 = wave1c_homomer_test_chain(2, "SUB_B");
-    let ctx = wave1c_homomer_test_ctx();
-    let mk_diag =
-        |ch: &ChainViabilityDto, sev: ConstructDiagnosticSeverity, code: &str, msg: &str| {
-            ConstructDiagnosticItemDto::for_chain(
-                ch,
-                sev,
-                ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                None,
-                code,
-                msg.to_owned(),
-            )
-        };
-
-    // Rep #1 raw Pass -> cropped Warning; Duplicate #2 (asymmetric 3D conformer) raw Pass -> cropped Pass.
-    // Pre-dedup asymmetric comparison must retain #2's post-crop Pass row.
-    let mut state = ChainEvalLoopState::with_capacity(2);
-    let mut chains = Vec::new();
-    let mut raw = Vec::new();
-    let mut post = Vec::new();
-    let mut out = ReportDiagnosticOutputs {
-        diagnostics: &mut raw,
-        post_crop_diagnostics: &mut post,
-    };
-    state.record_evaluated_chain(
-        0,
-        ctx,
-        ch1.clone(),
-        ChainTwoSliceDiagnostics {
-            raw: vec![mk_diag(
-                &ch1,
-                ConstructDiagnosticSeverity::Pass,
-                "SURFACE_3D_AND_CYS_PASS",
-                "Raw pass",
-            )],
-            full_post_crop: vec![mk_diag(
-                &ch1,
-                ConstructDiagnosticSeverity::Warning,
-                "EXPOSED_FREE_CYSTEINE_3D",
-                "Core Cys exposed on rep",
-            )],
-        },
-        &mut chains,
-        &mut out,
-    );
-    state.record_evaluated_chain(
-        1,
-        ctx,
-        ch2.clone(),
-        ChainTwoSliceDiagnostics {
-            raw: vec![mk_diag(
-                &ch2,
-                ConstructDiagnosticSeverity::Pass,
-                "SURFACE_3D_AND_CYS_PASS",
-                "Raw pass",
-            )],
-            full_post_crop: vec![mk_diag(
-                &ch2,
-                ConstructDiagnosticSeverity::Pass,
-                "SURFACE_3D_AND_CYS_PASS",
-                "Core Cys buried on conformer B",
-            )],
-        },
-        &mut chains,
-        &mut out,
-    );
-    assert!(
-        post.iter().any(|d| {
-            d.chain_id == Some(2)
-                && d.code == "SURFACE_3D_AND_CYS_PASS"
-                && d.severity == ConstructDiagnosticSeverity::Pass
-        }),
-        "Asymmetric Chain #2 cropped Pass must NOT be erased before homomer comparison: {post:?}"
-    );
-}
-
-#[test]
-fn wave1c_homomer_asymmetric_duplicate_emits_rep_resolution_anchor() {
-    use crate::diagnostics::ChainTwoSliceDiagnostics;
-    use crate::{ChainEvalLoopState, ReportDiagnosticOutputs};
-
-    let ch1 = wave1c_homomer_test_chain(1, "SUB_A");
-    let ch2 = wave1c_homomer_test_chain(2, "SUB_B");
-    let ctx = wave1c_homomer_test_ctx();
-    let mk_diag =
-        |ch: &ChainViabilityDto, sev: ConstructDiagnosticSeverity, code: &str, msg: &str| {
-            ConstructDiagnosticItemDto::for_chain(
-                ch,
-                sev,
-                ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                None,
-                code,
-                msg.to_owned(),
-            )
-        };
-
-    // Rep #1 is all-Pass in both raw and cropped (0 deduped post-crop rows);
-    // Duplicate #2 has an asymmetric raw Warning that resolves on crop to match Rep #1.
-    // Asymmetric duplicate resolution anchor must emit Rep #1's canonical Pass anchor.
-    let mut state = ChainEvalLoopState::with_capacity(2);
-    let mut chains = Vec::new();
-    let mut raw = Vec::new();
-    let mut post = Vec::new();
-    let mut out = ReportDiagnosticOutputs {
-        diagnostics: &mut raw,
-        post_crop_diagnostics: &mut post,
-    };
-    state.record_evaluated_chain(
-        0,
-        ctx,
-        ch1.clone(),
-        ChainTwoSliceDiagnostics {
-            raw: vec![mk_diag(
-                &ch1,
-                ConstructDiagnosticSeverity::Pass,
-                "SURFACE_3D_AND_CYS_PASS",
-                "Raw pass",
-            )],
-            full_post_crop: vec![mk_diag(
-                &ch1,
-                ConstructDiagnosticSeverity::Pass,
-                "SURFACE_3D_AND_CYS_PASS",
-                "Cropped pass",
-            )],
-        },
-        &mut chains,
-        &mut out,
-    );
-    assert!(
-        out.post_crop_diagnostics.is_empty(),
-        "All-Pass rep starts with 0 deduped post-crop rows"
-    );
-    state.record_evaluated_chain(
-        1,
-        ctx,
-        ch2.clone(),
-        ChainTwoSliceDiagnostics {
-            raw: vec![mk_diag(
-                &ch2,
-                ConstructDiagnosticSeverity::Warning,
-                "EXPOSED_FREE_CYSTEINE_3D",
-                "Asymmetric tail Cys exposed on conformer B",
-            )],
-            full_post_crop: vec![mk_diag(
-                &ch2,
-                ConstructDiagnosticSeverity::Pass,
-                "SURFACE_3D_AND_CYS_PASS",
-                "Cropped pass",
-            )],
-        },
-        &mut chains,
-        &mut out,
-    );
-    assert_eq!(post.len(), 1);
-    assert_eq!(post[0].chain_id, Some(1));
-    assert_eq!(post[0].code, "SURFACE_3D_AND_CYS_PASS");
+fn wave1c_homomer_class_mask_union_guarantees_symmetric_evaluation() {
+    use pvault_core::types::{Construct, FrameMask};
+    let mut rep_mask = FrameMask::<Construct>::falses(120);
+    let mut dup_mask = FrameMask::<Construct>::falses(120);
+    dup_mask.as_bool_mut_slice()[14] = true;
+    rep_mask.union_assign(dup_mask.as_ref());
+    dup_mask.union_assign(rep_mask.as_ref());
+    assert_eq!(rep_mask, dup_mask);
+    assert!(rep_mask.as_bool_slice()[14]);
 }
 
 #[test]
@@ -997,6 +828,17 @@ fn eval_test_spines(
     Vec<crate::chain_eval::PrecomputedChainSpine>,
 ) {
     let parsed = parse_audit_chains_tolerant(fasta);
+    let prepared: Vec<_> = parsed
+        .chains
+        .iter()
+        .cloned()
+        .map(|c| {
+            crate::chain_eval::frames::PreparedChain::from_raw(
+                c,
+                crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            )
+        })
+        .collect();
     let primary_clusters = crate::AuditSvc(svc)
         .search_audit_chain_clusters(
             &parsed.chains,
@@ -1012,10 +854,7 @@ fn eval_test_spines(
     let empty_hits = pvault_query::service::colabfold::ChainStructuralHitCsr::default();
     let spines = crate::AuditSvc(svc).precompute_chain_spines(
         &crate::chain_eval::AssemblyInterfaceMaskInput {
-            parsed_chains: &parsed.chains,
-            cargo_chains: &parsed.chains,
-            cargo_offsets_in_eval: &[],
-            cassette_strip_kinds: &[],
+            prepared: &prepared,
             shared_pdb_assemblies: &[],
             resolved_assembly_chains: &std::collections::BTreeMap::new(),
             partition: &partition,
@@ -1025,7 +864,6 @@ fn eval_test_spines(
         &primary_clusters.clusters,
         &primary_clusters.exact_member_anchors,
         None,
-        &[],
     );
     let accs = spines
         .iter()
@@ -1037,16 +875,15 @@ fn eval_test_spines(
         .collect();
     let masks = spines
         .iter()
-        .map(|sp| sp.quaternary_interface_mask.clone())
+        .map(|sp| sp.quaternary_interface_mask.as_bool_slice().to_vec())
         .collect();
     (accs, masks, spines)
 }
 
 #[test]
-fn phase_a_identical_mutated_chains_with_explicit_p3d_headers_resolve_distinct_chains() {
+fn phase_a_identical_mutated_chains_share_canonical_class_spine_while_monomer_retains_header_pin() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let wt_seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
-    // Point-mutated construct (`BySeqHash` misses `1ABC_A`/`1ABC_B`, forcing header-pinned resolution)
     let mut_seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRAGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
     let sto = format!("# STOCKHOLM 1.0\n#=GF ID HeaderPinFam\nH_PIN {wt_seq}\n//\n");
     let svc = build_vault_and_p3d_service(
@@ -1058,72 +895,49 @@ fn phase_a_identical_mutated_chains_with_explicit_p3d_headers_resolve_distinct_c
         ],
     );
 
-    // Case 1: both chains explicitly header-pinned to distinct chains
-    let (accs_ab, masks_ab, _) =
-        eval_test_spines(&svc, &format!(">1ABC_A\n{mut_seq}\n>1ABC_B\n{mut_seq}\n"));
+    // Case 1: Single-copy monomer retains explicit >1ABC_B header pin!
+    let (accs_mono, _, _) = eval_test_spines(&svc, &format!(">1ABC_B\n{mut_seq}\n"));
     assert_eq!(
-        accs_ab,
-        vec![Some("1ABC_A".to_string()), Some("1ABC_B".to_string())],
-        "Explicit >1ABC_A / >1ABC_B headers must resolve distinct templates"
-    );
-    assert!(
-        masks_ab[0].iter().any(|&b| b) && masks_ab[1].iter().any(|&b| b),
-        "Distinct resolved 1ABC_A and 1ABC_B spines must trigger pairwise inter-chain interface masking"
+        accs_mono,
+        vec![Some("1ABC_B".to_string())],
+        "Single-copy class must retain explicit >1ABC_B header pin"
     );
 
-    // Case 2 & 3: permutation invariance between [>H1, >1ABC_B] and [>1ABC_B, >H1]
+    // Case 2 & 3: Multi-copy homomers resolve header-agnostically per SubunitEquivalenceClass
+    // (INV-SEAM-5 / P0-6) and share the exact same Arc<PrecomputedCluster3d> & masks in both orders!
+    let (accs_ab, masks_ab, spines_ab) =
+        eval_test_spines(&svc, &format!(">1ABC_A\n{mut_seq}\n>1ABC_B\n{mut_seq}\n"));
     let (accs_hb, masks_hb, _) =
         eval_test_spines(&svc, &format!(">H1\n{mut_seq}\n>1ABC_B\n{mut_seq}\n"));
     let (accs_bh, masks_bh, _) =
         eval_test_spines(&svc, &format!(">1ABC_B\n{mut_seq}\n>H1\n{mut_seq}\n"));
-    assert_eq!(
-        accs_hb,
-        vec![Some("1ABC_A".to_string()), Some("1ABC_B".to_string())],
-        "[>H1, >1ABC_B]: H1 resolves cluster template 1ABC_A; 1ABC_B resolves header-pinned 1ABC_B"
-    );
-    assert_eq!(
-        accs_bh,
-        vec![Some("1ABC_B".to_string()), Some("1ABC_A".to_string())],
-        "[>1ABC_B, >H1]: H1 must NOT clone header-pinned 1ABC_B; it must resolve cluster template 1ABC_A"
-    );
-    assert!(
-        masks_hb[0].iter().any(|&b| b) && masks_hb[1].iter().any(|&b| b),
-        "[>H1, >1ABC_B] must mask pairwise inter-chain interface"
-    );
-    assert_eq!(
-        masks_bh[0], masks_hb[1],
-        "1ABC_B interface mask must be identical regardless of chain input order"
-    );
-    assert_eq!(
-        masks_bh[1], masks_hb[0],
-        "H1 interface mask must be identical regardless of chain input order"
-    );
+    assert_eq!(accs_ab[0], accs_ab[1]);
+    assert_eq!(accs_hb, accs_ab);
+    assert_eq!(accs_bh, accs_ab);
+    assert!(std::sync::Arc::ptr_eq(
+        spines_ab[0].pre_resolved_3d.as_ref().expect("rep 3D"),
+        spines_ab[1].pre_resolved_3d.as_ref().expect("dup 3D"),
+    ));
+    assert_eq!(masks_ab[0], masks_ab[1]);
+    assert_eq!(masks_hb, masks_bh);
 
-    // Case 4: [>1ABC_B, >H1, >H2] reuses unpinned H1 spine for H2 in O(1) without cloning 1ABC_B
+    // Case 4: [>1ABC_B, >H1, >H2] shares one Arc<PrecomputedCluster3d> across all 3 copies in O(1).
     let (accs_bhh, masks_bhh, spines_bhh) = eval_test_spines(
         &svc,
         &format!(">1ABC_B\n{mut_seq}\n>H1\n{mut_seq}\n>H2\n{mut_seq}\n"),
     );
-    assert_eq!(
-        accs_bhh,
-        vec![
-            Some("1ABC_B".to_string()),
-            Some("1ABC_A".to_string()),
-            Some("1ABC_A".to_string()),
-        ],
-        "[>1ABC_B, >H1, >H2] must resolve 1ABC_B for #1 and cluster template 1ABC_A for #2 and #3"
-    );
-    assert!(
-        std::sync::Arc::ptr_eq(
-            spines_bhh[1].pre_resolved_3d.as_ref().expect("H1 3D"),
-            spines_bhh[2].pre_resolved_3d.as_ref().expect("H2 3D"),
-        ),
-        "Subsequent unpinned sibling H2 must reuse H1's Arc<PrecomputedCluster3d> in O(1)"
-    );
-    assert_eq!(
-        masks_bhh[1], masks_bhh[2],
-        "Unpinned siblings H1 and H2 must receive identical interface masks against 1ABC_B"
-    );
+    assert_eq!(accs_bhh[0], accs_bhh[1]);
+    assert_eq!(accs_bhh[1], accs_bhh[2]);
+    assert!(std::sync::Arc::ptr_eq(
+        spines_bhh[0].pre_resolved_3d.as_ref().expect("0 3D"),
+        spines_bhh[1].pre_resolved_3d.as_ref().expect("1 3D"),
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        spines_bhh[1].pre_resolved_3d.as_ref().expect("1 3D"),
+        spines_bhh[2].pre_resolved_3d.as_ref().expect("2 3D"),
+    ));
+    assert_eq!(masks_bhh[0], masks_bhh[1]);
+    assert_eq!(masks_bhh[1], masks_bhh[2]);
 }
 
 fn build_vault_and_p3d_service_with_shared_entries(
@@ -1257,7 +1071,7 @@ fn p3d_v4_biomt_only_homodimer_resolves_already_solved_and_masks_interface() {
         report
             .diagnostics
             .iter()
-            .any(|d| d.code == "HOMOMER_COEVOLUTION_SKIPPED")
+            .any(|d| d.code.as_str() == "HOMOMER_COEVOLUTION_SKIPPED")
     );
 }
 
@@ -1458,7 +1272,7 @@ fn p3d_v4_monomer_audit_emits_pdb_native_homooligomer_info_without_masking_surfa
     let info_diag = rep_homo
         .diagnostics
         .iter()
-        .find(|d| d.code == "PDB_NATIVE_HOMOOLIGOMER_INFO")
+        .find(|d| d.code.as_str() == "PDB_NATIVE_HOMOOLIGOMER_INFO")
         .expect("monomer audit must emit PDB_NATIVE_HOMOOLIGOMER_INFO for native homodimer");
     assert_eq!(info_diag.severity, ConstructDiagnosticSeverity::Info);
     assert_eq!(info_diag.chain_id, Some(1));
@@ -1478,7 +1292,7 @@ fn p3d_v4_monomer_audit_emits_pdb_native_homooligomer_info_without_masking_surfa
     let het_diag = rep_het
         .diagnostics
         .iter()
-        .find(|d| d.code == "PDB_NATIVE_HOMOOLIGOMER_INFO")
+        .find(|d| d.code.as_str() == "PDB_NATIVE_HOMOOLIGOMER_INFO")
         .expect("hetero-oligomer with 2 copies should emit PDB_NATIVE_HOMOOLIGOMER_INFO");
     assert!(
         het_diag
@@ -1494,7 +1308,7 @@ fn p3d_v4_monomer_audit_emits_pdb_native_homooligomer_info_without_masking_surfa
         !rep_mono
             .diagnostics
             .iter()
-            .any(|d| d.code == "PDB_NATIVE_HOMOOLIGOMER_INFO"),
+            .any(|d| d.code.as_str() == "PDB_NATIVE_HOMOOLIGOMER_INFO"),
         "True biological monomer must not emit PDB_NATIVE_HOMOOLIGOMER_INFO"
     );
 }

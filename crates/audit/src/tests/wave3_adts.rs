@@ -102,7 +102,7 @@ fn wave3_audit_diagnostic_code_exhaustive_bijection_and_presence_only_pass() {
     // Unknown wire code in dedup_post_crop_against_raw must fail safe (deduped like normal Pass).
     let chain = make_minimal_chain_dto(&parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV"));
     let raw = vec![
-        ConstructDiagnosticItemDto::for_chain_code(
+        ConstructDiagnosticItemDto::for_chain(
             &chain,
             ConstructDiagnosticSeverity::Pass,
             ConstructDiagnosticCategory::CleavageAndTermini,
@@ -113,18 +113,15 @@ fn wave3_audit_diagnostic_code_exhaustive_bijection_and_presence_only_pass() {
         ConstructDiagnosticItemDto::for_chain(
             &chain,
             ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::TopologyAndIntent,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
             None,
-            "EXTERNAL_CUSTOM_PASS",
-            "custom".to_owned(),
+            AuditDiagnosticCode::BufferSolubilityPh74Pass,
+            "buffer pass".to_owned(),
         ),
     ];
     let deduped = dedup_post_crop_against_raw(&raw, raw.clone());
     assert_eq!(deduped.len(), 1);
-    assert_eq!(
-        deduped[0].code,
-        AuditDiagnosticCode::CleavableTagDetected.as_str()
-    );
+    assert_eq!(deduped[0].code, AuditDiagnosticCode::CleavableTagDetected);
 }
 
 #[test]
@@ -159,10 +156,7 @@ fn wave3_complex_buffer_outcome_codes_and_early_exit() {
         ComplexStoichiometryKind::Homomer,
     );
     assert_eq!(outcome_safe, ComplexBufferOutcome::AllSafeAtPh74);
-    assert_eq!(
-        diag_safe.code,
-        AuditDiagnosticCode::ComplexBufferPhPass.as_str()
-    );
+    assert_eq!(diag_safe.code, AuditDiagnosticCode::ComplexBufferPhPass);
 
     let hba = parse_res(
         "VLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR",
@@ -182,7 +176,7 @@ fn wave3_complex_buffer_outcome_codes_and_early_exit() {
     assert_eq!(outcome_hb, ComplexBufferOutcome::NarrowWindow);
     assert_eq!(
         diag_hb.code,
-        AuditDiagnosticCode::ComplexBufferPhNarrowWindow.as_str()
+        AuditDiagnosticCode::ComplexBufferPhNarrowWindow
     );
 
     let single_chain = [make_minimal_chain_dto(&acidic)];

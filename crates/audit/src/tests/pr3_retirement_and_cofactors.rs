@@ -152,7 +152,7 @@ fn pr3_caid2_kras_rigid_core_clears_while_afdb_disordered_tail_warns_and_1d_stay
     let idr_3d = rep_3d
         .diagnostics
         .iter()
-        .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("3D-confirmed LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_3d.severity, ConstructDiagnosticSeverity::Warning);
     assert!(
@@ -175,7 +175,7 @@ fn pr3_caid2_kras_rigid_core_clears_while_afdb_disordered_tail_warns_and_1d_stay
     let idr_1d = rep_1d
         .diagnostics
         .iter()
-        .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("1D fallback LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_1d.severity, ConstructDiagnosticSeverity::Info);
 }
@@ -243,7 +243,7 @@ fn pr3_caid2_experimental_pdb_proportional_gap_vs_engineered_insertion_and_trunc
     let idr_a = rep_a
         .diagnostics
         .iter()
-        .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("PDB gap LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_a.severity, ConstructDiagnosticSeverity::Warning);
 
@@ -269,7 +269,7 @@ fn pr3_caid2_experimental_pdb_proportional_gap_vs_engineered_insertion_and_trunc
     let idr_b = rep_b
         .diagnostics
         .iter()
-        .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("Engineered insertion LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_b.severity, ConstructDiagnosticSeverity::Info);
 
@@ -295,12 +295,12 @@ fn pr3_caid2_experimental_pdb_proportional_gap_vs_engineered_insertion_and_trunc
         rep_c
             .diagnostics
             .iter()
-            .any(|d| d.code == "SOLUBLE_CORE_CROP_SKIPPED")
+            .any(|d| d.code.as_str() == "SOLUBLE_CORE_CROP_SKIPPED")
     );
     let idr_c = rep_c
         .diagnostics
         .iter()
-        .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("Truncated overhang LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_c.severity, ConstructDiagnosticSeverity::Info);
 }
@@ -469,13 +469,13 @@ fn pr3_holo_pdb100_propagation_vs_pseudoenzyme_abstention_and_apo_skip() {
         rep_wt
             .diagnostics
             .iter()
-            .any(|d| d.code == "COFACTOR_BUFFER_STABILITY_HINT")
+            .any(|d| d.code.as_str() == "COFACTOR_BUFFER_STABILITY_HINT")
     );
     assert!(
         !rep_wt
             .diagnostics
             .iter()
-            .any(|d| d.code == "APO_NO_COFACTOR_PASS")
+            .any(|d| d.code.as_str() == "APO_NO_COFACTOR_PASS")
     );
     assert_eq!(
         rep_wt.chains[0]
@@ -500,14 +500,14 @@ fn pr3_holo_pdb100_propagation_vs_pseudoenzyme_abstention_and_apo_skip() {
         rep_pseudo
             .diagnostics
             .iter()
-            .any(|d| d.code == "COFACTOR_CHECK_SKIPPED"
+            .any(|d| d.code.as_str() == "COFACTOR_CHECK_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped)
     );
     assert!(
         !rep_pseudo
             .diagnostics
             .iter()
-            .any(|d| d.code == "APO_NO_COFACTOR_PASS")
+            .any(|d| d.code.as_str() == "APO_NO_COFACTOR_PASS")
     );
 }
 
@@ -535,7 +535,7 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
         resolved_3d: &p3d.resolved_3d,
         projection: None,
         quaternary_interface_mask: None,
-        cofactor_pocket_mask: Some(&pocket_mask),
+        cofactor_pocket_mask: Some(pvault_core::types::FrameMaskRef::new(&pocket_mask)),
         construct_topology_exclude_mask: None,
         atom_topology_exclude_mask: None,
         metal_coordinated_construct_positions: None,
@@ -563,7 +563,7 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
     let ep_skip = rep
         .diagnostics
         .iter()
-        .find(|d| d.code == "EPISTASIS_FITNESS_SKIPPED")
+        .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("Singleton clade must emit EPISTASIS_FITNESS_SKIPPED");
     assert_eq!(ep_skip.severity, ConstructDiagnosticSeverity::Skipped);
     assert!(ep_skip.message.contains("<= 1.5"));
@@ -576,12 +576,16 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
             cofactor_class: CofactorClass::ProstheticMetalOrRedox,
             provenance: crate::dto::CofactorProvenance::PdbHolo,
             verified_3d: true,
+
+            chain_ids: Vec::new(),
         },
         CofactorAnnotationDto {
             label: "UPG".to_owned(),
             cofactor_class: CofactorClass::ReversibleCatalyticSubstrate,
             provenance: crate::dto::CofactorProvenance::PdbHolo,
             verified_3d: true,
+
+            chain_ids: Vec::new(),
         },
     ];
     let mut out_diags = Vec::new();
@@ -592,12 +596,14 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
     assert!(
         out_diags
             .iter()
-            .any(|d| d.code == "FE_S_CLUSTER_O2_LABILE_WARN"
+            .any(|d| d.code.as_str() == "FE_S_CLUSTER_O2_LABILE_WARN"
                 && d.severity == ConstructDiagnosticSeverity::Warning)
     );
     assert!(
-        out_diags.iter().any(|d| d.code == "COFACTOR_SUBSTRATE_NOTE"
-            && d.severity == ConstructDiagnosticSeverity::Info)
+        out_diags
+            .iter()
+            .any(|d| d.code.as_str() == "COFACTOR_SUBSTRATE_NOTE"
+                && d.severity == ConstructDiagnosticSeverity::Info)
     );
 }
 
@@ -640,18 +646,27 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
             construct_rescue: None,
             clade_profile: Some(&clade),
             aligned_query_cols: Some(&aligned_cols),
-            quaternary_interface_mask: &[],
-            cofactor_pocket_mask: &pocket_mask,
+            quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+            cofactor_pocket_mask: pvault_core::types::FrameMaskRef::new(&pocket_mask),
             include_mutagenic_rescue: true,
             raw_non_titratable_cys_masked: 0,
             cropped_non_titratable_cys_masked: 0,
+
+            crop_decision: &crate::CropDecision::NotNeeded,
         },
     );
     let cys_var = panel
         .iter()
         .find(|v| v.variant_id == "cys_scrubbed")
         .expect("unprotected C12 must still produce cys_scrubbed");
-    assert_eq!(cys_var.mutations_applied, vec!["C12S".to_owned()]);
+    assert_eq!(
+        cys_var
+            .mutations_applied
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec!["C12S".to_owned()]
+    );
     assert_eq!(surf.protected_interface_residues_count, 0);
 
     // 2. Unemitted `< 20 aa` low-pLDDT run inside an overlapping `>= 50 aa` 1D fallback span
@@ -750,7 +765,7 @@ fn pr4_experimental_pdb_verified_terminal_seqres_overhang_promotes_to_confirmed_
         .diagnostics
         .iter()
         .filter(|d| {
-            d.code == "LONG_DISORDERED_SEGMENT"
+            d.code.as_str() == "LONG_DISORDERED_SEGMENT"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         })
         .collect();
@@ -791,7 +806,7 @@ fn pr4_experimental_pdb_verified_terminal_seqres_overhang_promotes_to_confirmed_
         .expect("truncated pdb audit");
     assert!(
         !rep_trunc.diagnostics.iter().any(|d| {
-            d.code == "LONG_DISORDERED_SEGMENT"
+            d.code.as_str() == "LONG_DISORDERED_SEGMENT"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Truncated PDB without terminal SEQRES evidence must keep IDR diagnostics at Info: {:?}",
@@ -904,7 +919,7 @@ fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consis
         rep_a
             .diagnostics
             .iter()
-            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
+            .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "Curated positive SP in cytosolic intent must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
     if ch_a.signal_peptide_cleavage_pos.is_some() {
@@ -946,7 +961,7 @@ fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consis
         !rep_b
             .diagnostics
             .iter()
-            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
+            .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
     );
 }
 
@@ -1049,13 +1064,13 @@ fn req1_mixed_union_ge50_with_lt50_confirmed_3d_emits_info_never_pass_or_warning
         );
         let idr = diags
             .iter()
-            .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+            .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
             .expect("must emit LONG_DISORDERED_SEGMENT Info");
         assert_eq!(idr.severity, ConstructDiagnosticSeverity::Info);
         assert!(
             !diags
                 .iter()
-                .any(|d| d.code == "GLOBULAR_ORDER_AND_HYDROPATHY_PASS"),
+                .any(|d| d.code.as_str() == "GLOBULAR_ORDER_AND_HYDROPATHY_PASS"),
             "must never fall through to PASS when longest_idr >= 50: {diags:?}"
         );
     }
@@ -1130,7 +1145,7 @@ fn req2_terminal_15aa_ssot_afdb_and_pdb_seqres_and_soluble_core_crop_available()
     );
     let avail = raw_diags
         .iter()
-        .find(|d| d.code == "SOLUBLE_CORE_CROP_AVAILABLE")
+        .find(|d| d.code.as_str() == "SOLUBLE_CORE_CROP_AVAILABLE")
         .expect("must emit SOLUBLE_CORE_CROP_AVAILABLE");
     assert_eq!(avail.severity, ConstructDiagnosticSeverity::Info);
     assert_eq!(avail.action_kind.as_deref(), Some("crop_core"));
@@ -1149,12 +1164,16 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
             cofactor_class: CofactorClass::ReversibleCatalyticSubstrate,
             provenance: CofactorProvenance::PdbHolo,
             verified_3d: true,
+
+            chain_ids: Vec::new(),
         },
         CofactorAnnotationDto {
             label: "VDO".to_owned(),
             cofactor_class: CofactorClass::SmallMoleculeLigandOrInhibitor,
             provenance: CofactorProvenance::PdbHolo,
             verified_3d: true,
+
+            chain_ids: Vec::new(),
         },
     ];
     let mut otsa_diags = Vec::new();
@@ -1166,7 +1185,7 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
     );
     let sub_note = otsa_diags
         .iter()
-        .find(|d| d.code == "COFACTOR_SUBSTRATE_NOTE")
+        .find(|d| d.code.as_str() == "COFACTOR_SUBSTRATE_NOTE")
         .expect("UDP must emit COFACTOR_SUBSTRATE_NOTE");
     assert!(sub_note.message.contains("UDP"));
     assert!(
@@ -1177,7 +1196,7 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
     assert!(
         !otsa_diags
             .iter()
-            .any(|d| d.code == "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE")
+            .any(|d| d.code.as_str() == "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE")
     );
 
     // Inhibitor-only emits neutral COFACTOR_SMALL_MOLECULE_LIGAND_NOTE
@@ -1187,6 +1206,8 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
         cofactor_class: CofactorClass::SmallMoleculeLigandOrInhibitor,
         provenance: CofactorProvenance::PdbHolo,
         verified_3d: true,
+
+        chain_ids: Vec::new(),
     }];
     let mut inh_diags = Vec::new();
     let _ =
@@ -1194,14 +1215,14 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
     assert!(
         inh_diags
             .iter()
-            .any(|d| d.code == "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE"
+            .any(|d| d.code.as_str() == "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE"
                 && d.severity == ConstructDiagnosticSeverity::Info)
     );
     assert!(
         !inh_diags
             .iter()
-            .any(|d| d.code == "COFACTOR_SUBSTRATE_NOTE"
-                || d.code == "COFACTOR_SUPPLEMENTATION_HINT")
+            .any(|d| d.code.as_str() == "COFACTOR_SUBSTRATE_NOTE"
+                || d.code.as_str() == "COFACTOR_SUPPLEMENTATION_HINT")
     );
 
     // Non-leaky wording: 1D prosthetic motif on Chain 1 + 3D holo substrate on Chain 2 MUST NOT call Chain 1 verified
@@ -1211,6 +1232,8 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
         cofactor_class: CofactorClass::ProstheticMetalOrRedox,
         provenance: CofactorProvenance::Motif1d,
         verified_3d: false,
+
+        chain_ids: Vec::new(),
     }];
     let mut ch_holo_sub = super::fixtures::make_minimal_chain_dto(&seq);
     ch_holo_sub.cofactors = vec![CofactorAnnotationDto {
@@ -1218,6 +1241,8 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
         cofactor_class: CofactorClass::ReversibleCatalyticSubstrate,
         provenance: CofactorProvenance::PdbHolo,
         verified_3d: true,
+
+        chain_ids: Vec::new(),
     }];
     let mut leak_diags = Vec::new();
     let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
@@ -1226,7 +1251,7 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
     );
     let hint = leak_diags
         .iter()
-        .find(|d| d.code == "COFACTOR_SUPPLEMENTATION_HINT")
+        .find(|d| d.code.as_str() == "COFACTOR_SUPPLEMENTATION_HINT")
         .expect("COFACTOR_SUPPLEMENTATION_HINT");
     assert!(
         hint.message.contains("candidate(s) detected"),
@@ -1246,12 +1271,14 @@ fn req3_small_molecule_motif1d_never_claims_3d_pocket_protection() {
         cofactor_class: CofactorClass::SmallMoleculeLigandOrInhibitor,
         provenance: CofactorProvenance::Motif1d,
         verified_3d: false,
+
+        chain_ids: Vec::new(),
     }];
     let mut ec_diags = Vec::new();
     let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_ec], &mut ec_diags);
     let ec_note = ec_diags
         .iter()
-        .find(|d| d.code == "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE")
+        .find(|d| d.code.as_str() == "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE")
         .expect("1D-only SmallMoleculeLigandOrInhibitor must emit neutral Info note");
     assert_eq!(ec_note.severity, ConstructDiagnosticSeverity::Info);
     assert!(
@@ -1335,6 +1362,12 @@ fn edge_case_4_trimmed_terminal_disulfide_masks_only_cropped_cys_in_wt_cropped_c
         "4 vs 6 masked Cys on 6-Cys core must produce distinct pI"
     );
 
+    let crop_decision = crate::crop_3d::resolve_intent_crop_decision(
+        &crop,
+        ConstructCompartmentIntent::Cytosolic,
+        None,
+        None,
+    );
     let panel = crate::variants::synthesize_variant_panel_with_context(
         &crate::variants::VariantSynthesisContext {
             header: "TRIM_SS_TEST",
@@ -1346,11 +1379,12 @@ fn edge_case_4_trimmed_terminal_disulfide_masks_only_cropped_cys_in_wt_cropped_c
             construct_rescue: None,
             clade_profile: None,
             aligned_query_cols: None,
-            quaternary_interface_mask: &[],
-            cofactor_pocket_mask: &[],
+            quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+            cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
             include_mutagenic_rescue: false,
             raw_non_titratable_cys_masked: 6,
             cropped_non_titratable_cys_masked: 4,
+            crop_decision: &crop_decision,
         },
     );
     let wt_crop = panel

@@ -18,7 +18,11 @@ fn test_cleavage_mature_profile_his_tev_and_pyroglutamate() {
     let seq = parse_seq("MHHHHHHSSGENLYFQQACDEFGHIKLMNPQRSTVWY");
     let prof =
         evaluate_cleavage_and_mature_profile(full(&seq), ConstructCompartmentIntent::Cytosolic);
-    assert!(prof.detected_tags.iter().any(|t| t.contains("His-tag")));
+    assert!(
+        prof.detected_tags
+            .iter()
+            .any(|t| t.kind == super::super::TerminalTagKind::HisTag)
+    );
     assert_eq!(prof.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert_eq!(prof.cleavage_pos.map(ConstructPos1::get), Some(16));
     assert_eq!(prof.mature_span.map(|s| s.start_1based()), Some(17));
@@ -30,9 +34,16 @@ fn test_cleavage_mature_profile_his_tev_and_pyroglutamate() {
     let seq_pro = parse_seq("MHHHHHHSSGENLYFQPACDEFGHIKLMNPQRSTVWY");
     let prof_pro =
         evaluate_cleavage_and_mature_profile(full(&seq_pro), ConstructCompartmentIntent::Cytosolic);
-    assert!(prof_pro.detected_tags.iter().any(|t| t.contains("His-tag")));
+    assert!(
+        prof_pro
+            .detected_tags
+            .iter()
+            .any(|t| t.kind == super::super::TerminalTagKind::HisTag)
+    );
     assert_eq!(prof_pro.protease_site, None);
     assert_eq!(prof_pro.cleavage_pos, None);
+    assert_eq!(prof_pro.blocked_protease_sites.len(), 1);
+    assert_eq!(prof_pro.blocked_protease_sites[0].p1_prime, Residue::P);
     assert_eq!(prof_pro.mature_span.map(|s| s.start_1based()), Some(1));
     assert!(!prof_pro.nt_pyroglutamate_risk);
 
@@ -588,7 +599,14 @@ fn test_step1_retained_tags_preserve_mature_mass_pi_and_a280_while_isolating_tar
     let strep_c = parse_seq(&format!("{domain}SAWSHPQFEK"));
     let prof_strep =
         evaluate_cleavage_and_mature_profile(full(&strep_c), ConstructCompartmentIntent::Cytosolic);
-    assert_eq!(prof_strep.detected_tags, vec!["C-term Strep-tag II"]);
+    assert_eq!(
+        prof_strep
+            .detected_tags
+            .iter()
+            .map(|t| t.display_string())
+            .collect::<Vec<_>>(),
+        vec!["C-term Strep-tag II"]
+    );
     assert_eq!(prof_strep.protease_site, None);
     assert_eq!(prof_strep.cleavage_pos, None);
     assert_eq!(prof_strep.c_cleavage_pos, None);
@@ -609,7 +627,14 @@ fn test_step1_retained_tags_preserve_mature_mass_pi_and_a280_while_isolating_tar
     let twin = parse_seq(&format!("MSAWSHPQFEKGGGSGGGSGGSAWSHPQFEKGGS{domain}"));
     let prof_twin =
         evaluate_cleavage_and_mature_profile(full(&twin), ConstructCompartmentIntent::Cytosolic);
-    assert_eq!(prof_twin.detected_tags, vec!["N-term Twin-Strep"]);
+    assert_eq!(
+        prof_twin
+            .detected_tags
+            .iter()
+            .map(|t| t.display_string())
+            .collect::<Vec<_>>(),
+        vec!["N-term Twin-Strep"]
+    );
     assert_eq!(prof_twin.protease_site, None);
     assert_eq!(
         prof_twin.target_core_span.map(|s| s.start_1based()),
@@ -619,7 +644,14 @@ fn test_step1_retained_tags_preserve_mature_mass_pi_and_a280_while_isolating_tar
     let flag3x = parse_seq(&format!("MDYKDHDGDYKDHDIDYKDDDDK{domain}"));
     let prof_f3 =
         evaluate_cleavage_and_mature_profile(full(&flag3x), ConstructCompartmentIntent::Cytosolic);
-    assert_eq!(prof_f3.detected_tags, vec!["N-term 3xFLAG"]);
+    assert_eq!(
+        prof_f3
+            .detected_tags
+            .iter()
+            .map(|t| t.display_string())
+            .collect::<Vec<_>>(),
+        vec!["N-term 3xFLAG"]
+    );
     assert_eq!(prof_f3.protease_site, None);
     assert_eq!(prof_f3.mature_span.map(|s| s.start_1based()), Some(1));
     assert_eq!(prof_f3.target_core_span.map(|s| s.start_1based()), Some(24));
@@ -632,7 +664,11 @@ fn test_step1_retained_tags_preserve_mature_mass_pi_and_a280_while_isolating_tar
         ConstructCompartmentIntent::Cytosolic,
     );
     assert_eq!(
-        prof_multi.detected_tags,
+        prof_multi
+            .detected_tags
+            .iter()
+            .map(|t| t.display_string())
+            .collect::<Vec<_>>(),
         vec!["N-term AviTag", "C-term SpyTag", "C-term C-tag"]
     );
 
@@ -651,7 +687,13 @@ fn test_step1_c_terminal_protease_and_sortase_scars_and_specificity_guards() {
     let c_tev = parse_seq(&format!("{domain}GGSENLYFQGHHHHHH"));
     let prof_ctev =
         evaluate_cleavage_and_mature_profile(full(&c_tev), ConstructCompartmentIntent::Cytosolic);
-    assert_eq!(prof_ctev.detected_tags, vec!["C-term His-tag"]);
+    let ctev_tag_labels: Vec<String> = prof_ctev
+        .detected_tags
+        .iter()
+        .copied()
+        .map(DetectedTerminalTagDto::display_string)
+        .collect();
+    assert_eq!(ctev_tag_labels, vec!["C-term His-tag"]);
     assert_eq!(
         prof_ctev.protease_site.as_deref(),
         Some("C-term TEV (ENLYFQ↓X)")
@@ -796,7 +838,11 @@ fn test_step1_cassette_crop_anchor_alignment_and_boundary_cap_invariance() {
         Some("HRV-3C (LEVLFQ↓GP)")
     );
     assert_eq!(
-        prof_sec.detected_tags,
+        prof_sec
+            .detected_tags
+            .iter()
+            .map(|t| t.display_string())
+            .collect::<Vec<_>>(),
         vec!["Signal peptide (1..16)", "N-term 3xFLAG"]
     );
 
@@ -1122,7 +1168,8 @@ fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard()
         prof_detect
             .detected_tags
             .iter()
-            .any(|t| t == "C-term C-tag"),
+            .any(|t| t.terminus == super::super::TagTerminus::CTerm
+                && t.kind == super::super::TerminalTagKind::CTag),
         "Default Detect policy must detect C-term C-tag on engineered EPEA construct: {:?}",
         prof_detect.detected_tags
     );
@@ -1135,7 +1182,11 @@ fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard()
         },
     );
     assert!(
-        !prof_wt.detected_tags.iter().any(|t| t == "C-term C-tag"),
+        !prof_wt
+            .detected_tags
+            .iter()
+            .any(|t| t.terminus == super::super::TagTerminus::CTerm
+                && t.kind == super::super::TerminalTagKind::CTag),
         "SuppressExactWildType must suppress native EPEA C-tag: {:?}",
         prof_wt.detected_tags
     );
@@ -1150,7 +1201,8 @@ fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard()
         non_titratable_cys_masked: 0,
         c_tag_policy: ExtremeCTagPolicy::SuppressExactWildType,
         large_n_fusion_tag: Some(LargeFusionTagHit {
-            tag_label: "N-term SUMO fusion",
+            kind: super::super::TerminalTagKind::Sumo,
+            tag_span: ConstructSpan1::from_raw_1based(1, 118).unwrap(),
             protease_label: "Ulp1/SENP1 (SUMO GG↓X)",
             scissile_cut: 118,
             motif_recognition_end: 118,
@@ -1166,7 +1218,8 @@ fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard()
         prof_sumo
             .detected_tags
             .iter()
-            .any(|t| t == "N-term SUMO fusion")
+            .any(|t| t.terminus == super::super::TagTerminus::NTerm
+                && t.kind == super::super::TerminalTagKind::Sumo)
     );
     assert_eq!(
         prof_sumo.protease_site.as_deref(),

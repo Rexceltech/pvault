@@ -187,27 +187,39 @@ fn wave1_dag1_human_diagnostics_and_cropped_variant() {
     );
     let tm_diag = diags
         .iter()
-        .find(|d| d.code == "TM_IN_CYTOSOLIC")
+        .find(|d| d.code.as_str() == "TM_IN_CYTOSOLIC")
         .expect("TM_IN_CYTOSOLIC present");
     assert_eq!(tm_diag.action_payload.as_deref(), Some("28:753"));
     assert!(
         diags
             .iter()
-            .any(|d| d.code == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE")
+            .any(|d| d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE")
     );
-    assert!(diags.iter().any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"));
-    assert!(diags.iter().any(|d| d.code == "LONG_DISORDERED_SEGMENT"));
     assert!(
         diags
             .iter()
-            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED")
+            .any(|d| d.code.as_str() == "DISULFIDE_IN_CYTOSOLIC")
     );
-    assert!(!diags.iter().any(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH"));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP_SKIPPED")
+    );
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.code.as_str() == "ISOELECTRIC_3D_SHIFT_CRASH")
+    );
     assert!(dag1_dto.buffer_audit.active_pi > 8.0);
     assert!(
         diags
             .iter()
-            .any(|d| d.code == "BUFFER_SOLUBILITY_PH74_PASS")
+            .any(|d| d.code.as_str() == "BUFFER_SOLUBILITY_PH74_PASS")
     );
 }
 
@@ -352,12 +364,12 @@ fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
     assert!(
         !diags
             .iter()
-            .any(|d| d.code == "CROP_DISRUPTS_OLIGOMER_INTERFACE"),
+            .any(|d| d.code.as_str() == "CROP_DISRUPTS_OLIGOMER_INTERFACE"),
         "Monomeric DAG1_HUMAN must never emit CROP_DISRUPTS_OLIGOMER_INTERFACE"
     );
     let cap_diag = diags
         .iter()
-        .find(|d| d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED")
+        .find(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP_SKIPPED")
         .expect(
             "TERMINAL_BOUNDARY_CAP_SKIPPED present when soluble_core_crop.crop_applied == true",
         );
@@ -369,18 +381,18 @@ fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
     );
     let tm_diag = diags
         .iter()
-        .find(|d| d.code == "TM_IN_CYTOSOLIC")
+        .find(|d| d.code.as_str() == "TM_IN_CYTOSOLIC")
         .expect("TM_IN_CYTOSOLIC present");
     assert_eq!(tm_diag.span, Some(cspan(754, 776)));
     assert_eq!(tm_diag.action_payload.as_deref(), Some("28:753"));
     let idr_diag = diags
         .iter()
-        .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("LONG_DISORDERED_SEGMENT present");
     assert_ne!(idr_diag.span, Some(cspan(28, 753)));
     let sp_diag = diags
         .iter()
-        .find(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
+        .find(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
         .expect("SIGNAL_PEPTIDE_IN_CYTOSOLIC present");
     assert_eq!(sp_diag.span, Some(cspan(1, 27)));
     assert!(
@@ -459,11 +471,13 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
         construct_rescue: None,
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned_cols),
-        quaternary_interface_mask: &[],
-        cofactor_pocket_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+
+        crop_decision: &crate::CropDecision::NotNeeded,
     });
     let cys_var = variants
         .iter()
@@ -543,7 +557,7 @@ fn wave2_oligomer_interface_wording_and_offending_span_cases() {
     );
     let olig_3d = diags_3d
         .iter()
-        .find(|d| d.code == "CROP_DISRUPTS_OLIGOMER_INTERFACE")
+        .find(|d| d.code.as_str() == "CROP_DISRUPTS_OLIGOMER_INTERFACE")
         .expect("real non-TM 3D contact in excised tail triggers warning");
     assert_eq!(olig_3d.span, Some(cspan(791, 795)));
     assert!(
@@ -578,7 +592,7 @@ fn wave2_oligomer_interface_wording_and_offending_span_cases() {
     );
     let olig_cc = diags_cc
         .iter()
-        .find(|d| d.code == "CROP_DISRUPTS_OLIGOMER_INTERFACE")
+        .find(|d| d.code.as_str() == "CROP_DISRUPTS_OLIGOMER_INTERFACE")
         .expect("excised GCN4 coiled coil triggers warning");
     assert!(olig_cc.message.contains("coiled-coil heptad core"));
     let sp = olig_cc.span.expect("offending span");
@@ -607,8 +621,8 @@ fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
         projection: surf_full.projection.as_ref(),
         quaternary_interface_mask: None,
         cofactor_pocket_mask: None,
-        construct_topology_exclude_mask: Some(&surf_full.construct_topo_mask),
-        atom_topology_exclude_mask: Some(&surf_full.atom_topo_mask),
+        construct_topology_exclude_mask: Some(surf_full.construct_topo_mask.as_ref()),
+        atom_topology_exclude_mask: Some(surf_full.atom_topo_mask.as_ref()),
         metal_coordinated_construct_positions: surf_full
             .surface_audit
             .as_ref()
@@ -676,8 +690,8 @@ fn wave2_partial_p3d_chain_local_span_cropped_construct_rescue_parity() {
         projection: surf_crop.projection.as_ref(),
         quaternary_interface_mask: None,
         cofactor_pocket_mask: None,
-        construct_topology_exclude_mask: Some(&surf_crop.construct_topo_mask),
-        atom_topology_exclude_mask: Some(&surf_crop.atom_topo_mask),
+        construct_topology_exclude_mask: Some(surf_crop.construct_topo_mask.as_ref()),
+        atom_topology_exclude_mask: Some(surf_crop.atom_topo_mask.as_ref()),
         metal_coordinated_construct_positions: surf_crop
             .surface_audit
             .as_ref()
@@ -770,8 +784,8 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
             projection: surf_cached.projection.as_ref(),
             quaternary_interface_mask: None,
             cofactor_pocket_mask: None,
-            construct_topology_exclude_mask: Some(&surf_cached.construct_topo_mask),
-            atom_topology_exclude_mask: Some(&surf_cached.atom_topo_mask),
+            construct_topology_exclude_mask: Some(surf_cached.construct_topo_mask.as_ref()),
+            atom_topology_exclude_mask: Some(surf_cached.atom_topo_mask.as_ref()),
             metal_coordinated_construct_positions: None,
             intent: ConstructCompartmentIntent::Cytosolic,
             fold_authority: None,
@@ -861,7 +875,11 @@ fn wave5_globular_tm_refutation_preserves_full_3d_surface() {
             &[],
         );
     assert!(
-        surf_ctx.construct_topo_mask.iter().all(|&b| !b),
+        surf_ctx
+            .construct_topo_mask
+            .as_bool_slice()
+            .iter()
+            .all(|&b| !b),
         "Refuted globular TM span must NOT half-mask 3D surface topology_exclude_mask"
     );
 }
@@ -981,7 +999,7 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
         assert!(
             !rep.diagnostics
                 .iter()
-                .any(|d| d.code == "LONG_DISORDERED_SEGMENT")
+                .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         );
         let cluster_eval =
             svc_rigid.evaluate_cluster_3d_surface_and_rescue(&Cluster3dConstructEvalRequest {
@@ -1029,7 +1047,7 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
         rep_dis
             .diagnostics
             .iter()
-            .any(|d| d.code == "LONG_DISORDERED_SEGMENT")
+            .any(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
     );
 }
 
@@ -1105,7 +1123,7 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
     assert_eq!(c0.soluble_core_crop.signal_peptide_cleavage_pos, None);
     assert!(
         !rep_dom0.diagnostics.iter().any(|d| {
-            d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"
+            d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"
                 || d.message.contains("uncleaved hydrophobic signal peptide")
         }),
         "DomainSlice centroid must not fire false N-terminal signal-peptide alerts: {:?}",
@@ -1334,7 +1352,7 @@ fn rca1a_raw_numeric_header_101_and_homology_guard() {
         assert!(
             !rep.diagnostics
                 .iter()
-                .any(|d| d.code == "SURFACE_3D_SKIPPED")
+                .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
         );
     }
 }
@@ -1372,11 +1390,15 @@ fn rca1a_surface_3d_coverage_floor_and_rescue_abstention() {
         &[],
         &[],
     );
-    assert!(low_cov_diags.iter().any(|d| d.code == "SURFACE_3D_SKIPPED"));
+    assert!(
+        low_cov_diags
+            .iter()
+            .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
+    );
     assert!(
         !low_cov_diags
             .iter()
-            .any(|d| d.code == "SURFACE_3D_AND_CYS_PASS")
+            .any(|d| d.code.as_str() == "SURFACE_3D_AND_CYS_PASS")
     );
     let low_cov_rescue = evaluate_standalone_3d_rescue_without_cluster(
         &dag1,
@@ -1415,18 +1437,18 @@ fn rca1a_surface_3d_coverage_floor_and_rescue_abstention() {
         rep_tiny
             .diagnostics
             .iter()
-            .any(|d| d.code == "SURFACE_3D_SKIPPED")
+            .any(|d| d.code.as_str() == "SURFACE_3D_SKIPPED")
     );
     assert!(
         !rep_tiny
             .diagnostics
             .iter()
-            .any(|d| d.code == "SURFACE_3D_AND_CYS_PASS")
+            .any(|d| d.code.as_str() == "SURFACE_3D_AND_CYS_PASS")
     );
     assert!(
         rep_tiny
             .diagnostics
             .iter()
-            .any(|d| d.code == "PROSS_RESCUE_SKIPPED")
+            .any(|d| d.code.as_str() == "PROSS_RESCUE_SKIPPED")
     );
 }

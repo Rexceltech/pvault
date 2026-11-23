@@ -432,7 +432,7 @@ fn wave2a_chimera_top32_saturation_pass2_discovers_domain_b_composite_3d_zn_and_
     assert_eq!(surf.projected_domains[1].template_accession, "2CAH_A");
     assert!(
         rep.diagnostics.iter().any(|d| {
-            d.code == "MULTIDOMAIN_COMPOSITE_3D_PROJECTION"
+            d.code.as_str() == "MULTIDOMAIN_COMPOSITE_3D_PROJECTION"
                 && d.severity == ConstructDiagnosticSeverity::Info
         }),
         "expected MULTIDOMAIN_COMPOSITE_3D_PROJECTION diagnostic: {:?}",
@@ -647,10 +647,10 @@ fn eval_composite_with_poisoned_spine(
         matched_motifs: Vec::new(),
         pre_resolved_3d: Some(Arc::clone(superseded_p3d)),
         core: PrecomputedChainSpineCore::empty_short_circuit(),
-        quaternary_interface_mask: vec![false; seq.len()],
-        interchain_3d_mask: Vec::new(),
-        interchain_disulfide_mask: vec![false; seq.len()],
-        cofactor_pocket_mask: poisoned_mask,
+        quaternary_interface_mask: pvault_core::types::FrameMask::falses(seq.len()),
+        interchain_3d_mask: pvault_core::types::FrameMask::falses(0),
+        interchain_disulfide_mask: pvault_core::types::FrameMask::falses(seq.len()),
+        cofactor_pocket_mask: pvault_core::types::FrameMask::from_vec(poisoned_mask),
         verified_3d_cofactors: vec![stu],
         has_shared_3d_co_complex: false,
     };
@@ -733,25 +733,25 @@ fn wave2a_composite_3d_domain_frame_dual_track_and_permutation_invariance() {
     assert_eq!(out_ab.verified_3d_cofactors, vec![fx.zn]);
     assert_eq!(out_ba.verified_3d_cofactors, vec![fx.zn]);
     assert!(
-        !out_ab.cofactor_pocket_mask[5]
-            && !out_ab.cofactor_pocket_mask[6]
-            && !out_ab.cofactor_pocket_mask[7]
+        !out_ab.cofactor_pocket_mask.as_bool_slice()[5]
+            && !out_ab.cofactor_pocket_mask.as_bool_slice()[6]
+            && !out_ab.cofactor_pocket_mask.as_bool_slice()[7]
     );
     assert!(
-        !out_ba.cofactor_pocket_mask[5]
-            && !out_ba.cofactor_pocket_mask[6]
-            && !out_ba.cofactor_pocket_mask[7]
+        !out_ba.cofactor_pocket_mask.as_bool_slice()[5]
+            && !out_ba.cofactor_pocket_mask.as_bool_slice()[6]
+            && !out_ba.cofactor_pocket_mask.as_bool_slice()[7]
     );
     assert!(
-        out_ab.cofactor_pocket_mask[30]
-            && out_ab.cofactor_pocket_mask[50]
-            && out_ab.cofactor_pocket_mask[70],
+        out_ab.cofactor_pocket_mask.as_bool_slice()[30]
+            && out_ab.cofactor_pocket_mask.as_bool_slice()[50]
+            && out_ab.cofactor_pocket_mask.as_bool_slice()[70],
         "A-linker-B ZN pocket must map to DomainA 30/50/70"
     );
     assert!(
-        out_ba.cofactor_pocket_mask[135 + 30]
-            && out_ba.cofactor_pocket_mask[135 + 50]
-            && out_ba.cofactor_pocket_mask[135 + 70],
+        out_ba.cofactor_pocket_mask.as_bool_slice()[135 + 30]
+            && out_ba.cofactor_pocket_mask.as_bool_slice()[135 + 50]
+            && out_ba.cofactor_pocket_mask.as_bool_slice()[135 + 70],
         "B-linker-A ZN pocket must shift exactly by +135 to 165/185/205"
     );
 

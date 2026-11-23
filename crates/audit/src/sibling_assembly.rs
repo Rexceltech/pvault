@@ -90,11 +90,28 @@ const MAX_SIBLING_DP_LEN: usize = 2048;
 /// Maximum candidate chains per matched entity loaded for State-0 physical connectivity checks (`INV-2`).
 const MAX_ENTITY_CONTACT_CHAINS: usize = 16;
 
-/// Exact-sequence equivalence partition across submitted query chains (`INV-4`, `INV-5`).
+/// One exact-sequence equivalence class inside a [`SubunitEquivalencePartition`] (`INV-SEAM-5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubunitEquivalenceClass {
+    pub(crate) class_idx: usize,
+    pub(crate) rep_idx: usize,
+    pub(crate) member_indices: Vec<usize>,
+}
+
+impl SubunitEquivalenceClass {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_multi_copy(&self) -> bool {
+        self.member_indices.len() >= 2
+    }
+}
+
+/// Exact-sequence equivalence partition across submitted query chains (`INV-4`, `INV-5`, `INV-SEAM-5`).
 #[derive(Clone, Debug)]
 pub(crate) struct SubunitEquivalencePartition {
     pub(crate) unique_rep_indices: Vec<usize>,
     pub(crate) chain_to_rep_idx: Vec<usize>,
+    pub(crate) classes: Vec<SubunitEquivalenceClass>,
     pub(crate) total_chains: usize,
 }
 
@@ -103,22 +120,38 @@ impl SubunitEquivalencePartition {
     pub(crate) fn from_parsed_chains(chains: &[ParsedFastaChain]) -> Self {
         let mut unique_rep_indices: Vec<usize> = Vec::with_capacity(chains.len());
         let mut chain_to_rep_idx = vec![0usize; chains.len()];
+        let mut classes: Vec<SubunitEquivalenceClass> = Vec::with_capacity(chains.len());
         for (idx, chain) in chains.iter().enumerate() {
-            if let Some(&rep_idx) = unique_rep_indices
+            if let Some((class_idx, &rep_idx)) = unique_rep_indices
                 .iter()
-                .find(|&&r| chains[r].residues == chain.residues)
+                .enumerate()
+                .find(|&(_, &r)| chains[r].residues == chain.residues)
             {
                 chain_to_rep_idx[idx] = rep_idx;
+                classes[class_idx].member_indices.push(idx);
             } else {
+                let class_idx = classes.len();
                 unique_rep_indices.push(idx);
                 chain_to_rep_idx[idx] = idx;
+                classes.push(SubunitEquivalenceClass {
+                    class_idx,
+                    rep_idx: idx,
+                    member_indices: vec![idx],
+                });
             }
         }
         Self {
             unique_rep_indices,
             chain_to_rep_idx,
+            classes,
             total_chains: chains.len(),
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn classes(&self) -> &[SubunitEquivalenceClass] {
+        &self.classes
     }
 
     #[inline]

@@ -72,12 +72,14 @@ pub(crate) fn format_offending_chain_ids(raw_ids: &[u32]) -> String {
     out
 }
 
-fn format_crashed_subunit_ids(crashed_ph74_chains: &[usize]) -> String {
-    let ids: Vec<u32> = crashed_ph74_chains
+fn collect_crashed_subunit_ids(crashed_ph74_chains: &[usize]) -> Vec<u32> {
+    let mut ids: Vec<u32> = crashed_ph74_chains
         .iter()
-        .filter_map(|&id| u32::try_from(id).ok())
+        .filter_map(|&id| u32::try_from(id).ok().filter(|&v| v > 0))
         .collect();
-    format_offending_chain_ids(&ids)
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 fn build_no_joint_safe_window_diagnostic(
@@ -87,7 +89,8 @@ fn build_no_joint_safe_window_diagnostic(
     crashed_ph74_chains: &[usize],
     min_crashed_subunits: usize,
 ) -> (ComplexBufferOutcome, ConstructDiagnosticItemDto) {
-    let crashed_ids = format_crashed_subunit_ids(crashed_ph74_chains);
+    let crashed_ids_u32 = collect_crashed_subunit_ids(crashed_ph74_chains);
+    let crashed_ids = format_offending_chain_ids(&crashed_ids_u32);
     if min_crashed_subunits == 0
         && let Some(narrow) = evaluate_complex_narrow_colysis_ph_window(subunits)
     {
@@ -97,7 +100,7 @@ fn build_no_joint_safe_window_diagnostic(
         } else {
             format!(" ({crashed_ids})")
         };
-        let diag = ConstructDiagnosticItemDto::for_complex_code(
+        let diag = ConstructDiagnosticItemDto::for_complex(
             ConstructDiagnosticSeverity::Info,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
             outcome.code(),
@@ -111,6 +114,7 @@ fn build_no_joint_safe_window_diagnostic(
                 narrow.min_abs_charge,
             ),
         )
+        .with_chain_ids(crashed_ids_u32)
         .with_remediation(format!(
             "Co-lyse and purify complex at pH {:.2} using {} (narrow safe window pH {:.2}..{:.2}; maintain tight ±0.10 pH control) with >= 150-300 mM NaCl.",
             narrow.optimal_ph, narrow.recommended_buffer, narrow.ph_min, narrow.ph_max,
@@ -141,12 +145,13 @@ fn build_no_joint_safe_window_diagnostic(
                 .to_owned(),
         ),
     };
-    let diag = ConstructDiagnosticItemDto::for_complex_code(
+    let diag = ConstructDiagnosticItemDto::for_complex(
         ConstructDiagnosticSeverity::Warning,
         ConstructDiagnosticCategory::BufferAndIsoelectric,
         outcome.code(),
         message,
     )
+    .with_chain_ids(crashed_ids_u32)
     .with_remediation(remediation);
     (outcome, diag)
 }
@@ -162,7 +167,7 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
     match evaluate_complex_colysis_ph_window(subunits) {
         ComplexPhWindowEvaluation::AllSafeAtPh74 => {
             let outcome = ComplexBufferOutcome::AllSafeAtPh74;
-            let diag = ConstructDiagnosticItemDto::for_complex_code(
+            let diag = ConstructDiagnosticItemDto::for_complex(
                 ConstructDiagnosticSeverity::Pass,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
                 outcome.code(),
@@ -182,13 +187,14 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
             crashed_ph74_chains,
         } => {
             let outcome = ComplexBufferOutcome::JointSafeWindow;
-            let crashed_ids = format_crashed_subunit_ids(&crashed_ph74_chains);
+            let crashed_ids_u32 = collect_crashed_subunit_ids(&crashed_ph74_chains);
+            let crashed_ids = format_offending_chain_ids(&crashed_ids_u32);
             let id_clause = if crashed_ids.is_empty() {
                 String::new()
             } else {
                 format!(" ({crashed_ids})")
             };
-            let diag = ConstructDiagnosticItemDto::for_complex_code(
+            let diag = ConstructDiagnosticItemDto::for_complex(
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
                 outcome.code(),
@@ -197,6 +203,7 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
                     crashed_ph74_chains.len(),
                 ),
             )
+            .with_chain_ids(crashed_ids_u32)
             .with_remediation(format!(
                 "Co-lyse and purify complex at pH {optimal_ph:.2} using {recommended_buffer} (safe window pH {ph_min:.2}..{ph_max:.2}) with >= 150-300 mM NaCl."
             ));

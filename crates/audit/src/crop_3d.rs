@@ -624,21 +624,10 @@ impl<'a> DisorderTemplateTrack<'a> {
 
     #[inline]
     fn is_construct_pos_modeled(self, q_idx: usize) -> bool {
-        self.disorder_proj
-            .construct_to_atom
-            .get(q_idx)
-            .copied()
-            .flatten()
-            .is_some()
-            || self.primary_for_reconcile.is_some_and(|primary| {
-                primary
-                    .proj
-                    .construct_to_atom
-                    .get(q_idx)
-                    .copied()
-                    .flatten()
-                    .is_some()
-            })
+        self.disorder_proj.construct_to_atom_usize(q_idx).is_some()
+            || self
+                .primary_for_reconcile
+                .is_some_and(|primary| primary.proj.construct_to_atom_usize(q_idx).is_some())
     }
 }
 
@@ -818,7 +807,7 @@ fn prepare_3d_refutation_and_confirmed_mask(
         track,
         &disorder_ctx,
         &input.spine.core.anchors,
-        Some(&input.spine.interchain_3d_mask),
+        Some(input.spine.interchain_3d_mask.as_bool_slice()),
     );
     if is_3d_structured.iter().any(|&b| b)
         && crop
@@ -834,7 +823,7 @@ fn prepare_3d_refutation_and_confirmed_mask(
         track,
         disorder_ctx: &disorder_ctx,
         corroborated_3d_anchors: &input.spine.core.anchors,
-        interchain_3d_mask: Some(&input.spine.interchain_3d_mask),
+        interchain_3d_mask: Some(input.spine.interchain_3d_mask.as_bool_slice()),
         is_3d_structured: &is_3d_structured,
     });
     Prepared3dCropMasks {
@@ -895,10 +884,7 @@ pub(crate) fn is_multipass_residual_fragment_soluble_core(
             .filter(|&q0| {
                 track
                     .disorder_proj
-                    .construct_to_atom
-                    .get(q0)
-                    .copied()
-                    .flatten()
+                    .construct_to_atom_usize(q0)
                     .is_some_and(|a_idx| a_idx < track.disorder_p3d.atoms0.len())
             })
             .count();
@@ -1065,10 +1051,7 @@ pub(super) fn resolve_folded_3d_intracellular_core_span(
     }
     let mapped_annotated = (intra_s0..seq_len)
         .filter(|&q0| {
-            proj.construct_to_atom
-                .get(q0)
-                .copied()
-                .flatten()
+            proj.construct_to_atom_usize(q0)
                 .is_some_and(|a_idx| a_idx < p3d_ctx.atoms0.len())
         })
         .count();
@@ -1302,7 +1285,8 @@ fn build_4layer_anchor_masks(
     let atoms0 = &p3d_ctx.atoms0;
     let quality = p3d_ctx.quality_track();
 
-    let mut folded_3d_bool = vec![false; seq_len];
+    let mut folded_3d_bool =
+        pvault_core::types::FrameMask::<pvault_core::types::Construct>::falses(seq_len);
     if disorder_ctx.fold_authority == GlobularFoldAuthority::GlobularCompact {
         mark_globular_structured_atom_runs(
             atoms0.len(),
@@ -1312,8 +1296,14 @@ fn build_4layer_anchor_masks(
             &mut folded_3d_bool,
         );
     }
-    proj.project_atom_mask_to_construct(&disorder_ctx.lr_atom_mask, &mut folded_3d_bool);
-    for (dst, &is_folded) in layer_bits.iter_mut().zip(folded_3d_bool.iter()) {
+    proj.project_atom_mask_to_construct(
+        pvault_core::types::FrameMaskRef::new(&disorder_ctx.lr_atom_mask),
+        &mut folded_3d_bool,
+    );
+    for (dst, &is_folded) in layer_bits
+        .iter_mut()
+        .zip(folded_3d_bool.as_bool_slice().iter())
+    {
         if is_folded {
             *dst |= ANCHOR_FOLDED_3D;
         }
@@ -1553,7 +1543,7 @@ fn mark_globular_structured_atom_runs(
     quality: PerResidue3dQuality<'_>,
     exp_z: Option<&[f32]>,
     proj: &AtomConstructProjection,
-    is_anchored: &mut [bool],
+    is_anchored: &mut pvault_core::types::FrameMask<pvault_core::types::Construct>,
 ) {
     let mut atom_runs = vec![false; atoms_len];
     let mut run_start = 0usize;
@@ -1571,7 +1561,10 @@ fn mark_globular_structured_atom_runs(
         }
         run_start = run_end;
     }
-    proj.project_atom_mask_to_construct(&atom_runs, is_anchored);
+    proj.project_atom_mask_to_construct(
+        pvault_core::types::FrameMaskRef::new(&atom_runs),
+        is_anchored,
+    );
 }
 
 fn mark_cofactor_topology_and_interface_anchors(
@@ -1591,7 +1584,7 @@ fn mark_cofactor_topology_and_interface_anchors(
     }
     for &raw_atom_pos in &p3d_ctx.resolved_3d.cofactor_contact_positions {
         let a_idx = usize::from(raw_atom_pos);
-        if let Some(Some(q_idx)) = proj.atom_to_construct.get(a_idx) {
+        if let Some(q_idx) = proj.atom_to_construct_usize(a_idx) {
             let lo = q_idx.saturating_sub(2);
             let hi = (q_idx + 3).min(seq_len);
             for slot in &mut layer_bits[lo..hi] {
@@ -1599,7 +1592,13 @@ fn mark_cofactor_topology_and_interface_anchors(
             }
         }
     }
-    for (q_idx, &in_pocket) in input.spine.cofactor_pocket_mask.iter().enumerate() {
+    for (q_idx, &in_pocket) in input
+        .spine
+        .cofactor_pocket_mask
+        .as_bool_slice()
+        .iter()
+        .enumerate()
+    {
         if in_pocket && q_idx < seq_len {
             let lo = q_idx.saturating_sub(2);
             let hi = (q_idx + 3).min(seq_len);
@@ -1625,7 +1624,13 @@ fn mark_cofactor_topology_and_interface_anchors(
             }
         }
     }
-    for (q_idx, &in_iface) in input.spine.quaternary_interface_mask.iter().enumerate() {
+    for (q_idx, &in_iface) in input
+        .spine
+        .quaternary_interface_mask
+        .as_bool_slice()
+        .iter()
+        .enumerate()
+    {
         if !in_iface || q_idx >= seq_len {
             continue;
         }
@@ -1735,9 +1740,9 @@ fn is_overhang_predominantly_mobile(
     let mut modeled = 0usize;
     let mut mobile = 0usize;
     for q in s0..e0 {
-        if let Some(Some(a)) = proj.construct_to_atom.get(q) {
+        if let Some(a) = proj.construct_to_atom_usize(q) {
             modeled += 1;
-            if quality.is_mobile_or_disordered_at(exp_z, *a) {
+            if quality.is_mobile_or_disordered_at(exp_z, a) {
                 mobile += 1;
             }
         }
@@ -1987,12 +1992,13 @@ fn build_3d_structured_mask_with_ctx(
     corroborated_3d_anchors: &[ProtectedCoreAnchor],
     interchain_3d_mask: Option<&[bool]>,
 ) -> Vec<bool> {
-    let mut is_3d_structured = vec![false; seq_len];
+    let mut is_3d_structured_mask =
+        pvault_core::types::FrameMask::<pvault_core::types::Construct>::falses(seq_len);
     let p3d_ctx = track.disorder_p3d;
     let proj = track.disorder_proj;
     let atoms0 = &p3d_ctx.atoms0;
     if seq_len == 0 || atoms0.is_empty() {
-        return is_3d_structured;
+        return is_3d_structured_mask.into_vec();
     }
     let quality = p3d_ctx.quality_track();
 
@@ -2004,11 +2010,15 @@ fn build_3d_structured_mask_with_ctx(
             quality,
             disorder_ctx.exp_z.as_deref(),
             proj,
-            &mut is_3d_structured,
+            &mut is_3d_structured_mask,
         );
     }
 
-    proj.project_atom_mask_to_construct(&disorder_ctx.lr_atom_mask, &mut is_3d_structured);
+    proj.project_atom_mask_to_construct(
+        pvault_core::types::FrameMaskRef::new(&disorder_ctx.lr_atom_mask),
+        &mut is_3d_structured_mask,
+    );
+    let mut is_3d_structured = is_3d_structured_mask.into_vec();
 
     for anchor in corroborated_3d_anchors {
         let s0 = usize::from(anchor.core_start_pos().saturating_sub(1)).min(seq_len);
@@ -2022,7 +2032,7 @@ fn build_3d_structured_mask_with_ctx(
     let (cof_p3d, cof_proj) = track.cofactor_source();
     for &raw_atom_pos in &cof_p3d.resolved_3d.cofactor_contact_positions {
         let a_idx = usize::from(raw_atom_pos);
-        if let Some(Some(q_idx)) = cof_proj.atom_to_construct.get(a_idx) {
+        if let Some(q_idx) = cof_proj.atom_to_construct_usize(a_idx) {
             let lo = q_idx.saturating_sub(2);
             let hi = (q_idx + 3).min(seq_len);
             for (k, slot) in is_3d_structured.iter_mut().enumerate().take(hi).skip(lo) {
@@ -2156,7 +2166,7 @@ fn build_3d_disorder_anchor_exclude_mask(
     }
     for &raw_atom_pos in &p3d_ctx.resolved_3d.cofactor_contact_positions {
         let a_idx = usize::from(raw_atom_pos);
-        if let Some(Some(q_idx)) = proj.atom_to_construct.get(a_idx) {
+        if let Some(q_idx) = proj.atom_to_construct_usize(a_idx) {
             let lo = q_idx.saturating_sub(2);
             let hi = (q_idx + 3).min(seq_len);
             if hi > lo {
@@ -2190,12 +2200,12 @@ fn mark_experimental_pdb_verified_gap_runs(
     }
     let mut q = 0usize;
     while q < seq_len {
-        if proj.construct_to_atom.get(q).copied().flatten().is_some() {
+        if proj.construct_to_atom_usize(q).is_some() {
             q += 1;
             continue;
         }
         let q_start = q;
-        while q < seq_len && proj.construct_to_atom.get(q).copied().flatten().is_none() {
+        while q < seq_len && proj.construct_to_atom_usize(q).is_none() {
             q += 1;
         }
         let q_end = q;
@@ -2205,8 +2215,8 @@ fn mark_experimental_pdb_verified_gap_runs(
             continue;
         }
         let (Some(a_left), Some(a_right)) = (
-            proj.construct_to_atom[q_start - 1],
-            proj.construct_to_atom[q_end],
+            proj.construct_to_atom_usize(q_start - 1),
+            proj.construct_to_atom_usize(q_end),
         ) else {
             continue;
         };
@@ -2260,7 +2270,7 @@ fn mark_experimental_pdb_verified_terminal_seqres_overhangs(
             .iter()
             .take(seq_len)
             .position(Option::is_some)
-        && proj.construct_to_atom[q_first] == Some(0)
+        && proj.construct_to_atom_usize(q_first) == Some(0)
     {
         let verified_n = q_first.min(seqres_n_lead);
         if verified_n >= min_term {
@@ -2278,7 +2288,7 @@ fn mark_experimental_pdb_verified_terminal_seqres_overhangs(
             .iter()
             .take(seq_len)
             .rposition(Option::is_some)
-        && proj.construct_to_atom[q_last] == Some(atoms_len - 1)
+        && proj.construct_to_atom_usize(q_last) == Some(atoms_len - 1)
     {
         let rem_c = seq_len.saturating_sub(q_last + 1);
         let verified_c = rem_c.min(seqres_c_tail);
@@ -2376,7 +2386,8 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
                 if excluded[q_idx] {
                     continue;
                 }
-                if let Some(a_idx) = *opt_a
+                if let Some(a0) = *opt_a
+                    && let a_idx = a0.as_usize()
                     && plddts.get(a_idx).is_some_and(|&p| p < 50)
                     && !lr_atom_mask.get(a_idx).copied().unwrap_or(false)
                 {
@@ -2390,7 +2401,8 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
                 if excluded[q_idx] {
                     continue;
                 }
-                if let Some(a_idx) = *opt_a
+                if let Some(a0) = *opt_a
+                    && let a_idx = a0.as_usize()
                     && !lr_atom_mask.get(a_idx).copied().unwrap_or(false)
                     && exp_z.get(a_idx).is_some_and(|&z| z > 3.5)
                     && half_bs
@@ -2428,8 +2440,8 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
                 if excluded[q_idx] || is_3d_structured[q_idx] {
                     continue;
                 }
-                if let Some(a_idx) = *opt_a
-                    && !lr_atom_mask.get(a_idx).copied().unwrap_or(false)
+                if let Some(a0) = *opt_a
+                    && !lr_atom_mask.get(a0.as_usize()).copied().unwrap_or(false)
                 {
                     confirmed_mask[q_idx] = true;
                 }

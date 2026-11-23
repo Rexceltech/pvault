@@ -9,7 +9,8 @@ pub(crate) mod complex_buffer;
 mod one_d_and_topology;
 mod surface_and_evolution;
 
-pub(crate) use codes::AuditDiagnosticCode;
+pub use codes::AuditDiagnosticCode;
+pub(crate) use one_d_and_topology::resolve_active_idr_window;
 pub(crate) use surface_and_evolution::OrthologComplexContext;
 pub(super) use surface_and_evolution::{
     append_novelty_diagnostics, collapse_uniform_opt_out_skipped_diagnostics,
@@ -17,23 +18,24 @@ pub(super) use surface_and_evolution::{
 
 use super::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
-    DomainCompleteness, LinkerEvalOutcome, RescueTrackOutcome, StructuredLiabilityMotif,
-    SurfaceCysEval,
+    CropDecision, DomainCompleteness, LinkerEvalOutcome, RescueTrackOutcome,
+    StructuredLiabilityMotif, SurfaceCysEval,
 };
 use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
 use super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
+use super::terminal_arch::TerminalArchitecture;
 use complex_buffer::ComplexBufferOutcome;
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
     append_chain_disorder_and_gravy_diagnostics, append_chain_linker_diagnostics,
     append_chain_nterm_and_cap_diagnostics, append_chain_selenocysteine_diagnostic,
-    append_chain_signal_and_tm_diagnostics, resolve_active_idr_window,
+    append_chain_signal_and_tm_diagnostics,
 };
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     MembraneNTermTopology,
 };
-use pvault_core::types::{ConstructPos1, ConstructSpan1};
+use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1, FrameMaskRef};
 use surface_and_evolution::{
     EvolutionaryDiagnosticsCtx, append_chain_evolutionary_diagnostics,
     append_chain_surface_and_cys_diagnostics,
@@ -71,7 +73,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) nglyc_spans: &'a [ConstructSpan1],
     pub(super) selenocysteine_positions: &'a [ConstructPos1],
     pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
-    pub(super) quaternary_interface_mask: &'a [bool],
+    pub(super) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
     pub(super) post_sp_cys_count: u16,
     pub(super) clade_outcome: &'a CladeEvalOutcome,
     pub(super) pross_outcome:
@@ -80,24 +82,31 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) surface_cys_eval: &'a SurfaceCysEval,
     pub(super) domain_completeness: DomainCompleteness,
     pub(super) linker_eval: &'a LinkerEvalOutcome,
-    pub(super) crop_abstention_reason: Option<&'a str>,
+    pub(super) crop_decision: &'a CropDecision,
     pub(super) one_d_ctx: OneDDiagnosticsContext,
     pub(super) is_cropped_slice: bool,
+    pub(super) raw_has_native_leading_sp: bool,
 }
 
 pub(super) fn build_single_chain_diagnostics(
     input: &ChainDiagnosticsInput<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
-    let active_bio_window = resolve_active_idr_window(input.chain, input.is_cropped_slice);
-    let crop_decision = crate::crop_3d::resolve_intent_crop_decision(
-        &input.chain.soluble_core_crop,
+    let term_arch = TerminalArchitecture::from_chain(
+        input.chain,
         input.intent,
-        input.crop_abstention_reason,
-        active_bio_window,
+        input.execution_mode,
+        input.biology.signal_peptide,
+        input.is_cropped_slice,
+        input.raw_has_native_leading_sp,
     );
     let mut out = Vec::new();
     append_chain_selenocysteine_diagnostic(input.chain, input.selenocysteine_positions, &mut out);
-    append_chain_cleavage_tag_diagnostics(input.chain, input.liability_motifs, &mut out);
+    append_chain_cleavage_tag_diagnostics(
+        input.chain,
+        &term_arch,
+        input.liability_motifs,
+        &mut out,
+    );
     append_chain_nterm_and_cap_diagnostics(
         input.chain,
         input.intent,
@@ -111,14 +120,15 @@ pub(super) fn build_single_chain_diagnostics(
         input.chain,
         input.intent,
         input.biology,
-        &crop_decision,
+        &term_arch,
+        input.crop_decision,
         input.quaternary_interface_mask,
         &mut out,
     );
     append_chain_disorder_and_gravy_diagnostics(
         input.chain,
         input.intent,
-        &crop_decision,
+        input.crop_decision,
         input.one_d_ctx,
         input.is_cropped_slice,
         &mut out,
@@ -212,8 +222,7 @@ pub(crate) fn dedup_post_crop_against_raw(
                 c.severity,
                 ConstructDiagnosticSeverity::Pass | ConstructDiagnosticSeverity::Skipped
             );
-            let is_presence_only = AuditDiagnosticCode::from_str_token(&c.code)
-                .is_some_and(AuditDiagnosticCode::is_presence_only_pass);
+            let is_presence_only = c.code.is_presence_only_pass();
             if !is_pass_or_skipped || is_presence_only {
                 return true;
             }
@@ -237,7 +246,7 @@ pub(super) fn make_chain_pass_diagnostic(
     message: String,
 ) -> ConstructDiagnosticItemDto {
     let resolved_span = span.or(chain.cleavage_profile.mature_span);
-    ConstructDiagnosticItemDto::for_chain_code(
+    ConstructDiagnosticItemDto::for_chain(
         chain,
         ConstructDiagnosticSeverity::Pass,
         category,

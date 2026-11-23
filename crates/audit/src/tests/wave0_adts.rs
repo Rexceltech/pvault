@@ -169,7 +169,7 @@ fn run_wave0_diags(f: &Wave0DiagFixture<'_>) -> Vec<ConstructDiagnosticItemDto> 
         nglyc_spans: &[],
         selenocysteine_positions: &[],
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: f.post_sp_cys_count,
         clade_outcome: f.clade_outcome,
         pross_outcome: f.pross_outcome,
@@ -177,7 +177,8 @@ fn run_wave0_diags(f: &Wave0DiagFixture<'_>) -> Vec<ConstructDiagnosticItemDto> 
         surface_cys_eval: f.surface_cys_eval,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: f.linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         is_cropped_slice: false,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
@@ -252,13 +253,13 @@ fn wave0_biology_upstream_suppressed_cytoplasmic_sp_prevents_crop_and_variants()
         !rep_native
             .diagnostics
             .iter()
-            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
+            .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
     );
     assert!(
         rep_native
             .diagnostics
             .iter()
-            .any(|d| d.code == "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS")
+            .any(|d| d.code.as_str() == "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS")
     );
     assert!(
         !ch_native
@@ -283,7 +284,7 @@ fn wave0_biology_upstream_suppressed_cytoplasmic_sp_prevents_crop_and_variants()
         rep_exog
             .diagnostics
             .iter()
-            .any(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
+            .any(|d| d.code.as_str() == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"),
         "Exogenous SP fused onto GPX1 must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
     Ok(())
@@ -351,7 +352,7 @@ fn wave0_biology_topology_and_antibody_ig_v_single_authority() {
     assert!(
         !ig_diags
             .iter()
-            .any(|d| d.code == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
+            .any(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"),
         "antibody_ig_v == true must veto backup ortholog diagnostics via single-authority ChainBiologyClass"
     );
 }
@@ -417,12 +418,12 @@ fn wave0_outcomes_clade_unaligned_mismatch_never_carries_violations() {
     assert!(
         !d_unaligned
             .iter()
-            .any(|d| d.code == "ULTRACONSERVED_VIOLATION")
+            .any(|d| d.code.as_str() == "ULTRACONSERVED_VIOLATION")
     );
     assert!(
         d_unaligned
             .iter()
-            .any(|d| d.code == "CLADE_CONSERVATION_SKIPPED")
+            .any(|d| d.code.as_str() == "CLADE_CONSERVATION_SKIPPED")
     );
 }
 
@@ -511,7 +512,7 @@ fn wave0_outcomes_shallow_homolog_reconciliation_and_low_coverage_fitness() {
     });
     let skip_msg = &d_shallow
         .iter()
-        .find(|d| d.code == "CLADE_CONSERVATION_SKIPPED")
+        .find(|d| d.code.as_str() == "CLADE_CONSERVATION_SKIPPED")
         .expect("CLADE_CONSERVATION_SKIPPED")
         .message;
     assert!(
@@ -523,7 +524,7 @@ fn wave0_outcomes_shallow_homolog_reconciliation_and_low_coverage_fitness() {
     assert!(
         d_shallow
             .iter()
-            .any(|d| d.code == "EPISTASIS_FITNESS_SKIPPED")
+            .any(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
     );
 
     // 2. FitnessEvalOutcome::AbstainedLowCoverage renders cleanly.
@@ -552,7 +553,7 @@ fn wave0_outcomes_shallow_homolog_reconciliation_and_low_coverage_fitness() {
     });
     let cov_msg = &d_low_cov
         .iter()
-        .find(|d| d.code == "EPISTASIS_FITNESS_SKIPPED")
+        .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("EPISTASIS_FITNESS_SKIPPED for low coverage")
         .message;
     assert!(cov_msg.contains("42.5%") && cov_msg.contains("P04637"));
@@ -683,7 +684,7 @@ fn wave0_outcomes_surface_cys_suppressed_count_and_diagnostics_rendering() {
     });
     let pass_msg = &diags
         .iter()
-        .find(|d| d.code == "SURFACE_3D_AND_CYS_PASS")
+        .find(|d| d.code.as_str() == "SURFACE_3D_AND_CYS_PASS")
         .expect("SURFACE_3D_AND_CYS_PASS")
         .message;
     assert!(
@@ -694,7 +695,7 @@ fn wave0_outcomes_surface_cys_suppressed_count_and_diagnostics_rendering() {
     );
     let linker_msg = &diags
         .iter()
-        .find(|d| d.code == "INTER_DOMAIN_LINKER_SKIPPED")
+        .find(|d| d.code.as_str() == "INTER_DOMAIN_LINKER_SKIPPED")
         .expect("INTER_DOMAIN_LINKER_SKIPPED")
         .message;
     assert!(
@@ -705,7 +706,7 @@ fn wave0_outcomes_surface_cys_suppressed_count_and_diagnostics_rendering() {
     assert!(
         diags
             .iter()
-            .any(|d| d.code == "PROSS_SERP_RESCUE_NONE_NEEDED"
+            .any(|d| d.code.as_str() == "PROSS_SERP_RESCUE_NONE_NEEDED"
                 && d.severity == ConstructDiagnosticSeverity::Pass),
         "(NoneNeeded, NoneNeeded) must emit PROSS_SERP_RESCUE_NONE_NEEDED"
     );

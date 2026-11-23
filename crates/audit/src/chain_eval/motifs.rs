@@ -108,9 +108,10 @@ pub(crate) fn scan_sequence_motifs_with_projected_3di(
                     if q_end0 < q_start0 {
                         return None;
                     }
-                    let start_pos = u16::try_from(q_start0 + 1).ok()?;
-                    let end_pos = u16::try_from(q_end0 + 1).ok()?;
-                    ConstructSpan1::from_raw_1based(start_pos, end_pos)
+                    ConstructSpan1::from_raw_1based(
+                        q_start0.to_1based().get(),
+                        q_end0.to_1based().get(),
+                    )
                 })
                 .collect();
             !m.spans.is_empty()
@@ -551,7 +552,7 @@ fn is_furin_cleavage_locked_in_dssp_core(
     }
     let map_q_to_a = |q0: usize| -> Option<usize> {
         if let Some(proj) = ctx.projection {
-            proj.construct_to_atom.get(q0).copied().flatten()
+            proj.construct_to_atom_usize(q0)
         } else {
             (atoms.len() == seq_len).then_some(q0)
         }
@@ -701,6 +702,7 @@ pub(crate) fn partition_chain_motifs(
                 cofactor_class: pfam_cf.cofactor_class,
                 provenance: CofactorProvenance::Motif1d,
                 verified_3d: false,
+                chain_ids: Vec::new(),
             },
         );
     }
@@ -960,7 +962,7 @@ fn append_sea_autoproteolysis_if_eligible(
             .any(|&[ps, pe]| ps <= end_1based && pe >= start_1based);
         let helical_cleavage_site = ctx.atoms0.is_some_and(|atoms| {
             let atom_idx_opt = if let Some(proj) = ctx.projection {
-                proj.construct_to_atom.get(i + 1).copied().flatten()
+                proj.construct_to_atom_usize(i + 1)
             } else {
                 (atoms.len() == residues.len()).then_some(i + 1)
             };

@@ -113,7 +113,7 @@ fn wave3_metal_serde_crop_recount_and_c2h2_pross_serp_protection() {
     // Crop construct to aa 12..=36 (retaining only His22/His26, excising Cys6/Cys9):
     // projected metal_coordinated_cysteines_count MUST recount mapped Cys -> 0 (while protecting mapped His!)
     let cropped = seq[11..].to_vec();
-    let proj_crop = AtomConstructProjection::build(&p3d, &cropped);
+    let proj_crop = AtomConstructProjection::<pvault_core::types::Construct>::build(&p3d, &cropped);
     let (_, raw_sum) = pvault_3d::compute_spatial_conservation_hse_sap_in::<
         pvault_core::types::ModelAtom,
     >(&pvault_3d::HseSapInput {
@@ -225,7 +225,7 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
     );
     let nglyc_skip = flz1_diags_cyto
         .iter()
-        .find(|d| d.code == "SECRETED_NGLYC_SKIPPED")
+        .find(|d| d.code.as_str() == "SECRETED_NGLYC_SKIPPED")
         .expect("SECRETED_NGLYC_SKIPPED");
     assert!(
         nglyc_skip
@@ -242,7 +242,7 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
     assert!(
         flz1_diags_sec
             .iter()
-            .any(|d| d.code == "SECRETED_N_GLYCOSYLATION"
+            .any(|d| d.code.as_str() == "SECRETED_N_GLYCOSYLATION"
                 && d.severity == ConstructDiagnosticSeverity::Warning)
     );
 }
@@ -405,11 +405,13 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         construct_rescue: None,
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned_cols),
-        quaternary_interface_mask: &iface_mask,
-        cofactor_pocket_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::new(&iface_mask),
+        cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+
+        crop_decision: &crate::CropDecision::NotNeeded,
     });
     let cys_var = panel
         .iter()
@@ -417,7 +419,11 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         .expect("cys_scrubbed variant");
     assert_eq!(cys_var.mutation_count, 4);
     assert_eq!(
-        cys_var.mutations_applied,
+        cys_var
+            .mutations_applied
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
         vec!["C14S", "C17S", "C20S", "C23S"],
         "Expected top-4 lowest-HSE unconserved non-interface Cys (17:1, 14:2, 23:3, 20:4) sorted in sequence order"
     );
@@ -454,7 +460,7 @@ fn wave5_info_tier_rollup_and_opt_in_rescue_default() {
     assert_eq!(rep.chains[0].status, ConstructPreFlightStatus::Pass);
     assert!(
         rep.diagnostics.iter().any(|d| {
-            d.code == "CONSERVED_CLADE_DIVERGENCE_INFO"
+            d.code.as_str() == "CONSERVED_CLADE_DIVERGENCE_INFO"
                 && d.severity == ConstructDiagnosticSeverity::Info
                 && d.message.contains("Query A20 != consensus")
         }),
@@ -462,7 +468,8 @@ fn wave5_info_tier_rollup_and_opt_in_rescue_default() {
         rep.diagnostics
     );
     assert!(rep.diagnostics.iter().any(|d| {
-        d.code == "COFACTOR_SUPPLEMENTATION_HINT" && d.severity == ConstructDiagnosticSeverity::Info
+        d.code.as_str() == "COFACTOR_SUPPLEMENTATION_HINT"
+            && d.severity == ConstructDiagnosticSeverity::Info
     }));
 }
 
@@ -476,7 +483,8 @@ fn wave5_unanchored_internal_conserved_deletion_still_emits_error() {
         .expect("audit internal deletion");
     assert!(
         rep.diagnostics.iter().any(|d| {
-            d.code == "ULTRACONSERVED_VIOLATION" && d.severity == ConstructDiagnosticSeverity::Error
+            d.code.as_str() == "ULTRACONSERVED_VIOLATION"
+                && d.severity == ConstructDiagnosticSeverity::Error
         }),
         "Multi-column internal deletion must still emit ULTRACONSERVED_VIOLATION Error when unanchored: {:?}",
         rep.diagnostics
@@ -588,7 +596,7 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         nov_mono
             .paralog_competition_diagnostics
             .iter()
-            .any(|d| d.code == "PARALOGOUS_SUBUNIT_COMPETITION"),
+            .any(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION"),
         "Distinct paralogs competing for single 3ZF8_A copy must emit PARALOGOUS_SUBUNIT_COMPETITION"
     );
     // Distinct chains 3PDI_A + 3PDI_B -> genuine bipartite co-complex!
@@ -618,7 +626,7 @@ fn wave5_colysis_ph_demotes_chain_isoelectric_crash_with_typed_cross_ref() {
         .expect("audit pH pair");
     assert!(
         rep_ph.diagnostics.iter().all(|d| {
-            !(d.code == "ISOELECTRIC_CRASH_PH74"
+            !(d.code.as_str() == "ISOELECTRIC_CRASH_PH74"
                 && d.severity == ConstructDiagnosticSeverity::Warning)
         }),
         "Multimer co-lysis evaluation must demote per-chain ISOELECTRIC_CRASH_PH74 Warning to Info: {:?}",
@@ -627,7 +635,7 @@ fn wave5_colysis_ph_demotes_chain_isoelectric_crash_with_typed_cross_ref() {
     let demoted_info: Vec<_> = rep_ph
         .diagnostics
         .iter()
-        .filter(|d| d.code == "ISOELECTRIC_CRASH_PH74")
+        .filter(|d| d.code.as_str() == "ISOELECTRIC_CRASH_PH74")
         .collect();
     assert!(!demoted_info.is_empty(), "expected demoted Info row");
     let complex_buf_code = rep_ph
@@ -635,6 +643,7 @@ fn wave5_colysis_ph_demotes_chain_isoelectric_crash_with_typed_cross_ref() {
         .iter()
         .find_map(|d| {
             d.code
+                .as_str()
                 .starts_with("COMPLEX_BUFFER_PH_")
                 .then_some(d.code.as_str())
         })
@@ -882,7 +891,7 @@ fn test_wave6_construct_fitness_abstains_below_90pct_centroid_identity() {
         div_rep
             .diagnostics
             .iter()
-            .any(|d| d.code == "EPISTASIS_FITNESS_SKIPPED"
+            .any(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED"
                 && d.severity == ConstructDiagnosticSeverity::Skipped),
         "Must emit EPISTASIS_FITNESS_SKIPPED: {:?}",
         div_rep.diagnostics
@@ -918,7 +927,7 @@ fn build_test_multimer_cytosolic_diags(
         biology: derive_test_biology_class(chain),
         liability_motifs: &[],
         nglyc_spans: &[],
-        quaternary_interface_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
         clade_outcome: &clade_outcome,
         pross_outcome: &pross_outcome,
@@ -926,7 +935,8 @@ fn build_test_multimer_cytosolic_diags(
         surface_cys_eval: &surface_cys_eval,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
-        crop_abstention_reason: None,
+        crop_decision: &crate::CropDecision::NotNeeded,
+        raw_has_native_leading_sp: false,
         is_cropped_slice: false,
         raw_membrane_n_term_topology:
             pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
@@ -958,20 +968,22 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
         &[],
     );
     assert!(
-        mono_diags.iter().any(|d| d.code == "ISOELECTRIC_CRASH_PH74"
-            && d.severity == ConstructDiagnosticSeverity::Warning),
+        mono_diags
+            .iter()
+            .any(|d| d.code.as_str() == "ISOELECTRIC_CRASH_PH74"
+                && d.severity == ConstructDiagnosticSeverity::Warning),
         "Monomer with 1D pI near 7.4 must emit ISOELECTRIC_CRASH_PH74 Warning: {mono_diags:?}"
     );
     assert!(
         !mono_diags
             .iter()
-            .any(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH"),
+            .any(|d| d.code.as_str() == "ISOELECTRIC_3D_SHIFT_CRASH"),
         "Retired ISOELECTRIC_3D_SHIFT_CRASH must never be emitted: {mono_diags:?}"
     );
     assert!(
         !mono_diags
             .iter()
-            .any(|d| d.code == "BUFFER_SOLUBILITY_PH74_PASS"),
+            .any(|d| d.code.as_str() == "BUFFER_SOLUBILITY_PH74_PASS"),
         "Must never emit BUFFER_SOLUBILITY_PH74_PASS when in_precipitation_zone is true: {mono_diags:?}"
     );
 
@@ -987,21 +999,21 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
     assert!(
         multi_diags
             .iter()
-            .any(|d| d.code == "COMPLEX_BUFFER_PH_CONFLICT"
+            .any(|d| d.code.as_str() == "COMPLEX_BUFFER_PH_CONFLICT"
                 && d.severity == ConstructDiagnosticSeverity::Warning),
         "Multimer must emit COMPLEX_BUFFER_PH_CONFLICT: {multi_diags:?}"
     );
     assert!(
         multi_diags
             .iter()
-            .any(|d| d.code == "ISOELECTRIC_CRASH_PH74"
+            .any(|d| d.code.as_str() == "ISOELECTRIC_CRASH_PH74"
                 && d.severity == ConstructDiagnosticSeverity::Info),
         "Multimer must demote ISOELECTRIC_CRASH_PH74 to Info: {multi_diags:?}"
     );
     assert!(
         !multi_diags
             .iter()
-            .any(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH")
+            .any(|d| d.code.as_str() == "ISOELECTRIC_3D_SHIFT_CRASH")
     );
 }
 
@@ -1302,11 +1314,13 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         construct_rescue: None,
         clade_profile: Some(&singleton_clade),
         aligned_query_cols: Some(&aligned_all),
-        quaternary_interface_mask: &[],
-        cofactor_pocket_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+
+        crop_decision: &crate::CropDecision::NotNeeded,
     });
     assert!(
         !singleton_panel
@@ -1328,17 +1342,26 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         construct_rescue: None,
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&partial_cols),
-        quaternary_interface_mask: &[],
-        cofactor_pocket_mask: &[],
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
         include_mutagenic_rescue: true,
         raw_non_titratable_cys_masked: 0,
         cropped_non_titratable_cys_masked: 0,
+
+        crop_decision: &crate::CropDecision::NotNeeded,
     });
     let cys_var = partial_panel
         .iter()
         .find(|v| v.variant_id == "cys_scrubbed")
         .expect("aligned unconserved C11 must scrub");
-    assert_eq!(cys_var.mutations_applied, vec!["C11S".to_owned()]);
+    assert_eq!(
+        cys_var
+            .mutations_applied
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec!["C11S".to_owned()]
+    );
 }
 
 #[test]
@@ -1464,7 +1487,7 @@ fn rca4_cluster_id_clade_scope_respects_90pct_fitness_gate_and_preserves_dms_bat
     let skip_diag = rep_div
         .diagnostics
         .iter()
-        .find(|d| d.code == "EPISTASIS_FITNESS_SKIPPED")
+        .find(|d| d.code.as_str() == "EPISTASIS_FITNESS_SKIPPED")
         .expect("must emit EPISTASIS_FITNESS_SKIPPED");
     assert!(
         skip_diag.message.contains("RAS1_PHYPO") && skip_diag.message.contains("90.0%"),
@@ -1525,7 +1548,7 @@ fn test_wave_a1_furin_secreted_only_and_selenocysteine() {
         assert!(
             !rep.diagnostics
                 .iter()
-                .any(|d| d.code == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
+                .any(|d| d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
             "Furin must not emit warning under {intent:?}: {:?}",
             rep.diagnostics
         );
@@ -1535,7 +1558,7 @@ fn test_wave_a1_furin_secreted_only_and_selenocysteine() {
     let rep_sec = svc.audit_construct(&q_sec).expect("audit furin secreted");
     assert!(
         rep_sec.diagnostics.iter().any(|d| {
-            d.code == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"
+            d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Furin R-x-[RK]-R-{{P}} must warn under Secreted intent: {:?}",
@@ -1548,7 +1571,7 @@ fn test_wave_a1_furin_secreted_only_and_selenocysteine() {
         !rep_pro
             .diagnostics
             .iter()
-            .any(|d| d.code == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
+            .any(|d| d.code.as_str() == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"),
         "Furin with P1'=P must not warn under Secreted intent"
     );
 
@@ -1559,7 +1582,7 @@ fn test_wave_a1_furin_secreted_only_and_selenocysteine() {
         .expect("audit selenoprotein");
     assert!(
         rep_u.diagnostics.iter().any(|d| {
-            d.code == "SELENOCYSTEINE_UGA_STOP_RISK"
+            d.code.as_str() == "SELENOCYSTEINE_UGA_STOP_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Expected SELENOCYSTEINE_UGA_STOP_RISK warning: {:?}",
@@ -1572,7 +1595,7 @@ fn test_wave_a1_furin_secreted_only_and_selenocysteine() {
         !rep_no_u
             .diagnostics
             .iter()
-            .any(|d| d.code == "SELENOCYSTEINE_UGA_STOP_RISK")
+            .any(|d| d.code.as_str() == "SELENOCYSTEINE_UGA_STOP_RISK")
     );
 }
 
@@ -1587,7 +1610,8 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
     // (a) Secreted intent -> N_DEGRON_SKIPPED (zero N_DEGRON_HALF_LIFE_RISK warning)
     assert!(
         rep_sec.diagnostics.iter().any(|d| {
-            d.code == "N_DEGRON_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped
+            d.code.as_str() == "N_DEGRON_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped
         }),
         "Secreted intent must emit N_DEGRON_SKIPPED: {:?}",
         rep_sec.diagnostics
@@ -1596,7 +1620,7 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         !rep_sec
             .diagnostics
             .iter()
-            .any(|d| d.code == "N_DEGRON_HALF_LIFE_RISK")
+            .any(|d| d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK")
     );
     // (b) Membrane intent with Type-III N_out topology -> N_DEGRON_SKIPPED
     let mem_nout = ">mem_nout\nMDDDDEEEEALLLLIIIIVVVVLLLLIIIIVVVAAAKKKRRRRRDEKTAYIAKQRQISFVK";
@@ -1605,7 +1629,8 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
     let rep_mem = svc.audit_construct(&q_mem).expect("audit membrane N_out");
     assert!(
         rep_mem.diagnostics.iter().any(|d| {
-            d.code == "N_DEGRON_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped
+            d.code.as_str() == "N_DEGRON_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped
         }),
         "Lumenal N_out Membrane construct must emit N_DEGRON_SKIPPED: {:?}",
         rep_mem.diagnostics
@@ -1617,7 +1642,7 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         .expect("audit intact Met1-Arg");
     assert!(
         !rep_mr.diagnostics.iter().any(|d| {
-            d.code == "N_DEGRON_HALF_LIFE_RISK"
+            d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Intact Met1 construct must not emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
@@ -1631,7 +1656,7 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         .expect("audit cleaved neo-N-term Phe");
     assert!(
         rep_phe.diagnostics.iter().any(|d| {
-            d.code == "N_DEGRON_HALF_LIFE_RISK"
+            d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Cleaved neo-N-terminal Phe must emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
@@ -1644,7 +1669,7 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         .expect("audit cleaved neo-N-term Asp");
     assert!(
         rep_asp.diagnostics.iter().any(|d| {
-            d.code == "N_DEGRON_HALF_LIFE_RISK"
+            d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
                 && d.severity == ConstructDiagnosticSeverity::Warning
         }),
         "Cleaved neo-N-terminal Asp (secondary) must emit N_DEGRON_HALF_LIFE_RISK Warning: {:?}",
@@ -1658,13 +1683,15 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         .expect("audit cleaved neo-N-term Asn");
     assert!(
         rep_asn.diagnostics.iter().any(|d| {
-            d.code == "N_DEGRON_HALF_LIFE_RISK" && d.severity == ConstructDiagnosticSeverity::Info
+            d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
+                && d.severity == ConstructDiagnosticSeverity::Info
         }),
         "Cleaved neo-N-terminal Asn (tertiary) must emit N_DEGRON_HALF_LIFE_RISK Info: {:?}",
         rep_asn.diagnostics
     );
     assert!(!rep_asn.diagnostics.iter().any(|d| {
-        d.code == "N_DEGRON_HALF_LIFE_RISK" && d.severity == ConstructDiagnosticSeverity::Warning
+        d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
+            && d.severity == ConstructDiagnosticSeverity::Warning
     }));
     // (f) Post-cleavage Pro (P via WELQ↓P; TEV disallows P1'=P) -> Info (never Warning)
     let cleaved_pro =
@@ -1673,7 +1700,8 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         .audit_construct(&ConstructAuditQuery::new(cleaved_pro))
         .expect("audit cleaved neo-N-term Pro");
     assert!(!rep_pro.diagnostics.iter().any(|d| {
-        d.code == "N_DEGRON_HALF_LIFE_RISK" && d.severity == ConstructDiagnosticSeverity::Warning
+        d.code.as_str() == "N_DEGRON_HALF_LIFE_RISK"
+            && d.severity == ConstructDiagnosticSeverity::Warning
     }));
 }
 

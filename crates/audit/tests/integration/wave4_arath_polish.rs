@@ -471,11 +471,11 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.chain_id == Some(5) && d.code == "EXPOSED_FREE_CYSTEINE_3D")
+            .any(|d| d.chain_id == Some(5) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D")
     );
     assert!(
         !rep.diagnostics.iter().any(|d| d.chain_id == Some(5)
-            && d.code == "LONG_DISORDERED_SEGMENT"
+            && d.code.as_str() == "LONG_DISORDERED_SEGMENT"
             && d.severity == ConstructDiagnosticSeverity::Warning),
         "Uniform/unannotated FLZ1 fixture without low-pLDDT 3D confirmation must not emit Warning LONG_DISORDERED_SEGMENT"
     );
@@ -503,7 +503,7 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
     let flz13_cys_diag = rep
         .diagnostics
         .iter()
-        .find(|d| d.chain_id == Some(6) && d.code == "EXPOSED_FREE_CYSTEINE_3D")
+        .find(|d| d.chain_id == Some(6) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D")
         .expect("FLZ13 EXPOSED_FREE_CYSTEINE_3D for C87, supernumerary SSCCLC Cys, & C194");
     assert!(
         flz13_cys_diag
@@ -547,7 +547,7 @@ fn wave4_arath_6chain_complex_apo_znf_crop_cys_mask_and_kinb3_tolerance() {
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.chain_id == Some(3) && d.code == "ULTRACONSERVED_VIOLATION"),
+            .any(|d| d.chain_id == Some(3) && d.code.as_str() == "ULTRACONSERVED_VIOLATION"),
         "KINB3 Thr95 vs 'S' must never emit ULTRACONSERVED_VIOLATION: {:?}",
         rep.diagnostics
     );
@@ -928,7 +928,7 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
         rep_cyto
             .diagnostics
             .iter()
-            .any(|d| d.code == "SOLUBLE_CORE_CROP_SKIPPED"),
+            .any(|d| d.code.as_str() == "SOLUBLE_CORE_CROP_SKIPPED"),
         "Cytosolic Type-I abstention must emit SOLUBLE_CORE_CROP_SKIPPED: {:?}",
         rep_cyto.diagnostics
     );
@@ -951,19 +951,19 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
+            .any(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP_PASS"),
         "TERMINAL_BOUNDARY_CAP_PASS must be suppressed on MatureRaw when crop_applied == true"
     );
     assert!(
         rep.diagnostics
             .iter()
-            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED"),
+            .any(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP_SKIPPED"),
         "TERMINAL_BOUNDARY_CAP_SKIPPED must be emitted in raw diagnostics when crop_applied == true"
     );
     let idr_diag = rep
         .diagnostics
         .iter()
-        .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
         .expect("DAG1 mucin LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_diag.severity, ConstructDiagnosticSeverity::Warning);
     assert!(
@@ -1080,14 +1080,14 @@ fn req6_arath_cropped_only_companion_diagnostics_for_tps11_and_kinb2_core_liabil
     assert!(
         rep.post_crop_diagnostics
             .iter()
-            .any(|d| d.chain_id == Some(1) && d.code == "EXPOSED_FREE_CYSTEINE_3D"),
+            .any(|d| d.chain_id == Some(1) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D"),
         "TPS11 surviving core Cys must emit post-crop EXPOSED_FREE_CYSTEINE_3D: {:?}",
         rep.post_crop_diagnostics
     );
     assert!(
         rep.post_crop_diagnostics.iter().any(|d| {
             d.chain_id == Some(2)
-                && d.code == "EXPOSED_FREE_CYSTEINE_3D"
+                && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D"
                 && d.message.contains("Cys109")
         }),
         "KINB2 surviving core Cys109 must emit post-crop EXPOSED_FREE_CYSTEINE_3D: {:?}",
@@ -1107,10 +1107,9 @@ fn req6_arath_cropped_only_companion_diagnostics_for_tps11_and_kinb2_core_liabil
         Some("Q9ZV48/1-862")
     );
     assert_eq!(
-        rep.chains[0]
-            .surface_audit
-            .as_ref()
-            .and_then(|s| s.template_source.as_deref()),
+        rep.chains[0].surface_audit.as_ref().and_then(|s| s
+            .template_source
+            .map(pvault_core::types::StructureSource::as_str)),
         Some("afdb_swissprot")
     );
     assert_eq!(
@@ -1121,10 +1120,9 @@ fn req6_arath_cropped_only_companion_diagnostics_for_tps11_and_kinb2_core_liabil
         Some("Q9SCY5/1-289")
     );
     assert_eq!(
-        rep.chains[1]
-            .surface_audit
-            .as_ref()
-            .and_then(|s| s.template_source.as_deref()),
+        rep.chains[1].surface_audit.as_ref().and_then(|s| s
+            .template_source
+            .map(pvault_core::types::StructureSource::as_str)),
         Some("afdb_swissprot")
     );
 }

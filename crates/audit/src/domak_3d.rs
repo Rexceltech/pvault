@@ -13,7 +13,8 @@ use pvault_3d::nerf::{BackboneResidueAtoms, dist_sq};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_3d::{PerResidue3dQuality, compute_experimental_bfactor_z_scores};
 use pvault_core::types::{
-    ConstructPos1, PolymerGapRun, Residue, SecondaryStructure, canonicalize_polymer_gap_runs,
+    ConstructPos0, ConstructPos1, PolymerGapRun, Residue, SecondaryStructure,
+    canonicalize_polymer_gap_runs,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 
@@ -24,7 +25,7 @@ pub struct Domak3dInput<'a> {
     pub residues: Option<&'a [Residue]>,
     pub quality: PerResidue3dQuality<'a>,
     pub gap_runs: &'a [PolymerGapRun],
-    pub atom_to_construct: &'a [Option<usize>],
+    pub atom_to_construct: &'a [Option<ConstructPos0>],
     pub construct_len: usize,
 }
 
@@ -165,7 +166,7 @@ fn collect_template_globular_atoms(
             .get(a_idx)
             .copied()
             .flatten()
-            .is_some_and(|c0| c0 < input.construct_len);
+            .is_some_and(|c0| c0.as_usize() < input.construct_len);
         if is_ret {
             retained_count += 1;
         } else {
@@ -198,7 +199,7 @@ fn collect_template_globular_atoms(
             .get(a_idx)
             .copied()
             .flatten()
-            .is_some_and(|c0| c0 < input.construct_len);
+            .is_some_and(|c0| c0.as_usize() < input.construct_len);
         let ss = dssp
             .states
             .get(a_idx)
@@ -393,7 +394,13 @@ fn collect_mapped_globular_atoms(input: &Domak3dInput<'_>) -> Vec<MappedGlobular
         {
             continue;
         }
-        let Some(c0) = input.atom_to_construct.get(a_idx).copied().flatten() else {
+        let Some(c0) = input
+            .atom_to_construct
+            .get(a_idx)
+            .copied()
+            .flatten()
+            .map(ConstructPos0::as_usize)
+        else {
             continue;
         };
         if c0 >= construct_len {
