@@ -35,6 +35,20 @@ pub const SAMPLED_ROW_BITMASK_WORDS: usize = MAX_EPISTASIS_SAMPLED_ROWS / 64;
 /// Non-gap column bitmask slot index inside `[SampledRowBitmask; 21]` (`0..20` = canonical amino acids).
 pub const NON_GAP_BITMASK_SLOT: usize = 20;
 
+/// Sparse `PVEP` v2 slot index carrying packed empirical per-column MSA insertion counts
+/// (`words[0] = (ins_open_rows as u64) | ((ins_total_residues as u64) << 32)`, `INV-S3A-3`).
+pub const PVEP_INS_COUNTS_SLOT: u8 = 21;
+
+/// Returns the canonical `0..20` amino-acid table index for standard residues (`A..Y`),
+/// or `None` for non-canonical / ambiguous codes (`B, Z, J, U, O, X`) so callers abstain
+/// cleanly instead of aliasing onto Tyrosine (`Y = 19`) (`INV-S3A-2`).
+#[inline]
+#[must_use]
+pub const fn canonical_aa_index(res: crate::types::Residue) -> Option<usize> {
+    let idx = res.as_usize();
+    if idx < 20 { Some(idx) } else { None }
+}
+
 /// Maximum number of mutated positions evaluated for pairwise epistasis in a single construct (`INV-MUTATED-SITES-RANKED-512`).
 pub const MAX_CONSTRUCT_MUTATED_SITES: usize = 512;
 
@@ -95,8 +109,9 @@ mod pvep_wire;
 pub use self::contacts_csr::*;
 pub use self::evaluator::*;
 pub use self::indel_hmm::{
-    ColumnIndelProfile, HMM_OCC_CONCENTRATION, HMM_OCC_PRIOR_MATCH, HMM_PRIOR_DD, HMM_PRIOR_DM,
-    HMM_PRIOR_II, HMM_PRIOR_IM, HMM_PRIOR_MD, HMM_PRIOR_MI, HMM_PRIOR_MM, HMM_TRANS_DIRICHLET_BETA,
+    ColumnIndelProfile, ColumnInsertionCounts, HMM_OCC_CONCENTRATION, HMM_OCC_PRIOR_MATCH,
+    HMM_PRIOR_DD, HMM_PRIOR_DM, HMM_PRIOR_II, HMM_PRIOR_IM, HMM_PRIOR_MD, HMM_PRIOR_MI,
+    HMM_PRIOR_MM, HMM_TRANS_DIRICHLET_BETA,
 };
 pub use self::msa_mi::*;
 pub use self::parsers::*;

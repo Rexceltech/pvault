@@ -529,9 +529,21 @@ fn wave4a_req1_src_human_splice_indel_and_inv_w4a_1_conservation() {
         let mut right = wt_right.clone();
         let l_len = left.len();
         let r_len = right.len();
-        for p in 0..5usize {
-            left[(i * 5 + p * 11) % l_len] = CANONICAL_ALPH[(i + p * 3) % 20];
-            right[(i * 7 + p * 13) % r_len] = CANONICAL_ALPH[(i + p * 5) % 20];
+        for p in 0..16usize {
+            let l_pos = (i * 5 + p * 7) % l_len;
+            let l_idx = (i + p * 3) % 20;
+            left[l_pos] = if CANONICAL_ALPH[l_idx] == left[l_pos] {
+                CANONICAL_ALPH[(l_idx + 1) % 20]
+            } else {
+                CANONICAL_ALPH[l_idx]
+            };
+            let r_pos = (i * 7 + p * 7) % r_len;
+            let r_idx = (i + p * 5) % 20;
+            right[r_pos] = if CANONICAL_ALPH[r_idx] == right[r_pos] {
+                CANONICAL_ALPH[(r_idx + 1) % 20]
+            } else {
+                CANONICAL_ALPH[r_idx]
+            };
         }
         let l_s = std::str::from_utf8(&left).unwrap();
         let r_s = std::str::from_utf8(&right).unwrap();

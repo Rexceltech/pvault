@@ -8,13 +8,15 @@ use crate::reader::VaultReader;
 use crate::reader::conservation::{
     CladeConservationProfile, ColumnConservationStats, finalize_column_stats_from_counts,
 };
+use core::ops::ControlFlow;
 use pvault_codec::delta_codec::{
-    CENTROID_GAP_BYTE, DeltaDecodeContext, accumulate_record_column_counts_with_lut,
-    decode_record_to_centroid_columns_prefix_with_lut_into,
-    decode_record_to_centroid_columns_with_lut_into,
+    CENTROID_GAP_BYTE, DeltaDecodeContext, DeltaOpVisitor, MemberFrameView,
+    accumulate_record_column_counts_with_lut, decode_record_to_centroid_columns_with_lut_into,
+    drive_rans_delta_visitor,
 };
+use pvault_core::blosum::decode_sub_rank;
 pub use pvault_core::epistasis::*;
-use pvault_core::types::{CentroidCol0, ClusterId, ClusterMemberRole, Residue, SeqId};
+use pvault_core::types::{CentroidCol0, ClusterId, ClusterMemberRole, Residue, SeqId, SubRank};
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -350,7 +352,7 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
         .collect();
 
     let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
-    let sampled_rows = populate_sampled_column_bitmasks(
+    let (sampled_rows, col_ins_counts) = populate_sampled_column_bitmasks(
         reader,
         spec.cluster_id,
         &profile,
@@ -381,7 +383,8 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
             epistasis_report: resolved_report,
             apc_init: spec.apc_init,
         },
-    ))
+    )
+    .with_column_insertion_counts(col_ins_counts))
 }
 
 /// Samples up to [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`) sequence IDs across `seq_range`
@@ -415,36 +418,195 @@ fn sample_strided_cluster_seq_ids(
     }
 }
 
+/// Single-pass [`DeltaOpVisitor`] that projects centroid-column residues into `out_cols`
+/// while extracting strictly internal MSA insertion events (excluding leading `I_0` / N-terminal
+/// overhangs under `INV-DELTA-I0-DISAMBIGUATION` and trailing C-terminal overhangs, `INV-S3A-4`).
+struct CentroidColAndInsertionVisitor<'a> {
+    out_cols: &'a mut [u8],
+    c_len: usize,
+    last_aligned_col: Option<usize>,
+    pending_ins: &'a mut Vec<(usize, u32)>,
+    committed_ins: &'a mut Vec<(usize, u32)>,
+}
+
+impl CentroidColAndInsertionVisitor<'_> {
+    #[inline]
+    fn flush_pending_insertions(&mut self) {
+        if !self.pending_ins.is_empty() {
+            self.committed_ins.extend_from_slice(self.pending_ins);
+            self.pending_ins.clear();
+        }
+    }
+}
+
+impl DeltaOpVisitor for CentroidColAndInsertionVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        start_pos: usize,
+        op_count: usize,
+        c_len: usize,
+    ) -> anyhow::Result<ControlFlow<()>> {
+        if start_pos > c_len {
+            anyhow::bail!("start_pos {start_pos} exceeds centroid len {c_len}");
+        }
+        let gap_end = start_pos.min(self.c_len);
+        self.out_cols[..gap_end].fill(CENTROID_GAP_BYTE);
+        if op_count == 0 || start_pos >= self.c_len {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[inline]
+    fn should_continue(&mut self, c_pos: usize) -> ControlFlow<()> {
+        if c_pos >= self.c_len {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        let end = c_pos + run_len;
+        let slice = centroid
+            .get(c_pos..end)
+            .ok_or_else(|| anyhow::anyhow!("Match out of bounds"))?;
+        let copy_end = end.min(self.c_len);
+        if c_pos < copy_end {
+            self.flush_pending_insertions();
+            let copy_len = copy_end - c_pos;
+            self.out_cols[c_pos..copy_end]
+                .copy_from_slice(pvault_core::simd::residue_slice_as_u8(&slice[..copy_len]));
+            self.last_aligned_col = Some(copy_end - 1);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_start(&mut self, c_pos: usize, run_len: usize) -> anyhow::Result<()> {
+        if run_len > 0 && c_pos < self.c_len {
+            self.flush_pending_insertions();
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        if col < self.c_len {
+            self.out_cols[col] = decode_sub_rank(ref_aa, rank).as_u8();
+            self.last_aligned_col = Some(col);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_start(&mut self, c_pos: usize, run_len: usize) -> anyhow::Result<()> {
+        if run_len == 0 || c_pos == 0 || c_pos >= self.c_len {
+            return Ok(());
+        }
+        if let Some(left_col) = self.last_aligned_col
+            && left_col + 1 < self.c_len
+        {
+            let run_u32 = u32::try_from(run_len).unwrap_or(u32::MAX);
+            if let Some(last) = self.pending_ins.last_mut()
+                && last.0 == left_col
+            {
+                last.1 = last.1.saturating_add(run_u32);
+            } else {
+                self.pending_ins.push((left_col, run_u32));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, _ins_aa: Residue) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, c_pos: usize, run_len: usize, c_len: usize) -> anyhow::Result<()> {
+        let end = c_pos + run_len;
+        if end > c_len {
+            anyhow::bail!("Delete out of bounds");
+        }
+        let fill_end = end.min(self.c_len);
+        if c_pos < fill_end {
+            self.out_cols[c_pos..fill_end].fill(CENTROID_GAP_BYTE);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_finish(&mut self, final_c_pos: usize, _c_len: usize) -> anyhow::Result<()> {
+        if final_c_pos < self.c_len {
+            self.out_cols[final_c_pos..self.c_len].fill(CENTROID_GAP_BYTE);
+        }
+        self.pending_ins.clear();
+        Ok(())
+    }
+}
+
+fn decode_record_cols_and_insertions(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    out_cols: &mut [u8],
+    pending_ins: &mut Vec<(usize, u32)>,
+    committed_ins: &mut Vec<(usize, u32)>,
+) -> anyhow::Result<()> {
+    let frame = MemberFrameView::parse_unbounded(record)?;
+    pending_ins.clear();
+    committed_ins.clear();
+    let mut visitor = CentroidColAndInsertionVisitor {
+        c_len: ctx.centroid.len(),
+        out_cols,
+        last_aligned_col: None,
+        pending_ins,
+        committed_ins,
+    };
+    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)
+}
+
 fn populate_sampled_column_bitmasks<S: VaultStorage>(
     reader: &VaultReader<S>,
     cluster_id: ClusterId,
     profile: &pvault_storage::reader::CentroidProfile,
     filtered_seqs: Option<&RoaringBitmap>,
     col_residue_masks: &mut [[SampledRowBitmask; 21]],
-) -> usize {
+) -> (usize, Vec<ColumnInsertionCounts>) {
     let c_len = profile.residues.len();
     let mut sampled_rows = 0usize;
     if c_len == 0 {
-        return 0;
+        return (0, Vec::new());
     }
     let Some(meta) = reader.cluster_meta(cluster_id) else {
-        return 0;
+        return (0, Vec::new());
     };
     if meta.member_count <= 1 {
-        return 0;
+        return (0, Vec::new());
     }
     let Some(extent) = meta.delta_extent() else {
-        return 0;
+        return (0, Vec::new());
     };
     let Ok(block_bytes) = reader.storage().fetch_extent(extent) else {
-        return 0;
+        return (0, Vec::new());
     };
 
     let view = reader.index_view();
     let tables = &view.header().global_rans_cdfs;
     let luts = reader.decode_luts();
-    let max_col = c_len - 1;
     let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; c_len];
+    let mut col_ins_counts = vec![ColumnInsertionCounts::default(); c_len];
+    let mut pending_ins: Vec<(usize, u32)> = Vec::new();
+    let mut committed_ins: Vec<(usize, u32)> = Vec::new();
     let sampled_ids = sample_strided_cluster_seq_ids(meta.seq_id_range(), filtered_seqs);
 
     for raw_id in sampled_ids {
@@ -479,11 +641,12 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
                     pct_id_to_centroid: entry.pct_id_to_centroid,
                 };
                 if let Some(rec) = role.slice_from_block(&block_bytes)
-                    && decode_record_to_centroid_columns_prefix_with_lut_into(
+                    && decode_record_cols_and_insertions(
                         &ctx,
                         rec,
                         &mut col_bytes_buf,
-                        max_col,
+                        &mut pending_ins,
+                        &mut committed_ins,
                     )
                     .is_ok()
                 {
@@ -497,12 +660,17 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
                             col_masks[NON_GAP_BITMASK_SLOT].0[word] |= bit_mask;
                         }
                     }
+                    for &(left_col, ins_len) in &committed_ins {
+                        if let Some(slot) = col_ins_counts.get_mut(left_col) {
+                            slot.record_event(ins_len);
+                        }
+                    }
                     sampled_rows += 1;
                 }
             }
         }
     }
-    sampled_rows
+    (sampled_rows, col_ins_counts)
 }
 
 struct SinglePassEpistasisCtx<'a> {
@@ -886,6 +1054,7 @@ fn select_top_apc_couplings_from_mi_matrix(
 mod tests {
     use super::*;
     use crate::reader::conservation::VaultConservationExt;
+    use pvault_codec::delta_codec::decode_record_to_centroid_columns_prefix_with_lut_into;
     use pvault_core::types::TopologyMode;
     use pvault_storage::backend::LocalMmapStorage;
     use pvault_storage::writer::VaultWriter;
@@ -1076,7 +1245,11 @@ mod tests {
 
         let fitness = reader.evaluate_construct_fitness(cid, &clade, &construct)?;
         assert_eq!(fitness.mutated_positions, 2);
-        assert!(fitness.delta_e_epistatic <= 0.0);
+        assert_eq!(fitness.delta_e_epistatic.to_bits(), 0.0f32.to_bits());
+        assert_eq!(
+            fitness.delta_e_total.to_bits(),
+            fitness.delta_e_indep.to_bits()
+        );
         assert_eq!(
             fitness.effect_class,
             Some(MutationalEffectClass::Destabilizing)

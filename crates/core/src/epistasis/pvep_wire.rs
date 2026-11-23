@@ -5,11 +5,11 @@ use super::evaluator::{
     ApcBackgroundState, ColumnEpistasisCoupling, ColumnEpistasisReport, EpistasisCoordinateFrame,
     HoistedClusterEpistasisTable,
 };
-use super::indel_hmm::hoist_column_indel_profiles;
+use super::indel_hmm::{ColumnInsertionCounts, hoist_column_indel_profiles};
 use super::msa_mi::{SampledRowBitmask, compute_apc_marginals_and_coupled_pairs_from_bitmasks};
 use super::{
     MAX_EPISTASIS_SAMPLED_ROWS, MIN_EPISTASIS_PAIRWISE_NEFF, PVEP_HEADER_BYTES,
-    SAMPLED_ROW_BITMASK_WORDS, WIRE_MAGIC_EPISTASIS, WIRE_VERSION_EPISTASIS,
+    PVEP_INS_COUNTS_SLOT, SAMPLED_ROW_BITMASK_WORDS, WIRE_MAGIC_EPISTASIS, WIRE_VERSION_EPISTASIS,
 };
 use crate::types::{CentroidCol0, ClusterId, Residue};
 
@@ -38,7 +38,7 @@ impl HoistedClusterEpistasisTable {
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "Cluster column count L <= 65535, nnz_masks <= L*21, and top_couplings fit in u16/u32"
+        reason = "Cluster column count L <= 65535, nnz_masks <= L*22, and top_couplings fit in u16/u32"
     )]
     pub fn encode_wire_bytes(&self) -> Vec<u8> {
         let c_len = self.centroid_residues.len();
@@ -129,7 +129,7 @@ impl HoistedClusterEpistasisTable {
 
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "col_idx < 65535 and slot < 21 fit in u16/u8"
+        reason = "col_idx < 65535 and slot <= 21 fit in u16/u8"
     )]
     fn collect_sparse_bitmask_entries(
         &self,
@@ -148,6 +148,16 @@ impl HoistedClusterEpistasisTable {
                         sparse_slots.push(slot as u8);
                         sparse_words.extend_from_slice(active_slice);
                     }
+                }
+                if let Some(&ins) = self.col_ins_counts.get(col_idx)
+                    && ins.ins_open_rows > 0
+                {
+                    let packed =
+                        u64::from(ins.ins_open_rows) | (u64::from(ins.ins_total_residues) << 32);
+                    sparse_cols.push(col_idx as u16);
+                    sparse_slots.push(PVEP_INS_COUNTS_SLOT);
+                    sparse_words.push(packed);
+                    sparse_words.resize(sparse_words.len() + words_per_mask - 1, 0u64);
                 }
             }
         }
@@ -271,7 +281,7 @@ impl HoistedClusterEpistasisTable {
         let (centroid_residues, dominant_residues, ultraconserved_flags) =
             decode_pvep_residue_flags(bytes, hdr.c_len, cursor);
 
-        let col_residue_masks = decode_pvep_sparse_masks(
+        let (col_residue_masks, col_ins_counts) = decode_pvep_sparse_masks(
             bytes,
             &hdr,
             sparse_words_start,
@@ -311,6 +321,7 @@ impl HoistedClusterEpistasisTable {
         let col_indel_profile = hoist_column_indel_profiles(
             &centroid_residues,
             &col_residue_masks,
+            &col_ins_counts,
             hdr.sampled_rows,
             hdr.effective_neff,
         );
@@ -321,6 +332,7 @@ impl HoistedClusterEpistasisTable {
             sampled_rows: hdr.sampled_rows,
             effective_neff: hdr.effective_neff,
             col_residue_masks,
+            col_ins_counts,
             col_indel_profile,
             dms_delta_e,
             ultraconserved_flags,
@@ -506,27 +518,86 @@ fn decode_pvep_residue_flags(
     (centroid_residues, dominant_residues, ultraconserved_flags)
 }
 
+fn decode_pvep_ins_counts_entry(
+    bytes: &[u8],
+    hdr: &ParsedPvepHeader,
+    col_idx: usize,
+    word_base: usize,
+    col_ins_counts: &mut Vec<ColumnInsertionCounts>,
+) -> anyhow::Result<()> {
+    if hdr.words_per_mask == 0 {
+        anyhow::bail!("PVEP insertion-counts slot 21 requires words_per_mask >= 1");
+    }
+    if col_ins_counts.is_empty() {
+        col_ins_counts.resize(hdr.c_len, ColumnInsertionCounts::default());
+    }
+    if col_ins_counts[col_idx].ins_open_rows != 0 {
+        anyhow::bail!("PVEP duplicate insertion-counts slot 21 for column {col_idx}");
+    }
+    let word0_bytes = read_u64_le(bytes, word_base).to_le_bytes();
+    if word0_bytes[2] != 0 || word0_bytes[3] != 0 {
+        anyhow::bail!("PVEP insertion-counts slot 21 reserved bits 16..32 must be 0");
+    }
+    let ins_open_rows = u16::from_le_bytes([word0_bytes[0], word0_bytes[1]]);
+    let ins_total_residues = u32::from_le_bytes([
+        word0_bytes[4],
+        word0_bytes[5],
+        word0_bytes[6],
+        word0_bytes[7],
+    ]);
+    if ins_open_rows == 0 || ins_open_rows > hdr.sampled_rows {
+        anyhow::bail!(
+            "PVEP insertion-counts ins_open_rows {ins_open_rows} out of bounds (1..={})",
+            hdr.sampled_rows
+        );
+    }
+    if ins_total_residues < u32::from(ins_open_rows) {
+        anyhow::bail!(
+            "PVEP insertion-counts ins_total_residues {ins_total_residues} < ins_open_rows {ins_open_rows}"
+        );
+    }
+    for w_idx in 1..hdr.words_per_mask {
+        if read_u64_le(bytes, word_base + w_idx * 8) != 0 {
+            anyhow::bail!("PVEP insertion-counts slot 21 trailing word {w_idx} must be 0");
+        }
+    }
+    col_ins_counts[col_idx] = ColumnInsertionCounts {
+        ins_open_rows,
+        ins_total_residues,
+    };
+    Ok(())
+}
+
 fn decode_pvep_sparse_masks(
     bytes: &[u8],
     hdr: &ParsedPvepHeader,
     sparse_words_start: usize,
     sparse_cols_start: usize,
     sparse_slots_start: usize,
-) -> anyhow::Result<Vec<[SampledRowBitmask; 21]>> {
+) -> anyhow::Result<(Vec<[SampledRowBitmask; 21]>, Vec<ColumnInsertionCounts>)> {
     let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; hdr.c_len];
+    let mut col_ins_counts: Vec<ColumnInsertionCounts> = Vec::new();
     for idx in 0..hdr.nnz_masks {
         let col_idx = usize::from(read_u16_le(bytes, sparse_cols_start + idx * 2));
-        let slot = usize::from(bytes[sparse_slots_start + idx]);
-        if col_idx >= hdr.c_len || slot >= 21 {
+        let slot_u8 = bytes[sparse_slots_start + idx];
+        if col_idx >= hdr.c_len {
+            anyhow::bail!("PVEP sparse bitmask coordinate ({col_idx}, {slot_u8}) out of bounds");
+        }
+        let word_base = sparse_words_start + idx * hdr.words_per_mask * 8;
+        if slot_u8 == PVEP_INS_COUNTS_SLOT {
+            decode_pvep_ins_counts_entry(bytes, hdr, col_idx, word_base, &mut col_ins_counts)?;
+            continue;
+        }
+        let slot = usize::from(slot_u8);
+        if slot >= 21 {
             anyhow::bail!("PVEP sparse bitmask coordinate ({col_idx}, {slot}) out of bounds");
         }
         let mask = &mut col_residue_masks[col_idx][slot];
-        let word_base = sparse_words_start + idx * hdr.words_per_mask * 8;
         for w_idx in 0..hdr.words_per_mask {
             mask.0[w_idx] = read_u64_le(bytes, word_base + w_idx * 8);
         }
     }
-    Ok(col_residue_masks)
+    Ok((col_residue_masks, col_ins_counts))
 }
 
 fn decode_pvep_couplings(

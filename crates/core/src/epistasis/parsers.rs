@@ -197,14 +197,9 @@ pub fn parse_dms_window_spec(spec: &str) -> anyhow::Result<crate::types::Constru
 pub(super) fn format_top_defect(
     sites: &[ProjectedMutatedSite],
     worst_single: Option<ProjectedMutatedSite>,
-    worst_pair: Option<(ProjectedMutatedSite, ProjectedMutatedSite, f32)>,
     worst_indel: Option<ProjectedIndelDefect>,
 ) -> String {
-    let best_sub_score = worst_pair
-        .map(|(_, _, p)| p)
-        .into_iter()
-        .chain(worst_single.map(|s| s.indep_delta_e))
-        .fold(f32::INFINITY, f32::min);
+    let best_sub_score = worst_single.map_or(f32::INFINITY, |s| s.indep_delta_e);
     if let Some(indel) = worst_indel
         && (sites.is_empty() || indel.penalty_bits < best_sub_score)
     {
@@ -212,21 +207,6 @@ pub(super) fn format_top_defect(
     }
     if sites.is_empty() {
         return "WT".to_string();
-    }
-    if let Some((sa, sb, pair_score)) = worst_pair
-        && pair_score < worst_single.map_or(0.0, |s| s.indep_delta_e)
-    {
-        let pos_a = sa.display_pos_1based();
-        let pos_b = sb.display_pos_1based();
-        return format!(
-            "{}{}{}+{}{}{} ({pair_score:+.2})",
-            sa.wt_aa.to_char(),
-            pos_a,
-            sa.mut_aa.to_char(),
-            sb.wt_aa.to_char(),
-            pos_b,
-            sb.mut_aa.to_char(),
-        );
     }
     if let Some(single) = worst_single {
         return format!(

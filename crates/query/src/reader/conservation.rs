@@ -2,51 +2,301 @@
 //! (`pvault_query::reader::conservation`).
 
 use crate::reader::VaultReader;
-use pvault_codec::delta_codec::{DeltaDecodeContext, accumulate_record_column_counts_with_lut};
+use pvault_codec::delta_codec::{
+    CENTROID_GAP_BYTE, DeltaDecodeContext, accumulate_record_column_counts_with_lut,
+    decode_record_to_centroid_columns_with_lut_into,
+};
 use pvault_core::blosum::{BLOSUM62_BG_PROBS, blosum62_dirichlet_column_delta_e};
 use pvault_core::types::{
-    CentroidCol0, ClusterId, ClusterMemberRole, IdentityBucket, LogoResidueCount, Residue, SeqId,
+    CentroidCol0, ClusterId, ClusterMemberRole, LogoResidueCount, Residue, SeqId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
+use std::collections::HashMap;
 
 /// Minimum observed non-gap residues required in a column before `ConstructViolation` is emitted.
 pub const MIN_VIOLATION_NON_GAP_COUNT: u32 = 5;
 
-/// Calibrated per-bucket phylogenetic redundancy factors across [`IdentityBucket`]
-/// (`[<60% (Low), 60-79% (Medium), 80-94% (High), >=95% (VeryHigh)]` / `[Below50, B50To79, B80To89, B90Plus]`).
-pub const IDENTITY_BUCKET_REDUNDANCY_FACTORS: [f32; IdentityBucket::COUNT] =
-    [0.05, 0.12, 0.45, 0.80];
+/// Canonical Ekeberg et al. (2013) *Physical Review E* 87(1), 012707 sequence-reweighting
+/// identity threshold numerator (`4/5 = 0.80`, `INV-S3A-5`).
+pub const NEFF_EKEBERG_IDENTITY_NUMERATOR: u32 = 4;
 
-/// Computes the identity-bucket down-weighted effective sequence depth (`neff`, `neff_per_sqrt_len`)
-/// across the 4 [`IdentityBucket`] shells (`[0.05, 0.12, 0.45, 0.80]`).
+/// Canonical Ekeberg et al. (2013) sequence-reweighting identity threshold denominator (`4/5 = 0.80`).
+pub const NEFF_EKEBERG_IDENTITY_DENOMINATOR: u32 = 5;
+
+/// Maximum strided MSA rows decoded in-pass for single-cluster Ekeberg (2013) `Neff` (`INV-S3A-5`).
+pub const NEFF_EKEBERG_MAX_SAMPLED_ROWS: usize = 512;
+
+/// Minimum strided row sample floor on very long centroids so small/medium clusters stay exact.
+pub const NEFF_EKEBERG_MIN_SAMPLED_ROWS: usize = 128;
+
+/// Nominal L2-resident flat matrix byte budget (`512 KiB`) bounding single-cluster `Neff` work.
+pub const NEFF_EKEBERG_MATRIX_BUDGET_BYTES: usize = 524_288;
+
+/// Canonical gap / non-canonical sentinel boundary (`0..20` = canonical AA, `>= 20` = gap/ambiguous).
+const EKEBERG_CANONICAL_AA_COUNT: u8 = 20;
+
 #[inline]
-#[must_use]
-pub fn compute_weighted_neff(
-    bucket_counts: &[u32; IdentityBucket::COUNT],
-    mean_h: f32,
-    matched_seq_count: u32,
-    centroid_len: usize,
-) -> (f32, f32) {
-    if matched_seq_count == 0 || centroid_len == 0 {
-        return (0.0, 0.0);
+fn ekeberg_sample_cap_for_len(c_len: usize) -> usize {
+    NEFF_EKEBERG_MATRIX_BUDGET_BYTES
+        .checked_div(c_len)
+        .unwrap_or(NEFF_EKEBERG_MAX_SAMPLED_ROWS)
+        .clamp(NEFF_EKEBERG_MIN_SAMPLED_ROWS, NEFF_EKEBERG_MAX_SAMPLED_ROWS)
+}
+
+#[derive(Copy, Clone, Debug)]
+struct UniqueEkebergRow {
+    row_offset: usize,
+    non_gap_count: u32,
+    multiplicity: u32,
+}
+
+#[inline]
+fn hash_canonical_row(row: &[u8]) -> (u64, u32) {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut non_gap = 0u32;
+    for &b in row {
+        let norm = b.min(EKEBERG_CANONICAL_AA_COUNT);
+        non_gap += u32::from(norm < EKEBERG_CANONICAL_AA_COUNT);
+        hash ^= u64::from(norm);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let denom_h = 1.0 + mean_h.max(0.0);
-    let mut raw_neff = 0.0f32;
-    for (&cnt, &red_factor) in bucket_counts
-        .iter()
-        .zip(&IDENTITY_BUCKET_REDUNDANCY_FACTORS)
-    {
-        if cnt == 0 {
+    (hash, non_gap)
+}
+
+#[inline]
+fn canonical_rows_equal(a: &[u8], b: &[u8]) -> bool {
+    a.iter().zip(b.iter()).all(|(&lhs, &rhs)| {
+        lhs.min(EKEBERG_CANONICAL_AA_COUNT) == rhs.min(EKEBERG_CANONICAL_AA_COUNT)
+    })
+}
+
+fn coalesce_unique_canonical_rows(
+    flat_msa: &[u8],
+    n_rows: usize,
+    l_cols: usize,
+) -> (Vec<UniqueEkebergRow>, usize) {
+    let mut unique: Vec<UniqueEkebergRow> = Vec::with_capacity(n_rows.min(64));
+    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(n_rows.min(64));
+    let mut total_valid_rows = 0usize;
+
+    for r in 0..n_rows {
+        let row_offset = r * l_cols;
+        let row = &flat_msa[row_offset..row_offset + l_cols];
+        let (hash, non_gap_count) = hash_canonical_row(row);
+        if non_gap_count == 0 {
             continue;
         }
-        let n_f = cnt as f32;
-        let bucket_neff = n_f / (1.0 + red_factor * (n_f - 1.0) / denom_h);
-        raw_neff += bucket_neff.max(1.0);
+        total_valid_rows += 1;
+        let entry = buckets.entry(hash).or_default();
+        let mut matched_idx = None;
+        for &u_idx in entry.iter() {
+            let cand = unique[u_idx];
+            if cand.non_gap_count == non_gap_count
+                && canonical_rows_equal(row, &flat_msa[cand.row_offset..cand.row_offset + l_cols])
+            {
+                matched_idx = Some(u_idx);
+                break;
+            }
+        }
+        if let Some(u_idx) = matched_idx {
+            unique[u_idx].multiplicity = unique[u_idx].multiplicity.saturating_add(1);
+        } else {
+            let new_idx = unique.len();
+            unique.push(UniqueEkebergRow {
+                row_offset,
+                non_gap_count,
+                multiplicity: 1,
+            });
+            entry.push(new_idx);
+        }
     }
+    (unique, total_valid_rows)
+}
+
+/// Exact early-exit test for symmetric non-gap Jaccard identity `matches / union >= 4/5` (`INV-S3A-5`).
+///
+/// Exact pruning proofs:
+/// - Reject: `U = M + D` and final `M <= u_min`, so `5*M >= 4*(M + D) <=> M >= 4*D`; hence
+///   `4 * D > u_min` makes reaching `>= 0.80` mathematically impossible.
+/// - Accept: `U = u_s + u_t - shared_both <= u_s + u_t - M_k`, so `5*M_k >= 4*(u_s + u_t - M_k)`
+///   `<=> 9*M_k >= 4*(u_s + u_t)` guarantees `5*M_final >= 4*U_final` regardless of remaining columns.
+#[inline]
+fn ekeberg_pair_ge_80pct(row_s: &[u8], row_t: &[u8], u_s: u32, u_t: u32) -> bool {
+    let u_min = u_s.min(u_t);
+    let accept_rhs = u_s
+        .saturating_add(u_t)
+        .saturating_mul(NEFF_EKEBERG_IDENTITY_NUMERATOR);
+    let mut matches = 0u32;
+    let mut disagreements = 0u32;
+    let (chunks_s, rem_s) = row_s.as_chunks::<8>();
+    let (chunks_t, rem_t) = row_t.as_chunks::<8>();
+
+    for (cs, ct) in chunks_s.iter().zip(chunks_t.iter()) {
+        for k in 0..8 {
+            let a = cs[k];
+            let b = ct[k];
+            let a_ok = a < EKEBERG_CANONICAL_AA_COUNT;
+            let b_ok = b < EKEBERG_CANONICAL_AA_COUNT;
+            if a_ok && b_ok && a == b {
+                matches += 1;
+            } else if a_ok || b_ok {
+                disagreements += 1;
+            }
+        }
+        if disagreements.saturating_mul(NEFF_EKEBERG_IDENTITY_NUMERATOR) > u_min {
+            return false;
+        }
+        if matches
+            .saturating_mul(NEFF_EKEBERG_IDENTITY_NUMERATOR + NEFF_EKEBERG_IDENTITY_DENOMINATOR)
+            >= accept_rhs
+        {
+            return true;
+        }
+    }
+    for (&a, &b) in rem_s.iter().zip(rem_t.iter()) {
+        let a_ok = a < EKEBERG_CANONICAL_AA_COUNT;
+        let b_ok = b < EKEBERG_CANONICAL_AA_COUNT;
+        if a_ok && b_ok && a == b {
+            matches += 1;
+        } else if a_ok || b_ok {
+            disagreements += 1;
+        }
+    }
+    let union = matches.saturating_add(disagreements);
+    union > 0
+        && matches.saturating_mul(NEFF_EKEBERG_IDENTITY_DENOMINATOR)
+            >= union.saturating_mul(NEFF_EKEBERG_IDENTITY_NUMERATOR)
+}
+
+fn compute_unique_row_neighbor_counts(
+    flat_msa: &[u8],
+    l_cols: usize,
+    unique: &[UniqueEkebergRow],
+) -> Vec<u32> {
+    let u_len = unique.len();
+    let eval_upper_row = |u: usize, neighbors: &mut [u32]| {
+        let row_u_meta = unique[u];
+        let row_u = &flat_msa[row_u_meta.row_offset..row_u_meta.row_offset + l_cols];
+        let u_s = row_u_meta.non_gap_count;
+        let mult_u = row_u_meta.multiplicity;
+        neighbors[u] = neighbors[u].saturating_add(mult_u);
+        for v in (u + 1)..u_len {
+            let row_v_meta = unique[v];
+            let u_t = row_v_meta.non_gap_count;
+            let u_min = u_s.min(u_t);
+            let u_max = u_s.max(u_t);
+            if u_min.saturating_mul(NEFF_EKEBERG_IDENTITY_DENOMINATOR)
+                < u_max.saturating_mul(NEFF_EKEBERG_IDENTITY_NUMERATOR)
+            {
+                continue;
+            }
+            let row_v = &flat_msa[row_v_meta.row_offset..row_v_meta.row_offset + l_cols];
+            if ekeberg_pair_ge_80pct(row_u, row_v, u_s, u_t) {
+                neighbors[u] = neighbors[u].saturating_add(row_v_meta.multiplicity);
+                neighbors[v] = neighbors[v].saturating_add(mult_u);
+            }
+        }
+    };
+
+    if u_len >= 128 {
+        (0..u_len)
+            .into_par_iter()
+            .fold(
+                || vec![0u32; u_len],
+                |mut local, u| {
+                    eval_upper_row(u, &mut local);
+                    local
+                },
+            )
+            .reduce(
+                || vec![0u32; u_len],
+                |mut a, b| {
+                    for (dst, src) in a.iter_mut().zip(b) {
+                        *dst = dst.saturating_add(src);
+                    }
+                    a
+                },
+            )
+    } else {
+        let mut neighbors = vec![0u32; u_len];
+        for u in 0..u_len {
+            eval_upper_row(u, &mut neighbors);
+        }
+        neighbors
+    }
+}
+
+/// Computes exact Ekeberg et al. (2013) *Physical Review E* 87(1), 012707 Eq. 5 effective
+/// sequence depth (`M_eff = sum(1 / m_s)`) at `80%` (`4/5`) symmetric non-gap Jaccard
+/// identity over a flat row-major `n_rows × l_cols` canonical AA matrix (`0..20` = canonical AA,
+/// `>= 20` = gap/non-canonical), with bit-exact `N!`-permutation invariance (`INV-S3A-5`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Effective sequence count M_eff <= n_rows fits cleanly in finite f32"
+)]
+pub fn compute_ekeberg_neff(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> f32 {
+    if n_rows == 0 || l_cols == 0 || flat_msa.len() < n_rows.saturating_mul(l_cols) {
+        return 0.0;
+    }
+    let (unique, total_valid_rows) = coalesce_unique_canonical_rows(flat_msa, n_rows, l_cols);
+    if total_valid_rows == 0 {
+        return 0.0;
+    }
+    if unique.len() == 1 {
+        return 1.0;
+    }
+
+    let neighbors = compute_unique_row_neighbor_counts(flat_msa, l_cols, &unique);
+    let mut count_by_m = vec![0u32; total_valid_rows + 1];
+    for (row_meta, &m_u) in unique.iter().zip(neighbors.iter()) {
+        let m_idx = usize::try_from(m_u)
+            .unwrap_or(total_valid_rows)
+            .clamp(1, total_valid_rows);
+        count_by_m[m_idx] = count_by_m[m_idx].saturating_add(row_meta.multiplicity);
+    }
+
+    let mut m_eff = 0.0f64;
+    for (m, &cnt) in count_by_m.iter().enumerate().skip(1) {
+        if cnt > 0 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "Neighbor cardinality m <= n_rows fits losslessly in f64 mantissa"
+            )]
+            {
+                m_eff += f64::from(cnt) / (m as f64);
+            }
+        }
+    }
+    m_eff as f32
+}
+
+/// Computes `(neff, neff_per_sqrt_len)` from a flat sampled MSA matrix under Ekeberg et al. (2013)
+/// 80%-identity reweighting, clamping non-empty clades to `[1.0, matched_seq_count]` (`INV-S3A-5`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Cluster sequence counts and centroid length fit cleanly in f32 for Neff ratios"
+)]
+pub fn compute_ekeberg_neff_and_per_sqrt_len(
+    flat_msa: &[u8],
+    n_rows: usize,
+    l_cols: usize,
+    matched_seq_count: u32,
+) -> (f32, f32) {
+    if matched_seq_count == 0 || l_cols == 0 {
+        return (0.0, 0.0);
+    }
+    let raw_neff = if matched_seq_count == 1 || n_rows <= 1 {
+        1.0
+    } else {
+        compute_ekeberg_neff(flat_msa, n_rows, l_cols)
+    };
     let clamped_neff = raw_neff.clamp(1.0, matched_seq_count as f32);
-    let per_sqrt = clamped_neff / (centroid_len.max(1) as f32).sqrt();
+    let per_sqrt = clamped_neff / (l_cols.max(1) as f32).sqrt();
     (clamped_neff, per_sqrt)
 }
 
@@ -381,39 +631,26 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             });
         }
 
-        // Compute identity-bucket weighted effective MSA depth (Neff)
-        let mut bucket_counts = [0u32; IdentityBucket::COUNT];
-        for &raw_id in &matched_ids {
-            let pct_id = if raw_id == meta.first_seq_id {
-                100
-            } else {
-                SeqId::new(raw_id)
-                    .and_then(|sid| view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, sid))
-                    .map_or(100, |e| e.pct_id_to_centroid)
-            };
-            let b = IdentityBucket::from_pct_id(pct_id).as_usize();
-            bucket_counts[b] = bucket_counts[b].saturating_add(1);
-        }
+        let ConservationSinglePassFold {
+            match_diff,
+            mut col_counts,
+            sampled_rows_flat,
+            sampled_valid_count,
+        } = fold_counts_and_neff_sample(self, &view, cluster_id, &meta, &profile, &matched_ids)?;
 
-        let (match_diff, mut col_counts) = fold_reduce_cluster_column_counts(
-            self,
-            &view,
-            cluster_id,
-            &meta,
-            &profile,
-            &matched_ids,
-        )?;
-
-        let (mut columns, entropy_sum) = finalize_column_stats_from_counts(
+        let (mut columns, _) = finalize_column_stats_from_counts(
             &profile.residues,
             &match_diff,
             &mut col_counts,
             matched_seq_count,
         );
 
-        let mean_h = entropy_sum / (c_len.max(1) as f32);
-        let (neff, neff_per_sqrt_len) =
-            compute_weighted_neff(&bucket_counts, mean_h, matched_seq_count, c_len);
+        let (neff, neff_per_sqrt_len) = compute_ekeberg_neff_and_per_sqrt_len(
+            &sampled_rows_flat,
+            sampled_valid_count,
+            c_len,
+            matched_seq_count,
+        );
         let foldability_tier = FoldabilityTier::from_neff(neff);
 
         // Finalize per-column DMS landscape with effective column depth `M_eff_i = neff * occupancy_i`
@@ -464,59 +701,201 @@ pub(super) fn finalize_column_stats_from_counts(
     (columns, entropy_sum)
 }
 
-fn fold_reduce_cluster_column_counts<S: VaultStorage>(
+struct ConservationSinglePassFold {
+    match_diff: Vec<i32>,
+    col_counts: Vec<[u32; Residue::COUNT]>,
+    sampled_rows_flat: Vec<u8>,
+    sampled_valid_count: usize,
+}
+
+struct ConservationFoldCtx<'a> {
+    view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    cluster_id: ClusterId,
+    meta: &'a pvault_core::types::RawClusterMeta,
+    profile: &'a crate::reader::CentroidProfile,
+    block_bytes: &'a [u8],
+    tables: &'a pvault_codec::tables::FrozenStaticCdfTables,
+    luts: &'a pvault_codec::tables::StaticDecodeLutTables,
+}
+
+impl ConservationFoldCtx<'_> {
+    fn decode_sampled_row(
+        &self,
+        raw_id: u32,
+        row_cols: &mut [u8],
+        counts: &mut [[u32; Residue::COUNT]],
+    ) -> bool {
+        let Some((entry, role)) = SeqId::new(raw_id).and_then(|seq_id| {
+            self.view
+                .resolve_cluster_member(self.cluster_id, self.meta, seq_id)
+        }) else {
+            return false;
+        };
+        match role {
+            ClusterMemberRole::Centroid => {
+                row_cols.copy_from_slice(pvault_core::simd::residue_slice_as_u8(
+                    &self.profile.residues,
+                ));
+                for (col_cnt, &res) in counts.iter_mut().zip(self.profile.residues.iter()) {
+                    col_cnt[res.as_usize()] += 1;
+                }
+                true
+            }
+            ClusterMemberRole::DeltaRecord { .. } => {
+                let Some(rec) = role.slice_from_block(self.block_bytes) else {
+                    return false;
+                };
+                let ctx = DeltaDecodeContext {
+                    tables: self.tables,
+                    luts: self.luts,
+                    centroid: &self.profile.residues,
+                    col_entropy_bins: &self.profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                if decode_record_to_centroid_columns_with_lut_into(&ctx, rec, row_cols).is_err() {
+                    return false;
+                }
+                for (col_cnt, &byte) in counts.iter_mut().zip(row_cols.iter()) {
+                    let aa_idx = usize::from(byte);
+                    if aa_idx < Residue::COUNT {
+                        col_cnt[aa_idx] += 1;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn accumulate_unsampled_row(
+        &self,
+        raw_id: u32,
+        diff: &mut [i32],
+        counts: &mut [[u32; Residue::COUNT]],
+    ) {
+        let Some((entry, role)) = SeqId::new(raw_id).and_then(|seq_id| {
+            self.view
+                .resolve_cluster_member(self.cluster_id, self.meta, seq_id)
+        }) else {
+            return;
+        };
+        match role {
+            ClusterMemberRole::Centroid => {
+                diff[0] += 1;
+                diff[self.profile.residues.len()] -= 1;
+            }
+            ClusterMemberRole::DeltaRecord { .. } => {
+                if let Some(rec) = role.slice_from_block(self.block_bytes) {
+                    let ctx = DeltaDecodeContext {
+                        tables: self.tables,
+                        luts: self.luts,
+                        centroid: &self.profile.residues,
+                        col_entropy_bins: &self.profile.entropy_bins,
+                        pct_id_to_centroid: entry.pct_id_to_centroid,
+                    };
+                    let _ = accumulate_record_column_counts_with_lut(&ctx, rec, diff, counts);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+const fn neff_strided_sample_index(slot_idx: usize, total: usize, n_sampled: usize) -> usize {
+    if total <= n_sampled {
+        slot_idx
+    } else {
+        (slot_idx * total) / n_sampled
+    }
+}
+
+fn compact_valid_sampled_rows(
+    sampled_cols: Vec<u8>,
+    sampled_valid: &[u8],
+    c_len: usize,
+) -> (Vec<u8>, usize) {
+    let valid_count = sampled_valid.iter().filter(|&&v| v != 0).count();
+    if valid_count == sampled_valid.len() {
+        return (sampled_cols, valid_count);
+    }
+    let mut compacted = Vec::with_capacity(valid_count * c_len);
+    for (row, &is_valid) in sampled_cols.chunks_exact(c_len).zip(sampled_valid) {
+        if is_valid != 0 {
+            compacted.extend_from_slice(row);
+        }
+    }
+    (compacted, valid_count)
+}
+
+fn fold_counts_and_neff_sample<S: VaultStorage>(
     reader: &VaultReader<S>,
     view: &pvault_storage::format::PinnedIndexView<'_>,
     cluster_id: ClusterId,
     meta: &pvault_core::types::RawClusterMeta,
     profile: &crate::reader::CentroidProfile,
     matched_ids: &[u32],
-) -> anyhow::Result<(Vec<i32>, Vec<[u32; Residue::COUNT]>)> {
+) -> anyhow::Result<ConservationSinglePassFold> {
     let c_len = profile.residues.len();
-    let extent = meta
-        .delta_extent()
-        .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-    let block_bytes = reader.storage().fetch_extent(extent)?;
-    let tables = &view.header().global_rans_cdfs;
-    let luts = reader.decode_luts();
+    let block_bytes = if meta.member_count > 1 {
+        let extent = meta
+            .delta_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+        reader.storage().fetch_extent(extent)?
+    } else {
+        bytes::Bytes::new()
+    };
+    let fold_ctx = ConservationFoldCtx {
+        view,
+        cluster_id,
+        meta,
+        profile,
+        block_bytes: &block_bytes,
+        tables: &view.header().global_rans_cdfs,
+        luts: reader.decode_luts(),
+    };
 
+    let total = matched_ids.len();
+    if total == 1 {
+        let mut diff = vec![0i32; c_len + 1];
+        let mut counts = vec![[0u32; Residue::COUNT]; c_len];
+        fold_ctx.accumulate_unsampled_row(matched_ids[0], &mut diff, &mut counts);
+        return Ok(ConservationSinglePassFold {
+            match_diff: diff,
+            col_counts: counts,
+            sampled_rows_flat: Vec::new(),
+            sampled_valid_count: 1,
+        });
+    }
+
+    let n_sampled = total.min(ekeberg_sample_cap_for_len(c_len));
+    let mut sampled_cols = vec![CENTROID_GAP_BYTE; n_sampled * c_len];
+    let mut sampled_valid = vec![0u8; n_sampled];
     let min_grain = pvault_storage::config::PvaultResourceConfig::global()
         .query
         .rayon_grain_for_centroid_len(c_len);
+    let chunk_stride = (total / n_sampled.max(1)).max(1);
+    let slot_grain = (min_grain / chunk_stride).max(1);
 
-    Ok(matched_ids
-        .par_iter()
-        .with_min_len(min_grain)
+    let (match_diff, col_counts) = (0..n_sampled)
+        .into_par_iter()
+        .zip(sampled_cols.par_chunks_mut(c_len))
+        .zip(sampled_valid.par_iter_mut())
+        .with_min_len(slot_grain)
         .fold(
             || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
-            |(mut diff, mut counts), &raw_id| {
-                if let Some(seq_id) = SeqId::new(raw_id)
-                    && let Some((entry, role)) =
-                        view.resolve_cluster_member(cluster_id, meta, seq_id)
-                {
-                    match role {
-                        ClusterMemberRole::Centroid => {
-                            diff[0] += 1;
-                            diff[c_len] -= 1;
-                        }
-                        ClusterMemberRole::DeltaRecord { .. } => {
-                            if let Some(rec) = role.slice_from_block(&block_bytes) {
-                                let ctx = DeltaDecodeContext {
-                                    tables,
-                                    luts,
-                                    centroid: &profile.residues,
-                                    col_entropy_bins: &profile.entropy_bins,
-                                    pct_id_to_centroid: entry.pct_id_to_centroid,
-                                };
-                                let _ = accumulate_record_column_counts_with_lut(
-                                    &ctx,
-                                    rec,
-                                    &mut diff,
-                                    &mut counts,
-                                );
-                            }
-                        }
-                    }
+            |(mut diff, mut counts), ((slot_idx, row_cols), valid_slot)| {
+                let start_idx = neff_strided_sample_index(slot_idx, total, n_sampled);
+                let end_idx = if slot_idx + 1 < n_sampled {
+                    neff_strided_sample_index(slot_idx + 1, total, n_sampled)
+                } else {
+                    total
+                };
+                *valid_slot = u8::from(fold_ctx.decode_sampled_row(
+                    matched_ids[start_idx],
+                    row_cols,
+                    &mut counts,
+                ));
+                for &raw_id in &matched_ids[start_idx + 1..end_idx] {
+                    fold_ctx.accumulate_unsampled_row(raw_id, &mut diff, &mut counts);
                 }
                 (diff, counts)
             },
@@ -530,7 +909,16 @@ fn fold_reduce_cluster_column_counts<S: VaultStorage>(
                 }
                 (diff_a, counts_a)
             },
-        ))
+        );
+
+    let (sampled_rows_flat, sampled_valid_count) =
+        compact_valid_sampled_rows(sampled_cols, &sampled_valid, c_len);
+    Ok(ConservationSinglePassFold {
+        match_diff,
+        col_counts,
+        sampled_rows_flat,
+        sampled_valid_count,
+    })
 }
 
 #[cfg(test)]
@@ -544,42 +932,130 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn test_rm50_neff_identity_bucket_downweighting_monotonicity() {
-        let mean_h = 0.5f32;
-        let c_len = 100usize;
+    fn test_ekeberg_neff_clones_mixtures_paralog_burst_permutation_and_monotonicity() {
+        let l_cols = 40usize;
+        let base: Vec<u8> = (0..l_cols)
+            .map(|c| u8::try_from(c % 20).expect("mod 20 fits u8"))
+            .collect();
 
-        // 100 sequences concentrated in >= 90% / VeryHigh bucket (red_factor = 0.80)
-        let (neff_b90_plus, _) = compute_weighted_neff(&[0, 0, 0, 100], mean_h, 100, c_len);
-        // 100 sequences distributed across <50%/Low (0.05) and 50-79%/Medium (0.12) buckets
-        let (neff_diverged, _) = compute_weighted_neff(&[50, 50, 0, 0], mean_h, 100, c_len);
-
+        // 1. 100 identical clones -> exact Neff == 1.0
+        let mut clones_100 = Vec::with_capacity(100 * l_cols);
+        for _ in 0..100 {
+            clones_100.extend_from_slice(&base);
+        }
+        let neff_clones = compute_ekeberg_neff(&clones_100, 100, l_cols);
         assert!(
-            neff_b90_plus < 5.0,
-            "Expected tight >=90% cluster to have strongly down-weighted Neff, got {neff_b90_plus}"
-        );
-        assert!(
-            neff_diverged > 20.0,
-            "Expected diverged <80% cluster to retain high Neff, got {neff_diverged}"
-        );
-        assert!(
-            neff_b90_plus * 5.0 < neff_diverged,
-            "Expected >=90% bucket cluster Neff ({neff_b90_plus}) to be < 1/5th of diverged cluster Neff ({neff_diverged})"
+            (neff_clones - 1.0).abs() < 1e-6,
+            "100 identical clones must yield Neff == 1.0, got {neff_clones}"
         );
         assert_eq!(
-            FoldabilityTier::from_neff(neff_b90_plus),
+            FoldabilityTier::from_neff(neff_clones),
             FoldabilityTier::InsufficientShallow
         );
+
+        // 2. 100 identical clones + 19 pairwise-diverged (< 80% id) homologs -> exact Neff == 20.0
+        let mut mixture = clones_100.clone();
+        for k in 1..=19usize {
+            for col in 0..l_cols {
+                mixture.push(u8::try_from((col + k) % 20).expect("mod 20 fits u8"));
+            }
+        }
+        let neff_mix = compute_ekeberg_neff(&mixture, 119, l_cols);
+        assert!(
+            (neff_mix - 20.0).abs() < 1e-5,
+            "100 clones + 19 diverse <80%-id homologs must yield Neff == 20.0, got {neff_mix}"
+        );
         assert_eq!(
-            FoldabilityTier::from_neff(neff_diverged),
+            FoldabilityTier::from_neff(neff_mix),
             FoldabilityTier::ModerateConfidence
         );
 
-        // Verify strict ordering across all 4 individual buckets
-        let (n0, _) = compute_weighted_neff(&[100, 0, 0, 0], mean_h, 100, c_len);
-        let (n1, _) = compute_weighted_neff(&[0, 100, 0, 0], mean_h, 100, c_len);
-        let (n2, _) = compute_weighted_neff(&[0, 0, 100, 0], mean_h, 100, c_len);
-        let (n3, _) = compute_weighted_neff(&[0, 0, 0, 100], mean_h, 100, c_len);
-        assert!(n0 > n1 && n1 > n2 && n2 > n3);
+        // 3. Zero paralog-burst inflation: 1 centroid + 100 identical copies of a 50%-id paralog -> exact Neff == 2.0
+        let mut paralog = base.clone();
+        for slot in paralog.iter_mut().take(l_cols / 2) {
+            *slot = (*slot + 1) % 20;
+        }
+        let mut paralog_burst = Vec::with_capacity(101 * l_cols);
+        paralog_burst.extend_from_slice(&base);
+        for _ in 0..100 {
+            paralog_burst.extend_from_slice(&paralog);
+        }
+        let neff_paralog = compute_ekeberg_neff(&paralog_burst, 101, l_cols);
+        assert!(
+            (neff_paralog - 2.0).abs() < 1e-6,
+            "1 centroid + 100 identical 50%-id paralog clones must yield Neff == 2.0, got {neff_paralog}"
+        );
+
+        // 4. Bit-exact permutation invariance across reversed and interleaved row orderings
+        let mut rev_mix = Vec::with_capacity(mixture.len());
+        for r in (0..119).rev() {
+            rev_mix.extend_from_slice(&mixture[r * l_cols..(r + 1) * l_cols]);
+        }
+        let mut stride_mix = Vec::with_capacity(mixture.len());
+        for step in 0..119 {
+            let r = (step * 37 + 11) % 119;
+            stride_mix.extend_from_slice(&mixture[r * l_cols..(r + 1) * l_cols]);
+        }
+        assert_eq!(
+            neff_mix.to_bits(),
+            compute_ekeberg_neff(&rev_mix, 119, l_cols).to_bits()
+        );
+        assert_eq!(
+            neff_mix.to_bits(),
+            compute_ekeberg_neff(&stride_mix, 119, l_cols).to_bits()
+        );
+    }
+
+    #[test]
+    fn test_ekeberg_neff_monotonicity_rayon_path_and_degenerates() {
+        let l_cols = 40usize;
+        let base: Vec<u8> = (0..l_cols)
+            .map(|c| u8::try_from(c % 20).expect("mod 20 fits u8"))
+            .collect();
+
+        // 1. Monotonic non-decreasing Neff across sequence divergence and exact 80% (4/5) boundary
+        let build_diverged_pair = |diffs: usize| -> Vec<u8> {
+            let mut msa = Vec::with_capacity(2 * l_cols);
+            msa.extend_from_slice(&base);
+            let mut other = base.clone();
+            for slot in other.iter_mut().take(diffs) {
+                *slot = (*slot + 1) % 20;
+            }
+            msa.extend_from_slice(&other);
+            msa
+        };
+        let n_100 = compute_ekeberg_neff(&build_diverged_pair(0), 2, l_cols);
+        let n_85 = compute_ekeberg_neff(&build_diverged_pair(6), 2, l_cols);
+        let n_80 = compute_ekeberg_neff(&build_diverged_pair(8), 2, l_cols); // 32/40 == 0.80 -> neighbor
+        let n_77 = compute_ekeberg_neff(&build_diverged_pair(9), 2, l_cols); // 31/40 == 0.775 < 0.80 -> distinct
+        let n_50 = compute_ekeberg_neff(&build_diverged_pair(20), 2, l_cols);
+        assert!((n_100 - 1.0).abs() < 1e-6);
+        assert!((n_85 - 1.0).abs() < 1e-6);
+        assert!((n_80 - 1.0).abs() < 1e-6);
+        assert!((n_77 - 2.0).abs() < 1e-6);
+        assert!((n_50 - 2.0).abs() < 1e-6);
+        assert!(n_100 <= n_85 && n_85 <= n_80 && n_80 < n_77 && n_77 <= n_50);
+
+        // 6. Parallel Rayon path (`unique_rows == 160 >= 128`) and degenerate inputs
+        let mut diverse_160 = Vec::with_capacity(160 * l_cols);
+        for r in 0..160usize {
+            let mut x = (r as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+            for _ in 0..l_cols {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                let aa = u8::try_from((x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) % 20)
+                    .expect("mod 20 fits u8");
+                diverse_160.push(aa);
+            }
+        }
+        let neff_160 = compute_ekeberg_neff(&diverse_160, 160, l_cols);
+        assert!((155.0..=160.0).contains(&neff_160), "got {neff_160}");
+        assert_eq!(compute_ekeberg_neff(&[], 0, l_cols), 0.0);
+        let all_x = vec![Residue::X.as_u8(); 10 * l_cols];
+        assert_eq!(compute_ekeberg_neff(&all_x, 10, l_cols), 0.0);
+        let (clamped_x, _) = compute_ekeberg_neff_and_per_sqrt_len(&all_x, 10, l_cols, 10);
+        assert_eq!(clamped_x, 1.0);
     }
 
     #[test]

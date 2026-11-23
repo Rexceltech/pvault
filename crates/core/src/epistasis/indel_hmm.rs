@@ -6,7 +6,7 @@
 //! `O(L)` pass over `col_residue_masks` with zero `PVEP` v2 or `.pvault` wire format changes.
 
 use super::msa_mi::SampledRowBitmask;
-use super::{NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS};
+use super::{NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS, canonical_aa_index};
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS, PSI_BLAST_DIRICHLET_BETA};
 use crate::types::{CentroidCol, Construct, ConstructPos1, FrameProjection, Residue};
 
@@ -54,8 +54,71 @@ const NORMALIZED_BG_PROBS_20: [f32; 20] = {
     out
 };
 
+/// Empirical internal MSA insertion counts observed after a match column across sampled rows
+/// (`8 bytes/col`, `INV-S3A-3`).
+///
+/// Canonical invariant: `ins_open_rows <= sampled_rows` (`<= 1024`), and either
+/// `(ins_open_rows == 0 && ins_total_residues == 0)` or
+/// `(ins_open_rows > 0 && ins_total_residues >= u32::from(ins_open_rows))`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColumnInsertionCounts {
+    /// Number of sampled rows that opened an internal insertion immediately after this column (`M_c -> I_c`).
+    pub ins_open_rows: u16,
+    /// Total inserted residues across those `ins_open_rows` events (`c_II = total - open`, `c_IM = open`).
+    pub ins_total_residues: u32,
+}
+
+impl ColumnInsertionCounts {
+    /// Records one internal insertion event of length `run_len >= 1` for a single sampled row.
+    #[inline]
+    pub fn record_event(&mut self, run_len: u32) {
+        if run_len == 0 {
+            return;
+        }
+        self.ins_open_rows = self.ins_open_rows.saturating_add(1);
+        self.ins_total_residues = self.ins_total_residues.saturating_add(run_len);
+    }
+
+    /// Clamps counts against `sampled_rows` while preserving the canonical
+    /// `ins_total_residues >= ins_open_rows` invariant.
+    #[inline]
+    #[must_use]
+    pub fn clamp_to_sampled_rows(self, sampled_rows: u16) -> Self {
+        let open = self.ins_open_rows.min(sampled_rows);
+        if open == 0 {
+            Self::default()
+        } else {
+            Self {
+                ins_open_rows: open,
+                ins_total_residues: self.ins_total_residues.max(u32::from(open)),
+            }
+        }
+    }
+}
+
+/// Normalizes a per-column insertion count vector so that all-zero or `sampled_rows == 0` tables
+/// store an empty `Vec::new()` (guaranteeing canonical `PartialEq` and zero wire overhead).
+#[must_use]
+pub(super) fn normalize_column_insertion_counts(
+    mut counts: Vec<ColumnInsertionCounts>,
+    c_len: usize,
+    sampled_rows: u16,
+) -> Vec<ColumnInsertionCounts> {
+    if c_len == 0 || sampled_rows == 0 || counts.is_empty() {
+        return Vec::new();
+    }
+    counts.resize(c_len, ColumnInsertionCounts::default());
+    let mut any_nonzero = false;
+    for entry in &mut counts {
+        *entry = entry.clamp_to_sampled_rows(sampled_rows);
+        any_nonzero |= entry.ins_open_rows > 0;
+    }
+    if any_nonzero { counts } else { Vec::new() }
+}
+
 /// Per-column Durbin et al. (1998) profile-HMM occupancy, transition, and information-content
-/// parameters hoisted in `O(L)` from `col_residue_masks` (`24 B/col`, `INV-EPISTASIS-HMM-INDEL-1`).
+/// parameters hoisted in `O(L)` from `col_residue_masks` and empirical `ColumnInsertionCounts`
+/// (`36 B/col`, `INV-EPISTASIS-HMM-INDEL-1`, `INV-S3A-3`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ColumnIndelProfile {
     /// Smoothed match-state occupancy `occ_c` in `(0, 1)`.
@@ -70,6 +133,12 @@ pub struct ColumnIndelProfile {
     pub junction_co_occ: f32,
     /// Column relative entropy `I_c = D_KL(p_hat_c || q_BLOSUM62) >= 0` (bits).
     pub match_info_bits: f32,
+    /// Empirical insertion-open log-odds `min(0.0, log2(a_MI(c) / (1 - a_MI(c)))) <= 0` (bits).
+    pub ins_open_bits: f32,
+    /// Empirical insertion-extend log-odds `log2(a_II(c)) < 0` (bits).
+    pub ins_extend_bits: f32,
+    /// Empirical insertion-close log-odds `log2(a_IM(c)) < 0` (bits).
+    pub ins_close_bits: f32,
 }
 
 /// Internal construct insertion run strictly bounded by two aligned centroid match columns
@@ -170,10 +239,9 @@ fn compute_column_match_info_bits(
         }
         s_eff * (n_m as f32)
     } else {
-        let wt_idx = centroid_aa.as_usize();
-        if wt_idx >= 20 {
+        let Some(wt_idx) = canonical_aa_index(centroid_aa) else {
             return 0.0;
-        }
+        };
         freqs[wt_idx] = 1.0;
         0.0
     };
@@ -203,7 +271,44 @@ fn compute_column_match_info_bits(
     }
 }
 
-/// Hoists the flat 1D `Vec<ColumnIndelProfile>` table in a single $O(L)$ pass over `col_residue_masks`.
+/// Computes Dirichlet-smoothed Durbin (1998) Plan-7 column-specific insertion transition log-odds
+/// `(ins_open_bits, ins_extend_bits, ins_close_bits)` in `f64` precision (`INV-S3A-3`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Clamped log2 probabilities in [-40.0, 0.0] bits fit cleanly in finite f32"
+)]
+fn compute_column_insertion_bits(
+    cur_n_m: u32,
+    ins: ColumnInsertionCounts,
+    s_eff: f64,
+) -> (f32, f32, f32) {
+    let beta = f64::from(HMM_TRANS_DIRICHLET_BETA);
+    let prior_mi = f64::from(HMM_PRIOR_MI);
+    let prior_ii = f64::from(HMM_PRIOR_II);
+
+    let c_mi = u32::from(ins.ins_open_rows).min(cur_n_m);
+    let eff_n_m = s_eff * f64::from(cur_n_m);
+    let eff_c_mi = s_eff * f64::from(c_mi);
+    let a_mi = ((eff_c_mi + beta * prior_mi) / (eff_n_m + beta)).clamp(1e-12, 1.0 - 1e-12);
+    let a_mm_ins = (1.0 - a_mi).max(1e-12);
+    let ins_open_bits = (a_mi / a_mm_ins).log2().min(0.0) as f32;
+
+    let c_im = u32::from(ins.ins_open_rows);
+    let c_total = ins.ins_total_residues.max(c_im);
+    let c_ii = c_total - c_im;
+    let eff_n_i = s_eff * f64::from(c_total);
+    let eff_c_ii = s_eff * f64::from(c_ii);
+    let a_ii = ((eff_c_ii + beta * prior_ii) / (eff_n_i + beta)).clamp(1e-6, 1.0 - 1e-6);
+    let a_im = 1.0 - a_ii;
+    let ins_extend_bits = a_ii.log2() as f32;
+    let ins_close_bits = a_im.log2() as f32;
+    (ins_open_bits, ins_extend_bits, ins_close_bits)
+}
+
+/// Hoists the flat 1D `Vec<ColumnIndelProfile>` table in a single $O(L)$ pass over
+/// `col_residue_masks` and empirical `col_ins_counts` (`INV-EPISTASIS-HMM-INDEL-1`, `INV-S3A-3`).
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
@@ -212,6 +317,7 @@ fn compute_column_match_info_bits(
 pub(super) fn hoist_column_indel_profiles(
     centroid_residues: &[Residue],
     col_residue_masks: &[[SampledRowBitmask; 21]],
+    col_ins_counts: &[ColumnInsertionCounts],
     sampled_rows: u16,
     effective_neff: f32,
 ) -> Vec<ColumnIndelProfile> {
@@ -223,6 +329,7 @@ pub(super) fn hoist_column_indel_profiles(
     let n_u32 = u32::from(sampled_rows);
     let n_f = f32::from(sampled_rows);
     let s_eff = effective_count_scale(sampled_rows, effective_neff);
+    let s_eff_f64 = f64::from(s_eff);
     let n_eff_total = s_eff * n_f;
     let inv_occ_denom = 1.0 / (n_eff_total + HMM_OCC_CONCENTRATION);
     let prior_dd_mm_bits = (HMM_PRIOR_DD / HMM_PRIOR_MM).log2().min(0.0);
@@ -281,6 +388,14 @@ pub(super) fn hoist_column_indel_profiles(
             )
         };
 
+        let ins_counts = col_ins_counts
+            .get(col_idx)
+            .copied()
+            .unwrap_or_default()
+            .clamp_to_sampled_rows(sampled_rows);
+        let (ins_open_bits, ins_extend_bits, ins_close_bits) =
+            compute_column_insertion_bits(cur_n_m, ins_counts, s_eff_f64);
+
         let match_info_bits = col_masks.map_or(0.0, |m| {
             compute_column_match_info_bits(m, valid_mask, centroid_aa, cur_n_m, s_eff)
         });
@@ -292,6 +407,9 @@ pub(super) fn hoist_column_indel_profiles(
             del_close_bits,
             junction_co_occ,
             match_info_bits,
+            ins_open_bits,
+            ins_extend_bits,
+            ins_close_bits,
         });
         prev_mask = cur_mask;
         prev_n_m = cur_n_m;
@@ -325,58 +443,19 @@ pub(super) fn score_deletion_run(
     penalty.min(0.0)
 }
 
-/// Evaluates the closed-form Durbin et al. (1998) profile-HMM log-odds penalty (bits, $\le -1.0$)
-/// for an internal insertion of `span.inserted_len >= 1` construct residues strictly between
-/// aligned flanking match columns `span.left_col` and `span.right_col` (`INV-EPISTASIS-HMM-INDEL-MONOTONIC-2`).
+/// Evaluates the closed-form Durbin et al. (1998) Ch. 5 Plan-7 profile-HMM log-odds penalty
+/// (bits, strictly `< 0.0`) for an internal insertion of `span.inserted_len >= 1` construct
+/// residues immediately following match column `span.left_col` (`INV-S3A-3`).
+#[inline]
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Masked row counts <= 1024 fit losslessly in f32 mantissa"
-)]
-pub(super) fn score_internal_insertion(
-    profiles: &[ColumnIndelProfile],
-    col_residue_masks: &[[SampledRowBitmask; 21]],
-    sampled_rows: u16,
-    effective_neff: f32,
-    span: IndelRunSpan,
-) -> f32 {
-    let k = usize::from(span.inserted_len);
-    if k == 0 || span.left_col >= span.right_col || span.right_col >= profiles.len() {
+pub(super) fn score_internal_insertion(profiles: &[ColumnIndelProfile], span: IndelRunSpan) -> f32 {
+    if span.inserted_len == 0 || span.left_col >= span.right_col || span.right_col >= profiles.len()
+    {
         return 0.0;
     }
-    let f_cont = if span.right_col == span.left_col + 1 {
-        profiles[span.right_col].junction_co_occ
-    } else if sampled_rows > 0 {
-        let valid_mask = valid_rows_mask(sampled_rows);
-        let left_m = col_residue_masks
-            .get(span.left_col)
-            .map_or_else(SampledRowBitmask::default, |m| {
-                mask_and(m[NON_GAP_BITMASK_SLOT], valid_mask)
-            });
-        let right_m = col_residue_masks
-            .get(span.right_col)
-            .map_or_else(SampledRowBitmask::default, |m| {
-                mask_and(m[NON_GAP_BITMASK_SLOT], valid_mask)
-            });
-        (left_m.and_popcnt(right_m) as f32) / f32::from(sampled_rows)
-    } else {
-        1.0
-    };
-    let f_gap = (1.0 - f_cont).clamp(0.0, 1.0);
-    let n_eff = effective_count_scale(sampled_rows, effective_neff) * f32::from(sampled_rows);
-    let denom = n_eff + HMM_TRANS_DIRICHLET_BETA;
-    let a_mi = (n_eff * f_gap + HMM_TRANS_DIRICHLET_BETA * HMM_PRIOR_MI) / denom;
-    let a_mm_ins = (1.0 - a_mi).max(1e-12);
-    let open_bits = (a_mi.max(1e-12) / a_mm_ins).log2().min(0.0);
-    let close_bits = HMM_PRIOR_IM.log2();
-    let extend_bits = f32::from(span.inserted_len - 1) * HMM_PRIOR_II.log2();
-
-    let left_p = profiles[span.left_col];
-    let right_p = profiles[span.right_col];
-    let mean_occ = f32::midpoint(left_p.match_occupancy, right_p.match_occupancy);
-    let mean_info = f32::midpoint(left_p.match_info_bits, right_p.match_info_bits);
-
-    (open_bits + close_bits + extend_bits - mean_occ * mean_info).min(close_bits)
+    let prof = profiles[span.left_col];
+    let extend_bits = f32::from(span.inserted_len - 1) * prof.ins_extend_bits;
+    (prof.ins_open_bits + extend_bits + prof.ins_close_bits).min(prof.ins_close_bits)
 }
 
 /// Projected column residues, `1-based` construct positions, and internal insertion runs

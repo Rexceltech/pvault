@@ -105,11 +105,14 @@ fn build_deep_polymorphic_stockholm_cluster(
             if protected_cols0.contains(&col) {
                 continue;
             }
-            if (col + row * 7) % 19 == 0 {
-                let cand = alts[(col + row) % alts.len()];
-                if cand != *slot {
-                    *slot = cand;
-                }
+            if (col + row) % 3 == 0 {
+                let idx = (col + row * 5) % alts.len();
+                let cand = if alts[idx] == *slot {
+                    alts[(idx + 1) % alts.len()]
+                } else {
+                    alts[idx]
+                };
+                *slot = cand;
             }
         }
         let s_str = String::from_utf8(s).expect("ascii");

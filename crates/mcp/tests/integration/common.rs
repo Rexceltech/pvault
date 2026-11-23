@@ -49,7 +49,10 @@ pub(super) fn build_wave4_mcp_server(
     for row in 0..36usize {
         let mut tail = String::with_capacity(42);
         for pos in 0..42usize {
-            let idx = (row * 7 + pos * 3 + (row * pos) % 5) % alphabet.len();
+            let mix = ((row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (pos as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            .rotate_left(17);
+            let idx = usize::try_from(mix % (alphabet.len() as u64)).unwrap_or(0);
             tail.push(alphabet[idx] as char);
         }
         let full = format!("{conserved_head}{tail}");

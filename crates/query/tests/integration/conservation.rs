@@ -286,3 +286,150 @@ fn test_storage_discovery_and_epistasis_asr_invariants() {
     assert_eq!(asr.ancestral_fasta_sequence.len(), 12);
     assert!(asr.mean_posterior_prob > 0.5 && asr.mean_posterior_prob <= 1.0);
 }
+
+fn s3a_base40_seq() -> String {
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    (0..40)
+        .map(|i| alphabet[(i * 3 + 1) % 20] as char)
+        .collect()
+}
+
+#[test]
+fn test_s3a_vault_ekeberg_neff_clones_mixtures_and_paralog_burst() {
+    use std::fmt::Write as _;
+
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let base40 = s3a_base40_seq();
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID Clones100\n#=GF AC PF88001.1\n");
+    for i in 0..100 {
+        let _ = writeln!(sto, "C0_{i:03}/1-40 {base40}");
+    }
+    sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID ClonesPlusDiverse\n#=GF AC PF88002.1\n");
+    for i in 0..100 {
+        let _ = writeln!(sto, "C1_CLONE_{i:03}/1-40 {base40}");
+    }
+    for k in 1..=19 {
+        let div: String = (0..40)
+            .map(|i| alphabet[((i * 3 + 1) + k) % 20] as char)
+            .collect();
+        let _ = writeln!(sto, "C1_DIV_{k:02}/1-40 {div}");
+    }
+    sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID ParalogBurst\n#=GF AC PF88003.1\n");
+    let _ = writeln!(sto, "C2_CENT/1-40 {base40}");
+    let paralog40: String = (0..40)
+        .map(|i| {
+            let idx = (i * 3 + 1) % 20;
+            alphabet[if i < 20 { (idx + 1) % 20 } else { idx }] as char
+        })
+        .collect();
+    for i in 0..100 {
+        let _ = writeln!(sto, "C2_PARA_{i:03}/1-40 {paralog40}");
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vault_path = tmp.path().join("s3a_neff.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+    writer.finish(&vault_path).unwrap();
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap();
+    let prof0 = reader
+        .compute_filtered_column_profile(ClusterId::new(0).unwrap(), None)
+        .unwrap();
+    let prof1 = reader
+        .compute_filtered_column_profile(ClusterId::new(1).unwrap(), None)
+        .unwrap();
+    let prof2 = reader
+        .compute_filtered_column_profile(ClusterId::new(2).unwrap(), None)
+        .unwrap();
+    assert!(
+        (prof0.neff - 1.0).abs() < 1e-5,
+        "clones neff={}",
+        prof0.neff
+    );
+    assert!((prof1.neff - 20.0).abs() < 1e-4, "mix neff={}", prof1.neff);
+    assert!(
+        (prof2.neff - 2.0).abs() < 1e-5,
+        "paralog burst neff={}",
+        prof2.neff
+    );
+}
+
+#[test]
+fn test_s3a_vault_empirical_plan7_insertions_and_pvep_roundtrip() {
+    use pvault_core::epistasis::{HoistedClusterEpistasisTable, encode_epistasis_table_binary};
+    use std::fmt::Write as _;
+
+    // 40-aa family where all 40 cols have 100% match occupancy, 15/40 (< 50% consensus) members carry a 3-aa
+    // internal loop insertion after col 20 (plus leading/trailing overhangs ignored), and col 10 has 0 insertions.
+    let base40 = s3a_base40_seq();
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID LoopInsertionFam\n#=GF AC PF88004.1\n");
+    let _ = writeln!(sto, "INS_00/1-40 ..{}...{}..", &base40[..21], &base40[21..]);
+    for i in 1..40 {
+        if i <= 15 {
+            let _ = writeln!(
+                sto,
+                "INS_{i:02}/1-47 aa{}ggg{}tt",
+                &base40[..21],
+                &base40[21..]
+            );
+        } else {
+            let _ = writeln!(
+                sto,
+                "INS_{i:02}/1-40 ..{}...{}..",
+                &base40[..21],
+                &base40[21..]
+            );
+        }
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vault_path = tmp.path().join("s3a_ins.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+    writer.finish(&vault_path).unwrap();
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap();
+    let cid = ClusterId::new(0).unwrap();
+    let prof = reader.compute_filtered_column_profile(cid, None).unwrap();
+    let hoisted = reader
+        .build_hoisted_epistasis_table(cid, &prof, None, None)
+        .unwrap()
+        .with_effective_neff(40.0);
+    let ins_counts = hoisted.column_insertion_counts();
+    assert_eq!(ins_counts.len(), 40);
+    assert_eq!(ins_counts[20].ins_open_rows, 15);
+    assert_eq!(ins_counts[20].ins_total_residues, 45);
+    assert_eq!(ins_counts[10].ins_open_rows, 0);
+    assert_eq!(ins_counts[0].ins_open_rows, 0);
+    assert_eq!(ins_counts[39].ins_open_rows, 0);
+
+    let wt = reader.unpack_centroid_profile(cid).unwrap().residues;
+    let make_ins = |after_col: usize| -> Vec<Residue> {
+        let mut s = wt[..=after_col].to_vec();
+        s.extend_from_slice(&[Residue::G, Residue::G, Residue::G]);
+        s.extend_from_slice(&wt[(after_col + 1)..]);
+        s
+    };
+    let fit_loop = hoisted.evaluate_construct_residues(&make_ins(20));
+    let fit_core = hoisted.evaluate_construct_residues(&make_ins(10));
+    assert!(
+        fit_loop.delta_e_indep > fit_core.delta_e_indep + 4.0,
+        "Empirical loop insertion ({}) must be strongly milder than core insertion ({})",
+        fit_loop.delta_e_indep,
+        fit_core.delta_e_indep
+    );
+    assert_eq!(fit_loop.delta_e_epistatic.to_bits(), 0.0f32.to_bits());
+    assert_eq!(fit_core.delta_e_epistatic.to_bits(), 0.0f32.to_bits());
+
+    let wire = encode_epistasis_table_binary(&hoisted);
+    let decoded = HoistedClusterEpistasisTable::decode_wire_bytes(&wire).unwrap();
+    assert_eq!(decoded, hoisted);
+    let fit_loop_decoded = decoded.evaluate_construct_residues(&make_ins(20));
+    assert_eq!(
+        fit_loop_decoded.delta_e_indep.to_bits(),
+        fit_loop.delta_e_indep.to_bits()
+    );
+}
