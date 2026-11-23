@@ -330,13 +330,13 @@ pub(super) fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixtur
     );
     partial_p3d.rep_residues.clone_from(&dag1);
     let (_, mut full_hoisted) = build_single_sequence_clade_and_hoisted(&dag1);
-    full_hoisted.sampled_rows = 16;
+    full_hoisted.sampled_rows = 24;
     let cid = ClusterId::new(1).expect("valid cid");
     let full_clade = pvault_query::reader::CladeConservationProfile {
         cluster_id: cid,
-        matched_seq_count: 20,
-        total_cluster_seqs: 20,
-        neff: 15.0,
+        matched_seq_count: 30,
+        total_cluster_seqs: 30,
+        neff: 25.0,
         neff_per_sqrt_len: 1.5,
         foldability_tier: pvault_query::reader::FoldabilityTier::InsufficientShallow,
         centroid_residues: dag1.clone(),
@@ -345,12 +345,12 @@ pub(super) fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixtur
             .enumerate()
             .map(|(idx, &r)| {
                 let mut counts = [0u32; Residue::COUNT];
-                counts[r.as_usize()] = 8;
-                counts[Residue::E.as_usize()] += 12;
+                counts[r.as_usize()] = 12;
+                counts[Residue::E.as_usize()] += 18;
                 pvault_query::reader::ColumnConservationStats::from_counts(
                     CentroidCol0::try_from_usize(idx).expect("col"),
                     &counts,
-                    20,
+                    30,
                     r,
                 )
             })

@@ -92,9 +92,11 @@ fn is_manganese_cation(code: CofactorCode) -> bool {
     matches!(code.as_str(), "MN" | "MN3")
 }
 
+/// Canonical axial protein ligands coordinating heme/porphyrin iron (`His`, `Cys` [P450/NOS],
+/// `Tyr` [catalase], and `Met` [cytochrome *c* `Met80`]; Bowman & Bren 2008; Poulos 2014).
 #[inline]
 const fn is_heme_axial_ligand(res: Residue) -> bool {
-    matches!(res, Residue::C | Residue::H)
+    matches!(res, Residue::C | Residue::H | Residue::Y | Residue::M)
 }
 
 /// Maximum pairwise $C_\beta\text{–}C_\beta$ distance (`10.50 Å`) from a shared donor anchor for a

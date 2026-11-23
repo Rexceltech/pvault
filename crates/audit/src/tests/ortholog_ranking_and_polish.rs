@@ -430,6 +430,7 @@ fn build_disordered_overhang_crop_fixture(
         interchain_disulfide_mask: vec![false; seq_len],
         cofactor_pocket_mask: vec![false; seq_len],
         verified_3d_cofactors: Vec::new(),
+        has_shared_3d_co_complex: false,
     };
     let base_crop = SolubleCoreCropDto {
         recommended_span: ConstructSpan1::from_raw_1based(
@@ -462,6 +463,7 @@ fn partial_trim_stop_reason_transparency_for_non_3d_anchors_and_clean_core_trims
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         has_signal_peptide: false,
         base_crop: base_crop.clone(),
+        pre_abstention_reason: None,
         spine: &clean_spine,
         clade_profile: None,
         aligned_query_cols: None,
@@ -497,6 +499,7 @@ fn partial_trim_stop_reason_transparency_for_non_3d_anchors_and_clean_core_trims
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         has_signal_peptide: false,
         base_crop: base_crop.clone(),
+        pre_abstention_reason: None,
         spine: &clean_spine,
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned_cols),
@@ -531,6 +534,7 @@ fn partial_trim_stop_reason_transparency_for_interface_cofactor_coiled_coil_and_
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         has_signal_peptide: false,
         base_crop: base_crop.clone(),
+        pre_abstention_reason: None,
         spine: &iface_spine,
         clade_profile: None,
         aligned_query_cols: None,
@@ -574,6 +578,7 @@ fn partial_trim_stop_reason_transparency_for_interface_cofactor_coiled_coil_and_
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         has_signal_peptide: false,
         base_crop: cc_crop,
+        pre_abstention_reason: None,
         spine: &core_spine,
         clade_profile: None,
         aligned_query_cols: None,

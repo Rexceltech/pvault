@@ -5,6 +5,8 @@
 //! modular and well under the 900-line ceiling.
 
 use super::cys_metal::{IndexedCys, effective_cys_metal_sep, evaluate_disulfide_pair_candidate};
+use super::dto::CysRedoxState;
+use super::saturating_1based_u16;
 use crate::nerf::{BackboneResidueAtoms, cross, dist_sq, dot, sub};
 use crate::sidechain::HisDonorAtoms;
 use pvault_core::types::PolymerGapRun;
@@ -623,4 +625,146 @@ pub(super) fn solve_clique_metal_center(
         }
     }
     best_err
+}
+
+pub(super) struct MetalCliqueCommitState<'a> {
+    pub(super) nodes: &'a [MetalLigandNode],
+    pub(super) assigned: &'a mut [bool],
+    pub(super) per_residue_state: &'a mut [Option<CysRedoxState>],
+    pub(super) coordinated_atom_indices: &'a mut Vec<usize>,
+    pub(super) clique_spans_1based: &'a mut Vec<[u16; 2]>,
+    pub(super) metal_cys_count: &'a mut u16,
+}
+
+fn commit_disjoint_metal_cliques<const K: usize>(
+    mut candidates: Vec<(f32, [usize; K])>,
+    state: &mut MetalCliqueCommitState<'_>,
+) {
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, group) in candidates {
+        if group.iter().all(|&u| {
+            !state.assigned[u]
+                && (!state.nodes[u].is_cys
+                    || state.per_residue_state[state.nodes[u].seq_idx].is_none())
+        }) {
+            let mut min_pos = u16::MAX;
+            let mut max_pos = 0u16;
+            for u in group {
+                state.assigned[u] = true;
+                let idx = state.nodes[u].seq_idx;
+                let pos_1based = saturating_1based_u16(idx);
+                min_pos = min_pos.min(pos_1based);
+                max_pos = max_pos.max(pos_1based);
+                state.coordinated_atom_indices.push(idx);
+                if state.nodes[u].is_cys {
+                    state.per_residue_state[idx] = Some(CysRedoxState::MetalCoordinated);
+                    *state.metal_cys_count = state.metal_cys_count.saturating_add(1);
+                }
+            }
+            if min_pos <= max_pos {
+                state.clique_spans_1based.push([min_pos, max_pos]);
+            }
+        }
+    }
+}
+
+pub(super) struct LigandAdjacencyCsr {
+    offsets: Vec<usize>,
+    data: Vec<usize>,
+    edge_mat: Vec<bool>,
+}
+
+pub(super) fn build_ligand_adjacency_csr(nodes: &[MetalLigandNode]) -> LigandAdjacencyCsr {
+    let m = nodes.len();
+    let mut offsets = Vec::with_capacity(m + 1);
+    offsets.push(0);
+    let mut data = Vec::new();
+    let mut edge_mat = vec![false; m * m];
+    for u in 0..m {
+        for v in (u + 1)..m {
+            if passes_metal_backbone_prefilter(&nodes[u], &nodes[v]) {
+                data.push(v);
+                edge_mat[u * m + v] = true;
+                edge_mat[v * m + u] = true;
+            }
+        }
+        offsets.push(data.len());
+    }
+    LigandAdjacencyCsr {
+        offsets,
+        data,
+        edge_mat,
+    }
+}
+
+pub(super) fn detect_metal_cliques_4(
+    atoms: &[BackboneResidueAtoms],
+    gap_runs: &[PolymerGapRun],
+    csr: &LigandAdjacencyCsr,
+    state: &mut MetalCliqueCommitState<'_>,
+) {
+    let nodes = state.nodes;
+    let m = nodes.len();
+    let mut cliques4: Vec<(f32, [usize; 4])> = Vec::new();
+    for u0 in 0..m {
+        let nbrs = &csr.data[csr.offsets[u0]..csr.offsets[u0 + 1]];
+        for (p1, &u1) in nbrs.iter().enumerate() {
+            for (p2, &u2) in nbrs.iter().enumerate().skip(p1 + 1) {
+                if !csr.edge_mat[u1 * m + u2] {
+                    continue;
+                }
+                for &u3 in nbrs.iter().skip(p2 + 1) {
+                    if csr.edge_mat[u1 * m + u3]
+                        && csr.edge_mat[u2 * m + u3]
+                        && let Some(err) = solve_clique_metal_center(
+                            atoms,
+                            gap_runs,
+                            &[&nodes[u0], &nodes[u1], &nodes[u2], &nodes[u3]],
+                        )
+                    {
+                        cliques4.push((err, [u0, u1, u2, u3]));
+                    }
+                }
+            }
+        }
+    }
+    commit_disjoint_metal_cliques(cliques4, state);
+}
+
+pub(super) fn detect_metal_cliques_3(
+    atoms: &[BackboneResidueAtoms],
+    gap_runs: &[PolymerGapRun],
+    csr: &LigandAdjacencyCsr,
+    state: &mut MetalCliqueCommitState<'_>,
+) {
+    let nodes = state.nodes;
+    let m = nodes.len();
+    let is_avail = |u: usize, st: &MetalCliqueCommitState<'_>| {
+        !st.assigned[u] && (!nodes[u].is_cys || st.per_residue_state[nodes[u].seq_idx].is_none())
+    };
+    let mut cliques3: Vec<(f32, [usize; 3])> = Vec::new();
+    for u0 in 0..m {
+        if !is_avail(u0, state) {
+            continue;
+        }
+        let nbrs = &csr.data[csr.offsets[u0]..csr.offsets[u0 + 1]];
+        for (p1, &u1) in nbrs.iter().enumerate() {
+            if !is_avail(u1, state) {
+                continue;
+            }
+            for &u2 in nbrs.iter().skip(p1 + 1) {
+                if is_avail(u2, state)
+                    && csr.edge_mat[u1 * m + u2]
+                    && let Some(err) = solve_clique_metal_center(
+                        atoms,
+                        gap_runs,
+                        &[&nodes[u0], &nodes[u1], &nodes[u2]],
+                    )
+                {
+                    cliques3.push((err, [u0, u1, u2]));
+                }
+            }
+        }
+    }
+    commit_disjoint_metal_cliques(cliques3, state);
 }

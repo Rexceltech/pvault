@@ -17,7 +17,7 @@ use crate::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };
 use crate::surface_and_rescue::{
-    AfdbDisorderTrack, DualTrackTemplateResolveSpec, MsaAtomConservationCtx, PROSS_MIN_NEFF,
+    AfdbDisorderTrack, DualTrackTemplateResolveSpec, MIN_PROSS_MSA_NEFF, MsaAtomConservationCtx,
     ProssRescueAbstention, SerpRescueAbstention, build_single_sequence_clade_and_hoisted,
     build_window_3d_metal_masks_and_atom_seq, filter_pross_proposals_colloidal_safe,
     filter_serp_patches_colloidal_safe, project_msa_cys_his_freq_to_atoms,
@@ -617,7 +617,7 @@ fn merge_composite_pross_mutations(
                 sampled_rows: max_shallow_rows,
             }),
             Some(format!(
-                "Clade evolutionary depth across projected domains is too shallow for PROSS PSSM rescue (max Neff = {:.1} < {PROSS_MIN_NEFF:.1}); PROSS mutations skipped.",
+                "Clade evolutionary depth across projected domains is too shallow for PROSS PSSM rescue (max Neff = {:.1} < {MIN_PROSS_MSA_NEFF:.1}); PROSS mutations skipped.",
                 max_shallow_neff.max(1.0)
             )),
         );
@@ -678,6 +678,8 @@ struct CompositeDomainRescueAccumulator {
     all_ranked_pross: Vec<pvault_3d::ProssRescueMutationDto>,
     serp_depth: CompositeSerpDepthSummary,
     any_pross_qualified: bool,
+    max_shallow_pross_neff: f32,
+    max_shallow_pross_rows: u16,
 }
 
 impl Default for CompositeDomainRescueAccumulator {
@@ -693,7 +695,21 @@ impl Default for CompositeDomainRescueAccumulator {
                 max_shallow_rows: 0,
             },
             any_pross_qualified: false,
+            max_shallow_pross_neff: 0.0,
+            max_shallow_pross_rows: 0,
         }
+    }
+}
+
+fn update_max_shallow_depth(max_neff: &mut f32, max_rows: &mut u16, neff: f32, sampled_rows: u16) {
+    let is_deeper = match neff.total_cmp(max_neff) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => sampled_rows > *max_rows,
+        std::cmp::Ordering::Less => false,
+    };
+    if is_deeper {
+        *max_neff = neff;
+        *max_rows = sampled_rows;
     }
 }
 
@@ -718,6 +734,12 @@ fn accumulate_single_domain_rescue_tracks(
     let deep_clade = has_real_clade
         && DeepCladeEvidence::try_new(clade_profile.neff, usize::from(hoisted.sampled_rows))
             .is_some();
+    let deep_pross = has_real_clade
+        && crate::chain_eval::ProssDeepCladeEvidence::try_new(
+            clade_profile.neff,
+            usize::from(hoisted.sampled_rows),
+        )
+        .is_some();
 
     let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &active_3d[..atoms0.len().min(active_3d.len())],
@@ -732,7 +754,6 @@ fn accumulate_single_domain_rescue_tracks(
         construct_topology_exclude_mask: Some(inp.full_topo_mask),
         atom_topology_exclude_mask: Some(&dom.atom_topo_mask),
         metal_coordinated_construct_positions: Some(inp.merged_metal_positions),
-        intent: inp.intent,
     });
 
     if dom.fold_authority != GlobularFoldAuthority::NonGlobularExtended {
@@ -751,26 +772,29 @@ fn accumulate_single_domain_rescue_tracks(
             }
         }
     }
+    if !deep_clade && has_real_clade {
+        update_max_shallow_depth(
+            &mut acc.serp_depth.max_shallow_neff,
+            &mut acc.serp_depth.max_shallow_rows,
+            clade_profile.neff,
+            hoisted.sampled_rows,
+        );
+    }
 
-    if deep_clade {
+    if deep_pross {
         acc.any_pross_qualified = true;
         acc.all_ranked_pross
             .extend(pvault_3d::propose_pross_surface_rescue_ranked(
                 &dom.per_res,
                 &priors,
             ));
-    } else if has_real_clade
-        && match clade_profile
-            .neff
-            .total_cmp(&acc.serp_depth.max_shallow_neff)
-        {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => hoisted.sampled_rows > acc.serp_depth.max_shallow_rows,
-            std::cmp::Ordering::Less => false,
-        }
-    {
-        acc.serp_depth.max_shallow_neff = clade_profile.neff;
-        acc.serp_depth.max_shallow_rows = hoisted.sampled_rows;
+    } else if has_real_clade {
+        update_max_shallow_depth(
+            &mut acc.max_shallow_pross_neff,
+            &mut acc.max_shallow_pross_rows,
+            clade_profile.neff,
+            hoisted.sampled_rows,
+        );
     }
 }
 
@@ -792,8 +816,8 @@ fn evaluate_composite_multidomain_rescue(
     let (pross_rescue_mutations, pross_abstention, rescue_note) = merge_composite_pross_mutations(
         acc.all_ranked_pross,
         acc.any_pross_qualified,
-        acc.serp_depth.max_shallow_neff,
-        acc.serp_depth.max_shallow_rows,
+        acc.max_shallow_pross_neff,
+        acc.max_shallow_pross_rows,
         serp_abstention,
         inp,
     );
@@ -1070,6 +1094,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             })
         });
 
+        let apo_mode = pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
+            p3d.resolved_3d
+                .structure_source
+                .is_some_and(pvault_core::types::StructureSource::is_experimental),
+            &p3d.resolved_3d.bound_cofactors,
+        );
         let (per_res, summary) = pvault_3d::compute_spatial_conservation_hse_sap_in::<
             pvault_core::types::ModelAtom,
         >(&pvault_3d::HseSapInput {
@@ -1090,6 +1120,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             native_residues: (!dom.proj.is_identity).then_some(p3d.active_3d_residues()),
             msa_metal_ligand_conservation,
             interchain_disulfide_mask: Some(&atom_ic_ss_mask),
+            apo_metal_trilateration_mode: apo_mode,
         });
 
         accumulate_window_cys_and_tail(&dom, shared, &per_res, acc);

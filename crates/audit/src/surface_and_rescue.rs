@@ -50,11 +50,15 @@ pub struct PreparedCluster3dConstructAudit {
     pub soluble_core_crop: SolubleCoreCropDto,
 }
 
-/// Minimum effective MSA depth (`Neff`) required to emit Goldenzweig et al. (2016) PROSS
-/// surface-solubilizing point mutations (`INV-SCI-EXTERNAL-ORACLE-1`). Below `5.0`, the
-/// `alpha = 10 / (eff_depth + 10)` blend in `projection.rs` is `>= 67%` generic `State3Di-v2`
-/// background prior (`91%` on a `Neff = 1.0` singleton), producing unvalidated pseudocount noise.
-pub(crate) const PROSS_MIN_NEFF: f32 = 5.0;
+/// Minimum effective MSA depth (`Neff >= 5.0`) required for general evolutionary conservation,
+/// twilight-zone clade validation, and Goldschmidt et al. (2007) `SERp` patch conservation
+/// (`DeepCladeEvidence`, `INV-W4A-7`).
+pub(crate) const CLADE_MIN_NEFF: f32 = 5.0;
+
+/// Minimum effective MSA depth (`Neff >= 20.0`) required to emit Goldenzweig et al. (2016)
+/// *Mol. Cell* 63:337–346 PROSS surface-solubilizing point mutations without synthetic 3Di
+/// pseudocount priors (`INV-S3B-PROSS-DEPTH-AND-REBASE-1`).
+pub(crate) const MIN_PROSS_MSA_NEFF: f32 = 20.0;
 
 /// Single-source-of-truth abstention state recorded by the 3D PROSS rescue evaluator so
 /// `PROSS_RESCUE_SKIPPED` diagnostics match actual mutation gating across multi-cluster sums,
@@ -254,6 +258,38 @@ struct SpineMetalDisulfidePrep {
     anchors: Vec<ProtectedCoreAnchor>,
 }
 
+fn apply_propagated_metal_cys_to_masks(
+    proj: &AtomConstructProjection,
+    propagated_metal_cys_construct_indices: &[usize],
+    seq_len_u16: u16,
+    motif_metal_ligand_mask: &mut [bool],
+    motif_binuclear_ligand_mask: &mut [bool],
+    anchors: &mut Vec<ProtectedCoreAnchor>,
+) {
+    if propagated_metal_cys_construct_indices.is_empty() {
+        return;
+    }
+    let mark_binuclear = propagated_metal_cys_construct_indices.len() >= 4;
+    let mut prop_q_positions_1b: Vec<u16> =
+        Vec::with_capacity(propagated_metal_cys_construct_indices.len());
+    for &q_idx in propagated_metal_cys_construct_indices {
+        if let Some(a_idx) = proj.construct_to_atom.get(q_idx).copied().flatten() {
+            if let Some(slot) = motif_metal_ligand_mask.get_mut(a_idx) {
+                *slot = true;
+            }
+            if mark_binuclear && let Some(slot) = motif_binuclear_ligand_mask.get_mut(a_idx) {
+                *slot = true;
+            }
+        }
+        if let Ok(q1) = u16::try_from(q_idx + 1) {
+            prop_q_positions_1b.push(q1);
+        }
+    }
+    for [s1, e1] in pvault_3d::partition_metal_positions_into_knuckle_spans(&prop_q_positions_1b) {
+        anchors.push(ProtectedCoreAnchor::metal_cluster(s1, e1, seq_len_u16));
+    }
+}
+
 fn collect_3d_spine_metal_and_disulfide_masks(
     p3d_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
@@ -285,29 +321,23 @@ fn collect_3d_spine_metal_and_disulfide_masks(
             anchors: &mut anchors,
         },
     );
-    if !propagated_metal_cys_construct_indices.is_empty() {
-        let mark_binuclear = propagated_metal_cys_construct_indices.len() >= 4;
-        let mut prop_q_positions_1b: Vec<u16> =
-            Vec::with_capacity(propagated_metal_cys_construct_indices.len());
-        for &q_idx in propagated_metal_cys_construct_indices {
-            if let Some(a_idx) = proj.construct_to_atom.get(q_idx).copied().flatten() {
-                if let Some(slot) = motif_metal_ligand_mask.get_mut(a_idx) {
-                    *slot = true;
-                }
-                if mark_binuclear && let Some(slot) = motif_binuclear_ligand_mask.get_mut(a_idx) {
-                    *slot = true;
-                }
-            }
-            if let Ok(q1) = u16::try_from(q_idx + 1) {
-                prop_q_positions_1b.push(q1);
-            }
-        }
-        for [s1, e1] in
-            pvault_3d::partition_metal_positions_into_knuckle_spans(&prop_q_positions_1b)
-        {
-            anchors.push(ProtectedCoreAnchor::metal_cluster(s1, e1, seq_len_u16));
-        }
-    }
+    apply_propagated_metal_cys_to_masks(
+        proj,
+        propagated_metal_cys_construct_indices,
+        seq_len_u16,
+        &mut motif_metal_ligand_mask,
+        &mut motif_binuclear_ligand_mask,
+        &mut anchors,
+    );
+    let apo_mode = pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
+        p3d_ctx
+            .resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental),
+        &p3d_ctx.resolved_3d.bound_cofactors,
+    );
+    let refutation_only =
+        apo_mode == pvault_3d::hse::ApoMetalTrilaterationMode::DisabledExperimentalHolo;
     // Step 2 (`INV-A2-1`): Chain-wide oxidized covalent SG-SG disulfide mask (excluding verified
     // PV3DCOF1 holo ligands, respecting `native_residues`) guards 1D apo metal motif corroboration
     // against stealing interleaved cross-partner disulfides (e.g. EGF/TNFR ladders).
@@ -318,6 +348,7 @@ fn collect_3d_spine_metal_and_disulfide_masks(
             polymer_gap_runs: gap_runs,
             chi_frame: Some(&p3d_ctx.resolved_3d.ensemble.state0),
             native_residues: native_res,
+            apo_metal_trilateration_mode: apo_mode,
             ..pvault_3d::HseSapInput::new(atoms0)
         },
         Some(&motif_metal_ligand_mask),
@@ -328,6 +359,7 @@ fn collect_3d_spine_metal_and_disulfide_masks(
         proj,
         atoms0,
         seq_len_u16,
+        refutation_only,
         &mut ApoMetalCorroborationOut {
             sg_disulfide_cys_mask: &sg_disulfide_cys_mask,
             motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
@@ -336,25 +368,28 @@ fn collect_3d_spine_metal_and_disulfide_masks(
             anchors: &mut anchors,
         },
     );
-    corroborate_3d_hx3h_metal_spans(
-        construct_residues,
-        seq_for_audit,
-        proj,
-        (atoms0, gap_runs),
-        seq_len_u16,
-        &mut Hx3hCorroborationOut {
-            sg_disulfide_cys_mask: &sg_disulfide_cys_mask,
-            motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
-            verified_3d_hx3h_spans: &mut verified_3d_hx3h_spans,
-            anchors: &mut anchors,
-        },
-    );
+    if !refutation_only {
+        corroborate_3d_hx3h_metal_spans(
+            construct_residues,
+            seq_for_audit,
+            proj,
+            (atoms0, gap_runs),
+            seq_len_u16,
+            &mut Hx3hCorroborationOut {
+                sg_disulfide_cys_mask: &sg_disulfide_cys_mask,
+                motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
+                verified_3d_hx3h_spans: &mut verified_3d_hx3h_spans,
+                anchors: &mut anchors,
+            },
+        );
+    }
     append_3d_holo_metal_and_disulfide_anchors(
         p3d_ctx,
         seq_for_audit,
         (&motif_metal_ligand_mask, &motif_binuclear_ligand_mask),
         proj,
         seq_len_u16,
+        apo_mode,
         &mut anchors,
     );
     SpineMetalDisulfidePrep {
@@ -1143,6 +1178,7 @@ fn corroborate_3d_apo_metal_spans(
     proj: &AtomConstructProjection,
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
     seq_len_u16: u16,
+    refutation_only: bool,
     out: &mut ApoMetalCorroborationOut<'_>,
 ) {
     for span in metal_spans {
@@ -1151,6 +1187,9 @@ fn corroborate_3d_apo_metal_spans(
                 if any_atom_is_covalent_sg_disulfide(&chosen_atoms, out.sg_disulfide_cys_mask) {
                     out.refuted_3d_metal_spans
                         .push((span.motif_id, [span.start_pos, span.end_pos]));
+                    continue;
+                }
+                if refutation_only {
                     continue;
                 }
                 let is_binuc = span.is_binuclear();
@@ -1176,6 +1215,9 @@ fn corroborate_3d_apo_metal_spans(
                 if any_atom_is_covalent_sg_disulfide(&mapped_partial, out.sg_disulfide_cys_mask) {
                     out.refuted_3d_metal_spans
                         .push((span.motif_id, [span.start_pos, span.end_pos]));
+                    continue;
+                }
+                if refutation_only {
                     continue;
                 }
                 let is_binuc = span.is_binuclear();
@@ -1275,6 +1317,7 @@ fn append_3d_holo_metal_and_disulfide_anchors(
     (motif_metal_ligand_mask, motif_binuclear_ligand_mask): (&[bool], &[bool]),
     proj: &AtomConstructProjection,
     seq_len_u16: u16,
+    apo_mode: pvault_3d::hse::ApoMetalTrilaterationMode,
     anchors: &mut Vec<ProtectedCoreAnchor>,
 ) {
     let atoms0 = &p3d_ctx.atoms0;
@@ -1291,6 +1334,7 @@ fn append_3d_holo_metal_and_disulfide_anchors(
                 polymer_gap_runs: gap_runs,
                 chi_frame: Some(&p3d_ctx.resolved_3d.ensemble.state0),
                 native_residues: native_res,
+                apo_metal_trilateration_mode: apo_mode,
                 ..pvault_3d::HseSapInput::new(atoms0)
             },
         );
@@ -1600,7 +1644,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             construct_topology_exclude_mask: construct_topo_opt,
             atom_topology_exclude_mask: atom_topo_opt,
             metal_coordinated_construct_positions: metal_pos_opt,
-            intent: ctx_3d.intent,
         });
 
         let (serp_patches, serp_abstention) =
@@ -1757,6 +1800,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
         let native_res = (!proj.is_identity).then_some(p3d_ctx.active_3d_residues());
+        let apo_mode = pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
+            p3d_ctx
+                .resolved_3d
+                .structure_source
+                .is_some_and(pvault_core::types::StructureSource::is_experimental),
+            &p3d_ctx.resolved_3d.bound_cofactors,
+        );
         let (per_res, s) = pvault_3d::compute_spatial_conservation_hse_sap_in::<
             pvault_core::types::ModelAtom,
         >(&pvault_3d::HseSapInput {
@@ -1775,6 +1825,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             native_residues: native_res,
             msa_metal_ligand_conservation,
             interchain_disulfide_mask: atom_interchain_ss_mask.as_deref(),
+            apo_metal_trilateration_mode: apo_mode,
         });
         finalize_cys_tail_and_surface_assembly(
             eval_in,
@@ -2422,8 +2473,11 @@ fn evaluate_pross_with_depth_gate(
             Some(note),
         );
     }
-    if crate::chain_eval::DeepCladeEvidence::try_new(inp.clade_neff, usize::from(inp.sampled_rows))
-        .is_some()
+    if crate::chain_eval::ProssDeepCladeEvidence::try_new(
+        inp.clade_neff,
+        usize::from(inp.sampled_rows),
+    )
+    .is_some()
     {
         let ranked = pvault_3d::propose_pross_surface_rescue_ranked(inp.hse_sap_slice, inp.priors);
         if ranked.is_empty() {
@@ -2458,7 +2512,7 @@ fn evaluate_pross_with_depth_gate(
         }
     } else {
         let note = format!(
-            "Clade evolutionary depth is too shallow for PROSS PSSM rescue (Neff = {:.1} < {PROSS_MIN_NEFF:.1}, {} sampled row(s)); PROSS mutations skipped to avoid single-sequence Dirichlet noise (retry with a deeper vault such as 'uniref30_2601'{serp_note}).",
+            "Clade evolutionary depth is too shallow for PROSS PSSM rescue (Neff = {:.1} < {MIN_PROSS_MSA_NEFF:.1}, {} sampled row(s)); PROSS mutations skipped (Goldenzweig et al., 2016 requires real evolutionary conservation; retry with a deeper vault such as 'uniref30_2601'{serp_note}).",
             inp.clade_neff, inp.sampled_rows
         );
         (
@@ -2558,9 +2612,13 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
     } else if inp.intent == ConstructCompartmentIntent::Membrane {
         "De novo / orphan membrane target (Neff = 1.0): 3D PROSS and SERp rescue suppressed under Membrane intent.".to_owned()
     } else if serp_abstention == Some(SerpRescueAbstention::NonGlobularFold) {
-        "De novo / orphan non-globular target (Neff = 1.0 < 5.0): 3D PROSS and SERp rescue skipped (non-globular fold authority).".to_owned()
+        format!(
+            "De novo / orphan non-globular target (Neff = 1.0 < {MIN_PROSS_MSA_NEFF:.1} PROSS / {CLADE_MIN_NEFF:.1} SERp): 3D PROSS and SERp rescue skipped (non-globular fold authority)."
+        )
     } else {
-        "De novo / orphan target (Neff = 1.0 < 5.0): 3D PROSS surface solubilization and SERp patch screening skipped (requires homologous MSA depth; retry against 'uniref30_2601').".to_owned()
+        format!(
+            "De novo / orphan target (Neff = 1.0 < {MIN_PROSS_MSA_NEFF:.1} PROSS / {CLADE_MIN_NEFF:.1} SERp): 3D PROSS surface solubilization and SERp patch screening skipped (requires homologous MSA depth; retry against 'uniref30_2601')."
+        )
     };
     (
         ConstructRescueReportDto {

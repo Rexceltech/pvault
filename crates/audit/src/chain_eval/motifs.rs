@@ -153,6 +153,7 @@ struct ExtraCofactorMergeCtx<'a> {
     surface_audit: Option<&'a ChainSurfaceAuditDto>,
     has_signal_peptide: bool,
     clade_neff: Option<f32>,
+    has_full_cov_resolved_exp_pdb: bool,
 }
 
 fn merge_extra_cofactors(
@@ -170,9 +171,15 @@ fn merge_extra_cofactors(
         let l = c.label.to_ascii_lowercase();
         l.contains("fe") || l.contains("zn") || l.contains("zinc") || l.contains("iron")
     });
+    let has_pdb_holo_prosthetic_metal_or_redox = cofactors.iter().any(|c| {
+        c.provenance == CofactorProvenance::PdbHolo
+            && c.cofactor_class == pvault_core::types::CofactorClass::ProstheticMetalOrRedox
+    });
     if let Some(s) = ctx.surface_audit
         && s.metal_coordinated_cysteines_count > 0
         && !has_specific_metal_or_fes
+        && !has_pdb_holo_prosthetic_metal_or_redox
+        && !ctx.has_full_cov_resolved_exp_pdb
     {
         // Oxidizing-compartment guard (`INV-A2-4`): on disulfide-rich secreted ectodomains
         // (`has_signal_peptide && disulfide_pairs_total_count >= 4`), suppress speculative
@@ -341,6 +348,13 @@ pub(super) fn partition_and_merge_chain_motifs(
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
     });
+    let pre_resolved_3d = input.spine.pre_resolved_3d.as_deref();
+    let has_full_cov_resolved_exp_pdb = has_full_coverage_experimental_pdb(
+        pre_resolved_3d,
+        input.spine.core.projection.as_ref(),
+        input.chain.as_polypeptide_slice().len(),
+    ) && pre_resolved_3d
+        .is_some_and(|p3d| p3d.resolved_3d.resolution_angstroms.is_some());
     merge_extra_cofactors(
         &mut motifs.cofactors,
         raw_cofactor_hints,
@@ -348,6 +362,7 @@ pub(super) fn partition_and_merge_chain_motifs(
             surface_audit: evo_3d.surface_audit.as_ref(),
             has_signal_peptide: bio.has_signal_peptide,
             clade_neff: evo_3d.clade_neff,
+            has_full_cov_resolved_exp_pdb,
         },
     );
     motifs
@@ -1001,6 +1016,7 @@ mod tests {
                 surface_audit: Some(&sa_spec),
                 has_signal_peptide: true,
                 clade_neff: Some(5.0),
+                has_full_cov_resolved_exp_pdb: false,
             },
         );
         assert!(
@@ -1017,6 +1033,7 @@ mod tests {
                 surface_audit: Some(&sa_c4),
                 has_signal_peptide: true,
                 clade_neff: Some(35.0),
+                has_full_cov_resolved_exp_pdb: false,
             },
         );
         assert_eq!(cofactors.len(), 1);
@@ -1031,6 +1048,7 @@ mod tests {
                 surface_audit: Some(&sa_spec),
                 has_signal_peptide: false,
                 clade_neff: Some(5.0),
+                has_full_cov_resolved_exp_pdb: false,
             },
         );
         assert_eq!(cyto_cofactors.len(), 1);

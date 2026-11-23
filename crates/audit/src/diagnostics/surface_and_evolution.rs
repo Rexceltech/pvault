@@ -4,14 +4,16 @@
 use super::{AuditDiagnosticCode, make_chain_pass_diagnostic};
 use crate::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, DeepCladeEvidence,
-    DomainCompleteness, FitnessEvalOutcome, FitnessVerdict, RescueTrackOutcome, ShallowCladeReason,
-    SurfaceCysEval,
+    DomainCompleteness, FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage,
+    RescueTrackOutcome, ShallowCladeReason, SurfaceCysEval,
 };
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructColumnViolationDto, ConstructDefectKind,
     ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind, SharedPdbAssemblyDto,
 };
-use crate::surface_and_rescue::{PROSS_MIN_NEFF, ProssRescueAbstention, SerpRescueAbstention};
+use crate::surface_and_rescue::{
+    CLADE_MIN_NEFF, MIN_PROSS_MSA_NEFF, ProssRescueAbstention, SerpRescueAbstention,
+};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
 };
@@ -373,6 +375,7 @@ fn append_chain_3d_surface_diagnostics(
         metal_coordinated_cys_count,
         buried_free_cys_count,
         disulfide_in_cytosolic_actionable,
+        interchain_disulfide_coverage,
     } = surface_cys_eval
     else {
         return;
@@ -431,15 +434,32 @@ fn append_chain_3d_surface_diagnostics(
         } else {
             "0 exposed free Cys".to_owned()
         };
-        out.push(make_chain_pass_diagnostic(
-            chain,
-            ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            None,
-            AuditDiagnosticCode::Surface3dAndCysPass,
-            format!(
-                "3D cysteine redox and disulfide geometry check passed ({exposed_summary}, {total_ss} disulfide pair(s){metal_note}, {buried_free_cys_count} buried free Cys)."
-            ),
-        ));
+        if *interchain_disulfide_coverage
+            == InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
+            && total_ss == 0
+            && interchain_ss_cys == 0
+        {
+            out.push(ConstructDiagnosticItemDto::for_chain_code(
+                chain,
+                ConstructDiagnosticSeverity::Skipped,
+                ConstructDiagnosticCategory::SurfaceAndDisulfide,
+                None,
+                AuditDiagnosticCode::Surface3dSkipped,
+                format!(
+                    "Inter-chain 3D disulfide check skipped: multimer partner chains lack a shared 3D co-complex template (intra-chain 3D check observed {exposed_summary}, 0 intra-chain disulfide pair(s){metal_note}, {buried_free_cys_count} buried free Cys; inter-chain disulfides unverified)."
+                ),
+            ));
+        } else {
+            out.push(make_chain_pass_diagnostic(
+                chain,
+                ConstructDiagnosticCategory::SurfaceAndDisulfide,
+                None,
+                AuditDiagnosticCode::Surface3dAndCysPass,
+                format!(
+                    "3D cysteine redox and disulfide geometry check passed ({exposed_summary}, {total_ss} disulfide pair(s){metal_note}, {buried_free_cys_count} buried free Cys)."
+                ),
+            ));
+        }
     }
 }
 
@@ -584,7 +604,7 @@ fn append_shallow_clade_diagnostics(
         ShallowCladeReason::TwilightZoneShallowClade => {
             let min_rows = DeepCladeEvidence::MIN_SAMPLED_ROWS;
             format!(
-                "Low-identity twilight-zone clade match ({:.1}% identity < {:.1}% threshold) lacks deep evolutionary support ({} aligned homolog(s), aligned Neff = {:.1}; requires Neff >= {PROSS_MIN_NEFF:.1} and >= {min_rows} homologs); clade column conservation check skipped{retry_suffix}.",
+                "Low-identity twilight-zone clade match ({:.1}% identity < {:.1}% threshold) lacks deep evolutionary support ({} aligned homolog(s), aligned Neff = {:.1}; requires Neff >= {CLADE_MIN_NEFF:.1} and >= {min_rows} homologs); clade column conservation check skipped{retry_suffix}.",
                 info.aligned_pct_id,
                 CladeEvalOutcome::TWILIGHT_ZONE_DEEP_CLADE_ID_PCT,
                 info.aligned_homologs,
@@ -774,7 +794,7 @@ fn append_shallow_clade_fitness_skipped(
             "Mutational ΔE fitness scoring abstained: effective MSA depth Neff = {neff:.1} (<= 1.5 singleton clade threshold; evolutionary epistasis requires homologous sequence depth)."
         ),
         ShallowCladeReason::TwilightZoneShallowClade => format!(
-            "Mutational ΔE fitness scoring abstained: low-identity twilight-zone clade match ({aligned_pct_id:.1}% identity < 90.0% parent-reference threshold, aligned Neff = {neff:.1} < {PROSS_MIN_NEFF:.1})."
+            "Mutational ΔE fitness scoring abstained: low-identity twilight-zone clade match ({aligned_pct_id:.1}% identity < 90.0% parent-reference threshold, aligned Neff = {neff:.1} < {CLADE_MIN_NEFF:.1})."
         ),
     };
     out.push(ConstructDiagnosticItemDto::for_chain_code(
@@ -905,10 +925,10 @@ fn format_pross_skip_message(
             clade_neff,
             sampled_rows,
         }) => Some(format!(
-            "3D PROSS surface solubilization skipped: primary clade evolutionary depth is too shallow (Neff = {clade_neff:.1} < {PROSS_MIN_NEFF:.1}, {sampled_rows} sampled row(s)){retry_clause}{serp_suffix}."
+            "3D PROSS surface solubilization skipped: primary clade evolutionary depth is too shallow (Neff = {clade_neff:.1} < {MIN_PROSS_MSA_NEFF:.1}, {sampled_rows} sampled row(s)){retry_clause}{serp_suffix}."
         )),
         RescueTrackOutcome::Skipped(ProssRescueAbstention::OrphanNoCluster) => Some(format!(
-            "3D PROSS surface solubilization skipped: orphan construct has no homologous cluster (Neff = 1.0 < {PROSS_MIN_NEFF:.1}){retry_clause}{serp_suffix}."
+            "3D PROSS surface solubilization skipped: orphan construct has no homologous cluster (Neff = 1.0 < {MIN_PROSS_MSA_NEFF:.1}){retry_clause}{serp_suffix}."
         )),
         RescueTrackOutcome::Skipped(ProssRescueAbstention::ColloidalChargeBlocked) => Some(format!(
             "3D PROSS surface solubilization skipped: all candidate mutations moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone (|7.40 - pI| <= 0.50 or |Z| < 1.50){serp_suffix}."
@@ -943,10 +963,10 @@ fn format_serp_skip_message(
             clade_neff,
             sampled_rows,
         }) => Some(format!(
-            "3D SERp crystallization patch screening skipped: primary clade evolutionary depth is too shallow (Neff = {clade_neff:.1} < {PROSS_MIN_NEFF:.1}, {sampled_rows} sampled row(s); Goldschmidt et al., 2007 requires evolutionary conservation alongside surface entropy{retry_clause})."
+            "3D SERp crystallization patch screening skipped: primary clade evolutionary depth is too shallow (Neff = {clade_neff:.1} < {CLADE_MIN_NEFF:.1}, {sampled_rows} sampled row(s); Goldschmidt et al., 2007 requires evolutionary conservation alongside surface entropy{retry_clause})."
         )),
         RescueTrackOutcome::Skipped(SerpRescueAbstention::OrphanNoCluster) => Some(format!(
-            "3D SERp crystallization patch screening skipped: orphan construct has no homologous cluster (Neff = 1.0 < {PROSS_MIN_NEFF:.1}; Goldschmidt et al., 2007 requires evolutionary conservation alongside surface entropy{retry_clause})."
+            "3D SERp crystallization patch screening skipped: orphan construct has no homologous cluster (Neff = 1.0 < {CLADE_MIN_NEFF:.1}; Goldschmidt et al., 2007 requires evolutionary conservation alongside surface entropy{retry_clause})."
         )),
         RescueTrackOutcome::NotRequested
         | RescueTrackOutcome::Skipped(SerpRescueAbstention::NoLinked3d)

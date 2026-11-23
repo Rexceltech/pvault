@@ -319,8 +319,8 @@ fn wave3_hx3h_bare_helix_vs_third_ligand_3d_gate() {
             .iter()
             .any(|h| h.label.to_ascii_lowercase().contains("metal")
                 && h.provenance == crate::dto::CofactorProvenance::Geometry3d
-                && h.verified_3d),
-        "3-ligand H-x(3)-H + sequence-distant Glu15 within 4.5 A must emit Geometry3d cofactor: {:?}",
+                && !h.verified_3d),
+        "3-ligand H-x(3)-H + sequence-distant Glu15 within 4.5 A must emit Geometry3d cofactor with verified_3d == false: {:?}",
         site_m.cofactors
     );
 }
@@ -1201,7 +1201,7 @@ fn batch5b_short_metal_spans_enforce_3d_geometry_and_reject_unfolded_rods() {
 }
 
 #[test]
-fn batch5b_membrane_intent_suppresses_soluble_3di_surface_priors() {
+fn batch5b_orphan_construct_abstains_from_pross_without_synthetic_3di_priors() {
     let seq: Vec<Residue> = b"ALVWFILVWYALVWFILVWYALVWFILVWY"
         .iter()
         .filter_map(|&b| Residue::from_ascii(b))
@@ -1217,7 +1217,7 @@ fn batch5b_membrane_intent_suppresses_soluble_3di_surface_priors() {
     let (single_clade, single_hoisted) =
         crate::surface_and_rescue::build_single_sequence_clade_and_hoisted(&seq);
 
-    let cyto_priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+    let orphan_priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &seq,
         construct_residues: &seq,
         construct_offset0: 0,
@@ -1230,57 +1230,39 @@ fn batch5b_membrane_intent_suppresses_soluble_3di_surface_priors() {
         construct_topology_exclude_mask: None,
         atom_topology_exclude_mask: None,
         metal_coordinated_construct_positions: None,
-        intent: ConstructCompartmentIntent::Cytosolic,
     });
     assert!(
-        cyto_priors
+        orphan_priors
             .iter()
-            .any(|p| p.has_msa_coverage && p.aa_freq_pct[Residue::E.as_usize()] > 0),
-        "Cytosolic orphan construct must engage State3Di-v2 soluble surface priors"
+            .all(|p| !p.has_msa_coverage && p.aa_log2_odds.iter().all(|&v| !v.is_finite())),
+        "Orphan construct (Neff < 20) must abstain cleanly without synthetic State3Di-v2 priors: {:?}",
+        orphan_priors.first()
     );
 
-    let mem_priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
-        active_3d_residues: &seq,
-        construct_residues: &seq,
-        construct_offset0: 0,
-        clade_profile: &single_clade,
-        hoisted: &single_hoisted,
-        resolved_3d: &p3d.resolved_3d,
-        projection: None,
-        quaternary_interface_mask: None,
-        cofactor_pocket_mask: None,
-        construct_topology_exclude_mask: None,
-        atom_topology_exclude_mask: None,
-        metal_coordinated_construct_positions: None,
-        intent: ConstructCompartmentIntent::Membrane,
-    });
-    assert!(
-        mem_priors
-            .iter()
-            .all(|p| !p.has_msa_coverage && p.aa_freq_pct[Residue::E.as_usize()] == 0),
-        "Membrane intent must suppress soluble State3Di-v2 surface priors: {:?}",
-        mem_priors.first()
-    );
-
-    let surf_mem = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
-        Some(&p3d),
-        pvault_core::types::PolypeptideSlice::full_length(&seq),
+    for intent in [
+        ConstructCompartmentIntent::Cytosolic,
         ConstructCompartmentIntent::Membrane,
-        &[],
-    );
-    let mem_rescue = evaluate_standalone_3d_rescue_without_cluster(
-        &seq,
-        ConstructCompartmentIntent::Membrane,
-        Some(&p3d),
-        &surf_mem,
-        &[],
-        &[],
-    );
-    assert!(
-        mem_rescue.pross_rescue_mutations.is_empty(),
-        "Membrane orphan construct must not propose soluble PROSS charged mutations: {:?}",
-        mem_rescue.pross_rescue_mutations
-    );
+    ] {
+        let surf = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&p3d),
+            pvault_core::types::PolypeptideSlice::full_length(&seq),
+            intent,
+            &[],
+        );
+        let rescue = evaluate_standalone_3d_rescue_without_cluster(
+            &seq,
+            intent,
+            Some(&p3d),
+            &surf,
+            &[],
+            &[],
+        );
+        assert!(
+            rescue.pross_rescue_mutations.is_empty(),
+            "Orphan construct ({intent:?}) must not propose synthetic PROSS mutations: {:?}",
+            rescue.pross_rescue_mutations
+        );
+    }
 }
 
 #[test]

@@ -315,7 +315,8 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
 
 #[test]
 fn d2_8_membrane_nglyc_lumenal_side_and_nilsson_12aa_clearance() {
-    // 1. Nilsson & von Heijne (1993) 12-aa TM clearance boundary
+    // 1. Nilsson & von Heijne (1993) + Popov et al. (1997) asymmetric TM clearance boundary:
+    //    >= 14 aa upstream (N-terminal flank of TM) and >= 12 aa downstream (C-terminal flank of TM).
     let tm_spans = [TopologySpanDto {
         kind: TopologySpanKind::TransmembraneHelix,
         span: cspan(100, 120),
@@ -324,9 +325,9 @@ fn d2_8_membrane_nglyc_lumenal_side_and_nilsson_12aa_clearance() {
         oligomer_state: None,
         provenance: None,
     }];
-    assert!(is_within_tm_clearance_1based(89, &tm_spans)); // 11 aa before TM start -> blocked
-    assert!(!is_within_tm_clearance_1based(88, &tm_spans)); // 12 aa before TM start -> allowed
-    assert!(is_within_tm_clearance_1based(131, &tm_spans)); // 11 aa after TM end -> blocked
+    assert!(is_within_tm_clearance_1based(87, &tm_spans)); // 13 aa before TM start -> blocked (< 14)
+    assert!(!is_within_tm_clearance_1based(86, &tm_spans)); // 14 aa before TM start -> allowed
+    assert!(is_within_tm_clearance_1based(131, &tm_spans)); // 11 aa after TM end -> blocked (< 12)
     assert!(!is_within_tm_clearance_1based(132, &tm_spans)); // 12 aa after TM end -> allowed
 
     // 2. Membrane N-glyc active on lumenal sequon >= 12 aa from TM, suppressed on cytosolic & < 12 aa

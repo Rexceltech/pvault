@@ -247,51 +247,94 @@ enum SpineReuseDecision {
     },
 }
 
-/// Applies intent-oriented Type-I (`SP + 1 TM`) soluble core cropping (`INV-D2-TYPE1-CROP-ORIENTATION-9`):
-/// `Secreted` targets the pre-TM1 ectodomain, while `Cytosolic` targets the post-TM1 intracellular
-/// domain when it contains a folded core (`>= 40 aa` 3D-structured whenever `>= 50%` quality-annotated
-/// 3D coverage exists, falling back cleanly to the largest soluble core on disordered tails such as
-/// `DAG1_HUMAN` `775..=895` at `pLDDT = 35`).
+/// Applies intent-oriented Type-I (`SP + 1 TM`) soluble core cropping
+/// (`INV-D2-TYPE1-CROP-ORIENTATION-9`, `INV-S3B-COMPARTMENT-TOPOLOGY-3`):
+/// - Strictly gated on an active `SignalPeptide` span in `crop.topology_spans` so retracted
+///   predicted-SP single-TM chains (e.g., Type-IV tail-anchored proteins) never enter Type-I logic.
+/// - `Secreted` targets the pre-TM1 ectodomain.
+/// - `Cytosolic` targets the post-TM1 intracellular domain when folded (`>= 40 aa`), anchoring
+///   3D-confirmed folded intracellular cores (`CoreAnchorKind::Folded3dCore`) against false 1D IDR
+///   overlap, and deterministically abstaining (`SolubleCropAbstentionReason::NoFoldedCytosolicCore`,
+///   uncropped full-length `recommended_span`) instead of leaking the pre-TM1 ectodomain when the
+///   intracellular tail is short or disordered (e.g., `DAG1_HUMAN`).
 fn apply_type1_intent_oriented_crop(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     effective_sp_override: SignalPeptideOverride,
     spine: &PrecomputedChainSpine,
     crop: &mut SolubleCoreCropDto,
-) {
-    let Some(tm1_span) = crop
+) -> Option<super::SolubleCropAbstentionReason> {
+    let has_active_sp = matches!(
+        effective_sp_override,
+        SignalPeptideOverride::Curated {
+            has_signal_peptide: true,
+            ..
+        }
+    ) || crop
+        .topology_spans
+        .iter()
+        .any(|s| s.kind == TopologySpanKind::SignalPeptide);
+    if !has_active_sp {
+        return None;
+    }
+    let tm1_span = crop
         .topology_spans
         .iter()
         .find(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-        .map(|s| s.span)
-    else {
-        return;
-    };
-    let use_intent_crop = match intent {
-        ConstructCompartmentIntent::Secreted => true,
+        .map(|s| s.span)?;
+    let seq_len_u16 = u16::try_from(construct_slice.len()).unwrap_or(u16::MAX);
+    let mut anchors_with_3d_ic: Option<Vec<pvault_core::biophysics::ProtectedCoreAnchor>> = None;
+    match intent {
+        ConstructCompartmentIntent::Secreted => {}
         ConstructCompartmentIntent::Cytosolic => {
             let intra_start_1b = tm1_span.end_1based().saturating_add(1);
-            let folded_3d = spine
+            let fold_3d = spine
                 .core
                 .disorder_track(spine.pre_resolved_3d.as_deref())
-                .and_then(|track| {
-                    crate::crop_3d::has_folded_3d_intracellular_core(
-                        track,
-                        construct_slice.len(),
-                        intra_start_1b,
-                        &spine.core.anchors,
-                    )
-                });
-            folded_3d != Some(false)
+                .map_or(
+                    crate::crop_3d::Type1Intracellular3dFold::Insufficient3dCoverage,
+                    |track| {
+                        crate::crop_3d::resolve_folded_3d_intracellular_core_span(
+                            track,
+                            construct_slice.len(),
+                            intra_start_1b,
+                            &spine.core.anchors,
+                        )
+                    },
+                );
+            match fold_3d {
+                crate::crop_3d::Type1Intracellular3dFold::DisorderedOrShortTail => {
+                    crop.recommended_span =
+                        pvault_core::types::ConstructSpan1::from_raw_1based(1, seq_len_u16);
+                    crop.crop_applied = false;
+                    crop.trimmed_n_term_residues = 0;
+                    crop.trimmed_c_term_residues = 0;
+                    crop.rationale.clear();
+                    crop.rationale.push(
+                        "Type I single-pass transmembrane receptor post-TM1 intracellular tail is disordered or < 40 aa in 3D; cytosolic cropping abstained (use Secreted intent for ectodomain or Membrane intent)".to_owned(),
+                    );
+                    return Some(super::SolubleCropAbstentionReason::NoFoldedCytosolicCore);
+                }
+                crate::crop_3d::Type1Intracellular3dFold::FoldedCore(ic_span) => {
+                    let mut v = spine.core.anchors.clone();
+                    v.push(
+                        pvault_core::biophysics::ProtectedCoreAnchor::folded_3d_core(
+                            ic_span.start_1based(),
+                            ic_span.end_1based(),
+                            seq_len_u16,
+                        ),
+                    );
+                    anchors_with_3d_ic = Some(v);
+                }
+                crate::crop_3d::Type1Intracellular3dFold::Insufficient3dCoverage => {}
+            }
         }
-        ConstructCompartmentIntent::Membrane => false,
-    };
-    if !use_intent_crop {
-        return;
+        ConstructCompartmentIntent::Membrane => return None,
     }
+    let anchors_ref = anchors_with_3d_ic.as_deref().unwrap_or(&spine.core.anchors);
     *crop = compute_soluble_core_crop_with_anchors_sp_and_intent(
         construct_slice,
-        &spine.core.anchors,
+        anchors_ref,
         effective_sp_override,
         intent,
     );
@@ -300,9 +343,14 @@ fn apply_type1_intent_oriented_crop(
             crop,
             construct_slice.len(),
             track,
-            &spine.core.anchors,
+            anchors_ref,
             None,
         );
+    }
+    if intent == ConstructCompartmentIntent::Cytosolic && !crop.crop_applied {
+        Some(super::SolubleCropAbstentionReason::NoFoldedCytosolicCore)
+    } else {
+        None
     }
 }
 
@@ -1603,6 +1651,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             interchain_disulfide_mask: vec![false; eval_len],
             cofactor_pocket_mask,
             verified_3d_cofactors,
+            has_shared_3d_co_complex: false,
         }
     }
 
@@ -1619,6 +1668,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             interchain_disulfide_mask: vec![false; eval_len],
             cofactor_pocket_mask: rep.cofactor_pocket_mask.clone(),
             verified_3d_cofactors: rep.verified_3d_cofactors.clone(),
+            has_shared_3d_co_complex: false,
         }
     }
 
@@ -2025,6 +2075,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ) else {
                     continue;
                 };
+                spines[ci].has_shared_3d_co_complex = true;
+                spines[cj].has_shared_3d_co_complex = true;
                 if project_ordered_assembly_pair(
                     asm_input.parsed_chains,
                     spines,
@@ -2095,7 +2147,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         top_hit: Option<&TransitiveClusterHit>,
         spine: &PrecomputedChainSpine,
         bio: &mut BiophysicsSummaryDto,
-    ) -> (SolubleCoreCropDto, bool) {
+    ) -> (
+        SolubleCoreCropDto,
+        bool,
+        Option<super::SolubleCropAbstentionReason>,
+    ) {
         if intent == ConstructCompartmentIntent::Membrane {
             let crop = compute_soluble_core_crop_with_anchors_sp_and_intent(
                 construct_slice,
@@ -2119,7 +2175,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .count();
                 bio.tm_helices = u8::try_from(tm_count).unwrap_or(u8::MAX);
             }
-            return (crop, false);
+            return (crop, false, None);
         }
         // INV-W0-2: when upstream `SuppressedCytoplasmic` overrides `spine.core.sp_override`,
         // rebuild with full 3D TM-guard and 3D structured-IDR subtraction parity.
@@ -2133,7 +2189,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         if base_tm_refuted {
             bio.tm_helices = 0;
-            return (crop, true);
+            return (crop, true, None);
         }
         if let Some(stored_tm) = spine.core.curated_stored_tm_helices
             && bio.has_signal_peptide
@@ -2148,8 +2204,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .count();
             bio.tm_helices = u8::try_from(tm_count).unwrap_or(u8::MAX);
         }
+        let mut pre_abstention = None;
         if bio.has_signal_peptide && bio.tm_helices == 1 {
-            apply_type1_intent_oriented_crop(
+            pre_abstention = apply_type1_intent_oriented_crop(
                 construct_slice,
                 intent,
                 effective_sp_override,
@@ -2172,9 +2229,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 effective_sp_override,
             );
             bio.tm_helices = 0;
-            return (crop, true);
+            return (crop, true, None);
         }
-        (crop, false)
+        (crop, false, pre_abstention)
     }
 
     fn is_single_internal_tm_refuted_by_homologs(
@@ -2255,6 +2312,14 @@ fn propagate_homotypic_partial_template_masks(
             .collect();
         if members.len() < 2 {
             continue;
+        }
+        // Propagate `has_shared_3d_co_complex` unconditionally across homotypic copies BEFORE
+        // the `mapped_count`/`!any_set` early exits so pairwise-evaluated or 0-contact co-complex
+        // chains stay 100% symmetric (`INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
+        if members.iter().any(|&m| spines[m].has_shared_3d_co_complex) {
+            for &m in &members {
+                spines[m].has_shared_3d_co_complex = true;
+            }
         }
         let mapped_count = members.iter().filter(|&&i| mapped_chains[i]).count();
         if mapped_count == 0 || mapped_count == members.len() {
@@ -2496,6 +2561,8 @@ fn mark_pairwise_interchain_3d_interfaces(
                         &mut iface_j,
                     )
                 {
+                    sp_i.has_shared_3d_co_complex = true;
+                    sp_j.has_shared_3d_co_complex = true;
                     continue;
                 }
                 if !meta_i.ops_truncated()
@@ -2508,6 +2575,8 @@ fn mark_pairwise_interchain_3d_interfaces(
                     continue;
                 }
             }
+            sp_i.has_shared_3d_co_complex = true;
+            sp_j.has_shared_3d_co_complex = true;
             let _ = project_interchain_3d_contact_pair(&mut iface_i, &mut iface_j);
         }
     }

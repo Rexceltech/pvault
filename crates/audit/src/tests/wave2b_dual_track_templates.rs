@@ -641,6 +641,7 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
         interchain_disulfide_mask: vec![false; res.len()],
         cofactor_pocket_mask: vec![false; res.len()],
         verified_3d_cofactors: Vec::new(),
+        has_shared_3d_co_complex: false,
     };
     let out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
@@ -649,6 +650,7 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
         raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         has_signal_peptide: false,
         base_crop: compute_soluble_core_crop(poly),
+        pre_abstention_reason: None,
         spine: &spine,
         clade_profile: None,
         aligned_query_cols: None,

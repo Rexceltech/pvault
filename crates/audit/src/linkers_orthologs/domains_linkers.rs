@@ -983,31 +983,93 @@ pub(crate) fn is_authoritative_ig_domain_chain_with_cues(
             .any(|cue| has_unambiguous_ig_v_annotation_cue(cue))
 }
 
-/// Returns `true` iff `hints` confirms a cytosolic/cytoplasmic compartment with zero secretory,
-/// extracellular, membrane, or secretory-organelle-lumen hints (`INV-1B-5`).
-#[must_use]
-pub(crate) fn is_pure_cytoplasm_compartment_hint(hints: &[String]) -> bool {
-    let mut has_cytoplasm = false;
-    for hint in hints {
-        let lower = hint.to_ascii_lowercase();
-        if lower.contains("secreted")
-            || lower.contains("extracellular")
-            || lower.contains("membrane")
-            || lower.contains("periplasm")
-            || lower.contains("endoplasmic")
-            || lower.contains("golgi")
-            || lower.contains("lysosome")
-            || lower.contains("vacuole")
-            || lower.contains("endosome")
-            || lower.contains("exosome")
-        {
-            return false;
+/// Closed 1-byte compartment-hint classification shared by cytosolic SP gating (`INV-1B-5`,
+/// `INV-S3B-COMPARTMENT-TOPOLOGY-3`) and multimer compartment-conflict detection
+/// (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CompartmentHintClass {
+    Empty = 1,
+    PureCytoplasmic = 2,
+    PureIntracellularOrganelle = 3,
+    PureExtracellular = 4,
+    MembraneOrSecretoryOrganelle = 5,
+    MixedOrUnknown = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<CompartmentHintClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CompartmentHintClass>>() == 1);
+
+impl CompartmentHintClass {
+    /// Classifies `hints` deterministically with exact precedence:
+    /// 1. `Empty` if `hints.is_empty()`
+    /// 2. `MembraneOrSecretoryOrganelle` if only membrane/ER/Golgi/lysosome/vacuole/endosome/exosome hints exist
+    /// 3. `PureExtracellular` if only secreted/extracellular/periplasm hints exist
+    /// 4. `PureCytoplasmic` if cytoplasmic/cytosolic/intracellular hints exist with zero extracellular/membrane/secretory-organelle hints (preserving nucleocytoplasmic `["Cytoplasm", "Nucleus"]` and `["intracellular"]`)
+    /// 5. `PureIntracellularOrganelle` if only nucleus/mitochondrion/chloroplast/peroxisome hints exist
+    /// 6. `MixedOrUnknown` otherwise.
+    #[must_use]
+    pub(crate) fn classify(hints: &[String]) -> Self {
+        if hints.is_empty() {
+            return Self::Empty;
         }
-        if lower.contains("cytoplasm") || lower.contains("cytosol") {
-            has_cytoplasm = true;
+        let mut has_extra = false;
+        let mut has_mem = false;
+        let mut has_cyto = false;
+        let mut has_organelle = false;
+        for hint in hints {
+            let lower = hint.to_ascii_lowercase();
+            if lower.contains("secreted")
+                || lower.contains("extracellular")
+                || lower.contains("periplasm")
+            {
+                has_extra = true;
+            }
+            if lower.contains("membrane")
+                || lower.contains("endoplasmic")
+                || lower.contains("golgi")
+                || lower.contains("lysosome")
+                || lower.contains("vacuole")
+                || lower.contains("endosome")
+                || lower.contains("exosome")
+            {
+                has_mem = true;
+            }
+            if lower.contains("cytoplasm")
+                || lower.contains("cytosol")
+                || lower.contains("intracellular")
+            {
+                has_cyto = true;
+            }
+            if lower.contains("nucleus")
+                || lower.contains("mitochondri")
+                || lower.contains("chloroplast")
+                || lower.contains("peroxisome")
+            {
+                has_organelle = true;
+            }
+        }
+        if has_mem && !has_extra && !has_cyto && !has_organelle {
+            Self::MembraneOrSecretoryOrganelle
+        } else if has_extra && !has_mem && !has_cyto && !has_organelle {
+            Self::PureExtracellular
+        } else if has_cyto && !has_extra && !has_mem {
+            Self::PureCytoplasmic
+        } else if has_organelle && !has_extra && !has_mem {
+            Self::PureIntracellularOrganelle
+        } else {
+            Self::MixedOrUnknown
         }
     }
-    has_cytoplasm
+}
+
+/// Returns `true` iff `hints` confirms a cytosolic/cytoplasmic/intracellular compartment with zero
+/// secretory, extracellular, membrane, or secretory-organelle-lumen hints (`INV-1B-5`,
+/// `INV-S3B-COMPARTMENT-TOPOLOGY-3`).
+#[inline]
+#[must_use]
+pub(crate) fn is_pure_cytoplasm_compartment_hint(hints: &[String]) -> bool {
+    CompartmentHintClass::classify(hints) == CompartmentHintClass::PureCytoplasmic
 }
 
 /// Verifies that query residues `1..=30` align natively (without an exogenous N-terminal leader
@@ -1221,7 +1283,10 @@ const TERTIARY_CONTACT_CUTOFF_SQ_A2: f32 = 64.0;
 /// coordinates) excluding intra-helix/curved-helix local neighbors (`i +- 1..7`) so un-packed
 /// helical rods and solvent-exposed `(EAAAK)_n` linkers register zero tertiary contacts.
 const TERTIARY_MIN_SEQ_SEP: usize = 8;
-const MAX_EXTENDED_CONTOUR_A_PER_AA: f32 = 3.50;
+/// Physical trans-peptide virtual $C_\alpha\text{–}C_\alpha$ step length (`3.80 Å`, Engh & Huber
+/// 1991; Zhou 2001). An $L$-residue linker spanning flanking domain anchors `anchor_a0` and
+/// `anchor_b0` crosses `L + 1` virtual $C_\alpha\text{–}C_\alpha$ peptide bonds.
+const TRANS_PEPTIDE_CA_STEP_A: f32 = 3.80;
 
 const CORE_SYNTHETIC_LINKER_MOTIFS: [&[Residue]; 5] = [
     &[Residue::G, Residue::G, Residue::G, Residue::G, Residue::S],
@@ -1283,17 +1348,22 @@ fn contains_gs_digram(slice: &[Residue]) -> bool {
 }
 
 fn detect_secreted_furin_liability(
-    slice: &[Residue],
+    residues: &[Residue],
+    start_0: usize,
+    end_0_excl: usize,
     intent: ConstructCompartmentIntent,
 ) -> Option<String> {
     if intent != ConstructCompartmentIntent::Secreted {
         return None;
     }
-    for i in 0..slice.len().saturating_sub(4) {
+    let slice = residues.get(start_0..end_0_excl)?;
+    for i in 0..slice.len().saturating_sub(3) {
         if slice[i] == Residue::R
             && matches!(slice[i + 2], Residue::K | Residue::R)
             && slice[i + 3] == Residue::R
-            && slice[i + 4] != Residue::P
+            && residues
+                .get(start_0 + i + 4)
+                .is_some_and(|&p1_prime| p1_prime != Residue::P)
         {
             return Some("Furin/PCSK endoprotease cleavage site (R-x-[RK]-R-{P})".to_owned());
         }
@@ -1551,10 +1621,11 @@ fn build_tightened_synthetic_linker_entry(
             let d = dist_sq(ca_a, ca_b).sqrt();
             d.is_finite().then_some(d)
         });
-    let max_extended_contour = MAX_EXTENDED_CONTOUR_A_PER_AA * (slice.len() as f32);
+    let max_extended_contour = TRANS_PEPTIDE_CA_STEP_A * ((slice.len() + 1) as f32);
     let is_geometrically_strained = raw_dist_a.is_some_and(|d| d >= max_extended_contour);
     let end_to_end_distance_a = raw_dist_a.map(|d| (d * 100.0).round() / 100.0);
-    let protease_liability = detect_secreted_furin_liability(slice, intent);
+    let protease_liability =
+        detect_secreted_furin_liability(backbone.residues, gap_s0, gap_e0, intent);
     InterDomainLinkerAuditDto {
         span: gap_span,
         sequence,

@@ -219,6 +219,7 @@ struct ChainEvoFinalizeMeta<'a> {
     cleavage_opts: CleavageEvalOptions,
     cofactor_pocket_mask: &'a [bool],
     stoichiometry: ComplexStoichiometryKind,
+    has_shared_3d_co_complex: bool,
     ortholog_ctx: OrthologComplexContext,
     crop_abstention_reason: Option<&'a str>,
     centroid_residues: Option<&'a [Residue]>,
@@ -911,6 +912,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         cleavage_opts: parts.cleavage_opts,
         cofactor_pocket_mask,
         stoichiometry: input.stoichiometry,
+        has_shared_3d_co_complex: input.spine.has_shared_3d_co_complex,
         ortholog_ctx: parts.ortholog_ctx,
         crop_abstention_reason: parts.crop_abstention_reason.as_deref(),
         centroid_residues: parts.centroid_residues,
@@ -1450,10 +1452,15 @@ fn build_mature_raw_chain_diagnostics(
         query_ctx.raw_protein_sol_outcome,
     );
     let selenocysteine_positions = collect_selenocysteine_positions(expressed_poly.residues(), 0);
-    let surface_cys_eval = SurfaceCysEval::from_surface_audit(
+    let surface_cys_eval = SurfaceCysEval::from_surface_audit_with_coverage(
         chain_dto.surface_audit.as_ref(),
         query.intent,
         &chain_dto.cofactors,
+        super::InterchainDisulfideCoverage::resolve(
+            evo_meta.stoichiometry,
+            chain_dto.cys_count,
+            evo_meta.has_shared_3d_co_complex,
+        ),
     );
 
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
@@ -1536,6 +1543,24 @@ fn filter_nglyc_spans_to_mature(
         .collect()
 }
 
+fn resolve_cropped_polypeptide<'a>(
+    chain_dto: &ChainViabilityDto,
+    raw_slice: PolypeptideSlice<'a>,
+) -> Option<(ConstructSpan1, usize, PolypeptideSlice<'a>)> {
+    let crop = &chain_dto.soluble_core_crop;
+    let rec_span = crop
+        .crop_applied
+        .then_some(crop.recommended_span)
+        .flatten()?;
+    let raw_len = raw_slice.residues().len();
+    let crop_s0 = usize::from(rec_span.start_1based() - 1).min(raw_len);
+    let crop_e0 = usize::from(rec_span.end_1based()).min(raw_len).max(crop_s0);
+    let cropped_poly = (crop_e0 > crop_s0)
+        .then(|| raw_slice.subslice(crop_s0..crop_e0))
+        .flatten()?;
+    Some((rec_span, crop_s0, cropped_poly))
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "crop_s0 <= raw_residues.len() <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
@@ -1550,21 +1575,10 @@ fn build_cropped_core_chain_diagnostics(
     (nglyc_spans, raw_membrane_n_term_topology): (&[ConstructSpan1], MembraneNTermTopology),
 ) -> Option<Vec<ConstructDiagnosticItemDto>> {
     let raw_slice = expressed_poly.as_slice();
-    let raw_residues = expressed_poly.residues();
-    let crop = &chain_dto.soluble_core_crop;
     let cropped_buf = chain_dto.cropped_buffer_audit?;
-    let rec_span = crop
-        .crop_applied
-        .then_some(crop.recommended_span)
-        .flatten()?;
-    let crop_s0 = usize::from(rec_span.start_1based() - 1).min(raw_residues.len());
-    let crop_e0 = usize::from(rec_span.end_1based())
-        .min(raw_residues.len())
-        .max(crop_s0);
-    let cropped_poly = (crop_e0 > crop_s0)
-        .then(|| raw_slice.subslice(crop_s0..crop_e0))
-        .flatten()?;
+    let (rec_span, crop_s0, cropped_poly) = resolve_cropped_polypeptide(chain_dto, raw_slice)?;
     let cropped_slice = cropped_poly.residues();
+    let crop_e0 = crop_s0 + cropped_slice.len();
     let cropped_bio = BiophysicsSummaryDto::from_polypeptide_with_sp_override(
         cropped_poly,
         evo_meta.cleavage_opts.sp_override,
@@ -1615,10 +1629,16 @@ fn build_cropped_core_chain_diagnostics(
     );
     let cropped_sec_positions = collect_selenocysteine_positions(cropped_slice, crop_s0 as u16);
     let cropped_clade_outcome = evo_meta.clade_outcome.for_cropped_span(rec_span);
-    let cropped_surface_cys_eval = SurfaceCysEval::from_surface_audit(
+    let cropped_interchain_cov = super::InterchainDisulfideCoverage::resolve(
+        evo_meta.stoichiometry,
+        cropped_view.cys_count,
+        evo_meta.has_shared_3d_co_complex,
+    );
+    let cropped_surface_cys_eval = SurfaceCysEval::from_surface_audit_with_coverage(
         cropped_view.surface_audit.as_ref(),
         query.intent,
         &cropped_view.cofactors,
+        cropped_interchain_cov,
     );
     let cropped_linker_eval = LinkerEvalOutcome::from_domains_and_linkers(
         &cropped_view.domains,

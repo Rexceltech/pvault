@@ -2712,6 +2712,7 @@ fn spines_share_3d_eval_state(
     if a.quaternary_interface_mask != b.quaternary_interface_mask
         || a.interchain_3d_mask != b.interchain_3d_mask
         || a.interchain_disulfide_mask != b.interchain_disulfide_mask
+        || a.has_shared_3d_co_complex != b.has_shared_3d_co_complex
     {
         return false;
     }

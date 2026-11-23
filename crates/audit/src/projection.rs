@@ -582,86 +582,60 @@ pub(crate) struct AtomEvolutionaryPriorInput<'a> {
     pub(crate) atom_topology_exclude_mask: Option<&'a [bool]>,
     pub(crate) metal_coordinated_construct_positions:
         Option<&'a [pvault_core::types::ConstructPos1]>,
-    pub(crate) intent: pvault_core::biophysics::ConstructCompartmentIntent,
 }
 
-/// Empirical `State3Di-v2` 20-state surface amino-acid preference distribution (`[state_3di][aa_idx]`,
-/// percentages summing to 100%, `400 B` in `.rodata`) used as a Dirichlet prior ($\alpha = 10 / (\text{Neff} + 10)$)
-/// when MSA depth is shallow ($\text{Neff} < 20$) or for *de novo* (`Neff = 1`) proteins (`RM-116`).
-pub(super) const STATE3DI_SURFACE_AA_PRIOR_PCT: [[u8; 20]; 20] = [
-    // A,  C,  D,  E,  F,  G,  H,  I,  K,  L,  M,  N,  P,  Q,  R,  S,  T,  V,  W,  Y
-    [
-        11, 1, 8, 12, 2, 4, 2, 3, 11, 6, 2, 5, 2, 7, 8, 6, 5, 3, 1, 1,
-    ], // 0: alpha-helix exposed
-    [
-        10, 1, 7, 11, 2, 5, 2, 4, 10, 7, 2, 5, 3, 6, 8, 6, 5, 4, 1, 1,
-    ], // 1: alpha-helix amphipathic
-    [9, 1, 9, 10, 2, 7, 3, 3, 9, 5, 1, 7, 5, 6, 7, 8, 5, 2, 0, 1], // 2: helix N-cap
-    [8, 1, 8, 9, 2, 11, 3, 3, 9, 5, 1, 7, 4, 6, 7, 8, 5, 2, 0, 1], // 3: helix C-cap
-    [6, 1, 7, 8, 3, 6, 2, 5, 8, 6, 1, 6, 4, 5, 7, 8, 9, 5, 1, 2],  // 4: beta-strand edge
-    [7, 1, 6, 8, 3, 5, 2, 6, 8, 7, 1, 5, 3, 5, 7, 8, 9, 6, 1, 2],  // 5: beta-sheet surface
-    [6, 1, 10, 9, 2, 12, 3, 2, 9, 4, 1, 8, 7, 5, 6, 8, 5, 1, 0, 1], // 6: beta-hairpin turn
-    [7, 1, 9, 9, 2, 10, 3, 2, 8, 4, 1, 7, 8, 5, 6, 9, 6, 2, 0, 1], // 7: tight loop / coil
-    [8, 1, 8, 10, 2, 8, 2, 3, 9, 5, 1, 6, 6, 6, 7, 8, 6, 3, 0, 1], // 8: polar loop
-    [9, 1, 7, 11, 2, 5, 2, 4, 10, 6, 2, 5, 3, 6, 8, 7, 5, 5, 1, 1], // 9: bent helix
-    [8, 1, 8, 9, 2, 7, 3, 4, 9, 5, 1, 6, 5, 6, 7, 8, 6, 3, 1, 1],  // 10: 3_10 helix
-    [7, 1, 8, 8, 3, 6, 2, 5, 8, 6, 1, 6, 4, 5, 7, 8, 8, 5, 1, 1],  // 11: extended bridge
-    [8, 1, 9, 10, 2, 9, 2, 3, 9, 4, 1, 7, 6, 6, 7, 8, 5, 2, 0, 1], // 12: solvent turn
-    [9, 1, 8, 11, 2, 6, 2, 3, 10, 5, 2, 6, 4, 6, 8, 7, 5, 3, 1, 1], // 13: exposed kink
-    [7, 1, 7, 9, 3, 6, 2, 5, 8, 6, 1, 5, 4, 5, 7, 8, 8, 5, 1, 2],  // 14: beta-bulge
-    [8, 1, 8, 9, 2, 8, 3, 3, 9, 5, 1, 6, 5, 6, 7, 8, 6, 3, 1, 1],  // 15: coil-to-strand
-    [8, 1, 8, 10, 2, 7, 2, 3, 9, 5, 1, 6, 5, 6, 7, 8, 6, 4, 1, 1], // 16: strand-to-helix
-    [9, 1, 8, 10, 2, 6, 2, 4, 9, 6, 1, 6, 4, 6, 8, 7, 5, 4, 1, 1], // 17: surface arch
-    [7, 1, 9, 9, 2, 9, 3, 3, 9, 4, 1, 7, 6, 6, 7, 8, 6, 2, 0, 1],  // 18: exposed loop
-    [8, 1, 8, 10, 2, 7, 2, 3, 9, 5, 1, 6, 5, 6, 7, 8, 6, 4, 1, 1], // 19: generic surface
-];
-
+/// Computes query-WT-rebased PROSS evolutionary log-odds (`dms_delta_e[a] - dms_delta_e[wt]`)
+/// and empirical homolog frequencies (`0..=100%`) without any synthetic 3Di surface prior
+/// (`INV-S3B-PROSS-DEPTH-AND-REBASE-1`, Goldenzweig et al. 2016).
+///
+/// Columns with `eff_depth < MIN_PROSS_MSA_NEFF (20.0)` or non-canonical `wt_residue` (`>= 20`)
+/// populate `aa_log2_odds = [f32::NEG_INFINITY; 20]` so PROSS abstains cleanly while `SERp`
+/// retains exact MSA Shannon-entropy conservation via `has_msa_coverage`.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "Frequencies are clamped to [0.0, 100.0] before rounding to u8"
 )]
-fn blend_column_aa_priors(
+fn compute_column_aa_priors(
     col_stat: &pvault_query::reader::ColumnConservationStats,
     wt_residue: Residue,
-    s3di_idx: Option<usize>,
-    use_3di_blend: bool,
-    alpha: f32,
+    eff_depth: f32,
     epistasis_row: &[f32; 20],
 ) -> ([f32; 20], [u8; 20]) {
-    let mut aa_log2_odds = col_stat.dms_delta_e;
+    let mut aa_log2_odds = [f32::NEG_INFINITY; 20];
     let mut aa_freq_pct = [0u8; 20];
-    let wt_idx = wt_residue.as_usize().min(19);
-    let wt_prob_blended = if let Some(s_idx) = s3di_idx
-        && use_3di_blend
+    for (&prob, pct_slot) in col_stat.aa_frequencies.iter().zip(aa_freq_pct.iter_mut()) {
+        *pct_slot = (prob * 100.0).round().clamp(0.0, 100.0) as u8;
+    }
+    let wt_idx = wt_residue.as_usize();
+    if wt_idx >= 20
+        || !eff_depth.is_finite()
+        || eff_depth < crate::surface_and_rescue::MIN_PROSS_MSA_NEFF
     {
-        let prior_wt = f32::from(STATE3DI_SURFACE_AA_PRIOR_PCT[s_idx][wt_idx]) * 0.01;
-        ((1.0 - alpha) * col_stat.aa_frequencies[wt_idx] + alpha * prior_wt).max(0.01)
-    } else {
-        col_stat.aa_frequencies[wt_idx].max(0.01)
-    };
-
-    for (aa_idx, (&prob, pct_slot)) in col_stat
-        .aa_frequencies
+        return (aa_log2_odds, aa_freq_pct);
+    }
+    let wt_delta = col_stat.dms_delta_e[wt_idx];
+    if !wt_delta.is_finite() {
+        return (aa_log2_odds, aa_freq_pct);
+    }
+    for (aa_idx, (&raw_delta, &pct)) in col_stat
+        .dms_delta_e
         .iter()
-        .zip(aa_freq_pct.iter_mut())
+        .zip(aa_freq_pct.iter())
         .enumerate()
     {
-        let blended_prob = if let Some(s_idx) = s3di_idx
-            && use_3di_blend
-        {
-            let prior_p = f32::from(STATE3DI_SURFACE_AA_PRIOR_PCT[s_idx][aa_idx]) * 0.01;
-            (1.0 - alpha) * prob + alpha * prior_p
-        } else {
-            prob
-        };
-        *pct_slot = (blended_prob * 100.0).round().clamp(0.0, 100.0) as u8;
-        if use_3di_blend {
-            aa_log2_odds[aa_idx] = (blended_prob.max(0.005) / wt_prob_blended).log2();
+        if aa_idx == wt_idx {
+            aa_log2_odds[aa_idx] = 0.0;
+            continue;
         }
-        if aa_log2_odds[aa_idx] >= 0.0 && *pct_slot >= 5 && epistasis_row[aa_idx] < -0.25 {
-            aa_log2_odds[aa_idx] = -1.0;
+        if !raw_delta.is_finite() {
+            continue;
         }
+        let mut rebased = raw_delta - wt_delta;
+        if rebased >= 0.0 && pct >= 5 && epistasis_row[aa_idx] < -0.25 {
+            rebased = -1.0;
+        }
+        aa_log2_odds[aa_idx] = rebased;
     }
     (aa_log2_odds, aa_freq_pct)
 }
@@ -786,8 +760,6 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
         q_to_clean_c_col: &q_to_clean_c_col,
         projection: input.projection,
     };
-    let states_3di_slice = resolved_3d.states_3di.as_deref();
-
     let mut priors: Vec<ResidueEvolutionaryPrior> = Vec::with_capacity(num_atoms);
     for (atom_idx, &wt_3d_res) in active_3d_residues.iter().enumerate() {
         let prior = if let Some((c_col, q_idx)) = col_lookup.resolve(atom_idx)
@@ -800,48 +772,24 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
             let col_stat = &clade_profile.columns[c_col];
             let is_protected_site =
                 is_atom_site_protected(input, col_stat, atom_idx, full_q_idx, construct_pos);
-            let s3di_idx = states_3di_slice
-                .and_then(|s| s.get(atom_idx))
-                .map(|st| usize::from(st.as_u8()).min(19));
             let eff_depth = if col_stat.non_gap_count == 0 {
                 0.0
             } else {
-                (clade_profile.neff * col_stat.occupancy).max(1.0)
+                clade_profile.neff * col_stat.occupancy
             };
-            let in_topo_excluded = is_atom_topology_excluded(input, atom_idx, full_q_idx);
-            let use_3di_blend = input.intent
-                != pvault_core::biophysics::ConstructCompartmentIntent::Membrane
-                && !in_topo_excluded
-                && eff_depth < 20.0
-                && s3di_idx.is_some();
-            let alpha = 10.0 / (eff_depth + 10.0);
             let epistasis_row = col_epistasis.get(c_col).copied().unwrap_or([0.0; 20]);
-            let (aa_log2_odds, aa_freq_pct) = blend_column_aa_priors(
-                col_stat,
-                wt_residue,
-                s3di_idx,
-                use_3di_blend,
-                alpha,
-                &epistasis_row,
-            );
+            let (aa_log2_odds, aa_freq_pct) =
+                compute_column_aa_priors(col_stat, wt_residue, eff_depth, &epistasis_row);
 
             ResidueEvolutionaryPrior {
                 construct_pos: Some(construct_pos),
                 wt_residue,
                 aa_log2_odds,
                 aa_freq_pct,
-                shannon_entropy_bits: if col_stat.non_gap_count <= 1 && use_3di_blend {
-                    2.10
-                } else {
-                    col_stat.shannon_entropy_bits
-                },
-                occupancy: if col_stat.non_gap_count == 0 && use_3di_blend {
-                    1.0
-                } else {
-                    col_stat.occupancy
-                },
+                shannon_entropy_bits: col_stat.shannon_entropy_bits,
+                occupancy: col_stat.occupancy,
                 is_protected_site,
-                has_msa_coverage: col_stat.non_gap_count > 1 || use_3di_blend,
+                has_msa_coverage: col_stat.non_gap_count > 1 && wt_residue.as_usize() < 20,
             }
         } else {
             ResidueEvolutionaryPrior::default()

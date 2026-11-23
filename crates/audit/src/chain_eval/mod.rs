@@ -32,7 +32,8 @@ pub(super) use self::motifs::{
 pub(crate) use self::outcomes::{CladeAlignmentStats, CropAbstentionReason, CropReason};
 pub(crate) use self::outcomes::{
     CladeEvalOutcome, CropDecision, DeepCladeEvidence, DomainCompleteness, FitnessEvalOutcome,
-    FitnessVerdict, LinkerEvalOutcome, RescueReportMeta, RescueTrackOutcome, ShallowCladeReason,
+    FitnessVerdict, InterchainDisulfideCoverage, LinkerEvalOutcome, ProssDeepCladeEvidence,
+    RescueReportMeta, RescueTrackOutcome, ShallowCladeReason, SolubleCropAbstentionReason,
     SurfaceCysEval,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
@@ -156,6 +157,7 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) interchain_disulfide_mask: Vec<bool>,
     pub(super) cofactor_pocket_mask: Vec<bool>,
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
+    pub(super) has_shared_3d_co_complex: bool,
 }
 
 impl PrecomputedChainSpine {
@@ -169,6 +171,7 @@ impl PrecomputedChainSpine {
             interchain_disulfide_mask: vec![false; seq_len],
             cofactor_pocket_mask: vec![false; seq_len],
             verified_3d_cofactors: Vec::new(),
+            has_shared_3d_co_complex: false,
         }
     }
 }
@@ -477,6 +480,7 @@ struct ChainEvoCrop3dContext {
     raw_membrane_n_term_topology: MembraneNTermTopology,
     has_signal_peptide: bool,
     antibody_ig_v: bool,
+    pre_abstention_reason: Option<SolubleCropAbstentionReason>,
 }
 
 fn evaluate_single_template_3d_surface_and_rescue<S: VaultStorage>(
@@ -675,7 +679,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ctx: &SpClampCropContext<'_>,
         resolved_sp: &mut ResolvedSignalPeptide,
         bio: &mut BiophysicsSummaryDto,
-    ) -> (SolubleCoreCropDto, CleavageEvalOptions, CleavageEvalOptions) {
+    ) -> (
+        SolubleCoreCropDto,
+        CleavageEvalOptions,
+        CleavageEvalOptions,
+        Option<SolubleCropAbstentionReason>,
+    ) {
         let frame = ctx.frame;
         let pre_domak_pdom = ctx.pre_domak_pdom;
         let domain_cover = ctx.domain_cover;
@@ -732,14 +741,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } else {
             effective_cargo_sp_override
         };
-        let (mut base_crop, _tm_refuted) = self.resolve_initial_crop_and_tm_refutation(
-            cargo_slice,
-            input.query.intent,
-            initial_crop_sp_override,
-            input.cluster_hits.first(),
-            spine,
-            bio,
-        );
+        let (mut base_crop, _tm_refuted, pre_abstention_reason) = self
+            .resolve_initial_crop_and_tm_refutation(
+                cargo_slice,
+                input.query.intent,
+                initial_crop_sp_override,
+                input.cluster_hits.first(),
+                spine,
+                bio,
+            );
         super::crop_3d::apply_predicted_sp_clamp_to_crop(
             &mut base_crop,
             clamp_outcome,
@@ -771,7 +781,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
             }
         }
-        (base_crop, cargo_cleavage_opts, expressed_cleavage_opts)
+        (
+            base_crop,
+            cargo_cleavage_opts,
+            expressed_cleavage_opts,
+            pre_abstention_reason,
+        )
     }
 
     pub(super) fn evaluate_single_chain_audit(
@@ -826,7 +841,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let suppress_native_c_tag = is_exact_verbatim
             || self.has_conserved_native_cterm_epea(&chain.residues, top_hit, input.forced_cid);
 
-        let (base_crop, cargo_cleavage_opts, expressed_cleavage_opts) = self
+        let (base_crop, cargo_cleavage_opts, expressed_cleavage_opts, pre_abstention_reason) = self
             .resolve_clamped_sp_cleavage_and_base_crop(
                 input,
                 &SpClampCropContext {
@@ -871,6 +886,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 raw_membrane_n_term_topology: upstream_n_term_topology,
                 has_signal_peptide: resolved_sp.is_active(),
                 antibody_ig_v: upstream_antibody_ig_v,
+                pre_abstention_reason,
             },
         );
         self.finalize_single_chain_after_evo_crop(
@@ -1607,6 +1623,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 raw_membrane_n_term_topology: crop_3d_ctx.raw_membrane_n_term_topology,
                 has_signal_peptide: crop_3d_ctx.has_signal_peptide,
                 base_crop,
+                pre_abstention_reason: crop_3d_ctx.pre_abstention_reason,
                 spine,
                 clade_profile: evo_3d.clade_profile.as_ref(),
                 aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),

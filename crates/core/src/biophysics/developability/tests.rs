@@ -88,8 +88,9 @@ fn test_coiled_coil_heptad_core_mask_and_inter_domain_linker_audit() {
     // Multi-domain construct with a 10-aa synthetic GGGGS + Furin R-A-K-R-S linker strained over 36 A
     let linker_seq = parse_seq("ACDEFGHIKLGGGGSRAKRSACDEFGHIKL");
     let mut coords = vec![[0.0f32, 0.0, 0.0]; linker_seq.len()];
+    // L = 10 linker residues spans L + 1 = 11 peptide bonds -> max trans-peptide contour = 41.80 A.
     for c in &mut coords[20..] {
-        c[0] = 36.0;
+        c[0] = 42.5;
     }
     let spans = [
         ConstructSpan1::from_raw_1based(1, 10).unwrap(),
@@ -108,9 +109,9 @@ fn test_coiled_coil_heptad_core_mask_and_inter_domain_linker_audit() {
     );
     assert!(
         linkers_sec[0].is_geometrically_strained,
-        "Synthetic linker with d_ee/L = 3.6 >= 3.5 A/aa must flag geometric strain"
+        "Synthetic linker with d_ee = 42.5 A > (10 + 1) * 3.80 A = 41.8 A must flag geometric strain"
     );
-    assert!(linkers_sec[0].end_to_end_distance_a.unwrap_or(0.0) >= 35.9);
+    assert!(linkers_sec[0].end_to_end_distance_a.unwrap_or(0.0) >= 42.4);
 
     let linkers_cyt = audit_inter_domain_linkers(
         &linker_seq,
@@ -989,14 +990,15 @@ fn test_wave_a1_linker_origin_strain_threshold_furin_and_cap_rebase() {
     assert!(!nat_linkers[0].is_geometrically_strained);
     assert!(nat_linkers[0].protease_liability.is_none());
 
-    // 2. Synthetic (GGGGS) linker (L = 5): 17.4 Å (< 3.5*5 = 17.5) -> unstrained; 17.5 Å -> strained!
+    // 2. Synthetic (GGGGS) linker (L = 5): 6 virtual Ca-Ca steps -> 3.80 * (5 + 1) = 22.80 Å.
+    //    22.7 Å (< 22.80) -> unstrained; 22.8 Å -> strained!
     let syn_seq = parse_seq("ACDEFGHIKLMNGGGGSACDEFGHIKLMN");
     let syn_spans = [
         ConstructSpan1::from_raw_1based(1, 12).unwrap(),
         ConstructSpan1::from_raw_1based(18, 29).unwrap(),
     ];
     let mut ca_ok: Vec<Option<[f32; 3]>> = vec![Some([0.0, 0.0, 0.0]); syn_seq.len()];
-    ca_ok[17] = Some([17.4, 0.0, 0.0]);
+    ca_ok[17] = Some([22.7, 0.0, 0.0]);
     let l_ok = audit_inter_domain_linkers_with_optional_ca(
         &syn_seq,
         &syn_spans,
@@ -1006,7 +1008,7 @@ fn test_wave_a1_linker_origin_strain_threshold_furin_and_cap_rebase() {
     assert_eq!(l_ok[0].linker_class, "flexible_gs");
     assert!(!l_ok[0].is_geometrically_strained);
 
-    ca_ok[17] = Some([17.5, 0.0, 0.0]);
+    ca_ok[17] = Some([22.8, 0.0, 0.0]);
     let l_strained = audit_inter_domain_linkers_with_optional_ca(
         &syn_seq,
         &syn_spans,
@@ -1658,5 +1660,74 @@ fn wave4b_seg_applicability_gate_poly_gln_and_uninitiated_q_pyroglutamate() {
     assert!(
         !cropped_q.nt_pyroglutamate_risk,
         "Cropped DomainSlice lacking intact N-terminus must not flag nt_pyroglutamate_risk"
+    );
+}
+
+#[test]
+fn test_s3b_furin_junction_p1_prime_and_physical_l_plus_1_linker_contour() {
+    // 1. Furin R-x-[RK]-R at the exact C-terminal boundary of a synthetic linker must inspect
+    //    flanking domain P1' in full_residues (`Duckert et al. 2004`): P1' != Pro triggers,
+    //    P1' == Pro is suppressed, and C-terminal None is suppressed.
+    let seq_ok = parse_seq("ACDEFGHIKLGGGGSRAKRSAQDEFGHIKL");
+    let spans = [
+        ConstructSpan1::from_raw_1based(1, 10).unwrap(),
+        ConstructSpan1::from_raw_1based(20, 30).unwrap(),
+    ];
+    // Linker is aa 11..=19 ("GGGGSRAKR"), flanking domain-2 N-term aa 20 is 'S' (P1' != Pro).
+    let linkers_ok =
+        audit_inter_domain_linkers(&seq_ok, &spans, None, ConstructCompartmentIntent::Secreted);
+    assert_eq!(linkers_ok.len(), 1);
+    assert!(
+        linkers_ok[0].protease_liability.is_some(),
+        "Junction-terminal Furin R-A-K-R|S (P1'=S) must warn under Secreted intent: {:?}",
+        linkers_ok[0]
+    );
+
+    // Same linker ending in R-A-K-R followed by domain-2 P1' = Pro ('P') -> must NOT warn.
+    let seq_pro = parse_seq("ACDEFGHIKLGGGGSRAKRPAQDEFGHIKL");
+    let linkers_pro =
+        audit_inter_domain_linkers(&seq_pro, &spans, None, ConstructCompartmentIntent::Secreted);
+    assert_eq!(linkers_pro.len(), 1);
+    assert!(
+        linkers_pro[0].protease_liability.is_none(),
+        "Junction-terminal Furin R-A-K-R|P (P1'=Pro) must be suppressed: {:?}",
+        linkers_pro[0]
+    );
+
+    // 2. Physical (L + 1) * 3.80 A trans-peptide contour length (`Chakrabarti & Pal 2001`):
+    //    L = 10 linker residues -> 11 peptide bonds -> max contour = 41.80 A.
+    //    41.70 A is unstrained; 41.90 A is strained.
+    let mut coords_ok = vec![[0.0f32, 0.0, 0.0]; 30];
+    let mut coords_strained = vec![[0.0f32, 0.0, 0.0]; 30];
+    for c in &mut coords_ok[20..] {
+        c[0] = 41.70;
+    }
+    for c in &mut coords_strained[20..] {
+        c[0] = 41.90;
+    }
+    let l10_seq = parse_seq("ACDEFGHIKLGGGGSGGGGSACDEFGHIKL");
+    let l10_spans = [
+        ConstructSpan1::from_raw_1based(1, 10).unwrap(),
+        ConstructSpan1::from_raw_1based(21, 30).unwrap(),
+    ];
+    let unstrained = audit_inter_domain_linkers(
+        &l10_seq,
+        &l10_spans,
+        Some(&coords_ok),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    let strained = audit_inter_domain_linkers(
+        &l10_seq,
+        &l10_spans,
+        Some(&coords_strained),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert!(
+        !unstrained[0].is_geometrically_strained,
+        "L=10 linker at 41.70 A <= (10+1)*3.80 = 41.80 A must NOT flag strain"
+    );
+    assert!(
+        strained[0].is_geometrically_strained,
+        "L=10 linker at 41.90 A > (10+1)*3.80 = 41.80 A MUST flag strain"
     );
 }

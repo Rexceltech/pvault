@@ -83,10 +83,13 @@ pub fn propose_pross_surface_rescue_ranked(
 
         let mut best_target: Option<(Residue, f32, u8, f32)> = None;
         for &target_res in &PROSS_SOLUBILIZING_TARGETS {
+            if target_res == prior.wt_residue {
+                continue;
+            }
             let t_idx = target_res.as_usize();
             let log2_odds = prior.aa_log2_odds[t_idx];
             let freq_pct = prior.aa_freq_pct[t_idx];
-            if log2_odds < 0.0 || freq_pct < 5 {
+            if !log2_odds.is_finite() || log2_odds < 0.0 || freq_pct < 5 {
                 continue;
             }
             let bm_target = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[t_idx];

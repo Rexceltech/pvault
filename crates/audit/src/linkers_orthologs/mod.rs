@@ -10,8 +10,8 @@ mod domains_linkers;
 mod orthologs;
 
 pub(crate) use domains_linkers::{
-    ChainDomainsAndLinkers, ChainVaultAnnotations, DomainEvalChainContext, LabeledDomainSpan,
-    PreDomakPdomResult, evaluate_3d_anchored_inter_domain_linkers,
+    ChainDomainsAndLinkers, ChainVaultAnnotations, CompartmentHintClass, DomainEvalChainContext,
+    LabeledDomainSpan, PreDomakPdomResult, evaluate_3d_anchored_inter_domain_linkers,
     has_imgt_v_domain_framework_triad, is_authoritative_ig_domain_chain_with_cues,
     is_native_cytoplasmic_nterm_aligned, is_pure_cytoplasm_compartment_hint,
     resolve_large_n_fusion_tag,
